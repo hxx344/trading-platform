@@ -638,8 +638,11 @@ function parseHealthFactor1e4(raw: unknown): number | null {
 }
 
 function isAcknowledgedAttentionJob(job: JsonObj): boolean {
-  const ackAt = numOrNull(job.acknowledgedAt);
-  return ackAt !== null && ackAt > 0 && job.locked !== true && job.strategyPending !== true;
+  return typeof job.acknowledgedAt === 'number'
+    && Number.isFinite(job.acknowledgedAt)
+    && job.acknowledgedAt > 0
+    && job.locked === false
+    && job.strategyPending === false;
 }
 
 function countJobs(rawJobs: unknown): { active: number; attention: number; failed: number } {

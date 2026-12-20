@@ -3060,12 +3060,12 @@ export function createExecutorCore<Pruned extends Record<string, number>, Public
       }
       // A four-leg job whose other job fell outside the limit brings it along, so the page always shows the group whole.
       const views = ids.map(id => jobView(id));
-      if (addedActive) views.sort((a, b) => b.createdAt - a.createdAt);
       // A row that is gone is skipped: the page then shows the group as "另一所未列出" rather than no list at all.
       for (const view of [...views]) {
         if (!view.group || views.some(item => item.id === view.group!.peer)) continue;
         try { views.push(jobView(view.group.peer)); } catch (error) { if (!(error instanceof ContractError)) throw error; }
       }
+      if (addedActive) views.sort((a, b) => b.createdAt - a.createdAt);
       return views;
     },
     /** Principal ids are masked: the page needs to tell accounts apart, not to see who they are. */

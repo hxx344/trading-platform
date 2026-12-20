@@ -139,18 +139,20 @@ export const describeIntent = (intent: OilIntent): string =>
   describeDualLegIntent(intent, { primarySymbol: 'BZUSDT', spreadWord: '价差', legLabel: symbol => (symbol ?? '').replace('USDT', ''), crossTitle: intent.symbol ?? '' });
 
 /** The fields of a job the action rules read (GET /api/oil/state jobs[]). */
-export interface JobFlags { status: string; stopRequested: boolean; locked: boolean; strategyPending: boolean }
+export interface JobFlags { status: string; stopRequested: boolean; locked: boolean; strategyPending: boolean; acknowledgedAt?: number | null }
 /**
  * Which buttons a job gets, as the earlier page offered them: stop while it runs; for a strategy create whose answer was
- * lost, adopt / confirm-not-created / force release; for any other job left needing attention with its contracts still
- * locked, the acknowledgement that releases them.
+ * lost, adopt / confirm-not-created / force release; for any other job left needing attention (still locked or explicitly
+ * unacknowledged), the acknowledgement that releases/closes it.
  */
 export function jobActions(job: JobFlags): { stop: boolean; strategy: boolean; acknowledge: boolean } {
   const pending = job.status === 'attention' && job.strategyPending;
+  const unacknowledged = job.acknowledgedAt === null
+    || (typeof job.acknowledgedAt === 'number' && (!Number.isFinite(job.acknowledgedAt) || job.acknowledgedAt <= 0));
   return {
     stop: (job.status === 'accepted' || job.status === 'running') && !job.stopRequested,
     strategy: pending,
-    acknowledge: job.status === 'attention' && job.locked && !pending,
+    acknowledge: job.status === 'attention' && !pending && (job.locked || unacknowledged),
   };
 }
 

@@ -2845,7 +2845,7 @@ test('全局风险总览：已人工确认的历史 attention 任务不计入待
   assert.equal(cleanNative.summary, '活跃规则 0，配对持仓 0，未配对/待核 0，手动仓位 2（不计入待核）');
   assert.equal(clean.overallLevel, 'normal');
 
-  // 2. 保守口径：缺 acknowledgedAt、acknowledgedAt=null/0、仍持锁 locked=true 或 strategyPending=true 均计入待人工；摘要列出单腿/规则/任务明细
+  // 2. 保守口径：缺字段、非布尔/零/NaN 时间戳、仍持锁 locked=true 或 strategyPending=true 均 fail-closed 计入待人工；摘要列出单腿/规则/任务明细
   const pending = await collectGlobalRiskOverview({
     now: () => now,
     oilState: () => ({
@@ -2853,6 +2853,10 @@ test('全局风险总览：已人工确认的历史 attention 任务不计入待
         { status: 'attention', acknowledgedAt: now - 10_000, locked: true, strategyPending: false },
         { status: 'attention', acknowledgedAt: now - 10_000, locked: false, strategyPending: true },
         { status: 'attention', acknowledgedAt: 0, locked: false, strategyPending: false },
+        { status: 'attention', acknowledgedAt: Number.NaN, locked: false, strategyPending: false },
+        { status: 'attention', acknowledgedAt: now - 10_000 },
+        { status: 'attention', acknowledgedAt: now - 10_000, locked: 1, strategyPending: 0 },
+        { status: 'attention', acknowledgedAt: now - 10_000, locked: 0, strategyPending: 1 },
         { status: 'attention' },
       ],
     }),
@@ -2875,7 +2879,7 @@ test('全局风险总览：已人工确认的历史 attention 任务不计入待
     }),
   });
   const pendingOil = pending.strategies.find(s => s.key === 'oil')!;
-  assert.equal(pendingOil.attentionCount, 4, '持锁/策略未决/零时间戳/缺字段的 attention 均须保守计入');
+  assert.equal(pendingOil.attentionCount, 8, '持锁/策略未决/零或 NaN 时间戳/缺布尔字段/原始数字标志的 attention 均须 fail-closed 计入');
   assert.equal(pendingOil.state, 'attention');
   const pendingNative = pending.strategies.find(s => s.key === 'native-spread')!;
   assert.equal(pendingNative.attentionCount, 3, '应计入 1 条未配对单腿 + 1 条待核规则 + 1 笔未确认任务，排除已确认任务与手动仓位');

@@ -991,7 +991,13 @@ export default function NativeSpreadPage({ pair, hasVarScreener = true, onExpire
   const pendingUnmatchedCount = portfolio.summary.unmatchedCount;
   const reviewRuleCount = state.rules.filter(rule => rule.phase === 'review').length;
   const pendingAttentionJobCount = state.jobs.filter(
-    job => job.status === 'attention' && !(typeof job.acknowledgedAt === 'number' && job.acknowledgedAt > 0 && !job.locked && !job.strategyPending),
+    job => job.status === 'attention' && !(
+      typeof job.acknowledgedAt === 'number'
+      && Number.isFinite(job.acknowledgedAt)
+      && job.acknowledgedAt > 0
+      && job.locked === false
+      && job.strategyPending === false
+    ),
   ).length;
   const attentionTotal = pendingUnmatchedCount + reviewRuleCount + pendingAttentionJobCount;
   const jumpToSection = (id: string) => {
@@ -1075,7 +1081,7 @@ export default function NativeSpreadPage({ pair, hasVarScreener = true, onExpire
       </div>
     </section>
     {portfolio.accounts.length ? <OverviewStrip portfolio={portfolio} /> : null}
-    {attentionTotal > 0 ? <section className="trading-panel ns-attention-panel" role="region" aria-label="待人工处理提醒">
+    {attentionTotal > 0 ? <section className="trading-panel ns-attention-panel" aria-label="待人工处理提醒">
       <div className="ns-attention-bar">
         <div className="ns-attention-summary">
           <strong><CircleAlert size={15} aria-hidden="true" />待人工处理（{attentionTotal}）</strong>

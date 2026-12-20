@@ -315,11 +315,16 @@ describe('standalone native accounts module & streamlined native spread page', {
       await page.getByText('已结束的任务（最近 1 个）').waitFor();
       assert.equal(await page.getByRole('region', { name: '待人工处理提醒' }).count(), 0, '已确认任务与手动仓位不应触发顶部待人工提醒');
 
-      // 场景 2：存在待核规则 + 未确认持锁 attention 任务 -> 顶部提醒列出明细并可直接定位
+      // 场景 2：存在未配平单腿 + 待核规则 + 未确认（含已解锁异常态）attention 任务 -> 顶部提醒列出明细并可直接定位
       const page2 = await openPage(t, browser, site, size);
       page2.on('console', msg => { if (msg.type() === 'error') errors.push(msg.text()); });
+      const pendingUnmatchedLeg = {
+        ...manualLeg,
+        symbol: 'ETHUSDT', venueSymbol: 'ETHUSDT', base: 'ETH', side: 'long', quantity: '2', totalQuantity: '2',
+        entryPrice: '2500', markPrice: '2500', notional: '5000', manual: false,
+      };
       await mountMockApi(page2, {
-        unmatched: [manualLeg],
+        unmatched: [manualLeg, pendingUnmatchedLeg],
         rules: [{
           id: 'rule-review-1',
           phase: 'review',
@@ -337,16 +342,19 @@ describe('standalone native accounts module & streamlined native spread page', {
         jobs: [
           makeJob('11428f3b-c7f8-4dd8-8ecc-b6ae21239266'),
           makeJob('22428f3b-c7f8-4dd8-8ecc-b6ae21239266', { locked: true, acknowledgedAt: null }),
+          makeJob('33428f3b-c7f8-4dd8-8ecc-b6ae21239266', { locked: false, acknowledgedAt: null }),
         ],
       });
       await page2.goto(site.origin + '/#/native-spread/BTCUSDT/binance/okx');
       const bar = page2.getByRole('region', { name: '待人工处理提醒' });
       await bar.waitFor();
-      await bar.getByText('待人工处理（2）').waitFor();
-      await bar.getByText('待核自动规则 1 条 · 待核执行任务 1 笔').waitFor();
+      await bar.getByText('待人工处理（4）').waitFor();
+      await bar.getByText('未配平单腿 1 条 · 待核自动规则 1 条 · 待核执行任务 2 笔').waitFor();
+      await bar.getByRole('button', { name: '查看未配平单腿' }).click();
+      await page2.locator('#native-unmatched').waitFor();
       await bar.getByRole('button', { name: '查看待核规则' }).click();
       await bar.getByRole('button', { name: '查看待核任务' }).click();
-      await page2.getByRole('button', { name: '已人工处理，释放合约' }).waitFor();
+      assert.equal(await page2.getByRole('button', { name: '已人工处理，释放合约' }).count(), 2, '持锁与已解锁但未确认的 attention 任务均须在活动区显示确认按钮');
 
       const layout = await page2.evaluate(() => ({
         overflow: document.documentElement.scrollWidth - window.innerWidth,

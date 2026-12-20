@@ -77,6 +77,10 @@ test('原油任务操作：运行中可停止；追价创建结果未知时给�
   assert.deepEqual(jobActions({ ...flags, status: 'attention', strategyPending: true }), { stop: false, strategy: true, acknowledge: false });
   assert.deepEqual(jobActions({ ...flags, status: 'attention' }), { stop: false, strategy: false, acknowledge: true });
   assert.deepEqual(jobActions({ ...flags, status: 'attention', locked: false }), { stop: false, strategy: false, acknowledge: false });
+  assert.deepEqual(jobActions({ ...flags, status: 'attention', locked: false, acknowledgedAt: 1_700_000_000_000 }), { stop: false, strategy: false, acknowledge: false });
+  assert.deepEqual(jobActions({ ...flags, status: 'attention', locked: false, acknowledgedAt: null }), { stop: false, strategy: false, acknowledge: true });
+  assert.deepEqual(jobActions({ ...flags, status: 'attention', locked: false, acknowledgedAt: 0 }), { stop: false, strategy: false, acknowledge: true });
+  assert.deepEqual(jobActions({ ...flags, status: 'attention', locked: true, acknowledgedAt: 1_700_000_000_000 }), { stop: false, strategy: false, acknowledge: true });
   for (const status of ['completed', 'failed', 'stopped']) assert.deepEqual(jobActions({ ...flags, status }), { stop: false, strategy: false, acknowledge: false });
 });
 

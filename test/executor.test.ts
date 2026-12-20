@@ -1412,3 +1412,165 @@ test('recentJobStatuses 与 recentJobs：超上限仍保留持锁 attention，�
   assert.equal(chaseEnded.strategyPending, true);
   assert.ok(h.ex.recentJobStatuses(20, 'oil').some(item => item.status === 'attention' && item.acknowledgedAt === null && item.locked === true && item.strategyPending === true));
 }));
+
+test('recentJobStatuses 与 recentJobs：覆盖 goldoil/hynix/全市场与未终结任务超限', () => withHarness(async h => {
+  bindAccounts(h.ex);
+  const failHedgeOnce = (venue: typeof h.binance) => {
+    const orig = venue.place.bind(venue);
+    let calls = 0;
+    venue.place = (...args) => {
+      calls += 1;
+      if (calls === 2) {
+        venue.place = orig;
+        return Promise.reject(new VenueError('rejected', '模拟对冲拒单'));
+      }
+      return orig(...args);
+    };
+  };
+  const goldOilSame = (venue: 'binance' | 'bybit') => ({
+    market: 'goldoil' as const,
+    preset: 'same-exchange' as const,
+    action: 'open' as const,
+    timeoutMs: 60_000,
+    legs: [
+      { venue, symbol: 'XAUUSDT', side: 'long' as const, orderType: 'market' as const, notional: '1000' },
+      { venue, symbol: 'CLUSDT', side: 'short' as const, orderType: 'market' as const, notional: '1000' },
+    ],
+  });
+  const hynixSame = (venue: 'binance' | 'bybit') => ({
+    market: 'hynix' as const,
+    preset: 'same-exchange' as const,
+    action: 'open' as const,
+    timeoutMs: 60_000,
+    legs: [
+      { venue, symbol: 'SKHYUSDT', side: 'short' as const, orderType: 'market' as const, notional: '100' },
+      { venue, symbol: 'SKHYNIXUSDT', side: 'long' as const, orderType: 'market' as const, notional: '100' },
+    ],
+  });
+
+  // 1) goldoil (json_each 过滤)：Binance 持锁 attention 被 2 笔较新的 Bybit goldoil 挤出 limit=1
+  failHedgeOnce(h.binance);
+  const { jobId: goldAttnId } = await previewAndConfirm(h, goldOilSame('binance'));
+  assert.equal((await settle(h, goldAttnId)).status, 'attention');
+
+  for (let i = 0; i < 2; i++) {
+    h.advance(1_000);
+    const { jobId } = await previewAndConfirm(h, goldOilSame('bybit'));
+    assert.equal((await settle(h, jobId)).status, 'completed');
+  }
+  const goldStatuses = h.ex.recentJobStatuses(1, 'goldoil');
+  assert.equal(goldStatuses.length, 2);
+  assert.ok(goldStatuses.some(item => item.status === 'attention' && item.locked === true && item.acknowledgedAt === null));
+  assert.ok(h.ex.recentJobs(1, 'goldoil').some(item => item.id === goldAttnId));
+  assert.equal(h.ex.recentJobStatuses(20, 'oil').length, 0, 'goldoil 任务不得泄漏到 oil 市场查询');
+
+  // 2) hynix：Binance 持锁 attention 被 2 笔较新的 Bybit hynix 挤出 limit=1
+  h.advance(1_000);
+  failHedgeOnce(h.binance);
+  const { jobId: hynixAttnId } = await previewAndConfirm(h, hynixSame('binance'));
+  assert.equal((await settle(h, hynixAttnId)).status, 'attention');
+
+  for (let i = 0; i < 2; i++) {
+    h.advance(1_000);
+    const { jobId } = await previewAndConfirm(h, hynixSame('bybit'));
+    assert.equal((await settle(h, jobId)).status, 'completed');
+  }
+  const hynixStatuses = h.ex.recentJobStatuses(1, 'hynix');
+  assert.equal(hynixStatuses.length, 2);
+  assert.ok(hynixStatuses.some(item => item.status === 'attention' && item.locked === true && item.acknowledgedAt === null));
+  assert.ok(h.ex.recentJobs(1, 'hynix').some(item => item.id === hynixAttnId));
+
+  // 3) market=undefined（全市场）与未终结（final=0，status=accepted）任务落在 limit=1 之外时均保留
+  h.advance(1_000);
+  const oilSame = (venue: 'binance' | 'bybit') => ({
+    market: 'oil' as const,
+    preset: 'same-exchange' as const,
+    action: 'open' as const,
+    timeoutMs: 60_000,
+    legs: [
+      { venue, symbol: 'BZUSDT', side: 'long' as const, orderType: 'market' as const, barrels: '1' },
+      { venue, symbol: 'CLUSDT', side: 'short' as const, orderType: 'market' as const, barrels: '1' },
+    ],
+  });
+  const { jobId: pendingOilId } = await previewAndConfirm(h, oilSame('bybit'));
+  h.advance(1_000);
+  const { jobId: newerHynixId } = await previewAndConfirm(h, hynixSame('bybit'));
+  const allStatuses = h.ex.recentJobStatuses(1);
+  assert.equal(allStatuses.filter(item => item.status === 'attention' && item.locked === true).length, 2, '全市场查询应保留 goldoil 与 hynix 两笔持锁 attention');
+  assert.equal(allStatuses.filter(item => item.status === 'accepted').length, 2, '全市场查询应保留落在 limit=1 之外的未终结任务');
+  const allJobs = h.ex.recentJobs(1);
+  assert.ok(allJobs.some(item => item.id === pendingOilId && item.status === 'accepted'));
+  assert.ok(allJobs.some(item => item.id === newerHynixId));
+}));
+
+test('recentJobStatuses 与 recentJobs：四腿任务仅一腿持锁且落在 limit 之外时，同时补齐未持锁同行腿并按时间降序', () => withHarness(async h => {
+  bindAccounts(h.ex);
+  const origBybitPlace = h.bybit.place.bind(h.bybit);
+  let bybitCalls = 0;
+  h.bybit.place = (...args) => {
+    bybitCalls += 1;
+    if (bybitCalls === 2) {
+      h.bybit.place = origBybitPlace;
+      return Promise.reject(new VenueError('rejected', '模拟四腿 Bybit 对冲拒单'));
+    }
+    return origBybitPlace(...args);
+  };
+  const fourIntent = {
+    market: 'oil' as const,
+    preset: 'four-leg' as const,
+    action: 'open' as const,
+    timeoutMs: 60_000,
+    legs: [
+      { venue: 'binance' as const, symbol: 'BZUSDT', side: 'short' as const, orderType: 'market' as const, barrels: '1' },
+      { venue: 'binance' as const, symbol: 'CLUSDT', side: 'long' as const, orderType: 'market' as const, barrels: '1' },
+      { venue: 'bybit' as const, symbol: 'BZUSDT', side: 'long' as const, orderType: 'market' as const, barrels: '1' },
+      { venue: 'bybit' as const, symbol: 'CLUSDT', side: 'short' as const, orderType: 'market' as const, barrels: '1' },
+    ],
+  };
+  const preview = await h.ex.previewFourLeg(fourIntent, SESSION);
+  const confirmed = h.ex.confirmFourLeg({ previewId: preview.id, requestId: randomUUID(), confirmLive: true }, SESSION);
+  const [bnJobId, byJobId] = confirmed.jobs.map(job => job.id) as [string, string];
+  for (let i = 0; i < 30; i++) {
+    const a = h.ex.jobView(bnJobId), b = h.ex.jobView(byJobId);
+    if (['completed', 'failed', 'stopped', 'attention'].includes(a.status) && ['completed', 'failed', 'stopped', 'attention'].includes(b.status)) break;
+    await h.ex.tick();
+    h.advance(1_000);
+  }
+  const bnEnded = h.ex.jobView(bnJobId);
+  const byEnded = h.ex.jobView(byJobId);
+  assert.equal(bnEnded.locked, false, 'Binance 同行腿应已解锁');
+  assert.equal(byEnded.status, 'attention');
+  assert.equal(byEnded.locked, true, 'Bybit 腿应进入持锁 attention');
+
+  // 用 2 笔较新的 Binance 同所原油任务把四腿两笔都挤出 limit=1
+  const bnOil = {
+    market: 'oil' as const,
+    preset: 'same-exchange' as const,
+    action: 'open' as const,
+    timeoutMs: 60_000,
+    legs: [
+      { venue: 'binance' as const, symbol: 'BZUSDT', side: 'short' as const, orderType: 'market' as const, barrels: '1' },
+      { venue: 'binance' as const, symbol: 'CLUSDT', side: 'long' as const, orderType: 'market' as const, barrels: '1' },
+    ],
+  };
+  let newestId = '';
+  for (let i = 0; i < 2; i++) {
+    h.advance(1_000);
+    const { jobId } = await previewAndConfirm(h, bnOil);
+    assert.equal((await settle(h, jobId)).status, 'completed');
+    newestId = jobId;
+  }
+
+  const statuses = h.ex.recentJobStatuses(1, 'oil');
+  assert.equal(statuses.length, 3, '应包含最新 1 笔 + 持锁 Bybit 腿 + 补齐的未持锁 Binance 同行腿');
+  assert.equal(statuses.filter(item => item.status === 'attention' && item.locked === true).length, 1);
+
+  const views = h.ex.recentJobs(1, 'oil');
+  assert.equal(views.length, 3);
+  assert.equal(views[0]!.id, newestId, '最新任务应排在首位');
+  assert.ok(views.some(item => item.id === byJobId && item.locked === true));
+  assert.ok(views.some(item => item.id === bnJobId && item.locked === false));
+  for (let i = 1; i < views.length; i++) {
+    assert.ok(views[i - 1]!.createdAt >= views[i]!.createdAt, 'recentJobs 补齐四腿同行后仍应按 createdAt 降序');
+  }
+}));

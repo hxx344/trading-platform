@@ -707,7 +707,14 @@ for (const exchange of ['binance', 'bitget'] as const) test(`资金费 IPC ${exc
 
 test('合约详情只向行情服务传合约身份；资金、成交和市场指标经原页面入口落入原缓存', async () => {
   const dir = makeTempDir('tp-market-perpetual-'), path = socketPath(dir);
-  const venues = fakePerpetualVenues(), daemon = await listen(path, { perpetual: { ...venues, observationIntervalMs: 20 }, log: quiet });
+  // 本例只验 ETH 两腿的跨进程契约和落库，避免全目录随机费差排名挤占归档队列。
+  const venues = fakePerpetualVenues();
+  const daemon = await listen(path, { perpetual: {
+    ...venues, observationIntervalMs: 20,
+    exchanges: venues.exchanges!.filter(v => v.id === 'binance' || v.id === 'bybit'),
+    discover: async (...args) => (await venues.discover!(...args)).filter(m => m.symbol === 'ETHUSDT'),
+    parse: (...args) => venues.parse!(...args).filter(q => q.symbol === 'ETHUSDT'),
+  }, log: quiet });
   const conn = createMarketClient(path), seen: { op: string; input: unknown }[] = [];
   const client: MarketClient = { ...conn, call<T>(op: string, input: unknown, signal?: AbortSignal) { seen.push({ op, input }); return conn.call<T>(op, input, signal); } };
   const config = parseServiceConfig({ secretsFile: '/secrets', monitor: { perpetual: {} } }).monitor!;

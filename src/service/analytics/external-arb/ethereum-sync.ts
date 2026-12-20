@@ -720,7 +720,11 @@ export function classifyAndBuildOnchainTxs(input: {
       usdcDelta,
       apxDelta,
       apyDelta,
-      otherTokenFlowsJson: JSON.stringify(cleanOtherFlows),
+      // SQLite REAL 不能保留全部代币小数位。跨笔净额使用同一行的十进制原值，旧版忽略嵌套对象。
+      otherTokenFlowsJson: JSON.stringify(ccipFlagged ? {
+        ...cleanOtherFlows,
+        bridgeAmounts: { stable: stable.toFixed(), apx: apx.toFixed(), apy: apy.toFixed(), susdat: susdat.toFixed() },
+      } : cleanOtherFlows),
       ethGasEth,
       ethPriceUsd,
       gasUsd,

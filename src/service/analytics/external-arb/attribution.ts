@@ -57,18 +57,25 @@ const VENUE_LABELS: Record<string, string> = {
   ethereum: '以太坊主网',
 };
 
-function parseOtherFlows(raw: string): Record<string, number> {
+function readOnchainDeltas(tx: OnchainTxRow) {
+  let susdat = 0;
+  let exact: Record<string, unknown> | undefined;
   try {
-    const parsed = JSON.parse(raw);
-    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return {};
-    const out: Record<string, number> = {};
-    for (const [k, v] of Object.entries(parsed)) {
-      if (typeof v === 'number' && Number.isFinite(v)) out[k] = v;
+    const parsed = JSON.parse(tx.otherTokenFlowsJson);
+    if (typeof parsed?.sUSDat === 'number' && Number.isFinite(parsed.sUSDat)) susdat = parsed.sUSDat;
+    if ((tx.ccipFlagged || tx.protocol === 'ccip_bridge') && parsed?.bridgeAmounts) {
+      exact = parsed.bridgeAmounts;
     }
-    return out;
-  } catch {
-    return {};
-  }
+  } catch { /* 旧记录缺少附加流水时仍使用已落库的数值列 */ }
+  const amount = (key: string, fallback: number) => {
+    const value = exact?.[key];
+    return typeof value === 'string' && /^-?\d{1,85}(?:\.\d{1,36})?$/.test(value) && Number(value) === fallback
+      ? value : fallback;
+  };
+  return {
+    stable: amount('stable', tx.usdcDelta), apx: amount('apx', tx.apxDelta),
+    apy: amount('apy', tx.apyDelta), susdat: amount('susdat', susdat),
+  };
 }
 
 interface VenueAgg {
@@ -453,8 +460,8 @@ function aggregateOnchainLegs(
       continue;
     }
 
-    const other = parseOtherFlows(tx.otherTokenFlowsJson);
-    const susdatDelta = other.sUSDat ?? 0;
+    const deltas = readOnchainDeltas(tx);
+    const susdatDelta = Number(deltas.susdat);
     const pools = getPools(tx.walletHash);
 
     if (inWin) {
@@ -470,10 +477,10 @@ function aggregateOnchainLegs(
       const pb = getProto(tx.ccipFlagged ? 'ccip_bridge' : tx.protocol);
       pb.txCount += 1;
       if (tx.txStatus !== 0) {
-        pb.usdcNet = pb.usdcNet.plus(tx.usdcDelta);
-        pb.apxNet = pb.apxNet.plus(tx.apxDelta);
-        pb.apyNet = pb.apyNet.plus(tx.apyDelta);
-        pb.susdatNet = pb.susdatNet.plus(susdatDelta);
+        pb.usdcNet = pb.usdcNet.plus(deltas.stable);
+        pb.apxNet = pb.apxNet.plus(deltas.apx);
+        pb.apyNet = pb.apyNet.plus(deltas.apy);
+        pb.susdatNet = pb.susdatNet.plus(deltas.susdat);
       }
       pb.gasEth += tx.ethGasEth;
       if (tx.ethGasEth > 0) {

@@ -1160,6 +1160,15 @@ test('CCIP 浏览器流水中无转账的成功调用计 Gas，同笔与跨笔�
   assert.equal(net.apyxOnchainArb.ccipIsolation.txCount, 3);
   assert.equal(net.apyxOnchainArb.ccipIsolation.netApxUsd, 0);
   assert.match(net.warnings.join(''), /流入与流出相抵/);
+  // 这三笔逐笔转为 double 再求和会产生 1e-17 的假净流。重叠重读时金额和扩展字段一起更新。
+  transfers[0]!.value = transfers[1]!.value = '123456789012345678';
+  transfers[2]!.value = '246913578024691356';
+  await sync();
+  assert.equal(read().apyxOnchainArb.ccipIsolation.netApxUsd, 0);
+  transfers[2]!.value = '246913578024691357';
+  await sync();
+  assert.equal(read().apyxOnchainArb.ccipIsolation.netApxUsd, -1e-18);
+  assert.match(read().warnings.join(''), /apxUSD -0\.000000000000000001/);
 });
 
 test('Morpho 直接提取 8 万存款和存入稳定币均不进借还周期，旧缓存与新增调用口径一致', async t => {

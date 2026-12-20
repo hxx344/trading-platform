@@ -56,7 +56,7 @@ async function exchange(t: TestContext, commits?: number[], extraOptions?: Parti
   const ids = { GATE: '10', BINANCE: '11', OKX: '12' };
   const hooks = {
     reply: undefined as undefined | Record<string, unknown>, beforeReject: (_payload: Row) => {},
-    beforePositions: async () => {},
+    beforePositions: async () => {}, onDepthRead: () => {},
     beforeAccount: async () => {}, afterAccount: () => {}, beforeDepth: async () => {}, omitId: false,
     onCancelSend: (_at: number) => {}, onPlaceSend: (_payload: Row, _at: number) => {},
     cancelReply: undefined as undefined | ((o: Row) => Record<string, unknown> | undefined),
@@ -237,6 +237,7 @@ async function exchange(t: TestContext, commits?: number[], extraOptions?: Parti
       in_delisting: false, quanto_multiplier: '1', mark_price: '10' });
     if (path.endsWith('/order_book')) return json({ ...depth('GATE'), update: now / 1000 });
     if (path.endsWith('/depth')) {
+      hooks.onDepthRead();
       if (firstFill) await hooks.beforeDepth();
       if (firstFill && flags.slow) await delay(80);
       return json({ ...depth('BINANCE'), T: now });
@@ -417,7 +418,7 @@ if (process.env.CROSSEX_WS_BENCH === '1') test('CrossEx WS 700k paired opening r
   assert.equal(f.flags.cancels, 0);
   const cost = f.orders.reduce((sum, o) => sum.plus(new D(o.executed_avg_price).times(o.executed_qty).times(o.side === 'BUY' ? 1 : -1)), new D(0));
   const sorted = f.elapsed.toSorted((a, b) => a - b);
-  t.diagnostic(JSON.stringify({ batches: sorted.length, seconds: (Date.now() - start) / 1000, spreadCost: cost.toFixed(),
+  t.diagnostic(JSON.stringify({ batches: sorted.length, simulatedIntervalSeconds: (Date.now() - start) / 1000, spreadCost: cost.toFixed(),
     hedgeP95: sorted[Math.ceil(sorted.length * .95) - 1].toFixed(2) }));
 });
 
@@ -1618,24 +1619,33 @@ test('CrossEx WS 普通 Maker 并列买一保排位，外部买价超过后只�
   assert.equal(f.flags.cancels, 1);
 });
 
-test('CrossEx WS 静盘零成交按进度重估，早于下一轮账户跟踪', async t => {
+test('CrossEx WS 低挂错过首波限价卖单，静盘追价后才在下一波配对', async t => {
   t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
   const f = await exchange(t);
   f.flags.gateBid = '9.99';
   f.flags.gateAsk = '10';
+  const start = Date.now();
+  const waves: [number, string, string][] = [];
+  function offer(o: Row, at: number) {
+    t.mock.timers.tick(start + at - Date.now());
+    const taken = new D(o.price).gte('9.999') ? o.qty : '0';
+    waves.push([Date.now() - start, o.price, taken]);
+    if (taken !== '0') f.fill(o, taken);
+  }
   f.flags.onMaker = o => {
     if (f.orders.length === 1) {
       f.push('order', o);
-      setTimeout(() => t.mock.timers.tick(610), 30);
+      offer(o, 100);
+      setTimeout(() => t.mock.timers.tick(510), 30);
       setTimeout(() => t.mock.timers.tick(200), 230);
-    } else f.fill(o, o.qty);
+    } else offer(o, 950);
   };
   await f.start();
   const state = await f.tick();
   assert.equal(state.job?.status, 'completed', state.job?.message);
-  assert.deepEqual(f.orders.filter(o => o.exchange_type === 'GATE').map(o => o.price), ['9.991', '9.999']);
+  assert.deepEqual(waves, [[100, '9.991', '0'], [950, '9.999', '10']]);
   assert.equal(f.flags.cancels, 1);
-  assert.ok(Date.now() - state.job!.createdAt < 2000, '不得等待下一次账户轮询');
+  assert.deepEqual([state.job?.done, Date.now() - start], ['10', 950]);
 });
 
 test('CrossEx WS favorable chase ignores sub-150ms flicker and chases sustained move after dwell+debounce', async t => {
@@ -1747,6 +1757,81 @@ test('CrossEx WS partial fill + adverse chase reposts remainder in-batch, enforc
   const analysis = analyzeCrossExHistory(s.job!.lastOrders, []);
   assert.equal(analysis.pairs.length, 2);
   assert.equal(analysis.unmatched.length, 0);
+});
+
+test('CrossEx WS 部成撤余核仓慢，补读新盘时推送可用额降为零，绝不按旧余额续挂', async t => {
+  t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
+  const f = await exchange(t);
+  f.flags.gateAsk = '10.10';
+  f.flags.shortBid = '10.05';
+  let tightened = false;
+  f.flags.onMaker = o => f.fill(o, f.orders.length === 1 ? '4' : o.qty);
+  f.flags.onIoc = o => {
+    f.fill(o, o.qty);
+    if (o.qty === '4') setTimeout(() => {
+      f.flags.shortBid = '10.01';
+      f.publish('BINANCE');
+    }, 20);
+  };
+  f.flags.onCancel = o => {
+    f.cancel(o);
+    f.hooks.beforeAccount = async () => {
+      f.hooks.beforeAccount = async () => {};
+      await new Promise<void>(resolve => setImmediate(resolve));
+      t.mock.timers.tick(1100);
+      f.hooks.onDepthRead = () => {
+        f.hooks.onDepthRead = () => {};
+        tightened = true;
+        f.push('asset', { ...f.asset(), available_balance: '0' });
+      };
+    };
+  };
+  await f.start();
+  await f.service.tick();
+  const s = f.ledger();
+  assert.ok(tightened, '必须触发核仓后重新取盘');
+  assert.deepEqual(f.orders.map(o => o.qty), ['10', '4']);
+  assert.equal(s.job?.status, 'paused', s.job?.message);
+  assert.match(s.job?.message ?? '', /保证金不足/);
+  assert.deepEqual(s.owned, { GATE: '4', BINANCE: '-4', OKX: '0' });
+});
+
+test('CrossEx WS 并行预取的 REST 盘在滞留重试期间过期，核仓后补读再挂', async t => {
+  t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
+  const f = await exchange(t);
+  f.flags.gateAsk = '10.10';
+  f.flags.shortBid = '10.05';
+  let books = 0;
+  f.flags.onMaker = o => f.fill(o, f.orders.length === 1 ? '4' : o.qty);
+  f.flags.onIoc = o => {
+    f.fill(o, o.qty);
+    if (o.qty === '4') setTimeout(() => {
+      f.flags.shortBid = '10.01';
+      f.publish('BINANCE');
+    }, 20);
+  };
+  f.flags.onCancel = o => {
+    f.cancel(o);
+    t.mock.timers.tick(1100);
+    f.hooks.onDepthRead = () => { books++; };
+    f.hooks.openOrders = () => {
+      f.hooks.openOrders = active => active;
+      return [{ ...o, state: 'OPEN', executed_qty: '0', executed_avg_price: '0' }];
+    };
+    f.hooks.beforeAccount = async () => {
+      f.hooks.beforeAccount = async () => {};
+      await new Promise<void>(resolve => setImmediate(resolve));
+      t.mock.timers.tick(6100);
+      f.flags.shortBid = '9.99';
+    };
+  };
+  await f.start();
+  await f.service.tick();
+  const s = f.ledger();
+  assert.equal(s.job?.status, 'completed', s.job?.message);
+  assert.equal(s.job?.done, '10');
+  assert.ok(books >= 2);
+  assert.deepEqual(f.orders.filter(o => o.exchange_type === 'GATE').map(o => o.price), ['10.048', '9.989']);
 });
 
 test('CrossEx WS hedge takes strict priority over voluntary chase when fill and favorable tick arrive together', async t => {

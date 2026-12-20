@@ -78,6 +78,10 @@ export function freshHedgeQuote(q: Quote, plan: Plan, now: number) {
   return q.venue === plan.short && !quoteErrors(q, now, plan.action === 'open').length;
 }
 
+export function makerMarketExpired(market: Market, plan: Plan, now: number) {
+  return [market.gate, market.short].some(q => now >= expires(q, plan.action === 'open'));
+}
+
 interface Fill { value: Decimal; last: Decimal }
 function fill(levels: Quote['bids'], qty: Decimal): Fill | null {
   let left = qty, value = new D(0);
@@ -695,6 +699,16 @@ export function evaluateMaker(market: Market, plan: Plan, now: number, account: 
     if (last.gt(nextHedge) || checkHedge(short, plan, now, remaining, nextHedge, hedgeAccount).length) {
       return { action: 'hold', targetPrice: target.toFixed(), shortEstimate: lastStr };
     }
+  }
+  if (usesQueuePricing(plan)) {
+    // 主动撤单前以释放本张未成交冻结额后的预算试算完整剩余计划。这里只能否决追价，
+    // 实际续挂仍按原单核清后的新账户和盘口重新计算，不能把试算的释放额用于发单。
+    const hold = { action: 'hold', targetPrice: makerPrice, shortEstimate: lastStr } as const;
+    if (!unhedged.isZero()) return hold;
+    const frozen = orderIM(outstanding.times(currentPrice), new D(rawAccount.leverage.GATE));
+    const afterCancel = { ...rawAccount, available: frozen.plus(rawAccount.available).toFixed() };
+    const next = priceMakerOrder(market, plan, now, afterCancel, covered.minus(prior).toFixed(), base, remaining, pace);
+    if (next.kind !== 'ready' || next.pricing.gateLimit !== target.toFixed() || new D(next.pricing.next).lt(outstanding)) return hold;
   }
   return { action: 'chase', targetPrice: target.toFixed(), shortEstimate: lastStr };
 }

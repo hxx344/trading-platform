@@ -9,7 +9,7 @@ import { makerState } from './maker-state.ts';
 import type { Market, Quote } from './market.ts';
 import { intentSymbol, isLegacyVenue, legacyKoruSymbol } from './pair.ts';
 import {
-  checkHedge, checkMarketHedge, evaluateMaker, freshHedgeQuote, hedgeSize, makerHedgeLimit,
+  checkHedge, checkMarketHedge, evaluateMaker, freshHedgeQuote, hedgeSize, makerHedgeLimit, makerMarketExpired,
   marketHedgeDebit, marketHedgeSize, priceMakerOrder, type MakerPace, type Pricing,
 } from './pricing.ts';
 import {
@@ -1508,7 +1508,11 @@ export async function executeMaker(rt: Runtime, initialPrice: Pricing, initialGu
           try {
             fetchedMarket.snapshot = link.prices.latest(fetchedMarket.snapshot!, plan);
           } catch {
-            // 核仓期间推送可能失效，重新读盘，后续临发守卫仍须通过。
+            fetchedMarket.snapshot = undefined;
+          }
+          // latest 会丢弃失效的推送，但 REST 快照可能在核仓重试期间过期。只补读一轮。
+          if (!fetchedMarket.snapshot || makerMarketExpired(fetchedMarket.snapshot, plan, now())) {
+            needPostFillProtection = true;
             fetchedMarket = await readFreshMarket();
           }
         } else {
@@ -1526,7 +1530,11 @@ export async function executeMaker(rt: Runtime, initialPrice: Pricing, initialGu
         let lastWaitMarketRestAt = fetchedMarket.usedRest ? now() : 0;
         let lastWaitAccountRestAt = reusedBase ? 0 : now();
         let quotePace: MakerPace | undefined;
+        let quoteRevision: number | undefined;
         const reprice = () => {
+          // 取盘期间可能收到资产或杠杆收紧。使用同一时刻的预算与修订号，防止旧余额配上新版本。
+          account = fast?.restrict(account) ?? account;
+          quoteRevision = fast?.revision;
           const at = now();
           quotePace = pace(at);
           return priceMakerOrder(adjustMarketCapacity(snapshot), plan, at, account, book.state.job!.done, job.startOwned ?? '0', batchLeft.toFixed(), quotePace);
@@ -1618,7 +1626,7 @@ export async function executeMaker(rt: Runtime, initialPrice: Pricing, initialGu
         const readyPricing = priced.pricing;
         const readySnapshot = snapshot;
         const readyAccount = account;
-        const readyRevision = fast?.revision;
+        const readyRevision = quoteRevision;
         const readyBatchLeft = batchLeft.toFixed();
         nextPricing = readyPricing;
         nextBasis = readySnapshot;

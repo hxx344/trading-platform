@@ -276,6 +276,26 @@ test('KORU 普通 Maker 报价保排位，续挂不追撤单残影，落后回�
   assert.equal(priceMakerOrder(m, p, now, account, '0', '0', '770', { catchUp: true }).kind, 'wait-market');
 });
 
+test('普通 Maker 追价前按剩余计划复核容量，不能续挂时保留安全单', async () => {
+  const { feed, now, account } = source();
+  const m = await feed.read('BINANCE', true);
+  const p: Plan = { ...plan, mode: 'maker', qty: '20', slice: '10' };
+  m.gate.mark = '9.99';
+  m.gate.capacity = '199.90';
+  const initial = pricePlan(m, p, now, account);
+  assert.deepEqual([initial.errors, initial.gateLimit], [[], '9.991']);
+  const pace = { catchUp: true };
+  const decision = () => evaluateMaker(m, p, now, account, '9.991', null, '10', '0', pace);
+  const next = priceMakerOrder(m, p, now, account, '0', '0', '10', pace);
+  assert.equal(next.kind, 'error');
+  assert.match(next.error, /容量不足/);
+  assert.equal(decision().action, 'hold');
+  m.gate.capacity = '200';
+  assert.equal(decision().action, 'chase');
+  m.gate.capacity = '99';
+  assert.equal(decision().action, 'withdraw');
+});
+
 test('普通 Maker 降价后按实际挂价校验最低名义，RPI 和 OKX 不采用买一加一档', async () => {
   const { feed, now, account } = source();
   const m = await feed.read('BINANCE', true);

@@ -5,7 +5,7 @@ import { join } from 'node:path';
 import test from 'node:test';
 import type { RunContext } from '../src/executor-module.ts';
 import { syncBinanceExternalArb } from '../src/service/analytics/external-arb/binance-sync.ts';
-import { syncEthereumAddress } from '../src/service/analytics/external-arb/ethereum-sync.ts';
+import { ETH_ARB_CONTRACTS, syncEthereumAddress } from '../src/service/analytics/external-arb/ethereum-sync.ts';
 import { syncHyperliquidAddress } from '../src/service/analytics/external-arb/hyperliquid-sync.ts';
 import { addressHash, ExternalArbStore } from '../src/service/analytics/external-arb/store.ts';
 import { EXTERNAL_ARB_DB_FILE } from '../src/service/analytics/external-arb/types.ts';
@@ -209,6 +209,20 @@ test('Ethereum 从 180 天边界开始，扩窗只补缺失前缀，查询失败
         return Response.json({ status: '1', result: { blockNumber: block } });
       }
       if (q.get('action') === 'tokentx') ranges.push(q.get('startblock') + '-' + q.get('endblock'));
+      const historical = q.get('startblock') === '200';
+      if (historical || q.get('startblock') === '680') {
+        const tx = { hash: historical ? '0xcore' : '0xborrow', blockNumber: historical ? '350' : '710',
+          timeStamp: (NOW - (historical ? 300 : 1) * DAY) / 1000 };
+        if (q.get('action') === 'tokentx') return Response.json({ status: '1', result: [{
+          ...tx, from: historical ? ETH_ARB_CONTRACTS.merklDistributor : ETH_ARB_CONTRACTS.morphoBlue, to: wallet,
+          contractAddress: historical ? ETH_ARB_CONTRACTS.apxUsd : ETH_ARB_CONTRACTS.usdc,
+          tokenSymbol: historical ? 'apxUSD' : 'USDC', tokenDecimal: historical ? '18' : '6',
+          value: historical ? '1000000000000000000' : '80000000000',
+        }] });
+        if (q.get('action') === 'txlist' && !historical) return Response.json({ status: '1', result: [
+          { ...tx, from: wallet, to: ETH_ARB_CONTRACTS.morphoBlue, isError: '0', gasUsed: '0', gasPrice: '0' },
+        ] });
+      }
       return Response.json({ status: '1', result: [] });
     },
   });
@@ -224,9 +238,46 @@ test('Ethereum 从 180 天边界开始，扩窗只补缺失前缀，查询失败
   chainHead = 800;
   await read(180);
   assert.deepEqual(ranges, ['500-700', '680-750', '200-500', '730-800']);
+  assert.deepEqual(store.queryOnchainTxsUpTo(NOW).map(tx => [tx.blockNumber, tx.usdcDelta]),
+    [[350, 0], [710, 80000]], '先取到的近期 Morpho 交易须使用本轮回补得到的 Apyx 历史归属证据');
   assert.equal(store.getCursor(key)?.cursorBlock, 800);
   assert.equal(store.getCursor(key)?.coveredFromMs, NOW - 365 * DAY);
   assert.equal(store.historyResume(key), undefined);
+});
+
+test('以太坊扩窗的早期分页未核完时，近期区块留待下一轮重新归因', async t => {
+  const store = new ExternalArbStore(':memory:');
+  t.after(() => store.close());
+  const starts: number[] = [];
+  const key = 'eth:mainnet:' + addressHash(wallet);
+  let full = true;
+  const read = (days: number) => syncEthereumAddress({
+    address: wallet, store, lookbackStartMs: NOW - days * DAY, now: () => NOW, spacingMs: 0,
+    dedupKeys: { txHashes: new Set(), walletAddresses: new Set(), binanceOrderIds: new Set() },
+    fetcher: async url => {
+      const q = new URL(String(url)).searchParams;
+      if (q.get('action') === 'getblocknobytime') {
+        const at = Number(q.get('timestamp')) * 1000;
+        return Response.json({ status: '1', result: at === NOW - 180 * DAY ? '3000'
+          : at === NOW - 365 * DAY ? '200' : days === 365 ? '3700' : '3500' });
+      }
+      const start = Number(q.get('startblock'));
+      if (q.get('action') === 'tokentx') {
+        starts.push(start);
+        if (full && start < 2900) return Response.json({ status: '1',
+          result: Array.from({ length: 1000 }, (_, i) => ({ blockNumber: start + i })) });
+      }
+      return Response.json({ status: '1', result: [] });
+    },
+  });
+  await read(180);
+  await read(365);
+  assert.equal(store.getCursor(key)?.status, 'partial');
+  assert.equal(store.getCursor(key)?.cursorBlock, 3500);
+  full = false;
+  await read(365);
+  assert.equal(store.getCursor(key)?.cursorBlock, 3700);
+  assert.deepEqual(starts, [3000, 200, 1199, 3480, 2197, 3500]);
 });
 
 test('手动扩窗首笔限流后重启，后台按原目标补齐 STRC、TWAP、资金费与未轮到的钱包', async t => {
@@ -268,6 +319,73 @@ test('手动扩窗首笔限流后重启，后台按原目标补齐 STRC、TWAP�
   const streams = report.syncState.streams.filter(s => !s.streamKey.includes(':portfolio:'));
   assert.equal(streams.length, 6);
   assert.ok(streams.every(s => s.coveredFromMs === goal && s.status === 'ok'));
+});
+
+test('HL TWAP 365 天满页不扩大覆盖，后台短页重新核对第 300 天的 STRC 切片', async t => {
+  for (const existing of [true, false]) {
+    let now = NOW;
+    let mode = 'initial';
+    const src = openAnalytics({
+      externalArbDbPath: ':memory:', now: () => now, externalArbSpacingMs: 0,
+      externalArbFetcher: async (_url, init) => {
+        if (JSON.parse(String(init?.body)).type !== 'userTwapSliceFills' || mode === 'initial') return Response.json([]);
+        const fill = { coin: 'xyz:STRC', time: NOW - 300 * DAY, tid: 9, px: '90', sz: '1', side: 'B', fee: '0', closedPnl: '6' };
+        if (mode === 'truncated') return Response.json(Array.from({ length: 2000 }, (_, tid) =>
+          ({ fill: { ...fill, coin: 'BTC', tid, time: NOW - tid } })));
+        return Response.json([{ fill }]);
+      },
+    });
+    t.after(() => src.drainClose());
+    const coord = src.externalArb!;
+    coord.addWatchWallet({ address: wallet, scopes: ['hyperliquid'], label: '合成' });
+    const sync = async (days: 180 | 365) => {
+      await coord.triggerSync({ lookbackDays: days });
+      await coord.waitForIdle!();
+      now += TEN_MIN;
+      const { report } = await coord.readReport('365d');
+      return { twap: report.syncState.streams.find(s => s.streamKey.startsWith('hl:twap:'))!, report };
+    };
+    if (existing) await sync(180);
+    mode = 'truncated';
+    const goal = now - 365 * DAY;
+    const { twap } = await sync(365);
+    assert.equal(twap.status, 'partial');
+    assert.equal(twap.coveredFromMs, existing ? NOW - 180 * DAY : 0);
+    assert.equal(twap.cursorMs, existing ? NOW : 0);
+    mode = 'recovered';
+    const result = await sync(180);
+    assert.equal(result.twap.status, 'ok');
+    assert.equal(result.twap.coveredFromMs, goal);
+    assert.equal(result.report.apyxOnchainArb.hedgeVenues[0]?.twapFillCount, 1);
+  }
+});
+
+test('HL TWAP 旧库仅有右端或遗留满页水位时重读历史，保留停机期间切片且不双计', async t => {
+  const store = new ExternalArbStore(':memory:');
+  t.after(() => store.close());
+  const hash = addressHash(wallet);
+  const key = 'hl:twap:' + hash;
+  const sync = (days: number) => syncHyperliquidAddress({
+    address: wallet, store, now: () => NOW, lookbackStartMs: NOW - days * DAY, spacingMs: 0,
+    fetcher: async (_url, init) => {
+      if (JSON.parse(String(init?.body)).type !== 'userTwapSliceFills') return Response.json([]);
+      return Response.json([50, 300].map(tid => ({ fill: {
+        coin: 'xyz:STRC', time: NOW - tid * DAY, tid, px: '90', sz: '1', side: 'B', fee: '0', closedPnl: '6',
+      } })));
+    },
+  });
+  const legacy = {
+    streamKey: key, venue: 'hyperliquid', strategy: 'shared' as const, walletHash: hash, accountRef: '合成',
+    cursorMs: NOW - 60 * DAY, cursorBlock: 0, lastAttemptAt: NOW - 60 * DAY, lastSuccessAt: NOW - 60 * DAY,
+    cooldownUntil: 0, recordCount: 0, errorSummary: null,
+  };
+  store.upsertCursor({ ...legacy, status: 'ok', truncated: false, coveredFromMs: 0 });
+  await sync(365);
+  assert.equal(store.queryVenueFills('apyx-onchain-arb', null, NOW).length, 2);
+  store.upsertCursor({ ...legacy, status: 'partial', truncated: true, coveredFromMs: NOW - 365 * DAY });
+  await sync(30);
+  assert.equal(store.getCursor(key)?.recordCount, 2);
+  assert.equal(store.queryVenueFills('apyx-onchain-arb', null, NOW).length, 2);
 });
 
 test('以太坊截断按共同安全块续读，总超时保留缺口和进度', async t => {

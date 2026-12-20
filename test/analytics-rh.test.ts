@@ -210,7 +210,7 @@ test('RH 缺历史、拒读、后页停滞、扩大窗口、归属错配与撤�
 });
 
 test('RH ANTHROPIC 第 11 个满页后空读，换页长复核末笔或继续向前，不凭空页、错位或循环声称完整', async t => {
-  for (const mode of ['end', 'more', 'missing', 'shift', 'loop', 'empty', 'conflict']) {
+  for (const mode of ['end', 'more', 'missing', 'shift', 'loop', 'empty', 'conflict', 'timeConflict']) {
     const rows = Array.from({ length: 1100 }, (_, i) => ({
       ...closed, market_id: 38, market_symbol: 'ANTHROPIC', trade_id_str: String(1100 - i),
       timestamp: NOW - DAY - Math.floor(i / 8),
@@ -228,6 +228,10 @@ test('RH ANTHROPIC 第 11 个满页后空读，换页长复核末笔或继续向
         if (mode === 'empty') return { code: 200, trades: [] };
         if (mode === 'loop') return { code: 200, trades, next_cursor: '1099' };
         if (mode === 'conflict') trades[0]!.price = '105';
+        if (mode === 'timeConflict') {
+          trades[0]!.price = '105';
+          trades[0]!.timestamp = NOW - 400 * DAY;
+        }
         if (mode === 'more') trades.push(extra);
       }
       if (mode === 'shift' && limit !== 100) trades[0] = { ...trades[0]!, trade_id_str: '123456' };
@@ -243,6 +247,24 @@ test('RH ANTHROPIC 第 11 个满页后空读，换页长复核末笔或继续向
     assert.equal(antRow.grossPnlUsd, (mode === 'more' ? 1101 : 1100) * 20);
     assert.ok(calls.filter(p => p.endsWith('/trades')).length <= 14);
   }
+});
+
+test('RH 资金费复核同号记录时间跨出窗口时保留原金额并标记缺口', async t => {
+  const rows = Array.from({ length: 100 }, (_, i) => ({ ...payment, funding_id: 100 - i, timestamp: payment.timestamp - i }));
+  const { coord, sync } = fixture(t, (path, q) => {
+    if (path === 'account') return { code: 200, total: 1, accounts: [account] };
+    if (path === 'trades') return { code: 200, trades: [closed] };
+    if (q.has('cursor')) return { code: 200, position_fundings: [
+      { ...rows.at(-1), timestamp: (NOW - 400 * DAY) / 1000, change: '1000' },
+    ] };
+    const limit = Number(q.get('limit'));
+    return { code: 200, position_fundings: rows.slice(0, limit), next_cursor: limit === 99 ? 'tail' : null };
+  }, true);
+  await sync(365);
+  const { antRow, report } = await coord.readReport('365d');
+  assert.equal(antRow.dataQuality, 'partial');
+  assert.equal(antRow.fundingUsd, -125);
+  assert.equal(report.syncState.streams.find(s => s.streamKey.includes(':positionFunding:'))?.status, 'error');
 });
 
 test('RH 扩窗先遇账户限流，自动重试跨过 44 页预算仍能复核整页终点', async t => {

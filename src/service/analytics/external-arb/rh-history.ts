@@ -218,7 +218,11 @@ export async function syncRhMarket(target: RhMarket, opts: HistoryOptions): Prom
           if (at > oldest) throw new Error('invalid_order');
           if (at < oldest) boundary.clear();
           oldest = at;
-          if (at < lower || at > upper) continue;
+          if (at < lower || at > upper) {
+            // 同一编号的时间若从窗口内变为窗口外，不能用这条矛盾证据证明已读过左界。
+            if (seen.has(rowKey(row))) throw new Error('conflicting_timestamp');
+            continue;
+          }
           seen.add(rowKey(row));
           boundary.add(rowKey(row));
         }

@@ -864,6 +864,15 @@ export async function syncEthereumAddress(opts: EthereumSyncOptions): Promise<vo
       });
     }
 
+    const truncated = incomplete.length > 0 || nftFailed;
+    const nextCursorBlock = nftFailed ? 0 : incomplete.length ? safeEnd
+      : Math.max(tokenRes.maxBlock, txRes.maxBlock, nftRes.maxBlock);
+    return { tokenTransfers, normalTxs, nftTransfers, nextCursorBlock, truncated, nftFailed, nftErrorMsg };
+  };
+
+  // 近期的单边 USDC 流水、LP NFT 归属可能依赖本轮才发现的早期记录。抓取顺序不决定入账顺序。
+  const saveWindow = (batch: Awaited<ReturnType<typeof readWindow>>) => {
+    const { tokenTransfers, normalTxs, nftTransfers, nextCursorBlock, truncated, nftFailed, nftErrorMsg } = batch;
     const priorHasHistory = store.hasOnchainHistory(wHash);
     const priorLpNftKeys = store.listWalletLpNftKeys(wHash);
     const discoveredNfts: Array<{ nftKey: string; protocol: string; blockNumber: number }> = [];
@@ -885,10 +894,6 @@ export async function syncEthereumAddress(opts: EthereumSyncOptions): Promise<vo
     if (built.length > 0) {
       store.upsertOnchainTxs(built);
     }
-
-    const truncated = incomplete.length > 0 || nftFailed;
-    const nextCursorBlock = nftFailed ? 0 : incomplete.length ? safeEnd
-      : Math.max(tokenRes.maxBlock, txRes.maxBlock, nftRes.maxBlock);
 
     return { nextCursorBlock, truncated, nftFailed, nftErrorMsg, count: built.length };
   };
@@ -919,7 +924,7 @@ export async function syncEthereumAddress(opts: EthereumSyncOptions): Promise<vo
         ? resume.frontier : await resolveBlock(fromMs);
       const right = await resolveBlock(coveredFromMs);
       if (right < left) throw new Error('Ethereum 回补区块范围异常');
-      const prefix = await readWindow(left, right);
+      const prefix = saveWindow(await readWindow(left, right));
       count += prefix.count;
       pending = prefix.truncated;
       if (pending) {
@@ -932,7 +937,8 @@ export async function syncEthereumAddress(opts: EthereumSyncOptions): Promise<vo
       }
     }
     // 固定一轮可验证的结束块。即使钱包没有交易，也能从本轮结束位置继续。
-    const { endBlock, head } = latest ?? await readHead();
+    const { endBlock, head: batch } = latest ?? await readHead();
+    const head = saveWindow(batch);
     const { nftFailed, nftErrorMsg } = head;
     const truncated = pending || head.truncated;
     store.upsertCursor({
@@ -943,7 +949,9 @@ export async function syncEthereumAddress(opts: EthereumSyncOptions): Promise<vo
       walletHash: wHash,
       cursorMs: truncated ? prev?.cursorMs ?? 0 : endMs,
       coveredFromMs,
-      cursorBlock: !head.truncated && endBlock !== undefined ? endBlock : Math.max(prevBlock, head.nextCursorBlock),
+      // 早期分页未闭合时，后续轮次仍需按完整归属证据重读近期区块。
+      cursorBlock: pending ? prevBlock
+        : !head.truncated && endBlock !== undefined ? endBlock : Math.max(prevBlock, head.nextCursorBlock),
       lastAttemptAt: attemptAt,
       lastSuccessAt: now(),
       cooldownUntil: 0,

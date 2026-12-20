@@ -373,23 +373,28 @@ export async function syncHyperliquidAddress(opts: HyperliquidSyncOptions): Prom
       const raw = await postHl({ type: 'userTwapSliceFills', user: address }, fetcher, signal);
       if (!Array.isArray(raw)) throw new Error('Hyperliquid userTwapSliceFills 返回格式异常');
       const parsed: VenueFillRow[] = [];
-      const from = Math.min(lookbackStartMs, store.historyResume(`hl:twap:${wHash}`)?.fromMs ?? lookbackStartMs);
-      const covered = prev?.coveredFromMs || from;
+      const queued = store.historyResume(`hl:twap:${wHash}`);
+      const covered = prev?.coveredFromMs || 0;
+      const from = Math.min(lookbackStartMs, queued?.fromMs ?? lookbackStartMs,
+        prev?.truncated && covered ? covered : lookbackStartMs);
+      // 切片列表没有分页。旧库下界未知或上次满页时，重新核对目标内的切片，仍按 tid 去重。
+      const recheck = Boolean(queued || prev?.truncated || !covered);
       const recent = prev?.cursorMs ? prev.cursorMs - OVERLAP_MS : from;
       let maxTs = prev?.cursorMs ?? 0;
       for (const item of raw) {
         const row = parseHlFill(item, wHash, accountRef, 'twap_slice');
-        if (row && (row.tsMs >= recent || (row.tsMs >= from && row.tsMs < covered))) {
+        if (row && (row.tsMs >= recent || (row.tsMs >= from && (recheck || row.tsMs < covered)))) {
           parsed.push(row);
           if (row.tsMs > maxTs) maxTs = row.tsMs;
         }
       }
       if (parsed.length > 0) store.upsertVenueFills(parsed);
+      const truncated = raw.length >= FILLS_PAGE_CAP;
       return {
         recordCount: parsed.length,
-        nextCursorMs: Math.max(maxTs, now()),
-        nextCoveredFromMs: Math.min(covered, from),
-        truncated: raw.length >= FILLS_PAGE_CAP,
+        nextCursorMs: truncated ? prev?.cursorMs ?? 0 : Math.max(maxTs, now()),
+        nextCoveredFromMs: truncated ? covered : Math.min(covered || from, from),
+        truncated,
       };
     });
 

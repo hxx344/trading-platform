@@ -509,7 +509,7 @@ export const ExternalArbPanel = memo(function ExternalArbPanel({
                     <span className="an-ext-stat-val">{formatInt(data.antArb.summary.tradeCount)}</span>
                     <span className="an-ext-stat-sub">
                       {[...new Set(data.antArb.venues.filter(v => (v.regularFillCount ?? 0) + (v.twapFillCount ?? 0) > 0)
-                        .map(v => v.label))].join('、') || '所选时段暂无成交'}
+                        .map(v => v.label))].join('、') || (data.antArb.summary.tradeCount === null ? '成交笔数未核实' : '所选时段暂无成交')}
                     </span>
                   </article>
                 </div>

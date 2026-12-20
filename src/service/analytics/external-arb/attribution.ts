@@ -1150,17 +1150,20 @@ export function buildExternalArbReport(input: BuildExternalArbReportInput): {
   }));
 
   const streams = new Map(activeStreams.map(s => [s.streamKey, s]));
-  const rhAccountGap = [...(activeScopes?.lighter ?? [])].some(hash =>
-    streams.get(`rh-lighter:account:${hash}`)?.status !== 'ok');
+  const rhAccountReady = (hash: string | null) => {
+    const account = streams.get(`rh-lighter:account:${hash}`);
+    return account?.status === 'ok' && account.lastSuccessAt !== null && account.cursorMs >= (windowStartMs ?? 0);
+  };
+  const rhAccountGap = [...(activeScopes?.lighter ?? [])].some(hash => !rhAccountReady(hash));
   const rhGaps = new Map<string, Set<typeof RH_HISTORY[number]>>();
   for (const snapshot of activeSnapshots) {
     if (snapshot.venue !== 'rh-lighter') continue;
     for (const kind of RH_HISTORY) {
       const key = rhStreamKey(snapshot, kind);
       const stream = streams.get(key);
-      if (streams.get(`rh-lighter:account:${snapshot.walletHash}`)?.status === 'ok'
+      if (rhAccountReady(snapshot.walletHash)
           && stream?.status === 'ok' && !stream.truncated && stream.lastSuccessAt !== null
-          && (stream.coveredFromMs ?? 0) <= (windowStartMs ?? 0)) continue;
+          && (stream.coveredFromMs ?? 0) <= (windowStartMs ?? 0) && stream.cursorMs >= (windowStartMs ?? 0)) continue;
       const gaps = rhGaps.get(snapshot.symbol) ?? new Set();
       gaps.add(kind);
       rhGaps.set(snapshot.symbol, gaps);
@@ -1207,13 +1210,14 @@ export function buildExternalArbReport(input: BuildExternalArbReportInput): {
       ? 'partial'
       : 'complete';
 
+  const missingTradeCount = !antAgg.fillCount && (rhAccountGap || [...rhGaps.values()].some(gaps => gaps.has('trades')));
   const antSummary: ExternalArbStrategySummary = {
     enabled: antEnabled,
     grossPnlUsd: antEnabled ? antAgg.grossPnlUsd : null,
     feesUsd: antEnabled ? antAgg.feesUsd : null,
     fundingUsd: antEnabled ? antAgg.fundingUsd : null,
     netPnlUsd: antEnabled ? antAgg.netPnlUsd : null,
-    tradeCount: antEnabled ? antAgg.fillCount : null,
+    tradeCount: antEnabled && !missingTradeCount ? antAgg.fillCount : null,
     dataQuality: antQuality,
     notes: antNotes,
   };

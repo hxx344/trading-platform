@@ -39,6 +39,7 @@ function fixture(t: TestContext, reply: (path: string, params: URLSearchParams) 
     externalArbFetcher: async (url, init) => {
       const u = new URL(String(url));
       calls.push(u.hostname + u.pathname);
+      if (u.hostname === 'api.hyperliquid.xyz') return Response.json([]);
       assert.equal(init?.method, 'GET');
       assert.equal(init?.redirect, 'manual');
       assert.equal(init?.headers, undefined);
@@ -153,7 +154,10 @@ test('RH 缺历史、拒读、后页停滞、扩大窗口、归属错配与撤�
   assert.equal((await coord.readReport('30d')).report.antArb.venues[0]?.grossPnlUsd, null);
   phase = 'wrongSide';
   await sync();
-  assert.equal((await coord.readReport('30d')).antRow.grossPnlUsd, null);
+  const missingTrades = (await coord.readReport('30d')).antRow;
+  assert.equal(missingTrades.grossPnlUsd, null);
+  assert.equal(missingTrades.tradeCount, null, '收到资金费但成交未核全时不能显示零笔');
+  assert.equal(missingTrades.fundingUsd, -1.25);
   phase = 'stuck';
   await sync();
   const cut = (await coord.readReport('30d')).report;
@@ -214,4 +218,72 @@ test('RH 减仓缺盈亏、未知手续费与未返回资金费不能按零计�
   assert.equal(row.fundingUsd, null);
   assert.equal(row.netPnlUsd, null);
   assert.equal(row.dataQuality, 'partial');
+});
+
+test('RH 资金费合约字段矛盾、同号金额冲突或成交跨页冲突时保留原证据并降级', async t => {
+  let phase = 'symbol';
+  // 后续同步只把最近 10 分钟当作重叠区，冲突记录必须落在重读区内。
+  const recentFill = { ...closed, timestamp: NOW - 30_000 };
+  const recentFunding = { ...payment, timestamp: NOW / 1000 - 30 };
+  const { coord, sync } = fixture(t, (path, q) => {
+    if (path === 'account') return { code: 200, total: 1, accounts: [account] };
+    if (path === 'trades') {
+      if (phase === 'crossPage') return q.has('cursor')
+        ? { code: 200, trades: [{ ...recentFill, bid_account_pnl: '8888' }] }
+        : { code: 200, trades: [recentFill], next_cursor: 'conflict' };
+      return { code: 200, trades: [recentFill] };
+    }
+    const rows = phase === 'symbol' ? [{ ...payment, market_symbol: 'BTC' }]
+      : phase === 'spot' ? [{ ...payment, market_kind: 'spot' }]
+      : phase === 'samePage' ? [payment, { ...payment, change: '100' }]
+      : phase === 'nextSync' ? [{ ...recentFunding, change: '123' }]
+      : [recentFunding, recentFunding];
+    return { code: 200, position_fundings: rows };
+  }, true);
+  for (phase of ['symbol', 'spot', 'samePage']) {
+    await sync();
+    const { antRow } = await coord.readReport('7d');
+    assert.equal(antRow.dataQuality, 'partial');
+    assert.equal(antRow.fundingUsd, null);
+    assert.equal(antRow.netPnlUsd, null);
+  }
+  phase = 'ok';
+  await sync();
+  const known = (await coord.readReport('7d')).antRow;
+  assert.equal(known.dataQuality, 'complete');
+  assert.equal(known.fundingUsd, -1.25);
+  for (phase of ['nextSync', 'crossPage']) {
+    await sync();
+    const { antRow } = await coord.readReport('7d');
+    assert.equal(antRow.dataQuality, 'partial');
+    assert.equal(antRow.fundingUsd, -1.25);
+    assert.equal(antRow.grossPnlUsd, 20);
+    assert.equal(antRow.tradeCount, 1);
+  }
+});
+
+test('RH 账户或流水同步终点早于整个窗口时，其他场所的近期成交不能把 ANT 标成完整', async t => {
+  const { coord, sync, advance, dir } = fixture(t, path => {
+    if (path === 'account') return { code: 200, total: 1, accounts: [account] };
+    if (path === 'trades') return { code: 200, trades: [closed] };
+    return { code: 200, position_fundings: [payment] };
+  }, true);
+  await sync();
+  advance(10 * DAY);
+  const db = new ExternalArbStore(join(dir, EXTERNAL_ARB_DB_FILE));
+  try {
+    const source = db.queryVenueFills('ant-arb', null, NOW)[0]!;
+    db.upsertVenueFills([{
+      ...source, fillKey: 'hl:recent', venue: 'hyperliquid', symbol: 'io:ANTH', tsMs: NOW + 9 * DAY,
+    }]);
+  } finally { db.close(); }
+  coord.addWatchWallet({ address: wallet, scopes: ['hyperliquid'], label: 'HL' });
+  for (const refreshAccountOnly of [false, true]) {
+    if (refreshAccountOnly) await sync(30, 'apyx-onchain-arb');
+    const { antRow, report } = await coord.readReport('7d');
+    assert.equal(antRow.tradeCount, 1);
+    assert.equal(antRow.dataQuality, 'partial');
+    assert.ok(report.warnings.some(w => w.includes('Lighter RH')));
+    assert.equal(report.antArb.venues.find(v => v.venue === 'rh-lighter')?.regularFillCount, null);
+  }
 });

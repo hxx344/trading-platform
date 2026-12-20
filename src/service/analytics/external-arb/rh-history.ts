@@ -42,9 +42,7 @@ function trade(raw: JsonObj, target: RhMarket, key: string, tsMs: number): Venue
   const buy = id(raw.bid_account_id) === String(account);
   const sell = id(raw.ask_account_id) === String(account);
   const qty = decimal(raw.size), price = decimal(raw.price);
-  if (buy === sell || typeof raw.is_maker_ask !== 'boolean' || !qty || qty < 0 || !price || price < 0
-      || (raw.market_symbol !== undefined && raw.market_symbol !== symbol)
-      || (raw.market_kind !== undefined && raw.market_kind !== 'perps' && raw.market_kind !== 'perp')) {
+  if (buy === sell || typeof raw.is_maker_ask !== 'boolean' || !qty || qty < 0 || !price || price < 0) {
     throw new Error('invalid_trade');
   }
   const role = sell === raw.is_maker_ask ? 'maker' : 'taker';
@@ -137,19 +135,25 @@ export async function syncRhMarket(target: RhMarket, opts: HistoryOptions): Prom
         const fills: VenueFillRow[] = [], fundings: VenueFundingRow[] = [];
         const countBefore = seen.size;
         for (const raw of rows) {
-          if (!isObj(raw) || id(raw.market_id) !== String(market)) throw new Error('wrong_market');
+          if (!isObj(raw) || id(raw.market_id) !== String(market)
+              || (raw.market_symbol !== undefined && raw.market_symbol !== snapshot.symbol)
+              || (raw.symbol !== undefined && raw.symbol !== snapshot.symbol)
+              || (raw.market_kind !== undefined && raw.market_kind !== 'perps' && raw.market_kind !== 'perp')) {
+            throw new Error('wrong_market');
+          }
           const at = timestamp(raw.timestamp);
           if (at > oldest) throw new Error('invalid_order');
           oldest = at;
           if (kind === 'trades') {
             const row = trade(raw, target, streamKey, at);
             if (at < start || at > end) continue;
-            if (!seen.has(row.fillKey)) fills.push(row);
+            // seen 仅判断翻页进度，同号记录交给账本逐条核对，避免静默跳过冲突金额。
+            fills.push(row);
             seen.add(row.fillKey);
           } else {
             const row = funding(raw, target, streamKey, at);
             if (at < start || at > end) continue;
-            if (!seen.has(row.fundingKey)) fundings.push(row);
+            fundings.push(row);
             seen.add(row.fundingKey);
           }
         }

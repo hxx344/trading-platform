@@ -466,11 +466,18 @@ export class ExternalArbStore {
           ELSE 'both'
         END,
         credential_rev = COALESCE(excluded.credential_rev, venue_fills.credential_rev)
+      WHERE excluded.venue != 'rh-lighter' OR (
+        venue_fills.venue = excluded.venue AND venue_fills.wallet_hash = excluded.wallet_hash
+        AND venue_fills.symbol = excluded.symbol AND venue_fills.side = excluded.side
+        AND venue_fills.qty = excluded.qty AND venue_fills.price = excluded.price AND venue_fills.ts_ms = excluded.ts_ms
+        AND (venue_fills.realized_pnl_usd IS NULL OR excluded.realized_pnl_usd IS NULL OR venue_fills.realized_pnl_usd = excluded.realized_pnl_usd)
+        AND (venue_fills.fee_usd IS NULL OR excluded.fee_usd IS NULL OR venue_fills.fee_usd = excluded.fee_usd)
+      )
     `);
     this.db.exec('BEGIN IMMEDIATE');
     try {
       for (const r of rows) {
-        stmt.run(
+        const result = stmt.run(
           r.fillKey,
           r.strategy,
           r.venue,
@@ -489,6 +496,7 @@ export class ExternalArbStore {
           r.tsMs,
           r.credentialRev,
         );
+        if (!result.changes) throw new Error('rh_fill_conflict');
       }
       this.db.exec('COMMIT');
       return rows.length;
@@ -507,11 +515,16 @@ export class ExternalArbStore {
       ON CONFLICT(funding_key) DO UPDATE SET
         amount_usd = COALESCE(excluded.amount_usd, venue_funding.amount_usd),
         credential_rev = COALESCE(excluded.credential_rev, venue_funding.credential_rev)
+      WHERE excluded.venue != 'rh-lighter' OR (
+        venue_funding.venue = excluded.venue AND venue_funding.wallet_hash = excluded.wallet_hash
+        AND venue_funding.symbol = excluded.symbol AND venue_funding.ts_ms = excluded.ts_ms
+        AND venue_funding.amount_usd IS excluded.amount_usd
+      )
     `);
     this.db.exec('BEGIN IMMEDIATE');
     try {
       for (const r of rows) {
-        stmt.run(
+        const result = stmt.run(
           r.fundingKey,
           r.strategy,
           r.venue,
@@ -523,6 +536,7 @@ export class ExternalArbStore {
           r.tsMs,
           r.credentialRev,
         );
+        if (!result.changes) throw new Error('rh_funding_conflict');
       }
       this.db.exec('COMMIT');
       return rows.length;

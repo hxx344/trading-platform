@@ -173,7 +173,7 @@ async function resolvePendingOrder(
       // 成交推送可能领先查询。仅按已绑定的原号撤余，仍等终态核账后才对冲。
       const known = book.evidence.pendingId;
       if (korea && known && !book.evidence.pendingIdentityConflict && !cancelAttempts &&
-          (book.evidence.pendingPositive || opts?.shouldStop?.() || now() >= deadline)) {
+          (book.evidence.pendingPositive || now() >= deadline)) {
         cancelAttempts++;
         lastCancelAt = now();
         cancelNextAt = lastCancelAt + 1000;
@@ -619,11 +619,7 @@ export async function executePairBatch(runtime: Runtime): Promise<{ retryAfterMs
       }, {
         ...(makerMode ? { waitMs: Math.min(MAKER_TTL_MS, (job.plan.korea?.maxNakedSec ?? 45) * 1000) } : {}),
         cancelBy: korea && opening && plan.korea ? pricing.expiresAt : undefined,
-        shouldStop: () => {
-          // 条件挂单不跨过当前盘口、账户和基差的有效期，重挂要重新计算。
-          if (korea && opening && plan.korea && now() >= pricing.expiresAt) reprice = true;
-          return notRunning() || reprice || streamLost;
-        },
+        shouldStop: () => notRunning() || reprice || streamLost,
         sleep: sleepInterruptible,
       });
     } catch (error) {
@@ -662,6 +658,8 @@ export async function executePairBatch(runtime: Runtime): Promise<{ retryAfterMs
 
     const filledFirst = new D(orderFirst.filled);
     if (filledFirst.isZero()) {
+      // 到期先撤后查可能直接读到终态。仅在零成交核清后允许重新定价。
+      if (korea && opening && plan.korea && !notRunning() && now() >= pricing.expiresAt) reprice = true;
       book.update(s => {
         const stopped = wantStopped();
         const chase = (job.chaseCount ?? 0) + 1;

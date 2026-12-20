@@ -2596,7 +2596,7 @@ test('KORU/EWY 挂单部分成交立即撤余，反向挂单守每批上限，�
         },
         async lookup(intent) {
           const order = orders.get(intent.text);
-          if (mode === 'funding' && now > start + 50 && !canceled && order) {
+          if (mode === 'funding' && now >= start + 50 && !canceled && order) {
             return { ...order, terminal: true, status: 'FILLED', filled: intent.qty, average: intent.price };
           }
           if (mode === 'late-ws' && order && !order.terminal && !canceled) {
@@ -2622,6 +2622,7 @@ test('KORU/EWY 挂单部分成交立即撤余，反向挂单守每批上限，�
     }
     if (mode === 'funding') {
       assert.ok(canceled);
+      assert.equal(book.state.job?.chaseCount, 1);
       assert.equal(sent.length, 1);
       assert.equal(book.state.job?.pending, null);
       continue;

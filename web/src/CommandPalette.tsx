@@ -34,8 +34,18 @@ export const CommandPalette = memo(function CommandPalette({
   const dialogRef = useRef<HTMLDialogElement>(null);
   const inputRef = useRef<HTMLInputElement>(null);
   const openerRef = useRef<HTMLElement | null>(null);
+  const focusRafRef = useRef<number | null>(null);
   const openRef = useRef(open);
   openRef.current = open;
+
+  const cancelFocusRaf = useCallback(() => {
+    if (focusRafRef.current !== null) {
+      cancelAnimationFrame(focusRafRef.current);
+      focusRafRef.current = null;
+    }
+  }, []);
+
+  useEffect(() => cancelFocusRaf, [cancelFocusRaf]);
 
   const [query, setQuery] = useState('');
   const [activeIndex, setActiveIndex] = useState(0);
@@ -49,17 +59,21 @@ export const CommandPalette = memo(function CommandPalette({
   const activeItem = safeIndex >= 0 ? matches[safeIndex]! : null;
 
   const closePalette = useCallback((restoreFocus: boolean) => {
+    cancelFocusRaf();
     const dlg = dialogRef.current;
     if (dlg?.open) dlg.close();
     onOpenChange(false);
     if (restoreFocus && openerRef.current && typeof openerRef.current.focus === 'function') {
       const target = openerRef.current;
       openerRef.current = null;
-      requestAnimationFrame(() => target.focus({ preventScroll: true }));
+      focusRafRef.current = requestAnimationFrame(() => {
+        focusRafRef.current = null;
+        if (!openRef.current) target.focus({ preventScroll: true });
+      });
     } else {
       openerRef.current = null;
     }
-  }, [onOpenChange]);
+  }, [cancelFocusRaf, onOpenChange]);
 
   const executeItem = useCallback((item: CommandPaletteItem) => {
     closePalette(false);
@@ -105,17 +119,21 @@ export const CommandPalette = memo(function CommandPalette({
     const dlg = dialogRef.current;
     if (!dlg) return;
     if (open) {
+      cancelFocusRaf();
       setQuery('');
       setActiveIndex(0);
       if (!openerRef.current && document.activeElement instanceof HTMLElement) {
         openerRef.current = document.activeElement;
       }
       if (!dlg.open) dlg.showModal();
-      requestAnimationFrame(() => inputRef.current?.focus());
+      focusRafRef.current = requestAnimationFrame(() => {
+        focusRafRef.current = null;
+        inputRef.current?.focus();
+      });
     } else if (dlg.open) {
       dlg.close();
     }
-  }, [open]);
+  }, [open, cancelFocusRaf]);
 
   // 路由切换时确保关闭
   useEffect(() => {

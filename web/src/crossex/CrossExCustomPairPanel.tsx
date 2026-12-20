@@ -21,9 +21,11 @@ function useCatalogSearch(venue: Venue, query: string, refreshNonce: number) {
   const [stale, setStale] = useState(false);
   useEffect(() => {
     const ctrl = new AbortController();
+    setStale(false);
     const timer = setTimeout(async () => {
       setLoading(true);
       setError(null);
+      setStale(false);
       try {
         const qs = new URLSearchParams({ venue, limit: '80' });
         if (query.trim()) qs.set('q', query.trim());
@@ -36,6 +38,8 @@ function useCatalogSearch(venue: Venue, query: string, refreshNonce: number) {
         setStale(Boolean(res.stale));
       } catch (err) {
         if (!ctrl.signal.aborted) {
+          setItems([]);
+          setStale(false);
           setError(err instanceof Error ? err.message : '读取合约目录失败');
         }
       } finally {
@@ -134,12 +138,16 @@ export function CrossExCustomPairPanel({
       setCustomErr(`配比须为 0 至 ${PAIR_RATIO_MAX} 之间的正数`);
       return;
     }
+    const [rawWhole = '0', rawFrac = ''] = cleanRatio.split('.');
+    const normWhole = rawWhole.replace(/^0+(?=\d)/, '');
+    const normFrac = rawFrac.replace(/0+$/, '');
+    const canonicalRatio = normFrac ? `${normWhole}.${normFrac}` : normWhole;
     const next: PairConfig = {
-      id: `custom-${legA.symbol}-${legA.side}-${legB.symbol}-${legB.side}-${ratioMode}-${cleanRatio}`,
+      id: `custom-${legA.symbol}-${legA.side}-${legB.symbol}-${legB.side}-${ratioMode}-${canonicalRatio}`,
       legA: { venue: legA.venue, symbol: legA.symbol, side: legA.side },
       legB: { venue: legB.venue, symbol: legB.symbol, side: legB.side },
       ratioMode,
-      ratio: cleanRatio,
+      ratio: canonicalRatio,
     };
     const matched = PAIR_PRESETS.find(p => samePair(p, next));
     setCustomErr(null);

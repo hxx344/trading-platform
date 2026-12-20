@@ -1,4 +1,5 @@
 // 除息套利页纯函数表单校验、格式化与排序逻辑（无 DOM 依赖，便于 web/test 离线单测）。
+import { formatGroupedDecimalFast } from '../shared/fast-format.ts';
 import type {
   ExDivAutoRule, ExDivBinanceSource, ExDivEventInput, ExDivEventRowView, ExDivJob, ExDivMode, ExDivPath,
   ExDivSettings, ExDivSide, ExDivWarningCode, KoruMarketMetrics, KoruMonitorView, KoruRebalanceAdvice,
@@ -74,21 +75,27 @@ export function formatCountdown(msToCutoff: number): string {
   return msToCutoff >= 0 ? `距切价 ${body}` : `已过切价 ${body}`;
 }
 
+const EN_INT_SHARES_FMT = new Intl.NumberFormat('en-US', { maximumFractionDigits: 0 });
+
 export function formatBp(bp: number): string {
-  const sign = bp > 0 ? '+' : '';
-  return `${sign}${bp.toFixed(1)} bp`;
+  const fixed = Math.abs(bp).toFixed(1);
+  if (Number(fixed) === 0) return `${fixed} bp`;
+  return `${bp > 0 ? '+' : '-'}${fixed} bp`;
 }
 
 export function formatUsd(v: number | null | undefined): string {
   if (v === null || v === undefined || !Number.isFinite(v)) return '—';
-  const sign = v > 0 ? '+' : v < 0 ? '-' : '';
-  return `${sign}$${Math.abs(v).toFixed(2)}`;
+  const fixed = Math.abs(v).toFixed(2);
+  if (Number(fixed) === 0) return `$${fixed}`;
+  const sign = v > 0 ? '+' : '-';
+  return `${sign}$${fixed}`;
 }
 
 export function formatUsd4(v: number | null | undefined): string {
   if (v === null || v === undefined || !Number.isFinite(v)) return '—';
-  const sign = v < 0 ? '-' : '';
-  return `${sign}$${Math.abs(v).toFixed(4)}`;
+  const fixed = Math.abs(v).toFixed(4);
+  const sign = v < 0 && Number(fixed) !== 0 ? '-' : '';
+  return `${sign}$${fixed}`;
 }
 
 export function formatBpOptional(bp: number | null | undefined): string {
@@ -98,18 +105,22 @@ export function formatBpOptional(bp: number | null | undefined): string {
 
 export function formatSignedPct(pct: number | null | undefined): string {
   if (pct === null || pct === undefined || !Number.isFinite(pct)) return '—';
-  const sign = pct > 0 ? '+' : '';
-  return `${sign}${pct.toFixed(2)}%`;
+  const fixed = Math.abs(pct).toFixed(2);
+  if (Number(fixed) === 0) return `${fixed}%`;
+  return `${pct > 0 ? '+' : '-'}${fixed}%`;
 }
 
 export function formatBpAsPct(bp: number | null | undefined): string {
   if (bp === null || bp === undefined || !Number.isFinite(bp)) return '—';
-  return `${(bp / 100).toFixed(2)}%`;
+  const fixed = (bp / 100).toFixed(2);
+  return `${Number(fixed) === 0 ? '0.00' : fixed}%`;
 }
 
 export function formatIntegerShares(shares: number | null | undefined): string {
   if (shares === null || shares === undefined || !Number.isFinite(shares)) return '—';
-  return Math.round(shares).toLocaleString('en-US');
+  const rounded = Math.round(shares);
+  const normalized = Object.is(rounded, -0) ? 0 : rounded;
+  return formatGroupedDecimalFast(normalized, 0, 0, EN_INT_SHARES_FMT);
 }
 
 export function formatKoruFreshness(monitor: KoruMonitorView): { tone: 'ok' | 'warn' | 'muted-pill'; label: string } {

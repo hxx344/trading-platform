@@ -44,7 +44,15 @@ function bookTime(at?: number) {
 const WS_LIMIT: Partial<Record<Venue, number>> = { GATE: 100, BINANCE: 20, OKX: 5, BYBIT: 50, HYPERLIQUID: 20 };
 
 function topSpread(sell?: string, buy?: string) {
-  return sell && buy ? new Decimal(sell).minus(buy).times(10000).div(buy).toFixed(8) : undefined;
+  if (!sell || !buy) return undefined;
+  try {
+    const s = new Decimal(sell);
+    const b = new Decimal(buy);
+    if (!s.isFinite() || !b.isFinite() || b.lte(0) || s.lte(0)) return undefined;
+    return s.minus(b).times(10000).div(b).toFixed(8);
+  } catch {
+    return undefined;
+  }
 }
 
 export function Quotes({ market, pricing, now, short, feeBps, retired, preview, pair, emptyAmount, marketOnly, mainSymbol }: {

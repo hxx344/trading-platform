@@ -131,9 +131,14 @@ export function ChainArbScan({ assetEnabled, onReview, onExpired }: { assetEnabl
   );
   useEffect(() => {
     if (!Number.isFinite(nextDeadline)) return;
-    const timer = setTimeout(() => tick(n => n + 1), Math.max(0, Math.ceil(nextDeadline - performance.now())));
+    const remaining = nextDeadline - performance.now();
+    if (remaining <= 0) {
+      const timer = setTimeout(() => tick(n => n + 1), 1);
+      return () => clearTimeout(timer);
+    }
+    const timer = setTimeout(() => tick(n => n + 1), Math.max(1, Math.ceil(remaining)));
     return () => clearTimeout(timer);
-  }, [nextDeadline]);
+  }, [nextDeadline, bandTick]);
   const settingsRef = view?.settings;
   const review = useCallback(
     (row: ScanRow) => { if (settingsRef) onReview(venueScanForm(settingsRef, row.venue ?? 'gate'), row); },

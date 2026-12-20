@@ -55,12 +55,14 @@ function Quote({ query, onExpired }: { query: Query; onExpired: () => void }) {
   const read = useLiveResource(path, { intervalMs: 10_000, read: load, onExpired });
   const data = read.data?.view;
   const deadline = read.data?.deadline ?? 0;
-  const [, tick] = useState(0);
+  const [expiryTick, tick] = useState(0);
   useEffect(() => {
     if (!deadline) return;
-    const timer = setTimeout(() => tick(value => value + 1), Math.max(0, Math.ceil(deadline - performance.now())));
+    const remaining = deadline - performance.now();
+    if (remaining <= 0) return;
+    const timer = setTimeout(() => tick(value => value + 1), Math.max(1, Math.ceil(remaining)));
     return () => clearTimeout(timer);
-  }, [deadline]);
+  }, [deadline, expiryTick]);
   const failure = readFailure(read);
   if (failure) return <StatePanel kind="error" title="读取报价失败" detail={failure} />;
   if (read.status === 'paused') return <StatePanel kind="empty" title="报价刷新已暂停" />;

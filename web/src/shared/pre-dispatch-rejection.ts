@@ -3,7 +3,7 @@ import { StepUpCancelledError, StepUpUnavailableError } from './step-up-client.t
 
 // 命中网关前置鉴权 / CSRF / 只读令牌 / 二次校验门禁时，请求在进入任何业务执行器前已被拦截（src/http.ts），
 // 从未写入领域账本或派发至外部交易所，应立即释放本地待核对槽位并原样透传错误，防止自锁（P1-1 / P1-9 / #85 P1-4）。
-const PRE_DISPATCH_FORBIDDEN_CODES = new Set(['step_up_required', 'csrf', 'read_only']);
+const PRE_DISPATCH_FORBIDDEN_CODES = new Set(['step_up_required', 'totp_file_invalid', 'csrf', 'read_only']);
 
 export function isPreDispatchAuthRejection(error: unknown): boolean {
   if (error instanceof StepUpCancelledError || error instanceof StepUpUnavailableError) return true;

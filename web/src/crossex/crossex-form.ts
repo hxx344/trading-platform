@@ -13,6 +13,7 @@ import {
 import { computePricing, evaluatePricing, leverageCheck, positionIM, qtyForAmount, type Pricing, type PricingBase } from '../../../src/crossex/pricing.ts';
 export { estimatePairBatchUsd };
 import Decimal from '../../../src/vendor/decimal.mjs';
+import { formatGroupedDecimalFast } from '../shared/fast-format.ts';
 
 export const VENUE: Record<Venue, string> = {
   GATE: 'Gate',
@@ -1780,9 +1781,24 @@ export function toPlan(draft: Draft, market: State['market'], account: Account |
   };
 }
 
+const zhMaxFormatters = new Map<number, Intl.NumberFormat>();
+
+function getZhMaxFormatter(digits: number): Intl.NumberFormat {
+  let fmt = zhMaxFormatters.get(digits);
+  if (!fmt) {
+    fmt = new Intl.NumberFormat('zh-CN', { maximumFractionDigits: digits });
+    zhMaxFormatters.set(digits, fmt);
+  }
+  return fmt;
+}
+
 export function num(value: string | number | undefined | null, digits = 4): string {
-  if (value == null || value === '' || !Number.isFinite(Number(value))) return '—';
-  return Number(value).toLocaleString('zh-CN', { maximumFractionDigits: digits });
+  if (value == null || (typeof value === 'string' && value.trim() === '')) return '—';
+  const parsed = typeof value === 'number' ? value : Number(value);
+  if (!Number.isFinite(parsed)) return '—';
+  const d = Number.isInteger(digits) && digits >= 0 && digits <= 20 ? digits : 4;
+  const normalized = Math.abs(parsed) < 0.5 * 10 ** -d ? 0 : parsed;
+  return formatGroupedDecimalFast(normalized, 0, d, getZhMaxFormatter(d));
 }
 
 export function formatDecimal(

@@ -14,13 +14,29 @@ export const sideName = (side: string | null | undefined): string => side === 'l
 export const METHOD_LABEL: Record<RebalanceMethod, string> = { reduce: '减仓调平', add: '加仓调平' };
 
 const DECIMAL = /^(-?)(\d+)(?:\.(\d+))?$/;
+
+function numberToPlainDecimal(num: number): string {
+  if (!Number.isFinite(num)) return '';
+  const direct = String(num);
+  if (DECIMAL.test(direct)) return direct;
+  const sci = /^([+-]?)(\d+)(?:\.(\d+))?[eE]([+-]?\d+)$/.exec(direct);
+  if (!sci) return '';
+  const neg = sci[1] === '-' ? '-' : '';
+  const digits = sci[2]! + (sci[3] ?? '');
+  const exp = Number(sci[4]);
+  const point = sci[2]!.length + exp;
+  if (point <= 0) return `${neg}0.${'0'.repeat(-point)}${digits}`;
+  if (point >= digits.length) return `${neg}${digits}${'0'.repeat(point - digits.length)}`;
+  return `${neg}${digits.slice(0, point)}.${digits.slice(point)}`;
+}
+
 /**
  * A USDT amount or a percent at two decimals, rounded half away from zero on the decimal string itself (the same rule as
  * the Feishu balance alert), so a large amount keeps every digit. Anything that is not a plain decimal gives '—'.
  */
 export function fixed2(value: string | number | null | undefined): string {
   if (value === null || value === undefined) return '—';
-  const text = typeof value === 'number' ? (Number.isFinite(value) ? String(value) : '') : value.trim();
+  const text = typeof value === 'number' ? numberToPlainDecimal(value) : value.trim();
   const match = DECIMAL.exec(text);
   if (!match) return '—';
   const [, sign, whole, fraction = ''] = match;

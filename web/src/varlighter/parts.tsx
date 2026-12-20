@@ -78,14 +78,30 @@ export const stampText = (time: number) => new Date(time).toLocaleString([], { m
 export const stampMsText = (time: number) => new Date(time).toLocaleString([], { month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit', second: '2-digit', fractionalSecondDigits: 3 });
 
 
+function finiteMinMax(values: readonly (number | null)[], includeZero: boolean): { min: number; max: number; count: number } {
+  let min = includeZero ? 0 : Infinity;
+  let max = includeZero ? 0 : -Infinity;
+  let count = 0;
+  for (let i = 0; i < values.length; i++) {
+    const v = values[i];
+    if (v !== null && Number.isFinite(v)) {
+      if (v < min) min = v;
+      if (v > max) max = v;
+      count++;
+    }
+  }
+  return { min, max, count };
+}
+
 const EQUITY_LAYERS: PlotLayer[] = [{ kind: 'line', key: 'net', color: 'var(--accent)', width: 1.75, active: true, step: true }];
 /** 累计净盈亏（每笔平仓后的值，按平仓时刻跳变）。 */
 export function EquityChart({ points, label }: { points: readonly { t: number; net: number }[]; label: string }) {
   const rows = useMemo(() => points.map(point => ({ time: point.t, net: point.net })), [points]);
   if (rows.length < 2) return null;
   const from = rows[0]!.time, to = rows.at(-1)!.time;
-  const values = rows.map(row => row.net);
-  const axis = niceAxis(Math.min(0, ...values), Math.max(0, ...values));
+  const bounds = finiteMinMax(rows.map(row => row.net), true);
+  if (bounds.count < 2) return null;
+  const axis = niceAxis(bounds.min, bounds.max);
   // 刻度间隔小于 1 美元时带小数，否则小额盈亏会显示成一排 $0。
   const step = axis.ticks.length > 1 ? Math.abs(axis.ticks[1]! - axis.ticks[0]!) : 1;
   const digits = step >= 1 ? 0 : step >= 0.1 ? 1 : 2;
@@ -105,10 +121,10 @@ export function AccountLineChart({ points, label, valueLabel, currency, zeroRef 
   zeroRef?: boolean;
 }) {
   const rows = useMemo(() => points.map(point => ({ time: point.t, value: point.value })), [points]);
-  const values = rows.flatMap(row => row.value === null ? [] : [row.value]);
-  if (rows.length < 2 || values.length < 2) return null;
+  const bounds = finiteMinMax(rows.map(row => row.value), zeroRef);
+  if (rows.length < 2 || bounds.count < 2) return null;
   const from = rows[0]!.time, to = rows.at(-1)!.time;
-  const axis = niceAxis(zeroRef ? Math.min(0, ...values) : Math.min(...values), zeroRef ? Math.max(0, ...values) : Math.max(...values));
+  const axis = niceAxis(bounds.min, bounds.max);
   const step = axis.ticks.length > 1 ? Math.abs(axis.ticks[1]! - axis.ticks[0]!) : 1;
   const digits = step >= 10 ? 0 : step >= 1 ? 1 : 2;
   const format = zeroRef ? signedCurrencyAmount : formatCurrencyAmount;

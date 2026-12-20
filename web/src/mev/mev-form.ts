@@ -5,6 +5,7 @@ import type { Settings } from '../../../src/mev/risk.ts';
 import type { OpportunityOutcome, SourceKind, TxStatus } from '../../../src/mev/store.ts';
 import type { MevSetupView, MevStateView, MevWorkerView } from '../../../src/mev/views.ts';
 import type { MevTab } from '../route-parse.ts';
+import { formatGroupedDecimalFast } from '../shared/fast-format.ts';
 
 export const MEV_BASE = '/api/mev';
 export type { MevTab };
@@ -83,14 +84,32 @@ export const shortAddress = (address: string): string => (address.length > 12 ? 
 export const explorerTx = (hash: string): string => `https://etherscan.io/tx/${hash}`;
 export const explorerAddress = (address: string): string => `https://etherscan.io/address/${address}`;
 
+const mevUsdFormatters = new Map<number, Intl.NumberFormat>();
+
+function getMevUsdFormatter(digits: number): Intl.NumberFormat {
+  let fmt = mevUsdFormatters.get(digits);
+  if (!fmt) {
+    fmt = new Intl.NumberFormat('en-US', { minimumFractionDigits: digits, maximumFractionDigits: digits });
+    mevUsdFormatters.set(digits, fmt);
+  }
+  return fmt;
+}
+
 export function usd(value: number | null | undefined, digits = 2): string {
   if (value === null || value === undefined || !Number.isFinite(value)) return '—';
-  return `${value < 0 ? '-' : ''}$${Math.abs(value).toLocaleString('en-US', { minimumFractionDigits: digits, maximumFractionDigits: digits })}`;
+  const d = Number.isInteger(digits) && digits >= 0 && digits <= 20 ? digits : 2;
+  const abs = Math.abs(value);
+  const isZero = abs < 0.5 * 10 ** -d;
+  return `${value < 0 && !isZero ? '-' : ''}$${formatGroupedDecimalFast(isZero ? 0 : abs, d, d, getMevUsdFormatter(d))}`;
 }
 export function compactUsd(value: number | null | undefined): string {
   if (value === null || value === undefined || !Number.isFinite(value)) return '—';
   const size = Math.abs(value);
-  return size >= 1e9 ? `$${(value / 1e9).toFixed(2)}B` : size >= 1e6 ? `$${(value / 1e6).toFixed(2)}M` : size >= 1e3 ? `$${(value / 1e3).toFixed(1)}k` : `$${value.toFixed(0)}`;
+  if (size >= 1e9) return `${value < 0 ? '-' : ''}$${(size / 1e9).toFixed(2)}B`;
+  if (size >= 1e6) return `${value < 0 ? '-' : ''}$${(size / 1e6).toFixed(2)}M`;
+  if (size >= 1e3) return `${value < 0 ? '-' : ''}$${(size / 1e3).toFixed(1)}k`;
+  const rounded = Math.round(value);
+  return `${rounded < 0 ? '-' : ''}$${Math.abs(rounded)}`;
 }
 export const eth = (value: number | null | undefined, digits = 6): string =>
   value === null || value === undefined || !Number.isFinite(value) ? '—' : `${value.toFixed(digits)} ETH`;

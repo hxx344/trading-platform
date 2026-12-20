@@ -318,15 +318,13 @@ export function useFlashLoopConsole({
     setAdvError(null);
     setAdvSuggestOffline(false);
     setIndepPendingOwner(null);
+    indepCtrl.invalidate('应急恢复模式已切换，独立节点快照已作废', { onlyIfActive: true });
     if (effectiveOffline) {
       setConsoleOpen(true);
-      const indepSnap = indepCtrl.getState();
-      const indepBlock = !indepSnap.stale ? indepSnap.snapshot?.blockNumber : undefined;
-      const cleanDeadline = indepBlock && indepBlock > 0 ? String(indepBlock + 15) : '';
-      setEscapeDeadlineBlock(cleanDeadline);
-      setAdvDraft(cur => (cur.deadlineBlock === cleanDeadline ? cur : { ...cur, deadlineBlock: cleanDeadline }));
+      setEscapeDeadlineBlock('');
+      setAdvDraft(cur => (cur.deadlineBlock === '' ? cur : { ...cur, deadlineBlock: '' }));
     }
-  }, [effectiveOffline]);
+  }, [effectiveOffline, indepCtrl]);
 
   useEffect(() => {
     const isPaused = Boolean(vs?.paused);
@@ -633,6 +631,8 @@ export function useFlashLoopConsole({
       setReadOnlyError('请先完成本机 5 元组身份核对，再执行独立只读 RPC 链上复核');
       return;
     }
+    const startBindingFp = bindingFingerprintRef.current;
+    const offlineAtStart = offlineRecoveryRef.current;
     setBusySync('ro-rpc');
     setReadOnlyError(null);
     setNotice(null);
@@ -646,7 +646,13 @@ export function useFlashLoopConsole({
       const res = await indepCtrl.refresh(ctrlMinBlock => readIndependentSnapshotAtWatermark(roProvider, pin, ctrlMinBlock));
       if (res.superseded) return;
       if (res.error) throw res.error;
-      if (!res.applied || !res.snapshot || !dialog.isAlive() || bindingRef.current?.vaultAddress !== pin.vaultAddress) return;
+      if (
+        !res.applied
+        || !res.snapshot
+        || !dialog.isAlive()
+        || bindingFingerprintRef.current !== startBindingFp
+        || offlineRecoveryRef.current !== offlineAtStart
+      ) return;
       const host = new URL(rawUrl).host;
       setReadOnlyRpcUrl(rawUrl);
       setIndepPendingOwner(res.snapshot.onchainPendingOwner);
@@ -667,6 +673,7 @@ export function useFlashLoopConsole({
           text: `已通过独立只读主网 RPC（${host}）完成 eth_getCode、getState() 与仓位/白名单核验，纯 Safe 通道与 ownerDeLoop 预演现已解锁`,
         });
     } catch (error) {
+      if (!dialog.isAlive() || bindingFingerprintRef.current !== startBindingFp || offlineRecoveryRef.current !== offlineAtStart) return;
       setReadOnlyCheck(null);
       setIndepPendingOwner(null);
       indepCtrl.invalidate('独立只读 RPC 核验失败，旧快照已作废');
@@ -674,7 +681,10 @@ export function useFlashLoopConsole({
       setReadOnlyError(msg);
       setNotice({ tone: 'error', text: msg });
     } finally {
-      setBusySync(null);
+      if (busyRef.current === 'ro-rpc') {
+        if (dialog.isAlive()) setBusySync(null);
+        else busyRef.current = null;
+      }
     }
   };
 
@@ -686,13 +696,23 @@ export function useFlashLoopConsole({
       setNotice({ tone: 'error', text: '需要连接浏览器钱包或通过独立只读主网 RPC 核验后才能从独立节点读取链上护栏与仓位' });
       return;
     }
-    setBusySync(applyToGuardDraft ? 'load-guard' : 'indep-snap');
+    const busyKey = applyToGuardDraft ? 'load-guard' : 'indep-snap';
+    const startBindingFp = bindingFingerprintRef.current;
+    const offlineAtStart = offlineRecoveryRef.current;
+    setBusySync(busyKey);
     setNotice(null);
     try {
       const res = await indepCtrl.refresh(ctrlMinBlock => readIndependentSnapshotAtWatermark(readProvider, pin, ctrlMinBlock));
       if (res.superseded) return;
       if (res.error) throw res.error;
-      if (!res.applied || !res.snapshot || !dialog.isAlive() || bindingRef.current?.vaultAddress !== pin.vaultAddress || providerRef.current !== readProvider) return;
+      if (
+        !res.applied
+        || !res.snapshot
+        || !dialog.isAlive()
+        || bindingFingerprintRef.current !== startBindingFp
+        || providerRef.current !== readProvider
+        || offlineRecoveryRef.current !== offlineAtStart
+      ) return;
       const snap = res.snapshot;
       setIndepPendingOwner(snap.onchainPendingOwner);
       setReadOnlyCheck(prev => (prev && prev.provider === readProvider ? { ...prev, snapshot: snap } : prev));
@@ -712,10 +732,14 @@ export function useFlashLoopConsole({
           : { tone: 'info', text: '已通过独立节点刷新链上仓位、护栏与路由白名单状态' });
       }
     } catch (error) {
+      if (!dialog.isAlive() || bindingFingerprintRef.current !== startBindingFp || providerRef.current !== readProvider) return;
       setIndepPendingOwner(null);
       setNotice({ tone: 'error', text: formatBrowserWalletError(error, '独立节点读取链上状态失败') });
     } finally {
-      setBusySync(null);
+      if (busyRef.current === busyKey) {
+        if (dialog.isAlive()) setBusySync(null);
+        else busyRef.current = null;
+      }
     }
   };
 

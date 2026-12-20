@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { api } from '../api.ts';
+import { api, ApiError } from '../api.ts';
 import { emptyHistory, mergeLive, mergeOlder, type HistoryView } from './history-merge.ts';
 import { readAccessDenied } from '../live-resource.ts';
 import { useLiveResource } from '../use-live-resource.ts';
@@ -32,6 +32,8 @@ export function usePagedHistory<T extends Row>(path: string, { limit, intervalMs
   const history = page && !denied && view.path === path ? view.history : emptyHistory<HistoryRow<T>>();
   const rows = useMemo(() => [...history.rows.values()].sort((a, b) => at(b) - at(a) || (a.id < b.id ? 1 : a.id > b.id ? -1 : 0)), [history, at]);
   const next = history.next;
+  const onExpiredRef = useRef(onExpired);
+  onExpiredRef.current = onExpired;
   const loadMore = useCallback(async () => {
     if (!next || older.current) return;
     const controller = new AbortController();
@@ -43,11 +45,17 @@ export function usePagedHistory<T extends Row>(path: string, { limit, intervalMs
       setView(current => current.path === path ? { path, history: mergeOlder(current.history, next, result) } : current);
     } catch (failure) {
       if (controller.signal.aborted) return;
-      if (readAccessDenied(failure)) { setView({ path, history: emptyHistory() }); void live.refresh(); }
+      if (failure instanceof ApiError && failure.status === 401) {
+        setView({ path, history: emptyHistory() });
+        onExpiredRef.current();
+      } else if (readAccessDenied(failure)) {
+        setView({ path, history: emptyHistory() });
+        void live.refresh();
+      }
       setError(failure instanceof Error ? failure.message : String(failure));
     } finally {
       if (older.current === controller) { older.current = null; setLoading(false); }
     }
-  }, [next, path, limit, live.refresh]);
+  }, [next, path, sep, limit, live.refresh]);
   return { live, rows, more: next !== null, loadMore, loading, error };
 }

@@ -54,6 +54,12 @@ export function classifyStepUpFailure(error: unknown): StepUpFailure | null {
       message: error.message.trim() || '二次校验弹窗暂不可用，请刷新页面后重试',
     };
   }
+  if (error instanceof ApiError && error.status === 403 && error.code === 'totp_file_invalid') {
+    return {
+      kind: 'unrecoverable',
+      message: error.message.trim() || '高危操作二次校验暂不可用，请检查服务端安全配置',
+    };
+  }
   if (error instanceof ApiError && error.status === 403 && error.code === 'step_up_required') {
     const parsed = parseStepUpChallenge(error.body, error.message);
     if (parsed.kind === 'unrecoverable') {

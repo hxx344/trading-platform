@@ -1,8 +1,21 @@
 // 复制自 project-aggregation 工作台 modules/monitor/app/svg-plot.tsx（提交 8bc3bee）：去掉 "use client"，
 // nearestTimeIndex 内联，横轴标签可传入格式（默认仍为月/日）。
 import { memo, useId, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type ReactNode } from "react";
-import { bandPath, clampedBandY, dotsPath, inPlotDomain, linePath, plotValue, type PlotCurve } from "./svg-plot-geometry.ts";
+import {
+  bandPath,
+  clampedBandY,
+  createHoverStore,
+  dotsPath,
+  inPlotDomain,
+  linePath,
+  nearestTimeIndex,
+  plotValue,
+  type HoverStore,
+  type PlotCurve,
+} from "./svg-plot-geometry.ts";
 import "./shared/svg-plot.css";
+
+export { createHoverStore, nearestTimeIndex, type HoverStore };
 
 type Row = { time: number };
 export type PlotLayer =
@@ -10,29 +23,11 @@ export type PlotLayer =
   | { kind: "area"; key: string; lower: string | number; fill: string; opacity?: number; step?: boolean; curve?: PlotCurve };
 export type PlotScales = { x: (time: number) => number; y: (value: number) => number };
 
-/** Shared hover time so stacked charts show the same hour; subscribers re-render, the page does not. */
-export type HoverStore = { get: () => number | null; set: (time: number | null) => void; subscribe: (listener: () => void) => () => void };
-export function createHoverStore(): HoverStore {
-  let time: number | null = null;
-  const listeners = new Set<() => void>();
-  return {
-    get: () => time,
-    set: next => { if (next === time) return; time = next; listeners.forEach(listener => listener()); },
-    subscribe: listener => { listeners.add(listener); return () => { listeners.delete(listener); }; },
-  };
-}
-
-const date = (time: number) => new Date(time).toISOString().slice(5, 10).replace("-", "/");
-
-/** Index of the row nearest to target in rows sorted by time (copied from modules/monitor/modules/oil/chart-performance.mjs). */
-export function nearestTimeIndex(rows: readonly Row[], target: number): number {
-  if (!rows.length) return -1;
-  let low = 0, high = rows.length;
-  while (low < high) { const middle = (low + high) >>> 1; if (rows[middle].time < target) low = middle + 1; else high = middle; }
-  if (!low) return 0;
-  if (low === rows.length) return rows.length - 1;
-  return target - rows[low - 1].time <= rows[low].time - target ? low - 1 : low;
-}
+const date = (time: number) => {
+  if (!Number.isFinite(time)) return "—";
+  const d = new Date(time);
+  return Number.isFinite(d.getTime()) ? d.toISOString().slice(5, 10).replace("-", "/") : "—";
+};
 
 /**
  * Hand-drawn SVG plot: `rows` (possibly sampled) are drawn, `hoverRows` (every record) are inspected,
@@ -105,7 +100,10 @@ export const SvgPlot = memo(function SvgPlot({ rows, hoverRows = rows, xDomain, 
   const content = row ? tooltip(row) : null;
   const pick = (event: React.PointerEvent<SVGSVGElement>) => {
     const rect = event.currentTarget.getBoundingClientRect();
-    const ratio = ((event.clientX - rect.left) * size.width / rect.width - geometry.left) / (geometry.right - geometry.left);
+    const plotWidth = geometry.right - geometry.left;
+    if (!(rect.width > 0) || !(plotWidth > 0) || !Number.isFinite(xDomain[0]) || !Number.isFinite(xDomain[1])) return;
+    const ratio = ((event.clientX - rect.left) * size.width / rect.width - geometry.left) / plotWidth;
+    if (!Number.isFinite(ratio)) return;
     store.set(xDomain[0] + Math.max(0, Math.min(1, ratio)) * (xDomain[1] - xDomain[0]));
   };
   const step = (key: string) => {

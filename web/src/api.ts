@@ -10,6 +10,8 @@ import {
   methodSatisfies,
   parseStepUpChallenge,
   requestStepUp,
+  StepUpCancelledError,
+  StepUpUnavailableError,
 } from './shared/step-up-client.ts';
 
 // Requests to this service. Every write carries the x-pa-executor header the server requires, besides the session cookie;
@@ -174,12 +176,24 @@ export async function api<T>(path: string, { body, signal, timeoutMs = 15_000, m
       if (freshCached && freshCached.token !== initialToken && methodSatisfies(freshCached.method, parsed.challenge.methods)) {
         replayToken = freshCached.token;
       } else {
-        const verified = await requestStepUp(parsed.challenge, signal);
-        replayToken = verified.token;
+        try {
+          const verified = await requestStepUp(parsed.challenge, signal);
+          replayToken = verified.token;
+        } catch (stepUpError) {
+          if (
+            signal?.aborted
+            && !(stepUpError instanceof StepUpCancelledError)
+            && !(stepUpError instanceof StepUpUnavailableError)
+            && !(stepUpError instanceof ApiError)
+          ) {
+            throw new StepUpCancelledError('请求已取消，未重发高危写请求');
+          }
+          throw stepUpError;
+        }
       }
 
       if (signal?.aborted) {
-        throw signal.reason instanceof Error ? signal.reason : new DOMException('请求已取消', 'AbortError');
+        throw new StepUpCancelledError('请求已取消，未重发高危写请求');
       }
 
       // 原号重放（最多 1 次）：严格保留完全相同的 path / method / payload（含 requestId）/ headers / signal。

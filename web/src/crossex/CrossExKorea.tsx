@@ -56,14 +56,16 @@ function useSensitivity(now: number, ia?: string, ib?: string) {
   const [samples, setSamples] = useState<Sample[]>([]);
   useEffect(() => {
     if (!ia || !ib || koreaSession(now) !== '常规交易') return;
+    const na = Number(ia), nb = Number(ib);
+    if (!Number.isFinite(na) || na <= 0 || !Number.isFinite(nb) || nb <= 0) return;
     setSamples(old => {
       const prev = old.at(-1);
-      if (prev && now - prev.t < 10000) return old;
-      const kept = prev && now - prev.t <= 30000 && nyDateYmd(now) === nyDateYmd(prev.t) ? old.slice(-89) : [];
-      return [...kept, { t: now, a: Number(ia), b: Number(ib) }];
+      if (prev && now >= prev.t && now - prev.t < 10000) return old;
+      const kept = prev && now >= prev.t && now - prev.t <= 30000 && nyDateYmd(now) === nyDateYmd(prev.t) ? old.slice(-89) : [];
+      return [...kept, { t: now, a: na, b: nb }];
     });
   }, [now, ia, ib]);
-  if (!ia || !ib || samples.length < 13 || now - samples.at(-1)!.t > 30000 || koreaSession(now) !== '常规交易') return null;
+  if (!ia || !ib || samples.length < 13 || now < samples.at(-1)!.t || now - samples.at(-1)!.t > 30000 || koreaSession(now) !== '常规交易') return null;
   let x = 0, y = 0, xx = 0, xy = 0;
   for (let i = 1; i < samples.length; i++) {
     const dx = samples[i].b / samples[i - 1].b - 1, dy = samples[i].a / samples[i - 1].a - 1;
@@ -96,7 +98,9 @@ export function KoreaPanel({ vm, state, onExpired }: Props & { onExpired: () => 
   function fillClose(percent: number) {
     const step = state.market.gate.rule?.step;
     if (!step) return;
-    const qty = new Decimal(owned[KORU]).abs().mul(percent).div(100).div(step).floor().mul(step).toFixed();
+    const stepDec = new Decimal(step);
+    if (!stepDec.isFinite() || stepDec.lte(0)) return;
+    const qty = new Decimal(owned[KORU] ?? '0').abs().mul(percent).div(100).div(stepDec).floor().mul(stepDec).toFixed();
     vm.edit({ ...closeSwitchPatch(state, draft, activePair), qty });
     document.querySelector('.cx-ticket')?.scrollIntoView({ block: 'start' });
   }

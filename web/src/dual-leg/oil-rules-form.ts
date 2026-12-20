@@ -57,10 +57,22 @@ export const ruleFormOf = (config: OilRuleConfig): RuleForm => ({
 });
 
 const DECIMAL = /^-?\d+(?:\.\d{1,18})?$/;
-/** Exact order of two decimal strings (up to 18 places), matching the server's comparison. */
+/** Exact order of two decimal strings (any fractional precision >= 18 places), matching the server's comparison. */
 export function compareDecimal(left: string, right: string): -1 | 0 | 1 {
-  const scaled = (value: string) => { const [whole, fraction = ''] = value.replace('-', '').split('.'); const magnitude = BigInt(whole + fraction.padEnd(18, '0')); return value.startsWith('-') ? -magnitude : magnitude; };
-  const a = scaled(left.trim()), b = scaled(right.trim());
+  const parse = (raw: string) => {
+    const trimmed = raw.trim();
+    const neg = trimmed.startsWith('-');
+    const unsigned = neg || trimmed.startsWith('+') ? trimmed.slice(1) : trimmed;
+    const [whole = '0', fraction = ''] = unsigned.split('.');
+    return { neg, whole: whole || '0', fraction };
+  };
+  const l = parse(left), r = parse(right);
+  const scale = Math.max(18, l.fraction.length, r.fraction.length);
+  const toBig = (p: { neg: boolean; whole: string; fraction: string }) => {
+    const magnitude = BigInt(p.whole + p.fraction.padEnd(scale, '0'));
+    return p.neg && magnitude !== 0n ? -magnitude : magnitude;
+  };
+  const a = toBig(l), b = toBig(r);
   return a > b ? 1 : a < b ? -1 : 0;
 }
 

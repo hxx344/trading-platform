@@ -10,6 +10,7 @@ import type { PerpetualPriceMode, PerpetualQuote } from '../../../src/vendor/per
 import type { ExternalVenueFunding, VarScreenerItem, VarStatsListing } from '../../../src/var-screener/model.ts';
 
 import { nativePair, nativeSpreadHref } from '../native-pair-route.ts';
+import { formatGroupedDecimalFast } from '../shared/fast-format.ts';
 
 export { nativePair, nativeSpreadHref };
 export const VENUE_SETTLE: Record<Venue, SettleAsset> = VENUE_SETTLE_ASSET;
@@ -299,8 +300,10 @@ export function setNativeTimed(form: NativeForm, enable: boolean): NativeForm {
 export function makeNativeTicket(form: NativeForm) {
   const draft = form.mode === 'auto' && form.sizingMode === 'ladder' ? form.ladder ?? emptyLadder() : undefined;
   if (form.funding && (draft || form.mode !== 'auto')) throw new Error('资金费条件仅适用于固定数量自动规则。');
+  const trimmedSlippage = form.slippage.trim();
+  const slippageBps = /^\d+(?:\.\d+)?$/.test(trimmedSlippage) ? Number(trimmedSlippage) : Number.NaN;
   const common = { symbol: form.symbol.trim().toUpperCase(), longVenue: form.longVenue, shortVenue: form.shortVenue,
-    action: form.mode === 'close' ? 'close' : 'open', slippageBps: Number(form.slippage) };
+    action: form.mode === 'close' ? 'close' : 'open', slippageBps };
   if (form.timed) {
     if (form.mode === 'auto') throw new Error('分时计划只能选择一个开平仓方向。');
     const { totalQuantity, maxQuantity, intervalSec, spreadPercent, maxLegUsdt } = form.timed;
@@ -324,9 +327,11 @@ export function makeNativeTicket(form: NativeForm) {
     })),
     minOrderUsdt: draft.minOrderUsdt.trim(), maxOrderUsdt: draft.maxOrderUsdt.trim(), repeat: draft.repeat,
   };
+  const trimmedRounds = form.rounds.trim();
+  const parsedRounds = /^\d+$/.test(trimmedRounds) ? Number(trimmedRounds) : Number.NaN;
   return parseNativeTicket({ ...common, quantity: ladder ? '0' : form.quantity.trim(), ...(form.mode === 'auto' ? { automation: {
       openPercent: ladder?.levels[0]?.openPercent ?? form.open.trim(), closePercent: ladder?.levels[0]?.closePercent ?? form.close.trim(),
-      maxLegUsdt: ladder?.levels.at(-1)?.targetUsdt ?? form.budget.trim(), rounds: ladder?.repeat ? 1 : Number(form.rounds),
+      maxLegUsdt: ladder?.levels.at(-1)?.targetUsdt ?? form.budget.trim(), rounds: ladder?.repeat ? 1 : parsedRounds,
       openStrategy: form.openStrategy, ...(ladder ? { ladder } : {}), ...(funding ? { funding } : {}),
     } } : {}) });
 }
@@ -376,14 +381,22 @@ export function isPortfolioStale(
   return state === 'stale' || state === 'error';
 }
 
+const NATIVE_MONEY_FMT_2 = new Intl.NumberFormat('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+const NATIVE_MONEY_FMT_4 = new Intl.NumberFormat('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 4 });
+const NATIVE_PRICE_FMT_LARGE = new Intl.NumberFormat('en-US', { maximumFractionDigits: 2 });
+const NATIVE_PRICE_FMT_MID = new Intl.NumberFormat('en-US', { maximumFractionDigits: 4 });
+const NATIVE_PRICE_FMT_SMALL = new Intl.NumberFormat('en-US', { maximumSignificantDigits: 6 });
+
 export function formatNativeMoney(value: string | null | undefined, signed = false): string {
   if (value == null || value.trim() === '') return '—';
   const num = Number(value);
   if (!Number.isFinite(num)) return '—';
   const abs = Math.abs(num);
   const digits = abs > 0 && abs < 1 ? 4 : 2;
-  const formatted = new Intl.NumberFormat('en-US', { minimumFractionDigits: 2, maximumFractionDigits: digits }).format(num);
-  return signed && num > 0 && !formatted.startsWith('+') ? `+${formatted}` : formatted;
+  const normalized = abs < 0.5 * 10 ** -digits ? 0 : num;
+  const fallback = digits === 4 ? NATIVE_MONEY_FMT_4 : NATIVE_MONEY_FMT_2;
+  const formatted = formatGroupedDecimalFast(normalized, 2, digits, fallback);
+  return signed && normalized > 0 && !formatted.startsWith('+') ? `+${formatted}` : formatted;
 }
 
 export function formatNativeQty(value: string | null | undefined): string {
@@ -401,8 +414,9 @@ export function formatNativePercent(value: string | null | undefined, signed = f
   if (value == null || value.trim() === '') return '—';
   const num = Number(value);
   if (!Number.isFinite(num)) return '—';
-  const formatted = new Intl.NumberFormat('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 4 }).format(num);
-  return `${signed && num > 0 && !formatted.startsWith('+') ? `+${formatted}` : formatted}%`;
+  const normalized = Math.abs(num) < 0.00005 ? 0 : num;
+  const formatted = formatGroupedDecimalFast(normalized, 2, 4, NATIVE_MONEY_FMT_4);
+  return `${signed && normalized > 0 && !formatted.startsWith('+') ? `+${formatted}` : formatted}%`;
 }
 
 /** Prices keep enough digits to compare two venues without the raw feed's 12+ decimals. */
@@ -410,8 +424,11 @@ export function formatNativePrice(value: string | null | undefined): string {
   if (value == null || value.trim() === '') return '—';
   const num = Number(value);
   if (!Number.isFinite(num)) return '—';
-  const abs = Math.abs(num);
-  return new Intl.NumberFormat('en-US', abs >= 1000 ? { maximumFractionDigits: 2 } : abs >= 1 ? { maximumFractionDigits: 4 } : { maximumSignificantDigits: 6 }).format(num);
+  const normalized = Object.is(num, -0) ? 0 : num;
+  const abs = Math.abs(normalized);
+  if (abs >= 1000) return formatGroupedDecimalFast(normalized, 0, 2, NATIVE_PRICE_FMT_LARGE);
+  if (abs >= 1) return formatGroupedDecimalFast(normalized, 0, 4, NATIVE_PRICE_FMT_MID);
+  return NATIVE_PRICE_FMT_SMALL.format(normalized);
 }
 
 /** A funding rate given as a fraction (0.0001 = 0.01%), signed. */

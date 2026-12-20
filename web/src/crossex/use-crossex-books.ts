@@ -4,12 +4,68 @@ import type { Book, BookChange, BookFrame, BookSpec, Market, Quote } from '../..
 import { legacyKoruSymbol } from '../../../src/crossex/pair.ts';
 import { isTradingVenue, type ShortVenue } from '../../../src/crossex/types.ts';
 
-function validBook(book: Book | null) {
-  const positive = (text: string) => typeof text === 'string' && /^\d{1,36}(?:\.\d{1,48})?$/.test(text) && Number(text) > 0;
-  return book === null || (Number.isSafeInteger(book.at) && [book.bids, book.asks].every(side =>
-    Array.isArray(side) && side.length <= 100 && side.every(level =>
-      Array.isArray(level) && level.length === 2 && positive(level[0]) && positive(level[1])))
-    && !!book.bids.length === !!book.asks.length);
+function isPositiveBookDecimal(text: unknown): boolean {
+  if (typeof text !== 'string') return false;
+  const len = text.length;
+  if (len === 0 || len > 85) return false;
+  let dotIdx = -1;
+  let nonZero = false;
+  for (let i = 0; i < len; i++) {
+    const code = text.charCodeAt(i);
+    if (code === 46) {
+      if (dotIdx !== -1 || i === 0 || i === len - 1 || i > 36 || len - 1 - i > 48) return false;
+      dotIdx = i;
+    } else if (code >= 48 && code <= 57) {
+      if (code > 48) nonZero = true;
+    } else {
+      return false;
+    }
+  }
+  if (dotIdx === -1 && len > 36) return false;
+  return nonZero;
+}
+
+function validSide(side: unknown): side is [string, string][] {
+  if (!Array.isArray(side) || side.length > 100) return false;
+  for (let i = 0; i < side.length; i++) {
+    const level = side[i];
+    if (!Array.isArray(level) || level.length !== 2 || !isPositiveBookDecimal(level[0]) || !isPositiveBookDecimal(level[1])) {
+      return false;
+    }
+  }
+  return true;
+}
+
+export function validBook(book: Book | null): boolean {
+  if (book === null) return true;
+  if (!Number.isSafeInteger(book.at) || !validSide(book.bids) || !validSide(book.asks)) return false;
+  return (book.bids.length > 0) === (book.asks.length > 0);
+}
+
+function isDecimalIdUpTo20(id: unknown): id is string {
+  if (typeof id !== 'string') return false;
+  const len = id.length;
+  if (len === 0 || len > 20) return false;
+  for (let i = 0; i < len; i++) {
+    const code = id.charCodeAt(i);
+    if (code < 48 || code > 57) return false;
+  }
+  return true;
+}
+
+function compareUintDecimalIds(a: string, b: string): number {
+  let ia = 0;
+  while (ia < a.length - 1 && a.charCodeAt(ia) === 48) ia++;
+  let ib = 0;
+  while (ib < b.length - 1 && b.charCodeAt(ib) === 48) ib++;
+  const lenA = a.length - ia;
+  const lenB = b.length - ib;
+  if (lenA !== lenB) return lenA - lenB;
+  for (let k = 0; k < lenA; k++) {
+    const diff = a.charCodeAt(ia + k) - b.charCodeAt(ib + k);
+    if (diff !== 0) return diff;
+  }
+  return 0;
 }
 
 // Deribit、Aster 的 REST 和 WS 使用同一原生序号。记录本轮起点，避免断流重置后
@@ -18,8 +74,9 @@ type SeenChange = BookChange & { epochAt?: number };
 
 export function newestChange(now: number, ...observations: (SeenChange | undefined)[]) {
   let newest: SeenChange | undefined;
-  for (const c of observations) {
-    if (!c || !/^\d{1,20}$/.test(c.id) || !Number.isSafeInteger(c.at) || c.at <= 0 || c.at > now + 1000) continue;
+  for (let i = 0; i < observations.length; i++) {
+    const c = observations[i];
+    if (!c || !isDecimalIdUpTo20(c.id) || !Number.isSafeInteger(c.at) || c.at <= 0 || c.at > now + 1000) continue;
     if (!newest) {
       newest = c;
       continue;
@@ -29,8 +86,8 @@ export function newestChange(now: number, ...observations: (SeenChange | undefin
       newest = { ...c, epochAt: c.at };
       continue;
     }
-    if (BigInt(c.id) > BigInt(newest.id)
-      || (c.id === newest.id && (c.empty !== newest.empty ? c.empty : c.at > newest.at))) {
+    const idCmp = compareUintDecimalIds(c.id, newest.id);
+    if (idCmp > 0 || (idCmp === 0 && (c.empty !== newest.empty ? c.empty : c.at > newest.at))) {
       newest = newest.epochAt ? { ...c, epochAt: newest.epochAt } : c;
     }
   }
@@ -55,6 +112,7 @@ export function displayBook(ws: Book | null, rest: Quote | null, now: number, wi
   const latest = newestChange(now, seen, ws?.change, rest?.change);
   const fresh = (book: Book) => (!latest || (!latest.empty && book.change?.id === latest.id
     && book.change.at >= (latest.epochAt ?? 0)))
+    && validBook(book)
     && book.at > 0 && book.at <= now + 1000 && now - book.at < 6000
     && book.bids.length > 0 && book.asks.length > 0;
   // 原生 REST 有源时刻时可取更新的同合约快照。请求时间不能抢占仍有效的 WS。
@@ -173,15 +231,25 @@ export function useCrossExBooks(
         } catch { retry(); }
       };
     }
+    function handleEnvChange() {
+      if (!enabled || document.hidden || !navigator.onLine) {
+        close();
+        setReceived(null);
+        setStatus('已暂停');
+        return;
+      }
+      delay = 1000;
+      if (!source) connect();
+    }
     connect();
-    document.addEventListener('visibilitychange', connect);
-    window.addEventListener('offline', connect);
-    window.addEventListener('online', connect);
+    document.addEventListener('visibilitychange', handleEnvChange);
+    window.addEventListener('offline', handleEnvChange);
+    window.addEventListener('online', handleEnvChange);
     return () => {
       close();
-      document.removeEventListener('visibilitychange', connect);
-      window.removeEventListener('offline', connect);
-      window.removeEventListener('online', connect);
+      document.removeEventListener('visibilitychange', handleEnvChange);
+      window.removeEventListener('offline', handleEnvChange);
+      window.removeEventListener('online', handleEnvChange);
     };
   }, [short, enabled, pairId]);
   const local = Date.now();

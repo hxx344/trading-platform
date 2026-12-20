@@ -4,6 +4,7 @@ import type { LiveExecSettings, LiveLimits, LiveOrderRole, LivePosition, LiveSet
 import type { AssetKind, Combo, CustomPair, Regime, VenueId } from '../../../src/varlighter/model.ts';
 import type { Direction, GlobalParams, SymbolParams } from '../../../src/varlighter/strategy.ts';
 import type { AccountsView, LiveBreakdownRow, LiveCandidate, LiveOutcomeCounts, LivePositionMark, LiveView, PairModeResult, PairStrategyMode, RecordLegMode, RecordRetentionPreview, RecordSettings, RecordSymbolView, RecordVenue, RecordingView, Settings, StateRow, StateView, VenueAccountView } from '../../../src/varlighter/views.ts';
+import { formatGroupedDecimalFast } from '../shared/fast-format.ts';
 import type { VarLighterTab } from '../route-parse.ts';
 import {
   isFiniteNumber as finite,
@@ -79,15 +80,40 @@ export const LIVE_STATE_LABELS: Record<string, string> = { opening: '开仓中',
 export const IDENTITY_LABELS: Record<string, string> = { verified: '已核对', review: '待确认', mismatch: '规格不同' };
 
 // ---- 读数 ----
+const vlEnFixedFormatters = new Map<number, Intl.NumberFormat>();
+const VL_ZH_INT_FORMATTER = new Intl.NumberFormat('zh-CN');
+
+function getVlEnFixedFormatter(digits: number): Intl.NumberFormat {
+  let fmt = vlEnFixedFormatters.get(digits);
+  if (!fmt) {
+    fmt = new Intl.NumberFormat('en-US', { minimumFractionDigits: digits, maximumFractionDigits: digits });
+    vlEnFixedFormatters.set(digits, fmt);
+  }
+  return fmt;
+}
+
 /** 基点，带正负号。 */
-export const bps = (value: number | null | undefined, digits = 1): string => finite(value) ? `${value > 0 ? '+' : ''}${value.toFixed(digits)}` : '—';
+export const bps = (value: number | null | undefined, digits = 1): string => {
+  if (!finite(value)) return '—';
+  const fixed = Math.abs(value).toFixed(digits);
+  if (Number(fixed) === 0) return fixed;
+  return `${value > 0 ? '+' : '-'}${fixed}`;
+};
 export const plain = (value: number | null | undefined, digits = 1): string => finite(value) ? value.toFixed(digits) : '—';
 export const usd = (value: number | null | undefined, digits = 2): string => {
   if (!finite(value)) return '—';
-  const text = Math.abs(value).toLocaleString('en-US', { minimumFractionDigits: digits, maximumFractionDigits: digits });
-  return `${value < 0 ? '−' : ''}$${text}`;
+  const d = Number.isInteger(digits) && digits >= 0 && digits <= 20 ? digits : 2;
+  const abs = Math.abs(value);
+  const isZero = abs < 0.5 * 10 ** -d;
+  const text = formatGroupedDecimalFast(isZero ? 0 : abs, d, d, getVlEnFixedFormatter(d));
+  return `${value < 0 && !isZero ? '−' : ''}$${text}`;
 };
-export const signedUsd = (value: number | null | undefined, digits = 2): string => finite(value) ? `${value > 0 ? '+' : ''}${usd(value, digits)}` : '—';
+export const signedUsd = (value: number | null | undefined, digits = 2): string => {
+  if (!finite(value)) return '—';
+  const d = Number.isInteger(digits) && digits >= 0 && digits <= 20 ? digits : 2;
+  const isZero = Math.abs(value) < 0.5 * 10 ** -d;
+  return `${value > 0 && !isZero ? '+' : ''}${usd(isZero ? 0 : value, d)}`;
+};
 export const percent = (value: number | null | undefined, digits = 0): string => finite(value) ? `${(value * 100).toFixed(digits)}%` : '—';
 /** 价格保留 6 位有效数字。 */
 export const price = (value: number | null | undefined): string => finite(value) ? Number(value.toPrecision(6)).toString() : '—';
@@ -152,7 +178,7 @@ export function recordingRetentionBody(days: number, confirm?: { from: number; t
 }
 /** 缩短保留期前的影响说明，一项一行。time 把毫秒时刻格式化成页面上的时间。 */
 export function retentionPreviewLines(preview: RecordRetentionPreview, time: (at: number) => string): string[] {
-  const n = (value: number) => value.toLocaleString('zh-CN');
+  const n = (value: number) => VL_ZH_INT_FORMATTER.format(value);
   if (!preview.shortens) return [`当前保留期已是 ${preview.fromDays} 天，改为 ${preview.toDays} 天不会删除数据；请关闭后重新填写。`];
   const lines = [`保留期从 ${preview.fromDays} 天改为 ${preview.toDays} 天：${time(preview.cutoffAt)} 之前的逐笔、信号与参考腿映射会在写入端下一次维护时删除，删除后无法恢复。`];
   if (!preview.database) lines.push('录制库还没有建出来，没有可删除的数据。');
@@ -1176,12 +1202,17 @@ export interface AccountChartPoint { t: number; value: number | null }
 
 export function formatCurrencyAmount(value: number | null | undefined, currency: string, digits = 2): string {
   if (!finite(value)) return '—';
-  const text = Math.abs(value).toLocaleString('en-US', { minimumFractionDigits: digits, maximumFractionDigits: digits });
-  return `${value < 0 ? '−' : ''}${text} ${currency}`;
+  const d = Number.isInteger(digits) && digits >= 0 && digits <= 20 ? digits : 2;
+  const abs = Math.abs(value);
+  const isZero = abs < 0.5 * 10 ** -d;
+  const text = formatGroupedDecimalFast(isZero ? 0 : abs, d, d, getVlEnFixedFormatter(d));
+  return `${value < 0 && !isZero ? '−' : ''}${text} ${currency}`;
 }
 export function signedCurrencyAmount(value: number | null | undefined, currency: string, digits = 2): string {
   if (!finite(value)) return '—';
-  return `${value > 0 ? '+' : ''}${formatCurrencyAmount(value, currency, digits)}`;
+  const d = Number.isInteger(digits) && digits >= 0 && digits <= 20 ? digits : 2;
+  const isZero = Math.abs(value) < 0.5 * 10 ** -d;
+  return `${value > 0 && !isZero ? '+' : ''}${formatCurrencyAmount(isZero ? 0 : value, currency, d)}`;
 }
 
 export function parseAccountsView(raw: unknown): AccountsView {

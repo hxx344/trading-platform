@@ -107,22 +107,29 @@ export function fmtUsdPrice(v: number | null, digits = 4): string {
 
 export function fmtSignedPct(v: number | null, digits = 2): string {
   if (v === null || !Number.isFinite(v)) return '—';
-  const sign = v > 0 ? '+' : '';
-  return `${sign}${v.toFixed(digits)}%`;
+  const fixed = Math.abs(v).toFixed(digits);
+  if (Number(fixed) === 0) return `${fixed}%`;
+  return `${v > 0 ? '+' : '-'}${fixed}%`;
 }
 
 export function fmtPct100(v: number | null, digits = 2): string {
-  return v !== null && Number.isFinite(v) ? `${v.toFixed(digits)}%` : '—';
+  if (v === null || !Number.isFinite(v)) return '—';
+  const fixed = v.toFixed(digits);
+  return `${Number(fixed) === 0 ? (0).toFixed(digits) : fixed}%`;
 }
 
 export function fmtFractionPct(v: number | null, digits = 2): string {
-  return v !== null && Number.isFinite(v) ? `${(v * 100).toFixed(digits)}%` : '—';
+  if (v === null || !Number.isFinite(v)) return '—';
+  const fixed = (v * 100).toFixed(digits);
+  return `${Number(fixed) === 0 ? (0).toFixed(digits) : fixed}%`;
 }
 
 export function fmtSignedFractionPct(v: number | null, digits = 2): string {
   if (v === null || !Number.isFinite(v)) return '—';
   const pct = v * 100;
-  return `${pct > 0 ? '+' : ''}${pct.toFixed(digits)}%`;
+  const fixed = Math.abs(pct).toFixed(digits);
+  if (Number(fixed) === 0) return `${fixed}%`;
+  return `${pct > 0 ? '+' : '-'}${fixed}%`;
 }
 
 export function fmtCompactAmount(v: number | null): string {
@@ -131,13 +138,15 @@ export function fmtCompactAmount(v: number | null): string {
   if (abs >= 1_000_000_000) return `${(v / 1_000_000_000).toFixed(2)}B`;
   if (abs >= 1_000_000) return `${(v / 1_000_000).toFixed(2)}M`;
   if (abs >= 1_000) return `${(v / 1_000).toFixed(1)}k`;
-  return v.toFixed(2);
+  const fixed = v.toFixed(2);
+  return Number(fixed) === 0 ? '0.00' : fixed;
 }
 
 export function fmtCompactUsd(v: number | null): string {
   if (v === null || !Number.isFinite(v)) return '—';
-  const sign = v < 0 ? '-' : '';
-  return `${sign}$${fmtCompactAmount(Math.abs(v))}`;
+  const amount = fmtCompactAmount(Math.abs(v));
+  const sign = v < 0 && amount !== '0.00' ? '-' : '';
+  return `${sign}$${amount}`;
 }
 
 export function fmtBps(v: number | null): string {
@@ -254,15 +263,27 @@ function computeXDomain(history: Pick<ApyxHistoryView, 'range' | 'from' | 'to'>,
   return hi > lo ? [lo, hi] : [lo - 60_000, hi + 60_000];
 }
 
-function collectFinite(rows: readonly PlotRow[], keys: readonly string[]): number[] {
-  const vals: number[] = [];
-  for (const row of rows) {
-    for (const key of keys) {
-      const v = row[key];
-      if (typeof v === 'number' && Number.isFinite(v)) vals.push(v);
+function minMaxFinite(rows: readonly PlotRow[], keys: readonly string[]): { min: number; max: number } | null {
+  let min = Infinity;
+  let max = -Infinity;
+  for (let i = 0; i < rows.length; i++) {
+    const row = rows[i]!;
+    for (let k = 0; k < keys.length; k++) {
+      const v = row[keys[k]!];
+      if (typeof v === 'number' && Number.isFinite(v)) {
+        if (v < min) min = v;
+        if (v > max) max = v;
+      }
     }
   }
-  return vals;
+  return min <= max ? { min, max } : null;
+}
+
+function ensureSortedByTime<T extends { at: number }>(items: readonly T[]): readonly T[] {
+  for (let i = 1; i < items.length; i++) {
+    if (items[i]!.at < items[i - 1]!.at) return [...items].sort((a, b) => a.at - b.at);
+  }
+  return items;
 }
 
 function lerpNullable(a: number | null, b: number | null, ratio: number): number | null {
@@ -272,7 +293,8 @@ function lerpNullable(a: number | null, b: number | null, ratio: number): number
 
 export function buildRatioPlotData(history: ApyxHistoryView): BuiltPlotData {
   const gapMs = sampleGapThresholdMs(history);
-  const hoverRows: PlotRow[] = history.samples
+  const ordered = ensureSortedByTime(history.samples);
+  const hoverRows: PlotRow[] = ordered
     .filter(s => s.apxToCr !== null || s.apyToVault !== null || s.apyToNav !== null)
     .map(s => ({
       time: s.at,
@@ -281,8 +303,8 @@ export function buildRatioPlotData(history: ApyxHistoryView): BuiltPlotData {
       apyToNav: s.apyToNav,
     }));
   const rows = insertSampleGaps(hoverRows, gapMs);
-  const vals = collectFinite(hoverRows, ['apxToCr', 'apyToVault', 'apyToNav']);
-  if (vals.length === 0) {
+  const bounds = minMaxFinite(hoverRows, ['apxToCr', 'apyToVault', 'apyToNav']);
+  if (!bounds) {
     return {
       rows: [],
       hoverRows: [],
@@ -292,8 +314,8 @@ export function buildRatioPlotData(history: ApyxHistoryView): BuiltPlotData {
       hasData: false,
     };
   }
-  const dataMin = Math.min(...vals, 0.94);
-  const dataMax = Math.max(...vals, 1.005);
+  const dataMin = Math.min(bounds.min, 0.94);
+  const dataMax = Math.max(bounds.max, 1.005);
   const pad = Math.max(0.006, (dataMax - dataMin) * 0.12);
   const axis = niceAxis(Math.max(0.5, dataMin - pad), dataMax + pad, 5);
   return {
@@ -394,8 +416,8 @@ export function buildPricePlotData(history: ApyxHistoryView): BuiltPlotData {
     };
   });
 
-  const vals = collectFinite(hoverRows, ['oracleCr', 'apxUsd', 'strc100']);
-  if (vals.length === 0) {
+  const bounds = minMaxFinite(hoverRows, ['oracleCr', 'apxUsd', 'strc100']);
+  if (!bounds) {
     return {
       rows: [],
       hoverRows: [],
@@ -405,8 +427,8 @@ export function buildPricePlotData(history: ApyxHistoryView): BuiltPlotData {
       hasData: false,
     };
   }
-  const dataMin = Math.min(...vals);
-  const dataMax = Math.max(...vals, 1.0);
+  const dataMin = bounds.min;
+  const dataMax = Math.max(bounds.max, 1.0);
   const pad = Math.max(0.01, (dataMax - dataMin) * 0.12);
   const axis = niceAxis(Math.max(0, dataMin - pad), dataMax + pad, 5);
   return {
@@ -421,7 +443,8 @@ export function buildPricePlotData(history: ApyxHistoryView): BuiltPlotData {
 
 export function buildMorphoPlotData(history: ApyxHistoryView): BuiltPlotData {
   const gapMs = sampleGapThresholdMs(history);
-  const hoverRows: PlotRow[] = history.samples
+  const ordered = ensureSortedByTime(history.samples);
+  const hoverRows: PlotRow[] = ordered
     .filter(s =>
       s.morphoUsdcUtil !== null || s.morphoApxUtil !== null
       || s.morphoUsdcBorrowApy !== null || s.morphoApxBorrowApy !== null,
@@ -434,8 +457,8 @@ export function buildMorphoPlotData(history: ApyxHistoryView): BuiltPlotData {
       apxApy: s.morphoApxBorrowApy !== null ? Math.round(s.morphoApxBorrowApy * 10_000) / 100 : null,
     }));
   const rows = insertSampleGaps(hoverRows, gapMs);
-  const vals = collectFinite(hoverRows, ['usdcUtil', 'apxUtil', 'usdcApy', 'apxApy']);
-  if (vals.length === 0) {
+  const bounds = minMaxFinite(hoverRows, ['usdcUtil', 'apxUtil', 'usdcApy', 'apxApy']);
+  if (!bounds) {
     return {
       rows: [],
       hoverRows: [],
@@ -445,7 +468,7 @@ export function buildMorphoPlotData(history: ApyxHistoryView): BuiltPlotData {
       hasData: false,
     };
   }
-  const hi = Math.max(100, Math.ceil(Math.max(...vals) / 10) * 10);
+  const hi = Math.max(100, Math.ceil(bounds.max / 10) * 10);
   const axis = fixedAxis(0, hi, 5);
   return {
     rows,

@@ -119,7 +119,7 @@ export function buildArbPlotSeries(points: readonly ArbHistoryPoint[]): {
 }
 
 function nearestPointIndex(points: readonly ArbHistoryPoint[], target: number): number {
-  if (!points.length) return -1;
+  if (!points.length || !Number.isFinite(target)) return -1;
   let low = 0, high = points.length;
   while (low < high) {
     const mid = (low + high) >>> 1;
@@ -141,8 +141,10 @@ export function resolveArbHudState(
   points: readonly ArbHistoryPoint[],
   hoverTime: number | null,
 ): ArbHudState {
-  if (hoverTime !== null && points.length > 0) {
-    const pt = points[nearestPointIndex(points, hoverTime)]!;
+  if (hoverTime !== null && Number.isFinite(hoverTime) && points.length > 0) {
+    const idx = nearestPointIndex(points, hoverTime);
+    if (idx < 0) return resolveArbHudState(current, points, null);
+    const pt = points[idx]!;
     const valid = pt.costFloorBps !== null;
     const round1 = (v: number) => Math.round(v * 10) / 10;
     const breakdown: AdaptiveBreakdown | null = valid
@@ -262,6 +264,7 @@ export function resolveArbHudState(
   }
 
   const valid = current.breakdown !== null;
+  const reasons = Array.isArray(current.reasons) ? current.reasons : [];
   return {
     mode: 'live',
     at: current.at,
@@ -270,7 +273,7 @@ export function resolveArbHudState(
     fallback: current.fallback,
     samples: current.samples,
     blockedReason: current.blockedReason,
-    smoothed: current.reasons.some(r => r.includes('EMA')),
+    smoothed: reasons.some(r => r.includes('EMA')),
     entryBpsRich: valid ? current.entryBpsRich : null,
     entryBpsCheap: valid ? current.entryBpsCheap : null,
     exitBpsRich: valid ? current.exitBpsRich : null,
@@ -281,7 +284,7 @@ export function resolveArbHudState(
     iocSlippageBps: valid ? current.iocSlippageBps : null,
     clipUsd: valid ? current.clipUsd : null,
     breakdown: current.breakdown,
-    reasons: current.reasons,
+    reasons,
   };
 }
 
@@ -290,16 +293,21 @@ export function arbAxisBounds(
   values: readonly (number | null | undefined)[],
   options: { minSpan?: number; includeZero?: boolean; floor?: number; count?: number; fallback?: [number, number] } = {},
 ): { domain: [number, number]; ticks: number[] } | null {
-  const finite: number[] = [];
-  for (const v of values) {
-    if (typeof v === 'number' && Number.isFinite(v)) finite.push(v);
+  let low = Infinity;
+  let high = -Infinity;
+  let hasFinite = false;
+  for (let i = 0; i < values.length; i++) {
+    const v = values[i];
+    if (typeof v === 'number' && Number.isFinite(v)) {
+      if (v < low) low = v;
+      if (v > high) high = v;
+      hasFinite = true;
+    }
   }
-  if (!finite.length) {
+  if (!hasFinite) {
     if (!options.fallback) return null;
     return niceAxis(options.fallback[0], options.fallback[1], options.count ?? 5);
   }
-  let low = Math.min(...finite);
-  let high = Math.max(...finite);
   if (options.includeZero) {
     low = Math.min(low, 0);
     high = Math.max(high, 0);
@@ -538,20 +546,24 @@ export function arbMiniSparkGeometry(
   if (!spark || spark.length < 2) return null;
   const validRich: number[] = [];
   const validCheap: number[] = [];
-  const allVals: number[] = [];
+  let min = Infinity;
+  let max = -Infinity;
+  let validCount = 0;
   for (const pt of spark) {
     if (pt.entryBpsRich !== null && Number.isFinite(pt.entryBpsRich)) {
       validRich.push(pt.entryBpsRich);
-      allVals.push(pt.entryBpsRich);
+      if (pt.entryBpsRich < min) min = pt.entryBpsRich;
+      if (pt.entryBpsRich > max) max = pt.entryBpsRich;
+      validCount++;
     }
     if (pt.entryBpsCheap !== null && Number.isFinite(pt.entryBpsCheap)) {
       validCheap.push(pt.entryBpsCheap);
-      allVals.push(pt.entryBpsCheap);
+      if (pt.entryBpsCheap < min) min = pt.entryBpsCheap;
+      if (pt.entryBpsCheap > max) max = pt.entryBpsCheap;
+      validCount++;
     }
   }
-  if (allVals.length < 2) return null;
-  const min = Math.min(...allVals);
-  const max = Math.max(...allVals);
+  if (validCount < 2) return null;
   const padY = 2.5;
   const innerH = Math.max(2, height - padY * 2);
   const innerW = Math.max(2, width - 2);

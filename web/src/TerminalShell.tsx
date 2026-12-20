@@ -236,6 +236,15 @@ export function TerminalShell({ route, available, tokenNotice, optionsNotice = n
     try { localStorage.setItem(TICKER_COLLAPSED_KEY, '0'); } catch { /* unavailable storage */ }
   }, []);
   const handleTickerUnavailable = useCallback(() => { setTickerUnavailable(true); }, []);
+  useEffect(() => {
+    setTickerUnavailable(false);
+  }, [tickerSupported]);
+  useEffect(() => {
+    if (paletteOpen && menuRef.current) {
+      setMenu(null);
+      opener.current = null;
+    }
+  }, [paletteOpen]);
   const show = useCallback((section: MenuSection, trigger: HTMLElement) => {
     if (menuRef.current === section) {
       setMenu(null);

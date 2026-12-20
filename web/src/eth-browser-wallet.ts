@@ -271,13 +271,36 @@ export function discoverBrowserWallets(onChange: (wallets: DiscoveredBrowserWall
   }
   const byId = new Map<string, DiscoveredBrowserWallet>();
   const providersSeen = new Set<Eip1193Provider>();
+  const legacyIdByProvider = new Map<Eip1193Provider, string>();
 
   const emit = () => onChange([...byId.values()]);
 
-  const register = (wallet: DiscoveredBrowserWallet) => {
-    if (providersSeen.has(wallet.provider)) return;
+  const uniqueWalletId = (candidate: string): string => {
+    if (!byId.has(candidate)) return candidate;
+    let suffix = 1;
+    while (byId.has(`${candidate}-${suffix}`)) suffix++;
+    return `${candidate}-${suffix}`;
+  };
+
+  const register = (wallet: DiscoveredBrowserWallet, isLegacy = false) => {
+    if (providersSeen.has(wallet.provider)) {
+      // EIP-6963 异步广播到达时升级此前由 window.ethereum 同步兜底注册的占位项，保留精确钱包名称、uuid 与 rdns
+      if (!isLegacy) {
+        const legacyId = legacyIdByProvider.get(wallet.provider);
+        if (legacyId !== undefined) {
+          legacyIdByProvider.delete(wallet.provider);
+          byId.delete(legacyId);
+          const id = uniqueWalletId(wallet.id);
+          byId.set(id, { ...wallet, id });
+          emit();
+        }
+      }
+      return;
+    }
     providersSeen.add(wallet.provider);
-    byId.set(wallet.id, wallet);
+    const id = uniqueWalletId(wallet.id);
+    if (isLegacy) legacyIdByProvider.set(wallet.provider, id);
+    byId.set(id, { ...wallet, id });
     emit();
   };
 
@@ -291,7 +314,7 @@ export function discoverBrowserWallets(onChange: (wallets: DiscoveredBrowserWall
     const id = typeof detail.info?.uuid === 'string' && detail.info.uuid.trim()
       ? detail.info.uuid.trim()
       : `${rawRdns || rawName}-${byId.size}`;
-    register({ id, name: rawName, rdns: rawRdns, provider: detail.provider });
+    register({ id, name: rawName, rdns: rawRdns, provider: detail.provider }, false);
   };
 
   win.addEventListener('eip6963:announceProvider', handleAnnounce);
@@ -299,7 +322,7 @@ export function discoverBrowserWallets(onChange: (wallets: DiscoveredBrowserWall
     win.dispatchEvent(new Event('eip6963:requestProvider'));
   } catch { /* ignore */ }
 
-  // 兜底检查 window.ethereum（同步与微任务后各扫一次，避免覆盖 EIP-6963 提供的精准名称）
+  // 兜底检查 window.ethereum（同步与微任务后各扫一次，若后续 EIP-6963 异步到达则自动原地升级为精准名称与 rdns）
   const scanLegacy = () => {
     const eth = win.ethereum;
     if (!isProvider(eth)) return;
@@ -312,7 +335,7 @@ export function discoverBrowserWallets(onChange: (wallets: DiscoveredBrowserWall
         name: legacyProviderName(prov, idx),
         rdns: '',
         provider: prov,
-      });
+      }, true);
     });
   };
 
@@ -548,7 +571,10 @@ function parseRawReceipt(txHash: string, raw: unknown): BrowserTxReceipt | null 
   if (!status) return null;
   let blockNumber: number | null = null;
   if (typeof receipt.blockNumber === 'string' && /^0x[0-9a-f]+$/i.test(receipt.blockNumber)) {
-    blockNumber = Number(BigInt(receipt.blockNumber));
+    const parsedBlock = Number(BigInt(receipt.blockNumber));
+    if (Number.isSafeInteger(parsedBlock) && parsedBlock >= 0) blockNumber = parsedBlock;
+  } else if (typeof receipt.blockNumber === 'number' && Number.isSafeInteger(receipt.blockNumber) && receipt.blockNumber >= 0) {
+    blockNumber = receipt.blockNumber;
   }
   const rawContract = normalizedApyxAddress(receipt.contractAddress);
   const contractAddress = rawContract && rawContract !== ZERO_ADDR

@@ -219,7 +219,12 @@ export function createStepUpClient(options: StepUpClientOptions = {}) {
         if (methodSatisfies(outcome.record.method, waiter.requiredMethods)) {
           waiter.resolve(outcome.record);
         } else {
-          waiter.reject(new Error('当前校验方式不满足该高危操作要求，请使用 TOTP 动态码或恢复码重试'));
+          const onlyPassword = waiter.requiredMethods.includes('password') && !waiter.requiredMethods.includes('totp');
+          waiter.reject(new StepUpUnavailableError(
+            onlyPassword
+              ? '当前校验方式不满足该高危操作要求，请使用登录密码重试'
+              : '当前校验方式不满足该高危操作要求，请使用 TOTP 动态码或恢复码重试',
+          ));
         }
       } else {
         waiter.reject(outcome.error);

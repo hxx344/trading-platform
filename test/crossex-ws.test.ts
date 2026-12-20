@@ -57,6 +57,7 @@ async function exchange(t: TestContext, commits?: number[], extraOptions?: Parti
   const hooks = {
     reply: undefined as undefined | Record<string, unknown>, beforeReject: (_payload: Row) => {},
     beforePositions: async () => {}, onDepthRead: () => {},
+    restPosition: (row: Row): Row => row,
     beforeAccount: async () => {}, afterAccount: () => {}, beforeDepth: async () => {}, omitId: false,
     onCancelSend: (_at: number) => {}, onPlaceSend: (_payload: Row, _at: number) => {},
     cancelReply: undefined as undefined | ((o: Row) => Record<string, unknown> | undefined),
@@ -261,7 +262,7 @@ async function exchange(t: TestContext, commits?: number[], extraOptions?: Parti
         { ...position(v), risk_limits: [{ symbol: symbol(v), tiers: [{
           tier: '1', min_risk_limit_value: '0', max_risk_limit_value: '999999', leverage_max: '2',
           maintenance_rate: '0.01', quick_cal_amount: '0',
-        }] }] } : position(v)));
+        }] }] } : hooks.restPosition(position(v))));
     }
     if (path === 'positions/leverage') return json(Object.fromEntries(venues.map(v =>
       [symbol(v), flags.trackRisk === 'leverage' && v === 'BINANCE' ? '5' : '10'])));
@@ -2973,6 +2974,163 @@ test('P1-2 CrossEx WS non-USDT and borrowing asset frames degrade to REST margin
     const s = await f.tick();
     assert.equal(s.job?.status, 'completed', s.job?.message);
     assert.deepEqual(s.owned, { GATE: '0', BINANCE: '0', OKX: '0' });
+  }
+});
+
+test('CrossEx 开仓 401.6 → 601.6 股，Gate 满成同毫秒的中间仓位迟到应核仓且只对冲一次', async t => {
+  t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
+  const f = await exchange(t);
+  await f.start({ qty: '401.6', slice: '401.6' });
+  assert.equal((await f.tick()).job?.status, 'completed');
+  t.mock.timers.tick(1000);
+  await f.start({ qty: '1000', slice: '200' });
+  f.flags.skipPosition = true;
+  let before = 0;
+  f.flags.onIoc = o => {
+    assert.equal(f.ledger().owned.GATE, '601.6');
+    before = f.rest.length;
+    f.fill(o, o.qty);
+    f.push('position', { ...f.position('GATE'), position_qty: '501.6', position_value: '5016' });
+    f.push('position', { ...f.position('GATE'), position_qty: '551.6', position_value: '5516' });
+    f.push('position', f.position('GATE'));
+    f.push('position', f.position('BINANCE'));
+  };
+  await f.service.tick();
+  const s = f.ledger();
+  assert.equal(s.job?.status, 'running', s.job?.message);
+  assert.equal(s.job.done, '200');
+  assert.deepEqual(s.owned, { GATE: '601.6', BINANCE: '-601.6', OKX: '0' });
+  assert.deepEqual(f.orders.map(o => o.qty), ['401.6', '401.6', '200', '200']);
+  assert.ok(f.rest.slice(before).includes('GET positions'));
+  t.mock.timers.tick(1100);
+  f.publish('GATE');
+  f.publish('BINANCE');
+  f.flags.skipPosition = false;
+  f.flags.onIoc = o => f.fill(o, o.qty);
+  assert.equal((await f.tick()).job?.done, '400');
+  assert.equal(f.orders.length, 6);
+});
+
+test('CrossEx 跨批迟到的上一批中间仓位，须有同身份的更新 REST 实仓和已结清原单', async t => {
+  t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
+  const f = await exchange(t);
+  await f.start({ qty: '1000', slice: '200' });
+  const at = Date.now();
+  assert.equal((await f.tick()).job?.status, 'running');
+  t.mock.timers.tick(1100);
+  f.publish('GATE');
+  f.publish('BINANCE');
+  f.flags.onIoc = o => {
+    f.fill(o, o.qty);
+    f.push('position', { ...f.position('BINANCE'), position_qty: '-100', position_value: '1000', update_time: String(at) });
+  };
+  const s = await f.tick();
+  assert.equal(s.job?.status, 'running', s.job?.message);
+  assert.equal(s.job.done, '400');
+  assert.deepEqual(s.owned, { GATE: '400', BINANCE: '-400', OKX: '0' });
+  assert.equal(f.orders.length, 4);
+});
+
+test('CrossEx 成交时序按每腿的最后成交增量核验，Binance 已结清后仅容忍同毫秒的中间数量', async t => {
+  t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
+  for (const offset of [0, 1]) {
+    const f = await exchange(t);
+    await f.start({ mode: 'rpi' });
+    f.flags.skipPosition = true;
+    let injected = false;
+    f.flags.onIoc = o => {
+      f.fill(o, o.qty);
+      f.hooks.beforePositions = async () => {
+        const s = f.ledger();
+        if (injected || s.job?.ioc || s.job?.pending || s.job?.done !== '10') return;
+        injected = true;
+        f.push('position', { ...f.position('BINANCE'), position_qty: '-4', position_value: '40',
+          update_time: String(Number(o.update_time) + offset) });
+      };
+    };
+    await f.service.tick();
+    assert.ok(injected);
+    const s = f.ledger();
+    assert.equal(s.job?.status, offset ? 'review' : 'completed', s.job?.message);
+    assert.equal(f.orders.length, 2);
+    assert.equal(s.owned.BINANCE, '-10');
+  }
+});
+
+test('CrossEx 同毫秒中间仓位不能掩盖新回退、同量换仓、原单外的委托或实仓不符', async t => {
+  t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
+  for (const kind of ['newer', 'backwards', 'id', 'created', 'unmatched', 'foreign', 'rest-id'] as const) {
+    const f = await exchange(t);
+    const jobId = await f.start({ qty: '30', slice: '10' });
+    assert.equal((await f.tick()).job?.done, '10');
+    t.mock.timers.tick(1100);
+    f.publish('GATE');
+    f.publish('BINANCE');
+    f.flags.skipPosition = true;
+    let reads = 0;
+    f.flags.onIoc = o => {
+      f.fill(o, o.qty);
+      const p = f.position('GATE');
+      if (kind === 'backwards') f.push('position', p);
+      f.push('position', { ...p, position_qty: '15', position_value: '150',
+        update_time: String(Date.now() + (kind === 'newer' ? 1 : 0)),
+        position_id: kind === 'id' ? '987' : p.position_id,
+        create_time: kind === 'created' ? String(Date.now() - 10) : p.create_time });
+      f.push('position', p);
+      f.push('position', f.position('BINANCE'));
+      if (kind === 'foreign') f.push('order', { ...o, order_id: '999', text: 'other' });
+      if (kind === 'unmatched') f.qty.GATE = '15';
+      if (kind === 'rest-id') f.ids.GATE = '991';
+      f.hooks.beforePositions = async () => { reads++; };
+    };
+    await f.service.tick();
+    const s = f.ledger();
+    assert.equal(s.job?.status, 'review', kind + ' ' + s.job?.message);
+    if (kind === 'unmatched') assert.equal(reads, 3);
+    else assert.match(s.job.message, kind === 'foreign' ? /无法归属的委托/ :
+      kind === 'newer' ? /GATE 持仓数量落后/ : kind === 'backwards' ? /GATE 持仓数量较上次推送回退/ : /GATE 持仓编号或创建时间/, kind);
+    assert.equal(f.orders.length, 4);
+    assert.equal(s.job.done, '20');
+    if (kind === 'unmatched') {
+      const reconcile = () => f.service.command('control', { requestId: randomUUID(), confirm: true, jobId, action: 'reconcile' }, 'session');
+      await assert.rejects(reconcile());
+      assert.equal(f.ledger().job?.status, 'review');
+      f.qty.GATE = '20';
+      await reconcile();
+      assert.equal(f.ledger().job?.status, 'paused');
+      assert.equal(f.orders.length, 4);
+    }
+  }
+});
+
+test('CrossEx 跨批迟到帧缺乏来源时间、身份、成交区间证明或收紧档位时不能放行对冲', async t => {
+  t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
+  for (const kind of ['missing-time', 'equal-time', 'newer', 'id', 'outside', 'invalid', 'limit'] as const) {
+    const f = await exchange(t);
+    await f.start({ mode: 'rpi', qty: '40', slice: '10' });
+    for (let i = 1; i <= 2; i++) {
+      assert.equal((await f.tick()).job?.done, String(i * 10));
+      t.mock.timers.tick(1100);
+      f.publish('GATE');
+      f.publish('BINANCE');
+    }
+    const at = Date.now() - 1100;
+    if (kind === 'missing-time' || kind === 'equal-time') {
+      f.hooks.restPosition = p => ({ ...p, update_time: kind === 'missing-time' ? '' : String(at) });
+    }
+    f.flags.skipPosition = true;
+    f.flags.onMaker = o => {
+      f.fill(o, o.qty);
+      const p = f.position('BINANCE');
+      f.push('position', { ...p, position_qty: kind === 'outside' ? '-10' : '-15', position_value: kind === 'outside' ? '100' : '150',
+        position_id: kind === 'id' ? '987' : p.position_id, update_time: String(at + (kind === 'newer' ? 1 : 0)),
+        max_leverage: kind === 'limit' ? '1' : kind === 'invalid' ? 'bad' : '25' });
+    };
+    const s = await f.tick();
+    assert.equal(s.job?.status, 'review', kind + ' ' + s.job?.message);
+    assert.equal(f.orders.length, 5, kind);
+    assert.equal(s.job.done, '20', kind);
+    assert.equal(s.owned.BINANCE, '-20', kind);
   }
 });
 

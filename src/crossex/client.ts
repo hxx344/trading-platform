@@ -442,6 +442,7 @@ function isTruncated(rawCount: number, headers: Headers, limit: number): boolean
 // Private metadata must not become part of the account view or the ledger.
 const makerBases = new WeakMap<Account, {
   singleUsdt: boolean; positions: Partial<Record<LegacyVenue, [string, string]>>;
+  positionUpdates: Partial<Record<LegacyVenue, number>>;
   positionsBySymbol: Record<string, [string, string]>;
 }>();
 export const makerBase = (account: Account) => makerBases.get(account);
@@ -501,6 +502,7 @@ function parseAccount(at: number, uid: string | undefined, account: unknown, pos
   }
   const seenSyms = new Set<string>();
   const identities: Partial<Record<LegacyVenue, [string, string]>> = {};
+  const positionUpdates: Partial<Record<LegacyVenue, number>> = {};
   const identitiesBySymbol: Record<string, [string, string]> = {};
   for (const row of rows(positions, 9999)) {
     const info = contractInfo(row, user, effectiveAllowed);
@@ -569,7 +571,11 @@ function parseAccount(at: number, uid: string | undefined, account: unknown, pos
       const created = typeof row.create_time === 'string' ? row.create_time : '';
       if (ref || created) {
         identitiesBySymbol[sym] = [ref, created];
-        if (isLegacy) identities[venue] = [ref, created];
+        if (isLegacy) {
+          identities[venue] = [ref, created];
+          const update = usable(() => timestamp(row.update_time));
+          if (update) positionUpdates[venue] = update;
+        }
       }
       if (!absent(row.max_leverage)) {
         result.positionMaxLeverageBySymbol ??= {};
@@ -627,7 +633,7 @@ function parseAccount(at: number, uid: string | undefined, account: unknown, pos
       amount(asset.price) === '1' && amount(asset.equity) === result.equity &&
       amount(asset.futures_initial_margin) === initial && amount(asset.futures_maintenance_margin) === maintenance &&
       [asset.borrowing_initial_margin, asset.borrowing_maintenance_margin, asset.liability].every(x => amount(x) === '0')) === true;
-  makerBases.set(result, { singleUsdt, positions: identities, positionsBySymbol: identitiesBySymbol });
+  makerBases.set(result, { singleUsdt, positions: identities, positionUpdates, positionsBySymbol: identitiesBySymbol });
   return result;
 }
 

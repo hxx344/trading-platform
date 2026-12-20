@@ -1,3 +1,4 @@
+import type Decimal from '../vendor/decimal.mjs';
 import { classify, makerBase, pushedOrder } from './client.ts';
 import { capturePush, FULL_FILL_TIME_SKEW_MS, validateReport, watchEvidence } from './evidence.ts';
 import { D } from './guards.ts';
@@ -69,6 +70,8 @@ export function makerState(link: MakerLink, book: Book, initialBase: Account, si
   const closing = plan.action === 'close', batchDirection = closing ? -1 : 1;
   const direct = usesMarketHedge(plan) && legacyPair;
   const batchStartOwned = { ...initialBase.positions };
+  const previousOrders = book.state.job!.lastOrders;
+  const batchMeta = makerBase(initialBase);
   let base: Account = { ...initialBase, openOrders: [] };
   let baseHasOpenOrder = false;
   let baseMakerFilled = '0';
@@ -84,15 +87,19 @@ export function makerState(link: MakerLink, book: Book, initialBase: Account, si
   // The batch is bounded by the maker loop. Keep each debit until batch exit
   // so a late source cannot make already consumed buying power reappear.
   const debits: { at: number; cost: string }[] = [];
-  let meta = makerBase(initialBase);
+  let meta = batchMeta;
   const identities = { ...meta?.positions };
   const uncertainOrigin = venues.some(v => !new D(initialBase.positions[v]).isZero() && !identities[v]);
-  let changedPosition = false, fillRevision = -1, assetRevision = -1;
+  let changedPosition = '', fillRevision = -1, assetRevision = -1;
+  function rejectPosition(venue: LegacyVenue, reason: string): never {
+    changedPosition ||= venue + ' ' + reason;
+    throw conflict(changedPosition);
+  }
   function bindPosition(venue: LegacyVenue, pair?: [string, string]) {
     const old = identities[venue];
-    if (old && old.some((value, i) => value && value !== pair?.[i])) changedPosition = true;
+    if (old && old.some((value, i) => value && value !== pair?.[i])) rejectPosition(venue, '持仓编号或创建时间已变化');
     if (pair) identities[venue] = [old?.[0] || pair[0], old?.[1] || pair[1]];
-    if (changedPosition) throw conflict('专户持仓身份已变化，请核对归属');
+    if (changedPosition) throw conflict(changedPosition);
   }
   function checkRest(a: Account, readStart = debits.length) {
     const ids = makerBase(a)?.positions;
@@ -123,9 +130,10 @@ export function makerState(link: MakerLink, book: Book, initialBase: Account, si
     settledOrders.set(order.id, order);
   };
   const waiters = new Set<() => void>();
-  let funds: Margin | undefined, assetDisabled = false, streamDisabled = false, orderDisabled = false, external = false, revision = 0;
+  let funds: Margin | undefined, assetDisabled = false, streamDisabled = false, orderDisabled = false, external = '', revision = 0;
   let orderStartRevision = 0;
   let gateAt = 0, shortAt = 0;
+  const fullIncrements = new Map<LegacyVenue, { at: number; delta: Decimal; target: Decimal }>();
   // Positive proof must agree with the latest REST baseline. Restrictions have
   // their own source clock: a poll must neither erase them nor renew their TTL.
   const recent = (t: number) => Number.isSafeInteger(t) && t > 0 && t <= Date.now() + 1000 && Date.now() - t < 6000;
@@ -155,6 +163,20 @@ export function makerState(link: MakerLink, book: Book, initialBase: Account, si
     else orderDisabled = true;
     reports.clear();
   }
+  // A local REST request time alone cannot date a position. Require a strictly
+  // newer exchange snapshot of this same position, covering the last full fill.
+  function previousFillLag(venue: LegacyVenue, row: Row, at: number, behind: Decimal) {
+    if (!direct || closing || venue === 'OKX' || !recent(at) || at >= initialBase.at) return false;
+    const identity = batchMeta?.positions[venue], updated = batchMeta?.positionUpdates[venue];
+    if (!updated || updated <= at || updated > initialBase.at || !identity?.[0] || !identity[1] ||
+        row.position_id !== identity[0] || row.create_time !== identity[1] ||
+        !/^\d{13}$/.test(identity[1]) || Number(identity[1]) > at) return false;
+    const last = previousOrders.find(o => o.venue === venue && new D(o.filled).gt(0));
+    return !!last && intentSymbol(last) === legacyKoruSymbol(venue) && last.terminal && last.status === 'FILLED' && last.filled === last.qty &&
+      !last.reduceOnly && last.side === (venue === 'GATE' ? 'BUY' : 'SELL') &&
+      (venue === 'GATE' ? last.tif === 'POC' || last.tif === 'RPI' : last.orderType === 'MARKET' && last.tif === 'IOC') &&
+      at <= last.at && last.at <= updated && behind.lt(last.filled);
+  }
   function position(row: Row): boolean {
     const venue = venues.find(v => row.symbol === legacyKoruSymbol(v));
     if (!venue) {
@@ -168,43 +190,50 @@ export function makerState(link: MakerLink, book: Book, initialBase: Account, si
     const inFlight = job?.ioc?.venue === venue ? job.ioc.qty : '0';
     const parsedAt = typeof row.update_time === 'string' && /^\d{13}$/.test(row.update_time) ? Number(row.update_time) : NaN;
     const fromStart = qty.minus(batchStartOwned[venue]).times(sign);
-    let staleLag = false;
+    let staleLag = fromStart.lt(0) && qty.times(direction).gt(0) && previousFillLag(venue, row, parsedAt, fromStart.neg());
     // Positive evidence of somebody else's position is a veto. Even the
     // next full REST poll can still show the pre-event quantity.
     if (currentMaker) {
       const changed = qty.minus(initial.positions[venue]).times(sign);
-      staleLag = Number.isSafeInteger(parsedAt) && parsedAt < base.at &&
+      staleLag ||= Number.isSafeInteger(parsedAt) && parsedAt < base.at &&
         changed.lt(0) && fromStart.gte(0) && qty.times(direction).gte(0) &&
         (venue === 'GATE' || venue === plan.short);
       if (!staleLag && (qty.times(direction).lt(0) || changed.lt(0) || changed.gt(currentMaker.qty) ||
           (venue !== 'GATE' && venue !== plan.short && !qty.isZero()) ||
           (venue === plan.short && qty.minus(owned[venue]).times(sign).gt(inFlight)))) {
-        changedPosition = true;
-        throw new Error();
+        rejectPosition(venue, '持仓数量超出本笔委托范围');
       }
     } else {
       const ahead = qty.minus(owned[venue]).times(sign);
-      staleLag = Number.isSafeInteger(parsedAt) && parsedAt < lastSettledAt &&
+      staleLag ||= Number.isSafeInteger(parsedAt) && parsedAt < lastSettledAt &&
         ahead.lt(0) && fromStart.gte(0) && qty.times(direction).gte(0) &&
         (venue === 'GATE' || venue === plan.short);
       if (!staleLag && (qty.times(direction).lt(0) || ahead.gt(0) || fromStart.lt(0) ||
           (venue !== 'GATE' && venue !== plan.short && !qty.isZero()))) {
-        changedPosition = true;
-        throw new Error();
+        rejectPosition(venue, '持仓数量超出已结清范围');
       }
     }
-    if (row.margin_mode === 'ISOLATED' || row.position_mode === 'DUAL' ||
-        (typeof row.leverage === 'string' && !decimal(row.leverage).eq(base.leverage[venue]))) {
-      changedPosition = true;
-      throw new Error();
+    let at: number, created: string, id: string, max: Decimal;
+    try {
+      if (row.margin_mode === 'ISOLATED' || row.position_mode === 'DUAL' ||
+          (typeof row.leverage === 'string' && !decimal(row.leverage).eq(base.leverage[venue]))) {
+        rejectPosition(venue, '保证金模式、持仓模式或杠杆已变化');
+      }
+      if (row.margin_mode !== 'CROSS' || row.position_side !== 'NONE' ||
+          (row.position_mode != null && row.position_mode !== 'SINGLE') ||
+          (row.exchange_type != null && row.exchange_type !== venue) || (row.business_type != null && row.business_type !== 'FUTURE') ||
+          !decimal(row.isolated_margin).isZero() || !decimal(row.leverage).eq(base.leverage[venue]) ||
+          typeof row.position_id !== 'string' || !/^[1-9]\d{0,39}$/.test(row.position_id)) throw new Error();
+      at = stamp(row.update_time);
+      created = String(stamp(row.create_time));
+      id = row.position_id;
+      max = decimal(row.max_leverage);
+      if (fromStart.lt(0) && !max.gt(0)) throw new Error();
+    } catch (error) {
+      if (fromStart.lt(0)) rejectPosition(venue, '跨批持仓推送无法核实');
+      throw error;
     }
-    if (row.margin_mode !== 'CROSS' || row.position_side !== 'NONE' ||
-        (row.position_mode != null && row.position_mode !== 'SINGLE') ||
-        (row.exchange_type != null && row.exchange_type !== venue) || (row.business_type != null && row.business_type !== 'FUTURE') ||
-        !decimal(row.isolated_margin).isZero() || !decimal(row.leverage).eq(base.leverage[venue]) ||
-        typeof row.position_id !== 'string' || !/^[1-9]\d{0,39}$/.test(row.position_id)) throw new Error();
-    const at = stamp(row.update_time), created = String(stamp(row.create_time));
-    const prior = positions.get(venue), id = row.position_id, max = decimal(row.max_leverage);
+    const prior = positions.get(venue);
     if (staleLag) {
       if (!max.gt(0) || (qty.isZero() && !decimal(row.position_value).isZero())) throw new Error();
       if (!qty.isZero()) bindPosition(venue, [id, created]);
@@ -224,11 +253,18 @@ export function makerState(link: MakerLink, book: Book, initialBase: Account, si
       if (!fresh(at) || at < (prior?.at ?? 0) || !max.gt(0) || (qty.isZero() && !decimal(row.position_value).isZero())) throw new Error();
       if (!qty.isZero()) bindPosition(venue, [id, created]);
       const creditedAt = venue === 'GATE' ? gateAt : shortAt;
-      if ((prior && qty.minus(prior.qty).times(sign).lt(0)) ||
-          (!currentMaker && at >= lastSettledAt && qty.minus(owned[venue]).times(sign).lt(0)) ||
-          (currentMaker && direct && creditedAt && at >= creditedAt && qty.minus(owned[venue]).times(sign).lt(0))) {
-        changedPosition = true;
-        throw new Error();
+      if (prior && qty.minus(prior.qty).times(sign).lt(0)) rejectPosition(venue, '持仓数量较上次推送回退');
+      const behind = new D(owned[venue]).minus(qty).times(sign);
+      if (behind.gt(0) && ((!currentMaker && at >= lastSettledAt) || (currentMaker && direct && creditedAt && at >= creditedAt))) {
+        // Split matches can have the same millisecond as their cumulative fill.
+        // Never use an intermediate position to release risk limits or fund a
+        // hedge. Keep the high-water mark and force reconciliation via REST.
+        const full = fullIncrements.get(venue);
+        if (!full || at !== creditedAt || at !== full.at || Number(created) > at ||
+            !full.target.eq(owned[venue]) || !behind.lt(full.delta)) {
+          rejectPosition(venue, '持仓数量落后于已确认成交');
+        }
+        orderDisabled = true; // Retain prior terminal reports for contradiction checks.
       }
       positions.set(venue, { at, qty: qty.toFixed(), max: max.toFixed(), id, created });
     });
@@ -305,7 +341,8 @@ export function makerState(link: MakerLink, book: Book, initialBase: Account, si
       // including after process restart. Preserve the live maker's identity
       // so that a verified cancellation is still possible.
       if (known) (watchEvidence(book) ?? watchEvidence(book, 'ioc'))?.record([{ conflict: true }]);
-      external = true;
+      external ||= known ? known.venue + ' 已结清委托与后续' + (trade ? '成交' : '委托') + '推送冲突'
+        : '专户收到无法归属的' + (trade ? '成交' : '委托') + '推送';
       throw new Error();
     }
     const watch = watchEvidence(book, slot)!;
@@ -524,6 +561,7 @@ export function makerState(link: MakerLink, book: Book, initialBase: Account, si
     reserved = direct ? makerReservation(nextBasis.gate, plan, base, maker.price, remaining) : null;
     gateAt = 0;
     shortAt = 0;
+    fullIncrements.clear();
     reports.clear();
   }
   function endOrder(settled?: Order) {
@@ -690,7 +728,7 @@ export function makerState(link: MakerLink, book: Book, initialBase: Account, si
           throw conflict('专户推送原号尚未核清');
         }
       }
-      if (changedPosition || external) throw conflict('专户持仓或委托身份已变化，请核对归属');
+      if (changedPosition || external) throw conflict(changedPosition || external);
     },
     waitReport: (slot: Slot, ms: number) => wait(() => report(slot), ms),
     waitIncrement: () => wait(() => {
@@ -700,6 +738,17 @@ export function makerState(link: MakerLink, book: Book, initialBase: Account, si
     waitAccount: (changed: () => boolean) => wait(account, 65, () => changed() || (!closing && assetDisabled)),
     credit(order: Order) {
       if (!new D(order.filled).gt(0)) return;
+      // Gate is observed before applying its cumulative report (and can be
+      // observed again at settlement). IOC credit follows atomic settlement.
+      if (direct && !closing && isLegacyVenue(order.venue)) {
+        const delta = new D(order.filled).minus(order.venue === 'GATE' ? book.state.job!.makerFilled! : '0');
+        if (delta.gt(0)) {
+          if (order.terminal && order.status === 'FILLED' && order.filled === order.qty) {
+            const owned = new D(book.state.owned[order.venue]);
+            fullIncrements.set(order.venue, { at: order.at, delta, target: order.venue === 'GATE' ? owned.plus(delta) : owned });
+          } else fullIncrements.delete(order.venue);
+        }
+      }
       // A REST-only increment has no matching push sequence. In particular a
       // pre-fill asset with the same timestamp cannot fund this execution.
       if (reports.get(order.text)?.order !== order && (order.venue !== 'GATE' ||

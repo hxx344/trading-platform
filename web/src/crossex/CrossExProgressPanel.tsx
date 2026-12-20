@@ -15,6 +15,7 @@ import {
   type ConflictSlot,
 } from './crossex-form.ts';
 import { OrderRows } from './CrossExOrderRows.tsx';
+import { OpeningMargin } from './OpeningMargin.tsx';
 import type { CrossExVM } from './use-crossex.ts';
 
 const VENUES: LegacyVenue[] = ['GATE', 'BINANCE', 'OKX'];
@@ -127,6 +128,7 @@ export function CrossExProgressPanel({ vm, job, state }: { vm: CrossExVM; job: J
         {status === 'running' && <span>{!unsettled && job.nextAt ? '下次检查 ' + stamp(job.nextAt) + ' · ' : ''}有效至 {stamp(job.validUntil)}</span>}
       </div>
       <progress aria-label="双腿成交进度" value={Number(job.done)} max={Number(plan.qty)} />
+      {plan.action === 'open' && <OpeningMargin plan={plan} state={state} vm={vm} />}
       {remaining && <p>本任务剩余 {remaining.qty} 股，含缓冲所需保证金 {num(remaining.margin, 2)} USDT。</p>}
       <p className={review ? 'err' : ''} role="status">{job.message}</p>
       {waitingHedge && job.pendingHedge && <Callout tone="warning">

@@ -9,6 +9,12 @@
 .cx-ticket .cx-action button{height:var(--control-height-lg);font-size:.875rem;border:0;border-radius:0}
 .cx-ticket .cx-action button[aria-pressed=true]{color:var(--accent);box-shadow:inset 0 -2px var(--accent);background:none}
 .cx-ticket .cx-estimate{padding-top:var(--space-sm);border-top:1px solid var(--border)}
+.cx-opening-im{display:grid;gap:var(--space-xs);padding:var(--space-sm);border-radius:var(--radius-sm);background:var(--surface-2)}
+.cx-opening-im b{font-family:var(--font-number);font-variant-numeric:tabular-nums}
+.cx-opening-im .cx-line:first-child b{font-size:.875rem}
+@media(min-width:761px){
+  .cx-progress .cx-opening-im,.cx-progress .cx-opening-im .cx-line{display:flex;flex-wrap:wrap;gap:var(--space-sm) var(--space-lg)}
+}
 .cx-ticket .cx-control input{font-size:1rem;font-variant-numeric:tabular-nums}
 .cx-ticket .cx-control input:focus{outline:1px solid var(--accent);outline-offset:0}
 .cx-ticket .cx-seg[aria-label="挂单腿"] button{white-space:normal;overflow-wrap:anywhere}

@@ -3,14 +3,14 @@ import type { Account, BalanceStrategy, HistoryTruncatedReason, HistoryVenueFilt
 import type { Quote } from '../../../src/crossex/market.ts';
 import { isFokMode, isJobFok, isMakerMode, isTradingVenue, LEGACY_VENUES, MAKER_MODES, usesMarketHedge } from '../../../src/crossex/types.ts';
 import type { CostUnavailableReason, FeeSummary, UnmatchedReason } from '../../../src/crossex/history.ts';
-import { computeLegBTargetQty, estimatePairBatchUsd, pickTierForNotional, qtyForPairAmount } from '../../../src/crossex/pair-pricing.ts';
+import { computeLegBTargetQty, D, estimatePairBatchUsd, pickTierForNotional, qtyForPairAmount } from '../../../src/crossex/pair-pricing.ts';
 import {
   accountLevFor, accountMaxLevFor, accountPosFor, accountRisksFor,
   baseCoinOf, formatLegShort, formatPairLabel, fxRateForCoin, isLegacyExecution, isLegacyKoruPair, isLegacyVenue,
   koreaPair, isTradingPair, legacyKoruPair, legacyKoruSymbol, ownedSymbolMap, PAIR_PRESETS, parseSymbolInfo, quoteCoinOf, READ_ONLY_MARKET,
   REBALANCE_LIMITS, resolveMakerLeg, resolvePair, resolveRoleSpecs, samePair, signedFactor, VENUE_SHORT_NAME,
 } from '../../../src/crossex/pair.ts';
-import { computePricing, evaluatePricing, leverageCheck, qtyForAmount, type Pricing, type PricingBase } from '../../../src/crossex/pricing.ts';
+import { computePricing, evaluatePricing, leverageCheck, positionIM, qtyForAmount, type Pricing, type PricingBase } from '../../../src/crossex/pricing.ts';
 export { estimatePairBatchUsd };
 import Decimal from '../../../src/vendor/decimal.mjs';
 
@@ -1378,6 +1378,38 @@ export function positionMetrics(state: State, fallbackShort?: ShortVenue) {
     imrText: formatMarginRate(account?.initialMarginRate, account?.initialMargin),
     mmrText: formatMarginRate(account?.maintenanceMarginRate, account?.maintenanceMargin),
   };
+}
+
+// 只估算整笔计划新增的持仓 IM。已有仓位、挂单冻结和剩余计划的资金缓冲另列。
+export function estimateOpeningMargin(plan: Plan, state: State, now: number) {
+  const { market, account } = state;
+  if (plan.action !== 'open' || state.pendingLeverage || state.accountError || (state.configured && !account)) return null;
+  if (account && (!Number.isSafeInteger(account.at) || now < account.at || now >= account.at + 6000)) return null;
+  const pair = resolvePair(plan), legacy = isLegacyExecution(plan);
+  const { gate: a, short: b } = market;
+  if (isLegacyKoruPair(pair)) {
+    if (koruQuote(market, 'GATE') !== a || koruQuote(market, plan.short) !== b) return null;
+  } else if (a.symbol !== pair.legA.symbol || b.symbol !== pair.legB.symbol) return null;
+  if (a.venue !== pair.legA.venue || b.venue !== pair.legB.venue || !a.rule || !b.rule || !a.mark || !b.mark) return null;
+  if ([a, b].some(q => q.error || q.halted || quoteView(q, now).expired || !Number.isSafeInteger(q.ruleAt)
+    || q.ruleAt <= 0 || q.ruleAt > now + 1000 || now >= q.ruleAt + 30_000)) return null;
+  const fxA = legacy ? '1' : fxRateForCoin(quoteCoinOf(pair.legA.symbol), account?.assetPrices);
+  const fxB = legacy ? '1' : fxRateForCoin(quoteCoinOf(pair.legB.symbol), account?.assetPrices);
+  if (!fxA || !fxB) return null;
+  try {
+    const levA = new D(plan.legALeverage ?? plan.gateLeverage), levB = new D(plan.legBLeverage ?? plan.shortLeverage);
+    if (account && (!levA.eq(accountLevFor(account, pair.legA.symbol) ?? '0')
+      || !levB.eq(accountLevFor(account, pair.legB.symbol) ?? '0'))) return null;
+    const qtyA = new D(plan.qty), markA = new D(a.mark), markB = new D(b.mark);
+    const stepA = new D(a.rule.step), stepB = new D(b.rule.step);
+    if (![qtyA, markA, markB, levA, levB, stepA, stepB].every(n => n.isFinite() && n.gt(0))
+      || !qtyA.mod(stepA).isZero() || (legacy && !qtyA.mod(stepB).isZero())) return null;
+    const qtyB = legacy ? qtyA : computeLegBTargetQty(pair, qtyA, markA, markB, new D(fxA), new D(fxB), b.rule.step);
+    if (!qtyB.isFinite() || !qtyB.gt(0)) return null;
+    const legA = positionIM(qtyA.times(markA).times(fxA), levA);
+    const legB = positionIM(qtyB.times(markB).times(fxB), levB);
+    return { legA: legA.toFixed(), legB: legB.toFixed(), total: legA.plus(legB).toFixed(), unit: legacy ? 'USDT' : 'USD' };
+  } catch { return null; }
 }
 
 /** Only a synchronized, reconciled pair can describe the next batch of this exact job. */

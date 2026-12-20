@@ -9,6 +9,7 @@ import Decimal from '../../../src/vendor/decimal.mjs';
 import { PendingLeverage, Positions } from './CrossExAccount.tsx';
 import { Dividend, Quotes, Risk } from './CrossExMarket.tsx';
 import { CrossExPairBar } from './CrossExPairBar.tsx';
+import { OpeningMargin } from './OpeningMargin.tsx';
 import { availableToCloseForPair, closeSwitchPatch, type Draft, estimateAmountDisplay, estimateDraftBatchUsd, modeLabel, num, previewLimits, shareUnit, summary, switchToQuantityPatch, toClose, VENUE } from './crossex-form.ts';
 import { useCrossEx, type CrossExVM } from './use-crossex.ts';
 import { entrySymbols, resolveEntry } from './crossex-entry.ts';
@@ -178,6 +179,7 @@ function Ticket({ state, vm }: { state: State; vm: CrossExVM }) {
         <div className="cx-line"><span>试算挂单价 <b>{previewMakerPx}</b> {quoteCoinOf(makerSpec.symbol) ?? 'USD'}</span><span>{marketHedge ? <>{VENUE[draft.short]} 市价对冲（末档参考 <b>{previewHedgePx}</b> USDT）</> : <>{formatLegShort(hedgeSpec)} IOC 保护价 <b>{previewHedgePx}</b> {quoteCoinOf(hedgeSpec.symbol) ?? 'USD'}</>}</span></div>}
       {live && <div className="cx-line cx-leverage"><span>可用 <b>{num(state.account?.available, 2)} USD</b></span>
         <span>当前杠杆 <b>{levA}× / {levB}×</b></span></div>}
+      {opening && <OpeningMargin plan={estimate?.plan} state={state} vm={vm} />}
       {!vm.busyJob && p?.waitForSpread && <Callout tone="warning">{koreaPair(activePair) ? p.errors[0] : '价差未达'}。启动后按间隔复查，满 24 小时仍未达时暂停。</Callout>}
       {!emptyAmount && !vm.busyJob && !vm.switchingShort && (estimate?.error || errors.length > 0) && <Callout tone="warning">{estimate?.error || errors.join(' · ')}</Callout>}
       {deny && !errors.includes(deny) && (vm.switchingShort || deny !== estimate?.error) && <small className="muted">{deny}</small>}

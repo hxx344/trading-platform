@@ -257,6 +257,47 @@ test('CrossEx 双盘口独立推送、同批深度、断源回退与切腿，实
   await Promise.all([books.closed('OKX'), page.goto(site.origin + '/#/status')]);
 });
 
+test('CrossEx 开仓挂单在途时，任务和草稿独立显示整笔双腿预计占用保证金，1280 / 390', async t => {
+  const { site, service, flags } = await tradingSite(t);
+  const send = (op, data) => service.command(op, { confirm: true, requestId: 'margin-' + op, ...data }, 'fixture');
+  await send('setup', { bindingVersion: (await service.state('BINANCE')).bindingVersion,
+    credentials: { key: 'fixture-key', secret: 'fixture-secret' } });
+  const preview = await service.preview({ mode: 'maker', action: 'open', short: 'BINANCE', qty: '1000', slice: '200',
+    intervalSec: 1, spreadBps: '0', slippageBps: '10', capital: '100000', gateLeverage: '25', shortLeverage: '20',
+    feeBps: '7.5', dividend: '0' }, 'fixture');
+  await send('start', { previewId: preview.previewId, mode: 'maker' });
+  const browser = await launchBrowser();
+  t.after(async () => browser.close());
+  const page = await openPage(t, browser, site);
+  await page.route('**/api/crossex/state?*', async route => {
+    const body = await (await route.fetch()).json();
+    body.job.pending = { venue: 'GATE', side: 'BUY', tif: 'POC', qty: '200', price: '9.99', text: 'pending-maker' };
+    await route.fulfill({ json: body });
+  });
+  await page.goto(site.origin + '/#/crossex');
+  const progress = page.locator('.cx-progress'), ticket = page.locator('.cx-ticket');
+  const jobMargin = progress.getByRole('group', { name: '预计占用保证金' });
+  const draftMargin = ticket.getByRole('group', { name: '预计占用保证金' });
+  await progress.getByText(/Gate 普通 Maker 买 200 股/).waitFor();
+  await jobMargin.getByText('915 USDT').waitFor();
+  assert.deepEqual(await jobMargin.locator('b').allTextContents(), ['915 USDT', '407.5', '507.5']);
+  assert.equal(await progress.getByText(/本任务剩余/).count(), 0);
+  await ticket.getByLabel('每腿参考金额').fill('5000');
+  await draftMargin.getByText('457.5 USDT').waitFor();
+  assert.deepEqual(await draftMargin.locator('b').allTextContents(), ['457.5 USDT', '203.75', '253.75']);
+  assert.equal(await jobMargin.getByText('915 USDT').count(), 1);
+  await layout(page, '1280-opening-margin');
+  await page.setViewportSize(mobile);
+  await layout(page, '390-opening-margin');
+  await ticket.getByRole('button', { name: '只减平仓' }).click();
+  assert.equal(await draftMargin.count(), 0);
+  assert.equal(await jobMargin.getByText('915 USDT').count(), 1);
+  flags.funding = { GATE: { markAt: Date.now() - 13000 } };
+  await page.locator('.cx-header').getByRole('button', { name: '刷新' }).click();
+  await jobMargin.getByText('共计 —').waitFor();
+  assert.deepEqual(await jobMargin.locator('b').allTextContents(), ['—', '—', '—']);
+});
+
 test('CrossEx 普通 Maker 无 RPI 权限，模式切换、Binance 分时开平、暂停继续与历史，1280 / 390', { timeout: 30000 }, async t => {
   const { site, service, orders, positions } = await tradingSite(t);
   await service.command('setup', {
@@ -326,6 +367,9 @@ test('CrossEx 普通 Maker 无 RPI 权限，模式切换、Binance 分时开平�
     await service.tick();
     await refresh();
     await progress.getByText(/已配对 3 \/ 5 股/).waitFor();
+    const margin = progress.getByRole('group', { name: '预计占用保证金' });
+    if (closing) assert.equal(await margin.count(), 0);
+    else await margin.getByText('4.58 USDT').waitFor();
     if (!closing) {
       await click('暂停');
       assert.match(await dialog.innerText(), /撤销 Gate 普通 Maker 余单.*触发市价对冲/);
@@ -662,6 +706,8 @@ test('CrossEx 真实页面与路由，替身账户分批开平、回执恢复、
   await page.getByText(/已配对 1000 \/ 2000 股/).waitFor();
   // Remaining margin is based on the live job, independent of the editable 2,000-share draft.
   await page.getByText(/本任务剩余 1000 股，含缓冲所需保证金 1,016\.68 USDT/).waitFor();
+  const jobMargin = page.locator('.cx-progress').getByRole('group', { name: '预计占用保证金' });
+  await jobMargin.getByText('1,982.38 USDT').waitFor();
   assert.equal(await page.getByText(/草稿开仓估算|实际持仓与本次开仓进度不一致/).count(), 0);
   for (const name of ['继续执行', '已在外部全平']) assert.ok(await button(name).isEnabled());
   const pausedOkxGate = Promise.withResolvers();
@@ -676,12 +722,14 @@ test('CrossEx 真实页面与路由，替身账户分批开平、回执恢复、
     for (const name of ['继续执行', '已在外部全平']) assert.ok(await button(name).isDisabled());
   } finally { pausedOkxGate.resolve(); }
   await page.locator('.cx-quote').getByText('OKX · 空').waitFor();
+  await jobMargin.getByText('共计 —').waitFor();
   await click('Binance');
   await page.locator('.cx-quote').getByText('Binance · 空').waitFor();
   flags.accountOffline = true;
   await refresh();
   await page.getByText(/未核实前不能继续执行/).waitFor();
   assert.equal(await page.getByText(/本任务剩余/).count(), 0);
+  await jobMargin.getByText('共计 —').waitFor();
   assert.ok(await button('继续执行').isDisabled());
   assert.ok(await button('停止任务').isEnabled());
   assert.equal(await page.getByText(/已按原号/).count(), 0);
@@ -2396,6 +2444,7 @@ test('CrossEx 按金额分批折算、总量/单批提示分离、预览锁定�
   await ticket.getByRole('group', { name: '挂单腿' }).getByRole('button', { name: 'BN KORU 空' }).click();
   assert.equal(await sliceLabel.locator('.cx-control span').innerText(), 'USD');
   await ticket.getByText(/当前总计主腿 50000 股 KORU（挂单腿总计 50000 股 KORU，按 1:1 等股）。实际金额随成交价变化。/).waitFor();
+  await ticket.getByRole('group', { name: '预计占用保证金' }).getByText('45,750 USD').waitFor();
   await ticket.getByText(/当前每批上限折算主腿 500 股 KORU，单批挂单腿 500 股 KORU。/).waitFor();
 
   // 2. 切到 BN KORU 空 + Gate EWY 多 (1:3) + Maker + IOC（挂单腿 Gate EWY 多）
@@ -2417,6 +2466,8 @@ test('CrossEx 按金额分批折算、总量/单批提示分离、预览锁定�
   await ticket.getByLabel('主腿参考金额').fill('2000');
   await sliceInput.fill('100');
   await ticket.getByText(/当前总计主腿 307\.6 股 KORU（挂单腿总计约 46\.1 股 EWY，按 1:3 名义）。实际金额随成交价变化。/).waitFor();
+  const margin = ticket.getByRole('group', { name: '预计占用保证金' });
+  assert.deepEqual(await margin.locator('b').allTextContents(), ['345.68 USD', '101.47', '244.21']);
   await ticket.getByText(/当前每批上限折算主腿 15\.3 股 KORU，单批挂单腿 2\.2 股 EWY。/).waitFor();
 
   // 15.3 × 6.5 × 3 对应 298.35 USD，2.2 × 130 仅 286 USD，偏离超过 2%。
@@ -2462,6 +2513,8 @@ test('CrossEx 按金额分批折算、总量/单批提示分离、预览锁定�
   });
   assert.ok(mutatedStateResp.ok());
   await page.locator('.cx-quotes').getByText('25').first().waitFor();
+  // 锁定 307.6 股，以新标记价估计整笔持仓保证金，不按原金额重新折股。
+  await margin.getByText('1,330.37 USD').waitFor();
   assert.equal(await page.locator('.cx-preview').count(), 1);
   await ticket.getByText(/预览锁定总计主腿 307\.6 股 KORU（挂单腿按 1:3 名义逐批配算）。实际金额随成交价变化。/).waitFor();
   await ticket.getByText(/预览锁定每批上限主腿 16 股 KORU，首批挂单腿 2\.4 股 EWY。/).waitFor();

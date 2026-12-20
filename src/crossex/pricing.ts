@@ -316,7 +316,7 @@ function tierAt(tiers: Tier[], notional: Decimal): number {
   return tiers.findIndex(t => notional.gte(t.min) && notional.lte(t.max));
 }
 const orderIM = (value: Decimal, leverage: Decimal) => value.div(leverage).plus(value.times(reserve).times(2));
-const positionIM = (value: Decimal, leverage: Decimal) => value.div(leverage).plus(value.times(reserve));
+export const positionIM = (value: Decimal, leverage: Decimal) => value.div(leverage).plus(value.times(reserve));
 const positionMM = (value: Decimal, tier: Tier) =>
   value.times(tier.maintenance).minus(tier.deduction).plus(value.times(reserve));
 

@@ -6,7 +6,7 @@ import { displayBook, newestChange, rememberWithdrawals } from '../src/crossex/u
 import {
   activePairOfDraft, koruQuote, allUnsettledConflicted, availableToClose, balanceBarrier, canArchiveMissing, canHandoffConflict, canSettleLeverage,
   checkRebalanceConfirmDrift, checkRemainingMargin, classifyRiskLevel, closeSwitchPatch, computeRemainingMargin, conflictResolveBarrier, confirmedRefusal, confirmMode, costTone,
-  costUnavailableText, credentialsInputError, DEFAULT_DRAFT, estimateAmountDisplay, estimateDraftBatchUsd, formatDecimal, formatFee, formatFeeSummary, formatFundingCountdown,
+  costUnavailableText, credentialsInputError, DEFAULT_DRAFT, estimateAmountDisplay, estimateDraftBatchUsd, estimateOpeningMargin, formatDecimal, formatFee, formatFeeSummary, formatFundingCountdown,
   formatMarginRate, gateRiskPct, historyModeLabel, historyPagePath, inferGateAvgPrice, legFundingInfo, leverageDraft, matchedBase, modeLabel,
   ownershipError, parseRebalanceConfigDraft, positionMetrics, positionRiskThermometer, previewLimits, rebalanceConfigSignature, rebalanceDraftDirty,
   quoteView, rebalanceDraftFromConfig, refusalHint, remainingMargin, residualSummary,
@@ -326,6 +326,57 @@ test('STATE_PATH 按需附带 history=0 参数', () => {
   assert.equal(STATE_PATH('OKX', true), '/api/crossex/state?short=OKX');
   assert.equal(STATE_PATH('BINANCE', false), '/api/crossex/state?short=BINANCE&history=0');
   assert.equal(STATE_PATH('OKX', false), '/api/crossex/state?short=OKX&history=0');
+});
+
+test('整笔新增持仓保证金按两腿标记价与杠杆分别计入，分批、起仓、部分成交和在途挂单不改变口径', () => {
+  const now = 1800000000000;
+  const plan = { ...DEFAULT_DRAFT, mode: 'maker', qty: '1000', slice: '200' };
+  const state = {
+    market: {
+      gate: { ...market.gate, markAt: now, ruleAt: now },
+      short: { ...market.short, markAt: now, ruleAt: now },
+    },
+    configured: true, account: { at: now, leverage: { GATE: '25', BINANCE: '20' }, assetPrices: { USDT: '0.99' } },
+    owned: { GATE: '700', BINANCE: '-700', OKX: '0' },
+    job: { plan, status: 'running', startOwned: '500', done: '200', pending: { qty: '200' } },
+  };
+  const expected = { legA: '407.5', legB: '508.0075', total: '915.5075', unit: 'USDT' };
+  assert.deepEqual(estimateOpeningMargin(plan, state, now), expected);
+  assert.equal(remainingMargin(state, now), null);
+  const simulation = { ...state, configured: false, job: null, account: null };
+  assert.deepEqual(estimateOpeningMargin({ ...plan, slice: '1000' }, simulation, now), expected);
+  assert.equal(estimateOpeningMargin({ ...plan, action: 'close' }, state, now), null);
+  assert.equal(estimateOpeningMargin({ ...plan, qty: '0.01' }, state, now), null);
+  assert.equal(estimateOpeningMargin({ ...plan, gateLeverage: '21' }, state, now), null);
+  assert.equal(estimateOpeningMargin(plan, { ...state, account: null }, now), null);
+  assert.equal(estimateOpeningMargin(plan, { ...state, pendingLeverage: {} }, now), null);
+  assert.equal(estimateOpeningMargin(plan, state, now + 6000), null);
+  assert.equal(estimateOpeningMargin(plan, simulation, now + 12000), null);
+  for (const patch of [{ mark: null }, { mark: 'NaN' }, { mark: '0' }, { ruleAt: now - 30000 },
+    { symbol: 'BINANCE_FUTURE_EWY_USDT' }, { venue: 'OKX' }]) {
+    const bad = { ...state.market, short: { ...state.market.short, ...patch } };
+    assert.equal(estimateOpeningMargin(plan, { ...state, market: bad }, now), null);
+  }
+});
+
+test('通用组合按合约杠杆、USD 汇率和整笔名义配比向下取整，不能借用同场所其他合约行情', () => {
+  const now = 1800000000000;
+  const legA = PAIR_PRESETS[2].legA;
+  const legB = { venue: 'BYBIT', symbol: 'BYBIT_FUTURE_EWY_USDC', side: 'LONG' };
+  const pair = { ...PAIR_PRESETS[2], legA, legB };
+  const plan = { ...DEFAULT_DRAFT, pair, mode: 'maker', makerLeg: 'B', qty: '100', slice: '10',
+    legALeverage: '10', legBLeverage: '5' };
+  const gate = { ...legA, mark: '10', markAt: now, ruleAt: now, rule: { step: '1' } };
+  const short = { ...legB, mark: '110', markAt: now, ruleAt: now, rule: { step: '1' } };
+  const account = { at: now, leverageBySymbol: { [legA.symbol]: '10', [legB.symbol]: '5' }, assetPrices: { USDC: '0.99' } };
+  const state = { market: { gate, short }, account, configured: true };
+  // 主腿 1,000 USD，对冲腿 3,000 / (110 × 0.99) 向下取整至 27 股。
+  assert.deepEqual(estimateOpeningMargin(plan, state, now), {
+    legA: '100.75', legB: '590.265225', total: '691.015225', unit: 'USD',
+  });
+  assert.equal(estimateOpeningMargin(plan, { ...state, account: { ...account, assetPrices: {} } }, now), null);
+  assert.equal(estimateOpeningMargin(plan, { ...state, market: { gate, short: { ...short, symbol: 'BYBIT_FUTURE_BTC_USDC' } } }, now), null);
+  assert.equal(estimateOpeningMargin({ ...plan, qty: '1' }, state, now), null);
 });
 
 test('拆分剩余保证金计算与时效校验，结果与 remainingMargin 一致并随时间过期', () => {

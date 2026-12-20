@@ -16,8 +16,11 @@ function validBook(book: Book | null) {
 export function newestChange(now: number, ...observations: (BookChange | undefined)[]) {
   let newest: BookChange | undefined;
   for (const c of observations) {
-    if (!c || !/^\d{1,20}$/.test(c.id) || !Number.isSafeInteger(c.at) || c.at > now + 1000 || now - c.at >= 6000) continue;
-    if (!newest || BigInt(c.id) > BigInt(newest.id)
+    if (!c || !/^\d{1,20}$/.test(c.id) || !Number.isSafeInteger(c.at) || c.at <= 0 || c.at > now + 1000) continue;
+    // 不按页面时钟淘汰序号，否则原先被拒的旧盘会在高序号过期时重新生效。
+    // 只有新快照的源时刻已跨过整个旧窗口，才允许重新建立序号基线。
+    if (newest && c.at <= newest.at - 6000) continue;
+    if (!newest || c.at >= newest.at + 6000 || BigInt(c.id) > BigInt(newest.id)
       || (c.id === newest.id && (c.empty !== newest.empty ? c.empty : c.at > newest.at))) newest = c;
   }
   return newest;
@@ -140,7 +143,7 @@ export function useCrossExBooks(
               knownSpecs.current[bucket] = spec;
             }
             if (key !== 'rpi') {
-              changes.current[bucket] = newestChange(frame.now, changes.current[bucket], frame.changes?.[key], book?.change);
+              changes.current[bucket] = newestChange(Date.now() + clockOffset.current, changes.current[bucket], frame.changes?.[key], book?.change);
             }
             const at = frame.withdrawn?.[key];
             if (Number.isSafeInteger(at) && at <= frame.now + 1000) {

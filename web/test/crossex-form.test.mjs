@@ -1610,6 +1610,15 @@ test('Deribit 和 Aster 撤盘或断线后，时间更新但序号较旧的 REST
     const seen = newestChange(60_200, empty.change, rest.change);
     assert.equal(display(empty, rest), null);
     assert.equal(display(null, { ...rest, change }, seen), null);
+    const lagging = { ...rest, at: 60_900, change: { ...rest.change, at: 60_900 } };
+    for (const now of [65_999, 66_000, 66_899]) {
+      const retained = newestChange(now, seen, lagging.change);
+      assert.equal(retained, seen);
+      assert.equal(displayBook(null, lagging, now, 60_000, spec, spec, retained).book, null);
+    }
+    const reset = { ...rest, at: 66_001, change: { ...rest.change, at: 66_001 } };
+    assert.equal(displayBook(null, reset, 66_200, 60_000, spec, spec, seen).book, reset);
+    assert.equal(newestChange(66_200, reset.change, seen), reset.change);
     const updated = { ...rest, change: { ...rest.change, id: '9007199254740994' } };
     assert.equal(display(null, updated, seen), updated);
     assert.equal(display(ws, { ...rest, halted: true }), null);

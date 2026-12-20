@@ -2249,6 +2249,10 @@ test('CrossEx 新增四所双向选择、精确深度、资金费与撤盘恢复
     await row('买一', 0).getByText('0.00000001 ' + a.base).waitFor();
     await row('卖五', 1).getByText('5 ' + b.base).waitFor();
     if (j === 4) {
+      await btn('展开详情').click();
+      await page.locator('.cx-pos-table').getByText('实仓 / 本模块（标的数量）').waitFor();
+      await page.locator('.cx-pos-table tr').filter({ hasText: b.symbol }).getByText('0 / 0 BTC').waitFor();
+      await btn('收起详情').click();
       await row('卖五', 2).getByText('5 BTC').waitFor();
       books.push('BINANCE', { ...snapshot, rpi: null, withdrawn: { gate: 0, hedge: 0, rpi: at } }, pair);
       await row('卖五', 2).filter({ hasText: '—' }).waitFor();

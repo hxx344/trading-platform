@@ -86,7 +86,11 @@ test('CrossEx Kraken REST 按实际源时刻读取升序买盘、当小时相对
     assert.equal(q.ask, null);
     assert.equal(q.withdrawnAt, undefined);
   }
-  assert.equal((await read({ ticker: { suspended: true } })).bid, null);
+  for (const state of [{ suspended: true }, { postOnly: true }]) {
+    const paused = await read({ ticker: state });
+    assert.equal(paused.bid, null);
+    assert.equal(paused.halted, true);
+  }
 });
 
 const product = { symbol: native, quote: 'USD', base: 'XBT', status: 'online', qty_increment: 0.0001, qty_min: 0.0001, price_increment: 1 };

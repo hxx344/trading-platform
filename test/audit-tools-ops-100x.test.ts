@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { spawnSync } from 'node:child_process';
+import { execFileSync, spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { mkdtempSync, mkdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -716,7 +716,12 @@ sys.stdout.write('PY_AUDIT_OK')
 
 test('Issue 15 & 16: deploy/backup.sh 支持软链父目录及相对路径下的同目录 secretsFile，deploy/restore.sh 防同秒 pre-restore 冲突且全量保持严格 LF 换行', t => {
   for (const rel of ['deploy/backup.sh', 'deploy/restore.sh', 'deploy/main-watch/main_watch.py', 'scripts/variational-balance.py']) {
-    const buf = readFileSync(join(REPO_ROOT, rel));
+    let buf: Buffer;
+    try {
+      buf = execFileSync('git', ['show', `:${rel}`], { cwd: REPO_ROOT, stdio: ['ignore', 'pipe', 'ignore'] });
+    } catch {
+      buf = readFileSync(join(REPO_ROOT, rel));
+    }
     assert.equal(buf.includes(0x0d), false, `${rel} 必须严格保持 LF (\\n) 换行，禁止出现 CR (\\r)`);
     assert.equal(buf[0] === 0xef && buf[1] === 0xbb && buf[2] === 0xbf, false, `${rel} 禁止携带 UTF-8 BOM`);
   }

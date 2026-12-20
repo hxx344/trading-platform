@@ -169,8 +169,9 @@ export function CrossExProgressPanel({ vm, job, state }: { vm: CrossExVM; job: J
       <div className="cx-line">{isLegacyPair
         ? VENUES.map(v => <span key={v}>{VENUE[v]} 本模块 <b>{state.owned[v]}</b> / 实仓 <b>{state.account?.positions[v] ?? '—'}</b> 股</span>)
         : [pair.legA, pair.legB].map(leg => <span key={leg.symbol}>{formatLegShort(leg)} 本模块 <b>{ownedMap[leg.symbol] ?? '0'}</b> / 实仓 <b>{state.account ? accountPosFor(state.account, leg.symbol) : '—'}</b> 股</span>)}</div>
+      {job.exitTriggered && <strong className="cx-warn">退出条件已触发，恢复后继续只减，不再等待门槛。</strong>}
       <details><summary>任务 {job.id} · 更新于 {stamp(job.updatedAt)}</summary>
-        <p className="cx-pre">{summary(plan)}</p>
+        <p className="cx-pre">{summary(plan, job.exitTriggered)}</p>
         <OrderRows rows={job.lastOrders} />
       </details>
     </div>

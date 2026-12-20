@@ -1044,6 +1044,11 @@ test('通用双腿组合 STATE_PATH、toPlan 1:3 名义配比、refusalHint 新�
   assert.equal(plan.pair?.id, 'bn-koru-gate-ewy-3x');
   assert.equal(plan.spreadBps, '0');
   assert.match(summary(plan), /BN KORU 空 \+ Gate EWY 多/);
+  const exiting = { ...plan, action: 'close', korea: { takeProfitUsd: 12, maxNakedSec: 4 } };
+  assert.match(summary(exiting, false), /净浮盈止盈 USD 12/);
+  assert.doesNotMatch(summary(exiting, true), /净浮盈止盈 USD 12/);
+  assert.match(summary(exiting, true), /退出条件已触发.*不再等待门槛/);
+  assert.match(summary(exiting, true), /未对冲时限 秒 4/);
 
   const state = {
     configured: true,

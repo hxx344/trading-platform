@@ -104,6 +104,7 @@ export interface RebalancePending {
   conflict: boolean;
   reads: number;
   baseOwned: string;
+  usdtUsd?: string;
   action: 'add' | 'reduce' | 'trim_anchor';
   nyDate?: string;
   auto?: boolean;
@@ -123,6 +124,7 @@ export interface RebalanceState {
   config: RebalanceConfig;
   authorization?: string;
   daily?: { date: string; added: string; attempts: number };
+  dailyByUid?: Record<string, NonNullable<RebalanceState['daily']>>;
   lastAutoNyDate: string | null;
   lastAutoAt: number | null;
   lastResult: RebalanceResult | null;
@@ -535,6 +537,7 @@ export interface State {
   owned: Record<LegacyVenue, string>;
   ownedBySymbol?: Record<string, string>;
   activePair?: PairConfig;
+  ownedPair?: PairConfig;
   rebalance?: RebalanceStatusView;
   job: Job | null;
   notice: string | null;

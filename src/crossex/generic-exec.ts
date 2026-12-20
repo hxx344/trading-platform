@@ -162,7 +162,7 @@ async function resolvePendingOrder(
     }
   };
   if (waitMs > 0) {
-    const deadline = (book.state.job?.plan.korea?.maxNakedSec && !opts?.cancelNow ? book.state.pendingAt ?? now() : now()) + waitMs;
+    const deadline = (!opts?.cancelNow && book.state.job?.hedgeCheck ? book.state.pendingAt ?? now() : now()) + waitMs;
     let cancelAttempts = 0;
     let cancelNextAt = 0;
     let lastCancelAt = 0;
@@ -197,7 +197,7 @@ async function resolvePendingOrder(
           });
           return order;
         }
-        validateReport(book, order);
+        validateReport(book, order, 'pending', { cancelLaggingOpen: !!korea });
       }
       const partial = Boolean(korea && book.evidence.pendingPositive);
       const stopNow = partial || Boolean(opts?.cancelNow)
@@ -286,6 +286,7 @@ async function submitAndWait(
     s.job!.updatedAt = now();
     Object.assign(s, emptyEvidence());
     s.pendingAt = now();
+    if (s.job!.hedgeCheck && isGenericFirstText(intent.text)) s.job!.hedgeCheck.firstAt = s.pendingAt;
   });
   const watch = watchEvidence(book)!;
   try {
@@ -391,12 +392,18 @@ export async function executePairBatch(runtime: Runtime): Promise<{ retryAfterMs
       return {};
     }
 
+    let initialLink: Runtime['link'];
+    let initialVersion: number | undefined;
     let api: CrossExClient;
     let freshMarket: Awaited<ReturnType<NonNullable<typeof market.readPair>>>;
     let account: Account;
     const readPairMarket = () => market.readPair ? market.readPair(pair, true) : market.read(job.plan.short, true);
     try {
-      if (korea && isMakerMode(job.plan.mode)) await runtime.prepareMaker?.();
+      if (korea && isMakerMode(job.plan.mode)) {
+        await runtime.prepareMaker?.();
+        initialLink = runtime.link;
+        initialVersion = initialLink?.version;
+      }
       api = client();
       [freshMarket, account] = await Promise.all([readPairMarket(), api.account()]);
     } catch (error) {
@@ -554,7 +561,21 @@ export async function executePairBatch(runtime: Runtime): Promise<{ retryAfterMs
     if (link) {
       link.notify = (channel, data) => {
         if (book.state.job?.id !== jobId || !book.state.job.pending || book.state.bindingVersion !== link.binding) return;
+        const pending = book.state.job.pending;
+        if (channel === 'position' || channel === 'asset') {
+          if (pending.text === intentFirst.text && (channel === 'position' || (opening &&
+              (typeof data.available_balance !== 'string' || !/^[0-9]+(?:\.[0-9]+)?$/.test(data.available_balance) ||
+              new D(data.available_balance).lt(pricing.requiredMargin ?? 0))))) {
+            reprice = true;
+            wakePending();
+          }
+          return;
+        }
         if (channel !== 'usertrades' && channel !== 'order') return;
+        if (data.text !== pending.text && (!book.evidence.pendingId || data.order_id !== book.evidence.pendingId)) {
+          reprice = true;
+          wakePending();
+        }
         try { capturePush(book, data, channel === 'usertrades'); }
         catch { streamLost = true; }
         if (book.evidence.pendingPositive || book.evidence.pendingConflict || streamLost) wakePending();
@@ -582,7 +603,9 @@ export async function executePairBatch(runtime: Runtime): Promise<{ retryAfterMs
     let orderFirst: Order;
     try {
       orderFirst = await submitAndWait(runtime, intentFirst, () => {
-        if (notRunning() || streamLost || (link && !link.ws.alive)) {
+        if (notRunning() || streamLost || (link && (link !== initialLink || runtime.link !== link ||
+            link.version !== initialVersion || !link.ws.alive || link.binding !== book.state.bindingVersion ||
+            link.ws.uid !== book.state.binding?.uid)) || (initialLink && !link)) {
           throw conflict('任务已暂停、停止或被急停抢占，取消发单');
         }
         requireJobWindow(book.state.job!, now());
@@ -897,9 +920,9 @@ export async function executePairBatch(runtime: Runtime): Promise<{ retryAfterMs
         s.job!.status = 'stopped';
         s.job!.message = '本批已核清，任务已停止';
         s.job!.nextAt = null;
-      } else if (s.job!.status === 'paused' || stopSignal) {
+      } else if (s.job!.status === 'paused' || stopSignal || streamLost) {
         s.job!.status = 'paused';
-        s.job!.message = `本批已完成（${firstLabel} ${orderFirst.filled} / ${secondLabel} ${orderSecond.filled}），任务已暂停`;
+        s.job!.message = streamLost ? 'WS 中断，本批对冲已核实，后续批次已暂停' : `本批已完成（${firstLabel} ${orderFirst.filled} / ${secondLabel} ${orderSecond.filled}），任务已暂停`;
         s.job!.nextAt = null;
       } else {
         s.job!.status = 'running';

@@ -234,7 +234,8 @@ export function openCrossEx({ dir, assertWriter, now = Date.now, market = create
   let commandDone: (() => void) | undefined;
   const previews = new Map<string, { subject: string; revision: number; view: Preview }>();
   const balancePreviews = new Map<string, { subject: string; revision: number; view: BalancePreview }>();
-  const rebalancePreviews = new Map<string, { subject: string; revision: number; view: RebalancePreview }>();
+  const rebalancePreviews = new Map<string, { subject: string; revision: number; view: RebalancePreview; positionVersion?: string }>();
+  let rebalanceRead = 0;
   const catalogSvc = createCatalog();
   const currentActivePair = (override?: PairConfig): PairConfig => {
     if (override) return override;
@@ -544,7 +545,7 @@ export function openCrossEx({ dir, assertWriter, now = Date.now, market = create
       iocConflict: book.iocEvidence?.pendingConflict, iocPositive: book.iocEvidence?.pendingPositive,
       now: now(), configured: Boolean(binding), market: quotes, account, accountError,
       historyError, historyLoaded, orders, trades, ordersTruncated, tradesTruncated,
-      owned: s.owned, ownedBySymbol: ownedMap, activePair: viewPair,
+      owned: s.owned, ownedBySymbol: ownedMap, activePair: viewPair, ownedPair: s.activePair,
       rebalance: buildRebalanceView(rebState, rebMetrics),
       job: s.job,
       notice: blocked() ? '执行账本暂不可写，已拦截所有新委托，恢复后须人工核对' : s.notice,
@@ -590,9 +591,15 @@ export function openCrossEx({ dir, assertWriter, now = Date.now, market = create
   async function rebalancePreview(raw: unknown, subject: string): Promise<RebalancePreview> {
     await ready;
     if (blocked() || active(book.state) || commanding || working) throw conflict('存在在途任务或待核委托，暂不能预览调仓');
+    const generation = ++rebalanceRead;
+    for (const [id, item] of rebalancePreviews) {
+      if (item.subject === subject || item.view.expiresAt <= now()) rebalancePreviews.delete(id);
+    }
     const body = exactSecretKeys(raw ?? {}, [], ['pair', 'repair']);
     const pair = body.pair !== undefined ? parsePairConfig(body.pair) : currentActivePair();
     const repair = body.repair;
+    if (!isFlat(book.state.owned, book.state.ownedBySymbol) && book.state.activePair &&
+        pairKey(pair) !== pairKey(book.state.activePair)) throw conflict('仅允许修复原组合归属');
     if (repair !== undefined && ((repair !== 'reduce' && repair !== 'hedge') || !koreaPair(pair)
       || !book.state.activePair || pairKey(pair) !== pairKey(book.state.activePair))) throw conflict('仅允许修复原组合归属');
     const revision = book.revision;
@@ -623,11 +630,9 @@ export function openCrossEx({ dir, assertWriter, now = Date.now, market = create
       revision,
       metrics,
     };
-    for (const [id, item] of rebalancePreviews) {
-      if (item.subject === subject || item.view.expiresAt <= now()) rebalancePreviews.delete(id);
-    }
+    if (generation !== rebalanceRead) throw conflict('调仓预览已失效，请重新预览');
     if (rebalancePreviews.size >= 32) throw conflict('预览较多，请稍后重试');
-    rebalancePreviews.set(view.previewId, { subject, revision, view: structuredClone(view) });
+    rebalancePreviews.set(view.previewId, { subject, revision, view: structuredClone(view), positionVersion: account.positionVersion });
     return view;
   }
 
@@ -817,6 +822,23 @@ export function openCrossEx({ dir, assertWriter, now = Date.now, market = create
       wake();
       return receipt;
     };
+    // 解绑不重置当日预算，其他 UID 的计数仅留在私有账本。
+    function switchRebalanceOwner(draft: Ledger, uid?: string) {
+      const reb = draft.rebalance;
+      if (!reb) return;
+      if (uid && uid === draft.binding?.uid) {
+        // 同 UID 换凭据仍需保留原单证据和所有冷却计数。
+        reb.config.enabled = false;
+        delete reb.authorization;
+        return;
+      }
+      if (reb.pending) throw conflict('存在待核调仓委托，请先核对调仓');
+      const date = nyseMarketCloseInfo(now()).nyDate;
+      const days = Object.fromEntries(Object.entries(reb.dailyByUid ?? {}).filter(([, d]) => d.date === date));
+      if (draft.binding && reb.daily?.date === date) days[draft.binding.uid] = reb.daily;
+      draft.rebalance = { ...emptyRebalanceState(), config: { ...reb.config, enabled: false },
+        dailyByUid: days, daily: uid ? days[uid] : undefined };
+    }
     // Commit intent, generation and receipt together before changing the credential file.
     // A crash in the gap leaves a fingerprint mismatch, never an active unrecorded key.
     const bind = async (uid: string, credentials: Credentials) => {
@@ -825,12 +847,8 @@ export function openCrossEx({ dir, assertWriter, now = Date.now, market = create
       latestAccountCache = null;
       const receipt = accept({ message: '已核实账户并受理连接变更，请以最新账户读数为准' }, draft => {
         draft.bindingVersion = randomUUID();
+        switchRebalanceOwner(draft, uid);
         draft.binding = { uid, fingerprint: fingerprint(credentials) };
-        if (draft.rebalance) {
-          draft.rebalance.config.enabled = false;
-          delete draft.rebalance.authorization;
-          if (book.state.binding?.uid !== uid) delete draft.rebalance.daily;
-        }
         if (!draft.leverage) draft.notice = null;
       });
       try {
@@ -1187,6 +1205,7 @@ export function openCrossEx({ dir, assertWriter, now = Date.now, market = create
         let dispatched = false;
         try {
           const rebPair = item.view.metrics.pair;
+          if (s.activePair && pairKey(rebPair) !== pairKey(s.activePair)) throw conflict('仅允许修复原组合归属');
           const rebRuntime: Runtime = {
             ...runtime,
             client: guard => client(guard, [rebPair.legA.symbol, rebPair.legB.symbol]),
@@ -1194,6 +1213,7 @@ export function openCrossEx({ dir, assertWriter, now = Date.now, market = create
           const msg = await executeRebalance(rebRuntime, rebPair, {
             auto: false,
             preview: item.view.metrics,
+            positionVersion: item.positionVersion,
             onDispatched: () => { dispatched = true; },
             assertCanSend: assertNotPreempted,
             checkL205: (notionalUsd, reserve, p) => guardL205Open(p.legB.venue === 'OKX' ? 'OKX' : 'BINANCE', notionalUsd, reserve, p),
@@ -1279,8 +1299,8 @@ export function openCrossEx({ dir, assertWriter, now = Date.now, market = create
           clearHistoryCache();
           const receipt = accept({ message: '已停用专用连接' }, draft => {
             draft.bindingVersion = randomUUID();
+            switchRebalanceOwner(draft);
             draft.binding = null; draft.job = null; draft.notice = null;
-            if (draft.rebalance?.config.enabled) draft.rebalance.config.enabled = false;
           });
           release();
           try {

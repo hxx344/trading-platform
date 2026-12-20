@@ -302,7 +302,7 @@ export function privateReads(book: Book) {
   return { begin, settle, settleJob };
 }
 
-export function validateReport(book: Book, order: Order, slot: Slot = 'pending', opts?: { allowConflict?: boolean }) {
+export function validateReport(book: Book, order: Order, slot: Slot = 'pending', opts?: { allowConflict?: boolean; cancelLaggingOpen?: boolean }) {
   const current = evidence(book, slot), intent = book.state.job?.[slot];
   const allowConflict = Boolean(opts?.allowConflict);
   const market = isMarketOrder(intent);
@@ -314,15 +314,18 @@ export function validateReport(book: Book, order: Order, slot: Slot = 'pending',
     order.at >= current!.pendingUpdate ||
     (fullFilled && (allowConflict || current!.pendingUpdate - order.at <= FULL_FILL_TIME_SKEW_MS))
   );
+  // 只有正在撤余的非终态可落后于逐笔下限。该回报不记账，终态仍做完整校验。
+  const lagging = opts?.cancelLaggingOpen && !order.terminal && current?.pendingPositive &&
+    Number.isSafeInteger(order.at) && new D(order.filled).gte(0);
   if (!intent || !current || book.blocked || (!allowConflict && current.pendingConflict) || order.text !== intent.text || order.venue !== intent.venue
     || intentSymbol(order) !== intentSymbol(intent)
     || (order.orderType ?? 'LIMIT') !== (intent.orderType ?? 'LIMIT')
     || (order.tif ?? 'FOK') !== (intent.tif ?? 'FOK')
     || order.side !== intent.side || order.reduceOnly !== intent.reduceOnly
     || !new D(order.qty).eq(intent.qty) || !priceOk
-    || !new D(order.filled).gte(current.pendingFill) || new D(order.filled).gt(intent.qty)
-    || (current.pendingPositive && !new D(order.filled).gt(0))
-    || !timeOk || current.pendingId !== order.id) {
+    || new D(order.filled).gt(intent.qty) || current.pendingId !== order.id
+    || (!lagging && (!new D(order.filled).gte(current.pendingFill)
+      || (current.pendingPositive && !new D(order.filled).gt(0)) || !timeOk))) {
     throw conflict('委托身份、数量或回执与本地记录不符，请人工核对');
   }
 }

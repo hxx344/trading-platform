@@ -4,7 +4,7 @@ import type { ExDivStateView } from '../../../src/exdiv-arb/types.ts';
 import { nyDateYmd } from '../../../src/market/nyse-calendar.ts';
 import { koreaCost, koreaFields, koreaSession, koreaView, EWY, KORU } from '../../../src/crossex/korea.ts';
 import { computePairPricing } from '../../../src/crossex/pair-pricing.ts';
-import { ownedSymbolMap } from '../../../src/crossex/pair.ts';
+import { koreaPair, ownedSymbolMap } from '../../../src/crossex/pair.ts';
 import Decimal from '../../../src/vendor/decimal.mjs';
 import { useLiveResource } from '../use-live-resource.ts';
 import { stamp } from '../labels.ts';
@@ -23,7 +23,7 @@ export function KoreaConditions({ vm, state }: Props) {
     if (!plan || draft.mode === 'fok' || vm.unavailable) return null;
     const candidate = { ...plan, makerLeg };
     const p = computePairPricing(state.market, candidate, state.account, ownedSymbolMap(state.owned, state.ownedBySymbol), vm.now);
-    return p.errors.length && !p.waitForSpread ? null : koreaCost(state.market, p, candidate);
+    return p.errors.length && !p.waitForSpread ? null : koreaCost(p);
   });
   const best = costs[0] && costs[1] ? costs[0].lte(costs[1]) ? 'A' : 'B' : null;
   return <>
@@ -80,20 +80,24 @@ export function KoreaPanel({ vm, state, onExpired }: Props & { onExpired: () => 
   const event = info.data?.koruMonitor;
   const registered = info.data?.events?.find(r => r.event.id === event?.eventId)?.event.leg1.dividendUsd;
   const owned = ownedSymbolMap(state.owned, state.ownedBySymbol);
-  const v = !vm.unavailable && koreaView(state.market, now, state.account, owned[KORU] ?? '0', owned[EWY] ?? '0');
+  const otherOwner = Object.entries(owned).some(([symbol, qty]) => !new Decimal(qty).isZero() &&
+    (!state.ownedPair || !koreaPair(state.ownedPair) || (symbol !== KORU && symbol !== EWY) ||
+      (symbol === KORU ? new Decimal(qty).gt(0) : new Decimal(qty).lt(0))));
+  const v = !vm.unavailable && !otherOwner && koreaView(state.market, now, state.account, owned[KORU] ?? '0', owned[EWY] ?? '0');
   const beta = useSensitivity(now, v ? v.ia?.toFixed() : undefined, v ? v.ib?.toFixed() : undefined);
+  if (otherOwner) return <section className="panel panel-body muted">持仓属于其他组合或方向不符，请切回原组合核对。</section>;
   if (!v) return <section className="panel panel-body muted">KORU / EWY · 等待同步标记价</section>;
   const held = v.na.gt(0) || v.nb.gt(0);
   const locked = vm.busy || vm.busyJob || !state.account || !!state.rebalance?.pending;
   const plan = vm.estimate?.plan, pricing = vm.estimate?.pricing;
-  const cost = pricing && plan && pricing.expiresAt > now ? koreaCost(state.market, pricing, plan) : null;
+  const cost = pricing && plan && pricing.expiresAt > now ? koreaCost(pricing) : null;
   const edge = cost && plan?.action === 'open' && plan.korea?.dividendBps != null && v.discount && v.premium
     ? new Decimal(plan.korea.dividendBps).minus(v.discount).minus(v.premium.mul(3)).minus(cost).minus(new Decimal(plan.feeBps).mul(4)) : null;
   function fillClose(percent: number) {
     const step = state.market.gate.rule?.step;
     if (!step) return;
     const qty = new Decimal(owned[KORU]).abs().mul(percent).div(100).div(step).floor().mul(step).toFixed();
-    vm.edit({ ...closeSwitchPatch(state, draft, activePair), conditions: undefined, qty });
+    vm.edit({ ...closeSwitchPatch(state, draft, activePair), qty });
     document.querySelector('.cx-ticket')?.scrollIntoView({ block: 'start' });
   }
   return <section className="panel cx-korea">
@@ -123,7 +127,7 @@ export function KoreaPanel({ vm, state, onExpired }: Props & { onExpired: () => 
       <div className="cx-korea-detail">
         {['KORU', 'EWY'].map((name, i) => {
           const fee = i ? v.fb : v.fa, q = i ? state.market.short : state.market.gate;
-          return <span key={i}>{name} · 指数 {num(q.indexPrice, 6)} · {q.intervalHours ?? '—'} h · 下期 {value(fee.next, 4)} · 日计 {value(fee.day, 4)} · 累计 {num(state.account?.positionDetailsBySymbol?.[i ? EWY : KORU]?.fundingFee, 4)}</span>;
+          return <span key={i}>{name} · 指数 {num(q.indexPrice, 6)} · {q.intervalHours ?? '—'} h · 下期 {value(fee.next, 4)} USD · 日计 {value(fee.day, 4)} USD · 累计 {num(state.account && now - state.account.at < 6000 ? state.account.positionDetailsBySymbol?.[i ? EWY : KORU]?.fundingFee : null, 4)} USDT</span>;
         })}
         <span>日内有效倍数估计 {num(beta, 3)} · 常规时段约每 10 秒采样，至少 12 组指数收益，最多 89 组。跨日或断流重算，仅供观察。</span>
         <span>扣一天资金费后空间 {value(edge && v.carry ? edge.minus(v.carry) : null)} bp · 按当期费率可覆盖 {edge && edge.gt(0) && v.carry?.gt(0) ? value(edge.div(v.carry), 1) + ' 天' : '—'}</span>

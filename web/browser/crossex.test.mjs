@@ -2722,3 +2722,63 @@ test('CrossEx 导入 Hyperliquid 只读主盘，现盘分市场冲突或无规�
   }
   assert.deepEqual(writes, []);
 });
+
+test('KORU/EWY 隔离其他组合的持仓、比例预填保留止盈、切换修复失败清除旧确认', { timeout: 30000 }, async t => {
+  const { site, service } = await tradingSite(t);
+  await service.command('setup', {
+    confirm: true, requestId: 'ewy-preview-test', bindingVersion: (await service.state('BINANCE')).bindingVersion,
+    credentials: { key: 'fixture-key', secret: 'fixture-secret' },
+  }, 'fixture');
+  const browser = await launchBrowser();
+  t.after(async () => browser.close());
+  const page = await openPage(t, browser, site, viewport);
+  let kind = 'other', revision = 0;
+  await page.route('**/api/crossex/state?*', async route => {
+    const body = await (await route.fetch()).json();
+    if (body.activePair?.legB?.symbol === 'GATE_FUTURE_EWY_USDT') {
+      revision = body.revision;
+      const a = kind === 'reverse' ? '100' : '-100';
+      const b = kind === 'both' ? '15' : '0';
+      body.ownedPair = kind === 'other' ? { ...body.activePair, ratio: '1' } : body.activePair;
+      body.account.positions = body.owned = { GATE: '0', BINANCE: a, OKX: '0' };
+      body.account.positionsBySymbol = body.ownedBySymbol = { BINANCE_FUTURE_KORU_USDT: a, GATE_FUTURE_EWY_USDT: b };
+    }
+    await route.fulfill({ json: body });
+  });
+  await page.route('**/api/crossex/rebalance-preview', async route => {
+    const { pair, repair } = route.request().postDataJSON();
+    if (repair === 'reduce') return route.fulfill({ status: 409, json: { message: '缺口低于起订量' } });
+    await route.fulfill({ json: { previewId: 'mock-preview', revision, expiresAt: Date.now() + 30000,
+      metrics: { pair, repair, ready: true, needsRebalance: true, orderQty: '15', targetSymbol: pair.legB.symbol,
+        orderSide: 'BUY', action: 'add', reduceOnly: false, limitPrice: '130', estimatedNotionalUsd: '1950', driftPct: '100' } } });
+  });
+  await page.goto(site.origin + '/#/crossex');
+  await page.getByRole('button', { name: '切换组合' }).click();
+  await page.getByRole('button', { name: 'BN KORU 空 + Gate EWY 多 (1:3)' }).click();
+  const repair = page.getByRole('button', { name: '补齐缺腿' });
+  for (const k of ['other','reverse']) {
+    kind = k;
+    await page.getByRole('button', { name: '刷新', exact: true }).first().click();
+    await page.getByText(/持仓属于其他组合或方向不符/).waitFor();
+    assert.equal(await repair.count(), 0);
+  }
+  kind = 'single';
+  await repair.click();
+  await page.locator('.cx-rebalance .cx-preview').getByText(/开仓/).waitFor();
+  await page.getByRole('button', { name: '只减风险' }).click();
+  await page.locator('.cx-rebalance .cx-preview').waitFor({ state: 'detached' });
+  kind = 'both';
+  await page.getByRole('button', { name: '平仓 25%' }).click();
+  await page.locator('.cx-korea-conditions summary').click();
+  const profit = page.getByLabel('组合净浮盈止盈 USD');
+  await profit.fill('120');
+  await page.getByLabel('单批首腿风险上限 USD').fill('5000');
+  for (const name of ['平仓 50%', '全部退出', '平仓 25%']) {
+    await page.getByRole('button', { name }).click();
+    assert.equal(await profit.inputValue(), '120');
+    assert.equal(await page.getByLabel('单批首腿风险上限 USD').inputValue(), '5000');
+  }
+  await layout(page, '1280-ewy-positions');
+  await page.setViewportSize(mobile);
+  await layout(page, '390-ewy-positions');
+});

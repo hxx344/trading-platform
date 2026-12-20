@@ -2,7 +2,7 @@ import { ChevronDown, ChevronUp } from 'lucide-react';
 import { lazy, Suspense, useEffect, useId, useMemo, useRef, useState } from 'react';
 import { isTradingVenue, type BalanceStrategy, type LegacyVenue, type State } from '../../../src/crossex/types.ts';
 import {
-  accountDetailFor, accountLevFor, accountPosFor, isLegacyKoruPair, isLegacyVenue,
+  accountDetailFor, accountLevFor, accountPosFor, koreaPair, isLegacyKoruPair, isLegacyVenue,
   legacyKoruSymbol, ownedSymbolMap, parseSymbolInfo,
 } from '../../../src/crossex/pair.ts';
 import Decimal from '../../../src/vendor/decimal.mjs';
@@ -167,8 +167,9 @@ function RiskThermometer({
   thermo,
   imrText,
   mmrText,
-  fundingSummary,
+  fundingSummary, showLegacy,
 }: {
+  showLegacy: boolean;
   thermo: RiskThermometerView;
   imrText: string;
   mmrText: string;
@@ -200,12 +201,12 @@ function RiskThermometer({
     {thermo.openBlocked && <div className="cx-thermo-blocked" role="status">
       禁开仓保护：{thermo.openBlocked}{thermo.openBlocked.includes('保证金率') ? '（此处指 Gate 原生倒数口径）' : ''}
     </div>}
-    <div className="cx-funding-strip">
+    {showLegacy && <div className="cx-funding-strip">
       {fs.kind === 'same-window' && fs.netFee !== null ? <span className="cx-funding-net">
         KORU 三腿同窗单期净预估 <b className={fs.tone && 'cx-' + fs.tone}>{formatDecimal(fs.netFee, 4, { signed: true })} USDT</b>
       </span> : <b>KORU 三腿资费</b>}
       <small className="muted">{note}</small>
-    </div>
+    </div>}
   </div>;
 }
 
@@ -367,7 +368,7 @@ export function Positions({ vm, state }: { vm: CrossExVM; state: State }) {
             tone={account.openBlocked ? 'warn' : undefined}
             note={'IMR ' + imrText + ' · MMR ' + mmrText}
           />
-          <HistoryMetric
+          {!koreaPair(pair) && <><HistoryMetric
             name="KORU 三腿配对与残腿"
             value={pairTitle}
             tone={pairTone}
@@ -378,9 +379,9 @@ export function Positions({ vm, state }: { vm: CrossExVM; state: State }) {
             value={totalUnrealizedPnl !== null ? formatDecimal(totalUnrealizedPnl, 4, { signed: true }) + ' USDT' : '—'}
             tone={spreadTone(totalUnrealizedPnl)}
             note={'名义 ' + (totalNotional !== null ? num(totalNotional, 2) + ' USDT' : '—') + (notionalPartial ? '（部分腿缺名义）' : '') + (pnlPartial ? '（部分腿缺浮盈）' : '') + (hasMismatch ? ' · 实仓与本模块有差异' : '')}
-          />
+          /></>}
         </div>
-        {thermo && fundingSummary && <RiskThermometer thermo={thermo} imrText={imrText} mmrText={mmrText} fundingSummary={fundingSummary} />}
+        {thermo && fundingSummary && <RiskThermometer showLegacy={!koreaPair(pair)} thermo={thermo} imrText={imrText} mmrText={mmrText} fundingSummary={fundingSummary} />}
         <div className="cx-scroll-hint muted">左右滑动查看完整持仓与资费列</div>
         <div className="table-wrap"><table className="data cx-pos-table">
           <thead><tr><th>场所</th><th>杠杆</th><th>实仓 / 本模块（{isLegacyPair ? '股' : '标的数量'}）</th><th>开仓均价</th><th>标记价</th><th>名义价值</th><th>未实现盈亏</th><th>强平价</th><th>资金费率 / 下次结算</th><th>单期预估资费</th></tr></thead>

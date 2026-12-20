@@ -3,7 +3,7 @@ import { nyseMarketCloseInfo, nyLocalToUtcMs } from '../market/nyse-calendar.ts'
 import type { Market, Quote } from './market.ts';
 import type { Account, KoreaRules, Plan } from './types.ts';
 import type { Pricing } from './pricing.ts';
-import { koreaPair, resolvePair } from './pair.ts';
+import { fxRateForCoin, koreaPair, resolvePair } from './pair.ts';
 
 const D = Decimal.clone({ precision: 64 });
 export const KORU = 'BINANCE_FUTURE_KORU_USDT', EWY = 'GATE_FUTURE_EWY_USDT';
@@ -42,18 +42,24 @@ export function currentMarks(m: Market, now: number) {
   return m.gate.symbol === KORU && m.short.symbol === EWY && Math.abs(m.gate.markAt - m.short.markAt) <= 2000
     && [m.gate, m.short].every(q => q.mark && q.markAt <= now + 1000 && q.markAt > now - 12000);
 }
+export function fundingDeadline(m: Market) {
+  return Math.min(...[m.gate, m.short].map(q => Math.min(q.nextFunding ?? 0, (q.fundingAt ?? q.markAt) + 12000, q.intervalUntil ?? Infinity)));
+}
 function funding(q: Quote, notional: Decimal, sign: number, now: number) {
   if (q.funding == null || !q.nextFunding || q.nextFunding <= now || (q.fundingAt ?? q.markAt) <= now - 12000) return {};
   const next = notional.times(q.funding).times(sign);
   const hours = q.intervalHours;
-  return { next, day: hours && hours > 0 && hours <= 24 && q.nextFunding - now <= hours * 3600000 + 1000
+  return { next, day: (q.intervalUntil ?? Infinity) > now && hours && hours > 0 && hours <= 24 && q.nextFunding - now <= hours * 3600000 + 1000
     ? next.mul(24).div(hours) : undefined };
 }
 export function koreaView(m: Market, now: number, account: Account | null, a: string, b: string) {
   if (!currentMarks(m, now)) return null;
+  const rate = fxRateForCoin('USDT', account?.assetPrices);
+  if (!rate || new D(a).gt(0) || new D(b).lt(0)) return null;
+  const fx = new D(rate);
   const A = m.gate, B = m.short;
   const qa = new D(a).abs(), qb = new D(b).abs();
-  const na = qa.mul(A.mark!), nb = qb.mul(B.mark!);
+  const na = qa.mul(A.mark!).mul(fx), nb = qb.mul(B.mark!).mul(fx);
   const ia = A.indexPrice && new D(A.indexPrice).gt(0) ? new D(A.indexPrice) : null;
   const ib = B.indexPrice && new D(B.indexPrice).gt(0) ? new D(B.indexPrice) : null;
   const fa = funding(A, na, 1, now), fb = funding(B, nb, -1, now);
@@ -64,25 +70,20 @@ export function koreaView(m: Market, now: number, account: Account | null, a: st
   const da = details?.[KORU], db = details?.[EWY];
   const valid = da && db && new D(da.qty).eq(qa.neg()) && new D(db.qty).eq(qb) && qa.gt(0) && qb.gt(0);
   const sum = (k: 'fundingFee' | 'tradingFee' | 'unrealizedPnl') =>
-    valid && da[k] != null && db[k] != null ? new D(da[k]!).plus(db[k]!) : null;
+    valid && da[k] != null && db[k] != null ? new D(da[k]!).plus(db[k]!).mul(fx) : null;
   const fundingTotal = sum('fundingFee'), fees = sum('tradingFee'), gross = sum('unrealizedPnl');
   const net = gross && fees && fundingTotal ? gross.plus(fundingTotal).minus(fees) : null;
   return {
     na, nb, ia, ib, target: na.mul(3), gap: na.mul(3).minus(nb), fa, fb, carry, day,
-    indexGap: ia && ib ? qa.mul(ia).mul(3).minus(qb.mul(ib)) : null,
+    indexGap: ia && ib ? qa.mul(ia).mul(3).minus(qb.mul(ib)).mul(fx) : null,
     discount: ia ? ia.minus(A.mark!).mul(10000).div(ia) : null,
     premium: ib ? new D(B.mark!).minus(ib).mul(10000).div(ib) : null,
     gross, fundingTotal, fees, net,
   };
 }
 
-export function koreaCost(m: Market, p: Pricing, plan: Plan) {
-  const trade = plan.action === 'open' ? p.open : p.close;
-  if (!trade || !p.nextB || !m.gate.mark || !m.short.mark || !p.next || !new D(p.next).gt(0)) return null;
-  const a = new D(p.next), b = new D(p.nextB);
-  const slippage = new D(m.gate.mark).minus(trade.gateVwap).times(a)
-    .plus(new D(trade.shortVwap).minus(m.short.mark).times(b)).times(plan.action === 'open' ? 1 : -1);
-  return slippage.plus(trade.fee).times(10000).div(a.times(m.gate.mark));
+export function koreaCost(p: Pricing) {
+  return p.koreaCostBps == null ? null : new D(p.koreaCostBps);
 }
 
 // 每批先看两腿真实方向的限价与深度。信号缺失不能被当作零成本。
@@ -102,7 +103,7 @@ export function koreaCondition(m: Market, plan: Plan, p: Pricing, account: Accou
   if (k.maxPremiumBps != null && !view.premium?.lte(k.maxPremiumBps)) return '等待 EWY 溢价达标';
   if (k.maxCarryBps != null && !view.carry?.lte(k.maxCarryBps)) return '等待日净资金费达标';
   if (k.minEdgeBps != null && k.dividendBps != null) {
-    const cost = koreaCost(m, p, plan);
+    const cost = koreaCost(p);
     if (!cost || !view.discount || !view.premium || !view.carry) return '缺少基差、深度或资金费周期';
     const edge = new D(k.dividendBps).minus(view.discount).minus(view.premium.mul(3))
       .minus(cost).minus(new D(plan.feeBps).mul(4)).minus(view.carry);

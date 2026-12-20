@@ -156,7 +156,7 @@ for (const message of [
   '条件仅限 Binance KORU 空与 Gate EWY 多 1:3', '仅允许修复原组合归属', '调仓布尔参数无效', '调仓账户或状态已变化，请重新确认组合与规则',
   '调仓数据过期或已离开交易窗口', '今日调仓尝试已达上限', '组合方向或归属不符', '调仓两腿标记价不同步',
   '指数价缺失，暂停指数调仓', '仅常规交易时段允许调仓', '日净资金费缺失或超上限，暂停加仓',
-  '已按 EWY 总额或当日调仓新增上限封顶', '最坏成交额超过档位或开仓容量', '预计可用保证金低于安全底线',
+  '已按 EWY 总额或当日调仓新增上限封顶', '已按保护价和可用额度封顶', '最坏成交额超过档位或开仓容量', '预计可用保证金低于安全底线',
   '资金费缺失或超限', 'EWY 仓位或当日新增上限不足', '账户或开仓容量异常，不能补仓',
   '修复盘口或规则不可用', '缺口低于起订量，无法按此方式修复', '保护价内深度不足',
   '请重新确认执行模式', '维持保证金率不高于 100%，禁止开仓', '初始保证金率低于 100%，禁止开仓',
@@ -1920,7 +1920,7 @@ export function historyModeLabel(pair: {
   return pair.fokRepair === 'partial' ? base + ' · 含 FOK 补对冲' : base;
 }
 
-export function summary(plan: Plan) {
+export function summary(plan: Plan, exitTriggered = false) {
   const opening = plan.action === 'open';
   const maker = isMakerMode(plan.mode) && MAKER_MODES[plan.mode].label;
   if (!isLegacyExecution(plan)) {
@@ -1935,7 +1935,7 @@ export function summary(plan: Plan) {
         : '双腿限价 FOK',
       `主腿 ${plan.qty} ${quantityLabel(baseA)}${makerLeg === 'B' ? `（锚定 ${formatLegShort(p.legA)}）` : ''}，${new Decimal(plan.qty).gt(plan.slice)
         ? `每批最多 ${plan.slice} ${sizeLabel(baseA)}，间隔 ${plan.intervalSec} 秒` : '单次委托'}`,
-      ...(koreaPair(p) ? ['开仓偏离容限 2%，未对冲时限从挂单起算，超时撤余核单。', ...Object.entries(plan.korea ?? {}).map(([k, v]) => koreaFields[k as keyof typeof koreaFields] + ' ' + v)] : []),
+      ...(koreaPair(p) ? ['开仓偏离容限 2%，未对冲时限从挂单起算，超时撤余核单。', ...(exitTriggered ? ['退出条件已触发，恢复后继续只减，不再等待门槛。'] : []), ...Object.entries(plan.korea ?? {}).filter(([key]) => !exitTriggered || key.startsWith('maxNaked')).map(([k, v]) => koreaFields[k as keyof typeof koreaFields] + ' ' + v)] : []),
       `配比方式：${p.ratioMode === 'notional' ? `按名义 1:${p.ratio}` : `按${shareUnit(baseA) ? '等股' : '数量'} 1:${p.ratio}`}${p.ratioMode === 'qty' ? `，最低价差 ${plan.spreadBps} bp` : ''}，滑点上限 ${plan.slippageBps} bp`,
     ].join('\n');
   }

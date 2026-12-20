@@ -49,6 +49,7 @@ export interface Quote extends Book {
   fundingAt?: number;
   indexPrice?: string;
   intervalHours?: number;
+  intervalUntil?: number;
   bookSpec?: BookSpec;
   withdrawnAt?: number;
   venue: Venue;
@@ -357,12 +358,20 @@ function readMark(q: Quote, targetSymbol: string, res: Result | null, funding: R
   q.mark = decimal(parsed.venue === 'GATE' ? info.mark_price : parsed.venue === 'BINANCE' ? info.markPrice : info.markPx);
   if (parsed.venue === 'GATE' || parsed.venue === 'BINANCE') {
     try { q.indexPrice = decimal(parsed.venue === 'GATE' ? info.index_price : info.indexPrice); } catch { /* 独立缺失 */ }
-    const sec = Number(info.funding_interval);
+    const integer = (v: unknown) => typeof v === 'number' || (typeof v === 'string' && /^[0-9]{1,5}$/.test(v)) ? Number(v) : NaN;
+    const sec = integer(info.funding_interval);
     if (parsed.venue === 'GATE' && Number.isSafeInteger(sec) && sec >= 60 && sec <= 86400) q.intervalHours = sec / 3600;
-    if (parsed.venue === 'BINANCE' && Array.isArray(funding?.data)) {
-      const matches = funding.data.filter(r => r?.symbol === info.symbol);
-      const hours = matches.length === 0 && funding.data.length && funding.data.every(r => typeof r?.symbol === 'string' && Number(r.fundingIntervalHours) > 0) ? 8 : matches.length === 1 ? Number(matches[0].fundingIntervalHours) : 0;
-      if (Number.isInteger(hours) && hours >= 1 && hours <= 24) q.intervalHours = hours;
+    if (parsed.venue === 'BINANCE' && funding && Array.isArray(funding.data) && funding.data.length &&
+        funding.at <= Date.now() + 1000 && funding.at + 60000 > Date.now() &&
+        funding.data.every(r => {
+          const h = integer(r?.fundingIntervalHours);
+          return typeof r?.symbol === 'string' && !!r.symbol && Number.isInteger(h) && h >= 1 && h <= 24;
+        })) {
+      const matches = funding.data.filter(r => r.symbol === info.symbol);
+      if (matches.length <= 1) {
+        q.intervalHours = matches.length ? integer(matches[0].fundingIntervalHours) : 8;
+        q.intervalUntil = funding.at + 60000;
+      }
     }
   }
   // 结算切换期不可把空字符串或上一期费率显示成下一期的 0；此项不参与保护价。

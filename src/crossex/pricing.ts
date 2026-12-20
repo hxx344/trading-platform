@@ -13,6 +13,7 @@ export interface Margin {
 }
 export interface Pricing {
   errors: string[]; waitForSpread: boolean; expiresAt: number;
+  koreaCostBps?: string;
   next: string; nextB?: string; batches: number | null; step: string | null;
   gateLimit: string | null; shortLimit: string | null; shortEstimate: string | null; worstBps: string | null;
   open: Trade | null; close: Trade | null;

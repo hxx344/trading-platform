@@ -2,7 +2,7 @@
 import Decimal from '../vendor/decimal.mjs';
 import type { Market, Quote, Rule, Tier } from './market.ts';
 import { koreaPair } from './pair.ts';
-import { driftLimitPct, koreaCondition } from './korea.ts';
+import { driftLimitPct, fundingDeadline, koreaCondition } from './korea.ts';
 import {
   accountLevFor,
   accountMaxLevFor,
@@ -227,6 +227,8 @@ export function computePairPricing(
   const makerLabel = makerLeg === 'A' ? labelA : labelB;
 
   const expiresAt = Math.min(
+    opening && koreaPair(pair) && (plan.korea?.maxCarryBps != null || plan.korea?.minEdgeBps != null)
+      ? fundingDeadline(market) : Infinity,
     qA.at + 6000, qA.ruleAt + 30_000, qA.markAt + 12_000, opening ? qA.capacityAt + 6000 : Infinity,
     qB.at + 6000, qB.ruleAt + 30_000, qB.markAt + 12_000, opening ? qB.capacityAt + 6000 : Infinity,
     account ? account.at + 6000 : Infinity,
@@ -482,6 +484,12 @@ export function computePairPricing(
     const notA = pxA.times(nextA).times(fxA);
     const notB = pxB.times(nextB).times(fxB);
     const feeTotal = notA.plus(notB).times(plan.feeBps).div(10_000);
+    if (koreaPair(pair) && nextA.gt(0)) {
+      const refA = nextA.times(qA.mark).times(fxA);
+      const refB = nextB.times(qB.mark).times(fxB);
+      const impact = refA.minus(notA).plus(notB.minus(refB)).mul(opening ? 1 : -1);
+      result.koreaCostBps = impact.plus(feeTotal).mul(10000).div(refA).toFixed();
+    }
     const ratioDiffBps = notB.minus(notA.times(pair.ratio)).div(notA.times(pair.ratio)).times(10_000);
     result.worstBps = ratioDiffBps.toFixed(2);
     result.roundTripFee = feeTotal.times(2).toFixed(4);
@@ -587,7 +595,8 @@ export function computePairPricing(
   if (koreaPair(pair)) {
     if (Math.abs(qA.markAt - qB.markAt) > 2000) result.errors.push('两腿标记价时间差超过 2 秒');
     const maxFirst = plan.korea?.maxNakedUsd;
-    if (maxFirst && (makerLeg === 'A' ? nextA.mul(D.max(qA.mark, limPxA)) : nextB.mul(D.max(qB.mark, limPxB))).gt(maxFirst)) {
+    if (maxFirst && (!fxA || !fxB || (makerLeg === 'A' ? nextA.mul(D.max(qA.mark, limPxA)).mul(fxA)
+      : nextB.mul(D.max(qB.mark, limPxB)).mul(fxB)).gt(maxFirst))) {
       result.errors.push('首腿本批名义额超过未对冲上限，请降低每批上限');
     }
     if (opening) {

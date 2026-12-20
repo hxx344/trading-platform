@@ -406,13 +406,16 @@ export function useCrossEx(onExpired: () => void, retired: boolean, showHistory 
 
   const getRebalancePreview = (pair: PairConfig, repair?: 'reduce' | 'hedge') => perform(async () => {
     if (!state || !account || unavailable || !isTradingPair(pair)) return;
+    setRebalancePreview(null);
     const token = revision.current;
     const res = await api<RebalancePreview>('/api/crossex/rebalance-preview', {
       body: { pair, repair },
       timeoutMs: 25_000,
     });
     if (token !== revision.current || latest.current.unavailable) return;
-    if (!res?.previewId || res.revision !== latest.current.state?.revision || !Number.isFinite(res.expiresAt)) {
+    if (!res?.previewId || res.revision !== latest.current.state?.revision || !Number.isFinite(res.expiresAt) ||
+        !res.metrics || !samePair(res.metrics.pair, pair) || res.metrics.repair !== repair ||
+        (repair && res.metrics.reduceOnly !== (repair === 'reduce'))) {
       throw new Error('调仓预览已过期或状态变化，请重新预览');
     }
     setRebalancePreview(res);
@@ -568,7 +571,7 @@ export function useCrossEx(onExpired: () => void, retired: boolean, showHistory 
     const jobPair = resolvePair(job.plan);
     const { makerSpec: jobMakerSpec } = resolveRoleSpecs(jobPair, resolveMakerLeg(job.plan));
     const jobMakerLabel = isLegacyExecution(job.plan) ? 'Gate' : formatLegShort(jobMakerSpec);
-    const what = resume ? '账户 ' + resume.uid + (isLegacyExecution(job.plan) ? ' · 每腿剩余 ' : ' · 主腿剩余 ') + resume.remaining + ' ' + sizeLabel(baseCoinOf(jobPair.legA.symbol) ?? '标的单位') + '。继续执行原计划，有效期重新计为 24 小时，仍有单腿成交风险。\n' + summary(job.plan)
+    const what = resume ? '账户 ' + resume.uid + (isLegacyExecution(job.plan) ? ' · 每腿剩余 ' : ' · 主腿剩余 ') + resume.remaining + ' ' + sizeLabel(baseCoinOf(jobPair.legA.symbol) ?? '标的单位') + '。继续执行原计划，有效期重新计为 24 小时，仍有单腿成交风险。\n' + summary(job.plan, job.exitTriggered)
       : resumeHedge ? '账户 ' + resumeHedge.uid + ' · 未对冲残腿 ' + resumeHedge.residualQty + ' 股（参考 Gate 成交均价 ' + resumeHedge.gateAvgPrice + ' USDT）。\n恢复后将按每 2 秒自动巡检 ' + VENUE[job.plan.short] + ' 盘口，待价差与深度达标后用 FOK 自动补对冲，有效期重新计为 24 小时。' + (maker ? maker + ' 任务补齐残腿后会自动暂停，不会自动挂出下一笔 ' + maker + ' 委托。' : '在残腿完全配平前不会开启新批次。')
         : action === 'handoff' ? '仅在已人工平掉全部归属合约仓位，且任务最后更新已满 10 秒后确认。服务将间隔 3 秒复查空仓，核实后清除本模块持仓并终止原计划。此操作不会下单。'
           : action === 'reconcile' ? (maker ? '如本任务仍有 ' + jobMakerLabel + ' ' + maker + ' 挂单，将尝试撤销余单。' : '') + '按原编号查询委托并与实际持仓核对。此操作不会补单、平仓或清除本地持仓。'

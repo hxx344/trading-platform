@@ -97,6 +97,7 @@ export interface JobSummary {
   reason: string | null;
   /** The executor's zero-fill end code (docs/native-spread.md); absent or null otherwise and in older summaries. */
   endCode?: string | null;
+  nativeLead?: { automatic: boolean };
   /** Absent in summaries made before hynix existed: oil. */
   market?: 'oil' | 'hynix' | 'goldoil' | 'native';
   /** One of the two jobs of a four-leg confirm (docs/oil.md 11); absent or null on every other job. */
@@ -163,7 +164,7 @@ function describePairJob(summary: JobSummary | null, jobId: string, status: stri
     const legs = [a, b].map(leg => `${VENUE_TEXT[leg.venue] ?? leg.venue} ${sideText(leg.side)} ${clip(leg.filledBarrels, 24)} / ${clip(leg.plannedBarrels, 24)} ${unit}`);
     const transient = nativeTransientEnd(summary, status);
     // Wording kept free of fault words so a transient zero-fill end reads as progress (P2), not a fault to acknowledge.
-    if (transient) return `【原生跨所任务零成交结束】${a.symbol} ${action} · ${legs.join('、')} · 任务 ${short(jobId)}：${transient}，两腿均无成交，规则可稍后再次触发`;
+    if (transient) return `【原生跨所任务零成交结束】${a.symbol} ${action} · ${legs.join('、')} · 任务 ${short(jobId)}：${transient}，两腿均无成交${summary.nativeLead?.automatic === false ? '，本次手动委托已结束，不会自动重试' : summary.nativeLead?.automatic ? '，后续请查看规则状态' : ''}`;
     const title = (JOB_TITLES[status] ?? status).replace('原油', '原生跨所');
     return `【${title}】${a.symbol} ${action} · ${legs.join('、')} · 任务 ${short(jobId)}${tail}`;
   }

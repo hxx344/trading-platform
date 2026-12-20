@@ -212,7 +212,10 @@ export function createBinanceConnector(options: BinanceConnectorOptions): VenueC
         continue;
       }
       if (failure.kind === 'not-found' && !mutation) return null;
-      if (mutation && (failure.kind === 'rejected' || failure.kind === 'timestamp')) {
+      // USD-M -5021 is conclusive only for the FOK request itself. A 5xx
+      // response or an echo with conflicting order evidence remains uncertain.
+      const fokRejected = reply.status === 400 && endpoint.method === 'POST' && params.timeInForce === 'FOK' && failure.code === -5021;
+      if (mutation && (failure.kind === 'rejected' || failure.kind === 'timestamp' || fokRejected)) {
         // 只认纯拒单应答。夹带订单号、成交信息或其他订单的标识时，仍须按原号核对（L039）。
         if (!isPlainCodeMsgRefusal(reply.data, allowedEcho)) {
           throw new VenueError('uncertain', 'Binance 拒单回报与委托信息冲突');
@@ -220,7 +223,7 @@ export function createBinanceConnector(options: BinanceConnectorOptions): VenueC
         if (failure.kind === 'rejected' && failure.code === -4061) {
           modes.delete(bindingKey(binding));
         }
-        const priceMoved = endpoint.method === 'POST' && failure.kind === 'rejected' && (failure.code === -4016 || failure.code === -4024);
+        const priceMoved = fokRejected || endpoint.method === 'POST' && failure.kind === 'rejected' && (failure.code === -4016 || failure.code === -4024);
         throw new VenueError('rejected', failure.message, priceMoved ? { reasonCode: 'price_moved' } : undefined);
       }
       throw new VenueError(mutation ? 'uncertain' : 'read-failed', failure.message);

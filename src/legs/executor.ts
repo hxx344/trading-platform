@@ -1111,6 +1111,9 @@ export function createExecutorCore<Pruned extends Record<string, number>, Public
       for (const read of reads) checkAccountFresh(read.snapshot, now(), budgets.previewQuoteMaxAgeMs);
       return reads;
     })();
+    if (intent.market === 'native' && policy.orders?.latestQuote) {
+      for (const item of reads) item.quote = policy.orders.latestQuote(item.quote);
+    }
     const quantities = policy.size(intent, [reads[0]!, reads[1]!]);
     const at = now();
     const quoteEvidence = [reads[0]!.quote, reads[1]!.quote] as const;
@@ -1665,7 +1668,6 @@ export function createExecutorCore<Pruned extends Record<string, number>, Public
     if (hasVar || protectedPair) checkDeadline();
     if (protectedPair && orderRules?.latestQuote) {
       for (const item of checks) {
-        checkBook(item.quote, at, budgets.sendQuoteMaxAgeMs);
         item.quote = orderRules.latestQuote(item.quote);
       }
     }
@@ -2740,8 +2742,8 @@ export function createExecutorCore<Pruned extends Record<string, number>, Public
         : nativeIoc && lead.state === 'canceled' && lead.reasonCode === 'non_ioc' ? 'native_non_ioc'
         : nativeIoc && lead.state === 'not-created' ? 'native_not_created' : undefined;
       const refusal = lead?.state === 'not-sent' ? lead.note : nativeIoc && lead.state === 'rejected'
-        ? nativeCode === 'native_price_rejected' ? '交易所因价格或 IOC 未成交拒单' : '交易所拒绝，未确认是价格原因'
-        : nativeCode === 'native_non_ioc' ? '交易所因非 IOC 原因撤单，请核对' : undefined;
+        ? nativeCode === 'native_price_rejected' ? '交易所因价格或即时成交条件拒单' : '交易所拒绝，未确认是价格原因'
+        : nativeCode === 'native_non_ioc' ? '交易所因其他原因撤单，请核对' : undefined;
       finish(job, stopped ? 'stopped' : 'failed', `首腿未成交（${note ?? refusal ?? lead?.state ?? '未发送'}），未发送对冲腿`, stopped ? undefined : nativeCode ?? (expired ? 'lead_unfilled' : priceMoved ? 'price_moved' : undefined));
       return;
     }

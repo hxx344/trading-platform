@@ -561,3 +561,13 @@ test('binance FOK 限价发单与原号核对均验证有效方式，拒绝市�
   await assert.rejects(connector.query(binding(), { ...request, timeInForce: 'ioc' }, options), kind('read-failed'));
   await assert.rejects(connector.place(binding(), { ...request, type: 'market', limitPrice: null }, send()), kind('not-sent'));
 });
+
+test('Binance -5021 仅识别纯 FOK 拒单，冲突的订单、非 FOK 和 5xx 仍待核', async () => {
+  for (const [status, tif, extra, refusal] of [[400,'fok',{},true], [400,'ioc',{},false], [502,'fok',{},false],
+    [400,'fok',{ orderId: 1 },false], [400,'fok',{ executedQty: '1' },false]] as const) {
+    const { venue, connector } = setup();
+    venue.script('POST /fapi/v1/order', () => json({ code: -5021, msg: 'FOK order rejected', ...extra }, status));
+    await assert.rejects(connector.place(binding(), order({ timeInForce: tif }), send()), (e: unknown) =>
+      e instanceof VenueError && (refusal ? e.kind === 'rejected' && e.reasonCode === 'price_moved' : e.kind === 'uncertain'));
+  }
+});

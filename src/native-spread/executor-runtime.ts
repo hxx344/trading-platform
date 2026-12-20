@@ -44,7 +44,7 @@ export function createNativeExecution({ db, connectors, environment, executor, p
   const activeNativeBindings = () => VENUES.map(pairExecution.boundAccount)
     .filter((binding): binding is AccountBinding => binding !== undefined && byVenue.get(binding.venue)?.available?.() !== false);
   const requireNative = () => nativeRules ?? reject('native_unavailable', nativeError ?? '请在设置中导入原油执行账户或配置 Variational 会话以启用原生跨所套利', 503);
-  async function prepareNative(ticket: NativeTicket, session: string, bounds?: [string, string], budget?: NativeOpenBudget, onQuoteRead?: () => void, threshold?: string, signal?: AbortSignal) {
+  async function prepareNative(ticket: NativeTicket, session: string, bounds?: [string, string], budget?: NativeOpenBudget, onQuoteRead?: () => void, threshold?: string, requireFok?: boolean, signal?: AbortSignal) {
     signal?.throwIfAborted();
     assertWriter();
     if (pairExecution.draining) reject('shutting_down', '服务正在停止', 503);
@@ -136,7 +136,7 @@ export function createNativeExecution({ db, connectors, environment, executor, p
       pair = await planPair(nativeIntent(ticket, bounds), onQuoteRead, signal);
     }
     signal?.throwIfAborted();
-    protectNativePlan(pair.plan, pair.quoteEvidence, !!bounds, jointThreshold);
+    protectNativePlan(pair.plan, pair.quoteEvidence, !!bounds, jointThreshold, requireFok);
     if (bounds && nativeDepth?.owns(pair.quoteEvidence[0])) {
       protectedExecution({ action: ticket.action, legs: pair.plan.legs }, pair.quoteEvidence, nativeDepth);
     }
@@ -405,7 +405,7 @@ export function createNativeExecution({ db, connectors, environment, executor, p
       timer?.unref();
       const signal = deadline ? anySignal(requestSignal ? [deadline.signal, requestSignal] : [deadline.signal]) : requestSignal;
       try {
-        return publicPreview((await prepareNative(ticket, session, undefined, undefined, undefined, undefined, signal)).plan);
+        return publicPreview((await prepareNative(ticket, session, undefined, undefined, undefined, undefined, undefined, signal)).plan);
       } catch (error) {
         if (deadline?.signal.aborted) return reject('native_preview_timeout', '等待两所的账户和报价超时，请重新预览', 504);
         throw error;
@@ -416,7 +416,7 @@ export function createNativeExecution({ db, connectors, environment, executor, p
     },
     startNative,
     stopNative: (id: string, request?: { requestId: string; session: string; closeOnly?: true }) => requireNative().stop(id, request),
-    tickNative: () => pairExecution.draining || !pairExecution.held || executor.retired ? Promise.resolve() : nativeRules?.tick() ?? Promise.resolve(),
+    tickNative: () => pairExecution.draining || !pairExecution.held || executor.retired ? Promise.resolve() : nativeRules?.tick(undefined, listening) ?? Promise.resolve(),
     async nativeLoop(context: LoopContext) {
       if (listening) return;
       listening = true;
@@ -461,6 +461,7 @@ export function createNativeExecution({ db, connectors, environment, executor, p
               if (context.stopped() || executor.retired || pairExecution.closed) break;
               const current = performance.now();
               schedule = nativeRules.schedule().map(r => ({ ...r, due: r.delay ? current + r.delay : 0 }));
+              for (const rule of schedule) if (!last.has(rule.id)) last.set(rule.id, started);
               for (const id of last.keys()) if (!schedule.some(r => r.id === id)) last.delete(id);
             }
             if (regular) regularAt = performance.now() + nativeRules.nextPollDelayMs(performance.now() - started);

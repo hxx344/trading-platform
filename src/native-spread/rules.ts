@@ -36,6 +36,7 @@ const freshSource = (next: Source, previous: Source | undefined) => previous !==
   next.book.sourceTime > previous.book.sourceTime && next.latestReceivedAt > previous.latestReceivedAt;
 const principal = (leg: NativeRulePreview['legs'][number]): Principal => ({
   accountKey: leg.accountKey, credentialVersion: leg.credentialVersion, accountMode: leg.accountMode, contractSize: leg.instrument.contractSize,
+  ...(leg.nativeLead?.tif === 'fok' ? { requireFok: true } : {}),
   quantityStep: leg.instrument.quantityStep, assetClass: leg.instrument.assetClass ?? 'crypto',
   ...(leg.venue === 'gate' ? { gateQuantityUnit: 'base' } : {}),
 });
@@ -66,6 +67,8 @@ function validatePlan(rule: Rule, plan: NativeRulePreview, action: Action): void
       || binding.contractSize !== leg.instrument.contractSize || leg.venue !== (i === 0 ? rule.ticket.longVenue : rule.ticket.shortVenue) || leg.symbol !== rule.ticket.symbol
       || (leg.venue === 'gate' && (binding.gateQuantityUnit !== 'base' || leg.instrument.contractSize !== '1'))
       || (rule.ticket.automation.funding && binding.assetClass !== 'crypto')
+      || (binding.quantityStep !== undefined && binding.quantityStep !== leg.instrument.quantityStep)
+      || (binding.requireFok && leg.nativeLead?.tif !== 'fok')
       || (spec.timed && binding.positionMode !== leg.positionMode)
       || ((spec.timed || spec.ladder || spec.funding || leg.venue === 'gate') && (binding.quantityStep !== leg.instrument.quantityStep || binding.assetClass !== (leg.instrument.assetClass ?? 'crypto')))) {
       reject('native_binding', '原生规则的账户、合约或面值已变化，请核对', 409);
@@ -266,7 +269,7 @@ export function createNativeRules(db: DatabaseSync, hooks: NativeRuleHooks) {
         const delaySec = empty ? Math.min(timed.intervalSec, 15) : timed.intervalSec;
         rule.nextAt = hooks.now() + delaySec * 1000;
         timedDeadlines.set(rule.id, monotonicNow() + delaySec * 1000);
-        const reason = job.endCode === 'native_price_rejected' ? '交易所价格或 IOC 拒单'
+        const reason = job.endCode === 'native_price_rejected' ? '交易所因价格或即时成交条件拒单'
           : job.endCode === 'native_not_created' ? '原单已核实未创建'
           : job.endCode === 'price_moved' ? '盘口越过保护价，未发送'
           : job.endCode === 'native_quote' ? '盘口失效，未发送'
@@ -378,9 +381,12 @@ export function createNativeRules(db: DatabaseSync, hooks: NativeRuleHooks) {
       return now.wallAt;
     };
   }
-  async function evaluate(rule: Rule, strategy: Strategy, running: () => boolean, targeted: boolean) {
+  async function evaluate(rule: Rule, strategy: Strategy, running: () => boolean, targeted: boolean, scheduled: boolean) {
     if (inFlight(rule.phase)) { reconcile(rule); return; }
-    if (rule.phase === 'review' || (targeted && monotonicNow() < (previewAfter.get(rule.id) ?? 0))) return;
+    if (rule.phase === 'review') return;
+    const venues = [rule.ticket.longVenue, rule.ticket.shortVenue];
+    const throttle = scheduled && !strategy.needsContinuity && venues.includes('binance') && venues.includes('bybit');
+    if (throttle && monotonicNow() < (previewAfter.get(rule.id) ?? 0)) return;
     const spec = rule.ticket.automation, ladder = spec.ladder, timed = spec.timed;
     if (timed && rule.nextAt) {
       const at = monotonicNow(), remaining = rule.nextAt - hooks.now();
@@ -388,6 +394,7 @@ export function createNativeRules(db: DatabaseSync, hooks: NativeRuleHooks) {
       timedDeadlines.set(rule.id, deadline);
       if (at < deadline) return;
     }
+    if (throttle) previewAfter.set(rule.id, monotonicNow() + 100);
     const observeOpen = strategy.needsContinuity && (rule.phase === 'waiting' || (!!ladder && !rule.closeOnly));
     // Variational 的询价与 Hyperliquid、Aster、Bitget 的盘口都是逐次 REST 读取，按同一间隔节流。
     if ([rule.ticket.longVenue, rule.ticket.shortVenue].some(venue => !isCexVenue(venue))) {
@@ -541,8 +548,8 @@ export function createNativeRules(db: DatabaseSync, hooks: NativeRuleHooks) {
     const session = ruleSession(rule.id);
     const observePreviewClock = continuous ? watchPreviewClock(timing) : undefined;
     const openCap = action === 'close' ? undefined : timed ? timedOpenCap(timed, ticket.quantity, add(rule.held, ticket.quantity)) : move?.openCap ?? spec.maxLegUsdt;
-    if (!continuous) previewAfter.set(rule.id, monotonicNow() + 1_000);
-    const plan = await hooks.preview(ticket, session, bounds, openCap ? { cap: openCap, floor: timed ? '0' : ladder?.minOrderUsdt } : undefined, observePreviewClock, threshold);
+    if (throttle) previewAfter.set(rule.id, monotonicNow() + 1_000);
+    const plan = await hooks.preview(ticket, session, bounds, openCap ? { cap: openCap, floor: timed ? '0' : ladder?.minOrderUsdt } : undefined, observePreviewClock, threshold, rule.principals[0]?.requireFok);
     if (!current()) return;
     validatePlan(rule, plan, action);
     if (timed) {
@@ -570,7 +577,7 @@ export function createNativeRules(db: DatabaseSync, hooks: NativeRuleHooks) {
       update(rule);
     });
   }
-  async function pass(selected?: ReadonlySet<string>) {
+  async function pass(selected: ReadonlySet<string> | undefined, scheduled: boolean) {
     const generation = pollGeneration;
     const running = () => !closed && pollGeneration === generation;
     for (const row of active()) {
@@ -581,7 +588,7 @@ export function createNativeRules(db: DatabaseSync, hooks: NativeRuleHooks) {
       try {
         const { automation } = parseNativeTicket(rule.ticket);
         if (!automation) throw new ContractError(409, 'native_preview', '原生规则缺少自动开平仓参数');
-        await evaluate(rule, nativeOpenStrategy(automation.openStrategy), running, !!selected);
+        await evaluate(rule, nativeOpenStrategy(automation.openStrategy), running, !!selected, scheduled);
       } catch (error) {
         if (!running()) return;
         // Lost single-writer lease: abort pass immediately without mutating memory maps or writing review state.
@@ -629,7 +636,7 @@ export function createNativeRules(db: DatabaseSync, hooks: NativeRuleHooks) {
         ? { state: 'accepted', id: previewId } : { state: 'unknown' };
     },
     view: () => [...active(), ...(db.prepare(`SELECT ${ruleColumns} FROM native_spread_rules WHERE ended=1 ORDER BY rowid DESC LIMIT 20`).all() as StoredRow[]).map(decode)].map(view),
-    tick: (selected?: ReadonlySet<string>) => flight ??= pass(selected).finally(() => { flight = null; }),
+    tick: (selected?: ReadonlySet<string>, scheduled = true) => flight ??= pass(selected, scheduled).finally(() => { flight = null; }),
     schedule() {
       const at = monotonicNow();
       return active().map(rule => {

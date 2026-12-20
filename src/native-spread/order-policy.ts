@@ -2,6 +2,7 @@ import { nearestBarrels, quantityForBarrels } from '../barrels.ts';
 import { reject, VENUE_NAMES } from '../contracts.ts';
 import { cmp, isMultiple, isZero, min, mul, units } from '../decimal.ts';
 import { splitExposureBatches, type PairExecutionPolicy } from '../legs/pair-policy.ts';
+import { needsFullLead } from './execution-price.ts';
 import { timedOpenCap } from './timed.ts';
 
 export const nativePairPolicy: PairExecutionPolicy = {
@@ -52,6 +53,15 @@ export const nativePairPolicy: PairExecutionPolicy = {
       }
       if (!hedgeQuantity && !basisOnly && leg.nativeLead?.threshold !== undefined && cmp(current.tickSize, leg.instrument.tickSize) !== 0) {
         reject('native_instrument', '首腿价格步长已变化，须重新核对价差保护价', 409);
+      }
+      const lead = job.legs[0];
+      if (!hedgeQuantity && !basisOnly && leg.index === 1 && lead.nativeLead && (lead.venue === 'binance' || lead.venue === 'bybit')) {
+        if (lead.nativeLead.tif === 'ioc' && needsFullLead(lead, { ...leg, instrument: current }, job.action === 'open')) {
+          reject('native_fok', '对冲门槛已变化，部分成交可能无法配平，请重新预览', 409);
+        }
+        if (cmp(current.minQuantity, leg.quantity) > 0 || (job.action === 'open' && cmp(current.minNotional, leg.instrument.minNotional) > 0)) {
+          reject('min_notional', '对冲所最低下单要求已提高，等待重新预览', 409);
+        }
       }
       const sameCatalog = current.catalogVersion === leg.instrument.catalogVersion;
       const gateMultiplierChanged = leg.venue === 'gate' && cmp(current.quantityStep, leg.instrument.quantityStep) !== 0;

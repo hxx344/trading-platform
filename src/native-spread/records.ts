@@ -6,7 +6,7 @@ import type { TimedGrid } from './timed.ts';
 export type Phase = 'waiting' | 'holding' | 'working' | 'review' | 'ended';
 export interface Principal {
   accountKey: string; credentialVersion: number; accountMode: string; contractSize: string;
-  quantityStep?: string; assetClass?: string; gateQuantityUnit?: 'base';
+  requireFok?: true; quantityStep?: string; assetClass?: string; gateQuantityUnit?: 'base';
   offset?: string; positionMode?: string;
 }
 export type RuleTicket = NativeTicket & { automation: NativeAutomation };

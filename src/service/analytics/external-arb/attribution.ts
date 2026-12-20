@@ -1168,7 +1168,9 @@ export function buildExternalArbReport(input: BuildExternalArbReportInput): {
   const ethGap = [...(activeScopes?.evm ?? [])].some(hash => missingHistory(`eth:mainnet:${hash}`));
   const bnGap = (strategy: 'ant-arb' | 'apyx-onchain-arb') => Boolean(activeBinanceRev) &&
     ['um', 'pm-um'].some(scope => {
-      if (activeStreams.some(s => s.status === 'idle' && s.streamKey.startsWith(`bn:${scope}:`))) return false;
+      const product = activeStreams.filter(s => s.streamKey.startsWith(`bn:${scope}:`));
+      const latest = Math.max(...product.map(s => s.lastAttemptAt));
+      if (product.length && product.every(s => s.lastAttemptAt < latest || s.status === 'idle')) return false;
       return SYMBOL_TARGETS.some(t => t.strategy === strategy && ['trades', 'funding'].some(kind =>
         missingHistory(`bn:${scope}:${kind}:${t.symbol}`)));
     });

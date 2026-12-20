@@ -404,7 +404,8 @@ export async function syncBinanceExternalArb(opts: BinanceSyncOptions): Promise<
       // 1. Trades
       const prevTrade = store.getCursor(tradeKey);
       if (!prevTrade || prevTrade.cooldownUntil <= nowMs) {
-        const sameCred = prevTrade?.credentialRev === credentialRev && prevTrade.status !== 'permission_denied';
+        const sameCred = prevTrade?.credentialRev === credentialRev
+          && prevTrade.status !== 'permission_denied' && prevTrade.status !== 'idle';
         const { from, windows } = timeWindows(store, sameCred ? prevTrade : null, lookbackStartMs, nowMs);
         const budget = { used: 0 };
         let completedUpToMs = sameCred ? (prevTrade?.cursorMs ?? 0) : 0;
@@ -589,7 +590,8 @@ export async function syncBinanceExternalArb(opts: BinanceSyncOptions): Promise<
       const prevFund = store.getCursor(fundKey);
       if (!prevFund || prevFund.cooldownUntil <= now()) {
         const fundAttemptAt = now();
-        const sameCred = prevFund?.credentialRev === credentialRev && prevFund.status !== 'permission_denied';
+        const sameCred = prevFund?.credentialRev === credentialRev
+          && prevFund.status !== 'permission_denied' && prevFund.status !== 'idle';
         const { from, windows } = timeWindows(store, sameCred ? prevFund : null, lookbackStartMs, fundAttemptAt);
         const budget = { used: 0 };
         let completedUpToMs = sameCred ? (prevFund?.cursorMs ?? 0) : 0;

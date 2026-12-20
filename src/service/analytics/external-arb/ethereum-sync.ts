@@ -8,6 +8,7 @@ import { APYX_CONTRACTS, COW_CONTRACTS, KYBER_DSLO_CONTRACTS } from '../../../ap
 import { readJsonResponse } from '../../../vendor/response.mjs';
 import { errorSummary, isObj, round4, strOrNull } from '../types.ts';
 import { addressHash, type ExternalArbStore } from './store.ts';
+import { savePrefix } from './time-windows.ts';
 import {
   maskEvmAddress,
   type ExternalArbDedupKeys,
@@ -887,6 +888,7 @@ export async function syncEthereumAddress(opts: EthereumSyncOptions): Promise<vo
         });
       } else {
         coveredFromMs = fromMs;
+        if (prev) savePrefix(store, prev, fromMs, null);
       }
     }
     const startBlock = prevBlock ? Math.max(0, prevBlock - (prev?.truncated ? 0 : REORG_OVERLAP_BLOCKS))
@@ -932,7 +934,7 @@ export async function syncEthereumAddress(opts: EthereumSyncOptions): Promise<vo
       accountRef,
       walletHash: wHash,
       cursorMs: prev?.cursorMs ?? 0,
-      coveredFromMs: prev?.coveredFromMs ?? 0,
+      coveredFromMs: store.getCursor(streamKey)?.coveredFromMs ?? 0,
       cursorBlock: prev?.cursorBlock ?? 0,
       lastAttemptAt: attemptAt,
       lastSuccessAt: prev?.lastSuccessAt ?? null,

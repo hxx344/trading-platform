@@ -22,6 +22,13 @@ export function timeWindows(store: ExternalArbStore, prev: SyncCursorRecord | nu
 }
 
 export function savePrefix(store: ExternalArbStore, prev: SyncCursorRecord, fromMs: number, frontier: number | null) {
+  if (frontier === null) {
+    // 前缀已经闭合，先提交左界。右端若超时，仍能直接从旧右界继续。
+    store.upsertCursor({
+      ...prev, coveredFromMs: fromMs, status: 'partial',
+      errorSummary: '历史前缀已补齐，待同步最新流水',
+    });
+  }
   store.saveHistoryResume(prev.streamKey, frontier === null ? null : {
     fromMs, untilMs: prev.coveredFromMs || prev.cursorMs, frontier, page: '',
   });

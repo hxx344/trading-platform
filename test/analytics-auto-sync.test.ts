@@ -300,6 +300,62 @@ test('HL 满页后总预算中止，恢复从同毫秒边界继续', async t => 
   assert.equal(store.getCursor(key)?.status, 'ok');
 });
 
+test('HL 与以太坊扩窗完成后右端超时，保留新左界，下轮只读右端', async t => {
+  const store = new ExternalArbStore(':memory:');
+  t.after(() => store.close());
+  const hl: number[] = [], eth: number[] = [];
+  const hash = addressHash(wallet);
+  const start = NOW - 180 * DAY;
+  const initial = NOW - 30 * DAY;
+  for (const phase of ['initial', 'timeout', 'resume']) {
+    const base = {
+      store, address: wallet, lookbackStartMs: phase === 'initial' ? initial : start,
+      now: () => NOW, spacingMs: 0,
+    };
+    const h = new AbortController(), e = new AbortController();
+    await syncHyperliquidAddress({
+      ...base, signal: h.signal, fetcher: async (_url, init) => {
+        const body = JSON.parse(String(init?.body));
+        if (body.type === 'userFillsByTime') {
+          hl.push(body.startTime);
+          if (phase === 'timeout' && body.startTime > initial) {
+            h.abort(new DOMException('deadline', 'TimeoutError'));
+            throw h.signal.reason;
+          }
+        }
+        return Response.json([]);
+      },
+    });
+    await syncEthereumAddress({
+      ...base, signal: e.signal,
+      dedupKeys: { walletAddresses: new Set(), txHashes: new Set(), binanceOrderIds: new Set() },
+      fetcher: async url => {
+        const q = new URL(String(url)).searchParams;
+        if (q.get('action') === 'getblocknobytime') {
+          const at = Number(q.get('timestamp')) * 1000;
+          return Response.json({ status: '1', result: at === initial ? '500' : at === start ? '100' : '700' });
+        }
+        if (q.get('action') === 'tokentx') {
+          const block = Number(q.get('startblock'));
+          eth.push(block);
+          if (phase === 'timeout' && block === 680) {
+            e.abort(new DOMException('deadline', 'TimeoutError'));
+            throw e.signal.reason;
+          }
+        }
+        return Response.json({ status: '1', result: [] });
+      },
+    });
+    for (const key of ['hl:fills:', 'eth:mainnet:']) {
+      const cursor = store.getCursor(key + hash)!;
+      assert.equal(cursor.coveredFromMs, base.lookbackStartMs);
+      assert.equal(cursor.status, phase === 'timeout' ? 'error' : 'ok');
+    }
+  }
+  assert.deepEqual(hl, [initial, start, NOW - TEN_MIN, NOW - TEN_MIN]);
+  assert.deepEqual(eth, [500, 100, 680, 680]);
+});
+
 test('短回看不伪称覆盖 90 天和全部，扩窗后恢复，资产发现失败保留已知贡献并降级', async t => {
   let now = NOW, discoveryFails = false;
   const runtime = openAnalytics({
@@ -437,4 +493,54 @@ test('Binance 在途失效立即停止，拒权后的同修订恢复重读全窗
     assert.equal(Number(history[0]!.searchParams.get('startTime')), now - 30 * DAY);
     assert.ok((await coord.readReport('30d')).apyxOnchainRow.enabled);
   }
+});
+
+test('PM-UM 由未开通恢复，旧 ANT 空闲记录不能遮住 STRC 的短窗缺口', async t => {
+  let now = NOW, unavailable = true;
+  const starts: number[] = [];
+  const runtime = openAnalytics({
+    externalArbDbPath: ':memory:', now: () => now, externalArbSpacingMs: 0,
+    asset: {
+      history: () => ({}),
+      readExternalArbSources: async () => ({
+        evmWallets: [], lighterAddresses: [], hyperliquidAddresses: [],
+        binance: { credential: { apiKey: 'synthetic', apiSecret: 'synthetic' }, revision: 'same' },
+      }),
+    },
+    externalArbFetcher: async url => {
+      const u = new URL(String(url));
+      if (u.pathname.endsWith('/apiRestrictions')) return Response.json({
+        enableReading: true, enableSpotAndMarginTrading: false, enableFutures: false,
+        enableWithdrawals: false, enableInternalTransfer: false, enableVanillaOptions: false,
+        enableMargin: false, permitsUniversalTransfer: false, enablePortfolioMarginTrading: false,
+      }, { headers: { date: new Date(now).toUTCString() } });
+      if (u.hostname === 'papi.binance.com') {
+        if (unavailable) return Response.json({ code: -2015 }, { status: 401 });
+        if (u.searchParams.get('symbol') === 'ANTUSDT') starts.push(Number(u.searchParams.get('startTime')));
+        if (u.pathname.endsWith('/userTrades') && u.searchParams.get('symbol') === 'STRCUSDT') {
+          return Response.json([{
+            id: 123, orderId: 123, symbol: 'STRCUSDT', side: 'SELL', price: '10', qty: '1',
+            realizedPnl: '2', commission: '1', commissionAsset: 'USDT', time: NOW - DAY,
+          }]);
+        }
+      }
+      return Response.json([]);
+    },
+  });
+  t.after(() => runtime.drainClose());
+  const coord = runtime.externalArb!;
+  await coord.triggerSync();
+  await coord.waitForIdle!();
+  const before = (await coord.readReport('90d')).report.syncState.streams;
+  assert.ok(before.some(s => s.streamKey === 'bn:pm-um:trades:ANTUSDT' && s.status === 'idle'));
+  now += 60_000;
+  unavailable = false;
+  await coord.triggerSync({ scope: 'apyx-onchain-arb', lookbackDays: 30 });
+  await coord.waitForIdle!();
+  assert.equal((await coord.readReport('90d')).apyxOnchainRow.dataQuality, 'partial');
+  now += 60_000;
+  await coord.triggerSync();
+  await coord.waitForIdle!();
+  assert.equal(starts[0], now - 180 * DAY);
+  assert.equal((await coord.readReport('90d')).apyxOnchainRow.dataQuality, 'complete');
 });

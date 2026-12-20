@@ -658,16 +658,18 @@ describe('cap-yt browser', { concurrency: 2 }, () => {
     }
     await page.locator('.capyt-inline-edit button', { hasText: '保存中' }).waitFor({ state: 'hidden' });
 
-    // 切入 hedge 验证迟到 POST 放行后仍停在「等待有效的 CAP 价格」且无任何建议文案
+    // 切入 hedge 验证迟到 POST 放行后仍停在「等待有效的 CAP 价格」且无任何建议文案与稀释提示条
     await subNav.getByRole('link', { name: /对冲方案与空单/ }).click();
     await planPanel.getByText('等待有效的 CAP 价格').waitFor();
     assert.doesNotMatch(await planPanel.innerText(), /当前空单 → 调整|加空|减空|建议空单/);
+    assert.equal(await planPanel.locator('.capyt-dilution-bar').count(), 0, '价格失效时即便选了 50M 也严禁渲染稀释提示条');
     await fundingRegion.getByText('-0.0065%').waitFor();
 
-    // 自动持仓过期（stale）：方案与空单合计行均撤下
+    // 自动持仓过期（stale）：方案、稀释提示条与空单合计行均撤下
     await refreshWith('stale');
     await planPanel.getByText(/等待自动持仓更新/).waitFor();
     assert.doesNotMatch(await planPanel.innerText(), /当前空单 → 调整|加空|减空|建议空单/);
+    assert.equal(await planPanel.locator('.capyt-dilution-bar').count(), 0, '自动持仓过期时即便选了 50M 也严禁渲染稀释提示条');
     assert.equal(await page.locator('.capyt-kpi-action').count(), 0, '自动持仓过期时 KPI #4 严禁展示建议动作');
     assert.equal(await hedgeSection.locator('tfoot').count(), 0, '自动持仓过期时不得拼出空单合计行');
 
@@ -748,6 +750,13 @@ describe('cap-yt browser', { concurrency: 2 }, () => {
     const planPanel = page.getByRole('region', { name: '建议对冲与暴涨容错' });
     await planPanel.getByText('等待导入资产并配置 EVM 钱包').waitFor();
     assert.doesNotMatch(await planPanel.innerText(), /当前空单 → 调整|加空|减空|建议空单/);
+    // 空钱包态即便切到固定 50M 稀释档也必须维持等待态，不渲染方案、提示条或 KPI #4 动作
+    await planPanel.getByLabel('全网 YT 稀释情景').selectOption('50m');
+    await planPanel.getByText('等待导入资产并配置 EVM 钱包').waitFor();
+    assert.equal(await planPanel.locator('.capyt-dilution-bar').count(), 0, '空钱包选 50M 仍不得渲染稀释提示条');
+    assert.equal(await planPanel.locator('.capyt-verdict').count(), 0, '空钱包选 50M 仍不得渲染建议结论');
+    assert.equal(await page.locator('.capyt-kpi-action').count(), 0, '空钱包选 50M 时 KPI #4 仍严禁展示建议动作');
+    await planPanel.getByLabel('全网 YT 稀释情景').selectOption('current');
     await page.getByRole('region', { name: 'CAP 空单对冲明细' }).getByText('资产自动', { exact: true }).waitFor();
     await assertCleanLayout(page, '移动端空钱包 hedge');
 
@@ -795,6 +804,13 @@ describe('cap-yt browser', { concurrency: 2 }, () => {
     await page.getByRole('button', { name: /数据源 .*刷新异常|数据源 .*异常/ }).waitFor();
     assert.ok(failedUrls.includes('503 /api/cap-yt'), '应已观测到 /api/cap-yt 503 失败');
     assert.equal(failedUrls.some(u => u.includes('/api/shell')), false, '/api/shell 必须保持健康不参与失败注入');
+    // 503 降级态下 currentYtTotal 须随 hedgeReady 门控置空：下拉首项不暴露旧规模，切自定义不预填陈旧值
+    const degradedPlanPanel = page.getByRole('region', { name: '建议对冲与暴涨容错' });
+    const degradedSelect = degradedPlanPanel.getByLabel('全网 YT 稀释情景');
+    assert.equal((await degradedSelect.locator('option[value="current"]').textContent())?.trim(), '当前规模', '503 降级态下拉首项不得暴露陈旧规模');
+    await degradedSelect.selectOption('custom');
+    assert.equal(await degradedPlanPanel.getByLabel('目标全网 YT (M)').inputValue(), '', '503 降级态切自定义不得把陈旧规模写入草稿');
+    await degradedSelect.selectOption('current');
 
     // 3) 时钟推进超过 300s（仍处于 503 保留旧快照态）：旧未平仓量、4/5 所覆盖与 $26.94M 合计必须全部撤下，且显式告警不闪烁
     await page.clock.pauseAt(t0 + 305_000);

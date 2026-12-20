@@ -294,7 +294,17 @@ export function validateCapYtDilutionTarget(targetYtTotal: number | null, myYt: 
   if (targetYtTotal === null) return null;
   if (!finitePos(targetYtTotal)) return '目标全网 YT 须为大于 0 的数值';
   if (Number.isFinite(myYt) && targetYtTotal < myYt) {
-    return `目标全网 YT（${formatCapYtScaleM(targetYtTotal)}）小于当前本组持仓（${formatCapYtScaleM(myYt)}），请上调目标规模或切回「当前规模」`;
+    let targetText = formatCapYtScaleM(targetYtTotal);
+    let myText = formatCapYtScaleM(myYt);
+    if (targetText === myText) {
+      targetText = `${Number((targetYtTotal / 1_000_000).toFixed(4))}M`;
+      myText = `${Number((myYt / 1_000_000).toFixed(4))}M`;
+    }
+    if (targetText === myText) {
+      targetText = `${Number((targetYtTotal / 1_000_000).toFixed(6))}M`;
+      myText = `${Number((myYt / 1_000_000).toFixed(6))}M`;
+    }
+    return `目标全网 YT（${targetText}）小于当前本组持仓（${myText}），请上调目标规模或切回「当前规模」`;
   }
   return null;
 }
@@ -431,7 +441,7 @@ export interface CapYtHedgeGrid {
 
 /**
  * 时间 × 价格表：各剩余天数、各价格倍数（相对现价）下，已累计奖励按容错规则能对冲的比例或所需保证金。
- * 已累计按当前规模的日增速线性外推（不含价格变动带来的稀释），到期时 = 已累计 + 当前规模预期未来奖励。
+ * 已累计按所选全网规模（当前规模或固定稀释目标）的日增速线性外推（不含价格变动带来的额外稀释），到期时 = 已累计 + 所选规模预期未来奖励。
  */
 export function buildCapYtHedgeGrid(
   state: { accruedCap: number; futureCapNow: number; daysLeft: number; capPriceUsd: number },
@@ -507,8 +517,8 @@ function fmtUtcDateYmd(ms: number): string {
 }
 
 /**
- * 临到期渐进日期对冲表：基于当前个人已累计与当前规模预期未来奖励线性外推各关键日期节点，
- * 以个人进度 s(d) = 已累计(d) / (已累计 + 当前规模预期未来) 驱动 s^γ × 已累计(d)，
+ * 临到期渐进日期对冲表：基于当前个人已累计与所选全网规模（当前规模或固定稀释目标）的预期未来奖励线性外推各关键日期节点，
+ * 以个人进度 s(d) = 已累计(d) / (已累计 + 所选规模预期未来) 驱动 s^γ × 已累计(d)，
  * 绝不超空未发放的未来奖励，并叠加当日容错倍数下的保证金上限（底线 1.5×）。
  */
 export function buildCapYtExpirySchedule(

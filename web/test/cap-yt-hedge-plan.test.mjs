@@ -739,6 +739,22 @@ test('固定目标全网 YT 稀释情景：与情景矩阵同口径联动 expiry
   near(sched50m.rows[0].targetHedgeCap, diluted50m.targetHedgeCap, 1e-6, '首行目标空单对齐');
   near(sched50m.rows[sched50m.rows.length - 1].accruedCap, diluted50m.totalExpectedCap, 1e-6, '到期行收敛至稀释后总奖');
 
+  // pump 模式时间 × 价格双维度表同步采用稀释后 futureCapNow 外推未来已累计与保证金
+  const gridCurrent = buildCapYtHedgeGrid(
+    { accruedCap: currentPlan.accruedCap, futureCapNow: currentPlan.futureCapNow, daysLeft: BASE.daysLeft, capPriceUsd: BASE.capPriceUsd },
+    { baseMultiple: 10, anchor: 'relative', anchorPriceUsd: null, marginBudgetUsd: null },
+  );
+  const grid50m = buildCapYtHedgeGrid(
+    { accruedCap: diluted50m.accruedCap, futureCapNow: diluted50m.futureCapNow, daysLeft: BASE.daysLeft, capPriceUsd: BASE.capPriceUsd },
+    { baseMultiple: 10, anchor: 'relative', anchorPriceUsd: null, marginBudgetUsd: null },
+  );
+  assert.ok(gridCurrent && grid50m);
+  const g30Cur = gridCurrent.rows.find(r => r.daysLeft === 30);
+  const g30Dil = grid50m.rows.find(r => r.daysLeft === 30);
+  assert.ok(g30Cur && g30Dil);
+  near(g30Dil.accruedCap, BASE.accruedCap + diluted50m.futureCapNow * (BASE.daysLeft - 30) / BASE.daysLeft, 1e-6, '双维度表 30 天行按 50M 稀释外推');
+  assert.ok(g30Dil.accruedCap < g30Cur.accruedCap && g30Dil.cells[1].requiredMarginUsd < g30Cur.cells[1].requiredMarginUsd, '稀释后双维度表未来累计与保证金同步下降');
+
   // 3) 65M 扩容档与自定义 80M 扩容档：激活 25M 扩容池；pump 模式下 50M 扩容临界点为 65/50=1.3×，65M 全程 expanded
   const expanded65m = buildCapYtHedgePlan(BASE, { pumpMultiple: 10, marginBudgetUsd: null, mode: 'pump', targetYtTotal: 65_000_000 });
   const custom80m = buildCapYtHedgePlan(BASE, { pumpMultiple: 10, marginBudgetUsd: null, mode: 'expiry', gamma: 1, targetYtTotal: 80_000_000 });
@@ -770,6 +786,8 @@ test('固定目标全网 YT 稀释情景：与情景矩阵同口径联动 expiry
   assert.equal(buildCapYtHedgePlan(BASE, { pumpMultiple: 10, marginBudgetUsd: null, mode: 'expiry', gamma: 1, targetYtTotal: 0 }), null);
   assert.equal(buildCapYtHedgePlan(BASE, { pumpMultiple: 10, marginBudgetUsd: null, mode: 'expiry', gamma: 1, targetYtTotal: Number.NaN }), null);
   assert.match(validateCapYtDilutionTarget(500_000, 1_000_000), /小于当前本组持仓/);
+  const closeErr = validateCapYtDilutionTarget(1_149_000, 1_150_000);
+  assert.ok(closeErr && closeErr.includes('1.149M') && closeErr.includes('1.15M'), `相近数值报错应自动提高小数精度消歧: ${closeErr}`);
   assert.equal(validateCapYtDilutionTarget(1_000_000, 1_000_000), null);
   assert.equal(validateCapYtDilutionTarget(null, 1_000_000), null);
 

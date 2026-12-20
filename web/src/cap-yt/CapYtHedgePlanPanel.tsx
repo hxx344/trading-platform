@@ -127,9 +127,9 @@ export function CapYtHedgePlanPanel({
     if (dilution !== 'custom' || prev.customYtM.trim()) {
       return { ...prev, dilution };
     }
-    // 首次切到自定义目标 YT 时预填上一个预设或当前全网规模（百万 YT），避免刚切换即触发空值报错。
+    // 首次切到自定义目标 YT 时预填上一个预设或当前全网规模（百万 YT，向上取 0.01M 避免舍入低于本组持仓）。
     const seedYt = capYtPresetTargetYt(prev.dilution) ?? currentYtTotal;
-    const seedM = seedYt !== null && Number.isFinite(seedYt) ? Number((seedYt / 1_000_000).toFixed(2)) : null;
+    const seedM = seedYt !== null && Number.isFinite(seedYt) ? Math.ceil(seedYt / 10_000) / 100 : null;
     const prefill = seedM !== null && seedM >= CAP_YT_CUSTOM_YT_M_MIN && seedM <= CAP_YT_CUSTOM_YT_M_MAX ? String(seedM) : '';
     return { ...prev, dilution, customYtM: prefill };
   });

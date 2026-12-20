@@ -78,6 +78,7 @@ import {
   decodeHedgePlanDrafts,
   DEFAULT_HEDGE_PLAN_DRAFTS,
   formatCapYtDilutionTag,
+  formatCapYtScaleM,
   parseHedgePlanDrafts,
   summarizeCapYtHedgeAction,
   validateCapYtDilutionTarget,
@@ -298,6 +299,7 @@ export function CapYtPage({ tab, onExpired }: { tab: CapYtTab; onExpired: () => 
   const hedgeReady = snapRes.status === 'ready';
   const hedgeInput = useMemo(() => (data ? capYtHedgePlanInputFromSnapshot(data, sourceNow) : null), [data, sourceNow]);
   const hedgeCapPrice = hedgeReady && hedgeInput ? hedgeInput.capPriceUsd : null;
+  const hedgeCurrentYtTotal = hedgeReady && hedgeInput ? hedgeInput.ytTotal : null;
   const hedgeWaiting = !data || !hedgeReady ? '等待重新获取监控数据'
     : !data.assetStatus.imported || !data.wallets.length ? '等待导入资产并配置 EVM 钱包'
     : !hedgeInput || hedgeInput.ytTotal === null ? '等待全网规模与本组持仓预测'
@@ -636,7 +638,7 @@ export function CapYtPage({ tab, onExpired }: { tab: CapYtTab; onExpired: () => 
     ? formatCapYtDilutionTag(hedgePlan.effectiveYtTotal, hedgeInput.expansionThresholdYt)
     : null;
   const hedgeDilutionTitle = hedgePlan && hedgePlan.isDilutedBaseline && hedgeDilutionTag
-    ? `当前对冲建议按假设全网 ${hedgeDilutionTag}（${fmtCompactNum(hedgePlan.effectivePoolCap, 0)} CAP 池）稀释口径测算`
+    ? `当前对冲建议按假设全网 ${hedgeDilutionTag}（${formatCapYtScaleM(hedgePlan.effectivePoolCap)} CAP 池）稀释口径测算`
     : undefined;
   const hedgeBadgeText = hedgeAction === null
     ? null
@@ -1037,7 +1039,7 @@ export function CapYtPage({ tab, onExpired }: { tab: CapYtTab; onExpired: () => 
         drafts={hedgePlanDrafts}
         setDrafts={setHedgePlanDrafts}
         capPrice={hedgeCapPrice}
-        currentYtTotal={hedgeInput?.ytTotal ?? null}
+        currentYtTotal={hedgeCurrentYtTotal}
         expansionThresholdYt={hedgeInput?.expansionThresholdYt ?? CAP_YT_CAMPAIGN.expansionYtThreshold}
         waiting={hedgeWaiting}
         dilutionError={hedgeDilutionError}

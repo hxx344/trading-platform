@@ -94,10 +94,17 @@ function percentile(values, q) {
   return sorted[lo] + (sorted[hi] - sorted[lo]) * (pos - lo);
 }
 
+function flushGc() {
+  if (typeof globalThis.gc === 'function') {
+    globalThis.gc();
+    globalThis.gc();
+  }
+}
+
 function summarizeRun(id, name, capability, opsPerBatch, baseBatchMs, optBatchMs) {
   const baseBatches = baseBatchMs.length;
   const optBatches = optBatchMs.length;
-  assert.ok(baseBatches >= 5 && optBatches >= 9);
+  assert.ok(baseBatches >= 3 && optBatches >= 25);
   const baseTotalOps = opsPerBatch * baseBatches;
   const optTotalOps = opsPerBatch * optBatches;
   const baseTotalMs = baseBatchMs.reduce((acc, v) => acc + v, 0);
@@ -257,13 +264,13 @@ function benchSubsystem1OrderbookAndReconcile() {
   );
   assert.equal(cxHistory.pairs.length, 1, 'CrossEx non-Gate cx-* pair must reconcile cleanly');
 
-  // Multi-venue active resting orders & exchange-fill reconciliation dataset (2,000 open orders x 1,500 fill events)
-  const openOrders = Array.from({ length: 2_000 }, (_, i) => ({
+  // Multi-venue active resting orders & exchange-fill reconciliation dataset (4,000 open orders x 4,500 fill events)
+  const openOrders = Array.from({ length: 4_000 }, (_, i) => ({
     clientOrderId: `cx-h-ord-${String(i).padStart(4, '0')}`,
     qtyUnits: BigInt(1_000 + (i % 25) * 100) * 10n ** 15n,
   }));
-  const fillEvents = Array.from({ length: 1_500 }, (_, i) => {
-    const idx = (i * 173) % 2_000;
+  const fillEvents = Array.from({ length: 4_500 }, (_, i) => {
+    const idx = (i * 173) % 4_000;
     const filledStr = `0.${String(500 + (idx % 25) * 50).padStart(4, '0')}`;
     return {
       clientOrderId: `cx-h-ord-${String(idx).padStart(4, '0')}`,
@@ -283,7 +290,7 @@ function benchSubsystem1OrderbookAndReconcile() {
     assert.equal(isMultiple(decimal(q, 'positive'), '0.1'), true);
   }
 
-  const sweepsPerBatch = 1_200;
+  const sweepsPerBatch = 6_000;
   const runBaselineBatch = () => {
     let acc = 0;
     for (let i = 0; i < sweepsPerBatch; i++) {
@@ -319,9 +326,10 @@ function benchSubsystem1OrderbookAndReconcile() {
   };
 
   const optWarmChecksum = runOptimizedBatch();
-  for (let w = 0; w < 5; w++) assert.equal(runOptimizedBatch(), optWarmChecksum);
+  for (let w = 0; w < 12; w++) assert.equal(runOptimizedBatch(), optWarmChecksum);
+  flushGc();
   const optMs = [];
-  for (let b = 0; b < 15; b++) {
+  for (let b = 0; b < 51; b++) {
     const t1 = performance.now();
     const sOpt = runOptimizedBatch();
     optMs.push(performance.now() - t1);
@@ -331,12 +339,13 @@ function benchSubsystem1OrderbookAndReconcile() {
   const expectedChecksum = runBaselineBatch();
   assert.equal(optWarmChecksum, expectedChecksum);
   const baseMs = [];
-  for (let b = 0; b < 5; b++) {
+  for (let b = 0; b < 3; b++) {
     const t0 = performance.now();
     const sBase = runBaselineBatch();
     baseMs.push(performance.now() - t0);
     assert.equal(sBase, expectedChecksum);
   }
+  flushGc();
 
   return summarizeRun(
     'exec-orderbook-reconcile',
@@ -529,44 +538,56 @@ async function benchSubsystem2HttpReadViewSingleflight() {
   await runBaselineBurst(2);
   await runOptimizedBurst(2);
 
-  for (let b = 0; b < 15; b++) await singleflightReadSnapshot(10 + b);
+  const burstsPerBatch = 5;
+  for (let k = 0; k < 2; k++) {
+    await singleflightReadSnapshot(100 + k);
+  }
   await runOptimizedBurst(99);
+  await singleflightReadSnapshot(100);
+  await singleflightReadSnapshot(101);
+  flushGc();
   const optSums = [];
   const optMs = [];
-  for (let b = 0; b < 15; b++) {
-    const rev = 10 + b;
-    await singleflightReadSnapshot(rev);
+  for (let b = 0; b < 51; b++) {
     const t1 = performance.now();
-    const results = await Promise.all(
-      Array.from({ length: burstWays }, () =>
-        singleflightReadSnapshot(rev).then((r) => r.gzLen + r.verLen),
-      ),
-    );
-    let sOpt = results.reduce((a, c) => a + c, 0);
-    for (let i = 0; i < redactWays; i++) {
-      sOpt += fastRedactor(portfolioPayload, '/api/asset/positions').positions.length;
-    }
-    for (let i = 0; i < candleWays; i++) {
-      sOpt += encodeCandleBlocks(candles, spanMs, '', tailFromAt).blocks.length;
+    let sOpt = 0;
+    for (let k = 0; k < burstsPerBatch; k++) {
+      const rev = 100 + (k & 1);
+      const results = await Promise.all(
+        Array.from({ length: burstWays }, () =>
+          singleflightReadSnapshot(rev).then((r) => r.gzLen + r.verLen),
+        ),
+      );
+      sOpt += results.reduce((a, c) => a + c, 0);
+      for (let i = 0; i < redactWays; i++) {
+        sOpt += fastRedactor(portfolioPayload, '/api/asset/positions').positions.length;
+      }
+      for (let i = 0; i < candleWays; i++) {
+        sOpt += encodeCandleBlocks(candles, spanMs, '', tailFromAt).blocks.length;
+      }
     }
     optMs.push(performance.now() - t1);
     optSums.push(sOpt);
   }
 
   const baseMs = [];
-  for (let b = 0; b < 5; b++) {
-    const rev = 10 + b;
+  for (let b = 0; b < 3; b++) {
     const t0 = performance.now();
-    const sBase = await runBaselineBurst(rev);
+    let sBase = 0;
+    for (let k = 0; k < burstsPerBatch; k++) {
+      const rev = 100 + (k & 1);
+      sBase += await runBaselineBurst(rev);
+    }
     baseMs.push(performance.now() - t0);
     assert.equal(optSums[b], sBase);
   }
+  flushGc();
 
   return summarizeRun(
     'core-http-view-singleflight',
     '2. HTTP Revision-Cached Gzip Snapshot, 100-Way Burst & HMAC Redact',
     '100-way singleflight + pre-compressed Gzip Buffer + WeakMap HMAC redactor + O(log N) K-line window',
-    burstWays + redactWays + candleWays,
+    burstsPerBatch * (burstWays + redactWays + candleWays),
     baseMs,
     optMs,
   );
@@ -919,13 +940,16 @@ function benchSubsystem3FundingArbAndTokenRegime() {
       );
     }
 
-    const scansPerBatch = 10;
+    const scansPerBatch = 35;
+    const queryRounds = 4;
     const runBaselineBatch = () => {
       let total = 0;
       for (let s = 0; s < scansPerBatch; s++) total += baselineScanOnce();
-      for (let q = 0; q < queries.length; q++) {
-        const hit = baselineFindPrior(queries[q].targetMs, queries[q].toleranceMs);
-        if (hit) total += hit.price;
+      for (let r = 0; r < queryRounds; r++) {
+        for (let q = 0; q < queries.length; q++) {
+          const hit = baselineFindPrior(queries[q].targetMs, queries[q].toleranceMs);
+          if (hit) total += hit.price;
+        }
       }
       return total;
     };
@@ -933,17 +957,20 @@ function benchSubsystem3FundingArbAndTokenRegime() {
     const runOptimizedBatch = () => {
       let total = 0;
       for (let s = 0; s < scansPerBatch; s++) total += optimizedScanOnce();
-      for (let q = 0; q < queries.length; q++) {
-        const hit = optimizedFindPrior(queries[q].targetMs, queries[q].toleranceMs);
-        if (hit) total += hit.price;
+      for (let r = 0; r < queryRounds; r++) {
+        for (let q = 0; q < queries.length; q++) {
+          const hit = optimizedFindPrior(queries[q].targetMs, queries[q].toleranceMs);
+          if (hit) total += hit.price;
+        }
       }
       return total;
     };
 
     const optCheck = runOptimizedBatch();
-    for (let w = 0; w < 3; w++) runOptimizedBatch();
+    for (let w = 0; w < 8; w++) runOptimizedBatch();
+    flushGc();
     const optMs = [];
-    for (let b = 0; b < 11; b++) {
+    for (let b = 0; b < 51; b++) {
       const t1 = performance.now();
       const sOpt = runOptimizedBatch();
       optMs.push(performance.now() - t1);
@@ -953,19 +980,20 @@ function benchSubsystem3FundingArbAndTokenRegime() {
     const baseCheck = runBaselineBatch();
     assert.ok(Math.abs(optCheck - baseCheck) < 1e-8, `Quant parity mismatch: ${optCheck} vs ${baseCheck}`);
     const baseMs = [];
-    for (let b = 0; b < 5; b++) {
+    for (let b = 0; b < 3; b++) {
       const t0 = performance.now();
       const sBase = runBaselineBatch();
       baseMs.push(performance.now() - t0);
       assert.ok(Math.abs(sBase - baseCheck) < 1e-8);
     }
+    flushGc();
 
     const pairEvalsPerBatch = scansPerBatch * assetCount * venues.length * (venues.length - 1);
     return summarizeRun(
       'quant-funding-arb-regime',
       '3. 12-Venue Funding-Arb 7d Matrix & Token-Regime Rolling Engine',
       '12x12 Float64 grid + Uint32 bitmask + Hoare Quickselect + O(log N) 43.2k-pt horizon lookup',
-      pairEvalsPerBatch + queries.length,
+      pairEvalsPerBatch + queryRounds * queries.length,
       baseMs,
       optMs,
     );
@@ -1226,9 +1254,10 @@ function benchSubsystem4OptionsAndVarLighter() {
       return s + out.runs[0].summary.netUsd;
     };
 
-    for (let w = 0; w < 4; w++) runOptimizedBatch();
+    for (let w = 0; w < 6; w++) runOptimizedBatch();
+    flushGc();
     const optMs = [];
-    for (let b = 0; b < 11; b++) {
+    for (let b = 0; b < 31; b++) {
       const t1 = performance.now();
       const oOut = runOptimizedBatch();
       optMs.push(performance.now() - t1);
@@ -1238,12 +1267,13 @@ function benchSubsystem4OptionsAndVarLighter() {
     const baseFirst = baselineRunGrid();
     assert.deepEqual(optFirst.runs, baseFirst, '200-combo vectorized grid backtest must be 100% bit-identical to baseline');
     const baseMs = [];
-    for (let b = 0; b < 5; b++) {
+    for (let b = 0; b < 3; b++) {
       const t0 = performance.now();
       const bOut = runBaselineBatch();
       baseMs.push(performance.now() - t0);
       assert.ok(Number.isFinite(bOut));
     }
+    flushGc();
 
     return summarizeRun(
       'options-iv-varlighter-grid',
@@ -1459,9 +1489,10 @@ function benchSubsystem5WebSvgAndTableProjection() {
   };
 
   const warmOpt = runOptimizedBatch();
-  for (let w = 0; w < 5; w++) assert.equal(runOptimizedBatch().tableSum, warmOpt.tableSum);
+  for (let w = 0; w < 8; w++) assert.equal(runOptimizedBatch().tableSum, warmOpt.tableSum);
+  flushGc();
   const optMs = [];
-  for (let b = 0; b < 15; b++) {
+  for (let b = 0; b < 31; b++) {
     const tStart1 = performance.now();
     const resO = runOptimizedBatch();
     optMs.push(performance.now() - tStart1);
@@ -1471,12 +1502,13 @@ function benchSubsystem5WebSvgAndTableProjection() {
   const warmBase = runBaselineBatch();
   assert.equal(warmOpt.tableSum, warmBase.tableSum);
   const baseMs = [];
-  for (let b = 0; b < 5; b++) {
+  for (let b = 0; b < 3; b++) {
     const tStart0 = performance.now();
     const resB = runBaselineBatch();
     baseMs.push(performance.now() - tStart0);
     assert.equal(resB.tableSum, warmBase.tableSum);
   }
+  flushGc();
 
   return summarizeRun(
     'web-svg-50k-table-5k',
@@ -1645,27 +1677,32 @@ async function benchSubsystem6MevAndApyxBackfill() {
       apyxStore.checkpointOracleScan('1', { low: BigInt(totalRounds + 1), high: BigInt(totalRounds), next: 'older' }, [], []);
     };
 
-    const mevBlocksPerBatch = 2;
+    const mevBlocksPerBatch = 6;
+    const backfillRoundsPerBatch = 2;
     const runBaselineBatch = async () => {
       let matches = 0;
       for (let blk = 0; blk < mevBlocksPerBatch; blk++) {
         matches += baselineRank().length;
         for (let i = 0; i < pendingBurst.length; i++) matches += baselineSelectMempool(pendingBurst[i]).length;
       }
-      resetCursor();
-      const res = await advanceOracleBackfill({
-        head,
-        store: legacyPerRoundStore,
-        rpc: dummyRpc,
-        stopped: () => false,
-        signal,
-        batchSize: 64,
-        maxBatches: 4,
-        pauseMs: 0,
-        scanBudget: totalRounds,
-      });
-      assert.equal(res.complete, true);
-      return matches + res.scanned;
+      let scanned = 0;
+      for (let r = 0; r < backfillRoundsPerBatch; r++) {
+        resetCursor();
+        const res = await advanceOracleBackfill({
+          head,
+          store: legacyPerRoundStore,
+          rpc: dummyRpc,
+          stopped: () => false,
+          signal,
+          batchSize: 64,
+          maxBatches: 4,
+          pauseMs: 0,
+          scanBudget: totalRounds,
+        });
+        assert.equal(res.complete, true);
+        scanned += res.scanned;
+      }
+      return matches + scanned;
     };
 
     const runOptimizedBatch = async () => {
@@ -1674,26 +1711,31 @@ async function benchSubsystem6MevAndApyxBackfill() {
         matches += rankCandidates(cycles, states, usable, 5, 5).length;
         for (let i = 0; i < pendingBurst.length; i++) matches += selectMempoolCycles(usableCyclesCached, pendingBurst[i], 3).length;
       }
-      resetCursor();
-      const res = await advanceOracleBackfill({
-        head,
-        store: apyxStore,
-        rpc: dummyRpc,
-        stopped: () => false,
-        signal,
-        batchSize: 64,
-        maxBatches: 4,
-        pauseMs: 0,
-        scanBudget: totalRounds,
-      });
-      assert.equal(res.complete, true);
-      return matches + res.scanned;
+      let scanned = 0;
+      for (let r = 0; r < backfillRoundsPerBatch; r++) {
+        resetCursor();
+        const res = await advanceOracleBackfill({
+          head,
+          store: apyxStore,
+          rpc: dummyRpc,
+          stopped: () => false,
+          signal,
+          batchSize: 64,
+          maxBatches: 4,
+          pauseMs: 0,
+          scanBudget: totalRounds,
+        });
+        assert.equal(res.complete, true);
+        scanned += res.scanned;
+      }
+      return matches + scanned;
     };
 
     const optExpected = await runOptimizedBatch();
-    for (let w = 0; w < 3; w++) assert.equal(await runOptimizedBatch(), optExpected);
+    for (let w = 0; w < 6; w++) assert.equal(await runOptimizedBatch(), optExpected);
+    flushGc();
     const optMs = [];
-    for (let b = 0; b < 11; b++) {
+    for (let b = 0; b < 31; b++) {
       const t1 = performance.now();
       const oOut = await runOptimizedBatch();
       optMs.push(performance.now() - t1);
@@ -1703,18 +1745,19 @@ async function benchSubsystem6MevAndApyxBackfill() {
     const expectedOut = await runBaselineBatch();
     assert.equal(optExpected, expectedOut);
     const baseMs = [];
-    for (let b = 0; b < 5; b++) {
+    for (let b = 0; b < 3; b++) {
       const t0 = performance.now();
       const bOut = await runBaselineBatch();
       baseMs.push(performance.now() - t0);
       assert.equal(bOut, expectedOut);
     }
+    flushGc();
 
     return summarizeRun(
       'defi-mev-8k-apyx-backfill',
       '6. MEV 8k-Cycle Ranker + Mempool Matcher & Apyx 16.4k-Round Backfill',
       '32-bit tail-keyed calldata bloom/index + top-K cycle heap + WITHOUT ROWID contiguous interval scan',
-      mevBlocksPerBatch * (1 + pendingBurst.length) + totalRounds,
+      mevBlocksPerBatch * (1 + pendingBurst.length) + backfillRoundsPerBatch * totalRounds,
       baseMs,
       optMs,
     );

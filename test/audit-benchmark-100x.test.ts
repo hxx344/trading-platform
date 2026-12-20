@@ -176,7 +176,7 @@ test('Cross-shard integration sanity: optimized decimal, orderbook, read-view, f
 });
 
 test('Unified 6-subsystem >=100x benchmark suite (`scripts/bench-audit-100x.mjs`) achieves >=100x capability, throughput, p50 & p99 speedup', t => {
-  const raw = execFileSync(process.execPath, [BENCH_SCRIPT, '--json'], {
+  const raw = execFileSync(process.execPath, ['--expose-gc', BENCH_SCRIPT, '--json'], {
     cwd: REPO_ROOT,
     encoding: 'utf8',
     timeout: 120_000,

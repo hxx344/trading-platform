@@ -14,6 +14,7 @@ export type MakerLink = Awaited<ReturnType<Open>> & {
   job: string; binding: string; version: number;
   notify?: PrivatePush;
   remember?: (order: Order, trades: PendingEvidence['pendingTrades']) => void;
+  checkTerminal?: (slot: Slot, order: Order) => void;
   lost?: () => void;
   close(): void;
 };
@@ -43,6 +44,9 @@ function stamp(x: unknown) {
 }
 function sameDecimal(a: string | null, b: string | null) {
   return a === b || (a !== null && b !== null && new D(a).eq(b));
+}
+function sameTerminal(a: Order, b: Order) {
+  return a.id === b.id && a.status === b.status && new D(a.filled).eq(b.filled) && sameDecimal(a.average, b.average);
 }
 
 // Only a reconciled single-asset account can tighten the REST margin budget
@@ -122,6 +126,13 @@ export function makerState(link: MakerLink, book: Book, initialBase: Account, si
   }
   const positions = new Map<LegacyVenue, Position>();
   const reports = new Map<string, { order: Order; trades: number }>();
+  link.checkTerminal = (slot, order) => {
+    const prior = reports.get(order.text)?.order;
+    if (order.terminal && prior?.terminal && prior.status === 'FILLED' && !sameTerminal(prior, order)) {
+      watchEvidence(book, slot)?.record([{ conflict: true }]);
+      throw conflict(order.venue + ' 原单核对与已见满成回报冲突');
+    }
+  };
   const aliases = new Set<string>();
   const fills = new Map<string, PendingEvidence['pendingTrades']>();
   const settledOrders = new Map<string, Order>();
@@ -161,7 +172,11 @@ export function makerState(link: MakerLink, book: Book, initialBase: Account, si
   function invalidate(permanent = false) {
     if (permanent) streamDisabled = true;
     else orderDisabled = true;
-    reports.clear();
+    // Disabled reports cannot authorize a fill, but an observed full terminal
+    // still vetoes contradictions until this order is settled.
+    for (const [text, { order }] of reports) {
+      if (!order.terminal || order.status !== 'FILLED') reports.delete(text);
+    }
   }
   // A local REST request time alone cannot date a position. Require a strictly
   // newer exchange snapshot of this same position, covering the last full fill.
@@ -190,6 +205,8 @@ export function makerState(link: MakerLink, book: Book, initialBase: Account, si
     const inFlight = job?.ioc?.venue === venue ? job.ioc.qty : '0';
     const parsedAt = typeof row.update_time === 'string' && /^\d{13}$/.test(row.update_time) ? Number(row.update_time) : NaN;
     const fromStart = qty.minus(batchStartOwned[venue]).times(sign);
+    const full = fullIncrements.get(venue);
+    const settledAt = full?.at ?? lastSettledAt;
     let staleLag = fromStart.lt(0) && qty.times(direction).gt(0) && previousFillLag(venue, row, parsedAt, fromStart.neg());
     // Positive evidence of somebody else's position is a veto. Even the
     // next full REST poll can still show the pre-event quantity.
@@ -205,7 +222,7 @@ export function makerState(link: MakerLink, book: Book, initialBase: Account, si
       }
     } else {
       const ahead = qty.minus(owned[venue]).times(sign);
-      staleLag ||= Number.isSafeInteger(parsedAt) && parsedAt < lastSettledAt &&
+      staleLag ||= Number.isSafeInteger(parsedAt) && parsedAt < settledAt &&
         ahead.lt(0) && fromStart.gte(0) && qty.times(direction).gte(0) &&
         (venue === 'GATE' || venue === plan.short);
       if (!staleLag && (qty.times(direction).lt(0) || ahead.gt(0) || fromStart.lt(0) ||
@@ -255,11 +272,10 @@ export function makerState(link: MakerLink, book: Book, initialBase: Account, si
       const creditedAt = venue === 'GATE' ? gateAt : shortAt;
       if (prior && qty.minus(prior.qty).times(sign).lt(0)) rejectPosition(venue, '持仓数量较上次推送回退');
       const behind = new D(owned[venue]).minus(qty).times(sign);
-      if (behind.gt(0) && ((!currentMaker && at >= lastSettledAt) || (currentMaker && direct && creditedAt && at >= creditedAt))) {
+      if (behind.gt(0) && ((!currentMaker && at >= settledAt) || (currentMaker && direct && creditedAt && at >= creditedAt))) {
         // Split matches can have the same millisecond as their cumulative fill.
         // Never use an intermediate position to release risk limits or fund a
         // hedge. Keep the high-water mark and force reconciliation via REST.
-        const full = fullIncrements.get(venue);
         if (!full || at !== creditedAt || at !== full.at || Number(created) > at ||
             !full.target.eq(owned[venue]) || !behind.lt(full.delta)) {
           rejectPosition(venue, '持仓数量落后于已确认成交');
@@ -361,7 +377,7 @@ export function makerState(link: MakerLink, book: Book, initialBase: Account, si
         if (!book.blocked && ev && !ev.pendingConflict && order.at === prior.at) return false;
         validateReport(book, order, slot);
       } else {
-        if (prior.status !== order.status || !new D(prior.filled).eq(order.filled) || !sameDecimal(prior.average, order.average)) {
+        if (!sameTerminal(prior, order)) {
           watch.record([{ conflict: true }]);
           throw new Error();
         }
@@ -756,6 +772,6 @@ export function makerState(link: MakerLink, book: Book, initialBase: Account, si
       if (order.venue === 'GATE') gateAt = order.at;
       else { shortAt = order.at; reports.delete(order.text); }
     },
-    close() { link.notify = undefined; link.lost = undefined; link.remember = undefined; invalidate(); },
+    close() { link.notify = undefined; link.lost = undefined; link.remember = undefined; link.checkTerminal = undefined; invalidate(); },
   };
 }

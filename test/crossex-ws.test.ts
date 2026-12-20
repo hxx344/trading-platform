@@ -58,6 +58,7 @@ async function exchange(t: TestContext, commits?: number[], extraOptions?: Parti
     reply: undefined as undefined | Record<string, unknown>, beforeReject: (_payload: Row) => {},
     beforePositions: async () => {}, onDepthRead: () => {},
     restPosition: (row: Row): Row => row,
+    onLookup: (_o: Row) => {},
     beforeAccount: async () => {}, afterAccount: () => {}, beforeDepth: async () => {}, omitId: false,
     onCancelSend: (_at: number) => {}, onPlaceSend: (_payload: Row, _at: number) => {},
     cancelReply: undefined as undefined | ((o: Row) => Record<string, unknown> | undefined),
@@ -273,6 +274,7 @@ async function exchange(t: TestContext, commits?: number[], extraOptions?: Parti
       if (firstFill && flags.slow) await delay(60);
       if (!o || o.time_in_force === flags.missing) return json({ label: 'TRADE_ORDER_NOT_FOUND_ERROR' }, { status: 404 });
       if (method === 'DELETE') flags.onCancel(o);
+      else hooks.onLookup(o);
       return json(o);
     }
     if (path === 'orders' && method === 'POST') {
@@ -3011,6 +3013,33 @@ test('CrossEx 开仓 401.6 → 601.6 股，Gate 满成同毫秒的中间仓位�
   assert.equal(f.orders.length, 6);
 });
 
+test('CrossEx 同毫秒中间仓位降级核对仍拒绝原单满成后的矛盾终态', async t => {
+  t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
+  for (const kind of ['rest-average', 'rest-state', 'ws-average', 'ioc-average'] as const) {
+    const f = await exchange(t);
+    await f.start({ qty: '20', slice: '10' });
+    f.flags.skipPosition = true;
+    f.flags.onIoc = o => {
+      f.fill(o, o.qty);
+      f.push('position', { ...f.position('GATE'), position_qty: '5', position_value: '50' });
+    };
+    let injected = false;
+    f.hooks.onLookup = o => {
+      if (injected || o.exchange_type !== (kind === 'ioc-average' ? 'BINANCE' : 'GATE')) return;
+      injected = true;
+      if (kind === 'ws-average') f.push('order', { ...o, executed_avg_price: '9.98' });
+      else if (kind === 'rest-state') o.state = 'CANCELLED';
+      else o.executed_avg_price = '9.98';
+    };
+    await f.service.tick();
+    const s = f.ledger();
+    assert.ok(injected, kind);
+    assert.equal(s.job?.status, 'review', kind + ' ' + s.job?.message);
+    assert.ok(kind === 'ioc-average' ? s.job.ioc && s.iocEvidence?.pendingConflict : s.job.pending && s.pendingConflict, kind);
+    assert.equal(f.orders.length, 2);
+  }
+});
+
 test('CrossEx 跨批迟到的上一批中间仓位，须有同身份的更新 REST 实仓和已结清原单', async t => {
   t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
   const f = await exchange(t);
@@ -3033,13 +3062,13 @@ test('CrossEx 跨批迟到的上一批中间仓位，须有同身份的更新 RE
 
 test('CrossEx 成交时序按每腿的最后成交增量核验，Binance 已结清后仅容忍同毫秒的中间数量', async t => {
   t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
-  for (const offset of [0, 1]) {
+  for (const [offset, skew] of [[0, 0], [1, 0], [0, -10], [1, -10]] as const) {
     const f = await exchange(t);
     await f.start({ mode: 'rpi' });
     f.flags.skipPosition = true;
     let injected = false;
     f.flags.onIoc = o => {
-      f.fill(o, o.qty);
+      f.fill(o, o.qty, Date.now() + skew);
       f.hooks.beforePositions = async () => {
         const s = f.ledger();
         if (injected || s.job?.ioc || s.job?.pending || s.job?.done !== '10') return;

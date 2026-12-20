@@ -193,6 +193,7 @@ async function lookupOrder(rt: Runtime, slot: Slot) {
   const order = await rt.client().lookup(watch.intent, watch.orderId, watch);
   if (!order) throw conflict('未查到原委托，禁止重发');
   rememberEvidence(watch, [order]);
+  rt.link?.checkTerminal?.(slot, order);
   return order;
 }
 
@@ -217,6 +218,8 @@ async function readOrder(rt: Runtime, slot: Slot, identified?: (order: Order) =>
     }
   }
   if (order.terminal) return rt.reads.settle(order.text, () => {
+    // A full WS report can arrive while waiting for concurrent private reads.
+    rt.link?.checkTerminal?.(slot, order);
     // Credit a verified increment promptly, but retain the identity until a
     // lookup started after the DELETE reply and any concurrent trade IDs.
     const retain = slot === 'pending' && (cancelUnverified?.() || trades() > before);

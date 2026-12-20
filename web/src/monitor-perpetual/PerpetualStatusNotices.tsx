@@ -33,7 +33,8 @@ export interface PerpetualStatusNoticesProps {
   scannerError: string | null | undefined;
   scannerLoading: boolean;
   scannerProgressDeferred: number;
-  scannerProgressPending: number;
+  sortPending: number;
+  children?: React.ReactNode;
   varModeActive: boolean;
   hasSpreadRangeInput: boolean;
   onClearSpreadRange: () => void;
@@ -41,7 +42,6 @@ export interface PerpetualStatusNoticesProps {
   equityReviews: readonly string[];
   effectiveScannerSort: ScannerSort | null;
   sortNeedsFx: boolean;
-  needsScannerData: boolean;
   fx: PerpetualFxSnapshot | null;
   fxError: string;
   filters: PerpetualFilters;
@@ -56,14 +56,16 @@ export function PerpetualStatusNotices(props: PerpetualStatusNoticesProps) {
     statusText, transportText, totalItems, view, groupsPresent, liveExchanges, exchangesLength,
     contextBases, onExpired, toolsOpen, alertsOpen, onOpenAlerts,
     ranges, categoryRankingLength, rankingLength, rangePending, rangeMissing,
-    scannerError, scannerLoading, scannerProgressDeferred, scannerProgressPending,
+    scannerError, scannerLoading, scannerProgressDeferred, sortPending,
     varModeActive, hasSpreadRangeInput, onClearSpreadRange,
-    problem, equityReviews, effectiveScannerSort, sortNeedsFx, needsScannerData,
+    problem, equityReviews, effectiveScannerSort, sortNeedsFx,
     fx, fxError, filters, fundingHistoryError, marketMetricsError, now,
   } = props;
 
   return <>
     <div className="scanner-status"><div className={`perp-connection ${expired || error || dataStatus === 'unavailable' ? 'is-warning' : ''}`} role="status"><i aria-hidden="true"/>{statusText}<span>{transportText}</span></div><span>{totalItems} {view === 'rank' ? groupsPresent ? '币种' : '组合' : '报价'} · {liveExchanges} / {exchangesLength} 平台在线 · 更新 {stamp(dataGeneratedAt)} 北京时间</span><span className="scanner-direction-key"><i className="positive">多</i> 做多腿在上 <i className="negative">空</i> 做空腿在下</span></div>
+    {props.children}
+    <div className="perp-scan-diagnostics">
     <RelatedPositions market="perpetual" symbols={contextBases} onExpired={onExpired} extra={<button type="button" className="detail-side-action" aria-expanded={toolsOpen && alertsOpen} aria-controls="perpetual-alert-region" onClick={onOpenAlerts}><Bell size={13} aria-hidden="true"/>提醒设置</button>}/>
     {view === 'rank' && ranges.active.length > 0 ? <div className="scanner-filter-progress" role="status" aria-label="全量筛选状态">
       {!ranges.valid ? <span className="scanner-filter-pending">请修正无效范围</span> : <><span>筛选范围：全部 {categoryRankingLength} 个候选组合</span><span>匹配 {rankingLength}</span>{rangePending > 0 ? <span className="scanner-filter-pending">{!ranges.needsMetrics && ranges.historyHours.length === 1 && ranges.historyHours[0] === 720 ? '30天历史待补齐' : '待采集'} {rangePending}{scannerLoading ? ' · 自动补齐中' : ''}</span> : null}{rangeMissing > 0 ? <span>缺失或过期 {rangeMissing}</span> : null}{scannerProgressDeferred > 0 ? <span>部分数据稍后重试</span> : null}</>}
@@ -75,7 +77,8 @@ export function PerpetualStatusNotices(props: PerpetualStatusNoticesProps) {
       <ul>{equityReviews.slice(0, 50).map(reason => <li key={reason}>{reason}</li>)}</ul>
       {equityReviews.length > 50 ? <p>当前列出前 50 项，可按股票代码筛选。</p> : null}
     </details> : null}
-    {view === 'rank' && effectiveScannerSort ? <div className="scanner-filter-progress" role="status" aria-label="全量排序状态"><span>排序：{SCANNER_COLUMNS.find(column => column.id === effectiveScannerSort.column)?.label}{effectiveScannerSort.leg ? ` · ${effectiveScannerSort.leg === 'long' ? '多腿' : '空腿'}` : ''} · {effectiveScannerSort.direction === 'desc' ? '从高到低' : '从低到高'}</span><span>{effectiveScannerSort.column === 'fundingStability' ? '按 Var 稳定度排序，常规 11 所与无历史项置后' : `${sortNeedsFx ? '按 USDT 等值比较，显示保留原币；' : ''}缺失或过期置后`}</span>{needsScannerData && scannerProgressPending > 0 ? <span className="scanner-filter-pending">排序数据待采集 {scannerProgressPending}{scannerLoading ? ' · 自动补齐中' : ''}</span> : null}</div> : null}
+    {view === 'rank' && effectiveScannerSort ? <div className="scanner-filter-progress" role="status" aria-label="全量排序状态"><span>排序：{SCANNER_COLUMNS.find(column => column.id === effectiveScannerSort.column)?.label}{effectiveScannerSort.leg ? ` · ${effectiveScannerSort.leg === 'long' ? '多腿' : '空腿'}` : ''} · {effectiveScannerSort.direction === 'desc' ? '从高到低' : '从低到高'}</span><span>{effectiveScannerSort.column === 'fundingStability' ? '按 Var 稳定度排序，常规 11 所与无历史项置后' : `${sortNeedsFx ? '按 USDT 等值比较，显示保留原币；' : ''}缺失或过期置后`}</span>{sortPending > 0 ? <span className="scanner-filter-pending">排序数据待采集 {sortPending}{scannerLoading ? ' · 自动补齐中' : ''}</span> : null}</div> : null}
+    </div>
     {dataStorageError ? <div className="perp-notice" role="status">快照保存异常：{dataStorageError}</div> : null}
     {view === 'rank' && scannerError ? <p className="perp-quality-notice" role="status">{scannerError}</p> : null}
     {view === 'rank' && ranges.needsFx && fxError && !filters.crossCurrency ? <p className="perp-quality-notice" role="status">金额筛选所需汇率暂不可用，缺失汇率的组合暂不匹配。</p> : null}

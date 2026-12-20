@@ -3,9 +3,9 @@
 // use-perpetual-market-metrics.ts 同一做法；read-activity 为独立页版。
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { api, ApiError } from '../api.ts';
-import { startPerpetualScannerDataFeed } from './perpetual-scanner-data-feed.ts';
+import { metricRegistrationPairs, startPerpetualScannerDataFeed } from './perpetual-scanner-data-feed.ts';
 import { observeReadActivity, readsAllowed } from '../shared/read-activity.ts';
-import { scannerDataRequirementsKey, scannerDataSelectionKey, type PerpetualScannerDataReport, type ScannerDataPair, type ScannerDataRequirements } from '../../../src/vendor/perpetual-scanner-data.ts';
+import { type PerpetualScannerDataReport, type ScannerDataPair, type ScannerDataRequirements } from '../../../src/vendor/perpetual-scanner-data.ts';
 
 export const PERPETUAL_SCANNER_DATA_PATH = '/api/monitor/perpetual/scanner-data';
 
@@ -15,8 +15,8 @@ export function usePerpetualScannerData(pairs: ScannerDataPair[], requirements: 
   const controls = useRef<ReturnType<typeof startPerpetualScannerDataFeed> | null>(null);
   const expired = useRef(onExpired);
   expired.current = onExpired;
-  const selectionKey = useMemo(() => scannerDataSelectionKey(pairs), [pairs]);
-  const requirementsKey = useMemo(() => scannerDataRequirementsKey(requirements), [requirements]);
+  const registrations = useMemo(() => requirements.metrics && !requirements.historyHours.length
+    ? metricRegistrationPairs(pairs) : pairs, [pairs, requirements]);
   useEffect(() => {
     const feed = startPerpetualScannerDataFeed({
       load: async (request, signal) => {
@@ -35,7 +35,7 @@ export function usePerpetualScannerData(pairs: ScannerDataPair[], requirements: 
     controls.current = feed;
     return () => { feed.stop(); controls.current = null; };
   }, []);
-  useEffect(() => { controls.current?.setSelection(JSON.parse(selectionKey) as ScannerDataPair[], JSON.parse(requirementsKey) as ScannerDataRequirements); }, [selectionKey, requirementsKey]);
+  useEffect(() => { controls.current?.setSelection(registrations, requirements, true); }, [registrations, requirements]);
   useEffect(() => {
     const synchronize = () => controls.current?.setActive(readsAllowed(active));
     const stop = observeReadActivity(synchronize, () => { synchronize(); if (readsAllowed(active)) controls.current?.refresh(); });

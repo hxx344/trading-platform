@@ -17,7 +17,7 @@ import { compileScannerRanges, evaluateScannerRanges, parseScannerRangeInputs, t
 import { createScannerDataPairSelector } from '../../../src/vendor/perpetual-scanner-data.ts';
 import type { PerpetualMarketMetricsLeg } from '../../../src/vendor/perpetual-market-metrics.ts';
 import { estimatePerpetualHoldingScenario } from './perpetual-opportunity.ts';
-import { nextScannerSort, scannerSortRequirements, sortScannerRows, type ScannerSort, type ScannerSortColumn } from './perpetual-scanner-sort.ts';
+import { pendingScannerSortCount, nextScannerSort, scannerSortRequirements, sortScannerRows, type ScannerSort, type ScannerSortColumn } from './perpetual-scanner-sort.ts';
 import { normalizeCapitalAssumptions, type CapitalAssumptions } from '../../../src/vendor/capital-metrics.mjs';
 import { perpetualChartUrl, readPerpetualChartSelection, type PerpetualChartSelection } from './perpetual-chart-state.ts';
 import { perpetualWorkspaceLink, withoutMonitorLink, type PerpetualWorkspace } from '../monitor/monitor-link.ts';
@@ -54,6 +54,7 @@ import {
 import { usePerpetualPreferences } from './use-perpetual-preferences.ts';
 import { QuotePreview } from './PerpetualQuotePreview.tsx';
 import { PerpetualToolbar } from './PerpetualToolbar.tsx';
+import { PerpetualShortlist } from './PerpetualShortlist.tsx';
 import { PerpetualStatusNotices } from './PerpetualStatusNotices.tsx';
 import { PerpetualScannerTable } from './PerpetualScannerTable.tsx';
 import { PerpetualAdvancedFilters, PerpetualMethodology } from './PerpetualAdvancedTools.tsx';
@@ -329,6 +330,9 @@ export function PerpetualPanel({ onExpired, nativeSpreadAvailable = false, cross
     priceMode: filters.priceMode, staleAfterMs: data?.staleAfterMs ?? 30_000, capital: capitalAssumptions,
     varMetaByKey: activeVarMetaByKey,
   }), [paused, effectiveScannerSort, rangeSelection.matching, effectiveScannerMetrics, scannerData, fx, now, netSort, filters.priceMode, data?.staleAfterMs, capitalAssumptions, activeVarMetaByKey]);
+  const sortPending = useMemo(() => paused || !effectiveScannerSort ? 0 : pendingScannerSortCount(ranking, effectiveScannerSort, {
+    metrics: effectiveScannerMetrics, history: scannerData?.history, fx, now,
+  }), [paused, effectiveScannerSort, ranking, effectiveScannerMetrics, scannerData, fx, now]);
   if (paused && !ranking.some(row => perpetualSpreadKey(row) === inspection.key)) setInspection(null);
   const categoryQuotes = useMemo(() => quotes.filter(quote => categorySet.has(scannerQuoteCategory(quote))), [quotes, categorySet]);
   const quoteSelection = useMemo(() => selectQuotes(categoryQuotes, rankingFilters), [categoryQuotes, rankingFilters, selectQuotes]);
@@ -421,7 +425,7 @@ export function PerpetualPanel({ onExpired, nativeSpreadAvailable = false, cross
     const url = perpetualWorkspaceLink(window.location.href, next);
     if (url !== window.location.href) window.history.pushState(window.history.state, "", url);
   }
-  function inspect(row: PerpetualSpread, toggle = false, tab: DetailTab = "execution", previewOnly = false) {
+  function inspect(row: PerpetualSpread, toggle = false, tab: DetailTab = "execution", previewOnly = false, pin = false) {
     const key = perpetualSpreadKey(row), base = row.base;
     if (toggle && expanded === key && (previewOnly || !inspection?.previewOnly)) { setInspection(null); return; }
     setDetailTab(tab);
@@ -430,15 +434,25 @@ export function PerpetualPanel({ onExpired, nativeSpreadAvailable = false, cross
       previewOnly,
       base,
       snapshot: data,
-      ranking,
+      // A shortlist leader can be on another page or behind the group lead.
+      // Pin it only in this frozen inspection. Resume restores page and sort.
+      ranking: pin ? [row, ...ranking.filter(candidate => candidate !== row)] : ranking,
       equityReviews,
-      page: visiblePage,
+      page: pin ? 1 : visiblePage,
       varMetaByKey: new Map(activeVarMetaByKey),
       varMetrics: { ...activeVarMetrics },
       varRestAt: activeVarRestAt,
       varStaleAfterMs: activeVarStaleAfterMs,
     });
-    requestAnimationFrame(() => { const table = document.querySelector(".scanner-table-wrap"); if (table) table.scrollLeft = 0; });
+    requestAnimationFrame(() => {
+      const table = document.querySelector(".scanner-table-wrap");
+      if (table) table.scrollLeft = 0;
+      if (pin) {
+        const detail = document.getElementById("perp-detail-" + encodeURIComponent(key));
+        detail?.scrollIntoView({ block: "center" });
+        detail?.querySelector<HTMLButtonElement>(".perp-inspection-bar button")?.focus({ preventScroll: true });
+      }
+    });
   }
   function updateFilters(update: Partial<PerpetualFilters>) {
     setInspection(null); setFilters(previous => rankingBasis({ ...previous, ...update })); setPage(1);
@@ -527,7 +541,7 @@ export function PerpetualPanel({ onExpired, nativeSpreadAvailable = false, cross
     setScanner(previous => ({ ...previous, columns: previous.columns.includes(id) ? previous.columns.filter(value => value !== id) : [...previous.columns, id] }));
   }
   const statusText = paused ? "查看详情 · 行情刷新已暂停" : connection === "paused" ? "已暂停更新" : !data ? error ? "行情连接异常" : "正在连接行情" : data.status === "unavailable" ? "采集服务未就绪" : expired ? "快照已过期" : connection === "error" ? "更新中断" : data.status === "snapshot" ? "保留快照" : data.status === "connecting" ? "等待首批报价" : data.status === "partial" ? "部分平台在线" : "行情自动更新";
-  const transportText = paused ? "收起后恢复" : connection === "stream" ? "自动刷新 / 20 秒" : connection === "polling" || connection === "error" ? "快照 / 20 秒" : connection === "paused" ? "切回后恢复" : "正在建立连接";
+  const transportText = paused ? "收起后恢复" : connection === "stream" ? "实时推送" : connection === "polling" || connection === "error" ? "快照 / 20 秒" : connection === "paused" ? "切回后恢复" : "正在建立连接";
   const problem = error || data?.error || (data?.status === "unavailable" ? data.note || "请启动完整监控后台，连接交易所实时行情。" : "");
   const rangeEmptyMessage = !ranges.valid ? "请修正筛选框中标出的无效范围。" : ranges.active.length && categoryRanking.length > 0 && !ranking.length
     ? scannerError || (rangeSelection.pending > 0 ? `正在为全部候选组合补齐筛选数据，仍有 ${rangeSelection.pending} 个组合待采集，完成后自动显示匹配项。` : rangeSelection.missing > 0 ? "现有有效数据未找到匹配组合；部分组合缺少所需数据或汇率，也可能已经过期。" : "没有组合满足当前范围，可以调整条件或全部清除。") : "";
@@ -615,7 +629,7 @@ export function PerpetualPanel({ onExpired, nativeSpreadAvailable = false, cross
       scannerError={scannerError}
       scannerLoading={scannerLoading}
       scannerProgressDeferred={scannerData?.progress?.deferred ?? 0}
-      scannerProgressPending={scannerData?.progress?.pending ?? 0}
+      sortPending={sortPending}
       varModeActive={varModeActive}
       hasSpreadRangeInput={Boolean(rangeInputs.spread.min.trim() || rangeInputs.spread.max.trim())}
       onClearSpreadRange={() => { setInspection(null); setPage(1); setRangeInputs(previous => ({ ...previous, spread: { min: "", max: "" } })); }}
@@ -623,14 +637,19 @@ export function PerpetualPanel({ onExpired, nativeSpreadAvailable = false, cross
       equityReviews={equityReviews}
       effectiveScannerSort={effectiveScannerSort}
       sortNeedsFx={sortRequirements.needsFx}
-      needsScannerData={needsScannerData}
       fx={fx}
       fxError={fxError}
       filters={filters}
       fundingHistoryError={fundingHistoryError}
       marketMetricsError={marketMetricsError}
       now={now}
-    />
+    >
+      {view === 'rank' && filters.priceMode === 'book' && !paused && !expired && !error && connection !== 'error'
+        && (data?.status === 'live' || data?.status === 'partial') && ranges.valid && search === filters.search
+        ? <PerpetualShortlist rows={rangeSelection.matching} funding={fundingSort} budget={qualityBudget}
+            venues={venues} now={now} readNow={readNow} staleAfterMs={data.staleAfterMs} pending={rangeSelection.pending}
+            onInspect={row => inspect(row, false, 'execution', false, true)} onExpired={onExpired}/> : null}
+    </PerpetualStatusNotices>
     <div className={preview ? "scanner-split" : undefined}>
       {preview && previewKey ? <QuotePreview
         row={preview} venues={allVenues} now={now} stale={previewStale} paused={paused}

@@ -1,11 +1,15 @@
 // 复制自 project-aggregation 工作台 modules/monitor/lib/perpetual-display.ts（提交 c84ba27）。改动：perpetual-types / spreads / fees / fx 的导入指向 src/vendor 的同名文件。
 import type { PerpetualSnapshot } from '../../../src/vendor/perpetual-types.ts';
 
-export const PERPETUAL_DISPLAY_INTERVAL_MS = 20_000;
+// Stream frames are already coalesced by the collector (normally one per second).
+// Pace bursts only, without accelerating the much larger HTTP fallback reads.
+export const PERPETUAL_DISPLAY_INTERVAL_MS = 200;
+export const PERPETUAL_SNAPSHOT_POLL_MS = 20_000;
 
 /** Keep the latest accumulated frame without delaying first paint or explicit refreshes. */
-export function createPerpetualDisplay({ onData, now = () => performance.now(), schedule = (callback, delay) => setTimeout(callback, delay), cancel = timer => clearTimeout(timer as ReturnType<typeof setTimeout>) }: {
+export function createPerpetualDisplay({ onData, interval = () => PERPETUAL_DISPLAY_INTERVAL_MS, now = () => performance.now(), schedule = (callback, delay) => setTimeout(callback, delay), cancel = timer => clearTimeout(timer as ReturnType<typeof setTimeout>) }: {
   onData: (snapshot: PerpetualSnapshot) => void;
+  interval?: () => number;
   now?: () => number;
   schedule?: (callback: () => void, delay: number) => unknown;
   cancel?: (timer: unknown) => void;
@@ -25,7 +29,7 @@ export function createPerpetualDisplay({ onData, now = () => performance.now(), 
     accept(snapshot: PerpetualSnapshot) {
       if (stopped) return;
       latest = snapshot;
-      const wait = publishedAt === null ? 0 : PERPETUAL_DISPLAY_INTERVAL_MS - (now() - publishedAt);
+      const wait = publishedAt === null ? 0 : interval() - (now() - publishedAt);
       if (wait <= 0) flush();
       else if (timer === undefined) timer = schedule(flush, wait);
     },

@@ -75,6 +75,20 @@ function sortValue(row: PerpetualSpread, sort: ScannerSort, data: SortData): num
   return finite(sort.column === "annualized" ? annualizedFundingPercent(carry) : carry * 100);
 }
 
+/** Count only missing inputs for the selected sort among actual matches.
+ * A range can be warming unrelated metrics while ROC is already sortable. */
+export function pendingScannerSortCount(rows: readonly PerpetualSpread[], sort: ScannerSort, data: ScannerRangeData) {
+  const hours = historyWindows[sort.column];
+  if (!hours && sort.column !== 'volume' && sort.column !== 'openInterest') return 0;
+  let count = 0;
+  for (const row of rows) {
+    const value = hours ? scannerHistoryValue(row, hours, data)
+      : scannerAmountValue(row[sort.leg ?? 'long'], sort.column === 'volume' ? 'volume24h' : 'openInterest', data, 'USDT');
+    if (value === 'pending') count++;
+  }
+  return count;
+}
+
 /** Sort all matched rows before pagination. Missing evidence stays last in both directions. */
 export function sortScannerRows(rows: readonly PerpetualSpread[], sort: ScannerSort, data: SortData): PerpetualSpread[] {
   const direction = sort.direction === "asc" ? 1 : -1;

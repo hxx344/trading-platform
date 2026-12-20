@@ -18,16 +18,19 @@ let browser;
 before(async () => { browser = await launchBrowser(); });
 after(() => browser?.close());
 
-function perpetualVenues(listedAt) {
+function perpetualVenues(listedAt, shortlist = false) {
+  const funding = { ETH: 0.0025, BNB: 0.003, XRP: 0.0018, DOGE: 0.0001 };
+  const selected = row => shortlist ? Object.hasOwn(funding, row.base) : row.base === 'ETH';
   const fake = fakePerpetualVenues();
   return { ...fake,
     exchanges: fake.exchanges.filter(venue => ['binance', 'bybit'].includes(venue.id)),
-    discover: async (...args) => (await fake.discover(...args)).filter(market => market.base === 'ETH')
+    discover: async (...args) => (await fake.discover(...args)).filter(selected)
       .map(market => listedAt ? { ...market, listedAt } : market),
     parse(exchange, ...args) {
       const mid = exchange === 'binance' ? 3400 : 3434;
-      return fake.parse(exchange, ...args).filter(quote => quote.base === 'ETH').map(quote => ({
-        ...quote, bid: mid - 0.01, ask: mid + 0.01, mark: mid, last: mid, fundingRate: 0.0001,
+      return fake.parse(exchange, ...args).filter(selected).map(quote => ({
+        ...quote, bid: mid - 0.01, ask: mid + 0.01, mark: mid, last: mid, fundingRate: shortlist && exchange === 'bybit' ? funding[quote.base] : 0.0001,
+        ...(shortlist ? { nextFundingAt: Date.now() + 3_600_000 } : {}),
       }));
     },
   };
@@ -112,16 +115,17 @@ test('#68 六个行情页签分别测首次和再次进入；异动 200/204 都�
   for (const row of results) t.diagnostic(JSON.stringify(row));
 });
 
-async function openRanking(t, { settlementGap = false, listedAt, crossEx = false } = {}) {
+async function openRanking(t, { settlementGap = false, listedAt, crossEx = false, shortlist = false } = {}) {
   const site = await serve(t, async h => {
     const mon = openMonitor(parseMonitorConfig({ perpetual: {} }), h.dir,
-      { env: {}, perpetualOptions: perpetualVenues(listedAt), log() {} });
+      { env: {}, perpetualOptions: perpetualVenues(listedAt, shortlist), log() {} });
     t.after(async () => { stopMonitor(mon); await settleMonitor(mon); closeMonitor(mon); });
     mon.perpetual.start();
     // The first snapshot can precede both simulated WebSocket ticks. Wait for actual quotes.
     const deadline = Date.now() + 4_000;
-    while (mon.perpetual.status().quotes < 2 && Date.now() < deadline) await new Promise(resolve => setTimeout(resolve, 20));
-    assert.equal(mon.perpetual.status().quotes, 2);
+    const target = shortlist ? 8 : 2;
+    while (mon.perpetual.status().quotes < target && Date.now() < deadline) await new Promise(resolve => setTimeout(resolve, 20));
+    assert.equal(mon.perpetual.status().quotes, target);
     const monitor = monitorViews(mon);
     return {
       views: { ...homeViews('nonempty'), monitor },
@@ -129,6 +133,17 @@ async function openRanking(t, { settlementGap = false, listedAt, crossEx = false
     };
   });
   const page = await openPage(t, browser, site);
+  if (shortlist) await page.route('**/api/monitor/perpetual/funding-history', async route => {
+    const report = await (await route.fetch()).json();
+    const hour = 3_600_000, to = report.generatedAt;
+    for (const leg of Object.values(report.legs)) {
+      const rate = leg.exchange === 'binance' ? 0.0001 : leg.symbol.startsWith('BNB') ? 0.002 : 0.0005;
+      const records = Array.from({ length: 5 }, (_, i) => ({ time: to - (4 - i) * 8 * hour, rate }));
+      Object.assign(leg, { status: 'ready', fetchedAt: to, coverage: { from: to - 32 * hour, to }, records,
+        backfillComplete: true, freshUntil: to + hour, error: '' });
+    }
+    await route.fulfill({ json: report });
+  });
   if (settlementGap) await page.route('**/api/monitor/perpetual/funding-history', async route => {
     const report = await (await route.fetch()).json();
     const hour = 3_600_000, to = report.generatedAt;
@@ -327,4 +342,36 @@ test('未启用 CrossEx 时合约价差保留原生入口', async t => {
   const { page, row } = await openRanking(t);
   await row.getByRole('button', { name: /导入原生套利/ }).waitFor();
   assert.equal(await page.locator('.perpetual-panel').getByText(/CrossEx/).count(), 0);
+});
+
+test('合约价差按全量费后结果选币，选择后暂停核对，恢复原排序与手机布局', async t => {
+  const { page, table } = await openRanking(t, { shortlist: true });
+  await page.getByRole('button', { name: '资金费套利', exact: true }).click();
+  await table.locator('thead [data-column="fundingSpread"] button').click();
+  const panel = page.getByRole('region', { name: '优先核对' });
+  await panel.locator('.perp-pick').nth(2).waitFor();
+  assert.equal(await panel.locator('.perp-pick').count(), 3);
+  const lead = panel.locator('.perp-pick').first();
+  await lead.getByText('已覆盖成本', { exact: true }).waitFor();
+  assert.equal(await panel.getByText('未覆盖成本', { exact: true }).count(), 2);
+  assert.match(await lead.innerText(), /BNB/);
+  assert.match(await lead.innerText(), /0\.5600%/);
+  assert.match(await table.locator('[data-preview="true"]').innerText(), /DOGE/);
+  for (const size of [{ width: 1280, height: 800 }, mobile]) {
+    await page.setViewportSize(size);
+    assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
+    assert.ok(await panel.evaluate(el => el.scrollWidth <= el.clientWidth));
+    await page.locator('.perp-heading').evaluate(el => el.scrollIntoView({ block: 'start' }));
+    const bounds = await lead.boundingBox();
+    assert.ok(bounds.y >= 0 && bounds.y + bounds.height < size.height);
+  }
+  await lead.focus(); await page.keyboard.press('Enter');
+  await table.getByText('按金额校验盘口', { exact: true }).waitFor();
+  assert.match(await table.locator('[data-preview="true"]').innerText(), /BNB/);
+  assert.equal(await panel.count(), 0);
+  await table.locator('.perp-inspection-bar button').click();
+  await lead.waitFor();
+  assert.match(await table.locator('[data-preview="true"]').innerText(), /DOGE/);
+  await page.getByLabel('排行报价口径').selectOption('mark');
+  assert.equal(await panel.count(), 0);
 });

@@ -326,3 +326,29 @@ test('bounded single-leg reads register, collect, and atomically reject invalid 
   await f.service.collect();
   assert.equal(f.calls(), 2);
 });
+
+test('a slow bulk response wakes cached projections without polling cold siblings or waiting for the next timer', async t => {
+  const quotes = Array.from({ length: 68 }, (_, i) => quote('bybit', 'B' + i));
+  let release, warm = false, network = 0;
+  const reader = Object.assign(async market => {
+    if (!reader.isCached(market)) {
+      network++;
+      await new Promise(resolve => { release = resolve; });
+      warm = true;
+    }
+    return result();
+  }, { isCached: market => warm && market.symbol !== 'B67' });
+  const f = fixture(t, { quotes, reader, service: { intervalMs: 60_000, hostSpacingMs: 350 } });
+  for (let i = 0; i < quotes.length; i += 30) {
+    f.service.read({ legs: quotes.slice(i, i + 30).map(q => ({ key: 'bybit:' + q.symbol, base: q.base })) });
+  }
+  await f.service.collect();
+  assert.equal(network, 1);
+  release();
+  const deadline = Date.now() + 3000;
+  while (f.calls() < 67 && Date.now() < deadline) await new Promise(resolve => setTimeout(resolve, 15));
+  assert.equal(f.calls(), 67);
+  assert.equal(network, 1);
+  assert.equal(f.store.rows.get('bybit:B66').value.volume24h.observedAt, NOW);
+  assert.equal(f.store.rows.get('bybit:B67').value.status, 'pending');
+});

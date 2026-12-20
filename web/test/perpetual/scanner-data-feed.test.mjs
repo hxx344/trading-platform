@@ -2,7 +2,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { setImmediate as settle } from 'node:timers/promises';
-import { createPerpetualScannerDataCache, isPerpetualScannerDataReport, startPerpetualScannerDataFeed } from '../../src/monitor-perpetual/perpetual-scanner-data-feed.ts';
+import { metricRegistrationPairs, createPerpetualScannerDataCache, isPerpetualScannerDataReport, startPerpetualScannerDataFeed } from '../../src/monitor-perpetual/perpetual-scanner-data-feed.ts';
 import { createScannerDataPairSelector, scannerDataPairKey, scannerDataHistoryForPair } from '../../../src/vendor/perpetual-scanner-data.ts';
 import { scannerHistoryValue } from '../../src/monitor-perpetual/perpetual-scanner-filters.ts';
 import { createPerpetualScannerDataService } from '../../../src/vendor/perpetual-scanner-data-service.mjs';
@@ -183,10 +183,12 @@ test('upstream error or busy pending entries yield to later batches instead of b
   f.feed.stop();
 });
 
-test('a stalled batch yields after the explicit no-progress budget and keeps its missing state visible', async () => {
+test('a full stalled batch admits the next match immediately and defers only the stalled pairs after the budget', async () => {
   const f = fixture(async request => response(request, request.pairs.some(pair => pair.base === 'C0') ? 'pending' : 'ready'));
   f.feed.setSelection(Array.from({ length: 31 }, (_, index) => pair(index)), { metrics: false, historyHours: [720] }); f.feed.setActive(true); await settle();
-  await f.time.advance(19 * 60_000); assert.equal(new Set(f.requests.flatMap(({ request }) => request.pairs.map(pair => pair.base))).size, 30);
+  assert.equal(f.requests.length, 2);
+  assert.equal(f.reports.at(-1).progress.completed, 1);
+  await f.time.advance(19 * 60_000); assert.equal(f.reports.at(-1).progress.deferred, 0);
   await f.time.advance(60_000);
   const report = f.reports.at(-1);
   assert.equal(report.progress.completed, 1); assert.equal(report.progress.pending, 30); assert.equal(report.progress.deferred, 30);
@@ -199,7 +201,7 @@ test('steady backfill progress has no arbitrary total deadline', async () => {
   const f = fixture(async request => response(request, 'pending', Math.floor((time.now() - NOW) / 600_000)), { time });
   f.feed.setSelection(Array.from({ length: 31 }, (_, index) => pair(index)), { metrics: false, historyHours: [720] }); f.feed.setActive(true); await settle();
   await time.advance(31 * 60_000);
-  assert.equal(new Set(f.requests.flatMap(({ request }) => request.pairs.map(pair => pair.base))).size, 30);
+  assert.equal(new Set(f.requests.flatMap(({ request }) => request.pairs.map(pair => pair.base))).size, 31);
   assert.equal(f.reports.at(-1).progress.deferred, 0); f.feed.stop();
 });
 
@@ -216,7 +218,7 @@ test('a newer tail cutoff without additional history cannot indefinitely block t
   f.feed.setSelection(Array.from({ length: 31 }, (_, index) => pair(index)), { metrics: false, historyHours: [720] });
   f.feed.setActive(true); await settle();
   await time.advance(19 * 60_000);
-  assert.equal(new Set(f.requests.flatMap(({ request }) => request.pairs.map(candidate => candidate.base))).size, 30);
+  assert.equal(new Set(f.requests.flatMap(({ request }) => request.pairs.map(candidate => candidate.base))).size, 31);
   await time.advance(46 * 60_000);
   assert.equal(new Set(f.requests.flatMap(({ request }) => request.pairs.map(candidate => candidate.base))).size, 31);
   assert.equal(f.reports.at(-1).progress.completed, 1);
@@ -451,7 +453,7 @@ test('refilling with real bounded collectors preserves unfinished legs and persi
     assert.ok(request.pairs.length <= 30);
     for (const pair of request.pairs) visited.add(scannerDataPairKey(pair));
     return service.read(request);
-  }, { time });
+  }, { time, maxPendingPairs: 30 });
   t.after(() => f.feed.stop()); f.feed.setSelection(pairs, { metrics: true, historyHours: [720] }); f.feed.setActive(true); await settle();
   for (let second = 0; second < 1400 && f.reports.at(-1).progress.completed < pairs.length; second++) {
     await Promise.all([fundingHistory.collect(), marketMetrics.collect()]); await time.advance(1000);
@@ -461,4 +463,66 @@ test('refilling with real bounded collectors preserves unfinished legs and persi
   assert.equal(Object.keys(report.metrics).length, 122); assert.equal(Object.keys(report.history).length, 61);
   assert.ok([...historyDisk.values()].length > 60); assert.ok(fundingHistory.metrics().cached <= 60); assert.ok(marketMetrics.metrics().cached <= 60);
   assert.ok(pairs.every(pair => report.history[scannerDataPairKey(pair)][720].netPercent === 0));
+});
+
+test('a dense metrics-only scan covers each distinct contract once, including an odd peer and two separate contracts on one venue', async () => {
+  const keys = ['a:X1', 'a:X2', 'b:X', 'c:X', 'd:X', 'e:X', 'f:X'];
+  const pairs = keys.flatMap((longKey, i) => keys.slice(i + 1).filter(k => k[0] !== longKey[0]).map(shortKey => ({ base: 'X', longKey, shortKey })));
+  const registrations = metricRegistrationPairs(pairs);
+  assert.equal(registrations.length, 4);
+  assert.ok(registrations.every(p => pairs.includes(p)));
+  const f = fixture();
+  f.feed.setSelection(registrations, { metrics: true, historyHours: [] }, true);
+  f.feed.setActive(true); await settle();
+  assert.deepEqual(Object.keys(f.reports.at(-1).metrics).sort(), keys);
+  f.feed.stop();
+});
+
+test('ranked cold scans bound registrations, retry fairly and refill after one blocked batch clears', async () => {
+  const pairs = Array.from({ length: 301 }, (_, i) => pair(300 - i));
+  let done = false;
+  const f = fixture(async request => response(request, done ? 'ready' : 'pending'));
+  f.feed.setSelection(pairs, { metrics: false, historyHours: [24] }, true);
+  f.feed.setActive(true); await settle();
+  assert.equal(f.requests.length, 6);
+  assert.equal(f.requests[0].request.pairs[0].base, 'C300');
+  await f.time.advance(3000);
+  assert.equal(f.requests.length, 12);
+  assert.deepEqual(f.requests.slice(0, 6).map(x => x.request), f.requests.slice(6).map(x => x.request));
+  done = true; await f.time.advance(3000);
+  assert.equal(f.reports.at(-1).progress.completed, 301);
+  f.feed.stop(); assert.equal(f.time.timers.size, 0);
+});
+
+test('a continuously renewed peer never hides a stalled metric leg', async () => {
+  const time = runtime();
+  const f = fixture(async request => {
+    const data = response(request, 'pending');
+    const leg = data.metrics[pair(0).longKey];
+    Object.assign(leg, { status: 'ready', volume24h: amount(1, time.now()), openInterest: amount(1, time.now()) });
+    return data;
+  }, { time, noProgressMs: 6000 });
+  f.feed.setSelection([pair(0)], { metrics: true, historyHours: [] });
+  f.feed.setActive(true); await settle(); await time.advance(6000);
+  assert.equal(f.reports.at(-1).progress.deferred, 1);
+  f.feed.stop();
+});
+
+test('18,124 directed candidates share 1,815 metric legs in 34 requests at a simulated 50ms round trip', async () => {
+  const time = runtime(), pairs = [];
+  for (let i = 0; pairs.length < 9062; i++) {
+    const base = 'X' + i;
+    for (let a = 0; a < 11; a++) for (let b = a + 1; b < 11 && pairs.length < 9062; b++) {
+      pairs.push({ base, longKey: String.fromCharCode(97 + a) + ':' + base, shortKey: String.fromCharCode(97 + b) + ':' + base });
+    }
+  }
+  const f = fixture(request => new Promise(resolve => time.schedule(() => resolve(response(request)), 50)), { time });
+  f.feed.setSelection(metricRegistrationPairs(pairs), { metrics: true, historyHours: [] }, true);
+  f.feed.setActive(true); await time.advance(1700);
+  assert.equal(f.requests.length, 34);
+  const { metrics, progress } = f.reports.at(-1);
+  assert.equal(progress.pending, 0);
+  assert.equal(Object.keys(metrics).length, 1815);
+  assert.ok(pairs.every(p => metrics[p.longKey] && metrics[p.shortKey]));
+  f.feed.stop();
 });

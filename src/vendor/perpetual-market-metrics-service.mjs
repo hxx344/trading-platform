@@ -44,7 +44,7 @@ export function createPerpetualMarketMetricsService({ getSnapshot, getMarket = (
   cacheLimit = Math.max(1, Math.min(500, Number.isInteger(cacheLimit) ? cacheLimit : 500));
   maxConcurrent = Math.max(1, Math.min(8, Number.isInteger(maxConcurrent) ? maxConcurrent : 3));
   const cache = new Map(), dirtyEntries = new Set(), jobs = new Set(), busyHosts = new Set(), hostUntil = new Map(), hostBackoffUntil = new Map();
-  let running = false, initialized = false, timer, collection, storageError = '';
+  let running = false, initialized = false, timer, collection, cacheWake, storageError = '';
   function savedEntry(raw) {
     const now = clock();
     try {
@@ -88,8 +88,16 @@ export function createPerpetualMarketMetricsService({ getSnapshot, getMarket = (
     }
   }
   function prune(protectedKeys) {
-    const candidates = [...cache].filter(([key, entry]) => !entry.controller && !entry.dirty && !protectedKeys.has(key)).sort((a, b) => a[1].lastAccessAt - b[1].lastAccessAt);
-    while (cache.size >= cacheLimit && candidates.length) cache.delete(candidates.shift()[0]);
+    if (cache.size < cacheLimit) return;
+    // A sweep can pass the cache limit between polls. Evict a completed
+    // projection before discarding another request's recent cold registration.
+    let oldest, earliest = Infinity;
+    for (const [key, entry] of cache) {
+      if (entry.controller || entry.dirty || protectedKeys.has(key)) continue;
+      const retainUntil = entry.lastAccessAt + (entry.value.status === 'pending' ? 30_000 : 0);
+      if (retainUntil < earliest) { oldest = key; earliest = retainUntil; }
+    }
+    if (oldest) cache.delete(oldest);
   }
   function catalogFor(entry) {
     const catalog = getMarket(entry.market.exchange, entry.market.symbol);
@@ -110,7 +118,18 @@ export function createPerpetualMarketMetricsService({ getSnapshot, getMarket = (
       entry.retryAt = Math.max(entry.retryAt, entry.hostRetryAt); persist(entry);
     }
   }
-  async function collectTurn() {
+  // A settled bulk response can supply hundreds of contracts. Yield between
+  // bounded turns, and never accelerate a cold read or a host in backoff.
+  function wakeCached() {
+    if (!running || cacheWake || !reader.isCached) return;
+    cacheWake = setTimeout(() => {
+      cacheWake = undefined;
+      if (collection) { wakeCached(); return; }
+      if (running) void collect(true);
+    }, 25);
+    cacheWake.unref?.();
+  }
+  async function collectTurn(cachedOnly) {
     if (!running) return;
     if (dirtyEntries.size) {
       for (const entry of [...dirtyEntries]) flush(entry);
@@ -136,7 +155,7 @@ export function createPerpetualMarketMetricsService({ getSnapshot, getMarket = (
       const market = catalogFor(entry);
       if (!market) continue;
       const cacheHit = reader.isCached?.(market) === true;
-      if (!cacheHit && (networkHosts.has(host) || now < (hostUntil.get(host) ?? 0))) continue;
+      if (!cacheHit && (cachedOnly || networkHosts.has(host) || now < (hostUntil.get(host) ?? 0))) continue;
       const controller = new AbortController(); entry.controller = controller; entry.market = market;
       visited.add(entry); reads++; busyHosts.add(host);
       if (!cacheHit) { networkHosts.add(host); hostUntil.set(host, now + hostSpacingMs); }
@@ -152,6 +171,7 @@ export function createPerpetualMarketMetricsService({ getSnapshot, getMarket = (
         entry.readerState = sanitizePerpetualMetricsReaderState(result?.readerState, market, completed) ?? entry.readerState;
         entry.retryAt = completed + PERPETUAL_MARKET_METRICS_REFRESH_MS; entry.failures = 0;
         holdHost(host, reader.retryAt?.(market)); persist(entry);
+        if (!cacheHit || cachedOnly) wakeCached();
       }).catch(error => {
         if (!running || controller.signal.aborted || cache.get(entry.key) !== entry || !catalogFor(entry)) return;
         const unsupported = error?.code === 'UNSUPPORTED', reason = unsupported ? message(error.message) : '本合约指标更新失败，稍后重试';
@@ -168,15 +188,16 @@ export function createPerpetualMarketMetricsService({ getSnapshot, getMarket = (
       // slow network leg to release unrelated hosts or the next timer tick.
       await yieldToIO();
     }
+    if (reads === MAX_READS_PER_TURN) wakeCached();
   }
-  function collect() {
+  function collect(cachedOnly = false) {
     // Timer ticks and new registrations share one bounded drain.
-    if (!collection) collection = collectTurn().finally(() => { collection = undefined; });
+    if (!collection) collection = collectTurn(cachedOnly).finally(() => { collection = undefined; });
     return collection;
   }
   return {
     start() { if (running) return; initialize(); running = true; timer = setInterval(() => { void collect(); }, intervalMs); timer.unref?.(); queueMicrotask(() => { void collect(); }); },
-    async stop() { running = false; clearInterval(timer); for (const entry of cache.values()) entry.controller?.abort(); reader.stop?.(); await Promise.allSettled([...jobs]); for (const entry of cache.values()) flush(entry, true); },
+    async stop() { running = false; clearInterval(timer); clearTimeout(cacheWake); cacheWake = undefined; for (const entry of cache.values()) entry.controller?.abort(); reader.stop?.(); await Promise.allSettled([...jobs]); for (const entry of cache.values()) flush(entry, true); },
     collect,
     read(input) {
       if (!input || typeof input !== 'object' || Array.isArray(input)) throw invalid();

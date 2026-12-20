@@ -54,7 +54,7 @@ interface Subscriber {
   delivered: PerpetualScannerDataReport | null;
 }
 interface BatchItem { entry: Entry; progressAt: number; fingerprint: string }
-interface Batch { items: Map<string, BatchItem>; requirements: ScannerDataRequirements; nextReadAt: number }
+interface Batch { items: Map<string, BatchItem> }
 interface Demand { entry: Entry; requirements: ScannerDataRequirements }
 export interface ScannerDataFeedOptions {
   load: (request: ScannerDataRequest, signal: AbortSignal) => Promise<PerpetualScannerDataReport>;
@@ -68,11 +68,10 @@ export interface ScannerDataFeedOptions {
   /** Defaults cover a full 500-contract host rotation before yielding a stall. */
   noProgressMs?: number;
   inactiveLimit?: number;
+  /** At most 360 unsettled legs against the production collectors' 500-leg caches. */
+  maxPendingPairs?: number;
 }
 
-function intersect(left: ScannerDataRequirements, right: ScannerDataRequirements): ScannerDataRequirements {
-  return { metrics: left.metrics && right.metrics, historyHours: left.historyHours.filter(hours => right.historyHours.includes(hours)) };
-}
 function union(left: ScannerDataRequirements, right: ScannerDataRequirements): ScannerDataRequirements {
   return { metrics: left.metrics || right.metrics, historyHours: [...new Set([...left.historyHours, ...right.historyHours])].sort((a, b) => a - b) };
 }
@@ -109,16 +108,45 @@ function failedWindow(hours: FundingWindowHours, reason: string, previous?: Fund
   return { hours, asOf: null, longPercent: null, shortPercent: null, netPercent: null, longCount: 0, shortCount: 0, ...previous, status: 'error', reason };
 }
 
-/** One queue per browser cache. Keep unfinished registrations in the bounded
- * batch while completed positions immediately admit the next candidates. */
+/** Amounts belong to contracts. Cover every leg using real, eligible pairs,
+ * preferring two new legs per registration. Never use this for pair histories. */
+export function metricRegistrationPairs(pairs: ScannerDataPair[]): ScannerDataPair[] {
+  // A single new quote elsewhere must not change which pair supplies
+  // existing metrics simply because the relative ranking has moved.
+  const groups = new Map<string, ScannerDataPair[]>();
+  for (const pair of pairs) {
+    const group = groups.get(pair.base);
+    if (group) group.push(pair);
+    else groups.set(pair.base, [pair]);
+  }
+  const ordered = [...groups.values()].flatMap(group => group.sort((a, b) =>
+    a.longKey.localeCompare(b.longKey) || a.shortKey.localeCompare(b.shortKey)));
+  const covered = new Set<string>(), result: ScannerDataPair[] = [];
+  for (const both of [true, false]) for (const pair of ordered) {
+    const left = !covered.has(pair.longKey), right = !covered.has(pair.shortKey);
+    if (both ? left && right : left || right) {
+      result.push(pair);
+      covered.add(pair.longKey);
+      covered.add(pair.shortKey);
+    }
+  }
+  return result;
+}
+
+/** One in-flight read per browser cache, independent retry clocks per pair. */
 export class PerpetualScannerDataCache {
   private entries = new Map<string, Entry>();
   private listings = new Map<string, LegListing>();
   private subscribers = new Set<Subscriber>();
   private batch: Batch | null = null;
+  private waiting = new Map<string, BatchItem>();
+  private activeDemands?: Map<string, Demand>;
+  private allDemands?: Map<string, Demand>;
+  private changed = false;
+  private lastBuild = -Infinity;
   private request: { controller: AbortController; timeout: unknown } | null = null;
   private timer: unknown;
-  private environment: Pick<ScannerDataFeedOptions, 'now' | 'schedule' | 'cancel' | 'noProgressMs' | 'inactiveLimit'> | null = null;
+  private environment: Pick<ScannerDataFeedOptions, 'now' | 'schedule' | 'cancel' | 'noProgressMs' | 'inactiveLimit' | 'maxPendingPairs'> | null = null;
   private order = 0;
   private report: PerpetualScannerDataReport | null = null;
   private generatedAt = 0;
@@ -132,7 +160,12 @@ export class PerpetualScannerDataCache {
     if (this.environment?.cancel) this.environment.cancel(timer);
     else clearTimeout(timer as ReturnType<typeof setTimeout>);
   };
+  private invalidateDemands() {
+    this.activeDemands = this.allDemands = undefined;
+  }
   private demands(onlyActive: boolean): Map<string, Demand> {
+    const previous = onlyActive ? this.activeDemands : this.allDemands;
+    if (previous) return previous;
     const demands = new Map<string, Demand>();
     for (const subscriber of this.subscribers) {
       if (onlyActive && !subscriber.active) continue;
@@ -141,6 +174,8 @@ export class PerpetualScannerDataCache {
         if (entry) demands.set(key, { entry, requirements: union(demands.get(key)?.requirements ?? emptyRequirements(), subscriber.requirements) });
       }
     }
+    if (onlyActive) this.activeDemands = demands;
+    else this.allDemands = demands;
     return demands;
   }
   private prune() {
@@ -177,6 +212,7 @@ export class PerpetualScannerDataCache {
     if (listing.at === at) return;
     const relisted = listing.at != null;
     listing.at = at;
+    this.invalidateDemands();
     for (const key of listing.pairs) {
       const previous = this.entries.get(key)!;
       const field = previous.pair.longKey === leg ? 'longListedAt' : 'shortListedAt';
@@ -201,6 +237,8 @@ export class PerpetualScannerDataCache {
     return [...(requirements.metrics ? [entry.metrics] : []), ...requirements.historyHours.map(hours => entry.history.get(hours))];
   }
   private rebuild() {
+    this.changed = false;
+    this.lastBuild = this.now();
     const metrics: PerpetualScannerDataReport['metrics'] = Object.create(null), history: PerpetualScannerDataReport['history'] = Object.create(null), metricTimes = new Map<string, number>();
     const demands = this.demands(false), progress = { total: 0, completed: 0, pending: 0, deferred: 0 };
     for (const [key, { entry, requirements }] of demands) {
@@ -215,13 +253,14 @@ export class PerpetualScannerDataCache {
       const windows = Object.fromEntries([...entry.history].flatMap(([hours, slot]) => slot.value ? [[hours, slot.value]] : []));
       if (Object.keys(windows).length) history[key] = windows;
     }
+    if (progress.deferred) this.failure = '部分组合长时间未取得完整数据，已继续检查其余组合，缺失数据稍后重试。';
     this.report = { schemaVersion: 1, generatedAt: this.generatedAt, metrics, history, progress, ...(this.storageError ? { storageError: this.storageError } : {}) };
   }
   private publish() {
     for (const subscriber of this.subscribers) if (subscriber.active) {
       if (this.report && subscriber.delivered !== this.report) { subscriber.delivered = this.report; subscriber.options.onData(this.report); }
       subscriber.options.onError(this.failure);
-      subscriber.options.onLoading(Boolean(this.request || this.batch));
+      subscriber.options.onLoading(Boolean(this.request || this.waiting.size));
     }
   }
   private needs(entry: Entry, requirements: ScannerDataRequirements): ScannerDataRequirements {
@@ -236,48 +275,65 @@ export class PerpetualScannerDataCache {
   }
   private pauseIfUnused() {
     if ([...this.subscribers].some(subscriber => subscriber.active && subscriber.pairs.size && enabled(subscriber.requirements))) return false;
-    this.cancel(this.timer); this.timer = undefined; this.batch = null;
+    this.cancel(this.timer); this.timer = undefined; this.batch = null; this.waiting.clear();
     if (this.request) { const request = this.request; this.request = null; this.cancel(request.timeout); request.controller.abort(); }
     return true;
   }
   private pump = () => {
     this.cancel(this.timer); this.timer = undefined;
-    if (this.pauseIfUnused()) { this.publish(); return; }
+    if (this.pauseIfUnused()) { if (this.changed) this.rebuild(); this.publish(); return; }
     if (this.request) { this.publish(); return; }
     const wait = this.lastReadAt + backgroundReadDelay(0) - this.now();
-    if (wait > 0) { this.timer = this.schedule(this.pump, wait); this.publish(); return; }
+    if (wait > 0) { if (this.changed) this.rebuild(); this.timer = this.schedule(this.pump, wait); this.publish(); return; }
     const demands = this.demands(true), now = this.now();
-    if (this.batch) {
-      for (const [key, item] of this.batch.items) {
-        const demand = demands.get(key);
-        if (!demand || demand.entry !== item.entry || !enabled(intersect(demand.requirements, this.batch.requirements))) this.batch.items.delete(key);
-        else this.batch.requirements = union(this.batch.requirements, this.needs(demand.entry, demand.requirements));
+    // A full cold request may need many polls. Keep its own progress clocks,
+    // but let other requests use the idle time until those fields are due.
+    const items = new Map<string, BatchItem>();
+    let next = Infinity;
+    for (const [key, item] of this.waiting) {
+      const demand = demands.get(key);
+      if (!demand || demand.entry !== item.entry || this.slots(item.entry, demand.requirements).every(slot => slot?.terminal)) {
+        this.waiting.delete(key);
+        continue;
       }
-      if (!this.batch.items.size) this.batch = null;
+      const due = Math.min(...this.slots(item.entry, demand.requirements).map(slot => slot?.nextReadAt ?? 0));
+      next = Math.min(next, due);
+      if (due <= now && items.size < 30) items.set(key, item);
     }
-    if (!this.batch || this.batch.items.size < 30) {
-      const candidates = [...demands].filter(([key]) => !this.batch?.items.has(key))
-        .map(([key, demand]) => ({ key, ...demand, needed: this.needs(demand.entry, demand.requirements) })).filter(item => enabled(item.needed));
-      candidates.sort((a, b) => {
-        const slotsA = this.slots(a.entry, a.needed), slotsB = this.slots(b.entry, b.needed);
-        return Number(slotsB.some(slot => !slot)) - Number(slotsA.some(slot => !slot))
-          || Math.min(...slotsA.map(slot => slot?.nextReadAt ?? 0)) - Math.min(...slotsB.map(slot => slot?.nextReadAt ?? 0)) || a.entry.lastUsed - b.entry.lastUsed;
-      });
-      if (candidates.length) {
-        const batch = this.batch ?? { requirements: emptyRequirements(), nextReadAt: now, items: new Map<string, BatchItem>() };
-        for (const item of candidates.slice(0, 30 - batch.items.size)) {
-          batch.items.set(item.key, { entry: item.entry, progressAt: now, fingerprint: '' });
-          batch.requirements = union(batch.requirements, item.needed);
+    const limit = Math.min(180, Math.max(30, this.environment?.maxPendingPairs ?? 180));
+    const reserve = this.waiting.size <= 10 || limit === 30 ? this.waiting.size : items.size;
+    const capacity = Math.min(30 - reserve, limit - this.waiting.size);
+    if (capacity > 0) {
+      const first: [string, Entry][] = [], refresh: [string, Entry, number][] = [];
+      for (const [key, { entry, requirements }] of demands) {
+        if (this.waiting.has(key)) continue;
+        const slots = this.slots(entry, requirements);
+        if (slots.includes(undefined)) {
+          if (first.length < capacity) first.push([key, entry]);
+        } else {
+          const due = Math.min(...slots.map(slot => slot!.nextReadAt));
+          next = Math.min(next, due);
+          if (due <= now) refresh.push([key, entry, due]);
         }
-        batch.nextReadAt = now;
-        this.batch = batch;
-      } else if (!this.batch) {
-        const times = [...demands.values()].flatMap(({ entry, requirements }) => this.slots(entry, requirements).map(slot => slot?.nextReadAt ?? 0));
-        if (times.length) this.timer = this.schedule(this.pump, Math.max(1, times.reduce((earliest, time) => Math.min(earliest, time), Infinity) - now));
-        this.publish(); return;
+      }
+      // Reserve seats for overdue refreshes without starving unseen contracts.
+      refresh.sort((a, b) => a[2] - b[2]);
+      const take = Math.min(first.length, Math.max(capacity - refresh.length, Math.ceil(capacity / 2)));
+      for (const [key, entry] of [...first.slice(0, take), ...refresh.slice(0, capacity - take)]) {
+        items.set(key, { entry, progressAt: now, fingerprint: '' });
       }
     }
-    if (this.batch.nextReadAt > now) { this.timer = this.schedule(this.pump, this.batch.nextReadAt - now); this.publish(); return; }
+    if (!items.size) {
+      if (this.changed) this.rebuild();
+      if (Number.isFinite(next)) this.timer = this.schedule(this.pump, Math.max(1, next - now));
+      this.publish(); return;
+    }
+    // When space permits, renew all outstanding registrations together on
+    // small collectors. Never resend an entire blocked batch with every read.
+    if (this.waiting.size <= 10 || limit === 30) {
+      for (const [key, item] of this.waiting) if (items.size < 30) items.set(key, item);
+    }
+    this.batch = { items };
     void this.load(this.batch, demands);
   };
   private async load(batch: Batch, demands: Map<string, Demand>) {
@@ -289,7 +345,7 @@ export class PerpetualScannerDataCache {
     const pairs = [...batch.items.keys()].flatMap(key => {
       const demand = demands.get(key);
       if (!demand) return [];
-      const needed = this.needs(demand.entry, intersect(demand.requirements, batch.requirements));
+      const needed = this.needs(demand.entry, demand.requirements);
       if (enabled(needed)) requested.set(key, needed);
       requirements = union(requirements, needed);
       // Retain unfinished pairs in the registration batch even when another
@@ -320,6 +376,7 @@ export class PerpetualScannerDataCache {
         if (!entry || entry !== item.entry) { batch.items.delete(key); continue; }
         const needed = requested.get(key);
         if (!needed) continue;
+        this.waiting.delete(key);
         if (needed.metrics) {
           const legs = [entry.pair.longKey, entry.pair.shortKey].map(legKey => {
             if (report.metrics[legKey]) return report.metrics[legKey];
@@ -334,10 +391,10 @@ export class PerpetualScannerDataCache {
           const terminal = incoming.status !== 'pending';
           entry.history.set(hours, { value: rememberListings(mergeWindow(entry.history.get(hours)?.value, incoming), entry.pair), terminal, nextReadAt: now + (terminal ? HISTORY_REFRESH_MS : POLL_MS), receivedAt: now });
         }
-        const effective = intersect(batch.requirements, currentDemands.get(key)?.requirements ?? emptyRequirements());
+        const effective = currentDemands.get(key)?.requirements ?? emptyRequirements();
         if (this.slots(entry, effective).every(slot => slot?.terminal)) {
-          if (this.slots(entry, currentDemands.get(key)?.requirements ?? emptyRequirements()).every(slot => slot?.terminal)) entry.deferred = false;
-          batch.items.delete(key); continue;
+          entry.deferred = false;
+          continue;
         }
         // Refilling another position can reintroduce already completed metrics
         // or windows. Only this item's unfinished work measures its progress.
@@ -345,7 +402,8 @@ export class PerpetualScannerDataCache {
         if (effective.metrics && !entry.metrics?.terminal) fingerprint.push(['metrics',
           [entry.pair.longKey, entry.pair.shortKey].map(legKey => {
             const leg = entry.metrics?.value?.[legKey];
-            return leg ? [leg.status, leg.error, leg.volume24h.observedAt, leg.openInterest.observedAt] : null;
+            // A fresh timestamp on a ready peer cannot advance the stuck leg.
+            return leg ? [leg.status, leg.error] : null;
           })]);
         for (const hours of effective.historyHours) {
           const slot = entry.history.get(hours), value = slot?.value;
@@ -357,18 +415,14 @@ export class PerpetualScannerDataCache {
         else if (now - item.progressAt >= (this.environment?.noProgressMs ?? NO_PROGRESS_MS)) {
           const unfinished = { metrics: effective.metrics && !entry.metrics?.terminal,
             historyHours: effective.historyHours.filter(hours => !entry.history.get(hours)?.terminal) };
-          this.postpone(entry, unfinished, HISTORY_REFRESH_MS, false); entry.deferred = true; batch.items.delete(key);
+          this.postpone(entry, unfinished, HISTORY_REFRESH_MS, false); entry.deferred = true;
+        }
+        if (!entry.deferred || this.slots(entry, effective).some(slot => slot && !slot.terminal && slot.nextReadAt <= now + POLL_MS)) {
+          this.waiting.set(key, item);
         }
       }
-      if ([...this.demands(false).values()].some(({ entry }) => entry.deferred)) this.failure = '部分组合长时间未取得完整数据，已继续检查其余组合；缺失数据稍后重试。';
-      let remaining = emptyRequirements();
-      for (const key of batch.items.keys()) {
-        const entry = this.entries.get(key)!;
-        remaining = union(remaining, { metrics: batch.requirements.metrics && !entry.metrics?.terminal,
-          historyHours: batch.requirements.historyHours.filter(hours => !entry.history.get(hours)?.terminal) });
-      }
-      this.batch = batch.items.size ? { ...batch, requirements: remaining, nextReadAt: now + POLL_MS } : null;
-      this.rebuild();
+      this.changed = true;
+      if (now - this.lastBuild >= 200 || currentDemands.size <= 180 || !this.report?.generatedAt) this.rebuild();
     } catch {
       if (this.request !== request || (controller.signal.aborted && !timedOut)) return;
       for (const [key, item] of batch.items) {
@@ -381,31 +435,34 @@ export class PerpetualScannerDataCache {
           value: Object.fromEntries([entry.pair.longKey, entry.pair.shortKey].map(legKey => [legKey, failedLeg(legKey, reason, entry.metrics?.value?.[legKey])])) };
         for (const hours of needed.historyHours) entry.history.set(hours, { ...entry.history.get(hours), nextReadAt: 0, terminal: true, receivedAt: this.now(),
           value: failedWindow(hours, reason, entry.history.get(hours)?.value) });
+        this.waiting.delete(key);
         this.postpone(entry, needed, FAILURE_MS, true);
       }
       this.failure = '筛选数据暂时无法更新，已继续检查其余组合，稍后重试。'; this.batch = null; this.rebuild();
     } finally {
       this.cancel(request.timeout);
-      if (this.request === request) { this.request = null; this.publish(); queueMicrotask(this.pump); }
+      if (this.request === request) { this.request = null; this.batch = null; this.publish(); queueMicrotask(this.pump); }
     }
   }
   subscribe(options: ScannerDataFeedOptions) {
     if (!this.environment) {
-      const { now, schedule, cancel, noProgressMs, inactiveLimit } = options;
-      this.environment = { now, schedule, cancel, noProgressMs, inactiveLimit };
+      const { now, schedule, cancel, noProgressMs, inactiveLimit, maxPendingPairs } = options;
+      this.environment = { now, schedule, cancel, noProgressMs, inactiveLimit, maxPendingPairs };
     }
     const subscriber: Subscriber = { options, pairs: new Map(), requirements: emptyRequirements(), active: false, delivered: null };
     this.subscribers.add(subscriber);
     let stopped = false, selectionKey = '[]', requirementsKey = scannerDataRequirementsKey(subscriber.requirements);
     return {
       refresh: () => { if (!stopped) this.pump(); },
-      setSelection: (pairs: ScannerDataPair[], requirements: ScannerDataRequirements) => {
+      setSelection: (pairs: ScannerDataPair[], requirements: ScannerDataRequirements, ranked = false) => {
         if (stopped) return;
-        const nextSelection = scannerDataSelectionKey(pairs), nextRequirements = scannerDataRequirementsKey(requirements);
-        if (nextSelection === selectionKey && nextRequirements === requirementsKey) return;
+        // The panel's selector already supplies unique canonical pairs with
+        // stable references. Other subscribers may supply reversed duplicates.
+        const nextSelection = ranked ? '' : scannerDataSelectionKey(pairs), nextRequirements = scannerDataRequirementsKey(requirements);
+        if (!ranked && nextSelection === selectionKey && nextRequirements === requirementsKey) return;
         selectionKey = nextSelection; requirementsKey = nextRequirements;
         subscriber.requirements = JSON.parse(nextRequirements) as ScannerDataRequirements;
-        subscriber.pairs = new Map((JSON.parse(nextSelection) as ScannerDataPair[]).map(pair => [scannerDataPairKey(pair), pair]));
+        subscriber.pairs = new Map((ranked ? pairs : JSON.parse(nextSelection) as ScannerDataPair[]).map(pair => [scannerDataPairKey(pair), pair]));
         for (const [key, pair] of subscriber.pairs) {
           const entry = this.entries.get(key), identity = pair.identity ?? '';
           if (!entry || entry.identity !== identity) {
@@ -415,17 +472,17 @@ export class PerpetualScannerDataCache {
           this.observeListing(pair.longKey, pair.longListedAt);
           this.observeListing(pair.shortKey, pair.shortListedAt);
         }
-        this.prune(); this.rebuild(); this.pump();
+        this.invalidateDemands(); this.prune(); this.rebuild(); this.pump();
       },
       setActive: (active: boolean) => {
         if (stopped || subscriber.active === active) return;
-        subscriber.active = active;
+        subscriber.active = active; this.invalidateDemands();
         if (!active) options.onLoading(false);
         this.pump();
       },
       stop: () => {
         if (stopped) return;
-        stopped = true; this.subscribers.delete(subscriber); this.prune(); this.rebuild(); this.pump();
+        stopped = true; this.subscribers.delete(subscriber); this.invalidateDemands(); this.prune(); this.rebuild(); this.pump();
       },
     };
   }

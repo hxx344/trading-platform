@@ -152,7 +152,8 @@ export function fundingTotalIsFresh(total: Pick<FundingWindowTotal, 'asOf' | 'fr
  * The denominator is one leg's equal notional, consistent with the holding estimate.
  * Query coverage plus a preceding real settlement avoids presenting a new listing as a full window.
  */
-export function fundingWindowTotal(long: PerpetualFundingLeg | undefined, short: PerpetualFundingLeg | undefined, hours: FundingWindowHours, now: number): FundingWindowTotal {
+export function fundingWindowTotal(long: PerpetualFundingLeg | undefined, short: PerpetualFundingLeg | undefined, hours: FundingWindowHours, now: number,
+  gapCache?: Map<PerpetualFundingLeg, SettlementGap[]>): FundingWindowTotal {
   const result: FundingWindowTotal = { hours, asOf: null, longPercent: null, shortPercent: null, netPercent: null, longCount: 0, shortCount: 0, status: 'pending', reason: '历史结算采集中' };
   if (!long || !short) return result;
   if (long.listedAt != null) result.longListedAt = long.listedAt;
@@ -168,7 +169,12 @@ export function fundingWindowTotal(long: PerpetualFundingLeg | undefined, short:
   const totals = [long, short].map(leg => {
     const rows = leg.records.filter(row => row.time > from && row.time <= asOf);
     const covered = leg.coverage!.from <= from && leg.coverage!.to >= asOf && leg.records.some(row => row.time <= from) && rows.length > 0;
-    const gap = hasSettlementGap(settlementGaps(leg.records, leg.schedule, leg.exchange), from, asOf);
+    let gaps = gapCache?.get(leg);
+    if (!gaps) {
+      gaps = settlementGaps(leg.records, leg.schedule, leg.exchange);
+      gapCache?.set(leg, gaps);
+    }
+    const gap = hasSettlementGap(gaps, from, asOf);
     const late = missingKrakenTail(leg, asOf);
     return { gap, late, count: rows.length, percent: covered && !gap && !late ? rows.reduce((sum, row) => sum + row.rate, 0) * 100 : null };
   });

@@ -26,7 +26,6 @@ interface ScannerDataSelectionEntry {
   pair: ScannerDataPair;
   first: ScannerDataLegIdentity;
   second: ScannerDataLegIdentity;
-  sortKey: string;
   seen: number;
 }
 
@@ -72,7 +71,7 @@ export function createScannerDataPairSelector() {
       let entry = pairs.get(second.key);
       if (!entry) {
         entry = { pair: { base: row.base, longKey: first.key, shortKey: second.key }, first, second,
-          sortKey: JSON.stringify([row.base, first.key, second.key]), seen: 0 };
+          seen: 0 };
         pairs.set(second.key, entry);
       }
       if (entry.pair.identity === undefined || entry.first !== first || entry.second !== second) {
@@ -92,7 +91,8 @@ export function createScannerDataPairSelector() {
     }
     for (const [key, leg] of legs) if (leg.seen !== revision) legs.delete(key);
     if (changed || selected.length !== entries.length) {
-      selected.sort((a, b) => a.sortKey.localeCompare(b.sortKey));
+      // Prioritize the current ranking when membership changes. Reordering alone
+      // must not rebuild subscriptions or reset a slow contract's progress.
       entries = selected;
       result = entries.map(entry => entry.pair);
     }

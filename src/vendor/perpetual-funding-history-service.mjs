@@ -143,8 +143,14 @@ export function createPerpetualFundingHistoryService({ getSnapshot, getMarket = 
   } catch { storageError = '历史缓存读取失败，重新采集后自动保存。'; }
   function prune(protectedKeys) {
     if (cache.size < cacheLimit) return;
-    const removable = [...cache.values()].filter(entry => !entry.controller && !entry.dirty && !protectedKeys.has(entry.key)).sort((a, b) => a.lastAccessAt - b.lastAccessAt);
-    while (cache.size >= cacheLimit && removable.length) cache.delete(removable.shift().key);
+    let oldest, earliest = Infinity;
+    for (const entry of cache.values()) {
+      if (entry.controller || entry.dirty || protectedKeys.has(entry.key)) continue;
+      const pending = entry.value.status === 'pending' || entry.value.backfillComplete === false;
+      const retainUntil = entry.lastAccessAt + (pending ? 30_000 : 0);
+      if (retainUntil < earliest) { oldest = entry.key; earliest = retainUntil; }
+    }
+    if (oldest) cache.delete(oldest);
   }
   function reset(entry, market) {
     entry.controller?.abort();

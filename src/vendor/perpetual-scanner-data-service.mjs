@@ -34,11 +34,13 @@ export function createPerpetualScannerDataService({ getSnapshot, getMarket, mark
       const pairs = [...requested.values()], historyHours = [...new Set(input.historyHours)];
       const metrics = input.metrics && pairs.length ? marketMetrics.read({ pairs }) : null;
       const funding = historyHours.length && pairs.length ? fundingHistory.read({ pairs }) : null;
-      const history = Object.create(null);
+      // Only reuse gaps within this response. Every pair still gets its own
+      // common cutoff, listing checks and directed totals.
+      const history = Object.create(null), gapCache = new Map();
       if (funding) for (const [key, pair] of requested) {
         const long = funding.legs[pair.longKey], short = funding.legs[pair.shortKey];
         history[key] = Object.fromEntries(historyHours.map(hours => {
-          const total = fundingWindowTotal(long, short, hours, now);
+          const total = fundingWindowTotal(long, short, hours, now, gapCache);
           // A failed or full collector queue must not hold the browser batch
           // forever just because this window has not acquired coverage yet.
           const problem = [long, short].find(leg => leg?.error || leg?.status === 'error');

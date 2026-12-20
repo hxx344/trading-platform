@@ -6,7 +6,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { api, ApiError } from '../api.ts';
 import { createPerpetualClock, parsePerpetualSnapshot, PerpetualRequestError, startPerpetualFeed, type PerpetualConnection } from './perpetual-feed.ts';
-import { createPerpetualDisplay, PERPETUAL_DISPLAY_INTERVAL_MS } from './perpetual-display.ts';
+import { createPerpetualDisplay, PERPETUAL_DISPLAY_INTERVAL_MS, PERPETUAL_SNAPSHOT_POLL_MS } from './perpetual-display.ts';
 import type { PerpetualSnapshot } from '../../../src/vendor/perpetual-types.ts';
 
 export const PERPETUAL_STREAM_PATH = '/api/monitor/perpetual/stream';
@@ -38,7 +38,7 @@ export function usePerpetualFeed(onExpired: () => void, paused = false) {
   expired.current = onExpired;
 
   useEffect(() => {
-    const publisher = createPerpetualDisplay({ onData: snapshot => { setData(snapshot); setNow(sourceClock.read()); } });
+    const publisher = createPerpetualDisplay({ interval: () => backgroundDelay(PERPETUAL_DISPLAY_INTERVAL_MS), onData: snapshot => { setData(snapshot); setNow(sourceClock.read()); } });
     display.current = publisher;
     let clock: ReturnType<typeof setInterval> | undefined;
     let background = document.hidden;
@@ -66,7 +66,7 @@ export function usePerpetualFeed(onExpired: () => void, paused = false) {
       }
       controls.current = startPerpetualFeed({
         fetchSnapshot: signal => readServiceSnapshot(signal, () => expired.current()),
-        pollIntervalMs: () => backgroundDelay(PERPETUAL_DISPLAY_INTERVAL_MS),
+        pollIntervalMs: () => backgroundDelay(PERPETUAL_SNAPSHOT_POLL_MS),
         createStream: () => {
           const source = new EventSource(PERPETUAL_STREAM_PATH);
           const adapter: { onmessage: ((event: { data: string }) => void) | null; onerror: (() => void) | null; close: () => void } = { onmessage: null, onerror: null, close: () => source.close() };
@@ -100,7 +100,7 @@ export function usePerpetualFeed(onExpired: () => void, paused = false) {
 
   // The collector starts within a second of the switch being turned on, but a panel mounted in that second finds it stopped:
   // the service closes the stream at once and the feed would retry only after 20 s (snapshot) and 30 s (stream). While the
-  // service says the collector is not running, reconnect every 3 s and show what arrived since without the 20 s display
+  // service says the collector is not running, reconnect every 3 s and show what arrived since without the display
   // pacing; `resume` leaves a stream with recent frames alone. After a minute (a collector that does not come back) the
   // feed's own 20 s / 30 s retries take over again.
   const unavailable = data?.status === 'unavailable';

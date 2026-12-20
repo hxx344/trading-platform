@@ -53,9 +53,9 @@ export function Quotes({ market, pricing, now, short, feeBps, retired, preview, 
       || Boolean(market.gate.symbol && market.gate.symbol !== legacyKoruSymbol('GATE'))
       || Boolean(market.short.symbol && market.short.symbol !== legacyKoruSymbol(short))
     : Boolean(pair && (market.gate.symbol !== pair.legA.symbol || market.short.symbol !== pair.legB.symbol));
-  const { frame, time, status, specs, withdrawn } = useCrossExBooks(short, now, !retired, mismatched ? null : market, bookPair);
-  const gate = displayBook(frame?.gate ?? null, mismatched ? null : market.gate, time, withdrawn.gate, specs[market.gate.symbol ?? '']);
-  const hedge = displayBook(frame?.hedge ?? null, mismatched ? null : market.short, time, withdrawn.hedge, specs[market.short.symbol ?? '']);
+  const { frame, time, status, specs, restSpecs, withdrawn } = useCrossExBooks(short, now, !retired, mismatched ? null : market, bookPair);
+  const gate = displayBook(frame?.gate ?? null, mismatched ? null : market.gate, time, withdrawn.gate, specs[market.gate.symbol ?? ''], restSpecs[market.gate.symbol ?? '']);
+  const hedge = displayBook(frame?.hedge ?? null, mismatched ? null : market.short, time, withdrawn.hedge, specs[market.short.symbol ?? ''], restSpecs[market.short.symbol ?? '']);
   const switching = mismatched || gate.source === '规格待确认' || hedge.source === '规格待确认';
   const gateSide = legAVenue === 'GATE' ? gate : hedge;
   const rpi = gateSide.source === '规格待确认' ? gateSide : displayBook(frame?.rpi ?? null, null, time, withdrawn.rpi);

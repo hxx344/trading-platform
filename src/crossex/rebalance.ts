@@ -848,6 +848,13 @@ export async function executeRebalance(
     const [freshMarket, account] = await Promise.all([readPairMarket(), api.account()]);
     requireCurrent(account, now());
     requireOwned(book.state, account, now());
+    // 配比依赖两腿标记价，非下单腿可以没有深度，但不能借用已切换的原生合约。
+    const requireCurrentMarks = () => {
+      if (market.isMarkCurrent?.(freshMarket.gate) === false || market.isMarkCurrent?.(freshMarket.short) === false) {
+        throw conflict('调仓预览已失效，请重新预览');
+      }
+    };
+    requireCurrentMarks();
     const metrics = computeRebalanceMetrics({
       pair,
       owned: book.state.owned,
@@ -968,6 +975,7 @@ export async function executeRebalance(
       // P0-7 / P2-28: 先校验连接与构造客户端再落盘 rebalance.pending，防凭据/锁失效误留未发单
       const placeApi = client(() => {
         opts.assertCanSend?.();
+        requireCurrentMarks();
         if (market.isBookCurrent?.(metrics.targetLeg === 'legA' ? freshMarket.gate : freshMarket.short) === false) {
           throw conflict('最新盘口已超出调仓预览保护价，请重新预览');
         }

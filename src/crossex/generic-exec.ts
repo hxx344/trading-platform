@@ -776,7 +776,10 @@ export async function executePairBatch(runtime: Runtime): Promise<{ retryAfterMs
     );
     const orderSecond = await submitAndWait(runtime, intentSecond, () => {
       if (book.state.job?.id !== jobId) throw conflict('任务已变化，拒绝发对冲单');
-      if (now() >= hedgeExpiresAt || market.isBookCurrent?.(qSecondAfter) === false) throw conflict(`对冲前行情或账户已过期，${recoveryHint}`);
+      if (now() >= hedgeExpiresAt || market.isBookCurrent?.(qSecondAfter) === false
+        || (orderFirst.average == null && pair.ratioMode === 'notional' && market.isMarkCurrent?.(qFirstAfter) === false)) {
+        throw conflict(`对冲前行情或账户已过期，${recoveryHint}`);
+      }
     });
     const settledSecond: SettledOrder = { order: orderSecond, settledAt: now() };
     const afterAcc = await readAccountAfterGenericSettled(runtime, api, [settledFirst, settledSecond], beforeSecondOwned);

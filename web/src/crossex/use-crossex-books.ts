@@ -12,9 +12,11 @@ function validBook(book: Book | null) {
     && !!book.bids.length === !!book.asks.length);
 }
 
-export function displayBook(ws: Book | null, rest: Quote | null, now: number, withdrawn = 0, spec?: BookSpec) {
-  if ((ws?.native && rest?.bookSpec?.native && ws.native !== rest.bookSpec.native)
-    || (spec && rest?.bookSpec && !sameSpec(spec, rest.bookSpec) && now - spec.at < 30_000)) {
+export function displayBook(ws: Book | null, rest: Quote | null, now: number, withdrawn = 0, spec?: BookSpec, previousRest?: BookSpec) {
+  const recent = previousRest && now - previousRest.at < 30_000 ? previousRest : undefined;
+  const expected = rest?.bookSpec ?? recent;
+  if ((ws?.native && expected?.native && ws.native !== expected.native)
+    || (spec && expected && !sameSpec(spec, expected) && now - spec.at < 30_000)) {
     return { book: null, source: '规格待确认', at: undefined };
   }
   const invalidAt = Math.max(withdrawn, rest?.withdrawnAt ?? 0, rest?.bookSpec?.validAfter ?? 0, ws && !ws.bids.length ? ws.at : 0);
@@ -31,6 +33,18 @@ export function displayBook(ws: Book | null, rest: Quote | null, now: number, wi
   return { book: null, source: at ? '已过期' : '无数据', at };
 }
 
+// 普通盘空侧只撤普通盘。面值与小数张规格属于合约，变化时也要撤销含 RPI 盘。
+export function rememberWithdrawals(memory: Record<string, number>, quote: Quote, now: number) {
+  const symbol = quote.symbol;
+  if (!symbol) return;
+  const remember = (key: string, at = 0) => {
+    if (Number.isSafeInteger(at) && at > (memory[key] ?? 0) && at <= now + 1000) memory[key] = at;
+  };
+  remember(symbol, quote.withdrawnAt);
+  remember(symbol, quote.bookSpec?.validAfter);
+  if (quote.venue === 'GATE') remember('RPI:' + symbol, quote.bookSpec?.validAfter);
+}
+
 // 独立于状态与预览。SSE 每帧都是完整视图，重连和切腿都从空值开始。
 export function useCrossExBooks(
   short: ShortVenue,
@@ -45,6 +59,7 @@ export function useCrossExBooks(
   const clockOffset = useRef(-Infinity);
   const withdrawn = useRef<Record<string, number>>({});
   const knownSpecs = useRef<Record<string, BookSpec>>({});
+  const restSpecs = useRef<Record<string, BookSpec>>({});
   const legA = pair?.legASymbol ?? legacyKoruSymbol('GATE');
   const legB = pair?.legBSymbol ?? legacyKoruSymbol(short);
   const buckets = { gate: legA, hedge: legB, rpi: 'RPI:' + (legA.startsWith('GATE_') ? legA : legB) };
@@ -141,12 +156,12 @@ export function useCrossExBooks(
   for (const key of ['gate', 'short'] as const) {
     const quote = market?.[key];
     if (!quote?.symbol || quote.symbol !== (key === 'gate' ? legA : legB)) continue;
-    const at = Math.max(quote.withdrawnAt ?? 0, quote.bookSpec?.validAfter ?? 0);
-    if (Number.isSafeInteger(at) && at <= local + clockOffset.current + 1000) {
-      withdrawn.current[quote.symbol] = Math.max(withdrawn.current[quote.symbol] ?? 0, at);
+    if (quote.bookSpec && quote.bookSpec.at >= (restSpecs.current[quote.symbol]?.at ?? 0)) {
+      restSpecs.current[quote.symbol] = quote.bookSpec;
     }
+    rememberWithdrawals(withdrawn.current, quote, local + clockOffset.current);
   }
-  return { frame, time: local + clockOffset.current, status, specs: knownSpecs.current, withdrawn: {
+  return { frame, time: local + clockOffset.current, status, specs: knownSpecs.current, restSpecs: restSpecs.current, withdrawn: {
     gate: withdrawn.current[buckets.gate] ?? 0,
     hedge: withdrawn.current[buckets.hedge] ?? 0,
     rpi: withdrawn.current[buckets.rpi] ?? 0,

@@ -752,6 +752,13 @@ test('P0-7: rebalance client() 失败不留 pending、冲突拦截、120s 查无
   assert.equal(book1.state.rebalance?.pending ?? null, null);
   assert.equal(book1.state.inBatch, false);
   assert.ok(clientCalls >= 2);
+  // 目标为 B，名义配比仍依赖 A。账户读取期间 A 换了合约，不能按旧标记价调仓。
+  const priorCalls = clientCalls;
+  await assert.rejects(() => executeRebalance({
+    ...rt1, market: { ...rt1.market, isMarkCurrent: q => q !== mkt1.gate },
+  }, EWY_PAIR, { auto: false }), /调仓预览已失效/);
+  assert.equal(clientCalls, priorCalls + 1);
+  assert.equal(book1.state.rebalance?.pending ?? null, null);
 
   // 2. markRestart 在 job===null 或 job.status==='completed' 且仅 rebalance.pending 在途时：不崩溃且不篡改历史 job
   const dir2 = mkdtempSync(join(tmpdir(), 'cx-p07-restart-'));

@@ -3686,6 +3686,9 @@ test('CrossEx 执行行情按所拆频道，Gate 与 OKX 张数各自转股，�
   assert.equal(first.short.bids[0][1], '0.123');
   assert.equal(prices.latest(first, p).gate.asks[0][1], '7.555');
   prices.guard(first.gate, first.short);
+  // 换规前收到、尚未取用、源时刻略领先的旧张数。后续只有新标记价，不能借它恢复深度。
+  ws.push({ event: 'update', channel: 'order_book_20',
+    result: { s: watch[0], ts: Date.now() + 200, b: [['10', '2']], a: [['11', '3']] } });
   multiplier = '100';
   t.mock.timers.tick(10);
   // REST 返回有效但早于换规的深度，不能把原始张数用新面值重算。
@@ -3693,7 +3696,13 @@ test('CrossEx 执行行情按所拆频道，Gate 与 OKX 张数各自转股，�
   assert.equal(fallback.gate.bid, null);
   assert.equal(prices.snapshot(p), undefined);
   assert.throws(() => prices.guard(first.gate), /已变化/);
-  t.mock.timers.tick(10);
+  t.mock.timers.tick(250);
+  ws.push({ event: 'update', channel: 'mark_price', result: { s: watch[0], mp: '10.6' } });
+  const buffered = await prices.read(feed, p, false, true);
+  assert.equal(buffered.gate.bid, null);
+  assert.equal(prices.snapshot(p), undefined);
+  assert.throws(() => prices.guard(buffered.gate), /已变化/);
+  t.mock.timers.tick(751);
   push();
   const next = await prices.read(feed, p, false, true);
   assert.equal(next.gate.asks[0][1], '7555');
@@ -3705,6 +3714,7 @@ test('CrossEx 执行行情按所拆频道，Gate 与 OKX 张数各自转股，�
   const rest = await feed.read('OKX', true);
   assert.equal(rest.short.bids[0][1], '0.02');
   prices.guard(rest.short);
+  assert.equal(feed.isMarkCurrent!({ ...rest.short, bids: [], asks: [], at: 0 }), true);
   const independent = () => feed.readQuote!('OKX', { fresh: true, capacity: false, funding: false });
   t.mock.timers.tick(10);
   let release!: () => void;
@@ -3717,13 +3727,14 @@ test('CrossEx 执行行情按所拆频道，Gate 与 OKX 张数各自转股，�
   assert.equal((await independent()).bid, null);
   assert.throws(() => prices.latest(rest, p), /已失效/);
   assert.throws(() => prices.guard(rest.short), /已变化/);
+  assert.equal(feed.isMarkCurrent!(rest.short), false);
   t.mock.timers.tick(10);
   stamp = Date.now();
   release();
   assert.equal((await late).bid, null);
   // 同毫秒两种面值无法判先后，重新确认规格后也要等更新的源时刻。
   assert.equal((await independent()).bid, null);
-  t.mock.timers.tick(10);
+  t.mock.timers.tick(1001);
   stamp = Date.now();
   assert.equal((await independent()).bids[0][1], '2');
   push();
@@ -3738,6 +3749,8 @@ test('CrossEx 执行行情按所拆频道，Gate 与 OKX 张数各自转股，�
   push();
   assert.equal(prices.snapshot(p), undefined);
   failCapacity = false;
+  t.mock.timers.tick(1001);
+  push();
   stamp = Date.now();
   assert.equal((await prices.read(feed, p, false, true)).short.bids[0][1], '0.123');
   // 请求较晚但源规格更早，不能覆盖已接受的新面值。
@@ -3751,7 +3764,7 @@ test('CrossEx 执行行情按所拆频道，Gate 与 OKX 张数各自转股，�
   age = '0';
   okxValue = '0.01';
   assert.equal((await independent()).bid, null);
-  t.mock.timers.tick(10);
+  t.mock.timers.tick(1001);
   stamp = Date.now();
   assert.equal((await independent()).bids[0][1], '0.02');
   multiplier = '0';

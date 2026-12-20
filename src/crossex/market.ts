@@ -51,6 +51,7 @@ export interface Market { gate: Quote; short: Quote }
 export interface QuoteReadOptions { fresh?: boolean; capacity?: boolean; funding?: boolean }
 export interface MarketFeed {
   isBookCurrent?(quote: Quote): boolean;
+  isMarkCurrent?(quote: Quote): boolean;
   read(short: ShortVenue, fresh: boolean): Promise<Market>;
   readPair?(pair: PairConfig, fresh: boolean): Promise<Market>;
   protection?(short: ShortVenue, opening: boolean): Promise<Market>;
@@ -573,7 +574,8 @@ export function createMarket(fetchImpl: typeof fetch = fetch): MarketFeed {
   }
 
   return {
-    isBookCurrent: specs.current,
+    isBookCurrent: q => specs.current(q),
+    isMarkCurrent: q => specs.current(q, true),
     protection: (short, opening) => protection(legacyKoruPair(short), opening, symbols),
     protectionPair: protection,
     async read(short, fresh) {

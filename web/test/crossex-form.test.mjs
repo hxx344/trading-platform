@@ -2,7 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { DEFAULT_REBALANCE_CONFIG, PAIR_PRESETS } from '../../src/crossex/pair.ts';
 import { compareDepth, evaluatePricing } from '../../src/crossex/pricing.ts';
-import { displayBook } from '../src/crossex/use-crossex-books.ts';
+import { displayBook, rememberWithdrawals } from '../src/crossex/use-crossex-books.ts';
 import {
   activePairOfDraft, koruQuote, allUnsettledConflicted, availableToClose, balanceBarrier, canArchiveMissing, canHandoffConflict, canSettleLeverage,
   checkRebalanceConfirmDrift, checkRemainingMargin, classifyRiskLevel, closeSwitchPatch, computeRemainingMargin, conflictResolveBarrier, confirmedRefusal, confirmMode, costTone,
@@ -1527,4 +1527,23 @@ test('KORU 标记价和资金费按完整代码查两腿，切到异标的不借
   const exact = { venue: 'GATE', symbol: 'GATE_FUTURE_KORU_USDT', mark: '10' };
   assert.equal(koruQuote({ ...other, short: exact }, 'GATE'), exact);
   assert.equal(koruQuote(market, 'GATE'), market.gate);
+});
+
+test('Gate 规格撤销界限同时约束 RPI，普通盘空侧不撤销独立的 RPI 盘', () => {
+  const memory = {}, symbol = 'GATE_FUTURE_BTW_USDT';
+  const quote = { symbol, venue: 'GATE', bookSpec: { value: '100', validAfter: 11000 }, withdrawnAt: 11300 };
+  rememberWithdrawals(memory, quote, 11500);
+  rememberWithdrawals(memory, { ...quote, bookSpec: { value: '100', validAfter: 10000 } }, 11600);
+  assert.equal(memory[symbol], 11300);
+  const rpiAt = memory['RPI:' + symbol];
+  assert.equal(rpiAt, 11000);
+  const rpi = at => displayBook({ at, bids: [['10', '1']], asks: [['11', '1']] }, null, 11600, rpiAt);
+  assert.equal(rpi(10000).book, null);
+  assert.equal(rpi(11000).book, null);
+  assert.equal(rpi(11001).source, 'WS');
+  const old = { at: 15000, bids: [['10', '1']], asks: [['11', '1']] };
+  const wsSpec = { at: 10000, value: '1' }, restSpec = { at: 14000, value: '0.1' };
+  assert.equal(displayBook(old, { ...quote, bookSpec: restSpec }, 15500, 14000, wsSpec).book, null);
+  assert.equal(displayBook(old, null, 17500, 14000, wsSpec, restSpec).book, null);
+  assert.equal(displayBook(old, null, 17500, 14000, restSpec, restSpec).source, 'WS');
 });

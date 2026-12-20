@@ -6,6 +6,7 @@ import type { OpportunityQuality, PairQualityHistory } from '../../../src/vendor
 import { scannerDataHistoryForPair, type PerpetualScannerDataReport } from '../../../src/vendor/perpetual-scanner-data.ts';
 import type { PerpetualFilters, PerpetualSpread } from '../../../src/vendor/perpetual-spreads.ts';
 import type { PerpetualExchange } from '../../../src/vendor/perpetual-types.ts';
+import { CrossExImportButton } from './CrossExImportButton.tsx';
 import { NativeSpreadImportButton, type NativeSpreadImportOptions } from '../native-spread/NativeSpreadImportButton.tsx';
 import { ScannerFundingRate, ScannerHistory, ScannerLeg, ScannerMarketMetric, scannerPercent, scannerPolarity } from './perpetual-scanner-parts.tsx';
 import { formatBreakEvenHours, formatRunDuration, fundingStabilityView, SCANNER_CATEGORIES, scannerPairCategory, type ScannerColumnId } from './perpetual-scanner.ts';
@@ -29,6 +30,7 @@ export interface BuildScannerCellsArgs {
     restStaleAfterMs: number;
   } | undefined;
   nativeImportOptions: NativeSpreadImportOptions;
+  crossExAvailable: boolean;
   readNow: () => number;
   now: number;
   paused: boolean;
@@ -57,7 +59,7 @@ export interface BuildScannerCellsArgs {
 
 export function buildScannerRowCells(args: BuildScannerCellsArgs): Record<ScannerColumnId | 'tradeEntry', ReactNode> {
   const {
-    row, pairLabel, isVar, varMeta, varNativeMeta, nativeImportOptions, readNow, now, paused,
+    row, pairLabel, isVar, varMeta, varNativeMeta, nativeImportOptions, crossExAvailable, readNow, now, paused,
     staleAfterMs, allVenues, filters, netSort, quality, history, fundingSpread, annualized,
     rowCapital, rowRoc, breakEven, capitalAssumptions, principal, varPrefs, varStatsUnsupported,
     effectivePageMetrics, fundingHistoryReport, scannerHistoryHours, scannerData,
@@ -76,7 +78,10 @@ export function buildScannerRowCells(args: BuildScannerCellsArgs): Record<Scanne
   const varStab = varMeta?.stability ?? null;
 
   return {
-    tradeEntry: <div className="scanner-trade-entries"><NativeSpreadImportButton row={row} pairLabel={pairLabel} options={nativeImportOptions} readNow={readNow} varMeta={varNativeMeta}/></div>,
+    tradeEntry: <div className="scanner-trade-entries">
+      <NativeSpreadImportButton row={row} pairLabel={pairLabel} options={nativeImportOptions} readNow={readNow} varMeta={varNativeMeta}/>
+      {crossExAvailable && !isVar && <CrossExImportButton row={row} pairLabel={pairLabel} options={nativeImportOptions} readNow={readNow} />}
+    </div>,
     type: <span className="scanner-type-tag" title={categoryLabel} aria-label={categoryLabel}>{category === 'crypto' ? 'C' : category === 'unknown' ? '?' : 'R'}</span>,
     pair: <button type="button" className="scanner-pair scanner-chart-link" aria-label={isVar ? `展开 Variational 资金费历史与稳定度：${pairLabel}` : `创建价差图表：${pairLabel}`} onClick={() => isVar ? onInspect(row, true, 'execution') : onOpenChart(row)}><ScannerLeg quote={row.long} name={allVenues.get(row.long.exchange)?.name ?? row.long.exchange} side="long" now={now}/><ScannerLeg quote={row.short} name={allVenues.get(row.short.exchange)?.name ?? row.short.exchange} side="short" now={now}/></button>,
     funding: <><ScannerFundingRate quote={row.long} now={now} inferredInterval={Boolean(varMeta && varMeta.varSide === 'long' && varMeta.fundingIntervalInferred)}/><ScannerFundingRate quote={row.short} now={now} inferredInterval={Boolean(varMeta && varMeta.varSide === 'short' && varMeta.fundingIntervalInferred)}/></>,

@@ -18,7 +18,7 @@ import { readAccessDenied } from '../live-resource.ts';
 import { useCoarseNow, useLiveResource } from '../use-live-resource.ts';
 import {
   activePairOfDraft, availableToCloseForPair, balanceBarrier, canArchiveMissing, canHandoffConflict, canSettleLeverage,
-  confirmedRefusal, confirmMode, conflictResolveBarrier, DEFAULT_DRAFT, type ConflictSlot, type Draft,
+  confirmedRefusal, confirmMode, conflictResolveBarrier, entryDraft, type ConflictSlot, type Draft,
   leverageDraft, matchedBase, num, ownershipError, previewLimits, refusalHint, resolveConflictTarget,
   resumeHedgeScope, resumeScope, STATE_PATH, summary, toPlan, VENUE,
 } from './crossex-form.ts';
@@ -33,8 +33,8 @@ type Banner = { tone: CalloutTone; text: string; untilRevisionChanges?: number }
 const errorText = (e: unknown) => e instanceof Error ? e.message : '请求失败，请核对服务状态';
 const active = (job: Job | null | undefined) => !!job && (['running', 'paused', 'review'].includes(job.status) || !!job.pending || !!job.ioc);
 
-export function useCrossEx(onExpired: () => void, retired: boolean, showHistory = false) {
-  const [draft, updateDraft] = useState(DEFAULT_DRAFT);
+export function useCrossEx(onExpired: () => void, retired: boolean, showHistory = false, initialPair?: PairConfig) {
+  const [draft, updateDraft] = useState(() => entryDraft(initialPair));
   const [banner, setBanner] = useState<Banner | null>(null);
   const [writing, setWriting] = useState(false);
   const [halting, setHalting] = useState(false);

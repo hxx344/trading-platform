@@ -49,6 +49,7 @@ export interface PerpetualScannerTableProps {
   activeVarRestAt: number | null;
   activeVarStaleAfterMs: number;
   nativeSpreadAvailable: boolean;
+  crossExAvailable: boolean;
   qualities: Map<string, OpportunityQuality>;
   favoritePairs: ReadonlySet<string>;
   qualityReport: PerpetualQualityReport | null;
@@ -94,7 +95,7 @@ export function PerpetualScannerTable(props: PerpetualScannerTableProps) {
     view, fundingSort, netSort, filters, totalItems, quotes, quoteRows, rows, venues, allVenues,
     now, readNow, staleAfterMs, dataStatus, dataGeneratedAt, paused, previewOnly, expanded, previewKey,
     visibleColumns, hasPairColumn, activeSort, varModeActive, varPrefs, varStatsUnsupported,
-    activeVarMetaByKey, activeVarRestAt, activeVarStaleAfterMs, nativeSpreadAvailable,
+    activeVarMetaByKey, activeVarRestAt, activeVarStaleAfterMs, nativeSpreadAvailable, crossExAvailable,
     qualities, favoritePairs, qualityReport, fundingScenarios, capitalAssumptions, principal,
     rowGroups, openGroup, openPageGroup, shownChildren, lastShownKey,
     effectivePageMetrics, fundingHistoryReport, scannerHistoryHours, scannerData,
@@ -153,14 +154,14 @@ export function PerpetualScannerTable(props: PerpetualScannerTableProps) {
           : scannerCapitalMetrics(row, capitalAssumptions, { now, priceMode: filters.priceMode, staleAfterMs });
         const rowGroup = rowGroups.get(rowKey);
         const cells = buildScannerRowCells({
-          row, rowKey, pairLabel, isVar, varMeta, varNativeMeta, nativeImportOptions, readNow, now, paused,
+          row, rowKey, pairLabel, isVar, varMeta, varNativeMeta, nativeImportOptions, crossExAvailable, readNow, now, paused,
           staleAfterMs, allVenues, filters, netSort, quality, history, fundingSpread, annualized,
           rowCapital, rowRoc, breakEven, capitalAssumptions, principal, varPrefs, varStatsUnsupported,
           effectivePageMetrics, fundingHistoryReport, scannerHistoryHours, scannerData,
           onInspect: (target, toggle, tab) => onInspect(target, toggle, tab),
           onOpenChart,
         });
-        return <Fragment key={rowKey}><tr data-preview={rowKey === previewKey ? 'true' : undefined} className={`${isExpanded ? 'perp-row-expanded ' : ''}${rowGroup?.child ? 'scanner-group-child ' : ''}${isVar ? 'scanner-var-row ' : ''}scanner-chart-row`} data-var-row={isVar ? '1' : undefined} onClick={event => { const target = event.target as HTMLElement; if (event.currentTarget.contains(target) && !target.closest('button, a, input, select, summary, [data-native-spread-import]')) { if (isVar) onInspect(row, true, 'execution'); else onOpenChart(row); } }}>
+        return <Fragment key={rowKey}><tr data-preview={rowKey === previewKey ? 'true' : undefined} className={`${isExpanded ? 'perp-row-expanded ' : ''}${rowGroup?.child ? 'scanner-group-child ' : ''}${isVar ? 'scanner-var-row ' : ''}scanner-chart-row`} data-var-row={isVar ? '1' : undefined} onClick={event => { const target = event.target as HTMLElement; if (event.currentTarget.contains(target) && !target.closest('button, a, input, select, summary, [data-column=tradeEntry]')) { if (isVar) onInspect(row, true, 'execution'); else onOpenChart(row); } }}>
           <th scope="row" className="perp-base-cell">
             <button type="button" className="scanner-preview-toggle" aria-label={`${isSelected ? '恢复列表' : '暂停列表并查看'} ${pairLabel}`} aria-pressed={isSelected} aria-controls="perp-preview" onClick={() => {
               onInspect(row, true, isVar ? 'execution' : 'quality', !isVar && !row.crossCurrency);
@@ -174,7 +175,7 @@ export function PerpetualScannerTable(props: PerpetualScannerTableProps) {
           <td className="perp-expand-cell"><button type="button" aria-label={`${isExpanded ? '收起' : '展开'} ${pairLabel} ${isVar ? 'Variational 历史资金费与报价' : '质量依据与各平台报价'}`} aria-expanded={isExpanded} aria-controls={detailId} onClick={() => onInspect(row, true)}><ChevronDown size={16}/></button></td>
         </tr>{isExpanded ? <PerpetualScannerDetailRow
           row={row} detailId={detailId} colSpan={visibleColumns.length + 2} isVar={isVar} varMeta={varMeta} varNativeMeta={varNativeMeta}
-          detailTab={detailTab} pairLabel={pairLabel} nativeImportOptions={nativeImportOptions} readNow={readNow} now={now}
+          detailTab={detailTab} pairLabel={pairLabel} nativeImportOptions={nativeImportOptions} crossExAvailable={crossExAvailable} readNow={readNow} now={now}
           dataGeneratedAt={dataGeneratedAt} staleAfterMs={staleAfterMs} fundingSpread={fundingSpread} annualized={annualized} fundingSort={fundingSort}
           longFundingLeg={fundingHistoryReport?.legs[`${row.long.exchange}:${row.long.symbol}`]}
           shortFundingLeg={fundingHistoryReport?.legs[`${row.short.exchange}:${row.short.symbol}`]}

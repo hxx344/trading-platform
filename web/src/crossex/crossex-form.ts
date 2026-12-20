@@ -460,6 +460,16 @@ export const DEFAULT_DRAFT: Draft = {
   capital: '100000', gateLeverage: '25', shortLeverage: '20', feeBps: '7.5', dividend: '0',
 };
 
+export const shareUnit = (base: string) => base === 'KORU' || base === 'EWY';
+const quantityLabel = (base: string) => shareUnit(base) ? '股 ' + base : base;
+const sizeLabel = (base: string) => shareUnit(base) ? '股' : base;
+
+export function entryDraft(pair?: PairConfig): Draft {
+  if (!pair) return DEFAULT_DRAFT;
+  const short = pair.legB.venue === 'OKX' ? 'OKX' : 'BINANCE';
+  return { ...DEFAULT_DRAFT, pair, short, shortLeverage: short === 'OKX' ? '12' : '20', amount: '' };
+}
+
 export function activePairOfDraft(draft: Pick<Draft, 'pair' | 'short'>): PairConfig {
   return draft.pair && !isLegacyKoruPair(draft.pair) ? draft.pair : legacyKoruPair(draft.short);
 }
@@ -1536,10 +1546,10 @@ export function estimateAmountDisplay(input: {
   const legALabel = isLegacyExec ? '每腿' : '主腿';
   const totalLead = `${locked ? '预览锁定' : '当前'}总计${legALabel}`;
   const totalQty = activePlan?.qty ?? '—';
-  const totalUnit = `股 ${baseA}`;
+  const totalUnit = quantityLabel(baseA);
   const batchLead = locked ? `预览锁定每批上限${legALabel}` : `当前每批上限折算${legALabel}`;
   const batchQty = activePlan?.slice ?? '—';
-  const batchUnit = `股 ${baseA}`;
+  const batchUnit = totalUnit;
 
   if (!activePlan) {
     return {
@@ -1552,12 +1562,12 @@ export function estimateAmountDisplay(input: {
   const nextB = positiveQtyText(activePricing?.nextB);
   let totalSuffix = '。实际金额随成交价变化。';
   if (!isLegacyExec) {
-    const ratioLabel = notionalPair ? `按 1:${pair.ratio} 名义` : `按 1:${pair.ratio} 等股`;
+    const ratioLabel = notionalPair ? `按 1:${pair.ratio} 名义` : `按 1:${pair.ratio} ${shareUnit(baseA) ? '等股' : '数量'}`;
     const singleBatchExact = Boolean(nextA && nextB && new Decimal(nextA).eq(activePlan.qty));
     if (singleBatchExact) {
       totalSuffix = locked
-        ? `（${legBRole} ${nextB} 股 ${baseB}，${ratioLabel}）。实际金额随成交价变化。`
-        : `（${legBRole}总计${notionalPair ? '约 ' : ' '}${nextB} 股 ${baseB}，${ratioLabel}）。实际金额随成交价变化。`;
+        ? `（${legBRole} ${nextB} ${quantityLabel(baseB)}，${ratioLabel}）。实际金额随成交价变化。`
+        : `（${legBRole}总计${notionalPair ? '约 ' : ' '}${nextB} ${quantityLabel(baseB)}，${ratioLabel}）。实际金额随成交价变化。`;
     } else if (locked) {
       totalSuffix = `（${legBRole}${ratioLabel}逐批配算）。实际金额随成交价变化。`;
     } else {
@@ -1587,7 +1597,7 @@ export function estimateAmountDisplay(input: {
         }
       }
       totalSuffix = totalB
-        ? `（${legBRole}总计${notionalPair ? '约 ' : ' '}${totalB} 股 ${baseB}，${ratioLabel}）。实际金额随成交价变化。`
+        ? `（${legBRole}总计${notionalPair ? '约 ' : ' '}${totalB} ${quantityLabel(baseB)}，${ratioLabel}）。实际金额随成交价变化。`
         : `（${legBRole}${ratioLabel}自动配算）。实际金额随成交价变化。`;
     }
   }
@@ -1606,9 +1616,9 @@ export function estimateAmountDisplay(input: {
   if (isLegacyExec) {
     batchSuffix = firstBatchAdjusted ? `（首批 ${nextA} 股）${capNote}。` : `${capNote}。`;
   } else if (firstBatchAdjusted) {
-    batchSuffix = `（首批主腿 ${nextA} 股${nextB ? `，${legBRole} ${nextB} 股 ${baseB}` : ''}）${capNote}。`;
+    batchSuffix = `（首批主腿 ${nextA} ${sizeLabel(baseA)}${nextB ? `，${legBRole} ${nextB} ${quantityLabel(baseB)}` : ''}）${capNote}。`;
   } else if (nextB) {
-    batchSuffix = `，${locked ? '首批' : '单批'}${legBRole} ${nextB} 股 ${baseB}${capNote}。`;
+    batchSuffix = `，${locked ? '首批' : '单批'}${legBRole} ${nextB} ${quantityLabel(baseB)}${capNote}。`;
   } else {
     batchSuffix = `${capNote}。`;
   }
@@ -1888,9 +1898,9 @@ export function summary(plan: Plan) {
       maker
         ? `${formatLegShort(makerSpec)} ${maker} 挂单，${formatLegShort(hedgeSpec)} 按实际成交限价 IOC 对冲（45 秒挂单，无批内 WS 追价）`
         : '双腿限价 FOK',
-      `主腿 ${plan.qty} 股 ${baseA}${makerLeg === 'B' ? `（锚定 ${formatLegShort(p.legA)}）` : ''}，${new Decimal(plan.qty).gt(plan.slice)
-        ? `每批最多 ${plan.slice} 股，间隔 ${plan.intervalSec} 秒` : '单次委托'}`,
-      `配比方式：${p.ratioMode === 'notional' ? `按名义 1:${p.ratio}` : `按等股 1:${p.ratio}`}${p.ratioMode === 'qty' ? `，最低价差 ${plan.spreadBps} bp` : ''}，滑点上限 ${plan.slippageBps} bp`,
+      `主腿 ${plan.qty} ${quantityLabel(baseA)}${makerLeg === 'B' ? `（锚定 ${formatLegShort(p.legA)}）` : ''}，${new Decimal(plan.qty).gt(plan.slice)
+        ? `每批最多 ${plan.slice} ${sizeLabel(baseA)}，间隔 ${plan.intervalSec} 秒` : '单次委托'}`,
+      `配比方式：${p.ratioMode === 'notional' ? `按名义 1:${p.ratio}` : `按${shareUnit(baseA) ? '等股' : '数量'} 1:${p.ratio}`}${p.ratioMode === 'qty' ? `，最低价差 ${plan.spreadBps} bp` : ''}，滑点上限 ${plan.slippageBps} bp`,
     ].join('\n');
   }
   const marketHedge = usesMarketHedge(plan);
@@ -1919,11 +1929,11 @@ export function previewLimits({ plan, pricing }: Preview) {
       const makerQty = makerLeg === 'A' ? pricing.next : (pricing.nextB ?? '—');
       const makerPx = makerLeg === 'A' ? (pricing.gateLimit ?? '—') : (pricing.shortLimit ?? '—');
       const hedgePx = makerLeg === 'A' ? (pricing.shortLimit ?? '—') : (pricing.gateLimit ?? '—');
-      return `预览首批 ${formatLegShort(makerSpec)} ${makerQty} 股（${maker} 挂单价 ${makerPx} ${qMaker}），${formatLegShort(hedgeSpec)} IOC 保护价 ${hedgePx} ${qHedge}。`;
+      return `预览首批 ${formatLegShort(makerSpec)} ${makerQty} ${sizeLabel(baseCoinOf(makerSpec.symbol) ?? makerSpec.symbol)}（${maker} 挂单价 ${makerPx} ${qMaker}），${formatLegShort(hedgeSpec)} IOC 保护价 ${hedgePx} ${qHedge}。`;
     }
     const qa = quoteCoinOf(p.legA.symbol) ?? 'USD';
     const qb = quoteCoinOf(p.legB.symbol) ?? 'USD';
-    return `预览首批主腿 ${pricing.next} 股，${formatLegShort(p.legA)} 限价 ${pricing.gateLimit ?? '—'} ${qa}，${formatLegShort(p.legB)} 限价 ${pricing.shortLimit ?? '—'} ${qb}。`;
+    return `预览首批主腿 ${pricing.next} ${sizeLabel(baseCoinOf(p.legA.symbol) ?? p.legA.symbol)}，${formatLegShort(p.legA)} 限价 ${pricing.gateLimit ?? '—'} ${qa}，${formatLegShort(p.legB)} 限价 ${pricing.shortLimit ?? '—'} ${qb}。`;
   }
   if (maker && usesMarketHedge(plan)) {
     return '预览首批 ' + pricing.next + ' 股，Gate ' + maker + ' 挂单价 ' + pricing.gateLimit +

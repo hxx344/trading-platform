@@ -314,7 +314,7 @@ export function Positions({ vm, state }: { vm: CrossExVM; state: State }) {
       <div className="cx-compact-strip">
         <div className="cx-compact-title">
           <h2>{vm.marketOnly ? 'KORU 持仓（不含只读腿）' : '当前持仓情况'}</h2>
-          <span className="cx-thermo-pill cx-thermo-pill-normal">{pairTitle}</span>
+          <span className="cx-thermo-pill cx-thermo-pill-normal">{isLegacyPair ? pairTitle : '空仓'}</span>
         </div>
         <div className="cx-compact-kpis">
           <span>净值 <b>{num(account.equity, 2)} {unit}</b></span>
@@ -383,7 +383,7 @@ export function Positions({ vm, state }: { vm: CrossExVM; state: State }) {
         {thermo && fundingSummary && <RiskThermometer thermo={thermo} imrText={imrText} mmrText={mmrText} fundingSummary={fundingSummary} />}
         <div className="cx-scroll-hint muted">左右滑动查看完整持仓与资费列</div>
         <div className="table-wrap"><table className="data cx-pos-table">
-          <thead><tr><th>场所</th><th>杠杆</th><th>实仓 / 本模块（{vm.marketOnly ? '标的数量' : '股'}）</th><th>开仓均价</th><th>标记价</th><th>名义价值</th><th>未实现盈亏</th><th>强平价</th><th>资金费率 / 下次结算</th><th>单期预估资费</th></tr></thead>
+          <thead><tr><th>场所</th><th>杠杆</th><th>实仓 / 本模块（{isLegacyPair ? '股' : '标的数量'}）</th><th>开仓均价</th><th>标记价</th><th>名义价值</th><th>未实现盈亏</th><th>强平价</th><th>资金费率 / 下次结算</th><th>单期预估资费</th></tr></thead>
           <tbody>{VENUES.map((v, idx) => {
             const posQty = account.positions[v], ownedQty = state.owned[v];
             const mismatch = !new Decimal(posQty).eq(ownedQty);
@@ -432,7 +432,7 @@ export function Positions({ vm, state }: { vm: CrossExVM; state: State }) {
             return <tr key={sym}>
               <td><b>{parsed ? `${VENUE[parsed.venue]} ${parsed.base}` : sym}</b><small className="cx-cell-note">{sym}</small></td>
               <td>{lev}×</td>
-              <td className={mismatch ? 'cx-warn' : undefined}>{posQty} / {ownedQty}{vm.marketOnly && parsed && ' ' + parsed.base}{mismatch ? <small className="cx-cell-note">与本模块不一致</small> : null}</td>
+              <td className={mismatch ? 'cx-warn' : undefined}>{posQty} / {ownedQty}{!isLegacyPair && parsed && ' ' + parsed.base}{mismatch ? <small className="cx-cell-note">与本模块不一致</small> : null}</td>
               <td>{detail?.entryPrice ? formatDecimal(detail.entryPrice, 6) : '—'}</td>
               <td>{mark ? formatDecimal(mark, 12) : '—'}</td>
               <td>{notional !== null ? `${num(notional, 2)} ${qCoin}` : '—'}</td>
@@ -458,7 +458,7 @@ export function Positions({ vm, state }: { vm: CrossExVM; state: State }) {
         </LazyBoundary>
       </> : <div className="cx-line">
         {VENUES.map(v => <span key={v}>{VENUE[v]} 本模块 <b>{state.owned[v]}</b> 股</span>)}
-        {extraSymbols.map(sym => <span key={sym}>{sym} 本模块 <b>{ownedMap[sym] ?? '0'}</b> {vm.marketOnly ? parseSymbolInfo(sym)?.base ?? '标的单位' : '股'}</span>)}
+        {extraSymbols.map(sym => <span key={sym}>{sym} 本模块 <b>{ownedMap[sym] ?? '0'}</b> {parseSymbolInfo(sym)?.base ?? '标的单位'}</span>)}
       </div>}
       {showBalance && <BalanceBox key={state.job?.id ?? 'none'} vm={vm} state={state} residual={residual} />}
     </div>

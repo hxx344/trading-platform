@@ -4,6 +4,7 @@ import type { PerpetualFundingLeg } from '../../../src/vendor/perpetual-funding-
 import type { CapitalAssumptions } from '../../../src/vendor/capital-metrics.mjs';
 import type { PerpetualSpread } from '../../../src/vendor/perpetual-spreads.ts';
 import type { NativeSpreadImportOptions } from '../native-spread/NativeSpreadImportButton.tsx';
+import { CrossExImportButton } from './CrossExImportButton.tsx';
 import { NativeSpreadImportButton } from '../native-spread/NativeSpreadImportButton.tsx';
 import type { estimatePerpetualHoldingScenario } from './perpetual-opportunity.ts';
 import { scannerPercent } from './perpetual-scanner-parts.tsx';
@@ -31,6 +32,7 @@ export interface PerpetualScannerDetailRowProps {
   detailTab: DetailTab;
   pairLabel: string;
   nativeImportOptions: NativeSpreadImportOptions;
+  crossExAvailable: boolean;
   readNow: () => number;
   now: number;
   dataGeneratedAt: number | undefined;
@@ -55,7 +57,7 @@ export interface PerpetualScannerDetailRowProps {
 export function PerpetualScannerDetailRow(props: PerpetualScannerDetailRowProps) {
   const {
     row, detailId, colSpan, isVar, varMeta, varNativeMeta, detailTab, pairLabel,
-    nativeImportOptions, readNow, now, dataGeneratedAt, staleAfterMs,
+    nativeImportOptions, crossExAvailable, readNow, now, dataGeneratedAt, staleAfterMs,
     fundingSpread, annualized, fundingSort, longFundingLeg, shortFundingLeg,
     rowCapital, rowRoc, capitalAssumptions, fundingScenario, detailContent,
     onSelectTab, onCloseInspection, onOpenChart, onConfigureAlert, onBlockPair,
@@ -98,7 +100,14 @@ export function PerpetualScannerDetailRow(props: PerpetualScannerDetailRowProps)
       <div role="tabpanel" id={`${detailId}-content`} aria-labelledby={`${detailId}-tab-${activeVarTab}`} className="perp-detail-content">{detailContent}</div>
     </> : <>
       <div className="scanner-detail-evidence"><button type="button" className="perp-refresh" onClick={() => onOpenChart(row)}>创建价差图表 · 资金费稳定度</button><DelistingNotice quote={row.long} now={now}/><DelistingNotice quote={row.short} now={now}/><FundingHistory long={longFundingLeg} short={shortFundingLeg} now={now}/><p>所需资本 {rowCapital.capitalPercent === null ? '—' : `${rowCapital.capitalPercent.toFixed(1)}%`} 多腿名义 · ROC（{capitalAssumptions.holdingHours}h）{scannerPercent(rowRoc.rocPercent, 2)} · 资金费年化 ROC {scannerPercent(rowRoc.fundingRocAnnualizedPercent, 1)}{rowRoc.reason ? ` · ${rowRoc.reason}` : ''}</p>{fundingScenario ? <p>未来 24h 资金费 {percent(fundingScenario.fundingPercent, 4)} · 未来 24h 扣费后 {percent(fundingScenario.estimatedNetPercent, 4)}{fundingScenario.reasons.length ? ` · ${fundingScenario.reasons[0]}` : ''}</p> : null}</div>
-      <div className="perp-detail-navigation"><div role="tablist" aria-label="组合详情" onKeyDown={event => handleTabKeyDown(event, ['execution', 'quality', 'exit', 'quotes'], detailTab)}>{([{ id: 'execution', label: '成交与持有' }, { id: 'quality', label: '质量依据' }, { id: 'exit', label: '平仓与跟踪' }, { id: 'quotes', label: '各平台报价' }] as const).map(tab => <button type="button" role="tab" key={tab.id} id={`${detailId}-tab-${tab.id}`} aria-selected={detailTab === tab.id} tabIndex={detailTab === tab.id ? 0 : -1} aria-controls={`${detailId}-content`} onClick={() => onSelectTab(tab.id)}>{tab.label}</button>)}</div><div className="perp-detail-actions"><NativeSpreadImportButton row={row} pairLabel={pairLabel} options={nativeImportOptions} readNow={readNow}/><button type="button" onClick={() => onConfigureAlert(row)}><Bell size={13}/>{fundingSort ? '设置价差提醒' : '设置提醒'}</button><button type="button" onClick={() => onBlockPair(row)}><X size={13}/>屏蔽组合</button></div></div>
+      <div className="perp-detail-navigation"><div role="tablist" aria-label="组合详情" onKeyDown={event => handleTabKeyDown(event, ['execution', 'quality', 'exit', 'quotes'], detailTab)}>{([{ id: 'execution', label: '成交与持有' }, { id: 'quality', label: '质量依据' }, { id: 'exit', label: '平仓与跟踪' }, { id: 'quotes', label: '各平台报价' }] as const).map(tab => <button type="button" role="tab" key={tab.id} id={`${detailId}-tab-${tab.id}`} aria-selected={detailTab === tab.id} tabIndex={detailTab === tab.id ? 0 : -1} aria-controls={`${detailId}-content`} onClick={() => onSelectTab(tab.id)}>{tab.label}</button>)}</div>
+        <div className="perp-detail-actions">
+          <NativeSpreadImportButton row={row} pairLabel={pairLabel} options={nativeImportOptions} readNow={readNow}/>
+          {crossExAvailable && <CrossExImportButton row={row} pairLabel={pairLabel} options={nativeImportOptions} readNow={readNow} />}
+          <button type="button" onClick={() => onConfigureAlert(row)}><Bell size={13}/>{fundingSort ? '设置价差提醒' : '设置提醒'}</button>
+          <button type="button" onClick={() => onBlockPair(row)}><X size={13}/>屏蔽组合</button>
+        </div>
+      </div>
       <div role="tabpanel" id={`${detailId}-content`} aria-labelledby={`${detailId}-tab-${detailTab}`} className="perp-detail-content">{detailContent}</div>
     </>}
   </td></tr>;

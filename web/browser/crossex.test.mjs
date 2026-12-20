@@ -161,6 +161,7 @@ test('CrossEx 双盘口独立推送、同批深度、断源回退与切腿，实
   const subscribed = short => page.waitForResponse(r => r.url().includes('/api/crossex/books?short=' + short) && r.ok());
   const button = name => page.getByRole('button', { name, exact: true });
   const panel = page.locator('.cx-quotes');
+  const spread = (side, rpi = false) => panel.locator('[data-spread="' + side + '"]').locator(rpi ? 'small b' : 'strong');
   const cell = (label, column) => panel.locator('.cx-depth tbody tr').filter({ hasText: label }).locator('td').nth(column);
   const book = (bid, ask) => ({ at: Date.now(), bids: [[bid, '200']], asks: [[ask, '200']] });
   const snapshot = () => ({
@@ -179,9 +180,9 @@ test('CrossEx 双盘口独立推送、同批深度、断源回退与切腿，实
     assert.match(await cell('卖一', 0).innerText(), /75\.9/);
     assert.match(await cell('卖一', 1).innerText(), /200/);
     assert.match(await cell('买入均价', 0).innerText(), /10\.01/);
-    assert.match(await cell('开仓价差', 0).innerText(), /19\.98/);
-    assert.match(await cell('开仓价差', 1).innerText(), /30/);
-    assert.match(await cell('平仓价差', 1).innerText(), /-44\.82/);
+    assert.match(await spread('open').innerText(), /19\.98/);
+    assert.match(await spread('open', true).innerText(), /30/);
+    assert.match(await spread('close', true).innerText(), /-44\.82/);
     assert.ok(await button('预览实盘开仓').isEnabled());
     await layout(page, '1280-books');
     await page.setViewportSize(mobile);
@@ -189,12 +190,12 @@ test('CrossEx 双盘口独立推送、同批深度、断源回退与切腿，实
     books.push('BINANCE', { gate: book('10.01', '10.04'), rpi: book('10.015', '10.02'), hedge: book('10.05', '10.06') });
     await cell('买一', 2).filter({ hasText: '10.05' }).waitFor();
     assert.match(await cell('买入均价', 0).innerText(), /10\.04/);
-    assert.match(await cell('开仓价差', 1).innerText(), /29\.94/);
+    assert.match(await spread('open', true).innerText(), /29\.94/);
     books.push('BINANCE', { gate: null, rpi: null, hedge: null });
     await cell('买一', 1).filter({ hasText: '—' }).waitFor();
     assert.match(await panel.innerText(), /REST/);
     assert.match(await cell('买一', 0).innerText(), /9\.99/);
-    assert.match(await cell('开仓价差', 1).innerText(), /—/);
+    assert.match(await spread('open', true).innerText(), /—/);
   } finally {
     hold.resolve();
     await page.unroute(statePath);
@@ -213,7 +214,7 @@ test('CrossEx 双盘口独立推送、同批深度、断源回退与切腿，实
   assert.doesNotMatch(await cell('买一', 2).innerText(), /10\.03/);
   books.push('OKX', { ...snapshot(), hedge: book('10.09', '10.10') });
   await cell('买一', 2).filter({ hasText: '10.09' }).waitFor();
-  assert.match(await cell('开仓价差', 1).innerText(), /90/);
+  assert.match(await spread('open', true).innerText(), /90/);
   const withdrawn = Date.now() + 500;
   books.push('OKX', { ...snapshot(), gate: { ...book('9.97', '10'), at: withdrawn + 1 }, withdrawn: { gate: withdrawn, rpi: 0, hedge: 0 } });
   await cell('买一', 0).filter({ hasText: '9.97' }).waitFor();
@@ -251,7 +252,7 @@ test('CrossEx 双盘口独立推送、同批深度、断源回退与切腿，实
   books.stop();
   await panel.getByText(/推送重连中/).waitFor();
   assert.equal(await cell('买一', 0).innerText(), '—');
-  assert.equal(await cell('开仓价差', 0).innerText(), '—');
+  assert.equal(await spread('open').innerText(), '—');
   assert.match(await panel.innerText(), /本批试算快照已过期/);
   await Promise.all([books.closed('OKX'), page.goto(site.origin + '/#/status')]);
 });
@@ -1634,6 +1635,7 @@ test('CrossEx 已有归属配对持仓继续开仓、等待价差、切异空腿
   await page.locator('.cx-progress').getByText(/开仓 · Gate \/ Binance · 双 FOK/).waitFor();
   assert.equal(await page.locator('.cx-progress').getByText(/建仓/).count(), 0);
   await page.locator('.cx-risk').getByText(/含已有 2,000 股 · 两腿相加 · USDT/).waitFor();
+  await page.locator('.cx-rules summary').click();
   await page.locator('.cx-risk').getByText(/按已有持仓与本次开仓合并计算/).waitFor();
 
   // 已有配对持仓且价差低于最低价差时，仍允许进入等待价差预览
@@ -2095,6 +2097,7 @@ test('CrossEx 通用双腿预设栏、自定义目录（含仅逐仓提示）与
   await page.goto(site.origin + '/#/crossex');
 
   await page.getByLabel('双腿组合切换').waitFor();
+  await page.getByRole('button', { name: '切换组合' }).click();
   assert.equal(await page.getByRole('button', { name: 'BN KORU 空 + Gate EWY 多 (1:3)' }).count(), 1);
   assert.equal(await page.getByRole('button', { name: 'BN KORU 空 + Deribit EWY 多 (1:3)' }).count(), 0);
   assert.equal(await page.getByRole('button', { name: /HL EWY/ }).count(), 0);
@@ -2282,6 +2285,7 @@ test('CrossEx 新增四所双向选择、精确深度、资金费与撤盘恢复
   assert.deepEqual(posts, []);
   assert.deepEqual(orders, []);
   assert.deepEqual(changes, []);
+  await btn('切换组合').click();
   await btn('Gate KORU 多 + BN KORU 空 (1:1)').click();
   await panel.getByText('Binance · 空').waitFor();
   await btn('预览实盘开仓').waitFor();
@@ -2311,6 +2315,7 @@ test('CrossEx 委托面板双边选 Maker 与 RPI 智能默认（含 Gate KORU �
 
   // 2. 预设 BN KORU 空 + Gate EWY 多 (1:3)：点击 RPI + IOC 自动选用支持 RPI 的 Gate EWY 多，禁用 BN KORU 空
   const ewyBooksSub = page.waitForResponse(r => r.url().includes('/api/crossex/books?') && r.url().includes('GATE_FUTURE_EWY_USDT') && r.ok());
+  await page.getByRole('button', { name: '切换组合' }).click();
   await page.getByRole('button', { name: 'BN KORU 空 + Gate EWY 多 (1:3)' }).click();
   await ewyBooksSub;
   const now = Date.now();
@@ -2387,6 +2392,7 @@ test('CrossEx 按金额分批折算、总量/单批提示分离、预览锁定�
 
   // 2. 切到 BN KORU 空 + Gate EWY 多 (1:3) + Maker + IOC（挂单腿 Gate EWY 多）
   const ewyBooksSub = page.waitForResponse(r => r.url().includes('/api/crossex/books?') && r.url().includes('GATE_FUTURE_EWY_USDT') && r.ok());
+  await page.getByRole('button', { name: '切换组合' }).click();
   await page.getByRole('button', { name: 'BN KORU 空 + Gate EWY 多 (1:3)' }).click();
   await ewyBooksSub;
   const now = Date.now();
@@ -2473,6 +2479,7 @@ test('CrossEx 按金额分批折算、总量/单批提示分离、预览锁定�
 
   // 4. 持仓面板「填入平仓计划」同步金额模式折算的每批上限，不被小额开仓封顶污染
   const legacySub = page.waitForResponse(r => r.url().includes('/api/crossex/books?short=BINANCE') && !r.url().includes('GATE_FUTURE_EWY_USDT') && r.ok());
+  await page.getByRole('button', { name: '切换组合' }).click();
   await page.getByRole('button', { name: 'Gate KORU 多 + BN KORU 空 (1:1)' }).click();
   await legacySub;
   await ticket.getByRole('button', { name: '双 FOK' }).click();
@@ -2592,4 +2599,55 @@ test('#103 P2-1：CrossEx 自动调仓规则折叠态下开启弹窗期间漂移
   assert.match(await visibleAlert.innerText(), /确认期间/);
   assert.equal((await service.state('BINANCE')).rebalance.config.enabled, false, '漂移拦截后绝不可覆盖开启自动调仓');
   await layout(page, '1280-rebalance-drift-visible');
+});
+
+test('CrossEx 从价差打开只选合约，切换方向抛弃旧金额，目录失败后可重试', async t => {
+  const { site, service } = await tradingSite(t);
+  await service.command('setup', {
+    confirm: true, requestId: 'entry-setup', bindingVersion: (await service.state('BINANCE')).bindingVersion,
+    credentials: { key: 'fixture-key', secret: 'fixture-secret' },
+  }, 'fixture');
+  const browser = await launchBrowser();
+  t.after(async () => browser.close());
+  const page = await openPage(t, browser, site);
+  const writes = [], pairs = [];
+  page.on('request', request => {
+    const url = new URL(request.url());
+    if (url.pathname.startsWith('/api/crossex/') && request.method() !== 'GET') writes.push(url.pathname);
+    if (url.pathname === '/api/crossex/state') pairs.push(url.searchParams.get('pair'));
+  });
+  let missing = true;
+  await page.route('**/api/crossex/catalog?*', route => route.fulfill({ json: {
+    stale: false, error: null, items: (missing ? ['BINANCE'] : ['BINANCE', 'BYBIT']).map(venue =>
+      ({ venue, symbol: venue + '_FUTURE_ETH_USDT', base: 'ETH', quote: 'USDT' })),
+  } }));
+  await page.goto(site.origin + '/#/crossex/BINANCE_FUTURE_ETH_USDT/BYBIT_FUTURE_ETH_USDT');
+  await page.getByText(/无法在 CrossEx 在售目录中唯一确认/).waitFor();
+  assert.deepEqual(pairs, []);
+  missing = false;
+  await page.getByRole('button', { name: '重试', exact: true }).click();
+  await page.locator('.cx-instrument').getByText('多 Binance').waitFor();
+  await page.locator('.cx-instrument').getByText('空 Bybit').waitFor();
+  assert.deepEqual(JSON.parse(pairs[0]).legA, { venue: 'BINANCE', symbol: 'BINANCE_FUTURE_ETH_USDT', side: 'LONG' });
+  assert.deepEqual(JSON.parse(pairs[0]).legB, { venue: 'BYBIT', symbol: 'BYBIT_FUTURE_ETH_USDT', side: 'SHORT' });
+  const amount = page.getByLabel('主腿参考金额');
+  assert.equal(await amount.inputValue(), '');
+  assert.equal(await page.getByRole('button', { name: '预览实盘开仓' }).isDisabled(), true);
+  await page.getByText('一档参考开仓价差').waitFor();
+  assert.equal(await page.locator('[data-spread=open] strong').innerText(), '0 bp');
+  assert.equal(await page.locator('.cx-rules').getAttribute('open'), null);
+  assert.equal(await page.locator('.cx-preset-row').count(), 0);
+  assert.equal(await page.locator('.cx-dividend').count(), 0);
+  await layout(page, '1280-entry');
+  await amount.fill('1000');
+  await page.getByText('本批开仓价差').waitFor();
+  await page.setViewportSize(mobile);
+  await layout(page, '390-entry');
+  assert.doesNotMatch(await page.locator('.cx-ticket').innerText(), /股 ETH/);
+  await page.getByRole('button', { name: '去委托' }).click();
+  assert.equal(await page.locator('.cx-ticket').evaluate(el => el === document.activeElement && el.getBoundingClientRect().top < innerHeight / 2), true);
+  await page.goto(site.origin + '/#/crossex/BYBIT_FUTURE_ETH_USDT/BINANCE_FUTURE_ETH_USDT');
+  await page.locator('.cx-instrument').getByText('多 Bybit').waitFor();
+  assert.equal(await amount.inputValue(), '');
+  assert.deepEqual(writes, []);
 });

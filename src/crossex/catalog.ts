@@ -41,6 +41,7 @@ export function filterCatalogRows(raw: unknown): CatalogItem[] {
     } else if (!supportsQuote(parsed) || (isTradingVenue(parsed.venue) && (!maxLimit || !maxMarket))) continue;
     items.push({
       symbol: parsed.symbol,
+      ...(parsed.venue === 'HYPERLIQUID' && isHyperliquidTag(row.tag) ? { tag: row.tag } : {}),
       venue: parsed.venue,
       base: parsed.base,
       quote: parsed.quote,

@@ -76,9 +76,10 @@ const PerpetualVarQuoteBanner = lazy(() => import('./PerpetualVarDetail.tsx').th
 
 // Ported from modules/monitor/app/perpetual-panel.tsx at workbench 7745181.
 
-export function PerpetualPanel({ onExpired, nativeSpreadAvailable = false, varScreenerAvailable = false }: {
+export function PerpetualPanel({ onExpired, nativeSpreadAvailable = false, crossExAvailable = false, varScreenerAvailable = false }: {
   onExpired: () => void;
   nativeSpreadAvailable?: boolean;
+  crossExAvailable?: boolean;
   varScreenerAvailable?: boolean;
 }) {
   const [workspace, setWorkspace] = useState<PerpetualWorkspace | "chart">("opportunities");
@@ -534,14 +535,15 @@ export function PerpetualPanel({ onExpired, nativeSpreadAvailable = false, varSc
 
   return <section className={`perpetual-panel${workspace !== "positions" ? " perp-scanner" : ""}${fundingSort && view === "rank" ? " is-funding-mode" : ""}`} aria-label="CEX 与 DEX 合约价差监控">
     <header className="perp-heading"><div><h1>合约价差套利</h1></div><div className="perp-heading-actions" hidden={workspace !== "opportunities"}><button className="perp-refresh" type="button" aria-expanded={toolsOpen && healthOpen} aria-controls="perpetual-health-region" onClick={() => openTool("health")}><Activity size={15}/>报价健康</button><button className="perp-refresh" type="button" aria-expanded={toolsOpen && alertsOpen} aria-controls="perpetual-alert-region" onClick={() => openTool("alerts")}><Bell size={15}/>机会提醒</button><button className="perp-refresh" type="button" onClick={() => paused ? setInspection(null) : refresh()} disabled={!paused && connection === "paused"}><RefreshCw size={15}/>{paused ? "收起并恢复" : "刷新"}</button></div></header>
-    <nav className="perp-workspace-nav" aria-label="合约价差工作区"><button type="button" aria-current={workspace === "opportunities" ? "page" : undefined} onClick={() => leaveChart()}>发现机会</button><button type="button" aria-current={workspace === "funding-ranking" ? "page" : undefined} onClick={() => leaveChart("funding-ranking")}>资金费率排行</button><a className="perp-workspace-link" href="#/native-spread" onClick={event => {
-      if (event.defaultPrevented || event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
-      event.preventDefault();
-      const url = new URL(withoutMonitorLink(location.href));
-      url.hash = '#/native-spread';
-      history.pushState(null, '', url);
-      window.dispatchEvent(new PopStateEvent('popstate', { state: history.state }));
-    }}>原生跨所套利</a><button type="button" aria-current={workspace === "chart" ? "page" : undefined} onClick={() => { if (chartSelection) selectChart(chartSelection); else { setInspection(null); setWorkspace("chart"); } }}>创建价差图表</button><button id="perp-positions-tab" type="button" aria-current={workspace === "positions" ? "page" : undefined} onClick={() => leaveChart("positions")}>持仓跟踪</button></nav>
+    <nav className="perp-workspace-nav" aria-label="合约价差工作区"><button type="button" aria-current={workspace === "opportunities" ? "page" : undefined} onClick={() => leaveChart()}>发现机会</button><button type="button" aria-current={workspace === "funding-ranking" ? "page" : undefined} onClick={() => leaveChart("funding-ranking")}>资金费率排行</button>{[["#/native-spread", "原生跨所套利"], ...(crossExAvailable ? [["#/crossex", "CrossEx"]] : [])].map(([href, label]) =>
+      <a key={href} className="perp-workspace-link" href={href} onClick={event => {
+        if (event.defaultPrevented || event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
+        event.preventDefault();
+        const url = new URL(withoutMonitorLink(location.href));
+        url.hash = event.currentTarget.hash;
+        history.pushState(null, '', url);
+        window.dispatchEvent(new PopStateEvent('popstate', { state: history.state }));
+      }}>{label}</a>)}<button type="button" aria-current={workspace === "chart" ? "page" : undefined} onClick={() => { if (chartSelection) selectChart(chartSelection); else { setInspection(null); setWorkspace("chart"); } }}>创建价差图表</button><button id="perp-positions-tab" type="button" aria-current={workspace === "positions" ? "page" : undefined} onClick={() => leaveChart("positions")}>持仓跟踪</button></nav>
     {workspace === "funding-ranking" ? <LazyBoundary key="funding-ranking" what="资金费率排行" className="perp-notice"><Suspense fallback={<p role="status">正在加载资金费率排行…</p>}><FundingRanking onExpired={onExpired}/></Suspense></LazyBoundary>
       : workspace === "positions" ? <LazyBoundary key="positions" what="持仓跟踪" className="perp-notice"><Suspense fallback={<p role="status">正在加载持仓跟踪…</p>}><PerpetualPaper active onExpired={onExpired}/></Suspense></LazyBoundary> : workspace === "chart" ? chartSelection ? <LazyBoundary key="chart" what="组合图表" className="perp-notice"><Suspense fallback={<p role="status">正在加载组合图表…</p>}><PerpetualChart onExpired={onExpired} key={JSON.stringify([chartSelection.base, chartSelection.longKey, chartSelection.shortKey])} selection={chartSelection} snapshot={data} active={marketActive} now={now} onSelectionChange={selectChart} onBack={() => leaveChart()} connectionError={problem}/></Suspense></LazyBoundary> : <div className="perp-empty"><h3 id="perpetual-chart-heading" tabIndex={-1}>创建价差图表</h3><p>{chartLinkError || "从套利列表点击组合，自动带入做多和做空合约，查看价差与 3、7、30 天资金费稳定度。"}</p><button type="button" onClick={() => leaveChart()}>选择套利组合</button></div> : <>
     <PerpetualToolbar
@@ -673,6 +675,7 @@ export function PerpetualPanel({ onExpired, nativeSpreadAvailable = false, varSc
         activeVarRestAt={activeVarRestAt}
         activeVarStaleAfterMs={activeVarStaleAfterMs}
         nativeSpreadAvailable={nativeSpreadAvailable}
+        crossExAvailable={crossExAvailable}
         qualities={qualities}
         favoritePairs={favoritePairs}
         qualityReport={qualityReport}

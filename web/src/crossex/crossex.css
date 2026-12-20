@@ -1,9 +1,19 @@
-/* CrossEx KORU，沿用平台分屏交易终端与共用面板，按需加载。 */
+/* CrossEx 跨所组合，沿用平台分屏交易终端与共用面板，按需加载。 */
 .cx-desk,.cx-grid,.cx-desk fieldset,.cx-preview,.cx-config,.cx-metrics,.cx-positions,.cx-two,.cx-balance,.cx-balance-form{
   display:grid;gap:var(--space-md);min-width:0
 }
 .cx-desk{grid-template-columns:minmax(0,1fr);overflow-wrap:anywhere}
-.cx-ticket-form{display:grid;gap:var(--space-md);min-width:0}
+.cx-ticket-form,.cx-ticket-form fieldset{display:grid;gap:var(--space-sm);min-width:0}
+.cx-ticket-form small{line-height:1.45}
+.cx-ticket .cx-action{padding:0;background:none;border-radius:0;border-bottom:1px solid var(--border)}
+.cx-ticket .cx-action button{height:var(--control-height-lg);font-size:.875rem;border:0;border-radius:0}
+.cx-ticket .cx-action button[aria-pressed=true]{color:var(--accent);box-shadow:inset 0 -2px var(--accent);background:none}
+.cx-ticket .cx-estimate{padding-top:var(--space-sm);border-top:1px solid var(--border)}
+.cx-ticket .cx-control input{font-size:1rem;font-variant-numeric:tabular-nums}
+.cx-ticket .cx-control input:focus{outline:1px solid var(--accent);outline-offset:0}
+.cx-ticket .cx-seg[aria-label="挂单腿"] button{white-space:normal;overflow-wrap:anywhere}
+.cx-ticket .cx-line>.cx-seg button{flex:1 0 auto}
+.cx-ticket .cx-seg{min-width:0;max-width:100%}
 .cx-positions-compact{background:var(--surface-2)}
 .cx-compact-strip{display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:var(--space-sm) var(--space-md);padding:8px 14px;min-width:0}
 .cx-compact-title{display:inline-flex;align-items:center;gap:8px;flex:none}
@@ -15,7 +25,7 @@
 .cx-header,.cx-line{display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:var(--space-sm);color:var(--text-secondary)}
 .cx-header h1,.cx-line b,.cx-desk small b{color:var(--text-primary)}
 .cx-line,.cx-desk summary,.cx-dividend{font-size:.75rem}
-.cx-grid{grid-template-columns:minmax(0,1.9fr) minmax(350px,1fr);grid-template-areas:"quotes ticket" "risk ticket" "risk dividend";align-items:start}
+.cx-grid{grid-template-columns:minmax(0,1.65fr) minmax(370px,1fr);grid-template-areas:"quotes ticket" "risk ticket" "dividend ticket";align-items:start}
 .cx-grid>.panel{min-width:0}
 .cx-quotes{grid-area:quotes}
 .cx-risk{grid-area:risk}
@@ -30,7 +40,26 @@
 .cx-metric{display:flex;flex-direction:column;gap:var(--space-xs);font-size:.75rem;color:var(--text-secondary)}
 .cx-metric strong{font:600 .95rem/1.4 var(--font-number);color:var(--text-primary)}
 .cx-metric small{font-size:.6875rem;color:var(--text-secondary)}
-.cx-summary .cx-metric strong{font-size:1.125rem}
+.cx-spreads{display:grid;grid-auto-flow:column;grid-auto-columns:minmax(0,1fr);border-bottom:1px solid var(--border)}
+.cx-spreads>div{display:grid;gap:var(--space-xs);padding:var(--space-md) var(--space-lg);align-content:start}
+.cx-spreads>div+div{border-left:1px solid var(--border)}
+.cx-spreads span,.cx-spreads small{color:var(--text-secondary);font-size:.75rem}
+.cx-spreads strong{font:600 clamp(1.2rem,1.75vw,1.62rem)/1.25 var(--font-number);font-variant-numeric:tabular-nums}
+.cx-spreads small b{font-weight:500}
+.cx-depth .cx-bids b{color:var(--up)}
+.cx-depth .cx-asks b{color:var(--down)}
+.cx-depth .cx-bids b,.cx-depth .cx-asks b{font-size:.9375rem}
+.cx-quotes>.panel-body{display:grid;gap:var(--space-sm);padding-block:var(--space-sm)}
+.cx-desk details>summary{cursor:pointer}
+.cx-fees{padding:var(--space-sm) var(--space-md);font-size:.75rem;color:var(--text-secondary)}
+.cx-fees span{float:right}
+.cx-fees summary,.cx-rules summary{color:var(--accent)}
+.cx-fees[open] summary,.cx-rules[open] summary{margin-bottom:var(--space-sm)}
+.cx-fees p{margin:var(--space-xs) 0 0}
+.cx-rules{margin-top:var(--space-sm)}
+.cx-dividend summary::after,.cx-history summary::after{content:"＋";color:var(--accent)}
+.cx-dividend[open] summary::after,.cx-history[open] summary::after{content:"−"}
+.cx-dividend summary strong,.cx-history summary small{margin-left:auto}
 .cx-history-trades{display:grid;grid-template-columns:minmax(0,1fr);gap:var(--space-md);min-width:0}
 .cx-history-metrics,.cx-positions-metrics{border:1px solid var(--surface-4);border-radius:var(--radius-sm);background:var(--surface-1)}
 .cx-subhead{margin-top:var(--space-xs)}
@@ -48,7 +77,7 @@
 .cx-depth th b,.cx-depth td b{color:var(--text-primary)}
 .cx-depth small{display:block;font-size:.6875rem;line-height:1.5}
 .cx-depth td small{color:var(--text-secondary)}
-.cx-depth th,.cx-depth td{font-variant-numeric:tabular-nums;padding-block:var(--space-sm)}
+.cx-depth th,.cx-depth td{font-variant-numeric:tabular-nums;padding-block:var(--space-xs)}
 .cx-depth .cx-pair{background:var(--surface-1)}
 .cx-depth .cx-pair th{padding-left:var(--space-xs)}
 .cx-depth .cx-pair b{color:var(--accent)}
@@ -57,9 +86,9 @@
 @media(min-width:960px){
   .cx-market-only .cx-depth td small{display:inline-block;min-width:10rem;margin-left:var(--space-md)}
 }
-.cx-fee-title{padding:var(--space-md) var(--space-md) 0;border-top:1px solid var(--surface-4)}
 .cx-desk fieldset{border:0;margin:0;padding:0;grid-template-columns:minmax(0,1fr)}
 .cx-ticket .cx-two{gap:var(--space-sm)}
+.cx-ticket .cx-seg[aria-label="执行模式"] button{padding-inline:var(--space-xs)}
 .cx-desk label{display:grid;gap:var(--space-xs);font-size:.75rem;color:var(--text-secondary);min-width:0}
 .cx-desk input,.cx-desk select{
   min-width:0;width:100%;height:var(--control-height-lg);padding:var(--space-xs) var(--space-sm);border-radius:var(--radius-sm);
@@ -145,11 +174,23 @@
 .cx-scroll-hint{display:none;font-size:.6875rem}
 .cx-balance{padding:var(--space-md);border:1px solid var(--warning-border);border-radius:var(--radius-sm);background:var(--surface-1);scroll-margin-top:var(--topbar-height)}
 .cx-balance-form{grid-template-columns:minmax(0,220px) auto;align-items:end;justify-content:start}
-.cx-pairbar{display:grid;gap:var(--space-sm);padding:var(--space-sm) var(--space-md);border:1px solid var(--surface-4);border-radius:var(--radius-sm);background:var(--surface-2)}
-.cx-preset-row{display:flex;flex-wrap:wrap;align-items:center;gap:6px}
-.cx-preset-pill{background:var(--surface-1);border:1px solid var(--surface-5);border-radius:var(--radius-pill);padding:4px 10px;min-height:30px;font-size:.75rem;color:var(--text-secondary);white-space:nowrap;cursor:pointer}
-.cx-preset-pill:hover:not(:disabled){background:var(--surface-hover);color:var(--text-primary)}
-.cx-preset-pill[aria-pressed=true]{background:var(--accent-subtle);border-color:var(--accent-border);color:var(--accent);font-weight:600}
+.cx-header{justify-content:flex-start;gap:var(--space-sm) var(--space-md)}
+.cx-header .cx-account-tools{margin-left:auto}
+.cx-header .cx-jump{display:none}
+.cx-desk:has([data-positions-compact="false"]) .cx-jump{display:inline-flex}
+.cx-header .cx-jump{color:var(--accent);border-color:var(--accent-border)}
+.cx-ticket:focus-visible{outline:2px solid var(--accent)}
+.cx-instrument{display:flex;align-items:center;gap:var(--space-sm) var(--space-md);flex-wrap:wrap;font-weight:600;font-size:.875rem}
+.cx-instrument h1{font-size:1.25rem;line-height:1.4;letter-spacing:0}
+.cx-instrument b{display:inline-block;padding:0 var(--space-xs);border-radius:var(--radius-sm);font-size:.75rem}
+.cx-instrument .cx-up b{background:var(--emerald-soft)}
+.cx-instrument .cx-down b{background:var(--error-soft)}
+.cx-instrument small,.cx-header .cx-account-tools small:not(.cx-warn){color:var(--text-tertiary);font-weight:400}
+.cx-picker,.cx-preset-row{flex-basis:100%}
+.cx-preset-row{display:flex;flex-wrap:wrap;gap:var(--space-sm)}
+.cx-preset-row button{background:var(--surface-2);border:1px solid var(--surface-5);border-radius:var(--radius-sm);padding:var(--space-xs) var(--space-sm);min-height:var(--control-height-lg);font-size:.8125rem;color:var(--text-secondary)}
+.cx-preset-row button:hover:not(:disabled){background:var(--surface-hover);color:var(--text-primary)}
+.cx-preset-row button[aria-pressed=true]{background:var(--accent-subtle);border-color:var(--accent-border);color:var(--accent);font-weight:600}
 .cx-custom-panel{display:grid;gap:var(--space-sm);padding:var(--space-md);border:1px solid var(--surface-4);border-radius:var(--radius-sm);background:var(--surface-1)}
 .cx-custom-legs{display:grid;grid-template-columns:minmax(0,1fr) auto minmax(0,1fr);gap:var(--space-sm);align-items:end}
 .cx-custom-leg{display:grid;gap:6px;padding:var(--space-sm);border:1px solid var(--surface-4);border-radius:var(--radius-sm);background:var(--surface-2)}
@@ -177,10 +218,20 @@
   .cx-rebalance-cfg{grid-template-columns:repeat(2,minmax(0,1fr))}
 }
 @media(max-width:760px){
-  .cx-pairbar{padding:6px 8px}
-  .cx-preset-row{flex-wrap:nowrap;overflow-x:auto;overscroll-behavior-inline:contain;scrollbar-width:none;-webkit-overflow-scrolling:touch;padding-bottom:2px}
-  .cx-preset-row::-webkit-scrollbar{display:none}
-  .cx-preset-pill{flex:none;min-height:34px;padding:4px 10px}
+  .cx-header .cx-jump{display:inline-flex}
+  .cx-header .cx-account-tools .button svg,.cx-pair-tools .button svg{display:none}
+  .cx-compact-strip{display:grid;grid-template-columns:1fr auto;gap:var(--space-xs)}
+  .cx-compact-toggle{grid-column:2;grid-row:1}
+  .cx-compact-kpis{grid-column:1/-1}
+  .cx-instrument{flex-basis:100%;font-size:.8125rem;column-gap:var(--space-sm)}
+  .cx-instrument h1{font-size:1rem}
+  .cx-preset-row{display:grid;grid-template-columns:minmax(0,1fr)}
+  .cx-header,.cx-header .toolbar{gap:var(--space-xs)}
+  .cx-header .button{font-size:.75rem;padding-inline:var(--space-sm)}
+  .cx-spreads>div{padding:var(--space-sm)}
+  .cx-spreads strong{font-size:1.0625rem}
+  .cx-spreads small,.cx-spreads span{font-size:.6875rem}
+  .cx-header .cx-account-tools small:not(.cx-warn){display:none}
   .cx-compact-strip{padding:8px 10px}
   .cx-compact-toggle{min-height:34px}
 }

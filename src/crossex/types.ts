@@ -36,6 +36,7 @@ export interface PairConfig {
   ratio: string;
 }
 export interface CatalogItem {
+  tag?: string; // Hyperliquid 分市场，空串代表主盘。
   symbol: string;
   venue: Venue;
   base: string;

@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { after, before, test } from 'node:test';
+import { monitorScopes } from '../../src/shell-view.ts';
 import { parseMonitorConfig } from '../../src/service/monitor-config.ts';
 import { closeMonitor, monitorViews, openMonitor, settleMonitor, stopMonitor } from '../../src/service/monitor.ts';
 import { createNewsFeed } from '../../src/news/feed.ts';
@@ -111,7 +112,7 @@ test('#68 六个行情页签分别测首次和再次进入；异动 200/204 都�
   for (const row of results) t.diagnostic(JSON.stringify(row));
 });
 
-async function openRanking(t, { settlementGap = false, listedAt } = {}) {
+async function openRanking(t, { settlementGap = false, listedAt, crossEx = false } = {}) {
   const site = await serve(t, async h => {
     const mon = openMonitor(parseMonitorConfig({ perpetual: {} }), h.dir,
       { env: {}, perpetualOptions: perpetualVenues(listedAt), log() {} });
@@ -121,7 +122,11 @@ async function openRanking(t, { settlementGap = false, listedAt } = {}) {
     const deadline = Date.now() + 4_000;
     while (mon.perpetual.status().quotes < 2 && Date.now() < deadline) await new Promise(resolve => setTimeout(resolve, 20));
     assert.equal(mon.perpetual.status().quotes, 2);
-    return { views: { ...homeViews('nonempty'), monitor: monitorViews(mon) } };
+    const monitor = monitorViews(mon);
+    return {
+      views: { ...homeViews('nonempty'), monitor },
+      ...(crossEx && { shell: () => ({ modules: { crossExKoru: true }, monitor: monitorScopes(monitor.state()) }) }),
+    };
   });
   const page = await openPage(t, browser, site);
   if (settlementGap) await page.route('**/api/monitor/perpetual/funding-history', async route => {
@@ -284,4 +289,42 @@ test('合约排行暂停查看时其他窗口更新滑点，恢复列表并重�
   await preview.getByText('0.400%', { exact: true }).waitFor();
   assert.equal(await net.innerText(), '+0.389%');
   assert.match(await preview.innerText(), /本页首行/);
+});
+
+test('合约价差独立启用 CrossEx，交易列与详情保留方向，失效目录不回落或发单', async t => {
+  const { page, row, table } = await openRanking(t, { crossEx: true });
+  const paths = [];
+  page.on('request', request => {
+    if (request.url().includes('/api/crossex/')) paths.push([request.method(), new URL(request.url()).pathname]);
+  });
+  await page.route('**/api/crossex/catalog?*', route => route.fulfill({ json: { stale: true, items: [] } }));
+  const entry = row.getByRole('button', { name: /导入CrossEx/ });
+  await entry.waitFor();
+  assert.equal(await entry.isEnabled(), true, await row.locator('[data-column=tradeEntry]').innerText());
+  assert.equal(await row.getByRole('button', { name: /导入原生套利/ }).isEnabled(), false);
+  assert.equal(await page.getByRole('navigation', { name: '合约价差工作区' }).getByRole('link', { name: 'CrossEx' }).getAttribute('href'), '#/crossex');
+  assert.deepEqual(paths, []);
+  const target = '#/crossex/BINANCE_FUTURE_ETH_USDT/BYBIT_FUTURE_ETH_USDT';
+  if (process.env.TP_CROSSEX_SCREENSHOTS) await page.screenshot({ path: 'output/playwright/entries-1280.png' });
+  await entry.click();
+  await page.getByText('无法带入 CrossEx 组合').waitFor();
+  assert.equal(new URL(page.url()).hash, target);
+  assert.equal(await page.locator('.cx-ticket').count(), 0);
+  await page.goBack();
+  await row.locator('.perp-expand-cell button').click();
+  await page.setViewportSize(mobile);
+  const detail = table.locator('.perp-detail-actions').getByRole('button', { name: /导入CrossEx/ });
+  await detail.waitFor();
+  assert.equal(await page.evaluate(() => document.documentElement.scrollWidth - innerWidth), 0);
+  if (process.env.TP_CROSSEX_SCREENSHOTS) await page.screenshot({ path: 'output/playwright/entries-390.png' });
+  await detail.click();
+  await page.getByText('无法带入 CrossEx 组合').waitFor();
+  assert.equal(new URL(page.url()).hash, target);
+  assert.deepEqual(paths, Array(2).fill(['GET', '/api/crossex/catalog']));
+});
+
+test('未启用 CrossEx 时合约价差保留原生入口', async t => {
+  const { page, row } = await openRanking(t);
+  await row.getByRole('button', { name: /导入原生套利/ }).waitFor();
+  assert.equal(await page.locator('.perpetual-panel').getByText(/CrossEx/).count(), 0);
 });

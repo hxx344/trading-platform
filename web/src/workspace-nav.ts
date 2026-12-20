@@ -95,6 +95,7 @@ export function breadcrumbOf(route: Route): { workspace: string; page: string } 
 /** Keep only a parsed route, never the full URL, search string, form state or a mounted page. */
 export function tabHref(route: Route): string {
   const home = navEntries[route.page].href;
+  if (route.page === 'crossex' && route.contracts) return home + '/' + route.contracts;
   if (route.page === 'native-spread' && route.pair) return nativeSpreadHref(route.pair);
   if (route.page === 'native-accounts' && route.venue) return home + '/' + route.venue;
   if (route.page === 'token-regime' && route.tokenId) return home + '/' + route.tokenId;

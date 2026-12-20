@@ -141,6 +141,8 @@ test('catalog 保留原五所与扩展行情，过滤不支持的报价币、保
   ]);
   assert.equal(filtered[0].supportCross, true);
   assert.equal(filtered[3].supportCross, false);
+  assert.equal(filtered[3].tag, 'xyz');
+  assert.equal(filterCatalogRows([{ ...sample[0], tag: '' }])[0]?.tag, '');
 
   let calls = 0;
   let fail = false;

@@ -1,14 +1,16 @@
 import './crossex.css';
 import { lazy, Suspense, useState } from 'react';
 import { KeyRound, RefreshCw } from 'lucide-react';
-import { isMakerMode, MAKER_DUST_MS, MAKER_TTL_MS, usesMarketHedge, type ShortVenue, type State } from '../../../src/crossex/types.ts';
-import { accountLevFor, baseCoinOf, formatLegShort, formatPairLabel, isLegacyExecution, quoteCoinOf, resolveRoleSpecs } from '../../../src/crossex/pair.ts';
+import { isMakerMode, MAKER_DUST_MS, MAKER_TTL_MS, usesMarketHedge, type CatalogResponse, type PairConfig, type ShortVenue, type State } from '../../../src/crossex/types.ts';
+import { accountLevFor, baseCoinOf, formatLegShort, isLegacyExecution, quoteCoinOf, resolveRoleSpecs } from '../../../src/crossex/pair.ts';
 import Decimal from '../../../src/vendor/decimal.mjs';
 import { PendingLeverage, Positions } from './CrossExAccount.tsx';
 import { Dividend, Quotes, Risk } from './CrossExMarket.tsx';
 import { CrossExPairBar } from './CrossExPairBar.tsx';
-import { availableToCloseForPair, closeSwitchPatch, type Draft, estimateAmountDisplay, estimateDraftBatchUsd, modeLabel, num, previewLimits, summary, switchToQuantityPatch, toClose, VENUE } from './crossex-form.ts';
+import { availableToCloseForPair, closeSwitchPatch, type Draft, estimateAmountDisplay, estimateDraftBatchUsd, modeLabel, num, previewLimits, shareUnit, summary, switchToQuantityPatch, toClose, VENUE } from './crossex-form.ts';
 import { useCrossEx, type CrossExVM } from './use-crossex.ts';
+import { entrySymbols, resolveEntry } from './crossex-entry.ts';
+import { useLiveResource } from '../use-live-resource.ts';
 import { clock } from '../labels.ts';
 import { LazyBoundary } from '../LazyBoundary.tsx';
 import { Callout, StatePanel, TableEmpty } from '../StateViews.tsx';
@@ -49,6 +51,9 @@ function Ticket({ state, vm }: { state: State; vm: CrossExVM }) {
   const canClose = availableToCloseForPair(state, activePair);
   const errors = p?.waitForSpread || vm.busyJob ? [] : [...new Set(p?.errors ?? [])];
   const legABase = baseCoinOf(activePair.legA.symbol) ?? 'KORU';
+  const equityUnits = shareUnit(legABase);
+  const sizeUnit = equityUnits ? '股' : legABase;
+  const emptyAmount = amount && !draft.amount.trim();
   const legAQuote = quoteCoinOf(activePair.legA.symbol) ?? 'USDT';
   const notionalPair = !isLegacyPair && activePair.ratioMode === 'notional';
   const isolatedLeg = !isLegacyPair && (
@@ -61,7 +66,7 @@ function Ticket({ state, vm }: { state: State; vm: CrossExVM }) {
     : null;
   function field(key: TextField, label: string, unit: string) {
     return <label>{label}<span className="cx-control">
-      <input maxLength={22} inputMode={key === 'spreadBps' ? 'text' : 'decimal'} value={draft[key]} onChange={event => edit({ [key]: event.target.value })} />
+      <input maxLength={22} inputMode={key === 'spreadBps' ? 'text' : 'decimal'} value={draft[key]} placeholder={key === 'amount' ? '输入金额' : undefined} onChange={event => edit({ [key]: event.target.value })} />
       <span>{unit}</span>
     </span></label>;
   }
@@ -87,7 +92,7 @@ function Ticket({ state, vm }: { state: State; vm: CrossExVM }) {
     draft, pair: activePair, market: state.market, account: state.account, preview,
     plan: estimate?.plan, pricing: p,
   }) : null;
-  return <section className="panel cx-ticket">
+  return <section className="panel cx-ticket" tabIndex={-1}>
     <div className="panel-heading"><h2>双腿委托{vm.busyJob ? '草稿' : ''}</h2><small className={live ? 'cx-warn' : 'muted'}>{live ? '实盘' : '公开试算'} · {modeLabel(draft.mode, draft.short, undefined, makerLeg, activePair)}</small></div>
     <form
       className="panel-body cx-ticket-form"
@@ -103,16 +108,13 @@ function Ticket({ state, vm }: { state: State; vm: CrossExVM }) {
       }}
     >
       <fieldset disabled={busy} aria-label="委托参数">
-        <div className="cx-seg">
+        <div className="cx-seg cx-action">
           <button type="button" aria-pressed={opening} onClick={() => { if (!opening) edit({ action: 'open', unit: 'amount', qty: '' }); }}>开仓</button>
           <button type="button" aria-pressed={!opening} onClick={() => { if (opening) edit(closeSwitchPatch(state, draft, activePair)); }}>只减平仓</button>
         </div>
-        {isLegacyPair ? <div className="cx-line"><b>多 Gate / 空腿</b>
+        {isLegacyPair && <div className="cx-line"><b>空腿交易所</b>
           <div className="cx-seg">{(['BINANCE', 'OKX'] as const).map(v =>
             <button key={v} type="button" aria-pressed={draft.short === v} onClick={() => setShort(v)}>{VENUE[v]}</button>)}</div>
-        </div> : <div className="cx-line">
-          <b>{formatLegShort(activePair.legA)} + {formatLegShort(activePair.legB)}</b>
-          <small className="muted">1:{activePair.ratio} {notionalPair ? '名义比例' : '等股比例'}</small>
         </div>}
         {isolatedLeg && <Callout tone="warning">所选组合含逐仓合约，仅逐仓、不与全仓互抵保证金。</Callout>}
         <div className="cx-seg" role="group" aria-label="执行模式">
@@ -139,51 +141,51 @@ function Ticket({ state, vm }: { state: State; vm: CrossExVM }) {
             >{formatLegShort(activePair.legB)}</button>
           </div>
         </div>}
-        {rpiHint && <small className="muted">{rpiHint}</small>}
+        {maker && rpiHint && <small className="muted">{rpiHint}</small>}
         {maker && <small className="muted">在 {formatLegShort(makerSpec)} 挂{draft.mode === 'maker' ? '普通限价单（POC），无需 RPI 权限。' : ' RPI 单，需 RPI 做市权限。'}拒单不换模式，成交后立即在 {formatLegShort(hedgeSpec)} {marketHedge ? '市价对冲（无保护限价）' : '限价 IOC 对冲'}，单次挂单最长 {MAKER_TTL_MS / 1000} 秒{isLegacyExec ? `，零头最多累计 ${MAKER_DUST_MS / 1000} 秒` : '（REST 轮询核单，无批内 WS 追价）'}。</small>}
         <div className="cx-line">
           {opening ? <div className="cx-seg">
             <button type="button" aria-pressed={amount} onClick={() => edit({ unit: 'amount' })}>按金额折算</button>
-            <button type="button" aria-pressed={!amount} onClick={() => { if (amount) edit(switchToQuantityPatch(draft, state.market, state.account, preview)); }}>按股数</button>
-          </div> : <button type="button" className="button secondary" disabled={!canClose} onClick={() => edit({ qty: canClose })}>全部可平 {canClose || '—'} 股</button>}
+            <button type="button" aria-pressed={!amount} onClick={() => { if (amount) edit(switchToQuantityPatch(draft, state.market, state.account, preview)); }}>{equityUnits ? '按股数' : '按数量'}</button>
+          </div> : <button type="button" className="button secondary" disabled={!canClose} onClick={() => edit({ qty: canClose })}>全部可平 {canClose || '—'} {sizeUnit}</button>}
           <div className="cx-seg">
             <button type="button" aria-pressed={!draft.timed} onClick={() => edit({ timed: false })}>单次</button>
             <button type="button" aria-pressed={draft.timed} onClick={() => edit({ timed: true })}>分时</button>
           </div>
         </div>
-        {amount ? field('amount', isLegacyExec ? '每腿参考金额' : '主腿参考金额', isLegacyExec ? 'USDT' : 'USD') : field('qty', isLegacyExec ? '每腿总股数' : '主腿总股数', legABase)}
-        {amountDisplay && <small className="muted">{amountDisplay.totalLead} <b>{amountDisplay.totalQty}</b> {amountDisplay.totalUnit}{amountDisplay.totalSuffix}</small>}
-        {draft.timed && <div className="cx-two">{amount ? field('sliceAmount', '每批上限', isLegacyExec ? 'USDT' : 'USD') : field('slice', '每批上限', '股')}{field('intervalSec', '批次间隔', '秒')}</div>}
-        {amountDisplay && draft.timed && <small className="muted">{amountDisplay.batchLead} <b>{amountDisplay.batchQty}</b> {amountDisplay.batchUnit}{amountDisplay.batchSuffix}</small>}
+        {amount ? field('amount', isLegacyExec ? '每腿参考金额' : '主腿参考金额', isLegacyExec ? 'USDT' : 'USD') : field('qty', isLegacyExec ? '每腿总股数' : equityUnits ? '主腿总股数' : '主腿总数量', legABase)}
+        {!emptyAmount && amountDisplay && <small className="muted">{amountDisplay.totalLead} <b>{amountDisplay.totalQty}</b> {amountDisplay.totalUnit}{amountDisplay.totalSuffix}</small>}
+        {draft.timed && <div className="cx-two">{amount ? field('sliceAmount', '每批上限', isLegacyExec ? 'USDT' : 'USD') : field('slice', '每批上限', sizeUnit)}{field('intervalSec', '批次间隔', '秒')}</div>}
+        {!emptyAmount && amountDisplay && draft.timed && <small className="muted">{amountDisplay.batchLead} <b>{amountDisplay.batchQty}</b> {amountDisplay.batchUnit}{amountDisplay.batchSuffix}</small>}
         {notionalPair ? field('slippageBps', maker && !marketHedge ? '对冲滑点上限' : '单腿滑点上限', 'bp') : <div className="cx-two">{field('spreadBps', '最低价差', 'bp')}{field('slippageBps', marketHedge ? '挂单前对冲滑点上限' : maker ? '对冲滑点上限' : '单腿滑点上限', 'bp')}</div>}
         {!live && <div className="cx-two">{field('gateLeverage', isLegacyPair ? 'Gate 模拟杠杆' : '主腿模拟杠杆', '×')}{field('shortLeverage', isLegacyPair ? '空腿模拟杠杆' : '对冲腿模拟杠杆', '×')}</div>}
         <details className="cx-advanced">
-          <summary>高级选项（费率 / 股息 / 模拟本金）</summary>
+          <summary>费率{!live || isLegacyExec ? '与模拟参数' : '假设'}</summary>
           <div className="cx-advanced-body">
             {!live && field('capital', '模拟本金', 'USDT')}
-            <div className="cx-two">{field('feeBps', '每腿单程费率假设', 'bp')}{field('dividend', '每股股息差假设', legAQuote)}</div>
+            <div className="cx-two">{field('feeBps', '每腿单程费率假设', 'bp')}{(isLegacyExec || draft.dividend !== '0') && field('dividend', '每股股息差假设', legAQuote)}</div>
           </div>
         </details>
       </fieldset>
-      <div className="cx-line">
+      {emptyAmount ? <small className="muted">填入金额后，按本批深度试算成交均价与费用。</small> : <div className="cx-line cx-estimate">
         <span>预计 {p?.batches ?? '—'} 批{batchUsd !== null ? ` · 单批约 $${num(batchUsd, 2)}` : ''}</span>
         <span>{notionalPair ? '配比偏差' : marketHedge ? '预估吃单价差' : '限价最差价差'} <b>{num(p?.worstBps, 2)} bp</b></span>
-      </div>
+      </div>}
       {maker && !preview && previewMakerPx && previewHedgePx && p && p.expiresAt > now && !p.errors.length && !vm.unavailable &&
         <div className="cx-line"><span>试算挂单价 <b>{previewMakerPx}</b> {quoteCoinOf(makerSpec.symbol) ?? 'USD'}</span><span>{marketHedge ? <>{VENUE[draft.short]} 市价对冲（末档参考 <b>{previewHedgePx}</b> USDT）</> : <>{formatLegShort(hedgeSpec)} IOC 保护价 <b>{previewHedgePx}</b> {quoteCoinOf(hedgeSpec.symbol) ?? 'USD'}</>}</span></div>}
-      {live && <div className="cx-line"><span>可用 <b>{num(state.account?.available, 2)} USD</b></span>
+      {live && <div className="cx-line cx-leverage"><span>可用 <b>{num(state.account?.available, 2)} USD</b></span>
         <span>当前杠杆 <b>{levA}× / {levB}×</b></span></div>}
       {!vm.busyJob && p?.waitForSpread && <Callout tone="warning">价差未达。启动后按间隔复查，满 24 小时仍未达时暂停。</Callout>}
-      {!vm.busyJob && !vm.switchingShort && (estimate?.error || errors.length > 0) && <Callout tone="warning">{estimate?.error || errors.join(' · ')}</Callout>}
+      {!emptyAmount && !vm.busyJob && !vm.switchingShort && (estimate?.error || errors.length > 0) && <Callout tone="warning">{estimate?.error || errors.join(' · ')}</Callout>}
       {deny && !errors.includes(deny) && (vm.switchingShort || deny !== estimate?.error) && <small className="muted">{deny}</small>}
       {preview ? <div className="cx-preview">
         <b>实盘预览 · {remaining > 0 ? '剩余 ' + remaining + ' 秒' : '已失效，请重新预览'}</b>
         <p className="cx-pre">{summary(preview.plan)}</p>
         {opening && vm.existingQty && <p>{isLegacyPair
           ? `当前持仓 ${vm.existingQty} 股，本次开仓 ${preview.plan.qty} 股，完成后每腿合计 ${new Decimal(vm.existingQty).plus(preview.plan.qty).toFixed()} 股。`
-          : `当前主腿持仓 ${vm.existingQty} 股，本次开仓 ${preview.plan.qty} 股，完成后主腿合计 ${new Decimal(vm.existingQty).plus(preview.plan.qty).toFixed()} 股。`}</p>}
+          : `当前主腿持仓 ${vm.existingQty} ${sizeUnit}，本次开仓 ${preview.plan.qty} ${sizeUnit}，完成后主腿合计 ${new Decimal(vm.existingQty).plus(preview.plan.qty).toFixed()} ${sizeUnit}。`}</p>}
         <p>{previewLimits(preview)}</p>
-        {isMakerMode(preview.plan.mode) && <p>{isLegacyExecution(preview.plan) ? '每次重新挂单前按最新盘口定价。' : '单笔挂单最长 45 秒，超时或停止自动撤单（无批内 WS 追价）。'}单批最多可能有 {preview.plan.slice} 股（锚定主腿）尚未对冲，{usesMarketHedge(preview.plan) ? 'Binance 市价对冲无保护限价，极端行情下成交价可能偏离预估；对冲未足额成交、深度不足或零头不足起订时可能留下残腿。' : 'IOC 部分成交或零头不足起订时可能留下残腿。'}</p>}
+        {isMakerMode(preview.plan.mode) && <p>{isLegacyExecution(preview.plan) ? '每次重新挂单前按最新盘口定价。' : '单笔挂单最长 45 秒，超时或停止自动撤单（无批内 WS 追价）。'}单批最多可能有 {preview.plan.slice} {sizeUnit}（锚定主腿）尚未对冲，{usesMarketHedge(preview.plan) ? 'Binance 市价对冲无保护限价，极端行情下成交价可能偏离预估；对冲未足额成交、深度不足或零头不足起订时可能留下残腿。' : 'IOC 部分成交或零头不足起订时可能留下残腿。'}</p>}
         <p>可用保证金 {num(preview.account.available, 2)}，挂单 IM {num(preview.pricing.orderIM, 2)} {isLegacyPair ? 'USDT' : 'USD'}。</p>
         {opening && <p>含缓冲所需保证金 {num(preview.pricing.requiredMargin, 2)} {isLegacyPair ? 'USDT' : 'USD'}。</p>}
         <div className="toolbar">
@@ -223,9 +225,34 @@ function HistorySection({
   </details>;
 }
 
-export function CrossExPage({ onExpired, retired }: { onExpired: () => void; retired: boolean }) {
+type PageProps = { onExpired: () => void; retired: boolean };
+
+export function CrossExPage({ contracts, ...props }: PageProps & { contracts?: string }) {
+  const symbols = contracts && entrySymbols(contracts);
+  const catalog = useLiveResource<CatalogResponse>(symbols ? '/api/crossex/catalog?q=' + symbols[0].base + '&limit=200' : '', {
+    enabled: !!symbols, intervalMs: null, timeoutMs: 20_000, onExpired: props.onExpired,
+  });
+  if (!contracts) return <CrossExDesk {...props} />;
+  let detail = catalog.error?.message;
+  if (symbols && catalog.data) {
+    try {
+      const pair = resolveEntry(symbols, catalog.data);
+      return <CrossExDesk {...props} initialPair={pair} />;
+    } catch (error) { detail = (error as Error).message; }
+  }
+  if (symbols && catalog.status === 'loading') return <StatePanel kind="loading" title="正在核对 CrossEx 两腿合约…" />;
+  return <StatePanel kind="error" title="无法带入 CrossEx 组合" detail={detail ?? '请核对两腿的交易所、标的和计价币'}>
+    <div className="toolbar">
+      {symbols && <button type="button" className="button secondary" onClick={() => void catalog.refresh()}>重试</button>}
+      <a className="button secondary" href="?monitor=perpetual#/monitor">返回合约价差</a>
+      <a className="button secondary" href="#/crossex">打开默认组合</a>
+    </div>
+  </StatePanel>;
+}
+
+function CrossExDesk({ onExpired, retired, initialPair }: PageProps & { initialPair?: PairConfig }) {
   const [historyOpen, setHistoryOpen] = useState(false);
-  const vm = useCrossEx(onExpired, retired, historyOpen);
+  const vm = useCrossEx(onExpired, retired, historyOpen, initialPair);
   const [settings, setSettings] = useState(false);
   const { state, busy, resource: { status, error, refresh }, banner, now } = vm;
   if (!state) {
@@ -235,21 +262,23 @@ export function CrossExPage({ onExpired, retired }: { onExpired: () => void; ret
     </StatePanel>;
   }
   const pricing = vm.estimate?.pricing ?? null;
-  const pageTitle = vm.isLegacyPair ? 'KORU / USDT' : formatPairLabel(vm.activePair);
   return <div className="cx-desk">
-    <header className="cx-header">
-      <div className="toolbar"><h1>{pageTitle}</h1><span>Gate CrossEx · {vm.isLegacyPair ? '等股对冲' : '通用跨所双腿'}</span></div>
-      <div className="toolbar">
+    <CrossExPairBar pair={vm.activePair} disabled={busy || vm.busyJob} onSelect={vm.selectPair}>
+      <div className="toolbar cx-account-tools">
         {vm.switchingShort ? <small className="cx-warn" role="status">切换中…</small>
           : vm.loadingHistory ? <small className="cx-warn" role="status">读取记录…</small> : null}
         <small>快照 {clock(state.now)}</small>
+        {!vm.marketOnly && <button type="button" className="button secondary cx-jump" onClick={() => {
+          const ticket = document.querySelector<HTMLElement>('.cx-ticket');
+          ticket?.focus({ preventScroll: true });
+          ticket?.scrollIntoView({ block: 'start' });
+        }}>去委托</button>}
         <button type="button" className="button secondary" disabled={busy} onClick={() => void refresh()}><RefreshCw size={14} aria-hidden="true" />刷新</button>
         <button type="button" className="button secondary" aria-expanded={settings} onClick={() => setSettings(!settings)}>
           <KeyRound size={14} aria-hidden="true" />{state.configured ? '账户与杠杆' : '连接账户'}
         </button>
       </div>
-    </header>
-    <CrossExPairBar pair={vm.activePair} disabled={busy || vm.busyJob} onSelect={vm.selectPair} />
+    </CrossExPairBar>
     {vm.marketOnly && <Callout tone="info">当前组合仅供查看行情，未开放下单、调整杠杆和调仓。切换行情不会更改已保存的自动调仓设置。</Callout>}
     <DomainTradeRecovery key={state.sessionScope} domain="crossex" sessionScope={state.sessionScope}
       onAcknowledged={() => void refresh()} onSeal={busy || vm.unavailable ? undefined : vm.seal} />
@@ -274,12 +303,12 @@ export function CrossExPage({ onExpired, retired }: { onExpired: () => void; ret
       </LazyBoundary>
     )}
     <div className={vm.marketOnly ? 'cx-market-only' : 'cx-grid'}>
-      <Quotes key={state.sessionScope} market={state.market} pricing={pricing} now={now} preview={vm.preview}
+      <Quotes emptyAmount={vm.draft.action === 'open' && vm.draft.unit === 'amount' && !vm.draft.amount.trim()} key={state.sessionScope} market={state.market} pricing={pricing} now={now} preview={vm.preview}
         short={vm.draft.short} feeBps={vm.estimate?.plan?.feeBps} retired={retired} pair={vm.activePair} />
       {!vm.marketOnly && <>
         <Ticket vm={vm} state={state} />
         <Risk market={state.market} pricing={pricing} now={now} live={!!state.account} busyJob={vm.busyJob} existingQty={vm.existingQty} pair={vm.activePair} />
-        <Dividend pricing={pricing} />
+        {vm.isLegacyExec && <Dividend pricing={pricing} />}
       </>}
     </div>
     {state.configured && <HistorySection state={state} open={historyOpen} onToggle={setHistoryOpen} onExpired={onExpired} />}

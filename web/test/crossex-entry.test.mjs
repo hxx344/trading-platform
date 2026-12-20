@@ -1,0 +1,103 @@
+import assert from 'node:assert/strict';
+import { test } from 'node:test';
+import { parseRoute } from '../src/route-parse.ts';
+import { tabHref } from '../src/workspace-nav.ts';
+import { entrySymbols, resolveEntry } from '../src/crossex/crossex-entry.ts';
+import { entryDraft, activePairOfDraft, DEFAULT_DRAFT, STATE_PATH } from '../src/crossex/crossex-form.ts';
+import { prepareCrossExImport } from '../src/monitor-perpetual/crossex-import.ts';
+import { isTradingPair } from '../../src/crossex/pair.ts';
+
+const now = 1_800_000_000_000;
+const options = { now, staleAfterMs: 10_000, priceMode: 'book', opportunityKind: 'spread' };
+function leg(exchange, symbol, extra = {}) {
+  return { exchange, symbol, base: 'BTC', rawBase: 'BTC', quoteCurrency: 'USDT', multiplier: 1, assetClass: 'crypto',
+    identitySource: 'fixture', bid: 99, ask: 100, mark: 100, bidAskAt: now, receivedAt: now, markAt: now,
+    fundingAt: now, fundingRate: 0.001, fundingIntervalHours: 8, ...extra };
+}
+const long = leg('binance', 'BTCUSDT'), short = leg('bybit', 'BTCUSDT');
+const row = { base: 'BTC', long, short };
+function prepare(overrides = {}, controls = {}) {
+  return prepareCrossExImport({ ...row, ...overrides }, { ...options, ...controls });
+}
+const live = items => ({ items, stale: false, error: null });
+
+test('CrossEx 方向随行，原生账户独立，标签只记合约；新草稿不带金额', () => {
+  assert.deepEqual(parseRoute('#/crossex'), { page: 'crossex' });
+  assert.equal(entryDraft(), DEFAULT_DRAFT);
+  for (const reversed of [false, true]) {
+    const selection = prepare(reversed ? { long: short, short: long } : {}, { connected: false });
+    const route = parseRoute(selection.href);
+    assert.equal(tabHref(route), selection.href);
+    const legs = entrySymbols(route.contracts);
+    const pair = resolveEntry(legs, live([...legs].reverse()));
+    assert.equal(pair.legA.venue, reversed ? 'BYBIT' : 'BINANCE');
+    assert.equal(pair.legB.venue, reversed ? 'BINANCE' : 'BYBIT');
+    assert.equal(pair.legA.side, 'LONG');
+    assert.equal(pair.legB.side, 'SHORT');
+    assert.equal(pair.ratioMode, 'qty');
+    assert.equal(pair.ratio, '1');
+    assert.equal(entryDraft(pair).amount, '');
+    assert.equal(entryDraft(pair).qty, '');
+    assert.equal(isTradingPair(pair), true);
+  }
+});
+
+test('Gate 多 OKX 空 KORU 股份保留方向和旧预设，未核实股票和同名币拒绝', () => {
+  const stock = { base: 'EQUITY:KORU', rawBase: 'KORU', assetClass: 'equity' };
+  const input = { base: stock.base, long: leg('gate', 'KORU_USDT', stock), short: leg('okx', 'KORU-USDT-SWAP', stock) };
+  const { href } = prepare(input);
+  assert.equal(href, '#/crossex/GATE_FUTURE_KORU_USDT/OKX_FUTURE_KORU_USDT');
+  const legs = entrySymbols(parseRoute(href).contracts);
+  const draft = entryDraft(resolveEntry(legs, live(legs)));
+  assert.equal(draft.short, 'OKX');
+  assert.match(STATE_PATH(draft.short, false, activePairOfDraft(draft)), /pair=gate-okx-koru-1x/);
+  assert.equal(prepare({ ...input, short: { ...input.short, assetClass: 'crypto' } }).href, null);
+  assert.equal(prepare({ long: { ...long, assetClass: 'equity' }, short: { ...short, assetClass: 'equity' } }).href, null);
+});
+
+test('按原合约与结算币映射，Bybit USDC、HL 主盘与只读行情分别核对', () => {
+  const usdc = leg('bybit', 'BTCPERP', { quoteCurrency: 'USDC', settlementCurrency: 'USDC' });
+  const hl = leg('hyperliquid', 'BTC', { settlementCurrency: 'USDC' });
+  const selected = prepare({ long: usdc, short: hl });
+  assert.equal(selected.href, '#/crossex/BYBIT_FUTURE_BTC_USDC/HYPERLIQUID_FUTURE_BTC_USDC');
+  const legs = entrySymbols(parseRoute(selected.href).contracts);
+  for (const tag of [undefined, 'xyz', 'io']) assert.throws(() => resolveEntry(legs, live([legs[0], { ...legs[1], tag }])));
+  assert.equal(isTradingPair(resolveEntry(legs, live([legs[0], { ...legs[1], tag: '' }]))), true);
+  for (const other of [
+    leg('kraken', 'PF_XBTUSD', { quoteCurrency: 'USD', settlementCurrency: 'USD', collateralCurrency: 'MULTI' }),
+    leg('aster', 'BTCUSDT'), leg('lighter', 'BTC', { quoteCurrency: 'USDC' }),
+    leg('deribit', 'BTC_USDC-PERPETUAL', { quoteCurrency: 'USDC' }),
+  ]) {
+    const result = prepare({ short: other });
+    assert.equal(result.marketOnly, true);
+    const symbols = entrySymbols(parseRoute(result.href).contracts);
+    assert.equal(isTradingPair(resolveEntry(symbols, live(symbols))), false);
+  }
+});
+
+test('拒绝过期、未来、资料不全、倍率或不匹配合约，资金费榜复查费率', () => {
+  for (const invalid of [
+    { bidAskAt: now - 10001 }, { bidAskAt: now + 5001 }, { receivedAt: now - 10001 }, { bid: null },
+    { multiplier: 1000 }, { identitySource: '' }, { contractKind: 'quanto' }, { comparable: false }, { delisting: true },
+    { delistingAt: now + 1 }, { rawBase: 'ETH' }, { symbol: 'ETHUSDT' }, { base: 'ETH' }, { exchange: 'binance' },
+    { exchange: 'variational' }, { settlementCurrency: 'USDC' }, { quoteCurrency: 'USDC' },
+    { exchange: 'okx', symbol: 'BTC-USDC-SWAP', quoteCurrency: 'USDC' },
+    { exchange: 'hl-xyz', symbol: 'xyz:BTC' },
+  ]) assert.equal(prepare({ short: { ...short, ...invalid } }).href, null, JSON.stringify(invalid));
+  assert.equal(prepare({}, { now: now + 10001 }).href, null);
+  assert.equal(prepare({ long: { ...long, markAt: now - 10001 } }, { priceMode: 'mark' }).href, null);
+  assert.equal(prepare({ short: { ...short, fundingAt: now - 300001 } }, { opportunityKind: 'funding' }).href, null);
+  assert.ok(prepare({}, { opportunityKind: 'funding' }).href);
+});
+
+test('跨所地址禁止夹带参数，目录陈旧、缺失、重复或身份冲突不回落', () => {
+  const { href } = prepare();
+  for (const extra of ['?amount=1000', '/open', '/']) assert.equal(parseRoute(href + extra).page, 'overview');
+  assert.equal(entrySymbols('GATE_FUTURE_ETH_USDT/BYBIT_FUTURE_BTC_USDT'), null);
+  assert.equal(entrySymbols('GATE_FUTURE_ETH_USDT/GATE_FUTURE_ETH_USDC'), null);
+  const legs = entrySymbols(parseRoute(href).contracts);
+  for (const catalog of [{ ...live(legs), stale: true }, live([legs[0]]), live([...legs, legs[0]]),
+    live([legs[0], { ...legs[1], quote: 'USDC' }]), live([legs[0], { ...legs[1], venue: 'GATE' }])]) {
+    assert.throws(() => resolveEntry(legs, catalog));
+  }
+});

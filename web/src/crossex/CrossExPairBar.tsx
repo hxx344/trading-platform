@@ -1,53 +1,58 @@
-import { lazy, Suspense, useState } from 'react';
-import { Plus } from 'lucide-react';
-import { PAIR_PRESETS, pairKey, samePair } from '../../../src/crossex/pair.ts';
+import { lazy, Suspense, useState, type ReactNode } from 'react';
+import { ChevronDown, SlidersHorizontal } from 'lucide-react';
+import { baseCoinOf, PAIR_PRESETS, pairKey, quoteCoinOf, samePair } from '../../../src/crossex/pair.ts';
 import type { PairConfig } from '../../../src/crossex/types.ts';
 import { LazyBoundary } from '../LazyBoundary.tsx';
+import { VENUE } from './crossex-form.ts';
 
 const CrossExCustomPairPanel = lazy(() => import('./CrossExCustomPairPanel.tsx').then(m => ({ default: m.CrossExCustomPairPanel })));
 
-export function CrossExPairBar({
-  pair,
-  disabled,
-  onSelect,
-}: {
+export function CrossExPairBar({ pair, disabled, onSelect, children }: {
   pair: PairConfig;
   disabled: boolean;
   onSelect: (next: PairConfig) => void;
+  children: ReactNode;
 }) {
-  const [open, setOpen] = useState(false);
-  const isPreset = PAIR_PRESETS.some(p => samePair(p, pair));
+  const [open, setOpen] = useState<'presets' | 'custom' | null>(null);
+  const { legA, legB } = pair;
+  const sameBase = baseCoinOf(legA.symbol) === baseCoinOf(legB.symbol);
+  const sameQuote = quoteCoinOf(legA.symbol) === quoteCoinOf(legB.symbol);
+  const title = sameBase && sameQuote ? baseCoinOf(legA.symbol) + ' / ' + quoteCoinOf(legA.symbol)
+    : [legA, legB].map(leg => baseCoinOf(leg.symbol) + (sameQuote ? '' : '/' + quoteCoinOf(leg.symbol))).join(' × ');
 
-  return <section className="cx-pairbar" aria-label="双腿组合切换">
-    <div className="cx-preset-row">
-      {PAIR_PRESETS.map(p => (
-        <button
-          key={p.id}
-          type="button"
-          className="cx-preset-pill"
-          disabled={disabled}
-          aria-pressed={samePair(p, pair)}
-          onClick={() => { setOpen(false); onSelect(p); }}
-        >
-          {p.label}
-        </button>
-      ))}
-      <button
-        type="button"
-        className="cx-preset-pill"
-        disabled={disabled}
-        aria-pressed={open || !isPreset}
-        onClick={() => setOpen(prev => !prev)}
-      >
-        <Plus size={12} aria-hidden="true" /> 自定义
+  return <header className="cx-header" aria-label="双腿组合切换">
+    <div className="cx-instrument">
+      <h1>{title}</h1>
+      {[legA, legB].map(leg => <span key={leg.symbol} className={leg.side === 'LONG' ? 'cx-up' : 'cx-down'}>
+        <b>{leg.side === 'LONG' ? '多' : '空'}</b> {VENUE[leg.venue]}{!sameBase && ' ' + baseCoinOf(leg.symbol)}
+      </span>)}
+      <small>1:{pair.ratio} {pair.ratioMode === 'notional' ? '名义' : '数量'}</small>
+    </div>
+    <div className="toolbar cx-pair-tools">
+      <button className="button secondary" type="button" disabled={disabled} aria-expanded={open === 'presets'}
+        onClick={() => setOpen(open === 'presets' ? null : 'presets')}>
+        切换组合 <ChevronDown size={14} aria-hidden="true" />
+      </button>
+      <button type="button" className="button secondary" disabled={disabled} aria-expanded={open === 'custom'}
+        onClick={() => setOpen(open === 'custom' ? null : 'custom')}>
+        <SlidersHorizontal size={14} aria-hidden="true" /> 自定义
       </button>
     </div>
-    {open && (
-      <LazyBoundary what="自定义双腿选择器" className="panel-note err" onDismiss={() => setOpen(false)} dismissLabel="关闭">
+    {children}
+    {open === 'presets' && <div className="cx-preset-row">
+      {PAIR_PRESETS.map(p => (
+        <button key={p.id} type="button" disabled={disabled} aria-pressed={samePair(p, pair)}
+          onClick={() => { setOpen(null); onSelect(p); }}>{p.label}</button>
+      ))}
+    </div>}
+    {open === 'custom' && (
+      <LazyBoundary what="自定义双腿选择器" className="panel-note err" onDismiss={() => setOpen(null)} dismissLabel="关闭">
         <Suspense fallback={<small className="muted" role="status">正在载入自定义组合目录…</small>}>
-          <CrossExCustomPairPanel key={pairKey(pair)} pair={pair} onSelect={onSelect} onClose={() => setOpen(false)} />
+          <fieldset className="cx-picker" disabled={disabled}>
+            <CrossExCustomPairPanel key={pairKey(pair)} pair={pair} onSelect={onSelect} onClose={() => setOpen(null)} />
+          </fieldset>
         </Suspense>
       </LazyBoundary>
     )}
-  </section>;
+  </header>;
 }

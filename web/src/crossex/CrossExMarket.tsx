@@ -1,3 +1,4 @@
+import Decimal from '../../../src/vendor/decimal.mjs';
 import type { ReactNode } from 'react';
 import type { Quote, Market } from '../../../src/crossex/market.ts';
 import { baseCoinOf, formatLegShort, isLegacyKoruPair, isTradingPair, legacyKoruSymbol, pairKey, quoteCoinOf, READ_ONLY_MARKET, resolvePair } from '../../../src/crossex/pair.ts';
@@ -41,7 +42,12 @@ function bookTime(at?: number) {
 
 const WS_LIMIT: Partial<Record<Venue, number>> = { GATE: 100, BINANCE: 20, OKX: 5, BYBIT: 50, HYPERLIQUID: 20 };
 
-export function Quotes({ market, pricing, now, short, feeBps, retired, preview, pair }: {
+function topSpread(sell?: string, buy?: string) {
+  return sell && buy ? new Decimal(sell).minus(buy).times(10000).div(buy).toFixed(8) : undefined;
+}
+
+export function Quotes({ market, pricing, now, short, feeBps, retired, preview, pair, emptyAmount }: {
+  emptyAmount: boolean;
   market: Market; pricing: Pricing | null; now: number; short: ShortVenue; feeBps?: string; retired: boolean; preview: Preview | null; pair?: PairConfig;
 }) {
   const isLegacy = !pair || isLegacyKoruPair(pair);
@@ -79,8 +85,8 @@ export function Quotes({ market, pricing, now, short, feeBps, retired, preview, 
     compareDepth(gate.book, rpi.book, hedge.book, next, feeBps ?? '0', legBQty, showRpiB ? legBQty : next);
   const legATitle = !isLegacy && pair ? `${formatLegShort(pair.legA)} · ${quoteCoinOf(pair.legA.symbol) ?? 'USD'}` : 'Gate 普通';
   const legBTitle = !isLegacy && pair ? `${formatLegShort(pair.legB)} · ${quoteCoinOf(pair.legB.symbol) ?? 'USD'}` : VENUE[short];
-  const a = { unit: marketOnly ? baseCoinOf(symA) ?? '' : '股', rest: market.gate };
-  const b = { unit: marketOnly ? baseCoinOf(symB) ?? '' : '股', rest: market.short };
+  const a = { unit: isLegacy ? '股' : baseCoinOf(symA) ?? '', rest: market.gate };
+  const b = { unit: isLegacy ? '股' : baseCoinOf(symB) ?? '', rest: market.short };
   const columns = [
     { ...a, name: legATitle, feed: gate, depth: ordinary, limit: WS_LIMIT[legAVenue], qty: next },
     ...(showRpiA ? [{ ...a, name: 'Gate 含 RPI', feed: rpi, depth: reference, limit: 100, qty: next }] : []),
@@ -91,7 +97,7 @@ export function Quotes({ market, pricing, now, short, feeBps, retired, preview, 
   const currency = isLegacy || !pair ? 'USDT' : quoteCoinOf(pair.legA.symbol);
   const mixed = Boolean(!isLegacy && pair && (!currency || currency !== quoteCoinOf(pair.legB.symbol)));
   const showSpreadRows = isLegacy || (!marketOnly && !mixed && Boolean(
-    pair && pair.ratioMode === 'qty' && Number(pair.ratio) === 1
+    pair && baseCoinOf(symA) === baseCoinOf(symB) && pair.ratioMode === 'qty' && Number(pair.ratio) === 1
     && pair.legA.side === 'LONG' && pair.legB.side === 'SHORT',
   ));
   const skew = showSpreadRows && (regular.skew || (showRpiA && inclusive.skew));
@@ -99,17 +105,33 @@ export function Quotes({ market, pricing, now, short, feeBps, retired, preview, 
   const gateSkew = showRpiCol && gateRefBook && rpi.book && Math.abs(gateRefBook.at - rpi.book.at) > 2000;
   const value = (v?: string | null) => num(v, 2);
   const spread = (v?: string) => v ? value(v) + ' bp' : '—';
+  // 不用一档价格替代深度不足或已过期的批量试算。
+  const bbo = emptyAmount && !preview;
+  const topReady = bbo && showSpreadRows && !switching && !regular.skew && gate.book && hedge.book;
+  const topOpen = topReady ? topSpread(hedge.book?.bids[0]?.[0], gate.book?.asks[0]?.[0]) : undefined;
+  const topClose = topReady ? topSpread(gate.book?.bids[0]?.[0], hedge.book?.asks[0]?.[0]) : undefined;
   const cards = !switching && <div className="cx-two">
     <QuoteCard quote={market.gate} now={time} long={isLegacy || pair?.legA.side === 'LONG'} label={!isLegacy ? legATitle : undefined} />
     <QuoteCard quote={market.short} now={time} long={!isLegacy && pair?.legB.side === 'LONG'} label={!isLegacy ? legBTitle : undefined} />
   </div>;
   return <section className="panel cx-quotes">
     <div className="panel-heading"><h2>双腿盘口</h2>
-      <small className={status ? 'cx-warn' : 'muted'}>{status && '推送' + status + ' · '}{isLegacy ? 'USDT / 股' : marketOnly ? '各腿原计价币 / 标的数量' : '各腿原计价币 / 股'} · 本地时间</small>
+      <small className={status ? 'cx-warn' : 'muted'}>{status && '推送' + status + ' · '}{isLegacy ? 'USDT / 股' : '各腿原计价币 / 标的数量'} · 本地时间</small>
     </div>
+    {showSpreadRows && <div className="cx-spreads">
+      {(['open', 'close'] as const).map(side => {
+        const raw = bbo ? (side === 'open' ? topOpen : topClose) : regular[side]?.spreadBps;
+        return <div key={side} data-spread={side}>
+          <span>{bbo ? '一档参考' : '本批'}{side === 'open' ? '开仓' : '平仓'}价差</span>
+          <strong className={Number(raw) > 0 ? 'cx-up' : Number(raw) < 0 ? 'cx-down' : undefined}>{spread(raw)}</strong>
+          {showRpiA && !bbo && <small>含 RPI <b>{spread(inclusive[side]?.spreadBps)}</b></small>}
+        </div>;
+      })}
+      {!bbo && <div><span>即开即平净额</span><strong>{value(pnl)}</strong><small>{currency} · 已扣手续费</small></div>}
+    </div>}
     {marketOnly && cards}
     <div className="panel-body">
-      {!marketOnly && <div className="cx-line"><b>{previewQty ? '预览首批' : '试算本批'} {next === '0' ? '—' : num(next, 8)} 股{!isLegacy && next !== '0' && nextB ? ` / ${num(nextB, 8)} 股` : ''}</b>
+      {!marketOnly && !bbo && <div className="cx-line"><b>{previewQty ? '预览首批' : '试算本批'} {next === '0' ? '—' : num(next, 8)} {a.unit}{!isLegacy && next !== '0' && nextB ? ` / ${num(nextB, 8)} ${b.unit}` : ''}</b>
         <span>{isLegacy ? `开仓买 Gate、卖 ${VENUE[short]}，平仓反向` : pair ? `${formatLegShort(pair.legA)} + ${formatLegShort(pair.legB)}（1:${pair.ratio} ${pair.ratioMode === 'notional' ? '名义' : '同量'}）` : ''}</span></div>}
       <table className="cx-compare cx-depth" aria-label="双腿盘口对照">
         <thead><tr><th scope="col">原生深度</th>{columns.map(({ name, feed, limit, rest }) =>
@@ -119,22 +141,15 @@ export function Quotes({ market, pricing, now, short, feeBps, retired, preview, 
           </th>)}</tr></thead>
         <tbody>
           {(['bids', 'asks'] as const).map(side => Array.from({ length: marketOnly ? 5 : 1 }, (_, i) =>
-            <tr key={side + i}><th scope="row">{side === 'bids' ? '买' : '卖'}{'一二三四五'[i]}</th>
+            <tr key={side + i} className={'cx-' + side}><th scope="row">{side === 'bids' ? '买' : '卖'}{'一二三四五'[i]}</th>
               {columns.map(({ name, feed, unit }) => <td key={name}>{top(feed.book?.[side][i], unit)}</td>)}
             </tr>))}
           <tr><th scope="row">点差 · bp</th>{columns.map(({ name, depth }) => <td key={name}>{value(depth?.width)}</td>)}</tr>
-          {!marketOnly && (['buyVwap', 'sellVwap'] as const).map(side =>
+          {!marketOnly && !bbo && (['buyVwap', 'sellVwap'] as const).map(side =>
             <tr key={side}><th scope="row">{side === 'buyVwap' ? '买入' : '卖出'}均价</th>
               {columns.map(({ name, depth, qty }) => <td key={name}>
                 {depth && qty !== '0' && !depth[side] ? <span className="cx-warn">深度不足</span> : num(depth?.[side], 6)}
               </td>)}
-            </tr>)}
-          {showSpreadRows && (['open', 'close'] as const).map(side =>
-            <tr key={side} className="cx-pair"><th scope="row">{side === 'open' ? '开仓' : '平仓'}价差</th>
-              <td><b>{spread(regular[side]?.spreadBps)}</b></td>
-              {showRpiA && <td>{spread(inclusive[side]?.spreadBps)}</td>}
-              <td className="muted">{side === 'open' ? '卖出开空' : '买入平空'}</td>
-              {showRpiB && <td className="muted">—</td>}
             </tr>)}
           {!marketOnly && notionalPair && <tr className="cx-pair"><th scope="row">配比偏差</th>
             <td colSpan={columns.length}><b>{!switching && !expired && pricing?.worstBps ? `${num(pricing.worstBps, 2)} bp` : '—'}</b> <small className="muted">（异标的按名义比例 1:{pair?.ratio} 核对，非绝对价差）</small></td>
@@ -146,17 +161,13 @@ export function Quotes({ market, pricing, now, short, feeBps, retired, preview, 
       {expired && <small className="cx-warn">本批试算快照已过期，等待状态刷新。</small>}
       {showRpiCol && <small className="muted">含 RPI 为完整盘口，已含普通量，仅供参考。CrossEx 实盘按普通盘复核。</small>}
     </div>
-    {showSpreadRows && <>
-      <div className="cx-line cx-fee-title"><b>普通盘 · 本批费用与净额</b><span>{currency}</span></div>
-      <div className="cx-metrics cx-summary">
-        <Metric name="开仓手续费" value={value(regular.open?.fee)} />
-        <Metric name="平仓手续费" value={value(regular.close?.fee)} />
-        <Metric name="往返费用" value={value(fee)} />
-        <Metric name="即开即平净额" value={value(pnl)} />
-      </div>
-    </>}
     {!marketOnly && cards}
-    <div className="panel-body"><small className="muted">{marketOnly ? '展示每侧前五档，点差按本腿中间价计算。' : notionalPair ? '异标的名义对冲模式按各腿标记价与实时汇率折算 USD 后核对比例。' : mixed ? '各腿点差按本腿中间价计算。' : '点差按中间价计算，开平价差 =（卖出均价 − 买入均价）÷ 买入均价。净额已扣手续费，不含股息差及资金费。'}</small></div>
+    {showSpreadRows && <details className="cx-fees">
+      <summary>价差口径与费用{!bbo && <span>本批往返 {value(fee)} {currency}</span>}</summary>
+      {!bbo && <div className="cx-line"><span>开仓手续费 {value(regular.open?.fee)} {currency}</span><span>平仓手续费 {value(regular.close?.fee)} {currency}</span></div>}
+      <p>价差按（卖价 − 买价）÷ 买价计算。未填金额时仅参考普通盘买一和卖一，试算时按本批成交均价。点差按中间价计算。净额不含股息差及资金费。</p>
+    </details>}
+    {!showSpreadRows && <div className="panel-body"><small className="muted">{marketOnly ? '展示每侧前五档，点差按本腿中间价计算。' : notionalPair ? '异标的名义对冲模式按各腿标记价与实时汇率折算 USD 后核对比例。' : '各腿点差按本腿中间价计算。'}</small></div>}
   </section>;
 }
 
@@ -171,6 +182,8 @@ export function Risk({ market, pricing, now, live, busyJob, existingQty, pair }:
 }) {
   const { gate, short } = market;
   const isLegacy = !pair || isLegacyKoruPair(pair);
+  const unit = isLegacy ? '股' : '标的数量';
+  const mainUnit = isLegacy ? '股' : baseCoinOf(pair.legA.symbol);
   const risk = (q: Quote) => q === gate ? pricing?.gate : pricing?.short;
   const leverage = (value?: string) => value ? value + '×' : '—';
   const rows: [string, (q: Quote) => ReactNode][] = [
@@ -180,38 +193,40 @@ export function Risk({ market, pricing, now, live, busyJob, existingQty, pair }:
     ['挂单 IM', q => num(risk(q)?.orderIM, 2)],
     ['持仓 IM / MM', q => num(risk(q)?.positionIM, 2) + ' / ' + num(risk(q)?.positionMM, 2)],
     ['可开额度', q => capacity(q, now)],
-    ['单笔限价上限 · 股', q => num(q.rule?.maxLimit, 8)],
-    ['单笔市价上限 · 股', q => num(q.rule?.maxMarket, 8)],
-    ['最小股数 / 步长', q => num(q.rule?.min, 8) + ' / ' + num(q.rule?.step, 8)],
+    ['单笔限价上限 · ' + unit, q => num(q.rule?.maxLimit, 8)],
+    ['单笔市价上限 · ' + unit, q => num(q.rule?.maxMarket, 8)],
+    ['最小数量 / 步长', q => num(q.rule?.min, 8) + ' / ' + num(q.rule?.step, 8)],
     ['最低金额 / 价格步长', q => num(q.rule?.minNotional) + ' / ' + num(q.rule?.tick, 8)],
   ];
   return <section className="panel cx-risk">
-    <div className="panel-heading"><h2>全仓保证金与限额</h2><small className="muted">{existingQty ? '含已有 ' + num(existingQty, 8) + ' 股 · 两腿相加 · ' + (isLegacy ? 'USDT' : 'USD') : '草稿总量 · 两腿相加 · ' + (isLegacy ? 'USDT' : 'USD')}</small></div>
+    <div className="panel-heading"><h2>全仓保证金与限额</h2><small className="muted">{existingQty ? '含已有 ' + num(existingQty, 8) + ' ' + mainUnit + ' · 两腿相加 · ' + (isLegacy ? 'USDT' : 'USD') : '草稿总量 · 两腿相加 · ' + (isLegacy ? 'USDT' : 'USD')}</small></div>
     <div className="cx-metrics">
       <Metric name="挂单初始 IM" value={num(pricing?.orderIM, 2)} />
       <Metric name="持仓初始 IM" value={num(pricing?.positionIM, 2)} />
       <Metric name="维持 MM" value={num(pricing?.positionMM, 2)} />
-      <Metric name="主腿步长 · 股" value={num(pricing?.step, 8)} />
+      <Metric name={'主腿步长 · ' + mainUnit} value={num(pricing?.step, 8)} />
     </div>
     <div className="panel-body">
       {pricing && now >= pricing.expiresAt && <Callout tone="warning">行情、账户或规则已过期，等待下一次刷新。</Callout>}
       {busyJob ? <small className="muted">{existingQty ? '按已有持仓与委托草稿总量试算' : '按委托草稿总量试算'}。任务进度单独核对，未决时不估算剩余保证金。</small>
         : <div className="cx-line"><span>草稿开仓估算（含缓冲）</span><b>{num(pricing?.requiredMargin, 2)} USD</b></div>}
-      <table className="cx-compare">
-        <thead><tr><th>CrossEx 规则</th><th>{!isLegacy && pair ? formatLegShort(pair.legA) : 'Gate 多'}</th><th>{!isLegacy && pair ? formatLegShort(pair.legB) : VENUE[short.venue] + ' 空'}</th></tr></thead>
-        <tbody>{rows.map(([label, show]) => <tr key={label}><th>{label}</th><td>{show(gate)}</td><td>{show(short)}</td></tr>)}</tbody>
-      </table>
-      <small className="muted">未列低容量仅表示未触及平台披露阈值。开仓按限价预留每腿 0.075% × 2（Binance 市价对冲腿按标记价、买一价与吃单末档较高者估算），持仓按标记价另加 0.075%，维持保证金扣除速算额。实际手续费另计。{existingQty ? '名义价值、档位与持仓 IM/MM 按已有持仓与本次开仓合并计算；挂单 IM 与开仓估算仅计本次新增。' : ''}</small>
+      <details className="cx-rules"><summary>查看各腿限额与保证金规则</summary>
+        <table className="cx-compare">
+          <thead><tr><th>CrossEx 规则</th><th>{!isLegacy && pair ? formatLegShort(pair.legA) : 'Gate 多'}</th><th>{!isLegacy && pair ? formatLegShort(pair.legB) : VENUE[short.venue] + ' 空'}</th></tr></thead>
+          <tbody>{rows.map(([label, show]) => <tr key={label}><th>{label}</th><td>{show(gate)}</td><td>{show(short)}</td></tr>)}</tbody>
+        </table>
+        <small className="muted">未列低容量仅表示未触及平台披露阈值。开仓按限价预留每腿 0.075% × 2（Binance 市价对冲腿按标记价、买一价与吃单末档较高者估算），持仓按标记价另加 0.075%，维持保证金扣除速算额。实际手续费另计。{existingQty ? '名义价值、档位与持仓 IM/MM 按已有持仓与本次开仓合并计算；挂单 IM 与开仓估算仅计本次新增。' : ''}</small>
+      </details>
     </div>
   </section>;
 }
 
 export function Dividend({ pricing }: { pricing: Pricing | null }) {
-  return <section className="panel cx-dividend">
-    <div className="panel-heading"><h2>股息差情景 · 全部股数</h2><strong>{num(pricing?.dividendPnl, 2)} USDT</strong></div>
+  return <details className="panel cx-dividend">
+    <summary className="panel-heading"><h2>KORU 股息差情景</h2><strong>{num(pricing?.dividendPnl, 2)} USDT</strong></summary>
     <div className="panel-body">
       <p><a href="https://www.gate.com/zh/help/crossex/functional/103152" target="_blank" rel="noopener noreferrer">Gate 分红规则</a>　<span className="cx-warn">KORU 派息待公告</span>。按输入的每股差额试算，不计入成交收益。</p>
       <p><a href="https://www.binance.com/zh-TC/support/faq/detail/7ced719b5e9a4859a1864c2fe657309f" target="_blank" rel="noopener noreferrer">Binance 豁免 KORU</a>，<a href="https://www.okx.com/zh-hans/help/corporate-actions-handling-mechanism" target="_blank" rel="noopener noreferrer">OKX 豁免杠杆 ETF 现金分红</a>。普通资金费与除息跳空单独核算。</p>
     </div>
-  </section>;
+  </details>;
 }

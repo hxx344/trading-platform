@@ -784,6 +784,16 @@
 .perp-scanner .perp-scanner-table > tbody > tr:not(.perp-detail-row) > td[data-column="tradeEntry"] { text-align: left; }
 .perp-scanner .scanner-trade-entries { display: grid; grid-auto-flow: row; grid-template-columns: 104px; grid-auto-columns: auto; justify-content: start; }
 
+.perp-scanner .scanner-trade-entries:has(.scanner-crossex) {
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: var(--space-xs);
+  min-width: 138px;
+}
+.perp-scanner .scanner-trade-entries:has(.scanner-crossex) .scanner-native-import { justify-items: stretch; }
+.perp-scanner [data-column="tradeEntry"] .scanner-trade-entries:has(.scanner-crossex) button { padding-inline: var(--space-xs); }
+.perp-scanner [data-column="tradeEntry"] .scanner-trade-entries:has(.scanner-crossex) small { width: auto; max-width: 70px; }
+.perp-scanner .scanner-crossex button:not(:disabled) { background: var(--accent-subtle); border-color: var(--accent-border); }
+
 /* —— 本服务补充 —— 资金费模式并入 Variational 与稳定度筛选条、稳定度徽章、详情面板及复用历史图表样式 —— */
 .perp-scanner .scanner-var-bar {
   display: flex;

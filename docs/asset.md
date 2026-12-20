@@ -466,7 +466,7 @@ Binance、Bybit 和 OKX 的持仓页用实时账户快照确定当前方向和�
 | --- | --- | --- |
 | `POST /api/asset/evm-wallets/key` | `{apiKey}`（8–256 位可见 ASCII） | 先用该 Key 请求一次 `GET /v1/chains/` 验证，401 时拒绝且不保存；保存后所有地址立即到期 |
 | `POST /api/asset/evm-wallets/key/delete` | `{}` | 删除 Key，地址与旧值保留，状态记「已断开，保留旧值」 |
-| `POST /api/asset/evm-wallets/add` | `{id:UUID,name:1–40,walletAddress}` | 已有 Key，地址不重复且未满 10 个。共享冷却中返回 409。保存前实读，503 按 `Retry-After` 最多再试两次，仍未就绪保存为待估值并在 1 分钟后重读。401、400 或限流后仍读不到时拒绝添加，共享限流窗口单独保存 |
+| `POST /api/asset/evm-wallets/add` | `{id:UUID,name:1–40,walletAddress}` | 已有 Key，地址不重复且未满 10 个。保存前实读，503 按 `Retry-After` 最多再试两次，仍未就绪保存为待估值并在 1 分钟后重读。401、400 或限流后仍读不到时拒绝添加。首次进入或仍在共享冷却中均返回 409 `rate_limited`，页面回读冷却时间，保留表单供稍后重提 |
 | `POST /api/asset/evm-wallets/edit` | `{id,name}` | 只改名 |
 | `POST /api/asset/evm-wallets/delete` | `{id}` | 删除地址及其估值；删完最后一个时删除汇总行 |
 | `POST /api/asset/evm-wallets/refresh` | `{}` 或 `{id}` | 跳过 30 分钟自动间隔手动读取全部或单个地址并更新当日快照；单地址 10 秒防连点（409 `cooldown`）、429 退避期内拒绝（409 `rate_limited`）；沿用 2 秒间隔、40 秒总预算与写回密文核对 |

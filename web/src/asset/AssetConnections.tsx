@@ -290,10 +290,10 @@ function EvmWallets({ view, now, writer }: { view: EvmWalletsView; now: number; 
     <p className="help">数据来自 Zerion：读取 Ethereum、Base、Arbitrum 与 BNB Chain 上的钱包代币和 DeFi 协议仓位，借款按负数计入，全部地址汇总为资产明细里的一行。每个地址约 {intervalMinutes} 分钟读取一次，可手动立即更新，最多 {limit} 个地址；地址会发送给 api.zerion.io，只读，不需要私钥。</p>
     <p className="help sync-time">Zerion API Key：{keyText}</p>
     {key.error ? <p className="error-text" role="status">{key.error}</p> : null}
-    {limited ? <p className="help" role="status">Zerion 限流中，所有地址暂停读取至 {stamp(rateLimitedUntil)}，到期后自动重试。</p> : null}
+    {limited ? <p className="help" role="status">Zerion 限流中，所有地址暂停读取至 {stamp(rateLimitedUntil)}。{wallets.length ? '已保存的地址到期后自动重试。' : ''}</p> : null}
     {showHeaderRefreshError ? <p className="error-text" role="alert">{refreshError}</p> : null}
     {panel?.kind === 'key' ? <EvmKeyForm configured={key.configured} writer={writer} onClose={close} /> : null}
-    {panel?.kind === 'add' ? <EvmWalletForm key={panel.id} id={panel.id} writer={writer} onClose={close} /> : null}
+    {panel?.kind === 'add' ? <EvmWalletForm key={panel.id} id={panel.id} limited={limited} writer={writer} onClose={close} /> : null}
     {panel?.kind === 'edit' ? <EvmWalletForm key={panel.wallet.id} id={panel.wallet.id} wallet={panel.wallet} writer={writer} onClose={close} /> : null}
     {panel?.kind === 'remove' ? <section className="edit-panel aster-remove" aria-label={'删除 ' + panel.wallet.name}>
       <h3>删除 {panel.wallet.name}</h3>
@@ -310,7 +310,7 @@ function EvmWallets({ view, now, writer }: { view: EvmWalletsView; now: number; 
         <strong className="aster-account-value">{unknown ? '—' : '$ ' + money(wallet.value!)} <small>USD</small></strong>
         <p className="help">地址尾号 {wallet.label || '—'}<br />最近成功读取：{stamp(wallet.lastSync)}<br />下次读取：{!key.configured ? '保存 Key 后' : Number.isFinite(next) && next > now ? stamp(wallet.nextAttemptAt) : '下一轮同步'}</p>
         {wallet.error ? <p className="error-text" role="status">{wallet.error}</p> : null}
-        {key.configured && !wallet.error && wallet.summaryOnly ? <p className="help">明细受限，已按链更新净值，包含 DeFi 仓位。稍后自动恢复代币明细。</p> : null}
+        {key.configured && !wallet.error && wallet.summaryOnly ? <p className="help">明细受限，已按链更新净值，包含 DeFi 仓位。稍后自动重试读取代币明细。</p> : null}
         {refreshError && refreshTarget === wallet.id ? <p className="error-text" role="alert">{refreshError}</p> : null}
         <div className="form-actions"><button type="button" className="button" disabled={writer.busy || limited || !key.configured} onClick={() => refresh(wallet.id)}><RefreshCw size={14} className={refreshing === wallet.id ? 'loading-spin' : undefined} aria-hidden="true" />{refreshing === wallet.id ? '更新中…' : '更新'}</button><button type="button" className="button" disabled={writer.busy} onClick={() => open({ kind: 'edit', wallet })}><Pencil size={14} aria-hidden="true" />改名</button><button type="button" className="button" disabled={writer.busy} onClick={() => open({ kind: 'remove', wallet })}><Trash2 size={14} aria-hidden="true" />删除地址</button></div>
       </article>;
@@ -339,7 +339,7 @@ function EvmKeyForm({ configured, writer, onClose }: { configured: boolean; writ
   </section>;
 }
 
-function EvmWalletForm({ id, wallet, writer, onClose }: { id: string; wallet?: EvmWalletView; writer: Writer; onClose: () => void }) {
+function EvmWalletForm({ id, wallet, limited = false, writer, onClose }: { id: string; wallet?: EvmWalletView; limited?: boolean; writer: Writer; onClose: () => void }) {
   const [name, setName] = useState(wallet?.name ?? ''), [address, setAddress] = useState('');
   const panel = useRef<HTMLElement | null>(null);
   useEffect(() => { panel.current?.scrollIntoView({ block: 'nearest' }); }, []);
@@ -349,13 +349,13 @@ function EvmWalletForm({ id, wallet, writer, onClose }: { id: string; wallet?: E
   return <section ref={panel} className="edit-panel aster-form" aria-label={wallet ? '修改地址名称' : '添加 EVM 地址'}>
     <h3>{wallet ? '修改地址名称' : '添加 EVM 地址'}</h3>
     {wallet ? null : <p className="help">保存前向 Zerion 读取一次；Zerion 首次准备新地址的数据时可能稍等片刻，仍未就绪则先保存为待估值，约 1 分钟后自动重读。</p>}
-    <form className="form-grid" onSubmit={event => { event.preventDefault(); submit(); }}>
+    <form className="form-grid" onSubmit={event => { event.preventDefault(); if (!limited) submit(); }}>
       <label>地址名称<input maxLength={40} required value={name} onChange={event => setName(event.target.value)} placeholder="例如：主钱包、冷钱包" /></label>
       {wallet ? null : <label>钱包地址<input autoComplete="off" spellCheck={false} autoCapitalize="none" required pattern={ADDRESS_PATTERN} placeholder="0x…" value={address} onChange={event => setAddress(event.target.value)} /><span className="help">0x 开头的 EVM 地址，四条链共用同一地址；只读，不需要私钥。</span></label>}
       {error ? <p className="error-text" role="alert">{error}</p> : null}
       <div className="form-actions">
         <button type="button" className="button" disabled={writer.busy} onClick={onClose}>取消</button>
-        <button type="submit" className="button primary" disabled={writer.busy}>{writer.busy ? (wallet ? '正在保存' : '读取中…') : wallet ? '保存名称' : '读取并添加'}</button>
+        <button type="submit" className="button primary" disabled={writer.busy || limited}>{writer.busy ? (wallet ? '正在保存' : '读取中…') : wallet ? '保存名称' : '读取并添加'}</button>
       </div>
     </form>
   </section>;

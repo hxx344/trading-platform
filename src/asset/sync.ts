@@ -490,13 +490,15 @@ export async function addEvmWallet(ctx: SyncContext, input: EvmWalletInput): Pro
     try { result = await readEvmValue(ctx, apiKey, input.walletAddress, limits, signal, started + budgetMs); break; }
     catch (error) {
       const failure = asZerion(error);
-      if ((limits.rateLimitedUntil ?? 0) > ctx.now()) {
+      const limited = (limits.rateLimitedUntil ?? 0) > ctx.now();
+      // A rejected portfolio also ends the preference when this is the first wallet and
+      // no automatic refresh can do it. Never transfer a late result to a replacement key.
+      if (limited || limits.portfolioUntil !== cooldown.portfolioUntil) {
         ctx.lease.write(() => {
-          if (storedConnection(database, ZERION_CONNECTION)?.encrypted === keyRow.encrypted) {
-            saveEvmCooldown(database, { ...evmCooldown(database), ...limits });
-          }
+          if (storedConnection(database, ZERION_CONNECTION)?.encrypted !== keyRow.encrypted) throw new AssetConflict('busy', 'Zerion API Key 已更换，请重新添加地址');
+          saveEvmCooldown(database, { wallets: evmCooldown(database).wallets, ...limits });
         });
-        throw new Error(failure.message);
+        if (limited) throw new AssetConflict('rate_limited', failure.message + '。地址未添加，限流结束后请重新提交。');
       }
       if (failure.kind !== 'preparing') throw new Error(failure.message);
       const wait = evmPreparingWaitMs(failure.retryAfterMs);

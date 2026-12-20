@@ -743,6 +743,22 @@ for (const [label, size] of [['桌面', viewport], ['窄屏', mobile]]) {
     assert.equal(removed.evmWallets.wallets.length, 0);
     assert.ok(!removed.ledger.assets.some(asset => asset.mode === 'evm-wallet'));
     await noOverflow();
+
+    // A 429 during the very first add must refresh the shared cooldown, even with no saved wallet.
+    await panel.getByRole('button', { name: '保存 Zerion Key' }).click();
+    await panel.locator('input[type=password]').fill('demo-valid-key');
+    await panel.getByRole('button', { name: '验证并保存' }).click();
+    await panel.getByRole('button', { name: '添加地址' }).click();
+    await panel.getByRole('textbox', { name: '地址名称', exact: true }).fill('待添加');
+    await panel.getByRole('textbox', { name: /钱包地址/ }).fill(address);
+    setNextError(new ZerionError('month-exhausted', 2 * 86_400_000));
+    await panel.getByRole('button', { name: '读取并添加' }).click();
+    await visibleText(panel.getByRole('alert'), /本月请求额度已用完.*地址未添加/);
+    await visibleText(panel, /所有地址暂停读取至/);
+    assert.ok(await panel.getByRole('button', { name: '读取并添加' }).isDisabled());
+    assert.ok(await panel.getByRole('button', { name: '添加地址' }).isDisabled());
+    assert.equal((await store().ledger()).evmWallets.wallets.length, 0);
+    await noOverflow();
   });
 }
 });

@@ -332,6 +332,45 @@ test('添加地址：保存前实读一次；重复、同名、超过 10 个与 
   await rejects(w.store.deleteEvmWallet({ id: uuid(1) }), /未找到该 EVM 地址/);
 });
 
+test('首次添加限流后标准汇总无效或被拒，下一次恢复明细，无需等其他已保存地址同步', async t => {
+  const w = setup(t);
+  for (const reason of ['invalid', 'rejected'] as const) {
+    await w.store.saveEvmKey({ apiKey: KEY });
+    w.control.modes.length = 0;
+    w.control.answers.set(address(1), [new ZerionError('rate-limited', MINUTE), new ZerionError(reason), valued(105)]);
+    await assert.rejects(add(w, 1), { code: 'rate_limited' });
+    w.clock.at += 5 * MINUTE;
+    await rejects(add(w, 1), new RegExp(ZERION_ERRORS[reason].slice(0, 10)));
+    assert.equal(w.state().wallets.length, 0);
+    const view = await add(w, 1);
+    assert.deepEqual(w.control.modes, ['positions', 'portfolio', 'positions']);
+    assert.equal(view.evmWallets?.wallets[0].value, 105);
+    await w.store.deleteEvmWallet({ id: uuid(1) });
+  }
+});
+
+test('首次添加的迟到限流或汇总失败不能覆盖替换 Key 的限流窗口', async t => {
+  const w = setup(t);
+  for (const summary of [false, true]) {
+    await w.store.saveEvmKey({ apiKey: KEY });
+    if (summary) {
+      w.control.answers.set(address(1), [new ZerionError('rate-limited', MINUTE)]);
+      await assert.rejects(add(w, 1), { code: 'rate_limited' });
+      w.clock.at += 5 * MINUTE;
+    }
+    w.control.answers.set(address(1), [async () => {
+      await w.other.saveKey(OTHER_KEY);
+      throw new ZerionError(summary ? 'invalid' : 'month-exhausted');
+    }]);
+    await assert.rejects(add(w, 1), { code: 'busy' });
+    assert.equal(w.state().wallets.length, 0);
+    await add(w, 1);
+    assert.equal(w.control.reads.at(-1)?.key, OTHER_KEY);
+    assert.equal(w.control.modes.at(-1), 'positions');
+    await w.store.deleteEvmWallet({ id: uuid(1) });
+  }
+});
+
 test('添加地址遇 503：按 Retry-After（1–12 秒）最多再试两次，仍未就绪保存为待估值并 1 分钟后重读', async t => {
   const w = setup(t);
   await w.store.saveEvmKey({ apiKey: KEY });
@@ -800,6 +839,11 @@ test('原表导入保留 EVM 钱包汇总行；HTTP 接口要登录与页面标�
     assert.equal((await post('/api/asset/evm-wallets/edit', { id: uuid(1), name: '冷钱包' })).status, 200);
     const duplicate = await post('/api/asset/evm-wallets/add', { id: uuid(2), name: '副本', walletAddress: address(1) });
     assert.deepEqual([duplicate.status, duplicate.body.code], [400, 'asset_rejected']);
+    w.control.answers.set(address(2), [new ZerionError('quota-exhausted', 60 * MINUTE)]);
+    const limited = await post('/api/asset/evm-wallets/add', { id: uuid(2), name: '另一地址', walletAddress: address(2) });
+    assert.deepEqual([limited.status, limited.body.code], [409, 'rate_limited']);
+    assert.match(String(limited.body.message), /当日请求额度已用完.*地址未添加/);
+    assert.equal(w.state().wallets.length, 1);
     texts.push(JSON.stringify(await ledger()), JSON.stringify(await (await fetch(base + '/api/asset/history', { headers: { cookie } })).json()));
 
     const wb = {

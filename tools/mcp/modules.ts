@@ -1,4 +1,4 @@
-import { isFundingArbVenueId, parseAssetKey, type FundingArbOpportunityRow, type FundingArbStateView } from '../../src/funding-arb/types.ts';
+import { DEFAULT_FUNDING_ARB_QUERY, isFundingArbVenueId, parseAssetKey, type FundingArbOpportunityRow, type FundingArbStateView } from '../../src/funding-arb/types.ts';
 import type { Scope } from './readonly.ts';
 
 const choice = (...values: string[]) => ({ type: 'string', enum: values });
@@ -54,6 +54,7 @@ export function fundingParams(args: Record<string, unknown>, error: (message: st
     const venue = args[name];
     if (venue !== undefined && !(name === 'venue' && venue === 'all') && !isFundingArbVenueId(venue)) throw error(`${name} 无效`);
   }
+  if ((args.longVenue === undefined) !== (args.shortVenue === undefined)) throw error('longVenue 与 shortVenue 须同时提供或同时省略');
   if (args.longVenue !== undefined && args.longVenue === args.shortVenue) throw error('两腿场所不能相同');
   if (args.view === 'detail') {
     if (args.symbol !== undefined && args.id !== undefined) throw error('id 与 symbol 只能提供一个');
@@ -84,9 +85,15 @@ function opportunity(row: FundingArbOpportunityRow) {
 export function fundingSummary(raw: unknown) {
   const view = raw as FundingArbStateView;
   if (!Array.isArray(view?.rows)) return { unavailable: '资金费列表不可用' };
-  const { generatedAt, capturedAt, totalFiltered, totalPages, query } = view;
+  const { generatedAt, capturedAt, totalFiltered, totalPages } = view;
+  const query = view.query ? Object.fromEntries((Object.keys(DEFAULT_FUNDING_ARB_QUERY) as (keyof typeof view.query)[])
+    .map(key => [key, view.query[key]])) : null;
+  const venues = Array.isArray(view.venues)
+    ? view.venues.map(({ id, ok, count, updatedAt, source }) => ({ id, ok, count, updatedAt, source })) : null;
   return {
     generatedAt, capturedAt, totalFiltered, totalPages, query,
+    monitorSource: view.monitorSource ?? null, varSource: view.varSource ?? null,
+    storageAvailable: view.storageAvailable ?? null, venues,
     units: { netAnn: 'ratio/year', historyMeanAnn: 'ratio/year', minGap: '%/year', notional: 'USD/leg' },
     rows: view.rows.map(opportunity),
   };

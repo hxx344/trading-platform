@@ -469,17 +469,17 @@ R3：扩展只读令牌白名单、补充打码字段、调整限流与新增条
 | 工具与可复制的参数 | 数据和限制 |
 | --- | --- |
 | `asset_positions {"view":"portfolio_summary","exchange":"binance","wait":true}` | 按所、账户别名和币种列出有符号名义额与未实现盈亏，多正空负，含手动仓。仅统计 90 秒内完整 live 范围，缺少数值或计价币种时查看 coverage 和各项缺失数。未做跨币种折算或期权 Delta 换算。 |
-| `asset_positions {"view":"risk_summary"}` | 资产强平距离、DEX 保证金守卫使用率及阈值、CrossEx 本地账本残腿和未决证据独立展示。守卫按场所及共池提供，180 秒内可比较。未按场所猜测账户匹配，未调用交易所核实 CrossEx 成交。 |
-| `asset_positions {"view":"platform_changes"}` | 首次建立基线，随后比较同一连接、同一 exchange 和 wait 的两次查询。仅比较双方有效的范围，报告覆盖差异、仓位和未实现盈亏变化及风险变化。基线保存在内存，最多 16 项、每项 512 KiB，10 分钟后重新建立。重启或授权失效清空。 |
-| `module_state {"module":"funding_arb","view":"funding_opportunities","notional":8000,"holdingHours":36,"leverage":2,"execMode":"maker","slippageBps":2,"window":"7d","stability":"high","sort":"netDesc"}` | public。按平台顺序取分页机会，含双腿标识和来源时间、历史口径、稳定度、深度核验、成本与情景净额。估算值和已核实深度须分开看。 |
+| `asset_positions {"view":"risk_summary"}` | 资产强平距离、DEX 保证金守卫使用率及阈值、CrossEx 本地账本残腿和未决证据独立展示。守卫按场所及共池提供，180 秒内可比较。CrossEx 两腿之外的非零合约另报 nonTargetPosition。未按场所猜测账户匹配，未调用交易所核实 CrossEx 成交。 |
+| `asset_positions {"view":"platform_changes"}` | 首次建立基线，随后比较同一连接、同一 exchange 和 wait 的两次查询。仅比较双方有效的范围，报告覆盖差异、仓位和未实现盈亏变化及风险变化。基线保存在内存，最多 16 项、每项 512 KiB，10 分钟后重新建立。重启或授权失效清空。账户别名只标识槽位，不能证明同一 UID，换绑时须重启本机桥。Guardian 对比最近一次场所和共池一致的有效快照，缺失、过期或报错不覆盖有效基线，也不顺延 10 分钟期限，时间倒退拒绝比较。 |
+| `module_state {"module":"funding_arb","view":"funding_opportunities","notional":8000,"holdingHours":36,"leverage":2,"execMode":"maker","slippageBps":2,"window":"7d","stability":"high","sort":"netDesc"}` | public。按平台顺序取分页机会，含双腿标识和来源时间、历史口径、稳定度、深度核验、成本与情景净额。空页同样保留来源、各场所状态、样本数、更新时间和历史库可用性。估算值和已核实深度须分开看。 |
 | `varlighter {"view":"spread_history","symbol":"lighter:BTC|entropy:BTC","hours":168}` | 1–336 小时，默认 24。按原始样本统计各时段中间价基差分布、穿越与回归半衰期。时间格仅用于覆盖提示，缺口与统计缺失单列。 |
-| `varlighter {"view":"execution_quality","limit":20}` | DEX 双腿实盘，最近至多 50 笔已结束和有成交持仓分别筛选，可传配对键。成交滑点、预估手续费、对冲确认延迟、未成交和残腿分类分别列出样本量。上游完整视图超过 512 KiB 时报告 413。 |
+| `varlighter {"view":"execution_quality","limit":20}` | DEX 双腿实盘，最近至多 50 笔已结束和有成交持仓分别筛选，可传配对键。成交滑点、预估手续费、对冲确认延迟、未成交和残腿分类分别列出样本量。订单按场所、腿、脱敏编号和发送时刻去重，标识不足的旧记录按行计并标出 unidentifiedRows。手续费按持仓分摊累加。上游完整视图超过 512 KiB 时报告 413。 |
 | `platform_status {"view":"execution_quality"}` | 执行器最近 20 个任务及关联四腿任务，按环境区分模拟与实盘，含进行中。按腿累计均价相对预览盘口估算滑点，不把末次尝试当作总成交。无手续费和确认耗时字段。 |
 | `varlighter {"view":"diagnose","symbol":"lighter:BTC|entropy:BTC"}` | DEX 总览的当前首个拦截条件、最近受阻、启用状态、实盘选择与门槛。总览 413 时只列配对参数，不推断原因。 |
 
 除资金费机会外，表中分析视图均需 portfolio。三个资产分析视图默认 `wait=false`，原持仓明细保持 `wait=true`。前者马上读缓存，两种方式都可能按第 9 节触发后台只读刷新。指定 exchange 仅筛选资产，不筛选策略证据。未刷新、缺字段或范围不全时不能据此确认空仓或无风险。
 
-资金费列表和机会共用 `viewMode/window/category/venue/stability/minGap/maxPaybackDays/symbol/sort/page/limit`。minGap 为年化百分数，limit 10–200，机会默认 10 行，常规 state 默认 25 行。详情用 id 或 symbol 二选一，可指定 longVenue、shortVenue 与 24/72/168 小时的 hours。三者共用 execMode、varTier、paybackBasis、notional（单腿 USD）、holdingHours（整数小时）、leverage、bufferPct、slippageBps。历史统计窗口与情景持有期独立。所有请求复用服务端查询和计算，不能通过分析触发交易、主动补历史或刷新深度。
+资金费列表和机会共用 `viewMode/window/category/venue/stability/minGap/maxPaybackDays/symbol/sort/page/limit`。minGap 为年化百分数，limit 10–200，机会默认 10 行，常规 state 默认 25 行。详情用 id 或 symbol 二选一，可设 24/72/168 小时的 hours，longVenue 和 shortVenue 必须成对提供或同时省略。三者共用 execMode、varTier、paybackBasis、notional（单腿 USD）、holdingHours（整数小时）、leverage、bufferPct、slippageBps。历史统计窗口与情景持有期独立。所有请求复用服务端查询和计算，不能通过分析触发交易、主动补历史或刷新深度。
 
 ### 12.2 翻页、缓存与失败
 

@@ -106,6 +106,26 @@ test('execution_quality 独立筛选最近已结束与有成交持仓，剔除�
   assert.equal(result.traded.sequentialFirstToHedgeConfirmedMs.mean, 150);
 });
 
+test('execution_quality 同笔成交分配至多笔平仓和反手时按单计权，费用仍按切片求和', async () => {
+  const order = { venue: 'lighter', leg: 'b', clientId: 'acct-8102abcd', sentAt: 100, confirmAt: 140,
+    filledQty: .5, avgPrice: 11, slippageBps: 10, role: 'closeB' };
+  const position = { symbol, state: 'closed', a: { qty: 1, feesUsd: .3 }, b: { qty: 1, feesUsd: .2 } };
+  const result = await run('execution_quality', {}, () => ({ now: Date.now(), trades: [
+    { ...position, orders: [order] },
+    { ...position, orders: [{ ...order, role: 'openB', filledQty: .2 },
+      { ...order, clientId: 'acct-8102abce', slippageBps: 0, confirmAt: 260 }] },
+  ] }));
+  const { traded } = result;
+  assert.equal(traded.observedFilledOrders, 2);
+  assert.equal(traded.duplicateRows, 1);
+  assert.equal(traded.unidentifiedRows, 0);
+  assert.deepEqual(traded.adverseSlippageBps, { n: 2, missing: 0, mean: 5, p50: 0, p95: 10 });
+  assert.equal(traded.hedgeSentToConfirmedMs.n, 1);
+  assert.equal(traded.sentToConfirmedMs.mean, 100);
+  assert.equal(traded.estimatedFeesUsd.subtotal, 1);
+  assert.doesNotMatch(JSON.stringify(result), /acct-8102/);
+});
+
 test('execution_quality 区分缺少窗口、实盘老记录缺少逐单证据和真实零费用', async () => {
   assert.ok((await run('execution_quality', {}, () => ({}))).unavailable);
   const result = await run('execution_quality', {}, () => ({

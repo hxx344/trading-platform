@@ -146,6 +146,26 @@ function distribution(values: (number | null)[]) {
   };
 }
 
+// A single L2 fill may be split across closes and a reversal, with different roles and quantities.
+// Only use the token projection's alias for in-memory comparison. Never return the key.
+function orderKey(order: Row) {
+  const { venue, leg, clientId, sentAt } = order;
+  return typeof venue === 'string' && (leg === 'a' || leg === 'b') && typeof clientId === 'string'
+    && /^acct-[a-f0-9]{8}$/.test(clientId) && time(sentAt) ? JSON.stringify([venue, leg, clientId, sentAt]) : null;
+}
+function uniqueOrders(records: Row[]) {
+  const seen = new Set<string>();
+  let unidentified = 0;
+  const orders = records.filter(order => {
+    const key = orderKey(order);
+    if (!key) { unidentified++; return true; }
+    if (seen.has(key)) return false;
+    seen.add(key);
+    return true;
+  });
+  return { orders, unidentified, duplicates: records.length - orders.length };
+}
+
 function executionQuality(view: Row, symbol: string | null, limit: number) {
   const header = {
     source: '/api/varlighter/live', mode: 'live', symbol, limit, asOf: freshness(time(view.now), Date.now()),
@@ -159,21 +179,30 @@ function executionQuality(view: Row, symbol: string | null, limit: number) {
   const positions = [...closed, ...rows(view.tradedMore).slice(0, 50).filter(matches)].filter(traded).slice(0, limit);
   const failures = recent.filter(p => p.closeReason === 'not_filled' || p.singleLeg === true || p.closeReason === 'single_leg');
   const filledOrders = (p: Row) => rows(p.orders).filter(order => order.notSent !== true && (num(order.filledQty) ?? 0) > 0);
-  const orders = positions.flatMap(filledOrders);
-  const attempts = recent.flatMap(p => rows(p.orders));
+  const filled = positions.flatMap(filledOrders);
+  const { orders, unidentified, duplicates } = uniqueOrders(filled);
+  const attempted = uniqueOrders(recent.flatMap(p => rows(p.orders)));
+  const attempts = attempted.orders;
   const slipped = orders.map(order => (num(order.avgPrice) ?? 0) > 0 ? num(order.slippageBps) : null);
   const fees = positions.map(p => {
     const a = num(object(p.a).feesUsd), b = num(object(p.b).feesUsd);
     return a === null || b === null ? null : num(a + b);
   });
   const known = fees.filter(f => f !== null);
-  const hedges = orders.filter(order => order.role === 'openB');
+  // A reversal can be both closeB and openB. Select the role before de-duplicating.
+  const hedges = uniqueOrders(filled.filter(order => order.role === 'openB')).orders;
   const confirm = (order: Row) => age(time(order.sentAt), time(order.confirmAt));
   const sequential = positions.filter(p => p.openMode === undefined || p.openMode === 'sequential');
-  const confirmGap = sequential.map(p => {
-    const filled = filledOrders(p);
-    const first = filled.find(order => order.role === 'openA'), hedge = filled.find(order => order.role === 'openB');
-    return age(time(first?.confirmAt), time(hedge?.confirmAt));
+  const pairs = new Set<string>();
+  const confirmGap = sequential.flatMap(p => {
+    const entries = filledOrders(p);
+    const first = entries.find(order => order.role === 'openA'), hedge = entries.find(order => order.role === 'openB');
+    if (first && hedge && orderKey(first) && orderKey(hedge)) {
+      const k = JSON.stringify([orderKey(first), orderKey(hedge)]);
+      if (pairs.has(k)) return [];
+      pairs.add(k);
+    }
+    return [age(time(first?.confirmAt), time(hedge?.confirmAt))];
   });
   return {
     ...header, window: '全局最近 50 笔已结束持仓与最近至多 50 笔有成交持仓分别筛选配对、取 limit。仅 DEX 双腿实盘，不含模拟盘和未结束委托。时间为 Unix 毫秒。',
@@ -182,6 +211,7 @@ function executionQuality(view: Row, symbol: string | null, limit: number) {
       notFilled: recent.filter(p => p.closeReason === 'not_filled').length,
       singleLeg: recent.filter(p => p.singleLeg === true || p.closeReason === 'single_leg').length,
       missingOrders: recent.filter(p => !rows(p.orders).length).length,
+      unidentifiedRows: attempted.unidentified, duplicateRows: attempted.duplicates,
       notSentOrders: attempts.length ? attempts.filter(order => order.notSent === true).length : null,
       sentUnfilledOrders: attempts.length ? attempts.filter(order => order.notSent !== true && order.filledQty === 0).length : null,
       recentFailures: failures.slice(0, 5).map(p => ({
@@ -192,11 +222,12 @@ function executionQuality(view: Row, symbol: string | null, limit: number) {
     traded: {
       n: positions.length, newestAt: time(positions[0]?.closedAt), oldestAt: time(positions.at(-1)?.closedAt),
       missingOrders: positions.filter(p => !rows(p.orders).length).length, observedFilledOrders: orders.length,
+      unidentifiedRows: unidentified, duplicateRows: duplicates,
       estimatedFeesUsd: { knownPositions: known.length, missing: fees.length - known.length, subtotal: known.length ? num(known.reduce((a, b) => a + b)) : null },
       adverseSlippageBps: distribution(slipped), sentToConfirmedMs: distribution(orders.map(confirm)),
       hedgeSentToConfirmedMs: distribution(hedges.map(confirm)), sequentialFirstToHedgeConfirmedMs: distribution(confirmGap),
     },
-    note: '双腿手续费按引擎费率估算，仅汇总两腿费用齐全的持仓。逆向滑点按有实际均价的成交订单等权，正值为不利。openB 是对冲角色，延迟按发单到确认，顺序开仓另计首腿确认到首笔对冲成交确认。分位数用最近秩。缺少记录不代表没有成交或失败。',
+    note: '双腿手续费按引擎费率估算，仅汇总两腿费用齐全的持仓。订单按场所、腿、脱敏编号和发单时间去重，缺标识的 unidentifiedRows 只能逐行计数。逆向滑点仅计有实际均价的样本，等权，正值为不利。openB 是对冲角色，延迟按发单到确认，顺序开仓另计首腿确认到首笔对冲成交确认。分位数用最近秩。缺少记录不代表没有成交或失败。',
   };
 }
 

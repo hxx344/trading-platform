@@ -175,6 +175,8 @@ test('混合工具按 scope 精简发现，权限不足不发 GET，401 首次�
   assert.match(result, /crowdsec/);
   assert.doesNotMatch(result, /asset_positions|funding_arb|market\.monitor|chain_arb|jobId|notional/);
   assert.ok(Buffer.byteLength(result) < 3000);
+  assert.equal((await call(get, 'platform_status', { view: 'overview', compact: false }, system)).error, true);
+  assert.deepEqual(paths, []);
   await call(get, 'platform_status', { view: 'all' }, async () => ['portfolio']);
   assert.deepEqual(paths, ['/api/state?jobs=0']);
   for (const view of ['portfolio_summary', 'risk_summary', 'platform_changes']) {
@@ -194,6 +196,8 @@ test('按模块和视图逐参数校验，不支持的筛选和范围不能发�
     { module: 'funding_arb', holdingHours: 1.1 }, { module: 'funding_arb', minGap: 1001 },
     { module: 'funding_arb', stability: 'bad' }, { module: 'funding_arb', notional: 0 },
     { module: 'funding_arb', view: 'detail', id: 'crypto:BTC', symbol: 'ETH' },
+    { module: 'funding_arb', view: 'detail', symbol: 'BTC', longVenue: 'okx' },
+    { module: 'funding_arb', view: 'detail', symbol: 'BTC', shortVenue: 'okx' },
     { module: 'funding_arb', view: 'detail', symbol: 'BTC', longVenue: 'okx', shortVenue: 'okx' },
     { module: 'funding_arb', view: 'backfill', leverage: 2 },
   ]) assert.equal((await call(async () => { reads++; }, 'module_state', args)).error, true, JSON.stringify(args));
@@ -236,6 +240,10 @@ test('真实资金费 HTTP 参数解析、只读投影和机会摘要复用相�
     assert.deepEqual(out.data.query, { ...costs, ...filters, page: 1, pageSize: view === 'state' ? 25 : 10,
       minGapAnnPct: 25, search: 'BTC', sort: 'netDesc', venue: 'okx' });
     assert.deepEqual(out.data.rows, []);
+    assert.equal(out.data.monitorSource, 'idle');
+    assert.equal(out.data.varSource, 'none');
+    assert.equal(out.data.storageAvailable, true); // In-memory storage is available even when both feeds are idle.
+    assert.ok(out.data.venues.length && out.data.venues.every((v: {ok: boolean}) => !v.ok));
     if (view === 'funding_opportunities') assert.doesNotMatch(out.text, /watchlist|private/);
   }
   const projected = await call(async () => ({ rows: [{ assetKey: 'crypto:BTC', watchedId: 'private',
@@ -245,6 +253,25 @@ test('真实资金费 HTTP 参数解析、只读投影和机会摘要复用相�
   const detail = await call(get, 'module_state', { module: 'funding_arb', view: 'detail', ...costs, hours: 168, symbol: 'btc' });
   assert.equal(detail.data?.assetKey, 'crypto:BTC', detail.text);
   assert.equal(detail.data.hours, 168);
+  const pair = await call(async path => {
+    const qs = new URL(path, cfg.base).searchParams;
+    assert.equal(qs.get('longVenue'), 'okx');
+    assert.equal(qs.get('shortVenue'), 'binance');
+    return { valid: true };
+  }, 'module_state', { module: 'funding_arb', view: 'detail', id: 'crypto:BTC', longVenue: 'okx', shortVenue: 'binance' });
+  assert.equal(pair.data.valid, true);
+});
+
+test('资金费机会空页保留部分故障和正常覆盖，不转发原始错误', async () => {
+  for (const ok of [true, false]) {
+    const venues = ['okx', 'binance'].map(id => ({ id, ok: id === 'okx' || ok, source: 'monitor', count: 8, updatedAt: 1234 }));
+    const out = await call(async () => ({ venues: venues.map(v => ({ ...v, error: 'private' })),
+      monitorSource: 'monitor', varSource: 'var_directory', storageAvailable: true, rows: [], query: { private: true } }),
+    'module_state', { module: 'funding_arb', view: 'funding_opportunities' });
+    assert.deepEqual(out.data.venues, venues);
+    assert.equal(out.data.storageAvailable, true);
+    assert.doesNotMatch(out.text, /private/);
+  }
 });
 
 test('历史增量先按毫秒过滤再分页，同刻双序列一起返回，拒绝缺失时间', async () => {

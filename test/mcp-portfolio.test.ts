@@ -74,6 +74,51 @@ test('risk uses Guardian hysteresis and CrossEx ledger independently of manual /
   assert.equal(unknown.risks.crossEx.pair.imbalance, null);
 });
 
+test('CrossEx non-target contracts cannot report matched, unknown quantities stay incomplete', async () => {
+  const ledger = { ...cross, job: null, pendingConflict: false, pendingId: null };
+  for (const [qty, expected] of [['-1', 'non_target'], ['0.00', 'matched'], ['invalid', null]]) {
+    const out = await read('risk_summary', mock(assets(), arb, { ...ledger, ownedBySymbol: { A: '1', B: '-2', secret: qty } }));
+    assert.equal(out.risks.crossEx.pair.imbalance, expected);
+    assert.equal(out.risks.crossEx.incomplete, expected === null);
+    assert.deepEqual(out.risks.crossEx.alerts, expected === 'non_target' ? ['nonTargetPosition'] : []);
+    assert.doesNotMatch(JSON.stringify(out), /secret/);
+  }
+});
+
+test('Guardian compares fresh same-pool observations only, keeps a valid baseline across gaps without extending TTL', async t => {
+  t.mock.timers.enable({ apis: ['Date'], now });
+  let patch: Record<string, unknown> = {};
+  const get: Get = path => mock(assets(account([scope([])])), { now: Date.now(), guardian: {
+    enabled: true, triggerPct: 75, activeVenues: [{ venue: 'entropy', status: 'normal', usagePct: 50, snapshotAt: Date.now(), ...patch }],
+  } })(path);
+  const run = () => read('platform_changes', get);
+  assert.equal((await run()).baseline, 'initial');
+  t.mock.timers.tick(1000);
+  for (patch of [{ snapshotAt: now - 180_001 }, { error: 'secret' }, { status: 'stale' }, { usagePct: null }]) {
+    const out = await run();
+    assert.equal(out.riskChanges.guardian, null);
+    assert.equal(out.risks.guardian.incomplete, true);
+    assert.doesNotMatch(JSON.stringify(out), /secret/);
+  }
+  patch = { snapshotAt: now - 1, usagePct: 60 };
+  assert.equal((await run()).unavailable, 'older_source');
+  patch = { usagePct: 80, status: 'triggered' };
+  const compared = await run();
+  assert.equal(compared.guardianPreviousAt, now);
+  assert.equal(compared.riskChanges.guardian[0].before.venues[0].usagePct, 50);
+  assert.equal(compared.riskChanges.guardian[0].after.venues[0].tight, true);
+  patch = { sharedWith: 'xyz' };
+  assert.equal((await run()).riskChanges.guardian, null);
+  t.mock.timers.tick(300_000);
+  patch = { status: 'stale' };
+  assert.equal((await run()).riskChanges.guardian, null);
+  t.mock.timers.tick(300_000);
+  patch = { sharedWith: 'xyz', usagePct: 60 };
+  const expired = await run();
+  assert.equal(expired.guardianPreviousAt, null);
+  assert.equal(expired.riskChanges.guardian, null);
+});
+
 test('changes compare like scopes only, skip missing data, isolate connection and query, invalidate after 401', async () => {
   let first = true, fail = 0;
   const get: Get = async path => {

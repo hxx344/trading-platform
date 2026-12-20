@@ -1954,7 +1954,7 @@ function describeTool(tool: Tool, allowed: readonly Scope[] | null) {
     for (const key of Object.keys(props)) if (!keys.has(key)) delete props[key];
     props.module = { type: 'string', enum: names };
     props.view = { type: 'string', enum: [...views] };
-    description = '默认 state。' + examples.join('、') + (has('public') ? '。资金费 notional 单腿USD，minGap 年化%，hours 为详情窗口，holdingHours 为持有时长。' : '') + SHORT_NOTE;
+    description = '默认 state。' + examples.join('、') + (has('public') ? '。资金费 notional 单腿USD，minGap 年化%，hours 为详情窗口，holdingHours 为持有时长，详情多空场所须成对指定。' : '') + SHORT_NOTE;
   } else if (name === 'snapshot') {
     props.groups = { ...props.groups as Args, items: { type: 'string', enum: SNAPSHOT_GROUPS.filter(g => has(g.scope)).map(g => g.id) } };
   } else if (name === 'platform_status') {
@@ -2014,7 +2014,7 @@ export async function handle(message: Message, get: Get, scopes: () => Promise<r
       }
       const args = params.arguments ?? {};
       if (typeof args !== 'object' || Array.isArray(args) || args === null) return fail(-32602, '参数须为对象');
-      const known = Object.keys((tool.inputSchema.properties ?? {}) as object);
+      const known = Object.keys(describeTool(tool, allowed).inputSchema.properties);
       const extra = Object.keys(args).filter(name => !known.includes(name));
       try {
         if (extra.length) throw new ToolInputError(`不支持的参数：${extra.join('、')}`);

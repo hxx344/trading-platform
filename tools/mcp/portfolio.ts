@@ -142,8 +142,10 @@ function guardian(raw: Row, now: number) {
       tight: !current ? null : status === 'triggered' ? true : usagePct === null || triggerPct === null ? null : usagePct >= triggerPct,
     }];
   });
+  venues.sort((a, b) => a.venue.localeCompare(b.venue));
   return { asOf, enabled: g.enabled, triggerPct, recoverPct: finite(g.recoverPct), venues,
-    incomplete: !venues.length || venues.length !== g.activeVenues.length || venues.some(v => v.tight === null) };
+    incomplete: !venues.length || venues.length !== g.activeVenues.length || new Set(venues.map(v => v.venue)).size !== venues.length
+      || venues.some(v => v.tight === null || v.usagePct === null) };
 }
 
 // Mirrors matchedPairPositions for the two active legs. No prices are available for a notional ratio.
@@ -165,7 +167,10 @@ function pairEvidence(data: Row) {
       imbalance = compare(multiply(magnitude(x), ratio), magnitude(y)) ? 'quantity' : 'matched';
     }
   }
-  return { a, b, ratio, ratioMode: pair.ratioMode, imbalance };
+  const extra = Object.entries(owned).filter(([symbol]) => symbol !== a.symbol && symbol !== b.symbol).map(([, qty]) => amount(qty));
+  const nonTarget = extra.some(qty => qty !== null && qty !== '0') ? true : extra.includes(null) ? null : false;
+  if (nonTarget !== false && imbalance === 'matched') imbalance = nonTarget ? 'non_target' : null;
+  return { a, b, ratio, ratioMode: pair.ratioMode, imbalance, nonTarget };
 }
 
 function crossEx(data: Row, now: number) {
@@ -182,12 +187,12 @@ function crossEx(data: Row, now: number) {
     ledgerBlocked: data.ledgerBlocked === true, leverageBlocked: Boolean(data.leverageBlocked), pendingLeverage: Boolean(data.pendingLeverage),
     pendingOrder: Boolean(job.pending || data.pendingId), pendingIoc: Boolean(job.ioc || data.iocId),
     conflict: data.pendingConflict === true || data.iocConflict === true, pendingRebalance: Boolean(object(data.rebalance).pending),
-    review: status === 'review', pendingHedge: pendingHedge !== null,
+    review: status === 'review', pendingHedge: pendingHedge !== null, nonTargetPosition: pair?.nonTarget === true,
   };
   const current = fresh(now, asOf, 90_000);
   return { asOf, current, configured: data.configured, accountId, status, pair, pendingHedge,
     alerts: Object.keys(flags).filter(k => flags[k as keyof typeof flags]),
-    incomplete: !current || !data.configured || !accountId || !pair?.imbalance ||
+    incomplete: !current || !data.configured || !accountId || !pair?.imbalance || pair.nonTarget === null ||
       (data.job !== null && !status) || pendingHedge?.residualQty === null };
 }
 type Risks = { guardian: ReturnType<typeof guardian>; crossEx: ReturnType<typeof crossEx> };
@@ -239,14 +244,17 @@ function riskChanges(old: Risks, current: Risks) {
   const diff = (before: unknown, after: unknown) => key(before) === key(after) ? [] : [{ before, after }];
   const a = old.crossEx, b = current.crossEx;
   const evidence = (v: NonNullable<Risks['crossEx']>) => ({ status: v.status, pair: v.pair, alerts: v.alerts, pendingHedge: v.pendingHedge });
+  const pools = (v: NonNullable<Risks['guardian']>) => key(v.venues.map(row => [row.venue, row.sharedWith]));
+  const prior = old.guardian, latest = current.guardian;
   return {
-    guardian: old.guardian && current.guardian ? diff(simplify(old.guardian), simplify(current.guardian)) : null,
+    guardian: prior && latest && !prior.incomplete && !latest.incomplete && pools(prior) === pools(latest)
+      ? diff(simplify(prior), simplify(latest)) : null,
     crossEx: a?.current && b?.current && a.configured && b.configured && a.accountId && a.accountId === b.accountId
       ? diff(evidence(a), evidence(b)) : null,
   };
 }
 
-type Snapshot = { at: number; assets: Assets; risks: Risks };
+type Snapshot = { at: number; assets: Assets; risks: Risks; guardianAt: number | null };
 type Slot = { previous?: Snapshot };
 const history = new WeakMap<Get, Map<string, Slot>>();
 const TTL_MS = 10 * 60_000;
@@ -310,22 +318,29 @@ export async function portfolioAnalysis(view: View, args: Options, get: Get): Pr
   if (forbidden) return { ...info, unavailable: 'forbidden' };
   if (history.get(get) !== cache || cache.get(path) !== slot) return { view, unavailable: 'superseded' };
   const expired = old && (at < old.at || at - old.at >= TTL_MS);
-  const snapshot = { at, assets: data, risks };
   const previous = expired ? undefined : old;
+  // Invalid observations must not replace a usable Guardian baseline or extend its lifetime.
+  const priorAt = previous?.guardianAt;
+  const prior = priorAt && at - priorAt < TTL_MS ? previous!.risks.guardian : null;
+  const latest = risks.guardian && !risks.guardian.incomplete ? risks.guardian : null;
+  const snapshot = { at, assets: data, risks: { ...risks, guardian: latest ?? prior },
+    guardianAt: latest ? at : prior ? priorAt! : null };
   // A future timestamp in a malformed observation must not pin the baseline.
   const regressed = (a: number | null | undefined, b: number | null | undefined) =>
     a != null && b != null && a <= previous!.at && a > b;
   const priorFetch = new Map(previous?.assets.scopes.map(s => [scopeKey(s), s.fetchedAt]));
   if (previous && (regressed(previous.assets.generatedAt, data.generatedAt)
     || data.scopes.some(s => regressed(priorFetch.get(scopeKey(s)), s.fetchedAt))
-    || regressed(previous.risks.guardian?.asOf, risks.guardian?.asOf)
+    || regressed(prior?.asOf, latest?.asOf)
+    || latest?.venues.some(row => regressed(prior?.venues.find(v => v.venue === row.venue && v.sharedWith === row.sharedWith)?.snapshotAt, row.snapshotAt))
     || regressed(previous.risks.crossEx?.asOf, risks.crossEx?.asOf))) return { ...info, unavailable: 'older_source' };
   if (bytes(snapshot) > 512 * 1024) return { ...info, unavailable: 'baseline_too_large' };
   slot.previous = snapshot;
   if (!previous) return bounded({ ...info, baseline: expired ? 'expired' : 'initial', ttlMs: TTL_MS }, { scopes: data.scopes });
   const { positionChanges, coverageChanges, ...summary } = changes(previous.assets, data);
   return bounded({ ...info, baseline: 'compared', previousAt: previous.at, ...summary,
-    riskChanges: riskChanges(previous.risks, risks),
-    comparison: '仅比较两次均有效的同一范围。不存在的仓位一侧为 null，不据此认定成交。风险来源缺失或账户不匹配时对应变化为 null。' },
+    guardianPreviousAt: prior ? priorAt : null,
+    riskChanges: riskChanges({ ...previous.risks, guardian: prior }, risks),
+    comparison: '仅比较双方有效的同一范围。资产别名仅标识交易所账户槽位，不能证明同一 UID，换绑后须重启重置基线。仓位一侧缺失为 null，不能认定成交。风险来源缺失、账户或共池不匹配时对应变化为 null。Guardian 使用最近有效基线。' },
     { coverageChanges, positionChanges });
 }

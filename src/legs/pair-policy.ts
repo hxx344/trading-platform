@@ -18,6 +18,11 @@ export interface LegRuleReads {
 }
 
 interface PairOrderRules {
+  executionQuote?(venue: Venue, symbol: string, signal: AbortSignal): Promise<Quote>;
+  ownsQuote?(book: Quote): boolean;
+  verifyQuote?(book: Quote): void;
+  latestQuote?(book: Quote): Quote;
+  checkExecution?(job: PairJob, books: Pair<Quote>): { limit: string; worst: string; verify(): void; detail?: Record<string, unknown> } | undefined;
   checkInstrument(job: PairJob, leg: PlannedLeg, reads: LegRuleReads, options?: { hedgeQuantity?: string; basisOnly?: boolean }): Promise<void>;
   checkLeadBudget(job: PairJob, leg: PlannedLeg, notional: () => string, quote: Quote): void;
   leadEndCode(code: string): Job['endCode'];

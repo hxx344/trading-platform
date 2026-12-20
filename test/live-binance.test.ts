@@ -24,7 +24,7 @@ function setup(options: { timeoutMs?: number; nativeSpreads?: boolean } = {}) {
 test('Binance 连接器：合约规则按目录解析（TRADIFI 永续、市价数量上限、取较大的最小数量），60 秒内复用；规则不完整时读取失败', async () => {
   const { venue, connector } = setup();
   const instrument = parseInstrument(await connector.instrument('CLUSDT', { signal: signal() }), 'binance', 'CLUSDT');
-  assert.deepEqual({ ...instrument, catalogVersion: undefined }, { venue: 'binance', symbol: 'CLUSDT', kind: 'linear-perpetual', settleAsset: 'USDT', contractSize: '1', tickSize: '0.01', quantityStep: '0.1', minQuantity: '0.1', maxQuantity: '10000', maxMarketQuantity: '500', minNotional: '5', catalogVersion: undefined });
+  assert.deepEqual({ ...instrument, catalogVersion: undefined }, { supportsFok: true, venue: 'binance', symbol: 'CLUSDT', kind: 'linear-perpetual', settleAsset: 'USDT', contractSize: '1', tickSize: '0.01', quantityStep: '0.1', minQuantity: '0.1', maxQuantity: '10000', maxMarketQuantity: '500', minNotional: '5', catalogVersion: undefined });
   assert.match(instrument.catalogVersion, /^bn-[0-9a-f]{16}$/);
   await connector.instrument('CLUSDT', { signal: signal() });
   assert.equal(venue.count('GET /fapi/v1/exchangeInfo'), 1);
@@ -547,4 +547,17 @@ test('P2-14/P2-20 Binance：-4061 失效持仓模式缓存，-1021 重试 before
     const queried = await connector.query(binding(), req, { signal: signal(), remoteId: placed.remoteId });
     assert.equal(queried?.updatedAt, NOW - 456);
   }
+});
+
+test('binance FOK 限价发单与原号核对均验证有效方式，拒绝市价 FOK', async () => {
+  const { venue, connector } = setup();
+  venue.fillAll = true;
+  const request = order({ timeInForce: 'fok' });
+  const report = await connector.place(binding(), request, send());
+  assert.equal(venue.calls.find(call => call.method === 'POST')!.params.get('timeInForce'), 'FOK');
+  assert.equal(report.status, 'filled');
+  const options = { signal: signal(), remoteId: report.remoteId };
+  assert.equal((await connector.query(binding(), request, options))?.filledQuantity, request.quantity);
+  await assert.rejects(connector.query(binding(), { ...request, timeInForce: 'ioc' }, options), kind('read-failed'));
+  await assert.rejects(connector.place(binding(), { ...request, type: 'market', limitPrice: null }, send()), kind('not-sent'));
 });

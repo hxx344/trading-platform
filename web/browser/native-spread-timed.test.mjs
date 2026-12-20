@@ -56,8 +56,16 @@ test('原生分时开仓应答丢失按原号核对，停止后带入分时平�
   const page = await openPage(t, browser, site, viewport);
   const writes = [], previews = [], rules = [], lookups = [];
   let plan, quantity = '0';
+  const empty = {
+    id: randomUUID(), market: 'native', preset: 'cross-exchange', action: 'open', status: 'failed', endCode: 'lead_unfilled',
+    nativeLead: { tif: 'fok', automatic: true }, ruleWaiting: true, reason: '首腿未成交（canceled），未发送对冲腿',
+    createdAt: Date.now(), deadlineAt: Date.now() + 60_000, locked: false, events: [], stopRequested: false,
+    legs: venues.map((venue, i) => ({ venue, symbol, side: i ? 'short' : 'long', orderType: 'market',
+      plannedQuantity: '0.03', filledQuantity: '0', plannedBarrels: '0.03', filledBarrels: '0', accountId: '***1234',
+      priceBound: '60060', operation: i ? null : { kind: 'order', state: 'canceled', limitPrice: '60045', filledQuantity: '0' } })),
+  };
   await page.route('**/api/native-spread/state', route => json(route, {
-    venues, rules, portfolio: portfolio(quantity, rules), jobs: [], transport: 'simulated', error: null,
+    venues, rules, portfolio: portfolio(quantity, rules), jobs: [empty], transport: 'simulated', error: null,
   }));
   await page.route('**/api/native-spread/symbols', route => json(route, { symbols: [symbol] }));
   await page.route('**/api/native-spread/funding*', route => json(route, { pairs: [] }));
@@ -68,7 +76,7 @@ test('原生分时开仓应答丢失按原号核对，停止后带入分时平�
     const close = input.action === 'close';
     const native = { ...input, quantity: close ? '0.01' : '0.03' };
     plan = { id: randomUUID(), expiresAt: Date.now() + 30_000, intent: { native }, notional: close ? '601' : '1802',
-      legs: venues.map((venue, i) => ({ venue, symbol, accountId: '***1234', side: i ? 'short' : 'long',
+      legs: venues.map((venue, i) => ({ ...(i === 0 ? { nativeLead: { tif: 'fok' } } : {}), venue, symbol, accountId: '***1234', side: i ? 'short' : 'long',
         orderSide: Boolean(i) === close ? 'buy' : 'sell', reduceOnly: close, quantity: native.quantity,
         instrument: { contractSize: '1' }, priceBound: books[i].ask, quote: { ...books[i], receivedAt: Date.now() } })),
     };
@@ -112,6 +120,12 @@ test('原生分时开仓应答丢失按原号核对，停止后带入分时平�
   const dialog = page.getByRole('dialog');
   const single = button('单次');
   await single.waitFor();
+  await page.locator('#oilHistory summary').click();
+  const batch = page.locator('[data-oil-job="' + empty.id + '"]');
+  await batch.getByText('等待下一次机会').waitFor();
+  assert.match(await batch.innerText(), /FOK 限价.*60045/);
+  assert.doesNotMatch(await batch.innerText(), /执行失败|canceled/);
+  await layout(page, '1280-empty', batch);
   assert.equal(await single.getAttribute('aria-pressed'), 'true');
   await button('分时').click();
   await page.getByLabel('每腿总量').fill('0.09');
@@ -123,6 +137,7 @@ test('原生分时开仓应答丢失按原号核对，停止后带入分时平�
   await button('预览分时开仓').click();
   await review.getByText(/首批预估 0.03 BTC/).waitFor();
   assert.match(await review.innerText(), /预览时价差未达标/);
+  assert.match(await review.innerText(), /FOK.*整笔取消/);
   assert.equal(previews[0].quantity, '0');
   assert.deepEqual(previews[0].automation, { timed: {
     totalQuantity: '0.09', maxQuantity: '0.04', intervalSec: 12, spreadPercent: '0.6', maxLegUsdt: '6000',
@@ -193,4 +208,5 @@ test('原生分时开仓应答丢失按原号核对，停止后带入分时平�
   assert.deepEqual(writes.map(([path]) => path.split('/').at(-1)), ['start', 'stop', 'start']);
   for (const [, body] of writes) assert.match(body.requestId, /^exec-v1-/);
   await layout(page, '390-progress', closing);
+  await layout(page, '390-empty', batch);
 });

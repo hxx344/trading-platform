@@ -30,7 +30,7 @@ export interface Harness {
 
 export const FAST: Partial<Budgets> = { callTimeoutMs: 50 };
 
-export function createHarness({ nativeSpread = false, budgets = {}, notionalLimits, checkHynixRebalance }: { nativeSpread?: boolean | typeof createNativeRules; budgets?: Partial<Budgets>; notionalLimits?: ExecutorOptions['notionalLimits']; checkHynixRebalance?: ExecutorOptions['checkHynixRebalance'] } = {}): Harness {
+export function createHarness({ nativeSpread = false, nativeDepth, budgets = {}, notionalLimits, checkHynixRebalance }: { nativeDepth?: ExecutorOptions['nativeDepth']; nativeSpread?: boolean | typeof createNativeRules; budgets?: Partial<Budgets>; notionalLimits?: ExecutorOptions['notionalLimits']; checkHynixRebalance?: ExecutorOptions['checkHynixRebalance'] } = {}): Harness {
   const dir = mkdtempSync(join(tmpdir(), 'pa-executor-'));
   const file = join(dir, 'executor.sqlite');
   const clock = { now: START };
@@ -41,7 +41,7 @@ export function createHarness({ nativeSpread = false, budgets = {}, notionalLimi
     const store = openStore(file);
     stores.push(store);
     const nativeRules = nativeSpread === true ? createNativeRules : nativeSpread;
-    return { store, ex: createExecutor({ store, ...(nativeRules ? { nativeRules } : {}), connectors: [binance, bybit], now, budgets: { ...FAST, ...budgets, ...extra }, notionalLimits, checkHynixRebalance }) };
+    return { store, ex: createExecutor({ store, nativeDepth, ...(nativeRules ? { nativeRules } : {}), connectors: [binance, bybit], now, budgets: { ...FAST, ...budgets, ...extra }, notionalLimits, checkHynixRebalance }) };
   };
   const first = make();
   first.ex.acquire();

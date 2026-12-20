@@ -76,7 +76,7 @@ export interface OrderRequest {
    * ioc: whatever does not fill at once is canceled by the venue. Market orders are always ioc. gtx: post-only, a limit
    * that would fill at once is refused or expired unfilled. Absent in rows written before it existed means gtc.
    */
-  timeInForce?: 'gtc' | 'ioc' | 'gtx';
+  timeInForce?: 'gtc' | 'ioc' | 'gtx' | 'fok';
   reduceOnly: boolean;
 }
 

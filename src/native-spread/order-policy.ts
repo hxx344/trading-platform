@@ -47,6 +47,12 @@ export const nativePairPolicy: PairExecutionPolicy = {
       const hedgeQuantity = options?.hedgeQuantity;
       const basisOnly = options?.basisOnly === true;
       const current = await reads.instrument(leg.venue, leg.symbol);
+      if (!hedgeQuantity && !basisOnly && leg.nativeLead?.tif === 'fok' && !current.supportsFok) {
+        reject('native_fok', '首腿已无法确认支持 FOK，未发送', 409);
+      }
+      if (!hedgeQuantity && !basisOnly && leg.nativeLead?.threshold !== undefined && cmp(current.tickSize, leg.instrument.tickSize) !== 0) {
+        reject('native_instrument', '首腿价格步长已变化，须重新核对价差保护价', 409);
+      }
       const sameCatalog = current.catalogVersion === leg.instrument.catalogVersion;
       const gateMultiplierChanged = leg.venue === 'gate' && cmp(current.quantityStep, leg.instrument.quantityStep) !== 0;
       const assetClassChanged = (current.assetClass ?? 'crypto') !== (leg.instrument.assetClass ?? 'crypto');

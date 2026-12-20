@@ -326,7 +326,7 @@ for (const strategy of [undefined, 'sustained-30s'] as const) {
     const jobs = h.ex.nativeState().jobs;
     assert.equal(jobs.length, 1);
     const opening = jobs[0]!;
-    assert.deepEqual(opening.legs.map(leg => [leg.orderSide, leg.priceBound]), [['buy', '99000'], ['sell', '99990']]);
+    assert.deepEqual(opening.legs.map(leg => [leg.orderSide, leg.priceBound]), [['buy', '99099'], ['sell', '99890.01']]);
     assert.equal(controls.submitted.length, 1);
     const [{ command: submitted, session }] = controls.submitted;
     assert.equal(h.ex.confirmedJob(submitted.requestId, submitted.previewId, session), opening.id);

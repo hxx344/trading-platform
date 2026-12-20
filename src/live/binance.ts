@@ -48,7 +48,7 @@ const KNOWN_REJECTIONS = new Set([
 const TIMESTAMP_CODE = -1021;
 const NOT_FOUND_CODE = -2013;
 /** GTX is the venue's post-only: one that would take liquidity is refused with -5022 (a known rejection) and never rests. */
-const timeInForceOf = (request: OrderRequest): string => request.timeInForce === 'ioc' ? 'IOC' : request.timeInForce === 'gtx' ? 'GTX' : 'GTC';
+const timeInForceOf = (request: OrderRequest): string => request.timeInForce === 'fok' ? 'FOK' : request.timeInForce === 'ioc' ? 'IOC' : request.timeInForce === 'gtx' ? 'GTX' : 'GTC';
 
 /**
  * Income types of one oil symbol (docs/oil.md section 9), copied from the workbench trades and funding ledgers (PR #345).
@@ -423,7 +423,7 @@ export function createBinanceConnector(options: BinanceConnectorOptions): VenueC
       maxQuantity: amount(lot.maxQty, '最大数量'), maxMarketQuantity: amount(market.maxQty, '市价最大数量'), minNotional: amount(notional.notional, '最小名义金额', 'nonnegative'),
     };
     const catalogVersion = `bn-${createHash('sha256').update(JSON.stringify(assetClass ? [assetClass, row.contractType, fields] : [row.contractType, fields])).digest('hex').slice(0, 16)}`;
-    return { venue: 'binance', symbol, kind: 'linear-perpetual', settleAsset: 'USDT', contractSize: '1', ...fields, catalogVersion, ...(assetClass ? { assetClass } : {}) };
+    return { venue: 'binance', symbol, kind: 'linear-perpetual', settleAsset: 'USDT', contractSize: '1', ...fields, catalogVersion, ...(timeInForce.includes('FOK') ? { supportsFok: true as const } : {}), ...(assetClass ? { assetClass } : {}) };
   }
 
   function checkOrder(request: OrderRequest): void {
@@ -431,6 +431,7 @@ export function createBinanceConnector(options: BinanceConnectorOptions): VenueC
     if (!canOrder(request.symbol)) refuse(`${request.symbol} 不是可执行合约`);
     if (!CLIENT_ID.test(request.clientOrderId)) refuse('客户订单号格式无效');
     try { amount(request.quantity, '数量'); if (request.limitPrice !== null) amount(request.limitPrice, '限价'); } catch { refuse('数量或价格无效'); }
+    if (request.timeInForce === 'fok' && request.type !== 'limit') refuse('FOK 必须指定限价');
     if (request.type === 'market' && (request.limitPrice !== null || request.timeInForce === 'gtc')) refuse('市价单不带限价，只能 IOC');
     if (request.type === 'limit' && request.limitPrice === null) refuse('限价单缺少价格');
     if (request.type === 'market' && request.timeInForce === 'gtx') refuse('市价单不能只挂单');

@@ -136,10 +136,11 @@ export interface Instrument {
   maxMarketQuantity: string;
   minNotional: string;
   catalogVersion: string;
+  supportsFok?: true;
   assetClass?: 'crypto' | 'equity' | 'commodity';
 }
 export function parseInstrument(value: unknown, venue: Venue, symbol: string): Instrument {
-  const raw = exactKeys(value, ['venue', 'symbol', 'kind', 'settleAsset', 'contractSize', 'tickSize', 'quantityStep', 'minQuantity', 'maxQuantity', 'maxMarketQuantity', 'minNotional', 'catalogVersion'], ['assetClass']);
+  const raw = exactKeys(value, ['venue', 'symbol', 'kind', 'settleAsset', 'contractSize', 'tickSize', 'quantityStep', 'minQuantity', 'maxQuantity', 'maxMarketQuantity', 'minNotional', 'catalogVersion'], ['assetClass', 'supportsFok']);
   if (raw.venue !== venue || raw.symbol !== symbol) reject('instrument_identity', '合约目录身份与请求不一致', 502);
   const settleAssets = [VENUE_SETTLE_ASSET[venue]] as const;
   const assetClass = raw.assetClass === undefined ? undefined : oneOf(raw.assetClass, ['crypto', 'equity', 'commodity'] as const, '合约资产类别');
@@ -155,6 +156,7 @@ export function parseInstrument(value: unknown, venue: Venue, symbol: string): I
     maxMarketQuantity: decimalField(raw.maxMarketQuantity, '市价单最大数量'),
     minNotional: decimalField(raw.minNotional, '最小名义金额', 'nonnegative'),
     catalogVersion: text(raw.catalogVersion, '目录版本'),
+    ...(raw.supportsFok === true ? { supportsFok: true } : {}),
     ...(assetClass !== undefined ? { assetClass } : {}),
   };
   if (cmp(instrument.minQuantity, instrument.maxQuantity) > 0) reject('instrument_rule', '合约数量规则不一致', 502);

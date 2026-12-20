@@ -523,3 +523,16 @@ test('P2-11/P2-12/P2-14/P2-20 Bybit：endTimeE0 右开+1、chaseOrderOpen 异合
     assert.equal(queried?.updatedAt, NOW - 321);
   }
 });
+
+test('bybit FOK 限价发单与原号核对均验证有效方式，拒绝市价 FOK', async () => {
+  const { venue, connector } = setup();
+  venue.fillAll = true;
+  const request = order({ timeInForce: 'fok' });
+  const report = await connector.place(binding(), request, send());
+  assert.equal(venue.last('POST /v5/order/create').body!.timeInForce, 'FOK');
+  assert.equal(report.status, 'filled');
+  const options = { signal: signal(), remoteId: report.remoteId };
+  assert.equal((await connector.query(binding(), request, options))?.filledQuantity, request.quantity);
+  await assert.rejects(connector.query(binding(), { ...request, timeInForce: 'ioc' }, options), kind('read-failed'));
+  await assert.rejects(connector.place(binding(), { ...request, type: 'market', limitPrice: null }, send()), kind('not-sent'));
+});

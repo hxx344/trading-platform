@@ -293,7 +293,7 @@ export const EVENT_CATEGORIES: Readonly<Record<string, AlertCategory>> = {
  */
 const NATIVE_TRANSIENT_ENDS: Readonly<Record<string, string>> = {
   price_moved: '发送前盘口越过价格保护界限',
-  lead_unfilled: '首腿 IOC 在保护价内无成交',
+  lead_unfilled: '首腿保护限价单零成交',
   native_price_rejected: '首腿因价格保护被交易所退回',
   native_quote: '盘口暂时缺失或不够新',
   native_pre_send: '发送前临时条件不满足',

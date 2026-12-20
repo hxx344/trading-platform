@@ -15,6 +15,7 @@ export function createExecutionEntryModules(context: ExecutionEntryContext, opti
     hynix: createHynixExecution({ environment: context.environment }, { checkHynixRebalance: options.checkHynixRebalance }),
     native: createNativeExecutionModule(context, {
       nativeRules: options.nativeRules,
+      nativeDepth: options.nativeDepth,
       checkExternalNativeConflict: options.checkExternalNativeConflict,
     }),
     goldoil: goldOilExecution,

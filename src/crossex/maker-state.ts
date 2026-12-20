@@ -364,8 +364,14 @@ export function makerState(link: MakerLink, book: Book, initialBase: Account, si
     const watch = watchEvidence(book, slot)!;
     if (trade) return true; // The ledger owns all live trade IDs until terminal settlement.
     const order = pushedOrder(row, watch);
-    if (!fresh(order.at)) throw new Error();
     const prior = reports.get(order.text)?.order;
+    // Freshness gates positive evidence only. An authenticated contradiction
+    // must survive fallback even when this push is too old to settle the order.
+    if (prior?.terminal && order.terminal && !sameTerminal(prior, order)) {
+      watch.record([{ conflict: true }]);
+      throw new Error();
+    }
+    if (!fresh(order.at)) throw new Error();
     if (prior?.terminal) {
       if (!order.terminal) {
         if (order.at > prior.at || new D(order.filled).gt(prior.filled) ||
@@ -377,10 +383,6 @@ export function makerState(link: MakerLink, book: Book, initialBase: Account, si
         if (!book.blocked && ev && !ev.pendingConflict && order.at === prior.at) return false;
         validateReport(book, order, slot);
       } else {
-        if (!sameTerminal(prior, order)) {
-          watch.record([{ conflict: true }]);
-          throw new Error();
-        }
         validateReport(book, order, slot);
         const ev = slot === 'pending' ? book.evidence : book.iocEvidence;
         const fullFilled = prior.status === 'FILLED' && new D(prior.filled).eq(prior.qty);

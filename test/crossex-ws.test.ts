@@ -3015,7 +3015,7 @@ test('CrossEx 开仓 401.6 → 601.6 股，Gate 满成同毫秒的中间仓位�
 
 test('CrossEx 同毫秒中间仓位降级核对仍拒绝原单满成后的矛盾终态', async t => {
   t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
-  for (const kind of ['rest-average', 'rest-state', 'ws-average', 'ioc-average'] as const) {
+  for (const kind of ['rest-average', 'rest-state', 'ws-average', 'ioc-average', 'stale-ws-average'] as const) {
     const f = await exchange(t);
     await f.start({ qty: '20', slice: '10' });
     f.flags.skipPosition = true;
@@ -3027,7 +3027,8 @@ test('CrossEx 同毫秒中间仓位降级核对仍拒绝原单满成后的矛盾
     f.hooks.onLookup = o => {
       if (injected || o.exchange_type !== (kind === 'ioc-average' ? 'BINANCE' : 'GATE')) return;
       injected = true;
-      if (kind === 'ws-average') f.push('order', { ...o, executed_avg_price: '9.98' });
+      if (kind === 'stale-ws-average') f.push('order', { ...o, executed_avg_price: '9.98', update_time: String(Number(o.update_time) - 1100) });
+      else if (kind === 'ws-average') f.push('order', { ...o, executed_avg_price: '9.98' });
       else if (kind === 'rest-state') o.state = 'CANCELLED';
       else o.executed_avg_price = '9.98';
     };

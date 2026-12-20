@@ -1010,12 +1010,13 @@ export function planDeLeverageToTargetLtv(input: DeLeverageToTargetLtvInput): De
     return fullClosePlan();
   }
 
+  const proceedsNumFactor = estimatedSellPrice1e8 * netFactor;
+  const proceedsDenFactor = priceDiv * 100_000_000n;
   const computeNetProceeds = (col: bigint): bigint =>
-    (col * estimatedSellPrice1e8 * netFactor) / (priceDiv * 100_000_000n);
+    (col * proceedsNumFactor) / proceedsDenFactor;
 
-  const evalPostProjectedLtvBps = (colWithdraw: bigint, repayAmt: bigint): number => {
+  const evalPostProjectedLtvFromAfterDebt = (colWithdraw: bigint, afterDebt: bigint): number => {
     const afterCol = collateralRaw > colWithdraw ? collateralRaw - colWithdraw : 0n;
-    const afterDebt = debtRaw > repayAmt ? debtRaw - repayAmt : 0n;
     if (afterDebt <= 0n) return 0;
     if (afterCol <= 0n) return 10_000;
     const afterColValLoan = (afterCol * morphoOraclePrice) / MORPHO_ORACLE_PRICE_SCALE;
@@ -1026,19 +1027,78 @@ export function planDeLeverageToTargetLtv(input: DeLeverageToTargetLtvInput): De
     return Number((afterDebt * 10_000n + afterColValProj - 1n) / afterColValProj);
   };
 
+  /**
+   * 评估给定撤押量 col 在 Morpho 真实 borrowShares 离散化下的减杠杆方案：
+   * - 若净产出 >= debtRaw，可直接归还全部 borrowSharesRaw（零剩余债务）；
+   * - 否则 repaySharesRaw = (borrowSharesRaw * proceeds) / debtRaw，必须同时满足：
+   *   1) MorphoLoopVault._runDeLoop 链上不变量 repaySharesRaw * collateralRaw > borrowSharesRaw * col（strictlyReducedLtv）；
+   *   2) 按离散化后真实剩余债务 ceil(debtRaw * (borrowSharesRaw - repaySharesRaw) / borrowSharesRaw) 计算的投影 LTV <= targetLtvBps。
+   */
+  const evaluatePartialCandidate = (col: bigint): {
+    ok: boolean;
+    withdrawCol: bigint;
+    repayAssets: bigint;
+    repayShares: bigint;
+    postLtvBps: number;
+  } => {
+    if (col <= 0n || col >= collateralRaw) {
+      return { ok: false, withdrawCol: col, repayAssets: 0n, repayShares: 0n, postLtvBps: 10_000 };
+    }
+    const proceeds = computeNetProceeds(col);
+    if (proceeds >= debtRaw) {
+      return {
+        ok: true,
+        withdrawCol: col,
+        repayAssets: debtRaw,
+        repayShares: borrowSharesRaw,
+        postLtvBps: 0,
+      };
+    }
+    const shares = (borrowSharesRaw * proceeds) / debtRaw;
+    if (shares <= 0n || shares >= borrowSharesRaw) {
+      return { ok: false, withdrawCol: col, repayAssets: proceeds, repayShares: 0n, postLtvBps: 10_000 };
+    }
+    if (shares * collateralRaw <= borrowSharesRaw * col) {
+      const afterSharesBad = borrowSharesRaw - shares;
+      const afterDebtBad = (debtRaw * afterSharesBad + borrowSharesRaw - 1n) / borrowSharesRaw;
+      return {
+        ok: false,
+        withdrawCol: col,
+        repayAssets: proceeds,
+        repayShares: shares,
+        postLtvBps: evalPostProjectedLtvFromAfterDebt(col, afterDebtBad),
+      };
+    }
+    const afterShares = borrowSharesRaw - shares;
+    const afterDebt = (debtRaw * afterShares + borrowSharesRaw - 1n) / borrowSharesRaw;
+    const postLtv = evalPostProjectedLtvFromAfterDebt(col, afterDebt);
+    return {
+      ok: postLtv <= targetLtvBps,
+      withdrawCol: col,
+      repayAssets: proceeds,
+      repayShares: shares,
+      postLtvBps: postLtv,
+    };
+  };
+
+  /** 达成至少 targetShares 份额偿还所需的最小撤押抵押品数量（最大化剩余抵押品）。 */
+  const minColForShares = (targetShares: bigint): bigint => {
+    if (targetShares <= 0n) return 1n;
+    const reqProceeds = targetShares >= borrowSharesRaw
+      ? debtRaw
+      : (targetShares * debtRaw + borrowSharesRaw - 1n) / borrowSharesRaw;
+    if (reqProceeds <= 0n) return 1n;
+    return (reqProceeds * proceedsDenFactor + proceedsNumFactor - 1n) / proceedsNumFactor;
+  };
+
   let withdrawCol = (collateralRaw * debtExcessRaw + rhs - 1n) / rhs;
   if (withdrawCol <= 0n) withdrawCol = 1n;
   if (withdrawCol >= collateralRaw) return fullClosePlan();
 
-  let netProceeds = computeNetProceeds(withdrawCol);
-  // 若按该撤押量即可覆盖 100% 债务，按刚好覆盖全债的撤押量清债即可（留存其余无债抵押品）
-  if (netProceeds >= debtRaw) {
-    const fullDebtCol = totalNetSwapProceeds > 0n
-      ? (collateralRaw * debtRaw + totalNetSwapProceeds - 1n) / totalNetSwapProceeds
-      : collateralRaw;
-    if (fullDebtCol >= collateralRaw) return fullClosePlan();
-    const boundedCol = fullDebtCol < withdrawCol ? fullDebtCol : withdrawCol;
-    const adjCol = computeNetProceeds(boundedCol) >= debtRaw ? boundedCol : withdrawCol;
+  // 若按初始撤押量即可覆盖 100% 债务，收缩至刚好覆盖全债的最小撤押量（留存其余无债抵押品）
+  if (computeNetProceeds(withdrawCol) >= debtRaw) {
+    const fullDebtCol = minColForShares(borrowSharesRaw);
+    const adjCol = fullDebtCol < withdrawCol && computeNetProceeds(fullDebtCol) >= debtRaw ? fullDebtCol : withdrawCol;
     if (adjCol >= collateralRaw) return fullClosePlan();
     return {
       alreadySafe: false,
@@ -1056,78 +1116,84 @@ export function planDeLeverageToTargetLtv(input: DeLeverageToTargetLtvInput): De
     };
   }
 
-  // 舍入保护：若整数向下取整使预测后 LTV 略高，先微调 4 步；若仍未收敛则用单调二分求解精确最小撤押量，确保严格 <= targetLtvBps（P2-7）
-  let postLtvBps = evalPostProjectedLtvBps(withdrawCol, netProceeds);
-  for (let bump = 0; bump < 4 && postLtvBps > targetLtvBps; bump++) {
+  let chosen = evaluatePartialCandidate(withdrawCol);
+  for (let bump = 0; bump < 4 && !chosen.ok; bump++) {
     const step = withdrawCol / 100n > 0n ? withdrawCol / 100n : 1n;
     if (withdrawCol + step >= collateralRaw) break;
     withdrawCol = withdrawCol + step;
-    netProceeds = computeNetProceeds(withdrawCol);
-    if (netProceeds >= debtRaw) {
-      return {
-        alreadySafe: false,
-        currentOracleLtvBps,
-        currentProjectedLtvBps,
-        targetLtvBps,
-        debtExcessRaw,
-        idleRepayAssetsRaw,
-        idleRepaySufficient,
-        closeAll: false,
-        withdrawCollateralRaw: withdrawCol,
-        repayDebtAssetsTargetRaw: debtRaw,
-        repaySharesRaw: borrowSharesRaw,
-        expectedPostProjectedLtvBps: 0,
-      };
+    chosen = evaluatePartialCandidate(withdrawCol);
+    if (chosen.ok && chosen.repayShares === borrowSharesRaw) {
+      const tightFull = minColForShares(borrowSharesRaw);
+      if (tightFull < chosen.withdrawCol && computeNetProceeds(tightFull) >= debtRaw) {
+        chosen = evaluatePartialCandidate(tightFull);
+      }
+      break;
     }
-    postLtvBps = evalPostProjectedLtvBps(withdrawCol, netProceeds);
   }
 
-  if (postLtvBps > targetLtvBps) {
-    const maxPartialCol = collateralRaw - 1n;
-    if (maxPartialCol <= withdrawCol) return fullClosePlan();
-    const maxPartialProceeds = computeNetProceeds(maxPartialCol);
-    const maxPartialLtv = maxPartialProceeds >= debtRaw ? 0 : evalPostProjectedLtvBps(maxPartialCol, maxPartialProceeds);
-    if (maxPartialLtv > targetLtvBps) {
-      return fullClosePlan();
-    }
-    let lo = withdrawCol + 1n;
-    let hi = maxPartialCol;
-    while (lo < hi) {
-      const mid = lo + (hi - lo) / 2n;
-      const midProceeds = computeNetProceeds(mid);
-      const midLtv = midProceeds >= debtRaw ? 0 : evalPostProjectedLtvBps(mid, midProceeds);
-      if (midLtv <= targetLtvBps) {
-        hi = mid;
-      } else {
-        lo = mid + 1n;
+  // 若微调后仍因份额离散化未满足 targetLtvBps 或 strictlyReducedLtv，按目标偿还份额 s 二分求解精确最小撤押量 minColForShares(s)
+  if (!chosen.ok) {
+    const baseShares = (borrowSharesRaw * computeNetProceeds(withdrawCol)) / debtRaw;
+    let loS = baseShares > 0n ? baseShares : 1n;
+    let hiS = borrowSharesRaw;
+    let bestValid: ReturnType<typeof evaluatePartialCandidate> | null = null;
+    const hiCand = evaluatePartialCandidate(minColForShares(hiS));
+    if (hiCand.ok) {
+      bestValid = hiCand;
+      while (loS < hiS) {
+        const midS = loS + (hiS - loS) / 2n;
+        const midCol = minColForShares(midS);
+        if (midCol >= collateralRaw) {
+          hiS = midS;
+          continue;
+        }
+        const midCand = evaluatePartialCandidate(midCol);
+        if (midCand.ok) {
+          bestValid = midCand;
+          hiS = midS;
+        } else {
+          loS = midS + 1n;
+        }
+      }
+    } else {
+      // 全清债所需撤押 >= collateralRaw 时，在 [loS, borrowSharesRaw - 1n] 搜索最大仍 < collateralRaw 的份额上界
+      let maxFeasibleS = borrowSharesRaw - 1n;
+      if (maxFeasibleS < loS) return fullClosePlan();
+      // 若上界 minColForShares(maxFeasibleS) >= collateralRaw，二分收敛到最大 col < collateralRaw 的份额
+      if (minColForShares(maxFeasibleS) >= collateralRaw) {
+        let a = loS;
+        let b = maxFeasibleS;
+        let foundS = 0n;
+        while (a <= b) {
+          const m = a + (b - a) / 2n;
+          if (minColForShares(m) < collateralRaw) {
+            foundS = m;
+            a = m + 1n;
+          } else {
+            if (m === 0n) break;
+            b = m - 1n;
+          }
+        }
+        if (foundS < loS) return fullClosePlan();
+        maxFeasibleS = foundS;
+      }
+      const maxCand = evaluatePartialCandidate(minColForShares(maxFeasibleS));
+      if (!maxCand.ok) return fullClosePlan();
+      bestValid = maxCand;
+      hiS = maxFeasibleS;
+      while (loS < hiS) {
+        const midS = loS + (hiS - loS) / 2n;
+        const midCand = evaluatePartialCandidate(minColForShares(midS));
+        if (midCand.ok) {
+          bestValid = midCand;
+          hiS = midS;
+        } else {
+          loS = midS + 1n;
+        }
       }
     }
-    withdrawCol = hi;
-    netProceeds = computeNetProceeds(withdrawCol);
-    if (netProceeds >= debtRaw) {
-      return {
-        alreadySafe: false,
-        currentOracleLtvBps,
-        currentProjectedLtvBps,
-        targetLtvBps,
-        debtExcessRaw,
-        idleRepayAssetsRaw,
-        idleRepaySufficient,
-        closeAll: false,
-        withdrawCollateralRaw: withdrawCol,
-        repayDebtAssetsTargetRaw: debtRaw,
-        repaySharesRaw: borrowSharesRaw,
-        expectedPostProjectedLtvBps: 0,
-      };
-    }
-    postLtvBps = evalPostProjectedLtvBps(withdrawCol, netProceeds);
-    if (postLtvBps > targetLtvBps) return fullClosePlan();
-  }
-
-  let repaySharesRaw = (borrowSharesRaw * netProceeds) / debtRaw;
-  if (repaySharesRaw <= 0n) repaySharesRaw = 1n;
-  if (repaySharesRaw >= borrowSharesRaw && borrowSharesRaw > 1n) {
-    repaySharesRaw = borrowSharesRaw - 1n;
+    if (!bestValid || !bestValid.ok) return fullClosePlan();
+    chosen = bestValid;
   }
 
   return {
@@ -1139,10 +1205,10 @@ export function planDeLeverageToTargetLtv(input: DeLeverageToTargetLtvInput): De
     idleRepayAssetsRaw,
     idleRepaySufficient,
     closeAll: false,
-    withdrawCollateralRaw: withdrawCol,
-    repayDebtAssetsTargetRaw: netProceeds,
-    repaySharesRaw,
-    expectedPostProjectedLtvBps: postLtvBps,
+    withdrawCollateralRaw: chosen.withdrawCol,
+    repayDebtAssetsTargetRaw: chosen.repayAssets,
+    repaySharesRaw: chosen.repayShares,
+    expectedPostProjectedLtvBps: chosen.postLtvBps,
   };
 }
 

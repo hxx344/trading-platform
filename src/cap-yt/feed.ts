@@ -16,6 +16,7 @@ import {
   buildCapYtSnapshot,
   CAP_YT_FUNDING_MAX_AGE_MS,
   CAP_YT_OI_MAX_AGE_MS,
+  CAP_YT_POSITIONS_MAX_AGE_MS,
   CAP_YT_PRICE_MAX_AGE_MS,
   capYtFreshAt,
   readCapHedges,
@@ -163,6 +164,7 @@ export function createCapYtFeed(options: CapYtFeedOptions = {}): CapYtFeed {
   let lastManualRefreshAt = 0;
   let lastMorphoAt = 0;
   let inflightPoll: Promise<CapYtSnapshotView> | null = null;
+  let inflightForcedMorpho = false;
   let wakeTimer: (() => void) | null = null;
 
   function wake(): void {
@@ -274,7 +276,7 @@ export function createCapYtFeed(options: CapYtFeedOptions = {}): CapYtFeed {
       [collected.sources.asset, staleAfterMs],
       [collected.sources.price, priceMaxAge],
       [collected.sources.funding, CAP_YT_FUNDING_MAX_AGE_MS],
-      [collected.sources.positions, Math.min(staleAfterMs, 59_999)],
+      [collected.sources.positions, Math.min(staleAfterMs, CAP_YT_POSITIONS_MAX_AGE_MS)],
       [collected.sources.morpho, staleAfterMs],
     ];
     for (const [src, maxAge] of sourceBounds) {
@@ -337,9 +339,11 @@ export function createCapYtFeed(options: CapYtFeedOptions = {}): CapYtFeed {
 
   async function runPoll(forceMorpho = false): Promise<CapYtSnapshotView> {
     const startedAt = now();
-    // 链头失效时没有扫描范围可提供 epoch，轮询期间重设过告警就丢弃旧轮的 PT 结果。
+    // 链头失效时没有扫描范围可提供 epoch，轮询期间重设过告警就丢弃旧轮的 PT / Morpho CreateMarket 结果。
     const ptPoll = alerts.needsPtScan() ? alerts.view() : null;
     const ptPollCurrent = () => ptPoll !== null && ptPoll.revision === alerts.view().revision;
+    const mcPoll = alerts.needsMorphoCreateScan() ? alerts.view() : null;
+    const mcPollCurrent = () => mcPoll !== null && mcPoll.revision === alerts.view().revision;
     // 上游拉取仅绑定停机信号与轮询超时，绝不绑定单个 HTTP 请求 signal，避免单客户端断连毒化共享状态与 RPC 冷却。
     const pollSignal = anySignal([stopController.signal], 25_000);
 
@@ -563,8 +567,16 @@ export function createCapYtFeed(options: CapYtFeedOptions = {}): CapYtFeed {
     const ptRange = ptHeadOk && clients.fetchPtTransfers && ptPollCurrent()
       ? alerts.nextPtScanRange(currentBlock, readAt)
       : null;
-    const mcRange = currentBlock !== null && clients.fetchMorphoCreateMarkets
-      ? alerts.nextMorphoCreateScanRange(currentBlock, startedAt)
+    const mcBlockTimeInvalid = rpcRes.ok && blockAt != null && (
+      !Number.isSafeInteger(blockAt)
+      || !capYtFreshAt(blockAt, rpcRes.receivedAt, ptHeadMaxAgeMs)
+      || !capYtFreshAt(blockAt, readAt, ptHeadMaxAgeMs)
+    );
+    const mcHeadOk = rpcRes.ok && currentBlock !== null && Number.isSafeInteger(currentBlock)
+      && currentBlock >= (mcPoll?.scan.morphoCreateLastScannedBlock ?? 0)
+      && !mcBlockTimeInvalid;
+    const mcRange = mcHeadOk && clients.fetchMorphoCreateMarkets && mcPollCurrent()
+      ? alerts.nextMorphoCreateScanRange(currentBlock, readAt)
       : null;
 
     const [morphoRes, ptScanRes, mcScanRes] = await Promise.all([
@@ -678,11 +690,15 @@ export function createCapYtFeed(options: CapYtFeedOptions = {}): CapYtFeed {
           }
         }
       }
-      if (mcRange && mcScanRes) {
-        if (mcScanRes.ok) {
-          alerts.recordMorphoCreateResult(mcScanRes.value, cachedSnapshot, finishedAt, mcRange.epoch);
-        } else {
-          alerts.recordMorphoCreateFailure(sanitizeCapYtError(mcScanRes.error, 'Morpho 建池扫描失败'), finishedAt, mcRange.epoch);
+      if (mcPollCurrent()) {
+        if (!mcHeadOk || (blockAt != null && !capYtFreshAt(blockAt, finishedAt, ptHeadMaxAgeMs))) {
+          alerts.recordMorphoCreateFailure('Morpho 建池扫描链头不可用或区块时间异常、过旧，等待补扫', finishedAt, mcRange?.epoch);
+        } else if (mcRange && mcScanRes) {
+          if (mcScanRes.ok) {
+            alerts.recordMorphoCreateResult(mcScanRes.value, cachedSnapshot, finishedAt, mcRange.epoch);
+          } else {
+            alerts.recordMorphoCreateFailure(sanitizeCapYtError(mcScanRes.error, 'Morpho 建池扫描失败'), finishedAt, mcRange.epoch);
+          }
         }
       }
       alerts.evaluateSnapshot(cachedSnapshot, nextMorphoMarkets, morphoDiscoveryComplete, finishedAt);
@@ -725,9 +741,26 @@ export function createCapYtFeed(options: CapYtFeedOptions = {}): CapYtFeed {
   }
 
   async function pollOnce(signal?: AbortSignal, pollOpts?: { forceMorpho?: boolean }): Promise<CapYtSnapshotView> {
+    const forceMorpho = pollOpts?.forceMorpho === true;
     if (!inflightPoll) {
-      const job = runPoll(pollOpts?.forceMorpho === true).finally(() => {
-        if (inflightPoll === job) inflightPoll = null;
+      inflightForcedMorpho = forceMorpho;
+      const job = runPoll(forceMorpho).finally(() => {
+        if (inflightPoll === job) {
+          inflightPoll = null;
+          inflightForcedMorpho = false;
+        }
+      });
+      inflightPoll = job;
+    } else if (forceMorpho && !inflightForcedMorpho) {
+      inflightForcedMorpho = true;
+      const job = inflightPoll.then(
+        () => runPoll(true),
+        () => runPoll(true),
+      ).finally(() => {
+        if (inflightPoll === job) {
+          inflightPoll = null;
+          inflightForcedMorpho = false;
+        }
       });
       inflightPoll = job;
     }
@@ -821,10 +854,13 @@ export function createCapYtFeed(options: CapYtFeedOptions = {}): CapYtFeed {
       };
     },
     async refreshNow(signal) {
-      lastViewerAt = now();
-      const remaining = refreshCooldownMs - (now() - lastManualRefreshAt);
-      if (lastManualRefreshAt > 0 && remaining > 0) {
-        return { refreshed: false, cooldownRemainingMs: remaining, snapshot: liveSnapshot() };
+      const t = now();
+      lastViewerAt = t;
+      const elapsed = t - lastManualRefreshAt;
+      if (lastManualRefreshAt > 0 && elapsed < 0) {
+        lastManualRefreshAt = 0;
+      } else if (lastManualRefreshAt > 0 && elapsed < refreshCooldownMs) {
+        return { refreshed: false, cooldownRemainingMs: refreshCooldownMs - elapsed, snapshot: liveSnapshot() };
       }
       const snapshot = await pollOnce(signal, { forceMorpho: true });
       lastManualRefreshAt = now();

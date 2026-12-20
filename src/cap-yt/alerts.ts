@@ -1383,6 +1383,8 @@ export function createCapYtAlertEngine(options: CapYtAlertEngineOptions): CapYtA
       if (!ensureStatesLoaded(at)) return null;
       if (morphoCreateCursor.lastBlock === null) {
         morphoCreateCursor = { lastBlock: currentBlock, minScanBlock: currentBlock + 1 };
+        morphoCreateOk = true;
+        morphoCreateError = null;
         persistMorphoCreateCursor(at);
         return null;
       }
@@ -1507,8 +1509,13 @@ export function createCapYtAlertEngine(options: CapYtAlertEngineOptions): CapYtA
       if (epoch !== undefined && epoch !== scanEpoch) return;
       if (!ensureStatesLoaded(at)) return;
       const cfg = configRecord.config;
-      morphoCreateOk = true;
-      morphoCreateError = null;
+      if (result.truncated || result.droppedBlocks > 0) {
+        morphoCreateOk = false;
+        morphoCreateError = `Morpho 建池扫描跳过 ${result.droppedBlocks} 个历史区块，等待 Morpho REST 全量对账`;
+      } else if (!morphoCreateError || !morphoCreateError.startsWith('Morpho 建池扫描跳过 ')) {
+        morphoCreateOk = true;
+        morphoCreateError = null;
+      }
       if (morphoCreateCursor.lastBlock === null || result.scannedToBlock > morphoCreateCursor.lastBlock) {
         morphoCreateCursor.lastBlock = result.scannedToBlock;
         persistMorphoCreateCursor(at);
@@ -1539,6 +1546,10 @@ export function createCapYtAlertEngine(options: CapYtAlertEngineOptions): CapYtA
     evaluateSnapshot(snapshot, morphoMarkets, morphoDiscoveryComplete, at) {
       if (!ensureStatesLoaded(at)) return;
       const cfg = configRecord.config;
+      if (morphoDiscoveryComplete && snapshot.sources.morpho.ok && morphoCreateError?.startsWith('Morpho 建池扫描跳过 ')) {
+        morphoCreateOk = true;
+        morphoCreateError = null;
+      }
       // 首次成功读取 Morpho REST 时静默纳入既有市场建立基线，避免对已部署的测试池或历史池误报“新池上线”
       if (morphoDiscoveryComplete && !knownMorphoMeta.initialized) {
         for (const m of morphoMarkets) {
@@ -1806,6 +1817,9 @@ export function createCapYtAlertEngine(options: CapYtAlertEngineOptions): CapYtA
         throw new ContractError(400, 'no_robot', '未配置飞书监控机器人（secrets.json 缺 feishuMonitor 或 feishu）');
       }
       const at = now();
+      if (lastTestAt > 0 && at < lastTestAt) {
+        lastTestAt = 0;
+      }
       const remaining = CAP_YT_ALERT_TEST_COOLDOWN_MS - (at - lastTestAt);
       if (lastTestAt > 0 && remaining > 0) {
         throw new ContractError(429, 'rate_limited', `测试通知冷却中，请 ${Math.ceil(remaining / 1000)} 秒后再试`);

@@ -158,11 +158,20 @@ export function computeRealizedVol(rows: readonly unknown[]): RealizedVolSummary
   const ordered = [...byDay.values()].sort((a, b) => a.start - b.start);
   if (ordered.length < 8) return null;
   const closes = ordered.map(item => item.close);
+  const lastItem = ordered.at(-1)!;
   const rv = (window: number): number | null => {
-    if (closes.length < window + 1) return null;
-    const slice = closes.slice(-(window + 1));
+    if (ordered.length < window + 1) return null;
+    const cutoff = lastItem.start - window * DAY_MS - 12 * HOUR_MS;
+    const slice = ordered.filter(item => item.start >= cutoff);
+    if (slice.length < Math.max(2, Math.ceil(window * 0.7) + 1)) return null;
     const rets: number[] = [];
-    for (let i = 1; i < slice.length; i += 1) rets.push(Math.log(slice[i]! / slice[i - 1]!));
+    for (let i = 1; i < slice.length; i += 1) {
+      const dtDays = (slice[i]!.start - slice[i - 1]!.start) / DAY_MS;
+      if (!(dtDays >= 0.5 && dtDays <= 14)) continue;
+      const scale = Math.abs(dtDays - 1) < 1e-6 ? 1 : Math.sqrt(dtDays);
+      rets.push(Math.log(slice[i]!.close / slice[i - 1]!.close) / scale);
+    }
+    if (rets.length < Math.max(2, Math.ceil(window * 0.7))) return null;
     const mean = rets.reduce((sum, x) => sum + x, 0) / rets.length;
     const variance = rets.reduce((sum, x) => sum + (x - mean) ** 2, 0) / Math.max(1, rets.length - 1);
     return round(Math.sqrt(variance * 365) * 100, 1);
@@ -172,15 +181,30 @@ export function computeRealizedVol(rows: readonly unknown[]): RealizedVolSummary
     const slice = closes.slice(-window);
     return round(slice.reduce((sum, x) => sum + x, 0) / window, 1);
   };
-  const last = closes.at(-1)!;
-  const last30 = ordered.slice(-30);
+  const closeNear = (daysBack: number): number | null => {
+    const target = lastItem.start - daysBack * DAY_MS;
+    let best: (typeof ordered)[number] | null = null;
+    let bestDiff = 18 * HOUR_MS;
+    for (const item of ordered) {
+      const diff = Math.abs(item.start - target);
+      if (diff <= bestDiff) {
+        bestDiff = diff;
+        best = item;
+      }
+    }
+    return best ? best.close : null;
+  };
+  const last = lastItem.close;
+  const ref7 = closeNear(7);
+  const ref30 = closeNear(30);
+  const last30 = ordered.filter(item => item.start >= lastItem.start - 30 * DAY_MS - 12 * HOUR_MS);
   return {
     rv7: rv(7),
     rv14: rv(14),
     rv30: rv(30),
     rv50: rv(50),
-    ret7dPct: closes.length >= 8 ? round((last / closes.at(-8)! - 1) * 100, 1) : null,
-    ret30dPct: closes.length >= 31 ? round((last / closes.at(-31)! - 1) * 100, 1) : null,
+    ret7dPct: ref7 !== null ? round((last / ref7 - 1) * 100, 1) : null,
+    ret30dPct: ref30 !== null ? round((last / ref30 - 1) * 100, 1) : null,
     high30d: round(Math.max(...last30.map(item => item.high)), 1),
     low30d: round(Math.min(...last30.map(item => item.low)), 1),
     ma20: ma(20),

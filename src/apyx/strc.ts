@@ -124,15 +124,16 @@ function extractMonitorVenues(quotes: readonly StrcPerpetualQuoteInput[], t: num
     if (!isStrcQuote(q)) continue;
     const bid = finitePos(q.bid);
     const ask = finitePos(q.ask);
+    const validBookPair = bid !== null && ask !== null && ask >= bid;
     const markVal = finitePos(q.mark);
-    const mark = markVal ?? (bid !== null && ask !== null ? (bid + ask) / 2 : null) ?? finitePos(q.last);
+    const mark = markVal ?? (validBookPair ? (bid! + ask!) / 2 : null) ?? finitePos(q.last);
     if (mark === null) continue;
     const priceAt = markVal !== null
       ? (q.markAt ?? q.receivedAt)
-      : (bid !== null && ask !== null ? (q.bidAskAt ?? q.receivedAt) : q.receivedAt);
+      : (validBookPair ? (q.bidAskAt ?? q.receivedAt) : q.receivedAt);
     if (typeof priceAt !== 'number' || !Number.isFinite(priceAt) || t - priceAt > BOOK_STALE_MS || priceAt > t + MAX_FUTURE_MS) continue;
-    const spreadBps = bid !== null && ask !== null && ask >= bid
-      ? roundNum(((ask - bid) / ((ask + bid) / 2)) * 10_000, 1)
+    const spreadBps = validBookPair
+      ? roundNum(((ask! - bid!) / ((ask! + bid!) / 2)) * 10_000, 1)
       : null;
 
     const fundingAt = q.fundingAt ?? q.receivedAt;
@@ -319,7 +320,7 @@ export function createApyxStrcClient(options: ApyxStrcOptions = {}): ApyxStrcCli
 
   async function resolveBinanceIntervalHours(symbol: string, signal?: AbortSignal): Promise<number | null> {
     const t = now();
-    if (fundingInfoCache && t - fundingInfoCache.fetchedAt <= FUNDING_INFO_TTL_MS) {
+    if (fundingInfoCache && t >= fundingInfoCache.fetchedAt && t - fundingInfoCache.fetchedAt <= FUNDING_INFO_TTL_MS) {
       return fundingInfoCache.intervals.get(symbol) ?? null;
     }
     const reqSignal = anySignal([signal], timeoutMs);
@@ -351,7 +352,8 @@ export function createApyxStrcClient(options: ApyxStrcOptions = {}): ApyxStrcCli
     } catch (error) {
       if (signal?.aborted) throw error;
     }
-    if (fundingInfoCache && now() - fundingInfoCache.fetchedAt <= FUNDING_INFO_MAX_STALE_MS) {
+    const fallbackAt = now();
+    if (fundingInfoCache && fallbackAt >= fundingInfoCache.fetchedAt && fallbackAt - fundingInfoCache.fetchedAt <= FUNDING_INFO_MAX_STALE_MS) {
       return fundingInfoCache.intervals.get(symbol) ?? null;
     }
     return null;

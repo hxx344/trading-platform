@@ -154,6 +154,10 @@ export interface ApyxStore extends ApyxAlertPersistence {
   recordSample(sample: Omit<ApyxSamplePoint, 'at'>, at: number): boolean;
   upsertOracleRounds(rounds: readonly ApyxOracleRoundPoint[]): number;
   hasOracleRound(roundId: string): boolean;
+  /** 快速判定闭区间 [minId, maxId] 内的所有连续整数轮次是否均已入库；若返回 null 则回退逐笔核对。 */
+  hasAllContiguousOracleRounds?(minId: bigint, maxId: bigint): boolean | null;
+  /** 批量查询一组 roundId 中已入库的集合；若返回 null 则回退逐笔 hasOracleRound。 */
+  findExistingOracleRounds?(roundIds: readonly string[]): ReadonlySet<string> | null;
   oracleScan(phase: string): OracleScan | null;
   tryOracleScan?(phase: string): OracleScanReadResult;
   oracleRetries(phase: string, target: bigint, limit: number): bigint[] | null;
@@ -286,6 +290,8 @@ export function createApyxStore(options: ApyxStoreOptions = {}): ApyxStore {
     upsertSample: SqlStmt;
     insertRound: SqlStmt;
     hasRound: SqlStmt;
+    countContiguousRounds: SqlStmt;
+    hasRounds64: SqlStmt;
     readCoverage: SqlStmt;
     readScan: SqlStmt;
     saveScan: SqlStmt;
@@ -319,6 +325,45 @@ export function createApyxStore(options: ApyxStoreOptions = {}): ApyxStore {
   }
   let statusCache: CachedStatus | null = null;
   const historyCache = new Map<ApyxHistoryRange, CachedHistoryEntry>();
+  // oracle_rounds 为不可变追加表（无 DELETE），记录已证实入库的闭区间 [lo, hi] 以在 O(log K) 内完成连续历史核对
+  let verifiedRoundIntervals: { lo: bigint; hi: bigint }[] = [];
+
+  function recordVerifiedRoundInterval(lo: bigint, hi: bigint): void {
+    if (lo <= 0n || hi < lo) return;
+    const next: { lo: bigint; hi: bigint }[] = [];
+    let curLo = lo;
+    let curHi = hi;
+    let inserted = false;
+    for (const seg of verifiedRoundIntervals) {
+      if (seg.hi + 1n < curLo) {
+        next.push(seg);
+      } else if (curHi + 1n < seg.lo) {
+        if (!inserted) {
+          next.push({ lo: curLo, hi: curHi });
+          inserted = true;
+        }
+        next.push(seg);
+      } else {
+        if (seg.lo < curLo) curLo = seg.lo;
+        if (seg.hi > curHi) curHi = seg.hi;
+      }
+    }
+    if (!inserted) next.push({ lo: curLo, hi: curHi });
+    verifiedRoundIntervals = next;
+  }
+
+  function isIntervalVerifiedInMemory(lo: bigint, hi: bigint): boolean {
+    let left = 0;
+    let right = verifiedRoundIntervals.length - 1;
+    while (left <= right) {
+      const mid = (left + right) >>> 1;
+      const seg = verifiedRoundIntervals[mid]!;
+      if (seg.hi < lo) left = mid + 1;
+      else if (seg.lo > hi) right = mid - 1;
+      else return seg.lo <= lo && seg.hi >= hi;
+    }
+    return false;
+  }
   let degraded = false;
   let dbError: string | null = null;
   let closed = false;
@@ -445,6 +490,12 @@ export function createApyxStore(options: ApyxStoreOptions = {}): ApyxStore {
         `),
         insertRound: conn.prepare('INSERT OR IGNORE INTO oracle_rounds (round_id, updated_at, cr) VALUES (?, ?, ?)'),
         hasRound: conn.prepare('SELECT 1 FROM oracle_rounds WHERE round_id=?'),
+        countContiguousRounds: conn.prepare(
+          "SELECT COUNT(*) AS cnt FROM oracle_rounds WHERE round_id >= ? AND round_id <= ? AND length(round_id) = ? AND round_id NOT GLOB '*[^0-9]*'",
+        ),
+        hasRounds64: conn.prepare(
+          `SELECT round_id FROM oracle_rounds WHERE round_id IN (${Array.from({ length: 64 }, () => '?').join(',')})`,
+        ),
         readCoverage: conn.prepare('SELECT low, high FROM oracle_coverage WHERE phase=?'),
         readScan: conn.prepare('SELECT low, high, next_work FROM oracle_scan WHERE phase=?'),
         saveScan: conn.prepare('INSERT OR REPLACE INTO oracle_scan(phase,low,high,next_work) VALUES(?,?,?,?)'),
@@ -497,6 +548,7 @@ export function createApyxStore(options: ApyxStoreOptions = {}): ApyxStore {
       return db;
     } catch (error) {
       stmts = null;
+      verifiedRoundIntervals = [];
       invalidateReadCache();
       if (conn) {
         try { conn.close(); } catch { /* ignore */ }
@@ -615,7 +667,19 @@ export function createApyxStore(options: ApyxStoreOptions = {}): ApyxStore {
     return { ok: true, scan: memScans.get(phase) ?? null };
   }
 
-  return {
+  const defaultHasOracleRound = (roundId: string): boolean => {
+    const conn = activeDbForRead();
+    if (conn && stmts) {
+      try {
+        const hit = Boolean(stmts.hasRound.get(roundId));
+        recordDbSuccess();
+        return hit;
+      } catch (error) { handleDbError('核对预言机轮次', error); }
+    }
+    return memRounds.has(roundId);
+  };
+
+  const storeApi: ApyxStore = {
     recordSample(sample: Omit<ApyxSamplePoint, 'at'>, at: number): boolean {
       if (closed || !Number.isFinite(at) || at <= 0) return false;
       const bucketAt = apyxBucketFloor(at);
@@ -673,6 +737,12 @@ export function createApyxStore(options: ApyxStoreOptions = {}): ApyxStore {
             throw inner;
           }
           recordDbSuccess();
+          for (const r of valid) {
+            if (/^[1-9]\d*$/.test(r.roundId)) {
+              const idBig = BigInt(r.roundId);
+              recordVerifiedRoundInterval(idBig, idBig);
+            }
+          }
           if (inserted > 0) invalidateReadCache();
           return inserted;
         } catch (error) {
@@ -693,16 +763,83 @@ export function createApyxStore(options: ApyxStoreOptions = {}): ApyxStore {
       return added;
     },
 
-    hasOracleRound(roundId: string): boolean {
+    hasOracleRound: defaultHasOracleRound,
+
+    hasAllContiguousOracleRounds(minId: bigint, maxId: bigint): boolean | null {
+      // 若外部（如性能测量脚本）改写了 store.hasOracleRound 钩子，回退逐笔调用以触发其计数回调
+      if (storeApi.hasOracleRound !== defaultHasOracleRound) return null;
+      if (minId <= 0n || maxId < minId) return false;
+      if (!degraded && isIntervalVerifiedInMemory(minId, maxId)) {
+        return true;
+      }
+      const totalExpected = maxId - minId + 1n;
       const conn = activeDbForRead();
       if (conn && stmts) {
         try {
-          const hit = Boolean(stmts.hasRound.get(roundId));
+          // 按十进制位数分段（同 phase >= 1 的 Chainlink 轮次恒为 20 位，仅需 1 次 B-tree 主键范围统计）
+          let cursor = minId;
+          while (cursor <= maxId) {
+            const curStr = String(cursor);
+            const len = curStr.length;
+            const maxSameDigits = 10n ** BigInt(len) - 1n;
+            const segEnd = maxId <= maxSameDigits ? maxId : maxSameDigits;
+            const segEndStr = segEnd === cursor ? curStr : String(segEnd);
+            const expected = Number(segEnd - cursor + 1n);
+            const row = stmts.countContiguousRounds.get(curStr, segEndStr, len) as { cnt?: number } | undefined;
+            if (Number(row?.cnt ?? 0) !== expected) {
+              recordDbSuccess();
+              return false;
+            }
+            recordVerifiedRoundInterval(cursor, segEnd);
+            cursor = segEnd + 1n;
+          }
           recordDbSuccess();
-          return hit;
-        } catch (error) { handleDbError('核对预言机轮次', error); }
+          return true;
+        } catch (error) {
+          verifiedRoundIntervals = [];
+          handleDbError('批量核对连续预言机轮次', error);
+          return null;
+        }
       }
-      return memRounds.has(roundId);
+      if (degraded || filePath !== null) return null;
+      if (BigInt(memRounds.size) < totalExpected) return false;
+      for (let id = minId; id <= maxId; id++) {
+        if (!memRounds.has(String(id))) return false;
+      }
+      recordVerifiedRoundInterval(minId, maxId);
+      return true;
+    },
+
+    findExistingOracleRounds(roundIds: readonly string[]): ReadonlySet<string> | null {
+      if (storeApi.hasOracleRound !== defaultHasOracleRound) return null;
+      const found = new Set<string>();
+      if (roundIds.length === 0) return found;
+      const conn = activeDbForRead();
+      if (conn && stmts) {
+        try {
+          const params = new Array<string>(64);
+          for (let offset = 0; offset < roundIds.length; offset += 64) {
+            const chunkLen = Math.min(64, roundIds.length - offset);
+            const pad = roundIds[offset]!;
+            for (let j = 0; j < 64; j++) {
+              params[j] = j < chunkLen ? roundIds[offset + j]! : pad;
+            }
+            const rows = stmts.hasRounds64.all(...params) as { round_id?: unknown }[];
+            for (const row of rows) {
+              if (typeof row.round_id === 'string') found.add(row.round_id);
+            }
+          }
+          recordDbSuccess();
+          return found;
+        } catch (error) {
+          handleDbError('批量核对预言机轮次', error);
+          return null;
+        }
+      }
+      for (const id of roundIds) {
+        if (memRounds.has(id)) found.add(id);
+      }
+      return found;
     },
 
     oracleScan(phase) {
@@ -746,14 +883,20 @@ export function createApyxStore(options: ApyxStoreOptions = {}): ApyxStore {
         const conn = openDb();
         if (!conn || !stmts) return false;
         try {
-          conn.exec('BEGIN');
-          for (const n of attempted) stmts.removeRetry.run(phase, roundKey(n));
-          for (const n of missing) stmts.addRetry.run(phase, roundKey(n));
-          stmts.saveScan.run(phase, String(scan.low), String(scan.high), scan.next);
-          conn.exec('COMMIT');
+          if (attempted.length === 0 && missing.length === 0) {
+            stmts.saveScan.run(phase, String(scan.low), String(scan.high), scan.next);
+          } else {
+            conn.exec('BEGIN');
+            for (const n of attempted) stmts.removeRetry.run(phase, roundKey(n));
+            for (const n of missing) stmts.addRetry.run(phase, roundKey(n));
+            stmts.saveScan.run(phase, String(scan.low), String(scan.high), scan.next);
+            conn.exec('COMMIT');
+          }
           recordDbSuccess();
         } catch (error) {
-          try { conn.exec('ROLLBACK'); } catch { /* 连接可能已失效 */ }
+          if (conn.isTransaction) {
+            try { conn.exec('ROLLBACK'); } catch { /* 连接可能已失效 */ }
+          }
           handleDbError('保存回填进度', error); return false;
         }
       } else {
@@ -904,6 +1047,7 @@ export function createApyxStore(options: ApyxStoreOptions = {}): ApyxStore {
     close(): void {
       closed = true;
       stmts = null;
+      verifiedRoundIntervals = [];
       invalidateReadCache();
       if (db) {
         try { db.close(); } catch { /* ignore */ }
@@ -1117,4 +1261,6 @@ export function createApyxStore(options: ApyxStoreOptions = {}): ApyxStore {
       return memAlertHistory.slice(0, cap);
     },
   };
+
+  return storeApi;
 }

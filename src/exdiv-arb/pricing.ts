@@ -119,7 +119,7 @@ function legOneWayImpactBp(quote: ExDivLegQuote, side: ExDivSide, notionalUsd: n
   const depth = estimateBookSlippageBp(book, top, notionalUsd);
   return {
     bp: Math.max(0, halfSpreadBp) + (depth ? depth.slippageBp : 5),
-    thin: depth?.depthInsufficient === true,
+    thin: notionalUsd > 0 && (depth === null || depth.depthInsufficient === true),
   };
 }
 
@@ -210,6 +210,12 @@ export function computeEventPricing(
   if (quote.stale || age1 > maxQuoteAgeMs || age2 > maxQuoteAgeMs || age1 < -5_000 || age2 < -5_000) {
     warnings.push('quote_stale');
     blockReasons.push('双腿盘口行情已过期');
+  }
+  const leg1BookOk = Number.isFinite(leg1Q.bid) && leg1Q.bid > 0 && Number.isFinite(leg1Q.ask) && leg1Q.ask >= leg1Q.bid;
+  const leg2BookOk = Number.isFinite(leg2Q.bid) && leg2Q.bid > 0 && Number.isFinite(leg2Q.ask) && leg2Q.ask >= leg2Q.bid;
+  if (!leg1BookOk || !leg2BookOk) {
+    if (!warnings.includes('quote_missing')) warnings.push('quote_missing');
+    blockReasons.push('双腿盘口买一/卖一无效或倒挂');
   }
 
   // 1. 毛除息收益（按 Leg 1 名义 bp）

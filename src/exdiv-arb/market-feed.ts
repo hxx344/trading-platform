@@ -213,7 +213,9 @@ export function createExDivMarketFeed(options: ExDivMarketFeedOptions = {}): ExD
       const ctx = ctxs[i] ?? {};
       const coin = typeof u?.name === 'string' ? u.name : '';
       if (!coin) continue;
-      const szDecimals = typeof u.szDecimals === 'number' && Number.isSafeInteger(u.szDecimals) ? u.szDecimals : 2;
+      const szDecimals = typeof u.szDecimals === 'number' && Number.isSafeInteger(u.szDecimals) && u.szDecimals >= 0 && u.szDecimals <= 8
+        ? u.szDecimals
+        : 2;
       const markPx = asNumber(ctx.markPx) ?? 0;
       const midPx = asNumber(ctx.midPx) ?? markPx;
       const funding = asNumber(ctx.funding);
@@ -253,15 +255,15 @@ export function createExDivMarketFeed(options: ExDivMarketFeedOptions = {}): ExD
     const parseLevels = (rows: unknown[] | undefined): DepthLevel[] => (Array.isArray(rows) ? rows : [])
       .map(r => Array.isArray(r) ? { price: Number(r[0]), size: Number(r[1]) } : { price: NaN, size: NaN })
       .filter(l => Number.isFinite(l.price) && l.price > 0 && Number.isFinite(l.size) && l.size > 0);
-    const bids = parseLevels(depth?.bids);
-    const asks = parseLevels(depth?.asks);
+    const bids = parseLevels(depth?.bids).sort((a, b) => b.price - a.price);
+    const asks = parseLevels(depth?.asks).sort((a, b) => a.price - b.price);
     const prem = premRes.data as Record<string, unknown>;
     const markPrice = asNumber(prem?.markPrice) ?? 0;
     const rawIndex = asNumber(prem?.indexPrice);
     const indexPrice = rawIndex !== null && rawIndex > 0 ? rawIndex : null;
     const bid = bids[0]?.price ?? 0;
     const ask = asks[0]?.price ?? 0;
-    if (!(bid > 0) || !(ask > 0)) throw new Error(`Binance ${symbol} L2 盘口缺失`);
+    if (!(bid > 0) || !(ask > 0) || ask < bid) throw new Error(`Binance ${symbol} L2 盘口缺失或倒挂`);
     const bookSourceTimeMs = depth?.E !== undefined && depth?.E !== null
       ? parseOptionalSourceTimeMs(depth.E, `Binance ${symbol} depth.E`)
       : parseOptionalSourceTimeMs(depth?.T, `Binance ${symbol} depth.T`);
@@ -333,17 +335,20 @@ export function createExDivMarketFeed(options: ExDivMarketFeedOptions = {}): ExD
     const parseSide = (rows: Record<string, unknown>[] | undefined): DepthLevel[] => (Array.isArray(rows) ? rows : [])
       .map(r => ({ price: Number(r.px), size: Number(r.sz) }))
       .filter(l => Number.isFinite(l.price) && l.price > 0 && Number.isFinite(l.size) && l.size > 0);
-    const bids = parseSide(bookRaw?.levels?.[0]);
-    const asks = parseSide(bookRaw?.levels?.[1]);
+    const bids = parseSide(bookRaw?.levels?.[0]).sort((a, b) => b.price - a.price);
+    const asks = parseSide(bookRaw?.levels?.[1]).sort((a, b) => a.price - b.price);
     const bid = bids[0]?.price ?? 0;
     const ask = asks[0]?.price ?? 0;
-    if (!(bid > 0) || !(ask > 0)) throw new Error(`Hyperliquid ${coin} L2 盘口缺失`);
+    if (!(bid > 0) || !(ask > 0) || ask < bid) throw new Error(`Hyperliquid ${coin} L2 盘口缺失或倒挂`);
     const bookSourceTimeMs = parseOptionalSourceTimeMs(bookRaw?.time, `Hyperliquid ${coin} l2Book.time`);
     const bookReceivedAt = conservativeSampleAt(bookStartedAt, bookArrivedAt, bookSourceTimeMs);
     const indexReceivedAt = meta.fetchedAt;
     const receivedAt = Math.min(bookReceivedAt, indexReceivedAt);
     const mid = (bid + ask) / 2;
     const nextHour = Math.floor(now() / 3_600_000) * 3_600_000 + 3_600_000;
+    const safeSzDecimals = Number.isSafeInteger(info.szDecimals) && info.szDecimals >= 0 && info.szDecimals <= 8
+      ? info.szDecimals
+      : 2;
     return {
       venue: 'hyperliquid-xyz',
       symbol: coin,
@@ -358,11 +363,11 @@ export function createExDivMarketFeed(options: ExDivMarketFeedOptions = {}): ExD
       openInterestUsd: info.openInterestUsd,
       bids,
       asks,
-      stepSize: info.szDecimals === 0 ? '1' : `0.${'0'.repeat(info.szDecimals - 1)}1`,
+      stepSize: safeSzDecimals === 0 ? '1' : `0.${'0'.repeat(safeSzDecimals - 1)}1`,
       tickSize: null,
       minQty: null,
       minNotional: 10,
-      szDecimals: info.szDecimals,
+      szDecimals: safeSzDecimals,
       hlAssetId: info.assetId,
       receivedAt,
       bookReceivedAt,

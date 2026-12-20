@@ -440,11 +440,31 @@ export function computeConservativeAnchor(input: {
   if (cappedCr === null || !Number.isFinite(cappedCr) || cappedCr <= 0) {
     return { ok: false, anchorCr: null, cappedCr: null, liveEstimatedCr: null, strcAdjusted: false, reason: '缺少有效的链上 Capped CR 喂价' };
   }
+  if (cappedCr > 1.05) {
+    return {
+      ok: false,
+      anchorCr: null,
+      cappedCr,
+      liveEstimatedCr: null,
+      strcAdjusted: false,
+      reason: `链上 Capped CR（${cappedCr.toFixed(4)}）超出合理上限 1.05，按 fail-closed 拒绝定价`,
+    };
+  }
   if (cappedCrUpdatedAt !== undefined && cappedCrUpdatedAt !== null) {
     if (!Number.isFinite(cappedCrUpdatedAt) || cappedCrUpdatedAt <= 0) {
       return { ok: false, anchorCr: null, cappedCr, liveEstimatedCr: null, strcAdjusted: false, reason: '链上 Capped CR 更新时间无效' };
     }
     const crAgeMs = nowMs - cappedCrUpdatedAt;
+    if (crAgeMs < -5 * 60_000) {
+      return {
+        ok: false,
+        anchorCr: null,
+        cappedCr,
+        liveEstimatedCr: null,
+        strcAdjusted: false,
+        reason: '链上 Capped CR 更新时间超前本机时钟超过 5 分钟，按 fail-closed 暂停挂单',
+      };
+    }
     if (crAgeMs > maxCappedCrStaleMs) {
       const days = (crAgeMs / 86_400_000).toFixed(1);
       const maxDays = Math.round(maxCappedCrStaleMs / 86_400_000);
@@ -532,7 +552,8 @@ export function computeConservativeAnchor(input: {
     liveEstimatedCr = Math.round(Math.min(APYX_REFERENCE.peg, rawEst) * 1e6) / 1e6;
   }
 
-  const anchorCr = liveEstimatedCr !== null ? Math.min(cappedCr, liveEstimatedCr) : cappedCr;
+  const cappedPegCr = Math.min(APYX_REFERENCE.peg, cappedCr);
+  const anchorCr = liveEstimatedCr !== null ? Math.min(cappedPegCr, liveEstimatedCr) : cappedPegCr;
   if (anchorCr < minCappedCr) {
     return {
       ok: false,

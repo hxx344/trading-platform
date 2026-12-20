@@ -21,6 +21,7 @@ export const CAP_YT_FUNDING_MAX_AGE_MS = 300_000;
 export const CAP_YT_OI_MAX_AGE_MS = 300_000;
 // 与 asset/positions-service.ts 的 STALE_AFTER 同口径，满 90 秒即过期。
 const POSITIONS_STALE_MS = 90_000;
+export const CAP_YT_POSITIONS_MAX_AGE_MS = POSITIONS_STALE_MS - 1;
 
 export function capYtFreshAt(at: number | null | undefined, now: number, maxAgeMs: number): at is number {
   return typeof at === 'number' && Number.isFinite(at) && at > 0 && at <= now && now - at <= maxAgeMs;
@@ -44,7 +45,7 @@ export function capYtSourcesAt(sources: CollectedSources, now: number, staleAfte
     asset: check(sources.asset, '钱包'),
     price: check(sources.price, 'CAP 价格', Math.min(staleAfterMs, CAP_YT_PRICE_MAX_AGE_MS)),
     funding: check(sources.funding, '资金费率', CAP_YT_FUNDING_MAX_AGE_MS),
-    positions: check(sources.positions, '自动持仓', Math.min(staleAfterMs, POSITIONS_STALE_MS - 1)),
+    positions: check(sources.positions, '自动持仓', Math.min(staleAfterMs, CAP_YT_POSITIONS_MAX_AGE_MS)),
     morpho: check(sources.morpho, 'Morpho 市场'),
   };
 }
@@ -400,9 +401,15 @@ export function computeYtExpectedCashYieldUsd(
   ytQty: number,
   underlyingApy: number | null,
   daysLeft: number,
-  yieldFee = CAP_YT_CAMPAIGN.pendleYieldFee,
+  yieldFee: number = CAP_YT_CAMPAIGN.pendleYieldFee,
 ): number | null {
-  if (!Number.isFinite(ytQty) || ytQty < 0 || underlyingApy === null || !Number.isFinite(underlyingApy)) return null;
+  if (
+    !Number.isFinite(ytQty) || ytQty < 0
+    || underlyingApy === null || !Number.isFinite(underlyingApy)
+    || !Number.isFinite(yieldFee) || yieldFee < 0 || yieldFee > 1
+  ) {
+    return null;
+  }
   if (!Number.isFinite(daysLeft) || daysLeft <= 0) return 0;
   if (ytQty === 0) return 0;
   const yf = daysLeft / 365;
@@ -536,8 +543,11 @@ export interface BuildCapYtSnapshotInput {
 
 export function buildCapYtSnapshot(input: BuildCapYtSnapshotInput): CapYtSnapshotView {
   const { now, staleAfterMs, campaign, market } = input;
-  const startAt = Number.isFinite(campaign.startMs) ? campaign.startMs : CAP_YT_CAMPAIGN.startMs;
-  const maturityAt = Number.isFinite(campaign.maturityMs) ? campaign.maturityMs : CAP_YT_CAMPAIGN.maturityMs;
+  const rawStartAt = Number.isFinite(campaign.startMs) ? campaign.startMs : CAP_YT_CAMPAIGN.startMs;
+  const rawMaturityAt = Number.isFinite(campaign.maturityMs) ? campaign.maturityMs : CAP_YT_CAMPAIGN.maturityMs;
+  const validCampaignWindow = rawMaturityAt > rawStartAt;
+  const startAt = validCampaignWindow ? rawStartAt : CAP_YT_CAMPAIGN.startMs;
+  const maturityAt = validCampaignWindow ? rawMaturityAt : CAP_YT_CAMPAIGN.maturityMs;
   const totalDays = Math.max(1, (maturityAt - startAt) / 86_400_000);
   const daysElapsed = Math.max(0, Math.min(totalDays, (now - startAt) / 86_400_000));
   const daysLeft = Math.max(0, (maturityAt - now) / 86_400_000);

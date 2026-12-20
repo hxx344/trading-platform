@@ -109,7 +109,7 @@ export function openOptionsStore(file: string): OptionsStore {
       try {
         for (const record of records) writeExecution.run(record.execId, record.execTime, JSON.stringify(record));
         db.exec('COMMIT');
-      } catch (error) { db.exec('ROLLBACK'); throw error; }
+      } catch (error) { if (db.isTransaction) db.exec('ROLLBACK'); throw error; }
     },
     executions() {
       return (readExecutions.all() as { json: string }[]).map(row => { try { return JSON.parse(row.json) as ExecutionRecord; } catch { throw new Error('期权成交台账内容无法解析'); } });
@@ -121,7 +121,7 @@ export function openOptionsStore(file: string): OptionsStore {
         clearSamples.run(groupId);
         for (const sample of retained) writeArchived.run(groupId, sample.time, sample.pnl, Number(sample.archiveGap === true));
         db.exec('COMMIT');
-      } catch (error) { db.exec('ROLLBACK'); throw error; }
+      } catch (error) { if (db.isTransaction) db.exec('ROLLBACK'); throw error; }
     },
     samples() {
       const result = new Map<string, Sample[]>();

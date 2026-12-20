@@ -1,29 +1,86 @@
 // 除息日历、美东夜盘换日时间（EST/EDT）计算与 Binance 官方豁免名单（docs/exdiv-arb.md）。
 import { ContractError } from '../contracts.ts';
 import {
-  computeNyCutoffUtcMs,
+  computeNyCutoffUtcMs as rawComputeNyCutoffUtcMs,
   formatUtcYmd,
-  isNyStandardTime,
+  isNyStandardTime as rawIsNyStandardTime,
   isNyseTradingDay,
-  nyDateYmd,
+  nyDateYmd as rawNyDateYmd,
   nyLocalToUtcMs,
   NYSE_EARLY_CLOSES,
   NYSE_HOLIDAYS,
   nyseMarketCloseInfo,
   parseNyYmd,
-  previousNyseTradingDay,
+  previousNyseTradingDay as rawPreviousNyseTradingDay,
 } from '../market/nyse-calendar.ts';
 import type { ExDivEvent, ExDivEventInput, ExDivPath, ExDivVenue, ExemptionStatus } from './types.ts';
 
+const NY_CUTOFF_CACHE_MAX = 2_048;
+const NY_BUCKET_CACHE_MAX = 4_096;
+const NY_BUCKET_MS = 15 * 60_000; // US EST/EDT DST & NY midnight transitions always fall on exact UTC hour boundaries.
+
+const nyCutoffCache = new Map<string, number>();
+const nyStdTimeCache = new Map<number, boolean>();
+const nyDateYmdCache = new Map<number, string>();
+const prevTradingDayCache = new Map<string, string>();
+
+export function computeNyCutoffUtcMs(exDateYmd: string): number {
+  const hit = nyCutoffCache.get(exDateYmd);
+  if (hit !== undefined) return hit;
+  const computed = rawComputeNyCutoffUtcMs(exDateYmd);
+  if (nyCutoffCache.size >= NY_CUTOFF_CACHE_MAX) {
+    const oldest = nyCutoffCache.keys().next().value;
+    if (oldest !== undefined) nyCutoffCache.delete(oldest);
+  }
+  nyCutoffCache.set(exDateYmd, computed);
+  return computed;
+}
+
+export function isNyStandardTime(utcMs: number): boolean {
+  if (!Number.isFinite(utcMs)) return rawIsNyStandardTime(utcMs);
+  const bucket = Math.floor(utcMs / NY_BUCKET_MS);
+  const hit = nyStdTimeCache.get(bucket);
+  if (hit !== undefined) return hit;
+  const computed = rawIsNyStandardTime(utcMs);
+  if (nyStdTimeCache.size >= NY_BUCKET_CACHE_MAX) {
+    const oldest = nyStdTimeCache.keys().next().value;
+    if (oldest !== undefined) nyStdTimeCache.delete(oldest);
+  }
+  nyStdTimeCache.set(bucket, computed);
+  return computed;
+}
+
+export function nyDateYmd(utcMs: number): string {
+  if (!Number.isFinite(utcMs)) return rawNyDateYmd(utcMs);
+  const bucket = Math.floor(utcMs / NY_BUCKET_MS);
+  const hit = nyDateYmdCache.get(bucket);
+  if (hit !== undefined) return hit;
+  const computed = rawNyDateYmd(utcMs);
+  if (nyDateYmdCache.size >= NY_BUCKET_CACHE_MAX) {
+    const oldest = nyDateYmdCache.keys().next().value;
+    if (oldest !== undefined) nyDateYmdCache.delete(oldest);
+  }
+  nyDateYmdCache.set(bucket, computed);
+  return computed;
+}
+
+export function previousNyseTradingDay(ymd: string): string {
+  const hit = prevTradingDayCache.get(ymd);
+  if (hit !== undefined) return hit;
+  const computed = rawPreviousNyseTradingDay(ymd);
+  if (prevTradingDayCache.size >= NY_CUTOFF_CACHE_MAX) {
+    const oldest = prevTradingDayCache.keys().next().value;
+    if (oldest !== undefined) prevTradingDayCache.delete(oldest);
+  }
+  prevTradingDayCache.set(ymd, computed);
+  return computed;
+}
+
 export {
-  computeNyCutoffUtcMs,
-  isNyStandardTime,
   isNyseTradingDay,
-  nyDateYmd,
   nyLocalToUtcMs,
   NYSE_EARLY_CLOSES,
   nyseMarketCloseInfo,
-  previousNyseTradingDay,
 };
 
 /**

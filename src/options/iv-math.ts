@@ -163,6 +163,9 @@ export interface IvCurrencyMetrics {
 
 const DAY_MS = 86_400_000;
 const HOUR_MS = 3_600_000;
+const INV_SQRT2 = Math.SQRT1_2;
+const INV_SQRT_2PI = 1 / Math.sqrt(2 * Math.PI);
+const SQRT_2PI = Math.sqrt(2 * Math.PI);
 export const LONG_DATED_MIN_DTE = 60;
 export const LONG_DATED_MAX_DTE = 210;
 const MAX_CANDIDATES = 60;
@@ -177,14 +180,556 @@ const round = (value: number, digits = 2): number => {
   return Math.round(value * factor) / factor;
 };
 
-/** Standard normal CDF via Abramowitz & Stegun 7.1.26 (max error < 1.5e-7). */
-export function normalCdf(x: number): number {
-  const sign = x < 0 ? -1 : 1;
-  const ax = Math.abs(x) / Math.SQRT2;
+/** Standard normal PDF φ(x) = exp(-x²/2) / √(2π). */
+export function normalPdf(x: number): number {
+  if (!Number.isFinite(x)) return 0;
+  return INV_SQRT_2PI * Math.exp(-0.5 * x * x);
+}
+
+/** Fast normal CDF given precomputed expHalfX2 = exp(-0.5 * x * x) (Abramowitz & Stegun 7.1.26). */
+function normalCdfWithExp(x: number, expHalfX2: number): number {
+  const ax = Math.abs(x) * INV_SQRT2;
   const t = 1 / (1 + 0.3275911 * ax);
   const poly = (((((1.061405429 * t - 1.453152027) * t) + 1.421413741) * t - 0.284496736) * t + 0.254829592) * t;
-  const erf = sign * (1 - poly * Math.exp(-ax * ax));
+  const erf = (x < 0 ? -1 : 1) * (1 - poly * expHalfX2);
   return 0.5 * (1 + erf);
+}
+
+/** Standard normal CDF via Abramowitz & Stegun 7.1.26 (max error < 1.5e-7; accurate negative tail to -37.5σ). */
+export function normalCdf(x: number): number {
+  if (x <= -37.5) return 0;
+  if (x >= 8.5) return 1;
+  return normalCdfWithExp(x, Math.exp(-0.5 * x * x));
+}
+
+export interface Black76Greeks {
+  price: number;
+  delta: number;
+  gamma: number;
+  /** Option price sensitivity per 1.00 (100 vol-pt) change in annualized sigma; divide by 100 for per-1% vol point. */
+  vega: number;
+  /** Calendar daily decay ∂V/∂t / 365. */
+  thetaPerDay: number;
+}
+
+/**
+ * Analytical Black-76 option price (discounted forward model; rate = 0 for inverse / futures-margined crypto options).
+ * sigma is annualized volatility as a decimal (e.g. 0.55 for 55%). Safe at T <= 0 and sigma === 0 (intrinsic limit).
+ */
+export function black76Price(
+  forward: number,
+  strike: number,
+  tYears: number,
+  sigma: number,
+  optionType: 'call' | 'put',
+  rate = 0,
+): number | null {
+  if (
+    !Number.isFinite(forward) || !Number.isFinite(strike) || !Number.isFinite(tYears)
+    || !Number.isFinite(sigma) || !Number.isFinite(rate)
+    || !(forward > 0) || !(strike > 0) || sigma < 0
+  ) {
+    return null;
+  }
+  const clampedT = tYears > 0 ? tYears : 0;
+  const discount = rate === 0 ? 1 : Math.exp(-rate * clampedT);
+  if (!Number.isFinite(discount) || !(discount > 0)) return null;
+  const isCall = optionType === 'call';
+  const intrinsic = isCall ? Math.max(0, forward - strike) : Math.max(0, strike - forward);
+  if (clampedT === 0 || sigma === 0) {
+    return discount * intrinsic;
+  }
+  const sqrtT = Math.sqrt(clampedT);
+  const volSqrtT = sigma * sqrtT;
+  if (!(volSqrtT > 0) || !Number.isFinite(volSqrtT)) {
+    return discount * intrinsic;
+  }
+  const d1 = (Math.log(forward / strike) + 0.5 * volSqrtT * volSqrtT) / volSqrtT;
+  const d2 = d1 - volSqrtT;
+  const d1Sq = d1 * d1;
+  const d2Sq = d2 * d2;
+  const e1 = d1Sq <= 1406.25 ? Math.exp(-0.5 * d1Sq) : 0;
+  // Exact Black-76 identity: exp(-0.5 * d2^2) = exp(-0.5 * d1^2) * (F / K), avoiding a second Math.exp in main domain.
+  const e2 = d1Sq <= 64 && d2Sq <= 64 ? e1 * (forward / strike) : (d2Sq <= 1406.25 ? Math.exp(-0.5 * d2Sq) : 0);
+  // Evaluate OTM side first to avoid (1 - eps) mantissa cancellation on deep ITM contracts, then add intrinsic via Put-Call parity.
+  let otmVal: number;
+  if (forward <= strike) {
+    const nd1 = d1 <= -37.5 ? 0 : d1 >= 8.5 ? 1 : normalCdfWithExp(d1, e1);
+    const nd2 = d2 <= -37.5 ? 0 : d2 >= 8.5 ? 1 : normalCdfWithExp(d2, e2);
+    otmVal = Math.max(0, forward * nd1 - strike * nd2);
+  } else {
+    const nNegD1 = -d1 <= -37.5 ? 0 : -d1 >= 8.5 ? 1 : normalCdfWithExp(-d1, e1);
+    const nNegD2 = -d2 <= -37.5 ? 0 : -d2 >= 8.5 ? 1 : normalCdfWithExp(-d2, e2);
+    otmVal = Math.max(0, strike * nNegD2 - forward * nNegD1);
+  }
+  return discount * (intrinsic + otmVal);
+}
+
+/**
+ * Analytical Black-76 price + Greeks sharing a single Gaussian exponential evaluation per contract.
+ * Never produces NaN or Infinity across deep ITM/OTM wings or T <= 0 / sigma === 0 boundaries.
+ */
+export function black76Greeks(
+  forward: number,
+  strike: number,
+  tYears: number,
+  sigma: number,
+  optionType: 'call' | 'put',
+  rate = 0,
+): Black76Greeks | null {
+  if (
+    !Number.isFinite(forward) || !Number.isFinite(strike) || !Number.isFinite(tYears)
+    || !Number.isFinite(sigma) || !Number.isFinite(rate)
+    || !(forward > 0) || !(strike > 0) || sigma < 0
+  ) {
+    return null;
+  }
+  const clampedT = tYears > 0 ? tYears : 0;
+  const discount = rate === 0 ? 1 : Math.exp(-rate * clampedT);
+  if (!Number.isFinite(discount) || !(discount > 0)) return null;
+  const isCall = optionType === 'call';
+  const intrinsic = isCall ? Math.max(0, forward - strike) : Math.max(0, strike - forward);
+  if (clampedT === 0 || sigma === 0) {
+    const delta = isCall
+      ? (forward > strike ? discount : (clampedT > 0 && forward === strike ? 0.5 * discount : 0))
+      : (forward < strike ? -discount : (clampedT > 0 && forward === strike ? -0.5 * discount : 0));
+    return { price: discount * intrinsic, delta, gamma: 0, vega: 0, thetaPerDay: 0 };
+  }
+  const sqrtT = Math.sqrt(clampedT);
+  const volSqrtT = sigma * sqrtT;
+  if (!(volSqrtT > 0) || !Number.isFinite(volSqrtT)) {
+    const delta = isCall ? (forward > strike ? discount : 0) : (forward < strike ? -discount : 0);
+    return { price: discount * intrinsic, delta, gamma: 0, vega: 0, thetaPerDay: 0 };
+  }
+  const d1 = (Math.log(forward / strike) + 0.5 * volSqrtT * volSqrtT) / volSqrtT;
+  const d2 = d1 - volSqrtT;
+  const d1Sq = d1 * d1;
+  const d2Sq = d2 * d2;
+  const e1 = d1Sq <= 1406.25 ? Math.exp(-0.5 * d1Sq) : 0;
+  const e2 = d1Sq <= 64 && d2Sq <= 64 ? e1 * (forward / strike) : (d2Sq <= 1406.25 ? Math.exp(-0.5 * d2Sq) : 0);
+  const pdf1 = INV_SQRT_2PI * e1;
+  const nd1 = d1 <= -37.5 ? 0 : d1 >= 8.5 ? 1 : normalCdfWithExp(d1, e1);
+  let otmVal: number;
+  if (forward <= strike) {
+    const nd2 = d2 <= -37.5 ? 0 : d2 >= 8.5 ? 1 : normalCdfWithExp(d2, e2);
+    otmVal = Math.max(0, forward * nd1 - strike * nd2);
+  } else {
+    const nNegD1 = -d1 <= -37.5 ? 0 : -d1 >= 8.5 ? 1 : normalCdfWithExp(-d1, e1);
+    const nNegD2 = -d2 <= -37.5 ? 0 : -d2 >= 8.5 ? 1 : normalCdfWithExp(-d2, e2);
+    otmVal = Math.max(0, strike * nNegD2 - forward * nNegD1);
+  }
+  const undiscounted = intrinsic + otmVal;
+  const price = discount * undiscounted;
+  const delta = discount * (isCall ? nd1 : nd1 - 1);
+  const denomGamma = forward * volSqrtT;
+  const gamma = denomGamma > 0 ? (discount * pdf1) / denomGamma : 0;
+  const vega = discount * forward * sqrtT * pdf1;
+  const timeDecayAnnual = -discount * (forward * pdf1 * sigma) / (2 * sqrtT) + rate * price;
+  const thetaPerDay = Number.isFinite(timeDecayAnnual) ? timeDecayAnnual / 365 : 0;
+  return {
+    price: Number.isFinite(price) ? price : discount * intrinsic,
+    delta: Number.isFinite(delta) ? delta : 0,
+    gamma: Number.isFinite(gamma) ? gamma : 0,
+    vega: Number.isFinite(vega) ? vega : 0,
+    thetaPerDay,
+  };
+}
+
+/**
+ * Core OTM Black-76 implied volatility solver on pre-validated undiscounted OTM time value `targetOtm > 0`.
+ * Uses Corrado-Miller / wing asymptotic rational seed + safeguarded Halley's method (1 Math.exp per step, 0 Math.log).
+ */
+function solveOtmTotalVol(
+  targetOtm: number,
+  forward: number,
+  strike: number,
+  lnFK: number,
+): number | null {
+  const otmIsCall = forward <= strike;
+  const upper = otmIsCall ? forward : strike;
+  if (!(targetOtm < upper)) return null;
+  const absDiff = Math.abs(forward - strike);
+  const halfDiff = 0.5 * absDiff;
+  const geomMean = Math.sqrt(forward * strike);
+  if (!(targetOtm > 0)) return 0;
+
+  // Rational initial seed for total volatility s = sigma * sqrt(T):
+  // 1) Corrado-Miller quadratic near ATM/moderate moneyness;
+  // 2) Wing tail asymptotic s ≈ |ln(F/K)| / sqrt(-2 * ln(targetOtm / geomMean * sqrt(2π))) when discriminant <= 0.
+  const sumFK = forward + strike;
+  const vPlusHalf = targetOtm + halfDiff;
+  const rad = vPlusHalf * vPlusHalf - (absDiff * absDiff) / Math.PI;
+  let s: number;
+  if (rad > 0) {
+    s = (SQRT_2PI / sumFK) * (vPlusHalf + Math.sqrt(rad));
+  } else {
+    const absX = Math.abs(lnFK);
+    const normV = Math.max(1e-300, (targetOtm / geomMean) * SQRT_2PI * (1 + 0.5 * absX));
+    const negLn = -Math.log(normV);
+    s = negLn > 0 ? absX / Math.sqrt(2 * negLn) : Math.sqrt(2 * absX);
+  }
+  const minS = 1e-8;
+  const maxS = 40;
+  if (!(s > minS)) s = 1e-4;
+  else if (s > maxS) s = 4;
+
+  let lo = minS;
+  let hi = maxS;
+  const tolPrice = Math.min(1e-9 * geomMean, 1e-6 * targetOtm);
+  const fkRatio = forward / strike;
+
+  for (let iter = 0; iter < 28; iter++) {
+    const d1 = (lnFK + 0.5 * s * s) / s;
+    const d2 = d1 - s;
+    const d1Sq = d1 * d1;
+    const d2Sq = d2 * d2;
+    const e1 = d1Sq <= 1406.25 ? Math.exp(-0.5 * d1Sq) : 0;
+    const e2 = d1Sq <= 64 && d2Sq <= 64 ? e1 * fkRatio : (d2Sq <= 1406.25 ? Math.exp(-0.5 * d2Sq) : 0);
+    let modelOtm: number;
+    if (otmIsCall) {
+      const nd1 = d1 <= -37.5 ? 0 : d1 >= 8.5 ? 1 : normalCdfWithExp(d1, e1);
+      const nd2 = d2 <= -37.5 ? 0 : d2 >= 8.5 ? 1 : normalCdfWithExp(d2, e2);
+      modelOtm = forward * nd1 - strike * nd2;
+    } else {
+      const nNegD1 = -d1 <= -37.5 ? 0 : -d1 >= 8.5 ? 1 : normalCdfWithExp(-d1, e1);
+      const nNegD2 = -d2 <= -37.5 ? 0 : -d2 >= 8.5 ? 1 : normalCdfWithExp(-d2, e2);
+      modelOtm = strike * nNegD2 - forward * nNegD1;
+    }
+    const err = modelOtm - targetOtm;
+    if (Math.abs(err) <= tolPrice) return s;
+    if (err < 0) {
+      if (s > lo) lo = s;
+    } else if (s < hi) {
+      hi = s;
+    }
+    if (hi - lo <= 1e-10 * Math.max(1, s)) {
+      return 0.5 * (lo + hi);
+    }
+    const vegaS = forward * INV_SQRT_2PI * e1;
+    if (vegaS > 1e-16 * geomMean) {
+      // Exact analytical Halley correction: f''(s) / f'(s) = d1 * d2 / s
+      const halleyDenom = vegaS - 0.5 * err * ((d1 * d2) / s);
+      const stepDenom = halleyDenom > 0.15 * vegaS ? halleyDenom : vegaS;
+      const candidate = s - err / stepDenom;
+      if (candidate > lo && candidate < hi) {
+        s = candidate;
+        continue;
+      }
+    }
+    s = hi > 8 * lo && lo > 0 && hi < maxS ? Math.sqrt(lo * hi) : 0.5 * (lo + hi);
+  }
+  return 0.5 * (lo + hi);
+}
+
+/**
+ * Solves Black-76 annualized implied volatility (decimal, e.g. 0.55 for 55%) from an observed option price.
+ * Converts ITM options to OTM via exact Put-Call parity before solving to eliminate intrinsic cancellation.
+ * Returns 0 at exact intrinsic value, or null when inputs are invalid / violate no-arbitrage bounds.
+ */
+export function solveBlack76ImpliedVol(
+  optionPrice: number,
+  forward: number,
+  strike: number,
+  tYears: number,
+  optionType: 'call' | 'put',
+  rate = 0,
+): number | null {
+  if (
+    !Number.isFinite(optionPrice) || !Number.isFinite(forward) || !Number.isFinite(strike)
+    || !Number.isFinite(tYears) || !Number.isFinite(rate)
+    || optionPrice < 0 || !(forward > 0) || !(strike > 0) || !(tYears > 0)
+  ) {
+    return null;
+  }
+  const discount = rate === 0 ? 1 : Math.exp(-rate * tYears);
+  if (!Number.isFinite(discount) || !(discount > 0)) return null;
+  const undiscounted = optionPrice / discount;
+  const isCall = optionType === 'call';
+  const intrinsic = isCall ? Math.max(0, forward - strike) : Math.max(0, strike - forward);
+  const scale = Math.max(1, forward, strike);
+  if (undiscounted < intrinsic - 1e-9 * scale) return null;
+  const targetOtm = undiscounted - intrinsic;
+  if (targetOtm <= 0) return 0;
+  const sqrtT = Math.sqrt(tYears);
+  if (!(sqrtT > 0) || !Number.isFinite(sqrtT)) return null;
+  const totalVol = solveOtmTotalVol(targetOtm, forward, strike, Math.log(forward / strike));
+  if (totalVol === null) return null;
+  const sigma = totalVol / sqrtT;
+  return Number.isFinite(sigma) && sigma >= 0 ? sigma : null;
+}
+
+export interface OptionChainBatchInput {
+  readonly count: number;
+  readonly prices: Float64Array | readonly number[];
+  readonly forwards: Float64Array | readonly number[];
+  readonly strikes: Float64Array | readonly number[];
+  readonly tYears: Float64Array | readonly number[];
+  /** 1 for Call, 0 for Put. */
+  readonly isCall: Uint8Array | readonly number[];
+  readonly rate?: number;
+}
+
+export interface OptionChainBatchOutput {
+  readonly impliedVols: Float64Array;
+  readonly deltas: Float64Array;
+  readonly gammas: Float64Array;
+  readonly vegas: Float64Array;
+  readonly thetasPerDay: Float64Array;
+  /** 1 when IV + Greeks solved cleanly, 0 when invalid / arbitrage-violating. */
+  readonly valid: Uint8Array;
+}
+
+/**
+ * High-throughput vectorized SoA batch solver for option chain implied volatility & analytical Greeks.
+ * Caches per-expiry (sqrtT, discount) and per-forward ln(F) across adjacent contracts, solves IV via
+ * OTM parity + rational seed + Halley's method, and computes all Greeks in a single fused pass.
+ */
+export function solveOptionChainIvGreeksBatch(
+  input: OptionChainBatchInput,
+  out?: OptionChainBatchOutput,
+): OptionChainBatchOutput {
+  const n = Math.max(0, Math.floor(input.count));
+  const rate = input.rate ?? 0;
+  const result: OptionChainBatchOutput = out && out.impliedVols.length >= n
+    ? out
+    : {
+        impliedVols: new Float64Array(n),
+        deltas: new Float64Array(n),
+        gammas: new Float64Array(n),
+        vegas: new Float64Array(n),
+        thetasPerDay: new Float64Array(n),
+        valid: new Uint8Array(n),
+      };
+  const { prices, forwards, strikes, tYears, isCall } = input;
+  const { impliedVols, deltas, gammas, vegas, thetasPerDay, valid } = result;
+
+  if (!Number.isFinite(rate)) {
+    for (let i = 0; i < n; i++) {
+      impliedVols[i] = 0; deltas[i] = 0; gammas[i] = 0; vegas[i] = 0; thetasPerDay[i] = 0; valid[i] = 0;
+    }
+    return result;
+  }
+
+  let cachedT = -1;
+  let sqrtT = 0;
+  let invSqrtT = 0;
+  let discount = 1;
+  let invDiscount = 1;
+  let cachedF = -1;
+  let lnF = 0;
+  let cachedK = -1;
+  let lnFK = 0;
+  let fkRatio = 1;
+  let absDiffFK = 0;
+  let halfDiffFK = 0;
+  let sumFK = 0;
+  let geomMeanFK = 0;
+  let radConstFK = 0;
+  let prevSolvedS = 0;
+  let prevSolvedLnFK = 0;
+  let smileSlope = 0;
+  const INV_365 = 1 / 365;
+
+  for (let i = 0; i < n; i++) {
+    const price = prices[i]!;
+    const F = forwards[i]!;
+    const K = strikes[i]!;
+    const T = tYears[i]!;
+    const callFlag = isCall[i]! !== 0;
+
+    if (
+      !Number.isFinite(price) || !Number.isFinite(F) || !Number.isFinite(K) || !Number.isFinite(T)
+      || price < 0 || !(F > 0) || !(K > 0) || !(T > 0)
+    ) {
+      impliedVols[i] = 0; deltas[i] = 0; gammas[i] = 0; vegas[i] = 0; thetasPerDay[i] = 0; valid[i] = 0;
+      continue;
+    }
+
+    if (T !== cachedT) {
+      cachedT = T;
+      sqrtT = Math.sqrt(T);
+      invSqrtT = 1 / sqrtT;
+      discount = rate === 0 ? 1 : Math.exp(-rate * T);
+      invDiscount = 1 / discount;
+      cachedK = -1;
+      prevSolvedS = 0;
+      prevSolvedLnFK = 0;
+      smileSlope = 0;
+    }
+    if (F !== cachedF) {
+      cachedF = F;
+      lnF = Math.log(F);
+      cachedK = -1;
+    }
+    if (K !== cachedK) {
+      cachedK = K;
+      lnFK = lnF - Math.log(K);
+      fkRatio = F / K;
+      absDiffFK = Math.abs(F - K);
+      halfDiffFK = 0.5 * absDiffFK;
+      sumFK = F + K;
+      geomMeanFK = Math.sqrt(F * K);
+      radConstFK = (absDiffFK * absDiffFK) * (1 / Math.PI);
+    }
+
+    const undiscounted = price * invDiscount;
+    const intrinsic = callFlag ? (F > K ? F - K : 0) : (K > F ? K - F : 0);
+    const scale = F > K ? (F > 1 ? F : 1) : (K > 1 ? K : 1);
+    if (undiscounted < intrinsic - 1e-9 * scale) {
+      impliedVols[i] = 0; deltas[i] = 0; gammas[i] = 0; vegas[i] = 0; thetasPerDay[i] = 0; valid[i] = 0;
+      continue;
+    }
+    const targetOtm = undiscounted - intrinsic;
+    if (targetOtm <= 0) {
+      impliedVols[i] = 0;
+      deltas[i] = callFlag
+        ? (F > K ? discount : (F === K ? 0.5 * discount : 0))
+        : (F < K ? -discount : (F === K ? -0.5 * discount : 0));
+      gammas[i] = 0;
+      vegas[i] = 0;
+      thetasPerDay[i] = 0;
+      valid[i] = 1;
+      continue;
+    }
+
+    const otmIsCall = F <= K;
+    const upper = otmIsCall ? F : K;
+    if (!(targetOtm < upper)) {
+      impliedVols[i] = 0; deltas[i] = 0; gammas[i] = 0; vegas[i] = 0; thetasPerDay[i] = 0; valid[i] = 0;
+      continue;
+    }
+
+    // Warm-start from adjacent strike smile continuation within the same expiry, falling back to Corrado-Miller / wing seed
+    let s = 0;
+    if (prevSolvedS > 0) {
+      const dLn = lnFK - prevSolvedLnFK;
+      if (dLn >= -0.30 && dLn <= 0.30) {
+        s = prevSolvedS + smileSlope * dLn;
+      }
+    }
+    if (!(s > 1e-6 && s < 20)) {
+      const vPlusHalf = targetOtm + halfDiffFK;
+      const rad = vPlusHalf * vPlusHalf - radConstFK;
+      if (rad > 0) {
+        s = (SQRT_2PI / sumFK) * (vPlusHalf + Math.sqrt(rad));
+      } else {
+        const absX = Math.abs(lnFK);
+        const normV = Math.max(1e-300, (targetOtm / geomMeanFK) * SQRT_2PI * (1 + 0.5 * absX));
+        const negLn = -Math.log(normV);
+        s = negLn > 0 ? absX / Math.sqrt(2 * negLn) : Math.sqrt(2 * absX);
+      }
+      if (!(s > 1e-8)) s = 1e-4;
+      else if (s > 40) s = 4;
+    }
+
+    let lo = 1e-8;
+    let hi = 40;
+    const tolPrice = Math.min(1e-8 * geomMeanFK, 1e-6 * targetOtm);
+    let d1 = 0;
+    let e1 = 0;
+    let haveGreeksState = false;
+
+    for (let iter = 0; iter < 28; iter++) {
+      d1 = (lnFK + 0.5 * s * s) / s;
+      const d2 = d1 - s;
+      const d1Sq = d1 * d1;
+      const d2Sq = d2 * d2;
+      e1 = d1Sq <= 1406.25 ? Math.exp(-0.5 * d1Sq) : 0;
+      const e2 = d1Sq <= 64 && d2Sq <= 64 ? e1 * fkRatio : (d2Sq <= 1406.25 ? Math.exp(-0.5 * d2Sq) : 0);
+      let modelOtm: number;
+      if (otmIsCall) {
+        const nd1 = d1 <= -37.5 ? 0 : d1 >= 8.5 ? 1 : normalCdfWithExp(d1, e1);
+        const nd2 = d2 <= -37.5 ? 0 : d2 >= 8.5 ? 1 : normalCdfWithExp(d2, e2);
+        modelOtm = F * nd1 - K * nd2;
+      } else {
+        const nNegD1 = -d1 <= -37.5 ? 0 : -d1 >= 8.5 ? 1 : normalCdfWithExp(-d1, e1);
+        const nNegD2 = -d2 <= -37.5 ? 0 : -d2 >= 8.5 ? 1 : normalCdfWithExp(-d2, e2);
+        modelOtm = K * nNegD2 - F * nNegD1;
+      }
+      const err = modelOtm - targetOtm;
+      if (Math.abs(err) <= tolPrice) {
+        haveGreeksState = true;
+        break;
+      }
+      if (err < 0) {
+        if (s > lo) lo = s;
+      } else if (s < hi) {
+        hi = s;
+      }
+      if (hi - lo <= 1e-10 * Math.max(1, s)) {
+        s = 0.5 * (lo + hi);
+        break;
+      }
+      const vegaS = F * INV_SQRT_2PI * e1;
+      if (vegaS > 1e-16 * geomMeanFK) {
+        const halleyDenom = vegaS - 0.5 * err * ((d1 * d2) / s);
+        const stepDenom = halleyDenom > 0.15 * vegaS ? halleyDenom : vegaS;
+        const ds = err / stepDenom;
+        const candidate = s - ds;
+        if (candidate > lo && candidate < hi) {
+          // Cubic convergence of Halley: once |ds / s| <= 1e-3 in main domain, post-step error is < 2e-7
+          if (Math.abs(ds) <= 1e-3 * candidate && d1Sq <= 16) {
+            s = candidate;
+            const d1Next = (lnFK + 0.5 * s * s) / s;
+            const dd1 = d1Next - d1;
+            if (Math.abs(dd1) <= 5e-3) {
+              // 3rd-order Hermite Taylor update of exp(-0.5 * d1^2): accurate to < 1e-9 without extra Math.exp
+              e1 = e1 * (1 - d1 * dd1 + 0.5 * (d1Sq - 1) * dd1 * dd1 - (1 / 6) * d1 * (d1Sq - 3) * dd1 * dd1 * dd1);
+              d1 = d1Next;
+              haveGreeksState = true;
+            }
+            break;
+          }
+          s = candidate;
+          continue;
+        }
+      }
+      s = hi > 8 * lo && lo > 0 && hi < 40 ? Math.sqrt(lo * hi) : 0.5 * (lo + hi);
+    }
+
+    const sigma = s * invSqrtT;
+    if (!Number.isFinite(sigma) || sigma < 0) {
+      impliedVols[i] = 0; deltas[i] = 0; gammas[i] = 0; vegas[i] = 0; thetasPerDay[i] = 0; valid[i] = 0;
+      continue;
+    }
+
+    if (prevSolvedS > 0) {
+      const dLn = lnFK - prevSolvedLnFK;
+      if (Math.abs(dLn) > 1e-4 && Math.abs(dLn) < 0.25) {
+        const rawSlope = (s - prevSolvedS) / dLn;
+        smileSlope = rawSlope < -2 ? -2 : rawSlope > 2 ? 2 : rawSlope;
+      }
+    }
+    if (lnFK !== prevSolvedLnFK || prevSolvedS === 0) {
+      prevSolvedS = s;
+      prevSolvedLnFK = lnFK;
+    }
+
+    impliedVols[i] = sigma;
+    valid[i] = 1;
+    if (s === 0) {
+      deltas[i] = callFlag ? (F > K ? discount : 0) : (F < K ? -discount : 0);
+      gammas[i] = 0;
+      vegas[i] = 0;
+      thetasPerDay[i] = 0;
+      continue;
+    }
+
+    if (!haveGreeksState) {
+      d1 = (lnFK + 0.5 * s * s) / s;
+      const d1Sq = d1 * d1;
+      e1 = d1Sq <= 1406.25 ? Math.exp(-0.5 * d1Sq) : 0;
+    }
+    const pdf1 = INV_SQRT_2PI * e1;
+    const nd1 = d1 <= -37.5 ? 0 : d1 >= 8.5 ? 1 : normalCdfWithExp(d1, e1);
+    const discPdf1 = discount * pdf1;
+    deltas[i] = discount * (callFlag ? nd1 : nd1 - 1);
+    gammas[i] = discPdf1 / (F * s);
+    vegas[i] = discPdf1 * F * sqrtT;
+    thetasPerDay[i] = (-discPdf1 * F * sigma * 0.5 * invSqrtT + rate * price) * INV_365;
+  }
+
+  return result;
 }
 
 /**
@@ -243,20 +788,24 @@ export function computeWindowStats(
   sourceComplete = true,
 ): IvWindowStats {
   const cutoff = nowMs - days * DAY_MS;
-  const slice = dailyCandles.filter(c => c.time >= cutoff && Number.isFinite(c.close));
-  const sampleDays = slice.length;
+  const closes: number[] = [];
+  let low = Infinity;
+  let high = -Infinity;
+  for (const c of dailyCandles) {
+    if (!Number.isFinite(c.time) || c.time < cutoff || !Number.isFinite(c.close) || c.close < 0) continue;
+    closes.push(c.close);
+    const cLow = Number.isFinite(c.low) && c.low >= 0 ? Math.min(c.low, c.close) : c.close;
+    const cHigh = Number.isFinite(c.high) && c.high >= 0 ? Math.max(c.high, c.close) : c.close;
+    if (cLow < low) low = cLow;
+    if (cHigh > high) high = cHigh;
+  }
+  const sampleDays = closes.length;
   if (!sampleDays) {
     return { days, sampleDays: 0, complete: false, low: null, high: null, median: null, percentile: null, ivRank: null };
   }
-  const closes = slice.map(c => c.close).sort((a, b) => a - b);
-  let low = Infinity;
-  let high = -Infinity;
-  for (const c of slice) {
-    if (c.low < low) low = c.low;
-    if (c.high > high) high = c.high;
-  }
-  const mid = Math.floor(closes.length / 2);
-  const median = closes.length % 2 === 1 ? closes[mid]! : (closes[mid - 1]! + closes[mid]!) / 2;
+  closes.sort((a, b) => a - b);
+  const mid = Math.floor(sampleDays / 2);
+  const median = sampleDays % 2 === 1 ? closes[mid]! : (closes[mid - 1]! + closes[mid]!) / 2;
   let percentile: number | null = null;
   let ivRank: number | null = null;
   if (currentDvol !== null && Number.isFinite(currentDvol)) {
@@ -265,7 +814,7 @@ export function computeWindowStats(
       if (v < currentDvol) below++;
       else if (v === currentDvol) equal++;
     }
-    percentile = round(((below + 0.5 * equal) / closes.length) * 100, 1);
+    percentile = round(((below + 0.5 * equal) / sampleDays) * 100, 1);
     if (high > low) {
       ivRank = round(Math.max(0, Math.min(100, ((currentDvol - low) / (high - low)) * 100)), 1);
     }
@@ -297,6 +846,7 @@ export function findReferenceClose(
   let best: IvDvolCandle | null = null;
   let bestDist = Infinity;
   for (const c of candles) {
+    if (!Number.isFinite(c.time) || !Number.isFinite(c.close) || c.close < 0) continue;
     if (excludeTime !== undefined && c.time === excludeTime) continue;
     if (c.time < targetMs - maxLagMs || c.time > targetMs + maxLeadMs) continue;
     const dist = Math.abs(c.time - targetMs);
@@ -409,6 +959,25 @@ interface ParsedOptionRow {
   estDelta: number | null;
 }
 
+const latestValidCandle = (candles: readonly IvDvolCandle[]): IvDvolCandle | null => {
+  for (let i = candles.length - 1; i >= 0; i--) {
+    const c = candles[i]!;
+    if (Number.isFinite(c.time) && Number.isFinite(c.close) && c.close >= 0) return c;
+  }
+  return null;
+};
+
+const latestValidRvPoint = (points: readonly IvRvPoint[]): IvRvPoint | null => {
+  for (let i = points.length - 1; i >= 0; i--) {
+    const p = points[i]!;
+    if (Number.isFinite(p.time) && Number.isFinite(p.value) && p.value >= 0) return p;
+  }
+  return null;
+};
+
+const finiteNonNegOrZero = (v: number | null | undefined): number =>
+  v !== null && v !== undefined && Number.isFinite(v) && v > 0 ? v : 0;
+
 export function buildCurrencyMetrics(input: {
   currency: IvCurrency;
   nowMs: number;
@@ -420,8 +989,8 @@ export function buildCurrencyMetrics(input: {
   instruments: ReadonlyMap<string, IvInstrumentMeta>;
 }): IvCurrencyMetrics {
   const { currency, nowMs, dailyDvol, dailyComplete = true, hourlyDvol, rvPoints, bookRows, instruments } = input;
-  const latestHourly = hourlyDvol.at(-1) ?? null;
-  const latestDaily = dailyDvol.at(-1) ?? null;
+  const latestHourly = latestValidCandle(hourlyDvol);
+  const latestDaily = latestValidCandle(dailyDvol);
   // Daily candles are anchored at 00:00 UTC; live hourly candles have timestamp >= today's 00:00 UTC unless hourly stalled.
   const latestCandle = latestHourly && latestDaily
     ? (latestHourly.time >= latestDaily.time ? latestHourly : latestDaily)
@@ -435,7 +1004,7 @@ export function buildCurrencyMetrics(input: {
   const dvolChange24h = dvol !== null && ref24h !== null ? round(dvol - ref24h, 2) : null;
   const dvolChange7d = dvol !== null && ref7d !== null ? round(dvol - ref7d, 2) : null;
 
-  const latestRv = rvPoints.at(-1) ?? null;
+  const latestRv = latestValidRvPoint(rvPoints);
   const rv = latestRv ? round(latestRv.value, 2) : null;
   const ivMinusRv = dvol !== null && rv !== null ? round(dvol - rv, 2) : null;
   const ivRvRatio = dvol !== null && rv !== null && rv > 0 ? round(dvol / rv, 2) : null;
@@ -446,10 +1015,16 @@ export function buildCurrencyMetrics(input: {
     d365: computeWindowStats(dailyDvol, dvol, nowMs, 365, dailyComplete),
   };
 
-  // Join book summaries with active instrument metadata and group by expiry.
+  // Join book summaries with active instrument metadata and group by expiry (precomputing sqrt(T) per expiry).
   const byExpiry = new Map<number, ParsedOptionRow[]>();
+  const sqrtTByExpiry = new Map<number, number>();
   for (const row of bookRows) {
-    if (row.markIv === null || !(row.markIv > 0) || row.underlyingPrice === null || !(row.underlyingPrice > 0)) continue;
+    if (
+      row.markIv === null || !Number.isFinite(row.markIv) || !(row.markIv > 0)
+      || row.underlyingPrice === null || !Number.isFinite(row.underlyingPrice) || !(row.underlyingPrice > 0)
+    ) {
+      continue;
+    }
     const meta = instruments.get(row.instrumentName);
     let expiry: number, strike: number, optionType: 'call' | 'put';
     if (meta) {
@@ -464,12 +1039,27 @@ export function buildCurrencyMetrics(input: {
       strike = parsed.strike;
       optionType = parsed.optionType;
     }
+    if (!Number.isFinite(expiry) || !Number.isFinite(strike) || !(strike > 0)) continue;
     const dte = (expiry - nowMs) / DAY_MS;
     if (dte < 0.5) continue;
-    const estDelta = estimateBlack76Delta(row.underlyingPrice, strike, dte, row.markIv, optionType);
-    const list = byExpiry.get(expiry) ?? [];
+    let sqrtT = sqrtTByExpiry.get(expiry);
+    if (sqrtT === undefined) {
+      sqrtT = Math.sqrt(dte / 365);
+      sqrtTByExpiry.set(expiry, sqrtT);
+    }
+    const volSqrtT = (row.markIv / 100) * sqrtT;
+    let estDelta: number | null = null;
+    if (volSqrtT > 0 && Number.isFinite(volSqrtT)) {
+      const d1 = (Math.log(row.underlyingPrice / strike) + 0.5 * volSqrtT * volSqrtT) / volSqrtT;
+      const callDelta = normalCdf(d1);
+      estDelta = optionType === 'call' ? callDelta : callDelta - 1;
+    }
+    let list = byExpiry.get(expiry);
+    if (!list) {
+      list = [];
+      byExpiry.set(expiry, list);
+    }
     list.push({ row, expiry, dte, strike, optionType, forward: row.underlyingPrice, markIv: row.markIv, estDelta });
-    byExpiry.set(expiry, list);
   }
 
   const termStructure: IvTermPoint[] = [];
@@ -505,8 +1095,8 @@ export function buildCurrencyMetrics(input: {
     let put25: ParsedOptionRow | null = null, put25Dist = Infinity;
     let openInterest = 0, volumeUsd = 0;
     for (const item of group) {
-      openInterest += item.row.openInterest ?? 0;
-      volumeUsd += item.row.volumeUsd ?? 0;
+      openInterest += finiteNonNegOrZero(item.row.openInterest);
+      volumeUsd += finiteNonNegOrZero(item.row.volumeUsd);
       if (item.estDelta === null) continue;
       if (item.optionType === 'call' && item.estDelta >= 0.12 && item.estDelta <= 0.40) {
         const dist = Math.abs(item.estDelta - 0.25);
@@ -555,7 +1145,7 @@ export function buildCurrencyMetrics(input: {
           markUsd,
           breakevenMovePct: costForBe !== null && forward > 0 ? round((costForBe / forward) * 100, 1) : null,
           spreadPct: spreadPctOf(bidCoin, askCoin),
-          totalOi: round((atmCall.row.openInterest ?? 0) + (atmPut.row.openInterest ?? 0), 2),
+          totalOi: round(finiteNonNegOrZero(atmCall.row.openInterest) + finiteNonNegOrZero(atmPut.row.openInterest), 2),
         });
       }
 
@@ -563,9 +1153,9 @@ export function buildCurrencyMetrics(input: {
         if (item.estDelta === null) continue;
         const absDelta = Math.abs(item.estDelta);
         if (absDelta < 0.10 || absDelta > 0.55) continue;
-        const bidCoin = item.row.bidPrice !== null && item.row.bidPrice > 0 ? item.row.bidPrice : null;
-        const askCoin = item.row.askPrice !== null && item.row.askPrice > 0 ? item.row.askPrice : null;
-        const markCoin = item.row.markPrice !== null && item.row.markPrice > 0 ? item.row.markPrice : null;
+        const bidCoin = item.row.bidPrice !== null && Number.isFinite(item.row.bidPrice) && item.row.bidPrice > 0 ? item.row.bidPrice : null;
+        const askCoin = item.row.askPrice !== null && Number.isFinite(item.row.askPrice) && item.row.askPrice > 0 ? item.row.askPrice : null;
+        const markCoin = item.row.markPrice !== null && Number.isFinite(item.row.markPrice) && item.row.markPrice > 0 ? item.row.markPrice : null;
         rawCandidates.push({
           instrumentName: item.row.instrumentName,
           optionType: item.optionType,
@@ -587,8 +1177,8 @@ export function buildCurrencyMetrics(input: {
           askUsd: askCoin === null ? null : round(askCoin * item.forward, 2),
           markUsd: markCoin === null ? null : round(markCoin * item.forward, 2),
           spreadPct: spreadPctOf(bidCoin, askCoin),
-          openInterest: round(item.row.openInterest ?? 0, 2),
-          volumeUsd: round(item.row.volumeUsd ?? 0, 0),
+          openInterest: round(finiteNonNegOrZero(item.row.openInterest), 2),
+          volumeUsd: round(finiteNonNegOrZero(item.row.volumeUsd), 0),
         });
       }
     }
@@ -659,7 +1249,8 @@ export function buildHistorySeries(
   const cutoff = nowMs - days * DAY_MS;
   const useHourly = window === '7d' || window === '30d';
   const source = useHourly && hourlyDvol.length >= 24 ? hourlyDvol : dailyDvol;
-  const sliced = source.filter(c => c.time >= cutoff);
+  const sliced = source.filter(c => Number.isFinite(c.time) && c.time >= cutoff && Number.isFinite(c.close) && c.close >= 0);
+  const validRvs = rvPoints.filter(p => Number.isFinite(p.time) && Number.isFinite(p.value) && p.value >= 0);
   const maxRvGap = useHourly ? 2 * HOUR_MS : 18 * HOUR_MS;
 
   // Two-pointer nearest RV alignment (both arrays sorted ascending by time).
@@ -667,18 +1258,20 @@ export function buildHistorySeries(
   let rvIdx = 0;
   for (const candle of sliced) {
     let rv: number | null = null;
-    if (rvPoints.length) {
-      while (rvIdx + 1 < rvPoints.length && rvPoints[rvIdx + 1]!.time <= candle.time) rvIdx++;
-      const left = rvPoints[rvIdx]!;
-      const right = rvPoints[rvIdx + 1] ?? null;
+    if (validRvs.length) {
+      while (rvIdx + 1 < validRvs.length && validRvs[rvIdx + 1]!.time <= candle.time) rvIdx++;
+      const left = validRvs[rvIdx]!;
+      const right = validRvs[rvIdx + 1] ?? null;
       const chosen = right && Math.abs(right.time - candle.time) < Math.abs(left.time - candle.time) ? right : left;
       if (Math.abs(chosen.time - candle.time) <= maxRvGap) rv = round(chosen.value, 2);
     }
+    const cHigh = Number.isFinite(candle.high) && candle.high >= 0 ? Math.max(candle.high, candle.close) : candle.close;
+    const cLow = Number.isFinite(candle.low) && candle.low >= 0 ? Math.min(candle.low, candle.close) : candle.close;
     result.push({
       time: candle.time,
       dvol: round(candle.close, 2),
-      high: round(candle.high, 2),
-      low: round(candle.low, 2),
+      high: round(cHigh, 2),
+      low: round(cLow, 2),
       rv,
     });
   }

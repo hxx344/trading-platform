@@ -52,36 +52,78 @@ export async function advanceOracleBackfill(options: BackfillOptions) {
   let blocked = false;
   while (target > 0n && scanned < scanBudget && !stopped()) {
     const start = workOrder.indexOf(range?.next ?? 'newer');
-    const work = [...workOrder.slice(start), ...workOrder.slice(0, start)].find(lane => {
-      if (lane === 'newer') return range && range.high < target;
-      if (lane === 'retry') return range && retryIndex < retries.length && requests < maxBatches;
+    const orderedLanes = [...workOrder.slice(start), ...workOrder.slice(0, start)];
+    const isLaneReady = (lane: (typeof workOrder)[number]): boolean => {
+      if (lane === 'newer') return Boolean(range && range.high < target);
+      if (lane === 'retry') return Boolean(range && retryIndex < retries.length && requests < maxBatches);
       return !range || range.low > 1n;
-    });
+    };
+    const work = orderedLanes.find(isLaneReady);
     if (!work) break;
+    const otherLaneReady = orderedLanes.some(lane => lane !== work && isLaneReady(lane));
     const step = work === 'newer' ? 1n : -1n;
     const first = !range ? target : work === 'newer' ? range.high + 1n : range.low - 1n;
-    const slice = Math.min(scanBudget - scanned, SLICE_ROUNDS);
+    const remBudget = scanBudget - scanned;
+    const slice = Math.min(remBudget, SLICE_ROUNDS);
     const queuedBatch = work === 'retry' ? retries.slice(retryIndex, retryIndex + Math.min(slice, batchSize)) : [];
     retryIndex += queuedBatch.length;
     const retrying = queuedBatch.filter(n => !deferred.has(base + n));
     if (work === 'retry' && !retrying.length) continue; // head 回退后再前进时，扫描可能刚碰过队列里的旧洞。
     let last: bigint | null = null;
     const missing: bigint[] = []; // phase 内编号
-    let deadline = performance.now() + SLICE_MS;
-    for (let i = 0; i < (work === 'retry' ? retrying.length : slice); i++) {
-      const n = work === 'retry' ? retrying[i]! : first + BigInt(i) * step;
-      scanned++;
-      const id = base + n;
-      if (!deferred.has(id) && !store.hasOracleRound(String(id))) {
-        if (requests >= maxBatches) { blocked = true; break; }
-        missing.push(n);
+
+    // 快速路径：连续区间（newer / older）若整段均已落盘，单次主键范围统计即可推进游标，无需逐轮执行 4096 次 SQLite 点查
+    let fastForwarded = false;
+    if (work !== 'retry' && typeof store.hasAllContiguousOracleRounds === 'function') {
+      const maxDistBig = work === 'newer' ? (target - first + 1n) : first;
+      const fastCap = otherLaneReady ? slice : remBudget;
+      const fastLen = Number(maxDistBig < BigInt(fastCap) ? maxDistBig : BigInt(fastCap));
+      if (fastLen > 0) {
+        const endN = first + BigInt(fastLen - 1) * step;
+        const minId = step > 0n ? base + first : base + endN;
+        const maxId = step > 0n ? base + endN : base + first;
+        const allPresent = store.hasAllContiguousOracleRounds(minId, maxId);
+        if (allPresent === true) {
+          scanned += fastLen;
+          last = endN;
+          fastForwarded = true;
+        }
       }
-      last = n;
-      if ((work !== 'retry' && n === (work === 'newer' ? target : 1n)) || missing.length >= batchSize) break;
-      if (performance.now() >= deadline) {
-        await nextTurn();
-        if (stopped()) return { complete: false, scanned, requests, scanLimitReached: false };
-        deadline = performance.now() + SLICE_MS;
+    }
+
+    if (!fastForwarded) {
+      let existingSet: ReadonlySet<string> | null = null;
+      const loopLen = work === 'retry'
+        ? retrying.length
+        : Number((work === 'newer' ? (target - first + 1n) : first) < BigInt(slice) ? (work === 'newer' ? (target - first + 1n) : first) : BigInt(slice));
+      if (loopLen > 1 && typeof store.findExistingOracleRounds === 'function') {
+        const candidateIds = new Array<string>(loopLen);
+        for (let i = 0; i < loopLen; i++) {
+          const n = work === 'retry' ? retrying[i]! : first + BigInt(i) * step;
+          candidateIds[i] = String(base + n);
+        }
+        existingSet = store.findExistingOracleRounds(candidateIds);
+      }
+      let deadline = performance.now() + SLICE_MS;
+      for (let i = 0; i < loopLen; i++) {
+        const n = work === 'retry' ? retrying[i]! : first + BigInt(i) * step;
+        scanned++;
+        const id = base + n;
+        if (!deferred.has(id)) {
+          const idStr = String(id);
+          const present = existingSet !== null ? existingSet.has(idStr) : store.hasOracleRound(idStr);
+          if (!present) {
+            if (requests >= maxBatches) { blocked = true; break; }
+            missing.push(n);
+          }
+        }
+        last = n;
+        if ((work !== 'retry' && n === (work === 'newer' ? target : 1n)) || missing.length >= batchSize) break;
+        if (performance.now() >= deadline) {
+          await nextTurn();
+          if (stopped()) return { complete: false, scanned, requests, scanLimitReached: false };
+          deadline = performance.now() + SLICE_MS;
+        }
       }
     }
     if (last === null || stopped()) break;

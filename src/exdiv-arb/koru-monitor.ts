@@ -422,7 +422,7 @@ export function createKoruHoldingsFetcher(options: KoruHoldingsFetcherOptions = 
   function isStale(nowMs: number): boolean {
     if (!snapshot) return true;
     const ageMs = nowMs - snapshot.fetchedAt;
-    if (ageMs > STALE_AFTER_MS) return true;
+    if (!Number.isFinite(ageMs) || ageMs < -5_000 || ageMs > STALE_AFTER_MS) return true;
     if (lastError !== null && ageMs > STALE_ON_ERROR_AFTER_MS) return true;
     return false;
   }
@@ -433,7 +433,7 @@ export function createKoruHoldingsFetcher(options: KoruHoldingsFetcherOptions = 
     const t = now();
     if (!opts?.force && lastAttemptAt !== null) {
       const cooldown = lastError !== null ? failureCooldownMs : successCooldownMs;
-      if (t - lastAttemptAt < cooldown) {
+      if (t >= lastAttemptAt && t - lastAttemptAt < cooldown) {
         return snapshot;
       }
     }
@@ -527,8 +527,10 @@ export function computeKoruMonitorView(params: ComputeKoruMonitorViewParams): Ko
 
   const koruAt = koruQuote ? effectiveLegQuoteAt(koruQuote) : null;
   const ewyAt = ewyQuote ? effectiveLegQuoteAt(ewyQuote) : null;
-  const koruFresh = koruAt !== null && koruMid !== null && nowMs - koruAt <= maxQuoteAgeMs;
-  const ewyFresh = ewyAt !== null && ewyMid !== null && nowMs - ewyAt <= maxQuoteAgeMs;
+  const koruAgeMs = koruAt !== null ? nowMs - koruAt : Infinity;
+  const ewyAgeMs = ewyAt !== null ? nowMs - ewyAt : Infinity;
+  const koruFresh = koruMid !== null && Number.isFinite(koruAgeMs) && koruAgeMs >= -5_000 && koruAgeMs <= maxQuoteAgeMs;
+  const ewyFresh = ewyMid !== null && Number.isFinite(ewyAgeMs) && ewyAgeMs >= -5_000 && ewyAgeMs <= maxQuoteAgeMs;
   const quoteFresh = koruFresh && ewyFresh;
 
   // 1. 穿透估值（优先使用新鲜币安 KORU 指数价，缺席时回退 CSV 隐含净值）

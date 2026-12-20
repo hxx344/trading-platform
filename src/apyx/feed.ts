@@ -212,6 +212,7 @@ export function createApyxFeed(options: ApyxFeedOptions = {}): ApyxFeed {
   let lastScheduledIntervalMs = idlePollMs;
   let lastManualRefreshAt = 0;
   let inflightPoll: Promise<ApyxSnapshotView> | null = null;
+  let inflightBypassEmptyCache = false;
   let wakeWaiter: (() => void) | null = null;
   let rescheduleWaiter: ((newDelayMs: number) => void) | null = null;
   let sleepUntil: number | null = null;
@@ -770,8 +771,24 @@ export function createApyxFeed(options: ApyxFeedOptions = {}): ApyxFeed {
 
   function triggerPoll(signal?: AbortSignal, bypassEmptyCache = false): Promise<ApyxSnapshotView> {
     if (!inflightPoll) {
+      inflightBypassEmptyCache = bypassEmptyCache;
       const work = runPoll(undefined, bypassEmptyCache).finally(() => {
-        if (inflightPoll === work) inflightPoll = null;
+        if (inflightPoll === work) {
+          inflightPoll = null;
+          inflightBypassEmptyCache = false;
+        }
+      });
+      inflightPoll = work;
+    } else if (bypassEmptyCache && !inflightBypassEmptyCache) {
+      inflightBypassEmptyCache = true;
+      const work = inflightPoll.then(
+        () => runPoll(undefined, true),
+        () => runPoll(undefined, true),
+      ).finally(() => {
+        if (inflightPoll === work) {
+          inflightPoll = null;
+          inflightBypassEmptyCache = false;
+        }
       });
       inflightPoll = work;
     }
@@ -886,12 +903,10 @@ export function createApyxFeed(options: ApyxFeedOptions = {}): ApyxFeed {
     async refreshNow(signal?: AbortSignal): Promise<ApyxRefreshResult> {
       const t = now();
       lastViewedAt = t;
-      if (inflightPoll) {
-        const snapshot = await untilAborted(inflightPoll, signal);
-        return { refreshed: true, cooldownRemainingMs: 0, snapshot };
-      }
       const elapsed = t - lastManualRefreshAt;
-      if (lastManualRefreshAt > 0 && elapsed < refreshCooldownMs) {
+      if (lastManualRefreshAt > 0 && elapsed < 0) {
+        lastManualRefreshAt = 0;
+      } else if (lastManualRefreshAt > 0 && elapsed < refreshCooldownMs) {
         return {
           refreshed: false,
           cooldownRemainingMs: refreshCooldownMs - elapsed,

@@ -702,12 +702,15 @@ export function createCapYtClients(options: CapYtClientsOptions = {}): CapYtClie
       label: 'Cap Campaign API',
     });
     if (!isRecord(raw)) throw new Error('Cap Campaign API 返回格式无效');
-    const startMs = typeof raw.dateGte === 'string' && Number.isFinite(Date.parse(raw.dateGte))
+    const parsedStartMs = typeof raw.dateGte === 'string' && Number.isFinite(Date.parse(raw.dateGte))
       ? Date.parse(raw.dateGte)
       : CAP_YT_CAMPAIGN.startMs;
-    const maturityMs = typeof raw.dateLt === 'string' && Number.isFinite(Date.parse(raw.dateLt))
+    const parsedMaturityMs = typeof raw.dateLt === 'string' && Number.isFinite(Date.parse(raw.dateLt))
       ? Date.parse(raw.dateLt)
       : CAP_YT_CAMPAIGN.maturityMs;
+    const validWindow = parsedMaturityMs > parsedStartMs;
+    const startMs = validWindow ? parsedStartMs : CAP_YT_CAMPAIGN.startMs;
+    const maturityMs = validWindow ? parsedMaturityMs : CAP_YT_CAMPAIGN.maturityMs;
     const ytTotal = toNonNeg(raw.ytTotal);
     const cumulativeCapAllocated = toNonNeg(raw.cumulativeCapAllocated);
     if (ytTotal === null && cumulativeCapAllocated === null) {
@@ -825,7 +828,7 @@ export function createCapYtClients(options: CapYtClientsOptions = {}): CapYtClie
       const markVal = fresh(q.markAt, CAP_YT_PRICE_MAX_AGE_MS) ? toPos(q.mark) : null;
       const bidVal = toPos(q.bid);
       const askVal = toPos(q.ask);
-      const mid = bidVal !== null && askVal !== null && fresh(q.bidAskAt, CAP_YT_PRICE_MAX_AGE_MS)
+      const mid = bidVal !== null && askVal !== null && askVal >= bidVal && fresh(q.bidAskAt, CAP_YT_PRICE_MAX_AGE_MS)
         ? (bidVal + askVal) / 2 : null;
       const last = fresh(q.lastAt, CAP_YT_PRICE_MAX_AGE_MS) ? toPos(q.last) : null;
       const freshMark = markVal ?? mid ?? last;

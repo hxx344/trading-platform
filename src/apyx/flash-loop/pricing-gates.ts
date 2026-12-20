@@ -50,7 +50,9 @@ export async function sampleStrcPrice(eng: FlashLoopEngineHost,
     venue = (snap.strc.primaryVenue ?? snap.strc.source ?? 'monitor').toLowerCase();
   }
 
-  const fresh = price !== null && updatedAt !== null && Math.max(0, t - updatedAt) <= STRC_MAX_STALE_MS;
+  const fresh = price !== null && Number.isFinite(price) && price > 0
+    && updatedAt !== null && Number.isFinite(updatedAt)
+    && updatedAt <= t + 10_000 && t - updatedAt <= STRC_MAX_STALE_MS;
   if (!readOnly && fresh && price !== null) {
     eng.strcSamples.push({ at: t, price, venue });
     const cutoff = t - STRC_HISTORY_WINDOW_MS;

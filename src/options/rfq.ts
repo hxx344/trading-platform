@@ -194,7 +194,9 @@ export function filledOrders(rfq: RfqRecord, rows: readonly Row[]): Record<strin
     let qty: string;
     try { qty = decimal(item.qty, 'positive'); } catch { throw new Error(`询价成交数量无效（${leg.symbol}）`); }
     if (cmp(qty, leg.qty) !== 0 || Number(item.resultCode ?? 0) !== 0 || typeof item.orderId !== 'string' || !item.orderId) throw new Error(`询价成交的数量或结果与询价不一致（${leg.symbol}）`);
-    result[leg.symbol] = { orderId: item.orderId, price: Number(item.price) };
+    const price = Number(item.price);
+    if (!Number.isFinite(price) || !(price > 0)) throw new Error(`询价成交价格无效（${leg.symbol}）`);
+    result[leg.symbol] = { orderId: item.orderId, price };
   }
   if ((trade.legs as Row[]).length !== rfq.legs.length) throw new Error('询价成交记录的腿数与询价不一致');
   return result;

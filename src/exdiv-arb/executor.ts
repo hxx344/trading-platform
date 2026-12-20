@@ -2487,7 +2487,7 @@ export function createExDivEngine(options: ExDivEngineOptions) {
             notionalLeg1Usd: round2(sim1FillNum * sim1FillPx),
             initialLeg2NotionalUsd: round2(sim2FillNum * (checked.leg2IndexPrice ?? sim2FillPx)),
             mergedSlices: 1,
-            estimatedPnlUsd: preview.pricing.expectedPnlUsd,
+            estimatedPnlUsd: scaleExpectedPnlUsd(preview.pricing.expectedPnlUsd, leg1.filledQty, leg1.requestedQty),
             realizedPnlUsd: null,
             attentionReason: null,
             openedAt: t,
@@ -2615,7 +2615,7 @@ export function createExDivEngine(options: ExDivEngineOptions) {
           try {
             if (feed.fetchBinanceQuote) {
               const latestQ = await feed.fetchBinanceQuote(leg2.symbol, hedgeSignal);
-              if (latestQ.bid > 0 && latestQ.ask > 0) {
+              if (latestQ.bid > 0 && latestQ.ask >= latestQ.bid) {
                 retryBid = latestQ.bid;
                 retryAsk = latestQ.ask;
               }
@@ -2712,7 +2712,7 @@ export function createExDivEngine(options: ExDivEngineOptions) {
           notionalLeg1Usd: Math.round(filled1 * leg1FillPrice * 100) / 100,
           initialLeg2NotionalUsd: round2(filled2 * (checked.leg2IndexPrice ?? leg2FillPrice)),
           mergedSlices: 1,
-          estimatedPnlUsd: preview.pricing.expectedPnlUsd,
+          estimatedPnlUsd: scaleExpectedPnlUsd(preview.pricing.expectedPnlUsd, leg1.filledQty, leg1.requestedQty),
           realizedPnlUsd: null,
           attentionReason: null,
           openedAt: t,
@@ -2802,6 +2802,15 @@ export function createExDivEngine(options: ExDivEngineOptions) {
     }
   }
 
+  function scaleExpectedPnlUsd(expectedPnlUsd: number | null, filledQtyText: string, requestedQtyText: string): number | null {
+    if (expectedPnlUsd === null || !Number.isFinite(expectedPnlUsd)) return null;
+    if (cmp(filledQtyText, requestedQtyText) >= 0) return expectedPnlUsd;
+    const req = Number(requestedQtyText);
+    const fill = Number(filledQtyText);
+    if (!(req > 0) || !(fill > 0)) return 0;
+    return round2(expectedPnlUsd * (fill / req));
+  }
+
   function attentionPosition(
     job: ExDivJob,
     event: ExDivEvent,
@@ -2816,6 +2825,14 @@ export function createExDivEngine(options: ExDivEngineOptions) {
       return { ...existingPos, ...remainingAfterClose(job, leg1, leg2), status: 'attention', attentionReason: reason, updatedAt: t };
     }
     const leg2Sum = summarizeLeg2(job.legs);
+    const leg1EntryPrice = Number(leg1.avgPrice ?? preview.leg1.referencePrice);
+    const confirmedFill1 = Number(leg1.filledQty);
+    const actualNotionalLeg1 = confirmedFill1 > 0 && Number.isFinite(leg1EntryPrice) && leg1EntryPrice > 0
+      ? round2(confirmedFill1 * leg1EntryPrice)
+      : preview.notionalLeg1Usd;
+    const scaledPnl = confirmedFill1 > 0
+      ? scaleExpectedPnlUsd(preview.pricing.expectedPnlUsd, leg1.filledQty, leg1.requestedQty)
+      : preview.pricing.expectedPnlUsd;
     return {
       id: `exp-${randomUUID().slice(0, 12)}`,
       eventId: event.id,
@@ -2827,7 +2844,7 @@ export function createExDivEngine(options: ExDivEngineOptions) {
       leg1Symbol: leg1.symbol,
       leg1Side: leg1.side,
       leg1Qty: leg1.filledQty,
-      leg1EntryPrice: Number(leg1.avgPrice ?? preview.leg1.referencePrice),
+      leg1EntryPrice,
       leg1ClosePrice: null,
       leg2Venue: leg2.venue,
       leg2Symbol: leg2.symbol,
@@ -2835,8 +2852,8 @@ export function createExDivEngine(options: ExDivEngineOptions) {
       leg2Qty: leg2Sum.totalFilledQty,
       leg2EntryPrice: leg2Sum.avgPrice ?? Number(leg2.avgPrice ?? preview.leg2.referencePrice),
       leg2ClosePrice: null,
-      notionalLeg1Usd: preview.notionalLeg1Usd,
-      estimatedPnlUsd: preview.pricing.expectedPnlUsd,
+      notionalLeg1Usd: actualNotionalLeg1,
+      estimatedPnlUsd: scaledPnl,
       realizedPnlUsd: null,
       attentionReason: reason,
       openedAt: t,
@@ -2908,13 +2925,13 @@ export function createExDivEngine(options: ExDivEngineOptions) {
       : cached?.leg2?.venue === 'hyperliquid-xyz' && cached.leg2.symbol === pos.leg1Symbol
         ? cached.leg2
         : null;
-    let szDec = typeof legQ?.szDecimals === 'number' && Number.isSafeInteger(legQ.szDecimals) && legQ.szDecimals >= 0
+    let szDec = typeof legQ?.szDecimals === 'number' && Number.isSafeInteger(legQ.szDecimals) && legQ.szDecimals >= 0 && legQ.szDecimals <= 8
       ? legQ.szDecimals
       : null;
     if (szDec === null) {
       try {
         const resolved = await feed.resolveHlXyzAsset(pos.leg1Symbol, signal);
-        if (typeof resolved?.szDecimals === 'number' && Number.isSafeInteger(resolved.szDecimals) && resolved.szDecimals >= 0) {
+        if (typeof resolved?.szDecimals === 'number' && Number.isSafeInteger(resolved.szDecimals) && resolved.szDecimals >= 0 && resolved.szDecimals <= 8) {
           szDec = resolved.szDecimals;
         }
       } catch {
@@ -3403,9 +3420,11 @@ export function createExDivEngine(options: ExDivEngineOptions) {
             break;
           }
           const curSettings = store.getSettings();
-          sliceQuoteValidUntil = effectiveLegQuoteAt(currentEwyQuote) + curSettings.maxQuoteAgeMs;
-          if (now() > sliceQuoteValidUntil || !(currentEwyQuote.bid > 0) || !(currentEwyQuote.ask > 0)) {
-            stoppedReason = `第 ${slice} 笔 EWYUSDT 盘口已过期或缺失，停止后续拆单`;
+          const curEwyAt = effectiveLegQuoteAt(currentEwyQuote);
+          const curNow = now();
+          sliceQuoteValidUntil = curEwyAt + curSettings.maxQuoteAgeMs;
+          if (curNow > sliceQuoteValidUntil || curNow - curEwyAt < -5_000 || !(currentEwyQuote.bid > 0) || !(currentEwyQuote.ask >= currentEwyQuote.bid)) {
+            stoppedReason = `第 ${slice} 笔 EWYUSDT 盘口已过期、时间超前或倒挂，停止后续拆单`;
             break;
           }
           if (!reduceOnly) {
@@ -3712,8 +3731,12 @@ export function createExDivEngine(options: ExDivEngineOptions) {
     if (!koruQ || !ewyQ || koruQ.symbol !== 'KORUUSDT' || ewyQ.symbol !== 'EWYUSDT'
       || quote.stale
       || t - effectiveLegQuoteAt(koruQ) > settings.maxQuoteAgeMs
+      || t - effectiveLegQuoteAt(koruQ) < -5_000
       || t - effectiveLegQuoteAt(ewyQ) > settings.maxQuoteAgeMs
-      || koruIdx === null || ewyIdx === null || !(ewyQ.bid > 0) || !(ewyQ.ask > 0)) {
+      || t - effectiveLegQuoteAt(ewyQ) < -5_000
+      || koruIdx === null || ewyIdx === null
+      || !(koruQ.bid > 0) || !(koruQ.ask >= koruQ.bid)
+      || !(ewyQ.bid > 0) || !(ewyQ.ask >= ewyQ.bid)) {
       throw new ContractError(409, 'index_unavailable', '缺少双腿新鲜币安指数价或 EWYUSDT 盘口，按严格指数价规则拒绝调仓');
     }
 
@@ -4149,8 +4172,12 @@ export function createExDivEngine(options: ExDivEngineOptions) {
         if (!koruQ || !ewyQ || koruQ.symbol !== 'KORUUSDT' || ewyQ.symbol !== 'EWYUSDT'
           || quote.stale
           || qt - effectiveLegQuoteAt(koruQ) > settings.maxQuoteAgeMs
+          || qt - effectiveLegQuoteAt(koruQ) < -5_000
           || qt - effectiveLegQuoteAt(ewyQ) > settings.maxQuoteAgeMs
-          || koruIdx === null || ewyIdx === null || !(ewyQ.bid > 0) || !(ewyQ.ask > 0)) {
+          || qt - effectiveLegQuoteAt(ewyQ) < -5_000
+          || koruIdx === null || ewyIdx === null
+          || !(koruQ.bid > 0) || !(koruQ.ask >= koruQ.bid)
+          || !(ewyQ.bid > 0) || !(ewyQ.ask >= ewyQ.bid)) {
           const msg = '缺少双腿新鲜币安指数价或 EWYUSDT 盘口，本轮跳过自动调仓';
           store.saveKoruRebalanceState({ ...store.getKoruRebalanceState(), lastAutoOutcome: 'skipped_index', lastAutoAt: qt, lastAutoMessage: msg });
           return { outcome: 'skipped_index', message: msg };

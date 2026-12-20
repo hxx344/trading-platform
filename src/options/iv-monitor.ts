@@ -189,9 +189,11 @@ export function createOptionsIvMonitor(options: IvMonitorOptions) {
   let lastTestAt = 0;
   let lastErrorSignature = '';
 
-  const isHourlyFresh = (cache: CurrencyCache, at: number): boolean => cache.hourlyReceivedAt !== null && at - cache.hourlyReceivedAt <= staleMs;
-  const isBookFresh = (cache: CurrencyCache, at: number): boolean => cache.bookReceivedAt !== null && at - cache.bookReceivedAt <= staleMs;
-  const isRvFresh = (cache: CurrencyCache, at: number): boolean => cache.rvReceivedAt !== null && at - cache.rvReceivedAt <= staleMs;
+  const isFreshStamp = (ts: number | null, at: number, maxAgeMs: number): boolean =>
+    ts !== null && Number.isFinite(ts) && at - ts >= -5_000 && at - ts <= maxAgeMs;
+  const isHourlyFresh = (cache: CurrencyCache, at: number): boolean => isFreshStamp(cache.hourlyReceivedAt, at, staleMs);
+  const isBookFresh = (cache: CurrencyCache, at: number): boolean => isFreshStamp(cache.bookReceivedAt, at, staleMs);
+  const isRvFresh = (cache: CurrencyCache, at: number): boolean => isFreshStamp(cache.rvReceivedAt, at, staleMs);
   // Both live core feeds (hourly DVOL and option chain) must be fresh; a stalled feed must surface as stale (L049).
   const isStale = (cache: CurrencyCache, at: number): boolean => !isHourlyFresh(cache, at) || !isBookFresh(cache, at);
   const compositeReceivedAt = (cache: CurrencyCache): number | null =>
@@ -248,7 +250,7 @@ export function createOptionsIvMonitor(options: IvMonitorOptions) {
     }
 
     if (!params.triggered) return;
-    if (prev.lastTriggeredAt !== null && params.at - prev.lastTriggeredAt < params.cooldownMs) return;
+    if (prev.lastTriggeredAt !== null && params.at >= prev.lastTriggeredAt && params.at - prev.lastTriggeredAt < params.cooldownMs) return;
 
     let delivered: IvAlertHistoryRow['delivered'] = 'log_only';
     if (notify) {
@@ -259,13 +261,22 @@ export function createOptionsIvMonitor(options: IvMonitorOptions) {
         log(`期权 IV 告警发送失败：${errorMessage(error)}`);
       }
     }
-    persistRuleState({
-      ruleKey,
-      armed: false,
-      lastTriggeredAt: params.at,
-      lastValue: params.value,
-      updatedAt: params.at,
-    });
+    if (delivered !== 'failed') {
+      persistRuleState({
+        ruleKey,
+        armed: false,
+        lastTriggeredAt: params.at,
+        lastValue: params.value,
+        updatedAt: params.at,
+      });
+    } else {
+      persistRuleState({
+        ...prev,
+        armed: true,
+        lastValue: params.value,
+        updatedAt: params.at,
+      });
+    }
     recordAlertHistory({
       at: params.at,
       currency: params.currency,
@@ -477,13 +488,14 @@ export function createOptionsIvMonitor(options: IvMonitorOptions) {
     cache.errors = unsupportedMarketMessage ? [unsupportedMarketMessage] : [...new Set(errors)];
 
     const evalAt = now();
+    const rvFresh = isRvFresh(cache, evalAt);
     cache.metrics = buildCurrencyMetrics({
       currency,
       nowMs: evalAt,
       dailyDvol: cache.dailyDvol,
       dailyComplete: cache.dailyComplete,
       hourlyDvol: cache.hourlyDvol,
-      rvPoints: cache.rvPoints,
+      rvPoints: rvFresh ? cache.rvPoints : [],
       bookRows: cache.bookRows,
       instruments: cache.instruments,
     });
@@ -650,6 +662,9 @@ export function createOptionsIvMonitor(options: IvMonitorOptions) {
         throw new ContractError(400, 'no_robot', '未配置飞书告警机器人（secrets.json 中无 feishu / feishuMonitor）');
       }
       const at = now();
+      if (lastTestAt > 0 && at < lastTestAt) {
+        lastTestAt = 0;
+      }
       if (lastTestAt > 0 && at - lastTestAt < TEST_ALERT_COOLDOWN_MS) {
         const wait = Math.ceil((TEST_ALERT_COOLDOWN_MS - (at - lastTestAt)) / 1000);
         throw new ContractError(429, 'rate_limited', `测试消息发送过于频繁，请 ${wait} 秒后再试`);

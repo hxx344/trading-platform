@@ -64,6 +64,14 @@ export class OrderEvidence extends Error {
     this.unrelated = unrelated;
   }
 }
+// A failed cancel remains evidence, never proof of either a fill or a cancellation.
+export class CancelReplyError extends OrderEvidence {
+  readonly reason: 'not-found' | 'timeout' | 'network' | 'auth' | 'rejected';
+  constructor(reason: CancelReplyError['reason']) {
+    super();
+    this.reason = reason;
+  }
+}
 export class TerminalOpenOrdersError extends Error {
   readonly uid: string;
   readonly openOrders: readonly Order[];
@@ -733,6 +741,23 @@ function orderSignal(data: unknown): boolean {
       .some(k => Object.hasOwn(data, k)));
 }
 
+function cancelFailure(reply: Row, result: Row, orderId: string | null, requested: Row | string) {
+  const code = result.code;
+  if (code === '100004') return new CancelReplyError('timeout');
+  if (code === '100007') return new CancelReplyError('network');
+  if (code === '100002' || code === '100006') return new CancelReplyError('auth');
+  // Only plain errors on the correlated cancel channel qualify. A label in a
+  // timeout, an echoed order, or an envelope carrying extra fields does not.
+  if (orderId === requested && (code === '100001' || code === '100005') &&
+      result.label === 'TRADE_ORDER_NOT_FOUND_ERROR' && absent(reply.payload) &&
+      (result.message === undefined || typeof result.message === 'string') &&
+      Object.keys(result).every(k => ['code', 'label', 'message'].includes(k)) &&
+      Object.keys(reply).every(k => ['time', 'time_ms', 'channel', 'event', 'request_id', 'result', 'payload'].includes(k))) {
+    return new CancelReplyError('not-found');
+  }
+  return new CancelReplyError('rejected');
+}
+
 // Recover independent lower bounds before validating the entire response. A broken price,
 // timestamp or sibling row must not erase a previously visible quantity (or vice versa).
 function usable<T>(parse: () => T): T | undefined {
@@ -1141,14 +1166,15 @@ export function createClient(credentials: Credentials, fetchImpl: typeof fetch =
         if (isRecord(data)) observe(watch, data, 'exact');
       }
       if (result.code !== '100000') {
-        if (placing && orderSignal(data)) {
+        if (!placing) throw cancelFailure(reply, result, watch.orderId, payload);
+        if (orderSignal(data)) {
           watch.record([{ conflict: true }]);
           throw new OrderEvidence();
         }
         // 100004 (timeout) and 100007 (network error) are ambiguous even
         // when accompanied by a recognizable exchange error label.
         const refusal = orderRefusal(result, watch.intent.orderType === 'MARKET' ? undefined : watch.intent.tif);
-        if (placing && refusal && typeof result.code === 'string' &&
+        if (refusal && typeof result.code === 'string' &&
             ['100001', '100002', '100005', '100006'].includes(result.code) &&
             (absent(data) || (isRecord(data) && !Object.keys(data).length))) {
           throw new OrderRejected(refusal.message, refusal.fatal);
@@ -1260,6 +1286,12 @@ export function createClient(credentials: Credentials, fetchImpl: typeof fetch =
         if (orderSignal(data)) throw new OrderEvidence();
         throw new Error('CrossEx 写入结果未知，请按原请求核对');
       }
+      if (watch?.orderId === orderId && [400, 404, 422].includes(status) && isRecord(data) &&
+          data.label === 'TRADE_ORDER_NOT_FOUND_ERROR' &&
+          Object.keys(data).every(k => k === 'label' || (k === 'message' && typeof data.message === 'string'))) {
+        throw new CancelReplyError('not-found');
+      }
+      if (status === 401 || status === 403) throw new CancelReplyError('auth');
       if (status !== 200) throw new OrderEvidence();
       if (!isRecord(data) || data.order_id !== orderId || data.text !== intent.text
         || (data.user_id != null && data.user_id !== uid) || paramConflict(data, intent, false)) {

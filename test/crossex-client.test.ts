@@ -4,7 +4,7 @@ import { chmodSync, linkSync, mkdtempSync, rmSync, statSync, unlinkSync, writeFi
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
-import { alreadyCaptured, classify, createClient, evidenceRows, isFatalOrderRejection, OrderEvidence, OrderRejected, POST_ONLY_REJECTION, pushedOrder, ReadFailure, TerminalOpenOrdersError } from '../src/crossex/client.ts';
+import { alreadyCaptured, CancelReplyError, classify, createClient, evidenceRows, isFatalOrderRejection, OrderEvidence, OrderRejected, POST_ONLY_REJECTION, pushedOrder, ReadFailure, TerminalOpenOrdersError } from '../src/crossex/client.ts';
 import { readCredentials, saveCredentials, validateCredentials } from '../src/crossex/credentials.ts';
 import { capturePush, FULL_FILL_TIME_SKEW_MS, privateReads, rememberEvidence, validateReport, watchEvidence } from '../src/crossex/evidence.ts';
 import { emptyEvidence, type Book, type PendingEvidence } from '../src/crossex/ledger.ts';
@@ -447,6 +447,27 @@ test('普通 Maker 只按专户 POC 原单采证和撤单，RPI 或异号回报�
     await assert.rejects(f.client.cancel!(ordinary, ack.order_id));
     assert.equal(f.calls.length, 0);
   }
+});
+
+test('REST 撤单须绑定原号且只有干净的明确查无回执可供满成复查', async () => {
+  const plain = { label: 'TRADE_ORDER_NOT_FOUND_ERROR', message: creds.secret };
+  for (const [status, data, expected] of [
+    [400, plain, true], [404, plain, true], [422, plain, true],
+    [404, { ...plain, order_id: ack.order_id }, false], [404, { ...plain, user_id: '21' }, false],
+    [404, { ...plain, detail: { executed_qty: '1' } }, false], [404, { ...plain, label: 'ORDER_NOT_FOUND' }, false],
+    [403, plain, false], [429, plain, false], [500, plain, false],
+  ] as const) {
+    const { watch } = tracker(ack.order_id);
+    watch.intent = ordinary;
+    const { client } = fixture({ [byId]: Response.json(data, { status }) }, () => {}, '19');
+    await assert.rejects(client.cancel!(ordinary, ack.order_id, watch), (err: Error) => {
+      assert.equal(err instanceof CancelReplyError && err.reason === 'not-found', expected);
+      assert.ok(!err.message.includes(creds.secret));
+      return true;
+    });
+  }
+  const { client } = fixture({ [byId]: Response.json(plain, { status: 404 }) }, () => {}, '19');
+  await assert.rejects(client.cancel!(ordinary, ack.order_id), err => err instanceof OrderEvidence && !(err instanceof CancelReplyError));
 });
 
 test('CrossEx binds partial maker and IOC terminal reports to the original UID, text, ID, tif and limit', async () => {
@@ -1871,12 +1892,28 @@ test('WS command 将空字符串 payload 视为无载荷并维持错误载荷/�
     }
   }
 
-  // 1) 正向：cancel_order 返回 100001 + payload: '' 仅抛 OrderEvidence，不记录 conflict/identityConflict
-  {
-    const { caught, records } = await runWsCommand('cancel', { result: { code: '100001', label: 'TRADE_ORDER_NOT_FOUND_ERROR' }, payload: '' });
+  const missing = { code: '100001', label: 'TRADE_ORDER_NOT_FOUND_ERROR', message: creds.secret };
+  for (const reply of [{ result: missing, payload: '' }, { result: { ...missing, code: '100005' } }]) {
+    const { caught, records } = await runWsCommand('cancel', reply);
     assert.ok(caught instanceof OrderEvidence);
+    assert.ok(caught instanceof CancelReplyError && caught.reason === 'not-found');
+    assert.ok(!caught.message.includes(creds.secret));
     assert.deepEqual(records, []);
   }
+  for (const reply of [
+    ...['100002', '100004', '100006', '100007', '777777', 100001].map(code => ({ result: { ...missing, code } })),
+    { result: { ...missing, label: 'TRADE_ORDER_NOT_FOUND_ERROR: extra' } },
+    { result: { ...missing, user_id: '73' } }, { result: missing, user_id: '73' },
+    { result: missing, payload: { order_id: '2245' } }, { result: missing, payload: '2245' },
+    { result: missing, payload: { executed_qty: '1' } }, { result: { ...missing, detail: {} } },
+  ]) {
+    const { caught } = await runWsCommand('cancel', reply);
+    assert.ok(caught instanceof OrderEvidence);
+    assert.ok(!(caught instanceof CancelReplyError) || caught.reason !== 'not-found');
+    assert.ok(!caught.message.includes(creds.secret));
+  }
+  const place = await runWsCommand('place', { result: missing, payload: '' });
+  assert.ok(place.caught instanceof OrderEvidence && !(place.caught instanceof CancelReplyError));
   // 2) 正向：cancel_order 返回 100000 + payload: '' 正常完成不记冲突
   {
     const { caught, records } = await runWsCommand('cancel', { result: { code: '100000' }, payload: '' });
@@ -1894,6 +1931,7 @@ test('WS command 将空字符串 payload 视为无载荷并维持错误载荷/�
   for (const badPayload of ['999999', ' ', 123, [], { order_id: '999999', text: makerIntent.text }, { user_id: '73', order_id: '2245', text: makerIntent.text }]) {
     const { caught, records } = await runWsCommand('cancel', { result: { code: '100001', label: 'TRADE_ORDER_NOT_FOUND_ERROR' }, payload: badPayload });
     assert.ok(caught instanceof OrderEvidence);
+    assert.ok(!(caught instanceof CancelReplyError));
     assert.ok(records.some(r => r.conflict && r.identityConflict), `expected identityConflict for ${JSON.stringify(badPayload)}`);
   }
   // 5) 失败路径：place_order 携带任意非空字符串必记 identityConflict；100004/100007 即使 payload: '' 仍抛 OrderEvidence；重号仍记 identityConflict

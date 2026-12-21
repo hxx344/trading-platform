@@ -1,6 +1,6 @@
 import { randomBytes, randomUUID } from 'node:crypto';
 import { ContractError } from '../contracts.ts';
-import { OrderEvidence, OrderRejected, POST_ONLY_REJECTION, ReadFailure, TerminalOpenOrdersError } from './client.ts';
+import { CancelReplyError, OrderEvidence, OrderRejected, POST_ONLY_REJECTION, ReadFailure, TerminalOpenOrdersError } from './client.ts';
 import { capturePush, FULL_FILL_TIME_SKEW_MS, rememberEvidence, validateReport, watchEvidence } from './evidence.ts';
 import type { Runtime } from './execution.ts';
 import { D, matched, requireCurrent, requireOwned, requirePlan } from './guards.ts';
@@ -52,6 +52,14 @@ export const makerGap = (s: Ledger) => {
   return new D(s.owned.GATE).plus(s.owned[plan.short]).times(plan.action === 'open' ? 1 : -1);
 };
 const gap = makerGap;
+
+const cancelFailureReasons = {
+  'not-found': '撤单时交易所未找到原单',
+  timeout: '撤单回执异常（交易所超时）',
+  network: '撤单回执异常（交易所网络错误）',
+  auth: '撤单回执异常（鉴权失败）',
+  rejected: '撤单回执异常（交易所未确认撤单）',
+} as const;
 
 function clearIntent(s: Ledger, slot: Slot) {
   s.job![slot] = null;
@@ -637,6 +645,8 @@ export async function executeMaker(rt: Runtime, initialPrice: Pricing, initialGu
   let disconnected = false, closed = false, stopBatch = false;
   let reconnected = false, refreshAfterReconnect = false;
   let recoveryVeto = '';
+  // This candidate ends the batch. It never clears a veto or authorizes a repost.
+  let missingCancelId: string | undefined;
   const readFailure = (stage: 'Gate 挂单跟踪' | 'Gate 撤单复查' | 'Gate 撤单期间补查' | '对冲单核对') => {
     recoveryVeto ||= stage + '时原单查询或回报核验异常';
   };
@@ -914,8 +924,12 @@ export async function executeMaker(rt: Runtime, initialPrice: Pricing, initialGu
       if (sendingCancel || cancelInFlight) return;
       sendingCancel = true;
       try {
-        cancellation = cancelInFlight = rt.cancelMaker(maker, id).catch(() => {
-          recoveryVeto ||= '撤单回执异常';
+        cancellation = cancelInFlight = rt.cancelMaker(maker, id).catch(error => {
+          if (openRecovery && error instanceof CancelReplyError && error.reason === 'not-found') {
+            missingCancelId = id;
+          } else {
+            recoveryVeto ||= error instanceof CancelReplyError ? cancelFailureReasons[error.reason] : '撤单回执异常';
+          }
         }).finally(() => {
           cancelSettled++;
           cancelInFlight = undefined;
@@ -1476,6 +1490,16 @@ export async function executeMaker(rt: Runtime, initialPrice: Pricing, initialGu
         throw conflict('存在未对冲零头或残腿，请使用一键平衡、继续等价差补对冲或到 CrossEx 处理后核对');
       }
       fast?.guard();
+      if (missingCancelId) {
+        // finishOrder retains the intent until a lookup begun after the last
+        // cancel reply settles. Neither a push nor a missing order is enough.
+        if (!draining || cancelInFlight || !cancelSettled || !sameMaker(maker, final, missingCancelId) ||
+            !final.terminal || final.status !== 'FILLED' || !new D(final.filled).eq(maker.qty)) {
+          recoveryVeto ||= cancelFailureReasons['not-found'] + '，原单未全部成交';
+        } else if (fast?.contradictsTerminal(final)) {
+          recoveryVeto ||= '撤单复查与原单终态推送不符';
+        }
+      }
       // Only the original-ID result, committed after the cancellation and
       // concurrent reads, can resolve the earlier open-orders contradiction.
       if (listedCancel) {
@@ -1550,7 +1574,7 @@ export async function executeMaker(rt: Runtime, initialPrice: Pricing, initialGu
       fast.guard();
       return;
     }
-    await confirmedAccount(
+    const account = await confirmedAccount(
       rt,
       null,
       lastPrevious,
@@ -1561,17 +1585,30 @@ export async function executeMaker(rt: Runtime, initialPrice: Pricing, initialGu
       () => fast?.debitCount,
     );
     fast?.guard();
+    return account;
   }
 
-  const interrupted = () => disconnected || rt.stopping() || (link && !fast?.streamHealthy) || (openRecovery && !!recoveryVeto);
+  const interrupted = () => disconnected || rt.stopping() || (link && !fast?.streamHealthy) ||
+    (openRecovery && (!!recoveryVeto || !!missingCancelId));
   async function handleInterruption(): Promise<MakerOutcome | undefined> {
-    await settleAccountBeforeExit(false);
+    const account = await settleAccountBeforeExit(false);
     const pause = (why: string) => ({ pause: true, message: why + '，余单已核实，计划暂停' });
     if (rt.stopping()) return pause('服务正在停止');
     if (stopBatch || startFence !== rt.killFence?.() || book.state.job?.status !== 'running') return pause('任务已被暂停或停止');
     if (link?.ws.failure && !canReconnect(link.ws)) return pause(privateFailureMessage(link.ws));
     if (recoveryVeto) return pause(recoveryVeto);
     if (fast?.invalidStream) return pause('私有推送数据校验失败');
+    if (missingCancelId) {
+      const current = book.state.job!, group = link?.lastGroup;
+      if (!account || disconnected || !fast?.streamHealthy || current.pending || current.ioc || current.pendingHedge ||
+          group?.[0]?.id !== missingCancelId || group.length < 2 || group.some(o => !o.terminal || o.status !== 'FILLED') ||
+          !new D(current.done).minus(batchStartDone).eq(batchTarget)) {
+        return pause(cancelFailureReasons['not-found'] + '，本批不再自动继续');
+      }
+      const risk = fast.restrict(account).openBlocked;
+      if (risk) return pause(risk);
+      return { pause: false, message: '撤单时原单已全部成交，对冲和双腿持仓已核实，按间隔进入下一批' };
+    }
     const cause = privateFailureMessage(link?.ws);
     if (!openRecovery || !link || !fast || !canReconnect(link.ws) || !rt.prepareMaker || cooldownOrder ||
         !link.lastGroup.length || link.lastGroup.some(o => o.status !== 'FILLED' && o.status !== 'CANCELLED') ||

@@ -64,6 +64,7 @@ async function exchange(t: TestContext, commits?: number[], extraOptions?: Parti
     beforeAccount: async () => {}, afterAccount: () => {}, beforeDepth: async () => {}, omitId: false,
     onCancelSend: (_at: number) => {}, onPlaceSend: (_payload: Row, _at: number) => {},
     cancelReply: undefined as undefined | ((o: Row) => Record<string, unknown> | undefined),
+    restCancelReply: undefined as Response | undefined,
     openOrders: (active: Row[]) => active,
   };
   const position = (v: LegacyVenue) => ({
@@ -280,7 +281,7 @@ async function exchange(t: TestContext, commits?: number[], extraOptions?: Parti
       const o = byId(path.slice(7));
       if (firstFill && flags.slow) await delay(60);
       if (!o || o.time_in_force === flags.missing) return json({ label: 'TRADE_ORDER_NOT_FOUND_ERROR' }, { status: 404 });
-      if (method === 'DELETE') { flags.onCancel(o); return json(o); }
+      if (method === 'DELETE') { flags.onCancel(o); return hooks.restCancelReply ?? json(o); }
       hooks.onLookup(o);
       return json(hooks.lookupReply(o));
     }
@@ -4425,6 +4426,145 @@ test('已结清延迟推送（usertrades 偏移/重复终态/同毫秒旧推/cli
     assert.deepEqual(s.owned, { GATE: '10', BINANCE: '-10', OKX: '0' });
   }
 });
+
+test('KORU 分批撤单查无与第九批满成并发，原号核实后按间隔继续', { timeout: 8000 }, async t => {
+  t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
+  const f = await exchange(t);
+  await f.start({ qty: '1000', slice: '1000' });
+  assert.equal((await f.tick()).job?.status, 'completed');
+  await f.start({ qty: '9000', slice: '200', slippageBps: '10' });
+  for (let i = 0; i < 8; i++) {
+    await f.service.tick();
+    t.mock.timers.tick(1000);
+    f.publish('GATE'); f.publish('BINANCE');
+  }
+  assert.equal(f.ledger().job?.done, '1600');
+  const offset = f.orders.length, events: string[] = [];
+  f.flags.onMaker = o => {
+    f.push('order', o);
+    setImmediate(() => f.tickers.at(-1)!.push(bookTicker(o.price, '10.02')));
+  };
+  f.flags.onCancel = o => f.fill(o, o.qty);
+  f.hooks.cancelReply = () => {
+    events.push('reply');
+    return { result: { code: '100001', label: 'TRADE_ORDER_NOT_FOUND_ERROR' }, payload: '' };
+  };
+  f.hooks.onLookup = o => { if (o === f.orders[offset]) events.push('detail'); };
+  f.hooks.openOrders = active => { if (events.length) events.push('orders'); return active; };
+  f.hooks.beforePositions = async () => { if (events.length) events.push('positions'); };
+  await f.service.tick();
+  const s = f.ledger();
+  assert.equal(s.job?.done, '1800');
+  assert.equal(s.job.startOwned, '1000');
+  assert.deepEqual(s.owned, { GATE: '2800', BINANCE: '-2800', OKX: '0' });
+  assert.deepEqual(s.owned, f.qty);
+  assert.equal(s.job.pending, null);
+  assert.equal(s.job.ioc, null);
+  assert.equal(f.flags.cancels, 1);
+  assert.deepEqual(events.slice(0, 2), ['reply', 'detail']);
+  assert.ok(events.includes('orders') && events.includes('positions'));
+  assert.equal(s.job.status, 'running', s.job.message);
+  assert.match(s.job.message, /撤单.*全部成交/);
+  f.flags.onMaker = o => f.fill(o, o.qty);
+  t.mock.timers.tick(999);
+  await f.service.tick();
+  assert.deepEqual(f.orders.slice(offset).map(o => [o.type, o.qty]), [['LIMIT', '200'], ['MARKET', '200']]);
+  t.mock.timers.tick(1);
+  f.publish('GATE'); f.publish('BINANCE');
+  await f.service.tick();
+  assert.equal(f.ledger().job?.done, '2000');
+  assert.deepEqual(f.orders.slice(offset + 2).map(o => [o.type, o.qty]), [['LIMIT', '200'], ['MARKET', '200']]);
+});
+
+for (const kind of [
+  'rest', 'split', 'zero', 'partial', 'contrary', 'timeout', 'network', 'auth', 'unknown', 'missing', 'lookup-error',
+  'wrong-id', 'position', 'open-order', 'disconnect', 'pause', 'kill', 'short-fill', 'risk', 'hedge-cancel',
+] as const) {
+  test('KORU 分批撤单查无的续批边界 ' + kind, { timeout: 8000 }, async t => {
+    const f = await exchange(t, undefined, { pause: async () => { await new Promise<void>(r => setImmediate(r)); } });
+    const jobId = await f.start({ qty: '20', slice: '10' });
+    let pause: Promise<unknown> | undefined;
+    const label = 'TRADE_ORDER_NOT_FOUND_ERROR', message = 'private-test-data';
+    const code = kind === 'timeout' ? '100004' : kind === 'network' ? '100007' : kind === 'auth' ? '100002'
+      : kind === 'unknown' ? '999999' : '100005';
+    f.hooks.cancelReply = () => ({ result: { code, label, message }, payload: '' });
+    f.flags.onMaker = o => {
+      if (f.orders.length > 1) { f.fill(o, o.qty); return; }
+      f.push('order', o);
+      if (kind === 'split') f.fill(o, '4');
+      setImmediate(() => {
+        if (kind === 'rest') {
+          f.ws.bufferedAmount = 1;
+          f.hooks.restCancelReply = Response.json({ label, message }, { status: 404 });
+        }
+        f.tickers.at(-1)!.push(bookTicker(o.price, '10.02'));
+      });
+    };
+    f.flags.onCancel = row => {
+      f.ws.bufferedAmount = 0;
+      if (kind === 'zero') { f.cancel(row); return; }
+      if (kind === 'partial') { f.fill(row, '4'); f.cancel(row); return; }
+      if (kind === 'contrary') { f.cancel(row); f.flags.skipPush = 'POC'; }
+      if (kind === 'short-fill') f.flags.onIoc = o => { f.fill(o, '4'); f.cancel(o); };
+      if (kind === 'hedge-cancel') f.flags.onIoc = o => {
+        f.flags.skipPush = 'IOC';
+        f.fill(o, o.qty);
+        f.cancel(o);
+      };
+      if (kind === 'risk') f.flags.onIoc = o => { f.fill(o, o.qty); f.flags.trackRisk = 'blocked'; };
+      f.fill(row, row.qty);
+      if (kind === 'missing') f.flags.missing = 'POC';
+      if (kind === 'open-order') f.hooks.openOrders = () => [{ ...row, order_id: '8888', text: 'foreign', state: 'OPEN', executed_qty: '0', executed_avg_price: '0' }];
+      let first = true;
+      f.hooks.onLookup = o => {
+        if (o !== row || !first) return;
+        first = false;
+        if (kind === 'lookup-error') throw new Error(message);
+        if (kind === 'position') f.qty.GATE = '11';
+        if (kind === 'pause') pause = f.pause(jobId);
+        if (kind === 'kill') f.service.preemptInFlight();
+        if (kind === 'disconnect') f.ws.close(1006);
+      };
+      if (kind === 'wrong-id') f.hooks.lookupReply = o => ({ ...o, order_id: '9999' });
+    };
+    await f.service.tick();
+    await pause;
+    const s = f.ledger(), job = s.job!;
+    assert.doesNotMatch(job.message, /private-test-data/);
+    assert.equal(f.orders.filter(o => o.type === 'LIMIT').length, 1);
+    assert.equal(f.flags.login, 1);
+    assert.equal(f.flags.cancels, kind === 'rest' ? 0 : 1);
+    assert.equal(f.rest.filter(p => p.startsWith('DELETE ')).length, kind === 'rest' ? 1 : 0);
+    const hedges = f.orders.filter(o => o.type === 'MARKET');
+    if (kind === 'rest' || kind === 'split') {
+      assert.equal(job.status, 'running', job.message);
+      assert.equal(job.done, '10');
+      assert.deepEqual(hedges.map(o => o.qty), kind === 'rest' ? ['10'] : ['4', '6']);
+      assert.deepEqual(s.owned, f.qty);
+      return;
+    }
+    assert.ok(hedges.length <= 1);
+    if (['missing', 'wrong-id', 'position', 'open-order', 'short-fill'].includes(kind)) {
+      assert.equal(job.status, 'review', job.message);
+      if (kind === 'missing' || kind === 'wrong-id') assert.equal(job.pending?.text, f.orders[0].text);
+      if (kind === 'short-fill') assert.equal(job.done, '4');
+      return;
+    }
+    assert.equal(job.status, 'paused', job.message);
+    if (kind === 'partial' || kind === 'zero') {
+      assert.match(job.message, /未找到原单/);
+      assert.deepEqual(hedges.map(o => o.qty), kind === 'zero' ? [] : ['4']);
+    }
+    if (kind === 'contrary') assert.match(job.message, /终态推送不符/);
+    if (kind === 'lookup-error') assert.match(job.message, /撤单复查/);
+    if (kind === 'timeout') assert.match(job.message, /交易所超时/);
+    if (kind === 'network') assert.match(job.message, /网络错误/);
+    if (kind === 'auth') assert.match(job.message, /鉴权失败/);
+    if (kind === 'unknown') assert.match(job.message, /未确认撤单/);
+    if (kind === 'risk') assert.match(job.message, /保证金|风险/);
+    if (kind === 'hedge-cancel') assert.match(job.message, /本批不再自动继续/);
+  });
+}
 
 test('WS cancel_order 空字符串载荷竞态满成与活单满成跨通道偏移/重复推均正常结清', async t => {
   // 1) 撤单与满成竞态：cancel_order 返回 code=100001 + payload:''，不记身份冲突，REST 复核全成后正常对冲完成

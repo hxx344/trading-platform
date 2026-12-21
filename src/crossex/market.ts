@@ -145,6 +145,7 @@ function okxRow(raw: unknown, book: boolean, instId: string): Row {
   return depth;
 }
 const unavailable: Result = { data: undefined, at: 0 };
+export class InvalidOpenCapacity extends Error {}
 async function get(fetchImpl: typeof fetch, url: string, body?: unknown, classify = false): Promise<Result | null> {
   const start = Date.now();
   const signal = AbortSignal.timeout(4000);
@@ -637,18 +638,26 @@ export function createMarket(fetchImpl: typeof fetch = fetch): MarketFeed {
     const [catalog, tiers, cap, a, b] = await Promise.all([
       contracts,
       get(fetchImpl, `${GATE}/crossex/rule/risk_limits?symbols=${syms}`),
-      opening ? get(fetchImpl, `${GATE}/crossex/rule/open_capacity`) : null,
+      opening ? depthOrCapacity(`${GATE}/crossex/rule/open_capacity`, 0) : null,
       observeSpec(pair.legA.symbol, instrument(pair.legA), contracts),
       observeSpec(pair.legB.symbol, instrument(pair.legB), contracts),
     ]);
     function base(leg: PairConfig['legA'], bookSpec?: BookSpec): Quote {
+      let capacity: string | null = null;
+      if (opening) {
+        try { capacity = capacityOfSymbol(leg.symbol, leg.side, cap?.data); }
+        catch (error) {
+          if (cap === unavailable) throw error;
+          throw new InvalidOpenCapacity('开仓容量响应无效，请核对');
+        }
+      }
       const rule = parseRule(leg.symbol, catalog, tiers);
       requireData(rule.rule);
       if (bookSpec) rule.ruleAt = Math.min(rule.ruleAt, bookSpec.at);
       return {
         ...rule, bookSpec, venue: leg.venue, symbol: leg.symbol, quoteCoin: parseSymbolInfo(leg.symbol)!.quote,
         at: 0, bids: [], asks: [], bid: null, ask: null, mark: null, markAt: 0, funding: null, nextFunding: null,
-        capacity: opening ? capacityOfSymbol(leg.symbol, leg.side, cap?.data) : null,
+        capacity,
         capacityAt: cap?.at ?? 0, capacityError: null, error: needsBookSpec(leg.venue) && !bookSpec ? '盘口或合约乘数不可用' : null,
       };
     }

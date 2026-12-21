@@ -4,7 +4,7 @@ import { randomBytes, randomUUID } from 'node:crypto';
 import { ContractError } from '../contracts.ts';
 import type Decimal from '../vendor/decimal.mjs';
 import { isFatalOrderRejection, OrderEvidence, OrderRejected, POST_ONLY_REJECTION, ReadFailure } from './client.ts';
-import { openReadCheck, readBatchInputs, splitKoruOpen, waitForOpen } from './open-retry.ts';
+import { openReadCheck, readBatchInputs, waitForOpen } from './open-retry.ts';
 import { koruWaitRisk, onlyMarketIssues } from './pricing.ts';
 import { currentMarks, driftLimitPct } from './korea.ts';
 import { capturePush, rememberEvidence, validateReport, watchEvidence } from './evidence.ts';
@@ -22,6 +22,7 @@ import {
   intentSymbol,
   koreaPair,
   isLegacyKoruPair,
+  splitKoruOpen,
   openOrderSide,
   ownedQtyFor,
   ownedSymbolMap,
@@ -427,7 +428,7 @@ export async function executePairBatch(runtime: Runtime): Promise<{ retryAfterMs
         initialVersion = initialLink?.version;
       }
       api = client();
-      [freshMarket, account] = await readBatchInputs(job.plan, readPairMarket(), api.account(undefined, openReadCheck(runtime)));
+      [freshMarket, account] = await readBatchInputs(job, readPairMarket(), api.account(undefined, openReadCheck(runtime)));
     } catch (error) {
       if (error instanceof ReadFailure && error.transient && waitForMarket('账户或行情读取暂时失败')) return {};
       if (book.state.job?.id === jobId) {

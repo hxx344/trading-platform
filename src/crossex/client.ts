@@ -61,6 +61,10 @@ export class ReadFailure extends Error {
     this.transient = transient && !auth;
   }
 }
+// Never expose a partial read as an Account. These observations can only veto a retry.
+type ReadVeto = { available?: string; risks: Account['risks'] };
+const readVetoes = new WeakMap<ReadFailure, ReadVeto>();
+export const readVeto = (error: ReadFailure) => readVetoes.get(error);
 /** Even an inconsistent order response bars an operator from later declaring it absent. */
 export class OrderEvidence extends Error {
   readonly unrelated: boolean;
@@ -553,6 +557,15 @@ function parseAccount(at: number, uid: string | undefined, account: unknown, pos
       terminal.side !== 'BUY' || terminal.reduceOnly || terminal.status !== 'CANCELLED' || terminal.filled !== '0')) {
     throw new TerminalOpenOrdersError(user, result.openOrders);
   }
+  const { identities, positionUpdates, identitiesBySymbol } =
+    parsePositions(result, positions, user, effectiveAllowed, leverageBySymbol);
+  return completeAccount(result, account, user, initial, maintenance, terminal, identities, positionUpdates, identitiesBySymbol);
+}
+
+type PositionFields = Pick<Account, 'positions' | 'positionsBySymbol' | 'leverage' | 'risks' | 'risksBySymbol' |
+  'positionMaxLeverage' | 'positionMaxLeverageBySymbol' | 'positionDetails' | 'positionDetailsBySymbol'>;
+function parsePositions(result: PositionFields, positions: unknown, user: string, effectiveAllowed: ReadonlySet<string>,
+  leverageBySymbol: Record<string, string>) {
   const seenSyms = new Set<string>();
   const identities: Partial<Record<LegacyVenue, [string, string]>> = {};
   const positionUpdates: Partial<Record<LegacyVenue, number>> = {};
@@ -654,6 +667,12 @@ function parseAccount(at: number, uid: string | undefined, account: unknown, pos
       }
     }
   }
+  return { identities, positionUpdates, identitiesBySymbol };
+}
+
+function completeAccount(result: Account, account: Row, user: string, initial: string, maintenance: string, terminal: Order | undefined,
+  identities: Partial<Record<LegacyVenue, [string, string]>>, positionUpdates: Partial<Record<LegacyVenue, number>>,
+  identitiesBySymbol: Record<string, [string, string]>) {
   // Stable across row reordering, price updates and partial closes. Do not expose exchange position IDs.
   if (Object.keys(identitiesBySymbol).length) {
     const keys = Object.keys(identitiesBySymbol).sort();
@@ -1249,6 +1268,7 @@ export function createClient(credentials: Credentials, fetchImpl: typeof fetch =
         // The full parser cannot run on a partial read. Preserve independent vetoes from
         // successful siblings, even when the failed GET finishes first.
         const [open, balance, positions, limits] = await Promise.allSettled([orders!, funds!, holdings, levels]);
+        const veto: ReadVeto = { risks: {} };
         if (open.status === 'fulfilled') check(Array.isArray(open.value) && !open.value.length, 'CrossEx 仍有挂单，请先核对');
         if (balance.status === 'fulfilled') {
           const b = balance.value;
@@ -1260,29 +1280,32 @@ export function createClient(credentials: Credentials, fetchImpl: typeof fetch =
             (amount(b.maintenance_margin, 'nonnegative') === '0' || cmp(amount(b.maintenance_margin_rate), '1') > 0) &&
             (amount(b.initial_margin, 'nonnegative') === '0' || cmp(amount(b.initial_margin_rate), '1') >= 0),
           '账户或计划状态已变化，已暂停');
+          veto.available = amount(b.available_margin);
         }
-        if (positions.status === 'fulfilled') {
-          const seen = new Set<LegacyVenue>();
-          for (const row of rows(positions.value, 9999)) {
-            const info = contractInfo(row, uid, trackedSet);
-            if (!expected || !info) continue;
-            check(isLegacySym(info.symbol) && isLegacyVenue(info.venue) && !seen.has(info.venue));
-            seen.add(info.venue);
-            const qty = amount(row.position_qty);
-            const signed = row.position_side === 'SHORT' && cmp(qty, '0') > 0 ? '-' + qty : qty;
-            check(cmp(signed, expected.owned[info.venue]) === 0, '实际持仓与本模块成交不符，禁止操作外部仓位');
-            const lev = info.venue === 'GATE' ? expected.plan.gateLeverage : expected.plan.shortLeverage;
-            if (qty !== '0') check((absent(row.leverage) || cmp(amount(row.leverage), lev) === 0) &&
-              (absent(row.max_leverage) || cmp(amount(row.max_leverage), lev) >= 0) &&
-              (absent(row.margin_mode) || row.margin_mode === 'CROSS'));
+        if (positions.status === 'fulfilled' && expected) {
+          const p = expected.plan;
+          const leverage = { GATE: p.gateLeverage, BINANCE: p.shortLeverage, OKX: p.shortLeverage };
+          const observed: PositionFields = {
+            positions: { GATE: '0', BINANCE: '0', OKX: '0' }, positionsBySymbol: {}, leverage,
+            risks: veto.risks, risksBySymbol: {},
+          };
+          parsePositions(observed, positions.value, id(uid), trackedSet,
+            { [symbol('GATE')]: p.gateLeverage, [symbol(p.short)]: p.shortLeverage });
+          for (const v of LEGACY_VENUES) {
+            check(cmp(observed.positions[v], expected.owned[v]) === 0, '实际持仓与本模块成交不符，禁止操作外部仓位');
+            const max = observed.positionMaxLeverage?.[v];
+            check(max === undefined || (max !== null && cmp(max, leverage[v]) >= 0));
+            const tiers = observed.risks[v];
+            check(!tiers || tiers.some(tier => cmp(tier.leverage, leverage[v]) >= 0));
           }
-          if (expected) check(LEGACY_VENUES.every(v => seen.has(v) || cmp(expected.owned[v], '0') === 0));
+          check(Object.entries(observed.positionsBySymbol!).every(([sym, qty]) => isLegacySym(sym) || qty === '0'));
         }
         if (expected && limits.status === 'fulfilled') {
           const p = expected.plan;
           check(cmp(amount(limits.value[symbol('GATE')]), p.gateLeverage) === 0 &&
             cmp(amount(limits.value[symbol(p.short)]), p.shortLeverage) === 0, '实际杠杆已变化，请重新预览');
         }
+        readVetoes.set(error, veto);
         throw error;
       });
       const [open, balance] = pair as unknown[];
@@ -1360,7 +1383,7 @@ export function createClient(credentials: Credentials, fetchImpl: typeof fetch =
       const sent = isIncrementalOrder(intent) ? command(ws, 'place_order', payload, watch) : undefined;
       const result = await (sent ?? post('orders', { ...payload, reduce_only: String(reduceOnly) }, watch));
       try {
-        check(isRecord(result) && result.text === text);
+        check(isRecord(result) && result.text === text && absent(result.label) && absent(result.error));
         return id(result.order_id);
       } catch { throw new OrderEvidence(); }
     },
@@ -1383,7 +1406,7 @@ export function createClient(credentials: Credentials, fetchImpl: typeof fetch =
       }
       if (status === 401 || status === 403) throw new CancelReplyError('auth');
       if (status !== 200) throw new OrderEvidence();
-      if (!isRecord(data) || data.order_id !== orderId || data.text !== intent.text
+      if (!isRecord(data) || data.order_id !== orderId || data.text !== intent.text || !absent(data.label) || !absent(data.error)
         || (data.user_id != null && data.user_id !== uid) || paramConflict(data, intent, false)) {
         watch?.record([{ conflict: true, identityConflict: true }]);
         throw new OrderEvidence();

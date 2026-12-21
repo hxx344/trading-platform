@@ -130,6 +130,11 @@ export function legacyKoruPair(short: ShortVenue): PairConfig {
 
 export const defaultPair = (): PairConfig => PAIR_PRESETS[0];
 
+export function splitKoruOpen(plan: Plan) {
+  return plan.action === 'open' && !plan.dividendMandate && !plan.korea &&
+    isLegacyKoruPair(resolvePair(plan)) && new D(plan.qty).gt(plan.slice);
+}
+
 export function isLegacyKoruPair(pair: PairConfig): boolean {
   try {
     return pair.legA.venue === 'GATE'

@@ -388,6 +388,53 @@ test('KORU 分批开仓在深度不足、断盘、账户超时或临发换盘后
   }
 });
 
+test('KORU 分批开仓账户超时不掩盖已读到的持仓专属档位、方向或全仓矛盾', async t => {
+  t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
+  for (const cause of ['tier', 'isolated', 'side']) {
+    const f = await exchange(t);
+    await f.start({ qty: '20' });
+    await f.service.tick();
+    assert.equal(f.ledger().job!.done, '10');
+    t.mock.timers.tick(1100);
+    f.publish('GATE'); f.publish('BINANCE');
+    f.hooks.beforeAccount = async () => { throw new Error('offline'); };
+    if (cause === 'tier') f.flags.trackRisk = 'tier';
+    else f.hooks.restPosition = row => cause === 'isolated' ? { ...row, isolated_margin: '1' } : { ...row, position_side: 'INVALID' };
+    await f.service.tick();
+    assert.equal(f.ledger().job!.status, 'paused', cause + f.ledger().job!.message);
+    f.flags.trackRisk = '';
+    f.hooks.beforeAccount = async () => {};
+    f.hooks.restPosition = row => row;
+    t.mock.timers.tick(2000);
+    await f.service.tick();
+    assert.equal(f.orders.length, 2);
+  }
+});
+
+test('KORU 分批开仓部分成交后保护刷新收到无效容量不复用旧快照', async t => {
+  for (const status of [200, 403]) {
+    const f = await exchange(t);
+    f.flags.gateAsk = '10.10';
+    f.flags.shortBid = '10.05';
+    f.flags.onMaker = o => {
+      if (f.orders.length > 1) return f.fill(o, o.qty);
+      f.fill(o, '4');
+      setTimeout(() => {
+        f.hooks.capacityFailure = new Response('invalid', { status });
+        f.flags.shortBid = '10.01';
+        f.publish('BINANCE');
+      }, 40);
+    };
+    await f.start({ qty: '20' });
+    await f.service.tick();
+    const s = f.ledger();
+    assert.equal(s.job!.status, 'paused', s.job!.message);
+    assert.match(s.job!.message, /容量/);
+    assert.equal(s.job!.done, '4');
+    assert.equal(f.orders.length, 2);
+  }
+});
+
 test('KORU 分批开仓复查遇专户新推送、容量不足或急停不能重挂', async t => {
   t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
   for (const cause of ['push', 'capacity', 'preempt']) {
@@ -410,14 +457,20 @@ test('KORU 分批开仓复查遇专户新推送、容量不足或急停不能重
 
 test('KORU 分批开仓深度与风险混合失败、行情 403、容量格式错误等不因行情随后恢复而发单', async t => {
   t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
-  for (const cause of ['margin', 'offline', 'denied', 'bad-json', 'rule', 'position', 'leverage']) {
+  for (const cause of ['margin', 'offline', 'denied', 'bad-json', 'rule', 'position', 'leverage', 'capacity', 'tier', 'partialFunds']) {
     const f = await exchange(t);
     await f.start({ qty: '20', mode: 'fok' });
     if (cause === 'margin') { f.flags.depth = '1'; f.flags.margin = '0.01'; }
     if (cause === 'offline') { f.flags.depthOffline = true; f.flags.capacity = '1'; }
     if (cause === 'denied') f.hooks.depthFailure = new Response('denied', { status: 403 });
     if (cause === 'bad-json') f.hooks.capacityFailure = new Response('broken');
-    if (['rule', 'position', 'leverage'].includes(cause)) {
+    if (cause === 'partialFunds') {
+      f.flags.margin = '0.01';
+      f.hooks.beforePositions = async () => { throw new Error('offline'); };
+    }
+    if (['rule', 'position', 'leverage', 'capacity', 'tier'].includes(cause)) {
+      if (cause === 'capacity') f.flags.capacity = '1';
+      if (cause === 'tier') f.flags.gateTier = true;
       if (cause === 'rule') f.flags.maxMarket = 'invalid';
       if (cause === 'position') f.qty.GATE = '5';
       if (cause === 'leverage') f.flags.trackRisk = 'leverage';
@@ -429,6 +482,8 @@ test('KORU 分批开仓深度与风险混合失败、行情 403、容量格式�
     f.flags.maxMarket = '1000';
     f.qty.GATE = '0';
     f.flags.trackRisk = '';
+    f.flags.gateTier = false;
+    f.hooks.beforePositions = async () => {};
     f.flags.depthOffline = false;
     f.flags.capacity = '';
     f.hooks.beforeAccount = async () => {};

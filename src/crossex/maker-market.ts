@@ -2,8 +2,8 @@
 // 页面盘口和增量帧不进入此路径。
 import { isRecord } from '../live/http.ts';
 import { needsBookSpec } from './book-spec.ts';
-import { bookDepth, type Book, type Market, type MarketFeed, type Quote } from './market.ts';
-import { isLegacyKoruPair, legacyKoruSymbol, parseSymbolInfo, resolvePair } from './pair.ts';
+import { bookDepth, InvalidOpenCapacity, type Book, type Market, type MarketFeed, type Quote } from './market.ts';
+import { isLegacyKoruPair, legacyKoruSymbol, parseSymbolInfo, resolvePair, splitKoruOpen } from './pair.ts';
 import { freshHedgeQuote } from './pricing.ts';
 import { koruTicker } from './koru-ticker.ts';
 import { isTradingVenue, usesQueuePricing, type LegacyVenue, type Plan, type Venue } from './types.ts';
@@ -210,7 +210,10 @@ export function executionPrices(
       if (protectFn && !coldBatch) {
         if (forceProtection || !protection || keyOf(protection.gate) !== pair.legA.symbol || keyOf(protection.short) !== pair.legB.symbol || [protection.gate, protection.short].some(q =>
           Date.now() - q.ruleAt >= 15_000 || (opening && Date.now() - q.capacityAt >= 2500))) {
-          const next = await protectFn().catch(() => undefined);
+          const next = await protectFn().catch(error => {
+            if (error instanceof InvalidOpenCapacity && splitKoruOpen(plan)) throw error;
+            return undefined;
+          });
           if (next && ticket === generation) protection = next;
         }
         const gate = quote(protection?.gate, opening), short = quote(protection?.short, opening);

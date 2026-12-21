@@ -34,7 +34,7 @@ async function fixture(t: TestContext) {
     page: null as { orders: Order[]; trades: Trade[] } | null,
     report: (o: Order) => o,
     lockHeld: false, beforeLookup: async () => {}, misses: 0, supportRpi: true,
-    beforeMaker: () => {},
+    beforeMaker: () => {}, shortCapacity: null as string | null,
     onRead: async () => {}, onHistory: async () => {}, onShort: async (q: Quote) => q,
     onOpenOrders: null as ((active: Order[]) => Order[]) | null,
     onPause: null as ((ms: number) => void | Promise<void>) | null,
@@ -43,7 +43,7 @@ async function fixture(t: TestContext) {
     const bid = venue === 'GATE' ? flags.gateBid : flags.bid, ask = venue === 'GATE' ? '10' : '10.02';
     return {
       venue, at: flags.now - (flags.stale ? 8000 : 0), bid, ask, bids: [[bid, '10000']], asks: [[ask, '10000']],
-      mark: '10', markAt: flags.now, capacity: null, capacityAt: flags.now, capacityError: null,
+      mark: '10', markAt: flags.now, capacity: venue === 'GATE' ? null : flags.shortCapacity, capacityAt: flags.now, capacityError: null,
       funding: '0', nextFunding: flags.now + 90000, ruleAt: flags.now, error: null,
       rule: { supportRpi: flags.supportRpi, min: '0.1', minNotional: '5', step: '0.1', maxLimit: '50000', maxMarket: '1000', tick: '0.001',
         defaultLeverage: '5', tiers: [{ min: '0', max: '999999', leverage: '25', maintenance: '0.01', deduction: '0' }] },
@@ -2099,6 +2099,26 @@ test('resolve-conflict 平仓双槽/全成结清、并发 revision 漂移、sett
     fRace.service.command('control', { ...handoffBody, iocText: 'tampered-text' }, 'session'),
     (e: unknown) => e instanceof ContractError && e.status === 409 && e.code === 'request_reused',
   );
+});
+
+test('KORU 分批开仓批内追价旧盘伴随容量不足必须暂停，不能等容量回升后重挂', async t => {
+  const f = await fixture(t);
+  await f.start({ mode: 'maker', qty: '20' });
+  f.flags.placing = o => {
+    if (o.venue === 'GATE') f.fill(o, f.orders.length === 1 ? '2' : o.qty);
+  };
+  f.flags.onSleep = async () => { f.flags.bid = '9.98'; };
+  let checks = 0;
+  f.flags.onRead = async () => {
+    if (!f.canceled.length) return;
+    f.flags.stale = ++checks === 1;
+    f.flags.shortCapacity = f.flags.stale ? '1' : null;
+  };
+  const s = await f.tick();
+  assert.equal(s.job!.status, 'paused', s.job!.message);
+  assert.match(s.job!.message, /容量/);
+  assert.equal(s.job!.done, '2');
+  assert.equal(f.orders.length, 2);
 });
 
 test('KORU 分批开仓批末核仓只补读两次，仍超时不重挂也不重复对冲', async t => {

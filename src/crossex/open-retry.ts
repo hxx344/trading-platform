@@ -1,16 +1,12 @@
-import { ReadFailure } from './client.ts';
+import { ReadFailure, readVeto } from './client.ts';
 import type { Runtime } from './execution.ts';
 import { D, matched, requireJobWindow } from './guards.ts';
 import type { Market } from './market.ts';
-import { isLegacyKoruPair, resolvePair } from './pair.ts';
-import type { Account, Job, Plan } from './types.ts';
+import { splitKoruOpen } from './pair.ts';
+import { koruWaitRisk } from './pricing.ts';
+import type { Account, Job } from './types.ts';
 
 const DELAYS = [1, 2, 4, 8, 15, 30, 30, 30] as const;
-
-export function splitKoruOpen(plan: Plan) {
-  return plan.action === 'open' && !plan.dividendMandate && !plan.korea &&
-    isLegacyKoruPair(resolvePair(plan)) && new D(plan.qty).gt(plan.slice);
-}
 
 export function openReadCheck(rt: Runtime) {
   const { job, owned } = rt.book.state;
@@ -18,18 +14,14 @@ export function openReadCheck(rt: Runtime) {
 }
 
 // Wait for both reads. A faster network failure must not hide a sibling's hard failure.
-export async function readBatchInputs(plan: Plan, market: Promise<Market>, account: Promise<Account>): Promise<[Market, Account]> {
+export async function readBatchInputs(job: Job, market: Promise<Market>, account: Promise<Account>): Promise<[Market, Account]> {
+  const { plan } = job;
   if (!splitKoruOpen(plan)) return Promise.all([market, account]);
   const [quotes, owner] = await Promise.allSettled([market, account]);
   if (quotes.status === 'rejected') throw new ReadFailure('CrossEx 查询失败，请检查账户与权限');
   if (owner.status === 'rejected' && owner.reason instanceof ReadFailure && owner.reason.transient) {
-    const { gate, short } = quotes.value;
-    if (gate.venue !== 'GATE' || short.venue !== plan.short ||
-        [gate, short].some(q => q.halted || !q.rule || !q.mark || (q.error && !q.bookUnavailable) ||
-          (q.capacityError && !q.capacityUnavailable)) ||
-        (plan.mode === 'rpi' && (plan.makerLeg === 'B' ? short : gate).rule?.supportRpi !== true)) {
-      throw new ReadFailure('账户或盘口读取失败，已暂停');
-    }
+    const risk = koruWaitRisk(quotes.value, plan, null, job.done, job.startOwned, readVeto(owner.reason));
+    if (risk) throw new ReadFailure(risk);
   }
   if (owner.status === 'rejected') throw owner.reason;
   return [quotes.value, owner.value];

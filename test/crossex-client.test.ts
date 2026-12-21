@@ -1162,6 +1162,12 @@ test('KORU 分批开仓只以明确的原号零成或无矛盾拒单识别 FOK �
       (e: unknown) => !(e instanceof ReadFailure && e.transient));
   }
   const maker: Intent = { ...intent, venue: 'BINANCE', side: 'SELL', tif: 'POC', text: 'cx-m-11111111-1111-4111-8111-111111111111' };
+  for (const extra of [{ label: 'TRADE_ORDER_NOT_FOUND_ERROR' }, { error: { code: 'conflict' } }]) {
+    const reply = { text: maker.text, order_id: '88', user_id: '19', ...extra };
+    const { client } = fixture({ orders: reply, 'orders/88': reply }, () => {}, '19');
+    await assert.rejects(client.place(maker), OrderEvidence);
+    await assert.rejects(client.cancel!(maker, '88'), OrderEvidence);
+  }
   for (const reason of ['ORDER_POC_IMMEDIATE', 'ORDER_POC_IMMEDIATE: denied', { label: 'ORDER_POC_IMMEDIATE', order_id: '99' }]) {
     const row = { ...order, symbol: binance, side: 'SELL', time_in_force: 'POC', text: maker.text,
       state: 'REJECT', executed_qty: '0', executed_avg_price: '0', reason };

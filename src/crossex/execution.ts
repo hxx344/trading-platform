@@ -6,10 +6,10 @@ import { rememberEvidence, validateReport, watchEvidence, type privateReads } fr
 import { executePairBatch, reconcileGenericPending } from './generic-exec.ts';
 import { conflict, emptyEvidence, flat, venues, type Book, type Ledger } from './ledger.ts';
 import type { MarketFeed } from './market.ts';
-import { accountLevFor, isLegacyExecution, isLegacyKoruPair, isLegacyVenue, legacyKoruSymbol, resolvePair } from './pair.ts';
+import { accountLevFor, isLegacyExecution, isLegacyKoruPair, isLegacyVenue, legacyKoruSymbol, resolvePair, splitKoruOpen } from './pair.ts';
 import { koruWaitRisk, onlyMarketIssues, planHedgeSlice, priceBalance, pricePlan } from './pricing.ts';
 import { MarketMoved } from './maker-market.ts';
-import { openReadCheck, readBatchInputs, splitKoruOpen, waitForOpen } from './open-retry.ts';
+import { openReadCheck, readBatchInputs, waitForOpen } from './open-retry.ts';
 import { rebalanceAbsentAfter, rebalanceConflictHandoffAfter, resolvePendingRebalance } from './rebalance.ts';
 import { applyMakerTerminalDraft, executeMaker, makerGap, readAccountAfterSettled, recoverMaker, requireIntent, type SettledOrder } from './rpi.ts';
 import { verifyReconnectedPositions, type MakerLink } from './maker-state.ts';
@@ -1025,7 +1025,7 @@ export async function executeBatch(runtime: Runtime): Promise<HedgeTickOutcome> 
     const api = client();
     let initial, account;
     try {
-      [initial, account] = await readBatchInputs(plan,
+      [initial, account] = await readBatchInputs(job,
         link ? link.prices.read(market, plan, true) : market.read(plan.short, true), api.account(undefined, openReadCheck(runtime)));
     } catch (error) {
       if (error instanceof ReadFailure && error.transient && unchanged() &&

@@ -499,6 +499,17 @@ export function makerState(link: MakerLink, book: Book, initialBase: Account, si
     try { validateReport(book, current.order, slot); return current.order; }
     catch { return; }
   }
+  // 只用于丢弃已被撤单推送取代的旧活单。撤单终态仍须在撤单回执后按原号查询。
+  function supersededByCancel(order: Order) {
+    if (!available() || order.terminal || !['NEW', 'OPEN'].includes(order.status) ||
+        order.filled !== '0' || order.average !== null || !fresh(order.at)) return false;
+    const latest = reports.get(order.text)?.order;
+    if (!latest?.terminal || latest.status !== 'CANCELLED' || latest.id !== order.id ||
+        latest.filled !== '0' || latest.average !== null || !fresh(latest.at) || latest.at <= order.at ||
+        intentSymbol(latest) !== intentSymbol(order) || (order.orderType ?? 'LIMIT') !== 'LIMIT') return false;
+    validateReport(book, latest);
+    return true;
+  }
   function account(): Account | undefined {
     if (!legacyPair) return;
     if (!available() || uncertainOrigin || !gateAt || Date.now() - base.at >= 6000 || base.at > Date.now()) return;
@@ -731,7 +742,7 @@ export function makerState(link: MakerLink, book: Book, initialBase: Account, si
     });
   }
   return {
-    report, account, dispatch, restrict, invalidate, checkRest,
+    report, supersededByCancel, account, dispatch, restrict, invalidate, checkRest,
     beginOrder, endOrder, resetBase, canReuseBase, trackingAccount, available,
     currentBase: () => restrict(base),
     get hasOpenOrderBase() { return baseHasOpenOrder; },

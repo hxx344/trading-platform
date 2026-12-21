@@ -60,6 +60,7 @@ async function exchange(t: TestContext, commits?: number[], extraOptions?: Parti
     beforePositions: async () => {}, onDepthRead: () => {},
     restPosition: (row: Row): Row => row,
     onLookup: (_o: Row) => {},
+    lookupReply: (o: Row): Row => o,
     beforeAccount: async () => {}, afterAccount: () => {}, beforeDepth: async () => {}, omitId: false,
     onCancelSend: (_at: number) => {}, onPlaceSend: (_payload: Row, _at: number) => {},
     cancelReply: undefined as undefined | ((o: Row) => Record<string, unknown> | undefined),
@@ -278,9 +279,9 @@ async function exchange(t: TestContext, commits?: number[], extraOptions?: Parti
       const o = byId(path.slice(7));
       if (firstFill && flags.slow) await delay(60);
       if (!o || o.time_in_force === flags.missing) return json({ label: 'TRADE_ORDER_NOT_FOUND_ERROR' }, { status: 404 });
-      if (method === 'DELETE') flags.onCancel(o);
-      else hooks.onLookup(o);
-      return json(o);
+      if (method === 'DELETE') { flags.onCancel(o); return json(o); }
+      hooks.onLookup(o);
+      return json(hooks.lookupReply(o));
     }
     if (path === 'orders' && method === 'POST') {
       const o = place(JSON.parse(String(init!.body)), false, performance.now());
@@ -405,6 +406,140 @@ test('KORU 原生一档限制标的、源时间、顺序与连接代次，断线
   assert.equal(adverse(), undefined);
   assert.equal(sockets.length, 2);
 });
+
+test('KORU 改参后逆价撤单，零成交旧活单晚到须复查再按新计划继续', { timeout: 8000 }, async t => {
+  t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
+  const f = await exchange(t);
+  Object.assign(f.flags, { gateBid: '6.9', gateAsk: '6.905', shortBid: '6.904', shortAsk: '6.905' });
+  await f.start({ qty: '1000', slice: '1000' });
+  assert.equal((await f.tick()).job?.status, 'completed');
+  const params = { qty: '9000', slice: '200', slippageBps: '10' };
+  const jobId = await f.start({ ...params, spreadBps: '0', intervalSec: 5 });
+  for (let i = 0; i < 8; i++) {
+    if (i) { t.mock.timers.tick(5000); f.publish('GATE'); f.publish('BINANCE'); }
+    await f.service.tick();
+  }
+  await f.pause(jobId);
+  const before = await f.state(), offset = f.orders.length;
+  assert.equal(before.job?.done, '1600');
+  assert.equal(before.job?.startOwned, '1000');
+  const control = (action: string, revision: number, fields = {}) => f.service.command('control', {
+    action, requestId: randomUUID(), jobId, confirm: true, mode: 'maker', uid, remaining: '7400', revision, ...fields,
+  }, 'session');
+  await control('edit-plan', before.revision, { ...params, bindingVersion: before.bindingVersion, spreadBps: '1', intervalSec: 1 });
+  const saved = await f.state();
+  assert.equal(saved.job?.status, 'paused');
+  assert.equal(f.orders.length, offset);
+  await control('resume', saved.revision);
+
+  let reads = 0;
+  const events: string[] = [];
+  f.flags.onMaker = o => {
+    if (f.orders.length > offset + 1) { events.push('repost'); f.fill(o, o.qty); return; }
+    f.push('order', o);
+    const open = { ...o };
+    setImmediate(() => {
+      t.mock.timers.tick(30);
+      // 对冲买一等于挂价。旧门槛允许保留，新门槛要求立即撤余。
+      f.tickers.at(-1)!.push(bookTicker(o.price, '6.905'));
+    });
+    f.flags.onCancel = row => {
+      f.cancel(row);
+      t.mock.timers.tick(1);
+      f.publish('BINANCE');
+      f.hooks.lookupReply = current => {
+        if (current.text !== open.text) return current;
+        if (++reads === 1) { events.push('old'); return open; }
+        events.push('terminal');
+        f.hooks.beforePositions = async () => { events.push('positions'); };
+        return current;
+      };
+    };
+  };
+  const s = await f.tick();
+  assert.equal(s.job?.status, 'running', s.job?.message);
+  assert.equal(f.orders[offset].price, '6.901');
+  assert.equal(f.flags.cancels, 1);
+  assert.deepEqual(events.slice(0, 4), ['old', 'terminal', 'positions', 'repost']);
+  assert.deepEqual(f.orders.slice(offset).map(o => [o.type, o.qty, o.state]), [
+    ['LIMIT', '200', 'CANCELLED'], ['LIMIT', '200', 'FILLED'], ['MARKET', '200', 'FILLED'],
+  ]);
+  assert.equal(s.job?.done, '1800');
+  assert.equal(s.owned.GATE, '2800');
+  assert.deepEqual(s.owned, f.qty);
+});
+
+for (const kind of ['persistent', 'missing', 'timeout', 'wrong-id', 'late-fill', 'position', 'no-cancel-push', 'in-flight'] as const) {
+  test('KORU 撤单旧活单与原号复查 ' + kind, { timeout: 8000 }, async t => {
+    t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
+    const f = await exchange(t);
+    let queries = 0;
+    f.flags.onMaker = o => {
+      if (f.orders.length > 1) { f.fill(o, o.qty); return; }
+      const open = { ...o };
+      f.push('order', o);
+      const adverse = () => {
+        t.mock.timers.tick(20);
+        f.tickers[0].push(bookTicker('9.97', '9.98'));
+      };
+      if (kind === 'in-flight') {
+        // 跟踪查单尚未返回时先撤单。第一份 GET 返回撤单前的快照。
+        setImmediate(() => { t.mock.timers.tick(1550); });
+        f.hooks.onLookup = () => { f.hooks.onLookup = () => {}; adverse(); };
+      } else setImmediate(adverse);
+      f.flags.onCancel = row => {
+        if (kind === 'no-cancel-push') {
+          row.update_time = String(Date.now());
+          f.push('order', row);
+          row.state = 'CANCELLED';
+        } else f.cancel(row);
+        f.flags.shortBid = '9.97';
+        f.publish('BINANCE');
+        f.hooks.lookupReply = current => {
+          if (current.text !== open.text) return current;
+          if (++queries === 1 || kind === 'persistent') {
+            if (kind === 'missing') f.flags.missing = 'POC';
+            return kind === 'wrong-id' ? { ...open, order_id: '999999' } : open;
+          }
+          if (kind === 'timeout' && queries === 2) throw new Error('private lookup failed');
+          if (kind === 'position') f.qty.BINANCE = '-1';
+          if (kind === 'late-fill') {
+            f.qty.GATE = '4';
+            Object.assign(current, { executed_qty: '4', executed_avg_price: current.price });
+          }
+          return current;
+        };
+      };
+    };
+    await f.start();
+    const s = await f.tick();
+    assert.ok(queries > 0 && queries <= 8);
+    assert.equal(f.flags.cancels, 1);
+    assert.equal(f.flags.login, 1);
+    if (kind === 'in-flight') {
+      assert.equal(s.job?.status, 'completed', s.job?.message);
+      assert.deepEqual(f.orders.map(o => o.state), ['CANCELLED', 'FILLED', 'FILLED']);
+      assert.ok(queries >= 2);
+      return;
+    }
+    assert.equal(f.orders.filter(o => o.type === 'LIMIT').length, 1);
+    if (kind === 'persistent' || kind === 'missing' || kind === 'wrong-id') {
+      assert.equal(s.job?.status, 'review', s.job?.message);
+      assert.equal(s.job.pending?.text, f.orders[0].text);
+      assert.equal(f.orders.length, 1);
+    } else if (kind === 'position') {
+      assert.equal(s.job?.status, 'review', s.job?.message);
+      assert.equal(f.orders.length, 1);
+    } else {
+      assert.equal(s.job?.status, 'paused', s.job?.message);
+      assert.match(s.job.message, /Gate 撤单复查/);
+      assert.equal(s.job.pending, null);
+      assert.equal(s.job.done, kind === 'late-fill' ? '4' : '0');
+      assert.deepEqual(f.orders.slice(1).map(o => [o.type, o.qty]), kind === 'late-fill' ? [['MARKET', '4']] : []);
+      assert.deepEqual(s.owned, f.qty);
+    }
+  });
+}
 
 for (const action of ['open', 'close'] as const) test('KORU 原生一档先撤、撤中成交立即市价对冲且只重挂剩余 ' + action, async t => {
   const f = await exchange(t);

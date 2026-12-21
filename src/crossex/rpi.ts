@@ -235,6 +235,7 @@ async function readOrder(rt: Runtime, slot: Slot, identified?: (order: Order) =>
   return order;
 }
 
+class SupersededOpen extends Error {}
 interface DrainMark { floor: string; trades: number; settled: number }
 interface LiveDrain {
   pushed?(): Order | undefined;
@@ -293,6 +294,8 @@ async function finishOrder(rt: Runtime, slot: Slot, cancelSent = false, live?: L
       confirmed = true;
       retainedTerminal = slot === 'pending' && !active;
     } catch (error) {
+      // 旧活单不能授权再次撤单。消耗现有查单次数，等待原号终态。
+      if (error instanceof SupersededOpen) continue;
       onReadFailure?.();
       if (!live && attempt === lastAttempt && !active) throw error;
       if (!(error instanceof OrderEvidence) && !active && slot === 'pending' && !cancelSent && attempt === 0 && !rt.book.evidence.pendingIdentityConflict) {
@@ -620,7 +623,9 @@ export async function executeMaker(rt: Runtime, initialPrice: Pricing, initialGu
   let disconnected = false, closed = false, stopBatch = false;
   let reconnected = false, refreshAfterReconnect = false;
   let recoveryVeto = '';
-  const readFailure = () => { recoveryVeto ||= '原单查询或回报核验异常'; };
+  const readFailure = (stage: 'Gate 挂单跟踪' | 'Gate 撤单复查' | 'Gate 撤单期间补查' | '对冲单核对') => {
+    recoveryVeto ||= stage + '时原单查询或回报核验异常';
+  };
   let ordersPlaced = 0, lastPlacedAt = 0, lastChaseAt = 0, entryBounces = 0;
   let postOnlyBounces = 0, cooldowns = 0;
   let cooldownOrder: Order | undefined;
@@ -806,6 +811,7 @@ export async function executeMaker(rt: Runtime, initialPrice: Pricing, initialGu
     let trackingError: Error | undefined;
     let pendingTrack: Promise<void> | undefined;
     let nativeWithdrawal = false;
+    let sawSupersededOpen = false;
     let chaseSince: number | undefined;
     let chaseTimer: ReturnType<typeof setTimeout> | undefined;
     let postHedgeTimer: ReturnType<typeof setTimeout> | undefined;
@@ -859,6 +865,14 @@ export async function executeMaker(rt: Runtime, initialPrice: Pricing, initialGu
     }
     function validateObserved(o: Order) {
       if (new D(o.filled).lt(observed)) throw conflict('原单成交尚不能解释 Gate 持仓变化');
+      if (openRecovery && withdrawing && cancellation && !book.evidence.pendingPositive && !trades().length &&
+          !needsLookup() && fast?.supersededByCancel(o)) {
+        sawSupersededOpen = true;
+        throw new SupersededOpen();
+      }
+      if (sawSupersededOpen && (!o.terminal || o.status !== 'CANCELLED' || o.filled !== '0')) {
+        readFailure('Gate 撤单复查');
+      }
     }
     function startCancel(id: string) {
       if (sendingCancel || cancelInFlight) return;
@@ -896,7 +910,9 @@ export async function executeMaker(rt: Runtime, initialPrice: Pricing, initialGu
         startCancel(verified.id);
       }
     };
-    const lost = () => { readFailure(); disconnected = true; withdraw('lost'); };
+    const lost = (stage: 'Gate 挂单跟踪' | 'Gate 撤单期间补查' = 'Gate 挂单跟踪') => {
+      readFailure(stage); disconnected = true; withdraw('lost');
+    };
 
     const checkTicker = () => {
       if (!queuePricing || !link || closed || withdrawing || draining || stopBatch ||
@@ -1152,7 +1168,7 @@ export async function executeMaker(rt: Runtime, initialPrice: Pricing, initialGu
           const ack = await send(rt, 'ioc', hedgeIntent, guardHedge);
           if (!ack) recoveryVeto ||= '对冲写入回执不明';
           const confirmedIoc = ack && fast ? await fast.waitReport('ioc', 65) : undefined;
-          const result = await finishOrder(rt, 'ioc', false, undefined, confirmedIoc, recordSettled, readFailure);
+          const result = await finishOrder(rt, 'ioc', false, undefined, confirmedIoc, recordSettled, () => readFailure('对冲单核对'));
           fast?.credit(result);
           if (!new D(result.filled).eq(qty)) {
             throw conflict((marketHedge ? '市价对冲' : 'IOC') + ' 未足额成交，已停止追单，请核对残腿');
@@ -1227,7 +1243,7 @@ export async function executeMaker(rt: Runtime, initialPrice: Pricing, initialGu
             if (!pushed && needsLookup() && (!lastLookup || changed(lastLookup))) {
               lastLookup = markDrain();
               // 与常规跟踪查单失败同路。继续核清并对冲，开平仓都禁止本批自动续挂。
-              try { pushed = await lookupOrder(rt, 'pending'); } catch { lost(); }
+              try { pushed = await lookupOrder(rt, 'pending'); } catch { lost('Gate 撤单期间补查'); }
               if (trackingError || rt.stopping()) break;
             }
             if (!pushed || new D(pushed.filled).lt(requiredFill()) || !link?.prices.hedge(plan)) {
@@ -1257,7 +1273,7 @@ export async function executeMaker(rt: Runtime, initialPrice: Pricing, initialGu
               if (gap(book.state).gt(0)) exposedAt ??= checkedAt;
               try { await hedge(); } catch (error) { failures.push(error); }
             },
-          }, undefined, recordSettled, readFailure);
+          }, undefined, recordSettled, () => readFailure('Gate 撤单复查'));
           if (failures.length) throw failures[0];
         } else {
           try {
@@ -1295,8 +1311,8 @@ export async function executeMaker(rt: Runtime, initialPrice: Pricing, initialGu
             const report = await readOrder(rt, 'pending', identified, fetched, () => !!cancellation || !!terminalPush, !!terminalPush, recordSettled);
             recordGateCapacity(report.filled, report.average);
             if (report.terminal) final = report;
-          } catch {
-            lost();
+          } catch (error) {
+            if (!(error instanceof SupersededOpen)) lost();
             continue;
           } finally { fetched = undefined; }
         }
@@ -1411,6 +1427,8 @@ export async function executeMaker(rt: Runtime, initialPrice: Pricing, initialGu
         throw conflict('存在未对冲零头或残腿，请使用一键平衡、继续等价差补对冲或到 CrossEx 处理后核对');
       }
       fast?.guard();
+      // 撤单推送只证明旧查询已过时。核清后也不能沿用撤单前的账户快照重挂。
+      if (sawSupersededOpen) fast?.invalidate();
       const hadFill = new D(final.filled).gt(0);
       if (marketHedge && fast && !withdrawing && !disconnected && !fast.account()) {
         await fast.waitAccount(() => withdrawing || stopBatch || rt.stopping());

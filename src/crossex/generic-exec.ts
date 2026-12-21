@@ -4,7 +4,7 @@ import { randomBytes, randomUUID } from 'node:crypto';
 import { ContractError } from '../contracts.ts';
 import type Decimal from '../vendor/decimal.mjs';
 import { isFatalOrderRejection, OrderEvidence, OrderRejected, POST_ONLY_REJECTION, ReadFailure } from './client.ts';
-import { openReadCheck, readBatchInputs, waitForOpen } from './open-retry.ts';
+import { executionReason, finishOpenCheck, openReadCheck, readBatchInputs, waitForOpen } from './open-retry.ts';
 import { koruWaitRisk, onlyMarketIssues } from './pricing.ts';
 import { currentMarks, driftLimitPct } from './korea.ts';
 import { capturePush, rememberEvidence, validateReport, watchEvidence } from './evidence.ts';
@@ -430,12 +430,13 @@ export async function executePairBatch(runtime: Runtime): Promise<{ retryAfterMs
       api = client();
       [freshMarket, account] = await readBatchInputs(job, readPairMarket(), api.account(undefined, openReadCheck(runtime)));
     } catch (error) {
-      if (error instanceof ReadFailure && error.transient && waitForMarket('账户或行情读取暂时失败')) return {};
+      if (error instanceof ReadFailure && error.transient && waitForMarket(executionReason(error, '账户或行情读取暂时失败'))) return {};
       if (book.state.job?.id === jobId) {
         book.update(s => {
           s.inBatch = false;
           s.job!.status = wantStopped() ? 'stopped' : 'paused';
-          s.job!.message = error instanceof ContractError ? error.message : '账户或盘口读取失败，已暂停';
+          s.job!.message = executionReason(error, '账户或盘口读取失败，已暂停');
+          finishOpenCheck(s.job!, '中止，' + s.job!.message);
           s.job!.nextAt = null;
           s.job!.updatedAt = now();
         });
@@ -475,13 +476,15 @@ export async function executePairBatch(runtime: Runtime): Promise<{ retryAfterMs
       book.update(s => {
         s.inBatch = false;
         s.job!.status = wantStopped() ? 'stopped' : 'paused';
-        s.job!.message = error instanceof Error ? error.message : '账户或持仓条件未满足，已暂停';
+        s.job!.message = executionReason(error, '账户或持仓条件未满足，已暂停');
+        finishOpenCheck(s.job!, '中止，' + s.job!.message);
         s.job!.nextAt = null;
         s.job!.updatedAt = now();
       });
       return {};
     }
 
+    if (job.openRetry?.checkAt !== undefined) book.update(s => finishOpenCheck(s.job!, '通过，账户和持仓已核实，继续试算'));
     const ownedMap = ownedSymbolMap(book.state.owned, book.state.ownedBySymbol);
     const plan = job.exitTriggered && closing ? { ...job.plan, korea: { maxNakedUsd: job.plan.korea?.maxNakedUsd } } : job.plan;
     const pricing = computePairPricing(freshMarket, plan, account, ownedMap, now(), job.done);
@@ -662,7 +665,7 @@ export async function executePairBatch(runtime: Runtime): Promise<{ retryAfterMs
         book.update(s => {
           s.inBatch = false;
           s.job!.status = wantStopped() ? 'stopped' : 'paused';
-          s.job!.message = error instanceof Error ? error.message : '发送前校验未通过，已暂停';
+        s.job!.message = executionReason(error, '发送前校验未通过，已暂停');
           s.job!.nextAt = null;
           s.job!.updatedAt = now();
         });
@@ -683,7 +686,7 @@ export async function executePairBatch(runtime: Runtime): Promise<{ retryAfterMs
       }
       book.update(s => {
         s.job!.status = 'review';
-        s.job!.message = error instanceof Error ? error.message : `${firstLabel} 结果待核对，已停止追加`;
+        s.job!.message = executionReason(error, `${firstLabel} 结果待核对，已停止追加`);
         s.job!.nextAt = null;
         s.job!.updatedAt = now();
       });
@@ -993,7 +996,7 @@ export async function executePairBatch(runtime: Runtime): Promise<{ retryAfterMs
       // P2-21: 首腿已成交后对冲腿遇 OrderRejected 不得误清 inBatch，须经对账核清残腿
       if (error instanceof OrderRejected && !s.job?.pending && !firstLegFilled) s.inBatch = false;
       s.job!.status = 'review';
-      s.job!.message = error instanceof Error ? error.message : '执行出现异常，请核对订单与持仓';
+      s.job!.message = executionReason(error, '执行出现异常，请核对订单与持仓');
       s.job!.nextAt = null;
       s.job!.updatedAt = now();
     });

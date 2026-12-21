@@ -1,12 +1,42 @@
-import { ReadFailure, readVeto } from './client.ts';
+import { ContractError } from '../contracts.ts';
+import { AccountDataError, OrderEvidence, OrderRejected, ReadFailure, readVeto, TerminalOpenOrdersError } from './client.ts';
 import type { Runtime } from './execution.ts';
 import { D, matched, requireJobWindow } from './guards.ts';
+import { conflict } from './ledger.ts';
 import type { Market } from './market.ts';
 import { splitKoruOpen } from './pair.ts';
 import { koruWaitRisk } from './pricing.ts';
 import type { Account, Job } from './types.ts';
 
 const DELAYS = [1, 2, 4, 8, 15, 30, 30, 30] as const;
+
+// Only local error categories may leave the private client. In particular a
+// transport exception can contain a signed URL or an entire response body.
+export function executionReason(error: unknown, fallback: string) {
+  if (error instanceof AccountDataError) return error.detail;
+  if (error instanceof ContractError || error instanceof OrderRejected) return error.message;
+  if (error instanceof TerminalOpenOrdersError) return fallback + '，open_orders 挂单列表与委托终态不符';
+  if (error instanceof OrderEvidence) return '委托身份或成交证据不符';
+  if (!(error instanceof ReadFailure)) return fallback;
+  const source = error.source ?? '账户或行情';
+  const issue = readVeto(error)?.assetIssue;
+  const cause = error.auth ? '鉴权失败' : error.reason === 'pagination' ? '分页不完整' :
+    error.reason === 'invalid' ? '响应数据无效' : error.reason === 'http' ? 'HTTP 查询失败' :
+    error.transient ? '读取超时或连接异常' : '读取失败';
+  return source + ' ' + cause + (issue ? '，' + issue.reason : '');
+}
+
+export function logCheck(job: Job, at: number, reason: string, result: string) {
+  job.pushChecks = [{ at, reason, result }, ...job.pushChecks ?? []].slice(0, 10);
+}
+
+export function finishOpenCheck(job: Job, result: string) {
+  const retry = job.openRetry;
+  if (retry?.checkAt === undefined) return;
+  const entry = job.pushChecks?.find(item => item.at === retry.checkAt);
+  if (entry) entry.result = '第 ' + retry.attempts + ' 次批前复查' + result;
+  delete retry.checkAt;
+}
 
 export function openReadCheck(rt: Runtime) {
   const { job, owned } = rt.book.state;
@@ -36,10 +66,13 @@ export async function readBatchInputs(job: Job, market: Promise<Market>, account
   const { plan } = job;
   if (!splitKoruOpen(plan)) return Promise.all([market, account]);
   const [quotes, owner] = await Promise.allSettled([market, account]);
-  if (quotes.status === 'rejected') throw new ReadFailure('CrossEx 查询失败，请检查账户与权限');
+  if (quotes.status === 'rejected') {
+    if (owner.status === 'rejected' && !(owner.reason instanceof ReadFailure && owner.reason.transient)) throw owner.reason;
+    throw conflict('批前行情读取失败' + (owner.status === 'rejected' ? '，' + executionReason(owner.reason, '账户读取失败') : ''));
+  }
   if (owner.status === 'rejected' && owner.reason instanceof ReadFailure && owner.reason.transient) {
     const risk = partialReadRisk(owner.reason, job, quotes.value);
-    if (risk) throw new ReadFailure(risk);
+    if (risk) throw conflict(executionReason(owner.reason, '账户读取失败') + '，' + risk);
   }
   if (owner.status === 'rejected') throw owner.reason;
   return [quotes.value, owner.value];
@@ -47,7 +80,7 @@ export async function readBatchInputs(job: Job, market: Promise<Market>, account
 
 // Call only before dispatch, after a proven unsent refusal, or after exact zero-fill settlement.
 // The existing scheduler starts a new preflight. No order, quote, quota or authorization is reused.
-export function waitForOpen(rt: Runtime, original: Job, fence: number | undefined, reason: string, settled = false) {
+export function waitForOpen(rt: Runtime, original: Job, fence: number | undefined, reason: string, settled = false, assetVersion?: string) {
   const { book } = rt;
   const s = book.state, job = s.job, at = rt.now();
   if (!job || job.id !== original.id || job.status !== 'running' || job.stopRequested ||
@@ -65,14 +98,18 @@ export function waitForOpen(rt: Runtime, original: Job, fence: number | undefine
     const current = draft.job!;
     draft.inBatch = false;
     current.updatedAt = at;
+    finishOpenCheck(current, '仍未通过，' + reason);
     if (delay === undefined) {
       current.status = 'paused';
       current.nextAt = null;
       current.message = reason + '，自动复查已达上限，请核对后继续';
+      logCheck(current, at, reason, '同一进度自动复查已达上限，已暂停');
       return;
     }
     const seconds = Math.max(current.plan.intervalSec, delay);
-    current.openRetry = { done: current.done, attempts: used + 1, version: rt.link?.version };
+    current.openRetry = { done: current.done, attempts: used + 1, version: rt.link?.version, checkAt: at,
+      assetVersion: assetVersion ?? (used ? current.openRetry?.assetVersion : undefined) };
+    logCheck(current, at, reason, seconds + ' 秒后进行第 ' + (used + 1) + ' 次批前复查，尚未完成');
     current.message = reason + '，' + seconds + ' 秒后自动复查（' + (used + 1) + '/' + DELAYS.length + '）';
     current.nextAt = at + seconds * 1000;
   });

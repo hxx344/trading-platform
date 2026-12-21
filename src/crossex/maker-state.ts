@@ -127,7 +127,7 @@ export function makerState(link: MakerLink, book: Book, initialBase: Account, si
   const direct = usesMarketHedge(plan) && legacyPair;
   const checkLate = usesKoruOpenRecovery(plan) && splitKoruOpen(plan);
   let fault: PushFault | undefined;
-  let protocolVeto = '', recovered = false;
+  let protocolVeto = '', recovered = false, keepReadLimit = false;
   const cancelStarts = new Map<string, number>();
   const cancellations = new Map<string, Order>();
   function observeReport(order: Order) {
@@ -157,7 +157,7 @@ export function makerState(link: MakerLink, book: Book, initialBase: Account, si
   let basis: Market | null = null;
   let remaining = '0', lowShort: string | null = null;
   let reserved: string | null = null;
-  let readLimit: string | undefined, blockedByRead = false;
+  let readLimit: string | undefined, blockedByRead = '';
   // The batch is bounded by the maker loop. Keep each debit until batch exit
   // so a late source cannot make already consumed buying power reappear.
   const debits: { at: number; cost: string }[] = [];
@@ -186,13 +186,16 @@ export function makerState(link: MakerLink, book: Book, initialBase: Account, si
     // may tighten the budget but cannot create a new authorization.
     const left = debits.slice(readStart).reduce((n, d) => n.minus(d.cost), new D(a.available));
     readLimit = D.min(readLimit ?? left, left).toFixed();
-    blockedByRead ||= !!a.openBlocked || (['GATE', 'BINANCE'] as const).some(v => {
+    blockedByRead ||= a.openBlocked ?? '';
+    for (const v of ['GATE', 'BINANCE'] as const) {
       const limit = a.positionMaxLeverage?.[v];
       const tiers = base.risks[v] ?? (basis ? (v === 'GATE' ? basis.gate : basis.short).rule?.tiers : undefined);
-      return !new D(a.leverage[v]).eq(base.leverage[v]) || limit === null ||
-        (limit !== undefined && new D(limit).lt(a.leverage[v])) ||
-        (a.risks[v] !== undefined && tiers !== undefined && JSON.stringify(a.risks[v]) !== JSON.stringify(tiers));
-    });
+      if (!new D(a.leverage[v]).eq(base.leverage[v])) blockedByRead ||= v + ' 实时杠杆已变化';
+      if (limit === null || (limit !== undefined && new D(limit).lt(a.leverage[v]))) blockedByRead ||= v + ' 持仓杠杆上限不足或无效';
+      if (a.risks[v] !== undefined && tiers !== undefined && JSON.stringify(a.risks[v]) !== JSON.stringify(tiers)) {
+        blockedByRead ||= v + ' 持仓专属档位已变化';
+      }
+    }
   }
   // Even a stale or filtered list seen while draining the maker can rule
   // out a later recovery. Do not use it to authorize a hedge or a repost.
@@ -201,13 +204,15 @@ export function makerState(link: MakerLink, book: Book, initialBase: Account, si
     for (const order of orders) observeReport(order);
     if (!lagging) return;
     if (!snapshot || !makerBase(snapshot)?.singleUsdt) {
-      protocolVeto ||= '挂单滞留时缺少专户风险快照';
-      return;
+      protocolVeto ||= (snapshot && makerBase(snapshot)?.assetIssue?.reason) || '挂单滞留时缺少专户风险快照';
+      throw conflict(protocolVeto);
     }
     if (venues.some(v => !new D(snapshot.positions[v]).eq(book.state.owned[v]))) {
       protocolVeto ||= '挂单滞留时实仓与本模块成交不一致';
     }
+    keepReadLimit = true;
     checkRest(snapshot);
+    if (protocolVeto || blockedByRead) throw conflict(protocolVeto || blockedByRead);
   };
   const positions = new Map<LegacyVenue, Position>();
   const reports = new Map<string, { order: Order; trades: number }>();
@@ -703,7 +708,7 @@ export function makerState(link: MakerLink, book: Book, initialBase: Account, si
   }
   function restrict(a: Account) {
     if (closing) return a;
-    if (blockedByRead) return { ...a, openBlocked: '专户保证金、杠杆或专属档位已变化' };
+    if (blockedByRead) return { ...a, openBlocked: blockedByRead };
     let availableAmt = D.min(a.available, readLimit ?? a.available);
     for (const [key, samples] of limits) {
       for (const [at, entry] of samples.values) {
@@ -730,7 +735,7 @@ export function makerState(link: MakerLink, book: Book, initialBase: Account, si
     // Only clear readLimit and per-order REST fallback when the fresh REST read
     // saw no intervening WS revision, stream is healthy, and all aliases settled.
     // Never erase streamDisabled, WS `limits`, `debits`, or `blockedByRead`.
-    if (!recovered && !fault && before !== undefined && before === revision && a.at > prevAt) readLimit = undefined;
+    if (!keepReadLimit && !recovered && !fault && before !== undefined && before === revision && a.at > prevAt) readLimit = undefined;
     if (!withOpenOrder && !streamDisabled && !changedPosition && !external && before !== undefined && before === revision) {
       const unresolvedAlias = [...aliases].some(id => !settledOrders.has(id) && !book.state.job?.lastOrders.some(o => o.id === id));
       if (!unresolvedAlias) orderDisabled = false;
@@ -784,7 +789,7 @@ export function makerState(link: MakerLink, book: Book, initialBase: Account, si
     if (base.at > now || now - base.at >= 6000) return undefined;
     if (closing) return { ...base, positions: { ...book.state.owned }, openOrders: [] };
     if (blockedByRead) {
-      return { ...base, positions: { ...book.state.owned }, openOrders: [], openBlocked: '专户保证金、杠杆或专属档位已变化' };
+      return { ...base, positions: { ...book.state.owned }, openOrders: [], openBlocked: blockedByRead };
     }
     // 当基线采集时本张挂单尚未冻结（!baseHasOpenOrder），须扣除未成交挂单 IM 及已成交腿占用；
     // 若基线采集时本张活单已冻结（baseHasOpenOrder），仅扣减基线后新增成交引起的增量占用，
@@ -874,6 +879,18 @@ export function makerState(link: MakerLink, book: Book, initialBase: Account, si
     get streamHealthy() { return link.ws.alive && !streamDisabled && !fault; },
     get invalidStream() { return streamDisabled || !!fault; },
     get pushFault() { return fault; },
+    requestAccountCheck(lookupId: string, reason: string) {
+      if (!checkLate || !link.ws.alive || streamDisabled || protocolVeto || fault || !lookupId ||
+          blockedByRead || changedPosition || external || terminalDispute || uncertainOrigin) return false;
+      fault = { at: Date.now(), reason, late: { lookupId } };
+      invalidate();
+      return true;
+    },
+    checkPartialPositions(observed: typeof identities) {
+      for (const v of venues) {
+        if (!new D(book.state.owned[v]).isZero()) bindPosition(v, observed[v]);
+      }
+    },
     requestOrderCheck(lookupId: string, reason: string) {
       if (!checkLate || !link.ws.alive || streamDisabled || protocolVeto || !currentMaker) return false;
       if (fault) return !!fault.late && 'lookupId' in fault.late && fault.late.lookupId === lookupId;
@@ -945,14 +962,14 @@ export function makerState(link: MakerLink, book: Book, initialBase: Account, si
     get debitCount() { return debits.length; },
     audit(a: Account) {
       if (closing) return;
-      if (blockedByRead) throw conflict('专户保证金、杠杆或专属档位已变化');
-      if (!makerBase(a)?.singleUsdt) throw conflict('无法核实单一 USDT 资产与专户保证金');
+      if (blockedByRead) throw conflict(blockedByRead);
+      if (!makerBase(a)?.singleUsdt) throw conflict(makerBase(a)?.assetIssue?.reason ?? '无法核实单一 USDT 资产与专户保证金');
       revision++;
     },
     debit(q: Quote, risk: MarketHedgeRisk, result: Order) {
       if (!direct || closing) return;
       const cost = marketHedgeDebit(q, plan, risk, result.filled, result.average);
-      if (cost === null) { reserved = null; blockedByRead = true; return; }
+      if (cost === null) { reserved = null; blockedByRead = '市价对冲保证金占用无法核实'; return; }
       debits.push({ at: result.at, cost });
       const caps = limits.get('available')?.values;
       if (caps) for (const [at, entry] of caps) {
@@ -980,7 +997,7 @@ export function makerState(link: MakerLink, book: Book, initialBase: Account, si
         remaining = new D(currentMaker.qty).minus(book.state.job!.makerFilled!).toFixed();
         lowShort = market.short.mark;
         reserved = makerReservation(market.gate, plan, base, currentMaker.price, remaining);
-        readLimit = undefined;
+        if (!keepReadLimit && !recovered) readLimit = undefined;
       }
       revision++;
     },

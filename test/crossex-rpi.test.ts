@@ -706,6 +706,13 @@ test('委托身份不符不撤，不允许按空仓走 FOK 查无归档', async 
   assert.equal(state.absentAfter, null);
   assert.equal(f.canceled.length, 0);
   await assert.rejects(f.control('archive-missing', { pendingText: state.job!.pending!.text }), /不能归档/);
+  f.restart();
+  const after = await f.tick();
+  assert.equal(after.job!.status, 'review');
+  assert.match(after.job!.pushChecks?.[0].reason ?? '', /重启后核对/);
+  assert.match(after.job!.pushChecks![0].result, /未恢复计划/);
+  assert.equal(f.canceled.length, 0);
+  assert.equal(f.orders.length, 1);
 });
 
 test('外部挂单阻断 IOC，撤单始终只针对已核实的本任务 Gate 单', async t => {

@@ -8,8 +8,8 @@ import { validateCredentials } from './credentials.ts';
 import { parseTiers } from './market.ts';
 import { openPrivate, subscribePrivate, type PrivateSocket } from './private-stream.ts';
 import { executionPrices } from './maker-market.ts';
-import { intentSymbol, isLegacyVenue, legacyKoruSymbol, parseSymbolInfo } from './pair.ts';
-import { ALL_VENUES, isTradingVenue, batchPrefix, incremental, iocBatch, isIncrementalOrder, isMakerTif, isMarketOrder, isRebalanceOrderText, LEGACY_VENUES, makerBatch } from './types.ts';
+import { intentSymbol, isLegacyVenue, legacyKoruSymbol, parseSymbolInfo, splitKoruOpen } from './pair.ts';
+import { ALL_VENUES, isTradingVenue, batchPrefix, incremental, iocBatch, isIncrementalOrder, isMakerTif, isMarketOrder, isRebalanceOrderText, LEGACY_VENUES, makerBatch, usesKoruOpenRecovery } from './types.ts';
 import type { Account, Credentials, CrossExClient, EvidenceWatch, HistoryKind, HistoryPageHeaders, HistoryPageReply, Intent, LegacyVenue, Observation, Order, PositionDetail, ReadWatch, Trade, Venue } from './types.ts';
 
 const HOST = 'https://api.gateio.ws';
@@ -52,17 +52,34 @@ export class OrderRejected extends Error {
   }
 }
 const transientReadStatus = (status: number) => [408, 429, 500, 502, 503, 504].includes(status);
+// Keep order IDs, client text, symbols and query strings out of diagnostics.
+function readSource(path: string) {
+  switch (path) {
+    case 'accounts': case 'positions': case 'open_orders': case 'history_orders': case 'history_trades': return path;
+    case 'positions/leverage': return 'leverage';
+    default: return path.startsWith('orders/') ? 'orders' : undefined;
+  }
+}
+type ReadSource = ReturnType<typeof readSource>;
 export class ReadFailure extends Error {
   readonly auth: boolean;
   readonly transient: boolean;
-  constructor(message: string, auth = false, transient = false) {
+  readonly source?: ReadSource;
+  readonly reason?: 'auth' | 'network' | 'invalid' | 'http' | 'asset' | 'pagination';
+  constructor(message: string, auth = false, transient = false, source?: ReadSource, reason?: ReadFailure['reason']) {
     super(message);
     this.auth = auth;
     this.transient = transient && !auth;
+    this.source = source;
+    this.reason = auth ? 'auth' : reason;
   }
 }
 // Never expose a partial read as an Account. These observations can only veto a retry.
-type ReadVeto = { available?: string; risks: Account['risks'] };
+type AssetIssue = { reason: string; retryable: boolean };
+type PositionIds = Partial<Record<LegacyVenue, [string, string]>>;
+type ReadVeto = {
+  available?: string; risks: Account['risks']; positions?: PositionIds; positionVersion?: string; assetIssue?: AssetIssue; onlyBalanceMissing: boolean;
+};
 const readVetoes = new WeakMap<ReadFailure, ReadVeto>();
 export const readVeto = (error: ReadFailure) => readVetoes.get(error);
 /** Even an inconsistent order response bars an operator from later declaring it absent. */
@@ -117,8 +134,20 @@ function proofClock(sentAt: number) {
 type Row = Record<string, unknown>;
 const absent = (v: unknown) => v == null || v === '';
 const isMarketTif = (v: unknown) => absent(v) || v === 'IOC' || v === 'GTC';
+// Existing command clients use the short refusal text. Task diagnostics
+// may additionally identify the failing field, using only local names.
+export class AccountDataError extends Error {
+  readonly detail: string;
+  constructor(message: string, detail = message) {
+    super(message);
+    this.detail = detail;
+  }
+}
+function checkAccount(valid: unknown, detail: string, message = 'CrossEx 返回数据缺失或异常，无法确认结果'): asserts valid {
+  if (!valid) throw new AccountDataError(message, detail);
+}
 function check(valid: unknown, message = 'CrossEx 返回数据缺失或异常，无法确认结果'): asserts valid {
-  if (!valid) throw new Error(message);
+  if (!valid) throw new AccountDataError(message);
 }
 
 function amount(value: unknown, sign: 'any' | 'positive' | 'nonnegative' = 'any'): string {
@@ -504,16 +533,15 @@ const completeOpenOrderLists = new WeakSet<readonly Order[]>();
 const truncatedOpenOrders = new WeakSet<readonly unknown[]>();
 export const completeOpenOrderList = (orders: readonly Order[]) => completeOpenOrderLists.has(orders);
 const makerBases = new WeakMap<Account, {
-  singleUsdt: boolean; positions: Partial<Record<LegacyVenue, [string, string]>>;
+  singleUsdt: boolean; assetIssue?: AssetIssue; positions: PositionIds;
   positionUpdates: Partial<Record<LegacyVenue, number>>;
   positionsBySymbol: Record<string, [string, string]>;
 }>();
 export const makerBase = (account: Account) => makerBases.get(account);
 
-function parseAccount(at: number, uid: string | undefined, account: unknown, positions: unknown,
-  open: unknown, leverage: unknown, trackedSet?: ReadonlySet<string>, requiredLevs?: ReadonlySet<string>): Account {
-  check(isRecord(account) && isRecord(leverage));
-  const user = id(account.user_id);
+function parseBalance(account: Row, uid?: string) {
+  const user = usable(() => id(account.user_id));
+  checkAccount(user, 'CrossEx accounts.user_id 缺失或格式无效');
   check(!uid || user === uid, 'CrossEx 账户发生变化，请人工核对');
   // The API marks both mode fields optional. Either confirms cross-exchange, neither may contradict it.
   check(account.position_mode === 'SINGLE' &&
@@ -521,10 +549,27 @@ function parseAccount(at: number, uid: string | undefined, account: unknown, pos
     (absent(account.account_mode) || account.account_mode === 'CROSS_EXCHANGE') &&
     (absent(account.exchange_type) || account.exchange_type === 'CROSSEX'),
     '请先在 CrossEx 确认跨所全仓和单向持仓模式');
-  const initial = amount(account.initial_margin, 'nonnegative');
-  const maintenance = amount(account.maintenance_margin, 'nonnegative');
-  const imRate = amount(account.initial_margin_rate);
-  const mmRate = amount(account.maintenance_margin_rate);
+  function read(key: 'initial_margin' | 'maintenance_margin' | 'initial_margin_rate' | 'maintenance_margin_rate' |
+    'margin_balance' | 'available_margin', sign: 'any' | 'nonnegative' = 'any') {
+    const value = usable(() => amount(account[key], sign));
+    checkAccount(value !== undefined, 'CrossEx accounts.' + key + (account[key] == null ? ' 缺失' : ' 金额无效'),
+      'CrossEx 返回的金额、价格或数量无效');
+    return value;
+  }
+  const initial = read('initial_margin', 'nonnegative');
+  const maintenance = read('maintenance_margin', 'nonnegative');
+  const imRate = read('initial_margin_rate');
+  const mmRate = read('maintenance_margin_rate');
+  const openBlocked = maintenance !== '0' && cmp(mmRate, '1') <= 0 ? '维持保证金率不高于 100%，禁止开仓'
+    : initial !== '0' && cmp(imRate, '1') < 0 ? '初始保证金率低于 100%，禁止开仓' : null;
+  return { user, initial, maintenance, imRate, mmRate, openBlocked, equity: read('margin_balance'), available: read('available_margin') };
+}
+
+function parseAccount(at: number, uid: string | undefined, account: unknown, positions: unknown,
+  open: unknown, leverage: unknown, trackedSet?: ReadonlySet<string>, requiredLevs?: ReadonlySet<string>, auditTerminal = false): Account {
+  checkAccount(isRecord(account), 'CrossEx accounts 响应格式无效');
+  checkAccount(isRecord(leverage), 'CrossEx positions/leverage 响应格式无效');
+  const { user, initial, maintenance, imRate, mmRate, openBlocked, equity, available } = parseBalance(account, uid);
   const leverageBySymbol: Record<string, string> = {};
   for (const [sym, val] of Object.entries(leverage)) {
     if (!parseSymbolInfo(sym)) continue;
@@ -538,17 +583,15 @@ function parseAccount(at: number, uid: string | undefined, account: unknown, pos
   };
   const effectiveAllowed = trackedSet ?? new Set(legacySymbols);
   const result: Account = {
-    at, uid: user, equity: amount(account.margin_balance), initialMargin: initial,
+    at, uid: user, equity, initialMargin: initial,
     maintenanceMargin: maintenance, initialMarginRate: imRate, maintenanceMarginRate: mmRate,
-    available: amount(account.available_margin),
+    available, openBlocked,
     leverage: {
       GATE: readLegacyLev('GATE'),
       BINANCE: readLegacyLev('BINANCE'),
       OKX: readLegacyLev('OKX'),
     },
     leverageBySymbol,
-    openBlocked: maintenance !== '0' && cmp(mmRate, '1') <= 0 ? '维持保证金率不高于 100%，禁止开仓'
-      : initial !== '0' && cmp(imRate, '1') < 0 ? '初始保证金率低于 100%，禁止开仓' : null,
     positions: { GATE: '0', BINANCE: '0', OKX: '0' },
     positionsBySymbol: {
       [symbol('GATE')]: '0',
@@ -564,10 +607,10 @@ function parseAccount(at: number, uid: string | undefined, account: unknown, pos
     completeOpenOrderLists.add(result.openOrders);
   }
   const terminal = result.openOrders.find(order => order.terminal);
-  // Only a lone zero-fill maker cancellation needs the simultaneous risk
-  // snapshot. Preserve the original failure and retry rules for other lists.
-  // readList filters untracked contracts. Uniqueness must hold before that filter.
-  if (terminal && (!Array.isArray(open) || open.length !== 1 || terminal.venue !== 'GATE' || terminal.tif !== 'POC' ||
+  // A split maker must retain vetoes even alongside a stale terminal.
+  // Other paths only keep a snapshot for a lone zero-fill cancellation,
+  // with uniqueness checked before readList filters unrelated contracts.
+  if (terminal && !auditTerminal && (!Array.isArray(open) || open.length !== 1 || terminal.venue !== 'GATE' || terminal.tif !== 'POC' ||
       terminal.side !== 'BUY' || terminal.reduceOnly || terminal.status !== 'CANCELLED' || terminal.filled !== '0')) {
     throw new TerminalOpenOrdersError(user, result.openOrders);
   }
@@ -675,13 +718,51 @@ function parsePositions(result: PositionFields, positions: unknown, user: string
         check(limit.symbol === row.symbol);
         let parsedTiers;
         try { parsedTiers = parseTiers(limit.tiers); }
-        catch { throw new Error('CrossEx 持仓专属风险档位无效'); }
+        catch { throw new AccountDataError('CrossEx 持仓专属风险档位无效'); }
         result.risksBySymbol![sym] = parsedTiers;
         if (isLegacy) result.risks[venue] = parsedTiers;
       }
     }
   }
   return { identities, positionUpdates, identitiesBySymbol };
+}
+
+// Only absent evidence may be re-read. Inspect every sibling even after a
+// missing field, so a simultaneous ownership, debt or margin veto wins.
+function inspectSingleUsdt(account: Row, user: string, equity: string, initial: string, maintenance: string): AssetIssue | undefined {
+  const issue = (detail: string, retryable = false) => ({ reason: '单一 USDT 核验失败，accounts.assets ' + detail, retryable });
+  const assets = account.assets;
+  if (!cleanMakerFields(account)) return issue('所属账户带错误或拒绝标记');
+  if (assets == null) return issue('列表缺失', true);
+  if (!Array.isArray(assets)) return issue('列表格式无效');
+  if (!assets.length) return issue('列表为空，缺少资产行', true);
+  if (assets.length !== 1) return issue('存在多条资产记录');
+  const asset = assets[0];
+  if (!isRecord(asset)) return issue('资产行格式无效');
+  const missing: string[] = [], conflicts: string[] = [];
+  if (!cleanMakerFields(asset)) conflicts.push('资产行带错误或拒绝标记');
+  if (asset.user_id != null && asset.user_id !== user) conflicts.push('user_id 与专户不符');
+  for (const [key, expected] of Object.entries({ coin: 'USDT', exchange_type: 'CROSSEX' })) {
+    if (asset[key] == null) missing.push(key);
+    else if (asset[key] !== expected) conflicts.push(key + ' 与专户不符');
+  }
+  const amounts = {
+    price: '1', equity, futures_initial_margin: initial, futures_maintenance_margin: maintenance,
+    borrowing_initial_margin: '0', borrowing_maintenance_margin: '0', liability: '0',
+  };
+  for (const [key, expected] of Object.entries(amounts)) {
+    if (asset[key] == null) { missing.push(key); continue; }
+    const value = usable(() => amount(asset[key]));
+    if (value === undefined) conflicts.push(key + ' 格式无效');
+    else if (value !== expected) {
+      const reason = key === 'price' ? ' 不等于 1' : key === 'liability' || key.startsWith('borrowing_') ? ' 非零' : ' 与账户总额不符';
+      conflicts.push(key + reason);
+    }
+  }
+  if (conflicts.length || missing.length) {
+    const details = missing.length ? [...conflicts, missing.join('、') + ' 缺失'] : conflicts;
+    return issue(details.join('，'), !conflicts.length);
+  }
 }
 
 function completeAccount(result: Account, account: Row, user: string, initial: string, maintenance: string, terminal: Order | undefined,
@@ -713,13 +794,8 @@ function completeAccount(result: Account, account: Row, user: string, initial: s
       result.assetPrices = prices;
     }
   }
-  const asset = Array.isArray(account.assets) && account.assets.length === 1 ? account.assets[0] : undefined;
-  const singleUsdt = isRecord(asset) && asset.coin === 'USDT' && asset.exchange_type === 'CROSSEX' &&
-    (asset.user_id == null || asset.user_id === user) && usable(() =>
-      amount(asset.price) === '1' && amount(asset.equity) === result.equity &&
-      amount(asset.futures_initial_margin) === initial && amount(asset.futures_maintenance_margin) === maintenance &&
-      [asset.borrowing_initial_margin, asset.borrowing_maintenance_margin, asset.liability].every(x => amount(x) === '0')) === true;
-  makerBases.set(result, { singleUsdt, positions: identities, positionUpdates, positionsBySymbol: identitiesBySymbol });
+  const assetIssue = inspectSingleUsdt(account, user, result.equity, initial, maintenance);
+  makerBases.set(result, { singleUsdt: !assetIssue, assetIssue, positions: identities, positionUpdates, positionsBySymbol: identitiesBySymbol });
   if (terminal) throw new TerminalOpenOrdersError(user, result.openOrders, result);
   return result;
 }
@@ -1047,8 +1123,9 @@ export function createClient(credentials: Credentials, fetchImpl: typeof fetch =
         (orderId && 'orderId' in watch && watch.orderId && orderId !== watch.orderId)) throw new OrderEvidence(true);
   }
   async function request(method: 'GET' | 'POST' | 'DELETE', path: string, query = '', payload?: Row,
-    timeoutMs = 6000, allowUnparsed = false): Promise<HttpReply & { headers: Headers }> {
+    timeoutMs = 6000, allowUnparsed = false): Promise<HttpReply & { headers: Headers; source?: ReadSource }> {
     const write = method !== 'GET';
+    const source = write ? undefined : readSource(path);
     const body = payload ? JSON.stringify(payload) : undefined;
     const timestamp = String(Math.floor(Date.now() / 1000));
     const signed = gateAuthHeaders({ apiKey: key, apiSecret: secret }, { method, path: PREFIX + path, query, body, timestamp });
@@ -1074,23 +1151,24 @@ export function createClient(credentials: Credentials, fetchImpl: typeof fetch =
           }
         } : undefined,
       });
-      return { ...reply, headers };
+      return { ...reply, headers, source };
     } catch (error) {
       if (write && error instanceof VenueError && error.kind === 'not-sent') {
         throw new OrderRejected('CrossEx 发送前检查未通过，请求未发出');
       }
       if (write) throw new Error('CrossEx 写入结果未知，请按原请求核对');
-      if (received === 401 || received === 403) throw new ReadFailure('CrossEx 鉴权失败，请检查密钥、权限与 IP 白名单', true);
-      throw new ReadFailure('CrossEx 读取超时或连接异常', false, received === undefined || transientReadStatus(received));
+      if (received === 401 || received === 403) throw new ReadFailure('CrossEx 鉴权失败，请检查密钥、权限与 IP 白名单', true, false, source);
+      throw new ReadFailure('CrossEx 读取超时或连接异常', false, received === undefined || transientReadStatus(received),
+        source, received === undefined ? 'network' : received === 200 ? 'invalid' : 'http');
     }
   }
 
-  function dataOf({ data, status }: HttpReply, write = false): unknown {
-    if (!write && (status === 401 || status === 403)) throw new ReadFailure('CrossEx 鉴权失败，请检查密钥、权限与 IP 白名单', true);
-    if (!write && status === 200 && data === undefined) throw new ReadFailure('CrossEx 读取超时或连接异常');
+  function dataOf({ data, status, source }: HttpReply & { source?: ReadSource }, write = false): unknown {
+    if (!write && (status === 401 || status === 403)) throw new ReadFailure('CrossEx 鉴权失败，请检查密钥、权限与 IP 白名单', true, false, source);
+    if (!write && status === 200 && data === undefined) throw new ReadFailure('CrossEx 读取超时或连接异常', false, false, source, 'invalid');
     if (status === 200 || (write && status === 202)) return data;
     if (write) throw new Error('CrossEx 写入结果未知，请按原请求核对');
-    throw new ReadFailure('CrossEx 查询失败，请检查账户与权限', false, transientReadStatus(status));
+    throw new ReadFailure('CrossEx 查询失败，请检查账户与权限', false, transientReadStatus(status), source, 'http');
   }
   const get = async (path: string, query?: string) => dataOf(await request('GET', path, query));
   async function post(path: 'orders' | 'positions/leverage', payload: Row, watch?: EvidenceWatch) {
@@ -1120,7 +1198,7 @@ export function createClient(credentials: Credentials, fetchImpl: typeof fetch =
     observe(watch, data, 'detail');
     if (status === 200) return reply;
     if (orderSignal(data)) throw new OrderEvidence();
-    if (status === 401 || status === 403) throw new ReadFailure('CrossEx 鉴权失败，请检查密钥、权限与 IP 白名单', true);
+    if (status === 401 || status === 403) throw new ReadFailure('CrossEx 鉴权失败，请检查密钥、权限与 IP 白名单', true, false, reply.source);
     if ([400, 404, 422].includes(status) && isRecord(data) && data.label === 'TRADE_ORDER_NOT_FOUND_ERROR' &&
         Object.keys(data).every(key => key === 'label' || key === 'message' || key === 'detail')) return null;
     if (transientReadStatus(status) && (absent(data) || (isRecord(data) && !Object.keys(data).length))) dataOf(reply);
@@ -1208,7 +1286,8 @@ export function createClient(credentials: Credentials, fetchImpl: typeof fetch =
           result[k] = single[k];
           return;
         }
-        if (mandatory) check(false, `未取得 CrossEx ${k} 实时杠杆，请核对账户设置`);
+        if (mandatory) checkAccount(false, '未取得 CrossEx positions/leverage 实时杠杆，请核对账户设置',
+          '未能读取组合两腿实时杠杆，请刷新核对');
       } catch (error) {
         if (mandatory) throw error;
       }
@@ -1272,6 +1351,7 @@ export function createClient(credentials: Credentials, fetchImpl: typeof fetch =
     async account(watch, expected) {
       bound(watch);
       const at = Date.now();
+      const auditMaker = !!expected && splitKoruOpen(expected.plan) && usesKoruOpenRecovery(expected.plan);
       const leverageSyms = resolveTracked();
       const requiredLevs = resolveRequired();
       const trackedSet = new Set(isWildcardTracked() ? ['*'] : leverageSyms);
@@ -1286,19 +1366,25 @@ export function createClient(credentials: Credentials, fetchImpl: typeof fetch =
         // The full parser cannot run on a partial read. Preserve independent vetoes from
         // successful siblings, even when the failed GET finishes first.
         const [open, balance, positions, limits] = await Promise.allSettled([orders!, funds!, holdings, levels]);
-        const veto: ReadVeto = { risks: {} };
-        if (open.status === 'fulfilled') check(Array.isArray(open.value) && !open.value.length, 'CrossEx 仍有挂单，请先核对');
+        const veto: ReadVeto = {
+          risks: {},
+          onlyBalanceMissing: balance.status === 'rejected' && open.status === 'fulfilled' &&
+            positions.status === 'fulfilled' && limits.status === 'fulfilled',
+        };
+        if (open.status === 'fulfilled') {
+          check(Array.isArray(open.value) && !open.value.length, 'CrossEx 仍有挂单，请先核对');
+          if (expected && truncatedOpenOrders.has(open.value)) {
+            throw new ReadFailure('CrossEx 列表不完整或格式异常', false, false, 'open_orders', 'pagination');
+          }
+        }
         if (balance.status === 'fulfilled') {
           const b = balance.value;
-          check(isRecord(b) && (!uid || b.user_id === uid) && b.position_mode === 'SINGLE' &&
-            (b.account_mode === 'CROSS_EXCHANGE' || b.exchange_type === 'CROSSEX') &&
-            (absent(b.account_mode) || b.account_mode === 'CROSS_EXCHANGE') &&
-            (absent(b.exchange_type) || b.exchange_type === 'CROSSEX') &&
-            cmp(amount(b.available_margin), '0') > 0 &&
-            (amount(b.maintenance_margin, 'nonnegative') === '0' || cmp(amount(b.maintenance_margin_rate), '1') > 0) &&
-            (amount(b.initial_margin, 'nonnegative') === '0' || cmp(amount(b.initial_margin_rate), '1') >= 0),
-          '账户或计划状态已变化，已暂停');
-          veto.available = amount(b.available_margin);
+          checkAccount(isRecord(b), 'CrossEx accounts 响应格式无效');
+          const { user, equity, initial, maintenance, available, openBlocked } = parseBalance(b, uid);
+          if (openBlocked) throw new AccountDataError(openBlocked);
+          checkAccount(cmp(available, '0') > 0, 'CrossEx accounts.available_margin 不足');
+          veto.available = available;
+          if (auditMaker) veto.assetIssue = inspectSingleUsdt(b, user, equity, initial, maintenance);
         }
         if (positions.status === 'fulfilled' && expected) {
           const p = expected.plan;
@@ -1307,8 +1393,13 @@ export function createClient(credentials: Credentials, fetchImpl: typeof fetch =
             positions: { GATE: '0', BINANCE: '0', OKX: '0' }, positionsBySymbol: {}, leverage,
             risks: veto.risks, risksBySymbol: {},
           };
-          parsePositions(observed, positions.value, id(uid), trackedSet,
-            { [symbol('GATE')]: p.gateLeverage, [symbol(p.short)]: p.shortLeverage });
+          veto.positions = parsePositions(observed, positions.value, id(uid), trackedSet,
+            { [symbol('GATE')]: p.gateLeverage, [symbol(p.short)]: p.shortLeverage }).identities;
+          if (auditMaker) {
+            veto.positionVersion = Object.keys(veto.positions).length
+              ? createHash('sha256').update(JSON.stringify(LEGACY_VENUES.map(v => veto.positions![v]))).digest('hex')
+              : 'flat';
+          }
           for (const v of LEGACY_VENUES) {
             check(cmp(observed.positions[v], expected.owned[v]) === 0, '实际持仓与本模块成交不符，禁止操作外部仓位');
             const max = observed.positionMaxLeverage?.[v];
@@ -1323,13 +1414,15 @@ export function createClient(credentials: Credentials, fetchImpl: typeof fetch =
           check(cmp(amount(limits.value[symbol('GATE')]), p.gateLeverage) === 0 &&
             cmp(amount(limits.value[symbol(p.short)]), p.shortLeverage) === 0, '实际杠杆已变化，请重新预览');
         }
-        readVetoes.set(error, veto);
-        throw error;
+        const failure = veto.assetIssue && !veto.assetIssue.retryable
+          ? new ReadFailure('CrossEx 返回数据缺失或异常，无法确认结果', false, false, 'accounts', 'asset') : error;
+        readVetoes.set(failure, veto);
+        throw failure;
       });
       const [open, balance] = pair as unknown[];
       let account: Account;
       try {
-        account = parseAccount(at, uid ?? watch?.uid, balance, positions, open, leverage, trackedSet, requiredLevs);
+        account = parseAccount(at, uid ?? watch?.uid, balance, positions, open, leverage, trackedSet, requiredLevs, auditMaker);
       } catch (error) {
         if (error instanceof TerminalOpenOrdersError && watch) capturedLists.set(error.openOrders, watch);
         throw error;

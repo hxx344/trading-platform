@@ -460,6 +460,9 @@ test('KORU 分批开仓双 FOK 查单超时仅重查同一受理号，核不清�
     const job = (await f.read()).job!;
     assert.deepEqual(ids, Array(Math.min(fail + 1, 3)).fill('1'));
     assert.equal(job.status, fail === 1 ? 'running' : 'review');
+    assert.match(job.pushChecks?.[0]?.reason ?? '', /Gate FOK 原号核对.*读取超时/);
+    assert.match(job.pushChecks![0].result, fail === 1 ? /第 2 次查询核实原号终态/ : /原号复查中止/);
+    assert.doesNotMatch(JSON.stringify(job.pushChecks), /offline/);
     assert.equal(f.orders.length, fail === 1 ? 2 : 1);
     assert.equal(job.pending?.text, fail === 1 ? undefined : f.orders[0].text);
   }

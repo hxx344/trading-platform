@@ -1,7 +1,7 @@
 import { randomBytes, randomUUID } from 'node:crypto';
 import { ContractError } from '../contracts.ts';
 import {
-  CancelReplyError, completeOpenOrderList, makerBase, OrderEvidence, OrderRejected, POST_ONLY_REJECTION, ReadFailure, TerminalOpenOrdersError,
+  CancelReplyError, completeOpenOrderList, makerBase, OrderEvidence, OrderRejected, POST_ONLY_REJECTION, ReadFailure, readVeto, TerminalOpenOrdersError,
 } from './client.ts';
 import { capturePush, FULL_FILL_TIME_SKEW_MS, rememberEvidence, validateReport, watchEvidence } from './evidence.ts';
 import type { Runtime } from './execution.ts';
@@ -9,7 +9,7 @@ import { D, matched, requireCurrent, requireOwned, requirePlan } from './guards.
 import { conflict, emptyEvidence, venues, type Ledger } from './ledger.ts';
 import { makerState, MAX_MAKER_RECONNECTS, recheckMakerGroup, type PushFault } from './maker-state.ts';
 import { MarketMoved } from './maker-market.ts';
-import { canRepeatIdleRead, openReadCheck } from './open-retry.ts';
+import { canRepeatIdleRead, executionReason, openReadCheck } from './open-retry.ts';
 import { InvalidOpenProtection, type Market, type Quote } from './market.ts';
 import { intentSymbol, isLegacyVenue, legacyKoruSymbol, splitKoruOpen } from './pair.ts';
 import { canReconnect, privateFailureMessage } from './private-stream.ts';
@@ -179,12 +179,8 @@ class StaleSettledOpenOrderError extends Error {}
 
 function trackingFailure(error: unknown) {
   // Only local contract messages and fixed categories belong in the job log.
-  const reason = error instanceof ContractError ? error.message
-    : error instanceof TerminalOpenOrdersError ? '挂单列表与委托终态不符'
-    : error instanceof OrderEvidence ? '委托身份或成交证据不符'
-    : error instanceof ReadFailure && error.auth ? '专户读取鉴权失败'
-    : '专户读取失败或返回数据无效';
-  return conflict('跟踪核仓时，' + reason);
+  const reason = executionReason(error, '专户读取失败或返回数据无效');
+  return conflict(reason.startsWith('跟踪核仓时，') ? reason : '跟踪核仓时，' + reason);
 }
 
 // Only exact, authenticated order reports authorize changes to owned quantities.
@@ -267,6 +263,7 @@ async function readOrder(rt: Runtime, slot: Slot, identified?: (order: Order) =>
 class SupersededOpen extends Error {}
 interface DrainMark { floor: string; trades: number; settled: number }
 interface LiveDrain {
+  inspectFallback(snapshot?: Account, error?: unknown): void;
   pushed?(): Order | undefined;
   cancel(id: string): void;
   inFlight(): Promise<void> | undefined;
@@ -331,7 +328,11 @@ async function finishOrder(rt: Runtime, slot: Slot, cancelSent = false, live?: L
         // A missing detail endpoint need not strand a live maker. Only a full private
         // open-order identity is sufficient for DELETE, never for credit or settlement.
         const watch = watchEvidence(rt.book)!;
-        const snapshot = await rt.client().account(watch).catch(() => null);
+        const snapshot = await rt.client().account(watch, openReadCheck(rt)).catch(cause => {
+          live?.inspectFallback(undefined, cause);
+          return null;
+        });
+        if (snapshot) live?.inspectFallback(snapshot);
         if (snapshot?.uid === watch.uid && snapshot.at <= rt.now() && rt.now() - snapshot.at < 6000) {
           rememberEvidence(watch, snapshot.openOrders);
           const found = snapshot.openOrders.filter(o => !o.terminal && sameMaker(watch.intent, o, watch.orderId));
@@ -460,7 +461,9 @@ async function liveAccount(
   // their vetoes before retrying. This snapshot never authorizes a new order.
   const stale = (snapshot?: Account) => {
     if (requireAllSymbols) {
-      if (!snapshot || !makerBase(snapshot)?.singleUsdt) throw conflict('挂单滞留且缺少可核实的专户风险快照');
+      if (!snapshot || !makerBase(snapshot)?.singleUsdt) {
+        throw conflict((snapshot && makerBase(snapshot)?.assetIssue?.reason) || '挂单滞留且缺少可核实的专户风险快照');
+      }
       requireOwned(book.state, { ...snapshot, openOrders: [] }, rt.now());
       refresh?.(snapshot);
     }
@@ -468,7 +471,7 @@ async function liveAccount(
   };
   let a: Account;
   try {
-    a = await rt.client().account(watch, maker ? undefined : openReadCheck(rt));
+    a = await rt.client().account(watch, openReadCheck(rt));
   } catch (error) {
     if (error instanceof TerminalOpenOrdersError) {
       if (requireAllSymbols && !completeOpenOrderList(error.openOrders)) throw conflict('专户挂单列表含其他合约，请核对委托');
@@ -586,6 +589,7 @@ async function confirmedAccount(
   settled?: ReadonlyMap<string, SettledOrder>,
   beforeRead?: () => number | undefined,
   requireAllSymbols = false,
+  beforeRetry?: (error: ReadFailure) => void,
 ) {
   const positionDelays = [0, 150, 350] as const;
   let posAttempt = 0;
@@ -599,6 +603,7 @@ async function confirmedAccount(
     } catch (error) {
       // Only retry an idle read. Never delay withdrawal of a live order.
       if (!maker && !requireAllSymbols && networkAttempt < 2 && canRepeatIdleRead(rt, error)) {
+        if (error instanceof ReadFailure) beforeRetry?.(error);
         await rt.pause(++networkAttempt * 250);
         if (rt.stopping() || rt.book.state.job?.status !== 'running') throw error;
         continue;
@@ -688,6 +693,10 @@ export async function executeMaker(rt: Runtime, initialPrice: Pricing, initialGu
   let pushCheckStage = '余单核实';
   let checking: PushFault | undefined;
   let deferredFailure: PushFault | undefined;
+  const auditAssets = openRecovery && split && !!link;
+  function noteFailure(reason: string) {
+    if (!checking && !fast?.pushFault) deferredFailure ??= { at: now(), reason };
+  }
   const localCancels = new Set<string>();
   let prematureCancel = false;
   function recordPush(fault: PushFault, result: string, start = false) {
@@ -708,6 +717,16 @@ export async function executeMaker(rt: Runtime, initialPrice: Pricing, initialGu
     checking = start ? fault : undefined;
   }
   let recoveryVeto = '';
+  // Enter the same original-ID barrier as a delayed private report. The
+  // diagnostic write cannot prevent cancellation or authorize a new order.
+  function requestAccountCheck(id: string | undefined, reason: string) {
+    if (!id || recoveryVeto || missingCancelId || disconnected || !fast?.requestAccountCheck(id, reason)) {
+      noteFailure(reason);
+      throw conflict(reason);
+    }
+    try { recordPush(fast.pushFault!, '核仓复查未完成', true); }
+    catch { recoveryVeto = '核仓复查记录写入失败'; }
+  }
   // This candidate ends the batch. It never clears a veto or authorizes a repost.
   let missingCancelId: string | undefined;
   const readFailure = (stage: 'Gate 挂单跟踪' | 'Gate 撤单复查' | 'Gate 撤单期间补查' | '对冲单核对',
@@ -715,7 +734,7 @@ export async function executeMaker(rt: Runtime, initialPrice: Pricing, initialGu
     if (recoveryVeto) return;
     recoveryVeto = stage + '时' + detail;
     if (openRecovery && split && !fast?.pushFault) {
-      deferredFailure = { at: now(), reason: recoveryVeto };
+      noteFailure(recoveryVeto);
     }
   };
   let ordersPlaced = 0, lastPlacedAt = 0, lastChaseAt = 0, entryBounces = 0;
@@ -844,15 +863,56 @@ export async function executeMaker(rt: Runtime, initialPrice: Pricing, initialGu
     }
   }
 
+  function inspectAsset(a: Account, stage: string) {
+    if (!auditAssets) return;
+    const issue = makerBase(a)?.assetIssue;
+    if (!issue) return;
+    const reason = stage + '时，' + issue.reason + (a.openBlocked ? '，' + a.openBlocked : '');
+    if (issue.retryable && completeOpenOrderList(a.openOrders)) return reason;
+    noteFailure(reason);
+    throw conflict(reason);
+  }
+
+  async function idleSnapshot(stage: string, previous: Account['positions'], start: Account['positions'], strict: boolean) {
+    let raw: Account | undefined;
+    let missing: string | undefined;
+    let readFailure: string | undefined;
+    const a = await confirmedAccount(rt, null, previous, undefined, (acc, readStart) => {
+      raw = acc;
+      fast?.checkRest(acc, readStart);
+      // A cancel-not-found with a proven full fill still needs the account
+      // check below. Preserve its risk denial as a pause once ownership agrees.
+      if (auditAssets && missingCancelId && acc.openBlocked) {
+        const detail = makerBase(acc)?.assetIssue?.reason;
+        recoveryVeto ||= acc.openBlocked + (detail ? '，' + detail : '');
+        noteFailure(recoveryVeto);
+        return;
+      }
+      missing = inspectAsset(acc, stage);
+      if (missing) {
+        // Never turn a lagging position or a stale list into ownership proof.
+        if (acc.openOrders.length || strict || interrupted()) throw conflict(missing);
+        requireOwned(book.state, acc, now());
+      }
+    }, start, settledInBatch, () => fast?.debitCount, strict, error => {
+      const partial = readVeto(error);
+      if (auditAssets && partial?.positions) fast!.checkPartialPositions(partial.positions);
+      readFailure ??= stage + '时，' + executionReason(error, '账户读取失败');
+    });
+    fast?.guard();
+    if (readFailure && !missing) {
+      recordPush({ at: now(), reason: readFailure }, '补读通过，已核实挂单与双腿实仓');
+    }
+    if (missing) {
+      requestAccountCheck(link?.lastGroup[0]?.id, missing);
+      return checkLatePush(fast!.pushFault!);
+    }
+    return { a, raw };
+  }
   async function readIdleAccount(previous: Account['positions'], start: Account['positions'] = batchStartOwned) {
     for (let attempt = 0; attempt < 3; attempt++) {
       const version = fast?.revision;
-      let raw: Account | undefined;
-      const a = await confirmedAccount(rt, null, previous, undefined, (acc, readStart) => {
-        raw = acc;
-        fast?.checkRest(acc, readStart);
-      }, start, settledInBatch, () => fast?.debitCount, pushChecks > 0);
-      fast?.guard();
+      const { a, raw } = await idleSnapshot('重挂核仓', previous, start, pushChecks > 0);
       if (version === fast?.revision) {
         if (raw) fast?.resetBase(raw, false, version);
         return { a, version: fast?.revision };
@@ -984,13 +1044,43 @@ export async function executeMaker(rt: Runtime, initialPrice: Pricing, initialGu
           book.evidence.pendingPositive || trades().length || needsLookup() || error.openOrders.length !== 1) throw error;
       const [row] = error.openOrders, snapshot = error.riskSnapshot;
       if (!snapshot || snapshot.uid !== book.state.binding?.uid || snapshot.openOrders !== error.openOrders ||
+          !completeOpenOrderList(error.openOrders) ||
           row.id !== verified.id || !fast.matchesCancelPush(row)) throw error;
       // Keep all risk/identity vetoes. The account cannot refresh a budget,
       // count as an empty list, or enter the settled-order retry path yet.
       fast.checkRest(snapshot);
-      fast.audit(snapshot);
       requireOwned(book.state, { ...snapshot, openOrders: [] }, now());
       listedCancel = row;
+      auditTracking(snapshot, true);
+    }
+    function auditTracking(a: Account, interrupted: boolean) {
+      const missing = inspectAsset(a, '跟踪核仓');
+      if (!missing) {
+        if (interrupted) fast?.audit(a);
+        return;
+      }
+      requestAccountCheck(verified?.id, missing);
+      withdraw('risk');
+    }
+    function interruptedReadFailure(error: unknown) {
+      const failure = trackingFailure(error);
+      const partial = error instanceof ReadFailure && error.transient && readVeto(error);
+      if (auditAssets && partial && error instanceof ReadFailure && error.source === 'accounts' &&
+          partial.onlyBalanceMissing && partial.positions && !Object.keys(partial.risks).length &&
+          verified && !verified.terminal && !needsLookup() && !trades().length && !book.evidence.pendingPositive &&
+          !book.evidence.pendingConflict && !book.evidence.pendingIdentityConflict && matched(book.state.owned, plan.short)) {
+        try {
+          fast!.checkPartialPositions(partial.positions);
+          requestAccountCheck(verified.id, failure.message);
+          withdraw('risk');
+          return;
+        } catch (cause) {
+          noteFailure(failure.message);
+          throw cause;
+        }
+      }
+      noteFailure(failure.message);
+      throw failure;
     }
     function startCancel(id: string) {
       if (sendingCancel || cancelInFlight) return;
@@ -1046,8 +1136,33 @@ export async function executeMaker(rt: Runtime, initialPrice: Pricing, initialGu
         startCancel(verified.id);
       }
     };
-    const lost = (stage: 'Gate 挂单跟踪' | 'Gate 撤单期间补查' = 'Gate 挂单跟踪') => {
-      readFailure(stage); disconnected = true; withdraw('lost');
+    function lookupFailure(stage: 'Gate 挂单跟踪' | 'Gate 撤单期间补查' | 'Gate 撤单复查' | '对冲单核对', error: unknown) {
+      const detail = error instanceof MissingOriginal ? '原号暂未查到' :
+        error instanceof ReadFailure ? error.auth ? '原单查询鉴权失败' :
+          error.transient ? '原单查询超时或连接异常' + (error.reason === 'http' ? '（HTTP 临时错误）' : '') : '原单读取失败' :
+        error instanceof OrderEvidence ? '原单身份或回报字段异常' : '原单查询或回报核验异常';
+      const e = book.evidence;
+      const hedge = stage === '对冲单核对';
+      const gateId = hedge ? verified?.id : e.pendingId;
+      const live = hedge ? book.iocEvidence : e;
+      if (auditAssets && !recoveryVeto && !missingCancelId && !disconnected &&
+          (stage !== 'Gate 撤单复查' || firstCancelAt !== undefined) &&
+          gateId && live?.pendingId && !live.pendingConflict && !live.pendingIdentityConflict &&
+          !e.pendingConflict && !e.pendingIdentityConflict && !book.blocked &&
+          (error instanceof MissingOriginal || (error instanceof ReadFailure && error.transient && !error.auth)) &&
+          fast?.requestOrderCheck(gateId, stage + '时' + detail)) {
+        if (!checking && fast.pushFault) {
+          try { recordPush(fast.pushFault, '原单复查未完成', true); }
+          catch { recoveryVeto = '原单复查记录写入失败'; }
+        }
+        return;
+      }
+      readFailure(stage, detail);
+    }
+    const lost = (stage: 'Gate 挂单跟踪' | 'Gate 撤单期间补查' = 'Gate 挂单跟踪', error?: unknown) => {
+      lookupFailure(stage, error);
+      if (recoveryVeto) disconnected = true;
+      withdraw('lost');
     };
 
     const checkTicker = () => {
@@ -1177,7 +1292,14 @@ export async function executeMaker(rt: Runtime, initialPrice: Pricing, initialGu
           maker,
           previous,
           advanced,
-          (acc, readStart) => fast?.checkRest(acc, readStart),
+          (acc, readStart) => {
+            fast?.checkRest(acc, readStart);
+            const issue = inspectAsset(acc, '对冲核仓');
+            if (issue) {
+              noteFailure(issue);
+              throw conflict(issue);
+            }
+          },
           marketHedge && fast ? orderBase.positions : undefined,
           settledInBatch,
           () => fast?.debitCount,
@@ -1305,7 +1427,9 @@ export async function executeMaker(rt: Runtime, initialPrice: Pricing, initialGu
           const ack = await send(rt, 'ioc', hedgeIntent, guardHedge);
           if (!ack) recoveryVeto ||= '对冲写入回执不明';
           const confirmedIoc = ack && fast ? await fast.waitReport('ioc', 65) : undefined;
-          const result = await finishOrder(rt, 'ioc', false, undefined, confirmedIoc, recordSettled, () => readFailure('对冲单核对'));
+          const result = await finishOrder(rt, 'ioc', false, undefined, confirmedIoc, recordSettled,
+            error => lookupFailure('对冲单核对', error));
+          if (fast?.pushFault && !withdrawing) withdraw('risk');
           fast?.credit(result);
           if (!new D(result.filled).eq(qty)) {
             throw conflict((marketHedge ? '市价对冲' : 'IOC') + ' 未足额成交，已停止追单，请核对残腿');
@@ -1379,8 +1503,8 @@ export async function executeMaker(rt: Runtime, initialPrice: Pricing, initialGu
             // 部成紧跟撤单终态时推送不能直接入账。按原号并行查证，每次新证据最多查一次。
             if (!pushed && needsLookup() && (!lastLookup || changed(lastLookup))) {
               lastLookup = markDrain();
-              // 与常规跟踪查单失败同路。继续核清并对冲，开平仓都禁止本批自动续挂。
-              try { pushed = await lookupOrder(rt, 'pending'); } catch { lost('Gate 撤单期间补查'); }
+              // 仍先核实成交与对冲，分批开仓的临时查询故障须再通过原号复查。
+              try { pushed = await lookupOrder(rt, 'pending'); } catch (error) { lost('Gate 撤单期间补查', error); }
               if (trackingError || rt.stopping()) break;
             }
             if (!pushed || new D(pushed.filled).lt(requiredFill()) || !link?.prices.hedge(plan)) {
@@ -1401,6 +1525,24 @@ export async function executeMaker(rt: Runtime, initialPrice: Pricing, initialGu
           const failures: unknown[] = [];
           final = await finishOrder(rt, 'pending', !!cancellation, {
             cancel: startCancel, inFlight: () => cancelInFlight, needsLookup, wait: waitForFill,
+            inspectFallback(snapshot, error) {
+              // A list can identify a live order for defensive cancellation.
+              // It cannot silently replace a second failed detail request.
+              if (!auditAssets) return;
+              try {
+                if (!snapshot) throw error;
+                fast!.checkRest(snapshot);
+                fast!.audit(snapshot);
+                if (snapshot.openOrders.length !== 1 || !completeOpenOrderList(snapshot.openOrders) ||
+                    !sameMaker(maker, snapshot.openOrders[0], book.evidence.pendingId)) {
+                  throw conflict('撤单备用查询未确认唯一原单');
+                }
+                link?.inspectList?.(snapshot.openOrders, false, snapshot);
+                requireOwned(book.state, { ...snapshot, openOrders: [] }, now());
+              } catch (cause) {
+                recoveryVeto += (recoveryVeto ? '，' : '') + '撤单备用查询时，' + executionReason(cause, '专户快照无效');
+              }
+            },
             validate(o) { checkCancelRace(o); validateObserved(o); fast?.credit(o); },
             pushed: () => more() ? fast?.report('pending') : undefined,
             mark: markDrain, changed, settled: () => cancelSettled,
@@ -1411,27 +1553,7 @@ export async function executeMaker(rt: Runtime, initialPrice: Pricing, initialGu
               if (gap(book.state).gt(0)) exposedAt ??= checkedAt;
               try { await hedge(); } catch (error) { failures.push(error); }
             },
-          }, undefined, recordSettled, error => {
-            if (!openRecovery || !split) return readFailure('Gate 撤单复查');
-            const detail = error instanceof MissingOriginal ? '原号暂未查到' :
-              error instanceof ReadFailure ? error.auth ? '原单查询鉴权失败' :
-                error.transient ? '原单查询超时或连接异常' : '原单读取失败' :
-              error instanceof OrderEvidence ? '原单身份或回报字段异常' : '原单回报与已见证据不符或查询未确认';
-            const e = book.evidence;
-            if (!recoveryVeto && !missingCancelId && firstCancelAt !== undefined && e.pendingId && !e.pendingConflict &&
-                !e.pendingIdentityConflict && !book.blocked && (error instanceof MissingOriginal ||
-                (error instanceof ReadFailure && error.transient && !error.auth)) &&
-                fast?.requestOrderCheck(e.pendingId, 'Gate 撤单复查时' + detail)) {
-              // A failed diagnostic commit vetoes further opening, never
-              // the original-ID lookup, cancellation or exposure accounting.
-              if (!checking && fast.pushFault) {
-                try { recordPush(fast.pushFault, '原单复查未完成', true); }
-                catch { recoveryVeto = '原单复查记录写入失败'; }
-              }
-              return;
-            }
-            readFailure('Gate 撤单复查', detail);
-          }, priorCancelAt);
+          }, undefined, recordSettled, error => lookupFailure('Gate 撤单复查', error), priorCancelAt);
           if (failures.length) throw failures[0];
         } else {
           try {
@@ -1470,7 +1592,7 @@ export async function executeMaker(rt: Runtime, initialPrice: Pricing, initialGu
             recordGateCapacity(report.filled, report.average);
             if (report.terminal) final = report;
           } catch (error) {
-            if (!(error instanceof SupersededOpen)) lost();
+            if (!(error instanceof SupersededOpen)) lost('Gate 挂单跟踪', error);
             continue;
           } finally { fetched = undefined; }
         }
@@ -1519,18 +1641,28 @@ export async function executeMaker(rt: Runtime, initialPrice: Pricing, initialGu
             if (!interruptedRead && !observeAccount(a)) requireOwned(book.state, a, now());
             return a;
           });
-          const tracking = Promise.all([link ? link.prices.read(market, plan) : market.read(plan.short, true), account]);
-          const result = await Promise.race([interrupted, tracking]).finally(() => { wake = undefined; });
+          const trackingPrices = link ? link.prices.read(market, plan) : market.read(plan.short, true);
+          const tracking = Promise.all([trackingPrices, account]);
+          const result = await Promise.race([interrupted, tracking]).catch(async error => {
+            // A sibling quote failure must never be hidden behind an account retry.
+            withdraw('risk');
+            const [prices, owner] = await Promise.allSettled([trackingPrices, account]);
+            if (prices.status === 'rejected' || owner.status === 'fulfilled') throw error;
+            interruptedReadFailure(owner.reason);
+            return undefined;
+          }).finally(() => { wake = undefined; });
+          if (result === undefined) continue;
           if (!result) {
             const pushed = marketHedge && !withdrawing && needsLookup() && await fast?.waitIncrement();
             if ((nativeWithdrawal && fast) ||
                 (pushed && !withdrawing && new D(pushed.filled).gte(requiredFill()) && link?.prices.hedge(plan))) {
               interruptedRead = true;
               pendingTrack = account.then(a => {
-                fast!.audit(raw!);
                 checkInterrupted(a, before);
+                auditTracking(raw!, true);
               }, checkInterruptedCancel).catch(error => {
-                trackingError = trackingFailure(error);
+                try { interruptedReadFailure(error); }
+                catch (cause) { trackingError = cause instanceof ContractError ? cause : trackingFailure(cause); }
                 withdraw('risk');
               }).finally(() => { pendingTrack = undefined; });
               nextTrack = now() + trackCadence;
@@ -1539,13 +1671,19 @@ export async function executeMaker(rt: Runtime, initialPrice: Pricing, initialGu
             const query = needsLookup() && !withdrawing;
             if (query) checkedTrades = trades().length;
             const [prior, detail] = await Promise.allSettled([account, query ? lookupOrder(rt, 'pending') : undefined]);
-            if (prior.status === 'rejected') throw prior.reason;
+            if (prior.status === 'rejected') {
+              if (query) throw trackingFailure(prior.reason);
+              interruptedReadFailure(prior.reason);
+              continue;
+            }
             if (!needsLookup() || !withinMaker(rt, maker, prior.value)) requireOwned(book.state, prior.value, now());
-            if (detail.status === 'rejected') lost();
+            auditTracking(raw!, false);
+            if (detail.status === 'rejected') lost('Gate 挂单跟踪', detail.reason);
             else fetched = detail.value;
             continue;
           }
           const [prior, a] = result;
+          auditTracking(raw!, false);
           const m = link?.prices.latest(prior, plan) ?? prior;
           if (needsLookup() && withinMaker(rt, maker, a)) continue;
           requireOwned(book.state, a, now());
@@ -1684,19 +1822,9 @@ export async function executeMaker(rt: Runtime, initialPrice: Pricing, initialGu
       fast.guard();
       return;
     }
-    const account = await confirmedAccount(
-      rt,
-      null,
-      lastPrevious,
-      undefined,
-      (acc, readStart) => fast?.checkRest(acc, readStart),
-      batchStartOwned,
-      settledInBatch,
-      () => fast?.debitCount,
-      !!missingCancelId || !!fast?.pushFault || pushChecks > 0,
-    );
-    fast?.guard();
-    return account;
+    const { a } = await idleSnapshot('批末核仓', lastPrevious, batchStartOwned,
+      !!missingCancelId || !!fast?.pushFault || pushChecks > 0);
+    return a;
   }
 
   const interrupted = () => disconnected || rt.stopping() || (link && !fast?.streamHealthy) ||
@@ -1754,6 +1882,8 @@ export async function executeMaker(rt: Runtime, initialPrice: Pricing, initialGu
     const account = await confirmedAccount(rt, null, lastPrevious, undefined, (a, start) => {
       raw = a;
       fast!.checkRest(a, start);
+      const issue = inspectAsset(a, '专户复查');
+      if (issue) throw conflict(issue);
     }, batchStartOwned, settledInBatch, () => fast!.debitCount, true);
     checkTask();
     if (!raw || version !== fast.revision) throw new PauseMaker('复查核仓期间专户推送变化');
@@ -1769,6 +1899,7 @@ export async function executeMaker(rt: Runtime, initialPrice: Pricing, initialGu
     recordPush(fault, '第 ' + pushChecks + ' 次复查通过，原单、对冲、挂单和持仓已核实');
     pushCheckStage = '余单核实';
     refreshAfterReconnect = true;
+    return { a: account, raw };
   }
 
   async function handleInterruption(): Promise<MakerOutcome | undefined> {
@@ -2345,8 +2476,16 @@ export async function executeMaker(rt: Runtime, initialPrice: Pricing, initialGu
   } catch (error) {
     if (fast?.pushFault) {
       const result = error instanceof PauseMaker || error instanceof ContractError ? error.message :
-        pushCheckStage + (error instanceof ReadFailure && error.auth ? '鉴权失败' : '读取或校验失败') + '，未继续挂单';
+        pushCheckStage + '，' + executionReason(error, '读取或校验失败') + '，未继续挂单';
       recordPush(fast.pushFault, result);
+    }
+    if (auditAssets && !fast?.pushFault && !(error instanceof PauseMaker)) {
+      noteFailure(executionReason(error, '批内账户、行情或委托读取异常'));
+    }
+    if (deferredFailure) {
+      const cause = executionReason(error, '未通过核验，不自动续挂');
+      recordPush(deferredFailure, cause === deferredFailure.reason ? '核验失败，已停止追加委托' : cause);
+      deferredFailure = undefined;
     }
     if ((error instanceof PauseMaker || error instanceof InvalidOpenProtection) &&
         !book.state.job?.pending && !book.state.job?.ioc && matched(book.state.owned, plan.short)) {
@@ -2360,6 +2499,6 @@ export async function executeMaker(rt: Runtime, initialPrice: Pricing, initialGu
     rt.stopMaker = undefined;
     unsubPrices?.();
     disconnect();
-    if (deferredFailure) recordPush(deferredFailure, '未通过原单校验，不自动续挂');
+    if (deferredFailure) recordPush(deferredFailure, recoveryVeto || '未通过原单校验，不自动续挂');
   }
 }

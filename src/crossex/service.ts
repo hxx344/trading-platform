@@ -12,6 +12,7 @@ import { privateReads, rememberEvidence, watchEvidence } from './evidence.ts';
 import { computePairPricing, estimatePairBatchUsd, pickTierForNotional, reconcileGenericPending } from './generic-exec.ts';
 import { active, D, isFlat, matched, matchedPairPositions, parseBalanceStrategy, parsePlan, parseShort, parseSlippageBps, requireBalanceReady, requireCurrent, requireLeverageReady, requireOwned, requirePlan, requireTradingPair, residualInfo } from './guards.ts';
 import { analyzeCrossExHistory, type HistoryAnalysis } from './history.ts';
+import { executionReason, logCheck } from './open-retry.ts';
 import { createOpeningScan, OPENING_ORDER_LIMIT } from './opening-history.ts';
 import { conflict, digest, emptyEvidence, openLedger, venues, type Command, type Ledger } from './ledger.ts';
 import { createMarket, type MarketFeed } from './market.ts';
@@ -1627,7 +1628,10 @@ export function openCrossEx({ dividendDesk, dir, assertWriter, now = Date.now, m
         automaticCheck = false;
         nextCheck = now() + 5000;
         try { await acquireRecoveryLock(); await reconcile(runtime); }
-        catch { book.update(s => transition(s, 'review', '重启后未能结清，请核对委托和残腿', now())); }
+        catch (error) {
+          recordRecoveryFailure('重启后核对', error);
+          book.update(s => transition(s, 'review', '重启后未能结清，请核对委托和残腿', now()));
+        }
       } else if (needsRebalanceRecovery() && now() >= nextCheck) {
         const pendingText = book.state.rebalance?.pending?.intent.text ?? '';
         if (rebalanceRecoveryText !== pendingText) {
@@ -1651,7 +1655,7 @@ export function openCrossEx({ dividendDesk, dir, assertWriter, now = Date.now, m
         nextCheck = now() + (held ? Math.max(backoff, 30_000) : 3000);
       } else if (needsLegacyRecovery() && now() >= nextCheck) {
         try { await acquireRecoveryLock(); await recoverMaker(runtime); }
-        catch { /* Keep review and original IDs. Each pass must re-identify the live order. */ }
+        catch (error) { recordRecoveryFailure('挂单或对冲原号恢复核对', error); }
         nextCheck = now() + (held ? 30_000 : 3000);
       } else if (needsGenericPendingRecovery() && now() >= nextCheck) {
         const pendingText = book.state.job?.pending?.text ?? '';
@@ -1670,7 +1674,7 @@ export function openCrossEx({ dividendDesk, dir, assertWriter, now = Date.now, m
             await reconcileGenericPending(runtime);
             genericRecoveryText = '';
             genericRecoveryAttempts = 0;
-          } catch { /* Keep review and original IDs; bounded retry below. */ }
+          } catch (error) { recordRecoveryFailure('双腿原号恢复核对', error); }
         }
         const backoff = Math.min(30_000, 3000 * (2 ** Math.min(4, Math.max(0, genericRecoveryAttempts - 1))));
         nextCheck = now() + (held ? Math.max(backoff, 30_000) : 3000);
@@ -1803,6 +1807,16 @@ export function openCrossEx({ dividendDesk, dir, assertWriter, now = Date.now, m
   let rebalanceRecoveryText = '';
   let rebalanceRecoveryAttempts = 0;
   const MAX_REBALANCE_RECOVERY_ATTEMPTS = 10;
+  function recordRecoveryFailure(stage: string, error: unknown) {
+    const job = book.state.job;
+    if (!job || job.status !== 'review' || book.blocked) return;
+    const detail = executionReason(error, '未能核实账户锁、原单或成交');
+    const prior = job.pushChecks?.[0];
+    const result = '保留待核状态，未恢复计划';
+    const cause = stage + '时，' + detail;
+    if (prior?.reason === cause && prior.result === result) return;
+    book.update(s => logCheck(s.job!, now(), cause, result));
+  }
   function needsLegacyRecovery() {
     const job = book.state.job;
     return job?.status === 'review' && isLegacyExecution(job.plan) && isMakerMode(job.plan.mode) && (isMakerTif(job.pending?.tif) || Boolean(job.ioc));

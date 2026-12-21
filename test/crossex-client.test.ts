@@ -4,11 +4,11 @@ import { chmodSync, linkSync, mkdtempSync, rmSync, statSync, unlinkSync, writeFi
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
-import { alreadyCaptured, CancelReplyError, classify, createClient, evidenceRows, isFatalOrderRejection, OrderEvidence, OrderRejected, POST_ONLY_REJECTION, pushedOrder, ReadFailure, TerminalOpenOrdersError } from '../src/crossex/client.ts';
+import { AccountDataError, alreadyCaptured, CancelReplyError, classify, createClient, evidenceRows, isFatalOrderRejection, makerBase, OrderEvidence, OrderRejected, POST_ONLY_REJECTION, pushedOrder, ReadFailure, readVeto, TerminalOpenOrdersError } from '../src/crossex/client.ts';
 import { readCredentials, saveCredentials, validateCredentials } from '../src/crossex/credentials.ts';
 import { capturePush, FULL_FILL_TIME_SKEW_MS, privateReads, rememberEvidence, validateReport, watchEvidence } from '../src/crossex/evidence.ts';
 import { emptyEvidence, type Book, type PendingEvidence } from '../src/crossex/ledger.ts';
-import type { EvidenceWatch, Intent, Observation, ReadBatch } from '../src/crossex/types.ts';
+import type { EvidenceWatch, Intent, Observation, Plan, ReadBatch } from '../src/crossex/types.ts';
 
 const creds = { key: 'test-key', secret: 'test-secret' };
 const intent: Intent = {
@@ -147,6 +147,125 @@ test('CrossEx reads all three actual leverages, signed positions, specific tiers
   assert.deepEqual(history.orders.map(o => [o.id, o.filled, o.average]), [[order.order_id, '0.1', '6.44']]);
   assert.equal(history.ordersTruncated, false);
   assert.equal(history.tradesTruncated, false);
+});
+
+const singleAsset = {
+  coin: 'USDT', user_id: account.user_id, exchange_type: 'CROSSEX', price: '1.0', equity: '100000.00',
+  futures_initial_margin: account.initial_margin, futures_maintenance_margin: account.maintenance_margin,
+  borrowing_initial_margin: '0.00', borrowing_maintenance_margin: '0', liability: '0',
+};
+
+test('CrossEx 单一 USDT 逐字段判定，缺项不能覆盖同轮资产反证，原因不含账户原文', async () => {
+  const inspect = async (assets: unknown, extra = {}) => {
+    const raw = await fixture({ accounts: { ...account, assets, ...extra } }).client.account();
+    assert.doesNotMatch(JSON.stringify(raw), /assetIssue|singleUsdt|test-secret/);
+    return makerBase(raw)!;
+  };
+  for (const user_id of [account.user_id, undefined, null]) {
+    const valid = await inspect([{ ...singleAsset, user_id }]);
+    assert.equal(valid.singleUsdt, true);
+    assert.equal(valid.assetIssue, undefined);
+  }
+  for (const field of Object.keys(singleAsset).filter(k => k !== 'user_id')) {
+    const missing = await inspect([{ ...singleAsset, [field]: undefined }]);
+    assert.equal(missing.singleUsdt, false);
+    assert.equal(missing.assetIssue?.retryable, true);
+    assert.ok(missing.assetIssue?.reason.includes(field));
+    const invalid = await inspect([{ ...singleAsset, [field]: '' }]);
+    assert.equal(invalid.assetIssue?.retryable, false);
+  }
+  for (const [assets, retryable, pattern] of [
+    [undefined, true, /列表缺失/], [null, true, /列表缺失/], [[], true, /缺少资产行/],
+    [[null], false, /资产行格式/], [{}, false, /列表格式/], [[singleAsset, singleAsset], false, /多条/],
+  ] as const) {
+    const { singleUsdt, assetIssue } = await inspect(assets);
+    assert.equal(singleUsdt, false);
+    assert.equal(assetIssue?.retryable, retryable);
+    assert.match(assetIssue!.reason, pattern);
+  }
+  for (const [field, value] of Object.entries({
+    user_id: creds.secret, coin: creds.secret, exchange_type: creds.secret, price: '0.99', equity: '99999.99',
+    futures_initial_margin: '44001', futures_maintenance_margin: '16251', borrowing_initial_margin: '1',
+    borrowing_maintenance_margin: '0.01', liability: '-0.02',
+  })) {
+    const absent = field === 'equity' ? 'price' : 'equity';
+    const { assetIssue } = await inspect([{ ...singleAsset, [absent]: null, [field]: value }]);
+    assert.equal(assetIssue?.retryable, false);
+    assert.ok(assetIssue.reason.includes(field) && assetIssue.reason.includes(absent));
+    assert.match(assetIssue.reason, /单一 USDT.*accounts\.assets/);
+    assert.doesNotMatch(assetIssue.reason, /test-secret|99999|44001|16251|0\.99/);
+  }
+  for (const { assetIssue } of [
+    await inspect([], { error: creds.secret }),
+    await inspect([{ ...singleAsset, price: null, label: creds.secret }]),
+  ]) {
+    assert.equal(assetIssue?.retryable, false);
+    assert.doesNotMatch(assetIssue.reason, /test-secret/);
+  }
+});
+
+test('CrossEx 并发读取故障时保留资产反证、持仓身份和空页截断信号', async () => {
+  const plan: Plan = { mode: 'maker', action: 'open', short: 'BINANCE', qty: '9000', slice: '200', intervalSec: 5,
+    spreadBps: '0', slippageBps: '10', capital: '100000', gateLeverage: '25', shortLeverage: '20', feeBps: '0', dividend: '0' };
+  const expected = { plan, owned: { GATE: '100.3', BINANCE: '-100.3', OKX: '0' } };
+  const read = (assets: unknown, extra = {}, override = plan) => fixture({
+    accounts: { ...account, assets }, open_orders: [], positions: new Error(creds.secret), ...extra,
+  }, undefined, '19').client.account(undefined, { ...expected, plan: override });
+  const mixed = [{ ...singleAsset, equity: null, liability: '1' }];
+  await assert.rejects(read(mixed), (e: unknown) => {
+    assert.ok(e instanceof ReadFailure && !e.transient && e.source === 'accounts' && e.reason === 'asset');
+    assert.match(readVeto(e)!.assetIssue!.reason, /liability 非零.*equity 缺失/);
+    return true;
+  });
+  await assert.rejects(read([], { 'positions/leverage': new Error(creds.secret),
+    positions: [{ ...position, position_id: '72', create_time: stamp, risk_limits: [] }, fixtures.positions[1]] }), (e: unknown) => {
+    assert.ok(e instanceof ReadFailure && e.transient && e.source === 'leverage' && e.reason === 'network');
+    assert.equal(readVeto(e)?.assetIssue?.retryable, true);
+    assert.deepEqual(readVeto(e)?.positions?.GATE, ['72', stamp]);
+    assert.doesNotMatch(JSON.stringify(e), /test-secret|1797512528300/);
+    return true;
+  });
+  await assert.rejects(read([singleAsset], { open_orders: Response.json([], { headers: { 'x-pagination-total': '1' } }) }),
+    (e: unknown) => e instanceof ReadFailure && !e.transient && e.source === 'open_orders' && e.reason === 'pagination');
+  for (const levels of [leverage, new Error(creds.secret)]) {
+    await assert.rejects(read([], { accounts: new Error(creds.secret), 'positions/leverage': levels, positions: [
+      { ...position, risk_limits: [] }, fixtures.positions[1],
+    ] }), (e: unknown) => {
+      assert.ok(e instanceof ReadFailure && e.source === 'accounts' && e.transient);
+      assert.equal(readVeto(e)?.onlyBalanceMissing, levels === leverage);
+      return true;
+    });
+  }
+  const stale = { positions: fixtures.positions, open_orders: [{ ...order, time_in_force: 'POC' }] };
+  await assert.rejects(read(mixed, stale), (e: unknown) => {
+    assert.ok(e instanceof TerminalOpenOrdersError && e.riskSnapshot);
+    assert.equal(e.riskSnapshot.openOrders, e.openOrders);
+    assert.equal(makerBase(e.riskSnapshot)?.assetIssue?.retryable, false);
+    assert.equal(e.riskSnapshot.positions.BINANCE, '-100.3');
+    return true;
+  });
+  await assert.rejects(read([singleAsset], { ...stale, positions: [{ ...position, user_id: '20' }] }),
+    (e: unknown) => e instanceof AccountDataError && e.detail.includes('账户与请求不一致'));
+  for (const mode of ['rpi', 'fok'] as const) {
+    await assert.rejects(read(mixed, {}, { ...plan, mode }), (e: unknown) => e instanceof ReadFailure && e.transient);
+    await assert.rejects(read(mixed, stale, { ...plan, mode }), (e: unknown) => e instanceof TerminalOpenOrdersError && !e.riskSnapshot);
+  }
+});
+
+test('CrossEx 读取异常只保留本地来源和分类，原号及响应正文不进入诊断', async () => {
+  const endpoint = 'orders/' + order.order_id;
+  for (const [result, reason] of [
+    [new Error(creds.secret), 'network'], [new Response(creds.secret, { status: 503 }), 'http'],
+    [new Response(creds.secret), 'invalid'], [Response.json({ message: creds.secret }, { status: 401 }), 'auth'],
+  ] as const) {
+    await assert.rejects(fixture({ [endpoint]: result }).client.lookup(intent, order.order_id), (e: unknown) => {
+      assert.ok(e instanceof ReadFailure && e.source === 'orders' && e.reason === reason);
+      assert.doesNotMatch(e.message + JSON.stringify(e), /test-secret|19272947239792819|cx-test-1/);
+      return true;
+    });
+  }
+  await assert.rejects(fixture({ accounts: { ...account, available_margin: creds.secret } }).client.account(),
+    (e: unknown) => e instanceof AccountDataError && e.detail.includes('accounts.available_margin') && !e.detail.includes(creds.secret));
 });
 
 test('CrossEx 解析可选手续费/角色字段、保持坏展示字段不阻断实盘结清与查无归档，并按过滤前条目数判定截断', async () => {

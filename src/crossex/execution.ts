@@ -1,6 +1,6 @@
 import { randomBytes, randomUUID } from 'node:crypto';
 import { ContractError } from '../contracts.ts';
-import { isFatalOrderRejection, OrderEvidence, OrderRejected, ReadFailure } from './client.ts';
+import { completeOpenOrderList, isFatalOrderRejection, makerBase, OrderEvidence, OrderRejected, ReadFailure, readVeto } from './client.ts';
 import { D, isFlat, matched, requireCurrent, requireJobWindow, requireLeverageReady, requireOwned, requirePlan, residualInfo } from './guards.ts';
 import { rememberEvidence, validateReport, watchEvidence, type privateReads } from './evidence.ts';
 import { executePairBatch, reconcileGenericPending } from './generic-exec.ts';
@@ -9,11 +9,11 @@ import type { MarketFeed } from './market.ts';
 import { accountLevFor, isLegacyExecution, isLegacyKoruPair, isLegacyVenue, legacyKoruSymbol, resolvePair, splitKoruOpen } from './pair.ts';
 import { koruWaitRisk, onlyMarketIssues, planHedgeSlice, priceBalance, pricePlan } from './pricing.ts';
 import { MarketMoved } from './maker-market.ts';
-import { openReadCheck, readBatchInputs, waitForOpen } from './open-retry.ts';
+import { executionReason, finishOpenCheck, logCheck, openReadCheck, readBatchInputs, waitForOpen } from './open-retry.ts';
 import { rebalanceAbsentAfter, rebalanceConflictHandoffAfter, resolvePendingRebalance } from './rebalance.ts';
 import { applyMakerTerminalDraft, executeMaker, makerGap, readAccountAfterSettled, recoverMaker, requireIntent, type SettledOrder } from './rpi.ts';
-import { verifyReconnectedPositions, type MakerLink } from './maker-state.ts';
-import { isFokMode, isJobFok, isMakerMode, isMakerTif, makerBatch, MAKER_MODES, usesMarketHedge } from './types.ts';
+import { recheckMakerGroup, verifyReconnectedPositions, type MakerLink } from './maker-state.ts';
+import { isFokMode, isJobFok, isMakerMode, isMakerTif, makerBatch, MAKER_MODES, usesKoruOpenRecovery, usesMarketHedge } from './types.ts';
 import type { Account, BalancePreview, CrossExClient, Intent, Job, LegacyVenue, Order, PendingHedge, Venue } from './types.ts';
 
 const samePositions = (a: Record<LegacyVenue, string>, b: Record<LegacyVenue, string>) =>
@@ -47,6 +47,7 @@ export interface Runtime {
 
 export function transition(state: Ledger, status: Job['status'], message: string, now: number) {
   const job = state.job!;
+  if (status !== 'running') finishOpenCheck(job, '已中止，' + message);
   job.status = status;
   job.message = message;
   job.updatedAt = now;
@@ -182,22 +183,23 @@ function applyFokTerminalDraft(s: Ledger, order: Order, now: number) {
   }
 }
 
-function recordTerminal(book: Book, order: Order, now: number) {
-  book.update(s => applyFokTerminalDraft(s, order, now), undefined, order);
-}
-
 // Both the normal flow and a restart use this same one-way settlement. Never resubmit on a missing answer.
 async function resolvePending(runtime: Runtime, client: CrossExClient): Promise<Order> {
   const { book } = runtime;
   const watch = watchEvidence(book)!;
+  let failure: { reason: string; at: number } | undefined;
   for (let i = 0; i < 3; i++) {
     if (i) await runtime.pause(i * 250);
     const order = await client.lookup(watch.intent, watch.orderId, watch).catch(error => {
       const job = book.state.job;
-      if (error instanceof ReadFailure && error.transient && i < 2 && watch.orderId &&
+      if (error instanceof ReadFailure && error.transient && watch.orderId &&
           job?.status === 'running' && job.pending?.text === watch.intent.text && splitKoruOpen(job.plan) &&
           DUAL_FOK_FIRST.test(watch.intent.text) && !book.blocked && !book.state.pendingConflict &&
-          !book.state.pendingIdentityConflict && !runtime.stopping()) return null;
+          !book.state.pendingIdentityConflict && !runtime.stopping()) {
+        failure ??= { reason: 'Gate FOK 原号核对时，' + executionReason(error, '委托查询失败'), at: runtime.now() };
+        if (i < 2) return null;
+      }
+      if (failure) book.update(s => logCheck(s.job!, failure!.at, failure!.reason, '原号复查中止，' + executionReason(error, '委托回报未核实')));
       if (error instanceof OrderEvidence && !error.unrelated) watch.record([{}]);
       throw error;
     });
@@ -206,12 +208,16 @@ async function resolvePending(runtime: Runtime, client: CrossExClient): Promise<
     if (order.terminal) {
       await runtime.reads.settle(watch.intent.text, () => {
         validateReport(book, order);
-        recordTerminal(book, order, runtime.now());
+        book.update(s => {
+          applyFokTerminalDraft(s, order, runtime.now());
+          if (failure) logCheck(s.job!, failure.at, failure.reason, '第 ' + (i + 1) + ' 次查询核实原号终态，未重发');
+        }, undefined, order);
       });
       return order;
     }
     validateReport(book, order);
   }
+  if (failure) book.update(s => logCheck(s.job!, failure!.at, failure!.reason, '原号查询已达上限，终态未确认'));
   throw conflict('委托结果未确认，请按原编号核对，未重发');
 }
 
@@ -897,12 +903,12 @@ export async function executeHedgeTick(
     });
     return { retryAfterMs: HEDGE_POLL_MS };
   } catch (error) {
-    const reason = (error instanceof ContractError || error instanceof OrderRejected) ? error.message : '账户、盘口或委托暂时无法核实';
+    const reason = executionReason(error, '账户、盘口或委托暂时无法核实');
     if (!immediate && !submitted && !(error instanceof ContractError) && !(error instanceof OrderRejected) && !book.state.job?.pending) {
       return { retryAfterMs: HEDGE_POLL_MS, transientQuoteError: reason };
     }
     const reviewMsg = submitted && !book.state.job?.pending && !(error instanceof ContractError) && !(error instanceof OrderRejected)
-      ? '对冲已成交但持仓复核暂失败，请核对订单与持仓'
+      ? '对冲已成交但持仓复核暂失败，请核对订单与持仓。' + reason
       : reason + '。请核对实际持仓和未决委托';
     if (book.state.inBatch) book.update(s => transition(s, 'review', reviewMsg, now()));
     return {};
@@ -1024,12 +1030,28 @@ export async function executeBatch(runtime: Runtime): Promise<HedgeTickOutcome> 
       link.job === job.id && link.binding === book.state.bindingVersion && link.ws.uid === book.state.binding?.uid);
     const api = client();
     let initial, account;
+    const checkAssets = split && usesKoruOpenRecovery(plan) && !!link;
+    const assetVersion = job.openRetry?.done === job.done ? job.openRetry.assetVersion : undefined;
+    if (assetVersion) {
+      if (!link || !checkAssets || !unchanged()) throw conflict('挂单前专户状态有变化，请重新核对');
+      if (link.lastGroup.length) await recheckMakerGroup(api, link.lastGroup, true);
+      if (!sameJob()) return {};
+      requireWindow();
+    }
     try {
       [initial, account] = await readBatchInputs(job,
         link ? link.prices.read(market, plan, true) : market.read(plan.short, true), api.account(undefined, openReadCheck(runtime)));
     } catch (error) {
-      if (error instanceof ReadFailure && error.transient && unchanged() &&
-          waitForOpen(runtime, job, fence, '账户或行情读取暂时失败')) return {};
+      if (error instanceof ReadFailure && error.transient && unchanged()) {
+        const partial = checkAssets ? readVeto(error) : undefined;
+        const detail = executionReason(error, '账户或行情读取暂时失败');
+        if (partial?.positions && ((assetVersion && assetVersion !== partial.positionVersion) || venues.some(v => {
+          if (new D(book.state.owned[v]).isZero()) return false;
+          const current = partial.positions![v], old = link?.verified?.positions[v];
+          return !current?.[0] || !current[1] || (old && old.some((id, i) => id !== current[i]));
+        }))) throw conflict(detail + '，同期持仓编号或创建时间不符');
+        if (waitForOpen(runtime, job, fence, detail, false, partial?.positionVersion)) return {};
+      }
       throw error;
     }
     if (!sameJob()) return {};
@@ -1037,6 +1059,28 @@ export async function executeBatch(runtime: Runtime): Promise<HedgeTickOutcome> 
     requireWindow();
     const base = job.startOwned ?? '0';
     requirePlan(book.state, account, plan, now(), job.done, base);
+    if (checkAssets) {
+      const meta = makerBase(account), issue = meta?.assetIssue;
+      if (assetVersion || issue || !meta) {
+        const before = account.positionVersion ?? 'flat';
+        const reason = issue?.reason ?? '单一 USDT 资产归属未核实';
+        const problem = !unchanged() ? '专户推送或连接已变化' :
+          !completeOpenOrderList(account.openOrders) ? 'open_orders 挂单列表被过滤或分页不完整' :
+          (assetVersion && before !== assetVersion) || venues.some(v => {
+            if (new D(account.positions[v]).isZero()) return false;
+            const id = meta?.positions[v], prior = link?.verified?.positions[v];
+            return !id?.[0] || !id[1] || (prior && (id[0] !== prior[0] || id[1] !== prior[1]));
+          }) ? '持仓编号或创建时间缺失或变化' :
+          koruWaitRisk(initial, plan, account, job.done, base);
+        if (issue?.retryable && !problem && waitForOpen(runtime, job, fence, '批前核仓时，' + reason, false, before)) return {};
+        if (issue || !meta || problem) {
+          const cause = (issue || !meta ? reason : '批前核仓复查') + (problem ? '，' + problem : '');
+          book.update(s => logCheck(s.job!, now(), '批前核仓时，' + cause, '未通过，禁止新增委托'));
+          throw conflict(cause);
+        }
+      }
+    }
+    if (job.openRetry?.checkAt !== undefined) book.update(s => finishOpenCheck(s.job!, '通过，账户和持仓已核实，继续试算'));
     let snapshot;
     try { snapshot = link?.prices.latest(initial, plan) ?? initial; }
     catch (error) {
@@ -1125,7 +1169,7 @@ export async function executeBatch(runtime: Runtime): Promise<HedgeTickOutcome> 
         waitForOpen(runtime, job, fence, 'Gate 限价 FOK 流动性不足')) return {};
     if (firstFok && marketMoved && error instanceof ContractError &&
         waitForOpen(runtime, job, fence, '临发盘口已变化')) return {};
-    const reason = (error instanceof ContractError || error instanceof OrderRejected) ? error.message : '账户、盘口或委托暂时无法核实';
+    const reason = executionReason(error, '账户、盘口或委托暂时无法核实');
     if (book.state.inBatch) book.update(s => transition(s, 'review', reason + '。请核对实际持仓和未决委托', now()));
     else if (sameJob()) book.update(s => transition(s, 'paused', reason, now()));
     return {};

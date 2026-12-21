@@ -306,7 +306,7 @@ export function createCrossDesk(store: ExDivStore, get: CrossBridge, now: () => 
         catalog.push(...page.items.filter(item => item.base === base));
       }
       error = null;
-      const next = new Map<string, Route[]>(), legs = new Map<string, LegSpec>();
+      const next = new Map<string, Route[]>();
       const at = now(), settings = store.getSettings();
       const schedule: { id: string; routes: Route[]; deadline: number; cutoff: number }[] = [];
       for (const e of events) {
@@ -319,13 +319,10 @@ export function createCrossDesk(store: ExDivStore, get: CrossBridge, now: () => 
         const deadlines = routes.map(r => entryWindow(e, settings, rule, r.kind === 'carry'))
           .filter(w => w.lead <= at && at < w.deadline).map(w => w.deadline);
         schedule.push({ id: e.id, routes, deadline: Math.min(...deadlines), cutoff: e.cutoffUtcMs });
-        for (const r of routes) for (const leg of [r.pair.legA, r.pair.legB]) legs.set(quoteKey(leg), leg);
       }
       directoryUntil = until;
       directory = next;
       const fresh = new Map<string, Quote>();
-      const fxRead = [...legs.values()].some(l => l.venue === 'HYPERLIQUID')
-        ? cx.dividendFx().catch(() => null) : Promise.resolve(null);
       const load = async (leg: LegSpec) => {
         try {
           const q = await cx.dividendQuote(leg);
@@ -336,7 +333,6 @@ export function createCrossDesk(store: ExDivStore, get: CrossBridge, now: () => 
       schedule.sort((a, b) => a.deadline - b.deadline || a.cutoff - b.cutoff);
       for (const { id, routes } of schedule) {
         if (routes.some(r => r.kind === 'dual')) await navRead;
-        if (routes.some(r => r.kind === 'C')) rates = await fxRead;
         if (signal.aborted) return;
         const batch = new Map<string, LegSpec>();
         for (const r of routes) for (const l of [r.pair.legA, r.pair.legB]) batch.set(quoteKey(l), l);
@@ -345,6 +341,11 @@ export function createCrossDesk(store: ExDivStore, get: CrossBridge, now: () => 
           await load(leg);
         }));
         if (signal.aborted) return;
+        // 只在本事件报价就绪后向专户请求汇率。账户缓存由 CrossEx 统一管理，跨事件不延长时效。
+        if (routes.some(r => r.kind === 'C')) {
+          rates = await cx.dividendFx().catch(() => null);
+          if (signal.aborted) return;
+        }
         for (const key of batch.keys()) {
           const q = fresh.get(key);
           if (q) quotes.set(key, q);

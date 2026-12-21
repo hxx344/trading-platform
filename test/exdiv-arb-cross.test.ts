@@ -610,3 +610,38 @@ test('即便旧配置选择减锚腿，净值配平在零容量和不足起订�
     assert.notEqual(metrics.targetLeg, 'legA');
   }
 });
+
+test('串行 C 事件逐笔校验专户汇率，跨过 6 秒后续取，旧汇率不能触发', async t => {
+  const h = await fixture(t);
+  h.store.upsertEvent({ ...e, enabled: false });
+  const items: CatalogItem[] = [];
+  for (const base of ['EWY', 'EWT']) {
+    const event = parseEventInput({ path: 'C', name: base, exDate: e.exDate,
+      leg1Symbol: 'xyz:' + base, leg2Symbol: base + 'USDT', hedgeRatio: 1, leg1DividendUsd: 2, binanceDividendUsd: 2 }, now);
+    h.store.upsertEvent(event);
+    items.push(item('HYPERLIQUID', base, 'xyz'), item('BINANCE', base));
+  }
+  let at = now, stale = false;
+  h.cx.catalog = async () => ({ items, updatedAt: at, stale: false, error: null, totalMatches: 4, totalCrossPerps: 4 });
+  const seen = new Set<string>();
+  h.cx.dividendQuote = async leg => {
+    const base = leg.symbol.split('_')[2]!;
+    if (!seen.has(base)) { at += 3100; h.advance(at); seen.add(base); }
+    const q = quote(leg, at);
+    if (leg.venue === 'HYPERLIQUID') {
+      q.quoteCoin = 'USDC';
+      q.bookSpec = { at, value: '1', native: 'xyz:' + base };
+    }
+    return q;
+  };
+  h.cx.dividendFx = async () => ({ at: stale ? at - 6000 : at, binding: h.body.binding, assetPrices: { USDC: '1' } });
+  h.alerts.length = 0;
+  await h.refresh();
+  assert.equal(h.alerts.length, 2, JSON.stringify(h.desk.view().rows.map(r => r.reason)));
+  assert(h.alerts.some(x => x.includes('EWY')) && h.alerts.some(x => x.includes('EWT')));
+  stale = true;
+  seen.clear();
+  await h.refresh();
+  assert.equal(h.alerts.length, 2);
+  assert(h.desk.view().rows.every(r => r.reason?.includes('汇率')));
+});

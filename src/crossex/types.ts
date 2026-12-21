@@ -201,6 +201,7 @@ export const MAKER_ACCOUNT_REFRESH_MS = 2000, MAKER_ACCOUNT_REUSE_MAX_AGE_MS = 3
 export const MAKER_WAIT_MARKET_MS = 15_000;
 export const MAKER_MAX_ORDERS_PER_BATCH = 40, MAKER_BATCH_MAX_MS = 180_000;
 export const MAKER_MAX_ENTRY_BOUNCES = 3, MAKER_POST_ONLY_BOUNCE_WINDOW_MS = 2000;
+export const MAKER_POST_ONLY_COOLDOWN_MS = 5000, MAKER_MAX_POST_ONLY_COOLDOWNS = 2;
 export const MAKER_MODES = {
   maker: { tif: 'POC', prefix: 'koru-m-', cxPrefix: 'cx-m-', label: '普通 Maker' },
   rpi: { tif: 'RPI', prefix: 'koru-r-', cxPrefix: 'cx-r-', label: 'RPI' },

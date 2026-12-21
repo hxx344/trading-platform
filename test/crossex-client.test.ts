@@ -1457,6 +1457,35 @@ test('CrossEx historyPage 按场所与页码拉取、统计异场所/非 KORU �
   }
 });
 
+test('Gate POC 只解析 REJECT 首部的单一触价标签，REST 与推送均不回显原文', async () => {
+  const poc: Intent = { venue: 'GATE', tif: 'POC', side: 'BUY', qty: '200', price: '6.932', reduceOnly: false, text: 'koru-m-11111111-1111-4111-8111-111111111111' };
+  const reason = 'label: ORDER_POC_IMMEDIATE, message: order price 6.932 while counter price 6.931 ' + creds.secret;
+  const raw = { ...order, text: poc.text, qty: poc.qty, price: poc.price, time_in_force: 'POC', state: 'REJECT',
+    attribute: 'COMMON', business_type: 'FUTURE', exchange_type: 'GATE', executed_qty: '0', executed_avg_price: '0', reason };
+  const watch: EvidenceWatch = { uid: raw.user_id, orderId: raw.order_id, intent: poc, record() {} };
+  const path = 'orders/' + poc.text;
+  for (const parsed of [pushedOrder(raw, watch), await missingFixture({ [path]: raw }).client.lookup(poc)]) {
+    assert.equal(parsed?.rejection, POST_ONLY_REJECTION);
+    assert.equal(parsed?.rejectionCode, 'ORDER_POC_IMMEDIATE');
+    assert.ok(!JSON.stringify(parsed).includes(creds.secret));
+  }
+  for (const invalid of [
+    'error ' + reason, 'label: RISK_LIMIT_EXCEEDED, message: ' + reason, reason + ', label: MARGIN_ERROR',
+    reason.replace('IMMEDIATE,', 'IMMEDIATE_OTHER,'), 'label: ORDER_POC_IMMEDIATE, message: ',
+    reason + '\nlabel: OTHER_ERROR', reason + 'x'.repeat(4096), JSON.stringify({ message: reason }),
+  ]) {
+    const parsed = pushedOrder({ ...raw, reason: invalid }, watch);
+    assert.equal(parsed.rejection, undefined);
+    assert.equal(parsed.rejectionCode, undefined);
+  }
+  assert.equal(pushedOrder({ ...raw, state: 'FAIL' }, watch).rejection, undefined);
+  assert.throws(() => pushedOrder({ ...raw, executed_qty: '1', executed_avg_price: '6.932' }, watch));
+  const fok = await missingFixture({ [detailPath]: { ...order, state: 'REJECT', executed_qty: '0', executed_avg_price: '0', reason } }).client.lookup(intent);
+  assert.equal(fok?.rejection, undefined);
+  const rpi = await missingFixture({ [byId]: { ...makerRow, state: 'REJECT', executed_qty: '0', executed_avg_price: '0', reason } }).client.lookup(maker, ack.order_id);
+  assert.equal(rpi?.rejection, undefined);
+});
+
 test('CrossEx Post-Only refusal labels, prefix matching, and safe rejectionCode avoid secret leaks and leave FOK/MARKET fail-closed', async t => {
   const poc: Intent = { venue: 'GATE', tif: 'POC', side: 'BUY', qty: '10', price: '6.547', reduceOnly: false, text: 'koru-m-11111111-1111-1111-1111-111111111111' };
   const pocBase = { ...order, text: poc.text, time_in_force: 'POC', qty: '10', price: '6.547', state: 'REJECT', executed_qty: '0', executed_avg_price: '0' };

@@ -64,8 +64,9 @@ import {
   verifyMissingRebalance,
 } from './rebalance.ts';
 import { matchesMaker, recoverMaker } from './rpi.ts';
-import { connectMaker } from './maker-state.ts';
-import { ALL_VENUES, isTradingVenue, isFokMode, isMakerMode, isMakerTif, makerBatch, MAKER_MODES } from './types.ts';
+import { connectMaker, MAX_MAKER_RECONNECTS, recheckMakerGroup } from './maker-state.ts';
+import { canReconnect, privateFailureMessage } from './private-stream.ts';
+import { ALL_VENUES, isTradingVenue, isFokMode, isMakerMode, isMakerTif, makerBatch, MAKER_MODES, usesQueuePricing } from './types.ts';
 import type { Account, BalancePreview, Credentials, CrossExHistoryPage, HistoryKind, HistoryQuery, HistoryStreamStatus, HistoryTruncatedReason, HistoryVenueFilter, HistoryView, Intent, Job, LegacyVenue, Order, PairConfig, Preview, RebalancePreview, Receipt, ShortVenue, State, Trade, Venue } from './types.ts';
 
 const HISTORY_PAGE_SIZE = 100;
@@ -344,17 +345,60 @@ export function openCrossEx({ dir, assertWriter, now = Date.now, market = create
   const runtime: Runtime = {
     book, market, client, now, reads,
     async prepareMaker() {
-      const { job, bindingVersion } = book.state;
+      const { job, bindingVersion, binding } = book.state;
       const current = runtime.link;
       if (current?.ws.alive && current.job === job!.id && current.binding === bindingVersion) return;
+      const prior = current && current.job === job!.id && current.binding === bindingVersion &&
+        usesQueuePricing(job!.plan) ? current : undefined;
+      const fence = killFence;
+      const cancelled = () => killFence !== fence || runtime.stopping() || book.state.job?.status !== 'running';
+      const checkReconnect = () => {
+        assertActive();
+        const s = book.state;
+        if (killFence !== fence || blocked() || s.bindingVersion !== bindingVersion || s.binding?.uid !== binding?.uid ||
+            s.job?.id !== job!.id || s.job?.status !== 'running' || s.job.stopRequested || s.job.pending ||
+            s.job.ioc || s.job.pendingHedge || s.pendingConflict || s.pendingIdentityConflict || s.pendingReads ||
+            s.rebalance?.pending || !matched(s.owned, job!.plan.short)) {
+          throw conflict('私有连接重建期间任务、账户或委托状态已变化');
+        }
+        connected();
+      };
+      if (prior) {
+        checkReconnect();
+        if (prior.reconnects >= MAX_MAKER_RECONNECTS) throw conflict(privateFailureMessage(prior.ws) + '，已达重连上限');
+        if (!canReconnect(prior.ws) || prior.ws.uid !== binding?.uid ||
+            prior.lastGroup.some(o => !o.terminal || !['CANCELLED', 'FILLED'].includes(o.status))) {
+          throw conflict(privateFailureMessage(prior.ws) + '，不满足自动重连条件，请核对后继续');
+        }
+      }
       current?.close();
       runtime.link = undefined;
       const api = client();
-      if (!api.openMaker) return;
-      runtime.link = await connectMaker(api.openMaker, job!.id, bindingVersion).catch(() => {
+      if (!api.openMaker) {
+        if (prior) throw conflict('当前连接无法重建私有通道');
+        return;
+      }
+      const next = await connectMaker(api.openMaker, job!.id, bindingVersion).catch(() => {
         throw conflict('CrossEx 私有通道未就绪，请检查权限与连接，未挂单');
       });
-      assertActive();
+      try {
+        if (prior && cancelled()) { next.close(); return; }
+        assertActive();
+        if (prior) {
+          checkReconnect();
+          if (next.ws.uid !== binding?.uid || !next.ws.alive) throw conflict('重连后私有通道或账户不符');
+          await recheckMakerGroup(api, prior.lastGroup);
+          if (cancelled()) { next.close(); return; }
+          checkReconnect();
+          if (next.version || !next.ws.alive) throw conflict('重连核对期间私有推送已变化，请核对原单');
+          next.lastGroup = prior.lastGroup;
+          next.reconnects = prior.reconnects + 1;
+        }
+        runtime.link = next;
+      } catch (error) {
+        next.close();
+        throw error;
+      }
     },
     pause: pause ?? (ms => (context && !stopping && !context.stopped()) ? context.pause(ms) : realPause(ms)),
     stopping: () => stopping || Boolean(context?.stopped()),
@@ -406,7 +450,7 @@ export function openCrossEx({ dir, assertWriter, now = Date.now, market = create
   function retireIdleLink() {
     const { job, bindingVersion } = book.state, link = runtime.link;
     if (link && !working && (stopping || job?.status !== 'running' || job.id !== link.job ||
-        job.pendingHedge || bindingVersion !== link.binding || !link.ws.alive || blocked())) {
+        job.pendingHedge || bindingVersion !== link.binding || (!link.ws.alive && !usesQueuePricing(job.plan)) || blocked())) {
       link.close();
       runtime.link = undefined;
     }

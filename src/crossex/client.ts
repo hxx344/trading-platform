@@ -195,6 +195,13 @@ const POST_ONLY_LABELS = new Set([
   'TRADE_ORDER_POC_CANCELLED', 'TRADE_POST_ONLY_REJECT',
 ]);
 const SAFE_REJECTION_CODE = /^[A-Z]+(?:_[A-Z]+){1,7}$/;
+// Gate may wrap its POC label in plain text. Only the leading label is
+// authoritative. Never search the diagnostic text for a retryable substring.
+function gatePocReason(reason: unknown): unknown {
+  if (typeof reason !== 'string' || reason.length > 4096) return reason;
+  const wrapped = /^label:[ \t]*(ORDER_POC_IMMEDIATE),[ \t]*message:[ \t]*(\S.*)$/.exec(reason.trim());
+  return wrapped && !/\blabel\s*:/i.test(wrapped[2]) ? wrapped[1] : reason;
+}
 const LIQUIDITY_LABELS = new Set([
   'TRADE_ORDER_FOK_FAILED', 'TRADE_ORDER_FOK_NOT_FILLED', 'FOK_NOT_FILLED', 'FOK_FAILED',
   'IOC_CANCELLED', 'TRADE_ORDER_IOC_CANCELLED', 'ORDER_FOK_NOT_FILLED', 'INSUFFICIENT_LIQUIDITY',
@@ -311,7 +318,9 @@ function parseOrder(row: Row, venue: Venue, sym?: string): Order {
   const verifiedLimit = incremental(tif) && row.type === 'LIMIT' && common;
   const verifiedMarket = market && isMarketTif(tif) && common;
   const failedOrder = state === 'FAIL' || state === 'REJECT';
-  const refusal = failedOrder ? orderRefusal(row.reason, market ? undefined : tif, true) : undefined;
+  const reason = state === 'REJECT' && venue === 'GATE' && verifiedLimit && tif === 'POC'
+    ? gatePocReason(row.reason) : row.reason;
+  const refusal = failedOrder ? orderRefusal(reason, market ? undefined : tif, true) : undefined;
   const rejection = refusal?.message;
   const rejectionCode = failedOrder ? (refusal?.code ?? safeRejectionCode(row.reason)) : undefined;
   const resolvedSym = sym ?? (typeof row.symbol === 'string' ? row.symbol : undefined);

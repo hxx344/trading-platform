@@ -5,9 +5,10 @@ import { capturePush, FULL_FILL_TIME_SKEW_MS, rememberEvidence, validateReport, 
 import type { Runtime } from './execution.ts';
 import { D, matched, requireCurrent, requireOwned, requirePlan } from './guards.ts';
 import { conflict, emptyEvidence, venues, type Ledger } from './ledger.ts';
-import { makerState } from './maker-state.ts';
+import { makerState, MAX_MAKER_RECONNECTS } from './maker-state.ts';
 import type { Market, Quote } from './market.ts';
 import { intentSymbol, isLegacyVenue, legacyKoruSymbol } from './pair.ts';
+import { canReconnect, privateFailureMessage } from './private-stream.ts';
 import {
   checkHedge, checkMarketHedge, evaluateMaker, freshHedgeQuote, hedgeSize, makerHedgeLimit, makerMarketExpired,
   marketHedgeDebit, marketHedgeSize, priceMakerOrder, type MakerPace, type Pricing,
@@ -15,8 +16,8 @@ import {
 import {
   iocBatch, isMakerMode, isMakerTif, isMarketOrder, makerBatch, MAKER_ACCOUNT_REFRESH_MS,
   MAKER_ACCOUNT_REUSE_MAX_AGE_MS, MAKER_BATCH_MAX_MS, MAKER_CHASE_COOLDOWN_MS, MAKER_CHASE_DEBOUNCE_MS,
-  MAKER_DUST_MS, MAKER_MAX_ENTRY_BOUNCES, MAKER_MAX_ORDERS_PER_BATCH, MAKER_MODES,
-  MAKER_PLACE_WINDOW_MAX, MAKER_PLACE_WINDOW_MS, MAKER_POST_ONLY_BOUNCE_WINDOW_MS,
+  MAKER_DUST_MS, MAKER_MAX_ENTRY_BOUNCES, MAKER_MAX_ORDERS_PER_BATCH, MAKER_MAX_POST_ONLY_COOLDOWNS, MAKER_MODES,
+  MAKER_PLACE_WINDOW_MAX, MAKER_PLACE_WINDOW_MS, MAKER_POST_ONLY_BOUNCE_WINDOW_MS, MAKER_POST_ONLY_COOLDOWN_MS,
   MAKER_REPOST_MIN_GAP_MS, MAKER_TTL_MS, MAKER_WAIT_MARKET_MS, usesMarketHedge, usesQueuePricing,
   type Account, type CrossExClient, type Intent, type Job, type Order,
 } from './types.ts';
@@ -251,7 +252,7 @@ interface LiveDrain {
 // A successful DELETE only acknowledges the request. A terminal lookup and evidence fence
 // are mandatory even if the account is flat. A fresh live report is required for a retry.
 async function finishOrder(rt: Runtime, slot: Slot, cancelSent = false, live?: LiveDrain, first?: Order,
-  onSettled?: (order: Order, at: number) => void) {
+  onSettled?: (order: Order, at: number) => void, onReadFailure?: () => void) {
   const job = rt.book.state.job!;
   requireIntent(job, slot, job[slot]!);
   let cancels = Number(cancelSent);
@@ -292,6 +293,7 @@ async function finishOrder(rt: Runtime, slot: Slot, cancelSent = false, live?: L
       confirmed = true;
       retainedTerminal = slot === 'pending' && !active;
     } catch (error) {
+      onReadFailure?.();
       if (!live && attempt === lastAttempt && !active) throw error;
       if (!(error instanceof OrderEvidence) && !active && slot === 'pending' && !cancelSent && attempt === 0 && !rt.book.evidence.pendingIdentityConflict) {
         // A missing detail endpoint need not strand a live maker. Only a full private
@@ -582,7 +584,8 @@ class PauseMaker extends Error {}
 type WithdrawKind = 'none' | 'adverse' | 'chase' | 'ttl' | 'risk' | 'stop' | 'disconnect' | 'dust' | 'lost';
 
 export async function executeMaker(rt: Runtime, initialPrice: Pricing, initialGuard: () => void, initialBase: Account, initialBasis: Market): Promise<MakerOutcome> {
-  const { book, now, market, link } = rt;
+  const { book, now, market } = rt;
+  let { link } = rt;
   const job = book.state.job!, { plan } = job, closing = plan.action === 'close';
   if (!isMakerMode(plan.mode)) throw conflict('挂单模式无效');
   const { tif, prefix, label } = MAKER_MODES[plan.mode];
@@ -590,7 +593,8 @@ export async function executeMaker(rt: Runtime, initialPrice: Pricing, initialGu
   const api = rt.client();
   if ((!link && !api.subscribe) || !api.cancel) throw conflict('当前连接缺少挂单所需的私有推送或撤单能力');
 
-  const linkVersion = link?.version;
+  let linkVersion = link?.version;
+  const startFence = rt.killFence?.();
   const batchTarget = new D(initialPrice.next);
   const batchStartDone = new D(job.done);
   const queuePricing = usesQueuePricing(plan);
@@ -613,7 +617,12 @@ export async function executeMaker(rt: Runtime, initialPrice: Pricing, initialGu
   let lastPrevious = { ...initialBase.positions };
   const batchDeadline = Math.min(now() + MAKER_BATCH_MAX_MS, job.validUntil);
   let disconnected = false, closed = false, stopBatch = false;
+  let reconnected = false, refreshAfterReconnect = false;
+  let recoveryVeto = '';
+  const readFailure = () => { recoveryVeto ||= '原单查询或回报核验异常'; };
   let ordersPlaced = 0, lastPlacedAt = 0, lastChaseAt = 0, entryBounces = 0;
+  let postOnlyBounces = 0, cooldowns = 0;
+  let cooldownOrder: Order | undefined;
   const placeHistory: number[] = [];
   const settledInBatch = new Map<string, SettledOrder>();
   const recordSettled = (order: Order, settledAt: number) => {
@@ -660,7 +669,10 @@ export async function executeMaker(rt: Runtime, initialPrice: Pricing, initialGu
   if (link) {
     fast = makerState(link, book, initialBase, () => {
       activeFastSignal?.();
-      if (fast && !fast.streamHealthy) wakeStopWait?.();
+      if (fast && !fast.streamHealthy) {
+        if (queuePricing && fast.invalidStream) activeWithdraw?.('risk');
+        wakeStopWait?.();
+      }
       wakeBookWait?.();
     }, batchLost);
   }
@@ -671,7 +683,7 @@ export async function executeMaker(rt: Runtime, initialPrice: Pricing, initialGu
     throw conflict('CrossEx 私有委托和成交通道未就绪，请检查权限与连接，未挂单');
   });
 
-  const unsubPrices = link?.prices.onUpdate(event => {
+  const listenPrices = () => link?.prices.onUpdate(event => {
     if (closed) return;
     if (event === 'disconnect') {
       activeClearChase?.();
@@ -683,6 +695,7 @@ export async function executeMaker(rt: Runtime, initialPrice: Pricing, initialGu
       wakeBookWait?.();
     }
   });
+  let unsubPrices = listenPrices();
 
   rt.stopMaker = () => {
     stopBatch = true;
@@ -750,6 +763,8 @@ export async function executeMaker(rt: Runtime, initialPrice: Pricing, initialGu
     if (!Number.isSafeInteger(job.validUntil) || now() >= job.validUntil || now() < job.validUntil - 86_400_000) {
       throw new PauseMaker('本次确认已满 24 小时或时钟异常，已暂停。继续执行须重新确认');
     }
+    if ((cooldowns || reconnected) && now() >= batchDeadline) throw new PauseMaker('恢复时已到本批时限，已暂停');
+    if (startFence !== rt.killFence?.()) throw new PauseMaker('急停已生效，已暂停');
   };
 
   async function runSingleOrder(
@@ -846,7 +861,9 @@ export async function executeMaker(rt: Runtime, initialPrice: Pricing, initialGu
       if (sendingCancel || cancelInFlight) return;
       sendingCancel = true;
       try {
-        cancellation = cancelInFlight = rt.cancelMaker(maker, id).catch(() => {}).finally(() => {
+        cancellation = cancelInFlight = rt.cancelMaker(maker, id).catch(() => {
+          recoveryVeto ||= '撤单回执异常';
+        }).finally(() => {
           cancelSettled++;
           cancelInFlight = undefined;
         });
@@ -876,7 +893,7 @@ export async function executeMaker(rt: Runtime, initialPrice: Pricing, initialGu
         startCancel(verified.id);
       }
     };
-    const lost = () => { disconnected = true; withdraw('lost'); };
+    const lost = () => { readFailure(); disconnected = true; withdraw('lost'); };
 
     const evaluateLiveMarket = (fallbackMarket?: Market) => {
       if (!orderActive || closed || withdrawing || draining || stopBatch || rt.stopping() ||
@@ -1114,8 +1131,9 @@ export async function executeMaker(rt: Runtime, initialPrice: Pricing, initialGu
               price: bound!, qty, side: closing ? 'BUY' : 'SELL', reduceOnly: closing,
             };
           const ack = await send(rt, 'ioc', hedgeIntent, guardHedge);
+          if (!ack) recoveryVeto ||= '对冲写入回执不明';
           const confirmedIoc = ack && fast ? await fast.waitReport('ioc', 65) : undefined;
-          const result = await finishOrder(rt, 'ioc', false, undefined, confirmedIoc, recordSettled);
+          const result = await finishOrder(rt, 'ioc', false, undefined, confirmedIoc, recordSettled, readFailure);
           fast?.credit(result);
           if (!new D(result.filled).eq(qty)) {
             throw conflict((marketHedge ? '市价对冲' : 'IOC') + ' 未足额成交，已停止追单，请核对残腿');
@@ -1163,7 +1181,10 @@ export async function executeMaker(rt: Runtime, initialPrice: Pricing, initialGu
       firstPlacedAt ??= placedAt;
       lastPlacedAt = placedAt;
       placeHistory.push(placedAt);
-      if (!ack) fast?.invalidate();
+      if (!ack) {
+        recoveryVeto ||= '挂单写入回执不明';
+        fast?.invalidate();
+      }
       const trackCadence = link ? MAKER_ACCOUNT_REFRESH_MS : 1000;
       nextTrack = now() + trackCadence;
       orderActive = true;
@@ -1194,7 +1215,7 @@ export async function executeMaker(rt: Runtime, initialPrice: Pricing, initialGu
               if (gap(book.state).gt(0)) exposedAt ??= checkedAt;
               try { await hedge(); } catch (error) { failures.push(error); }
             },
-          }, undefined, recordSettled);
+          }, undefined, recordSettled, readFailure);
           if (failures.length) throw failures[0];
         } else {
           try {
@@ -1422,6 +1443,47 @@ export async function executeMaker(rt: Runtime, initialPrice: Pricing, initialGu
     fast?.guard();
   }
 
+  const interrupted = () => disconnected || rt.stopping() || (link && !fast?.streamHealthy) || (queuePricing && !!recoveryVeto);
+  async function handleInterruption(): Promise<MakerOutcome | undefined> {
+    await settleAccountBeforeExit(false);
+    const pause = (why: string) => ({ pause: true, message: why + '，余单已核实，计划暂停' });
+    if (rt.stopping()) return pause('服务正在停止');
+    if (stopBatch || startFence !== rt.killFence?.() || book.state.job?.status !== 'running') return pause('任务已被暂停或停止');
+    if (link?.ws.failure && !canReconnect(link.ws)) return pause(privateFailureMessage(link.ws));
+    if (recoveryVeto) return pause(recoveryVeto);
+    if (fast?.invalidStream) return pause('私有推送数据校验失败');
+    const cause = privateFailureMessage(link?.ws);
+    if (!queuePricing || !link || !fast || !canReconnect(link.ws) || !rt.prepareMaker || cooldownOrder ||
+        !link.lastGroup.length || link.lastGroup.some(o => o.status !== 'FILLED' && o.status !== 'CANCELLED') ||
+        new D(book.state.job.done).eq(plan.qty)) return pause(cause);
+    if (reconnected || link.reconnects >= MAX_MAKER_RECONNECTS) return pause(cause + '，已达重连上限');
+    requireWindow();
+    if (now() >= batchDeadline || ordersPlaced >= MAKER_MAX_ORDERS_PER_BATCH) return pause(cause + '，已达本批上限');
+    book.update(s => {
+      s.job!.message = cause + '，余单已核实，正在重连并复查原单和双腿持仓';
+      s.job!.updatedAt = now();
+    });
+    // Keep the original batch and its risk budget. prepareMaker only opens a
+    // new connection after every write has drained and rechecks the last group.
+    unsubPrices?.();
+    await rt.prepareMaker();
+    if (rt.stopping() || stopBatch || startFence !== rt.killFence?.() || book.state.job?.status !== 'running') {
+      return pause(rt.stopping() ? '服务正在停止' : '重连已由人工操作或急停中止');
+    }
+    const next = rt.link;
+    if (!next || next === link) throw conflict('未能重新建立专户连接');
+    fast.rebind(next);
+    link = next;
+    linkVersion = next.version;
+    unsubPrices = listenPrices();
+    disconnected = false;
+    reconnected = refreshAfterReconnect = true;
+    const fresh = await readIdleAccount(book.state.owned);
+    requireWindow();
+    requirePlan(book.state, fast.restrict(fresh.a), plan, now(), book.state.job!.done, job.startOwned ?? '0');
+    if (interrupted() || stopBatch || book.state.job?.status !== 'running') return pause('重连核验期间连接或任务状态变化');
+  }
+
   try {
     let nextPricing: Pricing | undefined = initialPrice;
     let nextBasis: Market | undefined = initialBasis;
@@ -1438,9 +1500,9 @@ export async function executeMaker(rt: Runtime, initialPrice: Pricing, initialGu
     while (true) {
       const continuingBatch = ordersPlaced > 0;
       if (continuingBatch) {
-        if (disconnected || rt.stopping() || (link && !fast?.streamHealthy)) {
-          await settleAccountBeforeExit(false);
-          return { pause: true, message: '私有连接中断或服务停止，余单已核实，计划暂停' };
+        if (interrupted()) {
+          const exit = await handleInterruption();
+          if (exit) return exit;
         }
         if (stopBatch || book.state.job?.status !== 'running') {
           await settleAccountBeforeExit(false);
@@ -1455,6 +1517,7 @@ export async function executeMaker(rt: Runtime, initialPrice: Pricing, initialGu
         }
         if (ordersPlaced >= MAKER_MAX_ORDERS_PER_BATCH || now() >= batchDeadline) {
           await settleAccountBeforeExit(false);
+          if (cooldowns) return { pause: true, message: '连续触价后已达单批上限，已核对并暂停' };
           if (batchFilled.gt(0)) {
             return { pause: false, message: label + ' 本批已成交 ' + batchFilled.toFixed() + ' 股并核实，按间隔进入下一批' };
           }
@@ -1467,13 +1530,11 @@ export async function executeMaker(rt: Runtime, initialPrice: Pricing, initialGu
         const windowWait = placeHistory.length >= MAKER_PLACE_WINDOW_MAX
           ? Math.max(0, placeHistory[0] + MAKER_PLACE_WINDOW_MS - now()) : 0;
         const bounceWait = lastWasEntryBounce ? Math.min(500, 150 * entryBounces) : 0;
-        const paceMs = Math.max(minGapWait, windowWait, bounceWait);
+        const recovering = cooldownOrder;
+        const paceMs = Math.max(minGapWait, windowWait, bounceWait, recovering ? MAKER_POST_ONLY_COOLDOWN_MS : 0);
         if (paceMs > 0) {
           await sleepBatch(paceMs);
-          if (disconnected || rt.stopping() || (link && !fast?.streamHealthy)) {
-            await settleAccountBeforeExit(false);
-            return { pause: true, message: '私有连接中断或服务停止，余单已核实，计划暂停' };
-          }
+          if (interrupted()) continue;
           if (stopBatch || book.state.job?.status !== 'running') {
             await settleAccountBeforeExit(false);
             return { pause: false, message: '余单与两腿已核实，不再追加委托' };
@@ -1481,7 +1542,24 @@ export async function executeMaker(rt: Runtime, initialPrice: Pricing, initialGu
         }
         fast?.guard();
 
-        let needPostFillProtection = !closing && lastHadFill;
+        if (recovering) {
+          // The rejection has already settled. Re-read the exact order without
+          // applying it twice, then obtain a new account *after* this lookup.
+          requireWindow();
+          const checked = await api.lookup(recovering, recovering.id);
+          if (!checked || !sameMaker(recovering, checked, recovering.id) ||
+              intentSymbol(checked) !== intentSymbol(recovering) || isMarketOrder(checked) ||
+              !checked.terminal || checked.status !== 'REJECT' || checked.rejection !== POST_ONLY_REJECTION ||
+              !new D(checked.filled).isZero() || checked.average !== null ||
+              !Number.isSafeInteger(checked.at) || checked.at < recovering.at) {
+            throw conflict('触价等待后无法再次确认原单零成交拒绝，已停止重挂');
+          }
+          cooldownOrder = undefined;
+          fast?.guard();
+        }
+
+        let needPostFillProtection = refreshAfterReconnect || (!closing && lastHadFill);
+        refreshAfterReconnect = false;
         const readFreshMarket = async (allowRest = true): Promise<{ snapshot: Market | undefined; usedRest: boolean }> => {
           if (link) {
             if (!needPostFillProtection && !link.prices.needsProtection(plan)) {
@@ -1520,7 +1598,7 @@ export async function executeMaker(rt: Runtime, initialPrice: Pricing, initialGu
             fetchedMarket = await readFreshMarket();
           }
         } else {
-          if (!lastHadFill && lastWithdrawReason !== 'risk' && fast?.canReuseBase(now(), MAKER_ACCOUNT_REUSE_MAX_AGE_MS)) {
+          if (!recovering && !lastHadFill && lastWithdrawReason !== 'risk' && fast?.canReuseBase(now(), MAKER_ACCOUNT_REUSE_MAX_AGE_MS)) {
             reusedBase = true;
             account = fast.currentBase();
           } else {
@@ -1528,7 +1606,9 @@ export async function executeMaker(rt: Runtime, initialPrice: Pricing, initialGu
             account = fast?.restrict(fresh.a) ?? fresh.a;
           }
           fast?.guard();
-          fetchedMarket = await readFreshMarket();
+          fetchedMarket = recovering && link
+            ? { snapshot: await link.prices.read(market, plan, true, true), usedRest: true }
+            : await readFreshMarket();
         }
         let snapshot = fetchedMarket.snapshot!;
         let lastWaitMarketRestAt = fetchedMarket.usedRest ? now() : 0;
@@ -1593,16 +1673,14 @@ export async function executeMaker(rt: Runtime, initialPrice: Pricing, initialGu
               priced = reprice();
             }
           }
-          if (disconnected || rt.stopping() || (link && !fast?.streamHealthy)) {
-            await settleAccountBeforeExit(false);
-            return { pause: true, message: '私有连接中断或服务停止，余单已核实，计划暂停' };
-          }
+          if (interrupted()) continue;
           if (stopBatch || book.state.job?.status !== 'running') {
             await settleAccountBeforeExit(false);
             return { pause: false, message: '余单与两腿已核实，不再追加委托' };
           }
           if (priced.kind === 'wait-market') {
             await settleAccountBeforeExit(false);
+            if (cooldowns) return { pause: true, message: '连续触价后盘口仍未达挂单条件，已核对并暂停' };
             if (batchFilled.gt(0)) {
               return { pause: false, message: label + ' 本批已成交 ' + batchFilled.toFixed() + ' 股，余量按间隔进入下一批' };
             }
@@ -1743,6 +1821,10 @@ export async function executeMaker(rt: Runtime, initialPrice: Pricing, initialGu
       lastHadFill = hadFill;
       lastWithdrawReason = withdrawReason;
       lastWasEntryBounce = false;
+      if (link && queuePricing) {
+        const group = makerBatch(final.text, final.tif)!.id;
+        link.lastGroup = [final, ...[...settledInBatch.values()].map(s => s.order).filter(o => iocBatch(o.text) === group)];
+      }
 
       const codeNote = final.rejectionCode ? '（代码：' + final.rejectionCode + '）' : '';
       const postOnlyBounce = !withdrawing && final.status === 'REJECT' && !hadFill &&
@@ -1758,9 +1840,9 @@ export async function executeMaker(rt: Runtime, initialPrice: Pricing, initialGu
               : 'Gate 拒绝普通 Maker 挂单' + codeNote + '，请核对原单，未切换模式'),
         };
       }
-      if (disconnected || rt.stopping()) {
-        await settleAccountBeforeExit(false);
-        return { pause: true, message: '私有连接中断或服务停止，余单已核实，计划暂停' };
+      if (interrupted()) {
+        const exit = await handleInterruption();
+        if (exit) return exit;
       }
       if (stopBatch || book.state.job?.status !== 'running') {
         await settleAccountBeforeExit(false);
@@ -1781,7 +1863,23 @@ export async function executeMaker(rt: Runtime, initialPrice: Pricing, initialGu
           ((final.status === 'CANCELLED' && !final.rejection) || postOnlyBounce);
         if (entryBounce && entryBounces < MAKER_MAX_ENTRY_BOUNCES) {
           entryBounces++;
+          if (postOnlyBounce) postOnlyBounces++;
           lastWasEntryBounce = true;
+          continue;
+        }
+        // Mixed cancellations share the fast retry budget but never authorize
+        // another round. Cooldowns consume this batch's original time and size.
+        if (queuePricing && entryBounce && postOnlyBounce && postOnlyBounces === MAKER_MAX_ENTRY_BOUNCES &&
+            cooldowns < MAKER_MAX_POST_ONLY_COOLDOWNS && ordersPlaced < MAKER_MAX_ORDERS_PER_BATCH &&
+            now() + MAKER_POST_ONLY_COOLDOWN_MS < batchDeadline) {
+          cooldownOrder = final;
+          cooldowns++;
+          entryBounces = postOnlyBounces = 0;
+          book.update(s => {
+            s.job!.message = 'Gate 普通 Maker 连续触价拒单，5 秒后核验原单与持仓再重挂（' +
+              cooldowns + '/' + MAKER_MAX_POST_ONLY_COOLDOWNS + '）';
+            s.job!.updatedAt = now();
+          });
           continue;
         }
         await settleAccountBeforeExit(false);
@@ -1798,7 +1896,7 @@ export async function executeMaker(rt: Runtime, initialPrice: Pricing, initialGu
       }
 
       if (hadFill || now() - placedAt > MAKER_POST_ONLY_BOUNCE_WINDOW_MS || withdrawReason === 'chase' || withdrawReason === 'adverse' || withdrawReason === 'ttl') {
-        entryBounces = 0;
+        entryBounces = postOnlyBounces = 0;
       }
     }
   } catch (error) {

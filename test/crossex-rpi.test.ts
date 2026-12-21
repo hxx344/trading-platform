@@ -2400,7 +2400,89 @@ test('批内间隙 readIdleAccount 遇滞留重读收敛、多活单共存零重
   }
 });
 
-test('Post-Only 明确触价拒单最多有界重试 3 次，FAIL/未知拒单/超时拒单/致命拒单立即暂停且透出安全代码', async t => {
+function rejectPostOnly(o: Order) {
+  Object.assign(o, { terminal: true, status: 'REJECT', rejection: POST_ONLY_REJECTION, rejectionCode: 'ORDER_POC_IMMEDIATE' });
+}
+
+test('Post-Only 连续触价等待 5 秒，按原号复查后刷新实仓和报价，仅重挂本批剩余量', async t => {
+  const f = await fixture(t);
+  const events: string[] = [];
+  let attempts = 0;
+  f.flags.placing = o => {
+    if (o.venue !== 'GATE') return;
+    attempts++;
+    if (attempts === 1) f.fill(o, '2');
+    else if (attempts <= 5) rejectPostOnly(o);
+    else {
+      events.push('send');
+      f.fill(o, o.qty);
+    }
+  };
+  f.flags.onSleep = async () => { if (attempts === 1) f.flags.bid = '9.98'; };
+  f.flags.onPause = async ms => {
+    if (ms !== 5000) return;
+    events.push('wait');
+    const s = await f.state();
+    assert.match(s.job!.message, /5 秒.*1\/2/);
+    assert.equal(s.job!.status, 'running');
+    assert.equal(s.job!.pending, null);
+    assert.equal(s.job!.done, '2');
+    const original = f.maker();
+    f.flags.bid = '9.96';
+    f.flags.report = o => { events.push(o.id === original.id && o.text === original.text ? 'original' : 'other'); return o; };
+    f.flags.onAccount = () => { events.push('account'); };
+    f.flags.onRead = async () => { events.push('market'); };
+  };
+  await f.start({ mode: 'maker', qty: '15', slice: '10', intervalSec: 60 });
+  const s = await f.tick();
+  assert.equal(s.job!.status, 'running', s.job!.message);
+  assert.deepEqual(events.slice(0, 5), ['wait', 'original', 'account', 'market', 'send']);
+  assert.equal(s.job!.done, '10');
+  assert.equal(s.job!.batches, 2);
+  assert.deepEqual(s.owned, { GATE: '10', BINANCE: '-10', OKX: '0' });
+  const makers = f.orders.filter(o => o.venue === 'GATE');
+  assert.deepEqual(makers.map(o => o.qty), ['10', '8', '8', '8', '8', '8']);
+  assert.ok(Number(makers[5].price) < Number(makers[4].price));
+  assert.ok(makers.every(o => o.tif === 'POC'));
+  assert.equal(new Set(makers.map(o => o.text)).size, 6);
+  assert.deepEqual(f.orders.filter(o => o.venue === 'BINANCE').map(o => o.qty), ['2', '8']);
+});
+
+test('Post-Only 等待中人工控制、失联、超时、原单或账户异常均不再发单', async t => {
+  for (const cause of ['pause', 'stop', 'disconnect', 'deadline', 'late', 'missing', 'changed', 'fill', 'risk', 'external', 'position', 'margin', 'spread']) {
+    const f = await fixture(t);
+    f.flags.placing = rejectPostOnly;
+    let waits = 0;
+    f.flags.onPause = async ms => {
+      if (ms !== 5000) return;
+      waits++;
+      switch (cause) {
+        case 'pause': case 'stop': await f.control(cause); break;
+        case 'disconnect': f.flags.lost(); break;
+        case 'deadline': f.flags.now += 180_000; break;
+        case 'late': f.flags.onRead = async () => { f.flags.now += 180_000; }; break;
+        case 'missing': f.flags.noDetail = true; break;
+        case 'changed': f.flags.report = o => ({ ...o, text: 'other' }); break;
+        case 'fill': f.flags.report = o => ({ ...o, filled: '1', average: o.price, status: 'CANCELLED' }); break;
+        case 'risk': f.flags.report = o => ({ ...o, rejection: '风控拒单' }); break;
+        case 'external': f.a.openOrders = [{ ...f.maker(), terminal: false, status: 'OPEN', id: '900' }]; break;
+        case 'position': f.a.positions.GATE = '1'; break;
+        case 'margin': f.a.available = '0'; break;
+        case 'spread': f.flags.bid = '0.01'; break;
+      }
+    };
+    await f.start({ mode: 'maker' });
+    const s = await f.tick();
+    const review = ['missing', 'changed', 'fill', 'risk', 'external', 'position'].includes(cause);
+    assert.equal(s.job!.status, review ? 'review' : cause === 'stop' ? 'stopped' : 'paused', cause + ' ' + s.job!.message);
+    assert.equal(waits, 1, cause);
+    assert.equal(s.job!.done, '0', cause);
+    await f.tick(60_000);
+    assert.equal(f.orders.length, 4, cause);
+  }
+});
+
+test('Post-Only 每轮快速重挂 3 次，FAIL/未知拒单/超时拒单/致命拒单立即暂停且透出安全代码', async t => {
   // 1) POC 连续 3 次明确 Post-Only REJECT 后第 4 次成交，全程保持 POC 不切换模式
   {
     const f = await fixture(t);
@@ -2422,21 +2504,26 @@ test('Post-Only 明确触价拒单最多有界重试 3 次，FAIL/未知拒单/�
     assert.deepEqual(f.orders.filter(o => o.venue === 'GATE').map(o => o.tif), ['POC', 'POC', 'POC', 'POC']);
   }
 
-  // 2) POC 连续 4 次明确 Post-Only REJECT -> paused（连续触价拒单 + 安全代码，不进入 review）
-  {
+  // 2) 仅等股 Gate 普通 Maker 买入 + Binance 市价空有两次额外等待。
+  for (const patch of [{ mode: 'maker' }, { mode: 'rpi' }, { mode: 'maker', short: 'OKX' }] as const) {
     const f = await fixture(t);
-    f.flags.supportRpi = false;
+    const extend = patch.mode === 'maker' && !('short' in patch);
+    const waits: number[] = [];
     let attempts = 0;
+    f.flags.onPause = ms => { if (ms === 5000) waits.push(attempts); };
     f.flags.placing = o => {
       if (o.venue !== 'GATE') return;
       attempts++;
-      Object.assign(o, { terminal: true, status: 'REJECT', rejection: POST_ONLY_REJECTION, rejectionCode: 'ORDER_POC_IMMEDIATE' });
+      rejectPostOnly(o);
     };
-    await f.start({ mode: 'maker', qty: '10', slice: '10', intervalSec: 60 });
+    await f.start({ ...patch, qty: '10', slice: '10', intervalSec: 60 });
     const s = await f.tick();
     assert.equal(s.job!.status, 'paused', s.job!.message);
     assert.match(s.job!.message, /连续触价拒单（代码：ORDER_POC_IMMEDIATE）/);
-    assert.equal(attempts, 4);
+    assert.deepEqual(waits, extend ? [4, 8] : []);
+    assert.equal(attempts, extend ? 12 : 4);
+    assert.equal(f.orders.length, attempts);
+    assert.equal(s.job!.done, '0');
   }
 
   // 3) RPI 明确 Post-Only REJECT 同样复用有界入场重挂

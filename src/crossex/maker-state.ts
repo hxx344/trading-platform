@@ -1,32 +1,36 @@
 import type Decimal from '../vendor/decimal.mjs';
-import { classify, makerBase, pushedOrder } from './client.ts';
+import { classify, makerBase, POST_ONLY_REJECTION, pushedOrder } from './client.ts';
 import { capturePush, FULL_FILL_TIME_SKEW_MS, validateReport, watchEvidence } from './evidence.ts';
 import { D } from './guards.ts';
 import { conflict, venues, type Book, type PendingEvidence } from './ledger.ts';
 import type { Market, Quote } from './market.ts';
 import { intentSymbol, isLegacyKoruPair, isLegacyVenue, legacyKoruSymbol, resolvePair } from './pair.ts';
 import { makerFilledGateCost, makerOrderIM, makerReservation, marketHedgeDebit, reserveChange, type MarketHedgeRisk } from './pricing.ts';
-import type { PrivatePush } from './private-stream.ts';
+import { canReconnect, type PrivatePush } from './private-stream.ts';
 import { usesMarketHedge, type Account, type CrossExClient, type Intent, type LegacyVenue, type Order } from './types.ts';
 
 type Open = NonNullable<CrossExClient['openMaker']>;
 export type MakerLink = Awaited<ReturnType<Open>> & {
   job: string; binding: string; version: number;
+  reconnects: number;
+  lastGroup: Order[];
   notify?: PrivatePush;
   remember?: (order: Order, trades: PendingEvidence['pendingTrades']) => void;
   checkTerminal?: (slot: Slot, order: Order) => void;
   lost?: () => void;
   close(): void;
 };
+export const MAX_MAKER_RECONNECTS = 2;
 
 export async function connectMaker(open: Open, job: string, binding: string): Promise<MakerLink> {
   let link: MakerLink | undefined;
+  let earlyUpdates = 0;
   const { ws, prices } = await open((channel, row, at) => {
-    if (!link) return; // Initial REST snapshot starts after subscription confirmation.
+    if (!link) { earlyUpdates++; return; }
     if (link.notify) link.notify(channel, row, at);
     else link.version++;
   }, () => { link?.prices.close(); link?.lost?.(); });
-  link = { ws, prices, job, binding, version: 0, close() { ws.close(); prices.close(); } };
+  link = { ws, prices, job, binding, version: earlyUpdates, reconnects: 0, lastGroup: [], close() { ws.close(); prices.close(); } };
   return link;
 }
 
@@ -46,7 +50,30 @@ function sameDecimal(a: string | null, b: string | null) {
   return a === b || (a !== null && b !== null && new D(a).eq(b));
 }
 function sameTerminal(a: Order, b: Order) {
-  return a.id === b.id && a.status === b.status && new D(a.filled).eq(b.filled) && sameDecimal(a.average, b.average);
+  return a.id === b.id && a.status === b.status && new D(a.filled).eq(b.filled) && sameDecimal(a.average, b.average) &&
+    (a.status !== 'REJECT' || (a.rejection === POST_ONLY_REJECTION) === (b.rejection === POST_ONLY_REJECTION));
+}
+
+// These orders were settled before the transport was replaced. Never apply
+// them again. Bound the original-ID reads even for a very fragmented fill.
+export async function recheckMakerGroup(api: CrossExClient, orders: Order[]) {
+  if (orders.length > 6) throw conflict('断线前同批对冲笔数较多，请手动核对原单');
+  const [gate, ...hedges] = orders;
+  if (gate && (!hedges.reduce((sum, o) => sum.plus(o.filled), new D(0)).eq(gate.filled) ||
+      hedges.some(o => o.venue !== 'BINANCE' || o.orderType !== 'MARKET' || o.status !== 'FILLED'))) {
+    throw conflict('断线前的挂单成交与对冲明细不匹配，请核对原单');
+  }
+  await Promise.all(orders.map(async original => {
+    const checked = await api.lookup(original, original.id);
+    if (!checked?.terminal || !sameTerminal(checked, original) || checked.at < original.at ||
+        !Number.isSafeInteger(checked.at) || checked.text !== original.text || checked.side !== original.side ||
+        checked.venue !== original.venue || intentSymbol(checked) !== intentSymbol(original) ||
+        checked.tif !== original.tif || checked.reduceOnly !== original.reduceOnly ||
+        (checked.orderType ?? 'LIMIT') !== (original.orderType ?? 'LIMIT') ||
+        !new D(checked.qty).eq(original.qty) || !sameDecimal(checked.price, original.price)) {
+      throw conflict('重连后原单与已核实的成交不符，请按原号核对');
+    }
+  }));
 }
 
 // Only a reconciled single-asset account can tighten the REST margin budget
@@ -128,9 +155,10 @@ export function makerState(link: MakerLink, book: Book, initialBase: Account, si
   const reports = new Map<string, { order: Order; trades: number }>();
   link.checkTerminal = (slot, order) => {
     const prior = reports.get(order.text)?.order;
-    if (order.terminal && prior?.terminal && prior.status === 'FILLED' && !sameTerminal(prior, order)) {
+    if (order.terminal && prior?.terminal && (prior.status === 'FILLED' ||
+        (slot === 'pending' && (prior.status === 'REJECT' || order.status === 'REJECT'))) && !sameTerminal(prior, order)) {
       watchEvidence(book, slot)?.record([{ conflict: true }]);
-      throw conflict(order.venue + ' 原单核对与已见满成回报冲突');
+      throw conflict(order.venue + (prior.status === 'FILLED' ? ' 原单核对与已见满成回报冲突' : ' 原单核对与已见拒单回报冲突'));
     }
   };
   const aliases = new Set<string>();
@@ -172,10 +200,10 @@ export function makerState(link: MakerLink, book: Book, initialBase: Account, si
   function invalidate(permanent = false) {
     if (permanent) streamDisabled = true;
     else orderDisabled = true;
-    // Disabled reports cannot authorize a fill, but an observed full terminal
-    // still vetoes contradictions until this order is settled.
+    // Disabled reports cannot authorize a fill. A terminal still vetoes
+    // contradictions until this order is settled.
     for (const [text, { order }] of reports) {
-      if (!order.terminal || order.status !== 'FILLED') reports.delete(text);
+      if (!order.terminal) reports.delete(text);
     }
   }
   // A local REST request time alone cannot date a position. Require a strictly
@@ -341,8 +369,7 @@ export function makerState(link: MakerLink, book: Book, initialBase: Account, si
               const past = pushedOrder(row, watch);
               if (new D(past.filled).lte(known.filled)) {
                 if (past.terminal) {
-                  if (past.status === known.status && new D(past.filled).eq(known.filled) &&
-                      sameDecimal(past.average, known.average) &&
+                  if (sameTerminal(past, known) &&
                       (past.at <= known.at || (past.at <= known.at + FULL_FILL_TIME_SKEW_MS && past.at <= maxSkewAt))) return false;
                 } else if (past.at <= known.at &&
                     (!new D(past.filled).eq(known.filled) || known.average === null || sameDecimal(past.average, known.average))) {
@@ -406,7 +433,7 @@ export function makerState(link: MakerLink, book: Book, initialBase: Account, si
     for (const waiter of [...waiters]) waiter();
     signal();
   }
-  link.lost = () => { invalidate(true); wake(); lost(); };
+  link.lost = () => { invalidate(!canReconnect(link.ws)); wake(); lost(); };
   link.notify = (channel, row, time) => {
     if (channel === 'asset' && closing) return;
     let shouldWake = true;
@@ -696,6 +723,28 @@ export function makerState(link: MakerLink, book: Book, initialBase: Account, si
     currentBase: () => restrict(base),
     get hasOpenOrderBase() { return baseHasOpenOrder; },
     get streamHealthy() { return link.ws.alive && !streamDisabled; },
+    get invalidStream() { return streamDisabled; },
+    rebind(next: MakerLink) {
+      if (currentMaker || streamDisabled || external || changedPosition || blockedByRead || !canReconnect(link.ws) ||
+          !next.ws.alive || next.ws.uid !== base.uid || next.binding !== link.binding || next.job !== link.job || next.version) {
+        throw conflict('私有连接重建期间专户状态已变化');
+      }
+      // Keep limits, debits, position identities and settled evidence. Only
+      // a fresh, uninterrupted REST baseline can restore order authorization.
+      next.notify = link.notify;
+      next.lost = link.lost;
+      next.checkTerminal = link.checkTerminal;
+      next.remember = link.remember;
+      link.notify = link.lost = link.checkTerminal = link.remember = undefined;
+      link = next;
+      funds = undefined;
+      positions.clear();
+      reports.clear();
+      gateAt = shortAt = 0;
+      fullIncrements.clear();
+      orderDisabled = true;
+      revision++;
+    },
     get debitCount() { return debits.length; },
     audit(a: Account) {
       if (closing) return;

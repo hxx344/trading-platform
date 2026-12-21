@@ -2610,7 +2610,7 @@ test('KORU/EWY 挂单部分成交立即撤余，反向挂单守每批上限，�
       }),
     };
     if (['ws', 'changed', 'lost', 'late-ws'].includes(mode)) {
-      rt.link = { job: 'ewy-batch', binding: book.state.bindingVersion, version: 0, close() {},
+      rt.link = { job: 'ewy-batch', binding: book.state.bindingVersion, version: 0, reconnects: 0, lastGroup: [], close() {},
         ws: { alive: true, uid: '1001', request: () => undefined, close() {} },
         prices: { ...executionPrices(() => { throw new Error('offline'); }), read: readPair } };
     }

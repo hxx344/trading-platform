@@ -29,10 +29,10 @@ class Socket {
   bufferedAmount = 0;
   onmessage?: (event: { data: string }) => void;
   onopen?: () => void;
-  onclose?: () => void;
+  onclose?: (event: { code: number }) => void;
   send(_data: string) {}
   push(row: object) { this.onmessage?.({ data: JSON.stringify({ result, time_ms: Date.now(), ...row }) }); }
-  close() { this.readyState = 3; this.onclose?.(); }
+  close(code = 1000) { this.readyState = 3; this.onclose?.({ code }); }
 }
 
 // Run the real service, signing client, parsers, market and FULL SQLite ledger.
@@ -47,7 +47,7 @@ async function exchange(t: TestContext, commits?: number[], extraOptions?: Parti
   let firstCommit = 0;
   const delayedFrames = new Set<ReturnType<typeof setTimeout>>();
   const flags = {
-    login: 0, cancels: 0, writer: true, closing: false, lag: 0, missing: '', slow: false, trackRisk: '', gateTier: false,
+    login: 0, cancels: 0, writer: true, closing: false, lag: 0, missing: '', slow: false, trackRisk: '', gateTier: false, dropPong: false,
     badAck: '', noAck: '', throwAfter: '', restIoc: false, denied: '', delayedAck: 0,
     onMaker: (o: Row) => fill(o, o.qty), onIoc: (o: Row) => fill(o, o.qty), onCancel: (o: Row) => cancel(o),
     asset: '100000', margin: '100000', skipAsset: false, skipPosition: false, depth: '10000', skipPush: '', blocked: false, capacity: '', capacityFail: false, maxMarket: '1000',
@@ -163,7 +163,7 @@ async function exchange(t: TestContext, commits?: number[], extraOptions?: Parti
         if (channel === 'mark_price') for (const v of venues) publish(v);
         return;
       }
-      if (event === 'ping') { ws.push({ event, channel: 'crossex.pong' }); return; }
+      if (event === 'ping') { if (!flags.dropPong) ws.push({ event, channel: 'crossex.pong' }); return; }
       if (event === 'login') {
         flags.login++;
         const sign = createHmac('sha512', credentials.secret).update('channel=&event=login&time=' + msg.time).digest('hex');
@@ -514,13 +514,137 @@ test('WS reuses login across time slices and replaces a lost connection with a n
   assert.equal((await f.tick()).job?.done, '10');
   assert.equal(f.flags.login, 1);
   const old = f.ws;
-  old.close();
+  old.close(1006);
   await delay(1010);
   assert.equal((await f.tick()).job?.status, 'completed');
   assert.equal(f.flags.login, 2);
+  assert.ok(f.rest.includes('GET orders/102') && f.rest.includes('GET orders/103'));
   assert.equal(new Set(texts).size, 3);
   assert.deepEqual(f.reads, [[], [], []]);
   assert.equal(f.ws.readyState, 3);
+});
+
+test('普通 Maker 网络中断后核实撤单末笔、原号对冲及新仓位，按批内余量重挂', async t => {
+  const f = await exchange(t);
+  const checks: string[] = [];
+  f.flags.onMaker = o => {
+    if (f.flags.login === 1) f.ws.close(1006);
+    else {
+      checks.push('send');
+      f.fill(o, o.qty);
+    }
+  };
+  f.flags.onCancel = o => { f.fill(o, '2'); f.cancel(o); };
+  f.hooks.onLookup = o => { if (f.flags.login === 2) checks.push(o.order_id); };
+  f.hooks.beforeAccount = async () => { if (f.flags.login === 2) checks.push('account'); };
+  await f.start({ qty: '15', slice: '10' });
+  const s = await f.tick();
+  assert.equal(s.job?.status, 'running', s.job?.message);
+  assert.equal(s.job?.done, '10');
+  assert.equal(f.flags.login, 2);
+  assert.deepEqual(checks.slice(0, 3), ['100', '101', 'account']);
+  assert.ok(checks.indexOf('send') > checks.indexOf('account'));
+  assert.deepEqual(f.orders.map(o => [o.time_in_force, o.qty]), [['POC', '10'], ['IOC', '2'], ['POC', '8'], ['IOC', '8']]);
+  assert.equal(new Set(f.orders.map(o => o.text)).size, 4);
+  assert.deepEqual(s.owned, { GATE: '10', BINANCE: '-10', OKX: '0' });
+});
+
+test('普通 Maker 心跳超时仅在核清余单后重连，第二次断线不再续挂', async t => {
+  const f = await exchange(t);
+  f.flags.dropPong = true;
+  f.flags.onMaker = o => {
+    if (f.flags.login === 1) f.push('order', o);
+    else f.ws.close(1006);
+  };
+  await f.start();
+  const s = await f.tick();
+  assert.equal(s.job?.status, 'paused', s.job?.message);
+  assert.match(s.job.message, /重连上限/);
+  assert.equal(f.flags.login, 2);
+  assert.deepEqual(f.orders.map(o => o.state), ['CANCELLED', 'CANCELLED']);
+});
+
+test('普通 Maker 重连期间原单、账户或任务异常绝不放行下一张', async t => {
+  for (const what of ['missing', 'mismatch', 'position', 'open', 'margin', 'manual', 'kill', 'stop', 'conflict', 'risk', 'writer']) {
+    const f = await exchange(t);
+    f.flags.onMaker = o => {
+      if (f.flags.login > 1) { f.fill(o, o.qty); return; }
+      if (what === 'risk') f.push('asset', { ...f.asset(), available_balance: '0' });
+      f.ws.close(1006);
+    };
+    let acted = false;
+    const id = await f.start();
+    let pause: Promise<unknown> | undefined;
+    f.hooks.onLookup = o => {
+      if (f.flags.login !== 2 || acted) return;
+      acted = true;
+      if (what === 'missing') throw new Error('offline');
+      if (what === 'mismatch') Object.assign(o, { executed_qty: '1', executed_avg_price: o.price });
+      if (what === 'position') f.qty.GATE = '1';
+      if (what === 'open') f.hooks.openOrders = () => [{ ...o, order_id: '901', text: 'external', state: 'OPEN' }];
+      if (what === 'margin') f.flags.margin = '0';
+      if (what === 'manual') pause = f.pause(id);
+      if (what === 'kill') f.service.preemptInFlight();
+      if (what === 'stop') f.service.beginStop();
+      if (what === 'conflict') f.push('order', { ...o, state: 'FILLED', executed_qty: o.qty, executed_avg_price: o.price });
+      if (what === 'writer') f.flags.writer = false;
+    };
+    await f.service.tick();
+    await pause;
+    assert.ok(acted, what);
+    assert.equal(f.dispatched.length, 1, what);
+    const job = f.ledger().job!;
+    assert.equal(job.done, '0', what);
+    if (what !== 'writer') {
+      assert.equal(job.status, ['missing', 'mismatch', 'position', 'open', 'conflict'].includes(what) ? 'review' : 'paused',
+        what + ' ' + job.message);
+    }
+    if (what === 'kill') assert.match(job.message, /急停/);
+    if (what === 'stop') assert.match(job.message, /停止/);
+  }
+});
+
+test('普通 Maker 两批之间也保留断线分类，同一任务至多自动重连两次', async t => {
+  t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
+  for (const cause of ['network', 'protocol']) {
+    const f = await exchange(t);
+    await f.start({ qty: '50', slice: '10' });
+    let s = await f.tick();
+    for (let i = 0; i < (cause === 'network' ? 3 : 1); i++) {
+      if (cause === 'network') f.ws.close(1006);
+      else f.ws.push({ channel: 'invalid', event: 'subscribe', payload: {} });
+      t.mock.timers.tick(1200);
+      s = await f.tick();
+    }
+    assert.equal(s.job?.status, 'paused', s.job?.message);
+    assert.match(s.job.message, cause === 'network' ? /重连上限/ : /协议/);
+    assert.equal(f.flags.login, cause === 'network' ? 3 : 1);
+    assert.equal(f.dispatched.length, cause === 'network' ? 6 : 2);
+  }
+});
+
+test('普通 Maker 未知关闭、协议失败、未收写回执、查单异常、非适用模式都不能重连发单', async t => {
+  for (const [what, message] of [
+    ['closed', /原因未确认/], ['protocol', /协议/], ['writing', /写入期间中断/], ['timeout', /回执超时/],
+    ['lookup', /原单查询/], ['lost-read', /原单查询/], ['rpi', /网络中断/], ['okx', /网络中断/],
+  ] as const) {
+    const f = await exchange(t);
+    if (what === 'writing' || what === 'timeout') f.flags.noAck = 'POC';
+    f.flags.onMaker = o => {
+      if (what === 'closed') f.ws.close();
+      else if (what === 'protocol') f.ws.push({ channel: 'unknown', event: 'subscribe', payload: o });
+      else if (what === 'lookup' || what === 'lost-read') {
+        f.hooks.onLookup = () => { f.hooks.onLookup = () => {}; throw new Error('offline'); };
+        if (what === 'lost-read') f.ws.close(1006);
+      } else if (what !== 'timeout') f.ws.close(1006);
+    };
+    await f.start({ mode: what === 'rpi' ? 'rpi' : 'maker', short: what === 'okx' ? 'OKX' : 'BINANCE' });
+    const s = await f.tick();
+    assert.equal(s.job?.status, 'paused', what + ' ' + s.job?.message);
+    assert.match(s.job.message, message, what);
+    assert.equal(f.flags.login, 1);
+    assert.equal(f.orders.length, 1);
+  }
 });
 
 test('WS duplicate trades and same-ms final fill while the previous IOC is in flight cannot double credit', async t => {
@@ -2006,6 +2130,56 @@ test('CrossEx WS waitForRequote recovers when depth returns and vetoes immediate
     const s = await f.tick();
     assert.equal(s.job?.status, 'review', s.job?.message);
     assert.equal(gateCount, 1);
+  }
+});
+
+test('CrossEx WS Gate POC 明确触价后等待满 5 秒，原号复核、查仓和新报价后只对冲一次', async t => {
+  const f = await exchange(t);
+  let fourthAt = 0, fifthAt = 0, restStart = 0;
+  f.flags.onMaker = o => {
+    if (f.orders.length <= 4) {
+      Object.assign(o, { state: 'REJECT', reason: 'label: ORDER_POC_IMMEDIATE, message: order price 9.999 while counter price 9.999' });
+      f.push('order', o);
+      if (f.orders.length === 4) {
+        fourthAt = performance.now();
+        restStart = f.rest.length;
+        f.flags.shortBid = '9.97';
+      }
+    } else {
+      fifthAt = performance.now();
+      f.fill(o, o.qty);
+    }
+  };
+  await f.start();
+  const s = await f.tick();
+  assert.equal(s.job?.status, 'completed', s.job?.message);
+  assert.ok(fourthAt > 0 && fifthAt - fourthAt >= 4990);
+  assert.equal(s.job?.done, '10');
+  assert.deepEqual(f.orders.map(o => o.time_in_force), ['POC', 'POC', 'POC', 'POC', 'POC', 'IOC']);
+  assert.ok(Number(f.orders[4].price) < Number(f.orders[3].price));
+  const reads = f.rest.slice(restStart);
+  const detail = 'GET orders/' + f.orders[3].order_id;
+  assert.equal(reads.filter(r => r === detail).length, 2);
+  const after = reads.slice(reads.lastIndexOf(detail) + 1);
+  assert.ok(after.includes('GET positions') && after.includes('GET open_orders') && after.includes('GET rule/open_capacity'));
+});
+
+test('CrossEx WS 触价和风控拒单证据相互矛盾时保留原号，不重挂', async t => {
+  for (const wsFirst of [true, false]) {
+    const f = await exchange(t);
+    f.flags.onMaker = o => {
+      const post = 'label: ORDER_POC_IMMEDIATE, message: order price 9.999 while counter price 9.999';
+      const risk = 'TRADE_INSUFFICIENT_AVAILABLE_MARGIN_ERROR';
+      o.state = 'REJECT';
+      o.reason = wsFirst ? risk : post;
+      f.push('order', { ...o, reason: wsFirst ? post : risk });
+    };
+    await f.start();
+    const s = await f.tick();
+    assert.equal(s.job?.status, 'review', s.job?.message);
+    assert.equal(s.job.pending?.text, f.orders[0].text);
+    assert.equal(s.pendingConflict, true);
+    assert.equal(f.dispatched.length, 1);
   }
 });
 

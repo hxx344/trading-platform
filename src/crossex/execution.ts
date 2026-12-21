@@ -988,13 +988,18 @@ export async function executeBatch(runtime: Runtime): Promise<HedgeTickOutcome> 
   }
   const { plan } = job, closing = plan.action === 'close';
   const sameJob = () => book.state.job?.id === job.id && book.state.job.status === 'running';
-  const requireWindow = () => requireJobWindow(job, now());
+  const fence = runtime.killFence?.();
+  const requireWindow = () => {
+    requireJobWindow(job, now());
+    if (isMakerMode(plan.mode) && runtime.killFence?.() !== fence) throw conflict('急停已生效，计划暂停');
+  };
   let releaseL205Quota: (() => void) | undefined;
   try {
     requireWindow();
     if (book.state.inBatch || job.pending || job.ioc) throw conflict('上批尚未结清');
     if (isMakerMode(plan.mode)) await runtime.prepareMaker?.();
     if (!sameJob()) return {};
+    requireWindow();
     const link = isMakerMode(plan.mode) ? runtime.link : undefined;
     const version = link?.version;
     const [initial, account] = await Promise.all([
@@ -1030,6 +1035,8 @@ export async function executeBatch(runtime: Runtime): Promise<HedgeTickOutcome> 
           transition(s, 'completed', '计划已完成，' + label + '、' + (usesMarketHedge(plan) ? '市价对冲' : 'IOC') + '与双腿持仓已核对', now());
         } else if (current.status !== 'running') {
           transition(s, current.status, '余单与两腿已核实，不再追加委托', now());
+        } else if (runtime.stopping() || runtime.killFence?.() !== fence) {
+          transition(s, 'paused', (runtime.stopping() ? '服务正在停止' : '急停已生效') + '，余单已核实，计划暂停', now());
         } else {
           transition(s, outcome.pause ? 'paused' : 'running', outcome.message, now());
           if (!outcome.pause && outcome.retryAfterMs !== undefined && current.status === 'running') {

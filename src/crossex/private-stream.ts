@@ -8,9 +8,25 @@ const ENDPOINT = 'wss://api.gateio.ws/ws/crossex';
 const seconds = () => Math.floor(Date.now() / 1000);
 type Row = Record<string, unknown>;
 export type PrivatePush = (channel: string, payload: Row, time: number) => void;
+const failureMessages = {
+  network: '私有连接网络中断',
+  heartbeat: '私有连接心跳超时',
+  timeout: '私有连接写入回执超时',
+  writing: '私有连接写入期间中断，回执不明',
+  protocol: '私有推送协议或身份校验失败',
+  closed: '私有连接关闭，原因未确认',
+} as const;
+type PrivateFailure = keyof typeof failureMessages;
+export function privateFailureMessage(ws?: PrivateSocket) {
+  return failureMessages[ws?.failure ?? 'closed'];
+}
+export function canReconnect(ws: PrivateSocket) {
+  return !ws.alive && (ws.failure === 'network' || ws.failure === 'heartbeat');
+}
 export interface PrivateSocket {
   readonly uid: string;
   readonly alive: boolean;
+  readonly failure?: PrivateFailure;
   close(): void;
   // undefined is the ONLY safe fallback. Once send is entered even a synchronous
   // error is ambiguous. A timeout retires this connection before reconciliation.
@@ -31,6 +47,7 @@ export function openPrivate({ key, secret }: Credentials, uid: string, symbols: 
     let ws: WebSocket;
     try { ws = socket(ENDPOINT); } catch { reject(error); return; }
     let closed = false, loggedIn = false, ready = false, awaitingPong = false;
+    let failure: PrivateFailure | undefined;
     const channels = trading ? ['order', 'usertrades', 'position', 'asset'] : ['order', 'usertrades'];
     const targets = (channel: string) => channel === 'asset' ? ['!all'] : symbols;
     const pending = new Map<string, { channel: string; finish(reply?: Row): void }>();
@@ -50,13 +67,14 @@ export function openPrivate({ key, secret }: Credentials, uid: string, symbols: 
     const session: PrivateSocket = {
       uid, close,
       get alive() { return ready && !closed && ws.readyState === 1; },
+      get failure() { return failure; },
       request(channel, payload, guard) {
         if (!trading || !session.alive || ws.bufferedAmount > 0) return;
         const request_id = randomUUID();
         const frame = JSON.stringify({ time: seconds(), event: 'api', channel, request_id, payload });
         guard();
         return new Promise<Row>((accept, refuse) => {
-          const timer = setTimeout(fail, 750);
+          const timer = setTimeout(() => fail('timeout'), 750);
           pending.set(request_id, { channel, finish(reply) {
             clearTimeout(timer);
             pending.delete(request_id);
@@ -67,21 +85,30 @@ export function openPrivate({ key, secret }: Credentials, uid: string, symbols: 
         });
       },
     };
-    function fail() {
+    function fail(reason: PrivateFailure = 'protocol') {
       if (closed) return;
+      // Record before close() drains the requests. A lost write receipt always
+      // vetoes unattended recovery, even on a genuine transport failure.
+      failure = pending.size && reason !== 'timeout' ? 'writing' : reason;
       close();
       if (ready) lost();
       else reject(error);
     }
     function ping() {
       if (closed) return;
-      if (awaitingPong) return fail();
+      if (awaitingPong) return fail('heartbeat');
       awaitingPong = true;
       try { ws.send(JSON.stringify({ time: seconds(), event: 'ping', channel: 'crossex.ping' })); }
       catch { fail(); }
     }
 
-    ws.onclose = ws.onerror = fail;
+    ws.onclose = event => fail(event?.code === 1006 ? 'network' : 'closed');
+    ws.onerror = event => {
+      const err: unknown = event && 'error' in event ? event.error : undefined;
+      const cause = isRecord(err) && isRecord(err.cause) ? err.cause : err;
+      const code = isRecord(cause) ? cause.code : undefined;
+      fail(code === 'ECONNRESET' || code === 'ETIMEDOUT' || code === 'ENETUNREACH' ? 'network' : 'closed');
+    };
     ws.onopen = () => {
       if (closed) return;
       try {

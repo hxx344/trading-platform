@@ -2182,7 +2182,7 @@ export async function executeMaker(rt: Runtime, initialPrice: Pricing, initialGu
       const risk = koruWaitRisk(adjustMarketCapacity(prices), plan, restricted, current.done, job.startOwned);
       if (risk) throw new PauseMaker(risk);
     }
-    fast.confirmLate(fault, raw);
+    fast.confirmLate(fault, raw, repairedPartial);
     recordPush(fault, '第 ' + pushChecks + ' 次复查通过，原单、对冲、挂单和持仓已核实');
     pushCheckStage = '余单核实';
     refreshAfterReconnect = true;
@@ -2661,6 +2661,9 @@ export async function executeMaker(rt: Runtime, initialPrice: Pricing, initialGu
       let step: Awaited<ReturnType<typeof runSingleOrder>>;
       try {
         const guard = () => {
+          // The first order of a new batch uses the outer preflight guard,
+          // which has no access to the previous batch's repair evidence.
+          if (auditAssets && !continuingBatch) fast?.guard();
           try { nextGuard!(); }
           catch (error) {
             if (!continuingBatch && split && error instanceof MarketMoved) {

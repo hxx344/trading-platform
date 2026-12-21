@@ -1429,8 +1429,12 @@ for (const scenario of ['partial', 'tail', 'during-read', 'full', 'second', 'twi
   });
 }
 
+const priorFaults = ['next-live', 'reconnected', 'old-error', 'terminal-error', 'trade-error', 'trade-changed',
+  'trade-reconnected', 'hedge-trade-changed'];
+const priorRepeats = ['old-safe', 'trade-safe', 'hedge-trade-safe'];
 for (const fault of ['list-back', 'list-average', 'push-average', 'trade-clock', 'repeated-fill', 'after-settle', 'after-hedge',
-  'ioc-error', 'ioc-changed', 'ioc-bad-id', 'idle', 'next-live', 'reconnected', 'old-safe', 'clean']) {
+  'ioc-error', 'ioc-changed', 'ioc-bad-id', 'idle', 'next-bad-time', 'reconnected-bad-time',
+  ...priorFaults, ...priorRepeats, 'clean']) {
   test('KORU 部成复查保留逐量反证并核实补单后才可续挂 ' + fault, async t => {
     t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
     const f = await exchange(t);
@@ -1439,14 +1443,27 @@ for (const fault of ['list-back', 'list-average', 'push-average', 'trade-clock',
     f.hooks.restAssets = poolRows;
     let checkedIoc = false;
     let priorOpen: Row;
+    let priorTrade: Row;
+    function recordTrade(o: Row) {
+      priorTrade = { user_id: uid, order_id: o.order_id, text: o.text, symbol: o.symbol, side: o.side,
+        transaction_id: '501', price: o.executed_avg_price, qty: '1', create_time: o.update_time };
+      f.push('usertrades', priorTrade);
+    }
     let liveAtSignal = false, cancelledAtSignal = false;
     f.flags.onMaker = o => {
       if (o !== f.orders[0]) {
-        if (fault === 'next-live' || fault === 'reconnected' || fault === 'old-safe') {
+        if (priorFaults.includes(fault) || priorRepeats.includes(fault)) {
           setTimeout(() => {
             liveAtSignal = o.state === 'OPEN';
-            f.push('order', fault === 'old-safe' ? priorOpen :
-              { ...priorOpen, update_time: String(Number(priorOpen.update_time) + 1) });
+            if (fault.includes('trade-')) {
+              f.push('usertrades', fault.endsWith('-safe') ? priorTrade :
+                fault === 'trade-error' ? { ...priorTrade, error: 'bad' } : { ...priorTrade, qty: '2' });
+            } else if (fault.endsWith('-error')) {
+              f.push('order', { ...(fault === 'terminal-error' ? f.orders[0] : priorOpen), error: 'bad' });
+            } else {
+              f.push('order', fault === 'old-safe' ? priorOpen :
+                { ...priorOpen, update_time: String(Number(priorOpen.update_time) + 1) });
+            }
             // The signal can precede the first verified live lookup. Give
             // the cancellation a turn before simulating another match.
             setTimeout(() => { if (o.state === 'OPEN') f.fill(o, o.qty); }, 200);
@@ -1457,6 +1474,7 @@ for (const fault of ['list-back', 'list-average', 'push-average', 'trade-clock',
       const open = { ...o };
       priorOpen = open;
       f.fill(o, '194.5');
+      if (fault.startsWith('trade-') && fault !== 'trade-clock') recordTrade(o);
       if (fault === 'push-average') f.push('order', { ...o, executed_avg_price: '7' });
       if (fault === 'trade-clock' || fault === 'repeated-fill') {
         t.mock.timers.tick(2);
@@ -1498,13 +1516,14 @@ for (const fault of ['list-back', 'list-average', 'push-average', 'trade-clock',
         f.hooks.restPosition = row => row.symbol === symbol('BINANCE') ? { ...row, position_id: 'bogus', create_time: '0' } : row;
       }
       f.fill(o, o.qty);
+      if (fault.startsWith('hedge-trade-') && o === f.orders[1]) recordTrade(o);
       t.mock.timers.tick(1);
       f.publish('BINANCE');
     };
     await f.service.tick();
     const job = f.ledger().job!;
     const sent = f.dispatched.map(o => o.qty);
-    if (['clean', 'idle', 'next-live', 'reconnected', 'old-safe'].includes(fault)) {
+    if (['clean', 'idle', ...priorFaults, ...priorRepeats].includes(fault) || fault.endsWith('-bad-time')) {
       assert.deepEqual(sent, ['200', '194.5'], job.message);
       assert.equal(job.done, '194.5');
       assert.equal(checkedIoc, true);
@@ -1512,17 +1531,19 @@ for (const fault of ['list-back', 'list-average', 'push-average', 'trade-clock',
       assert.equal(job.nextAt, Date.now() + 5000);
       t.mock.timers.tick(4999);
       if (fault === 'idle') f.push('order', { ...priorOpen!, update_time: String(Number(priorOpen!.update_time) + 1) });
-      if (fault === 'reconnected') f.ws.close(1006);
+      if (fault.includes('reconnected')) f.ws.close(1006);
+      if (fault.endsWith('-bad-time')) f.hooks.restPosition = row => ({ ...row, update_time: '' });
       await f.service.tick();
       assert.equal(f.dispatched.length, 2);
       t.mock.timers.tick(1);
       f.publish('GATE'); f.publish('BINANCE');
       await f.service.tick();
       const next = f.ledger().job!;
-      if (fault === 'idle') {
+      if (fault === 'idle' || fault.endsWith('-bad-time')) {
         assert.equal(f.dispatched.length, 2);
         assert.notEqual(next.status, 'running');
-      } else if (fault === 'next-live' || fault === 'reconnected') {
+        if (fault.endsWith('-bad-time')) assert.match(next.message, /交易所时间/);
+      } else if (priorFaults.includes(fault)) {
         assert.equal(liveAtSignal, true);
         assert.equal(cancelledAtSignal, true, next.message);
         assert.equal(next.done, '194.5');
@@ -1530,7 +1551,7 @@ for (const fault of ['list-back', 'list-average', 'push-average', 'trade-clock',
         assert.deepEqual(f.dispatched.map(o => o.qty), ['200', '194.5', '200']);
       } else {
         assert.equal(next.done, '394.5', next.message);
-        if (fault === 'old-safe') assert.equal(liveAtSignal, true);
+        if (priorRepeats.includes(fault)) assert.equal(liveAtSignal, true);
         if (fault === 'clean') {
           t.mock.timers.tick(5000);
           f.publish('GATE'); f.publish('BINANCE');

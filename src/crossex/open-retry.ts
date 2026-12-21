@@ -13,6 +13,24 @@ export function openReadCheck(rt: Runtime) {
   if (job?.status === 'running' && splitKoruOpen(job.plan)) return { owned, plan: job.plan };
 }
 
+function partialReadRisk(error: ReadFailure, job: Job, quotes?: Market) {
+  const partial = readVeto(error);
+  if (quotes) return koruWaitRisk(quotes, job.plan, null, job.done, job.startOwned, partial);
+  // An idle settlement read has no paired pricing snapshot. Never replace a
+  // budget or tier that could veto the remaining plan with a later response.
+  if (partial && (partial.available !== undefined || Object.keys(partial.risks).length)) {
+    return '核仓时账户数据不完整，须核对余额和持仓档位';
+  }
+}
+
+export function canRepeatIdleRead(rt: Runtime, error: unknown) {
+  const { job, owned } = rt.book.state;
+  return error instanceof ReadFailure && error.transient && job?.status === 'running' &&
+    !job.stopRequested && !job.pending && !job.ioc && !job.pendingHedge && !job.hedgeCheck &&
+    splitKoruOpen(job.plan) && matched(owned, job.plan.short) && !rt.stopping() &&
+    !partialReadRisk(error, job);
+}
+
 // Wait for both reads. A faster network failure must not hide a sibling's hard failure.
 export async function readBatchInputs(job: Job, market: Promise<Market>, account: Promise<Account>): Promise<[Market, Account]> {
   const { plan } = job;
@@ -20,7 +38,7 @@ export async function readBatchInputs(job: Job, market: Promise<Market>, account
   const [quotes, owner] = await Promise.allSettled([market, account]);
   if (quotes.status === 'rejected') throw new ReadFailure('CrossEx 查询失败，请检查账户与权限');
   if (owner.status === 'rejected' && owner.reason instanceof ReadFailure && owner.reason.transient) {
-    const risk = koruWaitRisk(quotes.value, plan, null, job.done, job.startOwned, readVeto(owner.reason));
+    const risk = partialReadRisk(owner.reason, job, quotes.value);
     if (risk) throw new ReadFailure(risk);
   }
   if (owner.status === 'rejected') throw owner.reason;

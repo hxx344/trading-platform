@@ -1,8 +1,9 @@
 // 独立执行行情。CrossEx 的 Gate、OKX 快照保留原生张数，按执行器自己的规格换算。
 // 页面盘口和增量帧不进入此路径。
 import { isRecord } from '../live/http.ts';
+import Decimal from '../vendor/decimal.mjs';
 import { needsBookSpec } from './book-spec.ts';
-import { bookDepth, InvalidOpenCapacity, type Book, type Market, type MarketFeed, type Quote } from './market.ts';
+import { bookDepth, InvalidOpenProtection, type Book, type Market, type MarketFeed, type Quote } from './market.ts';
 import { isLegacyKoruPair, legacyKoruSymbol, parseSymbolInfo, resolvePair, splitKoruOpen } from './pair.ts';
 import { freshHedgeQuote } from './pricing.ts';
 import { koruTicker } from './koru-ticker.ts';
@@ -11,6 +12,18 @@ import { isTradingVenue, usesQueuePricing, type LegacyVenue, type Plan, type Ven
 const endpoint = 'wss://api.gateio.ws/ws/crossex/public';
 const DEFAULT_SYMBOLS = ['GATE_FUTURE_KORU_USDT', 'BINANCE_FUTURE_KORU_USDT', 'OKX_FUTURE_KORU_USDT'];
 export class MarketMoved extends Error {}
+
+// A WS depth can expire while protection is in flight. REST supplies the book,
+// but a more permissive second response cannot erase the first limit or renew it.
+function restrictFallback(fresh: Quote, prior: Quote, expected: string): Quote {
+  if (prior.error || prior.capacityError || prior.symbol !== expected || fresh.symbol !== expected ||
+      prior.venue !== fresh.venue || !prior.rule || JSON.stringify(prior.rule) !== JSON.stringify(fresh.rule) ||
+      prior.bookSpec?.value !== fresh.bookSpec?.value || prior.bookSpec?.decimalSize !== fresh.bookSpec?.decimalSize) {
+    throw new InvalidOpenProtection('回退盘口与本轮保护数据不一致，请核对合约和开仓限制');
+  }
+  if (prior.capacity === null || (fresh.capacity !== null && new Decimal(fresh.capacity).lt(prior.capacity))) return fresh;
+  return { ...fresh, capacity: prior.capacity, capacityAt: Math.min(prior.capacityAt, fresh.capacityAt) };
+}
 
 function channelsFor(symbols: readonly string[]): Map<string, string[]> {
   const unique = [...new Set(symbols)].filter(symbol => isTradingVenue(parseSymbolInfo(symbol)?.venue));
@@ -207,14 +220,18 @@ export function executionPrices(
       const protectFn = isLegacyKoruPair(pair) && feed.protection
         ? () => feed.protection!(plan.short, opening)
         : feed.protectionPair ? () => feed.protectionPair!(pair, opening) : undefined;
+      let refreshed: Market | undefined;
       if (protectFn && !coldBatch) {
         if (forceProtection || !protection || keyOf(protection.gate) !== pair.legA.symbol || keyOf(protection.short) !== pair.legB.symbol || [protection.gate, protection.short].some(q =>
           Date.now() - q.ruleAt >= 15_000 || (opening && Date.now() - q.capacityAt >= 2500))) {
-          const next = await protectFn().catch(error => {
-            if (error instanceof InvalidOpenCapacity && splitKoruOpen(plan)) throw error;
+          refreshed = await protectFn().catch(error => {
+            if (error instanceof InvalidOpenProtection && splitKoruOpen(plan)) throw error;
             return undefined;
           });
-          if (next && ticket === generation) protection = next;
+          if (refreshed && ticket === generation) protection = refreshed;
+        }
+        if (refreshed && ticket !== generation && splitKoruOpen(plan)) {
+          throw new InvalidOpenProtection('保护数据刷新期间已变更，请核对开仓限制');
         }
         const gate = quote(protection?.gate, opening), short = quote(protection?.short, opening);
         if (gate && short && keyOf(gate) === pair.legA.symbol && keyOf(short) === pair.legB.symbol) return { gate, short };
@@ -222,9 +239,13 @@ export function executionPrices(
         const gate = quote(protection?.gate, opening), short = quote(protection?.short, opening);
         if (gate && short && keyOf(gate) === pair.legA.symbol && keyOf(short) === pair.legB.symbol) return { gate, short };
       }
-      const snapshot = (!isLegacyKoruPair(pair) && feed.readPair)
+      const full = (!isLegacyKoruPair(pair) && feed.readPair)
         ? await feed.readPair(pair, true)
         : await feed.read(plan.short, true);
+      const snapshot = refreshed && splitKoruOpen(plan) ? {
+        gate: restrictFallback(full.gate, refreshed.gate, pair.legA.symbol),
+        short: restrictFallback(full.short, refreshed.short, pair.legB.symbol),
+      } : full;
       if (ticket === generation) protection = snapshot;
       return snapshot;
     },

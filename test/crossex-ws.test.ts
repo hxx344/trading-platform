@@ -57,7 +57,7 @@ async function exchange(t: TestContext, commits?: number[], extraOptions?: Parti
   const ids = { GATE: '10', BINANCE: '11', OKX: '12' };
   const hooks = {
     reply: undefined as undefined | Record<string, unknown>, beforeReject: (_payload: Row) => {},
-    beforePositions: async () => {}, onDepthRead: () => {},
+    beforePositions: async () => {}, onDepthRead: () => {}, onCapacity: () => {},
     depthFailure: undefined as Response | undefined, capacityFailure: undefined as Response | undefined,
     restPosition: (row: Row): Row => row,
     onLookup: (_o: Row) => {},
@@ -239,6 +239,7 @@ async function exchange(t: TestContext, commits?: number[], extraOptions?: Parti
     }, ...(flags.gateTier && v === 'GATE' ? [{ tier: '2', min_risk_limit_value: '120', max_risk_limit_value: '999999',
       leverage_max: '2', maintenance_rate: '0.01', quick_cal_amount: '0' }] : [])] })));
     if (path === 'rule/open_capacity') {
+      hooks.onCapacity();
       if (hooks.capacityFailure) return hooks.capacityFailure;
       if (flags.capacityFail) return new Response('unavailable', { status: 503 });
       return json(flags.capacity
@@ -318,7 +319,7 @@ async function exchange(t: TestContext, commits?: number[], extraOptions?: Parti
   await command('setup', { bindingVersion: (await state()).bindingVersion, credentials });
   return {
     flags, hooks, ids, asset, position, elapsed, writeTimes, writeCounts, reads, rest, orders, dispatched, qty, state, fill, push, cancel, publish,
-    tickers, get ws() { return privateWs; }, get prices() { return publicWs; }, get service() { return service; },
+    tickers, market: options.market!, get ws() { return privateWs; }, get prices() { return publicWs; }, get service() { return service; },
     restart() { service.close(); flags.writer = true; service = openCrossEx(options); },
     ledger() {
       const db = new DatabaseSync(join(dir, 'crossex-koru.sqlite'), { readOnly: true });
@@ -336,7 +337,8 @@ async function exchange(t: TestContext, commits?: number[], extraOptions?: Parti
     async start(patch: Partial<Plan> = {}) {
       flags.closing = patch.action === 'close';
       const preview = await service.preview({ ...plan, ...patch }, 'session');
-      return (await command('start', { previewId: preview.previewId, mode: preview.plan.mode })).jobId!;
+      return (await command('start', { previewId: preview.previewId, mode: preview.plan.mode,
+        ...(patch.makerLeg ? { makerLeg: patch.makerLeg } : {}) })).jobId!;
     },
     async tick() { await service.tick(); return state(); },
     pause: (jobId: string) => command('control', { jobId, action: 'pause' }),
@@ -432,6 +434,132 @@ test('KORU 分批开仓部分成交后保护刷新收到无效容量不复用旧
     assert.match(s.job!.message, /容量/);
     assert.equal(s.job!.done, '4');
     assert.equal(f.orders.length, 2);
+  }
+});
+
+test('KORU 分批开仓回退盘口保留容量的原时间、读取错误和规则冲突', async t => {
+  t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
+  const f = await exchange(t);
+  const prices = executionPrices(() => new Socket() as unknown as WebSocket);
+  t.after(() => prices.close());
+  const p = { ...plan, qty: '20' };
+  const feed = { ...f.market, async read(short: Plan['short'], fresh: boolean) {
+    t.mock.timers.tick(200);
+    f.flags.capacity = '';
+    return f.market.read(short, fresh);
+  } };
+  const before = Date.now();
+  f.flags.capacity = '999';
+  const result = await prices.read(feed, p, true);
+  assert.equal(result.short.capacity, '999');
+  assert.equal(result.short.capacityAt, before);
+  assert.equal(result.gate.capacityAt, before + 200);
+  f.flags.capacity = '1';
+  const offline = await prices.read({ ...feed, async read(short, fresh) {
+    f.flags.capacityFail = true;
+    return feed.read(short, fresh);
+  } }, p, false, true);
+  assert.equal(offline.short.capacity, '1');
+  assert.ok(offline.short.capacityError);
+  f.flags.capacityFail = false;
+  await assert.rejects(prices.read({ ...feed, async read(short, fresh) {
+    f.flags.gateTier = true;
+    return feed.read(short, fresh);
+  } }, p, false, true), /保护数据不一致/);
+  f.flags.maxMarket = 'invalid';
+  await assert.rejects(prices.read(feed, p, false, true), /规则或风险档位/);
+  f.flags.capacityFail = true;
+  await assert.rejects(prices.read(feed, p, false, true), /规则或风险档位/);
+});
+
+test('KORU 分批开仓强刷期间 WS 过期，回退 REST 不能冲掉同轮较低容量', async t => {
+  t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
+  for (const [early, later] of [['1', ''], ['1', '9999'], ['9999', '1']]) {
+    const f = await exchange(t);
+    f.flags.gateAsk = '10.10';
+    f.flags.shortBid = '10.05';
+    let refresh = 0;
+    f.hooks.onCapacity = () => {
+      if (!f.flags.cancels) return;
+      if (++refresh === 1) t.mock.timers.tick(1100);
+      f.flags.capacity = refresh === 1 ? early : later;
+    };
+    f.flags.onMaker = o => {
+      if (f.orders.length > 1) return f.fill(o, o.qty);
+      f.fill(o, '4');
+      setTimeout(() => { f.flags.shortBid = '10.01'; f.publish('BINANCE'); }, 40);
+    };
+    await f.start({ qty: '20' });
+    await f.service.tick();
+    const s = f.ledger();
+    assert.equal(refresh, 2, s.job!.message);
+    assert.equal(s.job!.status, 'paused', s.job!.message);
+    assert.match(s.job!.message, /容量/);
+    assert.equal(s.job!.done, '4');
+    f.flags.capacity = '';
+    t.mock.timers.tick(2000);
+    await f.service.tick();
+    assert.equal(f.orders.length, 2);
+  }
+});
+
+test('KORU 分批开仓核仓补读不覆盖同轮余额或持仓档位，纯超时可恢复', async t => {
+  for (const cause of ['margin', 'tier', 'shortMaker', 'offline']) {
+    const f = await exchange(t);
+    const shortMaker = cause === 'shortMaker';
+    const lowBalance = shortMaker || cause === 'margin';
+    let reads = 0, failed = 0;
+    const idle = () => shortMaker ? f.orders.length === 2 : !!f.flags.cancels;
+    f.hooks.beforeAccount = async () => {
+      if (!idle()) return;
+      f.flags.margin = ++reads === 1 && lowBalance ? '0.01' : '100000';
+      if (!lowBalance && reads === 1) {
+        failed++;
+        throw new Error('offline');
+      }
+    };
+    f.hooks.beforePositions = async () => {
+      if (!idle() || failed || !lowBalance) return;
+      failed++;
+      await delay(5);
+      throw new Error('offline');
+    };
+    f.hooks.restPosition = row => {
+      if (cause === 'tier' && idle() && reads === 1 && row.symbol === symbol('BINANCE')) {
+        return Object.assign(row, { risk_limits: [{ symbol: row.symbol, tiers: [{
+          tier: '1', min_risk_limit_value: '0', max_risk_limit_value: '80', leverage_max: '25',
+          maintenance_rate: '0.01', quick_cal_amount: '0',
+        }] }] });
+      }
+      return row;
+    };
+    if (!shortMaker) {
+      f.flags.gateAsk = '10.10';
+      f.flags.shortBid = '10.05';
+      f.flags.onMaker = o => {
+        if (f.orders.length > 1) return f.fill(o, o.qty);
+        f.fill(o, '4');
+        setTimeout(() => { f.flags.shortBid = '10.01'; f.publish('BINANCE'); }, 40);
+      };
+    }
+    await f.start({ qty: '20', ...(shortMaker ? { makerLeg: 'B' as const } : {}) });
+    await f.service.tick();
+    const s = f.ledger();
+    const note = cause + ' ' + s.job!.message;
+    assert.equal(failed, 1, note);
+    if (cause === 'offline') {
+      assert.ok(reads >= 2, note);
+      assert.equal(s.job!.status, 'running', note);
+      assert.equal(s.job!.done, '10', note);
+      assert.deepEqual(f.orders.map(o => o.qty), ['10', '4', '6', '6']);
+      continue;
+    }
+    assert.equal(reads, 1, note);
+    assert.equal(s.job!.status, 'review', note);
+    assert.equal(s.job!.done, shortMaker ? '10' : '4', note);
+    f.flags.margin = '100000';
+    await f.service.tick();
+    assert.equal(f.orders.length, 2, note);
   }
 });
 

@@ -9,8 +9,8 @@ import { D, matched, requireCurrent, requireOwned, requirePlan } from './guards.
 import { conflict, emptyEvidence, venues, type Ledger } from './ledger.ts';
 import { makerState, MAX_MAKER_RECONNECTS } from './maker-state.ts';
 import { MarketMoved } from './maker-market.ts';
-import { openReadCheck } from './open-retry.ts';
-import { InvalidOpenCapacity, type Market, type Quote } from './market.ts';
+import { canRepeatIdleRead, openReadCheck } from './open-retry.ts';
+import { InvalidOpenProtection, type Market, type Quote } from './market.ts';
 import { intentSymbol, isLegacyVenue, legacyKoruSymbol, splitKoruOpen } from './pair.ts';
 import { canReconnect, privateFailureMessage } from './private-stream.ts';
 import {
@@ -528,10 +528,7 @@ export async function readAccountAfterSettled(
     try {
       account = await client.account(undefined, openReadCheck(rt));
     } catch (error) {
-      const job = rt.book.state.job;
-      if (!last && i < 2 && error instanceof ReadFailure && error.transient && job?.status === 'running' &&
-          splitKoruOpen(job.plan) && !job.pending && !job.ioc && !job.pendingHedge &&
-          matched(rt.book.state.owned, job.plan.short) && !rt.stopping()) continue;
+      if (!last && i < 2 && canRepeatIdleRead(rt, error)) continue;
       if (error instanceof TerminalOpenOrdersError) {
         if (error.uid !== uid) throw conflict('账户身份不符');
         if (classifyOpenOrders(error.openOrders, null, null, settledMap, rt.now()) === 'stale-settled') {
@@ -587,10 +584,7 @@ async function confirmedAccount(
       a = await liveAccount(rt, maker, check ? acc => check(acc, debitStart) : undefined, settled, requireAllSymbols);
     } catch (error) {
       // Only retry an idle read. Never delay withdrawal of a live order.
-      const current = rt.book.state.job;
-      if (!maker && current?.status === 'running' && !current.pending && !current.ioc &&
-          error instanceof ReadFailure && error.transient && splitKoruOpen(current.plan) &&
-          networkAttempt < 2 && !rt.stopping()) {
+      if (!maker && networkAttempt < 2 && canRepeatIdleRead(rt, error)) {
         await rt.pause(++networkAttempt * 250);
         if (rt.stopping() || rt.book.state.job?.status !== 'running') throw error;
         continue;
@@ -2191,7 +2185,7 @@ export async function executeMaker(rt: Runtime, initialPrice: Pricing, initialGu
       }
     }
   } catch (error) {
-    if ((error instanceof PauseMaker || error instanceof InvalidOpenCapacity) &&
+    if ((error instanceof PauseMaker || error instanceof InvalidOpenProtection) &&
         !book.state.job?.pending && !book.state.job?.ioc && matched(book.state.owned, plan.short)) {
       if (ordersPlaced > 0) await settleAccountBeforeExit(false);
       else fast?.guard();

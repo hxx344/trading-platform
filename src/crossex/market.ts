@@ -145,7 +145,7 @@ function okxRow(raw: unknown, book: boolean, instId: string): Row {
   return depth;
 }
 const unavailable: Result = { data: undefined, at: 0 };
-export class InvalidOpenCapacity extends Error {}
+export class InvalidOpenProtection extends Error {}
 async function get(fetchImpl: typeof fetch, url: string, body?: unknown, classify = false): Promise<Result | null> {
   const start = Date.now();
   const signal = AbortSignal.timeout(4000);
@@ -642,17 +642,19 @@ export function createMarket(fetchImpl: typeof fetch = fetch): MarketFeed {
       observeSpec(pair.legA.symbol, instrument(pair.legA), contracts),
       observeSpec(pair.legB.symbol, instrument(pair.legB), contracts),
     ]);
-    function base(leg: PairConfig['legA'], bookSpec?: BookSpec): Quote {
+    // Check both legs before either can short-circuit on a transient capacity read.
+    const gateRule = parseRule(pair.legA.symbol, catalog, tiers);
+    const shortRule = parseRule(pair.legB.symbol, catalog, tiers);
+    if (!gateRule.rule || !shortRule.rule) throw new InvalidOpenProtection('全仓合约规则或风险档位不可用');
+    function base(leg: PairConfig['legA'], rule: ReturnType<typeof parseRule>, bookSpec?: BookSpec): Quote {
       let capacity: string | null = null;
       if (opening) {
         try { capacity = capacityOfSymbol(leg.symbol, leg.side, cap?.data); }
         catch (error) {
           if (cap === unavailable) throw error;
-          throw new InvalidOpenCapacity('开仓容量响应无效，请核对');
+          throw new InvalidOpenProtection('开仓容量响应无效，请核对');
         }
       }
-      const rule = parseRule(leg.symbol, catalog, tiers);
-      requireData(rule.rule);
       if (bookSpec) rule.ruleAt = Math.min(rule.ruleAt, bookSpec.at);
       return {
         ...rule, bookSpec, venue: leg.venue, symbol: leg.symbol, quoteCoin: parseSymbolInfo(leg.symbol)!.quote,
@@ -661,7 +663,7 @@ export function createMarket(fetchImpl: typeof fetch = fetch): MarketFeed {
         capacityAt: cap?.at ?? 0, capacityError: null, error: needsBookSpec(leg.venue) && !bookSpec ? '盘口或合约乘数不可用' : null,
       };
     }
-    return { gate: base(pair.legA, a), short: base(pair.legB, b) };
+    return { gate: base(pair.legA, gateRule, a), short: base(pair.legB, shortRule, b) };
   }
 
   return {

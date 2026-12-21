@@ -16,9 +16,10 @@ export function verifiedLeverageNotice({ notice, pendingLeverage }: Pick<State, 
 
 export function taskPercent(done: string, target: string) {
   const pct = new ProgressDecimal(done).times(100).div(target);
-  if (!pct.isFinite()) return '—';
-  if (pct.gt(0) && pct.lt('0.01')) return '<0.01%';
-  return pct.toDecimalPlaces(2, Decimal.ROUND_DOWN).toFixed() + '%';
+  if (!pct.isFinite()) return { label: '—', value: undefined };
+  if (pct.gt(0) && pct.lt('0.01')) return { label: '<0.01%', value: pct.toNumber() };
+  const truncated = pct.toDecimalPlaces(2, Decimal.ROUND_DOWN);
+  return { label: truncated.toFixed() + '%', value: truncated.toNumber() };
 }
 
 export function currentTaskAccount(state: State, now: number) {

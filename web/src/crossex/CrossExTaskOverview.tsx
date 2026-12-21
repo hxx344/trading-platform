@@ -61,8 +61,8 @@ export function CrossExTaskOverview({ job, state, vm, routine }: {
           <strong>{job.done}</strong>{' / '}{plan.qty} {unit}
           {opening && job.startOwned && !new Decimal(job.startOwned).isZero() ? '（起仓 ' + job.startOwned + ' ' + unit + '）' : ''}
         </div>
-        <span className="cx-percent">{percent}</span>
-        <progress aria-label={legacy ? '双腿成交进度' : '主腿成交进度'} value={Number(job.done)} max={Number(plan.qty)} />
+        <span className="cx-percent">{percent.label}</span>
+        <progress aria-label={legacy ? '双腿成交进度' : '主腿成交进度'} aria-valuetext={percent.label} value={percent.value} max={100} />
       </div>
       {net ? <div className="cx-task-stat">
         <span>已入账净敞口</span>

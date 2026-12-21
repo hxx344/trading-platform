@@ -285,6 +285,7 @@ test('CrossEx 开仓挂单在途时，任务和草稿独立显示整笔双腿预
     body.job.pending = { venue: 'GATE', side: 'BUY', tif: 'POC', qty: '200', price: '9.99', text: 'pending-maker' };
     body.job.message = 'Gate 普通 Maker 批内自动追价挂单，按已成交股数对冲';
     if (mode !== 'pending') body.pendingId = 'confirmed-id';
+    if (mode === 'almost') body.job.done = '999.999999999999999999999999';
     if (mode === 'cancel') body.job.status = 'paused';
     if (mode === 'conflict') body.pendingConflict = true;
     if (mode === 'blocked') body.notice = '执行账本暂不可写，已拦截所有新委托，恢复后须人工核对';
@@ -343,9 +344,15 @@ test('CrossEx 开仓挂单在途时，任务和草稿独立显示整笔双腿预
   await progress.locator('.cx-leg').nth(1).getByText('限价 FOK').waitFor();
   assert.doesNotMatch(await progress.locator('.cx-leg').nth(1).innerText(), /市价对冲|IOC 对冲/);
   assert.match(await progress.locator('.callout.warning').innerText(), /FOK 卖 1\.5 股，限价 10\.01/);
+  mode = 'almost';
+  await refresh();
+  await progress.getByText('99.99%', { exact: true }).waitFor();
+  const bar = progress.getByRole('progressbar', { name: '双腿成交进度' });
+  assert.equal(await bar.getAttribute('aria-valuetext'), '99.99%');
+  assert.equal(await bar.evaluate(el => el.value < el.max), true);
   mode = 'confirmed';
   await refresh();
-  await progress.getByText('挂单在途').waitFor();
+  await progress.getByText('0%', { exact: true }).waitFor();
   await ticket.getByRole('button', { name: '只减平仓' }).click();
   assert.equal(await draftMargin.count(), 0);
   assert.equal(await jobMargin.getByText('915 USDT').count(), 1);

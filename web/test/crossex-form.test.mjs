@@ -62,11 +62,12 @@ test('CrossEx 仅正常已回号且时限内账实一致的 Maker 收起长编�
 });
 
 test('CrossEx 进度向下截断，24 位小数也不把未完成显示为已完成', () => {
-  assert.equal(taskPercent('1.6', '1000'), '0.16%');
-  assert.equal(taskPercent('0.001', '1000'), '<0.01%');
-  assert.equal(taskPercent('999.9999', '1000'), '99.99%');
-  assert.equal(taskPercent('0.999999999999999999999999', '1'), '99.99%');
-  assert.equal(taskPercent('1000', '1000'), '100%');
+  assert.deepEqual(taskPercent('1.6', '1000'), { label: '0.16%', value: 0.16 });
+  assert.deepEqual(taskPercent('0.001', '1000'), { label: '<0.01%', value: 0.0001 });
+  assert.deepEqual(taskPercent('999.9999', '1000'), { label: '99.99%', value: 99.99 });
+  assert.deepEqual(taskPercent('0.999999999999999999999999', '1'), { label: '99.99%', value: 99.99 });
+  assert.deepEqual(taskPercent('1000', '1000'), { label: '100%', value: 100 });
+  assert.deepEqual(taskPercent('0', '0'), { label: '—', value: undefined });
 });
 
 const market = {

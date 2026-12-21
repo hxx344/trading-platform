@@ -1318,7 +1318,9 @@ export function openCrossEx({ dividendDesk, dir, assertWriter, now = Date.now, m
         }
       }
       if (operation === 'rebalance-config') {
-        const disableNav = dividendPosition()?.dividendMandate?.navQtyRatio !== undefined && (body.config as { enabled?: unknown })?.enabled === false;
+        const protectedNav = dividendPosition(s)?.dividendMandate?.navQtyRatio ||
+          (active(s) && s.job?.plan.dividendMandate?.navQtyRatio);
+        const disableNav = protectedNav && (body.config as { enabled?: unknown })?.enabled === false;
         const nextConfig = disableNav
           ? { ...emptyRebalanceState().config, enabled: false }
           : parseRebalanceConfig(body.config, s.rebalance?.config);
@@ -1330,7 +1332,7 @@ export function openCrossEx({ dividendDesk, dir, assertWriter, now = Date.now, m
             throw conflict('运行中或持仓非空时不能切换默认调仓组合');
           }
         }
-        if (dividendPosition(s)?.dividendMandate?.navQtyRatio) {
+        if (protectedNav) {
           if (nextConfig.enabled || nextPair && pairKey(nextPair) !== pairKey(currentActivePair())) throw conflict('净值配平仅能由除息计划授权');
           nextPair = undefined;
         }

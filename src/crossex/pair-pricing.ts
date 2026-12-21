@@ -294,7 +294,7 @@ export function computePairPricing(
   }
 
   const remaining = new D(plan.qty).minus(done);
-  let slice = new D(plan.slice);
+  const slice = new D(plan.slice);
   const step = pairStep(pair, qA.rule.step, qB.rule.step);
   result.step = step;
   if (!remaining.gt(0) || !slice.gt(0) || !remaining.mod(step).isZero() || !slice.mod(step).isZero()) {
@@ -331,23 +331,45 @@ export function computePairPricing(
     minAFromB = D.min(ownedA, up(minB.times(ownedA).div(ownedB), qA.rule.step));
   }
   // L227: 分批预留同时满足主腿与对冲腿最小委托量，避免末批低于对冲腿起订量卡死。
-  const effMinA = up(D.max(minA, minAFromB), step);
-  if (plan.dividendMandate && !opening && ownedA.gt(0) && ownedB.gt(0)) {
-    // 总计划始终只减至归零。每轮按共同步长、两腿最新限额、保护价内深度和剩余实仓重新切片。
+  let count = remaining.div(slice).ceil();
+  let nextA: Decimal, exitB: Decimal | undefined;
+  if (plan.dividendMandate && !opening) {
+    // 双腿分别预留余批最小量与最大量，按本批实际归属取整。3:2 的两批可以是 2:1、1:1。
     const exitSlip = new D(plan.slippageBps).div(10000);
-    const capA = exitDepth(qA, sideA, exitSlip), capB = exitDepth(qB, sideB, exitSlip);
-    slice = down(D.min(slice, capA, capB.mul(ownedA).div(ownedB)), step);
-    if (!slice.gt(0)) {
-      result.errors.push('除息退出深度或共同步长不足');
+    const equal = pair.ratioMode === 'qty';
+    const stepB = equal ? step : qB.rule.step;
+    const capA = down(D.min(slice, exitDepth(qA, sideA, exitSlip)), step);
+    const capB = down(exitDepth(qB, sideB, exitSlip), stepB);
+    const lowA = up(equal ? D.max(minA, minB) : minA, step), lowB = equal ? lowA : up(minB, stepB);
+    if (!ownedA.eq(remaining) || !ownedB.gt(0) || !ownedB.mod(stepB).isZero() ||
+      (equal && (!ownedA.eq(ownedB) || !new D(pair.ratio).eq(1))) || !capA.gt(0) || !capB.gt(0)) {
+      result.errors.push('除息退出归属、深度或共同步长不足');
       return result;
     }
+    count = D.max(remaining.div(capA).ceil(), ownedB.div(capB).ceil());
+    if (count.gt(Number.MAX_SAFE_INTEGER) || lowA.mul(count).gt(remaining) || lowB.mul(count).gt(ownedB)) {
+      result.errors.push('除息退出无法为余批保留双腿最小量');
+      return result;
+    }
+    const rest = count.minus(1);
+    const maxB = D.min(capB, ownedB.minus(lowB.mul(rest)));
+    // floor(B * a / A) <= maxB，先乘后除，避免整数边界舍入到下一档或零。
+    const byB = up(maxB.plus(stepB).mul(remaining).div(ownedB), step).minus(step);
+    nextA = D.min(capA, remaining.minus(lowA.mul(rest)), byB);
+    const floorB = down(ownedB.mul(nextA).div(remaining), stepB);
+    exitB = D.max(lowB, ownedB.minus(capB.mul(rest)), floorB);
+    if (nextA.lt(lowA) || remaining.minus(nextA).gt(capA.mul(rest)) || exitB.gt(maxB) || (equal && !nextA.eq(exitB))) {
+      result.errors.push('除息退出无法在当前双腿上限和步长内配对');
+      return result;
+    }
+  } else {
+    const effMinA = up(D.max(minA, minAFromB), step);
+    if (count.times(effMinA).gt(remaining) || count.gt(Number.MAX_SAFE_INTEGER)) {
+      result.errors.push(`无法按每批上限拆分，主腿每批至少 ${effMinA.toFixed()} 股（含双腿最小量与最低名义额）`);
+      return result;
+    }
+    nextA = D.min(slice, remaining.minus(count.minus(1).times(effMinA)));
   }
-  const count = remaining.div(slice).ceil();
-  if (count.times(effMinA).gt(remaining) || count.gt(Number.MAX_SAFE_INTEGER)) {
-    result.errors.push(`无法按每批上限拆分，主腿每批至少 ${effMinA.toFixed()} 股（含双腿最小量与最低名义额）`);
-    return result;
-  }
-  const nextA = D.min(slice, remaining.minus(count.minus(1).times(effMinA)));
   result.batches = count.toNumber();
   result.next = nextA.toFixed();
   if (nextA.gt(qA.rule.maxLimit)) {
@@ -362,7 +384,8 @@ export function computePairPricing(
     }
     nextB = computeLegBTargetQty(pair, nextA, new D(qA.mark), new D(qB.mark), fxA ?? new D(1), fxB ?? new D(1), qB.rule.step);
   } else {
-    if (ownedA.gt(0) && ownedB.gt(0)) {
+    if (exitB) nextB = exitB;
+    else if (ownedA.gt(0) && ownedB.gt(0)) {
       nextB = nextA.gte(ownedA) ? ownedB : down(ownedB.times(nextA).div(ownedA), qB.rule.step);
     } else if (fxA && fxB) {
       nextB = computeLegBTargetQty(pair, nextA, new D(qA.mark), new D(qB.mark), fxA, fxB, qB.rule.step);
@@ -398,7 +421,7 @@ export function computePairPricing(
 
   const bound = opening && plan.dividendMandate?.confirmed;
   if (bound) {
-    if (nextB.gt(bound.qtyB)) result.errors.push('对冲数量超过确认预览');
+    if (!nextB.eq(bound.qtyB)) result.errors.push('对冲数量与确认预览不符');
     limitA = sideA === 'BUY' ? D.min(limitA, bound.limitA) : D.max(limitA, bound.limitA);
     limitB = sideB === 'BUY' ? D.min(limitB, bound.limitB) : D.max(limitB, bound.limitB);
     if (!limitA.mod(qA.rule.tick).isZero() || !limitB.mod(qB.rule.tick).isZero())

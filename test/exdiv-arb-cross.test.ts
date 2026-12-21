@@ -7,6 +7,10 @@ import { buildSeedEvents, autoEntryTerms, parseEventInput } from '../src/exdiv-a
 import { openExDivStore, defaultExDivSettings } from '../src/exdiv-arb/store.ts';
 import { matchRoutes, navTarget, priceRoute, requiredNavDay } from '../src/exdiv-arb/cross-pricing.ts';
 import { createCrossDesk, parseNav } from '../src/exdiv-arb/cross-desk.ts';
+import { createExDivEngine } from '../src/exdiv-arb/executor.ts';
+import { createHlXyzClient } from '../src/exdiv-arb/hl-xyz-client.ts';
+import { createExDivAccounts } from '../src/exdiv-arb/accounts.ts';
+import { createExDivMarketFeed } from '../src/exdiv-arb/market-feed.ts';
 import type { ExDivAutoRule } from '../src/exdiv-arb/types.ts';
 import type { CatalogItem, LegSpec, Order, Venue, Account, Intent } from '../src/crossex/types.ts';
 import type { Quote } from '../src/crossex/market.ts';
@@ -105,7 +109,11 @@ test('入场和退出按两侧深度，资金费按方向与实际结算时点�
   assert.match(priceRoute(dual, { ...e, crossTerms: undefined }, settings, null, now, data(), 1000).blocked!, /待确认/);
 });
 
-async function fixture(t: TestContext, start = now) {
+const korea = parseEventInput({ path: 'A', name: 'KORU', exDate: e.exDate, leg1Symbol: 'KORUUSDT',
+  leg2Symbol: 'EWYUSDT', hedgeRatio: 3, leg1DividendUsd: 8, crossTerms: e.crossTerms }, now);
+const all = [...catalog, item('BINANCE', 'SLOW'), item('BINANCE', 'KORU'), item('GATE', 'EWY'), item('BYBIT', 'EWY')];
+
+async function fixture(t: TestContext, start = now, initialNav = 40) {
   const dir = mkdtempSync(join(tmpdir(), 'div-cx-'));
   let clock = start;
   const store = openExDivStore(dir, () => clock);
@@ -114,15 +122,21 @@ async function fixture(t: TestContext, start = now) {
   store.saveSettings(settings);
   const alerts: string[] = [], sent: Intent[] = [], orders: Order[] = [], positions: Record<string, string> = {};
   const ctrl = new AbortController();
-  const hooks = { stale: false, before: () => {}, navS: 40, max: '10000', move: false, cap: null as string | null,
-    highBid: false, partial: false, quotas: [] as number[], slow: false, observe: () => {} };
+  const hooks = { stale: false, before: () => {}, navS: initialNav, max: '10000', move: false, cap: null as string | null,
+    pair: dual.pair, shift: '', exitStep: '', maxB: '', highBid: false, partial: false, quotas: [] as number[], slow: false, observe: () => {} };
   const account = (): Account => ({ uid: '1001', at: clock, equity: '500000', initialMargin: '0', maintenanceMargin: '0',
-    available: '400000', leverage: { GATE: '5', BINANCE: '5', OKX: '5' }, positions: { GATE: '0', BINANCE: '0', OKX: '0' },
-    positionsBySymbol: { ...positions }, leverageBySymbol: Object.fromEntries(catalog.map(c => [c.symbol, '5'])),
+    available: '400000', leverage: { GATE: '5', BINANCE: '5', OKX: '5' }, positions: { GATE: '0', BINANCE: positions.BINANCE_FUTURE_KORU_USDT ?? '0', OKX: '0' },
+    positionsBySymbol: { ...positions }, leverageBySymbol: Object.fromEntries(all.map(c => [c.symbol, '5'])),
     assetPrices: { USDT: '1' }, assetCoins: ['USDT'], openOrders: [], risks: {}, openBlocked: null, positionVersion: 'pv' });
   const read = async () => {
-    const gate = quote(dual.pair.legA, clock), short = quote(dual.pair.legB, clock);
-    gate.rule!.maxLimit = short.rule!.maxLimit = hooks.max;
+    const gate = quote(hooks.pair.legA, clock), short = quote(hooks.pair.legB, clock);
+    gate.rule!.maxLimit = hooks.max;
+    short.rule!.maxLimit = hooks.maxB || hooks.max;
+    if (hooks.exitStep) for (const q of [gate, short]) q.rule!.min = q.rule!.step = hooks.exitStep;
+    if (sent.length && hooks.shift === 'mark') gate.mark = '52';
+    if (sent.length && hooks.shift === 'step') short.rule!.step = '1';
+    if (sent.length && hooks.shift === 'bid') Object.assign(short,
+      { bid: '51', ask: '51.01', bids: [['51', '5000']], asks: [['51.01', '5000']] });
     if (hooks.move) Object.assign(gate, { indexPrice: '38', mark: '38', bid: '37.99', ask: '38.01',
       bids: [['37.99', '5000']], asks: [['38.01', '5000']] });
     if (hooks.highBid) Object.assign(short, { bid: '60', ask: '60.01', bids: [['60', '5000']], asks: [['60.01', '5000']] });
@@ -154,7 +168,7 @@ async function fixture(t: TestContext, start = now) {
       async cancel() {}, async proveMissing() {}, async setLeverage() {},
     }) });
   t.after(() => { ctrl.abort(); cx.close(); store.close(); rmSync(dir, { recursive: true, force: true }); });
-  cx.catalog = async () => ({ items: [...catalog, item('BINANCE', 'SLOW')], updatedAt: clock, stale: hooks.stale, error: null, totalMatches: 9, totalCrossPerps: 9 });
+  cx.catalog = async () => ({ items: all, updatedAt: clock, stale: hooks.stale, error: null, totalMatches: 9, totalCrossPerps: 9 });
   desk = createCrossDesk(store, () => cx, () => clock, (_, text) => alerts.push(text), async url => {
     const ticker = url.includes('SQQQ') ? 'SQQQ' : 'TQQQ';
     return new Response('Date,ProShares Name,Ticker,NAV,Prior NAV\n12/' + requiredNavDay(clock).slice(-2) +
@@ -174,7 +188,7 @@ async function fixture(t: TestContext, start = now) {
     maxTotalNotionalUsd: 2000, exitAfterCutoffMinutes: 15, confirmUnverifiedExemption: false,
     lastAction: null, lastError: null, lastEvaluatedAt: null, updatedAt: clock };
   const authorize = () => store.upsertAutoRule({ ...rule, crossAuthorization: desk.authorize(e, { ...body, token: '' }) });
-  return { cx, store, hooks, alerts, desk, preview, submit, body, sent, refresh, rule, authorize, advance(t: number) { clock = t; } };
+  return { cx, store, dir, hooks, alerts, desk, preview, submit, body, sent, refresh, rule, authorize, advance(t: number) { clock = t; } };
 }
 
 test('真实账本桥接只认本会话，目录失效、设置变更及发单瞬间撤权阻断首腿', async t => {
@@ -312,7 +326,10 @@ test('首腿已成后急停阻止第二腿增仓并保留核对状态', async t 
 
 test('配平可按原配置关闭，不能通过通用调仓覆盖净值目标', async t => {
   const h = await fixture(t);
-  await h.submit(); await h.cx.tick();
+  await h.submit();
+  await assert.rejects(h.cx.command('rebalance-config', { requestId: 'alter', confirm: true,
+    config: { enabled: true, tierGuard: 'trim_anchor', slippageBps: 300 } }, 'session'), /净值/);
+  await h.cx.tick();
   const prior = h.cx.readonlyState().rebalance!.config;
   assert(prior.enabled);
   assert.equal(prior.minDeltaUsd, 10);
@@ -365,17 +382,17 @@ test('旧规则确认不能替其他专户或手动单豁免，九位旧比例�
   await assert.rejects(h.preview(), /豁免/);
   h.store.saveSettings(settings);
   h.store.upsertEvent({ ...e, id: 'bad-legacy', path: 'A', leg2: { ...e.leg2, notionalRatio: 1.123456789 } });
+  h.store.upsertEvent(korea);
   h.store.upsertEvent({ ...e, id: 'slow-hedge', path: 'A', cutoffUtcMs: e.cutoffUtcMs + 86400000,
     leg2: { ...e.leg2, symbol: 'SLOWUSDT' } });
   h.alerts.length = 0;
   h.hooks.slow = true;
   let timely = false;
-  h.hooks.observe = () => { timely = h.alerts.length === 1; };
+  h.hooks.observe = () => { timely = h.alerts.length === 2 && h.alerts.some(s => s.includes('KORU')); };
   await h.refresh();
   assert(timely);
   assert(h.desk.view().rows.some(r => r.eventId === e.id));
 });
-
 
 test('飞书交接失败后原号换入最新达标组合，过期文本不随后台重放', async t => {
   const { store } = await fixture(t);
@@ -389,4 +406,110 @@ test('飞书交接失败后原号换入最新达标组合，过期文本不随�
   store.acknowledgeAlertHandoff(result.record.deliveryKey, [pending.key], now + 6001);
   assert(store.wasAlertSentRecently(pending.key, 14400000, now + 6002));
   assert.equal(store.listPendingAlertHandoffs().length, 0);
+});
+
+test('已停止的分批自动退出在刷新和后续时钟推进后均不重启', async t => {
+  const h = await fixture(t);
+  h.hooks.max = '30';
+  h.authorize();
+  for (let i = 0; i < 2; i++) { await h.refresh(); await h.cx.tick(); }
+  h.advance(e.cutoffUtcMs + 16 * 60000);
+  await h.refresh(); await h.cx.tick();
+  const job = h.cx.readonlyState().job!;
+  assert.equal(job.done, '30');
+  await h.cx.command('control', { confirm: true, requestId: 'stop', jobId: job.id, action: 'stop' }, 'session');
+  h.advance(e.cutoffUtcMs + 17 * 60000);
+  await h.refresh(); await h.cx.tick();
+  assert.equal(h.cx.readonlyState().job?.id, job.id);
+  assert.equal(h.cx.readonlyState().job?.status, 'stopped');
+  assert.equal(h.sent.length, 6);
+});
+
+for (const shift of ['mark', 'step']) {
+  test('除息 A 首腿成交后不能按标记重写指数股数或按新步长缩量 ' + shift, async t => {
+    const h = await fixture(t);
+    h.store.upsertEvent(korea);
+    await h.refresh();
+    const route = matchRoutes(korea, all).find(x => x.pair.legB.venue === (shift === 'mark' ? 'GATE' : 'BYBIT'))!;
+    Object.assign(h.hooks, { pair: route.pair, shift });
+    Object.assign(h.body, { route: route.key, eventId: korea.id, terms: autoEntryTerms(korea), balance: false });
+    await h.submit();
+    await h.cx.tick();
+    const job = h.cx.readonlyState().job!;
+    assert.equal(h.sent.length, 1, job.message);
+    assert.equal(job.status, 'review');
+    assert.match(job.message, shift === 'mark' ? /指数配比/ : /对冲数量/);
+  });
+}
+
+for (const equal of [true, false]) {
+  test('自动退出按实际整数股分配并核清末批 ' + (equal ? '3:3' : '3:2'), async t => {
+    const h = await fixture(t, now, 36.5);
+    if (equal) {
+      const collect = routes.find(r => r.kind === 'collect')!;
+      h.hooks.pair = collect.pair;
+      Object.assign(h.body, { route: collect.key, balance: false });
+    }
+    h.rule.maxTotalNotionalUsd = h.rule.sliceNotionalUsd = equal ? 120.46 : 120.04;
+    h.authorize();
+    await h.refresh(); await h.cx.tick();
+    assert.deepEqual(h.sent.map(o => o.qty), ['3', equal ? '3' : '2'], h.store.getAutoRuleByEvent(e.id)?.lastError ?? '');
+    Object.assign(h.hooks, { exitStep: '1', max: equal ? '1' : '2', maxB: '1' });
+    for (let i = 0; i < (equal ? 3 : 2); i++) {
+      h.advance(e.cutoffUtcMs + (16 + i) * 60000);
+      await h.refresh(); await h.cx.tick();
+    }
+    assert.deepEqual(h.sent.slice(2).map(o => o.qty), equal ? ['1', '1', '1', '1', '1', '1'] : ['2', '1', '1', '1'],
+      h.store.getAutoRuleByEvent(e.id)?.lastError ?? h.cx.readonlyState().job?.message);
+    assert(h.sent.slice(2).every(o => o.reduceOnly));
+    assert.equal(h.cx.readonlyState().dividendPosition, undefined);
+  });
+}
+
+test('飞书入队后写冷却失败，后台清理不重放，下一次达标仍用同号', async t => {
+  const h = await fixture(t);
+  let clock = now;
+  const calls: string[] = [];
+  const hlClient = createHlXyzClient({ fetchImpl: async () => { throw Error('禁止原生请求'); } });
+  const engine = createExDivEngine({ store: h.store, crossEx: () => h.cx, now: () => clock, hlClient,
+    accounts: createExDivAccounts({ dataDir: h.dir, hlClient }), feed: createExDivMarketFeed(),
+    notifyOnce: key => { calls.push(key); }, fetchImpl: async url => new Response(
+      'Date,ProShares Name,Ticker,NAV,Prior NAV\n12/22/2026,Test,' + (url.includes('SQQQ') ? 'SQQQ,40' : 'TQQQ,54') + ',40') });
+  const acknowledge = h.store.acknowledgeAlertHandoff;
+  h.store.acknowledgeAlertHandoff = () => { throw Error('写冷却失败'); };
+  const refresh = () => engine.cross!.refresh(new AbortController().signal);
+  await refresh();
+  assert.equal(calls.length, 1);
+  h.store.acknowledgeAlertHandoff = acknowledge;
+  h.store.saveSettings({ ...settings, alertMinNetYieldBp: 10000 });
+  engine.evaluateOpportunityAlerts();
+  await refresh();
+  clock += 7000; h.advance(clock);
+  engine.evaluateOpportunityAlerts();
+  assert.equal(calls.length, 1);
+  assert.equal(h.store.listPendingAlertHandoffs()[0]?.deliveryKey, calls[0]);
+  h.store.saveSettings(settings);
+  await refresh(); await refresh();
+  assert.deepEqual(calls, [calls[0], calls[0]]);
+  assert.equal(h.store.listPendingAlertHandoffs().length, 0);
+});
+
+test('首腿后第二腿跌出已确认保护价不追价、不重新派发', async t => {
+  const h = await fixture(t);
+  h.hooks.shift = 'bid';
+  await h.submit(); await h.cx.tick(); await h.refresh(); await h.cx.tick();
+  assert.equal(h.sent.length, 1, h.cx.readonlyState().job?.message);
+  assert.equal(h.cx.readonlyState().job?.status, 'review');
+});
+
+test('仅绑定本专户的自动规则可凭自身豁免确认触发提醒，手动单仍须单独核实', async t => {
+  const h = await fixture(t);
+  h.store.saveSettings({ ...settings, exemptSymbols: [] });
+  h.alerts.length = 0;
+  h.rule.confirmUnverifiedExemption = true;
+  h.authorize();
+  await assert.rejects(h.preview(), /豁免/);
+  await h.refresh();
+  assert.equal(h.alerts.length, 1);
+  assert.equal(h.cx.readonlyState().job?.status, 'running', h.store.getAutoRuleByEvent(e.id)?.lastError ?? '');
 });

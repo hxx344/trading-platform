@@ -424,7 +424,7 @@ export function computeRebalanceMetrics(input: ComputeRebalanceInput): Rebalance
   };
 
   // 若触顶且用户显式选择减锚腿对齐（trim_anchor）
-  if (cappedByRisk && config.tierGuard === 'trim_anchor' && maxSafeAddUsd.lt(config.minDeltaUsd)) {
+  if (!pair.navQtyRatio && cappedByRisk && config.tierGuard === 'trim_anchor' && maxSafeAddUsd.lt(config.minDeltaUsd)) {
     return buildTrimAnchor();
   }
 
@@ -453,7 +453,7 @@ export function computeRebalanceMetrics(input: ComputeRebalanceInput): Rebalance
   const orderQty = D.min(down(rawQty, ruleB.step), new D(ruleB.maxLimit));
   if (orderQty.lt(minB)) {
     // P1-18: add 受风控封顶后不足 minB 且配置了 trim_anchor 时，自动回落至减锚腿对齐
-    if (cappedByRisk && config.tierGuard === 'trim_anchor') {
+    if (!pair.navQtyRatio && cappedByRisk && config.tierGuard === 'trim_anchor') {
       return buildTrimAnchor();
     }
     return {

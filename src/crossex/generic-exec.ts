@@ -749,7 +749,7 @@ export async function executePairBatch(runtime: Runtime): Promise<{ retryAfterMs
       } else if (pair.ratioMode === 'notional') {
         // P0-5: notional 平仓按挂单前实仓比例（或批次计划比例）折算，绝不因漂移放大超平
         if (preOwnedFirst.gt(0) && preOwnedSecond.gt(0)) {
-          qtySecond = makerLeg === 'B' && filledFirst.eq(plannedFirst)
+          qtySecond = (makerLeg === 'B' || plan.dividendMandate) && filledFirst.eq(plannedFirst)
             ? plannedSecond : down(preOwnedSecond.times(filledFirst).div(preOwnedFirst), ruleSecond.step);
         } else if (plannedFirst.gt(0) && plannedSecond.gt(0)) {
           qtySecond = down(plannedSecond.times(filledFirst).div(plannedFirst), ruleSecond.step);
@@ -777,10 +777,13 @@ export async function executePairBatch(runtime: Runtime): Promise<{ retryAfterMs
         const intended = filledFirst.mul(markFirst).times(makerLeg === 'A' ? 3 : 1);
         const actual = rawQtySecond.mul(markSecond).times(makerLeg === 'A' ? 1 : 3);
         if (actual.minus(intended).abs().mul(100).gt(intended.mul(driftLimitPct))) {
+          if (pair.indexQtyRatio) return failHedge('已确认指数配比与当前标记价偏离超过 2%，首腿已成交，请人工核对');
           rawQtySecond = down(intended.div(markSecond).div(makerLeg === 'A' ? 1 : 3), ruleSecond.step);
         }
       }
-      qtySecond = rawQtySecond;
+      // 除息 FOK 以发单前核定的整批配比为准。普通名义配比也不能因首腿成交价变化重算整批。
+      qtySecond = plan.dividendMandate && filledFirst.eq(plannedFirst) && pair.ratioMode === 'notional' &&
+        !pair.indexQtyRatio && !pair.navQtyRatio ? plannedSecond : rawQtySecond;
       // P0-5: makerLeg === 'B' 开仓对冲腿严格受 plan.qty - job.done 上界保护，不得越权超开
       if (secondLeg.symbol === legA.symbol) {
         const maxAllowedA = down(D.min(remainingA, pricing.next), ruleSecond.step);
@@ -796,6 +799,9 @@ export async function executePairBatch(runtime: Runtime): Promise<{ retryAfterMs
       ? down(new D(qSecondAfter.ask).times(new D(1).plus(slip)), ruleSecond.tick)
       : up(new D(qSecondAfter.bid).times(new D(1).minus(slip)), ruleSecond.tick);
     if (opening && plan.dividendMandate) {
+      if (filledFirst.eq(plannedFirst) && !qtySecond.eq(plannedSecond)) {
+        return failHedge('对冲数量与本批预览不符，首腿已成交，请人工核对');
+      }
       const bound = plan.dividendMandate.confirmed;
       if (bound && qtySecond.gt(bound.qtyB)) return failHedge('对冲数量超过确认预览，首腿已成交，请人工核对');
       const price = pricing.shortLimit!;

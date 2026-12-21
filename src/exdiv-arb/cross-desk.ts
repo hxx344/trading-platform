@@ -98,14 +98,16 @@ export function createCrossDesk(store: ExDivStore, get: CrossBridge, now: () => 
     return priceRoute(r, e, store.getSettings(), rule, now(), { market: { gate: a, short: b }, index,
       ...(nav ? { nav } : {}), ...(fx ? { fx } : {}) }, budget, fixed, fixedIndex);
   }
-  function view(): CrossDeskView {
+  function view(forAlert = false): CrossDeskView {
     const settings = store.getSettings(), state = get()?.readonlyState(), job = state?.job;
     const owner = state?.dividendPosition ?? job?.plan;
     const m = owner?.dividendMandate, pair = owner?.pair;
     const rows: Candidate[] = [];
     for (const e of store.listEvents()) {
-      const rule = ruleFor(e);
+      const ruleForManual = ruleFor(e);
+      const auth = forAlert ? ruleForManual?.crossAuthorization : undefined;
       for (const r of currentRoutes(e)) {
+        const rule = auth?.route === r.key ? ruleFor(e, r.key, auth.token) : ruleForManual;
         try {
           const result = price(r, e, rule, rule?.sliceNotionalUsd ?? settings.defaultNotionalUsd);
           rows.push({ ...r, price: result, reason: result.blocked });
@@ -220,6 +222,7 @@ export function createCrossDesk(store: ExDivStore, get: CrossBridge, now: () => 
     const own = m?.token === auth.token && parent && (parent.status === 'completed' || parent.status === 'stopped');
     const lock = 'cross-owner/' + auth.token;
     if (!own && store.getMeta(lock)) return;
+    if (own && parent.plan.action === 'close' && parent.plan.dividendMandate?.token === auth.token) return;
     const closing = own && now() >= m.exitAt;
     if (own && !closing && (parent.plan.action !== 'open' || parent.status !== 'completed')) return;
     const event = store.getEvent(rule.eventId);
@@ -256,7 +259,7 @@ export function createCrossDesk(store: ExDivStore, get: CrossBridge, now: () => 
     const settings = store.getSettings();
     if (settings.alertOpportunityEnabled && !legacyBlocked()) {
       const seen = new Set<string>();
-      for (const r of view().rows) {
+      for (const r of view(true).rows) {
         const p = r.price;
         if (!ids.has(r.eventId) || !p || r.reason || seen.has(r.eventId) || p.expiresAt <= now() || p.netBp < settings.alertMinNetYieldBp) continue;
         seen.add(r.eventId);
@@ -296,8 +299,13 @@ export function createCrossDesk(store: ExDivStore, get: CrossBridge, now: () => 
       }
       error = null;
       const next = new Map<string, Route[]>(), legs = new Map<string, LegSpec>();
-      const prioritized = new Set(rules.map(r => r.eventId));
-      const priority = (e: ExDivEvent) => prioritized.has(e.id) ? 0 : e.cutoffUtcMs <= now() + 3 * 3600000 ? 1 : isQQ(e) ? 2 : 3;
+      const prioritized = new Map(rules.map(r => [r.eventId, r.entryLeadMinutes]));
+      const at = now();
+      const priority = (e: ExDivEvent) => {
+        const lead = prioritized.get(e.id) ?? 180;
+        if (e.cutoffUtcMs <= at + lead * 60000) return prioritized.has(e.id) ? 0 : 1;
+        return isQQ(e) ? 2 : 3;
+      };
       for (const e of events.sort((x, y) => priority(x) - priority(y) || x.cutoffUtcMs - y.cutoffUtcMs)) {
         let routes: Route[];
         try { routes = matchRoutes(e, catalog); }
@@ -317,15 +325,17 @@ export function createCrossDesk(store: ExDivStore, get: CrossBridge, now: () => 
         } catch { /* 单源失败，清除对应组合 */ }
       };
       // 按事件分组发布。每组报价齐备立即检查触发，慢的远期标的不阻塞已就绪的近端组合。
-      const groups: { ids: Set<string>; legs: Map<string, LegSpec>; nav: boolean; fx: boolean }[] = [];
-      for (const routes of next.values()) {
+      const groups: { priority: number; ids: Set<string>; legs: Map<string, LegSpec>; nav: boolean; fx: boolean }[] = [];
+      for (const event of events) {
+        const routes = currentRoutes(event);
         if (!routes.length) continue;
+        const rank = priority(event);
         const batch = new Map<string, LegSpec>();
         for (const r of routes) for (const l of [r.pair.legA, r.pair.legB]) batch.set(quoteKey(l), l);
         const prev = groups.at(-1);
         const needsNav = routes.some(r => r.kind === 'dual'), needsFx = routes.some(r => r.kind === 'C');
-        const group = prev && prev.nav === needsNav && prev.fx === needsFx && prev.legs.size + batch.size <= 12
-          ? prev : { ids: new Set<string>(), legs: new Map<string, LegSpec>(), nav: needsNav, fx: needsFx };
+        const group = prev && prev.priority === rank && prev.nav === needsNav && prev.fx === needsFx && prev.legs.size + batch.size <= 12
+          ? prev : { priority: rank, ids: new Set<string>(), legs: new Map<string, LegSpec>(), nav: needsNav, fx: needsFx };
         if (prev !== group) groups.push(group);
         group.ids.add(routes[0]!.eventId);
         for (const [key, l] of batch) group.legs.set(key, l);

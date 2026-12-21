@@ -5359,9 +5359,14 @@ function buildEngine(options: ExDivEngineOptions, bridge?: CrossBridge) {
     const discardKeys: string[] = [];
     const active: PendingExDivAlertHandoff[] = [];
     for (const rec of pending) {
+      // 过期报价绝不重放。仅保留幂等交接号，直到下一次重新达标或冷却结束。
+      if (cross && rec.key.startsWith('cx-opp:')) {
+        if (nowMs >= rec.createdAt + 4 * 3600000) discardKeys.push(rec.deliveryKey);
+        continue;
+      }
       if ((cross && rec.key.startsWith('opp:')) || nowMs >= rec.expiresAt || (rec.opportunityGated && !alertOpportunityEnabled)) {
         discardKeys.push(rec.deliveryKey);
-      } else if (!cross || !rec.key.startsWith('cx-opp:')) {
+      } else {
         active.push(rec);
       }
     }

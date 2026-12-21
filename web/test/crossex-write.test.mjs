@@ -389,7 +389,8 @@ test('P1-11: 不可恢复 403 step_up_required（totp.json fail-closed）透传�
 
 test('P1-10/P2-6/P2-7 源码契约：use-crossex 使用 latest.current.refresh/path 与 serverNow()，DomainTradeRecovery 含 balance', () => {
   const useCrossExSrc = readFileSync(join(import.meta.dirname, '../src/crossex/use-crossex.ts'), 'utf8');
-  assert.match(useCrossExSrc, /latest\.current\s*=\s*\{[^}]*serverNow,\s*path,\s*refresh\s*\}/);
+  assert.match(useCrossExSrc, /const currentView\s*=\s*\{[^}]*rebalancePreview: liveRebalancePreview,[^}]*serverNow,\s*path,\s*refresh\s*\}/);
+  assert.match(useCrossExSrc, /const latest = useRef\(currentView\);\s*latest\.current = currentView;/);
   assert.match(useCrossExSrc, /await latest\.current\.refresh\(\)/);
   assert.match(useCrossExSrc, /api<State>\(latest\.current\.path\)/);
   assert.doesNotMatch(useCrossExSrc, /current\.now\b/, '回调中不得再混用 1s 粗时钟 current.now');

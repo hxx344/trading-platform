@@ -534,7 +534,9 @@ test('#10 CrossEx displayBook rejects malformed/zero REST fallback levels & useC
   assert.equal(newestChange(now, c1, c2)?.id, '999999999999999999');
 
   const booksSrc = readFileSync(join(SRC_DIR, 'crossex/use-crossex-books.ts'), 'utf8');
-  assert.match(booksSrc, /if \(!source\) connect\(\);/);
+  assert.match(booksSrc, /if \(!source\) connect\(true\);/);
+  assert.match(booksSrc, /function connect\(resume = false\) \{\s*close\(\);\s*if \(!resume\) setReceived\(null\);/);
+  assert.match(booksSrc, /if \(!enabled \|\| !navigator\.onLine\) setReceived\(null\);/);
   const marketSrc = readFileSync(join(SRC_DIR, 'crossex/CrossExMarket.tsx'), 'utf8');
   assert.match(marketSrc, /if \(!s\.isFinite\(\) \|\| !b\.isFinite\(\) \|\| b\.lte\(0\) \|\| s\.lte\(0\)\) return undefined;/);
 });

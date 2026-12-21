@@ -1,0 +1,114 @@
+import { ArrowDownRight, ArrowLeft, ArrowRight, ArrowUpRight } from 'lucide-react';
+import {
+  accountPosFor, baseCoinOf, intentSymbol, isLegacyExecution, isLegacyKoruPair, isLegacyVenue,
+  ownedSymbolMap, quoteCoinOf, resolveMakerLeg, resolvePair, resolveRoleSpecs,
+} from '../../../src/crossex/pair.ts';
+import {
+  isMakerMode, isMarketOrder, MAKER_MODES, usesMarketHedge, type Intent, type Job, type State,
+} from '../../../src/crossex/types.ts';
+import Decimal from '../../../src/vendor/decimal.mjs';
+import { formatDecimal, sizeLabel, VENUE } from './crossex-form.ts';
+import { currentTaskAccount, taskPercent } from './crossex-display.ts';
+import { openingMarginFor } from './OpeningMargin.tsx';
+import { VenueMark } from './VenueMark.tsx';
+import type { CrossExVM } from './use-crossex.ts';
+
+function orderFor(order: Intent | null | undefined, symbol: string) {
+  return order && (order.symbol || isLegacyVenue(order.venue)) && intentSymbol(order) === symbol ? order : null;
+}
+
+function position(value: string | undefined) {
+  if (value == null) return '—';
+  const n = new Decimal(value);
+  return <strong className={n.isZero() ? undefined : n.gt(0) ? 'cx-up' : 'cx-down'}>{n.gt(0) ? '+' : ''}{n.toFixed()}</strong>;
+}
+
+export function CrossExTaskOverview({ job, state, vm, routine }: {
+  job: Job; state: State; vm: CrossExVM; routine: boolean;
+}) {
+  const { plan, pending, ioc } = job;
+  const pair = resolvePair(plan);
+  const legacy = isLegacyExecution(plan);
+  const maker = isMakerMode(plan.mode) ? MAKER_MODES[plan.mode].label : null;
+  const { makerSpec } = resolveRoleSpecs(pair, resolveMakerLeg(plan));
+  const base = baseCoinOf(pair.legA.symbol) ?? pair.legA.symbol;
+  const unit = sizeLabel(base);
+  const opening = plan.action === 'open';
+  const margin = openingMarginFor(plan, state, vm);
+  const owned = ownedSymbolMap(state.owned, state.ownedBySymbol);
+  const other = plan.short === 'OKX' ? 'BINANCE' : 'OKX';
+  const net = legacy ? new Decimal(state.owned.GATE).plus(state.owned[plan.short]) : null;
+  const stale = vm.unavailable || !currentTaskAccount(state, vm.now);
+  const pendingExposure = pending || ioc || job.status === 'review' || stale;
+  const reverse = maker && makerSpec.symbol === pair.legB.symbol;
+  const Arrow = reverse ? ArrowLeft : ArrowRight;
+  const percent = taskPercent(job.done, plan.qty);
+  return <div className="cx-overview" role="group" aria-label={opening ? '预计占用保证金' : '只减平仓进度'}>
+    <div className="cx-task-stats">
+      <div className="cx-task-done">
+        <div className="cx-task-quantity">
+          <span>{legacy ? '已配对' : '主腿已成交'}</span>{' '}
+          <strong>{job.done}</strong>{' / '}{plan.qty} {unit}
+          {opening && job.startOwned && !new Decimal(job.startOwned).isZero() ? '（起仓 ' + job.startOwned + ' ' + unit + '）' : ''}
+        </div>
+        <span className="cx-percent">{percent}</span>
+        <progress aria-label={legacy ? '双腿成交进度' : '主腿成交进度'} value={Number(job.done)} max={Number(plan.qty)} />
+      </div>
+      {net ? <div className="cx-task-stat">
+        <span>已入账净敞口</span>
+        <div><strong className={net.isZero() ? undefined : 'cx-warn'}>{formatDecimal(net.toFixed(), 8, { signed: true })}</strong> 股
+          {pendingExposure && <small>实际敞口待核</small>}
+        </div>
+      </div> : <div className="cx-task-stat">
+        <span>目标{pair.ratioMode === 'notional' ? '名义' : '数量'}配比</span>
+        <div><strong>1:{pair.ratio}</strong>{pendingExposure && <small>实际敞口待核</small>}</div>
+      </div>}
+      {opening && <div className="cx-task-stat" title="按整笔开仓计划估算，不含已有持仓，不扣除已配对部分">
+        <span>预计新增保证金（整笔）</span>
+        <div><b>{margin ? <>{formatDecimal(margin.total, 2)} <small>{margin.unit}</small></> : '—'}</b></div>
+      </div>}
+    </div>
+    <div className="cx-legs">
+      {[pair.legA, pair.legB].map((leg, index) => {
+        const isMaker = maker && makerSpec.symbol === leg.symbol;
+        const long = leg.side === 'LONG';
+        const legBase = baseCoinOf(leg.symbol) ?? leg.symbol;
+        const legUnit = sizeLabel(legBase);
+        const priceUnit = quoteCoinOf(leg.symbol) ?? '';
+        const order = orderFor(pending, leg.symbol) ?? orderFor(ioc, leg.symbol);
+        const actual = state.account && accountPosFor(state.account, leg.symbol);
+        const booked = owned[leg.symbol] ?? '0';
+        const mismatch = actual != null && !new Decimal(actual).eq(booked);
+        const contract = isLegacyKoruPair(pair) ? '' : legBase + '/' + priceUnit;
+        return <section key={leg.symbol} className="cx-leg" aria-label={leg.symbol}>
+          <div className="cx-leg-heading">
+            <VenueMark venue={leg.venue} /><h3>{VENUE[leg.venue]} {contract}</h3>
+            <span className={long ? 'cx-side cx-up' : 'cx-side cx-down'}>
+              {long ? <ArrowUpRight size={14} aria-hidden="true" /> : <ArrowDownRight size={14} aria-hidden="true" />}
+              {long ? '做多' : '做空'}
+            </span>
+            <span>{isMaker ? maker : !maker ? 'FOK' : usesMarketHedge(plan) ? '市价对冲' : 'IOC 对冲'}</span>
+          </div>
+          {order ? <div className="cx-leg-order">
+            <span>{routine ? '挂单在途' : '委托待核'}</span>
+            {order.side === 'BUY' ? '买入' : '卖出'} {order.qty} {legUnit}
+            {isMarketOrder(order) ? ' · 市价（无保护限价）' : ' @ ' + order.price + ' ' + priceUnit}
+          </div> : routine ? <div className="cx-leg-order">
+            <span>等待触发</span>{legacy ? '按 Gate 成交量对冲' : '按实际成交和计划配比对冲'}
+          </div> : null}
+          <div className="cx-leg-values">
+            <div>本模块<div>{position(booked)} {legUnit}</div></div>
+            <div>{stale && actual != null ? '上次实仓' : '实仓'}<div>{position(actual ?? undefined)} {legUnit}</div>
+              {mismatch && <small className="cx-warn">与本模块不一致</small>}</div>
+            {opening && <div>预计保证金<div><b>{formatDecimal(index === 0 ? margin?.legA : margin?.legB, 2)}</b> {margin?.unit}</div></div>}
+          </div>
+        </section>;
+      })}
+      {maker && <span className="cx-leg-arrow" aria-hidden="true"><Arrow size={18} /></span>}
+    </div>
+    {isLegacyKoruPair(pair) && (!new Decimal(state.owned[other]).isZero() || !state.account ||
+      state.account.positions[other] == null || !new Decimal(state.account.positions[other]).isZero()) && <div className="cx-warn">
+      {VENUE[other]} KORU 本模块 {state.owned[other]} / {stale ? '上次实仓' : '实仓'} {state.account?.positions[other] ?? '—'} 股，未计入当前两腿。
+    </div>}
+  </div>;
+}

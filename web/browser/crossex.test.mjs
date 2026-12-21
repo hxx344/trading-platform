@@ -184,6 +184,16 @@ test('CrossEx 双盘口独立推送、同批深度、断源回退与切腿，实
     assert.match(await spread('open', true).innerText(), /30/);
     assert.match(await spread('close', true).innerText(), /-44\.82/);
     assert.ok(await button('预览实盘开仓').isEnabled());
+    const depth = panel.getByRole('group', { name: '显示档位' });
+    assert.equal(await panel.locator('tr.cx-bids').count(), 3);
+    assert.match(await cell('卖二', 0).innerText(), /10\.02/);
+    await depth.getByText('1 档').click();
+    assert.equal(await panel.locator('tr.cx-asks').count(), 1);
+    assert.match(await cell('买入均价', 0).innerText(), /10\.01/);
+    await depth.getByText('5 档').click();
+    assert.equal(await panel.locator('tr.cx-bids').count(), 5);
+    assert.equal(await cell('买五', 0).innerText(), '—');
+    await depth.getByText('3 档').click();
     await layout(page, '1280-books');
     await page.setViewportSize(mobile);
     await layout(page, '390-books');
@@ -269,9 +279,20 @@ test('CrossEx 开仓挂单在途时，任务和草稿独立显示整笔双腿预
   const browser = await launchBrowser();
   t.after(async () => browser.close());
   const page = await openPage(t, browser, site);
+  let mode = 'pending';
   await page.route('**/api/crossex/state?*', async route => {
     const body = await (await route.fetch()).json();
     body.job.pending = { venue: 'GATE', side: 'BUY', tif: 'POC', qty: '200', price: '9.99', text: 'pending-maker' };
+    body.job.message = 'Gate 普通 Maker 批内自动追价挂单，按已成交股数对冲';
+    if (mode !== 'pending') body.pendingId = 'confirmed-id';
+    if (mode === 'cancel') body.job.status = 'paused';
+    if (mode === 'conflict') body.pendingConflict = true;
+    if (mode === 'blocked') body.notice = '执行账本暂不可写，已拦截所有新委托，恢复后须人工核对';
+    if (mode === 'reverse') {
+      body.job.plan.makerLeg = 'B';
+      body.job.pending = { ...body.job.pending, symbol: 'GATE_FUTURE_KORU_USDT', tif: 'IOC' };
+      body.job.message = '核对 GATE 委托';
+    }
     await route.fulfill({ json: body });
   });
   await page.goto(site.origin + '/#/crossex');
@@ -279,6 +300,22 @@ test('CrossEx 开仓挂单在途时，任务和草稿独立显示整笔双腿预
   const jobMargin = progress.getByRole('group', { name: '预计占用保证金' });
   const draftMargin = ticket.getByRole('group', { name: '预计占用保证金' });
   await progress.getByText(/Gate 普通 Maker 买 200 股/).waitFor();
+  await progress.locator('.callout.warning').getByText(/订单号 待核实/).waitFor();
+  const refresh = () => page.locator('.cx-header').getByRole('button', { name: '刷新' }).click();
+  mode = 'confirmed';
+  await refresh();
+  await progress.getByText('挂单在途').waitFor();
+  assert.equal(await progress.locator('.callout').count(), 0);
+  assert.match(await progress.innerText(), /实际敞口待核/);
+  assert.match(await progress.innerText(), /请勿重复下单/);
+  assert.doesNotMatch(await progress.innerText(), /confirmed-id|pending-maker/);
+  await progress.getByRole('button', { name: '委托详情' }).click();
+  await progress.getByText(/原号 pending-maker，订单号 confirmed-id/).waitFor();
+  await progress.getByRole('button', { name: '委托详情' }).click();
+  await page.getByRole('button', { name: '盘口与委托' }).click();
+  assert.equal(await page.locator('.cx-books-area').evaluate(el => el === document.activeElement), true);
+  await page.getByRole('button', { name: '任务监控' }).click();
+  assert.equal(await progress.evaluate(el => el === document.activeElement), true);
   await jobMargin.getByText('915 USDT').waitFor();
   assert.deepEqual(await jobMargin.locator('b').allTextContents(), ['915 USDT', '407.5', '507.5']);
   assert.equal(await progress.getByText(/本任务剩余/).count(), 0);
@@ -289,13 +326,35 @@ test('CrossEx 开仓挂单在途时，任务和草稿独立显示整笔双腿预
   await layout(page, '1280-opening-margin');
   await page.setViewportSize(mobile);
   await layout(page, '390-opening-margin');
+  mode = 'reverse';
+  await refresh();
+  await progress.getByText('主腿已成交').waitFor();
+  await progress.getByText('915 USD').waitFor();
+  await progress.locator('.callout.warning').getByText(/GATE_FUTURE_KORU_USDT IOC 买 200 股/).waitFor();
+  assert.equal(await progress.getByText('已配对').count(), 0);
+  assert.match(await progress.locator('.cx-leg').nth(1).innerText(), /普通 Maker/);
+  assert.match(await progress.locator('.cx-leg').first().innerText(), /IOC 对冲/);
+  mode = 'confirmed';
+  await refresh();
+  await progress.getByText('挂单在途').waitFor();
   await ticket.getByRole('button', { name: '只减平仓' }).click();
   assert.equal(await draftMargin.count(), 0);
   assert.equal(await jobMargin.getByText('915 USDT').count(), 1);
   flags.funding = { GATE: { markAt: Date.now() - 13000 } };
   await page.locator('.cx-header').getByRole('button', { name: '刷新' }).click();
-  await jobMargin.getByText('共计 —').waitFor();
+  await jobMargin.locator('.cx-task-stat b').filter({ hasText: '—' }).waitFor();
   assert.deepEqual(await jobMargin.locator('b').allTextContents(), ['—', '—', '—']);
+  mode = 'cancel';
+  await refresh();
+  await progress.locator('.callout.warning').getByText('挂单撤销结果待核实').waitFor();
+  await progress.getByText(/原号 pending-maker，订单号 confirmed-id/).waitFor();
+  mode = 'conflict';
+  await refresh();
+  await progress.locator('.callout.error').getByText(/挂单回报冲突/).waitFor();
+  assert.doesNotMatch(await progress.innerText(), /挂单已知成交下限/);
+  mode = 'blocked';
+  await refresh();
+  await page.locator('.callout.error').getByText(/执行账本暂不可写/).waitFor();
 });
 
 test('CrossEx 普通 Maker 无 RPI 权限，模式切换、Binance 分时开平、暂停继续与历史，1280 / 390', { timeout: 30000 }, async t => {
@@ -722,14 +781,14 @@ test('CrossEx 真实页面与路由，替身账户分批开平、回执恢复、
     for (const name of ['继续执行', '已在外部全平']) assert.ok(await button(name).isDisabled());
   } finally { pausedOkxGate.resolve(); }
   await page.locator('.cx-quote').getByText('OKX · 空').waitFor();
-  await jobMargin.getByText('共计 —').waitFor();
+  await jobMargin.locator('.cx-task-stat b').filter({ hasText: '—' }).waitFor();
   await click('Binance');
   await page.locator('.cx-quote').getByText('Binance · 空').waitFor();
   flags.accountOffline = true;
   await refresh();
   await page.getByText(/未核实前不能继续执行/).waitFor();
   assert.equal(await page.getByText(/本任务剩余/).count(), 0);
-  await jobMargin.getByText('共计 —').waitFor();
+  await jobMargin.locator('.cx-task-stat b').filter({ hasText: '—' }).waitFor();
   assert.ok(await button('继续执行').isDisabled());
   assert.ok(await button('停止任务').isEnabled());
   assert.equal(await page.getByText(/已按原号/).count(), 0);
@@ -899,7 +958,10 @@ test('CrossEx 带仓只调 Binance 5× 到 20×，旧确认不派发，低保证
   await button('核实未决杠杆').waitFor();
   await service.tick();
   await page.locator('.cx-header').getByRole('button', { name: '刷新' }).click();
-  await page.getByText(/BINANCE 杠杆已核实为 5 倍/).waitFor();
+  const receipt = page.locator('.cx-receipt');
+  await receipt.locator('summary').click();
+  await receipt.getByText(/BINANCE 杠杆已核实为 5 倍/).waitFor();
+  assert.equal(await page.locator('.callout').getByText(/杠杆已核实为/).count(), 0);
   assert.equal(await page.getByText(/结果待核对|杠杆待核实/).count(), 0);
   assert.deepEqual(changes, [['BINANCE', '20'], ['BINANCE', '5']]);
 });
@@ -1680,7 +1742,7 @@ test('CrossEx 已有归属配对持仓继续开仓、等待价差、切异空腿
   };
 
   // 统一展示「开仓」与含已有持仓的合并档位提示
-  await page.locator('.cx-progress').getByText(/开仓 · Gate \/ Binance · 双 FOK/).waitFor();
+  await page.locator('.cx-progress h2').filter({ hasText: /开仓.*Gate \/ Binance · 双 FOK/ }).waitFor();
   assert.equal(await page.locator('.cx-progress').getByText(/建仓/).count(), 0);
   await page.locator('.cx-risk').getByText(/含已有 2,000 股 · 两腿相加 · USDT/).waitFor();
   await page.locator('.cx-rules summary').click();

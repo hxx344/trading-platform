@@ -1,5 +1,5 @@
 import Decimal from '../../../src/vendor/decimal.mjs';
-import type { ReactNode } from 'react';
+import { useState, type ReactNode } from 'react';
 import type { Quote, Market } from '../../../src/crossex/market.ts';
 import { baseCoinOf, formatLegShort, isLegacyKoruPair, legacyKoruSymbol, pairKey, quoteCoinOf, READ_ONLY_MARKET, resolvePair } from '../../../src/crossex/pair.ts';
 import { compareDepth, type Pricing } from '../../../src/crossex/pricing.ts';
@@ -9,6 +9,7 @@ import { displayBook, useCrossExBooks } from './use-crossex-books.ts';
 import { clock, stamp } from '../labels.ts';
 import { formatDecimal, marginLegLabels, num, quoteView, VENUE } from './crossex-form.ts';
 import { Callout } from '../StateViews.tsx';
+import { VenueMark } from './VenueMark.tsx';
 
 export function Metric({ name, value, tone }: { name: string; value: ReactNode; tone?: 'up' | 'down' | 'warn' }) {
   return <div className="cx-metric"><span>{name}</span><strong className={tone && 'cx-' + tone}>{value}</strong></div>;
@@ -20,7 +21,7 @@ function QuoteCard({ quote, now, long, label }: { quote: Quote; now: number; lon
   const title = label ?? `${VENUE[quote.venue]} · ${long ? '多' : '空'}`;
   return <section className="cx-quote">
     <div className="cx-line">
-      <h3 className={long ? 'cx-up' : 'cx-down'}>{title}</h3>
+      <h3 className={long ? 'cx-up' : 'cx-down'}><VenueMark venue={quote.venue} />{title}</h3>
       <small className={expired ? 'cx-warn' : 'muted'}>标记价 {expired ? '—' : formatDecimal(quote.mark, 12)} · {expired ? quote.markAt ? '已过期' : '暂无数据' : (quote.markTimeSource === 'request' ? '请求 ' : '') + clock(quote.markAt)}</small>
     </div>
     <div className="cx-line">
@@ -70,6 +71,8 @@ export function Quotes({ market, pricing, now, short, feeBps, retired, preview, 
     : Boolean(pair && (market.gate.symbol !== pair.legA.symbol || market.short.symbol !== pair.legB.symbol
       || market.gate.venue !== legAVenue || market.short.venue !== legBVenue));
   const { frame, time, status, specs, restSpecs, withdrawn, changes } = useCrossExBooks(short, now, !retired, mismatched ? null : market, bookPair);
+  const [displayDepth, setDisplayDepth] = useState(3);
+  const levels = marketOnly ? 5 : displayDepth;
   const symA = bookPair?.legASymbol ?? legacyKoruSymbol('GATE');
   const symB = bookPair?.legBSymbol ?? legacyKoruSymbol(short);
   if (mainSymbol) {
@@ -135,7 +138,10 @@ export function Quotes({ market, pricing, now, short, feeBps, retired, preview, 
   </div>;
   return <section className="panel cx-quotes">
     <div className="panel-heading"><h2>双腿盘口</h2>
-      <small className={status ? 'cx-warn' : 'muted'}>{status && '推送' + status + ' · '}{isLegacy ? 'USDT / 股' : '各腿原计价币 / 标的数量'} · 本地时间</small>
+      <small className={status && status !== '连接中' ? 'cx-warn' : 'muted'}>{status && '推送' + status + ' · '}{isLegacy ? 'USDT / 股' : '各腿原计价币 / 标的数量'} · 本地时间</small>
+      {!marketOnly && <div className="cx-seg cx-levels" role="group" aria-label="显示档位">
+        {[1, 3, 5].map(n => <button type="button" key={n} aria-pressed={n === levels} onClick={() => setDisplayDepth(n)}>{n} 档</button>)}
+      </div>}
     </div>
     {showSpreadRows && <div className="cx-spreads">
       {(['open', 'close'] as const).map(side => {
@@ -155,14 +161,16 @@ export function Quotes({ market, pricing, now, short, feeBps, retired, preview, 
       <table className="cx-compare cx-depth" aria-label="双腿盘口对照">
         <thead><tr><th scope="col">原生深度</th>{columns.map(({ name, feed, limit, rest }) =>
           <th key={name} scope="col"><b>{name}</b>
-            <small className={feed.source === 'WS' ? 'muted' : 'cx-warn'}>{feed.source}{feed.source === 'WS' && feed.book && ' · ' + (limit ?? Math.min(feed.book.bids.length, feed.book.asks.length)) + ' 档'}</small>
+            <small className={feed.source === 'WS' || feed.source === 'REST 更新' ? 'muted' : 'cx-warn'}>{feed.source}{feed.source === 'WS' && feed.book && ' · ' + (limit ?? Math.min(feed.book.bids.length, feed.book.asks.length)) + ' 档'}</small>
             <small>{feed.book === rest && rest.bookTimeSource === 'request' && '请求 '}{bookTime(feed.at)}</small>
           </th>)}</tr></thead>
         <tbody>
-          {(['bids', 'asks'] as const).map(side => Array.from({ length: marketOnly ? 5 : 1 }, (_, i) =>
-            <tr key={side + i} className={'cx-' + side}><th scope="row">{side === 'bids' ? '买' : '卖'}{'一二三四五'[i]}</th>
+          {(['asks', 'bids'] as const).map(side => Array.from({ length: levels }, (_, row) => {
+            const i = side === 'asks' ? levels - row - 1 : row;
+            return <tr key={side + i} className={'cx-' + side}><th scope="row">{side === 'bids' ? '买' : '卖'}{'一二三四五'[i]}</th>
               {columns.map(({ name, feed, unit }) => <td key={name}>{top(feed.book?.[side][i], unit)}</td>)}
-            </tr>))}
+            </tr>;
+          }))}
           <tr><th scope="row">点差 · bp</th>{columns.map(({ name, depth }) => <td key={name}>{value(depth?.width)}</td>)}</tr>
           {!marketOnly && !bbo && (['buyVwap', 'sellVwap'] as const).map(side =>
             <tr key={side}><th scope="row">{side === 'buyVwap' ? '买入' : '卖出'}均价</th>

@@ -1,6 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { DEFAULT_REBALANCE_CONFIG, PAIR_PRESETS } from '../../src/crossex/pair.ts';
+import { routineMaker, taskPercent, verifiedLeverageNotice } from '../src/crossex/crossex-display.ts';
 import { compareDepth, evaluatePricing } from '../../src/crossex/pricing.ts';
 import { displayBook, newestChange, rememberWithdrawals } from '../src/crossex/use-crossex-books.ts';
 import {
@@ -13,6 +14,50 @@ import {
   resolveConflictTarget, resolveConflictTargets, resumeHedgeScope, resumeScope, spreadTone, STATE_PATH, summarizeLegFunding,
   summary, switchToQuantityPatch, toClose, toPlan, truncatedReasonText, tryConvertAmountToShares, unmatchedReasonText,
 } from '../src/crossex/crossex-form.ts';
+
+test('CrossEx 只收起完整的杠杆回读成功通知，保留未决、未知、拦截与夹带告警', () => {
+  const ok = 'BINANCE 杠杆已核实为 20 倍，其他场所未调整';
+  for (const notice of [ok, 'GATE_FUTURE_KORU_USDT 杠杆已核实为 25 倍，其他合约未调整']) {
+    assert.ok(verifiedLeverageNotice({ notice, pendingLeverage: null }));
+    assert.equal(verifiedLeverageNotice({ notice, pendingLeverage: { requestId: 'new' } }), false);
+  }
+  for (const notice of [null, '未知 ' + ok, ok + '，存在未决委托', '执行账本暂不可写', '已切换组合，自动调仓需重新确认',
+    'BINANCE 调整至 5 倍已受理，结果待核对。未调整其他合约', 'BINANCE 杠杆已核实为 0 倍，其他场所未调整']) {
+    assert.equal(verifiedLeverageNotice({ notice }), false);
+  }
+});
+
+test('CrossEx 仅正常已回号 Maker 收起长编号，进度不把未完成显示为已完成', () => {
+  const now = 10000;
+  const job = {
+    plan: { action: 'open', short: 'BINANCE', mode: 'maker' }, status: 'running',
+    message: 'Gate 普通 Maker 批内自动追价挂单，按已成交股数对冲',
+    pending: { venue: 'GATE', side: 'BUY', tif: 'POC', text: 'pending' },
+  };
+  const owned = { GATE: '1.6', BINANCE: '-1.6', OKX: '0' };
+  const state = { owned, account: { at: now, positions: owned }, pendingId: '123', pendingFill: '0' };
+  assert.ok(routineMaker(job, state, false, now));
+  assert.equal(routineMaker(job, state, true, now), false);
+  assert.equal(routineMaker(job, state, false, now + 6000), false);
+  for (const patch of [{ status: 'stopped' }, { status: 'paused' }, { status: 'review' }, { stopRequested: true },
+    { ioc: {} }, { pendingHedge: {} }, { makerFilled: '1' }, { message: '回报待核' },
+    { pending: { ...job.pending, side: 'SELL' } }, { pending: { ...job.pending, tif: 'IOC' } }]) {
+    assert.equal(routineMaker({ ...job, ...patch }, state, false, now), false);
+  }
+  for (const patch of [{ account: null }, { accountError: '读取失败' }, { pendingId: null }, { pendingPositive: true },
+    { pendingConflict: true }, { iocConflict: true }, { pendingFill: '0.01' }, { pendingLeverage: {} },
+    { account: { at: now, positions: { ...owned, GATE: '1.5' } } }]) {
+    assert.equal(routineMaker(job, { ...state, ...patch }, false, now), false);
+  }
+  const reverse = { ...job, plan: { ...job.plan, makerLeg: 'B', pair: PAIR_PRESETS[0] },
+    pending: { ...job.pending, side: 'SELL', venue: 'BINANCE', symbol: 'BINANCE_FUTURE_KORU_USDT' } };
+  assert.ok(routineMaker(reverse, state, false, now));
+  assert.equal(routineMaker({ ...reverse, pending: { ...reverse.pending, symbol: 'BINANCE_FUTURE_EWY_USDT' } }, state, false, now), false);
+  assert.equal(taskPercent('1.6', '1000'), '0.16%');
+  assert.equal(taskPercent('0.001', '1000'), '<0.01%');
+  assert.equal(taskPercent('999.9999', '1000'), '99.99%');
+  assert.equal(taskPercent('1000', '1000'), '100%');
+});
 
 const market = {
   gate: { venue: 'GATE', mark: '10', rule: { step: '0.1' } },

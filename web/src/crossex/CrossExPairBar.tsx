@@ -4,6 +4,7 @@ import { baseCoinOf, PAIR_PRESETS, pairKey, quoteCoinOf, samePair } from '../../
 import type { PairConfig } from '../../../src/crossex/types.ts';
 import { LazyBoundary } from '../LazyBoundary.tsx';
 import { VENUE } from './crossex-form.ts';
+import { VenueMark } from './VenueMark.tsx';
 
 const CrossExCustomPairPanel = lazy(() => import('./CrossExCustomPairPanel.tsx').then(m => ({ default: m.CrossExCustomPairPanel })));
 
@@ -24,7 +25,7 @@ export function CrossExPairBar({ pair, disabled, onSelect, children }: {
     <div className="cx-instrument">
       <h1>{title}</h1>
       {[legA, legB].map(leg => <span key={leg.symbol} className={leg.side === 'LONG' ? 'cx-up' : 'cx-down'}>
-        <b>{leg.side === 'LONG' ? '多' : '空'}</b> {VENUE[leg.venue]}{!sameBase && ' ' + baseCoinOf(leg.symbol)}
+        <VenueMark venue={leg.venue} /><b>{leg.side === 'LONG' ? '多' : '空'}</b> {VENUE[leg.venue]}{!sameBase && ' ' + baseCoinOf(leg.symbol)}
       </span>)}
       <small>1:{pair.ratio} {pair.ratioMode === 'notional' ? '名义' : '数量'}</small>
     </div>

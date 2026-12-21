@@ -13,6 +13,7 @@ import {
   type RebalanceDraftEnvelope, type ResidualSummary, type RiskLevel, type RiskThermometerView, type RiskTrack,
 } from './crossex-form.ts';
 import { Callout } from '../StateViews.tsx';
+import { VenueMark } from './VenueMark.tsx';
 import { clock, stamp } from '../labels.ts';
 import { LazyBoundary } from '../LazyBoundary.tsx';
 import { HistoryMetric } from './CrossExOrderRows.tsx';
@@ -311,7 +312,7 @@ export function Positions({ vm, state }: { vm: CrossExVM; state: State }) {
     const levA = accountLevFor(account, pair.legA.symbol) ?? '—';
     const levB = accountLevFor(account, pair.legB.symbol) ?? '—';
     const unit = isLegacyPair ? 'USDT' : 'USD';
-    return <section className="panel cx-positions-panel cx-positions-compact" data-positions-compact="true">
+    return <section className="panel cx-positions-panel cx-positions-compact" tabIndex={-1} data-positions-compact="true">
       <div className="cx-compact-strip">
         <div className="cx-compact-title">
           <h2>{vm.marketOnly ? 'KORU 持仓（不含只读腿）' : '当前持仓情况'}</h2>
@@ -337,7 +338,7 @@ export function Positions({ vm, state }: { vm: CrossExVM; state: State }) {
     </section>;
   }
 
-  return <section className="panel cx-positions-panel" data-positions-compact="false">
+  return <section className="panel cx-positions-panel" tabIndex={-1} data-positions-compact="false">
     <div className="panel-heading">
       <h2>当前持仓情况 · 跨所全仓统一账户</h2>
       <div className="toolbar">
@@ -397,7 +398,7 @@ export function Positions({ vm, state }: { vm: CrossExVM; state: State }) {
               ? (fund.nextFunding - vm.now >= 86_400_000 ? stamp(fund.nextFunding) : clock(fund.nextFunding)) + ' · ' + fund.countdown
               : fund.note;
             return <tr key={v}>
-              <td><b>{VENUE[v]}{!isLegacyPair && ' KORU'}</b></td>
+              <td><VenueMark venue={v} /><b>{VENUE[v]}{!isLegacyPair && ' KORU'}</b></td>
               <td>{account.leverage[v]}×</td>
               <td className={mismatch ? 'cx-warn' : undefined}>
                 {posQty} / {ownedQty}
@@ -431,7 +432,7 @@ export function Positions({ vm, state }: { vm: CrossExVM; state: State }) {
             const uTone = spreadTone(detail?.unrealizedPnl);
             const qCoin = parsed?.quote ?? 'USD';
             return <tr key={sym}>
-              <td><b>{parsed ? `${VENUE[parsed.venue]} ${parsed.base}` : sym}</b><small className="cx-cell-note">{sym}</small></td>
+              <td>{parsed && <VenueMark venue={parsed.venue} />}<b>{parsed ? `${VENUE[parsed.venue]} ${parsed.base}` : sym}</b><small className="cx-cell-note">{sym}</small></td>
               <td>{lev}×</td>
               <td className={mismatch ? 'cx-warn' : undefined}>{posQty} / {ownedQty}{!isLegacyPair && parsed && ' ' + parsed.base}{mismatch ? <small className="cx-cell-note">与本模块不一致</small> : null}</td>
               <td>{detail?.entryPrice ? formatDecimal(detail.entryPrice, 6) : '—'}</td>

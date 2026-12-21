@@ -1,14 +1,16 @@
 # CrossEx 历史成本与实仓残腿
 
-2026-12-21，R2，回滚到已核对正式版和附件的 `v0.346.0`。只改页面、测试和文档，无配置或账本迁移。
+2026-12-21，R2，回滚到已核对正式版和附件的 `v0.346.1`。只改页面、测试和文档，无配置或账本迁移。
 
 ## 范围
 
-功能区间 `1081663f..2a2b1d17`，涉及 `web/src/crossex/` 的 `CrossExHistoryPanel.tsx`、`CrossExHistorySummary.tsx`、`CrossExAllTrades.tsx`、`crossex-form.ts`，对应 `web/test/crossex-form.test.mjs`、`web/browser/crossex.test.mjs` 和 [模块说明](../crossex.md)。历史费用与覆盖范围独立展示，实际残腿沿用持仓区的实仓与归属核对。没有变更历史配对、费用计算、下单、权限、持仓或恢复逻辑。
+功能区间 `524e5225..ff6ffd89`，涉及 `web/src/crossex/` 的 `CrossExHistoryPanel.tsx`、`CrossExHistorySummary.tsx`、`CrossExAllTrades.tsx`、`crossex-form.ts`，对应 `web/test/crossex-form.test.mjs`、`web/browser/crossex.test.mjs` 和 [模块说明](../crossex.md)。历史费用与覆盖范围独立展示，实际残腿沿用持仓区的实仓与归属核对。没有变更历史配对、费用计算、下单、权限、持仓或恢复逻辑。
 
 ## 自审与独立只读审查
 
-两次审查分别使用隔离上下文。首审固定 `09747452..898717e0`，复审仅看 `898717e0..3cd10b31`。主线前进后在独立树同步，`git range-diff 09747452..3cd10b31 1081663f..2a2b1d17` 确认两笔补丁分别与 `eead8a00`、`2a2b1d17` 一致。复审无新增 P0 至 P2。
+各轮独立审查分别使用隔离上下文。首审固定 `09747452..898717e0`，复审仅看 `898717e0..3cd10b31`。主线前进后在独立树同步，`git range-diff 09747452..3cd10b31 1081663f..2a2b1d17` 确认两笔补丁分别与 `eead8a00`、`2a2b1d17` 一致。复审无新增 P0 至 P2。
+
+同步 `v0.346.1` 时遇到成交页和测试冲突，经用户确认保留新主线多合约配对表 `CrossExHistoryPairs`、按标的显示数量的 `pairedVolume`、动态场所及计价币提示。合并后的功能与修复提交为 `7e4839a0`、`ff6ffd89`。独立审查者针对 `524e5225..ff6ffd89` 复核合并适配与测试，无新增 P0 至 P3 问题。
 
 | 等级 | 发现与处理 | 验证 |
 | --- | --- | --- |
@@ -19,9 +21,9 @@
 
 ## 验证
 
-Windows 原生通过 `pnpm check`、`pnpm build:web`、`node --test web/test/crossex-form.test.mjs`（同步后 42 项），复用 `node --test test/crossex-history.test.ts` 的 21 项通过结果，历史计算、依赖及测试输入均未变。
+Windows 原生通过 `pnpm check`、`pnpm build:web`、`node --test --test-reporter=spec web/test/crossex-form.test.mjs test/crossex-history.test.ts`（合并后重跑，63 项通过）。
 
-同步主线后用替身服务和生产页面包重跑以下六个 Playwright 场景，全部通过。检查了 1280 和 390 宽度截图、页面溢出和 CSP。1000 股对 1000 股时，近期成本按 880 股汇总，另有 12 组未计入，尾部 2 组在其中。保持历史不变，空头改为 980 股时，仅持仓区提示残腿 20 股。还覆盖了非截断、仅委托、空页、活动单、混合费用、归属不符和跨页加载。
+同步主线后用替身服务和生产页面包重跑以下六个 Playwright 场景，全部通过。检查了 1280 和 390 宽度截图、页面溢出和 CSP。1000 股对 1000 股时，近期成本按 880 股汇总，另有 12 组未计入，尾部 2 组在其中。保持历史不变，空头改为 980 股时，仅持仓区提示残腿 20 股。还覆盖了非截断、仅委托、空页、活动单、混合费用、归属不符、Bybit / OKX 的 BTC 数量与 USDC 计价、动态场所筛选和 10 条历史流的跨页加载。
 
 ```powershell
 node --test --test-reporter=spec --test-name-pattern="CrossEx (近期成交截断|成交历史展示|全部成交按需|历史失败与在途态|常驻持仓情况|普通 Maker 无 RPI)" web/browser/crossex.test.mjs

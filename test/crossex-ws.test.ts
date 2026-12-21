@@ -1355,7 +1355,7 @@ for (const done of ['0', '10']) {
   });
 }
 
-for (const change of ['cash', 'debt', 'upnl', 'before-hedge', 'negative']) {
+for (const change of ['cash', 'debt', 'upnl', 'available-upnl', 'before-hedge', 'negative']) {
   test('KORU 全户折算风险不能被同量旧价或后来的好价覆盖 ' + change, async t => {
     t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
     const f = await exchange(t);
@@ -1367,6 +1367,7 @@ for (const change of ['cash', 'debt', 'upnl', 'before-hedge', 'negative']) {
       if (change === 'negative') f.push('asset', { ...usdcCash, coin: 'BTC', balance: '-1', available_balance: '-1',
         equity: '0', upnl: '0', liability: undefined, price: '100000' });
       else if (change === 'upnl') f.push('asset', { ...poolRows(f.asset())[1], upnl: '-99979', equity: undefined });
+      else if (change === 'available-upnl') f.push('asset', { ...poolRows(f.asset())[1], upnl: '-99979', balance: undefined, equity: undefined });
       else if (change === 'debt') f.push('asset', { ...usdcDebt, price: '5' });
       else f.push('asset', { ...usdcCash, price: '0.1' });
       f.push('asset', change === 'debt' ? usdcDebt : usdcCash);
@@ -1466,6 +1467,7 @@ for (const failure of ['network', 'field', 'rest-filled', 'during', 'delayed-deb
     } else assert.match(job.status, /^(review|paused|stopped)$/);
     if (failure === 'held') {
       assert.ok(reads >= 3 && reads <= 4);
+      assert.ok((job.pushChecks?.length ?? 0) >= 2);
       for (const check of job.pushChecks ?? []) assert.match(check.result, /中止|未通过|停止/);
     }
     assert.doesNotMatch(JSON.stringify(job.pushChecks), /offline-private|fictional/);

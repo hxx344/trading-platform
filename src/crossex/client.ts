@@ -642,6 +642,13 @@ function parseAccount(at: number, uid: string | undefined, account: unknown, pos
 
 type PositionFields = Pick<Account, 'positions' | 'positionsBySymbol' | 'leverage' | 'risks' | 'risksBySymbol' |
   'positionMaxLeverage' | 'positionMaxLeverageBySymbol' | 'positionDetails' | 'positionDetailsBySymbol'>;
+const positionAmounts = {
+  notional: ['position_value', 'notional'],
+  pnl: ['upnl', 'unrealized_pnl', 'unrealised_pnl', 'pnl'],
+  initial: ['initial_margin', 'position_initial_margin', 'im'],
+  maintenance: ['maintenance_margin', 'position_maintenance_margin', 'mm'],
+};
+const outsideAmounts = ['isolated_margin', ...Object.values(positionAmounts).flat()];
 function parsePositions(result: PositionFields, positions: unknown, user: string, effectiveAllowed: ReadonlySet<string>,
   leverageBySymbol: Record<string, string>, auditMaker = false) {
   const seenSyms = new Set<string>();
@@ -651,8 +658,8 @@ function parsePositions(result: PositionFields, positions: unknown, user: string
   for (const row of rows(positions, 9999)) {
     const info = contractInfo(row, user, effectiveAllowed);
     if (auditMaker && (!info || (info.symbol !== symbol('GATE') && info.symbol !== symbol('BINANCE')))) {
-      checkAccount(usable(() => amount(row.position_qty)) === '0' && [row.position_value, row.isolated_margin,
-        row.initial_margin, row.maintenance_margin, row.upnl].every(value => absent(value) || usable(() => amount(value)) === '0'),
+      checkAccount(usable(() => amount(row.position_qty)) === '0' &&
+        outsideAmounts.every(key => absent(row[key]) || usable(() => amount(row[key])) === '0'),
       '发现非本任务合约或无法核实的外部仓位');
     }
     if (!info) continue;
@@ -691,11 +698,11 @@ function parsePositions(result: PositionFields, positions: unknown, user: string
       };
       const entryPrice = first(optionalPositiveDecimal, 'entry_price', 'avg_open_price', 'avg_price', 'open_price');
       const markPrice = first(optionalPositiveDecimal, 'mark_price');
-      const notional = first(optionalAbsDecimal, 'position_value', 'notional');
-      const unrealizedPnl = first(optionalDecimal, 'upnl', 'unrealized_pnl', 'unrealised_pnl', 'pnl');
+      const notional = first(optionalAbsDecimal, ...positionAmounts.notional);
+      const unrealizedPnl = first(optionalDecimal, ...positionAmounts.pnl);
       const unrealizedPnlRate = first(optionalDecimal, 'upnl_rate', 'roe', 'unrealized_pnl_rate');
-      const initialMargin = first(optionalNonNegDecimal, 'initial_margin', 'position_initial_margin', 'im');
-      const maintenanceMargin = first(optionalNonNegDecimal, 'maintenance_margin', 'position_maintenance_margin', 'mm');
+      const initialMargin = first(optionalNonNegDecimal, ...positionAmounts.initial);
+      const maintenanceMargin = first(optionalNonNegDecimal, ...positionAmounts.maintenance);
       const liqPrice = first(optionalPositiveDecimal, 'liq_price', 'force_close_price', 'liquidation_price');
       const detail: PositionDetail = {
         qty: signedQty,
@@ -820,15 +827,17 @@ export function assetEvidence(row: Row): AssetEvidence {
   };
   const price = usable(() => amount(row.price, 'positive'));
   const balance = usable(() => amount(row.balance)), equity = usable(() => amount(row.equity));
-  const upnl = usable(() => amount(row.upnl));
-  // Derived bounds only tighten push evidence. inspectPoolRow still requires
+  const upnl = usable(() => amount(row.upnl)), available = usable(() => amount(row.available_balance));
+  const cash = balance ?? available;
+  const debt = usable(() => amount(row.liability, 'nonnegative'));
+  // Derived bounds only tighten push and REST evidence. inspectPoolRow still requires
   // independent exchange fields before the REST row can authorize spending.
   return {
     key: venue + '/' + coin, label: venue + ' ' + assetLabel(coin),
     balance: balance ?? (equity && upnl ? new AssetDecimal(equity).minus(upnl).toFixed() : undefined),
-    available: usable(() => amount(row.available_balance)),
-    debt: usable(() => amount(row.liability, 'nonnegative')),
-    price, lowPrice: price, equity: equity ?? (balance && upnl ? new AssetDecimal(balance).plus(upnl).toFixed() : undefined),
+    available, debt, price, lowPrice: price,
+    equity: equity ?? (cash && upnl ? new AssetDecimal(cash).plus(upnl).toFixed() :
+      debt && debt !== '0' ? new AssetDecimal(debt).neg().toFixed() : undefined),
     initial: cost('initial'), maintenance: cost('maintenance'),
   };
 }
@@ -876,22 +885,28 @@ export function inspectPoolRow(row: Row, user: string): AssetIssue | undefined {
   }
   // For cross-margin settlement coins the equity identity is local to
   // this row. Never compare it to discounted account-wide margin_balance.
-  if (equity && balance && upnl && (settlement || !equity.isZero() || !upnl.isZero()) && !balance.plus(upnl).eq(equity)) {
-    conflicts.push('balance 与 upnl 合计和 equity 不符');
+  const cash = balance ?? available;
+  const derived = cash && upnl ? cash.plus(upnl) : undefined;
+  // An unvalued non-settlement holding can have zero equity. A debt
+  // cannot disappear that way, even when the borrowing margins are paid.
+  if (equity && derived && (settlement || !equity.isZero() || !upnl?.isZero() || derived.lt(0)) && !derived.eq(equity)) {
+    conflicts.push((balance ? 'balance' : 'available_balance') + ' 与 upnl 合计和 equity 不符');
+  } else if (!settlement && cash?.lt(0) && equity && equity.gte(0)) {
+    conflicts.push('负余额与 equity 不符');
   }
   if (balance && available && !balance.eq(available)) conflicts.push('available_balance 与无现货冻结的全仓余额不符');
   // The only allowed open positions and outstanding order settle in USDT.
   const traded = coin === 'USDT' && ['CROSSEX', 'GATE', 'BINANCE'].some(v => row.exchange_type === v);
   if (!traded && (initial?.gt(0) || maintenance?.gt(0) || (upnl && !upnl.isZero()))) conflicts.push('存在非本任务的合约保证金或未实现盈亏');
   if (initial && maintenance && maintenance.gt(initial)) conflicts.push('futures_maintenance_margin 超过 futures_initial_margin');
-  const net = available && upnl ? available.plus(upnl) : equity;
+  const net = derived ?? equity;
   if ((balance?.lt(0) || available?.lt(0) || net?.lt(0)) && !debt?.gt(0) && !settlement) {
     conflicts.push('liability 无法覆盖负余额或负权益');
   }
   if (debt && net && !debt.eq(AssetDecimal.max(0, net.neg()))) {
     conflicts.push('liability 与 available_balance、upnl 不符');
   }
-  if (debt?.gt(0) && (borrow?.isZero() || upkeep?.isZero())) conflicts.push('liability 非零但缺少借款保证金');
+  if ((debt?.gt(0) || net?.lt(0)) && (borrow?.isZero() || upkeep?.isZero())) conflicts.push('liability 非零但缺少借款保证金');
   if (debt?.isZero() && (borrow?.gt(0) || upkeep?.gt(0))) conflicts.push('borrowing_initial_margin 或 borrowing_maintenance_margin 与 liability 不符');
   if (conflicts.length && coin !== 'USDT') {
     const detail = [...emptyFields, ...settlementFields].filter(k => nonzero(row[k]) && usable(() => amount(row[k])) !== undefined);
@@ -959,8 +974,7 @@ function inspectAccountAssets(account: Row, user: string, equity: string, initia
     if (pooled && !inactive) {
       // The server includes haircuts in margin_balance. Undiscounted
       // values can only lower that ceiling, never create credit.
-      const { price } = evidence;
-      const net = usable(() => amount(asset.equity));
+      const { price, equity: net } = evidence;
       if (!price || net === undefined) valued = false;
       if (!price) continue;
       if (net !== undefined) gross = gross.plus(new AssetDecimal(net).times(price));

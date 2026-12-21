@@ -326,10 +326,63 @@ test('CrossEx 全户负余额和负权益不能借字段省略忽略负债', asy
   }
 });
 
+test('CrossEx 全户负余额有借款保证金也不得让零权益抹平负债', async () => {
+  const cash = { ...auxiliary, exchange_type: 'GATE', price: '1', balance: '100000', available_balance: '100000', equity: '100000' };
+  const base = { ...singleAsset, equity: '0', available_balance: '0' };
+  const btc = { ...auxiliary, coin: 'BTC', exchange_type: 'GATE', balance: '-1', available_balance: '-1',
+    equity: '0', price: '100000', liability: '1', borrowing_initial_margin: '0.1', borrowing_maintenance_margin: '0.05' };
+  for (const update of [{}, { balance: undefined }, { available_balance: undefined }, { upnl: undefined }]) {
+    const { assetIssue } = await inspectAssets([base, cash, { ...btc, ...update }]);
+    assert.equal(assetIssue?.retryable, false);
+    assert.match(assetIssue!.reason, /BTC.*equity/);
+  }
+  const positive = { ...btc, balance: '1', available_balance: '1', liability: undefined,
+    borrowing_initial_margin: '0', borrowing_maintenance_margin: '0' };
+  const result = await inspectAssets([base, cash, positive]);
+  assert.equal(result.assetIssue, undefined);
+  assert.equal(result.data.available, '56000');
+});
+
+test('CrossEx 跨所保证金缺 balance 时仍检查 available_balance 与显式权益', async () => {
+  const cash = { ...auxiliary, exchange_type: 'GATE', price: '1', balance: '100000', available_balance: '100000', equity: '100000' };
+  const usdt = { ...singleAsset, equity: '99981', available_balance: '99980', upnl: '1' };
+  for (const equity of ['-10', '99982']) {
+    const result = await inspectAssets([cash, { ...usdt, equity }]);
+    assert.equal(result.assetIssue?.retryable, false);
+    assert.match(result.assetIssue!.reason, /USDT.*available_balance.*upnl.*equity/);
+  }
+  assert.equal((await inspectAssets([cash, usdt])).assetIssue, undefined);
+});
+
+test('CrossEx 跨所保证金缺 equity 时推导值只可收紧，完整、部分和挂单读取一致', async () => {
+  const cash = { ...auxiliary, exchange_type: 'GATE', price: '1', balance: '30', available_balance: '30', equity: '30' };
+  const expected = { plan: splitMakerPlan, owned: { GATE: '0', BINANCE: '0', OKX: '0' } };
+  for (const balance of ['99980', undefined]) for (const [upnl, cap] of [['-99979', '0'], ['-50000', '6010']]) {
+    const assets = [cash, { ...singleAsset, equity: undefined, balance, available_balance: '99980', upnl }];
+    const full = await inspectAssets(assets);
+    assert.equal(full.data.available, cap);
+    assert.equal(full.assetIssue?.retryable, cap !== '0');
+    assert.match(full.assetIssue!.reason, cap === '0' ? /初始保证金不足/ : /equity 缺失/);
+    const read = (positions: unknown, open_orders: unknown[] = []) =>
+      fixture({ accounts: { ...account, assets }, positions, open_orders }, undefined, '19').client.account(undefined, expected);
+    await assert.rejects(read(new Error('offline')), (e: unknown) => e instanceof ReadFailure &&
+      readVeto(e)?.available === cap && readVeto(e)?.assetIssue?.retryable === (cap !== '0'));
+    await assert.rejects(read([], [{ ...order, time_in_force: 'POC' }]), (e: unknown) => e instanceof TerminalOpenOrdersError &&
+      e.riskSnapshot?.available === cap && makerBase(e.riskSnapshot)?.assetIssue?.retryable === (cap !== '0'));
+  }
+});
+
 test('CrossEx 跨所保证金不得漏检未跟踪合约实仓及非任务场所保证金', async () => {
   const main = { ...singleAsset, available_balance: '100000' };
   const cash = { ...auxiliary, exchange_type: 'GATE', price: '1', balance: '10', available_balance: '10', equity: '10' };
   const expected = { plan: splitMakerPlan, owned: { GATE: '0', BINANCE: '0', OKX: '0' } };
+  for (const field of ['notional', 'position_initial_margin', 'position_maintenance_margin', 'im', 'mm', 'unrealized_pnl', 'unrealised_pnl', 'pnl']) {
+    const positions = [{ ...position, symbol: 'GATE_FUTURE_ETH_USDT', position_qty: '0', position_value: '0', [field]: '1' }];
+    for (const accounts of [{ ...account, assets: [main, cash] }, new Error('offline')]) {
+      await assert.rejects(fixture({ accounts, positions, open_orders: [] }, undefined, '19').client.account(undefined, expected),
+        (e: unknown) => e instanceof AccountDataError && executionReason(e, '').includes('外部仓位'));
+    }
+  }
   for (const symbol of ['OKX_FUTURE_ETH_USDT', 'GATE_FUTURE_ETH_USDT', 'UNKNOWN_FUTURE_ETH_USDT']) {
     const positions = [{ ...position, symbol, position_qty: '1' }];
     for (const accounts of [{ ...account, assets: [main, cash] }, new Error('offline')]) {

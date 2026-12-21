@@ -1,5 +1,5 @@
 import type Decimal from '../vendor/decimal.mjs';
-import { classify, cleanMakerReport, makerBase, POST_ONLY_REJECTION, pushedOrder } from './client.ts';
+import { classify, cleanMakerFields, cleanMakerReport, completeOpenOrderList, makerBase, POST_ONLY_REJECTION, pushedOrder } from './client.ts';
 import { capturePush, FULL_FILL_TIME_SKEW_MS, validateReport, watchEvidence } from './evidence.ts';
 import { D } from './guards.ts';
 import { conflict, venues, type Book, type PendingEvidence } from './ledger.ts';
@@ -18,6 +18,7 @@ export type MakerLink = Awaited<ReturnType<Open>> & {
   notify?: PrivatePush;
   remember?: (order: Order, trades: PendingEvidence['pendingTrades']) => void;
   checkTerminal?: (slot: Slot, order: Order) => void;
+  inspectList?: (orders: readonly Order[], lagging: boolean, snapshot?: Account) => void;
   lost?: () => void;
   close(): void;
 };
@@ -126,7 +127,22 @@ export function makerState(link: MakerLink, book: Book, initialBase: Account, si
   const direct = usesMarketHedge(plan) && legacyPair;
   const checkLate = usesKoruOpenRecovery(plan) && splitKoruOpen(plan);
   let fault: PushFault | undefined;
-  let protocolVeto = false, recovered = false;
+  let protocolVeto = '', recovered = false;
+  const cancelStarts = new Map<string, number>();
+  const cancellations = new Map<string, Order>();
+  function observeReport(order: Order) {
+    if (!checkLate) return;
+    if (!cleanMakerReport(order)) protocolVeto ||= '委托回报带错误标记、模式不符或时间超前';
+    if (order.venue !== 'GATE') return;
+    const prior = cancellations.get(order.text);
+    if (order.status === 'CANCELLED') {
+      const start = cancelStarts.get(order.text);
+      if (start !== undefined && order.at < start - 1000) protocolVeto ||= 'Gate 撤单终态早于本次主动撤单';
+      if (!prior || prior.at < order.at) cancellations.set(order.text, order);
+    } else if (prior && !order.terminal && order.at > prior.at) {
+      protocolVeto ||= 'Gate 撤单终态后出现更新的活单';
+    }
+  }
   const batchStartOwned = { ...initialBase.positions };
   const previousOrders = book.state.job!.lastOrders;
   const batchMeta = makerBase(initialBase);
@@ -178,6 +194,21 @@ export function makerState(link: MakerLink, book: Book, initialBase: Account, si
         (a.risks[v] !== undefined && tiers !== undefined && JSON.stringify(a.risks[v]) !== JSON.stringify(tiers));
     });
   }
+  // Even a stale or filtered list seen while draining the maker can rule
+  // out a later recovery. Do not use it to authorize a hedge or a repost.
+  if (checkLate) link.inspectList = (orders, lagging, snapshot) => {
+    if (!completeOpenOrderList(orders)) protocolVeto ||= '专户挂单列表被过滤或分页不完整';
+    for (const order of orders) observeReport(order);
+    if (!lagging) return;
+    if (!snapshot || !makerBase(snapshot)?.singleUsdt) {
+      protocolVeto ||= '挂单滞留时缺少专户风险快照';
+      return;
+    }
+    if (venues.some(v => !new D(snapshot.positions[v]).eq(book.state.owned[v]))) {
+      protocolVeto ||= '挂单滞留时实仓与本模块成交不一致';
+    }
+    checkRest(snapshot);
+  };
   const positions = new Map<LegacyVenue, Position>();
   const reports = new Map<string, { order: Order; trades: number }>();
   // A retained terminal can be downgraded to a live report for accounting,
@@ -185,7 +216,7 @@ export function makerState(link: MakerLink, book: Book, initialBase: Account, si
   const terminals: Partial<Record<Slot, Order>> = {};
   let terminalDispute: Slot | undefined;
   link.checkTerminal = (slot, order) => {
-    if (checkLate && !cleanMakerReport(order)) protocolVeto = true;
+    observeReport(order);
     if (!order.terminal) return;
     const prior = reports.get(order.text)?.order;
     const seen = terminals[slot];
@@ -431,6 +462,7 @@ export function makerState(link: MakerLink, book: Book, initialBase: Account, si
           if (!trade) {
             try {
               const past = pushedOrder(row, watch);
+              observeReport(past);
               if (new D(past.filled).lte(known.filled)) {
                 if (past.terminal) {
                   if (sameTerminal(past, known) &&
@@ -457,7 +489,7 @@ export function makerState(link: MakerLink, book: Book, initialBase: Account, si
     let order: Order;
     try { order = pushedOrder(row, watch); }
     catch { throw new PushProblem(watch.intent.venue + ' 委托推送原号、委托参数或成交字段不符'); }
-    if (checkLate && !cleanMakerReport(order)) protocolVeto = true;
+    observeReport(order);
     const prior = reports.get(order.text)?.order;
     // Freshness gates positive evidence only. An authenticated contradiction
     // must survive fallback even when this push is too old to settle the order.
@@ -514,6 +546,7 @@ export function makerState(link: MakerLink, book: Book, initialBase: Account, si
     if (channel === 'asset' && closing) return;
     let shouldWake = true;
     try {
+      if (checkLate && !cleanMakerFields(row)) protocolVeto ||= '专户推送带有错误或拒绝标记';
       if (channel === 'position') shouldWake = position(row);
       else if (channel === 'asset') {
         const update = margin(row, time, base);
@@ -574,12 +607,13 @@ export function makerState(link: MakerLink, book: Book, initialBase: Account, si
   function supersededByCancel(order: Order) {
     // 静置活单的更新时间不会跟着账户刷新。它只能被丢弃，不能作为新的授权。
     const sentAt = book.state.pendingAt;
-    if (!available() || order.terminal || !['NEW', 'OPEN'].includes(order.status) ||
+    if ((!available() && !fault?.late) || order.terminal || !['NEW', 'OPEN'].includes(order.status) ||
         order.filled !== '0' || order.average !== null || !sentAt ||
         !Number.isSafeInteger(order.at) || order.at < sentAt - 1000) return false;
-    const latest = reports.get(order.text)?.order;
+    const latest = cancellations.get(order.text) ?? reports.get(order.text)?.order;
     if (!latest?.terminal || latest.status !== 'CANCELLED' || latest.id !== order.id ||
-        latest.filled !== '0' || latest.average !== null || !fresh(latest.at) || latest.at <= order.at ||
+        latest.filled !== '0' || latest.average !== null || !fresh(latest.at) ||
+        (checkLate ? latest.at < order.at : latest.at <= order.at) ||
         intentSymbol(latest) !== intentSymbol(order) || (order.orderType ?? 'LIMIT') !== 'LIMIT') return false;
     validateReport(book, latest);
     return true;
@@ -831,7 +865,7 @@ export function makerState(link: MakerLink, book: Book, initialBase: Account, si
     report, supersededByCancel, matchesCancelPush, account, dispatch, restrict, invalidate, checkRest,
     get terminalDispute() { return terminalDispute; },
     zeroCancelAt(text: string) {
-      const prior = reports.get(text)?.order;
+      const prior = cancellations.get(text) ?? reports.get(text)?.order;
       return prior?.terminal && prior.status === 'CANCELLED' && prior.filled === '0' ? prior.at : undefined;
     },
     beginOrder, endOrder, resetBase, canReuseBase, trackingAccount, available,
@@ -847,11 +881,12 @@ export function makerState(link: MakerLink, book: Book, initialBase: Account, si
       invalidate();
       return true;
     },
-    endedBeforeCancel(text: string) {
+    beginCancel(text: string, at: number) {
+      if (checkLate) cancelStarts.set(text, at);
       return reports.get(text)?.order.terminal || (terminals.pending?.text === text && terminals.pending.terminal);
     },
     confirmLate(expected: PushFault, raw: Account) {
-      if (protocolVeto) throw conflict('委托回报带错误标记、模式不符或时间超前，禁止自动继续');
+      if (protocolVeto) throw conflict(protocolVeto + '，禁止自动继续');
       if (!expected.late || fault !== expected || currentMaker || streamDisabled || !link.ws.alive ||
           external || changedPosition || terminalDispute || blockedByRead || uncertainOrigin) {
         throw conflict('复查期间私有推送或持仓风险发生变化');
@@ -894,6 +929,8 @@ export function makerState(link: MakerLink, book: Book, initialBase: Account, si
       next.notify = link.notify;
       next.lost = link.lost;
       next.checkTerminal = link.checkTerminal;
+      next.inspectList = link.inspectList;
+      link.inspectList = undefined;
       next.remember = link.remember;
       link.notify = link.lost = link.checkTerminal = link.remember = undefined;
       link = next;
@@ -948,6 +985,7 @@ export function makerState(link: MakerLink, book: Book, initialBase: Account, si
       revision++;
     },
     guard() {
+      if (recovered && protocolVeto) throw conflict(protocolVeto + '，禁止自动继续');
       for (const id of aliases) {
         if (id !== book.evidence.pendingId && id !== book.iocEvidence?.pendingId &&
             !settledOrders.has(id) && !book.state.job?.lastOrders.some(o => o.id === id)) {
@@ -983,6 +1021,7 @@ export function makerState(link: MakerLink, book: Book, initialBase: Account, si
       else { shortAt = order.at; reports.delete(order.text); }
     },
     close() {
+      link.inspectList = undefined;
       link.verified = { version: link.version, positions: { ...identities } };
       link.notify = undefined; link.lost = undefined; link.remember = undefined; link.checkTerminal = undefined;
       invalidate();

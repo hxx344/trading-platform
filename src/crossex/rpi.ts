@@ -475,7 +475,9 @@ async function liveAccount(
       if (error.uid !== book.state.binding?.uid) throw conflict('账户身份已变化');
       if (watch) rememberEvidence(watch, error.openOrders);
       const currentMaker = activeMaker && watch && book.state.job?.pending?.text === activeMaker.text ? activeMaker : null;
-      if (classifyOpenOrders(error.openOrders, currentMaker, currentMaker ? watch!.orderId : null, settled, rt.now()) === 'stale-settled') {
+      const kind = classifyOpenOrders(error.openOrders, currentMaker, currentMaker ? watch!.orderId : null, settled, rt.now());
+      rt.link?.inspectList?.(error.openOrders, kind === 'stale-settled', error.riskSnapshot);
+      if (kind === 'stale-settled') {
         stale(error.riskSnapshot);
       }
     }
@@ -486,6 +488,7 @@ async function liveAccount(
   if (watch) rememberEvidence(watch, a.openOrders);
   const currentMaker = activeMaker && watch && book.state.job?.pending?.text === activeMaker.text ? activeMaker : null;
   const kind = classifyOpenOrders(a.openOrders, currentMaker, currentMaker ? watch!.orderId : null, settled, rt.now());
+  rt.link?.inspectList?.(a.openOrders, kind === 'stale-settled', a);
   if (kind === 'foreign') throw conflict('存在本任务以外或身份不明的 KORU 挂单');
   if (kind === 'stale-settled') stale(a);
   refresh?.(a);
@@ -684,6 +687,7 @@ export async function executeMaker(rt: Runtime, initialPrice: Pricing, initialGu
   let pushChecks = 0;
   let pushCheckStage = '余单核实';
   let checking: PushFault | undefined;
+  let deferredFailure: PushFault | undefined;
   const localCancels = new Set<string>();
   let prematureCancel = false;
   function recordPush(fault: PushFault, result: string, start = false) {
@@ -711,7 +715,7 @@ export async function executeMaker(rt: Runtime, initialPrice: Pricing, initialGu
     if (recoveryVeto) return;
     recoveryVeto = stage + '时' + detail;
     if (openRecovery && split && !fast?.pushFault) {
-      recordPush({ at: now(), reason: recoveryVeto }, '未通过原单校验，不自动续挂');
+      deferredFailure = { at: now(), reason: recoveryVeto };
     }
   };
   let ordersPlaced = 0, lastPlacedAt = 0, lastChaseAt = 0, entryBounces = 0;
@@ -992,7 +996,7 @@ export async function executeMaker(rt: Runtime, initialPrice: Pricing, initialGu
       if (sendingCancel || cancelInFlight) return;
       if (firstCancelAt === undefined) {
         firstCancelAt = now();
-        if (fast?.endedBeforeCancel(maker.text)) prematureCancel = true;
+        if (fast?.beginCancel(maker.text, firstCancelAt)) prematureCancel = true;
       }
       sendingCancel = true;
       try {
@@ -1025,8 +1029,9 @@ export async function executeMaker(rt: Runtime, initialPrice: Pricing, initialGu
     // A venue cancellation can precede the place ACK or arrive while the
     // first lookup is in flight. Only pushes before our first DELETE count.
     function priorCancelAt() {
-      if (!openRecovery || (!nativeWithdrawal && !fast?.pushFault?.late) || sendingCancel || cancellation) return;
+      if (!openRecovery || (!nativeWithdrawal && !fast?.pushFault?.late)) return;
       const at = fast?.zeroCancelAt(maker.text);
+      if (sendingCancel || cancellation) return split ? at : undefined;
       if (at !== undefined) recoveryVeto ||= 'Gate 在主动撤单前已返回撤单终态';
       return at;
     }
@@ -1413,10 +1418,18 @@ export async function executeMaker(rt: Runtime, initialPrice: Pricing, initialGu
                 error.transient ? '原单查询超时或连接异常' : '原单读取失败' :
               error instanceof OrderEvidence ? '原单身份或回报字段异常' : '原单回报与已见证据不符或查询未确认';
             const e = book.evidence;
-            if (!recoveryVeto && firstCancelAt !== undefined && e.pendingId && !e.pendingConflict &&
+            if (!recoveryVeto && !missingCancelId && firstCancelAt !== undefined && e.pendingId && !e.pendingConflict &&
                 !e.pendingIdentityConflict && !book.blocked && (error instanceof MissingOriginal ||
                 (error instanceof ReadFailure && error.transient && !error.auth)) &&
-                fast?.requestOrderCheck(e.pendingId, 'Gate 撤单复查时' + detail)) return;
+                fast?.requestOrderCheck(e.pendingId, 'Gate 撤单复查时' + detail)) {
+              // A failed diagnostic commit vetoes further opening, never
+              // the original-ID lookup, cancellation or exposure accounting.
+              if (!checking && fast.pushFault) {
+                try { recordPush(fast.pushFault, '原单复查未完成', true); }
+                catch { recoveryVeto = '原单复查记录写入失败'; }
+              }
+              return;
+            }
             readFailure('Gate 撤单复查', detail);
           }, priorCancelAt);
           if (failures.length) throw failures[0];
@@ -1728,7 +1741,7 @@ export async function executeMaker(rt: Runtime, initialPrice: Pricing, initialGu
       fast.guard();
     };
     checkTask();
-    recordPush(fault, '复查未完成', true);
+    if (!checking) recordPush(fault, '复查未完成', true);
     // The final account snapshot must follow every original-ID lookup.
     pushCheckStage = '原单和对冲终态复查';
     await recheckMakerGroup(api, group, true);
@@ -2347,5 +2360,6 @@ export async function executeMaker(rt: Runtime, initialPrice: Pricing, initialGu
     rt.stopMaker = undefined;
     unsubPrices?.();
     disconnect();
+    if (deferredFailure) recordPush(deferredFailure, '未通过原单校验，不自动续挂');
   }
 }

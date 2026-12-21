@@ -313,6 +313,14 @@ function exactMissReason(reason: unknown, tif: unknown) {
   return isRecord(reason) ? plainMiss(reason, tif) : marketMiss(reason, tif);
 }
 
+// Preserve protocol vetoes from the actual response, including open_orders
+// and delayed duplicates. Never persist exchange payloads or error text.
+const cleanReports = new WeakSet<Order>();
+export const cleanMakerReport = (order: Order) => cleanReports.has(order);
+export function cleanMakerFields(row: Row) {
+  return absent(row.error) && absent(row.label) && absent(row.reason);
+}
+
 function parseOrder(row: Row, venue: Venue, sym?: string): Order {
   const { state, side, reduce_only } = row;
   const text = row.text === '' ? row.client_order_id ?? '' : row.text ?? row.client_order_id;
@@ -365,7 +373,7 @@ function parseOrder(row: Row, venue: Venue, sym?: string): Order {
   const rejectionCode = failedOrder ? (refusal?.code ?? safeRejectionCode(row.reason)) : undefined;
   const resolvedSym = sym ?? (typeof row.symbol === 'string' ? row.symbol : undefined);
   const includeSym = resolvedSym && !isLegacySym(resolvedSym);
-  return {
+  const order: Order = {
     venue, side, text, id: id(row.order_id), qty, filled, average,
     price, reduceOnly: reduce_only === 'true',
     status: state, terminal: FINISHED.has(state), at: timestamp(row.update_time),
@@ -378,6 +386,9 @@ function parseOrder(row: Row, venue: Venue, sym?: string): Order {
     ...(fee !== undefined ? { fee } : {}),
     ...(feeCoin !== undefined ? { feeCoin } : {}),
   };
+  if ((verifiedLimit || verifiedMarket) && !paramConflict(row, order, false) &&
+      cleanMakerFields(row) && order.at <= Date.now() + 1000) cleanReports.add(order);
+  return order;
 }
 
 function parseTrade(row: Row, venue: Venue, sym?: string): Trade {
@@ -744,11 +755,6 @@ function validIntent(intent: Intent): void {
   amount(intent.price, 'positive');
 }
 
-// A parsed order can still carry a protocol veto. Keep that distinction local
-// to the exact response, without persisting exchange payloads or error text.
-const cleanReports = new WeakSet<Order>();
-export const cleanMakerReport = (order: Order) => cleanReports.has(order);
-
 function matchOrder(raw: unknown, intent: Intent, uid?: string, orderId?: string | null): Order {
   const targetSym = intentSymbol(intent);
   check(isRecord(raw));
@@ -763,8 +769,6 @@ function matchOrder(raw: unknown, intent: Intent, uid?: string, orderId?: string
     check(raw.type === 'LIMIT' && raw.time_in_force === (intent.tif ?? 'FOK') && raw.position_side === 'NONE');
   }
   const order = parseOrder(raw, intent.venue, targetSym);
-  if (isIncrementalOrder(intent) && !paramConflict(raw, intent, false) && absent(raw.error) &&
-      absent(raw.label) && absent(raw.reason) && order.at <= Date.now() + 1000) cleanReports.add(order);
   if (market) {
     check(order.orderType === 'MARKET' && order.tif === 'IOC');
     check((orderId == null || order.id === orderId) && order.text === intent.text && order.side === intent.side && order.reduceOnly === intent.reduceOnly &&
@@ -1116,6 +1120,7 @@ export function createClient(credentials: Credentials, fetchImpl: typeof fetch =
     observe(watch, data, 'detail');
     if (status === 200) return reply;
     if (orderSignal(data)) throw new OrderEvidence();
+    if (status === 401 || status === 403) throw new ReadFailure('CrossEx 鉴权失败，请检查密钥、权限与 IP 白名单', true);
     if ([400, 404, 422].includes(status) && isRecord(data) && data.label === 'TRADE_ORDER_NOT_FOUND_ERROR' &&
         Object.keys(data).every(key => key === 'label' || key === 'message' || key === 'detail')) return null;
     if (transientReadStatus(status) && (absent(data) || (isRecord(data) && !Object.keys(data).length))) dataOf(reply);

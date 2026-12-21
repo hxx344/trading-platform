@@ -10,6 +10,7 @@
 | 新模块接入、范围与决策 | [docs/plan.md](plan.md) |
 | 执行器语义 | [docs/executor.md](executor.md) |
 | CrossEx ADL 两层排名、成交核查、授权只减对侧与保护单恢复 | [docs/crossex.md](crossex.md) |
+| KORU 普通 Maker 满成后逐笔与资金补读并发、按同组已对冲量核实净差 | [docs/crossex.md](crossex.md#koru-满成后逐笔与资金补读并发2026-12-22r3) |
 | KORU 分批开仓部分成交后资金快照失效、旧委托推送、撤余后原号复查与差额对冲 | [docs/crossex.md](crossex.md#koru-分批开仓部分成交后复查对冲2026-12-22r3) |
 | CrossEx 暂停后修改开平仓参数、KORU 普通 Maker 开平仓排位、Binance 原生一档保护撤单、开仓撤单期间的零成交旧活单复查、跟踪核仓时挂单列表提前返回撤单终态、分批开仓撤单查无与满成并发、KORU 分批开仓暂停条件、撤单期间原号暂时读不到、委托与私有推送自动复查记录、跨所多币种保证金、单一 USDT 快速额度、对冲前补读及自动续批、分批开仓滞后非终态回报兼容、批间无害推送回声与无敞口异常有界自动恢复 | [docs/crossex.md](crossex.md) |
 | ASTER 配对整体下线（v0.244.0：划转、ADL、拆单、导入与配置兼容、回滚；原说明归档） | [docs/pair-removal.md](pair-removal.md)，归档 [docs/archive/aster-pairs.md](archive/aster-pairs.md)、[docs/archive/aster-unwind.md](archive/aster-unwind.md) |

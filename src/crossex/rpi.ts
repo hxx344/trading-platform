@@ -1381,24 +1381,66 @@ export async function executeMaker(rt: Runtime, initialPrice: Pricing, initialGu
       });
       retry = undefined;
     }
+    // A retained FILLED report already credits the whole maker. A later trade
+    // can corroborate it, never add quantity or clear the pending identity.
+    // Re-evaluate on every check, including the final dispatch guard. Leave
+    // checkedTrades untouched for the normal post-hedge settlement barrier.
+    function requireCoveredTrades(s: Ledger) {
+      const gate = fast?.report('pending');
+      if (!auditAssets || recovering || more() || !gate?.terminal || gate.status !== 'FILLED' ||
+          gate.id !== s.pendingId || !gate.average || !new D(gate.filled).eq(maker.qty) ||
+          !s.inBatch || !s.pendingAt || s.pendingOrderRegressed || s.job?.hedgeCheck || now() >= batchDeadline ||
+          (s.iocEvidence && !s.job?.ioc) || (s.pendingOrderAvg && !new D(s.pendingOrderAvg).eq(gate.average)) ||
+          repeatedId || prematureCancel || cancelInFlight || link?.version !== linkVersion ||
+          !fast?.canRecheckHedge(gate.id)) {
+        throw conflict('对冲补读期间新增成交尚未由同号满成终态核清');
+      }
+      verifiedHedgeGroup(gate);
+      let qty = new D(0), value = new D(0);
+      for (const trade of trades()) {
+        if (trade.orderId !== gate.id || !trade.tradeId || !trade.filled || !new D(trade.filled).gt(0) ||
+            !trade.tradePrice || !trade.at || trade.at < s.pendingAt - 1000 || trade.at > now() + 1000 ||
+            trade.at > gate.at + FULL_FILL_TIME_SKEW_MS) {
+          throw conflict('对冲补读期间 Gate 逐笔成交原号、数量、价格或时间未核清');
+        }
+        qty = qty.plus(trade.filled);
+        value = value.plus(new D(trade.filled).times(trade.tradePrice));
+      }
+      // Only the BUY maker is eligible. Trades not yet received can account
+      // for at most the unreported quantity times the original limit.
+      const remaining = new D(gate.filled).minus(qty);
+      const cost = new D(gate.average).times(gate.filled).minus(value);
+      if (remaining.lt(0) || cost.lt(0) || (remaining.gt(0) && cost.isZero()) || cost.gt(remaining.times(maker.price))) {
+        throw conflict('对冲补读期间 Gate 逐笔与满成数量或均价不符');
+      }
+    }
     function requireHedgeRecheck(sending?: string) {
       requireWindow();
       const s = book.state;
       const unsafe = recovering ? disconnected || rt.stopping() || recoveryVeto || missingCancelId ||
-        !fast?.canRecheckPartial(recovering.id) || repeatedId || prematureCancel || cancelInFlight ||
+        !fast?.canRecheckHedge(recovering.id) || repeatedId || prematureCancel || cancelInFlight ||
         !s.inBatch || s.job?.pending || s.orderEvidence || (!sending && s.iocEvidence) || s.job?.hedgeCheck ||
         link?.version !== linkVersion || now() >= batchDeadline : interrupted();
+      if (exposedAt === undefined || now() < exposedAt || now() - exposedAt >= 10_000) {
+        throw conflict('对冲核仓复查超出十秒即时对冲窗口或时钟异常');
+      }
+      if (s.pendingConflict || s.pendingIdentityConflict || s.pendingReads || trackingError || book.blocked) {
+        throw conflict('对冲核仓复查期间原单证据冲突、读取未结束或账本不可用');
+      }
       if (unsafe || stopBatch || s.job?.id !== job.id || s.job.status !== 'running' || s.job.stopRequested ||
-          (s.job.ioc && s.job.ioc.text !== sending) || s.job.pendingHedge || book.blocked || s.pendingConflict || s.pendingIdentityConflict ||
-          s.pendingReads || s.rebalance?.pending || trackingError || needsLookup() ||
-          !link || link !== rt.link || link.binding !== s.bindingVersion || link.ws.uid !== s.binding?.uid ||
-          exposedAt === undefined || now() < exposedAt || now() - exposedAt >= 10_000) {
-        throw conflict('对冲核仓复查期间授权、原单或专户状态已变化');
+          (s.job.ioc && s.job.ioc.text !== sending) || s.job.pendingHedge || s.rebalance?.pending ||
+          !link || link !== rt.link || link.binding !== s.bindingVersion || link.ws.uid !== s.binding?.uid) {
+        throw conflict('对冲核仓复查期间任务、连接或专户状态已变化');
       }
       fast?.guard();
+      if (needsLookup()) {
+        requireCoveredTrades(s);
+        return true;
+      }
+      return false;
     }
 
-    function verifiedPartialGroup(gate: Order) {
+    function verifiedHedgeGroup(gate: Order) {
       const current = book.state.job!;
       const hedges = [...settledInBatch.values()].map(s => s.order).filter(o => iocBatch(o.text) === batch);
       const paired = hedges.reduce((sum, o) => sum.plus(o.filled), new D(0));
@@ -1414,7 +1456,7 @@ export async function executeMaker(rt: Runtime, initialPrice: Pricing, initialGu
           new D(current.done).plus(delta).gt(plan.qty) || new D(current.done).plus(delta).minus(batchStartDone).gt(batchTarget) ||
           hedges.some(o => !cleanMakerReport(o) || !o.terminal || o.status !== 'FILLED' || !new D(o.qty).eq(o.filled) ||
             !isMarketOrder(o) || o.venue !== 'BINANCE' || o.side !== 'SELL' || o.reduceOnly)) {
-        throw conflict('部分成交复查时原单、已对冲明细与剩余敞口不一致');
+        throw conflict('对冲复查时原单、已对冲明细与剩余敞口不一致');
       }
       return [gate, ...hedges];
     }
@@ -1426,7 +1468,7 @@ export async function executeMaker(rt: Runtime, initialPrice: Pricing, initialGu
           (gate.status === 'CANCELLED' && firstCancelAt !== undefined && gate.at < firstCancelAt - 1000)) {
         throw conflict('部分成交复查时撤单时序未核清');
       }
-      const group = verifiedPartialGroup(gate);
+      const group = verifiedHedgeGroup(gate);
       if (group.length > 6) throw conflict('部分成交的同组对冲笔数较多，请手动核对原单');
       await verifySettledReports(api, group);
       requireHedgeRecheck();
@@ -1441,7 +1483,7 @@ export async function executeMaker(rt: Runtime, initialPrice: Pricing, initialGu
       if (!gap(book.state).isZero()) throw conflict('部分成交复查后仍有未配对数量，请核对残腿');
       // The new market fills must pass the same group and account audit as
       // an interrupted maker before any further opening, even without WS lag.
-      if (recoveryVeto || repeatedId || !fast?.canRecheckPartial(gate.id) ||
+      if (recoveryVeto || repeatedId || !fast?.canRecheckHedge(gate.id) ||
           (!fast.pushFault && !fast.requestAccountCheck(gate.id, '部分成交补齐后复查同组原号'))) {
         throw conflict('部分成交补齐后委托或专户状态异常，禁止续挂');
       }
@@ -1460,7 +1502,7 @@ export async function executeMaker(rt: Runtime, initialPrice: Pricing, initialGu
           previous,
           advanced,
           (acc, readStart) => {
-            if (recovering && !fast?.canRecheckPartial(recovering.id, acc)) throw conflict('部分成交复查时专户风险或持仓身份未核实');
+            if (recovering && !fast?.canRecheckHedge(recovering.id, acc)) throw conflict('部分成交复查时专户风险或持仓身份未核实');
             fast?.checkRest(acc, readStart);
             if (hedgeRechecks && (acc.openOrders.length || !completeOpenOrderList(acc.openOrders))) {
               throw conflict('对冲补读未核实完整空挂单列表');
@@ -1525,8 +1567,10 @@ export async function executeMaker(rt: Runtime, initialPrice: Pricing, initialGu
           continue;
         }
         if (retry) {
-          requireHedgeRecheck();
-          if (version === fast?.revision) finishHedgeRead('对冲前账户补读通过，重新核对额度和剩余成交');
+          const covered = requireHedgeRecheck();
+          if (version === fast?.revision) finishHedgeRead(covered
+            ? '对冲前账户补读通过，满成逐笔与原单相符，重新核对额度和剩余成交'
+            : '对冲前账户补读通过，重新核对额度和剩余成交');
         }
         if (version === fast?.revision || more()) return { a, version };
       }
@@ -1618,7 +1662,7 @@ export async function executeMaker(rt: Runtime, initialPrice: Pricing, initialGu
           const guardHedge = () => {
             if (trackingError) throw trackingError;
             if (hedgeRechecks) requireHedgeRecheck(hedgeIntent.text);
-            if (recovering) verifiedPartialGroup(recovering);
+            if (recovering) verifiedHedgeGroup(recovering);
             fast?.guard();
             if (latest.version !== fast?.revision) throw conflict('对冲临发前专户状态已变化');
             if (market.isBookCurrent?.(origin) === false) throw conflict('对冲条件已变化');

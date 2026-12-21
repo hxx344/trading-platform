@@ -1323,7 +1323,7 @@ export function makerState(link: MakerLink, book: Book, initialBase: Account, si
     get streamHealthy() { return link.ws.alive && !streamDisabled && !fault; },
     get invalidStream() { return streamDisabled || !!fault; },
     get pushFault() { return fault; },
-    canRecheckPartial(id: string, raw?: Account) {
+    canRecheckHedge(id: string, raw?: Account) {
       const proof = fault?.late;
       if (!checkLate || !link.ws.alive || streamDisabled || protocolVeto || terminalDispute || invalidIdentity ||
           blockedByRead || changedPosition || external || uncertainOrigin ||

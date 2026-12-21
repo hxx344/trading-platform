@@ -1839,6 +1839,106 @@ for (const when of ['early-zero', 'late-loss', 'late-zero', 'early-gap']) {
   });
 }
 
+for (const event of ['first', 'second', 'split', 'paired', 'duplicate', 'changed', 'excess', 'wrong-id', 'missing',
+  'future', 'price', 'error', 'low', 'identity', 'stop', 'disconnect', 'conflict', 'timeout', 'unknown']) {
+  test('KORU 满成逐笔与资金补读并发 ' + event, { timeout: 8000 }, async t => {
+    t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
+    const f = await exchange(t, undefined, event === 'timeout' ? {
+      pause: async ms => { if (ms === 50) t.mock.timers.tick(10_000); },
+    } : {});
+    const id = await f.start({ qty: '9000', slice: '200', intervalSec: 5, spreadBps: '0', slippageBps: '10' });
+    if (event === 'first') {
+      await f.pause(id);
+      f.qty.GATE = '4103.7';
+      f.qty.BINANCE = '-4103.7';
+      f.mutateLedger(s => { s.job!.startOwned = '1000'; s.job!.done = '3103.7'; s.owned = { ...f.qty }; });
+      f.restart();
+      await f.resume(id, '5896.3');
+    }
+    f.flags.initial = '20';
+    f.hooks.restAssets = poolRows;
+    let reads = 0, stop: Promise<unknown> | undefined;
+    function full(o: Row) {
+      f.fill(o, o.qty);
+      const trade = {
+        user_id: uid, order_id: o.order_id, text: o.text, symbol: o.symbol, side: o.side, transaction_id: '900002',
+        qty: event === 'paired' ? '130' : event === 'split' ? '80' : o.qty,
+        price: o.executed_avg_price, create_time: o.update_time,
+      };
+      f.hooks.beforeAccount = async () => {
+        reads++;
+        if (reads === 1) f.push('asset', usdcCash);
+        if (reads === (event === 'second' ? 2 : 1)) {
+          if (event === 'wrong-id') trade.order_id = '88888';
+          if (event === 'missing') trade.price = '';
+          if (event === 'price') trade.price = new D(trade.price).minus('0.001').toFixed();
+          if (event === 'future') trade.create_time = String(Date.now() + 1001);
+          f.push('usertrades', event === 'error' ? { ...trade, error: 'bad' } : trade);
+          if (event === 'duplicate') f.push('usertrades', trade);
+          if (event === 'split') f.push('usertrades', { ...trade, transaction_id: '900003', qty: '120' });
+          if (event === 'excess') f.push('usertrades', { ...trade, transaction_id: '900003', qty: '0.1' });
+        }
+        if (reads === 2) {
+          if (event === 'changed') f.push('usertrades', { ...trade, qty: '199' });
+          if (event === 'conflict') f.push('order', { ...o, state: 'CANCELLED' });
+          if (event === 'low') f.flags.margin = '0';
+          if (event === 'stop') stop = f.stop(id);
+          if (event === 'disconnect') f.ws.close(1006);
+          if (event === 'unknown') { f.flags.throwAfter = 'IOC'; f.flags.missing = 'IOC'; }
+        }
+      };
+      f.hooks.restPosition = row => event === 'identity' && row.symbol === o.symbol
+        ? { ...row, position_id: '999' } : row;
+    }
+    f.flags.onMaker = o => event === 'paired' ? f.fill(o, '70') : full(o);
+    f.flags.onIoc = o => {
+      f.fill(o, o.qty);
+      if (event === 'paired' && o.qty === '70') {
+        t.mock.timers.tick(1);
+        full(f.orders[0]);
+        f.publish('BINANCE');
+      }
+    };
+    await f.service.tick();
+    await stop;
+    const s = f.ledger(), j = s.job!;
+    const markets = f.dispatched.filter(o => o.type === 'MARKET').map(o => o.qty);
+    assert.equal(f.dispatched.filter(o => o.type === 'LIMIT').length, 1);
+    if (['first', 'second', 'split', 'paired', 'duplicate'].includes(event)) {
+      assert.equal(j.status, 'running', j.message);
+      assert.equal(j.done, event === 'first' ? '3303.7' : '200');
+      assert.equal(j.batches, 1);
+      assert.deepEqual(markets, event === 'paired' ? ['70', '130'] : ['200']);
+      const target = event === 'first' ? '4303.7' : '200';
+      assert.deepEqual(s.owned, { GATE: target, BINANCE: '-' + target, OKX: '0' });
+      assert.ok(!j.pending && !j.ioc && !j.pendingHedge && !s.pendingConflict);
+      assert.match(JSON.stringify(j.pushChecks), /满成逐笔/);
+      assert.equal(j.nextAt, Date.now() + 5000);
+      t.mock.timers.tick(4999);
+      await f.service.tick();
+      assert.equal(f.dispatched.length, markets.length + 1);
+      if (event === 'first') {
+        t.mock.timers.tick(1);
+        f.publish('GATE'); f.publish('BINANCE');
+        f.flags.onMaker = o => f.fill(o, o.qty);
+        await f.service.tick();
+        assert.equal(f.ledger().job!.done, '3503.7');
+        assert.deepEqual(f.dispatched.slice(2).map(o => [o.type, o.qty]), [['LIMIT', '200'], ['MARKET', '200']]);
+      }
+    } else {
+      assert.equal(j.status, 'review', j.message);
+      assert.equal(j.done, '0');
+      assert.deepEqual(markets, event === 'unknown' ? ['200'] : [], j.message);
+      if (event === 'timeout') assert.match(j.message, /十秒即时对冲窗口/);
+      if (event === 'unknown') {
+        assert.ok(j.ioc);
+        await f.service.tick();
+        assert.equal(f.dispatched.length, 2);
+      }
+    }
+  });
+}
+
 for (const failure of ['network', 'field', 'rest-filled', 'during', 'delayed-debt', 'low', 'expired', 'stop', 'filtered', 'held', 'active']) {
   test('KORU 跨所保证金对冲前补读 ' + failure, { timeout: 8000 }, async t => {
     t.mock.timers.enable({ apis: ['Date'], now: Date.now() });

@@ -505,6 +505,69 @@ for (const timing of ['before-send', 'before-ack', 'before-ack-partial', 'tracki
     : [['LIMIT', '10'], ['MARKET', '10']]);
 });
 
+for (const kind of ['open', 'close', 'disconnected', 'unresolved'] as const) test('KORU 原生撤余并行查单失败禁止续挂 ' + kind, { timeout: 12000 }, async t => {
+  const f = await exchange(t);
+  const close = kind === 'close';
+  if (close) {
+    await f.start();
+    assert.equal((await f.tick()).job?.status, 'completed');
+  }
+  const offset = f.orders.length;
+  let queries = 0, login = 0, timedOut = false, holding = false, interrupted = false;
+  let release!: () => void;
+  const hold = new Promise<void>(resolve => { release = resolve; });
+  f.flags.onMaker = o => {
+    if (o.qty !== '10') { f.fill(o, o.qty); return; }
+    login = f.flags.login;
+    f.push('order', o);
+    f.hooks.beforePositions = async () => {
+      f.hooks.beforePositions = async () => {};
+      await Promise.resolve();
+      f.publish('GATE'); f.publish('BINANCE');
+      holding = true;
+      f.tickers.at(-1)!.push(close ? bookTicker('10.01', '10.02') : bookTicker('9.97', '9.98'));
+      const timer = setTimeout(() => { timedOut = true; release(); }, 1800);
+      await hold;
+      clearTimeout(timer);
+      holding = false;
+    };
+  };
+  f.flags.onCancel = o => {
+    f.fill(o, '4');
+    f.cancel(o);
+    f.flags.shortBid = close ? '10.01' : '9.97';
+    f.publish('BINANCE');
+    f.hooks.onLookup = row => {
+      if (row.text !== o.text) return;
+      if (++queries === 1) {
+        interrupted = holding;
+        setImmediate(() => {
+          if (kind === 'disconnected') f.ws.close(1006);
+          release();
+        });
+        throw new Error('原号补查超时');
+      }
+      if (kind === 'unresolved') throw new Error('原号持续不可查');
+    };
+  };
+  await f.start({ action: close ? 'close' : 'open' });
+  const state = await f.tick();
+  assert.ok(interrupted && !timedOut && queries >= 2, JSON.stringify({ interrupted, timedOut, queries }));
+  assert.equal(f.flags.login, login);
+  const orders = f.orders.slice(offset);
+  if (kind === 'unresolved') {
+    assert.equal(state.job?.status, 'review', state.job?.message);
+    assert.equal(state.job?.pending?.text, orders[0].text);
+    assert.equal(orders.length, 1);
+  } else {
+    assert.equal(state.job?.status, 'paused', state.job?.message);
+    assert.equal(state.job?.done, '4');
+    assert.ok(!state.job?.pending && !state.job?.ioc);
+    assert.deepEqual(orders.map(o => [o.type, o.qty, o.reduce_only]), [['LIMIT', '10', String(close)], ['MARKET', '4', String(close)]]);
+    assert.deepEqual(state.owned, f.qty);
+  }
+});
+
 test('KORU 原生逆价在开仓重连后仍能撤单，平仓断线不自动续挂', { timeout: 9000 }, async t => {
   const f = await exchange(t);
   f.flags.onMaker = o => {

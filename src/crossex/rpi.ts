@@ -1218,7 +1218,7 @@ export async function executeMaker(rt: Runtime, initialPrice: Pricing, initialGu
         prefetch();
         if (trackingError) throw trackingError;
         if (withdrawing) {
-          // 原生一档可能在核仓途中先触发撤单。只按已核实的累计推送对冲，
+          // 原生一档可能在核仓途中先触发撤单。只按已核实的累计成交对冲，
           // 保留原号直至慢读审计结束，再走撤后查单和结清屏障。
           let lastLookup: DrainMark | undefined;
           while (nativeWithdrawal && pendingTrack && fast && !trackingError && !rt.stopping()) {
@@ -1226,7 +1226,8 @@ export async function executeMaker(rt: Runtime, initialPrice: Pricing, initialGu
             // 部成紧跟撤单终态时推送不能直接入账。按原号并行查证，每次新证据最多查一次。
             if (!pushed && needsLookup() && (!lastLookup || changed(lastLookup))) {
               lastLookup = markDrain();
-              pushed = await lookupOrder(rt, 'pending').catch(() => undefined);
+              // 与常规跟踪查单失败同路。继续核清并对冲，开平仓都禁止本批自动续挂。
+              try { pushed = await lookupOrder(rt, 'pending'); } catch { lost(); }
               if (trackingError || rt.stopping()) break;
             }
             if (!pushed || new D(pushed.filled).lt(requiredFill()) || !link?.prices.hedge(plan)) {

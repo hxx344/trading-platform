@@ -1538,7 +1538,7 @@ for (const phase of ['重挂', '批末']) {
   }
 }
 
-for (const kind of ['push', 'push-stale', 'rest', 'filtered']) {
+for (const kind of ['push', 'push-stale', 'rest', 'missing-id', 'filtered']) {
   test('KORU 批间完整资产也不能覆盖未核实推送或身份变化 ' + kind, async t => {
     t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
     const f = await exchange(t);
@@ -1546,6 +1546,7 @@ for (const kind of ['push', 'push-stale', 'rest', 'filtered']) {
     await f.service.tick();
     assert.equal(f.ledger().job?.done, '10');
     if (kind === 'rest') f.ids.GATE = '76543';
+    else if (kind === 'missing-id') f.hooks.omitId = true;
     else if (kind === 'filtered') f.hooks.openHeaders = { 'x-pagination-total': '1' };
     else f.push('position', { ...f.position('GATE'), position_id: '76543' });
     if (kind === 'push-stale') f.flags.depthOffline = true;
@@ -1558,7 +1559,7 @@ for (const kind of ['push', 'push-stale', 'rest', 'filtered']) {
     }
     const job = f.ledger().job!;
     assert.equal(job.status, 'paused', job.message);
-    assert.match(job.message, kind === 'rest' ? /持仓编号/ : kind === 'filtered' ? /分页/ : /推送/);
+    assert.match(job.message, kind === 'rest' || kind === 'missing-id' ? /持仓编号/ : kind === 'filtered' ? /分页/ : /推送/);
     assert.equal(job.done, '10');
     assert.equal(f.orders.length, 2);
   });
@@ -2074,19 +2075,27 @@ test('普通 Maker 批间断线不得丢弃迟到反证或接管同量换仓', a
   }
 });
 
-for (const restore of [false, true]) test('普通 Maker 批内重连不能以缺失的持仓编号验证原有非零持仓，换号 ' + restore, async t => {
+for (const stage of ['断线撤核缺号', '重连后缺号', '重连后换号']) test('普通 Maker 批内重连不能以缺失或变化的持仓编号验证原有非零持仓 ' + stage, async t => {
   t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
   const f = await exchange(t);
   await f.start({ qty: '20', slice: '10' });
   assert.equal((await f.tick()).job!.done, '10');
-  f.hooks.omitId = true;
   f.hooks.onLookup = () => {
-    if (restore && f.flags.login === 2) { f.hooks.omitId = false; f.ids.BINANCE = '901'; }
+    if (f.flags.login !== 2) return;
+    if (stage === '重连后缺号') f.hooks.omitId = true;
+    if (stage === '重连后换号') f.ids.BINANCE = '901';
   };
-  f.flags.onMaker = o => { if (f.flags.login === 1) f.ws.close(1006); else f.fill(o, o.qty); };
+  f.flags.onMaker = o => {
+    if (f.flags.login === 1) {
+      if (stage === '断线撤核缺号') f.hooks.omitId = true;
+      f.ws.close(1006);
+    } else f.fill(o, o.qty);
+  };
   t.mock.timers.tick(1200);
   const s = await f.tick();
   assert.ok(['review', 'paused'].includes(s.job!.status), s.job!.message);
+  assert.equal(f.flags.login, stage === '断线撤核缺号' ? 1 : 2, s.job!.message);
+  assert.match(s.job!.message, /持仓编号/);
   assert.equal(s.job!.done, '10');
   assert.equal(f.orders.length, 3);
 });
@@ -5941,7 +5950,7 @@ for (const kind of [
     if (kind === 'unknown') assert.match(job.message, /未确认撤单/);
     if (kind === 'risk') assert.match(job.message, /保证金|风险/);
     if (kind === 'hedge-cancel') assert.match(job.message, /本批不再自动继续/);
-    if (limited) assert.match(job.message, /可用保证金不足/);
+    if (limited) assert.match(job.message, kind === 'zero-budget' ? /asset\.available_balance 可用余额不足/ : /可用保证金不足/);
     if (kind === 'reuse-id') {
       assert.deepEqual(sentHedges, ['4', '6']);
       assert.match(job.message, /对冲明细/);

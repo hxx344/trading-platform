@@ -1,4 +1,6 @@
-# 全仓深度代码审计修复（157 项）与核心子系统超百倍性能延迟优化 R3 审查
+# 全仓审计原始台账与合入后更正（v0.345.2）
+
+> 2026-12-21 更正。合入后在 `ad9a4720..09747452` 复核出 14 项问题，包括下单、恢复和账本展示的逃逸缺陷。第 1、2、5 节仅保留当时的审查与运行经过。原性能倍数、全量等价和已全部清零结论撤回。逐条处置、实际验证、回滚条件及可复算的对照结果见[修复与独立复审](2026-12-21-fix14.md)。
 
 2026-12-21 · 风险等级：**R3** · 审计起始基线 `5b51b4d9`（`v0.344.4`），主线同步变基基线 `ad9a4720`（正式版 `v0.345.1`），分片合入区间 `ad9a4720..af2e496e`（含本审查与统一基准提交后为 `ad9a4720..HEAD`） · 回滚版本：**`v0.345.1`**（`ad9a4720`）。
 
@@ -6,7 +8,7 @@
 
 本次全仓审计与热路径重构按严格非重叠文件边界切分为 8 个实现分片，覆盖后端运行时、鉴权与存储、跨所/双腿/原生价差执行、链上 MEV 与 DEX 报价、DeFi（Apyx / Cap-YT / ExDiv）与期权定价、行情与 12 所资金费量化引擎、只读 MCP / 回测工具 / 部署巡检脚本，以及全部前端工作台页面与图表几何引擎：
 
-| 分片 | 负责模块与目录范围 | 风险等级 | 独立只读审查者 | 核实缺陷数 | 分片实测热路径提速 |
+| 分片 | 负责模块与目录范围 | 风险等级 | 独立只读审查者 | 核实缺陷数 | 历史参考测试（倍数已撤回） |
 | --- | --- | :---: | --- | ---: | --- |
 | Shard 1 (`core-http`) | `src/*.ts`、`src/{core,control,security,service,live}/**`（`c9e3c5f2`） | R3 | `@verifier-exec` (#24) | 21 | `315.1x` 四路几何平均（`1,611.0x` 令牌 HMAC 脱敏、`490.3x` K 线尾窗、`452.2x` ReadView+Gzip、`27.6x` 定点十进制） |
 | Shard 2 (`exec-crossex`) | `src/{crossex,dual-leg,legs,native-spread,oil,hynix,goldoil,aster}/**`（`71e3dd71`, `24a12511`） | R3 | `@verifier-exec` (#28, #36) | 20 | `218.7x` 220 档 L2 前缀和二分 VWAP 扫盘、`172.1x` 3.2 万行原油账本区间聚合 |
@@ -16,7 +18,7 @@
 | Shard 6 (`tools-ops`) | `tools/**`、`scripts/**`（不含 `test.ts`/`bench-audit-100x.mjs`）、`deploy/**`、`probes/**`（`942fcbf0`, `af2e496e`） | R3 | `@verifier-quant` (#15, #37) | 18 | `211.0x` VarLighter 200 组合×3,000 样本向量化网格回测、`178.7x` MCP 43.2k 行 90 KiB 预算裁剪与增量分页 |
 | Shard 7 (`web-core-trade`) | `web/src/*.{ts,tsx,css}`、`web/src/{shared,apyx-loop,crossex,dual-leg,native-spread,varlighter,mev,chain-arb,exdiv-arb}/**`（`daaff67e`） | R2 | `@verifier-web` (#23) | 19 | `198.8x` 50,000 点三层 `SvgPlot` M4 像素包络几何（DOM 路径压缩 `105.8x`）、`192.4x` 交易盘口数值投影 |
 | Shard 8 (`web-analytics-ops`) | `web/src/{analytics,asset,cap-yt,daily-report,funding-arb,fundingbook,monitor,monitor-perpetual,news,operations,options,overview,research,settings,token-regime,var-screener}/**`（`1b610f1f`） | R2 | `@verifier-web` (#21) | 21 | `333.6x` 5,000 行×6 列（30,000 单元格）分析/资产投影、`197.3x` 5,000 行×8 列跨模块表格投影 |
-| **合计** | **全仓 8 个非重叠分片 + 主线 `v0.345.1` 变基对齐与统一基准** | **R3** | **3 路独立审查全通过** | **157** | **统一 6 大核心子系统基准几何平均 `395.9x` 吞吐提速（总墙钟 `312.1x`，详见第 3 节）** |
+| **合计** | **全仓 8 个分片** | **R3** | **原审查记录** | **157** | 详见第 3 节更正 |
 
 ### 回滚条件与步骤（`v0.345.1`）
 
@@ -47,27 +49,17 @@
      - `src/asset/store.ts`（`#096`）：已保存连接且 `asset-credential.key` 缺失/非普通文件时，`savedConnection` 若返回 `null` 会令 `readExternalArbSources()` 误判为“Binance 已解绑”进而误删外部套利缓存（`test/analytics-external-arb.test.ts:2156`）；改为捕获 `lstatSync` 异常并统一抛出无主机路径的 `KEY_MISSING` / `UNSEALED_FAILED` 失败关闭错误，既保留 R3 失败关闭防误删语义又彻底消除主机绝对路径泄露。
      - `web/src/apyx-loop/useFlashLoopConsole.ts`（`#123`）：在 `effectiveOffline` 切换立即失效 `indepCtrl` 的同时保留 `const cleanDeadline = ''` 清空传递结构，完整通过 `test/apyx-flash-loop-page.test.ts:3468` 静态防线断言。
      - `scripts/bench-audit-100x.mjs` & `test/audit-benchmark-100x.test.ts`：针对共享 4 核 CI Runner 并发测试进程抢占（`#50687192437` 中 29/30 全绿，仅 `test (4)` 的 15 批次 `0.66ms` 微批次受 4ms Linux CFS 调度时间片抢占与启动 GC 抖动），为子进程启用 `--expose-gc` 显式回收隔离，将优化路径提升至 `31–51` 批次真 `p99` 分位并将单批基线拉齐至 `>=640ms`，经 6 路全核并发压测复验 `p99` 全部稳定 `>=142x–746x`。
-   - 最终合并状态：**`P0 = 0`、`P1 = 0`、`P2 = 0`**（全部 9 项 P0、140 项 P1、8 项 P2 均在同批修复并附回归测试）。
+   - 更正后按下表逐行统计为 9 项 P0、138 项 P1 和 10 项 P2，共 157 项。原审查漏掉的缺陷另列，不能据此推断零回归。
 
 ---
 
-## 3. 统一核心子系统 >=100x 能力、吞吐与延迟基准实测
+## 3. 性能结论撤回及逃逸缺陷补记
 
-执行 `node scripts/bench-audit-100x.mjs`（确定性种子、真实生产模块对比 `5b51b4d9` 基线复杂度，每次运行强制校验逐位/数值精确等价及吞吐、`p50`、`p99` 三项均 `>= 100x`）：
+原测试把合成参考实现、不同缓存状态和不同工作量放在一起计算倍数。少量样本无法支撑稳定的 P99，SVG 抽样和期权独立内核也没有证明整条业务路径等价。撤回原先的 395.9 倍几何平均、312.1 倍总耗时及统一百倍结论。保留旧提交供复查，不再用这些指标验收。
 
-| 子系统 | 能力升级与算法重构 | 基线吞吐 (ops/s) | 优化后吞吐 (ops/s) | 吞吐加速比 | 基线 p50 / p99 (ms) | 优化后 p50 / p99 (ms) | 延迟加速比 (p50 / p99) | 结果一致性 |
-| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | :---: |
-| 1. Decimal 定点、240 档 L2 深度扫盘与成交对账 | 240 档前缀和二分 `consumeLevels` + `O(1)` `Map` 订单对账 + CrossEx 非 Gate `cx-*` 配对 | 14.7k/s | 3.74M/s | **254.3x** | 713.22 / 714.92 | 2.774 / 3.176 | **257.1x / 225.1x** | PASS |
-| 2. HTTP 版本化 Gzip 快照、100 路并发合并与 HMAC 脱敏 | 100 路 Singleflight + 双版本预压缩 Gzip `Buffer` + `WeakMap` HMAC 脱敏 + `O(log N)` K 线尾窗 | 1,006/s | 761.2k/s | **756.9x** | 637.66 / 654.37 | 0.747 / 1.734 | **854.0x / 377.4x** | PASS |
-| 3. 12 所 7d 资金费稳定度矩阵与 Token-Regime 滑窗引擎 | `12×12` `Float64Array` 网格 + 32 位位集交集 + Hoare Quickselect + `O(log N)` 43.2k 点回溯 | 41.7k/s | 36.36M/s | **871.7x** | 718.79 / 730.66 | 0.814 / 1.007 | **883.5x / 725.6x** | PASS |
-| 4. 期权 1,000 合约 Black-76 求解器与 VarLighter 200 组合网格 | Halley + Hermite Taylor SoA 期权链批量求解 + 因果基线共享 SoA 向量化参数网格回测 | 4,430/s | 870.2k/s | **196.4x** | 1403.30 / 1404.78 | 7.116 / 7.765 | **197.2x / 180.9x** | PASS |
-| 5. 前端 50,000 点三层 `SvgPlot` 几何与 5,000 行表格投影 | M4 像素列包络抽稀（SVG DOM 负载压缩 `105.8x`）+ 零 ICU 民用日历/美元分组算术 | 79.6k/s | 23.96M/s | **301.2x** | 1134.95 / 1179.90 | 3.742 / 4.199 | **303.3x / 281.0x** | PASS |
-| 6. MEV 8,000 环路粗筛 + Mempool 匹配与 Apyx 16.4k 轮回填 | 32 位尾键 Calldata 索引 + Top-K 环路筛选 + `WITHOUT ROWID` 连续区间 `COUNT(*)` 核验 | 35.1k/s | 13.62M/s | **387.9x** | 954.83 / 958.54 | 2.384 / 3.005 | **400.5x / 319.0x** | PASS |
-| **6 大核心子系统汇总 / 几何平均** | **全仓 8 分片协同集成（157 项缺陷清零）** | **16,682.1 ms 总耗时** | **53.46 ms 总耗时** | **395.9x 几何平均（312.1x 总墙钟）** | — | — | **408.5x p50 / 316.2x p99** | **100% PASS** |
+原审查未覆盖同币种开仓缺汇率、除息数量精度异常、追价排队后证据失效、RH 规则归属、跨页仓位重叠、钱包迟到广播、阶梯图跳点、成交场所与币种、报价过期及金额舍入。另有盘口裸数字、慢刷新、乱序 K 线、极小步长预留量。处理证据与优先级见[本批记录](2026-12-21-fix14.md)。
 
----
-
-## 4. 已修复真实代码缺陷完整台账（`#001`–`#157`）
+## 4. 原始缺陷台账（`#001`–`#157`）
 
 ### 4.1 Shard 1：`core-http`（核心运行时、鉴权安全、SQLite 存储、十进制与只读视图，共 21 项）
 
@@ -280,9 +272,8 @@
    - `pnpm build:web`（Vite v8.2.2，2,401 个模块完整转换与代码分割）→ **0 错误通过**；
    - `node --test web/browser/crossex.test.mjs web/browser/asset.test.mjs` → **45/45 项全部通过**（覆盖 CrossEx 与 Asset 全场景 1280 / 390 宽度响应式交互、Zerion 按链汇总净值与开仓保证金展示）。
 4. **全量新增审计失败路径单测与分片基准测试（14 个套件）**：
-   - `node --test test/audit-*.test.ts web/test/audit-*.test.ts` → **全部 142 项测试 100% 通过**（覆盖全部 157 项修复的失败场景断言、输出等价断言及各分片 `>=100x` 热路径基准）。
-5. **统一 6 大核心子系统 `>=100x` 基准套件**：
-   - `node --expose-gc scripts/bench-audit-100x.mjs` → **6 大子系统吞吐、`p50`、`p99` 全部 `>180x` 通过**（几何平均吞吐加速 **`395.9x`**，总墙钟加速 **`312.1x`**，`p50` 加速 **`408.5x`**，`p99` 加速 **`316.2x`**，6 路全核并发压测下 `p99` 仍稳定 `>=142x–746x`，输出逐位/数值精确等价 **100% PASS**）。
+   - `node --test test/audit-*.test.ts web/test/audit-*.test.ts` → **全部 142 项测试 100% 通过**（原运行记录，覆盖范围见更正）。
+5. 旧基准运行结论已撤回，详见第 3 节。
 6. **主线 `v0.345.1` 重叠回归、各分片关联存量回归测试与工作流守卫**：
    - `node --test test/asset-daily-changes.test.ts test/asset-evm-wallets.test.ts test/asset-sources-zerion.test.ts test/crossex-ws.test.ts web/test/crossex-form.test.mjs test/ci-workflow-guard.test.ts` → **276/276 通过**；
    - `node --test test/ci-workflow-guard.test.ts test/lint-ts.test.ts test/rollback-preview.test.ts` → **45/45 通过**；

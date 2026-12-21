@@ -501,8 +501,11 @@ export function makerState(link: MakerLink, book: Book, initialBase: Account, si
   }
   // 只用于丢弃已被撤单推送取代的旧活单。撤单终态仍须在撤单回执后按原号查询。
   function supersededByCancel(order: Order) {
+    // 静置活单的更新时间不会跟着账户刷新。它只能被丢弃，不能作为新的授权。
+    const sentAt = book.state.pendingAt;
     if (!available() || order.terminal || !['NEW', 'OPEN'].includes(order.status) ||
-        order.filled !== '0' || order.average !== null || !fresh(order.at)) return false;
+        order.filled !== '0' || order.average !== null || !sentAt ||
+        !Number.isSafeInteger(order.at) || order.at < sentAt - 1000) return false;
     const latest = reports.get(order.text)?.order;
     if (!latest?.terminal || latest.status !== 'CANCELLED' || latest.id !== order.id ||
         latest.filled !== '0' || latest.average !== null || !fresh(latest.at) || latest.at <= order.at ||

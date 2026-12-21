@@ -865,9 +865,16 @@ export async function executeMaker(rt: Runtime, initialPrice: Pricing, initialGu
     }
     function validateObserved(o: Order) {
       if (new D(o.filled).lt(observed)) throw conflict('原单成交尚不能解释 Gate 持仓变化');
-      if (openRecovery && withdrawing && cancellation && !book.evidence.pendingPositive && !trades().length &&
+    }
+    function checkCancelRace(o: Order) {
+      if (openRecovery && observed.isZero() && !book.evidence.pendingPositive && !trades().length &&
           !needsLookup() && fast?.supersededByCancel(o)) {
         sawSupersededOpen = true;
+        // 不能先拿旧读发撤单，再把刚创建的撤单当作允许续挂的依据。
+        if (!cancellation) {
+          verified = undefined;
+          lost();
+        }
         throw new SupersededOpen();
       }
       if (sawSupersededOpen && (!o.terminal || o.status !== 'CANCELLED' || o.filled !== '0')) {
@@ -1025,6 +1032,7 @@ export async function executeMaker(rt: Runtime, initialPrice: Pricing, initialGu
     const watchdog = setInterval(() => monitor(true), 100);
 
     const identified = (o: Order) => {
+      checkCancelRace(o);
       verified = o;
       if (withdrawing) withdraw(withdrawReason);
       validateObserved(o);
@@ -1263,7 +1271,8 @@ export async function executeMaker(rt: Runtime, initialPrice: Pricing, initialGu
           clearChase();
           const failures: unknown[] = [];
           final = await finishOrder(rt, 'pending', !!cancellation, {
-            cancel: startCancel, inFlight: () => cancelInFlight, validate(o) { validateObserved(o); fast?.credit(o); }, needsLookup, wait: waitForFill,
+            cancel: startCancel, inFlight: () => cancelInFlight, needsLookup, wait: waitForFill,
+            validate(o) { checkCancelRace(o); validateObserved(o); fast?.credit(o); },
             pushed: () => more() ? fast?.report('pending') : undefined,
             mark: markDrain, changed, settled: () => cancelSettled,
             async onLive(tradeCount) {

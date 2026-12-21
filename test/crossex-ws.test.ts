@@ -469,7 +469,7 @@ test('KORU 改参后逆价撤单，零成交旧活单晚到须复查再按新计
   assert.deepEqual(s.owned, f.qty);
 });
 
-for (const kind of ['persistent', 'missing', 'timeout', 'wrong-id', 'late-fill', 'position', 'no-cancel-push', 'in-flight'] as const) {
+for (const kind of ['persistent', 'missing', 'timeout', 'wrong-id', 'late-fill', 'position', 'no-cancel-push', 'in-flight', 'resting', 'venue-cancel'] as const) {
   test('KORU 撤单旧活单与原号复查 ' + kind, { timeout: 8000 }, async t => {
     t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
     const f = await exchange(t);
@@ -477,12 +477,31 @@ for (const kind of ['persistent', 'missing', 'timeout', 'wrong-id', 'late-fill',
     f.flags.onMaker = o => {
       if (f.orders.length > 1) { f.fill(o, o.qty); return; }
       const open = { ...o };
-      f.push('order', o);
       const adverse = () => {
         t.mock.timers.tick(20);
         f.tickers[0].push(bookTicker('9.97', '9.98'));
       };
-      if (kind === 'in-flight') {
+      if (kind === 'venue-cancel') {
+        // 首份 GET 在途，尚未核到可撤委托。交易所自行结束订单，旧读不得发出首次撤单。
+        f.hooks.onLookup = row => {
+          f.hooks.onLookup = () => {};
+          adverse();
+          f.cancel(row);
+          f.flags.shortBid = '9.97';
+          f.publish('BINANCE');
+        };
+        f.hooks.lookupReply = row => ++queries === 1 ? open : row;
+        return;
+      }
+      f.push('order', o);
+      if (kind === 'resting') {
+        // 模拟挂单静置后完成一次跟踪刷新，OPEN 仍带下单时的交易所更新时间。
+        setImmediate(() => { t.mock.timers.tick(2500); f.publish('BINANCE'); f.publish('GATE'); });
+        f.hooks.beforePositions = async () => {
+          f.hooks.beforePositions = async () => {};
+          setImmediate(adverse);
+        };
+      } else if (kind === 'in-flight') {
         // 跟踪查单尚未返回时先撤单。第一份 GET 返回撤单前的快照。
         setImmediate(() => { t.mock.timers.tick(1550); });
         f.hooks.onLookup = () => { f.hooks.onLookup = () => {}; adverse(); };
@@ -497,7 +516,7 @@ for (const kind of ['persistent', 'missing', 'timeout', 'wrong-id', 'late-fill',
         f.publish('BINANCE');
         f.hooks.lookupReply = current => {
           if (current.text !== open.text) return current;
-          if (++queries === 1 || kind === 'persistent') {
+          if (++queries === 1 || kind === 'persistent' || (kind === 'resting' && queries === 2)) {
             if (kind === 'missing') f.flags.missing = 'POC';
             return kind === 'wrong-id' ? { ...open, order_id: '999999' } : open;
           }
@@ -512,14 +531,20 @@ for (const kind of ['persistent', 'missing', 'timeout', 'wrong-id', 'late-fill',
       };
     };
     await f.start();
-    const s = await f.tick();
-    assert.ok(queries > 0 && queries <= 8);
-    assert.equal(f.flags.cancels, 1);
+    const startReads = f.rest.length;
+    await f.service.tick();
+    const s = f.ledger(), rest = f.rest.slice(startReads);
+    const detailReads = rest.filter(path => path === 'GET orders/' + f.orders[0].order_id).length;
+    assert.ok(detailReads >= 2 && detailReads <= 8, String(detailReads));
+    if (kind === 'missing') {
+      assert.equal(rest.filter(path => path === 'GET history_orders').length, detailReads - 1);
+    }
+    assert.equal(f.flags.cancels, kind === 'venue-cancel' ? 0 : 1);
     assert.equal(f.flags.login, 1);
-    if (kind === 'in-flight') {
+    if (kind === 'in-flight' || kind === 'resting') {
       assert.equal(s.job?.status, 'completed', s.job?.message);
       assert.deepEqual(f.orders.map(o => o.state), ['CANCELLED', 'FILLED', 'FILLED']);
-      assert.ok(queries >= 2);
+      assert.ok(queries >= (kind === 'resting' ? 3 : 2));
       return;
     }
     assert.equal(f.orders.filter(o => o.type === 'LIMIT').length, 1);
@@ -532,7 +557,7 @@ for (const kind of ['persistent', 'missing', 'timeout', 'wrong-id', 'late-fill',
       assert.equal(f.orders.length, 1);
     } else {
       assert.equal(s.job?.status, 'paused', s.job?.message);
-      assert.match(s.job.message, /Gate 撤单复查/);
+      assert.match(s.job.message, kind === 'venue-cancel' ? /Gate 挂单跟踪/ : /Gate 撤单复查/);
       assert.equal(s.job.pending, null);
       assert.equal(s.job.done, kind === 'late-fill' ? '4' : '0');
       assert.deepEqual(f.orders.slice(1).map(o => [o.type, o.qty]), kind === 'late-fill' ? [['MARKET', '4']] : []);

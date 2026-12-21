@@ -272,11 +272,14 @@ export function openCrossEx({ dir, assertWriter, now = Date.now, market = create
   } | null = null;
   let historyCache: HistoryCache | null = null;
   let historyInflight: { bindingVersion: string; epoch: number; mode: 'initial' | 'refresh' | 'loadMore'; promise: Promise<HistoryCache> } | null = null;
-  function clearHistoryCache() {
+  function clearAccountHistory() {
     historyEpoch++;
-    openingCache = null;
     historyCache = null;
     historyInflight = null;
+  }
+  function clearHistoryCache() {
+    openingCache = null;
+    clearAccountHistory();
   }
   try { markRestart(book, now()); } catch (error) { book.close(); throw error; }
   automaticCheck = Boolean(book.state.inBatch && book.state.job?.status === 'review' && !book.state.rebalance?.pending);
@@ -1989,10 +1992,12 @@ export function openCrossEx({ dir, assertWriter, now = Date.now, market = create
     const at = now();
     if (historyCache.bindingVersion !== currentBindingVersion
       || historyCache.uid !== binding.uid
-      || historyCache.bindingFingerprint !== binding.fingerprint
-      || historyCache.symbolsKey !== symbolsKey
-      || at - historyCache.lastAccessAt >= HISTORY_EVICT_MS) {
+      || historyCache.bindingFingerprint !== binding.fingerprint) {
       clearHistoryCache();
+      return null;
+    }
+    if (historyCache.symbolsKey !== symbolsKey || at - historyCache.lastAccessAt >= HISTORY_EVICT_MS) {
+      clearAccountHistory();
       return null;
     }
     let creds: ReturnType<typeof readCredentials>;

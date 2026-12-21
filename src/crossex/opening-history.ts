@@ -2,6 +2,7 @@ import Decimal from '../vendor/decimal.mjs';
 import { analyzeCrossExHistory, balancePrefix, type HistorySummary } from './history.ts';
 import { conflict } from './ledger.ts';
 import { intentSymbol, openOrderSide, resolvePair } from './pair.ts';
+import { isMarketOrder } from './types.ts';
 import type { CrossExClient, HistoryKind, HistoryPageReply, Job, LegSpec, Order, Trade } from './types.ts';
 
 const D = Decimal.clone({ precision: 64 });
@@ -9,6 +10,11 @@ const MAX_PAGES = 50;
 const PAGE_SIZE = 100;
 const BATCH_PAGES = 5;
 export const OPENING_ORDER_LIMIT = 10_000;
+
+export interface OpeningSummary extends HistorySummary {
+  quoteCoin: string;
+  spreadLossInQuote: string;
+}
 
 export interface OpeningHistoryPage {
   jobId: string;
@@ -22,7 +28,7 @@ export interface OpeningHistoryPage {
   more: boolean;
   retryable: boolean;
   issue: string | null;
-  summary: HistorySummary | null;
+  summary: OpeningSummary | null;
 }
 
 type Target = { order: Order; received: InstanceType<typeof D>; feesKnown: boolean };
@@ -75,9 +81,15 @@ function acceptRow(stream: Stream, row: Trade | Order, trades: Trade[]) {
   const order = target.order;
   if ((id && byId !== target) || (row.text && byText !== target) || row.side !== order.side) throw invalid();
   if ('filled' in row) {
-    if (!row.terminal || row.reduceOnly !== order.reduceOnly || !new D(row.filled).eq(order.filled)) throw invalid();
+    if (!row.terminal || row.reduceOnly !== order.reduceOnly || !new D(row.filled).eq(order.filled) ||
+        !new D(row.qty).eq(order.qty) || (row.tif ?? 'FOK') !== (order.tif ?? 'FOK') ||
+        isMarketOrder(row) !== isMarketOrder(order) || (!isMarketOrder(order) && !new D(row.price).eq(order.price))) throw invalid();
     if (needsOrderFee(target) && hasFee(row)) target.order = { ...order, fee: row.fee, feeCoin: row.feeCoin };
     return;
+  }
+  if (!isMarketOrder(order)) {
+    const diff = new D(row.price).cmp(order.price);
+    if (order.side === 'BUY' ? diff > 0 : diff < 0) throw invalid();
   }
   target.received = target.received.plus(row.qty);
   if (target.received.gt(order.filled)) throw invalid();
@@ -133,7 +145,7 @@ export function createOpeningScan(job: Job, executions: Order[]) {
   const targets = streams.flatMap(s => [...s.byId.values()]);
   if (targets.length !== orders.length) throw invalid();
   const trades: Trade[] = [];
-  let summary: HistorySummary | null = null;
+  let summary: OpeningSummary | null = null;
   let issue: string | null = null;
   let finished = false;
 
@@ -159,7 +171,13 @@ export function createOpeningScan(job: Job, executions: Order[]) {
       trades.map(t => ({ ...t, id: scoped(t, t.id), orderId: scoped(t, t.orderId!) })),
     );
     const completePairs = !result.unmatched.length && result.summary.pairedQty !== null && new D(result.summary.pairedQty).eq(job.done);
-    summary = completePairs ? result.summary : null;
+    // The account-wide summary only aggregates USDT. Here every batch has the same quote.
+    const quoteCoin = result.pairs[0]?.quoteCoin ?? 'USDT';
+    if (result.pairs.some(p => (p.quoteCoin ?? 'USDT') !== quoteCoin)) throw invalid();
+    summary = completePairs ? {
+      ...result.summary, quoteCoin,
+      spreadLossInQuote: result.summary.totalSpreadLoss ?? result.pairs.reduce((sum, p) => sum.plus(p.spreadLoss), new D(0)).toFixed(),
+    } : null;
     issue = streams.find(s => s.issue)?.issue ?? (!completePairs ? '原单批次未能完整关联'
       : !targets.every(covered) ? '逐笔成交尚未补齐，暂按终态委托补算'
       : !summary?.pairedFees.complete ? '交易所尚未返回全部手续费'

@@ -103,6 +103,54 @@ test('开仓缺手续费时按终态委托补费，不叠加；缺逐笔或币�
   }
 });
 
+test('同为 USDC 计价的两批开仓保留原币差价损失，不折算成 USDT', async () => {
+  const pair = { id: 'bybit-okx-btc', ratioMode: 'qty', ratio: '1',
+    legA: { venue: 'BYBIT', symbol: 'BYBIT_FUTURE_BTC_USDC', side: 'LONG' },
+    legB: { venue: 'OKX', symbol: 'OKX_FUTURE_BTC_USDC', side: 'SHORT' } } as const;
+  const opening: Job = { ...job, done: '2', batches: 2, plan: { ...job.plan, short: 'OKX', pair, qty: '2', slice: '1' } };
+  assert.ok(canReadOpeningHistory(opening));
+  const original = orders.slice(0, 4).map((o, i): Order => {
+    const leg = o.side === 'BUY' ? pair.legA : pair.legB;
+    const price = o.side === 'BUY' ? '100' : i === 1 ? '98' : '101';
+    return { ...o, venue: leg.venue, symbol: leg.symbol, text: o.text.replace('koru-', 'cx-'),
+      price, average: price, filled: '1', qty: '1', orderType: 'LIMIT' };
+  });
+  const scan = createOpeningScan(opening, original);
+  await scan.advance(fake((_, venue) => reply(original.filter(o => o.venue === venue).map(o => ({
+    id: o.id, orderId: o.id, at: o.at, symbol: o.symbol, venue, price: o.price, qty: o.filled,
+    side: o.side, fee: '0.1', feeCoin: 'USDC',
+  })))), current, Date.now);
+  const { summary, issue } = scan.result('a', 1);
+  assert.equal(issue, null);
+  assert.equal(summary?.pairedCount, 2);
+  assert.equal(summary?.spreadLossInQuote, '1');
+  assert.equal(summary?.quoteCoin, 'USDC');
+  assert.equal(summary?.totalSpreadLoss, null);
+  assert.equal(summary?.pairedFees.byCoin.USDC, '0.4');
+  assert.equal(summary?.totalCostUsdt, null);
+});
+
+test('开仓补查拒绝限价越界成交与原单属性冲突的手续费，市价单不套用参考价', async () => {
+  for (const side of ['BUY', 'SELL']) {
+    const ledger: Order[] = orders.map(o => o.side === 'SELL' ? { ...o, orderType: 'LIMIT', price: '10.01' } : o);
+    const scan = createOpeningScan(job, ledger);
+    await assert.rejects(scan.advance(fake((_, venue) => reply(fills(venue).slice(0, 100).map((t, i) =>
+      t.side === side && i === 0 ? { ...t, price: side === 'BUY' ? '10.01' : '10' } : t))), current, Date.now), /不一致/);
+  }
+  for (const bad of [{ qty: '250', status: 'CANCELLED' }, { orderType: 'MARKET' }, { price: '9.99' }, { tif: 'IOC' }] as const) {
+    const scan = createOpeningScan(job, orders);
+    await assert.rejects(scan.advance(fake((kind, venue) => {
+      if (kind === 'trades' || venue !== 'GATE') return reply([]);
+      return reply([{ ...orders[0], fee: '0.1', feeCoin: 'USDT', ...bad }]);
+    }), current, Date.now), /不一致/);
+  }
+  const scan = createOpeningScan(job, orders);
+  await scan.advance(fake((kind, venue) => reply(orders.filter(o => o.venue === venue).map(o =>
+    kind === 'trades' ? { venue, id: o.id, orderId: o.id, qty: o.qty, price: o.average!, at: o.at, side: o.side }
+      : { ...o, fee: '0.1', feeCoin: 'USDT', price: o.orderType === 'MARKET' ? '11' : o.price }))), current, Date.now);
+  assert.equal(scan.result('a', 1).summary?.totalCostUsdt, '-18.6');
+});
+
 test('开仓补查拒绝无效原单、成交冲突和失效任务，分页异常有界停止', async () => {
   assert.ok(canReadOpeningHistory(job));
   assert.ok(!canReadOpeningHistory({ ...job, status: 'running' }));

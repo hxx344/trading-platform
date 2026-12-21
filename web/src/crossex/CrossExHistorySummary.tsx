@@ -1,4 +1,5 @@
 import type { HistorySummary } from '../../../src/crossex/history.ts';
+import type { OpeningSummary } from '../../../src/crossex/opening-history.ts';
 import { Callout } from '../StateViews.tsx';
 import { costTone, costUnavailableText, formatDecimal, formatFeeSummary } from './crossex-form.ts';
 import { HistoryMetric } from './CrossExOrderRows.tsx';
@@ -6,7 +7,8 @@ import { pairedVolume } from './CrossExHistoryPairs.tsx';
 
 type Props = { summary: HistorySummary } & (
   | { scope: 'recent'; onShowAll: () => void }
-  | { scope: 'all' | 'opening' }
+  | { scope: 'all' }
+  | { scope: 'opening'; summary: OpeningSummary }
 );
 
 export function recentHistoryLimitText(s: HistorySummary) {
@@ -19,6 +21,8 @@ export function recentHistoryLimitText(s: HistorySummary) {
 // History can explain cost coverage only. Positions owns the separate account/ledger comparison.
 export function CrossExHistorySummary(props: Props) {
   const s = props.summary;
+  const loss = props.scope === 'opening' ? props.summary.spreadLossInQuote : s.totalSpreadLoss;
+  const quote = props.scope === 'opening' ? props.summary.quoteCoin : 'USDT';
   const recent = props.scope === 'recent';
   const limitText = recent ? recentHistoryLimitText(s) : '';
   const paired = s.pairedCount > 0;
@@ -47,8 +51,8 @@ export function CrossExHistorySummary(props: Props) {
       />
       <HistoryMetric
         name="差价损失"
-        value={s.totalSpreadLoss !== null ? `${formatDecimal(s.totalSpreadLoss, 4, { signed: true })} USDT` : '—'}
-        tone={costTone(s.totalSpreadLoss)}
+        value={loss !== null ? `${formatDecimal(loss, 4, { signed: true })} ${quote}` : '—'}
+        tone={costTone(loss)}
         note={s.weightedSpreadBps !== null ? `加权价差 ${formatDecimal(s.weightedSpreadBps, 2, { signed: true })} bp`
           : paired ? '计价币不同，未汇总加权价差' : '暂无完整批次'}
       />

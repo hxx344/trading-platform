@@ -3333,6 +3333,26 @@ test('CrossEx 开仓补查从执行账本读取超过展示上限的当前任务
   assert.equal(calls, 6);
 });
 
+test('CrossEx 开仓补查缓存独立于全部成交的普通过期', async t => {
+  const f = await fixture(t);
+  await f.start({ qty: '15' });
+  await f.tick();
+  const state = await f.read();
+  let calls = 0;
+  const get = () => f.service.openingHistory(state.job!.id, state.bindingVersion, 1, false);
+  f.flags.reads.historyPage = async () => {
+    calls++;
+    return { rows: [], rawCount: 0, foreignVenueCount: 0, nonKoruCount: 0, headers: emptyHeaders() };
+  };
+  await f.service.history();
+  f.flags.now += 10 * 60_000 + 1;
+  await get();
+  await f.service.history();
+  const before = calls;
+  await get();
+  assert.equal(calls, before);
+});
+
 test('CrossEx 开仓补查鉴权失败清除结果，在途凭据失效停止继续翻页', async t => {
   const f = await fixture(t);
   await f.start({ qty: '15' });

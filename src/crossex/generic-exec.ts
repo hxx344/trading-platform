@@ -215,7 +215,7 @@ async function resolvePendingOrder(
           return order;
         }
         validateReport(book, order, 'pending', {
-          cancelLaggingOpen: !!korea || Boolean(book.state.job && isMakerMode(book.state.job.plan.mode)),
+          cancelLaggingOpen: !!korea || Boolean(book.state.job && splitOpenPlan(book.state.job.plan) && isMakerMode(book.state.job.plan.mode)),
         });
       }
       const partial = Boolean(korea && book.evidence.pendingPositive);

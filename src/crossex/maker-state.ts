@@ -6,7 +6,7 @@ import { D } from './guards.ts';
 import { logCheck } from './open-retry.ts';
 import { conflict, venues, type Book, type PendingEvidence } from './ledger.ts';
 import type { Market, Quote } from './market.ts';
-import { intentSymbol, isLegacyKoruPair, isLegacyVenue, legacyKoruSymbol, resolvePair, splitKoruOpen } from './pair.ts';
+import { intentSymbol, isLegacyKoruPair, isLegacyVenue, legacyKoruSymbol, resolvePair, splitKoruOpen, splitOpenPlan } from './pair.ts';
 import { makerFilledGateCost, makerOrderIM, makerReservation, marketHedgeDebit, reserveChange, type MarketHedgeRisk } from './pricing.ts';
 import { canReconnect, type PrivatePush } from './private-stream.ts';
 import { iocBatch, makerBatch, usesKoruOpenRecovery, usesMarketHedge, type Account, type CrossExClient, type Intent, type Job, type LegacyVenue, type Order } from './types.ts';
@@ -345,14 +345,31 @@ function isHarmlessIdlePush(link: MakerLink, channel: string, row: Row, at: numb
   if (typeof row.user_id === 'string' && v.uid && row.user_id !== v.uid) return false;
   if (!Number.isSafeInteger(at) || at <= 0 || at > now + 1000 || now - at >= 6000) return false;
   if (channel === 'asset') {
-    if (!v.base || !v.singleUsdt) return false;
+    if (!v.base || !v.singleUsdt || row.coin !== 'USDT' ||
+        (row.exchange_type != null && row.exchange_type !== 'CROSSEX')) return false;
     const inspected = inspectPrimaryPush(row);
-    if (inspected.issue) return false;
     const m = margin(row, at, v.base);
-    if (!m) return false;
-    const tight = inspected.available ? D.min(m.available, inspected.available).toFixed() : m.available;
-    const prev = link.idleAvailable && now - link.idleAvailable.at < 6000 ? link.idleAvailable.value : tight;
-    link.idleAvailable = { at, value: D.min(prev, tight).toFixed() };
+    const baseMm = v.base.maintenanceMargin;
+    const mmExtra = m
+      ? (baseMm === undefined ? new D(m.maintenanceMargin) : D.max(0, new D(m.maintenanceMargin).minus(baseMm)))
+      : new D(0);
+    const depleted = Boolean(
+      inspected.available?.lte(0) || inspected.equity?.lte(0) ||
+      (inspected.equity && inspected.mm && inspected.equity.lte(inspected.mm)) ||
+      (inspected.equity && inspected.im && inspected.equity.lte(inspected.im)),
+    );
+    const candidates: Decimal[] = [];
+    if (m) {
+      candidates.push(new D(m.available), new D(m.equity).minus(m.maintenanceMargin), new D(m.available).minus(mmExtra));
+    }
+    if (inspected.available !== undefined) candidates.push(inspected.available);
+    if (depleted) candidates.push(new D(0));
+    if (candidates.length) {
+      const tight = D.max(0, candidates.reduce((a, b) => D.min(a, b))).toFixed();
+      const prev = link.idleAvailable && now - link.idleAvailable.at < 6000 ? link.idleAvailable.value : tight;
+      link.idleAvailable = { at: Math.max(at, link.idleAvailable?.at ?? 0), value: D.min(prev, tight).toFixed() };
+    }
+    if (inspected.issue || !m || mmExtra.gt(0)) return false;
     return true;
   }
   if (channel === 'position') {
@@ -402,12 +419,13 @@ export function makerState(link: MakerLink, book: Book, initialBase: Account, si
   const closing = plan.action === 'close', batchDirection = closing ? -1 : 1;
   const direct = usesMarketHedge(plan) && legacyPair;
   const checkLate = usesKoruOpenRecovery(plan) && splitKoruOpen(plan);
+  const splitOpen = splitOpenPlan(plan);
   let fault: PushFault | undefined, assetNotice: AssetNotice | undefined;
   let protocolVeto = '', recovered = false, keepReadLimit = false;
   const cancelStarts = new Map<string, number>();
   const cancellations = new Map<string, Order>();
   function observeReport(order: Order) {
-    if (!checkLate) return;
+    if (!checkLate && !splitOpen) return;
     if (!cleanMakerReport(order)) protocolVeto ||= '委托回报带错误标记、模式不符或时间超前';
     if (order.venue !== 'GATE') return;
     const prior = cancellations.get(order.text);
@@ -806,7 +824,7 @@ export function makerState(link: MakerLink, book: Book, initialBase: Account, si
         }
         const ev = slot === 'pending' ? book.evidence : book.iocEvidence;
         if (!book.blocked && ev && !ev.pendingConflict && order.at === prior.at) return false;
-        if (slot === 'pending' && ev?.pendingPositive && !book.blocked && !ev.pendingConflict &&
+        if (splitOpen && slot === 'pending' && ev?.pendingPositive && !book.blocked && !ev.pendingConflict &&
             !protocolVeto && cleanMakerReport(order) && book.state.pendingAt && order.at >= book.state.pendingAt - 1000) {
           validateReport(book, order, slot, { cancelLaggingOpen: true });
           invalidate(false);
@@ -834,7 +852,7 @@ export function makerState(link: MakerLink, book: Book, initialBase: Account, si
       }
       const ev = slot === 'pending' ? book.evidence : book.iocEvidence;
       const cancelled = cancellations.get(order.text);
-      if (slot === 'pending' && !order.terminal && ev?.pendingPositive && !book.blocked && !ev.pendingConflict &&
+      if (splitOpen && slot === 'pending' && !order.terminal && ev?.pendingPositive && !book.blocked && !ev.pendingConflict &&
           !protocolVeto && cleanMakerReport(order) && (!cancelled || order.at <= cancelled.at) &&
           book.state.pendingAt && order.at >= book.state.pendingAt - 1000 &&
           (new D(order.filled).lt(D.max(prior?.filled ?? '0', ev.pendingFill)) || order.at < Math.max(prior?.at ?? 0, ev.pendingUpdate))) {
@@ -1260,7 +1278,7 @@ export function makerState(link: MakerLink, book: Book, initialBase: Account, si
       return true;
     },
     beginCancel(text: string, at: number) {
-      if (checkLate) cancelStarts.set(text, at);
+      if (checkLate || splitOpen) cancelStarts.set(text, at);
       return reports.get(text)?.order.terminal || (terminals.pending?.text === text && terminals.pending.terminal);
     },
     confirmLate(expected: PushFault, raw: Account) {
@@ -1287,17 +1305,42 @@ export function makerState(link: MakerLink, book: Book, initialBase: Account, si
       recovered = true;
       revision++;
     },
-    clearSyntheticIdleFault(expected: PushFault) {
+    canClearSyntheticIdleFault(expected: PushFault) {
+      const unresolvedAlias = [...aliases].some(id => !settledOrders.has(id) && !book.state.job?.lastOrders.some(o => o.id === id));
+      return Boolean(
+        expected.late && 'lookupId' in expected.late && fault === expected &&
+        !protocolVeto && !currentMaker && !streamDisabled && link.ws.alive && !unresolvedAlias &&
+        !external && !changedPosition && !terminalDispute && !blockedByRead && !uncertainOrigin,
+      );
+    },
+    prepareSyntheticIdleRecovery(expected: PushFault) {
       const unresolvedAlias = [...aliases].some(id => !settledOrders.has(id) && !book.state.job?.lastOrders.some(o => o.id === id));
       if (!expected.late || !('lookupId' in expected.late) || fault !== expected ||
           protocolVeto || currentMaker || streamDisabled || !link.ws.alive || unresolvedAlias ||
           external || changedPosition || terminalDispute || blockedByRead || uncertainOrigin) {
-        return false;
+        return undefined;
       }
-      fault = undefined;
-      orderDisabled = true;
-      revision++;
-      return true;
+      const targetLink = link;
+      const targetVersion = targetLink.version;
+      const currentBase = restrict(base);
+      const cleanVerified: NonNullable<MakerLink['verified']> = {
+        version: targetVersion,
+        positions: { ...identities },
+        quantities: { ...book.state.owned },
+        leverage: { ...currentBase.leverage },
+        base: currentBase,
+        singleUsdt: Boolean(meta?.singleUsdt),
+        settledOrders: [...settledOrders.values(), ...(book.state.job?.lastOrders ?? [])],
+        uid: currentBase.uid,
+      };
+      return {
+        verifiedBase: currentBase,
+        commit() {
+          if (!targetLink.ws.alive || targetLink.idleAssetIssue || targetLink.version !== targetVersion) return false;
+          targetLink.verified = cleanVerified;
+          return true;
+        },
+      };
     },
     rebind(next: MakerLink) {
       if (currentMaker || streamDisabled || external || changedPosition || blockedByRead || !canReconnect(link.ws) ||
@@ -1413,7 +1456,9 @@ export function makerState(link: MakerLink, book: Book, initialBase: Account, si
     close() {
       link.inspectList = undefined;
       const currentBase = restrict(base);
-      link.idleAvailable = undefined;
+      if (link.idleAvailable && currentBase.at > link.idleAvailable.at && Date.now() - link.idleAvailable.at >= 6000) {
+        link.idleAvailable = undefined;
+      }
       const cleanIdle = !streamDisabled && !fault && !protocolVeto && !external &&
         !changedPosition && !terminalDispute && !blockedByRead && !uncertainOrigin;
       link.verified = cleanIdle ? {

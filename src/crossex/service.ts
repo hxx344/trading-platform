@@ -381,8 +381,8 @@ export function openCrossEx({ dividendDesk, dir, assertWriter, now = Date.now, m
       const { job, bindingVersion, binding } = book.state;
       const current = runtime.link;
       if (current?.ws.alive && current.job === job!.id && current.binding === bindingVersion) return;
-      const prior = current && current.job === job!.id && current.binding === bindingVersion &&
-        usesKoruOpenRecovery(job!.plan) ? current : undefined;
+      const sameBindingLink = current && current.job === job!.id && current.binding === bindingVersion ? current : undefined;
+      const prior = sameBindingLink && usesKoruOpenRecovery(job!.plan) ? sameBindingLink : undefined;
       const fence = killFence;
       const cancelled = () => killFence !== fence || runtime.stopping() || book.state.job?.status !== 'running';
       const checkReconnect = () => {
@@ -438,6 +438,12 @@ export function openCrossEx({ dividendDesk, dir, assertWriter, now = Date.now, m
           next.lastGroup = prior.lastGroup;
           next.reconnects = prior.reconnects + 1;
           if (prior.verified) next.verified = { ...prior.verified, version: next.version };
+        }
+        if (sameBindingLink?.idleAvailable) {
+          const prev = next.idleAvailable;
+          next.idleAvailable = prev
+            ? { at: Math.max(prev.at, sameBindingLink.idleAvailable.at), value: D.min(prev.value, sameBindingLink.idleAvailable.value).toFixed() }
+            : { ...sameBindingLink.idleAvailable };
         }
         runtime.link = next;
       } catch (error) {

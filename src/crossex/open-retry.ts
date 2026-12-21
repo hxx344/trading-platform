@@ -164,6 +164,7 @@ export function advanceOrWaitOpen(
   fence: number | undefined,
   batchStartDone: string,
   reason: string,
+  accountCheck?: { positionVersion?: string },
 ) {
   if (!canRecoverSettledOpen(rt, original, fence, true)) return false;
   const { book } = rt, at = rt.now(), job = book.state.job!;
@@ -173,7 +174,11 @@ export function advanceOrWaitOpen(
       const current = draft.job!;
       draft.inBatch = false;
       finishOpenCheck(current, '通过，本批已配对 ' + delta.toFixed() + ' 股');
-      delete current.openRetry;
+      if (accountCheck) {
+        current.openRetry = { done: current.done, attempts: 0, version: rt.link?.version, accountCheck };
+      } else {
+        delete current.openRetry;
+      }
       current.status = 'running';
       current.updatedAt = at;
       current.message = '本批已配对 ' + delta.toFixed() + ' 股并核实（' + reason + '），余量按间隔进入下一批';
@@ -181,5 +186,5 @@ export function advanceOrWaitOpen(
     });
     return true;
   }
-  return waitForOpen(rt, original, fence, reason, true);
+  return waitForOpen(rt, original, fence, reason, true, accountCheck);
 }

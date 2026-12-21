@@ -1089,7 +1089,7 @@ export async function executeBatch(runtime: Runtime): Promise<HedgeTickOutcome> 
     if (checkAssets) preflightAsset = makerBase(account)?.assetIssue?.reason;
     if (link) verifyReconnectedPositions(link, account);
     requireWindow();
-    if (link?.idleAvailable && now() - link.idleAvailable.at < 6000) {
+    if (link?.idleAvailable && now() >= link.idleAvailable.at - 1000 && now() - link.idleAvailable.at < 6000) {
       account = tightenAccountAvailable(account, link.idleAvailable.value);
     }
     const base = job.startOwned ?? '0';
@@ -1164,13 +1164,31 @@ export async function executeBatch(runtime: Runtime): Promise<HedgeTickOutcome> 
       );
       if (outcome.recoverable && split && linkOk) {
         const latestSnap = activeLink?.prices.snapshot(plan) ?? snapshot;
-        let checkedAccount = activeLink?.assetFeed?.pending.size ? null : (activeLink?.verified?.base ?? null);
-        if (checkedAccount && activeLink?.idleAvailable && now() - activeLink.idleAvailable.at < 6000) {
+        let checkedAccount = activeLink?.assetFeed?.pending.size ? null : (outcome.verifiedBase ?? activeLink?.verified?.base ?? null);
+        if (checkedAccount && activeLink?.idleAvailable &&
+            now() >= activeLink.idleAvailable.at - 1000 && now() - activeLink.idleAvailable.at < 6000) {
           checkedAccount = tightenAccountAvailable(checkedAccount, activeLink.idleAvailable.value);
         }
         const currentDone = book.state.job?.done ?? job.done;
         const risk = koruWaitRisk(latestSnap, plan, checkedAccount, currentDone, base);
-        if (!risk && advanceOrWaitOpen(runtime, job, fence, batchStartDone, outcome.message)) return {};
+        const needAccCheck = outcome.needsAccountCheck && checkAssets ? {} : undefined;
+        if (!risk && advanceOrWaitOpen(runtime, job, fence, batchStartDone, outcome.message, needAccCheck)) {
+          if (book.state.job?.status === 'running') {
+            if (outcome.commitIdleRecovery && !outcome.commitIdleRecovery()) {
+              outcome.abortIdleRecovery?.('自动复查提交前专户推送或状态已变化，已暂停');
+              book.update(s => {
+                delete s.job!.openRetry;
+                transition(s, 'paused', outcome.message + '，专户状态已变化，计划暂停', now());
+              });
+            }
+          } else {
+            outcome.abortIdleRecovery?.('同一进度自动复查已达上限，已暂停');
+          }
+          return {};
+        }
+        outcome.abortIdleRecovery?.(risk ?? '未满足自动复查条件，计划暂停');
+      } else if (outcome.abortIdleRecovery) {
+        outcome.abortIdleRecovery(!linkOk ? '专户私有连接或推送状态已变化，计划暂停' : '未满足自动复查条件，计划暂停');
       }
       book.update(s => {
         const current = s.job!;

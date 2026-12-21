@@ -224,7 +224,8 @@ async function lookupOrder(rt: Runtime, slot: Slot) {
 }
 
 function isLaggingPendingOpen(rt: Runtime, order: Order) {
-  const { book } = rt, e = book.evidence;
+  const { book } = rt, e = book.evidence, plan = book.state.job?.plan;
+  if (!plan || !splitOpenPlan(plan)) return false;
   if (order.terminal || !e.pendingPositive || book.blocked || e.pendingConflict || e.pendingIdentityConflict) return false;
   if (!cleanMakerReport(order)) return false;
   return new D(order.filled).lt(e.pendingFill) || order.at < e.pendingUpdate;
@@ -675,6 +676,10 @@ export interface MakerOutcome {
   marketMiss?: boolean;
   message: string;
   retryAfterMs?: number;
+  needsAccountCheck?: boolean;
+  verifiedBase?: Account;
+  commitIdleRecovery?: () => boolean;
+  abortIdleRecovery?: (reason: string) => void;
 }
 
 class PauseMaker extends Error {
@@ -735,6 +740,12 @@ export async function executeMaker(rt: Runtime, initialPrice: Pricing, initialGu
       const current = s.job!, history = current.pushChecks ?? [];
       const entry = { at: fault.at, reason: fault.reason, result };
       const index = checking ? history.findIndex(c => c.at === checking!.at && c.reason === checking!.reason) : -1;
+      if (index >= 0 && checking === fault && !start) {
+        const updated = [...history];
+        updated[index] = entry;
+        current.pushChecks = updated.slice(0, 10);
+        return;
+      }
       if (index >= 0) {
         if (checking === fault) history.splice(index, 1);
         else history[index].result = '复查期间出现新异常，已中止';
@@ -749,6 +760,8 @@ export async function executeMaker(rt: Runtime, initialPrice: Pricing, initialGu
   }
   let recoveryVeto = '';
   let idleReadFault: PushFault | undefined;
+  let idleReadBlocked = false;
+  let idleGroupChecked = false;
   // Enter the same original-ID barrier as a delayed private report. The
   // diagnostic write cannot prevent cancellation or authorize a new order.
   function requestAccountCheck(id: string | undefined, reason: string) {
@@ -928,25 +941,40 @@ export async function executeMaker(rt: Runtime, initialPrice: Pricing, initialGu
     }, start, settledInBatch, () => fast?.debitCount, strict, !auditAssets ? undefined : async error => {
       const reason = stage + '时，' + executionReason(error, '账户读取失败');
       const partial = readVeto(error);
+      const blockedByFirstError = Boolean(partial?.assetIssue) || Boolean(book.state.job && partialReadRisk(error, book.state.job));
       const hadFault = Boolean(fast?.pushFault);
       try {
         if (partial?.positions) fast!.checkPartialPositions(partial.positions);
         requestAccountCheck(link?.lastGroup[0]?.id, reason);
       } catch (cause) {
+        if (blockedByFirstError) idleReadBlocked = true;
         noteFailure(reason);
         throw cause;
       }
       const createdFault = !hadFault ? fast?.pushFault : undefined;
-      if (createdFault) idleReadFault = createdFault;
+      if (blockedByFirstError) {
+        idleReadBlocked = true;
+        idleReadFault = undefined;
+        idleGroupChecked = false;
+      } else if (createdFault) {
+        idleReadFault = createdFault;
+        idleGroupChecked = false;
+      }
       // Do not reuse a raw snapshot from an earlier position-lag attempt.
       raw = undefined;
       try {
         const checked = await checkLatePush(fast!.pushFault!);
-        if (idleReadFault === createdFault) idleReadFault = undefined;
+        if (idleReadFault === createdFault) {
+          idleReadFault = undefined;
+          idleGroupChecked = false;
+        }
         return checked.a;
       } catch (recheckError) {
         if (!(recheckError instanceof ReadFailure && recheckError.transient && !recheckError.auth)) {
-          if (idleReadFault === createdFault) idleReadFault = undefined;
+          if (idleReadFault === createdFault) {
+            idleReadFault = undefined;
+            idleGroupChecked = false;
+          }
         }
         throw recheckError;
       }
@@ -1714,7 +1742,7 @@ export async function executeMaker(rt: Runtime, initialPrice: Pricing, initialGu
                 if (fast?.hasNewerCancel(o)) throw conflict('Gate 撤单终态后出现更新的活单');
                 checkCancelRace(o);
                 sawLaggingTrack = true;
-                verified = o;
+                if (!verified) verified = o;
                 if (withdrawing) withdraw(withdrawReason);
               });
             if (sawLaggingTrack) {
@@ -2030,6 +2058,7 @@ export async function executeMaker(rt: Runtime, initialPrice: Pricing, initialGu
     // The final account snapshot must follow every original-ID lookup.
     pushCheckStage = '原单和对冲终态复查';
     await recheckMakerGroup(api, group, true);
+    if (idleReadFault === fault) idleGroupChecked = true;
     checkTask();
     pushCheckStage = '盘口和容量复查';
     const prices = await link.prices.read(market, plan, false, true);
@@ -2151,7 +2180,7 @@ export async function executeMaker(rt: Runtime, initialPrice: Pricing, initialGu
     let lastVerifiedDone = batchStartDone.toFixed();
     let lastWithdrawReason: WithdrawKind = 'none';
     const tryRecoverIdleReadFailure = (error: unknown): MakerOutcome | undefined => {
-      if (!split || !book.state.job || !new D(book.state.job.done).eq(lastVerifiedDone) ||
+      if (!split || idleReadBlocked || !book.state.job || !new D(book.state.job.done).eq(lastVerifiedDone) ||
           !(error instanceof ReadFailure) || !error.transient || error.auth ||
           recoveryVeto || deferredFailure || book.blocked ||
           book.state.job.pending || book.state.job.ioc || book.state.job.pendingHedge ||
@@ -2160,13 +2189,30 @@ export async function executeMaker(rt: Runtime, initialPrice: Pricing, initialGu
           partialReadRisk(error, book.state.job)) {
         return undefined;
       }
+      const reason = executionReason(error, '账户或行情读取暂时失败');
       if (fast?.pushFault) {
-        if (!idleReadFault || !fast.clearSyntheticIdleFault(idleReadFault)) return undefined;
-        const cleared = idleReadFault;
-        idleReadFault = undefined;
-        recordPush(cleared, '空闲核仓遇到瞬时查询异常，本批已核实无未决敞口，转入下批自动复查');
+        if (!idleReadFault || !fast.canClearSyntheticIdleFault(idleReadFault)) return undefined;
+        const staged = fast.prepareSyntheticIdleRecovery(idleReadFault);
+        if (!staged) return undefined;
+        const targetFault = idleReadFault;
+        const needsAccountCheck = !idleGroupChecked;
+        return {
+          pause: true,
+          recoverable: true,
+          message: reason,
+          needsAccountCheck,
+          verifiedBase: staged.verifiedBase,
+          commitIdleRecovery() {
+            if (!staged.commit()) return false;
+            recordPush(targetFault, '空闲核仓遇到瞬时查询异常，本批已核实无未决敞口，转入下批自动复查');
+            return true;
+          },
+          abortIdleRecovery(why: string) {
+            recordPush(targetFault, why);
+          },
+        };
       }
-      return { pause: true, recoverable: true, message: executionReason(error, '账户或行情读取暂时失败') };
+      return { pause: true, recoverable: true, message: reason };
     };
     let lastWasEntryBounce = false;
     let preSendRetries = 0;
@@ -2673,6 +2719,10 @@ export async function executeMaker(rt: Runtime, initialPrice: Pricing, initialGu
   try {
     const outcome = await runBatch();
     if (fast?.pushFault) {
+      if (outcome.recoverable && outcome.commitIdleRecovery && idleReadFault &&
+          fast.canClearSyntheticIdleFault(idleReadFault)) {
+        return outcome;
+      }
       const reason = fast.pushFault.reason;
       const message = outcome.pause ? outcome.message : '批末收到未核实的私有推送，计划暂停';
       recordPush(fast.pushFault, message.includes(reason) ? '未通过校验，已停止追加委托' : message);

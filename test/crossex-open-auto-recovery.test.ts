@@ -51,7 +51,7 @@ async function exchange(t: TestContext, extraOptions?: Partial<ServiceOptions>) 
     onMaker: (o: Row) => fill(o, o.qty),
     onIoc: (o: Row) => fill(o, o.qty),
     onCancel: (o: Row) => cancel(o),
-    asset: '100000', margin: '100000', skipAsset: false, skipPosition: false,
+    asset: '100000', margin: '100000', mm: '0', skipAsset: false, skipPosition: false,
     depth: '10000', skipPush: '', gateBid: '', gateAsk: '', shortBid: '', shortAsk: '',
     depthOffline: false,
   };
@@ -60,6 +60,7 @@ async function exchange(t: TestContext, extraOptions?: Partial<ServiceOptions>) 
     detailResponse: undefined as undefined | ((o: Row) => Response | undefined),
     lookupReply: (o: Row): Row => o,
     accountResponse: undefined as undefined | (() => Response | undefined),
+    positionsResponse: undefined as undefined | (() => Response | undefined),
     depthFailure: undefined as Response | undefined,
   };
   const position = (v: LegacyVenue) => ({
@@ -69,7 +70,7 @@ async function exchange(t: TestContext, extraOptions?: Partial<ServiceOptions>) 
   });
   const asset = () => ({
     user_id: uid, coin: 'USDT', exchange_type: 'CROSSEX', price: '1', equity: '100000', futures_initial_margin: '0',
-    futures_maintenance_margin: '0', borrowing_initial_margin: '0', borrowing_maintenance_margin: '0',
+    futures_maintenance_margin: flags.mm, borrowing_initial_margin: '0', borrowing_maintenance_margin: '0',
     available_balance: flags.asset, liability: '0',
   });
   const push = (channel: string, payload: object, time_ms = Date.now()) =>
@@ -201,7 +202,11 @@ async function exchange(t: TestContext, extraOptions?: Partial<ServiceOptions>) 
         maintenance_margin: '0', initial_margin: '0', initial_margin_rate: '0', maintenance_margin_rate: '0',
         available_margin: flags.margin, margin_balance: '100000', assets: [asset()] });
     }
-    if (path === 'positions') return json(venues.filter(v => qty[v] !== '0').map(v => position(v)));
+    if (path === 'positions') {
+      const override = hooks.positionsResponse?.();
+      if (override) return override;
+      return json(venues.filter(v => qty[v] !== '0').map(v => position(v)));
+    }
     if (path === 'positions/leverage') return json(Object.fromEntries(venues.map(v => [symbol(v), '10'])));
     if (path === 'open_orders') return json(orders.filter(o => o.state === 'OPEN' || o.state === 'PARTIALLY_FILLED'));
     if (path === 'adl_rank') return json([{ user_id: uid, symbol: url.searchParams.get('symbol'),
@@ -451,6 +456,79 @@ test('R3 原场景回放：2463/9000 部分成交 usertrades 先于滞后 WS/RES
     const s = await f.tick();
     assert.equal(s.job?.status, 'review', s.job?.message);
   }
+
+  // 4. 负向 C（P1-1 / P3-2）：REST lookup 返回时间前进而成交倒退（40@T+10 -> 20@T+30），或滞后帧触发 invalidate(false) 后同刻同量均价冲突，merge 不覆盖高水位且必进 review
+  {
+    const restReg = await exchange(t);
+    let t0 = 0;
+    restReg.flags.onMaker = o => {
+      t0 = Date.now();
+      restReg.push('order', {
+        ...o, state: 'PARTIALLY_FILLED', executed_qty: '40', executed_avg_price: o.price, update_time: String(t0 + 10),
+      }, t0 + 10);
+      restReg.push('usertrades', {
+        user_id: uid, order_id: o.order_id, text: o.text, symbol: o.symbol, side: o.side,
+        transaction_id: '900064', price: o.price, qty: '63', create_time: String(t0 + 50),
+      }, t0 + 50);
+      setTimeout(() => { restReg.flags.shortBid = '9.95'; restReg.publish('BINANCE'); }, 15);
+    };
+    restReg.hooks.lookupReply = o => (o.exchange_type === 'GATE'
+      ? { ...o, state: 'PARTIALLY_FILLED', executed_qty: '20', executed_avg_price: o.price, update_time: String(t0 + 30) }
+      : o);
+    restReg.flags.onCancel = () => {};
+    await restReg.start({ mode: 'maker', qty: '200', slice: '100', intervalSec: 60 });
+    const sRest = await restReg.tick();
+    assert.equal(sRest.job?.status, 'review', sRest.job?.message);
+    assert.equal(restReg.ledger().pendingOrderRegressed, true);
+    assert.equal(restReg.ledger().pendingOrderFill, '40');
+
+    const avgConf = await exchange(t);
+    let t1 = 0;
+    avgConf.flags.onMaker = o => {
+      t1 = Date.now();
+      avgConf.push('order', {
+        ...o, state: 'PARTIALLY_FILLED', executed_qty: '40', executed_avg_price: o.price, update_time: String(t1 + 10),
+      }, t1 + 10);
+      avgConf.push('usertrades', {
+        user_id: uid, order_id: o.order_id, text: o.text, symbol: o.symbol, side: o.side,
+        transaction_id: '900065', price: o.price, qty: '63', create_time: String(t1 + 50),
+      }, t1 + 50);
+      // 滞后 OPEN(0) 先触发 invalidate(false) 清空内存 reports，随后同刻同量但均价冲突的帧到达
+      avgConf.push('order', {
+        ...o, state: 'OPEN', executed_qty: '0', executed_avg_price: '0', update_time: String(t1),
+      }, t1 + 51);
+      avgConf.push('order', {
+        ...o, state: 'PARTIALLY_FILLED', executed_qty: '40', executed_avg_price: '9.5', update_time: String(t1 + 10),
+      }, t1 + 52);
+    };
+    avgConf.flags.onCancel = () => {};
+    await avgConf.start({ mode: 'maker', qty: '200', slice: '100', intervalSec: 60 });
+    const sAvg = await avgConf.tick();
+    assert.equal(sAvg.job?.status, 'review', sAvg.job?.message);
+    assert.equal(avgConf.ledger().pendingOrderRegressed, true);
+  }
+
+  // 5. 边界 D（P2-2）：单批即发计划（qty === slice）不属于 splitOpenPlan，不启用滞后非终态放宽
+  {
+    const single = await exchange(t);
+    single.flags.onMaker = o => {
+      const now = Date.now();
+      single.push('usertrades', {
+        user_id: uid, order_id: o.order_id, text: o.text, symbol: o.symbol, side: o.side,
+        transaction_id: '900066', price: o.price, qty: '4', create_time: String(now + 20),
+      }, now + 20);
+      single.push('order', {
+        ...o, state: 'OPEN', executed_qty: '0', executed_avg_price: '0', update_time: String(now),
+      }, now + 21);
+    };
+    single.flags.onCancel = o => {
+      Object.assign(o, { state: 'CANCELLED', executed_qty: '4', executed_avg_price: o.price, update_time: String(Date.now() + 40) });
+      single.push('order', o);
+    };
+    await single.start({ mode: 'maker', qty: '10', slice: '10', intervalSec: 60 });
+    const sSingle = await single.tick();
+    assert.notEqual(sSingle.job?.status, 'running');
+  }
 });
 
 test('R3 批间与 openRetry 闲置推送：无害资产/同仓位/已结清终态回声不误停，低余额收紧与外部异动立即拦截', async t => {
@@ -532,6 +610,51 @@ test('R3 批间与 openRetry 闲置推送：无害资产/同仓位/已结清终�
     assert.equal(paused.job?.status, 'paused', paused.job?.message);
     assert.match(paused.job!.message, /专户状态有变化/);
     assert.equal(f.orders.length, ordersBefore);
+  }
+
+  // 4. 负向 C（P1-2 / P2-1）：RPI 分批开仓批间低余额推送跨 WS 断线重连仍收紧滞后 REST；维持保证金突增立即递增 version 阻断 openRetry
+  {
+    const rpi = await exchange(t);
+    await rpi.start({ mode: 'rpi', qty: '20', slice: '10', intervalSec: 1 });
+    await rpi.tick();
+    assert.equal(rpi.ledger().job?.done, '10');
+    const ordersBefore = rpi.orders.length;
+
+    t.mock.timers.tick(1200);
+    rpi.flags.asset = '0.01';
+    rpi.flags.margin = '100000';
+    rpi.push('asset', rpi.asset());
+    // 闲置期私有 WS 断线，下一批 prepareMaker 重连须继承 idleAvailable=0.01
+    rpi.ws.close(1006);
+    rpi.publish('GATE');
+    rpi.publish('BINANCE');
+    const pausedLow = await rpi.tick();
+    assert.equal(pausedLow.job?.status, 'paused', pausedLow.job?.message);
+    assert.match(pausedLow.job!.message, /可用保证金不足/);
+    assert.equal(rpi.orders.length, ordersBefore);
+
+    const mmSurge = await exchange(t);
+    await mmSurge.start({ mode: 'rpi', qty: '20', slice: '10', intervalSec: 1 });
+    await mmSurge.tick();
+    t.mock.timers.tick(1200);
+    mmSurge.flags.depth = '1';
+    mmSurge.publish('GATE');
+    mmSurge.publish('BINANCE');
+    await mmSurge.tick();
+    assert.equal(mmSurge.ledger().job?.openRetry?.attempts, 1);
+
+    const mmOrdersBefore = mmSurge.orders.length;
+    mmSurge.flags.asset = '95000';
+    mmSurge.flags.mm = '5000';
+    mmSurge.push('asset', mmSurge.asset());
+    t.mock.timers.tick(2000);
+    mmSurge.flags.depth = '10000';
+    mmSurge.publish('GATE');
+    mmSurge.publish('BINANCE');
+    const pausedMm = await mmSurge.tick();
+    assert.equal(pausedMm.job?.status, 'paused', pausedMm.job?.message);
+    assert.match(pausedMm.job!.message, /专户状态有变化/);
+    assert.equal(mmSurge.orders.length, mmOrdersBefore);
   }
 });
 
@@ -780,6 +903,119 @@ test('R3 批内瞬时读故障、触价上限与 OKX 断线复查：无敞口自
     assert.equal(okx.ledger().job?.done, '4');
     assert.deepEqual(okx.ledger().owned, { GATE: '4', BINANCE: '0', OKX: '-4' });
   }
+
+  // 6. 负向 E（P1-3）：空闲核仓首错含 partialReadRisk（accounts 已返回而 positions 503）或批末风控否决时，禁止误走自动恢复或伪造成功复查记录；recheckMakerGroup 临时失败时保留下批 accountCheck
+  {
+    t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
+    const partialBlocked = await exchange(t, {
+      pause: async ms => {
+        t.mock.timers.tick(Math.min(ms, 80));
+        await delay(2);
+      },
+    });
+    let subSeq = 0;
+    let triggerPartialFail = false;
+    let failRecheckAccounts = false;
+    partialBlocked.flags.onMaker = o => {
+      subSeq++;
+      if (subSeq <= 2) {
+        if (subSeq === 1) partialBlocked.fill(o, '4');
+        else partialBlocked.push('order', o);
+        setImmediate(() => {
+          t.mock.timers.tick(20);
+          partialBlocked.flags.shortBid = '9.95';
+          partialBlocked.publish('GATE');
+          partialBlocked.publish('BINANCE');
+        });
+        return;
+      }
+      partialBlocked.fill(o, o.qty);
+    };
+    partialBlocked.flags.onCancel = o => {
+      partialBlocked.cancel(o);
+      if (subSeq === 2) {
+        t.mock.timers.tick(3200);
+        triggerPartialFail = true;
+      } else {
+        t.mock.timers.tick(20);
+      }
+      partialBlocked.flags.shortBid = '10.01';
+      partialBlocked.publish('GATE');
+      partialBlocked.publish('BINANCE');
+    };
+    partialBlocked.hooks.positionsResponse = () => {
+      if (triggerPartialFail && !partialBlocked.ledger().job?.pending) {
+        triggerPartialFail = false;
+        failRecheckAccounts = true;
+        return new Response('offline', { status: 503 });
+      }
+      return undefined;
+    };
+    partialBlocked.hooks.accountResponse = () =>
+      (failRecheckAccounts && !partialBlocked.ledger().job?.pending) ? new Response('offline', { status: 503 }) : undefined;
+
+    await partialBlocked.start({ mode: 'maker', qty: '20', slice: '10', intervalSec: 1 });
+    const sBlocked = await partialBlocked.tick();
+    assert.notEqual(sBlocked.job?.status, 'running');
+    assert.equal(partialBlocked.ledger().job?.openRetry, undefined);
+    assert.ok(!partialBlocked.ledger().job?.pushChecks?.some(c => c.result.includes('转入下批自动复查')));
+
+    // recheckMakerGroup 也遇 503 时（!idleGroupChecked），转入下一批须携带 accountCheck 屏障
+    const needBarrier = await exchange(t, {
+      pause: async ms => {
+        t.mock.timers.tick(Math.min(ms, 80));
+        await delay(2);
+      },
+    });
+    let seq2 = 0;
+    let failAllIdle = false;
+    needBarrier.flags.onMaker = o => {
+      seq2++;
+      if (seq2 <= 2) {
+        if (seq2 === 1) needBarrier.fill(o, '4');
+        else needBarrier.push('order', o);
+        setImmediate(() => {
+          t.mock.timers.tick(20);
+          needBarrier.flags.shortBid = '9.95';
+          needBarrier.publish('GATE');
+          needBarrier.publish('BINANCE');
+        });
+        return;
+      }
+      needBarrier.fill(o, o.qty);
+    };
+    needBarrier.flags.onCancel = o => {
+      needBarrier.cancel(o);
+      if (seq2 === 2) {
+        t.mock.timers.tick(3200);
+        failAllIdle = true;
+      } else {
+        t.mock.timers.tick(20);
+      }
+      needBarrier.flags.shortBid = '10.01';
+      needBarrier.publish('GATE');
+      needBarrier.publish('BINANCE');
+    };
+    needBarrier.hooks.accountResponse = () =>
+      (failAllIdle && !needBarrier.ledger().job?.pending) ? new Response('offline', { status: 503 }) : undefined;
+    needBarrier.hooks.detailResponse = () =>
+      (failAllIdle && !needBarrier.ledger().job?.pending) ? new Response('offline', { status: 503 }) : undefined;
+
+    await needBarrier.start({ mode: 'maker', qty: '20', slice: '10', intervalSec: 1 });
+    const sBarrier = await needBarrier.tick();
+    assert.equal(sBarrier.job?.status, 'running', sBarrier.job?.message);
+    assert.deepEqual(needBarrier.ledger().job?.openRetry?.accountCheck, {});
+
+    failAllIdle = false;
+    t.mock.timers.tick(1500);
+    needBarrier.publish('GATE');
+    needBarrier.publish('BINANCE');
+    const sBarrierNext = await needBarrier.tick();
+    t.mock.timers.reset();
+    assert.equal(sBarrierNext.job?.status, 'running', sBarrierNext.job?.message);
+    assert.equal(needBarrier.ledger().job?.done, '14');
+    assert.equal(needBarrier.ledger().job?.openRetry, undefined);
+  }
 });
 
 function genericRule(opts: Partial<Rule> = {}): Rule {
@@ -1014,5 +1250,53 @@ test('R3 通用等量分批开仓（generic-exec）：瞬时读/深度故障与 
     });
     assert.equal(book.state.job?.status, 'paused', book.state.job?.message);
     assert.equal(book.state.job?.openRetry, undefined);
+  }
+
+  // 4. 有界上限 D（P2-3）：通用等量分批开仓连续 8 次瞬时读取失败自动退避，第 9 次严格触发上限暂停
+  {
+    const dir = mkdtempSync(join(tmpdir(), 'tp-cx-generic-cap-'));
+    const book = openLedger(dir, () => {});
+    t.after(() => { book.close(); rmSync(dir, { recursive: true, force: true }); });
+    let clock = Date.now();
+    const plan: Plan = {
+      mode: 'maker', makerLeg: 'A', action: 'open', short: 'BINANCE', pair,
+      qty: '20', slice: '10', intervalSec: 1, spreadBps: '0', slippageBps: '20',
+      capital: '100000', gateLeverage: '10', shortLeverage: '10', legALeverage: '10', legBLeverage: '10', feeBps: '5', dividend: '0',
+    };
+    book.update(s => {
+      s.binding = { uid: '1001', fingerprint: 'fp' };
+      s.activePair = pair;
+      s.job = {
+        id: 'job-gen-cap', plan, status: 'running', message: '', done: '0', batches: 0,
+        nextAt: clock, createdAt: clock, validUntil: clock + 86_400_000, updatedAt: clock, pending: null, lastOrders: [],
+      };
+    });
+    const readPair = async () => ({
+      gate: genericQuote('BYBIT', symA, '100', clock),
+      short: genericQuote('BINANCE', symB, '100.1', clock),
+    });
+    const runCap = () => executePairBatch({
+      book, market: { read: readPair, readPair }, now: () => clock, reads: privateReads(book),
+      client: (): CrossExClient => ({
+        async account() { throw new ReadFailure('CrossEx 读取超时或连接异常', false, true); },
+        async place() { throw new Error('unexpected place'); },
+        async history() { return { orders: [], trades: [] }; },
+        async lookup() { return null; },
+        async proveMissing() {},
+        async setLeverage() {},
+      }),
+      pause: async ms => { clock += ms; },
+      stopping: () => false,
+      cancelMaker: async () => {},
+    });
+    for (let i = 1; i <= 8; i++) {
+      await runCap();
+      assert.equal(book.state.job?.status, 'running');
+      assert.equal(book.state.job?.openRetry?.attempts, i);
+      clock += 35_000;
+    }
+    await runCap();
+    assert.equal(book.state.job?.status, 'paused', book.state.job?.message);
+    assert.match(book.state.job!.message, /自动复查已达上限/);
   }
 });

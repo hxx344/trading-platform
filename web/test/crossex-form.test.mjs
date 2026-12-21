@@ -1134,11 +1134,12 @@ test('historyPagePath、truncatedReasonText 与 unmatchedReasonText 输出准确
   assert.match(truncatedReasonText('pagination-mismatch', false), /分页响应头/);
   assert.match(truncatedReasonText('no-progress', false), /无新增/);
   assert.match(truncatedReasonText('error', true), /重试/);
-  assert.equal(unmatchedReasonText('truncated-boundary'), '截断尾部边界');
-  assert.equal(unmatchedReasonText('non-terminal'), '未终态 / 挂单关联');
+  assert.equal(unmatchedReasonText('truncated-boundary'), '历史截断，缺少关联委托');
+  assert.equal(unmatchedReasonText('non-terminal'), '委托未结清或关联挂单');
   assert.equal(unmatchedReasonText('inconsistent'), '记录字段不一致');
   assert.equal(unmatchedReasonText('direction-mismatch'), '方向或只减不匹配');
-  assert.equal(unmatchedReasonText(undefined), '未配对单腿');
+  assert.equal(unmatchedReasonText('unpaired'), '未能关联完整批次');
+  assert.equal(unmatchedReasonText(undefined), '未能关联完整批次');
 });
 
 test('通用双腿组合 STATE_PATH、toPlan 1:3 名义配比、refusalHint 新提示与非 legacy 杠杆请求', () => {

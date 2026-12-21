@@ -1358,7 +1358,65 @@ test('CrossEx 历史失败与在途态、展开保预览、确认窗过期与切
   await page.unroute(okxMatcher, okx401);
 });
 
-test('CrossEx 成交历史展示双腿配对差价损失、分币种手续费、缺费降级、残腿与截断提示，1280 / 390', async t => {
+test('CrossEx 近期成交截断时，历史成本范围和实仓残腿分别展示', async t => {
+  const { site, service } = await tradingSite(t);
+  await service.command('setup', {
+    confirm: true, requestId: 'history-position-setup', bindingVersion: (await service.state('BINANCE')).bindingVersion,
+    credentials: { key: 'fixture-key', secret: 'fixture-secret' },
+  }, 'fixture');
+  const browser = await launchBrowser();
+  t.after(() => browser.close());
+  const page = await openPage(t, browser, site, viewport);
+  let short = '-1000';
+  await page.route('**/api/crossex/state?*', async route => {
+    const response = await route.fetch();
+    const state = await response.json();
+    state.account.positions = state.owned = { GATE: '1000', BINANCE: short, OKX: '0' };
+    if (state.historyLoaded) {
+      // 50 fills per leg. Only the last 44 fills per leg have their orders in the window.
+      state.ordersTruncated = state.tradesTruncated = true;
+      state.trades = Array.from({ length: 100 }, (_, i) => ({
+        id: 'fill-' + i, orderId: 'order-' + (i < 88 ? i % 2 : i),
+        venue: i % 2 ? 'GATE' : 'BINANCE', side: i % 2 ? 'BUY' : 'SELL',
+        qty: '20', price: '10', fee: '0.01', feeCoin: 'USDT', at: state.now - Math.floor(i / 2) * 6000,
+      }));
+      state.orders = state.trades.slice(0, 2).map(fill => ({
+        id: fill.orderId, venue: fill.venue, side: fill.side, text: 'cx-' + fill.orderId,
+        qty: '880', filled: '880', average: '10', price: '10', reduceOnly: false,
+        terminal: true, status: 'FILLED', at: fill.at,
+      }));
+    }
+    await route.fulfill({ response, json: state });
+  });
+  await page.goto(site.origin + '/#/crossex');
+  const positions = page.locator('.cx-positions-panel');
+  const history = page.locator('.cx-history');
+  await positions.getByText(/已配对 1,?000 股/).waitFor();
+  await history.locator('summary').click();
+  await history.getByRole('button', { name: '近期成交', exact: true }).click();
+  await history.getByText(/12 笔成交记录未计入配对成本，其中 2 笔位于截断尾部/).waitFor();
+  assert.match(await history.innerText(), /1 批 · 880 股/);
+  assert.match(await history.innerText(), /手续费为 0\.12 USDT/);
+  assert.doesNotMatch(await history.innerText(), /未配对|残腿/);
+  assert.equal(await history.getByRole('alert').count(), 0);
+  for (const size of [viewport, mobile]) {
+    await page.setViewportSize(size);
+    const notice = history.locator('.callout.info');
+    await notice.evaluate(el => el.scrollIntoView({ block: 'center' }));
+    await notice.getByRole('button', { name: '查看全部成交' }).click({ trial: true });
+    if (process.env.TP_CROSSEX_SCREENSHOTS) {
+      await notice.screenshot({ path: `output/playwright/crossex-${size.width}-history-notice.png` });
+    }
+  }
+
+  short = '-980';
+  await page.locator('.cx-header').getByRole('button', { name: '刷新' }).click();
+  await positions.getByText('残腿 20 股', { exact: true }).waitFor();
+  assert.match(await history.innerText(), /历史记录可能不完整/);
+  assert.doesNotMatch(await history.innerText(), /未配对|残腿/);
+});
+
+test('CrossEx 成交历史展示双腿配对差价损失、分币种手续费、缺费降级与截断提示，1280 / 390', async t => {
   const browser = await launchBrowser();
   t.after(async () => browser.close());
   const now = Date.now();
@@ -1499,17 +1557,19 @@ test('CrossEx 成交历史展示双腿配对差价损失、分币种手续费、
 
   // Orders tab displays truncation callout + resolved fee column (order 101 resolves 0.25 USDT from its two fills)
   await page.getByRole('button', { name: '近期委托', exact: true }).click();
-  assert.match(await page.locator('.cx-history').innerText(), /历史委托已达单页 100 条上限/);
+  assert.match(await page.locator('.cx-history').innerText(), /近期委托最多显示 100 条，历史记录可能不完整/);
   const orderRow101 = page.locator('.cx-history tbody tr').filter({ hasText: '101 / cx-open-g' });
   await orderRow101.waitFor();
   assert.match(await orderRow101.innerText(), /0\.25 USDT/);
 
-  // Trades tab renders summary strip, truncation & unmatched warnings, paired table, and detailed trades table
+  // The cost note includes the active order and the isolated fill without implying any position imbalance.
   await page.getByRole('button', { name: '近期成交', exact: true }).click();
   await page.locator('.cx-history-metrics').waitFor();
   const historyText = await page.locator('.cx-history').innerText();
-  assert.match(historyText, /历史委托、逐笔成交已达单页 100 条上限/);
-  assert.match(historyText, /2 笔未配对单腿成交/);
+  assert.match(historyText, /历史记录可能不完整。近期委托和成交各最多显示 100 条/);
+  assert.match(historyText, /2 笔成交记录未计入配对成本/);
+  assert.match(historyText, /手续费为 0\.14 USDT（部分缺费）/);
+  assert.doesNotMatch(historyText, /未配对|残腿/);
   assert.match(historyText, /4 批 · 165 股/);
   assert.match(historyText, /-4 USDT/);
   assert.match(historyText, /1\.07 USDT \+ 0\.02 GT \+ 0\.01 未知币种（部分缺费）/);
@@ -1576,7 +1636,8 @@ test('CrossEx 成交历史展示双腿配对差价损失、分币种手续费、
   await page.locator('.cx-header').getByRole('button', { name: '刷新' }).click();
   await page.locator('.cx-history > summary').getByText('当前挂单 0 · 委托 1 · 成交 0').waitFor();
   const orderOnlyText = await page.locator('.cx-history').innerText();
-  assert.match(orderOnlyText, /1 笔未配对单腿成交/);
+  assert.match(orderOnlyText, /1 笔成交记录未计入配对成本/);
+  assert.doesNotMatch(orderOnlyText, /未配对|历史记录可能不完整|残腿/);
   assert.match(orderOnlyText, /窗口内手续费/);
   assert.match(orderOnlyText, /0\.1 USDT/);
   assert.match(orderOnlyText, /逐笔未返回，以上按委托记录统计/);
@@ -1588,11 +1649,11 @@ test('CrossEx 成交历史展示双腿配对差价损失、分币种手续费、
   await page.locator('.cx-header').getByRole('button', { name: '刷新' }).click();
   await page.locator('.cx-history > summary').getByText('当前挂单 0 · 委托 0 · 成交 0').waitFor();
   const emptyTradeText = await page.locator('.cx-history').innerText();
-  assert.match(emptyTradeText, /历史委托、逐笔成交已达单页 100 条上限/);
+  assert.match(emptyTradeText, /历史记录可能不完整。近期委托和成交各最多显示 100 条/);
   assert.match(emptyTradeText, /暂无成交记录/);
   await page.getByRole('button', { name: '近期委托', exact: true }).click();
   const emptyOrderText = await page.locator('.cx-history').innerText();
-  assert.match(emptyOrderText, /历史委托已达单页 100 条上限/);
+  assert.match(emptyOrderText, /近期委托最多显示 100 条，历史记录可能不完整/);
   assert.match(emptyOrderText, /暂无委托记录/);
 });
 
@@ -1633,7 +1694,7 @@ test('CrossEx 全部成交按需加载、多页翻页、筛选、子视图、继
           };
         },
         async history() {
-          return { orders: [], trades: [], ordersTruncated: false, tradesTruncated: false };
+          return { orders: [], trades: [], ordersTruncated: true, tradesTruncated: false };
         },
         async historyPage(kind, venue, page, symbol) {
           historyCalls++;
@@ -1705,8 +1766,10 @@ test('CrossEx 全部成交按需加载、多页翻页、筛选、子视图、继
   await page.getByRole('button', { name: '近期成交', exact: true }).click();
   assert.equal(historyCalls, 0); // zero /api/crossex/history calls before clicking 全部成交
 
-  await page.getByRole('button', { name: '全部成交', exact: true }).click();
+  await page.getByRole('button', { name: '查看全部成交', exact: true }).click();
   await page.locator('.cx-pagination').getByText('共 501 条 · 第 1 / 11 页').waitFor();
+  assert.equal(await page.getByRole('button', { name: '全部成交', exact: true }).getAttribute('aria-pressed'), 'true');
+  assert.doesNotMatch(await page.locator('.cx-history').innerText(), /未配对|残腿/);
   assert.match(await page.locator('.cx-history').innerText(), /本批已达 5 页上限，可继续加载/);
 
   // Pagination: next, last, prev, first
@@ -1741,8 +1804,9 @@ test('CrossEx 全部成交按需加载、多页翻页、筛选、子视图、继
   assert.match(await allPairs.first().innerText(), /Bybit \/ OKX.*0\.01 BTC.*-0\.02 USDC.*非 USDT 计价/s);
   await venues.getByRole('button', { name: '全部', exact: true }).click();
   await page.locator('.cx-pagination').getByText('共 2 条 · 第 1 / 1 页').waitFor();
-  await page.getByRole('group', { name: '明细视图' }).getByRole('button', { name: /未配对单腿/ }).click();
+  await page.getByRole('group', { name: '明细视图' }).getByRole('button', { name: /未计入配对成本/ }).click();
   await page.locator('.cx-history table.cx-unmatched tbody tr').first().waitFor();
+  assert.match(await page.locator('.cx-unmatched').innerText(), /未能关联完整批次/);
   assert.equal(await page.locator('.cx-history table.cx-unmatched tbody tr').count(), 100);
   await page.getByRole('group', { name: '明细视图' }).getByRole('button', { name: /逐笔成交明细/ }).click();
   await page.locator('.cx-pagination').getByText('共 501 条 · 第 1 / 6 页').waitFor();
@@ -1752,6 +1816,7 @@ test('CrossEx 全部成交按需加载、多页翻页、筛选、子视图、继
   await page.getByRole('button', { name: '继续加载更早记录', exact: true }).click();
   await page.locator('.cx-pagination').getByText('共 621 条 · 第 1 / 7 页').waitFor();
   assert.match(await page.locator('.cx-history').innerText(), /全部 10 条流已完整加载.*Bybit/);
+  assert.doesNotMatch(await page.locator('.cx-history').innerText(), /未配对|残腿|历史记录尚未完整加载/);
 
   // 1280 & 390 layout check
   await layout(page, '1280-all-trades');

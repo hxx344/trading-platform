@@ -1,15 +1,13 @@
-import { CrossExHistoryPairs, pairedVolume } from './CrossExHistoryPairs.tsx';
+import { CrossExHistoryPairs } from './CrossExHistoryPairs.tsx';
 import { lazy, Suspense, useMemo, useState } from 'react';
 import { analyzeCrossExHistory } from '../../../src/crossex/history.ts';
 import { isMakerMode, type State } from '../../../src/crossex/types.ts';
 import { stamp } from '../labels.ts';
 import { LazyBoundary } from '../LazyBoundary.tsx';
 import { Callout, TableEmpty } from '../StateViews.tsx';
-import {
-  costTone, costUnavailableText, formatDecimal, formatFee, formatFeeSummary,
-  VENUE,
-} from './crossex-form.ts';
-import { HistoryMetric, OrderRows } from './CrossExOrderRows.tsx';
+import { formatFee, VENUE } from './crossex-form.ts';
+import { CrossExHistorySummary, recentHistoryLimitText } from './CrossExHistorySummary.tsx';
+import { OrderRows } from './CrossExOrderRows.tsx';
 
 const CrossExAllTrades = lazy(() => import('./CrossExAllTrades.tsx').then(m => ({ default: m.CrossExAllTrades })));
 const side = { BUY: '买', SELL: '卖' };
@@ -34,14 +32,8 @@ export function CrossExHistoryBody({ state, onExpired }: { state: State; onExpir
   const hasTradeView = Boolean(state.trades.length || analysis?.pairs.length || analysis?.unmatched.length);
   const rowsEmpty = tab === 'orders' ? !state.orders.length : !hasTradeView;
   const s = analysis?.summary;
-  const truncatedList = s ? [s.ordersTruncated && '历史委托', s.tradesTruncated && '逐笔成交'].filter(Boolean).join('、') : '';
-  const feeValue = s ? (s.pairedCount > 0 ? formatFeeSummary(s.pairedFees) : formatFeeSummary(s.allFees)) : '—';
-  const feeNote = s && s.pairedCount > 0
-    ? (costUnavailableText(s.costUnavailableReason) ?? '两腿实收合计')
-    : s && s.unmatchedCount > 0 ? '未配对单腿合计' : null;
-  const costNote = s && s.pairedCount > 0
-    ? (costUnavailableText(s.costUnavailableReason) ?? '差价损失 + 配对手续费')
-    : null;
+  const limitText = s && recentHistoryLimitText(s);
+  const showAll = () => setTab('all');
 
   return <div className="panel-body">
     <div className="cx-seg cx-seg-wrap">{(['open', 'orders', 'trades', 'all'] as const).map(key =>
@@ -58,45 +50,13 @@ export function CrossExHistoryBody({ state, onExpired }: { state: State; onExpir
         : state.historyError && rowsEmpty ? <TableEmpty>历史记录读取失败，请刷新重试</TableEmpty>
           : !state.historyError && unloaded ? <TableEmpty>正在加载最近 100 条委托与成交…</TableEmpty>
             : tab === 'orders' ? <div className="cx-history-trades">
-              {state.ordersTruncated && <Callout tone="warning">
-                历史委托已达单页 100 条上限，更早的跟踪合约委托可能被截断或已被其他合约记录挤出当前窗口。
+              {state.ordersTruncated && <Callout tone="info">
+                近期委托最多显示 100 条，历史记录可能不完整。
               </Callout>}
               <OrderRows rows={state.orders} fees={analysis?.orderFees} />
             </div>
               : hasTradeView && analysis && s ? <div className="cx-history-trades">
-                {truncatedList && <Callout tone="warning">
-                  {truncatedList}已达单页 100 条上限，更早记录可能被截断，以下仅汇总当前窗口内的完整配对。
-                  {s.truncatedBoundaryCount > 0 ? `另有 ${s.truncatedBoundaryCount} 笔位于截断尾部且无委托佐证的逐笔组已排除自动配对。` : ''}
-                </Callout>}
-                {s.unmatchedCount > 0 && <Callout tone="warning">
-                  窗口内有 {s.unmatchedCount} 笔未配对单腿成交（含残腿、未结清或关联记录不全），不计入配对差价损失
-                  {Object.keys(s.unmatchedFees.byCoin).length > 0 || s.unmatchedFees.hasUnknownCoin
-                    ? `；单腿手续费 ${formatFeeSummary(s.unmatchedFees)}` : ''}。
-                </Callout>}
-                <div className="cx-metrics cx-history-metrics">
-                  <HistoryMetric
-                    name="已配对批次"
-                    value={pairedVolume(s)}
-                    note={s.unmatchedCount > 0 ? `未配对 ${s.unmatchedCount} 笔` : '双腿等量配对'}
-                  />
-                  <HistoryMetric
-                    name="差价损失"
-                    value={s.totalSpreadLoss !== null ? `${formatDecimal(s.totalSpreadLoss, 4, { signed: true })} USDT` : '—'}
-                    tone={costTone(s.totalSpreadLoss)}
-                    note={s.weightedSpreadBps !== null ? `加权价差 ${formatDecimal(s.weightedSpreadBps, 2, { signed: true })} bp` : s.pairedCount ? '多计价币不汇总' : '暂无配对'}
-                  />
-                  <HistoryMetric
-                    name={s.pairedCount > 0 ? '配对实收手续费' : '窗口内手续费'}
-                    value={feeValue}
-                    note={feeNote}
-                  />
-                  <HistoryMetric
-                    name="合计执行成本"
-                    value={s.totalCostUsdt !== null ? `${formatDecimal(s.totalCostUsdt, 4, { signed: true })} USDT` : '—'}
-                    tone={costTone(s.totalCostUsdt)}
-                    note={costNote}
-                  />
-                </div>
+                <CrossExHistorySummary scope="recent" summary={s} onShowAll={showAll} />
                 {analysis.pairs.length > 0 && <>
                   <div className="cx-line cx-subhead">
                     <b>双腿配对明细</b>
@@ -118,11 +78,11 @@ export function CrossExHistoryBody({ state, onExpired }: { state: State; onExpir
                     <td>{row.orderId ? `${row.id} / ${row.orderId}` : row.id}</td>
                   </tr>)}</tbody>
                 </table></div>}
-                <small className="muted">仅统计最近 100 条委托与成交。普通 Maker、RPI 挂单与关联对冲按原号汇总，终态或等股数量不全时不配对。差价损失 = 买入金额 − 卖出金额（正为损失、负为收益），实际价差 =（卖出 − 买入）÷ 买入。手续费按交易所原符号统计（正为扣费、负为返佣），缺费或非 USDT 币种不折算计入合计成本，不含资金费率与股息。如需跨页查看全部历史，请切换至「全部成交」标签。</small>
+                <small className="muted">仅统计最近 100 条委托与成交。普通 Maker、RPI 挂单与关联对冲按原号汇总，仅将已结清且双腿等量的完整批次计入配对成本。差价损失 = 买入金额 − 卖出金额（正为损失、负为收益），实际价差 =（卖出 − 买入）÷ 买入。手续费按交易所原符号统计（正为扣费、负为返佣），缺费或非 USDT 币种不折算计入合计成本，不含资金费率与股息。如需跨页查看全部历史，请切换至「全部成交」标签。</small>
               </div> : state.historyError ? <TableEmpty>历史记录读取失败，请刷新重试</TableEmpty>
-                : truncatedList ? <div className="cx-history-trades">
-                  <Callout tone="warning">
-                    {truncatedList}已达单页 100 条上限，当前窗口内未筛出跟踪合约的成交记录，更早记录可能已被截断。
+                : limitText ? <div className="cx-history-trades">
+                  <Callout tone="info" action={{ label: '查看全部成交', onClick: showAll }}>
+                    {limitText}当前窗口内未筛出跟踪合约的成交记录。
                   </Callout>
                   <TableEmpty>暂无成交记录</TableEmpty>
                 </div> : <TableEmpty>暂无成交记录</TableEmpty>}

@@ -1926,11 +1926,11 @@ export function truncatedReasonText(reason: HistoryTruncatedReason | null, hasMo
 }
 
 export function unmatchedReasonText(reason: UnmatchedReason | undefined): string {
-  if (reason === 'truncated-boundary') return '截断尾部边界';
-  if (reason === 'non-terminal') return '未终态 / 挂单关联';
+  if (reason === 'truncated-boundary') return '历史截断，缺少关联委托';
+  if (reason === 'non-terminal') return '委托未结清或关联挂单';
   if (reason === 'inconsistent') return '记录字段不一致';
   if (reason === 'direction-mismatch') return '方向或只减不匹配';
-  return '未配对单腿';
+  return '未能关联完整批次';
 }
 
 export function costUnavailableText(reason: CostUnavailableReason | null): string | null {

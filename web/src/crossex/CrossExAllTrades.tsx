@@ -1,12 +1,12 @@
-import { CrossExHistoryPairs, pairedVolume } from './CrossExHistoryPairs.tsx';
+import { CrossExHistoryPairs } from './CrossExHistoryPairs.tsx';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import type { CrossExHistoryPage, HistoryVenueFilter, HistoryView } from '../../../src/crossex/types.ts';
 import { api, ApiError } from '../api.ts';
 import { stamp } from '../labels.ts';
 import { Callout, TableEmpty } from '../StateViews.tsx';
-import { HistoryMetric } from './CrossExOrderRows.tsx';
+import { CrossExHistorySummary } from './CrossExHistorySummary.tsx';
 import {
-  costTone, costUnavailableText, formatDecimal, formatFee, formatFeeSummary,
+  formatDecimal, formatFee, formatFeeSummary,
   historyPagePath, truncatedReasonText, unmatchedReasonText, VENUE,
 } from './crossex-form.ts';
 
@@ -14,7 +14,7 @@ const SIDE = { BUY: '买', SELL: '卖' } as const;
 const SUB_VIEWS: readonly { key: HistoryView; label: string }[] = [
   { key: 'trades', label: '逐笔成交明细' },
   { key: 'pairs', label: '双腿配对明细' },
-  { key: 'unmatched', label: '未配对单腿' },
+  { key: 'unmatched', label: '未计入配对成本' },
 ];
 const PAGE_SIZES = [20, 50, 100] as const;
 
@@ -136,13 +136,6 @@ export function CrossExAllTrades({
   const filters: HistoryVenueFilter[] = ['ALL', ...streamVenues];
   if (!filters.includes(venue)) filters.push(venue);
   const incompleteStreams = data ? data.streams.filter(st => !st.complete) : [];
-  const feeValue = s ? (s.pairedCount > 0 ? formatFeeSummary(s.pairedFees) : formatFeeSummary(s.allFees)) : '—';
-  const feeNote = s && s.pairedCount > 0
-    ? (costUnavailableText(s.costUnavailableReason) ?? '两腿实收合计')
-    : s && s.unmatchedCount > 0 ? '未配对单腿合计' : null;
-  const costNote = s && s.pairedCount > 0
-    ? (costUnavailableText(s.costUnavailableReason) ?? '差价损失 + 配对手续费')
-    : null;
   const countMap = data?.counts ?? { trades: 0, pairs: 0, unmatched: 0 };
 
   return <div className="cx-history-trades">
@@ -191,41 +184,18 @@ export function CrossExAllTrades({
     {data?.resetFromStart && <Callout tone="warning">原翻页缓存已过期清理，已从第 1 页重新加载。</Callout>}
     {data?.stale && <Callout tone="warning">当前缓存已超过 60 秒，翻页不会自动重抓；如需包含最新成交请点击「刷新最新」。</Callout>}
     {data?.overlapDetected && <Callout tone="warning">翻页期间检测到跨页重复记录，已按场所与编号去重；如新成交频繁，建议刷新最新。</Callout>}
-    {data && !data.openOrdersIncluded && <Callout tone="warning">未取得 6 秒内活动挂单快照，挂单关联成交可能暂时归入未配对单腿。</Callout>}
+    {data && !data.openOrdersIncluded && <Callout tone="warning">未取得 6 秒内活动挂单快照，关联成交的成本统计可能不完整。</Callout>}
     {incompleteStreams.length > 0 && <Callout tone="warning">
-      尚有 {incompleteStreams.length} 条历史流未完整加载：
+      历史记录尚未完整加载。以下 {incompleteStreams.length} 组记录只统计已读取的部分。
       {incompleteStreams.map(st => `${VENUE[st.venue]}${st.kind === 'orders' ? '委托' : '成交'}（${st.loadedPages} 页 / ${st.loadedRows} 条，${truncatedReasonText(st.truncatedReason, st.hasMore)}${st.error ? `：${st.error}` : ''}）`).join('；')}。
     </Callout>}
     {data && data.complete && <small className="muted">全部 {data.streams.length} 条流已完整加载（{streamVenues.map(key => VENUE[key]).join(' / ')} 的历史委托与逐笔成交）。</small>}
 
-    {!data && loading && <TableEmpty>正在分页加载 Gate / Binance / OKX 历史委托与成交…</TableEmpty>}
+    {!data && loading && <TableEmpty>正在加载各合约的历史委托与成交…</TableEmpty>}
     {!data && !loading && error && <TableEmpty>全部成交加载失败，请点击「刷新最新」重试</TableEmpty>}
 
     {data && s && <>
-      <div className="cx-metrics cx-history-metrics">
-        <HistoryMetric
-          name="已配对批次"
-          value={pairedVolume(s)}
-          note={s.unmatchedCount > 0 ? `未配对 ${s.unmatchedCount} 笔` : '双腿等量配对'}
-        />
-        <HistoryMetric
-          name="差价损失"
-          value={s.totalSpreadLoss !== null ? `${formatDecimal(s.totalSpreadLoss, 4, { signed: true })} USDT` : '—'}
-          tone={costTone(s.totalSpreadLoss)}
-          note={s.weightedSpreadBps !== null ? `加权价差 ${formatDecimal(s.weightedSpreadBps, 2, { signed: true })} bp` : s.pairedCount ? '多计价币不汇总' : '暂无配对'}
-        />
-        <HistoryMetric
-          name={s.pairedCount > 0 ? '配对实收手续费' : '已加载手续费'}
-          value={feeValue}
-          note={feeNote}
-        />
-        <HistoryMetric
-          name="合计执行成本"
-          value={s.totalCostUsdt !== null ? `${formatDecimal(s.totalCostUsdt, 4, { signed: true })} USDT` : '—'}
-          tone={costTone(s.totalCostUsdt)}
-          note={costNote}
-        />
-      </div>
+      <CrossExHistorySummary scope="all" summary={s} />
 
       {venue !== 'ALL' && <small className="muted">汇总指标覆盖已加载的全部场所；下方表格按 {VENUE[venue]} 筛选。</small>}
 
@@ -266,7 +236,7 @@ export function CrossExAllTrades({
             <td>{u.orderId ? (u.text ? `${u.orderId} / ${u.text}` : u.orderId) : (u.text ?? '—')}</td>
           </tr>)}</tbody>
         </table></div>
-        : <TableEmpty>当前筛选条件下暂无未配对单腿</TableEmpty>)}
+        : <TableEmpty>当前筛选条件下没有未计入配对成本的记录</TableEmpty>)}
 
       <div className="cx-pagination" role="navigation" aria-label="全部成交分页">
         <small className="muted">共 {data.totalItems} 条 · 第 {data.page} / {data.totalPages} 页</small>

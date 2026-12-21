@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { request as httpRequest } from 'node:http';
 import { test } from 'node:test';
 import type { AddressInfo } from 'node:net';
-import { gunzipSync } from 'node:zlib';
+import { gunzipSync, gzipSync } from 'node:zlib';
 import { createExecutorServer } from './executor-http-fixture.ts';
 import { CONTROL_HEADER, EXECUTION_HEADER, LEGACY_UPDATE_HEADER } from '../src/http-public.ts';
 import { registerModuleHttp } from '../src/module-routes.ts';
@@ -798,4 +798,94 @@ test('markImmutableView 跳过重复序列化与哈希，未标记对象原地�
   assert.deepEqual(l2.headers, {});
   assert.equal(l2.text, l1.text);
   assert.equal(largeCalls, 1, '超限不可变大视图仍应复用缓存文本，避免重复 JSON.stringify');
+});
+
+test('不可变视图复用同版本 gzip 回填函数，响应头独立，迟到的旧回填不污染 204、增量和新版本', () => {
+  const cache = new ReadViewCache();
+  const key = 'snapshots';
+  const old = markImmutableView({ seq: 101, records });
+  const next = markImmutableView({ seq: 102, records });
+  const first = readViewReply(cache, key, '1', old);
+  const oldVersion = first.headers[READ_VERSION]!;
+  const { rememberGzip } = first;
+  assert.ok(rememberGzip);
+  first.headers[READ_VERSION] = 'changed by caller';
+  const again = readViewReply(cache, key, '1', old);
+  assert.notStrictEqual(again, first);
+  assert.equal(again.headers[READ_VERSION], oldVersion);
+  assert.strictEqual(again.rememberGzip, rememberGzip);
+
+  const newer = readViewReply(cache, key, '1', next);
+  const newVersion = newer.headers[READ_VERSION]!;
+  assert.notEqual(oldVersion, newVersion);
+  const compressed = gzipSync(newer.text);
+  newer.rememberGzip!(compressed);
+  const olderCompressed = gzipSync(first.text);
+  rememberGzip(olderCompressed);
+  const hit = readViewReply(cache, key, '1', next);
+  assert.strictEqual(hit.gzip, compressed);
+  assert.equal(gunzipSync(hit.gzip!).toString(), JSON.stringify(next));
+  assert.strictEqual(readViewReply(cache, 'another-key', '1', old).gzip, olderCompressed);
+  assert.strictEqual(readViewReply(cache, 'equal-json', '1', { ...next }).gzip, compressed);
+
+  const unchanged = readViewReply(cache, key, newVersion, next);
+  assert.deepEqual(unchanged, { status: 204, text: '', headers: { [READ_VERSION]: newVersion } });
+  const patch = readViewReply(cache, key, oldVersion, next);
+  assert.equal(patch.headers[READ_BASE], oldVersion);
+  assert.equal(patch.gzip, undefined);
+  assert.equal(patch.rememberGzip, undefined);
+  assert.equal(restoreView(first.text, JSON.parse(patch.text), versionLength(newVersion)), newer.text);
+});
+
+test('可变视图原地更新后，迟到的 gzip 回填只按原版本复用', () => {
+  const cache = new ReadViewCache();
+  const body = { seq: 201, records };
+  const original = readViewReply(cache, 'mutable', '1', body);
+  body.seq++;
+  const current = readViewReply(cache, 'mutable', '1', body);
+  const { rememberGzip } = original;
+  const oldGzip = gzipSync(original.text);
+  rememberGzip!(oldGzip);
+  assert.equal(readViewReply(cache, 'mutable', '1', body).gzip, undefined);
+  current.rememberGzip!(gzipSync(current.text));
+  const now = readViewReply(cache, 'mutable', '1', body);
+  assert.equal(gunzipSync(now.gzip!).toString(), JSON.stringify(body));
+  assert.strictEqual(readViewReply(cache, 'mutable', '1', { ...body, seq: 201 }).gzip, oldGzip);
+});
+
+test('连续命中与交错轮询遵守同一 LRU 次序，前一版本、前缀清理和注销不留旧内容', () => {
+  const cache = new ReadViewCache();
+  const view = (version: string) => ({ version, text: JSON.stringify({ version }) });
+  const a = view('a'), b = view('b');
+  cache.set('session/0', a);
+  cache.set('session/0', b);
+  for (let i = 1; i < 64; i++) cache.set('session/' + i, a);
+  for (let i = 0; i < 10; i++) {
+    assert.strictEqual(cache.getVersion('session/0', 'a'), a);
+    assert.strictEqual(cache.get('session/0'), b);
+  }
+  cache.set('other', b);
+  assert.equal(cache.get('session/1'), undefined);
+  assert.strictEqual(cache.getVersion('session/0', 'a'), a);
+  cache.set('session/2', a);
+  cache.set('session/2', a);
+  cache.set('more', a);
+  assert.equal(cache.get('session/3'), undefined);
+  assert.strictEqual(cache.get('session/2'), a);
+
+  cache.deletePrefix('session/');
+  assert.equal(cache.get('session/2'), undefined);
+  assert.equal(cache.getVersion('session/0', 'a'), undefined);
+  assert.strictEqual(cache.get('other'), b);
+  cache.delete('other');
+  assert.equal(cache.get('other'), undefined);
+  cache.set('other', a);
+  cache.set('other', { version: 'oversized', text: 'x'.repeat(MAX_VIEW_LENGTH + 1) });
+  assert.equal(cache.get('other'), undefined);
+  assert.strictEqual(cache.get('more'), a);
+  cache.clear();
+  assert.equal(cache.get('more'), undefined);
+  cache.set('more', b);
+  assert.equal(cache.getVersion('more', 'a'), undefined);
+  assert.strictEqual(cache.get('more'), b);
 });

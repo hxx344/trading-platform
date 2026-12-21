@@ -52,13 +52,20 @@ interface CachedViewSlot {
 export class ReadViewCache {
   private entries = new Map<string, CachedViewSlot>();
   private size = 0;
+  private newest: CachedViewSlot | undefined;
+
+  // Consecutive hits are already at the end of the LRU. Always look up the
+  // key in entries so this hint can never serve an invalidated view.
+  private touch(key: string, hit: CachedViewSlot): void {
+    if (hit === this.newest) return;
+    this.entries.delete(key);
+    this.entries.set(key, hit);
+    this.newest = hit;
+  }
 
   get(key: string): ReadView | undefined {
     const hit = this.entries.get(key);
-    if (hit) {
-      this.entries.delete(key);
-      this.entries.set(key, hit);
-    }
+    if (hit) this.touch(key, hit);
     return hit?.current;
   }
 
@@ -66,8 +73,7 @@ export class ReadViewCache {
   getVersion(key: string, version: string): ReadView | undefined {
     const hit = this.entries.get(key);
     if (!hit) return undefined;
-    this.entries.delete(key);
-    this.entries.set(key, hit);
+    this.touch(key, hit);
     if (hit.current.version === version) return hit.current;
     if (hit.previous?.version === version) return hit.previous;
     return undefined;
@@ -75,7 +81,11 @@ export class ReadViewCache {
 
   delete(key: string): void {
     const old = this.entries.get(key);
-    if (old) { this.size -= old.chars; this.entries.delete(key); }
+    if (old) {
+      if (old === this.newest) this.newest = undefined;
+      this.size -= old.chars;
+      this.entries.delete(key);
+    }
   }
 
   set(key: string, view: ReadView): void {
@@ -85,8 +95,7 @@ export class ReadViewCache {
     }
     const old = this.entries.get(key);
     if (old?.current.version === view.version) {
-      this.entries.delete(key);
-      this.entries.set(key, old);
+      this.touch(key, old);
       return;
     }
     const previous = old && view.text.length + old.current.text.length <= 2 * MAX_VIEW_LENGTH
@@ -94,12 +103,13 @@ export class ReadViewCache {
       : undefined;
     this.delete(key);
     const chars = key.length + view.text.length + (previous ? previous.text.length : 0);
-    this.entries.set(key, previous ? { current: view, previous, chars } : { current: view, chars });
+    this.newest = previous ? { current: view, previous, chars } : { current: view, chars };
+    this.entries.set(key, this.newest);
     this.size += chars;
     while (this.size > 4 * MAX_VIEW_LENGTH || this.entries.size > 64) this.delete(this.entries.keys().next().value!);
   }
 
-  clear(): void { this.entries.clear(); this.size = 0; }
+  clear(): void { this.entries.clear(); this.newest = undefined; this.size = 0; }
 
   deletePrefix(prefix: string): void {
     for (const key of [...this.entries.keys()]) if (key.startsWith(prefix)) this.delete(key);

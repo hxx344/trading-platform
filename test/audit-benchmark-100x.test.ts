@@ -162,7 +162,7 @@ test('独立运行覆盖各模块，统计可由原始样本重算，未指定�
   const report = JSON.parse(raw) as { baselineCommit: string | null; results: BenchmarkRow[] };
   assert.equal(report.baselineCommit, null);
   assert.deepEqual(report.results.map(r => r.id), [
-    'depth-vwap', 'read-view-warm', 'candles-new-source', 'candles-warm', 'funding-first-scan',
+    'depth-vwap', 'read-view-full', 'read-view-204', 'read-view-204-rotate', 'read-view-gzip', 'candles-new-source', 'candles-warm', 'funding-first-scan',
     'funding-warm', 'options-batch-kernel', 'table-format', 'svg-projection', 'mev-ranking',
     'varlighter-grid', 'apyx-backfill',
   ]);
@@ -170,7 +170,8 @@ test('独立运行覆盖各模块，统计可由原始样本重算，未指定�
     assert.equal(row.baseline, null);
     assert.equal(row.medianSpeedup, null);
     assert.equal(row.validation, row.id === 'svg-projection' ? 'geometry-invariants' : 'fixture-and-repeatability');
-    if (row.id === 'options-batch-kernel') assert.equal(row.scope, 'standalone');
+    if (row.id.startsWith('read-view-')) assert.equal(row.opsPerBatch, 100_000);
+    if (row.id === 'options-batch-kernel' || row.id === 'read-view-gzip') assert.equal(row.scope, 'standalone');
     const { samplesMs, totalMs, opsPerSecond, p50Ms, p99Ms } = row.current;
     assert.equal(samplesMs.length, 4);
     assert.equal(totalMs, samplesMs.reduce((sum, n) => sum + n, 0));
@@ -179,6 +180,17 @@ test('独立运行覆盖各模块，统计可由原始样本重算，未指定�
     const sorted = [...samplesMs].sort((a, b) => a - b);
     assert.ok(Math.abs(p50Ms - (sorted[1] + sorted[2]) / 2) <= Number.EPSILON * p50Ms);
   }
+});
+
+test('读视图专项仅测全量、未变化与已压缩命中，未提供对照不计算倍数', async () => {
+  const { runAuditBenchmarkSuite } = await import(pathToFileURL(BENCH_SCRIPT).href);
+  const { results }: { results: BenchmarkRow[] } = await runAuditBenchmarkSuite({ readViewOnly: true, batches: 2 });
+  assert.deepEqual(results.map(row => [row.id, row.scope, row.medianSpeedup]), [
+    ['read-view-full', 'module', null],
+    ['read-view-204', 'module', null],
+    ['read-view-204-rotate', 'module', null],
+    ['read-view-gzip', 'standalone', null],
+  ]);
 });
 
 test('对照测量按 AB/BA 等量执行，结果差异、无效样本与稀疏 P99 均不可放行', async () => {

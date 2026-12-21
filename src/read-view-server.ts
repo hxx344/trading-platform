@@ -92,6 +92,7 @@ interface ImmutableViewMemo {
   text: string;
   version: string | null;
   gzip?: Buffer;
+  rememberGzip?: (zipped: Buffer) => void;
 }
 
 const immutableSnapshots = new WeakMap<object, ImmutableViewMemo | null>();
@@ -144,10 +145,19 @@ export interface ReadViewReply {
   rememberGzip?: (zipped: Buffer) => void;
 }
 
+// The HTTP callback can outlive the current route version. Capture only the
+// original version and its immutable memo, never a request or response.
+function gzipWriter(version: string, memo?: ImmutableViewMemo) {
+  return (zipped: Buffer) => {
+    if (memo) memo.gzip = zipped;
+    setVersionGzip(version, zipped);
+  };
+}
+
 export function readViewReply(cache: ReadViewCache, key: string, known: string, body: unknown): ReadViewReply {
-  const isObj = body !== null && typeof body === 'object';
-  const tracked = isObj && immutableSnapshots.has(body);
-  let memo = tracked ? immutableSnapshots.get(body) : undefined;
+  // null is marked but not serialized yet. Undefined means mutable.
+  const snapshot = body !== null && typeof body === 'object' ? body : undefined;
+  let memo = snapshot ? immutableSnapshots.get(snapshot) : undefined;
   let text: string;
   let version: string | null | undefined;
   if (memo) {
@@ -158,7 +168,7 @@ export function readViewReply(cache: ReadViewCache, key: string, known: string, 
   }
   const headers: Record<string, string> = {};
   if (!text || text.length > MAX_VIEW_LENGTH) {
-    if (tracked && !memo) immutableSnapshots.set(body, { text, version: null });
+    if (snapshot && memo === null) immutableSnapshots.set(snapshot, { text, version: null });
     cache.delete(key);
     return { status: 200, text, headers };
   }
@@ -166,9 +176,9 @@ export function readViewReply(cache: ReadViewCache, key: string, known: string, 
   if (version === undefined || version === null) {
     version = latest?.text === text ? latest.version :
       readVersion(createHash('sha256').update(text).digest('hex'), text.length);
-    if (tracked) {
+    if (snapshot && memo === null) {
       memo = { text, version };
-      immutableSnapshots.set(body, memo);
+      immutableSnapshots.set(snapshot, memo);
     }
   }
   headers[READ_VERSION] = version;
@@ -179,16 +189,11 @@ export function readViewReply(cache: ReadViewCache, key: string, known: string, 
     const patch = viewDelta(baseline.text, text);
     if (patch !== undefined) { headers[READ_BASE] = known; return { status: 200, text: patch, headers }; }
   }
-  const resolvedVersion = version;
-  const cachedGzip = memo?.gzip ?? getVersionGzip(resolvedVersion);
   return {
     status: 200,
     text,
     headers,
-    ...(cachedGzip ? { gzip: cachedGzip } : {}),
-    rememberGzip(zipped: Buffer) {
-      if (memo) memo.gzip = zipped;
-      setVersionGzip(resolvedVersion, zipped);
-    },
+    gzip: memo?.gzip ?? getVersionGzip(version),
+    rememberGzip: memo ? (memo.rememberGzip ??= gzipWriter(version, memo)) : gzipWriter(version),
   };
 }

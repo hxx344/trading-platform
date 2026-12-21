@@ -1,5 +1,5 @@
-// Offline microbenchmarks. --baseline-dir must point to a trusted, clean local
-// checkout of v0.345.1 with dependencies installed. CI can also run without it.
+// Offline microbenchmarks. Use a trusted, clean checkout of v0.345.1 with
+// dependencies installed. --read-view-only also accepts v0.346.1 for gzip hits.
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
@@ -7,6 +7,7 @@ import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { parseArgs } from 'node:util';
+import { gzipSync, gunzipSync } from 'node:zlib';
 import { FUNDING_ARB_STEP_MS, FUNDING_ARB_VENUE_IDS, fundingArbBucketFloor, round6 } from '../src/funding-arb/types.ts';
 import { FACTORIES, KIND_V2, KIND_V3, KIND_V4, MAINNET_DEX_ROUTERS, UNISWAP_V4_POOL_MANAGER, USDC, WETH } from '../src/mev/chain.ts';
 import { black76Greeks, black76Price, solveOptionChainIvGreeksBatch } from '../src/options/iv-math.ts';
@@ -15,7 +16,8 @@ import { DEFAULT_GLOBAL } from '../src/varlighter/strategy.ts';
 import { readRequest } from '../tools/varlighter/backtest.ts';
 import { STATE_FILE, sampleFile, sourceCache } from '../tools/varlighter/cache.ts';
 
-const baselineCommit = 'ad9a472061cf3b80eff54d8d42ad6ad0a13610ae';
+const auditBaseline = 'ad9a472061cf3b80eff54d8d42ad6ad0a13610ae';
+const readViewBaseline = '524e52257fcef04ea1f3110758a1a8ac2da67927';
 const root = resolve(import.meta.dirname, '..');
 const load = (dir, file) => import(pathToFileURL(join(dir, file)).href);
 
@@ -108,7 +110,9 @@ function orderbook() {
   };
 }
 
-function readView() {
+// Measure the negotiated module reply, excluding HTTP and compression. '1'
+// requests a full body. Only a matching client version can receive a 204.
+function readView(mode, pairedGzip = false) {
   const snapshotRows = Array.from({ length: 600 }, (_, i) => ({
     symbol: `TOKEN${i}USDT`,
     venueLong: 'binance',
@@ -119,23 +123,56 @@ function readView() {
     openInterestUsd: `${1_500_000 + i * 1_000}`,
     updatedAt: 1_700_000_000_000 + i * 100,
   }));
+  const ops = 100_000;
+  const rotation = mode === '204-rotate';
+  const unchanged = mode === '204' || rotation, zipped = mode === 'gzip';
+  // Keep the gzip version separate even across repeated runs in one process.
+  const body = zipped ? { rows: snapshotRows, compressed: true } : { rows: snapshotRows };
+  const expected = JSON.stringify(body);
   return {
-    id: 'read-view-warm', ops: 100,
+    id: 'read-view-' + mode, ops,
+    scope: zipped && !pairedGzip ? 'standalone' : 'module',
     async setup(dir) {
       const { markImmutableView, readViewReply } = await load(dir, 'src/read-view-server.ts');
-      const { ReadViewCache } = await load(dir, 'src/read-view.ts');
+      const { ReadViewCache, READ_VERSION, READ_BASE } = await load(dir, 'src/read-view.ts');
       const cache = new ReadViewCache();
-      const view = markImmutableView({ rows: structuredClone(snapshotRows) });
-      return { execute: () => Array.from({ length: 100 }, () => {
-        const { status, text, headers } = readViewReply(cache, 'fixture', '', view);
-        return { status, text, headers };
-      }) };
+      const status = unchanged ? 204 : 200;
+      // Rotate eight independent keys and versions as a control for the single-key LRU path.
+      const cases = Array.from({ length: rotation ? 8 : 1 }, (_, index) => {
+        const payload = rotation ? { ...body, page: index } : body;
+        const view = markImmutableView(structuredClone(payload));
+        const key = 'GET:/api/var-screener/screen?page=' + index;
+        const first = readViewReply(cache, key, '1', view);
+        assert.equal(first.status, 200);
+        assert.equal(first.text, JSON.stringify(payload));
+        const version = first.headers[READ_VERSION];
+        assert.ok(version);
+        const known = unchanged ? version : '1';
+        const compressed = zipped ? gzipSync(first.text, { level: 4 }) : undefined;
+        if (compressed) first.rememberGzip(compressed);
+        return { view, key, version, known, compressed, text: unchanged ? '' : first.text };
+      });
+      assert.equal(new Set(cases.map(c => c.version)).size, cases.length);
+      return { execute() {
+        let reply;
+        for (let i = 0; i < ops; i++) {
+          const { view, key, version, known, compressed, text } = cases[i % cases.length];
+          reply = readViewReply(cache, key, known, view);
+          if (reply.status !== status || reply.text !== text || reply.headers[READ_VERSION] !== version
+            || reply.headers[READ_BASE] !== undefined || reply.gzip !== compressed) {
+            throw new Error('Unexpected negotiated read view at iteration ' + i);
+          }
+        }
+        // Retain one reply for the untimed cross-check without copying a large array.
+        return { status: reply.status, text: reply.text, headers: reply.headers,
+          gzip: reply.gzip && new Uint8Array(reply.gzip.buffer, reply.gzip.byteOffset, reply.gzip.length) };
+      } };
     },
-    verify(results) {
-      for (const result of results) {
-        assert.equal(result.status, 200);
-        assert.equal(result.text, JSON.stringify({ rows: snapshotRows }));
-      }
+    verify(result) {
+      assert.equal(result.status, unchanged ? 204 : 200);
+      assert.equal(result.text, unchanged ? '' : expected);
+      if (zipped) assert.equal(gunzipSync(result.gzip).toString(), expected);
+      else assert.equal(result.gzip, undefined);
     },
   };
 }
@@ -542,17 +579,23 @@ async function backfill(dir) {
   }
 }
 
-export async function runAuditBenchmarkSuite({ baselineDir, batches = 8 } = {}) {
+export async function runAuditBenchmarkSuite({ baselineDir, batches = 8, readViewOnly = false } = {}) {
   assert.ok(Number.isInteger(batches) && batches >= 2 && batches <= 1000);
   const dirs = [root];
+  let baselineCommit = null;
   if (baselineDir) {
     const git = (...args) => execFileSync('git', ['-C', baselineDir, ...args], { encoding: 'utf8' }).trim();
-    assert.equal(git('rev-parse', 'HEAD'), baselineCommit, 'Expected v0.345.1');
+    baselineCommit = git('rev-parse', 'HEAD');
+    assert.ok(baselineCommit === auditBaseline || (readViewOnly && baselineCommit === readViewBaseline),
+      'Expected v0.345.1, or v0.346.1 with --read-view-only');
     assert.equal(git('status', '--porcelain'), '', 'Baseline checkout must be clean');
     dirs.push(resolve(baselineDir));
   }
-  const scenarios = [
-    orderbook(), readView(), candleWindow(true), candleWindow(false), funding(true), funding(false),
+  const readScenarios = [
+    readView('full'), readView('204'), readView('204-rotate'), readView('gzip', baselineCommit === readViewBaseline),
+  ];
+  const scenarios = readViewOnly ? readScenarios : [
+    orderbook(), ...readScenarios, candleWindow(true), candleWindow(false), funding(true), funding(false),
     optionsKernel(), webTable(), svg(), mev(),
     { id: 'varlighter-grid', ops: 200, setup: grid, verify: rows => assert.equal(rows.length, 200) },
     { id: 'apyx-backfill', ops: 16384, setup: backfill, verify(result) {
@@ -564,17 +607,17 @@ export async function runAuditBenchmarkSuite({ baselineDir, batches = 8 } = {}) 
   for (const scenario of scenarios) {
     results.push(await measure(scenario, scenario.scope === 'standalone' ? [root] : dirs, batches));
   }
-  return { baselineCommit: baselineDir ? baselineCommit : null, batches, node: process.version, results };
+  return { baselineCommit, batches, node: process.version, results };
 }
 
 if (import.meta.main) {
   const { values } = parseArgs({ options: {
-    json: { type: 'boolean' }, 'baseline-dir': { type: 'string' }, batches: { type: 'string' },
+    json: { type: 'boolean' }, 'baseline-dir': { type: 'string' }, 'read-view-only': { type: 'boolean' }, batches: { type: 'string' },
   } });
-  const report = await runAuditBenchmarkSuite({ baselineDir: values['baseline-dir'], batches: Number(values.batches ?? 8) });
+  const report = await runAuditBenchmarkSuite({ baselineDir: values['baseline-dir'], readViewOnly: values['read-view-only'], batches: Number(values.batches ?? 8) });
   if (values.json) console.log(JSON.stringify(report));
   else {
-    console.log('离线微基准，耗时单位 ms/批。仅等价输出列出相对 v0.345.1 的中位数倍数。');
+    console.log('离线微基准，耗时单位 ms/批。仅对等价输出报告中位数倍数。对照提交', report.baselineCommit ?? '无');
     console.table(report.results.map(r => ({
       id: r.id, ops: r.opsPerBatch, validation: r.validation, samples: report.batches,
       p50: r.current.p50Ms, p99: r.current.p99Ms, baselineP50: r.baseline?.p50Ms, speedup: r.medianSpeedup,

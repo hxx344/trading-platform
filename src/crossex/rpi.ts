@@ -1422,6 +1422,10 @@ export async function executeMaker(rt: Runtime, initialPrice: Pricing, initialGu
         requireCoveredTrades(s);
         return true;
       }
+      // A first trade can also be delayed until after this maker settles.
+      if (!recovering && verified?.terminal && verified.status === 'FILLED') {
+        fast?.requireFullTrades(verified, s.pendingAt ?? placedAt);
+      }
       return false;
     }
 

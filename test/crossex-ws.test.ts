@@ -103,11 +103,11 @@ async function exchange(t: TestContext, commits?: number[], extraOptions?: Parti
       result: { s: symbol(v), ts: at, b: bids, a: asks } });
     publicWs.push({ event: 'update', channel: 'mark_price', time_ms: at, result: { s: symbol(v), mp: '10' } });
   }
-  function fill(o: Row, filled: string, at = Date.now()) {
+  function fill(o: Row, filled: string, at = Date.now(), average?: string) {
     const v = o.exchange_type as LegacyVenue;
     const change = new D(filled).minus(o.executed_qty).times(o.side === 'BUY' ? 1 : -1);
     qty[v] = new D(qty[v]).plus(change).toFixed();
-    const fillPrice = o.price ?? (o.side === 'BUY' ? depth(v).asks[0][0] : depth(v).bids[0][0]);
+    const fillPrice = average ?? o.price ?? (o.side === 'BUY' ? depth(v).asks[0][0] : depth(v).bids[0][0]);
     Object.assign(o, { state: filled === o.qty ? 'FILLED' : 'PARTIALLY_FILLED', executed_qty: filled,
       executed_avg_price: fillPrice, update_time: String(at) });
     if (v === 'GATE') {
@@ -1842,7 +1842,9 @@ for (const when of ['early-zero', 'late-loss', 'late-zero', 'early-gap']) {
 for (const event of ['first', 'second', 'split', 'paired', 'duplicate', 'changed', 'excess', 'wrong-id', 'missing',
   'future', 'future-delay', 'missing-id', 'only-no-id', 'damaged-copy', 'price', 'error', 'low', 'identity', 'stop', 'disconnect',
   'conflict', 'timeout', 'unknown', 'paired-over', 'paired-before', 'late-cost', 'late-clean',
-  'early-order', 'sliced', 'sliced-cost', 'late-missing-cost', 'next-bad', 'next-good']) {
+  'early-order', 'sliced', 'sliced-cost', 'late-missing-cost', 'next-bad', 'next-good',
+  'paired-split-conflict', 'paired-split-ok', 'paired-price', 'next-order-bad', 'next-order-good',
+  'next-first-bad', 'next-first-good']) {
   test('KORU 满成逐笔与资金补读并发 ' + event, { timeout: 8000 }, async t => {
     t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
     const f = await exchange(t, undefined, event === 'timeout' ? {
@@ -1868,11 +1870,13 @@ for (const event of ['first', 'second', 'split', 'paired', 'duplicate', 'changed
         t.mock.timers.tick(2600);
         f.publish('BINANCE');
       }
-      f.fill(o, o.qty, Date.now() - (event === 'early-order' ? 1050 : 0));
+      f.fill(o, o.qty, Date.now() - (event === 'early-order' ? 1050 : 0),
+        event === 'paired-price' ? new D(o.price).minus('0.001').toFixed() : undefined);
       const trade = {
         user_id: uid, order_id: o.order_id, text: o.text, symbol: o.symbol, side: o.side, transaction_id: '900002',
-        qty: event === 'paired' || event === 'paired-before' ? '130' :
-          event === 'split' || event.startsWith('late-') || event.startsWith('next-') || event === 'sliced-cost' ? '80' : o.qty,
+        qty: event === 'paired' || event === 'paired-before' || event === 'paired-price' ? '130' :
+          event === 'split' || event.startsWith('late-') || event.startsWith('next-') || event.startsWith('paired-split') ||
+          event === 'sliced-cost' ? '80' : o.qty,
         price: o.executed_avg_price, create_time: String(Date.now()),
       };
       f.hooks.beforeAccount = async () => {
@@ -1883,14 +1887,20 @@ for (const event of ['first', 'second', 'split', 'paired', 'duplicate', 'changed
           if (event === 'missing') trade.price = '';
           if (event === 'only-no-id') trade.transaction_id = '';
           if (event === 'paired-before') trade.create_time = String(Date.now() - 2);
+          if (event.startsWith('paired-split')) {
+            if (event === 'paired-split-ok') trade.qty = '70';
+            trade.create_time = String(Date.now() - 1);
+          }
           if (event === 'price') trade.price = new D(trade.price).minus('0.001').toFixed();
           if (event.startsWith('future')) trade.create_time = String(Date.now() + 1001);
-          f.push('usertrades', event === 'error' ? { ...trade, error: 'bad' } : trade);
+          if (!event.startsWith('next-first')) f.push('usertrades', event === 'error' ? { ...trade, error: 'bad' } : trade);
+          if (event.startsWith('paired-split')) f.push('usertrades', { ...trade, transaction_id: '900003',
+            create_time: o.update_time, qty: event === 'paired-split-ok' ? '130' : '120' });
           if (event === 'future-delay') t.mock.timers.tick(10);
           if (event === 'missing-id') f.push('usertrades', { ...trade, transaction_id: '', qty: '0.1' });
           if (event === 'damaged-copy') f.push('usertrades', { ...trade, price: '' });
           if (event === 'duplicate') f.push('usertrades', trade);
-          if (event === 'split') f.push('usertrades', { ...trade, transaction_id: '900003', qty: '120' });
+          if (event === 'split' || event.startsWith('next-order')) f.push('usertrades', { ...trade, transaction_id: '900003', qty: '120' });
           if (event === 'excess') f.push('usertrades', { ...trade, transaction_id: '900003', qty: '0.1' });
         }
         if (reads === 2) {
@@ -1934,26 +1944,29 @@ for (const event of ['first', 'second', 'split', 'paired', 'duplicate', 'changed
       assert.deepEqual(markets, ['200']);
       const g = f.orders[0];
       f.flags.onMaker = next => {
-        f.push('usertrades', { user_id: uid, order_id: g.order_id, text: g.text, symbol: g.symbol, side: g.side,
-          transaction_id: '900003', qty: '120', create_time: g.update_time,
-          price: event === 'next-bad' ? new D(g.executed_avg_price).minus('0.001').toFixed() : g.executed_avg_price });
-        if (event === 'next-good') f.fill(next, next.qty);
+        if (event.startsWith('next-order')) {
+          f.push('order', { ...g, state: 'PARTIALLY_FILLED', executed_qty: event === 'next-order-good' ? '80' : '70' });
+        } else f.push('usertrades', { user_id: uid, order_id: g.order_id, text: g.text, symbol: g.symbol, side: g.side,
+          transaction_id: '900003', qty: event.startsWith('next-first') ? '200' : '120', create_time: g.update_time,
+          price: event.endsWith('-bad') ? new D(g.executed_avg_price).minus('0.001').toFixed() : g.executed_avg_price });
+        if (event.endsWith('-good')) f.fill(next, next.qty);
+        else setTimeout(() => { if (next.state === 'OPEN') f.fill(next, next.qty); }, 200);
       };
       t.mock.timers.tick(5000);
       f.publish('GATE'); f.publish('BINANCE');
       await f.service.tick();
       const after = f.ledger().job!;
-      assert.equal(after.done, event === 'next-good' ? '400' : '200', after.message);
-      if (event === 'next-bad') {
+      assert.equal(after.done, event.endsWith('-good') ? '400' : '200', after.message);
+      if (event.endsWith('-bad')) {
         assert.notEqual(after.status, 'running');
         assert.equal(f.orders[2].state, 'CANCELLED');
         assert.equal(f.dispatched.length, 3);
       }
-    } else if (['first', 'second', 'split', 'paired', 'duplicate', 'late-clean', 'sliced'].includes(event)) {
+    } else if (['first', 'second', 'split', 'paired', 'paired-split-ok', 'duplicate', 'late-clean', 'sliced'].includes(event)) {
       assert.equal(j.status, 'running', j.message);
       assert.equal(j.done, event === 'first' ? '3303.7' : '200');
       assert.equal(j.batches, 1);
-      assert.deepEqual(markets, event === 'paired' ? ['70', '130'] : event === 'sliced' ? ['100', '100'] : ['200']);
+      assert.deepEqual(markets, event.startsWith('paired') ? ['70', '130'] : event === 'sliced' ? ['100', '100'] : ['200']);
       const target = event === 'first' ? '4303.7' : '200';
       assert.deepEqual(s.owned, { GATE: target, BINANCE: '-' + target, OKX: '0' });
       assert.ok(!j.pending && !j.ioc && !j.pendingHedge && !s.pendingConflict);

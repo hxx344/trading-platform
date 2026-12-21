@@ -92,7 +92,7 @@ const UPBIT_ERROR_COOLDOWN_MS = 30_000;
 const UPBIT_RATE_LIMIT_COOLDOWN_MS = 60_000;
 const UPBIT_GEO_BLOCK_COOLDOWN_MS = 15 * 60_000;
 const GATE_CONTRACT_CACHE_TTL_MS = 3_600_000;
-const LOG_RATE_LIMIT_RE = /rate[\s-]*limit|too many requests|quota|compute unit|cu\/s|requests? per|throttl|429/i;
+const LOG_RATE_LIMIT_RE = /rate[\s-]*limit|too many requests|quota|compute unit|cu\/s|requests? per|throttl|\b429\b/i;
 const LOG_RANGE_LIMIT_RE = /超过上限|more than \d+|query returned more than|too many results|log response size|response size|response_limit|payload too large|block range|max block range|range is too (?:wide|large)|exceed(?:s|ed)? (?:max |maximum )?(?:block|log|result|response|query|range)|too large|max results/i;
 
 class LogChunkLimitError extends Error {}

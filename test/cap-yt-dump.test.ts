@@ -1451,7 +1451,7 @@ test('审查回归 P2-2/P2-4：Upbit 慢响应以请求起点 t0 锚定；CAP �
         return new Response(JSON.stringify({
           jsonrpc: '2.0',
           id: 1,
-          error: { code: -32005, message: 'query returned more than 10000 results' },
+          error: { code: -32005, message: 'query returned more than 10000 results. Try with this block range [0x1971426, 0x1971429].' },
         }), { status: 200, headers: { 'content-type': 'application/json' } });
       }
       const logs = fromB <= 26_681_005 && toB >= 26_681_005

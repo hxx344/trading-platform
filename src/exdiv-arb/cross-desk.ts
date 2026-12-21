@@ -9,7 +9,7 @@ import { autoEntryTerms } from './calendar.ts';
 import { readBoundedText } from './koru-monitor.ts';
 import type { ExDivStore } from './store.ts';
 import { sanitizeErrorText, type ExDivAutoRule, type ExDivEvent } from './types.ts';
-import { baseOf, isQQ, matchRoutes, navTarget, priceRoute, requiredNavDay, type CloseNav, type Route, type RoutePrice } from './cross-pricing.ts';
+import { baseOf, entryWindow, isQQ, matchRoutes, navTarget, priceRoute, requiredNavDay, type CloseNav, type Route, type RoutePrice } from './cross-pricing.ts';
 
 export interface Candidate extends Route { price: RoutePrice | null; reason: string | null }
 export interface CrossDeskView {
@@ -98,14 +98,15 @@ export function createCrossDesk(store: ExDivStore, get: CrossBridge, now: () => 
     return priceRoute(r, e, store.getSettings(), rule, now(), { market: { gate: a, short: b }, index,
       ...(nav ? { nav } : {}), ...(fx ? { fx } : {}) }, budget, fixed, fixedIndex);
   }
-  function view(forAlert = false): CrossDeskView {
+  function view(alertEvent?: string): CrossDeskView {
     const settings = store.getSettings(), state = get()?.readonlyState(), job = state?.job;
     const owner = state?.dividendPosition ?? job?.plan;
     const m = owner?.dividendMandate, pair = owner?.pair;
     const rows: Candidate[] = [];
     for (const e of store.listEvents()) {
+      if (alertEvent && alertEvent !== e.id) continue;
       const ruleForManual = ruleFor(e);
-      const auth = forAlert ? ruleForManual?.crossAuthorization : undefined;
+      const auth = alertEvent ? ruleForManual?.crossAuthorization : undefined;
       for (const r of currentRoutes(e)) {
         const rule = auth?.route === r.key ? ruleFor(e, r.key, auth.token) : ruleForManual;
         try {
@@ -221,7 +222,9 @@ export function createCrossDesk(store: ExDivStore, get: CrossBridge, now: () => 
     if (state.working || state.commanding || state.bindingVersion !== auth.binding) return;
     const own = m?.token === auth.token && parent && (parent.status === 'completed' || parent.status === 'stopped');
     const lock = 'cross-owner/' + auth.token;
-    if (!own && store.getMeta(lock)) return;
+    // 归属持仓记录最后一次开仓的父序号。只有它与已交接的开仓精确对应，才可再消费一次授权。
+    const expected = own ? (m.parentId ?? 'first') + '-open' : null;
+    if (store.getMeta(lock) !== expected) return;
     if (own && parent.plan.action === 'close' && parent.plan.dividendMandate?.token === auth.token) return;
     const closing = own && now() >= m.exitAt;
     if (own && !closing && (parent.plan.action !== 'open' || parent.status !== 'completed')) return;
@@ -230,7 +233,7 @@ export function createCrossDesk(store: ExDivStore, get: CrossBridge, now: () => 
       now() >= event.cutoffUtcMs - rule.entryStopBeforeMinutes * 60000 ||
       (own && (m.cumulative >= rule.maxTotalNotionalUsd || now() - parent.updatedAt < (rule.sliceCooldownSeconds ?? 0) * 1000)))) return;
     const seq = (parent?.id ?? 'first') + (closing ? '-exit' : '-open');
-    if (store.getMeta(lock) === seq) return;
+    if (expected === seq) return;
     let action: string | null = null, error: string | null = null;
     try {
       const start = async () => {
@@ -245,7 +248,13 @@ export function createCrossDesk(store: ExDivStore, get: CrossBridge, now: () => 
       const p = await start();
       if (signal.aborted || cx.readonlyState().job?.id !== parent?.id) return;
       // 一次授权只接续自身已完成批次。跨库间隙、拒绝或未知回执均不得重建新编号。
-      store.setMeta(lock, seq);
+      const reserved = store.transaction(() => {
+        if (store.getMeta(lock) !== expected || store.getAutoRuleByEvent(rule.eventId)?.crossAuthorization?.token !== auth.token)
+          return false;
+        store.setMeta(lock, seq);
+        return true;
+      });
+      if (!reserved) return;
       const receipt = await cx.command('start', { requestId: 'exdiv-' + auth.token + '-' + seq,
         confirm: true, previewId: p.previewId, mode: 'fok' }, subject);
       action = 'CrossEx 已受理' + (closing ? '退出 ' : '开仓 ') + receipt.jobId;
@@ -255,23 +264,22 @@ export function createCrossDesk(store: ExDivStore, get: CrossBridge, now: () => 
       store.updateAutoRuleStatus(rule.eventId, { lastAction: action, lastError: error, lastEvaluatedAt: now() });
     }
   }
-  async function evaluate(ids: Set<string>, rules: ExDivAutoRule[], signal: AbortSignal) {
+  async function evaluate(id: string, rules: ExDivAutoRule[], signal: AbortSignal) {
     const settings = store.getSettings();
     if (settings.alertOpportunityEnabled && !legacyBlocked()) {
-      const seen = new Set<string>();
-      for (const r of view(true).rows) {
+      for (const r of view(id).rows) {
         const p = r.price;
-        if (!ids.has(r.eventId) || !p || r.reason || seen.has(r.eventId) || p.expiresAt <= now() || p.netBp < settings.alertMinNetYieldBp) continue;
-        seen.add(r.eventId);
+        if (!p || r.reason || p.expiresAt <= now() || p.netBp < settings.alertMinNetYieldBp) continue;
         const label = (leg: LegSpec) => leg.symbol + (leg.side === 'SHORT' ? ' 空' : ' 多');
         alert('cx-opp:' + r.eventId + ':' + p.deadline,
           '【除息 · CrossEx 入场】' + label(r.pair.legA) + ' ' + p.a.shares + ' / ' + label(r.pair.legB) + ' ' + p.b.shares +
           ' 股，资金费成本 $' + p.fundingUsd.toFixed(2) + '，预计净收益 $' + p.netUsd.toFixed(2) +
           '（' + p.netBp.toFixed(1) + ' bp），压力盈亏比 ' + p.rewardRisk.toFixed(2) + '，截止 ' +
           new Date(p.deadline).toISOString() + '，需复核专户与实时盘口', p.expiresAt);
+        break;
       }
     }
-    for (const r of rules) if (!signal.aborted && ids.has(r.eventId)) await auto(r, signal);
+    for (const r of rules) if (!signal.aborted && r.eventId === id) await auto(r, signal);
   }
   async function refresh(signal: AbortSignal) {
     if (running || signal.aborted) return;
@@ -299,18 +307,18 @@ export function createCrossDesk(store: ExDivStore, get: CrossBridge, now: () => 
       }
       error = null;
       const next = new Map<string, Route[]>(), legs = new Map<string, LegSpec>();
-      const prioritized = new Map(rules.map(r => [r.eventId, r.entryLeadMinutes]));
-      const at = now();
-      const priority = (e: ExDivEvent) => {
-        const lead = prioritized.get(e.id) ?? 180;
-        if (e.cutoffUtcMs <= at + lead * 60000) return prioritized.has(e.id) ? 0 : 1;
-        return isQQ(e) ? 2 : 3;
-      };
-      for (const e of events.sort((x, y) => priority(x) - priority(y) || x.cutoffUtcMs - y.cutoffUtcMs)) {
+      const at = now(), settings = store.getSettings();
+      const schedule: { id: string; routes: Route[]; deadline: number; cutoff: number }[] = [];
+      for (const e of events) {
         let routes: Route[];
         try { routes = matchRoutes(e, catalog); }
         catch { error = '部分旧事件配比格式不兼容，请将对冲倍数调整至 8 位小数以内'; continue; }
         next.set(autoEntryTerms(e) + e.id, routes);
+        if (!routes.length) continue;
+        const rule = ruleFor(e);
+        const deadlines = routes.map(r => entryWindow(e, settings, rule, r.kind === 'carry'))
+          .filter(w => w.lead <= at && at < w.deadline).map(w => w.deadline);
+        schedule.push({ id: e.id, routes, deadline: Math.min(...deadlines), cutoff: e.cutoffUtcMs });
         for (const r of routes) for (const leg of [r.pair.legA, r.pair.legB]) legs.set(quoteKey(leg), leg);
       }
       directoryUntil = until;
@@ -324,37 +332,25 @@ export function createCrossDesk(store: ExDivStore, get: CrossBridge, now: () => 
           if (q && !signal.aborted) fresh.set(quoteKey(leg), q);
         } catch { /* 单源失败，清除对应组合 */ }
       };
-      // 按事件分组发布。每组报价齐备立即检查触发，慢的远期标的不阻塞已就绪的近端组合。
-      const groups: { priority: number; ids: Set<string>; legs: Map<string, LegSpec>; nav: boolean; fx: boolean }[] = [];
-      for (const event of events) {
-        const routes = currentRoutes(event);
-        if (!routes.length) continue;
-        const rank = priority(event);
+      // 同一事件内并发去重，事件之间按实际截止顺序串行提交，互不等待远期标的。
+      schedule.sort((a, b) => a.deadline - b.deadline || a.cutoff - b.cutoff);
+      for (const { id, routes } of schedule) {
+        if (routes.some(r => r.kind === 'dual')) await navRead;
+        if (routes.some(r => r.kind === 'C')) rates = await fxRead;
+        if (signal.aborted) return;
         const batch = new Map<string, LegSpec>();
         for (const r of routes) for (const l of [r.pair.legA, r.pair.legB]) batch.set(quoteKey(l), l);
-        const prev = groups.at(-1);
-        const needsNav = routes.some(r => r.kind === 'dual'), needsFx = routes.some(r => r.kind === 'C');
-        const group = prev && prev.priority === rank && prev.nav === needsNav && prev.fx === needsFx && prev.legs.size + batch.size <= 12
-          ? prev : { priority: rank, ids: new Set<string>(), legs: new Map<string, LegSpec>(), nav: needsNav, fx: needsFx };
-        if (prev !== group) groups.push(group);
-        group.ids.add(routes[0]!.eventId);
-        for (const [key, l] of batch) group.legs.set(key, l);
-      }
-      for (const group of groups) {
-        if (group.nav) await navRead;
-        if (group.fx) rates = await fxRead;
-        if (signal.aborted) return;
-        await Promise.all([...group.legs.values()].map(async leg => {
+        await Promise.all([...batch.values()].map(async leg => {
           fresh.delete(quoteKey(leg));
           await load(leg);
         }));
         if (signal.aborted) return;
-        for (const key of group.legs.keys()) {
+        for (const key of batch.keys()) {
           const q = fresh.get(key);
           if (q) quotes.set(key, q);
           else quotes.delete(key);
         }
-        await evaluate(group.ids, rules, signal);
+        await evaluate(id, rules, signal);
       }
       quotes = fresh;
     } catch (err) {

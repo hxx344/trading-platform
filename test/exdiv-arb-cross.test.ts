@@ -16,7 +16,7 @@ import type { CatalogItem, LegSpec, Order, Venue, Account, Intent } from '../src
 import type { Quote } from '../src/crossex/market.ts';
 import { openCrossEx } from '../src/crossex/service.ts';
 import { parsePairConfig, pairKey, DEFAULT_REBALANCE_CONFIG } from '../src/crossex/pair.ts';
-import { closeWindow } from '../src/crossex/rebalance.ts';
+import { closeWindow, computeRebalanceMetrics } from '../src/crossex/rebalance.ts';
 
 const now = Date.parse('2026-12-22T23:01Z');
 const e = { ...buildSeedEvents(now).find(x => x.leg1.symbol === 'SQQQUSDT')!,
@@ -135,6 +135,7 @@ async function fixture(t: TestContext, start = now, initialNav = 40) {
     if (hooks.exitStep) for (const q of [gate, short]) q.rule!.min = q.rule!.step = hooks.exitStep;
     if (sent.length && hooks.shift === 'mark') gate.mark = '52';
     if (sent.length && hooks.shift === 'step') short.rule!.step = '1';
+    if (hooks.shift === 'early') short.rule!.step = '0.1';
     if (sent.length && hooks.shift === 'bid') Object.assign(short,
       { bid: '51', ask: '51.01', bids: [['51', '5000']], asks: [['51.01', '5000']] });
     if (hooks.move) Object.assign(gate, { indexPrice: '38', mark: '38', bid: '37.99', ask: '38.01',
@@ -188,7 +189,7 @@ async function fixture(t: TestContext, start = now, initialNav = 40) {
     maxTotalNotionalUsd: 2000, exitAfterCutoffMinutes: 15, confirmUnverifiedExemption: false,
     lastAction: null, lastError: null, lastEvaluatedAt: null, updatedAt: clock };
   const authorize = () => store.upsertAutoRule({ ...rule, crossAuthorization: desk.authorize(e, { ...body, token: '' }) });
-  return { cx, store, dir, hooks, alerts, desk, preview, submit, body, sent, refresh, rule, authorize, advance(t: number) { clock = t; } };
+  return { cx, store, dir, account, hooks, alerts, desk, preview, submit, body, sent, refresh, rule, authorize, advance(t: number) { clock = t; } };
 }
 
 test('真实账本桥接只认本会话，目录失效、设置变更及发单瞬间撤权阻断首腿', async t => {
@@ -423,6 +424,24 @@ test('已停止的分批自动退出在刷新和后续时钟推进后均不重�
   assert.equal(h.cx.readonlyState().job?.id, job.id);
   assert.equal(h.cx.readonlyState().job?.status, 'stopped');
   assert.equal(h.sent.length, 6);
+
+  const p = await h.cx.preview({ action: 'close', mode: 'fok', short: 'BINANCE', pair: dual.pair, qty: '1', slice: '1',
+    capital: '0', intervalSec: 1, gateLeverage: '5', shortLeverage: '5', feeBps: '5', dividend: '0',
+    spreadBps: '-10000', slippageBps: '35' }, 'session');
+  const manual = await h.cx.command('start', { requestId: 'manual', confirm: true, mode: 'fok', previewId: p.previewId }, 'session');
+  await h.cx.tick();
+  assert.equal(h.sent.length, 8);
+  assert.equal(h.cx.readonlyState().job?.status, 'completed');
+  assert.equal(Number(h.desk.view().job?.a), -18.98);
+  const at = e.cutoffUtcMs + 18 * 60000;
+  h.advance(at);
+  const reopened = openExDivStore(h.dir, () => at);
+  try {
+    const desk = createCrossDesk(reopened, () => h.cx, () => at, () => {}, async () => { throw Error('离线'); });
+    await desk.refresh(new AbortController().signal); await h.cx.tick();
+    assert.equal(h.cx.readonlyState().job?.id, manual.jobId);
+    assert.equal(h.sent.length, 8);
+  } finally { reopened.close(); }
 });
 
 for (const shift of ['mark', 'step']) {
@@ -512,4 +531,82 @@ test('仅绑定本专户的自动规则可凭自身豁免确认触发提醒，�
   await h.refresh();
   assert.equal(h.alerts.length, 1);
   assert.equal(h.cx.readonlyState().job?.status, 'running', h.store.getAutoRuleByEvent(e.id)?.lastError ?? '');
+});
+
+test('退出写锁后 CrossEx 回执未知，后续刷新不得再申请或下单', async t => {
+  const h = await fixture(t);
+  h.authorize(); await h.refresh(); await h.cx.tick();
+  const auth = h.store.getAutoRuleByEvent(e.id)!.crossAuthorization!;
+  let attempts = 0;
+  h.cx.command = async () => { attempts++; throw Error('回执未知'); };
+  h.advance(e.cutoffUtcMs + 16 * 60000);
+  await h.refresh(); await h.refresh(); await h.cx.tick();
+  assert.match(h.store.getMeta('cross-owner/' + auth.token)!, /-exit$/);
+  assert.equal(attempts, 1);
+  assert.equal(h.sent.length, 2);
+});
+
+test('两个已授权的同类 4320 分钟窗口分别取价，远期慢源不拖延近期入场', async t => {
+  const h = await fixture(t);
+  h.store.upsertEvent({ ...e, enabled: false });
+  const far = { ...korea, id: 'far', cutoffUtcMs: korea.cutoffUtcMs + 86400000,
+    leg2: { ...korea.leg2, symbol: 'SLOWUSDT' } };
+  h.store.upsertEvent(far); h.store.upsertEvent(korea);
+  await h.refresh();
+  for (const event of [far, korea]) {
+    const route = matchRoutes(event, all)[0]!;
+    h.hooks.pair = route.pair;
+    h.store.upsertAutoRule({ ...h.rule, id: event.id, eventId: event.id, entryTerms: autoEntryTerms(event),
+      crossAuthorization: h.desk.authorize(event, { ...h.body, token: '', route: route.key, balance: false }) });
+  }
+  h.alerts.length = 0;
+  let observed = false;
+  h.hooks.slow = true;
+  h.hooks.observe = () => {
+    observed = h.alerts.some(a => a.includes('EWY')) &&
+      h.cx.readonlyState().job?.plan.dividendMandate?.eventId === korea.id;
+  };
+  await h.refresh();
+  assert(observed, h.store.getAutoRuleByEvent(korea.id)?.lastError ?? '');
+  assert.equal(h.alerts.length, 1);
+  assert(h.desk.view().rows.filter(r => r.eventId === far.id).every(r => r.reason));
+});
+
+test('报价中途取消不得提醒或提交自动任务', async t => {
+  const h = await fixture(t);
+  h.authorize(); h.alerts.length = 0;
+  const abort = new AbortController();
+  const quoteByLeg = h.cx.dividendQuote;
+  h.cx.dividendQuote = leg => { abort.abort(); return quoteByLeg(leg); };
+  await h.desk.refresh(abort.signal);
+  assert.equal(h.cx.readonlyState().job, null);
+  assert.equal(h.alerts.length, 0);
+});
+
+test('预览后第二腿步长调粗导致股数减少，首腿也不得发出', async t => {
+  const h = await fixture(t);
+  await h.submit();
+  const state = h.cx.readonlyState();
+  assert.equal(state.job?.plan.dividendMandate?.confirmed?.qtyB, '18.34');
+  h.hooks.shift = 'early';
+  await h.cx.tick();
+  assert.equal(h.sent.length, 0);
+  assert.equal(h.cx.readonlyState().job?.status, 'paused');
+});
+
+test('即便旧配置选择减锚腿，净值配平在零容量和不足起订量时也不动 A', async t => {
+  const h = await fixture(t);
+  await h.submit(); await h.cx.tick();
+  const state = h.cx.readonlyState();
+  for (const capacity of ['0', '11']) {
+    const d = data();
+    d.market.short.capacity = capacity;
+    d.market.short.rule!.min = '1';
+    const metrics = computeRebalanceMetrics({ pair: { ...dual.pair, navQtyRatio: '0.95' }, owned: state.owned,
+      ownedBySymbol: state.ownedBySymbol, account: h.account(), market: d.market, now,
+      config: { ...state.rebalance!.config, tierGuard: 'trim_anchor' } });
+    assert(metrics.cappedByRisk, metrics.blockedReason ?? '');
+    assert.equal(metrics.action, 'none');
+    assert.notEqual(metrics.targetLeg, 'legA');
+  }
 });

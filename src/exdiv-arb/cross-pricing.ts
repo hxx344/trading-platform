@@ -108,6 +108,14 @@ function priceLeg(q: Quote, spec: LegSpec, shares: string, fx: number, index: nu
       q.fundingAt! + 120000, q.intervalUntil ?? Infinity, next) };
 }
 
+export function entryWindow(e: ExDivEvent, s: ExDivSettings, rule: ExDivAutoRule | null, carry: boolean) {
+  const lead = e.cutoffUtcMs - (rule?.entryLeadMinutes ?? 180) * 60000;
+  const exitAt = carry ? e.cutoffUtcMs - HOUR : e.cutoffUtcMs + (rule?.exitAfterCutoffMinutes ?? s.defaultExitHoldMinutes) * 60000;
+  const deadline = Math.min(e.cutoffUtcMs - (rule?.entryStopBeforeMinutes ?? 5) * 60000,
+    binanceDividendWindow(e)?.entryDeadline ?? Infinity, carry ? exitAt - 60000 : Infinity);
+  return { lead, deadline, exitAt };
+}
+
 export function priceRoute(r: Route, e: ExDivEvent, s: ExDivSettings, rule: ExDivAutoRule | null, t: number,
   data: QuoteSet, budget: number, fixedQty?: string, fixedIndex?: string) {
   const { pair, kind } = r;
@@ -135,10 +143,7 @@ export function priceRoute(r: Route, e: ExDivEvent, s: ExDivSettings, rule: ExDi
     ...(indexQtyRatio ? { indexQtyRatio: fixedIndex ?? indexQtyRatio } : {}) }, qa,
     new D(a.mark), new D(b.mark), new D(fa), new D(fb), b.rule.step);
   const carry = kind === 'carry';
-  const lead = e.cutoffUtcMs - (rule?.entryLeadMinutes ?? 180) * 60000;
-  const exitAt = carry ? e.cutoffUtcMs - HOUR : e.cutoffUtcMs + (rule?.exitAfterCutoffMinutes ?? s.defaultExitHoldMinutes) * 60000;
-  const deadline = Math.min(e.cutoffUtcMs - (rule?.entryStopBeforeMinutes ?? 5) * 60000,
-    binanceDividendWindow(e)?.entryDeadline ?? Infinity, carry ? exitAt - 60000 : Infinity);
+  const { lead, deadline, exitAt } = entryWindow(e, s, rule, carry);
   const va = priceLeg(a, pair.legA, qa.toFixed(), fa, carry ? (Number(a.ask) + Number(a.bid)) / 2 * fa : ia, t, exitAt, s, e);
   const vb = priceLeg(b, pair.legB, qb.toFixed(), fb, carry ? (Number(b.ask) + Number(b.bid)) / 2 * fb : ib, t, exitAt, s, e);
   const gate = baseCoinOf(pair.legA.symbol) === 'SQQQ' ? e.crossTerms?.gateS : e.crossTerms?.gateT;

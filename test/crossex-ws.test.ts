@@ -1286,6 +1286,149 @@ test('KORU 跨所保证金部分成交后只补对应数量，资产更新与主
   assert.deepEqual(f.orders.map(o => [o.type, o.qty]), [['LIMIT', '10'], ['MARKET', '4'], ['LIMIT', '6'], ['MARKET', '6']]);
 });
 
+test('KORU 部成复查 199.5 股遇旧 OPEN 与核仓期间资产更新，核清后仅补一次，下一批仍按余量', async t => {
+  t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
+  const f = await exchange(t);
+  await f.start({ qty: '1000', slice: '1000' });
+  await f.service.tick();
+  const id = await f.start({ qty: '9000', slice: '200', slippageBps: '10', intervalSec: 5, spreadBps: '0' });
+  await f.pause(id);
+  f.qty.GATE = '3904.2';
+  f.qty.BINANCE = '-3904.2';
+  f.mutateLedger(s => { s.job!.done = '2904.2'; s.owned = { ...f.qty }; });
+  f.restart();
+  const count = f.orders.length;
+  f.flags.initial = '20';
+  f.hooks.restAssets = poolRows;
+  f.hooks.onAssetsSubscribed = () => f.push('asset', usdcDebt);
+  await f.resume(id, '6095.8');
+  const trace: string[] = [];
+  f.flags.onMaker = o => {
+    if (f.orders.length > count + 1) { f.fill(o, o.qty); return; }
+    const old = { ...o, update_time: String(Date.now() - 1) };
+    f.fill(o, '199.5');
+    f.push('order', old);
+    f.hooks.beforeAccount = async () => {
+      if (!trace.includes('update')) { trace.push('update'); f.push('asset', usdcCash); }
+      else trace.push('account');
+    };
+    f.hooks.onLookup = row => { if (row === o && row.state === 'CANCELLED') trace.push('terminal'); };
+  };
+  f.flags.onIoc = o => {
+    trace.push('market');
+    const s = f.ledger();
+    assert.equal(s.job!.pending, null);
+    assert.equal(s.job!.ioc!.text, o.text);
+    f.fill(o, o.qty);
+  };
+  await f.service.tick();
+  const first = f.ledger().job!;
+  assert.equal(first.status, 'running', first.message);
+  assert.equal(first.done, '3103.7');
+  assert.deepEqual(f.qty, { GATE: '4103.7', BINANCE: '-4103.7', OKX: '0' });
+  assert.deepEqual(f.orders.slice(count).map(o => [o.type, o.qty, o.state]),
+    [['LIMIT', '200', 'CANCELLED'], ['MARKET', '199.5', 'FILLED']]);
+  assert.match(trace.join(','), /^update,terminal,terminal,account,market/);
+  assert.match(JSON.stringify(first.pushChecks), /部分成交复查通过/);
+  assert.match(JSON.stringify(first.pushChecks), /较早的同号委托推送/);
+  t.mock.timers.tick(5000);
+  f.publish('GATE'); f.publish('BINANCE');
+  f.flags.onIoc = o => f.fill(o, o.qty);
+  await f.service.tick();
+  assert.equal(f.ledger().job!.done, '3303.7');
+  assert.deepEqual(f.orders.slice(count + 2).map(o => [o.type, o.qty]), [['LIMIT', '200'], ['MARKET', '200']]);
+});
+
+for (const scenario of ['partial', 'tail', 'during-read', 'full', 'second', 'twice', 'old-partial', 'held', 'low', 'early-low', 'foreign',
+  'filtered', 'id', 'expired', 'stop', 'miss', 'dispute', 'recheck-conflict', 'unknown', 'dirty', 'newer', 'no-ack', 'stream-lost']) {
+  test('KORU 部成复查撤余、按原号核对净差和临发保护 ' + scenario, { timeout: 8000 }, async t => {
+    t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
+    const f = await exchange(t);
+    const id = await f.start({ qty: '400', slice: '200' });
+    f.flags.initial = '20';
+    f.hooks.restAssets = poolRows;
+    let reads = 0, control: Promise<unknown> | undefined;
+    function race() {
+      f.hooks.beforeAccount = async () => {
+        reads++;
+        if (reads === 1) {
+          f.push('asset', usdcCash);
+          if (scenario === 'during-read') f.fill(f.orders[0], '199.9');
+          if (scenario === 'early-low') f.flags.margin = '0';
+        }
+        if (reads === 2) {
+          if (scenario === 'low') f.flags.margin = '0';
+          if (scenario === 'early-low') f.flags.margin = '100000';
+          if (scenario === 'expired') t.mock.timers.tick(10_000);
+          if (scenario === 'stop') control = f.stop(id);
+          if (scenario === 'stream-lost') f.ws.close(1006);
+        }
+      };
+      f.hooks.restAssets = row => scenario === 'held' || (scenario === 'twice' && reads === 2) ? [] : poolRows(row);
+    }
+    f.flags.onMaker = o => {
+      const old = { ...o, update_time: String(Date.now() + (scenario === 'newer' ? 1 : -1)) };
+      f.fill(o, scenario === 'second' ? '70' : '199.5');
+      if (scenario !== 'second') race();
+      if (scenario === 'old-partial') f.push('order', { ...o, update_time: old.update_time });
+      if (scenario === 'dirty' || scenario === 'newer') f.push('order', scenario === 'dirty' ? { ...old, error: 'bad' } : old);
+    };
+    f.flags.onCancel = o => {
+      if (scenario === 'full') f.fill(o, '200');
+      else {
+        if (scenario === 'tail') f.fill(o, '199.9');
+        f.cancel(o);
+      }
+      if (scenario === 'id') f.ids.GATE = '999';
+      if (scenario === 'filtered') f.hooks.openHeaders = { 'x-pagination-total': '1' };
+      if (scenario === 'foreign') f.hooks.openOrders = () => [{ ...o, order_id: '999', text: 'external', state: 'OPEN', executed_qty: '0', executed_avg_price: '0' }];
+      if (scenario === 'miss') f.flags.missing = 'POC';
+      if (scenario === 'no-ack') f.hooks.cancelReply = () => ({ result: { code: '100004' }, payload: '' });
+      if (scenario === 'dispute' || scenario === 'recheck-conflict') {
+        f.hooks.lookupReply = row => Boolean(f.ledger().job!.pending) === (scenario === 'dispute')
+          ? { ...row, executed_qty: '199.6' } : row;
+      }
+      if (scenario === 'unknown') { f.flags.throwAfter = 'IOC'; f.flags.missing = 'IOC'; }
+    };
+    f.flags.onIoc = o => {
+      f.fill(o, o.qty);
+      if (scenario === 'second' && o.qty === '70') {
+        race();
+        f.fill(f.orders[0], '199.5');
+        t.mock.timers.tick(1);
+        f.publish('BINANCE');
+      }
+    };
+    await f.service.tick();
+    await control;
+    const job = f.ledger().job!;
+    const markets = f.dispatched.filter(o => o.type === 'MARKET').map(o => o.qty);
+    const success = ['partial', 'tail', 'during-read', 'full', 'second', 'twice', 'old-partial'].includes(scenario);
+    if (success) {
+      const total = scenario === 'full' ? '200' : scenario === 'tail' || scenario === 'during-read' ? '199.9' : '199.5';
+      assert.equal(job.done, total, job.message);
+      assert.equal(job.status, 'running', job.message);
+      assert.deepEqual(markets, scenario === 'second' ? ['70', '129.5'] : [total]);
+      assert.equal(f.qty.BINANCE, '-' + total);
+      assert.match(JSON.stringify(job.pushChecks), /部分成交复查通过/);
+      if (scenario === 'old-partial') assert.match(JSON.stringify(job.pushChecks), /较早的同号委托推送/);
+    } else {
+      assert.equal(job.status, 'review', job.message);
+      assert.equal(job.done, '0');
+      assert.deepEqual(markets, scenario === 'unknown' ? ['199.5'] : []);
+      if (['unknown', 'miss', 'dispute', 'newer'].includes(scenario)) {
+        const original = job[scenario === 'unknown' ? 'ioc' : 'pending'];
+        assert.equal(original?.text, f.orders.at(-1)!.text);
+        if (scenario === 'dispute') assert.equal(f.ledger().pendingConflict, true);
+        await f.service.tick();
+        assert.equal(f.dispatched.length, scenario === 'unknown' ? 2 : 1);
+      } else assert.equal(job.pendingHedge?.gateFilled, '199.5', job.message);
+      if (scenario === 'held') assert.ok(reads <= 3);
+      if (scenario === 'recheck-conflict') assert.match(job.message, /原单与已核实的成交不符/);
+    }
+  });
+}
+
 for (const conflict of [false, true]) {
   test('KORU 跨所保证金人工继续后首次核仓暂缺，按账本核清上批原单 ' + conflict, async t => {
     t.mock.timers.enable({ apis: ['Date'], now: Date.now() });

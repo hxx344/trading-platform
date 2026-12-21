@@ -7,7 +7,7 @@ import { capturePush, FULL_FILL_TIME_SKEW_MS, rememberEvidence, validateReport, 
 import type { Runtime } from './execution.ts';
 import { D, matched, requireCurrent, requireOwned, requirePlan } from './guards.ts';
 import { conflict, emptyEvidence, venues, type Ledger } from './ledger.ts';
-import { checkAssetFeed, makerState, MAX_MAKER_RECONNECTS, recheckMakerGroup, type PushFault } from './maker-state.ts';
+import { checkAssetFeed, makerState, MAX_MAKER_RECONNECTS, recheckMakerGroup, verifySettledReports, type PushFault } from './maker-state.ts';
 import { MarketMoved } from './maker-market.ts';
 import { canRepeatIdleRead, executionReason, logCheck, openReadCheck, partialReadRisk } from './open-retry.ts';
 import { InvalidOpenProtection, type Market, type Quote } from './market.ts';
@@ -275,6 +275,7 @@ async function readOrder(rt: Runtime, slot: Slot, identified?: (order: Order) =>
 }
 
 class SupersededOpen extends Error {}
+class DrainBeforeHedge extends Error {}
 interface DrainMark { floor: string; trades: number; settled: number }
 interface LiveDrain {
   inspectFallback(snapshot?: Account, error?: unknown): void;
@@ -1365,6 +1366,8 @@ export async function executeMaker(rt: Runtime, initialPrice: Pricing, initialGu
     };
 
     let hedgeRechecks = 0;
+    let partialRead: { at: number; reason: string } | undefined;
+    let recovering: Order | undefined;
     let retry: PushFault | undefined;
     function finishHedgeRead(result: string) {
       const entry = retry;
@@ -1378,7 +1381,11 @@ export async function executeMaker(rt: Runtime, initialPrice: Pricing, initialGu
     function requireHedgeRecheck(sending?: string) {
       requireWindow();
       const s = book.state;
-      if (interrupted() || stopBatch || s.job?.id !== job.id || s.job.status !== 'running' || s.job.stopRequested ||
+      const unsafe = recovering ? disconnected || rt.stopping() || recoveryVeto || missingCancelId ||
+        !fast?.canRecheckPartial(recovering.id) || repeatedId || prematureCancel || cancelInFlight ||
+        !s.inBatch || s.job?.pending || s.orderEvidence || (!sending && s.iocEvidence) || s.job?.hedgeCheck ||
+        link?.version !== linkVersion || now() >= batchDeadline : interrupted();
+      if (unsafe || stopBatch || s.job?.id !== job.id || s.job.status !== 'running' || s.job.stopRequested ||
           (s.job.ioc && s.job.ioc.text !== sending) || s.job.pendingHedge || book.blocked || s.pendingConflict || s.pendingIdentityConflict ||
           s.pendingReads || s.rebalance?.pending || trackingError || needsLookup() ||
           !link || link !== rt.link || link.binding !== s.bindingVersion || link.ws.uid !== s.binding?.uid ||
@@ -1387,11 +1394,57 @@ export async function executeMaker(rt: Runtime, initialPrice: Pricing, initialGu
       }
       fast?.guard();
     }
+
+    function verifiedPartialGroup(gate: Order) {
+      const current = book.state.job!;
+      const hedges = [...settledInBatch.values()].map(s => s.order).filter(o => iocBatch(o.text) === batch);
+      const paired = hedges.reduce((sum, o) => sum.plus(o.filled), new D(0));
+      const delta = new D(gate.filled).minus(paired);
+      if (!sameMaker(maker, gate, gate.id) || !gate.terminal || !cleanMakerReport(gate) ||
+          (gate.status !== 'CANCELLED' && gate.status !== 'FILLED') || !gate.average ||
+          !new D(gate.filled).eq(current.makerFilled!) || new D(gate.filled).gt(maker.qty) ||
+          (gate.status === 'CANCELLED' && new D(gate.filled).eq(maker.qty)) ||
+          settledInBatch.get(gate.id)?.order !== gate || !delta.gt(0) || !delta.eq(gap(book.state)) ||
+          !new D(orderBase.positions.GATE).plus(gate.filled).eq(book.state.owned.GATE) ||
+          !new D(orderBase.positions.BINANCE).minus(paired).eq(book.state.owned.BINANCE) ||
+          !new D(job.startOwned ?? '0').plus(current.done).eq(new D(book.state.owned.BINANCE).neg()) ||
+          new D(current.done).plus(delta).gt(plan.qty) || new D(current.done).plus(delta).minus(batchStartDone).gt(batchTarget) ||
+          hedges.some(o => !cleanMakerReport(o) || !o.terminal || o.status !== 'FILLED' || !new D(o.qty).eq(o.filled) ||
+            !isMarketOrder(o) || o.venue !== 'BINANCE' || o.side !== 'SELL' || o.reduceOnly)) {
+        throw conflict('部分成交复查时原单、已对冲明细与剩余敞口不一致');
+      }
+      return [gate, ...hedges];
+    }
+
+    async function recoverPartial(gate: Order, entry: { at: number; reason: string }) {
+      recovering = gate;
+      requireHedgeRecheck();
+      if ((cancellation && (!draining || !cancelSettled || firstCancelAt === undefined)) ||
+          (gate.status === 'CANCELLED' && firstCancelAt !== undefined && gate.at < firstCancelAt - 1000)) {
+        throw conflict('部分成交复查时撤单时序未核清');
+      }
+      const group = verifiedPartialGroup(gate);
+      if (group.length > 6) throw conflict('部分成交的同组对冲笔数较多，请手动核对原单');
+      await verifySettledReports(api, group);
+      requireHedgeRecheck();
+      await link!.prices.read(market, plan, false, true);
+      requireHedgeRecheck();
+      // Share the two-read allowance and the original exposure clock. Never
+      // use reserved funds or a quote prefetched before the cancellation.
+      hedgeRechecks++;
+      prefetched = undefined;
+      retry = entry;
+      book.update(s => logCheck(s.job!, entry.at, entry.reason, '部分成交已核清原号，补读全户保证金'));
+      await hedge();
+      if (!gap(book.state).isZero()) throw conflict('部分成交复查后仍有未配对数量，请核对残腿');
+      book.update(s => logCheck(s.job!, now(), '部分成交复查通过',
+        'Gate 累计成交 ' + gate.filled + ' 股，已按未对冲差额补齐'));
+    }
     async function readPositions(advanced?: (a: Account) => boolean) {
       for (let attempt = 0; attempt < 3; attempt++) {
         const version = fast?.revision;
         let missing = '';
-        if (retry) requireHedgeRecheck();
+        if (retry || recovering) requireHedgeRecheck();
         const a = await confirmedAccount(
           rt,
           maker,
@@ -1399,20 +1452,26 @@ export async function executeMaker(rt: Runtime, initialPrice: Pricing, initialGu
           advanced,
           (acc, readStart) => {
             fast?.checkRest(acc, readStart);
+            if (recovering && !fast?.canRecheckPartial(recovering.id, acc)) throw conflict('部分成交复查时专户风险或持仓身份未核实');
             if (hedgeRechecks && (acc.openOrders.length || !completeOpenOrderList(acc.openOrders))) {
               throw conflict('对冲补读未核实完整空挂单列表');
             }
             const issue = inspectAsset(acc, '对冲核仓');
             if (auditAssets && acc.openBlocked) throw conflict(acc.openBlocked);
             if (issue) {
-              if (acc.openBlocked || acc.openOrders.length) throw conflict(issue);
-              requireOwned(book.state, acc, now());
+              // liveAccount has proved the only possible live row is this
+              // maker. This snapshot may veto a retry, never authorize one.
+              const partial = new D(book.state.job!.makerFilled!).lt(maker.qty);
+              if (acc.openBlocked || (acc.openOrders.length && !partial)) throw conflict(issue);
+              const snapshot = { ...acc, openOrders: [] };
+              if (!partial || !observeAccount(snapshot)) requireOwned(book.state, snapshot, now());
               missing = issue;
             }
           },
           marketHedge && fast ? orderBase.positions : undefined,
           settledInBatch,
           () => fast?.debitCount,
+          !!recovering,
         ).catch(error => {
           const partial = error instanceof ReadFailure && error.transient && readVeto(error);
           if (!auditAssets || !partial || !partial.onlyBalanceMissing || !partial.positions || Object.keys(partial.risks).length) throw error;
@@ -1421,15 +1480,20 @@ export async function executeMaker(rt: Runtime, initialPrice: Pricing, initialGu
         });
         if (missing || !a) {
           const reason = missing || '对冲核仓缺少账户现场';
-          // Never wait with a live maker tail. Only a fully credited fill
-          // may re-read missing funds. No place/cancel is retried here.
+          // Never wait with a live maker tail. A partial must pass through
+          // the existing cancel and terminal barrier before another read.
           const current = book.state.job!;
+          if (auditAssets && !recovering && !hedgeRechecks && new D(current.makerFilled!).gt(0) &&
+              new D(current.makerFilled!).lt(maker.qty) && !current.ioc && gap(book.state).gt(0)) {
+            throw new DrainBeforeHedge(reason);
+          }
           const gate = current.lastOrders.find(o => o.text === maker.text);
           const settled = gate && settledInBatch.get(gate.id);
           const confirmed = current.pending ? book.evidence.pendingId && current.pending.text === maker.text :
             gate && settled && gate.terminal && gate.status === 'FILLED' && sameMaker(maker, gate, gate.id) &&
             new D(gate.filled).eq(maker.qty) && matchesSettledOpenOrder(gate, settled, now());
-          if (!auditAssets || attempt >= 2 || hedgeRechecks >= 2 || !confirmed || !new D(current.makerFilled!).eq(maker.qty)) {
+          if (!auditAssets || attempt >= 2 || hedgeRechecks >= 2 ||
+              (!recovering && (!confirmed || !new D(current.makerFilled!).eq(maker.qty)))) {
             noteFailure(retry?.reason ?? reason);
             throw conflict(reason);
           }
@@ -1451,6 +1515,7 @@ export async function executeMaker(rt: Runtime, initialPrice: Pricing, initialGu
     }
 
     async function hedge() {
+      if (partialRead && !recovering) return;
       hedging = true;
       clearChase();
       try {
@@ -1490,15 +1555,15 @@ export async function executeMaker(rt: Runtime, initialPrice: Pricing, initialGu
             }
           }
           const readAccount = () => readPositions(observeAccount);
-          const reserved = marketHedge && ready && !fast?.account() ? fast?.dispatch() : undefined;
-          const snapshot = () => fast ? fast.waitAccount(more).then(a => a || more() ? undefined : readAccount()) : readAccount();
+          const reserved = !recovering && marketHedge && ready && !fast?.account() ? fast?.dispatch() : undefined;
+          const snapshot = () => fast && !recovering ? fast.waitAccount(more).then(a => a || more() ? undefined : readAccount()) : readAccount();
           const [quote, checked] = reserved ? [ready, undefined] : await Promise.all([ready ?? getQuote(), snapshot()]);
           if (more()) return;
           let q = link?.prices.hedge(plan) ?? (ready || !quote || (usable && (now() < early.at || now() - early.at >= MAKER_DUST_MS ||
             quote.at < early.at || !freshHedgeQuote(quote, plan, now())))
             ? await readShort() : quote);
           if (more()) return;
-          const verifiedAccount = checked ? (checked.version === fast?.revision ? checked.a : undefined) : fast?.account();
+          const verifiedAccount = checked ? (checked.version === fast?.revision ? checked.a : undefined) : recovering ? undefined : fast?.account();
           let latest = reserved ? { a: undefined, version: fast?.revision } :
             verifiedAccount ? { a: verifiedAccount, version: fast?.revision } : await readAccount();
           if (more()) return;
@@ -1534,6 +1599,7 @@ export async function executeMaker(rt: Runtime, initialPrice: Pricing, initialGu
           const guardHedge = () => {
             if (trackingError) throw trackingError;
             if (hedgeRechecks) requireHedgeRecheck(hedgeIntent.text);
+            if (recovering) verifiedPartialGroup(recovering);
             fast?.guard();
             if (latest.version !== fast?.revision) throw conflict('对冲临发前专户状态已变化');
             if (market.isBookCurrent?.(origin) === false) throw conflict('对冲条件已变化');
@@ -1589,6 +1655,10 @@ export async function executeMaker(rt: Runtime, initialPrice: Pricing, initialGu
           }
           if (rt.stopping() || more()) return;
         }
+      } catch (error) {
+        if (!(error instanceof DrainBeforeHedge)) throw error;
+        partialRead = { at: now(), reason: error.message };
+        if (book.state.job?.pending) withdraw('risk');
       } finally {
         hedging = false;
       }
@@ -1686,7 +1756,15 @@ export async function executeMaker(rt: Runtime, initialPrice: Pricing, initialGu
                 recoveryVeto += (recoveryVeto ? '，' : '') + '撤单备用查询时，' + executionReason(cause, '专户快照无效');
               }
             },
-            validate(o) { checkCancelRace(o); validateObserved(o); fast?.credit(o); },
+            validate(o) {
+              checkCancelRace(o);
+              validateObserved(o);
+              if (partialRead && fast?.terminalDispute === 'pending') {
+                watchEvidence(book)?.record([{ conflict: true }]);
+                throw conflict('部分成交撤余期间原单终态不一致');
+              }
+              fast?.credit(o);
+            },
             validateLagging(o) {
               if (fast?.hasNewerCancel(o)) throw conflict('Gate 撤单终态后出现更新的活单');
               checkCancelRace(o);
@@ -1905,6 +1983,7 @@ export async function executeMaker(rt: Runtime, initialPrice: Pricing, initialGu
       // A terminal first lookup skipped the live-order cancellation check.
       priorCancelAt();
       recordGateCapacity(final.filled, final.average);
+      if (partialRead) await recoverPartial(final, partialRead);
       if (!matched(book.state.owned, plan.short)) {
         throw conflict('存在未对冲零头或残腿，请使用一键平衡、继续等价差补对冲或到 CrossEx 处理后核对');
       }

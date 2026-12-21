@@ -258,7 +258,7 @@ type Slot = 'pending' | 'ioc';
 // Only local classifications reach the job history. No exchange error or payload is copied.
 class PushProblem extends Error {}
 class LatePush extends PushProblem {
-  readonly proof: { order: Order } | { venue: LegacyVenue; at: number } | { lookupId: string };
+  readonly proof: { order: Order } | { venue: LegacyVenue; at: number } | { lookupId: string; partial?: true };
   constructor(message: string, proof: LatePush['proof']) {
     super(message);
     this.proof = proof;
@@ -307,6 +307,12 @@ export async function recheckMakerGroup(api: CrossExClient, orders: Order[], che
       hedges.some(o => o.venue !== 'BINANCE' || o.orderType !== 'MARKET' || o.status !== 'FILLED'))) {
     throw conflict('断线前的挂单成交与对冲明细不匹配，请核对原单');
   }
+  await verifySettledReports(api, orders, checkingPush);
+}
+
+// Verify identity and terminal facts only. The caller must first reconcile
+// either the complete group or an exact, still unhedged delta.
+export async function verifySettledReports(api: CrossExClient, orders: Order[], checkingPush = true) {
   await Promise.all(orders.map(async original => {
     const checked = await api.lookup(original, original.id);
     if (!checked?.terminal || (checkingPush && !cleanMakerReport(checked)) ||
@@ -725,7 +731,8 @@ export function makerState(link: MakerLink, book: Book, initialBase: Account, si
     return true;
   }
   function orderEvent(row: Row, trade: boolean): boolean {
-    const gateConflict = book.evidence.pendingConflict, iocConflict = book.iocEvidence?.pendingConflict;
+    const priorGate = book.evidence;
+    const gateConflict = priorGate.pendingConflict, iocConflict = book.iocEvidence?.pendingConflict;
     capturePush(book, row, trade);
     if (trade && ((!gateConflict && book.evidence.pendingConflict) || (!iocConflict && book.iocEvidence?.pendingConflict))) {
       throw new PushProblem((!gateConflict && book.evidence.pendingConflict ? 'Gate' : plan.short) + ' 逐笔成交证据冲突');
@@ -815,6 +822,20 @@ export function makerState(link: MakerLink, book: Book, initialBase: Account, si
         '回报早 ' + (prior.at - order.at) + ' 毫秒', { order: prior });
     }
     if (!fresh(order.at)) throw new PushProblem(order.venue + ' 委托推送时间超出有效窗口');
+    // A trade or a larger cumulative fill can arrive before an earlier
+    // snapshot of the same live order. Never authorize from the older frame.
+    // Keep the higher durable floor, withdraw and require original-ID reads.
+    if (checkLate && slot === 'pending' && !order.terminal && !prior?.terminal &&
+        !protocolVeto && !book.evidence.pendingConflict && priorGate.pendingId === order.id &&
+        book.state.pendingAt && order.at >= book.state.pendingAt - 1000 &&
+        fresh(priorGate.pendingUpdate) && order.at <= priorGate.pendingUpdate &&
+        new D(priorGate.pendingFill).gt(0) && new D(priorGate.pendingFill).lt(order.qty) &&
+        (new D(order.filled).lt(priorGate.pendingFill) ||
+          (order.at < priorGate.pendingUpdate && new D(order.filled).eq(priorGate.pendingFill))) &&
+        (order.filled === '0' ? order.average === null : order.average && new D(order.average).lte(order.price)) &&
+        (!prior || !new D(prior.filled).eq(order.filled) || sameDecimal(order.average, prior.average))) {
+      throw new LatePush('Gate 部分成交后收到较早的同号委托推送', { lookupId: order.id, partial: true });
+    }
     if (prior?.terminal) {
       if (!order.terminal) {
         if (order.at > prior.at || new D(order.filled).gt(prior.filled) ||
@@ -1258,6 +1279,19 @@ export function makerState(link: MakerLink, book: Book, initialBase: Account, si
     get streamHealthy() { return link.ws.alive && !streamDisabled && !fault; },
     get invalidStream() { return streamDisabled || !!fault; },
     get pushFault() { return fault; },
+    canRecheckPartial(id: string, raw?: Account) {
+      const proof = fault?.late;
+      if (!checkLate || !link.ws.alive || streamDisabled || protocolVeto || terminalDispute ||
+          blockedByRead || changedPosition || external || uncertainOrigin ||
+          (fault && !(proof && 'lookupId' in proof && proof.partial && proof.lookupId === id))) return false;
+      if (!raw) return true;
+      const snapshot = makerBase(raw);
+      return venues.every(v => {
+        if (new D(raw.positions[v]).isZero()) return true;
+        const pair = snapshot?.positions[v];
+        return pair?.[0] && pair[1] && pair[0] === identities[v]?.[0] && pair[1] === identities[v]?.[1];
+      });
+    },
     requestAccountCheck(lookupId: string, reason: string) {
       if (!checkLate || !link.ws.alive || streamDisabled || protocolVeto || fault || !lookupId ||
           blockedByRead || changedPosition || external || terminalDispute || uncertainOrigin) return false;

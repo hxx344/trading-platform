@@ -624,7 +624,7 @@ test('useLiveResource 返回值在快照未变时经 useMemo 保持稳定引用�
   const src = readFileSync(join(import.meta.dirname, '../src/use-live-resource.ts'), 'utf8');
   assert.match(src, /const INITIAL_LOADING:/);
   assert.match(src, /const INITIAL_PAUSED:/);
-  assert.match(src, /return useMemo\(\(\) => \(\{ \.\.\.snapshot, refresh, commit \}\), \[snapshot, refresh, commit\]\);/);
+  assert.match(src, /return useMemo\(\(\) => \{\s*const status = [^;]+;\s*return \{ \.\.\.snapshot, status, refresh, commit \};\s*\}, \[snapshot, refresh, commit\]\);/);
 });
 
 test('页面层 memo 与红线边界：只对非交易台包 memo，实盘/持仓/盘口严禁加 retain', () => {

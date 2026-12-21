@@ -354,17 +354,30 @@ describe('cap-yt browser', { concurrency: 2 }, () => {
     const scheduleTable = planPanel.getByRole('table', { name: '日期对冲节奏表' });
     await scheduleTable.locator('tr.capyt-row-highlight', { hasText: '现在' }).waitFor();
     await scheduleTable.locator('tr', { hasText: '2027-03-18' }).waitFor();
-    const schedule = await scheduleTable.elementHandle();
-    await hidden(page, true);
-    const resume = await nextRequest(page, '**/api/cap-yt');
-    await hidden(page, false);
-    const heldSnapshot = await resume.taken;
-    await planPanel.getByText('上次快照').waitFor();
-    assert.ok(await schedule.evaluate(node => node.isConnected));
-    assert.equal(await page.locator('.capyt-kpi-action').count(), 0);
-    await heldSnapshot.fallback();
-    await planPanel.getByText('上次快照').waitFor({ state: 'detached' });
-    assert.ok(await schedule.evaluate(node => node.isConnected));
+    const checkResume = async table => {
+      const chip = subNav.getByRole('link', { name: /对冲方案与空单/ }).locator('.capyt-tab-chip');
+      const kpi = page.locator('.capyt-kpi-action');
+      const waiting = planPanel.locator('.capyt-verdict-hero').getByText(/CAP → 待核对/);
+      await chip.waitFor();
+      await kpi.waitFor();
+      const node = await table.elementHandle();
+      await hidden(page, true);
+      const resume = await nextRequest(page, '**/api/cap-yt');
+      await hidden(page, false);
+      const heldSnapshot = await resume.taken;
+      await planPanel.getByText('上次快照').waitFor();
+      await waiting.waitFor();
+      assert.ok(await node.evaluate(el => el.isConnected));
+      assert.equal(await kpi.count(), 0);
+      assert.equal(await chip.count(), 0);
+      await heldSnapshot.fallback();
+      await planPanel.getByText('上次快照').waitFor({ state: 'detached' });
+      await chip.waitFor();
+      await kpi.waitFor();
+      assert.equal(await waiting.count(), 0);
+      assert.ok(await node.evaluate(el => el.isConnected));
+    };
+    await checkResume(scheduleTable);
 
     await planPanel.getByRole('button', { name: '偏早锁利 (γ=0.5)' }).click();
     await planPanel.getByRole('heading', { name: /临到期渐进 γ=0\.5/ }).waitFor();
@@ -423,7 +436,9 @@ describe('cap-yt browser', { concurrency: 2 }, () => {
 
     // 原地切换到「币价压力表」再切回「日期对冲节奏表」
     await planPanel.getByRole('tab', { name: /币价压力表/ }).click();
-    await planPanel.getByRole('table', { name: '币价压力表' }).locator('tr.capyt-row-highlight').waitFor();
+    const stressTable = planPanel.getByRole('table', { name: '币价压力表' });
+    await stressTable.locator('tr.capyt-row-highlight').waitFor();
+    await checkResume(stressTable);
     await planPanel.getByRole('tab', { name: '日期对冲节奏表' }).click();
     await scheduleTable.waitFor();
 

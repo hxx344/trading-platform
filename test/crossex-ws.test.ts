@@ -1390,6 +1390,29 @@ for (const change of ['cash', 'debt', 'upnl', 'available-upnl', 'before-hedge', 
   });
 }
 
+for (const matched of [true, false]) {
+  test('KORU 跨所保证金无合约盈亏的资产漏报 upnl，负债一致 ' + matched, async t => {
+    t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
+    const f = await exchange(t);
+    f.flags.initial = '20';
+    f.hooks.restAssets = poolRows;
+    await f.start({ qty: '20' });
+    await f.service.tick();
+    assert.equal(f.ledger().job!.done, '10');
+    f.push('asset', { ...usdcDebt, equity: undefined, upnl: undefined, liability: matched ? '10' : '1' });
+    f.push('asset', usdcDebt);
+    t.mock.timers.tick(1500);
+    f.publish('GATE'); f.publish('BINANCE');
+    await f.service.tick();
+    const job = f.ledger().job!;
+    assert.equal(f.orders.length, matched ? 4 : 2, job.message);
+    assert.equal(job.done, matched ? '20' : '10');
+    assert.equal(job.status, matched ? 'completed' : 'paused');
+    if (matched) assert.match(JSON.stringify(job.pushChecks), /upnl.*核实/);
+    else assert.match(job.message, /USDC.*liability/);
+  });
+}
+
 for (const when of ['early-zero', 'late-loss', 'late-zero', 'early-gap']) {
   test('KORU 跨所保证金首读与跨批推送 ' + when, async t => {
     t.mock.timers.enable({ apis: ['Date'], now: Date.now() });

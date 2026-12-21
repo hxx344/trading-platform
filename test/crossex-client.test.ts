@@ -372,6 +372,55 @@ test('CrossEx 跨所保证金缺 equity 时推导值只可收紧，完整、部�
   }
 });
 
+test('CrossEx 跨所保证金无合约盈亏的资产按已知余额核验，缺项不能掩盖少计负债', async () => {
+  const base = { ...singleAsset, equity: '0', available_balance: '0' };
+  const cash = { ...auxiliary, exchange_type: 'GATE', price: '1', balance: '100000', available_balance: '100000', equity: '100000' };
+  const expected = { plan: splitMakerPlan, owned: { GATE: '0', BINANCE: '0', OKX: '0' } };
+  for (const coin of ['BTC', 'USDC', 'USDT']) {
+    const asset = { ...auxiliary, coin, exchange_type: 'OKX', price: '1',
+      balance: '-1', available_balance: '-1', equity: '-1', upnl: undefined, liability: '1',
+      borrowing_initial_margin: '0.1', borrowing_maintenance_margin: '0.05' };
+    for (const change of [
+      { equity: '-0.01', liability: '0.01', price: coin === 'BTC' ? '100000' : '1' },
+      { equity: undefined, liability: '0.01' }, { equity: '-0.01' },
+      { balance: undefined, equity: '-0.01', liability: '0.01' },
+      { available_balance: undefined, equity: undefined, liability: '0.01' },
+      { balance: '1', available_balance: '1', equity: '-1' },
+    ]) {
+      const assets = [base, cash, { ...asset, ...change }];
+      const result = await inspectAssets(assets);
+      assert.equal(result.assetIssue?.retryable, false, result.assetIssue?.reason);
+      assert.match(result.assetIssue!.reason, /equity|liability/);
+      assert.equal(result.data.available, '0');
+      await assert.rejects(fixture({ accounts: { ...account, assets }, positions: new Error('offline'), open_orders: [] }, undefined, '19')
+        .client.account(undefined, expected), (e: unknown) => e instanceof ReadFailure && !e.transient &&
+          readVeto(e)?.available === '0' && readVeto(e)?.assetIssue?.retryable === false);
+    }
+    const gap = await inspectAssets([base, cash, { ...asset, equity: undefined }]);
+    assert.equal(gap.assetIssue?.retryable, true, gap.assetIssue?.reason);
+    assert.equal(gap.data.available, '55998.9');
+    assert.equal((await inspectAssets([base, cash, { ...asset, upnl: '0' }])).assetIssue, undefined);
+  }
+});
+
+test('CrossEx 跨所保证金任务零仓核对所有金额别名，不受另一项读取超时影响', async () => {
+  const expected = { plan: splitMakerPlan, owned: { GATE: '0', BINANCE: '0', OKX: '0' } };
+  const accounts = { ...account, assets: [singleAsset] };
+  const fields = ['position_value', 'notional', 'initial_margin', 'position_initial_margin', 'im', 'maintenance_margin',
+    'position_maintenance_margin', 'mm', 'upnl', 'unrealized_pnl', 'unrealised_pnl', 'pnl'];
+  for (const symbol of [gate, binance] as const) {
+    const flat = { ...position, symbol, risk_limits: undefined, leverage: leverage[symbol], position_qty: '0',
+      ...Object.fromEntries(fields.map(field => [field, '0'])) };
+    const read = (row: object, data: unknown) => fixture({ accounts: data, positions: [row], open_orders: [] }, undefined, '19')
+      .client.account(undefined, expected);
+    assert.equal((await read(flat, accounts)).available, '56000');
+    for (const field of fields) for (const data of [accounts, new Error('offline')]) {
+      await assert.rejects(read({ ...flat, [field]: '1' }, data), (e: unknown) =>
+        e instanceof AccountDataError && executionReason(e, '').includes(field));
+    }
+  }
+});
+
 test('CrossEx 跨所保证金不得漏检未跟踪合约实仓及非任务场所保证金', async () => {
   const main = { ...singleAsset, available_balance: '100000' };
   const cash = { ...auxiliary, exchange_type: 'GATE', price: '1', balance: '10', available_balance: '10', equity: '10' };

@@ -20,6 +20,7 @@ export type MakerLink = Awaited<ReturnType<Open>> & {
   recent?: {
     samples: Map<string, Map<string, FillSample>>;
     trades: Map<string, PendingEvidence['pendingTrades']>;
+    fullRechecks: Map<string, number>;
     repairedAtDone?: string;
   };
   idleAssetIssue?: AssetNotice;
@@ -425,6 +426,41 @@ function isHarmlessIdlePush(link: MakerLink, channel: string, row: Row, at: numb
   return false;
 }
 
+// Only the Gate BUY maker is eligible. A trade cannot straddle an earlier
+// cumulative fill. Equal exchange timestamps do not establish trade order.
+function coveredByFullMaker(gate: Order, trades: PendingEvidence['pendingTrades'], sentAt: number,
+  samples: Map<string, FillSample> | undefined) {
+  if (!gate.terminal || gate.status !== 'FILLED' || !gate.average || gate.at < sentAt - 1000) return false;
+  const total = new D(gate.filled);
+  const rows = Object.values(trades).sort((a, b) => (a.at ?? 0) - (b.at ?? 0));
+  let qty = new D(0), value = new D(0), largest = new D(0);
+  for (const trade of rows) {
+    if (trade.orderId !== gate.id || !trade.tradeId || !trade.filled || !new D(trade.filled).gt(0) ||
+        !trade.tradePrice || !trade.at || trade.at < sentAt - 1000 || trade.at > Date.now() + 1000 ||
+        trade.at > gate.at + FULL_FILL_TIME_SKEW_MS) return false;
+    qty = qty.plus(trade.filled);
+    value = value.plus(new D(trade.filled).times(trade.tradePrice));
+    largest = D.max(largest, trade.filled);
+  }
+  // The unseen quantity cannot cost more than the original buy limit.
+  const remaining = total.minus(qty), cost = new D(gate.average).times(total).minus(value);
+  if (remaining.lt(0) || cost.lt(0) || (remaining.gt(0) && cost.isZero()) || cost.gt(remaining.times(gate.price))) return false;
+  if (!samples?.size) return true;
+  const points = [...samples].sort(([a], [b]) => new D(a).cmp(b));
+  let before = new D(0), through = new D(0), prior = new D(0), widest = new D(0);
+  let first = 0, last = 0;
+  for (const [filled, sample] of points) {
+    if (filled === '0') continue;
+    const cumulative = new D(filled);
+    while (first < rows.length && rows[first].at! < sample.first) before = before.plus(rows[first++].filled!);
+    while (last < rows.length && rows[last].at! <= sample.last) through = through.plus(rows[last++].filled!);
+    if (before.gt(cumulative) || qty.minus(through).gt(total.minus(cumulative))) return false;
+    widest = D.max(widest, cumulative.minus(prior));
+    prior = cumulative;
+  }
+  return largest.lte(D.max(widest, total.minus(prior)));
+}
+
 export function makerState(link: MakerLink, book: Book, initialBase: Account, signal: () => void, lost: () => void) {
   const plan = book.state.job!.plan;
   const pair = resolvePair(plan);
@@ -440,6 +476,7 @@ export function makerState(link: MakerLink, book: Book, initialBase: Account, si
   // Keep source times attached to the quantities they actually described.
   // A later trade ID or repeated fill must not date an earlier increment.
   const samplesByMaker = new Map(link.recent?.samples);
+  const fullRechecks = new Map(link.recent?.fullRechecks);
   const afterRepair = checkLate && link.recent?.repairedAtDone === book.state.job!.done;
   let repairedAtDone = afterRepair ? book.state.job!.done : undefined;
   function observeCumulative(order: Order) {
@@ -577,6 +614,12 @@ export function makerState(link: MakerLink, book: Book, initialBase: Account, si
   link.checkTerminal = (slot, order) => {
     observeReport(order);
     if (!order.terminal) return;
+    const sentAt = fullRechecks.get(order.text);
+    if (sentAt && (!cleanMakerReport(order) ||
+        !coveredByFullMaker(order, book.evidence.pendingTrades, sentAt, samplesByMaker.get(order.text)))) {
+      watchEvidence(book, slot)?.record([{ conflict: true }]);
+      throw conflict('Gate 满成补读后逐笔与原单不符，禁止续批');
+    }
     const prior = reports.get(order.text)?.order;
     const seen = terminals[slot];
     if ((prior?.terminal && !sameTerminal(prior, order)) ||
@@ -770,8 +813,10 @@ export function makerState(link: MakerLink, book: Book, initialBase: Account, si
     const key = 'trade-' + trade, old = known[key];
     if (old && ((old.filled && old.filled !== qty) || (old.tradePrice && old.tradePrice !== price) ||
         (old.at && old.at !== at) || (old.orderId && old.orderId !== order.id))) return false;
-    const next = { ...known, [key]: { ...old, orderId: order.id, filled: qty, tradePrice: price, at } };
+    const next = { ...known, [key]: { ...old, tradeId: trade, orderId: order.id, filled: qty, tradePrice: price, at } };
     if (Object.values(next).reduce((n, v) => n.plus(v.filled ?? '0'), new D(0)).gt(order.filled)) return false;
+    const sentAt = fullRechecks.get(order.text);
+    if (sentAt && !coveredByFullMaker(order, next, sentAt, samplesByMaker.get(order.text))) return false;
     fills.set(order.text, next);
     return true;
   }
@@ -848,7 +893,22 @@ export function makerState(link: MakerLink, book: Book, initialBase: Account, si
       throw new Error();
     }
     const watch = watchEvidence(book, slot)!;
-    if (trade) return true; // The ledger owns all live trade IDs until terminal settlement.
+    if (trade) {
+      // Check each frame on arrival. A missing ID is not a new ledger entry,
+      // a damaged duplicate can inherit old fields, and REST latency must not
+      // make a timestamp that was in the future look valid.
+      if (checkLate && slot === 'pending') {
+        const { seen, conflict } = classify(watch, [{ row, trade }]);
+        const [fact] = seen;
+        if (conflict || !cleanMakerFields(row) || !fact?.tradeId || !fact.orderId || fact.orderId !== watch.orderId ||
+            row.side !== watch.intent.side || row.attribute === 'ADL' || !fact.tradePrice ||
+            !fact.filled || !new D(fact.filled).gt(0) || !fact.at || fact.at > Date.now() + 1000) {
+          protocolVeto ||= 'Gate 逐笔成交身份、数量、价格或时间异常';
+          if (fullRechecks.has(watch.intent.text)) watch.record([{ conflict: true }]);
+        }
+      }
+      return true; // The ledger owns all live trade IDs until terminal settlement.
+    }
     let order: Order;
     try { order = pushedOrder(row, watch); }
     catch { throw new PushProblem(watch.intent.venue + ' 委托推送原号、委托参数或成交字段不符'); }
@@ -1323,6 +1383,14 @@ export function makerState(link: MakerLink, book: Book, initialBase: Account, si
     get streamHealthy() { return link.ws.alive && !streamDisabled && !fault; },
     get invalidStream() { return streamDisabled || !!fault; },
     get pushFault() { return fault; },
+    requireFullTrades(gate: Order, sentAt: number) {
+      if (!coveredByFullMaker(gate, book.evidence.pendingTrades, sentAt, samplesByMaker.get(gate.text))) {
+        throw conflict('对冲补读期间 Gate 逐笔与原单时间、分段成交或满成均价不符');
+      }
+      // Keep checking through settlement, including new trades received
+      // while Binance is acknowledging this hedge or a later slice.
+      fullRechecks.set(gate.text, sentAt);
+    },
     canRecheckHedge(id: string, raw?: Account) {
       const proof = fault?.late;
       if (!checkLate || !link.ws.alive || streamDisabled || protocolVeto || terminalDispute || invalidIdentity ||
@@ -1499,9 +1567,9 @@ export function makerState(link: MakerLink, book: Book, initialBase: Account, si
       }
       revision++;
     },
-    guard() {
+    guard(recheckingHedge = false) {
       if ((recovered || afterRepair) && invalidIdentity) throw conflict('复查后持仓身份或交易所时间无效，禁止自动继续');
-      if ((recovered || afterRepair) && protocolVeto) throw conflict(protocolVeto + '，禁止自动继续');
+      if ((recheckingHedge || recovered || afterRepair) && protocolVeto) throw conflict(protocolVeto + '，禁止自动继续');
       for (const id of aliases) {
         if (id !== book.evidence.pendingId && id !== book.iocEvidence?.pendingId &&
             !settledOrders.has(id) && !book.state.job?.lastOrders.some(o => o.id === id)) {
@@ -1568,6 +1636,7 @@ export function makerState(link: MakerLink, book: Book, initialBase: Account, si
         link.recent = {
           samples: new Map([...samplesByMaker].filter(([text]) => keep.has(text))),
           trades: new Map([...fills].filter(([text]) => keep.has(text))),
+          fullRechecks: new Map([...fullRechecks].filter(([text]) => keep.has(text))),
           repairedAtDone,
         };
       }

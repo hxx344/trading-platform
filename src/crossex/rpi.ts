@@ -1396,23 +1396,7 @@ export async function executeMaker(rt: Runtime, initialPrice: Pricing, initialGu
         throw conflict('对冲补读期间新增成交尚未由同号满成终态核清');
       }
       verifiedHedgeGroup(gate);
-      let qty = new D(0), value = new D(0);
-      for (const trade of trades()) {
-        if (trade.orderId !== gate.id || !trade.tradeId || !trade.filled || !new D(trade.filled).gt(0) ||
-            !trade.tradePrice || !trade.at || trade.at < s.pendingAt - 1000 || trade.at > now() + 1000 ||
-            trade.at > gate.at + FULL_FILL_TIME_SKEW_MS) {
-          throw conflict('对冲补读期间 Gate 逐笔成交原号、数量、价格或时间未核清');
-        }
-        qty = qty.plus(trade.filled);
-        value = value.plus(new D(trade.filled).times(trade.tradePrice));
-      }
-      // Only the BUY maker is eligible. Trades not yet received can account
-      // for at most the unreported quantity times the original limit.
-      const remaining = new D(gate.filled).minus(qty);
-      const cost = new D(gate.average).times(gate.filled).minus(value);
-      if (remaining.lt(0) || cost.lt(0) || (remaining.gt(0) && cost.isZero()) || cost.gt(remaining.times(maker.price))) {
-        throw conflict('对冲补读期间 Gate 逐笔与满成数量或均价不符');
-      }
+      fast.requireFullTrades(gate, s.pendingAt);
     }
     function requireHedgeRecheck(sending?: string) {
       requireWindow();
@@ -1432,7 +1416,8 @@ export async function executeMaker(rt: Runtime, initialPrice: Pricing, initialGu
           !link || link !== rt.link || link.binding !== s.bindingVersion || link.ws.uid !== s.binding?.uid) {
         throw conflict('对冲核仓复查期间任务、连接或专户状态已变化');
       }
-      fast?.guard();
+      // Missing transaction IDs leave the trade count unchanged.
+      fast?.guard(true);
       if (needsLookup()) {
         requireCoveredTrades(s);
         return true;

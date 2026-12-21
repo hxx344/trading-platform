@@ -870,20 +870,6 @@ export function makerState(link: MakerLink, book: Book, initialBase: Account, si
         '回报早 ' + (prior.at - order.at) + ' 毫秒', { order: prior });
     }
     if (!fresh(order.at)) throw new PushProblem(order.venue + ' 委托推送时间超出有效窗口');
-    // A trade or a larger cumulative fill can arrive before an earlier
-    // snapshot of the same live order. Never authorize from the older frame.
-    // Keep the higher durable floor, withdraw and require original-ID reads.
-    if (checkLate && slot === 'pending' && !order.terminal && !prior?.terminal &&
-        !protocolVeto && !book.evidence.pendingConflict && priorGate.pendingId === order.id &&
-        book.state.pendingAt && order.at >= book.state.pendingAt - 1000 &&
-        fresh(priorGate.pendingUpdate) && order.at <= priorGate.pendingUpdate &&
-        new D(priorGate.pendingFill).gt(0) && new D(priorGate.pendingFill).lt(order.qty) &&
-        (new D(order.filled).lt(priorGate.pendingFill) ||
-          (order.at < priorGate.pendingUpdate && new D(order.filled).eq(priorGate.pendingFill))) &&
-        (order.filled === '0' ? order.average === null : order.average && new D(order.average).lte(order.price)) &&
-        (!prior || !new D(prior.filled).eq(order.filled) || sameDecimal(order.average, prior.average))) {
-      throw new LatePush('Gate 部分成交后收到较早的同号委托推送', { lookupId: order.id, partial: true });
-    }
     if (prior?.terminal) {
       if (!order.terminal) {
         if (order.at > prior.at || new D(order.filled).gt(prior.filled) ||
@@ -926,6 +912,16 @@ export function makerState(link: MakerLink, book: Book, initialBase: Account, si
           book.state.pendingAt && order.at >= book.state.pendingAt - 1000 &&
           (new D(order.filled).lt(D.max(prior?.filled ?? '0', ev.pendingFill)) || order.at < Math.max(prior?.at ?? 0, ev.pendingUpdate))) {
         validateReport(book, order, slot, { cancelLaggingOpen: true });
+        // Only a previously confirmed cumulative order update can start a
+        // partial recheck. A trade leading its first order update still uses
+        // the normal lagging-read path. Further valid lagging frames neither
+        // reset the first recheck nor override a contradiction.
+        const { pendingOrderUpdate: at, pendingOrderFill: filled } = priorGate;
+        if (checkLate && !fault && priorGate.pendingId === order.id && at && filled &&
+            fresh(at) && order.at <= at && new D(filled).gt(0) && new D(priorGate.pendingFill).lt(order.qty) &&
+            (new D(order.filled).lt(filled) || (order.at < at && new D(order.filled).eq(filled)))) {
+          throw new LatePush('Gate 部分成交后收到较早的同号委托推送', { lookupId: order.id, partial: true });
+        }
         invalidate(false);
         return false;
       }

@@ -1339,8 +1339,8 @@ test('KORU 部成复查 199.5 股遇旧 OPEN 与核仓期间资产更新，核�
   assert.deepEqual(f.orders.slice(count + 2).map(o => [o.type, o.qty]), [['LIMIT', '200'], ['MARKET', '200']]);
 });
 
-for (const scenario of ['partial', 'tail', 'during-read', 'full', 'second', 'twice', 'old-partial', 'held', 'low', 'early-low', 'foreign',
-  'filtered', 'id', 'expired', 'stop', 'miss', 'dispute', 'recheck-conflict', 'unknown', 'dirty', 'newer', 'no-ack', 'stream-lost']) {
+for (const scenario of ['partial', 'tail', 'during-read', 'full', 'second', 'twice', 'old-partial', 'old-repeat', 'held', 'low', 'early-low', 'foreign',
+  'filtered', 'id', 'expired', 'stop', 'miss', 'dispute', 'recheck-conflict', 'unknown', 'dirty', 'newer', 'old-conflict', 'no-ack', 'stream-lost']) {
   test('KORU 部成复查撤余、按原号核对净差和临发保护 ' + scenario, { timeout: 8000 }, async t => {
     t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
     const f = await exchange(t);
@@ -1371,6 +1371,11 @@ for (const scenario of ['partial', 'tail', 'during-read', 'full', 'second', 'twi
       f.fill(o, scenario === 'second' ? '70' : '199.5');
       if (scenario !== 'second') race();
       if (scenario === 'old-partial') f.push('order', { ...o, update_time: old.update_time });
+      if (scenario === 'old-repeat' || scenario === 'old-conflict') {
+        f.push('order', old);
+        f.push('order', { ...o, executed_qty: '20', update_time: old.update_time });
+        if (scenario === 'old-conflict') f.push('order', { ...old, update_time: String(Date.now() + 1) });
+      }
       if (scenario === 'dirty' || scenario === 'newer') f.push('order', scenario === 'dirty' ? { ...old, error: 'bad' } : old);
     };
     f.flags.onCancel = o => {
@@ -1403,7 +1408,7 @@ for (const scenario of ['partial', 'tail', 'during-read', 'full', 'second', 'twi
     await control;
     const job = f.ledger().job!;
     const markets = f.dispatched.filter(o => o.type === 'MARKET').map(o => o.qty);
-    const success = ['partial', 'tail', 'during-read', 'full', 'second', 'twice', 'old-partial'].includes(scenario);
+    const success = ['partial', 'tail', 'during-read', 'full', 'second', 'twice', 'old-partial', 'old-repeat'].includes(scenario);
     if (success) {
       const total = scenario === 'full' ? '200' : scenario === 'tail' || scenario === 'during-read' ? '199.9' : '199.5';
       assert.equal(job.done, total, job.message);
@@ -1411,12 +1416,12 @@ for (const scenario of ['partial', 'tail', 'during-read', 'full', 'second', 'twi
       assert.deepEqual(markets, scenario === 'second' ? ['70', '129.5'] : [total]);
       assert.equal(f.qty.BINANCE, '-' + total);
       assert.match(JSON.stringify(job.pushChecks), /部分成交复查通过/);
-      if (scenario === 'old-partial') assert.match(JSON.stringify(job.pushChecks), /较早的同号委托推送/);
+      if (scenario.startsWith('old-')) assert.match(JSON.stringify(job.pushChecks), /较早的同号委托推送/);
     } else {
       assert.equal(job.status, 'review', job.message);
       assert.equal(job.done, '0');
       assert.deepEqual(markets, scenario === 'unknown' ? ['199.5'] : []);
-      if (['unknown', 'miss', 'dispute', 'newer'].includes(scenario)) {
+      if (['unknown', 'miss', 'dispute', 'newer', 'old-conflict'].includes(scenario)) {
         const original = job[scenario === 'unknown' ? 'ioc' : 'pending'];
         assert.equal(original?.text, f.orders.at(-1)!.text);
         if (scenario === 'dispute') assert.equal(f.ledger().pendingConflict, true);

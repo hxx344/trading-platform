@@ -667,13 +667,15 @@ for (const timing of ['before-send', 'before-ack', 'before-ack-partial', 'tracki
 });
 
 for (const kind of [
-  'clears', 'persistent', 'foreign', 'no-push', 'wrong-id', 'wrong-time', 'late-fill', 'missing',
-  'position', 'risk', 'missing-asset', 'read-error', 'cancel-error', 'disconnect', 'pause', 'post-position',
+  'clears', 'persistent', 'foreign', 'foreign-symbol', 'no-push', 'wrong-id', 'wrong-time', 'late-fill', 'missing',
+  'position', 'risk', 'missing-asset', 'listed-missing-asset', 'venue-first', 'read-error', 'cancel-error',
+  'disconnect', 'pause', 'post-position', 'venue-first-old',
 ] as const) {
   test('KORU 跟踪核仓撞上零成交撤单 ' + kind, { timeout: 9000 }, async t => {
     t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
     const f = await exchange(t, undefined, { pause: async () => { await new Promise<void>(resolve => setImmediate(resolve)); } });
     const events: string[] = [];
+    const venueFirst = kind === 'venue-first' || kind === 'venue-first-old';
     let pause: Promise<unknown> | undefined;
     if (kind === 'clears') {
       await f.start({ qty: '1000', slice: '1000' });
@@ -693,26 +695,32 @@ for (const kind of [
     f.flags.onMaker = o => {
       if (f.orders.length > offset + 1) { events.push('repost'); f.fill(o, o.qty); return; }
       f.push('order', o);
+      const open = { ...o };
       setImmediate(() => { t.mock.timers.tick(2100); f.publish('GATE'); f.publish('BINANCE'); });
       if (kind === 'cancel-error') f.hooks.cancelReply = () => ({ result: { code: '100004' }, payload: '' });
       f.flags.onCancel = row => {
         events.push('cancel');
         if (kind === 'no-push') Object.assign(row, { state: 'CANCELLED', update_time: String(Date.now()) });
-        else f.cancel(row);
+        else if (!venueFirst) f.cancel(row);
         f.flags.shortBid = '9.97';
         f.publish('BINANCE');
       };
       f.hooks.openOrders = active => {
         if (!events.length) {
+          if (venueFirst) f.cancel(o);
           f.tickers.at(-1)!.push(bookTicker('9.97', '9.98'));
           events.push('list-' + o.state);
           if (kind === 'missing') f.flags.missing = 'POC';
           if (kind === 'risk') f.flags.trackRisk = 'blocked';
           if (kind === 'missing-asset') { f.flags.trackRisk = 'missing-asset'; return []; }
+          if (kind === 'listed-missing-asset') f.flags.trackRisk = 'missing-asset';
           if (kind === 'position') f.qty.BINANCE = '-1';
           if (kind === 'disconnect') f.ws.close(1006);
           if (kind === 'read-error') throw new Error('private-test-data');
           if (kind === 'foreign') return [o, { ...o, text: 'foreign', order_id: '9999' }];
+          if (kind === 'foreign-symbol') return [o, {
+            ...o, symbol: 'GATE_FUTURE_BTC_USDT', text: 'foreign', order_id: '9999', state: 'OPEN',
+          }];
           if (kind === 'wrong-id') return [{ ...o, order_id: '9999' }];
           if (kind === 'wrong-time') return [{ ...o, update_time: String(Date.now() - 1) }];
           return [o];
@@ -720,6 +728,8 @@ for (const kind of [
         events.push('account');
         return kind === 'persistent' ? [o] : active;
       };
+      if (kind === 'venue-first-old') f.hooks.lookupReply = row =>
+        events.filter(e => e === 'detail').length === 1 ? open : row;
       f.hooks.onLookup = row => {
         if (row !== o || !events.length) return;
         events.push('detail');
@@ -734,8 +744,13 @@ for (const kind of [
     await f.service.tick();
     await pause;
     const state = f.ledger(), orders = f.orders.slice(offset);
-    assert.deepEqual(events.slice(0, 2), ['cancel', 'list-CANCELLED']);
-    assert.equal(f.flags.cancels, 1);
+    if (venueFirst) {
+      assert.deepEqual(events.slice(0, 2), ['list-CANCELLED', 'detail']);
+      assert.equal(f.flags.cancels, 0);
+    } else {
+      assert.deepEqual(events.slice(0, 2), ['cancel', 'list-CANCELLED']);
+      assert.equal(f.flags.cancels, 1);
+    }
     if (kind === 'clears') {
       assert.equal(state.job?.status, 'running', state.job?.message);
       assert.deepEqual(events.slice(2, 5), ['detail', 'account', 'repost']);
@@ -758,9 +773,12 @@ for (const kind of [
     if (kind === 'cancel-error') assert.match(state.job.message, /撤单回执异常/);
     if (kind === 'post-position') assert.deepEqual(events.slice(2, 4), ['detail', 'account']);
     if (kind === 'persistent') assert.equal(events.filter(e => e === 'account').length, 5);
-    if (kind === 'foreign' || kind === 'no-push') assert.match(state.job.message, /挂单列表/);
+    if (kind === 'foreign' || kind === 'foreign-symbol' || kind === 'no-push') {
+      assert.match(state.job.message, /挂单列表/);
+      assert.ok(!events.includes('account'));
+    }
     if (kind === 'risk') assert.match(state.job.message, /保证金|风险/);
-    if (kind === 'missing-asset') assert.match(state.job.message, /单一 USDT/);
+    if (kind === 'missing-asset' || kind === 'listed-missing-asset') assert.match(state.job.message, /单一 USDT/);
     if (kind === 'position') assert.match(state.job.message, /持仓不符|持仓与|无法由本批/);
     if (kind === 'read-error') {
       assert.match(state.job.message, /读取/);

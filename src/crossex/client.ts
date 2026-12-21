@@ -514,7 +514,8 @@ function parseAccount(at: number, uid: string | undefined, account: unknown, pos
   const terminal = result.openOrders.find(order => order.terminal);
   // Only a lone zero-fill maker cancellation needs the simultaneous risk
   // snapshot. Preserve the original failure and retry rules for other lists.
-  if (terminal && (result.openOrders.length !== 1 || terminal.venue !== 'GATE' || terminal.tif !== 'POC' ||
+  // readList filters untracked contracts. Uniqueness must hold before that filter.
+  if (terminal && (!Array.isArray(open) || open.length !== 1 || terminal.venue !== 'GATE' || terminal.tif !== 'POC' ||
       terminal.side !== 'BUY' || terminal.reduceOnly || terminal.status !== 'CANCELLED' || terminal.filled !== '0')) {
     throw new TerminalOpenOrdersError(user, result.openOrders);
   }

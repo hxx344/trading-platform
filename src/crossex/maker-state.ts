@@ -758,6 +758,10 @@ export function makerState(link: MakerLink, book: Book, initialBase: Account, si
   }
   return {
     report, supersededByCancel, matchesCancelPush, account, dispatch, restrict, invalidate, checkRest,
+    zeroCancelAt(text: string) {
+      const prior = reports.get(text)?.order;
+      return prior?.terminal && prior.status === 'CANCELLED' && prior.filled === '0' ? prior.at : undefined;
+    },
     beginOrder, endOrder, resetBase, canReuseBase, trackingAccount, available,
     currentBase: () => restrict(base),
     get hasOpenOrderBase() { return baseHasOpenOrder; },

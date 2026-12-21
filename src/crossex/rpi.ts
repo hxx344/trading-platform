@@ -263,7 +263,7 @@ interface LiveDrain {
 // A successful DELETE only acknowledges the request. A terminal lookup and evidence fence
 // are mandatory even if the account is flat. A fresh live report is required for a retry.
 async function finishOrder(rt: Runtime, slot: Slot, cancelSent = false, live?: LiveDrain, first?: Order,
-  onSettled?: (order: Order, at: number) => void, onReadFailure?: () => void) {
+  onSettled?: (order: Order, at: number) => void, onReadFailure?: () => void, venueCancelAt?: number) {
   const job = rt.book.state.job!;
   requireIntent(job, slot, job[slot]!);
   let cancels = Number(cancelSent);
@@ -321,7 +321,10 @@ async function finishOrder(rt: Runtime, slot: Slot, cancelSent = false, live?: L
       }
     }
     const shouldCancel = !tail && !cancelUnverified() && cancels < maxCancels && (!cancelSent || attempt > 0);
-    if (active && shouldCancel) {
+    // A fallback account read or a lagging GET cannot restore the old OPEN's
+    // authority to cancel. Newer live evidence still permits a defensive cancel.
+    const superseded = venueCancelAt !== undefined && active?.filled === '0' && active.at <= venueCancelAt;
+    if (active && shouldCancel && !superseded) {
       if (live) live.cancel(active.id);
       else await rt.cancelMaker(rt.book.state.job!.pending!, active.id).catch(() => {});
       cancels++;
@@ -821,6 +824,7 @@ export async function executeMaker(rt: Runtime, initialPrice: Pricing, initialGu
     let trackingError: Error | undefined;
     let pendingTrack: Promise<void> | undefined;
     let nativeWithdrawal = false;
+    let venueCancelAt: number | undefined;
     let sawSupersededOpen = false;
     let listedCancel: Order | undefined;
     let chaseSince: number | undefined;
@@ -939,6 +943,13 @@ export async function executeMaker(rt: Runtime, initialPrice: Pricing, initialGu
       withdrawing = true;
       wake?.();
       if (!draining && !cancellation && verified && !verified.terminal && book.state.job?.pending?.text === maker.text) {
+        // A venue cancellation seen before our first DELETE supersedes the
+        // previously verified OPEN, even when both events share a timestamp.
+        if (openRecovery && nativeWithdrawal) venueCancelAt ??= fast?.zeroCancelAt(maker.text);
+        if (venueCancelAt !== undefined) {
+          recoveryVeto ||= 'Gate 在主动撤单前已返回撤单终态';
+          return;
+        }
         startCancel(verified.id);
       }
     };
@@ -1307,7 +1318,7 @@ export async function executeMaker(rt: Runtime, initialPrice: Pricing, initialGu
               if (gap(book.state).gt(0)) exposedAt ??= checkedAt;
               try { await hedge(); } catch (error) { failures.push(error); }
             },
-          }, undefined, recordSettled, () => readFailure('Gate 撤单复查'));
+          }, undefined, recordSettled, () => readFailure('Gate 撤单复查'), venueCancelAt);
           if (failures.length) throw failures[0];
         } else {
           try {
@@ -1485,7 +1496,7 @@ export async function executeMaker(rt: Runtime, initialPrice: Pricing, initialGu
       await cancellation;
       if (book.state.job?.pending) {
         if (draining) throw conflict('Gate ' + label + ' 余单未核清，请立即到 CrossEx 按原号查撤');
-        try { await finishOrder(rt, 'pending', !!cancellation, undefined, undefined, recordSettled); }
+        try { await finishOrder(rt, 'pending', !!cancellation, undefined, undefined, recordSettled, undefined, venueCancelAt); }
         catch { throw conflict('Gate ' + label + ' 余单未核清，请立即到 CrossEx 按原号查撤'); }
       }
       if (!book.state.job?.pending && !book.state.job?.ioc && !book.blocked && !matched(book.state.owned, plan.short)) {

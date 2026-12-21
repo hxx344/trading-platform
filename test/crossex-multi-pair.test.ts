@@ -1333,6 +1333,7 @@ test('双向选 Maker（makerLeg=B）：parsePlan、逆向折算、RPI 门禁、
   const svcDir = mkdtempSync(join(tmpdir(), 'cx-svc-maker-b-'));
   let svcClock = Date.now();
   let svcCancelCalls = 0;
+  let rejectFirst = false, staleBeforeSend = false, stepB = '0.1';
   let svcLookupCalls = 0;
   const svcOrders = new Map<string, Order>();
   const svc = openCrossEx({
@@ -1341,8 +1342,9 @@ test('双向选 Maker（makerLeg=B）：parsePlan、逆向折算、RPI 门禁、
     now: () => svcClock,
     holdLocks: async () => ({ release() {} }),
     market: {
+      isBookCurrent: () => !staleBeforeSend,
       async read() { return { gate: quoteOf('GATE', 'GATE_FUTURE_KORU_USDT', '6.5', svcClock, ruleOf({ supportRpi: true })), short: quoteOf('BINANCE', 'BINANCE_FUTURE_KORU_USDT', '6.5', svcClock, ruleOf({ supportRpi: true })) }; },
-      async readPair() { return { gate: quoteOf('BINANCE', 'BINANCE_FUTURE_KORU_USDT', '100', svcClock, ruleOf({ supportRpi: false })), short: quoteOf('GATE', 'GATE_FUTURE_EWY_USDT', '50', svcClock, ruleOf({ supportRpi: true })) }; },
+      async readPair() { return { gate: quoteOf('BINANCE', 'BINANCE_FUTURE_KORU_USDT', '100', svcClock, ruleOf({ supportRpi: false })), short: quoteOf('GATE', 'GATE_FUTURE_EWY_USDT', '50', svcClock, ruleOf({ supportRpi: true, step: stepB })) }; },
     },
     clientFactory: (_creds, _fetch, guard) => ({
       async account() {
@@ -1354,6 +1356,7 @@ test('双向选 Maker（makerLeg=B）：parsePlan、逆向折算、RPI 门禁、
       async history() { return { orders: [], trades: [] }; },
       async place(intent) {
         guard?.();
+        if (rejectFirst) throw new OrderRejected('模拟首腿明确拒绝');
         const id = 'svc-1';
         svcOrders.set(intent.text, { ...intent, id, at: svcClock, terminal: false, filled: '0', average: null, status: 'OPEN' });
         return id;
@@ -1403,6 +1406,65 @@ test('双向选 Maker（makerLeg=B）：parsePlan、逆向折算、RPI 门禁、
     }, 'tester'),
     /请重新确认挂单腿/,
   );
+  const change = {
+    confirm: true, requestId: 'edit-b-leg', jobId: started.jobId, action: 'edit-plan',
+    uid: '1001', remaining: '10', revision: pausedState.revision, mode: 'rpi', makerLeg: 'B',
+    qty: '10', slice: prev.plan.slice, intervalSec: 21, spreadBps: prev.plan.spreadBps,
+    slippageBps: prev.plan.slippageBps, bindingVersion: pausedState.bindingVersion,
+  };
+  await assert.rejects(svc.command('control', { ...change, requestId: 'edit-leg', makerLeg: 'A' }, 'tester'), /挂单腿/);
+  await svc.command('control', change, 'tester');
+  const edited = svc.readonlyState().job!;
+  assert.equal(edited.status, 'paused');
+  assert.deepEqual(edited.plan, { ...prev.plan, intervalSec: 21 });
+  await assert.rejects(svc.command('control', { ...change, requestId: 'edit-notional', spreadBps: '1',
+    revision: svc.readonlyState().revision }, 'tester'), /不支持修改最低价差/);
+  rejectFirst = true;
+  await svc.command('control', { confirm: true, requestId: 'res-ok-leg', jobId: started.jobId, action: 'resume',
+    uid: '1001', remaining: '10', revision: svc.readonlyState().revision, mode: 'rpi', makerLeg: 'B' }, 'tester');
+  await svc.tick();
+  const rejected = svc.readonlyState();
+  assert.equal(rejected.job?.status, 'paused', rejected.job?.message);
+  assert.match(rejected.job!.message, /首腿明确拒绝/);
+  assert.equal(rejected.job?.hedgeCheck, undefined);
+  await svc.command('control', { ...change, requestId: 'edit-post-reject', revision: rejected.revision, slice: '5' }, 'tester');
+  assert.equal(svc.readonlyState().job?.plan.slice, '5');
+  staleBeforeSend = true;
+  await svc.command('control', { confirm: true, requestId: 'res-pre-send', jobId: started.jobId, action: 'resume',
+    uid: '1001', remaining: '10', revision: svc.readonlyState().revision, mode: 'rpi', makerLeg: 'B' }, 'tester');
+  await svc.tick();
+  const unsent = svc.readonlyState();
+  assert.equal(unsent.job?.status, 'paused', unsent.job?.message);
+  assert.match(unsent.job!.message, /首腿发送条件失效/);
+  assert.equal(unsent.job?.pending, null);
+  assert.equal(unsent.job?.hedgeCheck, undefined);
+  staleBeforeSend = false;
+  await svc.command('control', { ...change, requestId: 'edit-unsent', revision: unsent.revision, slice: '4' }, 'tester');
+  assert.equal(svc.readonlyState().job?.plan.slice, '4');
+  await svc.command('control', { confirm: true, requestId: 'stop-reject', jobId: started.jobId, action: 'stop' }, 'tester');
+  stepB = '1';
+  const same: PairConfig = { ...ewyPair, id: 'custom', ratioMode: 'qty', ratio: '1', legB: { ...ewyPair.legB, side: 'SHORT' } };
+  const ss = await svc.preview({ ...baseRaw, mode: 'fok', pair: same, legALeverage: '20', legBLeverage: '20' }, 'tester');
+  const again = await svc.command('start', { confirm: true, requestId: 'same-start', previewId: ss.previewId }, 'tester');
+  await svc.command('control', { confirm: true, requestId: 'same-pause', jobId: again.jobId, action: 'pause' }, 'tester');
+  const editSame = { confirm: true, jobId: again.jobId, action: 'edit-plan', uid: '1001', remaining: '10',
+    bindingVersion: pausedState.bindingVersion, revision: svc.readonlyState().revision, qty: '10', slice: '2',
+    intervalSec: 21, spreadBps: '0', slippageBps: '20' };
+  await assert.rejects(svc.command('control', { ...editSame, requestId: 'same-spread', spreadBps: '10000' }, 'tester'), /不支持修改最低价差/);
+  await assert.rejects(svc.command('control', { ...editSame, requestId: 'same-step', slice: '1.5' }, 'tester'), /正整数倍/);
+  await svc.command('control', { ...editSame, requestId: 'same-ok' }, 'tester');
+  assert.equal(svc.readonlyState().job?.plan.slice, '2');
+  for (const action of ['open', 'close'] as const) {
+    const market = { gate: quoteOf('BINANCE', same.legA.symbol, '100', now),
+      short: quoteOf('GATE', same.legB.symbol, '50', now, ruleOf({ step: '1' })) };
+    const owned = action === 'open' ? {} : { [same.legA.symbol]: '-3', [same.legB.symbol]: '-3' };
+    const price = (slice: string, qty = '5', ratio = '1') => computePairPricing(market,
+      { ...ss.plan, action, qty, slice, pair: { ...same, ratio } }, accountOf(now), owned, now, '2');
+    assert.equal(price('1.5').next, '0');
+    assert.equal(price('1', '5.5').next, '0');
+    assert.equal(price('1').nextB, '1');
+    assert.equal(price('1', '5', '2.5').step, '0.4');
+  }
   assert.equal(svcCancelCalls, 0);
   assert.equal(svcLookupCalls, 0);
 });
@@ -1629,6 +1691,7 @@ test('R3 修复回归：P1 对账防残腿放行、对冲结算原子推进 done
   });
   assert.equal(book3.state.job?.status, 'review');
   assert.ok(book3.state.job?.pending);
+  assert.ok(book3.state.job?.hedgeCheck);
 
   // 4. P1-3: cancelMaker 瞬时失败会按有界退避重试（最多 3 次）
   const dir4 = mkdtempSync(join(tmpdir(), 'cx-fix1-cancel-'));

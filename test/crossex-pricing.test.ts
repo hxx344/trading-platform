@@ -1374,6 +1374,8 @@ test('evaluateMaker 区分 hold / chase / withdraw 并在保证金不足以追�
   const chase = evaluateMaker(bn, openPlan, now, account, resting, null, '10');
   assert.equal(chase.action, 'chase');
   assert.equal(chase.targetPrice, '10.011');
+  assert.equal(evaluateMaker(bn, openPlan, now, account, resting, null, '10', '0',
+    { catchUp: false, previousPrice: '10.01' }).action, 'hold');
   assert.equal(trackMaker(bn, openPlan, now, account, resting, null, '10'), false);
 
   // 3. 追价所需保证金超出现有可用额时（但现价仍可承受），安全降级为 hold 不盲撤
@@ -1424,11 +1426,12 @@ test('evaluateMaker 区分 hold / chase / withdraw 并在保证金不足以追�
   assert.equal(stale.action, 'withdraw');
   assert.equal(stale.reason, 'stale');
 
-  // 9. 平仓方向对称验证：空腿卖一跌（目标卖价下移可更易成交）-> chase；空腿卖一涨 -> adverse-price；Gate 买一抬至卖单价及以上 -> cross-book
+  // 9. 平仓排位期不跟随空腿单独下跌，追进度时允许降价。保护撤单始终优先。
   const closePlan: Plan = { ...openPlan, action: 'close', spreadBps: '-10' };
   const closeAccount: Account = { ...account, positions: { GATE: '10', BINANCE: '-10', OKX: '0' } };
   bn.gate.bids = [['9.90', '1000']];
   bn.gate.bid = '9.90';
+  bn.gate.ask = bn.gate.asks[0][0] = '10.001';
   bn.short.asks = [['10.00', '1000']];
   bn.short.ask = '10.00';
   const cp0 = pricePlan(bn, closePlan, now, closeAccount);
@@ -1436,7 +1439,18 @@ test('evaluateMaker 区分 hold / chase / withdraw 并在保证金不足以追�
   const closeRest = cp0.gateLimit!;
   bn.short.asks = [['9.96', '1000']];
   bn.short.ask = '9.96';
-  const closeChase = evaluateMaker(bn, closePlan, now, closeAccount, closeRest, null, '10');
+  assert.equal(closeRest, '10');
+  assert.equal(evaluateMaker(bn, closePlan, now, closeAccount, closeRest, null, '10').action, 'hold');
+  bn.gate.ask = bn.gate.asks[0][0] = closeRest;
+  const repost = priceMakerOrder(bn, closePlan, now, closeAccount, '0', '0', '10', { catchUp: false, previousPrice: closeRest });
+  assert.ok(repost.kind === 'ready' && repost.pricing.gateLimit === closeRest);
+  bn.gate.ask = bn.gate.asks[0][0] = '9.999';
+  const stolen = evaluateMaker(bn, closePlan, now, closeAccount, closeRest, null, '10');
+  assert.deepEqual([stolen.action, stolen.targetPrice], ['chase', '9.998']);
+  assert.equal(evaluateMaker(bn, closePlan, now, closeAccount, closeRest, null, '10', '0',
+    { catchUp: false, previousPrice: '9.999' }).action, 'hold');
+  bn.gate.ask = bn.gate.asks[0][0] = '10.001';
+  const closeChase = evaluateMaker(bn, closePlan, now, closeAccount, closeRest, null, '10', '0', { catchUp: true });
   assert.equal(closeChase.action, 'chase');
   assert.ok(Number(closeChase.targetPrice) < Number(closeRest));
   bn.short.asks = [['10.05', '1000']];

@@ -18,7 +18,7 @@ import {
   MAKER_ACCOUNT_REUSE_MAX_AGE_MS, MAKER_BATCH_MAX_MS, MAKER_CHASE_COOLDOWN_MS, MAKER_CHASE_DEBOUNCE_MS,
   MAKER_DUST_MS, MAKER_MAX_ENTRY_BOUNCES, MAKER_MAX_ORDERS_PER_BATCH, MAKER_MAX_POST_ONLY_COOLDOWNS, MAKER_MODES,
   MAKER_PLACE_WINDOW_MAX, MAKER_PLACE_WINDOW_MS, MAKER_POST_ONLY_BOUNCE_WINDOW_MS, MAKER_POST_ONLY_COOLDOWN_MS,
-  MAKER_REPOST_MIN_GAP_MS, MAKER_TTL_MS, MAKER_WAIT_MARKET_MS, usesMarketHedge, usesQueuePricing,
+  MAKER_REPOST_MIN_GAP_MS, MAKER_TTL_MS, MAKER_WAIT_MARKET_MS, makerQueueWaitMs, usesKoruOpenRecovery, usesMarketHedge, usesQueuePricing,
   type Account, type CrossExClient, type Intent, type Job, type Order,
 } from './types.ts';
 
@@ -598,14 +598,15 @@ export async function executeMaker(rt: Runtime, initialPrice: Pricing, initialGu
   const batchTarget = new D(initialPrice.next);
   const batchStartDone = new D(job.done);
   const queuePricing = usesQueuePricing(plan);
+  const openRecovery = usesKoruOpenRecovery(plan);
   let firstPlacedAt: number | undefined, previousPrice: string | undefined;
   let catchUp = false;
-  // 给初始报价两次追价冷却时间。只按已核实的双腿成交比例延长，最多延长一个核仓周期。
+  // 分时计划留出排队窗口。只按已核实的双腿成交比例延长，最多延长一个核仓周期。
   // 一旦落后，本批沿用原积极报价，撤挂、空成交和盘口等待均不重置起点。
   function pace(at: number): MakerPace | undefined {
     if (!queuePricing) return undefined;
     if (!catchUp && firstPlacedAt !== undefined) {
-      const elapsed = at - firstPlacedAt - 2 * MAKER_CHASE_COOLDOWN_MS;
+      const elapsed = at - firstPlacedAt - makerQueueWaitMs(plan);
       if (elapsed >= 0) {
         const paired = new D(book.state.job!.done).minus(batchStartDone);
         catchUp = batchTarget.times(elapsed).gte(paired.times(MAKER_ACCOUNT_REFRESH_MS));
@@ -654,6 +655,7 @@ export async function executeMaker(rt: Runtime, initialPrice: Pricing, initialGu
   let activeFastSignal: (() => void) | undefined;
   let activeWithdraw: ((kind?: WithdrawKind) => void) | undefined;
   let activeEvaluate: (() => void) | undefined;
+  let adverseAt = 0;
   let activeClearChase: (() => void) | undefined;
   let wakeStopWait: (() => void) | undefined;
   let wakeBookWait: (() => void) | undefined;
@@ -670,7 +672,7 @@ export async function executeMaker(rt: Runtime, initialPrice: Pricing, initialGu
     fast = makerState(link, book, initialBase, () => {
       activeFastSignal?.();
       if (fast && !fast.streamHealthy) {
-        if (queuePricing && fast.invalidStream) activeWithdraw?.('risk');
+        if (openRecovery && fast.invalidStream) activeWithdraw?.('risk');
         wakeStopWait?.();
       }
       wakeBookWait?.();
@@ -803,6 +805,7 @@ export async function executeMaker(rt: Runtime, initialPrice: Pricing, initialGu
     let checkedTrades = 0;
     let trackingError: Error | undefined;
     let pendingTrack: Promise<void> | undefined;
+    let nativeWithdrawal = false;
     let chaseSince: number | undefined;
     let chaseTimer: ReturnType<typeof setTimeout> | undefined;
     let postHedgeTimer: ReturnType<typeof setTimeout> | undefined;
@@ -895,6 +898,18 @@ export async function executeMaker(rt: Runtime, initialPrice: Pricing, initialGu
     };
     const lost = () => { readFailure(); disconnected = true; withdraw('lost'); };
 
+    const checkTicker = () => {
+      if (!queuePricing || !link || closed || withdrawing || draining || stopBatch ||
+          book.state.job?.pending?.text !== maker.text || requiredFill().gte(maker.qty)) return;
+      const at = link.prices.adverseAt(plan, maker.price, orderBasis.short.at);
+      if (at !== undefined) {
+        adverseAt = at;
+        nativeWithdrawal = true;
+        // 回号或对冲期间也记住逆价。优先核清增量并对冲，余单只能按已核实的原号撤。
+        if (!needsLookup() && !hedging && !book.state.job.ioc) withdraw('adverse');
+      }
+    };
+
     const evaluateLiveMarket = (fallbackMarket?: Market) => {
       if (!orderActive || closed || withdrawing || draining || stopBatch || rt.stopping() ||
           book.state.job?.status !== 'running' || book.state.job?.pending?.text !== maker.text) {
@@ -904,6 +919,8 @@ export async function executeMaker(rt: Runtime, initialPrice: Pricing, initialGu
       const unfilled = new D(maker.qty).minus(requiredFill());
       if (!unfilled.gt(0)) { clearChase(); return; }
       if (needsLookup() || hedging || book.state.job.ioc) { clearChase(); return; }
+      checkTicker();
+      if (withdrawing) return;
       const curGap = gap(book.state);
       const rem = new D(maker.qty).minus(book.state.job.makerFilled!).plus(curGap);
       if (!rem.minus(curGap).gt(0)) { clearChase(); return; }
@@ -970,6 +987,8 @@ export async function executeMaker(rt: Runtime, initialPrice: Pricing, initialGu
     };
     activeWithdraw = withdraw;
     activeEvaluate = evaluateLiveMarket;
+    // 每张单跟随当前连接订阅，重连后的挂单也能接收信号。
+    const unsubTicker = queuePricing ? link?.prices.onTicker(checkTicker) : undefined;
     activeClearChase = clearChase;
 
     const monitor = (periodic = false) => {
@@ -1199,6 +1218,28 @@ export async function executeMaker(rt: Runtime, initialPrice: Pricing, initialGu
         prefetch();
         if (trackingError) throw trackingError;
         if (withdrawing) {
+          // 原生一档可能在核仓途中先触发撤单。只按已核实的累计推送对冲，
+          // 保留原号直至慢读审计结束，再走撤后查单和结清屏障。
+          let lastLookup: DrainMark | undefined;
+          while (nativeWithdrawal && pendingTrack && fast && !trackingError && !rt.stopping()) {
+            let pushed = more() ? fast.report('pending') : undefined;
+            // 部成紧跟撤单终态时推送不能直接入账。按原号并行查证，每次新证据最多查一次。
+            if (!pushed && needsLookup() && (!lastLookup || changed(lastLookup))) {
+              lastLookup = markDrain();
+              pushed = await lookupOrder(rt, 'pending').catch(() => undefined);
+              if (trackingError || rt.stopping()) break;
+            }
+            if (!pushed || new D(pushed.filled).lt(requiredFill()) || !link?.prices.hedge(plan)) {
+              try {
+                await Promise.race([pendingTrack, new Promise<void>(resolve => { wake = resolve; })]);
+              } finally { wake = undefined; }
+              continue;
+            }
+            checkedTrades = trades().length;
+            const report = await readOrder(rt, 'pending', identified, pushed, () => true, true, recordSettled);
+            recordGateCapacity(report.filled, report.average);
+            if (!trackingError && !rt.stopping()) await hedge();
+          }
           await pendingTrack;
           if (trackingError) throw trackingError;
           draining = true;
@@ -1262,6 +1303,7 @@ export async function executeMaker(rt: Runtime, initialPrice: Pricing, initialGu
         monitor();
         const hadGap = gap(book.state).gt(0);
         if (!rt.stopping()) await hedge();
+        if (nativeWithdrawal && !withdrawing && !needsLookup() && requiredFill().lt(maker.qty)) withdraw('adverse');
         if (hadGap && link && !withdrawing && !needsLookup() && gap(book.state).isZero() && !postHedgeTimer &&
             new D(maker.qty).gt(book.state.job!.makerFilled!)) {
           postHedgeTimer = setTimeout(() => {
@@ -1306,7 +1348,8 @@ export async function executeMaker(rt: Runtime, initialPrice: Pricing, initialGu
           const result = await Promise.race([interrupted, tracking]).finally(() => { wake = undefined; });
           if (!result) {
             const pushed = marketHedge && !withdrawing && needsLookup() && await fast?.waitIncrement();
-            if (pushed && !withdrawing && new D(pushed.filled).gte(requiredFill()) && link?.prices.hedge(plan)) {
+            if ((nativeWithdrawal && fast) ||
+                (pushed && !withdrawing && new D(pushed.filled).gte(requiredFill()) && link?.prices.hedge(plan))) {
               interruptedRead = true;
               pendingTrack = account.then(a => {
                 fast!.audit(raw!);
@@ -1418,6 +1461,7 @@ export async function executeMaker(rt: Runtime, initialPrice: Pricing, initialGu
       activeFastSignal = undefined;
       activeWithdraw = undefined;
       activeEvaluate = undefined;
+      unsubTicker?.();
       activeClearChase = undefined;
       await cancellation;
       fast?.endOrder(final);
@@ -1446,7 +1490,7 @@ export async function executeMaker(rt: Runtime, initialPrice: Pricing, initialGu
     fast?.guard();
   }
 
-  const interrupted = () => disconnected || rt.stopping() || (link && !fast?.streamHealthy) || (queuePricing && !!recoveryVeto);
+  const interrupted = () => disconnected || rt.stopping() || (link && !fast?.streamHealthy) || (openRecovery && !!recoveryVeto);
   async function handleInterruption(): Promise<MakerOutcome | undefined> {
     await settleAccountBeforeExit(false);
     const pause = (why: string) => ({ pause: true, message: why + '，余单已核实，计划暂停' });
@@ -1456,7 +1500,7 @@ export async function executeMaker(rt: Runtime, initialPrice: Pricing, initialGu
     if (recoveryVeto) return pause(recoveryVeto);
     if (fast?.invalidStream) return pause('私有推送数据校验失败');
     const cause = privateFailureMessage(link?.ws);
-    if (!queuePricing || !link || !fast || !canReconnect(link.ws) || !rt.prepareMaker || cooldownOrder ||
+    if (!openRecovery || !link || !fast || !canReconnect(link.ws) || !rt.prepareMaker || cooldownOrder ||
         !link.lastGroup.length || link.lastGroup.some(o => o.status !== 'FILLED' && o.status !== 'CANCELLED') ||
         new D(book.state.job.done).eq(plan.qty)) return pause(cause);
     if (reconnected || link.reconnects >= MAX_MAKER_RECONNECTS) return pause(cause + '，已达重连上限');
@@ -1583,7 +1627,7 @@ export async function executeMaker(rt: Runtime, initialPrice: Pricing, initialGu
         let reusedBase = false;
         let account: Account;
         let fetchedMarket: Awaited<ReturnType<typeof readFreshMarket>>;
-        if (queuePricing && lastHadFill && link) {
+        if (queuePricing && !closing && lastHadFill && link) {
           const [fresh, prices] = await Promise.allSettled([readIdleAccount(book.state.owned), readFreshMarket()]);
           if (fresh.status === 'rejected') throw fresh.reason;
           if (prices.status === 'rejected') throw prices.reason;
@@ -1624,7 +1668,12 @@ export async function executeMaker(rt: Runtime, initialPrice: Pricing, initialGu
           quoteRevision = fast?.revision;
           const at = now();
           quotePace = pace(at);
-          return priceMakerOrder(adjustMarketCapacity(snapshot), plan, at, account, book.state.job!.done, job.startOwned ?? '0', batchLeft.toFixed(), quotePace);
+          const result = priceMakerOrder(adjustMarketCapacity(snapshot), plan, at, account, book.state.job!.done, job.startOwned ?? '0', batchLeft.toFixed(), quotePace);
+          if (queuePricing && result.kind === 'ready' && (snapshot.short.at < adverseAt ||
+              link?.prices.adverseAt(plan, result.pricing.gateLimit!, snapshot.short.at) !== undefined)) {
+            return { kind: 'wait-market', reason: '等待对冲深度更新' } as const;
+          }
+          return result;
         };
         let priced = reprice();
         // 若复用的基线在有挂单冻结 IM 时采样导致假保证金不足，补 1 次 REST 核实无挂单可用额。
@@ -1792,8 +1841,19 @@ export async function executeMaker(rt: Runtime, initialPrice: Pricing, initialGu
       guardState.cause = undefined;
       let step: Awaited<ReturnType<typeof runSingleOrder>>;
       try {
-        step = await runSingleOrder(nextPricing!, nextBasis!, nextBase!, nextGuard!, continuingBatch);
+        const guard = () => {
+          nextGuard!();
+          if (queuePricing && link?.prices.adverseAt(plan, nextPricing!.gateLimit!, nextBasis!.short.at) !== undefined) {
+            guardState.cause = { kind: 'reprice' };
+            throw new PauseMaker('等待 Binance 对冲深度更新');
+          }
+        };
+        step = await runSingleOrder(nextPricing!, nextBasis!, nextBase!, guard, continuingBatch);
       } catch (error) {
+        if (!continuingBatch && error instanceof PauseMaker && readGuardCause()?.kind === 'reprice' &&
+            !book.state.job?.pending && !book.state.job?.ioc && !book.state.inBatch && matched(book.state.owned, plan.short)) {
+          return { pause: false, message: '等待 Binance 对冲深度更新', retryAfterMs: 500 };
+        }
         if (continuingBatch && (error instanceof PauseMaker || error instanceof OrderRejected)) {
           const cause = readGuardCause();
           if (cause?.kind === 'conflict') throw cause.error;
@@ -1824,7 +1884,7 @@ export async function executeMaker(rt: Runtime, initialPrice: Pricing, initialGu
       lastHadFill = hadFill;
       lastWithdrawReason = withdrawReason;
       lastWasEntryBounce = false;
-      if (link && queuePricing) {
+      if (link && openRecovery) {
         const group = makerBatch(final.text, final.tif)!.id;
         link.lastGroup = [final, ...[...settledInBatch.values()].map(s => s.order).filter(o => iocBatch(o.text) === group)];
       }
@@ -1873,7 +1933,7 @@ export async function executeMaker(rt: Runtime, initialPrice: Pricing, initialGu
         }
         // Mixed cancellations share the fast retry budget but never authorize
         // another round. Cooldowns consume this batch's original time and size.
-        if (queuePricing && entryBounce && postOnlyBounce && postOnlyBounces === MAKER_MAX_ENTRY_BOUNCES &&
+        if (openRecovery && entryBounce && postOnlyBounce && postOnlyBounces === MAKER_MAX_ENTRY_BOUNCES &&
             cooldowns < MAKER_MAX_POST_ONLY_COOLDOWNS && ordersPlaced < MAKER_MAX_ORDERS_PER_BATCH &&
             now() + MAKER_POST_ONLY_COOLDOWN_MS < batchDeadline) {
           cooldownOrder = final;

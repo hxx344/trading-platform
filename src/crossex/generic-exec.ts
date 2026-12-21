@@ -41,7 +41,7 @@ import {
 } from './pair-pricing.ts';
 export { computeLegATargetQty, computeLegBTargetQty, computePairPricing, estimatePairBatchUsd, pickTierForNotional, qtyForPairAmount };
 import { readAccountAfterSettled, type SettledOrder } from './rpi.ts';
-import { isMakerMode, isMakerTif, MAKER_MODES, MAKER_TTL_MS, type Account, type CrossExClient, type Intent, type Order, type PairConfig } from './types.ts';
+import { isMakerMode, isMakerTif, MAKER_MODES, MAKER_TTL_MS, type Account, type CrossExClient, type Intent, type Job, type Order, type PairConfig } from './types.ts';
 
 const down = (v: Decimal, step: string) => v.div(step).floor().times(step);
 const up = (v: Decimal, step: string) => v.div(step).ceil().times(step);
@@ -272,7 +272,8 @@ async function submitAndWait(
   runtime: Runtime,
   intent: Intent,
   guard: () => void,
-  opts?: { waitMs?: number; cancelBy?: number; shouldStop?: () => boolean; sleep?: (ms: number) => Promise<void> },
+  opts?: { waitMs?: number; cancelBy?: number; shouldStop?: () => boolean; sleep?: (ms: number) => Promise<void>;
+    firstCheck?: Job['hedgeCheck'] },
 ): Promise<Order> {
   const { book, now, client } = runtime;
   // P2-28: 先校验连接与构造客户端再落盘 pending，避免凭据/锁失效造成确定未发单被误留 pending。
@@ -290,7 +291,7 @@ async function submitAndWait(
     s.job!.updatedAt = now();
     Object.assign(s, emptyEvidence());
     s.pendingAt = now();
-    if (s.job!.hedgeCheck && isGenericFirstText(intent.text)) s.job!.hedgeCheck.firstAt = s.pendingAt;
+    if (opts?.firstCheck) s.job!.hedgeCheck = { ...opts.firstCheck, firstAt: s.pendingAt };
   });
   const watch = watchEvidence(book)!;
   try {
@@ -307,6 +308,7 @@ async function submitAndWait(
         }
         book.update(s => {
           s.job!.pending = null;
+          if (opts?.firstCheck) delete s.job!.hedgeCheck;
           Object.assign(s, emptyEvidence());
           s.pendingAt = null;
           s.job!.updatedAt = now();
@@ -598,12 +600,8 @@ export async function executePairBatch(runtime: Runtime): Promise<{ retryAfterMs
       detach = () => { unsubscribe(); link.notify = undefined; link.lost = undefined; };
       void link.prices.read(market, job.plan, true).catch(() => { streamLost = true; wakePending(); });
     }
-    if (korea) {
-      book.update(s => {
-        s.job!.hedgeCheck = { beforeA: ownedMap[legA.symbol] ?? '0', beforeB: ownedMap[legB.symbol] ?? '0',
-          maxA: pricing.next, targetB: pricing.nextB! };
-        if (closing && (plan.korea?.exitDiscountBps != null || plan.korea?.takeProfitUsd != null)) s.job!.exitTriggered = true;
-      });
+    if (korea && closing && (plan.korea?.exitDiscountBps != null || plan.korea?.takeProfitUsd != null)) {
+      book.update(s => { s.job!.exitTriggered = true; });
     }
     let orderFirst: Order;
     try {
@@ -620,6 +618,8 @@ export async function executePairBatch(runtime: Runtime): Promise<{ retryAfterMs
       }, {
         ...(makerMode ? { waitMs: Math.min(MAKER_TTL_MS, (job.plan.korea?.maxNakedSec ?? 45) * 1000) } : {}),
         cancelBy: korea && opening && plan.korea ? pricing.expiresAt : undefined,
+        firstCheck: korea ? { beforeA: ownedMap[legA.symbol] ?? '0', beforeB: ownedMap[legB.symbol] ?? '0',
+          maxA: pricing.next, targetB: pricing.nextB! } : undefined,
         shouldStop: () => notRunning() || reprice || streamLost,
         sleep: sleepInterruptible,
       });

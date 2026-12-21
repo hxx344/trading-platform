@@ -151,6 +151,38 @@ async function fixture(t: TestContext, extraOpts: Partial<ServiceOptions> = {}) 
   };
 }
 
+test('暂停编辑双 FOK 校验持仓、剩余保证金与读取期间急停，保存不会续单或延长授权', async t => {
+  const f = await fixture(t);
+  f.a.available = '100000.1234567890123456789012345';
+  await f.start();
+  await f.tick();
+  await f.control('pause');
+  const state = await f.read();
+  const body = { action: 'edit-plan', jobId: state.job!.id, uid: '42', revision: state.revision,
+    bindingVersion: state.bindingVersion, remaining: '30', qty: '51', slice: '12', intervalSec: 33,
+    spreadBps: '-50', slippageBps: '5' };
+  f.a.positions.GATE = '16';
+  await assert.rejects(f.send('control', body), /外部仓位/);
+  f.a.positions.GATE = '15';
+  f.a.available = '1';
+  await assert.rejects(f.send('control', body), /保证金/);
+  f.a.available = '100000';
+  f.flags.onAccount = async () => { f.service.preemptInFlight(); };
+  await assert.rejects(f.send('control', body), /正在停止/);
+  f.flags.onAccount = undefined;
+  assert.deepEqual((await f.read()).job, state.job);
+  await f.tick(60000);
+  await f.send('control', body);
+  const next = (await f.read()).job!;
+  assert.equal(next.status, 'paused');
+  assert.equal(next.validUntil, state.job!.validUntil);
+  assert.equal(next.plan.capital, '100000.1234567890123456789012345');
+  assert.equal(f.orders.length, 2);
+  await f.control('resume');
+  await f.tick();
+  assert.equal((await f.read()).job!.done, '27');
+});
+
 test('CrossEx 真实账本分时开仓、暂停、重启、原号重放与只减平仓，停止后不得平外部仓', async t => {
   const f = await fixture(t);
   const { previewId } = await f.service.preview(plan, subject);

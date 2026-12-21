@@ -46,6 +46,7 @@ import {
   quoteCoinOf,
   resolveMakerLeg,
   resolvePair,
+  supportsMinSpread,
   resolveRoleSpecs,
 } from './pair.ts';
 import { leverageCheck, priceBalance, pricePlan } from './pricing.ts';
@@ -66,7 +67,7 @@ import {
 import { matchesMaker, recoverMaker } from './rpi.ts';
 import { connectMaker, MAX_MAKER_RECONNECTS, recheckMakerGroup } from './maker-state.ts';
 import { canReconnect, privateFailureMessage } from './private-stream.ts';
-import { ALL_VENUES, isTradingVenue, isFokMode, isMakerMode, isMakerTif, makerBatch, MAKER_MODES, usesQueuePricing } from './types.ts';
+import { ALL_VENUES, isTradingVenue, isFokMode, isMakerMode, isMakerTif, makerBatch, MAKER_MODES, usesKoruOpenRecovery } from './types.ts';
 import type { Account, BalancePreview, Credentials, CrossExHistoryPage, HistoryKind, HistoryQuery, HistoryStreamStatus, HistoryTruncatedReason, HistoryVenueFilter, HistoryView, Intent, Job, LegacyVenue, Order, PairConfig, Preview, RebalancePreview, Receipt, ShortVenue, State, Trade, Venue } from './types.ts';
 
 const HISTORY_PAGE_SIZE = 100;
@@ -349,7 +350,7 @@ export function openCrossEx({ dir, assertWriter, now = Date.now, market = create
       const current = runtime.link;
       if (current?.ws.alive && current.job === job!.id && current.binding === bindingVersion) return;
       const prior = current && current.job === job!.id && current.binding === bindingVersion &&
-        usesQueuePricing(job!.plan) ? current : undefined;
+        usesKoruOpenRecovery(job!.plan) ? current : undefined;
       const fence = killFence;
       const cancelled = () => killFence !== fence || runtime.stopping() || book.state.job?.status !== 'running';
       const checkReconnect = () => {
@@ -456,7 +457,7 @@ export function openCrossEx({ dir, assertWriter, now = Date.now, market = create
   function retireIdleLink() {
     const { job, bindingVersion } = book.state, link = runtime.link;
     if (link && !working && (stopping || job?.status !== 'running' || job.id !== link.job ||
-        job.pendingHedge || bindingVersion !== link.binding || (!link.ws.alive && !usesQueuePricing(job.plan)) || blocked())) {
+        job.pendingHedge || bindingVersion !== link.binding || (!link.ws.alive && !usesKoruOpenRecovery(job.plan)) || blocked())) {
       link.close();
       runtime.link = undefined;
     }
@@ -814,7 +815,9 @@ export function openCrossEx({ dir, assertWriter, now = Date.now, market = create
     const entryFence = killFence;
     await ready;
     const action = operation === 'control' && (raw as { action?: unknown } | null)?.action;
-    const extra = action === 'archive-missing' ? ['pendingText']
+    const extra = action === 'edit-plan'
+      ? ['uid', 'bindingVersion', 'revision', 'remaining', 'qty', 'slice', 'intervalSec', 'spreadBps', 'slippageBps']
+      : action === 'archive-missing' ? ['pendingText']
       : action === 'resume' ? ['uid', 'remaining', 'revision']
         : action === 'resume-hedge' ? ['uid', 'residualQty', 'revision']
           : action === 'resolve-conflict' ? ['slot', 'pendingText', 'uid', 'revision', 'expectedGate', 'expectedBinance', 'expectedOkx']
@@ -825,7 +828,7 @@ export function openCrossEx({ dir, assertWriter, now = Date.now, market = create
         : operation === 'rebalance-config' ? ['activePair', 'bindingVersion', 'revision']
           : action === 'resolve-conflict' ? ['positionVersion']
             : action === 'handoff-conflict' ? ['pendingText', 'iocText'] : [];
-    const mode = operation === 'start' || action === 'resume' || action === 'resume-hedge' ? ['mode', 'makerLeg'] : [];
+    const mode = operation === 'start' || action === 'edit-plan' || action === 'resume' || action === 'resume-hedge' ? ['mode', 'makerLeg'] : [];
     const body = exactSecretKeys(raw, ['requestId', 'confirm', ...options[operation], ...extra], ['sessionScope', ...scope, ...mode]);
     if (body.sessionScope !== undefined && body.sessionScope !== sessionScope(subject)) throw conflict('登录会话已变化，请重新确认');
     if (!validTradeRequestId(body.requestId) || !subject || body.confirm !== true) throw conflict('须携带请求编号并明确确认操作');
@@ -866,7 +869,7 @@ export function openCrossEx({ dir, assertWriter, now = Date.now, market = create
       operation === 'balance' ||
       operation === 'rebalance' ||
       operation === 'leverage' ||
-      (operation === 'control' && (action === 'resume' || action === 'resume-hedge'));
+      (operation === 'control' && (action === 'edit-plan' || action === 'resume' || action === 'resume-hedge'));
     const assertNotPreempted = () => {
       if (isRiskWrite && killFence !== entryFence) {
         throw conflict('服务正在停止，禁止追加委托');
@@ -952,6 +955,58 @@ export function openCrossEx({ dir, assertWriter, now = Date.now, market = create
           return accept({ message }, change);
         }
         if (!job || job.id !== jobId) throw conflict('任务已变化，请刷新');
+        if (action === 'edit-plan') {
+          const requirePaused = () => {
+            const cur = book.state;
+            if (working || cur.inBatch || cur.job?.id !== jobId || cur.job?.status !== 'paused' ||
+                cur.job.stopRequested || cur.job.pending || cur.job.ioc || cur.job.pendingHedge || cur.job.hedgeCheck ||
+                cur.pendingConflict || cur.iocEvidence?.pendingConflict || cur.rebalance?.pending || cur.leverage) {
+              throw conflict('仅可修改已暂停且委托、持仓均已核清的任务');
+            }
+            if (body.revision !== book.revision || body.bindingVersion !== cur.bindingVersion ||
+                body.uid !== cur.binding?.uid || body.remaining !== new D(cur.job.plan.qty).minus(cur.job.done).toFixed()) {
+              throw conflict('暂停后账户或任务已变化，请重新核对');
+            }
+          };
+          requirePaused();
+          confirmMode(job.plan.mode);
+          confirmMakerLeg(job.plan);
+          const { qty, slice, intervalSec, spreadBps, slippageBps } = body;
+          // 本金来自账户回报，可能超出表单精度。只采纳本次允许编辑的五个字段。
+          const parsed = parsePlan({ ...job.plan, capital: '0', qty, slice, intervalSec, spreadBps, slippageBps });
+          const plan = { ...job.plan, qty: parsed.qty, slice: parsed.slice, intervalSec: parsed.intervalSec,
+            spreadBps: parsed.spreadBps, slippageBps: parsed.slippageBps };
+          if (!new D(plan.qty).gt(job.done)) throw conflict('新总量须大于已完成数量，如需结束请停止任务');
+          const pair = resolvePair(plan);
+          if (!supportsMinSpread(pair) && !new D(plan.spreadBps).eq(job.plan.spreadBps)) {
+            throw conflict('名义额或同向组合不支持修改最低价差');
+          }
+          const [quotes, account] = await Promise.all([
+            !isLegacyKoruPair(pair) && market.readPair ? market.readPair(pair, true) : market.read(plan.short, true),
+            client(undefined, [pair.legA.symbol, pair.legB.symbol]).account(),
+          ]);
+          assertNotPreempted();
+          requirePaused();
+          connected();
+          const at = now(), base = job.startOwned ?? '0';
+          requirePlan(book.state, account, plan, at, job.done, base);
+          const pricing = isLegacyExecution(plan)
+            ? pricePlan(quotes, plan, at, account, job.done, base)
+            : computePairPricing(quotes, plan, account, ownedSymbolMap(s.owned, s.ownedBySymbol), at, job.done);
+          if (pricing.errors.length && !pricing.waitForSpread) throw conflict(pricing.errors.join('；'));
+          if (plan.action === 'open') {
+            const amount = estimatePairBatchUsd(pair, pricing.next, pricing.gateLimit,
+              pricing.shortLimit ?? pricing.shortEstimate, fxRateForCoin(quoteCoinOf(pair.legA.symbol), account.assetPrices),
+              fxRateForCoin(quoteCoinOf(pair.legB.symbol), account.assetPrices));
+            guardL205Open(plan.short, amount, false, pair);
+          }
+          const message = '任务参数已保存，仍处于暂停状态。请核对剩余数量后确认继续。';
+          return accept({ message, jobId: job.id }, draft => {
+            draft.job!.plan = plan;
+            draft.job!.updatedAt = at;
+            draft.job!.message = message;
+          });
+        }
         if (action === 'archive-missing') {
           if (working) throw conflict('等待当前批次完成');
           await acquireRecoveryLock();

@@ -422,6 +422,11 @@ test('CrossEx 普通 Maker 无 RPI 权限，模式切换、Binance 分时开平�
     if (closing) {
       await click('双 FOK');
       await click('填入平仓计划');
+      // 填入平仓计划沿用刚保存的分批设置。重设为相同的两批，独立检查平仓编辑。
+      assert.equal(await page.getByLabel('每批上限').inputValue(), '2');
+      await page.getByLabel('每批上限').fill('3');
+      await page.getByLabel('批次间隔').fill('1');
+      await page.getByLabel('挂单前对冲滑点上限').fill('10');
     }
     assert.equal(await button(maker).getAttribute('aria-pressed'), 'true');
     await click(closing ? '预览实盘平仓' : '预览实盘开仓');
@@ -446,12 +451,32 @@ test('CrossEx 普通 Maker 无 RPI 权限，模式切换、Binance 分时开平�
     const margin = progress.getByRole('group', { name: '预计占用保证金' });
     if (closing) assert.equal(await margin.count(), 0);
     else await margin.getByText('4.58 USDT').waitFor();
-    if (!closing) {
+    {
       await click('暂停');
       assert.match(await dialog.innerText(), /撤销 Gate 普通 Maker 余单.*触发市价对冲/);
       await click('确认暂停');
+      const before = orders.length;
+      await click('修改参数');
+      const editor = page.getByRole('form', { name: '修改暂停任务' });
+      assert.equal(await editor.getByLabel('每腿总量').inputValue(), '5');
+      await editor.getByLabel('每批上限').fill('2');
+      await editor.getByLabel('最低价差').fill('1.5');
+      await editor.getByLabel('批次间隔').fill('8');
+      await editor.getByLabel('挂单前对冲滑点上限').fill('8');
+      assert.equal(await button('继续执行').count(), 0);
+      await page.setViewportSize(closing ? mobile : viewport);
+      await layout(page, closing ? '390-edit-close' : '1280-edit-open');
+      if (process.env.TP_CROSSEX_SCREENSHOTS) await editor.screenshot({ path: 'output/playwright/edit-' + (closing ? 'close' : 'open') + '.png', caret: 'initial' });
+      await click('保存参数');
+      assert.match(await dialog.innerText(), /已完成 3，剩余 2 → 2[\s\S]*每批最多 2 股，间隔 8 秒[\s\S]*最低价差 1.5 bp/);
+      await click('确认保存');
+      await progress.getByText(/任务参数已保存/).first().waitFor();
+      assert.equal(orders.length, before);
+      assert.equal(service.readonlyState().job.status, 'paused');
+      await page.setViewportSize(mobile);
       await click('继续执行');
       assert.match(await dialog.innerText(), /每腿剩余 2 股.*[\s\S]*Gate 普通 Maker 挂单，Binance/);
+      assert.match(await dialog.innerText(), /最低价差 1.5 bp/);
       await click('确认继续实盘');
       await progress.getByText('执行中', { exact: true }).waitFor();
     }

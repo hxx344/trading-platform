@@ -1,5 +1,5 @@
 import './crossex.css';
-import { koreaPair } from '../../../src/crossex/pair.ts';
+import { koreaPair, supportsMinSpread } from '../../../src/crossex/pair.ts';
 import { KoreaPanel, KoreaConditions } from './CrossExKorea.tsx';
 import { lazy, Suspense, useState } from 'react';
 import { Activity, CheckCheck, History, KeyRound, RefreshCw, Rows3, Wallet } from 'lucide-react';
@@ -162,7 +162,7 @@ function Ticket({ state, vm }: { state: State; vm: CrossExVM }) {
         {draft.timed && <div className="cx-two">{amount ? field('sliceAmount', '每批上限', isLegacyExec ? 'USDT' : 'USD') : field('slice', '每批上限', sizeUnit)}{field('intervalSec', '批次间隔', '秒')}</div>}
         {!emptyAmount && amountDisplay && draft.timed && <small className="muted">{amountDisplay.batchLead} <b>{amountDisplay.batchQty}</b> {amountDisplay.batchUnit}{amountDisplay.batchSuffix}</small>}
         {koreaPair(activePair) && <KoreaConditions vm={vm} state={state} />}
-        {notionalPair ? field('slippageBps', maker && !marketHedge ? '对冲滑点上限' : '单腿滑点上限', 'bp') : <div className="cx-two">{field('spreadBps', '最低价差', 'bp')}{field('slippageBps', marketHedge ? '挂单前对冲滑点上限' : maker ? '对冲滑点上限' : '单腿滑点上限', 'bp')}</div>}
+        {!supportsMinSpread(activePair) ? field('slippageBps', maker && !marketHedge ? '对冲滑点上限' : '单腿滑点上限', 'bp') : <div className="cx-two">{field('spreadBps', '最低价差', 'bp')}{field('slippageBps', marketHedge ? '挂单前对冲滑点上限' : maker ? '对冲滑点上限' : '单腿滑点上限', 'bp')}</div>}
         {!live && <div className="cx-two">{field('gateLeverage', isLegacyPair ? 'Gate 模拟杠杆' : '主腿模拟杠杆', '×')}{field('shortLeverage', isLegacyPair ? '空腿模拟杠杆' : '对冲腿模拟杠杆', '×')}</div>}
         <details className="cx-advanced">
           <summary>费率{!live || isLegacyExec ? '与模拟参数' : '假设'}</summary>

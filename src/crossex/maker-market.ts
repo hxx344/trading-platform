@@ -5,6 +5,7 @@ import { needsBookSpec } from './book-spec.ts';
 import { bookDepth, type Book, type Market, type MarketFeed, type Quote } from './market.ts';
 import { isLegacyKoruPair, legacyKoruSymbol, parseSymbolInfo, resolvePair } from './pair.ts';
 import { freshHedgeQuote } from './pricing.ts';
+import { koruTicker } from './koru-ticker.ts';
 import { isTradingVenue, usesQueuePricing, type LegacyVenue, type Plan, type Venue } from './types.ts';
 
 const endpoint = 'wss://api.gateio.ws/ws/crossex/public';
@@ -30,6 +31,10 @@ export function executionPrices(
   const pushed = new WeakMap<Quote, Book>();
   let isBookCurrent: MarketFeed['isBookCurrent'];
   const listeners = new Set<(event: Venue | 'disconnect') => void>();
+  const tickerListeners = new Set<() => void>();
+  const ticker = koruTicker(socket, () => {
+    for (const listener of tickerListeners) listener();
+  });
   const keyOf = (q: Pick<Quote, 'venue' | 'symbol'>) => q.symbol ?? legacyKoruSymbol(q.venue as LegacyVenue);
   let ws: WebSocket | undefined, heartbeat: ReturnType<typeof setInterval> | undefined;
   let protection: Market | undefined;
@@ -135,7 +140,15 @@ export function executionPrices(
   }
   connect();
   return {
-    close() { closed = true; listeners.clear(); disconnect(); },
+    close() { closed = true; listeners.clear(); tickerListeners.clear(); ticker.close(); disconnect(); },
+    adverseAt(plan: Plan, price: string, depthAt: number) {
+      const latestDepth = books.get('BINANCE_FUTURE_KORU_USDT')?.at ?? 0;
+      return ticker.adverseAt(plan, price, Math.max(depthAt, latestDepth));
+    },
+    onTicker(listener: () => void) {
+      tickerListeners.add(listener);
+      return () => { tickerListeners.delete(listener); };
+    },
     onUpdate(listener: (event: Venue | 'disconnect') => void) {
       listeners.add(listener);
       return () => { listeners.delete(listener); };
@@ -176,11 +189,12 @@ export function executionPrices(
       const ticket = ++generation;
       isBookCurrent = feed.isBookCurrent;
       connect();
+      if (usesQueuePricing(plan)) ticker.ensure();
       const opening = plan.action === 'open';
       const pair = resolvePair(plan);
       // 下一批到期时若 WS 已无可用盘口，直接并行读取完整新快照（含规则和容量），
       // 避免先串行等待 protection 再请求同一组数据。执行前 latest / guard 仍校验新帧。
-      const coldBatch = initial && protection && usesQueuePricing(plan) &&
+      const coldBatch = initial && opening && protection && usesQueuePricing(plan) &&
         [pair.legA.symbol, pair.legB.symbol].some(key => {
           const depth = books.get(key), mark = marks.get(key), now = Date.now();
           return !depth || !mark || now - depth.at >= 1000 || now - mark.markAt >= 12_000;

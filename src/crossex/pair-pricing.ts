@@ -193,6 +193,14 @@ export function estimatePairBatchUsd(
   }
 }
 
+// 主腿步长 × 配比与对冲腿步长的最小公倍数，再折回主腿单位。
+function pairStep(pair: PairConfig, a: string, b?: string) {
+  if (pair.ratioMode !== 'qty' || !b) return a;
+  let x = new D(a).times(pair.ratio), y = new D(b);
+  while (y.gt(0)) [x, y] = [y, x.mod(y)];
+  return new D(a).times(b).div(x).toFixed();
+}
+
 export function qtyForPairAmount(
   market: Market,
   pair: PairConfig,
@@ -203,7 +211,7 @@ export function qtyForPairAmount(
   if (!qA.rule || !qA.mark || !/^\d{1,18}(?:\.\d{1,24})?$/.test(amountUsd)) return null;
   const fxA = fxRateForCoin(quoteCoinOf(pair.legA.symbol), assetPrices);
   if (!fxA) return null;
-  const qty = down(new D(amountUsd).div(new D(qA.mark).times(fxA)), qA.rule.step);
+  const qty = down(new D(amountUsd).div(new D(qA.mark).times(fxA)), pairStep(pair, qA.rule.step, market.short.rule?.step));
   return qty.gt(0) && qty.isFinite() ? qty.toFixed() : null;
 }
 
@@ -268,8 +276,10 @@ export function computePairPricing(
 
   const remaining = new D(plan.qty).minus(done);
   const slice = new D(plan.slice);
-  if (!remaining.gt(0) || !slice.gt(0) || !remaining.mod(qA.rule.step).isZero() || !slice.mod(qA.rule.step).isZero()) {
-    result.errors.push(`每批与剩余主腿数量须为 ${qA.rule.step} 的正整数倍`);
+  const step = pairStep(pair, qA.rule.step, qB.rule.step);
+  result.step = step;
+  if (!remaining.gt(0) || !slice.gt(0) || !remaining.mod(step).isZero() || !slice.mod(step).isZero()) {
+    result.errors.push(`每批与剩余主腿数量须为 ${step} 的正整数倍`);
     return result;
   }
 
@@ -302,7 +312,7 @@ export function computePairPricing(
     minAFromB = D.min(ownedA, up(minB.times(ownedA).div(ownedB), qA.rule.step));
   }
   // L227: 分批预留同时满足主腿与对冲腿最小委托量，避免末批低于对冲腿起订量卡死。
-  const effMinA = D.max(minA, minAFromB);
+  const effMinA = up(D.max(minA, minAFromB), step);
   const count = remaining.div(slice).ceil();
   if (count.times(effMinA).gt(remaining) || count.gt(Number.MAX_SAFE_INTEGER)) {
     result.errors.push(`无法按每批上限拆分，主腿每批至少 ${effMinA.toFixed()} 股（含双腿最小量与最低名义额）`);
@@ -324,8 +334,7 @@ export function computePairPricing(
     nextB = computeLegBTargetQty(pair, nextA, new D(qA.mark), new D(qB.mark), fxA ?? new D(1), fxB ?? new D(1), qB.rule.step);
   } else {
     if (ownedA.gt(0) && ownedB.gt(0)) {
-      const share = nextA.gte(ownedA) ? new D(1) : nextA.div(ownedA);
-      nextB = share.eq(1) ? ownedB : down(ownedB.times(share), qB.rule.step);
+      nextB = nextA.gte(ownedA) ? ownedB : down(ownedB.times(nextA).div(ownedA), qB.rule.step);
     } else if (fxA && fxB) {
       nextB = computeLegBTargetQty(pair, nextA, new D(qA.mark), new D(qB.mark), fxA, fxB, qB.rule.step);
     } else if (pair.ratioMode === 'qty') {
@@ -516,7 +525,7 @@ export function computePairPricing(
       ? computeLegBTargetQty(pair, remaining, new D(qA.mark), new D(qB.mark), effFxA, effFxB, qB.rule.step)
       : nextB;
   } else if (ownedA.gt(0) && ownedB.gt(0)) {
-    remainingB = remaining.gte(ownedA) ? ownedB : down(ownedB.times(remaining.div(ownedA)), qB.rule.step);
+    remainingB = remaining.gte(ownedA) ? ownedB : down(ownedB.times(remaining).div(ownedA), qB.rule.step);
   } else if ((fxA && fxB) || pair.ratioMode === 'qty') {
     remainingB = computeLegBTargetQty(pair, remaining, new D(qA.mark), new D(qB.mark), effFxA, effFxB, qB.rule.step);
   } else {

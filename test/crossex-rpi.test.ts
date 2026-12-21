@@ -162,11 +162,55 @@ for (const paired of ['0', '5']) test('普通 Maker 静盘按本批对冲进度�
   };
   const result = await f.tick();
   assert.equal(result.job?.status, 'completed', result.job?.message);
-  // 无常驻 WS 的替身每秒复核。配对一半可保留到 1.6s，零成交在 0.6s 后走积极报价。
-  assert.deepEqual(places, [[0, '9.991', '10'], [paired === '0' ? 1000 : 2000, '9.999', paired === '0' ? '10' : '5']]);
+  // 无常驻 WS 的替身每秒复核。短间隔至少排队 1.2 秒，已配对一半则延长至 2.2 秒。
+  assert.deepEqual(places, [[0, '9.991', '10'], [paired === '0' ? 2000 : 3000, '9.999', paired === '0' ? '10' : '5']]);
   assert.deepEqual(f.canceled, ['1']);
   assert.equal(result.job?.done, '10');
   assert.deepEqual(result.owned, { GATE: '10', BINANCE: '-10', OKX: '0' });
+});
+
+for (const action of ['open', 'close'] as const) test('暂停修改参数仅改变剩余计划、重启不续单 ' + action, async t => {
+  const f = await fixture(t);
+  f.flags.placing = o => { if (o.tif === 'POC') f.fill(o, o.qty); };
+  await f.start({ mode: 'maker', qty: '12', slice: '12' });
+  await f.tick();
+  await f.start({ mode: 'maker', action, qty: '10', slice: '4' });
+  const first = await f.tick();
+  assert.equal(first.job!.done, '4');
+  const fields = { mode: 'maker', uid: '42', remaining: '6', bindingVersion: first.bindingVersion,
+    qty: '8', slice: '2', intervalSec: 9, spreadBps: '1.5', slippageBps: '4' };
+  await assert.rejects(f.control('edit-plan', { ...fields, revision: first.revision }), /暂停/);
+  await f.control('pause');
+  const paused = await f.state(), count = f.orders.length;
+  const update = { ...fields, revision: paused.revision };
+  for (const patch of [{ qty: '4' }, { qty: '3' }, { slice: '0' }, { slice: '1.05' }, { intervalSec: 0 },
+    { slippageBps: '-1' }, { mode: 'rpi' }, { makerLeg: 'B' }, { uid: 'other' }, { bindingVersion: 'old' },
+    { revision: first.revision }, { remaining: '5' }, { short: 'OKX' }, { gateLeverage: '5' }, { qty: '13.05' }]) {
+    await assert.rejects(f.control('edit-plan', { ...update, ...patch }));
+  }
+  if (action === 'close') await assert.rejects(f.control('edit-plan', { ...update, qty: '13' }), /可平/);
+  f.flags.stale = true;
+  await assert.rejects(f.control('edit-plan', update), /过期/);
+  f.flags.stale = false;
+  assert.deepEqual((await f.state()).job, paused.job);
+  const req = { ...update, requestId: randomUUID() };
+  const saved = await f.control('edit-plan', req);
+  assert.deepEqual(await f.control('edit-plan', req), saved);
+  await assert.rejects(f.control('edit-plan', { ...req, slice: '3' }), /编号/);
+  await assert.rejects(f.control('resume', { uid: '42', revision: paused.revision, remaining: '6', mode: 'maker' }));
+  f.restart();
+  const next = await f.tick(10000);
+  assert.equal(f.orders.length, count);
+  assert.deepEqual(next.job, { ...paused.job, plan: { ...paused.job!.plan, qty: '8', slice: '2', intervalSec: 9,
+    spreadBps: '1.5', slippageBps: '4' }, message: saved.message, updatedAt: next.job!.updatedAt });
+  assert.equal(next.job!.status, 'paused');
+  await f.control('resume', { uid: '42', revision: next.revision, remaining: '4', mode: 'maker' });
+  assert.equal((await f.tick()).job!.done, '6');
+  assert.equal((await f.tick(8999)).job!.done, '6');
+  const end = await f.tick(1);
+  assert.equal(end.job!.status, 'completed', end.job!.message);
+  assert.equal(end.owned.GATE, action === 'open' ? '20' : '4');
+  assert.deepEqual(f.orders.slice(-2).map(o => [o.qty, o.orderType, o.reduceOnly]), [['2', undefined, action === 'close'], ['2', 'MARKET', action === 'close']]);
 });
 
 test('普通 Maker 无需 RPI 权限，预览、启动与继续显式确认模式，POC 拒绝不改发 FOK 或 RPI', async t => {

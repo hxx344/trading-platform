@@ -172,6 +172,8 @@ export const koreaPair = (p: PairConfig) => pairKey(p) === 'BINANCE_FUTURE_KORU_
 
 export const samePair = (a: PairConfig, b: PairConfig): boolean => pairKey(a) === pairKey(b);
 
+export const supportsMinSpread = (p: PairConfig) => p.ratioMode === 'qty' && p.legA.side !== p.legB.side;
+
 export const orderPrefixFor = (pair: PairConfig, makerLeg: MakerLeg = 'A'): 'koru' | 'cx' =>
   isLegacyKoruPair(pair) && makerLeg === 'A' ? 'koru' : 'cx';
 

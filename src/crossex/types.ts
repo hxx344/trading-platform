@@ -222,7 +222,11 @@ export const usesMarketHedge = (plan: Pick<Plan, 'mode' | 'short' | 'pair' | 'ma
     && p.ratioMode === 'qty' && /^1(?:\.0+)?$/.test(p.ratio);
 };
 export const usesQueuePricing = (plan: Plan) =>
-  plan.mode === 'maker' && plan.action === 'open' && plan.short === 'BINANCE' && usesMarketHedge(plan);
+  plan.mode === 'maker' && plan.short === 'BINANCE' && usesMarketHedge(plan);
+
+export const makerQueueWaitMs = (plan: Plan) => Math.min(6000, Math.max(1200, plan.intervalSec * 100));
+// 平仓可排位，但不能因此获得开仓的触价等待和重连续挂权限。
+export const usesKoruOpenRecovery = (plan: Plan) => plan.action === 'open' && usesQueuePricing(plan);
 export const isIncrementalOrder = (intent?: Pick<Intent, 'tif' | 'orderType'> | null) =>
   incremental(intent?.tif) || isMarketOrder(intent);
 
@@ -546,4 +550,4 @@ export interface State {
   notice: string | null;
 }
 export interface Receipt { message: string; jobId?: string }
-export type Control = 'pause' | 'resume' | 'resume-hedge' | 'stop' | 'reconcile' | 'handoff' | 'archive-missing' | 'resolve-conflict' | 'handoff-conflict';
+export type Control = 'pause' | 'edit-plan' | 'resume' | 'resume-hedge' | 'stop' | 'reconcile' | 'handoff' | 'archive-missing' | 'resolve-conflict' | 'handoff-conflict';

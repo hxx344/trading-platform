@@ -9,7 +9,7 @@ import {
   checkRebalanceConfirmDrift, checkRemainingMargin, classifyRiskLevel, closeSwitchPatch, computeRemainingMargin, conflictResolveBarrier, confirmedRefusal, confirmMode, costTone,
   costUnavailableText, credentialsInputError, DEFAULT_DRAFT, estimateAmountDisplay, estimateDraftBatchUsd, estimateOpeningMargin, formatDecimal, formatFee, formatFeeSummary, formatFundingCountdown,
   formatMarginRate, gateRiskPct, historyModeLabel, historyPagePath, inferGateAvgPrice, legFundingInfo, leverageDraft, marginLegLabels, matchedBase, modeLabel,
-  ownershipError, parseRebalanceConfigDraft, positionMetrics, positionRiskThermometer, previewLimits, rebalanceConfigSignature, rebalanceDraftDirty,
+  ownershipError, pausedChanges, pausedDraft, editScope, parseRebalanceConfigDraft, positionMetrics, positionRiskThermometer, previewLimits, rebalanceConfigSignature, rebalanceDraftDirty,
   quoteView, rebalanceDraftFromConfig, refusalHint, remainingMargin, residualSummary,
   resolveConflictTarget, resolveConflictTargets, resumeHedgeScope, resumeScope, spreadTone, STATE_PATH, summarizeLegFunding,
   summary, switchToQuantityPatch, toClose, toPlan, truncatedReasonText, tryConvertAmountToShares, unmatchedReasonText,
@@ -273,7 +273,23 @@ test('普通 Maker 分时开仓和平仓预览、启动、继续确认携带原�
     assert.match(previewLimits({ plan, pricing: { next: '3', gateLimit: '10', shortLimit: null, shortEstimate: '9.99' } }),
       /普通 Maker 挂单价 10 USDT，Binance 市价立即对冲（当前吃单末档 9\.99 USDT，无保护限价）/);
     const job = { status: 'paused', plan, done: '0', startOwned: '5' };
+    assert.match(summary({ ...plan, slice: plan.qty, intervalSec: 33 }), /每批最多 5 股，间隔 33 秒/);
+    const same = { ...plan, pair: { ratioMode: 'qty', ratio: '1',
+      legA: { venue: 'GATE', symbol: 'GATE_FUTURE_KORU_USDT', side: 'LONG' },
+      legB: { venue: 'BINANCE', symbol: 'BINANCE_FUTURE_KORU_USDT', side: 'LONG' } } };
+    assert.match(summary(same), /最低价差不适用/);
+    assert.equal(pausedChanges({ ...job, plan: same }, { ...pausedDraft(job), intervalSec: '33', spreadBps: '8' }).fields.spreadBps, plan.spreadBps);
     assert.deepEqual(resumeScope({ revision: 8, job, account, owned }, 10000), { uid: '42', remaining: '5', revision: 8, mode: 'maker' });
+    const edit = { ...pausedDraft(job), qty: '4', intervalSec: '60', spreadBps: '1.5' };
+    assert.deepEqual(pausedChanges({ ...job, done: '1.2' }, edit), { fields: { ...edit, intervalSec: 60 }, remaining: '2.8' });
+    assert.throws(() => pausedChanges(job, pausedDraft(job)), /修改/);
+    assert.throws(() => pausedChanges({ ...job, done: '4' }, edit), /已完成/);
+    for (const patch of [{ intervalSec: '3.5' }, { spreadBps: '' }, { slice: '5' }, { slippageBps: '501' }]) {
+      assert.throws(() => pausedChanges(job, { ...edit, ...patch }));
+    }
+    for (const blocked of [{ pendingHedge: {} }, { hedgeCheck: {} }, { ioc: {} }, { stopRequested: true }]) {
+      assert.equal(editScope({ revision: 8, job: { ...job, ...blocked }, account, owned }, 10000), null);
+    }
   }
   const okxMarket = { ...market, short: { venue: 'OKX', mark: '10.01', rule: { step: '0.01' } } };
   const okxPlan = toPlan({ ...draft, short: 'OKX', action: 'open' }, okxMarket, null);
@@ -1457,7 +1473,7 @@ test('按金额折算分批、切换补丁与总量/单批提示分离（含失�
   };
   const legacyMakerBPlan = toPlan(legacyMakerBDraft, stepDiffMarket, null);
   assert.equal(legacyMakerBPlan.qty, '10');
-  assert.equal(legacyMakerBPlan.slice, '2.55');
+  assert.equal(legacyMakerBPlan.slice, '2.5');
   const legacyMakerBView = estimateAmountDisplay({
     draft: legacyMakerBDraft,
     pair: legacyBn,
@@ -1465,12 +1481,12 @@ test('按金额折算分批、切换补丁与总量/单批提示分离（含失�
     account: null,
     preview: null,
     plan: legacyMakerBPlan,
-    pricing: { next: '2.55', nextB: '2.5' },
+    pricing: { next: '2.5', nextB: '2.5' },
   });
   assert.equal(legacyMakerBView.totalLead, '当前总计主腿');
   assert.equal(legacyMakerBView.totalSuffix, '（挂单腿总计 10 股 KORU，按 1:1 等股）。实际金额随成交价变化。');
   assert.equal(legacyMakerBView.batchLead, '当前每批上限折算主腿');
-  assert.equal(legacyMakerBView.batchQty, '2.55');
+  assert.equal(legacyMakerBView.batchQty, '2.5');
   assert.equal(legacyMakerBView.batchSuffix, '，单批挂单腿 2.5 股 KORU。');
 
   // 通用等股组合（!isLegacyPair && ratioMode === 'qty'）+ P3 显式传入与 draft.pair 不同的 pair 契约自洽

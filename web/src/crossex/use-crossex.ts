@@ -20,7 +20,7 @@ import {
   activePairOfDraft, availableToCloseForPair, balanceBarrier, canArchiveMissing, canHandoffConflict, canSettleLeverage,
   confirmedRefusal, confirmMode, conflictResolveBarrier, entryDraft, type ConflictSlot, type Draft,
   leverageDraft, matchedBase, num, ownershipError, previewLimits, refusalHint, resolveConflictTarget,
-  resumeHedgeScope, resumeScope, sizeLabel, STATE_PATH, summary, toPlan, VENUE,
+  editScope, pausedChanges, type PausedDraft, resumeHedgeScope, resumeScope, sizeLabel, STATE_PATH, summary, toPlan, VENUE,
 } from './crossex-form.ts';
 import {
   confirmedStepUpRefusal, createWriteReadFence, handleCrossExSendError,
@@ -538,7 +538,29 @@ export function useCrossEx(onExpired: () => void, retired: boolean, showHistory 
     }
   });
 
-  const control = (action: Exclude<Control, 'resolve-conflict' | 'handoff-conflict'>) => perform(async () => {
+  const savePlan = (draft: PausedDraft) => perform(async () => {
+    const scope = state && editScope(state, serverNow());
+    if (unavailable || !job || !state || !scope) throw new Error('请先核对暂停任务和最新账户');
+    const { fields, remaining } = pausedChanges(job, draft);
+    const text = [
+      '账户 ' + scope.uid + ' · 任务 ' + job.id,
+      '已完成 ' + job.done + '，剩余 ' + scope.remaining + ' → ' + remaining,
+      '原计划\n' + summary(job.plan, job.exitTriggered),
+      '修改后\n' + summary({ ...job.plan, ...fields }, job.exitTriggered),
+      '保存后保持暂停，继续实盘需另行确认。',
+    ].join('\n\n');
+    if (!await dialog.confirm(text, { title: 'CrossEx · 核对任务参数', confirmLabel: '确认保存', tone: 'danger' })) return;
+    const current = latest.current;
+    const fresh = current.state && editScope(current.state, current.serverNow());
+    if (!dialog.isAlive() || current.unavailable || !fresh || fresh.jobId !== scope.jobId ||
+        fresh.bindingVersion !== scope.bindingVersion || fresh.uid !== scope.uid || fresh.revision !== scope.revision ||
+        fresh.remaining !== scope.remaining || current.state?.sessionScope !== state.sessionScope) {
+      throw new Error('暂停后账户或任务已变化，请重新核对');
+    }
+    await write('control', { action: 'edit-plan', ...scope, ...fields });
+  });
+
+  const control = (action: Exclude<Control, 'edit-plan' | 'resolve-conflict' | 'handoff-conflict'>) => perform(async () => {
     if (!job) return;
     if (action === 'archive-missing') {
       if (unavailable || !state || !job.pending || !canArchiveMissing(state, serverNow())) return;
@@ -675,7 +697,7 @@ export function useCrossEx(onExpired: () => void, retired: boolean, showHistory 
     draft, activePair, marketOnly, mainSymbol, isLegacyPair, isLegacyExec, selectPair, edit, estimate, existingQty, preview: livePreview, clearPreview: () => setPreview(null), getPreview, start,
     balancePreview: liveBalancePreview, clearBalancePreview: () => setBalancePreview(null), getBalancePreview, executeBalance,
     rebalancePreview: liveRebalancePreview, clearRebalancePreview: () => setRebalancePreview(null), getRebalancePreview, executeRebalance, saveRebalanceConfig, reconcileRebalance,
-    state, resource, busy, stopBusy: halting || retired, busyJob, unavailable, switching, switchingShort, loadingHistory, stale, now, deny, setup, leverage, settleLeverage, control, resolveConflict, handoffConflict, seal,
+    state, resource, busy, stopBusy: halting || retired, busyJob, unavailable, switching, switchingShort, loadingHistory, stale, now, deny, setup, leverage, settleLeverage, control, savePlan, resolveConflict, handoffConflict, seal,
     banner: banner?.untilRevisionChanges === undefined || banner.untilRevisionChanges === state?.revision ? banner : null,
   };
 }

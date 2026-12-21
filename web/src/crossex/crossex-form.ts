@@ -1,14 +1,14 @@
 import { koreaFields, parseKoreaRules } from '../../../src/crossex/korea.ts';
 import type { Account, BalanceStrategy, HistoryTruncatedReason, HistoryVenueFilter, HistoryView, Job, LegacyVenue, MakerLeg, OrderType, PairConfig, Plan, Preview, RebalanceConfig, ShortVenue, State, Venue } from '../../../src/crossex/types.ts';
 import type { Quote } from '../../../src/crossex/market.ts';
-import { isFokMode, isJobFok, isMakerMode, isTradingVenue, LEGACY_VENUES, MAKER_MODES, usesMarketHedge } from '../../../src/crossex/types.ts';
+import { isFokMode, isJobFok, isMakerMode, isTradingVenue, LEGACY_VENUES, MAKER_MODES, makerQueueWaitMs, usesMarketHedge, usesQueuePricing } from '../../../src/crossex/types.ts';
 import type { CostUnavailableReason, FeeSummary, UnmatchedReason } from '../../../src/crossex/history.ts';
 import { computeLegBTargetQty, D, estimatePairBatchUsd, pickTierForNotional, qtyForPairAmount } from '../../../src/crossex/pair-pricing.ts';
 import {
   accountLevFor, accountMaxLevFor, accountPosFor, accountRisksFor,
   baseCoinOf, formatLegShort, formatPairLabel, fxRateForCoin, isLegacyExecution, isLegacyKoruPair, isLegacyVenue,
   koreaPair, isTradingPair, legacyKoruPair, legacyKoruSymbol, ownedSymbolMap, PAIR_PRESETS, parseSymbolInfo, quoteCoinOf, READ_ONLY_MARKET,
-  REBALANCE_LIMITS, resolveMakerLeg, resolvePair, resolveRoleSpecs, samePair, signedFactor, VENUE_SHORT_NAME,
+  REBALANCE_LIMITS, resolveMakerLeg, resolvePair, resolveRoleSpecs, samePair, signedFactor, supportsMinSpread, VENUE_SHORT_NAME,
 } from '../../../src/crossex/pair.ts';
 import { computePricing, evaluatePricing, leverageCheck, positionIM, qtyForAmount, type Pricing, type PricingBase } from '../../../src/crossex/pricing.ts';
 export { estimatePairBatchUsd };
@@ -53,6 +53,10 @@ const refusalHints = new Map([
   ['持仓状态已变化，请重新预览', '持仓状态已变化，请重新预览。'],
   ['账户或剩余股数已变化，请重新核对', '账户或剩余股数已变，请重新核对。'],
   ['暂停后任务已变化，请重新确认继续执行', '暂停后任务已更新，请核实最新进度再继续。'],
+  ['暂停后账户或任务已变化，请重新核对', '账户或暂停任务已更新，请重新核对参数。'],
+  ['仅可修改已暂停且委托、持仓均已核清的任务', '请等本批结束并核清委托与持仓后再修改。'],
+  ['新总量须大于已完成数量，如需结束请停止任务', '新总量须大于已完成数量。如需结束，请停止任务。'],
+  ['名义额或同向组合不支持修改最低价差', '最低价差仅适用于按数量配比的反向组合，请刷新任务后重试。'],
   ['当前杠杆已变化，请重新核对', '当前杠杆已变，请核对最新倍数。'],
   ['实际杠杆已变化，请重新核对', '杠杆读数已变，请重新核对。'],
   ['实际杠杆已变化，请重新预览', '实际杠杆已变化，请重新预览。'],
@@ -1457,6 +1461,37 @@ export function credentialsInputError(key: string, secret: string): string | nul
   return null;
 }
 
+export function pausedDraft({ plan }: Job) {
+  const { qty, slice, spreadBps, slippageBps, intervalSec } = plan;
+  return { qty, slice, intervalSec: String(intervalSec), spreadBps, slippageBps };
+}
+export type PausedDraft = ReturnType<typeof pausedDraft>;
+
+export function editScope(state: State, now: number) {
+  const job = state.job;
+  if (!job || job.stopRequested || job.pendingHedge || job.hedgeCheck || state.rebalance?.pending ||
+      state.pendingLeverage || state.pendingConflict || state.iocConflict) return null;
+  const scope = resumeScope(state, now);
+  return scope && { ...scope, jobId: job.id, bindingVersion: state.bindingVersion };
+}
+
+export function pausedChanges(job: Job, draft: PausedDraft) {
+  const qty = field(draft.qty, '总量', 0, 1e12);
+  const slice = field(draft.slice, '每批上限', 0, 1e12);
+  const remaining = new Decimal(qty).minus(job.done);
+  if (!remaining.gt(0)) throw new Error('新总量须大于已完成数量，如需结束请停止任务');
+  if (!new Decimal(slice).gt(0) || new Decimal(slice).gt(qty)) throw new Error('每批上限须大于零且不超过总量');
+  const fields = {
+    qty, slice, intervalSec: Number(field(draft.intervalSec, '间隔秒数', 1, 86400, true)),
+    spreadBps: supportsMinSpread(resolvePair(job.plan)) ? field(draft.spreadBps, '最低价差', -10000, 10000) : job.plan.spreadBps,
+    slippageBps: field(draft.slippageBps, '滑点上限', 0, 500),
+  };
+  if (Object.entries(fields).every(([key, v]) => new Decimal(v).eq(job.plan[key as keyof PausedDraft]))) {
+    throw new Error('请先修改任务参数');
+  }
+  return { fields, remaining: remaining.toFixed() };
+}
+
 export function resumeScope(state: State, now: number) {
   const { job, account } = state;
   if (!job || job.status !== 'paused' || job.pending || job.ioc || !account?.uid || state.accountError ||
@@ -1769,7 +1804,7 @@ export function toPlan(draft: Draft, market: State['market'], account: Account |
     qty,
     slice,
     intervalSec,
-    spreadBps: pair.ratioMode === 'notional' ? '0' : field(draft.spreadBps, '最低价差', -10000, 10000),
+    spreadBps: supportsMinSpread(pair) ? field(draft.spreadBps, '最低价差', -10000, 10000) : '0',
     slippageBps: field(draft.slippageBps, isMakerMode(draft.mode) ? '对冲滑点上限' : '单腿滑点上限', 0, 500),
     capital: account ? DEFAULT_DRAFT.capital : field(draft.capital, '模拟本金', 0.00000001),
     gateLeverage: levA,
@@ -1995,10 +2030,9 @@ export function summary(plan: Plan, exitTriggered = false) {
       maker
         ? `${formatLegShort(makerSpec)} ${maker} 挂单，${formatLegShort(hedgeSpec)} 按实际成交限价 IOC 对冲${koreaPair(p) ? '（WS 成交撤余，核清后对冲，最多追价 8 次）' : '（45 秒挂单，无批内 WS 追价）'}`
         : '双腿限价 FOK',
-      `主腿 ${plan.qty} ${quantityLabel(baseA)}${makerLeg === 'B' ? `（锚定 ${formatLegShort(p.legA)}）` : ''}，${new Decimal(plan.qty).gt(plan.slice)
-        ? `每批最多 ${plan.slice} ${sizeLabel(baseA)}，间隔 ${plan.intervalSec} 秒` : '单次委托'}`,
+      `主腿 ${plan.qty} ${quantityLabel(baseA)}${makerLeg === 'B' ? `（锚定 ${formatLegShort(p.legA)}）` : ''}，每批最多 ${plan.slice} ${sizeLabel(baseA)}，间隔 ${plan.intervalSec} 秒`,
       ...(koreaPair(p) ? ['开仓偏离容限 2%，未对冲时限从挂单起算，超时撤余核单。', ...(exitTriggered ? ['退出条件已触发，恢复后继续只减，不再等待门槛。'] : []), ...Object.entries(plan.korea ?? {}).filter(([key]) => !exitTriggered || key.startsWith('maxNaked')).map(([k, v]) => koreaFields[k as keyof typeof koreaFields] + ' ' + v)] : []),
-      `配比方式：${p.ratioMode === 'notional' ? `按名义 1:${p.ratio}` : `按${shareUnit(baseA) ? '等股' : '数量'} 1:${p.ratio}`}${p.ratioMode === 'qty' ? `，最低价差 ${plan.spreadBps} bp` : ''}，滑点上限 ${plan.slippageBps} bp`,
+      `配比方式：${p.ratioMode === 'notional' ? `按名义 1:${p.ratio}` : `按${shareUnit(baseA) ? '等股' : '数量'} 1:${p.ratio}`}${supportsMinSpread(p) ? `，最低价差 ${plan.spreadBps} bp` : '，最低价差不适用'}，滑点上限 ${plan.slippageBps} bp`,
     ].join('\n');
   }
   const marketHedge = usesMarketHedge(plan);
@@ -2007,11 +2041,13 @@ export function summary(plan: Plan, exitTriggered = false) {
     maker
       ? 'Gate ' + maker + ' 挂单，' + VENUE[plan.short] + (marketHedge ? ' 按实际成交增量立即用市价单对冲（无保护限价）' : ' 按实际成交增量用限价 IOC 对冲')
       : '双腿限价 FOK',
-    '每腿 ' + plan.qty + ' 股 KORU，' + (new Decimal(plan.qty).gt(plan.slice)
-      ? '每批最多 ' + plan.slice + ' 股，间隔 ' + plan.intervalSec + ' 秒' : maker ? '单批上限为总股数' : '单次委托'),
+    '每腿 ' + plan.qty + ' 股 KORU，每批最多 ' + plan.slice + ' 股，间隔 ' + plan.intervalSec + ' 秒',
     '最低价差 ' + plan.spreadBps + ' bp，' + (marketHedge
       ? '挂单前对冲滑点上限 ' + plan.slippageBps + ' bp（市价单不设限价）'
       : (maker ? '对冲' : '单腿') + '滑点上限 ' + plan.slippageBps + ' bp'),
+    ...(usesQueuePricing(plan) ? [
+      `优先在${opening ? '买一上方' : '卖一下方'}一档排队，未成交时 ${makerQueueWaitMs(plan) / 1000} 秒后重估追价。Binance 原生最优价可提前触发保护撤单。`,
+    ] : []),
   ].join('\n');
 }
 

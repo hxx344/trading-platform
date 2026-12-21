@@ -40,6 +40,7 @@ class Socket {
 async function exchange(t: TestContext, commits?: number[], extraOptions?: Partial<ServiceOptions>) {
   const dir = mkdtempSync(join(tmpdir(), 'tp-crossex-ws-'));
   let privateWs: Socket, publicWs: Socket, locked = false, firstFill = 0;
+  const tickers: Socket[] = [];
   const created = String(Date.now() - 5000);
   const qty = flat(), orders: Row[] = [], rest: string[] = [], dispatched: Row[] = [];
   const elapsed: number[] = [], reads: string[][] = [];
@@ -151,6 +152,10 @@ async function exchange(t: TestContext, commits?: number[], extraOptions?: Parti
   const errors: unknown[] = [];
   function socket(url: string) {
     const ws = new Socket();
+    if (url === 'wss://fstream.binance.com/public/ws/koruusdt@bookTicker') {
+      tickers.push(ws);
+      return ws as unknown as WebSocket;
+    }
     const isPublic = url === 'wss://api.gateio.ws/ws/crossex/public';
     if (isPublic) publicWs = ws;
     else { assert.equal(url, 'wss://api.gateio.ws/ws/crossex'); privateWs = ws; }
@@ -305,7 +310,7 @@ async function exchange(t: TestContext, commits?: number[], extraOptions?: Parti
   await command('setup', { bindingVersion: (await state()).bindingVersion, credentials });
   return {
     flags, hooks, ids, asset, position, elapsed, writeTimes, writeCounts, reads, rest, orders, dispatched, qty, state, fill, push, cancel, publish,
-    get ws() { return privateWs; }, get prices() { return publicWs; }, get service() { return service; },
+    tickers, get ws() { return privateWs; }, get prices() { return publicWs; }, get service() { return service; },
     restart() { service.close(); flags.writer = true; service = openCrossEx(options); },
     ledger() {
       const db = new DatabaseSync(join(dir, 'crossex-koru.sqlite'), { readOnly: true });
@@ -356,6 +361,174 @@ for (const mode of ['maker', 'rpi'] as const) for (const short of ['BINANCE', 'O
 }
 
 type Sim = Awaited<ReturnType<typeof exchange>>;
+function bookTicker(b: string, a: string, u = 1) {
+  return { e: 'bookTicker', s: 'KORUUSDT', b, a, B: '100', A: '100', u, T: Date.now(), E: Date.now() };
+}
+
+test('KORU 原生一档限制标的、源时间、顺序与连接代次，断线不影响主行情', async t => {
+  const { koruTicker } = await import('../src/crossex/koru-ticker.ts');
+  t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: Date.now() });
+  const sockets: Socket[] = [];
+  let signals = 0;
+  const ticker = koruTicker(() => {
+    const ws = new Socket();
+    sockets.push(ws);
+    return ws as unknown as WebSocket;
+  }, () => signals++);
+  ticker.ensure();
+  const ws = sockets[0];
+  const adverse = () => ticker.adverseAt(plan, '10', 0);
+  const bbo = bookTicker('10', '10.01', 3);
+  for (const patch of [{ s: 'BTCUSDT' }, { e: 'depthUpdate' }, { u: 0 }, { T: Date.now() - 500 },
+    { E: Date.now() + 1000 }, { b: '1e-3' }, { b: '10.02' }, { A: '0' }]) ws.push({ ...bbo, ...patch });
+  assert.equal(signals, 0);
+  ws.push(bbo);
+  assert.equal(adverse(), Date.now());
+  assert.equal(ticker.adverseAt({ ...plan, mode: 'rpi' }, '10', 0), undefined);
+  assert.equal(ticker.adverseAt({ ...plan, action: 'close' }, '10.02', 0), undefined);
+  assert.equal(ticker.adverseAt(plan, '10', Date.now() + 1), undefined);
+  ws.push(bookTicker('10.01', '10.02', 2));
+  ws.push({ ...bbo, T: Date.now() - 1, u: 4 });
+  assert.equal(signals, 1);
+  t.mock.timers.tick(500);
+  assert.equal(adverse(), undefined);
+  const late = ws.onmessage!;
+  ws.close();
+  t.mock.timers.tick(5000);
+  assert.equal(sockets.length, 2);
+  late({ data: JSON.stringify(bookTicker('9', '10', 6)) });
+  assert.equal(adverse(), undefined);
+  sockets[1].push(bookTicker('9', '10', 5));
+  assert.equal(adverse(), Date.now());
+  ticker.close();
+  t.mock.timers.tick(60000);
+  assert.equal(adverse(), undefined);
+  assert.equal(sockets.length, 2);
+});
+
+for (const action of ['open', 'close'] as const) test('KORU 原生一档先撤、撤中成交立即市价对冲且只重挂剩余 ' + action, async t => {
+  const f = await exchange(t);
+  const close = action === 'close';
+  if (close) {
+    await f.start({ mode: 'rpi' });
+    assert.equal((await f.tick()).job?.status, 'completed');
+    assert.equal(f.tickers.length, 0);
+  }
+  let quotes = 0;
+  const before = f.orders.length;
+  f.flags.onMaker = o => {
+    if (++quotes > 1) { f.fill(o, o.qty); return; }
+    f.push('order', o);
+    setTimeout(() => {
+      const ticker = f.tickers[0];
+      ticker.push(close ? bookTicker('9.999', '10') : bookTicker('10.01', '10.02'));
+      if (close) return;
+      ticker.push(bookTicker('9.97', '9.98', 2));
+    }, 30);
+  };
+  f.flags.onCancel = o => {
+    // No CrossEx price move before the cancel request. Match 4 during cancellation.
+    f.fill(o, '4');
+    f.cancel(o);
+    f.flags.shortBid = close ? '10.01' : '9.97';
+    f.publish('BINANCE');
+  };
+  await f.start({ action });
+  const state = await f.tick();
+  assert.equal(state.job?.status, 'completed', state.job?.message);
+  assert.equal(f.flags.cancels, 1);
+  assert.deepEqual(f.orders.slice(before).map(o => [o.type, o.qty, o.reduce_only]), [
+    ['LIMIT', '10'], ['MARKET', '4'], ['LIMIT', '6'], ['MARKET', '6'],
+  ].map(row => [...row, String(close)]));
+  assert.equal(state.job?.done, '10');
+  assert.deepEqual(state.owned, f.qty);
+});
+
+for (const timing of ['before-send', 'before-ack', 'before-ack-partial', 'tracking', 'tracking-partial'] as const) test('KORU 原生逆价 ' + timing, { timeout: 9000 }, async t => {
+  const partial = timing.endsWith('partial'), beforeAck = timing.startsWith('before-ack');
+  if (!timing.startsWith('tracking')) t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
+  const f = await exchange(t);
+  await f.start();
+  const adverse = () => f.tickers[0].push(bookTicker('9.97', '9.98'));
+  if (timing === 'before-send') {
+    f.hooks.beforeAccount = async () => {
+      if (!f.tickers.length) return;
+      f.hooks.beforeAccount = async () => {};
+      adverse();
+    };
+    const waiting = await f.tick();
+    assert.equal(waiting.job?.status, 'running', waiting.job?.message);
+    assert.equal(f.orders.length, 0);
+    t.mock.timers.tick(1000);
+    f.flags.shortBid = '9.97';
+    f.publish('BINANCE');
+    assert.equal((await f.tick()).job?.status, 'completed');
+    return;
+  }
+  let expired = false, release!: () => void;
+  const hold = new Promise<void>(resolve => { release = resolve; });
+  if (beforeAck) f.flags.delayedAck = 90;
+  f.flags.onMaker = o => {
+    if (o.qty === '6') { f.fill(o, o.qty); return; }
+    f.push('order', o);
+    if (beforeAck) {
+      f.flags.delayedAck = 0;
+      if (partial) f.fill(o, '4');
+      adverse();
+      t.mock.timers.tick(510);
+    } else {
+      f.hooks.beforePositions = async () => {
+        f.hooks.beforePositions = async () => {};
+        await Promise.resolve();
+        f.publish('GATE'); f.publish('BINANCE');
+        adverse();
+        const timer = setTimeout(() => { expired = true; release(); }, 1800);
+        await hold;
+        clearTimeout(timer);
+      };
+    }
+  };
+  f.flags.onCancel = o => {
+    if (!partial) { f.fill(o, o.qty); return; }
+    if (!beforeAck) f.fill(o, '4');
+    f.cancel(o);
+    f.flags.shortBid = '9.97';
+    f.publish('BINANCE');
+  };
+  f.flags.onIoc = o => { f.fill(o, o.qty); setImmediate(release); };
+  const state = await f.tick();
+  assert.equal(expired, false);
+  assert.equal(f.flags.cancels, 1);
+  assert.equal(state.job?.status, 'completed', state.job?.message);
+  assert.deepEqual(f.orders.map(o => [o.type, o.qty]), partial
+    ? [['LIMIT', '10'], ['MARKET', '4'], ['LIMIT', '6'], ['MARKET', '6']]
+    : [['LIMIT', '10'], ['MARKET', '10']]);
+});
+
+test('KORU 原生逆价在开仓重连后仍能撤单，平仓断线不自动续挂', { timeout: 9000 }, async t => {
+  const f = await exchange(t);
+  f.flags.onMaker = o => {
+    if (f.flags.login === 1) { f.ws.close(1006); return; }
+    f.push('order', o);
+    setTimeout(() => f.tickers.at(-1)!.push(bookTicker('9.97', '9.98')), 35);
+  };
+  f.flags.onCancel = o => {
+    if (f.flags.login === 1) f.cancel(o);
+    else f.fill(o, o.qty);
+  };
+  await f.start();
+  const opened = await f.tick();
+  assert.equal(opened.job?.status, 'completed', opened.job?.message);
+  assert.equal(f.tickers.length, 2);
+  assert.deepEqual(f.orders.map(o => o.type), ['LIMIT', 'LIMIT', 'MARKET']);
+  f.flags.onMaker = () => { f.ws.close(1006); };
+  f.flags.onCancel = o => f.cancel(o);
+  await f.start({ action: 'close' });
+  const closed = await f.tick();
+  assert.equal(closed.job?.status, 'paused', closed.job?.message);
+  assert.equal(f.orders.length, 4);
+});
+
 function repeated(f: Sim, step: number) {
   let gate: Row;
   const advance = () => {
@@ -389,6 +562,75 @@ test('CrossEx WS same batch drains sequential increments and retains the origina
   }
   assert.deepEqual(f.reads.flat(), []);
 });
+
+// 同一份替身也可在旧版运行。虚拟时钟只代表给定盘口和对手单的到达时间，成交后发送计时用 performance.now。
+if (process.env.CROSSEX_WS_BENCH === '1') for (const action of ['open', 'close'] as const) {
+  for (const flow of ['wide', 'limit', 'jump']) test(`CrossEx WS KORU paired waves ${action} ${flow}`, { timeout: 8000 }, async t => {
+    t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
+    const f = await exchange(t), closing = action === 'close';
+    const params = { qty: '200', slice: '200', spreadBps: '0', intervalSec: 10 };
+    if (closing) {
+      await f.start(params);
+      assert.equal((await f.tick()).job?.status, 'completed');
+      t.mock.timers.tick(1000);
+    }
+    const offset = f.orders.length, start = Date.now();
+    Object.assign(f.flags, { gateBid: '6.942', gateAsk: '6.949', shortBid: '6.945', shortAsk: '6.946' });
+    let resting: Row | undefined, filledAt: number | undefined;
+    f.flags.onMaker = order => { resting = order; f.push('order', order); };
+    f.flags.onCancel = order => { resting = undefined; f.cancel(order); };
+    await f.start({ action, ...params });
+    const running = f.tick();
+    const advance = async (at: number, publish = true) => {
+      await new Promise<void>(resolve => setImmediate(resolve));
+      t.mock.timers.tick(start + at - Date.now());
+      if (publish) { f.publish('GATE'); f.publish('BINANCE'); }
+      await new Promise<void>(resolve => setImmediate(resolve));
+    };
+    function wave(limit: string) {
+      if (!resting || filledAt !== undefined) return;
+      if (closing ? new D(resting.price).gt(limit) : new D(resting.price).lt(limit)) return;
+      assert.ok(closing ? new D(resting.price).lt(f.flags.gateAsk) : new D(resting.price).gt(f.flags.gateBid),
+        '200 股对手流只能打到排在外部深度之前的挂单');
+      assert.equal(resting.qty, '200');
+      filledAt = Date.now() - start;
+      f.fill(resting, resting.qty);
+    }
+    await advance(100);
+    assert.ok(resting);
+    if (flow === 'jump') {
+      await advance(300, false);
+      f.flags.shortBid = closing ? '6.950' : '6.940';
+      f.flags.shortAsk = closing ? '6.951' : '6.941';
+      f.tickers.at(-1)?.push(bookTicker(f.flags.shortBid, f.flags.shortAsk));
+      await advance(350, false);
+      wave(closing ? '6.948' : '6.943');
+      if (filledAt === undefined) {
+        f.flags.gateBid = closing ? '6.948' : '6.939';
+        f.flags.gateAsk = closing ? '6.952' : '6.943';
+        await advance(400);
+      }
+    }
+    const limit = flow === 'limit' ? (closing ? '6.946' : '6.945') : (closing ? '6.951' : '6.940');
+    for (const at of [650, 850, 1000, 1250, 1450, 1650]) {
+      if (filledAt !== undefined) break;
+      await advance(at);
+      if (at === 1000 || at === 1650) wave(limit);
+    }
+    assert.ok(filledAt !== undefined, '给定时限内未成交');
+    const state = await running;
+    assert.equal(state.job?.status, 'completed', state.job?.message);
+    assert.equal(state.job.done, params.qty);
+    const trades = f.orders.slice(offset).filter(o => o.state === 'FILLED');
+    assert.equal(trades.length, 2);
+    assert.equal(trades[1].type, 'MARKET');
+    const [gate, bn] = trades.map(o => new D(o.executed_avg_price).times(o.executed_qty));
+    const loss = closing ? bn.minus(gate) : gate.minus(bn);
+    const cost = loss.plus(gate.times('0.00014')).plus(bn.times('0.000175'));
+    t.diagnostic(JSON.stringify({ action, flow, paired: state.job.done, simulatedFillMs: filledAt, cancels: f.flags.cancels,
+      spreadLoss: loss.toFixed(), feeInclusiveUSDT: cost.toFixed(5), bps: cost.div(closing ? bn : gate).times(10000).toFixed(2) }));
+  });
+}
 
 if (process.env.CROSSEX_WS_BENCH === '1') test('CrossEx WS 700k paired opening replay', async t => {
   // 同一条可成交卖流，不推断更高限价的卖单也能在低价成交。批间隔用虚拟时钟，发单延迟用真实时钟。
@@ -1815,16 +2057,20 @@ test('CrossEx WS 低挂错过首波限价卖单，静盘追价后才在下一波
     if (f.orders.length === 1) {
       f.push('order', o);
       offer(o, 100);
-      setTimeout(() => t.mock.timers.tick(510), 30);
+      setTimeout(() => {
+        t.mock.timers.tick(1110);
+        f.publish('GATE');
+        f.publish('BINANCE');
+      }, 30);
       setTimeout(() => t.mock.timers.tick(200), 230);
-    } else offer(o, 950);
+    } else offer(o, 1550);
   };
   await f.start();
   const state = await f.tick();
   assert.equal(state.job?.status, 'completed', state.job?.message);
-  assert.deepEqual(waves, [[100, '9.991', '0'], [950, '9.999', '10']]);
+  assert.deepEqual(waves, [[100, '9.991', '0'], [1550, '9.999', '10']]);
   assert.equal(f.flags.cancels, 1);
-  assert.deepEqual([state.job?.done, Date.now() - start], ['10', 950]);
+  assert.deepEqual([state.job?.done, Date.now() - start], ['10', 1550]);
 });
 
 test('CrossEx WS favorable chase ignores sub-150ms flicker and chases sustained move after dwell+debounce', async t => {
@@ -3566,7 +3812,8 @@ test('P1-4 & P2-2 CrossEx WS forces protection refresh after fill, deducts batch
   {
     t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
     let pubWs!: Socket;
-    const prices = executionPrices(() => {
+    const prices = executionPrices(url => {
+      if (url.startsWith('wss://fstream.binance.com/')) return new Socket() as unknown as WebSocket;
       pubWs = new Socket();
       queueMicrotask(() => pubWs.onopen?.());
       return pubWs as unknown as WebSocket;

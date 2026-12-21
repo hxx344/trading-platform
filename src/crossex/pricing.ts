@@ -222,9 +222,16 @@ export type MakerPace = { catchUp: boolean; previousPrice?: string };
 
 function makerTarget(gate: Quote, plan: Plan, bound: Decimal, pace?: MakerPace, resting?: Decimal): Decimal {
   if (!usesQueuePricing(plan) || pace?.catchUp) return bound;
-  const bid = new D(gate.bid!), tick = gate.rule!.tick;
+  const tick = gate.rule!.tick;
+  if (plan.action === 'close') {
+    const ask = new D(gate.ask!);
+    if (resting && (resting.lte(ask) || (pace?.previousPrice && ask.eq(pace.previousPrice)))) return resting;
+    const quoted = up(ask, tick);
+    return D.max(bound, pace?.previousPrice && ask.eq(pace.previousPrice) ? quoted : quoted.minus(tick));
+  }
+  const bid = new D(gate.bid!);
   // 买一可能包含活单或刚撤的上一单。并列时保留时间优先，只有严格更高的买价才算被抢。
-  if (resting && resting.gte(bid)) return resting;
+  if (resting && (resting.gte(bid) || (pace?.previousPrice && bid.eq(pace.previousPrice)))) return resting;
   if (pace?.previousPrice && bid.eq(pace.previousPrice)) return D.min(bound, down(bid, tick));
   return D.min(bound, down(bid, tick).plus(tick));
 }
@@ -700,7 +707,7 @@ export function evaluateMaker(market: Market, plan: Plan, now: number, account: 
       return { action: 'hold', targetPrice: target.toFixed(), shortEstimate: lastStr };
     }
   }
-  if (usesQueuePricing(plan)) {
+  if (opening && usesQueuePricing(plan)) {
     // 主动撤单前以释放本张未成交冻结额后的预算试算完整剩余计划。这里只能否决追价，
     // 实际续挂仍按原单核清后的新账户和盘口重新计算，不能把试算的释放额用于发单。
     const hold = { action: 'hold', targetPrice: makerPrice, shortEstimate: lastStr } as const;

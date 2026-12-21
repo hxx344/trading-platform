@@ -5,7 +5,7 @@ import type { Job, State } from '../../../src/crossex/types.ts';
 import { isJobFok, isMakerMode, isMakerTif, isMarketOrder, MAKER_MODES, usesMarketHedge } from '../../../src/crossex/types.ts';
 import {
   baseCoinOf, formatLegShort, formatPairLabel, isLegacyExecution, isLegacyKoruPair,
-  ownedSymbolMap, resolveMakerLeg, resolvePair, resolveRoleSpecs,
+  ownedSymbolMap, resolveMakerLeg, resolvePair, resolveRoleSpecs, supportsMinSpread,
 } from '../../../src/crossex/pair.ts';
 import Decimal from '../../../src/vendor/decimal.mjs';
 import { stamp } from '../labels.ts';
@@ -14,7 +14,7 @@ import {
   allUnsettledConflicted, availableToCloseForPair, canArchiveMissing, canHandoffConflict,
   checkRemainingMargin, computeRemainingMargin, conflictResolveBarrier, formatDecimal,
   inferGateAvgPrice, modeLabel, num, residualSummary, resumeHedgeScope, resumeScope, sizeLabel, summary, VENUE,
-  type ConflictSlot,
+  editScope, pausedDraft, type PausedDraft, type ConflictSlot,
 } from './crossex-form.ts';
 import { OrderRows } from './CrossExOrderRows.tsx';
 import { CrossExTaskOverview } from './CrossExTaskOverview.tsx';
@@ -82,6 +82,18 @@ export function CrossExProgressPanel({ vm, job, state }: { vm: CrossExVM; job: J
   const residual = isLegacyPair ? new Decimal(state.owned.GATE).plus(state.owned[plan.short]) : new Decimal(0);
   const ownedRes = isLegacyPair ? residualSummary(state.owned, plan.short) : { kind: 'matched' as const, pairedQty: '0', shortVenue: null };
   const canResume = status === 'paused' ? resumeScope(state, vm.now) : null;
+  const editable = status === 'paused' && editScope(state, vm.now);
+  const [editing, setEditing] = useState<{ key: string; values: PausedDraft } | null>(null);
+  const editKey = JSON.stringify([state.sessionScope, state.bindingVersion, job.id, state.revision]);
+  const draft = status === 'paused' && editing?.key === editKey ? editing.values : null;
+  const left = draft && /^\d{1,12}(?:\.\d{1,8})?$/.test(draft.qty.trim()) ? new Decimal(draft.qty.trim()).minus(job.done) : null;
+  function parameter(key: keyof PausedDraft, label: string, suffix: string) {
+    return <label>{label}<span className="cx-control">
+      <input aria-label={label} maxLength={22} inputMode={key === 'spreadBps' ? 'text' : key === 'intervalSec' ? 'numeric' : 'decimal'}
+        value={draft![key]} onChange={e => setEditing({ key: editKey, values: { ...draft!, [key]: e.target.value } })} />
+      <span>{suffix}</span>
+    </span></label>;
+  }
   const canResumeHedge = isLegacy && (status === 'paused' || review) && !unsettled && !residual.isZero()
     ? resumeHedgeScope(state, vm.now) : null;
   const showResumeHedge = Boolean(
@@ -126,7 +138,11 @@ export function CrossExProgressPanel({ vm, job, state }: { vm: CrossExVM; job: J
       </h2>
       <div className="toolbar">
         {status === 'running' && <button type="button" className="button secondary" disabled={vm.stopBusy} onClick={() => void vm.control('pause')}><Pause size={14} aria-hidden="true" />暂停</button>}
-        {status === 'paused' && !showResumeHedge && <button type="button" className="button primary" disabled={locked || !canResume} onClick={() => void vm.control('resume')}>继续执行</button>}
+        {status === 'paused' && !showResumeHedge && !draft && <>
+          <button type="button" className="button secondary" disabled={locked || !editable}
+            onClick={() => setEditing({ key: editKey, values: pausedDraft(job) })}>修改参数</button>
+          <button type="button" className="button primary" disabled={locked || !canResume} onClick={() => void vm.control('resume')}>继续执行</button>
+        </>}
         {showResumeHedge && <button type="button" className="button primary" disabled={locked || !canResumeHedge} onClick={() => void vm.control('resume-hedge')}>继续等价差补对冲</button>}
         {review && !isLegacy && !unsettled && !state.rebalance?.pending &&
           <button type="button" className="button danger" disabled={locked} onClick={() => void vm.control('stop')}>核实归属并停止</button>}
@@ -139,6 +155,28 @@ export function CrossExProgressPanel({ vm, job, state }: { vm: CrossExVM; job: J
     </div>
     <div className="panel-body">
       {(!routine || !isLegacy) && <p className={review ? 'err' : 'cx-job-message'} role="status">{job.message}</p>}
+      {draft && <form className="cx-ticket-form" aria-label="修改暂停任务" onSubmit={e => {
+        e.preventDefault();
+        if (!locked && editable) void vm.savePlan(draft);
+      }}>
+        <div className="cx-line"><b>{plan.action === 'open' ? '开仓' : '平仓'}参数</b>
+          <span>已完成 {job.done} {unit} · 修改后剩余 <b>{left?.gt(0) ? left.toFixed() : '—'}</b> {unit}</span></div>
+        <fieldset disabled={locked}>
+          {parameter('qty', isLegacy ? '每腿总量' : '主腿总量', unit)}
+          <div className="cx-two">{parameter('slice', '每批上限', unit)}{parameter('intervalSec', '批次间隔', '秒')}</div>
+          <div className="cx-two">
+            {supportsMinSpread(pair) ? parameter('spreadBps', '最低价差', 'bp') : <span>最低价差不适用</span>}
+            {parameter('slippageBps', usesMarketHedge(plan) ? '挂单前对冲滑点上限' : maker ? '对冲滑点上限' : '单腿滑点上限', 'bp')}
+          </div>
+        </fieldset>
+        <div className="cx-line">
+          <small>总量含已完成数量。保存后仍暂停。</small>
+          <div className="toolbar">
+            <button type="button" className="button secondary" disabled={vm.busy} onClick={() => setEditing(null)}>取消修改</button>
+            <button type="submit" className="button primary" disabled={locked || !editable}>保存参数</button>
+          </div>
+        </div>
+      </form>}
       {waitingHedge && job.pendingHedge && <Callout tone="warning">
         <p>正在自动等待价差补对冲。本轮目标 {job.pendingHedge.gateFilled} 股（Gate 均价 {job.pendingHedge.gateAvgPrice} USDT），本轮已补 {job.pendingHedge.hedgedQty} 股，当前待补 {residual.abs().toFixed()} 股。未配平前不会开启下一批。</p>
         <p>已尝试 {job.pendingHedge.attempts} 次{job.pendingHedge.lastReason ? ' · ' + job.pendingHedge.lastReason : ''}。可随时暂停，并在下方「当前持仓情况」使用双腿一键平衡。</p>
@@ -187,7 +225,7 @@ export function CrossExProgressPanel({ vm, job, state }: { vm: CrossExVM; job: J
         <span>{!isLegacy ? `对冲成交 ${job.batches} 笔` : maker ? `${formatLegShort(makerSpec)} 已结成交单 ${job.batches} 笔` : job.batches + ' 批'}</span>
         {status === 'running' && <span>{!unsettled && job.nextAt ? '下次检查 ' + stamp(job.nextAt) + ' · ' : ''}有效至 {stamp(job.validUntil)}</span>}
       </div>
-      {!routine && <div className="cx-line">每批最多 {plan.slice} {unit} · 间隔 {plan.intervalSec} 秒{pair.ratioMode === 'qty' ? ` · 最低价差 ${plan.spreadBps} bp` : ''} · {usesMarketHedge(plan) ? '挂单前滑点 ' : '滑点 '}{plan.slippageBps} bp</div>}
+      {!routine && <div className="cx-line">每批最多 {plan.slice} {unit} · 间隔 {plan.intervalSec} 秒{supportsMinSpread(pair) ? ` · 最低价差 ${plan.spreadBps} bp` : ''} · {usesMarketHedge(plan) ? '挂单前滑点 ' : '滑点 '}{plan.slippageBps} bp</div>}
       <div className="cx-task-footer">
         {([['order', '委托详情', ReceiptText], ['plan', '执行参数', SlidersHorizontal], ['log', '任务记录', History]] as const).map(([key, label, Icon]) =>
           <button type="button" key={key} aria-expanded={detail === key} onClick={() => setDetail(detail === key ? null : key)}>

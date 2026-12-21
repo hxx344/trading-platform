@@ -74,6 +74,7 @@ test('P1-12 契约：src/crossex 全部静态 command 409/OrderRejected/ReadFail
   for (const file of [
     'src/crossex/guards.ts',
     'src/crossex/service.ts',
+    'src/crossex/opening-history.ts',
     'src/crossex/rebalance.ts',
     'src/crossex/execution.ts',
     'src/crossex/evidence.ts',
@@ -151,6 +152,7 @@ test('#85 P2-1 契约：src/crossex 全部反引号模板字面量 409/rebalance
   const templateFiles = [
     'src/crossex/guards.ts',
     'src/crossex/service.ts',
+    'src/crossex/opening-history.ts',
     'src/crossex/rebalance.ts',
     'src/crossex/execution.ts',
     'src/crossex/evidence.ts',

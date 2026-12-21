@@ -1202,7 +1202,7 @@ for (const kind of [
 }
 
 for (const kind of ['empty', 'listed-empty', 'field', 'periodic', 'network', 'network-position', 'low-margin', 'uid', 'debt', 'multi', 'mismatch',
-  'pause', 'stop', 'kill', 'expired', 'changed', 'foreign', 'late-risk', 'lookup-failure', 'late-debt', 'late-coin', 'late-price', 'late-empty', 'late-equity', 'late-im', 'late-low', 'late-gap', 'capacity-error', 'capacity-low', 'periodic-low', 'idle-low'] as const) {
+  'pause', 'stop', 'kill', 'expired', 'changed', 'foreign', 'late-risk', 'lookup-failure', 'late-debt', 'late-coin', 'late-price', 'late-empty', 'late-equity', 'late-im', 'late-low', 'late-gap', 'capacity-error', 'capacity-low', 'periodic-low', 'idle-low', 'network-capacity'] as const) {
   test('KORU 专户核仓复查 跟踪 ' + kind, { timeout: 9000 }, async t => {
     t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
     const f = await exchange(t, undefined, { pause: async () => { await new Promise<void>(r => setImmediate(r)); } });
@@ -1221,15 +1221,15 @@ for (const kind of ['empty', 'listed-empty', 'field', 'periodic', 'network', 'ne
     }
     const before = f.orders.length;
     const events: string[] = [];
-    const network = kind === 'network' || kind === 'network-position';
+    const network = kind === 'network' || kind === 'network-position' || kind === 'network-capacity';
     let control: Promise<unknown> | undefined;
     f.flags.onMaker = o => {
       if (f.orders.length > before + 1) { events.push('repost'); f.fill(o, o.qty); return; }
       f.push('order', o);
       setImmediate(() => {
-        if (kind === 'capacity-error') f.hooks.capacityFailure = new Response('invalid');
+        if (kind === 'capacity-error' || kind === 'network-capacity') f.hooks.capacityFailure = new Response('invalid');
         if (kind === 'capacity-low' || kind === 'periodic-low' || kind === 'idle-low') f.flags.capacity = '5';
-        t.mock.timers.tick(kind === 'capacity-error' || kind.endsWith('-low') ? 2600 : 2100);
+        t.mock.timers.tick(kind === 'capacity-error' || kind === 'network-capacity' || kind.endsWith('-low') ? 2600 : 2100);
         f.publish('GATE'); f.publish('BINANCE');
       });
       f.hooks.openOrders = active => {
@@ -1381,7 +1381,7 @@ for (const kind of ['empty', 'listed-empty', 'field', 'periodic', 'network', 'ne
       }
       if (kind === 'pause' || kind === 'stop') assert.ok(control);
       if (kind === 'late-risk') assert.match(result, /liability/);
-      if (kind === 'capacity-error') assert.match(result, /容量响应无效/);
+      if (kind === 'capacity-error' || kind === 'network-capacity') assert.match(result, /容量响应无效/);
       if (kind === 'capacity-low' || kind === 'periodic-low') assert.match(result, /容量不足/);
       if (kind === 'changed') assert.match(result, /持仓编号/);
       if (kind === 'foreign') assert.match(result, /挂单/);

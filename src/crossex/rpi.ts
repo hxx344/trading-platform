@@ -1662,7 +1662,16 @@ export async function executeMaker(rt: Runtime, initialPrice: Pricing, initialGu
             // A sibling quote failure must never be hidden behind an account retry.
             withdraw('risk');
             const [prices, owner] = await Promise.allSettled([trackingPrices, account]);
-            if (prices.status === 'rejected' || owner.status === 'fulfilled') throw error;
+            if (prices.status === 'rejected') {
+              if (!auditAssets) throw error;
+              const issue = raw && makerBase(raw)?.assetIssue;
+              const priceReason = prices.reason instanceof InvalidOpenProtection ? prices.reason.message :
+                executionReason(prices.reason, '盘口或容量查询失败');
+              if (owner.status === 'rejected') noteFailure(trackingFailure(owner.reason).message);
+              else if (issue) noteFailure('跟踪核仓时，' + issue.reason);
+              throw conflict('跟踪核仓同期行情异常，' + priceReason);
+            }
+            if (owner.status === 'fulfilled') throw error;
             interruptedReadFailure(owner.reason);
             return undefined;
           }).finally(() => { wake = undefined; });

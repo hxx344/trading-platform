@@ -563,11 +563,34 @@ export function makerState(link: MakerLink, book: Book, initialBase: Account, si
           };
           if (row.coin != null && row.coin !== 'USDT') reject('coin', '币种不符');
           if (row.exchange_type != null && row.exchange_type !== 'CROSSEX') reject('exchange_type', '账户类型不符');
+          const read = (field: string) => {
+            if (row[field] == null) return;
+            try { return decimal(row[field]); } catch { reject(field, '格式无效'); }
+          };
           for (const field of ['price', 'liability', 'borrowing_initial_margin', 'borrowing_maintenance_margin']) {
-            if (row[field] == null) continue;
-            const value = row[field];
-            if (typeof value !== 'string' || !/^-?\d{1,30}(?:\.\d{1,36})?$/.test(value)) reject(field, '格式无效');
-            if (!decimal(value).eq(field === 'price' ? 1 : 0)) reject(field, field === 'price' ? '折算价格不符' : '非零');
+            const value = read(field);
+            if (value && !value.eq(field === 'price' ? 1 : 0)) reject(field, field === 'price' ? '折算价格不符' : '非零');
+          }
+          const available = read('available_balance'), equity = read('equity');
+          const im = read('futures_initial_margin'), mm = read('futures_maintenance_margin');
+          if (im?.lt(0)) reject('futures_initial_margin', '为负');
+          if (mm?.lt(0)) reject('futures_maintenance_margin', '为负');
+          if (available?.lte(0)) reject('available_balance', '可用余额不足');
+          if (equity?.lte(0)) reject('equity', '权益不足');
+          if (equity && mm && equity.lte(mm)) reject('futures_maintenance_margin', '维持保证金不足');
+          if (equity && im && equity.lte(im)) reject('futures_initial_margin', '初始保证金不足');
+          // A partial frame can restrict available funds even when it cannot
+          // fund an order. Retain a lower bound on costs across REST refreshes.
+          if (assetDisabled || fault || !available || !equity || !im || !mm ||
+              ['coin', 'exchange_type', 'price', 'liability', 'borrowing_initial_margin', 'borrowing_maintenance_margin']
+                .some(key => row[key] == null)) {
+            let cap = new D(base.available);
+            if (im) cap = cap.minus(D.max(0, im.minus(base.initialMargin)));
+            if (equity) cap = D.min(cap.minus(D.max(0, new D(base.equity).minus(equity))), equity.minus(im ?? 0));
+            if (available) cap = D.min(cap, available);
+            for (const debit of debits) if (time <= debit.at) cap = cap.minus(debit.cost);
+            keepReadLimit = true;
+            readLimit = D.min(readLimit ?? cap, cap).toFixed();
           }
         }
         const update = margin(row, time, base);

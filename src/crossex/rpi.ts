@@ -1734,7 +1734,7 @@ export async function executeMaker(rt: Runtime, initialPrice: Pricing, initialGu
       if (trackingError) throw trackingError;
       if (!final) throw conflict('Gate 回报频率异常，已停止挂单');
       const quoteFailure = (await Promise.all(interruptedPrices)).find(Boolean);
-      if (quoteFailure && (fast?.pushFault || missingCancelId || disconnected)) {
+      if (quoteFailure) {
         recoveryVeto ||= '跟踪核仓同期行情异常，' + quoteFailure;
         noteFailure(recoveryVeto);
       }

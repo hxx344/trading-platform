@@ -1202,7 +1202,7 @@ for (const kind of [
 }
 
 for (const kind of ['empty', 'listed-empty', 'field', 'periodic', 'network', 'network-position', 'low-margin', 'uid', 'debt', 'multi', 'mismatch',
-  'pause', 'stop', 'kill', 'expired', 'changed', 'foreign', 'late-risk', 'lookup-failure', 'late-debt', 'late-coin', 'late-price', 'capacity-error', 'capacity-low', 'periodic-low'] as const) {
+  'pause', 'stop', 'kill', 'expired', 'changed', 'foreign', 'late-risk', 'lookup-failure', 'late-debt', 'late-coin', 'late-price', 'late-empty', 'late-equity', 'late-im', 'late-low', 'late-gap', 'capacity-error', 'capacity-low', 'periodic-low', 'idle-low'] as const) {
   test('KORU 专户核仓复查 跟踪 ' + kind, { timeout: 9000 }, async t => {
     t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
     const f = await exchange(t, undefined, { pause: async () => { await new Promise<void>(r => setImmediate(r)); } });
@@ -1228,7 +1228,7 @@ for (const kind of ['empty', 'listed-empty', 'field', 'periodic', 'network', 'ne
       f.push('order', o);
       setImmediate(() => {
         if (kind === 'capacity-error') f.hooks.capacityFailure = new Response('invalid');
-        if (kind === 'capacity-low' || kind === 'periodic-low') f.flags.capacity = '5';
+        if (kind === 'capacity-low' || kind === 'periodic-low' || kind === 'idle-low') f.flags.capacity = '5';
         t.mock.timers.tick(kind === 'capacity-error' || kind.endsWith('-low') ? 2600 : 2100);
         f.publish('GATE'); f.publish('BINANCE');
       });
@@ -1255,6 +1255,10 @@ for (const kind of ['empty', 'listed-empty', 'field', 'periodic', 'network', 'ne
       } else f.hooks.restAssets = row => {
         events.push('asset');
         f.hooks.restAssets = r => { events.push('fresh'); return [r]; };
+        if (kind === 'idle-low') {
+          f.hooks.restAssets = () => { f.hooks.restAssets = r => [r]; return []; };
+          return [row];
+        }
         if (kind === 'uid') return [{ ...row, user_id: 'private-test-data' }];
         if (kind === 'multi') return [row, { ...row, coin: 'PRIVATE' }];
         if (kind === 'mismatch') return [{ ...row, futures_maintenance_margin: '0.123456789' }];
@@ -1288,6 +1292,12 @@ for (const kind of ['empty', 'listed-empty', 'field', 'periodic', 'network', 'ne
           f.push('asset', { ...f.asset(), equity: undefined });
           f.push('asset', { ...f.asset(), liability: '0.123456789' });
         }
+        if (kind === 'late-empty') f.push('asset', { ...f.asset(), equity: undefined, available_balance: '0' });
+        if (kind === 'late-equity') f.push('asset', { ...f.asset(), liability: undefined, equity: '0' });
+        if (kind === 'late-im') f.push('asset', { ...f.asset(), liability: undefined, futures_initial_margin: '-10' });
+        if (kind === 'late-low' || kind === 'late-gap') {
+          f.push('asset', { ...f.asset(), equity: undefined, available_balance: kind === 'late-low' ? '1' : '100000' });
+        }
         if (kind === 'late-coin') f.push('asset', { ...f.asset(), coin: 'PRIVATE' });
         if (kind === 'late-price') f.push('asset', { ...f.asset(), price: '0.123456789' });
         if (kind === 'late-risk') f.hooks.restAssets = r => [{ ...r, liability: '0.123456789' }];
@@ -1303,18 +1313,27 @@ for (const kind of ['empty', 'listed-empty', 'field', 'periodic', 'network', 'ne
     assert.equal(events.filter(e => e === 'asset').length, 1, note);
     assert.ok(job.pushChecks?.length, note);
     assert.doesNotMatch(JSON.stringify([job.pushChecks, job.message]), /private-test-data|PRIVATE|0\.123456789|fictional-secret|isolated-key/);
-    if (kind === 'late-debt' || kind === 'late-coin' || kind === 'late-price') {
+    const vetoFields: Record<string, string> = { 'late-coin': 'coin', 'late-debt': 'liability', 'late-price': 'price',
+      'late-empty': 'available_balance', 'late-equity': 'equity', 'late-im': 'futures_initial_margin' };
+    if (vetoFields[kind]) {
       assert.ok(events.includes('recheck'), note);
       assert.match(job.status, /^(paused|review)$/, note);
       assert.equal(job.done, '0');
       assert.equal(sent.length, 1);
-      const field = kind === 'late-debt' ? 'liability' : kind === 'late-coin' ? 'coin' : 'price';
+      const field = vetoFields[kind];
       assert.ok(job.pushChecks[0].reason.includes('asset.' + field), note);
       assert.match(job.pushChecks[1].reason, /accounts\.assets/);
       assert.match(job.pushChecks[1].result, /中止/);
       return;
     }
     const { reason, result } = job.pushChecks[0];
+    if (kind === 'idle-low') {
+      assert.match(job.status, /^(paused|review)$/);
+      assert.equal(sent.length, 1);
+      assert.match(reason, /容量不足/);
+      assert.ok(!events.includes('repost'));
+      return;
+    }
     if (network) {
       assert.match(reason, /accounts|持仓编号/);
       if (kind === 'network') assert.match(reason, /超时|连接/);
@@ -1326,7 +1345,7 @@ for (const kind of ['empty', 'listed-empty', 'field', 'periodic', 'network', 'ne
     if (kind === 'uid') assert.match(reason, /user_id/);
     if (kind === 'debt') assert.match(reason, /borrowing_maintenance_margin/);
     if (kind === 'mismatch') assert.match(reason, /futures_maintenance_margin/);
-    if (['empty', 'listed-empty', 'field', 'periodic', 'network'].includes(kind)) {
+    if (['empty', 'listed-empty', 'field', 'periodic', 'network', 'late-gap'].includes(kind)) {
       assert.equal(job.status, 'running', note);
       assert.match(result, /复查通过/);
       const recheck = events.indexOf('recheck');
@@ -1363,11 +1382,11 @@ for (const kind of ['empty', 'listed-empty', 'field', 'periodic', 'network', 'ne
       if (kind === 'pause' || kind === 'stop') assert.ok(control);
       if (kind === 'late-risk') assert.match(result, /liability/);
       if (kind === 'capacity-error') assert.match(result, /容量响应无效/);
-      if (kind.endsWith('-low')) assert.match(result, /容量不足/);
+      if (kind === 'capacity-low' || kind === 'periodic-low') assert.match(result, /容量不足/);
       if (kind === 'changed') assert.match(result, /持仓编号/);
       if (kind === 'foreign') assert.match(result, /挂单/);
       if (kind === 'expired') assert.match(result, /24 小时|时限|授权/);
-      if (kind === 'low-margin') assert.match(result, /保证金|可用|余额/);
+      if (kind === 'low-margin' || kind === 'late-low') assert.match(result, /保证金|可用|余额/);
     }
   });
 }
@@ -1517,6 +1536,32 @@ for (const phase of ['重挂', '批末']) {
       }
     });
   }
+}
+
+for (const kind of ['push', 'push-stale', 'rest', 'filtered']) {
+  test('KORU 批间完整资产也不能覆盖未核实推送或身份变化 ' + kind, async t => {
+    t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
+    const f = await exchange(t);
+    await f.start({ qty: '20' });
+    await f.service.tick();
+    assert.equal(f.ledger().job?.done, '10');
+    if (kind === 'rest') f.ids.GATE = '76543';
+    else if (kind === 'filtered') f.hooks.openHeaders = { 'x-pagination-total': '1' };
+    else f.push('position', { ...f.position('GATE'), position_id: '76543' });
+    if (kind === 'push-stale') f.flags.depthOffline = true;
+    for (let i = 0; i < 2; i++) {
+      t.mock.timers.tick(1000);
+      f.publish('GATE');
+      if (!f.flags.depthOffline) f.publish('BINANCE');
+      await f.service.tick();
+      f.flags.depthOffline = false;
+    }
+    const job = f.ledger().job!;
+    assert.equal(job.status, 'paused', job.message);
+    assert.match(job.message, kind === 'rest' ? /持仓编号/ : kind === 'filtered' ? /分页/ : /推送/);
+    assert.equal(job.done, '10');
+    assert.equal(f.orders.length, 2);
+  });
 }
 
 for (const kind of ['clears', 'identity', 'hedge', 'pause', 'pagination', 'push'] as const) {

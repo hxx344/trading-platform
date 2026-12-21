@@ -1130,8 +1130,8 @@ export function createClient(credentials: Credentials, fetchImpl: typeof fetch =
     const timestamp = String(Math.floor(Date.now() / 1000));
     const signed = gateAuthHeaders({ apiKey: key, apiSecret: secret }, { method, path: PREFIX + path, query, body, timestamp });
     let received: number | undefined;
+    let headers!: Headers;
     try {
-      let headers!: Headers;
       const reply = await exchange(async (url, init) => {
         const response = await fetchImpl(url, init);
         received = response.status;
@@ -1158,6 +1158,12 @@ export function createClient(credentials: Credentials, fetchImpl: typeof fetch =
       }
       if (write) throw new Error('CrossEx 写入结果未知，请按原请求核对');
       if (received === 401 || received === 403) throw new ReadFailure('CrossEx 鉴权失败，请检查密钥、权限与 IP 白名单', true, false, source);
+      // A failed body read cannot erase evidence of omitted rows in
+      // headers already received. Only an evidence-free GET can be retried.
+      if (headers && (source === 'positions' || source === 'open_orders') &&
+          isTruncated(0, headers, source === 'positions' ? 10_000 : 1000)) {
+        throw new ReadFailure('CrossEx 列表不完整或格式异常', false, false, source, 'pagination');
+      }
       throw new ReadFailure('CrossEx 读取超时或连接异常', false, received === undefined || transientReadStatus(received),
         source, received === undefined ? 'network' : received === 200 ? 'invalid' : 'http');
     }
@@ -1177,11 +1183,14 @@ export function createClient(credentials: Credentials, fetchImpl: typeof fetch =
       if (typeof label === 'string' && DENIED.has(label)) {
         throw new ReadFailure('CrossEx 鉴权失败，请检查密钥、权限与 IP 白名单', true, false, source);
       }
+      if (status === 200 && source === 'leverage' && isRecord(data)) {
+        checkAccount(cleanMakerFields(data), 'positions/leverage 响应带错误或拒绝标记');
+      }
       // An error status does not erase an order, balance or protocol veto
       // in the body. Permit only evidence-free transport failures to retry.
       if (transientReadStatus(status)) {
-        if (Array.isArray(data) && (source === 'positions' || source === 'open_orders') &&
-            isTruncated(data.length, reply.headers, source === 'positions' ? 10_000 : 1000)) {
+        if ((source === 'positions' || source === 'open_orders') &&
+            isTruncated(Array.isArray(data) ? data.length : 0, reply.headers, source === 'positions' ? 10_000 : 1000)) {
           throw new ReadFailure('CrossEx 列表不完整或格式异常', false, false, source, 'pagination');
         }
         checkAccount(!(Array.isArray(data) ? data.length : isRecord(data) && Object.keys(data).length),

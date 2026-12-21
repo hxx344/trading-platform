@@ -1078,7 +1078,11 @@ export async function executeBatch(runtime: Runtime): Promise<HedgeTickOutcome> 
     requirePlan(book.state, account, plan, now(), job.done, base);
     if (checkAssets) {
       const meta = makerBase(account), issue = meta?.assetIssue;
-      if (accountCheck || issue || !meta) {
+      const changedIdentity = venues.some(v => {
+        const prior = link?.verified?.positions[v];
+        return prior && !new D(account.positions[v]).isZero() && prior.some((id, i) => id !== meta?.positions[v]?.[i]);
+      });
+      if (accountCheck || issue || !meta || unverifiedPush || changedIdentity || !completeOpenOrderList(account.openOrders)) {
         const before = account.positionVersion ?? 'flat';
         const reason = issue?.reason ?? '单一 USDT 资产归属未核实';
         const problem = unverifiedPush || !unchanged() ? '专户推送或连接已变化' :

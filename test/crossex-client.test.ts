@@ -237,6 +237,14 @@ test('CrossEx 分批开仓在杠杆合并与补读前保留各腿反证，缺页
   await assert.rejects(retry.account, (e: unknown) => e instanceof ReadFailure && e.transient && e.source === 'leverage');
   assert.deepEqual(retry.calls, [combined, binance]);
   const initial = { [gate]: '25', [binance]: '20' };
+  for (const field of ['label', 'error', 'reason']) {
+    for (const combinedFault of [true, false]) {
+      const marked = read(s => (s === combined) === combinedFault ? { ...initial, [field]: creds.secret } : initial);
+      await assert.rejects(marked.account, (e: unknown) => e instanceof AccountDataError &&
+        e.detail.includes('positions/leverage') && !e.detail.includes(creds.secret));
+      assert.deepEqual(marked.calls, combinedFault ? [combined] : [combined, okx]);
+    }
+  }
   const locked = read(s => s === combined ? initial : Response.json({ label: 'ACCOUNT_LOCKED' }, { status: 403 }));
   await assert.rejects(locked.account, (e: unknown) => e instanceof ReadFailure && e.auth && !e.transient && e.source === 'leverage');
   assert.deepEqual(locked.calls, [combined, okx]);
@@ -279,6 +287,13 @@ test('CrossEx 分批开仓只允许无反证的临时 503 进入复查', async (
   }
   await assert.rejects(read('open_orders', Response.json([], { status: 503, headers: { 'x-pagination-total': '1' } })),
     (e: unknown) => e instanceof ReadFailure && e.reason === 'pagination' && !e.transient);
+  for (const key of ['open_orders', 'positions']) {
+    for (const body of ['null', '{}', '', 'offline']) {
+      const headers = body ? { 'x-pagination-total': '1' } : { 'content-range': 'items 0-0/1' };
+      await assert.rejects(read(key, new Response(body, { status: 503, headers })),
+        (e: unknown) => e instanceof ReadFailure && e.source === key && e.reason === 'pagination' && !e.transient);
+    }
+  }
   for (const data of [null, [], {}, new Response('', { status: 503 }), new Response('offline', { status: 503 })]) {
     await assert.rejects(read('accounts', data), (e: unknown) => e instanceof ReadFailure && e.transient && e.source === 'accounts');
   }

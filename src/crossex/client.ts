@@ -490,6 +490,7 @@ function isTruncated(rawCount: number, headers: Headers, limit: number): boolean
 
 // Private metadata must not become part of the account view or the ledger.
 const completeOpenOrderLists = new WeakSet<readonly Order[]>();
+const truncatedOpenOrders = new WeakSet<readonly unknown[]>();
 export const completeOpenOrderList = (orders: readonly Order[]) => completeOpenOrderLists.has(orders);
 const makerBases = new WeakMap<Account, {
   singleUsdt: boolean; positions: Partial<Record<LegacyVenue, [string, string]>>;
@@ -548,7 +549,9 @@ function parseAccount(at: number, uid: string | undefined, account: unknown, pos
     // No page/limit parameters. Refuse a saturated list before filtering.
     openOrders: readList(open, user, 999, parseOrder, effectiveAllowed),
   };
-  if (Array.isArray(open) && open.length === result.openOrders.length) completeOpenOrderLists.add(result.openOrders);
+  if (Array.isArray(open) && !truncatedOpenOrders.has(open) && open.length === result.openOrders.length) {
+    completeOpenOrderLists.add(result.openOrders);
+  }
   const terminal = result.openOrders.find(order => order.terminal);
   // Only a lone zero-fill maker cancellation needs the simultaneous risk
   // snapshot. Preserve the original failure and retry rules for other lists.
@@ -741,6 +744,11 @@ function validIntent(intent: Intent): void {
   amount(intent.price, 'positive');
 }
 
+// A parsed order can still carry a protocol veto. Keep that distinction local
+// to the exact response, without persisting exchange payloads or error text.
+const cleanReports = new WeakSet<Order>();
+export const cleanMakerReport = (order: Order) => cleanReports.has(order);
+
 function matchOrder(raw: unknown, intent: Intent, uid?: string, orderId?: string | null): Order {
   const targetSym = intentSymbol(intent);
   check(isRecord(raw));
@@ -755,6 +763,8 @@ function matchOrder(raw: unknown, intent: Intent, uid?: string, orderId?: string
     check(raw.type === 'LIMIT' && raw.time_in_force === (intent.tif ?? 'FOK') && raw.position_side === 'NONE');
   }
   const order = parseOrder(raw, intent.venue, targetSym);
+  if (isIncrementalOrder(intent) && !paramConflict(raw, intent, false) && absent(raw.error) &&
+      absent(raw.label) && absent(raw.reason) && order.at <= Date.now() + 1000) cleanReports.add(order);
   if (market) {
     check(order.orderType === 'MARKET' && order.tif === 'IOC');
     check((orderId == null || order.id === orderId) && order.text === intent.text && order.side === intent.side && order.reduceOnly === intent.reduceOnly &&
@@ -1142,8 +1152,11 @@ export function createClient(credentials: Credentials, fetchImpl: typeof fetch =
       if (path === 'open_orders' && watch && 'capture' in watch) watch.openOrdersDone();
     }
   }
-  const list = async (path: 'open_orders' | 'history_orders' | 'history_trades', query: string, watch?: ReadWatch, timeoutMs = 6000) =>
-    (await listReply(path, query, watch, timeoutMs)).data;
+  const openList = async (watch?: ReadWatch) => {
+    const { data, headers } = await listReply('open_orders', '', watch);
+    if (Array.isArray(data) && isTruncated(data.length, headers, 1000)) truncatedOpenOrders.add(data);
+    return data;
+  };
   // A replacement key has not yet proved its UID. Do not accept anonymous rows
   // under that key until the sibling account response independently binds it.
   async function candidateAccount(watch: ReadWatch) {
@@ -1258,7 +1271,7 @@ export function createClient(credentials: Credentials, fetchImpl: typeof fetch =
       const requiredLevs = resolveRequired();
       const trackedSet = new Set(isWildcardTracked() ? ['*'] : leverageSyms);
       const candidate = watch && !uid;
-      const orders = candidate ? undefined : list('open_orders', '', watch);
+      const orders = candidate ? undefined : openList(watch);
       const funds = candidate ? undefined : get('accounts');
       const accountReads = candidate ? candidateAccount(watch) : collect([orders!, funds!]);
       const holdings = get('positions');

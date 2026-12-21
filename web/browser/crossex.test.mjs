@@ -303,6 +303,7 @@ test('CrossEx 开仓挂单在途时，任务和草稿独立显示整笔双腿预
     body.job.pending = { venue: 'GATE', side: 'BUY', tif: 'POC', qty: '200', price: '9.99', text: 'pending-maker' };
     body.job.message = 'Gate 普通 Maker 批内自动追价挂单，按已成交股数对冲';
     if (mode === 'confirmed') body.job.pushChecks = [
+      { at: Date.now(), reason: 'Gate 撤单复查时原单查询超时或连接异常', result: '复查未完成' },
       { at: Date.now(), reason: 'Gate 零成交委托推送晚到，比撤单回报早 1 毫秒', result: '第 1 次复查通过，原单、对冲、挂单和持仓已核实' },
       { at: Date.now() - 10000, reason: 'GATE 持仓编号格式无效', result: '未通过校验，已停止追加委托' },
     ];
@@ -351,7 +352,8 @@ test('CrossEx 开仓挂单在途时，任务和草稿独立显示整笔双腿预
   assert.deepEqual(await draftMargin.locator('b').allTextContents(), ['457.5 USDT', '203.75', '253.75']);
   assert.equal(await jobMargin.getByText('915 USDT').count(), 1);
   await progress.getByRole('button', { name: '任务记录' }).click();
-  const checks = progress.getByRole('region', { name: '私有推送复查记录' });
+  const checks = progress.getByRole('region', { name: '委托与私有推送复查记录' });
+  await checks.getByText(/原单查询超时或连接异常.*复查未完成/).waitFor();
   await checks.getByText(/比撤单回报早 1 毫秒.*复查通过/).waitFor();
   await checks.getByText(/持仓编号格式无效.*已停止追加委托/).waitFor();
   await layout(page, '1280-opening-margin');

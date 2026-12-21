@@ -1,5 +1,5 @@
 import type Decimal from '../vendor/decimal.mjs';
-import { classify, makerBase, POST_ONLY_REJECTION, pushedOrder } from './client.ts';
+import { classify, cleanMakerReport, makerBase, POST_ONLY_REJECTION, pushedOrder } from './client.ts';
 import { capturePush, FULL_FILL_TIME_SKEW_MS, validateReport, watchEvidence } from './evidence.ts';
 import { D } from './guards.ts';
 import { conflict, venues, type Book, type PendingEvidence } from './ledger.ts';
@@ -52,7 +52,7 @@ type Slot = 'pending' | 'ioc';
 // Only local classifications reach the job history. No exchange error or payload is copied.
 class PushProblem extends Error {}
 class LatePush extends PushProblem {
-  readonly proof: { order: Order } | { venue: LegacyVenue; at: number };
+  readonly proof: { order: Order } | { venue: LegacyVenue; at: number } | { lookupId: string };
   constructor(message: string, proof: LatePush['proof']) {
     super(message);
     this.proof = proof;
@@ -88,7 +88,8 @@ export async function recheckMakerGroup(api: CrossExClient, orders: Order[], che
   }
   await Promise.all(orders.map(async original => {
     const checked = await api.lookup(original, original.id);
-    if (!checked?.terminal || !sameTerminal(checked, original) || checked.at < original.at ||
+    if (!checked?.terminal || (checkingPush && !cleanMakerReport(checked)) ||
+        !sameTerminal(checked, original) || checked.at < original.at ||
         !Number.isSafeInteger(checked.at) || checked.text !== original.text || checked.side !== original.side ||
         checked.venue !== original.venue || intentSymbol(checked) !== intentSymbol(original) ||
         checked.tif !== original.tif || checked.reduceOnly !== original.reduceOnly ||
@@ -125,6 +126,7 @@ export function makerState(link: MakerLink, book: Book, initialBase: Account, si
   const direct = usesMarketHedge(plan) && legacyPair;
   const checkLate = usesKoruOpenRecovery(plan) && splitKoruOpen(plan);
   let fault: PushFault | undefined;
+  let protocolVeto = false, recovered = false;
   const batchStartOwned = { ...initialBase.positions };
   const previousOrders = book.state.job!.lastOrders;
   const batchMeta = makerBase(initialBase);
@@ -183,6 +185,7 @@ export function makerState(link: MakerLink, book: Book, initialBase: Account, si
   const terminals: Partial<Record<Slot, Order>> = {};
   let terminalDispute: Slot | undefined;
   link.checkTerminal = (slot, order) => {
+    if (checkLate && !cleanMakerReport(order)) protocolVeto = true;
     if (!order.terminal) return;
     const prior = reports.get(order.text)?.order;
     const seen = terminals[slot];
@@ -273,6 +276,9 @@ export function makerState(link: MakerLink, book: Book, initialBase: Account, si
     // Positive evidence of somebody else's position is a veto. Even the
     // next full REST poll can still show the pre-event quantity.
     if (currentMaker) {
+      if (checkLate && venue === 'GATE' && job?.pending?.text !== currentMaker.text && qty.gt(owned.GATE)) {
+        rejectPosition(venue, '原单结清后持仓超出已确认成交');
+      }
       const changed = qty.minus(initial.positions[venue]).times(sign);
       staleLag ||= Number.isSafeInteger(parsedAt) && parsedAt < base.at &&
         changed.lt(0) && fromStart.gte(0) && qty.times(direction).gte(0) &&
@@ -380,7 +386,11 @@ export function makerState(link: MakerLink, book: Book, initialBase: Account, si
     return true;
   }
   function orderEvent(row: Row, trade: boolean): boolean {
+    const gateConflict = book.evidence.pendingConflict, iocConflict = book.iocEvidence?.pendingConflict;
     capturePush(book, row, trade);
+    if (trade && ((!gateConflict && book.evidence.pendingConflict) || (!iocConflict && book.iocEvidence?.pendingConflict))) {
+      throw new PushProblem((!gateConflict && book.evidence.pendingConflict ? 'Gate' : plan.short) + ' 逐笔成交证据冲突');
+    }
     const slot = (['pending', 'ioc'] as const).find(slot => {
       const watch = watchEvidence(book, slot);
       return watch && (row.text === watch.intent.text || row.client_order_id === watch.intent.text ||
@@ -447,6 +457,7 @@ export function makerState(link: MakerLink, book: Book, initialBase: Account, si
     let order: Order;
     try { order = pushedOrder(row, watch); }
     catch { throw new PushProblem(watch.intent.venue + ' 委托推送原号、委托参数或成交字段不符'); }
+    if (checkLate && !cleanMakerReport(order)) protocolVeto = true;
     const prior = reports.get(order.text)?.order;
     // Freshness gates positive evidence only. An authenticated contradiction
     // must survive fallback even when this push is too old to settle the order.
@@ -685,7 +696,7 @@ export function makerState(link: MakerLink, book: Book, initialBase: Account, si
     // Only clear readLimit and per-order REST fallback when the fresh REST read
     // saw no intervening WS revision, stream is healthy, and all aliases settled.
     // Never erase streamDisabled, WS `limits`, `debits`, or `blockedByRead`.
-    if (before !== undefined && before === revision && a.at > prevAt) readLimit = undefined;
+    if (!recovered && !fault && before !== undefined && before === revision && a.at > prevAt) readLimit = undefined;
     if (!withOpenOrder && !streamDisabled && !changedPosition && !external && before !== undefined && before === revision) {
       const unresolvedAlias = [...aliases].some(id => !settledOrders.has(id) && !book.state.job?.lastOrders.some(o => o.id === id));
       if (!unresolvedAlias) orderDisabled = false;
@@ -829,10 +840,18 @@ export function makerState(link: MakerLink, book: Book, initialBase: Account, si
     get streamHealthy() { return link.ws.alive && !streamDisabled && !fault; },
     get invalidStream() { return streamDisabled || !!fault; },
     get pushFault() { return fault; },
+    requestOrderCheck(lookupId: string, reason: string) {
+      if (!checkLate || !link.ws.alive || streamDisabled || protocolVeto || !currentMaker) return false;
+      if (fault) return !!fault.late && 'lookupId' in fault.late && fault.late.lookupId === lookupId;
+      fault = { at: Date.now(), reason, late: { lookupId } };
+      invalidate();
+      return true;
+    },
     endedBeforeCancel(text: string) {
       return reports.get(text)?.order.terminal || (terminals.pending?.text === text && terminals.pending.terminal);
     },
     confirmLate(expected: PushFault, raw: Account) {
+      if (protocolVeto) throw conflict('委托回报带错误标记、模式不符或时间超前，禁止自动继续');
       if (!expected.late || fault !== expected || currentMaker || streamDisabled || !link.ws.alive ||
           external || changedPosition || terminalDispute || blockedByRead || uncertainOrigin) {
         throw conflict('复查期间私有推送或持仓风险发生变化');
@@ -852,6 +871,7 @@ export function makerState(link: MakerLink, book: Book, initialBase: Account, si
       // Keep orderDisabled until a fresh idle REST read. Never clear a broken
       // stream, a risk veto, a debit or evidence from the current batch.
       fault = undefined;
+      recovered = true;
       revision++;
     },
     rebind(next: MakerLink) {

@@ -1,7 +1,7 @@
 import { randomBytes, randomUUID } from 'node:crypto';
 import { ContractError } from '../contracts.ts';
 import {
-  CancelReplyError, completeOpenOrderList, OrderEvidence, OrderRejected, POST_ONLY_REJECTION, ReadFailure, TerminalOpenOrdersError,
+  CancelReplyError, completeOpenOrderList, makerBase, OrderEvidence, OrderRejected, POST_ONLY_REJECTION, ReadFailure, TerminalOpenOrdersError,
 } from './client.ts';
 import { capturePush, FULL_FILL_TIME_SKEW_MS, rememberEvidence, validateReport, watchEvidence } from './evidence.ts';
 import type { Runtime } from './execution.ts';
@@ -216,11 +216,12 @@ function applyReport({ book, now, link }: Runtime, slot: Slot, order: Order, onS
   }
 }
 
+class MissingOriginal extends ContractError {}
 async function lookupOrder(rt: Runtime, slot: Slot) {
   const { book } = rt, watch = watchEvidence(book, slot)!;
   requireIntent(book.state.job!, slot, watch.intent);
   const order = await rt.client().lookup(watch.intent, watch.orderId, watch);
-  if (!order) throw conflict('未查到原委托，禁止重发');
+  if (!order) throw new MissingOriginal(409, 'precondition_failed', '未查到原委托，禁止重发');
   rememberEvidence(watch, [order]);
   rt.link?.checkTerminal?.(slot, order);
   return order;
@@ -281,7 +282,7 @@ interface LiveDrain {
 // A successful DELETE only acknowledges the request. A terminal lookup and evidence fence
 // are mandatory even if the account is flat. A fresh live report is required for a retry.
 async function finishOrder(rt: Runtime, slot: Slot, cancelSent = false, live?: LiveDrain, first?: Order,
-  onSettled?: (order: Order, at: number) => void, onReadFailure?: () => void, priorCancelAt?: () => number | undefined) {
+  onSettled?: (order: Order, at: number) => void, onReadFailure?: (error: unknown) => void, priorCancelAt?: () => number | undefined) {
   const job = rt.book.state.job!;
   requireIntent(job, slot, job[slot]!);
   let cancels = Number(cancelSent);
@@ -324,7 +325,7 @@ async function finishOrder(rt: Runtime, slot: Slot, cancelSent = false, live?: L
     } catch (error) {
       // 旧活单不能授权再次撤单。消耗现有查单次数，等待原号终态。
       if (error instanceof SupersededOpen) continue;
-      onReadFailure?.();
+      onReadFailure?.(error);
       if (!live && attempt === lastAttempt && !active) throw error;
       if (!(error instanceof OrderEvidence) && !active && slot === 'pending' && !cancelSent && attempt === 0 && !rt.book.evidence.pendingIdentityConflict) {
         // A missing detail endpoint need not strand a live maker. Only a full private
@@ -455,6 +456,16 @@ async function liveAccount(
   const { book } = rt;
   const activeMaker = maker && book.state.job?.pending?.text === maker.text ? maker : null;
   const watch = activeMaker ? watchEvidence(book) : undefined;
+  // A lagging index cannot make sibling account observations disappear. Keep
+  // their vetoes before retrying. This snapshot never authorizes a new order.
+  const stale = (snapshot?: Account) => {
+    if (requireAllSymbols) {
+      if (!snapshot || !makerBase(snapshot)?.singleUsdt) throw conflict('挂单滞留且缺少可核实的专户风险快照');
+      requireOwned(book.state, { ...snapshot, openOrders: [] }, rt.now());
+      refresh?.(snapshot);
+    }
+    throw new StaleSettledOpenOrderError();
+  };
   let a: Account;
   try {
     a = await rt.client().account(watch, maker ? undefined : openReadCheck(rt));
@@ -465,7 +476,7 @@ async function liveAccount(
       if (watch) rememberEvidence(watch, error.openOrders);
       const currentMaker = activeMaker && watch && book.state.job?.pending?.text === activeMaker.text ? activeMaker : null;
       if (classifyOpenOrders(error.openOrders, currentMaker, currentMaker ? watch!.orderId : null, settled, rt.now()) === 'stale-settled') {
-        throw new StaleSettledOpenOrderError();
+        stale(error.riskSnapshot);
       }
     }
     throw error;
@@ -476,7 +487,7 @@ async function liveAccount(
   const currentMaker = activeMaker && watch && book.state.job?.pending?.text === activeMaker.text ? activeMaker : null;
   const kind = classifyOpenOrders(a.openOrders, currentMaker, currentMaker ? watch!.orderId : null, settled, rt.now());
   if (kind === 'foreign') throw conflict('存在本任务以外或身份不明的 KORU 挂单');
-  if (kind === 'stale-settled') throw new StaleSettledOpenOrderError();
+  if (kind === 'stale-settled') stale(a);
   refresh?.(a);
   return { ...a, openOrders: [] };
 }
@@ -584,7 +595,7 @@ async function confirmedAccount(
       a = await liveAccount(rt, maker, check ? acc => check(acc, debitStart) : undefined, settled, requireAllSymbols);
     } catch (error) {
       // Only retry an idle read. Never delay withdrawal of a live order.
-      if (!maker && networkAttempt < 2 && canRepeatIdleRead(rt, error)) {
+      if (!maker && !requireAllSymbols && networkAttempt < 2 && canRepeatIdleRead(rt, error)) {
         await rt.pause(++networkAttempt * 250);
         if (rt.stopping() || rt.book.state.job?.status !== 'running') throw error;
         continue;
@@ -672,19 +683,36 @@ export async function executeMaker(rt: Runtime, initialPrice: Pricing, initialGu
   let reconnected = false, refreshAfterReconnect = false;
   let pushChecks = 0;
   let pushCheckStage = '余单核实';
+  let checking: PushFault | undefined;
   const localCancels = new Set<string>();
-  function recordPush(fault: PushFault, result: string) {
+  let prematureCancel = false;
+  function recordPush(fault: PushFault, result: string, start = false) {
     if (book.blocked || book.state.job?.id !== job.id) return;
     book.update(s => {
+      const current = s.job!, history = current.pushChecks ?? [];
       const entry = { at: fault.at, reason: fault.reason, result };
-      s.job!.pushChecks = [entry, ...(s.job!.pushChecks ?? [])].slice(0, 10);
+      if (checking && history[0]?.at === checking.at && history[0].reason === checking.reason) {
+        if (checking === fault) history.shift();
+        else history[0].result = '复查期间出现新异常，已中止';
+      }
+      current.pushChecks = [entry, ...history].slice(0, 10);
+      if (start) {
+        current.message = fault.reason + '，正在按原号复查委托、对冲和双腿实仓';
+        current.updatedAt = now();
+      }
     });
+    checking = start ? fault : undefined;
   }
   let recoveryVeto = '';
   // This candidate ends the batch. It never clears a veto or authorizes a repost.
   let missingCancelId: string | undefined;
-  const readFailure = (stage: 'Gate 挂单跟踪' | 'Gate 撤单复查' | 'Gate 撤单期间补查' | '对冲单核对') => {
-    recoveryVeto ||= stage + '时原单查询或回报核验异常';
+  const readFailure = (stage: 'Gate 挂单跟踪' | 'Gate 撤单复查' | 'Gate 撤单期间补查' | '对冲单核对',
+    detail = '原单查询或回报核验异常') => {
+    if (recoveryVeto) return;
+    recoveryVeto = stage + '时' + detail;
+    if (openRecovery && split && !fast?.pushFault) {
+      recordPush({ at: now(), reason: recoveryVeto }, '未通过原单校验，不自动续挂');
+    }
   };
   let ordersPlaced = 0, lastPlacedAt = 0, lastChaseAt = 0, entryBounces = 0;
   let postOnlyBounces = 0, cooldowns = 0;
@@ -856,7 +884,7 @@ export async function executeMaker(rt: Runtime, initialPrice: Pricing, initialGu
     let verified: Order | undefined, cancellation: Promise<void> | undefined;
     let cancelInFlight: Promise<void> | undefined;
     let cancelSettled = 0, sendingCancel = false;
-    let endedBeforeCancel = false;
+    let firstCancelAt: number | undefined;
     let wake: (() => void) | undefined;
     let exposedAt: number | undefined, expires = orderPricing.expiresAt;
     let accountedGateFill = new D(0);
@@ -943,7 +971,7 @@ export async function executeMaker(rt: Runtime, initialPrice: Pricing, initialGu
         throw new SupersededOpen();
       }
       if ((sawSupersededOpen || listedCancel) && (!o.terminal || o.status !== 'CANCELLED' || o.filled !== '0')) {
-        readFailure('Gate 撤单复查');
+        readFailure('Gate 撤单复查', '原号未确认零成交撤单，与已见撤单回报不符');
       }
     }
     function checkInterruptedCancel(error: unknown) {
@@ -962,7 +990,10 @@ export async function executeMaker(rt: Runtime, initialPrice: Pricing, initialGu
     }
     function startCancel(id: string) {
       if (sendingCancel || cancelInFlight) return;
-      if (!cancelSettled && fast?.endedBeforeCancel(maker.text)) endedBeforeCancel = true;
+      if (firstCancelAt === undefined) {
+        firstCancelAt = now();
+        if (fast?.endedBeforeCancel(maker.text)) prematureCancel = true;
+      }
       sendingCancel = true;
       try {
         cancellation = cancelInFlight = rt.cancelMaker(maker, id).catch(error => {
@@ -994,7 +1025,7 @@ export async function executeMaker(rt: Runtime, initialPrice: Pricing, initialGu
     // A venue cancellation can precede the place ACK or arrive while the
     // first lookup is in flight. Only pushes before our first DELETE count.
     function priorCancelAt() {
-      if (!openRecovery || !nativeWithdrawal || sendingCancel || cancellation) return;
+      if (!openRecovery || (!nativeWithdrawal && !fast?.pushFault?.late) || sendingCancel || cancellation) return;
       const at = fast?.zeroCancelAt(maker.text);
       if (at !== undefined) recoveryVeto ||= 'Gate 在主动撤单前已返回撤单终态';
       return at;
@@ -1375,7 +1406,19 @@ export async function executeMaker(rt: Runtime, initialPrice: Pricing, initialGu
               if (gap(book.state).gt(0)) exposedAt ??= checkedAt;
               try { await hedge(); } catch (error) { failures.push(error); }
             },
-          }, undefined, recordSettled, () => readFailure('Gate 撤单复查'), priorCancelAt);
+          }, undefined, recordSettled, error => {
+            if (!openRecovery || !split) return readFailure('Gate 撤单复查');
+            const detail = error instanceof MissingOriginal ? '原号暂未查到' :
+              error instanceof ReadFailure ? error.auth ? '原单查询鉴权失败' :
+                error.transient ? '原单查询超时或连接异常' : '原单读取失败' :
+              error instanceof OrderEvidence ? '原单身份或回报字段异常' : '原单回报与已见证据不符或查询未确认';
+            const e = book.evidence;
+            if (!recoveryVeto && firstCancelAt !== undefined && e.pendingId && !e.pendingConflict &&
+                !e.pendingIdentityConflict && !book.blocked && (error instanceof MissingOriginal ||
+                (error instanceof ReadFailure && error.transient && !error.auth)) &&
+                fast?.requestOrderCheck(e.pendingId, 'Gate 撤单复查时' + detail)) return;
+            readFailure('Gate 撤单复查', detail);
+          }, priorCancelAt);
           if (failures.length) throw failures[0];
         } else {
           try {
@@ -1531,7 +1574,8 @@ export async function executeMaker(rt: Runtime, initialPrice: Pricing, initialGu
         throw conflict('存在未对冲零头或残腿，请使用一键平衡、继续等价差补对冲或到 CrossEx 处理后核对');
       }
       fast?.guard();
-      if (draining && cancelSettled && !cancelInFlight && !endedBeforeCancel && final.status === 'CANCELLED' && !recoveryVeto) {
+      if (draining && cancelSettled && !cancelInFlight && firstCancelAt !== undefined && final.status === 'CANCELLED' && !recoveryVeto) {
+        if (final.at < firstCancelAt - 1000) prematureCancel = true;
         localCancels.add(final.id);
       }
       if (missingCancelId) {
@@ -1548,7 +1592,9 @@ export async function executeMaker(rt: Runtime, initialPrice: Pricing, initialGu
       // concurrent reads, can resolve the earlier open-orders contradiction.
       if (listedCancel) {
         const settled = settledInBatch.get(listedCancel.id);
-        if (!settled || !matchesSettledOpenOrder(listedCancel, settled, now())) readFailure('Gate 撤单复查');
+        if (!settled || !matchesSettledOpenOrder(listedCancel, settled, now())) {
+          readFailure('Gate 撤单复查', '挂单列表的撤单回报与原号终态不符');
+        }
       }
       if (sawSupersededOpen || listedCancel) fast?.invalidate();
       const hadFill = new D(final.filled).gt(0);
@@ -1645,6 +1691,7 @@ export async function executeMaker(rt: Runtime, initialPrice: Pricing, initialGu
 
   async function checkLatePush(fault: PushFault) {
     const group = link?.lastGroup, gate = group?.[0], proof = fault.late;
+    if (prematureCancel) throw new PauseMaker('Gate 撤单终态早于本次主动撤单，无法确认撤单归属');
     if (!proof || !link || !fast || !group || !gate || !openRecovery || !split || missingCancelId ||
         recoveryVeto || disconnected || cooldownOrder || repeatedId || fast.terminalDispute ||
         !settledInBatch.has(gate.id) || group.length > 6 || gate.venue !== 'GATE' ||
@@ -1655,6 +1702,7 @@ export async function executeMaker(rt: Runtime, initialPrice: Pricing, initialGu
         gate.status !== 'CANCELLED' || gate.filled !== '0' || gate.average !== null || gate.at < proof.order.at)) {
       throw new PauseMaker('旧委托与本次零成交撤单终态不符');
     }
+    if ('lookupId' in proof && proof.lookupId !== gate.id) throw new PauseMaker('撤单复查原号不一致');
     const orders = [...settledInBatch.values()].map(s => s.order);
     const filled = (venue: string) => orders.filter(o => o.venue === venue).reduce((n, o) => n.plus(o.filled), new D(0));
     const done = new D(book.state.job!.done).minus(batchStartDone);
@@ -1680,10 +1728,7 @@ export async function executeMaker(rt: Runtime, initialPrice: Pricing, initialGu
       fast.guard();
     };
     checkTask();
-    book.update(s => {
-      s.job!.message = fault.reason + '，正在按原号复查委托、对冲和双腿实仓';
-      s.job!.updatedAt = now();
-    });
+    recordPush(fault, '复查未完成', true);
     // The final account snapshot must follow every original-ID lookup.
     pushCheckStage = '原单和对冲终态复查';
     await recheckMakerGroup(api, group, true);

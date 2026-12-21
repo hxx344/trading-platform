@@ -3,7 +3,8 @@
 ## KORU 分批开仓私有推送复查（2026-12-22，R3）
 
 - Gate 普通 Maker 多、Binance 等股市价空的运行中分批开仓，遇到可核实的同号零成旧委托、同身份同量旧仓位，先撤核，再按原号、专户完整挂单、实仓归属与风控有界复查。通过后按原批剩余量、报价和限频规则继续。任务记录保留时间、具体原因和复查结果。
-- 影响 `src/crossex/{maker-state,rpi,types}.ts`、`web/src/crossex/CrossExProgressPanel.tsx`、`test/crossex-ws.test.ts`、`web/browser/crossex.test.mjs`、模块索引与审查记录。任务附加可选诊断记录，不存交易所原文，不作为授权或成交依据。
+- Gate 主动撤单期间，按原号查询暂时超时、网络故障或短暂查无时，在原有查单预算内继续核对。须在撤单回执后重新核清原号终态，并独立复查成交和账户。协议、身份或成交反证不能借读取重试解除。保留原始原因与中止原因，重启只显示上次复查记录。
+- 影响 `src/crossex/{client,maker-state,rpi,types}.ts`、`web/src/crossex/CrossExProgressPanel.tsx`、`test/crossex-ws.test.ts`、`web/browser/crossex.test.mjs`、模块索引与审查记录。任务附加可选诊断记录，不存交易所原文，不作为授权或成交依据。
 - 原号、数量、成交、持仓身份、风险或授权有冲突，读写未核清，复查期间再出异常或次数耗尽时暂停或待核。回滚前停止新增，按原号核清委托、对冲及双腿归属，保留账本和配置，回退到已核实附件的正式版 `v0.351.9`。
 - 不自动唤醒已暂停、停止、重启或待核任务。不扩展单批、平仓、RPI 和其他组合的续挂权限。不改变交易锁、撤单查无或真实断线的授权条件。
 

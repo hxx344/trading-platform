@@ -4,10 +4,10 @@ import { capturePush, FULL_FILL_TIME_SKEW_MS, validateReport, watchEvidence } fr
 import { D } from './guards.ts';
 import { conflict, venues, type Book, type PendingEvidence } from './ledger.ts';
 import type { Market, Quote } from './market.ts';
-import { intentSymbol, isLegacyKoruPair, isLegacyVenue, legacyKoruSymbol, resolvePair } from './pair.ts';
+import { intentSymbol, isLegacyKoruPair, isLegacyVenue, legacyKoruSymbol, resolvePair, splitKoruOpen } from './pair.ts';
 import { makerFilledGateCost, makerOrderIM, makerReservation, marketHedgeDebit, reserveChange, type MarketHedgeRisk } from './pricing.ts';
 import { canReconnect, type PrivatePush } from './private-stream.ts';
-import { usesMarketHedge, type Account, type CrossExClient, type Intent, type LegacyVenue, type Order } from './types.ts';
+import { usesKoruOpenRecovery, usesMarketHedge, type Account, type CrossExClient, type Intent, type LegacyVenue, type Order } from './types.ts';
 
 type Open = NonNullable<CrossExClient['openMaker']>;
 export type MakerLink = Awaited<ReturnType<Open>> & {
@@ -49,6 +49,16 @@ export async function connectMaker(open: Open, job: string, binding: string): Pr
 
 type Row = Record<string, unknown>;
 type Slot = 'pending' | 'ioc';
+// Only local classifications reach the job history. No exchange error or payload is copied.
+class PushProblem extends Error {}
+class LatePush extends PushProblem {
+  readonly proof: { order: Order } | { venue: LegacyVenue; at: number };
+  constructor(message: string, proof: LatePush['proof']) {
+    super(message);
+    this.proof = proof;
+  }
+}
+export type PushFault = { at: number; reason: string; late?: LatePush['proof'] };
 type Position = { at: number; qty: string; max: string; id: string; created: string };
 type Margin = { at: number; available: string; equity: string; initialMargin: string; maintenanceMargin: string };
 function decimal(x: unknown) {
@@ -69,7 +79,7 @@ function sameTerminal(a: Order, b: Order) {
 
 // These orders were settled before the transport was replaced. Never apply
 // them again. Bound the original-ID reads even for a very fragmented fill.
-export async function recheckMakerGroup(api: CrossExClient, orders: Order[]) {
+export async function recheckMakerGroup(api: CrossExClient, orders: Order[], checkingPush = false) {
   if (orders.length > 6) throw conflict('断线前同批对冲笔数较多，请手动核对原单');
   const [gate, ...hedges] = orders;
   if (gate && (!hedges.reduce((sum, o) => sum.plus(o.filled), new D(0)).eq(gate.filled) ||
@@ -84,7 +94,7 @@ export async function recheckMakerGroup(api: CrossExClient, orders: Order[]) {
         checked.tif !== original.tif || checked.reduceOnly !== original.reduceOnly ||
         (checked.orderType ?? 'LIMIT') !== (original.orderType ?? 'LIMIT') ||
         !new D(checked.qty).eq(original.qty) || !sameDecimal(checked.price, original.price)) {
-      throw conflict('重连后原单与已核实的成交不符，请按原号核对');
+      throw conflict((checkingPush ? '推送复查时' : '重连后') + '原单与已核实的成交不符，请按原号核对');
     }
   }));
 }
@@ -113,6 +123,8 @@ export function makerState(link: MakerLink, book: Book, initialBase: Account, si
   const legacyPair = isLegacyKoruPair(pair);
   const closing = plan.action === 'close', batchDirection = closing ? -1 : 1;
   const direct = usesMarketHedge(plan) && legacyPair;
+  const checkLate = usesKoruOpenRecovery(plan) && splitKoruOpen(plan);
+  let fault: PushFault | undefined;
   const batchStartOwned = { ...initialBase.positions };
   const previousOrders = book.state.job!.lastOrders;
   const batchMeta = makerBase(initialBase);
@@ -201,7 +213,7 @@ export function makerState(link: MakerLink, book: Book, initialBase: Account, si
   const fresh = (t: number) => recent(t) && t >= base.at - 1000;
   type Limit = LegacyVenue | 'available';
   const limits = new Map<Limit, { newest: number; values: Map<number, { value: string; rev: number }> }>();
-  const available = () => link.ws.alive && !streamDisabled && !orderDisabled;
+  const available = () => link.ws.alive && !streamDisabled && !fault && !orderDisabled;
   function observeLimit(key: Limit, at: number, value: string, accept: () => void) {
     if (!recent(at)) throw new Error();
     const prior = limits.get(key);
@@ -289,10 +301,16 @@ export function makerState(link: MakerLink, book: Book, initialBase: Account, si
       if (row.margin_mode !== 'CROSS' || row.position_side !== 'NONE' ||
           (row.position_mode != null && row.position_mode !== 'SINGLE') ||
           (row.exchange_type != null && row.exchange_type !== venue) || (row.business_type != null && row.business_type !== 'FUTURE') ||
-          !decimal(row.isolated_margin).isZero() || !decimal(row.leverage).eq(base.leverage[venue]) ||
-          typeof row.position_id !== 'string' || !/^[1-9]\d{0,39}$/.test(row.position_id)) throw new Error();
-      at = stamp(row.update_time);
-      created = String(stamp(row.create_time));
+          !decimal(row.isolated_margin).isZero() || !decimal(row.leverage).eq(base.leverage[venue])) {
+        throw new PushProblem(venue + ' 持仓模式、杠杆或合约字段无效');
+      }
+      if (typeof row.position_id !== 'string' || !/^[1-9]\d{0,39}$/.test(row.position_id)) {
+        throw new PushProblem(venue + ' 持仓编号格式无效');
+      }
+      try {
+        at = stamp(row.update_time);
+        created = String(stamp(row.create_time));
+      } catch { throw new PushProblem(venue + ' 持仓创建或更新时间格式无效'); }
       id = row.position_id;
       max = decimal(row.max_leverage);
       if (fromStart.lt(0) && !max.gt(0)) throw new Error();
@@ -316,8 +334,22 @@ export function makerState(link: MakerLink, book: Book, initialBase: Account, si
       }
       return false;
     }
+    if (!recent(at)) throw new PushProblem(venue + ' 持仓推送时间超出有效窗口');
     observeLimit(venue, at, max.toFixed(), () => {
-      if (!fresh(at) || at < (prior?.at ?? 0) || !max.gt(0) || (qty.isZero() && !decimal(row.position_value).isZero())) throw new Error();
+      if (!max.gt(0) || (qty.isZero() && !decimal(row.position_value).isZero())) throw new PushProblem(venue + ' 持仓价值或杠杆上限无效');
+      if (!fresh(at) || at < (prior?.at ?? 0)) {
+        // Only a newer exchange observation of the same position can prove a
+        // duplicate. A local HTTP request timestamp cannot establish ordering.
+        const identity = identities[venue];
+        const newer = Math.max(prior?.at ?? 0, meta?.positionUpdates[venue] ?? 0);
+        if (checkLate && !qty.isZero() && qty.eq(owned[venue]) && (!prior || qty.eq(prior.qty)) &&
+            identity?.[0] === id && identity[1] === created && Number(created) <= at &&
+            max.gte(base.leverage[venue]) && newer > at && recent(newer) &&
+            (prior?.at === newer || qty.eq(base.positions[venue]))) {
+          throw new LatePush(venue + ' 同量持仓推送晚到，时间落后 ' + (newer - at) + ' 毫秒', { venue, at });
+        }
+        throw new PushProblem(venue + ' 持仓推送时间回退，无法确认同一持仓或杠杆上限');
+      }
       if (!qty.isZero()) bindPosition(venue, [id, created]);
       const creditedAt = venue === 'GATE' ? gateAt : shortAt;
       if (prior && qty.minus(prior.qty).times(sign).lt(0)) rejectPosition(venue, '持仓数量较上次推送回退');
@@ -412,21 +444,32 @@ export function makerState(link: MakerLink, book: Book, initialBase: Account, si
     }
     const watch = watchEvidence(book, slot)!;
     if (trade) return true; // The ledger owns all live trade IDs until terminal settlement.
-    const order = pushedOrder(row, watch);
+    let order: Order;
+    try { order = pushedOrder(row, watch); }
+    catch { throw new PushProblem(watch.intent.venue + ' 委托推送原号、委托参数或成交字段不符'); }
     const prior = reports.get(order.text)?.order;
     // Freshness gates positive evidence only. An authenticated contradiction
     // must survive fallback even when this push is too old to settle the order.
     if (prior?.terminal && order.terminal && !sameTerminal(prior, order)) {
       watch.record([{ conflict: true }]);
-      throw new Error();
+      throw new PushProblem(order.venue + ' 委托终态、累计成交量或均价冲突');
     }
-    if (!fresh(order.at)) throw new Error();
+    if (checkLate && slot === 'pending' && prior && order.id === prior.id && order.at < prior.at &&
+        ['NEW', 'OPEN'].includes(order.status) && ['NEW', 'OPEN', 'CANCELLED'].includes(prior.status) &&
+        order.filled === '0' && prior.filled === '0' && order.average === null && prior.average === null &&
+        fresh(prior.at) && book.state.pendingAt && order.at >= book.state.pendingAt - 1000 &&
+        !book.evidence.pendingPositive && !Object.keys(book.evidence.pendingTrades).length) {
+      validateReport(book, prior);
+      throw new LatePush('Gate 零成交委托推送晚到，比' + (prior.terminal ? '撤单' : '挂单') +
+        '回报早 ' + (prior.at - order.at) + ' 毫秒', { order: prior });
+    }
+    if (!fresh(order.at)) throw new PushProblem(order.venue + ' 委托推送时间超出有效窗口');
     if (prior?.terminal) {
       if (!order.terminal) {
         if (order.at > prior.at || new D(order.filled).gt(prior.filled) ||
             (new D(order.filled).eq(prior.filled) && prior.average !== null && !sameDecimal(order.average, prior.average))) {
           watch.record([{ conflict: true }]);
-          throw new Error();
+          throw new PushProblem(order.venue + ' 终态后收到时间更新或成交不符的活单');
         }
         const ev = slot === 'pending' ? book.evidence : book.iocEvidence;
         if (!book.blocked && ev && !ev.pendingConflict && order.at === prior.at) return false;
@@ -439,7 +482,7 @@ export function makerState(link: MakerLink, book: Book, initialBase: Account, si
             order.at <= prior.at + FULL_FILL_TIME_SKEW_MS && ev.pendingUpdate - prior.at <= FULL_FILL_TIME_SKEW_MS)) {
           return false;
         }
-        if (fullFilled) throw new Error();
+        if (fullFilled) throw new PushProblem(order.venue + ' 满成推送时间偏移超限');
       }
     } else {
       validateReport(book, order, slot);
@@ -487,8 +530,16 @@ export function makerState(link: MakerLink, book: Book, initialBase: Account, si
           }
         }
       } else shouldWake = orderEvent(row, channel === 'usertrades');
-    } catch {
-      invalidate(true);
+    } catch (error) {
+      const channelName = channel === 'position' ? '持仓' : channel === 'order' ? '委托' : channel === 'usertrades' ? '逐笔成交' : '资产';
+      const venue = venues.find(v => row.symbol === legacyKoruSymbol(v));
+      const reason = changedPosition || external || (error instanceof PushProblem ? error.message :
+        (venue ? venue + ' ' : '') + channelName + '推送字段、原号或成交证据校验失败');
+      // A later contradiction must permanently veto an earlier late frame.
+      const late = error instanceof LatePush && !streamDisabled && !fault ? error.proof : undefined;
+      if (!fault || fault.late) fault = { at: Date.now(), reason: fault && error instanceof LatePush
+        ? '复查前再次收到旧推送，' + reason : reason, late };
+      invalidate(!late);
       if (changedPosition || external || book.blocked) lost();
     }
     if (shouldWake) wake();
@@ -775,8 +826,34 @@ export function makerState(link: MakerLink, book: Book, initialBase: Account, si
     beginOrder, endOrder, resetBase, canReuseBase, trackingAccount, available,
     currentBase: () => restrict(base),
     get hasOpenOrderBase() { return baseHasOpenOrder; },
-    get streamHealthy() { return link.ws.alive && !streamDisabled; },
-    get invalidStream() { return streamDisabled; },
+    get streamHealthy() { return link.ws.alive && !streamDisabled && !fault; },
+    get invalidStream() { return streamDisabled || !!fault; },
+    get pushFault() { return fault; },
+    endedBeforeCancel(text: string) {
+      return reports.get(text)?.order.terminal || (terminals.pending?.text === text && terminals.pending.terminal);
+    },
+    confirmLate(expected: PushFault, raw: Account) {
+      if (!expected.late || fault !== expected || currentMaker || streamDisabled || !link.ws.alive ||
+          external || changedPosition || terminalDispute || blockedByRead || uncertainOrigin) {
+        throw conflict('复查期间私有推送或持仓风险发生变化');
+      }
+      const snapshot = makerBase(raw);
+      for (const v of venues) {
+        if (new D(raw.positions[v]).isZero()) continue;
+        const id = snapshot?.positions[v];
+        if (!id?.[0] || !id[1] || id[0] !== identities[v]?.[0] || id[1] !== identities[v]?.[1]) {
+          throw conflict(v + ' 复查时持仓编号或创建时间不符');
+        }
+      }
+      if ('venue' in expected.late) {
+        const updated = snapshot?.positionUpdates[expected.late.venue];
+        if (!updated || updated <= expected.late.at || updated > raw.at) throw conflict('持仓复查没有更新的交易所时间');
+      }
+      // Keep orderDisabled until a fresh idle REST read. Never clear a broken
+      // stream, a risk veto, a debit or evidence from the current batch.
+      fault = undefined;
+      revision++;
+    },
     rebind(next: MakerLink) {
       if (currentMaker || streamDisabled || external || changedPosition || blockedByRead || !canReconnect(link.ws) ||
           !next.ws.alive || next.ws.uid !== base.uid || next.binding !== link.binding || next.job !== link.job || next.version) {

@@ -7,7 +7,7 @@ import { capturePush, FULL_FILL_TIME_SKEW_MS, rememberEvidence, validateReport, 
 import type { Runtime } from './execution.ts';
 import { D, matched, requireCurrent, requireOwned, requirePlan } from './guards.ts';
 import { conflict, emptyEvidence, venues, type Ledger } from './ledger.ts';
-import { makerState, MAX_MAKER_RECONNECTS } from './maker-state.ts';
+import { makerState, MAX_MAKER_RECONNECTS, recheckMakerGroup, type PushFault } from './maker-state.ts';
 import { MarketMoved } from './maker-market.ts';
 import { canRepeatIdleRead, openReadCheck } from './open-retry.ts';
 import { InvalidOpenProtection, type Market, type Quote } from './market.ts';
@@ -670,6 +670,16 @@ export async function executeMaker(rt: Runtime, initialPrice: Pricing, initialGu
   const batchDeadline = Math.min(now() + MAKER_BATCH_MAX_MS, job.validUntil);
   let disconnected = false, closed = false, stopBatch = false;
   let reconnected = false, refreshAfterReconnect = false;
+  let pushChecks = 0;
+  let pushCheckStage = '余单核实';
+  const localCancels = new Set<string>();
+  function recordPush(fault: PushFault, result: string) {
+    if (book.blocked || book.state.job?.id !== job.id) return;
+    book.update(s => {
+      const entry = { at: fault.at, reason: fault.reason, result };
+      s.job!.pushChecks = [entry, ...(s.job!.pushChecks ?? [])].slice(0, 10);
+    });
+  }
   let recoveryVeto = '';
   // This candidate ends the batch. It never clears a veto or authorizes a repost.
   let missingCancelId: string | undefined;
@@ -809,7 +819,7 @@ export async function executeMaker(rt: Runtime, initialPrice: Pricing, initialGu
       const a = await confirmedAccount(rt, null, previous, undefined, (acc, readStart) => {
         raw = acc;
         fast?.checkRest(acc, readStart);
-      }, start, settledInBatch, () => fast?.debitCount);
+      }, start, settledInBatch, () => fast?.debitCount, pushChecks > 0);
       fast?.guard();
       if (version === fast?.revision) {
         if (raw) fast?.resetBase(raw, false, version);
@@ -823,7 +833,7 @@ export async function executeMaker(rt: Runtime, initialPrice: Pricing, initialGu
     if (!Number.isSafeInteger(job.validUntil) || now() >= job.validUntil || now() < job.validUntil - 86_400_000) {
       throw new PauseMaker('本次确认已满 24 小时或时钟异常，已暂停。继续执行须重新确认');
     }
-    if ((cooldowns || reconnected) && now() >= batchDeadline) throw new PauseMaker('恢复时已到本批时限，已暂停');
+    if ((cooldowns || reconnected || pushChecks) && now() >= batchDeadline) throw new PauseMaker('恢复时已到本批时限，已暂停');
     if (startFence !== rt.killFence?.()) throw new PauseMaker('急停已生效，已暂停');
   };
 
@@ -846,6 +856,7 @@ export async function executeMaker(rt: Runtime, initialPrice: Pricing, initialGu
     let verified: Order | undefined, cancellation: Promise<void> | undefined;
     let cancelInFlight: Promise<void> | undefined;
     let cancelSettled = 0, sendingCancel = false;
+    let endedBeforeCancel = false;
     let wake: (() => void) | undefined;
     let exposedAt: number | undefined, expires = orderPricing.expiresAt;
     let accountedGateFill = new D(0);
@@ -951,6 +962,7 @@ export async function executeMaker(rt: Runtime, initialPrice: Pricing, initialGu
     }
     function startCancel(id: string) {
       if (sendingCancel || cancelInFlight) return;
+      if (!cancelSettled && fast?.endedBeforeCancel(maker.text)) endedBeforeCancel = true;
       sendingCancel = true;
       try {
         cancellation = cancelInFlight = rt.cancelMaker(maker, id).catch(error => {
@@ -1294,7 +1306,7 @@ export async function executeMaker(rt: Runtime, initialPrice: Pricing, initialGu
       }
       fast?.beginOrder(maker, orderBasis);
       placedAt = now();
-      deadline = Math.min(placedAt + MAKER_TTL_MS, cooldowns || reconnected ? batchDeadline : job.validUntil);
+      deadline = Math.min(placedAt + MAKER_TTL_MS, cooldowns || reconnected || pushChecks ? batchDeadline : job.validUntil);
       const ack = await send(rt, 'pending', maker, () => {
         orderGuard();
         if (stopBatch || withdrawing || now() >= deadline) {
@@ -1519,6 +1531,9 @@ export async function executeMaker(rt: Runtime, initialPrice: Pricing, initialGu
         throw conflict('存在未对冲零头或残腿，请使用一键平衡、继续等价差补对冲或到 CrossEx 处理后核对');
       }
       fast?.guard();
+      if (draining && cancelSettled && !cancelInFlight && !endedBeforeCancel && final.status === 'CANCELLED' && !recoveryVeto) {
+        localCancels.add(final.id);
+      }
       if (missingCancelId) {
         // finishOrder retains the intent until a lookup begun after the last
         // cancel reply settles. Neither a push nor a missing order is enough.
@@ -1619,7 +1634,7 @@ export async function executeMaker(rt: Runtime, initialPrice: Pricing, initialGu
       batchStartOwned,
       settledInBatch,
       () => fast?.debitCount,
-      !!missingCancelId,
+      !!missingCancelId || !!fast?.pushFault || pushChecks > 0,
     );
     fast?.guard();
     return account;
@@ -1627,6 +1642,77 @@ export async function executeMaker(rt: Runtime, initialPrice: Pricing, initialGu
 
   const interrupted = () => disconnected || rt.stopping() || (link && !fast?.streamHealthy) ||
     (openRecovery && (!!recoveryVeto || !!missingCancelId));
+
+  async function checkLatePush(fault: PushFault) {
+    const group = link?.lastGroup, gate = group?.[0], proof = fault.late;
+    if (!proof || !link || !fast || !group || !gate || !openRecovery || !split || missingCancelId ||
+        recoveryVeto || disconnected || cooldownOrder || repeatedId || fast.terminalDispute ||
+        !settledInBatch.has(gate.id) || group.length > 6 || gate.venue !== 'GATE' ||
+        !(gate.status === 'FILLED' || (gate.status === 'CANCELLED' && localCancels.has(gate.id)))) {
+      throw new PauseMaker('本批没有可独立核实的原单或撤单回执');
+    }
+    if ('order' in proof && (gate.id !== proof.order.id || gate.text !== proof.order.text ||
+        gate.status !== 'CANCELLED' || gate.filled !== '0' || gate.average !== null || gate.at < proof.order.at)) {
+      throw new PauseMaker('旧委托与本次零成交撤单终态不符');
+    }
+    const orders = [...settledInBatch.values()].map(s => s.order);
+    const filled = (venue: string) => orders.filter(o => o.venue === venue).reduce((n, o) => n.plus(o.filled), new D(0));
+    const done = new D(book.state.job!.done).minus(batchStartDone);
+    if (!filled('GATE').eq(done) || !filled('BINANCE').eq(done) ||
+        orders.some(o => !o.terminal || (o.venue === 'GATE'
+          ? o.status !== 'FILLED' && !(o.status === 'CANCELLED' && localCancels.has(o.id))
+          : o.venue !== 'BINANCE' || !isMarketOrder(o) || o.status !== 'FILLED'))) {
+      throw new PauseMaker('本批成交和对冲明细不一致');
+    }
+    if (pushChecks >= 2) throw new PauseMaker('本批私有推送自动复查已达 2 次上限');
+    pushChecks++;
+    const checkTask = () => {
+      requireWindow();
+      const s = book.state, current = s.job;
+      if (stopBatch || rt.stopping() || disconnected || !link?.ws.alive || link !== rt.link ||
+          link.ws.uid !== s.binding?.uid || link.binding !== s.bindingVersion || link.version !== linkVersion ||
+          current?.id !== job.id || current.status !== 'running' || current.stopRequested || !s.inBatch ||
+          current.pending || current.ioc || current.pendingHedge || current.hedgeCheck || s.rebalance?.pending ||
+          s.pendingConflict || s.pendingIdentityConflict || s.pendingReads || s.iocEvidence || s.orderEvidence ||
+          book.blocked || fast?.pushFault !== fault || fast.terminalDispute) {
+        throw new PauseMaker('复查期间任务、连接或委托证据已变化');
+      }
+      fast.guard();
+    };
+    checkTask();
+    book.update(s => {
+      s.job!.message = fault.reason + '，正在按原号复查委托、对冲和双腿实仓';
+      s.job!.updatedAt = now();
+    });
+    // The final account snapshot must follow every original-ID lookup.
+    pushCheckStage = '原单和对冲终态复查';
+    await recheckMakerGroup(api, group, true);
+    checkTask();
+    pushCheckStage = '盘口和容量复查';
+    const prices = await link.prices.read(market, plan, false, true);
+    pushCheckStage = '专户挂单、双腿持仓和保证金复查';
+    const version = fast.revision;
+    let raw: Account | undefined;
+    const account = await confirmedAccount(rt, null, lastPrevious, undefined, (a, start) => {
+      raw = a;
+      fast!.checkRest(a, start);
+    }, batchStartOwned, settledInBatch, () => fast!.debitCount, true);
+    checkTask();
+    if (!raw || version !== fast.revision) throw new PauseMaker('复查核仓期间专户推送变化');
+    fast.audit(raw);
+    const restricted = fast.restrict(account);
+    const current = book.state.job!;
+    requirePlan(book.state, restricted, plan, now(), current.done, job.startOwned ?? '0');
+    if (new D(current.done).lt(plan.qty)) {
+      const risk = koruWaitRisk(adjustMarketCapacity(prices), plan, restricted, current.done, job.startOwned);
+      if (risk) throw new PauseMaker(risk);
+    }
+    fast.confirmLate(fault, raw);
+    recordPush(fault, '第 ' + pushChecks + ' 次复查通过，原单、对冲、挂单和持仓已核实');
+    pushCheckStage = '余单核实';
+    refreshAfterReconnect = true;
+  }
+
   async function handleInterruption(): Promise<MakerOutcome | undefined> {
     // Refresh before the final account read so that any intervening risk
     // updates are included. This quote cannot authorize the next batch.
@@ -1641,7 +1727,11 @@ export async function executeMaker(rt: Runtime, initialPrice: Pricing, initialGu
     if (stopBatch || startFence !== rt.killFence?.() || book.state.job?.status !== 'running') return pause('任务已被暂停或停止');
     if (link?.ws.failure && !canReconnect(link.ws)) return pause(privateFailureMessage(link.ws));
     if (recoveryVeto) return pause(recoveryVeto);
-    if (fast?.invalidStream) return pause('私有推送数据校验失败');
+    if (fast?.pushFault?.late) {
+      await checkLatePush(fast.pushFault);
+      return;
+    }
+    if (fast?.invalidStream) return pause(fast.pushFault?.reason ?? '私有推送数据校验失败');
     if (missingCancelId) {
       const current = book.state.job!, group = link?.lastGroup;
       if (!account || disconnected || !fast?.streamHealthy || current.pending || current.ioc || current.pendingHedge ||
@@ -1706,7 +1796,7 @@ export async function executeMaker(rt: Runtime, initialPrice: Pricing, initialGu
     if (interrupted() || stopBatch || book.state.job?.status !== 'running') return pause('重连核验期间连接或任务状态变化');
   }
 
-  try {
+  async function runBatch(): Promise<MakerOutcome> {
     let nextPricing: Pricing | undefined = initialPrice;
     let nextBasis: Market | undefined = initialBasis;
     let nextBase: Account | undefined = initialBase;
@@ -2184,7 +2274,22 @@ export async function executeMaker(rt: Runtime, initialPrice: Pricing, initialGu
         entryBounces = postOnlyBounces = 0;
       }
     }
+  }
+  try {
+    const outcome = await runBatch();
+    if (fast?.pushFault) {
+      const reason = fast.pushFault.reason;
+      const message = outcome.pause ? outcome.message : '批末收到未核实的私有推送，计划暂停';
+      recordPush(fast.pushFault, message.includes(reason) ? '未通过校验，已停止追加委托' : message);
+      return { pause: true, message: message.includes(reason) ? message : reason + '，' + message };
+    }
+    return outcome;
   } catch (error) {
+    if (fast?.pushFault) {
+      const result = error instanceof PauseMaker || error instanceof ContractError ? error.message :
+        pushCheckStage + (error instanceof ReadFailure && error.auth ? '鉴权失败' : '读取或校验失败') + '，未继续挂单';
+      recordPush(fast.pushFault, result);
+    }
     if ((error instanceof PauseMaker || error instanceof InvalidOpenProtection) &&
         !book.state.job?.pending && !book.state.job?.ioc && matched(book.state.owned, plan.short)) {
       if (ordersPlaced > 0) await settleAccountBeforeExit(false);

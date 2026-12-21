@@ -244,7 +244,17 @@ export function CrossExProgressPanel({ vm, job, state, onExpired }: { vm: CrossE
           <OrderRows rows={job.lastOrders} />
         </>}
         {detail === 'plan' && <p className="cx-pre">{summary(plan, job.exitTriggered)}</p>}
-        {detail === 'log' && <><p>任务 {job.id}</p><p>创建于 {stamp(job.createdAt)} · 更新于 {stamp(job.updatedAt)}</p><p>{job.message}</p></>}
+        {detail === 'log' && <>
+          <p>任务 {job.id}</p>
+          <p>创建于 {stamp(job.createdAt)} · 更新于 {stamp(job.updatedAt)}</p>
+          <p>{job.message}</p>
+          {!!job.pushChecks?.length && <section aria-label="私有推送复查记录">
+            <strong>私有推送复查记录</strong>
+            {job.pushChecks.map((entry, index) => <p key={entry.at + '-' + index}>
+              {stamp(entry.at)} · {entry.reason}。{entry.result}
+            </p>)}
+          </section>}
+        </>}
       </div>}
     </div>
   </section>;

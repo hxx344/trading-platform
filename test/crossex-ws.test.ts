@@ -4814,6 +4814,125 @@ test('已结清延迟推送（usertrades 偏移/重复终态/同毫秒旧推/cli
   }
 });
 
+for (const kind of ['cancel', 'position', 'open', 'older-position', 'invalid-id', 'old-id', 'old-limit',
+  'no-time', 'risk', 'budget', 'foreign', 'changed', 'missing', 'contrary', 'timeout', 'pause',
+  'again', 'repeated', 'single', 'ahead', 'expired', 'partial'] as const) {
+  test('KORU 私有推送复查 ' + kind, { timeout: 8000 }, async t => {
+    t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
+    const f = await exchange(t, undefined, { pause: async () => { await new Promise<void>(r => setImmediate(r)); } });
+    const full = kind === 'cancel';
+    await f.start({ qty: '1000', slice: '1000' });
+    assert.equal((await f.tick()).job?.status, 'completed');
+    const jobId = await f.start({ qty: kind === 'single' ? '200' : '9000', slice: '200', slippageBps: '10' });
+    if (full) for (let i = 0; i < 9; i++) {
+      await f.service.tick();
+      t.mock.timers.tick(1000);
+      f.publish('GATE'); f.publish('BINANCE');
+    }
+    const before = f.orders.length, events: string[] = [];
+    const oldDone = full ? '1800' : '0';
+    assert.equal(f.ledger().job?.done, oldDone);
+    let pause: Promise<unknown> | undefined;
+    let seq = 0;
+    f.flags.onMaker = o => {
+      if (f.orders.length > before + 1 && kind !== 'repeated') {
+        events.push('repost'); f.fill(o, o.qty); return;
+      }
+      f.push('order', o);
+      const open = { ...o };
+      setImmediate(() => {
+        t.mock.timers.tick(20);
+        const pos = f.position('GATE');
+        if (kind === 'invalid-id') f.push('position', { ...pos, position_id: 'private-test-data' });
+        else if (kind === 'open') f.push('order', { ...open, update_time: String(Number(open.update_time) - 1) });
+        else if (kind === 'older-position') {
+          f.push('position', pos);
+          f.push('position', { ...pos, update_time: String(Date.now() - 1) });
+        } else if (['position', 'no-time', 'old-id', 'old-limit', 'partial'].includes(kind)) {
+          f.push('position', { ...pos, update_time: String(Date.now() - 1200),
+            position_id: kind === 'old-id' ? '987' : pos.position_id,
+            max_leverage: kind === 'old-limit' ? '5' : '25' });
+        } else f.tickers.at(-1)!.push(bookTicker(o.price, '10.02', ++seq));
+      });
+      f.flags.onCancel = row => {
+        if (kind === 'partial') f.fill(row, '40');
+        f.cancel(row);
+        if (!['open', 'position', 'older-position', 'invalid-id', 'old-id', 'old-limit', 'no-time', 'partial'].includes(kind)) {
+          const offset = kind === 'ahead' ? 1 : kind === 'expired' ? -1200 : -1;
+          f.push('order', { ...open, update_time: String(Date.now() + offset) });
+        }
+        if (kind === 'budget') f.push('asset', { ...f.asset(), available_balance: '0' });
+        t.mock.timers.tick(1);
+        f.publish('BINANCE');
+        f.hooks.onLookup = current => {
+          if (current !== row || f.ledger().job?.pending) return;
+          events.push('recheck');
+          f.hooks.beforePositions = async () => { events.push('positions'); };
+          f.hooks.openOrders = active => {
+            events.push('orders');
+            return kind === 'foreign' ? [{ ...open, symbol: 'GATE_FUTURE_BTC_USDT' }] : active;
+          };
+          if (kind === 'changed') f.ids.GATE = '987';
+          if (kind === 'no-time') f.hooks.restPosition = p => ({ ...p, update_time: '' });
+          if (kind === 'risk') f.flags.trackRisk = 'blocked';
+          if (kind === 'pause') pause = f.pause(jobId);
+          if (kind === 'again') f.push('position', { ...f.position('GATE'), position_id: 'private-test-data' });
+          if (kind === 'contrary') f.hooks.lookupReply = r => ({ ...r, state: 'FILLED', executed_qty: r.qty, executed_avg_price: r.price });
+          if (kind === 'missing') f.hooks.lookupReply = () => { throw new Error('private-test-data'); };
+        };
+      };
+    };
+    if (kind === 'timeout') f.hooks.cancelReply = () => ({ result: { code: '100004' }, payload: '' });
+    await f.service.tick();
+    await pause;
+    const { job, owned } = f.ledger();
+    assert.ok(job);
+    const checks = job.pushChecks;
+    assert.ok(checks?.length, job.message);
+    assert.doesNotMatch(JSON.stringify([checks, job.message]), /private-test-data|fictional-secret|isolated-key/);
+    assert.deepEqual(owned, f.qty);
+    if (['cancel', 'position', 'older-position', 'open', 'partial'].includes(kind)) {
+      assert.equal(job.status, 'running', job.message);
+      assert.equal(job.done, full ? '2000' : '200');
+      assert.equal(f.flags.cancels, 1);
+      assert.equal(job.pending, null);
+      assert.equal(job.ioc, null);
+      assert.equal(checks.length, 1);
+      assert.match(checks[0].reason, full ? /比撤单回报早 1 毫秒/ : kind === 'open' ? /比挂单回报早 1 毫秒/ : /同量持仓推送晚到/);
+      assert.match(checks[0].result, /复查通过/);
+      assert.equal(events[0], 'recheck');
+      for (const key of ['positions', 'orders']) assert.ok(events.indexOf(key) > 0 && events.indexOf(key) < events.indexOf('repost'));
+      assert.deepEqual(f.orders.slice(before).map(o => [o.type, o.qty]), kind === 'partial'
+        ? [['LIMIT', '200'], ['MARKET', '40'], ['LIMIT', '160'], ['MARKET', '160']]
+        : [['LIMIT', '200'], ['LIMIT', '200'], ['MARKET', '200']]);
+      if (full) {
+        t.mock.timers.tick(1000);
+        f.publish('GATE'); f.publish('BINANCE');
+        await f.service.tick();
+        assert.equal(f.ledger().job?.done, '2200');
+        f.restart();
+        assert.deepEqual(f.ledger().job?.pushChecks, checks);
+      }
+    } else {
+      assert.match(job.status, /^(paused|review)$/, kind + ' ' + job.message);
+      assert.equal(job.done, oldDone);
+      assert.equal(f.orders.length - before, kind === 'repeated' ? 3 : 1);
+      assert.doesNotMatch(checks[0].result, /复查通过/);
+      if (kind === 'repeated') {
+        assert.equal(checks.length, 3);
+        assert.match(checks[0].result, /上限/);
+      }
+      if (kind === 'invalid-id' || kind === 'again') assert.match(checks[0].reason, /持仓编号格式无效/);
+      if (kind === 'no-time') assert.match(checks[0].result, /交易所时间/);
+      if (kind === 'pause') assert.ok(pause);
+      if (kind === 'timeout') assert.match(job.message, /超时/);
+      if (['no-time', 'risk', 'foreign', 'changed', 'missing', 'contrary', 'pause', 'again'].includes(kind)) {
+        assert.ok(events.includes('recheck'), kind + ' ' + job.message);
+      }
+    }
+  });
+}
+
 test('KORU 分批撤单查无与第九批满成并发，原号核实后按间隔继续', { timeout: 8000 }, async t => {
   t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
   const f = await exchange(t);

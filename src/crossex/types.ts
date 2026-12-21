@@ -519,6 +519,8 @@ export interface BalancePreview {
   account: Account;
 }
 export interface Job {
+  /** Display only. Never used to authorize execution or reconcile an order. */
+  pushChecks?: { at: number; reason: string; result: string }[];
   openRetry?: { done: string; attempts: number; version?: number };
   hedgeCheck?: { beforeA: string; beforeB: string; maxA: string; targetB: string; capped?: boolean; firstAt?: number };
   chaseCount?: number;

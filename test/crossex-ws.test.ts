@@ -1430,17 +1430,32 @@ for (const scenario of ['partial', 'tail', 'during-read', 'full', 'second', 'twi
 }
 
 for (const fault of ['list-back', 'list-average', 'push-average', 'trade-clock', 'repeated-fill', 'after-settle', 'after-hedge',
-  'ioc-error', 'ioc-changed', 'ioc-bad-id', 'clean']) {
+  'ioc-error', 'ioc-changed', 'ioc-bad-id', 'idle', 'next-live', 'reconnected', 'old-safe', 'clean']) {
   test('KORU 部成复查保留逐量反证并核实补单后才可续挂 ' + fault, async t => {
     t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
     const f = await exchange(t);
-    await f.start({ qty: '400', slice: '200' });
+    await f.start({ qty: '400', slice: '200', intervalSec: 5 });
     f.flags.initial = '20';
     f.hooks.restAssets = poolRows;
     let checkedIoc = false;
+    let priorOpen: Row;
+    let liveAtSignal = false, cancelledAtSignal = false;
     f.flags.onMaker = o => {
-      if (o !== f.orders[0]) { f.fill(o, o.qty); return; }
+      if (o !== f.orders[0]) {
+        if (fault === 'next-live' || fault === 'reconnected' || fault === 'old-safe') {
+          setTimeout(() => {
+            liveAtSignal = o.state === 'OPEN';
+            f.push('order', fault === 'old-safe' ? priorOpen :
+              { ...priorOpen, update_time: String(Number(priorOpen.update_time) + 1) });
+            // The signal can precede the first verified live lookup. Give
+            // the cancellation a turn before simulating another match.
+            setTimeout(() => { if (o.state === 'OPEN') f.fill(o, o.qty); }, 200);
+          }, 50);
+        } else f.fill(o, o.qty);
+        return;
+      }
       const open = { ...o };
+      priorOpen = open;
       f.fill(o, '194.5');
       if (fault === 'push-average') f.push('order', { ...o, executed_avg_price: '7' });
       if (fault === 'trade-clock' || fault === 'repeated-fill') {
@@ -1471,7 +1486,11 @@ for (const fault of ['list-back', 'list-average', 'push-average', 'trade-clock',
         return fault === 'ioc-changed' ? { ...row, state: 'CANCELLED', executed_qty: '194.4' } : row;
       };
     };
-    f.flags.onCancel = o => { t.mock.timers.tick(2); f.cancel(o); };
+    f.flags.onCancel = o => {
+      t.mock.timers.tick(2);
+      f.cancel(o);
+      if (liveAtSignal && o !== f.orders[0]) cancelledAtSignal = true;
+    };
     f.flags.onIoc = o => {
       if (fault === 'ioc-error') o.error = 'bad';
       if (fault === 'ioc-bad-id') {
@@ -1485,10 +1504,41 @@ for (const fault of ['list-back', 'list-average', 'push-average', 'trade-clock',
     await f.service.tick();
     const job = f.ledger().job!;
     const sent = f.dispatched.map(o => o.qty);
-    if (fault === 'clean') {
-      assert.deepEqual(sent, ['200', '194.5', '5.5', '5.5'], job.message);
-      assert.equal(job.done, '200');
+    if (['clean', 'idle', 'next-live', 'reconnected', 'old-safe'].includes(fault)) {
+      assert.deepEqual(sent, ['200', '194.5'], job.message);
+      assert.equal(job.done, '194.5');
       assert.equal(checkedIoc, true);
+      assert.equal(job.status, 'running', job.message);
+      assert.equal(job.nextAt, Date.now() + 5000);
+      t.mock.timers.tick(4999);
+      if (fault === 'idle') f.push('order', { ...priorOpen!, update_time: String(Number(priorOpen!.update_time) + 1) });
+      if (fault === 'reconnected') f.ws.close(1006);
+      await f.service.tick();
+      assert.equal(f.dispatched.length, 2);
+      t.mock.timers.tick(1);
+      f.publish('GATE'); f.publish('BINANCE');
+      await f.service.tick();
+      const next = f.ledger().job!;
+      if (fault === 'idle') {
+        assert.equal(f.dispatched.length, 2);
+        assert.notEqual(next.status, 'running');
+      } else if (fault === 'next-live' || fault === 'reconnected') {
+        assert.equal(liveAtSignal, true);
+        assert.equal(cancelledAtSignal, true, next.message);
+        assert.equal(next.done, '194.5');
+        assert.notEqual(next.status, 'running');
+        assert.deepEqual(f.dispatched.map(o => o.qty), ['200', '194.5', '200']);
+      } else {
+        assert.equal(next.done, '394.5', next.message);
+        if (fault === 'old-safe') assert.equal(liveAtSignal, true);
+        if (fault === 'clean') {
+          t.mock.timers.tick(5000);
+          f.publish('GATE'); f.publish('BINANCE');
+          await f.service.tick();
+          assert.deepEqual(f.dispatched.map(o => o.qty), ['200', '194.5', '200', '200', '5.5', '5.5']);
+          assert.equal(f.ledger().job!.status, 'completed');
+        }
+      }
     } else if (fault.startsWith('ioc-') || fault === 'after-hedge') {
       assert.deepEqual(sent, ['200', '194.5'], job.message);
       assert.notEqual(job.status, 'running');

@@ -726,6 +726,7 @@ export async function executeMaker(rt: Runtime, initialPrice: Pricing, initialGu
   let disconnected = false, closed = false, stopBatch = false;
   let reconnected = false, refreshAfterReconnect = false;
   let pushChecks = 0;
+  let repairedPartial = false;
   let pushCheckStage = '余单核实';
   let checking: PushFault | undefined;
   let deferredFailure: PushFault | undefined;
@@ -1444,6 +1445,7 @@ export async function executeMaker(rt: Runtime, initialPrice: Pricing, initialGu
           (!fast.pushFault && !fast.requestAccountCheck(gate.id, '部分成交补齐后复查同组原号'))) {
         throw conflict('部分成交补齐后委托或专户状态异常，禁止续挂');
       }
+      repairedPartial = true;
       book.update(s => logCheck(s.job!, now(), '部分成交复查通过',
         'Gate 累计成交 ' + gate.filled + ' 股，已按未对冲差额补齐，正在核实整组委托'));
     }
@@ -2203,6 +2205,9 @@ export async function executeMaker(rt: Runtime, initialPrice: Pricing, initialGu
     if (recoveryVeto) return pause(recoveryVeto);
     if (fast?.pushFault?.late) {
       await checkLatePush(fast.pushFault);
+      if (repairedPartial) {
+        return { pause: false, message: '部分成交已补齐并核实，剩余股数按原间隔进入下一批' };
+      }
       return;
     }
     if (fast?.invalidStream) return pause(fast.pushFault?.reason ?? '私有推送数据校验失败');

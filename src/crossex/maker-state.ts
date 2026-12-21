@@ -12,10 +12,12 @@ import { canReconnect, type PrivatePush } from './private-stream.ts';
 import { iocBatch, makerBatch, usesKoruOpenRecovery, usesMarketHedge, type Account, type CrossExClient, type Intent, type Job, type LegacyVenue, type Order } from './types.ts';
 
 type Open = NonNullable<CrossExClient['openMaker']>;
+type FillSample = { first: number; last: number; average: string | null };
 export type MakerLink = Awaited<ReturnType<Open>> & {
   job: string; binding: string; version: number;
   reconnects: number;
   lastGroup: Order[];
+  priorFills?: Map<string, Map<string, FillSample>>;
   idleAssetIssue?: AssetNotice;
   assetFeed?: AssetFeed;
   idleAvailable?: { at: number; value: string };
@@ -248,7 +250,8 @@ export async function connectMaker(open: Open, job: string, binding: string, aud
     throw conflict('CrossEx 私有通道未就绪，请检查权限与连接，未挂单' +
       (earlyAsset ? '，' + new Date(earlyAsset.at).toISOString() + ' ' + earlyAsset.reason : ''));
   });
-  link = { ws, prices, job, binding, version: earlyUpdates, idleAssetIssue: earlyAsset, assetFeed,
+  const priorFills = prior?.job === job && prior.binding === binding && prior.ws.uid === ws.uid ? prior.priorFills : undefined;
+  link = { ws, prices, job, binding, version: earlyUpdates, idleAssetIssue: earlyAsset, assetFeed, priorFills,
     reconnects: 0, lastGroup: [], close() { ws.close(); prices.close(); } };
   return link;
 }
@@ -432,14 +435,14 @@ export function makerState(link: MakerLink, book: Book, initialBase: Account, si
   const cancellations = new Map<string, Order>();
   // Keep source times attached to the quantities they actually described.
   // A later trade ID or repeated fill must not date an earlier increment.
-  type Sample = { first: number; last: number; average: string | null };
-  const samplesByMaker = new Map<string, Map<string, Sample>>();
+  const samplesByMaker = new Map(link.priorFills);
   function observeCumulative(order: Order) {
     const pending = order.text === book.state.job?.pending?.text && order.id === book.evidence.pendingId;
     // The ledger releases the pending ID before the hedge and final audit.
     // Keep each maker's own history across both barriers until batch exit.
-    if (!pending && settledOrders.get(order.id)?.text !== order.text) return;
-    const cumulative = samplesByMaker.get(order.text) ?? new Map<string, Sample>();
+    if (!pending && settledOrders.get(order.id)?.text !== order.text &&
+        !previousOrders.some(o => o.text === order.text && o.id === order.id)) return;
+    const cumulative = samplesByMaker.get(order.text) ?? new Map<string, FillSample>();
     samplesByMaker.set(order.text, cumulative);
     const qty = new D(order.filled);
     const sample = cumulative.get(order.filled);
@@ -814,7 +817,10 @@ export function makerState(link: MakerLink, book: Book, initialBase: Account, si
             try {
               const past = pushedOrder(row, watch);
               observeReport(past);
-              if (new D(past.filled).lte(known.filled)) {
+              // A smaller cumulative fill can still be newer than an
+              // earlier execution. Route that contradiction to lost() so
+              // the *current* live maker is withdrawn immediately.
+              if (!external && new D(past.filled).lte(known.filled)) {
                 if (past.terminal) {
                   if (sameTerminal(past, known) &&
                       (past.at <= known.at || (past.at <= known.at + FULL_FILL_TIME_SKEW_MS && past.at <= maxSkewAt))) return false;
@@ -1355,7 +1361,7 @@ export function makerState(link: MakerLink, book: Book, initialBase: Account, si
     },
     confirmLate(expected: PushFault, raw: Account) {
       if (protocolVeto) throw conflict(protocolVeto + '，禁止自动继续');
-      if (invalidIdentity) throw conflict('专户复查期间持仓身份或时间无效，禁止自动继续');
+      if (invalidIdentity) throw conflict('专户复查期间持仓身份或交易所时间无效，禁止自动继续');
       if (!expected.late || fault !== expected || currentMaker || streamDisabled || !link.ws.alive ||
           external || changedPosition || terminalDispute || blockedByRead || uncertainOrigin) {
         throw conflict('复查期间私有推送或持仓风险发生变化');
@@ -1491,7 +1497,7 @@ export function makerState(link: MakerLink, book: Book, initialBase: Account, si
       revision++;
     },
     guard() {
-      if (recovered && invalidIdentity) throw conflict('复查后持仓身份或时间无效，禁止自动继续');
+      if (recovered && invalidIdentity) throw conflict('复查后持仓身份或交易所时间无效，禁止自动继续');
       if (recovered && protocolVeto) throw conflict(protocolVeto + '，禁止自动继续');
       for (const id of aliases) {
         if (id !== book.evidence.pendingId && id !== book.iocEvidence?.pendingId &&
@@ -1552,6 +1558,12 @@ export function makerState(link: MakerLink, book: Book, initialBase: Account, si
         version: link.version,
         positions: { ...identities },
       };
+      if (checkLate) {
+        // The next batch recognises at most the ledger's recent 20 rows.
+        // Never carry samples into a different job, binding or private UID.
+        const keep = new Set(book.state.job?.lastOrders.filter(o => o.venue === 'GATE' && new D(o.filled).gt(0)).map(o => o.text));
+        link.priorFills = new Map([...samplesByMaker].filter(([text]) => keep.has(text)));
+      }
       link.notify = undefined; link.lost = undefined; link.remember = undefined; link.checkTerminal = undefined;
       invalidate();
     },

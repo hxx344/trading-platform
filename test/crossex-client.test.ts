@@ -219,7 +219,7 @@ async function inspectAssets(assets: unknown[], plan = splitMakerPlan) {
   return { ...makerBase(data)!, data };
 }
 
-test('CrossEx 逐币核仓只允许唯一 USDT 和逐项为零的附属行，保留原始估值及其他模式边界', async () => {
+test('CrossEx 逐币核仓快速额度只允许唯一 USDT 和逐项为零的附属行，保留原始估值及其他模式边界', async () => {
   const btc: Record<string, string> = { ...auxiliary, coin: 'BTC', price: '89123.44' };
   for (const field of ['liability', 'futures_initial_margin', 'futures_maintenance_margin']) delete btc[field];
   for (const assets of [[singleAsset, auxiliary, btc], [btc, auxiliary, singleAsset]]) {
@@ -261,9 +261,10 @@ test('CrossEx 逐币核仓不抵消微量、欠款和保证金，先检查所有
     { ...auxiliary, coin: 'BTC', balance: '0.123456789', upnl: '-0.123456789', liability: '1' },
     { ...auxiliary, coin: 'ETH', borrowing_initial_margin: '1' }]);
   assert.equal(mixed.assetIssue?.retryable, false);
-  assert.match(mixed.assetIssue!.reason, /BTC balance 非零.*upnl 非零.*liability 非零.*ETH borrowing_initial_margin 非零.*USDC user_id 缺失.*USDT equity 缺失/);
+  assert.match(mixed.assetIssue!.reason, /BTC balance 非零.*upnl 非零.*liability 非零.*ETH borrowing_initial_margin 非零.*USDC user_id 缺失.*USDT equity、available_balance 缺失/);
   assert.doesNotMatch(mixed.assetIssue!.reason, /0\.123456789/);
-  for (const override of [{ user_id: '123456789' }, { exchange_type: 'BINANCE' }, { coin: 'usdt' }, { coin: null },
+  assert.equal((await inspectAssets([singleAsset, auxiliary, { ...auxiliary, exchange_type: 'BINANCE' }])).singleUsdt, true);
+  for (const override of [{ user_id: '123456789' }, { exchange_type: 'UNKNOWN' }, { coin: 'usdt' }, { coin: null },
     { coin: 'PRIVATE', liability: '1' }, { label: creds.secret }, { error: creds.secret }, { price: '-1' }, { locked: '1' },
     { price: 'test-secret' }, { [creds.secret]: '1' }]) {
     const issue = (await inspectAssets([singleAsset, { ...auxiliary, ...override }])).assetIssue!;
@@ -271,6 +272,45 @@ test('CrossEx 逐币核仓不抵消微量、欠款和保证金，先检查所有
     assert.match(issue.reason, /第2行 (USDC|未识别币种)/);
     assert.doesNotMatch(issue.reason, /PRIVATE|test-secret|123456789|BINANCE/);
   }
+});
+
+test('CrossEx 跨所保证金同币跨所、负债与折价采用全户上限，完整和并发失败读取一致', async () => {
+  const reserve = { ...auxiliary, exchange_type: 'GATE', price: '1', balance: '30', equity: '30', available_balance: '30' };
+  const debt = { ...auxiliary, exchange_type: 'HYPERLIQUID', price: '1', balance: '-10', equity: '-10', available_balance: '-10',
+    liability: '10', borrowing_initial_margin: '2', borrowing_maintenance_margin: '0.5' };
+  const base = { ...singleAsset, balance: '99980', upnl: '1', equity: '99981', available_balance: '99980',
+    futures_initial_margin: '43998', futures_maintenance_margin: '16249.5' };
+  const rows = [reserve, base, debt];
+  for (const assets of [rows, [debt, reserve, base]]) {
+    const full = await inspectAssets(assets);
+    assert.equal(full.assetIssue, undefined);
+    assert.equal(full.singleUsdt, false);
+    assert.equal(full.data.available, '56000');
+    const expected = { plan: splitMakerPlan, owned: { GATE: '0', BINANCE: '0', OKX: '0' } };
+    const accounts = { ...account, assets, available_margin: '70000' };
+    const read = (positions: unknown, open_orders: unknown[] = []) => fixture({ accounts, positions, open_orders }, undefined, '19').client.account(undefined, expected);
+    assert.equal((await read([])).available, '56000');
+    await assert.rejects(read(new Error('offline')), (e: unknown) =>
+      e instanceof ReadFailure && e.transient && readVeto(e)?.available === '56000' && !readVeto(e)?.assetIssue);
+    await assert.rejects(read([], [{ ...order, time_in_force: 'POC' }]), (e: unknown) =>
+      e instanceof TerminalOpenOrdersError && e.riskSnapshot?.available === '56000' && !makerBase(e.riskSnapshot)?.assetIssue);
+  }
+  const restricted = await inspectAssets([base, debt, { ...reserve, price: '0.9' }]);
+  assert.equal(restricted.data.available, '55998');
+  assert.equal(restricted.assetIssue, undefined);
+  for (const [update, why] of [
+    [{ exchange_type: 'GATE' }, /同场所/], [{ exchange_type: creds.secret }, /exchange_type/], [{ user_id: '77' }, /user_id/],
+    [{ liability: '9.99' }, /liability/], [{ borrowing_initial_margin: '0' }, /借款保证金/],
+    [{ borrowing_maintenance_margin: '100001' }, /维持保证金不足/], [{ price: '0' }, /price/], [{ equity: '-9' }, /equity/],
+  ] as const) {
+    const { assetIssue } = await inspectAssets([base, reserve, { ...debt, ...update }]);
+    assert.equal(assetIssue?.retryable, false);
+    assert.match(assetIssue!.reason, why);
+    assert.doesNotMatch(assetIssue!.reason, /test-secret|99980|100001/);
+  }
+  const gap = await inspectAssets([base, reserve, { ...debt, liability: undefined }]);
+  assert.equal(gap.assetIssue?.retryable, true);
+  assert.match(gap.assetIssue!.reason, /USDC liability 缺失/);
 });
 
 test('CrossEx 逐币核仓 USDT 主行存在余额、未结盈亏或额外借款反证时不得放行', async () => {
@@ -482,7 +522,7 @@ test('CrossEx 并发读取故障时保留资产反证、持仓身份和空页截
   const mixed = [{ ...singleAsset, equity: null, liability: '1' }];
   await assert.rejects(read(mixed), (e: unknown) => {
     assert.ok(e instanceof ReadFailure && !e.transient && e.source === 'accounts' && e.reason === 'asset');
-    assert.match(readVeto(e)!.assetIssue!.reason, /liability 非零.*equity 缺失/);
+    assert.match(readVeto(e)!.assetIssue!.reason, /USDT liability 非零.*equity、available_balance 缺失/);
     return true;
   });
   await assert.rejects(read([], { 'positions/leverage': new Error(creds.secret),

@@ -1,15 +1,15 @@
 import { randomBytes, randomUUID } from 'node:crypto';
 import { ContractError } from '../contracts.ts';
 import {
-  CancelReplyError, completeOpenOrderList, makerBase, OrderEvidence, OrderRejected, POST_ONLY_REJECTION, ReadFailure, readVeto, TerminalOpenOrdersError,
+  CancelReplyError, completeOpenOrderList, makerBase, OrderEvidence, OrderRejected, POST_ONLY_REJECTION, ReadFailure, readVeto, TerminalOpenOrdersError, verifiedAssets,
 } from './client.ts';
 import { capturePush, FULL_FILL_TIME_SKEW_MS, rememberEvidence, validateReport, watchEvidence } from './evidence.ts';
 import type { Runtime } from './execution.ts';
 import { D, matched, requireCurrent, requireOwned, requirePlan } from './guards.ts';
 import { conflict, emptyEvidence, venues, type Ledger } from './ledger.ts';
-import { makerState, MAX_MAKER_RECONNECTS, recheckMakerGroup, type PushFault } from './maker-state.ts';
+import { checkAssetFeed, makerState, MAX_MAKER_RECONNECTS, recheckMakerGroup, type PushFault } from './maker-state.ts';
 import { MarketMoved } from './maker-market.ts';
-import { canRepeatIdleRead, executionReason, openReadCheck } from './open-retry.ts';
+import { canRepeatIdleRead, executionReason, logCheck, openReadCheck } from './open-retry.ts';
 import { InvalidOpenProtection, type Market, type Quote } from './market.ts';
 import { intentSymbol, isLegacyVenue, legacyKoruSymbol, splitKoruOpen } from './pair.ts';
 import { canReconnect, privateFailureMessage } from './private-stream.ts';
@@ -461,7 +461,7 @@ async function liveAccount(
   // their vetoes before retrying. This snapshot never authorizes a new order.
   const stale = (snapshot?: Account) => {
     if (requireAllSymbols) {
-      if (!snapshot || !makerBase(snapshot)?.singleUsdt) {
+      if (!snapshot || !verifiedAssets(snapshot)) {
         throw conflict((snapshot && makerBase(snapshot)?.assetIssue?.reason) || '挂单滞留且缺少可核实的专户风险快照');
       }
       requireOwned(book.state, { ...snapshot, openOrders: [] }, rt.now());
@@ -470,6 +470,8 @@ async function liveAccount(
     throw new StaleSettledOpenOrderError();
   };
   let a: Account;
+  const feed = rt.link?.assetFeed;
+  const beforeAssets = feed?.version;
   try {
     a = await rt.client().account(watch, openReadCheck(rt));
   } catch (error) {
@@ -494,6 +496,14 @@ async function liveAccount(
   rt.link?.inspectList?.(a.openOrders, kind === 'stale-settled', a);
   if (kind === 'foreign') throw conflict('存在本任务以外或身份不明的 KORU 挂单');
   if (kind === 'stale-settled') stale(a);
+  const meta = makerBase(a);
+  if (feed && rt.link?.assetFeed === feed && meta && !meta.assetIssue) {
+    const pending = checkAssetFeed(rt.link, a, beforeAssets);
+    if (pending) {
+      meta.singleUsdt = false;
+      meta.assetIssue = { reason: pending, retryable: true };
+    }
+  }
   refresh?.(a);
   return { ...a, openOrders: [] };
 }
@@ -1292,9 +1302,25 @@ export async function executeMaker(rt: Runtime, initialPrice: Pricing, initialGu
       if (!withdrawing) evaluateLiveMarket();
     };
 
+    let hedgeRechecks = 0;
+    function requireHedgeRecheck(sending?: string) {
+      requireWindow();
+      const s = book.state;
+      if (interrupted() || stopBatch || s.job?.id !== job.id || s.job.status !== 'running' || s.job.stopRequested ||
+          (s.job.ioc && s.job.ioc.text !== sending) || s.job.pendingHedge || book.blocked || s.pendingConflict || s.pendingIdentityConflict ||
+          s.pendingReads || s.rebalance?.pending || trackingError || needsLookup() ||
+          !link || link !== rt.link || link.binding !== s.bindingVersion || link.ws.uid !== s.binding?.uid ||
+          exposedAt === undefined || now() < exposedAt || now() - exposedAt >= 10_000) {
+        throw conflict('对冲核仓复查期间授权、原单或专户状态已变化');
+      }
+      fast?.guard();
+    }
     async function readPositions(advanced?: (a: Account) => boolean) {
+      let retry: PushFault | undefined;
       for (let attempt = 0; attempt < 3; attempt++) {
         const version = fast?.revision;
+        let missing = '';
+        if (retry) requireHedgeRecheck();
         const a = await confirmedAccount(
           rt,
           maker,
@@ -1304,14 +1330,45 @@ export async function executeMaker(rt: Runtime, initialPrice: Pricing, initialGu
             fast?.checkRest(acc, readStart);
             const issue = inspectAsset(acc, '对冲核仓');
             if (issue) {
-              noteFailure(issue);
-              throw conflict(issue);
+              if (acc.openBlocked || acc.openOrders.length) throw conflict(issue);
+              requireOwned(book.state, acc, now());
+              missing = issue;
             }
           },
           marketHedge && fast ? orderBase.positions : undefined,
           settledInBatch,
           () => fast?.debitCount,
-        );
+        ).catch(error => {
+          const partial = error instanceof ReadFailure && error.transient && readVeto(error);
+          if (!auditAssets || !partial || !partial.onlyBalanceMissing || !partial.positions || Object.keys(partial.risks).length) throw error;
+          fast!.checkPartialPositions(partial.positions);
+          missing = '对冲核仓时，' + executionReason(error, '账户读取异常');
+        });
+        if (missing || !a) {
+          const reason = missing || '对冲核仓缺少账户现场';
+          // Never wait with a live maker tail. Only a fully credited fill
+          // may re-read missing funds. No place/cancel is retried here.
+          if (!auditAssets || attempt >= 2 || hedgeRechecks >= 2 || !book.evidence.pendingId ||
+              book.state.job?.pending?.text !== maker.text || !new D(book.state.job.makerFilled!).eq(maker.qty)) {
+            noteFailure(retry?.reason ?? reason);
+            throw conflict(reason);
+          }
+          requireHedgeRecheck();
+          retry = { at: now(), reason };
+          hedgeRechecks++;
+          book.update(s => logCheck(s.job!, retry!.at, reason, '对冲前第 ' + hedgeRechecks + ' 次补读全户保证金'));
+          await rt.pause(50 * hedgeRechecks);
+          continue;
+        }
+        if (retry) {
+          requireHedgeRecheck();
+          if (version === fast?.revision) {
+            book.update(s => {
+              const entry = s.job!.pushChecks?.find(c => c.at === retry!.at && c.reason === retry!.reason);
+              if (entry) entry.result = '对冲前账户补读通过，重新核对额度和剩余成交';
+            });
+          }
+        }
         if (version === fast?.revision || more()) return { a, version };
       }
       throw conflict('账户读取期间专户持续变化，请核对归属');
@@ -1400,6 +1457,7 @@ export async function executeMaker(rt: Runtime, initialPrice: Pricing, initialGu
           const capPrice = marketHedge ? q.bid! : bound!;
           const guardHedge = () => {
             if (trackingError) throw trackingError;
+            if (hedgeRechecks) requireHedgeRecheck(hedgeIntent.text);
             fast?.guard();
             if (latest.version !== fast?.revision) throw conflict('对冲临发前专户状态已变化');
             if (market.isBookCurrent?.(origin) === false) throw conflict('对冲条件已变化');

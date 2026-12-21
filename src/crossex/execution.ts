@@ -12,7 +12,7 @@ import { MarketMoved } from './maker-market.ts';
 import { executionReason, finishOpenCheck, logCheck, openReadCheck, readBatchInputs, waitForOpen } from './open-retry.ts';
 import { rebalanceAbsentAfter, rebalanceConflictHandoffAfter, resolvePendingRebalance } from './rebalance.ts';
 import { applyMakerTerminalDraft, executeMaker, makerGap, readAccountAfterSettled, recoverMaker, requireIntent, type SettledOrder } from './rpi.ts';
-import { recheckMakerGroup, verifyReconnectedPositions, type MakerLink } from './maker-state.ts';
+import { checkAssetFeed, recheckMakerGroup, settledMakerGroup, verifyReconnectedPositions, type MakerLink } from './maker-state.ts';
 import { isFokMode, isJobFok, isMakerMode, isMakerTif, makerBatch, MAKER_MODES, usesKoruOpenRecovery, usesMarketHedge } from './types.ts';
 import type { Account, BalancePreview, CrossExClient, Intent, Job, LegacyVenue, Order, PendingHedge, Venue } from './types.ts';
 
@@ -1046,11 +1046,13 @@ export async function executeBatch(runtime: Runtime): Promise<HedgeTickOutcome> 
     const unverifiedPush = link && link.version !== (link.verified?.version ?? 0);
     if (accountCheck) {
       if (!link || !checkAssets || !unchanged()) throw conflict('挂单前专户状态有变化，请重新核对');
-      if (link.lastGroup.length) await recheckMakerGroup(api, link.lastGroup, true);
+      const group = link.lastGroup.length ? link.lastGroup : settledMakerGroup(job);
+      if (group.length) await recheckMakerGroup(api, group, true);
       else if (new D(job.done).gt(0)) throw conflict('挂单前专户状态有变化，请重新核对');
       if (!sameJob()) return {};
       requireWindow();
     }
+    const assetRead = link?.assetFeed?.version;
     try {
       [initial, account] = await readBatchInputs(job,
         link ? link.prices.read(market, plan, true) : market.read(plan.short, true), api.account(undefined, openReadCheck(runtime)));
@@ -1077,16 +1079,18 @@ export async function executeBatch(runtime: Runtime): Promise<HedgeTickOutcome> 
     if (link) verifyReconnectedPositions(link, account);
     requireWindow();
     const base = job.startOwned ?? '0';
+    const pendingAsset = checkAssets ? checkAssetFeed(link, account, assetRead) : undefined;
     requirePlan(book.state, account, plan, now(), job.done, base);
     if (checkAssets) {
-      const meta = makerBase(account), issue = meta?.assetIssue;
+      const meta = makerBase(account);
+      const issue = meta?.assetIssue ?? (pendingAsset ? { reason: pendingAsset, retryable: true } : undefined);
       const changedIdentity = venues.some(v => {
         const prior = link?.verified?.positions[v];
         return prior && !new D(account.positions[v]).isZero() && prior.some((id, i) => id !== meta?.positions[v]?.[i]);
       });
       if (accountCheck || issue || !meta || unverifiedPush || link?.idleAssetIssue || changedIdentity || !completeOpenOrderList(account.openOrders)) {
         const before = account.positionVersion ?? 'flat';
-        const reason = issue?.reason ?? '单一 USDT 资产归属未核实';
+        const reason = issue?.reason ?? '专户资产归属未核实';
         const problem = link?.idleAssetIssue ? '专户推送已变化，' + link.idleAssetIssue.reason :
           unverifiedPush || !unchanged() ? '专户推送或连接已变化' :
           !completeOpenOrderList(account.openOrders) ? 'open_orders 挂单列表被过滤或分页不完整' :
@@ -1129,7 +1133,7 @@ export async function executeBatch(runtime: Runtime): Promise<HedgeTickOutcome> 
       const outcome = await executeMaker(runtime, price, () => {
         requireWindow();
         requirePlan(book.state, account, plan, now(), job.done, base);
-        if (link && (!link.ws.alive || link.version !== version)) throw conflict('挂单前专户状态有变化，请重新核对');
+        if (link && (!link.ws.alive || link.version !== version || link.assetFeed?.pending.size)) throw conflict('挂单前专户状态有变化，请重新核对');
         if (market.isBookCurrent?.(snapshot.gate) === false || market.isBookCurrent?.(snapshot.short) === false) throw conflict(label + ' 发送条件失效');
         link?.prices.guard(snapshot.gate, snapshot.short);
         if (!sameJob()) throw conflict(label + ' 发送条件失效');

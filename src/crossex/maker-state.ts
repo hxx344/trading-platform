@@ -1,5 +1,6 @@
 import type Decimal from '../vendor/decimal.mjs';
-import { assetLabel, classify, cleanMakerFields, cleanMakerReport, completeOpenOrderList, inspectAuxiliary, makerBase, POST_ONLY_REJECTION, primaryAssetLimits, pushedOrder } from './client.ts';
+import { assetEvidence, assetLabel, classify, cleanMakerFields, cleanMakerReport, completeOpenOrderList, inspectAuxiliary, inspectPoolRow,
+  makerBase, pooledRow, POST_ONLY_REJECTION, primaryAssetLimits, pushedOrder, verifiedAssets, type AssetEvidence } from './client.ts';
 import { capturePush, FULL_FILL_TIME_SKEW_MS, validateReport, watchEvidence } from './evidence.ts';
 import { D } from './guards.ts';
 import { conflict, venues, type Book, type PendingEvidence } from './ledger.ts';
@@ -7,7 +8,7 @@ import type { Market, Quote } from './market.ts';
 import { intentSymbol, isLegacyKoruPair, isLegacyVenue, legacyKoruSymbol, resolvePair, splitKoruOpen } from './pair.ts';
 import { makerFilledGateCost, makerOrderIM, makerReservation, marketHedgeDebit, reserveChange, type MarketHedgeRisk } from './pricing.ts';
 import { canReconnect, type PrivatePush } from './private-stream.ts';
-import { usesKoruOpenRecovery, usesMarketHedge, type Account, type CrossExClient, type Intent, type LegacyVenue, type Order } from './types.ts';
+import { iocBatch, makerBatch, usesKoruOpenRecovery, usesMarketHedge, type Account, type CrossExClient, type Intent, type Job, type LegacyVenue, type Order } from './types.ts';
 
 type Open = NonNullable<CrossExClient['openMaker']>;
 export type MakerLink = Awaited<ReturnType<Open>> & {
@@ -15,6 +16,7 @@ export type MakerLink = Awaited<ReturnType<Open>> & {
   reconnects: number;
   lastGroup: Order[];
   idleAssetIssue?: AssetNotice;
+  assetFeed?: AssetFeed;
   verified?: { version: number; positions: Partial<Record<LegacyVenue, [string, string]>> };
   notify?: PrivatePush;
   remember?: (order: Order, trades: PendingEvidence['pendingTrades']) => void;
@@ -70,6 +72,83 @@ function inspectPrimaryPush(row: Row) {
 }
 
 type AssetNotice = { at: number; reason: string; retryable: boolean };
+type AssetFeed = {
+  pending: Map<string, AssetEvidence>;
+  exposed?: Set<string>;
+  gap?: AssetNotice;
+  version: number;
+  pooled: boolean;
+};
+
+// No amounts leave this connection. A currency push can retire the old
+// spending authority, never replace the account-wide margin calculation.
+function observePool(feed: AssetFeed, row: Row, uid: string) {
+  const value = assetEvidence(row);
+  if (row.coin !== 'USDT' && !feed.exposed?.has(value.key) && !feed.pending.has(value.key) && !inspectAuxiliary(row, uid)) return;
+  const issue = inspectPoolRow(row, uid);
+  if (issue && !issue.retryable) {
+    const field = row.coin === 'USDT' && issue.reason.includes('liability 非零') ? 'liability 非零' : 'coin';
+    return { ...issue, reason: '资产推送 asset.' + field + ' ' + value.label + '，' + issue.reason };
+  }
+  if (issue) feed.gap ??= { ...issue, at: Date.now(), reason: '资产推送 asset.coin ' + value.label + '，' + issue.reason };
+  if (!feed.pending.has(value.key) && feed.pending.size >= 128) {
+    return { reason: '资产推送场所和币种数量超过核验上限', retryable: false };
+  }
+  if (row.coin !== 'USDT' || pooledRow(row)) feed.pooled = true;
+  const prior = feed.pending.get(value.key);
+  // A missing field cannot erase a liability that has not yet reached REST.
+  if (prior) {
+    if (prior.debt !== undefined) value.debt = D.max(prior.debt, value.debt ?? 0).toFixed();
+    if (prior.available !== undefined) value.available = D.min(prior.available, value.available ?? prior.available).toFixed();
+    if (prior.balance !== undefined) value.balance = D.min(prior.balance, value.balance ?? prior.balance).toFixed();
+    if (prior.equity !== undefined) value.equity = D.min(prior.equity, value.equity ?? prior.equity).toFixed();
+    value.initial = D.max(prior.initial, value.initial).toFixed();
+    value.maintenance = D.max(prior.maintenance, value.maintenance).toFixed();
+    if (prior.price !== undefined) value.price = D.max(prior.price, value.price ?? prior.price).toFixed();
+    if (value.debt === prior.debt && value.balance === prior.balance && value.available === prior.available &&
+        value.initial === prior.initial && value.maintenance === prior.maintenance && value.price === prior.price && value.equity === prior.equity) return;
+  }
+  feed.pending.set(value.key, value);
+  feed.version++;
+}
+
+export function checkAssetFeed(link: MakerLink, a: Account, before?: number) {
+  const feed = link.assetFeed, meta = makerBase(a);
+  if (!feed || !meta || meta.assetIssue) return;
+  if (before !== undefined && before !== feed.version) return '读取期间专户资产已更新';
+  let loss = new D(0), extra = new D(0), upkeep = new D(0);
+  for (const [key, pushed] of feed.pending) {
+    const current = meta.assets.get(key);
+    const field = !current ? '资产行' :
+      pushed.debt !== undefined && new D(pushed.debt).gt(current.debt ?? 0) ? 'liability' :
+      pushed.available !== undefined && (current.available === undefined || new D(pushed.available).lt(current.available)) ? 'available_balance' :
+      pushed.balance !== undefined && (current.balance === undefined || new D(pushed.balance).lt(current.balance)) ? 'balance' : '';
+    if (field) return '资产推送 ' + pushed.label + ' ' + field + ' 尚未由 accounts.assets 核实';
+    if (!current) continue;
+    // Mark and PnL may change between frames. Retain the adverse difference
+    // without requiring perpetual exact equality or granting any credit.
+    const price = D.max(pushed.price ?? 0, current.price ?? 0);
+    if (pushed.equity !== undefined && current.equity !== undefined) {
+      loss = loss.plus(D.max(0, new D(current.equity).minus(pushed.equity)).times(price));
+    }
+    extra = extra.plus(D.max(0, new D(pushed.initial).minus(current.initial)).times(price));
+    upkeep = upkeep.plus(D.max(0, new D(pushed.maintenance).minus(current.maintenance)).times(price));
+  }
+  if (feed.pending.size) {
+    const equity = new D(a.equity).minus(loss);
+    const cap = D.min(new D(a.available).minus(loss).minus(extra), equity.minus(a.initialMargin).minus(extra));
+    if (a.maintenanceMargin === undefined || equity.lte(new D(a.maintenanceMargin).plus(upkeep)) || cap.lte(0)) {
+      a.openBlocked ||= '资产推送收紧后专户保证金不足';
+    }
+    a.available = D.max(0, cap).toFixed();
+  }
+  feed.pending.clear();
+  feed.exposed = new Set([...meta.assets].filter(([, row]) => [row.equity, row.balance, row.debt, row.available]
+    .some(value => value && value !== '0')).map(([key]) => key));
+  feed.gap = undefined;
+  feed.pooled = !meta.singleUsdt;
+}
+
 function auxiliaryPush(row: Row, user: string) {
   const issue = inspectAuxiliary(row, user);
   return issue && { ...issue, reason: '单一 USDT 资产推送 asset.coin ' + assetLabel(row.coin) + '，' + issue.reason };
@@ -84,20 +163,26 @@ function observeAsset(prior: AssetNotice | undefined, issue: Pick<AssetNotice, '
   return { at: prior.at, retryable: false, reason: prior.reason + '，随后于 ' + new Date(at).toISOString() + ' 收到' + issue.reason };
 }
 
-export async function connectMaker(open: Open, job: string, binding: string, auditUid?: string): Promise<MakerLink> {
+export async function connectMaker(open: Open, job: string, binding: string, auditUid?: string, prior?: MakerLink): Promise<MakerLink> {
   let link: MakerLink | undefined;
+  const assetFeed = auditUid ? prior?.assetFeed ?? { pending: new Map<string, AssetEvidence>(), version: 0, pooled: false } : undefined;
   let earlyUpdates = 0, earlyAsset: AssetNotice | undefined;
   const { ws, prices } = await open((channel, row, at) => {
     if (link?.notify) return link.notify(channel, row, at);
-    // No batch consumer while subscribing, reconnecting or waiting. Only
-    // a proven zero auxiliary row may leave the private revision untouched.
-    if (channel === 'asset' && auditUid) {
+    // The next full read must cover asset-only activity. Never acknowledge
+    // order/position activity with that read or clear an earlier hard veto.
+    if (channel === 'asset' && auditUid && assetFeed) {
       const primary = row.coin === 'USDT';
-      const issue = primary ? { reason: inspectPrimaryPush(row).issue, retryable: false } : auxiliaryPush(row, auditUid);
+      const multi = pooledRow(row) || assetFeed.pooled;
+      const risk = !multi && primary && inspectPrimaryPush(row).issue;
+      const zero = !primary && !pooledRow(row) ? auxiliaryPush(row, auditUid) : undefined;
+      if (!multi && !primary && !zero) return;
+      const issue = risk ? { reason: risk, retryable: false } :
+        zero && !zero.retryable ? zero : observePool(assetFeed, row, auditUid);
       if (!issue) return;
       if (issue.reason) {
-        if (link) link.idleAssetIssue = observeAsset(link.idleAssetIssue, issue);
-        else earlyAsset = observeAsset(earlyAsset, issue);
+        if (link) link.idleAssetIssue = observeAsset(link.idleAssetIssue ?? assetFeed.gap, issue);
+        else earlyAsset = observeAsset(earlyAsset ?? assetFeed.gap, issue);
       }
     }
     if (link) link.version++;
@@ -106,7 +191,7 @@ export async function connectMaker(open: Open, job: string, binding: string, aud
     throw conflict('CrossEx 私有通道未就绪，请检查权限与连接，未挂单' +
       (earlyAsset ? '，' + new Date(earlyAsset.at).toISOString() + ' ' + earlyAsset.reason : ''));
   });
-  link = { ws, prices, job, binding, version: earlyUpdates, idleAssetIssue: earlyAsset,
+  link = { ws, prices, job, binding, version: earlyUpdates, idleAssetIssue: earlyAsset, assetFeed,
     reconnects: 0, lastGroup: [], close() { ws.close(); prices.close(); } };
   return link;
 }
@@ -139,6 +224,20 @@ function sameDecimal(a: string | null, b: string | null) {
 function sameTerminal(a: Order, b: Order) {
   return a.id === b.id && a.status === b.status && new D(a.filled).eq(b.filled) && sameDecimal(a.average, b.average) &&
     (a.status !== 'REJECT' || (a.rejection === POST_ONLY_REJECTION) === (b.rejection === POST_ONLY_REJECTION));
+}
+
+// After a manual resume the retired socket cannot supply lastGroup. Recover
+// only an intact, already settled pair from this job, never from positions.
+export function settledMakerGroup(job: Job) {
+  const gate = job.lastOrders.find(o => o.venue === 'GATE' && new D(o.filled).gt(0));
+  const batch = gate && makerBatch(gate.text, gate.tif);
+  if (!gate || !batch || batch.mode !== 'maker' || !gate.terminal || gate.reduceOnly || gate.side !== 'BUY' ||
+      (gate.status !== 'FILLED' && gate.status !== 'CANCELLED') || new D(gate.filled).gt(job.done) ||
+      intentSymbol(gate) !== legacyKoruSymbol('GATE')) return [];
+  const hedges = job.lastOrders.filter(o => iocBatch(o.text) === batch.id);
+  if (!hedges.length || hedges.some(o => !o.terminal || o.side !== 'SELL' || o.reduceOnly ||
+      intentSymbol(o) !== legacyKoruSymbol('BINANCE')) || new Set(hedges.map(o => o.id)).size !== hedges.length) return [];
+  return [gate, ...hedges];
 }
 
 // These orders were settled before the transport was replaced. Never apply
@@ -239,7 +338,13 @@ export function makerState(link: MakerLink, book: Book, initialBase: Account, si
     if (changedPosition) throw conflict(changedPosition);
   }
   function checkRest(a: Account, readStart = debits.length) {
-    const ids = makerBase(a)?.positions;
+    const raw = makerBase(a);
+    const ids = raw?.positions;
+    if (checkLate && !raw?.singleUsdt) {
+      assetDisabled = true;
+      funds = undefined;
+      if (raw?.assetIssue && !raw.assetIssue.retryable) blockedByRead ||= raw.assetIssue.reason;
+    }
     for (const v of venues) {
       if (!new D(a.positions[v]).isZero()) bindPosition(v, ids?.[v]);
     }
@@ -263,10 +368,13 @@ export function makerState(link: MakerLink, book: Book, initialBase: Account, si
   // Even a stale or filtered list seen while draining the maker can rule
   // out a later recovery. Do not use it to authorize a hedge or a repost.
   if (checkLate) link.inspectList = (orders, lagging, snapshot) => {
-    if (!completeOpenOrderList(orders)) protocolVeto ||= '专户挂单列表被过滤或分页不完整';
+    if (!completeOpenOrderList(orders)) {
+      protocolVeto ||= '专户挂单列表被过滤或分页不完整';
+      if (link.assetFeed?.pooled || (snapshot && !makerBase(snapshot)?.singleUsdt)) throw conflict(protocolVeto);
+    }
     for (const order of orders) observeReport(order);
     if (!lagging) return;
-    if (!snapshot || !makerBase(snapshot)?.singleUsdt) {
+    if (!snapshot || !verifiedAssets(snapshot)) {
       protocolVeto ||= (snapshot && makerBase(snapshot)?.assetIssue?.reason) || '挂单滞留时缺少专户风险快照';
       throw conflict(protocolVeto);
     }
@@ -305,7 +413,7 @@ export function makerState(link: MakerLink, book: Book, initialBase: Account, si
     settledOrders.set(order.id, order);
   };
   const waiters = new Set<() => void>();
-  let funds: Margin | undefined, assetDisabled = false, streamDisabled = false, orderDisabled = false, external = '', revision = 0;
+  let funds: Margin | undefined, assetDisabled = checkLate && !meta?.singleUsdt, streamDisabled = false, orderDisabled = false, external = '', revision = 0;
   let orderStartRevision = 0;
   let gateAt = 0, shortAt = 0;
   const fullIncrements = new Map<LegacyVenue, { at: number; delta: Decimal; target: Decimal }>();
@@ -610,7 +718,7 @@ export function makerState(link: MakerLink, book: Book, initialBase: Account, si
     signal();
   }
   function rejectAsset(issue: Pick<AssetNotice, 'reason' | 'retryable'>): never {
-    const prior = assetNotice;
+    const prior = assetNotice ?? link.assetFeed?.gap;
     assetNotice = observeAsset(prior, issue);
     protocolVeto ||= assetNotice.reason;
     blockedByRead ||= assetNotice.reason;
@@ -625,6 +733,17 @@ export function makerState(link: MakerLink, book: Book, initialBase: Account, si
     if (channel === 'asset' && closing) return;
     let shouldWake = true;
     try {
+      if (checkLate && channel === 'asset' && link.assetFeed &&
+          (link.assetFeed.pooled || pooledRow(row) || (row.coin !== 'USDT' && auxiliaryPush(row, link.ws.uid)?.retryable))) {
+        const before = link.assetFeed.version;
+        const issue = observePool(link.assetFeed, row, link.ws.uid);
+        if (issue) rejectAsset(issue);
+        if (before === link.assetFeed.version) return;
+        assetDisabled = true;
+        funds = undefined;
+        wake();
+        return;
+      }
       if (checkLate && channel === 'asset' && row.coin !== 'USDT') {
         const issue = auxiliaryPush(row, link.ws.uid);
         if (!issue) return; // Not a USDT balance, a clock tick or a new proof.
@@ -684,7 +803,7 @@ export function makerState(link: MakerLink, book: Book, initialBase: Account, si
         (venue ? venue + ' ' : '') + channelName + '推送字段、原号或成交证据校验失败');
       // A later contradiction must permanently veto an earlier late frame.
       const late = error instanceof LatePush && !streamDisabled && !fault ? error.proof : undefined;
-      if (!fault || fault.late) fault = { at: Date.now(), reason: fault && error instanceof LatePush
+      if (!fault || fault.late) fault = { at: channel === 'asset' && assetNotice ? assetNotice.at : Date.now(), reason: fault && error instanceof LatePush
         ? '复查前再次收到旧推送，' + reason : reason, late };
       invalidate(!late);
       if (changedPosition || external || book.blocked) lost();
@@ -807,6 +926,7 @@ export function makerState(link: MakerLink, book: Book, initialBase: Account, si
   function restrict(a: Account) {
     if (closing) return a;
     if (blockedByRead) return { ...a, openBlocked: blockedByRead };
+    if (link.assetFeed?.pending.size) return { ...a, openBlocked: '专户资产已变化，等待核实全户保证金' };
     let availableAmt = D.min(a.available, readLimit ?? a.available);
     for (const [key, samples] of limits) {
       for (const [at, entry] of samples.values) {
@@ -867,6 +987,7 @@ export function makerState(link: MakerLink, book: Book, initialBase: Account, si
     reports.clear();
   }
   function canReuseBase(now: number, maxAgeMs: number) {
+    if (checkLate && (link.assetFeed?.pending.size || !meta?.singleUsdt || assetDisabled)) return false;
     if (!legacyPair || !available() || changedPosition || external || blockedByRead || uncertainOrigin) return false;
     if (!closing && baseHasOpenOrder) return false;
     if (debits.length !== baseDebitCount) return false;
@@ -1061,7 +1182,7 @@ export function makerState(link: MakerLink, book: Book, initialBase: Account, si
     audit(a: Account) {
       if (closing) return;
       if (blockedByRead) throw conflict(blockedByRead);
-      if (!makerBase(a)?.singleUsdt) throw conflict(makerBase(a)?.assetIssue?.reason ?? '无法核实单一 USDT 资产与专户保证金');
+      if (!verifiedAssets(a)) throw conflict(makerBase(a)?.assetIssue?.reason ?? '无法核实专户保证金');
       revision++;
     },
     debit(q: Quote, risk: MarketHedgeRisk, result: Order) {

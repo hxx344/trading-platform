@@ -666,6 +666,41 @@ for (const timing of ['before-send', 'before-ack', 'before-ack-partial', 'tracki
     : [['LIMIT', '10'], ['MARKET', '10']]);
 });
 
+for (const timing of ['before-ack', 'before-ack-old', 'during-lookup', 'during-lookup-old'] as const) {
+  test('KORU 原生逆价首次撤单前收到同毫秒撤单推送 ' + timing, async t => {
+    t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
+    const f = await exchange(t);
+    await f.start();
+    f.flags.delayedAck = 60;
+    let reads = 0;
+    f.flags.onMaker = o => {
+      if (f.orders.length > 1) { f.fill(o, o.qty); return; }
+      const open = { ...o };
+      f.push('order', o);
+      if (timing.startsWith('before-ack')) f.cancel(o);
+      f.tickers[0].push(bookTicker('9.97', '9.98'));
+      f.flags.shortBid = '9.97';
+      f.publish('BINANCE');
+      f.hooks.lookupReply = row => {
+        if (++reads === 1) {
+          if (timing.startsWith('during-lookup')) f.cancel(o);
+          if (timing.endsWith('-old')) return open;
+        }
+        return row;
+      };
+    };
+    f.flags.onCancel = () => {};
+    await f.service.tick();
+    const s = f.ledger();
+    assert.equal(f.flags.cancels, 0);
+    assert.equal(f.orders.length, 1);
+    assert.equal(s.job?.status, 'paused', s.job?.message);
+    assert.equal(s.job.pending, null);
+    assert.equal(s.job.done, '0');
+    assert.equal(reads, timing.endsWith('-old') ? 2 : 1);
+  });
+}
+
 for (const kind of [
   'clears', 'persistent', 'foreign', 'foreign-symbol', 'no-push', 'wrong-id', 'wrong-time', 'late-fill', 'missing',
   'position', 'risk', 'missing-asset', 'listed-missing-asset', 'venue-first', 'read-error', 'cancel-error',

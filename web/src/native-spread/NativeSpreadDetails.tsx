@@ -7,6 +7,14 @@ import { isDynamicNativeSymbol, normalizeNativeSymbol } from '../../../src/live/
 import { formatNativeLegPosition } from './native-spread-form.ts';
 import { useLiveResource } from '../use-live-resource.ts';
 
+const refreshLabels = {
+  ready: '每 5 秒更新',
+  offline: '网络离线 · 待刷新',
+  paused: '更新已暂停',
+  loading: '刷新中 · 上次数据',
+  error: '刷新失败 · 上次数据',
+};
+
 function timeLabel(at: number | null): string {
   if (!at || !Number.isFinite(at)) return '—';
   return new Date(at).toLocaleTimeString('zh-CN', { timeZone: 'Asia/Shanghai', hour12: false });
@@ -260,7 +268,7 @@ export const NativeSpreadDetails = memo(function NativeSpreadDetails({
       </div>
       <button type="button" className="spread-shortcut ns-switch" onClick={() => focusSpreadSection('native-ticket')}>返回委托</button>
       <div className="ns-head-actions">
-        {data ? <span className="muted">每 5 秒更新 · {timeLabel(data.fetchedAt)} 北京时间</span> : null}
+        {data ? <span className="muted">{refreshLabels[res.status]} · {timeLabel(data.fetchedAt)} 北京时间</span> : null}
         {data && <button type="button" className="spread-shortcut" onClick={() => focusSpreadSection('native-depth')}>
           <ChevronsDown size={15} aria-hidden="true" />盘口深度
         </button>}
@@ -276,7 +284,7 @@ export const NativeSpreadDetails = memo(function NativeSpreadDetails({
 
     {data ? <>
       {oldQuotes && <p className="ns-warning-note" role="status">部分报价较旧，请核对两腿报价时间。</p>}
-      <div className="ns-kpi-grid" data-stale={Boolean(oldQuotes || res.error)}>
+      <div className="ns-kpi-grid" data-stale={res.status !== 'ready' || Boolean(oldQuotes || res.error)}>
         <div className="ns-kpi-card">
           <span>开仓毛价差 <span className="ns-formula">（空买一 − 多卖一）</span></span>
           <strong className={toneOf(data.pair.openSpreadPct)}>{formatSpreadPct(data.pair.openSpreadPct)}</strong>

@@ -276,3 +276,43 @@ test('原生跨所工作区定位保留委托草稿，盘口缺档与切换标�
   await page.getByText(/读取标的详情失败/).waitFor();
   assert.equal(await legs.count(), 0);
 });
+
+test('原生跨所断网保留旧价差，等恢复请求返回再显示正常更新', async t => {
+  const browser = await launchBrowser();
+  t.after(() => browser.close());
+  const site = await serve(t, () => ({ shell: () => ({ modules: { nativeSpread: true }, monitor: {} }) }));
+  const page = await openPage(t, browser, site, mobile);
+  await page.route('**/api/native-spread/state', route => json(route, {
+    venues, rules: [], portfolio: portfolio('0', []), jobs: [], transport: 'simulated', error: null,
+  }));
+  await page.route('**/api/native-spread/symbols', route => json(route, { symbols: [symbol] }));
+  const recovery = Promise.withResolvers();
+  let recovering = false;
+  await page.route('**/api/native-spread/details*', async route => {
+    const data = details();
+    if (recovering) {
+      await recovery.promise;
+      data.pair.openSpreadPct = '0.2';
+    }
+    return json(route, data);
+  });
+  await page.goto(site.origin + '/#/native-spread/BTCUSDT/binance/bybit');
+  const panel = page.locator('#native-details');
+  const check = async (label, stale, spread) => {
+    await panel.getByText(label).waitFor();
+    assert.equal(await panel.locator('.ns-kpi-grid').getAttribute('data-stale'), String(stale));
+    assert.equal(await panel.locator('.ns-kpi-card strong').first().innerText(), spread);
+  };
+  await check('每 5 秒更新', false, '+0.1000%');
+  await page.context().setOffline(true);
+  await check('网络离线 · 待刷新', true, '+0.1000%');
+  recovering = true;
+  await page.context().setOffline(false);
+  try {
+    await check('刷新中 · 上次数据', true, '+0.1000%');
+  } finally {
+    recovery.resolve();
+  }
+  await check('每 5 秒更新', false, '+0.2000%');
+  await layout(page, 'offline-recovered', panel);
+});

@@ -15,15 +15,13 @@ import {
   resolveMakerLeg,
   resolvePair,
 } from './pair.ts';
-import type { Margin, Pricing } from './pricing.ts';
+import { marketIssue, quoteErrors, type Margin, type Pricing } from './pricing.ts';
 import { isMakerMode, type Account, type PairConfig, type Plan } from './types.ts';
 
 export const D = Decimal.clone({ precision: 64 });
 const RESERVE_RATE = new D('0.00075');
 const down = (v: Decimal, step: string) => v.div(step).floor().times(step);
 const up = (v: Decimal, step: string) => v.div(step).ceil().times(step);
-const stale = (at: number, now: number, ttl: number) =>
-  !Number.isSafeInteger(at) || at <= 0 || at > now + 1000 || now >= at + ttl;
 
 export function commonStep(a: string, b: string) {
   let x = new D(a), y = new D(b);
@@ -126,18 +124,6 @@ function legMargin(
     positionIM: positionIM.toFixed(8),
     positionMM: positionMM.toFixed(8),
   };
-}
-
-function legQuoteErrors(q: Quote, label: string, now: number, opening: boolean): string[] {
-  const issues: string[] = [];
-  if (q.error) issues.push(q.error);
-  if (!q.bid || !q.ask || stale(q.at, now, 6000)) issues.push('盘口缺失或过期');
-  if (!q.rule || stale(q.ruleAt, now, 30_000)) issues.push('规则缺失或过期');
-  if (!q.mark || stale(q.markAt, now, 12_000)) issues.push('标记价缺失或过期');
-  if (opening && (q.capacityError || stale(q.capacityAt, now, 6000))) {
-    issues.push(q.capacityError ?? '开仓容量过期');
-  }
-  return issues.map(s => `${label} ${s}`);
 }
 
 function minQty(rule: Rule, price: Decimal, opening: boolean): Decimal {
@@ -269,10 +255,11 @@ export function computePairPricing(
 
   if (plan.dividendMandate?.nativeA && qA.bookSpec?.native !== plan.dividendMandate.nativeA)
     result.errors.push('原生合约与除息授权不一致');
-  result.errors.push(...legQuoteErrors(qA, labelA, now, opening), ...legQuoteErrors(qB, labelB, now, opening));
+  quoteErrors(qA, now, opening, result, labelA);
+  quoteErrors(qB, now, opening, result, labelB);
   if (result.errors.length) return result;
   if (Math.abs(qA.at - qB.at) > 2000) {
-    result.errors.push('两腿盘口时间差超过 2 秒');
+    marketIssue(result, '两腿盘口时间差超过 2 秒');
     return result;
   }
   if (plan.mode === 'rpi' && qMaker.rule && qMaker.rule.supportRpi !== true) {
@@ -408,8 +395,8 @@ export function computePairPricing(
   const levelsB = sideB === 'BUY' ? qB.asks : qB.bids;
   const fillA = walkBook(levelsA, nextA);
   const fillB = nextB.gt(0) ? walkBook(levelsB, nextB) : null;
-  if (!fillA) result.errors.push(`${labelA} 盘口深度不足以覆盖 ${nextA.toFixed()} 股`);
-  if (!fillB && nextB.gt(0)) result.errors.push(`${labelB} 盘口深度不足以覆盖 ${nextB.toFixed()} 股`);
+  if (!fillA) marketIssue(result, `${labelA} 盘口深度不足以覆盖 ${nextA.toFixed()} 股`);
+  if (!fillB && nextB.gt(0)) marketIssue(result, `${labelB} 盘口深度不足以覆盖 ${nextB.toFixed()} 股`);
 
   const slip = new D(plan.slippageBps).div(10_000);
   let limitA = sideA === 'BUY'
@@ -479,13 +466,13 @@ export function computePairPricing(
   if ((!makerMode || makerLeg === 'B') && fillA) {
     const reqA = sideA === 'BUY' ? up(fillA.last, qA.rule.tick) : down(fillA.last, qA.rule.tick);
     if (sideA === 'BUY' ? reqA.gt(limitA) : reqA.lt(limitA)) {
-      result.errors.push(`${labelA} 吃单滑点超出 ${plan.slippageBps} bp 上限`);
+      marketIssue(result, `${labelA} 吃单滑点超出 ${plan.slippageBps} bp 上限`);
     }
   }
   if ((!makerMode || makerLeg === 'A') && fillB) {
     const reqB = sideB === 'BUY' ? up(fillB.last, qB.rule.tick) : down(fillB.last, qB.rule.tick);
     if (sideB === 'BUY' ? reqB.gt(limitB) : reqB.lt(limitB)) {
-      result.errors.push(`${labelB} 吃单滑点超出 ${plan.slippageBps} bp 上限`);
+      marketIssue(result, `${labelB} 吃单滑点超出 ${plan.slippageBps} bp 上限`);
     }
   }
 
@@ -671,7 +658,7 @@ export function computePairPricing(
     }
   }
   if (koreaPair(pair)) {
-    if (Math.abs(qA.markAt - qB.markAt) > 2000) result.errors.push('两腿标记价时间差超过 2 秒');
+    if (Math.abs(qA.markAt - qB.markAt) > 2000) marketIssue(result, '两腿标记价时间差超过 2 秒');
     const maxFirst = plan.korea?.maxNakedUsd;
     if (maxFirst && (!fxA || !fxB || (makerLeg === 'A' ? nextA.mul(worstPxA).mul(fxA)
       : nextB.mul(worstPxB).mul(fxB)).gt(maxFirst))) {
@@ -693,7 +680,8 @@ export function computePairPricing(
   // 预览和执行仅能在价差是唯一阻断项时等待，不能掩盖滑点、额度或保证金错误。
   if (spreadIssue) {
     result.waitForSpread = result.errors.length === 0;
-    result.errors.push(spreadIssue);
+    if (koreaPair(pair)) result.errors.push(spreadIssue);
+    else marketIssue(result, spreadIssue);
   }
   return result;
 }

@@ -270,6 +270,8 @@ export interface Intent {
   text: string;
 }
 export interface Order extends Intent {
+  /** Only populated by exact FOK lookup, never inferred from a missing refusal message. */
+  confirmedFokMiss?: true;
   rejection?: string;
   rejectionCode?: string;
   id: string;
@@ -516,6 +518,7 @@ export interface BalancePreview {
   account: Account;
 }
 export interface Job {
+  openRetry?: { done: string; attempts: number; version?: number };
   hedgeCheck?: { beforeA: string; beforeB: string; maxA: string; targetB: string; capped?: boolean; firstAt?: number };
   chaseCount?: number;
   exitTriggered?: boolean;

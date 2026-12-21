@@ -61,14 +61,32 @@ function quoteStaticErrors(q: Quote, opening: boolean): string[] {
   if (opening && q.capacityError) issues.push(q.capacityError);
   return issues.map(s => q.venue + ' ' + s);
 }
-function quoteErrors(q: Quote, now: number, opening: boolean): string[] {
+// Count at the source. A second, non-market error always vetoes the wait.
+const temporary = new WeakMap<Pricing, number>();
+export function marketIssue(result: Pricing, message: string) {
+  temporary.set(result, (temporary.get(result) ?? 0) + 1);
+  result.errors.push(message);
+}
+export function onlyMarketIssues(result: Pricing) {
+  return result.errors.length > 0 && temporary.get(result) === result.errors.length;
+}
+export function quoteErrors(q: Quote, now: number, opening: boolean, result?: Pricing, label: string = q.venue): string[] {
   const issues: string[] = [];
-  if (q.error) issues.push(q.error);
-  if (!q.bid || !q.ask || stale(q.at, now, 6000)) issues.push('盘口缺失或过期');
-  if (!q.rule || stale(q.ruleAt, now, 30_000)) issues.push('规则缺失或过期');
-  if (!q.mark || stale(q.markAt, now, 12_000)) issues.push('标记价缺失或过期');
-  if (opening && (q.capacityError || stale(q.capacityAt, now, 6000))) issues.push(q.capacityError ?? '开仓容量过期');
-  return issues.map(s => q.venue + ' ' + s);
+  const expired = (at: number) => Number.isSafeInteger(at) && at > 0 && at <= now;
+  const add = (msg: string, retry?: boolean) => {
+    const message = label + ' ' + msg;
+    if (!result) issues.push(message);
+    else if (retry && !q.halted) marketIssue(result, message);
+    else result.errors.push(message);
+  };
+  if (q.error) add(q.error, q.bookUnavailable);
+  if (!q.bid || !q.ask || stale(q.at, now, 6000)) add('盘口缺失或过期', q.bookUnavailable || (!!q.bid && !!q.ask && expired(q.at)));
+  if (!q.rule || stale(q.ruleAt, now, 30_000)) add('规则缺失或过期', !!q.rule && expired(q.ruleAt));
+  if (!q.mark || stale(q.markAt, now, 12_000)) add('标记价缺失或过期', !!q.mark && expired(q.markAt));
+  if (opening && (q.capacityError || stale(q.capacityAt, now, 6000))) {
+    add(q.capacityError ?? '开仓容量过期', q.capacityUnavailable || (!q.capacityError && expired(q.capacityAt)));
+  }
+  return issues;
 }
 function expires(q: Quote, opening: boolean): number {
   return Math.min(q.at + 6000, q.ruleAt + 30_000, q.markAt + 12_000, opening ? q.capacityAt + 6000 : Infinity);
@@ -180,7 +198,7 @@ function limits(result: Pricing, plan: Plan, buy: Fill, sell: Fill, buyTick: str
   maxBuy: Decimal, minSell: Decimal): boolean {
   const requiredBuy = up(buy.last, buyTick), requiredSell = down(sell.last, sellTick);
   if (requiredBuy.gt(maxBuy) || requiredSell.lt(minSell)) {
-    result.errors.push('单腿滑点上限内的深度不足');
+    marketIssue(result, '单腿滑点上限内的深度不足');
     return false;
   }
   const ratio = new D(1).plus(new D(plan.spreadBps).div(10000));
@@ -287,13 +305,13 @@ export function marketHedgeSize(q: Quote, plan: Plan, unhedged: string): string 
 
 function makerLimits(result: Pricing, market: Market, plan: Plan, depth: Fill | null, slipLimit: Decimal, pace?: MakerPace) {
   if (!depth) {
-    result.errors.push('对冲盘口深度不足以覆盖整批');
+    marketIssue(result, '对冲盘口深度不足以覆盖整批');
     return;
   }
   const { gate, short } = market, opening = plan.action === 'open';
   const last = (opening ? down : up)(depth.last, short.rule!.tick);
   if (opening ? last.lt(slipLimit) : last.gt(slipLimit)) {
-    result.errors.push('对冲腿滑点上限内的深度不足');
+    marketIssue(result, '对冲腿滑点上限内的深度不足');
     return;
   }
   const maker = makerTarget(gate, plan, makerGateBound(gate, plan, last), pace);
@@ -310,7 +328,7 @@ function makerLimits(result: Pricing, market: Market, plan: Plan, depth: Fill | 
   }
   const hedge = new D(makerHedgeLimit(short, plan, maker.toFixed(), slipLimit.toFixed()));
   if (opening ? last.lt(hedge) : last.gt(hedge)) {
-    result.errors.push('对冲腿保护价内的深度不足');
+    marketIssue(result, '对冲腿保护价内的深度不足');
     return;
   }
   result.gateLimit = maker.toFixed();
@@ -552,7 +570,7 @@ export function computePricing(market: Market, plan: Plan, account: Account | nu
   let below = false;
   if (maker) {
     if (!venueMismatch) makerLimits(result, market, plan, opening ? shortSell : shortBuy, opening ? minSell : maxBuy);
-  } else if (!buyer || !seller) post.push('所选方向盘口深度不足以覆盖整批');
+  } else if (!buyer || !seller) marketIssue(result, '所选方向盘口深度不足以覆盖整批');
   else below = limits(result, plan, buyer, seller, buy.rule!.tick, sell.rule!.tick, maxBuy, minSell);
   checkMargin(result, market, plan, account, remaining, prior);
   return finish(below);
@@ -560,11 +578,16 @@ export function computePricing(market: Market, plan: Plan, account: Account | nu
 
 export function evaluatePricing(base: PricingBase, market: Market, account: Account | null, now: number): Pricing {
   const { gate, short } = market;
-  const errors = [...quoteErrors(gate, now, base.opening), ...quoteErrors(short, now, base.opening)];
+  const result = { ...base.pricing, errors: [] as string[], waitForSpread: false };
+  const { errors } = result;
+  quoteErrors(gate, now, base.opening, result);
+  quoteErrors(short, now, base.opening, result);
   const seg = baseSegments.get(base);
   if (seg) {
+    const depth = temporary.get(base.pricing);
+    if (depth) temporary.set(result, (temporary.get(result) ?? 0) + depth);
     if (seg.venueMismatch) errors.push('行情与委托组合不一致');
-    if (Math.abs(gate.at - short.at) > 2000) errors.push('两腿盘口时间差超过 2 秒');
+    if (Math.abs(gate.at - short.at) > 2000) marketIssue(result, '两腿盘口时间差超过 2 秒');
     if (account && stale(account.at, now, 6000)) errors.push('账户现场已过期');
     errors.push(...seg.post);
   } else {
@@ -575,12 +598,11 @@ export function evaluatePricing(base: PricingBase, market: Market, account: Acco
     if (account && stale(account.at, now, 6000)) errors.push('账户现场已过期');
     errors.push(...base.staticErrors.slice(index));
   }
-  let waitForSpread = false;
   if (base.belowSpread) {
-    waitForSpread = errors.length === 0;
-    errors.push('最坏成交价差低于最低价差');
+    result.waitForSpread = errors.length === 0;
+    marketIssue(result, '最坏成交价差低于最低价差');
   }
-  return { ...base.pricing, errors, waitForSpread };
+  return result;
 }
 
 export function pricePlan(market: Market, plan: Plan, now: number, account: Account | null, done = '0', base = '0'): Pricing {

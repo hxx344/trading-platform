@@ -10,6 +10,8 @@ import { isTradingVenue, usesQueuePricing, type LegacyVenue, type Plan, type Ven
 
 const endpoint = 'wss://api.gateio.ws/ws/crossex/public';
 const DEFAULT_SYMBOLS = ['GATE_FUTURE_KORU_USDT', 'BINANCE_FUTURE_KORU_USDT', 'OKX_FUTURE_KORU_USDT'];
+export class MarketMoved extends Error {}
+
 function channelsFor(symbols: readonly string[]): Map<string, string[]> {
   const unique = [...new Set(symbols)].filter(symbol => isTradingVenue(parseSymbolInfo(symbol)?.venue));
   if (!unique.length) return new Map();
@@ -135,7 +137,9 @@ export function executionPrices(
   function latest(q: Quote, opening: boolean) {
     const live = quote(q, opening);
     if (live && live.at >= q.at) return live;
-    if (pushed.has(q) || !currentSpec(q)) throw new Error('CrossEx 执行盘口已失效');
+    if (q.bookUnavailable) return q; // Preserve the failed quote for preflight. It cannot pass pricing.
+    if (!currentSpec(q)) throw new Error('CrossEx 执行盘口已失效');
+    if (pushed.has(q)) throw new MarketMoved('CrossEx 执行盘口已失效');
     return q;
   }
   connect();
@@ -181,7 +185,7 @@ export function executionPrices(
         const key = keyOf(q);
         const depth = books.get(key), mark = marks.get(key);
         if (depth !== pushed.get(q) || mark?.mark !== q.mark || expired(q.at, Date.now(), 1000)) {
-          throw new Error('CrossEx 执行盘口已变化');
+          throw new MarketMoved('CrossEx 执行盘口已变化');
         }
       }
     },

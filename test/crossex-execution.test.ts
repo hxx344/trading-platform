@@ -139,7 +139,8 @@ async function fixture(t: TestContext, extraOpts: Partial<ServiceOptions> = {}) 
   };
   const start = async (partial: Partial<Plan> = {}) => {
     const { previewId } = await service.preview({ ...plan, ...partial }, subject);
-    return send('start', { previewId });
+    return send('start', { previewId, ...(partial.mode ? { mode: partial.mode } : {}),
+      ...(partial.makerLeg ? { makerLeg: partial.makerLeg } : {}) });
   };
   const tick = async (ms = 0) => { flags.now += ms; await service.tick(); };
   const setup = async (value: typeof credentials | null) =>
@@ -338,7 +339,138 @@ test('CrossEx 等价差 24 小时后首次达标不得发单，恢复后获得�
   f.flags.stale = true;
   await f.tick(15000);
   assert.equal(f.orders.length, 2);
-  assert.equal((await f.read()).job!.status, 'paused');
+  assert.match((await f.read()).job!.message, /自动复查/);
+  f.flags.stale = false;
+  await f.tick(14999);
+  assert.equal(f.orders.length, 2);
+  await f.tick(1);
+  assert.equal(f.orders.length, 4);
+  assert.equal((await f.read()).job!.done, '30');
+});
+
+test('KORU 分批开仓相同进度共享复查上限，人工续行与真实配对进度才重计', async t => {
+  const f = await fixture(t);
+  await f.start({ intervalSec: 1 });
+  const expiry = (await f.read()).job!.validUntil;
+  for (const [i, seconds] of [1, 2, 4, 8, 15, 30, 30, 30].entries()) {
+    f.flags.stale = !(i % 2);
+    if (!f.flags.stale) f.flags.onAccount = async () => { throw new ReadFailure('offline', false, true); };
+    await f.tick();
+    f.flags.onAccount = undefined;
+    const job = (await f.read()).job!;
+    assert.equal(job.status, 'running', job.message);
+    assert.equal(job.nextAt, f.flags.now + seconds * 1000);
+    assert.equal(job.validUntil, expiry);
+    assert.equal(job.openRetry?.attempts, i + 1);
+    f.flags.now = job.nextAt!;
+  }
+  f.flags.stale = true;
+  await f.tick();
+  assert.match((await f.read()).job!.message, /复查已达上限/);
+  f.flags.stale = false;
+  await f.tick(60_000);
+  assert.equal(f.orders.length, 0);
+  await f.control('resume');
+  for (let i = 1; i <= 3; i++) {
+    f.flags.stale = true;
+    await f.tick(1000);
+    assert.match((await f.read()).job!.message, /1\/8/);
+    f.flags.stale = false;
+    await f.tick(1000);
+    assert.equal((await f.read()).job!.done, String(i * 15));
+  }
+  assert.equal((await f.read()).job!.status, 'completed');
+  assert.equal(f.orders.length, 6);
+});
+
+test('KORU 分批开仓复查期间的人工控制、抢占、重启和风控变化均禁止恢复下单', async t => {
+  for (const action of ['pause', 'stop', 'kill', 'restart', 'expire', 'margin', 'foreign', 'auth', 'unknown'] as const) {
+    const f = await fixture(t);
+    await f.start();
+    f.flags.stale = true;
+    await f.tick();
+    assert.match((await f.read()).job!.message, /自动复查/);
+    f.flags.stale = action === 'margin';
+    if (action === 'pause' || action === 'stop') await f.control(action);
+    if (action === 'kill') f.service.preemptInFlight();
+    if (action === 'restart') f.restart();
+    if (action === 'expire') f.flags.now += 86_400_000;
+    if (action === 'margin') f.a.available = '0';
+    if (action === 'foreign') f.a.positions.GATE = '1';
+    if (action === 'auth' || action === 'unknown') f.flags.onAccount = async () => {
+      throw new ReadFailure('读取超时或连接异常', action === 'auth');
+    };
+    await f.tick(15000);
+    f.flags.onAccount = undefined;
+    await f.tick(60_000);
+    assert.equal(f.orders.length, 0, action);
+    assert.equal((await f.read()).job!.status, action === 'stop' ? 'stopped' : 'paused', action);
+  }
+});
+
+test('KORU 分批开仓仅原号核实的 FOK 零成或明确流动性拒绝重算，未知写入与不明终态不重发', async t => {
+  for (const mode of ['zero', 'liquidity', 'unclassified', 'noAck', 'missing', 'single']) {
+    let reserved = 0;
+    const f = await fixture(t, { checkL205(input) {
+      if (input.reserve) { reserved++; return () => { reserved--; }; }
+    } });
+    await f.start({ intervalSec: 1, ...(mode === 'single' ? { qty: '15' } : {}) });
+    f.flags.gateFill = '0';
+    f.flags.missing = mode === 'missing';
+    f.flags.unknown = mode === 'noAck';
+    if (mode !== 'unclassified') f.flags.lookup = o => ({ ...o, confirmedFokMiss: true });
+    if (mode === 'liquidity') f.flags.onBeforePlace = async () => { throw new OrderRejected('流动性不足', false, true); };
+    await f.tick();
+    const wait = (await f.read()).job!;
+    assert.equal(wait.done, '0');
+    assert.equal(wait.batches, 0);
+    const allowed = mode === 'zero' || mode === 'liquidity';
+    assert.equal(wait.status, allowed ? 'running' : mode === 'missing' ? 'review' : 'paused', mode + wait.message);
+    if (mode !== 'missing') assert.equal(reserved, 0);
+    f.flags.gateFill = '';
+    f.flags.unknown = false;
+    f.flags.onBeforePlace = f.flags.lookup = undefined;
+    const before = f.orders.length;
+    await f.tick(1000);
+    assert.equal(f.orders.length, before + (allowed ? 2 : 0), mode);
+    assert.equal((await f.read()).job!.done, allowed ? '15' : '0');
+    assert.equal(new Set(f.orders.map(o => o.text)).size, f.orders.length);
+  }
+});
+
+test('KORU 分批开仓双 FOK 查单超时仅重查同一受理号，核不清保持待核', async t => {
+  for (const fail of [1, 3]) {
+    const f = await fixture(t);
+    await f.start();
+    const ids: string[] = [];
+    f.flags.reads.lookup = async (intent, id) => {
+      const o = f.orders.find(x => x.text === intent.text)!;
+      if (intent.venue === 'GATE') {
+        ids.push(id!);
+        if (ids.length <= fail) throw new ReadFailure('offline', false, true);
+      }
+      return o;
+    };
+    await f.tick();
+    const job = (await f.read()).job!;
+    assert.deepEqual(ids, Array(Math.min(fail + 1, 3)).fill('1'));
+    assert.equal(job.status, fail === 1 ? 'running' : 'review');
+    assert.equal(f.orders.length, fail === 1 ? 2 : 1);
+    assert.equal(job.pending?.text, fail === 1 ? undefined : f.orders[0].text);
+  }
+});
+
+test('KORU 分批开仓切到空腿 Maker 也按原间隔复查旧盘，核清后只对冲一批', async t => {
+  const f = await fixture(t);
+  await f.start({ mode: 'maker', makerLeg: 'B' });
+  f.flags.stale = true;
+  await f.tick();
+  assert.match((await f.read()).job!.message, /自动复查/);
+  assert.equal(f.orders.length, 0);
+  f.flags.stale = false;
+  await f.tick(15000);
+  assert.deepEqual(f.orders.map(o => o.venue), ['BINANCE', 'GATE']);
+  assert.equal((await f.read()).job!.done, '15');
 });
 
 test('CrossEx 凭据撤销、账户锁被其他实例持有和换 UID 都不能续发，停用释放锁', async t => {

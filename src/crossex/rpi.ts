@@ -8,6 +8,8 @@ import type { Runtime } from './execution.ts';
 import { D, matched, requireCurrent, requireOwned, requirePlan } from './guards.ts';
 import { conflict, emptyEvidence, venues, type Ledger } from './ledger.ts';
 import { makerState, MAX_MAKER_RECONNECTS } from './maker-state.ts';
+import { MarketMoved } from './maker-market.ts';
+import { splitKoruOpen } from './open-retry.ts';
 import type { Market, Quote } from './market.ts';
 import { intentSymbol, isLegacyVenue, legacyKoruSymbol } from './pair.ts';
 import { canReconnect, privateFailureMessage } from './private-stream.ts';
@@ -520,6 +522,10 @@ export async function readAccountAfterSettled(
     try {
       account = await client.account();
     } catch (error) {
+      const job = rt.book.state.job;
+      if (!last && i < 2 && error instanceof ReadFailure && error.transient && job?.status === 'running' &&
+          splitKoruOpen(job.plan) && !job.pending && !job.ioc && !job.pendingHedge &&
+          matched(rt.book.state.owned, job.plan.short) && !rt.stopping()) continue;
       if (error instanceof TerminalOpenOrdersError) {
         if (error.uid !== uid) throw conflict('账户身份不符');
         if (classifyOpenOrders(error.openOrders, null, null, settledMap, rt.now()) === 'stale-settled') {
@@ -567,12 +573,22 @@ async function confirmedAccount(
   const positionDelays = [0, 150, 350] as const;
   let posAttempt = 0;
   let staleAttempt = 0;
+  let networkAttempt = 0;
   while (posAttempt < positionDelays.length) {
     const debitStart = beforeRead?.();
     let a: Account;
     try {
       a = await liveAccount(rt, maker, check ? acc => check(acc, debitStart) : undefined, settled, requireAllSymbols);
     } catch (error) {
+      // Only retry an idle read. Never delay withdrawal of a live order.
+      const current = rt.book.state.job;
+      if (!maker && current?.status === 'running' && !current.pending && !current.ioc &&
+          error instanceof ReadFailure && error.transient && splitKoruOpen(current.plan) &&
+          networkAttempt < 2 && !rt.stopping()) {
+        await rt.pause(++networkAttempt * 250);
+        if (rt.stopping() || rt.book.state.job?.status !== 'running') throw error;
+        continue;
+      }
       if (error instanceof StaleSettledOpenOrderError) {
         staleAttempt++;
         if (staleAttempt >= SETTLE_OPEN_ORDER_DELAYS.length || rt.stopping()) {
@@ -607,11 +623,14 @@ async function confirmedAccount(
 
 export interface MakerOutcome {
   pause: boolean;
+  marketMiss?: boolean;
   message: string;
   retryAfterMs?: number;
 }
 
-class PauseMaker extends Error {}
+class PauseMaker extends Error {
+  marketMiss = false;
+}
 type WithdrawKind = 'none' | 'adverse' | 'chase' | 'ttl' | 'risk' | 'stop' | 'disconnect' | 'dust' | 'lost';
 
 export async function executeMaker(rt: Runtime, initialPrice: Pricing, initialGuard: () => void, initialBase: Account, initialBasis: Market): Promise<MakerOutcome> {
@@ -630,6 +649,7 @@ export async function executeMaker(rt: Runtime, initialPrice: Pricing, initialGu
   const batchStartDone = new D(job.done);
   const queuePricing = usesQueuePricing(plan);
   const openRecovery = usesKoruOpenRecovery(plan);
+  const split = splitKoruOpen(plan);
   let firstPlacedAt: number | undefined, previousPrice: string | undefined;
   let catchUp = false;
   // 分时计划留出排队窗口。只按已核实的双腿成交比例延长，最多延长一个核仓周期。
@@ -1523,7 +1543,9 @@ export async function executeMaker(rt: Runtime, initialPrice: Pricing, initialGu
       return { final, withdrawing, withdrawReason, placedAt, hadFill };
     } catch (error) {
       if (error instanceof OrderRejected && !book.state.job?.pending && !book.state.job?.ioc && matched(book.state.owned, plan.short)) {
-        throw new PauseMaker(error.message);
+        const pause = new PauseMaker(error.message);
+        pause.marketMiss = error.marketMiss && !withdrawing && !orderActive;
+        throw pause;
       }
       if (error instanceof PauseMaker && !book.state.job?.pending && !book.state.job?.ioc && matched(book.state.owned, plan.short)) {
         throw error;
@@ -1688,7 +1710,8 @@ export async function executeMaker(rt: Runtime, initialPrice: Pricing, initialGu
     let lastWithdrawReason: WithdrawKind = 'none';
     let lastWasEntryBounce = false;
     let preSendRetries = 0;
-    type GuardCause = { kind: 'reprice' } | { kind: 'pause'; message: string } | { kind: 'conflict'; error: unknown };
+    let deferredReprices = 0;
+    type GuardCause = { kind: 'reprice'; marketOnly?: boolean } | { kind: 'pause'; message: string } | { kind: 'conflict'; error: unknown };
     const guardState: { cause?: GuardCause } = {};
     const readGuardCause = (): GuardCause | undefined => guardState.cause;
 
@@ -1817,6 +1840,13 @@ export async function executeMaker(rt: Runtime, initialPrice: Pricing, initialGu
           const at = now();
           quotePace = pace(at);
           const result = priceMakerOrder(adjustMarketCapacity(snapshot), plan, at, account, book.state.job!.done, job.startOwned ?? '0', batchLeft.toFixed(), quotePace);
+          if (split && result.kind === 'error' && [snapshot.gate, snapshot.short].some(q => q.bookUnavailable || q.capacityUnavailable)) {
+            requirePlan(book.state, account, plan, at, book.state.job!.done, job.startOwned ?? '0');
+            if ([snapshot.gate, snapshot.short].every(q => q.rule && q.mark && !q.halted &&
+                (!q.error || q.bookUnavailable) && (!q.capacityError || q.capacityUnavailable))) {
+              return { kind: 'wait-market', reason: '等待盘口或开仓容量重新读取' } as const;
+            }
+          }
           if (queuePricing && result.kind === 'ready' && (snapshot.short.at < adverseAt ||
               link?.prices.adverseAt(plan, result.pricing.gateLimit!, snapshot.short.at) !== undefined)) {
             return { kind: 'wait-market', reason: '等待对冲深度更新' } as const;
@@ -1962,8 +1992,8 @@ export async function executeMaker(rt: Runtime, initialPrice: Pricing, initialGu
               throw conflict('挂单前盘口已更新，已暂停');
             }
             link?.prices.guard(readySnapshot.gate, readySnapshot.short);
-          } catch {
-            guardState.cause = { kind: 'reprice' };
+          } catch (error) {
+            guardState.cause = { kind: 'reprice', marketOnly: error instanceof MarketMoved };
             throw new PauseMaker('挂单前盘口已更新，已暂停');
           }
           if (fast && readyRevision !== undefined && fast.revision !== readyRevision) {
@@ -1990,14 +2020,30 @@ export async function executeMaker(rt: Runtime, initialPrice: Pricing, initialGu
       let step: Awaited<ReturnType<typeof runSingleOrder>>;
       try {
         const guard = () => {
-          nextGuard!();
+          try { nextGuard!(); }
+          catch (error) {
+            if (!continuingBatch && split && error instanceof MarketMoved) {
+              guardState.cause = { kind: 'reprice', marketOnly: true };
+              throw new PauseMaker('临发盘口已变化');
+            }
+            throw error;
+          }
           if (queuePricing && link?.prices.adverseAt(plan, nextPricing!.gateLimit!, nextBasis!.short.at) !== undefined) {
-            guardState.cause = { kind: 'reprice' };
+            guardState.cause = { kind: 'reprice', marketOnly: true };
             throw new PauseMaker('等待 Binance 对冲深度更新');
           }
         };
         step = await runSingleOrder(nextPricing!, nextBasis!, nextBase!, guard, continuingBatch);
       } catch (error) {
+        if (split && !continuingBatch && error instanceof PauseMaker &&
+            (error.marketMiss || readGuardCause()?.kind === 'reprice') &&
+            !book.state.job?.pending && !book.state.job?.ioc && !book.state.inBatch) {
+          fast?.guard();
+          if (!interrupted() && !stopBatch) {
+            return { pause: true, marketMiss: true, message: error.marketMiss ? error.message : '临发盘口已变化' };
+          }
+          throw error;
+        }
         if (!continuingBatch && error instanceof PauseMaker && readGuardCause()?.kind === 'reprice' &&
             !book.state.job?.pending && !book.state.job?.ioc && !book.state.inBatch && matched(book.state.owned, plan.short)) {
           return { pause: false, message: '等待 Binance 对冲深度更新', retryAfterMs: 500 };
@@ -2006,6 +2052,16 @@ export async function executeMaker(rt: Runtime, initialPrice: Pricing, initialGu
           const cause = readGuardCause();
           if (cause?.kind === 'conflict') throw cause.error;
           const clean = !book.state.job?.pending && !book.state.job?.ioc && matched(book.state.owned, plan.short);
+          if (split && clean && !interrupted() && !stopBatch && !recoveryVeto && !cooldowns &&
+              ((cause?.kind === 'reprice' && cause.marketOnly && preSendRetries >= 3) ||
+                (error instanceof PauseMaker && error.marketMiss)) && deferredReprices < 3) {
+            // Stay inside the same batch and keep its position, touch, quota and time limits.
+            await sleepBatch(1000 * (2 ** deferredReprices++));
+            lastWasEntryBounce = false;
+            lastHadFill = false;
+            lastWithdrawReason = 'risk'; // force a new account read
+            continue;
+          }
           if (clean && cause?.kind === 'reprice' && preSendRetries < 3 &&
               !disconnected && !rt.stopping() && !stopBatch && book.state.job?.status === 'running') {
             preSendRetries++;

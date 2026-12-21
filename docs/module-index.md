@@ -9,7 +9,7 @@
 | 任何页面（新模块页面、已有页面改版） | [docs/frontend.md](frontend.md)《页面开发规则》 |
 | 新模块接入、范围与决策 | [docs/plan.md](plan.md) |
 | 执行器语义 | [docs/executor.md](executor.md) |
-| CrossEx 暂停后修改开平仓参数、KORU 普通 Maker 开平仓排位、Binance 原生一档保护撤单、开仓撤单期间的零成交旧活单复查、跟踪核仓时挂单列表提前返回撤单终态、分批开仓撤单查无与满成并发 | [docs/crossex.md](crossex.md) |
+| CrossEx 暂停后修改开平仓参数、KORU 普通 Maker 开平仓排位、Binance 原生一档保护撤单、开仓撤单期间的零成交旧活单复查、跟踪核仓时挂单列表提前返回撤单终态、分批开仓撤单查无与满成并发、KORU 分批开仓暂停条件与自动复查 | [docs/crossex.md](crossex.md) |
 | ASTER 配对整体下线（v0.244.0：划转、ADL、拆单、导入与配置兼容、回滚；原说明归档） | [docs/pair-removal.md](pair-removal.md)，归档 [docs/archive/aster-pairs.md](archive/aster-pairs.md)、[docs/archive/aster-unwind.md](archive/aster-unwind.md) |
 | CrossEx 双腿对照与任务提示分级、盘口显示档位、合约价差入口、KORU/EWY 名义组合条件交易与修复、双腿盘口与委托页、跨所全仓通用双腿与 KORU 分时开平仓、九所行情（Deribit、Lighter、Aster、Kraken 只读）及五所执行深度换算、OKX X-Perps 与 Bybit USDC、Hyperliquid 分市场只读行情、Gate 小数张与 Bybit 50 档增量盘口、按金额分批与总量/单批提示、开仓草稿与进度的每腿及合计保证金估算、双边可选 Maker 挂单腿与 RPI 智能默认、自动调仓、专用账户、同 UID 锁、双 FOK、普通 Maker 与 RPI 常驻 WS 挂撤及批内自动追价、Gate 多 KORU 对 Binance 等股空的普通 Maker 买一排位与开仓进度追价、Post-Only 拒单识别、连续触价有界重挂与普通 Maker 私有连接中断后的原号复核及重连、Gate 成交触发 Binance 市价对冲（含参考价回显兼容）、异步核仓、开仓同毫秒中间仓位与跨批迟到推送核验、已结清委托 `open_orders` 滞留识别与有界重试、已结清延迟推送与 WS 空载荷撤单回执兼容、OKX 限价 IOC、REST 核对、冲突委托人工结清与外部全平交接、补对冲、一键平衡与残腿交接 | [docs/crossex.md](crossex.md) |
 | CEX 接针（已下线归档，旧配置与历史库静默兼容；原 `aster-wick` 一并归档） | 归档 [docs/archive/cex-wick.md](archive/cex-wick.md)、[docs/archive/cex-wick-recording.md](archive/cex-wick-recording.md)、[docs/archive/aster-wick.md](archive/aster-wick.md) |

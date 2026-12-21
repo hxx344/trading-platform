@@ -52,7 +52,7 @@ async function exchange(t: TestContext, commits?: number[], extraOptions?: Parti
     badAck: '', noAck: '', throwAfter: '', restIoc: false, denied: '', delayedAck: 0,
     onMaker: (o: Row) => fill(o, o.qty), onIoc: (o: Row) => fill(o, o.qty), onCancel: (o: Row) => cancel(o),
     asset: '100000', margin: '100000', skipAsset: false, skipPosition: false, depth: '10000', skipPush: '', blocked: false, capacity: '', capacityFail: false, maxMarket: '1000',
-    gateBid: '', gateAsk: '', shortBid: '', shortAsk: '',
+    gateBid: '', gateAsk: '', shortBid: '', shortAsk: '', depthOffline: false,
   };
   const ids = { GATE: '10', BINANCE: '11', OKX: '12' };
   const hooks = {
@@ -247,6 +247,7 @@ async function exchange(t: TestContext, commits?: number[], extraOptions?: Parti
       in_delisting: false, quanto_multiplier: '1', mark_price: '10' });
     if (path.endsWith('/order_book')) return json({ ...depth('GATE'), update: now / 1000 });
     if (path.endsWith('/depth')) {
+      if (flags.depthOffline) return new Response('offline', { status: 503 });
       hooks.onDepthRead();
       if (firstFill) await hooks.beforeDepth();
       if (firstFill && flags.slow) await delay(80);
@@ -338,6 +339,94 @@ async function exchange(t: TestContext, commits?: number[], extraOptions?: Parti
     pause: (jobId: string) => command('control', { jobId, action: 'pause' }),
   };
 }
+
+test('KORU 分批开仓在深度不足、断盘、账户超时或临发换盘后自动重读，释放配额且只发剩余量', async t => {
+  t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
+  for (const cause of ['thin', 'offline', 'read', 'move', 'rpi', 'capacity']) {
+    let advance: (() => void) | undefined;
+    let reserved = 0;
+    const f = await exchange(t, undefined, { checkL205(input) {
+      if (!input.reserve) return;
+      reserved++;
+      advance?.();
+      return () => { reserved--; };
+    } });
+    await f.start({ qty: '20', mode: cause === 'rpi' ? 'rpi' : 'maker' });
+    await f.service.tick();
+    assert.equal(f.ledger().job!.done, '10');
+    t.mock.timers.tick(1200);
+    if (cause === 'thin' || cause === 'rpi') f.flags.depth = '1';
+    if (cause === 'offline') f.flags.depthOffline = true;
+    if (cause === 'read') f.hooks.beforeAccount = async () => { throw new Error('offline'); };
+    if (cause === 'capacity') f.flags.capacityFail = true;
+    if (cause === 'move') advance = () => { f.flags.shortBid = '10.03'; f.publish('BINANCE'); };
+    if (cause !== 'offline') { f.publish('GATE'); f.publish('BINANCE'); }
+    await f.service.tick();
+    const waiting = f.ledger();
+    assert.match(waiting.job!.message, /自动复查/, cause + waiting.job!.message);
+    assert.equal(waiting.inBatch, false);
+    assert.equal(waiting.job!.pending, null);
+    assert.equal(f.orders.length, 2);
+    assert.equal(reserved, 0);
+    advance = undefined;
+    f.flags.depth = '10000';
+    f.flags.depthOffline = false;
+    f.flags.capacityFail = false;
+    f.hooks.beforeAccount = async () => {};
+    t.mock.timers.tick(1000);
+    f.publish('GATE'); f.publish('BINANCE');
+    await f.service.tick();
+    assert.equal(f.ledger().job!.status, 'completed', f.ledger().job!.message);
+    assert.equal(f.orders.length, 4);
+    assert.equal(f.qty.GATE, '20');
+    assert.equal(f.qty.BINANCE, '-20');
+    assert.equal(reserved, 0);
+  }
+});
+
+test('KORU 分批开仓复查遇专户新推送、容量不足或急停不能重挂', async t => {
+  t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
+  for (const cause of ['push', 'capacity', 'preempt']) {
+    const f = await exchange(t);
+    await f.start({ qty: '20' });
+    f.flags.depth = '1';
+    await f.service.tick();
+    assert.match(f.ledger().job!.message, /自动复查/);
+    if (cause === 'push') f.push('position', { ...f.position('GATE'), position_qty: '5' });
+    if (cause === 'capacity') f.flags.capacity = '5';
+    if (cause === 'preempt') f.service.preemptInFlight();
+    f.flags.depth = '10000';
+    t.mock.timers.tick(1100);
+    f.publish('GATE'); f.publish('BINANCE');
+    await f.service.tick();
+    assert.equal(f.ledger().job!.status, 'paused', cause + f.ledger().job!.message);
+    assert.equal(f.dispatched.length, 0);
+  }
+});
+
+test('KORU 分批开仓仅明确同步触价可重算，鉴权、未知回执、额外字段和风险拒单不重挂', async t => {
+  t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
+  for (const kind of ['touch', 'auth', 'unknown', 'extra', 'risk']) {
+    const f = await exchange(t);
+    await f.start({ qty: '20' });
+    f.hooks.reply = {
+      result: { code: kind === 'auth' ? '100002' : kind === 'unknown' ? '100004' : '100001',
+        label: kind === 'risk' ? 'TRADE_INSUFFICIENT_AVAILABLE_MARGIN_ERROR' : 'ORDER_POC_IMMEDIATE' },
+      ...(kind === 'extra' ? { error: 'conflict' } : {}),
+    };
+    await f.service.tick();
+    const s = f.ledger();
+    assert.equal(s.job!.status === 'running', kind === 'touch', kind + s.job!.message);
+    assert.equal(f.orders.length, 0);
+    assert.equal(f.dispatched.length, 1);
+    f.hooks.reply = undefined;
+    t.mock.timers.tick(1100);
+    f.publish('GATE'); f.publish('BINANCE');
+    await f.service.tick();
+    assert.equal(f.orders.length, kind === 'touch' ? 2 : 0);
+    assert.equal(f.ledger().job!.done, kind === 'touch' ? '10' : '0');
+  }
+});
 
 for (const mode of ['maker', 'rpi'] as const) for (const short of ['BINANCE', 'OKX'] as const) {
   test(`CrossEx ${mode} WS open, add and reduce ${short} through the production service`, async t => {
@@ -3026,6 +3115,34 @@ test('CrossEx WS sub-order gap crash recovery (inBatch=true, pending=null) recon
   assert.equal(s.job?.status, 'paused', s.job?.message);
   assert.equal(f.ledger().inBatch, false);
   assert.equal(f.orders.length, 0);
+});
+
+test('KORU 分批开仓部分成交后临发换盘超过三次仍在原批内恢复，不重复对冲', async t => {
+  let holds = 0, checks = 0;
+  const f = await exchange(t, undefined, { checkL205(input) {
+    if (!input.reserve) return;
+    holds++;
+    checks++;
+    if (checks >= 2 && checks <= 5) f.publish('BINANCE');
+    return () => { holds--; };
+  } });
+  f.flags.gateAsk = '10.10';
+  f.flags.shortBid = '10.05';
+  let first = true;
+  f.flags.onMaker = o => {
+    if (!first) return f.fill(o, o.qty);
+    first = false;
+    f.fill(o, '4');
+    setTimeout(() => { f.flags.shortBid = '10.01'; f.publish('BINANCE'); }, 40);
+  };
+  await f.start({ qty: '20' });
+  await f.service.tick();
+  const state = f.ledger();
+  assert.equal(state.job!.status, 'running', state.job!.message);
+  assert.equal(state.job!.done, '10');
+  assert.equal(holds, 0);
+  assert.equal(checks, 6);
+  assert.deepEqual(f.orders.map(o => o.qty), ['10', '4', '6', '6']);
 });
 
 test('CrossEx WS sub-order pre-send book tick seamlessly reprices in-batch and genuine WS rejection pauses cleanly', async t => {

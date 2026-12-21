@@ -3,7 +3,9 @@
 import { randomBytes, randomUUID } from 'node:crypto';
 import { ContractError } from '../contracts.ts';
 import type Decimal from '../vendor/decimal.mjs';
-import { isFatalOrderRejection, OrderEvidence, OrderRejected } from './client.ts';
+import { isFatalOrderRejection, OrderEvidence, OrderRejected, POST_ONLY_REJECTION, ReadFailure } from './client.ts';
+import { readBatchInputs, splitKoruOpen, waitForOpen } from './open-retry.ts';
+import { onlyMarketIssues } from './pricing.ts';
 import { currentMarks, driftLimitPct } from './korea.ts';
 import { capturePush, rememberEvidence, validateReport, watchEvidence } from './evidence.ts';
 import type { Runtime } from './execution.ts';
@@ -379,6 +381,8 @@ export async function executePairBatch(runtime: Runtime): Promise<{ retryAfterMs
   const opening = job.plan.action === 'open';
   const closing = !opening;
   const legacyPair = isLegacyKoruPair(pair);
+  const waitForMarket = (reason: string, settled = false) => legacyPair && !notRunning() &&
+    waitForOpen(runtime, job, entryFence, reason, settled);
   const korea = koreaPair(pair);
   let detach: (() => void) | undefined;
   const recoveryHint = legacyPair ? '请核对并使用一键平衡' : '请核对持仓并改用调仓对齐或手动平仓';
@@ -411,8 +415,9 @@ export async function executePairBatch(runtime: Runtime): Promise<{ retryAfterMs
         initialVersion = initialLink?.version;
       }
       api = client();
-      [freshMarket, account] = await Promise.all([readPairMarket(), api.account()]);
+      [freshMarket, account] = await readBatchInputs(job.plan, readPairMarket(), api.account());
     } catch (error) {
+      if (error instanceof ReadFailure && error.transient && waitForMarket('账户或行情读取暂时失败')) return {};
       if (book.state.job?.id === jobId) {
         book.update(s => {
           s.inBatch = false;
@@ -498,6 +503,7 @@ export async function executePairBatch(runtime: Runtime): Promise<{ retryAfterMs
       return book.state.job?.status === 'running' ? { retryAfterMs: job.plan.intervalSec * 1000 } : {};
     }
     if (pricing.errors.length || !pricing.gateLimit || !pricing.shortLimit) {
+      if (onlyMarketIssues(pricing) && waitForMarket(pricing.errors[0])) return {};
       book.update(s => {
         s.inBatch = false;
         s.job!.status = wantStopped() ? 'stopped' : 'paused';
@@ -608,6 +614,7 @@ export async function executePairBatch(runtime: Runtime): Promise<{ retryAfterMs
       book.update(s => { s.job!.exitTriggered = true; });
     }
     let orderFirst: Order;
+    let quoteExpired = false;
     try {
       orderFirst = await submitAndWait(runtime, intentFirst, () => {
         if (notRunning() || streamLost || (link && (link !== initialLink || runtime.link !== link ||
@@ -618,7 +625,8 @@ export async function executePairBatch(runtime: Runtime): Promise<{ retryAfterMs
         requireJobWindow(book.state.job!, now());
         requirePlan(book.state, account, job.plan, now(), job.done, job.startOwned ?? '0');
         if (job.plan.dividendMandate) runtime.checkDividend!(job.plan, freshMarket, account);
-        if (now() >= pricing.expiresAt || market.isBookCurrent?.(freshMarket.gate) === false
+        quoteExpired = now() >= pricing.expiresAt;
+        if (quoteExpired || market.isBookCurrent?.(freshMarket.gate) === false
           || market.isBookCurrent?.(freshMarket.short) === false) throw conflict('首腿发送条件失效');
       }, {
         ...(makerMode ? { waitMs: Math.min(MAKER_TTL_MS, (job.plan.korea?.maxNakedSec ?? 45) * 1000) } : {}),
@@ -629,6 +637,9 @@ export async function executePairBatch(runtime: Runtime): Promise<{ retryAfterMs
         sleep: sleepInterruptible,
       });
     } catch (error) {
+      if (quoteExpired && (error instanceof OrderRejected || error instanceof ContractError) &&
+          waitForMarket('临发盘口已过期', error instanceof OrderRejected)) return {};
+      if (error instanceof OrderRejected && error.marketMiss && waitForMarket(error.message, true)) return {};
       if (!book.state.job?.pending && !book.state.inBatch) {
         // 发单前守卫或客户端构造失败（未落盘 pending）-> 按当前控制态暂停/停止，绝不误入 review 或翻回 running
         book.update(s => {
@@ -643,7 +654,7 @@ export async function executePairBatch(runtime: Runtime): Promise<{ retryAfterMs
       if (error instanceof OrderRejected && !book.state.job?.pending) {
         book.update(s => {
           const stopped = wantStopped();
-          const paused = s.job!.status === 'paused' || stopSignal || isFatalOrderRejection(error.message);
+          const paused = s.job!.status === 'paused' || stopSignal || splitKoruOpen(job.plan) || isFatalOrderRejection(error.message);
           const nextStatus = stopped ? 'stopped' : paused ? 'paused' : 'running';
           s.inBatch = false;
           s.job!.status = nextStatus;
@@ -665,11 +676,14 @@ export async function executePairBatch(runtime: Runtime): Promise<{ retryAfterMs
     const filledFirst = new D(orderFirst.filled);
     if (filledFirst.isZero()) {
       // 到期先撤后查可能直接读到终态。仅在零成交核清后允许重新定价。
+      if (orderFirst.status === 'REJECT' && orderFirst.rejection === POST_ONLY_REJECTION &&
+          waitForMarket(POST_ONLY_REJECTION, true)) return {};
       if (korea && opening && plan.korea && !notRunning() && now() >= pricing.expiresAt) reprice = true;
       book.update(s => {
         const stopped = wantStopped();
         const chase = (job.chaseCount ?? 0) + 1;
-        const paused = s.job!.status === 'paused' || stopSignal || streamLost || (reprice && chase > 8);
+        const paused = s.job!.status === 'paused' || stopSignal || streamLost || (reprice && chase > 8) ||
+          (splitKoruOpen(job.plan) && ['FAIL', 'REJECT'].includes(orderFirst.status));
         if (korea) {
           delete s.job!.hedgeCheck;
           s.job!.chaseCount = reprice ? chase : 0;

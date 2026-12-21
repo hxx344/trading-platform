@@ -1139,6 +1139,26 @@ test('CrossEx credentials are isolated, bounded, atomically replaced, revocable 
   assert.equal(readCredentials(dir), null);
 });
 
+test('KORU 分批开仓只以明确的原号零成或无矛盾拒单识别 FOK 流动性不足', async () => {
+  const label = 'TRADE_ORDER_FOK_NOT_FILLED';
+  for (const reason of [undefined, label, JSON.stringify({ label, message: 'miss' }), 'UNKNOWN',
+    'TRADE_INSUFFICIENT_AVAILABLE_MARGIN_ERROR', label + ': denied', { label, order_id: '123' }]) {
+    const row = { ...order, state: 'CANCELLED', executed_qty: '0', executed_avg_price: '0', reason };
+    const checked = await missingFixture({ [detailPath]: row }).client.lookup(intent);
+    assert.equal(!!checked?.confirmedFokMiss, reason === undefined || reason === label || String(reason).startsWith('{'));
+  }
+  for (const status of [400, 401, 403, 422]) {
+    await assert.rejects(fixture({ orders: Response.json({ label }, { status }) }, () => {}, '19').client.place(intent),
+      (e: unknown) => e instanceof OrderRejected && e.marketMiss === (status === 400 || status === 422));
+  }
+  for (const status of [400, 401, 429, 503]) {
+    await assert.rejects(fixture({ accounts: new Response('', { status }) }).client.account(),
+      (e: unknown) => e instanceof ReadFailure && e.transient === (status === 429 || status === 503));
+  }
+  await assert.rejects(fixture({ accounts: new Response('', { status: 503 }), positions: new Response('', { status: 403 }) }).client.account(),
+    (e: unknown) => e instanceof ReadFailure && e.auth && !e.transient);
+});
+
 test('CrossEx FOK refusal whitelist classifies fatal vs liquidity rejections without leaking secrets, and parseAccount reads unified margin & fail-soft positionDetails', async () => {
   const secretMsg = { label: 'TRADE_INSUFFICIENT_AVAILABLE_MARGIN_ERROR', message: creds.secret };
   await assert.rejects(
@@ -1150,6 +1170,7 @@ test('CrossEx FOK refusal whitelist classifies fatal vs liquidity rejections wit
     reason: JSON.stringify({ label: 'TRADE_ORDER_FOK_NOT_FILLED', message: creds.secret }),
   };
   const parsedFok = await missingFixture({ [detailPath]: fokRow }).client.lookup(intent);
+  assert.equal(parsedFok?.confirmedFokMiss, true);
   assert.equal(parsedFok?.rejection, '目标价位流动性不足，FOK/IOC 未成交');
   assert.equal(isFatalOrderRejection(parsedFok?.rejection), false);
   assert.equal(JSON.stringify(parsedFok).includes(creds.secret), false);

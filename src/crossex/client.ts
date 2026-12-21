@@ -44,16 +44,21 @@ const REFUSED = new Set([
 
 export class OrderRejected extends Error {
   readonly fatal: boolean;
-  constructor(message: string, fatal = true) {
+  readonly marketMiss: boolean;
+  constructor(message: string, fatal = true, marketMiss = false) {
     super(message);
     this.fatal = fatal;
+    this.marketMiss = marketMiss;
   }
 }
+const transientReadStatus = (status: number) => [408, 429, 500, 502, 503, 504].includes(status);
 export class ReadFailure extends Error {
   readonly auth: boolean;
-  constructor(message: string, auth = false) {
+  readonly transient: boolean;
+  constructor(message: string, auth = false, transient = false) {
     super(message);
     this.auth = auth;
+    this.transient = transient && !auth;
   }
 }
 /** Even an inconsistent order response bars an operator from later declaring it absent. */
@@ -284,6 +289,24 @@ function orderRefusal(reason: unknown, tif: unknown, allowPrefix = false): { mes
 
 export function isFatalOrderRejection(rejection?: string): boolean {
   return Boolean(rejection && rejection !== NON_FATAL_REJECTION);
+}
+
+// A localized refusal or a permissive prefix match cannot grant another attempt.
+function marketMiss(label: unknown, tif: unknown) {
+  return typeof label === 'string' && (isMakerTif(tif) ? POST_ONLY_LABELS.has(label)
+    : tif === 'FOK' && LIQUIDITY_LABELS.has(label) && !label.includes('IOC'));
+}
+
+function plainMiss(error: Row, tif: unknown, ws = false) {
+  return marketMiss(error.label, tif) && (error.message === undefined || typeof error.message === 'string') &&
+    Object.keys(error).every(k => k === 'label' || k === 'message' || (ws && k === 'code'));
+}
+
+function fokMissReason(reason: unknown) {
+  if (typeof reason === 'string' && reason.length <= 4096 && reason.trimStart().startsWith('{')) {
+    try { reason = JSON.parse(reason); } catch { return false; }
+  }
+  return isRecord(reason) ? plainMiss(reason, 'FOK') : marketMiss(reason, 'FOK');
 }
 
 function parseOrder(row: Row, venue: Venue, sym?: string): Order {
@@ -722,6 +745,12 @@ function matchOrder(raw: unknown, intent: Intent, uid?: string, orderId?: string
   check(order.orderType === undefined && (order.tif ?? 'FOK') === (intent.tif ?? 'FOK'));
   check((orderId == null || order.id === orderId) && order.text === intent.text && order.side === intent.side && order.reduceOnly === intent.reduceOnly &&
     order.qty === amount(intent.qty) && order.price === amount(intent.price), 'CrossEx 委托回报与原请求不一致');
+  if (raw.time_in_force === 'FOK' && order.venue === 'GATE' && order.filled === '0' && order.terminal &&
+      (raw.attribute == null || raw.attribute === 'COMMON') && absent(raw.label) && absent(raw.error) &&
+      ((order.status === 'CANCELLED' && absent(raw.reason)) ||
+        (['CANCELLED', 'REJECT', 'FAIL'].includes(order.status) && fokMissReason(raw.reason)))) {
+    order.confirmedFokMiss = true;
+  }
   if (order.average) {
     const diff = cmp(order.average, order.price);
     check(order.side === 'BUY' ? diff <= 0 : diff >= 0, 'CrossEx 回报均价越过委托限价');
@@ -926,6 +955,9 @@ async function collect(reads: Promise<unknown>[]) {
       throw result.reason;
     }
   }
+  for (const result of settled) {
+    if (result.status === 'rejected' && !(result.reason instanceof ReadFailure && result.reason.transient)) throw result.reason;
+  }
   return settled.map(result => {
     if (result.status === 'rejected') throw result.reason;
     return result.value;
@@ -983,10 +1015,12 @@ export function createClient(credentials: Credentials, fetchImpl: typeof fetch =
     const body = payload ? JSON.stringify(payload) : undefined;
     const timestamp = String(Math.floor(Date.now() / 1000));
     const signed = gateAuthHeaders({ apiKey: key, apiSecret: secret }, { method, path: PREFIX + path, query, body, timestamp });
+    let received: number | undefined;
     try {
       let headers!: Headers;
       const reply = await exchange(async (url, init) => {
         const response = await fetchImpl(url, init);
+        received = response.status;
         headers = response.headers;
         return response;
       }, timeoutMs, {
@@ -1009,7 +1043,8 @@ export function createClient(credentials: Credentials, fetchImpl: typeof fetch =
         throw new OrderRejected('CrossEx 发送前检查未通过，请求未发出');
       }
       if (write) throw new Error('CrossEx 写入结果未知，请按原请求核对');
-      throw new ReadFailure('CrossEx 读取超时或连接异常');
+      if (received === 401 || received === 403) throw new ReadFailure('CrossEx 鉴权失败，请检查密钥、权限与 IP 白名单', true);
+      throw new ReadFailure('CrossEx 读取超时或连接异常', false, received === undefined || transientReadStatus(received));
     }
   }
 
@@ -1018,7 +1053,7 @@ export function createClient(credentials: Credentials, fetchImpl: typeof fetch =
     if (!write && status === 200 && data === undefined) throw new ReadFailure('CrossEx 读取超时或连接异常');
     if (status === 200 || (write && status === 202)) return data;
     if (write) throw new Error('CrossEx 写入结果未知，请按原请求核对');
-    throw new ReadFailure('CrossEx 查询失败，请检查账户与权限');
+    throw new ReadFailure('CrossEx 查询失败，请检查账户与权限', false, transientReadStatus(status));
   }
   const get = async (path: string, query?: string) => dataOf(await request('GET', path, query));
   async function post(path: 'orders' | 'positions/leverage', payload: Row, watch?: EvidenceWatch) {
@@ -1032,7 +1067,8 @@ export function createClient(credentials: Credentials, fetchImpl: typeof fetch =
       if (DENIED.has(error.label)) throw new OrderRejected('CrossEx 拒绝授权，请检查密钥、交易权限与时间');
       if (path === 'orders') {
         const refusal = orderRefusal(error, payload.type === 'MARKET' ? undefined : payload.time_in_force);
-        if (refusal) throw new OrderRejected(refusal.message, refusal.fatal);
+        if (refusal) throw new OrderRejected(refusal.message, refusal.fatal,
+          (reply.status === 400 || reply.status === 422) && plainMiss(error, payload.time_in_force));
       }
       if (REFUSED.has(error.label)) throw new OrderRejected(path === 'orders'
         ? 'CrossEx 拒绝委托，请核对合约限制、持仓和可用保证金'
@@ -1049,6 +1085,7 @@ export function createClient(credentials: Credentials, fetchImpl: typeof fetch =
     if (orderSignal(data)) throw new OrderEvidence();
     if ([400, 404, 422].includes(status) && isRecord(data) && data.label === 'TRADE_ORDER_NOT_FOUND_ERROR' &&
         Object.keys(data).every(key => key === 'label' || key === 'message' || key === 'detail')) return null;
+    if (transientReadStatus(status) && (absent(data) || (isRecord(data) && !Object.keys(data).length))) dataOf(reply);
     throw new Error('CrossEx 未能明确核实委托状态');
   }
 
@@ -1113,7 +1150,7 @@ export function createClient(credentials: Credentials, fetchImpl: typeof fetch =
       check(isRecord(raw));
       result = raw;
     } catch (error) {
-      if (!required) throw error;
+      if (!required || (error instanceof ReadFailure && error.auth)) throw error;
       const reqList = uniqueSyms.filter(s => required.has(s));
       if (!reqList.length) return {};
       if (reqList.length === uniqueSyms.length) throw error;
@@ -1122,7 +1159,7 @@ export function createClient(credentials: Credentials, fetchImpl: typeof fetch =
       result = raw;
     }
     // A missing map entry is not proof that the account uses the contract default.
-    await Promise.all(uniqueSyms.filter(k => !Object.hasOwn(result, k)).map(async k => {
+    await collect(uniqueSyms.filter(k => !Object.hasOwn(result, k)).map(async k => {
       const mandatory = !required || required.has(k);
       try {
         const single = await get('positions/leverage', 'symbols=' + k);
@@ -1180,7 +1217,9 @@ export function createClient(credentials: Credentials, fetchImpl: typeof fetch =
         if (refusal && typeof result.code === 'string' &&
             ['100001', '100002', '100005', '100006'].includes(result.code) &&
             (absent(data) || (isRecord(data) && !Object.keys(data).length))) {
-          throw new OrderRejected(refusal.message, refusal.fatal);
+          throw new OrderRejected(refusal.message, refusal.fatal,
+            (result.code === '100001' || result.code === '100005') && plainMiss(result, watch.intent.tif, true) &&
+            Object.keys(reply).every(k => ['time', 'time_ms', 'channel', 'event', 'request_id', 'result', 'payload'].includes(k)));
         }
         throw new OrderEvidence();
       }

@@ -43,6 +43,8 @@ export interface BookSpec {
   at: number; value: string; decimalSize?: boolean; native?: string; validAfter?: number; step?: string; tick?: string;
 }
 export interface Quote extends Book {
+  bookUnavailable?: true;
+  capacityUnavailable?: true;
   bookTimeSource?: 'request';
   markTimeSource?: 'request';
   halted?: boolean;
@@ -585,7 +587,10 @@ export function createMarket(fetchImpl: typeof fetch = fetch): MarketFeed {
     }
     if (capacity !== null) {
       try { q.capacity = capacityOfSymbol(targetSymbol, side, cap?.data); }
-      catch { q.capacityError = '开仓容量不可用'; }
+      catch {
+        q.capacityError = '开仓容量不可用';
+        if (!cap) q.capacityUnavailable = true;
+      }
     }
     if (isTradingVenue(venue)) {
       let missingMark = false;
@@ -596,6 +601,7 @@ export function createMarket(fetchImpl: typeof fetch = fetch): MarketFeed {
         requireData(specs.current(q));
       } catch {
         Object.assign(q, { at: 0, bids: [], asks: [], bid: null, ask: null });
+        if (!book && !missingMark && !errors.length && specs.current(q, true)) q.bookUnavailable = true;
         errors.push('盘口或合约乘数不可用');
       }
       if (missingMark) errors.push('标记价不可用');

@@ -1176,6 +1176,7 @@ export function openCrossEx({ dividendDesk, dir, assertWriter, now = Date.now, m
           }
           transition(draft, status, message, now());
           if (resume) {
+            delete draft.job!.openRetry;
             draft.job!.nextAt = now();
             draft.job!.validUntil = now() + 86_400_000;
           }
@@ -2494,6 +2495,10 @@ export function openCrossEx({ dividendDesk, dir, assertWriter, now = Date.now, m
 
   function preemptInFlight() {
     killFence += 1;
+    if (book.state.job?.status === 'running' && book.state.job.openRetry && !book.state.inBatch) {
+      try { book.update(s => transition(s, 'paused', '急停已生效，自动复查已取消', now())); }
+      catch { halted = true; }
+    }
     if (book.state.rebalance?.config.enabled) {
       try {
         book.update(draft => {

@@ -229,6 +229,42 @@ test('浏览器调度按每片可用进程分配长任务，单并发与双并�
   assert.deepEqual(serial.flat().sort(), names.toSorted());
 });
 
+test('本地源码检查要求五项真实通过，空理由跳过、待办、预期失败、空套件和缺项都不计入', async () => {
+  using dir = mkdtempDisposableSync(join(tmpdir(), 'tp-source-check-'));
+  mkdirSync(join(dir.path, 'test'));
+  mkdirSync(join(dir.path, 'node_modules/typescript/bin'), { recursive: true });
+  writeFileSync(join(dir.path, 'node_modules/typescript/bin/tsc'), '');
+  copyFileSync(join(rootDir, 'scripts/check.mjs'), join(dir.path, 'check.mjs'));
+  const samples = [
+    ['any-signal', '服务端代码不直接调用 AbortSignal.any', "t => t.skip('')"],
+    ['architecture', '架构基线：既有循环', "t => t.todo('')"],
+    ['architecture', '架构基线：基础设施', "{ expectFailure: true }, () => { throw new Error('fixture'); }"],
+    ['crossex-refusal-contract', 'P1-12 契约：src/crossex', 'suite'],
+    ['crossex-refusal-contract', '#85 P2-1 契约：src/crossex', 'missing'],
+  ] as const;
+  const execute = (valid: boolean) => {
+    for (const file of new Set(samples.map(([name]) => name))) {
+      const cases = samples.filter(([name]) => name === file).map(([, title, body]) => {
+        if (valid) return `test('${title}', () => {});`;
+        if (body === 'missing') return '';
+        if (body === 'suite') return `suite('${title}', () => {});`;
+        return `test('${title}', ${body});`;
+      });
+      writeFileSync(join(dir.path, 'test', file + '.test.ts'), "import { test, suite } from 'node:test';\n" + cases.join('\n'));
+    }
+    return promisify(execFile)(process.execPath, ['check.mjs', '--no-incremental'], {
+      cwd: dir.path, env: { ...process.env, NODE_TEST_CONTEXT: undefined },
+    });
+  };
+  await execute(true);
+  await assert.rejects(execute(false), (err: { code: number; stderr: string }) => {
+    assert.equal(err.code, 1);
+    const missing = err.stderr.split('未通过或未找到源码检查：').at(1) ?? '';
+    for (const [, title] of samples) assert.ok(missing.replaceAll('\\', '').includes(title), title);
+    return true;
+  });
+});
+
 test('浏览器运行器实际按耗时顺序启动独立进程，保留计时和失败退出码', async () => {
   using dir = mkdtempDisposableSync(join(tmpdir(), 'tp-browser-order-'));
   mkdirSync(join(dir.path, 'scripts'));

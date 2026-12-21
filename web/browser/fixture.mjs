@@ -74,6 +74,14 @@ export async function freeze(page, iso = '2026-11-13T08:14:59Z') {
   await page.clock.install({ time: new Date(iso) });
 }
 
+// With polling paused, let the local lazy chunks finish loading, then advance Suspense's reveal timer
+// without reaching the first 3s host poll. Callers still check the actual panel and its data.
+export async function openStatusWithPausedClock(page, url) {
+  await page.goto(url);
+  await page.waitForLoadState('networkidle', { timeout: 7_000 });
+  await page.clock.runFor(500);
+}
+
 export async function visibleText(locator, pattern) {
   await locator.filter({ hasText: pattern }).first().waitFor();
 }

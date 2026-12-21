@@ -51,8 +51,10 @@ function verdict(run?: Run): Verdict {
 function atLeastAsRecent(run: Run | undefined, seen: Run | undefined): boolean {
   if (!seen) return true;
   if (!run) return false;
-  if (run.number !== seen.number) return run.number > seen.number;
-  return run.id === seen.id && run.attempt >= seen.attempt;
+  if (run.id !== seen.id) return run.number > seen.number;
+  // A rerun keeps its identity and creation time. Never move the cutoff for a manual recheck backwards.
+  return run.number === seen.number && run.branch === seen.branch && run.createdAt === seen.createdAt &&
+    run.attempt >= seen.attempt && run.updatedAt >= seen.updatedAt;
 }
 
 export function githubReads(request: typeof fetch, api: string, repo: string, sha: string, token: string, tag: string, releaseId: string) {
@@ -187,7 +189,10 @@ export async function waitForCi(options: WaitOptions): Promise<{ ok: boolean; re
       state = 'unreadable';
       log(`读取 ci 运行失败：${(error as Error).message}`);
     }
-    if (state === 'passed') return { ok: true, reason: state, runs };
+    if (state === 'passed') {
+      if (now() - started >= limitMs) return { ok: false, reason: 'pending', runs };
+      return { ok: true, reason: state, runs };
+    }
     if (retryUntil !== undefined) {
       const remaining = retryUntil - now();
       if (remaining <= 0) return { ok: false, reason: state, runs };

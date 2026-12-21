@@ -36,24 +36,31 @@ function runProject(name, projectFile, buildInfoName) {
 
 async function checkSourceContracts() {
   // Use the CI tests themselves. A renamed or skipped guard must not silently turn this into a no-op.
-  const required = new Set([
-    /^服务端代码不直接调用 AbortSignal\.any/, /^架构基线：既有循环/, /^架构基线：基础设施/,
-    /^P1-12 契约：src\/crossex/, /^#85 P2-1 契约：src\/crossex/,
+  const required = new Map([
+    [/^服务端代码不直接调用 AbortSignal\.any/, 'test/any-signal.test.ts'],
+    [/^架构基线：既有循环/, 'test/architecture.test.ts'],
+    [/^架构基线：基础设施/, 'test/architecture.test.ts'],
+    [/^P1-12 契约：src\/crossex/, 'test/crossex-refusal-contract.test.ts'],
+    [/^#85 P2-1 契约：src\/crossex/, 'test/crossex-refusal-contract.test.ts'],
   ]);
   let success = false;
   const results = run({
-    files: ['test/any-signal.test.ts', 'test/architecture.test.ts', 'test/crossex-refusal-contract.test.ts'],
-    testNamePatterns: [...required], timeout: 30_000,
+    files: [...new Set(required.values())],
+    testNamePatterns: [...required.keys()], timeout: 30_000,
     setup(reporter) {
-      reporter.on('test:pass', ({ name, skip, todo }) => {
-        if (!skip && !todo) for (const pattern of required) if (pattern.test(name)) required.delete(pattern);
+      reporter.on('test:pass', data => {
+        if (data.details.type !== 'test' || data.nesting !== 0 ||
+            'skip' in data || 'todo' in data || 'expectFailure' in data) return;
+        for (const [pattern, file] of required) {
+          if (data.file === resolve(root, file) && pattern.test(data.name)) required.delete(pattern);
+        }
       });
       reporter.on('test:summary', data => { if (data.file === undefined) success = data.success; });
     },
   });
   let output = '';
   for await (const line of results.compose(spec)) output += line;
-  if (required.size) output += `未通过或未找到源码检查：${[...required].join('、')}\n`;
+  if (required.size) output += `未通过或未找到源码检查：${[...required.keys()].join('、')}\n`;
   return { code: success && !required.size ? 0 : 1, output };
 }
 

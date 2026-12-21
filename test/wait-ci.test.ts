@@ -307,6 +307,35 @@ test('发布门禁：主线首轮失败只等已有重跑登记，实际通过�
   assert.equal(contradiction.elapsed(), 25);
 });
 
+test('发布门禁：重跑登记期间不得用回退的结束时间或变化的创建时间把旧预验当成补验', async () => {
+  const main = run('push', 'completed', 'failure', 2, { updatedAt: epoch + 20 });
+  const old = run('workflow_dispatch', 'completed', 'success', 15);
+  for (const second of [
+    [{ ...main, updatedAt: epoch + 10 }, old],
+    [main, { ...old, createdAt: epoch + 21, updatedAt: epoch + 22 }],
+  ]) {
+    const stale = scripted([[main, old], second]);
+    assert.equal((await waitForCi(stale.options)).reason, 'unreadable');
+    assert.equal(stale.elapsed(), 25);
+  }
+  const fresh = run('workflow_dispatch', 'completed', 'success', 21);
+  assert.equal((await waitForCi(scripted([[main, old], [main, fresh]]).options)).ok, true);
+});
+
+test('发布门禁：重跑成功应答跨过总时限也拒绝放行', async () => {
+  const main = run('push', 'completed', 'failure');
+  const retry = { ...main, attempt: 2, conclusion: 'success' };
+  const waiting = scripted([[main], [retry]]);
+  waiting.options.limitMs = 15;
+  const read = waiting.options.read;
+  waiting.options.read = async () => {
+    if (waiting.reads()) await waiting.options.sleep(6);
+    return read();
+  };
+  assert.equal((await waitForCi(waiting.options)).ok, false);
+  assert.equal(waiting.elapsed(), 16);
+});
+
 test('发布门禁：等到 ci 通过才放行，重跑失败立即拒绝', async () => {
   const waiting = scripted([[], [run('push', 'queued')], [run('push', 'in_progress')], [run('push', 'completed', 'success')]]);
   assert.deepEqual(await waitForCi(waiting.options), { ok: true, reason: 'passed', runs: [run('push', 'completed', 'success')] });

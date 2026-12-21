@@ -12,7 +12,7 @@ import { createLogAggregator } from '../../src/service/log-aggregator.ts';
 import { createServiceLog } from '../../src/service/service-log.ts';
 import { createExecutorServer } from '../../test/executor-http-fixture.ts';
 import { createHarness } from '../../test/harness.ts';
-import { hidden, json, launchBrowser, mobile, nextRequest, openPage, viewport } from './fixture.mjs';
+import { hidden, json, launchBrowser, mobile, nextRequest, openPage, openStatusWithPausedClock, viewport } from './fixture.mjs';
 import { homeViews } from './loading-fixture.mjs';
 
 let browser;
@@ -203,17 +203,16 @@ async function serveSplitControl(t, traceId) {
 test('采样跨期、离线与等待恢复响应时不显示当前健康，缺口间的单点可见', async t => {
   const site = await serveSplitControl(t, 'req-obs-recovery');
   const page = await openPage(t, browser, site, viewport);
-  await page.clock.install({ time: new Date(NOW) });
+  await page.clock.install({ time: new Date(NOW - 60_000) });
+  await page.clock.pauseAt(new Date(NOW));
   const pattern = '**/api/metrics/history*';
   const fresh = { ...buildMetricsView('24h'), alerts: [] };
   fresh.points = fresh.points.map((p, i) => i === 7 ? p : { ...p, execHeapBytes: null, execRssBytes: null });
   await page.route(pattern, route => json(route, { ...fresh, now: NOW + 115_000 }));
-  await page.goto(site.origin + '/#/status');
+  await openStatusWithPausedClock(page, site.origin + '/#/status');
   const trend = page.locator('[data-metrics-trend]');
   const healthy = trend.locator('[data-metrics-healthy]');
   await healthy.waitFor();
-  // Pausing before the lazy status page mounts can also freeze the Suspense fallback.
-  await page.clock.pauseAt(new Date(await page.evaluate(() => Date.now() + 250)));
   await trend.locator('circle[data-isolated="exec-heap"]').waitFor();
   await trend.locator('circle[data-isolated="exec-rss"]').waitFor();
   await page.clock.fastForward(10_000);

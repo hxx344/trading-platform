@@ -2,7 +2,7 @@
 import { homeViews } from './loading-fixture.mjs';
 import assert from 'node:assert/strict';
 import { after, before, describe, test } from 'node:test';
-import { json, launchBrowser, mobile, nextRequest, openPage, serve, viewport } from './fixture.mjs';
+import { json, launchBrowser, mobile, nextRequest, openPage, openStatusWithPausedClock, serve, viewport } from './fixture.mjs';
 
 let browser;
 before(async () => { browser = await launchBrowser(); });
@@ -222,6 +222,7 @@ describe('sidebar two-column layout', { concurrency: 2 }, () => {
     const page = await openSidebarPage(t, viewport);
     const now = Date.now();
     await page.clock.install({ time: new Date(now) });
+    await page.clock.pauseAt(new Date(now + 5_000));
     const history = homeViews('nonempty', now).dependencyHistory();
     const host = {
       generatedAt: now, cpu: { usagePercent: 26, cores: 8, loadAverage: [] },
@@ -235,21 +236,9 @@ describe('sidebar two-column layout', { concurrency: 2 }, () => {
       ],
     };
     let hostReads = 0;
-    // Keep the first read in flight while the lazy page mounts, even if loading takes a full polling interval.
-    const mounted = Promise.withResolvers();
-    await page.route('**/api/host', async route => {
-      hostReads++;
-      await mounted.promise;
-      await json(route, host);
-    });
+    await page.route('**/api/host', route => { hostReads++; return json(route, host); });
     await page.route('**/api/dependencies/history?*', route => json(route, history));
-    await page.goto(page.url().split('#')[0] + '?status-test=1#/status');
-    try {
-      await page.locator('[data-dep-history]').waitFor();
-      await page.clock.pauseAt(new Date(await page.evaluate(() => Date.now() + 250)));
-    } finally {
-      mounted.resolve();
-    }
+    await openStatusWithPausedClock(page, page.url().split('#')[0] + '?status-test=1#/status');
     await page.locator('.incident-bands').waitFor();
     assert.equal(hostReads, 1);
     assert.equal(await page.locator('.incident-series').count(), 2);

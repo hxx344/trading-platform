@@ -623,6 +623,41 @@ test('普通 Maker 两批之间也保留断线分类，同一任务至多自动�
   }
 });
 
+test('普通 Maker 批间断线不得丢弃迟到反证或接管同量换仓', async t => {
+  t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
+  for (const cause of ['id', 'created', 'missing', 'late', 'external']) {
+    const f = await exchange(t);
+    await f.start({ qty: '20', slice: '10' });
+    assert.equal((await f.tick()).job!.done, '10');
+    if (cause === 'late') f.push('order', { ...f.orders[1], state: 'CANCELLED', executed_qty: '0', executed_avg_price: '0' });
+    if (cause === 'external') f.push('position', { ...f.position('GATE'), position_qty: '12' });
+    f.ws.close(1006);
+    if (cause === 'id') f.ids.BINANCE = '901';
+    if (cause === 'created') f.hooks.restPosition = row => ({ ...row, create_time: String(Number(row.create_time) + 1) });
+    if (cause === 'missing') f.hooks.omitId = true;
+    t.mock.timers.tick(1200);
+    const s = await f.tick();
+    assert.equal(s.job?.status, 'paused', cause + ' ' + s.job?.message);
+    assert.equal(s.job.done, '10');
+    assert.equal(f.dispatched.length, 2);
+    assert.equal(f.flags.login, cause === 'late' || cause === 'external' ? 1 : 2);
+  }
+});
+
+test('普通 Maker 断线撤单中断连续触价计数，不额外授权新一轮', async t => {
+  const f = await exchange(t);
+  f.flags.onMaker = o => {
+    if (f.orders.length === 4) f.ws.close(1006);
+    else if (f.orders.length > 5) f.fill(o, o.qty);
+    else { o.state = 'REJECT'; o.reason = 'ORDER_POC_IMMEDIATE'; f.push('order', o); }
+  };
+  await f.start();
+  const s = await f.tick();
+  assert.equal(s.job?.status, 'paused', s.job?.message);
+  assert.equal(f.flags.login, 2);
+  assert.deepEqual(f.orders.map(o => o.state), ['REJECT', 'REJECT', 'REJECT', 'CANCELLED', 'REJECT']);
+});
+
 test('普通 Maker 未知关闭、协议失败、未收写回执、查单异常、非适用模式都不能重连发单', async t => {
   for (const [what, message] of [
     ['closed', /原因未确认/], ['protocol', /协议/], ['writing', /写入期间中断/], ['timeout', /回执超时/],
@@ -2162,6 +2197,25 @@ test('CrossEx WS Gate POC 明确触价后等待满 5 秒，原号复核、查仓
   assert.equal(reads.filter(r => r === detail).length, 2);
   const after = reads.slice(reads.lastIndexOf(detail) + 1);
   assert.ok(after.includes('GET positions') && after.includes('GET open_orders') && after.includes('GET rule/open_capacity'));
+});
+
+for (const leg of ['POC', 'IOC']) test('CrossEx WS 断线前 ' + leg + ' 已报 FAIL，REST 不得用相反终态放行续单', async t => {
+  const f = await exchange(t);
+  const failed = (o: Row) => {
+    f.push('order', { ...o, state: 'FAIL', reason: 'TRADE_INSUFFICIENT_AVAILABLE_MARGIN_ERROR' });
+    f.ws.close(1006);
+    if (leg === 'POC') o.state = 'CANCELLED';
+    else f.fill(o, o.qty);
+  };
+  if (leg === 'POC') f.flags.onMaker = o => { if (f.flags.login === 1) failed(o); else f.fill(o, o.qty); };
+  else f.flags.onIoc = failed;
+  await f.start({ qty: '20', slice: '10' });
+  const s = await f.tick();
+  assert.equal(s.job?.status, 'review', s.job?.message);
+  assert.equal(leg === 'POC' ? s.pendingConflict : s.iocConflict, true);
+  assert.equal((leg === 'POC' ? s.job.pending : s.job.ioc)?.text, f.orders.at(-1)!.text);
+  assert.equal(f.flags.login, 1);
+  assert.equal(f.orders.length, leg === 'POC' ? 1 : 2);
 });
 
 test('CrossEx WS 触价和风控拒单证据相互矛盾时保留原号，不重挂', async t => {

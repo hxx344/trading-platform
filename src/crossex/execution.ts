@@ -10,7 +10,7 @@ import { accountLevFor, isLegacyExecution, isLegacyKoruPair, isLegacyVenue, lega
 import { planHedgeSlice, priceBalance, pricePlan } from './pricing.ts';
 import { rebalanceAbsentAfter, rebalanceConflictHandoffAfter, resolvePendingRebalance } from './rebalance.ts';
 import { applyMakerTerminalDraft, executeMaker, makerGap, readAccountAfterSettled, recoverMaker, requireIntent, type SettledOrder } from './rpi.ts';
-import type { MakerLink } from './maker-state.ts';
+import { verifyReconnectedPositions, type MakerLink } from './maker-state.ts';
 import { isFokMode, isJobFok, isMakerMode, isMakerTif, makerBatch, MAKER_MODES, usesMarketHedge } from './types.ts';
 import type { Account, BalancePreview, CrossExClient, Intent, Job, LegacyVenue, Order, PendingHedge, Venue } from './types.ts';
 
@@ -1007,6 +1007,7 @@ export async function executeBatch(runtime: Runtime): Promise<HedgeTickOutcome> 
     ]);
     if (!sameJob()) return {};
     const snapshot = link?.prices.latest(initial, plan) ?? initial;
+    if (link) verifyReconnectedPositions(link, account);
     requireWindow();
     const base = job.startOwned ?? '0';
     requirePlan(book.state, account, plan, now(), job.done, base);

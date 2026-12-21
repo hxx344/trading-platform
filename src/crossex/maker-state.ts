@@ -14,6 +14,7 @@ export type MakerLink = Awaited<ReturnType<Open>> & {
   job: string; binding: string; version: number;
   reconnects: number;
   lastGroup: Order[];
+  verified?: { version: number; positions: Partial<Record<LegacyVenue, [string, string]>> };
   notify?: PrivatePush;
   remember?: (order: Order, trades: PendingEvidence['pendingTrades']) => void;
   checkTerminal?: (slot: Slot, order: Order) => void;
@@ -21,6 +22,18 @@ export type MakerLink = Awaited<ReturnType<Open>> & {
   close(): void;
 };
 export const MAX_MAKER_RECONNECTS = 2;
+
+export function verifyReconnectedPositions(link: MakerLink, account: Account) {
+  if (!link.reconnects) return;
+  const current = makerBase(account)?.positions;
+  for (const venue of venues) {
+    if (new D(account.positions[venue]).isZero()) continue;
+    const prior = link.verified?.positions[venue], actual = current?.[venue];
+    if (!prior?.[0] || !prior[1] || prior[0] !== actual?.[0] || prior[1] !== actual[1]) {
+      throw conflict('重连后 ' + venue + ' 持仓编号或创建时间已变化或缺失，请核实归属');
+    }
+  }
+}
 
 export async function connectMaker(open: Open, job: string, binding: string): Promise<MakerLink> {
   let link: MakerLink | undefined;
@@ -156,7 +169,7 @@ export function makerState(link: MakerLink, book: Book, initialBase: Account, si
   link.checkTerminal = (slot, order) => {
     const prior = reports.get(order.text)?.order;
     if (order.terminal && prior?.terminal && (prior.status === 'FILLED' ||
-        (slot === 'pending' && (prior.status === 'REJECT' || order.status === 'REJECT'))) && !sameTerminal(prior, order)) {
+        ['FAIL', 'REJECT'].includes(prior.status) || ['FAIL', 'REJECT'].includes(order.status)) && !sameTerminal(prior, order)) {
       watchEvidence(book, slot)?.record([{ conflict: true }]);
       throw conflict(order.venue + (prior.status === 'FILLED' ? ' 原单核对与已见满成回报冲突' : ' 原单核对与已见拒单回报冲突'));
     }
@@ -823,6 +836,10 @@ export function makerState(link: MakerLink, book: Book, initialBase: Account, si
       if (order.venue === 'GATE') gateAt = order.at;
       else { shortAt = order.at; reports.delete(order.text); }
     },
-    close() { link.notify = undefined; link.lost = undefined; link.remember = undefined; link.checkTerminal = undefined; invalidate(); },
+    close() {
+      link.verified = { version: link.version, positions: { ...identities } };
+      link.notify = undefined; link.lost = undefined; link.remember = undefined; link.checkTerminal = undefined;
+      invalidate();
+    },
   };
 }

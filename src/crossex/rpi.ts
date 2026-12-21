@@ -1170,7 +1170,7 @@ export async function executeMaker(rt: Runtime, initialPrice: Pricing, initialGu
       }
       fast?.beginOrder(maker, orderBasis);
       placedAt = now();
-      deadline = Math.min(placedAt + MAKER_TTL_MS, job.validUntil);
+      deadline = Math.min(placedAt + MAKER_TTL_MS, cooldowns || reconnected ? batchDeadline : job.validUntil);
       const ack = await send(rt, 'pending', maker, () => {
         orderGuard();
         if (stopBatch || withdrawing || now() >= deadline) {
@@ -1829,6 +1829,7 @@ export async function executeMaker(rt: Runtime, initialPrice: Pricing, initialGu
       const codeNote = final.rejectionCode ? '（代码：' + final.rejectionCode + '）' : '';
       const postOnlyBounce = !withdrawing && final.status === 'REJECT' && !hadFill &&
         final.rejection === POST_ONLY_REJECTION && isMakerTif(tif);
+      if (!postOnlyBounce) postOnlyBounces = 0;
       if (!postOnlyBounce && (final.rejection || ['FAIL', 'REJECT'].includes(final.status))) {
         await settleAccountBeforeExit(false);
         return {

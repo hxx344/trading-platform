@@ -365,6 +365,11 @@ export function openCrossEx({ dir, assertWriter, now = Date.now, market = create
       };
       if (prior) {
         checkReconnect();
+        // Between batches there is no active evidence consumer. An update on
+        // the retired stream may contradict a still-lagging REST snapshot.
+        if (prior.version !== (prior.verified?.version ?? 0)) {
+          throw conflict(privateFailureMessage(prior.ws) + '，断线前有未核实的专户推送，请核对后继续');
+        }
         if (prior.reconnects >= MAX_MAKER_RECONNECTS) throw conflict(privateFailureMessage(prior.ws) + '，已达重连上限');
         if (!canReconnect(prior.ws) || prior.ws.uid !== binding?.uid ||
             prior.lastGroup.some(o => !o.terminal || !['CANCELLED', 'FILLED'].includes(o.status))) {
@@ -393,6 +398,7 @@ export function openCrossEx({ dir, assertWriter, now = Date.now, market = create
           if (next.version || !next.ws.alive) throw conflict('重连核对期间私有推送已变化，请核对原单');
           next.lastGroup = prior.lastGroup;
           next.reconnects = prior.reconnects + 1;
+          if (prior.verified) next.verified = { ...prior.verified, version: next.version };
         }
         runtime.link = next;
       } catch (error) {

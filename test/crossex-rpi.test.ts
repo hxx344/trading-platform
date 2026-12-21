@@ -2448,6 +2448,25 @@ test('Post-Only 连续触价等待 5 秒，按原号复查后刷新实仓和报�
   assert.deepEqual(f.orders.filter(o => o.venue === 'BINANCE').map(o => o.qty), ['2', '8']);
 });
 
+test('Post-Only 临近批次上限恢复，180 秒即撤余，末笔成交仍只对冲一次', async t => {
+  const f = await fixture(t);
+  await f.start({ mode: 'maker' });
+  const start = f.flags.now;
+  let count = 0, cancelledAt = 0;
+  f.flags.placing = o => { if (o.venue === 'GATE' && ++count <= 4) rejectPostOnly(o); };
+  f.flags.onPause = ms => { if (ms === 5000) f.flags.now = start + 179_000; };
+  f.flags.onCancel = () => {
+    cancelledAt = f.flags.now - start;
+    f.fill(f.maker(), '2');
+  };
+  const s = await f.tick();
+  assert.equal(cancelledAt, 180_000);
+  assert.equal(s.job?.status, 'paused', s.job?.message);
+  assert.equal(s.job.done, '2');
+  assert.equal(count, 5);
+  assert.deepEqual(f.orders.filter(o => o.venue === 'BINANCE').map(o => o.qty), ['2']);
+});
+
 test('Post-Only 等待中人工控制、失联、超时、原单或账户异常均不再发单', async t => {
   for (const cause of ['pause', 'stop', 'disconnect', 'deadline', 'late', 'missing', 'changed', 'fill', 'risk', 'external', 'position', 'margin', 'spread']) {
     const f = await fixture(t);

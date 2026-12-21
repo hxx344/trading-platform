@@ -616,8 +616,33 @@ test('capYtDisplayAt 与 summarizeCapYtFundingOi 按独立 openInterestAt 淘汰
   };
   const dumpExpired = capYtDisplayAt(dumpSnap, t0 + 180_001);
   assert.equal(dumpExpired.sources.upbit.ok, false);
+  assert.equal(dumpExpired.sources.rpc.ok, false);
   assert.equal(dumpExpired.dump.upbit.ok, false);
   assert.equal(dumpExpired.dump.upbit.priceKrw, null);
   assert.equal(dumpExpired.dump.progress.depositedUsd, null);
+  assert.equal(dumpExpired.dump.inventory.coreReadCount, 0);
+  assert.equal(dumpExpired.dump.inventory.corePendingCap, null);
+  assert.equal(dumpExpired.dump.inventory.combinedOverhangEstimateCap, null);
+  assert.equal(dumpExpired.dump.inventory.bybitEstimate.estimatedRemainingCap, 44_500_000);
+  assert.equal(dumpExpired.dump.wallets[0].capBalance, null);
   assert.equal(dumpExpired.dump.wallets[0].capValueUsd, null);
+  assert.equal(dumpExpired.dump.wallets[0].ethBalance, null);
+  assert.equal(dumpExpired.dump.wallets[0].gasReady, null);
+
+  // P2-4：Upbit 原本离线时，Bybit 报价单独过期而 Gate 价格仍有效 -> dump 美元估值切换到有效 Gate 价
+  const offlineUpbitSnap = {
+    ...dumpSnap,
+    sources: {
+      ...dumpSnap.sources,
+      upbit: { ok: false, at: null, error: '冷却中' },
+      price: { ok: true, at: t0 + 100_000, error: null },
+      rpc: { ok: true, at: t0 + 100_000, error: null },
+    },
+    market: { ...dumpSnap.market, capPriceUsd: 0.035, capPriceSource: 'Gate' },
+    funding: [{ venue: 'Bybit', symbol: 'CAPUSDT', markPriceUsd: 0.04, fundingRatePeriod: 0, intervalHours: 4, fundingAnnualizedPct: 0, openInterestUsd: null, source: 'platform', updatedAt: t0, openInterestAt: null }],
+    dump: { ...dumpSnap.dump, upbit: { ...dumpSnap.dump.upbit, ok: false, priceKrw: null, priceUsd: null, refPriceUsd: null, refPriceSource: null, premiumPct: null } },
+  };
+  const switched = capYtDisplayAt(offlineUpbitSnap, t0 + 185_000);
+  assert.equal(switched.sources.price.ok, true);
+  assert.equal(switched.dump.progress.depositedUsd, Math.round(9_840_000 * 0.035 * 100) / 100);
 });

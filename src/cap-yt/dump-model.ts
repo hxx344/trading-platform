@@ -522,13 +522,14 @@ export function safeDumpShort(hex: string): string {
   return shortHex(hex, 6, 4);
 }
 
-/** 当 Upbit 源过期或参考价过期时，清空依赖有效时间的派生盘口与溢价（供后端重建与前端 capYtDisplayAt 共用）。 */
+/** 当 Upbit、ETH RPC 或参考价过期时，清空依赖有效时间的派生盘口、链上实读余额与美元估值（供后端重建与前端 capYtDisplayAt 共用）。 */
 export function expireDumpMonitorAt(
   dump: CapYtDumpMonitorView | undefined,
   upbitOk: boolean,
   priceOk: boolean,
   refPriceUsd: number | null,
   refPriceSource: string | null,
+  rpcOk: boolean,
 ): CapYtDumpMonitorView | undefined {
   if (!dump) return undefined;
   let nextUpbit = dump.upbit;
@@ -543,24 +544,40 @@ export function expireDumpMonitorAt(
   const usdPrice = priceOk && refPriceUsd !== null && refPriceUsd > 0 ? refPriceUsd : null;
   const calcUsd = (cap: number | null): number | null =>
     cap !== null && usdPrice !== null ? roundD(cap * usdPrice, 2) : null;
+  const nextWallets: CapDumpWalletView[] = rpcOk
+    ? dump.wallets.map(w => ({
+        ...w,
+        capValueUsd: calcUsd(w.capBalance),
+      }))
+    : dump.wallets.map(w => ({
+        ...w,
+        capBalance: null,
+        capValueUsd: null,
+        ethBalance: null,
+        gasReady: null,
+      }));
+  const nextInventory: CapDumpInventorySummaryView = rpcOk
+    ? {
+        ...dump.inventory,
+        corePendingUsd: calcUsd(dump.inventory.corePendingCap),
+        bybitEstimate: {
+          ...dump.inventory.bybitEstimate,
+          estimatedRemainingUsd: calcUsd(dump.inventory.bybitEstimate.estimatedRemainingCap),
+        },
+      }
+    : buildCapDumpInventorySummary({
+        wallets: nextWallets,
+        bybitTrackedOutflowCap: dump.inventory.bybitEstimate.trackedOutflowCap,
+        refPriceUsd: usdPrice,
+      });
   return {
     ...dump,
     progress: {
       ...dump.progress,
       depositedUsd: calcUsd(dump.progress.depositedCap),
     },
-    inventory: {
-      ...dump.inventory,
-      corePendingUsd: calcUsd(dump.inventory.corePendingCap),
-      bybitEstimate: {
-        ...dump.inventory.bybitEstimate,
-        estimatedRemainingUsd: calcUsd(dump.inventory.bybitEstimate.estimatedRemainingCap),
-      },
-    },
-    wallets: dump.wallets.map(w => ({
-      ...w,
-      capValueUsd: calcUsd(w.capBalance),
-    })),
+    inventory: nextInventory,
+    wallets: nextWallets,
     upbit: nextUpbit,
     recentEvents: dump.recentEvents.map(ev => ({
       ...ev,

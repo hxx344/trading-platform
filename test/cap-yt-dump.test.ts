@@ -31,6 +31,7 @@ import {
 } from '../src/cap-yt/dump-model.ts';
 import {
   CAP_DUMP_BYBIT_HOT_ADDRESS,
+  CAP_DUMP_BYBIT_STAGING_DEPOSITS,
   CAP_DUMP_SAFE_ADDRESS,
   CAP_DUMP_TRACKED_WALLETS,
   CAP_DUMP_UPBIT_COLD_ADDRESS,
@@ -311,13 +312,20 @@ test('buildUpbitMarketView 与 expireDumpMonitorAt 遵守 L093/L217 完整度与
       discoveredChannels: 0,
     },
   };
-  const expiredBoth = expireDumpMonitorAt(dumpView, false, false, null, null)!;
+  const expiredBoth = expireDumpMonitorAt(dumpView, false, false, null, null, false)!;
   assert.equal(expiredBoth.upbit.ok, false);
   assert.equal(expiredBoth.upbit.priceKrw, null);
   assert.equal(expiredBoth.progress.depositedUsd, null);
+  assert.equal(expiredBoth.inventory.coreReadCount, 0);
+  assert.equal(expiredBoth.inventory.corePendingCap, null);
   assert.equal(expiredBoth.inventory.corePendingUsd, null);
+  assert.equal(expiredBoth.inventory.combinedOverhangEstimateCap, null);
+  assert.equal(expiredBoth.inventory.bybitEstimate.estimatedRemainingCap, 44_500_000);
   assert.equal(expiredBoth.inventory.bybitEstimate.estimatedRemainingUsd, null);
+  assert.equal(expiredBoth.wallets[0]!.capBalance, null);
   assert.equal(expiredBoth.wallets[0]!.capValueUsd, null);
+  assert.equal(expiredBoth.wallets[0]!.ethBalance, null);
+  assert.equal(expiredBoth.wallets[0]!.gasReady, null);
   assert.equal(expiredBoth.recentEvents[0]!.amountUsd, null);
 });
 
@@ -905,6 +913,7 @@ test('构建产物隔离与 feed 端到端脱敏：web/dist 与 API 快照绝不
   const allTrackedAddresses = [
     ...CAP_DUMP_TRACKED_WALLETS.map(w => w.address.toLowerCase()),
     ...CAP_DUMP_UPBIT_DEPOSITS.map(d => d.address.toLowerCase()),
+    ...CAP_DUMP_BYBIT_STAGING_DEPOSITS,
     CAP_DUMP_UPBIT_COLD_ADDRESS.toLowerCase(),
     CAP_DUMP_BYBIT_HOT_ADDRESS.toLowerCase(),
   ];
@@ -996,4 +1005,471 @@ test('构建产物隔离与 feed 端到端脱敏：web/dist 与 API 快照绝不
     assert.equal(ETH_ADDR_RE.test(snapJson), false, '快照视图严禁出现任何 42 位地址');
     feed.close();
   });
+});
+
+test('审查回归 P1-1：先全通再单钱包失败不回填旧值，RPC 失败/过期清空链上余额与核心合计', async () => {
+  await withTempDir('tp-cap-dump-p1-1-', async dir => {
+    const store = createCapYtStore({ dir, log: () => {} });
+    try {
+      const t0 = Date.UTC(2026, 11, 21, 21, 0, 0);
+      const engine = createCapYtAlertEngine({
+        store,
+        now: () => t0,
+        robotName: '主力监控机器人',
+        notify: () => true,
+        sendTest: async () => {},
+      });
+      const upbit = buildUpbitMarketView({ raw: makeUpbitRaw(t0), upbitOk: true, refPriceUsd: 0.0915, refPriceSource: 'Bybit', refPriceFresh: true });
+
+      // 1) 首轮全通：8/8 核心实读
+      engine.syncDumpOnchainWallets(makeFullWallets(), true);
+      const v1 = engine.buildDumpView({ upbit, headBlock: CAP_DUMP_BASELINE.anchorBlock + 1, refPriceUsd: 0.0915, priceOk: true });
+      assert.equal(v1.inventory.coreReadCount, 8);
+      assert.ok(v1.inventory.corePendingCap !== null && v1.inventory.corePendingCap > 60_000_000);
+
+      // 2) 次轮单钱包 allowFailure 返回 null：绝不能回填首轮旧值
+      engine.syncDumpOnchainWallets(makeFullWallets({ res_0de2: { capBalance: null, ethBalance: null } }), true);
+      const v2 = engine.buildDumpView({ upbit, headBlock: CAP_DUMP_BASELINE.anchorBlock + 2, refPriceUsd: 0.0915, priceOk: true });
+      assert.equal(v2.inventory.coreReadCount, 7);
+      assert.equal(v2.inventory.corePendingCap, null);
+      assert.equal(v2.inventory.combinedOverhangEstimateCap, null);
+      const wRes = v2.wallets.find(w => w.key === 'res_0de2')!;
+      assert.equal(wRes.capBalance, null);
+      assert.equal(wRes.ethBalance, null);
+
+      // 3) RPC 整源失效：清空全部链上余额，仅保留 Bybit 滞留估算 CAP
+      engine.syncDumpOnchainWallets(undefined, false);
+      const v3 = engine.buildDumpView({ upbit, headBlock: CAP_DUMP_BASELINE.anchorBlock + 3, refPriceUsd: 0.0915, priceOk: true });
+      assert.equal(v3.inventory.coreReadCount, 0);
+      assert.equal(v3.inventory.corePendingCap, null);
+      assert.equal(v3.wallets.every(w => w.capBalance === null && w.ethBalance === null), true);
+      assert.ok(v3.inventory.bybitEstimate.estimatedRemainingCap > 0);
+    } finally {
+      store.close();
+    }
+  });
+});
+
+test('审查回归 P1-2/P1-3：断层跳块不永久锁死多钱包恢复；区块时间未知禁入 60 分钟窗口', async () => {
+  await withTempDir('tp-cap-dump-p1-23-', async dir => {
+    const store = createCapYtStore({ dir, log: () => {} });
+    try {
+      let clock = Date.UTC(2026, 11, 21, 21, 0, 0);
+      const engine = createCapYtAlertEngine({
+        store,
+        now: () => clock,
+        robotName: '主力监控机器人',
+        notify: () => true,
+        sendTest: async () => {},
+      });
+      const cur = engine.view();
+      engine.save({ expectedRevision: cur.revision, config: { ...cur.config, enabled: true, notifyRecovery: true, cooldownMinutes: 5 } });
+      const snapAt = (at: number) => makeSnapshot({ now: at });
+
+      // 1) 区块时间未知（blockTimestamp=undefined -> s.at=null）：即使 3 仓 2 通道同时到达也不得误入 60m 窗口触发多钱包告警
+      const head0 = CAP_DUMP_BASELINE.anchorBlock + 20;
+      const r0 = engine.nextCapDumpScanRange(head0, clock, true)!;
+      const noTimeEvents = [
+        { ...rawTransfer(head0 - 5, 0, 'nt1', BURNER_27E8, UPBIT_DEP_1, 600_000, clock), blockTimestamp: undefined },
+        { ...rawTransfer(head0 - 4, 0, 'nt2', BURNER_6C40, UPBIT_DEP_2, 600_000, clock), blockTimestamp: undefined },
+        { ...rawTransfer(head0 - 3, 0, 'nt3', RES_0DE2, UPBIT_DEP_2, 600_000, clock), blockTimestamp: undefined },
+      ];
+      engine.beginPollBatch();
+      engine.recordCapDumpScanResult({
+        signals: sanitizeCapTransferLogs(noTimeEvents),
+        scannedFromBlock: r0.fromBlock,
+        scannedToBlock: r0.toBlock,
+        headBlock: head0,
+        truncated: false,
+        droppedBlocks: 0,
+        endpointLabel: 'mock-rpc',
+      }, snapAt(clock), clock, r0.epoch);
+      engine.flushPollBatch(snapAt(clock), clock);
+      assert.equal(engine.view().history.filter(h => h.kind === 'dump_multi_wallet_split').length, 0, '缺区块时间不得误触发 60m 多钱包并发告警');
+      assert.equal(engine.buildDumpView({ upbit: buildUpbitMarketView({ raw: null, upbitOk: false, refPriceUsd: 0.09, refPriceSource: null, refPriceFresh: false }), headBlock: head0, refPriceUsd: 0.09, priceOk: true }).recentEvents[0]!.at, null);
+
+      // 2) 超过 7200 块断层跳扫，再推进 65 分钟（越过 60m 窗口缺口）-> 触发多钱包告警 -> 再过 65 分钟恢复 -> 再次触发
+      clock += 65 * 60_000;
+      const farHead = head0 + CAP_DUMP_MAX_CATCHUP_BLOCKS + 500;
+      const rGap = engine.nextCapDumpScanRange(farHead, clock, true)!;
+      engine.beginPollBatch();
+      engine.recordCapDumpScanResult({
+        signals: [],
+        scannedFromBlock: rGap.fromBlock,
+        scannedToBlock: rGap.toBlock,
+        headBlock: farHead,
+        truncated: false,
+        droppedBlocks: 0,
+        endpointLabel: 'mock-rpc',
+      }, snapAt(clock), clock, rGap.epoch);
+      engine.flushPollBatch(snapAt(clock), clock);
+      assert.equal(engine.view().scan.capDumpState, 'gap_detected');
+
+      clock += 65 * 60_000;
+      const h1 = farHead + 10;
+      const r1 = engine.nextCapDumpScanRange(h1, clock, true)!;
+      engine.beginPollBatch();
+      engine.recordCapDumpScanResult({
+        signals: sanitizeCapTransferLogs([
+          rawTransfer(h1 - 2, 0, 'mw1a', BURNER_27E8, UPBIT_DEP_1, 300_000, clock - 60_000),
+          rawTransfer(h1 - 2, 1, 'mw1b', BURNER_6C40, UPBIT_DEP_2, 300_000, clock - 45_000),
+          rawTransfer(h1 - 1, 0, 'mw1c', RES_0DE2, UPBIT_DEP_2, 300_000, clock - 30_000),
+        ]),
+        scannedFromBlock: r1.fromBlock,
+        scannedToBlock: r1.toBlock,
+        headBlock: h1,
+        truncated: false,
+        droppedBlocks: 0,
+        endpointLabel: 'mock-rpc',
+      }, snapAt(clock), clock, r1.epoch);
+      engine.flushPollBatch(snapAt(clock), clock);
+      assert.equal(engine.view().history.filter(h => h.kind === 'dump_multi_wallet_split' && h.severity === 'critical').length, 1);
+
+      // 65 分钟后窗口自然清空：即使 ledger.gapBlocks > 0（scanState='gap_detected'），60m 窗口已完整，应正常恢复重武装
+      clock += 65 * 60_000;
+      const h2 = h1 + 10;
+      const r2 = engine.nextCapDumpScanRange(h2, clock, true)!;
+      engine.beginPollBatch();
+      engine.recordCapDumpScanResult({
+        signals: [],
+        scannedFromBlock: r2.fromBlock,
+        scannedToBlock: r2.toBlock,
+        headBlock: h2,
+        truncated: false,
+        droppedBlocks: 0,
+        endpointLabel: 'mock-rpc',
+      }, snapAt(clock), clock, r2.epoch);
+      engine.flushPollBatch(snapAt(clock), clock);
+      assert.equal(engine.view().history.filter(h => h.kind === 'dump_multi_wallet_split' && h.severity === 'recovery').length, 1, '历史断层后过 60 分钟应能正常恢复重武装');
+
+      // 再次多钱包并发充币：必须再次触发第 2 次 critical 告警
+      clock += 10 * 60_000;
+      const h3 = h2 + 10;
+      const r3 = engine.nextCapDumpScanRange(h3, clock, true)!;
+      engine.beginPollBatch();
+      engine.recordCapDumpScanResult({
+        signals: sanitizeCapTransferLogs([
+          rawTransfer(h3 - 2, 0, 'mw2a', BURNER_27E8, UPBIT_DEP_1, 300_000, clock - 60_000),
+          rawTransfer(h3 - 2, 1, 'mw2b', BURNER_6C40, UPBIT_DEP_2, 300_000, clock - 45_000),
+          rawTransfer(h3 - 1, 0, 'mw2c', RES_3C4B, UPBIT_DEP_2, 300_000, clock - 30_000),
+        ]),
+        scannedFromBlock: r3.fromBlock,
+        scannedToBlock: r3.toBlock,
+        headBlock: h3,
+        truncated: false,
+        droppedBlocks: 0,
+        endpointLabel: 'mock-rpc',
+      }, snapAt(clock), clock, r3.epoch);
+      engine.flushPollBatch(snapAt(clock), clock);
+      assert.equal(engine.view().history.filter(h => h.kind === 'dump_multi_wallet_split' && h.severity === 'critical').length, 2, '恢复重武装后新一轮多钱包并发充币应再次告警');
+    } finally {
+      store.close();
+    }
+  });
+});
+
+test('审查回归 P1-4/P1-6/P2-3：两跳分批 FIFO 扣减、合并归集子 eventId、飞书失败跨重启补发与新地址直充已知通道', async () => {
+  await withTempDir('tp-cap-dump-p1-46-', async dir => {
+    const store = createCapYtStore({ dir, log: () => {} });
+    try {
+      let clock = Date.UTC(2026, 11, 21, 21, 30, 0);
+      let failNotify = false;
+      const sentCards: FeishuCard[] = [];
+      const makeEngine = () => createCapYtAlertEngine({
+        store,
+        now: () => clock,
+        robotName: '主力监控机器人',
+        notify: (_text, card) => {
+          if (failNotify) return false;
+          if (card) sentCards.push(card);
+          return true;
+        },
+        sendTest: async () => {},
+      });
+      const engine = makeEngine();
+      const cur = engine.view();
+      engine.save({ expectedRevision: cur.revision, config: { ...cur.config, enabled: true, dumpUpbitDepositTxMinCap: 500_000 } });
+      const snap = makeSnapshot({ now: clock });
+
+      // 1) P1-4a 分批两跳归集：burner_6c40 -> HOP_A (5M)，随后分两笔 2M + 3M 归集至 upbit_hot -> 总计归因 5M
+      const HOP_A = '0x6666666666666666666666666666666666666661';
+      const h1 = CAP_DUMP_BASELINE.anchorBlock + 30;
+      const r1 = engine.nextCapDumpScanRange(h1, clock, true)!;
+      engine.beginPollBatch();
+      engine.recordCapDumpScanResult({
+        signals: sanitizeCapTransferLogs([
+          rawTransfer(h1 - 5, 0, 'split1', BURNER_6C40, HOP_A, 5_000_000, clock - 60_000),
+          rawTransfer(h1 - 3, 0, 'split2', HOP_A, CAP_DUMP_UPBIT_HOT_ADDRESS, 2_000_000, clock - 40_000),
+          rawTransfer(h1 - 2, 0, 'split3', HOP_A, CAP_DUMP_UPBIT_HOT_ADDRESS, 3_000_000, clock - 20_000),
+        ]),
+        scannedFromBlock: r1.fromBlock,
+        scannedToBlock: r1.toBlock,
+        headBlock: h1,
+        truncated: false,
+        droppedBlocks: 0,
+        endpointLabel: 'mock-rpc',
+      }, snap, clock, r1.epoch);
+      engine.flushPollBatch(snap, clock);
+      assert.equal(engine.buildDumpView({ upbit: buildUpbitMarketView({ raw: null, upbitOk: false, refPriceUsd: 0.09, refPriceSource: null, refPriceFresh: false }), headBlock: h1, refPriceUsd: 0.09, priceOk: true }).progress.depositedCap, CAP_DUMP_BASELINE.anchorDepositedCap + 5_000_000);
+      assert.equal(engine.view().history.filter(h => h.kind === 'dump_upbit_deposit_tx').length, 2, '两笔分批归集均应触发单笔告警');
+
+      // 2) P2-3 已发现新通道后续再次归集：不应在 recentEvents 重复追加 upbit_hot_in
+      clock += 60_000;
+      const h2 = h1 + 10;
+      const r2 = engine.nextCapDumpScanRange(h2, clock, true)!;
+      engine.beginPollBatch();
+      engine.recordCapDumpScanResult({
+        signals: sanitizeCapTransferLogs([
+          rawTransfer(h2 - 3, 0, 'hop2a', BURNER_6C40, HOP_A, 1_000_000, clock - 30_000),
+          rawTransfer(h2 - 2, 0, 'hop2b', HOP_A, CAP_DUMP_UPBIT_HOT_ADDRESS, 1_000_000, clock - 15_000),
+        ]),
+        scannedFromBlock: r2.fromBlock,
+        scannedToBlock: r2.toBlock,
+        headBlock: h2,
+        truncated: false,
+        droppedBlocks: 0,
+        endpointLabel: 'mock-rpc',
+      }, snap, clock, r2.epoch);
+      engine.flushPollBatch(snap, clock);
+      const v2 = engine.buildDumpView({ upbit: buildUpbitMarketView({ raw: null, upbitOk: false, refPriceUsd: 0.09, refPriceSource: null, refPriceFresh: false }), headBlock: h2, refPriceUsd: 0.09, priceOk: true });
+      assert.equal(v2.recentEvents.filter(e => e.kind === 'upbit_hot_in').length, 0, '已发现新通道后续归集不得重复追加 upbit_hot_in');
+
+      // 3) P1-4b 合并两跳归集 + P2-3 飞书发送失败后跨进程重启补发，不互相覆盖
+      const HOP_B = '0x6666666666666666666666666666666666666662';
+      failNotify = true;
+      clock += 60_000;
+      const h3 = h2 + 10;
+      const r3 = engine.nextCapDumpScanRange(h3, clock, true)!;
+      engine.beginPollBatch();
+      engine.recordCapDumpScanResult({
+        signals: sanitizeCapTransferLogs([
+          rawTransfer(h3 - 4, 0, 'merge1', BURNER_6C40, HOP_B, 1_000_000, clock - 40_000),
+          rawTransfer(h3 - 3, 0, 'merge2', RES_0DE2, HOP_B, 1_000_000, clock - 30_000),
+          rawTransfer(h3 - 2, 0, 'merge3', HOP_B, CAP_DUMP_UPBIT_HOT_ADDRESS, 2_000_000, clock - 10_000),
+        ]),
+        scannedFromBlock: r3.fromBlock,
+        scannedToBlock: r3.toBlock,
+        headBlock: h3,
+        truncated: false,
+        droppedBlocks: 0,
+        endpointLabel: 'mock-rpc',
+      }, snap, clock, r3.epoch);
+      engine.flushPollBatch(snap, clock);
+      const v3 = engine.buildDumpView({ upbit: buildUpbitMarketView({ raw: null, upbitOk: false, refPriceUsd: 0.09, refPriceSource: null, refPriceFresh: false }), headBlock: h3, refPriceUsd: 0.09, priceOk: true });
+      const mergeEvents = v3.recentEvents.filter(e => e.blockNumber === h3 - 2 && e.kind === 'upbit_deposit');
+      assert.equal(mergeEvents.length, 2, '同笔合并归集拆分的两条归因记录均应保留');
+      assert.notEqual(mergeEvents[0]!.eventId, mergeEvents[1]!.eventId, '同笔归集拆分必须拥有唯一子 eventId');
+
+      // 模拟进程重启并恢复飞书：重启后应补发先前失败的两条单笔告警
+      failNotify = false;
+      clock += 60_000;
+      const restarted = makeEngine();
+      const cardsBefore = sentCards.length;
+      restarted.beginPollBatch();
+      restarted.evaluateSnapshot(makeSnapshot({ now: clock }), [], false, clock);
+      restarted.flushPollBatch(makeSnapshot({ now: clock }), clock);
+      assert.ok(sentCards.length > cardsBefore, '飞书失败的单笔事件重启后应自动补发');
+      assert.ok(restarted.view().history.filter(h => h.kind === 'dump_upbit_deposit_tx').length >= 5, '合并归集的两条单笔告警均应送达且不互相覆盖');
+
+      // 4) P1-6 未预置新外部地址直接向已知专属 Upbit 通道充币 -> 必须纳入账本与告警
+      clock += 60_000;
+      const h4 = h3 + 10;
+      const beforeDep = restarted.buildDumpView({ upbit: buildUpbitMarketView({ raw: null, upbitOk: false, refPriceUsd: 0.09, refPriceSource: null, refPriceFresh: false }), headBlock: h3, refPriceUsd: 0.09, priceOk: true }).progress.depositedCap;
+      const r4 = restarted.nextCapDumpScanRange(h4, clock, true)!;
+      restarted.beginPollBatch();
+      restarted.recordCapDumpScanResult({
+        signals: sanitizeCapTransferLogs([
+          rawTransfer(h4 - 2, 0, 'extdep', EXTERNAL_RANDOM, UPBIT_DEP_1, 4_000_000, clock - 10_000),
+        ]),
+        scannedFromBlock: r4.fromBlock,
+        scannedToBlock: r4.toBlock,
+        headBlock: h4,
+        truncated: false,
+        droppedBlocks: 0,
+        endpointLabel: 'mock-rpc',
+      }, makeSnapshot({ now: clock }), clock, r4.epoch);
+      restarted.flushPollBatch(makeSnapshot({ now: clock }), clock);
+      const afterDep = restarted.buildDumpView({ upbit: buildUpbitMarketView({ raw: null, upbitOk: false, refPriceUsd: 0.09, refPriceSource: null, refPriceFresh: false }), headBlock: h4, refPriceUsd: 0.09, priceOk: true }).progress.depositedCap;
+      assert.equal(afterDep, beforeDep + 4_000_000, '新中转地址直充已知专属 Upbit 通道必须计入 depositedCap');
+    } finally {
+      store.close();
+    }
+  });
+});
+
+test('审查回归 P1-5/P2-1：冷却期内抬高本轮累计阈值立即重武装；买盘骤降旧峰滑出后正常恢复', async () => {
+  await withTempDir('tp-cap-dump-p1-5-p2-1-', async dir => {
+    const store = createCapYtStore({ dir, log: () => {} });
+    try {
+      let clock = Date.UTC(2026, 11, 21, 22, 0, 0);
+      const engine = createCapYtAlertEngine({
+        store,
+        now: () => clock,
+        robotName: '主力监控机器人',
+        notify: () => true,
+        sendTest: async () => {},
+      });
+      const cur = engine.view();
+      engine.save({
+        expectedRevision: cur.revision,
+        config: {
+          ...cur.config,
+          enabled: true,
+          notifyRecovery: true,
+          cooldownMinutes: 30,
+          dumpUpbitRoundTotalMinCap: 15_000_000,
+          dumpUpbitBidWallMinUsd: null,
+          dumpUpbitBidWallDropPct: 40,
+        },
+      });
+
+      // 1) P1-5：t=0 越过 15M 触发累计告警 -> t=+3m（远小于 30m 冷却）抬高阈值到 20M -> t=+5m 越过 20M 立即触发
+      const h1 = CAP_DUMP_BASELINE.anchorBlock + 10;
+      const r1 = engine.nextCapDumpScanRange(h1, clock, true)!;
+      engine.beginPollBatch();
+      engine.recordCapDumpScanResult({
+        signals: sanitizeCapTransferLogs([rawTransfer(h1 - 1, 0, 'rt1', BURNER_27E8, UPBIT_DEP_1, 6_000_000, clock - 10_000)]),
+        scannedFromBlock: r1.fromBlock,
+        scannedToBlock: r1.toBlock,
+        headBlock: h1,
+        truncated: false,
+        droppedBlocks: 0,
+        endpointLabel: 'mock-rpc',
+      }, makeSnapshot({ now: clock }), clock, r1.epoch);
+      engine.flushPollBatch(makeSnapshot({ now: clock }), clock);
+      assert.equal(engine.view().history.filter(h => h.kind === 'dump_upbit_round_total').length, 1);
+
+      clock += 3 * 60_000;
+      const cfg2 = engine.view();
+      engine.save({ expectedRevision: cfg2.revision, config: { ...cfg2.config, dumpUpbitRoundTotalMinCap: 20_000_000 } });
+
+      clock += 2 * 60_000; // 仅距上次触发 5 分钟（< 30 分钟冷却）
+      const h2 = h1 + 10;
+      const r2 = engine.nextCapDumpScanRange(h2, clock, true)!;
+      engine.beginPollBatch();
+      engine.recordCapDumpScanResult({
+        signals: sanitizeCapTransferLogs([rawTransfer(h2 - 1, 0, 'rt2', BURNER_27E8, UPBIT_DEP_1, 5_000_000, clock - 10_000)]),
+        scannedFromBlock: r2.fromBlock,
+        scannedToBlock: r2.toBlock,
+        headBlock: h2,
+        truncated: false,
+        droppedBlocks: 0,
+        endpointLabel: 'mock-rpc',
+      }, makeSnapshot({ now: clock }), clock, r2.epoch);
+      engine.flushPollBatch(makeSnapshot({ now: clock }), clock);
+      assert.equal(engine.view().history.filter(h => h.kind === 'dump_upbit_round_total').length, 2, '冷却期内上调阈值再次越线不得被旧档位冷却吞掉');
+
+      // 2) P2-1：买盘由 ~$55k 骤降至 ~$14k 触发骤降告警，随后在 ~$14k 持续超 15 分钟旧峰滑出（peak15m < $20k）应正常恢复重武装
+      const evalBid = (at: number, sizePerLevel: number) => {
+        const upb = buildUpbitMarketView({
+          raw: makeUpbitRaw(at, { priceKrw: 135, stepKrw: 0.35, levels: 30, bidSizePerLevel: sizePerLevel }),
+          upbitOk: true,
+          refPriceUsd: 0.0915,
+          refPriceSource: 'Bybit',
+          refPriceFresh: true,
+        });
+        const snap = makeSnapshot({ now: at, dump: engine.buildDumpView({ upbit: upb, headBlock: h2, refPriceUsd: 0.0915, priceOk: true }) });
+        engine.beginPollBatch();
+        engine.evaluateSnapshot(snap, [], false, at);
+        engine.flushPollBatch(snap, at);
+        return upb.bid2Usd!;
+      };
+      const peakUsd = evalBid(clock + 60_000, 80_000); // ~$58k >= $20k
+      assert.ok(peakUsd >= 20_000);
+      const lowUsd = evalBid(clock + 120_000, 18_000); // ~$13k < $20k, drop ~77% >= 40%
+      assert.ok(lowUsd < 20_000);
+      assert.equal(engine.view().history.filter(h => h.kind === 'dump_upbit_bid_wall_drop' && h.severity === 'critical').length, 1);
+
+      // 16 分钟后在低深度采样 2 点，旧 $58k 峰值滑出窗口 -> 应正常恢复而不是永久锁死
+      evalBid(clock + 18 * 60_000, 18_000);
+      evalBid(clock + 19 * 60_000, 18_000);
+      assert.equal(engine.view().history.filter(h => h.kind === 'dump_upbit_bid_wall_drop' && h.severity === 'recovery').length, 1, '旧峰值滑出 15 分钟窗口后买盘骤降规则应正常恢复重武装');
+    } finally {
+      store.close();
+    }
+  });
+});
+
+test('审查回归 P2-2/P2-4：Upbit 慢响应以请求起点 t0 锚定；CAP 日志超限自动有界二分扫描', async () => {
+  // 1) Upbit 慢响应 4 秒：fetchedAt 必须等于请求起点 t0（L049）
+  let fakeNow = Date.UTC(2026, 11, 21, 22, 30, 0);
+  const startT0 = fakeNow;
+  const upbitClients = createCapYtClients({
+    now: () => fakeNow,
+    fetchImpl: async url => {
+      fakeNow += 2_000; // 模拟两次请求各慢 2 秒
+      const u = String(url);
+      if (u === CAP_YT_URLS.upbitTickerUrl) {
+        return new Response(JSON.stringify([
+          { market: 'KRW-CAP', trade_price: 135, signed_change_rate: 0.01, acc_trade_volume_24h: 10_000_000, acc_trade_price_24h: 1_350_000_000, timestamp: startT0 },
+          { market: 'KRW-USDT', trade_price: 1475, timestamp: startT0 },
+        ]), { status: 200, headers: { 'content-type': 'application/json' } });
+      }
+      return new Response(JSON.stringify([{
+        market: 'KRW-CAP',
+        timestamp: startT0,
+        orderbook_units: [{ bid_price: 134.9, bid_size: 100_000, ask_price: 135.1, ask_size: 100_000 }],
+      }]), { status: 200, headers: { 'content-type': 'application/json' } });
+    },
+  });
+  const upbitRes = await upbitClients.fetchUpbitCapMarket!();
+  assert.equal(upbitRes.fetchedAt, startT0, 'fetchedAt 必须锚定在请求发起时刻 t0');
+
+  // 2) CAP Transfer 40 块范围报 query returned more than 10000 results -> 自动二分缩小块跨度并完整返回事件
+  const spans: number[] = [];
+  const encodeAddrTopic = (addr: string) => `0x${'0'.repeat(24)}${addr.slice(2).toLowerCase()}`;
+  const rpcClients = createCapYtClients({
+    rpcUrls: ['https://rpc.example.test'],
+    now: () => startT0,
+    fetchImpl: async (_url, init) => {
+      const body = JSON.parse(String(init?.body ?? '{}')) as { method?: string; params?: unknown[]; id?: number } | Array<{ id: number }>;
+      if (Array.isArray(body)) {
+        return new Response(JSON.stringify(body.map(item => ({
+          jsonrpc: '2.0',
+          id: item.id,
+          result: { number: `0x${item.id.toString(16)}`, timestamp: `0x${Math.floor(startT0 / 1000).toString(16)}`, hash: `0x${'ab'.repeat(32)}` },
+        }))), { status: 200, headers: { 'content-type': 'application/json' } });
+      }
+      if (body.method === 'eth_getBlockByNumber') {
+        const blkHex = String(body.params?.[0] ?? '0x1');
+        return new Response(JSON.stringify({
+          jsonrpc: '2.0',
+          id: body.id ?? 1,
+          result: { number: blkHex, timestamp: `0x${Math.floor(startT0 / 1000).toString(16)}`, hash: `0x${'ab'.repeat(32)}` },
+        }), { status: 200, headers: { 'content-type': 'application/json' } });
+      }
+      const filter = (body.params?.[0] ?? {}) as { fromBlock: string; toBlock: string };
+      const fromB = Number.parseInt(filter.fromBlock, 16);
+      const toB = Number.parseInt(filter.toBlock, 16);
+      const span = toB - fromB + 1;
+      spans.push(span);
+      if (span > 10) {
+        return new Response(JSON.stringify({
+          jsonrpc: '2.0',
+          id: 1,
+          error: { code: -32005, message: 'query returned more than 10000 results' },
+        }), { status: 200, headers: { 'content-type': 'application/json' } });
+      }
+      const logs = fromB <= 26_681_005 && toB >= 26_681_005
+        ? [{
+            address: CAP_YT_CONTRACTS.capToken,
+            blockNumber: `0x${(26_681_005).toString(16)}`,
+            blockHash: `0x${'ab'.repeat(32)}`,
+            logIndex: '0x0',
+            transactionHash: `0x${'11'.repeat(32)}`,
+            topics: [
+              '0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef',
+              encodeAddrTopic(BURNER_27E8),
+              encodeAddrTopic(UPBIT_DEP_1),
+            ],
+            data: `0x${(1_000_000n * 10n ** 18n).toString(16).padStart(64, '0')}`,
+          }]
+        : [];
+      return new Response(JSON.stringify({ jsonrpc: '2.0', id: 1, result: logs }), { status: 200, headers: { 'content-type': 'application/json' } });
+    },
+  });
+  const scanRes = await rpcClients.fetchCapTransfers!(26_681_000, 26_681_039);
+  assert.ok(spans.includes(40) && spans.some(s => s <= 10), '应从 40 块自动二分缩小到 <=10 块并完成扫描');
+  assert.equal(scanRes.events.length, 1);
+  assert.equal(scanRes.events[0]!.amountCap, 1_000_000);
 });

@@ -105,30 +105,41 @@ export function createCapYtSnapshotReceiver(clock: () => number = Date.now) {
   };
 }
 
-/** 两次读取间价格、Pendle 或 Upbit 市场也会过期。保留不依赖失效源的字段，避免在浏览器端继续展示旧价估值或过期盘口。 */
+/** 两次读取间价格、Pendle、ETH RPC 或 Upbit 市场也会过期。保留不依赖失效源的字段，避免在浏览器端继续展示旧价估值、过期盘口或过期链上余额。 */
 export function capYtDisplayAt(data: CapYtSnapshotView, at: number) {
   const sources = capYtSourcesAt(data.sources, at, data.staleAfterMs);
   const funding = data.funding.map(row => capYtVenueAt(row, at, data.staleAfterMs));
   const priceOk = sources.price.ok;
+  const rpcOk = sources.rpc?.ok ?? false;
   const pendleExpired = data.sources.pendle !== undefined && !sources.pendle.ok;
   const upbitOk = sources.upbit?.ok ?? false;
   const bybitQuote = funding.find(
     f => f.venue.trim().toLowerCase() === 'bybit' && f.markPriceUsd !== null && f.markPriceUsd > 0,
   );
+  const origBybitQuote = data.funding.find(
+    f => f.venue.trim().toLowerCase() === 'bybit' && f.markPriceUsd !== null && f.markPriceUsd > 0,
+  );
+  const origDumpRefPriceUsd = origBybitQuote?.markPriceUsd ?? (data.sources.price?.ok ? data.market.capPriceUsd : null);
   const dumpRefPriceUsd = bybitQuote?.markPriceUsd ?? (priceOk ? data.market.capPriceUsd : null);
   const dumpRefPriceSource = bybitQuote
     ? `${bybitQuote.venue}${bybitQuote.source === 'platform' ? ' (平台行情)' : ' 公开'}`
     : (priceOk ? data.market.capPriceSource : null);
   const dumpPriceOk = bybitQuote !== undefined || priceOk;
+  const dumpHasOnchainWallets = data.dump !== undefined && (
+    data.dump.inventory.coreReadCount > 0
+    || data.dump.wallets.some(w => w.capBalance !== null || w.ethBalance !== null)
+  );
   const dumpNeedsExpire = data.dump !== undefined && (
     (data.dump.upbit.ok && !upbitOk)
+    || (!rpcOk && dumpHasOnchainWallets)
     || !dumpPriceOk
+    || origDumpRefPriceUsd !== dumpRefPriceUsd
     || (data.dump.upbit.ok && data.dump.upbit.refPriceSource !== dumpRefPriceSource)
   );
   if (priceOk && !pendleExpired && !dumpNeedsExpire) return { ...data, sources, funding };
   const nextDump = data.dump !== undefined
     ? (dumpNeedsExpire
-        ? expireDumpMonitorAt(data.dump, upbitOk, dumpPriceOk, dumpRefPriceUsd, dumpRefPriceSource)
+        ? expireDumpMonitorAt(data.dump, upbitOk, dumpPriceOk, dumpRefPriceUsd, dumpRefPriceSource, rpcOk)
         : data.dump)
     : undefined;
   const positions = priceOk

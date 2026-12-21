@@ -108,7 +108,7 @@ export function isCapDumpRelevantPair(fromAddr: string, toAddr: string): boolean
   const srcWallet = WALLET_BY_ADDR.get(from);
   const dstWallet = WALLET_BY_ADDR.get(to);
   if (srcWallet && srcWallet.key !== 'upbit_hot') return true;
-  if (UPBIT_DEPOSIT_BY_ADDR.has(to)) return true;
+  if (UPBIT_DEPOSIT_BY_ADDR.has(to) && from !== CAP_DUMP_UPBIT_HOT_ADDRESS && from !== CAP_DUMP_UPBIT_COLD_ADDRESS) return true;
   if (to === CAP_DUMP_UPBIT_HOT_ADDRESS && from !== CAP_DUMP_UPBIT_COLD_ADDRESS) return true;
   if (from === CAP_DUMP_UPBIT_HOT_ADDRESS && to !== CAP_DUMP_UPBIT_COLD_ADDRESS) return true;
   if (from === CAP_DUMP_BYBIT_HOT_ADDRESS && Boolean(dstWallet && dstWallet.group === 'core')) return true;

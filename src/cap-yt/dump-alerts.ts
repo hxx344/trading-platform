@@ -52,8 +52,9 @@ const PUMP_MIN_SPAN_MS = 5 * 60_000;
 const PUMP_MIN_UPBIT_VOL_USD = 2_000_000;
 const MAJOR_FUNDING_VENUES = new Set(['binance', 'bybit', 'okx', 'bitget']);
 const SAFE_HEX_TAG_RE = /^[0-9a-f]{16}$/;
-const SAFE_EVENT_ID_RE = /^b\d+:i\d+:[0-9a-f]{12}$/;
+const SAFE_EVENT_ID_RE = /^b\d+:i\d+:[0-9a-f]{12}(?::\d+)?$/;
 const FULL_HEX_RE = /0x[0-9a-fA-F]{40,}/;
+const MAX_PENDING_EVENT_ALERTS = 20;
 
 export interface DumpSplitWindowEntry {
   eventId: string;
@@ -90,7 +91,9 @@ export interface CapDumpLedgerMeta {
   reportedEventIds: string[];
   recentEvents: CapDumpFlowEventView[];
   splitWindow: DumpSplitWindowEntry[];
+  splitWindowIncompleteUntil: number;
   pendingHops: DumpPendingHopEntry[];
+  pendingEventAlerts: DumpEventAlertCandidate[];
 }
 
 export interface CapDumpEthGasWalletState {
@@ -207,7 +210,9 @@ export function defaultCapDumpLedger(): CapDumpLedgerMeta {
     reportedEventIds: [],
     recentEvents: [],
     splitWindow: [],
+    splitWindowIncompleteUntil: 0,
     pendingHops: [],
+    pendingEventAlerts: [],
   };
 }
 
@@ -321,6 +326,44 @@ export function parseCapDumpLedgerMeta(raw: string | null | undefined): CapDumpL
         }
       }
     }
+    const splitWindowIncompleteUntil = typeof obj.splitWindowIncompleteUntil === 'number'
+      && Number.isFinite(obj.splitWindowIncompleteUntil)
+      && obj.splitWindowIncompleteUntil >= 0
+      ? obj.splitWindowIncompleteUntil
+      : 0;
+    const pendingEventAlerts: DumpEventAlertCandidate[] = [];
+    if (Array.isArray(obj.pendingEventAlerts)) {
+      for (const item of obj.pendingEventAlerts) {
+        if (!item || typeof item !== 'object' || Array.isArray(item)) continue;
+        const r = item as Record<string, unknown>;
+        const kind = r.kind;
+        const eventId = typeof r.eventId === 'string' && SAFE_EVENT_ID_RE.test(r.eventId) ? r.eventId : null;
+        const srcLabel = safeShortString(r.srcLabel, 64);
+        const dstLabel = safeShortString(r.dstLabel, 64);
+        const txShort = safeShortString(r.txShort, 20);
+        if (
+          (kind === 'dump_upbit_deposit_tx' || kind === 'dump_safe_outflow')
+          && eventId && srcLabel && dstLabel && txShort
+          && typeof r.amountCap === 'number' && Number.isFinite(r.amountCap) && r.amountCap > 0
+          && typeof r.threshold === 'number' && Number.isFinite(r.threshold) && r.threshold > 0
+          && typeof r.blockNumber === 'number' && Number.isSafeInteger(r.blockNumber) && r.blockNumber > 0
+          && typeof r.at === 'number' && Number.isFinite(r.at) && r.at > 0
+        ) {
+          pendingEventAlerts.push({
+            kind,
+            eventId,
+            amountCap: r.amountCap,
+            threshold: r.threshold,
+            blockNumber: r.blockNumber,
+            at: r.at,
+            srcLabel,
+            dstLabel,
+            txShort,
+            ...(r.viaTwoHop === true ? { viaTwoHop: true } : {}),
+          });
+        }
+      }
+    }
     return {
       version: 1,
       lastBlock,
@@ -337,7 +380,9 @@ export function parseCapDumpLedgerMeta(raw: string | null | undefined): CapDumpL
       reportedEventIds,
       recentEvents: recentEvents.slice(0, MAX_RECENT_EVENTS),
       splitWindow: splitWindow.slice(-MAX_SPLIT_WINDOW_ENTRIES),
+      splitWindowIncompleteUntil,
       pendingHops: pendingHops.slice(-MAX_PENDING_HOPS),
+      pendingEventAlerts: pendingEventAlerts.slice(-MAX_PENDING_EVENT_ALERTS),
     };
   } catch {
     return base;
@@ -442,6 +487,8 @@ export interface CapDumpTracker {
     priceOk: boolean;
   }): CapYtDumpMonitorView;
   depositedCap(): number;
+  getPendingEventAlerts(): readonly DumpEventAlertCandidate[];
+  setPendingEventAlerts(items: readonly DumpEventAlertCandidate[]): void;
 }
 
 export function createCapDumpTracker(): CapDumpTracker {
@@ -564,12 +611,16 @@ export function createCapDumpTracker(): CapDumpTracker {
       for (const s of ordered) {
         if (seenEventIds.has(s.eventId)) continue;
         pushSeenEvent(s.eventId);
-        const eventAt = s.at !== null && Number.isFinite(s.at) && s.at <= at + 60_000 ? s.at : at;
+        const hasValidBlockTime = s.at !== null && Number.isFinite(s.at) && s.at > 0 && s.at <= at + 60_000;
+        const eventAt: number | null = hasValidBlockTime ? s.at : null;
+        const alertAt = eventAt ?? at;
 
         let recordedAsUpbitDeposit = false;
 
-        // 1. 追踪钱包直接充入已知或已发现的 Upbit 充值通道
-        if (s.srcIsTrackedOutflowSource && (s.dstIsKnownUpbitDeposit || discoveredChannelSet.has(s.dstTag))) {
+        // 1. 追踪钱包充入已知/已发现 Upbit 充值通道，或任意外部新地址直接充入主力已知专属 Upbit 充值通道（排除 Upbit 冷热钱包内部调度）
+        const isDirectKnownChannel = s.dstIsKnownUpbitDeposit && !s.srcIsUpbitHot && !s.srcIsUpbitCold;
+        const isTrackedToChannel = s.srcIsTrackedOutflowSource && (s.dstIsKnownUpbitDeposit || discoveredChannelSet.has(s.dstTag));
+        if (isDirectKnownChannel || isTrackedToChannel) {
           recordedAsUpbitDeposit = true;
           const channelTag = s.dstKey ?? `hop:${s.dstTag}`;
           const dstLabel = s.dstIsKnownUpbitDeposit ? s.dstLabel : `Upbit 充值通道 (${s.dstShort})`;
@@ -590,8 +641,12 @@ export function createCapDumpTracker(): CapDumpTracker {
             dstChannelTag: channelTag,
             txShort: s.txShort,
           });
-          if (s.srcKey) {
-            ledger.splitWindow.push({ eventId: s.eventId, at: eventAt, srcKey: s.srcKey, channelTag, amountCap: s.amountCap });
+          const splitSrcKey = s.srcKey ?? `ext:${s.srcTag}`;
+          if (eventAt !== null) {
+            ledger.splitWindow.push({ eventId: s.eventId, at: eventAt, srcKey: splitSrcKey, channelTag, amountCap: s.amountCap });
+          } else {
+            // 区块时间未知或异常时禁止按接收时刻入 60 分钟窗口，并标记 60 分钟缺口防止误恢复。
+            ledger.splitWindowIncompleteUntil = Math.max(ledger.splitWindowIncompleteUntil, at + SPLIT_WINDOW_MS);
           }
           if (cfg.enabled && cfg.dumpUpbitDepositTxMinCap !== null && s.amountCap >= cfg.dumpUpbitDepositTxMinCap) {
             eventAlerts.push({
@@ -600,7 +655,7 @@ export function createCapDumpTracker(): CapDumpTracker {
               amountCap: s.amountCap,
               threshold: cfg.dumpUpbitDepositTxMinCap,
               blockNumber: s.blockNumber,
-              at: eventAt,
+              at: alertAt,
               srcLabel: s.srcLabel,
               dstLabel,
               txShort: s.txShort,
@@ -626,7 +681,7 @@ export function createCapDumpTracker(): CapDumpTracker {
             srcLabel: s.srcLabel,
             amountCap: s.amountCap,
             blockNumber: s.blockNumber,
-            at: eventAt,
+            at: eventAt ?? at,
             txShort: s.txShort,
           });
           if (ledger.pendingHops.length > MAX_PENDING_HOPS) {
@@ -634,7 +689,7 @@ export function createCapDumpTracker(): CapDumpTracker {
           }
         }
 
-        // 3. Upbit 热钱包外部转入（排除冷钱包调度），同时完成两跳新通道自动发现与归因
+        // 3. Upbit 热钱包外部转入（排除冷钱包调度），同时完成两跳新通道自动发现与 FIFO 归因
         if (s.dstIsUpbitHot && !s.srcIsUpbitCold) {
           ledger.upbitHotExternalInCap = roundD(ledger.upbitHotExternalInCap + s.amountCap, 2);
           let matchedTwoHop = false;
@@ -642,9 +697,11 @@ export function createCapDumpTracker(): CapDumpTracker {
             const matchedIndices: number[] = [];
             for (let i = 0; i < ledger.pendingHops.length; i++) {
               const hop = ledger.pendingHops[i]!;
-              if (hop.addrTag === s.srcTag && eventAt - hop.at <= TWO_HOP_TTL_MS && eventAt >= hop.at - 60_000) {
-                matchedIndices.push(i);
-              }
+              if (hop.addrTag !== s.srcTag) continue;
+              const withinWindow = eventAt !== null
+                ? (eventAt - hop.at <= TWO_HOP_TTL_MS && eventAt >= hop.at - 60_000)
+                : (s.blockNumber >= hop.blockNumber && s.blockNumber - hop.blockNumber <= CAP_DUMP_MAX_CATCHUP_BLOCKS);
+              if (withinWindow) matchedIndices.push(i);
             }
             if (matchedIndices.length > 0) {
               matchedTwoHop = true;
@@ -654,20 +711,27 @@ export function createCapDumpTracker(): CapDumpTracker {
               const channelTag = `hop:${s.srcTag}`;
               const channelLabel = `Upbit 新通道 (${s.srcShort})`;
               let remainingSweep = s.amountCap;
-              const matchedHops = matchedIndices.map(idx => ledger.pendingHops[idx]!);
-              // 删除已消耗的两跳候选
-              for (let i = matchedIndices.length - 1; i >= 0; i--) {
-                ledger.pendingHops.splice(matchedIndices[i]!, 1);
-              }
-              for (const hop of matchedHops) {
+              const consumedIndices: number[] = [];
+              let hopOrdinal = 0;
+              for (const idx of matchedIndices) {
                 if (remainingSweep <= 0) break;
+                const hop = ledger.pendingHops[idx]!;
                 const attributed = roundD(Math.min(hop.amountCap, remainingSweep), 2);
+                if (attributed <= 0) continue;
                 remainingSweep = roundD(remainingSweep - attributed, 2);
+                const leftover = roundD(hop.amountCap - attributed, 2);
+                if (leftover <= 0.005) {
+                  consumedIndices.push(idx);
+                } else {
+                  hop.amountCap = leftover;
+                }
+                const subEventId = hopOrdinal === 0 ? s.eventId : `${s.eventId}:${hopOrdinal}`;
+                hopOrdinal += 1;
                 ledger.depositedCap = roundD(ledger.depositedCap + attributed, 2);
                 ledger.depositTxCount += 1;
                 activeChannelSet.add(channelTag);
                 pushRecentEvent({
-                  eventId: s.eventId,
+                  eventId: subEventId,
                   kind: 'upbit_deposit',
                   blockNumber: s.blockNumber,
                   at: eventAt,
@@ -681,15 +745,19 @@ export function createCapDumpTracker(): CapDumpTracker {
                   txShort: s.txShort,
                   viaTwoHop: true,
                 });
-                ledger.splitWindow.push({ eventId: s.eventId, at: eventAt, srcKey: hop.srcKey, channelTag, amountCap: attributed });
+                if (eventAt !== null) {
+                  ledger.splitWindow.push({ eventId: subEventId, at: eventAt, srcKey: hop.srcKey, channelTag, amountCap: attributed });
+                } else {
+                  ledger.splitWindowIncompleteUntil = Math.max(ledger.splitWindowIncompleteUntil, at + SPLIT_WINDOW_MS);
+                }
                 if (cfg.enabled && cfg.dumpUpbitDepositTxMinCap !== null && attributed >= cfg.dumpUpbitDepositTxMinCap) {
                   eventAlerts.push({
                     kind: 'dump_upbit_deposit_tx',
-                    eventId: s.eventId,
+                    eventId: subEventId,
                     amountCap: attributed,
                     threshold: cfg.dumpUpbitDepositTxMinCap,
                     blockNumber: s.blockNumber,
-                    at: eventAt,
+                    at: alertAt,
                     srcLabel: hop.srcLabel,
                     dstLabel: channelLabel,
                     txShort: s.txShort,
@@ -697,9 +765,12 @@ export function createCapDumpTracker(): CapDumpTracker {
                   });
                 }
               }
+              for (let i = consumedIndices.length - 1; i >= 0; i--) {
+                ledger.pendingHops.splice(consumedIndices[i]!, 1);
+              }
             }
           }
-          if (!matchedTwoHop && !s.srcIsKnownUpbitDeposit && s.amountCap >= 100_000) {
+          if (!matchedTwoHop && !s.srcIsKnownUpbitDeposit && !discoveredChannelSet.has(s.srcTag) && s.amountCap >= 100_000) {
             pushRecentEvent({
               eventId: s.eventId,
               kind: 'upbit_hot_in',
@@ -763,7 +834,7 @@ export function createCapDumpTracker(): CapDumpTracker {
               amountCap: s.amountCap,
               threshold: cfg.dumpSafeOutflowMinCap,
               blockNumber: s.blockNumber,
-              at: eventAt,
+              at: alertAt,
               srcLabel: s.srcLabel,
               dstLabel: s.dstLabel,
               txShort: s.txShort,
@@ -796,11 +867,13 @@ export function createCapDumpTracker(): CapDumpTracker {
       if (pendingGapJump > 0) {
         ledger.gapBlocks += pendingGapJump;
         ledger.ledgerComplete = false;
+        ledger.splitWindowIncompleteUntil = Math.max(ledger.splitWindowIncompleteUntil, at + SPLIT_WINDOW_MS);
         pendingGapJump = 0;
       }
       if (batch.droppedBlocks > 0) {
         ledger.gapBlocks += batch.droppedBlocks;
         ledger.ledgerComplete = false;
+        ledger.splitWindowIncompleteUntil = Math.max(ledger.splitWindowIncompleteUntil, at + SPLIT_WINDOW_MS);
       }
       ledger.lastBlock = Math.max(ledger.lastBlock ?? 0, batch.scannedToBlock);
       if (ledger.minScanBlock === null) ledger.minScanBlock = batch.scannedFromBlock;
@@ -861,7 +934,7 @@ export function createCapDumpTracker(): CapDumpTracker {
               { label: '60m 累计充币', value: `${fmtCap(sum60m)} CAP`, color: 'orange', sub: `共 ${ledger.splitWindow.length} 笔分批转入` },
             ],
             detail: '历史上 10/13 与 12/17 暴跌前均出现多钱包多通道并发充币，请立即关注 Upbit 盘口承接',
-            evidenceComplete: scanState === 'live' || activeCount >= th,
+            evidenceComplete: (behind <= 2 && at > ledger.splitWindowIncompleteUntil) || activeCount >= th,
           });
         }
       }
@@ -875,15 +948,18 @@ export function createCapDumpTracker(): CapDumpTracker {
       pendingGapJump = 0;
     },
     syncOnchainWallets(reads, rpcOk) {
-      if (!reads || !rpcOk) return;
+      if (!rpcOk) {
+        walletBalances.clear();
+        return;
+      }
+      if (!reads) return;
       const readByKey = new Map(reads.map(r => [r.key, r]));
       for (const meta of CAP_DUMP_WALLET_META) {
         const read = readByKey.get(meta.key);
-        if (!read) continue;
-        const prev = walletBalances.get(meta.key);
-        const capBalance = read.capBalance !== null ? read.capBalance : (prev?.capBalance ?? null);
-        const ethBalance = read.ethBalance !== null ? read.ethBalance : (prev?.ethBalance ?? null);
-        walletBalances.set(meta.key, { capBalance, ethBalance });
+        walletBalances.set(meta.key, {
+          capBalance: read ? read.capBalance : null,
+          ethBalance: read ? read.ethBalance : null,
+        });
       }
     },
     evaluateEthGas(rpcOk, cfg, at) {
@@ -945,17 +1021,35 @@ export function createCapDumpTracker(): CapDumpTracker {
       const upbit = snapshot.dump?.upbit;
       const upbitOk = Boolean(snapshot.sources.upbit?.ok && upbit?.ok);
       const priceOk = Boolean(snapshot.sources.price.ok);
-      const refPrice = (upbitOk && upbit?.refPriceUsd !== null && upbit?.refPriceUsd !== undefined)
-        ? upbit.refPriceUsd
-        : (priceOk ? snapshot.market.capPriceUsd : null);
+
+      // 价格序列采用固定优先级（market.capPriceUsd 优先，失效才回落 Bybit）与真实源时间戳，避免 Upbit 离/上线导致跨所价差混拼。
+      let samplePrice: number | null = null;
+      let samplePriceAt: number | null = null;
+      if (priceOk && snapshot.market.capPriceUsd !== null && Number.isFinite(snapshot.market.capPriceUsd) && snapshot.market.capPriceUsd > 0) {
+        samplePrice = snapshot.market.capPriceUsd;
+        samplePriceAt = snapshot.sources.price.at ?? at;
+      } else {
+        const bybitRow = snapshot.funding.find(
+          row => row.venue.trim().toLowerCase() === 'bybit'
+            && row.markPriceUsd !== null
+            && Number.isFinite(row.markPriceUsd)
+            && row.markPriceUsd > 0,
+        );
+        if (bybitRow && bybitRow.markPriceUsd !== null) {
+          samplePrice = bybitRow.markPriceUsd;
+          samplePriceAt = bybitRow.updatedAt ?? at;
+        }
+      }
 
       const bidCutoff = at - BID2_WINDOW_MS;
       const beforeBidLen = marketMeta.bid2Samples.length;
       marketMeta.bid2Samples = marketMeta.bid2Samples.filter(s => s.at >= bidCutoff && s.at <= at + 60_000);
-      if (upbitOk && upbit && upbit.bid2Complete && upbit.bid2Usd !== null) {
+      const rawUpbitAt = snapshot.sources.upbit?.at ?? at;
+      const bidSampleAt = Number.isFinite(rawUpbitAt) && rawUpbitAt > 0 && rawUpbitAt <= at + 60_000 ? rawUpbitAt : at;
+      if (upbitOk && upbit && upbit.bid2Complete && upbit.bid2Usd !== null && bidSampleAt >= bidCutoff) {
         const last = marketMeta.bid2Samples[marketMeta.bid2Samples.length - 1];
-        if (!last || at > last.at || last.bid2Usd !== upbit.bid2Usd) {
-          marketMeta.bid2Samples.push({ at, bid2Usd: upbit.bid2Usd });
+        if (!last || bidSampleAt > last.at) {
+          marketMeta.bid2Samples.push({ at: bidSampleAt, bid2Usd: upbit.bid2Usd });
           if (marketMeta.bid2Samples.length > MAX_MARKET_SAMPLES) {
             marketMeta.bid2Samples.splice(0, marketMeta.bid2Samples.length - MAX_MARKET_SAMPLES);
           }
@@ -968,10 +1062,13 @@ export function createCapDumpTracker(): CapDumpTracker {
       const priceCutoff = at - PRICE_WINDOW_MS;
       const beforePriceLen = marketMeta.priceSamples.length;
       marketMeta.priceSamples = marketMeta.priceSamples.filter(s => s.at >= priceCutoff && s.at <= at + 60_000);
-      if (priceOk && refPrice !== null && Number.isFinite(refPrice) && refPrice > 0) {
+      const validPriceAt = samplePriceAt !== null && Number.isFinite(samplePriceAt) && samplePriceAt > 0 && samplePriceAt <= at + 60_000
+        ? samplePriceAt
+        : null;
+      if (samplePrice !== null && validPriceAt !== null && validPriceAt >= priceCutoff) {
         const last = marketMeta.priceSamples[marketMeta.priceSamples.length - 1];
-        if (!last || at > last.at || last.priceUsd !== refPrice) {
-          marketMeta.priceSamples.push({ at, priceUsd: refPrice });
+        if (!last || validPriceAt > last.at) {
+          marketMeta.priceSamples.push({ at: validPriceAt, priceUsd: samplePrice });
           if (marketMeta.priceSamples.length > MAX_MARKET_SAMPLES) {
             marketMeta.priceSamples.splice(0, marketMeta.priceSamples.length - MAX_MARKET_SAMPLES);
           }
@@ -1013,30 +1110,31 @@ export function createCapDumpTracker(): CapDumpTracker {
         if (cfg.dumpUpbitBidWallDropPct !== null && marketMeta.bid2Samples.length >= 2) {
           let peak15m = 0;
           for (const s of marketMeta.bid2Samples) if (s.bid2Usd > peak15m) peak15m = s.bid2Usd;
-          if (peak15m >= BID2_MIN_PEAK_USD) {
-            const dropPct = roundD(Math.max(0, ((peak15m - bid2Usd) / peak15m) * 100), 1);
-            const th = cfg.dumpUpbitBidWallDropPct;
-            const rearm = Math.max(0, th - Math.max(5, hyst));
-            thresholdChecks.push({
-              ruleKey: 'dump_upbit_bid_wall_drop',
-              kind: 'dump_upbit_bid_wall_drop',
-              direction: 'gte',
-              value: dropPct,
-              threshold: th,
-              rearmValue: rearm,
-              title: 'Upbit 买盘承接 15m 骤降（撤单预警）',
-              summary: `Upbit -2% 买盘由 15 分钟峰值 ${fmtUsdShort(peak15m)} 骤降至 ${fmtUsdShort(bid2Usd)}（降幅 ${dropPct.toFixed(1)}% ≥ 阈值 ${th}%）`,
-              recoveryTitle: 'Upbit 买盘深度骤降缓解',
-              recoverySummary: `Upbit -2% 买盘恢复至 ${fmtUsdShort(bid2Usd)}（较 15m 峰值降幅 ${dropPct.toFixed(1)}%）`,
-              metrics: [
-                { label: '15m 买盘降幅', value: `-${dropPct.toFixed(1)}%`, color: 'red', sub: `阈值 ≥${th}%` },
-                { label: '峰值 → 当前', value: `${fmtUsdShort(peak15m)} → ${fmtUsdShort(bid2Usd)}`, color: 'orange', sub: `Upbit 现价 ${upbit.priceKrw ?? '--'} KRW` },
-              ],
-              detail: '做市托单快速撤离常发生在集中出货前夕，请结合充币进度与跨所溢价判断',
-              sourceAvailable: true,
-              evidenceComplete: true,
-            });
-          }
+          const th = cfg.dumpUpbitBidWallDropPct;
+          const rearm = Math.max(0, th - Math.max(5, hyst));
+          // 15 分钟峰值滑出 $20k 以下时输出 0%，允许已激活的骤降规则恢复重武装（绝对低深度仍由 dump_upbit_bid_wall_min 独立覆盖）。
+          const dropPct = peak15m >= BID2_MIN_PEAK_USD
+            ? roundD(Math.max(0, ((peak15m - bid2Usd) / peak15m) * 100), 1)
+            : 0;
+          thresholdChecks.push({
+            ruleKey: 'dump_upbit_bid_wall_drop',
+            kind: 'dump_upbit_bid_wall_drop',
+            direction: 'gte',
+            value: dropPct,
+            threshold: th,
+            rearmValue: rearm,
+            title: 'Upbit 买盘承接 15m 骤降（撤单预警）',
+            summary: `Upbit -2% 买盘由 15 分钟峰值 ${fmtUsdShort(peak15m)} 骤降至 ${fmtUsdShort(bid2Usd)}（降幅 ${dropPct.toFixed(1)}% ≥ 阈值 ${th}%）`,
+            recoveryTitle: 'Upbit 买盘深度骤降缓解',
+            recoverySummary: `Upbit -2% 买盘恢复至 ${fmtUsdShort(bid2Usd)}（较 15m 峰值降幅 ${dropPct.toFixed(1)}%）`,
+            metrics: [
+              { label: '15m 买盘降幅', value: `-${dropPct.toFixed(1)}%`, color: 'red', sub: `阈值 ≥${th}%` },
+              { label: '峰值 → 当前', value: `${fmtUsdShort(peak15m)} → ${fmtUsdShort(bid2Usd)}`, color: 'orange', sub: `Upbit 现价 ${upbit.priceKrw ?? '--'} KRW` },
+            ],
+            detail: '做市托单快速撤离常发生在集中出货前夕，请结合充币进度与跨所溢价判断',
+            sourceAvailable: true,
+            evidenceComplete: true,
+          });
         }
       }
 
@@ -1219,6 +1317,12 @@ export function createCapDumpTracker(): CapDumpTracker {
     },
     depositedCap() {
       return ledger.depositedCap;
+    },
+    getPendingEventAlerts() {
+      return ledger.pendingEventAlerts;
+    },
+    setPendingEventAlerts(items) {
+      ledger.pendingEventAlerts = items.slice(-MAX_PENDING_EVENT_ALERTS);
     },
   };
 }

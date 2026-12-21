@@ -510,7 +510,9 @@ export function createCapYtFeed(options: CapYtFeedOptions = {}): CapYtFeed {
     let nextUpbitHealth: CapYtSourceHealth = prevUpbitHealth;
     if (upbitRes) {
       if (upbitRes.ok) {
-        const sampleAt = upbitRes.value.fetchedAt;
+        const sampleAt = upbitRes.value.exchangeTimestamp !== null
+          ? Math.min(upbitRes.value.fetchedAt, upbitRes.value.exchangeTimestamp)
+          : upbitRes.value.fetchedAt;
         const fresh = capYtFreshAt(sampleAt, readAt, Math.min(staleAfterMs, CAP_DUMP_UPBIT_MAX_AGE_MS))
           && canResume(prevUpbitHealth, sampleAt);
         if (fresh) {

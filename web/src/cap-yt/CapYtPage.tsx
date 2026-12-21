@@ -881,9 +881,11 @@ export function CapYtPage({ tab, onExpired }: { tab: CapYtTab; onExpired: () => 
             >
               {!display.dump.progress.ledgerComplete
                 ? '断层'
-                : display.dump.scan.state === 'catching_up'
-                  ? '追赶'
-                  : `${display.dump.progress.progressVsDec17Pct.toFixed(0)}%`}
+                : display.dump.scan.state === 'error'
+                  ? '异常'
+                  : display.dump.scan.state === 'catching_up'
+                    ? '追赶'
+                    : `${display.dump.progress.progressVsDec17Pct.toFixed(0)}%`}
             </span>
           ) : null}
           {item.id === 'alerts' && alertsSummary?.enabled ? (
@@ -1483,6 +1485,7 @@ export function CapYtPage({ tab, onExpired }: { tab: CapYtTab; onExpired: () => 
         funding={funding}
         rawFunding={data.funding}
         upbitHealth={sources.upbit}
+        rpcHealth={sources.rpc}
         sourceNow={sourceNow}
       />
     ) : null}

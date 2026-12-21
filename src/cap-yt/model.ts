@@ -909,7 +909,7 @@ export function buildCapYtSnapshot(input: BuildCapYtSnapshotInput): CapYtSnapsho
     ? `${bybitRow.venue}${bybitRow.source === 'platform' ? ' (平台行情)' : ' 公开'}`
     : (capPriceUsd !== null ? market.capPriceSource : null);
   const dumpRefFresh = Boolean(bybitRow || (sources.price.ok && capPriceUsd !== null));
-  const dumpView = expireDumpMonitorAt(input.dump, sources.upbit.ok, dumpRefFresh, dumpRefPrice, dumpRefSource);
+  const dumpView = expireDumpMonitorAt(input.dump, sources.upbit.ok, dumpRefFresh, dumpRefPrice, dumpRefSource, sources.rpc.ok);
 
   return {
     generatedAt: now,

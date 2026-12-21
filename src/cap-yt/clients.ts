@@ -92,6 +92,9 @@ const UPBIT_ERROR_COOLDOWN_MS = 30_000;
 const UPBIT_RATE_LIMIT_COOLDOWN_MS = 60_000;
 const UPBIT_GEO_BLOCK_COOLDOWN_MS = 15 * 60_000;
 const GATE_CONTRACT_CACHE_TTL_MS = 3_600_000;
+const LOG_RANGE_LIMIT_RE = /超过上限|more than|too many|limit|exceed|response size|payload|413|block range|too large|max results/i;
+
+class LogChunkLimitError extends Error {}
 
 export interface CapPerpetualQuoteInput {
   exchange: string;
@@ -1310,12 +1313,12 @@ export function createCapYtClients(options: CapYtClientsOptions = {}): CapYtClie
           throw new Error(msg);
         }
         if (raw.result.length > CAP_YT_LOG_MAX_ROWS) {
-          throw new Error('eth_getLogs 返回条数超过上限');
+          throw new LogChunkLimitError('eth_getLogs 返回条数超过上限');
         }
         logCooldownUntil.delete(url);
         return { label, url, logs: raw.result };
       } catch (error) {
-        if (signal?.aborted) throw error;
+        if (signal?.aborted || error instanceof LogChunkLimitError) throw error;
         logCooldownUntil.set(url, now() + LOG_ERROR_COOLDOWN_MS);
         lastErr = sanitizeCapYtError(error, `ETH RPC(${label}) 日志扫描失败`);
       }
@@ -1542,49 +1545,67 @@ export function createCapYtClients(options: CapYtClientsOptions = {}): CapYtClie
     const deadline = now() + rpcBudgetMs;
 
     for (let cursor = fromBlock; cursor <= effectiveTo; cursor += CAP_YT_LOG_CHUNK_BLOCKS) {
-      if (signal?.aborted) throw signal.reason ?? new DOMException('已中止', 'AbortError');
       const chunkEnd = Math.min(effectiveTo, cursor + CAP_YT_LOG_CHUNK_BLOCKS - 1);
-      const remaining = deadline - now();
-      if (remaining <= 200) throw new Error('CAP 日志扫描超出单轮时限');
-      const { label, url, logs } = await requestRpcGetLogsChunk({
-        address: CAP_YT_CONTRACTS.capToken,
-        fromBlock: cursor,
-        toBlock: chunkEnd,
-        topics: [ERC20_TRANSFER_TOPIC],
-      }, signal, remaining);
-      lastLabel = label;
-
-      for (const item of logs) {
-        if (!isRecord(item) || item.removed === true) continue;
-        if (typeof item.address !== 'string' || item.address.toLowerCase() !== capLower) continue;
-        const txHash = typeof item.transactionHash === 'string' && /^0x[0-9a-fA-F]{64}$/.test(item.transactionHash)
-          ? item.transactionHash.toLowerCase()
-          : null;
-        const blockNum = parseHexUint(item.blockNumber);
-        const logIndex = parseHexUint(item.logIndex);
-        if (!txHash || blockNum === null || logIndex === null || blockNum < cursor || blockNum > chunkEnd) continue;
-        if (!Array.isArray(item.topics) || item.topics.length < 3 || typeof item.data !== 'string' || item.data.length < 66) continue;
-        const t0 = typeof item.topics[0] === 'string' ? item.topics[0].toLowerCase() : '';
-        const t1 = typeof item.topics[1] === 'string' ? item.topics[1] : '';
-        const t2 = typeof item.topics[2] === 'string' ? item.topics[2] : '';
-        if (t0 !== ERC20_TRANSFER_TOPIC || !/^0x[0-9a-fA-F]{64}$/.test(t1) || !/^0x[0-9a-fA-F]{64}$/.test(t2)) continue;
+      // 暴跌放量期若 40 块返回日志超限或体积过大，在总时限内有界二分缩小块跨度，避免卡死直到触发断层跳扫。
+      const segments: Array<[number, number]> = [[cursor, chunkEnd]];
+      while (segments.length > 0) {
+        if (signal?.aborted) throw signal.reason ?? new DOMException('已中止', 'AbortError');
+        const [segStart, segEnd] = segments.pop()!;
+        const remaining = deadline - now();
+        if (remaining <= 200) throw new Error('CAP 日志扫描超出单轮时限');
+        let res: { label: string; url: string; logs: unknown[] };
         try {
-          const from = `0x${t1.slice(-40).toLowerCase()}`;
-          const to = `0x${t2.slice(-40).toLowerCase()}`;
-          const amountCapRaw = decodeUint256(item.data, 0);
-          if (amountCapRaw <= 0n) continue;
-          const amountCap = roundNum(scaleBigInt(amountCapRaw, CAP_YT_DECIMALS, 4), 2) ?? 0;
-          const blockHash = typeof item.blockHash === 'string' ? item.blockHash.toLowerCase() : undefined;
-          const event: RawCapTransferLogEvent = { blockNumber: blockNum, blockHash, logIndex, txHash, from, to, amountCapRaw, amountCap };
-          events.push(event);
-          if (isCapDumpRelevantPair(from, to)) {
-            priorityBlocks.add(blockNum);
-            if (!blocks.has(url)) blocks.set(url, new Map());
-            const byNumber = blocks.get(url)!;
-            if (!byNumber.has(blockNum)) byNumber.set(blockNum, []);
-            byNumber.get(blockNum)!.push(event);
+          res = await requestRpcGetLogsChunk({
+            address: CAP_YT_CONTRACTS.capToken,
+            fromBlock: segStart,
+            toBlock: segEnd,
+            topics: [ERC20_TRANSFER_TOPIC],
+          }, signal, remaining);
+        } catch (err) {
+          if (signal?.aborted) throw err;
+          const msg = err instanceof Error ? err.message : String(err);
+          if (segEnd > segStart && (err instanceof LogChunkLimitError || LOG_RANGE_LIMIT_RE.test(msg))) {
+            const mid = Math.floor((segStart + segEnd) / 2);
+            segments.push([mid + 1, segEnd], [segStart, mid]);
+            continue;
           }
-        } catch { /* skip malformed log */ }
+          throw err;
+        }
+        const { label, url, logs } = res;
+        lastLabel = label;
+
+        for (const item of logs) {
+          if (!isRecord(item) || item.removed === true) continue;
+          if (typeof item.address !== 'string' || item.address.toLowerCase() !== capLower) continue;
+          const txHash = typeof item.transactionHash === 'string' && /^0x[0-9a-fA-F]{64}$/.test(item.transactionHash)
+            ? item.transactionHash.toLowerCase()
+            : null;
+          const blockNum = parseHexUint(item.blockNumber);
+          const logIndex = parseHexUint(item.logIndex);
+          if (!txHash || blockNum === null || logIndex === null || blockNum < segStart || blockNum > segEnd) continue;
+          if (!Array.isArray(item.topics) || item.topics.length < 3 || typeof item.data !== 'string' || item.data.length < 66) continue;
+          const t0 = typeof item.topics[0] === 'string' ? item.topics[0].toLowerCase() : '';
+          const t1 = typeof item.topics[1] === 'string' ? item.topics[1] : '';
+          const t2 = typeof item.topics[2] === 'string' ? item.topics[2] : '';
+          if (t0 !== ERC20_TRANSFER_TOPIC || !/^0x[0-9a-fA-F]{64}$/.test(t1) || !/^0x[0-9a-fA-F]{64}$/.test(t2)) continue;
+          try {
+            const from = `0x${t1.slice(-40).toLowerCase()}`;
+            const to = `0x${t2.slice(-40).toLowerCase()}`;
+            const amountCapRaw = decodeUint256(item.data, 0);
+            if (amountCapRaw <= 0n) continue;
+            const amountCap = roundNum(scaleBigInt(amountCapRaw, CAP_YT_DECIMALS, 4), 2) ?? 0;
+            const blockHash = typeof item.blockHash === 'string' ? item.blockHash.toLowerCase() : undefined;
+            const event: RawCapTransferLogEvent = { blockNumber: blockNum, blockHash, logIndex, txHash, from, to, amountCapRaw, amountCap };
+            events.push(event);
+            if (isCapDumpRelevantPair(from, to)) {
+              priorityBlocks.add(blockNum);
+              if (!blocks.has(url)) blocks.set(url, new Map());
+              const byNumber = blocks.get(url)!;
+              if (!byNumber.has(blockNum)) byNumber.set(blockNum, []);
+              byNumber.get(blockNum)!.push(event);
+            }
+          } catch { /* skip malformed log */ }
+        }
       }
     }
 
@@ -1634,7 +1655,8 @@ export function createCapYtClients(options: CapYtClientsOptions = {}): CapYtClie
         }),
       ]);
 
-      const fetchedAt = now();
+      // L049：以请求发起时刻 t0 锚定采集时间，防止慢响应静默延长 TTL。
+      const fetchedAt = t0;
       const tickers = Array.isArray(tickerRaw) ? tickerRaw : [];
       const capTicker = tickers.find(item => isRecord(item) && String(item.market ?? '').toUpperCase() === 'KRW-CAP');
       const usdtTicker = tickers.find(item => isRecord(item) && String(item.market ?? '').toUpperCase() === 'KRW-USDT');

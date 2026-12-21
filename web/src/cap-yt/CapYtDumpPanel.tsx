@@ -28,6 +28,7 @@ interface Props {
   funding: readonly CapYtFundingVenueView[];
   rawFunding: readonly CapYtFundingVenueView[];
   upbitHealth?: CapYtSourceHealth;
+  rpcHealth?: CapYtSourceHealth;
   sourceNow: number;
 }
 
@@ -89,7 +90,10 @@ function depthCapCell(cap: number | null, complete: boolean): string {
   return `${complete ? '' : '≥'}${fmtCompactNum(cap, 2)} CAP`;
 }
 
-export function CapYtDumpPanel({ dump, funding, rawFunding, upbitHealth, sourceNow }: Props) {
+export function CapYtDumpPanel({ dump, funding, rawFunding, upbitHealth, rpcHealth, sourceNow }: Props) {
+  const missingBalanceLabel = rpcHealth?.at === null
+    ? '等待采样'
+    : (rpcHealth && !rpcHealth.ok ? 'RPC 暂不可用' : '读取失败');
   if (!dump) {
     return (
       <section className="panel capyt-panel" aria-label="主力充币与盘面监控">
@@ -488,7 +492,7 @@ export function CapYtDumpPanel({ dump, funding, rawFunding, upbitHealth, sourceN
                   <strong>{w.roleLabel}</strong>
                   <span className="capyt-tag muted num">{w.addrShort}</span>
                 </td>
-                <td className="num">{w.capBalance !== null ? `${fmtCompactNum(w.capBalance, 2)} CAP` : '读取失败'}</td>
+                <td className="num">{w.capBalance !== null ? `${fmtCompactNum(w.capBalance, 2)} CAP` : missingBalanceLabel}</td>
                 <td className="num">{fmtCompactUsd(w.capValueUsd)}</td>
                 <td className="num">{fmtEth(w.ethBalance)}</td>
                 <td>{walletGasBadge(w)}</td>
@@ -522,7 +526,7 @@ export function CapYtDumpPanel({ dump, funding, rawFunding, upbitHealth, sourceN
                     <strong>{w.roleLabel}</strong>
                     <span className="capyt-tag muted num">{w.addrShort}</span>
                   </td>
-                  <td className="num">{w.capBalance !== null ? `${fmtCompactNum(w.capBalance, 2)} CAP` : '读取失败'}</td>
+                  <td className="num">{w.capBalance !== null ? `${fmtCompactNum(w.capBalance, 2)} CAP` : missingBalanceLabel}</td>
                   <td className="num">{fmtCompactUsd(w.capValueUsd)}</td>
                   <td className="num">{fmtEth(w.ethBalance)}</td>
                   <td>{walletGasBadge(w)}</td>

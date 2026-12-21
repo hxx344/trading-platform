@@ -1014,6 +1014,9 @@ export function createCapYtAlertEngine(options: CapYtAlertEngineOptions): CapYtA
   let morphoCreateError: string | null = null;
   const dumpTracker = createCapDumpTracker();
   let dumpScanEpoch = 0;
+  let dumpCursorDirty = false;
+  let dumpEthGasDirty = false;
+  let dumpMarketWindowDirty = false;
 
   interface PendingDumpEventRetry {
     candidate: DumpEventAlertCandidate;
@@ -1048,6 +1051,19 @@ export function createCapYtAlertEngine(options: CapYtAlertEngineOptions): CapYtA
       saved.get(META_CAP_DUMP_ETH_GAS)?.meta ?? null,
       saved.get(META_CAP_DUMP_MARKET_WINDOW)?.meta ?? null,
     );
+    // 重启后恢复未成功送达的单笔主力事件告警，防止 reportedEventIds 已去重却丢通知。
+    for (const cand of dumpTracker.getPendingEventAlerts()) {
+      const retryKey = `${cand.kind}:${cand.eventId}`;
+      const seenAt = cand.at > 0 && cand.at <= at ? cand.at : at;
+      if (at - seenAt <= PENDING_RETRY_TTL_MS && !pendingDumpEventRetries.has(retryKey)) {
+        pendingDumpEventRetries.set(retryKey, {
+          candidate: cand,
+          attempts: 1,
+          nextRetryAt: at,
+          firstSeenAt: seenAt,
+        });
+      }
+    }
     morphoCreateOk = true;
     morphoCreateError = null;
     statesLoaded = true;
@@ -1081,6 +1097,16 @@ export function createCapYtAlertEngine(options: CapYtAlertEngineOptions): CapYtA
         ruleStates.set(state.ruleKey, state);
         pendingPtWarning = state;
       }
+      return false;
+    }
+    if (
+      !saved
+      && (
+        state.ruleKey === META_CAP_DUMP_CURSOR
+        || state.ruleKey === META_CAP_DUMP_ETH_GAS
+        || state.ruleKey === META_CAP_DUMP_MARKET_WINDOW
+      )
+    ) {
       return false;
     }
     ruleStates.set(state.ruleKey, state);
@@ -1136,9 +1162,10 @@ export function createCapYtAlertEngine(options: CapYtAlertEngineOptions): CapYtA
     });
   }
 
-  function persistDumpCursor(at: number): void {
+  function persistDumpCursor(at: number): boolean {
+    dumpTracker.setPendingEventAlerts([...pendingDumpEventRetries.values()].map(e => e.candidate));
     const st = dumpTracker.scanStatus(null);
-    persistRuleState({
+    const saved = persistRuleState({
       ruleKey: META_CAP_DUMP_CURSOR,
       armed: true,
       lastTriggeredAt: null,
@@ -1146,10 +1173,12 @@ export function createCapYtAlertEngine(options: CapYtAlertEngineOptions): CapYtA
       meta: dumpTracker.serializeCursor(),
       updatedAt: at,
     });
+    dumpCursorDirty = !saved;
+    return saved;
   }
 
-  function persistDumpEthGas(at: number): void {
-    persistRuleState({
+  function persistDumpEthGas(at: number): boolean {
+    const saved = persistRuleState({
       ruleKey: META_CAP_DUMP_ETH_GAS,
       armed: true,
       lastTriggeredAt: null,
@@ -1157,10 +1186,12 @@ export function createCapYtAlertEngine(options: CapYtAlertEngineOptions): CapYtA
       meta: dumpTracker.serializeEthGas(),
       updatedAt: at,
     });
+    dumpEthGasDirty = !saved;
+    return saved;
   }
 
-  function persistDumpMarketWindow(at: number): void {
-    persistRuleState({
+  function persistDumpMarketWindow(at: number): boolean {
+    const saved = persistRuleState({
       ruleKey: META_CAP_DUMP_MARKET_WINDOW,
       armed: true,
       lastTriggeredAt: null,
@@ -1168,6 +1199,8 @@ export function createCapYtAlertEngine(options: CapYtAlertEngineOptions): CapYtA
       meta: dumpTracker.serializeMarketWindow(),
       updatedAt: at,
     });
+    dumpMarketWindowDirty = !saved;
+    return saved;
   }
 
   function getRuleState(ruleKey: string, at: number): CapYtAlertRuleState {
@@ -1564,10 +1597,13 @@ export function createCapYtAlertEngine(options: CapYtAlertEngineOptions): CapYtA
               nextRetryAt: at + backoff,
               firstSeenAt: prev?.firstSeenAt ?? at,
             });
+            persistDumpCursor(at);
           }
           return;
         }
-        pendingDumpEventRetries.delete(retryKey);
+        if (pendingDumpEventRetries.delete(retryKey)) {
+          persistDumpCursor(at);
+        }
       },
     }, snapshot);
   }
@@ -1901,7 +1937,7 @@ export function createCapYtAlertEngine(options: CapYtAlertEngineOptions): CapYtA
     evaluateDumpEthGas(rpcOk, snapshot, at) {
       if (!ensureStatesLoaded(at)) return;
       const res = dumpTracker.evaluateEthGas(rpcOk, dumpAlertConfig(), at);
-      if (res.gasDirty) persistDumpEthGas(at);
+      if (res.gasDirty || dumpEthGasDirty) persistDumpEthGas(at);
       for (const cand of res.gasAlerts) {
         queueDumpEthGasAlert(cand, snapshot, at);
       }
@@ -1910,7 +1946,7 @@ export function createCapYtAlertEngine(options: CapYtAlertEngineOptions): CapYtA
       if (epoch !== undefined && epoch !== dumpScanEpoch) return;
       if (!ensureStatesLoaded(at)) return;
       const res = dumpTracker.recordScanResult(batch, dumpAlertConfig(), at);
-      if (res.cursorDirty) persistDumpCursor(at);
+      if (res.cursorDirty || dumpCursorDirty) persistDumpCursor(at);
       for (const cand of res.eventAlerts) {
         queueDumpEventAlert(cand, snapshot, at);
       }
@@ -1939,8 +1975,10 @@ export function createCapYtAlertEngine(options: CapYtAlertEngineOptions): CapYtA
         knownMorphoMeta.initialized = true;
         persistKnownMorpho(at);
       }
+      if (dumpCursorDirty) persistDumpCursor(at);
+      if (dumpEthGasDirty) persistDumpEthGas(at);
       const dumpMarketRes = dumpTracker.evaluateMarket(snapshot, dumpAlertConfig(), at);
-      if (dumpMarketRes.marketDirty) persistDumpMarketWindow(at);
+      if (dumpMarketRes.marketDirty || dumpMarketWindowDirty) persistDumpMarketWindow(at);
       if (!cfg.enabled) return;
 
       flushPendingRetries(snapshot, at);
@@ -2171,25 +2209,31 @@ export function createCapYtAlertEngine(options: CapYtAlertEngineOptions): CapYtA
       const prevRoundTotalMin = configRecord.config.dumpUpbitRoundTotalMinCap;
       const prevPtActive = this.needsPtScan();
       const prevMorphoActive = this.needsMorphoCreateScan();
+      const prevCapDumpActive = this.needsCapDumpScan(false);
       const at = now();
       if (!ensureStatesLoaded(at)) throw new ContractError(503, 'storage_unavailable', '告警状态读取失败，稍后再试');
       configRecord = store.saveAlertConfig(nextConfig, req.expectedRevision, at);
 
-      // 上调本轮累计充 Upbit 阈值且高于当前累计量时重新武装该规则，不清空本轮累计账本
+      // 上调本轮累计充 Upbit 阈值且高于当前累计量时重新武装并清空旧档位冷却，不清空本轮累计账本
       if (
         nextConfig.dumpUpbitRoundTotalMinCap !== null
         && nextConfig.dumpUpbitRoundTotalMinCap !== prevRoundTotalMin
         && dumpTracker.depositedCap() < nextConfig.dumpUpbitRoundTotalMinCap
       ) {
+        enqueueRetryState.delete('dump_upbit_round_total');
         const prevState = ruleStates.get('dump_upbit_round_total');
-        if (prevState && !prevState.armed) {
-          persistRuleState({ ...prevState, armed: true, updatedAt: at });
+        if (prevState && (!prevState.armed || prevState.lastTriggeredAt !== null)) {
+          persistRuleState({ ...prevState, armed: true, lastTriggeredAt: null, updatedAt: at });
         }
       }
 
       // 开关变化或重新开启日志扫描时递增 epoch 并重置扫描基线，避免淘汰在途响应遗漏或补报历史旧块
       const nextPtActive = this.needsPtScan();
       const nextMorphoActive = this.needsMorphoCreateScan();
+      const nextCapDumpActive = this.needsCapDumpScan(false);
+      if (prevCapDumpActive !== nextCapDumpActive) {
+        dumpScanEpoch += 1;
+      }
       if (prevPtActive !== nextPtActive) {
         scanEpoch += 1;
         pendingPtBaseline = null;

@@ -245,3 +245,24 @@
   - `src/cap-yt/clients.ts` 在同块 Multicall3 补入 `AdaptiveCurveIrm.rateAtTarget(coreId)`（slot `[4]`），纯链上降级时核心池仍具备实时 `borrowApy` / `supplyApy`（若该槽失败则优雅回退 `null`，不影响余额解码）。
   - 市场来源枚举与字段切换为 `'onchain' | 'rest' | 'onchain_rest'` 与 `discoveryComplete`，告警来源标签统一为 `Morpho REST`。
 - **回滚版本**：**`v0.328.2`**（基线提交 `5a4372a7`），无 SQLite schema、配置或实盘执行路径变更，可无损回滚。
+
+## CAP 主力充币进度、待充库存与 Upbit 盘面监控（2026-12-22，R2，回滚版本 `v0.352.5`）
+
+- **范围与入口**：在 `#/cap-yt` 新增第 5 个 URL 子路由 **`#/cap-yt/dump`**（「主力与盘面」），实时监控 `$CAP`（`0x99991c6AAbba5a096f24f250b73580F5179b9999`）主力集群向 Upbit 充币进度、链上待充库存、Bybit 滞留估算、Upbit 现货盘面微观结构（折溢价、买卖深度、24h 成交量）及 8 类（9 项阈值字段）飞书 Card 2.0 异动告警。纯只读监控与告警增量，零下单、零凭据改动、零 `cap-yt.sqlite` 表结构迁移、零 `install.sh` / systemd 改动。
+- **隐私与前后端隔离**：
+  - 服务端追踪注册表 `src/cap-yt/dump-registry.ts` 仅由服务端导入（前端 `web/src/**` 与构建产物 `web/dist/**` 严禁引用），全部 11 个追踪钱包（8 个核心集群仓 + Bithumb 专用通道 `0x01f9…0a43` + Upbit 热钱包 `0xbda4…cc6e` + 同期 Bybit 提币观察仓 `0x7a84…f6ee`）、8 条已知 Upbit 充值通道与 Bybit 充值地址均在服务端脱敏为短标签（`addrShort`）或不可逆哈希标签；
+  - API 快照、只读令牌投影（`readTokenCapYtView`）、SQLite `cap_yt_alert_state`、飞书卡片与错误文案严禁泄露完整 42 位以太坊地址或 64 位交易哈希。
+- **数据源、轮询与时效**：
+  - **Upbit 现货公开行情**：`GET https://api.upbit.com/v1/ticker?markets=KRW-CAP,KRW-USDT` 与 `GET https://api.upbit.com/v1/orderbook?markets=KRW-CAP`（6 秒超时、独立限流/地域冷却），以 `KRW-USDT` 实时汇率折算 USD；`fetchedAt` 锚定请求发起时刻 `t0`，`sources.upbit.at` 取 `Math.min(fetchedAt, exchangeTimestamp)`；按 Upbit `orderbook` 前 30 档计算 `±2%` 买卖盘深度，覆盖不足 `±2%` 时标记 `bid2Complete / ask2Complete = false` 并在页面以 `≥` 提示下限；
+  - **链上余额与 Gas**：复用同块 Multicall3 读取 11 个追踪钱包的 `$CAP` 余额与原生 ETH 余额（供 Gas 激活监控）；单钱包读取失败不沿用旧缓存，RPC 不可用或超过 180 秒陈旧时前后端（`expireDumpMonitorAt`）同步清空余额与待充汇总；
+  - **有界增量 `$CAP` `Transfer` 扫描**：冷启动以已核验区块 `#26680988`（2026-12-21T19:55:50Z，基线已充 `9.84M CAP` / 10 笔 / 1 条通道）为锚点；每轮最多推进 3 段 × 40 块（单轮最大追赶 7,200 块，超限标记 `gap_detected` 并跳扫，历史账本标记 `ledgerComplete = false`）；暴跌放量期若 40 块返回日志超限（条数上限、HTTP 413、`response_limit` 或 JSON-RPC 跨度/体积超限），在不触发限流冷却与不误伤限流报错的前提下在总预算内有界二分缩小块跨度；
+  - **两跳归因与多钱包拆分**：外部未知地址直充 8 条已知 Upbit 通道计入本轮充币与多钱包窗口；追踪钱包转至未知中转地址再归集到 Upbit 热钱包时按 FIFO 分批扣减并生成确定性子 `eventId`，追赶期首跳缺区块时间时保留 `timeKnown = false` 并退化为区块跨度匹配；60 分钟多钱包窗口完整性（`splitWindowIncompleteUntil`）与历史账本断层解耦，缺口或未知块时间 60 分钟后可正常恢复重武装。
+- **持久化与飞书告警（9 项配置字段 / 8 类规则）**：
+  - 复用既有 `cap_yt_alert_state` 表新增 3 个 JSON 元数据键：`meta:cap_dump_cursor`（扫描游标、账本、近 40 条异动、60 分钟拆分窗、待匹配两跳与上限 20 条的跨重启补发事件队列）、`meta:cap_dump_eth_gas`（6 个观察仓 ETH Gas 补给基线）与 `meta:cap_dump_market_window`（15 分钟买盘深度峰值与固定优先级价格滑窗）；写入失败保留脏标下轮重试；
+  - 在 `cap_yt_alert_config` 新增 9 项阈值字段（默认激活规则由 6 项增至 15 项）：`dumpUpbitDepositTxMinCap`（默认 `500,000 CAP`）、`dumpUpbitRoundTotalMinCap`（默认 `15,000,000 CAP`，上调阈值时清空冷却即刻重武装）、`dumpSafeOutflowMinCap`（默认 `1,000,000 CAP`）、`dumpEthGasFundedEnabled`（默认开启）、`dumpMultiWalletSplitMin`（默认 `3` 仓）、`dumpUpbitBidWallMinUsd`（默认 `$80,000`）、`dumpUpbitBidWallDropPct`（默认 `40%`，旧峰值滑出 15 分钟窗口后自动恢复）、`dumpHighFundingAnnPct`（默认 `60%`）与 `dumpNegativePremiumPct`（默认 `1.5%`）；
+  - 旧版 12 键 `cap_yt_alert_config` 升级时无损补齐 9 项默认值且不重置 `enabled`；回滚后旧版依赖 `allowUnknown: true` 静默忽略新增字段。
+- **文件与审查**：
+  - 新增：`src/cap-yt/{dump-model,dump-registry,dump-alerts}.ts`、`web/src/cap-yt/CapYtDumpPanel.tsx`、`test/cap-yt-dump.test.ts`；
+  - 修改：`src/cap-yt/{contracts,model,clients,alerts,feed}.ts`、`src/read-projections.ts`、`web/src/route-parse.ts`、`web/src/cap-yt/{CapYtPage.tsx,CapYtAlertsPanel.tsx,cap-yt-form.ts,cap-yt-alerts-form.ts,cap-yt.css}`、`scripts/dev-cap-yt.ts`、`test/{cap-yt-alerts,web,workspace-nav}.test.ts`、`web/test/{cap-yt-form,cap-yt-alerts-form}.test.mjs`、`web/browser/cap-yt.test.mjs`；
+  - 独立审查记录见 [2026-12-22-cap-yt-upbit-monitor.md](reviews/2026-12-22-cap-yt-upbit-monitor.md)。
+- **回滚版本**：**`v0.352.5`**（基线提交 `77d6eeaf`，已核实正式版与 8 项签名附件完整）；回滚无需数据库或配置迁移。

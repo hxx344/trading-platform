@@ -648,10 +648,9 @@ export function createMarket(fetchImpl: typeof fetch = fetch): MarketFeed {
     if (!gateRule.rule || !shortRule.rule) throw new InvalidOpenProtection('全仓合约规则或风险档位不可用');
     function base(leg: PairConfig['legA'], rule: ReturnType<typeof parseRule>, bookSpec?: BookSpec): Quote {
       let capacity: string | null = null;
-      if (opening) {
+      if (opening && cap !== unavailable) {
         try { capacity = capacityOfSymbol(leg.symbol, leg.side, cap?.data); }
-        catch (error) {
-          if (cap === unavailable) throw error;
+        catch {
           throw new InvalidOpenProtection('开仓容量响应无效，请核对');
         }
       }
@@ -660,7 +659,9 @@ export function createMarket(fetchImpl: typeof fetch = fetch): MarketFeed {
         ...rule, bookSpec, venue: leg.venue, symbol: leg.symbol, quoteCoin: parseSymbolInfo(leg.symbol)!.quote,
         at: 0, bids: [], asks: [], bid: null, ask: null, mark: null, markAt: 0, funding: null, nextFunding: null,
         capacity,
-        capacityAt: cap?.at ?? 0, capacityError: null, error: needsBookSpec(leg.venue) && !bookSpec ? '盘口或合约乘数不可用' : null,
+        capacityAt: cap?.at ?? 0, capacityError: cap === unavailable ? '开仓容量不可用' : null,
+        ...(cap === unavailable ? { capacityUnavailable: true } : {}),
+        error: needsBookSpec(leg.venue) && !bookSpec ? '盘口或合约乘数不可用' : null,
       };
     }
     return { gate: base(pair.legA, gateRule, a), short: base(pair.legB, shortRule, b) };

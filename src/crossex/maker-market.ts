@@ -13,14 +13,18 @@ const endpoint = 'wss://api.gateio.ws/ws/crossex/public';
 const DEFAULT_SYMBOLS = ['GATE_FUTURE_KORU_USDT', 'BINANCE_FUTURE_KORU_USDT', 'OKX_FUTURE_KORU_USDT'];
 export class MarketMoved extends Error {}
 
-// A WS depth can expire while protection is in flight. REST supplies the book,
-// but a more permissive second response cannot erase the first limit or renew it.
-function restrictFallback(fresh: Quote, prior: Quote, expected: string): Quote {
-  if (prior.error || prior.capacityError || prior.symbol !== expected || fresh.symbol !== expected ||
+function checkProtection(fresh: Quote, prior: Quote, expected: string) {
+  if (prior.error || (prior.capacityError && !prior.capacityUnavailable) || prior.symbol !== expected || fresh.symbol !== expected ||
       prior.venue !== fresh.venue || !prior.rule || JSON.stringify(prior.rule) !== JSON.stringify(fresh.rule) ||
       prior.bookSpec?.value !== fresh.bookSpec?.value || prior.bookSpec?.decimalSize !== fresh.bookSpec?.decimalSize) {
     throw new InvalidOpenProtection('回退盘口与本轮保护数据不一致，请核对合约和开仓限制');
   }
+}
+
+// A WS depth can expire while protection is in flight. REST supplies the book,
+// but a more permissive second response cannot erase the first limit or renew it.
+function restrictFallback(fresh: Quote, prior: Quote, expected: string): Quote {
+  checkProtection(fresh, prior, expected);
   if (prior.capacity === null || (fresh.capacity !== null && new Decimal(fresh.capacity).lt(prior.capacity))) return fresh;
   return { ...fresh, capacity: prior.capacity, capacityAt: Math.min(prior.capacityAt, fresh.capacityAt) };
 }
@@ -228,13 +232,21 @@ export function executionPrices(
             if (error instanceof InvalidOpenProtection && splitKoruOpen(plan)) throw error;
             return undefined;
           });
-          if (refreshed && ticket === generation) protection = refreshed;
         }
+        // A partial protection read can veto a cached quote, never refresh its TTL.
+        const partial = refreshed?.gate.capacityUnavailable || refreshed?.short.capacityUnavailable;
+        if (refreshed && !partial && ticket === generation) protection = refreshed;
         if (refreshed && ticket !== generation && splitKoruOpen(plan)) {
           throw new InvalidOpenProtection('保护数据刷新期间已变更，请核对开仓限制');
         }
         const gate = quote(protection?.gate, opening), short = quote(protection?.short, opening);
-        if (gate && short && keyOf(gate) === pair.legA.symbol && keyOf(short) === pair.legB.symbol) return { gate, short };
+        if (gate && short && keyOf(gate) === pair.legA.symbol && keyOf(short) === pair.legB.symbol) {
+          if (partial && refreshed && splitKoruOpen(plan)) {
+            checkProtection(gate, refreshed.gate, pair.legA.symbol);
+            checkProtection(short, refreshed.short, pair.legB.symbol);
+          }
+          return { gate, short };
+        }
       } else if (!forceProtection) {
         const gate = quote(protection?.gate, opening), short = quote(protection?.short, opening);
         if (gate && short && keyOf(gate) === pair.legA.symbol && keyOf(short) === pair.legB.symbol) return { gate, short };

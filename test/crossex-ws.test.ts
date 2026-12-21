@@ -472,6 +472,44 @@ test('KORU 分批开仓回退盘口保留容量的原时间、读取错误和规
   await assert.rejects(prices.read(feed, p, false, true), /规则或风险档位/);
 });
 
+test('KORU 分批开仓容量 503 时已收紧的档位仍否决 REST 回退和旧盘口缓存', async t => {
+  const f = await exchange(t);
+  const prices = executionPrices(() => new Socket() as unknown as WebSocket);
+  t.after(() => prices.close());
+  f.flags.capacityFail = f.flags.gateTier = true;
+  let fallback = 0;
+  await assert.rejects(prices.read({ ...f.market, async read(short, fresh) {
+    fallback++;
+    f.flags.capacityFail = f.flags.gateTier = false;
+    return f.market.read(short, fresh);
+  } }, { ...plan, qty: '20' }, true), /保护数据不一致/);
+  assert.equal(fallback, 1);
+
+  for (const tightened of [true, false]) {
+    const g = await exchange(t);
+    g.flags.gateAsk = '10.10';
+    g.flags.shortBid = '10.05';
+    g.flags.onMaker = o => {
+      if (g.orders.length > 1) return g.fill(o, o.qty);
+      g.fill(o, '4');
+      setTimeout(() => {
+        g.flags.capacityFail = true;
+        g.flags.gateTier = tightened;
+        g.flags.shortBid = '10.01';
+        g.publish('GATE');
+        g.publish('BINANCE');
+      }, 40);
+    };
+    await g.start({ qty: '20' });
+    await g.service.tick();
+    const job = g.ledger().job!;
+    assert.equal(job.status, tightened ? 'paused' : 'running', job.message);
+    assert.equal(job.done, tightened ? '4' : '10');
+    if (tightened) assert.match(job.message, /保护数据不一致/);
+    assert.equal(g.orders.length, tightened ? 2 : 4);
+  }
+});
+
 test('KORU 分批开仓强刷期间 WS 过期，回退 REST 不能冲掉同轮较低容量', async t => {
   t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
   for (const [early, later] of [['1', ''], ['1', '9999'], ['9999', '1']]) {

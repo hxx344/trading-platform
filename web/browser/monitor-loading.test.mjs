@@ -527,3 +527,28 @@ test('合约价差切回沿用当前采集代次的筛选和汇率，换代会�
     assert.match(await lead.innerText(), /BNB/);
   }
 });
+
+test('链上单币报价在轮询间隔内失效，桌面和手机均及时撤下旧报价', async t => {
+  const site = await serve(t, () => ({
+    shell: () => ({ modules: { monitor: true }, monitor: { perpetual: { enabled: true, revision: 1 } } }),
+  }));
+  const page = await openPage(t, browser, site);
+  await page.clock.install();
+  await page.route('**/api/monitor/perpetual/chain-arb?*', route => route.fulfill({ json: {
+    asOf: 1_800_000_000_000, expiresAt: 1_800_000_004_000, deposit: false, withdraw: false,
+    dex: { at: 1_800_000_000_000, price: 2, execution: { quotedQuantity: 500, receivedQuantity: 499, impactBps: 20, blockNumber: 1234 } },
+    spot: { error: 'fixture' }, perp: { error: 'fixture' },
+  } }));
+  await page.goto(site.origin + '/#/chain-arb');
+  await page.getByRole('button', { name: '单币测算', exact: true }).click();
+  for (const width of [1280, 390]) {
+    await page.setViewportSize({ width, height: 844 });
+    await page.getByRole('button', { name: /^(查询|刷新)报价$/ }).click();
+    const quote = page.getByText('模拟买入实收', { exact: true });
+    await quote.waitFor();
+    assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true);
+    await page.clock.fastForward(4100);
+    await page.getByText('本次报价已过期', { exact: true }).waitFor();
+    assert.equal(await quote.count(), 0);
+  }
+});

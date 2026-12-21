@@ -520,6 +520,7 @@ export async function executePairBatch(runtime: Runtime): Promise<{ retryAfterMs
         const fxAStr = fxRateForCoin(quoteCoinOf(legA.symbol), account.assetPrices);
         const fxBStr = fxRateForCoin(quoteCoinOf(legB.symbol), account.assetPrices);
         const totalEstUsd = estimatePairBatchUsd(pair, pricing.next, freshMarket.gate.mark, freshMarket.short.mark, fxAStr, fxBStr);
+        if (totalEstUsd === null) throw conflict('L205 配额预留名义金额须为正有限数');
         releaseQuota = runtime.checkL205BeforeOpen(job.plan, totalEstUsd, true);
       } catch (error) {
         book.update(s => {

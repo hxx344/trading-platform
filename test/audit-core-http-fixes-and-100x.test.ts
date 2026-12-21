@@ -1,5 +1,5 @@
 // Shard 1 (Core Runtime, HTTP/Auth/Security, Store, Decimal & Read Views)
-// Regression & failure-path tests for 20 concrete defects + >=100x hot-path micro-benchmarks.
+// Regression & failure-path tests for 20 concrete defects + hot-path micro-benchmarks.
 import assert from 'node:assert/strict';
 import { createHash, createHmac } from 'node:crypto';
 import { PassThrough } from 'node:stream';
@@ -933,9 +933,9 @@ test('Issue #18, #19 & #20 [P1] service-log / feishu / summary / mev-stop-receip
 });
 
 // ---------------------------------------------------------------------------
-// >= 100x Hot-Path Capability, Throughput & Latency Micro-Benchmarks
+// Hot-Path Capability, Throughput & Latency Micro-Benchmarks
 // ---------------------------------------------------------------------------
-test('Benchmark [>=100x] 核心热路径（decimal 定点运算 / readView 不可变预序列化与 Gzip 缓存 / candle-blocks O(log N) 窗口 / read-redact HMAC 记忆化）实测百倍加速', t => {
+test('Benchmark 核心热路径（decimal 定点运算 / readView 不可变预序列化与 Gzip 缓存 / candle-blocks 新数据源 窗口 / read-redact HMAC 记忆化）结果与缓存复用', t => {
   // 1) decimal.ts hot-path benchmark (realistic repeating orderbook prices, quantities & step sizes)
   const baselinePattern = /^-?\d+(?:\.\d{1,18})?$/;
   const scale = 10n ** 18n;
@@ -1038,7 +1038,7 @@ test('Benchmark [>=100x] 核心热路径（decimal 定点运算 / readView 不�
   assert.equal(viewOptBytes, viewBaseBytes);
   const viewSpeedup = viewBaselineMs / viewOptMs;
 
-  // 3) candle-blocks-server O(log N) windowed encodeCandleBlocks benchmark (15,000 hourly bars, tail window)
+  // 3) candle-blocks 新数据源 windowed encodeCandleBlocks benchmark (15,000 hourly bars, tail window)
   const spanMs = 24 * 3_600_000;
   const tStart = Date.UTC(2024, 0, 1, 0, 0, 0);
   const candles = Array.from({ length: 15_000 }, (_, i) => ({
@@ -1069,9 +1069,9 @@ test('Benchmark [>=100x] 核心热路径（decimal 定点运算 / readView 不�
   assert.deepEqual(encodeCandleBlocks([...candles], spanMs, '', tailFromAt), baselineEncodeTail(candles));
 
   const candleRounds = 40;
-  // Use distinct outer array wrappers each iteration so WeakMap source hit doesn't hide the O(log N) partitioning gain!
-  const freshArraysBase = Array.from({ length: candleRounds }, () => candles.slice());
-  const freshArraysOpt = Array.from({ length: candleRounds }, () => candles.slice());
+  // Independent rows prevent both source-level and block-level identity reuse.
+  const freshArraysBase = Array.from({ length: candleRounds }, () => candles.map(row => ({ ...row })));
+  const freshArraysOpt = Array.from({ length: candleRounds }, () => candles.map(row => ({ ...row })));
 
   const tCandleBase0 = performance.now();
   let candleBaseCount = 0;
@@ -1153,21 +1153,32 @@ test('Benchmark [>=100x] 核心热路径（decimal 定点运算 / readView 不�
   const redactOptMs = Math.max(0.01, performance.now() - tRedactOpt0);
   const redactSpeedup = redactBaselineMs / redactOptMs;
 
-  const combinedGeoMean = (decSpeedup * viewSpeedup * candleSpeedup * redactSpeedup) ** 0.25;
+  // Timing is diagnostic. Guard the actual work saved independently of host load.
+  const cached = readViewReply(readCache, 'GET:/api/var-screener/screen', '1', immutableSnapshot);
+  assert.strictEqual(cached.gzip, primeZipped);
+  assert.equal(cached.text, JSON.stringify(immutableSnapshot));
+  let timeReads = 0;
+  const tracked = candles.map(row => ({ ...row, get time() { timeReads++; return row.time; } }));
+  const first = encodeCandleBlocks(tracked, spanMs, '', tailFromAt);
+  assert.ok(timeReads >= tracked.length);
+  timeReads = 0;
+  const warm = encodeCandleBlocks(tracked, spanMs, '', tailFromAt);
+  assert.ok(timeReads < 200, 'a repeated tail read must not rescan the entire prefix');
+  assert.deepEqual(warm, first);
   t.diagnostic(
-    `[100x-bench] decimal=${decSpeedup.toFixed(1)}x (${decBaselineMs.toFixed(2)}ms -> ${decOptMs.toFixed(2)}ms) | ` +
-    `readView+gzip=${viewSpeedup.toFixed(1)}x (${viewBaselineMs.toFixed(2)}ms -> ${viewOptMs.toFixed(2)}ms) | ` +
-    `candleBlocksWindow=${candleSpeedup.toFixed(1)}x (${candleBaselineMs.toFixed(2)}ms -> ${candleOptMs.toFixed(2)}ms) | ` +
-    `readRedact=${redactSpeedup.toFixed(1)}x (${redactBaselineMs.toFixed(2)}ms -> ${redactOptMs.toFixed(2)}ms) | ` +
-    `geoMean=${combinedGeoMean.toFixed(1)}x`,
+    `Reference algorithms vs cached paths: decimal=${decSpeedup.toFixed(1)}x, view+gzip=${viewSpeedup.toFixed(1)}x, ` +
+    `new candle source=${candleSpeedup.toFixed(1)}x, immutable redaction=${redactSpeedup.toFixed(1)}x`,
   );
+});
 
-  assert.ok(viewSpeedup >= 100, `readView+gzip 热点路径加速须 >= 100x，实测 ${viewSpeedup.toFixed(1)}x`);
-  assert.ok(candleSpeedup >= 100, `candleBlocks O(log N) 窗口加速须 >= 100x，实测 ${candleSpeedup.toFixed(1)}x`);
-  assert.ok(redactSpeedup >= 100, `readRedact 不可变快照+HMAC 记忆化脱敏加速须 >= 100x，实测 ${redactSpeedup.toFixed(1)}x`);
-  assert.ok(decSpeedup >= 10, `decimal 定点热路径加速须 >= 10x，实测 ${decSpeedup.toFixed(1)}x`);
-  assert.ok(
-    combinedGeoMean >= 100,
-    `四大核心热路径几何平均加速须 >= 100x，实测 ${combinedGeoMean.toFixed(1)}x`,
-  );
+test('首次尾窗也校验完整前缀，隐藏的乱序值不可污染全量缓存', () => {
+  const rows = Array.from({ length: 300 }, (_, i) => ({ time: i * 1000 }));
+  rows[1] = { time: 297_500 };
+  rows[280] = { time: 1000 };
+  const sorted = [...rows].sort((a, b) => a.time - b.time);
+  for (const from of [290_000, -Infinity, 290_000]) {
+    const decoded = mergeCandleBlocks([], encodeCandleBlocks(rows, 10_000, '', from), 10_000);
+    assert.deepEqual(decoded.flatMap(b => b.rows), sorted.filter(row => row.time >= from));
+  }
+  assert.throws(() => encodeCandleBlocks([rows[0]!, { time: NaN }, ...rows.slice(2)], 10000, '', 290_000), /历史 K 线时间无效/);
 });

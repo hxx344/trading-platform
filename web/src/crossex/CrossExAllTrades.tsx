@@ -1,3 +1,4 @@
+import { CrossExHistoryPairs, pairedVolume } from './CrossExHistoryPairs.tsx';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import type { CrossExHistoryPage, HistoryVenueFilter, HistoryView } from '../../../src/crossex/types.ts';
 import { api, ApiError } from '../api.ts';
@@ -6,7 +7,7 @@ import { Callout, TableEmpty } from '../StateViews.tsx';
 import { HistoryMetric } from './CrossExOrderRows.tsx';
 import {
   costTone, costUnavailableText, formatDecimal, formatFee, formatFeeSummary,
-  historyModeLabel, historyPagePath, spreadTone, truncatedReasonText, unmatchedReasonText, VENUE,
+  historyPagePath, truncatedReasonText, unmatchedReasonText, VENUE,
 } from './crossex-form.ts';
 
 const SIDE = { BUY: '买', SELL: '卖' } as const;
@@ -207,14 +208,14 @@ export function CrossExAllTrades({
       <div className="cx-metrics cx-history-metrics">
         <HistoryMetric
           name="已配对批次"
-          value={`${s.pairedCount} 批 · ${formatDecimal(s.pairedQty, 8)} 股`}
-          note={s.unmatchedCount > 0 ? `未配对 ${s.unmatchedCount} 笔` : '双腿等股配对'}
+          value={pairedVolume(s)}
+          note={s.unmatchedCount > 0 ? `未配对 ${s.unmatchedCount} 笔` : '双腿等量配对'}
         />
         <HistoryMetric
           name="差价损失"
           value={s.totalSpreadLoss !== null ? `${formatDecimal(s.totalSpreadLoss, 4, { signed: true })} USDT` : '—'}
           tone={costTone(s.totalSpreadLoss)}
-          note={s.weightedSpreadBps !== null ? `加权价差 ${formatDecimal(s.weightedSpreadBps, 2, { signed: true })} bp` : '暂无配对'}
+          note={s.weightedSpreadBps !== null ? `加权价差 ${formatDecimal(s.weightedSpreadBps, 2, { signed: true })} bp` : s.pairedCount ? '多计价币不汇总' : '暂无配对'}
         />
         <HistoryMetric
           name={s.pairedCount > 0 ? '配对实收手续费' : '已加载手续费'}
@@ -229,7 +230,7 @@ export function CrossExAllTrades({
         />
       </div>
 
-      {venue !== 'ALL' && <small className="muted">汇总指标覆盖已加载的全部场所；下方表格按 {VENUE[venue]} 筛选{view === 'pairs' && venue === 'GATE' ? '（Gate 为所有配对的首腿，因此显示全部配对）' : ''}。</small>}
+      {venue !== 'ALL' && <small className="muted">汇总指标覆盖已加载的全部场所；下方表格按 {VENUE[venue]} 筛选。</small>}
 
       <div className="cx-line cx-subhead">
         <b>{SUB_VIEWS.find(i => i.key === view)?.label}</b>
@@ -242,7 +243,7 @@ export function CrossExAllTrades({
 
       {view === 'trades' && (data.trades.length > 0
         ? <div className="table-wrap"><table className="data cx-trades">
-          <thead><tr><th>时间</th><th>场所</th><th>方向</th><th>成交股数</th><th>成交价格</th><th>手续费</th><th>角色</th><th>成交号 / 订单号</th></tr></thead>
+          <thead><tr><th>时间</th><th>场所</th><th>方向</th><th>成交数量</th><th>成交价格</th><th>手续费</th><th>角色</th><th>成交号 / 订单号</th></tr></thead>
           <tbody>{data.trades.map(row => <tr key={row.venue + ':' + row.id}>
             <td>{stamp(row.at)}</td><td>{VENUE[row.venue]}</td><td>{SIDE[row.side]}</td>
             <td>{row.qty}</td><td>{row.price}</td>
@@ -254,32 +255,12 @@ export function CrossExAllTrades({
         : <TableEmpty>当前筛选条件下暂无成交记录</TableEmpty>)}
 
       {view === 'pairs' && (data.pairs.length > 0
-        ? <div className="table-wrap"><table className="data cx-pairs">
-          <thead><tr><th>时间</th><th>方向 / 空腿</th><th>股数</th><th>Gate / 空腿均价</th><th>实际价差</th><th>差价损失</th><th>两腿手续费</th><th>合计成本</th></tr></thead>
-          <tbody>{data.pairs.map(p => {
-            const sTone = spreadTone(p.spreadBps);
-            const lTone = costTone(p.spreadLoss);
-            const cTone = costTone(p.totalCostUsdt);
-            return <tr key={p.id}>
-              <td>{stamp(p.at)}</td>
-              <td>{p.action === 'open' ? '开仓' : '平仓'} · {VENUE[p.shortVenue]}{p.mode && <small className="cx-cell-note">{historyModeLabel(p)}</small>}</td>
-              <td>{p.qty}</td>
-              <td>{formatDecimal(p.gatePrice, 6)} / {formatDecimal(p.shortPrice, 6)}</td>
-              <td className={sTone && 'cx-' + sTone}>{formatDecimal(p.spreadBps, 2, { signed: true })} bp</td>
-              <td className={lTone && 'cx-' + lTone}>{formatDecimal(p.spreadLoss, 4, { signed: true })} USDT</td>
-              <td>{formatFeeSummary(p.fee)}</td>
-              <td className={cTone && 'cx-' + cTone}>
-                {p.totalCostUsdt !== null ? `${formatDecimal(p.totalCostUsdt, 4, { signed: true })} USDT` : '—'}
-                {p.costUnavailableReason ? <small className="cx-cell-note">{costUnavailableText(p.costUnavailableReason)}</small> : null}
-              </td>
-            </tr>;
-          })}</tbody>
-        </table></div>
+        ? <CrossExHistoryPairs pairs={data.pairs} />
         : <TableEmpty>当前筛选条件下暂无双腿配对记录</TableEmpty>)}
 
       {view === 'unmatched' && (data.unmatched.length > 0
         ? <div className="table-wrap"><table className="data cx-unmatched">
-          <thead><tr><th>时间</th><th>场所</th><th>方向</th><th>股数</th><th>均价</th><th>手续费</th><th>原因</th><th>订单号 / 原号</th></tr></thead>
+          <thead><tr><th>时间</th><th>场所</th><th>方向</th><th>数量</th><th>均价</th><th>手续费</th><th>原因</th><th>订单号 / 原号</th></tr></thead>
           <tbody>{data.unmatched.map(u => <tr key={u.key}>
             <td>{stamp(u.at)}</td><td>{VENUE[u.venue]}</td><td>{SIDE[u.side]}{u.reduceOnly ? ' · 只减' : ''}</td>
             <td>{u.qty}</td><td>{formatDecimal(u.vwap, 6)}</td>

@@ -2,6 +2,7 @@
 // and the key check against GET /v1/chains/. The API key goes only into
 // the Authorization header and the address only into the request path; neither, nor any body text of Zerion's, appears in
 // an error: every message that leaves this file is one of the fixed texts below.
+import { isDeepStrictEqual } from 'node:util';
 import type { Balance } from '../types.ts';
 import { ExchangeResponseError, readJsonResponse } from '../../vendor/response.mjs';
 import { anySignal } from '../../any-signal.mjs';
@@ -221,17 +222,34 @@ export async function readZerionPositions(apiKey: string, address: string, fetch
   let nextUrl: string | null = `${BASE}/wallets/${address}/positions/?${query}`;
   const seenUrls = new Set<string>();
   const allItems: unknown[] = [];
+  const seenPositions = new Map<string, Json>();
+  let rawCount = 0;
 
   while (nextUrl !== null) {
     if (seenUrls.has(nextUrl)) throw new ZerionError('invalid');
     seenUrls.add(nextUrl);
     const page = await request(nextUrl, apiKey, fetcher, signal, MAX_BYTES);
     if (!object(page) || !Array.isArray(page.data)) throw new ZerionError('invalid');
-    if (allItems.length + page.data.length > ZERION_MAX_POSITIONS) throw new ZerionError('invalid');
-    allItems.push(...page.data);
+    rawCount += page.data.length;
+    if (rawCount > ZERION_MAX_POSITIONS) throw new ZerionError('invalid');
     const links = page.links;
     if (links !== undefined && links !== null && !object(links)) throw new ZerionError('invalid');
     nextUrl = object(links) ? resolveZerionNextUrl(links.next, expectedPath) : null;
+    if (nextUrl !== null && !page.data.length) throw new ZerionError('invalid');
+    for (const item of page.data) {
+      if (!object(item) || typeof item.id !== 'string' || !item.id.trim() || typeof item.type !== 'string' || !item.type.trim()) {
+        if (nextUrl !== null || seenUrls.size > 1) throw new ZerionError('invalid');
+      } else {
+        const key = JSON.stringify([item.type, item.id]);
+        const prior = seenPositions.get(key);
+        if (prior !== undefined) {
+          if (!isDeepStrictEqual(prior, item)) throw new ZerionError('invalid');
+          continue;
+        }
+        seenPositions.set(key, item);
+      }
+      allItems.push(item);
+    }
   }
 
   return parseZerionPositions({ data: allItems }, startedAt);

@@ -1054,3 +1054,13 @@ for (const venue of ['DERIBIT', 'ASTER'] as const) {
     assert.equal(b.last().hedge?.bids[0][0], '100');
   });
 }
+
+test('Bybit 裸数字盘口保留 18 位小数价格和超过安全整数的数量', () => {
+  const at = 1_800_000_000_000;
+  const raw = bybitFrame('snapshot', 50, at, [['2.399999999999999999', '9007199254740993'], ['2.39', '5']], [['2.42', '5']])
+    .replace('"2.399999999999999999"', '2.399999999999999999').replace('"9007199254740993"', '9007199254740993');
+  const snapshot = bybitUpdate(raw, 'BTWUSDT', undefined, at)!;
+  assert.deepEqual(snapshot.book.bids[0], ['2.399999999999999999', '9007199254740993']);
+  const delta = bybitFrame('delta', 51, at, [['2.39', '9007199254740995']], []).replace('"9007199254740995"', '9007199254740995');
+  assert.equal(bybitUpdate(delta, 'BTWUSDT', snapshot, at)!.book.bids[1]![1], '9007199254740995');
+});

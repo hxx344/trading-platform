@@ -935,6 +935,31 @@ export function linePath(rows: readonly ({ time: number })[], key: string, x: Sc
   const total = rows.length;
   if (total === 0) return "";
 
+  // A column's extrema do not say when a step returned to its old value.
+  // Drop only interior points of a constant run. Preserve its end before a gap.
+  if (step && total > DECIMATE_THRESHOLD) {
+    let path = '', previous: number | null = null, end: number | null = null;
+    const finish = () => {
+      if (end !== null) path += 'H' + end.toFixed(1);
+      previous = end = null;
+    };
+    for (const row of rows) {
+      const value = plotValue(row, key);
+      if (value === null || !Number.isFinite(row.time)) { finish(); continue; }
+      const px = x(row.time), py = y(value);
+      if (!Number.isFinite(px) || !Number.isFinite(py)) { finish(); continue; }
+      if (previous === py) { end = px; continue; }
+      if (previous === null) {
+        const at = point(px, py);
+        path += `M${at}L${at}`;
+      } else path += `H${px.toFixed(1)}V${py.toFixed(1)}`;
+      previous = py;
+      end = null;
+    }
+    finish();
+    return path;
+  }
+
   if (total <= DECIMATE_THRESHOLD) {
     let path = "", connected = false;
     for (let r = 0; r < total; r++) {

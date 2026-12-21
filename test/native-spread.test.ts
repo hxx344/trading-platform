@@ -2994,6 +2994,10 @@ test('跨所聚合配对、三币种与跨币结算隔离、OKX 面值与模式�
   const [rulePair, okxPair, kaitoPair] = view.pairs;
   assert.deepEqual([rulePair!.shortVenue, rulePair!.matchedQuantity, rulePair!.ruleId, rulePair!.canCloseManually, rulePair!.netQuantity], ['bybit', '0.6', 'rule-1', false, '0.1']);
   assert.deepEqual([okxPair!.shortVenue, okxPair!.matchedQuantity, okxPair!.ruleId, okxPair!.canCloseManually, okxPair!.netQuantity], ['okx', '0.3', null, false, '0.1']);
+  const split = summarizeNativePortfolio([accounts[0]!, accounts[1]!, { ...accounts[2]!, accountMode: 'isolated' }], [activeRule], ['binance', 'bybit', 'okx'], 1000);
+  assert.equal(split.pairs[1]!.matchedQuantity, '0.3');
+  assert.equal(split.pairs[1]!.canCloseManually, false, '共享自动规则腿的拆分展示不能带入手动平仓');
+  assert.equal(split.unmatched[0]!.ruleId, activeRule.id);
   assert.equal(okxPair!.entrySpreadPercent, spreadPercent('open', [{ bid: '98000', ask: '98000' }, { bid: '99960', ask: '99960' }]));
   assert.equal(okxPair!.markSpreadPercent, spreadPercent('open', [{ bid: '99000', ask: '99000' }, { bid: '99990', ask: '99990' }]));
   // 跨币结算组合（Variational USDC 多 + Binance USDT 空）禁止合并总额，保留分腿匹配口径

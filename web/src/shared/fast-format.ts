@@ -28,6 +28,13 @@ function groupPositiveInt(intVal: number): string {
   return s.slice(0, i) + out;
 }
 
+// Both conversion from decimal and multiplication can move a half tie.
+// Keep sufficient precision for division and remainder extraction as well.
+export function canRoundScaled(scaled: number): boolean {
+  return scaled < 2 ** 50
+    && Math.abs(scaled - Math.floor(scaled) - 0.5) > 4 * Number.EPSILON * Math.max(1, scaled);
+}
+
 export function formatGroupedDecimalFast(
   value: number,
   minDigits: number,
@@ -51,7 +58,7 @@ export function formatGroupedDecimalFast(
   const floored = Math.floor(scaled);
   const rem = scaled - floored;
   // 若靠近 0.5 半位舍入边界，回退至缓存的 Intl.NumberFormat，消除 1.005 等二进制浮点边界差异
-  if (Math.abs(rem - 0.5) <= 1e-4) {
+  if (!canRoundScaled(scaled)) {
     return fallback.format(value);
   }
   const rounded = rem > 0.5 ? floored + 1 : floored;

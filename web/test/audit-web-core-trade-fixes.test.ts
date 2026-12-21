@@ -1,3 +1,4 @@
+import { quoteExpiryDelay } from '../src/chain-arb/chain-arb-form.ts';
 // Shard 7 (web-core-trade) comprehensive bug-fix & failure-path regression suite.
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
@@ -311,6 +312,7 @@ test('#5 eth-browser-wallet discoverBrowserWallets upgrades legacy window.ethere
     assert.equal(latest[0]!.rdns, '');
     assert.match(latest[0]!.id, /^legacy-0-/);
 
+    const selected = latest[0]!.id;
     // Async EIP-6963 announce arrives for the SAME provider reference -> must upgrade in place!
     const announceSet = listeners.get('eip6963:announceProvider') ?? new Set();
     const ev1 = new CustomEvent('eip6963:announceProvider', {
@@ -322,20 +324,31 @@ test('#5 eth-browser-wallet discoverBrowserWallets upgrades legacy window.ethere
     for (const fn of announceSet) fn(ev1);
 
     assert.equal(latest.length, 1);
-    assert.equal(latest[0]!.id, 'rabby-uuid');
+    assert.equal(latest[0]!.id, selected);
     assert.equal(latest[0]!.name, 'Rabby Wallet');
     assert.equal(latest[0]!.rdns, 'io.rabby');
 
-    // Colliding UUID from a different provider must not overwrite Rabby
+    // A colliding ID from a different provider must not overwrite Rabby
     const ev2 = new CustomEvent('eip6963:announceProvider', {
       detail: {
-        info: { uuid: 'rabby-uuid', name: 'Other Wallet', rdns: 'io.other' },
+        info: { uuid: selected, name: 'Other Wallet', rdns: 'io.other' },
         provider: secondProvider,
       },
     });
     for (const fn of announceSet) fn(ev2);
     assert.equal(latest.length, 2);
     assert.notEqual(latest[0]!.id, latest[1]!.id);
+    stop();
+    Object.assign(provider, { providers: [secondProvider, provider] });
+    const stopTwo = discoverBrowserWallets(w => { latest = w; });
+    try {
+      const ids = latest.map(w => w.id);
+      assert.equal(ids.length, 2);
+      for (const fn of announceSet) fn(ev1);
+      assert.deepEqual(latest.map(w => w.id), ids);
+      assert.equal(latest.find(w => w.id === ids[1])?.provider, provider);
+      assert.equal(latest[1]!.rdns, 'io.rabby');
+    } finally { stopTwo(); }
   } finally {
     stop();
   }
@@ -482,10 +495,10 @@ test('#8 varlighter-arb-viz & parts handle 80,000+ values without RangeError sta
 });
 
 test('#9 ChainArbPage & ChainArbScan expiry timers re-arm on sub-millisecond early timer wakeups (L049)', () => {
-  const pageSrc = readFileSync(join(SRC_DIR, 'chain-arb/ChainArbPage.tsx'), 'utf8');
+  assert.equal(quoteExpiryDelay(1000, 999.9 < 1000, 1000.1), 1);
+  assert.equal(quoteExpiryDelay(1000, true, 999.9), 1);
+  assert.equal(quoteExpiryDelay(1000, false, 1001), null);
   const scanSrc = readFileSync(join(SRC_DIR, 'chain-arb/ChainArbScan.tsx'), 'utf8');
-  assert.match(pageSrc, /\[deadline,\s*expiryTick\]/);
-  assert.match(pageSrc, /Math\.max\(1,\s*Math\.ceil\(remaining\)\)/);
   assert.match(scanSrc, /\[nextDeadline,\s*bandTick\]/);
   assert.match(scanSrc, /Math\.max\(1,\s*Math\.ceil\(remaining\)\)/);
 });

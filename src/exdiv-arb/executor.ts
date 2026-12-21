@@ -16,7 +16,7 @@ import {
   computeKoruMonitorView, createKoruHoldingsFetcher, evaluateKoruMonitorAlerts,
   isValidKoruHoldingsSnapshot, KORU_EVENT_ID, KORU_EX_DATE,
 } from './koru-monitor.ts';
-import type { ExDivMarketFeed } from './market-feed.ts';
+import { requireHlSizeDecimals, type ExDivMarketFeed } from './market-feed.ts';
 import { binanceDividendWindow, computeEventPricing, openBlockReason } from './pricing.ts';
 import type { ExDivStore, TradeRequestRecord } from './store.ts';
 import {
@@ -242,7 +242,7 @@ function simulateShadowIocFill(params: {
     return { filledQty: params.requestedQty, avgPrice: firstPass.notional / firstPass.filled, status: 'filled' };
   }
   const quantized = params.venue === 'hyperliquid-xyz'
-    ? formatHlSize(firstPass.filled, params.szDecimals ?? 2)
+    ? formatHlSize(firstPass.filled, requireHlSizeDecimals(params.szDecimals))
     : (normalizePositiveDecimal(params.stepSize) ? floorStep(firstPass.filled, params.stepSize) : '0');
   if (units(quantized) <= 0n) {
     return { filledQty: '0', avgPrice: params.fallbackPrice, status: 'canceled' };
@@ -1764,7 +1764,7 @@ export function createExDivEngine(options: ExDivEngineOptions) {
     const leg1Prot = protectivePrice(quote.leg1.bid, quote.leg1.ask, leg1Side, settings.maxSlippageBp);
     const leg2Prot = protectivePrice(quote.leg2.bid, quote.leg2.ask, leg2Side, settings.maxSlippageBp);
     const leg1Limit = event.leg1.venue === 'hyperliquid-xyz'
-      ? formatHlPrice(leg1Prot, quote.leg1.szDecimals ?? 2, leg1Side)
+      ? formatHlPrice(leg1Prot, requireHlSizeDecimals(quote.leg1.szDecimals), leg1Side)
       : roundTick(leg1Prot, quote.leg1.tickSize, leg1Side, event.leg1.symbol);
     const leg2Limit = roundTick(leg2Prot, quote.leg2.tickSize, leg2Side, event.leg2.symbol);
     // P1-7: 做空保护限价低于买一，按实际保守委托价核验 minNotional，避免盘口通过而交易所拒单
@@ -1782,7 +1782,7 @@ export function createExDivEngine(options: ExDivEngineOptions) {
     if (params.action === 'close' && position) {
       const leg2Step = requirePositiveRule(quote.leg2.stepSize, event.leg2.symbol, 'stepSize');
       const leg1Step = event.leg1.venue === 'hyperliquid-xyz'
-        ? fromUnits(10n ** BigInt(Math.max(0, 18 - Math.max(0, Math.min(8, Math.floor(quote.leg1.szDecimals ?? 2))))))
+        ? fromUnits(10n ** BigInt(18 - requireHlSizeDecimals(quote.leg1.szDecimals)))
         : requirePositiveRule(quote.leg1.stepSize, event.leg1.symbol, 'stepSize');
       const fullLeg1Notional = Number(position.leg1Qty) * leg1Ref;
       const reqNotional = params.notionalLeg1Usd;
@@ -1797,7 +1797,7 @@ export function createExDivEngine(options: ExDivEngineOptions) {
       } else {
         const ceilUnitsToStep = (valU: bigint, stepU: bigint): bigint => ((valU + stepU - 1n) / stepU) * stepU;
         let candidateLeg1 = event.leg1.venue === 'hyperliquid-xyz'
-          ? formatHlSize(reqNotional / leg1Ref, quote.leg1.szDecimals ?? 2)
+          ? formatHlSize(reqNotional / leg1Ref, requireHlSizeDecimals(quote.leg1.szDecimals))
           : floorStep(reqNotional / leg1Ref, quote.leg1.stepSize, event.leg1.symbol);
         if (cmp(candidateLeg1, position.leg1Qty) > 0) candidateLeg1 = position.leg1Qty;
         // P1-7: 手动分批平仓目标量按步长/minQty 取整后归零或不足最小下单量时必须拒单，严禁静默放大为 100% 全平；
@@ -1869,7 +1869,7 @@ export function createExDivEngine(options: ExDivEngineOptions) {
               const safeNotional = Math.min(reqNotional, maxNotionalKeep1, fullLeg1Notional * maxRatioKeep2);
               const shrunkLeg1 = safeNotional > 0
                 ? (event.leg1.venue === 'hyperliquid-xyz'
-                  ? formatHlSize(safeNotional / leg1Ref, quote.leg1.szDecimals ?? 2)
+                  ? formatHlSize(safeNotional / leg1Ref, requireHlSizeDecimals(quote.leg1.szDecimals))
                   : floorStep(safeNotional / leg1Ref, quote.leg1.stepSize, event.leg1.symbol))
                 : '0';
               const shrunkLeg2 = units(shrunkLeg1) > 0n
@@ -1895,7 +1895,7 @@ export function createExDivEngine(options: ExDivEngineOptions) {
       }
     } else {
       leg1Qty = event.leg1.venue === 'hyperliquid-xyz'
-        ? formatHlSize(notionalLeg1Usd / leg1Ref, quote.leg1.szDecimals ?? 2)
+        ? formatHlSize(notionalLeg1Usd / leg1Ref, requireHlSizeDecimals(quote.leg1.szDecimals))
         : floorStep(notionalLeg1Usd / leg1Ref, quote.leg1.stepSize, event.leg1.symbol);
 
       leg1IndexPrice = event.path === 'A'
@@ -2087,6 +2087,7 @@ export function createExDivEngine(options: ExDivEngineOptions) {
     let asset: { assetId: number; szDecimals: number };
     try {
       asset = await feed.resolveHlXyzAsset(params.symbol, params.signal);
+      requireHlSizeDecimals(asset.szDecimals);
     } catch (err) {
       return reject(`Hyperliquid 合约信息获取失败（未发单）：${sanitizeErrorText(err)}`);
     }
@@ -2919,27 +2920,15 @@ export function createExDivEngine(options: ExDivEngineOptions) {
   }
 
   async function resolveHlStepSize(pos: ExDivPosition, signal: AbortSignal): Promise<string | null> {
-    const cached = feed.getCachedQuote(pos.eventId);
-    const legQ = cached?.leg1?.venue === 'hyperliquid-xyz' && cached.leg1.symbol === pos.leg1Symbol
-      ? cached.leg1
-      : cached?.leg2?.venue === 'hyperliquid-xyz' && cached.leg2.symbol === pos.leg1Symbol
-        ? cached.leg2
-        : null;
-    let szDec = typeof legQ?.szDecimals === 'number' && Number.isSafeInteger(legQ.szDecimals) && legQ.szDecimals >= 0 && legQ.szDecimals <= 8
-      ? legQ.szDecimals
-      : null;
-    if (szDec === null) {
-      try {
-        const resolved = await feed.resolveHlXyzAsset(pos.leg1Symbol, signal);
-        if (typeof resolved?.szDecimals === 'number' && Number.isSafeInteger(resolved.szDecimals) && resolved.szDecimals >= 0 && resolved.szDecimals <= 8) {
-          szDec = resolved.szDecimals;
-        }
-      } catch {
-        return null;
-      }
+    // A cached price can predate a rule change. Only current metadata can
+    // authorize resolving an unknown order on a half-step comparison.
+    try {
+      const asset = await feed.resolveHlXyzAsset(pos.leg1Symbol, signal);
+      const decimals = requireHlSizeDecimals(asset.szDecimals);
+      return fromUnits(10n ** BigInt(18 - decimals));
+    } catch {
+      return null;
     }
-    if (szDec === null) return null;
-    return szDec === 0 ? '1' : `0.${'0'.repeat(szDec - 1)}1`;
   }
 
   async function checkBinanceRemotePosition(params: {

@@ -1442,6 +1442,14 @@ test('CrossEx 成交历史展示双腿配对差价损失、分币种手续费、
           };
         },
         async history() {
+          if (mode === 'usdc') {
+            const id = '11111111-1111-4111-8111-111111111111';
+            const filled = { qty: '0.01', filled: '0.01', terminal: true, status: 'FILLED', reduceOnly: false, orderType: 'LIMIT' };
+            return { trades: [], orders: [
+              { ...filled, venue: 'BYBIT', symbol: 'BYBIT_FUTURE_BTC_USDC', side: 'BUY', at: now - 500, price: '99999', average: '99999', id: '801', tif: 'POC', text: 'cx-m-' + id },
+              { ...filled, venue: 'OKX', symbol: 'OKX_FUTURE_BTC_USDC', side: 'SELL', at: now - 400, price: '100001', average: '100001', id: '802', tif: 'IOC', text: 'cx-i-' + id + '-0123456789abcdef' },
+            ] };
+          }
           if (mode === 'unmatched-order-only') {
             return {
               orders: [baseOrders[8]], trades: [],
@@ -1518,13 +1526,13 @@ test('CrossEx 成交历史展示双腿配对差价损失、分币种手续费、
   assert.match(mfText, /缺少部分手续费/);
   // Row 2: close OKX (-5 USDT spread gain, 0.25 USDT + 0.02 GT, cost unavailable)
   const closeText = await pairRows.nth(2).innerText();
-  assert.match(closeText, /平仓 · OKX/);
+  assert.match(closeText, /平仓 · Gate \/ OKX/);
   assert.match(closeText, /-5 USDT/);
   assert.match(closeText, /0\.25 USDT \+ 0\.02 GT/);
   assert.match(closeText, /含非 USDT 手续费/);
   // Row 3: open Binance (+1 USDT spread loss, 0.75 USDT fee, +1.75 USDT total cost)
   const openText = await pairRows.nth(3).innerText();
-  assert.match(openText, /开仓 · Binance/);
+  assert.match(openText, /开仓 · Gate \/ Binance/);
   assert.match(openText, /\+1 USDT/);
   assert.match(openText, /0\.75 USDT/);
   assert.match(openText, /\+1\.75 USDT/);
@@ -1552,6 +1560,13 @@ test('CrossEx 成交历史展示双腿配对差价损失、分币种手续费、
   await layout(page, '1280-history-fees');
   await page.setViewportSize(mobile);
   await layout(page, '390-history-fees');
+
+  mode = 'usdc';
+  await page.locator('.cx-header').getByRole('button', { name: '刷新' }).click();
+  await pairRows.filter({ hasText: 'Bybit / OKX' }).waitFor({ timeout: 5000 });
+  assert.match(await pairRows.first().innerText(), /0\.01 BTC.*-0\.02 USDC/s);
+  assert.doesNotMatch(await pairRows.first().innerText(), /Gate|-0\.02 USDT/);
+  await layout(page, '390-history-usdc');
 
   // Switch to 0-trade unmatched-order-only mode: must NOT show "暂无成交记录"
   await page.setViewportSize(viewport);

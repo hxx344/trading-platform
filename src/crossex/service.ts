@@ -330,6 +330,9 @@ export function openCrossEx({ dir, assertWriter, now = Date.now, market = create
   };
   const guardL205Open = (short: ShortVenue, notionalUsd: number | null, reserve: boolean, pair?: PairConfig): (() => void) | void => {
     if (!checkL205) return;
+    if (reserve && (notionalUsd === null || !Number.isFinite(notionalUsd) || notionalUsd <= 0)) {
+      throw conflict('L205 配额预留名义金额须为正有限数');
+    }
     const uid = book.state.binding?.uid ?? held?.uid ?? '';
     const activeP = pair ?? legacyKoruPair(short);
     const syms = [...new Set([normL205Sym(activeP.legA.symbol), normL205Sym(activeP.legB.symbol)])];

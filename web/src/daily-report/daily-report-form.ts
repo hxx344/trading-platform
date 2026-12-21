@@ -1,3 +1,4 @@
+import { canRoundScaled } from '../shared/fast-format.ts';
 // Pure DOM-free form logic, validation, and formatting for the daily AI report page (#/daily-report).
 import type {
   AiEffort,
@@ -319,8 +320,7 @@ export function formatUsd(value: number | null | undefined, signed = false): str
   const abs = Math.abs(value);
   if (abs < 1e12) {
     const scaled = abs * 100;
-    const floor = Math.floor(scaled);
-    if (Math.abs(scaled - floor - 0.5) > 1e-7) {
+    if (canRoundScaled(scaled)) {
       const rounded = Math.round(scaled);
       const whole = Math.trunc(rounded / 100);
       const frac = rounded - whole * 100;

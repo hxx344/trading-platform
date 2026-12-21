@@ -5,7 +5,7 @@ import { CHAIN_ARB_MAX_IMPACT_BPS, VENUE_NAMES } from '../../../src/chain-arb/mo
 import { isDepositExecution } from '../../../src/chain-arb/scan-model.ts';
 import type { ShellView } from '../../../src/shell-view.ts';
 import { api } from '../api.ts';
-import { chainArbQuery, chainNames, initialChainArbForm, readTimedChainArb, type ChainArbForm } from './chain-arb-form.ts';
+import { quoteExpiryDelay, chainArbQuery, chainNames, initialChainArbForm, readTimedChainArb, type ChainArbForm } from './chain-arb-form.ts';
 import { reviewScanRow } from './chain-arb-scan-form.ts';
 import { ChainArbScan, LedgerConnectionHelp } from './ChainArbScan.tsx';
 import { clock } from '../labels.ts';
@@ -56,18 +56,18 @@ function Quote({ query, onExpired }: { query: Query; onExpired: () => void }) {
   const data = read.data?.view;
   const deadline = read.data?.deadline ?? 0;
   const [expiryTick, tick] = useState(0);
+  const fresh = performance.now() < deadline;
   useEffect(() => {
-    if (!deadline) return;
-    const remaining = deadline - performance.now();
-    if (remaining <= 0) return;
-    const timer = setTimeout(() => tick(value => value + 1), Math.max(1, Math.ceil(remaining)));
+    const delay = quoteExpiryDelay(deadline, fresh, performance.now());
+    if (delay === null) return;
+    const timer = setTimeout(() => tick(value => value + 1), delay);
     return () => clearTimeout(timer);
-  }, [deadline, expiryTick]);
+  }, [deadline, fresh, expiryTick]);
   const failure = readFailure(read);
   if (failure) return <StatePanel kind="error" title="读取报价失败" detail={failure} />;
   if (read.status === 'paused') return <StatePanel kind="empty" title="报价刷新已暂停" />;
   if (!data) return <StatePanel kind="loading" title="正在读取链上报价和交易所盘口…" />;
-  if (!(performance.now() < deadline)) return <StatePanel kind="empty" title="本次报价已过期" detail="正在等待新的链上报价和交易所盘口。" />;
+  if (!fresh) return <StatePanel kind="empty" title="本次报价已过期" detail="正在等待新的链上报价和交易所盘口。" />;
   const execution = data.dex.execution;
   if (!execution) return <StatePanel kind="empty" title="缺少整笔链上模拟结果" detail="需要核实买入与转账实收量，才能测算两条路线的收益。" />;
   const { input } = query;

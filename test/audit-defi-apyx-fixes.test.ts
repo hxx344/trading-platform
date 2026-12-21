@@ -630,9 +630,10 @@ test('Defect #9 [P1]: Cap-YT rejects crossed platform bid/ask, inverted campaign
 // -----------------------------------------------------------------------------
 // #10 [P1] src/exdiv-arb/market-feed.ts — szDecimals bounds, L2 sorting & crossed book rejection
 // -----------------------------------------------------------------------------
-test('Defect #10 [P1]: ExDiv market-feed clamps out-of-range HL szDecimals, sorts L2 depth levels, and rejects crossed L2 books', async () => {
+test('Defect #10 [P1]: ExDiv market-feed rejects out-of-range HL szDecimals, sorts L2 depth levels, and rejects crossed L2 books', async () => {
   const nowMs = Date.UTC(2026, 11, 14, 18, 0, 0);
   let crossedHl = false;
+  let szDecimals: number | undefined = 2;
   const feed = createExDivMarketFeed({
     now: () => nowMs,
     fetchImpl: async (url, init) => {
@@ -674,7 +675,7 @@ test('Defect #10 [P1]: ExDiv market-feed clamps out-of-range HL szDecimals, sort
         if (body.type === 'metaAndAssetCtxs') {
           // Negative szDecimals (-3) previously crashed with RangeError in '0'.repeat(szDecimals - 1)!
           return new Response(JSON.stringify([
-            { universe: [{ name: 'xyz:EWY', szDecimals: -3 }] },
+            { universe: [{ name: 'xyz:EWY', szDecimals }] },
             [{ markPx: '60.0', midPx: '60.0', funding: '0.00001', dayNtlVlm: '5000000', openInterest: '10000' }],
           ]), { status: 200 });
         }
@@ -699,6 +700,13 @@ test('Defect #10 [P1]: ExDiv market-feed clamps out-of-range HL szDecimals, sort
   assert.equal(okQuote.leg2?.bid, 59.95);
   assert.equal(okQuote.leg2?.ask, 60.05);
 
+  for (szDecimals of [-3, 9, 2.5, undefined]) {
+    const invalid = await feed.fetchEventQuote(ewyEvent, new AbortController().signal);
+    assert.equal(invalid.leg1, null);
+    assert.match(invalid.error ?? '', /数量精度/);
+    await assert.rejects(feed.resolveHlXyzAsset('xyz:EWY', new AbortController().signal), /数量精度/);
+  }
+  szDecimals = 2;
   // Failure path: crossed HL L2 book rejected cleanly
   crossedHl = true;
   const badQuote = await feed.fetchEventQuote(ewyEvent, new AbortController().signal);

@@ -267,3 +267,7 @@
 - **影响面与改动文件**：`src/exdiv-arb/{types,executor,hl-xyz-client,accounts,market-feed,koru-monitor}.ts`、`web/src/exdiv-arb/{use-exdiv-arb.ts,exdiv-arb-form.ts,ExDivDeskTab.tsx,ExDivArbPage.tsx,ExDivKoruPanel.tsx,shared.tsx}`、`deploy/{install.sh,test-platform-systemd.sh}` 及对应单测。
 - **失败路径与回滚版本**：单腿/双腿未决、精度规则缺失、L205 配额超限、远端存在活动挂单、资金费率缺失或空目录均 fail-closed 拦截且零裸露重发；回滚基线为 `v0.327.0`（无 SQLite DDL 变更，新增 `notFoundChecks`/`lastNotFoundAt` 位于既有 `job_legs.json` 字段，完全向后兼容）。
 - **范围外事项**：不改动平台装配层（`cockpit-wiring.ts`/`l205-wiring.ts`/`feishu.ts`），不改变实盘策略盈利口径与手工审批边界。
+
+## 路径 C 数量精度（R3）
+
+src/exdiv-arb/market-feed.ts 与 executor.ts 在行情、预览、执行及恢复时拒绝缺失或异常的 HL 数量精度，查无且缺少有效步长时继续待核，不能据此释放异常锁。保留原单证据、头寸与对冲保护，不改路径 A/B、存储与密钥。暂停自动执行并按原号核清在途后可回退 v0.345.1。

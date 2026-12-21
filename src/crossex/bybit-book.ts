@@ -21,7 +21,7 @@ function check(valid: unknown): asserts valid {
 }
 
 const POW10_24: readonly bigint[] = Array.from({ length: 25 }, (_, i) => 10n ** BigInt(i));
-const UNSAFE_JSON_NUM = /:\s*-?(?:9\d{15,}|[1-9]\d{16,}|\d+\.\d+|\d+[eE][+-]?\d+)/;
+const UNSAFE_JSON_NUM = /[:,\[]\s*-?(?:\d{16,}|\d+[.eE])/;
 const sidePriceKeys = new WeakMap<Book['bids'], readonly bigint[]>();
 
 function id(raw: unknown): bigint {

@@ -110,7 +110,7 @@ export function AssetPage({ onExpired }: { onExpired: () => void }) {
   useEffect(() => { sync.current = writer.sync; stopSync.current = writer.stopSync; });
   useEffect(() => {
     if (!imported) return;
-    const loop = startRefreshLoop({ page: document, view: window, enabled: () => !document.hidden && navigator.onLine, onActivity: active => { if (!active) stopSync.current(); }, refresh: () => { if (!importOpenRef.current && !gate.held) void sync.current(false); } });
+    const loop = startRefreshLoop({ page: document, view: window, enabled: () => !document.hidden && navigator.onLine, onActivity: active => { if (!active) stopSync.current(); }, refresh: () => { if (!importOpenRef.current && !gate.held) return sync.current(false); } });
     return () => loop.stop();
   }, [imported, gate]);
 

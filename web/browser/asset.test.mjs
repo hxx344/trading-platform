@@ -236,6 +236,22 @@ test('每日变化保留中间缺日，选中无快照日时不借用邻日金�
   await visibleText(daily, /每日变化 —.*较 2 天前 \+630\.00/);
 });
 
+test('资产自动同步未结束时恢复焦点，下一轮仍按最初的分钟周期触发', async t => {
+  const { page, panel } = await ledgerPage(t);
+  await panel.getByRole('button', { name: '取消' }).click();
+  const held = await nextRequest(page, '**/api/asset/sync');
+  await page.evaluate(() => window.dispatchEvent(new Event('focus')));
+  const first = await held.taken;
+  await page.clock.fastForward(50_000);
+  await page.evaluate(() => window.dispatchEvent(new Event('focus')));
+  await page.clock.fastForward(5_000);
+  await first.fulfill({ json: {} });
+  await page.getByRole('button', { name: '刷新资产' }).waitFor();
+  const next = page.waitForResponse(r => r.url().endsWith('/api/asset/sync'));
+  await page.clock.fastForward(6_000);
+  await next;
+});
+
 test('刷新末笔金额时，两图保留键盘选中的可比日', async t => {
   const { page, panel } = await ledgerPage(t);
   await panel.getByRole('button', { name: '取消' }).click();

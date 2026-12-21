@@ -284,14 +284,12 @@ export function discoverBrowserWallets(onChange: (wallets: DiscoveredBrowserWall
 
   const register = (wallet: DiscoveredBrowserWallet, isLegacy = false) => {
     if (providersSeen.has(wallet.provider)) {
-      // EIP-6963 异步广播到达时升级此前由 window.ethereum 同步兜底注册的占位项，保留精确钱包名称、uuid 与 rdns
+      // EIP-6963 异步广播到达时升级此前由 window.ethereum 同步兜底注册的占位项，仅更新名称与 rdns，保留会话内的选择键和顺序
       if (!isLegacy) {
         const legacyId = legacyIdByProvider.get(wallet.provider);
         if (legacyId !== undefined) {
           legacyIdByProvider.delete(wallet.provider);
-          byId.delete(legacyId);
-          const id = uniqueWalletId(wallet.id);
-          byId.set(id, { ...wallet, id });
+          byId.set(legacyId, { ...wallet, id: legacyId });
           emit();
         }
       }

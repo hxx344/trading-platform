@@ -1,3 +1,4 @@
+import { CrossExHistoryPairs, pairedVolume } from './CrossExHistoryPairs.tsx';
 import { lazy, Suspense, useMemo, useState } from 'react';
 import { analyzeCrossExHistory } from '../../../src/crossex/history.ts';
 import { isMakerMode, type State } from '../../../src/crossex/types.ts';
@@ -6,7 +7,7 @@ import { LazyBoundary } from '../LazyBoundary.tsx';
 import { Callout, TableEmpty } from '../StateViews.tsx';
 import {
   costTone, costUnavailableText, formatDecimal, formatFee, formatFeeSummary,
-  historyModeLabel, spreadTone, VENUE,
+  VENUE,
 } from './crossex-form.ts';
 import { HistoryMetric, OrderRows } from './CrossExOrderRows.tsx';
 
@@ -75,14 +76,14 @@ export function CrossExHistoryBody({ state, onExpired }: { state: State; onExpir
                 <div className="cx-metrics cx-history-metrics">
                   <HistoryMetric
                     name="已配对批次"
-                    value={`${s.pairedCount} 批 · ${formatDecimal(s.pairedQty, 8)} 股`}
-                    note={s.unmatchedCount > 0 ? `未配对 ${s.unmatchedCount} 笔` : '双腿等股配对'}
+                    value={pairedVolume(s)}
+                    note={s.unmatchedCount > 0 ? `未配对 ${s.unmatchedCount} 笔` : '双腿等量配对'}
                   />
                   <HistoryMetric
                     name="差价损失"
                     value={s.totalSpreadLoss !== null ? `${formatDecimal(s.totalSpreadLoss, 4, { signed: true })} USDT` : '—'}
                     tone={costTone(s.totalSpreadLoss)}
-                    note={s.weightedSpreadBps !== null ? `加权价差 ${formatDecimal(s.weightedSpreadBps, 2, { signed: true })} bp` : '暂无配对'}
+                    note={s.weightedSpreadBps !== null ? `加权价差 ${formatDecimal(s.weightedSpreadBps, 2, { signed: true })} bp` : s.pairedCount ? '多计价币不汇总' : '暂无配对'}
                   />
                   <HistoryMetric
                     name={s.pairedCount > 0 ? '配对实收手续费' : '窗口内手续费'}
@@ -101,34 +102,14 @@ export function CrossExHistoryBody({ state, onExpired }: { state: State; onExpir
                     <b>双腿配对明细</b>
                     <span>差价损失 / 成本 / 手续费：正为支出、负为收益或返佣；实际价差正为有利</span>
                   </div>
-                  <div className="table-wrap"><table className="data cx-pairs">
-                    <thead><tr><th>时间</th><th>方向 / 空腿</th><th>股数</th><th>Gate / 空腿均价</th><th>实际价差</th><th>差价损失</th><th>两腿手续费</th><th>合计成本</th></tr></thead>
-                    <tbody>{analysis.pairs.map(p => {
-                      const sTone = spreadTone(p.spreadBps);
-                      const lTone = costTone(p.spreadLoss);
-                      const cTone = costTone(p.totalCostUsdt);
-                      return <tr key={p.id}>
-                        <td>{stamp(p.at)}</td>
-                        <td>{p.action === 'open' ? '开仓' : '平仓'} · {VENUE[p.shortVenue]}{p.mode && <small className="cx-cell-note">{historyModeLabel(p)}</small>}</td>
-                        <td>{p.qty}</td>
-                        <td>{formatDecimal(p.gatePrice, 6)} / {formatDecimal(p.shortPrice, 6)}</td>
-                        <td className={sTone && 'cx-' + sTone}>{formatDecimal(p.spreadBps, 2, { signed: true })} bp</td>
-                        <td className={lTone && 'cx-' + lTone}>{formatDecimal(p.spreadLoss, 4, { signed: true })} USDT</td>
-                        <td>{formatFeeSummary(p.fee)}</td>
-                        <td className={cTone && 'cx-' + cTone}>
-                          {p.totalCostUsdt !== null ? `${formatDecimal(p.totalCostUsdt, 4, { signed: true })} USDT` : '—'}
-                          {p.costUnavailableReason ? <small className="cx-cell-note">{costUnavailableText(p.costUnavailableReason)}</small> : null}
-                        </td>
-                      </tr>;
-                    })}</tbody>
-                  </table></div>
+                  <CrossExHistoryPairs pairs={analysis.pairs} />
                 </>}
                 <div className="cx-line cx-subhead">
                   <b>逐笔成交明细</b>
                   <span>{state.trades.length ? `共 ${state.trades.length} 笔` : '逐笔未返回，以上按委托记录统计'}</span>
                 </div>
                 {state.trades.length > 0 && <div className="table-wrap"><table className="data cx-trades">
-                  <thead><tr><th>时间</th><th>场所</th><th>方向</th><th>成交股数</th><th>成交价格</th><th>手续费</th><th>角色</th><th>成交号 / 订单号</th></tr></thead>
+                  <thead><tr><th>时间</th><th>场所</th><th>方向</th><th>成交数量</th><th>成交价格</th><th>手续费</th><th>角色</th><th>成交号 / 订单号</th></tr></thead>
                   <tbody>{state.trades.map(row => <tr key={row.venue + row.id}>
                     <td>{stamp(row.at)}</td><td>{VENUE[row.venue]}</td><td>{side[row.side]}</td>
                     <td>{row.qty}</td><td>{row.price}</td>

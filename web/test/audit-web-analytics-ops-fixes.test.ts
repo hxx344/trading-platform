@@ -497,3 +497,46 @@ test('monitor-goldoil, cap-yt, options, overview, daily-report & settings: finit
     globalThis.fetch = realFetch;
   }
 });
+
+test('金额快速格式化在大数半位和安全整数边界与 Intl 保持一致', async () => {
+  const { money } = await import('../src/asset/asset-format.ts');
+  const { formatUsd } = await import('../src/analytics/analytics-model.ts');
+  const daily = await import('../src/daily-report/daily-report-form.ts');
+  const { usd } = await import('../src/fundingbook/fundingbook-form.ts');
+  const { signedMoney } = await import('../src/options/options-form.ts');
+  const { num } = await import('../src/crossex/crossex-form.ts');
+  const intl = new Intl.NumberFormat('en-US', { maximumFractionDigits: 2, minimumFractionDigits: 2 });
+  for (const n of [10000000.075, 1.005, 12.345, 99999999999.995, 70000.00355]) {
+    assert.equal(money(n), intl.format(n));
+    assert.equal(formatUsd(n), '$' + intl.format(n));
+    assert.equal(daily.formatUsd(n), intl.format(n));
+    assert.equal(usd(n, 2), '$' + intl.format(n));
+  }
+  assert.equal(signedMoney(70000.00355), '+70,000.0036 USD');
+  assert.equal(num('100000000.00000001', 8), '100,000,000.00000001');
+  assert.equal(num(100000000.00000001, 8), '100,000,000.00000001');
+});
+
+test('资产同步第 50 秒切回，等 55 秒请求结束后仍在第 60 秒刷新，失败后继续', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: 0 });
+  const page = new FakePageTarget(), view = new EventTarget();
+  const starts: number[] = [];
+  const loop = startRefreshLoop({
+    page, view, enabled: () => true, onActivity() {},
+    refresh: async () => {
+      starts.push(Date.now());
+      await new Promise<void>(resolve => setTimeout(resolve, 55_000));
+      throw new Error('offline');
+    },
+  });
+  try {
+    t.mock.timers.tick(50_000);
+    view.dispatchEvent(new Event('focus'));
+    t.mock.timers.tick(5_000);
+    await new Promise<void>(resolve => setImmediate(resolve));
+    t.mock.timers.tick(4_999);
+    assert.deepEqual(starts, [0]);
+    t.mock.timers.tick(1);
+    assert.deepEqual(starts, [0, 60_000]);
+  } finally { loop.stop(); }
+});

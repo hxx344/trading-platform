@@ -294,7 +294,7 @@ const REBALANCE_ADD_MIN_RE = /^封顶后可加量 (\d{1,18}(?:\.\d{1,12})?) 低�
 const TARGET_LEV_EXCEEDS_TIER_RE = /^目标杠杆 ([1-9]\d{0,2})× 超过当前档位上限 (\d{1,6}(?:\.\d{1,4})?)×$/;
 const LOWER_LEV_MARGIN_SHORT_RE = /^可用保证金不足以降低杠杆：需补约 (\d{1,18}(?:\.\d{1,4})?)，当前 (-?\d{1,18}(?:\.\d{1,4})?)$/;
 const OWNED_SYM_MISMATCH_RE = /^实际持仓（([A-Z0-9_]{1,40})）与本模块成交不符，禁止操作外部仓位$/;
-const OPEN_FX_MISSING_RE = /^缺少 ([A-Z0-9]{1,16}) 折 USD 实时估值，暂不支持异标的开仓$/;
+const OPEN_FX_MISSING_RE = /^缺少 ([A-Z0-9]{1,16}|计价币) 折 USD 实时估值，暂不支持(?:异标的)?开仓$/;
 const PAIR_LEG_INVALID_RE = /^(主腿|对冲腿) (参数无效|交易所不受 CrossEx 支持|合约代码与交易所不匹配|方向须为做多或做空|暂不支持该行情计价币)$/;
 const PAIR_RATIO_RANGE_RE = /^配比倍数须在 0 到 (\d{1,6}) 之间$/;
 const VENUE_ENUM_SRC = 'GATE|BINANCE|OKX|BYBIT|HYPERLIQUID|DERIBIT|LIGHTER|ASTER|KRAKEN';
@@ -349,7 +349,7 @@ function singlePartRefusalHint(part: string): string | undefined {
   m = OWNED_SYM_MISMATCH_RE.exec(part);
   if (m) return `实际持仓（${m[1]}）与本模块成交不符，禁止操作外部仓位。`;
   m = OPEN_FX_MISSING_RE.exec(part);
-  if (m) return `缺少 ${m[1]} 折 USD 实时估值，暂不支持异标的开仓。`;
+  if (m) return `缺少 ${m[1]} 折 USD 实时估值，暂不支持开仓。`;
   m = PAIR_LEG_INVALID_RE.exec(part);
   if (m) return `${m[1]} ${m[2]}。`;
   m = PAIR_RATIO_RANGE_RE.exec(part);
@@ -1798,6 +1798,9 @@ export function num(value: string | number | undefined | null, digits = 4): stri
   if (!Number.isFinite(parsed)) return '—';
   const d = Number.isInteger(digits) && digits >= 0 && digits <= 20 ? digits : 4;
   const normalized = Math.abs(parsed) < 0.5 * 10 ** -d ? 0 : parsed;
+  if (typeof value === 'string' && value.length >= 16 && normalized !== 0 && /^[+-]?\d+(?:\.\d+)?$/.test(value.trim())) {
+    return getZhMaxFormatter(d).format(value.trim() as `${number}`);
+  }
   return formatGroupedDecimalFast(normalized, 0, d, getZhMaxFormatter(d));
 }
 
@@ -1964,7 +1967,7 @@ export function modeLabel(mode: Plan['mode'], short?: ShortVenue, hedgeOrderType
 
 export function historyModeLabel(pair: {
   mode?: Plan['mode'];
-  shortVenue?: ShortVenue;
+  shortVenue?: Venue;
   hedgeOrderType?: OrderType;
   fokRepair?: 'full' | 'partial';
 }) {
@@ -1972,7 +1975,8 @@ export function historyModeLabel(pair: {
   if (pair.fokRepair === 'full' && isMakerMode(pair.mode)) {
     return MAKER_MODES[pair.mode].label + ' + FOK 补对冲';
   }
-  const base = modeLabel(pair.mode, pair.shortVenue, pair.hedgeOrderType);
+  const legacy = pair.shortVenue === 'OKX' || pair.shortVenue === 'BINANCE' ? pair.shortVenue : undefined;
+  const base = modeLabel(pair.mode, legacy, pair.hedgeOrderType ?? (legacy ? undefined : 'LIMIT'));
   return pair.fokRepair === 'partial' ? base + ' · 含 FOK 补对冲' : base;
 }
 

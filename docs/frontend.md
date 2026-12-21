@@ -1573,3 +1573,7 @@ DEX 价差详情在采集缺口处断开价差、基线和入场带。图形限�
   - `#/settings`「跨模块兼容 API 复用」面板通过 `GET/POST /api/credential-reuse`（仅登录会话 + Step-Up 二次验证，拒绝只读令牌）展示可用来源状态与 4 个白名单消费端下拉绑定；启用「资产账本复用交易 API 只读」时经 `useDialogGuard().confirm` 显式二次确认并携带 `confirmTradeKeyRead: true`，另折叠展示系统内置共享链路与策略写密钥隔离边界。
   - `#/asset` 连接卡片在 Gate / Hyperliquid 走跨模块只读复用时显示「已互通」状态、来源提示与 `#/settings` 入口，操作按钮显示「配置独立连接」，未存独立连接时不展示断开按钮。
 - **验收与回滚**：纯表单单测 `web/test/credential-reuse-form.test.mjs`，后端单测 `test/credential-reuse.test.ts`、`test/gate-margin-cache.test.ts` 与 `test/global-risk.test.ts`、`test/asset-sync.test.ts`、`test/asset-positions-service.test.ts`、`test/read-token.test.ts`、`test/security-audit.test.ts`，无头 Chrome 验收 `web/browser/overview.test.mjs` 与 `web/browser/credential-reuse.test.mjs`（`1280×800` 与 `390×844`）。**回滚**：`sudo bash install.sh --version v0.325.0`（`credential-reuse.json` 留存数据目录无害，零 SQLite schema 变更）。
+
+## v0.345.2 页面回归修复（R3）
+
+web/src 的 eth-browser-wallet 保持异步发现前后的钱包选择，不改签名授权。svg-plot-geometry 保留 Apyx 阶梯跳点、缺口和真实时间，连续曲线保留按像素抽样。CrossEx 双入口按场所和计价币展示，chain-arb 在报价失效时撤下旧收益，asset 返回实际刷新任务，金额格式化保留精度。复用现有 React 与 SVG、轮询和交互，异常不替换已选钱包、不编造数值。桌面与手机用离线替身验证。无数据和路由变动，核清未决后可回退 v0.345.1。

@@ -1,3 +1,4 @@
+import { canRoundScaled } from '../shared/fast-format.ts';
 // Formatting and wording of the asset pages, copied from project_aggregation modules/asset/app (0014655): money, stamp,
 // badge, the fx labels, the history sources and the account detail notes from dashboard.tsx; the summary, monthly hint
 // and axis labels from asset-trend.tsx; items() from daily-changes.tsx; the evidence and audit lines from
@@ -76,8 +77,7 @@ function formatFastFixedEnUs(n: number, d: number): string | null {
   if (abs >= 1e12) return null;
   const scale = POW10[d]!;
   const scaled = abs * scale;
-  const floor = Math.floor(scaled);
-  if (Math.abs(scaled - floor - 0.5) <= 1e-7) return null;
+  if (!canRoundScaled(scaled)) return null;
   const rounded = Math.round(scaled);
   const sign = n < 0 && rounded > 0 ? '-' : '';
   if (d === 0) return `${sign}${formatGroupedInt(rounded)}`;

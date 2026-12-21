@@ -1931,3 +1931,39 @@ test('R3 修复回归：openCrossEx.tick() 自动调用 cx- cancelMaker 撤单�
   assert.equal(budgetCase.svc.readonlyState().job?.status, 'review');
   assert.ok(budgetCase.svc.readonlyState().job?.pending);
 });
+
+test('同币种等量开仓在确认后失去 USDC 汇率，双 FOK 和两种挂单方向均零发单', async t => {
+  const clock = Date.now();
+  const a = 'BYBIT_FUTURE_BTC_USDC', b = 'OKX_FUTURE_BTC_USDC';
+  const pair: PairConfig = { id: 'bybit-okx-btc', legA: { venue: 'BYBIT', symbol: a, side: 'LONG' },
+    legB: { venue: 'OKX', symbol: b, side: 'SHORT' }, ratioMode: 'qty', ratio: '1' };
+  const read = async () => ({ gate: quoteOf('BYBIT', a, '100', clock), short: quoteOf('OKX', b, '101', clock) });
+  for (const strategy of [{ mode: 'fok' }, { mode: 'maker', makerLeg: 'A' }, { mode: 'maker', makerLeg: 'B' }] as const) {
+    const dir = mkdtempSync(join(tmpdir(), 'cx-qty-fx-'));
+    const book = openLedger(dir, () => {});
+    t.after(() => { book.close(); rmSync(dir, { recursive: true, force: true }); });
+    const plan: Plan = { ...strategy, action: 'open', short: 'OKX', pair, qty: '10', slice: '10', intervalSec: 60,
+      spreadBps: '0', slippageBps: '20', capital: '100000', gateLeverage: '20', shortLeverage: '20', feeBps: '5', dividend: '0' };
+    const acc = accountOf(clock, { positionsBySymbol: { [a]: '0', [b]: '0' }, leverageBySymbol: { [a]: '20', [b]: '20' } });
+    assert.deepEqual(computePairPricing(await read(), plan, acc, {}, clock).errors, []);
+    book.update(s => {
+      s.binding = { uid: '1001', fingerprint: 'fp' };
+      s.activePair = pair;
+      s.job = { id: 'job-usdc', plan, status: 'running', message: '', done: '0', batches: 0,
+        nextAt: clock, createdAt: clock, validUntil: clock + 86_400_000, updatedAt: clock, pending: null, lastOrders: [] };
+    });
+    let sends = 0, reserves = 0;
+    await executePairBatch({
+      book, market: { read, readPair: read }, now: () => clock, reads: privateReads(book),
+      client: (): CrossExClient => ({
+        async account() { return { ...acc, assetPrices: { USDT: '1' } }; },
+        async place() { sends++; throw Error('unexpected order'); },
+        async history() { return { orders: [], trades: [] }; }, async lookup() { return null; },
+        async proveMissing() {}, async setLeverage() {},
+      }),
+      checkL205BeforeOpen() { reserves++; }, pause: async () => {}, stopping: () => false, cancelMaker: async () => {},
+    });
+    assert.match(book.state.job!.message, /缺少 USDC/);
+    assert.deepEqual([book.state.job!.status, book.state.job!.pending, sends, reserves], ['paused', null, 0, 0]);
+  }
+});

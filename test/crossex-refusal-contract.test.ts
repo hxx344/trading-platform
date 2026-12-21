@@ -161,7 +161,7 @@ test('#85 P2-1 契约：src/crossex 全部反引号模板字面量 409/rebalance
   }
   const expectedTemplateKeys = [
     'src/crossex/guards.ts: 实际持仓（${sym}）与本模块成交不符，禁止操作外部仓位',
-    'src/crossex/guards.ts: 缺少 ${qA !== \'USDT\' ? qA : qB} 折 USD 实时估值，暂不支持异标的开仓',
+    'src/crossex/guards.ts: 缺少 ${coin} 折 USD 实时估值，暂不支持开仓',
     'src/crossex/service.ts: 目标杠杆 ${target}× 超过当前档位上限 ${maxLev.toFixed()}×',
     'src/crossex/service.ts: 可用保证金不足以降低杠杆：需补约 ${addIM.toFixed(2)}，当前 ${new D(account.available).toFixed(2)}',
     'src/crossex/rebalance.ts: 调仓参数 ${key} 超出合法范围（${min}–${max}）',
@@ -172,6 +172,7 @@ test('#85 P2-1 契约：src/crossex 全部反引号模板字面量 409/rebalance
     // guards.ts:86, 137
     '实际持仓（BINANCE_FUTURE_KORU_USDT）与本模块成交不符，禁止操作外部仓位',
     '缺少 USDC 折 USD 实时估值，暂不支持异标的开仓',
+    '缺少 USDC 折 USD 实时估值，暂不支持开仓',
     // service.ts:1319, 1323
     '目标杠杆 25× 超过当前档位上限 20×',
     '可用保证金不足以降低杠杆：需补约 1234.56，当前 800.00',

@@ -715,3 +715,40 @@ test('P2-6 adoptStrategy 与 tickJobs 串行化，避免并发双发 stopStrateg
     h.bybit.stopStrategy = origStop;
   }
 }, { budgets: { callTimeoutMs: 1_000 } }));
+
+test('确认未创建等待另一任务后重读策略及账户，排队期间出现持仓则继续待核', () => withHarness(async h => {
+  h.bybit.inject({ operation: 'strategy-place', mode: 'lost-request' });
+  const { jobId } = await previewAndConfirm(h, chaseIntent());
+  await h.ex.tick();
+  h.advance(180_000);
+  await previewAndConfirm(h, chaseIntent({ symbol: 'BZUSDT' }));
+  let release!: () => void;
+  const barrier = new Promise<void>(resolve => { release = resolve; });
+  const account = h.bybit.account.bind(h.bybit);
+  let blocked = false;
+  let reads = 0;
+  h.bybit.account = async (...args) => {
+    if (args[1][0] === 'BZUSDT') {
+      blocked = true;
+      await barrier;
+    } else if (args[1][0] === 'CLUSDT') reads++;
+    return account(...args);
+  };
+  const tick = h.ex.tick();
+  try {
+    await waitFor(() => blocked, '第二任务进入串行队列');
+    const pending = h.ex.confirmNotCreated({ jobId, requestId: randomUUID() }, SESSION);
+    await new Promise<void>(resolve => setImmediate(resolve));
+    h.advance(15_000);
+    h.bybit.setPosition('BY2002', 'CLUSDT', 'long', '0.5');
+    assert.equal(reads, 0);
+    release();
+    await assert.rejects(pending, code('position_mismatch'));
+    assert.equal(reads, 1);
+    assert.equal(h.ex.jobView(jobId).strategyPending, true);
+    assert.equal(h.ex.jobView(jobId).locked, true);
+  } finally {
+    release();
+    await tick;
+  }
+}, { budgets: { callTimeoutMs: 35_000 } }));

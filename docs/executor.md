@@ -195,3 +195,9 @@ ASTER 配对已在 v0.244.0 下线（[pair-removal.md](pair-removal.md)）。迁
 - **影响面与改动文件**：`src/live/{http,lighter,lighter-market,variational,gate,gate-account,gate-market,bitget-market,bybit,public-books,binance,okx,hyperliquid}.ts`、`src/legs/executor.ts`、`src/oil/rules.ts`、`src/dual-leg/market-reader.ts`、`src/hynix/market.ts`、`web/src/dual-leg/{order-confirm.ts,trading-shared.tsx}` 及对应测试。零 SQLite 表结构变更。
 - **失败路径与回滚版本**：所有异常回执、身份冲突、分页截断与不可确认错误均 fail-closed 保留待核对态或转人工；无数据库迁移，如需回滚可直接切回 `v0.326.1`（`3729d78e`）。
 - **范围外事项**：不触碰 `src/crossex/*`、`src/varlighter/*`、`src/apyx/*`、`src/exdiv-arb/*`、`src/options/*` 与 `src/service/*`；Gate 外部服务层 `gate-margin-cache.ts` 与其他模块 P0/P1 由独立专项处理。
+
+## v0.345.2 回归修复范围（R3）
+
+双腿执行器在获得串行执行权后核对追价策略列表与最新账户，证据缺失、绑定变化或持仓不符时保留未决与合约锁。预留对冲量按两次定点截断反推最小整步，避免长循环。修改 src/legs/executor.ts 和相关测试。原生跨所通过 src/dual-leg/native-portfolio.ts 恢复 Lighter RH 数字资产的规则归属，阻止残腿被手工隐藏。保持唯一写者、按原号恢复、人工确认和既有减险限制。
+
+联动范围见 [CrossEx](crossex.md)、[除息套利](exdiv-arb.md) 与 [页面](frontend.md)。另修复 src/asset/sources/zerion.ts 的跨页重叠（冲突拒绝替换快照）和 src/candle-blocks-server.ts 的乱序增量读取。统一基准按等价输入和缓存状态分别报告，不用耗时倍数替代正确性测试。不变更鉴权、表结构、依赖及服务配置。失败时先暂停自动执行，逐笔核清在途和残腿，保留账本、配置和锁，兼容回退至 v0.345.1，避免重新启用 v0.345.2 的已知缺陷。

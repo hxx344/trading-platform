@@ -1,11 +1,11 @@
-// Copied from project_aggregation modules/asset/lib/refresh-loop.ts at 0014655, unchanged apart from formatting.
+// Based on project_aggregation modules/asset/lib/refresh-loop.ts at 0014655. A started refresh must return its promise.
 type EventSource = Pick<EventTarget, 'addEventListener' | 'removeEventListener'>;
 type RefreshOptions = {
   page: EventSource & { readonly hidden: boolean };
   view: EventSource;
   enabled: () => boolean;
   onActivity: (active: boolean) => void;
-  refresh: () => void;
+  refresh: () => Promise<void> | undefined;
   intervalMs?: number;
   minDelayMs?: number;
   now?: () => number;
@@ -69,20 +69,15 @@ export function startRefreshLoop({
     pendingReconnect = false;
     inFlight = true;
     const startedAt = now();
-    let result: unknown;
+    let result: Promise<void> | undefined;
     try {
       result = refresh();
     } catch (error) {
       finishCycle(startedAt);
       throw error;
     }
-    if (result !== null && (typeof result === 'object' || typeof result === 'function') && typeof (result as PromiseLike<unknown>).then === 'function') {
-      void Promise.resolve(result).catch(() => undefined).finally(() => {
-        finishCycle(startedAt);
-      });
-    } else {
-      finishCycle(startedAt);
-    }
+    if (result) void result.then(() => finishCycle(startedAt), () => finishCycle(startedAt));
+    else finishCycle(startedAt);
   };
 
   const synchronize = (event?: Event) => {

@@ -101,3 +101,9 @@ test('SvgPlot renders overlays outside clipPath without inline style attributes'
   const overlayIndex = source.indexOf('{overlay?.(');
   assert.ok(clipClose > clipStart && overlayIndex > clipClose, 'overlay 须位于绘图区 clipPath 之外');
 });
+
+test('长阶梯保留列内全部变化时刻、空缺与平台末端', () => {
+  const rows = Array.from({ length: 1440 }, (_, time) => ({ time, v: time === 1 || time === 2 ? 99 : time === 6 ? null : 98 }));
+  const path = linePath(rows, 'v', t => t / 2, v => 100 - v, true);
+  assert.equal(path, 'M0.0,2.0L0.0,2.0H0.5V1.0H1.5V2.0H2.5M3.5,2.0L3.5,2.0H719.5');
+});

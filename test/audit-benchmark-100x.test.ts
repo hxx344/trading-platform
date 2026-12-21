@@ -1,11 +1,9 @@
-// End-to-end verification & >=100x benchmark assertion suite across all integrated audit shards.
-// Verifies cross-subsystem parity invariants in-process and executes `scripts/bench-audit-100x.mjs`
-// asserting >=100x capability, throughput (ops/sec), and latency (p50 & p99) speedup across >=5 subsystems.
+// Offline module checks and reproducible timing statistics.
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { dirname, join, resolve } from 'node:path';
 import { test } from 'node:test';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 
 import { decimal, floorToStep, isMultiple } from '../src/decimal.ts';
 import { openFundingArbStore } from '../src/funding-arb/store.ts';
@@ -18,39 +16,21 @@ import { formatSignedUsd, formatUsd } from '../web/src/analytics/analytics-model
 import { fullStamp, stamp } from '../web/src/asset/asset-format.ts';
 import { linePath } from '../web/src/svg-plot-geometry.ts';
 
-interface SubsystemBenchmarkResult {
-  id: string;
-  name: string;
-  capability: string;
-  batches: number;
-  opsPerBatch: number;
-  totalOps: number;
-  baselineTotalMs: number;
-  optimizedTotalMs: number;
-  baselineOpsPerSec: number;
-  optimizedOpsPerSec: number;
-  baselineP50Ms: number;
-  optimizedP50Ms: number;
-  baselineP99Ms: number;
-  optimizedP99Ms: number;
-  throughputSpeedup: number;
-  p50Speedup: number;
-  p99Speedup: number;
-  parityVerified: boolean;
+interface Timing {
+  samplesMs: number[];
+  totalMs: number;
+  opsPerSecond: number;
+  p50Ms: number;
+  p99Ms: number | null;
 }
-
-interface UnifiedBenchmarkReport {
-  baselineCommit: string;
-  minRequiredSpeedup: number;
-  subsystemCount: number;
-  aggregateBaselineTotalMs: number;
-  aggregateOptimizedTotalMs: number;
-  aggregateWallSpeedup: number;
-  geoMeanThroughputSpeedup: number;
-  geoMeanP50Speedup: number;
-  geoMeanP99Speedup: number;
-  subsystems: SubsystemBenchmarkResult[];
-  markdown: string;
+interface BenchmarkRow {
+  id: string;
+  opsPerBatch: number;
+  current: Timing;
+  baseline: Timing | null;
+  medianSpeedup: number | null;
+  validation: string;
+  scope: string;
 }
 
 const REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
@@ -175,61 +155,54 @@ test('Cross-shard integration sanity: optimized decimal, orderbook, read-view, f
   assert.ok(svg.startsWith('M0.0,90.0'));
 });
 
-test('Unified 6-subsystem >=100x benchmark suite (`scripts/bench-audit-100x.mjs`) achieves >=100x capability, throughput, p50 & p99 speedup', t => {
-  const raw = execFileSync(process.execPath, ['--expose-gc', BENCH_SCRIPT, '--json'], {
-    cwd: REPO_ROOT,
-    encoding: 'utf8',
-    timeout: 120_000,
-    maxBuffer: 16 * 1024 * 1024,
+test('独立运行覆盖各模块，统计可由原始样本重算，未指定旧版时不虚报倍数或 P99', () => {
+  const raw = execFileSync(process.execPath, [BENCH_SCRIPT, '--json', '--batches', '4'], {
+    cwd: REPO_ROOT, encoding: 'utf8', timeout: 120_000, maxBuffer: 16 * 1024 * 1024,
   });
-  const parsed = JSON.parse(raw) as UnifiedBenchmarkReport;
-
-  assert.equal(parsed.baselineCommit, '5b51b4d9');
-  assert.ok(parsed.subsystemCount >= 5, `Expected >= 5 core subsystems, got ${parsed.subsystemCount}`);
-  assert.ok(parsed.markdown.includes('| Subsystem | Capability & Algorithmic Upgrade |'));
-
-  const expectedIds = [
-    'exec-orderbook-reconcile',
-    'core-http-view-singleflight',
-    'quant-funding-arb-regime',
-    'options-iv-varlighter-grid',
-    'web-svg-50k-table-5k',
-    'defi-mev-8k-apyx-backfill',
-  ];
-  assert.deepEqual(parsed.subsystems.map((s) => s.id), expectedIds);
-
-  for (const sub of parsed.subsystems) {
-    assert.equal(sub.parityVerified, true, `${sub.id} must verify exact output parity`);
-    assert.ok(
-      sub.throughputSpeedup >= 100,
-      `${sub.id} throughput speedup expected >= 100x, got ${sub.throughputSpeedup.toFixed(1)}x`,
-    );
-    assert.ok(
-      sub.p50Speedup >= 100,
-      `${sub.id} p50 latency speedup expected >= 100x, got ${sub.p50Speedup.toFixed(1)}x`,
-    );
-    assert.ok(
-      sub.p99Speedup >= 100,
-      `${sub.id} p99 latency speedup expected >= 100x, got ${sub.p99Speedup.toFixed(1)}x`,
-    );
+  const report = JSON.parse(raw) as { baselineCommit: string | null; results: BenchmarkRow[] };
+  assert.equal(report.baselineCommit, null);
+  assert.deepEqual(report.results.map(r => r.id), [
+    'depth-vwap', 'read-view-warm', 'candles-new-source', 'candles-warm', 'funding-first-scan',
+    'funding-warm', 'options-batch-kernel', 'table-format', 'svg-projection', 'mev-ranking',
+    'varlighter-grid', 'apyx-backfill',
+  ]);
+  for (const row of report.results) {
+    assert.equal(row.baseline, null);
+    assert.equal(row.medianSpeedup, null);
+    assert.equal(row.validation, row.id === 'svg-projection' ? 'geometry-invariants' : 'fixture-and-repeatability');
+    if (row.id === 'options-batch-kernel') assert.equal(row.scope, 'standalone');
+    const { samplesMs, totalMs, opsPerSecond, p50Ms, p99Ms } = row.current;
+    assert.equal(samplesMs.length, 4);
+    assert.equal(totalMs, samplesMs.reduce((sum, n) => sum + n, 0));
+    assert.equal(opsPerSecond, 4000 * row.opsPerBatch / totalMs);
+    assert.equal(p99Ms, null);
+    const sorted = [...samplesMs].sort((a, b) => a - b);
+    assert.ok(Math.abs(p50Ms - (sorted[1] + sorted[2]) / 2) <= Number.EPSILON * p50Ms);
   }
+});
 
-  assert.ok(
-    parsed.geoMeanThroughputSpeedup >= 100,
-    `Expected >= 100x GeoMean throughput speedup, got ${parsed.geoMeanThroughputSpeedup.toFixed(1)}x`,
-  );
-  assert.ok(
-    parsed.geoMeanP50Speedup >= 100,
-    `Expected >= 100x GeoMean p50 speedup, got ${parsed.geoMeanP50Speedup.toFixed(1)}x`,
-  );
-  assert.ok(
-    parsed.geoMeanP99Speedup >= 100,
-    `Expected >= 100x GeoMean p99 speedup, got ${parsed.geoMeanP99Speedup.toFixed(1)}x`,
-  );
-  assert.ok(
-    parsed.aggregateWallSpeedup >= 100,
-    `Expected >= 100x aggregate wall-clock speedup, got ${parsed.aggregateWallSpeedup.toFixed(1)}x`,
-  );
-
-  t.diagnostic(parsed.markdown);
+test('对照测量按 AB/BA 等量执行，结果差异、无效样本与稀疏 P99 均不可放行', async () => {
+  const { measure, summarize } = await import(pathToFileURL(BENCH_SCRIPT).href);
+  const calls: string[] = [], closed: string[] = [];
+  const scenario = {
+    id: 'test', ops: 1,
+    setup: (dir: string) => ({
+      execute() { calls.push(dir); return { result: [1, 2] }; },
+      close() { closed.push(dir); },
+    }),
+    verify: (out: unknown) => assert.deepEqual(out, { result: [1, 2] }),
+  };
+  const paired: BenchmarkRow = await measure(scenario, ['A', 'B'], 4);
+  assert.deepEqual(calls.join(''), 'ABBAABBAABBA');
+  assert.equal(paired.baseline!.samplesMs.length, 4);
+  assert.equal(paired.current.samplesMs.length, 4);
+  assert.equal(paired.medianSpeedup, paired.baseline!.p50Ms / paired.current.p50Ms);
+  assert.deepEqual(closed, ['A', 'B']);
+  await assert.rejects(measure({
+    ...scenario, verify() {}, setup: (dir: string) => ({ execute: () => dir === 'A' ? [1, 2] : [2, 1] }),
+  }, ['A', 'B'], 2), /differs across checkouts/);
+  assert.throws(() => summarize([0, 1], 1));
+  assert.throws(() => summarize([NaN, 1], 1));
+  assert.equal(summarize(Array(99).fill(3), 1).p99Ms, null);
+  assert.equal(summarize(Array(100).fill(3), 1).p99Ms, 3);
 });

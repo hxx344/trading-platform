@@ -983,6 +983,7 @@ test('Fix 13: readDailyChanges & readLatestDailyChange skip corrupt null-total p
 test('Fix 14: Zerion follows valid multi-page links.next, stamps read-start time (L049), rejects SSRF/loop links, and avoids Infinity dust price', async () => {
   const addr = '0x' + 'a'.repeat(40);
   const makeItem = (symbol: string, value: number, quantity: number, price: number | null) => ({
+    type: 'positions', id: symbol,
     attributes: {
       position_type: 'wallet',
       quantity: { float: quantity },

@@ -512,6 +512,34 @@ test('Defect #07 [P1] src/dual-leg/native-portfolio.ts: isolates equity-only rul
   assert.equal(view.pairs[0]!.long.unmatchedQuantity, '6');
   assert.equal(view.pairs[0]!.netQuantity, '6');
 
+  const rhStock: NativeRuleSummary = { ...equityRule, ticket: { ...equityRule.ticket, shortVenue: 'rh-lighter' } };
+  const sameTicker = summarizeNativePortfolio(accountsView, [rhStock], ['binance', 'bybit', 'rh-lighter']);
+  assert.ok(sameTicker.legs.every(leg => leg.ruleId === null), 'COIN 股票规则不能占用同名币');
+  const { nativeManualKey } = await import('../src/dual-leg/native-portfolio.ts');
+  const btc = (idx: number, venue: NativeAccountPortfolioView['venue']): NativeAccountPortfolioView => {
+    const account = accountsView[idx]!;
+    return { ...account, venue, positions: { ...account.positions, data: [
+      { ...account.positions.data![0]!, quantity: '0.01', symbol: 'BTCUSDT' },
+    ] } };
+  };
+  for (const longVenue of ['gate', 'rh-lighter'] as const) {
+    const shortVenue = longVenue === 'gate' ? 'rh-lighter' : 'gate';
+    const rule: NativeRuleSummary = { ...equityRule, ticket: { symbol: 'BTCUSDT', longVenue, shortVenue } };
+    const both = [btc(0, longVenue), btc(1, shortVenue)];
+    const venues = [longVenue, shortVenue, 'bybit'] as const;
+    const paired = summarizeNativePortfolio(both, [rule], venues);
+    assert.equal(paired.pairs[0]!.ruleId, rule.id);
+    const idx = longVenue === 'gate' ? 1 : 0;
+    const residual = [both[idx]!];
+    const leg = summarizeNativePortfolio(residual, [rule], venues).unmatched[0]!;
+    assert.equal(leg.ruleId, rule.id);
+    const marks = new Map([[nativeManualKey(leg), leg.quantity]]);
+    const marked = summarizeNativePortfolio(residual, [rule], venues, 1000, 5000, 1000, marks);
+    assert.equal(marked.unmatched[0]!.manual, false);
+    assert.equal(marked.summary.unmatchedCount, 1);
+    assert.equal(summarizeNativePortfolio([...residual, btc(1 - idx, 'bybit')], [rule], venues).pairs.length, 0);
+  }
+
   // Also test createNativePortfolio synchronous throw in accountBalance + unread positions slot completion
   const bindings: AccountBinding[] = [{ venue: 'binance', accountId: 'BN-1', credentialVersion: 1, accountMode: 'unified', environment: 'mainnet' }];
   let throwSync = true;
@@ -1037,7 +1065,7 @@ test('Defect #15 [P1] src/crossex/service.ts: auto-rebalance bypasses cached acc
 // ---------------------------------------------------------------------------
 // Defect #16: src/crossex/pair-pricing.ts — multi-batch close remainingB & ratioMode==='qty' non-USDT open preview without FX
 // ---------------------------------------------------------------------------
-test('Defect #16 [P1] src/crossex/pair-pricing.ts: multi-batch close zeroes post-close short notional and qty-mode USDC open works without FX', () => {
+test('Defect #16 [P1] src/crossex/pair-pricing.ts: multi-batch close zeroes post-close short notional and qty-mode USDC preview retains quantity but blocks opening without FX', () => {
   const now = 1_800_000_000_000;
   const pair: PairConfig = {
     id: 'bybit-lighter-btc',
@@ -1060,7 +1088,7 @@ test('Defect #16 [P1] src/crossex/pair-pricing.ts: multi-batch close zeroes post
   const closePricing = computePairPricing(
     mkt,
     closePlan,
-    cxAccount(now),
+    cxAccount(now, { assetPrices: {} }),
     { BYBIT_FUTURE_BTC_USDC: '100', LIGHTER_FUTURE_BTC_USDC: '-100' },
     now,
   );
@@ -1073,11 +1101,7 @@ test('Defect #16 [P1] src/crossex/pair-pricing.ts: multi-batch close zeroes post
   // 2) ratioMode === 'qty' same-USDC open preview when account has empty assetPrices (no USDC FX yet)
   const openPlan: Plan = { ...closePlan, action: 'open', qty: '10', slice: '10' };
   const openNoFx = computePairPricing(mkt, openPlan, cxAccount(now, { assetPrices: {} }), {}, now);
-  assert.equal(
-    openNoFx.errors.some(e => e.includes('缺少计价币汇率')),
-    false,
-    `Unexpected FX error in qty-mode same-quote preview: ${openNoFx.errors.join('; ')}`,
-  );
+  assert.ok(openNoFx.errors.some(e => e.includes('缺少 USDC 折 USD 实时估值')));
   assert.equal(openNoFx.nextB, '10');
 });
 
@@ -1201,6 +1225,14 @@ test('Defect #18 [P1] src/crossex/history.ts: linkedPair pairs non-Gate cx-* (BI
   const gateShortPair = byOrder.get('b2-h')!;
   assert.equal(gateShortPair.gate.venue, 'BINANCE');
   assert.equal(gateShortPair.short.venue, 'GATE');
+  assert.equal(analysis.summary.pairedBase, 'BTC');
+  assert.equal(analysis.summary.pairedQty, '5');
+  const mixed = analyzeCrossExHistory(orders.map((order, i) => i < 2 ? order
+    : { ...order, symbol: order.symbol!.replace('BTC_USDT', 'ETH_USDC') }), []);
+  assert.equal(mixed.summary.pairedCount, 2);
+  assert.equal(mixed.summary.pairedQty, null);
+  assert.equal(mixed.summary.totalSpreadLoss, null);
+  assert.equal(mixed.pairs.find(p => p.baseCoin === 'ETH')?.quoteCoin, 'USDC');
 });
 
 // ---------------------------------------------------------------------------
@@ -1317,4 +1349,16 @@ test('Defect #20 [P2] src/crossex/catalog.ts & module.ts: search({ limit: NaN })
     makeModuleRequest({ method: 'GET', access: 'session', url: 'http://localhost/api/crossex/catalog?limit=50' }),
   );
   assert.equal('status' in okReply ? okReply.status : 0, 200);
+});
+
+test('微步长预留量逐次反推暴露量及数量，满足名义额且再减一步即不足', async () => {
+  const { reserveFor } = await import('../src/legs/executor.ts');
+  const { mul, sub } = await import('../src/decimal.ts');
+  const step = '0.000000000000000001';
+  const instrument = { minNotional: '5', contractSize: '0.000000001', minQuantity: step, quantityStep: step };
+  const quantity = reserveFor(instrument, '99999');
+  const worth = (qty: string) => mul(mul(qty, instrument.contractSize), '99999');
+  assert.ok(Number(worth(quantity)) >= 6);
+  assert.ok(Number(worth(sub(quantity, step))) < 6);
+  assert.equal(reserveFor({ ...instrument, quantityStep: '0.1', minQuantity: '70000.01' }, '99999'), '70000.1');
 });

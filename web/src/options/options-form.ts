@@ -1,3 +1,4 @@
+import { canRoundScaled } from '../shared/fast-format.ts';
 // The options page's conversions, kept free of the DOM so they have unit tests (test/options-form.test.ts): the plan and
 // start bodies, the net limit typed in the confirmation, the expiry payoff curve, the chain rows around the index and the
 // per-task progress and amounts. Rules and wording follow the workbench Greeks page (modules/greeks/app/static/app.js,
@@ -796,8 +797,7 @@ function formatMaxFractionFast(value: number, maxDigits: 2 | 4, fallbackFmt: Int
   if (abs < 1e12) {
     const scale = maxDigits === 2 ? 100 : 10_000;
     const scaled = abs * scale;
-    const floor = Math.floor(scaled);
-    if (Math.abs(scaled - floor - 0.5) > 1e-7) {
+    if (canRoundScaled(scaled)) {
       const rounded = Math.round(scaled);
       const sign = value < 0 && rounded > 0 ? '-' : '';
       const whole = Math.trunc(rounded / scale);

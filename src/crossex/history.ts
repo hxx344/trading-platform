@@ -1,6 +1,6 @@
 import Decimal from '../vendor/decimal.mjs';
 import { baseCoinOf, intentSymbol, quoteCoinOf } from './pair.ts';
-import { incremental, iocBatch, isMarketOrder, makerBatch, type MakerMode, type Order, type OrderType, type ShortVenue, type Trade, type Venue } from './types.ts';
+import { incremental, iocBatch, isMarketOrder, makerBatch, type MakerMode, type Order, type OrderType, type Trade, type Venue } from './types.ts';
 
 const D = Decimal.clone({ precision: 64 });
 type Dec = InstanceType<typeof D>;
@@ -55,7 +55,8 @@ export interface PairedExecution {
   quoteCoin?: string;
   id: string;
   action: 'open' | 'close';
-  shortVenue: ShortVenue;
+  shortVenue: Venue;
+  baseCoin?: string;
   at: number;
   gapMs: number;
   qty: string;
@@ -75,7 +76,8 @@ export interface PairedExecution {
 
 export interface HistorySummary {
   pairedCount: number;
-  pairedQty: string;
+  pairedQty: string | null;
+  pairedBase?: string;
   totalSpreadLoss: string | null;
   totalSpreadPnl: string | null;
   weightedSpreadBps: string | null;
@@ -328,7 +330,8 @@ function buildPairedExecution(
     ...(nonUsdtQuote ? { quoteCoin } : {}),
     id: `${action}:${gate.key}:${short.key}`,
     action,
-    shortVenue: short.venue as ShortVenue,
+    shortVenue: short.venue,
+    ...(gate.baseCoin && gate.baseCoin !== 'KORU' ? { baseCoin: gate.baseCoin } : {}),
     at: Math.max(gate.at, short.at),
     gapMs: short.at - gate.at,
     qty: gate.qty,
@@ -1245,13 +1248,15 @@ export function analyzeCrossExHistory(
     (a, b) => b.at - a.at || a.key.localeCompare(b.key),
   );
 
+  const pairedBase = pairs[0]?.baseCoin ?? 'KORU';
+  const singleBase = pairs.every(pair => (pair.baseCoin ?? 'KORU') === pairedBase);
   let pairedQty = new D(0);
   let totalBuy = new D(0);
   let totalSell = new D(0);
   let totalSpreadLossDec = new D(0);
 
   for (const pair of pairs) {
-    pairedQty = pairedQty.plus(pair.qty);
+    if (singleBase) pairedQty = pairedQty.plus(pair.qty);
     totalBuy = totalBuy.plus(pair.buyNotional);
     totalSell = totalSell.plus(pair.sellNotional);
     totalSpreadLossDec = totalSpreadLossDec.plus(pair.spreadLoss);
@@ -1280,7 +1285,8 @@ export function analyzeCrossExHistory(
     orderFees,
     summary: {
       pairedCount: pairs.length,
-      pairedQty: normalizeZero(pairedQty),
+      pairedQty: singleBase ? normalizeZero(pairedQty) : null,
+      ...(singleBase && pairedBase !== 'KORU' ? { pairedBase } : {}),
       totalSpreadLoss: pairs.length && !hasNonUsdtQuote ? normalizeZero(totalSpreadLossDec) : null,
       totalSpreadPnl: pairs.length && !hasNonUsdtQuote ? normalizeZero(totalSpreadLossDec.negated()) : null,
       weightedSpreadBps,

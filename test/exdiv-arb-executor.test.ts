@@ -3132,6 +3132,22 @@ test('#48 P0-2: HlXyzClient 畸形体/非数组 clearinghouse 必抛错，reconc
   const blockedDiff = await engine.reconcilePosition(opened.position.id, 'p02-rec-3-diff', 's1', signal);
   assert.equal(blockedDiff.status, 'attention', 'HL 0.05% 真成交超出 step/2(0.005)，严禁误收敛');
 
+  // A cached two-decimal quote must not legitimize a partial close when current metadata is invalid.
+  const originalResolve = feed.resolveHlXyzAsset;
+  const badMeta = createExDivMarketFeed({
+    now: () => clock,
+    fetchImpl: async (_url, init) => Response.json(JSON.parse(String(init?.body)).type === 'perpDexs'
+      ? [null, { name: 'xyz' }]
+      : [{ universe: [{ name: 'xyz:URNM', szDecimals: -3 }] }, [{}]]),
+  });
+  feed.resolveHlXyzAsset = badMeta.resolveHlXyzAsset;
+  hlRemoteSize = (origQty - 0.004).toFixed(3);
+  clock += 6_000;
+  const partial = await engine.reconcilePosition(opened.position.id, 'p02-bad-meta', 's1', signal);
+  assert.equal(partial.status, 'attention');
+  assert.equal(store.getJob((attn as { position: ExDivPosition; job: ExDivJob }).job.id)?.legs[0]?.status, 'uncertain');
+  feed.resolveHlXyzAsset = originalResolve;
+
   // 即使数量完全等于 origQty，若 frontendOpenOrders 仍有活动挂单，亦不得收敛
   hlRemoteSize = opened.position.leg1Qty;
   hlOpenOrders = [{ coin: 'xyz:URNM', cloid: '0x1234', oid: 77 }];

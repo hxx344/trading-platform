@@ -422,3 +422,7 @@ src/crossex/ 公共行情与试算、私有客户端和专用凭据、任务账�
   5. `openLedger` 改为惰性建库（无文件且无写命令时不创建 `crossex-koru.sqlite`，避免未用 CrossEx 的实例触发回滚误报）；启用 `WAL + synchronous=FULL + busy_timeout=0`、预编译语句、`executions(jobId)` 索引与安全裁剪，重启落盘 `.hold` 冲突后清理残留标记文件。
   6. 公开行情分离缓存 TTL 与数据时间戳（处理 HTTP `Date` 整秒截断与 `Age`）；对冲复核与调杠杆改为按腿/按需读取（`leverageCheck` 支持单腿 `Quote` 并跳过对腿、容量与资金费）；`GET /api/crossex/state` 支持 `history=0|1`（有在途/未决/`review` 时服务端强制拉历史采证），非在途并发读做 single-flight 合并，历史接口超时收窄至 4 秒避免拖垮账户快照新鲜度；调度循环改为事件唤醒 + 动态休眠；前端切换空腿/页签保留快照不整页卸载，并拆分纯定价计算与 1Hz 时效校验。
 - **失败模式与回滚**：惰性建库打开失败时关闭句柄并保留内存 `bindingVersion`；表裁剪排除当前 `job.id` 与 `leverage.requestId`；WAL 与新增索引完全向后兼容，可正常停机退回 `v0.304.0` / `v0.303.1`（含未决杠杆时先按上文「逐腿带仓调整杠杆」步骤核清），退回 `v0.302.1` 沿用上文「故障与回滚」步骤。
+
+## v0.345.2 开仓与历史核对修复（R3）
+
+src/crossex 的 guards、pair-pricing、generic-exec 及配额入口在首腿前核实开仓所需汇率和美元额度，缺失则拒绝或暂停且零发单。保留只减平仓、成交后对冲复核、原单待核及 UID 锁。bybit-book 保留裸数字盘口精度。历史两处明细按实际场所、计价币和标的列示。不改变费率、策略阈值与订单协议。异常按 [执行器回退步骤](executor.md#v03452-回归修复范围r3) 核清后回退 v0.345.1。

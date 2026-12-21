@@ -255,11 +255,9 @@ export function computePairPricing(
   const quoteCoinB = quoteCoinOf(legB.symbol);
   const fxAStr = fxRateForCoin(quoteCoinA, account?.assetPrices);
   const fxBStr = fxRateForCoin(quoteCoinB, account?.assetPrices);
-  const crossQuote = quoteCoinA !== quoteCoinB;
-  const needStrictFx = opening && (pair.ratioMode === 'notional' || crossQuote || qA.rule?.supportCross === false || qB.rule?.supportCross === false);
-  if (needStrictFx && (!fxAStr || !fxBStr)) {
+  if (opening && (!fxAStr || !fxBStr)) {
     const missing = !fxAStr ? quoteCoinA : quoteCoinB;
-    result.errors.push(`缺少 ${missing ?? '计价币'} 折 USD 实时估值，无法安全折算跨币种或异标的开仓（请先连接账户或刷新）`);
+    result.errors.push(`缺少 ${missing ?? '计价币'} 折 USD 实时估值，无法安全折算开仓金额（请先连接账户或刷新）`);
   }
   const fxA = fxAStr ? new D(fxAStr) : null;
   const fxB = fxBStr ? new D(fxBStr) : null;

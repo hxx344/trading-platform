@@ -3,7 +3,7 @@ import type { AccountBalanceSnapshot, NativePositionAssetClass, NativePositionRo
 import { add, cmp, fromUnits, min, sub, units } from '../decimal.ts';
 import { anySignal } from '../any-signal.mjs';
 import { NATIVE_PORTFOLIO_READ_MS, sameNativePair } from '../native-contracts.ts';
-import { isNativeSymbol, nativeBaseOf } from '../live/native-symbols.ts';
+import { isNativeSymbol, nativeBaseOf, verifiedEquityBase } from '../live/native-symbols.ts';
 
 export { NATIVE_PORTFOLIO_READ_MS };
 export const NATIVE_PORTFOLIO_TIMEOUT_MS = 10_000;
@@ -332,7 +332,7 @@ export function summarizeNativePortfolio(
     const tradableNative = (long.assetClass === 'crypto' || long.assetClass === 'equity')
       && long.assetClass === short.assetClass
       && long.tradableNative && short.tradableNative;
-    const blockedByRule = rule !== null || (tradableNative && activeRules.some(active => sameNativePair({
+    const blockedByRule = long.ruleId !== null || short.ruleId !== null || (tradableNative && activeRules.some(active => sameNativePair({
       symbol: pairSymbol, longVenue: long.account.venue, shortVenue: short.account.venue,
     }, active.ticket)));
     const okxModeMismatch = (item: MutableLeg) => item.account.venue === 'okx'
@@ -388,11 +388,14 @@ export function summarizeNativePortfolio(
     pairLegRefs.push({ pair: builtPair, long, short });
   };
 
-  const isEquityOnlyVenue = (v: Venue) => v === 'hl-xyz' || v === 'rh-lighter';
   for (const rule of activeRules) {
-    const equityOnlyRule = isEquityOnlyVenue(rule.ticket.longVenue) || isEquityOnlyVenue(rule.ticket.shortVenue);
+    const { longVenue, shortVenue, symbol } = rule.ticket;
+    const usesRh = longVenue === 'rh-lighter' || shortVenue === 'rh-lighter';
+    const base = symbol.replace(/USDT$/, '');
+    const ruleClass = longVenue === 'hl-xyz' || shortVenue === 'hl-xyz' ? 'equity'
+      : usesRh ? (verifiedEquityBase('rh-lighter', base) ? 'equity' : 'crypto') : null;
     const matchesRuleSymbol = (leg: MutableLeg) => {
-      if (equityOnlyRule && leg.assetClass !== 'equity') return false;
+      if (ruleClass && leg.assetClass !== ruleClass) return false;
       return leg.row.symbol === rule.ticket.symbol
         || (leg.assetClass === 'equity' && `${leg.base}USDT` === rule.ticket.symbol);
     };
@@ -416,10 +419,14 @@ export function summarizeNativePortfolio(
     }
   }
 
+  // A leg with no rule counterparty is an outstanding exposure. A completed
+  // match can still be split across venues for display, never for manual close.
+  const matchedByRule = new Set(pairLegRefs.flatMap(({ long, short }) => [long, short]));
+  const isolatedRuleLeg = (leg: MutableLeg) => leg.ruleId !== null && !matchedByRule.has(leg);
   for (const long of rawLegs) {
-    if (long.row.side !== 'long' || cmp(long.rem, '0') <= 0) continue;
+    if (isolatedRuleLeg(long) || long.row.side !== 'long' || cmp(long.rem, '0') <= 0) continue;
     for (const short of rawLegs) {
-      if (short.assetClass !== long.assetClass || short.base !== long.base || short.row.side !== 'short' || short.account.venue === long.account.venue || cmp(short.rem, '0') <= 0) continue;
+      if (isolatedRuleLeg(short) || short.assetClass !== long.assetClass || short.base !== long.base || short.row.side !== 'short' || short.account.venue === long.account.venue || cmp(short.rem, '0') <= 0) continue;
       if (cmp(long.rem, '0') <= 0) break;
       takeMatch(long, short, null);
     }

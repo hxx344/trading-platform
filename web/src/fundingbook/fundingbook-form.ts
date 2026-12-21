@@ -1,3 +1,4 @@
+import { canRoundScaled } from '../shared/fast-format.ts';
 // 资金费组合页不依赖 DOM 的部分（docs/fundingbook.md 第 7 节、docs/frontend.md《资金费组合页》）：页签地址、读数格式、参数表单与请求体的互转。
 import type { Account, Settings } from '../../../src/fundingbook/model.ts';
 import type { PlanStep } from '../../../src/fundingbook/plan.ts';
@@ -57,8 +58,7 @@ function formatFixedAbs(abs: number, digits: number): string {
   if (Number.isInteger(digits) && digits >= 0 && digits <= 6 && abs < 1e12) {
     const scale = POW10[digits]!;
     const scaled = abs * scale;
-    const floor = Math.floor(scaled);
-    if (Math.abs(scaled - floor - 0.5) > 1e-7) {
+    if (canRoundScaled(scaled)) {
       const rounded = Math.round(scaled);
       if (digits === 0) return formatGroupedInt(rounded);
       const whole = Math.trunc(rounded / scale);

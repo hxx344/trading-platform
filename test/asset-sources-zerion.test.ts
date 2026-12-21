@@ -145,3 +145,16 @@ test('拒绝与失败：固定文案，带 Retry-After；不回显 Key、地址�
   assert.equal(zerionDayResetMs(new Response(null, { headers: { 'ratelimit-org-day-reset': 'soon' } }), AT), null);
   assert.equal(zerionDayResetMs(new Response(null), AT), null);
 });
+
+test('分页按资源身份去重，同币不同持仓分别计入，冲突或缺少身份拒绝整次更新', async () => {
+  const first = position('ethereum', 'wallet', 'ETH', 1, 700);
+  const second = { ...position('ethereum', 'wallet', 'ETH', 0.5, 300), id: 'other' };
+  const next = 'https://api.zerion.io/v1/wallets/' + ADDRESS + '/positions/?page[after]=p2';
+  const read = (repeat: unknown) => readZerionPositions(KEY, ADDRESS, fake(url => Response.json(url === next
+    ? { data: [repeat, second] } : { data: [first], links: { next } })).fetcher);
+  const result = await read(first);
+  assert.deepEqual([result.total, result.details.length], [1000, 2]);
+  for (const conflict of [{ ...first, id: null }, position('ethereum', 'wallet', 'ETH', 1, 650)]) {
+    await assert.rejects(read(conflict), (e: unknown) => e instanceof ZerionError && e.kind === 'invalid');
+  }
+});

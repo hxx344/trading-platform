@@ -335,18 +335,20 @@ function reserveNeeded(leg: { instrument: Instrument; quote: Pick<Quote, 'bid'> 
   return cmp(mul(exposure(leg.instrument.minQuantity, leg.instrument), leg.quote.bid), mul(leg.instrument.minNotional, MIN_NOTIONAL_MARGIN)) < 0;
 }
 /** The smallest quantity on the step (and at least the minimum) worth MIN_NOTIONAL_MARGIN times the minimum notional at a price. */
-function reserveFor(instrument: Instrument, price: string): string {
+export function reserveFor(instrument: Pick<Instrument, 'minNotional' | 'minQuantity' | 'quantityStep' | 'contractSize'>, price: string): string {
   const target = mul(instrument.minNotional, MIN_NOTIONAL_MARGIN);
   const stepUnits = units(instrument.quantityStep), csUnits = units(instrument.contractSize), pxUnits = units(price);
   if (stepUnits <= 0n || csUnits <= 0n || pxUnits <= 0n) return instrument.minQuantity;
   const targetUnits = units(target);
   if (targetUnits <= 0n) return instrument.minQuantity;
   const scale = 10n ** 18n;
-  const stepDenom = stepUnits * csUnits * pxUnits;
-  const steps = (targetUnits * scale * scale + stepDenom - 1n) / stepDenom;
-  let quantity = mul(instrument.quantityStep, (steps > 0n ? steps : 1n).toString());
-  while (cmp(mul(exposure(quantity, instrument), price), target) < 0) quantity = add(quantity, instrument.quantityStep);
-  return cmp(quantity, instrument.minQuantity) < 0 ? instrument.minQuantity : quantity;
+  // Invert each truncated multiplication separately. A single ceiling of the
+  // combined product can leave up to a contract's worth of tiny steps to add.
+  const minExposure = (targetUnits * scale + pxUnits - 1n) / pxUnits;
+  const perStep = stepUnits * csUnits;
+  const steps = (minExposure * scale + perStep - 1n) / perStep;
+  const minimum = (units(instrument.minQuantity) + stepUnits - 1n) / stepUnits;
+  return fromUnits((steps > minimum ? steps : minimum) * stepUnits);
 }
 const maskId = (id: string): string => id.length > 4 ? `***${id.slice(-4)}` : '***';
 const maxOf = (...values: string[]): string => values.reduce((top, value) => cmp(value, top) > 0 ? value : top);
@@ -1547,28 +1549,32 @@ export function createExecutorCore<Pruned extends Record<string, number>, Public
     const kind = 'confirm-not-created', payload = digest({ kind, jobId });
     assertWriter();
     if (replayedCommand(db, requestId, kind, payload, session)) return jobView(jobId);
-    const job = readJob(jobId), { op, binding } = manualTarget(job), leg = legAt(job, op.leg), name = `${VENUE_NAMES[leg.venue]} ${leg.symbol}`;
-    const settledAt = createSettledAt(op);
-    if (now() < settledAt) reject('create_window', `${name} 追价策略创建请求仍可能送达交易所，请约 ${Math.ceil((settledAt - now()) / 1000)} 秒后再确认`, 409);
-    const tolerance = budgets.venueClockToleranceMs, sentAt = op.sentAt ?? op.preparedAt;
-    const near = { from: sentAt - tolerance, to: sentAt + budgets.callTimeoutMs + tolerance };
-    // The listing runs through now plus the tolerance, as a strategy created near the send may have ended much later;
-    // only strategies created near the send are candidates, or any later one on the symbol would block this forever.
-    const window = { from: near.from, to: Math.max(near.to, now() + tolerance) };
-    let listed: StrategyReport[];
-    try {
-      const value: unknown = await callVenue('read', signal => chaseConnector(op.venue).listStrategies(binding, leg.symbol, window, { signal }));
-      listed = Array.isArray(value) ? value.map(item => parseStrategyReport(item)) : reject('report_shape', '策略列表结构无效', 502);
-    } catch (error) { return readFailure(error); }
-    const claimed = claimedStrategies(), candidates = listed.filter(item => item.symbol === leg.symbol && !claimed.has(item.strategyId));
-    if (candidates.some(item => item.status !== 'terminal')) reject('strategy_running', `${name} 仍有运行中或暂停的追价策略，请填写其策略编号认领`, 409);
-    if (candidates.some(item => item.createdAt >= near.from && item.createdAt <= near.to)) reject('strategy_candidate', `${name} 存在下单时段前后创建的同合约追价策略，请填写其策略编号认领`, 409);
-    // The account is read after the listing so the decision uses the latest evidence (L091).
-    const snapshot = await readAccount(binding, leg.symbol);
-    if (cmp(positionOf(snapshot, leg.symbol, leg.side), expectedPosition(job, op.leg)) !== 0 || snapshot.openOrders.some(order => order.symbol === leg.symbol)) {
-      reject('position_mismatch', `${name} 当前持仓或挂单与本任务已知成交不一致，不能确认策略未创建`, 409);
-    }
     await runSerialized(async () => {
+      // A jobs pass can outlive the account evidence. Collect both reads only after it finishes.
+      assertWriter();
+      if (replayedCommand(db, requestId, kind, payload, session)) return;
+      const job = readJob(jobId), { op, binding } = manualTarget(job), leg = legAt(job, op.leg), name = `${VENUE_NAMES[leg.venue]} ${leg.symbol}`;
+      const settledAt = createSettledAt(op);
+      if (now() < settledAt) reject('create_window', `${name} 追价策略创建请求仍可能送达交易所，请约 ${Math.ceil((settledAt - now()) / 1000)} 秒后再确认`, 409);
+      const tolerance = budgets.venueClockToleranceMs, sentAt = op.sentAt ?? op.preparedAt;
+      const near = { from: sentAt - tolerance, to: sentAt + budgets.callTimeoutMs + tolerance };
+      // The listing runs through now plus the tolerance, as a strategy created near the send may have ended much later;
+      // only strategies created near the send are candidates, or any later one on the symbol would block this forever.
+      const window = { from: near.from, to: Math.max(near.to, now() + tolerance) };
+      let listed: StrategyReport[];
+      try {
+        const value: unknown = await callVenue('read', signal => chaseConnector(op.venue).listStrategies(binding, leg.symbol, window, { signal }));
+        listed = Array.isArray(value) ? value.map(item => parseStrategyReport(item)) : reject('report_shape', '策略列表结构无效', 502);
+      } catch (error) { return readFailure(error); }
+      const claimed = claimedStrategies(), candidates = listed.filter(item => item.symbol === leg.symbol && !claimed.has(item.strategyId));
+      if (candidates.some(item => item.status !== 'terminal')) reject('strategy_running', `${name} 仍有运行中或暂停的追价策略，请填写其策略编号认领`, 409);
+      if (candidates.some(item => item.createdAt >= near.from && item.createdAt <= near.to)) reject('strategy_candidate', `${name} 存在下单时段前后创建的同合约追价策略，请填写其策略编号认领`, 409);
+      // The account is read after the listing so the decision uses the latest evidence (L091).
+      const snapshot = await readAccount(binding, leg.symbol, undefined, true);
+      checkAccountFresh(snapshot, now(), budgets.sendQuoteMaxAgeMs);
+      if (cmp(positionOf(snapshot, leg.symbol, leg.side), expectedPosition(job, op.leg)) !== 0 || snapshot.openOrders.some(order => order.symbol === leg.symbol)) {
+        reject('position_mismatch', `${name} 当前持仓或挂单与本任务已知成交不一致，不能确认策略未创建`, 409);
+      }
       write(() => {
         if (replayedCommand(db, requestId, kind, payload, session)) return false;
         const curJob = readJob(jobId), current = readOp(op.id);

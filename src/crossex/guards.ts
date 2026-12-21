@@ -139,11 +139,9 @@ export function requirePlan(state: Ledger, account: Account, plan: Plan, now: nu
     if (!new D(legALev).eq(liveLevA) || !new D(legBLev).eq(liveLevB)) {
       throw conflict('实际杠杆已变化，请重新预览');
     }
-    if (pair.ratioMode === 'notional') {
-      const qA = quoteCoinOf(pair.legA.symbol), qB = quoteCoinOf(pair.legB.symbol);
-      if (!fxRateForCoin(qA, account.assetPrices) || !fxRateForCoin(qB, account.assetPrices)) {
-        throw conflict(`缺少 ${qA !== 'USDT' ? qA : qB} 折 USD 实时估值，暂不支持异标的开仓`);
-      }
+    for (const leg of [pair.legA, pair.legB]) {
+      const coin = quoteCoinOf(leg.symbol) ?? '计价币';
+      if (!fxRateForCoin(coin, account.assetPrices)) throw conflict(`缺少 ${coin} 折 USD 实时估值，暂不支持开仓`);
     }
   } else if (new D(plan.qty).minus(done).gt(legAOwned)) {
     throw conflict('超出本模块可平股数');

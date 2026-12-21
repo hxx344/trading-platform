@@ -1,3 +1,4 @@
+import { canRoundScaled } from '../shared/fast-format.ts';
 // 策略归因与组合绩效前端纯模型（无 DOM 依赖，可供单测与页面复用）。
 import type {
   AnalyticsExportFormat,
@@ -129,8 +130,7 @@ function formatEnUsNonNegative(abs: number, digits: number): string {
   if (Number.isInteger(digits) && digits >= 0 && digits <= 6 && abs < 1e12) {
     const scale = POW10[digits]!;
     const scaled = abs * scale;
-    const floor = Math.floor(scaled);
-    if (Math.abs(scaled - floor - 0.5) > 1e-7) {
+    if (canRoundScaled(scaled)) {
       const rounded = Math.round(scaled);
       if (digits === 0) return formatGroupedInt(rounded);
       const whole = Math.trunc(rounded / scale);

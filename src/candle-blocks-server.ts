@@ -89,19 +89,6 @@ function lowerBoundTime<T extends TimeRow>(rows: readonly T[], targetTime: numbe
   return lo;
 }
 
-function lowerBoundChecked<T extends TimeRow>(rows: readonly T[], targetTime: number, tFirst: number, tLast: number): number {
-  let lo = 0;
-  let hi = rows.length;
-  while (lo < hi) {
-    const mid = (lo + hi) >>> 1;
-    const t = rows[mid]!.time;
-    if (!Number.isSafeInteger(t) || t < tFirst || t > tLast) return -1;
-    if (t < targetTime) lo = mid + 1;
-    else hi = mid;
-  }
-  return lo;
-}
-
 function upperBoundTime<T extends TimeRow>(rows: readonly T[], targetTime: number): number {
   let lo = 0;
   let hi = rows.length;
@@ -138,43 +125,10 @@ function partitionWindow<T extends TimeRow>(rows: readonly T[], spanMs: number, 
     minBlockAt = aligned + spanMs > fromAt ? aligned : aligned + spanMs;
   }
 
-  let sorted = memo.sorted as readonly T[] | null;
-  let begin = 0;
-  if (sorted === null) {
-    // Fast O(log N + K) window path when querying a suffix window on an already-sorted series (> 256 bars).
-    if (!fullScan && minBlockAt > -Infinity && rows.length > 256) {
-      const tFirst = rows[0]!.time;
-      const tLast = rows[rows.length - 1]!.time;
-      if (Number.isSafeInteger(tFirst) && Number.isSafeInteger(tLast) && tFirst <= tLast) {
-        const candidateBegin = tLast < minBlockAt ? rows.length : lowerBoundChecked(rows, minBlockAt, tFirst, tLast);
-        if (candidateBegin >= 0) {
-          let tailValid = true;
-          let prev = candidateBegin > 0 ? rows[candidateBegin - 1]!.time : -Infinity;
-          if (candidateBegin > 0 && (!Number.isSafeInteger(prev) || prev >= minBlockAt)) {
-            tailValid = false;
-          }
-          for (let i = candidateBegin; tailValid && i < rows.length; i++) {
-            const t = rows[i]!.time;
-            if (!Number.isSafeInteger(t) || t <= prev) tailValid = false;
-            prev = t;
-          }
-          if (tailValid) {
-            sorted = rows;
-            begin = candidateBegin;
-          }
-        }
-      }
-    }
-    if (sorted === null) {
-      sorted = normalizeRows(rows);
-      memo.sorted = sorted;
-      if (sorted.length === 0) return [];
-      begin = minBlockAt > -Infinity ? lowerBoundTime(sorted, minBlockAt) : 0;
-    }
-  } else {
-    if (sorted.length === 0) return [];
-    begin = minBlockAt > -Infinity ? lowerBoundTime(sorted, minBlockAt) : 0;
-  }
+  // A valid suffix cannot prove that the skipped prefix is ordered. Validate
+  // once per immutable source, then keep the binary-search window fast path.
+  const sorted = (memo.sorted ??= normalizeRows(rows)) as readonly T[];
+  let begin = minBlockAt > -Infinity ? lowerBoundTime(sorted, minBlockAt) : 0;
 
   const result: Block<T>[] = [];
   while (begin < sorted.length) {

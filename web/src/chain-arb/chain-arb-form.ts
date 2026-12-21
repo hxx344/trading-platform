@@ -30,3 +30,8 @@ export async function readTimedChainArb(read: () => Promise<ChainArbView>, now =
   const view = await read();
   return { view, deadline: startedAt + (view.expiresAt - view.asOf) };
 }
+
+/** A quote shown at render may expire before the effect can arm its timer. */
+export function quoteExpiryDelay(deadline: number, visible: boolean, now: number): number | null {
+  return visible && Number.isFinite(deadline) ? Math.max(1, Math.ceil(deadline - now)) : null;
+}

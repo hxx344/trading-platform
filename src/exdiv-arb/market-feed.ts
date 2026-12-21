@@ -25,7 +25,7 @@ interface HlXyzMeta {
   dexIndex: number;
   byCoin: Map<string, {
     assetId: number;
-    szDecimals: number;
+    szDecimals: number | null;
     markPx: number;
     midPx: number;
     funding: number | null;
@@ -53,6 +53,13 @@ export interface ExDivMarketFeedOptions {
   fetchImpl?: FetchLike;
   now?: () => number;
   timeoutMs?: number;
+}
+
+export function requireHlSizeDecimals(value: unknown): number {
+  if (typeof value !== 'number' || !Number.isSafeInteger(value) || value < 0 || value > 8) {
+    throw new Error('Hyperliquid xyz 数量精度缺失或无效');
+  }
+  return value;
 }
 
 function asNumber(value: unknown): number | null {
@@ -213,9 +220,7 @@ export function createExDivMarketFeed(options: ExDivMarketFeedOptions = {}): ExD
       const ctx = ctxs[i] ?? {};
       const coin = typeof u?.name === 'string' ? u.name : '';
       if (!coin) continue;
-      const szDecimals = typeof u.szDecimals === 'number' && Number.isSafeInteger(u.szDecimals) && u.szDecimals >= 0 && u.szDecimals <= 8
-        ? u.szDecimals
-        : 2;
+      const szDecimals = typeof u.szDecimals === 'number' ? u.szDecimals : null;
       const markPx = asNumber(ctx.markPx) ?? 0;
       const midPx = asNumber(ctx.midPx) ?? markPx;
       const funding = asNumber(ctx.funding);
@@ -322,6 +327,7 @@ export function createExDivMarketFeed(options: ExDivMarketFeedOptions = {}): ExD
   ): Promise<ExDivLegQuote> {
     const info = meta.byCoin.get(coin);
     if (!info) throw new Error(`Hyperliquid xyz 未找到合约 ${coin}`);
+    const safeSzDecimals = requireHlSizeDecimals(info.szDecimals);
     if (info.funding === null) throw new Error(`Hyperliquid ${coin} 资金费率缺失或无效`);
     const bookStartedAt = now();
     const bookRaw = await fetchJson(
@@ -346,9 +352,6 @@ export function createExDivMarketFeed(options: ExDivMarketFeedOptions = {}): ExD
     const receivedAt = Math.min(bookReceivedAt, indexReceivedAt);
     const mid = (bid + ask) / 2;
     const nextHour = Math.floor(now() / 3_600_000) * 3_600_000 + 3_600_000;
-    const safeSzDecimals = Number.isSafeInteger(info.szDecimals) && info.szDecimals >= 0 && info.szDecimals <= 8
-      ? info.szDecimals
-      : 2;
     return {
       venue: 'hyperliquid-xyz',
       symbol: coin,
@@ -521,7 +524,7 @@ export function createExDivMarketFeed(options: ExDivMarketFeedOptions = {}): ExD
       const meta = await loadHlXyzMeta(signal);
       const found = meta.byCoin.get(coin);
       if (!found) throw new Error(`Hyperliquid xyz 合约目录中未找到 ${coin}`);
-      return { assetId: found.assetId, szDecimals: found.szDecimals };
+      return { assetId: found.assetId, szDecimals: requireHlSizeDecimals(found.szDecimals) };
     },
     async resolveBinanceRule(symbol, signal) {
       const cat = await loadBinanceCatalog(signal);

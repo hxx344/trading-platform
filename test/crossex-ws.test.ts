@@ -4477,6 +4477,42 @@ test('KORU 分批撤单查无与第九批满成并发，原号核实后按间隔
   assert.deepEqual(f.orders.slice(offset + 2).map(o => [o.type, o.qty]), [['LIMIT', '200'], ['MARKET', '200']]);
 });
 
+for (const first of ['FILLED', 'CANCELLED'] as const) {
+  test('KORU 分批撤单查无须复核本批上一张挂单的对冲 ' + first, { timeout: 8000 }, async t => {
+    const f = await exchange(t);
+    Object.assign(f.flags, { gateAsk: '10.10', shortBid: '10.05', shortAsk: '10.06' });
+    f.flags.onMaker = o => {
+      if (o.qty === '10') { f.fill(o, '4'); return; }
+      f.push('order', o);
+      setImmediate(() => f.tickers.at(-1)!.push(bookTicker(o.price, '10.06')));
+    };
+    f.flags.onIoc = o => {
+      if (o.qty === '4' && first === 'CANCELLED') {
+        f.flags.skipPush = 'IOC';
+        f.fill(o, o.qty);
+        f.cancel(o);
+        f.flags.skipPush = '';
+      } else f.fill(o, o.qty);
+      if (o.qty === '4') setImmediate(() => { f.flags.shortBid = '10.01'; f.publish('BINANCE'); });
+    };
+    f.flags.onCancel = o => {
+      if (o.qty === '10') { f.cancel(o); return; }
+      f.fill(o, o.qty);
+      f.hooks.cancelReply = () => ({ result: { code: '100005', label: 'TRADE_ORDER_NOT_FOUND_ERROR' } });
+    };
+    await f.start({ qty: '20', slice: '10' });
+    await f.service.tick();
+    const s = f.ledger();
+    assert.deepEqual(f.orders.map(o => [o.type, o.qty, o.state]), [
+      ['LIMIT', '10', 'CANCELLED'], ['MARKET', '4', first], ['LIMIT', '6', 'FILLED'], ['MARKET', '6', 'FILLED'],
+    ]);
+    assert.equal(s.job?.done, '10');
+    assert.deepEqual(s.owned, f.qty);
+    assert.equal(s.job.status, first === 'FILLED' ? 'running' : 'paused', s.job.message);
+    if (first === 'CANCELLED') assert.match(s.job.message, /对冲明细/);
+  });
+}
+
 for (const first of ['cancelled', 'average', 'consistent'] as const) {
   test('KORU 分批撤单查无回执晚于首次 REST 终态 ' + first, { timeout: 8000 }, async t => {
     const f = await exchange(t);
@@ -4517,7 +4553,7 @@ for (const first of ['cancelled', 'average', 'consistent'] as const) {
 for (const kind of [
   'rest', 'split', 'zero', 'partial', 'contrary', 'timeout', 'network', 'auth', 'unknown', 'missing', 'lookup-error',
   'wrong-id', 'position', 'open-order', 'disconnect', 'pause', 'kill', 'short-fill', 'risk', 'hedge-cancel',
-  'hedge-contrary', 'early-hedge-contrary', 'reuse-id', 'zero-budget', 'low-budget', 'foreign-symbol', 'mixed-list',
+  'hedge-contrary', 'early-hedge-contrary', 'reuse-id', 'zero-budget', 'low-budget', 'thin-low-budget', 'foreign-symbol', 'mixed-list',
 ] as const) {
   test('KORU 分批撤单查无的续批边界 ' + kind, { timeout: 8000 }, async t => {
     const f = await exchange(t, undefined, { pause: async () => { await new Promise<void>(r => setImmediate(r)); } });
@@ -4527,8 +4563,10 @@ for (const kind of [
     const code = kind === 'timeout' ? '100004' : kind === 'network' ? '100007' : kind === 'auth' ? '100002'
       : kind === 'unknown' ? '999999' : '100005';
     f.hooks.cancelReply = () => ({ result: { code, label, message }, payload: '' });
-    if (kind === 'zero-budget' || kind === 'low-budget') f.flags.onIoc = o => {
+    const limited = kind === 'zero-budget' || kind === 'low-budget' || kind === 'thin-low-budget';
+    if (limited) f.flags.onIoc = o => {
       f.fill(o, o.qty);
+      if (kind === 'thin-low-budget') { f.flags.depth = '0.1'; f.publish('BINANCE'); }
       f.push('asset', { ...f.asset(), available_balance: kind === 'zero-budget' ? '0' : '15' });
     };
     const sentHedges: string[] = [];
@@ -4636,7 +4674,7 @@ for (const kind of [
     if (kind === 'unknown') assert.match(job.message, /未确认撤单/);
     if (kind === 'risk') assert.match(job.message, /保证金|风险/);
     if (kind === 'hedge-cancel') assert.match(job.message, /本批不再自动继续/);
-    if (kind === 'zero-budget' || kind === 'low-budget') assert.match(job.message, /可用保证金不足/);
+    if (limited) assert.match(job.message, /可用保证金不足/);
     if (kind === 'reuse-id') {
       assert.deepEqual(sentHedges, ['4', '6']);
       assert.match(job.message, /对冲明细/);

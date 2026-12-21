@@ -1623,8 +1623,12 @@ export async function executeMaker(rt: Runtime, initialPrice: Pricing, initialGu
         return pause(cancelFailureReasons['not-found'] + '，本批不再自动继续');
       }
       const [gate, ...hedges] = group;
-      if (repeatedId || hedges.some(o => o.venue !== 'BINANCE' || !isMarketOrder(o)) ||
-          !hedges.reduce((n, o) => n.plus(o.filled), new D(0)).eq(gate.filled)) {
+      // lastGroup only covers the final repost. Earlier partial makers may
+      // already have hedges contributing to this same batch's progress.
+      const batchHedges = [...settledInBatch.values()].map(s => s.order).filter(o => o.tif === 'IOC');
+      const total = (orders: Order[]) => orders.reduce((n, o) => n.plus(o.filled), new D(0));
+      if (repeatedId || batchHedges.some(o => o.venue !== 'BINANCE' || !isMarketOrder(o) || !o.terminal || o.status !== 'FILLED') ||
+          !total(batchHedges).eq(batchTarget) || !total(hedges).eq(gate.filled)) {
         return pause('撤单复查时对冲明细与原单不符');
       }
       if (new D(current.done).lt(plan.qty)) {

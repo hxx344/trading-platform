@@ -236,6 +236,18 @@ function koru(row: Row, uid: string | undefined): LegacyVenue | undefined {
   return found && isLegacyVenue(found.venue) ? found.venue : undefined;
 }
 
+export function parseAdlOrder(row: Row, uid: string): AdlOrder {
+  const info = contractInfo(row, id(uid), new Set(['*']));
+  check(info && row.user_id === uid && row.attribute === 'ADL' && row.position_side === 'NONE' &&
+    (row.side === 'SELL' || row.side === 'BUY') && absent(row.error) && absent(row.label));
+  const qty = amount(row.qty, 'positive'), filled = amount(row.executed_qty, 'positive');
+  check((row.state === 'FILLED' && filled === qty) || (row.state === 'CANCELLED' && cmp(filled, qty) < 0));
+  amount(row.executed_avg_price, 'positive');
+  const created = timestamp(row.create_time), at = timestamp(row.update_time);
+  check(created <= at);
+  return { id: id(row.order_id), symbol: info.symbol, side: row.side, filled, created, at };
+}
+
 const EXECUTION_FIELDS = ['executed_amount', 'executed_avg_price', 'last_executed_qty',
   'last_executed_amount', 'last_executed_price', 'fee'];
 
@@ -1406,17 +1418,7 @@ export function createClient(credentials: Credentials, fetchImpl: typeof fetch =
     });
   }
 
-  function adlOrder(row: Row): AdlOrder {
-    const info = contractInfo(row, id(uid), new Set(['*']));
-    check(info && row.user_id === uid && row.attribute === 'ADL' && row.position_side === 'NONE' &&
-      (row.side === 'SELL' || row.side === 'BUY') && absent(row.error) && absent(row.label));
-    const qty = amount(row.qty, 'positive'), filled = amount(row.executed_qty, 'positive');
-    check((row.state === 'FILLED' && filled === qty) || (row.state === 'CANCELLED' && cmp(filled, qty) < 0));
-    amount(row.executed_avg_price, 'positive');
-    const created = timestamp(row.create_time), at = timestamp(row.update_time);
-    check(created <= at);
-    return { id: id(row.order_id), symbol: info.symbol, side: row.side, filled, created, at };
-  }
+  const adlOrder = (row: Row) => parseAdlOrder(row, id(uid));
   return {
     async adlRank(sym) {
       const info = parseSymbolInfo(sym);

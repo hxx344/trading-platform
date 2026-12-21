@@ -6,13 +6,11 @@ import { join } from 'node:path';
 import { test, type TestContext } from 'node:test';
 import { DatabaseSync } from 'node:sqlite';
 import { ContractError } from '../src/contracts.ts';
-import { createClient, OrderEvidence, OrderRejected, ReadFailure } from '../src/crossex/client.ts';
+import { AccountDataError, createClient, OrderEvidence, OrderRejected, ReadFailure } from '../src/crossex/client.ts';
 import { readCredentials, saveCredentials } from '../src/crossex/credentials.ts';
-import { digest, flat } from '../src/crossex/ledger.ts';
-import { legacyKoruPair, pairKey } from '../src/crossex/pair.ts';
+import { digest, emptyEvidence, flat, type Ledger } from '../src/crossex/ledger.ts';
+import { legacyKoruPair, pairKey, PAIR_PRESETS } from '../src/crossex/pair.ts';
 import { adlReduction } from '../src/crossex/adl.ts';
-import { emptyEvidence, type Ledger } from '../src/crossex/ledger.ts';
-import { PAIR_PRESETS } from '../src/crossex/pair.ts';
 import type { AdlOrder, AdlSnapshot } from '../src/crossex/types.ts';
 import type { Quote } from '../src/crossex/market.ts';
 import { crossExModule } from '../src/crossex/module.ts';
@@ -4840,6 +4838,7 @@ test('ADL 未授权、挂单、旧仓、换仓、零仓缺行、错原号、双�
 test('ADL 保护单回执丢失，重启只按原号结清，部分和拒绝均不重发', async t => {
   for (const mode of ['unknown', 'partial', 'reject']) {
     const { f, hit } = await adlFixture(t);
+    const prev = await f.read();
     hit(mode === 'partial');
     f.flags.unknown = mode === 'unknown';
     f.flags.gateFill = mode === 'partial' ? '1' : '';
@@ -4847,6 +4846,9 @@ test('ADL 保护单回执丢失，重启只按原号结清，部分和拒绝均�
     await f.service.pollAdl();
     await f.tick();
     const before = await f.read();
+    await assert.rejects(f.send('rebalance-config', { bindingVersion: prev.bindingVersion, revision: prev.revision,
+      activePair: prev.ownedPair, config: { enabled: true, mode: 'interval' } }), /状态已变化|不能切换/);
+    assert.equal((await f.read()).rebalance?.config.enabled, false);
     if (mode === 'unknown') {
       assert.equal(before.adl?.incident?.status, 'pending');
       assert.equal(before.rebalance?.pending?.clientOrderId, f.orders[2]!.text);
@@ -4899,4 +4901,130 @@ test('ADL 名义 1:3 只减本次缺口，保持既有偏差；不同步标记�
   assert.throws(() => calc('30'));
   quotes.short.bids[1]![0] = '99.90';
   assert.equal(calc('30').price, '99.9');
+});
+
+test('ADL 先到的换仓、第二原号、更新回退与成交冲突不能被后到的旧值覆盖', async t => {
+  for (const failure of ['id', 'time', 'second', 'detail', 'previous', 'lag']) {
+    const { f, hit, snapshot, b, a, events } = await adlFixture(t);
+    if (failure === 'previous') {
+      hit();
+      await f.service.pollAdl();
+      await f.tick();
+      assert.equal((await f.read()).adl?.incident?.status, 'done');
+      events.shift();
+    }
+    hit();
+    events[0]!.id = '999';
+    await f.service.pollAdl();
+    let reads = 0;
+    f.flags.adl.adlAccount = async () => {
+      const s = await snapshot();
+      reads++;
+      if (failure === 'id' && reads === 1) s.positions[b]!.identity = 'replaced';
+      if (failure === 'time' && reads === 2) s.positions[b]!.updated -= 500;
+      if (failure === 'previous') s.positions[b]!.updated = events[0]!.at - 1500;
+      if (failure === 'lag' && reads === 1) {
+        s.positions[a]!.updated -= 500;
+        s.account.positions.GATE = '15';
+      }
+      return s;
+    };
+    if (failure === 'second') f.flags.adl.adlOrders = async () => [...events,
+      { ...events[0]!, id: '823', symbol: b, side: 'BUY' }];
+    if (failure === 'detail') f.flags.adl.adlDetail = async () => ({ ...events[0]!, filled: '5' });
+    await f.tick();
+    f.flags.adl.adlOrders = async () => events;
+    f.flags.adl.adlDetail = async () => events[0]!;
+    await f.tick(2500);
+    const state = await f.read();
+    assert.equal(state.adl?.incident?.status, failure === 'lag' ? 'done' : 'review', failure);
+    assert.equal(f.orders.length, ['lag', 'previous'].includes(failure) ? 3 : 2, failure);
+  }
+});
+
+test('ADL 核仓授权读在途监测失效不能开启；不完整历史会暂停分批任务并撤销授权', async t => {
+  const { f, config, snapshot } = await adlFixture(t, false, true);
+  f.flags.adl.adlAccount = async () => {
+    f.flags.adl.adlOrders = async () => { throw new Error('offline'); };
+    await f.service.pollAdl();
+    return snapshot();
+  };
+  await assert.rejects(f.send('rebalance-config', config), /监测尚未就绪/);
+  f.flags.adl.adlOrders = async () => [];
+  f.flags.adl.adlAccount = snapshot;
+  await f.service.pollAdl();
+  await f.send('rebalance-config', config);
+  f.flags.adl.adlOrders = async () => { throw new AccountDataError('partial page'); };
+  await f.service.pollAdl();
+  const state = await f.read();
+  assert.equal(state.adl?.enabled, false);
+  assert.equal(state.adl?.checkedAt, null);
+  assert.equal(state.job?.status, 'paused');
+  await f.tick(16000);
+  assert.equal(f.orders.length, 2);
+});
+
+test('ADL 在首腿已成、旧账户快照返回前到达，禁止本批迟建的对冲客户端继续开仓', async t => {
+  const { f, hit } = await adlFixture(t, true, true);
+  let interrupted = false;
+  f.flags.reads.account = async () => {
+    const snapshot = structuredClone({ ...f.a, at: f.flags.now });
+    if (!interrupted && f.orders.length === 3) {
+      interrupted = true;
+      hit(false, 15);
+      await f.service.pollAdl();
+    }
+    return snapshot;
+  };
+  await f.tick(16000);
+  assert.equal(interrupted, true);
+  assert.equal(f.orders.length, 3);
+  assert.equal(f.orders.at(-1)?.venue, 'GATE');
+  assert.notEqual((await f.read()).job?.status, 'running');
+});
+
+test('ADL 指数口径切换立即撤销旧标记价授权，未重新开启前不减仓', async t => {
+  const { f, snapshot, events } = await adlFixture(t, false);
+  const pair = PAIR_PRESETS[2]!, a = pair.legA.symbol, b = pair.legB.symbol;
+  const db = new DatabaseSync(join(f.dir, 'crossex-koru.sqlite'));
+  const s = JSON.parse(String(db.prepare('SELECT payload FROM ledger').get()!.payload)) as Ledger;
+  s.activePair = s.job!.plan.pair = pair;
+  s.owned = { ...flat(), BINANCE: '-100' };
+  s.ownedBySymbol = { [a]: '-100', [b]: '30' };
+  db.prepare('UPDATE ledger SET payload=?').run(JSON.stringify(s));
+  db.close();
+  f.restart();
+  f.a.positions = { ...s.owned };
+  f.a.positionsBySymbol = { ...s.ownedBySymbol };
+  f.flags.adl.adlAccount = async () => ({ ...(await snapshot()), positions: {
+    [a]: { identity: '1', updated: f.flags.now }, [b]: { identity: '2', updated: f.flags.now },
+  } });
+  await f.read();
+  await f.service.pollAdl();
+  const prev = await f.read();
+  await f.send('rebalance-config', { bindingVersion: prev.bindingVersion, revision: prev.revision,
+    config: { adl: true, pair: pairKey(pair), positionVersion: f.a.positionVersion } });
+  assert.equal((await f.read()).adl?.enabled, true);
+  await f.send('rebalance-config', { config: { indexTarget: true } });
+  assert.equal((await f.read()).adl?.enabled, false);
+  f.flags.now += 100;
+  events.push({ id: '809', symbol: a, at: f.flags.now, created: f.flags.now, side: 'BUY', filled: '4' });
+  f.a.positions.BINANCE = f.a.positionsBySymbol[a] = '-96';
+  await f.service.pollAdl();
+  await f.tick();
+  assert.equal((await f.read()).adl?.incident?.status, 'review');
+  assert.equal(f.orders.length, 2);
+});
+
+test('ADL 整腿清零时，双读显式零仓并验证保护单成交后的零仓才完成', async t => {
+  const { f, hit } = await adlFixture(t);
+  hit(false, 15);
+  await f.service.pollAdl();
+  await f.tick();
+  const state = await f.read();
+  assert.equal(state.adl?.incident?.status, 'done');
+  assert.equal(state.adl?.enabled, false);
+  assert.deepEqual(state.owned, flat());
+  assert.equal(f.orders[2]?.reduceOnly, true);
+  assert.equal(f.orders[2]?.qty, '15');
 });

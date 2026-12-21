@@ -330,7 +330,9 @@ export function openCrossEx({ dividendDesk, dir, assertWriter, now = Date.now, m
   }
   function client(guard?: () => void, extraSymbols?: readonly string[]) {
     const credentials = connected();
-    const generation = adlFence;
+    // The hedge may construct its client after ADL interrupted the first leg.
+    // Keep this whole tick on the original generation, including late IOC clients.
+    const generation = working ? batchAdlFence : adlFence;
     const tracked = () => {
       const rebPending = book.state.rebalance?.pending;
       const extras = [
@@ -416,10 +418,8 @@ export function openCrossEx({ dividendDesk, dir, assertWriter, now = Date.now, m
       const open = api.openMaker;
       const next = await connectMaker((notify, lost) => open((channel, row, at) => {
         if (channel === 'order' && row.attribute === 'ADL' && row.user_id === binding?.uid &&
-            book.state.bindingVersion === bindingVersion && book.state.job?.id === job!.id &&
-            typeof row.symbol === 'string' && activeOwnedSymbols(book.state).includes(row.symbol) &&
-            !book.state.adl?.seen.some(o => o.id === row.order_id)) {
-          adl.pushed();
+            book.state.bindingVersion === bindingVersion && book.state.job?.id === job!.id) {
+          adl.pushed(row);
         }
         notify(channel, row, at);
       }, lost), job!.id, bindingVersion).catch(() => {
@@ -492,7 +492,7 @@ export function openCrossEx({ dividendDesk, dir, assertWriter, now = Date.now, m
     },
   };
 
-  let adlFence = 0;
+  let adlFence = 0, batchAdlFence = 0;
   function interruptAdl() {
     adlFence++;
     killFence++;
@@ -1009,9 +1009,13 @@ export function openCrossEx({ dividendDesk, dir, assertWriter, now = Date.now, m
         if (!enable) return accept({ message: '已停用 ADL 自动只减，仍监测成交' }, draft =>
           disarmAdl(draft, '已取消自动只减，请人工核查 ADL'));
         if (working || s.adl?.arm) throw conflict('请先等待当前批次完成');
-        const checked = adl.view()?.checkedAt;
-        if (!checked || now() < checked || now() - checked >= 10_000) throw conflict('ADL 成交监测尚未就绪');
+        const requireMonitoring = () => {
+          const checked = adl.view()?.checkedAt;
+          if (!checked || now() < checked || now() - checked >= 10_000) throw conflict('ADL 成交监测尚未就绪');
+        };
+        requireMonitoring();
         const snapshot = await client().adlAccount!();
+        requireMonitoring();
         if (!positionVersion || positionVersion !== snapshot.account.positionVersion || body.revision !== book.revision) {
           throw conflict('调仓账户或状态已变化，请重新确认组合与规则');
         }
@@ -1392,14 +1396,16 @@ export function openCrossEx({ dividendDesk, dir, assertWriter, now = Date.now, m
           nextPair = undefined;
         }
         if (nextPair || nextConfig.enabled) requireTradingPair(nextPair ?? currentActivePair());
-        if (nextConfig.enabled && koreaPair(nextPair ?? currentActivePair()) &&
-            (!s.binding || !nextPair || body.bindingVersion !== s.bindingVersion || body.revision !== book.revision)) {
+        if (nextConfig.enabled && (s.adl || koreaPair(nextPair ?? currentActivePair())) &&
+            (!s.binding || !nextPair || s.rebalance?.pending || body.bindingVersion !== s.bindingVersion || body.revision !== book.revision)) {
           throw conflict('调仓账户或状态已变化，请重新确认组合与规则');
         }
-        const msg = nextConfig.enabled
+        const indexChanged = !!s.adl?.arm && koreaPair(currentActivePair()) && s.adl.arm.index !== !!nextConfig.indexTarget;
+        const msg = (nextConfig.enabled
           ? `已开启自动调仓（${nextConfig.mode === 'close' ? '美股收盘前窗口' : `每 ${nextConfig.intervalMin} 分钟`}，超档保护：${nextConfig.tierGuard === 'trim_anchor' ? '减锚腿对齐' : '安全封顶'}）`
-          : '已关闭自动调仓';
+          : '已关闭自动调仓') + (indexChanged ? '，计价方式已变化，请重新开启 ADL 自动只减' : '');
         return accept({ message: msg }, draft => {
+          if (indexChanged) disarmAdl(draft, '计价方式已变化，暂停 ADL 自动只减');
           const reb = draft.rebalance ?? emptyRebalanceState();
           const key = pairKey(nextPair ?? currentActivePair());
           if (reb.authorization !== key) { reb.lastAutoNyDate = null; reb.lastAutoAt = null; }
@@ -1663,6 +1669,7 @@ export function openCrossEx({ dividendDesk, dir, assertWriter, now = Date.now, m
     await ready;
     if (stopping || commanding || working) return;
     const { job, leverage } = book.state;
+    batchAdlFence = adlFence;
     working = true;
     try {
       if (blocked()) {

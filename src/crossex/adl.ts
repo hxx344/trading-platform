@@ -9,7 +9,7 @@ import {
   pairKey, quoteCoinOf, resolvePair, setOwnedSymbol,
 } from './pair.ts';
 import { emptyRebalanceState, resolvePendingRebalance, watchRebalanceEvidence } from './rebalance.ts';
-import { OrderEvidence, OrderRejected } from './client.ts';
+import { AccountDataError, OrderEvidence, OrderRejected, parseAdlOrder } from './client.ts';
 import type { Account, AdlOrder, AdlRank, AdlSnapshot, AdlView, Intent, PairConfig } from './types.ts';
 
 // Use integer step counts. Never round a quotient up through the neutral point.
@@ -19,7 +19,7 @@ const sameOrder = (x: AdlOrder, y: AdlOrder) => x.id === y.id && x.symbol === y.
   x.at === y.at && x.created === y.created && new D(x.filled).eq(y.filled);
 type Incident = NonNullable<AdlView['incident']>;
 export interface AdlState {
-  arm?: { since: number; job: string; pair: string; identities: Record<string, string>; index: boolean };
+  arm?: { since: number; job: string; pair: string; positions: AdlSnapshot['positions']; index: boolean };
   seen: AdlOrder[];
   event?: AdlOrder;
   incident?: Incident;
@@ -48,13 +48,13 @@ export function armAdl(s: Ledger, snapshot: AdlSnapshot, now: number) {
   requireOwned(s, snapshot.account, now);
   if (s.job!.status === 'review' || s.job!.status === 'paused' || s.job!.stopRequested ||
       s.adl?.incident?.status === 'checking') throw conflict('请先核清原单和两腿归属持仓');
-  const identities: Record<string, string> = {};
+  const positions: AdlSnapshot['positions'] = {};
   for (const { symbol } of [pair.legA, pair.legB]) {
     const pos = snapshot.positions[symbol];
     if (!pos?.identity || !Number.isSafeInteger(pos.updated) || pos.updated > now) throw conflict('持仓身份或时间不完整，无法开启 ADL 保护');
-    identities[symbol] = pos.identity;
+    positions[symbol] = { ...pos };
   }
-  (s.adl ??= { seen: [] }).arm = { since: now, job: s.job!.id, pair: pairKey(pair), identities,
+  (s.adl ??= { seen: [] }).arm = { since: now, job: s.job!.id, pair: pairKey(pair), positions,
     index: koreaPair(pair) && !!s.rebalance?.config.indexTarget };
 }
 
@@ -116,14 +116,28 @@ export function adlReduction(pair: PairConfig, before: Ledger, after: Ledger, ev
   return { target, side, qty: qty.toFixed(), price: worst.toFixed(), exact: qty.mul(div).eq(gap) };
 }
 
+class PositionLag extends Error {}
 function validatePositions(arm: NonNullable<AdlState['arm']>, snapshot: AdlSnapshot, expected: Ledger,
-  symbol: string, at: number, now: number) {
-  requireOwned(expected, snapshot.account, now);
-  for (const [key, identity] of Object.entries(arm.identities)) {
+  symbol: string, at: number, now: number, before?: Ledger) {
+  for (const [key, previous] of Object.entries(arm.positions)) {
     const pos = snapshot.positions[key];
-    if (!pos || pos.identity !== identity || !Number.isSafeInteger(pos.updated) || pos.updated > now ||
-        (key === symbol && pos.updated < at)) throw conflict('仓位身份或成交时间待核');
+    if (!pos || pos.identity !== previous.identity || !Number.isSafeInteger(pos.updated) ||
+        pos.updated < previous.updated || pos.updated > now) {
+      throw conflict('仓位身份或成交时间待核');
+    }
   }
+  const changed = snapshot.positions[symbol];
+  if (!changed) throw conflict('仓位身份或成交时间待核');
+  if (changed.updated < at) {
+    // A retry is allowed only for the unchanged, pre-event account. Never
+    // discard a contradictory identity, order or different position delta.
+    if (before) {
+      requireOwned(before, snapshot.account, now);
+      throw new PositionLag();
+    }
+    throw conflict('仓位尚未反映成交');
+  }
+  requireOwned(expected, snapshot.account, now);
 }
 
 export async function protectAdl(rt: Runtime, checkClose: (pair: PairConfig) => void) {
@@ -135,6 +149,8 @@ export async function protectAdl(rt: Runtime, checkClose: (pair: PairConfig) => 
     if (rt.stopping() || rt.killFence?.() !== fence || book.blocked || now() - event.at >= 60_000 ||
         event.at > now() || event.created <= arm.since || book.state.adl?.arm?.since !== arm.since ||
         book.state.adl.event?.id !== event.id ||
+        !book.state.activePair || pairKey(book.state.activePair) !== arm.pair ||
+        (koreaPair(book.state.activePair) && !!book.state.rebalance?.config.indexTarget !== arm.index) ||
         before.bindingVersion !== book.state.bindingVersion) throw conflict('ADL 授权已变化');
   };
   guard();
@@ -150,7 +166,7 @@ export async function protectAdl(rt: Runtime, checkClose: (pair: PairConfig) => 
       base.abs().lt(event.filled)) throw conflict('ADL 与本地归属不符');
   setOwnedSymbol(after, event.symbol, base.plus(base.gt(0) ? new D(event.filled).neg() : event.filled).toFixed());
   const first = await api.adlAccount!();
-  validatePositions(arm, first, after, event.symbol, event.at, now());
+  validatePositions(arm, first, after, event.symbol, event.at, now(), before);
   await rt.pause(300);
   guard();
   const to = now();
@@ -161,7 +177,7 @@ export async function protectAdl(rt: Runtime, checkClose: (pair: PairConfig) => 
   const [snapshot, quotes] = await Promise.all([api.adlAccount!(), rt.market.readPair!(pair, true)]);
   const check = () => {
     guard();
-    validatePositions(arm, snapshot, after, event.symbol, event.at, now());
+    validatePositions({ ...arm, positions: first.positions }, snapshot, after, event.symbol, event.at, now());
     if (snapshot.account.at - first.account.at < 250) throw conflict('双读间隔不足');
     checkClose(pair);
     return adlReduction(pair, before, after, event, snapshot.account, quotes, rt.market, now(), arm.index);
@@ -212,8 +228,9 @@ export async function protectAdl(rt: Runtime, checkClose: (pair: PairConfig) => 
   if (result?.reduced !== qty || !plan.exact) return;
   const post = await api.adlAccount!();
   const settled = book.state.adl!;
-  validatePositions(arm, post, book.state, event.symbol, event.at, now());
-  validatePositions(arm, post, book.state, target.symbol, settled.fillAt!, now());
+  const prior = { ...arm, positions: snapshot.positions };
+  validatePositions(prior, post, book.state, event.symbol, event.at, now());
+  validatePositions(prior, post, book.state, target.symbol, settled.fillAt!, now());
   guard();
   if (settled.event?.id === event.id && settled.incident?.status === 'review' && settled.fillAt) {
     book.update(s => {
@@ -223,6 +240,7 @@ export async function protectAdl(rt: Runtime, checkClose: (pair: PairConfig) => 
         s.rebalance.lastResult.message = s.adl!.incident!.message;
       }
       if (isFlat(s.owned, s.ownedBySymbol)) delete s.adl!.arm;
+      else for (const key of Object.keys(arm.positions)) s.adl!.arm!.positions[key] = { ...post.positions[key]! };
     });
   }
 }
@@ -236,6 +254,13 @@ export function createAdlMonitor(rt: Runtime, interrupt: () => void, storageFail
   let nextAttempt = 0;
   const key = () => book.state.bindingVersion + ':' + book.state.job?.id;
   const symbols = () => activeOwnedSymbols(book.state);
+  // A fill and the ADL that follows it may reach us in reverse order.
+  const monitored = () => {
+    const s = book.state, owned = symbols();
+    if (!s.job || (!s.inBatch && s.job.status !== 'running')) return owned;
+    const p = resolvePair(s.job.plan);
+    return [...new Set([...owned, p.legA.symbol, p.legB.symbol])];
+  };
   function alert(id: string, message: string) {
     try { notify?.('cx-adl-' + book.state.bindingVersion + '-' + id, '【CrossEx ADL】' + message); }
     catch { /* 页面和账本仍保留处置结果 */ }
@@ -250,12 +275,19 @@ export function createAdlMonitor(rt: Runtime, interrupt: () => void, storageFail
     }
   }
   function suspend(message: string) {
-    if (book.state.job?.status === 'running' || book.state.rebalance?.config.enabled) book.update(s => stopAdding(s, message));
-    interrupt();
+    if (book.state.job?.status === 'running' || book.state.rebalance?.config.enabled || book.state.adl?.arm) {
+      book.update(s => {
+        stopAdding(s, message);
+        s.adl ??= { seen: [] };
+        disarmAdl(s, message);
+        s.notice = message;
+      });
+      interrupt();
+    }
   }
   function observe(list: AdlOrder[]) {
     const s = book.state, prior = s.adl, job = s.job;
-    const owned = symbols();
+    const owned = monitored();
     const relevant = list.filter(o => owned.includes(o.symbol) && o.created >= (job?.createdAt ?? 0));
     const unseen = relevant.filter(o => !prior?.seen.some(old => sameOrder(old, o)));
     if (!unseen.length) return;
@@ -287,15 +319,16 @@ export function createAdlMonitor(rt: Runtime, interrupt: () => void, storageFail
   }
   async function scan() {
     const start = now(), source = key(), targets = symbols();
-    if (rt.stopping() || book.blocked || !book.state.binding || !targets.length) return;
+    if (rt.stopping() || book.blocked || !book.state.binding || !monitored().length) return;
     const current = () => !rt.stopping() && !book.blocked && key() === source;
     if (scope !== source) { checkedAt = rankAt = null; ranks = []; scope = source; }
     async function readOrders() {
       let list: AdlOrder[];
       try { list = await rt.client().adlOrders!(start - DAY, start); }
-      catch {
+      catch (error) {
         if (current()) {
           checkedAt = null;
+          if (error instanceof AccountDataError) suspend('ADL 委托证据不完整，已停止自动处理，请核查原号');
           alert('history-' + Math.floor(start / 300000), '成交监测中断，请检查专户和历史委托');
         }
         return;
@@ -335,11 +368,14 @@ export function createAdlMonitor(rt: Runtime, interrupt: () => void, storageFail
     const event = book.state.adl!.event!;
     book.update(s => { s.adl!.attempts = (s.adl!.attempts ?? 0) + 1; });
     try { await protectAdl(rt, checkClose); }
-    catch {
-      // Never retry a submitted order. Only a missing preflight proof gets another look.
+    catch (error) {
+      // A stale snapshot cannot erase an earlier veto, even if the replica catches up later.
       const adl = book.state.adl!;
       if (adl.incident?.status === 'checking') {
-        if ((adl.attempts ?? 0) < 3 && adl.arm && !rt.stopping()) { nextAttempt = now() + 2000; return; }
+        if (error instanceof PositionLag && (adl.attempts ?? 0) < 3 && adl.arm && !rt.stopping()) {
+          nextAttempt = now() + 2000;
+          return;
+        }
         book.update(s => disarmAdl(s, '原单、归属、实仓或盘口未核清，未发保护单，请人工核对'));
       }
     }
@@ -351,8 +387,18 @@ export function createAdlMonitor(rt: Runtime, interrupt: () => void, storageFail
     }
   }
   return { poll, view, delay, execute, drain: () => flight,
-    pushed() {
-      try { suspend('收到 ADL 推送，停止追加并核查原号'); }
+    pushed(row: Record<string, unknown>) {
+      if (typeof row.symbol !== 'string' || !monitored().includes(row.symbol)) return;
+      try {
+        let event: AdlOrder;
+        try { event = parseAdlOrder(row, book.state.binding!.uid); }
+        catch {
+          suspend('收到未核实的 ADL 推送，已停止自动处理，请核查原号');
+          alert('push-' + Math.floor(now() / 300000), 'ADL 推送字段不完整，请核实原单与敞口');
+          return;
+        }
+        observe([event]);
+      }
       catch { storageFailure(); }
       void poll().catch(storageFailure);
     },

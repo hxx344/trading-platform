@@ -3266,6 +3266,13 @@ test('CrossEx ADL 逐腿排名、实盘授权、停用和异常提醒，1280 / 3
   await button('确认开启实盘保护').click();
   await button('停用 ADL 自动只减').waitFor();
   assert.equal((await service.state('BINANCE')).adl.enabled, true);
+  service.preemptInFlight();
+  await button('开启 ADL 自动只减').waitFor();
+  assert.equal(await page.getByText('已开启当前持仓的 ADL 自动只减', { exact: false }).count(), 0);
+  await service.pollAdl();
+  await button('开启 ADL 自动只减').click();
+  await button('确认开启实盘保护').click();
+  await button('停用 ADL 自动只减').waitFor();
   await page.setViewportSize(mobile);
   await button('停用 ADL 自动只减').click();
   await button('确认停用').click();

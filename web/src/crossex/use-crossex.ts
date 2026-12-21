@@ -266,7 +266,8 @@ export function useCrossEx(onExpired: () => void, retired: boolean, showHistory 
           : operation === 'control' && isMakerMode(job?.plan.mode) &&
             body.action !== 'reconcile' && body.action !== 'resolve-conflict' && body.action !== 'handoff-conflict';
         setBanner({ tone: 'info', text: result.state === 'submitted' ? result.value.message : confirmedDomainTrade(result.requestId),
-          untilRevisionChanges: operation === 'leverage' || operation === 'settle-leverage' || makerChange ? state?.revision : undefined });
+          untilRevisionChanges: operation === 'leverage' || operation === 'settle-leverage' || makerChange ||
+            (operation === 'rebalance-config' && (body.config as { adl?: boolean })?.adl !== undefined) ? state?.revision : undefined });
       }
     } catch (error) {
       const stepUpRefusal = confirmedStepUpRefusal(sent, stepUp, error);
@@ -467,6 +468,8 @@ export function useCrossEx(onExpired: () => void, retired: boolean, showHistory 
     const positionVersion = account?.positionVersion;
     const message = [
       formatPairLabel(pair),
+      enable && pair.ratioMode === 'notional' ? (koreaPair(pair) && state.rebalance?.config.indexTarget
+        ? '按指数价计算目标数量。变更计价方式需重新授权。' : '按两腿标记价折算名义敞口。变更计价方式需重新授权。') : '',
       enable ? '确认 ADL 成交、原单和双腿持仓后，只对多余的一腿发送一笔限价 IOC。按对手一档最多滑点 10 bp，数量不超过本次减仓对应的缺口。'
         : '停用后仍监测 ADL。在途委托仍须核对。',
       enable ? '不补仓。未足额成交需人工处理。更换任务、主动暂停、急停或重启会撤销授权。' : '',

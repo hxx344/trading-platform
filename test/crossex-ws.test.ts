@@ -11,6 +11,7 @@ import { D } from '../src/crossex/guards.ts';
 import { analyzeCrossExHistory } from '../src/crossex/history.ts';
 import { conflict, flat, venues, type Ledger } from '../src/crossex/ledger.ts';
 import { createMarket } from '../src/crossex/market.ts';
+import { pairKey } from '../src/crossex/pair.ts';
 import { executionPrices } from '../src/crossex/maker-market.ts';
 import { openCrossEx, type Operation, type ServiceOptions } from '../src/crossex/service.ts';
 import type { LegacyVenue, Plan, Venue } from '../src/crossex/types.ts';
@@ -286,6 +287,11 @@ async function exchange(t: TestContext, commits?: number[], extraOptions?: Parti
       [symbol(v), flags.trackRisk === 'leverage' && v === 'BINANCE' ? '5' : '10'])));
     if (path === 'open_orders') return json(hooks.openOrders(orders.filter(o => o.state === 'OPEN' || o.state === 'PARTIALLY_FILLED')),
       { headers: hooks.openHeaders });
+    if (path === 'adl_rank') return json([{ user_id: uid, symbol: url.searchParams.get('symbol'),
+      crossex_adl_rank: '5', exchange_adl_rank: '1' }]);
+    if (path === 'history_orders' && url.searchParams.get('attributes') === 'ADL') {
+      return json(orders.filter(o => o.attribute === 'ADL'));
+    }
     if (path === 'history_orders' || path === 'history_trades') return json([]);
     if (path.startsWith('orders/')) {
       const o = byId(path.slice(7));
@@ -6565,4 +6571,88 @@ test('CrossEx 执行行情按所拆频道，Gate 与 OKX 张数各自转股，�
   ws.push({ event: 'update', channel: 'order_book_1', result: { s: watch[2], ts: Date.now(),
     b: [['10', '1'], ['9', '1']], a: [['11', '1']] } });
   assert.equal(ws.readyState, 3);
+});
+
+test('ADL 跨批推送立即暂停，签名历史和原号核查后，保护单发出前已落库且重复推送不重发', async t => {
+  const f = await exchange(t, undefined, { pause: async ms => { if (ms === 300) await delay(ms); } });
+  await f.start({ qty: '20' });
+  await f.tick();
+  await f.service.pollAdl();
+  const state = await f.state();
+  await f.service.command('rebalance-config', { requestId: randomUUID(), confirm: true, bindingVersion: state.bindingVersion,
+    revision: state.revision, config: { adl: true, pair: pairKey(state.ownedPair!), positionVersion: state.account!.positionVersion } }, 'session');
+  await delay(15);
+  const at = String(Date.now());
+  const adl = { ...f.orders[0]!, attribute: 'ADL', order_id: '822', text: '', side: 'SELL', qty: '4.0',
+    executed_qty: '4', executed_avg_price: '9.98', state: 'FILLED', update_time: at, create_time: at };
+  f.orders.push(adl);
+  f.qty.GATE = '6';
+  let persisted: Ledger | undefined;
+  f.flags.onIoc = o => { persisted = f.ledger(); f.fill(o, o.qty); };
+  f.push('order', adl);
+  assert.equal(f.ledger().job?.status, 'paused');
+  await f.service.pollAdl();
+  const result = await f.tick();
+  assert.equal(result.adl?.incident?.status, 'done', JSON.stringify(result.adl));
+  assert.equal(persisted?.owned.GATE, '6');
+  assert.equal(persisted?.owned.BINANCE, '-10');
+  assert.equal(persisted?.rebalance?.pending?.intent.text, f.orders.at(-1)?.text);
+  assert.equal(persisted?.rebalance?.pending?.adlOrderId, '822');
+  assert.equal(f.orders.at(-1)?.reduce_only, 'true');
+  assert.deepEqual(f.qty, { GATE: '6', BINANCE: '-6', OKX: '0' });
+  assert.ok(f.rest.includes('GET orders/822'));
+  await f.service.pollAdl();
+  await f.tick();
+  assert.equal(f.rest.filter(x => x === 'POST orders').length, 1);
+});
+
+test('ADL 私有推送先于历史，重复终态幂等，双侧成交或同号累计上调均撤销自动只减', async t => {
+  for (const scenario of ['replay', 'opposite', 'changed', 'incomplete']) {
+    const f = await exchange(t, undefined, { pause: async ms => { if (ms === 300) await delay(ms); } });
+    await f.start({ qty: '20' });
+    await f.tick();
+    await f.service.pollAdl();
+    const state = await f.state();
+    await f.service.command('rebalance-config', { requestId: randomUUID(), confirm: true, bindingVersion: state.bindingVersion,
+      revision: state.revision, config: { adl: true, pair: pairKey(state.ownedPair!), positionVersion: state.account!.positionVersion } }, 'session');
+    await delay(15);
+    const at = String(Date.now());
+    const event = { ...f.orders[0]!, attribute: 'ADL', order_id: '824', text: '', side: 'SELL', qty: '4',
+      executed_qty: '4', executed_avg_price: '9.98', state: 'FILLED', update_time: at, create_time: at };
+    f.qty.GATE = '6';
+    f.push('order', event);
+    const second = scenario === 'replay' ? { executed_qty: '4.000' } : scenario === 'opposite'
+      ? { order_id: '825', exchange_type: 'BINANCE', symbol: symbol('BINANCE'), side: 'BUY' }
+      : scenario === 'changed' ? { qty: '5', executed_qty: '5' } : { order_id: '' };
+    f.push('order', { ...event, ...second });
+    f.orders.push(event);
+    await f.service.pollAdl();
+    await f.service.pollAdl();
+    await f.service.tick();
+    assert.equal(f.rest.filter(v => v === 'POST orders').length, scenario === 'replay' ? 1 : 0, scenario);
+    if (scenario !== 'replay') {
+      assert.equal(f.ledger().adl?.arm, undefined);
+      assert.equal(f.ledger().adl?.incident?.status, 'review');
+    }
+  }
+});
+
+test('ADL 先于第一笔 Maker 成交回报时，原挂单查撤仍可用且不新增对冲', async t => {
+  const f = await exchange(t);
+  await f.start({ qty: '20' });
+  f.flags.onMaker = original => {
+    const at = String(Date.now());
+    const adl = { ...original, attribute: 'ADL', order_id: '901', text: '', side: 'SELL', qty: '4',
+      executed_qty: '4', executed_avg_price: '9.98', state: 'FILLED', update_time: at, create_time: at };
+    f.orders.push(adl);
+    f.push('order', adl);
+    f.fill(original, '4');
+    f.qty.GATE = '0';
+  };
+  await f.service.tick();
+  const ledger = f.ledger();
+  assert.equal(ledger.adl?.event?.id, '901');
+  assert.notEqual(ledger.job?.status, 'running');
+  assert.equal(f.orders.filter(o => o.attribute === 'COMMON').length, 1);
+  assert.ok(f.flags.cancels || f.rest.some(x => x.startsWith('DELETE orders/')));
 });

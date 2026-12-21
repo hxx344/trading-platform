@@ -1316,16 +1316,124 @@ for (const conflict of [false, true]) {
   });
 }
 
-for (const failure of ['network', 'field', 'during', 'delayed-debt', 'low', 'expired', 'stop', 'filtered', 'held']) {
+for (const done of ['0', '10']) {
+  test('KORU 继续后自动复查必须核对最近的零成交原号 ' + done, async t => {
+    t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
+    const f = await exchange(t);
+    const id = await f.start({ qty: '30' });
+    if (done === '10') {
+      await f.service.tick();
+      t.mock.timers.tick(1200);
+      f.publish('GATE'); f.publish('BINANCE');
+    }
+    let pause: Promise<unknown> | undefined;
+    f.flags.onMaker = o => { f.push('order', o); pause = f.pause(id); };
+    await f.service.tick();
+    await pause;
+    const last = f.orders.at(-1)!;
+    const count = f.orders.length;
+    assert.equal(last.state, 'CANCELLED');
+    assert.equal(f.ledger().job!.done, done);
+    f.restart();
+    await f.resume(id, done === '0' ? '30' : '20');
+    f.flags.onMaker = o => f.fill(o, o.qty);
+    f.hooks.restAssets = () => { f.hooks.restAssets = r => [r]; return []; };
+    await f.service.tick();
+    assert.match(f.ledger().job!.message, /自动复查/);
+    let checked = false;
+    f.hooks.lookupReply = o => {
+      if (o !== last) return o;
+      checked = true;
+      return { ...o, state: 'OPEN' };
+    };
+    t.mock.timers.tick(1200);
+    f.publish('GATE'); f.publish('BINANCE');
+    await f.service.tick();
+    assert.ok(checked, f.ledger().job!.message);
+    assert.equal(f.ledger().job!.status, 'paused');
+    assert.equal(f.orders.length, count);
+  });
+}
+
+for (const change of ['cash', 'debt', 'upnl', 'before-hedge', 'negative']) {
+  test('KORU 全户折算风险不能被同量旧价或后来的好价覆盖 ' + change, async t => {
+    t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
+    const f = await exchange(t);
+    const hedge = change === 'before-hedge';
+    f.flags.initial = '20';
+    f.hooks.restAssets = poolRows;
+    await f.start({ qty: '20' });
+    const adverse = () => {
+      if (change === 'negative') f.push('asset', { ...usdcCash, coin: 'BTC', balance: '-1', available_balance: '-1',
+        equity: '0', upnl: '0', liability: undefined, price: '100000' });
+      else if (change === 'upnl') f.push('asset', { ...poolRows(f.asset())[1], upnl: '-99979', equity: undefined });
+      else if (change === 'debt') f.push('asset', { ...usdcDebt, price: '5' });
+      else f.push('asset', { ...usdcCash, price: '0.1' });
+      f.push('asset', change === 'debt' ? usdcDebt : usdcCash);
+    };
+    if (hedge) {
+      f.flags.onMaker = o => { f.fill(o, o.qty); f.flags.margin = '21'; adverse(); };
+    } else {
+      await f.service.tick();
+      assert.equal(f.ledger().job?.done, '10');
+      f.flags.margin = '45';
+      adverse();
+      t.mock.timers.tick(1200);
+      f.publish('GATE'); f.publish('BINANCE');
+    }
+    await f.service.tick();
+    const job = f.ledger().job!;
+    assert.equal(f.orders.length, hedge ? 1 : 2, job.message);
+    assert.match(job.status, /^(paused|review)$/);
+    assert.match(job.message, change === 'negative' ? /BTC.*liability/ : /保证金|额度/);
+  });
+}
+
+for (const when of ['early-zero', 'late-loss', 'late-zero', 'early-gap']) {
+  test('KORU 跨所保证金首读与跨批推送 ' + when, async t => {
+    t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
+    const f = await exchange(t);
+    f.flags.initial = '20';
+    f.hooks.restAssets = poolRows;
+    const zero = { ...zeroUsdc, exchange_type: 'GATE' };
+    await f.start({ qty: '20' });
+    if (when.startsWith('early')) f.hooks.onAssetsSubscribed = () =>
+      f.push('asset', when === 'early-zero' ? zero : { ...usdcCash, equity: undefined });
+    else f.flags.onIoc = o => {
+      f.fill(o, o.qty);
+      f.push('asset', when === 'late-zero' ? zero : { ...poolRows(f.asset())[1], upnl: '-99979', equity: '1' });
+    };
+    await f.service.tick();
+    if (when === 'early-gap') {
+      assert.equal(f.orders.length, 2);
+      const record = f.ledger().job!.pushChecks?.find(c => c.reason.includes('equity 缺失'));
+      assert.match(record?.result ?? '', /核实/);
+      return;
+    }
+    t.mock.timers.tick(5000);
+    f.publish('GATE'); f.publish('BINANCE');
+    await f.service.tick();
+    const job = f.ledger().job!;
+    assert.equal(f.orders.length, when === 'early-zero' ? 0 : 2, job.message);
+    assert.match(job.message, /保证金|资产推送/);
+  });
+}
+
+for (const failure of ['network', 'field', 'rest-filled', 'during', 'delayed-debt', 'low', 'expired', 'stop', 'filtered', 'held', 'active']) {
   test('KORU 跨所保证金对冲前补读 ' + failure, { timeout: 8000 }, async t => {
     t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
     const f = await exchange(t);
     const id = await f.start({ qty: '20' });
     f.flags.initial = '20';
+    if (failure === 'rest-filled') f.flags.skipPush = 'POC';
     f.hooks.restAssets = poolRows;
     let reads = 0, control: Promise<unknown> | undefined;
     f.flags.onMaker = o => {
       f.fill(o, o.qty);
+      if (failure === 'active') {
+        let lists = 0;
+        f.hooks.openOrders = active => ++lists === 2 ? [{ ...o, state: 'OPEN', executed_qty: '0', executed_avg_price: '0' }] : active;
+      }
       if (failure === 'delayed-debt') f.push('asset', usdcDebt);
       if (failure === 'filtered') f.hooks.openHeaders = { 'x-pagination-total': '1' };
       f.hooks.beforeAccount = async () => {
@@ -1348,7 +1456,7 @@ for (const failure of ['network', 'field', 'during', 'delayed-debt', 'low', 'exp
     await f.service.tick();
     await control;
     const job = f.ledger().job!;
-    const ok = ['network', 'field', 'during', 'delayed-debt'].includes(failure);
+    const ok = ['network', 'field', 'rest-filled', 'during', 'delayed-debt'].includes(failure);
     assert.deepEqual(f.orders.map(o => o.type), ok ? ['LIMIT', 'MARKET'] : ['LIMIT'], job.message);
     assert.equal(job.done, ok ? '10' : '0');
     if (ok) {
@@ -1356,7 +1464,10 @@ for (const failure of ['network', 'field', 'during', 'delayed-debt', 'low', 'exp
       assert.ok(reads >= 2);
       assert.match(JSON.stringify(job.pushChecks), /对冲前账户补读通过/);
     } else assert.match(job.status, /^(review|paused|stopped)$/);
-    if (failure === 'held') assert.ok(reads >= 3 && reads <= 4);
+    if (failure === 'held') {
+      assert.ok(reads >= 3 && reads <= 4);
+      for (const check of job.pushChecks ?? []) assert.match(check.result, /中止|未通过|停止/);
+    }
     assert.doesNotMatch(JSON.stringify(job.pushChecks), /offline-private|fictional/);
   });
 }

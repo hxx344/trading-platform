@@ -1048,7 +1048,7 @@ export async function executeBatch(runtime: Runtime): Promise<HedgeTickOutcome> 
       if (!link || !checkAssets || !unchanged()) throw conflict('挂单前专户状态有变化，请重新核对');
       const group = link.lastGroup.length ? link.lastGroup : settledMakerGroup(job);
       if (group.length) await recheckMakerGroup(api, group, true);
-      else if (new D(job.done).gt(0)) throw conflict('挂单前专户状态有变化，请重新核对');
+      else if (new D(job.done).gt(0) || job.lastOrders.length) throw conflict('挂单前专户状态有变化，请重新核对');
       if (!sameJob()) return {};
       requireWindow();
     }
@@ -1079,7 +1079,7 @@ export async function executeBatch(runtime: Runtime): Promise<HedgeTickOutcome> 
     if (link) verifyReconnectedPositions(link, account);
     requireWindow();
     const base = job.startOwned ?? '0';
-    const pendingAsset = checkAssets ? checkAssetFeed(link, account, assetRead) : undefined;
+    const pendingAsset = checkAssets ? checkAssetFeed(link, account, assetRead, book) : undefined;
     requirePlan(book.state, account, plan, now(), job.done, base);
     if (checkAssets) {
       const meta = makerBase(account);

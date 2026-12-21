@@ -1,8 +1,9 @@
 import type Decimal from '../vendor/decimal.mjs';
-import { assetEvidence, assetLabel, classify, cleanMakerFields, cleanMakerReport, completeOpenOrderList, inspectAuxiliary, inspectPoolRow,
+import { AssetDecimal, assetEvidence, assetLabel, classify, cleanMakerFields, cleanMakerReport, completeOpenOrderList, inspectAuxiliary, inspectPoolRow,
   makerBase, pooledRow, POST_ONLY_REJECTION, primaryAssetLimits, pushedOrder, verifiedAssets, type AssetEvidence } from './client.ts';
 import { capturePush, FULL_FILL_TIME_SKEW_MS, validateReport, watchEvidence } from './evidence.ts';
 import { D } from './guards.ts';
+import { logCheck } from './open-retry.ts';
 import { conflict, venues, type Book, type PendingEvidence } from './ledger.ts';
 import type { Market, Quote } from './market.ts';
 import { intentSymbol, isLegacyKoruPair, isLegacyVenue, legacyKoruSymbol, resolvePair, splitKoruOpen } from './pair.ts';
@@ -74,6 +75,8 @@ function inspectPrimaryPush(row: Row) {
 type AssetNotice = { at: number; reason: string; retryable: boolean };
 type AssetFeed = {
   pending: Map<string, AssetEvidence>;
+  zeros: Map<string, string>;
+  limits: Map<string, AssetEvidence>;
   exposed?: Set<string>;
   gap?: AssetNotice;
   version: number;
@@ -84,18 +87,22 @@ type AssetFeed = {
 // spending authority, never replace the account-wide margin calculation.
 function observePool(feed: AssetFeed, row: Row, uid: string) {
   const value = assetEvidence(row);
-  if (row.coin !== 'USDT' && !feed.exposed?.has(value.key) && !feed.pending.has(value.key) && !inspectAuxiliary(row, uid)) return;
+  if (row.coin !== 'USDT' && !feed.exposed?.has(value.key) && !feed.pending.has(value.key) && !inspectAuxiliary(row, uid)) {
+    if (feed.zeros.size >= 128 && !feed.zeros.has(value.key)) return { reason: '资产推送场所和币种数量超过核验上限', retryable: false };
+    feed.zeros.set(value.key, value.label);
+    return;
+  }
   const issue = inspectPoolRow(row, uid);
   if (issue && !issue.retryable) {
     const field = row.coin === 'USDT' && issue.reason.includes('liability 非零') ? 'liability 非零' : 'coin';
     return { ...issue, reason: '资产推送 asset.' + field + ' ' + value.label + '，' + issue.reason };
   }
   if (issue) feed.gap ??= { ...issue, at: Date.now(), reason: '资产推送 asset.coin ' + value.label + '，' + issue.reason };
-  if (!feed.pending.has(value.key) && feed.pending.size >= 128) {
+  if (!feed.pending.has(value.key) && !feed.limits.has(value.key) && feed.pending.size + feed.limits.size >= 128) {
     return { reason: '资产推送场所和币种数量超过核验上限', retryable: false };
   }
   if (row.coin !== 'USDT' || pooledRow(row)) feed.pooled = true;
-  const prior = feed.pending.get(value.key);
+  const prior = feed.pending.get(value.key) ?? feed.limits.get(value.key);
   // A missing field cannot erase a liability that has not yet reached REST.
   if (prior) {
     if (prior.debt !== undefined) value.debt = D.max(prior.debt, value.debt ?? 0).toFixed();
@@ -105,44 +112,66 @@ function observePool(feed: AssetFeed, row: Row, uid: string) {
     value.initial = D.max(prior.initial, value.initial).toFixed();
     value.maintenance = D.max(prior.maintenance, value.maintenance).toFixed();
     if (prior.price !== undefined) value.price = D.max(prior.price, value.price ?? prior.price).toFixed();
+    if (prior.lowPrice !== undefined) value.lowPrice = D.min(prior.lowPrice, value.lowPrice ?? prior.lowPrice).toFixed();
     if (value.debt === prior.debt && value.balance === prior.balance && value.available === prior.available &&
-        value.initial === prior.initial && value.maintenance === prior.maintenance && value.price === prior.price && value.equity === prior.equity) return;
+        value.initial === prior.initial && value.maintenance === prior.maintenance && value.price === prior.price &&
+        value.lowPrice === prior.lowPrice && value.equity === prior.equity) return;
   }
+  feed.limits.delete(value.key);
   feed.pending.set(value.key, value);
   feed.version++;
 }
 
-export function checkAssetFeed(link: MakerLink, a: Account, before?: number) {
+export function checkAssetFeed(link: MakerLink, a: Account, before: number | undefined, book: Book) {
   const feed = link.assetFeed, meta = makerBase(a);
   if (!feed || !meta || meta.assetIssue) return;
   if (before !== undefined && before !== feed.version) return '读取期间专户资产已更新';
-  let loss = new D(0), extra = new D(0), upkeep = new D(0);
-  for (const [key, pushed] of feed.pending) {
+  for (const [key, label] of feed.zeros) {
+    const row = meta.assets.get(key);
+    if (row && [row.equity, row.balance, row.available].some(n => n && new AssetDecimal(n).gt(0))) {
+      return '资产推送 ' + label + ' 余额已归零，accounts.assets 仍显示正余额';
+    }
+  }
+  let loss = new AssetDecimal(0), extra = new AssetDecimal(0), upkeep = new AssetDecimal(0);
+  const uncovered = new Map<string, AssetEvidence>();
+  for (const [key, pushed] of [...feed.pending, ...feed.limits]) {
     const current = meta.assets.get(key);
     const field = !current ? '资产行' :
       pushed.debt !== undefined && new D(pushed.debt).gt(current.debt ?? 0) ? 'liability' :
       pushed.available !== undefined && (current.available === undefined || new D(pushed.available).lt(current.available)) ? 'available_balance' :
       pushed.balance !== undefined && (current.balance === undefined || new D(pushed.balance).lt(current.balance)) ? 'balance' : '';
-    if (field) return '资产推送 ' + pushed.label + ' ' + field + ' 尚未由 accounts.assets 核实';
+    if (field) return (feed.gap ? feed.gap.reason + '，' : '') + '资产推送 ' + pushed.label + ' ' + field + ' 尚未由 accounts.assets 核实';
     if (!current) continue;
     // Mark and PnL may change between frames. Retain the adverse difference
     // without requiring perpetual exact equality or granting any credit.
-    const price = D.max(pushed.price ?? 0, current.price ?? 0);
-    if (pushed.equity !== undefined && current.equity !== undefined) {
-      loss = loss.plus(D.max(0, new D(current.equity).minus(pushed.equity)).times(price));
-    }
-    extra = extra.plus(D.max(0, new D(pushed.initial).minus(current.initial)).times(price));
-    upkeep = upkeep.plus(D.max(0, new D(pushed.maintenance).minus(current.maintenance)).times(price));
+    const px = new AssetDecimal(current.price ?? 0);
+    const high = AssetDecimal.max(pushed.price ?? px, px);
+    const low = AssetDecimal.min(pushed.lowPrice ?? px, px);
+    const net = AssetDecimal.min(pushed.equity ?? current.equity ?? 0, current.equity ?? 0);
+    const drop = px.times(current.equity ?? 0).minus(net.times(net.lt(0) ? high : low));
+    const im = high.times(AssetDecimal.max(current.initial, pushed.initial)).minus(px.times(current.initial));
+    const mm = high.times(AssetDecimal.max(current.maintenance, pushed.maintenance)).minus(px.times(current.maintenance));
+    if (drop.gt(0) || im.gt(0) || mm.gt(0)) uncovered.set(key, pushed);
+    loss = loss.plus(drop);
+    extra = extra.plus(im);
+    upkeep = upkeep.plus(mm);
   }
-  if (feed.pending.size) {
-    const equity = new D(a.equity).minus(loss);
-    const cap = D.min(new D(a.available).minus(loss).minus(extra), equity.minus(a.initialMargin).minus(extra));
-    if (a.maintenanceMargin === undefined || equity.lte(new D(a.maintenanceMargin).plus(upkeep)) || cap.lte(0)) {
-      a.openBlocked ||= '资产推送收紧后专户保证金不足';
+  if (uncovered.size) {
+    const equity = new AssetDecimal(meta.equityLimit).minus(loss);
+    const cap = AssetDecimal.min(new AssetDecimal(a.available).minus(loss).minus(extra), equity.minus(a.initialMargin).minus(extra));
+    if (equity.lte(new AssetDecimal(meta.maintenanceFloor).plus(upkeep)) || cap.lte(0)) {
+      a.openBlocked ||= '资产推送收紧后专户保证金不足，' + [...uncovered.values()].map(v => v.label).slice(0, 6).join('、');
     }
-    a.available = D.max(0, cap).toFixed();
+    a.available = AssetDecimal.max(0, cap).toFixed();
+    meta.singleUsdt = false;
   }
+  const gap = feed.gap;
+  if (gap && !book.blocked && book.state.job?.id === link.job) {
+    book.update(s => logCheck(s.job!, gap.at, gap.reason, a.openBlocked || '已通过 accounts.assets 核实，按收紧后的全户额度检查'));
+  }
+  feed.limits = uncovered;
   feed.pending.clear();
+  feed.zeros.clear();
   feed.exposed = new Set([...meta.assets].filter(([, row]) => [row.equity, row.balance, row.debt, row.available]
     .some(value => value && value !== '0')).map(([key]) => key));
   feed.gap = undefined;
@@ -165,7 +194,8 @@ function observeAsset(prior: AssetNotice | undefined, issue: Pick<AssetNotice, '
 
 export async function connectMaker(open: Open, job: string, binding: string, auditUid?: string, prior?: MakerLink): Promise<MakerLink> {
   let link: MakerLink | undefined;
-  const assetFeed = auditUid ? prior?.assetFeed ?? { pending: new Map<string, AssetEvidence>(), version: 0, pooled: false } : undefined;
+  const assetFeed = auditUid ? prior?.assetFeed ?? { pending: new Map<string, AssetEvidence>(), zeros: new Map<string, string>(),
+    limits: new Map<string, AssetEvidence>(), version: 0, pooled: false } : undefined;
   let earlyUpdates = 0, earlyAsset: AssetNotice | undefined;
   const { ws, prices } = await open((channel, row, at) => {
     if (link?.notify) return link.notify(channel, row, at);
@@ -176,7 +206,6 @@ export async function connectMaker(open: Open, job: string, binding: string, aud
       const multi = pooledRow(row) || assetFeed.pooled;
       const risk = !multi && primary && inspectPrimaryPush(row).issue;
       const zero = !primary && !pooledRow(row) ? auxiliaryPush(row, auditUid) : undefined;
-      if (!multi && !primary && !zero) return;
       const issue = risk ? { reason: risk, retryable: false } :
         zero && !zero.retryable ? zero : observePool(assetFeed, row, auditUid);
       if (!issue) return;
@@ -229,12 +258,13 @@ function sameTerminal(a: Order, b: Order) {
 // After a manual resume the retired socket cannot supply lastGroup. Recover
 // only an intact, already settled pair from this job, never from positions.
 export function settledMakerGroup(job: Job) {
-  const gate = job.lastOrders.find(o => o.venue === 'GATE' && new D(o.filled).gt(0));
+  const gate = job.lastOrders.find(o => o.venue === 'GATE');
   const batch = gate && makerBatch(gate.text, gate.tif);
   if (!gate || !batch || batch.mode !== 'maker' || !gate.terminal || gate.reduceOnly || gate.side !== 'BUY' ||
       (gate.status !== 'FILLED' && gate.status !== 'CANCELLED') || new D(gate.filled).gt(job.done) ||
       intentSymbol(gate) !== legacyKoruSymbol('GATE')) return [];
   const hedges = job.lastOrders.filter(o => iocBatch(o.text) === batch.id);
+  if (new D(gate.filled).isZero()) return gate.status === 'CANCELLED' && !hedges.length && gate.average === null ? [gate] : [];
   if (!hedges.length || hedges.some(o => !o.terminal || o.side !== 'SELL' || o.reduceOnly ||
       intentSymbol(o) !== legacyKoruSymbol('BINANCE')) || new Set(hedges.map(o => o.id)).size !== hedges.length) return [];
   return [gate, ...hedges];

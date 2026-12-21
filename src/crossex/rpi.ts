@@ -498,7 +498,7 @@ async function liveAccount(
   if (kind === 'stale-settled') stale(a);
   const meta = makerBase(a);
   if (feed && rt.link?.assetFeed === feed && meta && !meta.assetIssue) {
-    const pending = checkAssetFeed(rt.link, a, beforeAssets);
+    const pending = checkAssetFeed(rt.link, a, beforeAssets, book);
     if (pending) {
       meta.singleUsdt = false;
       meta.assetIssue = { reason: pending, retryable: true };
@@ -714,9 +714,10 @@ export async function executeMaker(rt: Runtime, initialPrice: Pricing, initialGu
     book.update(s => {
       const current = s.job!, history = current.pushChecks ?? [];
       const entry = { at: fault.at, reason: fault.reason, result };
-      if (checking && history[0]?.at === checking.at && history[0].reason === checking.reason) {
-        if (checking === fault) history.shift();
-        else history[0].result = '复查期间出现新异常，已中止';
+      const index = checking ? history.findIndex(c => c.at === checking!.at && c.reason === checking!.reason) : -1;
+      if (index >= 0) {
+        if (checking === fault) history.splice(index, 1);
+        else history[index].result = '复查期间出现新异常，已中止';
       }
       current.pushChecks = [entry, ...history].slice(0, 10);
       if (start) {
@@ -1303,6 +1304,16 @@ export async function executeMaker(rt: Runtime, initialPrice: Pricing, initialGu
     };
 
     let hedgeRechecks = 0;
+    let retry: PushFault | undefined;
+    function finishHedgeRead(result: string) {
+      const entry = retry;
+      if (!entry || book.blocked || book.state.job?.id !== job.id) return;
+      book.update(s => {
+        const note = s.job!.pushChecks?.find(c => c.at === entry.at && c.reason === entry.reason);
+        if (note) note.result = result;
+      });
+      retry = undefined;
+    }
     function requireHedgeRecheck(sending?: string) {
       requireWindow();
       const s = book.state;
@@ -1316,7 +1327,6 @@ export async function executeMaker(rt: Runtime, initialPrice: Pricing, initialGu
       fast?.guard();
     }
     async function readPositions(advanced?: (a: Account) => boolean) {
-      let retry: PushFault | undefined;
       for (let attempt = 0; attempt < 3; attempt++) {
         const version = fast?.revision;
         let missing = '';
@@ -1328,7 +1338,11 @@ export async function executeMaker(rt: Runtime, initialPrice: Pricing, initialGu
           advanced,
           (acc, readStart) => {
             fast?.checkRest(acc, readStart);
+            if (hedgeRechecks && (acc.openOrders.length || !completeOpenOrderList(acc.openOrders))) {
+              throw conflict('对冲补读未核实完整空挂单列表');
+            }
             const issue = inspectAsset(acc, '对冲核仓');
+            if (auditAssets && acc.openBlocked) throw conflict(acc.openBlocked);
             if (issue) {
               if (acc.openBlocked || acc.openOrders.length) throw conflict(issue);
               requireOwned(book.state, acc, now());
@@ -1348,12 +1362,18 @@ export async function executeMaker(rt: Runtime, initialPrice: Pricing, initialGu
           const reason = missing || '对冲核仓缺少账户现场';
           // Never wait with a live maker tail. Only a fully credited fill
           // may re-read missing funds. No place/cancel is retried here.
-          if (!auditAssets || attempt >= 2 || hedgeRechecks >= 2 || !book.evidence.pendingId ||
-              book.state.job?.pending?.text !== maker.text || !new D(book.state.job.makerFilled!).eq(maker.qty)) {
+          const current = book.state.job!;
+          const gate = current.lastOrders.find(o => o.text === maker.text);
+          const settled = gate && settledInBatch.get(gate.id);
+          const confirmed = current.pending ? book.evidence.pendingId && current.pending.text === maker.text :
+            gate && settled && gate.terminal && gate.status === 'FILLED' && sameMaker(maker, gate, gate.id) &&
+            new D(gate.filled).eq(maker.qty) && matchesSettledOpenOrder(gate, settled, now());
+          if (!auditAssets || attempt >= 2 || hedgeRechecks >= 2 || !confirmed || !new D(current.makerFilled!).eq(maker.qty)) {
             noteFailure(retry?.reason ?? reason);
             throw conflict(reason);
           }
           requireHedgeRecheck();
+          finishHedgeRead('对冲前补读未通过，' + reason);
           retry = { at: now(), reason };
           hedgeRechecks++;
           book.update(s => logCheck(s.job!, retry!.at, reason, '对冲前第 ' + hedgeRechecks + ' 次补读全户保证金'));
@@ -1362,12 +1382,7 @@ export async function executeMaker(rt: Runtime, initialPrice: Pricing, initialGu
         }
         if (retry) {
           requireHedgeRecheck();
-          if (version === fast?.revision) {
-            book.update(s => {
-              const entry = s.job!.pushChecks?.find(c => c.at === retry!.at && c.reason === retry!.reason);
-              if (entry) entry.result = '对冲前账户补读通过，重新核对额度和剩余成交';
-            });
-          }
+          if (version === fast?.revision) finishHedgeRead('对冲前账户补读通过，重新核对额度和剩余成交');
         }
         if (version === fast?.revision || more()) return { a, version };
       }
@@ -1901,6 +1916,7 @@ export async function executeMaker(rt: Runtime, initialPrice: Pricing, initialGu
         try { releaseOrderL205(); } catch { /* best effort */ }
         releaseOrderL205 = undefined;
       }
+      finishHedgeRead('对冲前补读已中止，未追加委托');
     }
   }
 

@@ -313,6 +313,35 @@ test('CrossEx 跨所保证金同币跨所、负债与折价采用全户上限，
   assert.match(gap.assetIssue!.reason, /USDC liability 缺失/);
 });
 
+test('CrossEx 全户负余额和负权益不能借字段省略忽略负债', async () => {
+  const cash = { ...auxiliary, exchange_type: 'GATE', price: '1', balance: '100000', available_balance: '100000', equity: '100000' };
+  const base = { ...singleAsset, equity: '0', available_balance: '0' };
+  const negativeBtc = { ...auxiliary, coin: 'BTC', exchange_type: 'GATE', balance: '-1', available_balance: '-1',
+    equity: '0', price: '100000', liability: undefined };
+  const negativeUsdt = { ...base, balance: '-10', equity: '-10', available_balance: '-10' };
+  for (const rows of [[base, cash, negativeBtc], [negativeUsdt, cash]]) {
+    const { assetIssue } = await inspectAssets(rows);
+    assert.equal(assetIssue?.retryable, false);
+    assert.match(assetIssue!.reason, /(USDT|BTC).*liability/);
+  }
+});
+
+test('CrossEx 跨所保证金不得漏检未跟踪合约实仓及非任务场所保证金', async () => {
+  const main = { ...singleAsset, available_balance: '100000' };
+  const cash = { ...auxiliary, exchange_type: 'GATE', price: '1', balance: '10', available_balance: '10', equity: '10' };
+  const expected = { plan: splitMakerPlan, owned: { GATE: '0', BINANCE: '0', OKX: '0' } };
+  for (const symbol of ['OKX_FUTURE_ETH_USDT', 'GATE_FUTURE_ETH_USDT', 'UNKNOWN_FUTURE_ETH_USDT']) {
+    const positions = [{ ...position, symbol, position_qty: '1' }];
+    for (const accounts of [{ ...account, assets: [main, cash] }, new Error('offline')]) {
+      await assert.rejects(fixture({ accounts, positions, open_orders: [] }, undefined, '19').client.account(undefined, expected),
+        (e: unknown) => e instanceof AccountDataError && executionReason(e, '').includes('外部仓位'));
+    }
+  }
+  const foreign = await inspectAssets([{ ...main, exchange_type: 'OKX', upnl: '0', balance: '100000' }, cash]);
+  assert.equal(foreign.assetIssue?.retryable, false);
+  assert.match(foreign.assetIssue!.reason, /非本任务/);
+});
+
 test('CrossEx 逐币核仓 USDT 主行存在余额、未结盈亏或额外借款反证时不得放行', async () => {
   const normal = { ...singleAsset, balance: '100001', upnl: '-1', available_balance: '100001' };
   assert.equal((await inspectAssets([normal, auxiliary])).singleUsdt, true);

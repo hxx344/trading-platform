@@ -550,6 +550,7 @@ export const completeOpenOrderList = (orders: readonly Order[]) => completeOpenO
 const makerBases = new WeakMap<Account, {
   singleUsdt: boolean; assetIssue?: AssetIssue; positions: PositionIds;
   assets: Map<string, AssetEvidence>;
+  equityLimit: string; maintenanceFloor: string;
   positionUpdates: Partial<Record<LegacyVenue, number>>;
   positionsBySymbol: Record<string, [string, string]>;
 }>();
@@ -635,20 +636,25 @@ function parseAccount(at: number, uid: string | undefined, account: unknown, pos
     throw new TerminalOpenOrdersError(user, result.openOrders);
   }
   const { identities, positionUpdates, identitiesBySymbol } =
-    parsePositions(result, positions, user, effectiveAllowed, leverageBySymbol);
+    parsePositions(result, positions, user, effectiveAllowed, leverageBySymbol, auditMaker);
   return completeAccount(result, account, user, initial, maintenance, terminal, identities, positionUpdates, identitiesBySymbol, auditMaker);
 }
 
 type PositionFields = Pick<Account, 'positions' | 'positionsBySymbol' | 'leverage' | 'risks' | 'risksBySymbol' |
   'positionMaxLeverage' | 'positionMaxLeverageBySymbol' | 'positionDetails' | 'positionDetailsBySymbol'>;
 function parsePositions(result: PositionFields, positions: unknown, user: string, effectiveAllowed: ReadonlySet<string>,
-  leverageBySymbol: Record<string, string>) {
+  leverageBySymbol: Record<string, string>, auditMaker = false) {
   const seenSyms = new Set<string>();
   const identities: Partial<Record<LegacyVenue, [string, string]>> = {};
   const positionUpdates: Partial<Record<LegacyVenue, number>> = {};
   const identitiesBySymbol: Record<string, [string, string]> = {};
   for (const row of rows(positions, 9999)) {
     const info = contractInfo(row, user, effectiveAllowed);
+    if (auditMaker && (!info || (info.symbol !== symbol('GATE') && info.symbol !== symbol('BINANCE')))) {
+      checkAccount(usable(() => amount(row.position_qty)) === '0' && [row.position_value, row.isolated_margin,
+        row.initial_margin, row.maintenance_margin, row.upnl].every(value => absent(value) || usable(() => amount(value)) === '0'),
+      '发现非本任务合约或无法核实的外部仓位');
+    }
     if (!info) continue;
     const { venue, symbol: sym } = info;
     const isLegacy = isLegacySym(sym) && isLegacyVenue(venue);
@@ -800,7 +806,7 @@ function rowIssue(conflicts: string[], missing: string[]): AssetIssue | undefine
 
 export type AssetEvidence = {
   key: string; label: string; balance?: string; available?: string; debt?: string; equity?: string;
-  price?: string; initial: string; maintenance: string;
+  price?: string; lowPrice?: string; initial: string; maintenance: string;
 };
 
 // The account is CROSSEX. Its assets are grouped by (exchange_type, coin).
@@ -812,11 +818,17 @@ export function assetEvidence(row: Row): AssetEvidence {
     const value = (source: string) => usable(() => amount(row[source + '_' + kind + '_margin'], 'nonnegative'));
     return new AssetDecimal(value('futures') ?? 0).plus(value('borrowing') ?? 0).toFixed();
   };
+  const price = usable(() => amount(row.price, 'positive'));
+  const balance = usable(() => amount(row.balance)), equity = usable(() => amount(row.equity));
+  const upnl = usable(() => amount(row.upnl));
+  // Derived bounds only tighten push evidence. inspectPoolRow still requires
+  // independent exchange fields before the REST row can authorize spending.
   return {
     key: venue + '/' + coin, label: venue + ' ' + assetLabel(coin),
-    balance: usable(() => amount(row.balance)), available: usable(() => amount(row.available_balance)),
+    balance: balance ?? (equity && upnl ? new AssetDecimal(equity).minus(upnl).toFixed() : undefined),
+    available: usable(() => amount(row.available_balance)),
     debt: usable(() => amount(row.liability, 'nonnegative')),
-    price: usable(() => amount(row.price, 'positive')), equity: usable(() => amount(row.equity)),
+    price, lowPrice: price, equity: equity ?? (balance && upnl ? new AssetDecimal(balance).plus(upnl).toFixed() : undefined),
     initial: cost('initial'), maintenance: cost('maintenance'),
   };
 }
@@ -869,9 +881,14 @@ export function inspectPoolRow(row: Row, user: string): AssetIssue | undefined {
   }
   if (balance && available && !balance.eq(available)) conflicts.push('available_balance 与无现货冻结的全仓余额不符');
   // The only allowed open positions and outstanding order settle in USDT.
-  if (coin !== 'USDT' && (initial?.gt(0) || maintenance?.gt(0))) conflicts.push('存在非本任务的合约保证金');
+  const traded = coin === 'USDT' && ['CROSSEX', 'GATE', 'BINANCE'].some(v => row.exchange_type === v);
+  if (!traded && (initial?.gt(0) || maintenance?.gt(0) || (upnl && !upnl.isZero()))) conflicts.push('存在非本任务的合约保证金或未实现盈亏');
   if (initial && maintenance && maintenance.gt(initial)) conflicts.push('futures_maintenance_margin 超过 futures_initial_margin');
-  if (debt && available && upnl && !debt.eq(AssetDecimal.max(0, available.plus(upnl).neg()))) {
+  const net = available && upnl ? available.plus(upnl) : equity;
+  if ((balance?.lt(0) || available?.lt(0) || net?.lt(0)) && !debt?.gt(0) && !settlement) {
+    conflicts.push('liability 无法覆盖负余额或负权益');
+  }
+  if (debt && net && !debt.eq(AssetDecimal.max(0, net.neg()))) {
     conflicts.push('liability 与 available_balance、upnl 不符');
   }
   if (debt?.gt(0) && (borrow?.isZero() || upkeep?.isZero())) conflicts.push('liability 非零但缺少借款保证金');
@@ -888,6 +905,7 @@ function inspectAccountAssets(account: Row, user: string, equity: string, initia
   const rows = new Map<string, AssetEvidence>();
   const assets = account.assets;
   const pooled = !!budget && Array.isArray(assets) && assets.length <= 128 && assets.some(a => isRecord(a) && pooledRow(a));
+  let equityLimit = equity, maintenanceFloor = maintenance;
   const seen = new Set<string>(), conflicts: string[] = [], missing: string[] = [];
   function result() {
     // Cap diagnostics only after inspecting every row, prioritising vetoes.
@@ -895,7 +913,7 @@ function inspectAccountAssets(account: Row, user: string, equity: string, initia
     const rest = errors.length > 6 ? '，另有 ' + (errors.length - 6) + ' 项异常' : '';
     const reason = (pooled ? '跨所保证金' : '单一 USDT') + ' 核验失败，accounts.assets ' + errors.slice(0, 6).join('，') + rest;
     const assetIssue = errors.length ? { reason, retryable: !conflicts.length } : undefined;
-    return { singleUsdt: !pooled && !assetIssue, assetIssue, assets: rows };
+    return { singleUsdt: !pooled && !assetIssue, assetIssue, assets: rows, equityLimit, maintenanceFloor };
   }
 
   // A complete read, an order-list risk snapshot and the surviving leg of
@@ -941,7 +959,8 @@ function inspectAccountAssets(account: Row, user: string, equity: string, initia
     if (pooled && !inactive) {
       // The server includes haircuts in margin_balance. Undiscounted
       // values can only lower that ceiling, never create credit.
-      const { price, equity: net } = evidence;
+      const { price } = evidence;
+      const net = usable(() => amount(asset.equity));
       if (!price || net === undefined) valued = false;
       if (!price) continue;
       if (net !== undefined) gross = gross.plus(new AssetDecimal(net).times(price));
@@ -951,9 +970,11 @@ function inspectAccountAssets(account: Row, user: string, equity: string, initia
   }
   if (pooled && tighten) {
     const ceiling = valued ? AssetDecimal.min(gross, equity) : new AssetDecimal(equity);
+    equityLimit = ceiling.toFixed();
+    maintenanceFloor = AssetDecimal.max(upkeep, maintenance).toFixed();
     const free = ceiling.minus(AssetDecimal.max(required, initial));
     if (free.lte(0)) conflicts.push('逐币折算后初始保证金不足');
-    if (ceiling.lte(AssetDecimal.max(upkeep, maintenance))) conflicts.push('逐币折算后维持保证金不足');
+    if (ceiling.lte(maintenanceFloor)) conflicts.push('逐币折算后维持保证金不足');
     tighten(conflicts.length ? '0' : free.toFixed());
   }
   if (!pooled && !seen.has('USDT')) missing.push('USDT 主行缺失');
@@ -963,7 +984,7 @@ function inspectAccountAssets(account: Row, user: string, equity: string, initia
 
 // Cross-margin only: this plan admits no spot orders or isolated margin.
 // Cover 128 sums of products of two amounts with up to 30+36 digits each.
-const AssetDecimal = Decimal.clone({ precision: 144 });
+export const AssetDecimal = Decimal.clone({ precision: 144 });
 export function primaryAssetLimits(row: Row, expectedEquity?: string) {
   const conflicts: string[] = [];
   const read = (key: string) => {
@@ -1776,7 +1797,7 @@ export function createClient(credentials: Credentials, fetchImpl: typeof fetch =
             risks: veto.risks, risksBySymbol: {},
           };
           veto.positions = parsePositions(observed, positions.value, id(uid), trackedSet,
-            { [symbol('GATE')]: p.gateLeverage, [symbol(p.short)]: p.shortLeverage }).identities;
+            { [symbol('GATE')]: p.gateLeverage, [symbol(p.short)]: p.shortLeverage }, auditMaker).identities;
           if (auditMaker) {
             veto.positionVersion = Object.keys(veto.positions).length
               ? createHash('sha256').update(JSON.stringify(LEGACY_VENUES.map(v => veto.positions![v]))).digest('hex')

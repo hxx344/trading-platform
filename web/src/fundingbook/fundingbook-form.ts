@@ -1,4 +1,4 @@
-import { canRoundScaled } from '../shared/fast-format.ts';
+import { canRoundScaled, groupPositiveInt } from '../shared/fast-format.ts';
 // 资金费组合页不依赖 DOM 的部分（docs/fundingbook.md 第 7 节、docs/frontend.md《资金费组合页》）：页签地址、读数格式、参数表单与请求体的互转。
 import type { Account, Settings } from '../../../src/fundingbook/model.ts';
 import type { PlanStep } from '../../../src/fundingbook/plan.ts';
@@ -30,41 +30,17 @@ function pad2(n: number): string {
   return n < 10 ? `0${n}` : String(n);
 }
 
-function pad3(n: number): string {
-  return n < 10 ? `00${n}` : n < 100 ? `0${n}` : String(n);
-}
-
-function formatGroupedInt(n: number): string {
-  if (n < 1_000) return String(n);
-  if (n < 1_000_000) {
-    const hi = Math.trunc(n / 1_000);
-    return `${hi},${pad3(n - hi * 1_000)}`;
-  }
-  if (n < 1_000_000_000) {
-    const hi = Math.trunc(n / 1_000_000);
-    const rem = n - hi * 1_000_000;
-    const mid = Math.trunc(rem / 1_000);
-    return `${hi},${pad3(mid)},${pad3(rem - mid * 1_000)}`;
-  }
-  const hi = Math.trunc(n / 1_000_000_000);
-  const rem1 = n - hi * 1_000_000_000;
-  const mid1 = Math.trunc(rem1 / 1_000_000);
-  const rem2 = rem1 - mid1 * 1_000_000;
-  const mid2 = Math.trunc(rem2 / 1_000);
-  return `${hi},${pad3(mid1)},${pad3(mid2)},${pad3(rem2 - mid2 * 1_000)}`;
-}
-
 function formatFixedAbs(abs: number, digits: number): string {
   if (Number.isInteger(digits) && digits >= 0 && digits <= 6 && abs < 1e12) {
     const scale = POW10[digits]!;
     const scaled = abs * scale;
     if (canRoundScaled(scaled)) {
       const rounded = Math.round(scaled);
-      if (digits === 0) return formatGroupedInt(rounded);
+      if (digits === 0) return groupPositiveInt(rounded);
       const whole = Math.trunc(rounded / scale);
       const frac = rounded - whole * scale;
       const fracStr = digits === 2 ? pad2(frac) : String(frac).padStart(digits, '0');
-      return `${formatGroupedInt(whole)}.${fracStr}`;
+      return `${groupPositiveInt(whole)}.${fracStr}`;
     }
   }
   let fmt = fixedFormats.get(digits);

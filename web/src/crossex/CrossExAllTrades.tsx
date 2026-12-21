@@ -16,12 +16,6 @@ const SUB_VIEWS: readonly { key: HistoryView; label: string }[] = [
   { key: 'pairs', label: '双腿配对明细' },
   { key: 'unmatched', label: '未配对单腿' },
 ];
-const VENUE_FILTERS: readonly { key: HistoryVenueFilter; label: string }[] = [
-  { key: 'ALL', label: '全部' },
-  { key: 'GATE', label: 'Gate' },
-  { key: 'BINANCE', label: 'Binance' },
-  { key: 'OKX', label: 'OKX' },
-];
 const PAGE_SIZES = [20, 50, 100] as const;
 
 type RequestState = {
@@ -138,6 +132,9 @@ export function CrossExAllTrades({
   };
 
   const s = data?.summary;
+  const streamVenues = [...new Set(data?.streams.map(stream => stream.venue))];
+  const filters: HistoryVenueFilter[] = ['ALL', ...streamVenues];
+  if (!filters.includes(venue)) filters.push(venue);
   const incompleteStreams = data ? data.streams.filter(st => !st.complete) : [];
   const feeValue = s ? (s.pairedCount > 0 ? formatFeeSummary(s.pairedFees) : formatFeeSummary(s.allFees)) : '—';
   const feeNote = s && s.pairedCount > 0
@@ -181,10 +178,10 @@ export function CrossExAllTrades({
         ))}
       </div>
       <div className="cx-seg cx-seg-wrap" role="group" aria-label="场所筛选">
-        {VENUE_FILTERS.map(item => (
-          <button key={item.key} type="button" aria-pressed={venue === item.key} disabled={loading && !data}
-            onClick={() => changeVenue(item.key)}>
-            {item.label}
+        {filters.map(item => (
+          <button key={item} type="button" aria-pressed={venue === item} disabled={loading && !data}
+            onClick={() => changeVenue(item)}>
+            {item === 'ALL' ? '全部' : VENUE[item]}
           </button>
         ))}
       </div>
@@ -199,7 +196,7 @@ export function CrossExAllTrades({
       尚有 {incompleteStreams.length} 条历史流未完整加载：
       {incompleteStreams.map(st => `${VENUE[st.venue]}${st.kind === 'orders' ? '委托' : '成交'}（${st.loadedPages} 页 / ${st.loadedRows} 条，${truncatedReasonText(st.truncatedReason, st.hasMore)}${st.error ? `：${st.error}` : ''}）`).join('；')}。
     </Callout>}
-    {data && data.complete && <small className="muted">全部 6 条流已完整加载（Gate / Binance / OKX 的历史委托与逐笔成交）。</small>}
+    {data && data.complete && <small className="muted">全部 {data.streams.length} 条流已完整加载（{streamVenues.map(key => VENUE[key]).join(' / ')} 的历史委托与逐笔成交）。</small>}
 
     {!data && loading && <TableEmpty>正在分页加载 Gate / Binance / OKX 历史委托与成交…</TableEmpty>}
     {!data && !loading && error && <TableEmpty>全部成交加载失败，请点击「刷新最新」重试</TableEmpty>}
@@ -245,7 +242,7 @@ export function CrossExAllTrades({
         ? <div className="table-wrap"><table className="data cx-trades">
           <thead><tr><th>时间</th><th>场所</th><th>方向</th><th>成交数量</th><th>成交价格</th><th>手续费</th><th>角色</th><th>成交号 / 订单号</th></tr></thead>
           <tbody>{data.trades.map(row => <tr key={row.venue + ':' + row.id}>
-            <td>{stamp(row.at)}</td><td>{VENUE[row.venue]}</td><td>{SIDE[row.side]}</td>
+            <td>{stamp(row.at)}</td><td>{VENUE[row.venue]}{row.symbol && <small className="cx-cell-note">{row.symbol}</small>}</td><td>{SIDE[row.side]}</td>
             <td>{row.qty}</td><td>{row.price}</td>
             <td>{formatFee(row.fee, row.feeCoin, row.feeRate)}</td>
             <td>{row.role === 'MAKER' ? 'Maker' : row.role === 'TAKER' ? 'Taker' : '—'}</td>
@@ -262,7 +259,7 @@ export function CrossExAllTrades({
         ? <div className="table-wrap"><table className="data cx-unmatched">
           <thead><tr><th>时间</th><th>场所</th><th>方向</th><th>数量</th><th>均价</th><th>手续费</th><th>原因</th><th>订单号 / 原号</th></tr></thead>
           <tbody>{data.unmatched.map(u => <tr key={u.key}>
-            <td>{stamp(u.at)}</td><td>{VENUE[u.venue]}</td><td>{SIDE[u.side]}{u.reduceOnly ? ' · 只减' : ''}</td>
+            <td>{stamp(u.at)}</td><td>{VENUE[u.venue]}{u.symbol && <small className="cx-cell-note">{u.symbol}</small>}</td><td>{SIDE[u.side]}{u.reduceOnly ? ' · 只减' : ''}</td>
             <td>{u.qty}</td><td>{formatDecimal(u.vwap, 6)}</td>
             <td>{formatFeeSummary(u.fee)}</td>
             <td>{unmatchedReasonText(u.reason)}</td>
@@ -281,7 +278,7 @@ export function CrossExAllTrades({
         </div>
       </div>
 
-      <small className="muted">按 Gate / Binance / OKX 分流分页拉取，每批每条流最多 5 页，单流上限 50 页、单类上限 10,000 条。不含资金费率与股息，不替代成交核对或订单查无判断。</small>
+      <small className="muted">按各合约的历史委托和逐笔成交分流分页拉取，每批每条流最多 5 页，单流上限 50 页、单类上限 10,000 条。不含资金费率与股息，不替代成交核对或订单查无判断。</small>
     </>}
   </div>;
 }

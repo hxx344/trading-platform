@@ -1,4 +1,4 @@
-import { canRoundScaled } from '../shared/fast-format.ts';
+import { canRoundScaled, groupPositiveInt } from '../shared/fast-format.ts';
 // Formatting and wording of the asset pages, copied from project_aggregation modules/asset/app (0014655): money, stamp,
 // badge, the fx labels, the history sources and the account detail notes from dashboard.tsx; the summary, monthly hint
 // and axis labels from asset-trend.tsx; items() from daily-changes.tsx; the evidence and audit lines from
@@ -47,30 +47,6 @@ function pad2(n: number): string {
   return n < 10 ? `0${n}` : String(n);
 }
 
-function pad3(n: number): string {
-  return n < 10 ? `00${n}` : n < 100 ? `0${n}` : String(n);
-}
-
-function formatGroupedInt(n: number): string {
-  if (n < 1_000) return String(n);
-  if (n < 1_000_000) {
-    const hi = Math.trunc(n / 1_000);
-    return `${hi},${pad3(n - hi * 1_000)}`;
-  }
-  if (n < 1_000_000_000) {
-    const hi = Math.trunc(n / 1_000_000);
-    const rem = n - hi * 1_000_000;
-    const mid = Math.trunc(rem / 1_000);
-    return `${hi},${pad3(mid)},${pad3(rem - mid * 1_000)}`;
-  }
-  const hi = Math.trunc(n / 1_000_000_000);
-  const rem1 = n - hi * 1_000_000_000;
-  const mid1 = Math.trunc(rem1 / 1_000_000);
-  const rem2 = rem1 - mid1 * 1_000_000;
-  const mid2 = Math.trunc(rem2 / 1_000);
-  return `${hi},${pad3(mid1)},${pad3(mid2)},${pad3(rem2 - mid2 * 1_000)}`;
-}
-
 function formatFastFixedEnUs(n: number, d: number): string | null {
   if (!Number.isFinite(n) || !Number.isInteger(d) || d < 0 || d > 6) return null;
   const abs = Math.abs(n);
@@ -80,11 +56,11 @@ function formatFastFixedEnUs(n: number, d: number): string | null {
   if (!canRoundScaled(scaled)) return null;
   const rounded = Math.round(scaled);
   const sign = n < 0 && rounded > 0 ? '-' : '';
-  if (d === 0) return `${sign}${formatGroupedInt(rounded)}`;
+  if (d === 0) return `${sign}${groupPositiveInt(rounded)}`;
   const whole = Math.trunc(rounded / scale);
   const frac = rounded - whole * scale;
   const fracStr = d === 2 ? pad2(frac) : String(frac).padStart(d, '0');
-  return `${sign}${formatGroupedInt(whole)}.${fracStr}`;
+  return `${sign}${groupPositiveInt(whole)}.${fracStr}`;
 }
 
 function shanghaiCivilParts(ms: number): { year: number; month: number; day: number; hour: number; minute: number } | null {

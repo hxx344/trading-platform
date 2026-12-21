@@ -1,4 +1,4 @@
-import { canRoundScaled } from '../shared/fast-format.ts';
+import { canRoundScaled, groupPositiveInt } from '../shared/fast-format.ts';
 // The options page's conversions, kept free of the DOM so they have unit tests (test/options-form.test.ts): the plan and
 // start bodies, the net limit typed in the confirmation, the expiry payoff curve, the chain rows around the index and the
 // per-task progress and amounts. Rules and wording follow the workbench Greeks page (modules/greeks/app/static/app.js,
@@ -768,30 +768,6 @@ const OPT_UTC_DATE_FMT = new Intl.DateTimeFormat('zh-CN', { month: 'short', day:
 const validEpochMs = (value: number | null | undefined): value is number =>
   typeof value === 'number' && Number.isFinite(value) && Math.abs(value) <= 8.64e15;
 
-function pad3Opt(n: number): string {
-  return n < 10 ? `00${n}` : n < 100 ? `0${n}` : String(n);
-}
-
-function formatGroupedIntOpt(n: number): string {
-  if (n < 1_000) return String(n);
-  if (n < 1_000_000) {
-    const hi = Math.trunc(n / 1_000);
-    return `${hi},${pad3Opt(n - hi * 1_000)}`;
-  }
-  if (n < 1_000_000_000) {
-    const hi = Math.trunc(n / 1_000_000);
-    const rem = n - hi * 1_000_000;
-    const mid = Math.trunc(rem / 1_000);
-    return `${hi},${pad3Opt(mid)},${pad3Opt(rem - mid * 1_000)}`;
-  }
-  const hi = Math.trunc(n / 1_000_000_000);
-  const rem1 = n - hi * 1_000_000_000;
-  const mid1 = Math.trunc(rem1 / 1_000_000);
-  const rem2 = rem1 - mid1 * 1_000_000;
-  const mid2 = Math.trunc(rem2 / 1_000);
-  return `${hi},${pad3Opt(mid1)},${pad3Opt(mid2)},${pad3Opt(rem2 - mid2 * 1_000)}`;
-}
-
 function formatMaxFractionFast(value: number, maxDigits: 2 | 4, fallbackFmt: Intl.NumberFormat): string {
   const abs = Math.abs(value);
   if (abs < 1e12) {
@@ -802,14 +778,14 @@ function formatMaxFractionFast(value: number, maxDigits: 2 | 4, fallbackFmt: Int
       const sign = value < 0 && rounded > 0 ? '-' : '';
       const whole = Math.trunc(rounded / scale);
       const frac = rounded - whole * scale;
-      if (frac === 0) return `${sign}${formatGroupedIntOpt(whole)}`;
+      if (frac === 0) return `${sign}${groupPositiveInt(whole)}`;
       let fracStr = maxDigits === 2
         ? (frac < 10 ? `0${frac}` : String(frac))
         : String(frac).padStart(4, '0');
       while (fracStr.charCodeAt(fracStr.length - 1) === 48) {
         fracStr = fracStr.slice(0, -1);
       }
-      return `${sign}${formatGroupedIntOpt(whole)}.${fracStr}`;
+      return `${sign}${groupPositiveInt(whole)}.${fracStr}`;
     }
   }
   return fallbackFmt.format(value);

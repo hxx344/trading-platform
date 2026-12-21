@@ -506,12 +506,15 @@ test('金额快速格式化在大数半位和安全整数边界与 Intl 保持�
   const { signedMoney } = await import('../src/options/options-form.ts');
   const { num } = await import('../src/crossex/crossex-form.ts');
   const intl = new Intl.NumberFormat('en-US', { maximumFractionDigits: 2, minimumFractionDigits: 2 });
-  for (const n of [10000000.075, 1.005, 12.345, 99999999999.995, 70000.00355]) {
+  for (const n of [10000000.075, 1.005, 12.345, 99999999999.995, 999999999999.999, 70000.00355]) {
     assert.equal(money(n), intl.format(n));
     assert.equal(formatUsd(n), '$' + intl.format(n));
     assert.equal(daily.formatUsd(n), intl.format(n));
     assert.equal(usd(n, 2), '$' + intl.format(n));
   }
+  const options = await import('../src/options/options-form.ts');
+  assert.equal(options.money(999999999999.999), '$1,000,000,000,000');
+  assert.equal(num('-0.00499999999999999999999999', 2), '0');
   assert.equal(signedMoney(70000.00355), '+70,000.0036 USD');
   assert.equal(num('100000000.00000001', 8), '100,000,000.00000001');
   assert.equal(num(100000000.00000001, 8), '100,000,000.00000001');

@@ -4,7 +4,7 @@
 
 const POW10 = [1, 10, 100, 1_000, 10_000, 100_000, 1_000_000, 10_000_000, 100_000_000] as const;
 
-function groupPositiveInt(intVal: number): string {
+export function groupPositiveInt(intVal: number): string {
   if (intVal < 1_000) return String(intVal);
   if (intVal < 1_000_000) {
     const hi = Math.trunc(intVal / 1_000);

@@ -3008,7 +3008,7 @@ test('#48 P0-1: reconcilePosition 查无收敛严格按 <= step/2 绝对容差�
   assert.equal(leg2AfterEarly?.notFoundChecks, 3);
 });
 
-test('#48 P0-2: HlXyzClient 畸形体/非数组 clearinghouse 必抛错，reconcileOrder 拒跳过无 cloid 成交并核查 openOrders，Path C 严格半步长收敛', async t => {
+test('#48 P0-2: HlXyzClient 畸形体/非数组 clearinghouse 必抛错，reconcileOrder 拒跳过无 cloid 成交并核查 openOrders，Path C 精度与实仓严格核对', async t => {
   const key = { address: TEST_USER_ADDR, agent: TEST_AGENT_ADDR, privateKey: TEST_AGENT_KEY, validUntil: Date.now() + 86_400_000 };
 
   // 1. 非 JSON HTTP 200（网关 HTML 错误页）直接抛错，严禁返 { status: 200, data: { raw } }
@@ -3123,10 +3123,26 @@ test('#48 P0-2: HlXyzClient 畸形体/非数组 clearinghouse 必抛错，reconc
   assert.match(rejectedOpen.job.message ?? '', /数量精度已变化/);
   assert.equal(hlSends, 0);
   feed.resolveHlXyzAsset = originalResolve;
-  const openPrv = await engine.previewOpen({ eventId: urnmEvt.id, notionalLeg1Usd: 48_000 }, signal);
+  const openPrv = await engine.previewOpen({ eventId: urnmEvt.id, notionalLeg1Usd: 48_012 }, signal);
   const opened = await engine.executeOpen({ requestId: 'p02-open', previewId: openPrv.previewId }, 'p02-open', 's1', signal) as { position: ExDivPosition };
   const origQty = Number(opened.position.leg1Qty);
-  assert.ok(origQty >= 999);
+  assert.ok(origQty >= 999 && !Number.isInteger(origQty));
+
+  // 即使当前预览和目录的精度一致，旧仓全平也不能被按新步长截断。
+  const fetchQuote = feed.fetchEventQuote;
+  feed.fetchEventQuote = async (...args) => {
+    const quote = await fetchQuote(...args);
+    return { ...quote, leg1: { ...quote.leg1!, szDecimals: 0, stepSize: '1' } };
+  };
+  feed.resolveHlXyzAsset = async () => ({ assetId: 110_001, szDecimals: 0 });
+  const fullClose = await engine.previewClose({ positionId: opened.position.id }, signal);
+  assert.equal(fullClose.leg1.quantity, opened.position.leg1Qty);
+  const refused = await engine.executeClose({ requestId: 'p02-full', previewId: fullClose.previewId }, 'p02-full', 's1', signal) as { position: ExDivPosition; job: ExDivJob };
+  assert.equal(refused.position.status, 'open');
+  assert.match(refused.job.message ?? '', /精度已变化/);
+  assert.equal(hlSends, 1);
+  feed.fetchEventQuote = fetchQuote;
+  feed.resolveHlXyzAsset = originalResolve;
 
   // 平仓 0.5 股（$24），HL 查无，实际远端减少 0.5 股（仅 ~0.05% 差，远小于旧 0.1% 容差）
   const changedClose = await engine.previewClose({ positionId: opened.position.id, notionalLeg1Usd: 24 }, signal);

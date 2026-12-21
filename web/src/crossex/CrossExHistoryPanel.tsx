@@ -111,14 +111,14 @@ export function CrossExHistoryBody({ state, onExpired }: { state: State; onExpir
                 {state.trades.length > 0 && <div className="table-wrap"><table className="data cx-trades">
                   <thead><tr><th>时间</th><th>场所</th><th>方向</th><th>成交数量</th><th>成交价格</th><th>手续费</th><th>角色</th><th>成交号 / 订单号</th></tr></thead>
                   <tbody>{state.trades.map(row => <tr key={row.venue + row.id}>
-                    <td>{stamp(row.at)}</td><td>{VENUE[row.venue]}</td><td>{side[row.side]}</td>
+                    <td>{stamp(row.at)}</td><td>{VENUE[row.venue]}{row.symbol && <small className="cx-cell-note">{row.symbol}</small>}</td><td>{side[row.side]}</td>
                     <td>{row.qty}</td><td>{row.price}</td>
                     <td>{formatFee(row.fee, row.feeCoin, row.feeRate)}</td>
                     <td>{row.role === 'MAKER' ? 'Maker' : row.role === 'TAKER' ? 'Taker' : '—'}</td>
                     <td>{row.orderId ? `${row.id} / ${row.orderId}` : row.id}</td>
                   </tr>)}</tbody>
                 </table></div>}
-                <small className="muted">仅统计最近 100 条委托与成交。普通 Maker、RPI 挂单与关联对冲（Binance 市价 / OKX IOC）按原号汇总，终态或等股数量不全时不配对。差价损失 = 买入金额 − 卖出金额（正为损失、负为收益），实际价差 =（卖出 − 买入）÷ 买入。手续费按交易所原符号统计（正为扣费、负为返佣），缺费或非 USDT 币种不折算计入合计成本，不含资金费率与股息。如需跨页查看全部历史，请切换至「全部成交」标签。</small>
+                <small className="muted">仅统计最近 100 条委托与成交。普通 Maker、RPI 挂单与关联对冲按原号汇总，终态或等股数量不全时不配对。差价损失 = 买入金额 − 卖出金额（正为损失、负为收益），实际价差 =（卖出 − 买入）÷ 买入。手续费按交易所原符号统计（正为扣费、负为返佣），缺费或非 USDT 币种不折算计入合计成本，不含资金费率与股息。如需跨页查看全部历史，请切换至「全部成交」标签。</small>
               </div> : state.historyError ? <TableEmpty>历史记录读取失败，请刷新重试</TableEmpty>
                 : truncatedList ? <div className="cx-history-trades">
                   <Callout tone="warning">

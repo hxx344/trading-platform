@@ -410,7 +410,11 @@ describe('apyx-vault-binding', { concurrency: 2 }, () => {
             }
             return setItem.call(this, name, value);
           };
-          window.ethereum = { isMetaMask: true, async request({ method, params }) {
+          window.accountSubscriptions = 0;
+          window.ethereum = { isMetaMask: true,
+            on(event) { if (event === 'accountsChanged') window.accountSubscriptions++; },
+            removeListener() {},
+            async request({ method, params }) {
             if (method === 'eth_accounts') return [];
             if (method === 'eth_chainId') return '0x1';
             if (method === 'eth_getBlockByNumber') return { number: '0x1817990', timestamp: '0x' + Math.floor(Date.now() / 1000).toString(16) };
@@ -422,6 +426,17 @@ describe('apyx-vault-binding', { concurrency: 2 }, () => {
         await page.goto(`${site.origin}/#/apyx/${pageName}`);
         await page.getByText('更换已任命的 Operator', { exact: true }).click();
         const field = page.getByLabel('新 Operator 私钥');
+        await page.waitForFunction(() => window.accountSubscriptions > 0);
+        const subscriptions = await page.evaluate(() => {
+          const count = window.accountSubscriptions;
+          window.dispatchEvent(new CustomEvent('eip6963:announceProvider', { detail: {
+            provider: window.ethereum, info: { name: 'LateWallet', uuid: 'late-wallet', rdns: 'com.fixture' },
+          } }));
+          return count;
+        });
+        await page.waitForFunction(() => document.body.textContent.includes('LateWallet'));
+        await page.evaluate(() => new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r))));
+        assert.equal(await page.evaluate(() => window.accountSubscriptions), subscriptions);
         const submit = async () => {
           await page.getByRole('button', { name: '核验并更换 Operator' }).click();
           await page.getByRole('dialog').getByRole('button', { name: '核验并更换', exact: true }).click();

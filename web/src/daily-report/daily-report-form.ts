@@ -1,4 +1,4 @@
-import { canRoundScaled } from '../shared/fast-format.ts';
+import { canRoundScaled, groupPositiveInt } from '../shared/fast-format.ts';
 // Pure DOM-free form logic, validation, and formatting for the daily AI report page (#/daily-report).
 import type {
   AiEffort,
@@ -291,30 +291,6 @@ export function formatChinaDateTime(ms: number | null | undefined): string {
   return `${year}-${two(month)}-${two(day)} ${two(hour)}:${two(minute)}`;
 }
 
-function pad3Daily(n: number): string {
-  return n < 10 ? `00${n}` : n < 100 ? `0${n}` : String(n);
-}
-
-function formatGroupedIntDaily(n: number): string {
-  if (n < 1_000) return String(n);
-  if (n < 1_000_000) {
-    const hi = Math.trunc(n / 1_000);
-    return `${hi},${pad3Daily(n - hi * 1_000)}`;
-  }
-  if (n < 1_000_000_000) {
-    const hi = Math.trunc(n / 1_000_000);
-    const rem = n - hi * 1_000_000;
-    const mid = Math.trunc(rem / 1_000);
-    return `${hi},${pad3Daily(mid)},${pad3Daily(rem - mid * 1_000)}`;
-  }
-  const hi = Math.trunc(n / 1_000_000_000);
-  const rem1 = n - hi * 1_000_000_000;
-  const mid1 = Math.trunc(rem1 / 1_000_000);
-  const rem2 = rem1 - mid1 * 1_000_000;
-  const mid2 = Math.trunc(rem2 / 1_000);
-  return `${hi},${pad3Daily(mid1)},${pad3Daily(mid2)},${pad3Daily(rem2 - mid2 * 1_000)}`;
-}
-
 export function formatUsd(value: number | null | undefined, signed = false): string {
   if (value === null || value === undefined || !Number.isFinite(value)) return '待同步';
   const abs = Math.abs(value);
@@ -326,7 +302,7 @@ export function formatUsd(value: number | null | undefined, signed = false): str
       const frac = rounded - whole * 100;
       const fracStr = frac < 10 ? `0${frac}` : String(frac);
       const prefix = value < 0 && rounded > 0 ? '-' : signed && value > 0 ? '+' : '';
-      return `${prefix}${formatGroupedIntDaily(whole)}.${fracStr}`;
+      return `${prefix}${groupPositiveInt(whole)}.${fracStr}`;
     }
   }
   const sign = signed && value > 0 ? '+' : '';

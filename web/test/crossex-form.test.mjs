@@ -582,6 +582,7 @@ test('成交历史手续费、极小额、分币种汇总与差价损失格式�
   assert.equal(costUnavailableText('missing-fee'), '缺少部分手续费');
   assert.equal(costUnavailableText('non-usdt-fee'), '含非 USDT 手续费');
   assert.equal(costUnavailableText('unknown-fee-coin'), '存在未知币种手续费');
+  assert.equal(costUnavailableText('non-usdt-quote'), '非 USDT 计价，不折算合计成本');
   assert.equal(costUnavailableText(null), null);
   assert.equal(costTone('0.2'), 'down');
   assert.equal(costTone('-0.2'), 'up');

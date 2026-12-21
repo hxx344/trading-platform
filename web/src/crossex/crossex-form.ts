@@ -1799,7 +1799,8 @@ export function num(value: string | number | undefined | null, digits = 4): stri
   const d = Number.isInteger(digits) && digits >= 0 && digits <= 20 ? digits : 4;
   const normalized = Math.abs(parsed) < 0.5 * 10 ** -d ? 0 : parsed;
   if (typeof value === 'string' && value.length >= 16 && normalized !== 0 && /^[+-]?\d+(?:\.\d+)?$/.test(value.trim())) {
-    return getZhMaxFormatter(d).format(value.trim() as `${number}`);
+    const text = getZhMaxFormatter(d).format(value.trim() as `${number}`);
+    return text === '-0' ? '0' : text;
   }
   return formatGroupedDecimalFast(normalized, 0, d, getZhMaxFormatter(d));
 }
@@ -1934,6 +1935,7 @@ export function unmatchedReasonText(reason: UnmatchedReason | undefined): string
 
 export function costUnavailableText(reason: CostUnavailableReason | null): string | null {
   if (reason === 'missing-fee') return '缺少部分手续费';
+  if (reason === 'non-usdt-quote') return '非 USDT 计价，不折算合计成本';
   if (reason === 'non-usdt-fee') return '含非 USDT 手续费';
   if (reason === 'unknown-fee-coin') return '存在未知币种手续费';
   return null;

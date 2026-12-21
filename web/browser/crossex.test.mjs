@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { test } from 'node:test';
+import { openLedger } from '../../src/crossex/ledger.ts';
 import { crossExModule, crossExTradeRequests } from '../../src/crossex/module.ts';
 import { openCrossEx } from '../../src/crossex/service.ts';
 import { registerModuleHttp } from '../../src/module-routes.ts';
@@ -1566,6 +1567,7 @@ test('CrossEx 成交历史展示双腿配对差价损失、分币种手续费、
   await pairRows.filter({ hasText: 'Bybit / OKX' }).waitFor({ timeout: 5000 });
   assert.match(await pairRows.first().innerText(), /0\.01 BTC.*-0\.02 USDC/s);
   assert.doesNotMatch(await pairRows.first().innerText(), /Gate|-0\.02 USDT/);
+  assert.match(await pairRows.first().innerText(), /非 USDT 计价，不折算合计成本/);
   await layout(page, '390-history-usdc');
 
   // Switch to 0-trade unmatched-order-only mode: must NOT show "暂无成交记录"
@@ -1611,6 +1613,12 @@ test('CrossEx 全部成交按需加载、多页翻页、筛选、子视图、继
   };
   let service;
   const site = await serve(t, h => {
+    const book = openLedger(h.dir, () => {});
+    book.update(s => {
+      s.activePair = { id: 'bybit-okx-btc', legA: { venue: 'BYBIT', symbol: 'BYBIT_FUTURE_BTC_USDC', side: 'LONG' },
+        legB: { venue: 'OKX', symbol: 'OKX_FUTURE_BTC_USDC', side: 'SHORT' }, ratioMode: 'qty', ratio: '1' };
+    });
+    book.close();
     service = openCrossEx({
       dir: h.dir, assertWriter() {}, holdLocks: async () => ({ release() {} }),
       now: () => now,
@@ -1627,12 +1635,22 @@ test('CrossEx 全部成交按需加载、多页翻页、筛选、子视图、继
         async history() {
           return { orders: [], trades: [], ordersTruncated: false, tradesTruncated: false };
         },
-        async historyPage(kind, venue, page) {
+        async historyPage(kind, venue, page, symbol) {
           historyCalls++;
           if (batchMode === 'refresh-err') throw new Error('CrossEx 读取超时或连接异常');
           if (batchMode === 'auth-err') {
             const { ReadFailure } = await import('../../src/crossex/client.ts');
             throw new ReadFailure('CrossEx 鉴权失败，请检查密钥、权限与 IP 白名单', true);
+          }
+          if (kind === 'orders' && symbol.endsWith('_BTC_USDC')) {
+            const id = '11111111-1111-4111-8111-111111111111';
+            const maker = venue === 'BYBIT';
+            const price = maker ? '99999' : '100001';
+            const order = { venue, symbol, qty: '0.01', filled: '0.01', terminal: true, status: 'FILLED', reduceOnly: false, orderType: 'LIMIT',
+              side: maker ? 'BUY' : 'SELL', at: now - (maker ? 400 : 300), price, average: price, id: maker ? '801' : '802',
+              tif: maker ? 'POC' : 'IOC', text: maker ? 'cx-m-' + id : 'cx-i-' + id + '-0123456789abcdef' };
+            return { rows: [order], rawCount: 1, foreignVenueCount: 0, nonKoruCount: 0,
+              headers: { total: 1, offset: 0, limit: 100, headerInvalid: false, hasContentRange: false } };
           }
           if (kind === 'trades' && venue === 'GATE') {
             const rows = gateTradesPage(page);
@@ -1714,8 +1732,15 @@ test('CrossEx 全部成交按需加载、多页翻页、筛选、子视图、继
 
   // Sub-views
   await page.getByRole('group', { name: '明细视图' }).getByRole('button', { name: /双腿配对明细/ }).click();
-  await page.locator('.cx-history table.cx-pairs tbody tr').waitFor();
-  assert.equal(await page.locator('.cx-history table.cx-pairs tbody tr').count(), 1);
+  const allPairs = page.locator('.cx-history table.cx-pairs tbody tr');
+  await allPairs.filter({ hasText: 'Bybit / OKX' }).waitFor();
+  assert.equal(await allPairs.count(), 2);
+  const venues = page.getByRole('group', { name: '场所筛选' });
+  await venues.getByRole('button', { name: 'Bybit', exact: true }).click();
+  await page.locator('.cx-pagination').getByText('共 1 条 · 第 1 / 1 页').waitFor();
+  assert.match(await allPairs.first().innerText(), /Bybit \/ OKX.*0\.01 BTC.*-0\.02 USDC.*非 USDT 计价/s);
+  await venues.getByRole('button', { name: '全部', exact: true }).click();
+  await page.locator('.cx-pagination').getByText('共 2 条 · 第 1 / 1 页').waitFor();
   await page.getByRole('group', { name: '明细视图' }).getByRole('button', { name: /未配对单腿/ }).click();
   await page.locator('.cx-history table.cx-unmatched tbody tr').first().waitFor();
   assert.equal(await page.locator('.cx-history table.cx-unmatched tbody tr').count(), 100);
@@ -1726,7 +1751,7 @@ test('CrossEx 全部成交按需加载、多页翻页、筛选、子视图、继
   batchMode = 'more';
   await page.getByRole('button', { name: '继续加载更早记录', exact: true }).click();
   await page.locator('.cx-pagination').getByText('共 621 条 · 第 1 / 7 页').waitFor();
-  assert.match(await page.locator('.cx-history').innerText(), /全部 6 条流已完整加载/);
+  assert.match(await page.locator('.cx-history').innerText(), /全部 10 条流已完整加载.*Bybit/);
 
   // 1280 & 390 layout check
   await layout(page, '1280-all-trades');

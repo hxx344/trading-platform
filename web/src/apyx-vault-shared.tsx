@@ -67,7 +67,7 @@ export function useBrowserWalletSession(opts: {
       activeWallet.provider.removeListener?.('accountsChanged', onChanged);
       activeWallet.provider.removeListener?.('chainChanged', onChanged);
     };
-  }, [activeWallet]);
+  }, [activeWallet?.provider]); // Renaming the same provider leaves the session intact.
 
   const runWalletOp = async (key: string, fn: (w: DiscoveredBrowserWallet) => Promise<void>, fallback: string) => {
     if (!activeWallet || opts.busyRef.current) return;

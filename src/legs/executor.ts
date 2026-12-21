@@ -1570,7 +1570,7 @@ export function createExecutorCore<Pruned extends Record<string, number>, Public
       if (candidates.some(item => item.status !== 'terminal')) reject('strategy_running', `${name} 仍有运行中或暂停的追价策略，请填写其策略编号认领`, 409);
       if (candidates.some(item => item.createdAt >= near.from && item.createdAt <= near.to)) reject('strategy_candidate', `${name} 存在下单时段前后创建的同合约追价策略，请填写其策略编号认领`, 409);
       // The account is read after the listing so the decision uses the latest evidence (L091).
-      const snapshot = await readAccount(binding, leg.symbol, undefined, true);
+      const snapshot = await readPairAccount(binding, leg.symbol, undefined, true);
       checkAccountFresh(snapshot, now(), budgets.sendQuoteMaxAgeMs);
       if (cmp(positionOf(snapshot, leg.symbol, leg.side), expectedPosition(job, op.leg)) !== 0 || snapshot.openOrders.some(order => order.symbol === leg.symbol)) {
         reject('position_mismatch', `${name} 当前持仓或挂单与本任务已知成交不一致，不能确认策略未创建`, 409);

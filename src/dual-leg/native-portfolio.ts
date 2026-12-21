@@ -394,6 +394,15 @@ export function summarizeNativePortfolio(
     const base = symbol.replace(/USDT$/, '');
     const ruleClass = longVenue === 'hl-xyz' || shortVenue === 'hl-xyz' ? 'equity'
       : usesRh ? (verifiedEquityBase('rh-lighter', base) ? 'equity' : 'crypto') : null;
+    // The RH position feed still reports the original contract when its
+    // catalog entry is missing. Keep ownership without making it tradable.
+    if (usesRh) {
+      for (const leg of rawLegs) {
+        if (!leg.tradableNative && leg.account.venue === 'rh-lighter' && leg.venueSymbol === base
+          && leg.row.symbol === symbol && (leg.row.side === 'long' ? longVenue : shortVenue) === 'rh-lighter'
+          && (leg.assetClass === 'other' || leg.assetClass === ruleClass)) leg.ruleId ??= rule.id;
+      }
+    }
     const matchesRuleSymbol = (leg: MutableLeg) => {
       if (ruleClass && leg.assetClass !== ruleClass) return false;
       return leg.row.symbol === rule.ticket.symbol

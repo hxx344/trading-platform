@@ -2008,6 +2008,7 @@ export function createExDivEngine(options: ExDivEngineOptions) {
     reduceOnly: boolean;
     clientOrderId: string;
     signal: AbortSignal;
+    expectedHlDecimals?: number | null;
     opening?: OpeningCheck;
     extraBeforeSend?: () => string | null;
     /** 全部前置只读/账户/合约校验通过后、真正发出网络下单前的最后同步落盘回调（防未发单误落 submitted → attention）。 */
@@ -2087,7 +2088,12 @@ export function createExDivEngine(options: ExDivEngineOptions) {
     let asset: { assetId: number; szDecimals: number };
     try {
       asset = await feed.resolveHlXyzAsset(params.symbol, params.signal);
-      requireHlSizeDecimals(asset.szDecimals);
+      const decimals = requireHlSizeDecimals(asset.szDecimals);
+      if (decimals !== params.expectedHlDecimals
+        || units(formatHlSize(Number(params.quantity), decimals)) !== units(params.quantity)
+        || units(formatHlPrice(Number(params.limitPrice), decimals, params.side)) !== units(params.limitPrice)) {
+        return reject('Hyperliquid 数量精度已变化，请重新预览（未发单）');
+      }
     } catch (err) {
       return reject(`Hyperliquid 合约信息获取失败（未发单）：${sanitizeErrorText(err)}`);
     }
@@ -2167,11 +2173,12 @@ export function createExDivEngine(options: ExDivEngineOptions) {
   }
 
   /** `sendSignal` 只管这一笔发不发；发出后的核单另起时限，调用方取消或前面阶段耗时都不会让结果停在「不确定」。 */
-  async function sendLeg(leg: ExDivJobLeg, job: ExDivJob, sendSignal: AbortSignal, opening?: OpeningCheck): Promise<void> {
+  async function sendLeg(leg: ExDivJobLeg, job: ExDivJob, sendSignal: AbortSignal, expectedHlDecimals: number | null, opening?: OpeningCheck): Promise<void> {
     const result = await submitOneLeg({
       ...leg,
       quantity: leg.requestedQty,
       signal: sendSignal,
+      expectedHlDecimals,
       opening,
       onBeforeNetworkSend() {
         const sendAt = now();
@@ -2544,7 +2551,7 @@ export function createExDivEngine(options: ExDivEngineOptions) {
 
       // === Live 模式：严格先 Leg 1 → 核实成交 → 按实际成交比例发 Leg 2 ===
       // 首腿发送前被取消是干净的「未发送」；一旦发出，核单与对冲腿改用各自的时限，不再跟随调用方的信号。
-      await sendLeg(leg1, job, signal, operation === 'open' ? { checked, rule: autoRule } : undefined);
+      await sendLeg(leg1, job, signal, checked.leg1Quote.szDecimals, operation === 'open' ? { checked, rule: autoRule } : undefined);
       const filled1 = Number(leg1.filledQty);
 
       // Leg 1 确认零成交（rejected / canceled）：未形成敞口，安全失败退出
@@ -2653,7 +2660,7 @@ export function createExDivEngine(options: ExDivEngineOptions) {
           activeLeg2 = retryLeg;
         }
 
-        await sendLeg(activeLeg2, job, hedgeSignal);
+        await sendLeg(activeLeg2, job, hedgeSignal, checked.leg2Quote.szDecimals);
         const sumAfter = summarizeLeg2(job.legs);
         if (sumAfter.fullyFilled) break;
         const canZeroRetry = activeLeg2.status === 'rejected'
@@ -2914,18 +2921,6 @@ export function createExDivEngine(options: ExDivEngineOptions) {
     try {
       const rule = await feed.resolveBinanceRule(symbol, signal);
       return normalizePositiveDecimal(rule?.stepSize);
-    } catch {
-      return null;
-    }
-  }
-
-  async function resolveHlStepSize(pos: ExDivPosition, signal: AbortSignal): Promise<string | null> {
-    // A cached price can predate a rule change. Only current metadata can
-    // authorize resolving an unknown order on a half-step comparison.
-    try {
-      const asset = await feed.resolveHlXyzAsset(pos.leg1Symbol, signal);
-      const decimals = requireHlSizeDecimals(asset.szDecimals);
-      return fromUnits(10n ** BigInt(18 - decimals));
     } catch {
       return null;
     }
@@ -4822,8 +4817,10 @@ export function createExDivEngine(options: ExDivEngineOptions) {
               const hlKey = resolveXyzForRead();
               if (hlKey && hlKey.key === store.getAccountKey('hyperliquid-xyz') && !hasHlSymbolOverlap(pos, ownJobSet)) {
                 try {
-                  const [hlStep, ch, openOrdersRaw] = await Promise.all([
-                    resolveHlStepSize(pos, signal),
+                  // L091: wait for the catalog before acquiring the final account evidence.
+                  const asset = await feed.resolveHlXyzAsset(pos.leg1Symbol, signal);
+                  requireHlSizeDecimals(asset.szDecimals);
+                  const [ch, openOrdersRaw] = await Promise.all([
                     hlClient.readClearinghouse(hlKey.credentials.address, signal),
                     hlClient.info({ type: 'frontendOpenOrders', user: hlKey.credentials.address, dex: 'xyz' }, signal),
                   ]);
@@ -4839,11 +4836,12 @@ export function createExDivEngine(options: ExDivEngineOptions) {
                   const matched = ch.positions.find(p => p.coin === pos.leg1Symbol);
                   const sameSideQty = matched && matched.side === pos.leg1Side ? matched.size : '0';
                   const revSideQty = matched && matched.side !== pos.leg1Side ? matched.size : '0';
-                  if (hlStep && openOrdersValid && units(revSideQty) === 0n) {
+                  if (openOrdersValid && units(revSideQty) === 0n) {
                     if (relatedJob.action === 'open' && units(sameSideQty) === 0n) {
                       for (const l of stillUncertain) boundedNotFoundVerifiedIds.add(l.id);
                     } else if (relatedJob.action === 'close' && relatedJob.closeStart
-                      && matchesStrictHalfStep(relatedJob.closeStart.leg1Qty, sameSideQty, hlStep)) {
+                      // Old intents do not store their original step. Today's step may be coarser.
+                      && units(relatedJob.closeStart.leg1Qty) === units(sameSideQty)) {
                       for (const l of stillUncertain) boundedNotFoundVerifiedIds.add(l.id);
                     }
                   }

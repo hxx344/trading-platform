@@ -752,3 +752,20 @@ test('确认未创建等待另一任务后重读策略及账户，排队期间�
     await tick;
   }
 }, { budgets: { callTimeoutMs: 35_000 } }));
+
+test('确认未创建使用账户首个请求时间，分页读取结束时的新时间不能掩盖过期证据', () => withHarness(async h => {
+  h.bybit.inject({ operation: 'strategy-place', mode: 'lost-request' });
+  const { jobId } = await previewAndConfirm(h, chaseIntent());
+  await h.ex.tick();
+  h.advance(180_000);
+  const account = h.bybit.account.bind(h.bybit);
+  h.bybit.account = async (...args) => {
+    const first = await account(...args);
+    h.advance(15_000);
+    const last = await account(...args);
+    return { ...last, openOrders: first.openOrders };
+  };
+  await assert.rejects(h.ex.confirmNotCreated({ jobId, requestId: randomUUID() }, SESSION), code('venue_read_failed'));
+  assert.equal(h.ex.jobView(jobId).strategyPending, true);
+  assert.equal(h.ex.jobView(jobId).locked, true);
+}, { budgets: { callTimeoutMs: 35_000 } }));

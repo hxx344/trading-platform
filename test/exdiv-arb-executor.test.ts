@@ -3073,6 +3073,7 @@ test('#48 P0-2: HlXyzClient 畸形体/非数组 clearinghouse 必抛错，reconc
   let hlRemoteSize = '1000';
   let hlOpenOrders: unknown = [];
   let hlPlaceMode: 'fill' | 'timeout' = 'fill';
+  let hlSends = 0;
   const hlClient = makeFakeHlClient({
     async info(body) {
       if (body.type === 'userRole') {
@@ -3084,6 +3085,7 @@ test('#48 P0-2: HlXyzClient 畸形体/非数组 clearinghouse 必抛错，reconc
       return {};
     },
     async placeIocOrder(params) {
+      hlSends++;
       if (hlPlaceMode === 'timeout') {
         return { outcome: 'uncertain', filledQty: '0', avgPrice: null, remoteOrderId: null, error: 'timeout' };
       }
@@ -3113,17 +3115,32 @@ test('#48 P0-2: HlXyzClient 畸形体/非数组 clearinghouse 必抛错，reconc
   engine.saveSettings({ expectedRevision: 1, settings: { mode: 'live', maxSingleNotionalUsd: 100_000 } }, 'p02-set', 's1');
   const urnmEvt = store.getEvent('seed-c-urnm-2026-12-17')!;
   store.upsertEvent({ ...urnmEvt, binanceDividendUsd: 2.0 });
+  const originalResolve = feed.resolveHlXyzAsset;
+  const changedOpen = await engine.previewOpen({ eventId: urnmEvt.id, notionalLeg1Usd: 48_000 }, signal);
+  feed.resolveHlXyzAsset = async () => ({ assetId: 110_001, szDecimals: 6 });
+  const rejectedOpen = await engine.executeOpen({ requestId: 'p02-change-open', previewId: changedOpen.previewId }, 'p02-change-open', 's1', signal) as { job: ExDivJob };
+  assert.equal(rejectedOpen.job.status, 'failed');
+  assert.match(rejectedOpen.job.message ?? '', /数量精度已变化/);
+  assert.equal(hlSends, 0);
+  feed.resolveHlXyzAsset = originalResolve;
   const openPrv = await engine.previewOpen({ eventId: urnmEvt.id, notionalLeg1Usd: 48_000 }, signal);
   const opened = await engine.executeOpen({ requestId: 'p02-open', previewId: openPrv.previewId }, 'p02-open', 's1', signal) as { position: ExDivPosition };
   const origQty = Number(opened.position.leg1Qty);
   assert.ok(origQty >= 999);
 
   // 平仓 0.5 股（$24），HL 查无，实际远端减少 0.5 股（仅 ~0.05% 差，远小于旧 0.1% 容差）
+  const changedClose = await engine.previewClose({ positionId: opened.position.id, notionalLeg1Usd: 24 }, signal);
+  feed.resolveHlXyzAsset = async () => ({ assetId: 110_001, szDecimals: 0 });
+  const rejectedClose = await engine.executeClose({ requestId: 'p02-change-close', previewId: changedClose.previewId }, 'p02-change-close', 's1', signal) as { job: ExDivJob; position: ExDivPosition };
+  assert.equal(rejectedClose.position.status, 'open');
+  assert.match(rejectedClose.job.message ?? '', /数量精度已变化/);
+  assert.equal(hlSends, 1);
+  feed.resolveHlXyzAsset = originalResolve;
   hlPlaceMode = 'timeout';
   const closePrv = await engine.previewClose({ positionId: opened.position.id, notionalLeg1Usd: 24 }, signal);
   const closeQty = Number(closePrv.leg1.quantity);
   assert.ok(closeQty > 0 && closeQty < 1);
-  const attn = await engine.executeClose({ requestId: 'p02-close', previewId: closePrv.previewId }, 'p02-close', 's1', signal) as { position: ExDivPosition };
+  const attn = await engine.executeClose({ requestId: 'p02-close', previewId: closePrv.previewId }, 'p02-close', 's1', signal) as { position: ExDivPosition; job: ExDivJob };
   assert.equal(attn.position.status, 'attention');
   hlRemoteSize = (origQty - closeQty).toFixed(2);
   clock += 30_000;
@@ -3133,7 +3150,10 @@ test('#48 P0-2: HlXyzClient 畸形体/非数组 clearinghouse 必抛错，reconc
   assert.equal(blockedDiff.status, 'attention', 'HL 0.05% 真成交超出 step/2(0.005)，严禁误收敛');
 
   // A cached two-decimal quote must not legitimize a partial close when current metadata is invalid.
-  const originalResolve = feed.resolveHlXyzAsset;
+  feed.resolveHlXyzAsset = async () => ({ assetId: 110_001, szDecimals: 0 });
+  clock += 6_000;
+  const coarse = await engine.reconcilePosition(opened.position.id, 'p02-coarse', 's1', signal);
+  assert.equal(coarse.status, 'attention', '最新步长调粗也不能抹掉原单半股差异');
   const badMeta = createExDivMarketFeed({
     now: () => clock,
     fetchImpl: async (_url, init) => Response.json(JSON.parse(String(init?.body)).type === 'perpDexs'
@@ -3141,11 +3161,20 @@ test('#48 P0-2: HlXyzClient 畸形体/非数组 clearinghouse 必抛错，reconc
       : [{ universe: [{ name: 'xyz:URNM', szDecimals: -3 }] }, [{}]]),
   });
   feed.resolveHlXyzAsset = badMeta.resolveHlXyzAsset;
-  hlRemoteSize = (origQty - 0.004).toFixed(3);
+  hlRemoteSize = opened.position.leg1Qty;
   clock += 6_000;
   const partial = await engine.reconcilePosition(opened.position.id, 'p02-bad-meta', 's1', signal);
   assert.equal(partial.status, 'attention');
-  assert.equal(store.getJob((attn as { position: ExDivPosition; job: ExDivJob }).job.id)?.legs[0]?.status, 'uncertain');
+  assert.equal(store.getJob(attn.job.id)?.legs[0]?.status, 'uncertain');
+  feed.resolveHlXyzAsset = async (...args) => {
+    await new Promise<void>(resolve => setImmediate(resolve));
+    hlRemoteSize = (origQty - 0.004).toFixed(3);
+    return originalResolve(...args);
+  };
+  clock += 6_000;
+  const late = await engine.reconcilePosition(opened.position.id, 'p02-slow-meta', 's1', signal);
+  assert.equal(late.status, 'attention', '目录查询期间的持仓变化即使小于半步也不能核销');
+  assert.equal(store.getJob(attn.job.id)?.legs[0]?.status, 'uncertain');
   feed.resolveHlXyzAsset = originalResolve;
 
   // 即使数量完全等于 origQty，若 frontendOpenOrders 仍有活动挂单，亦不得收敛

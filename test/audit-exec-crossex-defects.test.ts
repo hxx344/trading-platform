@@ -531,6 +531,18 @@ test('Defect #07 [P1] src/dual-leg/native-portfolio.ts: isolates equity-only rul
     assert.equal(paired.pairs[0]!.ruleId, rule.id);
     const idx = longVenue === 'gate' ? 1 : 0;
     const residual = [both[idx]!];
+    const degraded = { ...both[idx]!, positions: { ...both[idx]!.positions, data: [
+      { ...both[idx]!.positions.data![0]!, venueSymbol: 'BTC', canonicalBase: 'BTC', assetClass: 'other' as const, tradableNative: false },
+    ] } };
+    const missingCatalog = summarizeNativePortfolio([degraded], [rule], venues).unmatched[0]!;
+    const oldMark = new Map([[nativeManualKey(missingCatalog), missingCatalog.quantity]]);
+    const guarded = summarizeNativePortfolio([degraded], [rule], venues, 1000, 5000, 1000, oldMark);
+    assert.equal(guarded.summary.complete, true);
+    assert.equal(guarded.summary.unmatchedCount, 1);
+    assert.equal(guarded.unmatched[0]!.ruleId, rule.id);
+    assert.equal(guarded.unmatched[0]!.manual, false);
+    assert.equal(guarded.unmatched[0]!.tradableNative, false);
+    assert.equal(summarizeNativePortfolio([degraded], [], venues, 1000, 5000, 1000, oldMark).unmatched[0]!.manual, true);
     const leg = summarizeNativePortfolio(residual, [rule], venues).unmatched[0]!;
     assert.equal(leg.ruleId, rule.id);
     const marks = new Map([[nativeManualKey(leg), leg.quantity]]);

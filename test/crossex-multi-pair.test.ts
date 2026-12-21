@@ -1967,3 +1967,65 @@ test('同币种等量开仓在确认后失去 USDC 汇率，双 FOK 和两种挂
     assert.deepEqual([book.state.job!.status, book.state.job!.pending, sends, reserves], ['paused', null, 0, 0]);
   }
 });
+
+test('同币种 USDC 额度舍入归零禁止开仓，首腿后丢汇率保留残腿，已有仓位仍可双腿只减', async t => {
+  const a = 'BYBIT_FUTURE_BTC_USDC', b = 'OKX_FUTURE_BTC_USDC';
+  const pair: PairConfig = { id: 'bybit-okx-btc', legA: { venue: 'BYBIT', symbol: a, side: 'LONG' },
+    legB: { venue: 'OKX', symbol: b, side: 'SHORT' }, ratioMode: 'qty', ratio: '1' };
+  for (const scenario of ['tiny', 'lost', 'close'] as const) {
+    const dir = mkdtempSync(join(tmpdir(), 'cx-qty-fx-exec-'));
+    const book = openLedger(dir, () => {});
+    t.after(() => { book.close(); rmSync(dir, { recursive: true, force: true }); });
+    const closing = scenario === 'close';
+    let clock = Date.now();
+    const read = async () => ({ gate: quoteOf('BYBIT', a, closing ? '102' : '100', clock), short: quoteOf('OKX', b, '101', clock) });
+    const positions: Record<string, string> = { [a]: closing ? '10' : '0', [b]: closing ? '-10' : '0' };
+    const orders = new Map<string, Order>();
+    const plan: Plan = { mode: 'fok', action: closing ? 'close' : 'open', short: 'OKX', pair, qty: '10', slice: '10', intervalSec: 60,
+      spreadBps: '0', slippageBps: '20', capital: '100000', gateLeverage: '20', shortLeverage: '20', feeBps: '5', dividend: '0' };
+    book.update(s => {
+      s.binding = { uid: '1001', fingerprint: 'fp' };
+      s.activePair = pair;
+      if (closing) {
+        setOwnedSymbol(s, a, '10');
+        setOwnedSymbol(s, b, '-10');
+      }
+      s.job = { id: 'job-usdc', plan, status: 'running', message: '', done: '0', batches: 0,
+        nextAt: clock, createdAt: clock, validUntil: clock + 86_400_000, updatedAt: clock, pending: null, lastOrders: [] };
+    });
+    const amounts: Array<number | null> = [];
+    await executePairBatch({
+      book, market: { read, readPair: read }, now: () => clock, reads: privateReads(book),
+      client: (guard): CrossExClient => ({
+        async account() {
+          return accountOf(clock, { positionsBySymbol: { ...positions }, leverageBySymbol: { [a]: '20', [b]: '20' },
+            assetPrices: closing || orders.size ? {} : { USDC: scenario === 'tiny' ? '0.000001' : '1' } });
+        },
+        async place(intent) {
+          guard!();
+          const id = String(orders.size + 1);
+          orders.set(intent.text, { ...intent, id, at: clock, terminal: true, filled: intent.qty, average: intent.price, status: 'FILLED' });
+          positions[intent.symbol!] = new D(positions[intent.symbol!]!).plus(intent.side === 'BUY' ? intent.qty : '-' + intent.qty).toFixed();
+          return id;
+        },
+        async history() { return { orders: [], trades: [] }; }, async lookup(intent) { return orders.get(intent.text) ?? null; },
+        async proveMissing() {}, async setLeverage() {},
+      }),
+      checkL205BeforeOpen(_plan, amount) { amounts.push(amount); },
+      pause: async ms => { clock += ms; }, stopping: () => false, cancelMaker: async () => {},
+    });
+    const job = book.state.job!;
+    if (scenario === 'tiny') {
+      assert.match(job.message, /配额预留名义金额/);
+      assert.deepEqual([job.status, orders.size, amounts.length], ['paused', 0, 0]);
+    } else if (scenario === 'lost') {
+      assert.equal(job.status, 'review', job.message);
+      assert.deepEqual([orders.size, ownedQtyFor(book.state, a), ownedQtyFor(book.state, b)], [1, '10', '0']);
+      assert.deepEqual(amounts, [1010]);
+    } else {
+      assert.equal(job.status, 'completed', job.message);
+      assert.deepEqual([...orders.values()].map(o => o.reduceOnly), [true, true]);
+      assert.deepEqual([ownedQtyFor(book.state, a), ownedQtyFor(book.state, b), amounts.length], ['0', '0', 0]);
+    }
+  }
+});

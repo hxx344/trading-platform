@@ -204,28 +204,24 @@ test('Benchmark #2: ExDiv 240-event NY cutoff & EST/EDT corporate-action window 
     baseSamplesMs.push(performance.now() - t0);
   }
 
-  const optRepeats = 50;
   const optSamplesMs: number[] = [];
   let optChecksum = 0;
-  for (let r = 0; r < 9; r++) {
+  for (let r = 0; r < baseSamplesMs.length; r++) {
     const t0 = performance.now();
-    for (let rep = 0; rep < optRepeats; rep++) {
-      for (let i = 0; i < eventDates.length; i++) {
-        const cut = computeNyCutoffUtcMs(eventDates[i]!);
-        if (isNyStandardTime(cut)) optChecksum += 1;
-      }
+    for (const ymd of eventDates) {
+      if (isNyStandardTime(computeNyCutoffUtcMs(ymd))) optChecksum++;
     }
-    optSamplesMs.push((performance.now() - t0) / optRepeats);
+    optSamplesMs.push(performance.now() - t0);
   }
-  assert.ok(baseChecksum > 0 && optChecksum > 0);
+  assert.ok(baseChecksum > 0);
+  assert.equal(optChecksum, baseChecksum);
 
   const baselineMs = median(baseSamplesMs);
   const optimizedMs = median(optSamplesMs);
-  const speedup = baselineMs / Math.max(1e-6, optimizedMs);
   process.stdout.write(
-    `[BENCH ExDiv 240-event NY cutoff/DST] reference=${baselineMs.toFixed(3)}ms optimized=${optimizedMs.toFixed(4)}ms speedup=${speedup.toFixed(1)}x\n`,
+    `[BENCH ExDiv 240-event NY cutoff/DST] reference=${baselineMs.toFixed(3)}ms optimized=${optimizedMs.toFixed(4)}ms\n`,
   );
-  assert.ok(Number.isFinite(speedup) && speedup > 0, 'invalid reference timing');
+  assert.ok(baselineMs > 0 && optimizedMs > 0, 'invalid clock reading');
 });
 
 test('Benchmark #3: Apyx 32,768-round on-disk SQLite oracle backfill verification scan', async () => {
@@ -289,11 +285,11 @@ test('Benchmark #3: Apyx 32,768-round on-disk SQLite oracle backfill verificatio
         batchSize: 64, maxBatches: 4, pauseMs: 0, scanBudget: totalRounds,
       });
       baseSamplesMs.push(performance.now() - t0);
-      assert.equal(res.complete, true);
+      assert.deepEqual(res, warmBase);
     }
 
     const optSamplesMs: number[] = [];
-    for (let r = 0; r < 7; r++) {
+    for (let r = 0; r < baseSamplesMs.length; r++) {
       resetCursor();
       const t0 = performance.now();
       const res = await advanceOracleBackfill({
@@ -301,16 +297,15 @@ test('Benchmark #3: Apyx 32,768-round on-disk SQLite oracle backfill verificatio
         batchSize: 64, maxBatches: 4, pauseMs: 0, scanBudget: totalRounds,
       });
       optSamplesMs.push(performance.now() - t0);
-      assert.equal(res.complete, true);
+      assert.deepEqual(res, warmBase);
     }
 
     const baselineMs = median(baseSamplesMs);
     const optimizedMs = median(optSamplesMs);
-    const speedup = baselineMs / Math.max(1e-6, optimizedMs);
     process.stdout.write(
-      `[BENCH Apyx 32768-round SQLite backfill scan] reference=${baselineMs.toFixed(3)}ms optimized=${optimizedMs.toFixed(4)}ms speedup=${speedup.toFixed(1)}x\n`,
+      `[BENCH Apyx 32768-round SQLite backfill scan] reference=${baselineMs.toFixed(3)}ms optimized=${optimizedMs.toFixed(4)}ms\n`,
     );
-    assert.ok(Number.isFinite(speedup) && speedup > 0, 'invalid reference timing');
+    assert.ok(baselineMs > 0 && optimizedMs > 0, 'invalid clock reading');
   } finally {
     store.close();
     rmSync(dir, { recursive: true, force: true });

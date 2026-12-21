@@ -141,10 +141,9 @@ test('Benchmark 1: Cached Intl.NumberFormat pools across trading table & orderbo
   const nums = Array.from({ length: count }, (_, i) => (i % 2 === 0 ? 1 : -1) * (12.3456 + (i % 997) * 1.17));
   const strs = nums.map(n => n.toFixed(4));
 
-  // Warmup
-  for (let i = 0; i < 40; i++) {
-    baselineFormatRow(nums[i]!, strs[i]!);
-    optimizedFormatRow(nums[i]!, strs[i]!);
+  // Warm up both paths with every row and validate the exact values.
+  for (let i = 0; i < count; i++) {
+    assert.equal(optimizedFormatRow(nums[i]!, strs[i]!), baselineFormatRow(nums[i]!, strs[i]!));
   }
 
   const beforeMs = medianMs(5, () => {
@@ -153,17 +152,16 @@ test('Benchmark 1: Cached Intl.NumberFormat pools across trading table & orderbo
     return acc;
   });
 
-  const afterMs = medianMs(9, () => {
+  const afterMs = medianMs(5, () => {
     let acc = 0;
     for (let i = 0; i < count; i++) acc += optimizedFormatRow(nums[i]!, strs[i]!).length;
     return acc;
   });
 
-  const speedup = beforeMs / Math.max(afterMs, 0.001);
   process.stderr.write(
-    `[bench:intl-format-pool] 2000 rows (16k cells): before=${beforeMs.toFixed(2)}ms after=${afterMs.toFixed(3)}ms speedup=${speedup.toFixed(1)}x\n`,
+    `[bench:intl-format-pool] 2000 rows (16k cells): reference=${beforeMs.toFixed(2)}ms current=${afterMs.toFixed(3)}ms\n`,
   );
-  assert.ok(Number.isFinite(speedup) && speedup > 0, 'invalid reference timing');
+  assert.ok(beforeMs > 0 && afterMs > 0, 'invalid reference timing');
 });
 
 test('Benchmark 2 (50,000-point SvgPlot geometry): M4 pixel-column envelope decimation + SVG path & DOM payload', () => {
@@ -184,6 +182,9 @@ test('Benchmark 2 (50,000-point SvgPlot geometry): M4 pixel-column envelope deci
   const y: Scale = val => 12 + ((160 - val) / 120) * 220;
 
   // Warmup
+  baselineMonotonePath(rows, 'mid', x, y);
+  baselineBandPath(rows, 'upper', 'lower', x, y);
+  baselineDotsPath(rows, 'mid', x, y);
   linePath(rows, 'mid', x, y, false, 'monotone');
   bandPath(rows, 'upper', 'lower', x, y, false);
   dotsPath(rows, 'mid', x, y);
@@ -197,7 +198,7 @@ test('Benchmark 2 (50,000-point SvgPlot geometry): M4 pixel-column envelope deci
 
   let afterChars = 0;
   let monoOut = '';
-  const afterMs = medianMs(9, () => {
+  const afterMs = medianMs(5, () => {
     const p1 = linePath(rows, 'mid', x, y, false, 'monotone');
     const p2 = bandPath(rows, 'upper', 'lower', x, y, false);
     const p3 = dotsPath(rows, 'mid', x, y);

@@ -1567,17 +1567,16 @@ test('Benchmark #1: MEV 8,000 环路粗筛 + 高频 Mempool Calldata 环路匹�
     }
     optLatMs.push((performance.now() - s0) / (1 + pendingBurst.length));
   }
-  const optTotalMs = Math.max(0.001, performance.now() - tOpt0);
+  const optTotalMs = performance.now() - tOpt0;
 
   const totalOps = ROUNDS * (1 + pendingBurst.length);
-  const speedup = baseTotalMs / optTotalMs;
   const baseOpsSec = Math.round((totalOps / baseTotalMs) * 1_000);
   const optOpsSec = Math.round((totalOps / optTotalMs) * 1_000);
   console.log(
     `[BENCH-MEV] ops=${totalOps} | reference=${baseTotalMs.toFixed(2)}ms (${baseOpsSec} ops/s, batch-avg p50=${percentileUs(baseLatMs, 0.5).toFixed(1)}us)`
-    + ` -> optimized=${optTotalMs.toFixed(2)}ms (${optOpsSec} ops/s, batch-avg p50=${percentileUs(optLatMs, 0.5).toFixed(1)}us) | speedup=${speedup.toFixed(1)}x`,
+    + ` -> optimized=${optTotalMs.toFixed(2)}ms (${optOpsSec} ops/s, batch-avg p50=${percentileUs(optLatMs, 0.5).toFixed(1)}us)`,
   );
-  assert.ok(Number.isFinite(speedup) && speedup > 0, 'invalid reference timing');
+  assert.ok(baseTotalMs > 0 && optTotalMs > 0, 'invalid clock reading');
 });
 
 /** 基线 5b51b4d9 的原始 BinanceLeadTracker（对象分配 + Array.shift O(W) 搬移 + 全量反向线性扫描）。 */
@@ -1740,64 +1739,32 @@ test('Benchmark #2: VarLighter BinanceLeadTracker 高频 bookTicker 脉冲热路
   const SNAP_PER_TICK = 4;
   const TOTAL_EVALS = EVAL_TICKS * (1 + SNAP_PER_TICK);
 
-  // 预热 JIT，消除前序 60,000 对象分配留下的新生代 GC 抖动
-  const warmOpt = new BinanceLeadTracker();
-  for (let i = 0; i < 1_000; i++) {
-    const q = quotes[i]!;
-    warmOpt.push(q);
-    warmOpt.snapshot(q.at + 0.1, 500, 10_000);
-  }
-
-  const baseBatchMs: number[] = [];
-  const benchBase = new BaselineBinanceLeadTracker();
-  const tBase0 = performance.now();
-  for (let b = 0; b < EVAL_TICKS; b += 500) {
-    const s0 = performance.now();
-    for (let i = b; i < b + 500; i++) {
-      const q = quotes[i]!;
-      benchBase.push(q);
-      benchBase.snapshot(q.at + 0.1, 500, 10_000);
-      benchBase.snapshot(q.at + 0.2, 500, 10_000);
-      benchBase.snapshot(q.at + 0.3, 500, 10_000);
-      benchBase.snapshot(q.at + 0.4, 500, 10_000);
-    }
-    baseBatchMs.push((performance.now() - s0) / (500 * (1 + SNAP_PER_TICK)));
-  }
-  const baseTotalMs = performance.now() - tBase0;
-
-  let optTotalMs = Infinity;
-  let optBatchMs: number[] = [];
-  for (let attempt = 0; attempt < 2; attempt++) {
+  // Exercise the same tick/snapshot sequence once for warmup and once for measurement.
+  const measureTracker = (tracker: BaselineBinanceLeadTracker | BinanceLeadTracker, ticks: number) => {
     const batchMs: number[] = [];
-    const benchOpt = new BinanceLeadTracker();
-    const tOpt0 = performance.now();
-    for (let b = 0; b < EVAL_TICKS; b += 500) {
+    const start = performance.now();
+    for (let b = 0; b < ticks; b += 500) {
       const s0 = performance.now();
       for (let i = b; i < b + 500; i++) {
         const q = quotes[i]!;
-        benchOpt.push(q);
-        benchOpt.snapshot(q.at + 0.1, 500, 10_000);
-        benchOpt.snapshot(q.at + 0.2, 500, 10_000);
-        benchOpt.snapshot(q.at + 0.3, 500, 10_000);
-        benchOpt.snapshot(q.at + 0.4, 500, 10_000);
+        tracker.push(q);
+        for (let j = 1; j <= SNAP_PER_TICK; j++) tracker.snapshot(q.at + j / 10, 500, 10_000);
       }
       batchMs.push((performance.now() - s0) / (500 * (1 + SNAP_PER_TICK)));
     }
-    const elapsed = Math.max(0.001, performance.now() - tOpt0);
-    if (elapsed < optTotalMs) {
-      optTotalMs = elapsed;
-      optBatchMs = batchMs;
-    }
-  }
-
-  const speedup = baseTotalMs / optTotalMs;
+    return { total: performance.now() - start, batchMs };
+  };
+  measureTracker(new BaselineBinanceLeadTracker(), 1000);
+  measureTracker(new BinanceLeadTracker(), 1000);
+  const { total: baseTotalMs, batchMs: baseBatchMs } = measureTracker(new BaselineBinanceLeadTracker(), EVAL_TICKS);
+  const { total: optTotalMs, batchMs: optBatchMs } = measureTracker(new BinanceLeadTracker(), EVAL_TICKS);
   const baseEvalsSec = Math.round((TOTAL_EVALS / baseTotalMs) * 1_000);
   const optEvalsSec = Math.round((TOTAL_EVALS / optTotalMs) * 1_000);
   console.log(
     `[BENCH-VARLIGHTER-TRACKER] evals=${TOTAL_EVALS} | reference=${baseTotalMs.toFixed(2)}ms (${baseEvalsSec} evals/s, batch-avg p50=${percentileUs(baseBatchMs, 0.5).toFixed(2)}us)`
-    + ` -> optimized=${optTotalMs.toFixed(2)}ms (${optEvalsSec} evals/s, batch-avg p50=${percentileUs(optBatchMs, 0.5).toFixed(2)}us) | speedup=${speedup.toFixed(1)}x`,
+    + ` -> optimized=${optTotalMs.toFixed(2)}ms (${optEvalsSec} evals/s, batch-avg p50=${percentileUs(optBatchMs, 0.5).toFixed(2)}us)`,
   );
-  assert.ok(Number.isFinite(speedup) && speedup > 0, 'invalid reference timing');
+  assert.ok(baseTotalMs > 0 && optTotalMs > 0, 'invalid clock reading');
 });
 
 test('Benchmark #2b: VarLighter LeadTracker 多领先源 2,000 事件滑窗 + 高频逐笔快照热路径', () => {
@@ -1873,59 +1840,9 @@ test('Benchmark #2b: VarLighter LeadTracker 多领先源 2,000 事件滑窗 + �
   const refView = tracker.watcherView(meta, startWall + mono, mono);
   assert.equal(refView.recentEventCount, 2_000, `应填满 2,000 条已结算跨所事件滑窗`);
 
-  // 基线算法严格重现（与 tracker 拥有完全一致的每流 1,500+ 笔近 10s 时间戳与 2,000 条已结算事件）
-  const perStreamRecent = refView.streams.map((_, s) => Array.from({ length: 1_520 }, (__, i) => mono - (1_520 - i) * 2 - s));
-  const rawExLags = Array.from({ length: 7 }, (_, s) => Array.from({ length: 25 }, (__, i) => 8 + ((s + i) % 12)));
-  const rawEvents = Array.from({ length: refView.recentEventCount }, (_, i) => ({
-    leadIdx: i % 4,
-    lags: [12 + (i % 20), 19 + (i % 25), 26 + (i % 30)],
-  }));
-  const jsMedian = (arr: readonly number[]): number | null => {
-    if (!arr.length) return null;
-    const s = [...arr].sort((a, b) => a - b);
-    const m = s.length >> 1;
-    return s.length % 2 === 1 ? s[m]! : (s[m - 1]! + s[m]!) / 2;
-  };
-  const baselineWatcherViewPass = (nowMono: number): number => {
-    let sink = 0;
-    for (let s = 0; s < 7; s++) {
-      const cnt = perStreamRecent[s]!.filter(t => nowMono - t <= 10_000).length;
-      const ex = jsMedian(rawExLags[s]!) !== null ? Math.round(jsMedian(rawExLags[s]!)!) : 0;
-      sink += cnt + ex;
-    }
-    const buckets = Array.from({ length: 4 }, () => [[], [], []] as [number[], number[], number[]]);
-    for (const ev of rawEvents) {
-      const b = buckets[ev.leadIdx]!;
-      b[0].push(ev.lags[0]!);
-      b[1].push(ev.lags[1]!);
-      b[2].push(ev.lags[2]!);
-    }
-    for (const b of buckets) {
-      for (const vLags of b) sink += Math.round(jsMedian(vLags) ?? 0);
-    }
-    return sink;
-  };
-
-  // 预热
-  for (let w = 0; w < 5; w++) {
-    baselineWatcherViewPass(mono + w);
-    tracker.watcherView(meta, startWall + mono + w, mono + w);
-  }
-
   const VIEW_CALLS = 600;
   const VIEW_BATCH = 60;
-  const baseLat: number[] = [];
   let sink = 0;
-  const tb0 = performance.now();
-  for (let b = 0; b < VIEW_CALLS; b += VIEW_BATCH) {
-    const s0 = performance.now();
-    for (let i = b; i < b + VIEW_BATCH; i++) {
-      sink += baselineWatcherViewPass(mono + i);
-    }
-    baseLat.push((performance.now() - s0) / VIEW_BATCH);
-  }
-  const baseMs = performance.now() - tb0;
-
   const optLat: number[] = [];
   const to0 = performance.now();
   for (let b = 0; b < VIEW_CALLS; b += VIEW_BATCH) {
@@ -1936,8 +1853,8 @@ test('Benchmark #2b: VarLighter LeadTracker 多领先源 2,000 事件滑窗 + �
     }
     optLat.push((performance.now() - s0) / VIEW_BATCH);
   }
-  const optMs = Math.max(0.001, performance.now() - to0);
-  assert.ok(sink > 0);
+  const optMs = performance.now() - to0;
+  assert.equal(sink, VIEW_CALLS * (refView.recentEventCount + refView.streams.length));
 
   // 校验新行情到达与时间滑窗退化后流视图缓存立即失效刷新
   const nextTickMono = mono + VIEW_CALLS + 5_000;
@@ -1952,12 +1869,9 @@ test('Benchmark #2b: VarLighter LeadTracker 多领先源 2,000 事件滑窗 + �
   const updatedView = tracker.watcherView(meta, startWall + nextTickMono, nextTickMono);
   assert.equal(updatedView.streams[0]?.mid, mid + 10.5);
 
-  const leadSpeedup = baseMs / optMs;
   console.log(
-    `[BENCH-VARLIGHTER-LEAD] views=${VIEW_CALLS} (events=${refView.recentEventCount}) | reference=${baseMs.toFixed(2)}ms (${Math.round((VIEW_CALLS / baseMs) * 1000)} views/s, batch-avg p50=${percentileUs(baseLat, 0.5).toFixed(2)}us)`
-    + ` -> optimized=${optMs.toFixed(2)}ms (${Math.round((VIEW_CALLS / optMs) * 1000)} views/s, batch-avg p50=${percentileUs(optLat, 0.5).toFixed(2)}us) | speedup=${leadSpeedup.toFixed(1)}x`,
+    `[BENCH-VARLIGHTER-LEAD] views=${VIEW_CALLS} (events=${refView.recentEventCount}) total=${optMs.toFixed(2)}ms, batch-avg p50=${percentileUs(optLat, 0.5).toFixed(2)}us`,
   );
-  assert.ok(Number.isFinite(leadSpeedup) && leadSpeedup > 0, 'invalid reference timing');
 });
 
 test('Benchmark #3: Var-Screener 600 标的 × 11 外所全市场双低分位与回本筛选吞吐核验', () => {
@@ -1981,17 +1895,16 @@ test('Benchmark #3: Var-Screener 600 标的 × 11 外所全市场双低分位与
   const filters = { ...DEFAULT_VAR_SCREENER_FILTERS, maxOiUsd: null, maxSpreadBps: null };
 
   // 预热 + 50 轮全市场筛选计时
-  filterAndRankVarScreener(view, filters, 1_780_000_000_000);
+  let lastRes = filterAndRankVarScreener(view, filters, 1_780_000_000_000);
   const runs = 50;
   const latMs: number[] = [];
   const t0 = performance.now();
-  let lastRes = filterAndRankVarScreener(view, filters, 1_780_000_000_000);
   for (let r = 0; r < runs; r++) {
     const s0 = performance.now();
     lastRes = filterAndRankVarScreener(view, filters, 1_780_000_000_000);
     latMs.push(performance.now() - s0);
   }
-  const totalMs = Math.max(0.001, performance.now() - t0);
+  const totalMs = performance.now() - t0;
   const pairEvalsPerSec = Math.round(((runs * 600 * 11) / totalMs) * 1_000);
   console.log(
     `[BENCH-VAR-SCREENER] 600x11 (${runs} full-market passes) | total=${totalMs.toFixed(2)}ms (${pairEvalsPerSec} venue-pairs/s, batch-avg p50=${(percentileUs(latMs, 0.5) / 1000).toFixed(2)}ms)`,

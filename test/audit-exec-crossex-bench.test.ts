@@ -28,11 +28,10 @@ const DHist = Decimal;
 type Level = readonly [string, string];
 
 function formatMetrics(label: string, ops: number, baseMs: number, optMs: number): string {
-  const speedup = baseMs / optMs;
   const baseUsPerOp = (baseMs * 1000) / ops;
   const optUsPerOp = (optMs * 1000) / ops;
   const optOpsPerSec = Math.round((ops / optMs) * 1000);
-  return `${label}: reference=${baseMs.toFixed(2)}ms (${baseUsPerOp.toFixed(2)}us/op) -> optimized=${optMs.toFixed(2)}ms (${optUsPerOp.toFixed(4)}us/op, ${optOpsPerSec.toLocaleString('en-US')} ops/s) | speedup=${speedup.toFixed(1)}x`;
+  return `${label}: reference=${baseMs.toFixed(2)}ms (${baseUsPerOp.toFixed(2)}us/op) -> optimized=${optMs.toFixed(2)}ms (${optUsPerOp.toFixed(4)}us/op, ${optOpsPerSec.toLocaleString('en-US')} ops/s)`;
 }
 
 // ---------------------------------------------------------------------------
@@ -407,17 +406,16 @@ test('Benchmark #1A: 50-Level Execution Orderbook VWAP Depth Sweep', t => {
     const r = consumeLevels(deepAsks220, deepQueries[i & 63]!);
     optGuard += r.vwap.length;
   }
-  const optSweepMs = Math.max(0.01, performance.now() - tOpt0);
+  const optSweepMs = performance.now() - tOpt0;
 
   assert.equal(optGuard, baseGuard);
-  const sweepSpeedup = baseSweepMs / optSweepMs;
   const sweepReport = formatMetrics('ExecutionDepth 220-lvl L2 VWAP Sweep (16,000 sweeps)', sweepOps, baseSweepMs, optSweepMs);
   t.diagnostic(sweepReport);
-  assert.ok(Number.isFinite(sweepSpeedup) && sweepSpeedup > 0, 'invalid reference timing');
+  assert.ok(baseSweepMs > 0 && optSweepMs > 0, 'invalid clock reading');
 });
 
-test('Benchmark #1B: 2,400-Level Lighter Deep Orderbook Snapshot + 80x64 Incremental Deltas', t => {
-  // --- Part B: 2,400-level Lighter orderbook snapshot + 80 multi-level delta frames (src/crossex/lighter.ts) ---
+test('Benchmark #1B: 2,400-Level Lighter Deep Orderbook Snapshot + 400x8 Incremental Deltas', t => {
+  // --- Part B: 2,400-level Lighter orderbook snapshot + 400 eight-level delta frames (src/crossex/lighter.ts) ---
   const lighterAt = 1797764186084;
   const spec: BookSpec = { at: lighterAt, native: 'BTC:1', step: '0.00001', tick: '0.1', value: '1' };
   const depthCount = 1200; // 1,200 bids + 1,200 asks = 2,400 price levels
@@ -493,12 +491,11 @@ test('Benchmark #1B: 2,400-Level Lighter Deep Orderbook Snapshot + 80x64 Increme
     return out;
   };
 
-  // Warmup + exact parity check across all 81 published top-100 orderbooks
+  // Warmup + exact parity check across all 401 published top-100 orderbooks
   const warmBase = baselineLighterProcessStream(frames, spec);
   const warmOpt = runOptimizedLighter();
-  assert.equal(warmOpt.length, warmBase.length);
-  assert.deepEqual(warmOpt[0], warmBase[0]);
-  assert.deepEqual(warmOpt.at(-1), warmBase.at(-1));
+  assert.equal(warmBase.length, 401);
+  assert.deepEqual(warmOpt, warmBase);
 
   const lighterRounds = 3;
   const totalLevelUpdates = lighterRounds * (2400 + 400 * 8);
@@ -515,13 +512,12 @@ test('Benchmark #1B: 2,400-Level Lighter Deep Orderbook Snapshot + 80x64 Increme
   for (let r = 0; r < lighterRounds; r++) {
     loCount += runOptimizedLighter().length;
   }
-  const optLighterMs = Math.max(0.01, performance.now() - tLo0);
+  const optLighterMs = performance.now() - tLo0;
 
   assert.equal(loCount, lbCount);
-  const lighterSpeedup = baseLighterMs / optLighterMs;
   const lighterReport = formatMetrics('Lighter 2,400-lvl Orderbook + 400x8 JSON Deltas', totalLevelUpdates, baseLighterMs, optLighterMs);
   t.diagnostic(lighterReport);
-  assert.ok(Number.isFinite(lighterSpeedup) && lighterSpeedup > 0, 'invalid reference timing');
+  assert.ok(baseLighterMs > 0 && optLighterMs > 0, 'invalid clock reading');
 });
 
 test('Benchmark #2: CrossEx History Execution Pairing O(N+M) Banded DP vs O(N*M) 2D Matrix DP', t => {
@@ -628,7 +624,7 @@ test('Benchmark #2: CrossEx History Execution Pairing O(N+M) Banded DP vs O(N*M)
 
   const tOpt0 = performance.now();
   const optLargeAnalysis = analyzeCrossExHistory(largeOrders, trades);
-  const optHistMs = Math.max(0.01, performance.now() - tOpt0);
+  const optHistMs = performance.now() - tOpt0;
 
   assert.equal(optLargeAnalysis.pairs.length, baseLargePairs.length);
   assert.deepEqual(optLargeAnalysis.pairs.slice().sort((a, b) => a.at - b.at)
@@ -740,11 +736,10 @@ test('Benchmark #3: Oil PnL Full Uncached Range Read O(log N) Prefix-Sum + Top-K
     const res = pnl.read({ range: w.range, page: 0 }) as { totals: { realized: string }; entries: { total: number } };
     optCheck += res.totals.realized.length + res.entries.total;
   }
-  const optPnlMs = Math.max(0.01, performance.now() - tOpt0);
+  const optPnlMs = performance.now() - tOpt0;
 
   assert.equal(optCheck, baseCheck);
-  const pnlSpeedup = basePnlMs / optPnlMs;
   const pnlReport = formatMetrics('Oil PnL Full Uncached Range Read (32k rows x 80 queries)', queryRounds, basePnlMs, optPnlMs);
   t.diagnostic(pnlReport);
-  assert.ok(Number.isFinite(pnlSpeedup) && pnlSpeedup > 0, 'invalid reference timing');
+  assert.ok(basePnlMs > 0 && optPnlMs > 0, 'invalid clock reading');
 });

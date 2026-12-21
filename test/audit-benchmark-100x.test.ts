@@ -187,10 +187,10 @@ test('对照测量按 AB/BA 等量执行，结果差异、无效样本与稀疏 
   const scenario = {
     id: 'test', ops: 1,
     setup: (dir: string) => ({
-      execute() { calls.push(dir); return { result: [1, 2] }; },
+      execute() { calls.push(dir); return { result: Array.from({ length: 128 }, (_, i) => i) }; },
       close() { closed.push(dir); },
     }),
-    verify: (out: unknown) => assert.deepEqual(out, { result: [1, 2] }),
+    verify: (out: { result: number[] }) => assert.equal(out.result.length, 128),
   };
   const paired: BenchmarkRow = await measure(scenario, ['A', 'B'], 4);
   assert.deepEqual(calls.join(''), 'ABBAABBAABBA');

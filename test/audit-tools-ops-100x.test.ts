@@ -955,9 +955,7 @@ test('Parity & Benchmark 1: VarLighter 200-combo 向量化参数网格引擎与�
   const firstFast = runLocal(req, root, origin) as { runs: ReturnType<typeof runBaseline5b51b4d9> };
   const coldMs = performance.now() - coldStart;
 
-  const baseStart = performance.now();
   const baselineRuns = runBaseline5b51b4d9();
-  const baselineMs = performance.now() - baseStart;
 
   assert.equal(firstFast.runs.length, 200);
   assert.deepEqual(firstFast.runs, baselineRuns, '200 组参数网格的向量化回测结果须与原版逐组合 runBacktest 100% 一致');
@@ -970,7 +968,6 @@ test('Parity & Benchmark 1: VarLighter 200-combo 向量化参数网格引擎与�
     assert.equal(out.combos, 200);
   }
   const optimizedMs = (performance.now() - optStart) / iters;
-  const speedup = baselineMs / Math.max(0.01, optimizedMs);
 
   // Also verify loadSamples returns defensive copies that cannot mutate internal cache.
   const loaded = loadSamples(benchFile, benchSymbol);
@@ -980,9 +977,9 @@ test('Parity & Benchmark 1: VarLighter 200-combo 向量化参数网格引擎与�
 
   const digest = createHash('sha256').update(JSON.stringify(firstFast.runs)).digest('hex').slice(0, 16);
   t.diagnostic(
-    `[Bench 1: VarLighter 200-Combo Grid x 3000 Samples] reference=${baselineMs.toFixed(2)}ms | cold=${coldMs.toFixed(2)}ms | optimized=${optimizedMs.toFixed(2)}ms | speedup=${speedup.toFixed(1)}x | sha256=${digest}`,
+    `[Bench 1: VarLighter 200-Combo Grid x 3000 Samples] first=${coldMs.toFixed(2)}ms | warm mean=${optimizedMs.toFixed(2)}ms | sha256=${digest}`,
   );
-  assert.ok(Number.isFinite(speedup) && speedup > 0, 'invalid reference timing');
+  assert.ok(optimizedMs > 0 && coldMs > 0);
 });
 
 test('Parity & Benchmark 2: MCP 90 KiB 预算裁剪 (fitArrayBudget) 与单调历史增量切片 (historyPage) 零损一致', t => {
@@ -1086,9 +1083,8 @@ test('Parity & Benchmark 2: MCP 90 KiB 预算裁剪 (fitArrayBudget) 与单调�
   for (let i = 0; i < rounds; i++) optimizedFitAndSlice();
   const optimizedMs = (performance.now() - o0) / rounds;
 
-  const speedup = baselineMs / Math.max(0.005, optimizedMs);
   t.diagnostic(
-    `[Bench 2: MCP 43.2k-Row 90KiB Projection + Incremental Slice] reference=${baselineMs.toFixed(2)}ms | optimized=${optimizedMs.toFixed(3)}ms | speedup=${speedup.toFixed(1)}x`,
+    `[Bench 2: MCP 43.2k-Row 90KiB Projection + Incremental Slice] reference=${baselineMs.toFixed(2)}ms | optimized=${optimizedMs.toFixed(3)}ms`,
   );
-  assert.ok(Number.isFinite(speedup) && speedup > 0, 'invalid reference timing');
+  assert.ok(baselineMs > 0 && optimizedMs > 0, 'invalid clock reading');
 });

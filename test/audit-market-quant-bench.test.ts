@@ -410,7 +410,7 @@ test('Benchmark & Parity 1: 12-venue 7d (673 buckets) cross-exchange funding-arb
       }
     }
   }
-  const optimizedMs = Math.max(0.05, performance.now() - tOpt0);
+  const optimizedMs = performance.now() - tOpt0;
 
   // Both 7d caches start cold, then retain the same 15-minute bucket for all passes.
   let baselineChecksum = 0;
@@ -432,19 +432,18 @@ test('Benchmark & Parity 1: 12-venue 7d (673 buckets) cross-exchange funding-arb
   const baselineMs = performance.now() - tBase0;
 
   assert.ok(Math.abs(optChecksum - baselineChecksum) < 1e-9, `Checksum mismatch: ${optChecksum} vs ${baselineChecksum}`);
-  const speedup = baselineMs / optimizedMs;
   const baseThroughput = Math.round(totalEvaluations / (baselineMs / 1000));
   const optThroughput = Math.round(totalEvaluations / (optimizedMs / 1000));
-  const msg = `[bench:funding-arb-12venue-7d] evaluations=${totalEvaluations} reference=${baselineMs.toFixed(2)}ms (${baseThroughput} pairs/s) optimized=${optimizedMs.toFixed(2)}ms (${optThroughput} pairs/s) speedup=${speedup.toFixed(1)}x`;
+  const msg = `[bench:funding-arb-12venue-7d] evaluations=${totalEvaluations} reference=${baselineMs.toFixed(2)}ms (${baseThroughput} pairs/s) optimized=${optimizedMs.toFixed(2)}ms (${optThroughput} pairs/s)`;
   t.diagnostic(msg);
   process.stderr.write(`${msg}\n`);
-  assert.ok(Number.isFinite(speedup) && speedup > 0, 'invalid reference timing');
+  assert.ok(baselineMs > 0 && optimizedMs > 0, 'invalid clock reading');
 
   store.close();
   benchStore.close();
 });
 
-test('Benchmark & Parity 2: Token-Regime rolling horizon lookup (O(N) linear scan -> O(log N) binary search)', t => {
+test('Algorithm example (test-local implementations): Token-Regime rolling horizon lookup (O(N) linear scan -> O(log N) binary search)', t => {
   interface BenchBucket {
     bucketTs: number;
     price: number;
@@ -565,13 +564,12 @@ test('Benchmark & Parity 2: Token-Regime rolling horizon lookup (O(N) linear sca
       if (hit) sumOpt += hit.price;
     }
   }
-  const optMs = Math.max(0.05, performance.now() - t1);
+  const optMs = performance.now() - t1;
 
   assert.equal(sumOpt, sumBase);
-  const speedup = baseMs / optMs;
   const totalLookups = queries.length * 3;
-  const msg = `[bench:token-regime-horizon-lookup] lookups=${totalLookups} N=${nPoints} reference=${baseMs.toFixed(2)}ms optimized=${optMs.toFixed(2)}ms speedup=${speedup.toFixed(1)}x`;
+  const msg = `[algorithm-only:token-regime-horizon-lookup] lookups=${totalLookups} N=${nPoints} reference=${baseMs.toFixed(2)}ms optimized=${optMs.toFixed(2)}ms`;
   t.diagnostic(msg);
   process.stderr.write(`${msg}\n`);
-  assert.ok(Number.isFinite(speedup) && speedup > 0, 'invalid reference timing');
+  assert.ok(baseMs > 0 && optMs > 0, 'invalid clock reading');
 });

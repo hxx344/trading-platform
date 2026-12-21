@@ -30,6 +30,22 @@ function median(samples: readonly number[]): number {
   return sorted.length % 2 === 1 ? sorted[mid]! : (sorted[mid - 1]! + sorted[mid]!) / 2;
 }
 
+function sampleTable(reference: () => string[][], current: () => string[][]): [number[], number[]] {
+  const expected = reference();
+  assert.deepEqual(current(), expected);
+  const samples: [number[], number[]] = [[], []];
+  for (let batch = 0; batch < 4; batch++) {
+    for (const i of (batch % 2 ? [1, 0] : [0, 1])) {
+      const run = i === 0 ? reference : current;
+      const start = performance.now();
+      const rows = run();
+      samples[i]!.push(performance.now() - start);
+      assert.deepEqual(rows, expected);
+    }
+  }
+  return samples;
+}
+
 // Pre-audit baseline formatters (exact pre-change code from analytics-model.ts & asset-format.ts).
 function baselineFormatUsd(value: number): string {
   const sign = value < 0 ? '-' : '';
@@ -248,54 +264,15 @@ test('benchmark: 5,000-row analytics/asset table projection + radar/overlay/log/
     },
   };
 
-  const runBaselineTablePass = (): number => {
-    let checksum = 0;
-    for (let i = 0; i < rowCount; i++) {
-      const r = tableRows[i]!;
-      checksum += baselineFormatUsd(r.equity).length;
-      checksum += baselineFormatSignedUsd(r.pnl).length;
-      checksum += baselineFormatInt(r.trades).length;
-      checksum += baselineFormatQty(r.qty, 3).length;
-      checksum += baselineStamp(r.iso).length;
-      checksum += baselineFullStamp(r.iso).length;
-    }
-    return checksum;
-  };
-
-  const runOptimizedTablePass = (): number => {
-    let checksum = 0;
-    for (let i = 0; i < rowCount; i++) {
-      const r = tableRows[i]!;
-      checksum += formatUsd(r.equity).length;
-      checksum += formatSignedUsd(r.pnl).length;
-      checksum += formatInt(r.trades).length;
-      checksum += formatQty(r.qty, 3).length;
-      checksum += stamp(r.iso).length;
-      checksum += fullStamp(r.iso).length;
-    }
-    return checksum;
-  };
-
-  // Warmup both paths and assert identical total output character count across all 30,000 cells.
-  const baseChecksum = runBaselineTablePass();
-  const optChecksum = runOptimizedTablePass();
-  assert.equal(optChecksum, baseChecksum, 'all 30,000 formatted cells must match baseline character length');
-
-  const baselineSamples: number[] = [];
-  for (let iter = 0; iter < 3; iter++) {
-    const tStart = performance.now();
-    const sum = runBaselineTablePass();
-    baselineSamples.push(performance.now() - tStart);
-    assert.equal(sum, baseChecksum);
-  }
-
-  const optimizedSamples: number[] = [];
-  for (let iter = 0; iter < 15; iter++) {
-    const tStart = performance.now();
-    const sum = runOptimizedTablePass();
-    optimizedSamples.push(performance.now() - tStart);
-    assert.equal(sum, baseChecksum);
-  }
+  const runBaselineTablePass = () => tableRows.map(r => [
+    baselineFormatUsd(r.equity), baselineFormatSignedUsd(r.pnl), baselineFormatInt(r.trades),
+    baselineFormatQty(r.qty, 3), baselineStamp(r.iso), baselineFullStamp(r.iso),
+  ]);
+  const runOptimizedTablePass = () => tableRows.map(r => [
+    formatUsd(r.equity), formatSignedUsd(r.pnl), formatInt(r.trades),
+    formatQty(r.qty, 3), stamp(r.iso), fullStamp(r.iso),
+  ]);
+  const [baselineSamples, optimizedSamples] = sampleTable(runBaselineTablePass, runOptimizedTablePass);
 
   // Also benchmark the full multi-module view-model pipeline (radar 5k + log search/merge 5k + 30d hourly stability + 5k overlay + portfolio join).
   const pipelineSamples: number[] = [];
@@ -311,15 +288,14 @@ test('benchmark: 5,000-row analytics/asset table projection + radar/overlay/log/
   }
 
   const baseMedianMs = median(baselineSamples);
-  const optMedianMs = Math.max(0.001, median(optimizedSamples));
-  const speedup = baseMedianMs / optMedianMs;
+  const optMedianMs = median(optimizedSamples);
   const pipelineMedianMs = median(pipelineSamples);
 
   t.diagnostic(
-    `[benchmark] 5,000-row x 6-col (30,000 cells) table projection: reference=${baseMedianMs.toFixed(2)}ms, optimized=${optMedianMs.toFixed(3)}ms, speedup=${speedup.toFixed(1)}x; full 5k view-model pipeline=${pipelineMedianMs.toFixed(2)}ms`,
+    `[benchmark] 5,000-row x 6-col (30,000 cells) table projection: reference=${baseMedianMs.toFixed(2)}ms, optimized=${optMedianMs.toFixed(3)}ms; full 5k view-model pipeline=${pipelineMedianMs.toFixed(2)}ms`,
   );
 
-  assert.ok(Number.isFinite(speedup) && speedup > 0, 'invalid reference timing');
+  assert.ok(baseMedianMs > 0 && optMedianMs > 0, 'invalid clock reading');
 });
 
 test('benchmark: 5,000-row cross-module positions/fundingbook/options/daily-report/operations projection', t => {
@@ -365,59 +341,19 @@ test('benchmark: 5,000-row cross-module positions/fundingbook/options/daily-repo
     assert.equal(formatDailyUsd(r.pnl, true), baselineDailyUsd(r.pnl));
   }
 
-  const runBaseline = (): number => {
-    let acc = 0;
-    for (let i = 0; i < rowCount; i++) {
-      const r = rows[i]!;
-      acc += baselineBeijing(r.iso).length;
-      acc += baselineFbUsd(r.notional).length;
-      acc += baselineFbSignedUsd(r.pnl).length;
-      acc += baselineOptMoney(r.notional).length;
-      acc += baselineOptSigned(r.pnl).length;
-      acc += baselineDailyUsd(r.pnl).length;
-      acc += fmtPositionAmount(r.decStr, true).length;
-      acc += formatChinaDateTime(r.ts).length;
-    }
-    return acc;
-  };
-
-  const runOptimized = (): number => {
-    let acc = 0;
-    for (let i = 0; i < rowCount; i++) {
-      const r = rows[i]!;
-      acc += beijingTime(r.iso, '—', true).length;
-      acc += fbUsd(r.notional, 2).length;
-      acc += fbSignedUsd(r.pnl, 2).length;
-      acc += optMoney(r.notional).length;
-      acc += optSignedMoney(r.pnl).length;
-      acc += formatDailyUsd(r.pnl, true).length;
-      acc += fmtPositionAmount(r.decStr, true).length;
-      acc += formatChinaDateTime(r.ts).length;
-    }
-    return acc;
-  };
-
-  const expected = runBaseline();
-  assert.equal(runOptimized(), expected);
-
-  const baseTimes: number[] = [];
-  for (let i = 0; i < 3; i++) {
-    const t0 = performance.now();
-    assert.equal(runBaseline(), expected);
-    baseTimes.push(performance.now() - t0);
-  }
-  const optTimes: number[] = [];
-  for (let i = 0; i < 15; i++) {
-    const t0 = performance.now();
-    assert.equal(runOptimized(), expected);
-    optTimes.push(performance.now() - t0);
-  }
-
+  const runBaseline = () => rows.map(r => [
+    baselineBeijing(r.iso), baselineFbUsd(r.notional), baselineFbSignedUsd(r.pnl), baselineOptMoney(r.notional),
+    baselineOptSigned(r.pnl), baselineDailyUsd(r.pnl), fmtPositionAmount(r.decStr, true), formatChinaDateTime(r.ts),
+  ]);
+  const runOptimized = () => rows.map(r => [
+    beijingTime(r.iso, '—', true), fbUsd(r.notional, 2), fbSignedUsd(r.pnl, 2), optMoney(r.notional),
+    optSignedMoney(r.pnl), formatDailyUsd(r.pnl, true), fmtPositionAmount(r.decStr, true), formatChinaDateTime(r.ts),
+  ]);
+  const [baseTimes, optTimes] = sampleTable(runBaseline, runOptimized);
   const baseMed = median(baseTimes);
-  const optMed = Math.max(0.001, median(optTimes));
-  const ratio = baseMed / optMed;
+  const optMed = median(optTimes);
   t.diagnostic(
-    `[benchmark] 5,000-row x 8-col (40,000 cells) positions/fundingbook/options/daily-report projection: reference=${baseMed.toFixed(2)}ms, optimized=${optMed.toFixed(3)}ms, speedup=${ratio.toFixed(1)}x`,
+    `[benchmark] 5,000-row x 8-col (40,000 cells) positions/fundingbook/options/daily-report projection: reference=${baseMed.toFixed(2)}ms, optimized=${optMed.toFixed(3)}ms`,
   );
-  assert.ok(Number.isFinite(ratio) && ratio > 0, 'invalid reference timing');
+  assert.ok(baseMed > 0 && optMed > 0, 'invalid clock reading');
 });

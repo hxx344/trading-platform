@@ -994,9 +994,8 @@ test('Benchmark 核心热路径（decimal 定点运算 / readView 不可变预�
     sinkOpt = floorToStep(qtys[idx]!, qtyStep);
     if (!isMultiple(prices[idx]!, tickStep)) sinkOpt = '';
   }
-  const decOptMs = Math.max(0.01, performance.now() - tDecOpt0);
+  const decOptMs = performance.now() - tDecOpt0;
   assert.equal(sinkOpt, sinkBase);
-  const decSpeedup = decBaselineMs / decOptMs;
 
   // 2) readViewReply + markImmutableView + cached gzip Buffer benchmark (120 KB dashboard snapshot burst reads)
   const snapshotRows = Array.from({ length: 600 }, (_, i) => ({
@@ -1034,9 +1033,8 @@ test('Benchmark 核心热路径（decimal 定点运算 / readView 不可变预�
     const gz = rep.gzip!;
     viewOptBytes += gz.length + rep.headers[READ_VERSION]!.length;
   }
-  const viewOptMs = Math.max(0.01, performance.now() - tViewOpt0);
+  const viewOptMs = performance.now() - tViewOpt0;
   assert.equal(viewOptBytes, viewBaseBytes);
-  const viewSpeedup = viewBaselineMs / viewOptMs;
 
   // 3) candle-blocks 新数据源 windowed encodeCandleBlocks benchmark (15,000 hourly bars, tail window)
   const spanMs = 24 * 3_600_000;
@@ -1085,9 +1083,8 @@ test('Benchmark 核心热路径（decimal 定点运算 / readView 不可变预�
   for (let i = 0; i < candleRounds; i++) {
     candleOptCount += encodeCandleBlocks(freshArraysOpt[i]!, spanMs, '', tailFromAt).blocks.length;
   }
-  const candleOptMs = Math.max(0.01, performance.now() - tCandleOpt0);
+  const candleOptMs = performance.now() - tCandleOpt0;
   assert.equal(candleOptCount, candleBaseCount);
-  const candleSpeedup = candleBaselineMs / candleOptMs;
 
   // 4) read-redact memoized HMAC + field-meta + immutable snapshot redaction benchmark (400-row portfolio positions response)
   const redactKey = Buffer.alloc(32, 0x5a);
@@ -1150,8 +1147,7 @@ test('Benchmark 核心热路径（decimal 定点运算 / readView 不可变预�
 
   const tRedactOpt0 = performance.now();
   for (let i = 0; i < redactRounds; i++) fastRedactor(portfolioPayload, '/api/asset/positions');
-  const redactOptMs = Math.max(0.01, performance.now() - tRedactOpt0);
-  const redactSpeedup = redactBaselineMs / redactOptMs;
+  const redactOptMs = performance.now() - tRedactOpt0;
 
   // Timing is diagnostic. Guard the actual work saved independently of host load.
   const cached = readViewReply(readCache, 'GET:/api/var-screener/screen', '1', immutableSnapshot);
@@ -1166,8 +1162,8 @@ test('Benchmark 核心热路径（decimal 定点运算 / readView 不可变预�
   assert.ok(timeReads < 200, 'a repeated tail read must not rescan the entire prefix');
   assert.deepEqual(warm, first);
   t.diagnostic(
-    `Reference algorithms vs cached paths: decimal=${decSpeedup.toFixed(1)}x, view+gzip=${viewSpeedup.toFixed(1)}x, ` +
-    `new candle source=${candleSpeedup.toFixed(1)}x, immutable redaction=${redactSpeedup.toFixed(1)}x`,
+    `Diagnostic ms (uncached reference / current): decimal=${decBaselineMs} / ${decOptMs}, view+gzip=${viewBaselineMs} / ${viewOptMs}, ` +
+    `new candle source=${candleBaselineMs} / ${candleOptMs}, immutable redaction=${redactBaselineMs} / ${redactOptMs}`,
   );
 });
 

@@ -28,7 +28,7 @@ for (const size of [viewport, mobile]) {
   test(`浏览器标签切回等待响应时保留总览内容、筛选和位置，${size.width}px`, async t => {
     const site = await loadingSite(t, 'nonempty');
     const page = await openPage(t, browser, site, size);
-    const at = Date.UTC(2026, 10, 13, 8, 15);
+    const at = homeOverview('nonempty').generatedAt;
     await page.clock.setFixedTime(new Date(at));
     await page.goto(site.origin + '/#/overview');
     const filter = page.locator('[data-overview-abnormal-filter]');
@@ -61,7 +61,8 @@ for (const size of [viewport, mobile]) {
     const shellSuccess = page.waitForResponse(response => response.request() === shellRead.request());
     await shellRead.continue();
     await shellSuccess;
-    assert.match(await page.locator('.ov-subtitle').innerText(), /上次快照.*2026\D+11\D+13/);
+    const previousStamp = await page.evaluate(time => new Date(time).toLocaleString(), at);
+    assert.equal(await page.locator('.ov-subtitle').textContent(), '上次快照 · ' + previousStamp);
     assert.match(await page.locator('main').innerText(), /上次水位/);
     assert.doesNotMatch(await page.locator('main').innerText(), /快照正常/);
     const fresh = homeOverview('nonempty', nextDay);

@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto';
+import { anySignal } from '../any-signal.mjs';
 import { ContractError } from '../contracts.ts';
 import type { FetchLike } from '../live/http.ts';
 import type { CrossExService } from '../crossex/service.ts';
@@ -51,7 +52,7 @@ export function createCrossDesk(store: ExDivStore, get: CrossBridge, now: () => 
     navAttempt = now();
     const load = async (ticker: 'SQQQ' | 'TQQQ') => {
       const response = await fetchImpl('https://accounts.profunds.com/etfdata/ByFund/' + ticker + '-historical_nav.csv',
-        { signal: AbortSignal.any([signal, AbortSignal.timeout(8000)]), redirect: 'error' });
+        { signal: anySignal([signal], 8000), redirect: 'error' });
       if (!response.ok) throw Error('ProShares 净值暂不可用');
       return parseNav(await readBoundedText(response, 1_048_576), ticker, day);
     };

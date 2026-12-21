@@ -645,3 +645,27 @@ test('串行 C 事件逐笔校验专户汇率，跨过 6 秒后续取，旧汇�
   assert.equal(h.alerts.length, 2);
   assert(h.desk.view().rows.every(r => r.reason?.includes('汇率')));
 });
+
+test('收盘净值的两个在途请求都响应服务停止，取消后不入队和下单', async t => {
+  const h = await fixture(t);
+  h.authorize();
+  const stop = new AbortController();
+  const signals: AbortSignal[] = [];
+  const desk = createCrossDesk(h.store, () => h.cx, () => now, () => assert.fail('不应交接提醒'),
+    async (_, init) => {
+      const signal = init?.signal;
+      if (!signal) throw Error('未传中止信号');
+      signals.push(signal);
+      return new Promise<Response>((_, reject) => {
+        signal.addEventListener('abort', () => reject(signal.reason), { once: true });
+      });
+    });
+  const refreshing = desk.refresh(stop.signal);
+  assert.equal(signals.length, 2);
+  assert(signals.every(s => !s.aborted));
+  stop.abort();
+  assert(signals.every(s => s.aborted && s.reason === stop.signal.reason));
+  await refreshing;
+  assert.equal(h.cx.readonlyState().job, null);
+  assert.equal(desk.view().nav, null);
+});

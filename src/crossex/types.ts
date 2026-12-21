@@ -272,6 +272,7 @@ export interface Intent {
 export interface Order extends Intent {
   /** Only populated by exact FOK lookup, never inferred from a missing refusal message. */
   confirmedFokMiss?: true;
+  makerZero?: 'touch' | 'cancel';
   rejection?: string;
   rejectionCode?: string;
   id: string;
@@ -413,7 +414,7 @@ export interface CrossExHistoryPage {
   unmatched: LegExecution[];
 }
 export interface CrossExClient {
-  account(watch?: ReadWatch): Promise<Account>;
+  account(watch?: ReadWatch, expected?: { owned: Record<LegacyVenue, string>; plan: Plan }): Promise<Account>;
   history(watch?: ReadWatch): Promise<{
     orders: Order[];
     trades: Trade[];

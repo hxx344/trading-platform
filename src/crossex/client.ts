@@ -302,11 +302,11 @@ function plainMiss(error: Row, tif: unknown, ws = false) {
     Object.keys(error).every(k => k === 'label' || k === 'message' || (ws && k === 'code'));
 }
 
-function fokMissReason(reason: unknown) {
+function exactMissReason(reason: unknown, tif: unknown) {
   if (typeof reason === 'string' && reason.length <= 4096 && reason.trimStart().startsWith('{')) {
     try { reason = JSON.parse(reason); } catch { return false; }
   }
-  return isRecord(reason) ? plainMiss(reason, 'FOK') : marketMiss(reason, 'FOK');
+  return isRecord(reason) ? plainMiss(reason, tif) : marketMiss(reason, tif);
 }
 
 function parseOrder(row: Row, venue: Venue, sym?: string): Order {
@@ -748,8 +748,12 @@ function matchOrder(raw: unknown, intent: Intent, uid?: string, orderId?: string
   if (raw.time_in_force === 'FOK' && order.venue === 'GATE' && order.filled === '0' && order.terminal &&
       (raw.attribute == null || raw.attribute === 'COMMON') && absent(raw.label) && absent(raw.error) &&
       ((order.status === 'CANCELLED' && absent(raw.reason)) ||
-        (['CANCELLED', 'REJECT', 'FAIL'].includes(order.status) && fokMissReason(raw.reason)))) {
+        (['CANCELLED', 'REJECT', 'FAIL'].includes(order.status) && exactMissReason(raw.reason, 'FOK')))) {
     order.confirmedFokMiss = true;
+  }
+  if (isMakerTif(order.tif) && order.filled === '0' && order.terminal && absent(raw.label) && absent(raw.error)) {
+    if (order.status === 'REJECT' && exactMissReason(raw.reason, order.tif)) order.makerZero = 'touch';
+    if (order.status === 'CANCELLED' && absent(raw.reason)) order.makerZero = 'cancel';
   }
   if (order.average) {
     const diff = cmp(order.average, order.price);
@@ -1228,15 +1232,59 @@ export function createClient(credentials: Credentials, fetchImpl: typeof fetch =
   }
 
   return {
-    async account(watch) {
+    async account(watch, expected) {
       bound(watch);
       const at = Date.now();
       const leverageSyms = resolveTracked();
       const requiredLevs = resolveRequired();
       const trackedSet = new Set(isWildcardTracked() ? ['*'] : leverageSyms);
-      const accountReads = watch && !uid ? candidateAccount(watch) :
-        collect([list('open_orders', '', watch), get('accounts')]);
-      const [pair, positions, leverage] = await collect([accountReads, get('positions'), readLeverage(leverageSyms, requiredLevs)]);
+      const candidate = watch && !uid;
+      const orders = candidate ? undefined : list('open_orders', '', watch);
+      const funds = candidate ? undefined : get('accounts');
+      const accountReads = candidate ? candidateAccount(watch) : collect([orders!, funds!]);
+      const holdings = get('positions');
+      const levels = readLeverage(leverageSyms, requiredLevs);
+      const [pair, positions, leverage] = await collect([accountReads, holdings, levels]).catch(async error => {
+        if (!(error instanceof ReadFailure && error.transient) || candidate) throw error;
+        // The full parser cannot run on a partial read. Preserve independent vetoes from
+        // successful siblings, even when the failed GET finishes first.
+        const [open, balance, positions, limits] = await Promise.allSettled([orders!, funds!, holdings, levels]);
+        if (open.status === 'fulfilled') check(Array.isArray(open.value) && !open.value.length, 'CrossEx 仍有挂单，请先核对');
+        if (balance.status === 'fulfilled') {
+          const b = balance.value;
+          check(isRecord(b) && (!uid || b.user_id === uid) && b.position_mode === 'SINGLE' &&
+            (b.account_mode === 'CROSS_EXCHANGE' || b.exchange_type === 'CROSSEX') &&
+            (absent(b.account_mode) || b.account_mode === 'CROSS_EXCHANGE') &&
+            (absent(b.exchange_type) || b.exchange_type === 'CROSSEX') &&
+            cmp(amount(b.available_margin), '0') > 0 &&
+            (amount(b.maintenance_margin, 'nonnegative') === '0' || cmp(amount(b.maintenance_margin_rate), '1') > 0) &&
+            (amount(b.initial_margin, 'nonnegative') === '0' || cmp(amount(b.initial_margin_rate), '1') >= 0),
+          '账户或计划状态已变化，已暂停');
+        }
+        if (positions.status === 'fulfilled') {
+          const seen = new Set<LegacyVenue>();
+          for (const row of rows(positions.value, 9999)) {
+            const info = contractInfo(row, uid, trackedSet);
+            if (!expected || !info) continue;
+            check(isLegacySym(info.symbol) && isLegacyVenue(info.venue) && !seen.has(info.venue));
+            seen.add(info.venue);
+            const qty = amount(row.position_qty);
+            const signed = row.position_side === 'SHORT' && cmp(qty, '0') > 0 ? '-' + qty : qty;
+            check(cmp(signed, expected.owned[info.venue]) === 0, '实际持仓与本模块成交不符，禁止操作外部仓位');
+            const lev = info.venue === 'GATE' ? expected.plan.gateLeverage : expected.plan.shortLeverage;
+            if (qty !== '0') check((absent(row.leverage) || cmp(amount(row.leverage), lev) === 0) &&
+              (absent(row.max_leverage) || cmp(amount(row.max_leverage), lev) >= 0) &&
+              (absent(row.margin_mode) || row.margin_mode === 'CROSS'));
+          }
+          if (expected) check(LEGACY_VENUES.every(v => seen.has(v) || cmp(expected.owned[v], '0') === 0));
+        }
+        if (expected && limits.status === 'fulfilled') {
+          const p = expected.plan;
+          check(cmp(amount(limits.value[symbol('GATE')]), p.gateLeverage) === 0 &&
+            cmp(amount(limits.value[symbol(p.short)]), p.shortLeverage) === 0, '实际杠杆已变化，请重新预览');
+        }
+        throw error;
+      });
       const [open, balance] = pair as unknown[];
       let account: Account;
       try {

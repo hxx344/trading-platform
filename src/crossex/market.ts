@@ -144,9 +144,11 @@ function okxRow(raw: unknown, book: boolean, instId: string): Row {
   requireData(depth.instId === undefined || depth.instId === instId);
   return depth;
 }
-async function get(fetchImpl: typeof fetch, url: string, body?: unknown): Promise<Result | null> {
+const unavailable: Result = { data: undefined, at: 0 };
+async function get(fetchImpl: typeof fetch, url: string, body?: unknown, classify = false): Promise<Result | null> {
   const start = Date.now();
   const signal = AbortSignal.timeout(4000);
+  let received = false;
   try {
     const headers = { Accept: 'application/json', ...(url.startsWith(`${GATE}/futures/`) ? GATE_SIZE_HEADERS : {}) };
     const res = await fetchImpl(url, {
@@ -155,8 +157,10 @@ async function get(fetchImpl: typeof fetch, url: string, body?: unknown): Promis
         method: 'POST', headers: { ...headers, 'Content-Type': 'application/json' }, body: JSON.stringify(body),
       }),
     });
+    received = true;
     if (!res.ok) {
       void res.body?.cancel().catch(() => {});
+      if (classify && [408, 429, 500, 502, 503, 504].includes(res.status)) return unavailable;
       return null;
     }
     const data = await readJsonResponse(res, {
@@ -171,6 +175,7 @@ async function get(fetchImpl: typeof fetch, url: string, body?: unknown): Promis
     const localAt = start - ageMs;
     return { data, at: Number.isFinite(date) ? Math.min(date + 999 - ageMs, localAt) : localAt };
   } catch {
+    if (classify && (!received || signal.aborted)) return unavailable;
     return null;
   }
 }
@@ -444,6 +449,7 @@ export function marketLoader(fetchImpl: typeof fetch) {
 
 export function createMarket(fetchImpl: typeof fetch = fetch): MarketFeed {
   const load = marketLoader(fetchImpl);
+  const depthOrCapacity = (url: string, ttl: number) => ttl ? load(url, ttl) : get(fetchImpl, url, undefined, true);
   const specs = createSpecHistory();
   async function observeSpec(symbol: string, meta: Promise<Result | null> | null, contracts: Promise<Result | null>, fresh = false) {
     const parsed = parseSymbolInfo(symbol);
@@ -527,14 +533,14 @@ export function createMarket(fetchImpl: typeof fetch = fetch): MarketFeed {
       const instrument = load(`${GATE}/futures/${settle}/contracts/${native}`, ttl);
       [catalog, tiers, cap, book, mark, q.bookSpec] = await Promise.all([
         contracts, risks, capacity,
-        load(`${GATE}/futures/${settle}/order_book?contract=${native}&limit=100`, ttl),
+        depthOrCapacity(`${GATE}/futures/${settle}/order_book?contract=${native}&limit=100`, ttl),
         instrument, observeSpec(targetSymbol, instrument, contracts),
       ]);
     } else if (venue === 'BINANCE') {
       const native = `${base}${quoteCoin}`;
       [catalog, tiers, cap, book, mark, funding] = await Promise.all([
         contracts, risks, capacity,
-        load(`${BN}/depth?symbol=${native}&limit=100`, ttl),
+        depthOrCapacity(`${BN}/depth?symbol=${native}&limit=100`, ttl),
         load(`${BN}/premiumIndex?symbol=${native}`, ttl),
         korea && wantFunding ? load(`${BN}/fundingInfo`, 60_000) : null,
       ]);
@@ -545,7 +551,7 @@ export function createMarket(fetchImpl: typeof fetch = fetch): MarketFeed {
       const instId = xperp ? (await observed)?.native : `${base}-${quoteCoin}-SWAP`;
       [catalog, tiers, cap, book, mark, meta, funding, q.bookSpec] = await Promise.all([
         contracts, risks, capacity,
-        instId ? load(`${OKX}/market/books?instId=${instId}&sz=100`, ttl) : null,
+        instId ? depthOrCapacity(`${OKX}/market/books?instId=${instId}&sz=100`, ttl) : null,
         instId ? load(`${OKX}/public/mark-price?instType=${xperp ? 'FUTURES' : 'SWAP'}&instId=${instId}`, ttl) : null,
         instruments,
         wantFunding && instId ? load(`${OKX}/public/funding-rate?instId=${instId}`, ttl) : null,
@@ -589,7 +595,7 @@ export function createMarket(fetchImpl: typeof fetch = fetch): MarketFeed {
       try { q.capacity = capacityOfSymbol(targetSymbol, side, cap?.data); }
       catch {
         q.capacityError = '开仓容量不可用';
-        if (!cap) q.capacityUnavailable = true;
+        if (cap === unavailable) q.capacityUnavailable = true;
       }
     }
     if (isTradingVenue(venue)) {
@@ -601,7 +607,7 @@ export function createMarket(fetchImpl: typeof fetch = fetch): MarketFeed {
         requireData(specs.current(q));
       } catch {
         Object.assign(q, { at: 0, bids: [], asks: [], bid: null, ask: null });
-        if (!book && !missingMark && !errors.length && specs.current(q, true)) q.bookUnavailable = true;
+        if (book === unavailable && !missingMark && !errors.length && specs.current(q, true)) q.bookUnavailable = true;
         errors.push('盘口或合约乘数不可用');
       }
       if (missingMark) errors.push('标记价不可用');
@@ -659,7 +665,7 @@ export function createMarket(fetchImpl: typeof fetch = fetch): MarketFeed {
       const ruleTtl = fresh ? 0 : 15_000;
       const contracts = load(`${GATE}/crossex/rule/symbols?symbols=${symbols}`, ruleTtl);
       const risks = load(`${GATE}/crossex/rule/risk_limits?symbols=${symbols}`, ruleTtl);
-      const capacity = load(`${GATE}/crossex/rule/open_capacity`, ttl);
+      const capacity = depthOrCapacity(`${GATE}/crossex/rule/open_capacity`, ttl);
       const [gate, other] = await Promise.all([
         quoteSymbol(symbol('GATE'), 'LONG', contracts, risks, capacity, ttl, ruleTtl, true),
         quoteSymbol(symbol(short), 'SHORT', contracts, risks, capacity, ttl, ruleTtl, true),
@@ -673,7 +679,7 @@ export function createMarket(fetchImpl: typeof fetch = fetch): MarketFeed {
       const contracts = load(`${GATE}/crossex/rule/symbols?symbols=${syms}`, ruleTtl);
       const trading = isTradingVenue(pair.legA.venue) || isTradingVenue(pair.legB.venue);
       const risks = trading ? load(`${GATE}/crossex/rule/risk_limits?symbols=${syms}`, ruleTtl) : Promise.resolve(null);
-      const capacity = trading ? load(`${GATE}/crossex/rule/open_capacity`, ttl) : null;
+      const capacity = trading ? depthOrCapacity(`${GATE}/crossex/rule/open_capacity`, ttl) : null;
       const [legA, legB] = await Promise.all([
         quoteSymbol(pair.legA.symbol, pair.legA.side, contracts, risks, capacity, ttl, ruleTtl, true, koreaPair(pair) || pair.id === 'exdiv'),
         quoteSymbol(pair.legB.symbol, pair.legB.side, contracts, risks, capacity, ttl, ruleTtl, true, pair.id === 'exdiv'),

@@ -58,6 +58,7 @@ async function exchange(t: TestContext, commits?: number[], extraOptions?: Parti
   const hooks = {
     reply: undefined as undefined | Record<string, unknown>, beforeReject: (_payload: Row) => {},
     beforePositions: async () => {}, onDepthRead: () => {},
+    depthFailure: undefined as Response | undefined, capacityFailure: undefined as Response | undefined,
     restPosition: (row: Row): Row => row,
     onLookup: (_o: Row) => {},
     lookupReply: (o: Row): Row => o,
@@ -238,6 +239,7 @@ async function exchange(t: TestContext, commits?: number[], extraOptions?: Parti
     }, ...(flags.gateTier && v === 'GATE' ? [{ tier: '2', min_risk_limit_value: '120', max_risk_limit_value: '999999',
       leverage_max: '2', maintenance_rate: '0.01', quick_cal_amount: '0' }] : [])] })));
     if (path === 'rule/open_capacity') {
+      if (hooks.capacityFailure) return hooks.capacityFailure;
       if (flags.capacityFail) return new Response('unavailable', { status: 503 });
       return json(flags.capacity
         ? [{ symbol: symbol('BINANCE'), position_side: 'SHORT', available_to_open_notional: flags.capacity }]
@@ -247,6 +249,7 @@ async function exchange(t: TestContext, commits?: number[], extraOptions?: Parti
       in_delisting: false, quanto_multiplier: '1', mark_price: '10' });
     if (path.endsWith('/order_book')) return json({ ...depth('GATE'), update: now / 1000 });
     if (path.endsWith('/depth')) {
+      if (hooks.depthFailure) return hooks.depthFailure;
       if (flags.depthOffline) return new Response('offline', { status: 503 });
       hooks.onDepthRead();
       if (firstFill) await hooks.beforeDepth();
@@ -342,7 +345,7 @@ async function exchange(t: TestContext, commits?: number[], extraOptions?: Parti
 
 test('KORU 分批开仓在深度不足、断盘、账户超时或临发换盘后自动重读，释放配额且只发剩余量', async t => {
   t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
-  for (const cause of ['thin', 'offline', 'read', 'move', 'rpi', 'capacity']) {
+  for (const cause of ['thin', 'offline', 'read', 'move', 'rpi', 'capacity', 'okx']) {
     let advance: (() => void) | undefined;
     let reserved = 0;
     const f = await exchange(t, undefined, { checkL205(input) {
@@ -351,16 +354,17 @@ test('KORU 分批开仓在深度不足、断盘、账户超时或临发换盘后
       advance?.();
       return () => { reserved--; };
     } });
-    await f.start({ qty: '20', mode: cause === 'rpi' ? 'rpi' : 'maker' });
+    const short = cause === 'okx' ? 'OKX' : 'BINANCE';
+    await f.start({ qty: '20', mode: cause === 'rpi' ? 'rpi' : 'maker', short });
     await f.service.tick();
     assert.equal(f.ledger().job!.done, '10');
     t.mock.timers.tick(1200);
-    if (cause === 'thin' || cause === 'rpi') f.flags.depth = '1';
+    if (cause === 'thin' || cause === 'rpi' || cause === 'okx') f.flags.depth = '1';
     if (cause === 'offline') f.flags.depthOffline = true;
     if (cause === 'read') f.hooks.beforeAccount = async () => { throw new Error('offline'); };
     if (cause === 'capacity') f.flags.capacityFail = true;
     if (cause === 'move') advance = () => { f.flags.shortBid = '10.03'; f.publish('BINANCE'); };
-    if (cause !== 'offline') { f.publish('GATE'); f.publish('BINANCE'); }
+    if (cause !== 'offline') { f.publish('GATE'); f.publish(short); }
     await f.service.tick();
     const waiting = f.ledger();
     assert.match(waiting.job!.message, /自动复查/, cause + waiting.job!.message);
@@ -374,12 +378,12 @@ test('KORU 分批开仓在深度不足、断盘、账户超时或临发换盘后
     f.flags.capacityFail = false;
     f.hooks.beforeAccount = async () => {};
     t.mock.timers.tick(1000);
-    f.publish('GATE'); f.publish('BINANCE');
+    f.publish('GATE'); f.publish(short);
     await f.service.tick();
     assert.equal(f.ledger().job!.status, 'completed', f.ledger().job!.message);
     assert.equal(f.orders.length, 4);
     assert.equal(f.qty.GATE, '20');
-    assert.equal(f.qty.BINANCE, '-20');
+    assert.equal(f.qty[short], '-20');
     assert.equal(reserved, 0);
   }
 });
@@ -404,11 +408,51 @@ test('KORU 分批开仓复查遇专户新推送、容量不足或急停不能重
   }
 });
 
+test('KORU 分批开仓深度与风险混合失败、行情 403、容量格式错误等不因行情随后恢复而发单', async t => {
+  t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
+  for (const cause of ['margin', 'offline', 'denied', 'bad-json', 'rule', 'position', 'leverage']) {
+    const f = await exchange(t);
+    await f.start({ qty: '20', mode: 'fok' });
+    if (cause === 'margin') { f.flags.depth = '1'; f.flags.margin = '0.01'; }
+    if (cause === 'offline') { f.flags.depthOffline = true; f.flags.capacity = '1'; }
+    if (cause === 'denied') f.hooks.depthFailure = new Response('denied', { status: 403 });
+    if (cause === 'bad-json') f.hooks.capacityFailure = new Response('broken');
+    if (['rule', 'position', 'leverage'].includes(cause)) {
+      if (cause === 'rule') f.flags.maxMarket = 'invalid';
+      if (cause === 'position') f.qty.GATE = '5';
+      if (cause === 'leverage') f.flags.trackRisk = 'leverage';
+      f.hooks.beforeAccount = async () => { throw new Error('offline'); };
+    }
+    await f.service.tick();
+    assert.equal(f.ledger().job!.status, 'paused', cause + f.ledger().job!.message);
+    f.flags.depth = f.flags.margin = '10000';
+    f.flags.maxMarket = '1000';
+    f.qty.GATE = '0';
+    f.flags.trackRisk = '';
+    f.flags.depthOffline = false;
+    f.flags.capacity = '';
+    f.hooks.beforeAccount = async () => {};
+    f.hooks.depthFailure = f.hooks.capacityFailure = undefined;
+    t.mock.timers.tick(2000);
+    await f.service.tick();
+    assert.equal(f.dispatched.length, 0);
+  }
+});
+
 test('KORU 分批开仓仅明确同步触价可重算，鉴权、未知回执、额外字段和风险拒单不重挂', async t => {
   t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
-  for (const kind of ['touch', 'auth', 'unknown', 'extra', 'risk']) {
+  for (const kind of ['touch', 'auth', 'unknown', 'extra', 'risk', 'marginPush', 'positionPush', 'maxLeverage']) {
     const f = await exchange(t);
     await f.start({ qty: '20' });
+    if (kind === 'marginPush') f.hooks.beforeReject = () => {
+      f.push('asset', { ...f.asset(), available_balance: '0' });
+    };
+    if (kind === 'positionPush') f.hooks.beforeReject = () => {
+      f.push('position', { ...f.position('GATE'), position_qty: '5', position_value: '50' });
+    };
+    if (kind === 'maxLeverage') f.hooks.beforeReject = () => {
+      f.push('position', { ...f.position('GATE'), max_leverage: '2' });
+    };
     f.hooks.reply = {
       result: { code: kind === 'auth' ? '100002' : kind === 'unknown' ? '100004' : '100001',
         label: kind === 'risk' ? 'TRADE_INSUFFICIENT_AVAILABLE_MARGIN_ERROR' : 'ORDER_POC_IMMEDIATE' },
@@ -417,6 +461,10 @@ test('KORU 分批开仓仅明确同步触价可重算，鉴权、未知回执、
     await f.service.tick();
     const s = f.ledger();
     assert.equal(s.job!.status === 'running', kind === 'touch', kind + s.job!.message);
+    if (kind === 'positionPush') {
+      assert.equal(s.job!.pending?.text, f.dispatched[0].text);
+      assert.equal(s.pendingConflict, true);
+    }
     assert.equal(f.orders.length, 0);
     assert.equal(f.dispatched.length, 1);
     f.hooks.reply = undefined;

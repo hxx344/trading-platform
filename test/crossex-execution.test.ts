@@ -33,6 +33,7 @@ async function fixture(t: TestContext, extraOpts: Partial<ServiceOptions> = {}) 
     now: Date.now(), unknown: false, missing: false, externalLock: false, locked: false, setCalls: 0, setting: 'ok',
     seen: 0, delayed: false, rejectHedge: false, gateFill: '', shortBid: '10.01', stale: false, expired: false,
     accountAge: 0, markAge: 0, dispatchDelay: 0, onAccount: undefined as (() => Promise<void>) | undefined,
+    shortCapacity: null as string | null, cancelMaker: undefined as ((order: Order) => void) | undefined,
     onPause: undefined as ((ms: number) => void) | undefined,
     onBeforePlace: undefined as ((intent: Intent) => Promise<void>) | undefined,
     onPlace: undefined as (() => Promise<void>) | undefined,
@@ -51,7 +52,7 @@ async function fixture(t: TestContext, extraOpts: Partial<ServiceOptions> = {}) 
     const bid = venue === 'GATE' ? '9.99' : flags.shortBid, ask = venue === 'GATE' ? '10' : '10.02';
     return {
       venue, at: flags.now - (flags.stale ? 9000 : 0), bid, ask, bids: [[bid, '10000']], asks: [[ask, '10000']],
-      mark: '10', markAt: flags.now - flags.markAge, capacity: null, capacityAt: flags.now, capacityError: null,
+      mark: '10', markAt: flags.now - flags.markAge, capacity: venue === 'GATE' ? null : flags.shortCapacity, capacityAt: flags.now, capacityError: null,
       funding: '0', nextFunding: flags.now + 90000, ruleAt: flags.now, error: null,
       rule: { min: '0.1', minNotional: '5', step: '0.1', maxLimit: '50000', maxMarket: '1000', tick: '0.001',
         defaultLeverage: '5', tiers: [{ min: '0', max: '999999', leverage: '25', maintenance: '0.01', deduction: '0' }] },
@@ -108,6 +109,10 @@ async function fixture(t: TestContext, extraOpts: Partial<ServiceOptions> = {}) 
         const order = orders.find(o => o.text === intent.text);
         return flags.missing || !order ? null : flags.lookup?.(order) ?? order;
       },
+      ...(flags.cancelMaker ? { async cancel(_intent: Intent, id: string) {
+        guard!();
+        flags.cancelMaker!(orders.find(o => o.id === id)!);
+      } } : {}),
       async proveMissing(_intent, _at, watch) {
         flags.proofCount++;
         if (!flags.absent) throw new Error('替身无未成交证明');
@@ -457,6 +462,43 @@ test('KORU 分批开仓双 FOK 查单超时仅重查同一受理号，核不清�
     assert.equal(job.status, fail === 1 ? 'running' : 'review');
     assert.equal(f.orders.length, fail === 1 ? 2 : 1);
     assert.equal(job.pending?.text, fail === 1 ? undefined : f.orders[0].text);
+  }
+});
+
+test('KORU 分批开仓空腿 Maker 仅明确受理且触价或本地正常撤余可以续单', async t => {
+  for (const cause of ['touch', 'display', 'noAck', 'local', 'early', 'cancelError', 'mixed']) {
+    const f = await fixture(t);
+    await f.start({ mode: 'maker', makerLeg: 'B' });
+    f.flags.stale = cause === 'mixed';
+    if (cause === 'mixed') f.flags.shortCapacity = '1';
+    f.flags.unknown = cause === 'noAck';
+    let cancels = 0;
+    f.flags.cancelMaker = o => {
+      cancels++;
+      Object.assign(o, { terminal: true, status: 'CANCELLED', makerZero: 'cancel', at: f.flags.now });
+      if (cause === 'cancelError') throw new Error('timeout');
+    };
+    f.flags.onPlace = async () => {
+      const o = f.orders.at(-1)!;
+      Object.assign(o, { average: null, filled: '0', status: 'REJECT', makerZero: 'touch' });
+      f.a.positions.BINANCE = '0';
+      if (cause === 'display') { delete o.makerZero; o.rejection = '触及盘口对侧，Post-Only 挂单未挂出'; }
+      if (cause === 'early') Object.assign(o, { status: 'CANCELLED', makerZero: 'cancel' });
+      if (cause === 'local' || cause === 'cancelError') Object.assign(o, { status: 'OPEN', terminal: false, makerZero: undefined });
+    };
+    await f.tick();
+    const job = (await f.read()).job!;
+    const allowed = cause === 'touch' || cause === 'local';
+    assert.equal(job.status, allowed ? 'running' : 'paused', cause + job.message);
+    if (cause === 'local') assert.equal(cancels, 1);
+    if (cause === 'touch') assert.equal(job.openRetry?.attempts, 1);
+    assert.equal(job.done, '0');
+    f.flags.onPlace = undefined;
+    f.flags.unknown = f.flags.stale = false;
+    f.flags.shortCapacity = null;
+    const before = f.orders.length;
+    await f.tick(15000);
+    assert.equal(f.orders.length, before + (allowed ? 2 : 0), cause);
   }
 });
 
@@ -3908,6 +3950,7 @@ async function realClientFixture(t: TestContext) {
     expired: false,
     locked: false,
     postCalls: 0,
+    markAge: 0, onReserve: () => {},
     positions: { GATE: '0', BINANCE: '0', OKX: '0' } as Record<Venue, string>,
     openOrders: [] as unknown[],
     historyOrders: [] as unknown[],
@@ -3922,7 +3965,7 @@ async function realClientFixture(t: TestContext) {
     const bid = venue === 'GATE' ? '9.99' : '10.01', ask = venue === 'GATE' ? '10' : '10.02';
     return {
       venue, at: nowMs, bid, ask, bids: [[bid, '10000']], asks: [[ask, '10000']],
-      mark: '10', markAt: nowMs, capacity: null, capacityAt: nowMs, capacityError: null,
+      mark: '10', markAt: nowMs - state.markAge, capacity: null, capacityAt: nowMs, capacityError: null,
       funding: '0', nextFunding: nowMs + 90000, ruleAt: nowMs, error: null,
       rule: { min: '0.1', minNotional: '5', step: '0.1', maxLimit: '50000', maxMarket: '1000', tick: '0.001',
         defaultLeverage: '5', tiers: [{ min: '0', max: '999999', leverage: '25', maintenance: '0.01', deduction: '0' }] },
@@ -3992,6 +4035,7 @@ async function realClientFixture(t: TestContext) {
     },
     market: { async read(short) { return { gate: quote('GATE'), short: quote(short) }; } },
     clientFactory: (creds, _fetch, guard, expectedUid) => createClient(creds, fakeFetch, guard, expectedUid),
+    checkL205(input) { if (input.reserve) state.onReserve(); },
   };
   let service = openCrossEx(opts);
   t.after(() => { service.close(); rmSync(dir, { recursive: true, force: true }); });
@@ -4014,6 +4058,54 @@ async function realClientFixture(t: TestContext) {
     restart() { service.close(); assert.equal(state.locked, false); service = openCrossEx(opts); },
   };
 }
+
+test('KORU 分批开仓双 FOK 真实临发守卫遇报价过期时不发送且等待新盘', async t => {
+  t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
+  const f = await realClientFixture(t);
+  await f.start({ qty: '30', intervalSec: 1 });
+  f.state.markAge = 11950;
+  f.state.onReserve = () => { t.mock.timers.tick(100); };
+  await f.tick();
+  const s = await f.read();
+  assert.equal(f.state.postCalls, 0);
+  assert.equal(s.job!.pending, null);
+  assert.match(s.job!.message, /自动复查/);
+  f.state.markAge = 0;
+  f.state.onPost = async () => Response.json({ label: 'TRADE_ORDER_FOK_FAILED' }, { status: 400 });
+  t.mock.timers.tick(1000);
+  await f.tick();
+  assert.equal(f.state.postCalls, 1);
+  assert.equal((await f.read()).job!.openRetry?.attempts, 2);
+});
+
+test('KORU 分批开仓并行历史无 text 成交与同步拒单相遇时保留原号', async t => {
+  const f = await realClientFixture(t);
+  await f.start({ qty: '30', intervalSec: 1 });
+  const postEntered = signal(), releasePost = signal();
+  let text = '';
+  f.state.onPost = async body => {
+    text = String(body.text);
+    postEntered.release();
+    await releasePost.ready;
+    return Response.json({ label: 'TRADE_ORDER_FOK_FAILED' }, { status: 400 });
+  };
+  const tick = f.tick();
+  await postEntered.ready;
+  f.state.historyTrades = [{
+    user_id: '42', symbol: 'GATE_FUTURE_KORU_USDT', side: 'BUY', order_id: '99',
+    transaction_id: '501', qty: '3', price: '10', create_time: String(Date.now()), text: '',
+  }];
+  await f.read();
+  f.state.historyTrades = [];
+  releasePost.release();
+  await tick;
+  const job = (await f.read()).job!;
+  assert.equal(job.pending?.text, text);
+  assert.equal(job.status, 'review');
+  assert.equal(job.done, '0');
+  await f.tick();
+  assert.equal(f.state.postCalls, 1);
+});
 
 test('CrossEx 双 FOK 真实接线：回号前已结束读取的无 text 成交阻断矛盾 0/1 终态清未决，仅新鲜足量终态可结清', async t => {
   for (const badFill of ['0', '1'] as const) for (const textField of [undefined, ''] as const) {

@@ -459,7 +459,10 @@ function margin(q: Quote, limit: string | null, plan: Plan, account: Account | n
   };
 }
 
-function checkMargin(result: Pricing, market: Market, plan: Plan, account: Account | null, remaining: Decimal, prior = new D(0)) {
+type MarginCheck = Pick<Pricing, 'gateLimit' | 'shortLimit' | 'shortEstimate' | 'errors'> &
+  Partial<Pick<Pricing, 'gate' | 'short' | 'orderIM' | 'positionIM' | 'positionMM' | 'requiredMargin'>>;
+
+function checkMargin(result: MarginCheck, market: Market, plan: Plan, account: Account | null, remaining: Decimal, prior = new D(0)) {
   const gate = result.gate = margin(market.gate, result.gateLimit, plan, account, remaining, result.errors, prior);
   const short = result.short = margin(market.short, result.shortLimit, plan, account, remaining, result.errors, prior, result.shortEstimate);
   if (!gate || !short) return;
@@ -491,6 +494,22 @@ function checkMargin(result: Pricing, market: Market, plan: Plan, account: Accou
   const required = longNeed.plus(shortNeed);
   result.requiredMargin = required.toFixed();
   if (budget.lt(required)) result.errors.push('可用保证金不足（含剩余计划和最坏成交浮亏）');
+}
+
+// A quote failure can short-circuit normal pricing before it computes margin.
+// Use the visible prices and marks as a veto only. Never derive an executable price here.
+export function koruWaitRisk(market: Market, plan: Plan, account: Account, done: string, base = '0') {
+  const { gate, short } = market;
+  if (gate.venue !== 'GATE' || short.venue !== plan.short || !gate.mark || !short.mark ||
+      !gate.rule || !short.rule || gate.halted || short.halted) return '行情或合约规则不可用，请核对';
+  if (plan.mode === 'rpi' && (plan.makerLeg === 'B' ? short : gate).rule?.supportRpi !== true) return '挂单腿未确认支持 RPI';
+  const bid = short.bid ?? short.mark;
+  const risk: MarginCheck = {
+    errors: [], gateLimit: D.max(gate.ask ?? gate.mark, gate.mark).toFixed(),
+    shortLimit: usesMarketHedge(plan) ? null : bid, shortEstimate: bid,
+  };
+  checkMargin(risk, { gate, short: { ...short, bid } }, plan, account, new D(plan.qty).minus(done), new D(base));
+  return risk.errors[0] ?? (risk.requiredMargin == null ? '无法核实剩余计划保证金' : undefined);
 }
 
 const baseSegments = new WeakMap<PricingBase, { venueMismatch: boolean; post: string[] }>();

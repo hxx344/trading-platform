@@ -1152,11 +1152,22 @@ test('KORU 分批开仓只以明确的原号零成或无矛盾拒单识别 FOK �
       (e: unknown) => e instanceof OrderRejected && e.marketMiss === (status === 400 || status === 422));
   }
   for (const status of [400, 401, 429, 503]) {
-    await assert.rejects(fixture({ accounts: new Response('', { status }) }).client.account(),
+    await assert.rejects(fixture({ accounts: new Response('', { status }), open_orders: [] }).client.account(),
       (e: unknown) => e instanceof ReadFailure && e.transient === (status === 429 || status === 503));
   }
   await assert.rejects(fixture({ accounts: new Response('', { status: 503 }), positions: new Response('', { status: 403 }) }).client.account(),
     (e: unknown) => e instanceof ReadFailure && e.auth && !e.transient);
+  for (const extra of [{ accounts: { ...account, user_id: '20' }, open_orders: [] }, { open_orders: [open] }]) {
+    await assert.rejects(fixture({ ...extra, positions: new Response('', { status: 503 }) }, undefined, '19').client.account(),
+      (e: unknown) => !(e instanceof ReadFailure && e.transient));
+  }
+  const maker: Intent = { ...intent, venue: 'BINANCE', side: 'SELL', tif: 'POC', text: 'cx-m-11111111-1111-4111-8111-111111111111' };
+  for (const reason of ['ORDER_POC_IMMEDIATE', 'ORDER_POC_IMMEDIATE: denied', { label: 'ORDER_POC_IMMEDIATE', order_id: '99' }]) {
+    const row = { ...order, symbol: binance, side: 'SELL', time_in_force: 'POC', text: maker.text,
+      state: 'REJECT', executed_qty: '0', executed_avg_price: '0', reason };
+    const checked = await missingFixture({ ['orders/' + maker.text]: row }).client.lookup(maker);
+    assert.equal(checked?.makerZero === 'touch', reason === 'ORDER_POC_IMMEDIATE');
+  }
 });
 
 test('CrossEx FOK refusal whitelist classifies fatal vs liquidity rejections without leaking secrets, and parseAccount reads unified margin & fail-soft positionDetails', async () => {

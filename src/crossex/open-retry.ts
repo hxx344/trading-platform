@@ -12,13 +12,26 @@ export function splitKoruOpen(plan: Plan) {
     isLegacyKoruPair(resolvePair(plan)) && new D(plan.qty).gt(plan.slice);
 }
 
+export function openReadCheck(rt: Runtime) {
+  const { job, owned } = rt.book.state;
+  if (job?.status === 'running' && splitKoruOpen(job.plan)) return { owned, plan: job.plan };
+}
+
 // Wait for both reads. A faster network failure must not hide a sibling's hard failure.
 export async function readBatchInputs(plan: Plan, market: Promise<Market>, account: Promise<Account>): Promise<[Market, Account]> {
   if (!splitKoruOpen(plan)) return Promise.all([market, account]);
   const [quotes, owner] = await Promise.allSettled([market, account]);
-  if (quotes.status === 'rejected' && !(quotes.reason instanceof ReadFailure && quotes.reason.transient)) throw quotes.reason;
+  if (quotes.status === 'rejected') throw new ReadFailure('CrossEx 查询失败，请检查账户与权限');
+  if (owner.status === 'rejected' && owner.reason instanceof ReadFailure && owner.reason.transient) {
+    const { gate, short } = quotes.value;
+    if (gate.venue !== 'GATE' || short.venue !== plan.short ||
+        [gate, short].some(q => q.halted || !q.rule || !q.mark || (q.error && !q.bookUnavailable) ||
+          (q.capacityError && !q.capacityUnavailable)) ||
+        (plan.mode === 'rpi' && (plan.makerLeg === 'B' ? short : gate).rule?.supportRpi !== true)) {
+      throw new ReadFailure('账户或盘口读取失败，已暂停');
+    }
+  }
   if (owner.status === 'rejected') throw owner.reason;
-  if (quotes.status === 'rejected') throw quotes.reason;
   return [quotes.value, owner.value];
 }
 

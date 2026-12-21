@@ -7,9 +7,9 @@ import { executePairBatch, reconcileGenericPending } from './generic-exec.ts';
 import { conflict, emptyEvidence, flat, venues, type Book, type Ledger } from './ledger.ts';
 import type { MarketFeed } from './market.ts';
 import { accountLevFor, isLegacyExecution, isLegacyKoruPair, isLegacyVenue, legacyKoruSymbol, resolvePair } from './pair.ts';
-import { onlyMarketIssues, planHedgeSlice, priceBalance, pricePlan } from './pricing.ts';
+import { koruWaitRisk, onlyMarketIssues, planHedgeSlice, priceBalance, pricePlan } from './pricing.ts';
 import { MarketMoved } from './maker-market.ts';
-import { readBatchInputs, splitKoruOpen, waitForOpen } from './open-retry.ts';
+import { openReadCheck, readBatchInputs, splitKoruOpen, waitForOpen } from './open-retry.ts';
 import { rebalanceAbsentAfter, rebalanceConflictHandoffAfter, resolvePendingRebalance } from './rebalance.ts';
 import { applyMakerTerminalDraft, executeMaker, makerGap, readAccountAfterSettled, recoverMaker, requireIntent, type SettledOrder } from './rpi.ts';
 import { verifyReconnectedPositions, type MakerLink } from './maker-state.ts';
@@ -232,7 +232,10 @@ async function submit(runtime: Runtime, client: CrossExClient, intent: Intent) {
     if (book.blocked || book.state.job?.pending?.text !== intent.text) throw error;
     if (error instanceof OrderRejected) {
       await runtime.reads.settle(intent.text, () => {
-        if (book.state.orderEvidence || book.state.pendingId) throw conflict('委托拒绝与已见证据不符，保留原号');
+        if (book.state.orderEvidence || book.state.pendingId ||
+            (book.state.pendingAliases?.length && splitKoruOpen(book.state.job!.plan) && DUAL_FOK_FIRST.test(intent.text))) {
+          throw conflict('委托拒绝与已见证据不符，保留原号');
+        }
         book.update(s => {
           s.job!.pending = null;
           s.pendingAt = null;
@@ -1023,7 +1026,7 @@ export async function executeBatch(runtime: Runtime): Promise<HedgeTickOutcome> 
     let initial, account;
     try {
       [initial, account] = await readBatchInputs(plan,
-        link ? link.prices.read(market, plan, true) : market.read(plan.short, true), api.account());
+        link ? link.prices.read(market, plan, true) : market.read(plan.short, true), api.account(undefined, openReadCheck(runtime)));
     } catch (error) {
       if (error instanceof ReadFailure && error.transient && unchanged() &&
           waitForOpen(runtime, job, fence, '账户或行情读取暂时失败')) return {};
@@ -1037,7 +1040,8 @@ export async function executeBatch(runtime: Runtime): Promise<HedgeTickOutcome> 
     let snapshot;
     try { snapshot = link?.prices.latest(initial, plan) ?? initial; }
     catch (error) {
-      if (error instanceof MarketMoved && unchanged() && waitForOpen(runtime, job, fence, '执行盘口已更新')) return {};
+      if (error instanceof MarketMoved && split && unchanged() && !koruWaitRisk(initial, plan, account, job.done, base) &&
+          waitForOpen(runtime, job, fence, '执行盘口已更新')) return {};
       throw error;
     }
     const price = pricePlan(snapshot, plan, now(), account, job.done, base);
@@ -1046,7 +1050,11 @@ export async function executeBatch(runtime: Runtime): Promise<HedgeTickOutcome> 
       return {};
     }
     if (price.errors.length || !price.gateLimit || (!usesMarketHedge(plan) && !price.shortLimit)) {
-      if (onlyMarketIssues(price) && unchanged() && waitForOpen(runtime, job, fence, price.errors[0])) return {};
+      if (split && onlyMarketIssues(price) && unchanged()) {
+        const risk = koruWaitRisk(snapshot, plan, account, job.done, base);
+        if (risk) throw conflict(risk);
+        if (waitForOpen(runtime, job, fence, price.errors[0])) return {};
+      }
       throw conflict(price.errors[0] ?? '本批未取得保护价');
     }
     if (isMakerMode(plan.mode)) {

@@ -6,7 +6,7 @@ import { join } from 'node:path';
 import { test, type TestContext } from 'node:test';
 import { DatabaseSync } from 'node:sqlite';
 import { ContractError } from '../src/contracts.ts';
-import { collectEvidence, evidenceRows, OrderEvidence, OrderRejected, POST_ONLY_REJECTION, TerminalOpenOrdersError } from '../src/crossex/client.ts';
+import { collectEvidence, evidenceRows, OrderEvidence, OrderRejected, POST_ONLY_REJECTION, ReadFailure, TerminalOpenOrdersError } from '../src/crossex/client.ts';
 import { D } from '../src/crossex/guards.ts';
 import { digest, flat } from '../src/crossex/ledger.ts';
 import type { Quote } from '../src/crossex/market.ts';
@@ -34,6 +34,7 @@ async function fixture(t: TestContext) {
     page: null as { orders: Order[]; trades: Trade[] } | null,
     report: (o: Order) => o,
     lockHeld: false, beforeLookup: async () => {}, misses: 0, supportRpi: true,
+    beforeMaker: () => {},
     onRead: async () => {}, onHistory: async () => {}, onShort: async (q: Quote) => q,
     onOpenOrders: null as ((active: Order[]) => Order[]) | null,
     onPause: null as ((ms: number) => void | Promise<void>) | null,
@@ -97,6 +98,7 @@ async function fixture(t: TestContext) {
       async place(intent) {
         guard!();
         assert.ok(flags.locked && (intent.tif === 'FOK' || flags.connected));
+        if (intent.venue === 'GATE') flags.beforeMaker();
         if (flags.refuse) throw new OrderRejected('CrossEx 专户未获 RPI 做市权限');
         const o: Order = { ...intent, id: String(orders.length + 1), at: flags.now, status: 'NEW', terminal: false, filled: '0', average: null };
         orders.push(o);
@@ -2097,6 +2099,49 @@ test('resolve-conflict 平仓双槽/全成结清、并发 revision 漂移、sett
     fRace.service.command('control', { ...handoffBody, iocText: 'tampered-text' }, 'session'),
     (e: unknown) => e instanceof ContractError && e.status === 409 && e.code === 'request_reused',
   );
+});
+
+test('KORU 分批开仓批末核仓只补读两次，仍超时不重挂也不重复对冲', async t => {
+  for (const failed of [1, 3]) {
+    const f = await fixture(t);
+    await f.start({ mode: 'maker', qty: '20' });
+    let attempts = 0;
+    f.flags.placing = o => { if (o.venue === 'GATE') f.fill(o, o.qty); };
+    f.flags.onAccount = async () => {
+      if (f.orders.length === 2 && ++attempts <= failed) throw new ReadFailure('offline', false, true);
+    };
+    await f.service.tick();
+    f.flags.onAccount = async () => {};
+    const s = await f.state();
+    assert.equal(attempts, Math.min(failed + 1, 3));
+    assert.equal(s.job!.status, failed === 1 ? 'running' : 'review', s.job!.message);
+    assert.equal(s.job!.done, '10');
+    assert.equal(f.orders.length, 2);
+  }
+});
+
+test('KORU 分批开仓第 20 和 40 张同步触价拒单仍计入窗口与批内发送上限', async t => {
+  const f = await fixture(t);
+  await f.start({ mode: 'maker', qty: '20', slice: '10' });
+  const dispatched: number[] = [];
+  f.flags.beforeMaker = () => {
+    dispatched.push(f.flags.now);
+    if ([20, 40].includes(dispatched.length)) throw new OrderRejected(POST_ONLY_REJECTION, true, true);
+  };
+  let accepted = 0, last = 0;
+  f.flags.placing = o => {
+    if (o.venue === 'GATE' && ++accepted === 1) f.fill(o, '2');
+  };
+  f.flags.onSleep = async () => {
+    if (last === accepted) return;
+    last = accepted;
+    f.flags.bid = last % 2 === 1 ? '9.98' : '10.01';
+  };
+  const s = await f.tick();
+  assert.equal(s.job!.done, '2', s.job!.message);
+  assert.equal(dispatched.length, 40, s.job!.message);
+  assert.equal(accepted, 38);
+  for (const start of dispatched) assert.ok(dispatched.filter(at => at >= start && at < start + 10_000).length <= 20);
 });
 
 test('批内自动追价：超 20 次零成交追价保留先前成交记录，且受 40 单上限与 10s 限频窗口约束并短间隔续跑', async t => {

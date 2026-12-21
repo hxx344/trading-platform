@@ -9,12 +9,12 @@ import { D, matched, requireCurrent, requireOwned, requirePlan } from './guards.
 import { conflict, emptyEvidence, venues, type Ledger } from './ledger.ts';
 import { makerState, MAX_MAKER_RECONNECTS } from './maker-state.ts';
 import { MarketMoved } from './maker-market.ts';
-import { splitKoruOpen } from './open-retry.ts';
+import { openReadCheck, splitKoruOpen } from './open-retry.ts';
 import type { Market, Quote } from './market.ts';
 import { intentSymbol, isLegacyVenue, legacyKoruSymbol } from './pair.ts';
 import { canReconnect, privateFailureMessage } from './private-stream.ts';
 import {
-  checkHedge, checkMarketHedge, evaluateMaker, freshHedgeQuote, hedgeSize, makerHedgeLimit, makerMarketExpired,
+  checkHedge, checkMarketHedge, evaluateMaker, freshHedgeQuote, hedgeSize, koruWaitRisk, makerHedgeLimit, makerMarketExpired,
   marketHedgeDebit, marketHedgeSize, priceMakerOrder, type MakerPace, type Pricing,
 } from './pricing.ts';
 import {
@@ -75,7 +75,8 @@ function clearIntent(s: Ledger, slot: Slot) {
 
 // The intent and its independent evidence are durable before crossing the network boundary.
 // Even an unknown POST is followed only by a lookup using the original ID.
-async function send(rt: Runtime, slot: Slot, intent: Intent, guard: () => void, continuingBatch = false) {
+async function send(rt: Runtime, slot: Slot, intent: Intent, guard: () => void, continuingBatch = false,
+  unexplainedPosition?: () => boolean) {
   const { book, reads, now } = rt;
   const api = rt.client(guard);
   guard();
@@ -105,6 +106,11 @@ async function send(rt: Runtime, slot: Slot, intent: Intent, guard: () => void, 
   } catch (error) {
     if (error instanceof OrderRejected) {
       await reads.settle(intent.text, () => {
+        if (unexplainedPosition && (unexplainedPosition() || book.evidence.pendingAliases?.length)) {
+          // A position update is a veto, never evidence sufficient to book a fill.
+          watch.record([{ conflict: true }]);
+          throw conflict('拒绝与委托证据冲突，请核对原号');
+        }
         const e = slot === 'ioc' ? book.iocEvidence! : book.evidence;
         if (e.orderEvidence || e.pendingId) throw conflict('拒绝与委托证据冲突，请核对原号');
         book.update(s => {
@@ -451,7 +457,7 @@ async function liveAccount(
   const watch = activeMaker ? watchEvidence(book) : undefined;
   let a: Account;
   try {
-    a = await rt.client().account(watch);
+    a = await rt.client().account(watch, maker ? undefined : openReadCheck(rt));
   } catch (error) {
     if (error instanceof TerminalOpenOrdersError) {
       if (requireAllSymbols && !completeOpenOrderList(error.openOrders)) throw conflict('专户挂单列表含其他合约，请核对委托');
@@ -520,7 +526,7 @@ export async function readAccountAfterSettled(
     }
     let account: Account;
     try {
-      account = await client.account();
+      account = await client.account(undefined, openReadCheck(rt));
     } catch (error) {
       const job = rt.book.state.job;
       if (!last && i < 2 && error instanceof ReadFailure && error.transient && job?.status === 'running' &&
@@ -1300,7 +1306,7 @@ export async function executeMaker(rt: Runtime, initialPrice: Pricing, initialGu
         if (stopBatch || withdrawing || now() >= deadline) {
           throw continuingBatch ? new PauseMaker('私有连接或挂单授权失效') : conflict('私有连接或挂单授权失效');
         }
-      }, continuingBatch);
+      }, continuingBatch, split ? () => observed.gt(0) : undefined);
       ordersPlaced++;
       firstPlacedAt ??= placedAt;
       lastPlacedAt = placedAt;
@@ -1543,6 +1549,11 @@ export async function executeMaker(rt: Runtime, initialPrice: Pricing, initialGu
       return { final, withdrawing, withdrawReason, placedAt, hadFill };
     } catch (error) {
       if (error instanceof OrderRejected && !book.state.job?.pending && !book.state.job?.ioc && matched(book.state.owned, plan.short)) {
+        if (split && continuingBatch && error.marketMiss) {
+          ordersPlaced++;
+          lastPlacedAt = placedAt;
+          placeHistory.push(placedAt);
+        }
         const pause = new PauseMaker(error.message);
         pause.marketMiss = error.marketMiss && !withdrawing && !orderActive;
         throw pause;
@@ -1839,11 +1850,14 @@ export async function executeMaker(rt: Runtime, initialPrice: Pricing, initialGu
           quoteRevision = fast?.revision;
           const at = now();
           quotePace = pace(at);
-          const result = priceMakerOrder(adjustMarketCapacity(snapshot), plan, at, account, book.state.job!.done, job.startOwned ?? '0', batchLeft.toFixed(), quotePace);
+          const adjusted = adjustMarketCapacity(snapshot);
+          const result = priceMakerOrder(adjusted, plan, at, account, book.state.job!.done, job.startOwned ?? '0', batchLeft.toFixed(), quotePace);
           if (split && result.kind === 'error' && [snapshot.gate, snapshot.short].some(q => q.bookUnavailable || q.capacityUnavailable)) {
             requirePlan(book.state, account, plan, at, book.state.job!.done, job.startOwned ?? '0');
             if ([snapshot.gate, snapshot.short].every(q => q.rule && q.mark && !q.halted &&
                 (!q.error || q.bookUnavailable) && (!q.capacityError || q.capacityUnavailable))) {
+              const risk = koruWaitRisk(adjusted, plan, account, book.state.job!.done, job.startOwned);
+              if (risk) return { kind: 'error', error: risk, marginOnly: false } as const;
               return { kind: 'wait-market', reason: '等待盘口或开仓容量重新读取' } as const;
             }
           }
@@ -2017,6 +2031,7 @@ export async function executeMaker(rt: Runtime, initialPrice: Pricing, initialGu
       }
 
       guardState.cause = undefined;
+      const dispatchRevision = fast?.revision;
       let step: Awaited<ReturnType<typeof runSingleOrder>>;
       try {
         const guard = () => {
@@ -2035,6 +2050,12 @@ export async function executeMaker(rt: Runtime, initialPrice: Pricing, initialGu
         };
         step = await runSingleOrder(nextPricing!, nextBasis!, nextBase!, guard, continuingBatch);
       } catch (error) {
+        if (split && error instanceof PauseMaker && (error.marketMiss || readGuardCause()?.kind === 'reprice') &&
+            fast && dispatchRevision !== fast.revision && !book.state.job?.pending && !book.state.job?.ioc) {
+          fast.guard();
+          if (continuingBatch) await settleAccountBeforeExit(false);
+          return { pause: true, message: '挂单拒绝或重算期间专户推送已变化，请核对余额和持仓' };
+        }
         if (split && !continuingBatch && error instanceof PauseMaker &&
             (error.marketMiss || readGuardCause()?.kind === 'reprice') &&
             !book.state.job?.pending && !book.state.job?.ioc && !book.state.inBatch) {
@@ -2052,7 +2073,7 @@ export async function executeMaker(rt: Runtime, initialPrice: Pricing, initialGu
           const cause = readGuardCause();
           if (cause?.kind === 'conflict') throw cause.error;
           const clean = !book.state.job?.pending && !book.state.job?.ioc && matched(book.state.owned, plan.short);
-          if (split && clean && !interrupted() && !stopBatch && !recoveryVeto && !cooldowns &&
+          if (split && clean && !interrupted() && !stopBatch && !recoveryVeto && !cooldowns && ordersPlaced < MAKER_MAX_ORDERS_PER_BATCH &&
               ((cause?.kind === 'reprice' && cause.marketOnly && preSendRetries >= 3) ||
                 (error instanceof PauseMaker && error.marketMiss)) && deferredReprices < 3) {
             // Stay inside the same batch and keep its position, touch, quota and time limits.

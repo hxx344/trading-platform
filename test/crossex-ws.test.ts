@@ -52,7 +52,7 @@ async function exchange(t: TestContext, commits?: number[], extraOptions?: Parti
     login: 0, cancels: 0, writer: true, closing: false, lag: 0, missing: '', slow: false, trackRisk: '', gateTier: false, dropPong: false,
     badAck: '', noAck: '', throwAfter: '', restIoc: false, denied: '', delayedAck: 0,
     onMaker: (o: Row) => fill(o, o.qty), onIoc: (o: Row) => fill(o, o.qty), onCancel: (o: Row) => cancel(o),
-    asset: '100000', margin: '100000', skipAsset: false, skipPosition: false, depth: '10000', skipPush: '', blocked: false, capacity: '', capacityFail: false, maxMarket: '1000',
+    asset: '100000', margin: '100000', equity: '100000', initial: '0', skipAsset: false, skipPosition: false, depth: '10000', skipPush: '', blocked: false, capacity: '', capacityFail: false, maxMarket: '1000',
     gateBid: '', gateAsk: '', shortBid: '', shortAsk: '', depthOffline: false,
   };
   const ids = { GATE: '10', BINANCE: '11', OKX: '12' };
@@ -79,7 +79,7 @@ async function exchange(t: TestContext, commits?: number[], extraOptions?: Parti
     leverage: '10', max_leverage: '25', create_time: created, update_time: String(Date.now()),
   });
   const asset = () => ({
-    user_id: uid, coin: 'USDT', exchange_type: 'CROSSEX', price: '1', equity: '100000', futures_initial_margin: '0',
+    user_id: uid, coin: 'USDT', exchange_type: 'CROSSEX', price: '1', equity: flags.equity, futures_initial_margin: flags.initial,
     futures_maintenance_margin: '0', borrowing_initial_margin: '0', borrowing_maintenance_margin: '0',
     available_balance: flags.asset, liability: '0',
   });
@@ -272,8 +272,8 @@ async function exchange(t: TestContext, commits?: number[], extraOptions?: Parti
       if (firstFill && flags.slow) await delay(30);
       hooks.afterAccount();
       return json({ user_id: uid, account_mode: 'CROSS_EXCHANGE', position_mode: 'SINGLE', exchange_type: 'CROSSEX',
-        maintenance_margin: flags.trackRisk === 'blocked' ? '1' : '0', initial_margin: '0', initial_margin_rate: '0', maintenance_margin_rate: '0',
-        available_margin: flags.blocked || flags.trackRisk === 'empty-margin' ? '0' : flags.margin, margin_balance: '100000',
+        maintenance_margin: flags.trackRisk === 'blocked' ? '1' : '0', initial_margin: flags.initial, initial_margin_rate: flags.initial === '0' ? '0' : '2.27', maintenance_margin_rate: '0',
+        available_margin: flags.blocked || flags.trackRisk === 'empty-margin' ? '0' : flags.margin, margin_balance: flags.equity,
         assets: flags.trackRisk === 'missing-asset' ? [] : hooks.restAssets(asset()) });
     }
     if (path === 'positions') {
@@ -2106,7 +2106,7 @@ if (process.env.CROSSEX_WS_BENCH === '1') test('CrossEx WS 700k paired opening r
   f.flags.gateBid = '9.997';
   f.flags.gateAsk = '10.001';
   f.flags.shortBid = '10';
-  f.flags.asset = f.flags.margin = '300000';
+  f.flags.asset = f.flags.margin = f.flags.equity = '300000';
   const start = Date.now();
   f.flags.onMaker = o => {
     assert.ok(new D(o.price).gte('9.998') && new D(o.price).lte('10'));
@@ -6845,7 +6845,7 @@ test('CrossEx 执行行情按所拆频道，Gate 与 OKX 张数各自转股，�
   assert.equal(ws.readyState, 3);
 });
 
-test('ADL 跨批推送立即暂停，签名历史和原号核查后，保护单发出前已落库且重复推送不重发', async t => {
+for (const extra of [false, true]) test('ADL 跨批推送立即暂停，签名历史和原号核查后，保护单发出前已落库且重复推送不重发，附属资产 ' + extra, async t => {
   const f = await exchange(t, undefined, { pause: async ms => { if (ms === 300) await delay(ms); } });
   await f.start({ qty: '20' });
   await f.tick();
@@ -6861,7 +6861,12 @@ test('ADL 跨批推送立即暂停，签名历史和原号核查后，保护单�
   f.qty.GATE = '6';
   let persisted: Ledger | undefined;
   f.flags.onIoc = o => { persisted = f.ledger(); f.fill(o, o.qty); };
+  if (extra) {
+    f.hooks.restAssets = row => [row, zeroUsdc];
+    f.push('asset', zeroUsdc);
+  }
   f.push('order', adl);
+  if (extra) f.push('asset', zeroUsdc);
   assert.equal(f.ledger().job?.status, 'paused');
   await f.service.pollAdl();
   const result = await f.tick();
@@ -6909,15 +6914,51 @@ test('ADL 私有推送先于历史，重复终态幂等，双侧成交或同号�
   }
 });
 
-test('ADL 先于第一笔 Maker 成交回报时，原挂单查撤仍可用且不新增对冲', async t => {
+for (const timing of ['账户先返回', '持仓先失败']) {
+  test('KORU 逐币核仓权益不足与持仓超时并发，后续干净快照不能放行 ' + timing, async t => {
+    t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
+    const f = await exchange(t);
+    await f.start({ qty: '20' });
+    f.flags.equity = '1';
+    f.flags.initial = '44000';
+    f.flags.margin = '56000';
+    f.hooks.restAssets = row => {
+      delete row.equity;
+      return [{ ...row, balance: '100000', upnl: '-99999' }, zeroUsdc];
+    };
+    f.hooks.beforeAccount = async () => { if (timing === '持仓先失败') await delay(20); };
+    f.hooks.beforePositions = async () => {
+      if (timing === '账户先返回') await delay(20);
+      throw new Error('test-secret');
+    };
+    await f.service.tick();
+    const job = f.ledger().job!;
+    assert.equal(job.status, 'paused', job.message);
+    assert.equal(job.openRetry, undefined);
+    assert.match(job.pushChecks![0].reason, /positions 读取超时或连接异常.*margin_balance.*initial_margin.*USDT equity 缺失/);
+    assert.doesNotMatch(job.pushChecks![0].reason, /test-secret|44000|99999|56000/);
+    f.flags.equity = f.flags.margin = '100000';
+    f.flags.initial = '0';
+    f.hooks.restAssets = row => [row, zeroUsdc];
+    f.hooks.beforePositions = async () => {};
+    t.mock.timers.tick(2000);
+    await f.service.tick();
+    assert.equal(f.orders.length, 0);
+  });
+}
+
+for (const extra of [false, true]) test('ADL 先于第一笔 Maker 成交回报时，原挂单查撤仍可用且不新增对冲，附属资产 ' + extra, async t => {
   const f = await exchange(t);
   await f.start({ qty: '20' });
+  if (extra) f.hooks.restAssets = row => [zeroUsdc, row];
   f.flags.onMaker = original => {
     const at = String(Date.now());
     const adl = { ...original, attribute: 'ADL', order_id: '901', text: '', side: 'SELL', qty: '4',
       executed_qty: '4', executed_avg_price: '9.98', state: 'FILLED', update_time: at, create_time: at };
     f.orders.push(adl);
+    if (extra) f.push('asset', zeroUsdc);
     f.push('order', adl);
+    if (extra) f.push('asset', zeroUsdc);
     f.fill(original, '4');
     f.qty.GATE = '0';
   };

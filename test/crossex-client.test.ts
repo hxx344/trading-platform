@@ -291,6 +291,59 @@ test('CrossEx 逐币核仓 USDT 主行存在余额、未结盈亏或额外借款
   }
 });
 
+test('CrossEx 逐币核仓完整、部分和终态挂单读取统一收紧权益与保证金上限', async () => {
+  const expected = { plan: splitMakerPlan, owned: { GATE: '0', BINANCE: '0', OKX: '0' } };
+  for (const [equity, mm, cap, cause] of [
+    ['1', '16250', '0', 'initial_margin'], ['44000', '16250', '0', 'initial_margin'],
+    ['44001', '44001', '0', 'maintenance_margin'], ['44001', '16250', '1', ''],
+    ['150000', '16250', '56000', ''],
+  ]) {
+    const main = { ...singleAsset, balance: '100000', upnl: String(Number(equity) - 100000), equity,
+      futures_maintenance_margin: mm };
+    for (const assets of [[main, auxiliary], [{ ...main, equity: undefined }, auxiliary], [], [auxiliary], undefined]) {
+      const accounts = { ...account, margin_balance: equity, maintenance_margin: mm, assets };
+      const read = (positions: unknown, open_orders: unknown[] = []) =>
+        fixture({ accounts, open_orders, positions }, undefined, '19').client.account(undefined, expected);
+      const full = await read([]);
+      const issue = makerBase(full)?.assetIssue;
+      assert.equal(full.available, cap);
+      if (cause) {
+        assert.equal(issue?.retryable, false);
+        assert.match(issue!.reason, /accounts\.margin_balance/);
+        assert.ok(issue!.reason.includes(cause));
+      } else if (assets?.[0] === main) assert.equal(issue, undefined);
+      else assert.equal(issue?.retryable, true);
+      await assert.rejects(read(new Error(creds.secret)), (e: unknown) => {
+        assert.ok(e instanceof ReadFailure);
+        assert.equal(e.transient, !cause);
+        assert.equal(readVeto(e)?.available, cap);
+        assert.deepEqual(readVeto(e)?.assetIssue, issue);
+        if (cause) assert.match(executionReason(e, ''), /positions 读取超时或连接异常.*accounts\.margin_balance/);
+        return true;
+      });
+      await assert.rejects(read([], [{ ...order, time_in_force: 'POC' }]), (e: unknown) => {
+        assert.ok(e instanceof TerminalOpenOrdersError && e.riskSnapshot);
+        assert.equal(e.riskSnapshot.available, cap);
+        assert.deepEqual(makerBase(e.riskSnapshot)?.assetIssue, issue);
+        return true;
+      });
+    }
+  }
+});
+
+test('CrossEx 逐币核仓账户风控否决仍保留并发故障和币种字段', async () => {
+  for (const risk of [{ available_margin: '0' }, { initial_margin_rate: '0.1' }]) {
+    const accounts = { ...account, ...risk, assets: [singleAsset, { ...auxiliary, liability: '0.0001' }] };
+    const read = fixture({ accounts, open_orders: [], positions: new Error(creds.secret) }, undefined, '19')
+      .client.account(undefined, { plan: splitMakerPlan, owned: { GATE: '0', BINANCE: '0', OKX: '0' } });
+    await assert.rejects(read, (e: unknown) => {
+      assert.ok(e instanceof ReadFailure && !e.transient);
+      assert.match(executionReason(e, ''), /positions 读取超时或连接异常.*(available_margin|初始保证金率).*USDC liability 非零/);
+      return true;
+    });
+  }
+});
+
 test('CrossEx 逐币核仓主行缺可用额时保留余额能证明的上限', async () => {
   for (const row of [{ balance: '0', upnl: '100000' }, { balance: '-1' }, { upnl: '100001' }]) {
     const issue = (await inspectAssets([{ ...singleAsset, ...row }, auxiliary])).assetIssue!;

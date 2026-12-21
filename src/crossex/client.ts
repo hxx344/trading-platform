@@ -792,14 +792,38 @@ function rowIssue(conflicts: string[], missing: string[]): AssetIssue | undefine
 
 function inspectSingleUsdt(account: Row, user: string, equity: string, initial: string, maintenance: string,
   budget?: { available?: string }): AssetIssue | undefined {
-  const issue = (detail: string, retryable = false) => ({ reason: '单一 USDT 核验失败，accounts.assets ' + detail, retryable });
-  const assets = account.assets;
-  if (!cleanMakerFields(account)) return issue('所属账户带错误或拒绝标记');
-  if (assets == null) return issue('列表缺失', true);
-  if (!Array.isArray(assets)) return issue('列表格式无效');
-  if (!assets.length) return issue('列表为空，缺少资产行', true);
-  if (assets.length > 128) return issue('资产列表超过核验上限');
   const seen = new Set<string>(), conflicts: string[] = [], missing: string[] = [];
+  function result(): AssetIssue | undefined {
+    // Cap diagnostics only after inspecting every row, prioritising vetoes.
+    const errors = [...conflicts, ...missing];
+    if (!errors.length) return;
+    const rest = errors.length > 6 ? '，另有 ' + (errors.length - 6) + ' 项异常' : '';
+    return { reason: '单一 USDT 核验失败，accounts.assets ' + errors.slice(0, 6).join('，') + rest, retryable: !conflicts.length };
+  }
+
+  // A complete read, an order-list risk snapshot and the surviving leg of
+  // a failed parallel GET must all honour the same account-wide ceiling.
+  const tighten = budget && ((value: string) => {
+    if (budget.available !== undefined && cmp(value, budget.available) < 0) budget.available = value;
+  });
+  if (tighten) {
+    const free = new AssetDecimal(equity).minus(initial);
+    if (free.lte(0)) conflicts.push('accounts.margin_balance 不高于 initial_margin');
+    if (cmp(equity, maintenance) <= 0) conflicts.push('accounts.margin_balance 不高于 maintenance_margin');
+    tighten(conflicts.length ? '0' : free.toFixed());
+  }
+  const assets = account.assets;
+  if (!cleanMakerFields(account)) conflicts.push('所属账户带错误或拒绝标记');
+  if (!Array.isArray(assets)) {
+    if (assets == null) missing.push('列表缺失');
+    else conflicts.push('列表格式无效');
+    return result();
+  }
+  if (!assets.length || assets.length > 128) {
+    if (!assets.length) missing.push('列表为空，缺少资产行');
+    else conflicts.push('资产列表超过核验上限');
+    return result();
+  }
   for (const [index, asset] of assets.entries()) {
     const row = '第' + (index + 1) + '行 ';
     if (!isRecord(asset)) { conflicts.push(row + '资产行格式无效'); continue; }
@@ -810,15 +834,12 @@ function inspectSingleUsdt(account: Row, user: string, equity: string, initial: 
       seen.add(coin);
     }
     const primary = coin === 'USDT' || (coin == null && assets.length === 1);
-    const result = primary ? inspectPrimary(asset, user, equity, initial, maintenance, budget) : inspectAuxiliary(asset, user);
-    if (result) (result.retryable ? missing : conflicts).push(label + result.reason);
+    const issue = primary ? inspectPrimary(asset, user, equity, initial, maintenance, tighten) : inspectAuxiliary(asset, user);
+    if (issue) (issue.retryable ? missing : conflicts).push(label + issue.reason);
   }
   if (!seen.has('USDT')) missing.push('USDT 主行缺失');
   if (!budget && assets.length > 1) conflicts.push('当前模式不使用多条资产记录');
-  // Cap diagnostics only after inspecting every row, prioritising vetoes.
-  const errors = [...conflicts, ...missing];
-  if (errors.length) return issue(errors.slice(0, 6).join('，') +
-    (errors.length > 6 ? '，另有 ' + (errors.length - 6) + ' 项异常' : ''), !conflicts.length);
+  return result();
 }
 
 // Cross-margin only: this plan admits no spot orders or isolated margin.
@@ -853,15 +874,13 @@ export function primaryAssetLimits(row: Row, expectedEquity?: string) {
 }
 
 function inspectPrimary(asset: Row, user: string, equity: string, initial: string, maintenance: string,
-  budget?: { available?: string }): AssetIssue | undefined {
+  tighten?: (value: string) => void): AssetIssue | undefined {
   const missing: string[] = [], conflicts: string[] = [];
   if (!cleanMakerFields(asset)) conflicts.push('资产行带错误或拒绝标记');
-  if (budget) {
+  if (tighten) {
     const limits = primaryAssetLimits(asset, equity);
     conflicts.push(...limits.conflicts);
-    if (limits.balanceLimit !== undefined && budget.available !== undefined && cmp(limits.balanceLimit, budget.available) < 0) {
-      budget.available = limits.balanceLimit;
-    }
+    if (limits.balanceLimit !== undefined) tighten(limits.balanceLimit);
   }
   if (asset.user_id != null && asset.user_id !== user) conflicts.push('user_id 与专户不符');
   for (const [key, expected] of Object.entries({ coin: 'USDT', exchange_type: 'CROSSEX' })) {
@@ -870,12 +889,12 @@ function inspectPrimary(asset: Row, user: string, equity: string, initial: strin
   }
   // A currency limit can only tighten the account limit. Preserve it even
   // if a sibling GET failed and this read is only being used as a veto.
-  if (budget && asset.available_balance != null) {
+  if (tighten && asset.available_balance != null) {
     const value = usable(() => amount(asset.available_balance));
     if (value === undefined) conflicts.push('available_balance 格式无效');
     else {
       if (cmp(value, '0') <= 0) conflicts.push('available_balance 可用余额不足');
-      if (budget.available !== undefined && cmp(value, budget.available) < 0) budget.available = value;
+      tighten(value);
     }
   }
   const amounts = {
@@ -1620,10 +1639,15 @@ export function createClient(credentials: Credentials, fetchImpl: typeof fetch =
           const b = balance.value;
           checkAccount(isRecord(b), 'CrossEx accounts 响应格式无效');
           const { user, equity, initial, maintenance, available, openBlocked } = parseBalance(b, uid);
-          if (openBlocked) throw new AccountDataError(openBlocked);
-          checkAccount(cmp(available, '0') > 0, 'CrossEx accounts.available_margin 不足');
           veto.available = available;
-          if (auditMaker) veto.assetIssue = inspectSingleUsdt(b, user, equity, initial, maintenance, veto);
+          if (auditMaker) {
+            veto.assetIssue = inspectSingleUsdt(b, user, equity, initial, maintenance, veto);
+            const block = openBlocked ?? (cmp(available, '0') <= 0 ? 'CrossEx accounts.available_margin 不足' : '');
+            if (block) veto.assetIssue = { retryable: false, reason: block + (veto.assetIssue ? '，' + veto.assetIssue.reason : '') };
+          } else {
+            if (openBlocked) throw new AccountDataError(openBlocked);
+            checkAccount(cmp(available, '0') > 0, 'CrossEx accounts.available_margin 不足');
+          }
         }
         if (positions.status === 'fulfilled' && expected) {
           const p = expected.plan;

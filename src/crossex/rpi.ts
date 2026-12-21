@@ -1072,6 +1072,7 @@ export async function executeMaker(rt: Runtime, initialPrice: Pricing, initialGu
 
     let prefetched: { filled: string; tradeQty?: string; at: number; quote: Promise<Quote | null> } | undefined;
     function prefetch() {
+      if (auditAssets && more()) exposedAt ??= now();
       if (!needsLookup() || prefetched || rt.stopping() || book.evidence.pendingConflict || link?.prices.hedge(plan)) return;
       const cumulative = more(), entries = trades();
       const tradeQty = !cumulative && entries.length === checkedTrades + 1 ? entries[checkedTrades].filled : undefined;
@@ -1431,17 +1432,28 @@ export async function executeMaker(rt: Runtime, initialPrice: Pricing, initialGu
       requireHedgeRecheck();
       // Share the two-read allowance and the original exposure clock. Never
       // use reserved funds or a quote prefetched before the cancellation.
-      hedgeRechecks++;
       prefetched = undefined;
       retry = entry;
       book.update(s => logCheck(s.job!, entry.at, entry.reason, '部分成交已核清原号，补读全户保证金'));
       await hedge();
       if (!gap(book.state).isZero()) throw conflict('部分成交复查后仍有未配对数量，请核对残腿');
+      // The new market fills must pass the same group and account audit as
+      // an interrupted maker before any further opening, even without WS lag.
+      if (recoveryVeto || repeatedId || !fast?.canRecheckPartial(gate.id) ||
+          (!fast.pushFault && !fast.requestAccountCheck(gate.id, '部分成交补齐后复查同组原号'))) {
+        throw conflict('部分成交补齐后委托或专户状态异常，禁止续挂');
+      }
       book.update(s => logCheck(s.job!, now(), '部分成交复查通过',
-        'Gate 累计成交 ' + gate.filled + ' 股，已按未对冲差额补齐'));
+        'Gate 累计成交 ' + gate.filled + ' 股，已按未对冲差额补齐，正在核实整组委托'));
     }
     async function readPositions(advanced?: (a: Account) => boolean) {
       for (let attempt = 0; attempt < 3; attempt++) {
+        // An intervening position push invalidates this read just as a
+        // missing balance does. A newly filled slice starts its own read.
+        if (recovering && (retry || attempt > 0)) {
+          if (hedgeRechecks >= 2) throw conflict('部分成交对冲前账户补读已达上限');
+          hedgeRechecks++;
+        }
         const version = fast?.revision;
         let missing = '';
         if (retry || recovering) requireHedgeRecheck();
@@ -1451,8 +1463,8 @@ export async function executeMaker(rt: Runtime, initialPrice: Pricing, initialGu
           previous,
           advanced,
           (acc, readStart) => {
-            fast?.checkRest(acc, readStart);
             if (recovering && !fast?.canRecheckPartial(recovering.id, acc)) throw conflict('部分成交复查时专户风险或持仓身份未核实');
+            fast?.checkRest(acc, readStart);
             if (hedgeRechecks && (acc.openOrders.length || !completeOpenOrderList(acc.openOrders))) {
               throw conflict('对冲补读未核实完整空挂单列表');
             }
@@ -1500,9 +1512,9 @@ export async function executeMaker(rt: Runtime, initialPrice: Pricing, initialGu
           requireHedgeRecheck();
           finishHedgeRead('对冲前补读未通过，' + reason);
           retry = { at: now(), reason };
-          hedgeRechecks++;
-          book.update(s => logCheck(s.job!, retry!.at, reason, '对冲前第 ' + hedgeRechecks + ' 次补读全户保证金'));
-          await rt.pause(50 * hedgeRechecks);
+          const nextCheck = recovering ? hedgeRechecks + 1 : ++hedgeRechecks;
+          book.update(s => logCheck(s.job!, retry!.at, reason, '对冲前第 ' + nextCheck + ' 次补读全户保证金'));
+          await rt.pause(50 * nextCheck);
           continue;
         }
         if (retry) {

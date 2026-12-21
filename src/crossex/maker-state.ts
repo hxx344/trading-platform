@@ -430,10 +430,31 @@ export function makerState(link: MakerLink, book: Book, initialBase: Account, si
   let protocolVeto = '', recovered = false, keepReadLimit = false;
   const cancelStarts = new Map<string, number>();
   const cancellations = new Map<string, Order>();
+  // Keep source times attached to the quantities they actually described.
+  // A later trade ID or repeated fill must not date an earlier increment.
+  const cumulative = new Map<string, { first: number; last: number; average: string | null }>();
+  function observeCumulative(order: Order) {
+    if (order.text !== currentMaker?.text || order.id !== book.evidence.pendingId) return;
+    const qty = new D(order.filled);
+    const sample = cumulative.get(order.filled);
+    const incompatible = sample && !sameDecimal(sample.average, order.average);
+    const reversed = [...cumulative].some(([filled, seen]) =>
+      qty.lt(filled) ? order.at > seen.first : qty.gt(filled) && order.at < seen.last);
+    if (incompatible || reversed || (!sample && cumulative.size >= 2048)) {
+      protocolVeto ||= 'Gate 同号累计成交时间、数量或均价不一致';
+      watchEvidence(book)?.record([{ conflict: true }]);
+      return;
+    }
+    if (sample) {
+      sample.first = Math.min(sample.first, order.at);
+      sample.last = Math.max(sample.last, order.at);
+    } else cumulative.set(order.filled, { first: order.at, last: order.at, average: order.average });
+  }
   function observeReport(order: Order) {
     if (!checkLate && !splitOpen) return;
     if (!cleanMakerReport(order)) protocolVeto ||= '委托回报带错误标记、模式不符或时间超前';
     if (order.venue !== 'GATE') return;
+    if (new D(order.filled).lt(order.qty)) observeCumulative(order);
     const prior = cancellations.get(order.text);
     if (order.status === 'CANCELLED') {
       const start = cancelStarts.get(order.text);
@@ -464,6 +485,12 @@ export function makerState(link: MakerLink, book: Book, initialBase: Account, si
   let meta = batchMeta;
   const identities = { ...meta?.positions };
   const uncertainOrigin = venues.some(v => !new D(initialBase.positions[v]).isZero() && !identities[v]);
+  function validIdentity(a: Account, v: LegacyVenue) {
+    const source = makerBase(a), pair = source?.positions[v], updated = source?.positionUpdates[v];
+    return !!pair && /^[1-9]\d{0,39}$/.test(pair[0]) && /^\d{13}$/.test(pair[1]) &&
+      !!updated && Number(pair[1]) <= updated && updated <= Date.now();
+  }
+  let invalidIdentity = checkLate && venues.some(v => !new D(initialBase.positions[v]).isZero() && !validIdentity(initialBase, v));
   let changedPosition = '', fillRevision = -1, assetRevision = -1;
   function rejectPosition(venue: LegacyVenue, reason: string): never {
     changedPosition ||= venue + ' ' + reason;
@@ -484,7 +511,9 @@ export function makerState(link: MakerLink, book: Book, initialBase: Account, si
       if (raw?.assetIssue && !raw.assetIssue.retryable) blockedByRead ||= raw.assetIssue.reason;
     }
     for (const v of venues) {
-      if (!new D(a.positions[v]).isZero()) bindPosition(v, ids?.[v]);
+      if (new D(a.positions[v]).isZero()) continue;
+      if (checkLate && !validIdentity(a, v)) invalidIdentity = true;
+      bindPosition(v, ids?.[v]);
     }
     if (!direct || closing) return;
     // Apply a veto when the read returns, *before* deciding whether to
@@ -1138,6 +1167,7 @@ export function makerState(link: MakerLink, book: Book, initialBase: Account, si
     revision++;
   }
   function beginOrder(maker: Intent, nextBasis: Market, freshBase?: Account, before?: number) {
+    cumulative.clear();
     if (freshBase) resetBase(freshBase, false, before);
     else if (!baseHasOpenOrder) baseMakerFilled = '0';
     currentMaker = maker;
@@ -1281,15 +1311,17 @@ export function makerState(link: MakerLink, book: Book, initialBase: Account, si
     get pushFault() { return fault; },
     canRecheckPartial(id: string, raw?: Account) {
       const proof = fault?.late;
-      if (!checkLate || !link.ws.alive || streamDisabled || protocolVeto || terminalDispute ||
+      if (!checkLate || !link.ws.alive || streamDisabled || protocolVeto || terminalDispute || invalidIdentity ||
           blockedByRead || changedPosition || external || uncertainOrigin ||
           (fault && !(proof && 'lookupId' in proof && proof.partial && proof.lookupId === id))) return false;
       if (!raw) return true;
       const snapshot = makerBase(raw);
       return venues.every(v => {
+        const live = positions.get(v);
+        if (live && !new D(live.qty).eq(raw.positions[v]) && (snapshot?.positionUpdates[v] ?? 0) <= live.at) return false;
         if (new D(raw.positions[v]).isZero()) return true;
         const pair = snapshot?.positions[v];
-        return pair?.[0] && pair[1] && pair[0] === identities[v]?.[0] && pair[1] === identities[v]?.[1];
+        return validIdentity(raw, v) && pair?.[0] === identities[v]?.[0] && pair?.[1] === identities[v]?.[1];
       });
     },
     requestAccountCheck(lookupId: string, reason: string) {
@@ -1484,7 +1516,11 @@ export function makerState(link: MakerLink, book: Book, initialBase: Account, si
       // pre-fill asset with the same timestamp cannot fund this execution.
       if (reports.get(order.text)?.order !== order && (order.venue !== 'GATE' ||
           new D(order.filled).gt(book.state.job!.makerFilled!))) invalidate();
-      if (order.venue === 'GATE') gateAt = order.at;
+      if (order.venue === 'GATE') {
+        // A cancel that adds no fills cannot supersede a real reduction
+        // between this order's last execution and its terminal timestamp.
+        if (!checkLate || !gateAt || new D(order.filled).gt(book.state.job!.makerFilled!)) gateAt = order.at;
+      }
       else { shortAt = order.at; reports.delete(order.text); }
     },
     close() {

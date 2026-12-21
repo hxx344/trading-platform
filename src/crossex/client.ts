@@ -1212,6 +1212,18 @@ function orderSignal(data: unknown): boolean {
       .some(k => Object.hasOwn(data, k)));
 }
 
+function auditCancel(watch: EvidenceWatch | undefined, data: unknown, ...envelope: Row[]) {
+  if (!watch?.observeCancel) return;
+  if (envelope.some(row => !cleanMakerFields(row))) throw new OrderEvidence();
+  if (!isRecord(data)) return;
+  if (!cleanMakerFields(data)) throw new OrderEvidence();
+  if (['state', 'executed_qty', ...EXECUTION_FIELDS].some(field => !absent(data[field]))) {
+    const report = matchOrder(data, watch.intent, watch.uid, watch.orderId);
+    if (!cleanMakerReport(report)) throw new OrderEvidence();
+    watch.observeCancel(report);
+  }
+}
+
 function cancelFailure(reply: Row, result: Row, orderId: string | null, requested: Row | string) {
   const code = result.code;
   if (code === '100004') return new CancelReplyError('timeout');
@@ -1726,6 +1738,7 @@ export function createClient(credentials: Credentials, fetchImpl: typeof fetch =
         }
         throw new OrderEvidence();
       }
+      if (!placing) auditCancel(watch, data, reply, result);
       return data;
     });
   }
@@ -1996,6 +2009,7 @@ export function createClient(credentials: Credentials, fetchImpl: typeof fetch =
         watch?.record([{ conflict: true, identityConflict: true }]);
         throw new OrderEvidence();
       }
+      auditCancel(watch, data);
     },
     async subscribe(owner, notify, lost) {
       check(id(uid) === owner, 'CrossEx 私有推送账户不符');

@@ -337,6 +337,8 @@ export interface EvidenceWatch {
   uid: string;
   intent: Intent;
   orderId: string | null;
+  /** A cancel response may veto a later recheck, never authorize a fill. */
+  observeCancel?: (report: Order) => void;
   record(observations: readonly Observation[], aliases?: readonly Observation[]): void;
 }
 export interface ReadBatch {

@@ -1429,6 +1429,168 @@ for (const scenario of ['partial', 'tail', 'during-read', 'full', 'second', 'twi
   });
 }
 
+for (const fault of ['list-back', 'list-average', 'push-average', 'trade-clock', 'repeated-fill', 'ioc-error', 'ioc-changed', 'clean']) {
+  test('KORU 部成复查保留逐量反证并核实补单后才可续挂 ' + fault, async t => {
+    t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
+    const f = await exchange(t);
+    await f.start({ qty: '400', slice: '200' });
+    f.flags.initial = '20';
+    f.hooks.restAssets = poolRows;
+    let checkedIoc = false;
+    f.flags.onMaker = o => {
+      if (o !== f.orders[0]) { f.fill(o, o.qty); return; }
+      const open = { ...o };
+      f.fill(o, '194.5');
+      if (fault === 'push-average') f.push('order', { ...o, executed_avg_price: '7' });
+      if (fault === 'trade-clock' || fault === 'repeated-fill') {
+        t.mock.timers.tick(2);
+        o.update_time = String(Date.now());
+        if (fault === 'trade-clock') f.push('usertrades', { user_id: uid, order_id: o.order_id, text: o.text,
+          symbol: o.symbol, side: o.side, transaction_id: '501', price: o.price, qty: '1', create_time: o.update_time });
+        else f.push('order', o);
+        f.push('order', { ...open, update_time: String(Date.now() - 1) });
+      }
+      t.mock.timers.tick(1);
+      f.hooks.openOrders = active => !active.length ? active :
+        fault === 'list-back' ? [{ ...open, update_time: String(Date.now()) }] :
+        fault === 'list-average' ? [{ ...o, executed_avg_price: '7' }] : active;
+      f.hooks.beforeAccount = async () => {
+        f.hooks.beforeAccount = async () => {};
+        f.push('asset', usdcCash);
+      };
+      f.hooks.lookupReply = row => {
+        if (row !== f.orders[1]) return row;
+        checkedIoc = true;
+        return fault === 'ioc-changed' ? { ...row, state: 'CANCELLED', executed_qty: '194.4' } : row;
+      };
+    };
+    f.flags.onCancel = o => { t.mock.timers.tick(2); f.cancel(o); };
+    f.flags.onIoc = o => {
+      if (fault === 'ioc-error') o.error = 'bad';
+      f.fill(o, o.qty);
+      t.mock.timers.tick(1);
+      f.publish('BINANCE');
+    };
+    await f.service.tick();
+    const job = f.ledger().job!;
+    const sent = f.dispatched.map(o => o.qty);
+    if (fault === 'clean') {
+      assert.deepEqual(sent, ['200', '194.5', '5.5', '5.5'], job.message);
+      assert.equal(job.done, '200');
+      assert.equal(checkedIoc, true);
+    } else if (fault.startsWith('ioc-')) {
+      assert.deepEqual(sent, ['200', '194.5'], job.message);
+      assert.notEqual(job.status, 'running');
+      if (fault === 'ioc-changed') assert.equal(checkedIoc, true);
+    } else {
+      assert.deepEqual(sent, ['200'], job.message);
+      assert.equal(job.status, 'review');
+      assert.equal(job.pending?.text, f.orders[0].text);
+      assert.equal(f.ledger().pendingConflict, true);
+    }
+  });
+}
+
+for (const fault of ['clock', 'position-churn', 'bad-id', 'future-id', 'missing-id', 'natural', 'split-hedge']) {
+  test('KORU 部成复查时钟、身份与独立预算 ' + fault, async t => {
+    t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
+    const f = await exchange(t);
+    await f.start({ qty: '400', slice: '200' });
+    f.flags.initial = '20';
+    f.hooks.restAssets = poolRows;
+    let reads = 0;
+    f.flags.onMaker = o => {
+      f.flags.skipPosition = fault.endsWith('-id');
+      f.fill(o, '199.5');
+      if (fault === 'clock') {
+        t.mock.timers.tick(75);
+        f.hooks.onLookup = () => {
+          t.mock.timers.tick(1800);
+          f.publish('GATE'); f.publish('BINANCE');
+        };
+      }
+      if (fault === 'natural') f.cancel(o);
+      f.hooks.restPosition = row => {
+        if (fault === 'bad-id') return { ...row, position_id: 'bogus', create_time: '0' };
+        if (fault === 'future-id') return { ...row, create_time: String(Date.now() + 990000), update_time: String(Date.now() + 990000) };
+        if (fault === 'missing-id' && !f.flags.cancels) return { ...row, position_id: '', create_time: '' };
+        return row;
+      };
+      f.hooks.beforeAccount = async () => {
+        if (++reads === 1) {
+          f.push('asset', usdcCash);
+          if (fault === 'clock') t.mock.timers.tick(4550);
+        } else if (fault === 'position-churn' && reads <= 3) f.push('position', f.position('GATE'));
+      };
+    };
+    f.flags.onCancel = o => {
+      f.cancel(o);
+      if (fault === 'missing-id') f.ids.GATE = '9099';
+      if (fault === 'split-hedge') f.flags.maxMarket = '100';
+    };
+    f.flags.onIoc = o => { f.fill(o, o.qty); t.mock.timers.tick(1); f.publish('BINANCE'); };
+    await f.service.tick();
+    const job = f.ledger().job!;
+    const markets = f.dispatched.filter(o => o.type === 'MARKET').map(o => o.qty);
+    if (fault === 'natural' || fault === 'split-hedge') {
+      assert.deepEqual(markets, fault === 'natural' ? ['199.5'] : ['100', '99.5'], job.message);
+      assert.equal(job.done, '199.5');
+      if (fault === 'natural') {
+        assert.equal(f.flags.cancels, 0);
+        assert.notEqual(job.status, 'running');
+      }
+    } else {
+      assert.deepEqual(markets, [], job.message);
+      assert.equal(job.status, 'review');
+      if (fault === 'position-churn') assert.equal(reads, 3);
+    }
+  });
+}
+
+for (const fault of ['reduction', 'payload-error', 'result-error', 'outer-error', 'bad-fill', 'rest-bad-fill', 'rest-valid', 'id-only']) {
+  test('KORU 部成复查拒绝撤单反证及被旧实仓掩盖的减仓 ' + fault, async t => {
+    t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
+    const f = await exchange(t);
+    await f.start({ qty: '400', slice: '200' });
+    f.flags.initial = '20';
+    f.hooks.restAssets = poolRows;
+    let reads = 0;
+    f.flags.onMaker = o => {
+      f.flags.skipPosition = fault === 'reduction';
+      f.flags.restIoc = fault.startsWith('rest-');
+      f.fill(o, '199.5');
+      const at = Date.now(), stale = f.position('GATE');
+      f.hooks.restPosition = row => fault === 'reduction' && row.symbol === symbol('GATE') && reads <= 3 ? stale : row;
+      f.hooks.beforeAccount = async () => {
+        if (++reads === 1) f.push('asset', usdcCash);
+        if (reads === 2 && fault === 'reduction') {
+          f.qty.GATE = '0.1';
+          f.push('position', { ...f.position('GATE'), update_time: String(at + 1) });
+        }
+      };
+    };
+    f.flags.onCancel = o => {
+      t.mock.timers.tick(2);
+      f.cancel(o);
+      if (fault === 'rest-bad-fill') f.hooks.restCancelReply = Response.json({ ...o, executed_qty: '199.4' });
+    };
+    f.hooks.cancelReply = o => {
+      if (fault === 'payload-error') return { payload: { ...o, error: 'rejected' } };
+      if (fault === 'result-error') return { result: { code: '100000', error: 'rejected' } };
+      if (fault === 'outer-error') return { error: 'rejected' };
+      if (fault === 'bad-fill') return { payload: { ...o, executed_qty: '199.4' } };
+      if (fault === 'id-only') return { payload: o.order_id };
+    };
+    await f.service.tick();
+    const job = f.ledger().job!;
+    const valid = fault === 'rest-valid' || fault === 'id-only';
+    assert.deepEqual(f.orders.map(o => o.qty), valid ? ['200', '199.5'] : ['200'], job.message);
+    assert.equal(job.status, valid ? 'running' : 'review', job.message);
+    if (fault.startsWith('rest-')) assert.ok(f.rest.includes('DELETE orders/100'));
+    if (fault === 'reduction') assert.equal(f.qty.GATE, '0.1');
+  });
+}
+
 for (const conflict of [false, true]) {
   test('KORU 跨所保证金人工继续后首次核仓暂缺，按账本核清上批原单 ' + conflict, async t => {
     t.mock.timers.enable({ apis: ['Date'], now: Date.now() });

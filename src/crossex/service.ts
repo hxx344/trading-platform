@@ -496,7 +496,10 @@ export function openCrossEx({ dividendDesk, dir, assertWriter, now = Date.now, m
       if (!api.cancel) throw conflict('当前连接无法撤销挂单');
       const ws = runtime.link?.job === book.state.job?.id && runtime.link?.binding === book.state.bindingVersion
         ? runtime.link?.ws : undefined;
-      await api.cancel(intent, orderId, watchEvidence(book), ws);
+      const watch = watchEvidence(book);
+      const audit = ws && runtime.link?.assetFeed && runtime.link.checkTerminal;
+      if (audit && watch) watch.observeCancel = order => audit('pending', order);
+      await api.cancel(intent, orderId, watch, ws);
     },
   };
 

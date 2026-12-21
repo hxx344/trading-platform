@@ -170,7 +170,7 @@ function baselineLighterProcessStream(frames: readonly string[], spec: BookSpec)
     synced = true;
     if (synced) {
       published.push({
-        at: 1797764186234,
+        at: Math.floor(Number(book.last_updated_at) / 1000),
         bids: bids.slice(0, 100),
         asks: asks.slice(0, 100),
       });
@@ -464,13 +464,13 @@ test('Benchmark #1B: 2,400-Level Lighter Deep Orderbook Snapshot + 400x8 Increme
       JSON.stringify({
         type: 'update/order_book',
         channel: 'order_book:1',
-        last_updated_at: lighterAt * 1000 + nonce,
-        timestamp: lighterAt + 50 + (nonce % 400),
+        last_updated_at: (lighterAt + nonce - 1) * 1000 + nonce,
+        timestamp: lighterAt + 50 + nonce - 1,
         order_book: {
           code: 0,
           nonce,
           begin_nonce: nonce - 1,
-          last_updated_at: lighterAt * 1000 + nonce,
+          last_updated_at: (lighterAt + nonce - 1) * 1000 + nonce,
           bids: deltaBids,
           asks: deltaAsks,
         },
@@ -478,15 +478,15 @@ test('Benchmark #1B: 2,400-Level Lighter Deep Orderbook Snapshot + 400x8 Increme
     );
   }
 
-  t.mock.method(Date, 'now', () => lighterAt + 200);
+  t.mock.method(Date, 'now', () => lighterAt + 500);
   const fakeSocket = { send() {} } as unknown as WebSocket;
 
   const runOptimizedLighter = (): Book[] => {
     const out: Book[] = [];
     const decode = lighter.stream!(spec);
-    for (const f of frames) {
-      const parsed = decode(f, lighterAt + 200, fakeSocket);
-      if (parsed?.book) out.push({ at: 1797764186234, bids: parsed.book.bids, asks: parsed.book.asks });
+    for (const [i, f] of frames.entries()) {
+      const parsed = decode(f, lighterAt + i + 50, fakeSocket);
+      if (parsed?.book) out.push(parsed.book);
     }
     return out;
   };
@@ -495,6 +495,7 @@ test('Benchmark #1B: 2,400-Level Lighter Deep Orderbook Snapshot + 400x8 Increme
   const warmBase = baselineLighterProcessStream(frames, spec);
   const warmOpt = runOptimizedLighter();
   assert.equal(warmBase.length, 401);
+  assert.equal(warmOpt.at(-1)?.at, lighterAt + 400);
   assert.deepEqual(warmOpt, warmBase);
 
   const lighterRounds = 3;

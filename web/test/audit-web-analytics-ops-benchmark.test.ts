@@ -341,9 +341,14 @@ test('benchmark: 5,000-row cross-module positions/fundingbook/options/daily-repo
     assert.equal(formatDailyUsd(r.pnl, true), baselineDailyUsd(r.pnl));
   }
 
+  // Fixture values are nonzero, four-place decimals; compare against independent
+  // locale grouping and UTC+8 dates for these modern Shanghai timestamps.
+  const amountReference = new Intl.NumberFormat('en-US', { maximumFractionDigits: 4, signDisplay: 'always' });
   const runBaseline = () => rows.map(r => [
     baselineBeijing(r.iso), baselineFbUsd(r.notional), baselineFbSignedUsd(r.pnl), baselineOptMoney(r.notional),
-    baselineOptSigned(r.pnl), baselineDailyUsd(r.pnl), fmtPositionAmount(r.decStr, true), formatChinaDateTime(r.ts),
+    baselineOptSigned(r.pnl), baselineDailyUsd(r.pnl),
+    amountReference.format(Number(r.decStr)).replace('-', '−'),
+    new Date(r.ts + 8 * 3600_000).toISOString().slice(0, 16).replace('T', ' '),
   ]);
   const runOptimized = () => rows.map(r => [
     beijingTime(r.iso, '—', true), fbUsd(r.notional, 2), fbSignedUsd(r.pnl, 2), optMoney(r.notional),

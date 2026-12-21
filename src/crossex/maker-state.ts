@@ -432,9 +432,15 @@ export function makerState(link: MakerLink, book: Book, initialBase: Account, si
   const cancellations = new Map<string, Order>();
   // Keep source times attached to the quantities they actually described.
   // A later trade ID or repeated fill must not date an earlier increment.
-  const cumulative = new Map<string, { first: number; last: number; average: string | null }>();
+  type Sample = { first: number; last: number; average: string | null };
+  const samplesByMaker = new Map<string, Map<string, Sample>>();
   function observeCumulative(order: Order) {
-    if (order.text !== currentMaker?.text || order.id !== book.evidence.pendingId) return;
+    const pending = order.text === book.state.job?.pending?.text && order.id === book.evidence.pendingId;
+    // The ledger releases the pending ID before the hedge and final audit.
+    // Keep each maker's own history across both barriers until batch exit.
+    if (!pending && settledOrders.get(order.id)?.text !== order.text) return;
+    const cumulative = samplesByMaker.get(order.text) ?? new Map<string, Sample>();
+    samplesByMaker.set(order.text, cumulative);
     const qty = new D(order.filled);
     const sample = cumulative.get(order.filled);
     const incompatible = sample && !sameDecimal(sample.average, order.average);
@@ -442,7 +448,8 @@ export function makerState(link: MakerLink, book: Book, initialBase: Account, si
       qty.lt(filled) ? order.at > seen.first : qty.gt(filled) && order.at < seen.last);
     if (incompatible || reversed || (!sample && cumulative.size >= 2048)) {
       protocolVeto ||= 'Gate 同号累计成交时间、数量或均价不一致';
-      watchEvidence(book)?.record([{ conflict: true }]);
+      if (pending) watchEvidence(book)?.record([{ conflict: true }]);
+      else external ||= protocolVeto;
       return;
     }
     if (sample) {
@@ -1167,7 +1174,6 @@ export function makerState(link: MakerLink, book: Book, initialBase: Account, si
     revision++;
   }
   function beginOrder(maker: Intent, nextBasis: Market, freshBase?: Account, before?: number) {
-    cumulative.clear();
     if (freshBase) resetBase(freshBase, false, before);
     else if (!baseHasOpenOrder) baseMakerFilled = '0';
     currentMaker = maker;
@@ -1349,6 +1355,7 @@ export function makerState(link: MakerLink, book: Book, initialBase: Account, si
     },
     confirmLate(expected: PushFault, raw: Account) {
       if (protocolVeto) throw conflict(protocolVeto + '，禁止自动继续');
+      if (invalidIdentity) throw conflict('专户复查期间持仓身份或时间无效，禁止自动继续');
       if (!expected.late || fault !== expected || currentMaker || streamDisabled || !link.ws.alive ||
           external || changedPosition || terminalDispute || blockedByRead || uncertainOrigin) {
         throw conflict('复查期间私有推送或持仓风险发生变化');
@@ -1484,6 +1491,7 @@ export function makerState(link: MakerLink, book: Book, initialBase: Account, si
       revision++;
     },
     guard() {
+      if (recovered && invalidIdentity) throw conflict('复查后持仓身份或时间无效，禁止自动继续');
       if (recovered && protocolVeto) throw conflict(protocolVeto + '，禁止自动继续');
       for (const id of aliases) {
         if (id !== book.evidence.pendingId && id !== book.iocEvidence?.pendingId &&

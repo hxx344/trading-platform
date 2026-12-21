@@ -1369,6 +1369,7 @@ export async function executeMaker(rt: Runtime, initialPrice: Pricing, initialGu
     let hedgeRechecks = 0;
     let partialRead: { at: number; reason: string } | undefined;
     let recovering: Order | undefined;
+    let nextSliceRead = false;
     let retry: PushFault | undefined;
     function finishHedgeRead(result: string) {
       const entry = retry;
@@ -1448,12 +1449,6 @@ export async function executeMaker(rt: Runtime, initialPrice: Pricing, initialGu
     }
     async function readPositions(advanced?: (a: Account) => boolean) {
       for (let attempt = 0; attempt < 3; attempt++) {
-        // An intervening position push invalidates this read just as a
-        // missing balance does. A newly filled slice starts its own read.
-        if (recovering && (retry || attempt > 0)) {
-          if (hedgeRechecks >= 2) throw conflict('部分成交对冲前账户补读已达上限');
-          hedgeRechecks++;
-        }
         const version = fast?.revision;
         let missing = '';
         if (retry || recovering) requireHedgeRecheck();
@@ -1482,7 +1477,17 @@ export async function executeMaker(rt: Runtime, initialPrice: Pricing, initialGu
           },
           marketHedge && fast ? orderBase.positions : undefined,
           settledInBatch,
-          () => fast?.debitCount,
+          () => {
+            // Count actual account reads, including internal lag retries
+            // and a new invocation after the quote invalidates the result.
+            if (recovering) {
+              requireHedgeRecheck();
+              if (nextSliceRead) nextSliceRead = false;
+              else if (hedgeRechecks >= 2) throw conflict('部分成交对冲前账户补读已达上限');
+              else hedgeRechecks++;
+            }
+            return fast?.debitCount;
+          },
           !!recovering,
         ).catch(error => {
           const partial = error instanceof ReadFailure && error.transient && readVeto(error);
@@ -1665,6 +1670,9 @@ export async function executeMaker(rt: Runtime, initialPrice: Pricing, initialGu
             if (!needsLookup()) exposedAt = undefined;
             return;
           }
+          // A fully settled slice changes actual positions. Its successor
+          // gets one initial read, never a new allowance for retries.
+          if (recovering) nextSliceRead = true;
           if (rt.stopping() || more()) return;
         }
       } catch (error) {

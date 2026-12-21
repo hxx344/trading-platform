@@ -1429,7 +1429,8 @@ for (const scenario of ['partial', 'tail', 'during-read', 'full', 'second', 'twi
   });
 }
 
-for (const fault of ['list-back', 'list-average', 'push-average', 'trade-clock', 'repeated-fill', 'ioc-error', 'ioc-changed', 'clean']) {
+for (const fault of ['list-back', 'list-average', 'push-average', 'trade-clock', 'repeated-fill', 'after-settle', 'after-hedge',
+  'ioc-error', 'ioc-changed', 'ioc-bad-id', 'clean']) {
   test('KORU 部成复查保留逐量反证并核实补单后才可续挂 ' + fault, async t => {
     t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
     const f = await exchange(t);
@@ -1455,11 +1456,17 @@ for (const fault of ['list-back', 'list-average', 'push-average', 'trade-clock',
         fault === 'list-back' ? [{ ...open, update_time: String(Date.now()) }] :
         fault === 'list-average' ? [{ ...o, executed_avg_price: '7' }] : active;
       f.hooks.beforeAccount = async () => {
-        f.hooks.beforeAccount = async () => {};
+        f.hooks.beforeAccount = async () => {
+          if (fault === 'after-settle') {
+            f.hooks.beforeAccount = async () => {};
+            f.push('order', { ...open, update_time: String(Number(open.update_time) + 1) });
+          }
+        };
         f.push('asset', usdcCash);
       };
       f.hooks.lookupReply = row => {
         if (row !== f.orders[1]) return row;
+        if (fault === 'after-hedge') f.push('order', { ...open, update_time: String(Number(open.update_time) + 1) });
         checkedIoc = true;
         return fault === 'ioc-changed' ? { ...row, state: 'CANCELLED', executed_qty: '194.4' } : row;
       };
@@ -1467,6 +1474,10 @@ for (const fault of ['list-back', 'list-average', 'push-average', 'trade-clock',
     f.flags.onCancel = o => { t.mock.timers.tick(2); f.cancel(o); };
     f.flags.onIoc = o => {
       if (fault === 'ioc-error') o.error = 'bad';
+      if (fault === 'ioc-bad-id') {
+        f.flags.skipPosition = true;
+        f.hooks.restPosition = row => row.symbol === symbol('BINANCE') ? { ...row, position_id: 'bogus', create_time: '0' } : row;
+      }
       f.fill(o, o.qty);
       t.mock.timers.tick(1);
       f.publish('BINANCE');
@@ -1478,20 +1489,23 @@ for (const fault of ['list-back', 'list-average', 'push-average', 'trade-clock',
       assert.deepEqual(sent, ['200', '194.5', '5.5', '5.5'], job.message);
       assert.equal(job.done, '200');
       assert.equal(checkedIoc, true);
-    } else if (fault.startsWith('ioc-')) {
+    } else if (fault.startsWith('ioc-') || fault === 'after-hedge') {
       assert.deepEqual(sent, ['200', '194.5'], job.message);
       assert.notEqual(job.status, 'running');
       if (fault === 'ioc-changed') assert.equal(checkedIoc, true);
     } else {
       assert.deepEqual(sent, ['200'], job.message);
       assert.equal(job.status, 'review');
-      assert.equal(job.pending?.text, f.orders[0].text);
-      assert.equal(f.ledger().pendingConflict, true);
+      if (fault === 'after-settle') assert.equal(job.pendingHedge?.gateFilled, '194.5');
+      else {
+        assert.equal(job.pending?.text, f.orders[0].text);
+        assert.equal(f.ledger().pendingConflict, true);
+      }
     }
   });
 }
 
-for (const fault of ['clock', 'position-churn', 'bad-id', 'future-id', 'missing-id', 'natural', 'split-hedge']) {
+for (const fault of ['clock', 'position-churn', 'lagging-rest', 'bad-id', 'future-id', 'missing-id', 'natural', 'split-hedge']) {
   test('KORU 部成复查时钟、身份与独立预算 ' + fault, async t => {
     t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
     const f = await exchange(t);
@@ -1500,7 +1514,7 @@ for (const fault of ['clock', 'position-churn', 'bad-id', 'future-id', 'missing-
     f.hooks.restAssets = poolRows;
     let reads = 0;
     f.flags.onMaker = o => {
-      f.flags.skipPosition = fault.endsWith('-id');
+      f.flags.skipPosition = fault.endsWith('-id') || fault === 'lagging-rest';
       f.fill(o, '199.5');
       if (fault === 'clock') {
         t.mock.timers.tick(75);
@@ -1511,6 +1525,7 @@ for (const fault of ['clock', 'position-churn', 'bad-id', 'future-id', 'missing-
       }
       if (fault === 'natural') f.cancel(o);
       f.hooks.restPosition = row => {
+        if (fault === 'lagging-rest' && (reads === 2 || reads === 3)) return { ...row, position_qty: '100', position_value: '1000' };
         if (fault === 'bad-id') return { ...row, position_id: 'bogus', create_time: '0' };
         if (fault === 'future-id') return { ...row, create_time: String(Date.now() + 990000), update_time: String(Date.now() + 990000) };
         if (fault === 'missing-id' && !f.flags.cancels) return { ...row, position_id: '', create_time: '' };
@@ -1542,7 +1557,7 @@ for (const fault of ['clock', 'position-churn', 'bad-id', 'future-id', 'missing-
     } else {
       assert.deepEqual(markets, [], job.message);
       assert.equal(job.status, 'review');
-      if (fault === 'position-churn') assert.equal(reads, 3);
+      if (fault === 'position-churn' || fault === 'lagging-rest') assert.equal(reads, 3);
     }
   });
 }

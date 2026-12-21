@@ -296,11 +296,12 @@ export function CapYtPage({ tab, onExpired }: { tab: CapYtTab; onExpired: () => 
 
   // 统一服务器时钟与共享对冲测算（遵循 R3 时效不变量）
   const sourceNow = data ? receiver.serverNow(data.generatedAt, Math.max(now, receivedAt)) : now;
-  const hedgeReady = snapRes.status === 'ready';
+  // 原地保留仍有有效来源的只读测算，复核完成前不发布操作建议。
+  const hedgeVisible = snapRes.status === 'ready' || snapRes.resuming;
   const hedgeInput = useMemo(() => (data ? capYtHedgePlanInputFromSnapshot(data, sourceNow) : null), [data, sourceNow]);
-  const hedgeCapPrice = hedgeReady && hedgeInput ? hedgeInput.capPriceUsd : null;
-  const hedgeCurrentYtTotal = hedgeReady && hedgeInput ? hedgeInput.ytTotal : null;
-  const hedgeWaiting = !data || !hedgeReady ? '等待重新获取监控数据'
+  const hedgeCapPrice = hedgeVisible && hedgeInput ? hedgeInput.capPriceUsd : null;
+  const hedgeCurrentYtTotal = hedgeVisible && hedgeInput ? hedgeInput.ytTotal : null;
+  const hedgeWaiting = !data || !hedgeVisible ? '等待重新获取监控数据'
     : !data.assetStatus.imported || !data.wallets.length ? '等待导入资产并配置 EVM 钱包'
     : !hedgeInput || hedgeInput.ytTotal === null ? '等待全网规模与本组持仓预测'
     : hedgeCapPrice === null ? '等待有效的 CAP 价格'
@@ -336,7 +337,7 @@ export function CapYtPage({ tab, onExpired }: { tab: CapYtTab; onExpired: () => 
       : null),
     [hedgeInput, hedgeParsed, hedgeTolerance, hedgeWaiting, hedgeDilutionError],
   );
-  const hedgeAction = useMemo(() => summarizeCapYtHedgeAction(hedgePlan), [hedgePlan]);
+  const hedgeAction = useMemo(() => snapRes.status === 'ready' ? summarizeCapYtHedgeAction(hedgePlan) : null, [hedgePlan, snapRes.status]);
 
   const handleRefresh = useCallback(async () => {
     if (refreshingRef.current) return;
@@ -1036,6 +1037,7 @@ export function CapYtPage({ tab, onExpired }: { tab: CapYtTab; onExpired: () => 
     {/* 页签 2：对冲方案与空单（#/cap-yt/hedge） */}
     {tab === 'hedge' ? <>
       <CapYtHedgePlanPanel
+        previous={!!snapRes.resuming}
         drafts={hedgePlanDrafts}
         setDrafts={setHedgePlanDrafts}
         capPrice={hedgeCapPrice}

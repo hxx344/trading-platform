@@ -29,6 +29,7 @@ interface Props {
   detail: TokenRegimeDetailView | null | undefined;
   detailFailure: string | null;
   detailStale: boolean;
+  resuming: boolean;
   now: number;
   storageAvailable: boolean;
   detailRange: DetailTimeRange;
@@ -56,6 +57,7 @@ export function TokenRegimeDetailSection({
   detail,
   detailFailure,
   detailStale,
+  resuming,
   now,
   storageAvailable,
   detailRange,
@@ -94,7 +96,7 @@ export function TokenRegimeDetailSection({
         )
       ) : (
         <>
-          {detailStale ? (
+          {detailStale && !resuming ? (
             <Callout tone="warning" action={{ label: '重读详情', onClick: onRetryDetail }}>
               {detailFailure !== null ? `详情失联（${detailFailure}）` : '正在核对详情'}。上次详情快照 {fmtDateTime(detail.generatedAt)}，以下研判仅供历史复盘。
             </Callout>

@@ -7,11 +7,28 @@ let browser;
 before(async () => { browser = await launchBrowser(); });
 after(() => browser?.close());
 
+test('没有成功快照时保留错误和重试入口，自动复核成功后原地恢复', async t => {
+  const site = await loadingSite(t, 'nonempty');
+  const page = await openPage(t, browser, site);
+  const path = '**/api/risk/overview';
+  await page.route(path, route => json(route, { message: '临时不可用' }, 503), { times: 1 });
+  await page.goto(site.origin + '/#/overview');
+  const retry = await page.getByRole('button', { name: '重试读取' }).elementHandle();
+  await hidden(page, true);
+  const resume = await nextRequest(page, path);
+  await hidden(page, false);
+  const pending = await resume.taken;
+  assert.ok(await retry.evaluate(node => node.isConnected));
+  assert.equal(await page.locator('main .skeleton-stack').count(), 0);
+  await pending.continue();
+  await page.locator('[data-overview-cockpit]').waitFor();
+});
+
 for (const size of [viewport, mobile]) {
   test(`浏览器标签切回等待响应时保留总览内容、筛选和位置，${size.width}px`, async t => {
     const site = await loadingSite(t, 'nonempty');
     const page = await openPage(t, browser, site, size);
-    const at = Date.now();
+    const at = Date.UTC(2026, 10, 13, 8, 15);
     await page.clock.setFixedTime(new Date(at));
     await page.goto(site.origin + '/#/overview');
     const filter = page.locator('[data-overview-abnormal-filter]');
@@ -25,12 +42,15 @@ for (const size of [viewport, mobile]) {
     await other.bringToFront();
     const simulate = await page.evaluate(() => !document.hidden);
     if (simulate) await hidden(page, true);
-    await page.clock.setFixedTime(new Date(at + 60_000));
+    const nextDay = at + 86_400_000;
+    await page.clock.setFixedTime(new Date(nextDay));
     const shell = await nextRequest(page, '**/api/shell');
-    const overview = await nextRequest(page, '**/api/risk/overview');
+    // Keep interception active when the single-use shell handler completes.
+    const overview = Promise.withResolvers();
+    await page.route('**/api/risk/overview', route => overview.resolve(route));
     await page.bringToFront();
     if (simulate) await hidden(page, false);
-    const [shellRead, read] = await Promise.all([shell.taken, overview.taken]);
+    const [shellRead, read] = await Promise.all([shell.taken, overview.promise]);
     await page.evaluate(() => window.dispatchEvent(new Event('focus')));
     assert.ok(await node.evaluate(element => element.isConnected));
     assert.equal(await filter.getAttribute('aria-pressed'), 'true');
@@ -38,11 +58,17 @@ for (const size of [viewport, mobile]) {
     assert.equal(await page.locator('.skeleton-stack').count(), 0);
     assert.doesNotMatch(await page.locator('main').innerText(), /正在刷新，下方仍是|正在同步最新快照/);
     assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true);
-    const fresh = homeOverview('nonempty', at + 60_000);
-    fresh.asset.totalUsd = 271_234;
+    const shellSuccess = page.waitForResponse(response => response.request() === shellRead.request());
     await shellRead.continue();
+    await shellSuccess;
+    assert.match(await page.locator('.ov-subtitle').innerText(), /上次快照.*2026\D+11\D+13/);
+    assert.match(await page.locator('main').innerText(), /上次水位/);
+    assert.doesNotMatch(await page.locator('main').innerText(), /快照正常/);
+    const fresh = homeOverview('nonempty', nextDay);
+    fresh.asset.totalUsd = 271_234;
     await json(read, fresh);
     await page.getByText('$271,234', { exact: true }).waitFor();
+    await page.getByText(/快照正常/).waitFor();
     assert.equal(await filter.getAttribute('aria-pressed'), 'true');
     assert.ok(await node.evaluate(element => element.isConnected));
   });

@@ -257,6 +257,15 @@ describe('token-regime browser', { concurrency: 2 }, () => {
     const lostDetail = page.getByRole('alert').filter({ hasText: /详情失联.*上次详情快照 \d\d-\d\d \d\d:\d\d/ });
     const complete = page.getByText(/1h、24h 均完整/);
     await complete.waitFor();
+    await hidden(page, true);
+    const stateResume = await nextRequest(page, '**/api/token-regime/state');
+    const detailResume = await nextRequest(page, '**/api/token-regime/detail?*');
+    await hidden(page, false);
+    const [stateRead, detailRead] = await Promise.all([stateResume.taken, detailResume.taken]);
+    assert.ok(await button('立即刷新').isDisabled());
+    assert.equal(await page.getByText(/正在核对总览|正在核对详情/).count(), 0);
+    await Promise.all([stateRead.fallback(), detailRead.fallback()]);
+    await complete.waitFor();
     await page.route('**/api/token-regime/state', route => json(route, { message: '总览请求失败' }, 503), { times: 1 });
     await page.route('**/api/token-regime/detail?*', route => json(route, { message: '详情请求失败' }, 503), { times: 1 });
     await hidden(page, true);

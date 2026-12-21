@@ -48,6 +48,7 @@ const ANCHOR_OPTIONS: readonly { id: CapYtToleranceAnchor; label: string }[] = [
 type SubTableView = 'primary' | 'stress';
 
 export interface CapYtHedgePlanProps {
+  previous: boolean;
   drafts: StoredHedgePlanDrafts;
   setDrafts: Dispatch<SetStateAction<StoredHedgePlanDrafts>>;
   capPrice: number | null;
@@ -78,6 +79,7 @@ function fmtRatioPct(r: number | null, digits = 1): string {
 }
 
 export function CapYtHedgePlanPanel({
+  previous,
   drafts,
   setDrafts,
   capPrice,
@@ -203,6 +205,7 @@ export function CapYtHedgePlanPanel({
   return <section className="panel capyt-panel" aria-label="建议对冲与暴涨容错">
     <div className="section-head">
       <h2>
+        {previous && <span className="capyt-tag warn">上次快照</span>}
         {isExpiry
           ? `建议对冲（临到期渐进 γ=${drafts.gamma}，当前按 ${plan ? fmtMultiple(plan.pumpMultiple) : '—'}）`
           : `建议对冲（${CAP_YT_TOLERANCE_REF_DAYS} 天容错 ${parsed.ok ? fmtMultiple(parsed.params.baseMultiple) : '—'}，当前按 ${plan ? fmtMultiple(plan.pumpMultiple) : '—'}）`}
@@ -367,7 +370,7 @@ export function CapYtHedgePlanPanel({
           <div className="capyt-verdict-row">
             <span>当前空单 → 调整</span>
             <strong className={`num ${adjustTone}`}>
-              {fmtCapQty(plan.currentHedgeCap, 0)} CAP → {adjustLabel}
+              {fmtCapQty(plan.currentHedgeCap, 0)} CAP → {previous ? '待核对' : adjustLabel}
             </strong>
           </div>
         </div>

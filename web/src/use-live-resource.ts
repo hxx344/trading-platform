@@ -274,5 +274,9 @@ export function useLiveResource<T>(path: string, { intervalMs, timeoutMs = 10_00
     : enabled
       ? (store.peek<T>(path, retain) ?? initial<T>(true))
       : initial<T>(false);
-  return useMemo(() => ({ ...snapshot, refresh, commit }), [snapshot, refresh, commit]);
+  // store 用 paused 调度暂停与复核，页面继续显示原来的失败原因，避免卸载重试入口。
+  return useMemo(() => {
+    const status = snapshot.status === 'paused' && snapshot.data === null && snapshot.error ? 'error' : snapshot.status;
+    return { ...snapshot, status, refresh, commit };
+  }, [snapshot, refresh, commit]);
 }

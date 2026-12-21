@@ -4,7 +4,7 @@ import { estimateOpeningMargin, formatDecimal, marginLegLabels } from './crossex
 import type { CrossExVM } from './use-crossex.ts';
 
 export function openingMarginFor(plan: Plan | null | undefined, state: State, vm: CrossExVM) {
-  return plan?.action === 'open' && !vm.unavailable && !vm.switchingShort ? estimateOpeningMargin(plan, state, vm.now) : null;
+  return plan?.action === 'open' && (!vm.unavailable || vm.reviewing) && !vm.switchingShort ? estimateOpeningMargin(plan, state, vm.now) : null;
 }
 
 export function OpeningMargin({ plan, state, vm }: {

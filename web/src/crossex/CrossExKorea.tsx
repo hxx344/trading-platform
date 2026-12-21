@@ -20,7 +20,7 @@ export function KoreaConditions({ vm, state }: Props) {
   const plan = estimate?.plan;
   const opening = draft.action === 'open';
   const costs = (['A', 'B'] as const).map(makerLeg => {
-    if (!plan || draft.mode === 'fok' || vm.unavailable) return null;
+    if (!plan || draft.mode === 'fok' || (vm.unavailable && !vm.reviewing)) return null;
     const candidate = { ...plan, makerLeg };
     const p = computePairPricing(state.market, candidate, state.account, ownedSymbolMap(state.owned, state.ownedBySymbol), vm.now);
     return p.errors.length && !p.waitForSpread ? null : koreaCost(p);
@@ -29,7 +29,7 @@ export function KoreaConditions({ vm, state }: Props) {
   return <>
     {draft.mode !== 'fok' && <div className="cx-line">
       <small>挂单成本 A {value(costs[0])} / B {value(costs[1])} bp</small>
-      <button type="button" className="button secondary" disabled={!best} onClick={() => best && edit({ makerLeg: best })}>
+      <button type="button" className="button secondary" disabled={!best || vm.unavailable} onClick={() => best && edit({ makerLeg: best })}>
         选低成本腿{best && ' ' + best}
       </button>
     </div>}
@@ -85,12 +85,12 @@ export function KoreaPanel({ vm, state, onExpired }: Props & { onExpired: () => 
   const otherOwner = Object.entries(owned).some(([symbol, qty]) => !new Decimal(qty).isZero() &&
     (!state.ownedPair || !koreaPair(state.ownedPair) || (symbol !== KORU && symbol !== EWY) ||
       (symbol === KORU ? new Decimal(qty).gt(0) : new Decimal(qty).lt(0))));
-  const v = !vm.unavailable && !otherOwner && koreaView(state.market, now, state.account, owned[KORU] ?? '0', owned[EWY] ?? '0');
+  const v = (!vm.unavailable || vm.reviewing) && !otherOwner && koreaView(state.market, now, state.account, owned[KORU] ?? '0', owned[EWY] ?? '0');
   const beta = useSensitivity(now, v ? v.ia?.toFixed() : undefined, v ? v.ib?.toFixed() : undefined);
   if (otherOwner) return <section className="panel panel-body muted">持仓属于其他组合或方向不符，请切回原组合核对。</section>;
   if (!v) return <section className="panel panel-body muted">KORU / EWY · 等待同步标记价</section>;
   const held = v.na.gt(0) || v.nb.gt(0);
-  const locked = vm.busy || vm.busyJob || !state.account || !!state.rebalance?.pending;
+  const locked = vm.unavailable || vm.busy || vm.busyJob || !state.account || !!state.rebalance?.pending;
   const plan = vm.estimate?.plan, pricing = vm.estimate?.pricing;
   const cost = pricing && plan && pricing.expiresAt > now ? koreaCost(pricing) : null;
   const edge = cost && plan?.action === 'open' && plan.korea?.dividendBps != null && v.discount && v.premium
@@ -126,7 +126,7 @@ export function KoreaPanel({ vm, state, onExpired }: Props & { onExpired: () => 
         </button>)}
       </div>}
     </div>
-    <details onToggle={e => setEvents(e.currentTarget.open)}>
+    <details open={events} onToggle={e => setEvents(e.currentTarget.open)}>
       <summary>资金费明细、对冲敏感度与除息监控</summary>
       <div className="cx-korea-detail">
         {['KORU', 'EWY'].map((name, i) => {

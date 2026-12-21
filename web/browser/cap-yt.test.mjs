@@ -5,7 +5,7 @@ import { CAP_YT_CAMPAIGN, CAP_YT_CONTRACTS, CAP_YT_MORPHO_CORE_MARKET } from '..
 import { createCapYtFeed } from '../../src/cap-yt/feed.ts';
 import { capYtHttp } from '../../src/cap-yt/http.ts';
 import { registerModuleHttp } from '../../src/module-routes.ts';
-import { launchBrowser, mobile, openPage, serve, viewport } from './fixture.mjs';
+import { hidden, launchBrowser, mobile, nextRequest, openPage, serve, viewport } from './fixture.mjs';
 
 const W1_ID = '11111111-1111-4111-8111-111111111111';
 const W2_ID = '22222222-2222-4222-8222-222222222222';
@@ -354,6 +354,17 @@ describe('cap-yt browser', { concurrency: 2 }, () => {
     const scheduleTable = planPanel.getByRole('table', { name: '日期对冲节奏表' });
     await scheduleTable.locator('tr.capyt-row-highlight', { hasText: '现在' }).waitFor();
     await scheduleTable.locator('tr', { hasText: '2027-03-18' }).waitFor();
+    const schedule = await scheduleTable.elementHandle();
+    await hidden(page, true);
+    const resume = await nextRequest(page, '**/api/cap-yt');
+    await hidden(page, false);
+    const heldSnapshot = await resume.taken;
+    await planPanel.getByText('上次快照').waitFor();
+    assert.ok(await schedule.evaluate(node => node.isConnected));
+    assert.equal(await page.locator('.capyt-kpi-action').count(), 0);
+    await heldSnapshot.fallback();
+    await planPanel.getByText('上次快照').waitFor({ state: 'detached' });
+    assert.ok(await schedule.evaluate(node => node.isConnected));
 
     await planPanel.getByRole('button', { name: '偏早锁利 (γ=0.5)' }).click();
     await planPanel.getByRole('heading', { name: /临到期渐进 γ=0\.5/ }).waitFor();

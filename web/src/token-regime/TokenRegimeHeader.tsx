@@ -7,6 +7,7 @@ import { fmtDateTime } from './token-regime-form.ts';
 interface Props {
   data: TokenRegimeStateView;
   stateStale: boolean;
+  resuming: boolean;
   stateFailure: string | null;
   detailFailure: string | null;
   savingSampling: boolean;
@@ -20,6 +21,7 @@ interface Props {
 export function TokenRegimeHeader({
   data,
   stateStale,
+  resuming,
   stateFailure,
   detailFailure,
   savingSampling,
@@ -82,7 +84,7 @@ export function TokenRegimeHeader({
         </div>
       </header>
 
-      {stateStale ? (
+      {stateStale && !resuming ? (
         <Callout tone="warning" action={{ label: '重读总览', onClick: onRetryState }}>
           {stateFailure !== null ? `总览失联（${stateFailure}）` : '正在核对总览'}。上次总览快照 {fmtDateTime(data.generatedAt)}，当前采样开关、告警和数据源状态均未核实。
         </Callout>

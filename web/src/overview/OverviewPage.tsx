@@ -172,7 +172,8 @@ export function OverviewPage({ onExpired, onOpenKillSwitch, refreshNonce = 0 }: 
   const { asset, strategySummary, strategies, risk, alerts, killSwitch } = data;
   const effectiveL205View = l205!;
   const dailyTone = asset.dailyChangeUsd === null ? '' : asset.dailyChangeUsd > 0 ? 'up' : asset.dailyChangeUsd < 0 ? 'down' : '';
-  const assetCardTone = asset.error ? 'danger' : asset.stale ? 'warn' : '';
+  const previous = status !== 'ready' || !!res.cached;
+  const assetCardTone = asset.error ? 'danger' : asset.stale || previous ? 'warn' : '';
   const stratCardTone = strategySummary.error > 0 || strategySummary.attention > 0 || strategySummary.attentionTotal > 0
     ? 'danger' : strategySummary.paused > 0 || strategySummary.pendingTotal > 0 ? 'warn' : '';
   const alertCardTone = alerts.unackedCounts.p0 > 0 || effectiveL205View.conflictCount > 0 || effectiveL205View.failClosed
@@ -186,11 +187,11 @@ export function OverviewPage({ onExpired, onOpenKillSwitch, refreshNonce = 0 }: 
           <div className="ov-title-row">
             <h1>全平台总览驾驶舱</h1>
             <span className={`ov-pill ${overallLevel}`} data-overview-level={overallLevel}>
-              全平台水位：{RISK_LEVEL_LABELS[overallLevel]}
+              {previous ? '上次水位' : '全平台水位'}：{RISK_LEVEL_LABELS[overallLevel]}
             </span>
           </div>
           <p className="ov-subtitle">
-            本地缓存只读快照（0 外网阻塞） · 更新于 {clock(receivedAt ?? data.generatedAt)}
+            {previous ? '上次快照 · ' + stamp(data.generatedAt) : '本地缓存只读快照（0 外网阻塞） · 更新于 ' + clock(receivedAt ?? data.generatedAt)}
             {status === 'error' || status === 'offline'
               ? `（刷新失败：${error?.message ?? '网络离线'}，下方为上次快照）`
               : res.cached || (status === 'loading' && !res.resuming)
@@ -254,7 +255,7 @@ export function OverviewPage({ onExpired, onOpenKillSwitch, refreshNonce = 0 }: 
                   日变动 {formatSignedUsd(asset.dailyChangeUsd)}
                   {asset.dailyChangePct !== null ? ` (${formatSignedPct(asset.dailyChangePct)})` : ''}
                 </span>
-                {asset.stale ? <span className="warn-text">· {asset.staleReason ?? '数据陈旧'}</span> : <span>· 快照正常</span>}
+                {asset.stale ? <span className="warn-text">· {asset.staleReason ?? '数据陈旧'}</span> : <span>· {previous ? '上次快照' : '快照正常'}</span>}
               </>
             )}
           </div>

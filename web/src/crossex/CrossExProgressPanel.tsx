@@ -70,7 +70,7 @@ export function CrossExProgressPanel({ vm, job, state, onExpired }: { vm: CrossE
   const review = status === 'review';
   const waitingHedge = status === 'running' && Boolean(job.pendingHedge) && !unsettled;
   const computedRemaining = useMemo(() => computeRemainingMargin(state), [state]);
-  const remaining = vm.unavailable ? null : checkRemainingMargin(computedRemaining, state, vm.now);
+  const remaining = vm.unavailable && !vm.reviewing ? null : checkRemainingMargin(computedRemaining, state, vm.now);
   const [detail, setDetail] = useState<'order' | 'plan' | 'log' | null>(null);
   const routine = routineMaker(job, state, vm.unavailable || vm.stopBusy, vm.now);
   const conflict = state.pendingConflict || state.iocConflict;

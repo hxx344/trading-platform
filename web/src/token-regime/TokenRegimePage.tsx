@@ -433,6 +433,7 @@ export function TokenRegimePage({ tokenId: routeTokenId, onExpired }: Props) {
       <TokenRegimeHeader
         data={data}
         stateStale={stateStale}
+        resuming={!!stateRes.resuming}
         stateFailure={stateFailure}
         detailFailure={detailFailure}
         savingSampling={savingSampling}
@@ -477,6 +478,7 @@ export function TokenRegimePage({ tokenId: routeTokenId, onExpired }: Props) {
         <TokenRegimeDetailSection
           detail={detailRes.data}
           detailFailure={detailFailure}
+          resuming={!!detailRes.resuming}
           detailStale={detailStale}
           now={now}
           storageAvailable={data.storageAvailable}

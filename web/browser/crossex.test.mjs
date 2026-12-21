@@ -3134,11 +3134,16 @@ test('KORU/EWY 隔离其他组合的持仓、比例预填保留止盈、切换�
   const browser = await launchBrowser();
   t.after(async () => browser.close());
   const page = await openPage(t, browser, site, viewport);
-  let kind = 'other', revision = 0;
+  let kind = 'other', revision = 0, changedBinding = false, writes = 0;
+  await page.route('**/api/crossex/rebalance', route => {
+    writes++;
+    return route.fulfill({ status: 409, json: { message: '不得发送旧确认' } });
+  });
   await page.route('**/api/crossex/state?*', async route => {
     const body = await (await route.fetch()).json();
     if (body.activePair?.legB?.symbol === 'GATE_FUTURE_EWY_USDT') {
       revision = body.revision;
+      if (changedBinding) body.bindingVersion = 'new-binding';
       const a = kind === 'reverse' ? '100' : '-100';
       const b = kind === 'both' ? '15' : '0';
       body.ownedPair = kind === 'other' ? { ...body.activePair, ratio: '1' } : body.activePair;
@@ -3183,4 +3188,29 @@ test('KORU/EWY 隔离其他组合的持仓、比例预填保留止盈、切换�
   await layout(page, '1280-ewy-positions');
   await page.setViewportSize(mobile);
   await layout(page, '390-ewy-positions');
+  const details = page.locator('.cx-korea details');
+  await details.locator('summary').click();
+  const original = await details.elementHandle();
+  await hidden(page, true);
+  const resume = await nextRequest(page, '**/api/crossex/state?*');
+  await hidden(page, false);
+  const pending = await resume.taken;
+  assert.ok(await original.evaluate(node => node.isConnected && node.open));
+  assert.ok(await repair.isDisabled());
+  assert.equal(await profit.inputValue(), '120');
+  await pending.fallback();
+  await page.locator('.cx-korea details[open]').waitFor();
+  await repair.click();
+  await page.getByRole('button', { name: '确认立即调仓' }).click();
+  const oldConfirm = page.getByRole('dialog').getByRole('button', { name: '确认发送调仓委托' });
+  await oldConfirm.waitFor();
+  await hidden(page, true);
+  const originalRevision = revision;
+  changedBinding = true;
+  await hidden(page, false);
+  await page.locator('.cx-rebalance .cx-preview').waitFor({ state: 'detached' });
+  assert.equal(revision, originalRevision);
+  await oldConfirm.click();
+  await page.getByText(/调仓预览已失效，请重新预览/).waitFor();
+  assert.equal(writes, 0);
 });

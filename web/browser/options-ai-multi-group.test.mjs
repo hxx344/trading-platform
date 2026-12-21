@@ -356,7 +356,14 @@ describe('options AI multi-group UI', { concurrency: 2 }, () => {
     await visibleText(page.locator('.ai-toolbar-panel'), /暂停同步/);
     await expectNotice(page, false);
     assert.ok(await bring.isDisabled());
+    const recheck = await nextRequest(page, '**/api/options/ai');
     await hidden(page, false);
+    const held = await recheck.taken;
+    await visibleText(page.locator('.ai-toolbar-panel'), /上次快照/);
+    assert.ok(await bring.isDisabled());
+    assert.equal(await page.getByText(/正在重新核对/).count(), 0);
+    await held.fallback();
+    await visibleText(page.locator('.ai-toolbar-panel'), /就绪/);
     await expectNotice(page, true);
     await page.context().setOffline(true);
     await visibleText(page.locator('.ai-toolbar-panel'), /网络离线/);

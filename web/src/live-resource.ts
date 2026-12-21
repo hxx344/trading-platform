@@ -104,7 +104,9 @@ export function createResourceStore(env: ResourceEnvironment) {
     entry.request = request;
     entry.lastAttemptAt = env.now();
     if (reason !== 'poll' || entry.snapshot.status !== 'ready' || entry.snapshot.cached || entry.snapshot.data === null) {
-      publish(entry, { status: 'loading', resuming: reason === 'resume' && entry.snapshot.resuming });
+      // 无数据的失败页在标签切回期间保留原错误与重试入口。显式刷新仍有加载反馈。
+      const failedView = reason === 'resume' && entry.snapshot.status === 'paused' && entry.snapshot.data === null && entry.snapshot.error;
+      publish(entry, { status: failedView ? 'error' : 'loading', resuming: reason === 'resume' && entry.snapshot.resuming });
     }
     request.done = (async () => {
       let value: unknown, failure: unknown, ok = false;

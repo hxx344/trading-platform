@@ -373,7 +373,7 @@ export function OptionsAiPane({ onExpired, onOpenPlan, onChanged, refreshRef, re
           <div className="ai-toolbar-title">
             <h2>AI 期权提案</h2>
             <span className={`ai-pill ${stale ? 'warn' : data.running ? 'info' : !data.auth.ok || !data.available ? 'err' : 'ok'}`}>
-              {stale ? '数据陈旧' : data.running
+              {resource.resuming ? resource.status === 'paused' ? '已暂停同步' : '上次快照' : stale ? '数据陈旧' : data.running
                 ? `分析中 · ${data.running.trigger === 'scheduled' ? '定时' : '手动'} ${utcTime(data.running.startedAt).slice(6)} UTC`
                 : !data.available ? '存储异常' : !data.auth.ok ? '凭据过期' : '就绪'}
             </span>
@@ -400,7 +400,7 @@ export function OptionsAiPane({ onExpired, onOpenPlan, onChanged, refreshRef, re
             : <button type="button" className="button primary" disabled={stale || busyAction !== null || !data.available || data.market.stale} onClick={() => void triggerRefresh()}>{busyAction === 'refresh' ? '正在启动…' : '立即分析'}</button>}
         </div>
       </div>
-      {stale ? <div className="ai-banner warn" role="status">{staleReason}。以下为上次同步的 AI 提案和持仓，刷新成功后才能带入确认框。</div> : null}
+      {stale && !resource.resuming ? <div className="ai-banner warn" role="status">{staleReason}。以下为上次同步的 AI 提案和持仓，刷新成功后才能带入确认框。</div> : null}
       {notice ? <p className={`ai-notice${notice.tone === 'error' ? ' error' : ''}`} role="status">{notice.text}</p> : null}
       {!data.available ? <div className="ai-banner error" role="alert"><strong>AI 提案存储不可用</strong><p>{data.storeError ?? 'options-ai.sqlite 无法打开'}；原有 Bybit 期权交易不受影响。</p></div> : null}
       {!data.auth.ok ? <div className="ai-banner error" role="alert">

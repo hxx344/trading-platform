@@ -88,12 +88,12 @@ function Watch({ watch, now }: { watch: NonNullable<ServiceStatus['watch']>; now
   </dl></div>;
 }
 
-function Resources({ host, failed }: { host: HostView | null; failed: boolean }) {
+function Resources({ host, failed, resuming }: { host: HostView | null; failed: boolean; resuming?: boolean }) {
   const { cpu, memory, disk } = hostWorst(host);
   const values = [['CPU', cpu], ['内存', memory], ['磁盘', disk]] as const;
   return <section className="panel status-host">
     <div className="section-head"><h2><Server size={16} />服务器状态</h2>
-      <span className={failed ? 'amber' : 'status-line'}>{failed ? '数据未更新' : host ? clock(host.generatedAt) : '读取中'}</span>
+      <span className={failed ? 'amber' : 'status-line'}>{failed ? '数据未更新' : host ? resuming ? '上次 ' + stamp(host.generatedAt) : clock(host.generatedAt) : '读取中'}</span>
     </div>
     <div className="panel-body">
       {failed && host && <p className="amber">显示 {stamp(host.generatedAt)} 的结果</p>}
@@ -150,7 +150,7 @@ export function StatusPage({ onExpired }: { onExpired: () => void }) {
         </section>
       </div>
       <div className="status-feed">
-        <Resources host={host.data} failed={hostFailed && !host.resuming} />
+        <Resources host={host.data} failed={hostFailed && !host.resuming} resuming={host.resuming} />
         {data.feishu && <section className="panel">
           <div className="section-head"><h2><BellRing size={16} />飞书告警发件箱</h2><a href="#/feishu-alerts">告警设置<ChevronRight size={14} /></a></div>
           <Feishu feishu={data.feishu} />

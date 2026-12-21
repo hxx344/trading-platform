@@ -1394,7 +1394,7 @@ test('CrossEx 近期成交截断时，历史成本范围和实仓残腿分别展
   await positions.getByText(/已配对 1,?000 股/).waitFor();
   await history.locator('summary').click();
   await history.getByRole('button', { name: '近期成交', exact: true }).click();
-  await history.getByText(/12 笔成交记录未计入配对成本，其中 2 笔位于截断尾部/).waitFor();
+  await history.getByText(/12 组成交记录未计入配对成本，其中 2 组位于截断尾部/).waitFor();
   assert.match(await history.innerText(), /1 批 · 880 股/);
   assert.match(await history.innerText(), /手续费为 0\.12 USDT/);
   assert.doesNotMatch(await history.innerText(), /未配对|残腿/);
@@ -1515,6 +1515,19 @@ test('CrossEx 成交历史展示双腿配对差价损失、分币种手续费、
               ordersTruncated: false, tradesTruncated: false,
             };
           }
+          if (mode === 'mixed-quotes') {
+            const usdt = baseOrders.slice(0, 2).map(o => ({ ...o, fee: '0.1', feeCoin: 'USDT' }));
+            const usdc = usdt.map(o => ({
+              ...o, id: o.id + '-usdc', text: o.text + '-usdc', symbol: o.venue + '_FUTURE_EWY_USDC',
+            }));
+            return { orders: [...usdt, ...usdc], trades: [], ordersTruncated: false, tradesTruncated: false };
+          }
+          if (mode === 'split-no-fee') {
+            const trades = [1, 2, 3].map(n => ({
+              id: 'split-' + n, orderId: 'one-order', venue: 'GATE', side: 'BUY', qty: '3', price: '10', at: now - n,
+            }));
+            return { orders: [], trades, ordersTruncated: true, tradesTruncated: false };
+          }
           if (mode === 'empty-truncated') {
             return {
               orders: [], trades: [],
@@ -1567,7 +1580,7 @@ test('CrossEx 成交历史展示双腿配对差价损失、分币种手续费、
   await page.locator('.cx-history-metrics').waitFor();
   const historyText = await page.locator('.cx-history').innerText();
   assert.match(historyText, /历史记录可能不完整。近期委托和成交各最多显示 100 条/);
-  assert.match(historyText, /2 笔成交记录未计入配对成本/);
+  assert.match(historyText, /2 组成交记录未计入配对成本/);
   assert.match(historyText, /手续费为 0\.14 USDT（部分缺费）/);
   assert.doesNotMatch(historyText, /未配对|残腿/);
   assert.match(historyText, /4 批 · 165 股/);
@@ -1636,13 +1649,32 @@ test('CrossEx 成交历史展示双腿配对差价损失、分币种手续费、
   await page.locator('.cx-header').getByRole('button', { name: '刷新' }).click();
   await page.locator('.cx-history > summary').getByText('当前挂单 0 · 委托 1 · 成交 0').waitFor();
   const orderOnlyText = await page.locator('.cx-history').innerText();
-  assert.match(orderOnlyText, /1 笔成交记录未计入配对成本/);
+  assert.match(orderOnlyText, /1 组成交记录未计入配对成本/);
   assert.doesNotMatch(orderOnlyText, /未配对|历史记录可能不完整|残腿/);
   assert.match(orderOnlyText, /窗口内手续费/);
   assert.match(orderOnlyText, /0\.1 USDT/);
   assert.match(orderOnlyText, /逐笔未返回，以上按委托记录统计/);
   assert.equal(await page.locator('.cx-history table.cx-pairs').count(), 0);
   assert.doesNotMatch(orderOnlyText, /暂无成交记录/);
+
+  // Both batches are complete. Different quote currencies preclude a combined spread and cost.
+  mode = 'mixed-quotes';
+  await page.locator('.cx-header').getByRole('button', { name: '刷新' }).click();
+  await page.locator('.cx-history > summary').getByText('当前挂单 0 · 委托 4 · 成交 0').waitFor();
+  const mixedText = await page.locator('.cx-history-metrics').innerText();
+  assert.match(mixedText, /2 批 · 多标的/);
+  assert.match(mixedText, /计价币不同，未汇总加权价差/);
+  assert.match(mixedText, /非 USDT 计价，不折算合计成本/);
+  assert.doesNotMatch(mixedText, /暂无完整批次|未配对|历史记录可能不完整/);
+  assert.equal(await pairRows.filter({ hasText: '+1 USDC' }).count(), 1);
+  assert.equal(await pairRows.filter({ hasText: '+1 USDT' }).count(), 1);
+
+  mode = 'split-no-fee';
+  await page.locator('.cx-header').getByRole('button', { name: '刷新' }).click();
+  await page.locator('.cx-history > summary').getByText('当前挂单 0 · 委托 0 · 成交 3').waitFor();
+  const splitText = await page.locator('.cx-history').innerText();
+  assert.match(splitText, /近期委托最多显示 100 条/);
+  assert.match(splitText, /1 组成交记录未计入配对成本。这些记录缺少手续费信息/);
 
   // Switch to empty-truncated mode (0 KORU rows after 100-row truncation): both tabs show truncation warning
   mode = 'empty-truncated';
@@ -1804,7 +1836,17 @@ test('CrossEx 全部成交按需加载、多页翻页、筛选、子视图、继
   assert.match(await allPairs.first().innerText(), /Bybit \/ OKX.*0\.01 BTC.*-0\.02 USDC.*非 USDT 计价/s);
   await venues.getByRole('button', { name: '全部', exact: true }).click();
   await page.locator('.cx-pagination').getByText('共 2 条 · 第 1 / 1 页').waitFor();
-  await page.getByRole('group', { name: '明细视图' }).getByRole('button', { name: /未计入配对成本/ }).click();
+  // If the new view fails, the last snapshot must retain its own selected view, rows and counts.
+  const excluded = page.getByRole('group', { name: '明细视图' }).getByRole('button', { name: /未计入配对成本/ });
+  await page.route('**/api/crossex/history?view=unmatched*', route => route.fulfill({
+    status: 503, json: { error: '历史读取失败' },
+  }), { times: 1 });
+  await excluded.click();
+  await page.locator('.cx-history .callout.error').getByText(/保留上次已加载快照/).waitFor();
+  assert.equal(await excluded.getAttribute('aria-pressed'), 'false');
+  assert.equal(await allPairs.count(), 2);
+  assert.doesNotMatch(await page.locator('.cx-history').innerText(), /没有未计入配对成本的记录/);
+  await excluded.click();
   await page.locator('.cx-history table.cx-unmatched tbody tr').first().waitFor();
   assert.match(await page.locator('.cx-unmatched').innerText(), /未能关联完整批次/);
   assert.equal(await page.locator('.cx-history table.cx-unmatched tbody tr').count(), 100);

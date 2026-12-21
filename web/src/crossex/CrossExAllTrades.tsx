@@ -26,6 +26,7 @@ type RequestState = {
   refresh?: boolean;
   loadMore?: boolean;
 };
+const INITIAL_PAGE: RequestState = { view: 'trades', venue: 'ALL', page: 1, pageSize: 50 };
 
 export function CrossExAllTrades({
   bindingVersion,
@@ -34,14 +35,13 @@ export function CrossExAllTrades({
   bindingVersion: string;
   onExpired: () => void;
 }) {
-  const [view, setView] = useState<HistoryView>('trades');
-  const [venue, setVenue] = useState<HistoryVenueFilter>('ALL');
-  const [page, setPage] = useState(1);
-  const [pageSize, setPageSize] = useState<20 | 50 | 100>(50);
-  const [data, setData] = useState<CrossExHistoryPage | null>(null);
-  const [loading, setLoading] = useState(false);
+  const [snapshot, setSnapshot] = useState<CrossExHistoryPage | null>(null);
+  const [pending, setPending] = useState<RequestState | null>(null);
   const [error, setError] = useState<string | null>(null);
-  const [actionMode, setActionMode] = useState<'load' | 'refresh' | 'more'>('load');
+  const loading = pending !== null;
+  const { view, venue, page, pageSize } = pending ?? snapshot ?? INITIAL_PAGE;
+  // A failed request restores the previous table and its filters together.
+  const data = snapshot?.view === view && snapshot.venue === venue && snapshot.pageSize === pageSize ? snapshot : null;
 
   const reqSeq = useRef(0);
   const controllerRef = useRef<AbortController | null>(null);
@@ -53,42 +53,40 @@ export function CrossExAllTrades({
     const controller = new AbortController();
     controllerRef.current = controller;
     const seq = ++reqSeq.current;
-    setLoading(true);
+    setPending(params);
     setError(null);
-    setActionMode(params.refresh ? 'refresh' : params.loadMore ? 'more' : 'load');
     try {
       const path = historyPagePath({ ...params, bindingVersion });
       const result = await api<CrossExHistoryPage>(path, { signal: controller.signal, timeoutMs: 28_000 });
       if (controller.signal.aborted || seq !== reqSeq.current) return;
       if (result.bindingVersion !== bindingVersion) {
-        setData(null);
+        setSnapshot(null);
         setError('账户连接已变化，请重新打开或刷新记录。');
         return;
       }
-      setData(result);
-      setPage(result.page);
+      setSnapshot(result);
       setError(null);
     } catch (err) {
       if (controller.signal.aborted || seq !== reqSeq.current) return;
       if (err instanceof ApiError && err.status === 401) {
-        setData(null);
+        setSnapshot(null);
         setError(null);
         onExpiredRef.current();
         return;
       }
       if (err instanceof ApiError && (err.status === 409 || err.code === 'crossex_auth_failed')) {
-        setData(null);
+        setSnapshot(null);
         setError(err.message);
         return;
       }
       setError(err instanceof Error ? err.message : '全部成交读取失败，请稍后重试');
     } finally {
-      if (!controller.signal.aborted && seq === reqSeq.current) setLoading(false);
+      if (!controller.signal.aborted && seq === reqSeq.current) setPending(null);
     }
   }, [bindingVersion]);
 
   useEffect(() => {
-    void fetchPage({ view: 'trades', venue: 'ALL', page: 1, pageSize: 50 });
+    void fetchPage(INITIAL_PAGE);
     return () => {
       controllerRef.current?.abort();
     };
@@ -96,22 +94,16 @@ export function CrossExAllTrades({
 
   const changeView = (next: HistoryView) => {
     if (next === view) return;
-    setView(next);
-    setPage(1);
     void fetchPage({ view: next, venue, page: 1, pageSize });
   };
 
   const changeVenue = (next: HistoryVenueFilter) => {
     if (next === venue) return;
-    setVenue(next);
-    setPage(1);
     void fetchPage({ view, venue: next, page: 1, pageSize });
   };
 
   const changePageSize = (next: 20 | 50 | 100) => {
     if (next === pageSize) return;
-    setPageSize(next);
-    setPage(1);
     void fetchPage({ view, venue, page: 1, pageSize: next });
   };
 
@@ -119,7 +111,6 @@ export function CrossExAllTrades({
     if (!data) return;
     const clamped = Math.min(Math.max(1, next), data.totalPages);
     if (clamped === page && clamped === data.page) return;
-    setPage(clamped);
     void fetchPage({ view, venue, page: clamped, pageSize });
   };
 
@@ -132,20 +123,20 @@ export function CrossExAllTrades({
   };
 
   const s = data?.summary;
-  const streamVenues = [...new Set(data?.streams.map(stream => stream.venue))];
+  const streamVenues = [...new Set(snapshot?.streams.map(stream => stream.venue))];
   const filters: HistoryVenueFilter[] = ['ALL', ...streamVenues];
   if (!filters.includes(venue)) filters.push(venue);
   const incompleteStreams = data ? data.streams.filter(st => !st.complete) : [];
-  const countMap = data?.counts ?? { trades: 0, pairs: 0, unmatched: 0 };
+  const countMap = snapshot?.venue === venue ? snapshot.counts : null;
 
   return <div className="cx-history-trades">
     <div className="cx-all-toolbar">
       <div className="toolbar">
         <button type="button" className="button secondary" disabled={loading} onClick={handleRefresh}>
-          {loading && actionMode === 'refresh' ? '正在刷新…' : '刷新最新'}
+          {pending?.refresh ? '正在刷新…' : '刷新最新'}
         </button>
         {data?.canLoadMore && <button type="button" className="button primary" disabled={loading} onClick={handleLoadMore}>
-          {loading && actionMode === 'more' ? '正在加载更早记录…' : '继续加载更早记录'}
+          {pending?.loadMore ? '正在加载更早记录…' : '继续加载更早记录'}
         </button>}
         {data && <small className="muted">
           数据加载于 {stamp(data.loadedAt)}{data.stale ? '（已过期，建议刷新）' : ''}
@@ -164,15 +155,15 @@ export function CrossExAllTrades({
     <div className="cx-all-filters">
       <div className="cx-seg cx-seg-wrap" role="group" aria-label="明细视图">
         {SUB_VIEWS.map(item => (
-          <button key={item.key} type="button" aria-pressed={view === item.key} disabled={loading && !data}
+          <button key={item.key} type="button" aria-pressed={view === item.key} disabled={loading && !snapshot}
             onClick={() => changeView(item.key)}>
-            {item.label}{data ? `（${countMap[item.key]}）` : ''}
+            {item.label}{countMap ? `（${countMap[item.key]}）` : ''}
           </button>
         ))}
       </div>
       <div className="cx-seg cx-seg-wrap" role="group" aria-label="场所筛选">
         {filters.map(item => (
-          <button key={item} type="button" aria-pressed={venue === item} disabled={loading && !data}
+          <button key={item} type="button" aria-pressed={venue === item} disabled={loading && !snapshot}
             onClick={() => changeVenue(item)}>
             {item === 'ALL' ? '全部' : VENUE[item]}
           </button>

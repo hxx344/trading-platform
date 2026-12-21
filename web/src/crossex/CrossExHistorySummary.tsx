@@ -24,16 +24,18 @@ export function CrossExHistorySummary(props: Props) {
   const paired = s.pairedCount > 0;
   const reason = costUnavailableText(s.costUnavailableReason);
   const excludedFees = s.unmatchedFees;
-  const showExcludedFees = paired && (Object.keys(excludedFees.byCoin).length > 0 || excludedFees.hasUnknownCoin);
+  const hasExcludedFees = Object.keys(excludedFees.byCoin).length > 0 || excludedFees.hasUnknownCoin;
+  const feeReason = s.costUnavailableReason === 'non-usdt-quote' ? null : reason;
 
   return <>
     {(limitText || s.unmatchedCount > 0) && <Callout tone="info"
       action={recent ? { label: '查看全部成交', onClick: props.onShowAll } : undefined}>
       {limitText}
       {s.unmatchedCount > 0 && <>
-        {s.unmatchedCount} 笔成交记录未计入配对成本
-        {s.truncatedBoundaryCount > 0 && `，其中 ${s.truncatedBoundaryCount} 笔位于截断尾部`}。
-        {showExcludedFees && `这些记录的手续费为 ${formatFeeSummary(excludedFees)}。`}
+        {s.unmatchedCount} 组成交记录未计入配对成本
+        {s.truncatedBoundaryCount > 0 && `，其中 ${s.truncatedBoundaryCount} 组位于截断尾部`}。
+        {paired && hasExcludedFees && `这些记录的手续费为 ${formatFeeSummary(excludedFees)}。`}
+        {!hasExcludedFees && !excludedFees.complete && '这些记录缺少手续费信息。'}
         实仓请看「当前持仓情况」。
       </>}
     </Callout>}
@@ -47,12 +49,13 @@ export function CrossExHistorySummary(props: Props) {
         name="差价损失"
         value={s.totalSpreadLoss !== null ? `${formatDecimal(s.totalSpreadLoss, 4, { signed: true })} USDT` : '—'}
         tone={costTone(s.totalSpreadLoss)}
-        note={s.weightedSpreadBps !== null ? `加权价差 ${formatDecimal(s.weightedSpreadBps, 2, { signed: true })} bp` : '暂无完整批次'}
+        note={s.weightedSpreadBps !== null ? `加权价差 ${formatDecimal(s.weightedSpreadBps, 2, { signed: true })} bp`
+          : paired ? '计价币不同，未汇总加权价差' : '暂无完整批次'}
       />
       <HistoryMetric
         name={paired ? '配对实收手续费' : recent ? '窗口内手续费' : '已加载手续费'}
         value={formatFeeSummary(paired ? s.pairedFees : s.allFees)}
-        note={paired ? reason ?? '两腿实收合计' : s.unmatchedCount > 0 ? '未计入配对成本' : null}
+        note={paired ? feeReason ?? '两腿实收合计' : s.unmatchedCount > 0 ? '未计入配对成本' : null}
       />
       <HistoryMetric
         name="合计执行成本"

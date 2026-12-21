@@ -293,6 +293,10 @@ test('CrossEx 开仓挂单在途时，任务和草稿独立显示整笔双腿预
       body.job.pending = { ...body.job.pending, symbol: 'GATE_FUTURE_KORU_USDT', tif: 'IOC' };
       body.job.message = '核对 GATE 委托';
     }
+    if (mode === 'repair') {
+      body.job.pending = { venue: 'BINANCE', side: 'SELL', qty: '1.5', price: '10.01', tif: 'FOK', text: 'koru-h-test' };
+      body.job.message = '核对 BINANCE 委托';
+    }
     await route.fulfill({ json: body });
   });
   await page.goto(site.origin + '/#/crossex');
@@ -334,6 +338,11 @@ test('CrossEx 开仓挂单在途时，任务和草稿独立显示整笔双腿预
   assert.equal(await progress.getByText('已配对').count(), 0);
   assert.match(await progress.locator('.cx-leg').nth(1).innerText(), /普通 Maker/);
   assert.match(await progress.locator('.cx-leg').first().innerText(), /IOC 对冲/);
+  mode = 'repair';
+  await refresh();
+  await progress.locator('.cx-leg').nth(1).getByText('限价 FOK').waitFor();
+  assert.doesNotMatch(await progress.locator('.cx-leg').nth(1).innerText(), /市价对冲|IOC 对冲/);
+  assert.match(await progress.locator('.callout.warning').innerText(), /FOK 卖 1\.5 股，限价 10\.01/);
   mode = 'confirmed';
   await refresh();
   await progress.getByText('挂单在途').waitFor();
@@ -514,6 +523,7 @@ test('CrossEx 普通 Maker 部成后手工授权补对冲，待补目标与 Gate
   await click('继续等价差补对冲');
   await click('确认继续等价差补对冲');
   await progress.getByText('待补对冲', { exact: true }).waitFor();
+  await progress.locator('.cx-leg').nth(1).getByText('FOK 补对冲').waitFor();
   assert.match(await progress.innerText(), /本轮目标 6 股.*本轮已补 0 股，当前待补 6 股/);
   assert.doesNotMatch(await progress.innerText(), /Gate 已成 6 股/);
   await service.tick();

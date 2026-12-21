@@ -151,7 +151,7 @@ export function CrossExProgressPanel({ vm, job, state }: { vm: CrossExVM; job: J
         {pending && !conflict && !review && (job.stopRequested || status === 'paused' || status === 'stopped') && <strong>挂单撤销结果待核实</strong>}
         <MakerProgress job={job} state={state} />
       </Callout> : pending && <Callout tone={conflict || review ? 'error' : 'warning'}>
-        <p>待查 {pending.symbol ?? VENUE[pending.venue]} {pending.tif} {side[pending.side]} {pending.qty} {pendingUnit}，{isMarketOrder(pending) ? '市价单（无保护限价）' : '限价 ' + pending.price}，原号 {pending.text}，订单号 {state.pendingId ?? '待核实'}。</p>
+        <p>待查 {pending.symbol ?? VENUE[pending.venue]} {pending.tif ?? (isJobFok(plan.mode, pending) ? 'FOK' : '')} {side[pending.side]} {pending.qty} {pendingUnit}，{isMarketOrder(pending) ? '市价单（无保护限价）' : '限价 ' + pending.price}，原号 {pending.text}，订单号 {state.pendingId ?? '待核实'}。</p>
         <p>{state.pendingConflict ? '委托或成交回报冲突，无法确认成交数量，不能结清，请到 CrossEx 核实'
           : state.pendingPositive && state.pendingFill === '0' ? '有成交迹象，数量待核'
             : '已知成交下限 ' + state.pendingFill + ' ' + pendingUnit}。此委托未计入本模块已确认持仓。净敞口待核，核对前请勿重复发送。</p>

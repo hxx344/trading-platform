@@ -27,10 +27,11 @@ test('CrossEx 只收起完整的杠杆回读成功通知，保留未决、未知
   }
 });
 
-test('CrossEx 仅正常已回号 Maker 收起长编号，进度不把未完成显示为已完成', () => {
-  const now = 10000;
+test('CrossEx 仅正常已回号且时限内账实一致的 Maker 收起长编号', () => {
+  const now = 100000;
   const job = {
     plan: { action: 'open', short: 'BINANCE', mode: 'maker' }, status: 'running',
+    updatedAt: now, validUntil: now + 86400000,
     message: 'Gate 普通 Maker 批内自动追价挂单，按已成交股数对冲',
     pending: { venue: 'GATE', side: 'BUY', tif: 'POC', text: 'pending' },
   };
@@ -40,22 +41,31 @@ test('CrossEx 仅正常已回号 Maker 收起长编号，进度不把未完成�
   assert.equal(routineMaker(job, state, true, now), false);
   assert.equal(routineMaker(job, state, false, now + 6000), false);
   for (const patch of [{ status: 'stopped' }, { status: 'paused' }, { status: 'review' }, { stopRequested: true },
+    { updatedAt: now - 45000 }, { validUntil: now }, { updatedAt: now + 1 }, { validUntil: undefined },
     { ioc: {} }, { pendingHedge: {} }, { makerFilled: '1' }, { message: '回报待核' },
     { pending: { ...job.pending, side: 'SELL' } }, { pending: { ...job.pending, tif: 'IOC' } }]) {
     assert.equal(routineMaker({ ...job, ...patch }, state, false, now), false);
   }
   for (const patch of [{ account: null }, { accountError: '读取失败' }, { pendingId: null }, { pendingPositive: true },
     { pendingConflict: true }, { iocConflict: true }, { pendingFill: '0.01' }, { pendingLeverage: {} },
+    { account: { at: now, positions: { ...owned, OKX: '-1' } } },
+    { account: { ...state.account, positionsBySymbol: { BINANCE_FUTURE_EWY_USDT: '1' } } },
+    { ownedBySymbol: { BINANCE_FUTURE_EWY_USDT: '1' } },
     { account: { at: now, positions: { ...owned, GATE: '1.5' } } }]) {
     assert.equal(routineMaker(job, { ...state, ...patch }, false, now), false);
   }
   const reverse = { ...job, plan: { ...job.plan, makerLeg: 'B', pair: PAIR_PRESETS[0] },
     pending: { ...job.pending, side: 'SELL', venue: 'BINANCE', symbol: 'BINANCE_FUTURE_KORU_USDT' } };
   assert.ok(routineMaker(reverse, state, false, now));
+  assert.equal(routineMaker({ ...reverse, updatedAt: now - 5000, plan: { ...reverse.plan, korea: { maxNakedSec: 5 } } }, state, false, now), false);
   assert.equal(routineMaker({ ...reverse, pending: { ...reverse.pending, symbol: 'BINANCE_FUTURE_EWY_USDT' } }, state, false, now), false);
+});
+
+test('CrossEx 进度向下截断，24 位小数也不把未完成显示为已完成', () => {
   assert.equal(taskPercent('1.6', '1000'), '0.16%');
   assert.equal(taskPercent('0.001', '1000'), '<0.01%');
   assert.equal(taskPercent('999.9999', '1000'), '99.99%');
+  assert.equal(taskPercent('0.999999999999999999999999', '1'), '99.99%');
   assert.equal(taskPercent('1000', '1000'), '100%');
 });
 

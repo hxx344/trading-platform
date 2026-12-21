@@ -4,7 +4,7 @@ import {
   ownedSymbolMap, quoteCoinOf, resolveMakerLeg, resolvePair, resolveRoleSpecs,
 } from '../../../src/crossex/pair.ts';
 import {
-  isMakerMode, isMarketOrder, MAKER_MODES, usesMarketHedge, type Intent, type Job, type State,
+  isJobFok, isMakerMode, isMarketOrder, MAKER_MODES, usesMarketHedge, type Intent, type Job, type State,
 } from '../../../src/crossex/types.ts';
 import Decimal from '../../../src/vendor/decimal.mjs';
 import { formatDecimal, sizeLabel, VENUE } from './crossex-form.ts';
@@ -15,6 +15,16 @@ import type { CrossExVM } from './use-crossex.ts';
 
 function orderFor(order: Intent | null | undefined, symbol: string) {
   return order && (order.symbol || isLegacyVenue(order.venue)) && intentSymbol(order) === symbol ? order : null;
+}
+
+function legAction(order: Intent | null, job: Job, planned: string, hedgeLeg: boolean) {
+  if (!order) return job.pendingHedge && hedgeLeg ? 'FOK 补对冲' : planned;
+  if (isMarketOrder(order)) return '市价对冲';
+  if (order.tif === 'FOK' || isJobFok(job.plan.mode, order)) return '限价 FOK';
+  if (order.tif === 'IOC') return 'IOC 对冲';
+  if (order.tif === 'POC') return MAKER_MODES.maker.label;
+  if (order.tif === 'RPI') return MAKER_MODES.rpi.label;
+  return '委托类型待核';
 }
 
 function position(value: string | undefined) {
@@ -71,6 +81,7 @@ export function CrossExTaskOverview({ job, state, vm, routine }: {
     <div className="cx-legs">
       {[pair.legA, pair.legB].map((leg, index) => {
         const isMaker = maker && makerSpec.symbol === leg.symbol;
+        const planned = !maker ? 'FOK' : isMaker ? maker : usesMarketHedge(plan) ? '市价对冲' : 'IOC 对冲';
         const long = leg.side === 'LONG';
         const legBase = baseCoinOf(leg.symbol) ?? leg.symbol;
         const legUnit = sizeLabel(legBase);
@@ -87,7 +98,7 @@ export function CrossExTaskOverview({ job, state, vm, routine }: {
               {long ? <ArrowUpRight size={14} aria-hidden="true" /> : <ArrowDownRight size={14} aria-hidden="true" />}
               {long ? '做多' : '做空'}
             </span>
-            <span>{isMaker ? maker : !maker ? 'FOK' : usesMarketHedge(plan) ? '市价对冲' : 'IOC 对冲'}</span>
+            <span>{legAction(order, job, planned, index === 1)}</span>
           </div>
           {order ? <div className="cx-leg-order">
             <span>{routine ? '挂单在途' : '委托待核'}</span>

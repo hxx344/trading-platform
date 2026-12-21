@@ -50,6 +50,7 @@ import {
   quoteCoinOf,
   resolveMakerLeg,
   resolvePair,
+  splitKoruOpen,
   supportsMinSpread,
   resolveRoleSpecs,
 } from './pair.ts';
@@ -415,6 +416,7 @@ export function openCrossEx({ dividendDesk, dir, assertWriter, now = Date.now, m
         if (prior) throw conflict('当前连接无法重建私有通道');
         return;
       }
+      const auditUid = usesKoruOpenRecovery(job!.plan) && splitKoruOpen(job!.plan) ? binding?.uid : undefined;
       const open = api.openMaker;
       const next = await connectMaker((notify, lost) => open((channel, row, at) => {
         if (channel === 'order' && row.attribute === 'ADL' && row.user_id === binding?.uid &&
@@ -422,7 +424,7 @@ export function openCrossEx({ dividendDesk, dir, assertWriter, now = Date.now, m
           adl.pushed(row);
         }
         notify(channel, row, at);
-      }, lost), job!.id, bindingVersion).catch(() => {
+      }, lost), job!.id, bindingVersion, auditUid).catch(() => {
         throw conflict('CrossEx 私有通道未就绪，请检查权限与连接，未挂单');
       });
       try {
@@ -442,6 +444,7 @@ export function openCrossEx({ dividendDesk, dir, assertWriter, now = Date.now, m
         runtime.link = next;
       } catch (error) {
         next.close();
+        if (next.idleAssetIssue) throw conflict(executionReason(error, '重连核对失败') + '，' + next.idleAssetIssue);
         throw error;
       }
     },

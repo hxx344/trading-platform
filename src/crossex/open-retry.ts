@@ -1,12 +1,12 @@
 import { ContractError } from '../contracts.ts';
-import { AccountDataError, OrderEvidence, OrderRejected, ReadFailure, readVeto, TerminalOpenOrdersError } from './client.ts';
+import { AccountDataError, makerBase, OrderEvidence, OrderRejected, ReadFailure, readVeto, TerminalOpenOrdersError } from './client.ts';
 import type { Runtime } from './execution.ts';
 import { D, matched, requireJobWindow } from './guards.ts';
 import { conflict } from './ledger.ts';
 import type { Market } from './market.ts';
 import { splitKoruOpen } from './pair.ts';
 import { koruWaitRisk } from './pricing.ts';
-import type { Account, Job } from './types.ts';
+import { usesKoruOpenRecovery, type Account, type Job } from './types.ts';
 
 const DELAYS = [1, 2, 4, 8, 15, 30, 30, 30] as const;
 
@@ -68,7 +68,9 @@ export async function readBatchInputs(job: Job, market: Promise<Market>, account
   const [quotes, owner] = await Promise.allSettled([market, account]);
   if (quotes.status === 'rejected') {
     if (owner.status === 'rejected' && !(owner.reason instanceof ReadFailure && owner.reason.transient)) throw owner.reason;
-    throw conflict('批前行情读取失败' + (owner.status === 'rejected' ? '，' + executionReason(owner.reason, '账户读取失败') : ''));
+    const detail = owner.status === 'rejected' ? executionReason(owner.reason, '账户读取失败') :
+      usesKoruOpenRecovery(plan) && makerBase(owner.value)?.assetIssue?.reason;
+    throw conflict('批前行情读取失败' + (detail ? '，' + detail : ''));
   }
   if (owner.status === 'rejected' && owner.reason instanceof ReadFailure && owner.reason.transient) {
     const risk = partialReadRisk(owner.reason, job, quotes.value);

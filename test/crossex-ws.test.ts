@@ -61,7 +61,7 @@ async function exchange(t: TestContext, commits?: number[], extraOptions?: Parti
     beforePositions: async () => {}, onDepthRead: () => {}, onCapacity: () => {},
     depthFailure: undefined as Response | undefined, capacityFailure: undefined as Response | undefined,
     restPosition: (row: Row): Row => row,
-    restAssets: (row: Row): Row[] => [row],
+    restAssets: (row: Row): Row[] => [row], onAssetsSubscribed: () => {},
     onLookup: (_o: Row) => {},
     detailResponse: undefined as undefined | (() => Response | undefined),
     lookupReply: (o: Row): Row => o,
@@ -187,6 +187,7 @@ async function exchange(t: TestContext, commits?: number[], extraOptions?: Parti
       if (event === 'subscribe') {
         if (JSON.stringify(payload) !== JSON.stringify(channel === 'asset' ? ['!all'] : venues.map(symbol))) errors.push(channel);
         ws.push({ event, channel, payload });
+        if (channel === 'asset') hooks.onAssetsSubscribed();
         return;
       }
       if (!locked || !flags.writer || event !== 'api' || !request_id) errors.push('unauthorized write');
@@ -1207,7 +1208,187 @@ for (const kind of [
   });
 }
 
-for (const kind of ['empty', 'listed-empty', 'field', 'periodic', 'network', 'network-position', 'low-margin', 'uid', 'debt', 'multi', 'mismatch',
+const zeroUsdc: Row = {
+  coin: 'USDC', exchange_type: 'CROSSEX', user_id: uid, price: '0.99953', balance: '0', upnl: '-0.0000',
+  equity: '0.00', available_balance: '0', liability: '0', borrowing_initial_margin: '0', borrowing_maintenance_margin: '0',
+  futures_initial_margin: '0', futures_maintenance_margin: '0',
+};
+
+test('KORU 逐币核仓在 22.22% 遇到多行全零附属资产，批间、重连、下单和对冲均不误停', async t => {
+  t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
+  const f = await exchange(t);
+  await f.start({ qty: '1000', slice: '1000' });
+  assert.equal((await f.tick()).job?.status, 'completed');
+  await f.start({ qty: '9000', slice: '200', slippageBps: '10', intervalSec: 5, spreadBps: '0' });
+  for (let i = 0; i < 10; i++) {
+    await f.service.tick();
+    t.mock.timers.tick(5000);
+    f.publish('GATE'); f.publish('BINANCE');
+  }
+  assert.equal(f.ledger().job?.done, '2000');
+  assert.deepEqual(f.qty, { GATE: '3000', BINANCE: '-3000', OKX: '0' });
+  const count = f.orders.length, logins = f.flags.login;
+  f.push('asset', zeroUsdc);
+  f.ws.close(1006);
+  let early = 0, reads = 0, lookups = 0;
+  f.hooks.onAssetsSubscribed = () => { early++; f.push('asset', zeroUsdc); };
+  f.hooks.onLookup = () => { lookups++; f.push('asset', zeroUsdc); };
+  f.hooks.restAssets = row => {
+    reads++;
+    f.push('asset', zeroUsdc);
+    return [zeroUsdc, row, { ...zeroUsdc, coin: 'BTC', price: '80000' }];
+  };
+  f.flags.onMaker = o => { f.push('asset', zeroUsdc); f.fill(o, o.qty); };
+  f.flags.onIoc = o => { f.fill(o, o.qty); f.push('asset', zeroUsdc); };
+  await f.service.tick();
+  const job = f.ledger().job!;
+  assert.equal(f.flags.login, logins + 1);
+  assert.equal(early, 1);
+  assert.ok(reads && lookups >= 2);
+  assert.equal(job.status, 'running', job.message);
+  assert.equal(job.done, '2200');
+  assert.deepEqual(f.qty, { GATE: '3200', BINANCE: '-3200', OKX: '0' });
+  assert.deepEqual(f.orders.slice(count).map(o => [o.type, o.qty]), [['LIMIT', '200'], ['MARKET', '200']]);
+});
+
+test('KORU 逐币核仓批间 USDT 负债不能被全零附属帧清除', async t => {
+  t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
+  const f = await exchange(t);
+  await f.start({ qty: '20' });
+  assert.equal((await f.tick()).job!.done, '10');
+  f.push('asset', { ...f.asset(), liability: '0.000003' });
+  f.push('asset', zeroUsdc);
+  t.mock.timers.tick(1200);
+  await f.service.tick();
+  const job = f.ledger().job!;
+  assert.equal(job.status, 'paused', job.message);
+  assert.equal(f.orders.length, 2);
+  assert.match(job.pushChecks![0].reason, /asset\.liability 非零.*USDT/);
+});
+
+test('KORU 逐币核仓部分成交期间多行全零资产只允许本批余量重挂', async t => {
+  const f = await exchange(t);
+  f.flags.gateAsk = '10.10';
+  f.flags.shortBid = '10.05';
+  f.hooks.restAssets = row => [zeroUsdc, row];
+  f.flags.onMaker = o => {
+    f.fill(o, f.orders.length === 1 ? '4' : o.qty);
+    f.push('asset', zeroUsdc);
+  };
+  f.flags.onIoc = o => {
+    f.fill(o, o.qty);
+    if (o.qty === '4') setImmediate(() => { f.flags.shortBid = '10.01'; f.publish('BINANCE'); });
+  };
+  await f.start({ qty: '20' });
+  await f.service.tick();
+  const job = f.ledger().job!;
+  assert.equal(job.status, 'running', job.message);
+  assert.equal(job.done, '10');
+  assert.deepEqual(f.orders.map(o => [o.type, o.qty]), [
+    ['LIMIT', '10'], ['MARKET', '4'], ['LIMIT', '6'], ['MARKET', '6'],
+  ]);
+});
+
+test('KORU 逐币核仓不允许附属资产的零行抬高 USDT 主行额度', async t => {
+  const f = await exchange(t);
+  await f.start({ qty: '20' });
+  f.hooks.restAssets = row => [zeroUsdc, { ...row, available_balance: '0' }];
+  await f.service.tick();
+  const job = f.ledger().job!;
+  assert.equal(job.status, 'paused', job.message);
+  assert.equal(f.orders.length, 0);
+  assert.match(job.pushChecks![0].reason, /USDT available_balance/);
+});
+
+test('KORU 逐币核仓成交与负债推送同时到达，后续干净读数不能重开额度', async t => {
+  const f = await exchange(t);
+  await f.start({ qty: '20' });
+  f.flags.onMaker = o => {
+    f.fill(o, '4');
+    f.push('asset', { ...zeroUsdc, liability: '0.01' });
+    f.push('asset', zeroUsdc);
+  };
+  await f.service.tick();
+  const job = f.ledger().job!;
+  assert.equal(job.status, 'review', job.message);
+  assert.equal(f.flags.cancels, 1);
+  assert.equal(f.orders.length, 1, job.message);
+  assert.equal(f.qty.GATE, '4');
+  assert.equal(f.qty.BINANCE, '0');
+  assert.match(JSON.stringify(job.pushChecks), /USDC.*liability 非零/);
+});
+
+test('KORU 逐币核仓附属币种风险和同轮行情故障分别记下证据', async t => {
+  const f = await exchange(t);
+  await f.start({ qty: '20' });
+  f.hooks.restAssets = row => [row, { ...zeroUsdc, upnl: '-0.00003' }];
+  f.hooks.capacityFailure = new Response('invalid');
+  await f.service.tick();
+  const job = f.ledger().job!;
+  assert.equal(job.status, 'paused', job.message);
+  assert.equal(f.orders.length, 0);
+  assert.match(JSON.stringify(job.pushChecks ?? []), /行情读取失败.*USDC.*upnl 非零/, job.message);
+});
+
+for (const phase of ['订阅', '批前', '重连', '批间', '批间断线', '在途', '并发', '缺失后冲突', '零行后人工暂停']) {
+  test('KORU 逐币核仓不得用后续零行盖过风险 ' + phase, async t => {
+    t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
+    const f = await exchange(t);
+    const id = await f.start({ qty: '20' });
+    const risk = { ...zeroUsdc, liability: '0.000000000000000001' };
+    const pushRisk = () => { f.push('asset', risk); f.push('asset', zeroUsdc); };
+    const between = phase.startsWith('批间') || phase === '重连' || phase === '零行后人工暂停';
+    if (between) {
+      assert.equal((await f.tick()).job?.done, '10');
+      t.mock.timers.tick(1200);
+      f.publish('GATE'); f.publish('BINANCE');
+    }
+    if (phase === '零行后人工暂停') {
+      f.push('asset', zeroUsdc);
+      await f.pause(id);
+    } else if (phase.startsWith('批间')) {
+      pushRisk();
+      if (phase === '批间断线') f.ws.close(1006);
+    } else if (phase === '重连') {
+      f.ws.close(1006);
+      f.hooks.onLookup = pushRisk;
+    } else if (phase === '订阅') f.hooks.onAssetsSubscribed = pushRisk;
+    else if (phase === '在途') f.flags.onMaker = o => { f.push('order', o); pushRisk(); };
+    else {
+      if (phase === '并发') f.hooks.beforePositions = async () => { throw new Error('private-test-data'); };
+      if (phase === '缺失后冲突') {
+        const partial = { ...zeroUsdc };
+        delete partial.equity;
+        f.hooks.restAssets = row => [row, partial];
+        await f.service.tick();
+        assert.match(f.ledger().job!.message, /自动复查/);
+        assert.equal(f.orders.length, 0);
+        t.mock.timers.tick(1200);
+        f.publish('GATE'); f.publish('BINANCE');
+      }
+      f.hooks.restAssets = row => [row, risk];
+    }
+    await f.service.tick();
+    f.hooks.beforePositions = async () => {};
+    f.hooks.restAssets = row => [row, zeroUsdc];
+    t.mock.timers.tick(5000);
+    await f.service.tick();
+    const job = f.ledger().job!;
+    assert.match(job.status, /^(paused|review)$/, job.message);
+    assert.equal(job.done, between ? '10' : '0');
+    assert.equal(f.orders.length, between ? 2 : phase === '在途' ? 1 : 0, job.message);
+    if (phase === '在途') assert.equal(f.orders[0].state, 'CANCELLED');
+    if (phase === '零行后人工暂停') return;
+    const history = JSON.stringify(job.pushChecks ?? []);
+    assert.match(history, /USDC.*liability 非零/, job.message + history);
+    assert.doesNotMatch(history, /000000000000000001|private-test-data|fictional-secret/);
+    if (phase === '缺失后冲突') assert.match(history, /USDC equity 缺失/);
+    f.restart();
+    assert.deepEqual(f.ledger().job!.pushChecks, job.pushChecks);
+  });
+}
+
+for (const kind of ['empty', 'listed-empty', 'aux-missing', 'aux-debt', 'late-aux', 'field', 'periodic', 'network', 'network-position', 'low-margin', 'uid', 'debt', 'multi', 'mismatch',
   'pause', 'stop', 'kill', 'expired', 'changed', 'foreign', 'late-risk', 'lookup-failure', 'late-debt', 'late-coin', 'late-price', 'late-empty', 'late-equity', 'late-im', 'late-low', 'late-gap', 'capacity-error', 'capacity-low', 'periodic-low', 'idle-low', 'network-capacity'] as const) {
   test('KORU 专户核仓复查 跟踪 ' + kind, { timeout: 9000 }, async t => {
     t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
@@ -1267,6 +1448,13 @@ for (const kind of ['empty', 'listed-empty', 'field', 'periodic', 'network', 'ne
         }
         if (kind === 'uid') return [{ ...row, user_id: 'private-test-data' }];
         if (kind === 'multi') return [row, { ...row, coin: 'PRIVATE' }];
+        if (kind === 'aux-debt') return [row, { ...zeroUsdc, liability: '0.123456789' }];
+        if (kind === 'aux-missing') {
+          const partial = { ...zeroUsdc };
+          delete partial.balance;
+          f.hooks.restAssets = r => { events.push('fresh'); f.push('asset', zeroUsdc); return [r, zeroUsdc]; };
+          return [partial, row];
+        }
         if (kind === 'mismatch') return [{ ...row, futures_maintenance_margin: '0.123456789' }];
         if (kind === 'field' || kind === 'debt') {
           delete row.futures_initial_margin;
@@ -1304,6 +1492,10 @@ for (const kind of ['empty', 'listed-empty', 'field', 'periodic', 'network', 'ne
         if (kind === 'late-low' || kind === 'late-gap') {
           f.push('asset', { ...f.asset(), equity: undefined, available_balance: kind === 'late-low' ? '1' : '100000' });
         }
+        if (kind === 'late-aux') {
+          f.push('asset', { ...zeroUsdc, coin: 'ETH', balance: '0.123456789' });
+          f.push('asset', zeroUsdc);
+        }
         if (kind === 'late-coin') f.push('asset', { ...f.asset(), coin: 'PRIVATE' });
         if (kind === 'late-price') f.push('asset', { ...f.asset(), price: '0.123456789' });
         if (kind === 'late-risk') f.hooks.restAssets = r => [{ ...r, liability: '0.123456789' }];
@@ -1319,7 +1511,7 @@ for (const kind of ['empty', 'listed-empty', 'field', 'periodic', 'network', 'ne
     assert.equal(events.filter(e => e === 'asset').length, 1, note);
     assert.ok(job.pushChecks?.length, note);
     assert.doesNotMatch(JSON.stringify([job.pushChecks, job.message]), /private-test-data|PRIVATE|0\.123456789|fictional-secret|isolated-key/);
-    const vetoFields: Record<string, string> = { 'late-coin': 'coin', 'late-debt': 'liability', 'late-price': 'price',
+    const vetoFields: Record<string, string> = { 'late-coin': 'coin', 'late-aux': 'coin', 'late-debt': 'liability', 'late-price': 'price',
       'late-empty': 'available_balance', 'late-equity': 'equity', 'late-im': 'futures_initial_margin' };
     if (vetoFields[kind]) {
       assert.ok(events.includes('recheck'), note);
@@ -1328,6 +1520,7 @@ for (const kind of ['empty', 'listed-empty', 'field', 'periodic', 'network', 'ne
       assert.equal(sent.length, 1);
       const field = vetoFields[kind];
       assert.ok(job.pushChecks[0].reason.includes('asset.' + field), note);
+      if (kind === 'late-aux') assert.match(job.pushChecks[0].reason, /ETH.*balance 非零/);
       assert.match(job.pushChecks[1].reason, /accounts\.assets/);
       assert.match(job.pushChecks[1].result, /中止/);
       return;
@@ -1351,7 +1544,9 @@ for (const kind of ['empty', 'listed-empty', 'field', 'periodic', 'network', 'ne
     if (kind === 'uid') assert.match(reason, /user_id/);
     if (kind === 'debt') assert.match(reason, /borrowing_maintenance_margin/);
     if (kind === 'mismatch') assert.match(reason, /futures_maintenance_margin/);
-    if (['empty', 'listed-empty', 'field', 'periodic', 'network', 'late-gap'].includes(kind)) {
+    if (kind === 'aux-debt') assert.match(reason, /USDC liability 非零/);
+    if (kind === 'aux-missing') assert.match(reason, /USDC balance 缺失/);
+    if (['empty', 'listed-empty', 'aux-missing', 'field', 'periodic', 'network', 'late-gap'].includes(kind)) {
       assert.equal(job.status, 'running', note);
       assert.match(result, /复查通过/);
       const recheck = events.indexOf('recheck');

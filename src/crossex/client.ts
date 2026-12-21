@@ -580,7 +580,7 @@ function parseBalance(account: Row, uid?: string) {
 }
 
 function parseAccount(at: number, uid: string | undefined, account: unknown, positions: unknown,
-  open: unknown, leverage: unknown, trackedSet?: ReadonlySet<string>, requiredLevs?: ReadonlySet<string>, auditTerminal = false): Account {
+  open: unknown, leverage: unknown, trackedSet?: ReadonlySet<string>, requiredLevs?: ReadonlySet<string>, auditMaker = false): Account {
   checkAccount(isRecord(account), 'CrossEx accounts 响应格式无效');
   checkAccount(isRecord(leverage), 'CrossEx positions/leverage 响应格式无效');
   const { user, initial, maintenance, imRate, mmRate, openBlocked, equity, available } = parseBalance(account, uid);
@@ -624,13 +624,13 @@ function parseAccount(at: number, uid: string | undefined, account: unknown, pos
   // A split maker must retain vetoes even alongside a stale terminal.
   // Other paths only keep a snapshot for a lone zero-fill cancellation,
   // with uniqueness checked before readList filters unrelated contracts.
-  if (terminal && !auditTerminal && (!Array.isArray(open) || open.length !== 1 || terminal.venue !== 'GATE' || terminal.tif !== 'POC' ||
+  if (terminal && !auditMaker && (!Array.isArray(open) || open.length !== 1 || terminal.venue !== 'GATE' || terminal.tif !== 'POC' ||
       terminal.side !== 'BUY' || terminal.reduceOnly || terminal.status !== 'CANCELLED' || terminal.filled !== '0')) {
     throw new TerminalOpenOrdersError(user, result.openOrders);
   }
   const { identities, positionUpdates, identitiesBySymbol } =
     parsePositions(result, positions, user, effectiveAllowed, leverageBySymbol);
-  return completeAccount(result, account, user, initial, maintenance, terminal, identities, positionUpdates, identitiesBySymbol);
+  return completeAccount(result, account, user, initial, maintenance, terminal, identities, positionUpdates, identitiesBySymbol, auditMaker);
 }
 
 type PositionFields = Pick<Account, 'positions' | 'positionsBySymbol' | 'leverage' | 'risks' | 'risksBySymbol' |
@@ -741,24 +741,103 @@ function parsePositions(result: PositionFields, positions: unknown, user: string
   return { identities, positionUpdates, identitiesBySymbol };
 }
 
-// Only absent evidence may be re-read. Inspect every sibling even after a
-// missing field, so a simultaneous ownership, debt or margin veto wins.
-function inspectSingleUsdt(account: Row, user: string, equity: string, initial: string, maintenance: string): AssetIssue | undefined {
+// The private asset channel is subscribed to !all. Keep the list of labels
+// safe to persist independent from which rows can prove zero exposure.
+const assetLabels = new Set([
+  'USDT', 'USD', 'USDC', 'USDG', 'USDE', 'USD1', 'USDD', 'USDS', 'FDUSD', 'TUSD', 'BUSD', 'DAI', 'PYUSD', 'EUR', 'EURC', 'HKD', 'JPY', 'KRW',
+  'BTC', 'ETH', 'GT', 'BNB', 'SOL', 'XRP', 'DOGE', 'ADA', 'TRX', 'DOT', 'AVAX', 'LTC', 'BCH', 'LINK', 'TON', 'SUI',
+  'XLM', 'ETC', 'SHIB', 'PEPE', 'HYPE', 'POL', 'NEAR', 'APT', 'ARB', 'OP', 'UNI', 'AAVE', 'WBTC', 'WETH', 'PAXG', 'XAUT',
+]);
+export function assetLabel(coin: unknown) {
+  return typeof coin === 'string' && assetLabels.has(coin) ? coin : '未识别币种';
+}
+const emptyFields = ['balance', 'upnl', 'equity', 'available_balance', 'borrowing_initial_margin', 'borrowing_maintenance_margin'];
+const settlementFields = ['futures_initial_margin', 'futures_maintenance_margin', 'liability'];
+const extraAmounts = ['interest', 'frozen', 'locked', 'debt', 'borrowed', 'initial_margin', 'maintenance_margin'];
+const auxiliaryKeys = new Set(['user_id', 'coin', 'exchange_type', 'price', 'error', 'label', 'reason', 'create_time', 'update_time',
+  ...emptyFields, ...settlementFields, ...extraAmounts]);
+
+// Positive evidence only. Never convert or net an auxiliary currency into
+// USDT. A tiny liability or two cancelling amounts are still exposure.
+export function inspectAuxiliary(row: Row, user: string): AssetIssue | undefined {
+  const missing: string[] = [], conflicts: string[] = [];
+  const coin = row.coin;
+  if (typeof coin !== 'string' || !/^[A-Z][A-Z0-9]{0,19}$/.test(coin) || coin === 'USDT') conflicts.push('coin 格式无效');
+  if (!cleanMakerFields(row)) conflicts.push('资产行带错误或拒绝标记');
+  if (Object.keys(row).some(k => !auxiliaryKeys.has(k))) conflicts.push('含未识别字段');
+  for (const [field, expected] of [['user_id', user], ['exchange_type', 'CROSSEX']]) {
+    if (row[field] == null) missing.push(field);
+    else if (row[field] !== expected) conflicts.push(field + ' 与专户不符');
+  }
+  if (row.price != null && usable(() => amount(row.price, 'nonnegative')) === undefined) conflicts.push('price 格式无效');
+  // Gate only populates futures margins and liability for USD, USDC and
+  // USDT. Even for another coin, reject contrary evidence if supplied.
+  const settlement = coin === 'USD' || coin === 'USDC';
+  for (const field of [...emptyFields, ...settlementFields, ...extraAmounts]) {
+    if (!Object.hasOwn(row, field) && (extraAmounts.includes(field) || (!settlement && settlementFields.includes(field)))) continue;
+    if (row[field] == null) { missing.push(field); continue; }
+    const value = usable(() => amount(row[field]));
+    if (value === undefined) conflicts.push(field + ' 格式无效');
+    else if (value !== '0') conflicts.push(field + ' 非零');
+  }
+  return rowIssue(conflicts, missing);
+}
+
+function rowIssue(conflicts: string[], missing: string[]): AssetIssue | undefined {
+  if (!conflicts.length && !missing.length) return;
+  const details = missing.length ? [...conflicts, missing.join('、') + ' 缺失'] : conflicts;
+  return { reason: details.join('，'), retryable: !conflicts.length };
+}
+
+function inspectSingleUsdt(account: Row, user: string, equity: string, initial: string, maintenance: string,
+  budget?: { available?: string }): AssetIssue | undefined {
   const issue = (detail: string, retryable = false) => ({ reason: '单一 USDT 核验失败，accounts.assets ' + detail, retryable });
   const assets = account.assets;
   if (!cleanMakerFields(account)) return issue('所属账户带错误或拒绝标记');
   if (assets == null) return issue('列表缺失', true);
   if (!Array.isArray(assets)) return issue('列表格式无效');
   if (!assets.length) return issue('列表为空，缺少资产行', true);
-  if (assets.length !== 1) return issue('存在多条资产记录');
-  const asset = assets[0];
-  if (!isRecord(asset)) return issue('资产行格式无效');
+  if (assets.length > 128) return issue('资产列表超过核验上限');
+  const seen = new Set<string>(), conflicts: string[] = [], missing: string[] = [];
+  for (const [index, asset] of assets.entries()) {
+    const row = '第' + (index + 1) + '行 ';
+    if (!isRecord(asset)) { conflicts.push(row + '资产行格式无效'); continue; }
+    const coin = asset.coin;
+    const label = row + assetLabel(coin) + ' ';
+    if (typeof coin === 'string') {
+      if (seen.has(coin)) conflicts.push(label + '存在多条同币种记录');
+      seen.add(coin);
+    }
+    const primary = coin === 'USDT' || (coin == null && assets.length === 1);
+    const result = primary ? inspectPrimary(asset, user, equity, initial, maintenance, budget) : inspectAuxiliary(asset, user);
+    if (result) (result.retryable ? missing : conflicts).push(label + result.reason);
+  }
+  if (!seen.has('USDT')) missing.push('USDT 主行缺失');
+  if (!budget && assets.length > 1) conflicts.push('当前模式不使用多条资产记录');
+  // Cap diagnostics only after inspecting every row, prioritising vetoes.
+  const errors = [...conflicts, ...missing];
+  if (errors.length) return issue(errors.slice(0, 6).join('，') +
+    (errors.length > 6 ? '，另有 ' + (errors.length - 6) + ' 项异常' : ''), !conflicts.length);
+}
+
+function inspectPrimary(asset: Row, user: string, equity: string, initial: string, maintenance: string,
+  budget?: { available?: string }): AssetIssue | undefined {
   const missing: string[] = [], conflicts: string[] = [];
   if (!cleanMakerFields(asset)) conflicts.push('资产行带错误或拒绝标记');
   if (asset.user_id != null && asset.user_id !== user) conflicts.push('user_id 与专户不符');
   for (const [key, expected] of Object.entries({ coin: 'USDT', exchange_type: 'CROSSEX' })) {
     if (asset[key] == null) missing.push(key);
     else if (asset[key] !== expected) conflicts.push(key + ' 与专户不符');
+  }
+  // A currency limit can only tighten the account limit. Preserve it even
+  // if a sibling GET failed and this read is only being used as a veto.
+  if (budget && asset.available_balance != null) {
+    const value = usable(() => amount(asset.available_balance));
+    if (value === undefined) conflicts.push('available_balance 格式无效');
+    else {
+      if (cmp(value, '0') <= 0) conflicts.push('available_balance 可用余额不足');
+      if (budget.available !== undefined && cmp(value, budget.available) < 0) budget.available = value;
+    }
   }
   const amounts = {
     price: '1', equity, futures_initial_margin: initial, futures_maintenance_margin: maintenance,
@@ -773,15 +852,12 @@ function inspectSingleUsdt(account: Row, user: string, equity: string, initial: 
       conflicts.push(key + reason);
     }
   }
-  if (conflicts.length || missing.length) {
-    const details = missing.length ? [...conflicts, missing.join('、') + ' 缺失'] : conflicts;
-    return issue(details.join('，'), !conflicts.length);
-  }
+  return rowIssue(conflicts, missing);
 }
 
 function completeAccount(result: Account, account: Row, user: string, initial: string, maintenance: string, terminal: Order | undefined,
   identities: Partial<Record<LegacyVenue, [string, string]>>, positionUpdates: Partial<Record<LegacyVenue, number>>,
-  identitiesBySymbol: Record<string, [string, string]>) {
+  identitiesBySymbol: Record<string, [string, string]>, auditMaker: boolean) {
   // Stable across row reordering, price updates and partial closes. Do not expose exchange position IDs.
   if (Object.keys(identitiesBySymbol).length) {
     const keys = Object.keys(identitiesBySymbol).sort();
@@ -808,7 +884,7 @@ function completeAccount(result: Account, account: Row, user: string, initial: s
       result.assetPrices = prices;
     }
   }
-  const assetIssue = inspectSingleUsdt(account, user, result.equity, initial, maintenance);
+  const assetIssue = inspectSingleUsdt(account, user, result.equity, initial, maintenance, auditMaker ? result : undefined);
   makerBases.set(result, { singleUsdt: !assetIssue, assetIssue, positions: identities, positionUpdates, positionsBySymbol: identitiesBySymbol });
   if (terminal) throw new TerminalOpenOrdersError(user, result.openOrders, result);
   return result;
@@ -1508,7 +1584,7 @@ export function createClient(credentials: Credentials, fetchImpl: typeof fetch =
           if (openBlocked) throw new AccountDataError(openBlocked);
           checkAccount(cmp(available, '0') > 0, 'CrossEx accounts.available_margin 不足');
           veto.available = available;
-          if (auditMaker) veto.assetIssue = inspectSingleUsdt(b, user, equity, initial, maintenance);
+          if (auditMaker) veto.assetIssue = inspectSingleUsdt(b, user, equity, initial, maintenance, veto);
         }
         if (positions.status === 'fulfilled' && expected) {
           const p = expected.plan;

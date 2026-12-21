@@ -1018,6 +1018,7 @@ export async function executeBatch(runtime: Runtime): Promise<HedgeTickOutcome> 
   const split = splitKoruOpen(plan);
   let marketMoved = false;
   let firstFok = false;
+  let preflightAsset: string | undefined;
   const requireWindow = () => {
     requireJobWindow(job, now());
     if ((isMakerMode(plan.mode) || split) && runtime.killFence?.() !== fence) throw conflict('急停已生效，计划暂停');
@@ -1072,6 +1073,7 @@ export async function executeBatch(runtime: Runtime): Promise<HedgeTickOutcome> 
       throw error;
     }
     if (!sameJob()) return {};
+    if (checkAssets) preflightAsset = makerBase(account)?.assetIssue?.reason;
     if (link) verifyReconnectedPositions(link, account);
     requireWindow();
     const base = job.startOwned ?? '0';
@@ -1082,10 +1084,11 @@ export async function executeBatch(runtime: Runtime): Promise<HedgeTickOutcome> 
         const prior = link?.verified?.positions[v];
         return prior && !new D(account.positions[v]).isZero() && prior.some((id, i) => id !== meta?.positions[v]?.[i]);
       });
-      if (accountCheck || issue || !meta || unverifiedPush || changedIdentity || !completeOpenOrderList(account.openOrders)) {
+      if (accountCheck || issue || !meta || unverifiedPush || link?.idleAssetIssue || changedIdentity || !completeOpenOrderList(account.openOrders)) {
         const before = account.positionVersion ?? 'flat';
         const reason = issue?.reason ?? '单一 USDT 资产归属未核实';
-        const problem = unverifiedPush || !unchanged() ? '专户推送或连接已变化' :
+        const problem = link?.idleAssetIssue ? '专户推送已变化，' + link.idleAssetIssue :
+          unverifiedPush || !unchanged() ? '专户推送或连接已变化' :
           !completeOpenOrderList(account.openOrders) ? 'open_orders 挂单列表被过滤或分页不完整' :
           (assetVersion && before !== assetVersion) || venues.some(v => {
             if (new D(account.positions[v]).isZero()) return false;
@@ -1096,7 +1099,6 @@ export async function executeBatch(runtime: Runtime): Promise<HedgeTickOutcome> 
         if (issue?.retryable && !problem && waitForOpen(runtime, job, fence, '批前核仓时，' + reason, false, { positionVersion: before })) return {};
         if (issue || !meta || problem) {
           const cause = (issue || !meta ? reason : '批前核仓复查') + (problem ? '，' + problem : '');
-          book.update(s => logCheck(s.job!, now(), '批前核仓时，' + cause, '未通过，禁止新增委托'));
           throw conflict(cause);
         }
       }
@@ -1190,9 +1192,18 @@ export async function executeBatch(runtime: Runtime): Promise<HedgeTickOutcome> 
         waitForOpen(runtime, job, fence, 'Gate 限价 FOK 流动性不足')) return {};
     if (firstFok && marketMoved && error instanceof ContractError &&
         waitForOpen(runtime, job, fence, '临发盘口已变化')) return {};
-    const reason = executionReason(error, '账户、盘口或委托暂时无法核实');
+    let reason = executionReason(error, '账户、盘口或委托暂时无法核实');
+    const asset = runtime.link?.job === job.id ? runtime.link.idleAssetIssue : undefined;
+    for (const detail of [preflightAsset, asset]) {
+      if (detail && !reason.includes(detail)) reason += '，' + detail;
+    }
     if (book.state.inBatch) book.update(s => transition(s, 'review', reason + '。请核对实际持仓和未决委托', now()));
-    else if (sameJob()) book.update(s => transition(s, 'paused', reason, now()));
+    else if (sameJob()) book.update(s => {
+      transition(s, 'paused', reason, now());
+      if (split && usesKoruOpenRecovery(plan) && !s.job!.pushChecks?.[0]?.reason.includes(reason)) {
+        logCheck(s.job!, now(), '批前核仓时，' + reason, '未通过，禁止新增委托');
+      }
+    });
     return {};
   } finally {
     if (releaseL205Quota && !book.state.job?.pending && !book.state.job?.ioc) {

@@ -1,5 +1,5 @@
 import type Decimal from '../vendor/decimal.mjs';
-import { classify, cleanMakerFields, cleanMakerReport, completeOpenOrderList, makerBase, POST_ONLY_REJECTION, pushedOrder } from './client.ts';
+import { assetLabel, classify, cleanMakerFields, cleanMakerReport, completeOpenOrderList, inspectAuxiliary, makerBase, POST_ONLY_REJECTION, pushedOrder } from './client.ts';
 import { capturePush, FULL_FILL_TIME_SKEW_MS, validateReport, watchEvidence } from './evidence.ts';
 import { D } from './guards.ts';
 import { conflict, venues, type Book, type PendingEvidence } from './ledger.ts';
@@ -14,6 +14,7 @@ export type MakerLink = Awaited<ReturnType<Open>> & {
   job: string; binding: string; version: number;
   reconnects: number;
   lastGroup: Order[];
+  idleAssetIssue?: string;
   verified?: { version: number; positions: Partial<Record<LegacyVenue, [string, string]>> };
   notify?: PrivatePush;
   remember?: (order: Order, trades: PendingEvidence['pendingTrades']) => void;
@@ -36,15 +37,58 @@ export function verifyReconnectedPositions(link: MakerLink, account: Account) {
   }
 }
 
-export async function connectMaker(open: Open, job: string, binding: string): Promise<MakerLink> {
+function inspectPrimaryPush(row: Row) {
+  let issue = '';
+  const reject = (field: string, cause: string) => {
+    issue ||= '单一 USDT 资产推送 asset.' + field + ' ' + cause + '（' + assetLabel(row.coin) + '）';
+  };
+  if (!cleanMakerFields(row)) reject('coin', '带有错误或拒绝标记');
+  if (row.exchange_type != null && row.exchange_type !== 'CROSSEX') reject('exchange_type', '账户类型不符');
+  const read = (field: string) => {
+    if (row[field] == null) return;
+    try { return decimal(row[field]); } catch { reject(field, '格式无效'); }
+  };
+  for (const field of ['price', 'liability', 'borrowing_initial_margin', 'borrowing_maintenance_margin']) {
+    const value = read(field);
+    if (value && !value.eq(field === 'price' ? 1 : 0)) reject(field, field === 'price' ? '折算价格不符' : '非零');
+  }
+  const available = read('available_balance'), equity = read('equity');
+  const im = read('futures_initial_margin'), mm = read('futures_maintenance_margin');
+  if (im?.lt(0)) reject('futures_initial_margin', '为负');
+  if (mm?.lt(0)) reject('futures_maintenance_margin', '为负');
+  if (available?.lte(0)) reject('available_balance', '可用余额不足');
+  if (equity?.lte(0)) reject('equity', '权益不足');
+  if (equity && mm && equity.lte(mm)) reject('futures_maintenance_margin', '维持保证金不足');
+  if (equity && im && equity.lte(im)) reject('futures_initial_margin', '初始保证金不足');
+  return { available, equity, im, mm, issue };
+}
+
+function auxiliaryPush(row: Row, user: string) {
+  const issue = inspectAuxiliary(row, user);
+  return issue && '单一 USDT 资产推送 asset.coin ' + assetLabel(row.coin) + '，' + issue.reason;
+}
+
+export async function connectMaker(open: Open, job: string, binding: string, auditUid?: string): Promise<MakerLink> {
   let link: MakerLink | undefined;
-  let earlyUpdates = 0;
+  let earlyUpdates = 0, earlyAsset: string | undefined;
   const { ws, prices } = await open((channel, row, at) => {
-    if (!link) { earlyUpdates++; return; }
-    if (link.notify) link.notify(channel, row, at);
-    else link.version++;
+    if (link?.notify) return link.notify(channel, row, at);
+    // No batch consumer while subscribing, reconnecting or waiting. Only
+    // a proven zero auxiliary row may leave the private revision untouched.
+    if (channel === 'asset' && auditUid) {
+      const primary = row.coin === 'USDT';
+      const reason = primary ? inspectPrimaryPush(row).issue : auxiliaryPush(row, auditUid);
+      if (!primary && !reason) return;
+      if (reason) {
+        if (link) link.idleAssetIssue ??= reason;
+        else earlyAsset ??= reason;
+      }
+    }
+    if (link) link.version++;
+    else earlyUpdates++;
   }, () => { link?.prices.close(); link?.lost?.(); });
-  link = { ws, prices, job, binding, version: earlyUpdates, reconnects: 0, lastGroup: [], close() { ws.close(); prices.close(); } };
+  link = { ws, prices, job, binding, version: earlyUpdates, idleAssetIssue: earlyAsset,
+    reconnects: 0, lastGroup: [], close() { ws.close(); prices.close(); } };
   return link;
 }
 
@@ -551,34 +595,25 @@ export function makerState(link: MakerLink, book: Book, initialBase: Account, si
     if (channel === 'asset' && closing) return;
     let shouldWake = true;
     try {
-      if (checkLate && !cleanMakerFields(row)) protocolVeto ||= '专户推送带有错误或拒绝标记';
+      if (checkLate && channel === 'asset' && row.coin != null && row.coin !== 'USDT') {
+        const reason = auxiliaryPush(row, link.ws.uid);
+        if (!reason) return; // Not a USDT balance, a clock tick or a new proof.
+        protocolVeto ||= reason;
+        blockedByRead ||= reason;
+        throw new PushProblem(reason);
+      }
+      if (checkLate && channel !== 'asset' && !cleanMakerFields(row)) protocolVeto ||= '专户推送带有错误或拒绝标记';
       if (channel === 'position') shouldWake = position(row);
       else if (channel === 'asset') {
         // In split Maker openings the REST fallback can supply missing
         // values, but may never erase explicit contrary asset evidence.
         if (checkLate) {
-          const reject = (field: string, cause: string) => {
-            protocolVeto ||= '单一 USDT 资产推送 asset.' + field + ' ' + cause;
-            throw new PushProblem(protocolVeto);
-          };
-          if (row.coin != null && row.coin !== 'USDT') reject('coin', '币种不符');
-          if (row.exchange_type != null && row.exchange_type !== 'CROSSEX') reject('exchange_type', '账户类型不符');
-          const read = (field: string) => {
-            if (row[field] == null) return;
-            try { return decimal(row[field]); } catch { reject(field, '格式无效'); }
-          };
-          for (const field of ['price', 'liability', 'borrowing_initial_margin', 'borrowing_maintenance_margin']) {
-            const value = read(field);
-            if (value && !value.eq(field === 'price' ? 1 : 0)) reject(field, field === 'price' ? '折算价格不符' : '非零');
+          const { available, equity, im, mm, issue } = inspectPrimaryPush(row);
+          if (issue) {
+            protocolVeto ||= issue;
+            blockedByRead ||= issue;
+            throw new PushProblem(issue);
           }
-          const available = read('available_balance'), equity = read('equity');
-          const im = read('futures_initial_margin'), mm = read('futures_maintenance_margin');
-          if (im?.lt(0)) reject('futures_initial_margin', '为负');
-          if (mm?.lt(0)) reject('futures_maintenance_margin', '为负');
-          if (available?.lte(0)) reject('available_balance', '可用余额不足');
-          if (equity?.lte(0)) reject('equity', '权益不足');
-          if (equity && mm && equity.lte(mm)) reject('futures_maintenance_margin', '维持保证金不足');
-          if (equity && im && equity.lte(im)) reject('futures_initial_margin', '初始保证金不足');
           // A partial frame can restrict available funds even when it cannot
           // fund an order. Retain a lower bound on costs across REST refreshes.
           if (assetDisabled || fault || !available || !equity || !im || !mm ||

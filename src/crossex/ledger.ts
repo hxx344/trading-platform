@@ -36,6 +36,8 @@ export interface Ledger extends PendingEvidence {
   owned: Record<LegacyVenue, string>;
   ownedBySymbol?: Record<string, string>;
   activePair?: PairConfig;
+  /** 独立于最近的任务，任何非空仓位均沿用原除息归属，禁止被普通部分平仓覆盖。 */
+  dividendPosition?: Job['plan'];
   rebalance?: RebalanceState;
   job: Job | null;
   // Persisted from before the first dispatch through BOTH terminal fills and the subsequent position read.

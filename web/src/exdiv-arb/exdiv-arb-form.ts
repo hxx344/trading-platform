@@ -362,6 +362,7 @@ export function validateEventDraft(draft: EventDraft): { ok: true; payload: ExDi
   if (draft.path === 'B' && d1.value === 0 && d2.value === 0) return { ok: false, error: '至少一条腿的预计分红金额须大于 0' };
   const ratio = parseStrictFinite(draft.hedgeRatio, 0.1, 5, '对冲名义比例');
   if (!ratio.ok) return ratio;
+  if (Number(ratio.value.toFixed(8)) !== ratio.value) return { ok: false, error: 'CrossEx 配比最多支持 8 位小数' };
   if (draft.path === 'C' && Math.abs(ratio.value - 1) > 0.25) {
     return { ok: false, error: '路径 C 跨所同标的套利对冲比例须在 0.75–1.25 之间' };
   }

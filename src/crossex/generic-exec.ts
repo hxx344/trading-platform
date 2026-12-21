@@ -718,6 +718,7 @@ export async function executePairBatch(runtime: Runtime): Promise<{ retryAfterMs
       const detail = error instanceof ContractError ? error.message : '对冲前账户快照已过期或持仓不符';
       return failHedge(`${firstLabel} 已成交 ${orderFirst.filled} 股，但${detail}，${recoveryHint}`);
     }
+    if (opening && plan.dividendMandate && wantStopped()) return failHedge('已急停，首腿已成交，请核对并处理残腿');
     if (korea && (!currentMarks(hedgeMarket, tCheck) || preempted() || runtime.stopping())) {
       return failHedge('首腿已成交，急停或标记价不同步，请核实并修复持仓');
     }
@@ -791,9 +792,16 @@ export async function executePairBatch(runtime: Runtime): Promise<{ retryAfterMs
     }
 
     const slip = new D(job.plan.slippageBps).div(10_000);
-    const limitSecond = secondSide === 'BUY'
+    let limitSecond = secondSide === 'BUY'
       ? down(new D(qSecondAfter.ask).times(new D(1).plus(slip)), ruleSecond.tick)
       : up(new D(qSecondAfter.bid).times(new D(1).minus(slip)), ruleSecond.tick);
+    if (opening && plan.dividendMandate) {
+      const bound = plan.dividendMandate.confirmed;
+      if (bound && qtySecond.gt(bound.qtyB)) return failHedge('对冲数量超过确认预览，首腿已成交，请人工核对');
+      const price = pricing.shortLimit!;
+      limitSecond = secondSide === 'BUY' ? D.min(limitSecond, price) : D.max(limitSecond, price);
+      if (!limitSecond.mod(ruleSecond.tick).isZero()) return failHedge('对冲价格步长变化，首腿已成交，请人工核对');
+    }
     const minPxSecond = secondSide === 'BUY' ? D.min(limitSecond, new D(qSecondAfter.ask)) : limitSecond;
     const minSecond = opening && ruleSecond.minNotional !== null
       ? D.max(ruleSecond.min, new D(ruleSecond.minNotional).div(minPxSecond))
@@ -883,7 +891,7 @@ export async function executePairBatch(runtime: Runtime): Promise<{ retryAfterMs
       qSecondAfter.at + 6000, qSecondAfter.ruleAt + 30_000, opening ? qSecondAfter.capacityAt + 6000 : Infinity,
     );
     const orderSecond = await submitAndWait(runtime, intentSecond, () => {
-      if (book.state.job?.id !== jobId || (korea && (preempted() || runtime.stopping()))) throw conflict('任务已变化，拒绝发对冲单');
+      if (book.state.job?.id !== jobId || (opening && plan.dividendMandate && wantStopped()) || (korea && (preempted() || runtime.stopping()))) throw conflict('任务已变化，拒绝发对冲单');
       if (now() >= hedgeExpiresAt || market.isBookCurrent?.(qSecondAfter) === false
         || (orderFirst.average == null && pair.ratioMode === 'notional' && market.isMarkCurrent?.(qFirstAfter) === false)) {
         throw conflict(`对冲前行情或账户已过期，${recoveryHint}`);

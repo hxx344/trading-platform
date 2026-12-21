@@ -439,12 +439,12 @@ export function computeRebalanceMetrics(input: ComputeRebalanceInput): Rebalance
   const px = side === 'BUY'
     ? down(new D(market.short.ask).times(new D(1).plus(slip)), ruleB.tick)
     : up(new D(market.short.bid).times(new D(1).minus(slip)), ruleB.tick);
-  const unit = korea ? D.max(markB, px) : markB;
+  const unit = pair.navQtyRatio ? D.max(markB, px, market.short.bid) : korea ? D.max(markB, px) : markB;
   const targetQty = absDelta.div(markB.times(fxB));
-  const room = korea ? D.max(0, D.min(ewyRoom, tierHeadroom, marginCapUsd, market.short.capacity ?? Infinity,
+  const room = korea || pair.navQtyRatio ? D.max(0, D.min(ewyRoom, tierHeadroom, marginCapUsd, market.short.capacity ?? Infinity,
     account.openBlocked ? 0 : Infinity)) : maxSafeAddUsd;
   const rawQty = D.min(targetQty, room.div(unit.times(fxB)));
-  if (korea && rawQty.lt(targetQty) && !cappedByRisk) {
+  if ((korea || pair.navQtyRatio) && rawQty.lt(targetQty) && !cappedByRisk) {
     cappedByRisk = true;
     cappedReason = '已按保护价和可用额度封顶';
   }
@@ -463,8 +463,8 @@ export function computeRebalanceMetrics(input: ComputeRebalanceInput): Rebalance
       cappedReason: cappedReason ?? `封顶后可加量 ${orderQty.toFixed()} 低于最小下单量 ${minB.toFixed()}`,
     };
   }
-  if (korea) {
-    const issue = addRisk(input, market.short, orderQty, px, absB, 'BUY', true);
+  if (korea || pair.navQtyRatio) {
+    const issue = addRisk(input, market.short, orderQty, px, absB, side, korea);
     if (issue) return { ...filled, ready: false, blockedReason: issue };
   }
   const depth = checkBookDepthWithinLimit(market.short, orderQty, side, px);
@@ -479,7 +479,7 @@ export function computeRebalanceMetrics(input: ComputeRebalanceInput): Rebalance
     orderSide: side,
     reduceOnly: false,
     orderQty: orderQty.toFixed(),
-    estimatedNotionalUsd: orderQty.times(markB).times(fxB).toFixed(2),
+    estimatedNotionalUsd: orderQty.times(pair.navQtyRatio ? unit : markB).times(fxB).toFixed(2, D.ROUND_CEIL),
     limitPrice: px.toFixed(),
     cappedByRisk,
     cappedReason,
@@ -843,6 +843,7 @@ function finalizePendingDraft(draft: Ledger, pending: RebalancePending, order: O
   }
   const full = filled.gte(pending.intent.qty);
   const korea = koreaPair(pending.pair);
+  const recheck = korea || !!pending.pair.navQtyRatio;
   if (korea && pending.nyDate && pending.intent.symbol === pending.pair.legB.symbol && !pending.intent.reduceOnly && filled.gt(0)) {
     const daily = reb.daily?.date === pending.nyDate ? reb.daily : { date: pending.nyDate, added: '0', attempts: 0 };
     daily.added = new D(daily.added).plus(filled.mul(pending.intent.price).mul(pending.usdtUsd ?? '1')).toFixed();
@@ -866,7 +867,7 @@ function finalizePendingDraft(draft: Ledger, pending: RebalancePending, order: O
   }
   reb.lastResult = {
     at: now,
-    status: filled.isZero() ? 'skipped' : full && !korea ? 'aligned' : 'partial',
+    status: filled.isZero() ? 'skipped' : full && !recheck ? 'aligned' : 'partial',
     message: msg,
     orderId: order.id,
     symbol: sym,
@@ -876,8 +877,8 @@ function finalizePendingDraft(draft: Ledger, pending: RebalancePending, order: O
   };
   if (auto && filled.gt(0)) {
     reb.lastAutoAt = now;
-    if (reb.config.mode === 'close' && pending.nyDate && !korea) reb.lastAutoNyDate = pending.nyDate;
-    if (korea) reb.cooldownUntil = now + REBALANCE_COOLDOWN_MS;
+    if (reb.config.mode === 'close' && pending.nyDate && !recheck) reb.lastAutoNyDate = pending.nyDate;
+    if (recheck) reb.cooldownUntil = now + REBALANCE_COOLDOWN_MS;
   }
   draft.rebalance = reb;
 }
@@ -931,7 +932,7 @@ export async function resolvePendingRebalance(runtime: Runtime): Promise<string>
       book.update(s => finalizePendingDraft(s, latest, order, now(), Boolean(latest.auto)));
       const acc = await readAccountAfterGenericSettled(runtime, api, [{ order, settledAt: now() }], beforeOwned);
       requireOwned(book.state, acc, now());
-      if (koreaPair(latest.pair) && new D(order.filled).gt(0)) {
+      if ((koreaPair(latest.pair) || latest.pair.navQtyRatio) && new D(order.filled).gt(0)) {
         const state = book.state;
         const flat = [latest.pair.legA, latest.pair.legB].every(leg => new D(ownedQtyFor(state, leg.symbol)).isZero());
         const m = flat ? undefined : await runtime.market.readPair?.(latest.pair, true);
@@ -1094,7 +1095,7 @@ export async function executeRebalance(
       const targetMark = metrics.targetLeg === 'legA' ? freshMarket.gate.mark : freshMarket.short.mark;
       const targetFx = fxRateForCoin(quoteCoinOf(metrics.targetSymbol), account.assetPrices);
       const estUsd = targetMark && targetFx
-        ? Number(new D(orderQtyStr).times(koreaPair(pair) ? D.max(targetMark, limitPriceStr, freshMarket.gate.bid && metrics.targetLeg === 'legA' ? freshMarket.gate.bid : 0) : targetMark).times(targetFx).toFixed(2, D.ROUND_CEIL))
+        ? Number(new D(orderQtyStr).times(pair.navQtyRatio ? D.max(targetMark, limitPriceStr, freshMarket.short.bid ?? 0) : koreaPair(pair) ? D.max(targetMark, limitPriceStr, freshMarket.gate.bid && metrics.targetLeg === 'legA' ? freshMarket.gate.bid : 0) : targetMark).times(targetFx).toFixed(2, D.ROUND_CEIL))
         : (metrics.estimatedNotionalUsd ? Number(metrics.estimatedNotionalUsd) : null);
       releaseQuota = opts.checkL205(estUsd !== null && Number.isFinite(estUsd) && estUsd > 0 ? estUsd : null, true, pair);
     }
@@ -1176,7 +1177,7 @@ export async function executeRebalance(
       });
       book.update(s => {
         const reb = s.rebalance ?? emptyRebalanceState();
-        if (auto && koreaPair(pair)) {
+        if (auto && (koreaPair(pair) || pair.navQtyRatio)) {
           const daily = reb.daily?.date === metrics.nyDate ? reb.daily : { date: metrics.nyDate, added: '0', attempts: 0 };
           if (daily.attempts >= 48) throw conflict('今日调仓尝试已达上限');
           daily.attempts++;
@@ -1251,7 +1252,7 @@ export async function executeRebalance(
     }
 
     const afterResult = book.state.rebalance?.lastResult;
-    if (koreaPair(pair) || !afterResult || afterResult.status === 'skipped' || afterResult.status === 'partial') break;
+    if (koreaPair(pair) || pair.navQtyRatio || !afterResult || afterResult.status === 'skipped' || afterResult.status === 'partial') break;
     if (runtime.stopping()) break;
   }
   return lastMessage;

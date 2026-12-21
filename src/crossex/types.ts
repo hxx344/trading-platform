@@ -30,6 +30,7 @@ export interface LegSpec {
 export interface PairConfig {
   /** 仅由除息执行桥在解析计划后写入。实际按每股净值而非盘口名义对冲。 */
   navQtyRatio?: string;
+  indexQtyRatio?: string;
   id: string;
   label?: string;
   legA: LegSpec;
@@ -432,6 +433,9 @@ export interface CrossExClient {
   setLeverage(venue: Venue, leverage: string, symbol?: string): Promise<void>;
 }
 export interface DividendMandate {
+  /** 仅由 CrossEx 在手动预览时写入。 */
+  confirmed?: { limitA: string; limitB: string; qtyB: string };
+  nativeA?: string;
   eventId: string;
   route: string;
   terms: string;
@@ -439,6 +443,7 @@ export interface DividendMandate {
   binding: string;
   balance: boolean;
   navQtyRatio?: string;
+  indexQtyRatio?: string;
   token?: string;
   parentId: string | null;
   deadline: number;

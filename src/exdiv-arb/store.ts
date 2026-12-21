@@ -789,6 +789,12 @@ export function openExDivStore(dataDir: string, now: () => number = Date.now): E
         const list = readPendingAlertHandoffs();
         const existing = list.find(rec => rec.key === item.key || rec.extraKeys.includes(item.key));
         if (existing) {
+          // 只有本轮重新达标才走到这里。沿用交接号防止上次已入飞书队列但本地确认失败时重复发送。
+          if (item.key.startsWith('cx-opp:') && (existing.expiresAt <= item.createdAt || existing.text !== item.text)) {
+            const replacement = { ...item, deliveryKey: existing.deliveryKey };
+            writePendingAlertHandoffs(list.map(r => r === existing ? replacement : r));
+            return { record: replacement, created: false };
+          }
           return { record: existing, created: false };
         }
         const next = [...list, item];

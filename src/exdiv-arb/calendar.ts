@@ -239,6 +239,9 @@ export function parseEventInput(
   if (!Number.isFinite(hedgeRatio) || hedgeRatio < 0.1 || hedgeRatio > 5) {
     throw new ContractError(400, 'invalid_ratio', '对冲名义比例须在 0.1–5 之间');
   }
+  if (Number(hedgeRatio.toFixed(8)) !== hedgeRatio) {
+    throw new ContractError(400, 'invalid_ratio', 'CrossEx 配比最多支持 8 位小数');
+  }
   if (path === 'C' && Math.abs(hedgeRatio - 1) > 0.25) {
     throw new ContractError(400, 'invalid_ratio', '路径 C 跨所同标的套利对冲比例须接近 1（0.75–1.25）');
   }

@@ -1,6 +1,6 @@
 import { nyseMarketCloseInfo, previousNyseTradingDay } from '../market/nyse-calendar.ts';
 import { baseCoinOf, fxRateForCoin, pairKey, parsePairConfig, quoteCoinOf } from '../crossex/pair.ts';
-import { D, computeLegBTargetQty, walkBook } from '../crossex/pair-pricing.ts';
+import { D, commonStep, computeLegBTargetQty, walkBook } from '../crossex/pair-pricing.ts';
 import { isTradingVenue, type CatalogItem, type PairConfig, type LegSpec } from '../crossex/types.ts';
 import type { Quote, Market } from '../crossex/market.ts';
 import { autoEntryTerms } from './calendar.ts';
@@ -72,12 +72,6 @@ export function matchRoutes(e: ExDivEvent, catalog: CatalogItem[]): Route[] {
   return result;
 }
 
-function commonStep(a: string, b: string) {
-  let x = new D(a), y = new D(b);
-  while (y.gt(0)) [x, y] = [y, x.mod(y)];
-  return new D(a).times(b).div(x);
-}
-
 function priceLeg(q: Quote, spec: LegSpec, shares: string, fx: number, index: number, t: number,
   end: number, s: ExDivSettings, e: ExDivEvent) {
   const fresh = (at: number | undefined, ttl: number) => !!at && at <= t + 1000 && t - at < ttl;
@@ -115,9 +109,10 @@ function priceLeg(q: Quote, spec: LegSpec, shares: string, fx: number, index: nu
 }
 
 export function priceRoute(r: Route, e: ExDivEvent, s: ExDivSettings, rule: ExDivAutoRule | null, t: number,
-  data: QuoteSet, budget: number, fixedQty?: string) {
+  data: QuoteSet, budget: number, fixedQty?: string, fixedIndex?: string) {
   const { pair, kind } = r;
   const { gate: a, short: b } = data.market;
+  if (kind === 'C' && a.bookSpec?.native !== e.leg1.symbol) throw Error('Hyperliquid 原生分市场不匹配');
   if (!a.rule || !b.rule || !a.mark || !b.mark || Math.abs(a.at - b.at) > 2000) throw Error('缺少规格或双腿时间差超过 2 秒');
   const fx = (leg: LegSpec) => Number(fxRateForCoin(quoteCoinOf(leg.symbol), data.fx));
   const fa = fx(pair.legA), fb = fx(pair.legB);
@@ -128,19 +123,27 @@ export function priceRoute(r: Route, e: ExDivEvent, s: ExDivSettings, rule: ExDi
     return Number(ref.indexPrice) * Number(fxRateForCoin(quoteCoinOf(ref.symbol!), data.fx));
   };
   const step = pair.ratioMode === 'qty' ? commonStep(a.rule.step, b.rule.step) : new D(a.rule.step);
-  const qa = fixedQty ? new D(fixedQty) : new D(budget).div(D.max(a.mark, a.ask ?? 0).times(fa)).div(step).floor().times(step);
+  const entryLimit = pair.legA.side === 'LONG' ? new D(a.ask ?? 0).mul(new D(s.maxSlippageBp).div(10000).plus(1))
+    .div(a.rule.tick).floor().mul(a.rule.tick) : new D(a.ask ?? 0);
+  const worstUnit = D.max(a.mark, entryLimit).times(fa);
+  const qa = fixedQty ? new D(fixedQty) : new D(budget).div(worstUnit).div(step).floor().times(step);
   const navQtyRatio = kind === 'dual' ? navTarget(e, t, data.nav) : undefined;
-  const qb = computeLegBTargetQty({ ...pair, ...(navQtyRatio ? { navQtyRatio } : {}) }, qa,
+  const ia = index(pair.legA, a), ib = index(pair.legB, b);
+  const indexQtyRatio = kind === 'A' && ia > 0 && ib > 0
+    ? new D(ia).mul(pair.ratio).div(ib).toFixed(16) : undefined;
+  const qb = computeLegBTargetQty({ ...pair, ...(navQtyRatio ? { navQtyRatio } : {}),
+    ...(indexQtyRatio ? { indexQtyRatio: fixedIndex ?? indexQtyRatio } : {}) }, qa,
     new D(a.mark), new D(b.mark), new D(fa), new D(fb), b.rule.step);
   const carry = kind === 'carry';
   const lead = e.cutoffUtcMs - (rule?.entryLeadMinutes ?? 180) * 60000;
   const exitAt = carry ? e.cutoffUtcMs - HOUR : e.cutoffUtcMs + (rule?.exitAfterCutoffMinutes ?? s.defaultExitHoldMinutes) * 60000;
   const deadline = Math.min(e.cutoffUtcMs - (rule?.entryStopBeforeMinutes ?? 5) * 60000,
     binanceDividendWindow(e)?.entryDeadline ?? Infinity, carry ? exitAt - 60000 : Infinity);
-  const va = priceLeg(a, pair.legA, qa.toFixed(), fa, carry ? (Number(a.ask) + Number(a.bid)) / 2 * fa : index(pair.legA, a), t, exitAt, s, e);
-  const vb = priceLeg(b, pair.legB, qb.toFixed(), fb, carry ? (Number(b.ask) + Number(b.bid)) / 2 * fb : index(pair.legB, b), t, exitAt, s, e);
+  const va = priceLeg(a, pair.legA, qa.toFixed(), fa, carry ? (Number(a.ask) + Number(a.bid)) / 2 * fa : ia, t, exitAt, s, e);
+  const vb = priceLeg(b, pair.legB, qb.toFixed(), fb, carry ? (Number(b.ask) + Number(b.bid)) / 2 * fb : ib, t, exitAt, s, e);
   const gate = baseCoinOf(pair.legA.symbol) === 'SQQQ' ? e.crossTerms?.gateS : e.crossTerms?.gateT;
-  const grossUsd = carry ? 0 : kind === 'collect' ? Number(qa) * (gate ?? 0)
+  const beforeSettlement = exitAt < (binanceDividendWindow(e)?.settlement ?? e.cutoffUtcMs);
+  const grossUsd = carry || beforeSettlement ? 0 : kind === 'collect' ? Number(qa) * (gate ?? 0)
     : kind === 'C' ? Number(qb) * (e.binanceDividendUsd ?? 0)
     : Number(qa) * e.leg1.dividendUsd + (kind === 'A' ? 0 : Number(qb) * e.leg2.dividendUsd);
   const fundingUsd = va.fundingUsd + vb.fundingUsd;
@@ -153,22 +156,24 @@ export function priceRoute(r: Route, e: ExDivEvent, s: ExDivSettings, rule: ExDi
   const lossUsd = Math.max(0, costs) + Math.max(0, va.fundingUsd) + Math.max(0, vb.fundingUsd) + va.notional * (s.stressBp ?? 30) / 10000;
   const rewardRisk = netUsd / lossUsd;
   const ratio = Number(qb.div(qa));
-  const target = Number(navQtyRatio ?? (pair.ratioMode === 'qty' ? 1 : Number(pair.ratio) * va.mark / vb.mark));
+  const target = Number(navQtyRatio ?? indexQtyRatio ?? (pair.ratioMode === 'qty' ? 1 : Number(pair.ratio) * va.mark / vb.mark));
   if (![netUsd, netBp, lossUsd, rewardRisk, ratio, target, va.expiresAt, vb.expiresAt].every(Number.isFinite)) throw Error('报价计算异常');
   const bybit = [pair.legA, pair.legB].some(l => l.venue === 'BYBIT');
   const blocked = openBlockReason(e, t) ||
-    (kind === 'collect' && !gate ? '待核 Gate 每股净入账' :
+    (!carry && beforeSettlement ? '退出早于特殊分红结算' :
+    lead >= deadline ? '计划入场晚于开仓截止' :
+    kind === 'collect' && !gate ? '待核 Gate 每股净入账' :
     !carry && kind !== 'C' && !e.crossTerms?.confirmed ? '本期分红及结算条款待确认' :
-    !carry && bybit && !e.crossTerms?.bybitExempt ? 'Bybit 豁免待核' :
+    !carry && isQQ(e) && bybit && !e.crossTerms?.bybitExempt ? 'Bybit 豁免待核' :
     !carry && kind !== 'C' && e.exemptionStatus !== 'verified' && !rule?.confirmUnverifiedExemption ? '豁免未核实' :
     rule && rule.entryTerms !== autoEntryTerms(e) ? '事件已变化，请重新保存规则' :
     Math.abs(ratio / target - 1) > 0.01 ? '取整偏离超过 1%' :
-    va.notional > Math.min(s.maxSingleNotionalUsd, budget) || va.entry * Number(qa) > budget ? '超过单批额度' :
+    worstUnit.times(qa).gt(Math.min(s.maxSingleNotionalUsd, budget)) || va.entry * Number(qa) > budget ? '超过单批额度' :
     t < lead ? '未到入场窗口' : t >= deadline ? '已过开仓截止' :
     rule && Math.max(va.adverseBp, vb.adverseBp) > rule.maxNegFundingBp ? '单期资金费超限' :
     netUsd <= 0 || netBp < (rule?.minNetYieldBp ?? s.alertMinNetYieldBp) ? '净收益未达标' :
     rewardRisk < (s.minRewardRisk ?? 1) ? '盈亏比未达标' : null);
-  return { a: va, b: vb, navQtyRatio, target, ratio, lead, deadline, exitAt, grossUsd, fundingUsd, feeUsd, reserveUsd,
+  return { a: va, b: vb, navQtyRatio, indexQtyRatio, target, ratio, lead, deadline, exitAt, grossUsd, fundingUsd, feeUsd, reserveUsd,
     frictionUsd, netUsd, netBp, lossUsd, rewardRisk, blocked, expiresAt: Math.min(va.expiresAt, vb.expiresAt, deadline) };
 }
 export type RoutePrice = ReturnType<typeof priceRoute>;

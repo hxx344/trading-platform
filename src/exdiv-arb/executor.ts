@@ -709,7 +709,7 @@ function buildEngine(options: ExDivEngineOptions, bridge?: CrossBridge) {
 
   const cross = bridge && createCrossDesk(store, bridge, now, (key, text, expiresAt) => {
     const nowMs = now();
-    if (!store.wasAlertSentRecently(key, 4 * 3600000, nowMs)) {
+    if (nowMs < expiresAt && !store.wasAlertSentRecently(key, 4 * 3600000, nowMs)) {
       handoffDedupAlert({ category: 'exdiv-arb-progress', key, text, nowMs, expiresAt, opportunityGated: true });
     }
   }, options.fetchImpl);
@@ -1467,7 +1467,8 @@ function buildEngine(options: ExDivEngineOptions, bridge?: CrossBridge) {
 
   function guardEventChange(eventId: string): void {
     const active = bridge?.()?.readonlyState();
-    if (active?.job?.plan.dividendMandate?.eventId === eventId && (active.job.status !== 'completed' &&
+    if (active?.dividendPosition?.dividendMandate?.eventId === eventId ||
+      active?.job?.plan.dividendMandate?.eventId === eventId && (active.job.status !== 'completed' &&
       active.job.status !== 'stopped' || Object.values(active.ownedBySymbol ?? {}).some(q => Number(q) !== 0))) {
       throw new ContractError(409, 'event_has_positions', 'CrossEx 仍有该事件的任务或持仓，不能改变交易依据');
     }
@@ -1482,9 +1483,10 @@ function buildEngine(options: ExDivEngineOptions, bridge?: CrossBridge) {
     if (existing && existing.exDate === parsed.exDate && (raw as { cutoffUtcMs?: number }).cutoffUtcMs === undefined) {
       parsed.cutoffUtcMs = existing.cutoffUtcMs;
     }
+    const state = bridge?.()?.readonlyState();
     if (!existing || tradingTerms(parsed) !== tradingTerms(existing) || (cross &&
       (parsed.enabled !== existing.enabled || autoEntryTerms(parsed) !== autoEntryTerms(existing)) &&
-      bridge?.()?.readonlyState().job?.plan.dividendMandate?.eventId === parsed.id)) guardEventChange(parsed.id);
+      (state?.dividendPosition ?? state?.job?.plan)?.dividendMandate?.eventId === parsed.id)) guardEventChange(parsed.id);
     const saved: ExDivEvent = {
       ...parsed,
       builtin: existing?.builtin ?? false,
@@ -5359,7 +5361,7 @@ function buildEngine(options: ExDivEngineOptions, bridge?: CrossBridge) {
     for (const rec of pending) {
       if ((cross && rec.key.startsWith('opp:')) || nowMs >= rec.expiresAt || (rec.opportunityGated && !alertOpportunityEnabled)) {
         discardKeys.push(rec.deliveryKey);
-      } else {
+      } else if (!cross || !rec.key.startsWith('cx-opp:')) {
         active.push(rec);
       }
     }

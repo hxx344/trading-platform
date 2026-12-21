@@ -218,6 +218,7 @@ export interface CrossExLocalSnapshot {
   readonly owned: State['owned'];
   readonly ownedBySymbol?: Record<string, string>;
   readonly activePair?: PairConfig;
+  readonly dividendPosition?: Job['plan'];
   readonly rebalance?: State['rebalance'];
   readonly job: State['job'];
   readonly notice: string | null;
@@ -246,6 +247,7 @@ export function openCrossEx({ dividendDesk, dir, assertWriter, now = Date.now, m
   const rebalancePreviews = new Map<string, { subject: string; revision: number; view: RebalancePreview; positionVersion?: string }>();
   const rebalanceReads = new Map<string, symbol>();
   const catalogSvc = createCatalog();
+  const dividendPosition = (s = book.state) => isFlat(s.owned, s.ownedBySymbol) ? undefined : s.dividendPosition;
   const currentActivePair = (override?: PairConfig): PairConfig => {
     if (override) return override;
     if (book.state.job?.plan && (active(book.state) || ['running', 'paused', 'review'].includes(book.state.job.status))) {
@@ -636,6 +638,7 @@ export function openCrossEx({ dividendDesk, dir, assertWriter, now = Date.now, m
     if (mandate) {
       plan.dividendMandate = mandate;
       if (mandate.navQtyRatio) pair.navQtyRatio = mandate.navQtyRatio;
+      if (mandate.indexQtyRatio) pair.indexQtyRatio = mandate.indexQtyRatio;
       pair.id = 'exdiv';
     }
     const isLegacyPair = isLegacyKoruPair(pair);
@@ -667,6 +670,10 @@ export function openCrossEx({ dividendDesk, dir, assertWriter, now = Date.now, m
       ? pricePlan(quotes, plan, now(), account, '0', base)
       : computePairPricing(quotes, plan, account, ownedMap, now(), '0');
     if (pricing.errors.length && (mandate || !pricing.waitForSpread)) throw conflict(pricing.errors.join('；'));
+    if (mandate && !mandate.token && plan.action === 'open') {
+      if (!pricing.gateLimit || !pricing.shortLimit || !pricing.nextB) throw conflict('预览失效，请重新核对账户和计划');
+      mandate.confirmed = { limitA: pricing.gateLimit, limitB: pricing.shortLimit, qtyB: pricing.nextB };
+    }
     const view: Preview = { plan, pricing, account, previewId: randomUUID(), expiresAt: now() + 30_000 };
     for (const [id, item] of previews) if (item.subject === subject || item.view.expiresAt <= now()) previews.delete(id);
     if (previews.size >= 32) throw conflict('预览较多，请稍后重试');
@@ -677,6 +684,7 @@ export function openCrossEx({ dividendDesk, dir, assertWriter, now = Date.now, m
   async function rebalancePreview(raw: unknown, subject: string): Promise<RebalancePreview> {
     await ready;
     if (blocked() || active(book.state) || commanding || working) throw conflict('存在在途任务或待核委托，暂不能预览调仓');
+    if (dividendPosition()?.dividendMandate?.navQtyRatio) throw conflict('净值配平仅能由除息计划授权');
     const generation = Symbol();
     rebalanceReads.set(subject, generation);
     try { return await loadRebalancePreview(raw, subject, generation); }
@@ -1310,7 +1318,10 @@ export function openCrossEx({ dividendDesk, dir, assertWriter, now = Date.now, m
         }
       }
       if (operation === 'rebalance-config') {
-        const nextConfig = parseRebalanceConfig(body.config, s.rebalance?.config);
+        const disableNav = dividendPosition()?.dividendMandate?.navQtyRatio !== undefined && (body.config as { enabled?: unknown })?.enabled === false;
+        const nextConfig = disableNav
+          ? { ...emptyRebalanceState().config, enabled: false }
+          : parseRebalanceConfig(body.config, s.rebalance?.config);
         let nextPair: PairConfig | undefined;
         if (body.activePair !== undefined) {
           try { nextPair = parsePairConfig(body.activePair); }
@@ -1319,7 +1330,7 @@ export function openCrossEx({ dividendDesk, dir, assertWriter, now = Date.now, m
             throw conflict('运行中或持仓非空时不能切换默认调仓组合');
           }
         }
-        if (s.job?.plan.dividendMandate?.navQtyRatio && !isFlat(s.owned, s.ownedBySymbol)) {
+        if (dividendPosition(s)?.dividendMandate?.navQtyRatio) {
           if (nextConfig.enabled || nextPair && pairKey(nextPair) !== pairKey(currentActivePair())) throw conflict('净值配平仅能由除息计划授权');
           nextPair = undefined;
         }
@@ -1344,6 +1355,7 @@ export function openCrossEx({ dividendDesk, dir, assertWriter, now = Date.now, m
         });
       }
       if (operation === 'rebalance') {
+        if (dividendPosition(s)?.dividendMandate?.navQtyRatio) throw conflict('净值配平仅能由除息计划授权');
         const item = typeof body.previewId === 'string' && rebalancePreviews.get(body.previewId);
         if (!item || item.subject !== subject || item.revision !== book.revision || item.view.expiresAt <= now()) {
           throw conflict('调仓预览已失效，请重新预览');
@@ -1399,7 +1411,8 @@ export function openCrossEx({ dividendDesk, dir, assertWriter, now = Date.now, m
         }
         if (s.leverage && item.view.plan.action !== 'close') throw conflict('杠杆变更结果待核对，暂不能开仓');
         const mandate = item.view.plan.dividendMandate;
-        if (!mandate && item.view.plan.action === 'open' && s.job?.plan.dividendMandate && !isFlat(s.owned, s.ownedBySymbol))
+        const owner = dividendPosition(s)?.dividendMandate;
+        if (owner && item.view.plan.action === 'open' && (!mandate?.token || owner.token !== mandate.token))
           throw conflict('除息实仓不能与普通任务混合开仓');
         if (mandate && (s.job?.id ?? null) !== mandate.parentId) throw conflict('除息任务归属已变化');
         checkDividend(item.view.plan);
@@ -1436,13 +1449,17 @@ export function openCrossEx({ dividendDesk, dir, assertWriter, now = Date.now, m
             draft.rebalance.config.enabled = false;
             draft.notice = '已切换组合，自动调仓需重新确认';
           }
-          if (mandate || draft.job?.plan.dividendMandate) {
+          if (item.view.plan.action === 'open') {
+            if (mandate) draft.dividendPosition = structuredClone(item.view.plan);
+            else delete draft.dividendPosition;
+          }
+          if (mandate || draft.job?.plan.dividendMandate || owner) {
             const reb = draft.rebalance ?? emptyRebalanceState();
             const continuing = mandate?.token && mandate.token === draft.job?.plan.dividendMandate?.token;
             if (!continuing || item.view.plan.action === 'close') {
               const enable = !!mandate?.balance && !!pair.navQtyRatio && item.view.plan.action === 'open';
               reb.config = { ...emptyRebalanceState().config, enabled: enable, minDriftPct: 0.5,
-                minDeltaUsd: 5, slippageBps: Number(item.view.plan.slippageBps) };
+                minDeltaUsd: 10, slippageBps: Number(item.view.plan.slippageBps) };
               reb.authorization = enable ? pairKey(pair) : undefined;
               if (enable) reb.lastAutoNyDate = null;
               draft.rebalance = reb;
@@ -1761,6 +1778,10 @@ export function openCrossEx({ dividendDesk, dir, assertWriter, now = Date.now, m
       } else if (job?.status === 'running' && !job.pendingHedge && job.nextAt !== null && job.nextAt <= now()) {
         const outcome = await executeBatch(runtime);
         const current = book.state.job;
+        if (current?.plan.dividendMandate && ['review', 'paused', 'stopped'].includes(current.status)) {
+          try { notifyOnce?.('cx-exdiv-' + current.id, '【CrossEx 除息任务暂停】请按原号核对两腿并接管剩余持仓，未核清前自动退出暂停。'); }
+          catch { /* 通知故障不得影响账本 */ }
+        }
         if (current && koreaPair(resolvePair(current.plan)) && ['review', 'paused'].includes(current.status)) {
           warn('execution', '交易已暂停，请核对两腿持仓、盘口和委托原号');
         }
@@ -1879,6 +1900,7 @@ export function openCrossEx({ dividendDesk, dir, assertWriter, now = Date.now, m
       owned: s.owned,
       ownedBySymbol: ownedSymbolMap(s.owned, s.ownedBySymbol),
       activePair: currentActivePair(),
+      ...(dividendPosition(s) ? { dividendPosition: dividendPosition(s) } : {}),
       rebalance: buildRebalanceView(s.rebalance, null),
       job: s.job,
       notice: isBlocked ? '执行账本暂不可写，已拦截所有新委托，恢复后须人工核对' : s.notice,
@@ -2493,7 +2515,19 @@ export function openCrossEx({ dividendDesk, dir, assertWriter, now = Date.now, m
       const binding = book.state.binding;
       if (!binding || stopping || blocked()) return null;
       const cached = latestAccount()?.account;
-      const acc = cached && now() - cached.at < 3000 ? cached : await client().account();
+      let acc = cached;
+      if (!acc || now() - acc.at >= 3000) {
+        if (working || commanding || active(book.state)) return null;
+        const read = reads.begin();
+        try {
+          acc = await client().account(read?.watch);
+          if (acc.uid === binding.uid) rememberEvidence(read?.watch, acc.openOrders);
+        } finally {
+          read?.watch.openOrdersDone?.();
+          read?.historyDone();
+          read?.finish();
+        }
+      }
       if (book.state.binding?.fingerprint !== binding.fingerprint || acc.uid !== binding.uid || !acc.assetPrices ||
         acc.at > now() || now() - acc.at >= 6000) return null;
       return { at: acc.at, assetPrices: acc.assetPrices, binding: book.state.bindingVersion };

@@ -25,6 +25,23 @@ const up = (v: Decimal, step: string) => v.div(step).ceil().times(step);
 const stale = (at: number, now: number, ttl: number) =>
   !Number.isSafeInteger(at) || at <= 0 || at > now + 1000 || now >= at + ttl;
 
+export function commonStep(a: string, b: string) {
+  let x = new D(a), y = new D(b);
+  while (y.gt(0)) [x, y] = [y, x.mod(y)];
+  return new D(a).times(b).div(x);
+}
+
+function exitDepth(q: Quote, side: 'BUY' | 'SELL', slip: Decimal) {
+  const buy = side === 'BUY';
+  const bound = buy ? new D(q.ask!).times(slip.plus(1)) : new D(q.bid!).times(new D(1).minus(slip));
+  let depth = new D(0);
+  for (const [px, qty] of buy ? q.asks : q.bids) {
+    if (buy ? bound.lt(px) : bound.gt(px)) break;
+    depth = depth.plus(qty);
+  }
+  return down(D.min(depth, q.rule!.maxLimit), q.rule!.step);
+}
+
 interface Fill { value: Decimal; last: Decimal }
 export function walkBook(levels: Quote['bids'], qty: Decimal): Fill | null {
   let left = qty, value = new D(0);
@@ -138,8 +155,8 @@ export function computeLegBTargetQty(
   fxB: Decimal,
   stepB: string,
 ): Decimal {
-  if (pair.navQtyRatio || pair.ratioMode === 'qty') {
-    return down(legAQty.times(pair.navQtyRatio ?? pair.ratio), stepB);
+  if (pair.navQtyRatio || pair.indexQtyRatio || pair.ratioMode === 'qty') {
+    return down(legAQty.times(pair.navQtyRatio ?? pair.indexQtyRatio ?? pair.ratio), stepB);
   }
   const notionalAUsd = legAQty.times(priceA).times(fxA);
   const targetBUsd = notionalAUsd.times(pair.ratio);
@@ -155,8 +172,8 @@ export function computeLegATargetQty(
   fxB: Decimal,
   stepA: string,
 ): Decimal {
-  if (pair.navQtyRatio || pair.ratioMode === 'qty') {
-    return down(legBQty.div(pair.navQtyRatio ?? pair.ratio), stepA);
+  if (pair.navQtyRatio || pair.indexQtyRatio || pair.ratioMode === 'qty') {
+    return down(legBQty.div(pair.navQtyRatio ?? pair.indexQtyRatio ?? pair.ratio), stepA);
   }
   const notionalBUsd = legBQty.times(priceB).times(fxB);
   const targetAUsd = notionalBUsd.div(pair.ratio);
@@ -176,9 +193,9 @@ export function estimatePairBatchUsd(
     const pA = new D(priceA), pB = new D(priceB), qA = new D(legAQty);
     if (!pA.gt(0) || !pB.gt(0) || !qA.gt(0)) return null;
     const estA = qA.times(pA).times(fxA);
-    const estB = !pair.navQtyRatio && pair.ratioMode === 'notional'
+    const estB = !pair.navQtyRatio && !pair.indexQtyRatio && pair.ratioMode === 'notional'
       ? estA.times(pair.ratio)
-      : qA.times(pair.navQtyRatio ?? pair.ratio).times(pB).times(fxB);
+      : qA.times(pair.navQtyRatio ?? pair.indexQtyRatio ?? pair.ratio).times(pB).times(fxB);
     // 同标的同计价币 1:1 双向对冲组合按单边名义额计一次（与 legacy makerLeg='A' 及 l205-wiring 口径一致，防双扣 2×）。
     const sameUnderlying1x = pair.ratioMode === 'qty'
       && baseCoinOf(pair.legA.symbol) === baseCoinOf(pair.legB.symbol)
@@ -250,6 +267,8 @@ export function computePairPricing(
     roundTripFee: null, roundTripPnl: null, dividendPnl: '0',
   };
 
+  if (plan.dividendMandate?.nativeA && qA.bookSpec?.native !== plan.dividendMandate.nativeA)
+    result.errors.push('原生合约与除息授权不一致');
   result.errors.push(...legQuoteErrors(qA, labelA, now, opening), ...legQuoteErrors(qB, labelB, now, opening));
   if (result.errors.length) return result;
   if (Math.abs(qA.at - qB.at) > 2000) {
@@ -275,7 +294,7 @@ export function computePairPricing(
   }
 
   const remaining = new D(plan.qty).minus(done);
-  const slice = new D(plan.slice);
+  let slice = new D(plan.slice);
   const step = pairStep(pair, qA.rule.step, qB.rule.step);
   result.step = step;
   if (!remaining.gt(0) || !slice.gt(0) || !remaining.mod(step).isZero() || !slice.mod(step).isZero()) {
@@ -300,8 +319,8 @@ export function computePairPricing(
   const ownedA = new D(ownedMap[legA.symbol] ?? '0').abs();
   const ownedB = new D(ownedMap[legB.symbol] ?? '0').abs();
   let minAFromB = new D(0);
-  if (pair.navQtyRatio || pair.ratioMode === 'qty') {
-    minAFromB = up(minB.div(pair.navQtyRatio ?? pair.ratio), qA.rule.step);
+  if ((opening && (pair.navQtyRatio || pair.indexQtyRatio)) || pair.ratioMode === 'qty') {
+    minAFromB = up(minB.div(pair.navQtyRatio ?? pair.indexQtyRatio ?? pair.ratio), qA.rule.step);
   } else if (opening && fxA && fxB && new D(qA.mark).gt(0) && new D(qB.mark).gt(0)) {
     let est = up(minB.times(qB.mark).times(fxB).div(new D(qA.mark).times(fxA).times(pair.ratio)), qA.rule.step);
     if (computeLegBTargetQty(pair, est, new D(qA.mark), new D(qB.mark), fxA, fxB, qB.rule.step).lt(minB)) {
@@ -313,6 +332,16 @@ export function computePairPricing(
   }
   // L227: 分批预留同时满足主腿与对冲腿最小委托量，避免末批低于对冲腿起订量卡死。
   const effMinA = up(D.max(minA, minAFromB), step);
+  if (plan.dividendMandate && !opening && ownedA.gt(0) && ownedB.gt(0)) {
+    // 总计划始终只减至归零。每轮按共同步长、两腿最新限额、保护价内深度和剩余实仓重新切片。
+    const exitSlip = new D(plan.slippageBps).div(10000);
+    const capA = exitDepth(qA, sideA, exitSlip), capB = exitDepth(qB, sideB, exitSlip);
+    slice = down(D.min(slice, capA, capB.mul(ownedA).div(ownedB)), step);
+    if (!slice.gt(0)) {
+      result.errors.push('除息退出深度或共同步长不足');
+      return result;
+    }
+  }
   const count = remaining.div(slice).ceil();
   if (count.times(effMinA).gt(remaining) || count.gt(Number.MAX_SAFE_INTEGER)) {
     result.errors.push(`无法按每批上限拆分，主腿每批至少 ${effMinA.toFixed()} 股（含双腿最小量与最低名义额）`);
@@ -360,13 +389,21 @@ export function computePairPricing(
   if (!fillB && nextB.gt(0)) result.errors.push(`${labelB} 盘口深度不足以覆盖 ${nextB.toFixed()} 股`);
 
   const slip = new D(plan.slippageBps).div(10_000);
-  const limitA = sideA === 'BUY'
+  let limitA = sideA === 'BUY'
     ? down(new D(qA.ask).times(new D(1).plus(slip)), qA.rule.tick)
     : up(new D(qA.bid).times(new D(1).minus(slip)), qA.rule.tick);
-  const limitB = sideB === 'BUY'
+  let limitB = sideB === 'BUY'
     ? down(new D(qB.ask).times(new D(1).plus(slip)), qB.rule.tick)
     : up(new D(qB.bid).times(new D(1).minus(slip)), qB.rule.tick);
 
+  const bound = opening && plan.dividendMandate?.confirmed;
+  if (bound) {
+    if (nextB.gt(bound.qtyB)) result.errors.push('对冲数量超过确认预览');
+    limitA = sideA === 'BUY' ? D.min(limitA, bound.limitA) : D.max(limitA, bound.limitA);
+    limitB = sideB === 'BUY' ? D.min(limitB, bound.limitB) : D.max(limitB, bound.limitB);
+    if (!limitA.mod(qA.rule.tick).isZero() || !limitB.mod(qB.rule.tick).isZero())
+      result.errors.push('确认后价格步长已变更');
+  }
   const effFxA = fxA ?? new D(1);
   const effFxB = fxB ?? new D(1);
   const spreadRatio = new D(1).plus(new D(plan.spreadBps).div(10_000));

@@ -2,6 +2,7 @@
 // 覆盖路径 A/B/C 机会榜与日历、双腿预览与手动/自动执行、持仓与异常核对、账户与风控设置。
 // 严格零内联样式与脚本（满足 CSP），编号写请求经 submitDomainTrade / writeTradeRequest 发送。
 import './exdiv-arb.css';
+import { CrossDesk } from './CrossDesk.tsx';
 import { CalendarClock, RefreshCw, ShieldAlert } from 'lucide-react';
 import { DomainTradeRecovery } from '../DomainTradeRecovery.tsx';
 import { EXDIV_TABS, type ExDivTab } from './exdiv-arb-form.ts';
@@ -31,20 +32,14 @@ export function ExDivArbPage({ tab, onExpired }: { tab: ExDivTab; onExpired: () 
       <header className="exdiv-header panel">
         <div className="exdiv-header-main">
           <div>
-            <h1 className="exdiv-title"><CalendarClock size={18} aria-hidden="true" /> 除息套利（路径 A / B / C）</h1>
+            <h1 className="exdiv-title"><CalendarClock size={18} aria-hidden="true" /> 除息套利</h1>
             <p className="muted">
-              覆盖 Binance 豁免杠杆 ETF + 正股对冲（A）、站内多空反向双空零 Delta（B）、Hyperliquid xyz: 做空 + Binance 做多 1:1（C）。
+              实盘仅经 CrossEx 专户成交。模拟盘独立记账，旧实仓保留原单核对。
             </p>
           </div>
           <div className="exdiv-header-actions">
             <span className={`exdiv-pill mode-${state.settings.mode}`}>{modeLabel(state.settings.mode)}</span>
-            <span className={`exdiv-pill ${state.accounts.activeBinanceReady ? 'ok' : 'warn'}`}>
-              Binance：{state.settings.binanceSource === 'oil' ? '复用 oil' : '独立子账号'}
-              {state.accounts.activeBinanceReady ? ' 就绪' : ' 未配置'}
-            </span>
-            <span className={`exdiv-pill ${state.accounts.activeHlReady ? 'ok' : 'muted-pill'}`}>
-              HL xyz：{state.accounts.activeHlReady ? '就绪' : '未配置'}
-            </span>
+            <a className="exdiv-pill" href="#/crossex">CrossEx {state.cross?.uid ?? '未连接'}</a>
             {state.attentionCount > 0 ? (
               <a href="#/exdiv-arb/positions" className="exdiv-pill danger">
                 <ShieldAlert size={13} aria-hidden="true" /> {state.attentionCount} 笔待核对
@@ -90,13 +85,15 @@ export function ExDivArbPage({ tab, onExpired }: { tab: ExDivTab; onExpired: () 
       {banner ? <Callout tone={banner.tone}>{banner.text}</Callout> : null}
       {state.lastRefreshError ? <Callout tone="warning">最近行情抓取部分异常：{state.lastRefreshError}</Callout> : null}
 
+      {state.crossSession ? <DomainTradeRecovery domain="crossex" sessionScope={state.crossSession} onAcknowledged={() => void refresh()} /> : null}
+      {state.cross && tab !== 'settings' ? <CrossDesk vm={vm} tab={tab} /> : null}
       {/* === Tab 1: 机会榜与日历 === */}
       {tab === 'opportunities' ? (
         <ExDivOpportunitiesTab
           defaultNotionalUsd={state.settings.defaultNotionalUsd}
           mode={state.settings.mode}
           koruMonitor={state.koruMonitor}
-          koruRebalance={state.koruRebalance}
+          koruRebalance={undefined}
           rebalanceConfigDraft={vm.rebalanceConfigDraft}
           rebalanceConfigDirty={vm.rebalanceConfigDirty}
           showRebalanceConfig={vm.showRebalanceConfig}

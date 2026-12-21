@@ -19,6 +19,7 @@ import { sanitizeErrorText } from '../exdiv-arb/types.ts';
 const EXECUTION_DRAIN_MS = 15_000;
 
 export interface ExDivArbServiceOptions {
+  crossEx?: import('../exdiv-arb/cross-desk.ts').CrossBridge;
   dataDir: string;
   oilBinanceBinding?: AccountBinding;
   oilBinanceCredentials?: LiveCredentials;
@@ -163,6 +164,7 @@ export function openExDivArb(options: ExDivArbServiceOptions): ExDivArbManager {
     : undefined;
 
   const engine = createExDivEngine({
+    crossEx: options.crossEx ?? (() => undefined),
     store,
     feed,
     accounts,

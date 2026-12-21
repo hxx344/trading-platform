@@ -20,7 +20,7 @@ import {
   type LocalExDivPreview, type LocalRebalancePreview,
 } from './shared.tsx';
 
-const REFRESH_MS = 5_000;
+const REFRESH_MS = 2_000;
 
 export function useExDivArb(tab: ExDivTab, onExpired: () => void) {
   const { confirm, isAlive } = useDialogGuard();
@@ -124,11 +124,13 @@ export function useExDivArb(tab: ExDivTab, onExpired: () => void) {
     const stillExists = selectedEventId && state.events.some(r => r.event.id === selectedEventId);
     if (!stillExists) {
       if (state.events.length > 0) {
-        const first = filterAndSortEvents(state.events, 'ALL', true)[0] ?? state.events[0]!;
+        const upcoming = filterAndSortEvents(state.events, 'ALL', true);
+        const first = upcoming.find(r => r.event.enabled && r.event.leg1.symbol === 'SQQQUSDT' && r.event.leg2.symbol === 'TQQQUSDT')
+          ?? upcoming[0] ?? state.events[0]!;
         setSelectedEventId(first.event.id);
         if (!selectedEventId) {
           setOpenNotional(String(state.settings.defaultNotionalUsd));
-          setOpenMode(state.settings.mode === 'live' ? 'live' : 'shadow');
+          setOpenMode('shadow');
         }
       } else if (selectedEventId) {
         setSelectedEventId('');
@@ -220,9 +222,9 @@ export function useExDivArb(tab: ExDivTab, onExpired: () => void) {
     setBusySync('refresh');
     setBanner(null);
     try {
-      await api<ExDivStateView>('/api/exdiv-arb/refresh', { body: {} });
+      if (!state?.cross) await api<ExDivStateView>('/api/exdiv-arb/refresh', { body: {} });
       await refresh();
-      setBanner({ tone: 'success', text: '已刷新 Binance 与 Hyperliquid xyz: 最新盘口及资金费率' });
+      setBanner({ tone: 'success', text: '已重新读取后台最新行情' });
     } catch (err) {
       handleError(err, '刷新行情失败');
     } finally {
@@ -376,6 +378,37 @@ export function useExDivArb(tab: ExDivTab, onExpired: () => void) {
     }
   };
 
+  const [selection, select] = useState({ eventId: '', key: '', balance: false });
+  const candidates = state?.cross?.rows.filter(r => r.eventId === selectedEventId) ?? [];
+  const route = candidates.find(r => r.key === (selection.eventId === selectedEventId
+    ? selection.key : selectedRow?.autoRule?.crossAuthorization?.route)) ?? candidates[0];
+  const balance = !!route && route.kind === 'dual' && selection.eventId === selectedEventId &&
+    selection.key === route.key && selection.balance;
+  const choose = (key: string, reset = false) => select({ eventId: selectedEventId, key, balance: reset });
+  const onCrossPreview = async () => {
+    const cross = state?.cross, sessionScope = state?.crossSession;
+    if (!state || !sessionScope || !selectedRow || !cross || !route || busyRef.current || pollBlocked) return;
+    setBusySync('cross');
+    setBanner(null);
+    try {
+      const p = await api<Awaited<ReturnType<ReturnType<typeof import('../../../src/exdiv-arb/cross-desk.ts').createCrossDesk>['preview']>>>(
+        '/api/exdiv-arb/preview/cross', { body: { eventId: selectedEventId, route: route.key, terms: selectedRow.entryTerms,
+          balance, binding: cross.binding, revision: state.settings.revision } });
+      const leg = (l: typeof route.pair.legA) => l.symbol + (l.side === 'LONG' ? ' 多' : ' 空');
+      const ok = await confirm('专户 ' + p.uid + '，' + leg(p.pair!.legA) + ' ' + p.a + ' 股，保护价 ' + p.limitA +
+        '，' + leg(p.pair!.legB) + ' ' + p.b + ' 股，保护价 ' + p.limitB +
+        '。首腿成交后按实际成交对冲，存在残腿风险。' + (p.balance ? '授权收盘后按净值自动调整第二腿。' : '不授权收盘配平。') +
+        '手动单需在 CrossEx 自行平仓。', { title: '确认 CrossEx 双腿实盘', confirmLabel: '确认发送', tone: 'danger' });
+      if (!ok || !isAlive() || stateRef.current?.crossSession !== sessionScope) return;
+      const result = await submitDomainTrade<{ message: string }>('crossex', 'start',
+        requestId => writeTradeRequest('/api/crossex/start', { requestId, previewId: p.previewId, confirm: true, mode: 'fok', sessionScope },
+          { timeoutMs: 30000 }), { accepts: r => !!r?.message, sessionScope });
+      if (result.state !== 'cancelled') setBanner({ tone: 'info', text: result.state === 'submitted' ? result.value.message : '请按原编号核对 CrossEx 回执' });
+      await refresh();
+    } catch (err) { handleError(err, 'CrossEx 预览或提交失败'); }
+    finally { setBusySync(null); }
+  };
+
   const onSaveAutoRule = async () => {
     if (busyRef.current || !selectedRow || !state || ruleDraft.eventId !== selectedEventId) return;
     const checked = validateAutoRuleDraft(
@@ -397,12 +430,26 @@ export function useExDivArb(tab: ExDivTab, onExpired: () => void) {
     setBusySync('save-rule');
     setBanner(null);
     try {
+      const cross = state.cross;
+      const live = checked.payload.mode === 'live' && checked.payload.enabled;
+      if (live) {
+        if (!route || !cross?.uid || !cross.binding) return setBanner({ tone: 'warning', text: '需要匹配 CrossEx 在售组合和专户' });
+        const { legA, legB } = route.pair;
+        const ok = await confirm('专户 ' + cross.uid + ' · ' + legA.symbol + ' ' + legA.side + ' / ' + legB.symbol + ' ' + legB.side +
+          '，单批 $' + checked.payload.sliceNotionalUsd + '，总上限 $' + checked.payload.maxTotalNotionalUsd +
+          (balance ? '，含收盘净值配平。' : '，不授权配平。') +
+          (route.kind === 'carry' ? '提前 60 分钟退出。' : '按规则到时退出。') + '停用或删除规则会停止自动退出。',
+          { title: '授权 CrossEx 自动交易', confirmLabel: '确认授权', tone: 'danger' });
+        if (!ok || !isAlive() || seqAtSave !== ruleDraftSeqRef.current) return;
+      }
       const res = await submitDomainTrade<ExDivAutoRule>(
         'exdiv-arb',
         'auto-rule',
         requestId => writeTradeRequest('/api/exdiv-arb/auto-rules', {
           requestId,
-          rule: checked.payload,
+          rule: { ...checked.payload, ...(live ? { crossAuthorization: {
+            route: route!.key, balance, binding: cross!.binding, revision: state.settings.revision,
+          } } : {}) },
         }),
         { accepts: r => Boolean(r?.id) },
       );
@@ -823,7 +870,7 @@ export function useExDivArb(tab: ExDivTab, onExpired: () => void) {
     try {
       if (checked.payload.mode === 'live' && state.settings.mode !== 'live') {
         const ok = await confirm(
-          '切换为「实盘」后，页面手动实盘确认与已启用的实盘自动规则将向交易所发送真实资金委托。确认开启？',
+          '实盘委托仅经 CrossEx 发送。更改设置后自动开仓及收盘配平授权会失效，需重新核对。确认开启？',
           {
             title: '切换到实盘模式',
             confirmLabel: '确认切换实盘',
@@ -956,6 +1003,7 @@ export function useExDivArb(tab: ExDivTab, onExpired: () => void) {
     banner,
     busyKey,
     busy: busyKey !== null,
+    candidates, route, balance, choose, onCrossPreview,
     // Tab 1 & Koru Rebalance
     filteredEvents,
     pathFilter,

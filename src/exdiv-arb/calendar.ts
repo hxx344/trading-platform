@@ -162,7 +162,7 @@ export function applyExemption(event: ExDivEvent, exempt: ReadonlySet<string>): 
 export function autoEntryTerms(event: ExDivEvent): string {
   const { path, exDate, cutoffUtcMs, leg1, leg2, binanceDividendUsd } = event;
   const leg = (l: typeof leg1) => [l.venue, l.symbol, l.openSide, l.notionalRatio, l.dividendUsd];
-  return JSON.stringify([path, exDate, cutoffUtcMs, leg(leg1), leg(leg2), binanceDividendUsd]);
+  return JSON.stringify([path, exDate, cutoffUtcMs, leg(leg1), leg(leg2), binanceDividendUsd, ...(event.crossTerms ? [event.crossTerms] : [])]);
 }
 
 export function normalizeVenueSymbol(venue: ExDivVenue, raw: string, label: string): string {
@@ -188,6 +188,11 @@ export function parseEventInput(
     throw new ContractError(400, 'invalid_event', '事件参数须为对象');
   }
   const body = raw as Partial<ExDivEventInput>;
+  const terms = body.crossTerms;
+  if (terms !== undefined && (!terms || typeof terms.confirmed !== 'boolean' || typeof terms.bybitExempt !== 'boolean'
+    || [terms.gateS, terms.gateT].some(v => v !== undefined && (!Number.isFinite(v) || v <= 0 || v > 1000)))) {
+    throw new ContractError(400, 'invalid_dividend', '请核实本期公告与 Gate 结算金额');
+  }
   const path = body.path;
   if (path !== 'A' && path !== 'B' && path !== 'C') {
     throw new ContractError(400, 'invalid_path', '套利路径须为 A、B 或 C');
@@ -271,6 +276,8 @@ export function parseEventInput(
     path,
     name,
     issuer,
+    ...(terms ? { crossTerms: { confirmed: terms.confirmed, bybitExempt: terms.bybitExempt,
+      gateS: terms.gateS, gateT: terms.gateT } } : {}),
     exDate,
     cutoffUtcMs,
     ...(binanceDividendUsd !== undefined ? { binanceDividendUsd } : {}),

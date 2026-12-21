@@ -9,7 +9,7 @@ import type { AccountBalanceSnapshot } from '../src/connector.ts';
 import { createExDivAccounts } from '../src/exdiv-arb/accounts.ts';
 import { computeNyCutoffUtcMs } from '../src/exdiv-arb/calendar.ts';
 import {
-  createExDivEngine, type ExDivBinanceAdapter, type LegFillOutcome,
+  createExDivReplay as createExDivEngine, type ExDivBinanceAdapter, type LegFillOutcome,
 } from '../src/exdiv-arb/executor.ts';
 import type { HlXyzClient } from '../src/exdiv-arb/hl-xyz-client.ts';
 import { exdivArbHttp, exdivArbTradeRequests } from '../src/exdiv-arb/http.ts';

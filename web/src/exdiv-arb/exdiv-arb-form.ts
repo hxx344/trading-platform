@@ -255,6 +255,10 @@ export function filterAndSortEvents(
 }
 
 export interface EventDraft {
+  confirmed?: boolean;
+  bybitExempt?: boolean;
+  gateS?: string;
+  gateT?: string;
   id?: string;
   path: ExDivPath;
   name: string;
@@ -361,6 +365,10 @@ export function validateEventDraft(draft: EventDraft): { ok: true; payload: ExDi
   if (draft.path === 'C' && Math.abs(ratio.value - 1) > 0.25) {
     return { ok: false, error: '路径 C 跨所同标的套利对冲比例须在 0.75–1.25 之间' };
   }
+  const gateS = draft.gateS?.trim() ? Number(draft.gateS) : undefined;
+  const gateT = draft.gateT?.trim() ? Number(draft.gateT) : undefined;
+  if ([gateS, gateT].some(v => v !== undefined && !(v > 0 && v <= 1000)))
+    return { ok: false, error: 'Gate 每股净入账须为正数，未核实请留空' };
   const leg2OpenSide: ExDivSide = draft.path === 'B' ? 'short' : draft.path === 'C' ? 'long' : draft.leg2OpenSide;
   return {
     ok: true,
@@ -370,6 +378,9 @@ export function validateEventDraft(draft: EventDraft): { ok: true; payload: ExDi
       name,
       issuer: draft.issuer.trim(),
       exDate,
+      ...(draft.path !== 'C' && (draft.confirmed || draft.bybitExempt || gateS || gateT) ? {
+        crossTerms: { confirmed: !!draft.confirmed, bybitExempt: !!draft.bybitExempt, gateS, gateT },
+      } : {}),
       leg1Symbol: leg1Norm,
       leg1DividendUsd: d1.value,
       ...(bn.value !== undefined ? { binanceDividendUsd: bn.value } : {}),
@@ -470,6 +481,10 @@ export function validateAutoRuleDraft(
 }
 
 export interface SettingsDraft {
+  crossFeeBp: string;
+  stressBp: string;
+  minRewardRisk: string;
+  rebalanceBudgetBp: string;
   revision: number;
   mode: ExDivMode;
   binanceSource: ExDivBinanceSource;
@@ -488,6 +503,10 @@ export interface SettingsDraft {
 
 export function settingsToDraft(settings: ExDivSettings): SettingsDraft {
   return {
+    crossFeeBp: String(settings.crossFeeBp ?? 7.5),
+    stressBp: String(settings.stressBp ?? 30),
+    minRewardRisk: String(settings.minRewardRisk ?? 1),
+    rebalanceBudgetBp: String(settings.rebalanceBudgetBp ?? 5),
     revision: settings.revision,
     mode: settings.mode,
     binanceSource: settings.binanceSource,
@@ -508,6 +527,14 @@ export function validateSettingsDraft(draft: SettingsDraft): {
   ok: true;
   payload: Omit<ExDivSettings, 'revision' | 'updatedAt'>;
 } | { ok: false; error: string } {
+  const crossFeeBp = parseStrictFinite(draft.crossFeeBp, 0, 100, 'CrossEx 单边费率（bp）');
+  if (!crossFeeBp.ok) return crossFeeBp;
+  const stressBp = parseStrictFinite(draft.stressBp, 1, 5000, '失败额外损失（bp）');
+  if (!stressBp.ok) return stressBp;
+  const minRewardRisk = parseStrictFinite(draft.minRewardRisk, 0, 100, '最低净盈亏比');
+  if (!minRewardRisk.ok) return minRewardRisk;
+  const rebalanceBudgetBp = parseStrictFinite(draft.rebalanceBudgetBp, 0, 500, '双空调仓预算（bp）');
+  if (!rebalanceBudgetBp.ok) return rebalanceBudgetBp;
   const defaultNotionalUsd = parseStrictFinite(draft.defaultNotionalUsd, 10, 100_000, '默认参考名义金额');
   if (!defaultNotionalUsd.ok) return defaultNotionalUsd;
   const maxSingleNotionalUsd = parseStrictFinite(draft.maxSingleNotionalUsd, 10, 200_000, '单次最大名义金额');
@@ -530,6 +557,10 @@ export function validateSettingsDraft(draft: SettingsDraft): {
     ok: true,
     payload: {
       mode: draft.mode,
+      crossFeeBp: crossFeeBp.value,
+      stressBp: stressBp.value,
+      minRewardRisk: minRewardRisk.value,
+      rebalanceBudgetBp: rebalanceBudgetBp.value,
       binanceSource: draft.binanceSource,
       defaultNotionalUsd: defaultNotionalUsd.value,
       maxSingleNotionalUsd: maxSingleNotionalUsd.value,

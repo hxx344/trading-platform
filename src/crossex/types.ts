@@ -28,6 +28,8 @@ export interface LegSpec {
   side: LegSide;
 }
 export interface PairConfig {
+  /** 仅由除息执行桥在解析计划后写入。实际按每股净值而非盘口名义对冲。 */
+  navQtyRatio?: string;
   id: string;
   label?: string;
   legA: LegSpec;
@@ -429,7 +431,23 @@ export interface CrossExClient {
   proveMissing(intent: Intent, sentAt: number, watch?: EvidenceWatch): Promise<void>;
   setLeverage(venue: Venue, leverage: string, symbol?: string): Promise<void>;
 }
+export interface DividendMandate {
+  eventId: string;
+  route: string;
+  terms: string;
+  revision: number;
+  binding: string;
+  balance: boolean;
+  navQtyRatio?: string;
+  token?: string;
+  parentId: string | null;
+  deadline: number;
+  exitAt: number;
+  budget: number;
+  cumulative: number;
+}
 export interface Plan {
+  dividendMandate?: DividendMandate;
   korea?: KoreaRules;
   mode?: 'fok' | MakerMode;
   makerLeg?: MakerLeg;

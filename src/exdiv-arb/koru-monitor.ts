@@ -342,7 +342,7 @@ export function isValidKoruHoldingsSnapshot(raw: unknown): raw is KoruHoldingsSn
     && typeof obj.fetchedAt === 'number' && Number.isFinite(obj.fetchedAt) && obj.fetchedAt > 0;
 }
 
-async function readBoundedText(response: Response, maxBytes: number): Promise<string> {
+export async function readBoundedText(response: Response, maxBytes: number): Promise<string> {
   const headerLen = response.headers?.get?.('content-length');
   if (headerLen) {
     const parsedLen = Number(headerLen);

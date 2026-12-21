@@ -9,7 +9,7 @@ import { addressOf } from '../src/core/secp256k1.ts';
 import { autoEntryTerms } from '../src/exdiv-arb/calendar.ts';
 import { createExDivAccounts, EXDIV_HL_ACCOUNT_FILE } from '../src/exdiv-arb/accounts.ts';
 import {
-  createDefaultBinanceAdapter, createExDivEngine, floorStep, roundTick, type ExDivBinanceAdapter, type LegFillOutcome,
+  createDefaultBinanceAdapter, createExDivReplay as createExDivEngine, floorStep, roundTick, type ExDivBinanceAdapter, type LegFillOutcome,
 } from '../src/exdiv-arb/executor.ts';
 import { createHlXyzClient, formatHlPrice, formatHlSize, type HlXyzClient } from '../src/exdiv-arb/hl-xyz-client.ts';
 import { exdivArbHttp, exdivArbTradeRequests } from '../src/exdiv-arb/http.ts';
@@ -776,7 +776,7 @@ function liveHarness(t: TestContext, fetchImpl?: Parameters<typeof createDefault
   };
   const checks = { conflicts: [] as string[], onRead: () => {} };
   const start = () => createExDivEngine({
-    store, feed, accounts, hlClient, now, ...(fetchImpl ? { fetchImpl } : { binanceAdapter }),
+    store, feed, accounts, hlClient, now, binanceAdapter: fetchImpl ? createDefaultBinanceAdapter(fetchImpl, now) : binanceAdapter,
     externalOilConflicts: () => checks.conflicts,
     async remoteOilConflicts() { checks.onRead(); return []; },
   });
@@ -3287,57 +3287,12 @@ test('#48 P0-3: reconcilePosition 异步查仓期间发生 L205 冲突、持仓�
   assert.equal(h.store.getJob(attn.job.id)?.legs[0]?.status, 'uncertain');
 });
 
-test('#48 P1-6: remoteOilConflicts 改读全量未过滤 Binance account() 且瞬态 503 不毒化 trade_requests', async t => {
-  const dir = mkdtempSync(join(tmpdir(), 'tp-exdiv-p16-'));
-  const clock = Date.UTC(2026, 11, 28, 22, 0, 0);
-  let failRemotePosition = true;
-  let remotePositions: unknown[] = [];
-
-  const fetchImpl = (async (urlRaw: string | URL) => {
-    const url = String(urlRaw);
-    if (url.includes('/fapi/v1/exchangeInfo')) {
-      return new Response(JSON.stringify({
-        symbols: [{
-          symbol: 'AAAUSDT', status: 'BREAK', // 非 TRADING 合约，过滤版 nativePositions 会漏掉，未过滤 account() 必能检出
-          filters: [
-            { filterType: 'LOT_SIZE', stepSize: '0.01', minQty: '0.01' },
-            { filterType: 'PRICE_FILTER', tickSize: '0.01' },
-            { filterType: 'MIN_NOTIONAL', notional: '5' },
-          ],
-        }, {
-          symbol: 'BBBUSDT', status: 'TRADING',
-          filters: [
-            { filterType: 'LOT_SIZE', stepSize: '0.01', minQty: '0.01' },
-            { filterType: 'PRICE_FILTER', tickSize: '0.01' },
-            { filterType: 'MIN_NOTIONAL', notional: '5' },
-          ],
-        }],
-      }), { status: 200 });
-    }
-    if (url.includes('/fapi/v1/fundingInfo')) return new Response(JSON.stringify([]), { status: 200 });
-    if (url.includes('/fapi/v1/depth')) return new Response(JSON.stringify({ bids: [['25', '500']], asks: [['25.01', '500']], E: clock }), { status: 200 });
-    if (url.includes('/fapi/v1/premiumIndex')) {
-      return new Response(JSON.stringify({ markPrice: '25', indexPrice: '25', lastFundingRate: '0', nextFundingTime: clock + 3_600_000, time: clock }), { status: 200 });
-    }
-    if (url.includes('/fapi/v1/ticker/24hr')) return new Response(JSON.stringify({ quoteVolume: '50000000' }), { status: 200 });
-    if (url.includes('/api/v3/account')) return new Response(JSON.stringify({ uid: 123456 }), { status: 200 });
-    if (url.includes('/fapi/v1/accountConfig') || url.includes('/fapi/v1/positionSide/dual')) {
-      return new Response(JSON.stringify({ dualSidePosition: false, canTrade: true }), { status: 200 });
-    }
-    if (url.includes('/fapi/v3/positionRisk') || url.includes('/fapi/v2/positionRisk')) {
-      if (failRemotePosition) return new Response('upstream 502', { status: 502 });
-      const symParam = new URL(url).searchParams.get('symbol');
-      const filtered = symParam
-        ? (remotePositions as { symbol?: string }[]).filter(r => r.symbol === symParam)
-        : remotePositions;
-      return new Response(JSON.stringify(filtered), { status: 200 });
-    }
-    if (url.includes('/fapi/v1/openOrders') || url.includes('/fapi/v1/openAlgoOrders')) {
-      return new Response(JSON.stringify([]), { status: 200 });
-    }
-    return new Response(JSON.stringify({}), { status: 200 });
-  }) as typeof fetch;
-
+test('#48 P1-6: 正式服务在远端异常或无冲突时均禁止原生实盘，不触发远端请求', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'exdiv-cross-only-'));
+  const clock = Date.parse('2026-12-21T00:00:00Z');
+  const signal = new AbortController().signal;
+  let reads = 0;
+  const fetchImpl = async () => { reads++; throw Error('不应访问原生交易所'); };
   const svc = openExDivArb({
     dataDir: dir,
     oilBinanceBinding: { ...OIL_BINDING, accountId: '123456' },
@@ -3359,39 +3314,10 @@ test('#48 P1-6: remoteOilConflicts 改读全量未过滤 Binance account() 且�
     leg1Symbol: 'AAAUSDT', leg1DividendUsd: 1, leg2Symbol: 'BBBUSDT', leg2DividendUsd: 0, hedgeRatio: 1,
   });
 
-  // 1. 远端 Binance 502 读错：返回 503 l205_store_unavailable，严禁压成 409 或毒化 trade_requests
-  await assert.rejects(
-    eng.previewOpen({ eventId: 'ev-p16', notionalLeg1Usd: 250 }, signal),
-    (err: unknown) => err instanceof ContractError && err.status === 503 && err.code === 'l205_store_unavailable',
-  );
-
-  // 2. 先在远端恢复且无冲突下生成预览，再在 confirm 时注入远端 502 -> 返回 503 且不写 rejected，原 requestId 恢复后可正常成交
-  failRemotePosition = false;
-  const prv = await eng.previewOpen({ eventId: 'ev-p16', notionalLeg1Usd: 250 }, signal);
-  failRemotePosition = true;
-  const reqId = 'p16-retry-same-req';
-  await assert.rejects(
-    eng.executeOpen({ requestId: reqId, previewId: prv.previewId, confirmUnverifiedExemption: true }, reqId, 's1', signal),
-    (err: unknown) => err instanceof ContractError && err.status === 503 && err.code === 'l205_store_unavailable',
-  );
-  assert.equal(eng.tradeRequest(reqId, 's1'), null, '503 瞬态错不得毒化 trade_requests');
-
-  // 3. 远端存在非 TRADING 的 AAAUSDT 仓位 -> 必须被未过滤 account() 拦为 409 l205_conflict
-  failRemotePosition = false;
-  remotePositions = [{ symbol: 'AAAUSDT', marginAsset: 'USDT', positionAmt: '-5', positionSide: 'BOTH' }];
-  await assert.rejects(
-    eng.previewOpen({ eventId: 'ev-p16', notionalLeg1Usd: 250 }, signal),
-    (err: unknown) => err instanceof ContractError && err.status === 409 && err.code === 'l205_conflict',
-  );
-
-  // 4. 清除冲突后，使用同一 reqId 重新确认预览可成功落单
-  remotePositions = [];
-  const prv2 = await eng.previewOpen({ eventId: 'ev-p16', notionalLeg1Usd: 250 }, signal);
-  const done = await eng.executeOpen(
-    { requestId: reqId, previewId: prv2.previewId, confirmUnverifiedExemption: true },
-    reqId, 's1', signal,
-  ) as { position: ExDivPosition };
-  assert.equal(done.position.status, 'open');
+  await assert.rejects(eng.previewOpen({ eventId: 'ev-p16', notionalLeg1Usd: 250 }, signal),
+    (err: unknown) => err instanceof ContractError && err.code === 'crossex_only');
+  await assert.rejects(eng.previewRebalance({}, signal), (err: unknown) => err instanceof ContractError && err.code === 'crossex_only');
+  assert.equal(reads, 0);
 });
 
 test('#48 P1-7: 校验 LOT_SIZE.minQty、做空按保护限价校验 minNotional、分批平仓 floorStep===0 拒单不放大全平', async t => {

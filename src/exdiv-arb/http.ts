@@ -1,6 +1,7 @@
 // 除息套利 HTTP 路由与编号交易回执读取器（/api/exdiv-arb/*；docs/exdiv-arb.md、docs/mcp.md）。
 // - GET /api/exdiv-arb/state 允许 portfolio 只读令牌访问（stateView({ readonly: true }) 跳过写恢复，0 外网请求、0 库写入，经白名单投影脱敏）；
 // - 其余读路由与全部写/凭据路由仅限已登录网页会话（只读令牌返回 403）。
+import { sessionScope } from '../crossex/service.ts';
 import { ContractError, exactKeys } from '../contracts.ts';
 import type { ModuleHttp, ModuleJsonReply, ModuleRequest, ModuleRoute } from '../module-routes.ts';
 import { readTokenExDivStateView } from '../read-token.ts';
@@ -93,7 +94,7 @@ export function exdivArbHttp(engine: ExDivEngine | undefined, degradedReason: st
       route('GET', `${basePath}/state`, (active, request) => ok(
         request.access === 'read-token'
           ? readTokenExDivStateView(active.stateView({ readonly: true }))
-          : active.stateView(),
+          : { ...active.stateView(), crossSession: sessionScope(request.sessionId) },
       ), { allowReadToken: true }),
       route('POST', `${basePath}/refresh`, async (active, request) => ok(await active.refreshQuotes(request.signal))),
       route('POST', `${basePath}/settings`, async (active, request) => {
@@ -114,6 +115,13 @@ export function exdivArbHttp(engine: ExDivEngine | undefined, degradedReason: st
         return ok(active.saveAutoRule(body.rule, requestId, sessionId));
       }),
       route('POST', autoRuleDeletePath, (active, request) => ok(active.deleteAutoRule(request.params[0]!))),
+      route('POST', `${basePath}/preview/cross`, async (active, request) => {
+        const actor = requireSession(request);
+        const body = exactKeys(await request.readJson({ maxBytes: MAX_JSON_BYTES }),
+          ['route', 'balance', 'eventId', 'binding', 'revision', 'terms']);
+        if (!active.cross) throw new ContractError(409, 'crossex_only', 'CrossEx 未启用');
+        return ok(await active.cross.preview(body, actor));
+      }),
       route('POST', `${basePath}/preview/open`, async (active, request) => {
         const body = await request.readJson({ maxBytes: MAX_JSON_BYTES });
         return ok(await active.previewOpen(body, request.signal));

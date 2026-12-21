@@ -45,7 +45,7 @@ export function ExDivSettingsTab({
     <div className="exdiv-stack">
       <section className="panel">
         <div className="panel-heading">
-          <h2><SlidersHorizontal size={15} aria-hidden="true" /> 运行模式、Binance 来源与风控参数</h2>
+          <h2><SlidersHorizontal size={15} aria-hidden="true" /> CrossEx 实盘与风控参数</h2>
         </div>
         <div className="exdiv-card-body">
           {settingsDirty && serverSettings.revision > settingsDraft.revision ? (
@@ -69,11 +69,11 @@ export function ExDivSettingsTab({
               >
                 <option value="monitor">仅监控与测算</option>
                 <option value="shadow">Shadow 模拟盘</option>
-                <option value="live">实盘（真实双腿下单）</option>
+                <option value="live">实盘（仅 CrossEx）</option>
               </select>
             </label>
             <label className="exdiv-field">
-              <span>Binance 账户来源</span>
+              <span>旧仓核对来源（只读）</span>
               <select
                 value={settingsDraft.binanceSource}
                 onChange={e => patchDraft({ binanceSource: e.target.value as ExDivBinanceSource })}
@@ -99,11 +99,27 @@ export function ExDivSettingsTab({
               <input value={settingsDraft.maxQuoteAgeMs} onChange={e => patchDraft({ maxQuoteAgeMs: e.target.value })} />
             </label>
             <label className="exdiv-field">
-              <span>Binance Taker 费率（bp）</span>
+              <span>CrossEx 单边费率（bp）</span>
+              <input inputMode="decimal" value={settingsDraft.crossFeeBp} onChange={e => patchDraft({ crossFeeBp: e.target.value })} />
+            </label>
+            <label className="exdiv-field">
+              <span>失败额外损失（bp）</span>
+              <input inputMode="decimal" value={settingsDraft.stressBp} onChange={e => patchDraft({ stressBp: e.target.value })} />
+            </label>
+            <label className="exdiv-field">
+              <span>最低净盈亏比</span>
+              <input inputMode="decimal" value={settingsDraft.minRewardRisk} onChange={e => patchDraft({ minRewardRisk: e.target.value })} />
+            </label>
+            <label className="exdiv-field">
+              <span>双空调仓预算（bp）</span>
+              <input inputMode="decimal" value={settingsDraft.rebalanceBudgetBp} onChange={e => patchDraft({ rebalanceBudgetBp: e.target.value })} />
+            </label>
+            <label className="exdiv-field">
+              <span>模拟 Binance Taker 费率（bp）</span>
               <input value={settingsDraft.binanceTakerFeeBp} onChange={e => patchDraft({ binanceTakerFeeBp: e.target.value })} />
             </label>
             <label className="exdiv-field">
-              <span>Hyperliquid Taker 费率（bp）</span>
+              <span>模拟 Hyperliquid Taker 费率（bp）</span>
               <input value={settingsDraft.hlTakerFeeBp} onChange={e => patchDraft({ hlTakerFeeBp: e.target.value })} />
             </label>
             <label className="exdiv-field">
@@ -140,6 +156,7 @@ export function ExDivSettingsTab({
         </div>
       </section>
 
+      <details className="panel exdiv-card-body"><summary>旧账户核对与凭据管理 · 不用于新单</summary>
       <div className="exdiv-two-col">
         <section className="panel">
           <div className="panel-heading">
@@ -218,7 +235,7 @@ export function ExDivSettingsTab({
             </div>
           </div>
         </section>
-      </div>
+      </div></details>
     </div>
   );
 }

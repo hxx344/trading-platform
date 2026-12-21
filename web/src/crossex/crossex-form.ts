@@ -41,6 +41,10 @@ export const STATE_PATH = (short: ShortVenue, history = true, pair?: PairConfig)
 // Exact matches only. A proxy's response may contain reflected input. Keep only our own hint
 // until submitDomainTrade resolves this specific original as rejected.
 const refusalHints = new Map([
+  ...[
+    '除息实仓不能与普通任务混合开仓', '除息服务不可用', '除息任务归属已变化', '净值配平仅能由除息计划授权', '收盘配平授权或时段失效',
+    '等待收盘净值', '收盘净值已变化', '除息授权不可用或已执行',
+  ].map((s): [string, string] => [s, s + '。']),
   [READ_ONLY_MARKET, '当前组合仅供查看行情，未开放交易。'],
   ['对冲条件已变化', '对冲条件已变化，请重新核对盘口与剩余持仓。'],
   ['账户连接版本已变化，请刷新后重新确认', '连接已更新，请刷新并重新确认账户。'],
@@ -455,7 +459,7 @@ export function confirmedRefusal(requestId: string, hint: string | undefined, er
   return hint && error instanceof Error && error.message === '原请求 ' + requestId + ' 已被拒绝，未派发。'
     ? error.message + hint : null;
 }
-export type Draft = Omit<Plan, 'intervalSec' | 'mode' | 'makerLeg' | 'korea'> & {
+export type Draft = Omit<Plan, 'dividendMandate' | 'intervalSec' | 'mode' | 'makerLeg' | 'korea'> & {
   conditions?: Partial<Record<keyof NonNullable<Plan['korea']>, string>>;
   mode: NonNullable<Plan['mode']>;
   makerLeg: MakerLeg;

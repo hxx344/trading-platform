@@ -25,6 +25,7 @@ const BALANCE_REDUCE = /^koru-br-/;
 const BALANCE_HEDGE = /^koru-bh-/;
 
 export interface Runtime {
+  checkDividend?: (plan: Job['plan'], market: import('./market.ts').Market, account: Account) => void;
   link?: MakerLink;
   prepareMaker?: () => Promise<void>;
   book: Book;

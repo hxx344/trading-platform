@@ -102,7 +102,7 @@ export function ExDivDeskTab({
     <div className="exdiv-two-col">
       <section className="panel">
         <div className="panel-heading">
-          <h2><ArrowLeftRight size={15} aria-hidden="true" /> 手动双腿预览与提交</h2>
+          <h2><ArrowLeftRight size={15} aria-hidden="true" /> 模拟盘预览与提交</h2>
         </div>
         <div className="exdiv-card-body">
           <label className="exdiv-field">
@@ -141,7 +141,7 @@ export function ExDivDeskTab({
               <span>执行模式</span>
               <select value={openMode} onChange={e => onOpenModeChange(e.target.value as 'shadow' | 'live')}>
                 <option value="shadow">Shadow 模拟盘（零真实下单）</option>
-                <option value="live">实盘（真实双腿 IOC）</option>
+
               </select>
             </label>
           </div>
@@ -208,7 +208,7 @@ export function ExDivDeskTab({
                 onChange={e => patchRule({ mode: e.target.value as 'shadow' | 'live' })}
               >
                 <option value="shadow">Shadow 模拟盘</option>
-                <option value="live">实盘</option>
+                <option value="live">实盘 · 仅 CrossEx</option>
               </select>
             </label>
             <label className="exdiv-field">

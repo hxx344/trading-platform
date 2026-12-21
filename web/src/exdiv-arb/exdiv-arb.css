@@ -104,3 +104,16 @@ table.exdiv-opportunities{table-layout:fixed;min-width:1120px}
   .exdiv-koru-grid{grid-template-columns:minmax(0,1fr)}
   .exdiv-field input,.exdiv-field select{font-size:16px;min-height:38px}
 }
+.exdiv-cross{min-width:0;overflow:hidden}
+.exdiv-cross-head,.exdiv-cross-job{display:flex;flex-wrap:wrap;align-items:center;gap:12px}
+.exdiv-cross-head .exdiv-field{flex:1 1 360px;min-width:0}
+.exdiv-cross-head select{width:100%;max-width:100%}
+.exdiv-cross-job{padding:12px 16px;background:var(--accent-subtle);font-size:.8125rem;overflow-wrap:anywhere}
+.exdiv-cross-metrics{display:grid;grid-template-columns:2fr repeat(4,1fr);gap:14px;background:var(--surface-1);border:1px solid var(--surface-4);border-radius:var(--radius-sm);padding:14px}
+.exdiv-cross-metrics span,.exdiv-cross-info,.exdiv-cross .muted{color:var(--text-secondary);font-size:.78rem;line-height:1.65}
+.exdiv-cross-metrics b{display:block;font-variant-numeric:tabular-nums;font-size:1rem;overflow-wrap:anywhere}
+.exdiv-cross-metrics div:first-child b{font-size:.875rem}
+.exdiv-cross-info{display:grid;gap:4px;overflow-wrap:anywhere}
+.exdiv-cross .exdiv-table :is(th,td){white-space:nowrap;padding:9px 12px;font-variant-numeric:tabular-nums;font-size:.78rem}
+.exdiv-cross tr.is-current td{background:var(--accent-subtle)}
+@media(max-width:960px){.exdiv-cross-metrics{grid-template-columns:repeat(2,minmax(0,1fr))}.exdiv-cross-metrics div:first-child{grid-column:1/-1}}

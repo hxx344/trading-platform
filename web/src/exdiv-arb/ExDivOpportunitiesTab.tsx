@@ -60,7 +60,11 @@ export function ExDivOpportunitiesTab({
   showEventForm, onToggleEventForm, onCloseEventForm, eventDraft, onEventDraftChange,
   busy, pollBlocked, onSaveEvent, onSelectEventForDesk, onEditEvent, onDeleteEvent,
 }: ExDivOpportunitiesTabProps) {
-  const patchEvent = (patch: Partial<EventDraft>) => onEventDraftChange(d => ({ ...d, ...patch }));
+  const patchEvent = (patch: Partial<EventDraft>) => onEventDraftChange(d => ({
+    ...d, ...('exDate' in patch || 'leg1Symbol' in patch || 'leg2Symbol' in patch
+      ? { confirmed: false, bybitExempt: false, gateS: '', gateT: '' } :
+      'leg1DividendUsd' in patch || 'leg2DividendUsd' in patch || 'gateS' in patch || 'gateT' in patch ? { confirmed: false } : {}), ...patch,
+  }));
 
   return (
     <div className="exdiv-stack">
@@ -86,7 +90,7 @@ export function ExDivOpportunitiesTab({
       ) : null}
       <section className="panel">
         <div className="panel-heading">
-          <h2><ArrowLeftRight size={15} aria-hidden="true" /> 除息套利机会榜（参考 Leg 1 ${defaultNotionalUsd}）</h2>
+          <h2><ArrowLeftRight size={15} aria-hidden="true" /> 除息日历与模拟测算（参考 Leg 1 ${defaultNotionalUsd}）</h2>
           <div className="exdiv-toolbar">
             <div className="exdiv-filter-group" role="group" aria-label="按路径筛选">
               {(['ALL', 'B', 'C', 'A'] as const).map(p => (
@@ -139,7 +143,7 @@ export function ExDivOpportunitiesTab({
                     const nextPath = e.target.value as ExDivPath;
                     onEventDraftChange(d => ({
                       ...d,
-                      path: nextPath,
+                      path: nextPath, confirmed: false, bybitExempt: false, gateS: '', gateT: '',
                       binanceDividendUsd: '',
                       leg1DividendUsd: '',
                       leg2DividendUsd: '0',
@@ -174,6 +178,16 @@ export function ExDivOpportunitiesTab({
                 <span>{eventDraft.path === 'C' ? '参考金额或估算下限（USD/股）' : 'Leg 1 预计每股分红（USD）'}</span>
                 <input value={eventDraft.leg1DividendUsd} onChange={e => patchEvent({ leg1DividendUsd: e.target.value })} placeholder="0.085" />
               </label>
+              {eventDraft.path === 'B' && [eventDraft.leg1Symbol, eventDraft.leg2Symbol].sort().join().toUpperCase() === 'SQQQUSDT,TQQQUSDT' ? <>
+                <label className="exdiv-field"><span>Gate SQQQ 净入账（USD/股）</span>
+                  <input inputMode="decimal" placeholder="待核留空" value={eventDraft.gateS ?? ''} onChange={e => patchEvent({ gateS: e.target.value })} /></label>
+                <label className="exdiv-field"><span>Gate TQQQ 净入账（USD/股）</span>
+                  <input inputMode="decimal" placeholder="待核留空" value={eventDraft.gateT ?? ''} onChange={e => patchEvent({ gateT: e.target.value })} /></label>
+                <label className="exdiv-check-inline"><input type="checkbox" checked={!!eventDraft.bybitExempt}
+                  onChange={e => patchEvent({ bybitExempt: e.target.checked })} />已核实本期 Bybit 两只合约均豁免</label>
+              </> : null}
+              {eventDraft.path !== 'C' ? <label className="exdiv-check-inline"><input type="checkbox" checked={!!eventDraft.confirmed}
+                onChange={e => patchEvent({ confirmed: e.target.checked })} />已核实本期派息金额与所选市场结算条款</label> : null}
               {eventDraft.path === 'C' ? (
                 <label className="exdiv-field">
                   <span>币安公告金额（USD/股）</span>

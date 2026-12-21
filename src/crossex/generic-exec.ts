@@ -449,6 +449,10 @@ export async function executePairBatch(runtime: Runtime): Promise<{ retryAfterMs
     try {
       requireJobWindow(book.state.job, now());
       requirePlan(book.state, account, job.plan, now(), job.done, job.startOwned ?? '0');
+      if (job.plan.dividendMandate) {
+        if (!runtime.checkDividend || (opening && !new D(job.done).isZero())) throw conflict('除息授权不可用或已执行');
+        runtime.checkDividend(job.plan, freshMarket, account);
+      }
     } catch (error) {
       book.update(s => {
         s.inBatch = false;
@@ -613,6 +617,7 @@ export async function executePairBatch(runtime: Runtime): Promise<{ retryAfterMs
         }
         requireJobWindow(book.state.job!, now());
         requirePlan(book.state, account, job.plan, now(), job.done, job.startOwned ?? '0');
+        if (job.plan.dividendMandate) runtime.checkDividend!(job.plan, freshMarket, account);
         if (now() >= pricing.expiresAt || market.isBookCurrent?.(freshMarket.gate) === false
           || market.isBookCurrent?.(freshMarket.short) === false) throw conflict('首腿发送条件失效');
       }, {

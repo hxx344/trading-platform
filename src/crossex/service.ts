@@ -56,7 +56,7 @@ import {
   assertRebalancePreviewReady,
   buildRebalanceView,
   computeRebalanceMetrics,
-  emptyRebalanceState,
+  closeWindow, emptyRebalanceState,
   executeRebalance,
   isDueAutoRebalance,
   MAX_CONSECUTIVE_ZERO_FILLS,
@@ -147,7 +147,7 @@ function compareDesc<T extends { at: number; id: string; venue: Venue }>(a: T, b
 }
 
 const fingerprint = ({ key, secret }: Credentials) => digest(JSON.stringify([key, secret]));
-const sessionScope = (subject: string) => digest('crossex:page:' + subject);
+export const sessionScope = (subject: string) => digest('crossex:page:' + subject);
 const reason = (error: unknown) => error instanceof Error && /^(CrossEx|请先在 CrossEx|同一 CrossEx|持仓与实时杠杆)/.test(error.message)
   ? error.message : 'CrossEx 请求失败，请核对账户、权限与网络';
 const options = {
@@ -177,6 +177,10 @@ export interface CrossExL205Snapshot {
   readonly reason: string | null;
 }
 export interface ServiceOptions {
+  dividendDesk?: () => {
+    check(plan: Job['plan'], quotes?: import('./market.ts').Market, account?: Account): void;
+    reset(plan: Job['plan']): string;
+  } | undefined;
   notifyOnce?: (key: string, text: string) => void;
   dir: string;
   assertWriter: () => void;
@@ -219,7 +223,7 @@ export interface CrossExLocalSnapshot {
   readonly notice: string | null;
 }
 
-export function openCrossEx({ dir, assertWriter, now = Date.now, market = createMarket(), clientFactory = createClient, holdLocks = holdAccountLocks, pause, checkL205, notifyOnce }: ServiceOptions) {
+export function openCrossEx({ dividendDesk, dir, assertWriter, now = Date.now, market = createMarket(), clientFactory = createClient, holdLocks = holdAccountLocks, pause, checkL205, notifyOnce }: ServiceOptions) {
   const alerts = new Map<string, number>();
   const warn = (key: string, detail: string) => {
     if (!notifyOnce || (alerts.get(key) ?? 0) > now()) return;
@@ -353,7 +357,14 @@ export function openCrossEx({ dir, assertWriter, now = Date.now, market = create
   };
   const realPause = (ms: number) => (ms > 0 ? new Promise<void>(resolve => setTimeout(resolve, ms)) : Promise.resolve());
   const reads = privateReads(book);
+  function checkDividend(plan: Job['plan'], quotes?: import('./market.ts').Market, account?: Account) {
+    if (!plan.dividendMandate) return;
+    const desk = dividendDesk?.();
+    if (!desk) throw conflict('除息服务不可用');
+    desk.check(plan, quotes, account);
+  }
   const runtime: Runtime = {
+    checkDividend,
     book, market, client, now, reads,
     async prepareMaker() {
       const { job, bindingVersion, binding } = book.state;
@@ -617,11 +628,16 @@ export function openCrossEx({ dir, assertWriter, now = Date.now, market = create
     };
   }
 
-  async function preview(raw: unknown, subject: string): Promise<Preview> {
+  async function preview(raw: unknown, subject: string, mandate?: Job['plan']['dividendMandate']): Promise<Preview> {
     await ready;
     if (blocked() || active(book.state) || commanding || working) throw conflict('请先停止或核对当前任务');
     const revision = book.revision, plan = parsePlan(raw);
     const pair = resolvePair(plan);
+    if (mandate) {
+      plan.dividendMandate = mandate;
+      if (mandate.navQtyRatio) pair.navQtyRatio = mandate.navQtyRatio;
+      pair.id = 'exdiv';
+    }
     const isLegacyPair = isLegacyKoruPair(pair);
     const isLegacy = isLegacyExecution(plan);
     const [quotes, account] = await Promise.all([
@@ -629,6 +645,11 @@ export function openCrossEx({ dir, assertWriter, now = Date.now, market = create
       client(undefined, [pair.legA.symbol, pair.legB.symbol]).account(),
     ]);
     if (book.revision !== revision || commanding || working) throw conflict('账户或任务有变更，请重新预览');
+    if (mandate) {
+      plan.legALeverage = accountLevFor(account, pair.legA.symbol) ?? '1';
+      plan.legBLeverage = accountLevFor(account, pair.legB.symbol) ?? '1';
+      checkDividend(plan, quotes, account);
+    }
     requirePlan(book.state, account, plan, now());
     plan.capital = account.available;
     if (plan.action === 'close') {
@@ -645,7 +666,7 @@ export function openCrossEx({ dir, assertWriter, now = Date.now, market = create
     const pricing = isLegacy
       ? pricePlan(quotes, plan, now(), account, '0', base)
       : computePairPricing(quotes, plan, account, ownedMap, now(), '0');
-    if (pricing.errors.length && !pricing.waitForSpread) throw conflict(pricing.errors.join('；'));
+    if (pricing.errors.length && (mandate || !pricing.waitForSpread)) throw conflict(pricing.errors.join('；'));
     const view: Preview = { plan, pricing, account, previewId: randomUUID(), expiresAt: now() + 30_000 };
     for (const [id, item] of previews) if (item.subject === subject || item.view.expiresAt <= now()) previews.delete(id);
     if (previews.size >= 32) throw conflict('预览较多，请稍后重试');
@@ -1298,6 +1319,10 @@ export function openCrossEx({ dir, assertWriter, now = Date.now, market = create
             throw conflict('运行中或持仓非空时不能切换默认调仓组合');
           }
         }
+        if (s.job?.plan.dividendMandate?.navQtyRatio && !isFlat(s.owned, s.ownedBySymbol)) {
+          if (nextConfig.enabled || nextPair && pairKey(nextPair) !== pairKey(currentActivePair())) throw conflict('净值配平仅能由除息计划授权');
+          nextPair = undefined;
+        }
         if (nextPair || nextConfig.enabled) requireTradingPair(nextPair ?? currentActivePair());
         if (nextConfig.enabled && koreaPair(nextPair ?? currentActivePair()) &&
             (!s.binding || !nextPair || body.bindingVersion !== s.bindingVersion || body.revision !== book.revision)) {
@@ -1373,6 +1398,11 @@ export function openCrossEx({ dir, assertWriter, now = Date.now, market = create
           throw conflict('预览失效，请重新核对账户和计划');
         }
         if (s.leverage && item.view.plan.action !== 'close') throw conflict('杠杆变更结果待核对，暂不能开仓');
+        const mandate = item.view.plan.dividendMandate;
+        if (!mandate && item.view.plan.action === 'open' && s.job?.plan.dividendMandate && !isFlat(s.owned, s.ownedBySymbol))
+          throw conflict('除息实仓不能与普通任务混合开仓');
+        if (mandate && (s.job?.id ?? null) !== mandate.parentId) throw conflict('除息任务归属已变化');
+        checkDividend(item.view.plan);
         confirmMode(item.view.plan.mode);
         confirmMakerLeg(item.view.plan);
         connected();
@@ -1405,6 +1435,18 @@ export function openCrossEx({ dir, assertWriter, now = Date.now, market = create
           if (draft.rebalance?.config.enabled && draft.rebalance.authorization !== pairKey(pair)) {
             draft.rebalance.config.enabled = false;
             draft.notice = '已切换组合，自动调仓需重新确认';
+          }
+          if (mandate || draft.job?.plan.dividendMandate) {
+            const reb = draft.rebalance ?? emptyRebalanceState();
+            const continuing = mandate?.token && mandate.token === draft.job?.plan.dividendMandate?.token;
+            if (!continuing || item.view.plan.action === 'close') {
+              const enable = !!mandate?.balance && !!pair.navQtyRatio && item.view.plan.action === 'open';
+              reb.config = { ...emptyRebalanceState().config, enabled: enable, minDriftPct: 0.5,
+                minDeltaUsd: 5, slippageBps: Number(item.view.plan.slippageBps) };
+              reb.authorization = enable ? pairKey(pair) : undefined;
+              if (enable) reb.lastAutoNyDate = null;
+              draft.rebalance = reb;
+            }
           }
           draft.activePair = pair;
           const baseOwned = isLegacy ? draft.owned.GATE : new D(ownedQtyFor(draft, pair.legA.symbol)).abs().toFixed();
@@ -1616,7 +1658,7 @@ export function openCrossEx({ dir, assertWriter, now = Date.now, market = create
         try { await acquireRecoveryLock(); await refreshLeverage(); } catch { /* Only a matching read-back clears the hold. */ }
         nextCheck = now() + (held ? 30_000 : 3000);
       } else if (!active(book.state) && book.state.rebalance?.config.enabled && book.state.binding && held?.uid === book.state.binding.uid && !book.state.leverage && now() >= nextCheck) {
-        const autoPair = currentActivePair();
+        let autoPair = currentActivePair();
         try {
           requireTradingPair(autoPair);
           const reb = book.state.rebalance;
@@ -1627,9 +1669,16 @@ export function openCrossEx({ dir, assertWriter, now = Date.now, market = create
           const tNow = now();
           const cooled = !reb.cooldownUntil || tNow >= reb.cooldownUntil;
           const closeInfo = nyseMarketCloseInfo(tNow);
-          const inCloseWindow = closeInfo.isTradingDay && closeInfo.closeUtcMs !== null
-            && tNow >= closeInfo.closeUtcMs - reb.config.windowStartBeforeCloseMin * 60_000
-            && tNow <= closeInfo.closeUtcMs - reb.config.windowEndBeforeCloseMin * 60_000;
+          const inCloseWindow = closeWindow(autoPair, reb.config, tNow);
+          const resetTarget = () => {
+            const job = book.state.job;
+            if (!job || job.status !== 'completed' || job.plan.action !== 'open' || !job.plan.dividendMandate?.balance ||
+                !job.plan.pair || pairKey(job.plan.pair) !== pairKey(autoPair) || reb.authorization !== pairKey(autoPair) ||
+                !closeWindow(autoPair, reb.config, now())) throw conflict('收盘配平授权或时段失效');
+            const target = dividendDesk?.()?.reset(job.plan);
+            if (!target) throw conflict('等待收盘净值');
+            return target;
+          };
           const underZeroFillLimit = (reb.consecutiveZeroFills ?? 0) < MAX_CONSECUTIVE_ZERO_FILLS;
           const windowDue = cooled && underZeroFillLimit && (
             reb.config.mode === 'close'
@@ -1637,6 +1686,7 @@ export function openCrossEx({ dir, assertWriter, now = Date.now, market = create
               : (reb.lastAutoAt === null || tNow - reb.lastAutoAt >= reb.config.intervalMin * 60_000)
           );
           if (windowDue) {
+            if (autoPair.navQtyRatio) autoPair = { ...autoPair, navQtyRatio: resetTarget() };
             const autoRuntime: Runtime = {
               ...runtime,
               client: guard => client(guard, [autoPair.legA.symbol, autoPair.legB.symbol]),
@@ -1670,6 +1720,7 @@ export function openCrossEx({ dir, assertWriter, now = Date.now, market = create
               await executeRebalance(autoRuntime, autoPair, {
                 auto: true,
                 assertCanSend: () => {
+                  if (autoPair.navQtyRatio && resetTarget() !== autoPair.navQtyRatio) throw conflict('收盘净值已变化');
                   if (killFence !== autoFence || !book.state.rebalance?.config.enabled ||
                       (koreaPair(autoPair) && book.state.rebalance.authorization !== pairKey(autoPair))) {
                     throw conflict('自动调仓已停用或服务正在停止，拒绝发单');
@@ -2438,7 +2489,19 @@ export function openCrossEx({ dir, assertWriter, now = Date.now, market = create
   return {
     state, history, openingHistory, readonlyState, latestAccount, readCredentialsForReuse, l205Claims,
     catalog: (q: CatalogQuery) => catalogSvc.search(q),
-    preview, balancePreview, rebalancePreview, command, status, seal, tick, preemptInFlight,
+    async dividendFx() {
+      const binding = book.state.binding;
+      if (!binding || stopping || blocked()) return null;
+      const cached = latestAccount()?.account;
+      const acc = cached && now() - cached.at < 3000 ? cached : await client().account();
+      if (book.state.binding?.fingerprint !== binding.fingerprint || acc.uid !== binding.uid || !acc.assetPrices ||
+        acc.at > now() || now() - acc.at >= 6000) return null;
+      return { at: acc.at, assetPrices: acc.assetPrices, binding: book.state.bindingVersion };
+    },
+    dividendQuote: (leg: PairConfig['legA']) => market.readQuoteBySymbol?.(leg.symbol, leg.side, { dividend: true }),
+    previewDividend: preview,
+    preview: (raw: unknown, subject: string) => preview(raw, subject),
+    balancePreview, rebalancePreview, command, status, seal, tick, preemptInFlight,
     busy: () => blocked() || working || commanding || active(book.state) || book.state.leverage || !isFlat(book.state.owned, book.state.ownedBySymbol)
       ? ['CrossEx 有计划、未核实操作或持仓'] : [],
     async run(ctx: RunContext) {

@@ -64,7 +64,7 @@ export interface Quote extends Book {
   error: string | null;
 }
 export interface Market { gate: Quote; short: Quote }
-export interface QuoteReadOptions { fresh?: boolean; capacity?: boolean; funding?: boolean }
+export interface QuoteReadOptions { fresh?: boolean; capacity?: boolean; funding?: boolean; dividend?: boolean }
 export interface MarketFeed {
   isBookCurrent?(quote: Quote): boolean;
   isMarkCurrent?(quote: Quote): boolean;
@@ -317,12 +317,16 @@ function readMark(q: Quote, targetSymbol: string, res: Result | null, funding: R
     requireData(data.category === 'linear');
     const info = unique(data.list, item => item.symbol === bybitNative(parsed.base, parsed.quote));
     Object.assign(q, { markAt: timestamp(wrapper.time), mark: decimal(info.markPrice) });
+    try { q.indexPrice = decimal(info.indexPrice); } catch { /* optional */ }
+    const hours = Number(info.fundingIntervalHour);
+    if (Number.isInteger(hours) && hours >= 1 && hours <= 24) q.intervalHours = hours;
     try {
       const next = timestamp(info.nextFundingTime);
       const rate = decimal(info.fundingRate, 'signed');
       const now = Date.now();
       if (q.markAt <= now + 1000 && now - q.markAt < 120_000 && next > now) {
         q.nextFunding = next;
+        q.fundingAt = q.markAt;
         q.funding = rate;
       }
     } catch { /* missing */ }
@@ -340,6 +344,9 @@ function readMark(q: Quote, targetSymbol: string, res: Result | null, funding: R
     const ctx = row(ctxs[idx]);
     q.markAt = res.at;
     q.mark = decimal(ctx.markPx);
+    try { q.indexPrice = decimal(ctx.oraclePx); } catch { /* optional */ }
+    q.intervalHours = 1;
+    q.fundingAt = res.at;
     try {
       const rate = decimal(ctx.funding, 'signed');
       const nextHour = (Math.floor(res.at / 3_600_000) + 1) * 3_600_000;
@@ -385,6 +392,11 @@ function readMark(q: Quote, targetSymbol: string, res: Result | null, funding: R
       const at = parsed.venue === 'OKX' ? timestamp(f.ts) : q.markAt;
       const now = Date.now();
       if (at <= now + 1000 && now - at < 120_000 && next > now) {
+        if (parsed.venue === 'OKX') {
+          const hours = (Number(f.nextFundingTime) - next) / 3_600_000;
+          if (Number.isInteger(hours) && hours >= 1 && hours <= 24) q.intervalHours = hours;
+        }
+        q.fundingAt = at;
         q.nextFunding = next;
         q.funding = rate;
       }
@@ -522,7 +534,7 @@ export function createMarket(fetchImpl: typeof fetch = fetch): MarketFeed {
         contracts, risks, capacity,
         load(`${BN}/depth?symbol=${native}&limit=100`, ttl),
         load(`${BN}/premiumIndex?symbol=${native}`, ttl),
-        korea && wantFunding && native === 'KORUUSDT' ? load(`${BN}/fundingInfo`, 60_000) : null,
+        korea && wantFunding ? load(`${BN}/fundingInfo`, 60_000) : null,
       ]);
     } else if (venue === 'OKX') {
       const xperp = quoteCoin === 'USDC';
@@ -657,8 +669,8 @@ export function createMarket(fetchImpl: typeof fetch = fetch): MarketFeed {
       const risks = trading ? load(`${GATE}/crossex/rule/risk_limits?symbols=${syms}`, ruleTtl) : Promise.resolve(null);
       const capacity = trading ? load(`${GATE}/crossex/rule/open_capacity`, ttl) : null;
       const [legA, legB] = await Promise.all([
-        quoteSymbol(pair.legA.symbol, pair.legA.side, contracts, risks, capacity, ttl, ruleTtl, true, koreaPair(pair)),
-        quoteSymbol(pair.legB.symbol, pair.legB.side, contracts, risks, capacity, ttl, ruleTtl, true),
+        quoteSymbol(pair.legA.symbol, pair.legA.side, contracts, risks, capacity, ttl, ruleTtl, true, koreaPair(pair) || pair.id === 'exdiv'),
+        quoteSymbol(pair.legB.symbol, pair.legB.side, contracts, risks, capacity, ttl, ruleTtl, true, pair.id === 'exdiv'),
       ]);
       return { gate: legA, short: legB };
     },
@@ -671,14 +683,14 @@ export function createMarket(fetchImpl: typeof fetch = fetch): MarketFeed {
       const cap = wantCapacity ? load(`${GATE}/crossex/rule/open_capacity`, ttl) : null;
       return quoteSymbol(target, venue === 'GATE' ? 'LONG' : 'SHORT', contracts, risks, cap, ttl, ruleTtl, funding);
     },
-    async readQuoteBySymbol(targetSymbol, side, { fresh = false, capacity: wantCapacity = true, funding = true } = {}) {
+    async readQuoteBySymbol(targetSymbol, side, { fresh = false, capacity: wantCapacity = true, funding = true, dividend = false } = {}) {
       const ttl = fresh ? 0 : 1000;
       const ruleTtl = fresh ? 0 : 15_000;
       const contracts = load(`${GATE}/crossex/rule/symbols?symbols=${targetSymbol}`, ruleTtl);
       const trading = isTradingVenue(parseSymbolInfo(targetSymbol)?.venue);
       const risks = trading ? load(`${GATE}/crossex/rule/risk_limits?symbols=${targetSymbol}`, ruleTtl) : Promise.resolve(null);
       const cap = trading && wantCapacity ? load(`${GATE}/crossex/rule/open_capacity`, ttl) : null;
-      return quoteSymbol(targetSymbol, side, contracts, risks, cap, ttl, ruleTtl, funding);
+      return quoteSymbol(targetSymbol, side, contracts, risks, cap, ttl, ruleTtl, funding, dividend);
     },
     async readRule(venue, fresh) {
       const ruleTtl = fresh ? 0 : 15_000;

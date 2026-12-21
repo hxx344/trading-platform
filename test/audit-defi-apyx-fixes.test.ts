@@ -25,7 +25,7 @@ import { createCapYtStore } from '../src/cap-yt/store.ts';
 import type { AccountBinding } from '../src/contracts.ts';
 import { createExDivAccounts } from '../src/exdiv-arb/accounts.ts';
 import { buildSeedEvents } from '../src/exdiv-arb/calendar.ts';
-import { createExDivEngine, type ExDivBinanceAdapter, type LegFillOutcome } from '../src/exdiv-arb/executor.ts';
+import { createExDivReplay as createExDivEngine, type ExDivBinanceAdapter, type LegFillOutcome } from '../src/exdiv-arb/executor.ts';
 import type { HlXyzClient } from '../src/exdiv-arb/hl-xyz-client.ts';
 import { computeKoruMonitorView, createKoruHoldingsFetcher, KORU_BASELINE_SHARES } from '../src/exdiv-arb/koru-monitor.ts';
 import { createExDivMarketFeed, type ExDivMarketFeed } from '../src/exdiv-arb/market-feed.ts';

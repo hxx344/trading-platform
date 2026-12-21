@@ -183,12 +183,17 @@ export interface ComputeRebalanceInput {
   now: number;
 }
 
+export function closeWindow(pair: PairConfig, config: RebalanceConfig, now: number) {
+  const close = nyseMarketCloseInfo(now).closeUtcMs;
+  if (close === null) return false;
+  if (pair.navQtyRatio) return now >= close && now < close + 180 * 60_000;
+  return now >= close - config.windowStartBeforeCloseMin * 60_000 && now <= close - config.windowEndBeforeCloseMin * 60_000;
+}
+
 export function computeRebalanceMetrics(input: ComputeRebalanceInput): RebalanceMetrics {
   const { pair, owned, ownedBySymbol, account, market, config, now } = input;
   const closeInfo = nyseMarketCloseInfo(now);
-  const inCloseWindow = closeInfo.isTradingDay && closeInfo.closeUtcMs !== null
-    && now >= closeInfo.closeUtcMs - config.windowStartBeforeCloseMin * 60_000
-    && now <= closeInfo.closeUtcMs - config.windowEndBeforeCloseMin * 60_000;
+  const inCloseWindow = closeWindow(pair, config, now);
 
   const map = ownedSymbolMap(owned, ownedBySymbol);
   const legAQty = ownedQtyFor({ owned, ownedBySymbol }, pair.legA.symbol);
@@ -262,8 +267,8 @@ export function computeRebalanceMetrics(input: ComputeRebalanceInput): Rebalance
   const view = korea ? koreaView(market, now, account, legAQty, legBQty) : null;
   const byIndex = korea && config.indexTarget && !repair;
   if (byIndex && (!view?.ia || !view.ib)) return { ...base, blockedReason: '指数价缺失，暂停指数调仓' };
-  const targetBNotional = byIndex ? absA.mul(view!.ia!).mul(pair.ratio).div(view!.ib!).mul(markB).mul(fxB) : pair.ratioMode === 'qty'
-    ? absA.times(pair.ratio).times(markB).times(fxB)
+  const targetBNotional = byIndex ? absA.mul(view!.ia!).mul(pair.ratio).div(view!.ib!).mul(markB).mul(fxB) : pair.navQtyRatio || pair.ratioMode === 'qty'
+    ? absA.times(pair.navQtyRatio ?? pair.ratio).times(markB).times(fxB)
     : legANotional.times(pair.ratio);
   const deltaB = targetBNotional.minus(legBNotional);
   const driftPct = targetBNotional.gt(0) ? deltaB.div(targetBNotional).times(100) : new D(0);
@@ -387,8 +392,8 @@ export function computeRebalanceMetrics(input: ComputeRebalanceInput): Rebalance
     if (!ruleA || !market.gate.bid || !market.gate.ask || stale(market.gate.at, now, 6000) || stale(market.gate.ruleAt, now, 30_000)) {
       return { ...filled, ready: false, blockedReason: '锚腿盘口或规则缺失或已过期' };
     }
-    const desiredLegANotional = pair.ratioMode === 'qty'
-      ? absB.div(pair.ratio).times(markA).times(fxA)
+    const desiredLegANotional = pair.navQtyRatio || pair.ratioMode === 'qty'
+      ? absB.div(pair.navQtyRatio ?? pair.ratio).times(markA).times(fxA)
       : byIndex ? absB.mul(view!.ib!).div(pair.ratio).div(view!.ia!).mul(markA).mul(fxA) : legBNotional.div(pair.ratio);
     const excessAUsd = D.max(0, legANotional.minus(desiredLegANotional));
     const side = closeOrderSide(pair.legA.side);
@@ -1140,6 +1145,15 @@ export async function executeRebalance(
         opts.assertCanSend?.();
         requireCurrentMarks();
         const target = metrics.targetLeg === 'legA' ? freshMarket.gate : freshMarket.short;
+        if (pair.navQtyRatio) {
+          requireOwned(book.state, account, now());
+          if (stale(target.at, now(), 6000) || stale(target.ruleAt, now(), 30000) ||
+            (!metrics.reduceOnly && stale(target.capacityAt, now(), 6000)) ||
+            freshMarket.gate.symbol !== pair.legA.symbol || freshMarket.short.symbol !== pair.legB.symbol ||
+            Math.abs(freshMarket.gate.markAt - freshMarket.short.markAt) > 2000 ||
+            [freshMarket.gate, freshMarket.short].some(q => stale(q.markAt, now(), 12000)))
+            throw conflict('调仓数据过期或已离开交易窗口');
+        }
         if (koreaPair(pair)) {
           requireOwned(book.state, account, now());
           const session = nyseMarketCloseInfo(now());

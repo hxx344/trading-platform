@@ -26,7 +26,7 @@ const stale = (at: number, now: number, ttl: number) =>
   !Number.isSafeInteger(at) || at <= 0 || at > now + 1000 || now >= at + ttl;
 
 interface Fill { value: Decimal; last: Decimal }
-function walkBook(levels: Quote['bids'], qty: Decimal): Fill | null {
+export function walkBook(levels: Quote['bids'], qty: Decimal): Fill | null {
   let left = qty, value = new D(0);
   for (const [price, shares] of levels) {
     const take = D.min(left, shares);
@@ -138,8 +138,8 @@ export function computeLegBTargetQty(
   fxB: Decimal,
   stepB: string,
 ): Decimal {
-  if (pair.ratioMode === 'qty') {
-    return down(legAQty.times(pair.ratio), stepB);
+  if (pair.navQtyRatio || pair.ratioMode === 'qty') {
+    return down(legAQty.times(pair.navQtyRatio ?? pair.ratio), stepB);
   }
   const notionalAUsd = legAQty.times(priceA).times(fxA);
   const targetBUsd = notionalAUsd.times(pair.ratio);
@@ -155,8 +155,8 @@ export function computeLegATargetQty(
   fxB: Decimal,
   stepA: string,
 ): Decimal {
-  if (pair.ratioMode === 'qty') {
-    return down(legBQty.div(pair.ratio), stepA);
+  if (pair.navQtyRatio || pair.ratioMode === 'qty') {
+    return down(legBQty.div(pair.navQtyRatio ?? pair.ratio), stepA);
   }
   const notionalBUsd = legBQty.times(priceB).times(fxB);
   const targetAUsd = notionalBUsd.div(pair.ratio);
@@ -176,9 +176,9 @@ export function estimatePairBatchUsd(
     const pA = new D(priceA), pB = new D(priceB), qA = new D(legAQty);
     if (!pA.gt(0) || !pB.gt(0) || !qA.gt(0)) return null;
     const estA = qA.times(pA).times(fxA);
-    const estB = pair.ratioMode === 'notional'
+    const estB = !pair.navQtyRatio && pair.ratioMode === 'notional'
       ? estA.times(pair.ratio)
-      : qA.times(pair.ratio).times(pB).times(fxB);
+      : qA.times(pair.navQtyRatio ?? pair.ratio).times(pB).times(fxB);
     // 同标的同计价币 1:1 双向对冲组合按单边名义额计一次（与 legacy makerLeg='A' 及 l205-wiring 口径一致，防双扣 2×）。
     const sameUnderlying1x = pair.ratioMode === 'qty'
       && baseCoinOf(pair.legA.symbol) === baseCoinOf(pair.legB.symbol)
@@ -300,8 +300,8 @@ export function computePairPricing(
   const ownedA = new D(ownedMap[legA.symbol] ?? '0').abs();
   const ownedB = new D(ownedMap[legB.symbol] ?? '0').abs();
   let minAFromB = new D(0);
-  if (pair.ratioMode === 'qty') {
-    minAFromB = up(minB.div(pair.ratio), qA.rule.step);
+  if (pair.navQtyRatio || pair.ratioMode === 'qty') {
+    minAFromB = up(minB.div(pair.navQtyRatio ?? pair.ratio), qA.rule.step);
   } else if (opening && fxA && fxB && new D(qA.mark).gt(0) && new D(qB.mark).gt(0)) {
     let est = up(minB.times(qB.mark).times(fxB).div(new D(qA.mark).times(fxA).times(pair.ratio)), qA.rule.step);
     if (computeLegBTargetQty(pair, est, new D(qA.mark), new D(qB.mark), fxA, fxB, qB.rule.step).lt(minB)) {

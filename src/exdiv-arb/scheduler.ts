@@ -59,6 +59,16 @@ export function createExDivScheduler(options: ExDivSchedulerOptions) {
     }
   }
 
+  async function crossLoop(ctx: RunContext, signal: AbortSignal) {
+    const desk = options.engine.cross;
+    if (!desk) return;
+    while (!ctx.stopped() && !signal.aborted) {
+      const started = Date.now();
+      await desk.refresh(signal);
+      await pauseOrAbort(ctx, Math.max(1000, 3000 - (Date.now() - started)), signal);
+    }
+  }
+
   async function koruLoop(ctx: RunContext, signal: AbortSignal): Promise<void> {
     if (!options.engine.refreshKoruHoldings) return;
     while (!ctx.stopped() && !signal.aborted) {
@@ -85,7 +95,7 @@ export function createExDivScheduler(options: ExDivSchedulerOptions) {
 
   return {
     async run(ctx: RunContext, signal: AbortSignal): Promise<void> {
-      await Promise.all([mainLoop(ctx, signal), koruLoop(ctx, signal)]);
+      await Promise.all([mainLoop(ctx, signal), koruLoop(ctx, signal), crossLoop(ctx, signal)]);
     },
   };
 }

@@ -401,6 +401,7 @@ export function assembleDomainRuntimes(input: DomainAssemblyInput) {
       notify: (category, text) => notifier.notify(text, category),
       notifyOnce: (deliveryKey, category, text) => notifier.notifyOnce(deliveryKey, text, category),
       ...exdivArbOptions,
+      crossEx: () => refs.crossEx,
     })
     : undefined;
   refs.exdivArb = exdivArb;
@@ -413,6 +414,7 @@ export function assembleDomainRuntimes(input: DomainAssemblyInput) {
 
   const crossEx = config.crossExKoru !== false
     ? openCrossEx({ dir, assertWriter: executor.assertWriter, checkL205: l205.crossExCheck,
+      dividendDesk: () => refs.exdivArb?.engine?.cross,
       notifyOnce: (key, text) => { notifier.notifyOnce(key, text, 'crossex-fault'); },
     })
     : undefined;

@@ -22,7 +22,15 @@ export interface ExDivLegSpec {
   notionalRatio: number;
 }
 
+export interface DividendTerms {
+  confirmed: boolean;
+  bybitExempt: boolean;
+  gateS?: number;
+  gateT?: number;
+}
+
 export interface ExDivEvent {
+  crossTerms?: DividendTerms;
   id: string;
   path: ExDivPath;
   /** 展示名称，如 "SOXS + SOXL 双向做空" 或 "URNM HL/BN 跨所"。 */
@@ -55,6 +63,7 @@ export interface ExDivEvent {
 }
 
 export interface ExDivEventInput {
+  crossTerms?: DividendTerms;
   id?: string;
   path: ExDivPath;
   name: string;
@@ -207,6 +216,7 @@ export interface ExDivPricing {
 }
 
 export interface ExDivAutoRule {
+  crossAuthorization?: { route: string; binding: string; revision: number; balance: boolean; token: string };
   id: string;
   eventId: string;
   enabled: boolean;
@@ -370,6 +380,10 @@ export interface ExDivPosition {
 }
 
 export interface ExDivSettings {
+  crossFeeBp?: number;
+  minRewardRisk?: number;
+  stressBp?: number;
+  rebalanceBudgetBp?: number;
   mode: ExDivMode;
   binanceSource: ExDivBinanceSource;
   /** 预览/榜单默认参考 Leg 1 名义金额（USD）。 */
@@ -630,6 +644,8 @@ export interface ExDivRebalancePreview {
 }
 
 export interface ExDivStateView {
+  crossSession?: string;
+  cross?: import('./cross-desk.ts').CrossDeskView;
   now: number;
   settings: ExDivSettings;
   accounts: ExDivAccountsView;

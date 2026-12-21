@@ -1,6 +1,7 @@
 // 除息套利双腿执行引擎（docs/exdiv-arb.md）。
 // 覆盖监控、Shadow 模拟盘、手动双腿实盘（Preview → Confirm → 幂等提交）、自动规则建仓/平仓，
 // 严格遵循 L039/L084/L093/L095/L205/L212（写前落盘、按 Leg 1 实际成交比例对冲、不确定态不盲目重发、异常态保留 L205 锁）。
+import { createCrossDesk, type CrossBridge } from './cross-desk.ts';
 import { createHash, randomUUID } from 'node:crypto';
 import { accountKey, ContractError, exactKeys, positionOf, type AccountBinding, type AccountSnapshot } from '../contracts.ts';
 import { add, cmp, floorToStep, fromUnits, min, sub, units } from '../decimal.ts';
@@ -418,6 +419,7 @@ export interface ExDivL205QuotaCheck {
 }
 
 export interface ExDivEngineOptions {
+  crossEx?: CrossBridge;
   store: ExDivStore;
   feed: ExDivMarketFeed;
   accounts: ExDivAccountsManager;
@@ -673,6 +675,18 @@ export function createDefaultBinanceAdapter(fetchImpl?: FetchLike, now: () => nu
 }
 
 export function createExDivEngine(options: ExDivEngineOptions) {
+  return buildEngine(options, options.crossEx ?? (() => undefined));
+}
+
+/** 历史状态机离线回放，强制注入替身，不构造原生发单客户端。服务入口只用 createExDivEngine。 */
+export function createExDivReplay(options: ExDivEngineOptions) {
+  return buildEngine({ ...options, binanceAdapter: options.binanceAdapter ?? {
+    async placeIoc() { throw Error('回放缺少成交记录'); },
+    async queryOrder() { throw Error('回放缺少委托记录'); },
+  } });
+}
+
+function buildEngine(options: ExDivEngineOptions, bridge?: CrossBridge) {
   const { store, feed, accounts, hlClient } = options;
   const now = options.now ?? Date.now;
   const settleTimeoutMs = options.settleTimeoutMs ?? SETTLE_TIMEOUT_MS;
@@ -693,6 +707,13 @@ export function createExDivEngine(options: ExDivEngineOptions) {
   };
   const binance = options.binanceAdapter ?? createDefaultBinanceAdapter(options.fetchImpl, now);
 
+  const cross = bridge && createCrossDesk(store, bridge, now, (key, text, expiresAt) => {
+    const nowMs = now();
+    if (!store.wasAlertSentRecently(key, 4 * 3600000, nowMs)) {
+      handoffDedupAlert({ category: 'exdiv-arb-progress', key, text, nowMs, expiresAt, opportunityGated: true });
+    }
+  }, options.fetchImpl);
+  const nativeDisabled = () => new ContractError(409, 'crossex_only', '实盘仅可通过 CrossEx，旧实仓请按原单核对并人工交接');
   const previews = new Map<string, CheckedPreview>();
   const rebalancePreviews = new Map<string, CheckedRebalancePreview>();
   const interrupted = new Map<string, ExDivJob>();
@@ -933,7 +954,11 @@ export function createExDivEngine(options: ExDivEngineOptions) {
     }
     // 防御孤立的 closing 持仓（对应任务已被清理或状态异常）
     for (const pos of startup ? store.listActivePositions() : []) {
-      if (pos.status === 'closing') {
+      if (cross && pos.mode === 'live' && pos.status === 'open') {
+        store.upsertPosition({ ...pos, status: 'attention', updatedAt: t,
+          attentionReason: '旧账户实仓仅保留原单核对，请在原账户核清成交、挂单和仓位后人工交接' });
+        recovered++;
+      } else if (pos.status === 'closing') {
         store.upsertPosition({
           ...pos,
           status: 'attention',
@@ -1008,6 +1033,7 @@ export function createExDivEngine(options: ExDivEngineOptions) {
     if (liveInFlight.length > 0) {
       blockers.push(`除息套利存在 ${liveInFlight.length} 笔复用主服务 Binance 的在途/未决实盘任务`);
     }
+    if (cross) return blockers;
     const armedLiveRules = store.listAutoRules().filter(r => r.enabled && r.mode === 'live');
     if (armedLiveRules.length > 0 && settings.mode === 'live') {
       blockers.push(`除息套利存在 ${armedLiveRules.length} 条启用中的实盘自动规则`);
@@ -1271,6 +1297,7 @@ export function createExDivEngine(options: ExDivEngineOptions) {
       now: t,
       settings,
       accounts: accounts.view(settings.binanceSource),
+      ...(cross && !options?.readonly ? { cross: cross.view() } : {}),
       events: computeRows(),
       positions,
       recentJobs,
@@ -1346,6 +1373,10 @@ export function createExDivEngine(options: ExDivEngineOptions) {
           strictFiniteNumber(v, fallback, min, max, label, 'invalid_setting_value');
 
         const next: ExDivSettings = {
+          crossFeeBp: num(patch.crossFeeBp, current.crossFeeBp ?? 7.5, 0, 100, 'CrossEx 单边费率'),
+          stressBp: num(patch.stressBp, current.stressBp ?? 30, 1, 5000, '失败压力损失'),
+          minRewardRisk: num(patch.minRewardRisk, current.minRewardRisk ?? 1, 0, 100, '最低盈亏比'),
+          rebalanceBudgetBp: num(patch.rebalanceBudgetBp, current.rebalanceBudgetBp ?? 5, 0, 500, '调仓预算'),
           mode,
           binanceSource,
           defaultNotionalUsd: num(patch.defaultNotionalUsd, current.defaultNotionalUsd, 10, 100_000, '默认参考名义金额'),
@@ -1389,6 +1420,7 @@ export function createExDivEngine(options: ExDivEngineOptions) {
           throw new ContractError(400, 'invalid_rebalance_config', '调仓配置须为对象');
         }
         const patch = body.config as Partial<KoruRebalanceConfig>;
+        if (cross && patch.enabled !== false) throw nativeDisabled();
         const num = (v: unknown, fallback: number, minVal: number, maxVal: number, label: string): number =>
           strictFiniteNumber(v, fallback, minVal, maxVal, label, 'invalid_rebalance_config');
         const int = (v: unknown, fallback: number, minVal: number, maxVal: number, label: string): number => {
@@ -1434,6 +1466,11 @@ export function createExDivEngine(options: ExDivEngineOptions) {
   }
 
   function guardEventChange(eventId: string): void {
+    const active = bridge?.()?.readonlyState();
+    if (active?.job?.plan.dividendMandate?.eventId === eventId && (active.job.status !== 'completed' &&
+      active.job.status !== 'stopped' || Object.values(active.ownedBySymbol ?? {}).some(q => Number(q) !== 0))) {
+      throw new ContractError(409, 'event_has_positions', 'CrossEx 仍有该事件的任务或持仓，不能改变交易依据');
+    }
     if (store.listActivePositions().some(p => p.eventId === eventId) || store.listInFlightJobs().some(j => j.eventId === eventId)) {
       throw new ContractError(409, 'event_has_positions', '该事件仍有活跃持仓或未决任务，不能删除或更换交易腿、路径、配比和切价时刻');
     }
@@ -1445,7 +1482,9 @@ export function createExDivEngine(options: ExDivEngineOptions) {
     if (existing && existing.exDate === parsed.exDate && (raw as { cutoffUtcMs?: number }).cutoffUtcMs === undefined) {
       parsed.cutoffUtcMs = existing.cutoffUtcMs;
     }
-    if (!existing || tradingTerms(parsed) !== tradingTerms(existing)) guardEventChange(parsed.id);
+    if (!existing || tradingTerms(parsed) !== tradingTerms(existing) || (cross &&
+      (parsed.enabled !== existing.enabled || autoEntryTerms(parsed) !== autoEntryTerms(existing)) &&
+      bridge?.()?.readonlyState().job?.plan.dividendMandate?.eventId === parsed.id)) guardEventChange(parsed.id);
     const saved: ExDivEvent = {
       ...parsed,
       builtin: existing?.builtin ?? false,
@@ -1520,6 +1559,7 @@ export function createExDivEngine(options: ExDivEngineOptions) {
 
         const existing = store.getAutoRuleByEvent(eventId);
         const rule: ExDivAutoRule = {
+          ...(enabled && mode === 'live' && cross ? { crossAuthorization: cross.authorize(event, body.crossAuthorization) } : {}),
           id: existing?.id ?? `rule-${randomUUID().slice(0, 8)}`,
           eventId,
           enabled,
@@ -1734,6 +1774,7 @@ export function createExDivEngine(options: ExDivEngineOptions) {
       }
     }
 
+    if (cross && mode === 'live') throw nativeDisabled();
     const accountKeys = await checkLivePrerequisites(event, mode, params.action, params.signal);
 
     const quote = await feed.fetchEventQuote(event, params.signal);
@@ -2018,6 +2059,7 @@ export function createExDivEngine(options: ExDivEngineOptions) {
     const reject = (error: string): LegFillOutcome => ({
       status: 'rejected', filledQty: '0', avgPrice: null, remoteOrderId: null, error,
     });
+    if (cross) return reject(nativeDisabled().message);
     const openingBlockReason = (): string | null => {
       if (!params.opening) return null;
       const { checked, rule } = params.opening;
@@ -3674,6 +3716,7 @@ export function createExDivEngine(options: ExDivEngineOptions) {
   }
 
   async function previewRebalance(body: unknown, signal: AbortSignal): Promise<ExDivRebalancePreview> {
+    if (cross) throw nativeDisabled();
     recoverInFlight(false);
     prunePreviews();
     const parsed = exactKeys(body ?? {}, [], ['positionId']);
@@ -3909,6 +3952,7 @@ export function createExDivEngine(options: ExDivEngineOptions) {
   }
 
   async function executeRebalance(body: unknown, requestId: string, subject: string, signal: AbortSignal) {
+    if (cross) throw nativeDisabled();
     const hash = hashPayload(body);
     const pending = pendingConfirmations.get(requestId);
     if (pending) {
@@ -4053,6 +4097,7 @@ export function createExDivEngine(options: ExDivEngineOptions) {
   async function evaluateKoruAutoRebalance(
     signal: AbortSignal,
   ): Promise<{ outcome: KoruRebalanceOutcome | 'skipped'; job?: ExDivJob; position?: ExDivPosition; message?: string }> {
+    if (cross) return { outcome: 'skipped', message: 'crossex_only' };
     if (autoRebalanceRunning) return { outcome: 'skipped', message: 'rebalance_in_progress' };
     autoRebalanceRunning = true;
     try {
@@ -4538,13 +4583,13 @@ export function createExDivEngine(options: ExDivEngineOptions) {
               : latest.initialLeg2NotionalUsd;
             const next: ExDivPosition = {
               ...latest,
-              status: 'open',
+              status: cross ? 'attention' : 'open',
               leg1Qty: remote1,
               leg2Qty: remote2,
               notionalLeg1Usd: round2(Number(remote1) * latest.leg1EntryPrice),
               ...(nextInitialLeg2NotionalUsd !== undefined ? { initialLeg2NotionalUsd: nextInitialLeg2NotionalUsd } : {}),
               revision: (latest.revision ?? 0) + 1,
-              attentionReason: null,
+              attentionReason: cross ? '已同步旧账户持仓，仍需原账户核对交接' : null,
               updatedAt: t,
             };
             store.upsertPosition(next);
@@ -4625,6 +4670,7 @@ export function createExDivEngine(options: ExDivEngineOptions) {
           const relatedJob = store.findLatestJobForPosition(positionId);
           if (!relatedJob || (relatedJob.status !== 'attention' && relatedJob.status !== 'running' && relatedJob.status !== 'pending')) {
             // 无未决异常任务（如实仓核对失配标 attention）：重查币安实仓，若已恢复容差内且无挂单且币安合约唯一归属则自动回 open
+            if (cross && pos.mode === 'live') throw nativeDisabled();
             if (pos.mode === 'live' && pos.leg1Venue === 'binance' && pos.leg2Venue === 'binance' && binance.readAccountSnapshot) {
               const preConflict = checkExclusiveBinancePosition(pos, undefined, 'close');
               if (preConflict) {
@@ -5081,6 +5127,10 @@ export function createExDivEngine(options: ExDivEngineOptions) {
               }
               updatedPos.attentionReason = `最新查单结果：Leg1=${l1?.status ?? 'unknown'}(${l1?.filledQty ?? '0'})，Leg2=${l2?.status ?? 'unknown'}(${l2Sum.totalFilledQty})；若已在交易所手工平仓/补对冲，请点击「按币安实仓同步」或「解除异常」`;
             }
+            if (cross && updatedPos.mode === 'live' && updatedPos.status === 'open') {
+              updatedPos.status = 'attention';
+              updatedPos.attentionReason = '原单已核实，旧实仓需在原账户核对交接';
+            }
             relatedJob.updatedAt = t;
             store.upsertPosition(updatedPos);
             store.upsertJob(relatedJob);
@@ -5142,7 +5192,7 @@ export function createExDivEngine(options: ExDivEngineOptions) {
 
   async function evaluateAutoRules(signal: AbortSignal): Promise<void> {
     recoverInFlight(false);
-    const rules = store.listAutoRules().filter(r => r.enabled);
+    const rules = store.listAutoRules().filter(r => r.enabled && (!cross || r.mode === 'shadow'));
     if (!rules.length) return;
 
     for (const rule of rules) {
@@ -5307,7 +5357,7 @@ export function createExDivEngine(options: ExDivEngineOptions) {
     const discardKeys: string[] = [];
     const active: PendingExDivAlertHandoff[] = [];
     for (const rec of pending) {
-      if (nowMs >= rec.expiresAt || (rec.opportunityGated && !alertOpportunityEnabled)) {
+      if ((cross && rec.key.startsWith('opp:')) || nowMs >= rec.expiresAt || (rec.opportunityGated && !alertOpportunityEnabled)) {
         discardKeys.push(rec.deliveryKey);
       } else {
         active.push(rec);
@@ -5366,7 +5416,7 @@ export function createExDivEngine(options: ExDivEngineOptions) {
     const settings = store.getSettings();
     const t = now();
     const failedKeys = flushPendingAlertHandoffs(t, settings.alertOpportunityEnabled);
-    if (!settings.alertOpportunityEnabled) return;
+    if (cross || !settings.alertOpportunityEnabled) return;
     for (const row of computeRows()) {
       if (!row.event.enabled || !row.pricing.executable) continue;
       if (row.pricing.msToCutoff <= 0 || row.pricing.msToCutoff > 48 * 3_600_000) continue;
@@ -5456,7 +5506,7 @@ export function createExDivEngine(options: ExDivEngineOptions) {
     const settings = store.getSettings();
     const acc = accounts.view(settings.binanceSource);
     return {
-      liveReady: settings.mode === 'live' && (acc.activeBinanceReady || acc.activeHlReady),
+      liveReady: settings.mode === 'live' && (cross ? !!bridge?.()?.readonlyState().configured : acc.activeBinanceReady || acc.activeHlReady),
       positions: store.listActivePositions().map(p => ({
         mode: p.mode,
         status: p.status,
@@ -5471,6 +5521,7 @@ export function createExDivEngine(options: ExDivEngineOptions) {
   }
 
   return {
+    cross,
     stateView,
     overviewState,
     heldPositionsSummary,

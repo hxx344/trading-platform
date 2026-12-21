@@ -72,6 +72,10 @@ export function jobStatusLabel(status: string): string {
 
 export function eventToDraft(evt: ExDivEvent): EventDraft {
   return {
+    confirmed: evt.crossTerms?.confirmed ?? false,
+    bybitExempt: evt.crossTerms?.bybitExempt ?? false,
+    gateS: String(evt.crossTerms?.gateS ?? ''),
+    gateT: String(evt.crossTerms?.gateT ?? ''),
     id: evt.id,
     path: evt.path,
     name: evt.name,

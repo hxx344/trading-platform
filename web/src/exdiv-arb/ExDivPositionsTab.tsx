@@ -131,7 +131,8 @@ export function ExDivPositionsTab({
                     </td>
                     <td>
                       <div className="exdiv-row-actions">
-                        {pos.status === 'open' ? (
+                        {pos.mode === 'live' && pos.status === 'open' ? <span>旧账户实仓，需人工交接</span> : null}
+                        {pos.status === 'open' && pos.mode === 'shadow' ? (
                           <button type="button" className="button primary exdiv-btn-sm" disabled={busy || pollBlocked} onClick={() => onPreviewClose(pos)}>
                             预览平仓
                           </button>
@@ -143,7 +144,7 @@ export function ExDivPositionsTab({
                             </button>
                             {canSyncRemote ? (
                               <button type="button" className="button primary exdiv-btn-sm" disabled={busy || pollBlocked} onClick={() => onSyncRemote(pos)}>
-                                按币安实仓同步并恢复
+                                核对旧账户实仓
                               </button>
                             ) : null}
                             <button type="button" className="button danger exdiv-btn-sm" disabled={busy || pollBlocked} onClick={() => onDismiss(pos)}>

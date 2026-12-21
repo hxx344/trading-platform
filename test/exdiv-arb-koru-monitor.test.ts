@@ -9,7 +9,7 @@ import {
   buildSeedEvents, computeNyCutoffUtcMs, isNyseTradingDay, NYSE_EARLY_CLOSES,
   nyDateYmd, nyseMarketCloseInfo,
 } from '../src/exdiv-arb/calendar.ts';
-import { createExDivEngine, type ExDivEngine } from '../src/exdiv-arb/executor.ts';
+import { createExDivReplay as createExDivEngine, type ExDivEngine } from '../src/exdiv-arb/executor.ts';
 import type { HlXyzClient } from '../src/exdiv-arb/hl-xyz-client.ts';
 import {
   computeKoruMonitorView, createKoruHoldingsFetcher, evaluateKoruMonitorAlerts,

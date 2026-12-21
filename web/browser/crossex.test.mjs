@@ -118,6 +118,7 @@ async function tradingSite(t, leverage = { GATE: '25', BINANCE: '20', OKX: '12' 
           flags.historyReads++;
           return { orders, trades: orders.filter(o => o.filled !== '0').map(o => ({ ...o, qty: o.filled, price: o.average ?? o.price })) };
         },
+        ...(flags.historyPage ? { historyPage: flags.historyPage } : {}),
         async setLeverage(venue, next) {
           guard();
           changes.push([venue, next]);
@@ -1902,6 +1903,70 @@ test('CrossEx 全部成交按需加载、多页翻页、筛选、子视图、继
   await page.getByRole('button', { name: '刷新最新', exact: true }).click();
   await page.locator('.cx-history').getByText(/CrossEx 鉴权失败/).waitFor();
   assert.equal(await page.locator('.cx-pagination').count(), 0);
+});
+
+test('CrossEx 开仓完成自动补齐本次成交和费用，无需打开账户记录，1280 / 390', { timeout: 30000 }, async t => {
+  const { site, service, orders, flags } = await tradingSite(t);
+  const send = (op, data, id) => service.command(op, { requestId: id, confirm: true, ...data }, 'opening');
+  await send('setup', {
+    credentials: { key: 'fixture-key', secret: 'fixture-secret' },
+    bindingVersion: (await service.state('BINANCE')).bindingVersion,
+  }, 'opening-setup');
+  const { previewId } = await service.preview({
+    action: 'open', short: 'BINANCE', qty: '1000', slice: '1000', intervalSec: 60,
+    spreadBps: '-30', slippageBps: '10', capital: '100000', gateLeverage: '25', shortLeverage: '20', feeBps: '7.5', dividend: '0',
+  }, 'opening');
+  await send('start', { previewId }, 'opening-start');
+  let calls = 0;
+  flags.historyPage = async (kind, venue, page, symbol) => {
+    calls++;
+    const order = orders.find(o => o.venue === venue);
+    const gate = venue === 'GATE';
+    const rows = Array.from({ length: 125 }, (_, i) => ({
+      id: String(i + 1), venue, symbol, orderId: order.id, side: order.side, qty: '8', at: order.at - i,
+      price: gate ? '10' : '10.01', fee: gate ? '-0.001' : '0.003', feeCoin: 'USDT',
+    }));
+    if (gate) rows.unshift(...Array.from({ length: 500 }, (_, i) => ({ ...rows[0], id: 'other' + i, orderId: 'other' })));
+    const slice = rows.slice((page - 1) * 100, page * 100);
+    return { rows: slice, rawCount: slice.length, foreignVenueCount: 0, nonKoruCount: 0,
+      headers: { total: rows.length, offset: (page - 1) * 100, limit: 100, headerInvalid: false, hasContentRange: false } };
+  };
+  const browser = await launchBrowser();
+  t.after(async () => browser.close());
+  const page = await openPage(t, browser, site, viewport);
+  await page.goto(site.origin + '/#/crossex');
+  await page.locator('.cx-progress h2').waitFor();
+  assert.equal(calls, 0);
+  const historyRequests = [];
+  page.on('request', request => {
+    if (request.url().includes('/api/crossex/history?')) historyRequests.push(request.url());
+  });
+  await service.tick();
+  const costs = page.getByRole('region', { name: '本次开仓成本' });
+  const button = name => page.getByRole('button', { name, exact: true });
+  await costs.getByText('逐笔已核对 2 / 2 笔委托').waitFor();
+  assert.deepEqual(historyRequests, []);
+  assert.equal(await page.locator('.cx-history[open]').count(), 0);
+  assert.equal(calls, 9);
+  for (const value of ['-10 USDT', '0.25 USDT', '-9.75 USDT', '10 bp']) assert.ok((await costs.innerText()).includes(value), await costs.innerText());
+  if (process.env.TP_CROSSEX_SCREENSHOTS) await costs.screenshot({ path: 'output/playwright/crossex-1280-opening-card.png', caret: 'initial' });
+  await layout(page, '1280-opening-costs');
+  await button('查看 250 笔成交').click();
+  assert.equal(await costs.locator('tbody tr').count(), 50);
+  await button('本次开仓下一页').click();
+  await costs.getByText('第 2 / 5 页').waitFor();
+  assert.equal(calls, 9);
+  assert.doesNotMatch(await costs.innerText(), /other/);
+  await page.setViewportSize(mobile);
+  await layout(page, '390-opening-details');
+  await button('收起 250 笔成交').click();
+  if (process.env.TP_CROSSEX_SCREENSHOTS) await costs.screenshot({ path: 'output/playwright/crossex-390-opening-card.png', caret: 'initial' });
+  await layout(page, '390-opening-costs');
+  await page.locator('.cx-history > summary').click();
+  await button('近期成交').click();
+  await button('查看本次开仓成本').click();
+  assert.ok(await costs.evaluate(node => node === document.activeElement));
+  assert.equal(calls, 9);
 });
 
 test('CrossEx 已有归属配对持仓继续开仓、等待价差、切异空腿拦截与合并档位提示，1280 / 390', { timeout: 30000 }, async t => {

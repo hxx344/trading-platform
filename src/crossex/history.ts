@@ -622,7 +622,7 @@ function matchAction(
 // Linked batch orders (POC/RPI + Market/IOC and Dual-FOK first + delayed/sliced hedges) share an opaque batch id.
 // One-click balance orders (koru-br-/koru-bh-/cx-br-/cx-bh-) and rebalance orders (cx-reb-) are standalone repair legs excluded from time-based guess pairing.
 const linkedPrefix = /^(?:koru|cx)-[mrifh]-/;
-const balancePrefix = /^(?:koru|cx)-b[rh]-|^cx-reb-/;
+export const balancePrefix = /^(?:koru|cx)-b[rh]-|^cx-reb-/;
 function linkedPair(group: InternalLeg[], orders: Map<string, Order>, live: Set<string>): PairedExecution | undefined {
   const makers = group.filter(l => l.orderId && makerBatch(l.text ?? '', orders.get(l.orderId)?.tif) !== undefined);
   const makerLeg = makers.length === 1

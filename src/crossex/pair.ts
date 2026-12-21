@@ -10,6 +10,7 @@ import {
   isMarketSupportedVenue,
   type Account,
   type Intent,
+  type Job,
   type LegacyVenue,
   type LegSide,
   type LegSpec,
@@ -147,6 +148,14 @@ export function isLegacyKoruPair(pair: PairConfig): boolean {
 export function resolvePair(plan: Pick<Plan, 'pair' | 'short'>): PairConfig {
   if (plan.pair) return plan.pair;
   return legacyKoruPair(plan.short === 'OKX' ? 'OKX' : 'BINANCE');
+}
+
+export function canReadOpeningHistory(job: Job): boolean {
+  if (job.status !== 'completed' || job.plan.action !== 'open' || job.pending || job.ioc || job.pendingHedge) return false;
+  const { legA, legB, ratioMode, ratio } = resolvePair(job.plan);
+  const a = parseSymbolInfo(legA.symbol), b = parseSymbolInfo(legB.symbol);
+  return !!a && !!b && a.base === b.base && a.quote === b.quote && legA.side !== legB.side &&
+    ratioMode === 'qty' && new D(ratio).eq(1) && new D(job.done).gt(0) && new D(job.done).eq(job.plan.qty);
 }
 
 export function resolveMakerLeg(plan: Pick<Plan, 'mode' | 'makerLeg'>): MakerLeg {

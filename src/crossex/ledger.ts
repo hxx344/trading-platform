@@ -294,6 +294,13 @@ export function openLedger(dir: string, assertWriter: () => void, onBlock?: () =
   }
   return {
     get state() { return state; }, get revision() { return revision; },
+    // The executions index retains this job across pruning. Never use the 20-row display tail as a ledger.
+    currentExecutions(limit: number): Order[] {
+      assertOpen();
+      if (!db || !state.job) return [];
+      return db.prepare('SELECT payload FROM executions WHERE jobId=? LIMIT ?')
+        .all(state.job.id, limit).map(row => JSON.parse(String(row.payload)) as Order);
+    },
     get evidence() { return unsaved ?? state; }, get iocEvidence() { return unsavedIoc ?? state.iocEvidence; },
     get blocked() { return blocked(); },
     saveEvidence, recover, rejectAccepted,

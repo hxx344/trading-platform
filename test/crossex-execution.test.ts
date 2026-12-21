@@ -3288,6 +3288,72 @@ test('CrossEx 双 FOK 冲突解困：异号实仓偏差拦截 resolve-conflict�
   assert.equal(settled2.job!.pendingHedge?.gateAvgPrice, '10');
 });
 
+test('CrossEx 开仓补查从执行账本读取超过展示上限的当前任务，重启、并发和换任务不串单', async t => {
+  const f = await fixture(t);
+  await f.start({ qty: '165' });
+  const running = await f.read();
+  const get = (refresh = false) => f.service.openingHistory(running.job!.id, running.bindingVersion, 1, refresh);
+  await assert.rejects(get(), /任务或账户已变化/);
+  for (let i = 0; i < 11; i++) await f.tick(15000);
+  f.restart();
+  const state = await f.read();
+  assert.equal(state.job?.status, 'completed');
+  assert.ok(state.job.lastOrders.length < 22);
+  let calls = 0;
+  f.flags.reads.historyPage = (async (kind, venue, page, symbol) => {
+    calls++;
+    assert.equal(kind, 'trades');
+    assert.equal(page, 1);
+    assert.equal(symbol, venue + '_FUTURE_KORU_USDT');
+    const rows = f.orders.filter(o => o.venue === venue).map(o => ({
+      venue, id: o.id, orderId: o.id, qty: o.filled, price: venue === 'GATE' ? '10' : '10.01',
+      side: o.side, at: o.at, fee: venue === 'GATE' ? '-0.01' : '0.03', feeCoin: 'USDT',
+    }));
+    return { rows, rawCount: rows.length, foreignVenueCount: 0, nonKoruCount: 0, headers: emptyHeaders() };
+  }) as CrossExClient['historyPage'];
+  const [a, b] = await Promise.all([get(), get()]);
+  assert.deepEqual(a, b);
+  assert.equal(a.issue, null);
+  assert.equal(a.coveredOrders, 22);
+  assert.equal(a.summary?.totalCostUsdt, '-1.43');
+  assert.equal((await get()).tradeCount, 22);
+  assert.equal(calls, 2);
+  assert.equal((await f.read()).revision, state.revision);
+  await get(true);
+  assert.equal(calls, 4);
+  await assert.rejects(f.service.openingHistory(state.job.id, 'stale', 1, false), /任务或账户/);
+  await f.start({ qty: '15' });
+  await assert.rejects(get(), /任务或账户/);
+  await f.tick();
+  const newer = await f.read();
+  const next = () => f.service.openingHistory(newer.job!.id, newer.bindingVersion, 1, false);
+  assert.equal((await next()).tradeCount, 2);
+  saveCredentials(f.dir, { key: 'other', secret: 'other' });
+  await assert.rejects(next());
+  assert.equal(calls, 6);
+});
+
+test('CrossEx 开仓补查鉴权失败清除结果，在途凭据失效停止继续翻页', async t => {
+  const f = await fixture(t);
+  await f.start({ qty: '15' });
+  await f.tick();
+  const state = await f.read();
+  const get = () => f.service.openingHistory(state.job!.id, state.bindingVersion, 1, false);
+  f.flags.reads.historyPage = async () => { throw new ReadFailure('fixture-private-error', true); };
+  await assert.rejects(get(), /鉴权失败/);
+  f.flags.reads.historyPage = async () => { throw new Error('fixture-private-error'); };
+  await assert.rejects(get(), error => error instanceof ContractError && !error.message.includes('fixture-private-error'));
+  let calls = 0;
+  f.flags.reads.historyPage = (async (_, venue) => {
+    if (++calls === 2) saveCredentials(f.dir, null);
+    const rows = Array.from({ length: 100 }, (__, i) => tradeRow(venue, 'other' + i, f.flags.now));
+    return { rows, rawCount: rows.length, foreignVenueCount: 0, nonKoruCount: 0, headers: emptyHeaders() };
+  }) as CrossExClient['historyPage'];
+  await assert.rejects(get(), /凭据/);
+  assert.equal(calls, 2);
+  assert.equal(f.orders.length, 2);
+});
+
 function emptyHeaders(patch: Partial<{ total: number | null; offset: number | null; limit: number | null; headerInvalid: boolean; hasContentRange: boolean }> = {}) {
   return { total: null, offset: null, limit: null, headerInvalid: false, hasContentRange: false, ...patch };
 }

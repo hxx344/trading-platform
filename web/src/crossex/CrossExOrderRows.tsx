@@ -1,6 +1,6 @@
 import type { ReactNode } from 'react';
 import type { FeeSummary } from '../../../src/crossex/history.ts';
-import { isMarketOrder, isRebalanceOrderText, type Order } from '../../../src/crossex/types.ts';
+import { isMarketOrder, isRebalanceOrderText, type Order, type Trade } from '../../../src/crossex/types.ts';
 import { stamp } from '../labels.ts';
 import { baseCoinOf } from '../../../src/crossex/pair.ts';
 import { TableEmpty } from '../StateViews.tsx';
@@ -14,6 +14,19 @@ export function HistoryMetric({ name, value, note, tone }: { name: string; value
     <strong className={tone && 'cx-' + tone}>{value}</strong>
     {note ? <small>{note}</small> : null}
   </div>;
+}
+
+export function TradeRows({ rows }: { rows: Trade[] }) {
+  return <div className="table-wrap"><table className="data cx-trades">
+    <thead><tr><th>时间</th><th>场所</th><th>方向</th><th>成交数量</th><th>成交价格</th><th>手续费</th><th>角色</th><th>成交号 / 订单号</th></tr></thead>
+    <tbody>{rows.map(row => <tr key={row.venue + row.id}>
+      <td>{stamp(row.at)}</td><td>{VENUE[row.venue]}{row.symbol && <small className="cx-cell-note">{row.symbol}</small>}</td><td>{SIDE_LABEL[row.side]}</td>
+      <td>{row.qty}</td><td>{row.price}</td>
+      <td>{formatFee(row.fee, row.feeCoin, row.feeRate)}</td>
+      <td>{row.role === 'MAKER' ? 'Maker' : row.role === 'TAKER' ? 'Taker' : '—'}</td>
+      <td>{row.orderId ? `${row.id} / ${row.orderId}` : row.id}</td>
+    </tr>)}</tbody>
+  </table></div>;
 }
 
 export function OrderRows({ rows, fees }: { rows: Order[]; fees?: ReadonlyMap<string, FeeSummary> }) {

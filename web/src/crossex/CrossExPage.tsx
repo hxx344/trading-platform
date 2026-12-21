@@ -323,7 +323,7 @@ function CrossExDesk({ onExpired, retired, initialPair }: PageProps & { initialP
     {state.job && (
       <LazyBoundary what="CrossEx 执行进度" className="panel-note err">
         <Suspense fallback={<StatePanel kind="loading" title="正在加载任务进度…" />}>
-          <CrossExProgressPanel key={state.job.id} vm={vm} job={state.job} state={state} />
+          <CrossExProgressPanel key={state.job.id} vm={vm} job={state.job} state={state} onExpired={onExpired} />
         </Suspense>
       </LazyBoundary>
     )}

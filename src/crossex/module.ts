@@ -90,6 +90,19 @@ export function crossExModule(service?: CrossExService, books = createBookStream
         },
       },
       {
+        method: 'GET', path: '/api/crossex/opening-history', timeoutMs: 25_000,
+        async handle(request) {
+          const { service: active } = session(request);
+          const params = request.url.searchParams;
+          const jobId = params.get('jobId'), binding = params.get('bindingVersion');
+          const page = params.get('page') ?? '1', refresh = params.get('refresh') ?? '0';
+          if (!jobId || !binding || !/^[1-9]\d{0,2}$/.test(page) || Number(page) > 200 || !/^[01]$/.test(refresh)) {
+            throw new ContractError(400, 'invalid_param', '开仓成交查询参数无效');
+          }
+          return { status: 200, body: await active.openingHistory(jobId, binding, Number(page), refresh === '1') };
+        },
+      },
+      {
         method: 'GET', path: '/api/crossex/history', timeoutMs: 25_000,
         async handle(request) {
           const { service: active, subject } = session(request);

@@ -6,7 +6,7 @@ import { pairedVolume } from './CrossExHistoryPairs.tsx';
 
 type Props = { summary: HistorySummary } & (
   | { scope: 'recent'; onShowAll: () => void }
-  | { scope: 'all' }
+  | { scope: 'all' | 'opening' }
 );
 
 export function recentHistoryLimitText(s: HistorySummary) {
@@ -41,9 +41,9 @@ export function CrossExHistorySummary(props: Props) {
     </Callout>}
     <div className="cx-metrics cx-history-metrics">
       <HistoryMetric
-        name="历史配对批次"
+        name={props.scope === 'opening' ? '本次配对批次' : '历史配对批次'}
         value={pairedVolume(s)}
-        note={recent ? '仅统计近期完整批次' : '仅统计已加载的完整批次'}
+        note={props.scope === 'opening' ? '仅本次开仓' : recent ? '仅统计近期完整批次' : '仅统计已加载的完整批次'}
       />
       <HistoryMetric
         name="差价损失"

@@ -2,15 +2,13 @@ import { CrossExHistoryPairs } from './CrossExHistoryPairs.tsx';
 import { lazy, Suspense, useMemo, useState } from 'react';
 import { analyzeCrossExHistory } from '../../../src/crossex/history.ts';
 import { isMakerMode, type State } from '../../../src/crossex/types.ts';
-import { stamp } from '../labels.ts';
+import { canReadOpeningHistory } from '../../../src/crossex/pair.ts';
 import { LazyBoundary } from '../LazyBoundary.tsx';
 import { Callout, TableEmpty } from '../StateViews.tsx';
-import { formatFee, VENUE } from './crossex-form.ts';
 import { CrossExHistorySummary, recentHistoryLimitText } from './CrossExHistorySummary.tsx';
-import { OrderRows } from './CrossExOrderRows.tsx';
+import { OrderRows, TradeRows } from './CrossExOrderRows.tsx';
 
 const CrossExAllTrades = lazy(() => import('./CrossExAllTrades.tsx').then(m => ({ default: m.CrossExAllTrades })));
-const side = { BUY: '买', SELL: '卖' };
 
 export function CrossExHistoryBody({ state, onExpired }: { state: State; onExpired: () => void }) {
   const [tab, setTab] = useState<'open' | 'orders' | 'trades' | 'all'>('open');
@@ -38,6 +36,14 @@ export function CrossExHistoryBody({ state, onExpired }: { state: State; onExpir
   return <div className="panel-body">
     <div className="cx-seg cx-seg-wrap">{(['open', 'orders', 'trades', 'all'] as const).map(key =>
       <button key={key} type="button" aria-pressed={tab === key} onClick={() => setTab(key)}>{labels[key]}</button>)}</div>
+    {tab === 'trades' && state.job && canReadOpeningHistory(state.job) && <div className="cx-line">
+      <span>近期成交仅展示账户最近 100 条。本次开仓会按原单自动补查。</span>
+      <button type="button" className="button secondary" onClick={() => {
+        const section = document.querySelector<HTMLElement>('.cx-opening-history');
+        section?.focus({ preventScroll: true });
+        section?.scrollIntoView({ block: 'center' });
+      }}>查看本次开仓成本</button>
+    </div>}
     {tab === 'all' ? (
       <LazyBoundary what="全部成交分页" className="panel-note err">
         <Suspense fallback={<TableEmpty>正在加载全部成交明细…</TableEmpty>}>
@@ -68,16 +74,7 @@ export function CrossExHistoryBody({ state, onExpired }: { state: State; onExpir
                   <b>逐笔成交明细</b>
                   <span>{state.trades.length ? `共 ${state.trades.length} 笔` : '逐笔未返回，以上按委托记录统计'}</span>
                 </div>
-                {state.trades.length > 0 && <div className="table-wrap"><table className="data cx-trades">
-                  <thead><tr><th>时间</th><th>场所</th><th>方向</th><th>成交数量</th><th>成交价格</th><th>手续费</th><th>角色</th><th>成交号 / 订单号</th></tr></thead>
-                  <tbody>{state.trades.map(row => <tr key={row.venue + row.id}>
-                    <td>{stamp(row.at)}</td><td>{VENUE[row.venue]}{row.symbol && <small className="cx-cell-note">{row.symbol}</small>}</td><td>{side[row.side]}</td>
-                    <td>{row.qty}</td><td>{row.price}</td>
-                    <td>{formatFee(row.fee, row.feeCoin, row.feeRate)}</td>
-                    <td>{row.role === 'MAKER' ? 'Maker' : row.role === 'TAKER' ? 'Taker' : '—'}</td>
-                    <td>{row.orderId ? `${row.id} / ${row.orderId}` : row.id}</td>
-                  </tr>)}</tbody>
-                </table></div>}
+                {state.trades.length > 0 && <TradeRows rows={state.trades} />}
                 <small className="muted">仅统计最近 100 条委托与成交。普通 Maker、RPI 挂单与关联对冲按原号汇总，仅将已结清且双腿等量的完整批次计入配对成本。差价损失 = 买入金额 − 卖出金额（正为损失、负为收益），实际价差 =（卖出 − 买入）÷ 买入。手续费按交易所原符号统计（正为扣费、负为返佣），缺费或非 USDT 币种不折算计入合计成本，不含资金费率与股息。如需跨页查看全部历史，请切换至「全部成交」标签。</small>
               </div> : state.historyError ? <TableEmpty>历史记录读取失败，请刷新重试</TableEmpty>
                 : limitText ? <div className="cx-history-trades">

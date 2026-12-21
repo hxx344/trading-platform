@@ -4,7 +4,7 @@ import { ChevronDown, Clock3, History, Info, Pause, ReceiptText, SlidersHorizont
 import type { Job, State } from '../../../src/crossex/types.ts';
 import { isJobFok, isMakerMode, isMakerTif, isMarketOrder, MAKER_MODES, usesMarketHedge } from '../../../src/crossex/types.ts';
 import {
-  baseCoinOf, formatLegShort, formatPairLabel, isLegacyExecution, isLegacyKoruPair,
+  baseCoinOf, canReadOpeningHistory, formatLegShort, formatPairLabel, isLegacyExecution, isLegacyKoruPair,
   ownedSymbolMap, resolveMakerLeg, resolvePair, resolveRoleSpecs, supportsMinSpread,
 } from '../../../src/crossex/pair.ts';
 import Decimal from '../../../src/vendor/decimal.mjs';
@@ -17,6 +17,7 @@ import {
   editScope, pausedDraft, type PausedDraft, type ConflictSlot,
 } from './crossex-form.ts';
 import { OrderRows } from './CrossExOrderRows.tsx';
+import { CrossExOpeningHistory } from './CrossExOpeningHistory.tsx';
 import { CrossExTaskOverview } from './CrossExTaskOverview.tsx';
 import { routineMaker } from './crossex-display.ts';
 import type { CrossExVM } from './use-crossex.ts';
@@ -57,7 +58,7 @@ function MakerProgress({ job, state }: { job: Job; state: State }) {
   </>;
 }
 
-export function CrossExProgressPanel({ vm, job, state }: { vm: CrossExVM; job: Job; state: State }) {
+export function CrossExProgressPanel({ vm, job, state, onExpired }: { vm: CrossExVM; job: Job; state: State; onExpired: () => void }) {
   const { plan, status, pending } = job;
   const pair = resolvePair(plan);
   const isLegacyPair = isLegacyKoruPair(pair);
@@ -218,6 +219,9 @@ export function CrossExProgressPanel({ vm, job, state }: { vm: CrossExVM; job: J
           onClick={() => void vm.control('archive-missing')}>归档查无委托</button>
       </div>}
       {job.exitTriggered && <strong className="cx-warn">退出条件已触发，恢复后继续只减，不再等待门槛。</strong>}
+      {canReadOpeningHistory(job) && <CrossExOpeningHistory
+        key={state.sessionScope + ':' + state.bindingVersion + ':' + job.id}
+        state={state} jobId={job.id} onExpired={onExpired} />}
       <CrossExTaskOverview job={job} state={state} vm={vm} routine={routine} />
       {remaining && <p className="cx-job-message">本任务剩余 {remaining.qty} {unit}，含缓冲所需保证金 {num(remaining.margin, 2)} USDT。</p>}
       <div className="cx-line cx-task-info">

@@ -12,6 +12,7 @@ import { privateReads, rememberEvidence, watchEvidence } from './evidence.ts';
 import { computePairPricing, estimatePairBatchUsd, pickTierForNotional, reconcileGenericPending } from './generic-exec.ts';
 import { active, D, isFlat, matched, matchedPairPositions, parseBalanceStrategy, parsePlan, parseShort, parseSlippageBps, requireBalanceReady, requireCurrent, requireLeverageReady, requireOwned, requirePlan, requireTradingPair, residualInfo } from './guards.ts';
 import { analyzeCrossExHistory, type HistoryAnalysis } from './history.ts';
+import { createOpeningScan, OPENING_ORDER_LIMIT } from './opening-history.ts';
 import { conflict, digest, emptyEvidence, openLedger, venues, type Command, type Ledger } from './ledger.ts';
 import { createMarket, type MarketFeed } from './market.ts';
 import {
@@ -21,6 +22,7 @@ import {
   accountRisksFor,
   activeOwnedSymbols,
   baseCoinOf,
+  canReadOpeningHistory,
   closeOrderSide,
   collectRequiredSymbols,
   collectTrackedSymbols,
@@ -264,10 +266,15 @@ export function openCrossEx({ dir, assertWriter, now = Date.now, market = create
   const inflightStates = new Map<string, Promise<StateSnapshot>>();
   let latestAccountCache: { account: Account; bindingFingerprint: string; updatedAt: number } | null = null;
   let historyEpoch = 0;
+  let openingCache: {
+    revision: number; lastAccess: number; scan: ReturnType<typeof createOpeningScan>;
+    flight?: Promise<void>;
+  } | null = null;
   let historyCache: HistoryCache | null = null;
   let historyInflight: { bindingVersion: string; epoch: number; mode: 'initial' | 'refresh' | 'loadMore'; promise: Promise<HistoryCache> } | null = null;
   function clearHistoryCache() {
     historyEpoch++;
+    openingCache = null;
     historyCache = null;
     historyInflight = null;
   }
@@ -1917,6 +1924,48 @@ export function openCrossEx({ dir, assertWriter, now = Date.now, market = create
     }
     return { apiKey: creds.key, apiSecret: creds.secret, uid: binding.uid, revision: binding.fingerprint };
   }
+  async function openingHistory(jobId: string, bindingVersion: string, page: number, refresh: boolean) {
+    await ready;
+    assertActive();
+    const { binding, job } = book.state;
+    if (!binding || !job || job.id !== jobId || book.state.bindingVersion !== bindingVersion ||
+        book.state.inBatch || !canReadOpeningHistory(job)) throw conflict('开仓任务或账户已变化，请刷新');
+    if (!Number.isInteger(page) || page < 1 || page > 200) throw conflict('成交页码无效');
+    // Recheck the locked UID and on-disk fingerprint even when serving a finished scan.
+    try { connected(); } catch (error) { openingCache = null; throw error; }
+    if (!openingCache || openingCache.revision !== book.revision ||
+        (!openingCache.flight && (refresh || now() - openingCache.lastAccess >= HISTORY_EVICT_MS))) {
+      openingCache = {
+        revision: book.revision, lastAccess: now(),
+        scan: createOpeningScan(job, book.currentExecutions(OPENING_ORDER_LIMIT + 1)),
+      };
+    }
+    const entry = openingCache;
+    const current = () => {
+      if (entry !== openingCache || entry.revision !== book.revision || stopping || context?.stopped()) return false;
+      connected();
+      return true;
+    };
+    try {
+      if (!entry.flight) {
+        entry.flight = entry.scan.advance(client(), current, now).finally(() => { entry.flight = undefined; });
+      }
+      await entry.flight;
+      assertActive();
+      if (!current()) throw conflict('开仓任务或账户已变化，请刷新');
+      entry.lastAccess = now();
+      return entry.scan.result(bindingVersion, page);
+    } catch (error) {
+      if (openingCache === entry) openingCache = null;
+      if (error instanceof ReadFailure && error.auth) {
+        if (book.state.bindingVersion === bindingVersion) clearHistoryCache();
+        throw new ContractError(502, 'crossex_auth_failed', 'CrossEx 鉴权失败，请核对连接');
+      }
+      if (error instanceof ContractError) throw error;
+      throw new ContractError(502, 'opening_history_failed', '本次开仓成交补查失败，请稍后重试');
+    }
+  }
+
   function historyTargetSymbols(): string[] {
     const syms = new Set<string>(venues.map(legacyKoruSymbol));
     const activeP = currentActivePair();
@@ -2382,7 +2431,7 @@ export function openCrossEx({ dir, assertWriter, now = Date.now, market = create
   }
 
   return {
-    state, history, readonlyState, latestAccount, readCredentialsForReuse, l205Claims,
+    state, history, openingHistory, readonlyState, latestAccount, readCredentialsForReuse, l205Claims,
     catalog: (q: CatalogQuery) => catalogSvc.search(q),
     preview, balancePreview, rebalancePreview, command, status, seal, tick, preemptInFlight,
     busy: () => blocked() || working || commanding || active(book.state) || book.state.leverage || !isFlat(book.state.owned, book.state.ownedBySymbol)

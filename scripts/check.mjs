@@ -1,10 +1,12 @@
-// Parallel type-check runner for server (`tsconfig.json`) and web (`web/tsconfig.json`).
+// Parallel type checks and fast cross-module source contracts. CI also runs the full test files in its shards.
 // Uses per-worktree incremental buildinfo in os.tmpdir() by default (pass `--no-incremental` for a cold full check).
 import { spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { mkdirSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
+import { run } from 'node:test';
+import { spec } from 'node:test/reporters';
 
 const noIncremental = process.argv.includes('--no-incremental');
 const root = resolve(process.cwd());
@@ -32,9 +34,33 @@ function runProject(name, projectFile, buildInfoName) {
   });
 }
 
+async function checkSourceContracts() {
+  // Use the CI tests themselves. A renamed or skipped guard must not silently turn this into a no-op.
+  const required = new Set([
+    /^服务端代码不直接调用 AbortSignal\.any/, /^架构基线：既有循环/, /^架构基线：基础设施/,
+    /^P1-12 契约：src\/crossex/, /^#85 P2-1 契约：src\/crossex/,
+  ]);
+  let success = false;
+  const results = run({
+    files: ['test/any-signal.test.ts', 'test/architecture.test.ts', 'test/crossex-refusal-contract.test.ts'],
+    testNamePatterns: [...required], timeout: 30_000,
+    setup(reporter) {
+      reporter.on('test:pass', ({ name, skip, todo }) => {
+        if (!skip && !todo) for (const pattern of required) if (pattern.test(name)) required.delete(pattern);
+      });
+      reporter.on('test:summary', data => { if (data.file === undefined) success = data.success; });
+    },
+  });
+  let output = '';
+  for await (const line of results.compose(spec)) output += line;
+  if (required.size) output += `未通过或未找到源码检查：${[...required].join('、')}\n`;
+  return { code: success && !required.size ? 0 : 1, output };
+}
+
 const results = await Promise.all([
   runProject('server', 'tsconfig.json', 'server.tsbuildinfo'),
   runProject('web', 'web/tsconfig.json', 'web.tsbuildinfo'),
+  checkSourceContracts(),
 ]);
 
 let failed = false;

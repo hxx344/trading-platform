@@ -31,8 +31,8 @@ jobs:
           [[ "$RUN_ID" =~ ^[0-9]+$ ]] || { echo '无效的运行编号' >&2; exit 1; }
           gh run rerun "$RUN_ID" --failed
           echo "已自动重跑 ci 运行 $RUN_ID 的失败任务" >>"$GITHUB_STEP_SUMMARY"
-  # release.yml fails as soon as it sees attempt 1 fail. Once a later attempt of that main push passes, rerun the failed
-  # jobs of the first release attempt on the same commit, as the release doc asks; wait-ci still gates publishing.
+  # wait-ci allows 30s for the automatic retry to register. If release already failed (e.g. a delayed retry),
+  # rerun its failed jobs once after the same main push passes. wait-ci still gates publishing.
   rerun-release:
     if: >-
       github.event.workflow_run.conclusion == 'success' &&

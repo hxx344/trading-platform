@@ -403,7 +403,12 @@ test('原表导入保留 DEX 价差已同步余额，HTTP 接口返回的账本�
     const bodyText = await res.text();
     const parsed = JSON.parse(bodyText);
     assert.equal(parsed.summary.byExchange.find((item: { mode: string }) => item.mode === 'dex-spread')?.total, 750);
-    assert.equal(bodyText.includes('101'), false);
+    // The import generation is a digest of metadata including a random UUID. Its hex digits can contain "101".
+    const { generation, ...payload } = parsed;
+    assert.match(generation, /^[0-9a-f]{64}$/);
+    assert.equal(generation, (await w.store.state()).generation);
+    assert.equal(JSON.stringify(payload).includes('101'), false);
+    assert.doesNotMatch(bodyText, /"accountIndex"\s*:/);
     assert.equal(bodyText.toLowerCase().includes(L1_X), false);
   } finally {
     await new Promise(resolve => server.close(resolve));

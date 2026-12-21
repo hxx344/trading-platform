@@ -38,7 +38,7 @@ function scripted(polls: Array<Run[] | Error>, releaseTime = epoch + 10) {
       now: () => clock,
       wallNow: () => epoch + 10 + clock,
       log: (line: string) => { lines.push(line); },
-      appearMs: 30, limitMs: 100, intervalMs: 10,
+      appearMs: 30, limitMs: 100, intervalMs: 10, retryMs: 25,
     },
   };
 }
@@ -267,12 +267,52 @@ test('发布门禁：应答不完整或混入别的提交时算读取失败', ()
   }
 });
 
-test('发布门禁：等到 ci 通过才放行，失败立即拒绝', async () => {
+test('发布门禁：主线首轮失败只等已有重跑登记，实际通过才放行', async () => {
+  const first = run('push', 'completed', 'failure', 2);
+  const old = run('workflow_dispatch', 'completed', 'success', 1);
+  const retry = run('push', 'queued', null, 2, { attempt: 2 });
+  const passed = { ...retry, status: 'completed', conclusion: 'success' };
+  const recovered = scripted([[first, old], [first, old], [retry, old], [retry], [passed]]);
+  assert.deepEqual(await waitForCi(recovered.options), { ok: true, reason: 'passed', runs: [passed] });
+  assert.equal(recovered.elapsed(), 40, '已登记的重跑可在登记窗口之后完成');
+  assert.ok(recovered.lines.some(line => line.includes('等待自动重跑')));
+
+  const noRetry = scripted([[first, old]]);
+  assert.equal((await waitForCi(noRetry.options)).reason, 'failed');
+  assert.equal(noRetry.elapsed(), 25);
+  const nearLimit = scripted([[run('push', 'in_progress', null, 2)], [first]]);
+  nearLimit.options.limitMs = 15;
+  assert.equal((await waitForCi(nearLimit.options)).reason, 'failed');
+  assert.equal(nearLimit.elapsed(), 15);
+  const unreadable = scripted([[first], new Error('HTTP 503')]);
+  assert.equal((await waitForCi(unreadable.options)).reason, 'unreadable');
+  assert.equal(unreadable.elapsed(), 25);
+
+  const failed = scripted([[first], [{ ...first, attempt: 2 }], [passed]]);
+  assert.equal((await waitForCi(failed.options)).reason, 'failed');
+  assert.equal(failed.reads(), 2);
+  for (const conclusion of ['cancelled', 'timed_out', 'skipped', null]) {
+    const terminal = scripted([[{ ...first, conclusion }], [passed]]);
+    assert.equal((await waitForCi(terminal.options)).reason, 'failed');
+    assert.equal(terminal.reads(), 1);
+  }
+  const manual = run('workflow_dispatch', 'completed', 'failure', 3);
+  const refused = scripted([[first, manual], [passed]]);
+  assert.equal((await waitForCi(refused.options)).reason, 'failed');
+  assert.equal(refused.reads(), 1);
+  const stale = scripted([[first], [retry], [{ ...first, conclusion: 'success' }]]);
+  assert.equal((await waitForCi(stale.options)).reason, 'unreadable');
+  const contradiction = scripted([[first], [{ ...first, conclusion: 'success' }]]);
+  assert.equal((await waitForCi(contradiction.options)).reason, 'unreadable');
+  assert.equal(contradiction.elapsed(), 25);
+});
+
+test('发布门禁：等到 ci 通过才放行，重跑失败立即拒绝', async () => {
   const waiting = scripted([[], [run('push', 'queued')], [run('push', 'in_progress')], [run('push', 'completed', 'success')]]);
   assert.deepEqual(await waitForCi(waiting.options), { ok: true, reason: 'passed', runs: [run('push', 'completed', 'success')] });
   assert.equal(waiting.reads(), 4);
 
-  const failing = scripted([[run('push', 'in_progress')], [run('push', 'completed', 'failure')], [run('push', 'completed', 'success')]]);
+  const failing = scripted([[run('push', 'in_progress')], [run('push', 'completed', 'failure', 1, { attempt: 2 })], [run('push', 'completed', 'success')]]);
   const failed = await waitForCi(failing.options);
   assert.equal(failed.ok, false);
   assert.equal(failed.reason, 'failed');

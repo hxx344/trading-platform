@@ -4,6 +4,7 @@ const APPEAR_MS = 180_000;
 const LIMIT_MS = 25 * 60_000;
 const INTERVAL_MS = 10_000;
 const REQUEST_MS = 20_000;
+const RETRY_MS = 30_000;
 
 export type Run = {
   id: number; number: number; attempt: number; event: string; branch: string | null;
@@ -120,6 +121,8 @@ export type WaitOptions = {
   // How long to wait in total once a run has been seen queued or running.
   limitMs?: number;
   intervalMs?: number;
+  // Registration only. Once an attempt starts, the original total limit still applies.
+  retryMs?: number;
 };
 
 export async function waitForCi(options: WaitOptions): Promise<{ ok: boolean; reason: Verdict | 'unreadable'; runs: Run[] }> {
@@ -129,6 +132,7 @@ export async function waitForCi(options: WaitOptions): Promise<{ ok: boolean; re
   let seenMain: Run | undefined;
   let seenManual: Run | undefined;
   let releaseTime: number | undefined;
+  let retryUntil: number | undefined;
   for (;;) {
     let runs: Run[] = [];
     let state: Verdict | 'unreadable';
@@ -140,6 +144,11 @@ export async function waitForCi(options: WaitOptions): Promise<{ ok: boolean; re
       const main = ordered.find(run => run.event === 'push' && run.branch === 'main');
       const manual = ordered.find(run => run.event === 'workflow_dispatch' && (main !== undefined || run.branch === options.tag));
       if (!atLeastAsRecent(main, seenMain)) throw new Error('先前已见的主线运行或重跑缺失');
+      if (seenMain?.status === 'completed' && seenMain.conclusion === 'failure' &&
+          main?.id === seenMain.id && main.attempt === seenMain.attempt &&
+          (main.status !== 'completed' || main.conclusion !== 'failure')) {
+        throw new Error('已失败的主线尝试返回了矛盾结果');
+      }
       seenMain = main;
       state = verdict(main);
       if (atLeastAsRecent(manual, seenManual)) seenManual = manual;
@@ -147,6 +156,13 @@ export async function waitForCi(options: WaitOptions): Promise<{ ok: boolean; re
       if (main) {
         // Compare creation with the end of the main attempt. Rerunning an old manual preflight keeps its creation time.
         if (state === 'failed' && manual && manual.createdAt > main.updatedAt) { state = verdict(manual); replacement = manual; }
+        // ci-retry.yml reruns only the first failure. Do not fail release in the gap before GitHub registers it.
+        if (!replacement && state === 'failed' && main.attempt === 1 && main.conclusion === 'failure') {
+          retryUntil ??= Math.min(now() + (options.retryMs ?? RETRY_MS), started + limitMs);
+          seen = true;
+        } else {
+          retryUntil = undefined;
+        }
       } else if (manual) {
         if (releaseTime === undefined) {
           releaseTime = await options.releaseCreatedAt();
@@ -172,6 +188,13 @@ export async function waitForCi(options: WaitOptions): Promise<{ ok: boolean; re
       log(`读取 ci 运行失败：${(error as Error).message}`);
     }
     if (state === 'passed') return { ok: true, reason: state, runs };
+    if (retryUntil !== undefined) {
+      const remaining = retryUntil - now();
+      if (remaining <= 0) return { ok: false, reason: state, runs };
+      log(`主线 ci ${seenMain?.id} 首次失败，等待自动重跑登记`);
+      await sleep(Math.min(intervalMs, remaining));
+      continue;
+    }
     if (state === 'failed') return { ok: false, reason: state, runs };
     if (state === 'pending') seen = true;
     if (now() - started >= (seen ? limitMs : appearMs)) return { ok: false, reason: state, runs };

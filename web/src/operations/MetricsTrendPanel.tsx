@@ -235,7 +235,7 @@ function SampleStatus({ live }: { live: LiveResource<MetricsHistoryPayload> }) {
   // The server and browser clocks can differ. Advance the age at query time by local elapsed time only.
   const elapsed = Math.max(0, local - (live.receivedAt ?? local));
   const delayed = data.now - latest.ts + elapsed > 2 * data.sampleIntervalMs;
-  const retained = live.status === 'offline' ? '网络离线' : live.status === 'paused' ? '刷新暂停'
+  const retained = live.resuming ? null : live.status === 'offline' ? '网络离线' : live.status === 'paused' ? '刷新暂停'
     : live.status === 'loading' ? '正在刷新' : null;
   const current = live.status === 'ready' && live.receivedAt !== null && !live.error && !data.writes.failing && !delayed;
   return <>

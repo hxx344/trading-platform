@@ -65,7 +65,7 @@ function Quote({ query, onExpired }: { query: Query; onExpired: () => void }) {
   }, [deadline, fresh, expiryTick]);
   const failure = readFailure(read);
   if (failure) return <StatePanel kind="error" title="读取报价失败" detail={failure} />;
-  if (read.status === 'paused') return <StatePanel kind="empty" title="报价刷新已暂停" />;
+  if (read.status === 'paused' && !read.resuming) return <StatePanel kind="empty" title="报价刷新已暂停" />;
   if (!data) return <StatePanel kind="loading" title="正在读取链上报价和交易所盘口…" />;
   if (!fresh) return <StatePanel kind="empty" title="本次报价已过期" detail="正在等待新的链上报价和交易所盘口。" />;
   const execution = data.dex.execution;

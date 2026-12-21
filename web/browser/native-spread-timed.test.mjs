@@ -3,7 +3,7 @@ import { randomUUID } from 'node:crypto';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { summarizeNativePortfolio } from '../../src/dual-leg/native-portfolio.ts';
-import { json, launchBrowser, mobile, openPage, serve, viewport } from './fixture.mjs';
+import { hidden, json, launchBrowser, mobile, nextRequest, openPage, serve, viewport } from './fixture.mjs';
 
 const venues = ['binance', 'bybit'];
 const symbol = 'BTCUSDT';
@@ -303,6 +303,16 @@ test('原生跨所断网保留旧价差，等恢复请求返回再显示正常�
     assert.equal(await panel.locator('.ns-kpi-grid').getAttribute('data-stale'), String(stale));
     assert.equal(await panel.locator('.ns-kpi-card strong').first().innerText(), spread);
   };
+  await check('每 5 秒更新', false, '+0.1000%');
+  const quote = await panel.locator('.ns-kpi-grid').elementHandle();
+  await hidden(page, true);
+  const resume = await nextRequest(page, '**/api/native-spread/details*');
+  await hidden(page, false);
+  const pending = await resume.taken;
+  await check('上次数据', true, '+0.1000%');
+  assert.ok(await quote.evaluate(node => node.isConnected));
+  assert.equal(await panel.getByRole('button', { name: '刷新详情' }).count(), 1);
+  await pending.fallback();
   await check('每 5 秒更新', false, '+0.1000%');
   await page.context().setOffline(true);
   await check('网络离线 · 待刷新', true, '+0.1000%');

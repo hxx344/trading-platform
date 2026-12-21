@@ -140,7 +140,7 @@ export function rememberWithdrawals(memory: Record<string, number>, quote: Quote
   if (quote.venue === 'GATE') remember('RPI:' + symbol, quote.bookSpec?.validAfter);
 }
 
-// 独立于状态与预览。SSE 每帧都是完整视图，重连和切腿都从空值开始。
+// 独立于状态与预览。仅同一订阅因标签隐藏暂停时保留展示帧，仍由 displayBook 校验时效与撤盘。
 export function useCrossExBooks(
   short: ShortVenue,
   now: number,
@@ -176,9 +176,9 @@ export function useCrossExBooks(
       timer = setTimeout(connect, delay);
       delay = Math.min(delay * 2, 15_000);
     }
-    function connect() {
+    function connect(resume = false) {
       close();
-      setReceived(null);
+      if (!resume) setReceived(null);
       if (!enabled || document.hidden || !navigator.onLine) { setStatus('已暂停'); return; }
       setStatus('连接中');
       const qs = new URLSearchParams({ short });
@@ -234,12 +234,12 @@ export function useCrossExBooks(
     function handleEnvChange() {
       if (!enabled || document.hidden || !navigator.onLine) {
         close();
-        setReceived(null);
+        if (!enabled || !navigator.onLine) setReceived(null);
         setStatus('已暂停');
         return;
       }
       delay = 1000;
-      if (!source) connect();
+      if (!source) connect(true);
     }
     connect();
     document.addEventListener('visibilitychange', handleEnvChange);

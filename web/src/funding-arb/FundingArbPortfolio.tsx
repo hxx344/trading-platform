@@ -19,7 +19,7 @@ interface Props {
 }
 const fmt = (n: number | null | undefined) => n == null || !Number.isFinite(n) ? '未核实'
   : n.toLocaleString('zh-CN', { minimumFractionDigits: 2, maximumFractionDigits: 5 });
-const current = <T,>(r: LiveResource<T>) => !r.error && r.status !== 'offline' && r.status !== 'paused' ? r.data : null;
+const current = <T,>(r: LiveResource<T>) => !r.error && r.status !== 'offline' && (r.status !== 'paused' || r.resuming) ? r.data : null;
 
 function HoldingCard({ holding: h, now, slippage, onExpired, onOpenDetail }: {
   holding: Holding; now: number; slippage: number; onExpired: () => void;

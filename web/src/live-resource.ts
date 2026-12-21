@@ -9,7 +9,11 @@
 // - 最后一个订阅者离开即中止读取和计时。只有明确指定 retain 的展示资源可在本页会话内复用。
 
 export type ResourceStatus = 'loading' | 'ready' | 'error' | 'paused' | 'offline';
-export type ResourceSnapshot<T> = { data: T | null; error: Error | null; status: ResourceStatus; receivedAt: number | null; cached?: boolean };
+export type ResourceSnapshot<T> = {
+  data: T | null; error: Error | null; status: ResourceStatus; receivedAt: number | null; cached?: boolean;
+  // 仅表示同一订阅从正常显示到后台暂停、回前台复核的过程。不能据此认定数据仍有效。
+  resuming?: boolean;
+};
 /** A pending retry keeps the last failure visible until a read actually succeeds. */
 export const readFailure = (resource: Pick<ResourceSnapshot<unknown>, 'error' | 'status'>) =>
   resource.status === 'offline' ? '网络离线' : resource.error?.message ?? null;
@@ -70,7 +74,8 @@ export function createResourceStore(env: ResourceEnvironment) {
     return min;
   };
   const publish = (entry: Entry, next: Partial<ResourceSnapshot<unknown>>) => {
-    entry.snapshot = { ...entry.snapshot, ...next };
+    const { resuming: _previous, ...snapshot } = entry.snapshot;
+    entry.snapshot = { ...snapshot, ...next };
     for (const subscriber of [...entry.subscribers]) subscriber.listener(entry.snapshot);
   };
   const cancel = (entry: Entry) => {
@@ -84,12 +89,12 @@ export function createResourceStore(env: ResourceEnvironment) {
     const ms = interval(entry);
     if (ms === null || entry.stopped || entry.request || !readable(entry)) return;
     const wait = entry.lastAttemptAt === null ? 0 : Math.max(0, Math.min(entry.lastAttemptAt + ms, entry.reuseUntil ?? Infinity) - env.now());
-    entry.timer = env.setTimer(() => { entry.timer = undefined; void start(key, entry, true); }, wait);
+    entry.timer = env.setTimer(() => { entry.timer = undefined; void start(key, entry, 'poll'); }, wait);
   };
-  const start = (key: string, entry: Entry, routine = false): Promise<void> => {
+  const start = (key: string, entry: Entry, reason: 'explicit' | 'poll' | 'resume' = 'explicit'): Promise<void> => {
     if (entries.get(key) !== entry) return Promise.resolve();
     // 不可读时记下这次显式要求的重读（如写入后的 refresh），恢复后补读，不能被吞掉。
-    if (!readable(entry)) { entry.stopped = false; entry.interrupted = true; suspend(entry); return Promise.resolve(); }
+    if (!readable(entry)) { entry.stopped = false; entry.interrupted = true; suspend(entry, false); return Promise.resolve(); }
     cancel(entry);
     entry.reuseUntil = null;
     entry.stopped = false; entry.interrupted = false;
@@ -98,7 +103,9 @@ export function createResourceStore(env: ResourceEnvironment) {
     const request = { controller: new AbortController(), done: Promise.resolve() };
     entry.request = request;
     entry.lastAttemptAt = env.now();
-    if (!routine || entry.snapshot.status !== 'ready' || entry.snapshot.cached || entry.snapshot.data === null) publish(entry, { status: 'loading' });
+    if (reason !== 'poll' || entry.snapshot.status !== 'ready' || entry.snapshot.cached || entry.snapshot.data === null) {
+      publish(entry, { status: 'loading', resuming: reason === 'resume' && entry.snapshot.resuming });
+    }
     request.done = (async () => {
       let value: unknown, failure: unknown, ok = false;
       try { value = await entry.read(request.controller.signal); ok = true; } catch (error) { failure = error; }
@@ -113,11 +120,14 @@ export function createResourceStore(env: ResourceEnvironment) {
     })();
     return request.done;
   };
-  const suspend = (entry: Entry) => {
+  const suspend = (entry: Entry, visibility = true) => {
     if (entry.request || entry.lastAttemptAt === null) entry.interrupted = true;
     cancel(entry);
     const status: ResourceStatus = env.online() ? 'paused' : 'offline';
-    if (entry.snapshot.status !== status) publish(entry, { status });
+    const previous = entry.snapshot;
+    const resuming = visibility && status === 'paused' && previous.data !== null && !previous.cached
+      && !previous.error && (previous.status === 'ready' || !!previous.resuming);
+    if (previous.status !== status || !!previous.resuming !== resuming) publish(entry, { status, resuming });
   };
   // 新订阅者或更短的间隔：按当前最小间隔判断是否已到期，到期立即读，否则重排计时器。
   const catchUp = (key: string, entry: Entry) => {
@@ -144,7 +154,7 @@ export function createResourceStore(env: ResourceEnvironment) {
     if (entry.request) return;
     const ms = interval(entry);
     // 后台计时器可能被浏览器节流：恢复前台时补读已到期的资源；轮询资源暂停后一律重读。
-    if (suspended && (ms !== null || entry.interrupted) || ms !== null && (entry.lastAttemptAt === null || env.now() - entry.lastAttemptAt >= ms)) void start(key, entry);
+    if (suspended && (ms !== null || entry.interrupted) || ms !== null && (entry.lastAttemptAt === null || env.now() - entry.lastAttemptAt >= ms)) void start(key, entry, 'resume');
     else if (suspended) publish(entry, { status: entry.snapshot.error ? 'error' : 'ready' });
     else schedule(key, entry);
   };

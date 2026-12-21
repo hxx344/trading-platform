@@ -193,7 +193,7 @@ export function OverviewPage({ onExpired, onOpenKillSwitch, refreshNonce = 0 }: 
             本地缓存只读快照（0 外网阻塞） · 更新于 {clock(receivedAt ?? data.generatedAt)}
             {status === 'error' || status === 'offline'
               ? `（刷新失败：${error?.message ?? '网络离线'}，下方为上次快照）`
-              : res.cached || status === 'loading'
+              : res.cached || (status === 'loading' && !res.resuming)
                 ? '（正在同步最新快照…）'
                 : ''}
           </p>

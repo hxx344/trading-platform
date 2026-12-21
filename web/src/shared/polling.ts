@@ -84,9 +84,9 @@ export function startActivityPolling<T>({ active = true, page = typeof document 
     polling = startPolling({ ...options, intervalMs, immediate: activated ? true : options.immediate });
     activated = true;
   }
-  const restore = () => { synchronize(); void polling?.refresh({ replace: true }); };
-  const visibility = () => { if (page?.hidden) synchronize(); else restore(); };
-  page?.addEventListener("visibilitychange", visibility);
+  // 可见性恢复在 synchronize 中替换后台请求。紧随的 focus/pageshow 与它共用在途读取。
+  const restore = () => { synchronize(); if (!page?.hidden) void polling?.refresh(); };
+  page?.addEventListener("visibilitychange", synchronize);
   const unsubscribe = readActivity.subscribe(synchronize);
   const view = typeof window === 'undefined' ? undefined : window;
   view?.addEventListener('focus', restore); view?.addEventListener('pageshow', restore);
@@ -96,6 +96,6 @@ export function startActivityPolling<T>({ active = true, page = typeof document 
   return {
     refresh() { return polling?.refresh() ?? Promise.resolve(); },
     setActive(value: boolean) { enabled = value; synchronize(); },
-    stop() { stopped = true; polling?.stop(); polling = null; unsubscribe(); page?.removeEventListener("visibilitychange", visibility); network?.removeEventListener("online", restore); network?.removeEventListener("offline", synchronize); view?.removeEventListener('focus', restore); view?.removeEventListener('pageshow', restore); },
+    stop() { stopped = true; polling?.stop(); polling = null; unsubscribe(); page?.removeEventListener("visibilitychange", synchronize); network?.removeEventListener("online", restore); network?.removeEventListener("offline", synchronize); view?.removeEventListener('focus', restore); view?.removeEventListener('pageshow', restore); },
   };
 }

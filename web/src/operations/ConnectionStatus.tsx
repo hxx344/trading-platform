@@ -10,17 +10,18 @@ const STATE_CLASS = { ok: 'connection-good', warn: 'connection-slow', down: 'con
 
 export function ConnectionStatus({ onExpired }: { onExpired: () => void }) {
   const details = useStatusDetails();
-  const { data, status, receivedAt } = useLiveResource<HostView>(HOST_PATH, { intervalMs: HOST_REFRESH_MS, timeoutMs: HOST_TIMEOUT_MS, read: readHost, onExpired });
+  const { data, status, receivedAt, resuming } = useLiveResource<HostView>(HOST_PATH, { intervalMs: HOST_REFRESH_MS, timeoutMs: HOST_TIMEOUT_MS, read: readHost, onExpired });
   const current = status === 'ready' ? data : null;
+  const measurement = resuming ? data : current;
   const quality = connectionQuality(status, current?.latencyMs ?? null);
   const links = data?.connections ?? [];
   const tone = current ? servicesTone(links) : '';
-  const label = QUALITY_LABELS[quality];
+  const label = resuming ? '上次' : QUALITY_LABELS[quality];
   const linkSummary = tone === 'alert' ? '，有连线断开' : tone === 'warn' ? '，有连线异常' : '';
   return <details name="shell-status" ref={details} className={`connection-status connection-${quality}${tone ? ` links-${tone}` : ''}`}>
-    <summary aria-label={`本机到服务器：${label}${current ? `，${current.latencyMs} 毫秒` : ''}${linkSummary}`}>
+    <summary aria-label={`本机到服务器：${label}${measurement ? `，${measurement.latencyMs} 毫秒` : ''}${linkSummary}`}>
       <Activity size={15} aria-hidden="true" /><span className="connection-label">本机 → 服务器</span>
-      <span role="status">{label}</span>{current ? <span className="connection-latency">{current.latencyMs} ms</span> : null}
+      <span role="status">{label}</span>{measurement ? <span className="connection-latency">{measurement.latencyMs} ms</span> : null}
       {tone ? <span className={`connection-links ${tone}`} aria-hidden="true">!</span> : null}
     </summary>
     <div className="connection-details">

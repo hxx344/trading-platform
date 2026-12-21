@@ -256,7 +256,7 @@ function useWriter({ generation, onExpired, onLedger, onWritten }: { generation:
    */
   const sync = useCallback(async (manual: boolean) => {
     if (running.current) return;
-    running.current = true; setBusy(true); setSyncing(true);
+    running.current = true; setBusy(true); setSyncing(manual);
     if (manual) { setError(null); setSaved(''); }
     const request = new AbortController(); syncRequest.current = request;
     try {

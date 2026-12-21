@@ -121,10 +121,11 @@ function useFunding(market: FundingMarket, onExpired: () => void): SettledFundin
       : live.error instanceof ApiError ? '历史资金费暂不可用，请稍后刷新。价差行情继续更新。' : '历史资金费校验失败，将在下一轮自动重试。'
     : '';
   const { refresh: reread } = live;
+  const loading = refreshing || (live.status === 'loading' && !live.resuming);
   return {
     history: live.data, previous: !!live.cached || live.status !== 'ready', error,
-    loading: refreshing || live.status === 'loading' || backfilling,
-    refreshing: refreshing || live.status === 'loading',
+    loading: loading || backfilling,
+    refreshing: loading,
     refresh: () => { setRefreshing(true); void reread().finally(() => setRefreshing(false)); },
   };
 }

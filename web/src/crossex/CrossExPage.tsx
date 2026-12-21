@@ -176,14 +176,14 @@ function Ticket({ state, vm }: { state: State; vm: CrossExVM }) {
         <span>预计 {p?.batches ?? '—'} 批{batchUsd !== null ? ` · 单批约 $${num(batchUsd, 2)}` : ''}</span>
         <span>{notionalPair ? '配比偏差' : marketHedge ? '预估吃单价差' : '限价最差价差'} <b>{num(p?.worstBps, 2)} bp</b></span>
       </div>}
-      {maker && !preview && previewMakerPx && previewHedgePx && p && p.expiresAt > now && !p.errors.length && !vm.unavailable &&
+      {maker && !preview && previewMakerPx && previewHedgePx && p && p.expiresAt > now && !p.errors.length && (!vm.unavailable || vm.reviewing) &&
         <div className="cx-line"><span>试算挂单价 <b>{previewMakerPx}</b> {quoteCoinOf(makerSpec.symbol) ?? 'USD'}</span><span>{marketHedge ? <>{VENUE[draft.short]} 市价对冲（末档参考 <b>{previewHedgePx}</b> USDT）</> : <>{formatLegShort(hedgeSpec)} IOC 保护价 <b>{previewHedgePx}</b> {quoteCoinOf(hedgeSpec.symbol) ?? 'USD'}</>}</span></div>}
       {live && <div className="cx-line cx-leverage"><span>可用 <b>{num(state.account?.available, 2)} USD</b></span>
         <span>当前杠杆 <b>{levA}× / {levB}×</b></span></div>}
       {opening && <OpeningMargin plan={estimate?.plan} state={state} vm={vm} />}
       {!vm.busyJob && p?.waitForSpread && <Callout tone="warning">{koreaPair(activePair) ? p.errors[0] : '价差未达'}。启动后按间隔复查，满 24 小时仍未达时暂停。</Callout>}
       {!emptyAmount && !vm.busyJob && !vm.switchingShort && (estimate?.error || errors.length > 0) && <Callout tone="warning">{estimate?.error || errors.join(' · ')}</Callout>}
-      {deny && !errors.includes(deny) && (vm.switchingShort || deny !== estimate?.error) && <small className="muted">{deny}</small>}
+      {deny && !vm.reviewing && !errors.includes(deny) && (vm.switchingShort || deny !== estimate?.error) && <small className="muted">{deny}</small>}
       {preview ? <div className="cx-preview">
         <b>实盘预览 · {remaining > 0 ? '剩余 ' + remaining + ' 秒' : '已失效，请重新预览'}</b>
         <p className="cx-pre">{summary(preview.plan)}</p>
@@ -308,7 +308,7 @@ function CrossExDesk({ onExpired, retired, initialPair }: PageProps & { initialP
     {vm.marketOnly && <Callout tone="info">当前组合仅供查看行情，未开放下单、调整杠杆和调仓。切换行情不会更改已保存的自动调仓设置。</Callout>}
     <DomainTradeRecovery key={state.sessionScope} domain="crossex" sessionScope={state.sessionScope}
       onAcknowledged={() => void refresh()} onSeal={busy || vm.unavailable ? undefined : vm.seal} />
-    {vm.unavailable && (!vm.switching || !!error || vm.stale) && <Callout tone={vm.stale && !error ? 'warning' : 'error'}>{error?.message ?? '连接中断或数据过期'}。以下为上次读数（{clock(state.now)}），暂不能启动新任务。</Callout>}
+    {vm.unavailable && !vm.reviewing && (!vm.switching || !!error || vm.stale) && <Callout tone={vm.stale && !error ? 'warning' : 'error'}>{error?.message ?? '连接中断或数据过期'}。以下为上次读数（{clock(state.now)}），暂不能启动新任务。</Callout>}
     {banner && !(verified && banner.tone === 'info' && banner.text === state.notice) && <Callout tone={banner.tone}>{banner.text}</Callout>}
     {state.notice && !verified && <Callout tone={state.notice.startsWith('执行账本暂不可写') ? 'error' : 'warning'}>{state.notice}</Callout>}
     {state.accountError && <Callout tone="error">{state.accountError}</Callout>}

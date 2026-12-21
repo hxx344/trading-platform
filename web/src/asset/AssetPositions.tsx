@@ -65,10 +65,10 @@ export function AssetPositions({ onExpired }: { onExpired: () => void }) {
   const { data, status } = live;
   if (live.error instanceof ApiError && live.error.status === 404) return <StatePanel kind="empty" title="本服务没有配置资产账本" detail="在「设置」页「从工作台导入」启用资产账本后，这里显示各交易所账户的持仓。" />;
   const offline = status === 'offline';
-  const reading = status === 'loading';
+  const reading = status === 'loading' && !live.resuming;
   const error = offline ? '网络已断开，恢复连接后自动更新。' : live.error?.message;
   const changeFilter = (key: keyof Filters, value: string) => setFilters({ ...filters, [key]: value, ...(key === 'exchange' ? { account: '' } : {}) });
-  const stale = offline || status === 'paused' || !!error || !!data && oldTime(data.generatedAt, now);
+  const stale = offline || !!live.resuming || status === 'paused' || !!error || !!data && oldTime(data.generatedAt, now);
   const exchanges = data?.exchanges ?? [];
   const exchangeOptions = exchanges.map(exchange => [exchange.id, exchange.name] as const);
   const groups = exchanges.filter(exchange => !filters.exchange || exchange.id === filters.exchange);

@@ -5,7 +5,7 @@ import { test } from 'node:test';
 import { summarizeCycle } from '../../src/asset/positions-cycle.ts';
 import { summarizeNativePortfolio } from '../../src/dual-leg/native-portfolio.ts';
 import { buildOpportunityRow, DEFAULT_FUNDING_ARB_QUERY } from '../../src/funding-arb/types.ts';
-import { json, launchBrowser, mobile, openPage, serve, viewport } from './fixture.mjs';
+import { hidden, json, launchBrowser, mobile, nextRequest, openPage, serve, viewport } from './fixture.mjs';
 
 const now = Date.UTC(2026, 11, 17, 12);
 const at = new Date(now).toISOString(), since = now - 86_400_000;
@@ -110,6 +110,16 @@ test('持仓收益、预算和原生资金费规则草稿分开读取，预览�
   const budget = panel.getByLabel(/Binance .*资金预算/);
   await budget.fill('1199');
   await draft.waitFor({ state: 'hidden' });
+  const input = await budget.elementHandle();
+  await hidden(page, true);
+  const resume = await nextRequest(page, '**/api/native-spread/state');
+  await hidden(page, false);
+  const pending = await resume.taken;
+  assert.ok(await input.evaluate(node => node.isConnected));
+  assert.equal(await budget.inputValue(), '1199');
+  assert.deepEqual(writes, []);
+  await pending.fallback();
+  await page.waitForFunction(node => node.isConnected && node.value === '1199', input);
   await budget.fill('1200');
   await draft.waitFor();
   await checkLayout(page, 'allocation');

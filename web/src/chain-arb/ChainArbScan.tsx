@@ -123,11 +123,11 @@ export function ChainArbScan({ assetEnabled, onReview, onExpired }: { assetEnabl
   const [draft, setDraft] = useState<{ revision: number; form: BackgroundDraft } | null>(null);
   const [error, setError] = useState(''), [saving, setSaving] = useState(false), [saved, setSaved] = useState(false);
   const failure = readFailure(read), view = read.data?.view;
-  const pausedOrFailed = !!failure || read.status === 'paused';
+  const pausedOrFailed = !!failure || (read.status === 'paused' && !read.resuming);
   const [bandTick, tick] = useState(0);
   const { live, history, nextDeadline } = useMemo(
     () => backgroundBands(read.data, pausedOrFailed, performance.now()),
-    [read.data, pausedOrFailed, bandTick],
+    [read.data, read.status, pausedOrFailed, bandTick],
   );
   useEffect(() => {
     if (!Number.isFinite(nextDeadline)) return;

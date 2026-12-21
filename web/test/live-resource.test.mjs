@@ -137,6 +137,83 @@ function pendingReads() {
   return { calls, read };
 }
 
+test('live-resource：重复切回只复核一次，保留同一份数据与时间，收到新响应前不标就绪', async () => {
+  const { fake, store, snapshots, last } = setup();
+  const { calls, read } = pendingReads();
+  const leave = store.subscribe('/a', { read, intervalMs: 1000 }, snap => snapshots.push(snap));
+  const original = { value: 42 };
+  calls[0].resolve(original);
+  await fake.settle();
+  const at = last().receivedAt;
+  await fake.setHidden(true);
+  await fake.advance(60_000);
+  assert.equal(last().status, 'paused');
+  assert.equal(last().resuming, true);
+  assert.equal(last().data, original);
+  await fake.setHidden(false);
+  await fake.setHidden(false);
+  await fake.setOnline(true);
+  assert.equal(calls.length, 2);
+  assert.equal(last().status, 'loading');
+  assert.equal(last().resuming, true);
+  assert.equal(last().data, original);
+  assert.equal(last().receivedAt, at);
+  await fake.setHidden(true);
+  assert.ok(calls[1].aborted);
+  await fake.setHidden(false);
+  assert.equal(last().resuming, true);
+  calls[2].resolve({ value: 43 });
+  await fake.settle();
+  assert.equal(last().status, 'ready');
+  assert.ok(!last().resuming);
+  assert.equal(last().data.value, 43);
+  assert.equal(last().receivedAt, 60_000);
+  leave();
+});
+
+test('live-resource：显式读取、离线、失败重试与拒权不能伪装为静默恢复', async () => {
+  const { fake, store, snapshots, last } = setup();
+  const { calls, read } = pendingReads();
+  store.subscribe('/a', { read, intervalMs: 1000 }, snap => snapshots.push(snap));
+  await fake.setHidden(true);
+  await fake.setHidden(false);
+  assert.ok(!last().resuming);
+  calls.at(-1).resolve(1);
+  await fake.settle();
+  await fake.setHidden(true);
+  await fake.setHidden(false);
+  assert.equal(last().resuming, true);
+  calls.at(-1).reject(Object.assign(new Error('busy'), { status: 503 }));
+  await fake.settle();
+  assert.equal(last().status, 'error');
+  assert.equal(last().data, 1);
+  assert.ok(!last().resuming);
+  await fake.setHidden(true);
+  await fake.setHidden(false);
+  assert.ok(!last().resuming);
+  assert.equal(last().error.message, 'busy');
+  store.commit('/a', 2);
+  await fake.setHidden(true);
+  await store.refresh('/a');
+  await fake.setHidden(false);
+  assert.ok(!last().resuming);
+  store.commit('/a', 3);
+  await fake.setHidden(true);
+  await fake.setOnline(false);
+  await fake.setHidden(false);
+  await fake.setOnline(true);
+  assert.ok(!last().resuming);
+  store.commit('/a', 4);
+  await fake.setHidden(true);
+  await fake.setHidden(false);
+  assert.equal(last().resuming, true);
+  calls.at(-1).reject(Object.assign(new Error('denied'), { status: 403 }));
+  await fake.settle();
+  assert.equal(last().data, null);
+  assert.equal(last().receivedAt, null);
+  assert.ok(!last().resuming);
+});
+
 test('live-resource：后台读取时页面切到隐藏，在途读取不被中止、也不多发', async () => {
   const fake = fakeEnvironment();
   const store = createResourceStore(fake.env);

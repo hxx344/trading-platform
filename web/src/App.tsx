@@ -339,7 +339,7 @@ export function App() {
           {error instanceof ApiError && error.status === 404 ? <Callout tone="warning" action={{ label: '刷新页面', onClick: () => location.reload() }}>服务版本已切换，请刷新以载入对应的页面。</Callout> : null}
           {state?.retired ? <Callout tone="error">当前进程已失去写入权，请重启服务以恢复写入。</Callout> : null}
           {failed && !state ? <Callout tone="error" action={{ label: '重试', onClick: changed }}>无法连接服务：{error?.message ?? '网络离线'}</Callout> : null}
-          {stale && status !== 'paused' ? <Callout tone="warning" action={{ label: '刷新', onClick: changed }}>{status === 'offline' ? `网络离线（停留在 ${clock(receivedAt)}）` : error ? `刷新失败：${error.message}（停留在 ${clock(receivedAt)}）` : `正在刷新，下方仍是 ${clock(receivedAt)} 的结果`}</Callout> : null}
+          {stale && !shell.resuming && status !== 'paused' ? <Callout tone="warning" action={{ label: '刷新', onClick: changed }}>{status === 'offline' ? `网络离线（停留在 ${clock(receivedAt)}）` : error ? `刷新失败：${error.message}（停留在 ${clock(receivedAt)}）` : `正在刷新，下方仍是 ${clock(receivedAt)} 的结果`}</Callout> : null}
           {!expired && <TradeRequestsPanel />}
           <LazyBoundary key={current} what={crumb.page}>
             <Suspense fallback={<StatePanel kind="loading" title="加载中…" />}>

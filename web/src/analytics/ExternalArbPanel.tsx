@@ -233,8 +233,10 @@ export const ExternalArbPanel = memo(function ExternalArbPanel({
   }, []);
 
   const path = analyticsExternalArbPath(range);
+  // 同步中缩短同一订阅的间隔，前台恢复仍由共享读取层发起一次。
+  const [syncPath, setSyncPath] = useState<string | null>(null);
   const res = useLiveResource<ExternalArbReport>(path, {
-    intervalMs: ANALYTICS_REFRESH_MS,
+    intervalMs: syncPath === path ? SYNC_POLL_MS : ANALYTICS_REFRESH_MS,
     timeoutMs: ANALYTICS_TIMEOUT_MS,
     onExpired,
   });
@@ -270,50 +272,7 @@ export const ExternalArbPanel = memo(function ExternalArbPanel({
     }
   }, [data, inProgress, lastSuccessAt]);
 
-  useEffect(() => {
-    if (!inProgress) return;
-    let cancelled = false;
-    let inFlight = false;
-    let timer = 0;
-    const clearPoll = () => {
-      if (timer !== 0) {
-        window.clearTimeout(timer);
-        timer = 0;
-      }
-    };
-    const schedule = () => {
-      clearPoll();
-      if (cancelled || document.hidden) return;
-      timer = window.setTimeout(() => {
-        timer = 0;
-        if (cancelled || document.hidden || inFlight) return;
-        inFlight = true;
-        void Promise.resolve(refresh()).finally(() => {
-          inFlight = false;
-          if (!cancelled && !document.hidden) schedule();
-        });
-      }, SYNC_POLL_MS);
-    };
-    const onVisibility = () => {
-      if (cancelled) return;
-      if (document.hidden) {
-        clearPoll();
-      } else if (!inFlight) {
-        inFlight = true;
-        void Promise.resolve(refresh()).finally(() => {
-          inFlight = false;
-          if (!cancelled && !document.hidden) schedule();
-        });
-      }
-    };
-    document.addEventListener('visibilitychange', onVisibility);
-    schedule();
-    return () => {
-      cancelled = true;
-      clearPoll();
-      document.removeEventListener('visibilitychange', onVisibility);
-    };
-  }, [inProgress, refresh]);
+  useEffect(() => { setSyncPath(inProgress ? path : null); }, [inProgress, path]);
 
   const handleSync = async () => {
     if (actionLockRef.current || inProgress) return;

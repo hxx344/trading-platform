@@ -219,21 +219,21 @@ test('采样跨期、离线与等待恢复响应时不显示当前健康，缺�
   await trend.getByText('采样已延迟，显示历史结果').waitFor();
   assert.equal(await healthy.count(), 0);
 
-  const restore = async (action, label) => {
+  const restore = async (action, label, pendingLabel) => {
     await action(true);
     await trend.getByText(label).waitFor();
     assert.equal(await healthy.count(), 0);
     const request = await nextRequest(page, pattern);
     await action(false);
     const held = await request.taken;
-    await trend.getByText('正在刷新，显示上次结果').waitFor();
+    await trend.getByText(pendingLabel).waitFor();
     assert.equal(await healthy.count(), 0);
     await json(held, fresh);
     await healthy.waitFor();
     assert.equal(await trend.getByText(/显示上次结果/).count(), 0);
   };
-  await restore(value => hidden(page, value), '刷新暂停，显示上次结果');
-  await restore(value => page.context().setOffline(value), '网络离线，显示上次结果');
+  await restore(value => hidden(page, value), '采样已延迟，显示历史结果', '采样已延迟，显示历史结果');
+  await restore(value => page.context().setOffline(value), '网络离线，显示上次结果', '正在刷新，显示上次结果');
 });
 
 for (const size of [viewport, mobile]) {

@@ -6,7 +6,7 @@ import { openLedger } from '../../src/crossex/ledger.ts';
 import { crossExModule, crossExTradeRequests } from '../../src/crossex/module.ts';
 import { openCrossEx } from '../../src/crossex/service.ts';
 import { registerModuleHttp } from '../../src/module-routes.ts';
-import { hidden, launchBrowser, mobile, openPage, serve, viewport } from './fixture.mjs';
+import { hidden, launchBrowser, mobile, nextRequest, openPage, serve, viewport } from './fixture.mjs';
 
 function quote(venue, at) {
   const gate = venue === 'GATE', bid = gate ? '9.99' : '10.01', ask = gate ? '10' : '10.02';
@@ -244,8 +244,11 @@ test('CrossEx 双盘口独立推送、同批深度、断源回退与切腿，实
   books.push('OKX', snapshot());
   await cell('买一', 1).filter({ hasText: '9.995' }).waitFor();
   await Promise.all([books.closed('OKX'), hidden(page, true)]);
-  await cell('买一', 1).filter({ hasText: '—' }).waitFor();
+  assert.match(await cell('买一', 1).innerText(), /9\.995/);
   await Promise.all([subscribed('OKX'), hidden(page, false)]);
+  assert.match(await cell('买一', 1).innerText(), /9\.995/);
+  books.push('OKX', { ...snapshot(), rpi: book('9.996', '10') });
+  await cell('买一', 1).filter({ hasText: '9.996' }).waitFor();
 
   // 预览读到更低卖价，余批最低量增加，已预览的首批与后续状态试算相差 0.1 股。
   flags.previewAsk = '9.999';
@@ -255,6 +258,19 @@ test('CrossEx 双盘口独立推送、同批深度、断源回退与切腿，实
   await panel.getByText('试算本批 0.8 股').waitFor();
   await button('预览实盘开仓').click();
   await panel.getByText('预览首批 0.7 股').waitFor();
+  const confirm = button('确认实盘计划');
+  const preview = await page.locator('.cx-preview').elementHandle();
+  await Promise.all([books.closed('OKX'), hidden(page, true)]);
+  const stateRead = await nextRequest(page, '**/api/crossex/state?short=OKX*');
+  await Promise.all([subscribed('OKX'), hidden(page, false)]);
+  const waiting = await stateRead.taken;
+  assert.equal(await preview.evaluate(node => node.isConnected), true);
+  assert.equal(await confirm.isDisabled(), true);
+  assert.equal(await page.getByText(/连接中断或数据过期/).count(), 0);
+  assert.equal(await page.getByLabel('每腿总股数').inputValue(), '1.3');
+  await waiting.continue();
+  await page.locator('.cx-preview .danger:enabled').waitFor();
+  assert.equal(await preview.evaluate(node => node.isConnected), true);
   await button('返回修改').click();
   await panel.getByText('试算本批 0.8 股').waitFor();
 

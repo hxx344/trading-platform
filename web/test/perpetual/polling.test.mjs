@@ -52,6 +52,31 @@ test("inactive panels create no reads; restoring activity immediately resumes wi
   page.hidden = false; page.dispatchEvent(new Event("visibilitychange")); await flush(); assert.equal(calls, 5);
 });
 
+test('返回前台替换后台请求一次，连续 focus / pageshow 不打断新的读取', async t => {
+  const page = Object.assign(new EventTarget(), { hidden: true });
+  const view = new EventTarget();
+  const previous = globalThis.window;
+  globalThis.window = view;
+  const calls = [], values = [];
+  const poll = startActivityPolling({ page, intervalMs: 10_000, load: signal => new Promise(resolve => calls.push({ signal, resolve })),
+    onData: value => values.push(value), onError: assert.fail });
+  t.after(() => { poll.stop(); if (previous === undefined) delete globalThis.window; else globalThis.window = previous; });
+  await flush();
+  page.hidden = false;
+  page.dispatchEvent(new Event('visibilitychange'));
+  await flush();
+  assert.ok(calls[0].signal.aborted);
+  view.dispatchEvent(new Event('focus'));
+  view.dispatchEvent(new Event('pageshow'));
+  await flush();
+  assert.equal(calls.length, 2);
+  assert.ok(!calls[1].signal.aborted);
+  calls[1].resolve(2);
+  calls[0].resolve(1);
+  await flush();
+  assert.deepEqual(values, [2]);
+});
+
 test("pausing aborts the panel read, suppresses late results and leaves unrelated save operations alive", async t => {
   const page = Object.assign(new EventTarget(), { hidden: false });
   const mutation = new AbortController();

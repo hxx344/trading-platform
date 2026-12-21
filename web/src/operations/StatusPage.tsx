@@ -150,7 +150,7 @@ export function StatusPage({ onExpired }: { onExpired: () => void }) {
         </section>
       </div>
       <div className="status-feed">
-        <Resources host={host.data} failed={hostFailed} />
+        <Resources host={host.data} failed={hostFailed && !host.resuming} />
         {data.feishu && <section className="panel">
           <div className="section-head"><h2><BellRing size={16} />飞书告警发件箱</h2><a href="#/feishu-alerts">告警设置<ChevronRight size={14} /></a></div>
           <Feishu feishu={data.feishu} />

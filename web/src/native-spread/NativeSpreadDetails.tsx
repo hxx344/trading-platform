@@ -268,12 +268,12 @@ export const NativeSpreadDetails = memo(function NativeSpreadDetails({
       </div>
       <button type="button" className="spread-shortcut ns-switch" onClick={() => focusSpreadSection('native-ticket')}>返回委托</button>
       <div className="ns-head-actions">
-        {data ? <span className="muted">{refreshLabels[res.status]} · {timeLabel(data.fetchedAt)} 北京时间</span> : null}
+        {data ? <span className="muted">{res.resuming ? '上次数据' : refreshLabels[res.status]} · {timeLabel(data.fetchedAt)} 北京时间</span> : null}
         {data && <button type="button" className="spread-shortcut" onClick={() => focusSpreadSection('native-depth')}>
           <ChevronsDown size={15} aria-hidden="true" />盘口深度
         </button>}
         <button type="button" className="button secondary" disabled={switching || res.status === 'loading'} onClick={() => void refresh()}>
-          {res.status === 'loading' ? '读取中…' : '刷新详情'}
+          {res.status === 'loading' && !res.resuming ? '读取中…' : '刷新详情'}
         </button>
       </div>
     </header>

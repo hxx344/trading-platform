@@ -60,10 +60,12 @@ export function useCrossEx(onExpired: () => void, retired: boolean, showHistory 
   const resource = useLiveResource<State>(path, { onExpired, intervalMs: 2000, timeoutMs: 15000, clearOnError: readAccessDenied, read: readState });
   const { refresh, status } = resource;
   const accessDenied = readAccessDenied(resource.error);
-  const clearCache = retired || accessDenied || status === 'offline' || status === 'paused' || (!resource.data && status !== 'loading');
+  // 首次取历史或切腿途中切到后台，保持已有工作区挂载。旧快照只供切换期间展示。
+  const awaitingRead = status === 'loading' || (status === 'paused' && !resource.error);
+  const clearCache = retired || accessDenied || status === 'offline' || (!resource.data && !awaitingRead);
   if (clearCache) retained.current = null;
   else if (resource.data) retained.current = { data: resource.data, receivedAt: resource.receivedAt };
-  const fallback = !clearCache && !resource.data && status === 'loading' ? retained.current : null;
+  const fallback = !clearCache && !resource.data && awaitingRead ? retained.current : null;
   const state = accessDenied ? null : (resource.data ?? fallback?.data ?? null);
   const receivedAt = accessDenied ? null : (resource.data ? resource.receivedAt : (fallback?.receivedAt ?? null));
   const clock = useCoarseNow(1000, receivedAt);
@@ -105,13 +107,15 @@ export function useCrossEx(onExpired: () => void, retired: boolean, showHistory 
     setBalancePreview(null);
     setRebalancePreview(null);
   }, [accountId, state?.bindingVersion, state?.pendingLeverage?.requestId, job?.id, state?.revision]);
+  // 同一份快照短暂暂停只保留预览面板。确认始终受 unavailable、最新状态与原过期时间约束。
+  const reviewing = !!resource.resuming && !retired && !stale && validSessionScope(sessionScope);
   useEffect(() => {
-    if (unavailable && (!loadingHistory || stale)) {
+    if (unavailable && !reviewing && (!loadingHistory || stale)) {
       setPreview(null);
       setBalancePreview(null);
       setRebalancePreview(null);
     }
-  }, [unavailable, loadingHistory, stale]);
+  }, [unavailable, reviewing, loadingHistory, stale]);
 
   function edit(patch: Partial<Draft>) {
     if (lock.current || stopLock.current) return;
@@ -204,8 +208,9 @@ export function useCrossEx(onExpired: () => void, retired: boolean, showHistory 
                 : draft.action === 'open' && state.pendingLeverage ? '未核实杠杆，请先处理上次调整'
                   : draft.action === 'open' && account.openBlocked ? account.openBlocked
                     : estimate?.error ?? (estimate?.pricing?.waitForSpread ? null : estimate?.pricing?.errors[0]) ?? null;
-  const latest = useRef({ state, deny, preview: livePreview, balancePreview: liveBalancePreview, unavailable, serverNow, path, refresh });
-  latest.current = { state, deny, preview: livePreview, balancePreview: liveBalancePreview, unavailable, serverNow, path, refresh };
+  const currentView = { state, deny, preview: livePreview, balancePreview: liveBalancePreview, rebalancePreview: liveRebalancePreview, unavailable, serverNow, path, refresh };
+  const latest = useRef(currentView);
+  latest.current = currentView;
 
   // A delayed start/resume response must not block a known job's pause/stop or repaint its newer receipt.
   async function perform(work: () => Promise<void>, stopping = false) {
@@ -432,7 +437,9 @@ export function useCrossEx(onExpired: () => void, retired: boolean, showHistory 
     ].join('\n');
     if (!await dialog.confirm(text, { title: '确认一键调仓对齐', confirmLabel: '确认发送调仓委托', tone: 'danger' })) return;
     const current = latest.current;
-    if (current.unavailable || current.state?.revision !== rp.revision || rp.expiresAt <= current.serverNow()) {
+    if (current.unavailable || current.rebalancePreview?.previewId !== rp.previewId ||
+        current.state?.bindingVersion !== state.bindingVersion || current.state?.sessionScope !== state.sessionScope ||
+        current.state?.account?.uid !== account.uid || current.state?.revision !== rp.revision || rp.expiresAt <= current.serverNow()) {
       setRebalancePreview(null);
       throw new Error('调仓预览已失效，请重新预览');
     }
@@ -694,7 +701,7 @@ export function useCrossEx(onExpired: () => void, retired: boolean, showHistory 
   });
 
   return {
-    draft, activePair, marketOnly, mainSymbol, isLegacyPair, isLegacyExec, selectPair, edit, estimate, existingQty, preview: livePreview, clearPreview: () => setPreview(null), getPreview, start,
+    reviewing, draft, activePair, marketOnly, mainSymbol, isLegacyPair, isLegacyExec, selectPair, edit, estimate, existingQty, preview: livePreview, clearPreview: () => setPreview(null), getPreview, start,
     balancePreview: liveBalancePreview, clearBalancePreview: () => setBalancePreview(null), getBalancePreview, executeBalance,
     rebalancePreview: liveRebalancePreview, clearRebalancePreview: () => setRebalancePreview(null), getRebalancePreview, executeRebalance, saveRebalanceConfig, reconcileRebalance,
     state, resource, busy, stopBusy: halting || retired, busyJob, unavailable, switching, switchingShort, loadingHistory, stale, now, deny, setup, leverage, settleLeverage, control, savePlan, resolveConflict, handoffConflict, seal,

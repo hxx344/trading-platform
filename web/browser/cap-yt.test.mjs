@@ -1,7 +1,8 @@
-// Cap Pendle YT-stcUSD 监控页真实无头 Chrome 浏览器验收（1280×800 与 390×844，严格 CSP，4 分区子路由）。
+// Cap Pendle YT-stcUSD 监控页真实无头 Chrome 浏览器验收（1280×800 与 390×844，严格 CSP，5 分区子路由）。
 import assert from 'node:assert/strict';
 import { after, before, describe, test } from 'node:test';
 import { CAP_YT_CAMPAIGN, CAP_YT_CONTRACTS, CAP_YT_MORPHO_CORE_MARKET } from '../../src/cap-yt/contracts.ts';
+import { CAP_DUMP_TRACKED_WALLETS, CAP_DUMP_UPBIT_DEPOSITS } from '../../src/cap-yt/dump-registry.ts';
 import { createCapYtFeed } from '../../src/cap-yt/feed.ts';
 import { capYtHttp } from '../../src/cap-yt/http.ts';
 import { registerModuleHttp } from '../../src/module-routes.ts';
@@ -29,6 +30,13 @@ async function assertCleanLayout(page, label) {
   assert.equal(layout.inlineStyles, 0, `${label} 不允许在业务组件写内联 style`);
   assert.equal(layout.text.includes(W1_ADDR), false, `${label} 页面文本绝不含用户完整 EVM 地址`);
   assert.equal(layout.text.includes(W2_ADDR), false, `${label} 页面文本绝不含用户完整 EVM 地址`);
+  const lowerText = layout.text.toLowerCase();
+  for (const w of CAP_DUMP_TRACKED_WALLETS) {
+    assert.equal(lowerText.includes(w.address), false, `${label} 页面文本绝不含服务端追踪地址 ${w.key}`);
+  }
+  for (const dep of CAP_DUMP_UPBIT_DEPOSITS) {
+    assert.equal(lowerText.includes(dep.address), false, `${label} 页面文本绝不含 Upbit 通道完整地址 ${dep.key}`);
+  }
 }
 
 async function startCapYtPage(t, size, { empty = false, initialClock = Date.UTC(2026, 10, 21, 8, 0, 0), installClock = false } = {}) {
@@ -59,6 +67,19 @@ async function startCapYtPage(t, size, { empty = false, initialClock = Date.UTC(
             balances,
             blockNumber: ++block,
             blockTimestamp: clock,
+            dumpWallets: [
+              { key: 'safe_6b00', capBalance: 62_600_000, ethBalance: 0.012 },
+              { key: 'burner_6c40', capBalance: 5_000_000, ethBalance: 0.05 },
+              { key: 'burner_27e8', capBalance: 160_000, ethBalance: 0.0498 },
+              { key: 'res_0de2', capBalance: 510_000, ethBalance: 0 },
+              { key: 'res_3c4b', capBalance: 420_000, ethBalance: 0 },
+              { key: 'res_1f53', capBalance: 250_000, ethBalance: 0 },
+              { key: 'res_ff7d', capBalance: 220_000, ethBalance: 0 },
+              { key: 'res_434d', capBalance: 210_000, ethBalance: 0 },
+              { key: 'bithumb_01f9', capBalance: 5_050_000, ethBalance: 0.12 },
+              { key: 'upbit_hot', capBalance: 95_200_000, ethBalance: 4.5 },
+              { key: 'watch_7a84', capBalance: 14_170_000, ethBalance: 0.0001 },
+            ],
             morphoCore: {
               marketId: CAP_YT_MORPHO_CORE_MARKET.marketId,
               label: CAP_YT_MORPHO_CORE_MARKET.label,
@@ -152,6 +173,40 @@ async function startCapYtPage(t, size, { empty = false, initialClock = Date.UTC(
           };
         },
         async fetchPtTransfers() { throw new Error('测试扫描中断'); },
+        async fetchUpbitCapMarket() {
+          const bids = Array.from({ length: 30 }, (_, i) => ({
+            priceKrw: Number((58.0 - i * 0.15).toFixed(2)),
+            sizeCap: 420_000 + i * 30_000,
+          }));
+          const asks = Array.from({ length: 30 }, (_, i) => ({
+            priceKrw: Number((58.1 + i * 0.15).toFixed(2)),
+            sizeCap: 450_000 + i * 30_000,
+          }));
+          return {
+            fetchedAt: clock,
+            exchangeTimestamp: clock,
+            krwUsdt: 1475,
+            priceKrw: 58.05,
+            change24hPct: -1.85,
+            volume24hCap: 28_500_000,
+            volume24hKrw: 1_654_425_000,
+            bestBidKrw: bids[0].priceKrw,
+            bestAskKrw: asks[0].priceKrw,
+            levels: 30,
+            bids,
+            asks,
+          };
+        },
+        async fetchCapTransfers(fromBlock, toBlock) {
+          return {
+            events: [],
+            scannedFromBlock: fromBlock,
+            scannedToBlock: toBlock,
+            truncated: false,
+            droppedBlocks: 0,
+            endpointLabel: 'mock-rpc',
+          };
+        },
         async fetchMorphoMarkets() {
           return {
             ok: true,
@@ -534,15 +589,37 @@ describe('cap-yt browser', { concurrency: 2 }, () => {
     await morphoRegion.getByText('待放量 / 冒烟').waitFor();
     await assertCleanLayout(page, '桌面 market');
 
+    // 3.5) 切换到「主力与盘面」（#/cap-yt/dump）：校验充币进度、待充拆解、Upbit 盘口与历史对比
+    await subNav.getByRole('link', { name: /主力与盘面/ }).click();
+    assert.equal(await page.evaluate(() => location.hash), '#/cap-yt/dump');
+    const dumpProgress = page.getByRole('region', { name: '本轮向 Upbit 充币进度' });
+    await dumpProgress.getByText(/本轮已充 Upbit：9\.84M CAP/).waitFor();
+    await dumpProgress.getByText(/15\.1%/).waitFor();
+    const dumpInventory = page.getByRole('region', { name: '待充值筹码拆解' });
+    await dumpInventory.getByText('Bybit 滞留待提估算').waitFor();
+    await dumpInventory.getByText('估算', { exact: true }).waitFor();
+    const upbitPanel = page.getByRole('region', { name: 'Upbit KRW-CAP 盘口微结构' });
+    await upbitPanel.getByText(/按 Upbit KRW-USDT 折算/).waitFor();
+    await upbitPanel.getByText('-2% 买盘承接').waitFor();
+    const walletPanel = page.getByRole('region', { name: '追踪钱包实时库存' });
+    await walletPanel.getByText('主力 Safe 多签').waitFor();
+    await walletPanel.getByText('交易所路由与同期观察区（3 仓 · 不计入核心待充合计）').waitFor();
+    await page.getByRole('region', { name: '历史暴跌波段对比' }).getByText('第 5 轮 · 上次暴跌 -44%').waitFor();
+    await assertCleanLayout(page, '桌面 dump');
+
     // 4) 切换到「告警与配置」（#/cap-yt/alerts）：默认直接展开，验证保存、测试通知与 L089 跨页签草稿保留
     await subNav.getByRole('link', { name: /告警与配置/ }).click();
     assert.equal(await page.evaluate(() => location.hash), '#/cap-yt/alerts');
     const alertsPanel = page.locator('.capyt-alerts-panel');
+    await alertsPanel.getByText('充币进度告警').waitFor();
+    await alertsPanel.getByText('开砸前兆告警').waitFor();
+    await alertsPanel.getByText('盘面异动告警').waitFor();
+    await alertsPanel.getByLabel(/休眠分仓转入 ETH Gas 时提醒/).waitFor();
     await alertsPanel.getByLabel(/启用飞书告警/).check();
     await alertsPanel.getByLabel(/Implied APY 上限/).fill('17.5');
     await alertsPanel.getByRole('button', { name: '保存告警设置' }).click();
     await alertsPanel.getByText(/已保存并启用飞书告警/).waitFor();
-    await alertsPanel.getByText(/已开启 · 6 项/).waitFor();
+    await alertsPanel.getByText(/已开启 · 15 项/).waitFor();
 
     await alertsPanel.getByRole('button', { name: '发送测试通知' }).click();
     await alertsPanel.getByText(/已发送测试卡片到「测试飞书机器人」/).waitFor();
@@ -614,7 +691,7 @@ describe('cap-yt browser', { concurrency: 2 }, () => {
     await staleGetDone.promise;
     assert.equal(await alertsPanel.getByLabel(/Implied APY 上限/).inputValue(), '18.2', '在途旧 GET 被中止后表单必须停在 revision=2');
     assert.equal(await alertsPanel.getByRole('button', { name: '保存告警设置' }).isDisabled(), true);
-    await alertsPanel.getByText(/已开启 · 6 项/).waitFor();
+    await alertsPanel.getByText(/已开启 · 15 项/).waitFor();
 
     // 额外验证单调版本保护：即便离页重进拿到迟到低版本 GET（revision=1 < baseRevision=2），也绝不回滚表单或顶部状态胶囊，且不误报冲突
     await subNav.getByRole('link', { name: '仓位与收益' }).click();
@@ -637,7 +714,7 @@ describe('cap-yt browser', { concurrency: 2 }, () => {
     await alertsPanel.getByText('暂无触发记录').waitFor();
     assert.equal(staleGetServed, true);
     assert.equal(await alertsPanel.getByLabel(/Implied APY 上限/).inputValue(), '18.2', '低版本 GET 不得回滚已保存的高版本配置');
-    await alertsPanel.getByText(/已开启 · 6 项/).waitFor();
+    await alertsPanel.getByText(/已开启 · 15 项/).waitFor();
     assert.equal(await alertsPanel.getByText(/告警配置已在别处更新/).count(), 0, '低版本 GET 不得误报远端已更新');
 
     // 验证 409 乐观锁冲突跨页签保留 + 载入最新设置恢复
@@ -717,6 +794,7 @@ describe('cap-yt browser', { concurrency: 2 }, () => {
       ['#/cap-yt', '390px overview', () => page.locator('.capyt-pulse-strip').waitFor()],
       ['#/cap-yt/hedge', '390px hedge', () => page.getByRole('table', { name: '日期对冲节奏表' }).waitFor()],
       ['#/cap-yt/market', '390px market', () => page.locator('.capyt-chart-box svg').waitFor()],
+      ['#/cap-yt/dump', '390px dump', () => page.getByRole('region', { name: 'Upbit KRW-CAP 盘口微结构' }).waitFor()],
       ['#/cap-yt/alerts', '390px alerts', async () => {
         await page.locator('.capyt-alert-groups').waitFor();
         await alertsPanel.getByText('暂无触发记录').waitFor();

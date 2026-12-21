@@ -1,5 +1,5 @@
-// Cap Pendle YT-stcUSD 独立监控页（#/cap-yt、#/cap-yt/hedge、#/cap-yt/market、#/cap-yt/alerts，docs/cap-yt.md）：
-// - 顶部持久概览区（页头 + 折叠数据源健康抽屉、双进度细条、4 关键 KPI、4 URL 子页签导航）；
+// Cap Pendle YT-stcUSD 独立监控页（#/cap-yt、#/cap-yt/hedge、#/cap-yt/market、#/cap-yt/dump、#/cap-yt/alerts，docs/cap-yt.md）：
+// - 顶部持久概览区（页头 + 折叠数据源健康抽屉、双进度细条、4 关键 KPI、5 URL 子页签导航）；
 // - 复用资产模块 EVM 钱包地址（仅显示名称与末 4 位，严禁暴露完整 42 位地址）；
 // - 零内联 style=、零 <script>，遵循严格 CSP。
 import './cap-yt.css';
@@ -87,6 +87,7 @@ import {
 import { Callout, StatePanel, TableEmpty } from '../StateViews.tsx';
 import { readFailure } from '../live-resource.ts';
 import { CapYtAlertsPanel, type CapYtAlertEditorState, type CapYtAlertNotice } from './CapYtAlertsPanel.tsx';
+import { CapYtDumpPanel } from './CapYtDumpPanel.tsx';
 import { CapYtHedgePlanPanel } from './CapYtHedgePlanPanel.tsx';
 import { SvgPlot, type PlotLayer } from '../svg-plot.tsx';
 import { useCoarseNow, useLiveResource } from '../use-live-resource.ts';
@@ -868,6 +869,23 @@ export function CapYtPage({ tab, onExpired }: { tab: CapYtTab; onExpired: () => 
           {item.id === 'hedge' && hedgeBadgeText !== null && hedgeAction !== null ? (
             <span className={`capyt-tab-chip ${hedgeAction.tone} num`} title={hedgeDilutionTitle}>{hedgeBadgeText}</span>
           ) : null}
+          {item.id === 'dump' && display.dump ? (
+            <span
+              className={`capyt-tab-chip ${
+                !display.dump.progress.ledgerComplete || display.dump.scan.state === 'error'
+                  ? 'err'
+                  : display.dump.scan.state === 'catching_up'
+                    ? 'warn'
+                    : 'info'
+              } num`}
+            >
+              {!display.dump.progress.ledgerComplete
+                ? '断层'
+                : display.dump.scan.state === 'catching_up'
+                  ? '追赶'
+                  : `${display.dump.progress.progressVsDec17Pct.toFixed(0)}%`}
+            </span>
+          ) : null}
           {item.id === 'alerts' && alertsSummary?.enabled ? (
             <span className={`capyt-tab-chip ${alertsSummary.scanOk ? 'ok' : 'err'}`}>
               {alertsSummary.scanOk ? `${alertsSummary.activeRuleCount} 项` : '异常'}
@@ -1458,7 +1476,18 @@ export function CapYtPage({ tab, onExpired }: { tab: CapYtTab; onExpired: () => 
       </section>
     </> : null}
 
-    {/* 页签 4：告警与配置（#/cap-yt/alerts） */}
+    {/* 页签 4：主力与盘面（#/cap-yt/dump） */}
+    {tab === 'dump' ? (
+      <CapYtDumpPanel
+        dump={display.dump}
+        funding={funding}
+        rawFunding={data.funding}
+        upbitHealth={sources.upbit}
+        sourceNow={sourceNow}
+      />
+    ) : null}
+
+    {/* 页签 5：告警与配置（#/cap-yt/alerts） */}
     {tab === 'alerts' ? <>
       <CapYtAlertsPanel
         alerts={alertsRes}

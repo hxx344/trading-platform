@@ -159,7 +159,7 @@ test('keccak256 核验 ERC20 Transfer 与 Morpho CreateMarket 事件 topic 常�
 test('parseCapYtAlertConfig 边界校验、跨字段约束与持久化未知字段兼容', () => {
   const ok = parseCapYtAlertConfig({ ...DEFAULT_CAP_YT_ALERT_CONFIG, enabled: true });
   assert.equal(ok.enabled, true);
-  assert.equal(countActiveCapYtAlertRules(ok), 6);
+  assert.equal(countActiveCapYtAlertRules(ok), 15);
 
   // HTTP 写路径严格拒绝未知字段
   assert.throws(() => parseCapYtAlertConfig({ ...DEFAULT_CAP_YT_ALERT_CONFIG, extra: 1 }), /不支持的字段/);
@@ -1267,6 +1267,7 @@ test('createCapYtClients：Multicall3 解码（含链上 IRM）、Morpho REST �
             ? { success: true, dataHex: '0x' + abiWordUint(2_536_783_358n) } // AdaptiveCurveIrm.rateAtTarget(coreId)
             : { success: false, dataHex: '0x' },
           { success: true, dataHex: '0x' + abiWordUint(500_000n * 10n ** 18n) }, // balanceOf(BUYER_A)
+          ...Array.from({ length: 22 }, () => ({ success: true, dataHex: '0x' + abiWordUint(0n) })), // 11 dump wallets × (CAP + ETH)
         ]);
         return new Response(JSON.stringify({ jsonrpc: '2.0', id: 1, result: encoded }), {
           status: 200,

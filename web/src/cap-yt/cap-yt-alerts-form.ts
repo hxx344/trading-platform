@@ -27,6 +27,15 @@ export interface CapYtAlertDraft {
   cooldownMinutes: string;
   hysteresisPct: string;
   notifyRecovery: boolean;
+  dumpUpbitDepositTxMinCap: string;
+  dumpUpbitRoundTotalMinCap: string;
+  dumpSafeOutflowMinCap: string;
+  dumpEthGasFundedEnabled: boolean;
+  dumpMultiWalletSplitMin: string;
+  dumpUpbitBidWallMinUsd: string;
+  dumpUpbitBidWallDropPct: string;
+  dumpHighFundingAnnPct: string;
+  dumpNegativePremiumPct: string;
 }
 
 const numStr = (value: number | null): string => (value === null ? '' : String(value));
@@ -54,6 +63,15 @@ export function capYtAlertConfigToDraft(config: CapYtAlertConfig): CapYtAlertDra
     cooldownMinutes: String(config.cooldownMinutes),
     hysteresisPct: String(config.hysteresisPct),
     notifyRecovery: config.notifyRecovery,
+    dumpUpbitDepositTxMinCap: numStr(config.dumpUpbitDepositTxMinCap),
+    dumpUpbitRoundTotalMinCap: numStr(config.dumpUpbitRoundTotalMinCap),
+    dumpSafeOutflowMinCap: numStr(config.dumpSafeOutflowMinCap),
+    dumpEthGasFundedEnabled: config.dumpEthGasFundedEnabled,
+    dumpMultiWalletSplitMin: numStr(config.dumpMultiWalletSplitMin),
+    dumpUpbitBidWallMinUsd: numStr(config.dumpUpbitBidWallMinUsd),
+    dumpUpbitBidWallDropPct: numStr(config.dumpUpbitBidWallDropPct),
+    dumpHighFundingAnnPct: numStr(config.dumpHighFundingAnnPct),
+    dumpNegativePremiumPct: numStr(config.dumpNegativePremiumPct),
   };
 }
 
@@ -118,6 +136,25 @@ export function capYtAlertDraftToConfig(draft: CapYtAlertDraft): { config: CapYt
   if (!cooldown.ok) return { error: cooldown.error };
   const hysteresis = parseRequiredNumber(draft.hysteresisPct, CAP_YT_ALERT_BOUNDS.hysteresisPct, false);
   if (!hysteresis.ok) return { error: hysteresis.error };
+  const dumpTx = parseOptionalNumber(draft.dumpUpbitDepositTxMinCap, CAP_YT_ALERT_BOUNDS.dumpUpbitDepositTxMinCap, true);
+  if (!dumpTx.ok) return { error: dumpTx.error };
+  const dumpTotal = parseOptionalNumber(draft.dumpUpbitRoundTotalMinCap, CAP_YT_ALERT_BOUNDS.dumpUpbitRoundTotalMinCap, true);
+  if (!dumpTotal.ok) return { error: dumpTotal.error };
+  if (dumpTx.value !== null && dumpTotal.value !== null && dumpTotal.value < dumpTx.value) {
+    return { error: '本轮累计充 Upbit 阈值不能小于单笔充 Upbit 阈值' };
+  }
+  const dumpSafe = parseOptionalNumber(draft.dumpSafeOutflowMinCap, CAP_YT_ALERT_BOUNDS.dumpSafeOutflowMinCap, true);
+  if (!dumpSafe.ok) return { error: dumpSafe.error };
+  const dumpMulti = parseOptionalNumber(draft.dumpMultiWalletSplitMin, CAP_YT_ALERT_BOUNDS.dumpMultiWalletSplitMin, true);
+  if (!dumpMulti.ok) return { error: dumpMulti.error };
+  const dumpBidMin = parseOptionalNumber(draft.dumpUpbitBidWallMinUsd, CAP_YT_ALERT_BOUNDS.dumpUpbitBidWallMinUsd, true);
+  if (!dumpBidMin.ok) return { error: dumpBidMin.error };
+  const dumpBidDrop = parseOptionalNumber(draft.dumpUpbitBidWallDropPct, CAP_YT_ALERT_BOUNDS.dumpUpbitBidWallDropPct, false);
+  if (!dumpBidDrop.ok) return { error: dumpBidDrop.error };
+  const dumpFunding = parseOptionalNumber(draft.dumpHighFundingAnnPct, CAP_YT_ALERT_BOUNDS.dumpHighFundingAnnPct, false);
+  if (!dumpFunding.ok) return { error: dumpFunding.error };
+  const dumpNegPrem = parseOptionalNumber(draft.dumpNegativePremiumPct, CAP_YT_ALERT_BOUNDS.dumpNegativePremiumPct, false);
+  if (!dumpNegPrem.ok) return { error: dumpNegPrem.error };
 
   return {
     config: {
@@ -133,6 +170,15 @@ export function capYtAlertDraftToConfig(draft: CapYtAlertDraft): { config: CapYt
       cooldownMinutes: cooldown.value,
       hysteresisPct: hysteresis.value,
       notifyRecovery: draft.notifyRecovery,
+      dumpUpbitDepositTxMinCap: dumpTx.value,
+      dumpUpbitRoundTotalMinCap: dumpTotal.value,
+      dumpSafeOutflowMinCap: dumpSafe.value,
+      dumpEthGasFundedEnabled: draft.dumpEthGasFundedEnabled,
+      dumpMultiWalletSplitMin: dumpMulti.value,
+      dumpUpbitBidWallMinUsd: dumpBidMin.value,
+      dumpUpbitBidWallDropPct: dumpBidDrop.value,
+      dumpHighFundingAnnPct: dumpFunding.value,
+      dumpNegativePremiumPct: dumpNegPrem.value,
     },
   };
 }
@@ -152,7 +198,16 @@ export function capYtAlertDraftDirty(draft: CapYtAlertDraft, base: CapYtAlertCon
     || c.underlyingApyLowPct !== base.underlyingApyLowPct
     || c.cooldownMinutes !== base.cooldownMinutes
     || c.hysteresisPct !== base.hysteresisPct
-    || c.notifyRecovery !== base.notifyRecovery;
+    || c.notifyRecovery !== base.notifyRecovery
+    || c.dumpUpbitDepositTxMinCap !== base.dumpUpbitDepositTxMinCap
+    || c.dumpUpbitRoundTotalMinCap !== base.dumpUpbitRoundTotalMinCap
+    || c.dumpSafeOutflowMinCap !== base.dumpSafeOutflowMinCap
+    || c.dumpEthGasFundedEnabled !== base.dumpEthGasFundedEnabled
+    || c.dumpMultiWalletSplitMin !== base.dumpMultiWalletSplitMin
+    || c.dumpUpbitBidWallMinUsd !== base.dumpUpbitBidWallMinUsd
+    || c.dumpUpbitBidWallDropPct !== base.dumpUpbitBidWallDropPct
+    || c.dumpHighFundingAnnPct !== base.dumpHighFundingAnnPct
+    || c.dumpNegativePremiumPct !== base.dumpNegativePremiumPct;
 }
 
 export function capYtAlertKindLabel(kind: CapYtAlertKind): string {
@@ -165,6 +220,14 @@ export function capYtAlertKindLabel(kind: CapYtAlertKind): string {
     case 'implied_apy_low': return 'Implied APY 触下限';
     case 'underlying_apy_high': return 'Underlying APY 达上限';
     case 'underlying_apy_low': return 'Underlying APY 触下限';
+    case 'dump_upbit_deposit_tx': return '主力单笔充 Upbit';
+    case 'dump_upbit_round_total': return '本轮累计充 Upbit';
+    case 'dump_safe_outflow': return 'Safe 多签大额转出';
+    case 'dump_eth_gas_funded': return '休眠分仓收到 Gas';
+    case 'dump_multi_wallet_split': return '多钱包并发充 Upbit';
+    case 'dump_upbit_bid_wall_drop': return 'Upbit 买盘承接异动';
+    case 'dump_high_positive_funding': return '横盘高正资金费率';
+    case 'dump_pump_negative_premium': return '拉升期 Upbit 负溢价';
   }
 }
 

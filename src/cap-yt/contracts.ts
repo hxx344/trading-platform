@@ -72,6 +72,9 @@ export const CAP_YT_URLS = {
   lighterFundingUrl: 'https://mainnet.zklighter.elliot.ai/api/v1/funding-rates',
   lighterBooksUrl: 'https://mainnet.zklighter.elliot.ai/api/v1/orderBookDetails',
   variationalStatsUrl: 'https://omni-client-api.prod.ap-northeast-1.variational.io/metadata/stats',
+  upbitTickerUrl: 'https://api.upbit.com/v1/ticker?markets=KRW-CAP,KRW-USDT',
+  upbitOrderbookUrl: 'https://api.upbit.com/v1/orderbook?markets=KRW-CAP&count=30',
+  upbitOrderbookFallbackUrl: 'https://api.upbit.com/v1/orderbook?markets=KRW-CAP',
   morphoRestBaseUrl: MORPHO_REST_API_BASE,
 } as const;
 

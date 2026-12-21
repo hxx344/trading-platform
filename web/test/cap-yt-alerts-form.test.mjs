@@ -37,6 +37,13 @@ test('parseCapYtAlertsView 拒绝畸形载荷并接受完整告警视图', () =>
       morphoCreateOk: true,
       morphoCreateLastScannedBlock: null,
       morphoCreateError: null,
+      capDumpActive: false,
+      capDumpOk: true,
+      capDumpState: 'idle',
+      capDumpLastScannedBlock: null,
+      capDumpBehindBlocks: 0,
+      capDumpGapBlocks: 0,
+      capDumpError: null,
     },
     history: [],
   });
@@ -62,6 +69,11 @@ test('capYtAlertConfigToDraft / DraftToConfig 往返转换、脏检查与边界�
   assert.ok('error' in capYtAlertDraftToConfig({ ...draft, underlyingApyHighPct: '5', underlyingApyLowPct: '6' }));
   assert.ok('error' in capYtAlertDraftToConfig({ ...draft, cooldownMinutes: '' }));
   assert.ok('error' in capYtAlertDraftToConfig({ ...draft, hysteresisPct: '-1' }));
+  assert.ok('error' in capYtAlertDraftToConfig({ ...draft, dumpUpbitDepositTxMinCap: '2000000', dumpUpbitRoundTotalMinCap: '1000000' }));
+  assert.ok('error' in capYtAlertDraftToConfig({ ...draft, dumpMultiWalletSplitMin: '1' }));
+  assert.ok('error' in capYtAlertDraftToConfig({ ...draft, dumpUpbitBidWallDropPct: '95' }));
+  assert.ok('error' in capYtAlertDraftToConfig({ ...draft, dumpNegativePremiumPct: '0.1' }));
+  assert.equal(capYtAlertDraftDirty({ ...draft, dumpEthGasFundedEnabled: false }, DEFAULT_CAP_YT_ALERT_CONFIG), true);
   assert.equal(capYtAlertDraftDirty({ ...draft, cooldownMinutes: 'abc' }, DEFAULT_CAP_YT_ALERT_CONFIG), true);
 });
 
@@ -74,6 +86,14 @@ test('告警类型、严重级别与推送状态标签及样式映射完整', ()
   assert.equal(capYtAlertKindLabel('implied_apy_low'), 'Implied APY 触下限');
   assert.equal(capYtAlertKindLabel('underlying_apy_high'), 'Underlying APY 达上限');
   assert.equal(capYtAlertKindLabel('underlying_apy_low'), 'Underlying APY 触下限');
+  assert.equal(capYtAlertKindLabel('dump_upbit_deposit_tx'), '主力单笔充 Upbit');
+  assert.equal(capYtAlertKindLabel('dump_upbit_round_total'), '本轮累计充 Upbit');
+  assert.equal(capYtAlertKindLabel('dump_safe_outflow'), 'Safe 多签大额转出');
+  assert.equal(capYtAlertKindLabel('dump_eth_gas_funded'), '休眠分仓收到 Gas');
+  assert.equal(capYtAlertKindLabel('dump_multi_wallet_split'), '多钱包并发充 Upbit');
+  assert.equal(capYtAlertKindLabel('dump_upbit_bid_wall_drop'), 'Upbit 买盘承接异动');
+  assert.equal(capYtAlertKindLabel('dump_high_positive_funding'), '横盘高正资金费率');
+  assert.equal(capYtAlertKindLabel('dump_pump_negative_premium'), '拉升期 Upbit 负溢价');
 
   assert.equal(capYtAlertSeverityLabel('critical'), '严重');
   assert.equal(capYtAlertSeverityTone('critical'), 'err');

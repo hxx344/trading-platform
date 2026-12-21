@@ -23,7 +23,7 @@
 .aster-desk .capyt-chev.open{transform:rotate(180deg)}
 
 .aster-desk .capyt-health-drawer{background:var(--surface-1)}
-.aster-desk .capyt-health-grid{display:grid;grid-template-columns:repeat(5,minmax(0,1fr));gap:8px}
+.aster-desk .capyt-health-grid{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:8px}
 .aster-desk .capyt-health-item{display:flex;flex-direction:column;gap:3px;min-width:0;padding:8px 10px;border-radius:var(--radius-sm);border:1px solid var(--surface-4);background:var(--surface-2)}
 .aster-desk .capyt-health-item.err{border-color:var(--error-border);background:var(--error-soft)}
 .aster-desk .capyt-health-item.warn{border-color:var(--warning-border);background:var(--warning-soft)}
@@ -36,6 +36,7 @@
 .aster-desk .capyt-pills{display:flex;flex-wrap:wrap;gap:6px}
 .aster-desk .capyt-pill{display:inline-flex;align-items:center;gap:4px;padding:3px 9px;border-radius:var(--radius-pill);font-size:.73rem;border:1px solid var(--surface-5);background:var(--surface-2);color:var(--text-secondary);max-width:100%;overflow-wrap:anywhere}
 .aster-desk .capyt-pill.ok{border-color:var(--emerald-border);background:var(--emerald-soft);color:var(--emerald)}
+.aster-desk .capyt-pill.warn{border-color:var(--warning-border);background:var(--warning-soft);color:var(--warning)}
 .aster-desk .capyt-pill.err{border-color:var(--error-border);background:var(--error-soft);color:var(--error)}
 .aster-desk .capyt-pill.info{border-color:var(--accent-border);background:var(--accent-subtle);color:var(--accent)}
 .aster-desk .capyt-pill.muted{color:var(--text-tertiary)}
@@ -57,6 +58,10 @@
 .aster-desk .capyt-progress.done::-moz-progress-bar{background:var(--emerald)}
 .aster-desk .capyt-progress-expansion::-webkit-progress-value{background:var(--warning)}
 .aster-desk .capyt-progress-expansion::-moz-progress-bar{background:var(--warning)}
+.aster-desk .capyt-progress-dump::-webkit-progress-value{background:var(--warning)}
+.aster-desk .capyt-progress-dump::-moz-progress-bar{background:var(--warning)}
+.aster-desk .capyt-progress-dump.high::-webkit-progress-value{background:var(--error)}
+.aster-desk .capyt-progress-dump.high::-moz-progress-bar{background:var(--error)}
 .aster-desk .capyt-prog-foot{display:flex;align-items:center;justify-content:space-between;gap:4px 10px;flex-wrap:wrap;font-size:.71rem;color:var(--text-tertiary)}
 
 /* 4 持久化 KPI 卡 */
@@ -169,7 +174,19 @@
 .aster-desk .aster-module .capyt-page label.capyt-field select{width:100%;min-width:0;height:32px;margin:0;padding:4px 8px;border:1px solid var(--surface-5);border-radius:var(--radius-sm);background:var(--surface-2);color:var(--text-primary);font-size:.8125rem}
 .aster-desk .capyt-form-actions{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
 
-/* 告警配置（直展 + 3 分组）与合约说明 */
+/* 主力充币与盘面（#/cap-yt/dump） */
+.aster-desk .capyt-dump-progress-box{display:flex;flex-direction:column;gap:7px;padding:10px 12px;border:1px solid var(--surface-4);border-radius:var(--radius-sm);background:var(--surface-1)}
+.aster-desk .capyt-dump-metrics{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:10px}
+.aster-desk .capyt-dump-metric{display:flex;flex-direction:column;gap:3px;min-width:0;padding:10px 12px;border:1px solid var(--surface-4);border-radius:var(--radius-sm);background:var(--surface-1)}
+.aster-desk .capyt-dump-metric>span{font-size:.72rem;color:var(--text-tertiary)}
+.aster-desk .capyt-dump-metric>strong{font-size:.98rem;line-height:1.25;color:var(--text-primary);overflow-wrap:anywhere}
+.aster-desk .capyt-dump-metric>small{font-size:.71rem;color:var(--text-tertiary);line-height:1.4}
+.aster-desk .capyt-dump-cards{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:10px}
+.aster-desk .capyt-dump-card{display:flex;flex-direction:column;gap:6px;min-width:0;padding:11px 12px;border:1px solid var(--surface-4);border-radius:var(--radius-sm);background:var(--surface-1)}
+.aster-desk .capyt-dump-card-val{font-size:1.14rem;line-height:1.25;color:var(--text-primary);overflow-wrap:anywhere}
+.aster-desk .capyt-subtable-head h3{margin:0;font-size:.82rem;font-weight:600;color:var(--text-secondary)}
+
+/* 告警配置（直展 + 6 分组，桌面 3×2 网格）与合约说明 */
 .aster-desk .capyt-alerts-title{display:flex;flex-direction:column;gap:2px;min-width:0}
 .aster-desk .capyt-alerts-summary-right{display:flex;align-items:center;gap:6px;flex-wrap:wrap}
 .aster-desk .capyt-alerts-body{display:flex;flex-direction:column;gap:12px}
@@ -214,7 +231,9 @@
   .aster-desk .capyt-verdict-col:nth-child(3){grid-column:1 / -1;border-left:0;padding-left:0;border-top:1px solid var(--surface-4);padding-top:10px}
 }
 @media (max-width:1040px){
-  .aster-desk .capyt-kpis{grid-template-columns:repeat(2,minmax(0,1fr))}
+  .aster-desk .capyt-kpis,
+  .aster-desk .capyt-dump-metrics,
+  .aster-desk .capyt-dump-cards{grid-template-columns:repeat(2,minmax(0,1fr))}
   .aster-desk .capyt-two-col,
   .aster-desk .capyt-alert-groups{grid-template-columns:minmax(0,1fr)}
 }
@@ -227,6 +246,8 @@
 }
 @media (max-width:640px){
   .aster-desk .capyt-kpis,
+  .aster-desk .capyt-dump-metrics,
+  .aster-desk .capyt-dump-cards,
   .aster-desk .capyt-form-grid,
   .aster-desk .capyt-contracts{grid-template-columns:minmax(0,1fr)}
   .aster-desk .capyt-pulse-strip{grid-template-columns:repeat(2,minmax(0,1fr))}

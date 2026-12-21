@@ -260,6 +260,7 @@ test('页面地址：#/overview、#/status 与 #/settings 分别打开总览驾�
   assert.deepEqual(parseRoute('#/cap-yt/'), { page: 'cap-yt', tab: 'overview' });
   assert.deepEqual(parseRoute('#/cap-yt/hedge'), { page: 'cap-yt', tab: 'hedge' });
   assert.deepEqual(parseRoute('#/cap-yt/market'), { page: 'cap-yt', tab: 'market' });
+  assert.deepEqual(parseRoute('#/cap-yt/dump'), { page: 'cap-yt', tab: 'dump' });
   assert.deepEqual(parseRoute('#/cap-yt/alerts'), { page: 'cap-yt', tab: 'alerts' });
   for (const hash of ['#/cap-yt/overview', '#/cap-yt/unknown', '#/cap-yt/hedge/x', '#/cap-yt?tab=hedge']) {
     assert.deepEqual(parseRoute(hash), { page: 'overview' }, hash);

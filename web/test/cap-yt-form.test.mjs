@@ -323,7 +323,7 @@ test('computeCapYtMaturityProgress 与 fmtDurationLeft 正确覆盖未开始、�
 });
 
 test('Cap YT 分区页签链接、数据源健康汇总与空单合计行纯函数边界正确', () => {
-  assert.deepEqual(CAP_YT_TABS.map(t => capYtHref(t.id)), ['#/cap-yt', '#/cap-yt/hedge', '#/cap-yt/market', '#/cap-yt/alerts']);
+  assert.deepEqual(CAP_YT_TABS.map(t => capYtHref(t.id)), ['#/cap-yt', '#/cap-yt/hedge', '#/cap-yt/market', '#/cap-yt/dump', '#/cap-yt/alerts']);
 
   const now = 1_770_000_060_000;
   const okSource = { ok: true, at: now - 5_000, error: null };
@@ -337,6 +337,7 @@ test('Cap YT 分区页签链接、数据源健康汇总与空单合计行纯函�
       pendle: okSource,
       price: okSource,
       funding: okSource,
+      upbit: { ...okSource, detail: 'KRW-CAP · 30 档' },
       positions: okSource,
       morpho: { ...okSource, detail: '1 池' },
     },
@@ -345,11 +346,11 @@ test('Cap YT 分区页签链接、数据源健康汇总与空单合计行纯函�
     alertsSummary: { enabled: false, robotAvailable: true, activeRuleCount: 0, scanOk: true, lastAlertAt: null },
   };
   const okItems = buildCapYtHealthItems(baseData, now);
-  assert.equal(okItems.length, 10);
+  assert.equal(okItems.length, 11);
   const okSum = summarizeCapYtHealth(okItems, false);
   assert.equal(okSum.tone, 'ok');
-  assert.equal(okSum.okCount, 9);
-  assert.equal(okSum.activeCount, 9);
+  assert.equal(okSum.okCount, 10);
+  assert.equal(okSum.activeCount, 10);
 
   const errItems = buildCapYtHealthItems({
     ...baseData,
@@ -508,4 +509,115 @@ test('capYtDisplayAt 与 summarizeCapYtFundingOi 按独立 openInterestAt 淘汰
   assert.equal(pendleExpired.position.expectedYieldUsd, null);
   assert.equal(pendleExpired.position.basisUsd, null);
   assert.equal(pendleExpired.wallets[0].currentValueUsd, null);
+
+  // 6) Upbit 盘口与参考价随浏览器时钟过期：sources.upbit 转 false 且 dump.upbit / 估值同步清除
+  const dumpSnap = {
+    ...snap,
+    sources: {
+      ...snap.sources,
+      upbit: { ok: true, at: t0, error: null, detail: 'KRW-CAP · 30 档' },
+    },
+    dump: {
+      progress: {
+        roundStartIso: '2026-12-18T12:00:00.000Z',
+        anchorBlock: 26_680_988,
+        anchorAtIso: '2026-12-21T19:55:50.000Z',
+        depositedCap: 9_840_000,
+        depositedUsd: 393_600,
+        depositTxCount: 10,
+        activeChannels: 1,
+        knownChannels: 8,
+        baselineDec17Cap: 65_150_000,
+        baselineDec17Channels: 7,
+        progressVsDec17Pct: 15.1,
+        upbitHotExternalInCap: 10_490_000,
+        upbitHotExternalOutCap: 37_670_000,
+        upbitHotNetExternalCap: -27_180_000,
+        ledgerComplete: true,
+      },
+      inventory: {
+        corePendingCap: 69_360_000,
+        corePendingUsd: 2_774_400,
+        coreReadCount: 8,
+        coreTotalCount: 8,
+        safeCap: 62_600_000,
+        stagedNewCap: 5_000_000,
+        residualCap: 1_760_000,
+        routerCap: 5_050_000,
+        watchCap: 14_170_000,
+        upbitHotCap: 95_000_000,
+        bybitEstimate: {
+          initialStagedCap: 49_500_000,
+          trackedOutflowCap: 5_000_000,
+          estimatedRemainingCap: 44_500_000,
+          estimatedRemainingUsd: 1_780_000,
+          isEstimate: true,
+          note: '估算',
+        },
+        combinedOverhangEstimateCap: 113_860_000,
+      },
+      wallets: [{
+        key: 'safe_6b00',
+        group: 'core',
+        role: 'multisig',
+        roleLabel: '主力 Safe 多签',
+        addrShort: '0x6b00…d596',
+        capBalance: 62_600_000,
+        capValueUsd: 2_504_000,
+        ethBalance: 0.01,
+        gasReady: true,
+        note: '',
+      }],
+      upbit: {
+        ok: true,
+        fetchedAt: t0,
+        exchangeTimestamp: t0,
+        krwUsdt: 1475,
+        priceKrw: 124,
+        priceUsd: 0.08407,
+        refPriceUsd: 0.04,
+        refPriceSource: 'Bybit (平台行情)',
+        premiumPct: 110.18,
+        change24hPct: -1.5,
+        volume24hCap: 10_000_000,
+        volume24hUsd: 840_000,
+        bestBidKrw: 123.9,
+        bestAskKrw: 124.1,
+        spreadBps: 16.1,
+        levels: 30,
+        bid2Cap: 1_500_000,
+        bid2Usd: 125_000,
+        bid2Complete: true,
+        bid5Cap: 3_000_000,
+        bid5Usd: 250_000,
+        bid5Complete: true,
+        ask2Cap: 1_200_000,
+        ask2Usd: 100_000,
+        ask2Complete: true,
+        ask5Cap: 2_500_000,
+        ask5Usd: 210_000,
+        ask5Complete: true,
+        fxBasisLabel: '按 Upbit KRW-USDT 折算',
+      },
+      recentEvents: [],
+      historicalWaves: [],
+      scan: {
+        state: 'live',
+        lastScannedBlock: 26_680_990,
+        headBlock: 26_680_990,
+        behindBlocks: 0,
+        gapBlocks: 0,
+        ledgerComplete: true,
+        lastScanAt: t0,
+        error: null,
+        discoveredChannels: 0,
+      },
+    },
+  };
+  const dumpExpired = capYtDisplayAt(dumpSnap, t0 + 180_001);
+  assert.equal(dumpExpired.sources.upbit.ok, false);
+  assert.equal(dumpExpired.dump.upbit.ok, false);
+  assert.equal(dumpExpired.dump.upbit.priceKrw, null);
+  assert.equal(dumpExpired.dump.progress.depositedUsd, null);
+  assert.equal(dumpExpired.dump.wallets[0].capValueUsd, null);
 });

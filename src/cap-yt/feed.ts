@@ -13,6 +13,12 @@ import { createCapYtAlertEngine, type CapYtAlertsView } from './alerts.ts';
 import { CAP_YT_CAMPAIGN, sanitizeCapYtError } from './contracts.ts';
 import { createCapYtClients, type CapAccountApiResult, type CapPerpetualQuoteInput, type CapYtClients } from './clients.ts';
 import {
+  buildUpbitMarketView,
+  CAP_DUMP_UPBIT_MAX_AGE_MS,
+  type CapDumpUpbitMarketInput,
+} from './dump-model.ts';
+import { sanitizeCapTransferLogs } from './dump-registry.ts';
+import {
   buildCapYtSnapshot,
   CAP_YT_FUNDING_MAX_AGE_MS,
   CAP_YT_OI_MAX_AGE_MS,
@@ -106,6 +112,8 @@ interface LastCollectedState {
   autoHedges: CapYtHedgePositionView[];
   funding: CapYtFundingVenueView[];
   morphoMarkets: CapYtMorphoMarketInput[];
+  upbitMarket: CapDumpUpbitMarketInput | null;
+  headBlock: number | null;
   sources: CapYtSnapshotView['sources'];
 }
 
@@ -196,6 +204,8 @@ export function createCapYtFeed(options: CapYtFeedOptions = {}): CapYtFeed {
     autoHedges: [],
     funding: [],
     morphoMarkets: [],
+    upbitMarket: null,
+    headBlock: null,
     sources: {
       rpc: emptyHealth(),
       cap: emptyHealth(),
@@ -205,6 +215,7 @@ export function createCapYtFeed(options: CapYtFeedOptions = {}): CapYtFeed {
       positions: emptyHealth(),
       asset: emptyHealth(),
       morpho: emptyHealth(),
+      upbit: emptyHealth(),
     },
   };
 
@@ -220,6 +231,35 @@ export function createCapYtFeed(options: CapYtFeedOptions = {}): CapYtFeed {
       ...w,
       costUsd: costMap.get(w.walletId) ?? null,
     }));
+    const priceMaxAge = Math.min(staleAfterMs, CAP_YT_PRICE_MAX_AGE_MS);
+    const upbitMaxAge = Math.min(staleAfterMs, CAP_DUMP_UPBIT_MAX_AGE_MS);
+    const priceFresh = collected.sources.price.ok && capYtFreshAt(collected.sources.price.at, snapshotAt, priceMaxAge);
+    const upbitSrc = collected.sources.upbit;
+    const upbitFresh = Boolean(upbitSrc?.ok && capYtFreshAt(upbitSrc.at, snapshotAt, upbitMaxAge));
+    const bybitQuote = collected.funding.find(f =>
+      f.venue.trim().toLowerCase() === 'bybit'
+      && f.markPriceUsd !== null
+      && f.markPriceUsd > 0
+      && capYtFreshAt(f.updatedAt, snapshotAt, priceMaxAge),
+    );
+    const refPriceUsd = bybitQuote?.markPriceUsd ?? (priceFresh ? collected.market.capPriceUsd : null);
+    const refPriceSource = bybitQuote
+      ? `${bybitQuote.venue}${bybitQuote.source === 'platform' ? ' (平台行情)' : ' 公开'}`
+      : (priceFresh ? collected.market.capPriceSource : null);
+    const refPriceFresh = bybitQuote !== undefined || priceFresh;
+    const upbitView = buildUpbitMarketView({
+      raw: collected.upbitMarket,
+      upbitOk: upbitFresh,
+      refPriceUsd,
+      refPriceSource,
+      refPriceFresh,
+    });
+    const dumpView = alerts.buildDumpView({
+      upbit: upbitView,
+      headBlock: collected.headBlock,
+      refPriceUsd,
+      priceOk: refPriceFresh,
+    });
     return markImmutableView(buildCapYtSnapshot({
       now: snapshotAt,
       staleAfterMs,
@@ -236,6 +276,7 @@ export function createCapYtFeed(options: CapYtFeedOptions = {}): CapYtFeed {
       funding: collected.funding,
       morphoMarkets: collected.morphoMarkets,
       alertsSummary: alerts.summary(),
+      dump: dumpView,
       sources: collected.sources,
       storage: manualHedges === null ? { degraded: true, error: '读取手动对冲失败，等待本地库恢复' } : store.status(),
     }));
@@ -269,7 +310,7 @@ export function createCapYtFeed(options: CapYtFeedOptions = {}): CapYtFeed {
     };
     if (at < campaign.startMs) bound(campaign.startMs - 1);
     const priceMaxAge = Math.min(staleAfterMs, CAP_YT_PRICE_MAX_AGE_MS);
-    const sourceBounds: readonly [typeof collected.sources.cap, number][] = [
+    const sourceBounds: readonly (readonly [typeof collected.sources.cap, number])[] = [
       [collected.sources.cap, staleAfterMs],
       [collected.sources.rpc, staleAfterMs],
       [collected.sources.pendle, staleAfterMs],
@@ -278,6 +319,7 @@ export function createCapYtFeed(options: CapYtFeedOptions = {}): CapYtFeed {
       [collected.sources.funding, CAP_YT_FUNDING_MAX_AGE_MS],
       [collected.sources.positions, Math.min(staleAfterMs, CAP_YT_POSITIONS_MAX_AGE_MS)],
       [collected.sources.morpho, staleAfterMs],
+      ...(collected.sources.upbit ? [[collected.sources.upbit, Math.min(staleAfterMs, CAP_DUMP_UPBIT_MAX_AGE_MS)] as const] : []),
     ];
     for (const [src, maxAge] of sourceBounds) {
       if (src.ok && src.at !== null) {
@@ -403,8 +445,8 @@ export function createCapYtFeed(options: CapYtFeedOptions = {}): CapYtFeed {
 
     const platformQuotes = options.perpetualQuotes ? options.perpetualQuotes() : [];
 
-    // 2. 并发拉取：以太坊 Multicall3、Cap 活动、各钱包 Cap 奖励、Pendle V2 市场、$CAP 价格与资金费率
-    const [rpcRes, capRes, pendleRes, priceRes, accountResults] = await Promise.all([
+    // 2. 并发拉取：以太坊 Multicall3、Cap 活动、各钱包 Cap 奖励、Pendle V2 市场、$CAP 价格与资金费率、Upbit 盘口
+    const [rpcRes, capRes, pendleRes, priceRes, upbitRes, accountResults] = await Promise.all([
       clients.fetchOnchainYt(validAddresses, pollSignal).then(
         value => ({ ok: true as const, value, receivedAt: now() }),
         error => ({ ok: false as const, error }),
@@ -421,6 +463,12 @@ export function createCapYtFeed(options: CapYtFeedOptions = {}): CapYtFeed {
         value => ({ ok: true as const, value }),
         error => ({ ok: false as const, error }),
       ),
+      clients.fetchUpbitCapMarket
+        ? clients.fetchUpbitCapMarket(pollSignal).then(
+            value => ({ ok: true as const, value }),
+            error => ({ ok: false as const, error }),
+          )
+        : Promise.resolve(null),
       Promise.all(
         evmWallets.map(async w => {
           if (w.unreadable || !w.address) {
@@ -456,6 +504,34 @@ export function createCapYtFeed(options: CapYtFeedOptions = {}): CapYtFeed {
     const nextPendleHealth: CapYtSourceHealth = pendleRes.ok
       ? { ok: true, at: startedAt, error: null }
       : { ok: false, at: collected.sources.pendle.at, error: sanitizeCapYtError(pendleRes.error, 'Pendle API 失败') };
+
+    const prevUpbitHealth = collected.sources.upbit ?? emptyHealth();
+    let nextUpbitMarket = collected.upbitMarket;
+    let nextUpbitHealth: CapYtSourceHealth = prevUpbitHealth;
+    if (upbitRes) {
+      if (upbitRes.ok) {
+        const sampleAt = upbitRes.value.fetchedAt;
+        const fresh = capYtFreshAt(sampleAt, readAt, Math.min(staleAfterMs, CAP_DUMP_UPBIT_MAX_AGE_MS))
+          && canResume(prevUpbitHealth, sampleAt);
+        if (fresh) {
+          nextUpbitMarket = upbitRes.value;
+          nextUpbitHealth = {
+            ok: true,
+            at: sampleAt,
+            error: null,
+            detail: `${upbitRes.value.levels} 档${upbitRes.value.usedFallbackBook ? ' (默认盘口)' : ''}`,
+          };
+        } else {
+          nextUpbitHealth = { ok: false, at: prevUpbitHealth.at, error: '等待新的 Upbit 盘口采样' };
+        }
+      } else {
+        nextUpbitHealth = {
+          ok: false,
+          at: prevUpbitHealth.at,
+          error: sanitizeCapYtError(upbitRes.error, 'Upbit 行情失败'),
+        };
+      }
+    }
 
     const quote = priceRes.ok ? priceRes.value : null;
     const price = quote?.capPriceUsd ?? null;
@@ -578,8 +654,14 @@ export function createCapYtFeed(options: CapYtFeedOptions = {}): CapYtFeed {
     const mcRange = mcHeadOk && clients.fetchMorphoCreateMarkets && mcPollCurrent()
       ? alerts.nextMorphoCreateScanRange(currentBlock, readAt)
       : null;
+    const capDumpActiveViewer = isActive();
+    const capDumpHeadOk = rpcRes.ok && currentBlock !== null && Number.isSafeInteger(currentBlock)
+      && !mcBlockTimeInvalid;
+    const capDumpRange = capDumpHeadOk && clients.fetchCapTransfers
+      ? alerts.nextCapDumpScanRange(currentBlock, readAt, capDumpActiveViewer)
+      : null;
 
-    const [morphoRes, ptScanRes, mcScanRes] = await Promise.all([
+    const [morphoRes, ptScanRes, mcScanRes, capScanRes] = await Promise.all([
       shouldFetchMorpho && clients.fetchMorphoMarkets
         ? clients.fetchMorphoMarkets(onchainMorphoCore, pollSignal).then(
             value => ({ ok: true as const, value }),
@@ -594,6 +676,12 @@ export function createCapYtFeed(options: CapYtFeedOptions = {}): CapYtFeed {
         : Promise.resolve(null),
       mcRange && clients.fetchMorphoCreateMarkets
         ? clients.fetchMorphoCreateMarkets(mcRange.fromBlock, mcRange.toBlock, pollSignal).then(
+            value => ({ ok: true as const, value }),
+            error => ({ ok: false as const, error }),
+          )
+        : Promise.resolve(null),
+      capDumpRange && clients.fetchCapTransfers
+        ? clients.fetchCapTransfers(capDumpRange.fromBlock, capDumpRange.toBlock, pollSignal).then(
             value => ({ ok: true as const, value }),
             error => ({ ok: false as const, error }),
           )
@@ -650,6 +738,8 @@ export function createCapYtFeed(options: CapYtFeedOptions = {}): CapYtFeed {
 
     // L089：rebuildSnapshot 始终现读最新 SQLite cost/manualHedges，因此本轮在途轮询绝不覆写并发提交的写入。
     const finishedAt = now();
+    const dumpRpcOk = rpcRes.ok && !badBlock;
+    alerts.syncDumpOnchainWallets(rpcRes.ok ? rpcRes.value.dumpWallets : undefined, dumpRpcOk);
     collected = {
       collectedAt: finishedAt,
       assetImported,
@@ -661,6 +751,8 @@ export function createCapYtFeed(options: CapYtFeedOptions = {}): CapYtFeed {
       autoHedges,
       funding: nextFunding,
       morphoMarkets: nextMorphoMarkets,
+      upbitMarket: nextUpbitMarket,
+      headBlock: currentBlock ?? collected.headBlock,
       sources: {
         rpc: nextRpcHealth,
         cap: nextCapHealth,
@@ -670,11 +762,12 @@ export function createCapYtFeed(options: CapYtFeedOptions = {}): CapYtFeed {
         positions: positionsHealth,
         asset: assetHealth,
         morpho: nextMorphoHealth,
+        upbit: nextUpbitHealth,
       },
     };
     commitSnapshot(finishedAt);
 
-    // 4. 同轮聚合评估飞书告警（Morpho 新池/放量、PT 大额买入、Pendle APY 阈值）
+    // 4. 同轮聚合评估飞书告警（Morpho 新池/放量、PT 大额买入、Pendle APY、主力充 Upbit 与盘面异动）
     alerts.beginPollBatch();
     try {
       if (ptPollCurrent()) {
@@ -701,6 +794,26 @@ export function createCapYtFeed(options: CapYtFeedOptions = {}): CapYtFeed {
           }
         }
       }
+      if (alerts.needsCapDumpScan(capDumpActiveViewer) && clients.fetchCapTransfers) {
+        if (!capDumpHeadOk || (blockAt != null && !capYtFreshAt(blockAt, finishedAt, ptHeadMaxAgeMs))) {
+          alerts.recordCapDumpScanFailure('CAP 链上扫描链头不可用或区块时间异常、过旧，等待补扫', finishedAt, capDumpRange?.epoch);
+        } else if (capDumpRange && capScanRes && currentBlock !== null) {
+          if (capScanRes.ok) {
+            alerts.recordCapDumpScanResult({
+              signals: sanitizeCapTransferLogs(capScanRes.value.events),
+              scannedFromBlock: capScanRes.value.scannedFromBlock,
+              scannedToBlock: capScanRes.value.scannedToBlock,
+              headBlock: currentBlock,
+              truncated: capScanRes.value.truncated,
+              droppedBlocks: capScanRes.value.droppedBlocks,
+              endpointLabel: capScanRes.value.endpointLabel,
+            }, cachedSnapshot, finishedAt, capDumpRange.epoch);
+          } else {
+            alerts.recordCapDumpScanFailure(sanitizeCapYtError(capScanRes.error, 'CAP 主力流向日志扫描失败'), finishedAt, capDumpRange.epoch);
+          }
+        }
+      }
+      alerts.evaluateDumpEthGas(dumpRpcOk, cachedSnapshot, finishedAt);
       alerts.evaluateSnapshot(cachedSnapshot, nextMorphoMarkets, morphoDiscoveryComplete, finishedAt);
     } finally {
       alerts.flushPollBatch(cachedSnapshot, finishedAt);

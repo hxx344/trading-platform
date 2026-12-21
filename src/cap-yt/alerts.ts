@@ -25,6 +25,23 @@ import {
   sanitizeCapYtError,
   shortHex,
 } from './contracts.ts';
+import {
+  createCapDumpTracker,
+  META_CAP_DUMP_CURSOR,
+  META_CAP_DUMP_ETH_GAS,
+  META_CAP_DUMP_MARKET_WINDOW,
+  type DumpAlertThresholdConfig,
+  type DumpEthGasAlertCandidate,
+  type DumpEventAlertCandidate,
+  type DumpThresholdCheck,
+} from './dump-alerts.ts';
+import type {
+  CapDumpScanBatch,
+  CapDumpScanState,
+  CapDumpUpbitMarketView,
+  CapYtDumpMonitorView,
+  OnchainDumpWalletRead,
+} from './dump-model.ts';
 import type {
   CapYtAlertsSummary,
   CapYtMorphoMarketInput,
@@ -39,7 +56,15 @@ export type CapYtAlertKind =
   | 'implied_apy_high'
   | 'implied_apy_low'
   | 'underlying_apy_high'
-  | 'underlying_apy_low';
+  | 'underlying_apy_low'
+  | 'dump_upbit_deposit_tx'
+  | 'dump_upbit_round_total'
+  | 'dump_safe_outflow'
+  | 'dump_eth_gas_funded'
+  | 'dump_multi_wallet_split'
+  | 'dump_upbit_bid_wall_drop'
+  | 'dump_high_positive_funding'
+  | 'dump_pump_negative_premium';
 
 export type CapYtAlertSeverity = 'critical' | 'warning' | 'info' | 'recovery';
 export type CapYtAlertDelivered = 'sent' | 'no_robot' | 'failed';
@@ -68,6 +93,24 @@ export interface CapYtAlertConfig {
   hysteresisPct: number;
   /** 退出告警区间后是否推送恢复通知。 */
   notifyRecovery: boolean;
+  /** 单笔主力追踪钱包向 Upbit 充币 ≥ 阈值（CAP）时提醒，null 关闭。 */
+  dumpUpbitDepositTxMinCap: number | null;
+  /** 本轮累计充入 Upbit ≥ 阈值（CAP）时提醒，null 关闭。 */
+  dumpUpbitRoundTotalMinCap: number | null;
+  /** 主力 Safe 多签单笔转出 ≥ 阈值（CAP）时提醒，null 关闭。 */
+  dumpSafeOutflowMinCap: number | null;
+  /** 休眠分仓收到 ETH Gas（<0.002 → ≥0.005 ETH）时提醒。 */
+  dumpEthGasFundedEnabled: boolean;
+  /** 60 分钟内多钱包向 ≥2 条 Upbit 通道分批充币达到个数时提醒，null 关闭。 */
+  dumpMultiWalletSplitMin: number | null;
+  /** Upbit -2% 买盘深度跌破下限（USD）时提醒，null 关闭。 */
+  dumpUpbitBidWallMinUsd: number | null;
+  /** Upbit -2% 买盘深度 15 分钟内较峰值骤降 ≥ X% 时提醒，null 关闭。 */
+  dumpUpbitBidWallDropPct: number | null;
+  /** 横盘期 ≥3 家主流永续所资金费率 ≥ X% 年化时提醒，null 关闭。 */
+  dumpHighFundingAnnPct: number | null;
+  /** 放量拉升期 Upbit 负溢价达到 X%（溢价 ≤ -X%）时提醒，null 关闭。 */
+  dumpNegativePremiumPct: number | null;
 }
 
 export interface CapYtAlertConfigRecord {
@@ -110,6 +153,13 @@ export interface CapYtScanStatusView {
   morphoCreateOk: boolean;
   morphoCreateLastScannedBlock: number | null;
   morphoCreateError: string | null;
+  capDumpActive: boolean;
+  capDumpOk: boolean;
+  capDumpState: CapDumpScanState;
+  capDumpLastScannedBlock: number | null;
+  capDumpBehindBlocks: number;
+  capDumpGapBlocks: number;
+  capDumpError: string | null;
 }
 
 export interface CapYtAlertsView {
@@ -223,6 +273,14 @@ export const CAP_YT_ALERT_BOUNDS = {
   underlyingApyLowPct: { min: 0.1, max: 100, digits: 2, label: 'Underlying APY 下限 (%)' },
   cooldownMinutes: { min: 1, max: 1_440, digits: 0, label: '冷却时间 (分钟)' },
   hysteresisPct: { min: 0, max: 20, digits: 2, label: '回差 (%)' },
+  dumpUpbitDepositTxMinCap: { min: 50_000, max: 50_000_000, digits: 0, label: '单笔充 Upbit 阈值 (CAP)' },
+  dumpUpbitRoundTotalMinCap: { min: 1_000_000, max: 200_000_000, digits: 0, label: '本轮累计充 Upbit 阈值 (CAP)' },
+  dumpSafeOutflowMinCap: { min: 100_000, max: 100_000_000, digits: 0, label: 'Safe 大额转出阈值 (CAP)' },
+  dumpMultiWalletSplitMin: { min: 2, max: 10, digits: 0, label: '60 分钟多钱包充币个数' },
+  dumpUpbitBidWallMinUsd: { min: 5_000, max: 5_000_000, digits: 0, label: 'Upbit -2% 买盘下限 (USD)' },
+  dumpUpbitBidWallDropPct: { min: 10, max: 90, digits: 1, label: 'Upbit -2% 买盘 15m 骤降 (%)' },
+  dumpHighFundingAnnPct: { min: 10, max: 500, digits: 1, label: '横盘高正资金费率阈值 (%)' },
+  dumpNegativePremiumPct: { min: 0.3, max: 20, digits: 2, label: '拉升期 Upbit 负溢价阈值 (%)' },
 } as const;
 
 export const DEFAULT_CAP_YT_ALERT_CONFIG: CapYtAlertConfig = {
@@ -238,7 +296,28 @@ export const DEFAULT_CAP_YT_ALERT_CONFIG: CapYtAlertConfig = {
   cooldownMinutes: 30,
   hysteresisPct: 0.5,
   notifyRecovery: true,
+  dumpUpbitDepositTxMinCap: 500_000,
+  dumpUpbitRoundTotalMinCap: 15_000_000,
+  dumpSafeOutflowMinCap: 1_000_000,
+  dumpEthGasFundedEnabled: true,
+  dumpMultiWalletSplitMin: 3,
+  dumpUpbitBidWallMinUsd: 80_000,
+  dumpUpbitBidWallDropPct: 40,
+  dumpHighFundingAnnPct: 60,
+  dumpNegativePremiumPct: 1.5,
 };
+
+const DUMP_UPGRADE_FILL_KEYS = [
+  'dumpUpbitDepositTxMinCap',
+  'dumpUpbitRoundTotalMinCap',
+  'dumpSafeOutflowMinCap',
+  'dumpEthGasFundedEnabled',
+  'dumpMultiWalletSplitMin',
+  'dumpUpbitBidWallMinUsd',
+  'dumpUpbitBidWallDropPct',
+  'dumpHighFundingAnnPct',
+  'dumpNegativePremiumPct',
+] as const;
 
 const REQUIRED_CONFIG_KEYS = [
   'enabled',
@@ -253,6 +332,7 @@ const REQUIRED_CONFIG_KEYS = [
   'cooldownMinutes',
   'hysteresisPct',
   'notifyRecovery',
+  ...DUMP_UPGRADE_FILL_KEYS,
 ] as const;
 
 const ALLOWED_CONFIG_KEYS = new Set<string>(REQUIRED_CONFIG_KEYS);
@@ -294,18 +374,27 @@ function requiredBounded(
 
 export interface ParseCapYtAlertConfigOptions {
   allowUnknown?: boolean;
+  fillMissingDefaults?: boolean;
   onUnknownKeys?: (keys: string[]) => void;
 }
 
 export function parseCapYtAlertConfig(raw: unknown, options?: ParseCapYtAlertConfigOptions): CapYtAlertConfig {
   let candidate: unknown = raw;
-  if (options?.allowUnknown && raw && typeof raw === 'object' && !Array.isArray(raw)) {
+  if ((options?.allowUnknown || options?.fillMissingDefaults) && raw && typeof raw === 'object' && !Array.isArray(raw)) {
     const obj = raw as Record<string, unknown>;
     const cleaned: Record<string, unknown> = {};
     const unknown: string[] = [];
     for (const [k, v] of Object.entries(obj)) {
       if (ALLOWED_CONFIG_KEYS.has(k)) cleaned[k] = v;
-      else unknown.push(k);
+      else if (options.allowUnknown) unknown.push(k);
+      else cleaned[k] = v;
+    }
+    if (options.fillMissingDefaults) {
+      for (const k of DUMP_UPGRADE_FILL_KEYS) {
+        if (!(k in cleaned) || cleaned[k] === undefined) {
+          cleaned[k] = DEFAULT_CAP_YT_ALERT_CONFIG[k];
+        }
+      }
     }
     if (unknown.length > 0) options.onUnknownKeys?.(unknown);
     candidate = cleaned;
@@ -319,6 +408,9 @@ export function parseCapYtAlertConfig(raw: unknown, options?: ParseCapYtAlertCon
   }
   if (typeof input.notifyRecovery !== 'boolean') {
     throw new ContractError(400, 'invalid_value', 'notifyRecovery 须为 true 或 false');
+  }
+  if (typeof input.dumpEthGasFundedEnabled !== 'boolean') {
+    throw new ContractError(400, 'invalid_value', 'dumpEthGasFundedEnabled 须为 true 或 false');
   }
   const morphoSupplyMinUsd = nullableBounded(input.morphoSupplyMinUsd, CAP_YT_ALERT_BOUNDS.morphoSupplyMinUsd, true);
   const ptBuyTxMinPt = nullableBounded(input.ptBuyTxMinPt, CAP_YT_ALERT_BOUNDS.ptBuyTxMinPt, true);
@@ -338,6 +430,17 @@ export function parseCapYtAlertConfig(raw: unknown, options?: ParseCapYtAlertCon
   }
   const cooldownMinutes = requiredBounded(input.cooldownMinutes, CAP_YT_ALERT_BOUNDS.cooldownMinutes, true);
   const hysteresisPct = requiredBounded(input.hysteresisPct, CAP_YT_ALERT_BOUNDS.hysteresisPct);
+  const dumpUpbitDepositTxMinCap = nullableBounded(input.dumpUpbitDepositTxMinCap, CAP_YT_ALERT_BOUNDS.dumpUpbitDepositTxMinCap, true);
+  const dumpUpbitRoundTotalMinCap = nullableBounded(input.dumpUpbitRoundTotalMinCap, CAP_YT_ALERT_BOUNDS.dumpUpbitRoundTotalMinCap, true);
+  if (dumpUpbitDepositTxMinCap !== null && dumpUpbitRoundTotalMinCap !== null && dumpUpbitRoundTotalMinCap < dumpUpbitDepositTxMinCap) {
+    throw new ContractError(400, 'invalid_value', '本轮累计充 Upbit 阈值不能小于单笔充 Upbit 阈值');
+  }
+  const dumpSafeOutflowMinCap = nullableBounded(input.dumpSafeOutflowMinCap, CAP_YT_ALERT_BOUNDS.dumpSafeOutflowMinCap, true);
+  const dumpMultiWalletSplitMin = nullableBounded(input.dumpMultiWalletSplitMin, CAP_YT_ALERT_BOUNDS.dumpMultiWalletSplitMin, true);
+  const dumpUpbitBidWallMinUsd = nullableBounded(input.dumpUpbitBidWallMinUsd, CAP_YT_ALERT_BOUNDS.dumpUpbitBidWallMinUsd, true);
+  const dumpUpbitBidWallDropPct = nullableBounded(input.dumpUpbitBidWallDropPct, CAP_YT_ALERT_BOUNDS.dumpUpbitBidWallDropPct);
+  const dumpHighFundingAnnPct = nullableBounded(input.dumpHighFundingAnnPct, CAP_YT_ALERT_BOUNDS.dumpHighFundingAnnPct);
+  const dumpNegativePremiumPct = nullableBounded(input.dumpNegativePremiumPct, CAP_YT_ALERT_BOUNDS.dumpNegativePremiumPct);
 
   return {
     enabled: input.enabled,
@@ -352,6 +455,15 @@ export function parseCapYtAlertConfig(raw: unknown, options?: ParseCapYtAlertCon
     cooldownMinutes,
     hysteresisPct,
     notifyRecovery: input.notifyRecovery,
+    dumpUpbitDepositTxMinCap,
+    dumpUpbitRoundTotalMinCap,
+    dumpSafeOutflowMinCap,
+    dumpEthGasFundedEnabled: input.dumpEthGasFundedEnabled,
+    dumpMultiWalletSplitMin,
+    dumpUpbitBidWallMinUsd,
+    dumpUpbitBidWallDropPct,
+    dumpHighFundingAnnPct,
+    dumpNegativePremiumPct,
   };
 }
 
@@ -359,7 +471,7 @@ export function parsePersistedCapYtAlertConfig(
   raw: unknown,
   onUnknownKeys?: (keys: string[]) => void,
 ): CapYtAlertConfig {
-  return parseCapYtAlertConfig(raw, { allowUnknown: true, onUnknownKeys });
+  return parseCapYtAlertConfig(raw, { allowUnknown: true, fillMissingDefaults: true, onUnknownKeys });
 }
 
 export function countActiveCapYtAlertRules(config: CapYtAlertConfig): number {
@@ -372,6 +484,15 @@ export function countActiveCapYtAlertRules(config: CapYtAlertConfig): number {
   if (config.impliedApyLowPct !== null) count++;
   if (config.underlyingApyHighPct !== null) count++;
   if (config.underlyingApyLowPct !== null) count++;
+  if (config.dumpUpbitDepositTxMinCap !== null) count++;
+  if (config.dumpUpbitRoundTotalMinCap !== null) count++;
+  if (config.dumpSafeOutflowMinCap !== null) count++;
+  if (config.dumpEthGasFundedEnabled) count++;
+  if (config.dumpMultiWalletSplitMin !== null) count++;
+  if (config.dumpUpbitBidWallMinUsd !== null) count++;
+  if (config.dumpUpbitBidWallDropPct !== null) count++;
+  if (config.dumpHighFundingAnnPct !== null) count++;
+  if (config.dumpNegativePremiumPct !== null) count++;
   return count;
 }
 
@@ -813,14 +934,21 @@ export interface CapYtAlertEngine {
   isEnabled(): boolean;
   needsPtScan(): boolean;
   needsMorphoCreateScan(): boolean;
+  needsCapDumpScan(activeViewer?: boolean): boolean;
   nextPtScanRange(currentBlock: number, at: number): CapYtScanRange | null;
   nextMorphoCreateScanRange(currentBlock: number, at: number): CapYtScanRange | null;
+  nextCapDumpScanRange(currentBlock: number, at: number, activeViewer?: boolean): CapYtScanRange | null;
   beginPollBatch(): void;
   flushPollBatch(snapshot: CapYtSnapshotView, at: number): void;
   recordPtScanResult(result: PtTransferScanResult, snapshot: CapYtSnapshotView, at: number, epoch?: number): void;
   recordPtScanFailure(error: string, at: number, epoch?: number): void;
   recordMorphoCreateResult(result: MorphoCreateScanResult, snapshot: CapYtSnapshotView, at: number, epoch?: number): void;
   recordMorphoCreateFailure(error: string, at: number, epoch?: number): void;
+  syncDumpOnchainWallets(reads: readonly OnchainDumpWalletRead[] | undefined, rpcOk: boolean): void;
+  evaluateDumpEthGas(rpcOk: boolean, snapshot: CapYtSnapshotView, at: number): void;
+  recordCapDumpScanResult(batch: CapDumpScanBatch, snapshot: CapYtSnapshotView, at: number, epoch?: number): void;
+  recordCapDumpScanFailure(error: string, at: number, epoch?: number): void;
+  buildDumpView(params: { upbit: CapDumpUpbitMarketView; headBlock: number | null; refPriceUsd: number | null; priceOk: boolean }): CapYtDumpMonitorView;
   evaluateSnapshot(snapshot: CapYtSnapshotView, morphoMarkets: readonly CapYtMorphoMarketInput[], morphoDiscoveryComplete: boolean, at: number): void;
   summary(): CapYtAlertsSummary;
   view(): CapYtAlertsView;
@@ -884,6 +1012,16 @@ export function createCapYtAlertEngine(options: CapYtAlertEngineOptions): CapYtA
 
   let morphoCreateOk = true;
   let morphoCreateError: string | null = null;
+  const dumpTracker = createCapDumpTracker();
+  let dumpScanEpoch = 0;
+
+  interface PendingDumpEventRetry {
+    candidate: DumpEventAlertCandidate;
+    attempts: number;
+    nextRetryAt: number;
+    firstSeenAt: number;
+  }
+  const pendingDumpEventRetries = new Map<string, PendingDumpEventRetry>();
 
   // 读取失败与新库空表分开。状态恢复完成前不建立新基线，也不覆盖原有武装状态。
   function ensureStatesLoaded(at: number): boolean {
@@ -905,6 +1043,11 @@ export function createCapYtAlertEngine(options: CapYtAlertEngineOptions): CapYtA
     morphoCreateCursor = parseBlockCursorMeta(saved.get(META_MORPHO_CREATE_CURSOR)?.meta ?? null);
     knownMorphoMeta = parseKnownMorphoMeta(saved.get(META_KNOWN_MORPHO_MARKETS)?.meta ?? null);
     knownMorphoSet = new Set(knownMorphoMeta.marketIds);
+    dumpTracker.restore(
+      saved.get(META_CAP_DUMP_CURSOR)?.meta ?? null,
+      saved.get(META_CAP_DUMP_ETH_GAS)?.meta ?? null,
+      saved.get(META_CAP_DUMP_MARKET_WINDOW)?.meta ?? null,
+    );
     morphoCreateOk = true;
     morphoCreateError = null;
     statesLoaded = true;
@@ -993,6 +1136,40 @@ export function createCapYtAlertEngine(options: CapYtAlertEngineOptions): CapYtA
     });
   }
 
+  function persistDumpCursor(at: number): void {
+    const st = dumpTracker.scanStatus(null);
+    persistRuleState({
+      ruleKey: META_CAP_DUMP_CURSOR,
+      armed: true,
+      lastTriggeredAt: null,
+      lastValue: st.lastScannedBlock,
+      meta: dumpTracker.serializeCursor(),
+      updatedAt: at,
+    });
+  }
+
+  function persistDumpEthGas(at: number): void {
+    persistRuleState({
+      ruleKey: META_CAP_DUMP_ETH_GAS,
+      armed: true,
+      lastTriggeredAt: null,
+      lastValue: null,
+      meta: dumpTracker.serializeEthGas(),
+      updatedAt: at,
+    });
+  }
+
+  function persistDumpMarketWindow(at: number): void {
+    persistRuleState({
+      ruleKey: META_CAP_DUMP_MARKET_WINDOW,
+      armed: true,
+      lastTriggeredAt: null,
+      lastValue: null,
+      meta: dumpTracker.serializeMarketWindow(),
+      updatedAt: at,
+    });
+  }
+
   function getRuleState(ruleKey: string, at: number): CapYtAlertRuleState {
     const existing = ruleStates.get(ruleKey);
     if (existing) return existing;
@@ -1067,6 +1244,7 @@ export function createCapYtAlertEngine(options: CapYtAlertEngineOptions): CapYtA
   function evaluateThresholdRule(params: {
     ruleKey: string;
     kind: CapYtAlertKind;
+    severity?: CapYtAlertSeverity;
     direction: 'gte' | 'lte';
     value: number | null;
     threshold: number | null;
@@ -1084,7 +1262,7 @@ export function createCapYtAlertEngine(options: CapYtAlertEngineOptions): CapYtA
     evidenceComplete?: boolean;
   }): void {
     const {
-      ruleKey, kind, direction, value, threshold, rearmValue,
+      ruleKey, kind, severity = 'warning', direction, value, threshold, rearmValue,
       title, summary, recoveryTitle, recoverySummary, metrics, detail, snapshot, cooldownMs, at,
       sourceAvailable = true, evidenceComplete = true,
     } = params;
@@ -1143,7 +1321,7 @@ export function createCapYtAlertEngine(options: CapYtAlertEngineOptions): CapYtA
       emitAlert({
         at,
         kind,
-        severity: 'warning',
+        severity,
         title,
         summary,
         metrics,
@@ -1321,6 +1499,143 @@ export function createCapYtAlertEngine(options: CapYtAlertEngineOptions): CapYtA
     }, snapshot);
   }
 
+  function dumpAlertConfig(): DumpAlertThresholdConfig {
+    const cfg = configRecord.config;
+    return {
+      enabled: cfg.enabled,
+      dumpUpbitDepositTxMinCap: cfg.dumpUpbitDepositTxMinCap,
+      dumpUpbitRoundTotalMinCap: cfg.dumpUpbitRoundTotalMinCap,
+      dumpSafeOutflowMinCap: cfg.dumpSafeOutflowMinCap,
+      dumpEthGasFundedEnabled: cfg.dumpEthGasFundedEnabled,
+      dumpMultiWalletSplitMin: cfg.dumpMultiWalletSplitMin,
+      dumpUpbitBidWallMinUsd: cfg.dumpUpbitBidWallMinUsd,
+      dumpUpbitBidWallDropPct: cfg.dumpUpbitBidWallDropPct,
+      dumpHighFundingAnnPct: cfg.dumpHighFundingAnnPct,
+      dumpNegativePremiumPct: cfg.dumpNegativePremiumPct,
+      cooldownMinutes: cfg.cooldownMinutes,
+      hysteresisPct: cfg.hysteresisPct,
+    };
+  }
+
+  function queueDumpEventAlert(cand: DumpEventAlertCandidate, snapshot: CapYtSnapshotView, at: number): void {
+    const retryKey = `${cand.kind}:${cand.eventId}`;
+    const refPrice = snapshot.dump?.upbit.refPriceUsd ?? (snapshot.sources.price.ok ? snapshot.market.capPriceUsd : null);
+    const estUsd = refPrice !== null ? cand.amountCap * refPrice : null;
+    const isDeposit = cand.kind === 'dump_upbit_deposit_tx';
+    const title = isDeposit
+      ? (cand.viaTwoHop ? '主力两跳充币 Upbit（新通道）' : '主力大额充币 Upbit')
+      : '主力 Safe 多签大额转出';
+    const summary = isDeposit
+      ? `${cand.srcLabel} 向 ${cand.dstLabel} 充入 ${fmtAmount(cand.amountCap)} CAP${estUsd !== null ? `（约 ${fmtUsd(estUsd)}）` : ''}，交易 ${cand.txShort}`
+      : `${cand.srcLabel} 向 ${cand.dstLabel} 转出 ${fmtAmount(cand.amountCap)} CAP${estUsd !== null ? `（约 ${fmtUsd(estUsd)}）` : ''}，交易 ${cand.txShort}`;
+    const metrics: CapYtAlertMetric[] = [
+      {
+        label: isDeposit ? '单笔充 Upbit' : 'Safe 转出量',
+        value: `${fmtAmount(cand.amountCap)} CAP`,
+        color: isDeposit ? 'red' : 'orange',
+        sub: estUsd !== null ? `约 ${fmtUsd(estUsd)} · 阈值 ${fmtAmount(cand.threshold)} CAP` : `阈值 ${fmtAmount(cand.threshold)} CAP`,
+      },
+      {
+        label: '流向与去向',
+        value: cand.dstLabel,
+        sub: `来源 ${cand.srcLabel}${cand.viaTwoHop ? ' · 两跳归集发现' : ''}`,
+      },
+    ];
+    emitAlert({
+      at,
+      kind: cand.kind,
+      severity: isDeposit ? 'critical' : 'warning',
+      title,
+      summary,
+      metrics,
+      detail: `区块 #${cand.blockNumber} · 交易 ${cand.txShort} · 本轮累计充 Upbit ${fmtAmount(dumpTracker.depositedCap())} CAP`,
+      includeMarketFooter: false,
+      value: cand.amountCap,
+      threshold: cand.threshold,
+      onSettled(delivered) {
+        if (delivered === 'failed') {
+          const prev = pendingDumpEventRetries.get(retryKey);
+          const attempts = (prev?.attempts ?? 0) + 1;
+          const backoff = ENQUEUE_RETRY_BACKOFFS_MS[Math.min(attempts - 1, ENQUEUE_RETRY_BACKOFFS_MS.length - 1)]!;
+          if (pendingDumpEventRetries.size < MAX_PENDING_RETRIES || pendingDumpEventRetries.has(retryKey)) {
+            pendingDumpEventRetries.set(retryKey, {
+              candidate: cand,
+              attempts,
+              nextRetryAt: at + backoff,
+              firstSeenAt: prev?.firstSeenAt ?? at,
+            });
+          }
+          return;
+        }
+        pendingDumpEventRetries.delete(retryKey);
+      },
+    }, snapshot);
+  }
+
+  function queueDumpEthGasAlert(cand: DumpEthGasAlertCandidate, snapshot: CapYtSnapshotView, at: number): void {
+    const retryKey = `dump_eth_gas:${cand.walletKey}`;
+    const retry = enqueueRetryState.get(retryKey);
+    if (retry && at < retry.nextRetryAt) return;
+    const cooldownMs = configRecord.config.cooldownMinutes * 60_000;
+    const refPrice = snapshot.dump?.upbit.refPriceUsd ?? (snapshot.sources.price.ok ? snapshot.market.capPriceUsd : null);
+    const estUsd = cand.capBalance !== null && refPrice !== null ? cand.capBalance * refPrice : null;
+    emitAlert({
+      at,
+      kind: 'dump_eth_gas_funded',
+      severity: 'critical',
+      title: `休眠分仓收到 ETH Gas（${cand.roleLabel}）`,
+      summary: `${cand.roleLabel} (${cand.addrShort}) ETH 余额升至 ${cand.ethBalance.toFixed(4)} ETH，当前持有 ${cand.capBalance !== null ? `${fmtAmount(cand.capBalance)} CAP` : '--'}${estUsd !== null ? `（约 ${fmtUsd(estUsd)}）` : ''}，疑似准备转币充所`,
+      metrics: [
+        { label: '当前 ETH Gas', value: `${cand.ethBalance.toFixed(4)} ETH`, color: 'red', sub: '触发门槛 ≥0.005 ETH' },
+        { label: '仓内待动用 CAP', value: cand.capBalance !== null ? `${fmtAmount(cand.capBalance)} CAP` : '--', color: 'orange', sub: estUsd !== null ? `约 ${fmtUsd(estUsd)} · ${cand.addrShort}` : cand.addrShort },
+      ],
+      detail: '历史上主力在向 Upbit 批量转币前均先向空 Gas 分仓转入 0.01–0.05 ETH 作为手续费',
+      includeMarketFooter: false,
+      value: cand.ethBalance,
+      threshold: 0.005,
+      onSettled(delivered) {
+        if (delivered === 'failed') {
+          const prev = enqueueRetryState.get(retryKey);
+          const attempts = (prev?.attempts ?? 0) + 1;
+          const backoff = ENQUEUE_RETRY_BACKOFFS_MS[Math.min(attempts - 1, ENQUEUE_RETRY_BACKOFFS_MS.length - 1)]!;
+          enqueueRetryState.set(retryKey, { attempts, nextRetryAt: at + Math.min(backoff, cooldownMs) });
+          return;
+        }
+        enqueueRetryState.delete(retryKey);
+        if (dumpTracker.markEthGasAlertSettled(cand.walletKey, true, at)) {
+          persistDumpEthGas(at);
+        }
+      },
+    }, snapshot);
+  }
+
+  function applyDumpThresholdChecks(checks: readonly DumpThresholdCheck[], snapshot: CapYtSnapshotView, at: number): void {
+    const cooldownMs = configRecord.config.cooldownMinutes * 60_000;
+    for (const check of checks) {
+      const severity: CapYtAlertSeverity = check.kind === 'dump_high_positive_funding' ? 'warning' : 'critical';
+      evaluateThresholdRule({
+        ruleKey: check.ruleKey,
+        kind: check.kind,
+        severity,
+        direction: check.direction,
+        value: check.value,
+        threshold: check.threshold,
+        rearmValue: check.rearmValue,
+        title: check.title,
+        summary: check.summary,
+        recoveryTitle: check.recoveryTitle,
+        recoverySummary: check.recoverySummary,
+        metrics: check.metrics,
+        detail: check.detail,
+        snapshot,
+        cooldownMs,
+        at,
+        sourceAvailable: check.sourceAvailable,
+        evidenceComplete: check.evidenceComplete,
+      });
+    }
+  }
+
   function flushPendingRetries(snapshot: CapYtSnapshotView, at: number): void {
     const cfg = configRecord.config;
     if (cfg.ptBuyTxMinPt !== null) {
@@ -1345,6 +1660,22 @@ export function createCapYtAlertEngine(options: CapYtAlertEngineOptions): CapYtA
         }
       }
     }
+    for (const [retryKey, entry] of pendingDumpEventRetries.entries()) {
+      if (at - entry.firstSeenAt > PENDING_RETRY_TTL_MS) {
+        pendingDumpEventRetries.delete(retryKey);
+        continue;
+      }
+      const enabledThreshold = entry.candidate.kind === 'dump_upbit_deposit_tx'
+        ? cfg.dumpUpbitDepositTxMinCap
+        : cfg.dumpSafeOutflowMinCap;
+      if (enabledThreshold === null || entry.candidate.amountCap < enabledThreshold) {
+        pendingDumpEventRetries.delete(retryKey);
+        continue;
+      }
+      if (at >= entry.nextRetryAt) {
+        queueDumpEventAlert({ ...entry.candidate, threshold: enabledThreshold }, snapshot, at);
+      }
+    }
   }
 
   return {
@@ -1358,6 +1689,16 @@ export function createCapYtAlertEngine(options: CapYtAlertEngineOptions): CapYtA
     needsMorphoCreateScan() {
       const cfg = configRecord.config;
       return cfg.enabled && cfg.morphoNewMarketEnabled;
+    },
+    needsCapDumpScan(activeViewer = false) {
+      const cfg = configRecord.config;
+      if (activeViewer) return true;
+      return cfg.enabled && (
+        cfg.dumpUpbitDepositTxMinCap !== null
+        || cfg.dumpUpbitRoundTotalMinCap !== null
+        || cfg.dumpSafeOutflowMinCap !== null
+        || cfg.dumpMultiWalletSplitMin !== null
+      );
     },
     nextPtScanRange(currentBlock, at) {
       if (!this.needsPtScan() || !Number.isSafeInteger(currentBlock) || currentBlock <= 0) return null;
@@ -1394,6 +1735,17 @@ export function createCapYtAlertEngine(options: CapYtAlertEngineOptions): CapYtA
       const fromBlock = Math.max(minBlock, overlapStart);
       if (fromBlock > currentBlock) return null;
       return { fromBlock, toBlock: currentBlock, epoch: scanEpoch };
+    },
+    nextCapDumpScanRange(currentBlock, at, activeViewer = false) {
+      if (!this.needsCapDumpScan(activeViewer) || !Number.isSafeInteger(currentBlock) || currentBlock <= 0) return null;
+      if (!ensureStatesLoaded(at)) return null;
+      const beforeBlock = dumpTracker.scanStatus(currentBlock).lastScannedBlock;
+      const range = dumpTracker.nextScanRange(currentBlock, at, dumpScanEpoch);
+      const afterBlock = dumpTracker.scanStatus(currentBlock).lastScannedBlock;
+      if (beforeBlock !== afterBlock) {
+        persistDumpCursor(at);
+      }
+      return range;
     },
     beginPollBatch() {
       batchOpen = true;
@@ -1543,6 +1895,34 @@ export function createCapYtAlertEngine(options: CapYtAlertEngineOptions): CapYtA
       morphoCreateOk = false;
       morphoCreateError = error.slice(0, 180);
     },
+    syncDumpOnchainWallets(reads, rpcOk) {
+      dumpTracker.syncOnchainWallets(reads, rpcOk);
+    },
+    evaluateDumpEthGas(rpcOk, snapshot, at) {
+      if (!ensureStatesLoaded(at)) return;
+      const res = dumpTracker.evaluateEthGas(rpcOk, dumpAlertConfig(), at);
+      if (res.gasDirty) persistDumpEthGas(at);
+      for (const cand of res.gasAlerts) {
+        queueDumpEthGasAlert(cand, snapshot, at);
+      }
+    },
+    recordCapDumpScanResult(batch, snapshot, at, epoch) {
+      if (epoch !== undefined && epoch !== dumpScanEpoch) return;
+      if (!ensureStatesLoaded(at)) return;
+      const res = dumpTracker.recordScanResult(batch, dumpAlertConfig(), at);
+      if (res.cursorDirty) persistDumpCursor(at);
+      for (const cand of res.eventAlerts) {
+        queueDumpEventAlert(cand, snapshot, at);
+      }
+      applyDumpThresholdChecks(res.thresholdChecks, snapshot, at);
+    },
+    recordCapDumpScanFailure(error, at, epoch) {
+      if (epoch !== undefined && epoch !== dumpScanEpoch) return;
+      dumpTracker.recordScanFailure(error, at);
+    },
+    buildDumpView(params) {
+      return dumpTracker.buildView(params);
+    },
     evaluateSnapshot(snapshot, morphoMarkets, morphoDiscoveryComplete, at) {
       if (!ensureStatesLoaded(at)) return;
       const cfg = configRecord.config;
@@ -1559,9 +1939,12 @@ export function createCapYtAlertEngine(options: CapYtAlertEngineOptions): CapYtA
         knownMorphoMeta.initialized = true;
         persistKnownMorpho(at);
       }
+      const dumpMarketRes = dumpTracker.evaluateMarket(snapshot, dumpAlertConfig(), at);
+      if (dumpMarketRes.marketDirty) persistDumpMarketWindow(at);
       if (!cfg.enabled) return;
 
       flushPendingRetries(snapshot, at);
+      applyDumpThresholdChecks(dumpMarketRes.thresholdChecks, snapshot, at);
 
       const cooldownMs = cfg.cooldownMinutes * 60_000;
       const hyst = cfg.hysteresisPct;
@@ -1726,7 +2109,11 @@ export function createCapYtAlertEngine(options: CapYtAlertEngineOptions): CapYtA
     },
     summary() {
       const cfg = configRecord.config;
-      const scanOk = (!this.needsPtScan() || ptScanError === null) && (!this.needsMorphoCreateScan() || morphoCreateOk);
+      const dumpScan = dumpTracker.scanStatus(null);
+      const dumpScanNeedOk = !this.needsCapDumpScan(false) || dumpScan.state !== 'error';
+      const scanOk = (!this.needsPtScan() || ptScanError === null)
+        && (!this.needsMorphoCreateScan() || morphoCreateOk)
+        && dumpScanNeedOk;
       return {
         enabled: cfg.enabled,
         robotAvailable: robotAvailable(),
@@ -1738,6 +2125,7 @@ export function createCapYtAlertEngine(options: CapYtAlertEngineOptions): CapYtA
     view() {
       const at = now();
       const win = currentWindowStats(at);
+      const dumpScan = dumpTracker.scanStatus(null);
       return {
         storageAvailable: store.isAvailable(),
         storageError: store.storageError(),
@@ -1759,6 +2147,13 @@ export function createCapYtAlertEngine(options: CapYtAlertEngineOptions): CapYtA
           morphoCreateOk,
           morphoCreateLastScannedBlock: morphoCreateCursor.lastBlock,
           morphoCreateError,
+          capDumpActive: this.needsCapDumpScan(false),
+          capDumpOk: dumpScan.state !== 'error',
+          capDumpState: dumpScan.state,
+          capDumpLastScannedBlock: dumpScan.lastScannedBlock,
+          capDumpBehindBlocks: dumpScan.behindBlocks,
+          capDumpGapBlocks: dumpScan.gapBlocks,
+          capDumpError: dumpScan.error,
         },
         history: memoryHistory.slice(0, CAP_YT_ALERT_HISTORY_MAX),
       };
@@ -1773,11 +2168,24 @@ export function createCapYtAlertEngine(options: CapYtAlertEngineOptions): CapYtA
         throw new ContractError(503, 'storage_unavailable', store.storageError() ?? '本地库降级，暂无法保存告警设置');
       }
       const prevEnabled = configRecord.config.enabled;
+      const prevRoundTotalMin = configRecord.config.dumpUpbitRoundTotalMinCap;
       const prevPtActive = this.needsPtScan();
       const prevMorphoActive = this.needsMorphoCreateScan();
       const at = now();
       if (!ensureStatesLoaded(at)) throw new ContractError(503, 'storage_unavailable', '告警状态读取失败，稍后再试');
       configRecord = store.saveAlertConfig(nextConfig, req.expectedRevision, at);
+
+      // 上调本轮累计充 Upbit 阈值且高于当前累计量时重新武装该规则，不清空本轮累计账本
+      if (
+        nextConfig.dumpUpbitRoundTotalMinCap !== null
+        && nextConfig.dumpUpbitRoundTotalMinCap !== prevRoundTotalMin
+        && dumpTracker.depositedCap() < nextConfig.dumpUpbitRoundTotalMinCap
+      ) {
+        const prevState = ruleStates.get('dump_upbit_round_total');
+        if (prevState && !prevState.armed) {
+          persistRuleState({ ...prevState, armed: true, updatedAt: at });
+        }
+      }
 
       // 开关变化或重新开启日志扫描时递增 epoch 并重置扫描基线，避免淘汰在途响应遗漏或补报历史旧块
       const nextPtActive = this.needsPtScan();
@@ -1843,7 +2251,7 @@ export function createCapYtAlertEngine(options: CapYtAlertEngineOptions): CapYtA
       const elements: unknown[] = [
         cardColumns(metrics, { flexMode: 'bisect' }),
         cardText(
-          `当前状态：${configRecord.config.enabled ? '已启用' : '未启用'} · 已配置 ${activeRules} 项规则（Morpho 池上线/放量、PT 大额买入、APY 阈值）。本测试不含任何个人钱包或仓位信息。`,
+          `当前状态：${configRecord.config.enabled ? '已启用' : '未启用'} · 已配置 ${activeRules} 项规则（Morpho 池、PT 大额买入、APY 阈值、主力充 Upbit 与盘面异动）。本测试不含任何个人钱包或仓位信息。`,
           'notation',
           'grey',
         ),

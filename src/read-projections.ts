@@ -494,6 +494,7 @@ export function readTokenCapYtView(view: CapYtSnapshotView): unknown {
     scenarios: view.scenarios,
     funding: view.funding,
     morpho: view.morpho,
+    ...(view.dump ? { dump: view.dump } : {}),
     sources: view.sources,
     storage: view.storage,
   };

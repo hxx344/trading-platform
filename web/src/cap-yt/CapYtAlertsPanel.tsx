@@ -46,13 +46,39 @@ interface Props {
   onSendTest: () => void;
 }
 
-function fmtAlertMetric(kind: CapYtAlertsView['history'][number]['kind'], value: number | null): string {
+function fmtAlertMetric(
+  kind: CapYtAlertsView['history'][number]['kind'],
+  value: number | null,
+  threshold: number | null = null,
+): string {
   if (value === null || !Number.isFinite(value)) return '—';
-  if (kind === 'implied_apy_high' || kind === 'implied_apy_low' || kind === 'underlying_apy_high' || kind === 'underlying_apy_low') {
+  if (
+    kind === 'implied_apy_high'
+    || kind === 'implied_apy_low'
+    || kind === 'underlying_apy_high'
+    || kind === 'underlying_apy_low'
+    || kind === 'dump_pump_negative_premium'
+  ) {
     return `${value.toFixed(2)}%`;
+  }
+  if (kind === 'dump_high_positive_funding') {
+    return `${value.toFixed(1)}%`;
+  }
+  if (kind === 'dump_upbit_bid_wall_drop') {
+    const isPct = (threshold !== null && threshold <= 100) || (threshold === null && value <= 100);
+    return isPct ? `${value.toFixed(1)}%` : `$${fmtCompactNum(value, 2)}`;
   }
   if (kind === 'morpho_new_market' || kind === 'morpho_liquidity_active') {
     return `$${fmtCompactNum(value, 2)}`;
+  }
+  if (kind === 'dump_upbit_deposit_tx' || kind === 'dump_upbit_round_total' || kind === 'dump_safe_outflow') {
+    return `${fmtCompactNum(value, 2)} CAP`;
+  }
+  if (kind === 'dump_eth_gas_funded') {
+    return `${value.toFixed(4)} ETH`;
+  }
+  if (kind === 'dump_multi_wallet_split') {
+    return `${Math.round(value)} 仓`;
   }
   return `${fmtCompactNum(value, 2)} PT`;
 }
@@ -80,7 +106,11 @@ export function CapYtAlertsPanel({
   const effectiveConfig = data && (!editor || data.revision >= editor.baseRevision) ? data.config : editor?.baseConfig;
   const effectiveEnabled = effectiveConfig ? effectiveConfig.enabled : (summary?.enabled ?? false);
   const effectiveScanOk = data
-    ? ((!data.scan.ptActive || data.scan.ptOk) && (!data.scan.morphoCreateActive || data.scan.morphoCreateOk))
+    ? (
+      (!data.scan.ptActive || data.scan.ptOk)
+      && (!data.scan.morphoCreateActive || data.scan.morphoCreateOk)
+      && (!data.scan.capDumpActive || data.scan.capDumpOk)
+    )
     : (summary?.scanOk ?? true);
   const activeCount = effectiveConfig ? countActiveCapYtAlertRules(effectiveConfig) : (summary?.activeRuleCount ?? 0);
   const draft = editor?.draft ?? null;
@@ -91,7 +121,7 @@ export function CapYtAlertsPanel({
     <div className="section-head">
       <div className="capyt-alerts-title">
         <h2>飞书监控与告警</h2>
-        <span className="capyt-meta">Morpho 借贷池部署/放量、PT-stcUSD 大额买入、Pendle APY 达阈值时推送飞书</span>
+        <span className="capyt-meta">Morpho 借贷池、PT 大额买入、Pendle APY 及主力充 Upbit 进度 / 开砸前兆 / 盘面异动时推送飞书</span>
       </div>
       <div className="capyt-alerts-summary-right">
         <span className={`capyt-pill ${effectiveEnabled ? (effectiveScanOk ? 'ok' : 'err') : 'muted'}`}>
@@ -140,6 +170,15 @@ export function CapYtAlertsPanel({
             <input
               type="checkbox"
               disabled={inputsDisabled}
+              checked={draft.dumpEthGasFundedEnabled}
+              onChange={e => setDraft({ ...draft, dumpEthGasFundedEnabled: e.target.checked })}
+            />
+            <span>休眠分仓转入 ETH Gas 时提醒</span>
+          </label>
+          <label className="capyt-check">
+            <input
+              type="checkbox"
+              disabled={inputsDisabled}
               checked={draft.notifyRecovery}
               onChange={e => setDraft({ ...draft, notifyRecovery: e.target.checked })}
             />
@@ -147,7 +186,7 @@ export function CapYtAlertsPanel({
           </label>
         </div>
 
-        {data && (data.scan.ptActive || data.scan.morphoCreateActive) ? (
+        {data && (data.scan.ptActive || data.scan.morphoCreateActive || data.scan.capDumpActive) ? (
           <div className="capyt-pills" role="status" aria-label="链上事件扫描状态">
             {data.scan.ptActive ? <>
               <span className={`capyt-pill ${data.scan.ptOk ? 'ok' : 'err'}`} title={data.scan.ptError ?? undefined}>
@@ -172,6 +211,30 @@ export function CapYtAlertsPanel({
                 Morpho 建池扫描：{data.scan.morphoCreateOk
                   ? (data.scan.morphoCreateLastScannedBlock ? `#${data.scan.morphoCreateLastScannedBlock}` : '等待基线')
                   : (data.scan.morphoCreateError ?? '异常')}
+              </span>
+            ) : null}
+            {data.scan.capDumpActive ? (
+              <span
+                className={`capyt-pill ${
+                  data.scan.capDumpState === 'live'
+                    ? 'ok'
+                    : data.scan.capDumpState === 'catching_up'
+                      ? 'warn'
+                      : data.scan.capDumpState === 'idle'
+                        ? 'muted'
+                        : 'err'
+                }`}
+                title={data.scan.capDumpError ?? undefined}
+              >
+                主力充币扫描：{data.scan.capDumpState === 'live'
+                  ? (data.scan.capDumpLastScannedBlock ? `实时 #${data.scan.capDumpLastScannedBlock}` : '实时同步')
+                  : data.scan.capDumpState === 'catching_up'
+                    ? `追赶中（落后 ${data.scan.capDumpBehindBlocks} 块）`
+                    : data.scan.capDumpState === 'gap_detected'
+                      ? `存在断层（缺 ${data.scan.capDumpGapBlocks} 块）`
+                      : data.scan.capDumpState === 'idle'
+                        ? '待机'
+                        : (data.scan.capDumpError ?? '异常')}
               </span>
             ) : null}
           </div>
@@ -294,6 +357,112 @@ export function CapYtAlertsPanel({
               </label>
             </div>
           </fieldset>
+
+          <fieldset className="capyt-alert-group">
+            <legend>充币进度告警</legend>
+            <div className="capyt-alert-group-grid">
+              <label className="capyt-field">
+                <span>单笔充 Upbit 阈值 CAP（留空关闭）</span>
+                <input
+                  type="text"
+                  inputMode="numeric"
+                  disabled={inputsDisabled}
+                  value={draft.dumpUpbitDepositTxMinCap}
+                  placeholder="500000"
+                  onChange={e => setDraft({ ...draft, dumpUpbitDepositTxMinCap: e.target.value })}
+                />
+              </label>
+              <label className="capyt-field">
+                <span>本轮累计充 Upbit 阈值 CAP（留空关闭）</span>
+                <input
+                  type="text"
+                  inputMode="numeric"
+                  disabled={inputsDisabled}
+                  value={draft.dumpUpbitRoundTotalMinCap}
+                  placeholder="15000000"
+                  onChange={e => setDraft({ ...draft, dumpUpbitRoundTotalMinCap: e.target.value })}
+                />
+              </label>
+            </div>
+          </fieldset>
+
+          <fieldset className="capyt-alert-group">
+            <legend>开砸前兆告警</legend>
+            <div className="capyt-alert-group-grid">
+              <label className="capyt-field">
+                <span>Safe 多签大额转出阈值 CAP（留空关闭）</span>
+                <input
+                  type="text"
+                  inputMode="numeric"
+                  disabled={inputsDisabled}
+                  value={draft.dumpSafeOutflowMinCap}
+                  placeholder="1000000"
+                  onChange={e => setDraft({ ...draft, dumpSafeOutflowMinCap: e.target.value })}
+                />
+              </label>
+              <label className="capyt-field">
+                <span>60 分钟多钱包并发充币个数（留空关闭）</span>
+                <input
+                  type="text"
+                  inputMode="numeric"
+                  disabled={inputsDisabled}
+                  value={draft.dumpMultiWalletSplitMin}
+                  placeholder="3"
+                  onChange={e => setDraft({ ...draft, dumpMultiWalletSplitMin: e.target.value })}
+                />
+              </label>
+            </div>
+          </fieldset>
+
+          <fieldset className="capyt-alert-group">
+            <legend>盘面异动告警</legend>
+            <div className="capyt-alert-group-grid">
+              <label className="capyt-field">
+                <span>Upbit -2% 买盘下限 USD（留空关闭）</span>
+                <input
+                  type="text"
+                  inputMode="numeric"
+                  disabled={inputsDisabled}
+                  value={draft.dumpUpbitBidWallMinUsd}
+                  placeholder="80000"
+                  onChange={e => setDraft({ ...draft, dumpUpbitBidWallMinUsd: e.target.value })}
+                />
+              </label>
+              <label className="capyt-field">
+                <span>Upbit -2% 买盘 15m 骤降 %（留空关闭）</span>
+                <input
+                  type="text"
+                  inputMode="decimal"
+                  disabled={inputsDisabled}
+                  value={draft.dumpUpbitBidWallDropPct}
+                  placeholder="40"
+                  onChange={e => setDraft({ ...draft, dumpUpbitBidWallDropPct: e.target.value })}
+                />
+              </label>
+              <label className="capyt-field">
+                <span>横盘高正资金费率阈值 % 年化（留空关闭）</span>
+                <input
+                  type="text"
+                  inputMode="decimal"
+                  disabled={inputsDisabled}
+                  value={draft.dumpHighFundingAnnPct}
+                  placeholder="60"
+                  onChange={e => setDraft({ ...draft, dumpHighFundingAnnPct: e.target.value })}
+                />
+              </label>
+              <label className="capyt-field">
+                <span>拉升期 Upbit 负溢价阈值 %（留空关闭）</span>
+                <input
+                  type="text"
+                  inputMode="decimal"
+                  disabled={inputsDisabled}
+                  value={draft.dumpNegativePremiumPct}
+                  placeholder="1.5"
+                  onChange={e => setDraft({ ...draft, dumpNegativePremiumPct: e.target.value })}
+                />
+              </label>
+            </div>
+          </fieldset>
         </div>
 
         <div className="capyt-alerts-actions">
@@ -360,8 +529,8 @@ export function CapYtAlertsPanel({
                         </span>
                       </td>
                       <td className="num">
-                        {fmtAlertMetric(item.kind, item.value)}
-                        {item.threshold !== null ? ` / ${fmtAlertMetric(item.kind, item.threshold)}` : ''}
+                        {fmtAlertMetric(item.kind, item.value, item.threshold)}
+                        {item.threshold !== null ? ` / ${fmtAlertMetric(item.kind, item.threshold, item.threshold)}` : ''}
                       </td>
                       <td>
                         <span className={`capyt-badge ${capYtAlertDeliveredTone(item.delivered)}`}>

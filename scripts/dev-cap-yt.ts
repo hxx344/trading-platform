@@ -5,6 +5,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { parseArgs } from 'node:util';
 import { CAP_YT_CAMPAIGN, CAP_YT_MORPHO_CORE_MARKET } from '../src/cap-yt/contracts.ts';
+import { CAP_DUMP_BASELINE } from '../src/cap-yt/dump-model.ts';
 import { createCapYtFeed } from '../src/cap-yt/feed.ts';
 import { capYtHttp } from '../src/cap-yt/http.ts';
 import { createCapYtStore } from '../src/cap-yt/store.ts';
@@ -63,8 +64,21 @@ const clients: CapYtClients = {
       endpointLabel: 'offline-mock-rpc',
       totalSupply: 18_420_000,
       balances,
-      blockNumber: 24_950_000,
+      blockNumber: CAP_DUMP_BASELINE.anchorBlock + 12,
       blockTimestamp: now,
+      dumpWallets: [
+        { key: 'safe_6b00', capBalance: 62_600_000, ethBalance: 0.012 },
+        { key: 'burner_6c40', capBalance: 5_000_000, ethBalance: 0.05 },
+        { key: 'burner_27e8', capBalance: 160_000, ethBalance: 0.0498 },
+        { key: 'res_0de2', capBalance: 510_000, ethBalance: 0 },
+        { key: 'res_3c4b', capBalance: 420_000, ethBalance: 0 },
+        { key: 'res_1f53', capBalance: 250_000, ethBalance: 0 },
+        { key: 'res_ff7d', capBalance: 220_000, ethBalance: 0 },
+        { key: 'res_434d', capBalance: 210_000, ethBalance: 0 },
+        { key: 'bithumb_01f9', capBalance: 5_050_000, ethBalance: 0.12 },
+        { key: 'upbit_hot', capBalance: 95_200_000, ethBalance: 4.5 },
+        { key: 'watch_7a84', capBalance: 14_170_000, ethBalance: 0.0001 },
+      ],
       morphoCore: {
         marketId: CAP_YT_MORPHO_CORE_MARKET.marketId,
         label: CAP_YT_MORPHO_CORE_MARKET.label,
@@ -250,6 +264,40 @@ const clients: CapYtClients = {
         },
       ],
       errors: [],
+    };
+  },
+  async fetchUpbitCapMarket() {
+    const bids = Array.from({ length: 30 }, (_, i) => ({
+      priceKrw: Number((124 - i * 0.3).toFixed(2)),
+      sizeCap: 85_000 + i * 8_000,
+    }));
+    const asks = Array.from({ length: 30 }, (_, i) => ({
+      priceKrw: Number((124.2 + i * 0.3).toFixed(2)),
+      sizeCap: 92_000 + i * 7_500,
+    }));
+    return {
+      fetchedAt: now,
+      exchangeTimestamp: now,
+      krwUsdt: 1475,
+      priceKrw: 124.1,
+      change24hPct: -1.85,
+      volume24hCap: 18_500_000,
+      volume24hKrw: 2_295_850_000,
+      bestBidKrw: bids[0]!.priceKrw,
+      bestAskKrw: asks[0]!.priceKrw,
+      levels: 30,
+      bids,
+      asks,
+    };
+  },
+  async fetchCapTransfers(fromBlock, toBlock) {
+    return {
+      events: [],
+      scannedFromBlock: fromBlock,
+      scannedToBlock: toBlock,
+      truncated: false,
+      droppedBlocks: 0,
+      endpointLabel: 'offline-mock-rpc',
     };
   },
 };

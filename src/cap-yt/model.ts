@@ -1,6 +1,11 @@
 // Cap Pendle YT-stcUSD 纯计算模型与视图契约（无 I/O，docs/cap-yt.md）。
 // 遵循 L208：链上 18 位精度余额在客户端层通过 BigInt 缩放后进入本模型；所有数值均做有限性保护。
 import { CAP_YT_CAMPAIGN, CAP_YT_CONTRACTS, isCapPerpSymbol, shortHex } from './contracts.ts';
+import {
+  CAP_DUMP_UPBIT_MAX_AGE_MS,
+  expireDumpMonitorAt,
+  type CapYtDumpMonitorView,
+} from './dump-model.ts';
 import type { HubPositions } from '../asset/positions-types.ts';
 
 export type CapYtHistoryRange = '7d' | '30d' | 'all';
@@ -27,8 +32,8 @@ export function capYtFreshAt(at: number | null | undefined, now: number, maxAgeM
   return typeof at === 'number' && Number.isFinite(at) && at > 0 && at <= now && now - at <= maxAgeMs;
 }
 
-type CollectedSources = Omit<CapYtSnapshotView['sources'], 'morpho' | 'positions' | 'funding'>
-  & Partial<Pick<CapYtSnapshotView['sources'], 'morpho' | 'positions' | 'funding'>>;
+type CollectedSources = Omit<CapYtSnapshotView['sources'], 'morpho' | 'positions' | 'funding' | 'upbit'>
+  & Partial<Pick<CapYtSnapshotView['sources'], 'morpho' | 'positions' | 'funding' | 'upbit'>>;
 
 /** 快照重建和浏览器等待下一轮时共用。仅允许有效数据过期，恢复须由采集端确认。 */
 export function capYtSourcesAt(sources: CollectedSources, now: number, staleAfterMs: number) {
@@ -47,6 +52,7 @@ export function capYtSourcesAt(sources: CollectedSources, now: number, staleAfte
     funding: check(sources.funding, '资金费率', CAP_YT_FUNDING_MAX_AGE_MS),
     positions: check(sources.positions, '自动持仓', Math.min(staleAfterMs, CAP_YT_POSITIONS_MAX_AGE_MS)),
     morpho: check(sources.morpho, 'Morpho 市场'),
+    upbit: check(sources.upbit, 'Upbit 盘口', Math.min(staleAfterMs, CAP_DUMP_UPBIT_MAX_AGE_MS)),
   };
 }
 
@@ -324,6 +330,7 @@ export interface CapYtSnapshotView {
   scenarios: CapYtScenarioRow[];
   funding: CapYtFundingVenueView[];
   morpho: CapYtMorphoSummaryView;
+  dump?: CapYtDumpMonitorView;
   alertsSummary: CapYtAlertsSummary;
   sources: {
     rpc: CapYtSourceHealth;
@@ -334,6 +341,7 @@ export interface CapYtSnapshotView {
     positions: CapYtSourceHealth;
     asset: CapYtSourceHealth;
     morpho: CapYtSourceHealth;
+    upbit?: CapYtSourceHealth;
   };
   storage: {
     degraded: boolean;
@@ -536,6 +544,7 @@ export interface BuildCapYtSnapshotInput {
   manualHedges: readonly CapYtManualHedgeRecord[];
   funding: readonly CapYtFundingVenueView[];
   morphoMarkets?: readonly CapYtMorphoMarketInput[];
+  dump?: CapYtDumpMonitorView;
   alertsSummary?: CapYtAlertsSummary;
   sources: CollectedSources;
   storage: { degraded: boolean; error: string | null };
@@ -893,6 +902,15 @@ export function buildCapYtSnapshot(input: BuildCapYtSnapshotInput): CapYtSnapsho
     lastAlertAt: null,
   };
 
+  const fundingAtNow = input.funding.map(row => capYtVenueAt(row, now, staleAfterMs));
+  const bybitRow = fundingAtNow.find(row => row.venue.trim().toLowerCase() === 'bybit' && row.markPriceUsd !== null && row.markPriceUsd > 0);
+  const dumpRefPrice = bybitRow?.markPriceUsd ?? capPriceUsd;
+  const dumpRefSource = bybitRow
+    ? `${bybitRow.venue}${bybitRow.source === 'platform' ? ' (平台行情)' : ' 公开'}`
+    : (capPriceUsd !== null ? market.capPriceSource : null);
+  const dumpRefFresh = Boolean(bybitRow || (sources.price.ok && capPriceUsd !== null));
+  const dumpView = expireDumpMonitorAt(input.dump, sources.upbit.ok, dumpRefFresh, dumpRefPrice, dumpRefSource);
+
   return {
     generatedAt: now,
     stale,
@@ -973,8 +991,9 @@ export function buildCapYtSnapshot(input: BuildCapYtSnapshotInput): CapYtSnapsho
     },
     wallets,
     scenarios,
-    funding: input.funding.map(row => capYtVenueAt(row, now, staleAfterMs)),
+    funding: fundingAtNow,
     morpho: morphoSummary,
+    ...(dumpView ? { dump: dumpView } : {}),
     alertsSummary,
     sources,
     storage: input.storage,

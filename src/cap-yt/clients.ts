@@ -34,6 +34,16 @@ import type {
   PtTransferLogEvent,
   PtTransferScanResult,
 } from './alerts.ts';
+import type {
+  CapDumpUpbitMarketInput,
+  OnchainDumpWalletRead,
+} from './dump-model.ts';
+import {
+  CAP_DUMP_TRACKED_WALLETS,
+  isCapDumpRelevantPair,
+  type CapTransferScanResult,
+  type RawCapTransferLogEvent,
+} from './dump-registry.ts';
 import {
   CAP_YT_CAMPAIGN,
   CAP_YT_CONTRACTS,
@@ -77,6 +87,10 @@ const OI_HTTP_TIMEOUT_MS = 6_000;
 const OI_ERROR_COOLDOWN_MS = 30_000;
 const OI_RATE_LIMIT_COOLDOWN_MS = 60_000;
 const OI_GEO_BLOCK_COOLDOWN_MS = 15 * 60_000;
+const UPBIT_HTTP_TIMEOUT_MS = 6_000;
+const UPBIT_ERROR_COOLDOWN_MS = 30_000;
+const UPBIT_RATE_LIMIT_COOLDOWN_MS = 60_000;
+const UPBIT_GEO_BLOCK_COOLDOWN_MS = 15 * 60_000;
 const GATE_CONTRACT_CACHE_TTL_MS = 3_600_000;
 
 export interface CapPerpetualQuoteInput {
@@ -107,6 +121,7 @@ export interface OnchainYtReadResult {
   blockNumber?: number | null;
   blockTimestamp?: number | null;
   morphoCore?: CapYtMorphoMarketInput | null;
+  dumpWallets?: readonly OnchainDumpWalletRead[];
 }
 
 export interface CapYtMorphoFetchOutcome {
@@ -143,6 +158,8 @@ export interface CapYtClients {
   fetchMorphoMarkets?(onchainCore: CapYtMorphoMarketInput | null, signal?: AbortSignal): Promise<CapYtMorphoFetchOutcome>;
   fetchPtTransfers?(fromBlock: number, toBlock: number, signal?: AbortSignal): Promise<PtTransferScanResult>;
   fetchMorphoCreateMarkets?(fromBlock: number, toBlock: number, signal?: AbortSignal): Promise<MorphoCreateScanResult>;
+  fetchCapTransfers?(fromBlock: number, toBlock: number, signal?: AbortSignal): Promise<CapTransferScanResult>;
+  fetchUpbitCapMarket?(signal?: AbortSignal): Promise<CapDumpUpbitMarketInput>;
 }
 
 export interface CapYtClientsOptions {
@@ -361,6 +378,7 @@ export function createCapYtClients(options: CapYtClientsOptions = {}): CapYtClie
   const rpcCooldownUntil = new Map<string, number>();
   const logCooldownUntil = new Map<string, number>();
   const oiCooldownUntil = new Map<string, number>();
+  let upbitCooldownUntil = 0;
   let gateContractCache: { quantoMultiplier: number; fundingIntervalSec: number | null; fetchedAt: number } | null = null;
   const morphoRest = createMorphoRestClient({
     baseUrl: CAP_YT_URLS.morphoRestBaseUrl,
@@ -575,6 +593,18 @@ export function createCapYtClients(options: CapYtClientsOptions = {}): CapYtClie
         allowFailure: true,
         callData: encodeCall(ABI_SELECTORS.balanceOf, [encodeAddress(addr)]),
       })),
+      ...CAP_DUMP_TRACKED_WALLETS.flatMap(w => [
+        {
+          target: CAP_YT_CONTRACTS.capToken,
+          allowFailure: true,
+          callData: encodeCall(ABI_SELECTORS.balanceOf, [encodeAddress(w.address)]),
+        },
+        {
+          target: CAP_YT_CONTRACTS.multicall3,
+          allowFailure: true,
+          callData: encodeCall(ABI_SELECTORS.getEthBalance, [encodeAddress(w.address)]),
+        },
+      ]),
     ];
     const callData = encodeAggregate3(calls);
     const body = JSON.stringify({
@@ -682,8 +712,20 @@ export function createCapYtClients(options: CapYtClientsOptions = {}): CapYtClie
             : null;
           balances.set(validAddrs[i]!, bal);
         }
+        const dumpOffset = 5 + validAddrs.length;
+        const dumpWallets: OnchainDumpWalletRead[] = CAP_DUMP_TRACKED_WALLETS.map((w, idx) => {
+          const capItem = results[dumpOffset + idx * 2]!;
+          const ethItem = results[dumpOffset + idx * 2 + 1]!;
+          const capBalance = capItem.success && capItem.returnData.length >= 66
+            ? roundNum(scaleBigInt(decodeUint256(capItem.returnData), CAP_YT_DECIMALS, 4), 2)
+            : null;
+          const ethBalance = ethItem.success && ethItem.returnData.length >= 66
+            ? roundNum(scaleBigInt(decodeUint256(ethItem.returnData), 18, 6), 6)
+            : null;
+          return { key: w.key, capBalance, ethBalance };
+        });
         rpcCooldownUntil.delete(url);
-        return { endpointLabel: label, totalSupply, balances, blockNumber, blockTimestamp, morphoCore };
+        return { endpointLabel: label, totalSupply, balances, blockNumber, blockTimestamp, morphoCore, dumpWallets };
       } catch (error) {
         if (signal?.aborted) {
           throw error;
@@ -1282,11 +1324,19 @@ export function createCapYtClients(options: CapYtClientsOptions = {}): CapYtClie
   }
 
   // Resolve each event block once on the provider which returned its logs. Unverified times never enter a live window.
-  async function resolvePtTimes(
-    blocks: Map<string, Map<number, PtTransferLogEvent[]>>, deadline: number, signal?: AbortSignal,
+  async function resolveLogBlockTimes<T extends { blockHash?: string; blockTimestamp?: number }>(
+    blocks: Map<string, Map<number, T[]>>, deadline: number, label: string, signal?: AbortSignal,
+    priorityBlocks?: ReadonlySet<number>,
   ): Promise<void> {
     for (const [url, grouped] of blocks) {
-      const numbers = [...grouped.keys()].sort((a, b) => b - a);
+      const numbers = [...grouped.keys()].sort((a, b) => {
+        if (priorityBlocks) {
+          const pa = priorityBlocks.has(a) ? 1 : 0;
+          const pb = priorityBlocks.has(b) ? 1 : 0;
+          if (pa !== pb) return pb - pa;
+        }
+        return b - a;
+      });
       for (let i = 0; i < numbers.length; i += 10) {
         const remaining = deadline - now();
         if (remaining < 200) return;
@@ -1296,7 +1346,7 @@ export function createCapYtClients(options: CapYtClientsOptions = {}): CapYtClie
         try {
           const raw = await fetchJson(fetcher, url, {
             method: 'POST', body: JSON.stringify(requests.length === 1 ? requests[0] : requests),
-            signal, timeoutMs: Math.min(remaining, rpcPerUrlTimeoutMs), maxBytes: MAX_RPC_LOG_BYTES, label: 'PT 区块时间',
+            signal, timeoutMs: Math.min(remaining, rpcPerUrlTimeoutMs), maxBytes: MAX_RPC_LOG_BYTES, label,
           });
           for (const row of Array.isArray(raw) ? raw : [raw]) {
             if (!isRecord(row) || !isRecord(row.result)) continue;
@@ -1380,7 +1430,7 @@ export function createCapYtClients(options: CapYtClientsOptions = {}): CapYtClie
       }
     }
 
-    await resolvePtTimes(blocks, deadline, signal);
+    await resolveLogBlockTimes(blocks, deadline, 'PT 区块时间', signal);
     events.sort((a, b) => a.blockNumber - b.blockNumber || a.logIndex - b.logIndex);
     return {
       events,
@@ -1472,6 +1522,190 @@ export function createCapYtClients(options: CapYtClientsOptions = {}): CapYtClie
     };
   }
 
+  async function fetchCapTransfers(
+    fromBlock: number,
+    toBlock: number,
+    signal?: AbortSignal,
+  ): Promise<CapTransferScanResult> {
+    if (!Number.isSafeInteger(fromBlock) || !Number.isSafeInteger(toBlock) || fromBlock <= 0 || toBlock < fromBlock) {
+      throw new Error('无效的 CAP 日志扫描区块范围');
+    }
+    const maxSpan = CAP_YT_LOG_CHUNK_BLOCKS * CAP_YT_LOG_MAX_CHUNKS_PER_POLL;
+    // 主力充币统计采用前向逐批推进，绝不跳过前段区块；超过 24 小时断层由告警引擎显式跳转并标示不完整。
+    const effectiveTo = Math.min(toBlock, fromBlock + maxSpan - 1);
+    const truncated = effectiveTo < toBlock;
+    const capLower = CAP_YT_CONTRACTS.capToken.toLowerCase();
+    const events: RawCapTransferLogEvent[] = [];
+    const blocks = new Map<string, Map<number, RawCapTransferLogEvent[]>>();
+    const priorityBlocks = new Set<number>();
+    let lastLabel = 'rpc';
+    const deadline = now() + rpcBudgetMs;
+
+    for (let cursor = fromBlock; cursor <= effectiveTo; cursor += CAP_YT_LOG_CHUNK_BLOCKS) {
+      if (signal?.aborted) throw signal.reason ?? new DOMException('已中止', 'AbortError');
+      const chunkEnd = Math.min(effectiveTo, cursor + CAP_YT_LOG_CHUNK_BLOCKS - 1);
+      const remaining = deadline - now();
+      if (remaining <= 200) throw new Error('CAP 日志扫描超出单轮时限');
+      const { label, url, logs } = await requestRpcGetLogsChunk({
+        address: CAP_YT_CONTRACTS.capToken,
+        fromBlock: cursor,
+        toBlock: chunkEnd,
+        topics: [ERC20_TRANSFER_TOPIC],
+      }, signal, remaining);
+      lastLabel = label;
+
+      for (const item of logs) {
+        if (!isRecord(item) || item.removed === true) continue;
+        if (typeof item.address !== 'string' || item.address.toLowerCase() !== capLower) continue;
+        const txHash = typeof item.transactionHash === 'string' && /^0x[0-9a-fA-F]{64}$/.test(item.transactionHash)
+          ? item.transactionHash.toLowerCase()
+          : null;
+        const blockNum = parseHexUint(item.blockNumber);
+        const logIndex = parseHexUint(item.logIndex);
+        if (!txHash || blockNum === null || logIndex === null || blockNum < cursor || blockNum > chunkEnd) continue;
+        if (!Array.isArray(item.topics) || item.topics.length < 3 || typeof item.data !== 'string' || item.data.length < 66) continue;
+        const t0 = typeof item.topics[0] === 'string' ? item.topics[0].toLowerCase() : '';
+        const t1 = typeof item.topics[1] === 'string' ? item.topics[1] : '';
+        const t2 = typeof item.topics[2] === 'string' ? item.topics[2] : '';
+        if (t0 !== ERC20_TRANSFER_TOPIC || !/^0x[0-9a-fA-F]{64}$/.test(t1) || !/^0x[0-9a-fA-F]{64}$/.test(t2)) continue;
+        try {
+          const from = `0x${t1.slice(-40).toLowerCase()}`;
+          const to = `0x${t2.slice(-40).toLowerCase()}`;
+          const amountCapRaw = decodeUint256(item.data, 0);
+          if (amountCapRaw <= 0n) continue;
+          const amountCap = roundNum(scaleBigInt(amountCapRaw, CAP_YT_DECIMALS, 4), 2) ?? 0;
+          const blockHash = typeof item.blockHash === 'string' ? item.blockHash.toLowerCase() : undefined;
+          const event: RawCapTransferLogEvent = { blockNumber: blockNum, blockHash, logIndex, txHash, from, to, amountCapRaw, amountCap };
+          events.push(event);
+          if (isCapDumpRelevantPair(from, to)) {
+            priorityBlocks.add(blockNum);
+            if (!blocks.has(url)) blocks.set(url, new Map());
+            const byNumber = blocks.get(url)!;
+            if (!byNumber.has(blockNum)) byNumber.set(blockNum, []);
+            byNumber.get(blockNum)!.push(event);
+          }
+        } catch { /* skip malformed log */ }
+      }
+    }
+
+    if (blocks.size > 0) {
+      await resolveLogBlockTimes(blocks, deadline, 'CAP 区块时间', signal, priorityBlocks);
+    }
+    events.sort((a, b) => a.blockNumber - b.blockNumber || a.logIndex - b.logIndex);
+    return {
+      events,
+      scannedFromBlock: fromBlock,
+      scannedToBlock: effectiveTo,
+      truncated,
+      droppedBlocks: 0,
+      endpointLabel: lastLabel,
+    };
+  }
+
+  async function fetchUpbitCapMarket(signal?: AbortSignal): Promise<CapDumpUpbitMarketInput> {
+    const t0 = now();
+    if (upbitCooldownUntil > t0) {
+      throw new Error('Upbit 行情接口冷却中');
+    }
+    const timeoutMs = Math.min(httpTimeoutMs, UPBIT_HTTP_TIMEOUT_MS);
+    try {
+      let usedFallbackBook = false;
+      const [tickerRaw, bookRaw] = await Promise.all([
+        fetchOiJson(fetcher, CAP_YT_URLS.upbitTickerUrl, {
+          signal,
+          timeoutMs,
+          label: 'Upbit CAP Ticker',
+        }),
+        fetchOiJson(fetcher, CAP_YT_URLS.upbitOrderbookUrl, {
+          signal,
+          timeoutMs,
+          label: 'Upbit CAP 盘口',
+        }).catch(async err => {
+          if (signal?.aborted) throw err;
+          if (err instanceof HttpStatusError && err.status === 400) {
+            usedFallbackBook = true;
+            return fetchOiJson(fetcher, CAP_YT_URLS.upbitOrderbookFallbackUrl, {
+              signal,
+              timeoutMs,
+              label: 'Upbit CAP 默认盘口',
+            });
+          }
+          throw err;
+        }),
+      ]);
+
+      const fetchedAt = now();
+      const tickers = Array.isArray(tickerRaw) ? tickerRaw : [];
+      const capTicker = tickers.find(item => isRecord(item) && String(item.market ?? '').toUpperCase() === 'KRW-CAP');
+      const usdtTicker = tickers.find(item => isRecord(item) && String(item.market ?? '').toUpperCase() === 'KRW-USDT');
+      if (!isRecord(capTicker) || !isRecord(usdtTicker)) {
+        throw new Error('Upbit Ticker 缺少 KRW-CAP 或 KRW-USDT');
+      }
+      const priceKrw = toPos(capTicker.trade_price);
+      const krwUsdt = toPos(usdtTicker.trade_price);
+      if (priceKrw === null || krwUsdt === null) {
+        throw new Error('Upbit Ticker 价格无效');
+      }
+
+      const books = Array.isArray(bookRaw) ? bookRaw : [];
+      const capBook = books.find(item => isRecord(item) && String(item.market ?? '').toUpperCase() === 'KRW-CAP');
+      const units = isRecord(capBook) && Array.isArray(capBook.orderbook_units) ? capBook.orderbook_units : [];
+      const bids: Array<{ priceKrw: number; sizeCap: number }> = [];
+      const asks: Array<{ priceKrw: number; sizeCap: number }> = [];
+      for (const u of units) {
+        if (!isRecord(u)) continue;
+        const bp = toPos(u.bid_price);
+        const bs = toPos(u.bid_size);
+        if (bp !== null && bs !== null) bids.push({ priceKrw: bp, sizeCap: bs });
+        const ap = toPos(u.ask_price);
+        const asz = toPos(u.ask_size);
+        if (ap !== null && asz !== null) asks.push({ priceKrw: ap, sizeCap: asz });
+      }
+      if (bids.length === 0 && asks.length === 0) {
+        throw new Error('Upbit 盘口档位为空');
+      }
+
+      const rawTs = toPos(capTicker.timestamp) ?? (isRecord(capBook) ? toPos(capBook.timestamp) : null);
+      const exchangeTimestamp = rawTs !== null && rawTs <= fetchedAt + MAX_FUTURE_MS ? rawTs : null;
+      const changeRate = toFinite(capTicker.signed_change_rate);
+      const change24hPct = changeRate !== null ? changeRate * 100 : null;
+      const volume24hCap = toNonNeg(capTicker.acc_trade_volume_24h);
+      const volume24hKrw = toNonNeg(capTicker.acc_trade_price_24h);
+
+      upbitCooldownUntil = 0;
+      return {
+        fetchedAt,
+        exchangeTimestamp,
+        krwUsdt,
+        priceKrw,
+        change24hPct,
+        volume24hCap,
+        volume24hKrw,
+        bestBidKrw: bids[0]?.priceKrw ?? null,
+        bestAskKrw: asks[0]?.priceKrw ?? null,
+        levels: Math.max(bids.length, asks.length),
+        bids,
+        asks,
+        usedFallbackBook,
+      };
+    } catch (err) {
+      if (signal?.aborted) throw err;
+      const t = now();
+      if (err instanceof HttpStatusError) {
+        if (err.status === 451 || err.status === 403) {
+          upbitCooldownUntil = t + UPBIT_GEO_BLOCK_COOLDOWN_MS;
+        } else if (err.status === 429 || err.status === 418) {
+          upbitCooldownUntil = t + (err.retryAfterMs ?? UPBIT_RATE_LIMIT_COOLDOWN_MS);
+        } else {
+          upbitCooldownUntil = t + UPBIT_ERROR_COOLDOWN_MS;
+        }
+      } else {
+        upbitCooldownUntil = t + UPBIT_ERROR_COOLDOWN_MS;
+      }
+      throw new Error(sanitizeCapYtError(err, 'Upbit 行情读取失败'));
+    }
+  }
+
   return {
     fetchOnchainYt,
     fetchCapCampaign,
@@ -1482,5 +1716,7 @@ export function createCapYtClients(options: CapYtClientsOptions = {}): CapYtClie
     fetchMorphoMarkets,
     fetchPtTransfers,
     fetchMorphoCreateMarkets,
+    fetchCapTransfers,
+    fetchUpbitCapMarket,
   };
 }

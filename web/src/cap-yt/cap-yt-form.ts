@@ -1,5 +1,6 @@
 // Cap Pendle YT-stcUSD 监控页的纯解析、格式化、校验与 SvgPlot 序列构造（无 DOM 依赖，供单元测试直引）。
 import { CAP_YT_CAMPAIGN } from '../../../src/cap-yt/contracts.ts';
+import { expireDumpMonitorAt } from '../../../src/cap-yt/dump-model.ts';
 import { capYtSourcesAt, capYtVenueAt, type CapYtFundingVenueView, type CapYtHistoryPoint, type CapYtHistoryRange, type CapYtHistoryView, type CapYtSnapshotView } from '../../../src/cap-yt/model.ts';
 import { niceAxis } from '../svg-plot-geometry.ts';
 
@@ -14,12 +15,13 @@ export const CAP_YT_POLL_MS = 15_000;
 export const CAP_YT_HISTORY_POLL_MS = 60_000;
 export const CAP_YT_READ_TIMEOUT_MS = 12_000;
 
-export type CapYtTab = 'overview' | 'hedge' | 'market' | 'alerts';
+export type CapYtTab = 'overview' | 'hedge' | 'market' | 'dump' | 'alerts';
 
 export const CAP_YT_TABS: readonly { id: CapYtTab; label: string }[] = [
   { id: 'overview', label: '仓位与收益' },
   { id: 'hedge', label: '对冲方案与空单' },
   { id: 'market', label: '全网与市场' },
+  { id: 'dump', label: '主力与盘面' },
   { id: 'alerts', label: '告警与配置' },
 ];
 
@@ -103,13 +105,32 @@ export function createCapYtSnapshotReceiver(clock: () => number = Date.now) {
   };
 }
 
-/** 两次读取间价格或 Pendle 市场也会过期。保留不依赖失效源的字段，避免在浏览器端继续展示旧价估值。 */
+/** 两次读取间价格、Pendle 或 Upbit 市场也会过期。保留不依赖失效源的字段，避免在浏览器端继续展示旧价估值或过期盘口。 */
 export function capYtDisplayAt(data: CapYtSnapshotView, at: number) {
   const sources = capYtSourcesAt(data.sources, at, data.staleAfterMs);
   const funding = data.funding.map(row => capYtVenueAt(row, at, data.staleAfterMs));
   const priceOk = sources.price.ok;
   const pendleExpired = data.sources.pendle !== undefined && !sources.pendle.ok;
-  if (priceOk && !pendleExpired) return { ...data, sources, funding };
+  const upbitOk = sources.upbit?.ok ?? false;
+  const bybitQuote = funding.find(
+    f => f.venue.trim().toLowerCase() === 'bybit' && f.markPriceUsd !== null && f.markPriceUsd > 0,
+  );
+  const dumpRefPriceUsd = bybitQuote?.markPriceUsd ?? (priceOk ? data.market.capPriceUsd : null);
+  const dumpRefPriceSource = bybitQuote
+    ? `${bybitQuote.venue}${bybitQuote.source === 'platform' ? ' (平台行情)' : ' 公开'}`
+    : (priceOk ? data.market.capPriceSource : null);
+  const dumpPriceOk = bybitQuote !== undefined || priceOk;
+  const dumpNeedsExpire = data.dump !== undefined && (
+    (data.dump.upbit.ok && !upbitOk)
+    || !dumpPriceOk
+    || (data.dump.upbit.ok && data.dump.upbit.refPriceSource !== dumpRefPriceSource)
+  );
+  if (priceOk && !pendleExpired && !dumpNeedsExpire) return { ...data, sources, funding };
+  const nextDump = data.dump !== undefined
+    ? (dumpNeedsExpire
+        ? expireDumpMonitorAt(data.dump, upbitOk, dumpPriceOk, dumpRefPriceUsd, dumpRefPriceSource)
+        : data.dump)
+    : undefined;
   const positions = priceOk
     ? data.hedge.positions
     : data.hedge.positions.map(row => row.source === 'manual'
@@ -129,6 +150,7 @@ export function capYtDisplayAt(data: CapYtSnapshotView, at: number) {
     ...data,
     sources,
     funding,
+    ...(nextDump !== undefined ? { dump: nextDump } : {}),
     market: {
       ...data.market,
       ...(pendleExpired ? {
@@ -201,8 +223,8 @@ export interface CapYtHealthSummary {
 /** 汇总顶部数据源健康抽屉与告警页签明细（纯函数，无 DOM 依赖）。 */
 export function buildCapYtHealthItems(
   data: Pick<CapYtSnapshotView, 'assetStatus' | 'market' | 'storage'> & {
-    sources: Omit<CapYtSnapshotView['sources'], 'morpho' | 'positions' | 'funding'>
-      & Partial<Pick<CapYtSnapshotView['sources'], 'morpho' | 'positions' | 'funding'>>;
+    sources: Omit<CapYtSnapshotView['sources'], 'morpho' | 'positions' | 'funding' | 'upbit'>
+      & Partial<Pick<CapYtSnapshotView['sources'], 'morpho' | 'positions' | 'funding' | 'upbit'>>;
     morpho?: CapYtSnapshotView['morpho'];
     alertsSummary?: CapYtSnapshotView['alertsSummary'];
   },
@@ -213,6 +235,7 @@ export function buildCapYtHealthItems(
   const morphoHealth = sources.morpho ?? { ok: false, at: null, error: null };
   const posHealth = sources.positions ?? { ok: false, at: null, error: null };
   const fundingHealth = sources.funding ?? { ok: false, at: null, error: null };
+  const upbitHealth = sources.upbit ?? { ok: false, at: null, error: null };
   const toneOf = (h: { ok: boolean; error: string | null }): CapYtHealthTone =>
     h.ok && !h.error ? 'ok' : h.error ? 'err' : 'warn';
 
@@ -284,6 +307,15 @@ export function buildCapYtHealthItems(
       value: fundingHealth.ok ? fmtAge(fundingHealth.at, sourceNow) : (fundingHealth.error ?? '等待采样'),
       tone: toneOf(fundingHealth),
       detail: fundingHealth.error ?? undefined,
+    },
+    {
+      id: 'upbit',
+      label: 'Upbit 盘口',
+      value: upbitHealth.ok
+        ? `${upbitHealth.detail ?? '正常'} · ${fmtAge(upbitHealth.at, sourceNow)}`
+        : (upbitHealth.error ?? '等待采样'),
+      tone: toneOf(upbitHealth),
+      detail: upbitHealth.error ?? undefined,
     },
     {
       id: 'positions',
@@ -597,6 +629,18 @@ export function fmtCompactUsd(v: number | null): string {
 export function fmtPriceUsd(v: number | null, digits = 5): string {
   if (v === null || !Number.isFinite(v)) return '—';
   return `$${v.toFixed(digits)}`;
+}
+
+export function fmtKrw(v: number | null): string {
+  if (v === null || !Number.isFinite(v)) return '—';
+  const digits = Math.abs(v) >= 1000 ? 0 : Math.abs(v) >= 100 ? 1 : 2;
+  return `${getCapMaxFmt(digits).format(v)} KRW`;
+}
+
+export function fmtEth(v: number | null): string {
+  if (v === null || !Number.isFinite(v)) return '—';
+  if (v === 0) return '0 ETH';
+  return `${v.toFixed(4)} ETH`;
 }
 
 export function fmtPct(v: number | null, digits = 2): string {

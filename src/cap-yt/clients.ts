@@ -27,7 +27,7 @@ import {
 import { resolveEthRpcUrls, rpcEndpointLabel } from '../apyx/contracts.ts';
 import { createKeepAliveFetch, type EthFetchImpl } from '../eth/http-pool.ts';
 import { createMorphoRestClient } from '../eth/morpho-rest.ts';
-import { readJsonResponse } from '../vendor/response.mjs';
+import { ExchangeResponseError, readJsonResponse } from '../vendor/response.mjs';
 import type {
   MorphoCreateMarketLogEvent,
   MorphoCreateScanResult,
@@ -92,9 +92,14 @@ const UPBIT_ERROR_COOLDOWN_MS = 30_000;
 const UPBIT_RATE_LIMIT_COOLDOWN_MS = 60_000;
 const UPBIT_GEO_BLOCK_COOLDOWN_MS = 15 * 60_000;
 const GATE_CONTRACT_CACHE_TTL_MS = 3_600_000;
-const LOG_RANGE_LIMIT_RE = /超过上限|more than|too many|limit|exceed|response size|payload|413|block range|too large|max results/i;
+const LOG_RATE_LIMIT_RE = /rate[\s-]*limit|too many requests|quota|compute unit|cu\/s|requests? per|throttl|429/i;
+const LOG_RANGE_LIMIT_RE = /超过上限|more than \d+|query returned more than|too many results|log response size|response size|response_limit|payload too large|block range|max block range|range is too (?:wide|large)|exceed(?:s|ed)? (?:max |maximum )?(?:block|log|result|response|query|range)|too large|max results/i;
 
 class LogChunkLimitError extends Error {}
+
+function isLogChunkLimitMessage(msg: string): boolean {
+  return !LOG_RATE_LIMIT_RE.test(msg) && LOG_RANGE_LIMIT_RE.test(msg);
+}
 
 export interface CapPerpetualQuoteInput {
   exchange: string;
@@ -1288,6 +1293,7 @@ export function createCapYtClients(options: CapYtClientsOptions = {}): CapYtClie
     const ordered = candidates.length > 0 ? candidates : resolvedRpc.urls;
     const budgetSignal = anySignal(signal ? [signal] : [], Math.max(500, budgetMs));
     let lastErr = 'eth_getLogs 暂不可用';
+    let chunkLimitErr: LogChunkLimitError | null = null;
 
     for (const url of ordered) {
       if (budgetSignal.aborted) break;
@@ -1301,6 +1307,12 @@ export function createCapYtClients(options: CapYtClientsOptions = {}): CapYtClie
         });
         if (!res.ok) {
           try { await res.body?.cancel(); } catch { /* ignore */ }
+          if (res.status === 413) {
+            const msg = `ETH RPC(${label}) HTTP 413`;
+            chunkLimitErr ??= new LogChunkLimitError(msg);
+            lastErr = msg;
+            continue;
+          }
           logCooldownUntil.set(url, now() + (res.status === 429 ? LOG_RATE_LIMIT_COOLDOWN_MS : LOG_ERROR_COOLDOWN_MS));
           lastErr = `ETH RPC(${label}) HTTP ${res.status}`;
           continue;
@@ -1310,7 +1322,16 @@ export function createCapYtClients(options: CapYtClientsOptions = {}): CapYtClie
           const msg = isRecord(raw) && isRecord(raw.error) && typeof raw.error.message === 'string'
             ? raw.error.message
             : 'eth_getLogs 返回格式无效';
-          throw new Error(msg);
+          if (isLogChunkLimitMessage(msg)) {
+            const cleaned = sanitizeCapYtError(msg, `ETH RPC(${label}) 日志跨度超限`);
+            chunkLimitErr ??= new LogChunkLimitError(cleaned);
+            lastErr = cleaned;
+            continue;
+          }
+          const cleaned = sanitizeCapYtError(msg, `ETH RPC(${label}) 日志扫描失败`);
+          logCooldownUntil.set(url, now() + (LOG_RATE_LIMIT_RE.test(msg) ? LOG_RATE_LIMIT_COOLDOWN_MS : LOG_ERROR_COOLDOWN_MS));
+          lastErr = cleaned;
+          continue;
         }
         if (raw.result.length > CAP_YT_LOG_MAX_ROWS) {
           throw new LogChunkLimitError('eth_getLogs 返回条数超过上限');
@@ -1319,10 +1340,18 @@ export function createCapYtClients(options: CapYtClientsOptions = {}): CapYtClie
         return { label, url, logs: raw.result };
       } catch (error) {
         if (signal?.aborted || error instanceof LogChunkLimitError) throw error;
-        logCooldownUntil.set(url, now() + LOG_ERROR_COOLDOWN_MS);
-        lastErr = sanitizeCapYtError(error, `ETH RPC(${label}) 日志扫描失败`);
+        if (error instanceof ExchangeResponseError && error.code === 'response_limit') {
+          const msg = `ETH RPC(${label}) 日志响应超过大小上限`;
+          chunkLimitErr ??= new LogChunkLimitError(msg);
+          lastErr = msg;
+          continue;
+        }
+        const cleaned = sanitizeCapYtError(error, `ETH RPC(${label}) 日志扫描失败`);
+        logCooldownUntil.set(url, now() + (LOG_RATE_LIMIT_RE.test(cleaned) ? LOG_RATE_LIMIT_COOLDOWN_MS : LOG_ERROR_COOLDOWN_MS));
+        lastErr = cleaned;
       }
     }
+    if (chunkLimitErr) throw chunkLimitErr;
     throw new Error(lastErr);
   }
 
@@ -1563,8 +1592,7 @@ export function createCapYtClients(options: CapYtClientsOptions = {}): CapYtClie
           }, signal, remaining);
         } catch (err) {
           if (signal?.aborted) throw err;
-          const msg = err instanceof Error ? err.message : String(err);
-          if (segEnd > segStart && (err instanceof LogChunkLimitError || LOG_RANGE_LIMIT_RE.test(msg))) {
+          if (segEnd > segStart && err instanceof LogChunkLimitError) {
             const mid = Math.floor((segStart + segEnd) / 2);
             segments.push([mid + 1, segEnd], [segStart, mid]);
             continue;

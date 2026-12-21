@@ -20,6 +20,10 @@ import {
   CAP_YT_URLS,
 } from '../src/cap-yt/contracts.ts';
 import {
+  createCapDumpTracker,
+  parseCapDumpLedgerMeta,
+} from '../src/cap-yt/dump-alerts.ts';
+import {
   buildCapDumpInventorySummary,
   buildUpbitMarketView,
   CAP_DUMP_BASELINE,
@@ -1472,4 +1476,119 @@ test('审查回归 P2-2/P2-4：Upbit 慢响应以请求起点 t0 锚定；CAP �
   assert.ok(spans.includes(40) && spans.some(s => s <= 10), '应从 40 块自动二分缩小到 <=10 块并完成扫描');
   assert.equal(scanRes.events.length, 1);
   assert.equal(scanRes.events[0]!.amountCap, 1_000_000);
+});
+
+test('P2-A/P2-B：限流不触发二分放大、多 RPC 保留块超限并优先二分、追赶期缺时间第 1 跳仍可匹配历史第 2 跳', async () => {
+  const startT0 = Date.UTC(2026, 11, 22, 11, 0, 0);
+
+  // 1. 限流报错（JSON-RPC rate limit exceeded / Too Many Requests）禁止触发二分放大请求
+  const rateLimitSpans: number[] = [];
+  const rateLimitClients = createCapYtClients({
+    rpcUrls: ['https://rpc-rate-limit.example.test'],
+    now: () => startT0,
+    fetchImpl: async (_input, init) => {
+      const body = JSON.parse(String(init?.body ?? '{}')) as { params?: Array<{ fromBlock: string; toBlock: string }> };
+      const filter = body.params?.[0];
+      if (filter) {
+        rateLimitSpans.push(Number.parseInt(filter.toBlock, 16) - Number.parseInt(filter.fromBlock, 16) + 1);
+      }
+      return new Response(JSON.stringify({
+        jsonrpc: '2.0',
+        id: 1,
+        error: { code: -32005, message: 'Too Many Requests: compute units per second limit exceeded' },
+      }), { status: 200, headers: { 'content-type': 'application/json' } });
+    },
+  });
+  await assert.rejects(
+    () => rateLimitClients.fetchCapTransfers!(26_681_000, 26_681_039),
+    /Too Many Requests/i,
+    '限流错误应直接抛出而非二分放大',
+  );
+  assert.deepEqual(rateLimitSpans, [40], '限流时只应发起 1 次 40 块请求，不得二分');
+
+  // 2. 主 RPC 返回 HTTP 413 超限、备 RPC 返回 502 时：不给主 RPC 记冷却且不被 502 掩盖，主 RPC 自动二分成功
+  const multiCalls: Array<{ url: string; span: number }> = [];
+  const multiClients = createCapYtClients({
+    rpcUrls: ['https://rpc-primary.example.test', 'https://rpc-backup.example.test'],
+    now: () => startT0,
+    fetchImpl: async (input, init) => {
+      const url = String(input);
+      const body = JSON.parse(String(init?.body ?? '{}')) as { method?: string; params?: unknown[] } | Array<{ id: number }>;
+      if (Array.isArray(body)) {
+        return new Response(JSON.stringify(body.map(item => ({
+          jsonrpc: '2.0',
+          id: item.id,
+          result: { number: `0x${item.id.toString(16)}`, timestamp: `0x${Math.floor(startT0 / 1000).toString(16)}`, hash: `0x${'ab'.repeat(32)}` },
+        }))), { status: 200, headers: { 'content-type': 'application/json' } });
+      }
+      if (body.method === 'eth_getBlockByNumber') {
+        return new Response(JSON.stringify({
+          jsonrpc: '2.0',
+          id: 1,
+          result: { number: String(body.params?.[0] ?? '0x1'), timestamp: `0x${Math.floor(startT0 / 1000).toString(16)}`, hash: `0x${'ab'.repeat(32)}` },
+        }), { status: 200, headers: { 'content-type': 'application/json' } });
+      }
+      const filter = (body.params?.[0] ?? {}) as { fromBlock: string; toBlock: string };
+      const fromB = Number.parseInt(filter.fromBlock, 16);
+      const toB = Number.parseInt(filter.toBlock, 16);
+      const span = toB - fromB + 1;
+      multiCalls.push({ url, span });
+      if (url.includes('rpc-backup')) {
+        return new Response('Bad Gateway', { status: 502 });
+      }
+      if (span > 20) {
+        return new Response('Payload Too Large', { status: 413 });
+      }
+      return new Response(JSON.stringify({ jsonrpc: '2.0', id: 1, result: [] }), { status: 200, headers: { 'content-type': 'application/json' } });
+    },
+  });
+  const multiRes = await multiClients.fetchCapTransfers!(26_681_000, 26_681_039);
+  assert.equal(multiRes.events.length, 0);
+  assert.ok(
+    multiCalls.some(c => c.url.includes('rpc-primary') && c.span === 40)
+    && multiCalls.some(c => c.url.includes('rpc-primary') && c.span === 20),
+    '主 RPC 返回 413 后不应被备 RPC 502 掩盖或误冷却，应直接在主 RPC 上二分成功',
+  );
+
+  // 3. 追赶期两跳第 1 跳缺块时间（经持久化恢复后保留 timeKnown=false）、第 2 跳带更早历史块时间仍成功归因
+  const tracker1 = createCapDumpTracker();
+  const baseBlock = 26_681_000;
+  const freshHop = '0x6666666666666666666666666666666666666666';
+  const catchupNow = startT0;
+  const hop2RealBlockAt = catchupNow - 10 * 60_000;
+  tracker1.recordScanResult({
+    headBlock: baseBlock + 120,
+    scannedFromBlock: baseBlock,
+    scannedToBlock: baseBlock + 12,
+    droppedBlocks: 0,
+    truncated: false,
+    endpointLabel: 'mock',
+    signals: sanitizeCapTransferLogs([
+      rawTransfer(baseBlock + 10, 0, 'p2b1', BURNER_27E8, freshHop, 600_000),
+    ]),
+  }, DEFAULT_CAP_YT_ALERT_CONFIG, catchupNow);
+  const savedCursor = tracker1.serializeCursor();
+  const parsed = parseCapDumpLedgerMeta(savedCursor);
+  assert.equal(parsed.pendingHops.length, 1);
+  assert.equal(parsed.pendingHops[0]!.timeKnown, false, '缺块时间第 1 跳持久化后应保留 timeKnown=false');
+
+  const tracker2 = createCapDumpTracker();
+  tracker2.restore(savedCursor, null, null);
+  tracker2.recordScanResult({
+    headBlock: baseBlock + 120,
+    scannedFromBlock: baseBlock + 13,
+    scannedToBlock: baseBlock + 39,
+    droppedBlocks: 0,
+    truncated: false,
+    endpointLabel: 'mock',
+    signals: sanitizeCapTransferLogs([
+      rawTransfer(baseBlock + 15, 0, 'p2b2', freshHop, CAP_DUMP_UPBIT_HOT_ADDRESS, 600_000, hop2RealBlockAt),
+    ]),
+  }, DEFAULT_CAP_YT_ALERT_CONFIG, catchupNow + 10_000);
+  assert.equal(
+    tracker2.depositedCap(),
+    CAP_DUMP_BASELINE.anchorDepositedCap + 600_000,
+    '追赶期第 1 跳缺时间时，重启恢复后第 2 跳带更早历史块时间仍应按区块跨度成功归因',
+  );
+  assert.equal(parseCapDumpLedgerMeta(tracker2.serializeCursor()).pendingHops.length, 0);
 });

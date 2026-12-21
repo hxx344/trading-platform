@@ -72,6 +72,7 @@ export interface DumpPendingHopEntry {
   amountCap: number;
   blockNumber: number;
   at: number;
+  timeKnown?: boolean;
   txShort: string;
 }
 
@@ -321,6 +322,7 @@ export function parseCapDumpLedgerMeta(raw: string | null | undefined): CapDumpL
             amountCap: r.amountCap,
             blockNumber: r.blockNumber,
             at: r.at,
+            ...(r.timeKnown === false ? { timeKnown: false } : {}),
             txShort,
           });
         }
@@ -682,6 +684,7 @@ export function createCapDumpTracker(): CapDumpTracker {
             amountCap: s.amountCap,
             blockNumber: s.blockNumber,
             at: eventAt ?? at,
+            ...(eventAt === null ? { timeKnown: false } : {}),
             txShort: s.txShort,
           });
           if (ledger.pendingHops.length > MAX_PENDING_HOPS) {
@@ -698,7 +701,7 @@ export function createCapDumpTracker(): CapDumpTracker {
             for (let i = 0; i < ledger.pendingHops.length; i++) {
               const hop = ledger.pendingHops[i]!;
               if (hop.addrTag !== s.srcTag) continue;
-              const withinWindow = eventAt !== null
+              const withinWindow = eventAt !== null && hop.timeKnown !== false
                 ? (eventAt - hop.at <= TWO_HOP_TTL_MS && eventAt >= hop.at - 60_000)
                 : (s.blockNumber >= hop.blockNumber && s.blockNumber - hop.blockNumber <= CAP_DUMP_MAX_CATCHUP_BLOCKS);
               if (withinWindow) matchedIndices.push(i);

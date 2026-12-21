@@ -91,9 +91,9 @@ function depthCapCell(cap: number | null, complete: boolean): string {
 }
 
 export function CapYtDumpPanel({ dump, funding, rawFunding, upbitHealth, rpcHealth, sourceNow }: Props) {
-  const missingBalanceLabel = rpcHealth?.at === null
+  const missingBalanceLabel = !rpcHealth || (rpcHealth.at === null && !rpcHealth.error)
     ? '等待采样'
-    : (rpcHealth && !rpcHealth.ok ? 'RPC 暂不可用' : '读取失败');
+    : (!rpcHealth.ok ? 'RPC 暂不可用' : '读取失败');
   if (!dump) {
     return (
       <section className="panel capyt-panel" aria-label="主力充币与盘面监控">

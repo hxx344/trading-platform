@@ -1,6 +1,6 @@
 import { randomBytes, randomUUID } from 'node:crypto';
 import { ContractError } from '../contracts.ts';
-import { OrderEvidence, OrderRejected, POST_ONLY_REJECTION, TerminalOpenOrdersError } from './client.ts';
+import { OrderEvidence, OrderRejected, POST_ONLY_REJECTION, ReadFailure, TerminalOpenOrdersError } from './client.ts';
 import { capturePush, FULL_FILL_TIME_SKEW_MS, rememberEvidence, validateReport, watchEvidence } from './evidence.ts';
 import type { Runtime } from './execution.ts';
 import { D, matched, requireCurrent, requireOwned, requirePlan } from './guards.ts';
@@ -158,6 +158,16 @@ const STALE_OPEN_ORDER_ERROR = '已结清委托仍滞留在 CrossEx 挂单列表
 const NON_TERMINAL_STATUSES = new Set(['NEW', 'OPEN', 'PARTIALLY_FILLED']);
 
 class StaleSettledOpenOrderError extends Error {}
+
+function trackingFailure(error: unknown) {
+  // Only local contract messages and fixed categories belong in the job log.
+  const reason = error instanceof ContractError ? error.message
+    : error instanceof TerminalOpenOrdersError ? '挂单列表与委托终态不符'
+    : error instanceof OrderEvidence ? '委托身份或成交证据不符'
+    : error instanceof ReadFailure && error.auth ? '专户读取鉴权失败'
+    : '专户读取失败或返回数据无效';
+  return conflict('跟踪核仓时，' + reason);
+}
 
 // Only exact, authenticated order reports authorize changes to owned quantities.
 // A maker can credit several increments. Its final report credits only the remaining delta.
@@ -812,6 +822,7 @@ export async function executeMaker(rt: Runtime, initialPrice: Pricing, initialGu
     let pendingTrack: Promise<void> | undefined;
     let nativeWithdrawal = false;
     let sawSupersededOpen = false;
+    let listedCancel: Order | undefined;
     let chaseSince: number | undefined;
     let chaseTimer: ReturnType<typeof setTimeout> | undefined;
     let postHedgeTimer: ReturnType<typeof setTimeout> | undefined;
@@ -877,9 +888,23 @@ export async function executeMaker(rt: Runtime, initialPrice: Pricing, initialGu
         }
         throw new SupersededOpen();
       }
-      if (sawSupersededOpen && (!o.terminal || o.status !== 'CANCELLED' || o.filled !== '0')) {
+      if ((sawSupersededOpen || listedCancel) && (!o.terminal || o.status !== 'CANCELLED' || o.filled !== '0')) {
         readFailure('Gate 撤单复查');
       }
+    }
+    function checkInterruptedCancel(error: unknown) {
+      if (!(error instanceof TerminalOpenOrdersError) || !openRecovery || !nativeWithdrawal ||
+          !cancellation || !fast || !verified || verified.terminal || !observed.isZero() ||
+          book.evidence.pendingPositive || trades().length || needsLookup() || error.openOrders.length !== 1) throw error;
+      const [row] = error.openOrders, snapshot = error.riskSnapshot;
+      if (!snapshot || snapshot.uid !== book.state.binding?.uid || snapshot.openOrders !== error.openOrders ||
+          row.id !== verified.id || !fast.matchesCancelPush(row)) throw error;
+      // Keep all risk/identity vetoes. The account cannot refresh a budget,
+      // count as an empty list, or enter the settled-order retry path yet.
+      fast.checkRest(snapshot);
+      fast.audit(snapshot);
+      requireOwned(book.state, { ...snapshot, openOrders: [] }, now());
+      listedCancel = row;
     }
     function startCancel(id: string) {
       if (sendingCancel || cancelInFlight) return;
@@ -1380,8 +1405,8 @@ export async function executeMaker(rt: Runtime, initialPrice: Pricing, initialGu
               pendingTrack = account.then(a => {
                 fast!.audit(raw!);
                 checkInterrupted(a, before);
-              }).catch(() => {
-                trackingError = conflict('跟踪期间专户状态异常，请核对挂单与实仓');
+              }, checkInterruptedCancel).catch(error => {
+                trackingError = trackingFailure(error);
                 withdraw('risk');
               }).finally(() => { pendingTrack = undefined; });
               nextTrack = now() + trackCadence;
@@ -1436,8 +1461,13 @@ export async function executeMaker(rt: Runtime, initialPrice: Pricing, initialGu
         throw conflict('存在未对冲零头或残腿，请使用一键平衡、继续等价差补对冲或到 CrossEx 处理后核对');
       }
       fast?.guard();
-      // 撤单推送只证明旧查询已过时。核清后也不能沿用撤单前的账户快照重挂。
-      if (sawSupersededOpen) fast?.invalidate();
+      // Only the original-ID result, committed after the cancellation and
+      // concurrent reads, can resolve the earlier open-orders contradiction.
+      if (listedCancel) {
+        const settled = settledInBatch.get(listedCancel.id);
+        if (!settled || !matchesSettledOpenOrder(listedCancel, settled, now())) readFailure('Gate 撤单复查');
+      }
+      if (sawSupersededOpen || listedCancel) fast?.invalidate();
       const hadFill = new D(final.filled).gt(0);
       if (marketHedge && fast && !withdrawing && !disconnected && !fast.account()) {
         await fast.waitAccount(() => withdrawing || stopBatch || rt.stopping());

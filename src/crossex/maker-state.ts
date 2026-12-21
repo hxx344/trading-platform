@@ -513,6 +513,18 @@ export function makerState(link: MakerLink, book: Book, initialBase: Account, si
     validateReport(book, latest);
     return true;
   }
+  // The private cancellation and the open-orders index can show the very
+  // same event. Neither is an original-ID lookup or a settlement.
+  function matchesCancelPush(order: Order) {
+    const latest = reports.get(order.text)?.order;
+    if (!available() || !latest?.terminal || !order.terminal || order.status !== 'CANCELLED' ||
+        order.filled !== '0' || order.average !== null || !sameTerminal(order, latest) ||
+        !fresh(order.at) || order.at !== latest.at || !book.state.pendingAt ||
+        order.at < book.state.pendingAt - 1000) return false;
+    validateReport(book, latest);
+    validateReport(book, order);
+    return true;
+  }
   function account(): Account | undefined {
     if (!legacyPair) return;
     if (!available() || uncertainOrigin || !gateAt || Date.now() - base.at >= 6000 || base.at > Date.now()) return;
@@ -745,7 +757,7 @@ export function makerState(link: MakerLink, book: Book, initialBase: Account, si
     });
   }
   return {
-    report, supersededByCancel, account, dispatch, restrict, invalidate, checkRest,
+    report, supersededByCancel, matchesCancelPush, account, dispatch, restrict, invalidate, checkRest,
     beginOrder, endOrder, resetBase, canReuseBase, trackingAccount, available,
     currentBase: () => restrict(base),
     get hasOpenOrderBase() { return baseHasOpenOrder; },
@@ -785,9 +797,8 @@ export function makerState(link: MakerLink, book: Book, initialBase: Account, si
     get debitCount() { return debits.length; },
     audit(a: Account) {
       if (closing) return;
-      if (blockedByRead || !makerBase(a)?.singleUsdt) {
-        throw conflict('挂单跟踪期间专户风险已变化');
-      }
+      if (blockedByRead) throw conflict('专户保证金、杠杆或专属档位已变化');
+      if (!makerBase(a)?.singleUsdt) throw conflict('无法核实单一 USDT 资产与专户保证金');
       revision++;
     },
     debit(q: Quote, risk: MarketHedgeRisk, result: Order) {

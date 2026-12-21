@@ -67,11 +67,16 @@ export class OrderEvidence extends Error {
 export class TerminalOpenOrdersError extends Error {
   readonly uid: string;
   readonly openOrders: readonly Order[];
-  constructor(uid: string, openOrders: readonly Order[]) {
+  // A contradictory list never supplies a usable account. Keep the rest of
+  // this read private so an interrupted cancellation can still enforce vetoes.
+  readonly #snapshot?: Account;
+  constructor(uid: string, openOrders: readonly Order[], snapshot?: Account) {
     super('CrossEx 挂单与终态矛盾');
     this.uid = uid;
     this.openOrders = openOrders;
+    this.#snapshot = snapshot;
   }
+  get riskSnapshot() { return this.#snapshot; }
 }
 
 const PROOF_GUARD_MS = 120_000;
@@ -506,7 +511,11 @@ function parseAccount(at: number, uid: string | undefined, account: unknown, pos
     // No page/limit parameters. Refuse a saturated list before filtering.
     openOrders: readList(open, user, 999, parseOrder, effectiveAllowed),
   };
-  if (result.openOrders.some(order => order.terminal)) {
+  const terminal = result.openOrders.find(order => order.terminal);
+  // Only a lone zero-fill maker cancellation needs the simultaneous risk
+  // snapshot. Preserve the original failure and retry rules for other lists.
+  if (terminal && (result.openOrders.length !== 1 || terminal.venue !== 'GATE' || terminal.tif !== 'POC' ||
+      terminal.side !== 'BUY' || terminal.reduceOnly || terminal.status !== 'CANCELLED' || terminal.filled !== '0')) {
     throw new TerminalOpenOrdersError(user, result.openOrders);
   }
   const seenSyms = new Set<string>();
@@ -643,6 +652,7 @@ function parseAccount(at: number, uid: string | undefined, account: unknown, pos
       amount(asset.futures_initial_margin) === initial && amount(asset.futures_maintenance_margin) === maintenance &&
       [asset.borrowing_initial_margin, asset.borrowing_maintenance_margin, asset.liability].every(x => amount(x) === '0')) === true;
   makerBases.set(result, { singleUsdt, positions: identities, positionUpdates, positionsBySymbol: identitiesBySymbol });
+  if (terminal) throw new TerminalOpenOrdersError(user, result.openOrders, result);
   return result;
 }
 

@@ -260,7 +260,8 @@ async function exchange(t: TestContext, commits?: number[], extraOptions?: Parti
       hooks.afterAccount();
       return json({ user_id: uid, account_mode: 'CROSS_EXCHANGE', position_mode: 'SINGLE', exchange_type: 'CROSSEX',
         maintenance_margin: flags.trackRisk === 'blocked' ? '1' : '0', initial_margin: '0', initial_margin_rate: '0', maintenance_margin_rate: '0',
-        available_margin: flags.blocked || flags.trackRisk === 'empty-margin' ? '0' : flags.margin, margin_balance: '100000', assets: [asset()] });
+        available_margin: flags.blocked || flags.trackRisk === 'empty-margin' ? '0' : flags.margin, margin_balance: '100000',
+        assets: flags.trackRisk === 'missing-asset' ? [] : [asset()] });
     }
     if (path === 'positions') {
       await hooks.beforePositions();
@@ -664,6 +665,109 @@ for (const timing of ['before-send', 'before-ack', 'before-ack-partial', 'tracki
     ? [['LIMIT', '10'], ['MARKET', '4'], ['LIMIT', '6'], ['MARKET', '6']]
     : [['LIMIT', '10'], ['MARKET', '10']]);
 });
+
+for (const kind of [
+  'clears', 'persistent', 'foreign', 'no-push', 'wrong-id', 'wrong-time', 'late-fill', 'missing',
+  'position', 'risk', 'missing-asset', 'read-error', 'cancel-error', 'disconnect', 'pause', 'post-position',
+] as const) {
+  test('KORU 跟踪核仓撞上零成交撤单 ' + kind, { timeout: 9000 }, async t => {
+    t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
+    const f = await exchange(t, undefined, { pause: async () => { await new Promise<void>(resolve => setImmediate(resolve)); } });
+    const events: string[] = [];
+    let pause: Promise<unknown> | undefined;
+    if (kind === 'clears') {
+      await f.start({ qty: '1000', slice: '1000' });
+      assert.equal((await f.tick()).job?.status, 'completed');
+    }
+    const jobId = await f.start({ qty: '9000', slice: '200', slippageBps: '10' });
+    if (kind === 'clears') {
+      for (let i = 0; i < 8; i++) {
+        await f.service.tick();
+        t.mock.timers.tick(1000);
+        f.publish('GATE'); f.publish('BINANCE');
+      }
+      assert.equal(f.ledger().job?.done, '1600');
+      assert.equal(f.qty.GATE, '2600');
+    }
+    const offset = f.orders.length;
+    f.flags.onMaker = o => {
+      if (f.orders.length > offset + 1) { events.push('repost'); f.fill(o, o.qty); return; }
+      f.push('order', o);
+      setImmediate(() => { t.mock.timers.tick(2100); f.publish('GATE'); f.publish('BINANCE'); });
+      if (kind === 'cancel-error') f.hooks.cancelReply = () => ({ result: { code: '100004' }, payload: '' });
+      f.flags.onCancel = row => {
+        events.push('cancel');
+        if (kind === 'no-push') Object.assign(row, { state: 'CANCELLED', update_time: String(Date.now()) });
+        else f.cancel(row);
+        f.flags.shortBid = '9.97';
+        f.publish('BINANCE');
+      };
+      f.hooks.openOrders = active => {
+        if (!events.length) {
+          f.tickers.at(-1)!.push(bookTicker('9.97', '9.98'));
+          events.push('list-' + o.state);
+          if (kind === 'missing') f.flags.missing = 'POC';
+          if (kind === 'risk') f.flags.trackRisk = 'blocked';
+          if (kind === 'missing-asset') { f.flags.trackRisk = 'missing-asset'; return []; }
+          if (kind === 'position') f.qty.BINANCE = '-1';
+          if (kind === 'disconnect') f.ws.close(1006);
+          if (kind === 'read-error') throw new Error('private-test-data');
+          if (kind === 'foreign') return [o, { ...o, text: 'foreign', order_id: '9999' }];
+          if (kind === 'wrong-id') return [{ ...o, order_id: '9999' }];
+          if (kind === 'wrong-time') return [{ ...o, update_time: String(Date.now() - 1) }];
+          return [o];
+        }
+        events.push('account');
+        return kind === 'persistent' ? [o] : active;
+      };
+      f.hooks.onLookup = row => {
+        if (row !== o || !events.length) return;
+        events.push('detail');
+        if (kind === 'pause') pause ??= f.pause(jobId);
+        if (kind === 'post-position') f.qty.BINANCE = '-1';
+        if (kind === 'late-fill') {
+          f.qty.GATE = '4';
+          Object.assign(row, { executed_qty: '4', executed_avg_price: row.price });
+        }
+      };
+    };
+    await f.service.tick();
+    await pause;
+    const state = f.ledger(), orders = f.orders.slice(offset);
+    assert.deepEqual(events.slice(0, 2), ['cancel', 'list-CANCELLED']);
+    assert.equal(f.flags.cancels, 1);
+    if (kind === 'clears') {
+      assert.equal(state.job?.status, 'running', state.job?.message);
+      assert.deepEqual(events.slice(2, 5), ['detail', 'account', 'repost']);
+      assert.deepEqual(orders.map(o => [o.type, o.qty, o.state]), [
+        ['LIMIT', '200', 'CANCELLED'], ['LIMIT', '200', 'FILLED'], ['MARKET', '200', 'FILLED'],
+      ]);
+      assert.equal(state.job.done, '1800');
+      assert.deepEqual(state.owned, f.qty);
+      return;
+    }
+    assert.equal(orders.filter(o => o.type === 'LIMIT').length, 1);
+    const paused = kind === 'late-fill' || kind === 'pause' || kind === 'cancel-error';
+    assert.equal(state.job?.status, paused ? 'paused' : 'review', state.job?.message);
+    if (kind === 'late-fill') {
+      assert.deepEqual(orders.map(o => [o.type, o.executed_qty]), [['LIMIT', '4'], ['MARKET', '4']]);
+      assert.deepEqual(state.owned, f.qty);
+    } else assert.equal(orders.length, 1);
+    if (kind === 'missing') assert.equal(state.job.pending?.text, orders[0].text);
+    if (kind === 'wrong-id') assert.equal(state.pendingIdentityConflict, true);
+    if (kind === 'cancel-error') assert.match(state.job.message, /撤单回执异常/);
+    if (kind === 'post-position') assert.deepEqual(events.slice(2, 4), ['detail', 'account']);
+    if (kind === 'persistent') assert.equal(events.filter(e => e === 'account').length, 5);
+    if (kind === 'foreign' || kind === 'no-push') assert.match(state.job.message, /挂单列表/);
+    if (kind === 'risk') assert.match(state.job.message, /保证金|风险/);
+    if (kind === 'missing-asset') assert.match(state.job.message, /单一 USDT/);
+    if (kind === 'position') assert.match(state.job.message, /持仓不符|持仓与|无法由本批/);
+    if (kind === 'read-error') {
+      assert.match(state.job.message, /读取/);
+      assert.doesNotMatch(state.job.message, /private-test-data/);
+    }
+  });
+}
 
 for (const kind of ['open', 'close', 'disconnected', 'unresolved'] as const) test('KORU 原生撤余并行查单失败禁止续挂 ' + kind, { timeout: 12000 }, async t => {
   const f = await exchange(t);

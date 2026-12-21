@@ -606,7 +606,7 @@ export function buildRebalanceView(state: RebalanceState | undefined, metrics: R
   };
 }
 
-function watchRebalanceEvidence(book: Book): EvidenceWatch | undefined {
+export function watchRebalanceEvidence(book: Book): EvidenceWatch | undefined {
   const binding = book.state.binding;
   const pending = book.state.rebalance?.pending;
   if (!binding || !pending) return;
@@ -757,6 +757,7 @@ export async function verifyMissingRebalance({ book, now, client, pause }: Runti
       }
       const reb = s.rebalance!;
       reb.pending = null;
+      if (p.adlOrderId && s.adl?.incident) Object.assign(s.adl.incident, { status: 'review', message: '保护单已查无归档，请人工核实持仓' });
       reb.config = { ...reb.config, enabled: false };
       reb.lastResult = { at, status: 'failed', message, symbol: intent.symbol, auto: Boolean(p.auto) };
       if (!s.job?.pending && !s.job?.ioc && !s.job?.pendingHedge) s.inBatch = false;
@@ -811,6 +812,7 @@ export async function verifyHandoffRebalanceConflict({ book, now, client, pause 
       }
       const reb = s.rebalance!;
       reb.pending = null;
+      if (p.adlOrderId && s.adl?.incident) Object.assign(s.adl.incident, { status: 'done', message: '已核实外部全平并交接' });
       reb.config = { ...reb.config, enabled: false };
       reb.lastResult = { at, status: 'failed', message, symbol: p.intent.symbol, auto: Boolean(p.auto) };
       s.owned = flat();
@@ -842,6 +844,18 @@ function finalizePendingDraft(draft: Ledger, pending: RebalancePending, order: O
     draft.inBatch = false;
   }
   const full = filled.gte(pending.intent.qty);
+  if (pending.adlOrderId) {
+    const adl = draft.adl;
+    if (!adl?.incident || adl.event?.id !== pending.adlOrderId || !pending.intent.reduceOnly) throw conflict('ADL 保护记录不符');
+    adl.fillAt = order.at;
+    adl.incident.reduced = order.filled;
+    adl.incident.status = 'review';
+    adl.incident.message = full ? '保护单已成交，请复核双腿和剩余偏差' : '保护单未足额成交，请人工处理剩余敞口';
+    if (!full) delete adl.arm;
+    reb.lastResult = { at: now, status: 'partial', message: adl.incident.message, orderId: order.id,
+      symbol: sym, side: order.side, filledQty: order.filled };
+    return;
+  }
   const korea = koreaPair(pending.pair);
   const recheck = korea || !!pending.pair.navQtyRatio;
   if (korea && pending.nyDate && pending.intent.symbol === pending.pair.legB.symbol && !pending.intent.reduceOnly && filled.gt(0)) {
@@ -932,7 +946,7 @@ export async function resolvePendingRebalance(runtime: Runtime): Promise<string>
       book.update(s => finalizePendingDraft(s, latest, order, now(), Boolean(latest.auto)));
       const acc = await readAccountAfterGenericSettled(runtime, api, [{ order, settledAt: now() }], beforeOwned);
       requireOwned(book.state, acc, now());
-      if ((koreaPair(latest.pair) || latest.pair.navQtyRatio) && new D(order.filled).gt(0)) {
+      if (!latest.adlOrderId && (koreaPair(latest.pair) || latest.pair.navQtyRatio) && new D(order.filled).gt(0)) {
         const state = book.state;
         const flat = [latest.pair.legA, latest.pair.legB].every(leg => new D(ownedQtyFor(state, leg.symbol)).isZero());
         const m = flat ? undefined : await runtime.market.readPair?.(latest.pair, true);

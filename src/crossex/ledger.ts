@@ -28,6 +28,7 @@ export const emptyEvidence = (): PendingEvidence => ({
   pendingConflict: false, pendingIdentityConflict: false, pendingAliases: [], pendingReads: 0, pendingTrades: {}, orderEvidence: false,
 });
 export interface Ledger extends PendingEvidence {
+  adl?: import('./adl.ts').AdlState;
   iocEvidence?: PendingEvidence;
   binding: { uid: string; fingerprint: string } | null;
   bindingVersion: string;

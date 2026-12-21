@@ -1,5 +1,6 @@
 // Gate CrossEx REST v1.0.10. Fixed host, paths and instruments; no redirects or order retries.
 import { createHash } from 'node:crypto';
+import type { AdlOrder, AdlSnapshot } from './types.ts';
 import { VenueError } from '../connector.ts';
 import { exchange, isRecord, type HttpReply } from '../live/http.ts';
 import Decimal from '../vendor/decimal.mjs';
@@ -531,6 +532,7 @@ function isTruncated(rawCount: number, headers: Headers, limit: number): boolean
 // Private metadata must not become part of the account view or the ledger.
 const completeOpenOrderLists = new WeakSet<readonly Order[]>();
 const truncatedOpenOrders = new WeakSet<readonly unknown[]>();
+const truncatedPositions = new WeakSet<readonly unknown[]>();
 export const completeOpenOrderList = (orders: readonly Order[]) => completeOpenOrderLists.has(orders);
 const makerBases = new WeakMap<Account, {
   singleUsdt: boolean; assetIssue?: AssetIssue; positions: PositionIds;
@@ -1291,11 +1293,13 @@ export function createClient(credentials: Credentials, fetchImpl: typeof fetch =
       if ('capture' in watch) watch.openOrdersDone();
     }
   }
+  const positionRows = new WeakMap<Account, unknown[]>();
   async function readPositions(auditMaker: boolean) {
     const reply = await request('GET', 'positions');
     const data = accountData(reply, auditMaker);
-    if (auditMaker && Array.isArray(data) && isTruncated(data.length, reply.headers, 10_000)) {
-      throw new ReadFailure('CrossEx 列表不完整或格式异常', false, false, 'positions', 'pagination');
+    if (Array.isArray(data) && isTruncated(data.length, reply.headers, 10_000)) {
+      truncatedPositions.add(data);
+      if (auditMaker) throw new ReadFailure('CrossEx 列表不完整或格式异常', false, false, 'positions', 'pagination');
     }
     return data;
   }
@@ -1402,7 +1406,70 @@ export function createClient(credentials: Credentials, fetchImpl: typeof fetch =
     });
   }
 
+  function adlOrder(row: Row): AdlOrder {
+    const info = contractInfo(row, id(uid), new Set(['*']));
+    check(info && row.user_id === uid && row.attribute === 'ADL' && row.position_side === 'NONE' &&
+      (row.side === 'SELL' || row.side === 'BUY') && absent(row.error) && absent(row.label));
+    const qty = amount(row.qty, 'positive'), filled = amount(row.executed_qty, 'positive');
+    check((row.state === 'FILLED' && filled === qty) || (row.state === 'CANCELLED' && cmp(filled, qty) < 0));
+    amount(row.executed_avg_price, 'positive');
+    const created = timestamp(row.create_time), at = timestamp(row.update_time);
+    check(created <= at);
+    return { id: id(row.order_id), symbol: info.symbol, side: row.side, filled, created, at };
+  }
   return {
+    async adlRank(sym) {
+      const info = parseSymbolInfo(sym);
+      check(info && resolveTracked().includes(sym));
+      const reply = await request('GET', 'adl_rank', 'symbol=' + encodeURIComponent(sym), undefined, 3000);
+      const [row] = rows(dataOf(reply), 1);
+      check(row && row.user_id === id(uid) && row.symbol === sym && cleanMakerFields(row));
+      const { crossex_adl_rank: internal, exchange_adl_rank: exchange } = row;
+      const ranks: Partial<Record<Venue, string[]>> = {
+        GATE: ['1', '2', '3', '4', '5'], BINANCE: ['4', '3', '2', '1', '0'],
+        OKX: ['5', '4', '3', '2', '1', '0'], BYBIT: ['5', '4', '3', '2', '1', '0'],
+      };
+      const scale = ranks[info.venue];
+      check(typeof internal === 'string' && /^[1-5]$/.test(internal) && typeof exchange === 'string' &&
+        (scale ? scale.includes(exchange) : /^\d{1,3}$/.test(exchange)));
+      return { symbol: sym, internal, exchange, highest: exchange === scale?.[0] };
+    },
+    async adlOrders(from, to) {
+      check(Number.isSafeInteger(from) && Number.isSafeInteger(to) && from > 0 && to >= from && to - from <= 86_400_000);
+      const reply = await request('GET', 'history_orders',
+        `attributes=ADL&from=${from}&to=${to}&page=1&limit=${HISTORY_LIMIT}`, undefined, 3000);
+      const list = rows(dataOf(reply), HISTORY_LIMIT);
+      check(!isTruncated(list.length, reply.headers, HISTORY_LIMIT));
+      const orders = list.map(adlOrder);
+      check(orders.every(o => o.created >= from && o.created <= to) && new Set(orders.map(o => o.id)).size === orders.length);
+      return orders;
+    },
+    async adlDetail(orderId) {
+      const reply = await detail(id(orderId), undefined, 3000);
+      check(reply && isRecord(reply.data));
+      const order = adlOrder(reply.data);
+      check(order.id === orderId);
+      return order;
+    },
+    async adlAccount() {
+      const account = await this.account();
+      const raw = positionRows.get(account);
+      check(raw && !truncatedPositions.has(raw) && completeOpenOrderList(account.openOrders) && !account.openOrders.length);
+      const positions: AdlSnapshot['positions'] = {};
+      for (const row of rows(raw, 9999)) {
+        const info = contractInfo(row, id(uid), new Set(['*']));
+        if (amount(row.position_qty) === '0' && (!info || !resolveTracked().includes(info.symbol))) continue;
+        check(info && row.user_id === uid && row.position_side === 'NONE' && cleanMakerFields(row) &&
+          (absent(row.margin_mode) || row.margin_mode === 'CROSS') &&
+          (absent(row.isolated_margin) || amount(row.isolated_margin) === '0') &&
+          account.positionsBySymbol?.[info.symbol] === amount(row.position_qty) && !positions[info.symbol]);
+        const updated = timestamp(row.update_time), created = timestamp(row.create_time);
+        check(updated >= created);
+        const identity = createHash('sha256').update(JSON.stringify([info.symbol, id(row.position_id), created])).digest('hex');
+        positions[info.symbol] = { identity, updated };
+      }
+      return { account, positions };
+    },
     async account(watch, expected) {
       bound(watch);
       const at = Date.now();
@@ -1483,6 +1550,7 @@ export function createClient(credentials: Credentials, fetchImpl: typeof fetch =
         throw error;
       }
       if (watch) capturedLists.set(account.openOrders, watch);
+      if (Array.isArray(positions)) positionRows.set(account, positions);
       uid = account.uid;
       return account;
     },

@@ -460,6 +460,26 @@ export function useCrossEx(onExpired: () => void, retired: boolean, showHistory 
     return saved;
   };
 
+  const toggleAdl = () => perform(async () => {
+    const pair = state?.ownedPair;
+    if (!state?.adl || !pair || unavailable || marketOnly) return;
+    const enable = !state.adl.enabled;
+    const positionVersion = account?.positionVersion;
+    const message = [
+      formatPairLabel(pair),
+      enable ? '确认 ADL 成交、原单和双腿持仓后，只对多余的一腿发送一笔限价 IOC。按对手一档最多滑点 10 bp，数量不超过本次减仓对应的缺口。'
+        : '停用后仍监测 ADL。在途委托仍须核对。',
+      enable ? '不补仓。未足额成交需人工处理。更换任务、主动暂停、急停或重启会撤销授权。' : '',
+    ].filter(Boolean).join('\n');
+    if (!await dialog.confirm(message, { title: enable ? '确认开启 ADL 自动只减' : '停用 ADL 自动只减',
+      confirmLabel: enable ? '确认开启实盘保护' : '确认停用', tone: 'danger' })) return;
+    const current = latest.current;
+    if (current.unavailable || current.state?.bindingVersion !== state.bindingVersion ||
+        current.state.revision !== state.revision || (enable && (!positionVersion ||
+        current.state.account?.positionVersion !== positionVersion))) throw new Error('持仓或任务已变化，请重新确认');
+    await write('rebalance-config', { bindingVersion: state.bindingVersion, revision: state.revision,
+      config: { adl: enable, pair: pairKey(pair), ...(enable ? { positionVersion } : {}) } });
+  });
   const reconcileRebalance = () => perform(async () => {
     if (!state || unavailable || !state.rebalance?.pending) return;
     await write('control', { action: 'reconcile-rebalance', jobId: 'rebalance' });
@@ -701,7 +721,7 @@ export function useCrossEx(onExpired: () => void, retired: boolean, showHistory 
   });
 
   return {
-    reviewing, draft, activePair, marketOnly, mainSymbol, isLegacyPair, isLegacyExec, selectPair, edit, estimate, existingQty, preview: livePreview, clearPreview: () => setPreview(null), getPreview, start,
+    toggleAdl, reviewing, draft, activePair, marketOnly, mainSymbol, isLegacyPair, isLegacyExec, selectPair, edit, estimate, existingQty, preview: livePreview, clearPreview: () => setPreview(null), getPreview, start,
     balancePreview: liveBalancePreview, clearBalancePreview: () => setBalancePreview(null), getBalancePreview, executeBalance,
     rebalancePreview: liveRebalancePreview, clearRebalancePreview: () => setRebalancePreview(null), getRebalancePreview, executeRebalance, saveRebalanceConfig, reconcileRebalance,
     state, resource, busy, stopBusy: halting || retired, busyJob, unavailable, switching, switchingShort, loadingHistory, stale, now, deny, setup, leverage, settleLeverage, control, savePlan, resolveConflict, handoffConflict, seal,

@@ -2311,3 +2311,39 @@ test('P1-12/P0-7/P2-25 回归：cancel 429/502 瞬时错与身份冲突分离、
   assert.equal(acc.leverageBySymbol?.GATE_FUTURE_EWY_USDT, '25');
   assert.equal(acc.leverage.OKX, '');
 });
+
+test('CrossEx ADL 原始排名方向、累计成交与显式零仓时间严格绑定 UID 和完整合约', async () => {
+  const adl = { ...order, attribute: 'ADL', create_time: stamp, side: 'SELL' };
+  const rank = { user_id: '19', symbol: gate, crossex_adl_rank: '5', exchange_adl_rank: '1' };
+  const row = { ...position, position_id: '72', position_qty: '0', create_time: stamp, update_time: stamp };
+  const args = { open_orders: [], positions: [row], history_orders: [adl], ['orders/' + order.order_id]: adl, adl_rank: [rank] };
+  const { client, calls } = fixture(args, undefined, '19');
+  assert.equal((await client.adlRank!(gate)).highest, true);
+  const all = await client.adlOrders!(Number(stamp) - 500, Number(stamp));
+  assert.equal(all[0]?.filled, '0.1');
+  assert.match(calls[1]!.query, /^attributes=ADL&from=\d+&to=\d+&page=1&limit=100$/);
+  assert.deepEqual(await client.adlDetail!(order.order_id), all[0]);
+  const read = await client.adlAccount!();
+  assert.equal(read.positions[gate]?.updated, Number(stamp));
+  assert.equal(read.account.positions.GATE, '0');
+  assert.equal(JSON.stringify(read.account).includes('position_id'), false);
+  for (const exchange_adl_rank of ['0', '4']) {
+    const api = fixture({ adl_rank: [{ ...rank, symbol: binance, exchange_adl_rank }] }, undefined, '19').client;
+    assert.equal((await api.adlRank!(binance)).highest, exchange_adl_rank === '4');
+  }
+  for (const invalid of [{ symbol: binance }, { user_id: '20' }, { exchange_adl_rank: '0' }, { crossex_adl_rank: '6' }]) {
+    await assert.rejects(fixture({ adl_rank: [{ ...rank, ...invalid }] }, undefined, '19').client.adlRank!(gate));
+  }
+  for (const invalid of [{ attribute: 'COMMON' }, { attribute: 'LIQ' }, { state: 'OPEN' }, { user_id: '20' },
+    { executed_qty: '10' }, { executed_qty: '0' }, { update_time: 'bad' }, { position_side: 'LONG' }]) {
+    await assert.rejects(fixture({ history_orders: [{ ...adl, ...invalid }] }, undefined, '19').client.adlOrders!(+stamp - 1, +stamp));
+  }
+  for (const history_orders of [Array(100).fill(adl), [adl, adl], Response.json([adl], { headers: { 'x-pagination-total': '2' } })]) {
+    await assert.rejects(fixture({ history_orders }, undefined, '19').client.adlOrders!(+stamp - 1, +stamp));
+  }
+  for (const invalid of [{ positions: Response.json([row], { headers: { 'x-pagination-total': '2' } }) },
+    { open_orders: [open] }, { open_orders: [{ ...open, symbol: 'GATE_FUTURE_ETH_USDT' }] },
+    { positions: [{ ...row, position_id: undefined }] }, { positions: [{ ...row, user_id: undefined }] }]) {
+    await assert.rejects(fixture({ ...args, ...invalid }, undefined, '19').client.adlAccount!());
+  }
+});

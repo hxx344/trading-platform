@@ -104,6 +104,14 @@ async function tradingSite(t, leverage = { GATE: '25', BINANCE: '20', OKX: '12' 
         };
       } },
       clientFactory: (_credentials, _fetch, guard, _uid, _sock, trackedSymbols) => ({
+        async adlRank(symbol) {
+          return { symbol, highest: symbol.startsWith('GATE'), exchange: '1', internal: '5' };
+        },
+        async adlOrders() { return flags.adlEvents ?? []; },
+        async adlAccount() {
+          return { account: await this.account(), positions: Object.fromEntries(['GATE', 'BINANCE'].map(v =>
+            [v + '_FUTURE_KORU_USDT', { identity: v, updated: Date.now() }])) };
+        },
         async account() {
           if (flags.accountOffline) throw new Error('offline');
           const syms = trackedSymbols ? [...trackedSymbols()] : [];
@@ -3227,4 +3235,46 @@ test('KORU/EWY 隔离其他组合的持仓、比例预填保留止盈、切换�
   await oldConfirm.click();
   await page.getByText(/调仓预览已失效，请重新预览/).waitFor();
   assert.equal(writes, 0);
+});
+
+test('CrossEx ADL 逐腿排名、实盘授权、停用和异常提醒，1280 / 390', { timeout: 30000 }, async t => {
+  const { site, service, orders, flags, positions } = await tradingSite(t);
+  const send = (op, data, id) => service.command(op, { requestId: id, confirm: true, ...data }, 'adl');
+  await send('setup', {
+    credentials: { key: 'fixture-key', secret: 'fixture-secret' },
+    bindingVersion: (await service.state('BINANCE')).bindingVersion,
+  }, 'adl-setup');
+  const { previewId } = await service.preview({
+    action: 'open', short: 'BINANCE', qty: '1000', slice: '1000', intervalSec: 60,
+    spreadBps: '-30', slippageBps: '10', capital: '100000', gateLeverage: '25', shortLeverage: '20', feeBps: '7.5', dividend: '0',
+  }, 'adl');
+  await send('start', { previewId }, 'adl-start');
+  await service.tick();
+  flags.positionVersion = 'test-identity';
+  await service.pollAdl();
+  const browser = await launchBrowser();
+  t.after(async () => browser.close());
+  const page = await openPage(t, browser, site, viewport);
+  page.setDefaultTimeout(6500);
+  await page.goto(site.origin + '/#/crossex');
+  const panel = page.locator('.cx-adl');
+  const button = name => page.getByRole('button', { name, exact: true });
+  await panel.getByText('上游 1（最高档） · CrossEx 5/5').waitFor();
+  assert.equal(await panel.getByText('上游 1 · CrossEx 5/5').count(), 1);
+  await layout(page, 'adl-1280');
+  await button('开启 ADL 自动只减').click();
+  await button('确认开启实盘保护').click();
+  await button('停用 ADL 自动只减').waitFor();
+  assert.equal((await service.state('BINANCE')).adl.enabled, true);
+  await page.setViewportSize(mobile);
+  await button('停用 ADL 自动只减').click();
+  await button('确认停用').click();
+  await button('开启 ADL 自动只减').waitFor();
+  positions.GATE = '975';
+  flags.adlEvents = [{ id: '92211', created: Date.now(), at: Date.now(), symbol: 'GATE_FUTURE_KORU_USDT', side: 'SELL', filled: '25' }];
+  await service.pollAdl();
+  await panel.getByText(/减仓 25/).waitFor();
+  assert.equal(orders.length, 2);
+  await layout(page, 'adl-390');
+  if (process.env.TP_CROSSEX_SCREENSHOTS) await panel.screenshot({ path: 'output/playwright/adl-panel-390.png' });
 });

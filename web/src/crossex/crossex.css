@@ -11,6 +11,10 @@
 .cx-desk .panel,.cx-header,.cx-route{background:var(--surface-1);border:1px solid var(--border);border-radius:var(--radius-lg);box-shadow:none;min-width:0}
 .cx-desk .panel-heading{padding:var(--space-md) var(--space-lg);min-height:48px}
 .cx-desk .panel-heading h2{font-size:.9375rem;font-weight:600}
+.cx-adl{display:grid;gap:var(--space-sm);padding:var(--space-md) var(--space-lg);border-top:1px solid var(--border);font-size:.8125rem}
+.cx-adl-head,.cx-adl-legs,.cx-adl-legs>div{display:flex;flex-wrap:wrap;gap:var(--space-sm) var(--space-md);align-items:center}
+.cx-adl-head .button{margin-inline-start:auto}
+.cx-adl-legs>div{flex:1 1 18rem;justify-content:space-between;min-width:0;padding:var(--space-sm) var(--space-md);border-radius:var(--radius-md);background:var(--surface-2)}
 .cx-desk .button{border-radius:var(--radius-md)}
 .cx-desk .button.secondary{background:transparent;border-color:var(--surface-5)}
 .cx-desk .button.secondary:hover:not(:disabled){background:var(--surface-hover)}

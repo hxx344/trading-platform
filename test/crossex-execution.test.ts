@@ -9,6 +9,11 @@ import { ContractError } from '../src/contracts.ts';
 import { createClient, OrderEvidence, OrderRejected, ReadFailure } from '../src/crossex/client.ts';
 import { readCredentials, saveCredentials } from '../src/crossex/credentials.ts';
 import { digest, flat } from '../src/crossex/ledger.ts';
+import { legacyKoruPair, pairKey } from '../src/crossex/pair.ts';
+import { adlReduction } from '../src/crossex/adl.ts';
+import { emptyEvidence, type Ledger } from '../src/crossex/ledger.ts';
+import { PAIR_PRESETS } from '../src/crossex/pair.ts';
+import type { AdlOrder, AdlSnapshot } from '../src/crossex/types.ts';
 import type { Quote } from '../src/crossex/market.ts';
 import { crossExModule } from '../src/crossex/module.ts';
 import { openCrossEx, type Operation, type ServiceOptions } from '../src/crossex/service.ts';
@@ -47,6 +52,7 @@ async function fixture(t: TestContext, extraOpts: Partial<ServiceOptions> = {}) 
     reads: {} as Partial<Pick<CrossExClient, 'lookup' | 'history' | 'account' | 'historyPage'>>,
     lookup: undefined as ((order: Order) => Order) | undefined,
     syncNonFatalHedge: false,
+    adl: {} as Partial<Pick<CrossExClient, 'adlOrders' | 'adlDetail' | 'adlAccount' | 'adlRank'>>,
   };
   const quote = (venue: Venue): Quote => {
     const bid = venue === 'GATE' ? '9.99' : flags.shortBid, ask = venue === 'GATE' ? '10' : '10.02';
@@ -70,6 +76,7 @@ async function fixture(t: TestContext, extraOpts: Partial<ServiceOptions> = {}) 
     },
     market: { async read(short) { await flags.onMarket?.(); return { gate: quote('GATE'), short: quote(short) }; } },
     clientFactory: (_credentials, _fetch, guard) => ({
+      ...flags.adl,
       async account(watch) {
         if (flags.reads.account) return flags.reads.account(watch);
         flags.seen++;
@@ -153,6 +160,12 @@ async function fixture(t: TestContext, extraOpts: Partial<ServiceOptions> = {}) 
   await setup(credentials);
   return {
     a, send, read, flags, orders, dir, tick, start, control, setup, get service() { return service; },
+    adlMarket() {
+      opts.market!.readPair = async p => ({
+        gate: { ...quote(p.legA.venue), symbol: p.legA.symbol },
+        short: { ...quote(p.legB.venue), symbol: p.legB.symbol },
+      });
+    },
     restart() { service.close(); assert.equal(flags.locked, false); service = openCrossEx(opts); },
   };
 }
@@ -4730,4 +4743,160 @@ test('P1-1 acquireRecoveryLock 去除窄门禁：双 FOK 自动核对/reconcile/
     assert.equal(f.flags.locked, true);
     assert.equal((await f.read()).pendingLeverage, null);
   }
+});
+
+async function adlFixture(t: TestContext, arm = true, batch = false) {
+  const alerts: string[] = [], checks: string[] = [];
+  const f = await fixture(t, { notifyOnce: (_, text) => { alerts.push(text); },
+    checkL205(input) { checks.push(input.action); } });
+  await f.start({ qty: batch ? '30' : '15' });
+  await f.tick();
+  assert.equal(f.orders.length, 2);
+  f.adlMarket();
+  f.a.positionVersion = 'pair-v1';
+  const pair = legacyKoruPair('BINANCE'), a = pair.legA.symbol, b = pair.legB.symbol;
+  const events: AdlOrder[] = [];
+  const snapshot = async (): Promise<AdlSnapshot> => ({
+    account: structuredClone({ ...f.a, at: f.flags.now }),
+    positions: { [a]: { identity: '1', updated: f.flags.now }, [b]: { identity: '2', updated: f.flags.now } },
+  });
+  f.flags.adl.adlAccount = snapshot;
+  f.flags.adl.adlOrders = async () => events;
+  f.flags.adl.adlDetail = async () => events[0]!;
+  f.flags.adl.adlRank = async symbol => ({ symbol, highest: true, exchange: symbol === a ? '1' : '4', internal: '5' });
+  await f.service.pollAdl();
+  const current = await f.read();
+  const config = { config: { adl: true, pair: pairKey(pair), positionVersion: f.a.positionVersion },
+    bindingVersion: current.bindingVersion, revision: current.revision };
+  if (arm) await f.send('rebalance-config', config);
+  const hit = (short = false, qty = 4) => {
+    f.flags.now += 1000;
+    events.push({ id: String(777 + events.length), symbol: short ? b : a, side: short ? 'BUY' : 'SELL',
+      created: f.flags.now - 50, at: f.flags.now, filled: String(qty) });
+    const venue = short ? 'BINANCE' : 'GATE';
+    f.a.positions[venue] = String(Number(f.a.positions[venue]) + (short ? qty : -qty));
+  };
+  return { f, a, b, config, alerts, events, snapshot, checks, hit };
+}
+
+test('ADL 两层最高档不交易，核实多腿或空腿 ADL 后只减另一腿，重复推送和重启不重复下单', async t => {
+  for (const short of [false, true]) {
+    const { f, a, b, alerts, checks, hit, config } = await adlFixture(t, true, short);
+    await assert.rejects(f.send('rebalance-config', config), /状态已变化/);
+    assert.equal((await f.read()).adl?.ranks.length, 2);
+    assert.equal(f.orders.length, 2);
+    hit(short);
+    await Promise.all([f.service.pollAdl(), f.service.pollAdl()]);
+    assert.equal((await f.read()).adl?.incident?.status, 'checking');
+    await f.tick();
+    const state = await f.read();
+    assert.equal(state.adl?.incident?.status, 'done', JSON.stringify(state.adl));
+    assert.equal(state.adl?.incident?.reduced, '4');
+    assert.ok(alerts.some(msg => msg.includes('已核实对侧')));
+    assert.ok(checks.includes('close'));
+    const order = f.orders[2]!;
+    assert.deepEqual([order.symbol, order.side, order.tif, order.reduceOnly, order.qty],
+      [short ? a : b, short ? 'SELL' : 'BUY', 'IOC', true, '4']);
+    assert.deepEqual(state.owned, { GATE: '11', BINANCE: '-11', OKX: '0' });
+    assert.notEqual(state.job?.status, 'running');
+    await f.service.pollAdl();
+    f.restart();
+    await f.tick(3000);
+    await f.service.pollAdl();
+    assert.equal((await f.read()).adl?.enabled, false);
+    assert.equal(f.orders.length, 3);
+  }
+});
+
+test('ADL 未授权、挂单、旧仓、换仓、零仓缺行、错原号、双侧异常、过期盘口和并发急停都不发送', async t => {
+  for (const failure of ['disabled', 'open', 'stale', 'replaced', 'missing', 'detail', 'both', 'book', 'kill', 'drift', 'side', 'history']) {
+    const { f, hit, events, snapshot, a, b } = await adlFixture(t, failure !== 'disabled');
+    hit(false, failure === 'missing' ? 15 : 4);
+    if (failure === 'both') hit(true);
+    if (failure === 'side') events[0]!.side = 'BUY';
+    if (failure === 'drift') f.a.positions.BINANCE = '-16';
+    if (failure === 'open') f.a.openOrders = f.orders.slice(1);
+    if (failure === 'book') f.flags.stale = true;
+    if (failure === 'detail') f.flags.adl.adlDetail = async () => ({ ...events[0]!, id: '88' });
+    if (failure === 'kill') f.flags.onPause = () => { f.service.preemptInFlight(); };
+    f.flags.adl.adlAccount = async () => {
+      const s = await snapshot();
+      if (failure === 'stale') s.positions[a]!.updated = events[0]!.at - 1;
+      if (failure === 'replaced') s.positions[b]!.identity = '99';
+      if (failure === 'missing') delete s.positions[a];
+      return s;
+    };
+    await f.service.pollAdl();
+    if (failure === 'history') f.flags.adl.adlOrders = async () => [];
+    for (let i = 0; i < 4; i++) await f.tick(3000);
+    const state = await f.read();
+    assert.equal(state.adl?.incident?.status, 'review', failure);
+    assert.equal(state.adl?.enabled, false, failure);
+    assert.equal(f.orders.length, 2, failure);
+    assert.equal(state.owned.GATE, '15', failure);
+  }
+});
+
+test('ADL 保护单回执丢失，重启只按原号结清，部分和拒绝均不重发', async t => {
+  for (const mode of ['unknown', 'partial', 'reject']) {
+    const { f, hit } = await adlFixture(t);
+    hit(mode === 'partial');
+    f.flags.unknown = mode === 'unknown';
+    f.flags.gateFill = mode === 'partial' ? '1' : '';
+    f.flags.rejectHedge = mode === 'reject';
+    await f.service.pollAdl();
+    await f.tick();
+    const before = await f.read();
+    if (mode === 'unknown') {
+      assert.equal(before.adl?.incident?.status, 'pending');
+      assert.equal(before.rebalance?.pending?.clientOrderId, f.orders[2]!.text);
+      f.restart();
+    }
+    await f.tick(3000);
+    await f.service.pollAdl();
+    await f.tick(60000);
+    const state = await f.read();
+    assert.equal(state.adl?.incident?.status, 'review', mode);
+    assert.equal(state.rebalance?.pending, null, mode);
+    assert.equal(f.orders.length, mode === 'reject' ? 2 : 3);
+    assert.equal(state.adl?.incident?.reduced, mode === 'unknown' ? '4' : mode === 'partial' ? '1' : undefined);
+    assert.deepEqual(state.owned, f.a.positions);
+  }
+});
+
+test('ADL 名义 1:3 只减本次缺口，保持既有偏差；不同步标记、价格越界或零头不发送', () => {
+  const p = PAIR_PRESETS[2]!, a = p.legA.symbol, b = p.legB.symbol;
+  const now = Date.now();
+  const state = (amount: string, other: string): Ledger => ({
+    ...emptyEvidence(), binding: null, bindingVersion: 'fixture', notice: null, leverage: null, job: null, inBatch: false,
+    pendingAt: null, owned: { ...flat(), BINANCE: '-' + amount }, ownedBySymbol: { [b]: other },
+  });
+  const quote = (leg: typeof p.legA, mark: string): Quote => ({
+    ...leg, at: now, markAt: now, ruleAt: now, mark, ask: '101', bid: '100',
+    asks: [['101', '20']], bids: [['100', '20']], error: null, capacity: null, capacityError: null, capacityAt: 0,
+    funding: null, nextFunding: null, rule: { min: '0.1', step: '0.1', tick: '0.01', maxLimit: '50', maxMarket: '20',
+      defaultLeverage: '5', tiers: [], minNotional: '5' },
+  });
+  const quotes = { gate: quote(p.legA, '10'), short: quote(p.legB, '100') };
+  const feed = { read: async () => quotes };
+  const account: Account = { uid: '5', at: now, positions: flat(), openOrders: [], leverage: flat(), equity: '10',
+    available: '10', initialMargin: '0', risks: {}, openBlocked: null };
+  const calc = (other: string, filled = '4') => adlReduction(p, state('100', other), state(String(100 - Number(filled)), other),
+    { id: '77', symbol: a, side: 'BUY', filled, created: now, at: now }, account, quotes, feed, now, false);
+  assert.deepEqual(calc('30'), { target: p.legB, side: 'SELL', qty: '1.2', price: '100', exact: true });
+  assert.equal(calc('32').qty, '1.2');
+  assert.equal(calc('29.19').qty, '0.3');
+  assert.throws(() => calc('28.8'));
+  assert.throws(() => calc('30', '0.2'));
+  const reverse = adlReduction(p, state('100', '30'), state('100', '29'),
+    { id: '78', symbol: b, side: 'SELL', filled: '1', created: now, at: now }, account, quotes, feed, now, false);
+  assert.equal(reverse.qty, '3.3');
+  assert.equal(reverse.side, 'BUY');
+  quotes.gate.markAt -= 2001;
+  assert.throws(() => calc('30'));
+  quotes.gate.markAt = now;
+  quotes.short.bids = [['100', '1'], ['99.89', '10']];
+  assert.throws(() => calc('30'));
+  quotes.short.bids[1]![0] = '99.90';
+  assert.equal(calc('30').price, '99.9');
 });

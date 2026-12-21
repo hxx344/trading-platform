@@ -93,6 +93,7 @@ export interface RebalanceConfig {
   tierGuard: 'cap' | 'trim_anchor';
 }
 export interface RebalancePending {
+  adlOrderId?: string;
   intent: Intent;
   pair: PairConfig;
   targetLeg: 'legA' | 'legB';
@@ -413,7 +414,32 @@ export interface CrossExHistoryPage {
   pairs: PairedExecution[];
   unmatched: LegExecution[];
 }
+export interface AdlOrder {
+  id: string; symbol: string; side: 'BUY' | 'SELL'; filled: string; at: number; created: number;
+}
+export interface AdlRank {
+  symbol: string; exchange: string; internal: string; highest: boolean;
+}
+export interface AdlSnapshot {
+  account: Account;
+  positions: Record<string, { identity: string; updated: number }>;
+}
+export interface AdlView {
+  enabled: boolean;
+  checkedAt: number | null;
+  rankAt: number | null;
+  ranks: AdlRank[];
+  symbols: string[];
+  incident?: {
+    symbol: string; at: number; qty: string; status: 'checking' | 'pending' | 'review' | 'done';
+    message: string; target?: string; requested?: string; reduced?: string;
+  };
+}
 export interface CrossExClient {
+  adlRank?(symbol: string): Promise<AdlRank>;
+  adlOrders?(from: number, to: number): Promise<AdlOrder[]>;
+  adlDetail?(orderId: string): Promise<AdlOrder>;
+  adlAccount?(): Promise<AdlSnapshot>;
   account(watch?: ReadWatch, expected?: { owned: Record<LegacyVenue, string>; plan: Plan }): Promise<Account>;
   history(watch?: ReadWatch): Promise<{
     orders: Order[];
@@ -544,6 +570,7 @@ export interface Job {
   lastOrders: Order[];
 }
 export interface State {
+  adl?: AdlView;
   now: number;
   sessionScope: string;
   revision: number;

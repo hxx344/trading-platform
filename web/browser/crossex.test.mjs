@@ -3277,10 +3277,17 @@ test('CrossEx ADL 逐腿排名、实盘授权、停用和异常提醒，1280 / 3
   await button('停用 ADL 自动只减').click();
   await button('确认停用').click();
   await button('开启 ADL 自动只减').waitFor();
+  const auto = page.locator('.cx-rebalance-actions input[type="checkbox"]');
+  await auto.click();
+  await button('确认开启自动调仓').click();
+  await page.locator('.cx-rebalance-actions input:checked').waitFor();
+  assert.equal((await service.state('BINANCE')).rebalance.config.enabled, true);
   positions.GATE = '975';
   flags.adlEvents = [{ id: '92211', created: Date.now(), at: Date.now(), symbol: 'GATE_FUTURE_KORU_USDT', side: 'SELL', filled: '25' }];
   await service.pollAdl();
   await panel.getByText(/减仓 25/).waitFor();
+  assert.equal(await auto.isChecked(), false);
+  assert.equal(await page.getByText(/已开启自动调仓/).count(), 0);
   assert.equal(orders.length, 2);
   await layout(page, 'adl-390');
   if (process.env.TP_CROSSEX_SCREENSHOTS) await panel.screenshot({ path: 'output/playwright/adl-panel-390.png' });

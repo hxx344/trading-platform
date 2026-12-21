@@ -116,7 +116,13 @@ export function adlReduction(pair: PairConfig, before: Ledger, after: Ledger, ev
   return { target, side, qty: qty.toFixed(), price: worst.toFixed(), exact: qty.mul(div).eq(gap) };
 }
 
-class PositionLag extends Error {}
+class PositionLag extends Error {
+  readonly positions: AdlSnapshot['positions'];
+  constructor(positions: AdlSnapshot['positions']) {
+    super();
+    this.positions = positions;
+  }
+}
 function validatePositions(arm: NonNullable<AdlState['arm']>, snapshot: AdlSnapshot, expected: Ledger,
   symbol: string, at: number, now: number, before?: Ledger) {
   for (const [key, previous] of Object.entries(arm.positions)) {
@@ -133,7 +139,7 @@ function validatePositions(arm: NonNullable<AdlState['arm']>, snapshot: AdlSnaps
     // discard a contradictory identity, order or different position delta.
     if (before) {
       requireOwned(before, snapshot.account, now);
-      throw new PositionLag();
+      throw new PositionLag(snapshot.positions);
     }
     throw conflict('仓位尚未反映成交');
   }
@@ -282,8 +288,9 @@ export function createAdlMonitor(rt: Runtime, interrupt: () => void, storageFail
         disarmAdl(s, message);
         s.notice = message;
       });
-      interrupt();
     }
+    // A paused job can still be between its first fill and the immediate hedge.
+    interrupt();
   }
   function observe(list: AdlOrder[]) {
     const s = book.state, prior = s.adl, job = s.job;
@@ -373,6 +380,12 @@ export function createAdlMonitor(rt: Runtime, interrupt: () => void, storageFail
       const adl = book.state.adl!;
       if (adl.incident?.status === 'checking') {
         if (error instanceof PositionLag && (adl.attempts ?? 0) < 3 && adl.arm && !rt.stopping()) {
+          // Both legs passed identity, time and pre-event ownership checks.
+          // Retain these lower bounds even across a replica lag retry.
+          book.update(s => {
+            const positions = s.adl!.arm!.positions;
+            for (const symbol of Object.keys(positions)) positions[symbol]!.updated = error.positions[symbol]!.updated;
+          });
           nextAttempt = now() + 2000;
           return;
         }

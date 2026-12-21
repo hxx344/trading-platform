@@ -267,7 +267,7 @@ export function useCrossEx(onExpired: () => void, retired: boolean, showHistory 
             body.action !== 'reconcile' && body.action !== 'resolve-conflict' && body.action !== 'handoff-conflict';
         setBanner({ tone: 'info', text: result.state === 'submitted' ? result.value.message : confirmedDomainTrade(result.requestId),
           untilRevisionChanges: operation === 'leverage' || operation === 'settle-leverage' || makerChange ||
-            (operation === 'rebalance-config' && (body.config as { adl?: boolean })?.adl !== undefined) ? state?.revision : undefined });
+            operation === 'rebalance-config' ? state?.revision : undefined });
       }
     } catch (error) {
       const stepUpRefusal = confirmedStepUpRefusal(sent, stepUp, error);

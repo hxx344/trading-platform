@@ -4904,7 +4904,7 @@ test('ADL 名义 1:3 只减本次缺口，保持既有偏差；不同步标记�
 });
 
 test('ADL 先到的换仓、第二原号、更新回退与成交冲突不能被后到的旧值覆盖', async t => {
-  for (const failure of ['id', 'time', 'second', 'detail', 'previous', 'lag']) {
+  for (const failure of ['id', 'time', 'second', 'detail', 'previous', 'lag', 'lag-regression']) {
     const { f, hit, snapshot, b, a, events } = await adlFixture(t);
     if (failure === 'previous') {
       hit();
@@ -4923,16 +4923,18 @@ test('ADL 先到的换仓、第二原号、更新回退与成交冲突不能被�
       if (failure === 'id' && reads === 1) s.positions[b]!.identity = 'replaced';
       if (failure === 'time' && reads === 2) s.positions[b]!.updated -= 500;
       if (failure === 'previous') s.positions[b]!.updated = events[0]!.at - 1500;
-      if (failure === 'lag' && reads === 1) {
+      if (failure.startsWith('lag') && reads === 1) {
         s.positions[a]!.updated -= 500;
         s.account.positions.GATE = '15';
       }
+      if (failure === 'lag-regression' && reads > 1) s.positions[b]!.updated = events[0]!.at - 600 + reads * 100;
       return s;
     };
     if (failure === 'second') f.flags.adl.adlOrders = async () => [...events,
       { ...events[0]!, id: '823', symbol: b, side: 'BUY' }];
     if (failure === 'detail') f.flags.adl.adlDetail = async () => ({ ...events[0]!, filled: '5' });
     await f.tick();
+    if (failure.startsWith('lag')) assert.equal((await f.read()).adl?.incident?.status, 'checking');
     f.flags.adl.adlOrders = async () => events;
     f.flags.adl.adlDetail = async () => events[0]!;
     await f.tick(2500);
@@ -4973,6 +4975,27 @@ test('ADL 在首腿已成、旧账户快照返回前到达，禁止本批迟建�
       interrupted = true;
       hit(false, 15);
       await f.service.pollAdl();
+    }
+    return snapshot;
+  };
+  await f.tick(16000);
+  assert.equal(interrupted, true);
+  assert.equal(f.orders.length, 3);
+  assert.equal(f.orders.at(-1)?.venue, 'GATE');
+  assert.notEqual((await f.read()).job?.status, 'running');
+});
+
+test('ADL 证据缺页打断已暂停的在途批次，旧快照不能再开对冲腿', async t => {
+  const { f } = await adlFixture(t, true, true);
+  const jobId = (await f.read()).job!.id;
+  let interrupted = false;
+  f.flags.reads.account = async () => {
+    const snapshot = structuredClone({ ...f.a, at: f.flags.now });
+    if (!interrupted && f.orders.length === 3) {
+      await f.send('control', { jobId, action: 'pause' });
+      f.flags.adl.adlOrders = async () => { throw new AccountDataError('partial page'); };
+      await f.service.pollAdl();
+      interrupted = true;
     }
     return snapshot;
   };

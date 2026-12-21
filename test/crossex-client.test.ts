@@ -291,6 +291,23 @@ test('CrossEx 逐币核仓 USDT 主行存在余额、未结盈亏或额外借款
   }
 });
 
+test('CrossEx 逐币核仓主行缺可用额时保留余额能证明的上限', async () => {
+  for (const row of [{ balance: '0', upnl: '100000' }, { balance: '-1' }, { upnl: '100001' }]) {
+    const issue = (await inspectAssets([{ ...singleAsset, ...row }, auxiliary])).assetIssue!;
+    assert.equal(issue.retryable, false);
+    assert.match(issue.reason, /USDT.*balance.*不足/);
+  }
+  for (const row of [{ balance: '1' }, { upnl: '99999' }, { balance: '1', upnl: '99999' }]) {
+    const { data, singleUsdt } = await inspectAssets([{ ...singleAsset, ...row }, auxiliary]);
+    assert.equal(singleUsdt, true);
+    assert.equal(data.available, '1');
+  }
+  const read = fixture({ accounts: { ...account, assets: [{ ...singleAsset, balance: '1' }, auxiliary] },
+    open_orders: [], positions: new Error(creds.secret) }, undefined, '19').client.account(undefined,
+    { plan: splitMakerPlan, owned: { GATE: '0', BINANCE: '0', OKX: '0' } });
+  await assert.rejects(read, (e: unknown) => e instanceof ReadFailure && e.transient && readVeto(e)?.available === '1');
+});
+
 test('CrossEx 逐币核仓并发单腿查询超时不掩盖附属资产风险', async () => {
   for (const debt of ['0', '0.001']) {
     const read = fixture({ accounts: { ...account, assets: [singleAsset, { ...auxiliary, liability: debt }] },

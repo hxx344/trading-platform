@@ -824,7 +824,7 @@ function inspectSingleUsdt(account: Row, user: string, equity: string, initial: 
 // Cross-margin only: this plan admits no spot orders or isolated margin.
 // The two signed inputs each have at most 30 integer and 36 decimal digits.
 const AssetDecimal = Decimal.clone({ precision: 80 });
-export function primaryAssetConflicts(row: Row, expectedEquity?: string) {
+export function primaryAssetLimits(row: Row, expectedEquity?: string) {
   const conflicts: string[] = [];
   const read = (key: string) => {
     if (row[key] == null) return;
@@ -833,26 +833,36 @@ export function primaryAssetConflicts(row: Row, expectedEquity?: string) {
     return value;
   };
   const balance = read('balance'), upnl = read('upnl');
-  if (balance !== undefined) {
+  const equity = expectedEquity ?? usable(() => amount(row.equity));
+  // Bounds only. Do not fill in an absent exchange field or grant credit.
+  const equityLimit = balance !== undefined && upnl !== undefined ? new AssetDecimal(balance).plus(upnl).toFixed() : undefined;
+  const balanceLimit = balance ?? (equity !== undefined && upnl !== undefined ? new AssetDecimal(equity).minus(upnl).toFixed() : undefined);
+  if (equityLimit !== undefined && equity !== undefined && !new AssetDecimal(equityLimit).eq(equity)) {
+    conflicts.push('balance 与 upnl 合计和 equity 不符');
+  }
+  if (balanceLimit !== undefined) {
     const available = usable(() => amount(row.available_balance));
-    if (available !== undefined && cmp(available, balance) > 0) conflicts.push('available_balance 超过 balance');
-    const equity = expectedEquity ?? usable(() => amount(row.equity));
-    if (upnl !== undefined && equity !== undefined && !new AssetDecimal(balance).plus(upnl).eq(equity)) {
-      conflicts.push('balance 与 upnl 合计和 equity 不符');
-    }
+    if (cmp(balanceLimit, '0') <= 0) conflicts.push('balance 可用余额不足');
+    if (available !== undefined && cmp(available, balanceLimit) > 0) conflicts.push('available_balance 超过 balance');
   }
   for (const key of extraAmounts) {
     const value = read(key);
     if (value !== undefined && value !== '0') conflicts.push(key + ' 非零');
   }
-  return conflicts;
+  return { conflicts, balanceLimit, equityLimit };
 }
 
 function inspectPrimary(asset: Row, user: string, equity: string, initial: string, maintenance: string,
   budget?: { available?: string }): AssetIssue | undefined {
   const missing: string[] = [], conflicts: string[] = [];
   if (!cleanMakerFields(asset)) conflicts.push('资产行带错误或拒绝标记');
-  if (budget) conflicts.push(...primaryAssetConflicts(asset, equity));
+  if (budget) {
+    const limits = primaryAssetLimits(asset, equity);
+    conflicts.push(...limits.conflicts);
+    if (limits.balanceLimit !== undefined && budget.available !== undefined && cmp(limits.balanceLimit, budget.available) < 0) {
+      budget.available = limits.balanceLimit;
+    }
+  }
   if (asset.user_id != null && asset.user_id !== user) conflicts.push('user_id 与专户不符');
   for (const [key, expected] of Object.entries({ coin: 'USDT', exchange_type: 'CROSSEX' })) {
     if (asset[key] == null) missing.push(key);

@@ -1,5 +1,5 @@
 import type Decimal from '../vendor/decimal.mjs';
-import { assetLabel, classify, cleanMakerFields, cleanMakerReport, completeOpenOrderList, inspectAuxiliary, makerBase, POST_ONLY_REJECTION, primaryAssetConflicts, pushedOrder } from './client.ts';
+import { assetLabel, classify, cleanMakerFields, cleanMakerReport, completeOpenOrderList, inspectAuxiliary, makerBase, POST_ONLY_REJECTION, primaryAssetLimits, pushedOrder } from './client.ts';
 import { capturePush, FULL_FILL_TIME_SKEW_MS, validateReport, watchEvidence } from './evidence.ts';
 import { D } from './guards.ts';
 import { conflict, venues, type Book, type PendingEvidence } from './ledger.ts';
@@ -52,15 +52,16 @@ function inspectPrimaryPush(row: Row) {
     const value = read(field);
     if (value && !value.eq(field === 'price' ? 1 : 0)) reject(field, field === 'price' ? '折算价格不符' : '非零');
   }
-  const available = read('available_balance'), equity = read('equity');
+  const { conflicts, balanceLimit, equityLimit } = primaryAssetLimits(row);
+  const available = read('available_balance') ?? (balanceLimit === undefined ? undefined : new D(balanceLimit));
+  const equity = read('equity') ?? (equityLimit === undefined ? undefined : new D(equityLimit));
   const im = read('futures_initial_margin'), mm = read('futures_maintenance_margin');
   if (im?.lt(0)) reject('futures_initial_margin', '为负');
   if (mm?.lt(0)) reject('futures_maintenance_margin', '为负');
-  if (available?.lte(0)) reject('available_balance', '可用余额不足');
+  if (available?.lte(0)) reject(row.available_balance == null ? 'balance' : 'available_balance', '可用余额不足');
   if (equity?.lte(0)) reject('equity', '权益不足');
   if (equity && mm && equity.lte(mm)) reject('futures_maintenance_margin', '维持保证金不足');
   if (equity && im && equity.lte(im)) reject('futures_initial_margin', '初始保证金不足');
-  const conflicts = primaryAssetConflicts(row);
   if (conflicts.length) {
     const detail = '资产推送 asset.' + conflicts.join('，') + '（USDT）';
     issue = issue ? issue + '，' + detail : detail;
@@ -640,7 +641,7 @@ export function makerState(link: MakerLink, book: Book, initialBase: Account, si
           // A partial frame can restrict available funds even when it cannot
           // fund an order. Retain a lower bound on costs across REST refreshes.
           if (assetDisabled || fault || !available || !equity || !im || !mm ||
-              ['coin', 'exchange_type', 'price', 'liability', 'borrowing_initial_margin', 'borrowing_maintenance_margin']
+              ['coin', 'exchange_type', 'price', 'liability', 'borrowing_initial_margin', 'borrowing_maintenance_margin', 'available_balance', 'equity']
                 .some(key => row[key] == null)) {
             let cap = new D(base.available);
             if (im) cap = cap.minus(D.max(0, im.minus(base.initialMargin)));

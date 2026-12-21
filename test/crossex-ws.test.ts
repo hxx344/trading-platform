@@ -1356,7 +1356,7 @@ test('KORU 逐币核仓成交与负债推送同时到达，后续干净读数不
   assert.match(JSON.stringify(job.pushChecks), /USDC.*liability 非零/);
 });
 
-for (const fault of ['unknown-debt', 'unknown-balance', 'primary-debt', 'primary-equity']) {
+for (const fault of ['unknown-debt', 'unknown-balance', 'primary-debt', 'primary-equity', 'primary-implied-zero']) {
   test('KORU 逐币核仓部分成交时不得将未知币种或主行反证当作缺字段 ' + fault, { timeout: 8000 }, async t => {
     const f = await exchange(t);
     f.hooks.restAssets = row => [row, zeroUsdc];
@@ -1368,6 +1368,7 @@ for (const fault of ['unknown-debt', 'unknown-balance', 'primary-debt', 'primary
       const primary = { ...f.asset(), balance: '100000', upnl: '0' };
       f.push('asset', fault === 'unknown-debt' ? { user_id: uid, exchange_type: 'CROSSEX', debt: '1' } :
         fault === 'unknown-balance' ? { user_id: uid, coin: null, balance: '1' } :
+        fault === 'primary-implied-zero' ? { ...primary, equity: undefined, upnl: '-100000' } :
         fault === 'primary-debt' ? { ...primary, borrowed: '1' } : { ...primary, upnl: '-1' });
       f.push('asset', zeroUsdc);
       f.push('asset', primary);
@@ -1382,7 +1383,7 @@ for (const fault of ['unknown-debt', 'unknown-balance', 'primary-debt', 'primary
     const reason = job.pushChecks?.[0]?.reason ?? '';
     assert.match(reason, fault.startsWith('unknown') ? /未识别币种/ : /USDT/);
     assert.match(reason, fault === 'unknown-debt' ? /debt 非零/ : fault === 'unknown-balance' ? /balance 非零/ :
-      fault === 'primary-debt' ? /borrowed 非零/ : /balance.*upnl.*equity/);
+      fault === 'primary-debt' ? /borrowed 非零/ : fault === 'primary-implied-zero' ? /equity.*不足/ : /balance.*upnl.*equity/);
   });
 }
 
@@ -1458,7 +1459,7 @@ for (const phase of ['订阅', '批前', '重连', '批间', '批间断线', '�
 }
 
 for (const kind of ['empty', 'listed-empty', 'aux-missing', 'aux-debt', 'late-aux', 'field', 'periodic', 'network', 'network-position', 'low-margin', 'uid', 'debt', 'multi', 'mismatch',
-  'pause', 'stop', 'kill', 'expired', 'changed', 'foreign', 'late-risk', 'lookup-failure', 'late-debt', 'late-coin', 'late-price', 'late-empty', 'late-equity', 'late-im', 'late-low', 'late-gap', 'capacity-error', 'capacity-low', 'periodic-low', 'idle-low', 'network-capacity'] as const) {
+  'pause', 'stop', 'kill', 'expired', 'changed', 'foreign', 'late-risk', 'lookup-failure', 'late-debt', 'late-coin', 'late-price', 'late-empty', 'late-equity', 'late-im', 'late-low', 'late-balance-low', 'late-upnl-low', 'late-equity-low', 'late-balance-zero', 'late-gap', 'capacity-error', 'capacity-low', 'periodic-low', 'idle-low', 'network-capacity'] as const) {
   test('KORU 专户核仓复查 跟踪 ' + kind, { timeout: 9000 }, async t => {
     t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
     const f = await exchange(t, undefined, { pause: async () => { await new Promise<void>(r => setImmediate(r)); } });
@@ -1558,6 +1559,13 @@ for (const kind of ['empty', 'listed-empty', 'aux-missing', 'aux-debt', 'late-au
         if (kind === 'late-empty') f.push('asset', { ...f.asset(), equity: undefined, available_balance: '0' });
         if (kind === 'late-equity') f.push('asset', { ...f.asset(), liability: undefined, equity: '0' });
         if (kind === 'late-im') f.push('asset', { ...f.asset(), liability: undefined, futures_initial_margin: '-10' });
+        if (kind === 'late-equity-low') f.push('asset', { ...f.asset(), equity: undefined, balance: '100000', upnl: '-99999' });
+        if (kind === 'late-balance-low' || kind === 'late-balance-zero' || kind === 'late-upnl-low') {
+          const amount = kind === 'late-balance-zero' ? { balance: '0', upnl: '100000' } :
+            kind === 'late-upnl-low' ? { upnl: '99999' } : { balance: '1' };
+          f.push('asset', { ...f.asset(), available_balance: undefined, ...amount });
+          f.push('asset', zeroUsdc);
+        }
         if (kind === 'late-low' || kind === 'late-gap') {
           f.push('asset', { ...f.asset(), equity: undefined, available_balance: kind === 'late-low' ? '1' : '100000' });
         }
@@ -1581,7 +1589,7 @@ for (const kind of ['empty', 'listed-empty', 'aux-missing', 'aux-debt', 'late-au
     assert.ok(job.pushChecks?.length, note);
     assert.doesNotMatch(JSON.stringify([job.pushChecks, job.message]), /private-test-data|PRIVATE|0\.123456789|fictional-secret|isolated-key/);
     const vetoFields: Record<string, string> = { 'late-coin': 'coin', 'late-aux': 'coin', 'late-debt': 'liability', 'late-price': 'price',
-      'late-empty': 'available_balance', 'late-equity': 'equity', 'late-im': 'futures_initial_margin' };
+      'late-balance-zero': 'balance', 'late-empty': 'available_balance', 'late-equity': 'equity', 'late-im': 'futures_initial_margin' };
     if (vetoFields[kind]) {
       assert.ok(events.includes('recheck'), note);
       assert.match(job.status, /^(paused|review)$/, note);
@@ -1656,7 +1664,7 @@ for (const kind of ['empty', 'listed-empty', 'aux-missing', 'aux-debt', 'late-au
       if (kind === 'changed') assert.match(result, /持仓编号/);
       if (kind === 'foreign') assert.match(result, /挂单/);
       if (kind === 'expired') assert.match(result, /24 小时|时限|授权/);
-      if (kind === 'low-margin' || kind === 'late-low') assert.match(result, /保证金|可用|余额/);
+      if (['low-margin', 'late-low', 'late-balance-low', 'late-upnl-low', 'late-equity-low'].includes(kind)) assert.match(result, /保证金|可用|余额/);
     }
   });
 }

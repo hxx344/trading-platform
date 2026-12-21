@@ -15,6 +15,8 @@ export interface PendingEvidence {
   pendingId: string | null;
   pendingFill: string;
   pendingUpdate: number;
+  pendingOrderUpdate?: number;
+  pendingOrderFill?: string;
   pendingPositive: boolean;
   pendingConflict: boolean;
   pendingIdentityConflict?: boolean;
@@ -24,7 +26,7 @@ export interface PendingEvidence {
   orderEvidence: boolean;
 }
 export const emptyEvidence = (): PendingEvidence => ({
-  pendingId: null, pendingFill: '0', pendingUpdate: 0, pendingPositive: false,
+  pendingId: null, pendingFill: '0', pendingUpdate: 0, pendingOrderUpdate: 0, pendingOrderFill: '0', pendingPositive: false,
   pendingConflict: false, pendingIdentityConflict: false, pendingAliases: [], pendingReads: 0, pendingTrades: {}, orderEvidence: false,
 });
 export interface Ledger extends PendingEvidence {

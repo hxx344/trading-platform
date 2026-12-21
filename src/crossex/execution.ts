@@ -1,18 +1,18 @@
 import { randomBytes, randomUUID } from 'node:crypto';
 import { ContractError } from '../contracts.ts';
-import { completeOpenOrderList, isFatalOrderRejection, makerBase, OrderEvidence, OrderRejected, ReadFailure, readVeto } from './client.ts';
+import { completeOpenOrderList, isFatalOrderRejection, makerBase, OrderEvidence, OrderRejected, ReadFailure, readVeto, tightenAccountAvailable } from './client.ts';
 import { D, isFlat, matched, requireCurrent, requireJobWindow, requireLeverageReady, requireOwned, requirePlan, residualInfo } from './guards.ts';
 import { rememberEvidence, validateReport, watchEvidence, type privateReads } from './evidence.ts';
 import { executePairBatch, reconcileGenericPending } from './generic-exec.ts';
 import { conflict, emptyEvidence, flat, venues, type Book, type Ledger } from './ledger.ts';
 import type { MarketFeed } from './market.ts';
-import { accountLevFor, isLegacyExecution, isLegacyKoruPair, isLegacyVenue, legacyKoruSymbol, resolvePair, splitKoruOpen } from './pair.ts';
+import { accountLevFor, isLegacyExecution, isLegacyKoruPair, isLegacyVenue, legacyKoruSymbol, resolvePair, splitOpenPlan } from './pair.ts';
 import { koruWaitRisk, onlyMarketIssues, planHedgeSlice, priceBalance, pricePlan } from './pricing.ts';
 import { MarketMoved } from './maker-market.ts';
-import { executionReason, finishOpenCheck, logCheck, openReadCheck, readBatchInputs, waitForOpen } from './open-retry.ts';
+import { advanceOrWaitOpen, executionReason, finishOpenCheck, logCheck, openReadCheck, readBatchInputs, waitForOpen } from './open-retry.ts';
 import { rebalanceAbsentAfter, rebalanceConflictHandoffAfter, resolvePendingRebalance } from './rebalance.ts';
 import { applyMakerTerminalDraft, executeMaker, makerGap, readAccountAfterSettled, recoverMaker, requireIntent, type SettledOrder } from './rpi.ts';
-import { checkAssetFeed, recheckMakerGroup, settledMakerGroup, verifyReconnectedPositions, type MakerLink } from './maker-state.ts';
+import { checkAssetFeed, recordVerifiedIdleLink, recheckMakerGroup, settledMakerGroup, verifyReconnectedPositions, type MakerLink } from './maker-state.ts';
 import { isFokMode, isJobFok, isMakerMode, isMakerTif, makerBatch, MAKER_MODES, usesKoruOpenRecovery, usesMarketHedge } from './types.ts';
 import type { Account, BalancePreview, CrossExClient, Intent, Job, LegacyVenue, Order, PendingHedge, Venue } from './types.ts';
 
@@ -194,7 +194,7 @@ async function resolvePending(runtime: Runtime, client: CrossExClient): Promise<
       const order = await client.lookup(watch.intent, watch.orderId, watch).catch(error => {
         const job = book.state.job;
         if (error instanceof ReadFailure && error.transient && watch.orderId &&
-            job?.status === 'running' && job.pending?.text === watch.intent.text && splitKoruOpen(job.plan) &&
+            job?.status === 'running' && job.pending?.text === watch.intent.text && splitOpenPlan(job.plan) &&
             DUAL_FOK_FIRST.test(watch.intent.text) && !book.blocked && !book.state.pendingConflict &&
             !book.state.pendingIdentityConflict && !runtime.stopping()) {
           failure ??= { reason: 'Gate FOK 原号核对时，' + executionReason(error, '委托查询失败'), at: runtime.now() };
@@ -246,7 +246,7 @@ async function submit(runtime: Runtime, client: CrossExClient, intent: Intent) {
     if (error instanceof OrderRejected) {
       await runtime.reads.settle(intent.text, () => {
         if (book.state.orderEvidence || book.state.pendingId ||
-            (book.state.pendingAliases?.length && splitKoruOpen(book.state.job!.plan) && DUAL_FOK_FIRST.test(intent.text))) {
+            (book.state.pendingAliases?.length && splitOpenPlan(book.state.job!.plan) && DUAL_FOK_FIRST.test(intent.text))) {
           throw conflict('委托拒绝与已见证据不符，保留原号');
         }
         book.update(s => {
@@ -728,9 +728,13 @@ export async function executeHedgeTick(
       book.update(s => {
         s.inBatch = false;
         s.job!.pendingHedge = null;
-        if (new D(s.job!.done).eq(plan.qty)) transition(s, 'completed', '计划已完成，两腿成交与持仓已核对', now());
-        else if (s.job!.status === 'running' && isFokMode(s.job!.plan.mode)) transition(s, 'running', '本批已核对，等待下一批', now());
-        else transition(s, postMatchedStatus(s.job!, s.owned),
+        if (new D(s.job!.done).eq(plan.qty)) {
+          delete s.job!.openRetry;
+          transition(s, 'completed', '计划已完成，两腿成交与持仓已核对', now());
+        } else if (s.job!.status === 'running' && isFokMode(s.job!.plan.mode)) {
+          delete s.job!.openRetry;
+          transition(s, 'running', '本批已核对，等待下一批', now());
+        } else transition(s, postMatchedStatus(s.job!, s.owned),
           isMakerMode(s.job!.plan.mode) ? '残腿已补对冲并核对，' + MAKER_MODES[s.job!.plan.mode].label + ' 任务已暂停，如需继续挂单请手动确认继续执行' : '两腿已核对，不再追加委托', now());
       });
       return {};
@@ -891,9 +895,13 @@ export async function executeHedgeTick(
       book.update(s => {
         s.inBatch = false;
         s.job!.pendingHedge = null;
-        if (new D(s.job!.done).eq(plan.qty)) transition(s, 'completed', '计划已完成，两腿成交与持仓已核对', now());
-        else if (s.job!.status === 'running' && isFokMode(s.job!.plan.mode)) transition(s, 'running', '本批已核对，等待下一批', now());
-        else transition(s, postMatchedStatus(s.job!, s.owned),
+        if (new D(s.job!.done).eq(plan.qty)) {
+          delete s.job!.openRetry;
+          transition(s, 'completed', '计划已完成，两腿成交与持仓已核对', now());
+        } else if (s.job!.status === 'running' && isFokMode(s.job!.plan.mode)) {
+          delete s.job!.openRetry;
+          transition(s, 'running', '本批已核对，等待下一批', now());
+        } else transition(s, postMatchedStatus(s.job!, s.owned),
           isMakerMode(s.job!.plan.mode) ? '残腿已补对冲并核对，' + MAKER_MODES[s.job!.plan.mode].label + ' 任务已暂停，如需继续挂单请手动确认继续执行' : '在途批次已核对，不再追加委托', now());
       });
       return {};
@@ -1013,9 +1021,10 @@ export async function executeBatch(runtime: Runtime): Promise<HedgeTickOutcome> 
     return await executePairBatch(runtime);
   }
   const { plan } = job, closing = plan.action === 'close';
+  const batchStartDone = job.done;
   const sameJob = () => book.state.job?.id === job.id && book.state.job.status === 'running';
   const fence = runtime.killFence?.();
-  const split = splitKoruOpen(plan);
+  const split = splitOpenPlan(plan);
   let marketMoved = false;
   let firstFok = false;
   let preflightAsset: string | undefined;
@@ -1055,7 +1064,9 @@ export async function executeBatch(runtime: Runtime): Promise<HedgeTickOutcome> 
     const assetRead = link?.assetFeed?.version;
     try {
       [initial, account] = await readBatchInputs(job,
-        link ? link.prices.read(market, plan, true) : market.read(plan.short, true), api.account(undefined, openReadCheck(runtime)));
+        link ? link.prices.read(market, plan, true) : market.read(plan.short, true),
+        api.account(undefined, openReadCheck(runtime)),
+        book.state);
     } catch (error) {
       if (error instanceof ReadFailure && error.transient && unchanged()) {
         const partial = checkAssets ? readVeto(error) : undefined;
@@ -1078,6 +1089,9 @@ export async function executeBatch(runtime: Runtime): Promise<HedgeTickOutcome> 
     if (checkAssets) preflightAsset = makerBase(account)?.assetIssue?.reason;
     if (link) verifyReconnectedPositions(link, account);
     requireWindow();
+    if (link?.idleAvailable && now() - link.idleAvailable.at < 6000) {
+      account = tightenAccountAvailable(account, link.idleAvailable.value);
+    }
     const base = job.startOwned ?? '0';
     const pendingAsset = checkAssets ? checkAssetFeed(link, account, assetRead, book) : undefined;
     requirePlan(book.state, account, plan, now(), job.done, base);
@@ -1107,6 +1121,7 @@ export async function executeBatch(runtime: Runtime): Promise<HedgeTickOutcome> 
         }
       }
     }
+    if (link) recordVerifiedIdleLink(link, account, book.state.owned, book.state.job?.lastOrders);
     if (job.openRetry?.checkAt !== undefined) book.update(s => finishOpenCheck(s.job!, '通过，账户和持仓已核实，继续试算'));
     let snapshot;
     try { snapshot = link?.prices.latest(initial, plan) ?? initial; }
@@ -1140,16 +1155,35 @@ export async function executeBatch(runtime: Runtime): Promise<HedgeTickOutcome> 
         if (now() >= price.expiresAt) throw new MarketMoved(label + ' 发送条件失效');
       }, account, snapshot);
       if (outcome.marketMiss && unchanged() && waitForOpen(runtime, job, fence, outcome.message)) return {};
+      const activeLink = runtime.link;
+      const linkOk = !link || Boolean(
+        activeLink && activeLink.ws.alive && !activeLink.idleAssetIssue && activeLink.job === job.id &&
+        activeLink.binding === book.state.bindingVersion &&
+        activeLink.ws.uid === book.state.binding?.uid &&
+        activeLink.verified?.version === activeLink.version,
+      );
+      if (outcome.recoverable && split && linkOk) {
+        const latestSnap = activeLink?.prices.snapshot(plan) ?? snapshot;
+        let checkedAccount = activeLink?.assetFeed?.pending.size ? null : (activeLink?.verified?.base ?? null);
+        if (checkedAccount && activeLink?.idleAvailable && now() - activeLink.idleAvailable.at < 6000) {
+          checkedAccount = tightenAccountAvailable(checkedAccount, activeLink.idleAvailable.value);
+        }
+        const currentDone = book.state.job?.done ?? job.done;
+        const risk = koruWaitRisk(latestSnap, plan, checkedAccount, currentDone, base);
+        if (!risk && advanceOrWaitOpen(runtime, job, fence, batchStartDone, outcome.message)) return {};
+      }
       book.update(s => {
         const current = s.job!;
         s.inBatch = false;
         if (new D(current.done).eq(plan.qty)) {
+          delete current.openRetry;
           transition(s, 'completed', '计划已完成，' + label + '、' + (usesMarketHedge(plan) ? '市价对冲' : 'IOC') + '与双腿持仓已核对', now());
         } else if (current.status !== 'running') {
           transition(s, current.status, '余单与两腿已核实，不再追加委托', now());
         } else if (runtime.stopping() || runtime.killFence?.() !== fence) {
           transition(s, 'paused', (runtime.stopping() ? '服务正在停止' : '急停已生效') + '，余单已核实，计划暂停', now());
         } else {
+          if (!outcome.pause) delete current.openRetry;
           transition(s, outcome.pause ? 'paused' : 'running', outcome.message, now());
           if (!outcome.pause && outcome.retryAfterMs !== undefined && current.status === 'running') {
             current.nextAt = now() + Math.min(plan.intervalSec * 1000, outcome.retryAfterMs);

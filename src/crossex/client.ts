@@ -9,7 +9,7 @@ import { validateCredentials } from './credentials.ts';
 import { parseTiers } from './market.ts';
 import { openPrivate, subscribePrivate, type PrivateSocket } from './private-stream.ts';
 import { executionPrices } from './maker-market.ts';
-import { intentSymbol, isLegacyVenue, legacyKoruSymbol, parseSymbolInfo, splitKoruOpen } from './pair.ts';
+import { intentSymbol, isLegacyKoruPair, isLegacyVenue, legacyKoruSymbol, ownedSymbolMap, parseSymbolInfo, resolvePair, splitKoruOpen } from './pair.ts';
 import { ALL_VENUES, isTradingVenue, batchPrefix, incremental, iocBatch, isIncrementalOrder, isMakerTif, isMarketOrder, isRebalanceOrderText, LEGACY_VENUES, makerBatch, usesKoruOpenRecovery } from './types.ts';
 import type { Account, Credentials, CrossExClient, EvidenceWatch, HistoryKind, HistoryPageHeaders, HistoryPageReply, Intent, LegacyVenue, Observation, Order, Plan, PositionDetail, ReadWatch, Trade, Venue } from './types.ts';
 
@@ -80,7 +80,8 @@ type AssetIssue = { reason: string; retryable: boolean };
 type PositionIds = Partial<Record<LegacyVenue, [string, string]>>;
 type ReadVeto = {
   failedRead?: Pick<ReadFailure, 'source' | 'reason' | 'transient'>;
-  available?: string; risks: Account['risks']; positions?: PositionIds; positionVersion?: string; assetIssue?: AssetIssue; onlyBalanceMissing: boolean;
+  available?: string; risks: Account['risks']; risksBySymbol?: Account['risksBySymbol'];
+  positions?: PositionIds; positionVersion?: string; assetIssue?: AssetIssue; onlyBalanceMissing: boolean;
 };
 const readVetoes = new WeakMap<ReadFailure, ReadVeto>();
 export const readVeto = (error: ReadFailure) => readVetoes.get(error);
@@ -559,6 +560,15 @@ export const verifiedAssets = (account: Account) => {
   const meta = makerBase(account);
   return !!meta && !meta.assetIssue;
 };
+
+export function tightenAccountAvailable(account: Account, available: string): Account {
+  if (cmp(available, account.available) >= 0) return account;
+  const next = { ...account, available };
+  const meta = makerBases.get(account);
+  if (meta) makerBases.set(next, meta);
+  if (completeOpenOrderLists.has(account.openOrders)) completeOpenOrderLists.add(next.openOrders);
+  return next;
+}
 
 function parseBalance(account: Row, uid?: string) {
   const user = usable(() => id(account.user_id));
@@ -1819,31 +1829,62 @@ export function createClient(credentials: Credentials, fetchImpl: typeof fetch =
         }
         if (positions.status === 'fulfilled' && expected) {
           const p = expected.plan;
-          const leverage = { GATE: p.gateLeverage, BINANCE: p.shortLeverage, OKX: p.shortLeverage };
-          const observed: PositionFields = {
-            positions: { GATE: '0', BINANCE: '0', OKX: '0' }, positionsBySymbol: {}, leverage,
-            risks: veto.risks, risksBySymbol: {},
-          };
-          veto.positions = parsePositions(observed, positions.value, id(uid), trackedSet,
-            { [symbol('GATE')]: p.gateLeverage, [symbol(p.short)]: p.shortLeverage }, auditMaker).identities;
-          if (auditMaker) {
-            veto.positionVersion = Object.keys(veto.positions).length
-              ? createHash('sha256').update(JSON.stringify(LEGACY_VENUES.map(v => veto.positions![v]))).digest('hex')
-              : 'flat';
+          const pairCfg = resolvePair(p);
+          if (isLegacyKoruPair(pairCfg)) {
+            const leverage = { GATE: p.gateLeverage, BINANCE: p.shortLeverage, OKX: p.shortLeverage };
+            const observed: PositionFields = {
+              positions: { GATE: '0', BINANCE: '0', OKX: '0' }, positionsBySymbol: {}, leverage,
+              risks: veto.risks, risksBySymbol: {},
+            };
+            veto.positions = parsePositions(observed, positions.value, id(uid), trackedSet,
+              { [symbol('GATE')]: p.gateLeverage, [symbol(p.short)]: p.shortLeverage }, auditMaker).identities;
+            if (auditMaker) {
+              veto.positionVersion = Object.keys(veto.positions).length
+                ? createHash('sha256').update(JSON.stringify(LEGACY_VENUES.map(v => veto.positions![v]))).digest('hex')
+                : 'flat';
+            }
+            for (const v of LEGACY_VENUES) {
+              check(cmp(observed.positions[v], expected.owned[v]) === 0, '实际持仓与本模块成交不符，禁止操作外部仓位');
+              const max = observed.positionMaxLeverage?.[v];
+              check(max === undefined || (max !== null && cmp(max, leverage[v]) >= 0));
+              const tiers = observed.risks[v];
+              check(!tiers || tiers.some(tier => cmp(tier.leverage, leverage[v]) >= 0));
+            }
+            check(Object.entries(observed.positionsBySymbol!).every(([sym, qty]) => isLegacySym(sym) || qty === '0'));
+          } else {
+            const levA = p.legALeverage ?? p.gateLeverage, levB = p.legBLeverage ?? p.shortLeverage;
+            const symLevs: Record<string, string> = { [pairCfg.legA.symbol]: levA, [pairCfg.legB.symbol]: levB };
+            veto.risksBySymbol = {};
+            const observed: PositionFields = {
+              positions: { GATE: '0', BINANCE: '0', OKX: '0' }, positionsBySymbol: {},
+              leverage: { GATE: p.gateLeverage, BINANCE: p.shortLeverage, OKX: p.shortLeverage },
+              risks: veto.risks, risksBySymbol: veto.risksBySymbol,
+            };
+            parsePositions(observed, positions.value, id(uid), trackedSet, symLevs);
+            const expectedMap = ownedSymbolMap(expected.owned, expected.ownedBySymbol);
+            const checkSyms = new Set([...Object.keys(expectedMap), ...Object.keys(observed.positionsBySymbol!), pairCfg.legA.symbol, pairCfg.legB.symbol]);
+            for (const sym of checkSyms) {
+              check(cmp(observed.positionsBySymbol![sym] ?? '0', expectedMap[sym] ?? '0') === 0, '实际持仓与本模块成交不符，禁止操作外部仓位');
+            }
+            for (const [sym, lev] of [[pairCfg.legA.symbol, levA], [pairCfg.legB.symbol, levB]] as const) {
+              const max = observed.positionMaxLeverageBySymbol?.[sym];
+              check(max === undefined || (max !== null && cmp(max, lev) >= 0));
+              const tiers = observed.risksBySymbol?.[sym];
+              check(!tiers || tiers.some(tier => cmp(tier.leverage, lev) >= 0));
+            }
           }
-          for (const v of LEGACY_VENUES) {
-            check(cmp(observed.positions[v], expected.owned[v]) === 0, '实际持仓与本模块成交不符，禁止操作外部仓位');
-            const max = observed.positionMaxLeverage?.[v];
-            check(max === undefined || (max !== null && cmp(max, leverage[v]) >= 0));
-            const tiers = observed.risks[v];
-            check(!tiers || tiers.some(tier => cmp(tier.leverage, leverage[v]) >= 0));
-          }
-          check(Object.entries(observed.positionsBySymbol!).every(([sym, qty]) => isLegacySym(sym) || qty === '0'));
         }
         if (expected && limits.status === 'fulfilled') {
           const p = expected.plan;
-          check(cmp(amount(limits.value[symbol('GATE')]), p.gateLeverage) === 0 &&
-            cmp(amount(limits.value[symbol(p.short)]), p.shortLeverage) === 0, '实际杠杆已变化，请重新预览');
+          const pairCfg = resolvePair(p);
+          if (isLegacyKoruPair(pairCfg)) {
+            check(cmp(amount(limits.value[symbol('GATE')]), p.gateLeverage) === 0 &&
+              cmp(amount(limits.value[symbol(p.short)]), p.shortLeverage) === 0, '实际杠杆已变化，请重新预览');
+          } else {
+            const levA = p.legALeverage ?? p.gateLeverage, levB = p.legBLeverage ?? p.shortLeverage;
+            check(cmp(amount(limits.value[pairCfg.legA.symbol]), levA) === 0 &&
+              cmp(amount(limits.value[pairCfg.legB.symbol]), levB) === 0, '实际杠杆已变化，请重新预览');
+          }
         }
         const failure = veto.assetIssue && !veto.assetIssue.retryable
           ? new ReadFailure('CrossEx 返回数据缺失或异常，无法确认结果', false, false, 'accounts', 'asset') : error;

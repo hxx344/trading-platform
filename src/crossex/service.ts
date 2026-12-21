@@ -424,7 +424,7 @@ export function openCrossEx({ dividendDesk, dir, assertWriter, now = Date.now, m
           adl.pushed(row);
         }
         notify(channel, row, at);
-      }, lost), job!.id, bindingVersion, auditUid, prior);
+      }, lost), job!.id, bindingVersion, auditUid, prior, now);
       try {
         if (prior && cancelled()) { next.close(); return; }
         assertActive();

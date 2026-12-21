@@ -1,7 +1,7 @@
 import { randomBytes, randomUUID } from 'node:crypto';
 import { ContractError } from '../contracts.ts';
 import {
-  CancelReplyError, completeOpenOrderList, makerBase, OrderEvidence, OrderRejected, POST_ONLY_REJECTION, ReadFailure, readVeto, TerminalOpenOrdersError, verifiedAssets,
+  CancelReplyError, cleanMakerReport, completeOpenOrderList, makerBase, OrderEvidence, OrderRejected, POST_ONLY_REJECTION, ReadFailure, readVeto, TerminalOpenOrdersError, verifiedAssets,
 } from './client.ts';
 import { capturePush, FULL_FILL_TIME_SKEW_MS, rememberEvidence, validateReport, watchEvidence } from './evidence.ts';
 import type { Runtime } from './execution.ts';
@@ -9,9 +9,9 @@ import { D, matched, requireCurrent, requireOwned, requirePlan } from './guards.
 import { conflict, emptyEvidence, venues, type Ledger } from './ledger.ts';
 import { checkAssetFeed, makerState, MAX_MAKER_RECONNECTS, recheckMakerGroup, type PushFault } from './maker-state.ts';
 import { MarketMoved } from './maker-market.ts';
-import { canRepeatIdleRead, executionReason, logCheck, openReadCheck } from './open-retry.ts';
+import { canRepeatIdleRead, executionReason, logCheck, openReadCheck, partialReadRisk } from './open-retry.ts';
 import { InvalidOpenProtection, type Market, type Quote } from './market.ts';
-import { intentSymbol, isLegacyVenue, legacyKoruSymbol, splitKoruOpen } from './pair.ts';
+import { intentSymbol, isLegacyVenue, legacyKoruSymbol, splitOpenPlan } from './pair.ts';
 import { canReconnect, privateFailureMessage } from './private-stream.ts';
 import {
   checkHedge, checkMarketHedge, evaluateMaker, freshHedgeQuote, hedgeSize, koruWaitRisk, makerHedgeLimit, makerMarketExpired,
@@ -223,14 +223,27 @@ async function lookupOrder(rt: Runtime, slot: Slot) {
   return order;
 }
 
+function isLaggingPendingOpen(rt: Runtime, order: Order) {
+  const { book } = rt, e = book.evidence;
+  if (order.terminal || !e.pendingPositive || book.blocked || e.pendingConflict || e.pendingIdentityConflict) return false;
+  if (!cleanMakerReport(order)) return false;
+  return new D(order.filled).lt(e.pendingFill) || order.at < e.pendingUpdate;
+}
+
 async function readOrder(rt: Runtime, slot: Slot, identified?: (order: Order) => void, fetched?: Order,
-  cancelUnverified?: () => boolean, creditOnly = false, onSettled?: (order: Order, at: number) => void) {
+  cancelUnverified?: () => boolean, creditOnly = false, onSettled?: (order: Order, at: number) => void,
+  onLaggingOpen?: (order: Order) => void) {
   const { book } = rt;
   const trades = () => Object.keys(book.evidence.pendingTrades).length;
   const before = slot === 'pending' ? trades() : 0;
   const order = fetched ?? await lookupOrder(rt, slot);
   if (slot === 'pending') {
     if (!sameMaker(book.state.job!.pending!, order, book.evidence.pendingId)) throw new OrderEvidence();
+    if (onLaggingOpen && isLaggingPendingOpen(rt, order)) {
+      validateReport(book, order, 'pending', { cancelLaggingOpen: true });
+      if (!book.evidence.pendingIdentityConflict) onLaggingOpen(order);
+      return order;
+    }
     // A crash during a read or conflicting fill amounts veto accounting. They do
     // not invalidate a unique live identity. Conflicting identities veto both.
     if (!book.evidence.pendingIdentityConflict) identified?.(order);
@@ -271,6 +284,7 @@ interface LiveDrain {
   changed(mark: DrainMark): boolean;
   settled(): number;
   validate(order: Order): void;
+  validateLagging?(order: Order): void;
   needsLookup(): boolean;
   wait(ms: number, mark: DrainMark): Promise<void>;
   onLive(tradeCount: number): Promise<void>;
@@ -307,6 +321,7 @@ async function finishOrder(rt: Runtime, slot: Slot, cancelSent = false, live?: L
     }
     let active: Order | undefined;
     let confirmed = false;
+    let laggingOpen = false;
     const mark = previous = live?.mark();
     const pushed = attempt === 0 && first ? first : live?.pushed?.();
     const cancelUnverified = () => !!live && (!!pushed || !!live.inFlight() || live.settled() !== mark!.settled);
@@ -315,9 +330,13 @@ async function finishOrder(rt: Runtime, slot: Slot, cancelSent = false, live?: L
       const order = await readOrder(rt, slot, o => {
         if (!o.terminal) active = o;
         live?.validate(o);
-      }, pushed, cancelUnverified, false, onSettled);
+      }, pushed, cancelUnverified, false, onSettled, slot === 'pending' && live ? o => {
+        laggingOpen = true;
+        active = o;
+        live.validateLagging?.(o);
+      } : undefined);
       if (order.terminal) return order;
-      confirmed = true;
+      confirmed = !laggingOpen;
       retainedTerminal = slot === 'pending' && !active;
     } catch (error) {
       // 旧活单不能授权再次撤单。消耗现有查单次数，等待原号终态。
@@ -652,6 +671,7 @@ async function confirmedAccount(
 
 export interface MakerOutcome {
   pause: boolean;
+  recoverable?: boolean;
   marketMiss?: boolean;
   message: string;
   retryAfterMs?: number;
@@ -678,7 +698,7 @@ export async function executeMaker(rt: Runtime, initialPrice: Pricing, initialGu
   const batchStartDone = new D(job.done);
   const queuePricing = usesQueuePricing(plan);
   const openRecovery = usesKoruOpenRecovery(plan);
-  const split = splitKoruOpen(plan);
+  const split = splitOpenPlan(plan);
   let firstPlacedAt: number | undefined, previousPrice: string | undefined;
   let catchUp = false;
   // 分时计划留出排队窗口。只按已核实的双腿成交比例延长，最多延长一个核仓周期。
@@ -728,6 +748,7 @@ export async function executeMaker(rt: Runtime, initialPrice: Pricing, initialGu
     checking = start ? fault : undefined;
   }
   let recoveryVeto = '';
+  let idleReadFault: PushFault | undefined;
   // Enter the same original-ID barrier as a delayed private report. The
   // diagnostic write cannot prevent cancellation or authorize a new order.
   function requestAccountCheck(id: string | undefined, reason: string) {
@@ -907,6 +928,7 @@ export async function executeMaker(rt: Runtime, initialPrice: Pricing, initialGu
     }, start, settledInBatch, () => fast?.debitCount, strict, !auditAssets ? undefined : async error => {
       const reason = stage + '时，' + executionReason(error, '账户读取失败');
       const partial = readVeto(error);
+      const hadFault = Boolean(fast?.pushFault);
       try {
         if (partial?.positions) fast!.checkPartialPositions(partial.positions);
         requestAccountCheck(link?.lastGroup[0]?.id, reason);
@@ -914,9 +936,20 @@ export async function executeMaker(rt: Runtime, initialPrice: Pricing, initialGu
         noteFailure(reason);
         throw cause;
       }
+      const createdFault = !hadFault ? fast?.pushFault : undefined;
+      if (createdFault) idleReadFault = createdFault;
       // Do not reuse a raw snapshot from an earlier position-lag attempt.
       raw = undefined;
-      return (await checkLatePush(fast!.pushFault!)).a;
+      try {
+        const checked = await checkLatePush(fast!.pushFault!);
+        if (idleReadFault === createdFault) idleReadFault = undefined;
+        return checked.a;
+      } catch (recheckError) {
+        if (!(recheckError instanceof ReadFailure && recheckError.transient && !recheckError.auth)) {
+          if (idleReadFault === createdFault) idleReadFault = undefined;
+        }
+        throw recheckError;
+      }
     });
     fast?.guard();
     if (missing) {
@@ -1568,6 +1601,7 @@ export async function executeMaker(rt: Runtime, initialPrice: Pricing, initialGu
       evaluateLiveMarket();
 
       let fetched: Order | undefined;
+      let laggingTrackReads = 0;
       for (let round = 0; round < 600; round++) {
         let terminalPush: Order | undefined;
         const checkedAt = now();
@@ -1625,6 +1659,10 @@ export async function executeMaker(rt: Runtime, initialPrice: Pricing, initialGu
               }
             },
             validate(o) { checkCancelRace(o); validateObserved(o); fast?.credit(o); },
+            validateLagging(o) {
+              if (fast?.hasNewerCancel(o)) throw conflict('Gate 撤单终态后出现更新的活单');
+              checkCancelRace(o);
+            },
             pushed: () => more() ? fast?.report('pending') : undefined,
             mark: markDrain, changed, settled: () => cancelSettled,
             async onLive(tradeCount) {
@@ -1664,12 +1702,28 @@ export async function executeMaker(rt: Runtime, initialPrice: Pricing, initialGu
               prefetched = undefined;
               prefetch();
             }
+            const prevCheckedTrades = checkedTrades;
             if (!fetched) {
               if (pendingTrack) await pendingTrack;
               if (trackingError) throw trackingError;
               checkedTrades = trades().length;
             }
-            const report = await readOrder(rt, 'pending', identified, fetched, () => !!cancellation || !!terminalPush, !!terminalPush, recordSettled);
+            let sawLaggingTrack = false;
+            const report = await readOrder(rt, 'pending', identified, fetched, () => !!cancellation || !!terminalPush,
+              !!terminalPush, recordSettled, o => {
+                if (fast?.hasNewerCancel(o)) throw conflict('Gate 撤单终态后出现更新的活单');
+                checkCancelRace(o);
+                sawLaggingTrack = true;
+                verified = o;
+                if (withdrawing) withdraw(withdrawReason);
+              });
+            if (sawLaggingTrack) {
+              checkedTrades = prevCheckedTrades;
+              if (++laggingTrackReads >= 5 && !withdrawing) withdraw('adverse');
+              else if (!withdrawing) await waitForFill(80);
+              continue;
+            }
+            laggingTrackReads = 0;
             recordGateCapacity(report.filled, report.average);
             if (report.terminal) final = report;
           } catch (error) {
@@ -2094,7 +2148,26 @@ export async function executeMaker(rt: Runtime, initialPrice: Pricing, initialGu
     let nextBase: Account | undefined = initialBase;
     let nextGuard: (() => void) | undefined = initialGuard;
     let lastHadFill = false;
+    let lastVerifiedDone = batchStartDone.toFixed();
     let lastWithdrawReason: WithdrawKind = 'none';
+    const tryRecoverIdleReadFailure = (error: unknown): MakerOutcome | undefined => {
+      if (!split || !book.state.job || !new D(book.state.job.done).eq(lastVerifiedDone) ||
+          !(error instanceof ReadFailure) || !error.transient || error.auth ||
+          recoveryVeto || deferredFailure || book.blocked ||
+          book.state.job.pending || book.state.job.ioc || book.state.job.pendingHedge ||
+          !matched(book.state.owned, plan.short) ||
+          readVeto(error)?.assetIssue ||
+          partialReadRisk(error, book.state.job)) {
+        return undefined;
+      }
+      if (fast?.pushFault) {
+        if (!idleReadFault || !fast.clearSyntheticIdleFault(idleReadFault)) return undefined;
+        const cleared = idleReadFault;
+        idleReadFault = undefined;
+        recordPush(cleared, '空闲核仓遇到瞬时查询异常，本批已核实无未决敞口，转入下批自动复查');
+      }
+      return { pause: true, recoverable: true, message: executionReason(error, '账户或行情读取暂时失败') };
+    };
     let lastWasEntryBounce = false;
     let preSendRetries = 0;
     let deferredReprices = 0;
@@ -2122,7 +2195,8 @@ export async function executeMaker(rt: Runtime, initialPrice: Pricing, initialGu
         }
         if (ordersPlaced >= MAKER_MAX_ORDERS_PER_BATCH || now() >= batchDeadline) {
           await settleAccountBeforeExit(false);
-          if (cooldowns) return { pause: true, message: '连续触价后已达单批上限，已核对并暂停' };
+          lastVerifiedDone = book.state.job!.done;
+          if (cooldowns) return { pause: true, recoverable: split, message: '连续触价后已达单批上限，已核对并暂停' };
           if (batchFilled.gt(0)) {
             return { pause: false, message: label + ' 本批已成交 ' + batchFilled.toFixed() + ' 股并核实，按间隔进入下一批' };
           }
@@ -2183,41 +2257,49 @@ export async function executeMaker(rt: Runtime, initialPrice: Pricing, initialGu
 
         // 原单与对冲均已核清。部分成交后并行强刷容量和实仓，两者都结束才允许进入下一张。
         let reusedBase = false;
-        let account: Account;
-        let fetchedMarket: Awaited<ReturnType<typeof readFreshMarket>>;
-        if (queuePricing && !closing && lastHadFill && link) {
-          const [fresh, prices] = await Promise.allSettled([readIdleAccount(book.state.owned), readFreshMarket()]);
-          if (fresh.status === 'rejected') throw fresh.reason;
-          if (prices.status === 'rejected') throw prices.reason;
-          fast?.guard();
-          account = fast?.restrict(fresh.value.a) ?? fresh.value.a;
-          fetchedMarket = prices.value;
-          if (split && fetchedMarket.snapshot) {
-            const risk = koruWaitRisk(adjustMarketCapacity(fetchedMarket.snapshot), plan, account, book.state.job!.done, job.startOwned);
-            if (risk) throw new PauseMaker(risk);
-          }
-          try {
-            fetchedMarket.snapshot = link.prices.latest(fetchedMarket.snapshot!, plan);
-          } catch {
-            fetchedMarket.snapshot = undefined;
-          }
-          // latest 会丢弃失效的推送，但 REST 快照可能在核仓重试期间过期。只补读一轮。
-          if (!fetchedMarket.snapshot || makerMarketExpired(fetchedMarket.snapshot, plan, now())) {
-            needPostFillProtection = true;
-            fetchedMarket = await readFreshMarket();
-          }
-        } else {
-          if (!recovering && !lastHadFill && lastWithdrawReason !== 'risk' && fast?.canReuseBase(now(), MAKER_ACCOUNT_REUSE_MAX_AGE_MS)) {
-            reusedBase = true;
-            account = fast.currentBase();
+        let account!: Account;
+        let fetchedMarket!: Awaited<ReturnType<typeof readFreshMarket>>;
+        try {
+          if (queuePricing && !closing && lastHadFill && link) {
+            const [fresh, prices] = await Promise.allSettled([readIdleAccount(book.state.owned), readFreshMarket()]);
+            if (fresh.status === 'rejected') throw fresh.reason;
+            lastVerifiedDone = book.state.job!.done;
+            if (prices.status === 'rejected') throw prices.reason;
+            fast?.guard();
+            account = fast?.restrict(fresh.value.a) ?? fresh.value.a;
+            fetchedMarket = prices.value;
+            if (split && fetchedMarket.snapshot) {
+              const risk = koruWaitRisk(adjustMarketCapacity(fetchedMarket.snapshot), plan, account, book.state.job!.done, job.startOwned);
+              if (risk) throw new PauseMaker(risk);
+            }
+            try {
+              fetchedMarket.snapshot = link.prices.latest(fetchedMarket.snapshot!, plan);
+            } catch {
+              fetchedMarket.snapshot = undefined;
+            }
+            // latest 会丢弃失效的推送，但 REST 快照可能在核仓重试期间过期。只补读一轮。
+            if (!fetchedMarket.snapshot || makerMarketExpired(fetchedMarket.snapshot, plan, now())) {
+              needPostFillProtection = true;
+              fetchedMarket = await readFreshMarket();
+            }
           } else {
-            const fresh = await readIdleAccount(book.state.owned);
-            account = fast?.restrict(fresh.a) ?? fresh.a;
+            if (!recovering && !lastHadFill && lastWithdrawReason !== 'risk' && fast?.canReuseBase(now(), MAKER_ACCOUNT_REUSE_MAX_AGE_MS)) {
+              reusedBase = true;
+              account = fast.currentBase();
+            } else {
+              const fresh = await readIdleAccount(book.state.owned);
+              lastVerifiedDone = book.state.job!.done;
+              account = fast?.restrict(fresh.a) ?? fresh.a;
+            }
+            fast?.guard();
+            fetchedMarket = recovering && link
+              ? { snapshot: await link.prices.read(market, plan, true, true), usedRest: true }
+              : await readFreshMarket();
           }
-          fast?.guard();
-          fetchedMarket = recovering && link
-            ? { snapshot: await link.prices.read(market, plan, true, true), usedRest: true }
-            : await readFreshMarket();
+        } catch (error) {
+          const recovered = tryRecoverIdleReadFailure(error);
+          if (recovered) return recovered;
+          throw error;
         }
         let snapshot = fetchedMarket.snapshot!;
         let lastWaitMarketRestAt = fetchedMarket.usedRest ? now() : 0;
@@ -2248,14 +2330,21 @@ export async function executeMaker(rt: Runtime, initialPrice: Pricing, initialGu
         let priced = reprice();
         // 若复用的基线在有挂单冻结 IM 时采样导致假保证金不足，补 1 次 REST 核实无挂单可用额。
         if (priced.kind === 'error' && priced.marginOnly && reusedBase && fast?.hasOpenOrderBase) {
-          const fresh = await readIdleAccount(book.state.owned);
-          reusedBase = false;
-          account = fast.restrict(fresh.a);
-          lastWaitAccountRestAt = now();
-          fetchedMarket = await readFreshMarket(true);
-          snapshot = fetchedMarket.snapshot!;
-          if (fetchedMarket.usedRest) lastWaitMarketRestAt = now();
-          priced = reprice();
+          try {
+            const fresh = await readIdleAccount(book.state.owned);
+            lastVerifiedDone = book.state.job!.done;
+            reusedBase = false;
+            account = fast.restrict(fresh.a);
+            lastWaitAccountRestAt = now();
+            fetchedMarket = await readFreshMarket(true);
+            snapshot = fetchedMarket.snapshot!;
+            if (fetchedMarket.usedRest) lastWaitMarketRestAt = now();
+            priced = reprice();
+          } catch (error) {
+            const recovered = tryRecoverIdleReadFailure(error);
+            if (recovered) return recovered;
+            throw error;
+          }
         }
 
         if (priced.kind === 'wait-market') {
@@ -2270,29 +2359,37 @@ export async function executeMaker(rt: Runtime, initialPrice: Pricing, initialGu
             await waitBookEvent(Math.min(500, Math.max(1, waitUntil - now())));
             if (stopBatch || disconnected || rt.stopping() || book.state.job?.status !== 'running' || (link && !fast?.streamHealthy)) break;
             fast?.guard();
-            const t = now();
-            if (fast?.canReuseBase(t, MAKER_ACCOUNT_REUSE_MAX_AGE_MS)) {
-              account = fast.currentBase();
-            } else if (!link || t - lastWaitAccountRestAt >= 500) {
-              const fresh = await readIdleAccount(book.state.owned);
-              reusedBase = false;
-              account = fast?.restrict(fresh.a) ?? fresh.a;
-              lastWaitAccountRestAt = now();
-            } else if (t - account.at >= 6000) {
-              continue;
-            }
-            const allowMarketRest = !link || now() - lastWaitMarketRestAt >= 500;
-            const nextMarket = await readFreshMarket(allowMarketRest);
-            if (!nextMarket.snapshot) continue;
-            if (nextMarket.usedRest) lastWaitMarketRestAt = now();
-            snapshot = nextMarket.snapshot;
-            priced = reprice();
-            if (priced.kind === 'error' && priced.marginOnly && reusedBase && fast?.hasOpenOrderBase && (!link || now() - lastWaitAccountRestAt >= 500)) {
-              const fresh = await readIdleAccount(book.state.owned);
-              reusedBase = false;
-              account = fast.restrict(fresh.a);
-              lastWaitAccountRestAt = now();
+            try {
+              const t = now();
+              if (fast?.canReuseBase(t, MAKER_ACCOUNT_REUSE_MAX_AGE_MS)) {
+                account = fast.currentBase();
+              } else if (!link || t - lastWaitAccountRestAt >= 500) {
+                const fresh = await readIdleAccount(book.state.owned);
+                lastVerifiedDone = book.state.job!.done;
+                reusedBase = false;
+                account = fast?.restrict(fresh.a) ?? fresh.a;
+                lastWaitAccountRestAt = now();
+              } else if (t - account.at >= 6000) {
+                continue;
+              }
+              const allowMarketRest = !link || now() - lastWaitMarketRestAt >= 500;
+              const nextMarket = await readFreshMarket(allowMarketRest);
+              if (!nextMarket.snapshot) continue;
+              if (nextMarket.usedRest) lastWaitMarketRestAt = now();
+              snapshot = nextMarket.snapshot;
               priced = reprice();
+              if (priced.kind === 'error' && priced.marginOnly && reusedBase && fast?.hasOpenOrderBase && (!link || now() - lastWaitAccountRestAt >= 500)) {
+                const fresh = await readIdleAccount(book.state.owned);
+                lastVerifiedDone = book.state.job!.done;
+                reusedBase = false;
+                account = fast.restrict(fresh.a);
+                lastWaitAccountRestAt = now();
+                priced = reprice();
+              }
+            } catch (error) {
+              const recovered = tryRecoverIdleReadFailure(error);
+              if (recovered) return recovered;
+              throw error;
             }
           }
           if (interrupted()) continue;
@@ -2302,7 +2399,8 @@ export async function executeMaker(rt: Runtime, initialPrice: Pricing, initialGu
           }
           if (priced.kind === 'wait-market') {
             await settleAccountBeforeExit(false);
-            if (cooldowns) return { pause: true, message: '连续触价后盘口仍未达挂单条件，已核对并暂停' };
+            lastVerifiedDone = book.state.job!.done;
+            if (cooldowns) return { pause: true, recoverable: split, message: '连续触价后盘口仍未达挂单条件，已核对并暂停' };
             if (batchFilled.gt(0)) {
               return { pause: false, message: label + ' 本批已成交 ' + batchFilled.toFixed() + ' 股，余量按间隔进入下一批' };
             }
@@ -2471,12 +2569,15 @@ export async function executeMaker(rt: Runtime, initialPrice: Pricing, initialGu
           }
           if (clean) {
             await settleAccountBeforeExit(false);
+            lastVerifiedDone = book.state.job!.done;
             const msg = cause?.kind === 'pause'
               ? cause.message
               : cause?.kind === 'reprice'
                 ? label + ' 盘口持续波动，临发校验未通过，已核对并暂停'
                 : error.message;
-            return { pause: true, message: msg };
+            const marketRecoverable = split && !interrupted() && !stopBatch &&
+              ((cause?.kind === 'reprice' && Boolean(cause.marketOnly)) || (error instanceof PauseMaker && error.marketMiss));
+            return { pause: true, recoverable: marketRecoverable, message: msg };
           }
         }
         throw error;
@@ -2550,8 +2651,10 @@ export async function executeMaker(rt: Runtime, initialPrice: Pricing, initialGu
           continue;
         }
         await settleAccountBeforeExit(false);
+        lastVerifiedDone = book.state.job!.done;
         return {
           pause: true,
+          recoverable: split && entryBounce && postOnlyBounce,
           message: entryBounce
             ? (postOnlyBounce
               ? 'Gate ' + label + ' 连续触价拒单' + codeNote + '，已核对并暂停，请检查盘口'

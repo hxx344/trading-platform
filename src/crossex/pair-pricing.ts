@@ -10,6 +10,8 @@ import {
   baseCoinOf,
   closeOrderSide,
   fxRateForCoin,
+  isLegacyVenue,
+  legacyKoruSymbol,
   openOrderSide,
   quoteCoinOf,
   resolveMakerLeg,
@@ -684,4 +686,108 @@ export function computePairPricing(
     else marketIssue(result, spreadIssue);
   }
   return result;
+}
+
+/** 盘口暂时缺失或时间差超限时，独立校验通用等量分批开仓的规则、杠杆、风险档位、容量与剩余保证金否决项。 */
+export function pairWaitRisk(
+  market: Market,
+  plan: Plan,
+  account: Account | null,
+  ownedMap: Readonly<Record<string, string>>,
+  done: string,
+  partial?: { available?: string; risks: Account['risks']; risksBySymbol?: Account['risksBySymbol'] },
+): string | undefined {
+  const pair = resolvePair(plan);
+  const { legA, legB } = pair;
+  const { gate: qA, short: qB } = market;
+  if (qA.venue !== legA.venue || qB.venue !== legB.venue || !qA.mark || !qB.mark || !qA.rule || !qB.rule ||
+      [qA, qB].some(q => q.halted || (q.error && !q.bookUnavailable) || (q.capacityError && !q.capacityUnavailable))) {
+    return '行情或合约规则不可用，请核对';
+  }
+  const makerLeg = resolveMakerLeg(plan);
+  const qMaker = makerLeg === 'A' ? qA : qB;
+  if (plan.mode === 'rpi' && qMaker.rule?.supportRpi !== true) return '挂单腿未确认支持 RPI';
+  const quoteCoinA = quoteCoinOf(legA.symbol), quoteCoinB = quoteCoinOf(legB.symbol);
+  const fxAStr = fxRateForCoin(quoteCoinA, account?.assetPrices);
+  const fxBStr = fxRateForCoin(quoteCoinB, account?.assetPrices);
+  if (account ? (!fxAStr || !fxBStr) : ((quoteCoinA && quoteCoinA !== 'USDT') || (quoteCoinB && quoteCoinB !== 'USDT'))) {
+    return '缺少计价币折 USD 实时估值，请核对';
+  }
+  const effFxA = new D(fxAStr ?? '1'), effFxB = new D(fxBStr ?? '1');
+  const remaining = new D(plan.qty).minus(done);
+  const slice = new D(plan.slice);
+  const step = pairStep(pair, qA.rule.step, qB.rule.step);
+  if (!remaining.gt(0) || !slice.gt(0) || !remaining.mod(step).isZero() || !slice.mod(step).isZero()) {
+    return `每批与剩余主腿数量须为 ${step} 的正整数倍`;
+  }
+  if (account) {
+    if (account.openOrders.length) return '仍有未完成委托';
+    if (account.openBlocked) return account.openBlocked;
+    const liveLevA = accountLevFor(account, legA.symbol), liveLevB = accountLevFor(account, legB.symbol);
+    const planLevA = plan.legALeverage ?? plan.gateLeverage, planLevB = plan.legBLeverage ?? plan.shortLeverage;
+    if (!liveLevA || !liveLevB || !new D(liveLevA).eq(planLevA) || !new D(liveLevB).eq(planLevB)) {
+      return '实际杠杆已变化，请重新预览';
+    }
+    if (qA.rule.supportCross === false && quoteCoinA && quoteCoinA !== 'USDT' &&
+        account.assetCoins?.length && !account.assetCoins.includes(quoteCoinA)) {
+      return `${legA.venue} 仅支持逐仓模式，账户未检测到对应保证金币种 ${quoteCoinA}`;
+    }
+    if (qB.rule.supportCross === false && quoteCoinB && quoteCoinB !== 'USDT' &&
+        account.assetCoins?.length && !account.assetCoins.includes(quoteCoinB)) {
+      return `${legB.venue} 仅支持逐仓模式，账户未检测到对应保证金币种 ${quoteCoinB}`;
+    }
+  }
+  const remainingB = computeLegBTargetQty(pair, remaining, new D(qA.mark), new D(qB.mark), effFxA, effFxB, qB.rule.step);
+  const sideA = openOrderSide(legA.side), sideB = openOrderSide(legB.side);
+  const levA = account ? (accountLevFor(account, legA.symbol) ?? plan.legALeverage ?? plan.gateLeverage) : (plan.legALeverage ?? plan.gateLeverage);
+  const levB = account ? (accountLevFor(account, legB.symbol) ?? plan.legBLeverage ?? plan.shortLeverage) : (plan.legBLeverage ?? plan.shortLeverage);
+  const partialTierA = partial?.risksBySymbol?.[legA.symbol] ??
+    (isLegacyVenue(legA.venue) && legA.symbol === legacyKoruSymbol(legA.venue) ? partial?.risks[legA.venue] : undefined);
+  const partialTierB = partial?.risksBySymbol?.[legB.symbol] ??
+    (isLegacyVenue(legB.venue) && legB.symbol === legacyKoruSymbol(legB.venue) ? partial?.risks[legB.venue] : undefined);
+  const tiersA = (account ? accountRisksFor(account, legA.symbol) : undefined) ?? partialTierA ?? qA.rule.tiers;
+  const tiersB = (account ? accountRisksFor(account, legB.symbol) : undefined) ?? partialTierB ?? qB.rule.tiers;
+  const existingA = new D(ownedMap[legA.symbol] ?? '0').abs();
+  const existingB = new D(ownedMap[legB.symbol] ?? '0').abs();
+  const posMaxA = account && existingA.gt(0) ? accountMaxLevFor(account, legA.symbol) : undefined;
+  const posMaxB = account && existingB.gt(0) ? accountMaxLevFor(account, legB.symbol) : undefined;
+  if (posMaxA === null || posMaxB === null) return '持仓杠杆上限无效，请刷新后核对';
+  const refA = (isMakerMode(plan.mode) && makerLeg === 'A' ? (sideA === 'BUY' ? qA.bid : qA.ask) : (sideA === 'BUY' ? qA.ask : qA.bid)) ?? qA.mark;
+  const refB = (isMakerMode(plan.mode) && makerLeg === 'B' ? (sideB === 'BUY' ? qB.bid : qB.ask) : (sideB === 'BUY' ? qB.ask : qB.bid)) ?? qB.mark;
+  const limPxA = D.max(refA, qA.mark);
+  const limPxB = D.max(refB, qB.mark);
+  const worstPxA = D.max(qA.mark, limPxA, sideA === 'SELL' ? (qA.bid ?? '0') : '0');
+  const worstPxB = D.max(qB.mark, limPxB, sideB === 'SELL' ? (qB.bid ?? '0') : '0');
+  const totalNotA = existingA.plus(remaining).times(qA.mark).times(effFxA);
+  const totalNotB = existingB.plus(remainingB).times(qB.mark).times(effFxB);
+  const mA = legMargin(totalNotA, remaining.times(qA.mark).times(effFxA), remaining.times(limPxA).times(effFxA), levA, tiersA, posMaxA);
+  const mB = legMargin(totalNotB, remainingB.times(qB.mark).times(effFxB), remainingB.times(limPxB).times(effFxB), levB, tiersB, posMaxB);
+  if (!mA || !mB) return '总仓位超出风险档位或杠杆无效';
+  const worstTierA = pickTierForNotional(tiersA, existingA.times(qA.mark).plus(remaining.times(worstPxA)).times(effFxA));
+  const worstTierB = pickTierForNotional(tiersB, existingB.times(qB.mark).plus(remainingB.times(worstPxB)).times(effFxB));
+  if (!worstTierA || new D(levA).gt(D.min(mA.maxLeverage, worstTierA.maxLeverage)) ||
+      !worstTierB || new D(levB).gt(D.min(mB.maxLeverage, worstTierB.maxLeverage))) {
+    return '杠杆超过当前档位上限，请先调低杠杆';
+  }
+  if (qA.capacity !== null && remaining.times(worstPxA).times(effFxA).gt(qA.capacity)) {
+    return `${legA.venue} 可开额度不足（剩余 ${qA.capacity}）`;
+  }
+  if (qB.capacity !== null && remainingB.times(worstPxB).times(effFxB).gt(qB.capacity)) {
+    return `${legB.venue} 可开额度不足（剩余 ${qB.capacity}）`;
+  }
+  const needA = requiredMarginForGenericLeg({
+    side: sideA, markUsd: new D(qA.mark).times(effFxA), limitUsd: limPxA.times(effFxA),
+    shares: remaining, held: existingA, leverage: new D(levA), tiers: tiersA, feeBps: plan.feeBps,
+  });
+  const needB = requiredMarginForGenericLeg({
+    side: sideB, markUsd: new D(qB.mark).times(effFxB), limitUsd: limPxB.times(effFxB),
+    shares: remainingB, held: existingB, leverage: new D(levB), tiers: tiersB, feeBps: plan.feeBps,
+  });
+  if (!needA || !needB) return '无法核实已有仓位或计划仓位的保证金档位';
+  const reqMargin = needA.plus(needB);
+  const rawBudget = account?.available ?? partial?.available ?? null;
+  if (rawBudget === null ? account !== null : new D(rawBudget).lt(reqMargin)) {
+    return `可用保证金不足（含剩余计划、手续费与最坏浮亏）：需约 ${reqMargin.toFixed(2)}，当前 ${new D(rawBudget ?? '0').toFixed(2)}`;
+  }
+  return undefined;
 }

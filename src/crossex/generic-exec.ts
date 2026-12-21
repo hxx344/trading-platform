@@ -22,7 +22,7 @@ import {
   intentSymbol,
   koreaPair,
   isLegacyKoruPair,
-  splitKoruOpen,
+  splitOpenPlan,
   openOrderSide,
   ownedQtyFor,
   ownedSymbolMap,
@@ -38,6 +38,7 @@ import {
   computeLegBTargetQty,
   computePairPricing,
   estimatePairBatchUsd,
+  pairWaitRisk,
   pickTierForNotional,
   qtyForPairAmount,
   requiredMarginForGenericLeg,
@@ -213,7 +214,9 @@ async function resolvePendingOrder(
           });
           return order;
         }
-        validateReport(book, order, 'pending', { cancelLaggingOpen: !!korea });
+        validateReport(book, order, 'pending', {
+          cancelLaggingOpen: !!korea || Boolean(book.state.job && isMakerMode(book.state.job.plan.mode)),
+        });
       }
       const partial = Boolean(korea && book.evidence.pendingPositive);
       const stopNow = partial || Boolean(opts?.cancelNow)
@@ -318,7 +321,7 @@ async function submitAndWait(
     if (error instanceof OrderRejected) {
       await runtime.reads.settle(intent.text, () => {
         if (book.evidence.orderEvidence || book.evidence.pendingId || book.evidence.pendingPositive ||
-            (book.evidence.pendingAliases?.length && splitKoruOpen(book.state.job!.plan) && isGenericFirstText(intent.text))) {
+            (book.evidence.pendingAliases?.length && splitOpenPlan(book.state.job!.plan) && isGenericFirstText(intent.text))) {
           throw conflict('委托拒绝与已见证据不符，保留原号');
         }
         book.update(s => {
@@ -394,7 +397,7 @@ export async function executePairBatch(runtime: Runtime): Promise<{ retryAfterMs
   const opening = job.plan.action === 'open';
   const closing = !opening;
   const legacyPair = isLegacyKoruPair(pair);
-  const waitForMarket = (reason: string, settled = false) => legacyPair && !notRunning() &&
+  const waitForMarket = (reason: string, settled = false) => splitOpenPlan(job.plan) && !notRunning() &&
     waitForOpen(runtime, job, entryFence, reason, settled);
   const korea = koreaPair(pair);
   let detach: (() => void) | undefined;
@@ -429,7 +432,7 @@ export async function executePairBatch(runtime: Runtime): Promise<{ retryAfterMs
         initialVersion = initialLink?.version;
       }
       api = client();
-      [freshMarket, account] = await readBatchInputs(job, readPairMarket(), api.account(undefined, openReadCheck(runtime)));
+      [freshMarket, account] = await readBatchInputs(job, readPairMarket(), api.account(undefined, openReadCheck(runtime)), book.state);
     } catch (error) {
       if (error instanceof ReadFailure && error.transient && waitForMarket(executionReason(error, '账户或行情读取暂时失败'))) return {};
       if (book.state.job?.id === jobId) {
@@ -520,8 +523,11 @@ export async function executePairBatch(runtime: Runtime): Promise<{ retryAfterMs
       return book.state.job?.status === 'running' ? { retryAfterMs: job.plan.intervalSec * 1000 } : {};
     }
     if (pricing.errors.length || !pricing.gateLimit || !pricing.shortLimit) {
-      const risk = splitKoruOpen(plan) && onlyMarketIssues(pricing)
-        ? koruWaitRisk(freshMarket, plan, account, job.done, job.startOwned) : undefined;
+      const risk = splitOpenPlan(plan) && onlyMarketIssues(pricing)
+        ? (legacyPair
+          ? koruWaitRisk(freshMarket, plan, account, job.done, job.startOwned)
+          : pairWaitRisk(freshMarket, plan, account, ownedMap, job.done))
+        : undefined;
       if (!risk && onlyMarketIssues(pricing) && waitForMarket(pricing.errors[0])) return {};
       book.update(s => {
         s.inBatch = false;
@@ -634,7 +640,7 @@ export async function executePairBatch(runtime: Runtime): Promise<{ retryAfterMs
     }
     let orderFirst: Order;
     let quoteExpired = false;
-    const receipts: MakerReceipts | undefined = splitKoruOpen(job.plan) ? {} : undefined;
+    const receipts: MakerReceipts | undefined = makerMode && splitOpenPlan(job.plan) ? {} : undefined;
     try {
       orderFirst = await submitAndWait(runtime, intentFirst, () => {
         if (notRunning() || streamLost || (link && (link !== initialLink || runtime.link !== link ||
@@ -675,7 +681,7 @@ export async function executePairBatch(runtime: Runtime): Promise<{ retryAfterMs
       if (error instanceof OrderRejected && !book.state.job?.pending) {
         book.update(s => {
           const stopped = wantStopped();
-          const paused = s.job!.status === 'paused' || stopSignal || splitKoruOpen(job.plan) || isFatalOrderRejection(error.message);
+          const paused = s.job!.status === 'paused' || stopSignal || splitOpenPlan(job.plan) || isFatalOrderRejection(error.message);
           const nextStatus = stopped ? 'stopped' : paused ? 'paused' : 'running';
           s.inBatch = false;
           s.job!.status = nextStatus;
@@ -974,6 +980,7 @@ export async function executePairBatch(runtime: Runtime): Promise<{ retryAfterMs
           : `${firstLabel} 成交 ${orderFirst.filled}，${secondLabel} 成交 ${orderSecond.filled}/${intentSecond.qty}，请核对持仓或用一键对齐`;
         s.job!.nextAt = null;
       } else if (doneAfter.gte(job.plan.qty) || bothFlatAfterClose) {
+        delete s.job!.openRetry;
         s.job!.status = 'completed';
         s.job!.message = '双腿计划已完成并核对一致';
         s.job!.nextAt = null;
@@ -986,6 +993,7 @@ export async function executePairBatch(runtime: Runtime): Promise<{ retryAfterMs
         s.job!.message = streamLost ? 'WS 中断，本批对冲已核实，后续批次已暂停' : `本批已完成（${firstLabel} ${orderFirst.filled} / ${secondLabel} ${orderSecond.filled}），任务已暂停`;
         s.job!.nextAt = null;
       } else {
+        delete s.job!.openRetry;
         s.job!.status = 'running';
         s.job!.message = `本批已完成（${firstLabel} ${orderFirst.filled} / ${secondLabel} ${orderSecond.filled}），等待下一批`;
         s.job!.nextAt = now() + job.plan.intervalSec * 1000;

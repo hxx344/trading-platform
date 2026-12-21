@@ -135,6 +135,12 @@ export function splitKoruOpen(plan: Plan) {
     isLegacyKoruPair(resolvePair(plan)) && new D(plan.qty).gt(plan.slice);
 }
 
+export function splitOpenPlan(plan: Plan) {
+  const pair = resolvePair(plan);
+  return plan.action === 'open' && !plan.dividendMandate && !plan.korea &&
+    pair.ratioMode === 'qty' && isTradingPair(pair) && new D(plan.qty).gt(plan.slice);
+}
+
 export function isLegacyKoruPair(pair: PairConfig): boolean {
   try {
     return pair.legA.venue === 'GATE'

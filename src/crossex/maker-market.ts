@@ -4,7 +4,7 @@ import { isRecord } from '../live/http.ts';
 import Decimal from '../vendor/decimal.mjs';
 import { needsBookSpec } from './book-spec.ts';
 import { bookDepth, InvalidOpenProtection, type Book, type Market, type MarketFeed, type Quote } from './market.ts';
-import { isLegacyKoruPair, legacyKoruSymbol, parseSymbolInfo, resolvePair, splitKoruOpen } from './pair.ts';
+import { isLegacyKoruPair, legacyKoruSymbol, parseSymbolInfo, resolvePair, splitOpenPlan } from './pair.ts';
 import { freshHedgeQuote } from './pricing.ts';
 import { koruTicker } from './koru-ticker.ts';
 import { isTradingVenue, usesQueuePricing, type LegacyVenue, type Plan, type Venue } from './types.ts';
@@ -229,19 +229,19 @@ export function executionPrices(
         if (forceProtection || !protection || keyOf(protection.gate) !== pair.legA.symbol || keyOf(protection.short) !== pair.legB.symbol || [protection.gate, protection.short].some(q =>
           Date.now() - q.ruleAt >= 15_000 || (opening && Date.now() - q.capacityAt >= 2500))) {
           refreshed = await protectFn().catch(error => {
-            if (error instanceof InvalidOpenProtection && splitKoruOpen(plan)) throw error;
+            if (error instanceof InvalidOpenProtection && splitOpenPlan(plan)) throw error;
             return undefined;
           });
         }
         // A partial protection read can veto a cached quote, never refresh its TTL.
         const partial = refreshed?.gate.capacityUnavailable || refreshed?.short.capacityUnavailable;
         if (refreshed && !partial && ticket === generation) protection = refreshed;
-        if (refreshed && ticket !== generation && splitKoruOpen(plan)) {
+        if (refreshed && ticket !== generation && splitOpenPlan(plan)) {
           throw new InvalidOpenProtection('保护数据刷新期间已变更，请核对开仓限制');
         }
         const gate = quote(protection?.gate, opening), short = quote(protection?.short, opening);
         if (gate && short && keyOf(gate) === pair.legA.symbol && keyOf(short) === pair.legB.symbol) {
-          if (partial && refreshed && splitKoruOpen(plan)) {
+          if (partial && refreshed && splitOpenPlan(plan)) {
             checkProtection(gate, refreshed.gate, pair.legA.symbol);
             checkProtection(short, refreshed.short, pair.legB.symbol);
           }
@@ -254,7 +254,7 @@ export function executionPrices(
       const full = (!isLegacyKoruPair(pair) && feed.readPair)
         ? await feed.readPair(pair, true)
         : await feed.read(plan.short, true);
-      const snapshot = refreshed && splitKoruOpen(plan) ? {
+      const snapshot = refreshed && splitOpenPlan(plan) ? {
         gate: restrictFallback(full.gate, refreshed.gate, pair.legA.symbol),
         short: restrictFallback(full.short, refreshed.short, pair.legB.symbol),
       } : full;

@@ -18,7 +18,17 @@ export type MakerLink = Awaited<ReturnType<Open>> & {
   lastGroup: Order[];
   idleAssetIssue?: AssetNotice;
   assetFeed?: AssetFeed;
-  verified?: { version: number; positions: Partial<Record<LegacyVenue, [string, string]>> };
+  idleAvailable?: { at: number; value: string };
+  verified?: {
+    version: number;
+    positions: Partial<Record<LegacyVenue, [string, string]>>;
+    quantities?: Record<LegacyVenue, string>;
+    leverage?: Record<LegacyVenue, string>;
+    base?: Account;
+    singleUsdt?: boolean;
+    settledOrders?: Order[];
+    uid?: string;
+  };
   notify?: PrivatePush;
   remember?: (order: Order, trades: PendingEvidence['pendingTrades']) => void;
   checkTerminal?: (slot: Slot, order: Order) => void;
@@ -38,6 +48,20 @@ export function verifyReconnectedPositions(link: MakerLink, account: Account) {
       throw conflict('重连后 ' + venue + ' 持仓编号或创建时间已变化或缺失，请核实归属');
     }
   }
+}
+
+export function recordVerifiedIdleLink(link: MakerLink, account: Account, owned: Record<LegacyVenue, string>, settled?: readonly Order[]) {
+  const currentMeta = makerBase(account);
+  link.verified = {
+    version: link.version,
+    positions: { ...link.verified?.positions, ...currentMeta?.positions },
+    quantities: { ...owned },
+    leverage: { ...account.leverage },
+    base: { ...account, openOrders: [] },
+    singleUsdt: Boolean(currentMeta?.singleUsdt),
+    settledOrders: settled ? [...settled] : link.verified?.settledOrders,
+    uid: account.uid,
+  };
 }
 
 function inspectPrimaryPush(row: Row) {
@@ -192,7 +216,7 @@ function observeAsset(prior: AssetNotice | undefined, issue: Pick<AssetNotice, '
   return { at: prior.at, retryable: false, reason: prior.reason + '，随后于 ' + new Date(at).toISOString() + ' 收到' + issue.reason };
 }
 
-export async function connectMaker(open: Open, job: string, binding: string, auditUid?: string, prior?: MakerLink): Promise<MakerLink> {
+export async function connectMaker(open: Open, job: string, binding: string, auditUid?: string, prior?: MakerLink, clock = Date.now): Promise<MakerLink> {
   let link: MakerLink | undefined;
   const assetFeed = auditUid ? prior?.assetFeed ?? { pending: new Map<string, AssetEvidence>(), zeros: new Map<string, string>(),
     limits: new Map<string, AssetEvidence>(), version: 0, pooled: false } : undefined;
@@ -213,7 +237,11 @@ export async function connectMaker(open: Open, job: string, binding: string, aud
         if (link) link.idleAssetIssue = observeAsset(link.idleAssetIssue ?? assetFeed.gap, issue);
         else earlyAsset = observeAsset(earlyAsset ?? assetFeed.gap, issue);
       }
+      if (link) link.version++;
+      else earlyUpdates++;
+      return;
     }
+    if (link && !link.idleAssetIssue && isHarmlessIdlePush(link, channel, row, at, clock())) return;
     if (link) link.version++;
     else earlyUpdates++;
   }, () => { link?.prices.close(); link?.lost?.(); }).catch(() => {
@@ -309,6 +337,62 @@ function margin(row: Row, at: number, base: Account): Margin | null {
   } catch {
     return null;
   }
+}
+
+function isHarmlessIdlePush(link: MakerLink, channel: string, row: Row, at: number, now = Date.now()): boolean {
+  const v = link.verified;
+  if (!v || row.attribute === 'ADL' || !cleanMakerFields(row)) return false;
+  if (typeof row.user_id === 'string' && v.uid && row.user_id !== v.uid) return false;
+  if (!Number.isSafeInteger(at) || at <= 0 || at > now + 1000 || now - at >= 6000) return false;
+  if (channel === 'asset') {
+    if (!v.base || !v.singleUsdt) return false;
+    const inspected = inspectPrimaryPush(row);
+    if (inspected.issue) return false;
+    const m = margin(row, at, v.base);
+    if (!m) return false;
+    const tight = inspected.available ? D.min(m.available, inspected.available).toFixed() : m.available;
+    const prev = link.idleAvailable && now - link.idleAvailable.at < 6000 ? link.idleAvailable.value : tight;
+    link.idleAvailable = { at, value: D.min(prev, tight).toFixed() };
+    return true;
+  }
+  if (channel === 'position') {
+    const venue = venues.find(k => row.symbol === legacyKoruSymbol(k));
+    if (!venue || !v.quantities || !v.leverage) return false;
+    try {
+      if (row.margin_mode !== 'CROSS' || row.position_side !== 'NONE' ||
+          (row.position_mode != null && row.position_mode !== 'SINGLE') ||
+          (row.exchange_type != null && row.exchange_type !== venue) ||
+          (row.business_type != null && row.business_type !== 'FUTURE') ||
+          !decimal(row.isolated_margin).isZero()) return false;
+      const lev = v.leverage[venue];
+      if (!lev || !decimal(row.leverage).eq(lev) || decimal(row.max_leverage).lt(lev)) return false;
+      const qty = decimal(row.position_qty);
+      if (!qty.eq(v.quantities[venue])) return false;
+      const updateAt = stamp(row.update_time);
+      const created = String(stamp(row.create_time));
+      if (Number(created) > updateAt || updateAt > now + 1000 || now - updateAt >= 6000) return false;
+      if (qty.isZero()) return decimal(row.position_value).isZero();
+      const id = v.positions[venue];
+      return typeof row.position_id === 'string' && Boolean(id?.[0] && id[1]) &&
+        row.position_id === id![0] && created === id![1];
+    } catch {
+      return false;
+    }
+  }
+  if (channel === 'order') {
+    if (typeof row.order_id !== 'string' || !v.uid) return false;
+    const pool = v.settledOrders?.length ? [...link.lastGroup, ...v.settledOrders] : link.lastGroup;
+    const known = pool.find(o => o.id === row.order_id && o.terminal && row.symbol === intentSymbol(o) && row.side === o.side);
+    if (!known) return false;
+    try {
+      const past = pushedOrder(row, { uid: v.uid, intent: known, orderId: known.id, record() {} });
+      return cleanMakerReport(past) && past.terminal && sameTerminal(past, known) &&
+        past.at >= known.at - FULL_FILL_TIME_SKEW_MS && past.at <= Math.max(known.at, now) + 1000;
+    } catch {
+      return false;
+    }
+  }
+  return false;
 }
 
 export function makerState(link: MakerLink, book: Book, initialBase: Account, signal: () => void, lost: () => void) {
@@ -722,6 +806,12 @@ export function makerState(link: MakerLink, book: Book, initialBase: Account, si
         }
         const ev = slot === 'pending' ? book.evidence : book.iocEvidence;
         if (!book.blocked && ev && !ev.pendingConflict && order.at === prior.at) return false;
+        if (slot === 'pending' && ev?.pendingPositive && !book.blocked && !ev.pendingConflict &&
+            !protocolVeto && cleanMakerReport(order) && book.state.pendingAt && order.at >= book.state.pendingAt - 1000) {
+          validateReport(book, order, slot, { cancelLaggingOpen: true });
+          invalidate(false);
+          return false;
+        }
         validateReport(book, order, slot);
       } else {
         validateReport(book, order, slot);
@@ -734,6 +824,24 @@ export function makerState(link: MakerLink, book: Book, initialBase: Account, si
         if (fullFilled) throw new PushProblem(order.venue + ' 满成推送时间偏移超限');
       }
     } else {
+      if (!order.terminal && prior) {
+        if ((order.at > prior.at && new D(order.filled).lt(prior.filled)) ||
+            (order.at < prior.at && new D(order.filled).gt(prior.filled)) ||
+            (order.at === prior.at && new D(order.filled).eq(prior.filled) &&
+              prior.average !== null && order.average !== null && !sameDecimal(order.average, prior.average))) {
+          throw new PushProblem(order.venue + ' 活单成交进度或均价与已见推送冲突');
+        }
+      }
+      const ev = slot === 'pending' ? book.evidence : book.iocEvidence;
+      const cancelled = cancellations.get(order.text);
+      if (slot === 'pending' && !order.terminal && ev?.pendingPositive && !book.blocked && !ev.pendingConflict &&
+          !protocolVeto && cleanMakerReport(order) && (!cancelled || order.at <= cancelled.at) &&
+          book.state.pendingAt && order.at >= book.state.pendingAt - 1000 &&
+          (new D(order.filled).lt(D.max(prior?.filled ?? '0', ev.pendingFill)) || order.at < Math.max(prior?.at ?? 0, ev.pendingUpdate))) {
+        validateReport(book, order, slot, { cancelLaggingOpen: true });
+        invalidate(false);
+        return false;
+      }
       validateReport(book, order, slot);
     }
     const covered = reports.get(order.text)?.trades;
@@ -1122,6 +1230,10 @@ export function makerState(link: MakerLink, book: Book, initialBase: Account, si
       const prior = cancellations.get(text) ?? reports.get(text)?.order;
       return prior?.terminal && prior.status === 'CANCELLED' && prior.filled === '0' ? prior.at : undefined;
     },
+    hasNewerCancel(order: Order) {
+      const prior = cancellations.get(order.text) ?? reports.get(order.text)?.order;
+      return Boolean(prior && prior.status === 'CANCELLED' && order.at > prior.at);
+    },
     beginOrder, endOrder, resetBase, canReuseBase, trackingAccount, available,
     currentBase: () => restrict(base),
     get hasOpenOrderBase() { return baseHasOpenOrder; },
@@ -1174,6 +1286,18 @@ export function makerState(link: MakerLink, book: Book, initialBase: Account, si
       fault = undefined;
       recovered = true;
       revision++;
+    },
+    clearSyntheticIdleFault(expected: PushFault) {
+      const unresolvedAlias = [...aliases].some(id => !settledOrders.has(id) && !book.state.job?.lastOrders.some(o => o.id === id));
+      if (!expected.late || !('lookupId' in expected.late) || fault !== expected ||
+          protocolVeto || currentMaker || streamDisabled || !link.ws.alive || unresolvedAlias ||
+          external || changedPosition || terminalDispute || blockedByRead || uncertainOrigin) {
+        return false;
+      }
+      fault = undefined;
+      orderDisabled = true;
+      revision++;
+      return true;
     },
     rebind(next: MakerLink) {
       if (currentMaker || streamDisabled || external || changedPosition || blockedByRead || !canReconnect(link.ws) ||
@@ -1288,7 +1412,23 @@ export function makerState(link: MakerLink, book: Book, initialBase: Account, si
     },
     close() {
       link.inspectList = undefined;
-      link.verified = { version: link.version, positions: { ...identities } };
+      const currentBase = restrict(base);
+      link.idleAvailable = undefined;
+      const cleanIdle = !streamDisabled && !fault && !protocolVeto && !external &&
+        !changedPosition && !terminalDispute && !blockedByRead && !uncertainOrigin;
+      link.verified = cleanIdle ? {
+        version: link.version,
+        positions: { ...identities },
+        quantities: { ...book.state.owned },
+        leverage: { ...currentBase.leverage },
+        base: currentBase,
+        singleUsdt: Boolean(meta?.singleUsdt),
+        settledOrders: [...settledOrders.values(), ...(book.state.job?.lastOrders ?? [])],
+        uid: currentBase.uid,
+      } : {
+        version: link.version,
+        positions: { ...identities },
+      };
       link.notify = undefined; link.lost = undefined; link.remember = undefined; link.checkTerminal = undefined;
       invalidate();
     },

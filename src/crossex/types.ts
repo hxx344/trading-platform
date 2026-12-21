@@ -440,7 +440,11 @@ export interface CrossExClient {
   adlOrders?(from: number, to: number): Promise<AdlOrder[]>;
   adlDetail?(orderId: string): Promise<AdlOrder>;
   adlAccount?(): Promise<AdlSnapshot>;
-  account(watch?: ReadWatch, expected?: { owned: Record<LegacyVenue, string>; plan: Plan }): Promise<Account>;
+  account(watch?: ReadWatch, expected?: {
+    owned: Record<LegacyVenue, string>;
+    ownedBySymbol?: Record<string, string>;
+    plan: Plan;
+  }): Promise<Account>;
   history(watch?: ReadWatch): Promise<{
     orders: Order[];
     trades: Trade[];

@@ -39,6 +39,7 @@ function merge(book: Book, slot: Slot, rows: readonly Observation[], readDelta =
   }
   const trades = { ...old.pendingTrades };
   let latest = old.pendingUpdate, floor = new D(old.pendingFill);
+  let latestOrder = old.pendingOrderUpdate ?? 0, latestOrderFill = old.pendingOrderFill ?? '0';
   let positive = old.pendingPositive, disputed = old.pendingConflict, changed = false;
   // Two plausible exchange IDs in the first window cannot be resolved by picking
   // whichever one later returns a cancellation. Neither can supply a trusted size.
@@ -62,6 +63,11 @@ function merge(book: Book, slot: Slot, rows: readonly Observation[], readDelta =
     }
     if (!row.tradeId) {
       if (row.filled) floor = D.max(floor, row.filled);
+      if (row.at && Number.isSafeInteger(row.at) && row.filled !== undefined &&
+          (row.at > latestOrder || (row.at === latestOrder && new D(row.filled).gt(latestOrderFill)))) {
+        latestOrder = row.at;
+        latestOrderFill = new D(row.filled).toFixed();
+      }
       continue;
     }
     const key = 'trade-' + row.tradeId;
@@ -83,7 +89,8 @@ function merge(book: Book, slot: Slot, rows: readonly Observation[], readDelta =
     else floor = D.max(floor, total);
   }
   const next: PendingEvidence = {
-    pendingId, pendingFill: floor.toFixed(), pendingUpdate: latest, pendingPositive: positive,
+    pendingId, pendingFill: floor.toFixed(), pendingUpdate: latest,
+    pendingOrderUpdate: latestOrder, pendingOrderFill: latestOrderFill, pendingPositive: positive,
     pendingConflict: disputed, pendingIdentityConflict: identityConflict, pendingTrades: trades,
     pendingAliases: pendingId ? [] : buffered,
     orderEvidence: old.orderEvidence || rows.length > 0 || disputed,
@@ -92,6 +99,7 @@ function merge(book: Book, slot: Slot, rows: readonly Observation[], readDelta =
   if (buffered.length !== (old.pendingAliases?.length ?? 0) || readDelta || changed ||
       next.orderEvidence !== old.orderEvidence || (identityConflict && !old.pendingIdentityConflict) ||
       pendingId !== old.pendingId || latest !== old.pendingUpdate ||
+      latestOrder !== (old.pendingOrderUpdate ?? 0) || latestOrderFill !== (old.pendingOrderFill ?? '0') ||
       positive !== old.pendingPositive || disputed !== old.pendingConflict || !floor.eq(old.pendingFill)) {
     book.saveEvidence(next, slot === 'ioc');
   }
@@ -314,9 +322,13 @@ export function validateReport(book: Book, order: Order, slot: Slot = 'pending',
     order.at >= current!.pendingUpdate ||
     (fullFilled && (allowConflict || current!.pendingUpdate - order.at <= FULL_FILL_TIME_SKEW_MS))
   );
-  // 只有正在撤余的非终态可落后于逐笔下限。该回报不记账，终态仍做完整校验。
-  const lagging = opts?.cancelLaggingOpen && !order.terminal && current?.pendingPositive &&
-    Number.isSafeInteger(order.at) && new D(order.filled).gte(0);
+  const orderRegressed = Boolean(current?.pendingOrderUpdate && Number.isSafeInteger(order.at) && (
+    (order.at > current.pendingOrderUpdate && new D(order.filled).lt(current.pendingOrderFill ?? '0')) ||
+    (order.at < current.pendingOrderUpdate && new D(order.filled).gt(current.pendingOrderFill ?? '0'))
+  ));
+  // 只有正在撤余或轮询追赶的非终态可落后于逐笔下限。该回报不记账且不得与已见委托进度倒挂，终态仍做完整校验。
+  const lagging = Boolean(opts?.cancelLaggingOpen && !order.terminal && current?.pendingPositive &&
+    !orderRegressed && Number.isSafeInteger(order.at) && new D(order.filled).gte(0));
   if (!intent || !current || book.blocked || (!allowConflict && current.pendingConflict) || order.text !== intent.text || order.venue !== intent.venue
     || intentSymbol(order) !== intentSymbol(intent)
     || (order.orderType ?? 'LIMIT') !== (intent.orderType ?? 'LIMIT')

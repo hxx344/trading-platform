@@ -1,6 +1,8 @@
 // Offline module checks and reproducible timing statistics.
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath, pathToFileURL } from 'node:url';
@@ -191,6 +193,31 @@ test('读视图专项仅测全量、未变化与已压缩命中，未提供对�
     ['read-view-204-rotate', 'module', null],
     ['read-view-gzip', 'standalone', null],
   ]);
+});
+
+test('轮询对照仅首键版本不同、末键相同时也拒绝报告倍数', async t => {
+  const { measure, readView } = await import(pathToFileURL(BENCH_SCRIPT).href);
+  const dir = mkdtempSync(join(tmpdir(), 'read-view-rotate-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  mkdirSync(join(dir, 'src'));
+  writeFileSync(join(dir, 'package.json'), JSON.stringify({ type: 'module' }));
+  const shared = JSON.stringify(pathToFileURL(join(REPO_ROOT, 'src/read-view.ts')).href);
+  const server = JSON.stringify(pathToFileURL(join(REPO_ROOT, 'src/read-view-server.ts')).href);
+  writeFileSync(join(dir, 'src/read-view.ts'), `export * from ${shared};`);
+  writeFileSync(join(dir, 'src/read-view-server.ts'), `
+    import { READ_VERSION } from ${shared};
+    import { readViewReply as reply } from ${server};
+    export { markImmutableView } from ${server};
+    let version;
+    export function readViewReply(cache, key, known, body) {
+      if (body.page !== 0) return reply(cache, key, known, body);
+      const text = known === '1' ? JSON.stringify(body) : '';
+      if (known === '1') version = 'v1-' + '0'.repeat(32) + '.' + text.length.toString(36);
+      return { status: known === version ? 204 : 200, text: known === version ? '' : text,
+        headers: { [READ_VERSION]: version } };
+    }
+  `);
+  await assert.rejects(measure(readView('204-rotate'), [REPO_ROOT, dir], 2), /read-view-204-rotate differs across checkouts/);
 });
 
 test('对照测量按 AB/BA 等量执行，结果差异、无效样本与稀疏 P99 均不可放行', async () => {

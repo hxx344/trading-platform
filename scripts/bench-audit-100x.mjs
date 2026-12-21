@@ -112,7 +112,7 @@ function orderbook() {
 
 // Measure the negotiated module reply, excluding HTTP and compression. '1'
 // requests a full body. Only a matching client version can receive a 204.
-function readView(mode, pairedGzip = false) {
+export function readView(mode, pairedGzip = false) {
   const snapshotRows = Array.from({ length: 600 }, (_, i) => ({
     symbol: `TOKEN${i}USDT`,
     venueLong: 'binance',
@@ -152,7 +152,8 @@ function readView(mode, pairedGzip = false) {
         if (compressed) first.rememberGzip(compressed);
         return { view, key, version, known, compressed, text: unchanged ? '' : first.text };
       });
-      assert.equal(new Set(cases.map(c => c.version)).size, cases.length);
+      const versions = cases.map(c => c.version);
+      assert.equal(new Set(versions).size, cases.length);
       return { execute() {
         let reply;
         for (let i = 0; i < ops; i++) {
@@ -163,8 +164,8 @@ function readView(mode, pairedGzip = false) {
             throw new Error('Unexpected negotiated read view at iteration ' + i);
           }
         }
-        // Retain one reply for the untimed cross-check without copying a large array.
-        return { status: reply.status, text: reply.text, headers: reply.headers,
+        // Compare all negotiated versions across checkouts, including earlier keys in the rotation.
+        return { versions, status: reply.status, text: reply.text, headers: reply.headers,
           gzip: reply.gzip && new Uint8Array(reply.gzip.buffer, reply.gzip.byteOffset, reply.gzip.length) };
       } };
     },

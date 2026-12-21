@@ -37,7 +37,7 @@ export function QuotePreview({ row, venues, now, stale, paused, mode, funding, s
   const mainValue = funding ? fundingPct : hasNet ? row.netSpreadPercent! : row.spreadPercent;
   const showTrend = paused && !varPair;
   const quoteUnit = row.crossCurrency ? `${row.long.quoteCurrency} · ${row.short.quoteCurrency}` : row.long.quoteCurrency;
-  return <aside className="scanner-preview" id="perp-preview" aria-label="组合快速查看" tabIndex={-1}>
+  return <aside className="scanner-preview" id="perp-preview" aria-label="组合快速查看" tabIndex={-1} data-stale={stale}>
     <header>
       <h2>{row.base} <span>/ {quoteUnit}</span></h2>
       <button type="button" className={`perp-star${favorite ? ' is-favorite' : ''}`} aria-label={favorite ? '移除当前组合自选' : '收藏当前组合'} aria-pressed={favorite} onClick={onFavorite}><Star size={18} fill={favorite ? 'currentColor' : 'none'}/></button>
@@ -57,7 +57,7 @@ export function QuotePreview({ row, venues, now, stale, paused, mode, funding, s
         const reference = varPair ? fundingReferencePrice(quote, mode, side === 'long' ? 'buy' : 'sell', now,
           quote.exchange === VARIATIONAL_EXCHANGE_ID ? varStaleAfterMs : staleAfterMs) : side === 'long' ? row.buyPrice : row.sellPrice;
         const label = quote.exchange === VARIATIONAL_EXCHANGE_ID || mark ? '标记' : varPair ? '参考' : side === 'long' ? '卖一' : '买一';
-        return <div key={side}>
+        return <div key={side} data-leg={side}>
           <ScannerLeg quote={quote} name={venues.get(quote.exchange)?.name ?? quote.exchange} side={side} now={now}/>
           <span>{label}</span>
           <strong>{price(reference)} <small>{reference === null ? '无有效价格' : quote.quoteCurrency}</small></strong>

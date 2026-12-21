@@ -17,14 +17,14 @@
 | 原油双腿 | [docs/oil.md](oil.md) |
 | 海力士双腿交易 | [docs/hynix.md](hynix.md) |
 | 金油双腿交易（XAU 对 CL / BZ） | [docs/goldoil.md](goldoil.md) |
-| 合约价差原生跨所套利（动态限价、深度与步长保护、快速推进、手动、自动规则与持仓归属） | [docs/native-spread.md](native-spread.md) |
+| 合约价差原生跨所套利（双腿工作区、动态限价、深度与步长保护、快速推进、手动、自动规则与持仓归属） | [docs/native-spread.md](native-spread.md) |
 | 期权 Greeks | [docs/options.md](options.md) |
 | Var / Lighter 价差回归（Lighter RH 与主网，采集、基线、回测、模拟盘、实盘准备） | [docs/varlighter.md](varlighter.md) |
 | 通用 DEX 价差（Var/Lighter 推广为任意两腿、Entropy 等新场所、自定义配对与乘数） | [docs/dexspread.md](dexspread.md)、[docs/varlighter.md](varlighter.md) |
 | MEV 套利（Base 同链 DEX 原子套利：执行合约、热钱包、发送与结清、页面启用与 `--set-mev`） | [docs/mev.md](mev.md) |
 | 资金费组合（多所多账户资金费套利：采集、求解、路径规划、模拟盘） | [docs/fundingbook.md](fundingbook.md) |
 | 跨所资金费套利监控（全市场 12 所任意两腿稳定度、回本天数、开平仓基差、自选跟踪与飞书告警） | [docs/funding-arb.md](funding-arb.md) |
-| 行情监控（含海力士溢价监控与告警） | [docs/monitor.md](monitor.md) |
+| 行情监控（含合约价差双腿视图与优先核对、海力士溢价监控与告警） | [docs/monitor.md](monitor.md) |
 | Apyx 监控与 CoW Swap 实盘执行（`apxUSD`/`apyUSD` 监控、24/7 理论 CR、以太坊主网 CoW 限价单与 Binance `STRCUSDT` 对冲） | [docs/apyx.md](apyx.md) |
 | Cap Pendle `YT-stcUSD` 监控（复用资产 EVM 地址、官方累计 `$CAP`、到期稀释测算、对冲覆盖与资金费率） | [docs/cap-yt.md](cap-yt.md) |
 | 链上折价套利（链上买入对 Gate 现货或永续） | [docs/chain-arb.md](chain-arb.md) |

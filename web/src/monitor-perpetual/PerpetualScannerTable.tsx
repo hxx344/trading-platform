@@ -106,7 +106,7 @@ export function PerpetualScannerTable(props: PerpetualScannerTableProps) {
     onResetFilters, onChangePage, onFocusGroupSearch,
   } = props;
 
-  return <div className="scanner-rank-list">
+  return <div className="scanner-rank-list" id="spread-results" tabIndex={-1}>
     {view === 'rank' ? <header className="scanner-rank-head">
       <h2>{fundingSort ? '资金费排行' : '价差排行'} <span>{totalItems}</span></h2>
       <div>

@@ -220,3 +220,59 @@ test('原生分时开仓应答丢失按原号核对，停止后带入分时平�
   })), '手机端保护价不能拆行');
   await layout(page, '390-empty', batch);
 });
+
+test('原生跨所工作区定位保留委托草稿，盘口缺档与切换标的不会借用旧报价', async t => {
+  const browser = await launchBrowser();
+  t.after(() => browser.close());
+  const site = await serve(t, () => ({ shell: () => ({ modules: { nativeSpread: true }, monitor: {} }) }));
+  const page = await openPage(t, browser, site, viewport);
+  await page.route('**/api/native-spread/state', route => json(route, {
+    venues, rules: [], portfolio: portfolio('0', []), jobs: [], transport: 'simulated', error: null,
+  }));
+  await page.route('**/api/native-spread/symbols', route => json(route, { symbols: [symbol, 'ETHUSDT'] }));
+  await page.route('**/api/native-spread/details*', route => {
+    if (new URL(route.request().url()).searchParams.get('symbol') === 'ETHUSDT') return json(route, { error: 'offline' }, 503);
+    const data = details();
+    data.long.quoteStale = true;
+    data.short.topAsks = [];
+    data.long.topBids = Array.from({ length: 10 }, (_, i) => ({ price: String(59999 - i), quantity: '1' }));
+    return json(route, data);
+  });
+  await page.goto(site.origin + '/#/native-spread/BTCUSDT/binance/bybit');
+  const nav = page.getByRole('navigation', { name: '原生跨所工作区' });
+  const qty = page.getByLabel('每腿数量（BTC）');
+  await qty.fill('0.03');
+  const legs = page.locator('.ns-leg-card');
+  await legs.first().getByText('报价较旧').waitFor();
+  assert.deepEqual(await legs.locator('.ns-direction').allTextContents(), ['做多', '做空']);
+  assert.equal(await page.locator('.ns-kpi-grid').getAttribute('data-stale'), 'true');
+  const book = page.getByRole('table', { name: 'Binance L2 盘口' });
+  assert.equal(await book.locator('tbody tr').count(), 5);
+  await page.getByRole('button', { name: '展开前 10 档' }).click();
+  assert.equal(await book.locator('tbody tr').count(), 10);
+  assert.match(await page.getByRole('table', { name: 'Bybit L2 盘口' }).innerText(), /—/);
+  for (const width of [1280, 390, 320]) {
+    await page.setViewportSize({ width, height: 844 });
+    for (const [label, id] of [['行情', 'details'], ['持仓', 'positions'], ['资产', 'assets'], ['规则', 'rules'], ['任务', 'jobs'], ['委托', 'ticket']]) {
+      await nav.getByRole('button', { name: label }).click();
+      assert.equal(await page.evaluate(() => document.activeElement.id), 'native-' + id);
+    }
+    assert.equal(await qty.inputValue(), '0.03');
+    if (width <= 390) {
+      await page.getByRole('button', { name: '看行情', exact: true }).click();
+      assert.equal(await page.evaluate(() => document.activeElement.id), 'native-details');
+      await page.getByRole('button', { name: '返回委托' }).click();
+      assert.equal(await page.evaluate(() => document.activeElement.id), 'native-ticket');
+      assert.equal(await qty.inputValue(), '0.03');
+    }
+    await layout(page, 'desk-' + width);
+  }
+  await page.getByRole('button', { name: '盘口深度' }).click();
+  assert.equal(await page.evaluate(() => document.activeElement.id), 'native-depth');
+  await page.getByRole('button', { name: 'ETH', exact: true }).click();
+  await page.locator('#native-details h2').getByText('双边标的详情').waitFor();
+  assert.match(await page.locator('#native-details h2').innerText(), /ETHUSDT/);
+  assert.equal(await legs.count(), 0);
+  await page.getByText(/读取标的详情失败/).waitFor();
+  assert.equal(await legs.count(), 0);
+});

@@ -878,6 +878,10 @@ Anthropic 详情的成交标记不做（A-5 范围外，登记在 asset.md）；
 
 ### M-4b：合约价差页面与导入
 
+**2026-12-21 双腿视图（R2）**　发现机会沿用 CrossEx 多空标识。优先核对按现有结果最多列出三个币种，每个组合并列展示两腿、费后估算、手续费与滑点、资金费对照和盘口时间。资金费模式分开显示未来 24 小时估算与过去 24 小时已结算费差。缺失、过期和读取失败保留原状态，断开时不会把快照标成实时。
+
+窄屏可从优先核对直接定位筛选和排行。定位不选择组合、不暂停报价、不请求分钟走势。主动选择组合仍暂停列表。保留原有采集、筛选、排序、分组、历史采样、图表断线、交易跳转和导入限制。回滚至 v0.347.0，无数据迁移。
+
 **对照**：工作台 `modules/monitor/app/perpetual-panel.tsx`、`perpetual-scanner-parts.tsx`、`hooks/use-perpetual-feed.ts`、`lib/perpetual-{types,feed,display,spreads,fees,fx,scanner}.ts`、`app/perpetual.css`、`app/perpetual-scanner.css`（提交 `c84ba27`）。
 
 **范围**：

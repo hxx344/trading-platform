@@ -1,0 +1,144 @@
+/* 原生跨所交易区。交易账户独立页不采用本布局。 */
+.ns-desk.oil-page {
+  --ns-pad: var(--space-lg);
+  gap: var(--space-md);
+  overflow-wrap: anywhere;
+  font-variant-numeric: tabular-nums;
+}
+.ns-desk.oil-page .trading-panel:not(.ns-attention-panel), .ns-route {
+  background: var(--surface-1);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-lg);
+  box-shadow: none;
+  margin-bottom: 0;
+  min-width: 0;
+}
+.ns-route, .ns-route nav, .ns-desk.oil-page .ns-var-summary {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+}
+.ns-desk.oil-page .ns-route {
+  gap: var(--space-xs) var(--space-lg);
+  padding: var(--space-xs) var(--ns-pad);
+  border-radius: var(--radius-lg) var(--radius-lg) 0 0;
+}
+.ns-route nav { font-size: .8125rem; }
+.ns-route .ns-head-actions { margin-left: auto; }
+.ns-desk.oil-page .trading-panel.ns-var-panel {
+  margin-top: calc(-1 * var(--space-md));
+  padding: var(--space-sm) var(--ns-pad);
+  border-top: none;
+  border-radius: 0 0 var(--radius-lg) var(--radius-lg);
+}
+.ns-desk.oil-page .ns-var-summary { flex-direction: row; gap: var(--space-xs) var(--space-sm); font-size: .8125rem; }
+.ns-desk.oil-page .button { border-radius: var(--radius-md); }
+.ns-desk.oil-page .button.secondary { background: transparent; border-color: var(--surface-5); }
+.ns-desk.oil-page .button.secondary:hover:not(:disabled) { background: var(--surface-hover); }
+.ns-desk.oil-page .native-summary-grid { background: var(--border); overflow: hidden; border-radius: inherit; }
+.ns-desk.oil-page .native-summary-card { background: var(--surface-1); padding: var(--space-md) var(--ns-pad); }
+.ns-desk.oil-page .native-summary-card > strong { font-family: var(--font-sans); font-size: 1.125rem; }
+.ns-desk.oil-page .native-summary-card > :is(span,small) { font-size: .75rem; }
+.ns-desk.oil-page .trading-panel-heading {
+  align-items: center;
+  padding: var(--space-md) var(--ns-pad);
+  gap: var(--space-sm);
+  border-bottom: 1px solid var(--border);
+}
+.ns-desk.oil-page .trading-panel-heading h2 { font-size: .9375rem; }
+.ns-desk.oil-page .ns-details-panel .trading-panel-heading { flex-wrap: wrap; }
+.ns-desk.oil-page .ns-details-panel h2 { font-size: 1.18rem; }
+.ns-desk.oil-page .ns-details-panel h2 span { font-size: .8125rem; color: var(--text-secondary); margin-left: var(--space-xs); font-weight: 500; }
+.ns-desk.oil-page .ns-head-actions { font-size: .75rem; }
+.ns-desk.oil-page .ns-workspace, .ns-desk.oil-page .ns-details-panel { gap: var(--space-md); }
+.ns-desk.oil-page .ns-details-panel { grid-template-columns: minmax(0,1fr); }
+.ns-desk.oil-page .ns-kpi-grid { grid-template-columns: repeat(3, minmax(0,1fr)); gap: 0; padding: var(--space-xs) 0; }
+.ns-desk.oil-page .ns-kpi-card {
+  background: transparent; border: 0; border-radius: 0;
+  padding: 0 var(--ns-pad);
+}
+.ns-desk.oil-page .ns-kpi-card + .ns-kpi-card { border-left: 1px solid var(--border); }
+.ns-desk.oil-page .ns-kpi-card > span { color: var(--text-secondary); font-size: .75rem; }
+.ns-desk.oil-page .ns-kpi-card > strong { font: 650 clamp(1.125rem, 1.6vw, 1.5rem)/1.35 var(--font-sans); letter-spacing: -.02em; }
+.ns-desk.oil-page .ns-kpi-grid[data-stale="true"] strong { color: var(--text-secondary); }
+.ns-desk.oil-page .ns-settle { display: flex; align-items: baseline; flex-wrap: wrap; gap: var(--space-xs) var(--space-sm); font-size: .75rem; }
+.ns-desk.oil-page .ns-settle:not(.ns-warning-note) { color: var(--text-secondary); }
+.ns-desk.oil-page :is(.ns-settle, .ns-legs-grid), .ns-desk.oil-page .ns-details-panel > .ns-warning-note { margin-inline: var(--ns-pad); }
+.ns-desk.oil-page .ns-legs-grid {
+  border-radius: var(--radius-lg);
+  border: 1px solid var(--border);
+  background: var(--spread-raised);
+  gap: 0; padding: 0;
+}
+.ns-desk.oil-page .ns-leg-card {
+  min-width: 0; grid-template-columns: minmax(0,1fr); align-content: start;
+  background: transparent; border: 0; border-radius: 0;
+  padding: var(--ns-pad); gap: var(--space-md);
+}
+.ns-desk.oil-page .ns-leg-card + .ns-leg-card { border-left: 1px solid var(--surface-5); }
+.ns-desk.oil-page .ns-leg-head, .ns-desk.oil-page .ns-leg-head h3, .ns-desk.oil-page .ns-direction { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-sm); }
+.ns-desk.oil-page .ns-leg-head h3 { font-size: 1rem; }
+.ns-desk.oil-page .ns-leg-head small { font-size: .75rem; }
+.ns-desk.oil-page .ns-direction { gap: var(--space-xs); font-size: .75rem; color: var(--emerald); background: var(--emerald-soft); padding: 2px var(--space-xs); border-radius: var(--radius-sm); }
+.ns-desk.oil-page [data-leg="short"] .ns-direction { color: var(--error); background: var(--error-soft); }
+.ns-leg-quote { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-sm) var(--space-md); }
+.ns-leg-quote > div:not(.ns-badges) { flex: 1 1 5rem; min-width: 0; font-size: .75rem; color: var(--text-secondary); }
+.ns-leg-quote strong { display: block; margin-top: var(--space-xs); font-size: 1.125rem; color: var(--text-primary); }
+.ns-desk.oil-page .ns-leg-quote .ns-tag.ok { border: none; background: none; padding-inline: 0; color: var(--text-secondary); }
+.ns-desk.oil-page .ns-kv-grid { grid-template-columns: repeat(2,minmax(0,1fr)); border-top: 1px solid var(--border); padding-top: var(--space-sm); }
+.ns-desk.oil-page .ns-kv-grid > div:last-child:nth-child(odd) { grid-column: 1 / -1; }
+.ns-desk.oil-page .ns-kv-grid dt { font-size: .75rem; }
+.ns-desk.oil-page .ns-kv-grid dd { font-family: var(--font-sans); font-size: .8125rem; }
+.ns-desk .ns-annual { display: block; }
+.ns-desk .ns-formula { display: inline-block; }
+.ns-desk.oil-page .ns-kv-grid dd.ok, .ns-desk .ns-mini-table td.ok { color: var(--emerald); }
+.ns-desk.oil-page .ns-kv-grid dd.err, .ns-desk .ns-mini-table td.err { color: var(--error); }
+.ns-desk.oil-page .spread-shortcut.ns-switch { display: none; }
+@container ns-workspace (max-width: 959px) {
+  .ns-desk.oil-page .spread-shortcut.ns-switch { display: inline-flex; margin-left: auto; color: var(--accent); font-size: .8125rem; }
+}
+.ns-desk.oil-page .ns-depth-grid { padding: 0 var(--ns-pad) var(--ns-pad); }
+.ns-desk.oil-page .ns-depth-box { grid-template-columns: minmax(0,1fr); align-content: start; padding: var(--space-md); background: var(--surface-2); }
+.ns-desk.oil-page .ns-depth-head strong { font-size: .875rem; }
+.ns-desk.oil-page .ns-mini-table :is(th,td) { font-variant-numeric: tabular-nums; }
+.ns-desk.oil-page .ns-ticket .execution-badge[data-live="true"] { background: var(--error-soft); color: var(--error); }
+.ns-desk.oil-page .ns-ticket .execution-builder { padding: var(--ns-pad); }
+.ns-desk.oil-page .ns-core-chips { gap: var(--space-xs); }
+.ns-desk.oil-page .ns-chip { flex: 1 0 auto; white-space: nowrap; padding: var(--space-xs); border-radius: var(--radius-sm); background: var(--surface-2); border-color: transparent; }
+.ns-desk.oil-page .ns-chip.active { color: var(--accent); background: var(--accent-subtle); border-color: var(--accent-border); }
+.ns-desk.oil-page .ns-venue-row > label:first-child { color: var(--emerald); }
+.ns-desk.oil-page .ns-venue-row > label:last-child { color: var(--error); }
+.ns-desk.oil-page .ns-venue-row select { color: var(--text-primary); }
+.ns-desk.oil-page .ns-ticket :is(input:not([type="checkbox"]),select) { border-radius: var(--radius-md); background-color: var(--surface-2); }
+.ns-desk.oil-page .execution-job { border-radius: var(--radius-md); background: var(--surface-2); }
+.ns-desk.oil-page .ns-rule-body { font-variant-numeric: tabular-nums; }
+@container ns-workspace (max-width: 679px) {
+  .ns-desk.oil-page :is(.ns-legs-grid,.ns-depth-grid) { grid-template-columns: minmax(0,1fr); }
+  .ns-desk.oil-page .ns-leg-card + .ns-leg-card { border: 0; border-top: 1px solid var(--surface-5); }
+  .ns-desk.oil-page .ns-kpi-grid { grid-template-columns: repeat(2,minmax(0,1fr)); row-gap: var(--space-md); }
+  .ns-desk.oil-page .ns-kpi-grid .ns-kpi-card:last-child { grid-column: 1 / -1; border: 0; }
+}
+@media (max-width: 760px) {
+  .ns-desk.oil-page { --ns-pad: var(--space-md); }
+  .ns-desk.oil-page .ns-route { padding-block: var(--space-sm); }
+  .ns-route nav, .ns-route .ns-head-actions { width: 100%; }
+  .ns-route .spread-shortcut { flex: 1; padding-inline: 0; font-size: .8125rem; min-height: 40px; }
+  .ns-route .spread-shortcut svg { display: none; }
+  .ns-route .ns-head-actions .button { flex: auto; padding-inline: var(--space-xs); min-height: 38px; }
+  .ns-desk.oil-page .ns-var-bar { display: grid; grid-template-columns: minmax(0,1fr) auto; gap: var(--space-xs); }
+  .ns-desk.oil-page .ns-var-panel .button { padding-inline: var(--space-sm); }
+  .ns-desk.oil-page .native-summary-card { padding: var(--space-sm) var(--space-md); }
+  .ns-desk.oil-page .native-summary-card > strong { font-size: .9375rem; }
+  .ns-desk.oil-page .native-summary-card > small { font-size: .6875rem; }
+  .ns-desk.oil-page .ns-chip { min-height: 36px; }
+  .ns-desk.oil-page .ns-head-actions { gap: var(--space-xs); }
+  .ns-desk.oil-page .ns-details-panel .ns-head-actions { justify-content: space-between; width: 100%; }
+  .ns-desk.oil-page .ns-details-panel .ns-head-actions > span { flex-basis: 100%; }
+}
+
+.ns-desk .ns-venue-name { display: inline-flex; gap: var(--space-xs); align-items: center; }
+.ns-desk .ns-phase { display: inline-block; padding: 2px var(--space-sm); background: var(--surface-4); color: var(--text-secondary); border-radius: var(--radius-sm); }
+.ns-desk .ns-phase[data-phase="working"] { color: var(--info); background: var(--info-soft); }
+.ns-desk .ns-phase[data-phase="review"] { color: var(--warning); background: var(--warning-soft); }
+.ns-desk .ns-progress-line strong { font-size: 1rem; color: var(--text-primary); }
+.ns-desk .ns-details-panel > .ns-settle.ns-warning-note { margin-inline: var(--ns-pad); }

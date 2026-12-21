@@ -1,0 +1,54 @@
+/* 两个价差工作区沿用 CrossEx 的交易终端色板，保留各自的数据与菜单行为。 */
+.spread-desk {
+  --spread-raised: color-mix(in srgb, var(--surface-3) 65%, var(--surface-2));
+  font-variant-numeric: tabular-nums;
+}
+.spread-desk .spread-title {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-sm);
+  margin: 0;
+  color: var(--text-primary);
+  font-size: 1.125rem;
+  font-weight: 650;
+  letter-spacing: -.02em;
+  white-space: nowrap;
+}
+.spread-mark { flex: none; color: var(--info); }
+.spread-mark path + path { color: var(--emerald); }
+.spread-venue {
+  display: inline-grid;
+  place-items: center;
+  flex: none;
+  width: 1.2em;
+  height: 1.2em;
+  line-height: 1;
+  border-radius: var(--radius-sm);
+  color: var(--text-primary);
+  background: var(--surface-5);
+  font-weight: 700;
+}
+.spread-venue[data-exchange="bybit"] { color: var(--warning); background: var(--warning-soft); }
+.spread-venue:is([data-exchange="binance"], [data-exchange="gate"], [data-exchange="okx"]) { background: transparent; }
+.spread-venue .cx-mark { width: 100%; height: 100%; fill: currentColor; }
+.spread-venue .cx-binance { fill: var(--warning); }
+.spread-venue .cx-gate { fill: var(--info); }
+.spread-venue .cx-gate-center { fill: var(--emerald); }
+.spread-desk [tabindex="-1"] { scroll-margin-top: calc(var(--topbar-height) + var(--space-md)); }
+.spread-desk [tabindex="-1"]:focus-visible { outline: 2px solid var(--info); outline-offset: 1px; }
+.spread-desk .spread-shortcut {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: var(--space-xs);
+  min-height: 36px;
+  background: transparent;
+  color: var(--text-secondary);
+  font: inherit;
+  font-weight: 500;
+  padding: 0 var(--space-sm);
+  border: 0;
+  cursor: pointer;
+}
+.spread-desk .spread-shortcut:is(:focus-visible,:hover) { box-shadow: inset 0 -2px var(--info); color: var(--text-primary); }
+.spread-desk .spread-shortcut svg { flex: none; }

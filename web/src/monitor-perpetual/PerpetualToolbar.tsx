@@ -71,7 +71,7 @@ export function PerpetualToolbar(props: PerpetualToolbarProps) {
   const hasColumn = (id: ScannerColumnId) => scanner.columns.includes(id);
 
   return <>
-    <div className="scanner-toolbar">
+    <div className="scanner-toolbar" role="group" aria-label="行情筛选" id="spread-filters" tabIndex={-1}>
       <div className="perp-view-tabs" role="group" aria-label="行情视图">
         <button type="button" aria-pressed={view === 'rank' && !fundingSort} onClick={() => onChangeOpportunityMode(false)}>价格套利</button>
         <button type="button" aria-pressed={view === 'rank' && fundingSort} onClick={() => onChangeOpportunityMode(true)}>资金费套利</button>

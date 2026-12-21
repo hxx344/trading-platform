@@ -8,6 +8,8 @@ import { SCANNER_COLUMNS } from './perpetual-scanner.ts';
 import { stamp } from './PerpetualShared.tsx';
 
 export interface PerpetualStatusNoticesProps {
+  paused: boolean;
+  interrupted: boolean;
   expired: boolean;
   error: string | null | undefined;
   dataStatus: string | undefined;
@@ -62,9 +64,19 @@ export function PerpetualStatusNotices(props: PerpetualStatusNoticesProps) {
     fx, fxError, filters, fundingHistoryError, marketMetricsError, now,
   } = props;
   const rejected = categoryRankingLength - rankingLength - rangePending - rangeMissing;
+  const warning = expired || error || problem || props.interrupted || dataStatus === 'unavailable' || dataStatus === 'snapshot';
+  const current = !props.paused && (dataStatus === 'live' || dataStatus === 'partial');
 
   return <>
-    <div className="scanner-status"><div className={`perp-connection ${expired || error || dataStatus === 'unavailable' ? 'is-warning' : ''}`} role="status"><i aria-hidden="true"/>{statusText}<span>{transportText}</span></div><span>{totalItems} {view === 'rank' ? groupsPresent ? '币种' : '组合' : '报价'} · {liveExchanges} / {exchangesLength} 平台在线 · 更新 {stamp(dataGeneratedAt)} 北京时间</span><span className="scanner-direction-key"><i className="positive">多</i> 做多腿在上 <i className="negative">空</i> 做空腿在下</span></div>
+    <div className="scanner-status">
+      <div className={`perp-connection ${warning ? 'is-warning' : current ? 'is-online' : 'is-idle'}`} role="status">
+        <i aria-hidden="true"/>{statusText}<span>{transportText}</span>
+      </div>
+      <span><b>{totalItems}</b> {view === 'rank' ? groupsPresent ? '币种' : '组合' : '报价'}</span>
+      <span><b>{liveExchanges} / {exchangesLength}</b> 平台在线</span>
+      <span>更新 {stamp(dataGeneratedAt)} 北京时间</span>
+      <span className="scanner-direction-key"><i className="positive">多</i> 做多腿在上 <i className="negative">空</i> 做空腿在下</span>
+    </div>
     {props.children}
     <div className="perp-scan-diagnostics">
     <RelatedPositions market="perpetual" symbols={contextBases} onExpired={onExpired} extra={<button type="button" className="detail-side-action" aria-expanded={toolsOpen && alertsOpen} aria-controls="perpetual-alert-region" onClick={onOpenAlerts}><Bell size={13} aria-hidden="true"/>提醒设置</button>}/>

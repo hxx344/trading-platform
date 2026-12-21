@@ -552,3 +552,29 @@ test('链上单币报价在轮询间隔内失效，桌面和手机均及时撤�
     assert.equal(await quote.count(), 0);
   }
 });
+
+test('合约价差工作区双腿顺序一致，手机跳至筛选与排行不暂停行情', async t => {
+  const { page, preview, table, seriesReads } = await openRanking(t, { shortlist: true });
+  const picks = page.getByRole('region', { name: '优先核对' });
+  const first = picks.locator('.perp-pick').first();
+  await first.waitFor();
+  assert.deepEqual(await first.locator('.perp-pick-legs b').allTextContents(), ['多', '空']);
+  assert.deepEqual(await preview.locator('.scanner-side').allTextContents(), ['多', '空']);
+  await first.getByText('收敛净价差').waitFor();
+  await first.getByText('手续费与滑点').waitFor();
+  for (const width of [1280, 1024, 768, 390, 320]) {
+    await page.setViewportSize({ width, height: 844 });
+    assert.equal(await page.evaluate(() => document.documentElement.scrollWidth - innerWidth), 0, String(width));
+    assert.ok(await picks.evaluate(el => el.scrollWidth <= el.clientWidth), String(width));
+  }
+  for (const [label, id] of [['去筛选', 'spread-filters'], ['去排行', 'spread-results']]) {
+    await picks.getByRole('button', { name: label }).click();
+    assert.equal(await page.evaluate(() => document.activeElement.id), id);
+  }
+  assert.equal(seriesReads(), 0);
+  assert.equal(await table.locator('tr[data-preview="true"]').count(), 1);
+  await page.getByRole('button', { name: '全部报价', exact: true }).click();
+  await page.locator('.perp-quotes-caption').waitFor();
+  assert.equal(await preview.count(), 0);
+  assert.equal(await page.evaluate(() => document.documentElement.scrollWidth - innerWidth), 0);
+});

@@ -1,8 +1,9 @@
 // 摘自 project-aggregation 工作台 modules/monitor/app/perpetual-scanner-parts.tsx（提交 c84ba27）：取
 // scannerPercent、scannerPolarity、ScannerMenu、ScannerLeg、ScannerFundingRate，M-5b1 加上 ScannerMarketMetric 及其
-// 来源浮层，M-5b2 加上资金费历史的 ScannerHistory，内容未改；改了导入路径。
+// 来源浮层，M-5b2 加上资金费历史的 ScannerHistory，沿用交易终端的场所标识。
 import { useCallback, useId, useLayoutEffect, useRef, useState, type ReactNode } from 'react';
 import { createPortal } from 'react-dom';
+import { SpreadVenue } from '../SpreadDesk.tsx';
 import type { PerpetualQuote } from '../../../src/vendor/perpetual-types.ts';
 import { fundingWindowTotal, fundingTotalIsFresh, type FundingWindowTotal, type PerpetualFundingLeg } from '../../../src/vendor/perpetual-funding-history.ts';
 import { PERPETUAL_MARKET_METRICS_STALE_MS, type PerpetualMarketMetricsLeg } from '../../../src/vendor/perpetual-market-metrics.ts';
@@ -12,7 +13,6 @@ import { normalizedFunding8h } from '../../../src/vendor/perpetual-spreads.ts';
 const dateFormat = new Intl.DateTimeFormat("zh-CN", { timeZone: "Asia/Shanghai", month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit", hour12: false });
 export const scannerPercent = (value: number | null, digits = 4) => value === null || !Number.isFinite(value) ? "—" : `${value > 0 ? "+" : value < 0 ? "−" : ""}${Math.abs(value).toFixed(digits)}%`;
 export const scannerPolarity = (value: number | null) => value !== null && value > 0 ? "positive" : value !== null && value < 0 ? "negative" : "";
-const exchangeMarks: Record<string, string> = { binance: "B", bybit: "By", okx: "OK", bitget: "Bg", gate: "G", kraken: "Kr", lighter: "L", "rh-lighter": "RH", hyperliquid: "H", aster: "A", entropy: "E", variational: "V" };
 
 export function ScannerMenu({ label, children, className = "" }: { label: string; children: ReactNode; className?: string }) {
   return <details name="perpetual-scanner-menu" className={`scanner-menu ${className}`} onKeyDown={event => {
@@ -25,7 +25,7 @@ export function ScannerLeg({ quote, name, side, now }: { quote: PerpetualQuote; 
   const notice = quote.delisting ? delistingAt && Number.isFinite(delistingAt) ? `${now >= delistingAt ? "已到下架时间" : "即将下架"}：${dateFormat.format(delistingAt)} 北京时间` : "即将下架，时间待公布" : "";
   return <div className={`scanner-leg perp-${side}`}>
     <span className={`scanner-side ${side}`} title={side === "long" ? "做多 · 买入" : "做空 · 卖出"}>{side === "long" ? "多" : "空"}</span>
-    <span className="scanner-venue-mark" data-exchange={quote.exchange} aria-hidden="true">{exchangeMarks[quote.exchange] ?? name.slice(0, 2)}</span>
+    <SpreadVenue venue={quote.exchange} name={name} />
     <strong>{name}</strong><small className="scanner-symbol" title={quote.symbol}>{quote.symbol}</small>
     {notice ? <span className="scanner-delisting" title={notice}>下架<small>{notice}</small></span> : null}
   </div>;

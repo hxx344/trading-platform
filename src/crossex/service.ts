@@ -424,9 +424,7 @@ export function openCrossEx({ dividendDesk, dir, assertWriter, now = Date.now, m
           adl.pushed(row);
         }
         notify(channel, row, at);
-      }, lost), job!.id, bindingVersion, auditUid).catch(() => {
-        throw conflict('CrossEx 私有通道未就绪，请检查权限与连接，未挂单');
-      });
+      }, lost), job!.id, bindingVersion, auditUid);
       try {
         if (prior && cancelled()) { next.close(); return; }
         assertActive();
@@ -444,7 +442,8 @@ export function openCrossEx({ dividendDesk, dir, assertWriter, now = Date.now, m
         runtime.link = next;
       } catch (error) {
         next.close();
-        if (next.idleAssetIssue) throw conflict(executionReason(error, '重连核对失败') + '，' + next.idleAssetIssue);
+        if (next.idleAssetIssue) throw conflict(executionReason(error, '重连核对失败') + '，' +
+          new Date(next.idleAssetIssue.at).toISOString() + ' ' + next.idleAssetIssue.reason);
         throw error;
       }
     },

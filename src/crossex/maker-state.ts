@@ -1,5 +1,5 @@
 import type Decimal from '../vendor/decimal.mjs';
-import { assetLabel, classify, cleanMakerFields, cleanMakerReport, completeOpenOrderList, inspectAuxiliary, makerBase, POST_ONLY_REJECTION, pushedOrder } from './client.ts';
+import { assetLabel, classify, cleanMakerFields, cleanMakerReport, completeOpenOrderList, inspectAuxiliary, makerBase, POST_ONLY_REJECTION, primaryAssetConflicts, pushedOrder } from './client.ts';
 import { capturePush, FULL_FILL_TIME_SKEW_MS, validateReport, watchEvidence } from './evidence.ts';
 import { D } from './guards.ts';
 import { conflict, venues, type Book, type PendingEvidence } from './ledger.ts';
@@ -14,7 +14,7 @@ export type MakerLink = Awaited<ReturnType<Open>> & {
   job: string; binding: string; version: number;
   reconnects: number;
   lastGroup: Order[];
-  idleAssetIssue?: string;
+  idleAssetIssue?: AssetNotice;
   verified?: { version: number; positions: Partial<Record<LegacyVenue, [string, string]>> };
   notify?: PrivatePush;
   remember?: (order: Order, trades: PendingEvidence['pendingTrades']) => void;
@@ -60,33 +60,51 @@ function inspectPrimaryPush(row: Row) {
   if (equity?.lte(0)) reject('equity', '权益不足');
   if (equity && mm && equity.lte(mm)) reject('futures_maintenance_margin', '维持保证金不足');
   if (equity && im && equity.lte(im)) reject('futures_initial_margin', '初始保证金不足');
+  const conflicts = primaryAssetConflicts(row);
+  if (conflicts.length) {
+    const detail = '资产推送 asset.' + conflicts.join('，') + '（USDT）';
+    issue = issue ? issue + '，' + detail : detail;
+  }
   return { available, equity, im, mm, issue };
 }
 
+type AssetNotice = { at: number; reason: string; retryable: boolean };
 function auxiliaryPush(row: Row, user: string) {
   const issue = inspectAuxiliary(row, user);
-  return issue && '单一 USDT 资产推送 asset.coin ' + assetLabel(row.coin) + '，' + issue.reason;
+  return issue && { ...issue, reason: '单一 USDT 资产推送 asset.coin ' + assetLabel(row.coin) + '，' + issue.reason };
+}
+
+// Retain the first observation and the first hard veto after a gap, even
+// before subscription completes. Do not store raw frames or exchange clocks.
+function observeAsset(prior: AssetNotice | undefined, issue: Pick<AssetNotice, 'reason' | 'retryable'>): AssetNotice {
+  const at = Date.now();
+  if (!prior) return { at, ...issue };
+  if (!prior.retryable || issue.retryable) return prior;
+  return { at: prior.at, retryable: false, reason: prior.reason + '，随后于 ' + new Date(at).toISOString() + ' 收到' + issue.reason };
 }
 
 export async function connectMaker(open: Open, job: string, binding: string, auditUid?: string): Promise<MakerLink> {
   let link: MakerLink | undefined;
-  let earlyUpdates = 0, earlyAsset: string | undefined;
+  let earlyUpdates = 0, earlyAsset: AssetNotice | undefined;
   const { ws, prices } = await open((channel, row, at) => {
     if (link?.notify) return link.notify(channel, row, at);
     // No batch consumer while subscribing, reconnecting or waiting. Only
     // a proven zero auxiliary row may leave the private revision untouched.
     if (channel === 'asset' && auditUid) {
       const primary = row.coin === 'USDT';
-      const reason = primary ? inspectPrimaryPush(row).issue : auxiliaryPush(row, auditUid);
-      if (!primary && !reason) return;
-      if (reason) {
-        if (link) link.idleAssetIssue ??= reason;
-        else earlyAsset ??= reason;
+      const issue = primary ? { reason: inspectPrimaryPush(row).issue, retryable: false } : auxiliaryPush(row, auditUid);
+      if (!issue) return;
+      if (issue.reason) {
+        if (link) link.idleAssetIssue = observeAsset(link.idleAssetIssue, issue);
+        else earlyAsset = observeAsset(earlyAsset, issue);
       }
     }
     if (link) link.version++;
     else earlyUpdates++;
-  }, () => { link?.prices.close(); link?.lost?.(); });
+  }, () => { link?.prices.close(); link?.lost?.(); }).catch(() => {
+    throw conflict('CrossEx 私有通道未就绪，请检查权限与连接，未挂单' +
+      (earlyAsset ? '，' + new Date(earlyAsset.at).toISOString() + ' ' + earlyAsset.reason : ''));
+  });
   link = { ws, prices, job, binding, version: earlyUpdates, idleAssetIssue: earlyAsset,
     reconnects: 0, lastGroup: [], close() { ws.close(); prices.close(); } };
   return link;
@@ -170,7 +188,7 @@ export function makerState(link: MakerLink, book: Book, initialBase: Account, si
   const closing = plan.action === 'close', batchDirection = closing ? -1 : 1;
   const direct = usesMarketHedge(plan) && legacyPair;
   const checkLate = usesKoruOpenRecovery(plan) && splitKoruOpen(plan);
-  let fault: PushFault | undefined;
+  let fault: PushFault | undefined, assetNotice: AssetNotice | undefined;
   let protocolVeto = '', recovered = false, keepReadLimit = false;
   const cancelStarts = new Map<string, number>();
   const cancellations = new Map<string, Order>();
@@ -590,17 +608,26 @@ export function makerState(link: MakerLink, book: Book, initialBase: Account, si
     for (const waiter of [...waiters]) waiter();
     signal();
   }
+  function rejectAsset(issue: Pick<AssetNotice, 'reason' | 'retryable'>): never {
+    const prior = assetNotice;
+    assetNotice = observeAsset(prior, issue);
+    protocolVeto ||= assetNotice.reason;
+    blockedByRead ||= assetNotice.reason;
+    if (fault && !fault.late && assetNotice !== prior) {
+      fault.reason = prior && fault.reason === prior.reason ? assetNotice.reason :
+        fault.reason + '，' + new Date(Date.now()).toISOString() + ' ' + issue.reason;
+    }
+    throw new PushProblem(assetNotice.reason);
+  }
   link.lost = () => { invalidate(!canReconnect(link.ws)); wake(); lost(); };
   link.notify = (channel, row, time) => {
     if (channel === 'asset' && closing) return;
     let shouldWake = true;
     try {
-      if (checkLate && channel === 'asset' && row.coin != null && row.coin !== 'USDT') {
-        const reason = auxiliaryPush(row, link.ws.uid);
-        if (!reason) return; // Not a USDT balance, a clock tick or a new proof.
-        protocolVeto ||= reason;
-        blockedByRead ||= reason;
-        throw new PushProblem(reason);
+      if (checkLate && channel === 'asset' && row.coin !== 'USDT') {
+        const issue = auxiliaryPush(row, link.ws.uid);
+        if (!issue) return; // Not a USDT balance, a clock tick or a new proof.
+        rejectAsset(issue);
       }
       if (checkLate && channel !== 'asset' && !cleanMakerFields(row)) protocolVeto ||= '专户推送带有错误或拒绝标记';
       if (channel === 'position') shouldWake = position(row);
@@ -609,11 +636,7 @@ export function makerState(link: MakerLink, book: Book, initialBase: Account, si
         // values, but may never erase explicit contrary asset evidence.
         if (checkLate) {
           const { available, equity, im, mm, issue } = inspectPrimaryPush(row);
-          if (issue) {
-            protocolVeto ||= issue;
-            blockedByRead ||= issue;
-            throw new PushProblem(issue);
-          }
+          if (issue) rejectAsset({ reason: issue, retryable: false });
           // A partial frame can restrict available funds even when it cannot
           // fund an order. Retain a lower bound on costs across REST refreshes.
           if (assetDisabled || fault || !available || !equity || !im || !mm ||

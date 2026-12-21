@@ -5,6 +5,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
 import { AccountDataError, alreadyCaptured, CancelReplyError, classify, createClient, evidenceRows, isFatalOrderRejection, makerBase, OrderEvidence, OrderRejected, POST_ONLY_REJECTION, pushedOrder, ReadFailure, readVeto, TerminalOpenOrdersError } from '../src/crossex/client.ts';
+import { executionReason } from '../src/crossex/open-retry.ts';
 import { readCredentials, saveCredentials, validateCredentials } from '../src/crossex/credentials.ts';
 import { capturePush, FULL_FILL_TIME_SKEW_MS, privateReads, rememberEvidence, validateReport, watchEvidence } from '../src/crossex/evidence.ts';
 import { emptyEvidence, type Book, type PendingEvidence } from '../src/crossex/ledger.ts';
@@ -272,6 +273,24 @@ test('CrossEx 逐币核仓不抵消微量、欠款和保证金，先检查所有
   }
 });
 
+test('CrossEx 逐币核仓 USDT 主行存在余额、未结盈亏或额外借款反证时不得放行', async () => {
+  const normal = { ...singleAsset, balance: '100001', upnl: '-1', available_balance: '100001' };
+  assert.equal((await inspectAssets([normal, auxiliary])).singleUsdt, true);
+  for (const [change, expected] of [
+    [{ balance: 'test-secret' }, /balance 格式/], [{ upnl: 'x' }, /upnl 格式/],
+    [{ debt: '1', equity: null }, /debt 非零.*equity 缺失/], [{ borrowed: '0.1' }, /borrowed 非零/],
+    [{ balance: '0', upnl: '0' }, /balance.*upnl.*equity/],
+    [{ upnl: '-1.000000000000000000000000000000000001' }, /balance.*upnl.*equity/],
+    [{ available_balance: '100002' }, /available_balance.*balance/],
+  ] as const) {
+    const issue = (await inspectAssets([auxiliary, { ...normal, ...change }])).assetIssue!;
+    assert.equal(issue.retryable, false);
+    assert.match(issue.reason, /第2行 USDT/);
+    assert.match(issue.reason, expected);
+    assert.doesNotMatch(issue.reason, /test-secret|100001|100002/);
+  }
+});
+
 test('CrossEx 逐币核仓并发单腿查询超时不掩盖附属资产风险', async () => {
   for (const debt of ['0', '0.001']) {
     const read = fixture({ accounts: { ...account, assets: [singleAsset, { ...auxiliary, liability: debt }] },
@@ -282,7 +301,10 @@ test('CrossEx 逐币核仓并发单腿查询超时不掩盖附属资产风险', 
       assert.equal(e.transient, debt === '0');
       const issue = readVeto(e)?.assetIssue;
       if (debt === '0') assert.equal(issue, undefined);
-      else assert.match(issue!.reason, /USDC liability 非零/);
+      else {
+        assert.match(issue!.reason, /USDC liability 非零/);
+        assert.match(executionReason(e, ''), /positions 读取超时或连接异常.*USDC liability 非零/);
+      }
       return true;
     });
   }
@@ -417,6 +439,7 @@ test('CrossEx 并发读取故障时保留资产反证、持仓身份和空页截
     assert.ok(e instanceof TerminalOpenOrdersError && e.riskSnapshot);
     assert.equal(e.riskSnapshot.openOrders, e.openOrders);
     assert.equal(makerBase(e.riskSnapshot)?.assetIssue?.retryable, false);
+    assert.match(executionReason(e, ''), /open_orders 挂单列表与委托终态不符.*USDT liability 非零/);
     assert.equal(e.riskSnapshot.positions.BINANCE, '-100.3');
     return true;
   });

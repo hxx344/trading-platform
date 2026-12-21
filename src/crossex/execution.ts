@@ -1087,7 +1087,7 @@ export async function executeBatch(runtime: Runtime): Promise<HedgeTickOutcome> 
       if (accountCheck || issue || !meta || unverifiedPush || link?.idleAssetIssue || changedIdentity || !completeOpenOrderList(account.openOrders)) {
         const before = account.positionVersion ?? 'flat';
         const reason = issue?.reason ?? '单一 USDT 资产归属未核实';
-        const problem = link?.idleAssetIssue ? '专户推送已变化，' + link.idleAssetIssue :
+        const problem = link?.idleAssetIssue ? '专户推送已变化，' + link.idleAssetIssue.reason :
           unverifiedPush || !unchanged() ? '专户推送或连接已变化' :
           !completeOpenOrderList(account.openOrders) ? 'open_orders 挂单列表被过滤或分页不完整' :
           (assetVersion && before !== assetVersion) || venues.some(v => {
@@ -1194,14 +1194,14 @@ export async function executeBatch(runtime: Runtime): Promise<HedgeTickOutcome> 
         waitForOpen(runtime, job, fence, '临发盘口已变化')) return {};
     let reason = executionReason(error, '账户、盘口或委托暂时无法核实');
     const asset = runtime.link?.job === job.id ? runtime.link.idleAssetIssue : undefined;
-    for (const detail of [preflightAsset, asset]) {
+    for (const detail of [preflightAsset, asset?.reason]) {
       if (detail && !reason.includes(detail)) reason += '，' + detail;
     }
     if (book.state.inBatch) book.update(s => transition(s, 'review', reason + '。请核对实际持仓和未决委托', now()));
     else if (sameJob()) book.update(s => {
       transition(s, 'paused', reason, now());
       if (split && usesKoruOpenRecovery(plan) && !s.job!.pushChecks?.[0]?.reason.includes(reason)) {
-        logCheck(s.job!, now(), '批前核仓时，' + reason, '未通过，禁止新增委托');
+        logCheck(s.job!, asset?.at ?? now(), '批前核仓时，' + reason, '未通过，禁止新增委托');
       }
     });
     return {};

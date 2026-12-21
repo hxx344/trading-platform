@@ -15,14 +15,18 @@ const DELAYS = [1, 2, 4, 8, 15, 30, 30, 30] as const;
 export function executionReason(error: unknown, fallback: string) {
   if (error instanceof AccountDataError) return error.detail;
   if (error instanceof ContractError || error instanceof OrderRejected) return error.message;
-  if (error instanceof TerminalOpenOrdersError) return fallback + '，open_orders 挂单列表与委托终态不符';
+  if (error instanceof TerminalOpenOrdersError) {
+    const asset = error.riskSnapshot && makerBase(error.riskSnapshot)?.assetIssue;
+    return fallback + '，open_orders 挂单列表与委托终态不符' + (asset ? '，' + asset.reason : '');
+  }
   if (error instanceof OrderEvidence) return '委托身份或成交证据不符';
   if (!(error instanceof ReadFailure)) return fallback;
-  const source = error.source ?? '账户或行情';
-  const issue = readVeto(error)?.assetIssue;
-  const cause = error.auth ? '鉴权失败' : error.reason === 'pagination' ? '分页不完整' :
-    error.reason === 'invalid' ? '响应数据无效' : error.reason === 'http' ? 'HTTP 查询失败' :
-    error.transient ? '读取超时或连接异常' : '读取失败';
+  const veto = readVeto(error), read = veto?.failedRead ?? error;
+  const source = read.source ?? '账户或行情';
+  const issue = veto?.assetIssue;
+  const cause = error.auth ? '鉴权失败' : read.reason === 'pagination' ? '分页不完整' :
+    read.reason === 'invalid' ? '响应数据无效' : read.reason === 'http' ? 'HTTP 查询失败' :
+    read.transient ? '读取超时或连接异常' : '读取失败';
   return source + ' ' + cause + (issue ? '，' + issue.reason : '');
 }
 

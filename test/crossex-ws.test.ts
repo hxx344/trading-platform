@@ -61,7 +61,7 @@ async function exchange(t: TestContext, commits?: number[], extraOptions?: Parti
     beforePositions: async () => {}, onDepthRead: () => {}, onCapacity: () => {},
     depthFailure: undefined as Response | undefined, capacityFailure: undefined as Response | undefined,
     restPosition: (row: Row): Row => row,
-    restAssets: (row: Row): Row[] => [row], onAssetsSubscribed: () => {},
+    restAssets: (row: Row): Row[] => [row], beforeAssetAck: () => {}, onAssetsSubscribed: () => {},
     onLookup: (_o: Row) => {},
     detailResponse: undefined as undefined | (() => Response | undefined),
     lookupReply: (o: Row): Row => o,
@@ -186,6 +186,7 @@ async function exchange(t: TestContext, commits?: number[], extraOptions?: Parti
       }
       if (event === 'subscribe') {
         if (JSON.stringify(payload) !== JSON.stringify(channel === 'asset' ? ['!all'] : venues.map(symbol))) errors.push(channel);
+        if (channel === 'asset') hooks.beforeAssetAck();
         ws.push({ event, channel, payload });
         if (channel === 'asset') hooks.onAssetsSubscribed();
         return;
@@ -1251,6 +1252,43 @@ test('KORU 逐币核仓在 22.22% 遇到多行全零附属资产，批间、重�
   assert.deepEqual(f.orders.slice(count).map(o => [o.type, o.qty]), [['LIMIT', '200'], ['MARKET', '200']]);
 });
 
+for (const phase of ['订阅中断', '订阅', '批间', '在途']) {
+  test('KORU 逐币核仓同轮首条缺失不覆盖后到负债 ' + phase, { timeout: 8000 }, async t => {
+    t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
+    const f = await exchange(t);
+    await f.start({ qty: '20' });
+    let first = 0, second = 0;
+    const report = () => {
+      first = Date.now();
+      f.push('asset', { ...zeroUsdc, equity: undefined });
+      t.mock.timers.tick(10);
+      second = Date.now();
+      f.push('asset', { ...zeroUsdc, liability: '1.23456789' });
+      f.push('asset', zeroUsdc);
+    };
+    if (phase === '批间') {
+      assert.equal((await f.tick()).job!.done, '10');
+      report();
+      t.mock.timers.tick(1200);
+    } else if (phase === '在途') f.flags.onMaker = o => { f.push('order', o); report(); };
+    else if (phase === '订阅') f.hooks.onAssetsSubscribed = report;
+    else f.hooks.beforeAssetAck = () => { report(); f.ws.close(1006); };
+    await f.service.tick();
+    const job = f.ledger().job!;
+    assert.ok(first && second);
+    assert.match(job.status, /^(paused|review)$/, job.message);
+    assert.equal(f.orders.length, phase === '批间' ? 2 : phase === '在途' ? 1 : 0);
+    const check = job.pushChecks![0];
+    assert.match(check.reason, /USDC.*equity 缺失.*USDC.*liability 非零/);
+    assert.doesNotMatch(check.reason, /1\.23456789/);
+    if (phase === '订阅中断') {
+      assert.match(check.reason, /私有通道未就绪/);
+      assert.ok(check.reason.includes(new Date(first).toISOString()));
+    } else assert.equal(check.at, first);
+    assert.ok(check.reason.includes(new Date(second).toISOString()));
+  });
+}
+
 test('KORU 逐币核仓批间 USDT 负债不能被全零附属帧清除', async t => {
   t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
   const f = await exchange(t);
@@ -1318,6 +1356,36 @@ test('KORU 逐币核仓成交与负债推送同时到达，后续干净读数不
   assert.match(JSON.stringify(job.pushChecks), /USDC.*liability 非零/);
 });
 
+for (const fault of ['unknown-debt', 'unknown-balance', 'primary-debt', 'primary-equity']) {
+  test('KORU 逐币核仓部分成交时不得将未知币种或主行反证当作缺字段 ' + fault, { timeout: 8000 }, async t => {
+    const f = await exchange(t);
+    f.hooks.restAssets = row => [row, zeroUsdc];
+    await f.start({ qty: '20' });
+    // Abort an unexpected hedge at the fixture boundary so regressions cannot wait on an open order.
+    f.flags.onIoc = o => { f.fill(o, o.qty); f.service.preemptInFlight(); };
+    f.flags.onMaker = o => {
+      f.fill(o, '4');
+      const primary = { ...f.asset(), balance: '100000', upnl: '0' };
+      f.push('asset', fault === 'unknown-debt' ? { user_id: uid, exchange_type: 'CROSSEX', debt: '1' } :
+        fault === 'unknown-balance' ? { user_id: uid, coin: null, balance: '1' } :
+        fault === 'primary-debt' ? { ...primary, borrowed: '1' } : { ...primary, upnl: '-1' });
+      f.push('asset', zeroUsdc);
+      f.push('asset', primary);
+    };
+    await f.service.tick();
+    const job = f.ledger().job!;
+    assert.equal(f.flags.cancels, 1);
+    assert.equal(f.orders.length, 1, job.message);
+    assert.equal(job.status, 'review', job.message);
+    assert.equal(f.qty.GATE, '4');
+    assert.equal(f.qty.BINANCE, '0');
+    const reason = job.pushChecks?.[0]?.reason ?? '';
+    assert.match(reason, fault.startsWith('unknown') ? /未识别币种/ : /USDT/);
+    assert.match(reason, fault === 'unknown-debt' ? /debt 非零/ : fault === 'unknown-balance' ? /balance 非零/ :
+      fault === 'primary-debt' ? /borrowed 非零/ : /balance.*upnl.*equity/);
+  });
+}
+
 test('KORU 逐币核仓附属币种风险和同轮行情故障分别记下证据', async t => {
   const f = await exchange(t);
   await f.start({ qty: '20' });
@@ -1383,6 +1451,7 @@ for (const phase of ['订阅', '批前', '重连', '批间', '批间断线', '�
     assert.match(history, /USDC.*liability 非零/, job.message + history);
     assert.doesNotMatch(history, /000000000000000001|private-test-data|fictional-secret/);
     if (phase === '缺失后冲突') assert.match(history, /USDC equity 缺失/);
+    if (phase === '并发') assert.match(history, /positions 读取超时或连接异常/);
     f.restart();
     assert.deepEqual(f.ledger().job!.pushChecks, job.pushChecks);
   });

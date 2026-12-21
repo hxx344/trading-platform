@@ -79,6 +79,7 @@ export class ReadFailure extends Error {
 type AssetIssue = { reason: string; retryable: boolean };
 type PositionIds = Partial<Record<LegacyVenue, [string, string]>>;
 type ReadVeto = {
+  failedRead?: Pick<ReadFailure, 'source' | 'reason' | 'transient'>;
   available?: string; risks: Account['risks']; positions?: PositionIds; positionVersion?: string; assetIssue?: AssetIssue; onlyBalanceMissing: boolean;
 };
 const readVetoes = new WeakMap<ReadFailure, ReadVeto>();
@@ -820,10 +821,38 @@ function inspectSingleUsdt(account: Row, user: string, equity: string, initial: 
     (errors.length > 6 ? '，另有 ' + (errors.length - 6) + ' 项异常' : ''), !conflicts.length);
 }
 
+// Cross-margin only: this plan admits no spot orders or isolated margin.
+// The two signed inputs each have at most 30 integer and 36 decimal digits.
+const AssetDecimal = Decimal.clone({ precision: 80 });
+export function primaryAssetConflicts(row: Row, expectedEquity?: string) {
+  const conflicts: string[] = [];
+  const read = (key: string) => {
+    if (row[key] == null) return;
+    const value = usable(() => amount(row[key]));
+    if (value === undefined) conflicts.push(key + ' 格式无效');
+    return value;
+  };
+  const balance = read('balance'), upnl = read('upnl');
+  if (balance !== undefined) {
+    const available = usable(() => amount(row.available_balance));
+    if (available !== undefined && cmp(available, balance) > 0) conflicts.push('available_balance 超过 balance');
+    const equity = expectedEquity ?? usable(() => amount(row.equity));
+    if (upnl !== undefined && equity !== undefined && !new AssetDecimal(balance).plus(upnl).eq(equity)) {
+      conflicts.push('balance 与 upnl 合计和 equity 不符');
+    }
+  }
+  for (const key of extraAmounts) {
+    const value = read(key);
+    if (value !== undefined && value !== '0') conflicts.push(key + ' 非零');
+  }
+  return conflicts;
+}
+
 function inspectPrimary(asset: Row, user: string, equity: string, initial: string, maintenance: string,
   budget?: { available?: string }): AssetIssue | undefined {
   const missing: string[] = [], conflicts: string[] = [];
   if (!cleanMakerFields(asset)) conflicts.push('资产行带错误或拒绝标记');
+  if (budget) conflicts.push(...primaryAssetConflicts(asset, equity));
   if (asset.user_id != null && asset.user_id !== user) conflicts.push('user_id 与专户不符');
   for (const [key, expected] of Object.entries({ coin: 'USDT', exchange_type: 'CROSSEX' })) {
     if (asset[key] == null) missing.push(key);
@@ -1616,6 +1645,7 @@ export function createClient(credentials: Credentials, fetchImpl: typeof fetch =
         }
         const failure = veto.assetIssue && !veto.assetIssue.retryable
           ? new ReadFailure('CrossEx 返回数据缺失或异常，无法确认结果', false, false, 'accounts', 'asset') : error;
+        if (failure !== error) veto.failedRead = { source: error.source, reason: error.reason, transient: error.transient };
         readVetoes.set(failure, veto);
         throw failure;
       });

@@ -468,6 +468,33 @@ test('KORU 分批开仓双 FOK 查单超时仅重查同一受理号，核不清�
   }
 });
 
+test('KORU 批前复查授权到期与 FOK 超时后原号矛盾均记录最终中止原因', async t => {
+  const generic = await fixture(t);
+  await generic.start({ mode: 'maker', makerLeg: 'B' });
+  generic.flags.stale = true;
+  await generic.tick();
+  await generic.tick(86_400_000);
+  const expired = (await generic.read()).job!;
+  assert.equal(expired.status, 'paused');
+  assert.match(expired.pushChecks![0].result, /中止.*24 小时/);
+  assert.equal(generic.orders.length, 0);
+
+  const f = await fixture(t);
+  await f.start();
+  let reads = 0;
+  f.flags.reads.lookup = async () => {
+    if (++reads === 1) throw new ReadFailure('private-test-data', false, true);
+    return { ...f.orders[0], id: '99' };
+  };
+  await f.tick();
+  const job = (await f.read()).job!;
+  assert.equal(job.status, 'review');
+  assert.match(job.pushChecks![0].reason, /Gate FOK 原号核对.*超时/);
+  assert.match(job.pushChecks![0].result, /复查中止/);
+  assert.equal(f.orders.length, 1);
+  assert.ok(job.pending);
+});
+
 test('KORU 分批开仓空腿 Maker 仅明确受理且触价或本地正常撤余可以续单', async t => {
   for (const cause of ['touch', 'display', 'noAck', 'local', 'early', 'cancelError', 'mixed']) {
     const f = await fixture(t);

@@ -1202,7 +1202,7 @@ for (const kind of [
 }
 
 for (const kind of ['empty', 'listed-empty', 'field', 'periodic', 'network', 'network-position', 'low-margin', 'uid', 'debt', 'multi', 'mismatch',
-  'pause', 'stop', 'kill', 'expired', 'changed', 'foreign', 'late-risk', 'lookup-failure'] as const) {
+  'pause', 'stop', 'kill', 'expired', 'changed', 'foreign', 'late-risk', 'lookup-failure', 'late-debt', 'late-coin', 'late-price', 'capacity-error', 'capacity-low', 'periodic-low'] as const) {
   test('KORU 专户核仓复查 跟踪 ' + kind, { timeout: 9000 }, async t => {
     t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
     const f = await exchange(t, undefined, { pause: async () => { await new Promise<void>(r => setImmediate(r)); } });
@@ -1226,13 +1226,18 @@ for (const kind of ['empty', 'listed-empty', 'field', 'periodic', 'network', 'ne
     f.flags.onMaker = o => {
       if (f.orders.length > before + 1) { events.push('repost'); f.fill(o, o.qty); return; }
       f.push('order', o);
-      setImmediate(() => { t.mock.timers.tick(2100); f.publish('GATE'); f.publish('BINANCE'); });
+      setImmediate(() => {
+        if (kind === 'capacity-error') f.hooks.capacityFailure = new Response('invalid');
+        if (kind === 'capacity-low' || kind === 'periodic-low') f.flags.capacity = '5';
+        t.mock.timers.tick(kind === 'capacity-error' || kind.endsWith('-low') ? 2600 : 2100);
+        f.publish('GATE'); f.publish('BINANCE');
+      });
       f.hooks.openOrders = active => {
         if (events.length) { events.push('orders'); return active; }
         events.push('track');
         if (kind === 'low-margin') f.flags.margin = '1';
         if (network) return [];
-        if (kind === 'periodic') return active;
+        if (kind === 'periodic' || kind === 'periodic-low') return active;
         f.tickers.at(-1)!.push(bookTicker('9.97', '9.98'));
         return kind === 'empty' ? [] : [o];
       };
@@ -1268,6 +1273,8 @@ for (const kind of ['empty', 'listed-empty', 'field', 'periodic', 'network', 'ne
       };
       f.hooks.onLookup = row => {
         if (row !== o || !events.includes('asset')) return;
+        if (kind === 'capacity-error') f.hooks.capacityFailure = undefined;
+        if (kind.endsWith('-low')) f.flags.capacity = '';
         f.flags.margin = '100000';
         if (f.ledger().job?.pending) { events.push('detail'); return; }
         events.push('recheck');
@@ -1277,6 +1284,12 @@ for (const kind of ['empty', 'listed-empty', 'field', 'periodic', 'network', 'ne
         if (kind === 'expired') t.mock.timers.tick(86_400_000);
         if (kind === 'changed') f.ids.GATE = '9090';
         if (kind === 'foreign') f.hooks.openOrders = () => [{ ...o, order_id: '888', text: 'foreign', state: 'OPEN' }];
+        if (kind === 'late-debt') {
+          f.push('asset', { ...f.asset(), equity: undefined });
+          f.push('asset', { ...f.asset(), liability: '0.123456789' });
+        }
+        if (kind === 'late-coin') f.push('asset', { ...f.asset(), coin: 'PRIVATE' });
+        if (kind === 'late-price') f.push('asset', { ...f.asset(), price: '0.123456789' });
         if (kind === 'late-risk') f.hooks.restAssets = r => [{ ...r, liability: '0.123456789' }];
         if (kind === 'lookup-failure') f.hooks.lookupReply = () => { throw new Error('private-test-data'); };
       };
@@ -1290,6 +1303,17 @@ for (const kind of ['empty', 'listed-empty', 'field', 'periodic', 'network', 'ne
     assert.equal(events.filter(e => e === 'asset').length, 1, note);
     assert.ok(job.pushChecks?.length, note);
     assert.doesNotMatch(JSON.stringify([job.pushChecks, job.message]), /private-test-data|PRIVATE|0\.123456789|fictional-secret|isolated-key/);
+    if (kind === 'late-debt' || kind === 'late-coin' || kind === 'late-price') {
+      assert.ok(events.includes('recheck'), note);
+      assert.match(job.status, /^(paused|review)$/, note);
+      assert.equal(job.done, '0');
+      assert.equal(sent.length, 1);
+      const field = kind === 'late-debt' ? 'liability' : kind === 'late-coin' ? 'coin' : 'price';
+      assert.ok(job.pushChecks[0].reason.includes('asset.' + field), note);
+      assert.match(job.pushChecks[1].reason, /accounts\.assets/);
+      assert.match(job.pushChecks[1].result, /中止/);
+      return;
+    }
     const { reason, result } = job.pushChecks[0];
     if (network) {
       assert.match(reason, /accounts|持仓编号/);
@@ -1338,6 +1362,8 @@ for (const kind of ['empty', 'listed-empty', 'field', 'periodic', 'network', 'ne
       }
       if (kind === 'pause' || kind === 'stop') assert.ok(control);
       if (kind === 'late-risk') assert.match(result, /liability/);
+      if (kind === 'capacity-error') assert.match(result, /容量响应无效/);
+      if (kind.endsWith('-low')) assert.match(result, /容量不足/);
       if (kind === 'changed') assert.match(result, /持仓编号/);
       if (kind === 'foreign') assert.match(result, /挂单/);
       if (kind === 'expired') assert.match(result, /24 小时|时限|授权/);
@@ -1438,8 +1464,63 @@ for (const stage of ['before', 'before-conflict', 'repost', 'repost-lag-conflict
   });
 }
 
-for (const kind of ['clears', 'identity', 'hedge', 'pause'] as const) {
-  test('KORU 专户核仓复查 批间 ' + kind, async t => {
+for (const phase of ['重挂', '批末']) {
+  for (const kind of ['clears', 'external', 'filtered', 'pagination', 'changed']) {
+    test('KORU 空闲核仓中断复查 ' + phase + ' ' + kind, async t => {
+      const f = await exchange(t);
+      const repost = phase === '重挂';
+      if (repost) {
+        f.flags.gateAsk = '10.10';
+        f.flags.shortBid = '10.05';
+        f.flags.onMaker = o => f.fill(o, f.orders.length === 1 ? '4' : o.qty);
+        f.flags.onIoc = o => {
+          f.fill(o, o.qty);
+          if (o.qty === '4') setImmediate(() => { f.flags.shortBid = '10.01'; f.publish('BINANCE'); });
+        };
+      } else f.flags.skipPosition = true;
+      await f.start({ qty: '20' });
+      const events: string[] = [];
+      f.hooks.beforeAccount = async () => {
+        if (repost ? !f.flags.cancels : f.orders[1]?.state !== 'FILLED') return;
+        events.push('offline');
+        f.hooks.beforeAccount = async () => { events.push('fresh'); };
+        f.hooks.onLookup = o => events.push(o.exchange_type);
+        f.hooks.openOrders = rows => {
+          f.hooks.openOrders = v => v;
+          if (kind === 'pagination') f.hooks.openHeaders = { 'x-pagination-total': '1' };
+          if (kind === 'changed') f.ids.GATE = '99999';
+          if (kind === 'external' || kind === 'filtered') return [{ ...f.orders[0], text: 'foreign', order_id: '9999',
+            state: 'OPEN', executed_qty: '0', executed_avg_price: '0',
+            symbol: kind === 'filtered' ? 'GATE_FUTURE_EWY_USDT' : symbol('GATE') }];
+          return rows;
+        };
+        throw new Error('private-test-data');
+      };
+      await f.service.tick();
+      const job = f.ledger().job!;
+      const note = job.message + ' ' + events.join(' ');
+      assert.deepEqual(events.slice(0, 4), ['offline', 'GATE', 'BINANCE', 'fresh'], note);
+      const check = job.pushChecks?.[0];
+      assert.ok(check, note);
+      assert.match(check.reason, /accounts.*超时/);
+      assert.doesNotMatch(JSON.stringify(check), /private-test-data/);
+      if (kind === 'clears') {
+        assert.match(check.result, /复查通过/);
+        assert.equal(job.status, 'running', note);
+        assert.equal(job.done, '10');
+        assert.equal(f.orders.length, repost ? 4 : 2);
+      } else {
+        assert.match(check.result, kind === 'changed' ? /持仓编号/ : /挂单/);
+        assert.match(job.status, /^(paused|review)$/, note);
+        assert.equal(job.done, repost ? '4' : '10');
+        assert.equal(f.orders.length, 2);
+      }
+    });
+  }
+}
+
+for (const kind of ['clears', 'identity', 'hedge', 'pause', 'pagination', 'push'] as const) {
+  for (const partial of [false, true]) test('KORU 专户核仓复查 批间 ' + kind + (partial ? ' positions 中断' : ''), async t => {
     t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
     const f = await exchange(t);
     const id = await f.start({ qty: '20' });
@@ -1450,14 +1531,28 @@ for (const kind of ['clears', 'identity', 'hedge', 'pause'] as const) {
       f.publish('GATE'); f.publish('BINANCE');
       await f.service.tick();
     };
+    if (kind === 'push') f.push('position', { ...f.position('GATE'), position_id: '76543' });
     f.flags.trackRisk = 'missing-asset';
+    if (partial) f.hooks.beforePositions = async () => {
+      f.hooks.beforePositions = async () => {};
+      throw new Error('private-test-data');
+    };
     await next();
     const pending = f.ledger().job!;
+    if (kind === 'push') {
+      assert.equal(pending.status, 'paused', pending.message);
+      assert.match(pending.message, /推送/);
+      f.flags.trackRisk = '';
+      await next();
+      assert.equal(f.orders.length, 2);
+      return;
+    }
     assert.equal(pending.status, 'running', pending.message);
     assert.match(pending.pushChecks?.[0].reason ?? '', /accounts\.assets/);
     assert.equal(f.orders.length, 2);
     f.flags.trackRisk = '';
     if (kind === 'identity') f.ids.GATE = '76543';
+    if (kind === 'pagination') f.hooks.openHeaders = { 'x-pagination-total': '1', 'x-pagination-offset': '1' };
     if (kind === 'pause') await f.pause(id);
     const reads: string[] = [];
     f.hooks.lookupReply = row => {
@@ -1485,6 +1580,7 @@ for (const kind of ['clears', 'identity', 'hedge', 'pause'] as const) {
       assert.doesNotMatch(record.result, /复查通过|未完成/);
       if (kind === 'identity') assert.match(record.result, /持仓编号/);
       if (kind === 'hedge') assert.ok(reads.includes('BINANCE'));
+      if (kind === 'pagination') assert.match(job.message, /分页/);
     }
   });
 }

@@ -554,6 +554,22 @@ export function makerState(link: MakerLink, book: Book, initialBase: Account, si
       if (checkLate && !cleanMakerFields(row)) protocolVeto ||= '专户推送带有错误或拒绝标记';
       if (channel === 'position') shouldWake = position(row);
       else if (channel === 'asset') {
+        // In split Maker openings the REST fallback can supply missing
+        // values, but may never erase explicit contrary asset evidence.
+        if (checkLate) {
+          const reject = (field: string, cause: string) => {
+            protocolVeto ||= '单一 USDT 资产推送 asset.' + field + ' ' + cause;
+            throw new PushProblem(protocolVeto);
+          };
+          if (row.coin != null && row.coin !== 'USDT') reject('coin', '币种不符');
+          if (row.exchange_type != null && row.exchange_type !== 'CROSSEX') reject('exchange_type', '账户类型不符');
+          for (const field of ['price', 'liability', 'borrowing_initial_margin', 'borrowing_maintenance_margin']) {
+            if (row[field] == null) continue;
+            const value = row[field];
+            if (typeof value !== 'string' || !/^-?\d{1,30}(?:\.\d{1,36})?$/.test(value)) reject(field, '格式无效');
+            if (!decimal(value).eq(field === 'price' ? 1 : 0)) reject(field, field === 'price' ? '折算价格不符' : '非零');
+          }
+        }
         const update = margin(row, time, base);
         if (!update) {
           if (assetDisabled && funds === undefined) return;

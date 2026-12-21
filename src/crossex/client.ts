@@ -10,7 +10,7 @@ import { openPrivate, subscribePrivate, type PrivateSocket } from './private-str
 import { executionPrices } from './maker-market.ts';
 import { intentSymbol, isLegacyVenue, legacyKoruSymbol, parseSymbolInfo, splitKoruOpen } from './pair.ts';
 import { ALL_VENUES, isTradingVenue, batchPrefix, incremental, iocBatch, isIncrementalOrder, isMakerTif, isMarketOrder, isRebalanceOrderText, LEGACY_VENUES, makerBatch, usesKoruOpenRecovery } from './types.ts';
-import type { Account, Credentials, CrossExClient, EvidenceWatch, HistoryKind, HistoryPageHeaders, HistoryPageReply, Intent, LegacyVenue, Observation, Order, PositionDetail, ReadWatch, Trade, Venue } from './types.ts';
+import type { Account, Credentials, CrossExClient, EvidenceWatch, HistoryKind, HistoryPageHeaders, HistoryPageReply, Intent, LegacyVenue, Observation, Order, Plan, PositionDetail, ReadWatch, Trade, Venue } from './types.ts';
 
 const HOST = 'https://api.gateio.ws';
 const PREFIX = '/api/v4/crossex/';
@@ -1170,7 +1170,27 @@ export function createClient(credentials: Credentials, fetchImpl: typeof fetch =
     if (write) throw new Error('CrossEx 写入结果未知，请按原请求核对');
     throw new ReadFailure('CrossEx 查询失败，请检查账户与权限', false, transientReadStatus(status), source, 'http');
   }
-  const get = async (path: string, query?: string) => dataOf(await request('GET', path, query));
+  function accountData(reply: Awaited<ReturnType<typeof request>>, auditMaker: boolean) {
+    const { data, status, source } = reply;
+    if (auditMaker) {
+      const label = isRecord(data) ? data.label : data;
+      if (typeof label === 'string' && DENIED.has(label)) {
+        throw new ReadFailure('CrossEx 鉴权失败，请检查密钥、权限与 IP 白名单', true, false, source);
+      }
+      // An error status does not erase an order, balance or protocol veto
+      // in the body. Permit only evidence-free transport failures to retry.
+      if (transientReadStatus(status)) {
+        if (Array.isArray(data) && (source === 'positions' || source === 'open_orders') &&
+            isTruncated(data.length, reply.headers, source === 'positions' ? 10_000 : 1000)) {
+          throw new ReadFailure('CrossEx 列表不完整或格式异常', false, false, source, 'pagination');
+        }
+        checkAccount(!(Array.isArray(data) ? data.length : isRecord(data) && Object.keys(data).length),
+          source + ' HTTP ' + status + ' 同时返回非空数据，无法排除冲突');
+      }
+    }
+    return dataOf(reply);
+  }
+  const readBalance = async (auditMaker: boolean) => accountData(await request('GET', 'accounts'), auditMaker);
   async function post(path: 'orders' | 'positions/leverage', payload: Row, watch?: EvidenceWatch) {
     const reply = await request('POST', path, '', payload,
       (incremental(payload.time_in_force) || payload.type === 'MARKET') ? LIVE_LEG_TIMEOUT : undefined);
@@ -1226,25 +1246,26 @@ export function createClient(credentials: Credentials, fetchImpl: typeof fetch =
     }
     return data;
   }
-  async function listReply(path: 'open_orders' | 'history_orders' | 'history_trades', query: string, watch?: ReadWatch, timeoutMs = 6000, allowUnparsed = false) {
+  async function listReply(path: 'open_orders' | 'history_orders' | 'history_trades', query: string, watch?: ReadWatch,
+    timeoutMs = 6000, allowUnparsed = false, auditMaker = false) {
     try {
       const reply = await request('GET', path, query, undefined, timeoutMs, allowUnparsed);
       observe(watch, reply.data, path === 'history_trades' ? 'trades' : 'orders');
-      return { data: dataOf(reply), headers: reply.headers };
+      return { data: accountData(reply, auditMaker), headers: reply.headers };
     } finally {
       if (path === 'open_orders' && watch && 'capture' in watch) watch.openOrdersDone();
     }
   }
-  const openList = async (watch?: ReadWatch) => {
-    const { data, headers } = await listReply('open_orders', '', watch);
+  const openList = async (watch: ReadWatch | undefined, auditMaker: boolean) => {
+    const { data, headers } = await listReply('open_orders', '', watch, undefined, false, auditMaker);
     if (Array.isArray(data) && isTruncated(data.length, headers, 1000)) truncatedOpenOrders.add(data);
     return data;
   };
   // A replacement key has not yet proved its UID. Do not accept anonymous rows
   // under that key until the sibling account response independently binds it.
-  async function candidateAccount(watch: ReadWatch) {
+  async function candidateAccount(watch: ReadWatch, auditMaker: boolean) {
     try {
-      const [balance, open] = await Promise.allSettled([get('accounts'), request('GET', 'open_orders')]);
+      const [balance, open] = await Promise.allSettled([readBalance(auditMaker), request('GET', 'open_orders')]);
       if (open.status === 'fulfilled') {
         const data = open.value.data;
         const owner = balance.status === 'fulfilled' && isRecord(balance.value) ? balance.value.user_id : undefined;
@@ -1256,24 +1277,49 @@ export function createClient(credentials: Credentials, fetchImpl: typeof fetch =
       }
       if (balance.status === 'rejected') throw balance.reason;
       if (open.status === 'rejected') throw open.reason;
-      return [dataOf(open.value), balance.value];
+      return [accountData(open.value, auditMaker), balance.value];
     } finally {
       if ('capture' in watch) watch.openOrdersDone();
     }
   }
-  async function readLeverage(symbols: readonly string[], required?: ReadonlySet<string>) {
+  async function readPositions(auditMaker: boolean) {
+    const reply = await request('GET', 'positions');
+    const data = accountData(reply, auditMaker);
+    if (auditMaker && Array.isArray(data) && isTruncated(data.length, reply.headers, 10_000)) {
+      throw new ReadFailure('CrossEx 列表不完整或格式异常', false, false, 'positions', 'pagination');
+    }
+    return data;
+  }
+  async function readLeverage(symbols: readonly string[], required?: ReadonlySet<string>, auditPlan?: Plan) {
     const uniqueSyms = [...new Set(symbols)];
+    async function query(symbols: string) {
+      const reply = await request('GET', 'positions/leverage', 'symbols=' + symbols);
+      // Even a single-symbol lookup may repeat the other leg. Check both
+      // before merging, falling back or losing a sibling to a timeout.
+      const data = reply.data;
+      if (auditPlan && isRecord(data) && reply.status !== 401 && reply.status !== 403) {
+        for (const venue of ['GATE', auditPlan.short] as const) {
+          const key = symbol(venue);
+          if (!Object.hasOwn(data, key)) continue;
+          const value = usable(() => amount(data[key], 'positive'));
+          const target = venue === 'GATE' ? auditPlan.gateLeverage : auditPlan.shortLeverage;
+          checkAccount(value && cmp(value, target) === 0,
+            'positions/leverage ' + venue + (value ? ' 实际杠杆已变化' : ' 实时杠杆格式无效'), '实际杠杆已变化，请重新预览');
+        }
+      }
+      return accountData(reply, !!auditPlan);
+    }
     let result: Record<string, unknown>;
     try {
-      const raw = await get('positions/leverage', 'symbols=' + uniqueSyms.join(','));
+      const raw = await query(uniqueSyms.join(','));
       check(isRecord(raw));
       result = raw;
     } catch (error) {
-      if (!required || (error instanceof ReadFailure && error.auth)) throw error;
+      if (!required || (error instanceof ReadFailure && error.auth) || (auditPlan && error instanceof AccountDataError)) throw error;
       const reqList = uniqueSyms.filter(s => required.has(s));
       if (!reqList.length) return {};
       if (reqList.length === uniqueSyms.length) throw error;
-      const raw = await get('positions/leverage', 'symbols=' + reqList.join(','));
+      const raw = await query(reqList.join(','));
       check(isRecord(raw));
       result = raw;
     }
@@ -1281,7 +1327,7 @@ export function createClient(credentials: Credentials, fetchImpl: typeof fetch =
     await collect(uniqueSyms.filter(k => !Object.hasOwn(result, k)).map(async k => {
       const mandatory = !required || required.has(k);
       try {
-        const single = await get('positions/leverage', 'symbols=' + k);
+        const single = await query(k);
         if (isRecord(single) && Object.hasOwn(single, k)) {
           result[k] = single[k];
           return;
@@ -1289,7 +1335,7 @@ export function createClient(credentials: Credentials, fetchImpl: typeof fetch =
         if (mandatory) checkAccount(false, '未取得 CrossEx positions/leverage 实时杠杆，请核对账户设置',
           '未能读取组合两腿实时杠杆，请刷新核对');
       } catch (error) {
-        if (mandatory) throw error;
+        if (mandatory || (auditPlan && (error instanceof AccountDataError || (error instanceof ReadFailure && error.auth)))) throw error;
       }
     }));
     return result;
@@ -1356,11 +1402,11 @@ export function createClient(credentials: Credentials, fetchImpl: typeof fetch =
       const requiredLevs = resolveRequired();
       const trackedSet = new Set(isWildcardTracked() ? ['*'] : leverageSyms);
       const candidate = watch && !uid;
-      const orders = candidate ? undefined : openList(watch);
-      const funds = candidate ? undefined : get('accounts');
-      const accountReads = candidate ? candidateAccount(watch) : collect([orders!, funds!]);
-      const holdings = get('positions');
-      const levels = readLeverage(leverageSyms, requiredLevs);
+      const orders = candidate ? undefined : openList(watch, auditMaker);
+      const funds = candidate ? undefined : readBalance(auditMaker);
+      const accountReads = candidate ? candidateAccount(watch, auditMaker) : collect([orders!, funds!]);
+      const holdings = readPositions(auditMaker);
+      const levels = readLeverage(leverageSyms, requiredLevs, auditMaker ? expected.plan : undefined);
       const [pair, positions, leverage] = await collect([accountReads, holdings, levels]).catch(async error => {
         if (!(error instanceof ReadFailure && error.transient) || candidate) throw error;
         // The full parser cannot run on a partial read. Preserve independent vetoes from

@@ -589,7 +589,7 @@ async function confirmedAccount(
   settled?: ReadonlyMap<string, SettledOrder>,
   beforeRead?: () => number | undefined,
   requireAllSymbols = false,
-  beforeRetry?: (error: ReadFailure) => void,
+  recoverRead?: (error: ReadFailure) => Promise<Account>,
 ) {
   const positionDelays = [0, 150, 350] as const;
   let posAttempt = 0;
@@ -603,7 +603,7 @@ async function confirmedAccount(
     } catch (error) {
       // Only retry an idle read. Never delay withdrawal of a live order.
       if (!maker && !requireAllSymbols && networkAttempt < 2 && canRepeatIdleRead(rt, error)) {
-        if (error instanceof ReadFailure) beforeRetry?.(error);
+        if (error instanceof ReadFailure && recoverRead) return recoverRead(error);
         await rt.pause(++networkAttempt * 250);
         if (rt.stopping() || rt.book.state.job?.status !== 'running') throw error;
         continue;
@@ -876,7 +876,6 @@ export async function executeMaker(rt: Runtime, initialPrice: Pricing, initialGu
   async function idleSnapshot(stage: string, previous: Account['positions'], start: Account['positions'], strict: boolean) {
     let raw: Account | undefined;
     let missing: string | undefined;
-    let readFailure: string | undefined;
     const a = await confirmedAccount(rt, null, previous, undefined, (acc, readStart) => {
       raw = acc;
       fast?.checkRest(acc, readStart);
@@ -894,15 +893,21 @@ export async function executeMaker(rt: Runtime, initialPrice: Pricing, initialGu
         if (acc.openOrders.length || strict || interrupted()) throw conflict(missing);
         requireOwned(book.state, acc, now());
       }
-    }, start, settledInBatch, () => fast?.debitCount, strict, error => {
+    }, start, settledInBatch, () => fast?.debitCount, strict, !auditAssets ? undefined : async error => {
+      const reason = stage + '时，' + executionReason(error, '账户读取失败');
       const partial = readVeto(error);
-      if (auditAssets && partial?.positions) fast!.checkPartialPositions(partial.positions);
-      readFailure ??= stage + '时，' + executionReason(error, '账户读取失败');
+      try {
+        if (partial?.positions) fast!.checkPartialPositions(partial.positions);
+        requestAccountCheck(link?.lastGroup[0]?.id, reason);
+      } catch (cause) {
+        noteFailure(reason);
+        throw cause;
+      }
+      // Do not reuse a raw snapshot from an earlier position-lag attempt.
+      raw = undefined;
+      return (await checkLatePush(fast!.pushFault!)).a;
     });
     fast?.guard();
-    if (readFailure && !missing) {
-      recordPush({ at: now(), reason: readFailure }, '补读通过，已核实挂单与双腿实仓');
-    }
     if (missing) {
       requestAccountCheck(link?.lastGroup[0]?.id, missing);
       return checkLatePush(fast!.pushFault!);
@@ -966,6 +971,9 @@ export async function executeMaker(rt: Runtime, initialPrice: Pricing, initialGu
     let checkedTrades = 0;
     let trackingError: Error | undefined;
     let pendingTrack: Promise<void> | undefined;
+    // A fill or cancellation can pre-empt slow quote reads. Drain them after
+    // settling this order, before any recovery can authorize a repost.
+    const interruptedPrices: Promise<string | undefined>[] = [];
     let nativeWithdrawal = false;
     let sawSupersededOpen = false;
     let listedCancel: Order | undefined;
@@ -1643,6 +1651,13 @@ export async function executeMaker(rt: Runtime, initialPrice: Pricing, initialGu
           });
           const trackingPrices = link ? link.prices.read(market, plan) : market.read(plan.short, true);
           const tracking = Promise.all([trackingPrices, account]);
+          if (auditAssets) {
+            const done = book.state.job!.done;
+            interruptedPrices.push(trackingPrices.then(prices =>
+              koruWaitRisk(prices, plan, null, done, job.startOwned),
+            ).catch(error => error instanceof InvalidOpenProtection ? error.message :
+              executionReason(error, '跟踪盘口和开仓限制读取失败')));
+          }
           const result = await Promise.race([interrupted, tracking]).catch(async error => {
             // A sibling quote failure must never be hidden behind an account retry.
             withdraw('risk');
@@ -1718,6 +1733,11 @@ export async function executeMaker(rt: Runtime, initialPrice: Pricing, initialGu
       if (pendingTrack) await pendingTrack;
       if (trackingError) throw trackingError;
       if (!final) throw conflict('Gate 回报频率异常，已停止挂单');
+      const quoteFailure = (await Promise.all(interruptedPrices)).find(Boolean);
+      if (quoteFailure && (fast?.pushFault || missingCancelId || disconnected)) {
+        recoveryVeto ||= '跟踪核仓同期行情异常，' + quoteFailure;
+        noteFailure(recoveryVeto);
+      }
       // A terminal first lookup skipped the live-order cancellation check.
       priorCancelAt();
       recordGateCapacity(final.filled, final.average);

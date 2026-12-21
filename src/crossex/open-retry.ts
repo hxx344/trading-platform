@@ -80,7 +80,7 @@ export async function readBatchInputs(job: Job, market: Promise<Market>, account
 
 // Call only before dispatch, after a proven unsent refusal, or after exact zero-fill settlement.
 // The existing scheduler starts a new preflight. No order, quote, quota or authorization is reused.
-export function waitForOpen(rt: Runtime, original: Job, fence: number | undefined, reason: string, settled = false, assetVersion?: string) {
+export function waitForOpen(rt: Runtime, original: Job, fence: number | undefined, reason: string, settled = false, accountCheck?: { positionVersion?: string }) {
   const { book } = rt;
   const s = book.state, job = s.job, at = rt.now();
   if (!job || job.id !== original.id || job.status !== 'running' || job.stopRequested ||
@@ -108,7 +108,8 @@ export function waitForOpen(rt: Runtime, original: Job, fence: number | undefine
     }
     const seconds = Math.max(current.plan.intervalSec, delay);
     current.openRetry = { done: current.done, attempts: used + 1, version: rt.link?.version, checkAt: at,
-      assetVersion: assetVersion ?? (used ? current.openRetry?.assetVersion : undefined) };
+      accountCheck: used && current.openRetry?.accountCheck?.positionVersion ? current.openRetry.accountCheck :
+        accountCheck ?? (used ? current.openRetry?.accountCheck : undefined) };
     logCheck(current, at, reason, seconds + ' 秒后进行第 ' + (used + 1) + ' 次批前复查，尚未完成');
     current.message = reason + '，' + seconds + ' 秒后自动复查（' + (used + 1) + '/' + DELAYS.length + '）';
     current.nextAt = at + seconds * 1000;

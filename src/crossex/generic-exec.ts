@@ -408,7 +408,8 @@ export async function executePairBatch(runtime: Runtime): Promise<{ retryAfterMs
       book.update(s => {
         s.inBatch = false;
         s.job!.status = wantStopped() ? 'stopped' : 'paused';
-        s.job!.message = error instanceof Error ? error.message : '本次确认已满 24 小时，已暂停';
+        s.job!.message = executionReason(error, '本次确认已满 24 小时，已暂停');
+        finishOpenCheck(s.job!, '中止，' + s.job!.message);
         s.job!.nextAt = null;
         s.job!.updatedAt = now();
       });

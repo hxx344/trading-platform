@@ -204,9 +204,88 @@ test('CrossEx 单一 USDT 逐字段判定，缺项不能覆盖同轮资产反证
   }
 });
 
+const splitMakerPlan: Plan = { mode: 'maker', action: 'open', short: 'BINANCE', qty: '9000', slice: '200', intervalSec: 5,
+  spreadBps: '0', slippageBps: '10', capital: '100000', gateLeverage: '25', shortLeverage: '20', feeBps: '0', dividend: '0' };
+test('CrossEx 分批开仓在杠杆合并与补读前保留各腿反证，缺页仓位不作空仓', async () => {
+  const expected = { plan: splitMakerPlan, owned: { GATE: '0', BINANCE: '0', OKX: '0' } };
+  const read = (levels: (symbols: string) => unknown, positions: Response = Response.json([]), plan = splitMakerPlan) => {
+    const calls: string[] = [];
+    const client = createClient(creds, async input => {
+      const url = new URL(String(input));
+      const path = url.pathname.replace('/api/v4/crossex/', '');
+      if (path === 'accounts') return Response.json({ ...account, assets: [singleAsset] });
+      if (path === 'positions') return positions;
+      if (path === 'open_orders') return Response.json([]);
+      const symbols = url.searchParams.get('symbols') ?? '';
+      calls.push(symbols);
+      const result = levels(symbols);
+      if (result instanceof Error) throw result;
+      return result instanceof Response ? result : Response.json(result);
+    }, undefined, '19', undefined, () => [gate, binance]);
+    return { calls, account: client.account(undefined, { ...expected, plan }) };
+  };
+  const combined = [gate, binance, okx].join(',');
+  const offline = new Error(creds.secret);
+  const veto = (e: unknown) => e instanceof AccountDataError && /positions\/leverage GATE/.test(e.detail) &&
+    !e.detail.includes(creds.secret);
+  for (const value of ['5', null, creds.secret]) {
+    const first = read(s => s === combined ? { [gate]: value, [okx]: '12' } : offline);
+    await assert.rejects(first.account, veto);
+    assert.deepEqual(first.calls, [combined]);
+  }
+  const retry = read(s => s === combined ? { [gate]: '25', [okx]: '12' } : offline);
+  await assert.rejects(retry.account, (e: unknown) => e instanceof ReadFailure && e.transient && e.source === 'leverage');
+  assert.deepEqual(retry.calls, [combined, binance]);
+  const initial = { [gate]: '25', [binance]: '20' };
+  const locked = read(s => s === combined ? initial : Response.json({ label: 'ACCOUNT_LOCKED' }, { status: 403 }));
+  await assert.rejects(locked.account, (e: unknown) => e instanceof ReadFailure && e.auth && !e.transient && e.source === 'leverage');
+  assert.deepEqual(locked.calls, [combined, okx]);
+  await assert.rejects(read(s => s === combined ? offline : { ...initial, [gate]: '5' }).account, veto);
+  await assert.rejects(read(s => s === combined ? { [gate]: '25' } :
+    s === binance ? offline : { [okx]: '12', [gate]: '5' }).account, veto);
+  await assert.rejects(read(s => s === combined ? { [gate]: '25', [okx]: '12' } : { ...initial, [gate]: '5' }).account, veto);
+  const valid = await read(s => s === combined ? { [gate]: '25.0', [okx]: '12' } : initial).account;
+  assert.deepEqual(valid.leverage, { GATE: '25', BINANCE: '20', OKX: '12' });
+  for (const headers of [{ 'x-pagination-total': '1' }, { 'x-pagination-offset': '1' }, { 'content-range': 'items */1' }]) {
+    await assert.rejects(read(() => offline, Response.json([], { headers })).account,
+      (e: unknown) => e instanceof ReadFailure && e.source === 'positions' && e.reason === 'pagination' && !e.transient);
+  }
+  const page = (total: string) => Response.json([], { headers: { 'x-pagination-total': total } });
+  await assert.rejects(read(() => leverage, page('1')).account,
+    (e: unknown) => e instanceof ReadFailure && e.source === 'positions' && !e.transient);
+  assert.deepEqual((await read(() => leverage, page('0')).account).positions, expected.owned);
+  const rpi = await read(() => ({ ...leverage, [gate]: '5' }), page('1'), { ...splitMakerPlan, mode: 'rpi' }).account;
+  assert.equal(rpi.leverage.GATE, '5');
+});
+
+test('CrossEx 分批开仓只允许无反证的临时 503 进入复查', async () => {
+  const expected = { plan: splitMakerPlan, owned: { GATE: '0', BINANCE: '0', OKX: '0' } };
+  const read = (key: string, data: unknown) => fixture({
+    accounts: { ...account, assets: [singleAsset] }, open_orders: [], positions: [],
+    [key]: data instanceof Response ? data : Response.json(data, { status: 503 }),
+  }, undefined, '19').client.account(undefined, expected);
+  await assert.rejects(read('accounts', { label: 'ACCOUNT_LOCKED', message: creds.secret }),
+    (e: unknown) => e instanceof ReadFailure && e.auth && !e.transient && e.source === 'accounts');
+  for (const [key, data] of [
+    ['accounts', { error: creds.secret }], ['open_orders', [open]], ['positions', [position]],
+    ['positions/leverage', { label: creds.secret }],
+  ] as const) {
+    await assert.rejects(read(key, data), (e: unknown) => {
+      assert.ok(e instanceof AccountDataError && e.detail.includes('503'));
+      assert.ok(e.detail.startsWith(key === 'positions/leverage' ? 'leverage' : key));
+      assert.doesNotMatch(e.detail, /test-secret|19272947239792819|cx-test-1/);
+      return true;
+    });
+  }
+  await assert.rejects(read('open_orders', Response.json([], { status: 503, headers: { 'x-pagination-total': '1' } })),
+    (e: unknown) => e instanceof ReadFailure && e.reason === 'pagination' && !e.transient);
+  for (const data of [null, [], {}, new Response('', { status: 503 }), new Response('offline', { status: 503 })]) {
+    await assert.rejects(read('accounts', data), (e: unknown) => e instanceof ReadFailure && e.transient && e.source === 'accounts');
+  }
+});
+
 test('CrossEx 并发读取故障时保留资产反证、持仓身份和空页截断信号', async () => {
-  const plan: Plan = { mode: 'maker', action: 'open', short: 'BINANCE', qty: '9000', slice: '200', intervalSec: 5,
-    spreadBps: '0', slippageBps: '10', capital: '100000', gateLeverage: '25', shortLeverage: '20', feeBps: '0', dividend: '0' };
+  const plan = splitMakerPlan;
   const expected = { plan, owned: { GATE: '100.3', BINANCE: '-100.3', OKX: '0' } };
   const read = (assets: unknown, extra = {}, override = plan) => fixture({
     accounts: { ...account, assets }, open_orders: [], positions: new Error(creds.secret), ...extra,

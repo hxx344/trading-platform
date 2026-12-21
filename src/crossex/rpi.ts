@@ -1354,7 +1354,10 @@ export async function executeMaker(rt: Runtime, initialPrice: Pricing, initialGu
           nextTrack = now() + trackCadence;
           if (decision.action === 'chase') evaluateLiveMarket(m);
         }
-        if (!withdrawing) await waitForFill(500);
+        if (!withdrawing) {
+          const wait = cooldowns || reconnected ? Math.min(500, deadline - now()) : 500;
+          if (wait > 0) await waitForFill(wait);
+        }
       }
       if (pendingTrack) await pendingTrack;
       if (trackingError) throw trackingError;

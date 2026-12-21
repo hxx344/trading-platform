@@ -2454,7 +2454,7 @@ test('Post-Only 临近批次上限恢复，180 秒即撤余，末笔成交仍只
   const start = f.flags.now;
   let count = 0, cancelledAt = 0;
   f.flags.placing = o => { if (o.venue === 'GATE' && ++count <= 4) rejectPostOnly(o); };
-  f.flags.onPause = ms => { if (ms === 5000) f.flags.now = start + 179_000; };
+  f.flags.onPause = ms => { if (ms === 5000) f.flags.now = start + 179_250; };
   f.flags.onCancel = () => {
     cancelledAt = f.flags.now - start;
     f.fill(f.maker(), '2');

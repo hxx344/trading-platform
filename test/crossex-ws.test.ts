@@ -644,6 +644,23 @@ test('普通 Maker 批间断线不得丢弃迟到反证或接管同量换仓', a
   }
 });
 
+for (const restore of [false, true]) test('普通 Maker 批内重连不能以缺失的持仓编号验证原有非零持仓，换号 ' + restore, async t => {
+  t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
+  const f = await exchange(t);
+  await f.start({ qty: '20', slice: '10' });
+  assert.equal((await f.tick()).job!.done, '10');
+  f.hooks.omitId = true;
+  f.hooks.onLookup = () => {
+    if (restore && f.flags.login === 2) { f.hooks.omitId = false; f.ids.BINANCE = '901'; }
+  };
+  f.flags.onMaker = o => { if (f.flags.login === 1) f.ws.close(1006); else f.fill(o, o.qty); };
+  t.mock.timers.tick(1200);
+  const s = await f.tick();
+  assert.ok(['review', 'paused'].includes(s.job!.status), s.job!.message);
+  assert.equal(s.job!.done, '10');
+  assert.equal(f.orders.length, 3);
+});
+
 test('普通 Maker 断线撤单中断连续触价计数，不额外授权新一轮', async t => {
   const f = await exchange(t);
   f.flags.onMaker = o => {

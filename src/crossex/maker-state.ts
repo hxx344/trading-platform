@@ -742,6 +742,16 @@ export function makerState(link: MakerLink, book: Book, initialBase: Account, si
           !next.ws.alive || next.ws.uid !== base.uid || next.binding !== link.binding || next.job !== link.job || next.version) {
         throw conflict('私有连接重建期间专户状态已变化');
       }
+      // A replacement connection must never supply a missing identity for
+      // an existing position. checkRest will compare the next raw snapshot
+      // with these same identities before resetBase can authorize an order.
+      for (const venue of venues) {
+        if (new D(book.state.owned[venue]).isZero()) continue;
+        const id = identities[venue], prior = link.verified?.positions[venue];
+        if (!id?.[0] || !id[1] || prior?.some((value, i) => value && value !== id[i])) {
+          rejectPosition(venue, '重连前持仓编号或创建时间缺失或变化');
+        }
+      }
       // Keep limits, debits, position identities and settled evidence. Only
       // a fresh, uninterrupted REST baseline can restore order authorization.
       next.notify = link.notify;

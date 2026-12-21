@@ -64,6 +64,7 @@ async function exchange(t: TestContext, commits?: number[], extraOptions?: Parti
     beforeAccount: async () => {}, afterAccount: () => {}, beforeDepth: async () => {}, omitId: false,
     onCancelSend: (_at: number) => {}, onPlaceSend: (_payload: Row, _at: number) => {},
     cancelReply: undefined as undefined | ((o: Row) => Record<string, unknown> | undefined),
+    deliverCancelReply: (deliver: () => void) => deliver(),
     restCancelReply: undefined as Response | undefined,
     openOrders: (active: Row[]) => active,
   };
@@ -191,7 +192,7 @@ async function exchange(t: TestContext, commits?: number[], extraOptions?: Parti
         flags.onCancel(byId(payload));
         if (flags.throwAfter === 'cancel') throw new Error('ambiguous cancellation');
         const reply = hooks.cancelReply?.(byId(payload));
-        ws.push(reply ? { ...ack, ...reply } : ack);
+        hooks.deliverCancelReply(() => ws.push(reply ? { ...ack, ...reply } : ack));
         return;
       }
       const isMarket = payload.type === 'MARKET';
@@ -4476,9 +4477,47 @@ test('KORU 分批撤单查无与第九批满成并发，原号核实后按间隔
   assert.deepEqual(f.orders.slice(offset + 2).map(o => [o.type, o.qty]), [['LIMIT', '200'], ['MARKET', '200']]);
 });
 
+for (const first of ['cancelled', 'average', 'consistent'] as const) {
+  test('KORU 分批撤单查无回执晚于首次 REST 终态 ' + first, { timeout: 8000 }, async t => {
+    const f = await exchange(t);
+    let deliver: (() => void) | undefined;
+    const events: string[] = [];
+    f.flags.onMaker = o => {
+      f.push('order', o);
+      setImmediate(() => f.tickers.at(-1)!.push(bookTicker(o.price, '10.02')));
+    };
+    f.flags.onCancel = () => {};
+    f.hooks.cancelReply = () => ({ result: { code: '100005', label: 'TRADE_ORDER_NOT_FOUND_ERROR' } });
+    f.hooks.deliverCancelReply = send => { deliver = send; };
+    f.hooks.lookupReply = o => {
+      if (o.type !== 'LIMIT' || !deliver) return o;
+      events.push('detail');
+      if (events.length === 1) {
+        const before = { ...o, state: 'CANCELLED' };
+        f.qty.GATE = o.qty;
+        Object.assign(o, { state: 'FILLED', executed_qty: o.qty, executed_avg_price: o.price });
+        setImmediate(() => { events.push('reply'); deliver!(); });
+        if (first === 'cancelled') return before;
+        if (first === 'average') return { ...o, executed_avg_price: '9.99' };
+      }
+      return o;
+    };
+    await f.start({ qty: '20', slice: '10' });
+    await f.service.tick();
+    const s = f.ledger();
+    assert.deepEqual(events, ['detail', 'reply', 'detail']);
+    assert.deepEqual(f.orders.map(o => [o.type, o.qty]), [['LIMIT', '10'], ['MARKET', '10']]);
+    assert.deepEqual(s.owned, f.qty);
+    assert.equal(s.job?.done, '10');
+    assert.equal(s.job.status, first === 'consistent' ? 'running' : 'paused', s.job.message);
+    if (first !== 'consistent') assert.match(s.job.message, /原单终态.*不符/);
+  });
+}
+
 for (const kind of [
   'rest', 'split', 'zero', 'partial', 'contrary', 'timeout', 'network', 'auth', 'unknown', 'missing', 'lookup-error',
   'wrong-id', 'position', 'open-order', 'disconnect', 'pause', 'kill', 'short-fill', 'risk', 'hedge-cancel',
+  'hedge-contrary', 'early-hedge-contrary', 'reuse-id', 'zero-budget', 'low-budget', 'foreign-symbol', 'mixed-list',
 ] as const) {
   test('KORU 分批撤单查无的续批边界 ' + kind, { timeout: 8000 }, async t => {
     const f = await exchange(t, undefined, { pause: async () => { await new Promise<void>(r => setImmediate(r)); } });
@@ -4488,10 +4527,29 @@ for (const kind of [
     const code = kind === 'timeout' ? '100004' : kind === 'network' ? '100007' : kind === 'auth' ? '100002'
       : kind === 'unknown' ? '999999' : '100005';
     f.hooks.cancelReply = () => ({ result: { code, label, message }, payload: '' });
+    if (kind === 'zero-budget' || kind === 'low-budget') f.flags.onIoc = o => {
+      f.fill(o, o.qty);
+      f.push('asset', { ...f.asset(), available_balance: kind === 'zero-budget' ? '0' : '15' });
+    };
+    const sentHedges: string[] = [];
+    if (kind === 'reuse-id') f.flags.onIoc = o => {
+      sentHedges.push(o.qty);
+      f.fill(o, o.qty);
+      // The fixture allocates IDs by array length. Force both IOC orders to share one ID.
+      if (sentHedges.length === 1) f.orders.pop();
+    };
+    const hedgeConflict = kind === 'hedge-contrary' || kind === 'early-hedge-contrary';
+    if (hedgeConflict) f.flags.onIoc = o => {
+      f.cancel(o);
+      f.flags.skipPush = 'IOC';
+      f.fill(o, o.qty);
+      f.flags.skipPush = '';
+      f.flags.onIoc = next => f.fill(next, next.qty);
+    };
     f.flags.onMaker = o => {
       if (f.orders.length > 1) { f.fill(o, o.qty); return; }
       f.push('order', o);
-      if (kind === 'split') f.fill(o, '4');
+      if (kind === 'split' || kind === 'early-hedge-contrary' || kind === 'reuse-id') f.fill(o, '4');
       setImmediate(() => {
         if (kind === 'rest') {
           f.ws.bufferedAmount = 1;
@@ -4515,6 +4573,12 @@ for (const kind of [
       f.fill(row, row.qty);
       if (kind === 'missing') f.flags.missing = 'POC';
       if (kind === 'open-order') f.hooks.openOrders = () => [{ ...row, order_id: '8888', text: 'foreign', state: 'OPEN', executed_qty: '0', executed_avg_price: '0' }];
+      if (kind === 'foreign-symbol' || kind === 'mixed-list') f.hooks.openOrders = () => {
+        f.hooks.openOrders = active => active;
+        const other = { ...row, symbol: 'GATE_FUTURE_BTC_USDT', order_id: '8888', text: 'foreign',
+          state: 'OPEN', executed_qty: '0', executed_avg_price: '0' };
+        return kind === 'mixed-list' ? [row, other] : [other];
+      };
       let first = true;
       f.hooks.onLookup = o => {
         if (o !== row || !first) return;
@@ -4543,9 +4607,18 @@ for (const kind of [
       assert.deepEqual(s.owned, f.qty);
       return;
     }
+    if (hedgeConflict) {
+      assert.deepEqual(hedges.map(o => o.qty), kind === 'hedge-contrary' ? ['10'] : ['4', '6']);
+      assert.equal(job.done, '10');
+      assert.deepEqual(s.owned, f.qty);
+      assert.equal(job.status, 'paused', job.message);
+      assert.match(job.message, /对冲.*终态回报不符/);
+      return;
+    }
     assert.ok(hedges.length <= 1);
-    if (['missing', 'wrong-id', 'position', 'open-order', 'short-fill'].includes(kind)) {
+    if (['missing', 'wrong-id', 'position', 'open-order', 'foreign-symbol', 'mixed-list', 'short-fill'].includes(kind)) {
       assert.equal(job.status, 'review', job.message);
+      if (kind === 'foreign-symbol' || kind === 'mixed-list') assert.match(job.message, /挂单列表含其他合约/);
       if (kind === 'missing' || kind === 'wrong-id') assert.equal(job.pending?.text, f.orders[0].text);
       if (kind === 'short-fill') assert.equal(job.done, '4');
       return;
@@ -4555,7 +4628,7 @@ for (const kind of [
       assert.match(job.message, /未找到原单/);
       assert.deepEqual(hedges.map(o => o.qty), kind === 'zero' ? [] : ['4']);
     }
-    if (kind === 'contrary') assert.match(job.message, /终态推送不符/);
+    if (kind === 'contrary') assert.match(job.message, /原单终态回报不符/);
     if (kind === 'lookup-error') assert.match(job.message, /撤单复查/);
     if (kind === 'timeout') assert.match(job.message, /交易所超时/);
     if (kind === 'network') assert.match(job.message, /网络错误/);
@@ -4563,6 +4636,11 @@ for (const kind of [
     if (kind === 'unknown') assert.match(job.message, /未确认撤单/);
     if (kind === 'risk') assert.match(job.message, /保证金|风险/);
     if (kind === 'hedge-cancel') assert.match(job.message, /本批不再自动继续/);
+    if (kind === 'zero-budget' || kind === 'low-budget') assert.match(job.message, /可用保证金不足/);
+    if (kind === 'reuse-id') {
+      assert.deepEqual(sentHedges, ['4', '6']);
+      assert.match(job.message, /对冲明细/);
+    }
   });
 }
 

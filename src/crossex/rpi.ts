@@ -1,6 +1,8 @@
 import { randomBytes, randomUUID } from 'node:crypto';
 import { ContractError } from '../contracts.ts';
-import { CancelReplyError, OrderEvidence, OrderRejected, POST_ONLY_REJECTION, ReadFailure, TerminalOpenOrdersError } from './client.ts';
+import {
+  CancelReplyError, completeOpenOrderList, OrderEvidence, OrderRejected, POST_ONLY_REJECTION, ReadFailure, TerminalOpenOrdersError,
+} from './client.ts';
 import { capturePush, FULL_FILL_TIME_SKEW_MS, rememberEvidence, validateReport, watchEvidence } from './evidence.ts';
 import type { Runtime } from './execution.ts';
 import { D, matched, requireCurrent, requireOwned, requirePlan } from './guards.ts';
@@ -440,6 +442,7 @@ async function liveAccount(
   maker: Intent | null,
   refresh?: (a: Account) => void,
   settled?: ReadonlyMap<string, SettledOrder>,
+  requireAllSymbols = false,
 ): Promise<Account> {
   const { book } = rt;
   const activeMaker = maker && book.state.job?.pending?.text === maker.text ? maker : null;
@@ -449,6 +452,7 @@ async function liveAccount(
     a = await rt.client().account(watch);
   } catch (error) {
     if (error instanceof TerminalOpenOrdersError) {
+      if (requireAllSymbols && !completeOpenOrderList(error.openOrders)) throw conflict('专户挂单列表含其他合约，请核对委托');
       if (error.uid !== book.state.binding?.uid) throw conflict('账户身份已变化');
       if (watch) rememberEvidence(watch, error.openOrders);
       const currentMaker = activeMaker && watch && book.state.job?.pending?.text === activeMaker.text ? activeMaker : null;
@@ -459,6 +463,7 @@ async function liveAccount(
     throw error;
   }
   if (a.uid !== book.state.binding?.uid) throw conflict('账户身份已变化');
+  if (requireAllSymbols && !completeOpenOrderList(a.openOrders)) throw conflict('专户挂单列表含其他合约，请核对委托');
   if (watch) rememberEvidence(watch, a.openOrders);
   const currentMaker = activeMaker && watch && book.state.job?.pending?.text === activeMaker.text ? activeMaker : null;
   const kind = classifyOpenOrders(a.openOrders, currentMaker, currentMaker ? watch!.orderId : null, settled, rt.now());
@@ -557,6 +562,7 @@ async function confirmedAccount(
   start?: Account['positions'],
   settled?: ReadonlyMap<string, SettledOrder>,
   beforeRead?: () => number | undefined,
+  requireAllSymbols = false,
 ) {
   const positionDelays = [0, 150, 350] as const;
   let posAttempt = 0;
@@ -565,7 +571,7 @@ async function confirmedAccount(
     const debitStart = beforeRead?.();
     let a: Account;
     try {
-      a = await liveAccount(rt, maker, check ? acc => check(acc, debitStart) : undefined, settled);
+      a = await liveAccount(rt, maker, check ? acc => check(acc, debitStart) : undefined, settled, requireAllSymbols);
     } catch (error) {
       if (error instanceof StaleSettledOpenOrderError) {
         staleAttempt++;
@@ -655,7 +661,10 @@ export async function executeMaker(rt: Runtime, initialPrice: Pricing, initialGu
   let cooldownOrder: Order | undefined;
   const placeHistory: number[] = [];
   const settledInBatch = new Map<string, SettledOrder>();
+  let repeatedId = false;
   const recordSettled = (order: Order, settledAt: number) => {
+    const prior = settledInBatch.get(order.id);
+    if (prior && prior.order.text !== order.text) repeatedId = true;
     settledInBatch.set(order.id, { order, settledAt });
   };
   let gateCapacityUsed = new D(0), gateCapacityUpdated = 0;
@@ -1496,8 +1505,8 @@ export async function executeMaker(rt: Runtime, initialPrice: Pricing, initialGu
         if (!draining || cancelInFlight || !cancelSettled || !sameMaker(maker, final, missingCancelId) ||
             !final.terminal || final.status !== 'FILLED' || !new D(final.filled).eq(maker.qty)) {
           recoveryVeto ||= cancelFailureReasons['not-found'] + '，原单未全部成交';
-        } else if (fast?.contradictsTerminal(final)) {
-          recoveryVeto ||= '撤单复查与原单终态推送不符';
+        } else if (fast?.terminalDispute) {
+          recoveryVeto ||= fast.terminalDispute === 'ioc' ? '对冲单终态回报不符' : '原单终态回报不符';
         }
       }
       // Only the original-ID result, committed after the cancellation and
@@ -1583,6 +1592,7 @@ export async function executeMaker(rt: Runtime, initialPrice: Pricing, initialGu
       batchStartOwned,
       settledInBatch,
       () => fast?.debitCount,
+      !!missingCancelId,
     );
     fast?.guard();
     return account;
@@ -1591,6 +1601,13 @@ export async function executeMaker(rt: Runtime, initialPrice: Pricing, initialGu
   const interrupted = () => disconnected || rt.stopping() || (link && !fast?.streamHealthy) ||
     (openRecovery && (!!recoveryVeto || !!missingCancelId));
   async function handleInterruption(): Promise<MakerOutcome | undefined> {
+    // Refresh before the final account read so that any intervening risk
+    // updates are included. This quote cannot authorize the next batch.
+    const checkBudget = missingCancelId && !recoveryVeto && !disconnected && fast?.streamHealthy &&
+      !rt.stopping() && !stopBatch && book.state.job?.status === 'running' && new D(book.state.job.done).lt(plan.qty);
+    let marketCheck = checkBudget && link
+      ? link.prices.snapshot(plan) ?? await link.prices.read(market, plan, false, true).catch(() => undefined)
+      : undefined;
     const account = await settleAccountBeforeExit(false);
     const pause = (why: string) => ({ pause: true, message: why + '，余单已核实，计划暂停' });
     if (rt.stopping()) return pause('服务正在停止');
@@ -1605,8 +1622,25 @@ export async function executeMaker(rt: Runtime, initialPrice: Pricing, initialGu
           !new D(current.done).minus(batchStartDone).eq(batchTarget)) {
         return pause(cancelFailureReasons['not-found'] + '，本批不再自动继续');
       }
-      const risk = fast.restrict(account).openBlocked;
-      if (risk) return pause(risk);
+      const [gate, ...hedges] = group;
+      if (repeatedId || hedges.some(o => o.venue !== 'BINANCE' || !isMarketOrder(o)) ||
+          !hedges.reduce((n, o) => n.plus(o.filled), new D(0)).eq(gate.filled)) {
+        return pause('撤单复查时对冲明细与原单不符');
+      }
+      if (new D(current.done).lt(plan.qty)) {
+        try { marketCheck = marketCheck && link?.prices.latest(marketCheck, plan); }
+        catch { marketCheck = undefined; }
+        const at = now();
+        if (!marketCheck || makerMarketExpired(marketCheck, plan, at) ||
+            Math.abs(marketCheck.gate.at - marketCheck.short.at) > 2000 ||
+            [marketCheck.gate, marketCheck.short].some(q => !q.bid || !q.ask)) {
+          return pause('撤单复查时缺少有效盘口，无法核实剩余保证金');
+        }
+        const next = priceMakerOrder(adjustMarketCapacity(marketCheck), plan, at, fast.restrict(account),
+          current.done, current.startOwned ?? '0', plan.slice);
+        if (next.kind === 'error') return pause(next.error);
+        if (next.kind === 'batch-done') return pause('撤单复查时剩余量无法组成下一批');
+      }
       return { pause: false, message: '撤单时原单已全部成交，对冲和双腿持仓已核实，按间隔进入下一批' };
     }
     const cause = privateFailureMessage(link?.ws);

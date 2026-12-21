@@ -462,6 +462,8 @@ function isTruncated(rawCount: number, headers: Headers, limit: number): boolean
 }
 
 // Private metadata must not become part of the account view or the ledger.
+const completeOpenOrderLists = new WeakSet<readonly Order[]>();
+export const completeOpenOrderList = (orders: readonly Order[]) => completeOpenOrderLists.has(orders);
 const makerBases = new WeakMap<Account, {
   singleUsdt: boolean; positions: Partial<Record<LegacyVenue, [string, string]>>;
   positionUpdates: Partial<Record<LegacyVenue, number>>;
@@ -519,6 +521,7 @@ function parseAccount(at: number, uid: string | undefined, account: unknown, pos
     // No page/limit parameters. Refuse a saturated list before filtering.
     openOrders: readList(open, user, 999, parseOrder, effectiveAllowed),
   };
+  if (Array.isArray(open) && open.length === result.openOrders.length) completeOpenOrderLists.add(result.openOrders);
   const terminal = result.openOrders.find(order => order.terminal);
   // Only a lone zero-fill maker cancellation needs the simultaneous risk
   // snapshot. Preserve the original failure and retry rules for other lists.

@@ -166,9 +166,18 @@ export function makerState(link: MakerLink, book: Book, initialBase: Account, si
   }
   const positions = new Map<LegacyVenue, Position>();
   const reports = new Map<string, { order: Order; trades: number }>();
+  // A retained terminal can be downgraded to a live report for accounting,
+  // and hedge pushes are discarded on credit. Keep the veto across both.
+  const terminals: Partial<Record<Slot, Order>> = {};
+  let terminalDispute: Slot | undefined;
   link.checkTerminal = (slot, order) => {
+    if (!order.terminal) return;
     const prior = reports.get(order.text)?.order;
-    if (order.terminal && prior?.terminal && (prior.status === 'FILLED' ||
+    const seen = terminals[slot];
+    if ((prior?.terminal && !sameTerminal(prior, order)) ||
+        (seen?.text === order.text && !sameTerminal(seen, order))) terminalDispute ??= slot;
+    terminals[slot] = order;
+    if (prior?.terminal && (prior.status === 'FILLED' ||
         ['FAIL', 'REJECT'].includes(prior.status) || ['FAIL', 'REJECT'].includes(order.status)) && !sameTerminal(prior, order)) {
       watchEvidence(book, slot)?.record([{ conflict: true }]);
       throw conflict(order.venue + (prior.status === 'FILLED' ? ' 原单核对与已见满成回报冲突' : ' 原单核对与已见拒单回报冲突'));
@@ -758,12 +767,7 @@ export function makerState(link: MakerLink, book: Book, initialBase: Account, si
   }
   return {
     report, supersededByCancel, matchesCancelPush, account, dispatch, restrict, invalidate, checkRest,
-    // A REST fill can arrive without a push. A contrary private terminal
-    // still vetoes continuation, even if the REST fill has since been hedged.
-    contradictsTerminal(order: Order) {
-      const prior = reports.get(order.text)?.order;
-      return !!prior?.terminal && !sameTerminal(prior, order);
-    },
+    get terminalDispute() { return terminalDispute; },
     zeroCancelAt(text: string) {
       const prior = reports.get(text)?.order;
       return prior?.terminal && prior.status === 'CANCELLED' && prior.filled === '0' ? prior.at : undefined;

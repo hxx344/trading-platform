@@ -777,3 +777,129 @@ test('B-P1-6：openExDivArb 正常装配下 okxKoru 接通主引擎贴水兑现�
   assert.equal(fake.count('POST /api/v5/trade/order'), ordersBefore, '接通主引擎贴水兑现进度后，加多调仓必须零发单');
   assert.equal(okx.stateView().rebalanceState.lastOutcome, 'blocked_discount');
 });
+
+test('RB2-P1-1：主引擎 koruMonitor 行情过期或持仓陈旧时 getDiscountRealizedPct 返回 null，不误阻断加多调仓', async t => {
+  const sampleKoruCsv = [
+    '\uFEFFAccount,KORU',
+    'Fund Name,"Direxion Daily South Korea Bull 3X Shares"',
+    'Shares Outstanding:111,298,482',
+    '',
+    'TradeDate,AccountTicker,StockTicker,SecurityDescription,Shares,Price,MarketValue,Cusip,HoldingsPercent',
+    '12/21/2026,KORU,EWY,"ISHARES MSCI SOUTH KOREA ETF","2,832,553",100.00,"$283,255,300.00",464286772,55.00%',
+    '12/21/2026,KORU,CASH,US DOLLAR,231754336,1.00,231754336.00,,45.00',
+  ].join('\r\n');
+
+  const createMainFetch = (getClock: () => number) => async (url: string): Promise<Response> => {
+    const u = new URL(url);
+    if (u.hostname === 'www.direxion.com' && u.pathname === '/holdings/KORU.csv') {
+      return new Response(sampleKoruCsv, { status: 200, headers: { 'content-type': 'text/csv; charset=utf-8' } });
+    }
+    if (u.hostname === 'fapi.binance.com') {
+      if (u.pathname === '/fapi/v1/exchangeInfo') {
+        const makeSym = (symbol: string) => ({
+          symbol,
+          filters: [
+            { filterType: 'LOT_SIZE', stepSize: '0.01', minQty: '0.01' },
+            { filterType: 'PRICE_FILTER', tickSize: '0.01' },
+            { filterType: 'MIN_NOTIONAL', notional: '5' },
+          ],
+        });
+        return Response.json({ symbols: [makeSym('KORUUSDT'), makeSym('EWYUSDT')] });
+      }
+      if (u.pathname === '/fapi/v1/fundingInfo') {
+        return Response.json([
+          { symbol: 'KORUUSDT', fundingIntervalHours: 8 },
+          { symbol: 'EWYUSDT', fundingIntervalHours: 8 },
+        ]);
+      }
+      if (u.pathname === '/fapi/v1/depth') {
+        const sym = u.searchParams.get('symbol');
+        if (sym === 'KORUUSDT') return Response.json({ E: getClock() - 100, bids: [['39.83', '1000']], asks: [['39.85', '1000']] });
+        if (sym === 'EWYUSDT') return Response.json({ E: getClock() - 100, bids: [['99.99', '1000']], asks: [['100.01', '1000']] });
+      }
+      if (u.pathname === '/fapi/v1/premiumIndex') {
+        const sym = u.searchParams.get('symbol');
+        if (sym === 'KORUUSDT') {
+          return Response.json({
+            symbol: 'KORUUSDT',
+            markPrice: '39.84',
+            indexPrice: '40.00',
+            lastFundingRate: '0.0001',
+            nextFundingTime: getClock() + 3_600_000,
+            time: getClock() - 100,
+          });
+        }
+        if (sym === 'EWYUSDT') {
+          return Response.json({
+            symbol: 'EWYUSDT',
+            markPrice: '100.00',
+            indexPrice: '100.00',
+            lastFundingRate: '0.0001',
+            nextFundingTime: getClock() + 3_600_000,
+            time: getClock() - 100,
+          });
+        }
+      }
+      if (u.pathname === '/fapi/v1/ticker/24hr') return Response.json({ quoteVolume: '50000000' });
+    }
+    return new Response(JSON.stringify({ code: -1, msg: 'not mocked' }), { status: 404 });
+  };
+
+  // 1. 主引擎盘口过期（quoteFresh=false）-> 不应误判 blocked_discount
+  const dir1 = makeTempDir('tp-okx-wire-rb2p11-q-');
+  const fake1 = new FakeOkxKoru(Date.UTC(2026, 11, 21, 20, 35, 0)); // 12/21 15:35 ET
+  fake1.books[OKX_EWY_INST_ID] = { bid: '100.00', ask: '100.02', tickSz: '0.01', depthSize: '2000', tsOffsetMs: -100 };
+  fake1.books[OKX_KORU_INST_ID] = { bid: '50.000', ask: '50.020', tickSz: '0.001', depthSize: '2000', tsOffsetMs: -100 };
+  fake1.indexes[OKX_EWY_ULY] = { idxPx: '100.00', tsOffsetMs: -100 };
+  fake1.indexes[OKX_KORU_ULY] = { idxPx: '50.000', tsOffsetMs: -100 };
+
+  const mgr1 = openExDivArb({
+    dataDir: dir1,
+    fetchImpl: createMainFetch(() => fake1.clock),
+    okxFetchImpl: (url, init) => fake1.fetch(url, init),
+    now: () => fake1.clock,
+    log() {},
+  });
+  t.after(async () => { await mgr1.drain(); removeTempDir(dir1); });
+
+  await mgr1.engine!.refreshKoruHoldings(signal(), { force: true });
+  await mgr1.engine!.refreshQuotes(signal());
+  const okx1 = mgr1.okxKoru!;
+  await okx1.saveDedicatedAccount(FAKE_OKX_CREDENTIALS, signal());
+  await okx1.refreshMarket(signal());
+  const prev1 = await okx1.previewOpen({
+    totalNotionalUsd: 16_000,
+    sliceEwyNotionalUsd: 12_000,
+    slippageBp: 35,
+    maxChaseTicks: 5,
+    maxRepostsPerSlice: 5,
+    sliceIntervalSec: 1,
+  }, signal());
+  await okx1.executeOpen({ previewId: prev1.previewId }, 'req-rb2p11-open1', 'sess-1', signal());
+  const cfg1 = okx1.stateView().config;
+  okx1.saveConfig({ expectedRevision: cfg1.revision, config: { autoRebalanceEnabled: true } }, 'req-rb2p11-cfg1', 'sess-1');
+
+  // 时钟推进 5 分钟（仍在 15:40 ET 窗口内），主引擎行情不再刷新 -> quoteFresh=false，仅刷新 OKX 行情
+  fake1.clock += 5 * 60_000;
+  fake1.indexes[OKX_KORU_ULY] = { idxPx: '58.000', tsOffsetMs: -100 };
+  assert.equal(mgr1.engine!.stateView({ readonly: true }).koruMonitor?.market.quoteFresh, false);
+  const ordersBefore1 = fake1.count('POST /api/v5/trade/order');
+  await okx1.refreshMarket(signal());
+  await okx1.evaluateAutoRebalance(signal());
+  assert.notEqual(okx1.stateView().rebalanceState.lastOutcome, 'blocked_discount', '主引擎盘口陈旧时不得误触发 blocked_discount');
+  assert.ok(fake1.count('POST /api/v5/trade/order') > ordersBefore1, '主引擎盘口陈旧时应继续执行加多调仓');
+
+  // 2. 主引擎持仓陈旧（holdingsStale=true，推进 48 小时至 12/23 15:40 ET 后仅刷新主引擎盘口）-> 不应误判 blocked_discount
+  fake1.clock = Date.UTC(2026, 11, 23, 20, 40, 0); // 48h 后，超过 STALE_AFTER_MS (36h)
+  await mgr1.engine!.refreshQuotes(signal());
+  const mon2 = mgr1.engine!.stateView({ readonly: true }).koruMonitor;
+  assert.equal(mon2?.market.quoteFresh, true, '前置条件：主引擎盘口已刷新为新鲜');
+  assert.equal(mon2?.holdingsStale, true, '前置条件：主引擎持仓超过 36h 须为 holdingsStale=true');
+
+  fake1.indexes[OKX_KORU_ULY] = { idxPx: '64.000', tsOffsetMs: -100 };
+  const ordersBefore2 = fake1.count('POST /api/v5/trade/order');
+  await okx1.refreshMarket(signal());
+  await okx1.evaluateAutoRebalance(signal());
+  assert.notEqual(okx1.stateView().rebalanceState.lastOutcome, 'blocked_discount', '主引擎 holdingsStale=true 时不得误触发 blocked_discount');
+  assert.ok(fake1.count('POST /api/v5/trade/order') > ordersBefore2, 'holdingsStale=true 时应放行加多调仓');
+});

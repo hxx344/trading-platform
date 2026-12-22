@@ -1212,3 +1212,210 @@ test('F-P2-4 & B-P2-5：handoff 审计备注写入 job.summary；stateView 与�
   assert.ok(hoRes.job.summary.includes(auditNote), `handoff note 须写入 job.summary，实得：${hoRes.job.summary}`);
   assert.equal(JSON.stringify(hoRes).includes(FAKE_OKX_UID), false, 'handoff 回执不得暴露明文 UID');
 });
+
+test('RB2-P0-1：IOC 非终态撤单后同步成交明细失败须置 uncertain，后续 reconcile 完整补记成交', async t => {
+  const { fake, engine } = await createReadyEngine(t);
+  fake.koruIocMode = 'non_ioc_live';
+
+  let failKoruFills = true;
+  let injectedKoruOrdId: string | null = null;
+  const baseFetch = fake.fetch;
+  fake.fetch = async (url, init) => {
+    const u = new URL(url);
+    const method = (init.method ?? 'GET').toUpperCase();
+    if (method === 'GET' && u.pathname === '/api/v5/trade/fills' && injectedKoruOrdId && u.searchParams.get('ordId') === injectedKoruOrdId && failKoruFills) {
+      return new Response('simulated fills 500 after non-terminal IOC cancel', { status: 500 });
+    }
+    const res = await baseFetch(url, init);
+    if (method === 'POST' && u.pathname === '/api/v5/trade/cancel-order') {
+      const body = JSON.parse(String(init.body ?? '{}')) as { instId?: string; clOrdId?: string; ordId?: string };
+      if (body.instId === OKX_KORU_INST_ID) {
+        const entry = (body.clOrdId ? fake.orders.get(body.clOrdId) : undefined)
+          ?? Array.from(fake.orders.values()).find(o => o.row.ordId === body.ordId);
+        if (entry) {
+          injectedKoruOrdId = String(entry.row.ordId ?? '');
+          entry.row.state = 'canceled';
+          entry.row.accFillSz = '15';
+          entry.row.avgPx = '50.000';
+          entry.row.fillPx = '50.000';
+          entry.row.fee = '-0.375';
+          fake.fills.push({
+            instType: 'SWAP',
+            instId: OKX_KORU_INST_ID,
+            ordId: entry.row.ordId,
+            clOrdId: entry.row.clOrdId,
+            tradeId: '9999001',
+            billId: '9999001',
+            side: 'sell',
+            posSide: entry.row.posSide,
+            execType: 'T',
+            fillPx: '50.000',
+            fillSz: '15',
+            fee: '-0.375',
+            feeCcy: 'USDT',
+            ts: String(fake.clock),
+          });
+          fake.setPosition(OKX_KORU_INST_ID, 'short', '15');
+        }
+      }
+    }
+    return res;
+  };
+
+  const prev = await engine.previewOpen({
+    totalNotionalUsd: 8_000,
+    sliceEwyNotionalUsd: 6_000,
+    slippageBp: 35,
+    maxChaseTicks: 5,
+    maxRepostsPerSlice: 5,
+    sliceIntervalSec: 1,
+  }, signal());
+  const opened = await engine.executeOpen({ previewId: prev.previewId }, 'req-rb2p01-open', 'sess-1', signal());
+  assert.ok(injectedKoruOrdId !== null, '前置条件：应已命中 KORU 撤单并注入 15 张成交');
+  assert.equal(opened.position.status, 'attention');
+  assert.equal(cmp(opened.position.koruQty, '0'), 0, 'fills 同步失败时不得错误入账 0 成交终态');
+
+  const koruOrder = engine.stateView().recentJobs[0]?.orders.find(o => o.instId === OKX_KORU_INST_ID);
+  assert.ok(koruOrder, '应存在 KORU 委托记录');
+  assert.equal(koruOrder.status, 'uncertain', 'fills 同步失败后订单必须保持 uncertain 以供 reconcile 核单');
+
+  failKoruFills = false;
+  const rec = await engine.reconcile('req-rb2p01-rec', 'sess-1', signal());
+  assert.equal(cmp(rec.position.koruQty, '15'), 0, '后续 reconcile 必须补齐 15 张 KORU 实际成交');
+  const afterOrder = engine.stateView().recentJobs
+    .find(j => j.id === opened.job.id)
+    ?.orders.find(o => o.instId === OKX_KORU_INST_ID);
+  assert.equal(afterOrder?.status, 'canceled');
+  assert.equal(cmp(afterOrder?.filledSz ?? '0', '15'), 0);
+});
+
+test('RB2-P0-2：撤单前瞬时 DB 写错触发 ledgerBlocked 后仍完成撤单，且绝不续发重挂或对冲新单', async t => {
+  const dir = makeTempDir('tp-okx-koru-rb2p02-');
+  const fake = new FakeOkxKoru(Date.UTC(2026, 11, 22, 16, 0, 0));
+  fake.books[OKX_EWY_INST_ID] = { bid: '100.00', ask: '100.02', tickSz: '0.01', depthSize: '2000', tsOffsetMs: -100 };
+  fake.books[OKX_KORU_INST_ID] = { bid: '50.000', ask: '50.020', tickSz: '0.001', depthSize: '2000', tsOffsetMs: -100 };
+  fake.indexes[OKX_EWY_ULY] = { idxPx: '100.00', tsOffsetMs: -100 };
+  fake.indexes[OKX_KORU_ULY] = { idxPx: '50.000', tsOffsetMs: -100 };
+
+  const rawStore = openOkxKoruStore(dir);
+  let failPreCancelOnce = true;
+  let injectedCancelingFail = false;
+  const wrappedStore = {
+    ...rawStore,
+    recordOrderProgress(order: Parameters<typeof rawStore.recordOrderProgress>[0], job?: Parameters<typeof rawStore.recordOrderProgress>[1]) {
+      if (failPreCancelOnce && order.status === 'canceling') {
+        failPreCancelOnce = false;
+        injectedCancelingFail = true;
+        throw new Error('simulated transient sqlite busy before cancel');
+      }
+      return rawStore.recordOrderProgress(order, job);
+    },
+  };
+
+  const engine = createOkxKoruEngine({
+    dataDir: dir,
+    store: wrappedStore,
+    fetchImpl: (url, init) => fake.fetch(url, init),
+    now: () => fake.clock,
+    pendingLagRetryDelayMs: 50,
+    sleep: async (ms, sig) => {
+      if (sig?.aborted) throw new Error('aborted');
+      fake.clock += ms;
+    },
+  });
+  t.after(() => { engine.close(); rawStore.close(); removeTempDir(dir); });
+
+  await engine.saveDedicatedAccount(FAKE_OKX_CREDENTIALS, signal());
+  const cfg0 = engine.stateView().config;
+  engine.saveConfig(
+    { expectedRevision: cfg0.revision, config: { makerOrderTimeoutMs: 500 } },
+    'req-rb2p02-cfg',
+    'sess-1',
+  );
+  fake.ewyFillMode = 'partial_rest';
+  fake.ewyPartialRatio = 0.5;
+  fake.ewyPartialCount = 1;
+
+  await engine.refreshMarket(signal());
+  const prev = await engine.previewOpen({
+    totalNotionalUsd: 8_000,
+    sliceEwyNotionalUsd: 6_000,
+    slippageBp: 35,
+    maxChaseTicks: 5,
+    maxRepostsPerSlice: 5,
+    sliceIntervalSec: 1,
+  }, signal());
+
+  await assert.rejects(
+    () => engine.executeOpen({ previewId: prev.previewId }, 'req-rb2p02-open', 'sess-1', signal()),
+    (err: unknown) => err instanceof ContractError && err.status === 500 && err.code === 'ledger_blocked',
+    '撤单前写错触发 ledgerBlocked 后必须立刻中止并抛出 ledger_blocked',
+  );
+  assert.equal(injectedCancelingFail, true, '前置条件：须实际命中撤单前 canceling 写盘异常');
+  assert.equal(fake.count('POST /api/v5/trade/cancel-order'), 1, '撤单仍须完成，避免活单遗留盘口');
+  assert.equal(fake.count('POST /api/v5/trade/order'), 1, 'ledgerBlocked 激活后绝不得续发重挂单或 KORU 对冲单');
+  assert.equal(engine.stateView().ledgerBlocked, true);
+});
+
+test('RF2-P1-1：ewyQty=0 且 koruQty>0 活跃持仓按比例退出（closeRatio=0.5）真实下达只减 KORU IOC 平空单', async t => {
+  const dir = makeTempDir('tp-okx-koru-rf2p11-');
+  const fake = new FakeOkxKoru(Date.UTC(2026, 11, 22, 16, 0, 0));
+  fake.books[OKX_EWY_INST_ID] = { bid: '100.00', ask: '100.02', tickSz: '0.01', depthSize: '2000', tsOffsetMs: -100 };
+  fake.books[OKX_KORU_INST_ID] = { bid: '50.000', ask: '50.020', tickSz: '0.001', depthSize: '2000', tsOffsetMs: -100 };
+  fake.indexes[OKX_EWY_ULY] = { idxPx: '100.00', tsOffsetMs: -100 };
+  fake.indexes[OKX_KORU_ULY] = { idxPx: '50.000', tsOffsetMs: -100 };
+
+  const store = openOkxKoruStore(dir);
+  const engine = createOkxKoruEngine({
+    dataDir: dir,
+    store,
+    fetchImpl: (url, init) => fake.fetch(url, init),
+    now: () => fake.clock,
+  });
+  t.after(() => { engine.close(); store.close(); removeTempDir(dir); });
+
+  await engine.saveDedicatedAccount(FAKE_OKX_CREDENTIALS, signal());
+
+  fake.setPosition(OKX_KORU_INST_ID, 'short', '10');
+  const ledger = store.getLedgerState();
+  ledger.position = {
+    ...ledger.position,
+    status: 'open',
+    bindingUid: FAKE_OKX_UID,
+    accountSource: 'dedicated',
+    posMode: 'one-way',
+    ewyQty: '0',
+    koruQty: '10',
+    openedAt: fake.clock - 60_000,
+    updatedAt: fake.clock - 60_000,
+  };
+  store.saveLedgerState(ledger);
+
+  await engine.refreshMarket(signal());
+
+  const prev = await engine.previewClose({
+    fullClose: false,
+    closeRatio: 0.5,
+    sliceEwyNotionalUsd: 5_000,
+    slippageBp: 35,
+    maxChaseTicks: 5,
+    maxRepostsPerSlice: 5,
+    sliceIntervalSec: 1,
+  }, signal());
+  assert.equal(prev.fullClose, false);
+  assert.equal(cmp(prev.ewyCloseQty, '0'), 0);
+  assert.equal(cmp(prev.koruEstCloseQty, '5'), 0);
+
+  const closed = await engine.executeClose({ previewId: prev.previewId }, 'req-rf2p11-close', 'sess-1', signal());
+  assert.equal(closed.job.status, 'completed');
+  const orderCalls = fake.callsFor('POST /api/v5/trade/order');
+  assert.equal(orderCalls.length, 1, '单腿 KORU 按比例退出必须真实下达 1 笔 KORU 只减平空单');
+  assert.equal(orderCalls[0]!.body?.instId, OKX_KORU_INST_ID);
+  assert.equal(orderCalls[0]!.body?.side, 'buy');
+  assert.equal(orderCalls[0]!.body?.ordType, 'ioc');
+  assert.equal(orderCalls[0]!.body?.reduceOnly, true);
+  assert.equal(cmp(String(orderCalls[0]!.body?.sz ?? '0'), '5'), 0);
+  assert.equal(closed.position.status, 'open');
+  assert.equal(cmp(closed.position.ewyQty, '0'), 0);
+  assert.equal(cmp(closed.position.koruQty, '5'), 0);
+});

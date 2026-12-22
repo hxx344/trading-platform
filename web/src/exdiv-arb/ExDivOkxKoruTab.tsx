@@ -1299,7 +1299,7 @@ export function ExDivOkxKoruTab({ onExpired }: { onExpired: () => void }) {
             <button
               type="button"
               className="button secondary"
-              disabled={busy || pollBlocked || Boolean(state.degradedReason) || !account.ready}
+              disabled={busy || pollBlocked || Boolean(state.degradedReason) || Boolean(activeJob) || !account.ready}
               onClick={() => void vm.onReconcile()}
             >
               原号核单（Reconcile）
@@ -1307,7 +1307,7 @@ export function ExDivOkxKoruTab({ onExpired }: { onExpired: () => void }) {
             <button
               type="button"
               className="button primary"
-              disabled={busy || pollBlocked || Boolean(state.degradedReason) || state.ledgerBlocked || !account.ready}
+              disabled={busy || pollBlocked || Boolean(state.degradedReason) || state.ledgerBlocked || Boolean(activeJob) || !account.ready}
               onClick={() => void vm.onPreviewRepair('hedge_fill')}
             >
               预演限价补齐（hedge_fill）
@@ -1315,7 +1315,7 @@ export function ExDivOkxKoruTab({ onExpired }: { onExpired: () => void }) {
             <button
               type="button"
               className="button secondary"
-              disabled={busy || pollBlocked || Boolean(state.degradedReason) || state.ledgerBlocked || !account.ready}
+              disabled={busy || pollBlocked || Boolean(state.degradedReason) || state.ledgerBlocked || Boolean(activeJob) || !account.ready}
               onClick={() => void vm.onPreviewRepair('reduce_residual')}
             >
               预演只减清理（reduce_residual）
@@ -1373,7 +1373,7 @@ export function ExDivOkxKoruTab({ onExpired }: { onExpired: () => void }) {
               <button
                 type="button"
                 className="button danger"
-                disabled={busy || pollBlocked || Boolean(state.degradedReason) || !account.ready || !vm.handoffConfirmed}
+                disabled={busy || pollBlocked || Boolean(state.degradedReason) || Boolean(activeJob) || !account.ready || !vm.handoffConfirmed}
                 onClick={() => void vm.onHandoff('flat_confirm')}
               >
                 空仓交接（flat_confirm）
@@ -1381,7 +1381,7 @@ export function ExDivOkxKoruTab({ onExpired }: { onExpired: () => void }) {
               <button
                 type="button"
                 className="button secondary"
-                disabled={busy || pollBlocked || Boolean(state.degradedReason) || !account.ready || !vm.handoffConfirmed}
+                disabled={busy || pollBlocked || Boolean(state.degradedReason) || Boolean(activeJob) || !account.ready || !vm.handoffConfirmed}
                 onClick={() => void vm.onHandoff('sync_remote')}
               >
                 按实仓同步交接（sync_remote）

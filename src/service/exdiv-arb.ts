@@ -218,7 +218,9 @@ export function openExDivArb(options: ExDivArbServiceOptions): ExDivArbManager {
       ...(options.checkOkxL205Quota ? { checkL205Quota: options.checkOkxL205Quota } : {}),
       getDiscountRealizedPct: () => {
         try {
-          return engine?.stateView({ readonly: true }).koruMonitor?.market.discountRealizedPct ?? null;
+          const mon = engine?.stateView({ readonly: true }).koruMonitor;
+          if (!mon || mon.holdingsStale || !mon.market.quoteFresh) return null;
+          return mon.market.discountRealizedPct ?? null;
         } catch {
           return null;
         }

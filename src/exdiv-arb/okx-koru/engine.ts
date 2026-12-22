@@ -720,8 +720,6 @@ export function createOkxKoruEngine(
       && err.code !== 'request_id_conflict'
       && err.code !== 'request_reused'
       && err.code !== 'invalid_request_id'
-      && err.code !== 'job_in_progress'
-      && err.code !== 'uid_lock_busy'
     ) {
       if (store.getTradeRequestAnySubject(requestId) === null) {
         recordRejected(requestId, subject, operation, mapRejectionCode(err), err.message, payloadHash);
@@ -1354,6 +1352,9 @@ export function createOkxKoruEngine(
       stopSignal,
       ewyIndexPxForInitial,
     } = params;
+    if (memoryLedgerBlocked) {
+      return { outcome: 'attention', reason: memoryLedgerBlockReason ?? '账本已锁定禁止续发新单' };
+    }
     const posMapping = resolveOrderPosSide(
       posMode,
       side === 'buy' ? 'open_long' : 'close_long',
@@ -1557,6 +1558,9 @@ export function createOkxKoruEngine(
         if (!l234.ok) {
           return { outcome: 'attention', reason: l234.reason };
         }
+        if (memoryLedgerBlocked) {
+          return { outcome: 'attention', reason: memoryLedgerBlockReason ?? '账本已锁定禁止续发新单' };
+        }
 
         return {
           outcome: 'settled',
@@ -1718,6 +1722,9 @@ export function createOkxKoruEngine(
       hedgedEwySz = '0',
       initialEwyIndexPx,
     } = params;
+    if (memoryLedgerBlocked) {
+      return { outcome: 'attention', reason: memoryLedgerBlockReason ?? '账本已锁定禁止续发新单' };
+    }
     const intent = instId === OKX_EWY_INST_ID
       ? (side === 'buy' ? 'open_long' : 'close_long')
       : (side === 'sell' ? 'open_short' : 'close_short');
@@ -1889,6 +1896,7 @@ export function createOkxKoruEngine(
         ),
       );
       let afterCancel: OkxRemoteOrderDetail | null = null;
+      let synced = false;
       try {
         afterCancel = await withPhaseSignal(settleTimeoutMs, querySignal =>
           client.queryOrder(
@@ -1901,11 +1909,20 @@ export function createOkxKoruEngine(
           await withPhaseSignal(settleTimeoutMs, fillsSignal =>
             syncOrderDetailAndFills(resolved, order, afterCancel!, fillsSignal),
           );
+          synced = true;
         }
-      } catch {
-        // 读取异常仍转 attention
+      } catch (err) {
+        // 查单或成交明细同步失败：重置为 uncertain 并落盘，禁止以空成交写入终态导致后续 reconcile 漏单（RB2-P0-1）
+        order.status = 'uncertain';
+        order.errorMessage = sanitizeErrorText(err);
+        order.updatedAt = now();
+        try {
+          store.recordOrderProgress(order, job);
+        } catch (dbErr) {
+          triggerLedgerBlocked(dbErr, `IOC 异常撤单同步失败后写盘失败（${clOrdId}）`);
+        }
       }
-      if (afterCancel) {
+      if (synced) {
         try {
           bookOrderFillDeltaInTx({
             order,
@@ -1918,6 +1935,15 @@ export function createOkxKoruEngine(
           });
         } catch (dbErr) {
           triggerLedgerBlocked(dbErr, `IOC 异常撤单后成交写盘失败（${clOrdId}）`);
+        }
+      } else if (!afterCancel && order.status !== 'uncertain') {
+        order.status = 'uncertain';
+        order.errorMessage = 'IOC 异常撤单后查单返回 51603';
+        order.updatedAt = now();
+        try {
+          store.recordOrderProgress(order, job);
+        } catch (dbErr) {
+          triggerLedgerBlocked(dbErr, `IOC 异常撤单后 51603 写盘失败（${clOrdId}）`);
         }
       }
       return {
@@ -1960,6 +1986,9 @@ export function createOkxKoruEngine(
     } catch (err) {
       triggerLedgerBlocked(err, `IOC 订单 ${clOrdId} 成交写盘失败`);
       return { outcome: 'attention', reason: `IOC 成交写盘失败：${sanitizeErrorText(err)}` };
+    }
+    if (memoryLedgerBlocked) {
+      return { outcome: 'attention', reason: memoryLedgerBlockReason ?? '账本已锁定禁止续发新单' };
     }
 
     return {
@@ -2020,13 +2049,17 @@ export function createOkxKoruEngine(
       next.accountSource = rawPatch.accountSource;
     }
 
-    const numField = (key: keyof OkxKoruConfig, min: number, max: number, integer = false): void => {
+    type OkxKoruNumericConfigKey = {
+      [K in keyof OkxKoruConfig]: OkxKoruConfig[K] extends number ? K : never;
+    }[keyof OkxKoruConfig];
+
+    const numField = (key: OkxKoruNumericConfigKey, min: number, max: number, integer = false): void => {
       const val = rawPatch[key];
       if (val === undefined) return;
       if (typeof val !== 'number' || !Number.isFinite(val) || val < min || val > max || (integer && !Number.isInteger(val))) {
         throw new ContractError(400, 'invalid_config', `${String(key)} 须在 ${min}–${max} 之间${integer ? '的整数' : ''}`);
       }
-      (next as unknown as Record<string, unknown>)[key] = val;
+      next[key] = val;
     };
 
     numField('makerFeeBp', -5, 50);
@@ -2464,7 +2497,7 @@ export function createOkxKoruEngine(
         throw new ContractError(409, 'preview_stale', 'OKX 账户来源已切换，中止调仓');
       }
       if (auto) {
-        if (!latestConfig.autoRebalanceEnabled) {
+        if (!latestConfig.autoRebalanceEnabled || latestConfig.revision !== config.revision) {
           return null;
         }
         if (initialLedger.rebalanceState.lastAutoNyDate === nyDate) {
@@ -2994,15 +3027,6 @@ export function createOkxKoruEngine(
       }
       if (!Number.isFinite(slippageBp) || slippageBp < 1 || slippageBp > 500) {
         throw new ContractError(400, 'invalid_slippage', '滑点保护须在 1–500 bp 之间');
-      }
-      if (!Number.isInteger(maxChaseTicks) || maxChaseTicks < 0 || maxChaseTicks > 50) {
-        throw new ContractError(400, 'invalid_chase', '追价 tick 上限须为 0–50 的整数');
-      }
-      if (!Number.isInteger(maxRepostsPerSlice) || maxRepostsPerSlice < 0 || maxRepostsPerSlice > 50) {
-        throw new ContractError(400, 'invalid_reposts', '单批重挂上限须为 0–50 的整数');
-      }
-      if (!Number.isFinite(sliceIntervalSec) || sliceIntervalSec < 0 || sliceIntervalSec > 300) {
-        throw new ContractError(400, 'invalid_interval', '批间间隔须在 0–300 秒之间');
       }
       if (!Number.isInteger(maxChaseTicks) || maxChaseTicks < 0 || maxChaseTicks > 50) {
         throw new ContractError(400, 'invalid_chase', '追价 tick 上限须为 0–50 的整数');
@@ -4179,11 +4203,15 @@ export function createOkxKoruEngine(
               if (fatalRejected || haltedZero || stopRequested || engineStopping) break;
             }
 
-            // 特殊兜底：全平场景若 EWY 已归零但仍有 KORU 空仓残留，按 MAX_HEDGE_RETRIES 循环补发只减平空（B-P1-3）
-            if (pv.fullClose && !stopRequested && !engineStopping) {
+            // 特殊兜底：全平后 EWY 已归零仍有 KORU 残余空仓，或单腿 KORU 残仓按比例/全平退出（B-P1-3 / RF2-P1-1）
+            if (!stopRequested && !engineStopping && (pv.fullClose || isZero(targetEwyClose))) {
               const curPos = store.getLedgerState().position;
               if (isZero(curPos.ewyQty) && !isZero(curPos.koruQty)) {
-                let remClose = floorToStep(decMin(curPos.koruQty, remainingRemoteKoru), cached.koruSpecLotSz);
+                const tailLabel = pv.fullClose ? '全平尾单' : '单腿 KORU 平空尾单';
+                const desiredTail = pv.fullClose
+                  ? decMin(curPos.koruQty, remainingRemoteKoru)
+                  : decMin(pv.koruEstCloseQty, decMin(curPos.koruQty, remainingRemoteKoru));
+                let remClose = floorToStep(desiredTail, cached.koruSpecLotSz);
                 if (cmp(remClose, cached.koruSpecMinSz) >= 0) {
                   for (let hAttempt = 0; hAttempt < MAX_HEDGE_RETRIES; hAttempt++) {
                     if (cmp(remClose, cached.koruSpecMinSz) < 0) break;
@@ -4192,12 +4220,12 @@ export function createOkxKoruEngine(
                     }
                     if (hAttempt > 0) {
                       job.hedgeRetryCount++;
-                      commitOrBlockLedger(() => store.upsertJob(job), '全平尾单重试计数写盘失败');
+                      commitOrBlockLedger(() => store.upsertJob(job), `${tailLabel}重试计数写盘失败`);
                     }
                     try {
                       await withPhaseSignal(settleTimeoutMs, sig => refreshMarketInternal(sig));
                     } catch (err) {
-                      const pos = markJobAndPositionAttention(job, `全平尾单 KORU 盘口刷新失败（剩余 ${remClose} 张）：${sanitizeErrorText(err)}`, 'close-tail-book');
+                      const pos = markJobAndPositionAttention(job, `${tailLabel} KORU 盘口刷新失败（剩余 ${remClose} 张）：${sanitizeErrorText(err)}`, 'close-tail-book');
                       const maskedJob = maskJobForView(job);
                       const maskedPos = maskPositionForView(pos);
                       try { store.updateTradeRequestResponse(requestId, JSON.stringify({ job: maskedJob, position: maskedPos })); } catch { /* ignore */ }
@@ -4205,7 +4233,7 @@ export function createOkxKoruEngine(
                     }
                     const f = evaluateMarketFreshness(latestEwy, latestKoru, config, now());
                     if (!f.bookFresh || !latestKoru.bestAsk) {
-                      const pos = markJobAndPositionAttention(job, `全平尾单 KORU 盘口不新鲜或缺失（剩余 ${remClose} 张）：${f.staleReason ?? ''}`, 'close-tail-book');
+                      const pos = markJobAndPositionAttention(job, `${tailLabel} KORU 盘口不新鲜或缺失（剩余 ${remClose} 张）：${f.staleReason ?? ''}`, 'close-tail-book');
                       const maskedJob = maskJobForView(job);
                       const maskedPos = maskPositionForView(pos);
                       try { store.updateTradeRequestResponse(requestId, JSON.stringify({ job: maskedJob, position: maskedPos })); } catch { /* ignore */ }
@@ -4230,14 +4258,14 @@ export function createOkxKoruEngine(
                       if (memoryLedgerBlocked) {
                         throw new ContractError(500, 'ledger_blocked', memoryLedgerBlockReason ?? hRes.reason);
                       }
-                      const pos = markJobAndPositionAttention(job, `全平尾单 KORU 平空异常：${hRes.reason}`, 'close-tail');
+                      const pos = markJobAndPositionAttention(job, `${tailLabel} KORU 平空异常：${hRes.reason}`, 'close-tail');
                       const maskedJob = maskJobForView(job);
                       const maskedPos = maskPositionForView(pos);
                       try { store.updateTradeRequestResponse(requestId, JSON.stringify({ job: maskedJob, position: maskedPos })); } catch { /* ignore */ }
                       return { job: maskedJob, position: maskedPos };
                     }
                     if (hRes.outcome === 'rejected' || hRes.outcome === 'not_sent') {
-                      const pos = markJobAndPositionAttention(job, `全平尾单 KORU 平空被拒/未发（${hRes.message}），剩余 ${remClose} 张`, 'close-tail-rejected');
+                      const pos = markJobAndPositionAttention(job, `${tailLabel} KORU 平空被拒/未发（${hRes.message}），剩余 ${remClose} 张`, 'close-tail-rejected');
                       const maskedJob = maskJobForView(job);
                       const maskedPos = maskPositionForView(pos);
                       try { store.updateTradeRequestResponse(requestId, JSON.stringify({ job: maskedJob, position: maskedPos })); } catch { /* ignore */ }
@@ -4253,13 +4281,18 @@ export function createOkxKoruEngine(
                   if (cmp(remClose, cached.koruSpecMinSz) >= 0) {
                     const pos = markJobAndPositionAttention(
                       job,
-                      `全平尾单 KORU 平空 IOC 重试 ${MAX_HEDGE_RETRIES} 次耗尽，仍有 ${remClose} 张空仓未平，已转 attention`,
+                      `${tailLabel} KORU 平空 IOC 重试 ${MAX_HEDGE_RETRIES} 次耗尽，仍有 ${remClose} 张空仓未平，已转 attention`,
                       'close-tail-exhausted',
                     );
                     const maskedJob = maskJobForView(job);
                     const maskedPos = maskPositionForView(pos);
                     try { store.updateTradeRequestResponse(requestId, JSON.stringify({ job: maskedJob, position: maskedPos })); } catch { /* ignore */ }
                     return { job: maskedJob, position: maskedPos };
+                  }
+                  if (isZero(targetEwyClose)) {
+                    job.completedSlices++;
+                    job.updatedAt = now();
+                    commitOrBlockLedger(() => store.upsertJob(job), `${tailLabel}批次进度写盘失败`);
                   }
                 }
               }
@@ -4543,10 +4576,6 @@ export function createOkxKoruEngine(
             assertOwnershipMatchesUid(acctCfg.uid);
             latestPosMode = acctCfg.posMode;
 
-            // 先读一次当前现场；若存在未决订单，在全部 queryOrder/readOrderFills 完成后按 L091 重读新鲜现场（B-P0-2）
-            let pending = await client.readPendingOrders(resolved.credentials, signal);
-            let remotePositions = await client.readPositions(resolved.credentials, acctCfg.posMode, signal);
-
             const unresolved = store.listUnresolvedOrders();
             const notes: string[] = [];
             let stillUnresolvedCount = 0;
@@ -4620,11 +4649,9 @@ export function createOkxKoruEngine(
               notFoundCandidates.push(order);
             }
 
-            // B-P0-2（L091）：全部 queryOrder 与 readOrderFills 完成后重新拉取新鲜挂单与持仓
-            if (unresolved.length > 0) {
-              pending = await client.readPendingOrders(resolved.credentials, signal);
-              remotePositions = await client.readPositions(resolved.credentials, acctCfg.posMode, signal);
-            }
+            // B-P0-2 / RB2-P2-1（L091）：全部 queryOrder 与 readOrderFills 完成后统一拉取新鲜挂单与持仓
+            const pending = await client.readPendingOrders(resolved.credentials, signal);
+            const remotePositions = await client.readPositions(resolved.credentials, acctCfg.posMode, signal);
             const extracted = extractRemoteLegQuantities(remotePositions);
             const pendingByClOrdId = new Set(pending.orders.map(o => o.clOrdId).filter(Boolean));
             const pendingByOrdId = new Set(pending.orders.map(o => o.ordId).filter(Boolean));

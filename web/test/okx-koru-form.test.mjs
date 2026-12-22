@@ -4,6 +4,9 @@ import { EXDIV_TABS } from '../src/exdiv-arb/exdiv-arb-form.ts';
 import {
   calcFeeSummary,
   formatOkxKoruErrorHint,
+  isOkxKoruConfigDraftDirty,
+  okxKoruConfigToDraft,
+  parseOkxKoruFeeDraft,
   validateOkxDedicatedAccountInput,
   validateOkxKoruCloseInput,
   validateOkxKoruConfigDraft,
@@ -289,4 +292,89 @@ test('formatOkxKoruErrorHint 按 L233 针对全部关键 409 与风控错误码�
   const generic = formatOkxKoruErrorHint(new Error('HTTP 409 conflict'));
   assert.equal(typeof generic, 'string');
   assert.ok(generic.length > 0);
+});
+
+test('RF2-P1-2：parseOkxKoruFeeDraft 严格拦截空串/非数值/越界并放行合法 VIP 与普通档费率', () => {
+  for (const [maker, taker, expMaker, expTaker] of [
+    ['-5', '0', -5, 0],
+    ['0', '3', 0, 3],
+    ['2', '5', 2, 5],
+    [' 50 ', ' 100 ', 50, 100],
+  ]) {
+    const ok = parseOkxKoruFeeDraft(maker, taker);
+    assert.ok('makerFeeBp' in ok, `合法费率 (${maker}, ${taker}) 应放行`);
+    if ('makerFeeBp' in ok) {
+      assert.equal(ok.makerFeeBp, expMaker);
+      assert.equal(ok.takerFeeBp, expTaker);
+    }
+  }
+
+  for (const [maker, taker] of [
+    ['', '5'],
+    ['   ', '5'],
+    ['abc', '5'],
+    ['2', ''],
+    ['2', '   '],
+    ['2', 'xyz'],
+    ['-5.1', '5'],
+    ['50.1', '5'],
+    ['2', '-0.1'],
+    ['2', '100.1'],
+  ]) {
+    const bad = parseOkxKoruFeeDraft(maker, taker);
+    assert.ok('error' in bad, `非法费率 (${maker}, ${taker}) 必须拦截`);
+  }
+});
+
+test('RF2-P1-2：isOkxKoruConfigDraftDirty 准确识别未改、调仓草稿已改、合入费率后仍脏与还原回净态', () => {
+  const baseConfig = {
+    revision: 3,
+    updatedAt: 1_700_000_000_000,
+    accountSource: 'dedicated',
+    makerFeeBp: 2,
+    takerFeeBp: 5,
+    defaultTotalNotionalUsd: 20_000,
+    defaultSliceEwyNotionalUsd: 5_000,
+    maxTotalNotionalUsd: 200_000,
+    slippageBp: 35,
+    maxQuoteAgeMs: 15_000,
+    maxPairSkewMs: 8_000,
+    maxChaseTicks: 5,
+    maxRepostsPerSlice: 8,
+    makerOrderTimeoutMs: 15_000,
+    sliceIntervalSec: 2,
+    autoRebalanceEnabled: false,
+    rebalanceWindowStartBeforeCloseMin: 35,
+    rebalanceWindowEndBeforeCloseMin: 5,
+    rebalanceMinDriftPct: 1.5,
+    rebalanceMinDeltaUsd: 500,
+    rebalanceForceDeltaUsd: 3_000,
+    rebalanceMaxOrderNotionalUsd: 25_000,
+    rebalanceMaxSlicesPerRound: 6,
+    rebalanceMaxEwyNotionalUsd: 250_000,
+    rebalanceMaxEwyMultiplierOfBase: 1.6,
+    rebalanceMinAvailableMarginUsd: 1_000,
+    rebalancePauseAddAboveDiscountRealizedPct: 80,
+    rebalancePauseAddAboveDailyFundingBp: 35,
+    rebalanceMismatchTolerancePct: 3,
+  };
+
+  const cleanDraft = okxKoruConfigToDraft(baseConfig);
+  assert.equal(isOkxKoruConfigDraftDirty(cleanDraft, baseConfig), false, '初始草稿应为未修改');
+
+  const editedRebalance = { ...cleanDraft, rebalanceMinDriftPct: '2.5' };
+  assert.equal(isOkxKoruConfigDraftDirty(editedRebalance, baseConfig), true, '修改调仓参数后须判定为脏草稿');
+
+  // 仅保存费率后服务端更新为 v4（maker=0, taker=3），合并费率字段到草稿后因 rebalanceMinDriftPct 仍未保存，须维持 dirty=true
+  const serverAfterFee = { ...baseConfig, revision: 4, makerFeeBp: 0, takerFeeBp: 3 };
+  const mergedDraft = { ...editedRebalance, revision: 4, makerFeeBp: '0', takerFeeBp: '3' };
+  assert.equal(isOkxKoruConfigDraftDirty(mergedDraft, serverAfterFee), true, '合并新费率后未保存的调仓修改须保持脏态');
+
+  // 将调仓字段还原为服务端基线值 -> dirty 归 false
+  const revertedDraft = { ...mergedDraft, rebalanceMinDriftPct: '1.5' };
+  assert.equal(isOkxKoruConfigDraftDirty(revertedDraft, serverAfterFee), false, '还原调仓字段后须恢复干净态');
+
+  // 切换 accountSource 或 autoRebalanceEnabled 同样判定为脏
+  assert.equal(isOkxKoruConfigDraftDirty({ ...cleanDraft, accountSource: 'native' }, baseConfig), true);
+  assert.equal(isOkxKoruConfigDraftDirty({ ...cleanDraft, autoRebalanceEnabled: true }, baseConfig), true);
 });

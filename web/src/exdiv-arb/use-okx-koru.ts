@@ -401,7 +401,7 @@ export function useOkxKoru(onExpired: () => void, enabled = true) {
           } else {
             nextDraft = {
               ...prevDraft,
-              revision: res.value.revision,
+              revision: prevDraft.revision === expectedRevision ? res.value.revision : prevDraft.revision,
               accountSource: res.value.accountSource,
             };
             nextDirty = isOkxKoruConfigDraftDirty(nextDraft, res.value);

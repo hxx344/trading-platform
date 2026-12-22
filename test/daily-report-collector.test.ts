@@ -1621,7 +1621,7 @@ test('日报二批 P1 回归：CrossEx 失败单与 iocConflict、fundingbook �
       state: () => ({
         accounts: { activeBinanceReady: true, activeHlReady: true },
         positions: [
-          { status: 'open', realizedPnlUsd: 120, estimatedPnlUsd: 200 },
+          { mode: 'live', status: 'open', realizedPnlUsd: 120, estimatedPnlUsd: 200 },
         ],
         recentJobs: [],
         events: [],
@@ -1672,7 +1672,7 @@ test('日报二批 P1 回归：CrossEx 失败单与 iocConflict、fundingbook �
   assert.ok(exdivRow);
   assert.equal(exdivRow.realizedUsd, 120);
   assert.equal(exdivRow.unrealizedUsd, null);
-  assert.equal(exdivRow.netUsd, 120, '不得把静态 estimatedPnlUsd=200 与 realized=120 重复累加为 320');
+  assert.equal(exdivRow.netUsd, null, '部分平仓只列已实现毛额，静态预期与未核实费用不进入净额');
 
   // #77 §六 P1-10: native 12 对在截断 top-10 前全量求和
   const nativeRow = col.facts.pnlAttribution?.find(r => r.module === 'native');

@@ -2,6 +2,7 @@
 // cross-service imports like src/varlighter/, preserving deploy/component-digests.mjs boundaries).
 // Every module view is strictly whitelist-projected here against each module's actual runtime view contract so
 // private order IDs, transfer receipts, ledger IDs, wallet addresses, and raw event logs never enter prompts (L215).
+import { exDivClosedPnl } from './analytics/exdiv-pnl.ts';
 import type { DailyReportCollectors } from '../daily-report/collector.ts';
 import type { DexPageRequest } from '../dex/ipc.ts';
 import type { FlashView } from '../news/feed.ts';
@@ -799,16 +800,9 @@ function projectExDivArb(raw: unknown, degradedReason: string | null): Record<st
   const attentionPositions = positions.filter(p => p.status === 'attention');
   const jobs = Array.isArray(raw.recentJobs) ? raw.recentJobs.filter(isObj) : [];
   const abnormalJobs = jobs.filter(j => j.status === 'attention' || j.status === 'failed');
-  let realizedPnlUsd: number | null = null;
-  let estimatedPnlUsd: number | null = null;
-  for (const p of positions) {
-    const r = numOrNull(p.realizedPnlUsd);
-    if (r !== null) realizedPnlUsd = (realizedPnlUsd ?? 0) + r;
-    if (p.status === 'open' || p.status === 'attention') {
-      const e = numOrNull(p.estimatedPnlUsd);
-      if (e !== null) estimatedPnlUsd = (estimatedPnlUsd ?? 0) + e;
-    }
-  }
+  const closed = exDivClosedPnl(raw, null);
+  const partial = activePositions.filter(p => p.mode === 'live' && numOrNull(p.realizedPnlUsd) !== null);
+  const partialGross = partial.reduce((sum, p) => sum + numOrNull(p.realizedPnlUsd)!, 0);
   const events = Array.isArray(raw.events) ? raw.events.filter(isObj) : [];
   const upcomingEvents = events
     .filter(row => isObj(row.event) && row.event.enabled !== false)
@@ -838,8 +832,12 @@ function projectExDivArb(raw: unknown, degradedReason: string | null): Record<st
     attentionCount: numOrNull(raw.attentionCount) ?? attentionPositions.length,
     busySymbolCount: Array.isArray(raw.busySymbols) ? raw.busySymbols.length : 0,
     lastRefreshError: faultText(raw.lastRefreshError),
-    realizedPnlUsd: realizedPnlUsd !== null ? Math.round(realizedPnlUsd * 100) / 100 : null,
-    estimatedPnlUsd: estimatedPnlUsd !== null ? Math.round(estimatedPnlUsd * 100) / 100 : null,
+    realizedPnlUsd: closed.grossPnlUsd,
+    realizedBasis: 'closed_live_gross',
+    feesUsd: closed.feesUsd,
+    netPnlUsd: closed.netPnlUsd,
+    shadowGrossUsd: closed.shadowPriced ? Math.round(closed.shadowGross * 100) / 100 : null,
+    partialGrossUsd: partial.length ? Math.round(partialGross * 100) / 100 : null,
     attentionPositions: attentionPositions.slice(0, 5).map(p => ({
       eventName: cleanText(p.eventName, 48),
       path: strOrNull(p.path),

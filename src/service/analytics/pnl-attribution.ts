@@ -3,6 +3,7 @@
 // - 任一模块未记录的分项诚实输出 null，并在 dataQuality / notes 注明口径，绝不静默填 0 冒充实测
 // - 遵守四进程隔离：DEX 价差数据仅经注入的本地 IPC 回调读取，严禁导入 src/varlighter/**
 import type { DatabaseSync } from 'node:sqlite';
+import { exDivClosedPnl } from './exdiv-pnl.ts';
 import { parsePage, type PageCursor } from '../../contracts.ts';
 import { readLegsWindow, type LegsMarketModule, type LegsWindowSnapshot } from './legs-reader.ts';
 import {
@@ -426,82 +427,8 @@ function collectExDivAttribution(
     ]);
   }
 
-  const positions = Array.isArray(raw.positions) ? raw.positions.filter(isObj) : [];
-  const jobs = Array.isArray(raw.recentJobs) ? raw.recentJobs.filter(isObj) : [];
-
-  // 汇总每个 positionId 在 recentJobs 中的明确手续费（src/exdiv-arb/types.ts: ExDivJobLeg.filledQty 为十进制字符串）
-  const feeByPosition = new Map<string, { feeUsd: number; complete: boolean }>();
-  for (const job of jobs) {
-    const posId = strOrNull(job.positionId);
-    if (!posId) continue;
-    const legs = Array.isArray(job.legs) ? job.legs.filter(isObj) : [];
-    const filledLegs = legs.filter(l => (parseDecimalNum(l.filledQty) ?? 0) > 0);
-    if (filledLegs.length === 0) continue;
-    const cur = feeByPosition.get(posId) ?? { feeUsd: 0, complete: true };
-    for (const leg of filledLegs) {
-      const f = finiteNum(leg.feeUsd);
-      if (f === null) {
-        cur.complete = false;
-      } else {
-        cur.feeUsd += Math.abs(f);
-      }
-    }
-    feeByPosition.set(posId, cur);
-  }
-
-  // src/exdiv-arb/executor.ts: pos.realizedPnlUsd 为两腿价差（+模拟分红）的未扣手续费毛盈亏
-  let liveCount = 0;
-  let livePriced = 0;
-  let liveGross = 0;
-  let liveFeesSum = 0;
-  let liveFeesComplete = true;
-  const livePosGrossAndFee: Array<{ gross: number; fee: number | null }> = [];
-
-  let shadowCount = 0;
-  let shadowPriced = 0;
-  let shadowGross = 0;
-
-  for (const pos of positions) {
-    if (pos.status !== 'closed') continue;
-    const ts = finiteNum(pos.closedAt) ?? finiteNum(pos.updatedAt) ?? finiteNum(pos.openedAt);
-    if (!inWindow(ts, windowStartMs)) continue;
-    const mode = strOrNull(pos.mode);
-    const realized = finiteNum(pos.realizedPnlUsd);
-    if (mode === 'shadow') {
-      shadowCount += 1;
-      if (realized !== null) {
-        shadowPriced += 1;
-        shadowGross += realized;
-      }
-      continue;
-    }
-    if (mode === 'live') {
-      liveCount += 1;
-      const posId = strOrNull(pos.id);
-      const feeEntry = posId ? feeByPosition.get(posId) : undefined;
-      const posFee = feeEntry && feeEntry.complete ? feeEntry.feeUsd : null;
-      if (realized !== null) {
-        livePriced += 1;
-        liveGross += realized;
-        livePosGrossAndFee.push({ gross: realized, fee: posFee });
-        if (posFee !== null) {
-          liveFeesSum += posFee;
-        } else {
-          liveFeesComplete = false;
-        }
-      }
-    }
-  }
-
-  const hasLivePnl = livePriced > 0;
-  const grossPnlUsd = hasLivePnl ? round2(liveGross) : null;
-  const feesUsd = hasLivePnl && liveFeesComplete ? round2(liveFeesSum) : null;
-  const netPnlUsd = hasLivePnl && feesUsd !== null ? round2(liveGross - feesUsd) : null;
-  let liveWins: number | null = null;
-  if (hasLivePnl && liveFeesComplete) {
-    liveWins = livePosGrossAndFee.filter(item => item.gross - (item.fee ?? 0) > 0).length;
-  }
-
+  const { liveCount, livePriced, liveFeesComplete, hasLivePnl, grossPnlUsd, feesUsd, netPnlUsd, liveWins,
+    shadowCount, shadowPriced, shadowGross } = exDivClosedPnl(raw, windowStartMs);
   const notes: string[] = [
     'pos.realizedPnlUsd 为两腿未扣手续费毛价差盈亏；净盈亏按逐腿实测 feeUsd 扣减得出，资金费与美元滑点未单独拆分',
   ];

@@ -215,7 +215,7 @@ function assembleParts(
       ...facts.pnlAttribution.map(item => {
         const parts: string[] = [];
         if (item.netUsd !== null) parts.push(`净 ${fmtMoney(item.netUsd, item.currency)}`);
-        if (item.realizedUsd !== null) parts.push(`已实现 ${fmtMoney(item.realizedUsd, item.currency)}`);
+        if (item.realizedUsd !== null) parts.push(`已实现${item.module.startsWith('exdivArb') ? '毛额' : ''} ${fmtMoney(item.realizedUsd, item.currency)}`);
         if (item.unrealizedUsd !== null) parts.push(`浮盈 ${fmtMoney(item.unrealizedUsd, item.currency)}`);
         if (item.fundingUsd !== null) parts.push(`资金费 ${fmtMoney(item.fundingUsd, item.currency)}`);
         if (item.note) parts.push(item.note);

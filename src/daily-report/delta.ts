@@ -414,6 +414,7 @@ export function extractMetricsSnapshot(collected: CollectedDailyContext): DailyR
       activePositions: num(exdivArb.activePositionCount),
       attentionCount: num(exdivArb.attentionCount),
       realizedPnlUsd: round(num(exdivArb.realizedPnlUsd), 2),
+      ...(exdivArb.realizedBasis === 'closed_live_gross' ? { realizedBasis: 'closed_live_gross' as const } : {}),
       estimatedPnlUsd: round(num(exdivArb.estimatedPnlUsd), 2),
     };
   }
@@ -1045,8 +1046,11 @@ export function computeDailyDelta(collected: CollectedDailyContext, memory: Dail
     if (baseline.exdivArb && currentSnapshot.exdivArb) {
       addDelta('除息套利在持仓位', baseline.exdivArb.activePositions, currentSnapshot.exdivArb.activePositions, 1,
         (p, c, d) => `${p} → ${c} (${d > 0 ? `+${d}` : d})`);
-      addDelta('除息套利已实现盈亏', baseline.exdivArb.realizedPnlUsd, currentSnapshot.exdivArb.realizedPnlUsd, 20,
-        (p, c, d) => `${p.toFixed(2)} → ${c.toFixed(2)} USD (${fmtUsdSigned(d)})`);
+      if (baseline.exdivArb.realizedBasis === currentSnapshot.exdivArb.realizedBasis) {
+        addDelta(currentSnapshot.exdivArb.realizedBasis ? '除息实盘可见已平仓毛额' : '除息套利已实现盈亏',
+          baseline.exdivArb.realizedPnlUsd, currentSnapshot.exdivArb.realizedPnlUsd, 20,
+          (p, c, d) => `${p.toFixed(2)} → ${c.toFixed(2)} USD (${fmtUsdSigned(d)})`);
+      }
     }
     if (baseline.capYt && currentSnapshot.capYt) {
       addDelta('Cap YT 对冲覆盖率', baseline.capYt.coverageAccruedPct, currentSnapshot.capYt.coverageAccruedPct, 5,

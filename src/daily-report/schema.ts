@@ -356,6 +356,7 @@ export interface DailyReportMetricsSnapshot {
     activePositions: number | null;
     attentionCount: number | null;
     realizedPnlUsd: number | null;
+    realizedBasis?: 'closed_live_gross';
     estimatedPnlUsd: number | null;
   };
   capYt?: {

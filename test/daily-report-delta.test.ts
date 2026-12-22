@@ -1363,3 +1363,33 @@ test('增量引擎二批 P1 回归：CrossEx iocConflict 跟踪恢复、native �
   });
   assert.equal(extractMetricsSnapshot(truncatedStub).dualLeg?.nativeUnrealizedPnlUsd, null, '缺 totalUnrealizedPnlUsd 且 pairs 被截断时不得按前 10 条汇总');
 });
+
+test('#256 除息毛额、手续费、净额和模拟仓在事实、提示和卡片中分开', async () => {
+  const now = Date.UTC(2026, 11, 22, 4);
+  for (const fee of [2, null]) {
+    const collected = await collectDailyReportContext(buildDailyReportCollectors({
+      host: async () => ({}), status: () => ({}),
+      exdivArb: { state: () => ({
+        positions: [
+          { id: 'live', status: 'closed', mode: 'live', realizedPnlUsd: 120, closedAt: now - 10 },
+          { id: 'partial', status: 'open', mode: 'live', realizedPnlUsd: -5, estimatedPnlUsd: 300 },
+          { id: 'paper', status: 'closed', mode: 'shadow', realizedPnlUsd: 88, closedAt: now - 1 },
+        ],
+        recentJobs: [{ positionId: 'live', action: 'close', mode: 'live', status: 'completed',
+          legs: [{ filledQty: '1.5', feeUsd: 3 }, { filledQty: '1.5', feeUsd: fee }, { filledQty: '0', feeUsd: null }] }],
+      }) },
+    }), { includeNews: false, includeOpportunities: false, now, signal: new AbortController().signal });
+    const rows = collected.facts.pnlAttribution!.filter(row => row.module.startsWith('exdivArb'));
+    assert.deepEqual(rows.map(row => [row.label, row.realizedUsd, row.netUsd]), [
+      ['除息套利实盘', 120, fee === null ? null : 115], ['除息套利实盘在持', -5, null], ['除息套利模拟盘', 88, null],
+    ]);
+    const { prompt } = buildDailyReportPrompt({ collected, memory: emptyDailyReportMemory(), settings: DEFAULT_DAILY_REPORT_SETTINGS, now });
+    const card = JSON.stringify(dailyReportCard(makeRecord(collected.facts.reportDate, collected, { executiveSummary: '核对' })));
+    for (const text of [prompt, card]) {
+      assert.match(text, /除息套利模拟盘/);
+      assert.match(text, /毛额[^\d]*120/);
+      if (fee === null) assert.match(text, /净额未知/);
+      else assert.match(text, /净(?:额)?[^\d]*115/);
+    }
+  }
+});

@@ -1123,19 +1123,23 @@ function buildPnlAttribution(strategies: Record<string, Record<string, unknown>>
   const exdiv = isObj(strategies.exdivArb) ? strategies.exdivArb : null;
   if (exdiv) {
     const realized = round(parseNum(exdiv.realizedPnlUsd), 2);
-    const est = round(parseNum(exdiv.estimatedPnlUsd), 2);
-    if (realized !== null) {
-      rows.push({
-        module: 'exdivArb',
-        label: '除息套利',
-        window: '累计已实现',
-        realizedUsd: realized,
-        unrealizedUsd: null,
-        fundingUsd: null,
-        netUsd: realized,
-        note: est !== null ? `在持开仓静态预期 ${est >= 0 ? '+' : ''}${est.toFixed(2)} USD（未计入净额）` : null,
-      });
-    }
+    const fees = round(parseNum(exdiv.feesUsd), 2);
+    const net = fees !== null ? round(parseNum(exdiv.netPnlUsd), 2) : null;
+    const partial = round(parseNum(exdiv.partialGrossUsd), 2);
+    const shadow = round(parseNum(exdiv.shadowGrossUsd), 2);
+    if (realized !== null) rows.push({
+      module: 'exdivArb', label: '除息套利实盘', window: '可见已平仓累计',
+      realizedUsd: realized, unrealizedUsd: null, fundingUsd: null, netUsd: net,
+      note: net === null || fees === null ? '成交费用或收益记录不全，净额未知' : '已扣手续费 ' + fees.toFixed(2) + ' USD',
+    });
+    if (partial !== null) rows.push({
+      module: 'exdivArb', label: '除息套利实盘在持', window: '在持仓已实现累计',
+      realizedUsd: partial, unrealizedUsd: null, fundingUsd: null, netUsd: null, note: '未结清，费用未分摊',
+    });
+    if (shadow !== null) rows.push({
+      module: 'exdivArbShadow', label: '除息套利模拟盘', window: '可见已平仓累计',
+      realizedUsd: shadow, unrealizedUsd: null, fundingUsd: null, netUsd: null, note: '模拟结果，未扣费',
+    });
   }
 
   const capYt = isObj(strategies.capYt) ? strategies.capYt : null;

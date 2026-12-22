@@ -9,7 +9,7 @@ import {
   activeOwnedSymbols, closeOrderSide, fxRateForCoin, koreaPair, ownedQtyFor, ownedSymbolMap,
   pairKey, quoteCoinOf, resolvePair, setOwnedSymbol,
 } from './pair.ts';
-import { emptyRebalanceState, resolvePendingRebalance, watchRebalanceEvidence } from './rebalance.ts';
+import { emptyRebalanceState, hasRebalanceEvidence, resolvePendingRebalance, watchRebalanceEvidence } from './rebalance.ts';
 import { AccountDataError, OrderEvidence, OrderRejected, parseAdlOrder, ReadFailure } from './client.ts';
 import { isMarketOrder, isTradingVenue, type Account, type AdlOrder, type AdlPhase, type AdlRank, type AdlSnapshot, type AdlView, type Intent, type Job, type PairConfig } from './types.ts';
 
@@ -1094,12 +1094,10 @@ export async function protectAdl(rt: Runtime, checkClose: (pair: PairConfig) => 
     try {
       preSendStop = undefined;
       preSendRetry = undefined;
-      const orderId = await place.place(intent, watchRebalanceEvidence(book));
+      const watch = watchRebalanceEvidence(book)!;
+      const orderId = await place.place(intent, watch);
+      watch.record([{ orderId }]);
       book.update(s => {
-        const pending = s.rebalance!.pending!;
-        if (pending.orderId && pending.orderId !== orderId) pending.conflict = true;
-        else pending.orderId = orderId;
-        pending.evidenceSeen = true;
         if (s.adl) {
           const r = ensureAdlRecovery(s.adl, now());
           r.lastHeartbeatAt = now();
@@ -1109,10 +1107,10 @@ export async function protectAdl(rt: Runtime, checkClose: (pair: PairConfig) => 
     } catch (err) {
       let retried = false;
       let retryExhausted = false;
-      book.update(s => {
+      const recordFailure = () => book.update(s => {
         const p = s.rebalance!.pending!;
         const cur = s.adl!;
-        if (err instanceof OrderRejected && !p.evidenceSeen && !p.orderId && !p.positive && !p.conflict) {
+        if (err instanceof OrderRejected && !hasRebalanceEvidence(p)) {
           delete cur.incident!.currentBatchQty;
           s.rebalance!.pending = null;
           s.inBatch = false;
@@ -1155,6 +1153,8 @@ export async function protectAdl(rt: Runtime, checkClose: (pair: PairConfig) => 
           cur.incident!.message = '第 ' + batchIndex + ' 批市价保护单回执待确认，正在按原号快查核清（绝不重发）';
         }
       });
+      if (err instanceof OrderRejected) await rt.reads.settle(intent.text, recordFailure);
+      else recordFailure();
       if (retried) return false;
       if (retryExhausted) return true;
       return true;

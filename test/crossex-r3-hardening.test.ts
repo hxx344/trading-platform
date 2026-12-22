@@ -5,11 +5,12 @@ import assert from 'node:assert/strict';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import { test } from 'node:test';
 import { ContractError } from '../src/contracts.ts';
 import { createCatalog } from '../src/crossex/catalog.ts';
 import { createClient, OrderEvidence, OrderRejected } from '../src/crossex/client.ts';
-import { privateReads } from '../src/crossex/evidence.ts';
+import { privateReads, watchEvidence } from '../src/crossex/evidence.ts';
 import { absentAfter, conflictHandoffAfter, markRestart, verifyLeverage, type Runtime } from '../src/crossex/execution.ts';
 import { computePairPricing, estimatePairBatchUsd, executePairBatch, reconcileGenericPending } from '../src/crossex/generic-exec.ts';
 import { D, parsePlan, requireBalanceReady, requireLeverageReady, requirePlan } from '../src/crossex/guards.ts';
@@ -30,7 +31,7 @@ import {
   verifyMissingRebalance,
 } from '../src/crossex/rebalance.ts';
 import { openCrossEx, type CrossExL205CheckInput } from '../src/crossex/service.ts';
-import type { Account, CrossExClient, Intent, Order, PairConfig, Plan, Venue } from '../src/crossex/types.ts';
+import type { Account, CrossExClient, Intent, Order, PairConfig, Plan, Trade, Venue } from '../src/crossex/types.ts';
 
 const defaultTiers: Tier[] = [
   { min: '0', max: '10000', maintenance: '0.01', deduction: '0', leverage: '25' },
@@ -2735,6 +2736,277 @@ test('KORU/EWY 只减和补齐的方向、指数、资金费周期、限额与�
   assert.equal(bounded.expiresAt, now + 100);
   market.gate.markAt -= 2500;
   assert.equal(koreaView(market, now, account, '-30','120'), null);
+});
+
+function latch() {
+  let release!: () => void;
+  const wait = new Promise<void>(resolve => { release = resolve; });
+  return { wait, release };
+}
+
+test('#259 调仓原号与页面采证交错，重启、拒单和查无归档均不能抹去成交下限', async t => {
+  for (const mode of ['page-first', 'lookup-first', 'reject', 'archive', 'restart', 'restart-ok', 'overflow', 'different-id']) {
+    const dir = mkdtempSync(join(tmpdir(), 'cx-rebalance-proof-'));
+    const pair = EWY_PAIR, A = pair.legA.symbol, B = pair.legB.symbol;
+    const at = Date.parse('2026-12-24T17:50:00Z');
+    let now = at, count = 0, lookups = 0, proofs = 0;
+    let bound = false, restarted = false, historyEnabled = false;
+    let intent!: Intent;
+    const ack = latch(), placing = latch(), history = latch(), reading = latch();
+    const live = { [A]: '-30', [B]: '120' };
+    const market = async () => ({ gate: quoteOf('BINANCE', A, '100', now), short: quoteOf('GATE', B, '50', now) });
+    const report = (filled: string, time = now): Order => ({
+      ...intent, id: '901', at: time, terminal: true, filled, average: filled === '0' ? null : '50', status: 'CANCELLED',
+    });
+    const trade = (id: string, qty: string): Trade => ({
+      id, orderId: '901', venue: 'GATE', symbol: B, at, price: '50', qty, side: 'BUY',
+    });
+    const open = () => openCrossEx({
+      dir, now: () => now, assertWriter() {}, pause: async ms => { now += ms; },
+      holdLocks: async () => ({ release() {} }), market: { readPair: market, read: market },
+      clientFactory: (_creds, _fetch, guard) => ({
+        async account() {
+          return accountOf(now, bound ? {
+            positions: { GATE: '0', BINANCE: live[A], OKX: '0' }, positionsBySymbol: { ...live },
+          } : {});
+        },
+        async history(watch) {
+          if (!historyEnabled) return { orders: [], trades: [] };
+          reading.release();
+          await history.wait;
+          if (mode.startsWith('restart') || mode === 'overflow') {
+            if (watch && 'capture' in watch) {
+              watch.capture({ user_id: '99', symbol: B, order_id: '901', text: intent.text, executed_qty: '40' }, false);
+            }
+            const trades = mode === 'overflow'
+              ? Array.from({ length: 2049 }, (_, i) => ({ ...trade(String(i + 1), '1'), orderId: String(i + 1000) }))
+              : [trade('71', '1'), trade('72', '2'), trade('71', '1'),
+                { ...trade('73', '40'), symbol: 'GATE_FUTURE_KORU_USDT' },
+                { ...trade('74', '40'), orderId: '902', text: 'other' }];
+            return { orders: [], trades };
+          }
+          if (mode === 'lookup-first') return { orders: [], trades: [trade('71', '1'), trade('72', '2')] };
+          return { orders: [report('3', at)], trades: [] };
+        },
+        async place(next) {
+          guard!();
+          count++;
+          intent = next;
+          placing.release();
+          await ack.wait;
+          if (mode === 'reject') throw new OrderRejected('拒单');
+          if (mode.startsWith('restart') || mode === 'archive') throw new Error('timeout');
+          return mode === 'different-id' ? '990' : '901';
+        },
+        async lookup() {
+          lookups++;
+          if ((!restarted && mode.startsWith('restart')) || mode === 'archive') return null;
+          if (mode === 'restart-ok') {
+            live[B] = '123';
+            return report('3', now + 1);
+          }
+          return report(mode === 'page-first' ? '0' : '1', now + 1);
+        },
+        async proveMissing() { proofs++; }, async setLeverage() {},
+      }),
+    });
+    let svc = open();
+    t.after(() => { svc.close(); rmSync(dir, { recursive: true, force: true }); });
+    await svc.command('setup', {
+      confirm: true, requestId: 'setup-259', bindingVersion: (await svc.state('BINANCE')).bindingVersion,
+      credentials: { key: 'test-key', secret: 'test-secret' },
+    }, 'tester');
+    svc.close();
+    bound = true;
+    const seed = openLedger(dir, () => {});
+    seed.update(s => {
+      s.activePair = pair;
+      s.owned.BINANCE = live[A];
+      s.ownedBySymbol = { ...live };
+      s.rebalance = emptyRebalanceState();
+    });
+    seed.close();
+    svc = open();
+    const preview = await svc.rebalancePreview({}, 'tester');
+    const command = svc.command('rebalance', {
+      confirm: true, requestId: 'send-259', previewId: preview.previewId,
+    }, 'tester');
+    await placing.wait;
+    if (mode === 'archive') {
+      ack.release();
+      await command;
+      now += 121_000;
+    }
+    historyEnabled = true;
+    const state = svc.state('BINANCE', 'tester', { history: false });
+    await reading.wait;
+    if (mode === 'archive') {
+      const archive = svc.command('control', {
+        confirm: true, requestId: 'archive-259', jobId: 'rebalance', action: 'archive-missing', pendingText: intent.text,
+      }, 'tester');
+      const denied = assert.rejects(archive, /出现新证据/);
+      await new Promise<void>(resolve => setImmediate(resolve));
+      assert.equal(proofs, 2);
+      history.release();
+      await denied;
+    } else if (mode === 'reject' || mode === 'lookup-first') {
+      ack.release();
+      await new Promise<void>(resolve => setImmediate(resolve));
+      assert.equal(lookups, mode === 'reject' ? 0 : 1);
+      assert.equal(svc.readonlyState().rebalance?.pending?.clientOrderId, intent.text);
+      history.release();
+    } else {
+      history.release();
+      await state;
+      ack.release();
+    }
+    await Promise.all([state, command]);
+    if (mode.startsWith('restart')) {
+      // Only textless aliases were available. Bind on the new writer's first exact lookup.
+      assert.equal(svc.readonlyState().rebalance?.pending?.orderId, null);
+      historyEnabled = false;
+      svc.close();
+      restarted = true;
+      svc = open();
+      await svc.tick();
+    }
+    const result = svc.readonlyState();
+    assert.equal(count, 1, mode);
+    if (mode === 'restart-ok') {
+      assert.equal(result.rebalance?.pending, null);
+      assert.equal(result.rebalance?.lastResult?.filledQty, '3');
+      assert.equal(result.ownedBySymbol?.[B], '123');
+    } else {
+      const pending = result.rebalance?.pending;
+      assert.equal(pending?.clientOrderId, intent.text, mode);
+      if (mode !== 'overflow') {
+        assert.equal(pending?.filled, '3', mode);
+        assert.equal(pending?.orderId, '901', mode);
+      }
+      if (mode !== 'archive' && mode !== 'reject') assert.equal(pending?.conflict, true, mode);
+      assert.equal(result.ownedBySymbol?.[B], '120', mode);
+      assert.equal(result.rebalance?.lastResult, null, mode);
+      assert.equal(result.absentAfter, null, mode);
+    }
+  }
+});
+
+test('#259 调仓证据写入失败时阻断结清，恢复后保留下限，带失败标记重启转人工', async t => {
+  for (const crash of [false, true]) {
+    const dir = mkdtempSync(join(tmpdir(), 'cx-rebalance-write-'));
+    let book = openLedger(dir, () => {});
+    t.after(() => { book.close(); rmSync(dir, { recursive: true, force: true }); });
+    const now = Date.now();
+    const intent: Intent = { venue: 'GATE', symbol: EWY_PAIR.legB.symbol, side: 'BUY', qty: '10', price: '50.1',
+      reduceOnly: false, orderType: 'LIMIT', tif: 'IOC', text: 'cx-reb-55555555-5555-4555-8555-555555555555' };
+    book.update(s => {
+      s.binding = { uid: '1001', fingerprint: 'test' };
+      s.inBatch = true;
+      s.rebalance = { ...emptyRebalanceState(), pending: {
+        intent, pair: EWY_PAIR, targetLeg: 'legB', reason: 'test', sentAt: now, updatedAt: now, orderId: null,
+        filled: '0', positive: false, conflict: false, reads: 0, baseOwned: '40', action: 'add',
+      } };
+    });
+    const db = new DatabaseSync(join(dir, 'crossex-koru.sqlite'));
+    const reads = privateReads(book);
+    const watch = watchEvidence(book, 'rebalance')!;
+    try {
+      db.exec("CREATE TRIGGER block BEFORE UPDATE ON ledger BEGIN SELECT RAISE(ABORT, 'write_failed'); END");
+      assert.throws(() => watch.record([{ orderId: '901', filled: '3', tradeId: '77' }]), /write_failed/);
+      assert.equal(book.blocked, true);
+      assert.equal(book.rebalanceEvidence?.pendingFill, '3');
+      await assert.rejects(reads.settle(intent.text, () => assert.fail('must not settle')), /账本/);
+      db.exec('DROP TRIGGER block');
+    } finally { db.close(); }
+    if (!crash) book.recover(() => {});
+    book.close();
+    book = openLedger(dir, () => {});
+    assert.equal(book.state.rebalance?.pending?.conflict, crash);
+    if (!crash) {
+      assert.equal(book.state.rebalance?.pending?.filled, '3');
+      assert.equal(book.state.rebalance?.pending?.trades?.['trade-77'].filled, '3');
+    }
+    assert.equal(rebalanceAbsentAfter(book.state), null);
+  }
+});
+
+test('#276 调仓落盘与临发间重验账户、目标盘口、容量、标记价和规则，仅只减豁免开仓容量', async t => {
+  const bn = PAIR_PRESETS.find(p => p.id === 'bn-koru-bn-ewy-3x')!;
+  for (const pair of [EWY_PAIR, bn, { ...bn, navQtyRatio: '6' }]) {
+    const dir = mkdtempSync(join(tmpdir(), 'cx-rebalance-expiry-'));
+    let now = Date.parse('2026-12-24T17:50:00Z');
+    const book = openLedger(dir, () => {}, undefined, () => now);
+    t.after(() => { book.close(); rmSync(dir, { recursive: true, force: true }); });
+    const A = pair.legA.symbol, B = pair.legB.symbol;
+    const save = book.update;
+    for (const reduce of [false, true]) for (const source of ['account', 'book', 'capacity', 'rule', 'marks', 'transport', 'fresh']) {
+      const label = [pair.id, pair.navQtyRatio, reduce, source].join('/');
+      const held = { [A]: '-30', [B]: reduce ? '220' : '120' };
+      save(s => {
+        s.binding = { uid: '1001', fingerprint: 'test' };
+        s.activePair = pair;
+        s.owned.BINANCE = held[A];
+        s.ownedBySymbol = held;
+        s.rebalance = { ...emptyRebalanceState(), config: parseRebalanceConfig({ enabled: true }) };
+      });
+      let text = '', places = 0, sent = 0, lookups = 0;
+      const sampled = now;
+      const age = (field: string, ttl: number) => source === 'fresh' ? ttl - 2 : source === field ? ttl - 1 : 0;
+      const account = accountOf(now - age('account', 6000), {
+        positions: { GATE: '0', BINANCE: held[A], OKX: '0' }, positionsBySymbol: held,
+      });
+      const markAt = now - age('marks', 12_000);
+      const market = {
+        gate: quoteOf(pair.legA.venue, A, '100', now, ruleOf(), { markAt }),
+        short: quoteOf(pair.legB.venue, B, '50', now, ruleOf(), {
+          markAt, at: now - age('book', 6000), ruleAt: now - age('rule', 30_000),
+          capacityAt: now - age('capacity', 6000),
+        }),
+      };
+      book.update = (...args) => {
+        save(...args);
+        if (!text && book.state.rebalance?.pending) {
+          text = book.state.rebalance.pending.intent.text;
+          now++;
+        }
+      };
+      const rt: Runtime = {
+        book, now: () => now, reads: privateReads(book), market: { readPair: async () => market, read: async () => market },
+        pause: async () => {}, stopping: () => false, cancelMaker: async () => {},
+        client: guard => ({
+          async account() { return account; }, async history() { return { orders: [], trades: [] }; },
+          async place(intent) {
+            places++;
+            if (source === 'transport') now = sampled + 6000;
+            guard!();
+            assert.equal(intent.reduceOnly, reduce, label);
+            sent++;
+            return '904';
+          },
+          async lookup(intent) {
+            lookups++;
+            return { ...intent, id: '904', at: now, terminal: true, status: 'CANCELLED', filled: '0', average: null };
+          },
+          async proveMissing() {}, async setLeverage() {},
+        }),
+      };
+      const ok = source === 'fresh' || (source === 'capacity' && reduce);
+      const run = executeRebalance(rt, pair, { auto: true });
+      if (ok) await run;
+      else await assert.rejects(run, /过期/, label);
+      assert.match(text, /^cx-reb-/, label);
+      assert.equal(places, ok || source === 'transport' ? 1 : 0, label);
+      assert.equal(sent, ok ? 1 : 0, label);
+      assert.equal(lookups, sent, label);
+      assert.equal(book.state.rebalance?.pending, null, label);
+      assert.equal(book.state.inBatch, false, label);
+      if (!ok) {
+        assert.equal(book.state.rebalance?.lastResult?.status, 'failed', label);
+        assert.ok(book.state.rebalance?.lastResult?.message.includes(text), label);
+        assert.equal(await resolvePendingRebalance(rt), '无待核调仓委托');
+      }
+    }
+  }
 });
 
 test('KORU/EWY 半日市调仓 10/60 后冷却，按核实缺口续调，复核后才占当天完成标记', async t => {

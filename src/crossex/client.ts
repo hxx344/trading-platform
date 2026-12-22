@@ -1390,6 +1390,13 @@ export function candidateAliases(watch: EvidenceWatch, lines: readonly EvidenceR
 }
 
 export function collectEvidence(watch: EvidenceWatch, lines: readonly EvidenceRow[], kind?: 'exact' | 'detail') {
+  // Rebalance history is account-wide. An exchange order ID can be reused on
+  // another contract. Exact POST/lookup replies still require a full match.
+  if (!kind && isRebalanceOrderText(watch.intent.text)) {
+    const symbol = intentSymbol(watch.intent);
+    lines = lines.filter(({ row }) => (row.symbol == null || row.symbol === symbol)
+      && (row.exchange_type == null || row.exchange_type === watch.intent.venue));
+  }
   const result = classify(watch, lines, kind);
   const aliases = !watch.orderId && !result.seen.some(fact => fact.orderId)
     ? candidateAliases(watch, lines, kind)

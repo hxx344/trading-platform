@@ -303,6 +303,67 @@ test('CrossEx 双盘口独立推送、同批深度、断源回退与切腿，实
   await Promise.all([books.closed('OKX'), page.goto(site.origin + '/#/status')]);
 });
 
+test('#253 Gate / OKX 规格切换后，跳帧、重连和时间更新的旧规格 REST 均不能恢复深度或整批价差', { timeout: 30000 }, async t => {
+  const { site, books } = await tradingSite(t);
+  const browser = await launchBrowser();
+  t.after(async () => browser.close());
+  const page = await openPage(t, browser, site);
+  const panel = page.locator('.cx-quotes');
+  const cell = column => panel.locator('.cx-depth tbody tr').filter({ hasText: '买一' }).locator('td').nth(column);
+  const spread = panel.locator('[data-spread="open"] strong');
+  const subscribed = () => page.waitForResponse(r => r.url().includes('/api/crossex/books?short=OKX') && r.ok());
+  const specs = { gate: '1', short: '1' }, quantities = { gate: 331, short: 441 };
+  await page.route('**/api/crossex/state?*', async route => {
+    const body = await (await route.fetch()).json();
+    for (const leg of ['gate', 'short']) {
+      const q = body.market[leg];
+      if (q.venue !== 'GATE' && q.venue !== 'OKX') continue;
+      q.symbol = q.venue + '_FUTURE_KORU_USDT';
+      q.bookSpec = { at: q.at, value: specs[leg] };
+      q.bids[0][1] = q.asks[0][1] = String(quantities[leg]);
+    }
+    await route.fulfill({ json: body });
+  });
+  await page.goto(site.origin + '/#/crossex');
+  await Promise.all([subscribed(), page.getByRole('button', { name: 'OKX', exact: true }).click()]);
+  await page.getByLabel('每批上限').fill('100');
+  await panel.getByText('本批开仓价差').waitFor();
+  const refresh = () => page.locator('.cx-header').getByRole('button', { name: '刷新' }).click();
+  const empty = { gate: null, hedge: null, rpi: null };
+  for (const [leg, side, column, other, otherColumn] of [['gate', 'gate', 0, 'short', 2], ['short', 'hedge', 2, 'gate', 0]]) {
+    await cell(column).filter({ hasText: String(quantities[leg]) }).waitFor();
+    await spread.filter({ hasText: 'bp' }).waitFor();
+    const at = Date.now();
+    books.push('OKX', { ...empty, specs: { [side]: { value: '0.1', at } }, withdrawn: { [side]: at } });
+    await panel.getByText('规格待确认').first().waitFor();
+    const blocked = async () => {
+      assert.equal(await cell(column).innerText(), '—');
+      assert.equal(await spread.innerText(), '—');
+    };
+    await blocked();
+    const reconnect = subscribed();
+    books.stop();
+    await panel.getByText(/推送重连中/).waitFor();
+    await blocked();
+    await reconnect;
+    books.push('OKX', empty);
+    // An independently refreshed REST response is newer than the withdrawal,
+    // but still carries the prior multiplier. Only the unaffected leg can update.
+    quantities[other]++;
+    await refresh();
+    await cell(otherColumn).filter({ hasText: String(quantities[other]) }).waitFor();
+    await blocked();
+    specs[leg] = '0.1';
+    quantities[leg] /= 10;
+    await refresh();
+    await cell(column).filter({ hasText: String(quantities[leg]) }).waitFor();
+    await spread.filter({ hasText: 'bp' }).waitFor();
+  }
+  await layout(page, '1280-new-specs');
+  await page.setViewportSize(mobile);
+  await layout(page, '390-new-specs');
+});
+
 test('CrossEx 开仓挂单在途时，任务和草稿独立显示整笔双腿预计占用保证金，1280 / 390', async t => {
   const { site, service, flags } = await tradingSite(t);
   const send = (op, data) => service.command(op, { confirm: true, requestId: 'margin-' + op, ...data }, 'fixture');

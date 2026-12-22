@@ -105,6 +105,8 @@ export interface RebalancePending {
   updatedAt: number;
   orderUpdateAt?: number;
   evidenceSeen?: boolean;
+  aliases?: Observation[];
+  trades?: Record<string, Observation>;
   positive: boolean;
   conflict: boolean;
   reads: number;

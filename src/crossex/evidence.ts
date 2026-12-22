@@ -1,13 +1,15 @@
 import { alreadyCaptured, candidateAliases, classify, collectEvidence, evidenceRows, type EvidenceRow } from './client.ts';
 import { D } from './guards.ts';
-import { conflict, type Book, type PendingEvidence } from './ledger.ts';
+import { conflict, type Book, type EvidenceSlot as Slot, type PendingEvidence } from './ledger.ts';
 import { intentSymbol } from './pair.ts';
 import { isIncrementalOrder, isMakerMode, isMarketOrder } from './types.ts';
 import type { EvidenceWatch, Observation, Order, ReadBatch, ReadWatch, Trade } from './types.ts';
 
-type Slot = 'pending' | 'ioc';
-type ActiveRead = { jobId: string; slot: Slot; aliases(orderId: string): Observation[] };
-const evidence = (book: Book, slot: Slot) => slot === 'ioc' ? book.iocEvidence : book.evidence;
+type ActiveRead = { uid: string; jobId?: string; slot: Slot; aliases(orderId: string): Observation[] };
+const intentFor = (book: Book, slot: Slot) =>
+  slot === 'rebalance' ? book.state.rebalance?.pending?.intent : book.state.job?.[slot];
+const evidence = (book: Book, slot: Slot) =>
+  slot === 'rebalance' ? book.rebalanceEvidence : slot === 'ioc' ? book.iocEvidence : book.evidence;
 const inFlight = new WeakMap<Book, Map<Promise<void>, ActiveRead>>();
 const MAX_ALIASES = 2048; // Full open orders and two 100-row history pages, plus concurrent pushes.
 export const FULL_FILL_TIME_SKEW_MS = 10_000;
@@ -41,7 +43,7 @@ function withOrderAvgs<T>(rows: readonly EvidenceRow[], fn: () => T): T {
 function merge(book: Book, slot: Slot, rows: readonly Observation[], readDelta = 0, aliases: readonly Observation[] = []) {
   if (!rows.length && !readDelta && !aliases.length) return;
   const old = evidence(book, slot)!;
-  const limit = new D(book.state.job![slot]!.qty);
+  const limit = new D(intentFor(book, slot)!.qty);
   const ids = new Set(rows.flatMap(row => row.orderId ?? []));
   const pendingId = old.pendingId ?? (ids.size === 1 ? [...ids][0] : null);
   const buffered = [...old.pendingAliases ?? []];
@@ -88,7 +90,7 @@ function merge(book: Book, slot: Slot, rows: readonly Observation[], readDelta =
     }
     if (!row.tradeId) {
       if (row.filled) floor = D.max(floor, row.filled);
-      if (row.at && Number.isSafeInteger(row.at) && row.filled !== undefined) {
+      if (slot !== 'rebalance' && row.at && Number.isSafeInteger(row.at) && row.filled !== undefined) {
         const fill = new D(row.filled);
         const avgs = (row.orderId ? activeRowAvgs?.get(row.orderId + '|' + row.at) : undefined)
           ?? (pendingId ? activeRowAvgs?.get(pendingId + '|' + row.at) : undefined)
@@ -147,7 +149,7 @@ function merge(book: Book, slot: Slot, rows: readonly Observation[], readDelta =
       latestOrder !== (old.pendingOrderUpdate ?? 0) || latestOrderFill !== (old.pendingOrderFill ?? '0') ||
       latestOrderAvg !== (old.pendingOrderAvg ?? null) || orderRegressed !== Boolean(old.pendingOrderRegressed) ||
       positive !== old.pendingPositive || disputed !== old.pendingConflict || !floor.eq(old.pendingFill)) {
-    book.saveEvidence(next, slot === 'ioc');
+    book.saveEvidence(next, slot);
   }
 }
 
@@ -155,7 +157,7 @@ function merge(book: Book, slot: Slot, rows: readonly Observation[], readDelta =
 export function capturePush(book: Book, data: unknown, trade: boolean) {
   const rows = evidenceRows(data, trade);
   withOrderAvgs(rows, () => {
-    for (const slot of ['pending', 'ioc'] as const) {
+    for (const slot of ['pending', 'ioc', 'rebalance'] as const) {
       const watch = watchEvidence(book, slot);
       if (watch) collectEvidence(watch, rows);
     }
@@ -166,14 +168,15 @@ export function capturePush(book: Book, data: unknown, trade: boolean) {
 // responses for a retired intent, another account, or a job that has already settled.
 export function watchEvidence(book: Book, slot: Slot = 'pending'): EvidenceWatch | undefined {
   const { binding, job } = book.state;
-  const intent = job?.[slot];
+  const intent = intentFor(book, slot);
   if (!binding || !intent) return;
   return {
     uid: binding.uid, intent,
     get orderId() { return evidence(book, slot)?.pendingId ?? null; },
     record(rows, aliases) {
       const s = book.state;
-      if (s.binding?.uid === binding.uid && s.job?.id === job.id && s.job[slot]?.text === intent.text) {
+      if (s.binding?.uid === binding.uid && (slot === 'rebalance' || s.job?.id === job?.id)
+          && intentFor(book, slot)?.text === intent.text) {
         merge(book, slot, rows, 0, aliases);
       }
     },
@@ -216,21 +219,22 @@ export function privateReads(book: Book) {
   function beginSlot(slot: Slot) {
     if (closing) throw conflict('委托结清核对中，请稍后刷新账户');
     const { binding, job } = book.state;
-    if (!binding || !job) return;
-    const uid = binding.uid, jobId = job.id;
+    if (!binding || (!job && slot !== 'rebalance')) return;
+    const uid = binding.uid, jobId = slot === 'rebalance' ? undefined : job!.id;
     const initialId = evidence(book, slot)?.pendingId ?? null;
-    let text = job[slot]?.text;
+    let text = intentFor(book, slot)?.text;
     const lines: EvidenceRow[] = [];
     let done!: () => void;
     const wait = new Promise<void>(resolve => { done = resolve; });
     function current() {
       const live = book.state;
-      if (live.binding?.uid !== uid || live.job?.id !== jobId || !live.job[slot]) return;
-      text ??= live.job[slot].text;
-      return live.job[slot].text === text ? watchEvidence(book, slot) : undefined;
+      const intent = intentFor(book, slot);
+      if (live.binding?.uid !== uid || (slot !== 'rebalance' && live.job?.id !== jobId) || !intent) return;
+      text ??= intent.text;
+      return intent.text === text ? watchEvidence(book, slot) : undefined;
     }
     active.set(wait, {
-      jobId, slot,
+      uid, jobId, slot,
       aliases(orderId) {
         if (initialId || !lines.length) return [];
         const target = current();
@@ -242,14 +246,14 @@ export function privateReads(book: Book) {
     let openDone = false, historyDone = false, marked = false;
     const watch: ReadBatch = {
       uid,
-      record(rows) { current()?.record(rows); },
+      record(rows, aliases) { if (text || active.has(wait)) current()?.record(rows, aliases); },
       openOrdersDone() { openDone = true; if (historyDone) finish(); },
       capture(data, trade) {
         if (!active.has(wait)) return;
         const target = current();
         if (!target) return;
         const rows = evidenceRows(data, trade);
-        if (isIncrementalOrder(target.intent)) {
+        if (slot === 'rebalance' || isIncrementalOrder(target.intent)) {
           withOrderAvgs(rows, () => collectEvidence(target, rows));
           return;
         }
@@ -298,36 +302,48 @@ export function privateReads(book: Book) {
   }
 
   function begin() {
+    // A rebalance can start without a job, or while the last completed job is
+    // still displayed. Cover reads already in flight when the intent is saved.
+    const { job, rebalance } = book.state;
+    if (!job || rebalance?.pending) return beginSlot('rebalance');
     const first = beginSlot('pending');
-    if (!first || !isMakerMode(book.state.job?.plan.mode)) return first;
-    const second = beginSlot('ioc')!;
-    const both = (fn: (read: typeof second) => void) => {
-      try { fn(first); } finally { fn(second); }
+    if (!first) return;
+    const second = isMakerMode(job.plan.mode) ? beginSlot('ioc') : undefined;
+    const reb = !job.pending && !job.ioc ? beginSlot('rebalance') : undefined;
+    if (!second && !reb) return first;
+    const each = (fn: (read: NonNullable<typeof first>) => void) => {
+      try { fn(first); } finally {
+        try { if (second) fn(second); } finally { if (reb) fn(reb); }
+      }
     };
     const watch: ReadBatch = {
       uid: first.watch.uid,
-      record: first.watch.record,
-      openOrdersDone() { both(r => r.watch.openOrdersDone()); },
-      capture(data, trade) { both(r => r.watch.capture(data, trade)); },
+      record: (rows, aliases) => (book.state.rebalance?.pending ? reb : first)?.watch.record(rows, aliases),
+      openOrdersDone() { each(r => r.watch.openOrdersDone()); },
+      capture(data, trade) { each(r => r.watch.capture(data, trade)); },
     };
-    return { watch, finish() { both(r => r.finish()); }, historyDone() { both(r => r.historyDone()); } };
+    return { watch, finish() { each(r => r.finish()); }, historyDone() { each(r => r.historyDone()); } };
   }
 
   async function settle<T>(text: string, commit: () => T): Promise<T> {
-    const { job } = book.state;
-    const slot = job?.ioc?.text === text ? 'ioc' : 'pending';
-    if (closing || !job || job[slot]?.text !== text) throw conflict('未决原号已变化，请重新核对');
+    const { job, binding, rebalance } = book.state;
+    const slot = rebalance?.pending?.intent.text === text ? 'rebalance' : job?.ioc?.text === text ? 'ioc' : 'pending';
+    const current = () => binding && book.state.binding?.uid === binding.uid && intentFor(book, slot)?.text === text
+      && (slot === 'rebalance' || (job && book.state.job?.id === job.id));
+    if (closing || !current()) throw conflict('未决原号已变化，请重新核对');
     closing = true;
     let timer: ReturnType<typeof setTimeout> | undefined;
     try {
-      const pending = [...active].filter(([, read]) => read.jobId === job.id).map(([wait]) => wait);
+      const pending = [...active].filter(([, read]) => slot === 'rebalance'
+        ? read.slot === 'rebalance' && read.uid === binding?.uid
+        : read.jobId === job?.id).map(([wait]) => wait);
       if (pending.length) await Promise.race([
         Promise.all(pending),
         new Promise<never>((_, reject) => {
           timer = setTimeout(() => reject(conflict('私有读取尚未结束，保留未决委托')), 6000);
         }),
       ]);
-      if (book.blocked || evidence(book, slot)?.pendingReads || book.state.job?.id !== job.id || book.state.job[slot]?.text !== text) {
+      if (book.blocked || evidence(book, slot)?.pendingReads || !current()) {
         throw conflict('未决委托或账本已变化，请重新核对');
       }
       return commit();
@@ -361,7 +377,7 @@ export function privateReads(book: Book) {
   return { begin, settle, settleJob };
 }
 
-export function validateReport(book: Book, order: Order, slot: Slot = 'pending', opts?: { allowConflict?: boolean; cancelLaggingOpen?: boolean }) {
+export function validateReport(book: Book, order: Order, slot: 'pending' | 'ioc' = 'pending', opts?: { allowConflict?: boolean; cancelLaggingOpen?: boolean }) {
   const current = evidence(book, slot), intent = book.state.job?.[slot];
   const allowConflict = Boolean(opts?.allowConflict);
   const market = isMarketOrder(intent);

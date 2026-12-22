@@ -248,7 +248,7 @@ export function openCrossEx({ dividendDesk, dir, assertWriter, now = Date.now, m
     wakeup?.();
     wakeup = undefined;
   }
-  const book = openLedger(dir, assertWriter, wake);
+  const book = openLedger(dir, assertWriter, wake, now);
   let stopping = false, working = false, commanding: Command | undefined, context: RunContext | undefined;
   let killFence = 0;
   let commandDone: (() => void) | undefined;
@@ -1097,13 +1097,13 @@ export function openCrossEx({ dividendDesk, dir, assertWriter, now = Date.now, m
           if (working) throw conflict('等待当前批次完成');
           await acquireRecoveryLock();
           const { change, message } = await verifyMissingRebalance(runtime, body.pendingText);
-          return accept({ message }, change);
+          return await reads.settle(s.rebalance!.pending!.intent.text, () => accept({ message }, change));
         }
         if (action === 'handoff-conflict' && jobId === 'rebalance') {
           if (working || job?.status === 'running') throw conflict('请先暂停，等待当前批次完成');
           await acquireRecoveryLock();
           const { change, message } = await verifyHandoffRebalanceConflict(runtime, body);
-          return accept({ message }, change);
+          return await reads.settle(s.rebalance!.pending!.intent.text, () => accept({ message }, change));
         }
         if (!job || job.id !== jobId) throw conflict('任务已变化，请刷新');
         if (action === 'edit-plan') {
@@ -1324,7 +1324,7 @@ export function openCrossEx({ dividendDesk, dir, assertWriter, now = Date.now, m
           ...(book.state.rebalance?.pending ? [book.state.rebalance.pending.pair.legA.symbol, book.state.rebalance.pending.pair.legB.symbol] : []),
         ]);
         let account: Account;
-        if (s.job?.pending || s.job?.ioc) {
+        if (s.job?.pending || s.job?.ioc || s.rebalance?.pending) {
           const read = reads.begin();
           try {
             account = await clientFactory(credentials, undefined, undefined, undefined, undefined, trackedRotate).account(read?.watch);

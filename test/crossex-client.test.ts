@@ -1476,8 +1476,8 @@ function rpiBook(evidence = emptyEvidence(), iocEvidence?: PendingEvidence) {
     state: { binding: { uid: '19' }, job: { id: 'j1', plan: { mode: 'rpi' }, pending: maker, ioc: iocEvidence && hedge } },
     get evidence() { return evidence; },
     get iocEvidence() { return iocEvidence; },
-    saveEvidence(next: PendingEvidence, ioc: boolean) {
-      if (ioc) iocEvidence = next;
+    saveEvidence(next: PendingEvidence, slot: 'pending' | 'ioc') {
+      if (slot === 'ioc') iocEvidence = next;
       else evidence = next;
     },
   } as unknown as Book;

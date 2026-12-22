@@ -27,6 +27,7 @@ export interface PendingEvidence {
   pendingTrades: Record<string, Observation>;
   orderEvidence: boolean;
 }
+export type EvidenceSlot = 'pending' | 'ioc' | 'rebalance';
 export const emptyEvidence = (): PendingEvidence => ({
   pendingId: null, pendingFill: '0', pendingUpdate: 0, pendingOrderUpdate: 0, pendingOrderFill: '0', pendingOrderAvg: null,
   pendingOrderRegressed: false, pendingPositive: false,
@@ -66,7 +67,7 @@ interface PreparedStatements {
   pruneExecs: Stmt;
 }
 
-export function openLedger(dir: string, assertWriter: () => void, onBlock?: () => void) {
+export function openLedger(dir: string, assertWriter: () => void, onBlock?: () => void, now = Date.now) {
   assertWriter();
   const dbPath = join(dir, 'crossex-koru.sqlite');
   let revision = 0;
@@ -76,7 +77,8 @@ export function openLedger(dir: string, assertWriter: () => void, onBlock?: () =
   };
   let unsaved: PendingEvidence | undefined;
   let unsavedIoc: PendingEvidence | undefined;
-  const blocked = () => !!(unsaved || unsavedIoc);
+  let unsavedRebalance: PendingEvidence | undefined;
+  const blocked = () => !!(unsaved || unsavedIoc || unsavedRebalance);
   let closed = false;
   let commits = 0;
   let db: DatabaseSync | null = null;
@@ -214,18 +216,48 @@ export function openLedger(dir: string, assertWriter: () => void, onBlock?: () =
     if (blocked()) throw conflict('委托证据尚未落盘，暂停变更');
     commit(change, undefined, undefined, { requestId, rejection });
   }
+  // Keep one source of truth in the existing rebalance record, including on upgrades.
+  function rebalanceEvidence(): PendingEvidence | undefined {
+    if (unsavedRebalance) return unsavedRebalance;
+    const p = state.rebalance?.pending;
+    if (!p) return;
+    return {
+      pendingId: p.orderId, pendingFill: p.filled, pendingUpdate: p.orderUpdateAt ?? 0,
+      pendingPositive: p.positive, pendingConflict: p.conflict, pendingIdentityConflict: p.conflict,
+      orderEvidence: !!p.evidenceSeen,
+      pendingReads: p.reads, pendingTrades: p.trades ?? {}, pendingAliases: p.aliases,
+    };
+  }
+  function applyRebalanceEvidence(draft: Ledger, next: PendingEvidence) {
+    const p = draft.rebalance!.pending!;
+    // Start the conflict window on detection. An old history row replayed when
+    // refreshing the handoff screen must not restart it on every read.
+    if (!p.conflict && next.orderEvidence) p.updatedAt = now();
+    else if (p.conflict && next.pendingUpdate > p.updatedAt) p.updatedAt = Math.min(next.pendingUpdate, now());
+    p.orderId = next.pendingId;
+    p.filled = next.pendingFill;
+    p.orderUpdateAt = next.pendingUpdate;
+    p.positive = next.pendingPositive;
+    p.conflict = next.pendingConflict;
+    p.evidenceSeen = next.orderEvidence;
+    p.reads = next.pendingReads;
+    p.trades = next.pendingTrades;
+    p.aliases = next.pendingAliases;
+  }
   // Never let a failed observation be followed by a successful settlement or handoff.
   // The marker contains no account data. A crash before recovery makes this one intent
   // unverifiable. A crash before dispatch, with no evidence, has no such marker.
-  function saveEvidence(next: PendingEvidence, ioc = false) {
-    const text = (ioc ? state.job!.ioc : state.job!.pending)!.text;
+  function saveEvidence(next: PendingEvidence, slot: EvidenceSlot = 'pending') {
+    const text = slot === 'rebalance' ? state.rebalance!.pending!.intent.text : state.job![slot]!.text;
     try { update(draft => {
-      if (ioc) draft.iocEvidence = next;
+      if (slot === 'rebalance') applyRebalanceEvidence(draft, next);
+      else if (slot === 'ioc') draft.iocEvidence = next;
       else Object.assign(draft, next);
     }); }
     catch (error) {
       const firstBlock = !blocked();
-      if (ioc) unsavedIoc = next;
+      if (slot === 'rebalance') unsavedRebalance = next;
+      else if (slot === 'ioc') unsavedIoc = next;
       else unsaved = next;
       try {
         assertWriter();
@@ -236,10 +268,12 @@ export function openLedger(dir: string, assertWriter: () => void, onBlock?: () =
     }
   }
   function recover(change: (draft: Ledger) => void) {
-    const texts = [unsaved && state.job?.pending?.text, unsavedIoc && state.job?.ioc?.text];
+    const texts = [unsaved && state.job?.pending?.text, unsavedIoc && state.job?.ioc?.text,
+      unsavedRebalance && state.rebalance?.pending?.intent.text];
     commit(draft => {
       if (unsaved) Object.assign(draft, unsaved);
       if (unsavedIoc) draft.iocEvidence = unsavedIoc;
+      if (unsavedRebalance) applyRebalanceEvidence(draft, unsavedRebalance);
       change(draft);
     });
     for (const text of texts) if (text) {
@@ -247,6 +281,7 @@ export function openLedger(dir: string, assertWriter: () => void, onBlock?: () =
     }
     unsaved = undefined;
     unsavedIoc = undefined;
+    unsavedRebalance = undefined;
   }
   if (existsSync(dbPath)) {
     try {
@@ -288,6 +323,7 @@ export function openLedger(dir: string, assertWriter: () => void, onBlock?: () =
             if (draft.rebalance?.pending) {
               draft.rebalance.pending.reads = 0;
               draft.rebalance.pending.conflict = true;
+              draft.rebalance.pending.updatedAt = now();
             }
           });
           if (interrupted) {
@@ -328,6 +364,7 @@ export function openLedger(dir: string, assertWriter: () => void, onBlock?: () =
       };
     },
     get evidence() { return unsaved ?? state; }, get iocEvidence() { return unsavedIoc ?? state.iocEvidence; },
+    get rebalanceEvidence() { return rebalanceEvidence(); },
     get blocked() { return blocked(); },
     saveEvidence, recover, rejectAccepted,
     replay, status, decision, refuse, update, close,

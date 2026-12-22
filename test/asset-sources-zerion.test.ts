@@ -4,7 +4,8 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import {
-  nameText, parseZerionPositions, readZerionPortfolio, readZerionPositions, retryAfterMs, symbolText, verifyZerionKey, ZERION_DETAIL_LIMIT, zerionDayResetMs, ZerionError,
+  nameText, parseZerionPositions, readZerionPortfolio, readZerionPositions, retryAfterMs, symbolText, verifyZerionKey,
+  ZERION_DETAIL_LIMIT, ZERION_INVALID_PREFIX, zerionDayResetMs, ZerionError,
 } from '../src/asset/sources/zerion.ts';
 
 const KEY = 'zk_dev_secret_key_0001';
@@ -156,5 +157,210 @@ test('分页按资源身份去重，同币不同持仓分别计入，冲突或�
   assert.deepEqual([result.total, result.details.length], [1000, 2]);
   for (const conflict of [{ ...first, id: null }, position('ethereum', 'wallet', 'ETH', 1, 650)]) {
     await assert.rejects(read(conflict), (e: unknown) => e instanceof ZerionError && e.kind === 'invalid');
+  }
+});
+
+test('单页同标识（隐藏/非四链碰撞与多腿 DeFi）及空 errors 数组放行，非空 errors 拒绝', async () => {
+  const sharedId = 'pendle-yt-stcusd';
+  const legA = { ...position('ethereum', 'investment', 'YT-stcUSD', 1000, 25000, { protocol: 'Pendle' }), id: sharedId };
+  const legB = { ...position('ethereum', 'reward', 'YT-stcUSD', 100, 1500, { protocol: 'Pendle' }), id: sharedId };
+  const hiddenSameId = { ...position('ethereum', 'wallet', 'SPAM', 1, 999, { flags: { displayable: false } }), id: sharedId };
+  const offChainSameId = { ...position('polygon', 'wallet', 'POL', 10, 50), id: sharedId };
+  for (const errors of [undefined, null, []]) {
+    const { fetcher } = fake(() => Response.json({ data: [legA, legB, hiddenSameId, offChainSameId], ...(errors !== undefined ? { errors } : {}) }));
+    const read = await readZerionPositions(KEY, ADDRESS, fetcher, undefined, () => AT);
+    assert.equal(read.total, 26500);
+    assert.equal(read.details.length, 2);
+  }
+  const withErr = fake(() => Response.json({ data: [legA], errors: [{ title: 'upstream fail' }] }));
+  await assert.rejects(
+    readZerionPositions(KEY, ADDRESS, withErr.fetcher),
+    (e: unknown) => e instanceof ZerionError && e.kind === 'invalid' && e.reason === 'envelope',
+  );
+  assert.throws(
+    () => parseZerionPositions({ data: [legA], errors: [{ title: 'fail' }] }, AT),
+    (e: unknown) => e instanceof ZerionError && e.kind === 'invalid' && e.reason === 'envelope',
+  );
+});
+
+test('多页大小写地址、相对与对象 links.next、先过滤再去重，及 SSRF/循环/页数上限失败路径', async () => {
+  const checksumAddr = '0x1234567890AbCdEf1234567890aBcDeF0000D0B9';
+  const lowerAddr = checksumAddr.toLowerCase();
+  const eth = { ...position('ethereum', 'wallet', 'ETH', 1, 2000), id: 'pos-eth' };
+  const ethLaterMeta = { ...eth, attributes: { ...eth.attributes, updated_at: '2026-12-23T00:00:00Z' } };
+  const hiddenNoId = { ...position('ethereum', 'wallet', 'HIDE', 1, 999, { flags: { displayable: false } }), id: null };
+  const leg1 = { ...position('ethereum', 'deposit', 'stETH', 2, 4000, { protocol: 'Pendle' }), id: 'multi-leg' };
+  const leg2 = { ...position('ethereum', 'reward', 'PENDLE', 10, 50, { protocol: 'Pendle' }), id: 'multi-leg' };
+  const usdc = { ...position('base', 'wallet', 'USDC', 300, 300), id: 'pos-usdc' };
+
+  const pages = new Map<string, unknown>([
+    [`https://api.zerion.io/v1/wallets/${checksumAddr}/positions/?currency=usd&filter[positions]=no_filter&filter[chain_ids]=ethereum,base,arbitrum,binance-smart-chain&filter[trash]=only_non_trash&sort=value`,
+      { data: [eth, hiddenNoId, leg1, leg2], links: { next: `https://api.zerion.io/v1/wallets/${lowerAddr}/positions?page[after]=p2` } }],
+    [`https://api.zerion.io/v1/wallets/${lowerAddr}/positions?page[after]=p2`,
+      { data: [ethLaterMeta, leg1], links: { next: `/v1/wallets/${lowerAddr}/positions/?page[after]=p3` } }],
+    [`https://api.zerion.io/v1/wallets/${lowerAddr}/positions/?page[after]=p3`,
+      { data: [usdc], links: { next: { href: '?page[after]=p4' } } }],
+    [`https://api.zerion.io/v1/wallets/${lowerAddr}/positions/?page[after]=p4`,
+      { data: [usdc], links: { next: '' } }],
+  ]);
+  const { calls, fetcher } = fake(url => Response.json(pages.get(url)));
+  const read = await readZerionPositions(KEY, checksumAddr, fetcher, undefined, () => AT);
+  assert.equal(calls.length, 4);
+  assert.equal(read.total, 2000 + 4000 + 50 + 300);
+  assert.equal(read.details.length, 4);
+
+  const badLinks: [unknown, string][] = [
+    ['https://evil.example/v1/wallets/' + lowerAddr + '/positions/?page[after]=2', 'next_url'],
+    ['//evil.example/v1/wallets/' + lowerAddr + '/positions/?page[after]=2', 'next_url'],
+    ['https://user:pass@api.zerion.io/v1/wallets/' + lowerAddr + '/positions/?page[after]=2', 'next_url'],
+    ['https://api.zerion.io/v1/wallets/' + ADDRESS + '/positions/?page[after]=2', 'next_url'],
+    [{ meta: {} }, 'next_url'],
+    [123, 'next_url'],
+    [`https://api.zerion.io/v1/wallets/${lowerAddr}/positions?currency=usd&filter[positions]=no_filter&filter[chain_ids]=ethereum,base,arbitrum,binance-smart-chain&filter[trash]=only_non_trash&sort=value#loop`, 'next_loop'],
+  ];
+  for (const [badNext, expectedReason] of badLinks) {
+    const f = fake(() => Response.json({ data: [eth], links: { next: badNext } }));
+    const err = await readZerionPositions(KEY, checksumAddr, f.fetcher).catch((e: unknown) => e) as ZerionError;
+    assert.ok(err instanceof ZerionError);
+    assert.equal(err.kind, 'invalid');
+    assert.equal(err.reason, expectedReason);
+    assert.ok(err.message.startsWith(ZERION_INVALID_PREFIX));
+    assert.ok(!err.message.includes(KEY) && !err.message.toLowerCase().includes(lowerAddr.slice(2)));
+  }
+
+  let pageNo = 0;
+  const tooManyPages = fake(() => {
+    pageNo++;
+    return Response.json({
+      data: [{ ...position('ethereum', 'wallet', 'T' + pageNo, 1, 1), id: 'p-' + pageNo }],
+      links: { next: `https://api.zerion.io/v1/wallets/${lowerAddr}/positions/?page[after]=${pageNo + 1}` },
+    });
+  });
+  await assert.rejects(
+    readZerionPositions(KEY, checksumAddr, tooManyPages.fetcher),
+    (e: unknown) => e instanceof ZerionError && e.kind === 'invalid' && e.reason === 'next_loop',
+  );
+  assert.equal(pageNo, 100);
+
+  const emptyNext = fake(() => Response.json({
+    data: [], links: { next: `https://api.zerion.io/v1/wallets/${lowerAddr}/positions/?page[after]=2` },
+  }));
+  await assert.rejects(
+    readZerionPositions(KEY, checksumAddr, emptyNext.fetcher),
+    (e: unknown) => e instanceof ZerionError && e.kind === 'invalid' && e.reason === 'empty_page',
+  );
+});
+
+test('HTTP 202 视为准备中不覆盖零值，204/206/重定向/超限/JSON 解析失败返回分类原因且无秘密泄漏', async () => {
+  for (const body of [null, JSON.stringify({ data: [] })]) {
+    const f = fake(() => new Response(body, { status: 202, headers: { 'retry-after': '4', 'content-type': 'application/json' } }));
+    const err = await readZerionPositions(KEY, ADDRESS, f.fetcher).catch((e: unknown) => e) as ZerionError;
+    assert.ok(err instanceof ZerionError);
+    assert.equal(err.kind, 'preparing');
+    assert.equal(err.retryAfterMs, 4000);
+    assert.equal(err.reason, null);
+  }
+  for (const status of [204, 206]) {
+    const f = fake(() => new Response(null, { status }));
+    const err = await readZerionPositions(KEY, ADDRESS, f.fetcher).catch((e: unknown) => e) as ZerionError;
+    assert.ok(err instanceof ZerionError && err.kind === 'invalid' && err.reason === 'http_status');
+  }
+  const redirected = (async () => ({
+    status: 202, ok: true, redirected: true, headers: new Headers(), body: null,
+  }) as unknown as Response) as typeof fetch;
+  await assert.rejects(
+    readZerionPositions(KEY, ADDRESS, redirected),
+    (e: unknown) => e instanceof ZerionError && e.kind === 'invalid' && e.reason === 'http_status',
+  );
+  const badJson = fake(() => new Response(`{bad ${KEY} ${ADDRESS}`, { status: 200 }));
+  const jsonErr = await readZerionPositions(KEY, ADDRESS, badJson.fetcher).catch((e: unknown) => e) as ZerionError;
+  assert.ok(jsonErr instanceof ZerionError && jsonErr.kind === 'invalid' && jsonErr.reason === 'json_parse');
+  assert.ok(jsonErr.message.includes('JSON 解析失败'));
+  assert.ok(!jsonErr.message.includes(KEY) && !jsonErr.message.toLowerCase().includes(ADDRESS.slice(2)));
+
+  const huge = fake(() => new Response('x'.repeat(1024 * 1024 + 32), { status: 200 }));
+  const limitErr = await verifyZerionKey(KEY, huge.fetcher).catch((e: unknown) => e) as ZerionError;
+  assert.ok(limitErr instanceof ZerionError && limitErr.kind === 'invalid' && limitErr.reason === 'response_limit');
+});
+
+test('标准 Portfolio：兼容未归桶 DeFi（reward/investment）、多链舍入容差、L049 起始时间与 D1 净值防线', async () => {
+  const makePortfolio = (attributes: Record<string, unknown>, extra: Record<string, unknown> = {}) => ({
+    data: { type: 'portfolio', id: ADDRESS.toLowerCase(), attributes },
+    ...extra,
+  });
+
+  // DeFi wallet with unbucketed reward/investment (e.g. Pendle YT) and zero borrowing
+  let clock = AT;
+  const defiFetch = fake(() => {
+    clock += 7_000;
+    return Response.json(makePortfolio({
+      positions_distribution_by_chain: { ethereum: 39692.91, polygon: 10 },
+      positions_distribution_by_type: { wallet: 3100, deposited: 0, locked: 0, staked: 0, borrowed: 0 },
+      total: { positions: 39702.91 },
+    }, { errors: [] }));
+  });
+  const defi = await readZerionPortfolio(KEY, ADDRESS, defiFetch.fetcher, undefined, () => clock);
+  assert.equal(defi.total, 39692.91);
+  assert.equal(defi.summaryOnly, true);
+  assert.equal(defi.updatedAt, new Date(AT).toISOString(), 'updatedAt 必须取请求发起时间（L049）');
+
+  // Borrowed > 0 with small unbucketed reward still proves net deduction (byTypeNet < net < positiveByType - tol)
+  const borrowWithReward = await readZerionPortfolio(KEY, ADDRESS, fake(() => Response.json(makePortfolio({
+    positions_distribution_by_chain: { ethereum: 1005 },
+    positions_distribution_by_type: { wallet: 1000, deposited: 20, locked: 2, staked: 8, borrowed: 30 },
+    total: { positions: 1005 },
+  }, { errors: null }))).fetcher, undefined, () => AT);
+  assert.equal(borrowWithReward.total, 1005);
+
+  // Explicit reward/investment keys + omitted optional keys + 2-decimal multi-chain rounding ($0.02)
+  const extraAndRounded = await readZerionPortfolio(KEY, ADDRESS, fake(() => Response.json(makePortfolio({
+    positions_distribution_by_chain: { ethereum: 50.01, base: 50.01, arbitrum: 50.01, 'binance-smart-chain': 50.01 },
+    positions_distribution_by_type: { wallet: 120, reward: 50, investment: 40, borrowed: 10 },
+    total: { positions: 200.02 },
+  }))).fetcher, undefined, () => AT);
+  assert.equal(extraAndRounded.total, 200.04);
+
+  // D1 failure paths: gross-as-net debt, chain/total mismatch, ambiguous large unbucketed reward >= borrowed, missing borrowed, non-empty errors
+  const invalidCases: [Record<string, unknown>, string][] = [
+    // Gross total & chains when borrowed > 0
+    [makePortfolio({
+      positions_distribution_by_chain: { ethereum: 1000 },
+      positions_distribution_by_type: { wallet: 1000, deposited: 0, locked: 0, staked: 0, borrowed: 30 },
+      total: { positions: 1000 },
+    }), 'portfolio_reconcile'],
+    // Gross chains vs net total
+    [makePortfolio({
+      positions_distribution_by_chain: { ethereum: 1030 },
+      positions_distribution_by_type: { wallet: 1030, deposited: 0, locked: 0, staked: 0, borrowed: 30 },
+      total: { positions: 1000 },
+    }), 'portfolio_reconcile'],
+    // Unbucketed reward >= borrowed makes debt deduction unverifiable
+    [makePortfolio({
+      positions_distribution_by_chain: { ethereum: 1010 },
+      positions_distribution_by_type: { wallet: 1000, deposited: 0, locked: 0, staked: 0, borrowed: 30 },
+      total: { positions: 1010 },
+    }), 'portfolio_reconcile'],
+    // Borrowed > 0 with empty chain breakdown
+    [makePortfolio({
+      positions_distribution_by_chain: {},
+      positions_distribution_by_type: { wallet: 30, borrowed: 30 },
+      total: { positions: 0 },
+    }), 'portfolio_reconcile'],
+    // Missing borrowed key
+    [makePortfolio({
+      positions_distribution_by_chain: { ethereum: 100 },
+      positions_distribution_by_type: { wallet: 100 },
+      total: { positions: 100 },
+    }), 'portfolio_shape'],
+    // Non-empty errors array
+    [makePortfolio({
+      positions_distribution_by_chain: { ethereum: 100 },
+      positions_distribution_by_type: { wallet: 100, borrowed: 0 },
+      total: { positions: 100 },
+    }, { errors: [{ title: 'partial' }] }), 'portfolio_shape'],
+  ];
+  for (const [payload, expectedReason] of invalidCases) {
+    const err = await readZerionPortfolio(KEY, ADDRESS, fake(() => Response.json(payload)).fetcher).catch((e: unknown) => e) as ZerionError;
+    assert.ok(err instanceof ZerionError && err.kind === 'invalid' && err.reason === expectedReason, expectedReason);
   }
 });

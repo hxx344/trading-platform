@@ -3,7 +3,7 @@
 // address or the key only; the full address and the key live sealed in `connections` ('evm-wallet:<id>' and 'zerion').
 import type { Asset, Balance } from './types.ts';
 import { EVM_SNAPSHOT_MAX_AGE_MS, sumKnownValues } from './asset-values.ts';
-import { ZERION_ERRORS, type ZerionErrorKind } from './sources/zerion.ts';
+import { ZERION_ERRORS, ZERION_INVALID_PREFIX, type ZerionErrorKind } from './sources/zerion.ts';
 
 export const EVM_WALLETS_KEY = 'evm-wallets';
 export const EVM_COOLDOWN_KEY = 'evm-wallets-cooldown';
@@ -212,6 +212,9 @@ const limitErrors = {
   'month-exhausted': ZERION_ERRORS['month-exhausted'], 'ip-limited': ZERION_ERRORS['ip-limited'],
 };
 export const isEvmRateLimit = (kind: ZerionErrorKind) => Object.hasOwn(limitErrors, kind);
+/** Whether a saved wallet error represents a payload/rejection refusal that cannot be resolved by keeping portfolio mode. */
+export const isEvmPortfolioFailure = (error: string | null): boolean =>
+  error !== null && (error === ZERION_ERRORS.rejected || error.startsWith(ZERION_INVALID_PREFIX));
 /** How long after a failed read the wallet is read again (docs/asset.md《失败与并发》). */
 export function evmRetryMs(failure: { kind: ZerionErrorKind; retryAfterMs: number | null }, previousRounds = 0): number {
   const backoff = Math.min(3_600_000, EVM_RATE_LIMIT_BACKOFF_MS * 2 ** previousRounds);
@@ -222,7 +225,8 @@ export function evmRetryMs(failure: { kind: ZerionErrorKind; retryAfterMs: numbe
     case 'ip-limited':
     case 'quota-exhausted': return Math.min(EVM_RATE_LIMIT_MAX_MS, Math.max(failure.retryAfterMs ?? 0, EVM_INTERVAL_MS));
     case 'unauthorized':
-    case 'rejected': return EVM_INTERVAL_MS;
+    case 'rejected':
+    case 'invalid': return EVM_INTERVAL_MS;
     default: return 5 * 60_000;
   }
 }

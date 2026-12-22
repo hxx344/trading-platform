@@ -49,7 +49,7 @@ import { parseConnection, type AsterAccountInput, type ConnectionExchange, type 
 import {
   aggregateEvmWallets, emptyEvmCooldown, EVM_BUDGET_MS, EVM_COOLDOWN_KEY, EVM_INTERVAL_MS, EVM_PENDING_RETRY_MS, EVM_SPACING_MS, EVM_WALLET_LIMIT, EVM_WALLETS_KEY,
   evmCooldownMessage, evmPreparingWaitMs, evmRateLimitMessage, evmRateLimitRemainingMs, evmRateLimitRetryWaitMs, evmRetryMs, evmWalletConnection, evmWalletCooldownRemainingMs, evmWalletDue,
-  readEvmCooldown, readEvmWallets, ZERION_CONNECTION, nextEvmCapReward, EVM_PORTFOLIO_INTERVAL_MS, isEvmRateLimit,
+  readEvmCooldown, readEvmWallets, ZERION_CONNECTION, nextEvmCapReward, EVM_PORTFOLIO_INTERVAL_MS, isEvmPortfolioFailure, isEvmRateLimit,
   type EvmCapRewardsRead, type EvmCooldownState, type EvmKeyState, type EvmLimits, type EvmWalletsState, type EvmWalletState,
 } from './evm-wallets.ts';
 import { readZerionPortfolio, readZerionPositions, verifyZerionKey, ZerionError, type ZerionRead } from './sources/zerion.ts';
@@ -426,7 +426,12 @@ function evmLimits({ rateLimitedUntil, limitedRounds, portfolioUntil }: EvmCoold
   return { rateLimitedUntil, limitedRounds, portfolioUntil };
 }
 
-async function readEvmValue(ctx: SyncContext, apiKey: string, address: string, limits: EvmLimits, signal: AbortSignal, deadline: number): Promise<ZerionRead> {
+type EvmReadMode = 'positions' | 'portfolio';
+type EvmReadOutcome =
+  | { ok: true; read: ZerionRead; mode: EvmReadMode }
+  | { ok: false; failure: ZerionError; mode: EvmReadMode };
+
+async function readEvmValue(ctx: SyncContext, apiKey: string, address: string, limits: EvmLimits, signal: AbortSignal, deadline: number): Promise<EvmReadOutcome> {
   let portfolio = (limits.portfolioUntil ?? 0) > ctx.now();
   let first: ZerionError | undefined;
   for (;;) {
@@ -436,7 +441,7 @@ async function readEvmValue(ctx: SyncContext, apiKey: string, address: string, l
       limits.limitedRounds = 0;
       // Do not slide the window forward on each successful standard read.
       if (portfolio && first) limits.portfolioUntil = ctx.now() + EVM_PORTFOLIO_INTERVAL_MS;
-      return read;
+      return { ok: true, read, mode: portfolio ? 'portfolio' : 'positions' };
     } catch (error) {
       const failure = asZerion(error);
       if (failure.kind === 'rate-limited' && !first && !portfolio && !limits.limitedRounds && !signal.aborted) {
@@ -457,18 +462,17 @@ async function readEvmValue(ctx: SyncContext, apiKey: string, address: string, l
         const rounds = limits.limitedRounds ?? 0;
         limits.rateLimitedUntil = ctx.now() + evmRetryMs(limited, rounds);
         limits.limitedRounds = Math.min(5, rounds + 1);
-        if (limited.kind === 'rate-limited' && !portfolio && (!limited.perSecond || first || rounds > 0)) {
+        if (limited.kind === 'rate-limited' && (!portfolio || first !== undefined) && (!limited.perSecond || first || rounds > 0)) {
           limits.portfolioUntil = limits.rateLimitedUntil + EVM_PORTFOLIO_INTERVAL_MS;
         }
       }
-      if (portfolio && (failure.kind === 'invalid' || failure.kind === 'rejected')) delete limits.portfolioUntil;
-      throw signal.aborted && first ? first : failure;
+      return { ok: false, failure: signal.aborted && first ? first : failure, mode: portfolio ? 'portfolio' : 'positions' };
     }
   }
 }
 
 /**
- * Reads the new wallet once before saving it. While Zerion is preparing a new address (503) the read is repeated up to
+ * Reads the new wallet once before saving it. While Zerion is preparing a new address (202/503) the read is repeated up to
  * twice after its Retry-After (1–12 s), within the budget; still preparing, the wallet is saved without a value and read
  * again a minute later. Any other refusal saves nothing.
  */
@@ -487,24 +491,32 @@ export async function addEvmWallet(ctx: SyncContext, input: EvmWalletInput): Pro
   const { budgetMs, sleep } = pacing(ctx), started = ctx.now(), signal = AbortSignal.timeout(budgetMs);
   let result: ZerionRead | null = null;
   for (let attempt = 0; ; attempt++) {
-    try { result = await readEvmValue(ctx, apiKey, input.walletAddress, limits, signal, started + budgetMs); break; }
-    catch (error) {
-      const failure = asZerion(error);
-      const limited = (limits.rateLimitedUntil ?? 0) > ctx.now();
-      // A rejected portfolio also ends the preference when this is the first wallet and
-      // no automatic refresh can do it. Never transfer a late result to a replacement key.
-      if (limited || limits.portfolioUntil !== cooldown.portfolioUntil) {
-        ctx.lease.write(() => {
-          if (storedConnection(database, ZERION_CONNECTION)?.encrypted !== keyRow.encrypted) throw new AssetConflict('busy', 'Zerion API Key 已更换，请重新添加地址');
-          saveEvmCooldown(database, { wallets: evmCooldown(database).wallets, ...limits });
-        });
-        if (limited) throw new AssetConflict('rate_limited', failure.message + '。地址未添加，限流结束后请重新提交。');
-      }
-      if (failure.kind !== 'preparing') throw new Error(failure.message);
-      const wait = evmPreparingWaitMs(failure.retryAfterMs);
-      if (attempt >= 2 || ctx.now() - started + wait >= budgetMs) break;
-      await sleep(wait);
+    const outcome = await readEvmValue(ctx, apiKey, input.walletAddress, limits, signal, started + budgetMs);
+    if (outcome.ok) { result = outcome.read; break; }
+    const { failure, mode } = outcome;
+    const limited = (limits.rateLimitedUntil ?? 0) > ctx.now();
+    const portfolioRejected = mode === 'portfolio' && (failure.kind === 'invalid' || failure.kind === 'rejected');
+    // A rejected portfolio ends the shared preference only when no saved wallet can still use it.
+    // Never transfer a late result to a replacement key.
+    if (limited || portfolioRejected || limits.portfolioUntil !== cooldown.portfolioUntil) {
+      ctx.lease.write(() => {
+        if (storedConnection(database, ZERION_CONNECTION)?.encrypted !== keyRow.encrypted) {
+          throw new AssetConflict('busy', 'Zerion API Key 已更换，请重新添加地址');
+        }
+        const nextLimits = { ...limits };
+        if (portfolioRejected && evmState(database).wallets.every(wallet => isEvmPortfolioFailure(wallet.error))) {
+          delete nextLimits.portfolioUntil;
+        }
+        if (limited || nextLimits.portfolioUntil !== cooldown.portfolioUntil) {
+          saveEvmCooldown(database, { wallets: evmCooldown(database).wallets, ...nextLimits });
+        }
+      });
+      if (limited) throw new AssetConflict('rate_limited', failure.message + '。地址未添加，限流结束后请重新提交。');
     }
+    if (failure.kind !== 'preparing') throw new Error(failure.message);
+    const wait = evmPreparingWaitMs(failure.retryAfterMs);
+    if (attempt >= 2 || ctx.now() - started + wait >= budgetMs) break;
+    await sleep(wait);
   }
   const at = ctx.now(), now = iso(at), key = evmWalletConnection(input.id);
   const wallet: EvmWalletState = result
@@ -559,6 +571,7 @@ type EvmBatchResult = {
   refused: boolean;
   timedOut: boolean;
   limits: EvmLimits;
+  portfolioRejected: boolean;
   unauthorizedAttempt: { id: string; at: number } | null;
 };
 const evmAttemptOf = (wallet: Pick<EvmWalletState, 'nextAttemptAt'>) => {
@@ -575,6 +588,7 @@ async function readEvmWalletsBatch(ctx: SyncContext, stored: readonly Stored[], 
   const signal = ctx.signal ? anySignal([ctx.signal], budgetMs) : AbortSignal.timeout(budgetMs);
   const results: EvmRefresh[] = [];
   let keyPatch: Partial<EvmKeyState> | null = null, refused = false, timedOut = false;
+  let portfolioSucceeded = false, portfolioRejected = false;
   let unauthorizedAttempt: { id: string; at: number } | null = null;
   let apiKey: string | null = null;
   try { apiKey = openKey(vault, keyRow.encrypted); } catch { keyPatch = { error: EVM_KEY_UNREADABLE }; refused = true; }
@@ -590,16 +604,19 @@ async function readEvmWalletsBatch(ctx: SyncContext, stored: readonly Stored[], 
       results.push({ id: wallet.id, credential: row?.encrypted ?? '', attemptedAt: null, patch: { error: EVM_WALLET_UNREADABLE, nextAttemptAt: iso(ctx.now() + EVM_INTERVAL_MS) } });
       continue;
     }
-    try {
-      const read = await readEvmValue(ctx, apiKey!, address, limits, signal, started + budgetMs);
+    const outcome = await readEvmValue(ctx, apiKey!, address, limits, signal, started + budgetMs);
+    if (outcome.ok) {
+      const { read, mode } = outcome;
+      if (mode === 'portfolio') portfolioSucceeded = true;
       const at = ctx.now(), now = iso(at);
       results.push({ id: wallet.id, credential: row.encrypted, attemptedAt: at, patch: {
         value: read.total, details: read.details, summaryOnly: read.summaryOnly, updatedAt: read.updatedAt,
         lastSync: now, nextAttemptAt: iso(at + EVM_INTERVAL_MS), error: null,
       } });
       keyPatch = { error: null, lastSync: now };
-    } catch (error) {
-      const failure = asZerion(error), at = ctx.now();
+    } else {
+      const { failure, mode } = outcome;
+      const at = ctx.now();
       const limited = (limits.rateLimitedUntil ?? 0) > at;
       // An ordinary read cut off by the round budget stays due. A known limit still needs its backoff.
       if (signal.aborted && !limited) { timedOut = true; break; }
@@ -609,12 +626,17 @@ async function readEvmWalletsBatch(ctx: SyncContext, stored: readonly Stored[], 
         unauthorizedAttempt = { id: wallet.id, at };
         break;
       }
-      const next = limited ? limits.rateLimitedUntil! : at + evmRetryMs(failure);
+      if (mode === 'portfolio' && (failure.kind === 'invalid' || failure.kind === 'rejected')) {
+        portfolioRejected = true;
+      }
+      const next = limited
+        ? (isEvmRateLimit(failure.kind) ? limits.rateLimitedUntil! : Math.max(limits.rateLimitedUntil!, at + evmRetryMs(failure)))
+        : at + evmRetryMs(failure);
       results.push({ id: wallet.id, credential: row.encrypted, attemptedAt: at, patch: { error: failure.message, nextAttemptAt: iso(next) } });
       if (limited) break;
     }
   }
-  return { results, keyPatch, refused, timedOut, limits, unauthorizedAttempt };
+  return { results, keyPatch, refused, timedOut, limits, portfolioRejected: portfolioRejected && !portfolioSucceeded, unauthorizedAttempt };
 }
 
 function mergeEvmBatch(database: AssetDb, current: EvmWalletsState, batch: EvmBatchResult, at: number): void {
@@ -640,7 +662,11 @@ function mergeEvmBatch(database: AssetDb, current: EvmWalletsState, batch: EvmBa
     const { id, at: failedAt } = batch.unauthorizedAttempt;
     nextWallets[id] = Math.max(nextWallets[id] ?? 0, failedAt);
   }
-  saveEvmCooldown(database, { wallets: nextWallets, ...batch.limits });
+  const nextLimits = { ...batch.limits };
+  if (batch.portfolioRejected && wallets.every(wallet => isEvmPortfolioFailure(wallet.error))) {
+    delete nextLimits.portfolioUntil;
+  }
+  saveEvmCooldown(database, { wallets: nextWallets, ...nextLimits });
 }
 
 /**

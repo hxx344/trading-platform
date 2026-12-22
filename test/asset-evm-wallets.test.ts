@@ -20,7 +20,7 @@ import {
 import type { SyncLease, Synchronous } from '../src/asset/sync-lock.ts';
 import {
   aggregateEvmWallets, emptyEvmCooldown, emptyEvmWallets, EVM_MANUAL_COOLDOWN_MS, evmRateLimitRemainingMs, evmRetryMs, evmWalletCooldownRemainingMs, evmWalletDue,
-  nextEvmCapReward, readEvmCooldown, readEvmWallets, type EvmCapRewardsRead, type EvmWalletState,
+  isEvmPortfolioFailure, nextEvmCapReward, readEvmCooldown, readEvmWallets, type EvmCapRewardsRead, type EvmWalletState,
 } from '../src/asset/evm-wallets.ts';
 import { AssetConflict } from '../src/asset/sync-lock.ts';
 import { createReadTokens } from '../src/read-token.ts';
@@ -159,6 +159,12 @@ test('纯函数：状态解析容错、到期判断、退避时间与汇总行�
   assert.equal(evmRetryMs({ kind: 'rate-limited', retryAfterMs: 3 * 86_400_000 }), 86_400_000);
   assert.equal(evmRetryMs({ kind: 'network', retryAfterMs: null }), 5 * MINUTE);
   assert.equal(evmRetryMs({ kind: 'server', retryAfterMs: null }), 5 * MINUTE);
+  assert.equal(evmRetryMs({ kind: 'invalid', retryAfterMs: null }), 30 * MINUTE);
+  assert.equal(isEvmPortfolioFailure(null), false);
+  assert.equal(isEvmPortfolioFailure(ZERION_ERRORS['rate-limited']), false);
+  assert.equal(isEvmPortfolioFailure(ZERION_ERRORS.rejected), true);
+  assert.equal(isEvmPortfolioFailure(ZERION_ERRORS.invalid), true);
+  assert.equal(isEvmPortfolioFailure(new ZerionError('invalid', null, false, 'portfolio_reconcile').message), true);
 
   assert.deepEqual(readEvmCooldown(undefined), emptyEvmCooldown());
   assert.deepEqual(readEvmCooldown('{bad'), emptyEvmCooldown());
@@ -1098,4 +1104,99 @@ test('手动更新异常路径：首地址 40 秒预算超时不篡改旧值，�
   assert.equal(w.state().wallets[0]?.error, '地址无法读取，请删除后重新添加');
   assert.equal(w.state().wallets[1]?.error, '地址无法读取，请删除后重新添加');
   assertNoSecrets([w.setting()!], [address(1), address(2)]);
+});
+
+test('单地址标准汇总失败不清空共享降级窗口，阻止 60 分钟限流乒乓死循环', async t => {
+  const w = setup(t);
+  await w.store.saveEvmKey({ apiKey: KEY });
+  w.control.fallback.set(address(1), valued(39692.91));
+  w.control.fallback.set(address(2), valued(7.34));
+  await add(w, 1, 'onekey01');
+  await add(w, 2, 'onekey03');
+
+  // Seed production-like state: portfolioUntil active, limitedRounds at cap (5), rateLimitedUntil just expired,
+  // wallet 1 due earlier than wallet 2.
+  w.clock.at += 61 * MINUTE;
+  const expiredAt = w.clock.at - 1_000;
+  const portfolioUntil = w.clock.at + 5 * 3_600_000;
+  w.writable(db => {
+    const state = readEvmWallets(w.setting());
+    state.wallets[0]!.nextAttemptAt = new Date(expiredAt - 10 * MINUTE).toISOString();
+    state.wallets[1]!.nextAttemptAt = new Date(expiredAt).toISOString();
+    db.prepare("UPDATE settings SET value = ? WHERE key = 'evm-wallets'").bind(JSON.stringify(state)).run();
+    db.prepare("UPDATE settings SET value = ? WHERE key = 'evm-wallets-cooldown'")
+      .bind(JSON.stringify({ wallets: {}, rateLimitedUntil: expiredAt, limitedRounds: 5, portfolioUntil })).run();
+  });
+
+  w.control.modes.length = 0;
+  w.control.answers.set(address(1), [new ZerionError('invalid', null, false, 'portfolio_reconcile')]);
+  w.control.answers.set(address(2), [{ ...valued(7.34, 'USD'), summaryOnly: true }]);
+  const view = await w.sync(0);
+  const syncedAt = w.clock.at;
+  assert.deepEqual(w.control.modes, ['portfolio', 'portfolio']);
+  assert.equal(view.evmWallets?.rateLimitedUntil, undefined);
+  assert.match(w.state().wallets[0]!.error ?? '', /汇总口径校验未通过/);
+  assert.equal(Date.parse(w.state().wallets[0]!.nextAttemptAt!), syncedAt + 30 * MINUTE);
+  assert.equal(w.state().wallets[1]!.error, null);
+  assert.equal(w.state().wallets[1]!.summaryOnly, true);
+
+  // Manual single-wallet refresh of wallet 1 failing portfolio must still keep portfolioUntil for wallet 2.
+  w.clock.at += 15_000;
+  w.control.modes.length = 0;
+  w.control.answers.set(address(1), [new ZerionError('invalid', null, false, 'portfolio_reconcile')]);
+  await w.store.refreshEvmWallets({ id: uuid(1) });
+  w.control.answers.set(address(2), [{ ...valued(8.12, 'USD'), summaryOnly: true }]);
+  await w.store.refreshEvmWallets({ id: uuid(2) });
+  assert.deepEqual(w.control.modes, ['portfolio', 'portfolio']);
+  assert.equal(w.state().wallets[1]!.value, 8.12);
+
+  // Adding a new wallet whose portfolio fails must NOT clear portfolioUntil while wallet 2 is healthy.
+  w.control.modes.length = 0;
+  w.control.answers.set(address(3), [new ZerionError('invalid', null, false, 'portfolio_reconcile')]);
+  await rejects(add(w, 3, 'onekey04'), /汇总口径校验未通过/);
+  assert.equal(w.state().wallets.length, 2);
+  w.clock.at += 15_000;
+  w.control.answers.set(address(2), [{ ...valued(8.5, 'USD'), summaryOnly: true }]);
+  await w.store.refreshEvmWallets({ id: uuid(2) });
+  assert.deepEqual(w.control.modes, ['portfolio', 'portfolio']);
+});
+
+test('明细 429 转标准汇总失败：多地址保留窗口供其余地址降级，全地址均失败后退出降级窗口', async t => {
+  const w = setup(t);
+  await w.store.saveEvmKey({ apiKey: KEY });
+  await add(w, 1, 'W1');
+  await add(w, 2, 'W2');
+
+  // Wallet 1 hits 429 on positions -> in-round portfolio fails invalid -> wallet 1 backs off 30m,
+  // global cooldown is 5m, and portfolioUntil stays active for wallet 2.
+  w.control.modes.length = 0;
+  w.control.answers.set(address(1), [new ZerionError('rate-limited', 1000), new ZerionError('invalid', null, false, 'portfolio_reconcile')]);
+  const view1 = await w.sync(31 * MINUTE);
+  const failedAt = w.clock.at;
+  assert.deepEqual(w.control.modes, ['positions', 'portfolio']);
+  assert.equal(view1.evmWallets?.rateLimitedUntil, new Date(failedAt + 5 * MINUTE).toISOString());
+  assert.equal(Date.parse(w.state().wallets[0]!.nextAttemptAt!), failedAt + 30 * MINUTE);
+
+  // 5 minutes later: wallet 1 is still cooling down (30m), so wallet 2 runs directly in portfolio mode and clears 429.
+  w.control.modes.length = 0;
+  w.control.answers.set(address(2), [{ ...valued(220, 'USD'), summaryOnly: true }]);
+  const view2 = await w.sync(5 * MINUTE);
+  assert.deepEqual(w.control.modes, ['portfolio']);
+  assert.equal(view2.evmWallets?.rateLimitedUntil, undefined);
+  assert.equal(w.state().wallets[1]!.value, 220);
+  assert.equal(w.state().wallets[1]!.summaryOnly, true);
+
+  // Once every saved wallet fails portfolio, portfolioUntil is cleared so the next round retries positions.
+  w.control.modes.length = 0;
+  w.control.answers.set(address(1), [new ZerionError('invalid', null, false, 'portfolio_reconcile')]);
+  w.control.answers.set(address(2), [new ZerionError('rejected')]);
+  await w.sync(31 * MINUTE);
+  assert.deepEqual(w.control.modes, ['portfolio', 'portfolio']);
+
+  w.control.modes.length = 0;
+  w.control.answers.set(address(1), [valued(111)]);
+  w.control.answers.set(address(2), [valued(222)]);
+  await w.sync(31 * MINUTE);
+  assert.deepEqual(w.control.modes, ['positions', 'positions']);
+  assert.deepEqual(w.state().wallets.map(x => x.value), [111, 222]);
 });

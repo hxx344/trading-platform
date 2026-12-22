@@ -19,8 +19,40 @@ const MAX_BYTES = 8 * 1024 * 1024;
 const CHAINS_MAX_BYTES = 1024 * 1024;
 export const ZERION_MAX_POSITIONS = 5000;
 export const ZERION_DETAIL_LIMIT = 200;
+const MAX_PAGES = 100;
 const ADDRESS = /^0x[0-9a-fA-F]{40}$/;
 const POSITION_TYPES: Record<string, string> = { wallet: '余额', deposit: '存款', staked: '质押', reward: '待领奖励', locked: '锁仓', loan: '借款', investment: '投资' };
+
+export const ZERION_INVALID_PREFIX = 'Zerion 返回的数据格式不符或过大';
+export type ZerionInvalidReason =
+  | 'http_status'
+  | 'response_limit'
+  | 'json_parse'
+  | 'envelope'
+  | 'next_url'
+  | 'next_loop'
+  | 'empty_page'
+  | 'too_many_positions'
+  | 'missing_id'
+  | 'duplicate_conflict'
+  | 'position_shape'
+  | 'portfolio_shape'
+  | 'portfolio_reconcile';
+export const ZERION_INVALID_REASONS = {
+  http_status: '状态码异常',
+  response_limit: '响应体积超限',
+  json_parse: 'JSON 解析失败',
+  envelope: '顶层结构异常',
+  next_url: '分页链接异常',
+  next_loop: '分页循环或页数超限',
+  empty_page: '空分页响应',
+  too_many_positions: '仓位数量超限',
+  missing_id: '分页仓位缺少标识',
+  duplicate_conflict: '跨页仓位冲突',
+  position_shape: '仓位字段异常',
+  portfolio_shape: '汇总结构异常',
+  portfolio_reconcile: '汇总口径校验未通过',
+} as const satisfies Record<ZerionInvalidReason, string>;
 
 export type ZerionErrorKind = 'unauthorized' | 'rejected' | 'rate-limited' | 'quota-exhausted' | 'month-exhausted' | 'ip-limited' | 'preparing' | 'server' | 'network' | 'invalid';
 export const ZERION_ERRORS = {
@@ -30,10 +62,10 @@ export const ZERION_ERRORS = {
   'quota-exhausted': 'Zerion 当日请求额度已用完（HTTP 429，UTC 零点重置），已推迟下次读取；已保留上次数据',
   'month-exhausted': 'Zerion 本月请求额度已用完（HTTP 429），已保留上次数据',
   'ip-limited': 'Zerion 当前 IP 的免费组织数已达上限（HTTP 429），已保留上次数据',
-  preparing: 'Zerion 正在准备该地址的数据（HTTP 503），稍后自动重读',
+  preparing: 'Zerion 正在准备该地址的数据（HTTP 202/503），稍后自动重读',
   server: 'Zerion 接口暂时不可用，稍后重试；已保留上次数据',
   network: 'Zerion 读取失败：请求未完成或超时，稍后重试；已保留上次数据',
-  invalid: 'Zerion 返回的数据格式不符或过大；已保留上次数据',
+  invalid: `${ZERION_INVALID_PREFIX}；已保留上次数据`,
 } as const satisfies Record<ZerionErrorKind, string>;
 
 /** A refused or failed Zerion read. Only a known per-second limit warrants retrying the same advanced request. */
@@ -41,12 +73,14 @@ export class ZerionError extends Error {
   readonly kind: ZerionErrorKind;
   readonly retryAfterMs: number | null;
   readonly perSecond: boolean;
-  constructor(kind: ZerionErrorKind, retryAfterMs: number | null = null, perSecond = false) {
-    super(ZERION_ERRORS[kind]);
+  readonly reason: ZerionInvalidReason | null;
+  constructor(kind: ZerionErrorKind, retryAfterMs: number | null = null, perSecond = false, reason: ZerionInvalidReason | null = null) {
+    super(kind === 'invalid' && reason ? `${ZERION_INVALID_PREFIX}（${ZERION_INVALID_REASONS[reason]}）；已保留上次数据` : ZERION_ERRORS[kind]);
     this.name = 'ZerionError';
     this.kind = kind;
     this.retryAfterMs = retryAfterMs;
     this.perSecond = perSecond;
+    this.reason = kind === 'invalid' ? reason : null;
   }
 }
 
@@ -54,6 +88,8 @@ export type ZerionRead = { total: number; details: Balance[]; updatedAt: string;
 
 const object = (value: unknown): value is Json => value !== null && typeof value === 'object' && !Array.isArray(value);
 const finiteNumber = (value: unknown): number | null => typeof value === 'number' && Number.isFinite(value) ? value : null;
+const hasResponseErrors = (data: Json): boolean =>
+  data.errors !== undefined && data.errors !== null && (!Array.isArray(data.errors) || data.errors.length > 0);
 const HEX_ADDRESS = /0x[0-9a-fA-F]{40}/;
 /** A token symbol fit for the page; anything else (long, odd characters, an address) reads as unknown. */
 export function symbolText(value: unknown): string | null {
@@ -117,18 +153,24 @@ async function request(url: string, apiKey: string, fetcher: Fetcher, signal: Ab
       redirect: 'manual', cache: 'no-store', signal: timed,
     });
   } catch { throw new ZerionError('network'); }
-  if (!response.ok || response.redirected) {
+  if (response.redirected) {
+    void response.body?.cancel().catch(() => {});
+    throw new ZerionError('invalid', null, false, 'http_status');
+  }
+  if (response.status !== 200) {
     void response.body?.cancel().catch(() => {});
     const status = response.status;
     if (status === 401) throw new ZerionError('unauthorized');
     if (status === 400) throw new ZerionError('rejected');
     if (status === 429) throw rateLimitError(response);
-    if (status === 503) throw new ZerionError('preparing', retryAfterMs(response));
-    throw new ZerionError(status >= 500 ? 'server' : 'invalid');
+    if (status === 503 || status === 202) throw new ZerionError('preparing', retryAfterMs(response));
+    throw new ZerionError(status >= 500 ? 'server' : 'invalid', null, false, status >= 500 ? null : 'http_status');
   }
   try { return await readJsonResponse(response, { maxBytes, signal: timed }); }
   catch (error) {
-    if (error instanceof ExchangeResponseError && error.code !== 'aborted') throw new ZerionError('invalid');
+    if (error instanceof ExchangeResponseError && error.code !== 'aborted') {
+      throw new ZerionError('invalid', null, false, error.code === 'response_limit' ? 'response_limit' : 'json_parse');
+    }
     throw new ZerionError('network');
   }
 }
@@ -136,13 +178,15 @@ async function request(url: string, apiKey: string, fetcher: Fetcher, signal: Ab
 /** One key check (GET /v1/chains/): resolves when Zerion accepts the key. */
 export async function verifyZerionKey(apiKey: string, fetcher: Fetcher = fetch, signal?: AbortSignal): Promise<void> {
   const data = await request(`${BASE}/chains/`, apiKey, fetcher, signal, CHAINS_MAX_BYTES);
-  if (!object(data) || !Array.isArray(data.data)) throw new ZerionError('invalid');
+  if (!object(data) || hasResponseErrors(data) || !Array.isArray(data.data)) {
+    throw new ZerionError('invalid', null, false, 'envelope');
+  }
 }
 
 type Position = { chain: ZerionChain; coin: string; place: string; type: string; quantity: number; price: number | null; value: number | null };
 
 function position(item: unknown): Position | null {
-  if (!object(item) || !object(item.attributes)) throw new ZerionError('invalid');
+  if (!object(item) || !object(item.attributes)) throw new ZerionError('invalid', null, false, 'position_shape');
   const attributes = item.attributes, relationships = object(item.relationships) ? item.relationships : {};
   const chainData = object(relationships.chain) && object(relationships.chain.data) ? relationships.chain.data : null;
   const chain = typeof chainData?.id === 'string' && Object.hasOwn(ZERION_CHAINS, chainData.id) ? chainData.id as ZerionChain : null;
@@ -175,13 +219,7 @@ function position(item: unknown): Position | null {
   };
 }
 
-/**
- * Sums Zerion's positions of one address. A loan counts negative; a position without a reliable value is listed with
- * price 0 and not counted. More than ZERION_DETAIL_LIMIT rows keep the largest by absolute value plus one line for the rest.
- */
-export function parseZerionPositions(data: unknown, receivedAt: number): ZerionRead {
-  if (!object(data) || !Array.isArray(data.data) || data.data.length > ZERION_MAX_POSITIONS) throw new ZerionError('invalid');
-  const positions = (data.data as unknown[]).map(position).filter((item): item is Position => item !== null);
+function summarizePositions(positions: Position[], receivedAt: number): ZerionRead {
   let total = 0;
   const rows: Balance[] = positions.map(item => {
     const valued = item.value !== null;
@@ -193,7 +231,7 @@ export function parseZerionPositions(data: unknown, receivedAt: number): ZerionR
       price, value: valued ? item.value! : 0,
     };
   }).sort((a, b) => Math.abs(b.value) - Math.abs(a.value));
-  if (!Number.isFinite(total)) throw new ZerionError('invalid');
+  if (!Number.isFinite(total)) throw new ZerionError('invalid', null, false, 'position_shape');
   const details = rows.length > ZERION_DETAIL_LIMIT ? rows.slice(0, ZERION_DETAIL_LIMIT) : rows;
   if (rows.length > ZERION_DETAIL_LIMIT) {
     const rest = rows.slice(ZERION_DETAIL_LIMIT);
@@ -202,13 +240,46 @@ export function parseZerionPositions(data: unknown, receivedAt: number): ZerionR
   return { total: total === 0 ? 0 : total, details, updatedAt: new Date(receivedAt).toISOString() };
 }
 
-function resolveZerionNextUrl(rawNext: unknown, expectedPath: string): string | null {
+/**
+ * Sums Zerion's positions of one address. A loan counts negative; a position without a reliable value is listed with
+ * price 0 and not counted. More than ZERION_DETAIL_LIMIT rows keep the largest by absolute value plus one line for the rest.
+ */
+export function parseZerionPositions(data: unknown, receivedAt: number): ZerionRead {
+  if (!object(data) || hasResponseErrors(data) || !Array.isArray(data.data)) {
+    throw new ZerionError('invalid', null, false, 'envelope');
+  }
+  if (data.data.length > ZERION_MAX_POSITIONS) {
+    throw new ZerionError('invalid', null, false, 'too_many_positions');
+  }
+  const positions = (data.data as unknown[]).map(position).filter((item): item is Position => item !== null);
+  return summarizePositions(positions, receivedAt);
+}
+
+const normalizePositionsPath = (pathname: string) => (pathname.endsWith('/') ? pathname.slice(0, -1) : pathname).toLowerCase();
+const normalizedUrlKey = (raw: string) => {
+  const parsed = new URL(raw);
+  return `${parsed.origin}${normalizePositionsPath(parsed.pathname)}${parsed.search}`;
+};
+
+function resolveZerionNextUrl(rawNext: unknown, expectedPath: string, currentUrl: string): string | null {
   if (rawNext === undefined || rawNext === null) return null;
-  if (typeof rawNext !== 'string' || !rawNext.trim()) throw new ZerionError('invalid');
+  let candidate: unknown = rawNext;
+  if (object(rawNext)) {
+    if (!Object.hasOwn(rawNext, 'href')) throw new ZerionError('invalid', null, false, 'next_url');
+    candidate = rawNext.href;
+    if (candidate === undefined || candidate === null) return null;
+  }
+  if (typeof candidate !== 'string') throw new ZerionError('invalid', null, false, 'next_url');
+  const trimmed = candidate.trim();
+  if (!trimmed) return null;
   let parsed: URL;
-  try { parsed = new URL(rawNext); } catch { throw new ZerionError('invalid'); }
-  if (parsed.origin !== 'https://api.zerion.io' || parsed.pathname !== expectedPath) {
-    throw new ZerionError('invalid');
+  try { parsed = new URL(trimmed, currentUrl); } catch { throw new ZerionError('invalid', null, false, 'next_url'); }
+  if (
+    parsed.origin !== 'https://api.zerion.io' ||
+    parsed.username || parsed.password ||
+    normalizePositionsPath(parsed.pathname) !== expectedPath
+  ) {
+    throw new ZerionError('invalid', null, false, 'next_url');
   }
   return parsed.href;
 }
@@ -217,65 +288,120 @@ function resolveZerionNextUrl(rawNext: unknown, expectedPath: string): string | 
 export async function readZerionPositions(apiKey: string, address: string, fetcher: Fetcher = fetch, signal?: AbortSignal, now: () => number = Date.now): Promise<ZerionRead> {
   if (!ADDRESS.test(address)) throw new ZerionError('rejected');
   const startedAt = now();
-  const expectedPath = `/v1/wallets/${address}/positions/`;
+  const expectedPath = `/v1/wallets/${address.toLowerCase()}/positions`;
   const query = `currency=usd&filter[positions]=no_filter&filter[chain_ids]=${CHAIN_IDS}&filter[trash]=only_non_trash&sort=value`;
   let nextUrl: string | null = `${BASE}/wallets/${address}/positions/?${query}`;
   const seenUrls = new Set<string>();
-  const allItems: unknown[] = [];
-  const seenPositions = new Map<string, Json>();
+  const keptPositions: Position[] = [];
+  const priorPagePositions = new Map<string, Position[]>();
   let rawCount = 0;
 
   while (nextUrl !== null) {
-    if (seenUrls.has(nextUrl)) throw new ZerionError('invalid');
-    seenUrls.add(nextUrl);
-    const page = await request(nextUrl, apiKey, fetcher, signal, MAX_BYTES);
-    if (!object(page) || !Array.isArray(page.data)) throw new ZerionError('invalid');
-    rawCount += page.data.length;
-    if (rawCount > ZERION_MAX_POSITIONS) throw new ZerionError('invalid');
-    const links = page.links;
-    if (links !== undefined && links !== null && !object(links)) throw new ZerionError('invalid');
-    nextUrl = object(links) ? resolveZerionNextUrl(links.next, expectedPath) : null;
-    if (nextUrl !== null && !page.data.length) throw new ZerionError('invalid');
-    for (const item of page.data) {
-      if (!object(item) || typeof item.id !== 'string' || !item.id.trim() || typeof item.type !== 'string' || !item.type.trim()) {
-        if (nextUrl !== null || seenUrls.size > 1) throw new ZerionError('invalid');
-      } else {
-        const key = JSON.stringify([item.type, item.id]);
-        const prior = seenPositions.get(key);
-        if (prior !== undefined) {
-          if (!isDeepStrictEqual(prior, item)) throw new ZerionError('invalid');
-          continue;
-        }
-        seenPositions.set(key, item);
-      }
-      allItems.push(item);
+    const urlKey = normalizedUrlKey(nextUrl);
+    if (seenUrls.size >= MAX_PAGES || seenUrls.has(urlKey)) {
+      throw new ZerionError('invalid', null, false, 'next_loop');
     }
+    seenUrls.add(urlKey);
+    const page = await request(nextUrl, apiKey, fetcher, signal, MAX_BYTES);
+    if (!object(page) || hasResponseErrors(page) || !Array.isArray(page.data)) {
+      throw new ZerionError('invalid', null, false, 'envelope');
+    }
+    rawCount += page.data.length;
+    if (rawCount > ZERION_MAX_POSITIONS) throw new ZerionError('invalid', null, false, 'too_many_positions');
+    const links = page.links;
+    if (links !== undefined && links !== null && !object(links)) {
+      throw new ZerionError('invalid', null, false, 'envelope');
+    }
+    const resolvedNext: string | null = object(links) ? resolveZerionNextUrl(links.next, expectedPath, nextUrl) : null;
+    if (resolvedNext !== null && !page.data.length) throw new ZerionError('invalid', null, false, 'empty_page');
+
+    if (seenUrls.size === 1 && resolvedNext === null) {
+      return parseZerionPositions(page, startedAt);
+    }
+
+    const pagePositions = new Map<string, Position[]>();
+    for (const item of page.data) {
+      const parsed = position(item);
+      if (parsed === null) continue;
+      const obj = item as Json;
+      if (typeof obj.id !== 'string' || !obj.id.trim() || typeof obj.type !== 'string' || !obj.type.trim()) {
+        throw new ZerionError('invalid', null, false, 'missing_id');
+      }
+      const posKey = JSON.stringify([obj.type, obj.id]);
+      const prior = priorPagePositions.get(posKey);
+      if (prior !== undefined) {
+        if (!prior.some(existing => isDeepStrictEqual(existing, parsed))) {
+          throw new ZerionError('invalid', null, false, 'duplicate_conflict');
+        }
+        continue;
+      }
+      const inPage = pagePositions.get(posKey);
+      if (inPage === undefined) {
+        pagePositions.set(posKey, [parsed]);
+      } else if (!inPage.some(existing => isDeepStrictEqual(existing, parsed))) {
+        inPage.push(parsed);
+      }
+      keptPositions.push(parsed);
+    }
+    for (const [posKey, items] of pagePositions) {
+      const existing = priorPagePositions.get(posKey);
+      if (existing === undefined) {
+        priorPagePositions.set(posKey, items);
+      } else {
+        for (const entry of items) {
+          if (!existing.some(priorItem => isDeepStrictEqual(priorItem, entry))) existing.push(entry);
+        }
+      }
+    }
+    nextUrl = resolvedNext;
   }
 
-  return parseZerionPositions({ data: allItems }, startedAt);
+  return summarizePositions(keptPositions, startedAt);
 }
 
 /** Portfolio with no_filter is a standard request. Its totals include DeFi and cover ALL chains.
  * Reconcile the breakdown before selecting the same four chains; never substitute the unfiltered total. */
 export async function readZerionPortfolio(apiKey: string, address: string, fetcher: Fetcher = fetch, signal?: AbortSignal, now: () => number = Date.now): Promise<ZerionRead> {
   if (!ADDRESS.test(address)) throw new ZerionError('rejected');
+  const startedAt = now();
   const data = await request(`${BASE}/wallets/${address}/portfolio?currency=usd&filter[positions]=no_filter`, apiKey, fetcher, signal, MAX_BYTES);
-  if (!object(data) || data.errors !== undefined || !object(data.data) || data.data.type !== 'portfolio' || typeof data.data.id !== 'string' ||
-      data.data.id.toLowerCase() !== address.toLowerCase() || !object(data.data.attributes)) throw new ZerionError('invalid');
+  if (!object(data) || hasResponseErrors(data) || !object(data.data) || data.data.type !== 'portfolio' || typeof data.data.id !== 'string' ||
+      data.data.id.toLowerCase() !== address.toLowerCase() || !object(data.data.attributes)) {
+    throw new ZerionError('invalid', null, false, 'portfolio_shape');
+  }
   const { positions_distribution_by_chain: chains, positions_distribution_by_type: types, total } = data.data.attributes;
   const net = object(total) ? finiteNumber(total.positions) : null;
-  if (!object(chains) || !object(types) || net === null) throw new ZerionError('invalid');
+  if (!object(chains) || !object(types) || net === null || !Object.hasOwn(types, 'borrowed') || !Object.hasOwn(types, 'wallet')) {
+    throw new ZerionError('invalid', null, false, 'portfolio_shape');
+  }
   const amount = (v: unknown) => {
     const n = finiteNumber(v);
-    if (n === null) throw new ZerionError('invalid');
+    if (n === null) throw new ZerionError('invalid', null, false, 'portfolio_shape');
     return n;
   };
-  const allChains = Object.values(chains).reduce<number>((sum, value) => sum + amount(value), 0);
-  // A borrowed amount in the type breakdown can be unsigned. The chain values must already be net.
-  const borrowed = Math.abs(amount(types.borrowed));
-  const byType = amount(types.wallet) + amount(types.deposited) + amount(types.locked) + amount(types.staked) - borrowed;
-  if (!Number.isFinite(allChains) || !Number.isFinite(byType) || Math.abs(allChains - net) >= 0.005 ||
-      Math.abs(byType - net) >= 0.005 || (borrowed > 0 && !Object.keys(chains).length)) throw new ZerionError('invalid');
+  const chainEntries = Object.entries(chains);
+  const typeEntries = Object.entries(types);
+  const allChains = chainEntries.reduce<number>((sum, [, value]) => sum + amount(value), 0);
+  // A borrowed amount in the type breakdown can be unsigned; reward/investment may sit outside the 5 standard keys
+  // while still counting toward total.positions and positions_distribution_by_chain.
+  let positiveByType = 0;
+  let borrowed = 0;
+  for (const [key, raw] of typeEntries) {
+    const n = amount(raw);
+    if (key === 'borrowed' || key === 'loan') borrowed += Math.abs(n);
+    else positiveByType += n;
+  }
+  const byTypeNet = positiveByType - borrowed;
+  const tol = Math.max(0.02, Math.min(0.5, (chainEntries.length + typeEntries.length) * 0.005));
+  if (
+    !Number.isFinite(allChains) || !Number.isFinite(byTypeNet) || !Number.isFinite(positiveByType) || !Number.isFinite(borrowed) ||
+    Math.abs(allChains - net) > tol ||
+    byTypeNet > net + tol ||
+    (borrowed > tol && net >= positiveByType - tol) ||
+    (borrowed > 0 && !chainEntries.length)
+  ) {
+    throw new ZerionError('invalid', null, false, 'portfolio_reconcile');
+  }
   const details: Balance[] = [];
   for (const [chain, name] of Object.entries(ZERION_CHAINS)) {
     if (!Object.hasOwn(chains, chain)) continue;
@@ -283,6 +409,6 @@ export async function readZerionPortfolio(apiKey: string, address: string, fetch
     details.push({ coin: 'USD', account: name + ' · 链上净值', quantity: value, price: 1, value });
   }
   const value = details.reduce((sum, line) => sum + line.value, 0);
-  if (!Number.isFinite(value)) throw new ZerionError('invalid');
-  return { total: value, details, updatedAt: new Date(now()).toISOString(), summaryOnly: true };
+  if (!Number.isFinite(value)) throw new ZerionError('invalid', null, false, 'portfolio_reconcile');
+  return { total: value === 0 ? 0 : value, details, updatedAt: new Date(startedAt).toISOString(), summaryOnly: true };
 }

@@ -68,6 +68,25 @@ test('同一任务的 Gate Maker 与对侧独立原号补齐按完整批次计�
   assert.equal(result.summary.unmatchedFees.byCoin.USDT, undefined);
   assert.equal(analyzeCrossExHistory(orders, fills, { repairBatches, openOrders: [gate] }).pairs.length, 0);
   assert.equal(analyzeCrossExHistory(orders, [...fills, { ...fills[0], id: 'extra' }], { repairBatches }).pairs.length, 0);
+  for (const row of orders) {
+    const live = { ...row, id: 'other', terminal: false };
+    assert.equal(analyzeCrossExHistory(orders, fills, { repairBatches, openOrders: [live] }).pairs.length, 0);
+  }
+  for (const change of [
+    { orderId: 'other' }, { orderId: gate.id }, { orderId: undefined, side: 'BUY' as const },
+    { price: '2' }, { price: '2', orderId: undefined }, { price: '2', text: undefined },
+  ]) {
+    const conflict = analyzeCrossExHistory(orders, [{ ...fills[0], ...change }, fills[1]], { repairBatches });
+    assert.equal(conflict.pairs.length, 0, JSON.stringify(change));
+    assert.equal(conflict.unmatched.length, 2);
+    assert.equal(conflict.summary.allFees.complete, false);
+    assert.equal(conflict.summary.allFees.byCoin.USDT, '0.392504');
+  }
+  const highBuy = analyzeCrossExHistory(orders, [fills[0], { ...fills[1], price: '6.24' }], { repairBatches });
+  assert.equal(highBuy.pairs.length, 0);
+  const oldHedge = rpiBatch().first;
+  const afterCut = historyRepairBatches(ledger([oldHedge, gate, repair]), orders);
+  assert.equal(analyzeCrossExHistory(orders, fills, { repairBatches: afterCut }).pairs.length, 1);
 
   const undo = makeOrder({ id: 'undo', venue: 'GATE', side: 'SELL', reduceOnly: true, qty: '200',
     text: 'koru-br-aaaaaaaa-bbbb-4ccc-8ddd-ffffffffffff' });
@@ -83,6 +102,26 @@ test('同一任务的 Gate Maker 与对侧独立原号补齐按完整批次计�
     { side: 'BUY' }, { filled: '199.9' }, { reduceOnly: true }, { tif: 'IOC' }, { average: '6.23' },
   ] as Partial<Order>[]) {
     assert.deepEqual(historyRepairBatches(executions, [gate, { ...repair, ...change }]), {}, JSON.stringify(change));
+  }
+});
+
+test('不同合约订单号或逐笔编号相同时独立计费，原始展示编号不被改写', () => {
+  for (const sameOrderId of [true, false]) {
+    const gate = makeOrder({ id: '1', venue: 'GATE', side: 'BUY', qty: '200', tif: 'POC',
+      text: 'koru-m-11111111-2222-4333-8444-555555555555' });
+    const repair = makeOrder({ id: sameOrderId ? '1' : '2', venue: 'BINANCE', side: 'SELL', qty: '200',
+      price: '10', average: '10.02', text: 'koru-bh-aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee' });
+    const orders = [gate, repair];
+    const fills = orders.map(o => makeTrade({ id: '99', orderId: o.id, venue: o.venue, side: o.side, qty: o.qty,
+      price: o.average!, fee: '0.01', feeCoin: 'USDT' }));
+    const repairBatches = historyRepairBatches(orders.map(order => ({ jobId: 'job', order })), orders);
+    const result = analyzeCrossExHistory(orders, [...fills, fills[1]], { repairBatches });
+    assert.deepEqual([result.summary.pairedQty, result.summary.totalCostUsdt, result.summary.allFees.byCoin.USDT],
+      ['200', '-3.98', '0.02']);
+    const [pair] = result.pairs;
+    assert.deepEqual([pair.gate.orderId, pair.short.orderId], [gate.id, repair.id]);
+    assert.notEqual(pair.gate.key, pair.short.key);
+    assert.equal(result.orderFees.size, 2);
   }
 });
 
@@ -102,6 +141,11 @@ test('补齐兼容 IOC 先结清、分片 FOK 和对侧只减平仓，不跨批�
   assert.deepEqual(result.pairs.map(p => [p.action, p.qty, p.fokRepair]), [['close', '10', undefined], ['open', '10', 'partial']]);
   assert.equal(result.pairs[1].totalCostUsdt, '-0.76');
   assert.equal(result.unmatched.length, 0);
+  const market = { ...first, orderType: 'MARKET' as const, price: '' };
+  const mixed = [market, gate, repair];
+  const repairBatches = historyRepairBatches(mixed.map(order => ({ jobId: 'mixed', order })), mixed);
+  const marketFill = makeTrade({ id: '11', venue: 'BINANCE', side: 'SELL', orderId: market.id, qty: '4', price: '9.98' });
+  assert.equal(analyzeCrossExHistory(mixed, [marketFill], { repairBatches }).pairs[0]?.hedgeOrderType, 'MARKET');
   assert.equal(analyze([first, gate, repair], [gate, repair]).pairs.length, 0);
   assert.equal(analyze([first, gate, { ...repair, filled: '7', qty: '7' }]).pairs.length, 0);
   assert.equal(analyze([gate, { ...repair, filled: '10', qty: '10', text: repair.text.replace('-bh-', '-br-') }]).pairs.length, 0);

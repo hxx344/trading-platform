@@ -39,6 +39,9 @@ export function historyRepairBatches(
     group = [];
     if (!batch || !rows.length || ambiguous) return;
     const gates = rows.filter(o => first.test(o.text));
+    // A retained window may start with only the hedge of an older batch.
+    // It cannot supply a Gate fill for any later repair.
+    if (!gates.length) return;
     const gate = gates[0];
     const others = rows.filter(o => o !== gate);
     const repairs = others.filter(o => balance.test(o.text));
@@ -55,7 +58,9 @@ export function historyRepairBatches(
           intentSymbol(o) !== legacyKoruSymbol(o.venue) || o.side === gate.side || o.reduceOnly !== gate.reduceOnly) ||
         repairs.some(o => !o.text.startsWith(gate.reduceOnly ? 'koru-br-' : 'koru-bh-') ||
           (o.tif ?? 'FOK') !== 'FOK' || isMarketOrder(o) || o.filled !== o.qty)) return;
-    for (const order of repairs) links[order.text] = batch;
+    // Include the original references so the matcher can check every fill and
+    // live order in this batch, including those without an exchange order ID.
+    for (const order of rows) links[order.text] = batch;
   }
 
   for (const { jobId, order } of executions) {

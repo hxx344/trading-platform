@@ -166,11 +166,9 @@ export function createOpeningScan(job: Job, executions: Order[]) {
       }
     }));
     if (!streams.every(s => s.done || s.issue)) return;
-    // Scope the analysis IDs too. The general account history matcher indexes raw order/trade IDs.
-    const scoped = (row: Order | Trade, id: string) => intentSymbol(row) + ':' + id;
     const result = analyzeCrossExHistory(
-      targets.map(({ order }) => ({ ...order, id: scoped(order, order.id) })),
-      trades.map(t => ({ ...t, id: scoped(t, t.id), orderId: scoped(t, t.orderId!) })),
+      targets.map(({ order }) => order),
+      trades,
       { repairBatches },
     );
     const completePairs = !result.unmatched.length && result.summary.pairedQty !== null && new D(result.summary.pairedQty).eq(job.done);

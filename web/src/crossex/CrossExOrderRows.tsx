@@ -1,5 +1,5 @@
 import type { ReactNode } from 'react';
-import type { FeeSummary } from '../../../src/crossex/history.ts';
+import { historyRowKey, type FeeSummary } from '../../../src/crossex/history.ts';
 import { isMarketOrder, isRebalanceOrderText, type Order, type Trade } from '../../../src/crossex/types.ts';
 import { stamp } from '../labels.ts';
 import { baseCoinOf } from '../../../src/crossex/pair.ts';
@@ -19,7 +19,7 @@ export function HistoryMetric({ name, value, note, tone }: { name: string; value
 export function TradeRows({ rows }: { rows: Trade[] }) {
   return <div className="table-wrap"><table className="data cx-trades">
     <thead><tr><th>时间</th><th>场所</th><th>方向</th><th>成交数量</th><th>成交价格</th><th>手续费</th><th>角色</th><th>成交号 / 订单号</th></tr></thead>
-    <tbody>{rows.map(row => <tr key={row.venue + row.id}>
+    <tbody>{rows.map(row => <tr key={historyRowKey(row)}>
       <td>{stamp(row.at)}</td><td>{VENUE[row.venue]}{row.symbol && <small className="cx-cell-note">{row.symbol}</small>}</td><td>{SIDE_LABEL[row.side]}</td>
       <td>{row.qty}</td><td>{row.price}</td>
       <td>{formatFee(row.fee, row.feeCoin, row.feeRate)}</td>
@@ -34,12 +34,13 @@ export function OrderRows({ rows, fees }: { rows: Order[]; fees?: ReadonlyMap<st
   return <div className="table-wrap"><table className="data">
     <thead><tr><th>时间</th><th>场所</th><th>方向</th><th>委托 / 已成</th><th>委托价 / 均价</th><th>手续费</th><th>状态</th><th>订单号 / 原号</th></tr></thead>
     <tbody>{rows.map(o => {
-      const resolved = fees?.get(o.id);
+      const key = historyRowKey(o);
+      const resolved = fees?.get(key) ?? fees?.get(o.id);
       const feeText = resolved ? formatFeeSummary(resolved) : o.filled === '0' ? '—' : formatFee(o.fee, o.feeCoin);
       const market = isMarketOrder(o);
       const note = [o.rejection, o.rejectionCode ? '代码：' + o.rejectionCode : ''].filter(Boolean).join(' · ');
       const rebTag = isRebalanceOrderText(o.text) ? ' · 调仓' : '';
-      return <tr key={o.venue + o.id}>
+      return <tr key={key}>
         <td>{stamp(o.at)}</td><td>{VENUE[o.venue]}{o.symbol && <small className="cx-cell-note">{o.symbol}</small>}</td><td>{SIDE_LABEL[o.side]}{o.reduceOnly ? ' · 只减' : ''}{market ? ' · 市价' : o.tif && ' · ' + o.tif}{rebTag}</td>
         <td>{o.qty} / {o.filled} {o.symbol ? sizeLabel(baseCoinOf(o.symbol) ?? '标的单位') : '股'}</td><td>{market ? '市价' : (o.price || '—')} / {o.average ?? '—'}</td><td>{feeText}</td><td>{o.status}{note ? <small className="cx-cell-note">{note}</small> : null}</td><td>{o.id} / {o.text}</td>
       </tr>;

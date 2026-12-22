@@ -1,4 +1,5 @@
 import { CrossExHistoryPairs } from './CrossExHistoryPairs.tsx';
+import { historyRowKey } from '../../../src/crossex/history.ts';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import type { CrossExHistoryPage, HistoryVenueFilter, HistoryView } from '../../../src/crossex/types.ts';
 import { api, ApiError } from '../api.ts';
@@ -174,7 +175,7 @@ export function CrossExAllTrades({
     {error && <Callout tone="error">{error}{data ? '（以下保留上次已加载快照）' : ''}</Callout>}
     {data?.resetFromStart && <Callout tone="warning">原翻页缓存已过期清理，已从第 1 页重新加载。</Callout>}
     {data?.stale && <Callout tone="warning">当前缓存已超过 60 秒，翻页不会自动重抓；如需包含最新成交请点击「刷新最新」。</Callout>}
-    {data?.overlapDetected && <Callout tone="warning">翻页期间检测到跨页重复记录，已按场所与编号去重；如新成交频繁，建议刷新最新。</Callout>}
+    {data?.overlapDetected && <Callout tone="warning">翻页期间检测到跨页重复记录，已按合约与编号去重。如新成交频繁，建议刷新最新。</Callout>}
     {data && !data.openOrdersIncluded && <Callout tone="warning">未取得 6 秒内活动挂单快照，关联成交的成本统计可能不完整。</Callout>}
     {incompleteStreams.length > 0 && <Callout tone="warning">
       历史记录尚未完整加载。以下 {incompleteStreams.length} 组记录只统计已读取的部分。
@@ -202,7 +203,7 @@ export function CrossExAllTrades({
       {view === 'trades' && (data.trades.length > 0
         ? <div className="table-wrap"><table className="data cx-trades">
           <thead><tr><th>时间</th><th>场所</th><th>方向</th><th>成交数量</th><th>成交价格</th><th>手续费</th><th>角色</th><th>成交号 / 订单号</th></tr></thead>
-          <tbody>{data.trades.map(row => <tr key={row.venue + ':' + row.id}>
+          <tbody>{data.trades.map(row => <tr key={historyRowKey(row)}>
             <td>{stamp(row.at)}</td><td>{VENUE[row.venue]}{row.symbol && <small className="cx-cell-note">{row.symbol}</small>}</td><td>{SIDE[row.side]}</td>
             <td>{row.qty}</td><td>{row.price}</td>
             <td>{formatFee(row.fee, row.feeCoin, row.feeRate)}</td>

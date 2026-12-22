@@ -13,7 +13,7 @@ import { absentAfter, conflictHandoffAfter, executeAcceptedBalance, executeBatch
 import { privateReads, rememberEvidence, watchEvidence } from './evidence.ts';
 import { computePairPricing, estimatePairBatchUsd, pickTierForNotional, reconcileGenericPending } from './generic-exec.ts';
 import { active, D, isFlat, matched, matchedPairPositions, parseBalanceStrategy, parsePlan, parseShort, parseSlippageBps, requireBalanceReady, requireCurrent, requireLeverageReady, requireOwned, requirePlan, requireTradingPair, residualInfo } from './guards.ts';
-import { analyzeCrossExHistory, type HistoryAnalysis } from './history.ts';
+import { analyzeCrossExHistory, historyRowKey, type HistoryAnalysis } from './history.ts';
 import { historyRepairBatches } from './history-repairs.ts';
 import { executionReason, logCheck } from './open-retry.ts';
 import { createOpeningScan, OPENING_ORDER_LIMIT } from './opening-history.ts';
@@ -2576,7 +2576,7 @@ export function openCrossEx({ dividendDesk, dir, assertWriter, now = Date.now, m
           const seen = new Map<string, T>();
           for (const st of streamsMap.values()) {
             for (const item of st.rows.values()) {
-              const k = `${item.venue}:${item.id}`;
+              const k = historyRowKey(item);
               if (!seen.has(k)) seen.set(k, item);
             }
           }

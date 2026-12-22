@@ -626,8 +626,8 @@ function matchAction(
 // opposite-leg repair can complete its original batch.
 const linkedPrefix = /^(?:koru|cx)-[mrifh]-/;
 export const balancePrefix = /^(?:koru|cx)-b[rh]-|^cx-reb-/;
-function linkedPair(group: InternalLeg[], orders: Map<string, Order>, live: Set<string>): PairedExecution | undefined {
-  const makers = group.filter(l => l.orderId && makerBatch(l.text ?? '', orders.get(l.orderId)?.tif) !== undefined);
+function linkedPair(group: InternalLeg[], lookup: (leg: InternalLeg) => Order | undefined, live: Set<string>): PairedExecution | undefined {
+  const makers = group.filter(l => l.orderId && makerBatch(l.text ?? '', lookup(l)?.tif) !== undefined);
   const makerLeg = makers.length === 1
     ? makers[0]
     : (makers.length === 0
@@ -639,8 +639,8 @@ function linkedPair(group: InternalLeg[], orders: Map<string, Order>, live: Set<
   const first = hedges[0];
   const isGenericBatch = (makerLeg.text ?? '').startsWith('cx-') || hedges.some(h => (h.text ?? '').startsWith('cx-'));
   if (!isGenericBatch && makerLeg.venue !== 'GATE' && first.venue !== 'GATE') return;
-  const makerOrder = orders.get(makerLeg.orderId!);
-  const firstOrder = orders.get(first.orderId!);
+  const makerOrder = lookup(makerLeg);
+  const firstOrder = lookup(first);
   const makerSym = makerOrder ? safeRecordSymbol(makerOrder) : makerLeg.resolvedSymbol;
   const makerBase = makerSym ? baseCoinOf(makerSym) : null;
   const makerQuote = makerSym ? quoteCoinOf(makerSym) : null;
@@ -664,7 +664,7 @@ function linkedPair(group: InternalLeg[], orders: Map<string, Order>, live: Set<
   const fokHedgeRe = new RegExp(`^(?:koru|cx)-h-${id}-[0-9a-f]{16}$`);
   if (hedges.some(h => {
     if (h.venue !== first.venue || h.side === makerLeg.side || h.reduceOnly !== closing) return true;
-    const hedgeOrder = orders.get(h.orderId!);
+    const hedgeOrder = lookup(h);
     const hedgeSym = hedgeOrder ? safeRecordSymbol(hedgeOrder) : h.resolvedSymbol;
     if (!hedgeSym || baseCoinOf(hedgeSym) !== makerBase || quoteCoinOf(hedgeSym) !== makerQuote) return true;
     if (isMarketOrder(hedgeOrder)) {
@@ -706,6 +706,16 @@ function linkedPair(group: InternalLeg[], orders: Map<string, Order>, live: Set<
   return pair;
 }
 
+export function historyRowKey(row: Pick<Order, 'venue' | 'symbol'> & { id: string }): string {
+  return (safeRecordSymbol(row) ?? row.venue) + ':' + row.id;
+}
+
+function crossesLimit(order: Order, trade: Trade): boolean {
+  if (isMarketOrder(order)) return false;
+  const limit = safeDec(order.price), price = safeDec(trade.price);
+  return !limit || !price || (order.side === 'BUY' ? price.gt(limit) : price.lt(limit));
+}
+
 export function analyzeCrossExHistory(
   orders: readonly Order[],
   trades: readonly Trade[],
@@ -714,28 +724,49 @@ export function analyzeCrossExHistory(
   const ordersTruncated = Boolean(opts.ordersTruncated);
   const tradesTruncated = Boolean(opts.tradesTruncated);
 
-  const uniqueOrders: Order[] = [];
-  const seenOrderIds = new Set<string>();
+  // The paged endpoint combines independently numbered contracts. Retain
+  // legacy raw-ID conflict checks when there is only one candidate.
+  const orderById = new Map<string, Order>();
+  const byContract = new Map<string, Order>();
+  const sharedIds = new Set<string>();
   for (const order of orders) {
-    if (seenOrderIds.has(order.id)) continue;
-    seenOrderIds.add(order.id);
-    uniqueOrders.push(order);
+    const key = historyRowKey(order);
+    if (byContract.has(key)) continue;
+    byContract.set(key, order);
+    if (orderById.has(order.id)) sharedIds.add(order.id);
+    else orderById.set(order.id, order);
   }
+  const uniqueOrders = [...byContract.values()];
+  const lookup = (row: Pick<Trade, 'orderId' | 'venue' | 'symbol'>) => {
+    if (!row.orderId) return undefined;
+    return sharedIds.has(row.orderId)
+      ? byContract.get(historyRowKey({ ...row, id: row.orderId }))
+      : orderById.get(row.orderId);
+  };
 
   const uniqueTrades: Trade[] = [];
   const seenTradeIds = new Set<string>();
   for (const trade of trades) {
-    if (seenTradeIds.has(trade.id)) continue;
-    seenTradeIds.add(trade.id);
+    const key = historyRowKey(trade);
+    if (seenTradeIds.has(key)) continue;
+    seenTradeIds.add(key);
     uniqueTrades.push(trade);
   }
 
+  const repairOrders = new Map<string, Order>();
+  if (opts.repairBatches) {
+    for (const order of uniqueOrders) {
+      if (Object.hasOwn(opts.repairBatches, order.text)) repairOrders.set(order.text, order);
+    }
+  }
   const openOrderIds = new Set<string>();
   const openOrdersByVenueSideText = new Set<string>();
   const openFilledVenueSides = new Set<string>();
   for (const openOrder of opts.openOrders ?? []) {
     openOrderIds.add(openOrder.id);
     if (openOrder.text) {
+      const linked = repairOrders.get(openOrder.text);
+      if (linked) openOrderIds.add(linked.id);
       openOrdersByVenueSideText.add(`${openOrder.venue}:${openOrder.side}:${openOrder.text}`);
     }
     const openFilled = safeDec(openOrder.filled);
@@ -744,10 +775,8 @@ export function analyzeCrossExHistory(
     }
   }
 
-  const orderById = new Map<string, Order>();
   const ordersByVenueSideText = new Map<string, Order[]>();
   for (const order of uniqueOrders) {
-    orderById.set(order.id, order);
     if (order.text) {
       const k = `${order.venue}:${order.side}:${order.text}`;
       const list = ordersByVenueSideText.get(k) ?? [];
@@ -756,24 +785,32 @@ export function analyzeCrossExHistory(
     }
   }
 
-  const orderFills = new Map<string, Trade[]>();
-  const orderInconsistent = new Set<string>();
+  const orderFills = new Map<Order, Trade[]>();
+  const orderInconsistent = new Set<Order>();
   const orphanOidGroups = new Map<string, Trade[]>();
   const orphanTxtGroups = new Map<string, Trade[]>();
   const ambiguousTextTrades: Array<{ trade: Trade; matches: Order[] }> = [];
   const anonymousTrades: Trade[] = [];
 
   for (const trade of uniqueTrades) {
-    if (trade.orderId && orderById.has(trade.orderId)) {
-      const order = orderById.get(trade.orderId)!;
-      const list = orderFills.get(order.id) ?? [];
+    const order = lookup(trade);
+    const linked = trade.text && repairOrders.get(trade.text);
+    if (linked && ((trade.orderId && order !== linked) || trade.venue !== linked.venue ||
+        trade.side !== linked.side || safeRecordSymbol(trade) !== safeRecordSymbol(linked))) {
+      // Do not also collect this contradictory fill as a separate fee-bearing leg.
+      orderInconsistent.add(linked);
+      if (order) orderInconsistent.add(order);
+      continue;
+    }
+    if (order) {
+      const list = orderFills.get(order) ?? [];
       list.push(trade);
-      orderFills.set(order.id, list);
+      orderFills.set(order, list);
       const filled = safeDec(order.filled);
       if (order.venue !== trade.venue || order.side !== trade.side || !filled || filled.lte(0) ||
           safeRecordSymbol(order) !== safeRecordSymbol(trade) ||
           (trade.text && trade.text !== order.text && (linkedPrefix.test(trade.text) || linkedPrefix.test(order.text) || balancePrefix.test(trade.text) || balancePrefix.test(order.text)))) {
-        orderInconsistent.add(order.id);
+        orderInconsistent.add(order);
       }
       continue;
     }
@@ -788,12 +825,12 @@ export function analyzeCrossExHistory(
       const matches = ordersByVenueSideText.get(`${trade.venue}:${trade.side}:${trade.text}`);
       if (matches && matches.length === 1) {
         const match = matches[0];
-        const list = orderFills.get(match.id) ?? [];
+        const list = orderFills.get(match) ?? [];
         list.push(trade);
-        orderFills.set(match.id, list);
+        orderFills.set(match, list);
         const filled = safeDec(match.filled);
         if (!filled || filled.lte(0) || safeRecordSymbol(match) !== safeRecordSymbol(trade)) {
-          orderInconsistent.add(match.id);
+          orderInconsistent.add(match);
         }
         continue;
       }
@@ -813,7 +850,7 @@ export function analyzeCrossExHistory(
   const hasUnattributedFill = (order: Order): boolean => {
     const filled = safeDec(order.filled);
     if (!filled || filled.lte(0)) return false;
-    const fills = orderFills.get(order.id);
+    const fills = orderFills.get(order);
     if (!fills || !fills.length) return true;
     const summed = sumFills(fills);
     return !summed || summed.qty.lt(filled);
@@ -827,10 +864,10 @@ export function analyzeCrossExHistory(
     if (!anyFilled) {
       // Every matching order reports 0 filled yet a trade carries the same (venue, side, text).
       const target = matches[0];
-      const list = orderFills.get(target.id) ?? [];
+      const list = orderFills.get(target) ?? [];
       list.push(trade);
-      orderFills.set(target.id, list);
-      orderInconsistent.add(target.id);
+      orderFills.set(target, list);
+      orderInconsistent.add(target);
       continue;
     }
     if (matches.some(hasUnattributedFill)) {
@@ -845,7 +882,10 @@ export function analyzeCrossExHistory(
 
   const unattributedVenueSides = new Set<string>();
   for (const order of uniqueOrders) {
-    if (hasUnattributedFill(order) || orderInconsistent.has(order.id)) {
+    if (repairOrders.has(order.text) && orderFills.get(order)?.some(fill => crossesLimit(order, fill))) {
+      orderInconsistent.add(order);
+    }
+    if (hasUnattributedFill(order) || orderInconsistent.has(order)) {
       unattributedVenueSides.add(`${order.venue}:${order.side}`);
     }
   }
@@ -894,15 +934,16 @@ export function analyzeCrossExHistory(
       quoteCoin: sym ? quoteCoinOf(sym) : null,
     };
     const filled = safeDec(order.filled);
-    const fills = orderFills.get(order.id) ?? [];
+    const fills = orderFills.get(order) ?? [];
+    const key = sharedIds.has(order.id) ? historyRowKey(order) : order.id;
     if (!filled || filled.lte(0)) {
       if (fills.length > 0) {
         const summed = sumFills(fills);
         const rawFee = { ...summarizeEntries(fills), complete: false };
-        orderFees.set(order.id, rawFee);
+        orderFees.set(key, rawFee);
         if (summed) {
           legs.push({
-            key: `ord:${order.id}`,
+            key: `ord:${key}`,
             venue: fills[0].venue,
             ...symMeta,
             side: fills[0].side,
@@ -930,15 +971,15 @@ export function analyzeCrossExHistory(
     const orderFee = summarizeEntries([{ fee: order.fee, feeCoin: order.feeCoin }]);
     const average = safeDec(order.average);
 
-    if (orderInconsistent.has(order.id)) {
+    if (orderInconsistent.has(order)) {
       const summed = fills.length ? sumFills(fills) : null;
       const econ = average && average.gt(0) ? trustedOrderEconomics(order, filled, average) : null;
       const notional = econ ? econ.notional : summed?.notional ?? new D(0);
       const vwap = econ ? econ.vwap : summed ? summed.notional.div(summed.qty) : new D(0);
       const inconsistentFee = { ...orderFee, complete: false };
-      orderFees.set(order.id, inconsistentFee);
+      orderFees.set(key, inconsistentFee);
       legs.push({
-        key: `ord:${order.id}`,
+        key: `ord:${key}`,
         venue: order.venue,
         ...symMeta,
         side: order.side,
@@ -968,9 +1009,9 @@ export function analyzeCrossExHistory(
         const notional = econ ? econ.notional : summed?.notional ?? new D(0);
         const vwap = econ ? econ.vwap : summed ? summed.notional.div(summed.qty) : new D(0);
         const inconsistentFee = { ...orderFee, complete: false };
-        orderFees.set(order.id, inconsistentFee);
+        orderFees.set(key, inconsistentFee);
         legs.push({
-          key: `ord:${order.id}`,
+          key: `ord:${key}`,
           venue: order.venue,
           ...symMeta,
           side: order.side,
@@ -997,9 +1038,9 @@ export function analyzeCrossExHistory(
         const fillsFee = summarizeEntries(fills);
         const chosen = chooseOrderLegFee(fillsFee, orderFee);
         const legFee = order.terminal ? chosen.fee : { ...chosen.fee, complete: false };
-        orderFees.set(order.id, legFee);
+        orderFees.set(key, legFee);
         legs.push({
-          key: `ord:${order.id}`,
+          key: `ord:${key}`,
           venue: order.venue,
           ...symMeta,
           side: order.side,
@@ -1024,10 +1065,10 @@ export function analyzeCrossExHistory(
 
       // Trade window truncated for this order (summed.qty < filled): fall back to order totals only.
       if (order.terminal && average && average.gt(0)) {
-        orderFees.set(order.id, orderFee);
+        orderFees.set(key, orderFee);
         const econ = trustedOrderEconomics(order, filled, average);
         legs.push({
-          key: `ord:${order.id}`,
+          key: `ord:${key}`,
           venue: order.venue,
           ...symMeta,
           side: order.side,
@@ -1051,9 +1092,9 @@ export function analyzeCrossExHistory(
         const notional = econ ? econ.notional : summed.notional;
         const vwap = econ ? econ.vwap : summed.notional.div(summed.qty);
         const incompleteFee = { ...orderFee, complete: false };
-        orderFees.set(order.id, incompleteFee);
+        orderFees.set(key, incompleteFee);
         legs.push({
-          key: `ord:${order.id}`,
+          key: `ord:${key}`,
           venue: order.venue,
           ...symMeta,
           side: order.side,
@@ -1079,10 +1120,10 @@ export function analyzeCrossExHistory(
 
     // Order has fills on exchange (filled > 0) but no matching trades in the current 100-trade window.
     if (order.terminal && average && average.gt(0)) {
-      orderFees.set(order.id, orderFee);
+      orderFees.set(key, orderFee);
       const econ = trustedOrderEconomics(order, filled, average);
       legs.push({
-        key: `ord:${order.id}`,
+        key: `ord:${key}`,
         venue: order.venue,
         ...symMeta,
         side: order.side,
@@ -1106,9 +1147,9 @@ export function analyzeCrossExHistory(
       const notional = econ ? econ.notional : new D(0);
       const vwap = econ ? econ.vwap : new D(0);
       const incompleteFee = { ...orderFee, complete: false };
-      orderFees.set(order.id, incompleteFee);
+      orderFees.set(key, incompleteFee);
       legs.push({
-        key: `ord:${order.id}`,
+        key: `ord:${key}`,
         venue: order.venue,
         ...symMeta,
         side: order.side,
@@ -1203,7 +1244,7 @@ export function analyzeCrossExHistory(
   const groups = new Map<string, InternalLeg[]>();
 
   for (const leg of legs) {
-    const order = leg.orderId ? orderById.get(leg.orderId) : undefined;
+    const order = lookup(leg);
     const tif = order?.tif;
     const repairBatch = leg.text && /^koru-b[rh]-/.test(leg.text) && order?.text === leg.text
       ? opts.repairBatches?.[leg.text] : undefined;
@@ -1224,7 +1265,7 @@ export function analyzeCrossExHistory(
     // Linking a trade by exchange order ID cannot restore a missing batch ID.
     // A previous maker job can also be outside the current history window.
     const ambiguous = !leg.text && !tif && (hasMaker || ordersTruncated ||
-      (leg.orderId && orderFills.get(leg.orderId)?.some(fill => fill.role === 'MAKER')));
+      (order && orderFills.get(order)?.some(fill => fill.role === 'MAKER')));
     if (leg.incomplete || ambiguous) {
       unmatched.push(toPublicLeg(leg, leg.reason ?? 'unpaired'));
       continue;
@@ -1245,7 +1286,7 @@ export function analyzeCrossExHistory(
 
   const pairs = [...openResult.pairs, ...closeResult.pairs];
   for (const group of groups.values()) {
-    const pair = linkedPair(group, orderById, openOrderIds);
+    const pair = linkedPair(group, lookup, openOrderIds);
     if (pair) pairs.push(pair);
     else unmatched.push(...group.map(leg => toPublicLeg(leg, leg.reason ?? 'unpaired')));
   }

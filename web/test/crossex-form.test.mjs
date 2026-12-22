@@ -1996,7 +1996,6 @@ test('adlStopReasonLabel 与禁止市价单拒绝文案映射覆盖全部熔断�
   assert.equal(adlStopReasonLabel('lag-timeout'), '实仓快照滞后超限');
   assert.equal(adlStopReasonLabel('transient-exhausted'), '自动恢复次数耗尽');
   assert.equal(adlStopReasonLabel('restart-limit'), '重启续接超限');
-  assert.equal(adlStopReasonLabel('pre-send-limit'), '临发拦截超限');
   assert.equal(adlStopReasonLabel('cap'), '已达事件上限');
   assert.equal(adlStopReasonLabel('zero-gap'), '剩余缺口已归零');
   assert.equal(adlStopReasonLabel('book'), '盘口不可用');

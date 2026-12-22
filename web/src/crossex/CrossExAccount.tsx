@@ -63,7 +63,7 @@ function AdlProtection({ vm, state }: { vm: CrossExVM; state: State }) {
       <small className="muted">保护规则：自适应拆批 reduce_only 市价单，不回落限价 · 单批 ≤ 25,000 USD 且不超 maxMarket / 安全深度 · 最多 30 批 · 执行窗 ≤ 180 秒（单事件 240 秒 / 同侧合并 360 秒） · 点差/偏离 ≤ 100 bp · 扫单冲击 ≤ 50 bp · 瞬时抖动/滞后/原单核清自动短退避续跑。</small>
     </>}
     {incident && (() => {
-      const recovering = (incident.status === 'checking' || incident.status === 'pending') && Boolean(incident.phase);
+      const recovering = a.enabled && (incident.status === 'checking' || incident.status === 'pending') && Boolean(incident.phase);
       const waitSec = recovering && incident.nextRetryAt && incident.nextRetryAt > vm.now
         ? Math.ceil((incident.nextRetryAt - vm.now) / 1000)
         : 0;

@@ -4,7 +4,7 @@ import { randomUUID } from 'node:crypto';
 import type Decimal from '../vendor/decimal.mjs';
 import { ContractError } from '../contracts.ts';
 import { nyseMarketCloseInfo } from '../market/nyse-calendar.ts';
-import { makerBase, OrderEvidence, OrderRejected } from './client.ts';
+import { isFatalOrderRejection, makerBase, OrderEvidence, OrderRejected } from './client.ts';
 import { FULL_FILL_TIME_SKEW_MS, rememberEvidence } from './evidence.ts';
 import type { Runtime } from './execution.ts';
 import { currentMarks, fundingDeadline, koreaSession, koreaView } from './korea.ts';
@@ -866,6 +866,8 @@ function finalizePendingDraft(draft: Ledger, pending: RebalancePending, order: O
     const armed = Boolean(adl.arm);
     const hasConcurrentAdl = adl.incident.message.includes('又发现 ADL') || adl.incident.stopReason === 'double-adl';
     const forbidden = order.rejectionCode === 'RISK_CHECK_MARKET_FORBIDDEN';
+    const fatalReject = isFatalOrderRejection(order.rejection)
+      || ((order.status === 'FAIL' || order.status === 'REJECT') && filled.isZero() && !order.rejection);
     const prevRec = adl.recovery;
     if (filled.gt(0)) {
       adl.fillAt = order.at;
@@ -875,10 +877,12 @@ function finalizePendingDraft(draft: Ledger, pending: RebalancePending, order: O
     adl.incident.reduced = totalReduced;
     adl.incident.batches = batches;
     delete adl.incident.currentBatchQty;
-    if (forbidden) {
+    if (forbidden || fatalReject) {
       adl.incident.status = 'review';
-      adl.incident.stopReason = 'unsupported';
-      adl.incident.message = '当前合约或账户禁止市价只减委托，已停批未回落限价，请人工核对';
+      adl.incident.stopReason = forbidden ? 'unsupported' : 'rejected';
+      adl.incident.message = forbidden
+        ? '当前合约或账户禁止市价只减委托，已停批未回落限价，请人工核对'
+        : `第 ${batches} 批市价保护单被拒绝（${order.rejection ?? order.status}），已停批未回落限价，请人工核对`;
       delete adl.incident.phase;
       delete adl.incident.nextRetryAt;
       delete adl.incident.lastRetryReason;
@@ -886,6 +890,8 @@ function finalizePendingDraft(draft: Ledger, pending: RebalancePending, order: O
     } else if (keepArmForAdl && armed && !hasConcurrentAdl) {
       adl.incident.status = 'checking';
       delete adl.incident.stopReason;
+      delete adl.incident.nextRetryAt;
+      delete adl.incident.lastRetryReason;
       const rec = adl.recovery = {
         phase: 'waiting-lag' as const,
         totalRecoveries: prevRec?.totalRecoveries ?? 0,
@@ -904,6 +910,7 @@ function finalizePendingDraft(draft: Ledger, pending: RebalancePending, order: O
         ...(prevRec?.restartPendingVerify ? { restartPendingVerify: true } : {}),
       };
       adl.incident.phase = rec.phase;
+      adl.incident.retryCount = rec.totalRecoveries;
       adl.incident.message = filled.isZero()
         ? `第 ${batches} 批市价保护单零成交已核清，正在复核双腿实仓后等待续减`
         : !full

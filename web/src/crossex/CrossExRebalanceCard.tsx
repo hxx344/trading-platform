@@ -316,7 +316,7 @@ export function CrossExRebalanceCard({
             {copiedId === reb.pending.clientOrderId ? <Check size={13} aria-hidden="true" /> : <Copy size={13} aria-hidden="true" />}
             {copiedId === reb.pending.clientOrderId ? '已复制' : '复制原号'}
           </button>
-          <button type="button" className="button secondary" disabled={vm.busy || vm.unavailable} onClick={() => void vm.reconcileRebalance()}>核对调仓委托</button>
+          <button type="button" className="button secondary" disabled={vm.busy || vm.unavailable} onClick={() => void vm.reconcileRebalance()}>{reb.pending.clientOrderId.startsWith('cx-reb-adl-') && state.adl?.enabled && !reb.pending.conflict ? '手动核清并停续减' : '核对调仓委托'}</button>
         </span>
       </div>
     </Callout>}

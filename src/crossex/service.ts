@@ -1792,10 +1792,10 @@ export function openCrossEx({ dividendDesk, dir, assertWriter, now = Date.now, m
             rebalanceRecoveryAttempts = 0;
           } catch { /* Keep pending rebalance order for manual reconcile; bounded retry below. */ }
         }
-        if (isAdlArmed && !book.state.rebalance?.pending && book.state.adl?.incident?.status === 'checking' && book.state.adl.arm && !stopping && !blocked()) {
+        if (book.state.adl?.arm && !book.state.rebalance?.pending && book.state.adl.incident?.status === 'checking' && !stopping && !blocked()) {
           if (adl.delay() === 0) await adl.execute();
           nextCheck = now();
-        } else if (isAdlArmed && book.state.rebalance?.pending) {
+        } else if (isAdlArmed && book.state.rebalance?.pending && book.state.adl?.arm) {
           const p = book.state.rebalance.pending;
           const adlState = book.state.adl;
           if (p.conflict) {
@@ -1820,6 +1820,8 @@ export function openCrossEx({ dividendDesk, dir, assertWriter, now = Date.now, m
                 r.lastReason = '保护单回执待核清，已发起第 ' + rebalanceRecoveryAttempts + '/' + maxAttempts + ' 次快查';
                 if (s.adl.incident) {
                   s.adl.incident.phase = r.phase;
+                  s.adl.incident.retryCount = rebalanceRecoveryAttempts;
+                  s.adl.incident.maxRetries = maxAttempts;
                   s.adl.incident.nextRetryAt = nextCheck;
                   s.adl.incident.lastRetryReason = r.lastReason;
                   s.adl.incident.message = r.lastReason;

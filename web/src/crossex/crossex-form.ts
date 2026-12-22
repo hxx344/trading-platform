@@ -2221,7 +2221,6 @@ const ADL_STOP_REASON_LABELS: Readonly<Record<string, string>> = {
   'lag-timeout': '实仓快照滞后超限',
   'transient-exhausted': '自动恢复次数耗尽',
   'restart-limit': '重启续接超限',
-  'pre-send-limit': '临发拦截超限',
   cap: '已达事件上限',
   'zero-gap': '剩余缺口已归零',
   book: '盘口不可用',

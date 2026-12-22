@@ -10,7 +10,7 @@ import {
 } from './pair.ts';
 import { emptyRebalanceState, resolvePendingRebalance, watchRebalanceEvidence } from './rebalance.ts';
 import { AccountDataError, OrderEvidence, OrderRejected, parseAdlOrder, ReadFailure } from './client.ts';
-import { isTradingVenue, type Account, type AdlOrder, type AdlPhase, type AdlRank, type AdlSnapshot, type AdlView, type Intent, type PairConfig } from './types.ts';
+import { isMarketOrder, isTradingVenue, type Account, type AdlOrder, type AdlPhase, type AdlRank, type AdlSnapshot, type AdlView, type Intent, type PairConfig } from './types.ts';
 
 // Use integer step counts. Never round a quotient up through the neutral point.
 const D = Decimal.clone({ precision: 320, rounding: Decimal.ROUND_DOWN });
@@ -49,7 +49,7 @@ export type AdlStopReason =
   | 'dust' | 'notional-cap' | 'max-batches' | 'timeout' | 'partial'
   | 'cap' | 'zero-gap' | 'book' | 'stale-mark' | 'conflict' | 'manual-reconcile'
   | 'zero-fill' | 'double-adl' | 'lag-timeout' | 'transient-exhausted'
-  | 'restart-limit' | 'pre-send-limit';
+  | 'restart-limit';
 
 export type AdlRetryKind = 'transient' | 'lag' | 'merge';
 
@@ -195,9 +195,12 @@ export function disarmAdl(s: Ledger, message: string, stopReason?: AdlStopReason
     clearIncidentRecoveryMeta(adl.incident);
     if (stopReason) adl.incident.stopReason = stopReason;
     Object.assign(adl.incident, { status: 'review', message });
-  } else if (adl.incident?.status === 'pending' && stopReason && !adl.incident.stopReason) {
-    adl.incident.stopReason = stopReason;
-    adl.incident.message = message;
+  } else if (adl.incident?.status === 'pending') {
+    clearIncidentRecoveryMeta(adl.incident);
+    if (!adl.incident.stopReason) {
+      if (stopReason) adl.incident.stopReason = stopReason;
+      adl.incident.message = message;
+    }
   }
 }
 
@@ -223,7 +226,7 @@ export function evaluateAdlRestart(s: Ledger, now: number, autoResume: boolean):
     return { action: 'disarm', message: '重启后存在任务冲突或未决委托，已停批请人工核对', stopReason: 'conflict' };
   }
   const pending = s.rebalance?.pending;
-  if (pending && (pending.adlOrderId !== event.id || pending.conflict)) {
+  if (pending && (pending.adlOrderId !== event.id || pending.conflict || !isMarketOrder(pending.intent) || !pending.intent.reduceOnly)) {
     return { action: 'disarm', message: '重启后保护单存在冲突或归属不符，已停批请人工核对', stopReason: 'conflict' };
   }
   const lastBeat = adl.recovery?.lastHeartbeatAt ?? adl.batchStartedAt ?? event.at;
@@ -541,7 +544,7 @@ function applyRetryBudget(s: Ledger, err: AdlRetryError, now: number): { exhaust
   let delayMs = 250;
   if (err.kind === 'lag') {
     rec.lagStreak += 1;
-    if (rec.lagStreak > ADL_MAX_LAG_RETRIES) {
+    if (rec.lagStreak >= ADL_MAX_LAG_RETRIES) {
       return { exhausted: true, stopReason: 'lag-timeout',
         message: 'L054 持仓快照连续滞后达上限（' + ADL_MAX_LAG_RETRIES + ' 次），已停批请人工核对' };
     }
@@ -550,7 +553,7 @@ function applyRetryBudget(s: Ledger, err: AdlRetryError, now: number): { exhaust
     delayMs = 0;
   } else {
     rec.transientStreak += 1;
-    if (rec.transientStreak > ADL_MAX_TRANSIENT_RETRIES) {
+    if (rec.transientStreak >= ADL_MAX_TRANSIENT_RETRIES) {
       const stopReason = err.reason === 'conflict' ? 'transient-exhausted' : err.reason;
       return { exhausted: true, stopReason,
         message: err.message + '（已连续重试 ' + ADL_MAX_TRANSIENT_RETRIES + ' 次），已停批请人工核对' };
@@ -597,7 +600,7 @@ function mergeSeen(existing: AdlOrder[], incoming: AdlOrder[], keepIds: Set<stri
   const pinned = dedup.filter(o => keepIds.has(o.id));
   const others = dedup.filter(o => !keepIds.has(o.id));
   const keepOthers = Math.max(0, 200 - pinned.length);
-  return [...others.slice(-keepOthers), ...pinned];
+  return [...(keepOthers > 0 ? others.slice(-keepOthers) : []), ...pinned];
 }
 
 export async function protectAdl(rt: Runtime, checkClose: (pair: PairConfig) => void): Promise<boolean> {
@@ -628,7 +631,7 @@ export async function protectAdl(rt: Runtime, checkClose: (pair: PairConfig) => 
         if (isZero) {
           r.zeroFillStreak += 1;
           r.totalRecoveries += 1;
-          if (r.zeroFillStreak > ADL_MAX_ZERO_FILLS) {
+          if (r.zeroFillStreak >= ADL_MAX_ZERO_FILLS) {
             stopped = true;
             clearIncidentRecoveryMeta(cur.incident!);
             Object.assign(cur.incident!, { status: 'review', stopReason: 'zero-fill',
@@ -643,7 +646,7 @@ export async function protectAdl(rt: Runtime, checkClose: (pair: PairConfig) => 
           r.transientStreak = 0;
           r.partialStreak += 1;
           r.totalRecoveries += 1;
-          if (r.partialStreak > ADL_MAX_PARTIAL_FILLS) {
+          if (r.partialStreak >= ADL_MAX_PARTIAL_FILLS) {
             stopped = true;
             clearIncidentRecoveryMeta(cur.incident!);
             Object.assign(cur.incident!, { status: 'review', stopReason: 'partial',
@@ -654,7 +657,7 @@ export async function protectAdl(rt: Runtime, checkClose: (pair: PairConfig) => 
           delayMs = ADL_PARTIAL_BACKOFF_MS;
           r.lastReason = '本批 IOC 部分成交（已核减 ' + batchFilledText + '），核仓后续减余量';
         }
-        if (r.totalRecoveries > ADL_MAX_TOTAL_RECOVERIES) {
+        if (r.totalRecoveries >= ADL_MAX_TOTAL_RECOVERIES) {
           stopped = true;
           clearIncidentRecoveryMeta(cur.incident!);
           Object.assign(cur.incident!, { status: 'review', stopReason: isZero ? 'zero-fill' : 'partial',
@@ -750,31 +753,22 @@ export async function protectAdl(rt: Runtime, checkClose: (pair: PairConfig) => 
       unappliedDelta = unappliedDelta.plus(ev.filled);
     }
 
-    if (firstBatch) {
+    const hasBaseline = Boolean(adl.initialHitPrior && adl.initialTargetHeld && adl.batchStartedAt !== undefined);
+    if (!hasBaseline) {
       after = structuredClone(before);
-      if (unappliedDelta.gt(0)) {
-        const base = new D(ownedQtyFor(before, event.symbol));
-        if (base.isZero() || (base.gt(0) ? 'SELL' : 'BUY') !== event.side ||
-            base.abs().lt(unappliedDelta)) {
-          throw new AdlStopError('conflict', 'ADL 与本地归属不符，已停批请人工核对');
-        }
-        setOwnedSymbol(after, event.symbol, base.plus(base.gt(0) ? unappliedDelta.neg() : unappliedDelta).toFixed());
-        initialHitPrior = base.abs().toFixed();
-        initialTargetHeld = new D(ownedQtyFor(after, targetSymbol)).abs().toFixed();
-        lagFallback = structuredClone(before);
-      } else {
-        // Prior batch-1 attempt committed event deduction before a pre-send retry; reuse saved baselines.
-        if (!adl.initialHitPrior || !adl.initialTargetHeld) {
-          throw new AdlStopError('conflict', 'ADL 拆批基准缺失，已停批请人工核对');
-        }
-        initialHitPrior = adl.initialHitPrior;
-        initialTargetHeld = adl.initialTargetHeld;
+      const base = new D(ownedQtyFor(before, event.symbol));
+      if (base.isZero() || (base.gt(0) ? 'SELL' : 'BUY') !== event.side || !unappliedDelta.gt(0) ||
+          base.abs().lt(unappliedDelta)) {
+        throw new AdlStopError('conflict', 'ADL 与本地归属不符，已停批请人工核对');
       }
+      setOwnedSymbol(after, event.symbol, base.plus(base.gt(0) ? unappliedDelta.neg() : unappliedDelta).toFixed());
+      initialHitPrior = base.abs().toFixed();
+      initialTargetHeld = new D(ownedQtyFor(after, targetSymbol)).abs().toFixed();
+      lagFallback = structuredClone(before);
     } else {
-      if (!adl.initialHitPrior || !adl.initialTargetHeld) throw new AdlStopError('conflict', 'ADL 拆批基准缺失，已停批请人工核对');
       after = structuredClone(before);
-      initialHitPrior = adl.initialHitPrior;
-      initialTargetHeld = adl.initialTargetHeld;
+      initialHitPrior = adl.initialHitPrior!;
+      initialTargetHeld = adl.initialTargetHeld!;
       if (unappliedDelta.gt(0)) {
         const curHit = new D(ownedQtyFor(before, event.symbol));
         if (curHit.isZero() || (curHit.gt(0) ? 'SELL' : 'BUY') !== event.side || curHit.abs().lt(unappliedDelta) ||
@@ -814,10 +808,17 @@ export async function protectAdl(rt: Runtime, checkClose: (pair: PairConfig) => 
       // During post-check with queued same-side ADL, allow hit leg to still reflect pre-queued qty while target reflects batch fill.
       if (err instanceof PositionLag) throw err;
       if (postCheckRequired && queued.length > 0 && unappliedDelta.gt(0)) {
-        const hitLagOk = structuredClone(before);
         if (first.positions[event.symbol]?.updated !== undefined && first.positions[event.symbol]!.updated < latestEventAt) {
+          const hitLagOk = structuredClone(before);
           validatePositions(arm, first, hitLagOk, posChecks.filter(c => c.symbol !== event.symbol), now(), lagFallback);
           throw new PositionLag(first.positions, '仓位快照尚未反映最新同侧 ADL');
+        }
+        if (fillCheckAt && rec?.lastBatchBaseOwned !== undefined && rec.lastBatchTargetSymbol === targetSymbol &&
+            first.positions[targetSymbol]?.updated !== undefined && first.positions[targetSymbol]!.updated < fillCheckAt) {
+          const targetLagOk = structuredClone(after);
+          setOwnedSymbol(targetLagOk, targetSymbol, rec.lastBatchBaseOwned);
+          validatePositions(arm, first, targetLagOk, posChecks.filter(c => c.symbol !== targetSymbol), now());
+          throw new PositionLag(first.positions, '仓位快照尚未反映本批成交');
         }
       }
       throw err;
@@ -882,13 +883,14 @@ export async function protectAdl(rt: Runtime, checkClose: (pair: PairConfig) => 
         const cur = s.adl!;
         if (unappliedDelta.gt(0)) {
           setOwnedSymbol(s, event.symbol, ownedQtyFor(after, event.symbol));
+          if (cur.incident) delete cur.incident.requested;
         }
-        if (firstBatch && unappliedDelta.gt(0)) {
+        if (!cur.initialHitPrior || !cur.initialTargetHeld || cur.batchStartedAt === undefined) {
           cur.batchStartedAt = batchStartedAt;
           cur.initialHitPrior = initialHitPrior;
           cur.initialTargetHeld = initialTargetHeld;
-          cur.reducedTotal = '0';
-          cur.batchesDone = 0;
+          cur.reducedTotal = cur.reducedTotal ?? '0';
+          cur.batchesDone = cur.batchesDone ?? 0;
         }
         cur.mergedEvents = allEvents.map(ev => ({ ...ev }));
         cur.appliedEventIds = [...new Set([...appliedSet, ...allEvents.map(ev => ev.id)])];
@@ -1026,21 +1028,19 @@ export async function protectAdl(rt: Runtime, checkClose: (pair: PairConfig) => 
     const keepRequested = firstBatch || queued.length > 0 ? totalRequested : (adl.incident?.requested ?? totalRequested);
     book.update(s => {
       const cur = s.adl!;
-      if (firstBatch && unappliedDelta.gt(0)) {
+      if (unappliedDelta.gt(0)) {
         setOwnedSymbol(s, event.symbol, ownedQtyFor(after, event.symbol));
+      }
+      if (!cur.initialHitPrior || !cur.initialTargetHeld || cur.batchStartedAt === undefined) {
         cur.batchStartedAt = batchStartedAt;
         cur.initialHitPrior = initialHitPrior;
         cur.initialTargetHeld = initialTargetHeld;
-        cur.reducedTotal = '0';
-        cur.batchesDone = 0;
-        cur.mergedEvents = allEvents.map(ev => ({ ...ev }));
-        cur.appliedEventIds = [...new Set([...appliedSet, ...allEvents.map(ev => ev.id)])];
-        delete cur.queuedEvents;
-      } else if (firstBatch) {
-        cur.mergedEvents = allEvents.map(ev => ({ ...ev }));
-        cur.appliedEventIds = [...new Set([...appliedSet, ...allEvents.map(ev => ev.id)])];
-        delete cur.queuedEvents;
+        cur.reducedTotal = cur.reducedTotal ?? '0';
+        cur.batchesDone = cur.batchesDone ?? 0;
       }
+      cur.mergedEvents = allEvents.map(ev => ({ ...ev }));
+      cur.appliedEventIds = [...new Set([...appliedSet, ...allEvents.map(ev => ev.id)])];
+      delete cur.queuedEvents;
       const r = ensureAdlRecovery(cur, now());
       r.lagStreak = 0;
       r.phase = 'reconciling-pending';
@@ -1146,6 +1146,8 @@ export async function protectAdl(rt: Runtime, checkClose: (pair: PairConfig) => 
         delete s.adl.recovery.lastBatchFilled;
       }
     });
+    // If a same-side ADL arrived while this batch was settling, run the full merge + L054 post-check loop.
+    if ((settled.queuedEvents?.length ?? 0) > 0) continue;
 
     // Full fill on this batch: reset transient/zero-fill/partial streaks and verify post L054 snapshot.
     const postFillAt = settled.recovery?.lastFilledAt ?? settled.fillAt;
@@ -1349,7 +1351,9 @@ export function createAdlMonitor(rt: Runtime, interrupt: () => void, storageFail
     const withinMergeBudget = Boolean(
       baseEvent && activeStatus &&
       currentCount + unseen.length <= ADL_MAX_MERGED_EVENTS &&
-      tNow < baseEvent.at + ADL_MERGE_HARD_ABS_MS,
+      tNow < baseEvent.at + ADL_MERGE_HARD_ABS_MS &&
+      (prior!.batchStartedAt === undefined || tNow - prior!.batchStartedAt < ADL_MAX_TOTAL_MS) &&
+      ((prior!.batchesDone ?? 0) > 0 || prior!.incident?.status === 'pending' || tNow - baseEvent.at < ADL_START_WINDOW_MS),
     );
     const allFreshAfterArm = Boolean(
       prior?.arm && unseen.every(o => o.created > prior.arm!.since && o.at <= tNow && tNow - o.at < ADL_START_WINDOW_MS),
@@ -1385,7 +1389,7 @@ export function createAdlMonitor(rt: Runtime, interrupt: () => void, storageFail
       });
       nextAttempt = 0;
       softInterrupt();
-      alert(event.id, event.symbol + ' 同侧追加减仓 ' + event.filled + '，' + mergeMsg);
+      alert(event.id, event.symbol + ' 同侧追加减仓 ' + totalFilledOf(unseen) + '，' + mergeMsg);
       return;
     }
 

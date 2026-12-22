@@ -1982,6 +1982,7 @@ test('adlStopReasonLabel 与禁止市价单拒绝文案映射覆盖全部熔断�
   assert.equal(adlStopReasonLabel(undefined), null);
   assert.equal(adlStopReasonLabel('unknown-code'), null);
   assert.equal(adlStopReasonLabel('unsupported'), '不支持市价单');
+  assert.equal(adlStopReasonLabel('rejected'), '拒单停批');
   assert.equal(adlStopReasonLabel('spread'), '点差熔断');
   assert.equal(adlStopReasonLabel('mark-dev'), '偏离标记价熔断');
   assert.equal(adlStopReasonLabel('depth'), '深度/冲击熔断');
@@ -1990,6 +1991,11 @@ test('adlStopReasonLabel 与禁止市价单拒绝文案映射覆盖全部熔断�
   assert.equal(adlStopReasonLabel('max-batches'), '已达最大批数');
   assert.equal(adlStopReasonLabel('timeout'), '超时停批');
   assert.equal(adlStopReasonLabel('partial'), '部分/零成交停批');
+  assert.equal(adlStopReasonLabel('cap'), '已达事件上限');
+  assert.equal(adlStopReasonLabel('zero-gap'), '剩余缺口已归零');
+  assert.equal(adlStopReasonLabel('book'), '盘口不可用');
+  assert.equal(adlStopReasonLabel('stale-mark'), '标记价或汇率过期');
+  assert.equal(adlStopReasonLabel('conflict'), '原单或持仓冲突');
   assert.equal(adlStopReasonLabel('manual-reconcile'), '核清后已停批');
   assert.match(refusalHint(409, 'precondition_failed', '当前合约或账户禁止市价委托，委托已拒绝') ?? '', /未回落限价单/);
 });

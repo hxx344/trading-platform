@@ -198,7 +198,8 @@ export function adlReduction(pair: PairConfig, before: Ledger, after: Ledger, ev
     throw new AdlStopError('unsupported', '对侧合约市价单上限小于最小步长，已停批转人工');
   }
   const notionalCap = new D(opts?.maxBatchNotionalUsd ?? ADL_MAX_BATCH_NOTIONAL_USD);
-  const maxNotionalQty = notionalCap.div(D.max(best, targetMark).mul(targetFx)).div(step).floor().mul(step);
+  const worstBest = buy ? best.mul(new D(1).plus(new D(ADL_MAX_IMPACT_BPS).div(10_000))) : best;
+  const maxNotionalQty = notionalCap.div(D.max(worstBest, targetMark).mul(targetFx)).div(step).floor().mul(step);
   if (!maxNotionalQty.gt(0)) {
     throw new AdlStopError('notional-cap', '单步长名义额超过单批 ' + notionalCap.toFixed() + ' USD 护栏上限，已停批转人工');
   }
@@ -356,11 +357,16 @@ export async function protectAdl(rt: Runtime, checkClose: (pair: PairConfig) => 
     const batchIndex = batchesDone + 1;
     const intent: Intent = { venue: target.venue, symbol: target.symbol, side, qty, price: '', reduceOnly: true,
       orderType: 'MARKET', tif: 'IOC', text: 'cx-reb-adl-' + randomUUID() };
+    let preSendStop: AdlStopError | undefined;
     const place = rt.client(() => {
       const p = book.state.rebalance?.pending;
       if (p?.intent.text !== intent.text || p.adlOrderId !== event.id || p.conflict || p.evidenceSeen ||
           book.state.adl?.incident?.status !== 'pending' || book.state.rebalance?.config.enabled) throw conflict('保护单已变化');
-      check();
+      try { check(); }
+      catch (err) {
+        if (err instanceof AdlStopError) preSendStop = err;
+        throw err;
+      }
     });
     const totalRequested = firstBatch
       ? new D(qty).plus(plan.remainingAfter).toFixed()
@@ -389,6 +395,7 @@ export async function protectAdl(rt: Runtime, checkClose: (pair: PairConfig) => 
         message: '第 ' + batchIndex + ' 批市价保护单待按原号核对' });
     });
     try {
+      preSendStop = undefined;
       const orderId = await place.place(intent, watchRebalanceEvidence(book));
       book.update(s => {
         const pending = s.rebalance!.pending!;
@@ -404,11 +411,14 @@ export async function protectAdl(rt: Runtime, checkClose: (pair: PairConfig) => 
           s.rebalance!.pending = null;
           s.inBatch = false;
           const unsupported = err.code === 'RISK_CHECK_MARKET_FORBIDDEN';
+          const stop = preSendStop;
           Object.assign(s.adl!.incident!, { status: 'review',
-            stopReason: unsupported ? 'unsupported' : 'rejected',
-            message: unsupported
-              ? '当前合约或账户禁止市价只减委托，已停批未回落限价，请人工核对'
-              : '第 ' + batchIndex + ' 批市价保护单未发出或被拒绝，已停批未回落限价，请人工核对' });
+            stopReason: stop ? stop.stopReason : unsupported ? 'unsupported' : 'rejected',
+            message: stop
+              ? stop.message
+              : unsupported
+                ? '当前合约或账户禁止市价只减委托，已停批未回落限价，请人工核对'
+                : '第 ' + batchIndex + ' 批市价保护单未发出或被拒绝，已停批未回落限价，请人工核对' });
         } else if (err instanceof OrderEvidence && !err.unrelated) p.conflict = true;
         delete s.adl!.arm;
       });
@@ -558,7 +568,7 @@ export function createAdlMonitor(rt: Runtime, interrupt: () => void, storageFail
     const collision = unseen.length !== 1 || prior?.seen.some(o => o.id === event.id) ||
       prior?.incident?.status === 'checking' || prior?.incident?.status === 'pending';
     const automatic = !collision && prior?.arm && event.created > prior.arm.since &&
-      event.at <= now() && now() - event.at < 60_000;
+      event.at <= now() && now() - event.at < ADL_START_WINDOW_MS;
     const message = automatic ? '已停止追加，正在核实 ADL 原单和两腿实仓'
       : collision ? '多笔或冲突 ADL，请核对原单与两腿实仓' : '未获本次自动只减授权，请核对原单和两腿敞口';
     book.update(draft => {
@@ -667,11 +677,21 @@ export function createAdlMonitor(rt: Runtime, interrupt: () => void, storageFail
               : '原单、归属、实仓或盘口未核清，未发保护单，请人工核对');
           });
         }
-      } else if (error instanceof AdlStopError && adl.incident?.status === 'review' && !adl.incident.stopReason) {
+      } else if (adl.incident?.status === 'review' && !adl.incident.stopReason) {
         book.update(s => {
           delete s.adl!.arm;
           delete s.adl!.incident!.currentBatchQty;
-          Object.assign(s.adl!.incident!, { stopReason: error.stopReason, message: error.message });
+          if (error instanceof AdlStopError) {
+            Object.assign(s.adl!.incident!, { stopReason: error.stopReason, message: error.message });
+          } else {
+            const hasConcurrentAdl = s.adl!.incident!.message.includes('又发现 ADL');
+            Object.assign(s.adl!.incident!, {
+              stopReason: 'conflict',
+              ...(hasConcurrentAdl ? {} : {
+                message: '第 ' + (s.adl!.batchesDone ?? 1) + ' 批成交后授权、原单或实仓复核未通过，已停批请人工核对',
+              }),
+            });
+          }
         });
       }
     }

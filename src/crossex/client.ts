@@ -1136,9 +1136,9 @@ function validIntent(intent: Intent): void {
   check(intent.orderType === undefined || intent.orderType === 'LIMIT' || intent.orderType === 'MARKET');
   check(intent.side === 'BUY' || intent.side === 'SELL');
   check(typeof intent.text === 'string' && /^[a-z0-9_-]{1,63}$/.test(intent.text));
-  if (isAdlRebalanceOrderText(intent.text)) {
-    check(isTradingVenue(intent.venue) && isMarketOrder(intent) && intent.reduceOnly === true
-      && intent.tif === 'IOC' && intent.price === '');
+  if (intent.text.startsWith('cx-reb-adl-')) {
+    check(isAdlRebalanceOrderText(intent.text) && isTradingVenue(intent.venue) && isMarketOrder(intent)
+      && intent.reduceOnly === true && intent.tif === 'IOC' && intent.price === '');
     amount(intent.qty, 'positive');
     return;
   }

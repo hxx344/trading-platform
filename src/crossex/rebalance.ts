@@ -762,7 +762,10 @@ export async function verifyMissingRebalance({ book, now, client, pause }: Runti
       }
       const reb = s.rebalance!;
       reb.pending = null;
-      if (p.adlOrderId && s.adl?.incident) Object.assign(s.adl.incident, { status: 'review', message: '保护单已查无归档，请人工核实持仓' });
+      if (p.adlOrderId && s.adl?.incident) {
+        delete s.adl.incident.currentBatchQty;
+        Object.assign(s.adl.incident, { status: 'review', message: '保护单已查无归档，请人工核实持仓' });
+      }
       reb.config = { ...reb.config, enabled: false };
       reb.lastResult = { at, status: 'failed', message, symbol: intent.symbol, auto: Boolean(p.auto) };
       if (!s.job?.pending && !s.job?.ioc && !s.job?.pendingHedge) s.inBatch = false;
@@ -817,7 +820,11 @@ export async function verifyHandoffRebalanceConflict({ book, now, client, pause 
       }
       const reb = s.rebalance!;
       reb.pending = null;
-      if (p.adlOrderId && s.adl?.incident) Object.assign(s.adl.incident, { status: 'done', message: '已核实外部全平并交接' });
+      if (p.adlOrderId && s.adl?.incident) {
+        delete s.adl.arm;
+        delete s.adl.incident.currentBatchQty;
+        Object.assign(s.adl.incident, { status: 'done', message: '已核实外部全平并交接' });
+      }
       reb.config = { ...reb.config, enabled: false };
       reb.lastResult = { at, status: 'failed', message, symbol: p.intent.symbol, auto: Boolean(p.auto) };
       s.owned = flat();
@@ -856,6 +863,9 @@ function finalizePendingDraft(draft: Ledger, pending: RebalancePending, order: O
     const priorBatches = pending.adlBatch?.priorBatches ?? adl.batchesDone ?? 0;
     const totalReduced = new D(priorReduced).plus(order.filled).toFixed();
     const batches = priorBatches + 1;
+    const armed = Boolean(adl.arm);
+    const hasConcurrentAdl = adl.incident.message.includes('又发现 ADL');
+    const forbidden = order.rejectionCode === 'RISK_CHECK_MARKET_FORBIDDEN';
     adl.fillAt = order.at;
     adl.reducedTotal = totalReduced;
     adl.batchesDone = batches;
@@ -863,16 +873,29 @@ function finalizePendingDraft(draft: Ledger, pending: RebalancePending, order: O
     adl.incident.batches = batches;
     delete adl.incident.currentBatchQty;
     adl.incident.status = 'review';
-    adl.incident.message = filled.isZero()
-      ? '本批市价保护单零成交，已停批，请人工处理剩余敞口'
-      : !full
-        ? '本批市价保护单部分成交，已停批，请人工处理剩余敞口'
-        : keepArmForAdl
-          ? `第 ${batches} 批市价保护单已成交，正在复核双腿实仓`
+    if (forbidden) {
+      adl.incident.stopReason = 'unsupported';
+      adl.incident.message = '当前合约或账户禁止市价只减委托，已停批未回落限价，请人工核对';
+      delete adl.arm;
+    } else if (filled.isZero() || !full) {
+      adl.incident.stopReason = 'partial';
+      if (!hasConcurrentAdl) {
+        adl.incident.message = filled.isZero()
+          ? '本批市价保护单零成交，已停批，请人工处理剩余敞口'
+          : '本批市价保护单部分成交，已停批，请人工处理剩余敞口';
+      }
+      delete adl.arm;
+    } else if (keepArmForAdl && armed && !hasConcurrentAdl) {
+      adl.incident.message = `第 ${batches} 批市价保护单已成交，正在复核双腿实仓`;
+    } else {
+      if (!hasConcurrentAdl) {
+        adl.incident.message = keepArmForAdl && !armed
+          ? `第 ${batches} 批市价保护单已核清（授权已撤，不再自动续发），请核对双腿实仓与剩余敞口`
           : `第 ${batches} 批市价保护单已核清（不再自动续发），请核对双腿实仓与剩余敞口`;
-    if (filled.isZero() || !full) adl.incident.stopReason = 'partial';
-    else if (!keepArmForAdl) adl.incident.stopReason = 'manual-reconcile';
-    if (!full || !keepArmForAdl) delete adl.arm;
+      }
+      adl.incident.stopReason = hasConcurrentAdl ? 'conflict' : (adl.incident.stopReason ?? 'manual-reconcile');
+      delete adl.arm;
+    }
     reb.lastResult = { at: now, status: 'partial', message: adl.incident.message, orderId: order.id,
       symbol: sym, side: order.side, filledQty: order.filled };
     return;

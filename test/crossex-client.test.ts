@@ -2744,12 +2744,13 @@ test('ADL 市价只减 cx-reb-adl-* 校验、回显参考价兼容、RISK_CHECK_
     assert.equal(echoed?.price, '');
     assert.equal(echoed?.average, '6.24');
 
-    // 拒绝回落限价、非只减或带价格的 cx-reb-adl-*
+    // 拒绝回落限价、非只减或带价格的 cx-reb-adl-*（含畸形前缀）
     for (const bad of [
       { ...intent, orderType: 'LIMIT' as const, price: '6.2' },
       { ...intent, reduceOnly: false },
       { ...intent, price: '6.2' },
       { ...intent, text: 'cx-reb-adl-invalid' },
+      { ...intent, text: 'cx-reb-adl-invalid', orderType: 'LIMIT' as const, price: '6.2' },
       { ...intent, text: 'cx-reb-11111111-1111-4111-8111-111111111111' },
     ]) {
       await assert.rejects(client.place(bad), OrderRejected);
@@ -2759,6 +2760,20 @@ test('ADL 市价只减 cx-reb-adl-* 校验、回显参考价兼容、RISK_CHECK_
     await assert.rejects(
       fixture({}, undefined, '19').client.proveMissing(intent, Number(stamp) - 180_000),
       /双 FOK/,
+    );
+  }
+
+  // 非交易场所禁止 cx-reb-adl-* 市价只减
+  for (const [venue, symbol] of [
+    ['DERIBIT', 'DERIBIT_FUTURE_BTC_USD'],
+    ['LIGHTER', 'LIGHTER_FUTURE_ETH_USDC'],
+  ] as const) {
+    await assert.rejects(
+      fixture({}, undefined, '19').client.place({
+        venue, symbol, side: 'BUY', qty: '1', price: '',
+        reduceOnly: true, orderType: 'MARKET', tif: 'IOC', text: adlText,
+      }),
+      OrderRejected,
     );
   }
 
@@ -2774,5 +2789,12 @@ test('ADL 市价只减 cx-reb-adl-* 校验、回显参考价兼容、RISK_CHECK_
     (err: unknown) => err instanceof OrderRejected && err.fatal
       && err.code === 'RISK_CHECK_MARKET_FORBIDDEN'
       && /禁止市价委托/.test(err.message),
+  );
+  // HTTP 400 RISK_CHECK_MARKET_FORBIDDEN 若夹带 order_id 仍须视为证据未知（OrderEvidence）
+  await assert.rejects(
+    fixture({
+      orders: Response.json({ label: 'RISK_CHECK_MARKET_FORBIDDEN', order_id: '7777' }, { status: 400 }),
+    }, () => {}, '19').client.place(forbidden),
+    OrderEvidence,
   );
 });

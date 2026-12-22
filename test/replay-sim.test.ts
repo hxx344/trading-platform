@@ -336,7 +336,11 @@ test('L100/L208/L227 拒单边界（过期、跨窗、步长、深度不足、�
     execution: { ...DEFAULT_EXECUTION_PARAMS, latencyMs: 0 },
     strategyParams: params,
   });
-  assert.equal(report.stats.tradeCount, 0);
+  assert.equal(report.stats.tradeCount, 1, '同刻 A 深度不足，B 已成交须独立结清');
+  assert.equal(report.trades[0]?.partialFill?.filledLeg, 'legB');
+  assert.equal(report.trades[0]?.legA.qty, '0');
+  assert.equal(report.trades[0]?.legB.qty, '0.5');
+  assert.ok(report.stats.feeUsd > 0);
   assert.ok((report.stats.rejectionsByReason.stale_quote ?? 0) >= 1, '过期盘口须拒单');
   assert.ok((report.stats.rejectionsByReason.crossed_book ?? 0) >= 1, '倒挂盘口须拒单');
   assert.ok((report.stats.rejectionsByReason.window_skew ?? 0) >= 1, '跨窗盘口须拒单');
@@ -1000,7 +1004,7 @@ test('P1-6/P2-2/P2-3 合约乘数核算、流末 gap 估值、期末价差口径
   assert.ok(gapEndReport.stats.feeUsd > 0, '流末 gap 结清不得丢弃开平仓手续费');
   assert.equal(gapEndReport.trades[0]!.exitReason, 'end-of-stream');
   // closeA = longBid = 1000, closeB = shortAsk = 1011 -> closeSpreadBps = (1011 - 1000)/1000 * 10000 = 110 bps
-  assert.ok(Math.abs(gapEndReport.trades[0]!.exitSpread - 110) < 0.01, `native-spread 期末 exitSpread 须为 bps 口径（实测 ${gapEndReport.trades[0]!.exitSpread}）`);
+  assert.ok(Math.abs(gapEndReport.trades[0]!.exitSpread! - 110) < 0.01, `native-spread 期末 exitSpread 须为 bps 口径（实测 ${gapEndReport.trades[0]!.exitSpread}）`);
 
   // Dual-leg bps mode end-of-stream exitSpread must also be in bps
   const dualBpsParams: DualLegStrategyParams = {
@@ -1026,7 +1030,7 @@ test('P1-6/P2-2/P2-3 合约乘数核算、流末 gap 估值、期末价差口径
   });
   assert.equal(dualBpsGapReport.stats.tradeCount, 1);
   // long-spread closes sell A @ 1000, buy B @ 1011 -> (1000 - 1011) / 1011 * 10000 = -108.8032 bps
-  assert.ok(Math.abs(dualBpsGapReport.trades[0]!.exitSpread - (-108.8032)) < 0.01, `dual-leg(bps) 期末 exitSpread 须为 bps 口径（实测 ${dualBpsGapReport.trades[0]!.exitSpread}）`);
+  assert.ok(Math.abs(dualBpsGapReport.trades[0]!.exitSpread! - (-108.8032)) < 0.01, `dual-leg(bps) 期末 exitSpread 须为 bps 口径（实测 ${dualBpsGapReport.trades[0]!.exitSpread}）`);
 
   // 3. P2-2: > MAX_REPORT_TRADES (2000) closed trades must accumulate full stats without truncation
   const totalCycles = MAX_REPORT_TRADES + 10;
@@ -1588,5 +1592,108 @@ test('#90 P1-9：同步 close() 与在途异步 gzip 落盘竞态不丢尾部事
     }
   } finally {
     removeTempDir(dir);
+  }
+});
+
+const replayStart = 1_765_000_000_000;
+function replayQuote(venue: string, ms: number, bid = '99', ask = '100', qty = '10'): ReplayEvent {
+  return { type: 'quote', venue, symbol: 'BTCUSDT', seq: ms + 1, sourceTs: replayStart + ms, recvTs: replayStart + ms, bid, ask, bidQty: qty, askQty: qty };
+}
+function delayedReplay(aMs: number, bMs: number, tail: ReplayEvent[], close = false, maxEvents?: number) {
+  const params: NativeSpreadStrategyParams = {
+    symbol: 'BTCUSDT', longVenue: 'binance', shortVenue: 'okx', openSpreadBps: 50, closeSpreadBps: 10,
+    stopLossBps: 0, orderNotionalUsd: 100, maxPositionNotionalUsd: 200, hedgeDelayMs: 0,
+    minHoldMs: 0, cooldownMs: 0, sustainedMs: 0, maxBatches: 1,
+  };
+  const meta = sampleMeta();
+  meta.instruments = ['binance', 'okx'].map(venue => ({ ...meta.instruments[0]!, venue, symbol: 'BTCUSDT' }));
+  const events = [replayQuote('binance', 0), replayQuote('okx', 0, '100', '101'), ...tail];
+  return runReplaySimulation({
+    dataset: { meta, events, malformedLines: 0, duplicateDropped: 0, outOfOrderDropped: 0, sourceFormat: 'tp-rec-v1', truncated: false },
+    execution: { ...DEFAULT_EXECUTION_PARAMS, initialCapitalUsd: 1000, maxQuoteAgeMs: 500, takerFeeBps: 10, makerFeeBps: 2, slippageBps: 0 },
+    limits: { maxEvents }, strategyParams: params,
+    strategy: {
+      id: 'native-spread',
+      onEvent(event, ctx) {
+        if (event === events[1]) return {
+          kind: 'open', direction: 'long-spread',
+          legA: { venue: 'binance', symbol: params.symbol, side: 'buy', maker: false, delayMs: close ? 0 : aMs },
+          legB: { venue: 'okx', symbol: params.symbol, side: 'sell', maker: false, delayMs: close ? 0 : bMs },
+          entrySpread: 0, orderNotionalUsd: 100, equalQty: true, batches: 1,
+        };
+        if (close && ctx.positions[0]) return {
+          kind: 'close', positionId: ctx.positions[0].id, legADelayMs: aMs, legBDelayMs: bMs,
+          legAMaker: true, legBMaker: true, exitSpread: 0, exitReason: 'regression',
+        };
+        return null;
+      },
+    },
+  });
+}
+
+test('#254 开仓 A/B 任一腿已成交，另一腿缺价、过期、深度不足或流末取消时逐腿计费', async () => {
+  for (const firstA of [true, false]) for (const reason of ['missing_quote', 'stale_quote', 'insufficient_depth', 'end_of_stream']) {
+    const early = firstA ? 'binance' : 'okx';
+    const late = firstA ? 'okx' : 'binance';
+    const delay = reason === 'stale_quote' ? 501 : 500;
+    const tail: ReplayEvent[] = [];
+    if (reason === 'missing_quote') tail.push({ type: 'gap', venue: late, symbol: 'BTCUSDT', seq: 201, sourceTs: replayStart + 200, recvTs: replayStart + 200, reason: 'book_unavailable' });
+    if (reason === 'insufficient_depth') tail.push(replayQuote(late, 200, '99', '100', '0.1'));
+    if (reason !== 'end_of_stream') tail.push(replayQuote(early, 600, '102', '103'));
+    const report = await delayedReplay(firstA ? 0 : delay, firstA ? delay : 0, tail);
+    assert.equal(report.stats.rejectionsByReason[reason], 1, reason);
+    assert.equal(report.stats.tradeCount, 1);
+    const [trade] = report.trades;
+    assert.deepEqual(trade!.partialFill, { phase: 'open', filledLeg: firstA ? 'legA' : 'legB', filledAt: replayStart });
+    assert.equal(trade![firstA ? 'legA' : 'legB'].qty, '1');
+    assert.equal(trade![firstA ? 'legB' : 'legA'].qty, '0');
+    assert.equal(trade![firstA ? 'legB' : 'legA'].openPrice, '');
+    assert.equal(trade!.exitSpread, null);
+    assert.equal(trade!.notionalUsd, 100);
+    const price = reason === 'end_of_stream' ? (firstA ? 99 : 101) : (firstA ? 102 : 103);
+    assert.equal(report.stats.feeUsd, (100 + price) / 1000);
+    assert.equal(trade!.grossPnlUsd, firstA ? price - 100 : 100 - price);
+    assert.ok(report.equityCurve.some(p => p.ts === replayStart && p.equityUsd === 998.9 && p.realizedPnlUsd === -0.1));
+    assert.equal(report.equityCurve.at(-1)?.equityUsd, 1000 + trade!.netPnlUsd);
+    assert.match(formatReplayReportCsv(report), /end-of-stream,open,leg[AB],1765000000000/);
+  }
+});
+
+test('#254 部分平仓锁定已平腿价格和 Maker 费，后续重复意向及期末仅处理残腿', async () => {
+  for (const firstA of [true, false]) {
+    const late = firstA ? 'okx' : 'binance';
+    const report = await delayedReplay(firstA ? 0 : 300, firstA ? 300 : 0, [
+      replayQuote('binance', 50, '102', '103'),
+      { type: 'gap', venue: late, symbol: 'BTCUSDT', seq: 101, sourceTs: replayStart + 100, recvTs: replayStart + 100, reason: 'book_unavailable' },
+      replayQuote('binance', 400, '89', '90'), replayQuote('okx', 410, '110', '111'),
+    ], true);
+    assert.equal(report.stats.tradeCount, 1);
+    const trade = report.trades[0]!;
+    assert.deepEqual(trade.partialFill, { phase: 'close', filledLeg: firstA ? 'legA' : 'legB', filledAt: replayStart + 50 });
+    assert.equal(Number(trade.legA.closePrice), firstA ? 102 : 89);
+    assert.equal(Number(trade.legB.closePrice), firstA ? 111 : 101);
+    assert.equal(report.stats.grossPnlUsd, firstA ? -9 : -12);
+    assert.equal(report.stats.feeUsd, firstA ? 0.3314 : 0.3092);
+    assert.equal(report.equityCurve.at(-1)?.unrealizedPnlUsd, 0);
+    assert.equal(report.equityCurve.at(-1)?.equityUsd, 1000 + trade.netPnlUsd);
+  }
+});
+
+test('#255 终帧、截断、报价年龄边界和尾部 gap 均不允许区间外成交或权益逆序', async () => {
+  const gap: ReplayEvent = { type: 'gap', venue: 'okx', symbol: 'BTCUSDT', seq: 501, sourceTs: replayStart + 500, recvTs: replayStart + 500, reason: 'book_unavailable' };
+  for (const report of [await delayedReplay(1, 1, []), await delayedReplay(10, 20, []), await delayedReplay(5, 500, [gap], false, 2)]) {
+    assert.equal(report.stats.tradeCount, 0);
+    assert.equal(report.stats.feeUsd, 0);
+    assert.equal(report.stats.endTs, replayStart);
+    assert.equal(report.stats.rejectionsByReason.end_of_stream, 1);
+    assert.ok(report.equityCurve.every(p => p.ts === replayStart));
+  }
+  for (const tail of [[gap], [replayQuote('binance', 500)]]) {
+    const report = await delayedReplay(50, 500, tail);
+    const trade = report.trades[0]!;
+    assert.equal(trade.openTs, replayStart + (tail[0] === gap ? 50 : 500));
+    assert.equal(trade.closeTs, report.stats.endTs);
+    assert.equal(trade.holdMs, trade.closeTs - trade.openTs);
+    assert.ok(report.equityCurve.every((p, i, arr) => p.ts <= report.stats.endTs! && (!i || arr[i - 1]!.ts <= p.ts)));
   }
 });

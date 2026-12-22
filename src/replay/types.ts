@@ -179,6 +179,7 @@ export type ReplayRejectionReason =
   | 'cooldown'
   | 'missing_quote'
   | 'crossed_book'
+  | 'end_of_stream'
   | 'batch_remainder';
 
 export interface ReplayTradeLeg {
@@ -204,7 +205,8 @@ export interface ReplayTrade {
   slippageUsd: number;
   netPnlUsd: number;
   entrySpread: number;
-  exitSpread: number;
+  exitSpread: number | null;
+  partialFill?: { phase: 'open' | 'close'; filledLeg: 'legA' | 'legB'; filledAt: number };
   exitReason: 'regression' | 'stop-loss' | 'end-of-stream';
 }
 

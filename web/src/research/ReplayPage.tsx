@@ -697,14 +697,14 @@ export function ReplayPage({ onExpired }: { onExpired: () => void }) {
                 <td><span className={`replay-badge ${t.direction === 'long-spread' ? 'info' : 'warn'}`}>{t.direction === 'long-spread' ? '做多价差' : '做空价差'}</span></td>
                 <td className="num">{stamp(t.openTs)}</td>
                 <td className="num">{formatDurationMs(t.holdMs)}</td>
-                <td className="num"><div className="replay-leg-cell"><span>{t.legA.symbol} {t.legA.side} {t.legA.qty}</span><small>{t.legA.venue} · {formatReplayPrice(t.legA.openPrice)} → {formatReplayPrice(t.legA.closePrice)}</small></div></td>
-                <td className="num"><div className="replay-leg-cell"><span>{t.legB.symbol} {t.legB.side} {t.legB.qty}</span><small>{t.legB.venue} · {formatReplayPrice(t.legB.openPrice)} → {formatReplayPrice(t.legB.closePrice)}</small></div></td>
+                <td className="num"><div className="replay-leg-cell"><span>{t.legA.symbol} {t.legA.side} {t.legA.qty}</span><small>{t.legA.venue} · {t.legA.qty === '0' ? '未成交' : `${formatReplayPrice(t.legA.openPrice)} → ${formatReplayPrice(t.legA.closePrice)}`}</small></div></td>
+                <td className="num"><div className="replay-leg-cell"><span>{t.legB.symbol} {t.legB.side} {t.legB.qty}</span><small>{t.legB.venue} · {t.legB.qty === '0' ? '未成交' : `${formatReplayPrice(t.legB.openPrice)} → ${formatReplayPrice(t.legB.closePrice)}`}</small></div></td>
                 <td className="num">${t.notionalUsd.toFixed(2)}</td>
                 <td className="num">{formatSignedUsd(t.grossPnlUsd)}</td>
                 <td className="num">${t.feeUsd.toFixed(2)}</td>
                 <td className="num">{formatSignedUsd(t.slippageUsd)}</td>
                 <td className={`num ${t.netPnlUsd > 0 ? 'ok' : t.netPnlUsd < 0 ? 'err' : ''}`}>{formatSignedUsd(t.netPnlUsd)}</td>
-                <td>{EXIT_REASON_LABELS[t.exitReason] ?? t.exitReason}</td>
+                <td>{t.partialFill && <div>{t.partialFill.phase === 'open' ? '单腿开仓' : '部分平仓'} · {t.partialFill.filledLeg === 'legA' ? 'A' : 'B'} 已成交</div>}{EXIT_REASON_LABELS[t.exitReason] ?? t.exitReason}</td>
               </tr>)}
             </tbody>
           </table>

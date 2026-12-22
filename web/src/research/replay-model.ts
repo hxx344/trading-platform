@@ -28,6 +28,7 @@ export const REJECTION_LABELS: Record<string, string> = {
   max_position: '达到最大持仓上限',
   min_hold: '未满最小持仓时间',
   cooldown: '平仓冷却期内',
+  end_of_stream: '期末取消未到期委托',
   missing_quote: '缺少有效报价',
   crossed_book: '买卖盘倒挂异常',
   batch_remainder: '分批余单不足最小量（L227）',

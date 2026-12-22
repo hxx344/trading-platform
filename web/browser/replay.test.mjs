@@ -29,6 +29,26 @@ async function createReplaySite(t) {
 }
 
 describe('replay simulation page', { concurrency: 2 }, () => {
+  for (const size of [viewport, mobile]) test(`#254 ${size.width} 残仓结算显示已成交腿，不显示未成交的价格`, async t => {
+    const { site } = await createReplaySite(t);
+    const page = await openPage(t, browser, site, size);
+    await page.route('**/api/replay/run', async route => {
+      const response = await route.fetch();
+      const report = await response.json();
+      const trade = report.trades[0];
+      trade.partialFill = { phase: 'open', filledLeg: 'legA', filledAt: trade.openTs };
+      trade.exitReason = 'end-of-stream';
+      Object.assign(trade.legB, { qty: '0', openPrice: '', closePrice: '' });
+      await route.fulfill({ response, json: report });
+    });
+    await page.goto(`${site.origin}/#/replay`);
+    await page.locator('[data-replay-run]').click();
+    const row = page.locator('[data-replay-trades] tbody tr').first();
+    await row.getByText('单腿开仓 · A 已成交').waitFor();
+    assert.match(await row.innerText(), /未成交/);
+    assert.doesNotMatch(await row.innerText(), /0 → 0/);
+  });
+
   test('桌面 1280×800：运行内置回放、展示权益曲线与明细、参数对比及 CSV/JSON 导出', async t => {
     const { site } = await createReplaySite(t);
     const page = await openPage(t, browser, site, viewport);

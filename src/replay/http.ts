@@ -53,7 +53,7 @@ export function formatReplayReportCsv(report: ReplayReport): string {
     'leg_a_venue', 'leg_a_symbol', 'leg_a_side', 'leg_a_qty', 'leg_a_open_price', 'leg_a_close_price',
     'leg_b_venue', 'leg_b_symbol', 'leg_b_side', 'leg_b_qty', 'leg_b_open_price', 'leg_b_close_price',
     'notional_usd', 'gross_pnl_usd', 'fee_usd', 'slippage_usd', 'net_pnl_usd',
-    'entry_spread', 'exit_spread', 'exit_reason',
+    'entry_spread', 'exit_spread', 'exit_reason', 'partial_phase', 'filled_leg', 'filled_at',
   ].join(',');
 
   const rows: string[] = [header];
@@ -64,7 +64,7 @@ export function formatReplayReportCsv(report: ReplayReport): string {
       t.legA.venue, t.legA.symbol, t.legA.side, t.legA.qty, t.legA.openPrice, t.legA.closePrice,
       t.legB.venue, t.legB.symbol, t.legB.side, t.legB.qty, t.legB.openPrice, t.legB.closePrice,
       t.notionalUsd, t.grossPnlUsd, t.feeUsd, t.slippageUsd, t.netPnlUsd,
-      t.entrySpread, t.exitSpread, t.exitReason,
+      t.entrySpread, t.exitSpread, t.exitReason, t.partialFill?.phase, t.partialFill?.filledLeg, t.partialFill?.filledAt,
     ].map(csvCell).join(','));
   }
   return `${rows.join('\n')}\n`;

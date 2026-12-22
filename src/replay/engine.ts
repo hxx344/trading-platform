@@ -571,35 +571,67 @@ export async function runReplaySimulation(options: RunReplayOptions): Promise<Re
     }
   };
 
-  const computeUnrealizedPnl = (): number => {
-    let u = 0;
-    for (const pos of positions) {
-      const keyA = legMapKey(pos.legA.venue, pos.legA.symbol);
-      const keyB = legMapKey(pos.legB.venue, pos.legB.symbol);
-      const a = legs.get(keyA);
-      const b = legs.get(keyB);
-      const qA = a?.quote ?? lastKnownQuotes.get(keyA);
-      const qB = b?.quote ?? lastKnownQuotes.get(keyB);
-      if (!qA || !qB) continue;
-      const multA = a ? contractMultiplierOf(a.spec) : 1;
-      const multB = b ? contractMultiplierOf(b.spec) : 1;
-      const markA = Number(pos.legA.side === 'buy' ? qA.bid : qA.ask);
-      const markB = Number(pos.legB.side === 'buy' ? qB.bid : qB.ask);
-      const qtyA = Number(pos.legA.qty);
-      const qtyB = Number(pos.legB.qty);
-      const exact = exactOpenPrices.get(pos.id);
-      const openA = exact ? exact.a : Number(pos.legA.openPrice);
-      const openB = exact ? exact.b : Number(pos.legB.openPrice);
-      const pnlA = (pos.legA.side === 'buy' ? markA - openA : openA - markA) * qtyA * multA;
-      const pnlB = (pos.legB.side === 'buy' ? markB - openB : openB - markB) * qtyB * multB;
-      u += pnlA + pnlB;
-    }
-    return u;
+  const legKeys = ['legA', 'legB'] as const;
+  const multiplier = (leg: PendingLegFill | OpenSimPosition['legA']) => {
+    const snap = legs.get(legMapKey(leg.venue, leg.symbol));
+    return snap ? contractMultiplierOf(snap.spec) : 1;
+  };
+  const mark = (leg: OpenSimPosition['legA']) => {
+    if (leg.qty === '0') return 0;
+    const key = legMapKey(leg.venue, leg.symbol);
+    const q = legs.get(key)?.quote ?? lastKnownQuotes.get(key);
+    return q ? Number(leg.side === 'buy' ? q.bid : q.ask) : Number(leg.openPrice);
+  };
+  const openingLeg = (leg: PendingLegFill) => ({
+    venue: leg.venue, symbol: leg.symbol, side: leg.side,
+    qty: leg.filledPrice === null ? '0' : fromUnits(leg.qtyUnits),
+    openPrice: leg.filledPrice === null ? '' : formatPriceDecimal(leg.filledPrice),
+    triggerPrice: formatPriceDecimal(leg.triggerPrice),
+  });
+  const openPosition = (item: PendingOrderPair) => {
+    const filled = legKeys.map(key => item[key]).filter(leg => leg.filledPrice !== null);
+    const pos: OpenSimPosition = {
+      id: nextPosId++,
+      direction: item.direction,
+      openTs: Math.max(...filled.map(leg => leg.dueAt)),
+      legA: openingLeg(item.legA), legB: openingLeg(item.legB),
+      notionalUsd: filled.reduce((sum, leg) => sum + leg.filledPrice! * Number(fromUnits(leg.qtyUnits)) * multiplier(leg), 0) / filled.length,
+      openFeeUsd: item.legA.feeUsd + item.legB.feeUsd,
+      openSlippageUsd: item.legA.slippageUsd + item.legB.slippageUsd,
+      entrySpread: item.spreadValue,
+    };
+    exactOpenPrices.set(pos.id, { a: item.legA.filledPrice ?? 0, b: item.legB.filledPrice ?? 0 });
+    return pos;
   };
 
+  // Completed trades are in realizedPnlUsd. Until settlement carry each fill and fee exactly once.
   const snapshotEquity = (ts: number) => {
-    const unrealized = computeUnrealizedPnl();
-    const equity = execution.initialCapitalUsd + realizedPnlUsd + unrealized;
+    let unrealized = 0;
+    let realized = realizedPnlUsd;
+    for (const item of pending) {
+      if (item.kind !== 'open') continue;
+      for (const key of legKeys) {
+        const leg = item[key];
+        if (leg.filledPrice === null) continue;
+        const opened = openingLeg(leg);
+        realized -= leg.feeUsd;
+        unrealized += (mark(opened) - leg.filledPrice) * (leg.side === 'buy' ? 1 : -1) * Number(opened.qty) * multiplier(leg);
+      }
+    }
+    for (const pos of positions) {
+      realized -= pos.openFeeUsd;
+      const close = activePendingCloseIds.has(pos.id) ? pending.find(item => item.positionId === pos.id) : undefined;
+      const exact = exactOpenPrices.get(pos.id)!;
+      for (const key of legKeys) {
+        const leg = pos[key];
+        const completed = close?.[key];
+        const open = key === 'legA' ? exact.a : exact.b;
+        const pnl = ((completed?.filledPrice ?? mark(leg)) - open) * (leg.side === 'buy' ? 1 : -1) * Number(leg.qty) * multiplier(leg);
+        if (completed && completed.filledPrice !== null) realized += pnl - completed.feeUsd;
+        else unrealized += pnl;
+      }
+    }
+    const equity = execution.initialCapitalUsd + realized + unrealized;
     if (equity > peakEquityUsd) peakEquityUsd = equity;
     const ddUsd = Math.max(0, peakEquityUsd - equity);
     const ddPct = peakEquityUsd > 0 ? (ddUsd / peakEquityUsd) * 100 : 0;
@@ -608,166 +640,97 @@ export async function runReplaySimulation(options: RunReplayOptions): Promise<Re
     rawEquity.push({
       ts,
       equityUsd: roundMoney(equity),
-      realizedPnlUsd: roundMoney(realizedPnlUsd),
+      realizedPnlUsd: roundMoney(realized),
       unrealizedPnlUsd: roundMoney(unrealized),
       drawdownPct: roundMetric(ddPct, 3),
     });
   };
 
+  const closePosition = (pos: OpenSimPosition, ts: number, close?: PendingOrderPair, partialOpen?: PendingOrderPair) => {
+    const exact = exactOpenPrices.get(pos.id)!;
+    exactOpenPrices.delete(pos.id);
+    activePendingCloseIds.delete(pos.id);
+    const settleLeg = (key: typeof legKeys[number], open: number) => {
+      const leg = pos[key];
+      const fill = close?.[key];
+      const price = fill?.filledPrice ?? mark(leg);
+      const quantity = Number(leg.qty) * multiplier(leg);
+      return {
+        price,
+        pnl: (price - open) * (leg.side === 'buy' ? 1 : -1) * quantity,
+        fee: fill && fill.filledPrice !== null ? fill.feeUsd : price * quantity * execution.takerFeeBps / 10_000,
+        trade: { ...leg, closePrice: leg.qty === '0' ? '' : formatPriceDecimal(price) },
+      };
+    };
+    const a = settleLeg('legA', exact.a);
+    const b = settleLeg('legB', exact.b);
+    const grossPnlUsd = a.pnl + b.pnl;
+    const feeUsd = pos.openFeeUsd + a.fee + b.fee;
+    const netPnlUsd = grossPnlUsd - feeUsd;
+    const slippageUsd = pos.openSlippageUsd + (close ? close.legA.slippageUsd + close.legB.slippageUsd : 0);
+    const holdMs = ts - pos.openTs;
+    realizedPnlUsd += netPnlUsd;
+    totalGrossPnlUsd += grossPnlUsd;
+    totalFeeUsd += feeUsd;
+    totalSlippageUsd += slippageUsd;
+    lastTradeCloseTs = ts;
+    recordClosedTradeStats(netPnlUsd, holdMs);
+    if (trades.length >= MAX_REPORT_TRADES) return;
+    const complete = close && close.legA.filledPrice !== null && close.legB.filledPrice !== null;
+    const partial = partialOpen ?? (!complete ? close : undefined);
+    const filledLeg = partial && legKeys.find(key => partial[key].filledPrice !== null);
+    const exitSpread = complete ? close.spreadValue : partialOpen ? null
+      : strategy.computeExitSpread?.(a.price, b.price, pos) ?? computeDefaultExitSpread(strategy.id, strategyParams, a.price, b.price);
+    trades.push({
+      id: nextTradeId++, openTs: pos.openTs, closeTs: ts, holdMs, direction: pos.direction,
+      legA: a.trade, legB: b.trade, notionalUsd: roundMoney(pos.notionalUsd),
+      grossPnlUsd: roundMoney(grossPnlUsd), feeUsd: roundMoney(feeUsd),
+      slippageUsd: roundMoney(slippageUsd), netPnlUsd: roundMoney(netPnlUsd),
+      entrySpread: roundMetric(pos.entrySpread, 4),
+      exitSpread: exitSpread === null ? null : roundMetric(exitSpread, 4),
+      exitReason: complete ? close.exitReason! : 'end-of-stream',
+      ...(partial && filledLeg ? { partialFill: { phase: partial.kind, filledLeg, filledAt: partial[filledLeg].dueAt } } : {}),
+    });
+  };
+
   const settlePendingUpTo = (upToTs: number) => {
-    let i = 0;
-    while (i < pending.length) {
-      const item = pending[i]!;
-      if (item.legA.filledPrice === null && item.legA.dueAt <= upToTs) {
-        const resA = simulateLegFill(
-          legs.get(legMapKey(item.legA.venue, item.legA.symbol)) ?? null,
-          item.legA.side,
-          item.legA.qtyUnits,
-          item.legA.dueAt,
-          execution,
-          item.legA.maker,
-          item.legA.triggerPrice,
-        );
-        if (!resA.ok) {
-          recordRejection(resA.reason);
-          item.failed = true;
-        } else {
-          item.legA.filledPrice = resA.fillPrice;
-          item.legA.feeUsd = resA.feeUsd;
-          item.legA.slippageUsd = resA.slippageUsd;
-        }
+    // Resolve the earliest due legs across all positions before advancing the clock.
+    while (pending.length) {
+      let ts = Infinity;
+      for (const item of pending) {
+        if (item.failed) continue;
+        for (const key of legKeys) if (item[key].filledPrice === null) ts = Math.min(ts, item[key].dueAt);
       }
-      if (!item.failed && item.legB.filledPrice === null && item.legB.dueAt <= upToTs) {
-        const resB = simulateLegFill(
-          legs.get(legMapKey(item.legB.venue, item.legB.symbol)) ?? null,
-          item.legB.side,
-          item.legB.qtyUnits,
-          item.legB.dueAt,
-          execution,
-          item.legB.maker,
-          item.legB.triggerPrice,
-        );
-        if (!resB.ok) {
-          recordRejection(resB.reason);
-          item.failed = true;
-        } else {
-          item.legB.filledPrice = resB.fillPrice;
-          item.legB.feeUsd = resB.feeUsd;
-          item.legB.slippageUsd = resB.slippageUsd;
-        }
-      }
-
-      if (item.failed) {
-        if (item.kind === 'close' && item.positionId !== undefined) activePendingCloseIds.delete(item.positionId);
-        pending.splice(i, 1);
-        continue;
-      }
-
-      if (item.legA.filledPrice !== null && item.legB.filledPrice !== null) {
-        const execTs = Math.max(item.legA.dueAt, item.legB.dueAt);
-        const qtyAStr = fromUnits(item.legA.qtyUnits);
-        const qtyBStr = fromUnits(item.legB.qtyUnits);
-        const qtyANum = Number(qtyAStr);
-        const qtyBNum = Number(qtyBStr);
-
-        const legASnap = legs.get(legMapKey(item.legA.venue, item.legA.symbol));
-        const legBSnap = legs.get(legMapKey(item.legB.venue, item.legB.symbol));
-        const multA = legASnap ? contractMultiplierOf(legASnap.spec) : 1;
-        const multB = legBSnap ? contractMultiplierOf(legBSnap.spec) : 1;
-
-        if (item.kind === 'open') {
-          const notionalUsd = (item.legA.filledPrice * qtyANum * multA + item.legB.filledPrice * qtyBNum * multB) / 2;
-          const pos: OpenSimPosition = {
-            id: nextPosId++,
-            direction: item.direction,
-            openTs: execTs,
-            legA: {
-              venue: item.legA.venue,
-              symbol: item.legA.symbol,
-              side: item.legA.side,
-              qty: qtyAStr,
-              openPrice: formatPriceDecimal(item.legA.filledPrice),
-              triggerPrice: formatPriceDecimal(item.legA.triggerPrice),
-            },
-            legB: {
-              venue: item.legB.venue,
-              symbol: item.legB.symbol,
-              side: item.legB.side,
-              qty: qtyBStr,
-              openPrice: formatPriceDecimal(item.legB.filledPrice),
-              triggerPrice: formatPriceDecimal(item.legB.triggerPrice),
-            },
-            notionalUsd,
-            openFeeUsd: item.legA.feeUsd + item.legB.feeUsd,
-            openSlippageUsd: item.legA.slippageUsd + item.legB.slippageUsd,
-            entrySpread: item.spreadValue,
-          };
-          exactOpenPrices.set(pos.id, { a: item.legA.filledPrice, b: item.legB.filledPrice });
-          positions.push(pos);
-        } else if (item.positionId !== undefined) {
-          activePendingCloseIds.delete(item.positionId);
-          const posIdx = positions.findIndex(p => p.id === item.positionId);
-          if (posIdx >= 0) {
-            const pos = positions.splice(posIdx, 1)[0]!;
-            const exact = exactOpenPrices.get(pos.id);
-            exactOpenPrices.delete(pos.id);
-            const openA = exact ? exact.a : Number(pos.legA.openPrice);
-            const openB = exact ? exact.b : Number(pos.legB.openPrice);
-            const closeA = item.legA.filledPrice;
-            const closeB = item.legB.filledPrice;
-            const pnlA = (pos.legA.side === 'buy' ? closeA - openA : openA - closeA) * qtyANum * multA;
-            const pnlB = (pos.legB.side === 'buy' ? closeB - openB : openB - closeB) * qtyBNum * multB;
-            const grossPnlUsd = pnlA + pnlB;
-            const feeUsd = pos.openFeeUsd + item.legA.feeUsd + item.legB.feeUsd;
-            const slippageUsd = pos.openSlippageUsd + item.legA.slippageUsd + item.legB.slippageUsd;
-            const netPnlUsd = grossPnlUsd - feeUsd;
-            const holdMs = Math.max(0, execTs - pos.openTs);
-            realizedPnlUsd += netPnlUsd;
-            totalGrossPnlUsd += grossPnlUsd;
-            totalFeeUsd += feeUsd;
-            totalSlippageUsd += slippageUsd;
-            lastTradeCloseTs = execTs;
-            recordClosedTradeStats(netPnlUsd, holdMs);
-            if (trades.length < MAX_REPORT_TRADES) {
-              trades.push({
-                id: nextTradeId++,
-                openTs: pos.openTs,
-                closeTs: execTs,
-                holdMs,
-                direction: pos.direction,
-                legA: {
-                  venue: pos.legA.venue,
-                  symbol: pos.legA.symbol,
-                  side: pos.legA.side,
-                  qty: pos.legA.qty,
-                  openPrice: pos.legA.openPrice,
-                  closePrice: formatPriceDecimal(closeA),
-                },
-                legB: {
-                  venue: pos.legB.venue,
-                  symbol: pos.legB.symbol,
-                  side: pos.legB.side,
-                  qty: pos.legB.qty,
-                  openPrice: pos.legB.openPrice,
-                  closePrice: formatPriceDecimal(closeB),
-                },
-                notionalUsd: roundMoney(pos.notionalUsd),
-                grossPnlUsd: roundMoney(grossPnlUsd),
-                feeUsd: roundMoney(feeUsd),
-                slippageUsd: roundMoney(slippageUsd),
-                netPnlUsd: roundMoney(netPnlUsd),
-                entrySpread: roundMetric(pos.entrySpread, 4),
-                exitSpread: roundMetric(item.spreadValue, 4),
-                exitReason: item.exitReason ?? 'regression',
-              });
-            }
+      if (ts > upToTs) break;
+      for (const item of [...pending]) {
+        if (item.failed) continue;
+        for (const key of legKeys) {
+          const leg = item[key];
+          if (leg.filledPrice !== null || leg.dueAt !== ts) continue;
+          const result = simulateLegFill(legs.get(legMapKey(leg.venue, leg.symbol)) ?? null, leg.side,
+            leg.qtyUnits, ts, execution, leg.maker, leg.triggerPrice);
+          if (!result.ok) {
+            recordRejection(result.reason);
+            item.failed = true;
+          } else {
+            leg.filledPrice = result.fillPrice;
+            leg.feeUsd = result.feeUsd;
+            leg.slippageUsd = result.slippageUsd;
           }
         }
-        pending.splice(i, 1);
-        snapshotEquity(execTs);
-        continue;
+        // A residual stays in pending, blocking repeat orders and preserving the actual fill for valuation.
+        const fills = Number(item.legA.filledPrice !== null) + Number(item.legB.filledPrice !== null);
+        if (fills === 1 || (!fills && !item.failed)) continue;
+        pending.splice(pending.indexOf(item), 1);
+        if (item.positionId !== undefined) activePendingCloseIds.delete(item.positionId);
+        if (!fills) continue;
+        if (item.kind === 'open') positions.push(openPosition(item));
+        else {
+          const idx = positions.findIndex(p => p.id === item.positionId);
+          if (idx >= 0) closePosition(positions.splice(idx, 1)[0]!, ts, item);
+        }
       }
-      i++;
+      snapshotEquity(ts);
     }
   };
 
@@ -821,7 +784,7 @@ export async function runReplaySimulation(options: RunReplayOptions): Promise<Re
 
   const handleIntent = (intent: StrategyIntent, nowTs: number) => {
     if (intent.kind === 'open') {
-      if (pending.some(p => p.kind === 'open')) return;
+      if (pending.some(p => p.kind === 'open' || p.failed)) return;
       const legA = legs.get(legMapKey(intent.legA.venue, intent.legA.symbol)) ?? null;
       const legB = legs.get(legMapKey(intent.legB.venue, intent.legB.symbol)) ?? null;
       const windowErr = checkTwoLegWindow(legA, legB, nowTs, execution);
@@ -1009,72 +972,18 @@ export async function runReplaySimulation(options: RunReplayOptions): Promise<Re
     }
   }
 
-  // Drain any remaining pending executions whose due time falls inside the end-of-stream freshness horizon.
-  if (lastSimTs !== null && pending.length > 0) {
-    settlePendingUpTo(lastSimTs + execution.maxQuoteAgeMs);
-  }
-
-  // Mark-to-market close any remaining open positions at end-of-stream so report metrics are closed-book.
-  // Uses lastKnownQuotes as valuation fallback when the stream ends on a `gap` so open positions/fees are never dropped.
-  if (lastSimTs !== null && positions.length > 0) {
-    const remaining = [...positions];
-    positions.length = 0;
-    for (const pos of remaining) {
-      const keyA = legMapKey(pos.legA.venue, pos.legA.symbol);
-      const keyB = legMapKey(pos.legB.venue, pos.legB.symbol);
-      const a = legs.get(keyA);
-      const b = legs.get(keyB);
-      const qA = a?.quote ?? lastKnownQuotes.get(keyA) ?? { bid: pos.legA.openPrice, ask: pos.legA.openPrice };
-      const qB = b?.quote ?? lastKnownQuotes.get(keyB) ?? { bid: pos.legB.openPrice, ask: pos.legB.openPrice };
-      const multA = a ? contractMultiplierOf(a.spec) : 1;
-      const multB = b ? contractMultiplierOf(b.spec) : 1;
-      const closeSideA: 'buy' | 'sell' = pos.legA.side === 'buy' ? 'sell' : 'buy';
-      const closeSideB: 'buy' | 'sell' = pos.legB.side === 'buy' ? 'sell' : 'buy';
-      const closeA = Number(closeSideA === 'buy' ? qA.ask : qA.bid);
-      const closeB = Number(closeSideB === 'buy' ? qB.ask : qB.bid);
-      const qtyANum = Number(pos.legA.qty);
-      const qtyBNum = Number(pos.legB.qty);
-      const exact = exactOpenPrices.get(pos.id);
-      exactOpenPrices.delete(pos.id);
-      const openA = exact ? exact.a : Number(pos.legA.openPrice);
-      const openB = exact ? exact.b : Number(pos.legB.openPrice);
-      const pnlA = (pos.legA.side === 'buy' ? closeA - openA : openA - closeA) * qtyANum * multA;
-      const pnlB = (pos.legB.side === 'buy' ? closeB - openB : openB - closeB) * qtyBNum * multB;
-      const grossPnlUsd = pnlA + pnlB;
-      const closeFee = (closeA * qtyANum * multA + closeB * qtyBNum * multB) * (execution.takerFeeBps / 10_000);
-      const feeUsd = pos.openFeeUsd + closeFee;
-      const netPnlUsd = grossPnlUsd - feeUsd;
-      const holdMs = Math.max(0, lastSimTs - pos.openTs);
-      const exitSpreadVal = strategy.computeExitSpread
-        ? strategy.computeExitSpread(closeA, closeB, pos)
-        : computeDefaultExitSpread(strategy.id, strategyParams, closeA, closeB);
-      realizedPnlUsd += netPnlUsd;
-      totalGrossPnlUsd += grossPnlUsd;
-      totalFeeUsd += feeUsd;
-      totalSlippageUsd += pos.openSlippageUsd;
-      recordClosedTradeStats(netPnlUsd, holdMs);
-      if (trades.length < MAX_REPORT_TRADES) {
-        trades.push({
-          id: nextTradeId++,
-          openTs: pos.openTs,
-          closeTs: lastSimTs,
-          holdMs,
-          direction: pos.direction,
-          legA: { ...pos.legA, closePrice: formatPriceDecimal(closeA) },
-          legB: { ...pos.legB, closePrice: formatPriceDecimal(closeB) },
-          notionalUsd: roundMoney(pos.notionalUsd),
-          grossPnlUsd: roundMoney(grossPnlUsd),
-          feeUsd: roundMoney(feeUsd),
-          slippageUsd: roundMoney(pos.openSlippageUsd),
-          netPnlUsd: roundMoney(netPnlUsd),
-          entrySpread: roundMetric(pos.entrySpread, 4),
-          exitSpread: roundMetric(exitSpreadVal, 4),
-          exitReason: 'end-of-stream',
-        });
-      }
+  // The last processed frame bounds the simulation, including an early stop. Never fill future legs.
+  if (lastSimTs !== null) {
+    for (const item of pending) {
+      if (!item.failed) recordRejection('end_of_stream');
+      if (item.kind !== 'open' || (item.legA.filledPrice === null && item.legB.filledPrice === null)) continue;
+      closePosition(openPosition(item), lastSimTs, undefined, item);
     }
-    snapshotEquity(lastSimTs);
-  } else if (lastSimTs !== null) {
+    for (const pos of positions) {
+      closePosition(pos, lastSimTs, pending.find(item => item.positionId === pos.id));
+    }
+    positions.length = 0;
+    pending.length = 0;
     snapshotEquity(lastSimTs);
   }
 

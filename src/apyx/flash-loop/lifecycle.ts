@@ -1056,6 +1056,8 @@ export function manualDeLoop(eng: FlashLoopEngineHost, input: {
   repayShares?: unknown;
   withdrawApy?: unknown;
   withdrawApyRaw?: unknown;
+  closeRatioPct?: unknown;
+  expectedCloseSnapshot?: unknown;
   routerPreference?: unknown;
   forceCloseShortOnly?: unknown;
 }, subject: string): Promise<FlashLoopStateView> {
@@ -1071,6 +1073,16 @@ export function manualDeLoop(eng: FlashLoopEngineHost, input: {
     }
     if (input.forceCloseShortOnly !== undefined && typeof input.forceCloseShortOnly !== 'boolean') {
       throw new ContractError(400, 'invalid_field', 'forceCloseShortOnly 须为布尔值');
+    }
+    let ratioPreview: { closeRatioPct: number; snapshot: string } | undefined;
+    if (input.closeRatioPct !== undefined || input.expectedCloseSnapshot !== undefined) {
+      if (typeof input.closeRatioPct !== 'number' || !Number.isFinite(input.closeRatioPct) || input.closeRatioPct <= 0 || input.closeRatioPct >= 100
+        || typeof input.expectedCloseSnapshot !== 'string' || !/^[0-9a-f]{64}$/.test(input.expectedCloseSnapshot)
+        || input.withdrawApyRaw === undefined || input.repayShares === undefined
+        || input.forceCloseShortOnly === true || input.closeAll === true) {
+        throw new ContractError(400, 'invalid_close_preview', '比例平仓须携带预检比例、快照及精确撤押和还债份额');
+      }
+      ratioPreview = { closeRatioPct: input.closeRatioPct, snapshot: input.expectedCloseSnapshot };
     }
     const confirmNorm = lower(input.confirmWallet.trim());
     const posId = typeof input.positionId === 'string' && input.positionId.trim() ? input.positionId.trim() : null;
@@ -1241,6 +1253,7 @@ export function manualDeLoop(eng: FlashLoopEngineHost, input: {
       closeAll,
       repaySharesOverride,
       withdrawApyOverride,
+      ratioPreview,
       routerPreference,
       signal: eng.ioStopCtrl.signal,
       reason: '人工触发单块 executeDeLoop 平仓',

@@ -411,6 +411,7 @@ describe('Apyx 一键部署与自动生成热钱包浏览器验收', { concurren
               ...input, direction: 'close', ok: true, marketKey: 'apyusd-usdc', loanSymbol: 'USDC', loanDecimals: 6,
               vaultAddress: bound.vaultAddress, vaultCollateralRaw: ps.collateral, vaultBorrowSharesRaw: ps.borrowShares,
               closeAll: false, forceCloseShortOnly: false, positionId: input.positionId ?? null,
+              closeSnapshot: 'a'.repeat(64),
               resolvedWithdrawApyRaw: (base * BigInt(input.closeRatioPct) / 100n).toString(),
               resolvedRepayShares: '25400000000000000001', quotedAt: Date.now(), blockers: [], warnings: [],
             };
@@ -481,6 +482,8 @@ describe('Apyx 一键部署与自动生成热钱包浏览器验收', { concurren
       assert.equal(writes.length, 1);
       assert.equal(writes[0].withdrawApyRaw, size === viewport ? '50000000000000000001' : '35000000000000000003');
       assert.equal(writes[0].repayShares, '25400000000000000001');
+      assert.equal(writes[0].expectedCloseSnapshot, 'a'.repeat(64));
+      assert.equal(writes[0].closeRatioPct, size === viewport ? 25 : 50);
       assert.equal(writes[0].positionId, size === viewport ? undefined : 'pos-247');
       assert.equal(writes[0].confirmWallet, bound.vaultAddress);
       assert.equal(writes[0].expectedSessionId, state.sessionId);

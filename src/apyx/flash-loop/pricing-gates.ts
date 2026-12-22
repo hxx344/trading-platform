@@ -13,6 +13,7 @@ import type { FlashLoopMode, FlashLoopRouterPreference, FlashLoopSizingPlan } fr
 import { flashLoopExpectedOwner, flashLoopMarketId } from '../flash-loop-wallet.ts';
 import type { FlashLoopOnchainStatus } from '../flash-loop-wallet.ts';
 import type { ApyxSnapshotView } from '../model.ts';
+import { closePreviewContext, closePreviewSnapshot } from './close-preview.ts';
 import type { FlashLoopEngineHost } from './context.ts';
 import { reduceRiskBlockingTxs } from './exit-keeper.ts';
 import { cumulativeUnwindForCollateral, partialSaleRemainder } from './receipt-events.ts';
@@ -1076,6 +1077,7 @@ export async function liveTestPreview(
   const blockers: string[] = [];
   const warnings: string[] = [];
 
+  const ratioContext = direction === 'close' && raw.closeRatioPct != null ? closePreviewContext(eng) : null;
   // P1-1：纯只读采集最新链上快照，严禁改写 eng.onchainStatus / eng.onchainError / eng.lastWalletPollAt / eng.vaultSeenHeight
   let oc: FlashLoopOnchainStatus | null = null;
   let ocErr: string | null = null;
@@ -2152,10 +2154,20 @@ export async function liveTestPreview(
     warning: unwindWarning,
   };
 
+  let closeSnapshot: string | null = null;
+  if (ratioContext && closeRatioPct !== null && closeRatioPct < 100 && blockers.length === 0) {
+    if (ratioContext === closePreviewContext(eng) && resolvedWithdrawApy !== null && resolvedRepayShares !== null) {
+      closeSnapshot = closePreviewSnapshot(ratioContext, marketOc, {
+        closeRatioPct, positionId: posId, routerPreference, withdrawApy: resolvedWithdrawApy, repayShares: resolvedRepayShares,
+      });
+    }
+    if (!closeSnapshot) pushUniqueMsg(blockers, '平仓预检期间金库、会话或持仓已变化，请刷新后重新预检');
+  }
   return {
     ok: blockers.length === 0,
     direction: 'close',
     ...baseFields,
+    ...(closeSnapshot ? { closeSnapshot } : {}),
     closeAll: effectiveCloseAll,
     positionId: targetPos?.id ?? posId,
     closeRatioPct,

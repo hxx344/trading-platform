@@ -4007,6 +4007,7 @@ test('主网实盘开平仓试单表单门禁、小额格式化与确认文案�
     closeAll: false,
     positionId: 'pos-live-1',
     closeRatioPct: 50,
+    closeSnapshot: 'f'.repeat(64),
     forceCloseShortOnly: false,
     targetPositionIds: ['pos-live-1'],
     resolvedWithdrawApyRaw: (40n * 10n ** 18n).toString(),
@@ -4077,6 +4078,7 @@ test('主网实盘开平仓试单表单门禁、小额格式化与确认文案�
   for (const delta of [
     { vaultCollateralRaw: '160000000000000000000' }, { vaultBorrowSharesRaw: '75000000000001' },
     { vaultAddress: 'other' }, { positionId: null }, { closeRatioPct: 25 },
+    { closeSnapshot: undefined }, { closeSnapshot: 'invalid' },
     { resolvedWithdrawApyRaw: '40000000000000000001' }, { resolvedRepayShares: '75000000000001' },
     { resolvedRepayShares: '-1' }, { resolvedRepayShares: null },
   ]) assert.equal(matchesClosePreview(closeState, intent, { ...closePreviewMock, ...delta }), false);

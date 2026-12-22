@@ -14,6 +14,7 @@ import { computeSellPrice1e8, maxBorrowForCollateral, morphoLtvBps, resolveFlash
 import type { FlashLoopMode, FlashLoopRouterPreference } from '../flash-loop-types.ts';
 import { DEFAULT_EMERGENCY_MAX_GAS_GWEI, flashLoopExpectedCodeHash, flashLoopExpectedOwner, flashLoopIdentityPrivateKey, flashLoopMarketId, flashLoopOperatorAddress, flashLoopVaultAddress, planFlashLoopOperatorTx, signFlashLoopOperatorTx } from '../flash-loop-wallet.ts';
 import type { FlashLoopWalletFile } from '../flash-loop-wallet.ts';
+import { closePreviewContext, closePreviewSnapshot } from './close-preview.ts';
 import type { FlashLoopEngineHost } from './context.ts';
 import { pendingLoopEvidence } from './receipt-events.ts';
 import { EXPIRED_DEADLINE_BYPASS_MARGIN_BLOCKS, KEEPER_ALERT_COOLDOWN_MS, KEEPER_LOCAL_FAIL_BACKOFF_MS, MAX_KEEPER_CONSECUTIVE_REVERTS, PREVIEW_DUMMY_OPERATOR, PREVIEW_DUMMY_VAULT, ZERO_ADDR_LOWER, buildLocalCurvePoolBundle, clampPriorityFeeForCap, serializeCandidate } from './types.ts';
@@ -827,6 +828,7 @@ export async function executeDeLoopInternal(eng: FlashLoopEngineHost, params: {
   closeAll: boolean;
   repaySharesOverride?: bigint;
   withdrawApyOverride?: bigint;
+  ratioPreview?: { closeRatioPct: number; snapshot: string };
   /** P0 #2：按真实路由报价计算还债份额，把卖出所得全部用于还债并严验严格降 LTV（严禁推高 LTV 或触发 TotalLtvExceeded）。 */
   repayFromSwapProceeds?: boolean;
   /** P0 #1：可选平仓后投影 LTV 硬约束（休市路径要求平后投影 LTV 严格低于 offHoursSafeLtvPct）。 */
@@ -976,6 +978,17 @@ export async function executeDeLoopInternal(eng: FlashLoopEngineHost, params: {
         throw new ContractError(409, 'no_position', '当前无可平仓的循环贷抵押仓位');
       }
 
+      const verifyRatioPreview = (current: typeof marketOc) => {
+        if (!params.ratioPreview) return;
+        const actual = closePreviewSnapshot(closePreviewContext(eng), current, {
+          closeRatioPct: params.ratioPreview.closeRatioPct,
+          positionId: params.positionId, routerPreference: params.routerPreference, withdrawApy, repayShares,
+        });
+        if (effectiveMode !== 'live' || actual !== params.ratioPreview.snapshot) {
+          throw new ContractError(409, 'close_preview_changed', '比例平仓预检与当前金库、持仓或交易参数不一致，请重新预检');
+        }
+      };
+      verifyRatioPreview(marketOc);
       if (withdrawApy <= 0n) {
         throw new ContractError(409, 'zero_collateral', '可撤回的 apyUSD 抵押品数量为零');
       }
@@ -1396,6 +1409,17 @@ export async function executeDeLoopInternal(eng: FlashLoopEngineHost, params: {
         throw new ContractError(409, 'block_advanced', `平仓规划期间区块已推进至 #${plan.blockNumber}，已达截止块 #${deadlineBlock}，中止防无效打包`);
       }
 
+      if (params.ratioPreview) {
+        // /state 只展示缓存。报价和模拟也可能跨块，在最后一次网络等待后复核原比例意图。
+        const fresh = await eng.readWalletOnchainSnapshotReadOnly(params.signal);
+        if (!fresh.status || fresh.error || fresh.status.error || fresh.status.blockNumber < plan.blockNumber) {
+          throw new ContractError(502, 'rpc_unavailable', '签名前无法核对最新比例平仓快照，请重新预检');
+        }
+        if (fresh.status.blockNumber >= Number(deadlineBlock)) {
+          throw new ContractError(409, 'block_advanced', '复核期间已达截止块，取消比例平仓');
+        }
+        verifyRatioPreview(fresh.status);
+      }
       // P0-1 / P0-3 / P1-B（L207 / L202 / L089 / 红线 #4）：平仓规划网络 await 完成后、签名前同步复核磁盘热钱包、运行态与安全校验
       if (eng.closed || eng.draining || params.signal.aborted) {
         throw new ContractError(409, 'engine_stopped', '服务正在停机或请求已中止，取消本次实盘平仓签名');

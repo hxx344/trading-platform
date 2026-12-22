@@ -626,7 +626,7 @@ export function apyxHttp(apyx: ApyxViews | undefined): ModuleHttp {
         const body = exactKeys(
           await request.readJson(),
           ['requestId', 'confirmWallet'],
-          ['expectedSessionId', 'positionId', 'closeAll', 'repayShares', 'withdrawApy', 'withdrawApyRaw', 'routerPreference', 'forceCloseShortOnly'],
+          ['expectedSessionId', 'positionId', 'closeAll', 'repayShares', 'withdrawApy', 'withdrawApyRaw', 'routerPreference', 'forceCloseShortOnly', 'closeRatioPct', 'expectedCloseSnapshot'],
         );
         return ok(await fl.manualDeLoop({
           requestId: requireRequestId(body.requestId),
@@ -637,6 +637,8 @@ export function apyxHttp(apyx: ApyxViews | undefined): ModuleHttp {
           repayShares: body.repayShares,
           withdrawApy: body.withdrawApy,
           withdrawApyRaw: body.withdrawApyRaw,
+          closeRatioPct: body.closeRatioPct,
+          expectedCloseSnapshot: body.expectedCloseSnapshot,
           routerPreference: body.routerPreference,
           forceCloseShortOnly: body.forceCloseShortOnly,
         }, sessionId));

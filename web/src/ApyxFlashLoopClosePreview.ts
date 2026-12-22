@@ -64,6 +64,7 @@ export function matchesClosePreview(
       && BigInt(intent.customRepayShares).toString() === preview.resolvedRepayShares;
   }
   if (!ratio) return true;
+  if (typeof preview.closeSnapshot !== 'string' || !/^[0-9a-f]{64}$/.test(preview.closeSnapshot)) return false;
 
   // 与 pricing-gates.ts 同口径，按指定仓剩余抵押与整库抵押的较小值求比例，最少撤回一个原始单位。
   let base = BigInt(collateral);

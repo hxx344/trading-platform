@@ -485,6 +485,7 @@ export class ApyxFlashLoopEngine {
     closeAll: boolean;
     repaySharesOverride?: bigint;
     withdrawApyOverride?: bigint;
+    ratioPreview?: { closeRatioPct: number; snapshot: string };
     /** P0 #2：按真实路由报价计算还债份额，把卖出所得全部用于还债并严验严格降 LTV（严禁推高 LTV 或触发 TotalLtvExceeded）。 */
     repayFromSwapProceeds?: boolean;
     /** P0 #1：可选平仓后投影 LTV 硬约束（休市路径要求平后投影 LTV 严格低于 offHoursSafeLtvPct）。 */
@@ -600,6 +601,8 @@ export class ApyxFlashLoopEngine {
     repayShares?: unknown;
     withdrawApy?: unknown;
     withdrawApyRaw?: unknown;
+    closeRatioPct?: unknown;
+    expectedCloseSnapshot?: unknown;
     routerPreference?: unknown;
     forceCloseShortOnly?: unknown;
   }, subject: string) => self.manualDeLoop(input, subject),
@@ -774,6 +777,7 @@ export class ApyxFlashLoopEngine {
     closeAll: boolean;
     repaySharesOverride?: bigint;
     withdrawApyOverride?: bigint;
+    ratioPreview?: { closeRatioPct: number; snapshot: string };
     /** P0 #2：按真实路由报价计算还债份额，把卖出所得全部用于还债并严验严格降 LTV（严禁推高 LTV 或触发 TotalLtvExceeded）。 */
     repayFromSwapProceeds?: boolean;
     /** P0 #1：可选平仓后投影 LTV 硬约束（休市路径要求平后投影 LTV 严格低于 offHoursSafeLtvPct）。 */
@@ -903,6 +907,8 @@ export class ApyxFlashLoopEngine {
     repayShares?: unknown;
     withdrawApy?: unknown;
     withdrawApyRaw?: unknown;
+    closeRatioPct?: unknown;
+    expectedCloseSnapshot?: unknown;
     routerPreference?: unknown;
     forceCloseShortOnly?: unknown;
   }, subject: string): Promise<FlashLoopStateView> { return fn_manualDeLoop(this.eng, input, subject); }

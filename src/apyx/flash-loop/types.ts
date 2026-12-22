@@ -419,6 +419,7 @@ export interface FlashLoopLiveTestPreview {
   closeAll?: boolean;
   positionId?: string | null;
   closeRatioPct?: number | null;
+  closeSnapshot?: string | null;
   forceCloseShortOnly?: boolean;
   targetPositionIds?: string[];
   resolvedWithdrawApyRaw?: string | null;

@@ -18338,13 +18338,54 @@ test('主网小额实盘试单完整闭环（stopped+observe 冷启动 → 预�
       // 4) 按预检解析出的精确参数执行 50% 部分平仓
       const partWithdraw = BigInt(close50Preview.resolvedWithdrawApyRaw!);
       const partShares = BigInt(close50Preview.resolvedRepayShares!);
-      await engine.manualDeLoop({
-        requestId: 'lt-close-50',
+      assert.match(close50Preview.closeSnapshot ?? '', /^[0-9a-f]{64}$/);
+      const ratioRequest = {
         confirmWallet: VAULT_ADDR,
+        closeRatioPct: 50,
+        expectedCloseSnapshot: close50Preview.closeSnapshot,
         withdrawApyRaw: partWithdraw.toString(),
         repayShares: partShares.toString(),
         routerPreference: 'pendle',
-      }, 'sess-lt');
+      };
+      const callsBeforeClose = builderCalls.length;
+      const expectRejected = async (id: string, change = {}, code = 'close_preview_changed') => {
+        await assert.rejects(
+          () => engine.manualDeLoop({ ...ratioRequest, requestId: id, ...change }, 'sess-lt'),
+          (error: unknown) => error instanceof ContractError && error.code === code,
+        );
+        assert.equal(engine.store.listPendingExecTxs('live').length, 0);
+        assert.equal(builderCalls.length, callsBeforeClose);
+        assert.equal(engine.store.getPosition(livePos.id)?.status, 'hedged');
+      };
+      await expectRejected('lt-close-no-preview', { expectedCloseSnapshot: undefined }, 'invalid_close_preview');
+      await expectRejected('lt-close-no-ratio', { closeRatioPct: undefined }, 'invalid_close_preview');
+      await expectRejected('lt-close-ratio-changed', { closeRatioPct: 25 });
+      await expectRejected('lt-close-withdraw-changed', { withdrawApyRaw: (partWithdraw - 1n).toString() });
+      await expectRejected('lt-close-repay-changed', { repayShares: (partShares - 1n).toString() });
+      await expectRejected('lt-close-position-changed', { positionId: livePos.id });
+      // #247：GET /state 仍为旧缓存，只有执行器强制刷新才能发现抵押翻倍或借债份额变化。
+      chain.collateralApy = openColRaw * 2n;
+      assert.equal(engine.stateView().wallet.onchain?.positionState?.collateral, openColRaw.toString());
+      await expectRejected('lt-close-collateral-changed');
+      chain.collateralApy = openColRaw;
+      chain.borrowShares += 1n;
+      await expectRejected('lt-close-vault-shares-changed');
+      chain.borrowShares = openSharesRaw;
+      engine.store.updatePosition({ ...livePos, borrowSharesRaw: (openSharesRaw + 1n).toString() });
+      await expectRejected('lt-close-position-shares-changed');
+      engine.store.updatePosition(livePos);
+      // 首次强刷匹配，模拟期间链上变化或 RPC 不可读仍须在签名前拒绝。
+      chain.onEstimateGas = () => { chain.borrowShares += 1n; };
+      await expectRejected('lt-close-estimate-changed');
+      chain.borrowShares = openSharesRaw;
+      chain.onEstimateGas = () => { chain.failRpc = true; };
+      await expectRejected('lt-close-estimate-rpc', {}, 'rpc_unavailable');
+      chain.failRpc = false;
+      chain.onEstimateGas = undefined;
+      await engine.manualDeLoop({ requestId: 'lt-close-50', ...ratioRequest }, 'sess-lt');
+      const callsAfterClose = builderCalls.length;
+      await engine.manualDeLoop({ requestId: 'lt-close-50', ...ratioRequest }, 'sess-lt');
+      assert.equal(builderCalls.length, callsAfterClose);
       const partTx = engine.store.listPendingExecTxs('live').find(t => t.kind === 'deloop')!;
       assert.ok(partTx, '50% 部分平仓应落盘在途 live deloop tx');
       const partRepayAssets = (openFlashRaw * partShares + openSharesRaw - 1n) / openSharesRaw;
@@ -19217,6 +19258,43 @@ test('HTTP routes: /api/apyx/flash-loop/live-test/preview 与 /live-test/open �
     assert.equal(prevCloseJson.ok, false); // 无持仓应明确给出 blocker
     assert.ok(prevCloseJson.blockers.length > 0);
     assert.equal(fl.stateView().latestQuote, null);
+
+    // #247：真实路由仍只显示缓存的 100，确认 25% 时强刷已变成 200，不得降级成固定数量提交。
+    const refresh = () => (fl as unknown as { refreshWalletOnchainState(s: AbortSignal, force: boolean): Promise<boolean> })
+      .refreshWalletOnchainState(new AbortController().signal, true);
+    const before = { collateralApy: chain.collateralApy, borrowShares: chain.borrowShares, debtUsdc: chain.debtUsdc, ltvBps: chain.ltvBps };
+    chain.collateralApy = 100n * 10n ** 18n;
+    chain.borrowShares = 50n * 10n ** 12n;
+    chain.debtUsdc = 50n * 10n ** 6n;
+    chain.ltvBps = 3_483n;
+    assert.equal(await refresh(), true);
+    const preflight = await fetch(`${base}/api/apyx/flash-loop/live-test/preview`, {
+      method: 'POST', headers: sesHeaders,
+      body: JSON.stringify({ direction: 'close', closeRatioPct: 25, routerPreference: 'pendle' }),
+    });
+    assert.equal(preflight.status, 200);
+    const preview = await preflight.json() as { closeSnapshot: string; resolvedWithdrawApyRaw: string; resolvedRepayShares: string };
+    assert.match(preview.closeSnapshot, /^[0-9a-f]{64}$/);
+    assert.equal(preview.resolvedWithdrawApyRaw, (25n * 10n ** 18n).toString());
+    chain.collateralApy *= 2n;
+    const cached = await fetch(`${base}/api/apyx/flash-loop/state`, { headers: sesHeaders });
+    assert.equal(cached.status, 200);
+    const cachedState = await cached.json() as ReturnType<typeof fl.stateView>;
+    assert.equal(cachedState.wallet.onchain?.positionState?.collateral, (100n * 10n ** 18n).toString());
+    const rejected = await fetch(`${base}/api/trade-requests/v1/write/apyx/flash-loop/deloop`, {
+      method: 'POST', headers: sesHeaders,
+      body: JSON.stringify({
+        requestId: '77777777-7777-4777-8777-777777777247', confirmWallet: VAULT_ADDR,
+        closeRatioPct: 25, expectedCloseSnapshot: preview.closeSnapshot, routerPreference: 'pendle',
+        withdrawApyRaw: preview.resolvedWithdrawApyRaw, repayShares: preview.resolvedRepayShares,
+      }),
+    });
+    assert.equal(rejected.status, 409);
+    assert.match(await rejected.text(), /close_preview_changed/);
+    assert.equal(builderCalls.length, 0);
+    assert.equal(fl.store.listPendingExecTxs('live').length, 0);
+    Object.assign(chain, before);
+    assert.equal(await refresh(), true);
 
     // 5) POST /live-test/open 幂等重放 + request_reused 409 + apyxTradeRequests fl-live-test-open 回执
     const openReqId = '77777777-7777-4777-8777-777777777702';

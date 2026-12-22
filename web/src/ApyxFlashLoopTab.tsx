@@ -1305,6 +1305,8 @@ export function ApyxFlashLoopTab({
           if (isRatioMode) {
             return {
               ...base,
+              closeRatioPct: preview.closeRatioPct,
+              expectedCloseSnapshot: preview.closeSnapshot,
               withdrawApyRaw: sendWithdrawApyRaw,
               repayShares: sendRepayShares,
               routerPreference: liveTestCloseRouter,

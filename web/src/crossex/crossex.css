@@ -22,6 +22,8 @@
 .cx-adl-pill-safe{background:var(--emerald-soft);border-color:var(--emerald-border);color:var(--emerald)}
 .cx-adl-pill-warn{background:var(--warning-soft);border-color:var(--warning-border);color:var(--warning)}
 .cx-adl-pill-danger{background:var(--error-soft);border-color:var(--error-border);color:var(--error)}
+.cx-adl-pill-recover{background:var(--warning-soft);border-color:var(--warning-border);color:var(--warning)}
+.cx-adl-incident{display:flex;flex-wrap:wrap;align-items:center;gap:var(--space-xs) var(--space-sm)}
 .cx-desk .button{border-radius:var(--radius-md)}
 .cx-desk .button.secondary{background:transparent;border-color:var(--surface-5)}
 .cx-desk .button.secondary:hover:not(:disabled){background:var(--surface-hover)}

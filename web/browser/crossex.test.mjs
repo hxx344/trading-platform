@@ -87,15 +87,17 @@ async function tradingSite(t, leverage = { GATE: '25', BINANCE: '20', OKX: '12' 
         const gate = applyFunding(quote('GATE', at));
         gate.rule.supportRpi = flags.supportRpi === true;
         if (fresh && flags.previewAsk) gate.ask = gate.asks[0][0] = flags.previewAsk;
-        return { gate, short: applyFunding(quote(short, at - (flags.stale ? 8000 : 0))) };
+        const shortQ = applyFunding(quote(short, at - (flags.stale ? 8000 : 0)));
+        if (flags.wideSpread) { shortQ.ask = '10.5'; shortQ.asks = [['10.5', '100000']]; }
+        return { gate, short: shortQ };
       }, ...(flags.readPair ? {} : {}), readPair: async (pair) => {
         if (flags.readPair) return flags.readPair(pair);
         const at = Date.now();
         const mk = (leg, px) => ({
           ...quote(leg.venue, at),
           symbol: leg.symbol,
-          bid: px, ask: px, mark: px,
-          bids: [[px, '100000']], asks: [[px, '100000']],
+          bid: px, ask: flags.wideSpread ? '10.5' : (Number(px) + 0.01).toFixed(2), mark: px,
+          bids: [[px, '100000']], asks: [[flags.wideSpread ? '10.5' : (Number(px) + 0.01).toFixed(2), '100000']],
           rule: {
             min: '0.1', step: '0.1', minNotional: '5', tick: '0.01', maxLimit: '100000', maxMarket: '40000',
             defaultLeverage: '5', supportRpi: leg.venue === 'GATE', supportCross: leg.venue !== 'HYPERLIQUID',
@@ -114,6 +116,7 @@ async function tradingSite(t, leverage = { GATE: '25', BINANCE: '20', OKX: '12' 
           return { symbol, highest: symbol.startsWith('GATE'), exchange: '1', internal: '5' };
         },
         async adlOrders() { return flags.adlEvents ?? []; },
+        async adlDetail(id) { return (flags.adlEvents ?? []).find(e => e.id === id) ?? null; },
         async adlAccount() {
           return { account: await this.account(), positions: Object.fromEntries(['GATE', 'BINANCE'].map(v =>
             [v + '_FUTURE_KORU_USDT', { identity: v, updated: Date.now() }])) };
@@ -3399,11 +3402,12 @@ test('CrossEx ADL 逐腿排名、实盘授权、停用和异常提醒，1280 / 3
   await page.setViewportSize(mobile);
   await layout(page, 'adl-rank-error-390');
   await page.setViewportSize(viewport);
-  await panel.getByText(/拆批 reduce_only 市价单，不回落限价/).waitFor();
+  await panel.getByText(/自适应拆批 reduce_only 市价单，不回落限价/).waitFor();
   assert.equal(await panel.locator('[style]').count(), 0);
   await button('开启 ADL 自动只减').click();
-  await page.locator('#tp-dialog-message').getByText(/不回落限价单/).waitFor();
-  await page.locator('#tp-dialog-message').getByText(/10,000 USD/).waitFor();
+  await page.locator('#tp-dialog-message').getByText(/不回落限价/).waitFor();
+  await page.locator('#tp-dialog-message').getByText(/25,000 USD/).waitFor();
+  await page.locator('#tp-dialog-message').getByText(/30 批/).waitFor();
   await button('确认开启实盘保护').click();
   await button('停用 ADL 自动只减').waitFor();
   assert.equal((await service.state('BINANCE')).adl.enabled, true);
@@ -3418,18 +3422,49 @@ test('CrossEx ADL 逐腿排名、实盘授权、停用和异常提醒，1280 / 3
   await button('停用 ADL 自动只减').click();
   await button('确认停用').click();
   await button('开启 ADL 自动只减').waitFor();
+  // 验证自动恢复中状态徽标与进度（点差临时超限），1280 / 390 无横向溢出、零内联样式
+  await page.setViewportSize(viewport);
+  await button('开启 ADL 自动只减').click();
+  await button('确认开启实盘保护').click();
+  await button('停用 ADL 自动只减').waitFor();
+  flags.wideSpread = true;
+  positions.GATE = '980';
+  flags.adlEvents = [{ id: '92210', created: Date.now(), at: Date.now(), symbol: 'GATE_FUTURE_KORU_USDT', side: 'SELL', filled: '20' }];
+  await service.pollAdl();
+  await service.tick();
+  await panel.getByText(/自动恢复中 · 等待盘口恢复/).waitFor();
+  await panel.getByText(/恢复 \d+ \/ 40 次/).waitFor();
+  await layout(page, 'adl-recovering-1280');
+  await page.setViewportSize(mobile);
+  await layout(page, 'adl-recovering-390');
+  assert.equal(orders.length, 2);
+  // 恢复正常盘口后完成自动续减并核清两腿持仓，再验证硬停态（未授权冲突 / 人工接管徽标）
+  flags.wideSpread = false;
+  await service.tick();
+  for (let i = 0; i < 10 && (await service.state('BINANCE')).adl.incident?.status === 'checking'; i++) {
+    await page.waitForTimeout(300);
+    await service.tick();
+  }
+  assert.equal((await service.state('BINANCE')).adl.incident?.status, 'done');
+  assert.equal(orders.length, 3);
+  await panel.getByText(/已核实对侧/).waitFor();
+  await page.setViewportSize(viewport);
+  await button('停用 ADL 自动只减').click();
+  await button('确认停用').click();
+  await button('开启 ADL 自动只减').waitFor();
   const auto = page.locator('.cx-rebalance-actions input[type="checkbox"]');
   await auto.click();
   await button('确认开启自动调仓').click();
   await page.locator('.cx-rebalance-actions input:checked').waitFor();
   assert.equal((await service.state('BINANCE')).rebalance.config.enabled, true);
   positions.GATE = '975';
-  flags.adlEvents = [{ id: '92211', created: Date.now(), at: Date.now(), symbol: 'GATE_FUTURE_KORU_USDT', side: 'SELL', filled: '25' }];
+  flags.adlEvents = [...flags.adlEvents, { id: '92211', created: Date.now(), at: Date.now(), symbol: 'GATE_FUTURE_KORU_USDT', side: 'SELL', filled: '5' }];
   await service.pollAdl();
-  await panel.getByText(/减仓 25（拆批市价只减）/).waitFor();
+  await panel.getByText(/已硬停需人工/).waitFor();
+  await panel.getByText(/减仓 5（拆批市价只减）/).waitFor();
   assert.equal(await auto.isChecked(), false);
   assert.equal(await page.getByText(/已开启自动调仓/).count(), 0);
-  assert.equal(orders.length, 2);
+  assert.equal(orders.length, 3);
   await layout(page, 'adl-390');
   if (process.env.TP_CROSSEX_SCREENSHOTS) await panel.screenshot({ path: 'output/playwright/adl-panel-390.png' });
 });

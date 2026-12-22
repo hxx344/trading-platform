@@ -864,36 +864,71 @@ function finalizePendingDraft(draft: Ledger, pending: RebalancePending, order: O
     const totalReduced = new D(priorReduced).plus(order.filled).toFixed();
     const batches = priorBatches + 1;
     const armed = Boolean(adl.arm);
-    const hasConcurrentAdl = adl.incident.message.includes('又发现 ADL');
+    const hasConcurrentAdl = adl.incident.message.includes('又发现 ADL') || adl.incident.stopReason === 'double-adl';
     const forbidden = order.rejectionCode === 'RISK_CHECK_MARKET_FORBIDDEN';
-    adl.fillAt = order.at;
+    const prevRec = adl.recovery;
+    if (filled.gt(0)) {
+      adl.fillAt = order.at;
+    }
     adl.reducedTotal = totalReduced;
     adl.batchesDone = batches;
     adl.incident.reduced = totalReduced;
     adl.incident.batches = batches;
     delete adl.incident.currentBatchQty;
-    adl.incident.status = 'review';
     if (forbidden) {
+      adl.incident.status = 'review';
       adl.incident.stopReason = 'unsupported';
       adl.incident.message = '当前合约或账户禁止市价只减委托，已停批未回落限价，请人工核对';
-      delete adl.arm;
-    } else if (filled.isZero() || !full) {
-      adl.incident.stopReason = 'partial';
-      if (!hasConcurrentAdl) {
-        adl.incident.message = filled.isZero()
-          ? '本批市价保护单零成交，已停批，请人工处理剩余敞口'
-          : '本批市价保护单部分成交，已停批，请人工处理剩余敞口';
-      }
+      delete adl.incident.phase;
+      delete adl.incident.nextRetryAt;
+      delete adl.incident.lastRetryReason;
       delete adl.arm;
     } else if (keepArmForAdl && armed && !hasConcurrentAdl) {
-      adl.incident.message = `第 ${batches} 批市价保护单已成交，正在复核双腿实仓`;
+      adl.incident.status = 'checking';
+      delete adl.incident.stopReason;
+      const rec = adl.recovery = {
+        phase: 'waiting-lag' as const,
+        totalRecoveries: prevRec?.totalRecoveries ?? 0,
+        transientStreak: prevRec?.transientStreak ?? 0,
+        lagStreak: prevRec?.lagStreak ?? 0,
+        zeroFillStreak: prevRec?.zeroFillStreak ?? 0,
+        partialStreak: prevRec?.partialStreak ?? 0,
+        restarts: prevRec?.restarts ?? 0,
+        lastHeartbeatAt: now,
+        postCheckRequired: true,
+        lastOrderAt: order.at,
+        ...(filled.gt(0) ? { lastFilledAt: order.at } : prevRec?.lastFilledAt !== undefined ? { lastFilledAt: prevRec.lastFilledAt } : {}),
+        ...(filled.gt(0) && sym ? { lastBatchBaseOwned: pending.baseOwned, lastBatchTargetSymbol: sym } : {}),
+        lastBatchOutcome: filled.isZero() ? 'zero' : !full ? 'partial' : 'full',
+        lastBatchFilled: order.filled,
+        ...(prevRec?.restartPendingVerify ? { restartPendingVerify: true } : {}),
+      };
+      adl.incident.phase = rec.phase;
+      adl.incident.message = filled.isZero()
+        ? `第 ${batches} 批市价保护单零成交已核清，正在复核双腿实仓后等待续减`
+        : !full
+          ? `第 ${batches} 批市价保护单部分成交（${order.filled}），正在复核双腿实仓后续减`
+          : `第 ${batches} 批市价保护单已成交，正在复核双腿实仓`;
     } else {
-      if (!hasConcurrentAdl) {
-        adl.incident.message = keepArmForAdl && !armed
-          ? `第 ${batches} 批市价保护单已核清（授权已撤，不再自动续发），请核对双腿实仓与剩余敞口`
-          : `第 ${batches} 批市价保护单已核清（不再自动续发），请核对双腿实仓与剩余敞口`;
+      adl.incident.status = 'review';
+      delete adl.incident.phase;
+      delete adl.incident.nextRetryAt;
+      delete adl.incident.lastRetryReason;
+      if (filled.isZero() || !full) {
+        adl.incident.stopReason = hasConcurrentAdl ? (adl.incident.stopReason ?? 'conflict') : 'partial';
+        if (!hasConcurrentAdl) {
+          adl.incident.message = filled.isZero()
+            ? '本批市价保护单零成交，已停批，请人工处理剩余敞口'
+            : '本批市价保护单部分成交，已停批，请人工处理剩余敞口';
+        }
+      } else {
+        if (!hasConcurrentAdl) {
+          adl.incident.message = keepArmForAdl && !armed
+            ? `第 ${batches} 批市价保护单已核清（授权已撤，不再自动续发），请核对双腿实仓与剩余敞口`
+            : `第 ${batches} 批市价保护单已核清（不再自动续发），请核对双腿实仓与剩余敞口`;
+        }
+        adl.incident.stopReason = hasConcurrentAdl ? (adl.incident.stopReason ?? 'conflict') : (adl.incident.stopReason ?? 'manual-reconcile');
       }
-      adl.incident.stopReason = hasConcurrentAdl ? 'conflict' : (adl.incident.stopReason ?? 'manual-reconcile');
       delete adl.arm;
     }
     reb.lastResult = { at: now, status: 'partial', message: adl.incident.message, orderId: order.id,
@@ -988,6 +1023,9 @@ export async function resolvePendingRebalance(runtime: Runtime, opts?: { keepArm
     if (order.terminal) {
       const beforeOwned = ownedSymbolMap(book.state.owned, book.state.ownedBySymbol);
       book.update(s => finalizePendingDraft(s, latest, order, now(), Boolean(latest.auto), Boolean(opts?.keepArmForAdl)));
+      if (latest.adlOrderId && opts?.keepArmForAdl && book.state.adl?.incident?.status === 'checking' && book.state.adl.arm) {
+        return `已核清调仓委托 ${order.id}（成交 ${order.filled}），交由 ADL 复核实仓`;
+      }
       const acc = await readAccountAfterGenericSettled(runtime, api, [{ order, settledAt: now() }], beforeOwned);
       requireOwned(book.state, acc, now());
       if (!latest.adlOrderId && (koreaPair(latest.pair) || latest.pair.navQtyRatio) && new D(order.filled).gt(0)) {

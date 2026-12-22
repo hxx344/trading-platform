@@ -440,6 +440,9 @@ export interface AdlSnapshot {
   account: Account;
   positions: Record<string, { identity: string; updated: number }>;
 }
+export type AdlPhase =
+  | 'verifying' | 'waiting-book' | 'waiting-lag'
+  | 'reconciling-pending' | 'restarting' | 'merging';
 export interface AdlView {
   enabled: boolean;
   checkedAt: number | null;
@@ -451,6 +454,8 @@ export interface AdlView {
     symbol: string; at: number; qty: string; status: 'checking' | 'pending' | 'review' | 'done';
     message: string; target?: string; requested?: string; reduced?: string;
     orderType?: 'MARKET'; batches?: number; maxBatches?: number; currentBatchQty?: string; stopReason?: string;
+    phase?: AdlPhase; retryCount?: number; maxRetries?: number; nextRetryAt?: number;
+    mergedEvents?: number; lastRetryReason?: string; notionalCapUsd?: string;
   };
 }
 export interface CrossExClient {

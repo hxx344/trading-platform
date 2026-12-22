@@ -5,7 +5,7 @@ import { routineMaker, taskPercent, verifiedLeverageNotice } from '../src/crosse
 import { compareDepth, evaluatePricing } from '../../src/crossex/pricing.ts';
 import { displayBook, newestChange, rememberWithdrawals } from '../src/crossex/use-crossex-books.ts';
 import {
-  activePairOfDraft, adlRankView, adlStopReasonLabel, koruQuote, allUnsettledConflicted, availableToClose, balanceBarrier, canArchiveMissing, canHandoffConflict, canSettleLeverage,
+  activePairOfDraft, adlPhaseLabel, adlRankView, adlStopReasonLabel, koruQuote, allUnsettledConflicted, availableToClose, balanceBarrier, canArchiveMissing, canHandoffConflict, canSettleLeverage,
   checkRebalanceConfirmDrift, checkRemainingMargin, classifyRiskLevel, closeSwitchPatch, computeRemainingMargin, conflictResolveBarrier, confirmedRefusal, confirmMode, costTone,
   costUnavailableText, credentialsInputError, DEFAULT_DRAFT, estimateAmountDisplay, estimateDraftBatchUsd, estimateOpeningMargin, formatDecimal, formatFee, formatFeeSummary, formatFundingCountdown,
   formatMarginRate, gateRiskPct, historyModeLabel, historyPagePath, inferGateAvgPrice, legFundingInfo, leverageDraft, marginLegLabels, matchedBase, modeLabel,
@@ -1990,12 +1990,26 @@ test('adlStopReasonLabel 与禁止市价单拒绝文案映射覆盖全部熔断�
   assert.equal(adlStopReasonLabel('notional-cap'), '单批名义超限');
   assert.equal(adlStopReasonLabel('max-batches'), '已达最大批数');
   assert.equal(adlStopReasonLabel('timeout'), '超时停批');
-  assert.equal(adlStopReasonLabel('partial'), '部分/零成交停批');
+  assert.equal(adlStopReasonLabel('partial'), '部分成交达上限');
+  assert.equal(adlStopReasonLabel('zero-fill'), '零成交达上限');
+  assert.equal(adlStopReasonLabel('double-adl'), '双侧 ADL 冲突');
+  assert.equal(adlStopReasonLabel('lag-timeout'), '实仓快照滞后超限');
+  assert.equal(adlStopReasonLabel('transient-exhausted'), '自动恢复次数耗尽');
+  assert.equal(adlStopReasonLabel('restart-limit'), '重启续接超限');
+  assert.equal(adlStopReasonLabel('pre-send-limit'), '临发拦截超限');
   assert.equal(adlStopReasonLabel('cap'), '已达事件上限');
   assert.equal(adlStopReasonLabel('zero-gap'), '剩余缺口已归零');
   assert.equal(adlStopReasonLabel('book'), '盘口不可用');
   assert.equal(adlStopReasonLabel('stale-mark'), '标记价或汇率过期');
   assert.equal(adlStopReasonLabel('conflict'), '原单或持仓冲突');
   assert.equal(adlStopReasonLabel('manual-reconcile'), '核清后已停批');
+  assert.equal(adlPhaseLabel(undefined), null);
+  assert.equal(adlPhaseLabel('unknown'), null);
+  assert.equal(adlPhaseLabel('verifying'), '核实中');
+  assert.equal(adlPhaseLabel('waiting-book'), '等待盘口恢复');
+  assert.equal(adlPhaseLabel('waiting-lag'), '等待实仓更新');
+  assert.equal(adlPhaseLabel('reconciling-pending'), '核对在途原单');
+  assert.equal(adlPhaseLabel('restarting'), '短时重启复核中');
+  assert.equal(adlPhaseLabel('merging'), '合并同侧 ADL 中');
   assert.match(refusalHint(409, 'precondition_failed', '当前合约或账户禁止市价委托，委托已拒绝') ?? '', /未回落限价单/);
 });

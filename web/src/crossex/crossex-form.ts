@@ -2215,7 +2215,13 @@ const ADL_STOP_REASON_LABELS: Readonly<Record<string, string>> = {
   'notional-cap': '单批名义超限',
   'max-batches': '已达最大批数',
   timeout: '超时停批',
-  partial: '部分/零成交停批',
+  partial: '部分成交达上限',
+  'zero-fill': '零成交达上限',
+  'double-adl': '双侧 ADL 冲突',
+  'lag-timeout': '实仓快照滞后超限',
+  'transient-exhausted': '自动恢复次数耗尽',
+  'restart-limit': '重启续接超限',
+  'pre-send-limit': '临发拦截超限',
   cap: '已达事件上限',
   'zero-gap': '剩余缺口已归零',
   book: '盘口不可用',
@@ -2224,9 +2230,23 @@ const ADL_STOP_REASON_LABELS: Readonly<Record<string, string>> = {
   'manual-reconcile': '核清后已停批',
 };
 
+const ADL_PHASE_LABELS: Readonly<Record<string, string>> = {
+  verifying: '核实中',
+  'waiting-book': '等待盘口恢复',
+  'waiting-lag': '等待实仓更新',
+  'reconciling-pending': '核对在途原单',
+  restarting: '短时重启复核中',
+  merging: '合并同侧 ADL 中',
+};
+
 export function adlStopReasonLabel(reason?: string): string | null {
   if (!reason) return null;
   return ADL_STOP_REASON_LABELS[reason] ?? null;
+}
+
+export function adlPhaseLabel(phase?: string): string | null {
+  if (!phase) return null;
+  return ADL_PHASE_LABELS[phase] ?? null;
 }
 
 /** 将两层 ADL 原始档位换算为带刻度方向与综合风险分级的纯展示视图（不改变核仓与下单）。 */

@@ -10,7 +10,10 @@ import { AccountDataError, createClient, OrderEvidence, OrderRejected, ReadFailu
 import { readCredentials, saveCredentials } from '../src/crossex/credentials.ts';
 import { digest, emptyEvidence, flat, type Ledger } from '../src/crossex/ledger.ts';
 import { legacyKoruPair, pairKey, PAIR_PRESETS } from '../src/crossex/pair.ts';
-import { adlReduction, ADL_MAX_BATCHES } from '../src/crossex/adl.ts';
+import {
+  adlReduction, ADL_MAX_BATCHES, ADL_MAX_MERGED_EVENTS, ADL_MAX_PARTIAL_FILLS,
+  ADL_MAX_TOTAL_MS, ADL_MAX_TRANSIENT_RETRIES, ADL_MAX_ZERO_FILLS, ADL_RESTART_MAX_GAP_MS,
+} from '../src/crossex/adl.ts';
 import { rebalanceAbsentAfter } from '../src/crossex/rebalance.ts';
 import type { AdlOrder, AdlSnapshot } from '../src/crossex/types.ts';
 import type { Quote } from '../src/crossex/market.ts';
@@ -4876,14 +4879,27 @@ test('ADL 未授权、挂单、旧仓、换仓、零仓缺行、错原号、双�
     if (failure === 'history') f.flags.adl.adlOrders = async () => [];
     for (let i = 0; i < 4; i++) await f.tick(3000);
     const state = await f.read();
-    assert.equal(state.adl?.incident?.status, 'review', failure);
-    assert.equal(state.adl?.enabled, false, failure);
-    assert.equal(f.orders.length, 2, failure);
-    assert.equal(state.owned.GATE, '15', failure);
+    if (failure === 'book') {
+      // 瞬时过期盘口先保持等待恢复，绝不发单；超过 90s 准入窗口后硬停撤权。
+      assert.equal(state.adl?.incident?.status, 'checking', failure);
+      assert.equal(state.adl?.enabled, true, failure);
+      assert.equal(f.orders.length, 2, failure);
+      await f.tick(95_000);
+      const expired = await f.read();
+      assert.equal(expired.adl?.incident?.status, 'review', failure);
+      assert.equal(expired.adl?.enabled, false, failure);
+      assert.equal(f.orders.length, 2, failure);
+      assert.equal(expired.owned.GATE, '15', failure);
+    } else {
+      assert.equal(state.adl?.incident?.status, 'review', failure);
+      assert.equal(state.adl?.enabled, false, failure);
+      assert.equal(f.orders.length, 2, failure);
+      assert.equal(state.owned.GATE, '15', failure);
+    }
   }
 });
 
-test('ADL 保护单回执丢失，重启只按原号结清，部分和拒绝均不重发', async t => {
+test('ADL 保护单回执丢失，短时重启按原号核清续跑，部分成交自动续批，拒绝不重发', async t => {
   for (const mode of ['unknown', 'partial', 'reject']) {
     const { f, hit } = await adlFixture(t);
     const prev = await f.read();
@@ -4895,21 +4911,38 @@ test('ADL 保护单回执丢失，重启只按原号结清，部分和拒绝均�
     await f.tick();
     const before = await f.read();
     await assert.rejects(f.send('rebalance-config', { bindingVersion: prev.bindingVersion, revision: prev.revision,
-      activePair: prev.ownedPair, config: { enabled: true, mode: 'interval' } }), /状态已变化|不能切换/);
+      activePair: prev.ownedPair, config: { enabled: true, mode: 'interval' } }), /状态已变化|不能切换|请先核清原单/);
     assert.equal((await f.read()).rebalance?.config.enabled, false);
     if (mode === 'unknown') {
       assert.equal(before.adl?.incident?.status, 'pending');
       assert.equal(before.rebalance?.pending?.clientOrderId, f.orders[2]!.text);
       f.restart();
     }
+    if (mode === 'partial') {
+      // 第一批部分成交 1/4 后保留授权并进入等待实仓/退避续减，放开成交量后续发 3 完成。
+      assert.equal(before.adl?.incident?.status, 'checking');
+      assert.equal(before.adl?.enabled, true);
+      f.flags.gateFill = '';
+    }
     await f.tick(3000);
     await f.service.pollAdl();
     await f.tick(60000);
     const state = await f.read();
-    assert.equal(state.adl?.incident?.status, 'review', mode);
     assert.equal(state.rebalance?.pending, null, mode);
-    assert.equal(f.orders.length, mode === 'reject' ? 2 : 3);
-    assert.equal(state.adl?.incident?.reduced, mode === 'unknown' ? '4' : mode === 'partial' ? '1' : '0');
+    if (mode === 'reject') {
+      assert.equal(state.adl?.incident?.status, 'review', mode);
+      assert.equal(f.orders.length, 2, mode);
+      assert.equal(state.adl?.incident?.reduced, '0', mode);
+    } else if (mode === 'unknown') {
+      // 短时重启（3s <= 30s）：核清第 1 批（已成 4）且不重复发单。
+      assert.equal(state.adl?.incident?.status, 'done', mode);
+      assert.equal(f.orders.length, 3, mode);
+      assert.equal(state.adl?.incident?.reduced, '4', mode);
+    } else {
+      assert.equal(state.adl?.incident?.status, 'done', mode);
+      assert.equal(f.orders.length, 4, mode);
+      assert.equal(state.adl?.incident?.reduced, '4', mode);
+    }
     assert.deepEqual(state.owned, f.a.positions);
   }
 });
@@ -4933,7 +4966,7 @@ test('ADL 名义 1:3 只减本次缺口，保持既有偏差；不同步标记�
     available: '10', initialMargin: '0', risks: {}, openBlocked: null };
   const calc = (other: string, filled = '4') => adlReduction(p, state('100', other), state(String(100 - Number(filled)), other),
     { id: '77', symbol: a, side: 'BUY', filled, created: now, at: now }, account, quotes, feed, now, false);
-  assert.deepEqual(calc('30'), { target: p.legB, side: 'SELL', qty: '1.2', price: '', worst: '100', exact: true, moreBatches: false, remainingAfter: '0' });
+  assert.deepEqual(calc('30'), { target: p.legB, side: 'SELL', qty: '1.2', price: '', worst: '100', exact: true, moreBatches: false, remainingAfter: '0', depthShrunk: false });
   assert.equal(calc('32').qty, '1.2');
   assert.equal(calc('29.19').qty, '0.3');
   assert.throws(() => calc('28.8'));
@@ -4946,10 +4979,12 @@ test('ADL 名义 1:3 只减本次缺口，保持既有偏差；不同步标记�
   quotes.gate.markAt -= 2001;
   assert.throws(() => calc('30'));
   quotes.gate.markAt = now;
-  // 深度冲击超 50 bp 熔断；50 bp 以内放行
+  // 安全深度 1 < 目标 1.2 且 >= min 0.1 -> 自适应缩批至 1（留 0.2）；低于 min -> 报深度等待回补；50 bp 以内放行
   quotes.short.bids = [['100', '1'], ['99.49', '10']];
+  assert.deepEqual(calc('30'), { target: p.legB, side: 'SELL', qty: '1', price: '', worst: '100', exact: false, moreBatches: true, remainingAfter: '0.2', depthShrunk: true });
+  quotes.short.bids = [['100', '0.05'], ['99.49', '10']];
   assert.throws(() => calc('30'), /深度/);
-  quotes.short.bids[1]![0] = '99.50';
+  quotes.short.bids = [['100', '1'], ['99.50', '10']];
   assert.equal(calc('30').worst, '99.5');
   // 点差 > 100 bp 熔断
   quotes.short.bids = [['100', '20']];
@@ -5327,8 +5362,8 @@ test('ADL 超单笔市价限额自动拆批连续减仓，每批 L054 核实实�
         async read(short) {
           const mk = (v: Venue, s: string): Quote => ({
             venue: v, symbol: s, at: nr.v, bid: '10', ask: mm.spreadAsk,
-            bids: mm.secondPrice ? [['10', '2'], [mm.secondPrice, '50']] : [['10', mm.depthQty]],
-            asks: mm.secondPrice ? [['10.02', '2'], [mm.secondPrice, '50']] : [[mm.spreadAsk, mm.depthQty]], mark: mm.mark, markAt: nr.v,
+            bids: mm.secondPrice ? [['10', mm.depthQty], [mm.secondPrice, '50']] : [['10', mm.depthQty]],
+            asks: mm.secondPrice ? [['10.02', mm.depthQty], [mm.secondPrice, '50']] : [[mm.spreadAsk, mm.depthQty]], mark: mm.mark, markAt: nr.v,
             capacity: null, capacityAt: nr.v, capacityError: null, funding: '0', nextFunding: nr.v + 90_000,
             ruleAt: nr.v, error: null,
             rule: { min: mm.min, minNotional: '5', step: mm.step, maxLimit: '50000', maxMarket: mm.v,
@@ -5340,8 +5375,8 @@ test('ADL 超单笔市价限额自动拆批连续减仓，每批 L054 核实实�
         async readPair(p) {
           const mk = (v: Venue, s: string): Quote => ({
             venue: v, symbol: s, at: nr.v, bid: '10', ask: mm.spreadAsk,
-            bids: mm.secondPrice ? [['10', '2'], [mm.secondPrice, '50']] : [['10', mm.depthQty]],
-            asks: mm.secondPrice ? [['10.02', '2'], [mm.secondPrice, '50']] : [[mm.spreadAsk, mm.depthQty]], mark: mm.mark, markAt: nr.v,
+            bids: mm.secondPrice ? [['10', mm.depthQty], [mm.secondPrice, '50']] : [['10', mm.depthQty]],
+            asks: mm.secondPrice ? [['10.02', mm.depthQty], [mm.secondPrice, '50']] : [[mm.spreadAsk, mm.depthQty]], mark: mm.mark, markAt: nr.v,
             capacity: null, capacityAt: nr.v, capacityError: null, funding: '0', nextFunding: nr.v + 90_000,
             ruleAt: nr.v, error: null,
             rule: { min: mm.min, minNotional: '5', step: mm.step, maxLimit: '50000', maxMarket: mm.v,
@@ -5484,18 +5519,28 @@ test('ADL 超单笔市价限额自动拆批连续减仓，每批 L054 核实实�
     assert.equal(ctx.orders.length, 2);
   });
 
-  // 2) 点差 / 偏离标记价 / 深度冲击熔断停批
+  // 2) 点差 / 偏离标记价 / 深度冲击：连续耗尽恢复预算（20 次）才硬停，且保持原熔断原因
   for (const kind of ['spread', 'mark-dev', 'depth'] as const) {
     await runScenario(kind, async ctx => {
       if (kind === 'spread') ctx.maxMarketRef.spreadAsk = '10.2';
       if (kind === 'mark-dev') { ctx.maxMarketRef.mark = '10.2'; ctx.maxMarketRef.spreadAsk = '10.02'; }
-      if (kind === 'depth') ctx.maxMarketRef.secondPrice = '10.1';
+      if (kind === 'depth') { ctx.maxMarketRef.depthQty = '0.5'; ctx.maxMarketRef.secondPrice = '10.1'; }
       ctx.nowRef.v += 1000;
       ctx.events.push({ id: '903', symbol: pair.legA.symbol, side: 'SELL', created: ctx.nowRef.v - 10, at: ctx.nowRef.v, filled: '10' });
       ctx.a.positions.GATE = '15';
       await ctx.poll();
       await ctx.tick();
-      const s = await ctx.read();
+      let s = await ctx.read();
+      assert.equal(s.adl?.incident?.status, 'checking', kind);
+      assert.equal(s.adl?.enabled, true, kind);
+      assert.equal(s.adl?.incident?.phase, 'waiting-book', kind);
+      for (let i = 0; i < ADL_MAX_TRANSIENT_RETRIES + 2; i++) {
+        const cur = await ctx.read();
+        if (cur.adl?.incident?.status !== 'checking') break;
+        const wait = Math.max(0, (cur.adl.incident.nextRetryAt ?? ctx.nowRef.v) - ctx.nowRef.v);
+        await ctx.tick(wait);
+      }
+      s = await ctx.read();
       assert.equal(s.adl?.incident?.status, 'review', kind);
       assert.equal(s.adl?.incident?.stopReason, kind, kind);
       assert.equal(s.adl?.enabled, false, kind);
@@ -5503,26 +5548,27 @@ test('ADL 超单笔市价限额自动拆批连续减仓，每批 L054 核实实�
     });
   }
 
-  // 3) 达最大批数（maxMarket=1, filled=12 -> 停在 10 批）
+  // 3) 达最大批数（maxMarket=1, filled=32 -> 停在 30 批）
   await runScenario('max-batches', async ctx => {
-    ctx.maxMarketRef.v = '1';
+    ctx.maxMarketRef.v = '0.5';
+    ctx.maxMarketRef.min = '0.5';
     ctx.nowRef.v += 1000;
-    ctx.events.push({ id: '904', symbol: pair.legA.symbol, side: 'SELL', created: ctx.nowRef.v - 10, at: ctx.nowRef.v, filled: '12' });
-    ctx.a.positions.GATE = '13';
+    ctx.events.push({ id: '904', symbol: pair.legA.symbol, side: 'SELL', created: ctx.nowRef.v - 10, at: ctx.nowRef.v, filled: '16' });
+    ctx.a.positions.GATE = '9';
     await ctx.poll();
     await ctx.tick();
     const s = await ctx.read();
     assert.equal(s.adl?.incident?.status, 'review');
     assert.equal(s.adl?.incident?.stopReason, 'max-batches');
     assert.equal(s.adl?.incident?.batches, ADL_MAX_BATCHES);
-    assert.equal(s.adl?.incident?.reduced, '10');
+    assert.equal(s.adl?.incident?.reduced, '15');
     assert.equal(ctx.orders.length, 2 + ADL_MAX_BATCHES);
     assert.equal(s.adl?.enabled, false);
   });
 
-  // 4) 第 2 批前超时 / 部分成交 / 并发二次 ADL / 外部挂单 / 换仓 / 急停
+  // 4) 第 2 批前超时 / 部分成交续批 / 双侧二次 ADL / 外部挂单 / 换仓 / 急停
   await runScenario('timeout', async ctx => {
-    ctx.setDelay(46_000);
+    ctx.setDelay(ADL_MAX_TOTAL_MS + 1000);
     ctx.nowRef.v += 1000;
     ctx.events.push({ id: '905', symbol: pair.legA.symbol, side: 'SELL', created: ctx.nowRef.v - 10, at: ctx.nowRef.v, filled: '25' });
     ctx.a.positions.GATE = '0';
@@ -5542,12 +5588,16 @@ test('ADL 超单笔市价限额自动拆批连续减仓，每批 L054 核实实�
     ctx.a.positions.GATE = '0';
     await ctx.poll();
     await ctx.tick();
-    const s = await ctx.read();
-    assert.equal(s.adl?.incident?.status, 'review');
-    assert.equal(s.adl?.incident?.stopReason, 'partial');
+    let s = await ctx.read();
+    assert.equal(s.adl?.incident?.status, 'checking');
     assert.equal(s.adl?.incident?.reduced, '2');
     assert.equal(s.adl?.incident?.batches, 1);
-    assert.equal(ctx.orders.length, 3);
+    await ctx.tick(500);
+    s = await ctx.read();
+    assert.equal(s.adl?.incident?.status, 'done');
+    assert.equal(s.adl?.incident?.reduced, '25');
+    assert.equal(s.adl?.incident?.batches, 4);
+    assert.equal(ctx.orders.length, 6);
   });
   for (const kind of ['second-adl', 'open-order', 'replace', 'kill'] as const) {
     await runScenario(kind, async ctx => {
@@ -5568,14 +5618,15 @@ test('ADL 超单笔市价限额自动拆批连续减仓，每批 L054 核实实�
       assert.equal(s.adl?.incident?.batches, 1, kind);
       assert.doesNotMatch(s.adl?.incident?.message ?? '', /正在复核双腿实仓/, kind);
       if (kind === 'second-adl') {
-        assert.match(s.adl?.incident?.message ?? '', /又发现 ADL/, kind);
+        assert.match(s.adl?.incident?.message ?? '', /双侧 ADL/, kind);
+        assert.equal(s.adl?.incident?.stopReason, 'double-adl', kind);
       } else {
         assert.equal(s.adl?.incident?.stopReason, kind === 'kill' ? 'manual-reconcile' : 'conflict', kind);
       }
     });
   }
 
-  // 4b) 零成交、异步 RISK_CHECK_MARKET_FORBIDDEN、临发前盘口突变保真、post 核仓失败撤权、第 2 批 lag 不重试、端到端防碎、120s 冲突交接清 currentBatchQty
+  // 4b) 零成交自动续批、异步 RISK_CHECK_MARKET_FORBIDDEN、临发前盘口突变重试、post 核仓失败撤权、第 2 批 updated 回退硬停、端到端防碎、120s 冲突交接清 currentBatchQty
   await runScenario('zero-fill', async ctx => {
     ctx.setZeroFill(1);
     ctx.nowRef.v += 1000;
@@ -5583,12 +5634,16 @@ test('ADL 超单笔市价限额自动拆批连续减仓，每批 L054 核实实�
     ctx.a.positions.GATE = '0';
     await ctx.poll();
     await ctx.tick();
-    const s = await ctx.read();
-    assert.equal(s.adl?.incident?.status, 'review');
-    assert.equal(s.adl?.incident?.stopReason, 'partial');
+    let s = await ctx.read();
+    assert.equal(s.adl?.incident?.status, 'checking');
     assert.equal(s.adl?.incident?.reduced, '0');
     assert.equal(s.adl?.incident?.batches, 1);
-    assert.equal(ctx.orders.length, 3);
+    await ctx.tick(1000);
+    s = await ctx.read();
+    assert.equal(s.adl?.incident?.status, 'done');
+    assert.equal(s.adl?.incident?.reduced, '25');
+    assert.equal(s.adl?.incident?.batches, 4);
+    assert.equal(ctx.orders.length, 6);
   });
   await runScenario('async-reject-forbidden', async ctx => {
     ctx.setAsyncReject('RISK_CHECK_MARKET_FORBIDDEN');
@@ -5611,11 +5666,17 @@ test('ADL 超单笔市价限额自动拆批连续减仓，每批 L054 核实实�
     ctx.a.positions.GATE = '15';
     await ctx.poll();
     await ctx.tick();
-    const s = await ctx.read();
-    assert.equal(s.adl?.incident?.status, 'review');
-    assert.equal(s.adl?.incident?.stopReason, 'spread');
-    assert.equal(s.adl?.enabled, false);
+    // 第一次临发点差突变 -> 撤销未发意图并保留授权短退避，恢复正常后自动发单完成。
+    let s = await ctx.read();
+    assert.equal(s.adl?.incident?.status, 'checking');
+    assert.equal(s.adl?.enabled, true);
     assert.equal(ctx.orders.length, 2);
+    ctx.setBeforeSendSpread(false);
+    await ctx.tick(1000);
+    s = await ctx.read();
+    assert.equal(s.adl?.incident?.status, 'done', JSON.stringify(s.adl?.incident));
+    assert.equal(s.adl?.incident?.reduced, '10');
+    assert.equal(ctx.orders.length, 3);
   });
   await runScenario('post-check-fail', async ctx => {
     ctx.setPostFail(true);
@@ -5705,7 +5766,7 @@ test('ADL 超单笔市价限额自动拆批连续减仓，每批 L054 核实实�
     /汇率/);
   }
 
-  // 5) 第 2 批回执丢失 + 重启：只按原号核清第 2 批（含回显参考价），不发第 3 批，且禁止查无归档
+  // 5) 第 2 批回执丢失 + 短时重启（<=30s）：核清第 2 批后自动续发第 3 批至 done，禁止查无归档
   await runScenario('batch2-unknown-restart', async ctx => {
     ctx.setUnknown(2);
     ctx.nowRef.v += 1000;
@@ -5727,12 +5788,30 @@ test('ADL 超单笔市价限额自动拆批连续减仓，每批 L054 核实实�
     await ctx.tick(3000);
     await ctx.poll();
     const after = await ctx.read();
+    assert.equal(after.rebalance?.pending, null);
+    assert.equal(after.adl?.incident?.status, 'done');
+    assert.equal(after.adl?.incident?.reduced, '25');
+    assert.equal(after.adl?.incident?.batches, 3);
+    assert.equal(ctx.orders.length, 5);
+  });
+  // 5b) 超时重启（>30s）：只按原号核清第 2 批并转人工，绝不自动续发第 3 批
+  await runScenario('batch2-unknown-long-restart', async ctx => {
+    ctx.setUnknown(2);
+    ctx.nowRef.v += 1000;
+    ctx.events.push({ id: '918', symbol: pair.legA.symbol, side: 'SELL', created: ctx.nowRef.v - 10, at: ctx.nowRef.v, filled: '25' });
+    ctx.a.positions.GATE = '0';
+    await ctx.poll();
+    await ctx.tick();
+    ctx.nowRef.v += ADL_RESTART_MAX_GAP_MS + 1000;
+    ctx.restart();
+    await ctx.tick(3000);
+    const after = await ctx.read();
     assert.equal(after.adl?.enabled, false);
     assert.equal(after.rebalance?.pending, null);
     assert.equal(after.adl?.incident?.status, 'review');
     assert.equal(after.adl?.incident?.reduced, '20');
     assert.equal(after.adl?.incident?.batches, 2);
-    assert.equal(after.adl?.incident?.stopReason, 'manual-reconcile');
+    assert.equal(after.adl?.incident?.stopReason, 'restart-limit');
     assert.equal(ctx.orders.length, 4);
   });
 
@@ -5763,4 +5842,461 @@ test('ADL 超单笔市价限额自动拆批连续减仓，每批 L054 核实实�
     assert.equal(after.adl?.incident?.batches, 1);
     assert.equal(after.adl?.enabled, false);
   });
+});
+
+test('ADL 高韧性改造：瞬时抖动恢复、自适应缩批防碎、全批次 L054 滞后、零/部成上限、pending 快查续跑、同侧合并、重启矩阵与双侧硬停', async t => {
+  const pair = legacyKoruPair('BINANCE');
+  const aSym = pair.legA.symbol, bSym = pair.legB.symbol;
+  async function mkResilient(name: string, opts: { autoResume?: boolean } = {}) {
+    const dir = mkdtempSync(join(tmpdir(), 'tp-crossex-adl-res-' + name + '-'));
+    const acct: Account = {
+      uid: '42', at: 1_700_000_000_000, equity: '100000', available: '100000', initialMargin: '0',
+      positions: flat(), openOrders: [], leverage: { GATE: '25', BINANCE: '20', OKX: '20' }, risks: {}, openBlocked: null,
+    };
+    const nr = { v: 1_700_000_000_000 };
+    const orders: Order[] = [];
+    const events: AdlOrder[] = [];
+    const q = { bid: '10', ask: '10.02', mark: '10', markAtDelta: 0, gateMarkAtDelta: 0, depthQty: '10000',
+      secondPrice: '', min: '1', step: '0.5', maxMarket: '10', bookUnavailable: false, marketAtDelta: 0 };
+    const hooks = {
+      adlDetailErr: null as Error | null,
+      adlDetailErrLeft: 0,
+      adlOrdersErr: null as Error | null,
+      adlOrdersErrLeft: 0,
+      adlAccountErr: null as Error | null,
+      adlAccountErrLeft: 0,
+      staleLegA: false,
+      staleLegALeft: 0,
+      lagLegBAt: 0,
+      lagLegBLeft: 0,
+      lagLegBPrevQty: null as string | null,
+      lagLegBPrevTime: 0,
+      lastSnapAt: 0,
+      unknownOnce: false,
+      unknownLeft: 0,
+      lookupNotReadyLeft: 0,
+      forceConflictOnLookup: false,
+      partialFill: '' as string,
+      partialLeft: 0,
+      zeroFillLeft: 0,
+      onBatch1Placed: null as (() => Promise<void> | void) | null,
+      onBatch1Pending: null as (() => Promise<void> | void) | null,
+      doubleReadFast: false,
+      doubleReadFastLeft: 0,
+      batchSent: 0,
+      lookupCount: 0,
+    };
+    let svc!: ReturnType<typeof openCrossEx>;
+    const makeQ = (v: Venue, s: string): Quote => {
+      const levels: [string, string][] = q.secondPrice
+        ? [[q.bid, q.depthQty], [q.secondPrice, '50']]
+        : [[q.bid, q.depthQty]];
+      const askLevels: [string, string][] = q.secondPrice
+        ? [[q.ask, q.depthQty], [q.secondPrice, '50']]
+        : [[q.ask, q.depthQty]];
+      return {
+        venue: v, symbol: s, at: nr.v - q.marketAtDelta, bid: q.bid, ask: q.ask,
+        bids: levels, asks: askLevels, mark: q.mark,
+        markAt: nr.v - (v === 'GATE' ? q.gateMarkAtDelta : q.markAtDelta),
+        capacity: null, capacityAt: nr.v, capacityError: null, funding: '0', nextFunding: nr.v + 90_000,
+        ruleAt: nr.v, error: null, ...(q.bookUnavailable ? { bookUnavailable: true as const } : {}),
+        rule: { min: q.min, minNotional: '5', step: q.step, maxLimit: '50000', maxMarket: q.maxMarket,
+          tick: '0.01', defaultLeverage: '5',
+          tiers: [{ min: '0', max: '999999', leverage: '25', maintenance: '0.01', deduction: '0' }] },
+      };
+    };
+    const svcOpts: ServiceOptions = {
+      dir, now: () => nr.v, async pause(ms) { nr.v += ms; }, assertWriter() {}, autoResume: opts.autoResume,
+      holdLocks: async () => ({ release() {} }),
+      market: {
+        async read(short) { return { gate: makeQ('GATE', aSym), short: makeQ(short, bSym) }; },
+        async readPair(p) { return { gate: makeQ(p.legA.venue, p.legA.symbol), short: makeQ(p.legB.venue, p.legB.symbol) }; },
+      },
+      clientFactory: (_c, _f, guard) => ({
+        async adlAccount(): Promise<AdlSnapshot> {
+          if (hooks.adlAccountErr && hooks.adlAccountErrLeft > 0) {
+            hooks.adlAccountErrLeft--;
+            throw hooks.adlAccountErr;
+          }
+          if (hooks.doubleReadFast && hooks.doubleReadFastLeft > 0) {
+            hooks.doubleReadFastLeft--;
+            return {
+              account: structuredClone({ ...acct, at: hooks.lastSnapAt || nr.v }),
+              positions: { [aSym]: { identity: '1', updated: nr.v }, [bSym]: { identity: '2', updated: nr.v } },
+            };
+          }
+          const clone = structuredClone({ ...acct, at: nr.v });
+          let legAUpd = nr.v, legBUpd = nr.v;
+          if (hooks.staleLegA && hooks.staleLegALeft > 0) {
+            hooks.staleLegALeft--;
+            const priorEv = events[0];
+            legAUpd = priorEv ? priorEv.at - 100 : nr.v - 100;
+            clone.positions.GATE = '25';
+          }
+          if (hooks.lagLegBAt > 0 && hooks.batchSent >= hooks.lagLegBAt && hooks.lagLegBLeft > 0) {
+            hooks.lagLegBLeft--;
+            legBUpd = hooks.lagLegBPrevTime;
+            if (hooks.lagLegBPrevQty !== null) clone.positions.BINANCE = hooks.lagLegBPrevQty;
+          }
+          hooks.lastSnapAt = nr.v;
+          return { account: clone, positions: { [aSym]: { identity: '1', updated: legAUpd }, [bSym]: { identity: '2', updated: legBUpd } } };
+        },
+        async adlOrders() {
+          if (hooks.adlOrdersErr && hooks.adlOrdersErrLeft > 0) {
+            hooks.adlOrdersErrLeft--;
+            throw hooks.adlOrdersErr;
+          }
+          return events;
+        },
+        async adlDetail(id) {
+          if (hooks.adlDetailErr && hooks.adlDetailErrLeft > 0) {
+            hooks.adlDetailErrLeft--;
+            throw hooks.adlDetailErr;
+          }
+          const found = events.find(e => e.id === id);
+          if (!found) throw new Error('missing adl detail ' + id);
+          return found;
+        },
+        async adlRank(symbol) { return { symbol, highest: false, exchange: '2', internal: '2' }; },
+        async account() { return structuredClone({ ...acct, at: nr.v }); },
+        async history() {
+          return {
+            orders: hooks.lookupNotReadyLeft > 0
+              ? orders.map((o, i) => i === orders.length - 1 && o.orderType === 'MARKET'
+                ? { ...o, terminal: false, filled: '0', average: null, status: 'OPEN' } : o)
+              : orders,
+            trades: [],
+          };
+        },
+        async place(intent) {
+          guard!();
+          if (intent.text.startsWith('cx-reb-adl-')) {
+            hooks.batchSent++;
+            assert.equal(intent.orderType, 'MARKET');
+            assert.equal(intent.reduceOnly, true);
+            assert.equal(intent.price, '');
+            const prevB = acct.positions.BINANCE;
+            let filled = intent.qty;
+            if (hooks.zeroFillLeft > 0) { hooks.zeroFillLeft--; filled = '0'; }
+            else if (hooks.partialLeft > 0) { hooks.partialLeft--; filled = hooks.partialFill || '2'; }
+            const order: Order = {
+              ...intent, id: String(orders.length + 1), at: nr.v, terminal: true, filled,
+              average: filled === '0' ? null : '10', status: filled === intent.qty ? 'FILLED' : 'CANCELLED',
+            };
+            orders.push(order);
+            if (hooks.batchSent === 1 && hooks.onBatch1Placed) {
+              const fn = hooks.onBatch1Placed; hooks.onBatch1Placed = null; await fn();
+            }
+            const lv = intent.venue as 'GATE' | 'BINANCE' | 'OKX';
+            if (hooks.lagLegBAt === hooks.batchSent) {
+              hooks.lagLegBPrevQty = prevB;
+              hooks.lagLegBPrevTime = hooks.lastSnapAt;
+              nr.v += 10;
+              order.at = nr.v;
+            }
+            acct.positions[lv] = String(Number(acct.positions[lv]) + Number(filled) * (intent.side === 'BUY' ? 1 : -1));
+            if (hooks.unknownOnce || hooks.unknownLeft > 0) {
+              hooks.unknownOnce = false;
+              if (hooks.unknownLeft > 0) hooks.unknownLeft--;
+              if (hooks.batchSent === 1 && hooks.onBatch1Pending) {
+                const fn = hooks.onBatch1Pending; hooks.onBatch1Pending = null; await fn();
+              }
+              throw new Error('timeout');
+            }
+            return order.id;
+          }
+          const order: Order = { ...intent, id: String(orders.length + 1), at: nr.v, terminal: true, filled: intent.qty, average: intent.price || '10', status: 'FILLED' };
+          orders.push(order);
+          const lv = intent.venue as 'GATE' | 'BINANCE' | 'OKX';
+          acct.positions[lv] = String(Number(acct.positions[lv]) + Number(intent.qty) * (intent.side === 'BUY' ? 1 : -1));
+          return order.id;
+        },
+        async lookup(intent) {
+          hooks.lookupCount++;
+          const found = orders.find(o => o.text === intent.text);
+          if (!found) return null;
+          if (hooks.forceConflictOnLookup) return { ...found, qty: '999' };
+          if (hooks.lookupNotReadyLeft > 0) {
+            hooks.lookupNotReadyLeft--;
+            return { ...found, terminal: false, filled: '0', average: null, status: 'OPEN' };
+          }
+          return found.orderType === 'MARKET' ? { ...found, price: '10.01' } : found;
+        },
+        async proveMissing() { throw new Error('unexpected proveMissing'); },
+        async setLeverage() {},
+      }),
+    };
+    svc = openCrossEx(svcOpts);
+    t.after(() => { svc.close(); rmSync(dir, { recursive: true, force: true }); });
+    const cmd = (op: Operation, params: object) => svc.command(op, { ...params, confirm: true, requestId: randomUUID() }, subject);
+    await cmd('setup', { credentials, bindingVersion: (await svc.state('BINANCE')).bindingVersion });
+    const { previewId } = await svc.preview({ ...plan, qty: '25', slice: '25' }, subject);
+    await cmd('start', { previewId });
+    await svc.tick();
+    acct.positionVersion = 'pv';
+    await svc.pollAdl();
+    const s0 = await svc.state('BINANCE');
+    await cmd('rebalance-config', { bindingVersion: s0.bindingVersion, revision: s0.revision,
+      config: { adl: true, pair: pairKey(pair), positionVersion: 'pv' } });
+    const pushAdl = (id: string, filled: number, legB = false) => {
+      nr.v += 1000;
+      events.push({ id, symbol: legB ? bSym : aSym, side: legB ? 'BUY' : 'SELL', created: nr.v - 10, at: nr.v, filled: String(filled) });
+      const lv = legB ? 'BINANCE' : 'GATE';
+      acct.positions[lv] = String(Number(acct.positions[lv]) + (legB ? filled : -filled));
+    };
+    const drive = async (maxSteps = 45, stepMs = 500) => {
+      for (let i = 0; i < maxSteps; i++) {
+        const st = await svc.state('BINANCE');
+        if (st.adl?.incident?.status === 'done' || st.adl?.incident?.status === 'review') return st;
+        nr.v += stepMs;
+        await svc.tick();
+      }
+      return svc.state('BINANCE');
+    };
+    return { dir, nr, q, hooks, acct, orders, events, pushAdl, drive,
+      read: () => svc.state('BINANCE'),
+      poll: () => svc.pollAdl(),
+      tick: async (ms = 0) => { nr.v += ms; await svc.tick(); },
+      restart: (nextAutoResume?: boolean) => {
+        svc.close();
+        svc = openCrossEx({ ...svcOpts, ...(nextAutoResume !== undefined ? { autoResume: nextAutoResume } : {}) });
+      },
+      kill: () => svc.preemptInFlight(),
+    };
+  }
+
+  // 1) 瞬时点差/偏离/真空/过期标记价/两腿不同步恢复续减
+  {
+    const x = await mkResilient('transient-recover');
+    x.q.ask = '10.2';
+    x.pushAdl('t1', 10);
+    await x.poll();
+    await x.tick();
+    assert.equal((await x.read()).adl?.incident?.status, 'checking');
+    assert.equal((await x.read()).adl?.incident?.phase, 'waiting-book');
+    x.q.ask = '10.02'; x.q.mark = '10.3';
+    await x.tick(500);
+    assert.equal((await x.read()).adl?.incident?.phase, 'waiting-book');
+    x.q.mark = '10'; x.q.bookUnavailable = true;
+    await x.tick(1000);
+    x.q.bookUnavailable = false; x.q.gateMarkAtDelta = 5000;
+    await x.tick(1000);
+    x.q.gateMarkAtDelta = 0; x.q.markAtDelta = 15_000;
+    await x.tick(1000);
+    x.q.markAtDelta = 0;
+    const done = await x.drive();
+    assert.equal(done.adl?.incident?.status, 'done');
+    assert.equal(done.adl?.incident?.reduced, '10');
+    assert.equal(x.orders.length, 3);
+  }
+
+  // 2) 自适应深度缩批与防碎边界（6 + 4；0.5 < min 等待回补；9.5/10 缩 9 留 1；1.2/1.5 等待防碎）
+  {
+    const x = await mkResilient('adaptive-depth');
+    x.q.depthQty = '6'; x.q.secondPrice = '10.1';
+    x.pushAdl('d1', 10);
+    await x.poll();
+    await x.tick();
+    const done = await x.read();
+    assert.equal(done.adl?.incident?.status, 'done');
+    assert.deepEqual(x.orders.slice(2).map(o => o.qty), ['6', '4']);
+  }
+  {
+    const x = await mkResilient('adaptive-antidust');
+    x.q.depthQty = '9.5'; x.q.secondPrice = '10.1';
+    x.pushAdl('d2', 10);
+    await x.poll();
+    await x.tick();
+    const done = await x.read();
+    assert.equal(done.adl?.incident?.status, 'done');
+    assert.deepEqual(x.orders.slice(2).map(o => o.qty), ['9', '1']);
+  }
+  {
+    const x = await mkResilient('adaptive-dust-wait');
+    x.q.min = '1'; x.q.step = '0.1'; x.q.depthQty = '1.2'; x.q.secondPrice = '10.1';
+    x.pushAdl('d3', 1.5);
+    await x.poll();
+    await x.tick();
+    assert.equal((await x.read()).adl?.incident?.status, 'checking');
+    assert.equal(x.orders.length, 2);
+    x.q.depthQty = '10'; x.q.secondPrice = '';
+    const done = await x.drive();
+    assert.equal(done.adl?.incident?.status, 'done');
+    assert.deepEqual(x.orders.slice(2).map(o => o.qty), ['1.5']);
+  }
+
+  // 3) 第 2 批真实 PositionLag（单调未推进，返回上一批持仓）自动退避恢复；瞬时 ReadFailure(502) 自动恢复，auth 失败立即硬停
+  {
+    const x = await mkResilient('batch2-lag-recover');
+    x.hooks.lagLegBAt = 1;
+    x.hooks.lagLegBLeft = 2;
+    x.pushAdl('l1', 25);
+    await x.poll();
+    await x.tick();
+    const st1 = await x.read();
+    assert.equal(st1.adl?.incident?.status, 'checking');
+    assert.equal(st1.adl?.enabled, true);
+    const done = await x.drive(20, 2000);
+    assert.equal(done.adl?.incident?.status, 'done');
+    assert.equal(done.adl?.incident?.reduced, '25');
+    assert.equal(x.orders.length, 5);
+  }
+  {
+    const x = await mkResilient('transient-read');
+    x.pushAdl('tr1', 10);
+    await x.poll();
+    x.hooks.adlDetailErr = new ReadFailure('timeout', false, true);
+    x.hooks.adlDetailErrLeft = 1;
+    x.hooks.adlOrdersErr = new ReadFailure('502', false, true);
+    x.hooks.adlOrdersErrLeft = 1;
+    x.hooks.adlAccountErr = new ReadFailure('503', false, true);
+    x.hooks.adlAccountErrLeft = 1;
+    const done = await x.drive(20, 2000);
+    assert.equal(done.adl?.incident?.status, 'done');
+    assert.equal(done.adl?.incident?.reduced, '10');
+  }
+  {
+    const x = await mkResilient('auth-hard-stop');
+    x.hooks.adlAccountErr = new ReadFailure('401', true, false);
+    x.hooks.adlAccountErrLeft = 3;
+    x.pushAdl('au1', 10);
+    await x.poll();
+    await x.tick();
+    const s = await x.read();
+    assert.equal(s.adl?.incident?.status, 'review');
+    assert.equal(s.adl?.enabled, false);
+    assert.equal(x.orders.length, 2);
+  }
+
+  // 4) 零成交与部分成交超上限硬停
+  {
+    const x = await mkResilient('zero-fill-exhaust');
+    x.hooks.zeroFillLeft = ADL_MAX_ZERO_FILLS + 2;
+    x.pushAdl('z1', 10);
+    await x.poll();
+    const s = await x.drive(30, 5000);
+    assert.equal(s.adl?.incident?.status, 'review');
+    assert.equal(s.adl?.incident?.stopReason, 'zero-fill');
+    assert.equal(s.adl?.enabled, false);
+    assert.equal(x.orders.length, 2 + ADL_MAX_ZERO_FILLS + 1);
+  }
+  {
+    const x = await mkResilient('partial-exhaust');
+    x.hooks.partialFill = '1';
+    x.hooks.partialLeft = ADL_MAX_PARTIAL_FILLS + 2;
+    x.pushAdl('p1', 25);
+    await x.poll();
+    const s = await x.drive(30, 1000);
+    assert.equal(s.adl?.incident?.status, 'review');
+    assert.equal(s.adl?.incident?.stopReason, 'partial');
+    assert.equal(s.adl?.enabled, false);
+    assert.equal(x.orders.length, 2 + ADL_MAX_PARTIAL_FILLS + 1);
+  }
+
+  // 5) pending 原单无重启后台快查（<5s，不等 30s）核清终态并自动续跑；冲突证据立即撤权
+  {
+    const x = await mkResilient('pending-fast-resume');
+    x.hooks.unknownOnce = true;
+    x.hooks.lookupNotReadyLeft = 4; // 第一次 inline 3 次均未终态 -> 进入后台快查
+    x.pushAdl('pf1', 25);
+    await x.poll();
+    await x.tick();
+    assert.equal((await x.read()).adl?.incident?.status, 'pending');
+    assert.equal((await x.read()).adl?.enabled, true);
+    // 推进 2s（远小于普通调仓的 30s 退避！）即可触发后台快查并自动续发后续批次至 done
+    await x.tick(2000);
+    await x.tick(2000);
+    const s = await x.read();
+    assert.equal(s.adl?.incident?.status, 'done', JSON.stringify({ adl: s.adl, pending: s.rebalance?.pending, lookups: x.hooks.lookupCount, left: x.hooks.lookupNotReadyLeft }));
+    assert.equal(s.adl?.incident?.reduced, '25');
+    assert.equal(x.orders.length, 5);
+  }
+  {
+    const x = await mkResilient('pending-conflict-stop');
+    x.hooks.unknownOnce = true;
+    x.hooks.lookupNotReadyLeft = 3;
+    x.pushAdl('pc1', 25);
+    await x.poll();
+    await x.tick();
+    assert.equal((await x.read()).adl?.incident?.status, 'pending');
+    x.hooks.forceConflictOnLookup = true;
+    await x.tick(1000);
+    const s = await x.read();
+    assert.equal(s.adl?.enabled, false);
+    assert.equal(s.rebalance?.pending?.conflict, true);
+    assert.equal(x.orders.length, 3);
+  }
+
+  // 6) 连续同侧二次 ADL 在 pending 期间排队、核清原单后去重合并续减（绝不双扣 owned）
+  {
+    const x = await mkResilient('same-side-merge-pending');
+    x.hooks.unknownOnce = true;
+    x.hooks.lookupNotReadyLeft = 3;
+    x.hooks.onBatch1Pending = async () => {
+      x.pushAdl('m2', 5, false);
+      await x.poll();
+    };
+    x.pushAdl('m1', 10, false);
+    await x.poll();
+    await x.tick();
+    const mid = await x.read();
+    assert.equal(mid.adl?.enabled, true);
+    assert.equal(mid.adl?.incident?.status, 'pending');
+    assert.equal(mid.adl?.incident?.mergedEvents, 2);
+    const done = await x.drive(20, 2000);
+    assert.equal(done.adl?.incident?.status, 'done');
+    assert.equal(done.adl?.incident?.reduced, '15');
+    assert.equal(done.adl?.incident?.mergedEvents, 2);
+    assert.deepEqual(done.owned, { GATE: '10', BINANCE: '-10', OKX: '0' });
+    assert.deepEqual(done.owned, x.acct.positions);
+    assert.equal(x.orders.length, 4);
+  }
+  {
+    const x = await mkResilient('same-side-merge-cap');
+    x.q.ask = '10.2'; // 保持等待，注入超限同侧事件
+    x.pushAdl('mc0', 1, false);
+    await x.poll();
+    await x.tick();
+    for (let i = 1; i <= ADL_MAX_MERGED_EVENTS; i++) {
+      x.pushAdl('mc' + i, 1, false);
+      await x.poll();
+    }
+    const s = await x.read();
+    assert.equal(s.adl?.enabled, false);
+    assert.equal(s.adl?.incident?.status, 'review');
+    assert.equal(s.adl?.incident?.stopReason, 'conflict');
+    assert.equal(x.orders.length, 2);
+  }
+
+  // 7) 重启续接上限（第 3 次重启必停）与 autoResume:false 必停
+  {
+    const x = await mkResilient('restart-limit');
+    x.q.ask = '10.2';
+    x.pushAdl('rl1', 10);
+    await x.poll();
+    await x.tick();
+    x.restart();
+    await x.tick(500);
+    assert.equal((await x.read()).adl?.enabled, true);
+    x.restart();
+    await x.tick(500);
+    assert.equal((await x.read()).adl?.enabled, true);
+    x.restart();
+    const s = await x.read();
+    assert.equal(s.adl?.enabled, false);
+    assert.equal(s.adl?.incident?.status, 'review');
+    assert.equal(s.adl?.incident?.stopReason, 'restart-limit');
+  }
+  {
+    const x = await mkResilient('restart-disabled');
+    x.q.ask = '10.2';
+    x.pushAdl('rd1', 10);
+    await x.poll();
+    await x.tick();
+    x.restart(false);
+    const s = await x.read();
+    assert.equal(s.adl?.enabled, false);
+    assert.equal(s.adl?.incident?.status, 'review');
+    assert.equal(s.adl?.incident?.stopReason, 'restart-limit');
+  }
 });

@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import { armAdl, createAdlMonitor, disarmAdl } from './adl.ts';
+import { ADL_MAX_PENDING_RECOVERIES, ADL_PENDING_BACKOFF_MS, adlHardDeadline, applyAdlRestart, armAdl, createAdlMonitor, disarmAdl, ensureAdlRecovery } from './adl.ts';
 import { autoResumeAt, autoResumeJob, grantAutoResume, HEDGE_WAIT_MS, runAutoResume } from './auto-resume.ts';
 import { ContractError, exactSecretKeys } from '../contracts.ts';
 import type { RunContext } from '../executor-module.ts';
@@ -306,7 +306,7 @@ export function openCrossEx({ dividendDesk, dir, assertWriter, now = Date.now, m
     clearAccountHistory();
   }
   try {
-    if (book.state.adl?.arm) book.update(s => disarmAdl(s, '服务已重启，请核查 ADL 和对侧持仓'));
+    if (book.state.adl?.arm) book.update(s => applyAdlRestart(s, now(), autoResume));
     markRestart(book, now(), autoResume);
   } catch (error) { book.close(); throw error; }
   automaticCheck = Boolean(book.state.inBatch && book.state.job?.status === 'review' && !book.state.job.autoResume && !book.state.rebalance?.pending);
@@ -529,11 +529,15 @@ export function openCrossEx({ dividendDesk, dir, assertWriter, now = Date.now, m
     runtime.stopMaker?.();
     wake();
   }
+  function softInterruptAdl() {
+    runtime.stopMaker?.();
+    wake();
+  }
   const adl = createAdlMonitor(runtime, interruptAdl, () => { halted = true; interruptAdl(); }, pair => {
     const symbols = [normL205Sym(pair.legA.symbol), normL205Sym(pair.legB.symbol)];
     checkL205?.({ action: 'close', uid: book.state.binding!.uid, venues: [pair.legA.venue, pair.legB.venue],
       symbol: symbols[0]!, symbols, notionalUsd: null, reserve: false });
-  }, notifyOnce, log);
+  }, notifyOnce, log, softInterruptAdl);
   function retireIdleLink() {
     const { job, bindingVersion } = book.state, link = runtime.link;
     if (link && !working && (stopping || job?.status !== 'running' || job.id !== link.job ||
@@ -1767,7 +1771,10 @@ export function openCrossEx({ dividendDesk, dir, assertWriter, now = Date.now, m
         await runAutoResume({ runtime, lock: acquireRecoveryLock, guardL205: guardL205Open, notify: notifyOnce });
         nextCheck = now() + 3000;
       } else if (needsRebalanceRecovery() && now() >= nextCheck) {
-        const pendingText = book.state.rebalance?.pending?.intent.text ?? '';
+        const curPending = book.state.rebalance?.pending;
+        const pendingText = curPending?.intent.text ?? '';
+        const isAdlArmed = Boolean(curPending?.adlOrderId && book.state.adl?.arm && !curPending.conflict);
+        const maxAttempts = isAdlArmed ? ADL_MAX_PENDING_RECOVERIES : MAX_REBALANCE_RECOVERY_ATTEMPTS;
         if (rebalanceRecoveryText !== pendingText) {
           rebalanceRecoveryText = pendingText;
           rebalanceRecoveryAttempts = 0;
@@ -1777,16 +1784,53 @@ export function openCrossEx({ dividendDesk, dir, assertWriter, now = Date.now, m
           await acquireRecoveryLock();
           lockReady = true;
         } catch { /* Lock wait must not exhaust recovery budget */ }
-        if (lockReady && rebalanceRecoveryAttempts < MAX_REBALANCE_RECOVERY_ATTEMPTS) {
+        if (lockReady && rebalanceRecoveryAttempts < maxAttempts) {
           rebalanceRecoveryAttempts++;
           try {
-            await resolvePendingRebalance(runtime);
+            await resolvePendingRebalance(runtime, isAdlArmed ? { keepArmForAdl: true } : undefined);
             rebalanceRecoveryText = '';
             rebalanceRecoveryAttempts = 0;
           } catch { /* Keep pending rebalance order for manual reconcile; bounded retry below. */ }
         }
-        const backoff = Math.min(30_000, 3000 * (2 ** Math.min(4, Math.max(0, rebalanceRecoveryAttempts - 1))));
-        nextCheck = now() + (held ? Math.max(backoff, 30_000) : 3000);
+        if (isAdlArmed && !book.state.rebalance?.pending && book.state.adl?.incident?.status === 'checking' && book.state.adl.arm && !stopping && !blocked()) {
+          if (adl.delay() === 0) await adl.execute();
+          nextCheck = now();
+        } else if (isAdlArmed && book.state.rebalance?.pending) {
+          const p = book.state.rebalance.pending;
+          const adlState = book.state.adl;
+          if (p.conflict) {
+            book.update(s => disarmAdl(s, '保护单核对出现冲突证据，已停批撤权，请按原号核对或满 120 秒全平交接', 'conflict'));
+            nextCheck = now() + (held ? 30_000 : 3000);
+          } else if (adlState && now() >= adlHardDeadline(adlState)) {
+            book.update(s => disarmAdl(s, '保护单待核超出安全硬超时窗口，已撤权请按原号人工核对', 'timeout'));
+            nextCheck = now() + (held ? 30_000 : 3000);
+          } else if (rebalanceRecoveryAttempts >= maxAttempts) {
+            book.update(s => disarmAdl(s, '保护单原号快查已达上限（' + maxAttempts + ' 次），已撤权请按原号人工核对', 'transient-exhausted'));
+            nextCheck = now() + (held ? 30_000 : 3000);
+          } else {
+            const delayMs = ADL_PENDING_BACKOFF_MS[Math.min(ADL_PENDING_BACKOFF_MS.length - 1, Math.max(0, rebalanceRecoveryAttempts - 1))]!;
+            nextCheck = now() + delayMs;
+            if (adlState?.arm) {
+              book.update(s => {
+                if (!s.adl?.arm) return;
+                const r = ensureAdlRecovery(s.adl, now());
+                r.phase = 'reconciling-pending';
+                r.lastHeartbeatAt = now();
+                r.nextRetryAt = nextCheck;
+                r.lastReason = '保护单回执待核清，已发起第 ' + rebalanceRecoveryAttempts + '/' + maxAttempts + ' 次快查';
+                if (s.adl.incident) {
+                  s.adl.incident.phase = r.phase;
+                  s.adl.incident.nextRetryAt = nextCheck;
+                  s.adl.incident.lastRetryReason = r.lastReason;
+                  s.adl.incident.message = r.lastReason;
+                }
+              });
+            }
+          }
+        } else {
+          const backoff = Math.min(30_000, 3000 * (2 ** Math.min(4, Math.max(0, rebalanceRecoveryAttempts - 1))));
+          nextCheck = now() + (held ? Math.max(backoff, 30_000) : 3000);
+        }
       } else if (needsLegacyRecovery() && now() >= nextCheck) {
         try { await acquireRecoveryLock(); await recoverMaker(runtime); }
         catch (error) { recordRecoveryFailure('挂单或对冲原号恢复核对', error); }
@@ -1976,8 +2020,10 @@ export function openCrossEx({ dividendDesk, dir, assertWriter, now = Date.now, m
     );
   }
   function hasRebalanceRecoveryBudget() {
-    const pendingText = book.state.rebalance?.pending?.intent.text ?? '';
-    return rebalanceRecoveryText !== pendingText || rebalanceRecoveryAttempts < MAX_REBALANCE_RECOVERY_ATTEMPTS;
+    const p = book.state.rebalance?.pending;
+    const pendingText = p?.intent.text ?? '';
+    const maxAttempts = p?.adlOrderId && book.state.adl?.arm ? ADL_MAX_PENDING_RECOVERIES : MAX_REBALANCE_RECOVERY_ATTEMPTS;
+    return rebalanceRecoveryText !== pendingText || rebalanceRecoveryAttempts < maxAttempts;
   }
   function needsRebalanceRecovery() {
     const p = book.state.rebalance?.pending;
@@ -2750,7 +2796,11 @@ export function openCrossEx({ dividendDesk, dir, assertWriter, now = Date.now, m
       } else if (needsGenericPendingRecovery() && !commanding && !working) {
         try { await acquireRecoveryLock(true); await reconcileGenericPending(drainRuntime); } catch { /* Original IDs survive into the next lease. */ }
       } else if (needsRebalanceRecovery() && !commanding && !working) {
-        try { await acquireRecoveryLock(true); await resolvePendingRebalance(drainRuntime); } catch { /* Original IDs survive into the next lease. */ }
+        try {
+          await acquireRecoveryLock(true);
+          const keepArm = Boolean(book.state.rebalance?.pending?.adlOrderId && book.state.adl?.arm && !book.state.rebalance?.pending?.conflict);
+          await resolvePendingRebalance(drainRuntime, keepArm ? { keepArmForAdl: true } : undefined);
+        } catch { /* Original IDs survive into the next lease. */ }
       }
     },
     beginStop() { stopping = true; killFence += 1; clearHistoryCache(); runtime.stopMaker?.(); retireIdleLink(); wake(); },

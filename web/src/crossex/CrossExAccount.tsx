@@ -7,7 +7,7 @@ import {
 } from '../../../src/crossex/pair.ts';
 import Decimal from '../../../src/vendor/decimal.mjs';
 import {
-  adlRankView, adlStopReasonLabel, availableToClose, availableToCloseForPair, balanceBarrier, calibratedLegView, canSettleLeverage, closeSwitchPatch,
+  adlPhaseLabel, adlRankView, adlStopReasonLabel, availableToClose, availableToCloseForPair, balanceBarrier, calibratedLegView, canSettleLeverage, closeSwitchPatch,
   formatDecimal, koruQuote, legFundingInfo, leverageBarrier, num, positionMetrics, positionRiskThermometer, quoteView,
   spreadTone, summarizeLegFunding, VENUE,
   type RebalanceDraftEnvelope, type ResidualSummary, type RiskLevel, type RiskThermometerView, type RiskTrack,
@@ -60,16 +60,35 @@ function AdlProtection({ vm, state }: { vm: CrossExVM; state: State }) {
         })}
       </div>
       <small className="muted">排名查询{fresh(a.rankAt, 30_000) ? ' ' + clock(a.rankAt!) : '待更新'} · 上游先触发才会按 CrossEx 内部（5最高）分摊；Gate 1最高、BN 4最高、OKX/Bybit 5最高。排名仅预警。</small>
-      <small className="muted">保护规则：拆批 reduce_only 市价单，不回落限价 · 单批 ≤ 10,000 USD 且不超 maxMarket · 最多 10 批 · 总耗时 ≤ 45 秒 · 点差/偏离 ≤ 100 bp · 扫单冲击 ≤ 50 bp。</small>
+      <small className="muted">保护规则：自适应拆批 reduce_only 市价单，不回落限价 · 单批 ≤ 25,000 USD 且不超 maxMarket / 安全深度 · 最多 30 批 · 执行窗 ≤ 180 秒（单事件 240 秒 / 同侧合并 360 秒） · 点差/偏离 ≤ 100 bp · 扫单冲击 ≤ 50 bp · 瞬时抖动/滞后/原单核清自动短退避续跑。</small>
     </>}
-    {incident && <Callout tone={incident.status === 'done' ? 'info' : 'warning'}>
-      {stamp(incident.at)} · {incident.symbol} 减仓 {incident.qty}{incident.orderType === 'MARKET' ? '（拆批市价只减）' : ''}。{incident.message}
-      {incident.target && <> · {incident.target} 已核减 {incident.reduced ?? '待核'} / {incident.requested}
-        {incident.batches !== undefined && incident.maxBatches !== undefined && <> · {incident.batches} / {incident.maxBatches} 批</>}
-        {incident.currentBatchQty ? <>（在途 {incident.currentBatchQty}）</> : null}
-      </>}
-      {adlStopReasonLabel(incident.stopReason) ? <> · {adlStopReasonLabel(incident.stopReason)}</> : null}
-    </Callout>}
+    {incident && (() => {
+      const recovering = (incident.status === 'checking' || incident.status === 'pending') && Boolean(incident.phase);
+      const waitSec = recovering && incident.nextRetryAt && incident.nextRetryAt > vm.now
+        ? Math.ceil((incident.nextRetryAt - vm.now) / 1000)
+        : 0;
+      const phaseText = adlPhaseLabel(incident.phase);
+      const stopText = adlStopReasonLabel(incident.stopReason);
+      return <Callout tone={incident.status === 'done' ? 'info' : 'warning'}>
+        <div className="cx-adl-incident">
+          {recovering
+            ? <span className="cx-adl-pill cx-adl-pill-recover">自动恢复中{phaseText ? ' · ' + phaseText : ''}</span>
+            : incident.status === 'review'
+              ? <span className="cx-adl-pill cx-adl-pill-danger">已硬停需人工</span>
+              : null}
+          <span>
+            {stamp(incident.at)} · {incident.symbol} 减仓 {incident.qty}{incident.mergedEvents && incident.mergedEvents > 1 ? '（已合并 ' + incident.mergedEvents + ' 笔同侧）' : ''}{incident.orderType === 'MARKET' ? '（拆批市价只减）' : ''}。{incident.message}
+            {incident.target && <> · {incident.target} 已核减 {incident.reduced ?? '待核'} / {incident.requested}
+              {incident.batches !== undefined && incident.maxBatches !== undefined && <> · {incident.batches} / {incident.maxBatches} 批</>}
+              {incident.currentBatchQty ? <>（在途 {incident.currentBatchQty}）</> : null}
+            </>}
+            {recovering && incident.retryCount !== undefined && incident.maxRetries !== undefined && <> · 恢复 {incident.retryCount} / {incident.maxRetries} 次</>}
+            {recovering && waitSec > 0 ? <> · {waitSec}s 后复核</> : null}
+            {stopText ? <> · {stopText}</> : null}
+          </span>
+        </div>
+      </Callout>;
+    })()}
   </div>;
 }
 

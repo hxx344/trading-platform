@@ -121,6 +121,11 @@ export class TerminalOpenOrdersError extends Error {
 const PROOF_GUARD_MS = 120_000;
 const PROOF_AGE_MS = 86_400_000;
 
+export function beforeRebalanceWindow(at: number | undefined, sentAt: number | undefined): boolean {
+  return sentAt !== undefined && Number.isSafeInteger(sentAt) && sentAt >= 1e12 && sentAt < 1e13 &&
+    at !== undefined && Number.isSafeInteger(at) && at >= 1e12 && at < sentAt - PROOF_GUARD_MS;
+}
+
 function proofClock(sentAt: number) {
   const start = Date.now(), monotonic = performance.now();
   let previous = start;
@@ -1381,6 +1386,8 @@ export function candidateAliases(watch: EvidenceWatch, lines: readonly EvidenceR
     if (!inc && (!absent(row.text) || !absent(row.client_order_id) ||
         (kind === 'detail' && row.user_id == null) || paramConflict(row, watch.intent, trade))) continue;
     for (const fact of classify({ ...watch, orderId }, [line], kind).seen) {
+      // Broad history pages contain unrelated older fills. Never age out an exact ID or text match.
+      if (!kind && absent(row.text) && absent(row.client_order_id) && beforeRebalanceWindow(fact.at, watch.rebalanceSentAt)) continue;
       if (!inc && fact.at === undefined && fact.filled === undefined && !fact.positive &&
           !fact.conflict && !fact.identityConflict && fact.tradeId === undefined) continue;
       aliases.push({ ...fact, orderId });

@@ -2745,7 +2745,8 @@ function latch() {
 }
 
 test('#259 调仓原号与页面采证交错，重启、拒单和查无归档均不能抹去成交下限', async t => {
-  for (const mode of ['page-first', 'lookup-first', 'reject', 'archive', 'restart', 'restart-ok', 'overflow', 'different-id']) {
+  for (const mode of ['page-first', 'lookup-first', 'reject', 'archive', 'restart', 'restart-ok', 'overflow', 'different-id',
+    'old-reject', 'old-timeout', 'alias-boundary', 'alias-undated']) {
     const dir = mkdtempSync(join(tmpdir(), 'cx-rebalance-proof-'));
     const pair = EWY_PAIR, A = pair.legA.symbol, B = pair.legB.symbol;
     const at = Date.parse('2026-12-24T17:50:00Z');
@@ -2774,6 +2775,15 @@ test('#259 调仓原号与页面采证交错，重启、拒单和查无归档均
           if (!historyEnabled) return { orders: [], trades: [] };
           reading.release();
           await history.wait;
+          if (mode.startsWith('old-')) {
+            return { orders: [], trades: [{ ...trade('81', '3'), orderId: '908', at: at - 86_400_000 }] };
+          }
+          if (mode.startsWith('alias-')) {
+            assert.ok(watch && 'capture' in watch);
+            watch.capture({ user_id: '1001', symbol: B, order_id: '908', transaction_id: '81', side: 'BUY', qty: '3', price: '50',
+              ...(mode === 'alias-boundary' ? { create_time: String(at - 120_000) } : {}) }, true);
+            return { orders: [], trades: [] };
+          }
           if (mode.startsWith('restart') || mode === 'overflow') {
             if (watch && 'capture' in watch) {
               watch.capture({ user_id: '99', symbol: B, order_id: '901', text: intent.text, executed_qty: '40' }, false);
@@ -2794,12 +2804,13 @@ test('#259 调仓原号与页面采证交错，重启、拒单和查无归档均
           intent = next;
           placing.release();
           await ack.wait;
-          if (mode === 'reject') throw new OrderRejected('拒单');
-          if (mode.startsWith('restart') || mode === 'archive') throw new Error('timeout');
+          if (mode === 'reject' || mode === 'old-reject' || mode === 'alias-undated') throw new OrderRejected('拒单');
+          if (mode.startsWith('restart') || mode === 'archive' || mode === 'old-timeout' || mode === 'alias-boundary') throw new Error('timeout');
           return mode === 'different-id' ? '990' : '901';
         },
         async lookup() {
           lookups++;
+          if (mode.startsWith('old-') || mode.startsWith('alias-')) return null;
           if ((!restarted && mode.startsWith('restart')) || mode === 'archive') return null;
           if (mode === 'restart-ok') {
             live[B] = '123';
@@ -2860,7 +2871,50 @@ test('#259 调仓原号与页面采证交错，重启、拒单和查无归档均
       await state;
       ack.release();
     }
+    if (mode === 'old-reject') {
+      await assert.rejects(command, /拒单/);
+      assert.equal(svc.readonlyState().rebalance?.pending, null);
+      assert.equal(svc.readonlyState().rebalance?.lastResult?.status, 'failed');
+      assert.equal(count, 1);
+      continue;
+    }
     await Promise.all([state, command]);
+    if (mode === 'old-timeout' || mode.startsWith('alias-')) {
+      historyEnabled = false;
+      svc.close();
+      svc = open();
+      now += 121_000;
+      if (mode === 'old-timeout') {
+        assert.equal(svc.readonlyState().absentAfter, at + 120_000);
+        await svc.command('control', {
+          confirm: true, requestId: 'old-archive', jobId: 'rebalance', action: 'archive-missing', pendingText: intent.text,
+        }, 'tester');
+        assert.equal(proofs, 2);
+        assert.equal(svc.readonlyState().ownedBySymbol?.[B], '120');
+      } else {
+        assert.equal(svc.readonlyState().absentAfter, null);
+        assert.equal(svc.readonlyState().rebalance?.pending?.conflict, false);
+        await assert.rejects(svc.command('control', {
+          confirm: true, requestId: 'alias-reconcile', jobId: 'rebalance', action: 'reconcile-rebalance',
+        }, 'tester'), /冲突证据/);
+        assert.ok(lookups >= 3);
+        const after = svc.readonlyState().conflictHandoffAfter!;
+        assert.equal(after, now + 120_000);
+        assert.equal(svc.readonlyState().rebalance?.pending?.clientOrderId, intent.text);
+        assert.equal(svc.readonlyState().rebalance?.pending?.filled, '0');
+        now = after;
+        live[A] = live[B] = '0';
+        await svc.command('control', {
+          confirm: true, requestId: 'alias-handoff', jobId: 'rebalance', action: 'handoff-conflict', pendingText: intent.text,
+          uid: '1001', revision: svc.readonlyState().revision,
+        }, 'tester');
+        assert.equal(proofs, 0);
+        assert.equal(svc.readonlyState().ownedBySymbol?.[B] ?? '0', '0');
+      }
+      assert.equal(svc.readonlyState().rebalance?.pending, null);
+      assert.equal(count, 1);
+      continue;
+    }
     if (mode.startsWith('restart')) {
       // Only textless aliases were available. Bind on the new writer's first exact lookup.
       assert.equal(svc.readonlyState().rebalance?.pending?.orderId, null);

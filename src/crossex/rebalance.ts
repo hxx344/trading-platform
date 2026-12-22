@@ -4,7 +4,7 @@ import { randomUUID } from 'node:crypto';
 import type Decimal from '../vendor/decimal.mjs';
 import { ContractError } from '../contracts.ts';
 import { nyseMarketCloseInfo } from '../market/nyse-calendar.ts';
-import { isFatalOrderRejection, makerBase, OrderEvidence, OrderRejected } from './client.ts';
+import { beforeRebalanceWindow, isFatalOrderRejection, makerBase, OrderEvidence, OrderRejected } from './client.ts';
 import { FULL_FILL_TIME_SKEW_MS, rememberEvidence, watchEvidence } from './evidence.ts';
 import type { Runtime } from './execution.ts';
 import { currentMarks, fundingDeadline, koreaSession, koreaView } from './korea.ts';
@@ -611,9 +611,13 @@ export function watchRebalanceEvidence(book: Book) {
 
 // Foreign texts on the same contract are kept only to detect an ID collision
 // at binding. A textless candidate that could be ours must survive a rejection.
+function hasUnboundCandidate(p: RebalancePending) {
+  // Recheck persisted aliases from older versions, including after a restart.
+  return !p.orderId && p.aliases?.some(row => !row.identityConflict && !beforeRebalanceWindow(row.at, p.sentAt));
+}
+
 export function hasRebalanceEvidence(p: RebalancePending) {
-  return !!(p.conflict || p.evidenceSeen || p.orderId || p.positive || p.filled !== '0' ||
-    p.aliases?.some(row => !row.identityConflict));
+  return !!(p.conflict || p.evidenceSeen || p.orderId || p.positive || p.filled !== '0' || hasUnboundCandidate(p));
 }
 
 function validateRebalanceReport(pending: RebalancePending, order: Order) {
@@ -1023,6 +1027,16 @@ export async function resolvePendingRebalance(runtime: Runtime, opts?: { keepArm
     }
     // The shared watch already saved the non-terminal progress. Never count it as an interrupted read.
     validate();
+  }
+  // A textless candidate is never proof of a fill or of absence. Give the exact lookup
+  // time to bind before requiring a separate, manual two-snapshot flat handoff.
+  if (hasUnboundCandidate(current()) && now() >= initial.sentAt + REBALANCE_SETTLEMENT_DELAY_MS) {
+    await runtime.reads.settle(initial.intent.text, () => {
+      if (hasUnboundCandidate(current())) watch.record([{ conflict: true }]);
+    });
+    if (current().conflict) {
+      throw conflict('调仓委托存在冲突证据，不能自动结清，请人工核对或在外部全平满 120 秒后交接');
+    }
   }
   throw conflict('调仓委托结果未确认，请按原编号核对，未重发');
 }

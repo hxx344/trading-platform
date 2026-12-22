@@ -172,6 +172,7 @@ export function watchEvidence(book: Book, slot: Slot = 'pending'): EvidenceWatch
   if (!binding || !intent) return;
   return {
     uid: binding.uid, intent,
+    ...(slot === 'rebalance' ? { rebalanceSentAt: book.state.rebalance!.pending!.sentAt } : {}),
     get orderId() { return evidence(book, slot)?.pendingId ?? null; },
     record(rows, aliases) {
       const s = book.state;

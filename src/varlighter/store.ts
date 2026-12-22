@@ -575,7 +575,8 @@ export function openVarLighterStore(file: string) {
   const writeState = db.prepare('INSERT INTO state(key, json, updated_at) VALUES (?, ?, ?) ON CONFLICT(key) DO UPDATE SET json = excluded.json, updated_at = excluded.updated_at');
   const pruneCommandStatesStmt = db.prepare(`UPDATE state SET json = json_remove(json, '$.result') WHERE key IN (
     SELECT key FROM state
-    WHERE (key LIKE 'dexCommand:v1:%' OR key LIKE 'dexCommandReduction:v1:%')
+    WHERE (key LIKE 'dexCommand:v1:%' OR key LIKE 'dexCommandReduction:v1:%'
+      OR key LIKE 'dexCommand:v2:%' OR key LIKE 'dexCommandReduction:v2:%')
       AND updated_at < ?
       AND json_valid(json) AND json_type(json, '$.result') IS NOT NULL
       AND (json_extract(json, '$.receipt') IS NOT NULL OR json_extract(json, '$.rejected') IS NOT NULL)

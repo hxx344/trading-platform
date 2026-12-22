@@ -217,7 +217,14 @@ test('#246 持久额度读取失败拒绝新增，真实平仓确认与原单撤
       const bz = { ...openIntent(), symbol: 'BZUSDT' };
       const pending = await ex.preview(bz, SESSION);
       const row = db.prepare('SELECT json FROM jobs WHERE id = ?').get(held.id)!;
-      db.prepare("UPDATE jobs SET json = json_set(json, '$.legs[0].instrument.contractSize', 'PRIVATE-ACCOUNT-ID') WHERE id = ?").run(held.id);
+      for (const [field, value] of [
+        ['quantity', '0'], ['instrument.contractSize', '0'],
+        ['accountKey', accountKey({ ...SIM_BINDINGS[0], environment: 'mainnet' })],
+      ] as const) {
+        db.prepare('UPDATE jobs SET json = json_set(?, ?, ?) WHERE id = ?').run(row.json!, '$.legs[0].' + field, value, held.id);
+        assert.equal(arbiter.checkStoreHealth().ok, false, field);
+      }
+      db.prepare("UPDATE jobs SET json = json_set(?, '$.legs[0].instrument.contractSize', 'PRIVATE-ACCOUNT-ID') WHERE id = ?").run(row.json!, held.id);
       const unavailable = (err: unknown) => err instanceof ContractError && err.code === 'l205_store_unavailable' && err.status === 503;
       assert.throws(() => ex.confirm(confirmBody(pending.id), SESSION), unavailable);
       await assert.rejects(ex.preview(bz, SESSION), unavailable);

@@ -13,7 +13,7 @@ type ConfirmKind = 'confirm' | 'confirm-four-leg';
 interface PreviewRow { session: string; expires_at: number; consumed_job: string | null; json: string }
 
 /** Every symbol a job or preview holds on its account: its legs, and a rebalance's other leg too. */
-const lockResources = (value: { legs: readonly PlannedLeg[]; rebalance?: { counter: Pick<RebalanceCounter, 'symbol'> } }): string[] =>
+export const lockResources = (value: { legs: readonly PlannedLeg[]; rebalance?: { counter: Pick<RebalanceCounter, 'symbol'> } }): string[] =>
   [...value.legs.map(leg => `${leg.accountKey}:${leg.symbol}`), ...(value.rebalance && value.legs[0] ? [`${value.legs[0].accountKey}:${value.rebalance.counter.symbol}`] : [])];
 
 /** Confirmation methods run inside the caller's fenced write on this SQLite connection. */

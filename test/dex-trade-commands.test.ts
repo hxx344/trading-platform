@@ -202,7 +202,7 @@ test('编号命令通过网页会话、执行面和 DEX IPC，写前掉答未知
     changeAcceptedAt.run(firstLimit.receipt.acceptedAt, originalKey);
     assert.deepEqual(await json<TradeRequestStatus>(status(configA, cookie, 'live-settings')), firstLimit);
 
-    db.exec("CREATE TRIGGER fail_dex_receipt BEFORE INSERT ON state WHEN NEW.key LIKE 'dexCommand:v1:%' AND json_type(NEW.json, '$.receipt') IS NOT NULL BEGIN SELECT RAISE(ABORT, 'receipt fault'); END");
+    db.exec("CREATE TRIGGER fail_dex_receipt BEFORE INSERT ON state WHEN NEW.key LIKE 'dexCommand:v2:%' AND json_type(NEW.json, '$.receipt') IS NOT NULL BEGIN SELECT RAISE(ABORT, 'receipt fault'); END");
     const stopInput = { on: false, limits: { ...initialLive.limits, perTradeUsd: initialLive.limits.perTradeUsd + 1 } };
     const reduceId = commandId('live-settings', stopInput);
     const stop = await json<TradeRequestStatus>(write(switchPath, { requestId: reduceId, input: stopInput }));
@@ -213,7 +213,7 @@ test('编号命令通过网页会话、执行面和 DEX IPC，写前掉答未知
     assert.equal((await write(switchPath, { requestId: reduceId, input: { on: true } })).status, 409);
     db.exec('DROP TRIGGER fail_dex_receipt');
 
-    db.exec("CREATE TRIGGER fail_dex_claim BEFORE INSERT ON state WHEN NEW.key LIKE 'dexCommand:v1:%' BEGIN SELECT RAISE(ABORT, 'claim fault'); END");
+    db.exec("CREATE TRIGGER fail_dex_claim BEFORE INSERT ON state WHEN NEW.key LIKE 'dexCommand:v2:%' BEGIN SELECT RAISE(ABORT, 'claim fault'); END");
     const paused = { revision: 2, global: { paused: true } }, pauseId = commandId('settings', paused);
     const changed = { revision: 2, global: { minSamples: 180 } };
     await assertUnconfirmed(commandId('settings', changed), changed);
@@ -361,7 +361,7 @@ for (const fault of ['回执读取失败', '受理时间损坏'] as const) test(
     assert.equal(duplicate.state, 'unavailable');
     assert.equal(journal.read('order-bench-stop', usedId, original, project).state, 'unavailable');
     assert.equal(journal.read('order-bench-stop', usedId, other, project).state, 'unknown');
-    assert.equal(store.commandIdentity('no-primary-record', `dexCommandReduction:v1:${usedId}`), null);
+    assert.equal(store.commandIdentity('no-primary-record', `dexCommandReduction:v2:${usedId}`), null);
     assert.deepEqual(executions, [['ob-original', true]]);
   };
   await assertOriginalOwner();
@@ -370,7 +370,7 @@ for (const fault of ['回执读取失败', '受理时间损坏'] as const) test(
   journal = startJournal();
   await assertOriginalOwner();
 
-  assert.equal(store.commandIdentity(dexCommandKey(newId), `dexCommandReduction:v1:${newId}`), null);
+  assert.equal(store.commandIdentity(dexCommandKey(newId), `dexCommandReduction:v2:${newId}`), null);
   const reduction = (await journal.submit('order-bench-stop', newInput, other, run, project)).body as TradeRequestStatus;
   assert.equal(reduction.state, 'unknown');
   assert.deepEqual(executions, [['ob-original', true], ['ob-current', false]]);
@@ -431,7 +431,7 @@ test('纯停发的原号在两处编号写入失败并重开库后仍无法启�
   t.after(() => { store.close(); removeTempDir(dir); });
   const faultConnection = new DatabaseSync(file);
   try {
-    faultConnection.exec("CREATE TRIGGER fail_dex_claims BEFORE INSERT ON state WHEN NEW.key LIKE 'dexCommand%:v1:%' BEGIN SELECT RAISE(ABORT, 'stop journal unavailable'); END");
+    faultConnection.exec("CREATE TRIGGER fail_dex_claims BEFORE INSERT ON state WHEN NEW.key LIKE 'dexCommand%:v2:%' BEGIN SELECT RAISE(ABORT, 'stop journal unavailable'); END");
     const subject = 's'.repeat(43), stopId = commandId('live-settings', { on: false });
     const project = () => undefined;
     const shouldNotRun = async () => assert.fail('错误的范围不能进入业务');
@@ -445,7 +445,7 @@ test('纯停发的原号在两处编号写入失败并重开库后仍无法启�
     }, project);
     assert.equal((stop.body as TradeRequestStatus).state, 'unknown');
     assert.equal(liveEnabled, false);
-    assert.equal(store.commandIdentity(dexCommandKey(stopId), 'dexCommandReduction:v1:' + stopId), null);
+    assert.equal(store.commandIdentity(dexCommandKey(stopId), 'dexCommandReduction:v2:' + stopId), null);
     const mixed = { on: false, limits: { perTradeUsd: 180 } };
     await assert.rejects(journal.submit('live-settings', { requestId: commandId('live-settings', mixed), input: mixed }, subject, shouldNotRun, project), /stop journal unavailable/);
 
@@ -477,7 +477,7 @@ test('纯停发两处失写并重启后，原编号仍只绑定同一配对及�
   let dex = createVarLighterModule('dex', dir, offline, () => {}, Date.now);
   const stop = () => dex.run({ stopped: () => true, pause: async () => {} });
   t.after(async () => { await stop(); fault.close(); removeTempDir(dir); });
-  fault.exec("CREATE TRIGGER fail_dex_claims BEFORE INSERT ON state WHEN NEW.key LIKE 'dexCommand%:v1:%' BEGIN SELECT RAISE(ABORT, 'stop journal unavailable'); END");
+  fault.exec("CREATE TRIGGER fail_dex_claims BEFORE INSERT ON state WHEN NEW.key LIKE 'dexCommand%:v2:%' BEGIN SELECT RAISE(ABORT, 'stop journal unavailable'); END");
 
   const operation = 'pair-mode', tradeSubject = 's'.repeat(43);
   const settings = async () => ((await dex.handlers.page({ method: 'GET', path: 'state', query: [] })).body as { settings: Settings }).settings;
@@ -498,7 +498,7 @@ test('纯停发两处失写并重启后，原编号仍只绑定同一配对及�
   assert.equal(((await write(input)).body as TradeRequestStatus).state, 'unknown');
   assert.deepEqual(await state(), retained);
   const claim = fault.prepare('SELECT key FROM state WHERE key IN (?, ?)');
-  const claims = () => claim.all(dexCommandKey(requestId), 'dexCommandReduction:v1:' + requestId);
+  const claims = () => claim.all(dexCommandKey(requestId), 'dexCommandReduction:v2:' + requestId);
   assert.deepEqual(claims(), []);
 
   fault.exec('DROP TRIGGER fail_dex_claims');
@@ -684,6 +684,7 @@ test('#269 测速终态只压缩结果，SQLite 重启后旧号不再派发', as
     assert.ok(accepted.result);
     const legacy = old(request.requestId);
     db.setState(dexCommandKey(legacy), accepted, clock);
+    assert.equal(((await submit(cs, { requestId: legacy, input })).body as TradeRequestStatus).state, 'accepted');
     const reduction = 'dexCommandReduction:v1:fixture';
     db.setState(reduction, { ...accepted, extra: 42 }, clock);
     db.setState('other:key', accepted, clock);
@@ -703,8 +704,17 @@ test('#269 测速终态只压缩结果，SQLite 重启后旧号不再派发', as
     db.close();
     db = openVarLighterStore(file);
     clock += 10 * COMMAND_RETENTION_MS;
+    // 旧版回退后按原 SQL 删除所有 v1 超龄终态。新号仍可查，旧号查无时只保留未知。
+    const rollback = new DatabaseSync(file);
+    try {
+      rollback.prepare(`DELETE FROM state WHERE (key LIKE 'dexCommand:v1:%' OR key LIKE 'dexCommandReduction:v1:%')
+        AND updated_at < ? AND (json_extract(json, '$.receipt') IS NOT NULL OR json_extract(json, '$.rejected') IS NOT NULL)`)
+        .run(clock - COMMAND_RETENTION_MS);
+    } finally { rollback.close(); }
     const restarted = createDexCommandStore(db, () => clock);
-    for (const requestId of [request.requestId, legacy]) {
+    assert.equal(((await submit(restarted, { requestId: legacy, input })).body as TradeRequestStatus).state, 'unknown');
+    {
+      const requestId = request.requestId;
       const res = await submit(restarted, { requestId, input });
       assert.deepEqual((res.body as { receipt: unknown }).receipt, accepted.receipt);
       assert.equal((await submit(restarted, { requestId, input }, 'x'.repeat(43))).status, 409);

@@ -934,7 +934,7 @@ test('#161 各池先锁存，单池减仓失败不会跳过其他池，重启后
       equity: 1000, collateral: 1000, marginUsed: usage * 10, available: 1000 - usage * 10,
     } }),
     refreshAccounts: async () => {},
-    openPositions: () => [makePos('one', 'lighter:A|rh:A', 'lighter', 'rh', 500),
+    openPositions: () => [makePos('one', 'lighter:A|entropy:A', 'lighter', 'entropy', 1200),
       makePos('two', 'rh:B|xyz:B', 'rh', 'xyz', 900)],
     requestClosePosition(id) {
       calls.push(id);
@@ -950,8 +950,8 @@ test('#161 各池先锁存，单池减仓失败不会跳过其他池，重启后
   usage = 70;
   const next = boot();
   assert.deepEqual((await next.runCycle(cfg, signal)).blockedVenues, ['lighter', 'entropy', 'xyz']);
-  assert.equal(calls.length, 4);
+  assert.equal(calls.length, 3, '共享切片已成功申请时，另一池不能再平一笔');
   usage = 65;
   assert.deepEqual((await next.runCycle(cfg, signal)).blockedVenues, []);
-  assert.equal(calls.length, 4);
+  assert.equal(calls.length, 3);
 });

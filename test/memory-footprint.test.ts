@@ -14,6 +14,7 @@ import { setTimeout as pause } from 'node:timers/promises';
 import { gunzipSync } from 'node:zlib';
 import { FundingSeries } from '../src/core/compact-history.ts';
 import { createDexCommandStore } from '../src/dex/command-store.ts';
+import { dexCommandKey } from '../src/dex/command-write.ts';
 import { canonicalJson, formatDexCommandId } from '../src/dex/trade-commands.ts';
 import { sendWebAsset } from '../src/http-public.ts';
 import { createMarketServer } from '../src/market/server.ts';
@@ -120,7 +121,7 @@ test('createDexCommandStore 有界 LRU 淘汰普通缓存但永不驱逐 rowKey=
   const writeFpHex = writeFpBuf.toString('hex');
   for (let i = 0; i < 2_050; i++) {
     const id = formatDexCommandId('live-settings', 'write', randomUUID(), writeFpB64);
-    const key = `dexCommand:v1:${id}`;
+    const key = dexCommandKey(id);
     persisted.set(key, { key, subject: subjectHash, operation: 'live-settings', fingerprint: writeFpHex });
     normalIds.push(id);
     store.read('live-settings', id, 'session-B', () => null);

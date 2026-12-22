@@ -1,3 +1,4 @@
+import { isLegacyDexCommandId } from './command-write.ts';
 import { UUID } from '../contracts.ts';
 import { TRADE_REQUEST_VERSION, tradeRequestResolution, type TradeRequestStatus } from '../trade-request.ts';
 
@@ -65,9 +66,6 @@ export function isDexCommandId(value: unknown, operation: DexOperation, intent?:
     : prefix === commandIdPrefix(operation, 'stop', version) || prefix === commandIdPrefix(operation, 'write', version);
 }
 
-export function isLegacyDexCommandId(id: string): boolean {
-  return id.startsWith('dex-v1-');
-}
 
 export const isTradeSubject = (value: unknown): value is string => typeof value === 'string' && value.length === 43 && /^[\w-]+$/.test(value);
 

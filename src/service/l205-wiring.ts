@@ -9,6 +9,7 @@ import type { CrossExL205CheckInput, CrossExService } from '../crossex/service.t
 import type { ExDivL205QuotaCheck } from '../exdiv-arb/executor.ts';
 import type { OkxKoruL205QuotaCheck, OkxKoruSymbol } from '../exdiv-arb/okx-koru/types.ts';
 import type { FundingBookL205OrderCheck } from '../fundingbook/engine.ts';
+import { lockResources } from '../legs/acceptance.ts';
 import { jobNotional, type ExternalConflictCheck, type Job } from '../legs/executor.ts';
 import { legacyPairRecords } from '../legs/legacy-pair-records.ts';
 import type { OptionsL205OrderCheck } from '../options/engine.ts';
@@ -181,7 +182,9 @@ function readExecutorQuotas(db: DatabaseSync | undefined): L205ExecutorQuota[] {
   try {
     const cache = stmtCacheFor(db);
     cache.activeJobs ??= db.prepare(`
-      SELECT active.id, j.json FROM (
+      SELECT active.id, j.json,
+        (SELECT json_group_array(resource) FROM locks WHERE job_id = active.id) AS resources
+      FROM (
         SELECT id FROM jobs WHERE final = 0
         UNION SELECT job_id FROM locks
       ) AS active LEFT JOIN jobs j ON j.id = active.id
@@ -195,8 +198,15 @@ function readExecutorQuotas(db: DatabaseSync | undefined): L205ExecutorQuota[] {
       if (job.action !== 'open' || !Array.isArray(job.legs) || job.legs.length !== (job.rebalance ? 1 : 2)) throw unavailable();
       const market = legacyPairRecords.marketOfJob(job);
       if (job.market !== undefined && job.market !== market) throw unavailable();
+      const locked = JSON.parse(String(row.resources)) as string[];
+      const expected = lockResources(job);
+      if (locked.length && (locked.length !== expected.length || expected.some(key => !locked.includes(key)))) throw unavailable();
       const accounts = new Set<string>();
+      let notionalUsd = 0;
       for (const leg of job.legs) {
+        const amount = Number(jobNotional([leg]));
+        if (!Number.isFinite(amount) || amount <= 0) throw unavailable();
+        notionalUsd = Math.max(notionalUsd, amount);
         if (!VENUES.includes(leg.venue) || !leg.symbol || (market !== 'native' && !MARKET_SYMBOLS[market].includes(leg.symbol))
           || !leg.accountId || !(['mainnet', 'simulated'] as const).some(environment =>
             leg.accountKey === accountKey({ venue: leg.venue, environment, accountId: leg.accountId }))) throw unavailable();
@@ -204,8 +214,6 @@ function readExecutorQuotas(db: DatabaseSync | undefined): L205ExecutorQuota[] {
         if (key === '*') throw unavailable();
         accounts.add(key);
       }
-      const notionalUsd = Number(jobNotional(job.legs));
-      if (!Number.isFinite(notionalUsd) || notionalUsd <= 0) throw unavailable();
       quotas.push({ module: market === 'native' ? 'native-spread' : market, notionalUsd, accounts });
     }
     return quotas;

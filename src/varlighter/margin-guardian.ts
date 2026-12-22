@@ -700,18 +700,19 @@ export function createMarginGuardian(deps: MarginGuardianDeps) {
 
       // 所有池先锁存，再尝试减仓。持仓保存失败仍需处理其余池，同一切片本轮最多申请一次。
       const attempted = new Set<string>();
+      const closingVenues = new Set<LiveVenue>();
       const errors: unknown[] = [];
       for (const pool of pools) {
         if (cycleOutcomes.get(pool.stateKey) !== 'triggered') continue;
         const at = deps.now();
         if (parentSignal.aborted || configEpoch !== epochAtStart) break;
         const state = effectivePoolState(pool, at);
-        if (state.status !== 'triggered') continue;
+        if (state.status !== 'triggered' || pool.venues.some(venue => closingVenues.has(venue))) continue;
         const positions = deps.openPositions();
         if (positions.some(pos => pos.state === 'closing' && pos.closeReason === 'margin_guardian'
           && (pool.venues.includes(pos.a.venue) || pool.venues.includes(pos.b.venue)))) continue;
-        const target = pickGuardianUnwindClip(positions, pool.venues);
-        if (!target || attempted.has(target.id)) continue;
+        const target = pickGuardianUnwindClip(positions.filter(pos => !attempted.has(pos.id)), pool.venues);
+        if (!target) continue;
         attempted.add(target.id);
         try {
           if (!deps.requestClosePosition(target.id, 'margin_guardian', at)) continue;
@@ -719,6 +720,8 @@ export function createMarginGuardian(deps: MarginGuardianDeps) {
           errors.push(error);
           continue;
         }
+        closingVenues.add(target.a.venue);
+        closingVenues.add(target.b.venue);
         const notional = round2(positionNotional(target));
         pushEvent({
           at, venue: pool.primaryVenue, kind: 'unwind', usagePct: state.usagePct,

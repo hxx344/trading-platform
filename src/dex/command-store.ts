@@ -2,9 +2,9 @@ import { createHash } from 'node:crypto';
 import { TRADE_REQUEST_CONFLICT_CODE, TRADE_REQUEST_VERSION, tradeRequestResolution,
   type TradeRequestReceipt, type TradeRequestResolution, type TradeRequestStatus, type TradeRequestRejectionCode,
 } from '../trade-request.ts';
-import { dexCommandKey, type DexCommandWrite } from './command-write.ts';
+import { dexCommandKey, dexReductionKey as reductionKey, isLegacyDexCommandId, type DexCommandWrite } from './command-write.ts';
 import type { DexPageAnswer } from './protocol.ts';
-import { DEX_COMMANDS, canonicalJson, dexReductionInput, isDexCommandId, isLegacyDexCommandId, isDexOperation, isPureDexReduction, type DexOperation } from './trade-commands.ts';
+import { DEX_COMMANDS, canonicalJson, dexReductionInput, isDexCommandId, isDexOperation, isPureDexReduction, type DexOperation } from './trade-commands.ts';
 
 interface CommandIdentity {
   subject: string;
@@ -53,8 +53,6 @@ function refused(status: number, code: string, message: string, requestId?: stri
 function accepted(receipt: TradeRequestReceipt, value?: unknown): TradeRequestResolution {
   return { state: 'accepted', receipt, result: value === undefined ? { state: 'unavailable' } : { state: 'available', value } };
 }
-
-const reductionKey = (id: string) => `dexCommandReduction:v1:${id}`;
 
 type Claim = CommandIdentity & { rowKey: string | null; at: number };
 type Lookup = Claim | null | 'unavailable';

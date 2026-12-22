@@ -9416,6 +9416,7 @@ for (const [kind, filled] of (['pooled', 'position', 'single', 'pooled-low', 'po
     }
     assert.equal(f.flags.cancels, 0, note);
     assert.equal(s.job!.status, kind === 'pooled-enough' ? 'paused' : 'running', note);
+    if (kind === 'pooled-enough') assert.match(s.job!.message, /可用保证金不足（含剩余计划.*双腿已配平/, note);
     assert.deepEqual([s.owned.GATE, s.owned.BINANCE], ['10', '-10'], note);
   });
 }

@@ -528,7 +528,7 @@ async function liveAccount(
       assetsChanged = beforeAssets !== feed.version;
       meta.singleUsdt = false;
       // 推送过的币种在账户里缺行，不能当作单纯的读取重叠。
-      const overlap = assetsChanged || [...feed.pending.keys()].every(key => meta.assets.has(key));
+      const overlap = assetsChanged || [...feed.pending.keys(), ...feed.limits.keys()].every(key => meta.assets.has(key));
       meta.assetIssue = { reason: pending, retryable: true, overlap };
     }
   }
@@ -1250,13 +1250,24 @@ export async function executeMaker(rt: Runtime, initialPrice: Pricing, initialGu
     }
     // 推送与读取重叠只作废这次快照。活单的有效期由上次完整核仓决定，
     // 这里不延长。新增负债、余额不足和已收紧的额度仍立即撤单。
-    let overlapReads = 0, overlapSince = 0;
-    function rereadLive(a: Account, moved = false) {
+    let overlapReads = 0, overlapSince = 0, overlapFill = '0';
+    function rereadLive(a: Account, moved?: Market) {
       const issue = makerBase(a)?.assetIssue, risk = fast?.restrict(a, true) ?? a;
       if (!auditAssets || !(moved ? !issue : issue?.overlap) || risk.openBlocked || !new D(risk.available).gt(0) ||
           !new D(a.available).gt(0) || withdrawing || withdrawalPending() ||
           !harmlessAssetOverlap(link?.assetFeed)) return false;
-      if (!overlapReads) overlapSince = now();
+      const m = moved ?? link?.prices.snapshot(plan), { makerFilled } = book.state.job!, at = now();
+      if (m) {
+        const decision = evaluateMaker(adjustMarketCapacity(m), plan, at, { ...risk, positions: { ...book.state.owned }, openOrders: [] },
+          maker.price, limit, new D(maker.qty).minus(makerFilled!).plus(gap(book.state)).toFixed(), job.startOwned ?? '0', pace(at));
+        // 读取重叠时盘口变化仍由原有监控处理，这里只看风险。
+        if (decision.action === 'withdraw' && (moved || decision.reason === 'risk')) return false;
+      }
+      if (overlapFill !== makerFilled) {
+        overlapReads = 0;
+        overlapFill = makerFilled!;
+      }
+      if (!overlapReads) overlapSince = at;
       if (overlapReads >= LIVE_REREAD_MAX || now() < overlapSince || now() - overlapSince >= LIVE_REREAD_MS) return false;
       overlapReads++;
       return true;
@@ -2201,7 +2212,7 @@ export async function executeMaker(rt: Runtime, initialPrice: Pricing, initialGu
           const [prior, a] = result;
           if (!auditTracking(raw!, false)) {
             nextTrack = now();
-            await rt.pause(20 * overlapReads);
+            await waitForFill(20 * overlapReads);
             continue;
           }
           const m = link?.prices.latest(prior, plan) ?? prior;
@@ -2210,18 +2221,18 @@ export async function executeMaker(rt: Runtime, initialPrice: Pricing, initialGu
           const moved = revision !== fast?.revision;
           if (moved && !auditAssets) withdraw('adverse');
           if (withdrawing) continue;
-          const remaining = new D(maker.qty).minus(book.state.job!.makerFilled!).plus(gap(book.state));
-          const at = now();
-          const decision = evaluateMaker(adjustMarketCapacity(m), plan, at, fast?.restrict(a, moved) ?? a, maker.price, limit, remaining.toFixed(), job.startOwned ?? '0', pace(at));
           if (moved) {
             // 核仓途中到达的推送只作废本次结果。行情或额度已不利时仍立即撤单。
-            if (decision.action === 'withdraw' || !rereadLive(raw!, true)) withdraw('adverse');
+            if (!rereadLive(raw!, m)) withdraw('adverse');
             else {
               nextTrack = now();
-              await rt.pause(20 * overlapReads);
+              await waitForFill(20 * overlapReads);
             }
             continue;
           }
+          const remaining = new D(maker.qty).minus(book.state.job!.makerFilled!).plus(gap(book.state));
+          const at = now();
+          const decision = evaluateMaker(adjustMarketCapacity(m), plan, at, fast?.restrict(a) ?? a, maker.price, limit, remaining.toFixed(), job.startOwned ?? '0', pace(at));
           overlapReads = 0;
           if (decision.action === 'withdraw') {
             withdraw(decision.reason === 'risk' ? 'risk' : 'adverse');

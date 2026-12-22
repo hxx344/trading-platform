@@ -125,6 +125,47 @@ export function harmlessAssetOverlap(feed: AssetFeed | undefined) {
     [row.available, row.balance, row.equity].every(n => n === undefined || new D(n).gt(0) || feed.debts?.has(key)));
 }
 
+// Mark and PnL may change between frames. Retain the adverse difference
+// without requiring perpetual exact equality or granting any credit.
+function pushedChange(row: AssetEvidence, pushed: AssetEvidence) {
+  const px = new AssetDecimal(row.price ?? 0);
+  const high = AssetDecimal.max(pushed.price ?? px, px);
+  const low = AssetDecimal.min(pushed.lowPrice ?? px, px);
+  const net = AssetDecimal.min(pushed.equity ?? row.equity ?? 0, row.equity ?? 0);
+  return {
+    high,
+    drop: px.times(row.equity ?? 0).minus(net.times(net.lt(0) ? high : low)),
+    im: high.times(AssetDecimal.max(row.initial, pushed.initial)).minus(px.times(row.initial)),
+    mm: high.times(AssetDecimal.max(row.maintenance, pushed.maintenance)).minus(px.times(row.maintenance)),
+  };
+}
+
+function pushedLimit(a: Account, meta: NonNullable<ReturnType<typeof makerBase>>, loss: InstanceType<typeof AssetDecimal>, extra: InstanceType<typeof AssetDecimal>, upkeep: InstanceType<typeof AssetDecimal>) {
+  const equity = new AssetDecimal(meta.equityLimit).minus(loss);
+  const cap = AssetDecimal.min(new AssetDecimal(a.available).minus(loss).minus(extra), equity.minus(a.initialMargin).minus(extra));
+  return { cap: AssetDecimal.max(0, cap), short: equity.lte(new AssetDecimal(meta.maintenanceFloor).plus(upkeep)) || cap.lte(0) };
+}
+
+// Only estimates whether a live order may wait for another read. Never a budget
+// for new orders: checkAssetFeed still has to verify the pushed rows.
+function pendingAvailable(feed: AssetFeed, a: Account) {
+  const meta = makerBase(a);
+  if (!meta) return;
+  let loss = new AssetDecimal(0), extra = new AssetDecimal(0), upkeep = new AssetDecimal(0);
+  // A verified snapshot already carries the retained limits.
+  for (const [key, pushed] of [...feed.pending, ...(meta.assetIssue ? feed.limits : [])]) {
+    const row = meta.assets.get(key);
+    if (!row) return;
+    const { high, drop, im, mm } = pushedChange(row, pushed);
+    const lag = (field: 'available' | 'balance') => high.times(new AssetDecimal(row[field] ?? 0).minus(pushed[field] ?? row[field] ?? 0));
+    loss = loss.plus(AssetDecimal.max(drop, lag('balance'), lag('available').minus(im)));
+    extra = extra.plus(im);
+    upkeep = upkeep.plus(mm);
+  }
+  const { cap, short } = pushedLimit(a, meta, loss, extra, upkeep);
+  return short ? '0' : cap.toFixed();
+}
+
 // No amounts leave this connection. A currency push can retire the old
 // spending authority, never replace the account-wide margin calculation.
 function observePool(feed: AssetFeed, row: Row, uid: string) {
@@ -184,27 +225,18 @@ export function checkAssetFeed(link: MakerLink, a: Account, before: number | und
       pushed.balance !== undefined && (current.balance === undefined || new D(pushed.balance).lt(current.balance)) ? 'balance' : '';
     if (field) return (feed.gap ? feed.gap.reason + '，' : '') + '资产推送 ' + pushed.label + ' ' + field + ' 尚未由 accounts.assets 核实';
     if (!current) continue;
-    // Mark and PnL may change between frames. Retain the adverse difference
-    // without requiring perpetual exact equality or granting any credit.
-    const px = new AssetDecimal(current.price ?? 0);
-    const high = AssetDecimal.max(pushed.price ?? px, px);
-    const low = AssetDecimal.min(pushed.lowPrice ?? px, px);
-    const net = AssetDecimal.min(pushed.equity ?? current.equity ?? 0, current.equity ?? 0);
-    const drop = px.times(current.equity ?? 0).minus(net.times(net.lt(0) ? high : low));
-    const im = high.times(AssetDecimal.max(current.initial, pushed.initial)).minus(px.times(current.initial));
-    const mm = high.times(AssetDecimal.max(current.maintenance, pushed.maintenance)).minus(px.times(current.maintenance));
+    const { drop, im, mm } = pushedChange(current, pushed);
     if (drop.gt(0) || im.gt(0) || mm.gt(0)) uncovered.set(key, pushed);
     loss = loss.plus(drop);
     extra = extra.plus(im);
     upkeep = upkeep.plus(mm);
   }
   if (uncovered.size) {
-    const equity = new AssetDecimal(meta.equityLimit).minus(loss);
-    const cap = AssetDecimal.min(new AssetDecimal(a.available).minus(loss).minus(extra), equity.minus(a.initialMargin).minus(extra));
-    if (equity.lte(new AssetDecimal(meta.maintenanceFloor).plus(upkeep)) || cap.lte(0)) {
+    const { cap, short } = pushedLimit(a, meta, loss, extra, upkeep);
+    if (short) {
       a.openBlocked ||= '资产推送收紧后专户保证金不足，' + [...uncovered.values()].map(v => v.label).slice(0, 6).join('、');
     }
-    a.available = AssetDecimal.max(0, cap).toFixed();
+    a.available = cap.toFixed();
     meta.singleUsdt = false;
   }
   const gap = feed.gap;
@@ -1347,12 +1379,16 @@ export function makerState(link: MakerLink, book: Book, initialBase: Account, si
       positionMaxLeverage: risk.positionMaxLeverage, available: budget.toFixed(),
     };
   }
-  // 重叠期间也要看到已收紧的额度和杠杆，只忽略“待核实”本身。
-  function restrict(a: Account, ignorePending = false) {
+  // estimatePending 只用于判断活单能否等下一次读取，按待核推送的不利差额收紧，不能用于发单。
+  function restrict(a: Account, estimatePending = false) {
     if (closing) return a;
     if (blockedByRead) return { ...a, openBlocked: blockedByRead };
-    if (!ignorePending && link.assetFeed?.pending.size) return { ...a, openBlocked: '专户资产已变化，等待核实全户保证金' };
     let availableAmt = D.min(a.available, readLimit ?? a.available);
+    if (link.assetFeed?.pending.size) {
+      const left = estimatePending ? pendingAvailable(link.assetFeed, a) : undefined;
+      if (left === undefined) return { ...a, openBlocked: '专户资产已变化，等待核实全户保证金' };
+      availableAmt = D.min(availableAmt, left);
+    }
     for (const [key, samples] of limits) {
       for (const [at, entry] of samples.values) {
         if (!recent(at)) continue;

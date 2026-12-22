@@ -552,6 +552,21 @@ test('接口返回 429 后按要求等待，不随快速重试继续请求', asy
   assert.equal(f.sent, sent + 1);
 });
 
+test('首次限频等待期间人工暂停后不再自动恢复', async t => {
+  const f = await fixture(t);
+  f.flags.place = i => i.venue === 'BINANCE' ? REFUSED : undefined;
+  f.flags.limited = 5000;
+  await f.start();
+  await f.service.tick();
+  await f.service.tick();
+  const { sent } = f;
+  await f.control('pause');
+  f.flags.limited = 0;
+  await f.run(60);
+  assert.equal(f.sent, sent);
+  assert.equal((await f.job()).autoResume, undefined);
+});
+
 test('同一原因的复查记录合并计数，不挤掉其他原因', () => {
   const job = {} as Job;
   logCheck(job, 1, '甲', '未通过');

@@ -9363,7 +9363,7 @@ for (const [filled, races] of (['0.4', '6'] as const).flatMap(q => [1, 2, 3].map
 }
 
 // 同一次核仓里，账户已读完、行情仍在途时到达的推送也只作废本次结果。
-for (const [kind, filled] of (['pooled', 'position', 'single', 'single-low', 'single-churn'] as const).flatMap(k => (['0.4', '6'] as const).map(q => [k, q] as const))) {
+for (const [kind, filled] of (['pooled', 'position', 'single', 'pooled-low', 'pooled-margin', 'pooled-enough', 'leverage', 'single-low', 'single-churn'] as const).flatMap(k => (['0.4', '6'] as const).map(q => [k, q] as const))) {
   test('跟踪核仓途中账户读完后到达的推送 ' + kind + ' ' + filled, { timeout: 15_000 }, async t => {
     t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
     const f = await exchange(t, undefined, { autoResume: false, pause: async ms => {
@@ -9371,10 +9371,12 @@ for (const [kind, filled] of (['pooled', 'position', 'single', 'single-low', 'si
       await delay(1);
       f.publish('GATE'); f.publish('BINANCE');
     } });
-    await f.start({ qty: '20' });
-    if (kind === 'pooled') { f.flags.initial = '20'; f.hooks.restAssets = poolRows; }
-    if (kind === 'position') f.flags.skipPosition = true;
-    const hostile = kind === 'single-low' || kind === 'single-churn';
+    // 推送后估算可用额约 16：10 股的委托和对冲够用，40 股不够。
+    await f.start(kind === 'pooled-margin' ? { qty: '80', slice: '40' } : { qty: '20' });
+    const pooled = kind.startsWith('pooled');
+    if (pooled) { f.flags.initial = '20'; f.hooks.restAssets = poolRows; }
+    if (kind === 'position' || kind === 'leverage') f.flags.skipPosition = true;
+    const hostile = !['pooled', 'pooled-enough', 'position', 'single'].includes(kind);
     let sent = 0, clock: ReturnType<typeof setInterval> | undefined;
     t.after(() => clearInterval(clock));
     f.flags.onMaker = o => {
@@ -9385,7 +9387,9 @@ for (const [kind, filled] of (['pooled', 'position', 'single', 'single-low', 'si
         if (o.state !== 'PARTIALLY_FILLED') return;
         sent++;
         if (kind === 'position') f.push('position', f.position('GATE'));
-        else if (kind === 'pooled') f.push('asset', { ...poolRows(f.asset())[1], futures_initial_margin: String(18 + sent) });
+        else if (kind === 'leverage') f.push('position', { ...f.position('GATE'), max_leverage: '5' });
+        else if (pooled) f.push('asset', { ...poolRows(f.asset())[1], futures_initial_margin: kind === 'pooled-margin' || kind === 'pooled-enough' ? '99980' : String(18 + sent),
+          ...(kind === 'pooled-low' ? { available_balance: '1' } : {}) });
         else f.push('asset', { ...f.asset(), futures_initial_margin: String(sent),
           ...(kind === 'single-low' ? { available_balance: '1' } : {}) });
       };
@@ -9405,13 +9409,13 @@ for (const [kind, filled] of (['pooled', 'position', 'single', 'single-low', 'si
     assert.ok(sent, note);
     if (hostile) {
       assert.equal(f.flags.cancels, 1, note);
-      assert.ok(sent <= (kind === 'single-low' ? 1 : 2 * LIVE_REREAD_MAX), note);
+      assert.ok(sent <= (kind === 'single-churn' ? 2 * LIVE_REREAD_MAX : 1), note);
       if (kind === 'single-churn' && filled === '6') assert.deepEqual([s.job!.status, s.owned.GATE, s.owned.BINANCE], ['running', '10', '-10'], note);
       else assert.deepEqual([s.owned.GATE, s.owned.BINANCE], [filled, filled === '6' ? '-6' : '0'], note);
       return;
     }
     assert.equal(f.flags.cancels, 0, note);
-    assert.equal(s.job!.status, 'running', note);
+    assert.equal(s.job!.status, kind === 'pooled-enough' ? 'paused' : 'running', note);
     assert.deepEqual([s.owned.GATE, s.owned.BINANCE], ['10', '-10'], note);
   });
 }

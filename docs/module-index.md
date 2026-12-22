@@ -42,6 +42,9 @@
 | Var 标的筛选（OI 与点差双低扫描、WS 实时状态与标记价） | [docs/var-screener.md](var-screener.md) |
 | 币种阶段与见顶见底研判（初筛雷达、四维持续追踪、6 阶段可解释状态机、三联同步叠图与飞书异动告警） | [docs/token-regime.md](token-regime.md) |
 | 资产账本 | [docs/asset.md](asset.md) |
+| 共享账户与双腿在途开仓额度 | [docs/l205-arbiter.md](l205-arbiter.md)、[docs/executor.md](executor.md) |
+| 离线录制、回放、延迟撮合与残仓估值 | [docs/replay-sim.md](replay-sim.md) |
+| 灾备备份、快照发布和恢复演练 | [docs/backup.md](backup.md) |
 | 策略级绩效归因、外部与链上套利自动同步（ANT 跨场所 / Apyx 链上+STRC 对冲）及执行质量（`#/analytics`） | [docs/analytics.md](analytics.md) |
 | 全平台总览驾驶舱、Gate 双池保证金（统一/经典 + CrossEx）与跨模块兼容 API 互通复用（`credential-reuse.json`、`#/settings`） | [docs/global-risk.md](global-risk.md) |
 | 页面在线更新（系统更新）、`trading-platform-update.*` 单元、`update-helper.ts` | [docs/update.md](update.md) |

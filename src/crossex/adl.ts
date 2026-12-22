@@ -216,7 +216,8 @@ function stoppedOpen(job: Job) {
 
 function canProtectJob(job: Job, arm: NonNullable<AdlState['arm']>) {
   if (arm.afterStop === true) return stoppedOpen(job);
-  return !job.stopRequested && (job.status === 'paused' || job.status === 'completed');
+  // 通用批次被 ADL 自己打断时也可能落为 stopped。人工停止会另置 stopRequested 并撤权。
+  return !job.stopRequested && job.status !== 'running';
 }
 
 export function evaluateAdlRestart(s: Ledger, now: number, autoResume: boolean): { action: 'none' | 'resume' | 'disarm'; message?: string; stopReason?: AdlStopReason } {

@@ -4748,11 +4748,11 @@ test('P1-1 acquireRecoveryLock 去除窄门禁：双 FOK 自动核对/reconcile/
   }
 });
 
-async function adlFixture(t: TestContext, arm = true, batch = false) {
+async function adlFixture(t: TestContext, arm = true, batch = false, mode: Pick<Plan, 'mode' | 'makerLeg'> = {}) {
   const alerts: string[] = [], checks: string[] = [];
   const f = await fixture(t, { notifyOnce: (_, text) => { alerts.push(text); },
     checkL205(input) { checks.push(input.action); } });
-  await f.start({ qty: batch ? '30' : '15' });
+  await f.start({ qty: batch ? '30' : '15', ...mode });
   await f.tick();
   assert.equal(f.orders.length, 2);
   f.adlMarket();
@@ -4781,6 +4781,42 @@ async function adlFixture(t: TestContext, arm = true, batch = false) {
   };
   return { f, a, b, config, alerts, events, snapshot, checks, hit };
 }
+
+test('ADL 抢占空腿 Maker 下一批读数或零成交收尾时保留已授权的只减，短重启也不续开', async t => {
+  for (const scenario of ['read', 'restart', 'zero']) {
+    const { f, hit } = await adlFixture(t, true, true, { mode: 'maker', makerLeg: 'B' });
+    assert.equal(f.orders[0]!.venue, 'BINANCE');
+    const interrupt = async () => {
+      f.flags.onAccount = f.flags.onPlace = undefined;
+      hit();
+      await f.service.pollAdl();
+    };
+    if (scenario === 'zero') {
+      f.flags.onPlace = async () => {
+        Object.assign(f.orders.at(-1)!, { filled: '0', average: null, status: 'CANCELLED' });
+        f.a.positions.BINANCE = '-15';
+        await interrupt();
+      };
+    } else f.flags.onAccount = interrupt;
+    await f.tick(16_000);
+    const interrupted = await f.read();
+    assert.equal(interrupted.adl?.incident?.status, 'checking');
+    assert.equal(interrupted.job?.status, 'stopped');
+    assert.equal(interrupted.job?.stopRequested, undefined);
+    assert.equal(interrupted.job?.autoResume, undefined);
+    const before = scenario === 'zero' ? 3 : 2;
+    assert.equal(f.orders.length, before);
+    if (scenario === 'restart') f.restart();
+    await f.tick(1000);
+    await f.tick(60_000);
+    const result = await f.read();
+    assert.equal(result.adl?.incident?.status, 'done', JSON.stringify(result.adl));
+    assert.deepEqual(result.owned, { GATE: '11', BINANCE: '-11', OKX: '0' });
+    assert.equal(result.job?.status, 'stopped');
+    assert.equal(f.orders.length, before + 1);
+    assert.equal(f.orders[before]!.reduceOnly, true);
+  }
+});
 
 test('ADL 暂停或停止分批开仓后撤销旧授权，重新授权仅减对侧，跨批和重启都不续开', async t => {
   for (const action of ['pause', 'stop'] as const) {

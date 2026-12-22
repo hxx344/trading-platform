@@ -3391,15 +3391,29 @@ async function adlSite(t, qty = '1000') {
 test('CrossEx ADL 暂停与停止开仓后可重新确认保护，有挂单时禁用，1280 / 390', { timeout: 30000 }, async t => {
   const { page, service, flags, orders, panel, button } = await adlSite(t, '2000');
   const enable = button('开启 ADL 自动只减');
+  let writes = 0;
+  page.on('request', request => {
+    if (request.method() === 'POST' && request.url().endsWith('/crossex/rebalance-config')) writes++;
+  });
   for (const [operation, status, size] of [['暂停', 'paused', viewport], ['停止任务', 'stopped', mobile]]) {
     await page.setViewportSize(size);
-    if (status === 'paused') flags.openOrders = orders.slice(0, 1);
     await button(operation).click();
     await button('确认' + operation).click();
     await page.locator('.cx-progress').getByText(status === 'paused' ? '已暂停' : '已停止', { exact: true }).waitFor();
     await enable.waitFor();
     if (status === 'paused') {
+      const before = await service.state('BINANCE');
+      await enable.click();
+      await button('确认开启实盘保护').waitFor();
+      flags.openOrders = orders.slice(0, 1);
       await panel.getByText(/请先核清委托和两腿持仓/).waitFor();
+      await button('确认开启实盘保护').click();
+      await page.getByText(/持仓或任务已变化，请重新确认/).first().waitFor();
+      const blocked = await service.state('BINANCE');
+      assert.equal(blocked.revision, before.revision);
+      assert.equal(blocked.account.positionVersion, before.account.positionVersion);
+      assert.equal(blocked.adl.enabled, false);
+      assert.equal(writes, 0);
       assert.ok(await enable.isDisabled());
       flags.openOrders = [];
     }
@@ -3414,6 +3428,7 @@ test('CrossEx ADL 暂停与停止开仓后可重新确认保护，有挂单时�
     assert.equal(state.job.status, status);
     assert.equal(state.job.autoResume, undefined);
     assert.equal(orders.length, 2);
+    assert.equal(writes, status === 'paused' ? 1 : 2);
     await layout(page, 'adl-' + status + '-' + size.width);
   }
 });

@@ -549,6 +549,7 @@ export function classifyAndBuildOnchainTxs(input: {
 
     let stable = new TokenAmount(0), apx = new TokenAmount(0), apy = new TokenAmount(0), susdat = new TokenAmount(0);
     const otherFlows: Record<string, number> = {};
+    let hasOtherTransfer = false;
 
     for (const ev of list) {
       // 自转交易（from === to === wallet）净变化为 0，严禁错算为单边净流入
@@ -565,6 +566,7 @@ export function classifyAndBuildOnchainTxs(input: {
       } else if (ev.contractAddress === ETH_ARB_CONTRACTS.susdat) {
         susdat = susdat.plus(signedVal);
       } else {
+        if (!signedVal.isZero()) hasOtherTransfer = true;
         const sym = ev.tokenSymbol || ev.contractAddress.slice(0, 10);
         if (sym !== 'sUSDat') otherFlows[sym] = (otherFlows[sym] ?? 0) + signedVal.toNumber();
       }
@@ -702,13 +704,15 @@ export function classifyAndBuildOnchainTxs(input: {
       : input.dedupKeys.txHashes.has(hash)
         ? 'apyx-exec'
         : null;
+    const nftLp = protocol === 'uniswap_v4' || protocol === 'uniswap_v3' || protocol === 'pancake_v3';
     const cleanOtherFlows: Record<string, number> = {};
     for (const [k, v] of Object.entries(otherFlows)) {
-      if (k === 'sUSDat' && ccipFlagged) cleanOtherFlows[k] = v;
+      if (k === 'sUSDat' && (ccipFlagged || nftLp)) cleanOtherFlows[k] = v;
       else if (Math.abs(v) > 1e-8) cleanOtherFlows[k] = Number(v.toFixed(6));
     }
 
-    if (lpTransfers.length > 1 && (protocol === 'uniswap_v4' || protocol === 'uniswap_v3' || protocol === 'pancake_v3')) {
+    // 不能用按符号合并、舍入后的附加流水证明只收付了稳定币。保留可定位的 NFT 编号供成本待核。
+    if (nftLp && (lpTransfers.length > 1 || (action !== 'swap' && hasOtherTransfer))) {
       action = 'lp_ambiguous';
     }
     results.push({

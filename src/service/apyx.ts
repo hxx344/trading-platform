@@ -385,7 +385,7 @@ export function openApyx(dir: string, options: ApyxServiceOptions, hooks: Hooks)
       const execTxHashes = new Set<string>();
       const flashLoopTxHashes = new Set<string>();
       const binanceOrderIds = new Set<string>();
-      let missingOrderEvidence = false;
+      let missingOrderEvidence = Boolean(execError || flashLoopError);
       try {
         const k = exec?.automatedDedupKeys();
         if (k) {

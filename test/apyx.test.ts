@@ -19,6 +19,7 @@ import { apyxHttp } from '../src/apyx/http.ts';
 import {
   DEFAULT_FLASH_LOOP_CONFIG,
   FLASH_LOOP_CONTRACTS,
+  FLASH_LOOP_DB_FILE,
   FLASH_LOOP_V0205_MAX_BUILDERS,
   FLASH_LOOP_V0206_ONLY_KEYS,
   FLASH_LOOP_WALLET_FILE,
@@ -2787,6 +2788,33 @@ test('P2-4 strc.ts：Binance 公开兜底陈旧或超前 data.time 判失败进�
   assert.equal(futureBinanceCalls, 1);
   await futureClient.fetchComparison(95);
   assert.equal(futureBinanceCalls, 1);
+});
+
+test('#270 任一执行库启动降级或运行中读取失败都标记 STRC 归属缺证，保留可读取的订单号', async () => {
+  for (const unavailable of [APYX_EXEC_DB_FILE, FLASH_LOOP_DB_FILE, null]) {
+    const dir = mkdtempSync(join(tmpdir(), 'apyx-dedup-'));
+    if (unavailable) mkdirSync(join(dir, unavailable));
+    const mgr = openApyx(dir, { enableBackfill: false }, { log: () => {} });
+    try {
+      assert.equal(Boolean(mgr.views.execError), unavailable === APYX_EXEC_DB_FILE);
+      assert.equal(Boolean(mgr.views.flashLoopError), unavailable === FLASH_LOOP_DB_FILE);
+      if (mgr.exec) mgr.exec.automatedDedupKeys = () => ({ txHashes: [], binanceOrderIds: ['cow'] });
+      if (mgr.flashLoop) mgr.flashLoop.automatedDedupKeys = () => ({ txHashes: [], binanceOrderIds: ['loop'] });
+      const keys = mgr.automatedArbDedupKeys!();
+      assert.equal(keys.missingOrderEvidence, Boolean(unavailable));
+      assert.equal(keys.binanceOrderIds.has('cow'), Boolean(mgr.exec));
+      assert.equal(keys.binanceOrderIds.has('loop'), Boolean(mgr.flashLoop));
+      if (!unavailable) {
+        mgr.exec!.automatedDedupKeys = () => { throw new Error('read failed'); };
+        const degraded = mgr.automatedArbDedupKeys!();
+        assert.equal(degraded.missingOrderEvidence, true);
+        assert.deepEqual([...degraded.binanceOrderIds], ['loop']);
+      }
+    } finally {
+      await mgr.drain();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }
 });
 
 test('P2-8 service/apyx.ts：openApyx.busy() 纳入 coordinator.hasPendingActivation()', () => {

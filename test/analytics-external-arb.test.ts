@@ -16,7 +16,7 @@ import { OWNER, writeWorkbenchLedger } from './asset-fixture.ts';
 import { formatAnalyticsExport } from '../src/service/analytics/export.ts';
 import { buildExternalArbReport } from '../src/service/analytics/external-arb/attribution.ts';
 import { syncBinanceExternalArb } from '../src/service/analytics/external-arb/binance-sync.ts';
-import { ETH_ARB_CONTRACTS, syncEthereumAddress } from '../src/service/analytics/external-arb/ethereum-sync.ts';
+import { classifyAndBuildOnchainTxs, ETH_ARB_CONTRACTS, syncEthereumAddress } from '../src/service/analytics/external-arb/ethereum-sync.ts';
 import { syncHyperliquidAddress } from '../src/service/analytics/external-arb/hyperliquid-sync.ts';
 import { syncLighterAddress } from '../src/service/analytics/external-arb/lighter-sync.ts';
 import { ExternalArbStore, addressHash } from '../src/service/analytics/external-arb/store.ts';
@@ -2293,6 +2293,12 @@ test('#270 STRC 资金费以发生时的账户持仓判定，跨窗口、部分�
     cursorBlock: 0, lastAttemptAt: NOW_MS, lastSuccessAt: NOW_MS, cooldownUntil: 0, status: 'ok' as const,
     truncated: false, recordCount: 4, errorSummary: null };
   store.upsertCursor(stream);
+  const sameTime = { ...funding, fundingKey: 'simultaneous', tsMs: NOW_MS - 45 * DAY_MS };
+  store.upsertVenueFunding([sameTime]);
+  const simultaneous = report('90d').hedgeVenues[0]!;
+  assert.equal(simultaneous.fundingCount, null);
+  assert.match(simultaneous.note ?? '', /待核/);
+  store.upsertVenueFunding([{ ...sameTime, credentialRev: 'rev0' }]);
   for (const range of ['7d', '30d', '90d'] as const) {
     assert.equal(report(range).summary.enabled, false);
     assert.match(report(range).hedgeVenues[0]?.note ?? '', /跳过 1 笔资金费/);
@@ -2302,12 +2308,72 @@ test('#270 STRC 资金费以发生时的账户持仓判定，跨窗口、部分�
   assert.match(report('7d').hedgeVenues[0]?.note ?? '', /待核/);
   store.upsertVenueFills([fill('close', 2, 'buy', '6')]);
   assert.equal(report('7d').summary.netPnlUsd, 7);
-  assert.equal(report('30d', true).summary.netPnlUsd, null);
+  const missing = report('30d', true);
+  assert.equal(missing.summary.netPnlUsd, null);
+  assert.equal(missing.hedgeVenues[0]!.excludedAutomatedFillCount, 2);
+  assert.equal(missing.hedgeVenues[0]!.regularFillCount, null);
+  assert.equal(missing.hedgeVenues[0]!.grossPnlUsd, null);
+  assert.equal(missing.hedgeVenues[0]!.feesUsd, null);
+  assert.equal(missing.hedgeVenues[0]!.fundingUsd, null);
+  assert.match(missing.hedgeVenues[0]!.note ?? '', /待核/);
+  assert.ok(missing.summary.notes.some(note => note.includes('待核')));
   store.upsertCursor({ ...stream, truncated: true });
   assert.equal(report('7d').summary.netPnlUsd, null);
   store.upsertCursor(stream);
   store.upsertVenueFunding([{ ...funding, accountRef: 'asset:binance(pm-um)', fundingKey: 'missing' }]);
   assert.equal(report('90d').summary.netPnlUsd, null);
+});
+
+test('#271 从链上转账重算 NFT 成本，混合代币退出和缺少仓号的窗口外追加、撤出均待核', t => {
+  const dir = makeTmpDir(), store = new ExternalArbStore(join(dir, EXTERNAL_ARB_DB_FILE));
+  t.after(() => { store.close(); rmSync(dir, { recursive: true, force: true }); });
+  const manager = ETH_ARB_CONTRACTS.uniV4PosManager, zero = '0x' + '0'.repeat(40);
+  const tx = (hash: string, days: number, amount: number, tokenID: string | null, weth = 0) => {
+    const common = { hash, blockNumber: 100 - days, timeStamp: (NOW_MS - days * DAY_MS) / 1000 };
+    const transfer = (value: number, contractAddress: string, tokenSymbol: string) => ({
+      ...common, contractAddress, tokenSymbol, tokenDecimal: tokenSymbol === 'USDC' ? 6 : 18,
+      from: value < 0 ? SYNTH_WALLET_A : manager, to: value < 0 ? manager : SYNTH_WALLET_A, value: Math.abs(value),
+    });
+    const rows = classifyAndBuildOnchainTxs({
+      walletAddress: SYNTH_WALLET_A, priorHasHistory: true, ethPriceUsd: null, dedupKeys: EMPTY_DEDUP,
+      tokenTransfers: [transfer(amount, ETH_ARB_CONTRACTS.usdc, 'USDC'),
+        ...(weth ? [transfer(weth, SYNTH_WALLET_B, 'WETH')] : [])],
+      normalTxs: [{ ...common, from: SYNTH_WALLET_A, to: manager, methodId: null, functionName: '',
+        gasUsed: 0, gasPrice: 0, isError: 0 }],
+      nftTransfers: tokenID ? [{ ...common, contractAddress: manager, tokenID,
+        from: amount < 0 ? zero : SYNTH_WALLET_A, to: amount < 0 ? SYNTH_WALLET_A : zero }] : [],
+    });
+    assert.equal(rows.length, 1);
+    assert.equal(rows[0]!.lpPositionKey, tokenID ? `${manager}:${tokenID}` : null);
+    return rows[0]!;
+  };
+  const report = () => buildExternalArbReport({ store, storeError: null, range: '7d', nowMs: NOW_MS,
+    inProgress: false, lastRunAt: NOW_MS, globalCooldownUntil: 0, discoveredSources: [], dedupKeys: EMPTY_DEDUP }).report;
+  const pending = () => {
+    const view = report();
+    assert.equal(view.apyxOnchainArb.onchainProtocols[0]!.matchedRealizedUsd, null);
+    assert.equal(view.apyxOnchainArb.summary.dataQuality, 'partial');
+    assert.ok(view.warnings.some(w => /LP.*成本待核/.test(w)));
+  };
+  const mixed = tx('0x3', 3, 900, '1', 0.1);
+  store.upsertOnchainTxs([tx('0x1', 12, -1000, '1'), mixed]);
+  pending();
+  // 旧分类器已落库为 lp_remove 的记录，重算时直接核对附加流水。
+  store.upsertOnchainTxs([{ ...mixed, action: 'lp_remove' }]);
+  pending();
+  store.upsertOnchainTxs([tx('0x3', 3, 900, '1', 1e-12)]);
+  pending();
+  store.upsertOnchainTxs([tx('0x3', 3, 1100, '1')]);
+  assert.equal(report().apyxOnchainArb.onchainProtocols[0]!.matchedRealizedUsd, 100);
+  store.upsertOnchainTxs([tx('0x2', 9, -200, null)]);
+  pending();
+  store.upsertOnchainTxs([tx('0x2', 9, 200, null)]);
+  pending();
+  store.upsertOnchainTxs([tx('0x6', 11, -700, '3'), tx('0x7', 1, 730, '3')]);
+  pending();
+  // 之后才新开的 NFT 不受影响，先前待核仓也不能冲减其本金。
+  store.upsertOnchainTxs([tx('0x4', 6, -500, '2'), tx('0x5', 2, 520, '2')]);
+  assert.equal(report().apyxOnchainArb.onchainProtocols[0]!.matchedRealizedUsd, 20);
 });
 
 test('#271 #272 同一 NFT 全退出实现损益，净额在 CSV 和 JSON 只扣一次实际费用', t => {

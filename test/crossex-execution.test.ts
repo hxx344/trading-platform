@@ -4980,6 +4980,9 @@ test('ADL 停止后只接受新授权，末批达标可开启，待核、在途�
   assert.equal(evaluateAdlRestart(checking, f.flags.now, true).action, 'resume');
   delete checking.adl!.arm!.afterStop;
   assert.equal(evaluateAdlRestart(checking, f.flags.now, true).action, 'disarm');
+  checking.job!.status = 'review';
+  delete checking.job!.stopRequested;
+  assert.equal(evaluateAdlRestart(checking, f.flags.now, true).action, 'disarm');
 });
 
 test('ADL 两层最高档不交易，核实多腿或空腿 ADL 后只减另一腿，重复推送和重启不重复下单', async t => {

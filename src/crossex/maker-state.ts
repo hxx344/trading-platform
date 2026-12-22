@@ -637,9 +637,13 @@ export function makerState(link: MakerLink, book: Book, initialBase: Account, si
     const updates = makerBase(a)?.positionUpdates;
     return different.length > 0 && different.every(v => {
       const at = updates?.[v], fill = fillTimes[v];
-      // During the hedge, a partial position may share a millisecond with
-      // its final fill. It can only consume a read, never authorize a send.
-      return validIdentity(a, v) && at && fill && (at < fill || (duringHedge && at === fill));
+      if (!validIdentity(a, v) || !at || !fill || at > fill) return false;
+      if (at < fill || duringHedge) return true;
+      // After settlement, a same-ms prefix can spend a read only when the
+      // private stream independently confirmed the full increment at that time.
+      const full = fullIncrements.get(v), live = positions.get(v);
+      return full?.at === fill && live?.at === fill && full.target.eq(live.qty) &&
+        full.target.eq(book.state.owned[v]) && full.target.minus(a.positions[v]).abs().lt(full.delta);
     }) && Object.entries(a.positionsBySymbol ?? {}).every(([symbol, qty]) =>
       new D(qty).isZero() || venues.some(v => symbol === legacyKoruSymbol(v) && new D(qty).eq(a.positions[v])));
   }
@@ -724,10 +728,7 @@ export function makerState(link: MakerLink, book: Book, initialBase: Account, si
     const prior = reports.get(order.text)?.order;
     const seen = terminals[slot];
     if ((prior?.terminal && !sameTerminal(prior, order)) ||
-        (seen?.text === order.text && !sameTerminal(seen, order))) {
-      terminalDispute ??= slot;
-      if (checkLate) vetoExecution(order.venue + ' 原号终态与已见回报不一致');
-    }
+        (seen?.text === order.text && !sameTerminal(seen, order))) terminalDispute ??= slot;
     terminals[slot] = order;
     if (prior?.terminal && (prior.status === 'FILLED' ||
         ['FAIL', 'REJECT'].includes(prior.status) || ['FAIL', 'REJECT'].includes(order.status)) && !sameTerminal(prior, order)) {

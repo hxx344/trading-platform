@@ -1006,7 +1006,7 @@ export async function executeMaker(rt: Runtime, initialPrice: Pricing, initialGu
         // A position can lag the same execution as its balance update.
         // Only a provably older prefix can use the existing position retry.
         // Charge both budgets and still require exact ownership afterwards.
-        const lag = verdict === 'refresh-positions';
+        const lag = position === 'prefix';
         if ((strict || refreshing || lag) && changed && !acc.openOrders.length) {
           if (!lag) requirePlan(book.state, acc, plan, now(), book.state.job!.done, job.startOwned ?? '0');
           requireRefresh();
@@ -1020,6 +1020,9 @@ export async function executeMaker(rt: Runtime, initialPrice: Pricing, initialGu
         // Never turn a lagging position or a stale list into ownership proof.
         if (acc.openOrders.length || strict || interrupted()) throw conflict(missing);
         requireOwned(book.state, acc, now());
+        // The account is already discarded. Exact quantities do not spend a
+        // position retry here. The subsequent original-ID audit checks time.
+        return position ? 'verify' : undefined;
       }
       return verdict;
     }, start, settledInBatch, () => {
@@ -2183,9 +2186,12 @@ export async function executeMaker(rt: Runtime, initialPrice: Pricing, initialGu
         if (!draining || cancelInFlight || !cancelSettled || !sameMaker(maker, final, missingCancelId) ||
             !final.terminal || final.status !== 'FILLED' || !new D(final.filled).eq(maker.qty)) {
           recoveryVeto ||= cancelFailureReasons['not-found'] + '，原单未全部成交';
-        } else if (fast?.terminalDispute) {
-          recoveryVeto ||= fast.terminalDispute === 'ioc' ? '对冲单终态回报不符' : '原单终态回报不符';
         }
+      }
+      // A disputed terminal prevents reopening. Preserve the existing path
+      // for hedging an independently verified fill before pausing the plan.
+      if ((auditAssets || missingCancelId) && fast?.terminalDispute) {
+        recoveryVeto ||= fast.terminalDispute === 'ioc' ? '对冲单终态回报不符' : '原单终态回报不符';
       }
       // Only the original-ID result, committed after the cancellation and
       // concurrent reads, can resolve the earlier open-orders contradiction.

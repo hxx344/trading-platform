@@ -1545,7 +1545,19 @@ export class ApyxKyberChannel {
           const gapKey = zeroRemainderGapKey(order.orderHash);
           const zeroGap = host.store.getMeta(gapKey) !== null;
           const shortOfTerminal = zeroGap && BigInt(order.filledMakingRaw) < BigInt(order.makingAmountRaw);
-          if ((order.status === 'attention' || shortOfTerminal) && (!verified.conservationOk || verified.awaitingCancelEvidence
+          // 规范块缺撤单证明本身也是不守恒。先排专用补扫，防止孤块零尾笔或待核状态反复抢占它。
+          if (verified.awaitingCancelEvidence && (exactAmounts || shortOfTerminal || order.status === 'attention')) {
+            if (rescanOrders.has(order.orderHash)) continue;
+            const rescanProof = parseFullRescanProof(host.store.getMeta(fullRescanProofKey(order.orderHash)));
+            if (!rescanProof || rescanProof.endBlock > finalizedBlock.number) {
+              enqueueRescan(order, finalizedBlock, true, { forMissingCancel: true });
+            } else if (order.status !== 'attention') {
+              const reason = `Kyber 挂单 ${order.orderHash.slice(0, 12)}… 已补扫至最终块 #${rescanProof.endBlock}，链上 remainingRaw=1 但已核成交 ${verified.totalMakingRaw}/${order.makingAmountRaw} 且无规范撤单证据（疑似漏扫真实成交），保留对冲并停机待核`;
+              await this.handleConservationMismatch(host, order.orderHash, fill.txHash, fill.logIndex, fill.positionId, reason);
+            }
+            continue;
+          }
+          if ((order.status === 'attention' || shortOfTerminal) && (!verified.conservationOk
             || verified.totalMakingRaw > BigInt(order.filledMakingRaw))) {
             // 本单还有未终局成交时到期分支不会接手，须在这里补扫重叠窗口以外的旧块。
             enqueueRescan(order, finalizedBlock, true);
@@ -1553,18 +1565,6 @@ export class ApyxKyberChannel {
           }
           if (verified.cancelMismatch) {
             await checkCancelMismatch(order, verified.cancelMismatch, fill);
-            continue;
-          }
-          if (exactAmounts && verified.awaitingCancelEvidence) {
-            // P0-5（L039/L093/L212）：finalized 块 rem===1n 且缺撤单证据接入有界补扫闭环，补扫仍缺证据则停机待核
-            if (rescanOrders.has(order.orderHash)) continue;
-            const rescanProof = parseFullRescanProof(host.store.getMeta(fullRescanProofKey(order.orderHash)));
-            if (rescanProof && rescanProof.endBlock <= finalizedBlock.number) {
-              const reason = `Kyber 挂单 ${order.orderHash.slice(0, 12)}… 已补扫至最终块 #${rescanProof.endBlock}，链上 remainingRaw=1 但已核成交 ${verified.totalMakingRaw}/${order.makingAmountRaw} 且无规范撤单证据（疑似漏扫真实成交），保留对冲并停机待核`;
-              await this.handleConservationMismatch(host, order.orderHash, fill.txHash, fill.logIndex, fill.positionId, reason);
-              continue;
-            }
-            enqueueRescan(order, finalizedBlock, true, { forMissingCancel: true });
             continue;
           }
           if (exactAmounts && verified.conservationOk) {
@@ -1620,6 +1620,9 @@ export class ApyxKyberChannel {
         const filled = BigInt(current.filledMakingRaw);
         if ((rem === 0n && filled === 0n) || (rem > 1n && rem - 1n === BigInt(current.makingAmountRaw) - filled)) {
           host.store.setMeta(key, null);
+        } else if (rem === 1n && filled < BigInt(current.makingAmountRaw) && finalizedBlock.timestamp > current.expiredAt + 60) {
+          // 孤块尾笔已经消失，交给下方到期批次按原单核查撤前余量，保留禁撤提示直到证据完备。
+          continue;
         } else enqueueRescan(current, finalizedBlock, true);
       } catch (err) {
         if (!signal.aborted) host.log(`核对 Kyber 尾笔余量提示失败：${sanitizeExecError(err)}`);
@@ -1648,6 +1651,11 @@ export class ApyxKyberChannel {
           const { verified, localFills } = await this.proveOrderFills(host, rpc, order, finalizedBlock, latestBlock.number, readReceipt, signal);
           if (signal.aborted || !isLiveKyberOrderInVault(order, host.getVaultAddress())
             || host.store.getMeta(kyberOrderConflictKey(order.orderHash))) continue;
+          if (verified.awaitingCancelEvidence) {
+            const proof = parseFullRescanProof(host.store.getMeta(fullRescanProofKey(order.orderHash)));
+            if (!proof || proof.endBlock > finalizedBlock.number) enqueueRescan(order, finalizedBlock, true, { forMissingCancel: true });
+            continue;
+          }
           if (!verified.conservationOk || (verified.remainingRawAtFinalized > 1n && filledMaking === 0n)
             || verified.totalMakingRaw !== filledMaking || verified.totalTakingRaw !== BigInt(order.filledTakingRaw)
             || verified.totalTakingRaw !== BigInt(order.accountedTakingRaw) || verified.canonicalFills.length !== localFills.length
@@ -1661,7 +1669,9 @@ export class ApyxKyberChannel {
           if (current?.status !== 'attention' || current.updatedAt !== order.updatedAt || current.filledMakingRaw !== order.filledMakingRaw
             || current.filledTakingRaw !== order.filledTakingRaw || host.store.hasProvisionalKyberFillForOrder(order.orderHash)) continue;
           const status = verified.terminalOnchain ? (filledMaking === totalMaking ? 'filled' : 'canceled') : 'expired';
-          host.store.archiveAttentionKyberOrder(order.orderHash, status, host.now());
+          if (host.store.archiveAttentionKyberOrder(order.orderHash, status, host.now()) && verified.terminalOnchain) {
+            host.store.setMeta(zeroRemainderGapKey(order.orderHash), null);
+          }
           continue;
         }
         const rem = await readKyberRemainingRawAtBlock(rpc, order.orderHash as Hex, finalizedBlock.hash.toLowerCase() as Hex);

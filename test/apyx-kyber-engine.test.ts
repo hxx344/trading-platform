@@ -650,6 +650,118 @@ test('Kyber 待核单已有未终局碎单或成交时，仍补扫早期成交�
   });
 });
 
+test('#279 预对冲后零尾笔重组，缺撤单的补扫跨重启收敛，迟到证据只结算一次', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'apyx-kyber-rescan-'));
+  const db = join(dir, APYX_EXEC_DB_FILE);
+  const first = makeKyberRecoveryFixture(t, db);
+  let restored: typeof first | undefined;
+  t.after(() => { first.store.close(); restored?.store.close(); rmSync(dir, { recursive: true, force: true }); });
+  const height = first.chain.latest;
+  const orderHash = first.addOrder(279, height - 2, 300_000_001n, {
+    makingAmountRaw: '500000000', takingAmountRaw: String(500n * 10n ** 18n),
+  });
+  const gap = `kyber_zero_remainder_gap:${orderHash}`;
+  const proof = `kyber_full_rescan_done:${orderHash}`;
+  const queue = (store: ApyxExecStore) => JSON.parse(store.getMeta('kyber_cancel_rescans') ?? '[]');
+  const early = makeOrderFilledLog({
+    orderHash, remainingMakerAmount: 300_000_000n, makingAmount: 200_000_000n, takingAmount: 200n * 10n ** 18n,
+    txHash: blockHashFor(92791), logIndex: 0, blockNumber: height - 1, blockHash: blockHashFor(height - 1),
+  });
+  const orphan = makeOrderFilledLog({
+    orderHash, remainingMakerAmount: 0n, makingAmount: 300_000_000n, takingAmount: 300n * 10n ** 18n,
+    txHash: blockHashFor(92792), logIndex: 0, blockNumber: height, blockHash: blockHashFor(height, 1),
+  });
+  first.logs.push(early, orphan);
+  await new ApyxKyberChannel().pollOrdersAndFills(first.host, {
+    cfg: { ...DEFAULT_APYX_EXEC_CONFIG, kyberProvisionalHedgeEnabled: true }, effectiveHedgeRatio: 1,
+    strcLivePrice: 100, strcRules: STRC_RULES, signal: new AbortController().signal,
+  });
+  assert.equal(first.store.getMeta(gap), `${height}:${orphan.blockHash}`);
+  assert.equal(first.store.getKyberOrder(orderHash)?.filledMakingRaw, '200000000');
+  const [fill] = first.store.listProvisionalKyberFillEvents();
+  assert.equal(fill.state, 'provisional_hedged');
+  assert.equal(first.binance.orders.length, 1);
+  const hedge = first.store.getPosition(fill.positionId!)!.hedgedStrcQty;
+  assert.ok(Number(hedge) > 0);
+
+  first.logs.pop();
+  first.remaining.set(orderHash, 1n);
+  first.chain.latest = height + 2;
+  first.chain.finalized = height;
+  await first.poll();
+  const tasks = queue(first.store);
+  assert.equal(tasks.length, 1);
+  assert.equal(first.store.getMeta(proof), null);
+  first.store.close();
+  restored = makeKyberRecoveryFixture(t, db);
+  const { store, chain, logs, remaining, halts, binance, poll } = restored;
+  Object.assign(chain, first.chain);
+  logs.push(early);
+  remaining.set(orderHash, 1n);
+  assert.deepEqual(queue(store), tasks);
+  // 补扫的第一个区间读取失败，不能提前写完成证明或解除保护。
+  chain.onRange = from => from === tasks[0].nextBlock ? null : undefined;
+  await poll();
+  chain.onRange = undefined;
+  assert.deepEqual(queue(store), tasks);
+  assert.equal(store.getMeta(proof), null);
+  assert.equal(store.getKyberOrder(orderHash)?.status, 'partial');
+  assert.equal(halts.length, 0);
+  for (let i = 0; i < 5; i++) await poll();
+  assert.deepEqual({ status: store.getKyberOrder(orderHash)?.status, queue: queue(store), proof: store.getMeta(proof) },
+    { status: 'attention', queue: [], proof: `${height}:${blockHashFor(height)}` });
+  assert.equal(tasks[0].forMissingCancel, true);
+  assert.equal(halts.length, 1);
+  assert.match(halts[0], /无规范撤单证据/);
+  assert.ok(store.getMeta(gap));
+  assert.equal(store.hasProvisionalKyberFillForOrder(orderHash), true);
+  assert.equal(store.getPosition(fill.positionId!)?.hedgedStrcQty, hedge);
+  assert.equal(store.getPosition(fill.positionId!)?.unwoundStrcQty, '0');
+  assert.equal(binance.orders.length, 0);
+
+  logs.push({
+    address: KYBER_DSLO_CONTRACTS.protocol, topics: [KYBER_ORDER_CANCELED_TOPIC, abiCoder.encode(['address'], [VAULT_ADDR])],
+    data: abiCoder.encode(['bytes32', 'uint256'], [orderHash, 300_000_001n]), blockNumber: height,
+    blockHash: blockHashFor(height), transactionHash: blockHashFor(92793), logIndex: 0,
+  });
+  chain.latest += 30;
+  chain.finalized += 30;
+  for (let i = 0; i < 3; i++) await poll();
+  assert.equal(store.getKyberOrder(orderHash)?.status, 'canceled');
+  assert.deepEqual(store.listKyberFillEventsByOrder(orderHash).map(row => row.state), ['finalized']);
+  assert.equal(store.getMeta(gap), null);
+  assert.equal(store.getMeta(proof), null);
+  assert.equal(store.getPosition(fill.positionId!)?.hedgedStrcQty, hedge);
+  assert.equal(binance.orders.length, 0);
+  assert.equal(halts.length, 1);
+});
+
+test('#279 零尾笔已重组，未记成交的到期单也必须完成缺撤单补扫并停止重排', async t => {
+  const { store, chain, host, logs, addOrder, poll, halts, binance } = makeKyberRecoveryFixture(t);
+  const height = chain.latest;
+  const orderHash = addOrder(279, height - 2, 1n);
+  logs.push(makeOrderFilledLog({
+    orderHash, remainingMakerAmount: 0n, makingAmount: 1_000_000n, takingAmount: 10n ** 18n,
+    txHash: blockHashFor(92794), logIndex: 0, blockNumber: height, blockHash: blockHashFor(height, 1),
+  }));
+  await new ApyxKyberChannel().pollOrdersAndFills(host, {
+    cfg: { ...DEFAULT_APYX_EXEC_CONFIG, kyberProvisionalHedgeEnabled: true }, effectiveHedgeRatio: 1,
+    strcLivePrice: 100, strcRules: STRC_RULES, signal: new AbortController().signal,
+  });
+  assert.ok(store.getMeta(`kyber_zero_remainder_gap:${orderHash}`));
+  assert.equal(store.hasProvisionalKyberFillForOrder(orderHash), false);
+  logs.pop();
+  chain.latest += 40;
+  chain.finalized += 40;
+  for (let i = 0; i < 5; i++) await poll();
+  assert.equal(store.getKyberOrder(orderHash)?.status, 'attention');
+  assert.equal(store.getMeta('kyber_cancel_rescans'), null);
+  assert.ok(store.getMeta(`kyber_full_rescan_done:${orderHash}`));
+  assert.ok(store.getMeta(`kyber_zero_remainder_gap:${orderHash}`));
+  assert.equal(halts.length, 1);
+  assert.equal(binance.orders.length, 0);
+});
+
 test('Kyber 活动单只见零余量尾单，重启后仍停撤并补齐更早的成交', async t => {
   for (const emergency of [false, true]) await t.test(emergency
     ? '零余量尾笔重组尚未终局时限定显式强撤，单独加急 Gas 不能触发全撤'

@@ -78,7 +78,7 @@ export class ReadFailure extends Error {
   }
 }
 // Never expose a partial read as an Account. These observations can only veto a retry.
-type AssetIssue = { reason: string; retryable: boolean };
+type AssetIssue = { reason: string; retryable: boolean; overlap?: boolean };
 type PositionIds = Partial<Record<LegacyVenue, [string, string]>>;
 type ReadVeto = {
   failedRead?: Pick<ReadFailure, 'source' | 'reason' | 'transient'>;
@@ -1446,6 +1446,8 @@ function excludeTrades(data: unknown, intent: Intent, uid: string, from: number,
   check(data.length < HISTORY_LIMIT, 'CrossEx 成交历史已满一页，无法排除截断');
 }
 
+// 客户端按次创建，限频须跨实例保留。
+const limitedUntil = new Map<string, number>();
 export function createClient(credentials: Credentials, fetchImpl: typeof fetch = fetch, beforeSubmit?: () => void,
   expectedUid?: string, socket?: (url: string) => WebSocket, trackedSymbols?: () => readonly string[]): CrossExClient {
   const { key, secret } = validateCredentials(credentials);
@@ -1483,6 +1485,10 @@ export function createClient(credentials: Credentials, fetchImpl: typeof fetch =
         const response = await fetchImpl(url, init);
         received = response.status;
         headers = response.headers;
+        if (received === 429) {
+          const seconds = Number(headers.get('retry-after') ?? 1);
+          limitedUntil.set(key, Date.now() + Math.min(Math.max(Number.isFinite(seconds) ? seconds : 1, 1), 30) * 1000);
+        }
         return response;
       }, timeoutMs, {
         url: HOST + PREFIX + path + (query ? '?' + query : ''), method, body,
@@ -1824,6 +1830,7 @@ export function createClient(credentials: Credentials, fetchImpl: typeof fetch =
       }
       return { account, positions };
     },
+    readBackoff: () => Math.max(0, (limitedUntil.get(key) ?? 0) - Date.now()),
     async account(watch, expected) {
       bound(watch);
       const at = Date.now();

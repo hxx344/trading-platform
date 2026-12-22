@@ -259,7 +259,7 @@ export function CrossExProgressPanel({ vm, job, state, onExpired }: { vm: CrossE
           {!!job.pushChecks?.length && <section aria-label="委托与私有推送复查记录">
             <strong>委托与私有推送复查记录</strong>
             {job.pushChecks.map((entry, index) => <p key={entry.at + '-' + index}>
-              {stamp(entry.at)} · {entry.reason}。{entry.result}
+              {stamp(entry.at)} · {entry.reason}。{entry.result}{(entry.count ?? 1) > 1 && '（累计 ' + entry.count + ' 次）'}
             </p>)}
           </section>}
         </>}

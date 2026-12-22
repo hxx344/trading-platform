@@ -8,9 +8,10 @@ import { OrderRejected } from '../src/crossex/client.ts';
 import { D } from '../src/crossex/guards.ts';
 import { flat, openLedger, type Ledger } from '../src/crossex/ledger.ts';
 import type { Quote } from '../src/crossex/market.ts';
+import { logCheck } from '../src/crossex/open-retry.ts';
 import { canAutoResume, PAIR_PRESETS } from '../src/crossex/pair.ts';
 import { openCrossEx, type Operation, type ServiceOptions } from '../src/crossex/service.ts';
-import type { Account, Intent, LegacyVenue, Order, Plan, Venue } from '../src/crossex/types.ts';
+import type { Account, Intent, Job, LegacyVenue, Order, Plan, Venue } from '../src/crossex/types.ts';
 
 const plan: Plan = {
   action: 'open', short: 'BINANCE', qty: '45', slice: '15', intervalSec: 5,
@@ -27,7 +28,7 @@ async function fixture(t: TestContext, extra: Partial<ServiceOptions> = {}) {
   const orders: Order[] = [], notices: string[] = [], noticeKeys = new Set<string>();
   let sent = 0, locked = false;
   const flags = {
-    now: Date.now(), shortBid: '10.01', hidden: false, lost: false,
+    now: Date.now(), shortBid: '10.01', hidden: false, lost: false, limited: 0,
     place: (_: Intent): string | Error | undefined => undefined,
     onPlaced: (_: Order) => {},
     beforePlace: async (_: Intent) => {},
@@ -49,6 +50,7 @@ async function fixture(t: TestContext, extra: Partial<ServiceOptions> = {}) {
     market: { async read(short) { return { gate: quote('GATE'), short: quote(short) }; } },
     notifyOnce: (key, text) => { if (!noticeKeys.has(key)) { noticeKeys.add(key); notices.push(text); } },
     clientFactory: (_credentials, _fetch, guard) => ({
+      readBackoff: () => flags.limited,
       async account() { return structuredClone({ ...a, at: flags.now }); },
       async history() { return { orders: [], trades: [] }; },
       async subscribe() { return () => {}; },
@@ -140,14 +142,14 @@ test('分批开仓对冲被拒后自动补齐缺失腿并续跑到完成，无�
   assert.deepEqual(f.notices, []);
 });
 
-test('补齐连续 3 次不成交后只减仓平掉多出的一腿，盘口恢复后继续计划', async t => {
+test('补齐至少 3 次且单腿持续满 3 秒仍不成交后只减仓平掉多出的一腿，盘口恢复后继续计划', async t => {
   const f = await fixture(t);
   let blocked = true;
   f.flags.place = i => i.venue === 'BINANCE' && !i.reduceOnly && blocked ? '0' : undefined;
   f.flags.onPlaced = o => { if (o.text.startsWith('koru-br-')) blocked = false; };
   await f.start();
   await f.run(400, status(f, 'completed'));
-  assert.equal(texts(f, 'koru-bh-').filter(o => o.filled === '0').length, 3);
+  assert.equal(texts(f, 'koru-bh-').filter(o => o.filled === '0').length, 4);
   const [reduce, ...more] = texts(f, 'koru-br-');
   assert.equal(more.length, 0);
   assert.deepEqual([reduce.venue, reduce.side, reduce.qty, reduce.reduceOnly], ['GATE', 'SELL', '15', true]);
@@ -524,4 +526,29 @@ test('补齐连续失败减仓后隔开再开仓，短时故障不会几秒内�
   assert.ok(f.flags.now - reducedAt >= 15_000);
   await f.run(10);
   assert.equal((await f.job()).autoResume!.reduces, 2);
+});
+
+test('接口返回 429 后按要求等待，不随快速重试继续请求', async t => {
+  const f = await fixture(t);
+  f.flags.place = i => i.venue === 'BINANCE' ? REFUSED : undefined;
+  f.flags.limited = 5000;
+  await f.start();
+  await f.service.tick();
+  await f.service.tick();
+  const { sent } = f, at = f.flags.now;
+  f.flags.now += 4900;
+  await f.service.tick();
+  assert.equal(f.sent, sent);
+  f.flags.limited = 0;
+  f.flags.now = at + 5000;
+  await f.service.tick();
+  assert.equal(f.sent, sent + 1);
+});
+
+test('同一原因的复查记录合并计数，不挤掉其他原因', () => {
+  const job = {} as Job;
+  logCheck(job, 1, '甲', '未通过');
+  logCheck(job, 2, '乙', '未通过');
+  for (let i = 0; i < 100; i++) logCheck(job, 3 + i, '甲', '通过');
+  assert.deepEqual(job.pushChecks, [{ at: 102, reason: '甲', result: '通过', count: 101 }, { at: 2, reason: '乙', result: '未通过' }]);
 });

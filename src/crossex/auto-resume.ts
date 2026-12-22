@@ -16,6 +16,8 @@ const PENDING_DELAYS = [0, 0.1, 0.25, 0.5, 1, 2, 5, 10, 20, 30, 60, 60, 120, 120
 const MAX_ATTEMPTS = 40;
 const TRIES_PER_STRATEGY = 3;
 const MAX_REDUCES = 3;
+// 短时拒单或读取故障往往几秒内恢复。单腿持续不足这段时间时继续补齐，不改为减仓。
+const HEDGE_MIN_MS = 3000;
 // 补齐连续失败后已减到配平，没有敞口。隔开再开仓，避免短时故障几秒内用完减仓次数。
 const REOPEN_WAIT_MS = 15_000;
 const NOTICE_AT = 6;
@@ -95,7 +97,10 @@ export async function runAutoResume({ runtime, lock, guardL205, notify }: Deps) 
   }
 
   function countTry() {
-    if (authorized()) book.update(s => { const a = s.job!.autoResume!; a.tries = (a.tries ?? 0) + 1; });
+    if (!authorized()) return;
+    const a = book.state.job!.autoResume!, next = (a.tries ?? 0) + 1;
+    if (plan.action === 'open' && next === TRIES_PER_STRATEGY && now() - (a.residualAt ?? 0) < HEDGE_MIN_MS) return;
+    book.update(s => { s.job!.autoResume!.tries = next; });
   }
 
   // 用户选定「继续等价差」后，恢复只能回到等价差，不得改按滑点补齐或减仓。
@@ -226,6 +231,7 @@ export async function runAutoResume({ runtime, lock, guardL205, notify }: Deps) 
         const a = s.job!.autoResume!;
         a.tries = 0;
         delete a.residual;
+        delete a.residualAt;
         a.nextAt = now() + (exhausted && matched(s.owned, plan.short) ? REOPEN_WAIT_MS * (a.reduces ?? 1) : 0);
       });
     } finally {
@@ -241,8 +247,13 @@ export async function runAutoResume({ runtime, lock, guardL205, notify }: Deps) 
     else if (key !== undefined && a.residual !== key) Object.assign(a, { attempts: 0, tries: 0 });
     else if (a.at !== undefined && at - a.at > STABLE_MS + plan.intervalSec * 1000) a.attempts = 0;
     // 原单未核清时保留标记，核清后仍是同一处单腿就继续累计，避免反复清零绕过次数上限。
-    if (key !== undefined) a.residual = key;
-    else if (!j.pending && !j.ioc) delete a.residual;
+    if (key !== undefined) {
+      if (a.residual !== key) a.residualAt = at;
+      a.residual = key;
+    } else if (!j.pending && !j.ioc) {
+      delete a.residual;
+      delete a.residualAt;
+    }
     a.attempts++;
     a.at = at;
     delete a.nextAt;
@@ -293,7 +304,10 @@ export async function runAutoResume({ runtime, lock, guardL205, notify }: Deps) 
       if (['paused', 'review'].includes(book.state.job!.status)) giveUp(reason);
       return;
     }
-    const hurried = urgent(book.state), wait = delayMs(book.state, attempts);
+    let limited = 0;
+    try { limited = client().readBackoff?.() ?? 0; }
+    catch { /* 没有可用连接时按常规间隔重试 */ }
+    const hurried = urgent(book.state), wait = Math.max(delayMs(book.state, attempts), limited);
     book.update(s => {
       const j = s.job!;
       j.autoResume!.nextAt = now() + wait;

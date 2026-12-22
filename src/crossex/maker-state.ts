@@ -114,7 +114,16 @@ type AssetFeed = {
   gap?: AssetNotice;
   version: number;
   pooled: boolean;
+  debts?: Map<string, string>;
 };
+
+// A push that overlaps a read only invalidates that read. New debt, a negative
+// balance or an exhausted row is a risk change, never a harmless overlap.
+export function harmlessAssetOverlap(feed: AssetFeed | undefined) {
+  return !!feed && !feed.gap && [...feed.pending].every(([key, row]) =>
+    !new D(row.debt ?? 0).gt(feed.debts?.get(key) ?? 0) &&
+    [row.available, row.balance, row.equity].every(n => n === undefined || new D(n).gt(0) || feed.debts?.has(key)));
+}
 
 // No amounts leave this connection. A currency push can retire the old
 // spending authority, never replace the account-wide margin calculation.
@@ -208,6 +217,7 @@ export function checkAssetFeed(link: MakerLink, a: Account, before: number | und
   feed.exposed = new Set([...meta.assets].filter(([, row]) => [row.equity, row.balance, row.debt, row.available]
     .some(value => value && value !== '0')).map(([key]) => key));
   feed.gap = undefined;
+  feed.debts = new Map([...meta.assets].flatMap(([key, row]) => row.debt && new D(row.debt).gt(0) ? [[key, row.debt] as const] : []));
   feed.pooled = !meta.singleUsdt;
 }
 

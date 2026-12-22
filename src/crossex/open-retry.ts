@@ -34,8 +34,11 @@ export function executionReason(error: unknown, fallback: string) {
 // 一次残腿会连续写入核仓、中止和恢复三类记录，过短会挤掉最初的原因。
 export const PUSH_CHECK_LIMIT = 20;
 
+// 同一原因只留最近一条并累计次数，避免重复记录挤掉其他原因。
 export function logCheck(job: Job, at: number, reason: string, result: string) {
-  job.pushChecks = [{ at, reason, result }, ...job.pushChecks ?? []].slice(0, PUSH_CHECK_LIMIT);
+  const history = job.pushChecks ?? [], prior = history.find(c => c.reason === reason);
+  const entry = { at, reason, result, ...(prior ? { count: (prior.count ?? 1) + 1 } : {}) };
+  job.pushChecks = [entry, ...history.filter(c => c !== prior)].slice(0, PUSH_CHECK_LIMIT);
 }
 
 export function finishOpenCheck(job: Job, result: string) {

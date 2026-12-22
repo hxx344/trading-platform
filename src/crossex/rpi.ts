@@ -7,7 +7,7 @@ import { capturePush, FULL_FILL_TIME_SKEW_MS, rememberEvidence, validateReport, 
 import type { Runtime } from './execution.ts';
 import { D, matched, requireCurrent, requireOwned, requirePlan } from './guards.ts';
 import { conflict, emptyEvidence, venues, type Ledger } from './ledger.ts';
-import { checkAssetFeed, makerState, MAX_MAKER_RECONNECTS, recheckMakerGroup, verifySettledReports, type PushFault } from './maker-state.ts';
+import { checkAssetFeed, harmlessAssetOverlap, makerState, MAX_MAKER_RECONNECTS, recheckMakerGroup, verifySettledReports, type PushFault } from './maker-state.ts';
 import { MarketMoved } from './maker-market.ts';
 import { activeOpenReadCheck, canRepeatIdleRead, executionReason, logCheck, openReadCheck, partialReadRisk, PUSH_CHECK_LIMIT } from './open-retry.ts';
 import { InvalidOpenProtection, type Market, type Quote } from './market.ts';
@@ -20,7 +20,7 @@ import {
 import {
   iocBatch, isMakerMode, isMakerTif, isMarketOrder, makerBatch, MAKER_ACCOUNT_REFRESH_MS,
   MAKER_ACCOUNT_REUSE_MAX_AGE_MS, MAKER_BATCH_MAX_MS, MAKER_CHASE_COOLDOWN_MS, MAKER_CHASE_DEBOUNCE_MS,
-  HEDGE_RECHECK_MAX, MAKER_DUST_HOLD_MS, MAKER_DUST_MS, MAKER_MAX_ENTRY_BOUNCES, MAKER_MAX_ORDERS_PER_BATCH, MAKER_MAX_POST_ONLY_COOLDOWNS, MAKER_MODES,
+  LIVE_REREAD_MAX, LIVE_REREAD_MS, HEDGE_RECHECK_MAX, MAKER_DUST_HOLD_MS, MAKER_DUST_MS, MAKER_MAX_ENTRY_BOUNCES, MAKER_MAX_ORDERS_PER_BATCH, MAKER_MAX_POST_ONLY_COOLDOWNS, MAKER_MODES,
   MAKER_PLACE_WINDOW_MAX, MAKER_PLACE_WINDOW_MS, MAKER_POST_ONLY_BOUNCE_WINDOW_MS, MAKER_POST_ONLY_COOLDOWN_MS,
   MAKER_REPOST_MIN_GAP_MS, MAKER_TTL_MS, MAKER_WAIT_MARKET_MS, makerQueueWaitMs, usesKoruOpenRecovery, usesMarketHedge, usesQueuePricing,
   type Account, type CrossExClient, type Intent, type Job, type Order,
@@ -527,7 +527,7 @@ async function liveAccount(
     if (pending) {
       assetsChanged = beforeAssets !== feed.version;
       meta.singleUsdt = false;
-      meta.assetIssue = { reason: pending, retryable: true };
+      meta.assetIssue = { reason: pending, retryable: true, overlap: true };
     }
   }
   refresh?.(a, assetsChanged);
@@ -762,7 +762,7 @@ export async function executeMaker(rt: Runtime, initialPrice: Pricing, initialGu
       const index = checking ? history.findIndex(c => c.at === checking!.at && c.reason === checking!.reason) : -1;
       if (index >= 0 && checking === fault && !start) {
         const updated = [...history];
-        updated[index] = entry;
+        updated[index] = { ...history[index], ...entry };
         current.pushChecks = updated.slice(0, PUSH_CHECK_LIMIT);
         return;
       }
@@ -770,7 +770,8 @@ export async function executeMaker(rt: Runtime, initialPrice: Pricing, initialGu
         if (checking === fault) history.splice(index, 1);
         else history[index].result = '复查期间出现新异常，已中止';
       }
-      current.pushChecks = [entry, ...history].slice(0, PUSH_CHECK_LIMIT);
+      current.pushChecks = history;
+      logCheck(current, entry.at, entry.reason, entry.result);
       if (start) {
         current.message = fault.reason + '，正在按原号复查委托、对冲和双腿实仓';
         current.updatedAt = now();
@@ -1245,14 +1246,33 @@ export async function executeMaker(rt: Runtime, initialPrice: Pricing, initialGu
       listedCancel = row;
       auditTracking(snapshot, true);
     }
+    // 推送与读取重叠只作废这次快照。活单的有效期由上次完整核仓决定，
+    // 这里不延长。新增负债、余额不足和已收紧的额度仍立即撤单。
+    let overlapReads = 0, overlapSince = 0;
+    function rereadLive(a: Account) {
+      const issue = makerBase(a)?.assetIssue;
+      if (!auditAssets || !issue?.overlap || a.openBlocked || !new D(a.available).gt(0) || withdrawing || withdrawalPending() ||
+          !harmlessAssetOverlap(link?.assetFeed)) return false;
+      if (!overlapReads) overlapSince = now();
+      if (overlapReads >= LIVE_REREAD_MAX || now() < overlapSince || now() - overlapSince >= LIVE_REREAD_MS) return false;
+      overlapReads++;
+      return true;
+    }
+    function withdrawalPending() {
+      return stopBatch || draining || !!cancellation || rt.stopping() || !!fast?.pushFault || !!recoveryVeto ||
+        book.evidence.pendingConflict || book.state.job?.pending?.text !== maker.text;
+    }
     function auditTracking(a: Account, interrupted: boolean) {
       const missing = inspectAsset(a, '跟踪核仓');
       if (!missing) {
+        overlapReads = 0;
         if (interrupted) fast?.audit(a);
-        return;
+        return true;
       }
+      if (rereadLive(a)) return false;
       requestAccountCheck(verified?.id, missing);
       withdraw('risk');
+      return true;
     }
     function interruptedReadFailure(error: unknown) {
       const failure = trackingFailure(error);
@@ -1595,7 +1615,7 @@ export async function executeMaker(rt: Runtime, initialPrice: Pricing, initialGu
     }
     async function readPositions(advanced?: (a: Account) => boolean) {
       for (let attempt = 0; attempt < (auditAssets ? HEDGE_RECHECK_MAX + 1 : 3); attempt++) {
-        const version = fast?.revision;
+        let version = fast?.revision;
         let missing = '';
         if (retry || recovering) requireHedgeRecheck();
         const a = await confirmedAccount(
@@ -1616,6 +1636,12 @@ export async function executeMaker(rt: Runtime, initialPrice: Pricing, initialGu
             const lagging = position === 'old-time' || position === 'prefix';
             const assetIssue = inspectAsset(acc, '对冲核仓');
             if (auditAssets && acc.openBlocked) throw conflict(acc.openBlocked);
+            if (assetIssue && !hedgeRechecks && !recovering && position !== 'advance' &&
+                new D(book.state.job!.makerFilled!).lt(maker.qty) && rereadLive(acc)) {
+              version = fast?.revision;
+              return 'refresh-assets';
+            }
+            overlapReads = 0;
             if (lagging && !assetIssue && !hedgeRechecks && !recovering &&
                 book.state.job?.pending?.text === maker.text && new D(book.state.job.makerFilled!).lt(maker.qty)) {
               // Start withdrawal immediately. The live-order loop retains
@@ -1689,7 +1715,7 @@ export async function executeMaker(rt: Runtime, initialPrice: Pricing, initialGu
             retry = { at: now(), reason };
             book.update(s => logCheck(s.job!, retry!.at, reason, progress));
           }
-          await rt.pause(50 * Math.min(nextCheck, 4));
+          await rt.pause(Math.max(50 * Math.min(nextCheck, 4), Math.min(api.readBackoff?.() ?? 0, 2000)));
           continue;
         }
         if (retry) {
@@ -1699,6 +1725,7 @@ export async function executeMaker(rt: Runtime, initialPrice: Pricing, initialGu
             : '对冲前账户补读通过，重新核对额度和剩余成交');
         }
         if (version === fast?.revision || more()) return { a, version };
+        if (attempt >= 2) await rt.pause(50);
       }
       throw conflict('账户读取期间专户持续变化，请核对归属');
     }
@@ -1717,7 +1744,15 @@ export async function executeMaker(rt: Runtime, initialPrice: Pricing, initialGu
             return;
           }
           if (delta.lt(0) || delta.gt(maker.qty) || book.state.job?.ioc) throw conflict('对冲进度异常，未追加委托');
-          if (dust && delta.eq(dust.qty)) return;
+          if (dust && delta.eq(dust.qty)) {
+            // 数量不变时价格上涨也可能越过最低名义额，仍按最新盘口重算。
+            const current = link?.prices.hedge(plan);
+            if (!current || belowHedgeMinimum(current, plan, delta.toFixed())) {
+              if (!needsLookup()) exposedAt = undefined;
+              return;
+            }
+            dust = undefined;
+          }
           exposedAt ??= now();
           const early = slice === 0 ? prefetched : undefined;
           if (slice === 0) prefetched = undefined;
@@ -1744,6 +1779,12 @@ export async function executeMaker(rt: Runtime, initialPrice: Pricing, initialGu
               if (more()) return;
               if (refreshed) ready = link.prices.hedge(plan) ?? refreshed.short;
             }
+          }
+          // 零头不会发单，不必先核仓。核仓改由定时跟踪完成。
+          if (auditAssets && marketHedge && !recovering && ready && belowHedgeMinimum(ready, plan, delta.toFixed())) {
+            dust = { qty: delta.toFixed(), at: dust?.at ?? now() };
+            if (!needsLookup()) exposedAt = undefined;
+            return;
           }
           const readAccount = () => readPositions(observeAccount);
           const reserved = !recovering && marketHedge && ready && !fast?.account() ? fast?.dispatch() : undefined;
@@ -2128,7 +2169,7 @@ export async function executeMaker(rt: Runtime, initialPrice: Pricing, initialGu
               interruptedRead = true;
               pendingTrack = account.then(a => {
                 checkInterrupted(a, before);
-                auditTracking(raw!, true);
+                if (!auditTracking(raw!, true)) nextTrack = now();
               }, checkInterruptedCancel).catch(error => {
                 try { interruptedReadFailure(error); }
                 catch (cause) { trackingError = cause instanceof ContractError ? cause : trackingFailure(cause); }
@@ -2146,13 +2187,17 @@ export async function executeMaker(rt: Runtime, initialPrice: Pricing, initialGu
               continue;
             }
             if (!needsLookup() || !withinMaker(rt, maker, prior.value)) requireOwned(book.state, prior.value, now());
-            auditTracking(raw!, false);
+            if (!auditTracking(raw!, false)) nextTrack = now();
             if (detail.status === 'rejected') lost('Gate 挂单跟踪', detail.reason);
             else fetched = detail.value;
             continue;
           }
           const [prior, a] = result;
-          auditTracking(raw!, false);
+          if (!auditTracking(raw!, false)) {
+            nextTrack = now();
+            await rt.pause(20 * overlapReads);
+            continue;
+          }
           const m = link?.prices.latest(prior, plan) ?? prior;
           if (needsLookup() && withinMaker(rt, maker, a)) continue;
           requireOwned(book.state, a, now());

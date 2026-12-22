@@ -202,6 +202,8 @@ export const MAKER_TTL_MS = 45_000, MAKER_DUST_MS = 2000;
 // 低于对冲腿最小委托量的零头无法立即对冲，留在活单上等后续成交凑足再补。
 export const MAKER_DUST_HOLD_MS = 30_000;
 export const HEDGE_RECHECK_MAX = 8;
+// 自身成交的资产推送常与核仓读取重叠。活单期间只限次重读，超限仍撤单。
+export const LIVE_REREAD_MAX = 4, LIVE_REREAD_MS = 1000;
 export const MAKER_CHASE_COOLDOWN_MS = 300, MAKER_CHASE_DEBOUNCE_MS = 150;
 export const MAKER_REPOST_MIN_GAP_MS = 250;
 export const MAKER_PLACE_WINDOW_MS = 10_000, MAKER_PLACE_WINDOW_MAX = 20;
@@ -462,6 +464,8 @@ export interface AdlView {
   };
 }
 export interface CrossExClient {
+  /** 接口返回 429 后仍须等待的毫秒数。 */
+  readBackoff?(): number;
   /** 上游没有该合约的排名时返回 null。 */
   adlRank?(symbol: string): Promise<AdlRank | null>;
   adlOrders?(from: number, to: number): Promise<AdlOrder[]>;
@@ -579,11 +583,11 @@ export interface BalancePreview {
 }
 export interface Job {
   /** Display only. Never used to authorize execution or reconcile an order. */
-  pushChecks?: { at: number; reason: string; result: string }[];
+  pushChecks?: { at: number; reason: string; result: string; count?: number }[];
   openRetry?: { done: string; attempts: number; version?: number; accountCheck?: { positionVersion?: string }; checkAt?: number };
   hedgeCheck?: { beforeA: string; beforeB: string; maxA: string; targetB: string; capped?: boolean; firstAt?: number };
   /** 分批任务的自动续跑授权。人工暂停、停止、急停、改参数、换连接、ADL 或账本故障时删除。 */
-  autoResume?: { attempts: number; until: number; done?: string; at?: number; nextAt?: number; tries?: number; reduces?: number; residual?: string };
+  autoResume?: { attempts: number; until: number; done?: string; at?: number; nextAt?: number; tries?: number; reduces?: number; residual?: string; residualAt?: number };
   chaseCount?: number;
   exitTriggered?: boolean;
   id: string;

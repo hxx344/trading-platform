@@ -25,6 +25,7 @@ import { Callout, StatePanel, TableEmpty } from '../StateViews.tsx';
 import { useCoarseNow } from '../use-live-resource.ts';
 import { formatBpOptional, formatCutoffUtc8, formatSignedPct, formatUsd } from './exdiv-arb-form.ts';
 import {
+  calcAccountRebalanceAdvice,
   calcFeeSummary,
   formatMsDuration,
   formatNyCloseBanner,
@@ -35,6 +36,7 @@ import {
   POOL_ACCOUNT_STATUS_LABELS,
   REBALANCE_ACTION_LABELS,
   REBALANCE_OUTCOME_LABELS,
+  resolveCloseScopeQty,
 } from './okx-koru-form.ts';
 import { OkxKoruPoolPanel } from './OkxKoruPoolPanel.tsx';
 import {
@@ -200,6 +202,11 @@ export function ExDivOkxKoruTab({ onExpired }: { onExpired: () => void }) {
     });
   }, [auditOrders, vm.auditFilterAccountId]);
 
+  const accountMaxEwyMap = useMemo(
+    () => new Map((state?.pool?.accounts ?? []).map(a => [a.accountId, a.effectiveMaxEwyShares])),
+    [state?.pool?.accounts],
+  );
+
   if (status === 'loading' && !state) {
     return <StatePanel kind="loading" title="正在加载 OKX 原生 1:3（EWY/KORU）工作台…" />;
   }
@@ -237,12 +244,10 @@ export function ExDivOkxKoruTab({ onExpired }: { onExpired: () => void }) {
     ? poolAccounts.find(a => a.accountId === vm.repairTargetAccountId) ?? null
     : null;
 
-  const closeScopeEwyQty = closeTargetAccount
-    ? closeTargetAccount.ewyQty
-    : (pool?.summary.totalEwyQty ?? position.ewyQty);
-  const closeScopeKoruQty = closeTargetAccount
-    ? closeTargetAccount.koruQty
-    : (pool?.summary.totalKoruQty ?? position.koruQty);
+  const poolCloseScope = resolveCloseScopeQty(pool, undefined, position);
+  const closeScope = resolveCloseScopeQty(pool, closeTargetAccount?.accountId, position);
+  const closeScopeEwyQty = closeScope.ewyQty;
+  const closeScopeKoruQty = closeScope.koruQty;
   const closeScopeEwyAvgPx = closeTargetAccount ? closeTargetAccount.ewyAvgPx : position.ewyAvgPx;
   const closeScopeKoruAvgPx = closeTargetAccount ? closeTargetAccount.koruAvgPx : position.koruAvgPx;
   const closeScopeStatus = closeTargetAccount
@@ -255,6 +260,10 @@ export function ExDivOkxKoruTab({ onExpired }: { onExpired: () => void }) {
             : 'flat')
       : position.status;
   const hasClosePosition = Number(closeScopeEwyQty) > 0 || Number(closeScopeKoruQty) > 0;
+
+  const activeRebalanceAdvice = rebalanceTargetAccount
+    ? calcAccountRebalanceAdvice(rebalanceTargetAccount, market, config)
+    : metrics.rebalanceAdvice;
 
   const hasRebalanceOpenPosition = rebalanceTargetAccount
     ? rebalanceTargetAccount.positionStatus === 'open'
@@ -278,6 +287,7 @@ export function ExDivOkxKoruTab({ onExpired }: { onExpired: () => void }) {
   );
   const configRevisionStale = Boolean(vm.configDraft && config.revision > vm.configDraft.revision);
 
+  // readyAccountCount 仅统计 healthy/active_token（不含 capped）；全池满帽时账户仍已就绪，保持预演按钮可点以呈现明确 pool_all_capped 反馈，同时展示满帽提示条。
   const openAccountReady = pool
     ? pool.summary.enabledAccountCount > 0 && (pool.summary.readyAccountCount > 0 || pool.summary.cappedAccountCount > 0)
     : account.ready;
@@ -625,7 +635,10 @@ export function ExDivOkxKoruTab({ onExpired }: { onExpired: () => void }) {
                       value={vm.closeTargetAccountId}
                       onChange={e => vm.setCloseTargetAccountId(e.target.value)}
                     >
-                      <option value="">全池串行退出（汇总 EWY {pool.summary.totalEwyQty} 股 / KORU {pool.summary.totalKoruQty} 张）</option>
+                      <option value="">
+                        全池串行退出（可平 EWY {poolCloseScope.ewyQty} 股 / KORU {poolCloseScope.koruQty} 张
+                        {poolCloseScope.skippedAttentionCount > 0 ? ` · 跳过 ${poolCloseScope.skippedAttentionCount} 户待核` : ''}）
+                      </option>
                       {poolAccounts.map(acc => (
                         <option key={acc.accountId} value={acc.accountId}>
                           单号 · {acc.label}（{acc.uidMasked ?? '—'} · EWY {acc.ewyQty} / KORU {acc.koruQty} · {POOL_ACCOUNT_STATUS_LABELS[acc.status]}）
@@ -644,7 +657,11 @@ export function ExDivOkxKoruTab({ onExpired }: { onExpired: () => void }) {
             <div className="exdiv-leg-pair">
               <div className="exdiv-leg-card">
                 <div className="muted">
-                  {closeTargetAccount ? `单号 EWY 多头（${closeTargetAccount.label}）` : '归属 EWY 多头持仓'}
+                  {closeTargetAccount
+                    ? `单号 EWY 多头（${closeTargetAccount.label}）`
+                    : closeScope.skippedAttentionCount > 0
+                      ? '全池可平 EWY 多头（已排除待核）'
+                      : '归属 EWY 多头持仓'}
                 </div>
                 <strong className="exdiv-mono-strong">{closeScopeEwyQty} 股</strong>
                 <div className="exdiv-mono-sub">
@@ -654,7 +671,11 @@ export function ExDivOkxKoruTab({ onExpired }: { onExpired: () => void }) {
               </div>
               <div className="exdiv-leg-card">
                 <div className="muted">
-                  {closeTargetAccount ? `单号 KORU 空头（${closeTargetAccount.label}）` : '归属 KORU 空头持仓'}
+                  {closeTargetAccount
+                    ? `单号 KORU 空头（${closeTargetAccount.label}）`
+                    : closeScope.skippedAttentionCount > 0
+                      ? '全池可平 KORU 空头（已排除待核）'
+                      : '归属 KORU 空头持仓'}
                 </div>
                 <strong className="exdiv-mono-strong">{closeScopeKoruQty} 张</strong>
                 <div className="exdiv-mono-sub">均价：{closeScopeKoruAvgPx ?? '—'}</div>
@@ -662,8 +683,8 @@ export function ExDivOkxKoruTab({ onExpired }: { onExpired: () => void }) {
             </div>
 
             <div className="exdiv-summary-strip">
-              <span>已实现盈亏：{formatUsd(pool?.summary.realizedPnlUsd ?? position.realizedPnlUsd)}</span>
-              <span>累计手续费：${(pool?.summary.feesUsd ?? position.feesUsd).toFixed(2)}</span>
+              <span>{closeTargetAccount ? '全池已实现盈亏' : '已实现盈亏'}：{formatUsd(pool?.summary.realizedPnlUsd ?? position.realizedPnlUsd)}</span>
+              <span>{closeTargetAccount ? '全池累计手续费' : '累计手续费'}：${(pool?.summary.feesUsd ?? position.feesUsd).toFixed(2)}</span>
               <span>
                 当前 3:1 指数偏离：{formatSignedPct(closeTargetAccount ? closeTargetAccount.driftPct : metrics.rebalanceAdvice.driftPct)}
                 {!closeTargetAccount && metrics.rebalanceAdvice.deltaEwyUsd !== null
@@ -677,6 +698,10 @@ export function ExDivOkxKoruTab({ onExpired }: { onExpired: () => void }) {
             {closeScopeStatus === 'attention' ? (
               <Callout tone="warning">
                 当前作用范围内的持仓处于待人工核对（attention）状态，已禁用普通平仓；请先前往下方「残腿与未决修复控制台」完成原号核单、残腿修复或人工交接。
+              </Callout>
+            ) : !closeTargetAccount && closeScope.skippedAttentionCount > 0 ? (
+              <Callout tone="warning">
+                存在 {closeScope.skippedAttentionCount} 个待核（attention）账户，全池平仓将自动跳过，请逐号核单/修复。
               </Callout>
             ) : null}
 
@@ -782,6 +807,7 @@ export function ExDivOkxKoruTab({ onExpired }: { onExpired: () => void }) {
               <ClosePreviewBox
                 key={vm.closePreview.previewId}
                 preview={vm.closePreview}
+                accountMaxEwyMap={accountMaxEwyMap}
                 busy={busy}
                 pollBlocked={pollBlocked}
                 onSubmit={() => void vm.onSubmitClose()}
@@ -850,36 +876,48 @@ export function ExDivOkxKoruTab({ onExpired }: { onExpired: () => void }) {
             </div>
           ) : null}
 
-          <div className="exdiv-koru-grid exdiv-okx-kpi-grid">
+          <div className="exdiv-koru-grid exdiv-okx-kpi-grid" data-testid="okx-rebalance-kpis">
             <div className="exdiv-koru-card">
-              <div className="exdiv-koru-label">当前指数偏离方向（3×Q_KORU×P_idx − Q_EWY×P_idx）</div>
-              <div className={`exdiv-koru-val ${metrics.rebalanceAdvice.action === 'add_long_ewy' || metrics.rebalanceAdvice.action === 'reduce_long_ewy' ? 'warn' : metrics.rebalanceAdvice.action === 'hold' ? 'ok' : ''}`}>
-                {REBALANCE_ACTION_LABELS[metrics.rebalanceAdvice.action]}
+              <div className="exdiv-koru-label">
+                {rebalanceTargetAccount
+                  ? `单号指数偏离方向（${rebalanceTargetAccount.label} · 3×Q_KORU×P_idx − Q_EWY×P_idx）`
+                  : '当前指数偏离方向（3×Q_KORU×P_idx − Q_EWY×P_idx）'}
               </div>
-              <div className="exdiv-koru-sub">{metrics.rebalanceAdvice.reason}</div>
+              <div className={`exdiv-koru-val ${activeRebalanceAdvice.action === 'add_long_ewy' || activeRebalanceAdvice.action === 'reduce_long_ewy' ? 'warn' : activeRebalanceAdvice.action === 'hold' ? 'ok' : ''}`}>
+                {REBALANCE_ACTION_LABELS[activeRebalanceAdvice.action]}
+              </div>
+              <div className="exdiv-koru-sub">{activeRebalanceAdvice.reason}</div>
             </div>
             <div className="exdiv-koru-card">
-              <div className="exdiv-koru-label">目标 vs 当前 EWY 指数名义</div>
+              <div className="exdiv-koru-label">
+                {rebalanceTargetAccount
+                  ? `单号目标 vs 当前 EWY 指数名义（${rebalanceTargetAccount.label}）`
+                  : '目标 vs 当前 EWY 指数名义'}
+              </div>
               <div className="exdiv-koru-val">
-                {metrics.rebalanceAdvice.targetEwyIndexNotionalUsd !== null
-                  ? `$${metrics.rebalanceAdvice.targetEwyIndexNotionalUsd.toFixed(0)}`
+                {activeRebalanceAdvice.targetEwyIndexNotionalUsd !== null
+                  ? `$${activeRebalanceAdvice.targetEwyIndexNotionalUsd.toFixed(0)}`
                   : '—'}
                 {' / '}
-                {metrics.rebalanceAdvice.currentEwyIndexNotionalUsd !== null
-                  ? `$${metrics.rebalanceAdvice.currentEwyIndexNotionalUsd.toFixed(0)}`
+                {activeRebalanceAdvice.currentEwyIndexNotionalUsd !== null
+                  ? `$${activeRebalanceAdvice.currentEwyIndexNotionalUsd.toFixed(0)}`
                   : '—'}
               </div>
               <div className="exdiv-koru-sub">
-                偏离比例：{formatSignedPct(metrics.rebalanceAdvice.driftPct)}
+                {rebalanceTargetAccount ? `单号偏离比例：` : '偏离比例：'}{formatSignedPct(activeRebalanceAdvice.driftPct)}
               </div>
             </div>
             <div className="exdiv-koru-card">
-              <div className="exdiv-koru-label">建议调整金额与股数</div>
+              <div className="exdiv-koru-label">
+                {rebalanceTargetAccount
+                  ? `单号建议调整金额与股数（${rebalanceTargetAccount.label}）`
+                  : '建议调整金额与股数'}
+              </div>
               <div className="exdiv-koru-val">
-                {formatUsd(metrics.rebalanceAdvice.deltaEwyUsd)}
+                {formatUsd(activeRebalanceAdvice.deltaEwyUsd)}
               </div>
               <div className="exdiv-koru-sub">
-                股数：{metrics.rebalanceAdvice.deltaEwyShares ?? '—'} 股（仅操作 EWY，不动 KORU 空单）
+                股数：{activeRebalanceAdvice.deltaEwyShares ?? '—'} 股（仅操作{rebalanceTargetAccount ? ` ${rebalanceTargetAccount.label} ` : ' '}EWY，不动 KORU 空单）
               </div>
             </div>
             <div className="exdiv-koru-card">

@@ -266,7 +266,11 @@ export function exdivArbHttp(
       }),
       okxRoute('POST', `${okxBasePath}/account/dedicated`, async (active, request) => {
         const body = await request.readJson({ maxBytes: MAX_JSON_BYTES });
-        return ok(await active.saveDedicatedAccount(body, request.signal));
+        try {
+          return ok(await active.saveDedicatedAccount(body, request.signal));
+        } catch (error) {
+          redactCredentialError(error, body);
+        }
       }),
       okxRoute('POST', `${okxBasePath}/account/dedicated/reset`, active => ok(active.resetDedicatedAccount())),
       okxRoute('POST', `${okxBasePath}/accounts/add`, async (active, request) => {

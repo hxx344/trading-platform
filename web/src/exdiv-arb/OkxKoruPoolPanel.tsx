@@ -285,7 +285,8 @@ export function OkxKoruPoolPanel({
 
   useEffect(() => {
     if (!editDraft) return;
-    if (!poolAccounts || !poolAccounts.some(a => a.accountId === editDraft.accountId)) {
+    const target = poolAccounts?.find(a => a.accountId === editDraft.accountId);
+    if (!target || target.canEdit === false || target.accountId.startsWith('orphan-')) {
       clearRotateSecrets();
       setEditDraft(null);
     }
@@ -308,6 +309,7 @@ export function OkxKoruPoolPanel({
     : null;
 
   const openInlineEdit = (row: OkxKoruPoolAccountRow) => {
+    if (row.canEdit === false || row.accountId.startsWith('orphan-')) return;
     vm.clearRotateSecrets();
     if (editDraft?.accountId === row.accountId) {
       setEditDraft(null);
@@ -390,9 +392,11 @@ export function OkxKoruPoolPanel({
           <span className={`exdiv-pill ${summary.readyAccountCount > 0 ? 'ok' : 'warn'}`}>
             {summary.readyAccountCount > 0
               ? `全仓账户池就绪（${summary.readyAccountCount}/${summary.enabledAccountCount}）`
-              : summary.totalAccountCount > 0
-                ? '池内暂无可开仓账户'
-                : '账户池未配置'}
+              : summary.cappedAccountCount > 0
+                ? `全池已满帽（${summary.cappedAccountCount}/${summary.enabledAccountCount} 户达硬帽）`
+                : summary.totalAccountCount > 0
+                  ? '池内暂无可开仓账户'
+                  : '账户池未配置'}
           </span>
           <span className={`exdiv-pill ${token.pausedByFault ? 'danger' : 'muted-pill'}`}>
             {token.pausedByFault ? '故障暂停全池' : POOL_FAULT_POLICY_LABELS[pool.faultPolicy]}
@@ -580,6 +584,10 @@ export function OkxKoruPoolPanel({
                   const canCloseSingle = row.positionStatus === 'open'
                     && (Number(row.ewyQty) > 0 || Number(row.koruQty) > 0);
                   const hasInflight = Number(row.ewyInflightQty) > 0;
+                  const isEditBlocked = row.canEdit === false || row.accountId.startsWith('orphan-');
+                  const editBlockedText = isEditBlocked
+                    ? (row.editBlockedReason || '凭据失效的孤儿残仓仅支持核单/人工交接')
+                    : null;
 
                   return (
                     <tr
@@ -680,7 +688,8 @@ export function OkxKoruPoolPanel({
                             type="button"
                             data-testid={`okx-pool-toggle-${row.accountId}`}
                             className="button secondary exdiv-btn-sm"
-                            disabled={busy || pollBlocked || Boolean(activeJob)}
+                            disabled={busy || pollBlocked || Boolean(activeJob) || isEditBlocked}
+                            title={editBlockedText ?? undefined}
                             onClick={() => void vm.onTogglePoolAccountEnabled(row)}
                           >
                             <Power size={12} aria-hidden="true" /> {row.enabled ? '停用' : '启用'}
@@ -689,7 +698,8 @@ export function OkxKoruPoolPanel({
                             type="button"
                             data-testid={`okx-pool-edit-${row.accountId}`}
                             className="button secondary exdiv-btn-sm"
-                            disabled={busy || pollBlocked}
+                            disabled={busy || pollBlocked || isEditBlocked}
+                            title={editBlockedText ?? undefined}
                             onClick={() => openInlineEdit(row)}
                           >
                             <Pencil size={12} aria-hidden="true" /> 编辑
@@ -723,7 +733,10 @@ export function OkxKoruPoolPanel({
                             <Trash2 size={12} aria-hidden="true" /> 移除
                           </button>
                         </div>
-                        {!row.canRemove && row.removeBlockedReason ? (
+                        {editBlockedText ? (
+                          <div className="muted">{editBlockedText}</div>
+                        ) : null}
+                        {!row.canRemove && row.removeBlockedReason && row.removeBlockedReason !== editBlockedText ? (
                           <div className="muted">{row.removeBlockedReason}</div>
                         ) : null}
                       </td>

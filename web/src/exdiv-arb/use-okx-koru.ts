@@ -1,6 +1,6 @@
 // OKX 原生 3× EWY Maker + 1× KORU Taker 除息套利前端状态与操作 Hook。
 // 仅在 #/exdiv-arb/okx-koru 页签激活挂载时轮询 /api/exdiv-arb/okx-koru/state（4000ms），
-// 卸载、切页隐藏、窗口失焦及保存/取消时清零全部明文凭据；全部写操作遵循 L089 触发缓存失效与状态刷新。
+// 提交成功、点击取消/清零、SPA 切页组件卸载及 pagehide 时清零全部明文凭据；全部写操作遵循 L089 触发缓存失效与状态刷新。
 import { useCallback, useEffect, useRef, useState } from 'react';
 import type {
   OkxKoruAccountSource,
@@ -40,6 +40,7 @@ import {
   parseOkxKoruConfigDraft,
   parseOkxKoruFeeDraft,
   POOL_FAULT_POLICY_LABELS,
+  resolveCloseScopeQty,
   validateOkxDedicatedAccountInput,
   validateOkxKoruCloseInput,
   validateOkxKoruConfigDraft,
@@ -61,6 +62,13 @@ export type LocalOkxOpenPreview = OkxKoruOpenPreview & { localExpiresAt: number 
 export type LocalOkxClosePreview = OkxKoruClosePreview & { localExpiresAt: number };
 export type LocalOkxRebalancePreview = OkxKoruRebalancePreview & { localExpiresAt: number };
 export type LocalOkxRepairPreview = OkxKoruRepairPreview & { localExpiresAt: number };
+
+interface PreviewSyncTracker {
+  previewId: string;
+  alignedState: OkxKoruStateView | null;
+  alignedSig: string | null;
+  lastSyncKey: string | null;
+}
 
 function accountRowSig(row: OkxKoruPoolAccountRow | undefined): string {
   if (!row) return 'missing';
@@ -123,7 +131,7 @@ export function useOkxKoru(onExpired: () => void, enabled = true) {
     if (isAlive()) setStopping(next);
   }, [isAlive]);
 
-  // 专户新增与凭据轮换密钥仅存组件内存，严禁落入 storage/URL/控制台；保存成功、取消、切页隐藏/失焦、卸载 4 处自动清零
+  // 专户新增与凭据轮换密钥仅存组件内存，严禁落入 storage/URL/控制台；提交成功、点击取消/清零、SPA 切页组件卸载、window.pagehide 4 处自动清零
   const [addAccountLabel, setAddAccountLabel] = useState('');
   const [addMaxEwyOverride, setAddMaxEwyOverride] = useState('');
   const [addMaxKoruOverride, setAddMaxKoruOverride] = useState('');
@@ -156,22 +164,13 @@ export function useOkxKoru(onExpired: () => void, enabled = true) {
     setRotatePassphrase('');
   }, []);
 
+  // 保留 SPA 切页组件卸载 cleanup 与 window.pagehide 清零；不监听 window.blur / visibilitychange，避免跨窗口或切换密码管理器复制粘贴凭据时误清空
   useEffect(() => {
-    const onVisibilityChange = () => {
-      if (document.hidden) clearSecrets();
-    };
-    const onWindowBlur = () => {
-      clearSecrets();
-    };
     const onPageHide = () => {
       clearSecrets();
     };
-    document.addEventListener('visibilitychange', onVisibilityChange);
-    window.addEventListener('blur', onWindowBlur);
     window.addEventListener('pagehide', onPageHide);
     return () => {
-      document.removeEventListener('visibilitychange', onVisibilityChange);
-      window.removeEventListener('blur', onWindowBlur);
       window.removeEventListener('pagehide', onPageHide);
       clearSecrets();
     };
@@ -236,7 +235,7 @@ export function useOkxKoru(onExpired: () => void, enabled = true) {
   const openInitRef = useRef(false);
   const [openPreview, setOpenPreview] = useState<LocalOkxOpenPreview | null>(null);
   const openPreviewSeqRef = useRef(0);
-  const openPreviewPoolSigRef = useRef<string>('');
+  const openPreviewSyncRef = useRef<PreviewSyncTracker | null>(null);
 
   const updateOpenForm = useCallback((updater: (prev: OkxKoruOpenInput) => OkxKoruOpenInput) => {
     openPreviewSeqRef.current += 1;
@@ -259,7 +258,7 @@ export function useOkxKoru(onExpired: () => void, enabled = true) {
   const closeInitRef = useRef(false);
   const [closePreview, setClosePreview] = useState<LocalOkxClosePreview | null>(null);
   const closePreviewSeqRef = useRef(0);
-  const closePreviewPoolSigRef = useRef<string>('');
+  const closePreviewSyncRef = useRef<PreviewSyncTracker | null>(null);
 
   const setCloseTargetAccountId = useCallback((next: string) => {
     closePreviewSeqRef.current += 1;
@@ -278,7 +277,7 @@ export function useOkxKoru(onExpired: () => void, enabled = true) {
   const [rebalancePreview, setRebalancePreview] = useState<LocalOkxRebalancePreview | null>(null);
   const [rebalanceConfirmCrossTier, setRebalanceConfirmCrossTier] = useState(false);
   const rebalancePreviewSeqRef = useRef(0);
-  const rebalancePreviewPoolSigRef = useRef<string>('');
+  const rebalancePreviewSyncRef = useRef<PreviewSyncTracker | null>(null);
 
   const setRebalanceTargetAccountId = useCallback((next: string) => {
     rebalancePreviewSeqRef.current += 1;
@@ -293,7 +292,7 @@ export function useOkxKoru(onExpired: () => void, enabled = true) {
   const [reconcileResult, setReconcileResult] = useState<OkxKoruReconcileResult | null>(null);
   const [repairPreview, setRepairPreview] = useState<LocalOkxRepairPreview | null>(null);
   const repairPreviewSeqRef = useRef(0);
-  const repairPreviewPoolSigRef = useRef<string>('');
+  const repairPreviewSyncRef = useRef<PreviewSyncTracker | null>(null);
   const [handoffNote, setHandoffNote] = useState('');
   const [handoffConfirmed, setHandoffConfirmed] = useState(false);
 
@@ -404,106 +403,212 @@ export function useOkxKoru(onExpired: () => void, enabled = true) {
     setRebalanceTargetAccountId,
   ]);
 
-  // 服务端配置/持仓/来源修订、poolRevision 与目标账户修订/启停/状态变更时立即作废旧预览
+  // 预演自动作废：单调修订号仅在本地 state 严格大于预演版本（>）时作废；
+  // 预演返回修订号领先滞后轮询快照（preview > state）时保留预演并去重触发一次 refresh() 拉齐；
+  // 仅在 state 对齐后再次收到更新 state 且签名实质变化时按签名作废，避免旧快照误杀新预演。
   useEffect(() => {
     if (!state) return;
     const pool = state.pool;
+    let needsRefresh = false;
 
-    if (openPreview) {
-      const openPoolChanged = Boolean(
-        pool
-        && (
-          (openPreview.poolRevision !== undefined && pool.summary.poolRevision !== openPreview.poolRevision)
-          || (openPreviewPoolSigRef.current && poolScopeSig(state, '') !== openPreviewPoolSigRef.current)
-        ),
+    const ensureTracker = (
+      ref: { current: PreviewSyncTracker | null },
+      previewId: string,
+    ): PreviewSyncTracker => {
+      if (ref.current?.previewId === previewId) return ref.current;
+      const created: PreviewSyncTracker = {
+        previewId,
+        alignedState: null,
+        alignedSig: null,
+        lastSyncKey: null,
+      };
+      ref.current = created;
+      return created;
+    };
+
+    if (!openPreview) {
+      openPreviewSyncRef.current = null;
+    } else {
+      const meta = ensureTracker(openPreviewSyncRef, openPreview.previewId);
+      const configStale = state.config.revision > openPreview.configRevision;
+      const posStale = state.position.revision > openPreview.positionRevision;
+      const poolStale = Boolean(
+        pool && openPreview.poolRevision !== undefined && pool.summary.poolRevision > openPreview.poolRevision,
       );
-      if (
-        state.config.revision !== openPreview.configRevision
-        || state.position.revision !== openPreview.positionRevision
-        || (!pool && state.account.activeSource !== openPreview.accountSource)
-        || openPoolChanged
-      ) {
+      const configAhead = openPreview.configRevision > state.config.revision;
+      const posAhead = openPreview.positionRevision > state.position.revision;
+      const poolAhead = Boolean(
+        pool && openPreview.poolRevision !== undefined && openPreview.poolRevision > pool.summary.poolRevision,
+      );
+      if (configStale || posStale || poolStale) {
         openPreviewSeqRef.current += 1;
+        openPreviewSyncRef.current = null;
         setOpenPreview(null);
+      } else if (configAhead || posAhead || poolAhead) {
+        const syncKey = `${openPreview.previewId}:${openPreview.configRevision}:${openPreview.positionRevision}:${openPreview.poolRevision ?? ''}`;
+        if (meta.lastSyncKey !== syncKey) {
+          meta.lastSyncKey = syncKey;
+          needsRefresh = true;
+        }
+      } else {
+        const sourceChanged = !pool && state.account.activeSource !== openPreview.accountSource;
+        const curSig = poolScopeSig(state, '');
+        if (sourceChanged) {
+          openPreviewSeqRef.current += 1;
+          openPreviewSyncRef.current = null;
+          setOpenPreview(null);
+        } else if (meta.alignedSig === null) {
+          meta.alignedState = state;
+          meta.alignedSig = curSig;
+        } else if (pool && state !== meta.alignedState && curSig !== meta.alignedSig) {
+          openPreviewSeqRef.current += 1;
+          openPreviewSyncRef.current = null;
+          setOpenPreview(null);
+        }
       }
     }
 
-    if (closePreview) {
+    if (!closePreview) {
+      closePreviewSyncRef.current = null;
+    } else {
+      const meta = ensureTracker(closePreviewSyncRef, closePreview.previewId);
       const targetId = closePreview.targetAccountId ?? '';
       const targetRow = targetId && pool ? pool.accounts.find(a => a.accountId === targetId) : undefined;
-      const closePoolChanged = Boolean(
-        pool
-        && (
-          (closePreview.poolRevision !== undefined && pool.summary.poolRevision !== closePreview.poolRevision)
-          || (closePreviewPoolSigRef.current && poolScopeSig(state, targetId) !== closePreviewPoolSigRef.current)
-        ),
+      const configStale = state.config.revision > closePreview.configRevision;
+      const posStale = state.position.revision > closePreview.positionRevision;
+      const poolStale = Boolean(
+        pool && closePreview.poolRevision !== undefined && pool.summary.poolRevision > closePreview.poolRevision,
       );
-      const closeTargetUnavailable = targetId && pool
-        ? !targetRow || targetRow.positionStatus !== 'open'
-        : pool
-          ? !pool.accounts.some(a => a.positionStatus === 'open')
-          : state.position.status !== 'open';
-      const closeRevMismatch = targetRow
-        ? targetRow.positionRevision !== closePreview.positionRevision && state.position.revision !== closePreview.positionRevision
-        : state.position.revision !== closePreview.positionRevision;
-      if (
-        state.config.revision !== closePreview.configRevision
-        || closeRevMismatch
-        || closeTargetUnavailable
-        || closePoolChanged
-      ) {
+      const configAhead = closePreview.configRevision > state.config.revision;
+      const posAhead = closePreview.positionRevision > state.position.revision;
+      const poolAhead = Boolean(
+        pool && closePreview.poolRevision !== undefined && closePreview.poolRevision > pool.summary.poolRevision,
+      );
+      if (configStale || posStale || poolStale) {
         closePreviewSeqRef.current += 1;
+        closePreviewSyncRef.current = null;
         setClosePreview(null);
+      } else if (configAhead || posAhead || poolAhead) {
+        const syncKey = `${closePreview.previewId}:${closePreview.configRevision}:${closePreview.positionRevision}:${closePreview.poolRevision ?? ''}`;
+        if (meta.lastSyncKey !== syncKey) {
+          meta.lastSyncKey = syncKey;
+          needsRefresh = true;
+        }
+      } else {
+        const closeTargetUnavailable = targetId && pool
+          ? !targetRow || targetRow.positionStatus !== 'open'
+          : pool
+            ? !pool.accounts.some(a => a.positionStatus === 'open')
+            : state.position.status !== 'open';
+        const curSig = poolScopeSig(state, targetId);
+        if (closeTargetUnavailable) {
+          closePreviewSeqRef.current += 1;
+          closePreviewSyncRef.current = null;
+          setClosePreview(null);
+        } else if (meta.alignedSig === null) {
+          meta.alignedState = state;
+          meta.alignedSig = curSig;
+        } else if (pool && state !== meta.alignedState && curSig !== meta.alignedSig) {
+          closePreviewSeqRef.current += 1;
+          closePreviewSyncRef.current = null;
+          setClosePreview(null);
+        }
       }
     }
 
-    if (rebalancePreview) {
+    if (!rebalancePreview) {
+      rebalancePreviewSyncRef.current = null;
+    } else {
+      const meta = ensureTracker(rebalancePreviewSyncRef, rebalancePreview.previewId);
       const targetId = rebalancePreview.targetAccountId ?? '';
       const targetRow = targetId && pool ? pool.accounts.find(a => a.accountId === targetId) : undefined;
-      const rebPoolChanged = Boolean(
-        pool
-        && (
-          (rebalancePreview.poolRevision !== undefined && pool.summary.poolRevision !== rebalancePreview.poolRevision)
-          || (rebalancePreviewPoolSigRef.current && poolScopeSig(state, targetId) !== rebalancePreviewPoolSigRef.current)
-        ),
+      const configStale = state.config.revision > rebalancePreview.configRevision;
+      const posStale = state.position.revision > rebalancePreview.positionRevision;
+      const poolStale = Boolean(
+        pool && rebalancePreview.poolRevision !== undefined && pool.summary.poolRevision > rebalancePreview.poolRevision,
       );
-      const rebTargetUnavailable = targetId && pool
-        ? !targetRow || targetRow.positionStatus !== 'open'
-        : pool
-          ? !pool.accounts.some(a => a.positionStatus === 'open')
-          : state.position.status !== 'open';
-      const rebRevMismatch = targetRow
-        ? targetRow.positionRevision !== rebalancePreview.positionRevision && state.position.revision !== rebalancePreview.positionRevision
-        : state.position.revision !== rebalancePreview.positionRevision;
-      if (
-        state.config.revision !== rebalancePreview.configRevision
-        || rebRevMismatch
-        || rebTargetUnavailable
-        || rebPoolChanged
-      ) {
+      const configAhead = rebalancePreview.configRevision > state.config.revision;
+      const posAhead = rebalancePreview.positionRevision > state.position.revision;
+      const poolAhead = Boolean(
+        pool && rebalancePreview.poolRevision !== undefined && rebalancePreview.poolRevision > pool.summary.poolRevision,
+      );
+      if (configStale || posStale || poolStale) {
         rebalancePreviewSeqRef.current += 1;
+        rebalancePreviewSyncRef.current = null;
         setRebalancePreview(null);
         setRebalanceConfirmCrossTier(false);
+      } else if (configAhead || posAhead || poolAhead) {
+        const syncKey = `${rebalancePreview.previewId}:${rebalancePreview.configRevision}:${rebalancePreview.positionRevision}:${rebalancePreview.poolRevision ?? ''}`;
+        if (meta.lastSyncKey !== syncKey) {
+          meta.lastSyncKey = syncKey;
+          needsRefresh = true;
+        }
+      } else {
+        const rebTargetUnavailable = targetId && pool
+          ? !targetRow || targetRow.positionStatus !== 'open'
+          : pool
+            ? !pool.accounts.some(a => a.positionStatus === 'open')
+            : state.position.status !== 'open';
+        const curSig = poolScopeSig(state, targetId);
+        if (rebTargetUnavailable) {
+          rebalancePreviewSeqRef.current += 1;
+          rebalancePreviewSyncRef.current = null;
+          setRebalancePreview(null);
+          setRebalanceConfirmCrossTier(false);
+        } else if (meta.alignedSig === null) {
+          meta.alignedState = state;
+          meta.alignedSig = curSig;
+        } else if (pool && state !== meta.alignedState && curSig !== meta.alignedSig) {
+          rebalancePreviewSeqRef.current += 1;
+          rebalancePreviewSyncRef.current = null;
+          setRebalancePreview(null);
+          setRebalanceConfirmCrossTier(false);
+        }
       }
     }
 
-    if (repairPreview) {
+    if (!repairPreview) {
+      repairPreviewSyncRef.current = null;
+    } else {
+      const meta = ensureTracker(repairPreviewSyncRef, repairPreview.previewId);
       const targetId = repairPreview.accountId ?? '';
       const targetRow = targetId && pool ? pool.accounts.find(a => a.accountId === targetId) : undefined;
-      const repPoolChanged = Boolean(
-        pool
-        && repairPreviewPoolSigRef.current
-        && poolScopeSig(state, targetId) !== repairPreviewPoolSigRef.current,
-      );
-      const repRevMismatch = targetRow
-        ? targetRow.positionRevision !== repairPreview.positionRevision && state.position.revision !== repairPreview.positionRevision
-        : state.position.revision !== repairPreview.positionRevision;
-      if (repRevMismatch || repPoolChanged || (targetId && pool && !targetRow)) {
+      if (targetId && pool && !targetRow) {
         repairPreviewSeqRef.current += 1;
+        repairPreviewSyncRef.current = null;
         setRepairPreview(null);
+      } else {
+        const refPosRev = targetRow ? targetRow.positionRevision : state.position.revision;
+        const posStale = refPosRev > repairPreview.positionRevision;
+        const posAhead = repairPreview.positionRevision > refPosRev;
+        if (posStale) {
+          repairPreviewSeqRef.current += 1;
+          repairPreviewSyncRef.current = null;
+          setRepairPreview(null);
+        } else if (posAhead) {
+          const syncKey = `${repairPreview.previewId}:${repairPreview.positionRevision}`;
+          if (meta.lastSyncKey !== syncKey) {
+            meta.lastSyncKey = syncKey;
+            needsRefresh = true;
+          }
+        } else {
+          const curSig = poolScopeSig(state, targetId);
+          if (meta.alignedSig === null) {
+            meta.alignedState = state;
+            meta.alignedSig = curSig;
+          } else if (pool && state !== meta.alignedState && curSig !== meta.alignedSig) {
+            repairPreviewSeqRef.current += 1;
+            repairPreviewSyncRef.current = null;
+            setRepairPreview(null);
+          }
+        }
       }
     }
-  }, [state, openPreview, closePreview, rebalancePreview, repairPreview]);
+
+    if (needsRefresh) {
+      void refresh();
+    }
+  }, [state, openPreview, closePreview, rebalancePreview, repairPreview, refresh]);
 
   const toLocalExpiresAt = useCallback((serverExpiresAt: number): number => {
     const cur = stateRef.current;
@@ -763,6 +868,7 @@ export function useOkxKoru(onExpired: () => void, enabled = true) {
   };
 
   const onTogglePoolAccountEnabled = async (row: OkxKoruPoolAccountRow) => {
+    if (row.canEdit === false || row.accountId.startsWith('orphan-')) return;
     await onUpdatePoolAccount(row.accountId, {
       label: row.label,
       enabled: !row.enabled,
@@ -1150,7 +1256,12 @@ export function useOkxKoru(onExpired: () => void, enabled = true) {
         timeoutMs: 20_000,
       });
       if (seq !== openPreviewSeqRef.current || !isAlive()) return;
-      openPreviewPoolSigRef.current = poolScopeSig(stateRef.current, '');
+      openPreviewSyncRef.current = {
+        previewId: preview.previewId,
+        alignedState: null,
+        alignedSig: null,
+        lastSyncKey: null,
+      };
       setOpenPreview({ ...preview, localExpiresAt: toLocalExpiresAt(preview.expiresAt) });
     } catch (err) {
       if (seq !== openPreviewSeqRef.current || !isAlive()) return;
@@ -1236,15 +1347,9 @@ export function useOkxKoru(onExpired: () => void, enabled = true) {
     const pool = state.pool;
     const multiPool = Boolean(pool && pool.accounts.length > 1);
     const effectiveAccountId = multiPool && closeTargetAccountId ? closeTargetAccountId : undefined;
-    const targetRow = effectiveAccountId
-      ? pool?.accounts.find(a => a.accountId === effectiveAccountId)
-      : undefined;
-    const refEwyQty = targetRow
-      ? targetRow.ewyQty
-      : (pool?.summary.totalEwyQty ?? state.position.ewyQty);
-    const refKoruQty = targetRow
-      ? targetRow.koruQty
-      : (pool?.summary.totalKoruQty ?? state.position.koruQty);
+    const closeScope = resolveCloseScopeQty(pool, effectiveAccountId, state.position);
+    const refEwyQty = closeScope.ewyQty;
+    const refKoruQty = closeScope.koruQty;
 
     const effectiveInput: OkxKoruCloseInput = forceFull
       ? { ...closeForm, mode: 'full' }
@@ -1270,7 +1375,12 @@ export function useOkxKoru(onExpired: () => void, enabled = true) {
         timeoutMs: 20_000,
       });
       if (seq !== closePreviewSeqRef.current || !isAlive()) return;
-      closePreviewPoolSigRef.current = poolScopeSig(stateRef.current, preview.targetAccountId ?? effectiveAccountId ?? '');
+      closePreviewSyncRef.current = {
+        previewId: preview.previewId,
+        alignedState: null,
+        alignedSig: null,
+        lastSyncKey: null,
+      };
       setClosePreview({ ...preview, localExpiresAt: toLocalExpiresAt(preview.expiresAt) });
     } catch (err) {
       if (seq !== closePreviewSeqRef.current || !isAlive()) return;
@@ -1431,7 +1541,12 @@ export function useOkxKoru(onExpired: () => void, enabled = true) {
         timeoutMs: 25_000,
       });
       if (seq !== rebalancePreviewSeqRef.current || !isAlive()) return;
-      rebalancePreviewPoolSigRef.current = poolScopeSig(stateRef.current, preview.targetAccountId ?? effectiveAccountId ?? '');
+      rebalancePreviewSyncRef.current = {
+        previewId: preview.previewId,
+        alignedState: null,
+        alignedSig: null,
+        lastSyncKey: null,
+      };
       setRebalancePreview({ ...preview, localExpiresAt: toLocalExpiresAt(preview.expiresAt) });
     } catch (err) {
       if (seq !== rebalancePreviewSeqRef.current || !isAlive()) return;
@@ -1590,7 +1705,12 @@ export function useOkxKoru(onExpired: () => void, enabled = true) {
         timeoutMs: 25_000,
       });
       if (seq !== repairPreviewSeqRef.current || !isAlive()) return;
-      repairPreviewPoolSigRef.current = poolScopeSig(stateRef.current, preview.accountId ?? effectiveAccountId ?? '');
+      repairPreviewSyncRef.current = {
+        previewId: preview.previewId,
+        alignedState: null,
+        alignedSig: null,
+        lastSyncKey: null,
+      };
       setRepairPreview({ ...preview, localExpiresAt: toLocalExpiresAt(preview.expiresAt) });
     } catch (err) {
       if (seq !== repairPreviewSeqRef.current || !isAlive()) return;

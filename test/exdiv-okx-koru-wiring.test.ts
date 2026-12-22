@@ -1230,6 +1230,9 @@ test('二期 HTTP 池路由端到端（/accounts/add、/credentials、/update、
   bindAccounts(hRedact.ex);
   const leakyOkx = {
     ...mgr.okxKoru!,
+    async saveDedicatedAccount() {
+      throw new ContractError(400, 'okx_denied', `dedicated echo ${leakyKey} / ${leakySecret} / ${leakyPass}`);
+    },
     async addPoolAccount() {
       throw new ContractError(400, 'okx_denied', `upstream echo ${leakyKey} / ${leakySecret} / ${leakyPass}`);
     },
@@ -1252,7 +1255,11 @@ test('二期 HTTP 池路由端到端（/accounts/add、/credentials、/update、
   });
 
   const redactCookie = await loginCookie(redactBase, 'tok-pool-redact');
-  for (const path of ['/api/exdiv-arb/okx-koru/accounts/add', '/api/exdiv-arb/okx-koru/accounts/credentials']) {
+  for (const path of [
+    '/api/exdiv-arb/okx-koru/account/dedicated',
+    '/api/exdiv-arb/okx-koru/accounts/add',
+    '/api/exdiv-arb/okx-koru/accounts/credentials',
+  ]) {
     const r = await fetch(`${redactBase}${path}`, {
       method: 'POST',
       headers: { cookie: redactCookie, 'content-type': 'application/json', 'x-pa-executor': '1' },
@@ -1265,4 +1272,14 @@ test('二期 HTTP 池路由端到端（/accounts/add、/credentials、/update、
     assert.equal(bodyText.includes(leakyPass), false, `${path} 报错不得泄露 passphrase`);
     assert.ok(bodyText.includes('[redacted]'), `${path} 脱敏后应替换为 [redacted]`);
   }
+
+  // 7. BE-P2-3：HTTP 入口向池管理接口传入未知字段必须返回 400 invalid_body
+  const rUnkAdd = await postJson('/api/exdiv-arb/okx-koru/accounts/add', {
+    kind: 'dedicated',
+    label: 'Unk-HTTP',
+    ...credsB,
+    unknownExtra: 123,
+  });
+  assert.equal(rUnkAdd.status, 400);
+  assert.equal(((await rUnkAdd.json()) as { code: string }).code, 'invalid_body');
 });

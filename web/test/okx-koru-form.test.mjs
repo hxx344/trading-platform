@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { EXDIV_TABS } from '../src/exdiv-arb/exdiv-arb-form.ts';
 import {
+  calcAccountRebalanceAdvice,
   calcEwyTierMeta,
   calcFeeSummary,
   calcPoolEffectiveLeverage,
@@ -15,6 +16,7 @@ import {
   POOL_ACCOUNT_KIND_LABELS,
   POOL_ACCOUNT_STATUS_LABELS,
   POOL_FAULT_POLICY_LABELS,
+  resolveCloseScopeQty,
   TIER_STATUS_LABELS,
   validateOkxDedicatedAccountInput,
   validateOkxKoruCloseInput,
@@ -808,7 +810,7 @@ test('二期 OkxKoruConfigDraft / parseOkxKoruConfigDraft / isOkxKoruConfigDraft
   assert.ok('error' in parseOkxKoruConfigDraft({ ...v2Draft, defaultMaxKoruSharesPerAccount: '0' }));
 });
 
-test('L233 二期全部 18 个新增 409 拒绝码（含凭据变更码）均命中专属中文处理指引', () => {
+test('L233 二期全部新增拒绝码（含 engine_stopping / position_revision_conflict / okx_account_changed）均命中专属中文处理指引', () => {
   const phase2Codes = [
     'duplicate_uid',
     'pool_empty',
@@ -829,6 +831,8 @@ test('L233 二期全部 18 个新增 409 拒绝码（含凭据变更码）均命
     'account_id_required',
     'pool_full',
     'okx_account_changed',
+    'engine_stopping',
+    'position_revision_conflict',
   ];
 
   for (const code of phase2Codes) {
@@ -850,4 +854,156 @@ test('L233 二期全部 18 个新增 409 拒绝码（含凭据变更码）均命
       `错误码 ${code} 仅通过 message 传入时也应命中专属指引，实得：${byMessage}`,
     );
   }
+
+  // FE-P2-6：okx_account_changed 须同时涵盖轮换 UID 不一致与并发凭据文件变更场景
+  const changedHint = formatOkxKoruErrorHint({ status: 409, code: 'okx_account_changed', message: 'okx_account_changed' });
+  assert.match(changedHint, /真实 UID 与原账户不一致/, 'okx_account_changed 须涵盖轮换 UID 不一致场景');
+  assert.match(changedHint, /凭据文件在并发校验期间发生变更/, 'okx_account_changed 须涵盖并发凭据文件变更场景');
+
+  const stoppingHint = formatOkxKoruErrorHint({ status: 503, code: 'engine_stopping', message: 'engine_stopping' });
+  assert.match(stoppingHint, /停机|收敛/, 'engine_stopping 须提示子引擎正在停机或收敛');
+
+  const posRevHint = formatOkxKoruErrorHint({ status: 409, code: 'position_revision_conflict', message: 'position_revision_conflict' });
+  assert.match(posRevHint, /positionRevision|持仓|台账版本/, 'position_revision_conflict 须提示持仓版本冲突与刷新重演');
+});
+
+test('FE-P2-3：resolveCloseScopeQty 全池平仓排除 attention 账户并联动 validateOkxKoruCloseInput 判定上限与 fullClose', () => {
+  const pool = {
+    accounts: [
+      { accountId: 'acc-a', positionStatus: 'open', status: 'capped', ewyQty: '935', koruQty: '623.33' },
+      { accountId: 'acc-b', positionStatus: 'attention', status: 'attention', ewyQty: '660', koruQty: '400' },
+      { accountId: 'slot-native', positionStatus: 'open', status: 'healthy', ewyQty: '300', koruQty: '200' },
+      { accountId: 'acc-flat', positionStatus: 'flat', status: 'healthy', ewyQty: '0', koruQty: '0' },
+    ],
+  };
+  const fallbackPos = { ewyQty: '1895', koruQty: '1223.33' };
+
+  // 全池模式仅汇总 positionStatus === 'open'（935 + 300 = 1235），自动排除 attention 账户并报告跳过数
+  const poolScope = resolveCloseScopeQty(pool, '', fallbackPos);
+  assert.deepEqual(poolScope, {
+    ewyQty: '1235',
+    koruQty: '823.33',
+    skippedAttentionCount: 1,
+  });
+
+  const baseCloseInput = {
+    mode: 'qty',
+    closeRatioPct: '50',
+    ewyCloseQty: '1235',
+    sliceEwyNotionalUsd: '5000',
+    slippageBp: '35',
+    maxChaseTicks: '5',
+    maxRepostsPerSlice: '8',
+    sliceIntervalSec: '2',
+  };
+
+  // 输入刚好等于可平上限 1235 -> 自动切 fullClose: true
+  const exactFull = validateOkxKoruCloseInput(baseCloseInput, poolScope.ewyQty, poolScope.koruQty);
+  assert.ok('payload' in exactFull, '等于排除 attention 后的可平上限须放行');
+  if ('payload' in exactFull) {
+    assert.equal(exactFull.payload.fullClose, true, '等于可平上限须自动判定 fullClose=true');
+    assert.equal(exactFull.payload.ewyCloseQty, '1235');
+  }
+
+  // 输入部分股数 500 -> fullClose: false
+  const partial = validateOkxKoruCloseInput({ ...baseCloseInput, ewyCloseQty: '500' }, poolScope.ewyQty, poolScope.koruQty);
+  assert.ok('payload' in partial);
+  if ('payload' in partial) {
+    assert.equal(partial.payload.fullClose, false);
+  }
+
+  // 输入超出可平上限（试图覆盖 attention 账户的 660 股）-> 必须拦截
+  const overflow = validateOkxKoruCloseInput({ ...baseCloseInput, ewyCloseQty: '1500' }, poolScope.ewyQty, poolScope.koruQty);
+  assert.ok('error' in overflow, '超过排除 attention 后的可平股数上限须拦截');
+  if ('error' in overflow) {
+    assert.match(overflow.error, /1235/);
+  }
+
+  // 单号模式仅取选中单号持仓
+  const singleScope = resolveCloseScopeQty(pool, 'acc-a', fallbackPos);
+  assert.deepEqual(singleScope, { ewyQty: '935', koruQty: '623.33', skippedAttentionCount: 0 });
+
+  // 无 pool（一期兼容回退）取 fallbackPosition
+  const legacyScope = resolveCloseScopeQty(undefined, '', fallbackPos);
+  assert.deepEqual(legacyScope, { ewyQty: '1895', koruQty: '1223.33', skippedAttentionCount: 0 });
+});
+
+test('FE-P2-2：calcAccountRebalanceAdvice 按单号持仓与双腿新鲜指数价实时核算偏离方向、名义与建议股数', () => {
+  const cfg = {
+    rebalanceMinDeltaUsd: 500,
+    rebalanceMinDriftPct: 1.5,
+    rebalanceForceDeltaUsd: 3_000,
+  };
+  const makeMarket = (ewyIdx, koruIdx, indexFresh = true, pastCutoff = false) => ({
+    ewy: { indexPrice: ewyIdx, spec: { lotSz: '0.01' } },
+    koru: { indexPrice: koruIdx, spec: { lotSz: '0.01' } },
+    indexFresh,
+    metrics: { pastCutoff },
+  });
+
+  // 需加多：target = 3 * 450 * 50 = 67500, current = 600 * 100 = 60000, delta = +7500 (+75 股, +11.11%)
+  const addAdvice = calcAccountRebalanceAdvice(
+    { label: '子户-B', positionStatus: 'open', ewyQty: '600', koruQty: '450' },
+    makeMarket('100.00', '50.000'),
+    cfg,
+  );
+  assert.equal(addAdvice.action, 'add_long_ewy');
+  assert.equal(addAdvice.targetEwyIndexNotionalUsd, 67_500);
+  assert.equal(addAdvice.currentEwyIndexNotionalUsd, 60_000);
+  assert.equal(addAdvice.deltaEwyUsd, 7_500);
+  assert.equal(addAdvice.deltaEwyShares, '75');
+  assert.equal(addAdvice.driftPct, 11.11);
+  assert.match(addAdvice.reason, /子户-B/);
+
+  // 需减多：target = 3 * 500 * 50 = 75000, current = 850 * 100 = 85000, delta = -10000 (-100 股)
+  const reduceAdvice = calcAccountRebalanceAdvice(
+    { label: '主户-A', positionStatus: 'open', ewyQty: '850', koruQty: '500' },
+    makeMarket('100.00', '50.000'),
+    cfg,
+  );
+  assert.equal(reduceAdvice.action, 'reduce_long_ewy');
+  assert.equal(reduceAdvice.targetEwyIndexNotionalUsd, 75_000);
+  assert.equal(reduceAdvice.currentEwyIndexNotionalUsd, 85_000);
+  assert.equal(reduceAdvice.deltaEwyUsd, -10_000);
+  assert.equal(reduceAdvice.deltaEwyShares, '-100');
+
+  // 死区内：hold
+  const holdAdvice = calcAccountRebalanceAdvice(
+    { label: '子户-B', positionStatus: 'open', ewyQty: '599', koruQty: '400' },
+    makeMarket('100.00', '50.000'),
+    cfg,
+  );
+  assert.equal(holdAdvice.action, 'hold');
+
+  // 空仓：no_position
+  const flatAdvice = calcAccountRebalanceAdvice(
+    { label: '子户-B', positionStatus: 'flat', ewyQty: '0', koruQty: '0' },
+    makeMarket('100.00', '50.000'),
+    cfg,
+  );
+  assert.equal(flatAdvice.action, 'no_position');
+  assert.equal(flatAdvice.targetEwyIndexNotionalUsd, null);
+
+  // 指数过期：index_unavailable
+  const staleAdvice = calcAccountRebalanceAdvice(
+    { label: '子户-B', positionStatus: 'open', ewyQty: '600', koruQty: '450' },
+    makeMarket('100.00', '50.000', false, false),
+    cfg,
+  );
+  assert.equal(staleAdvice.action, 'index_unavailable');
+
+  // 已过切价：加多阻断为 past_cutoff，减多放行 reduce_long_ewy
+  const cutoffAdd = calcAccountRebalanceAdvice(
+    { label: '子户-B', positionStatus: 'open', ewyQty: '600', koruQty: '450' },
+    makeMarket('100.00', '50.000', true, true),
+    cfg,
+  );
+  assert.equal(cutoffAdd.action, 'past_cutoff');
+
+  const cutoffReduce = calcAccountRebalanceAdvice(
+    { label: '主户-A', positionStatus: 'open', ewyQty: '850', koruQty: '500' },
+    makeMarket('100.00', '50.000', true, true),
+    cfg,
+  );
+  assert.equal(cutoffReduce.action, 'reduce_long_ewy');
 });

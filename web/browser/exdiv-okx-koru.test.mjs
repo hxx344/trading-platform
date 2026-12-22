@@ -281,6 +281,15 @@ function createLayoutAsserter(page, size) {
             mobileControlIssues.push(`按钮「${(btn.textContent ?? '').trim().slice(0, 20)}」点击高度过小 (${rect.height.toFixed(1)}px)`);
           }
         }
+        // FE-P2-4：390px 移动端下 .exdiv-okx-scope-bar .exdiv-field 不得被 flex-basis:200px 竖向撑高至 ~200px
+        const scopeFields = [...document.querySelectorAll('.exdiv-okx-scope-bar .exdiv-field')];
+        for (const field of scopeFields) {
+          const rect = field.getBoundingClientRect();
+          if (rect.width === 0 || rect.height === 0) continue;
+          if (rect.height > 120) {
+            mobileControlIssues.push(`.exdiv-okx-scope-bar .exdiv-field 竖向高度被撑高 (${rect.height.toFixed(1)}px > 120px)`);
+          }
+        }
       }
 
       return { overflow, inlineStyles, wideTableIssues, mobileControlIssues };
@@ -893,6 +902,8 @@ function createPoolStubBackend(initialNow) {
       hasUncertainOrder: acc.hasUncertainOrder,
       attentionReason: acc.attentionReason,
       error: null,
+      canEdit: acc.canEdit ?? !acc.accountId.startsWith('orphan-'),
+      editBlockedReason: acc.editBlockedReason ?? null,
       canRemove,
       removeBlockedReason,
     };
@@ -1148,6 +1159,12 @@ function createPoolStubBackend(initialNow) {
         if (body.apiKey === 'okx-key-dup-uid') {
           return { duplicate: true };
         }
+        if (body.apiKey === 'okx-key-pool-full') {
+          return { poolFull: true };
+        }
+        if (accounts.some(a => a.label === body.label)) {
+          return { duplicateLabel: true };
+        }
         const isFirstDedicated = !findAccount('acc-a');
         const id = isFirstDedicated ? 'acc-a' : 'acc-b';
         const acc = {
@@ -1240,6 +1257,75 @@ function createPoolStubBackend(initialNow) {
       poolRevision += 1;
       return { account: toRow(acc), pool: poolView(), accountView: accountView() };
     },
+    rotateCredentials(body) {
+      now = Date.now();
+      const acc = findAccount(body.accountId);
+      assert.ok(acc, `凭据轮换未知账户 ${body.accountId}`);
+      if (body.apiKey === 'okx-key-wrong-uid') {
+        return { accountChanged: true };
+      }
+      const tail = String(body.apiKey ?? 'rot1').slice(-4);
+      acc.apiKeyMasked = `okx-…${tail}`;
+      acc.savedAt = new Date(now).toISOString();
+      poolRevision += 1;
+      return { account: toRow(acc), pool: poolView(), accountView: accountView() };
+    },
+    bumpServerRevision() {
+      now = Date.now();
+      poolRevision += 1;
+      aggregatePositionRevision += 1;
+      return { poolRevision, aggregatePositionRevision };
+    },
+    setAccountPatchForTest(accountId, patch) {
+      now = Date.now();
+      const acc = findAccount(accountId);
+      assert.ok(acc, `setAccountPatchForTest 未知账户 ${accountId}`);
+      Object.assign(acc, patch);
+      acc.positionRevision += 1;
+      poolRevision += 1;
+      aggregatePositionRevision += 1;
+    },
+    addOrphanAccount() {
+      now = Date.now();
+      if (findAccount('orphan-uid-9999')) return;
+      accounts.push({
+        accountId: 'orphan-uid-9999',
+        label: '孤儿残仓-9999',
+        kind: 'dedicated',
+        uidMasked: '7700…9999',
+        apiKeyMasked: null,
+        sharedMainUidGroup: null,
+        enabled: false,
+        posMode: 'one-way',
+        maxEwySharesOverride: null,
+        maxKoruSharesOverride: null,
+        positionStatus: 'attention',
+        positionRevision: 1,
+        ewyQty: '50',
+        ewyAvgPx: '100.00',
+        koruQty: '33.33',
+        koruAvgPx: '49.800',
+        ewyInflightQty: '0',
+        driftPct: 0,
+        deltaEwyShares: '0',
+        equityUsd: null,
+        availUsdt: null,
+        imUsd: null,
+        mmUsd: null,
+        marginBufferPct: null,
+        mgnRatio: null,
+        ewyLeverage: null,
+        koruLeverage: null,
+        holdingToken: false,
+        hasUncertainOrder: true,
+        attentionReason: '凭据文件已缺失，检测到未结残仓，仅支持原号核单或人工交接',
+        canEdit: false,
+        editBlockedReason: '凭据失效的孤儿残仓仅支持核单/人工交接',
+        savedAt: null,
+      });
+      poolRevision += 1;
+      aggregatePositionRevision += 1;
+    },
     removeAccount(body) {
       now = Date.now();
       accounts = accounts.filter(a => a.accountId !== body.accountId);
@@ -1258,6 +1344,10 @@ function createPoolStubBackend(initialNow) {
     },
     previewOpen() {
       now = Date.now();
+      const pv = poolView();
+      if (pv.summary.readyAccountCount === 0 && pv.summary.cappedAccountCount > 0) {
+        return { allCapped: true };
+      }
       const id = `prev-pool-open-${previewSeq++}`;
       const accA = findAccount('acc-a');
       const accB = findAccount('acc-b');
@@ -2219,12 +2309,18 @@ function createPoolStubBackend(initialNow) {
       if (body.accountId) {
         const acc = findAccount(body.accountId);
         assert.ok(acc, `preview/close 找不到单号 ${body.accountId}`);
+        const effCap = acc.maxEwySharesOverride ?? config.defaultMaxEwySharesPerAccount;
+        const closeEwy = body.ewyCloseQty && Number(body.ewyCloseQty) > 0 && Number(body.ewyCloseQty) < Number(acc.ewyQty)
+          ? String(body.ewyCloseQty)
+          : acc.ewyQty;
+        const ratio = Number(acc.ewyQty) > 0 ? round2(Number(closeEwy) / Number(acc.ewyQty)) : 1;
+        const closeKoru = fmtNum(Number(acc.koruQty) * ratio);
         closePreviewScopes.set(id, { scope: 'account', accountId: acc.accountId });
         return {
           previewId: id,
           expiresAt: now + 30_000,
           configRevision: config.revision,
-          positionRevision: acc.positionRevision,
+          positionRevision: aggregatePositionRevision,
           poolRevision,
           scope: 'account',
           targetAccountId: acc.accountId,
@@ -2232,10 +2328,10 @@ function createPoolStubBackend(initialNow) {
           accountSource: acc.kind,
           uidMasked: acc.uidMasked,
           posMode: acc.posMode,
-          closeRatio: 1,
-          ewyCloseQty: acc.ewyQty,
-          koruEstCloseQty: acc.koruQty,
-          fullClose: true,
+          closeRatio: ratio,
+          ewyCloseQty: closeEwy,
+          koruEstCloseQty: closeKoru,
+          fullClose: Boolean(body.fullClose),
           sliceEwyNotionalUsd: 50_000,
           plannedSlices: 2,
           ewyMakerAskPx: '100.02',
@@ -2251,11 +2347,12 @@ function createPoolStubBackend(initialNow) {
               uidMasked: acc.uidMasked,
               posMode: acc.posMode,
               currentEwyQty: acc.ewyQty,
-              closeEwyQty: acc.ewyQty,
+              closeEwyQty: closeEwy,
               currentKoruQty: acc.koruQty,
-              estCloseKoruQty: acc.koruQty,
+              estCloseKoruQty: closeKoru,
               plannedSlices: 2,
               skippedReason: null,
+              effectiveMaxEwyShares: effCap,
             },
           ],
           warnings: [],
@@ -2264,6 +2361,12 @@ function createPoolStubBackend(initialNow) {
       const openAccounts = accounts.filter(a => a.positionStatus === 'open' && (Number(a.ewyQty) > 0 || Number(a.koruQty) > 0));
       const totalEwy = round2(openAccounts.reduce((s, a) => s + Number(a.ewyQty), 0));
       const totalKoru = round2(openAccounts.reduce((s, a) => s + Number(a.koruQty), 0));
+      const reqEwy = body.ewyCloseQty && Number(body.ewyCloseQty) > 0 && Number(body.ewyCloseQty) < totalEwy
+        ? Number(body.ewyCloseQty)
+        : totalEwy;
+      const ratio = totalEwy > 0 ? round2(reqEwy / totalEwy) : 1;
+      const estKoru = round2(totalKoru * ratio);
+      let remToAlloc = reqEwy;
       closePreviewScopes.set(id, { scope: 'pool', accountId: null });
       return {
         previewId: id,
@@ -2277,10 +2380,10 @@ function createPoolStubBackend(initialNow) {
         accountSource: 'dedicated',
         uidMasked: openAccounts[0]?.uidMasked ?? '8800…4455',
         posMode: openAccounts[0]?.posMode ?? 'hedge',
-        closeRatio: 1,
-        ewyCloseQty: fmtNum(totalEwy),
-        koruEstCloseQty: fmtNum(totalKoru),
-        fullClose: true,
+        closeRatio: ratio,
+        ewyCloseQty: fmtNum(reqEwy),
+        koruEstCloseQty: fmtNum(estKoru),
+        fullClose: Boolean(body.fullClose),
         sliceEwyNotionalUsd: 50_000,
         plannedSlices: openAccounts.length,
         ewyMakerAskPx: '100.02',
@@ -2289,18 +2392,26 @@ function createPoolStubBackend(initialNow) {
         maxChaseTicks: 5,
         maxRepostsPerSlice: 8,
         sliceIntervalSec: 2,
-        allocations: openAccounts.map(acc => ({
-          accountId: acc.accountId,
-          label: acc.label,
-          uidMasked: acc.uidMasked,
-          posMode: acc.posMode,
-          currentEwyQty: acc.ewyQty,
-          closeEwyQty: acc.ewyQty,
-          currentKoruQty: acc.koruQty,
-          estCloseKoruQty: acc.koruQty,
-          plannedSlices: 1,
-          skippedReason: null,
-        })),
+        allocations: openAccounts.map(acc => {
+          const curEwy = Number(acc.ewyQty);
+          const allocEwy = body.fullClose ? curEwy : Math.min(curEwy, remToAlloc);
+          remToAlloc = Math.max(0, round2(remToAlloc - allocEwy));
+          const accRatio = curEwy > 0 ? allocEwy / curEwy : 0;
+          const allocKoru = body.fullClose ? Number(acc.koruQty) : round2(Number(acc.koruQty) * accRatio);
+          return {
+            accountId: acc.accountId,
+            label: acc.label,
+            uidMasked: acc.uidMasked,
+            posMode: acc.posMode,
+            currentEwyQty: acc.ewyQty,
+            closeEwyQty: fmtNum(allocEwy),
+            currentKoruQty: acc.koruQty,
+            estCloseKoruQty: fmtNum(allocKoru),
+            plannedSlices: allocEwy > 0 ? 1 : 0,
+            skippedReason: null,
+            effectiveMaxEwyShares: acc.maxEwySharesOverride ?? config.defaultMaxEwySharesPerAccount,
+          };
+        }),
         warnings: [],
       };
     },
@@ -2473,7 +2584,7 @@ test('OKX 原生 1:3 页签：1280px/390px 一期单账户回归与二期多账�
           targetEwyIndexNotionalUsd: 13_200,
           currentEwyIndexNotionalUsd: 12_000,
           deltaEwyUsd: 1_200,
-          deltaEwyShares: '12',
+          deltaEwyQty: '12',
           plannedSlices: 1,
           limitPx: '100.35',
           slippageBp: 35,
@@ -2615,11 +2726,17 @@ test('OKX 原生 1:3 页签：1280px/390px 一期单账户回归与二期多账�
       await page.getByTestId('okx-jobs-table').getByText('ek111223344556677mo000100').waitFor();
       await assertLayout('一期开仓完成含审计表', { expectWideTables: ['.exdiv-okx-audit-table'] });
 
-      // 4. 预演并确认收盘单腿调仓
+      // 4. 预演并确认收盘单腿调仓（FE-P2-7：断言预演区与确认弹窗实际显示 12 股而非 undefined）
       await page.getByTestId('okx-rebalance-panel').getByRole('button', { name: '预演调仓' }).click();
-      await page.getByTestId('okx-rebalance-preview').waitFor();
-      await page.getByTestId('okx-rebalance-preview').getByRole('button', { name: '确认执行调仓' }).click();
-      await page.locator('dialog.tp-dialog').getByRole('button', { name: '确认执行调仓' }).click();
+      const rebPreview = page.getByTestId('okx-rebalance-preview');
+      await rebPreview.waitFor();
+      await rebPreview.getByText(/买入加多 EWY-USDT-SWAP 12 股/).waitFor();
+      assert.equal(await rebPreview.getByText(/undefined/).count(), 0, `${size.width}px 一期调仓预演区不得出现 undefined`);
+      await rebPreview.getByRole('button', { name: '确认执行调仓' }).click();
+      const rebDialog = page.locator('dialog.tp-dialog');
+      await rebDialog.getByText(/买入加多 12 股/).waitFor();
+      assert.equal(await rebDialog.getByText(/undefined/).count(), 0, `${size.width}px 一期调仓确认弹窗不得出现 undefined`);
+      await rebDialog.getByRole('button', { name: '确认执行调仓' }).click();
       await page.getByTestId('okx-close-panel').getByText('132 股').waitFor();
 
       // 5. F-P1-3：ratio 模式下点「一键全平（预演）」必须发 fullClose=true 并完成全平
@@ -2921,10 +3038,13 @@ test('OKX 原生 1:3 页签：1280px/390px 一期单账户回归与二期多账�
       await page.getByTestId('okx-pool-row-acc-b').getByText('健康就绪').waitFor();
 
       // 验证空仓闲置号（slot-native）可成功移除，随后重新一键接入保持 3 户池
+      await page.locator('[data-testid="okx-pool-remove-slot-native"]:not([disabled])').waitFor();
       assert.equal(await page.getByTestId('okx-pool-remove-slot-native').isDisabled(), false, '空仓闲置号移除按钮应可用');
       await page.getByTestId('okx-pool-remove-slot-native').click();
       await page.locator('dialog.tp-dialog').getByRole('button', { name: '确认移除' }).click();
       await page.getByTestId('okx-pool-row-slot-native').waitFor({ state: 'detached' });
+      await page.getByText(/已从账户池移除/).waitFor();
+      await page.locator('[data-testid="okx-pool-attach-native"]:not([disabled])').waitFor();
       assert.equal(await page.getByTestId('okx-pool-attach-native').isDisabled(), false, '移除 native 后一键接入按钮应重新可用');
       await page.getByTestId('okx-pool-attach-native').click();
       await page.getByTestId('okx-pool-row-slot-native').waitFor();
@@ -3153,6 +3273,7 @@ test('OKX 原生 1:3 页签：1280px/390px 一期单账户回归与二期多账�
       await page.getByTestId('okx-close-preview').getByRole('button', { name: '确认只减平仓' }).click();
       await page.locator('dialog.tp-dialog').getByRole('button', { name: '确认只减平仓' }).click();
       await page.getByTestId('okx-pool-row-acc-a').getByText('0/950 股 · 40× 档').waitFor();
+      await page.locator('[data-testid="okx-pool-remove-acc-a"]:not([disabled])').waitFor();
       assert.equal(await page.getByTestId('okx-pool-remove-acc-a').isDisabled(), false, '主户 A 单号平清后应恢复可移除');
       // 子户 B 与 native 仍保持持仓
       await page.getByTestId('okx-pool-row-acc-b').getByText('660/950 股 · 40× 档').waitFor();
@@ -3195,6 +3316,348 @@ test('OKX 原生 1:3 页签：1280px/390px 一期单账户回归与二期多账�
       ]) {
         assert.ok(ops.includes(expectedOp), `${size.width}px 二期多账户池缺少演练动作 ${expectedOp}`);
       }
+    }
+  });
+
+  await t.test('二期 R3 专项关键路径验收：凭据轮换与 blur 不清零 / 修订领先预演与 L089 / 孤儿行与满帽错误交互 / 单号口径与 390px 范围栏（1280px/390px）', async st => {
+    for (const size of [viewport, mobile]) {
+      const stub = createPoolStubBackend(Date.now());
+      stub.addAccount({
+        kind: 'dedicated',
+        label: '主户-A',
+        apiKey: 'okx-key-acct-a-001',
+        apiSecret: 'okx-sec-a',
+        passphrase: 'okx-pass-a',
+        maxEwySharesOverride: 800,
+        maxKoruSharesOverride: null,
+        enabled: true,
+      });
+      stub.addAccount({
+        kind: 'dedicated',
+        label: '子户-B',
+        apiKey: 'okx-key-acct-b-002',
+        apiSecret: 'okx-sec-b',
+        passphrase: 'okx-pass-b',
+        maxEwySharesOverride: null,
+        maxKoruSharesOverride: null,
+        enabled: true,
+      });
+
+      const page = await openPage(st, browser, site, size);
+      const consoleErrors = [];
+      const failedResponses = [];
+      /** @type {'accounts/credentials' | 'accounts/add' | 'preview/open' | null} */
+      let expected409Route = null;
+
+      page.on('console', msg => {
+        if (msg.type() === 'error') {
+          if (expected409Route && /status of 409/.test(msg.text())) return;
+          consoleErrors.push(msg.text());
+        }
+      });
+      page.on('response', res => {
+        if (res.status() >= 400) {
+          const pathname = new URL(res.url()).pathname;
+          if (expected409Route === 'accounts/credentials' && res.status() === 409 && /\/exdiv-arb\/okx-koru\/accounts\/credentials$/.test(pathname)) {
+            return;
+          }
+          if (expected409Route === 'accounts/add' && res.status() === 409 && /\/exdiv-arb\/okx-koru\/accounts\/add$/.test(pathname)) {
+            return;
+          }
+          if (expected409Route === 'preview/open' && res.status() === 409 && /\/exdiv-arb\/okx-koru\/preview\/open$/.test(pathname)) {
+            return;
+          }
+          failedResponses.push(`${res.status()} ${res.url()}`);
+        }
+      });
+
+      const rejectedRequestIds = new Set();
+      const previewCloseBodies = [];
+      const rotateBodies = [];
+      let stateGetCount = 0;
+      let holdNextStatePoll = false;
+      let waitForStatePoolRev = null;
+      /** @type {(() => void) | null} */
+      let onWaitForStatePoolRev = null;
+      /** @type {(() => void) | null} */
+      let onHeldStatePollStarted = null;
+      /** @type {(() => void) | null} */
+      let releaseHeldStatePoll = null;
+
+      await installCommonShellRoutes(page, rejectedRequestIds);
+      await page.route(/\/api\/exdiv-arb\/okx-koru\/state$/, async route => {
+        stateGetCount += 1;
+        if (holdNextStatePoll) {
+          holdNextStatePoll = false;
+          const staleSnapshot = stub.stateView();
+          onHeldStatePollStarted?.();
+          await new Promise(resolve => { releaseHeldStatePoll = resolve; });
+          try {
+            await json(route, staleSnapshot);
+          } catch {
+            // L089：旧轮询已被 commit/refresh 的 AbortController 中止时忽略 fulfill 异常
+          }
+          return;
+        }
+        const snap = stub.stateView();
+        await json(route, snap);
+        if (waitForStatePoolRev !== null && snap.pool.summary.poolRevision >= waitForStatePoolRev) {
+          waitForStatePoolRev = null;
+          onWaitForStatePoolRev?.();
+          onWaitForStatePoolRev = null;
+        }
+      });
+      await page.route(/\/api\/exdiv-arb\/okx-koru\/refresh$/, route => json(route, stub.stateView()));
+      await page.route(/\/api\/exdiv-arb\/okx-koru\/accounts\/add$/, route => {
+        const body = route.request().postDataJSON();
+        const res = stub.addAccount(body);
+        if (res.duplicateLabel) {
+          return json(route, { code: 'account_label_duplicate', message: `标签 ${body.label} 已存在` }, 409);
+        }
+        if (res.poolFull) {
+          return json(route, { code: 'pool_full', message: '专户池已达 16 个上限' }, 409);
+        }
+        return json(route, res);
+      });
+      await page.route(/\/api\/exdiv-arb\/okx-koru\/accounts\/credentials$/, route => {
+        const body = route.request().postDataJSON();
+        rotateBodies.push(body);
+        const res = stub.rotateCredentials(body);
+        if (res.accountChanged) {
+          return json(route, { code: 'okx_account_changed', message: '新凭据 UID 与原账户不一致' }, 409);
+        }
+        return json(route, res);
+      });
+      await page.route(/\/api\/(?:trade-requests\/v1\/write\/)?exdiv-arb\/okx-koru\/accounts\/update$/, route => {
+        return json(route, stub.updateAccount(route.request().postDataJSON()));
+      });
+      await page.route(/\/api\/exdiv-arb\/okx-koru\/preview\/open$/, route => {
+        const res = stub.previewOpen();
+        if (res.allCapped) {
+          return json(route, { code: 'pool_all_capped', message: '全池已达 EWY 硬帽上限' }, 409);
+        }
+        return json(route, res);
+      });
+      await page.route(/\/api\/exdiv-arb\/okx-koru\/preview\/close$/, route => {
+        const body = route.request().postDataJSON();
+        previewCloseBodies.push(body);
+        return json(route, stub.previewClose(body));
+      });
+
+      const assertLayout = createLayoutAsserter(page, size);
+
+      await page.goto(site.origin + '/#/exdiv-arb/okx-koru');
+      await page.getByTestId('okx-pool-row-acc-b').waitFor();
+
+      // 1. FE-P1-1 & 凭据轮换：模拟 window.blur 不清空录入/轮换密钥，409 okx_account_changed 提示，轮换成功清零密钥
+      const dedForm = page.getByTestId('okx-dedicated-form');
+      await dedForm.getByLabel('OKX 专户 API Key').fill('okx-blur-keep-key');
+      await dedForm.getByLabel('OKX 专户 API Secret').fill('okx-blur-keep-secret');
+      await dedForm.getByLabel('OKX 专户 Passphrase').fill('okx-blur-keep-pass');
+      await page.evaluate(() => { window.dispatchEvent(new Event('blur')); });
+      assert.equal(await dedForm.getByLabel('OKX 专户 API Key').inputValue(), 'okx-blur-keep-key', `${size.width}px window.blur 不得清空新增 API Key`);
+      assert.equal(await dedForm.getByLabel('OKX 专户 API Secret').inputValue(), 'okx-blur-keep-secret', `${size.width}px window.blur 不得清空新增 API Secret`);
+      assert.equal(await dedForm.getByLabel('OKX 专户 Passphrase').inputValue(), 'okx-blur-keep-pass', `${size.width}px window.blur 不得清空新增 Passphrase`);
+      await dedForm.getByRole('button', { name: '取消/清零输入' }).click();
+
+      await page.getByTestId('okx-pool-edit-acc-b').click();
+      const rotateForm = page.getByTestId('okx-pool-rotate-form-acc-b');
+      await rotateForm.waitFor();
+      await rotateForm.getByLabel('新 API Key').fill('okx-key-wrong-uid');
+      await rotateForm.getByLabel('新 API Secret').fill('okx-rotate-secret-001');
+      await rotateForm.getByLabel('新 Passphrase').fill('okx-rotate-pass-001');
+      await page.evaluate(() => { window.dispatchEvent(new Event('blur')); });
+      assert.equal(await rotateForm.getByLabel('新 API Key').inputValue(), 'okx-key-wrong-uid', `${size.width}px window.blur 不得清空轮换 API Key`);
+      assert.equal(await rotateForm.getByLabel('新 API Secret').inputValue(), 'okx-rotate-secret-001', `${size.width}px window.blur 不得清空轮换 API Secret`);
+      assert.equal(await rotateForm.getByLabel('新 Passphrase').inputValue(), 'okx-rotate-pass-001', `${size.width}px window.blur 不得清空轮换 Passphrase`);
+
+      // 409 okx_account_changed 拒绝提示（同时涵盖 UID 不一致与并发凭据文件变更）
+      expected409Route = 'accounts/credentials';
+      await rotateForm.getByRole('button', { name: '验证并轮换凭据' }).click();
+      await page.getByText(/真实 UID 与原账户不一致.*凭据文件在并发校验期间发生变更/).waitFor();
+      assert.equal(await page.getByText(/状态冲突（409）/).count(), 0, 'okx_account_changed 不得回退通用 409 兜底');
+      expected409Route = null;
+
+      // 正确新凭据轮换成功 -> 行内 Key 掩码更新且全部轮换密钥输入框立即清零
+      await rotateForm.getByLabel('新 API Key').fill('okx-key-rotated-rotb');
+      await rotateForm.getByRole('button', { name: '验证并轮换凭据' }).click();
+      await page.getByTestId('okx-pool-row-acc-b').getByText(/okx-…rotb/).waitFor();
+      assert.equal(await rotateForm.getByLabel('新 API Key').inputValue(), '', `${size.width}px 轮换成功后新 API Key 必须清零`);
+      assert.equal(await rotateForm.getByLabel('新 API Secret').inputValue(), '', `${size.width}px 轮换成功后新 API Secret 必须清零`);
+      assert.equal(await rotateForm.getByLabel('新 Passphrase').inputValue(), '', `${size.width}px 轮换成功后新 Passphrase 必须清零`);
+      assert.ok(rotateBodies.some(b => b.accountId === 'acc-b' && b.apiKey === 'okx-key-rotated-rotb'), '必须向 /accounts/credentials 提交正确轮换负载');
+      await page.getByTestId('okx-pool-edit-form-acc-b').getByRole('button', { name: '取消编辑' }).click();
+
+      // 2. FE-P1-3：服务端修订号领先本地旧快照 -> 预演不被静默销毁且触发单次 refresh 拉齐；随后收到更新修订号（state.rev > preview.rev）正确作废
+      const revBeforeAhead = stub.stateView().pool.summary.poolRevision;
+      const bumped = stub.bumpServerRevision();
+      assert.equal(bumped.poolRevision, revBeforeAhead + 1);
+      const alignedRefreshPromise = new Promise(resolve => {
+        waitForStatePoolRev = bumped.poolRevision;
+        onWaitForStatePoolRev = resolve;
+      });
+      const stateGetsBeforePreview = stateGetCount;
+      await page.getByTestId('okx-open-panel').getByRole('button', { name: '预演开仓' }).click();
+      await page.getByTestId('okx-open-preview').waitFor();
+      await alignedRefreshPromise;
+      assert.ok(stateGetCount > stateGetsBeforePreview, `${size.width}px 预演修订号领先时须主动触发 refresh() 拉齐页面快照`);
+      await page.waitForTimeout(300);
+      assert.equal(await page.getByTestId('okx-open-preview').count(), 1, `${size.width}px 拉齐至同版本快照后合法预演不得被误杀`);
+      assert.ok(stateGetCount - stateGetsBeforePreview <= 2, `${size.width}px 预演对齐 refresh 须去重，不得出现无限刷新`);
+
+      // 服务端再推进修订号（state.rev > preview.rev）并刷新 -> 旧预演必须自动作废清空
+      stub.bumpServerRevision();
+      await page.getByTestId('okx-market-panel').getByRole('button', { name: '刷新盘口与指数' }).click();
+      await page.getByTestId('okx-open-preview').waitFor({ state: 'detached' });
+
+      // L089：迟到的旧轮询响应不得覆盖刚提交的新状态（停用子户-B）
+      const pollStartedPromise = new Promise(resolve => { onHeldStatePollStarted = resolve; });
+      holdNextStatePoll = true;
+      await pollStartedPromise;
+      await page.getByTestId('okx-pool-toggle-acc-b').click();
+      await page.getByTestId('okx-pool-row-acc-b').getByText('已停用').waitFor();
+      releaseHeldStatePoll?.();
+      await page.waitForTimeout(300);
+      assert.equal(await page.getByTestId('okx-pool-row-acc-b').getByText('已停用').count(), 1, `${size.width}px L089 迟到旧轮询不得覆盖刚提交的停用状态`);
+      await page.getByTestId('okx-pool-toggle-acc-b').click();
+      await page.getByTestId('okx-pool-row-acc-b').getByText('健康就绪').waitFor();
+
+      // 3. FE-P2-2 / FE-P2-3 / FE-P2-4 / FE-P2-5：单号调仓 KPI、平仓全池盈亏口径、排除 attention 平仓上限、ClosePreviewBox 自定义 800 股硬帽与 390px 范围栏高度
+      stub.setAccountPatchForTest('acc-a', {
+        positionStatus: 'open',
+        ewyQty: '850',
+        ewyAvgPx: '100.00',
+        koruQty: '500',
+        koruAvgPx: '49.800',
+        driftPct: -13.33,
+        deltaEwyShares: '-100',
+      });
+      stub.setAccountPatchForTest('acc-b', {
+        positionStatus: 'attention',
+        ewyQty: '660',
+        ewyAvgPx: '100.00',
+        koruQty: '400',
+        koruAvgPx: '49.800',
+        hasUncertainOrder: true,
+        attentionReason: '子户-B 对冲未齐待核',
+      });
+      await page.getByTestId('okx-market-panel').getByRole('button', { name: '刷新盘口与指数' }).click();
+      await page.getByTestId('okx-close-panel').getByText(/存在 1 个待核（attention）账户，全池平仓将自动跳过，请逐号核单\/修复/).waitFor();
+      await assertLayout('含多账户范围栏与待核提示', {
+        expectWideTables: ['.exdiv-okx-pool-table'],
+        checkMobileControls: true,
+      });
+
+      // 390px 显式核验所有 .exdiv-okx-scope-bar .exdiv-field 高度合理（不被 flex-basis:200px 撑到 ~200px）
+      if (size.width <= 640) {
+        const scopeHeights = await page.evaluate(() =>
+          [...document.querySelectorAll('.exdiv-okx-scope-bar .exdiv-field')].map(el => el.getBoundingClientRect().height),
+        );
+        assert.ok(scopeHeights.length >= 2, '390px 移动端须存在多个 .exdiv-okx-scope-bar .exdiv-field');
+        for (const h of scopeHeights) {
+          assert.ok(h > 0 && h <= 120, `390px .exdiv-okx-scope-bar .exdiv-field 高度应 <= 120px，实得 ${h.toFixed(1)}px`);
+        }
+      }
+
+      // FE-P2-2：调仓范围选单号 acc-a -> 下方 3 张 KPI 切换为单号实时口径（目标 $75000 / 当前 $85000 / 建议减多 -100 股）
+      await page.getByTestId('okx-rebalance-scope-select').selectOption('acc-a');
+      const rebKpis = page.getByTestId('okx-rebalance-kpis');
+      await rebKpis.getByText(/单号指数偏离方向（主户-A/).waitFor();
+      await rebKpis.getByText('建议减多 EWY').waitFor();
+      await rebKpis.getByText('$75000 / $85000').waitFor();
+      await rebKpis.getByText(/股数：-100 股（仅操作 主户-A EWY/).waitFor();
+
+      // FE-P2-3 & FE-P2-5：全池平仓排除 attention 上限 850 股；输入 900 拦截；输入 30 预演余仓 820 股按自定义硬帽 800 显「缓冲带」；输入 850 自动 fullClose=true
+      const closePanel = page.getByTestId('okx-close-panel');
+      await closePanel.getByLabel('退出方式').selectOption('qty');
+      await closePanel.getByLabel('EWY 平仓股数（≤ 850）').waitFor();
+      await closePanel.getByLabel('EWY 平仓股数（≤ 850）').fill('900');
+      await closePanel.getByRole('button', { name: '预演只减平仓' }).click();
+      await page.getByText('EWY 平仓股数不能超过当前可平持仓（850 股）').waitFor();
+
+      await closePanel.getByLabel('EWY 平仓股数（≤ 850）').fill('30');
+      await closePanel.getByRole('button', { name: '预演只减平仓' }).click();
+      const closeAllocTable = page.getByTestId('okx-close-alloc-table');
+      await closeAllocTable.waitFor();
+      await closeAllocTable.getByText('820 股', { exact: true }).waitFor();
+      await closeAllocTable.getByText('缓冲带', { exact: true }).waitFor();
+      await page.getByTestId('okx-close-preview').getByRole('button', { name: '放弃预览' }).click();
+
+      await closePanel.getByLabel('EWY 平仓股数（≤ 850）').fill('850');
+      await closePanel.getByRole('button', { name: '预演只减平仓' }).click();
+      await page.getByTestId('okx-close-preview').waitFor();
+      assert.equal(previewCloseBodies.at(-1)?.fullClose, true, `${size.width}px 全池平仓输入等于排除 attention 后的上限 850 股须自动切 fullClose=true`);
+      await page.getByTestId('okx-close-preview').getByRole('button', { name: '放弃预览' }).click();
+
+      // FE-P2-2：平仓面板选中单号时，盈亏与手续费标签显式标示全池口径
+      await page.getByTestId('okx-close-scope-select').selectOption('acc-a');
+      await closePanel.getByText(/全池已实现盈亏：/).waitFor();
+      await closePanel.getByText(/全池累计手续费：/).waitFor();
+
+      // 4. FE-P1-2 / FE-P1-4 / 错误提示交互：全池满帽 + pool_all_capped / account_label_duplicate / pool_full + 孤儿行禁用编辑与停用
+      stub.setAccountPatchForTest('acc-a', {
+        positionStatus: 'open',
+        ewyQty: '800',
+        koruQty: '533.33',
+      });
+      stub.setAccountPatchForTest('acc-b', {
+        positionStatus: 'open',
+        ewyQty: '935',
+        koruQty: '623.33',
+        hasUncertainOrder: false,
+        attentionReason: null,
+      });
+      await page.getByTestId('okx-market-panel').getByRole('button', { name: '刷新盘口与指数' }).click();
+      await page.getByTestId('okx-account-panel').getByText('全池已满帽（2/2 户达硬帽）').waitFor();
+      await page.getByTestId('okx-pool-overview').getByText('就绪 0 · 满帽 2 · 待核 0').waitFor();
+      await page.getByTestId('okx-open-panel').getByText('当前已启用账户均已达 40× 甜点硬帽').waitFor();
+
+      // 409 pool_all_capped
+      expected409Route = 'preview/open';
+      await page.getByTestId('okx-open-panel').getByRole('button', { name: '预演开仓' }).click();
+      await page.getByText(/所有已启用账户均已达到 EWY/).waitFor();
+      assert.equal(await page.getByText(/状态冲突（409）/).count(), 0, 'pool_all_capped 不得回退通用 409');
+      expected409Route = null;
+
+      // 409 account_label_duplicate
+      await dedForm.getByLabel('账户标签').fill('主户-A');
+      await dedForm.getByLabel('OKX 专户 API Key').fill('okx-key-new-label-dup');
+      await dedForm.getByLabel('OKX 专户 API Secret').fill('okx-sec-new-label-dup');
+      await dedForm.getByLabel('OKX 专户 Passphrase').fill('okx-pass-new-label-dup');
+      expected409Route = 'accounts/add';
+      await dedForm.getByRole('button', { name: '验证并加入账户池' }).click();
+      await page.getByText(/账户标签与池内现有账户重名/).waitFor();
+      expected409Route = null;
+
+      // 409 pool_full
+      await dedForm.getByLabel('账户标签').fill('第17专户');
+      await dedForm.getByLabel('OKX 专户 API Key').fill('okx-key-pool-full');
+      expected409Route = 'accounts/add';
+      await dedForm.getByRole('button', { name: '验证并加入账户池' }).click();
+      await page.getByText(/OKX 独立专户数量已达池容量上限（最多 16 个专户）/).waitFor();
+      expected409Route = null;
+      await dedForm.getByRole('button', { name: '取消/清零输入' }).click();
+
+      // FE-P1-4：孤儿残仓行（canEdit: false）禁用行内编辑与停用按钮并展示 editBlockedReason
+      stub.addOrphanAccount();
+      await page.getByTestId('okx-market-panel').getByRole('button', { name: '刷新盘口与指数' }).click();
+      await page.getByTestId('okx-pool-row-orphan-uid-9999').waitFor();
+      const orphanEditBtn = page.getByTestId('okx-pool-edit-orphan-uid-9999');
+      const orphanToggleBtn = page.getByTestId('okx-pool-toggle-orphan-uid-9999');
+      const orphanRepairBtn = page.getByTestId('okx-pool-repair-orphan-uid-9999');
+      assert.equal(await orphanEditBtn.isDisabled(), true, `${size.width}px 孤儿残仓行编辑按钮必须禁用`);
+      assert.equal(await orphanToggleBtn.isDisabled(), true, `${size.width}px 孤儿残仓行启停按钮必须禁用`);
+      assert.equal(await orphanEditBtn.getAttribute('title'), '凭据失效的孤儿残仓仅支持核单/人工交接');
+      assert.equal(await orphanToggleBtn.getAttribute('title'), '凭据失效的孤儿残仓仅支持核单/人工交接');
+      assert.equal(await orphanRepairBtn.isDisabled(), false, `${size.width}px 孤儿残仓行修复/交接按钮必须保持可用`);
+
+      await assertLayout('R3 专项关键路径验收终态', {
+        expectWideTables: ['.exdiv-okx-pool-table'],
+        checkMobileControls: true,
+      });
+
+      assert.deepEqual(failedResponses, [], `${size.width}px R3 专项验收不得出现意外 HTTP 4xx/5xx`);
+      assert.deepEqual(consoleErrors, [], `${size.width}px R3 专项验收不得出现 console.error`);
     }
   });
 });

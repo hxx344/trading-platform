@@ -9,12 +9,17 @@ import type {
   OkxKoruConfig,
   OkxKoruJobAction,
   OkxKoruJobStatus,
+  OkxKoruMarketView,
   OkxKoruNyCloseInfo,
   OkxKoruOrderRole,
   OkxKoruOrderStatus,
   OkxKoruPoolAccountKind,
+  OkxKoruPoolAccountRow,
   OkxKoruPoolAccountStatus,
   OkxKoruPoolFaultPolicy,
+  OkxKoruPoolView,
+  OkxKoruPosition,
+  OkxKoruRebalanceAdvice,
   OkxKoruRebalanceAdviceAction,
   OkxKoruRebalanceOutcome,
   OkxKoruTierStatus,
@@ -137,9 +142,200 @@ export const REBALANCE_OUTCOME_LABELS: Record<OkxKoruRebalanceOutcome, string> =
   skipped_cutoff: '已过切价停止',
 };
 
+function round2(value: number): number {
+  const rounded = Math.round(value * 100) / 100;
+  return Object.is(rounded, -0) ? 0 : rounded;
+}
+
 function round4(value: number): number {
   const rounded = Math.round(value * 10_000) / 10_000;
   return Object.is(rounded, -0) ? 0 : rounded;
+}
+
+function formatDecimalQty(value: number): string {
+  const rounded = round4(Math.max(0, value));
+  return Object.is(rounded, -0) ? '0' : String(rounded);
+}
+
+export interface OkxKoruCloseScopeQty {
+  ewyQty: string;
+  koruQty: string;
+  skippedAttentionCount: number;
+}
+
+/**
+ * 解析只减平仓作用范围的可平 EWY/KORU 股数上限：
+ * - 单号定向时，取目标账户持仓；
+ * - 全池模式时，仅汇总 `positionStatus === 'open'` 账户，自动排除 `attention` 待核账户并返回被跳过的待核账户数；
+ * - 无 pool（一期单账户回退）时，回退 `fallbackPosition`。
+ */
+export function resolveCloseScopeQty(
+  pool: Pick<OkxKoruPoolView, 'accounts'> | undefined,
+  targetAccountId: string | undefined,
+  fallbackPosition: Pick<OkxKoruPosition, 'ewyQty' | 'koruQty'>,
+): OkxKoruCloseScopeQty {
+  if (!pool) {
+    return {
+      ewyQty: fallbackPosition.ewyQty,
+      koruQty: fallbackPosition.koruQty,
+      skippedAttentionCount: 0,
+    };
+  }
+  const target = targetAccountId
+    ? pool.accounts.find(a => a.accountId === targetAccountId) ?? null
+    : null;
+  if (target) {
+    return {
+      ewyQty: target.ewyQty,
+      koruQty: target.koruQty,
+      skippedAttentionCount: 0,
+    };
+  }
+  let ewySum = 0;
+  let koruSum = 0;
+  let skippedAttentionCount = 0;
+  for (const acc of pool.accounts) {
+    if (acc.positionStatus === 'open') {
+      const e = Number(acc.ewyQty);
+      const k = Number(acc.koruQty);
+      if (Number.isFinite(e) && e > 0) ewySum += e;
+      if (Number.isFinite(k) && k > 0) koruSum += k;
+    } else if (acc.positionStatus === 'attention' || acc.status === 'attention') {
+      skippedAttentionCount += 1;
+    }
+  }
+  return {
+    ewyQty: formatDecimalQty(ewySum),
+    koruQty: formatDecimalQty(koruSum),
+    skippedAttentionCount,
+  };
+}
+
+/**
+ * 基于单账户持仓（ewyQty / koruQty）与双腿新鲜指数价实时核算单号定向调仓 KPI 口径，
+ * 与服务端 `computeRebalanceAdvice` 保持同源 3:1 公式与死区/切价规则。
+ */
+export function calcAccountRebalanceAdvice(
+  account: Pick<OkxKoruPoolAccountRow, 'label' | 'positionStatus' | 'ewyQty' | 'koruQty'>,
+  market: Pick<OkxKoruMarketView, 'ewy' | 'koru' | 'indexFresh'> & {
+    metrics: { pastCutoff: boolean };
+  },
+  config: Pick<OkxKoruConfig, 'rebalanceMinDeltaUsd' | 'rebalanceMinDriftPct' | 'rebalanceForceDeltaUsd'>,
+): OkxKoruRebalanceAdvice {
+  const koruQty = Number(account.koruQty);
+  const ewyQty = Number(account.ewyQty);
+  const hasKoru = Number.isFinite(koruQty) && koruQty > 0;
+  const safeEwyQty = Number.isFinite(ewyQty) && ewyQty > 0 ? ewyQty : 0;
+
+  if (account.positionStatus === 'flat' || !hasKoru) {
+    return {
+      action: 'no_position',
+      targetEwyIndexNotionalUsd: null,
+      currentEwyIndexNotionalUsd: null,
+      deltaEwyUsd: null,
+      deltaEwyShares: null,
+      driftPct: null,
+      reason: `单号「${account.label}」当前无活跃 KORU 空头持仓`,
+    };
+  }
+
+  const ewyIdx = market.ewy.indexPrice ? Number(market.ewy.indexPrice) : Number.NaN;
+  const koruIdx = market.koru.indexPrice ? Number(market.koru.indexPrice) : Number.NaN;
+  const pastCutoff = market.metrics.pastCutoff;
+
+  if (!market.indexFresh || !Number.isFinite(ewyIdx) || ewyIdx <= 0 || !Number.isFinite(koruIdx) || koruIdx <= 0) {
+    return {
+      action: pastCutoff ? 'past_cutoff' : 'index_unavailable',
+      targetEwyIndexNotionalUsd: null,
+      currentEwyIndexNotionalUsd: null,
+      deltaEwyUsd: null,
+      deltaEwyShares: null,
+      driftPct: null,
+      reason: pastCutoff
+        ? `单号「${account.label}」已过除息切价时刻，且双腿新鲜指数价不可用`
+        : `单号「${account.label}」双腿新鲜指数价不可用，拒绝回退 mid/markPrice 计算调仓`,
+    };
+  }
+
+  const targetNum = round2(3 * koruQty * koruIdx);
+  const currentNum = round2(safeEwyQty * ewyIdx);
+  const deltaUsdNum = round2(targetNum - currentNum);
+  const driftPctNum = targetNum > 0 ? round2((deltaUsdNum / targetNum) * 100) : 0;
+
+  const rawLot = Number(market.ewy.spec?.lotSz ?? '0.01');
+  const lotSz = Number.isFinite(rawLot) && rawLot > 0 ? rawLot : 0.01;
+  const absShareSteps = Math.floor((Math.abs(targetNum - currentNum) / ewyIdx + 1e-12) / lotSz);
+  const absSharesStr = formatDecimalQty(absShareSteps * lotSz);
+  const deltaEwyShares = absShareSteps === 0
+    ? '0'
+    : deltaUsdNum < 0
+      ? `-${absSharesStr}`
+      : absSharesStr;
+
+  const attentionTail = account.positionStatus === 'attention'
+    ? '（该号处于待核 attention 状态，须先核清残腿后方可调仓）'
+    : '';
+
+  const needRebalance =
+    (Math.abs(deltaUsdNum) >= config.rebalanceMinDeltaUsd && Math.abs(driftPctNum) >= config.rebalanceMinDriftPct)
+    || Math.abs(deltaUsdNum) >= config.rebalanceForceDeltaUsd;
+
+  if (pastCutoff) {
+    if (needRebalance && deltaUsdNum < 0 && absShareSteps > 0) {
+      return {
+        action: 'reduce_long_ewy',
+        targetEwyIndexNotionalUsd: targetNum,
+        currentEwyIndexNotionalUsd: currentNum,
+        deltaEwyUsd: deltaUsdNum,
+        deltaEwyShares,
+        driftPct: driftPctNum,
+        reason: `单号「${account.label}」已过切价时刻，L084 仅放行只减多头调仓（建议直接全平退出）${attentionTail}`,
+      };
+    }
+    return {
+      action: 'past_cutoff',
+      targetEwyIndexNotionalUsd: targetNum,
+      currentEwyIndexNotionalUsd: currentNum,
+      deltaEwyUsd: deltaUsdNum,
+      deltaEwyShares,
+      driftPct: driftPctNum,
+      reason: `单号「${account.label}」已过除息切价时刻，停止加多调仓，请直接执行只减平仓${attentionTail}`,
+    };
+  }
+
+  if (!needRebalance || absShareSteps === 0) {
+    return {
+      action: 'hold',
+      targetEwyIndexNotionalUsd: targetNum,
+      currentEwyIndexNotionalUsd: currentNum,
+      deltaEwyUsd: deltaUsdNum,
+      deltaEwyShares,
+      driftPct: driftPctNum,
+      reason: `单号「${account.label}」当前 3:1 指数敞口偏离 ${driftPctNum}%（${deltaUsdNum} USD），在死区阈值内暂不调仓${attentionTail}`,
+    };
+  }
+
+  if (deltaUsdNum > 0) {
+    return {
+      action: 'add_long_ewy',
+      targetEwyIndexNotionalUsd: targetNum,
+      currentEwyIndexNotionalUsd: currentNum,
+      deltaEwyUsd: deltaUsdNum,
+      deltaEwyShares,
+      driftPct: driftPctNum,
+      reason: `单号「${account.label}」3×KORU 指数敞口高于 EWY 多头 ${deltaUsdNum} USD（+${driftPctNum}%），建议补多 ${absSharesStr} 股 EWY${attentionTail}`,
+    };
+  }
+
+  return {
+    action: 'reduce_long_ewy',
+    targetEwyIndexNotionalUsd: targetNum,
+    currentEwyIndexNotionalUsd: currentNum,
+    deltaEwyUsd: deltaUsdNum,
+    deltaEwyShares,
+    driftPct: driftPctNum,
+    reason: `单号「${account.label}」EWY 多头敞口高于 3×KORU 指数目标 ${round2(Math.abs(deltaUsdNum))} USD（${driftPctNum}%），建议只减卖出 ${absSharesStr} 股 EWY${attentionTail}`,
+  };
 }
 
 function parseStrictFinite(
@@ -760,7 +956,7 @@ export function validateOkxKoruCloseInput(
     return { error: 'EWY 平仓股数最小步长为 0.01 股（最多 2 位小数）' };
   }
   if (qtyNum > ewyNum + 1e-12) {
-    return { error: `EWY 平仓股数不能超过当前持仓（${ewyTrim} 股）` };
+    return { error: `EWY 平仓股数不能超过当前可平持仓（${ewyTrim} 股）` };
   }
   const isFull = Math.abs(qtyNum - ewyNum) <= 1e-9;
   return {
@@ -878,7 +1074,11 @@ const ERROR_CODE_HINTS: Readonly<Record<string, string>> = {
   pool_full:
     'OKX 独立专户数量已达池容量上限（最多 16 个专户），无法继续新增；请先移除已平清的闲置专户后再录入。',
   okx_account_changed:
-    '轮换提交的新 OKX 凭据对应真实 UID 与原账户不一致，已拒绝覆盖以防账本串户；如需接入新 UID 请通过「新增账户」录入。',
+    '轮换提交的新 OKX 凭据真实 UID 与原账户不一致，或专户凭据文件在并发校验期间发生变更，已拒绝覆盖以防账本串户；请刷新核对后重试（如需接入新 UID 请通过「新增账户」录入）。',
+  engine_stopping:
+    'OKX 原生 1:3 子引擎正在安全停机或收敛在途任务，暂不接受新写入或发单请求；请稍后刷新状态，待服务恢复后再操作。',
+  position_revision_conflict:
+    '目标账户持仓或台账版本已在其他请求中更新（positionRevision 冲突），已中止本次操作以防覆盖；请刷新页面核对最新持仓与委托状态后重新预演。',
 };
 
 const KNOWN_ERROR_CODES = Object.keys(ERROR_CODE_HINTS).sort((a, b) => b.length - a.length);

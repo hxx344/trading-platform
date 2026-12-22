@@ -73,6 +73,7 @@ export interface OkxKoruLedgerState {
   pendingAlertHandoffs: OkxKoruPendingAlert[];
   ledgerBlocked: boolean;
   ledgerBlockReason: string | null;
+  ledgerBlockedUids?: string[];
   updatedAt: number;
 }
 
@@ -116,6 +117,7 @@ export function defaultOkxKoruLedgerState(nowMs: number = Date.now()): OkxKoruLe
     pendingAlertHandoffs: [],
     ledgerBlocked: false,
     ledgerBlockReason: null,
+    ledgerBlockedUids: [],
     updatedAt: nowMs,
   };
 }
@@ -445,6 +447,9 @@ export function openOkxKoruStore(
                   : [],
                 ledgerBlocked: parsedLedger.ledgerBlocked === true,
                 ledgerBlockReason: typeof parsedLedger.ledgerBlockReason === 'string' ? parsedLedger.ledgerBlockReason : null,
+                ledgerBlockedUids: Array.isArray(parsedLedger.ledgerBlockedUids)
+                  ? [...new Set(parsedLedger.ledgerBlockedUids.filter((u): u is string => typeof u === 'string' && u.trim().length > 0))]
+                  : (parsedLedger.ledgerBlocked === true ? [bindingUid] : []),
                 updatedAt: typeof parsedLedger.updatedAt === 'number' ? parsedLedger.updatedAt : ledgerRow.updated_at,
               };
               db.prepare('UPDATE ledger_state SET json = ? WHERE id = 1').run(JSON.stringify(patchedLedger));
@@ -559,6 +564,9 @@ export function openOkxKoruStore(
         : [],
       ledgerBlocked: parsed.ledgerBlocked === true,
       ledgerBlockReason: typeof parsed.ledgerBlockReason === 'string' ? parsed.ledgerBlockReason : null,
+      ledgerBlockedUids: Array.isArray(parsed.ledgerBlockedUids)
+        ? [...new Set(parsed.ledgerBlockedUids.filter((u): u is string => typeof u === 'string' && u.trim().length > 0))]
+        : [],
       updatedAt: typeof parsed.updatedAt === 'number' ? parsed.updatedAt : def.updatedAt,
     };
   }
@@ -932,11 +940,11 @@ export function openOkxKoruStore(
     if (jobIds.length === 0) return map;
     const placeholders = jobIds.map(() => '?').join(',');
     const rows = db.prepare(
-      `SELECT job_id, json FROM orders WHERE job_id IN (${placeholders}) ORDER BY batch_index ASC, created_at ASC, rowid ASC`,
-    ).all(...jobIds) as { job_id: string; json: string }[];
+      `SELECT job_id, uid, json FROM orders WHERE job_id IN (${placeholders}) ORDER BY batch_index ASC, created_at ASC, rowid ASC`,
+    ).all(...jobIds) as { job_id: string; uid: string; json: string }[];
     for (const row of rows) {
       const bucket = map.get(row.job_id) ?? [];
-      bucket.push(parseOrderRow(row.json));
+      bucket.push(parseOrderRow(row.json, row.uid));
       map.set(row.job_id, bucket);
     }
     return map;
@@ -1134,7 +1142,13 @@ export function openOkxKoruStore(
             kind: string;
           } | undefined;
           const accountId = poolRow?.account_id ?? barrier.accountId ?? 'dedicated';
-          const accountSource = poolRow ? parseAccountSource(poolRow.kind) : 'dedicated';
+          const accountSource = poolRow
+            ? parseAccountSource(poolRow.kind)
+            : accountId === 'slot-native'
+              ? 'native'
+              : accountId === 'slot-oil'
+                ? 'oil'
+                : 'dedicated';
           rec = defaultOkxKoruAccountPositionRecord(cleanUid, accountId, accountSource, ts);
         }
         rec.settledOrderBarriers[barrier.clOrdId] = {
@@ -1193,16 +1207,17 @@ export function openOkxKoruStore(
       });
     },
     getOrder(clOrdId) {
-      const row = db.prepare('SELECT json FROM orders WHERE cl_ord_id = ?').get(clOrdId) as {
+      const row = db.prepare('SELECT uid, json FROM orders WHERE cl_ord_id = ?').get(clOrdId) as {
+        uid: string;
         json: string;
       } | undefined;
-      return row ? parseOrderRow(row.json) : null;
+      return row ? parseOrderRow(row.json, row.uid) : null;
     },
     listOrdersForJob(jobId) {
       const rows = db.prepare(
-        'SELECT json FROM orders WHERE job_id = ? ORDER BY batch_index ASC, created_at ASC, rowid ASC',
-      ).all(jobId) as { json: string }[];
-      return rows.map(r => parseOrderRow(r.json));
+        'SELECT uid, json FROM orders WHERE job_id = ? ORDER BY batch_index ASC, created_at ASC, rowid ASC',
+      ).all(jobId) as { uid: string; json: string }[];
+      return rows.map(r => parseOrderRow(r.json, r.uid));
     },
     listUnresolvedOrders() {
       const rows = db.prepare(

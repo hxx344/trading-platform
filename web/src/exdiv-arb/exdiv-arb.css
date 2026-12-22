@@ -183,6 +183,7 @@ table.data.exdiv-okx-alloc-table,.exdiv-okx-alloc-table{min-width:720px}
 .exdiv-okx-inline-edit input,.exdiv-okx-inline-edit select{width:100%;min-width:0;max-width:100%}
 @media (max-width:640px){
   .exdiv-okx-scope-bar{flex-direction:column;align-items:stretch}
+  .exdiv-okx-scope-bar .exdiv-field{flex:0 0 auto;width:100%}
   .exdiv-okx-scope-bar select,.exdiv-okx-scope-bar input,.exdiv-okx-inline-edit input,.exdiv-okx-inline-edit select,.exdiv-okx-policy-group select,.exdiv-okx-policy-group input{font-size:16px;max-width:100%;min-width:0}
   .exdiv-okx-policy-group,.exdiv-okx-account-chips,.exdiv-okx-pool-actions,.exdiv-okx-cross-tier-box,.exdiv-okx-inline-edit{max-width:100%;min-width:0}
 }

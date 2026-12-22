@@ -174,11 +174,22 @@ export interface ResolvedOkxAccount {
   assertStillValid: () => void;
 }
 
+export interface SaveDedicatedOkxOptions {
+  existingUids?: ReadonlySet<string>;
+  canMutate?: () => void;
+  onCommitted?: (entry: DedicatedOkxEntryMeta) => void;
+}
+
+export interface ResetDedicatedOkxOptions {
+  canMutate?: () => void;
+}
+
 export interface OkxKoruAccountsOptions {
   dataDir: string;
   client: Pick<OkxKoruClient, 'verifyCredentials'>;
   now?: () => number;
   log?: (line: string) => void;
+  assertWriter?: () => void;
   activePositionOrJob: () => boolean;
   nativeOkxAccount?: () => OkxKoruNativeAccountSnapshot | null;
   oilOkxBinding?: AccountBinding;
@@ -191,8 +202,8 @@ export interface OkxKoruAccounts {
   resolve(source: OkxKoruAccountSource): ResolvedOkxAccount;
   tryResolve(source: OkxKoruAccountSource): ResolvedOkxAccount | null;
   peekUid(source: OkxKoruAccountSource): string | null;
-  saveDedicated(body: unknown, signal: AbortSignal): Promise<OkxKoruAccountView>;
-  resetDedicated(activeSource?: OkxKoruAccountSource): OkxKoruAccountView;
+  saveDedicated(body: unknown, signal: AbortSignal, opts?: SaveDedicatedOkxOptions): Promise<OkxKoruAccountView>;
+  resetDedicated(activeSource?: OkxKoruAccountSource, opts?: ResetDedicatedOkxOptions): OkxKoruAccountView;
   view(
     activeSource: OkxKoruAccountSource,
     runtime?: { posMode?: OkxPosMode | null; balance?: OkxKoruBalanceSummary | null },
@@ -941,7 +952,11 @@ export function createOkxKoruAccounts(options: OkxKoruAccountsOptions): OkxKoruA
     };
   }
 
-  async function saveDedicated(body: unknown, signal: AbortSignal): Promise<OkxKoruAccountView> {
+  async function saveDedicated(
+    body: unknown,
+    signal: AbortSignal,
+    opts?: SaveDedicatedOkxOptions,
+  ): Promise<OkxKoruAccountView> {
     mutatingCount++;
     try {
       return await serial(async () => {
@@ -950,6 +965,9 @@ export function createOkxKoruAccounts(options: OkxKoruAccountsOptions): OkxKoruA
           throw new ContractError(400, 'okx_account', 'OKX 原生 1:3 策略专用账户仅支持全仓（cross）模式');
         }
         const { apiKey, apiSecret, passphrase } = validateCredentialTriplet(raw.apiKey, raw.apiSecret, raw.passphrase);
+
+        options.assertWriter?.();
+        opts?.canMutate?.();
 
         if (now() - lastSaveAt < OKX_SAVE_INTERVAL_MS) {
           throw new ContractError(429, 'okx_account_rate', 'OKX 专户保存过于频繁，请 3 秒后再试');
@@ -965,10 +983,39 @@ export function createOkxKoruAccounts(options: OkxKoruAccountsOptions): OkxKoruA
 
         const refreshedPool = verifyDedicatedIdentity();
         const expectedIdentity = seen;
+        const prevPoolState = refreshedPool
+          ? {
+              ...refreshedPool,
+              accounts: refreshedPool.accounts.map(a => ({ ...a })),
+            }
+          : null;
+        const prevSerialized = prevPoolState === null
+          ? null
+          : prevPoolState.format === 'v1' && prevPoolState.accounts.length === 1
+            ? serializeV1Single(prevPoolState.accounts[0]!)
+            : serializeV2Pool(prevPoolState);
+        const prevFileRevision = fileRevision;
+        const prevEpoch = epoch;
+        const prevProblem = problem;
+        const prevRevokedByChange = revokedByChange;
+
         const credentialVersion = maxCredentialVersion(refreshedPool, epoch) + 1;
         const savedAt = new Date(now()).toISOString();
         const warnings = verified.warnings.slice(0, 5);
         const existingDedicated = refreshedPool?.accounts.find(a => a.accountId === DEFAULT_DEDICATED_ACCOUNT_ID) ?? null;
+
+        const hasExternalDuplicateUid = Boolean(
+          opts?.existingUids
+          && opts.existingUids.has(verified.uid)
+          && existingDedicated?.userId !== verified.uid,
+        );
+        if (hasExternalDuplicateUid) {
+          throw new ContractError(
+            409,
+            'duplicate_uid',
+            `OKX 账户 ${maskOkx(verified.uid) ?? '***'} 已在账户池中，禁止重复接入同一真实 UID`,
+          );
+        }
 
         const nextEntry: SavedDedicatedPoolEntry = {
           accountId: DEFAULT_DEDICATED_ACCOUNT_ID,
@@ -1026,8 +1073,21 @@ export function createOkxKoruAccounts(options: OkxKoruAccountsOptions): OkxKoruA
         saving = true;
         try {
           seen = await atomicWriteDedicatedFile(file, serialized, expectedIdentity, () => {
+            options.assertWriter?.();
+            opts?.canMutate?.();
             if (activePositionOrJob()) {
               throw new ContractError(409, 'account_busy', '核验期间已有活跃持仓或任务启动，取消覆写 OKX 专户');
+            }
+            if (
+              opts?.existingUids
+              && opts.existingUids.has(verified.uid)
+              && existingDedicated?.userId !== verified.uid
+            ) {
+              throw new ContractError(
+                409,
+                'duplicate_uid',
+                `OKX 账户 ${maskOkx(verified.uid) ?? '***'} 已在账户池中，禁止重复接入同一真实 UID`,
+              );
             }
           });
           poolState = nextState;
@@ -1037,6 +1097,49 @@ export function createOkxKoruAccounts(options: OkxKoruAccountsOptions): OkxKoruA
           revokedByChange = false;
         } finally {
           saving = false;
+        }
+
+        if (opts?.onCommitted) {
+          try {
+            opts.onCommitted({
+              accountId: nextEntry.accountId,
+              label: nextEntry.label,
+              uid: nextEntry.userId,
+              mainUid: nextEntry.mainUid,
+              uidMasked: maskOkx(nextEntry.userId) ?? '***',
+              apiKeyMasked: maskOkx(nextEntry.apiKey) ?? '***',
+              posMode: nextEntry.posMode,
+              savedAt: nextEntry.savedAt,
+              credentialVersion: nextEntry.credentialVersion,
+              warnings,
+            });
+          } catch (dbErr) {
+            saving = true;
+            try {
+              if (prevSerialized === null) {
+                try {
+                  unlinkSync(file);
+                } catch (unlinkErr) {
+                  if ((unlinkErr as NodeJS.ErrnoException).code !== 'ENOENT') throw unlinkErr;
+                }
+                poolState = null;
+                seen = '';
+              } else {
+                const curId = seen;
+                seen = await atomicWriteDedicatedFile(file, prevSerialized, curId, () => {});
+                poolState = prevPoolState;
+              }
+              fileRevision = prevFileRevision;
+              epoch = prevEpoch;
+              problem = prevProblem;
+              revokedByChange = prevRevokedByChange;
+            } catch {
+              // 尽力回滚磁盘凭据文件，不掩盖原始写库异常
+            } finally {
+              saving = false;
+            }
+            throw dbErr;
+          }
         }
 
         log(`除息 OKX 原生：已保存专用全仓账户（UID ${maskOkx(nextEntry.userId)}，持仓模式 ${nextEntry.posMode}）`);
@@ -1062,6 +1165,7 @@ export function createOkxKoruAccounts(options: OkxKoruAccountsOptions): OkxKoruA
           input.passphrase,
         );
 
+        options.assertWriter?.();
         input.canMutate?.();
 
         const prePool = verifyDedicatedIdentity();
@@ -1135,6 +1239,7 @@ export function createOkxKoruAccounts(options: OkxKoruAccountsOptions): OkxKoruA
         saving = true;
         try {
           seen = await atomicWriteDedicatedFile(file, serialized, expectedIdentity, () => {
+            options.assertWriter?.();
             input.canMutate?.();
             if (input.existingUids.has(verified.uid) || baseAccounts.some(a => a.userId === verified.uid)) {
               throw new ContractError(
@@ -1186,6 +1291,7 @@ export function createOkxKoruAccounts(options: OkxKoruAccountsOptions): OkxKoruA
           input.passphrase,
         );
 
+        options.assertWriter?.();
         input.canMutate?.();
 
         const prePool = verifyDedicatedIdentity();
@@ -1259,6 +1365,7 @@ export function createOkxKoruAccounts(options: OkxKoruAccountsOptions): OkxKoruA
         saving = true;
         try {
           seen = await atomicWriteDedicatedFile(file, serialized, expectedIdentity, () => {
+            options.assertWriter?.();
             input.canMutate?.();
           });
           poolState = nextState;
@@ -1297,6 +1404,7 @@ export function createOkxKoruAccounts(options: OkxKoruAccountsOptions): OkxKoruA
         const accountId = validateDedicatedAccountId(rawAccountId);
         const label = validateDedicatedLabel(rawLabel);
 
+        options.assertWriter?.();
         canMutate?.();
 
         const curPool = verifyDedicatedIdentity();
@@ -1327,6 +1435,7 @@ export function createOkxKoruAccounts(options: OkxKoruAccountsOptions): OkxKoruA
         saving = true;
         try {
           seen = await atomicWriteDedicatedFile(file, serialized, expectedIdentity, () => {
+            options.assertWriter?.();
             canMutate?.();
           });
           poolState = nextState;
@@ -1351,6 +1460,7 @@ export function createOkxKoruAccounts(options: OkxKoruAccountsOptions): OkxKoruA
       return await serial(async () => {
         const accountId = validateDedicatedAccountId(rawAccountId);
 
+        options.assertWriter?.();
         canMutate?.();
 
         const curPool = verifyDedicatedIdentity();
@@ -1372,6 +1482,7 @@ export function createOkxKoruAccounts(options: OkxKoruAccountsOptions): OkxKoruA
           if (identityOf(file) !== expectedIdentity) {
             throw new ContractError(409, 'okx_account_changed', 'OKX 专户文件在移除期间发生改动，请刷新后重试');
           }
+          options.assertWriter?.();
           canMutate?.();
           saving = true;
           try {
@@ -1406,6 +1517,7 @@ export function createOkxKoruAccounts(options: OkxKoruAccountsOptions): OkxKoruA
         saving = true;
         try {
           seen = await atomicWriteDedicatedFile(file, serialized, expectedIdentity, () => {
+            options.assertWriter?.();
             canMutate?.();
           });
           poolState = nextState;
@@ -1423,14 +1535,21 @@ export function createOkxKoruAccounts(options: OkxKoruAccountsOptions): OkxKoruA
     }
   }
 
-  function resetDedicated(activeSource: OkxKoruAccountSource = 'dedicated'): OkxKoruAccountView {
+  function resetDedicated(
+    activeSource: OkxKoruAccountSource = 'dedicated',
+    opts?: ResetDedicatedOkxOptions,
+  ): OkxKoruAccountView {
     if (mutatingCount > 0 || saving) {
       throw new ContractError(409, 'account_busy', '专户凭据正在核验保存中，请稍后再重置');
     }
+    options.assertWriter?.();
+    opts?.canMutate?.();
     verifyDedicatedIdentity();
     if (activePositionOrJob()) {
       throw new ContractError(409, 'account_busy', '存在活跃持仓或未结束任务，禁止移除当前在用 OKX 专户');
     }
+    options.assertWriter?.();
+    opts?.canMutate?.();
     try {
       unlinkSync(file);
     } catch (err) {

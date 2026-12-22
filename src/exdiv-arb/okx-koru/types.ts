@@ -639,6 +639,8 @@ export interface OkxKoruPoolAccountRow {
   hasUncertainOrder: boolean;
   attentionReason: string | null;
   error: string | null;
+  canEdit?: boolean;
+  editBlockedReason?: string | null;
   canRemove: boolean;
   removeBlockedReason: string | null;
 }
@@ -715,6 +717,7 @@ export interface OkxKoruCloseAccountAllocation {
   estCloseKoruQty: string;
   plannedSlices: number;
   skippedReason: string | null;
+  effectiveMaxEwyShares?: number;
 }
 
 export interface OkxKoruTierCrossAccount {

@@ -8,7 +8,7 @@
 // - T7：进程重启按 UID 隔离恢复（仅持令牌/未决号转 attention，已齐平健康号保持 open，零自动发撤单）、多号歧义 400 account_id_required 与单号独立修复/L233 交接；
 // - T8：串行收盘调仓（同 mainUid 先减后加防 SMP + L234 归零、950 股红线自动/手动三路径及 preview_stale 防绕过）与串行只减平仓 + /stop 优雅排空 + 一键全平。
 import assert from 'node:assert/strict';
-import { unlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, readFileSync, unlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import test from 'node:test';
@@ -2162,5 +2162,995 @@ test('T8：串行收盘调仓（同 mainUid 先减后加防 SMP + 950 股红线�
       assert.equal(cmp(row.ewyQty, '0'), 0);
       assert.equal(cmp(row.koruQty, '0'), 0);
     }
+  }
+});
+
+// ==================== T9–T16：R3 独立审查发现专项失败路径回归 ====================
+
+test('T9 [BE-P0-1]：isolate_faulty 下同 mainUid 或未知 mainUid 减多首片 attention 必 fail-closed 阻断加多，零 SMP 零加多买单', async t => {
+  const closeWindowUtc = Date.UTC(2026, 11, 23, 20, 40, 0);
+
+  // 9A. 同 mainUid 减多 A 首片 uncertain 转 attention -> 阻断同主号加多 B（0 买单、0 SMP），允许异主号加多 C 继续
+  {
+    const masterAB = makeUid(91, 90);
+    const masterC = makeUid(91, 91);
+    const uidA = makeUid(91, 1);
+    const uidB = makeUid(91, 2);
+    const uidC = makeUid(91, 3);
+    const credsA = makeCreds('t9a-a');
+    const credsB = makeCreds('t9a-b');
+    const credsC = makeCreds('t9a-c');
+    const h = createPoolHarness(t, {
+      prefix: 'tp-okx-pool-t9a-',
+      nowMs: closeWindowUtc,
+      extraAccounts: [
+        // A: 200 EWY / 100 KORU -> 减多 50；B(同主号): 100 EWY / 100 KORU -> 加多 50；C(异主号): 100 EWY / 100 KORU -> 加多 50
+        { uid: uidA, mainUid: masterAB, ...credsA, posMode: 'net_mode', ewyLong: '200', ewyAvgPx: '100.00', koruShort: '100', koruAvgPx: '50.000' },
+        { uid: uidB, mainUid: masterAB, ...credsB, posMode: 'net_mode', ewyLong: '100', ewyAvgPx: '100.00', koruShort: '100', koruAvgPx: '50.000' },
+        { uid: uidC, mainUid: masterC, ...credsC, posMode: 'net_mode', ewyLong: '100', ewyAvgPx: '100.00', koruShort: '100', koruAvgPx: '50.000' },
+      ],
+    });
+    const cfg0 = h.engine.stateView().config;
+    h.engine.saveConfig({ expectedRevision: cfg0.revision, config: { poolFaultPolicy: 'isolate_faulty' } }, 'req-t9a-cfg', 'sess-1');
+
+    const idA = (await h.engine.addPoolAccount({ kind: 'dedicated', label: 'SMP-Red-A', ...credsA }, signal())).account.accountId;
+    const idB = (await h.engine.addPoolAccount({ kind: 'dedicated', label: 'SMP-Add-B', ...credsB }, signal())).account.accountId;
+    const idC = (await h.engine.addPoolAccount({ kind: 'dedicated', label: 'SMP-Add-C', ...credsC }, signal())).account.accountId;
+    await h.engine.refreshMarket(signal());
+    await h.engine.handoff({ mode: 'sync_remote', accountId: idA }, 'req-t9a-sa', 'sess-1', signal());
+    await h.engine.handoff({ mode: 'sync_remote', accountId: idB }, 'req-t9a-sb', 'sess-1', signal());
+    await h.engine.handoff({ mode: 'sync_remote', accountId: idC }, 'req-t9a-sc', 'sess-1', signal());
+
+    // 注入 A 减多第 1 片下单超时但远端建单滞留（createRemote: true）-> 首片即转 attention
+    const fakeA = h.fake.getAccount(uidA)!;
+    fakeA.placeOrderFaultQueue.push({ instId: OKX_EWY_INST_ID, kind: 'timeout', createRemote: true });
+
+    const prev = await h.engine.previewRebalance({ ordType: 'ioc' }, signal());
+    h.fake.resetProbes();
+    const res = await h.engine.executeRebalance({ previewId: prev.previewId }, 'req-t9a-reb', 'sess-1', signal());
+
+    assert.equal(h.fake.sameMasterReverseOverlapEvents.length, 0, '严禁触发同主号反向 SMP 重叠');
+    const bBuyOrders = h.fake.callsFor('POST /api/v5/trade/order').filter(c => c.uid === uidB);
+    const cBuyOrders = h.fake.callsFor('POST /api/v5/trade/order').filter(c => c.uid === uidC);
+    assert.equal(bBuyOrders.length, 0, '同 mainUid 减多 A 首片 attention 后，加多账户 B 必须零发买单');
+    assert.ok(cBuyOrders.length > 0, '不同 mainUid 的独立账户 C 在 isolate_faulty 下可正常完成加多');
+    assert.equal(findPoolRow(h.engine, idA).positionStatus, 'attention');
+    assert.equal(cmp(findPoolRow(h.engine, idB).ewyQty, '100'), 0);
+    assert.equal(cmp(findPoolRow(h.engine, idC).ewyQty, '150'), 0);
+    assert.match(res.job.stopReason ?? '', /SMP/);
+  }
+
+  // 9B. 减多故障账户 mainUid === null（未知主号）-> fail-closed 阻断全部加多账户
+  {
+    const uidA = makeUid(92, 1);
+    const uidB = makeUid(92, 2);
+    const credsA = makeCreds('t9b-a');
+    const credsB = makeCreds('t9b-b');
+    const h = createPoolHarness(t, {
+      prefix: 'tp-okx-pool-t9b-',
+      nowMs: closeWindowUtc,
+      extraAccounts: [
+        { uid: uidA, mainUid: null, ...credsA, posMode: 'net_mode', ewyLong: '200', ewyAvgPx: '100.00', koruShort: '100', koruAvgPx: '50.000' },
+        { uid: uidB, mainUid: makeUid(92, 99), ...credsB, posMode: 'net_mode', ewyLong: '100', ewyAvgPx: '100.00', koruShort: '100', koruAvgPx: '50.000' },
+      ],
+    });
+    const cfg0 = h.engine.stateView().config;
+    h.engine.saveConfig({ expectedRevision: cfg0.revision, config: { poolFaultPolicy: 'isolate_faulty' } }, 'req-t9b-cfg', 'sess-1');
+
+    const idA = (await h.engine.addPoolAccount({ kind: 'dedicated', label: 'SMP-Null-A', ...credsA }, signal())).account.accountId;
+    const idB = (await h.engine.addPoolAccount({ kind: 'dedicated', label: 'SMP-Null-B', ...credsB }, signal())).account.accountId;
+    await h.engine.refreshMarket(signal());
+    await h.engine.handoff({ mode: 'sync_remote', accountId: idA }, 'req-t9b-sa', 'sess-1', signal());
+    await h.engine.handoff({ mode: 'sync_remote', accountId: idB }, 'req-t9b-sb', 'sess-1', signal());
+
+    h.fake.getAccount(uidA)!.forceUncertainOnce = 'timeout';
+    const prev = await h.engine.previewRebalance({ ordType: 'ioc' }, signal());
+    h.fake.resetProbes();
+    const res = await h.engine.executeRebalance({ previewId: prev.previewId }, 'req-t9b-reb', 'sess-1', signal());
+
+    const bBuyOrders = h.fake.callsFor('POST /api/v5/trade/order').filter(c => c.uid === uidB);
+    assert.equal(bBuyOrders.length, 0, '减多账户 mainUid 为 null 且进入 attention 时必须 fail-closed 阻断加多 B');
+    assert.equal(res.job.status, 'failed', '全部加多被阻断且 0 成交时不得静默记 completed');
+    assert.match(res.job.stopReason ?? '', /mainUid|SMP/);
+  }
+});
+
+test('T10 [BE-P0-2]：订单终态后写盘失败触发 ledgerBlocked，对无关健康号 handoff 不得解除，仅交接故障号后才解除', async t => {
+  const nowMs = Date.UTC(2026, 11, 22, 16, 0, 0);
+  const uidA = makeUid(101, 1);
+  const uidB = makeUid(101, 2);
+  const credsA = makeCreds('t10-a');
+  const credsB = makeCreds('t10-b');
+
+  const dir = makeTempDir('tp-okx-pool-t10-');
+  const rawStore = openOkxKoruStore(dir, () => nowMs);
+  let failPutBarrierForA = false;
+  const wrappedStore: ReturnType<typeof openOkxKoruStore> = {
+    ...rawStore,
+    putAccountSettledBarrier(uid, barrier) {
+      if (failPutBarrierForA && uid === uidA) {
+        failPutBarrierForA = false;
+        throw new Error('simulated putAccountSettledBarrier disk IO failure');
+      }
+      return rawStore.putAccountSettledBarrier(uid, barrier);
+    },
+  };
+
+  const fake = new FakeOkxKoru(nowMs, {
+    extraAccounts: [
+      { uid: uidA, ...credsA, posMode: 'net_mode' },
+      { uid: uidB, ...credsB, posMode: 'net_mode' },
+    ],
+  });
+  configureStandardMarket(fake);
+
+  const engine = createOkxKoruEngine({
+    dataDir: dir,
+    store: wrappedStore,
+    fetchImpl: (u, i) => fake.fetch(u, i),
+    now: () => fake.clock,
+    handoffReadGapMs: 10,
+    sleep: async ms => { fake.clock += ms; },
+  });
+  t.after(() => { engine.close(); rawStore.close(); removeTempDir(dir); });
+
+  const idA = (await engine.addPoolAccount({ kind: 'dedicated', label: 'LB-Fault-A', ...credsA }, signal())).account.accountId;
+  const idB = (await engine.addPoolAccount({ kind: 'dedicated', label: 'LB-Healthy-B', ...credsB }, signal())).account.accountId;
+  await engine.refreshMarket(signal());
+
+  // 仅对 A 下单，订单终态入账后在 putAccountSettledBarrier 抛错 -> 触发 ledgerBlocked 且 listUnresolvedOrders() 为空！
+  const prevA = await engine.previewOpen({
+    totalNotionalUsd: 8_000,
+    sliceEwyNotionalUsd: 6_000,
+    accountIds: [idA],
+    sliceIntervalSec: 0,
+  }, signal());
+  failPutBarrierForA = true;
+  await assert.rejects(
+    () => engine.executeOpen({ previewId: prevA.previewId }, 'req-t10-open-a', 'sess-1', signal()),
+    (err: unknown) => err instanceof ContractError && err.status === 500 && err.code === 'ledger_blocked',
+  );
+
+  assert.equal(rawStore.listUnresolvedOrders().length, 0, '前置条件：订单已达终态，listUnresolvedOrders() 必须为空');
+  assert.equal(engine.stateView().ledgerBlocked, true);
+  assert.ok(rawStore.getLedgerState().ledgerBlockedUids?.includes(uidA), '持久化 ledgerBlockedUids 须精确记录受阻 UID A');
+
+  // 对无关健康账户 B 执行 handoff -> 绝对不得清除全局 ledgerBlocked / memoryLedgerBlocked！
+  await engine.handoff({ mode: 'flat_confirm', accountId: idB }, 'req-t10-ho-b', 'sess-1', signal());
+  assert.equal(engine.stateView().ledgerBlocked, true, '对无关健康号 B 执行 handoff 绝不可清除故障号 A 的 ledgerBlocked');
+  await assert.rejects(
+    () => engine.previewOpen({ totalNotionalUsd: 8_000, sliceEwyNotionalUsd: 6_000 }, signal()),
+    (err: unknown) => err instanceof ContractError && err.status === 409 && err.code === 'ledger_blocked',
+    '健康号 B handoff 后仍须持续阻断新开仓',
+  );
+
+  // 对真正故障账户 A 执行 L233 handoff（sync_remote）-> 核实后全局 ledgerBlocked 与 memoryLedgerBlocked 同步解除
+  await engine.handoff({ mode: 'sync_remote', accountId: idA }, 'req-t10-ho-a', 'sess-1', signal());
+  assert.equal(engine.stateView().ledgerBlocked, false, '核实交接故障号 A 后全局 ledgerBlocked 应解除');
+  assert.deepEqual(rawStore.getLedgerState().ledgerBlockedUids, []);
+  const prevAfter = await engine.previewOpen({
+    totalNotionalUsd: 8_000,
+    sliceEwyNotionalUsd: 6_000,
+    accountIds: [idB],
+    sliceIntervalSec: 0,
+  }, signal());
+  assert.ok(prevAfter.previewId, '解除 ledgerBlocked 后应恢复正常预演');
+});
+
+test('T11 [BE-P1-1 / FE-P1-4 / BE-P2-2]：一期 native 首单崩溃与 ledgerBlocked 保留真实来源、虚拟 slot-native 可编辑、孤儿行只读与无 activeTokenUid 全标', async t => {
+  const nowMs = Date.UTC(2026, 11, 22, 16, 0, 0);
+  const uidNative = makeUid(111, 1);
+  const credsNative = makeCreds('t11-nat');
+
+  // 11A. 一期 native 模式（pool_accounts 为空）：首单未入仓即崩溃 -> 重启恢复保留 accountSource='native' / slot-native，不误标 dedicated；
+  //      且直接对虚拟 slot-native 调用 updatePoolAccount 成功物化更新（不抛 409 account_not_found）
+  {
+    const dir = makeTempDir('tp-okx-pool-t11a-');
+    const fake = new FakeOkxKoru(nowMs, {
+      extraAccounts: [{ uid: uidNative, ...credsNative, posMode: 'net_mode' }],
+    });
+    configureStandardMarket(fake);
+
+    const nativeOpt = () => ({
+      credentials: { ...credsNative },
+      uid: uidNative,
+      accountMode: 'cross' as const,
+      savedAt: new Date(nowMs).toISOString(),
+    });
+
+    const e1 = createOkxKoruEngine({
+      dataDir: dir,
+      fetchImpl: (u, i) => fake.fetch(u, i),
+      now: () => fake.clock,
+      nativeOkxAccount: nativeOpt,
+      sleep: async ms => { fake.clock += ms; },
+    });
+    const cfg0 = e1.stateView().config;
+    e1.saveConfig({ expectedRevision: cfg0.revision, config: { accountSource: 'native' } }, 'req-t11a-cfg', 'sess-1');
+    const virtualRow = findPoolRow(e1, 'slot-native');
+    assert.equal(virtualRow.canEdit, true, '有效虚拟 slot-native 行必须标记 canEdit=true');
+    assert.equal(virtualRow.editBlockedReason, null);
+    e1.close();
+
+    // 注入首单 sending 崩溃（无 account_positions 行，且订单 JSON 中故意省略 bindingUid 顺带验证 BE-P2-2）
+    const stCrash = openOkxKoruStore(dir, () => fake.clock);
+    const jobHex = '1122aabbccdd01';
+    const jobId = `okj-${jobHex}`;
+    const clOrdId = formatOkxKoruClOrdId(jobHex, 'mo', 0, 0);
+    stCrash.upsertJob({
+      id: jobId,
+      requestId: 'req-t11a-crash',
+      action: 'open',
+      status: 'running',
+      bindingUid: uidNative,
+      totalTargetEwyQty: '60',
+      completedEwyQty: '0',
+      completedKoruQty: '0',
+      plannedSlices: 1,
+      completedSlices: 0,
+      repostCount: 0,
+      hedgeRetryCount: 0,
+      stopRequested: false,
+      stopReason: null,
+      errorMessage: null,
+      summary: 'native 首单崩溃',
+      orders: [{
+        clOrdId,
+        jobId,
+        bindingUid: uidNative,
+        batchIndex: 0,
+        role: 'mo',
+        instId: OKX_EWY_INST_ID,
+        side: 'buy',
+        posSide: 'net',
+        ordType: 'post_only',
+        reduceOnly: false,
+        requestedPx: '100.00',
+        requestedSz: '60',
+        remoteOrdId: null,
+        status: 'sending',
+        filledSz: '0',
+        bookedFilledSz: '0',
+        bookedFee: '0',
+        hedgedEwySz: '0',
+        avgPx: null,
+        fee: '0',
+        cancelSource: null,
+        errorCode: null,
+        errorMessage: null,
+        fillsByTradeId: {},
+        notFoundChecks: 0,
+        firstNotFoundAt: null,
+        lastNotFoundAt: null,
+        sentAt: nowMs - 3_000,
+        exchangeUpdatedAt: null,
+        createdAt: nowMs - 4_000,
+        updatedAt: nowMs - 3_000,
+      }],
+      createdAt: nowMs - 4_000,
+      updatedAt: nowMs - 3_000,
+      finishedAt: null,
+    });
+    // 模拟历史库：orders.uid 列有值但 json 内缺少 bindingUid -> BE-P2-2 须由 uid 列补齐
+    const rawOrderJson = JSON.parse(
+      (stCrash.db.prepare('SELECT json FROM orders WHERE cl_ord_id = ?').get(clOrdId) as { json: string }).json,
+    ) as Record<string, unknown>;
+    delete rawOrderJson.bindingUid;
+    stCrash.db.prepare('UPDATE orders SET json = ? WHERE cl_ord_id = ?').run(JSON.stringify(rawOrderJson), clOrdId);
+    assert.equal(stCrash.getOrder(clOrdId)?.bindingUid, uidNative, 'BE-P2-2: getOrder 须从 uid 列回填 bindingUid');
+    assert.equal(stCrash.listOrdersForJob(jobId)[0]?.bindingUid, uidNative, 'BE-P2-2: listOrdersForJob 须从 uid 列回填 bindingUid');
+    assert.equal(stCrash.getJob(jobId)?.orders[0]?.bindingUid, uidNative, 'BE-P2-2: loadOrdersByJobs 须从 uid 列回填 bindingUid');
+    stCrash.close();
+
+    // 重启恢复：account_positions 须精确记录 accountId='slot-native'、accountSource='native'（绝非 dedicated）
+    const e2 = createOkxKoruEngine({
+      dataDir: dir,
+      fetchImpl: (u, i) => fake.fetch(u, i),
+      now: () => fake.clock,
+      nativeOkxAccount: nativeOpt,
+      handoffReadGapMs: 10,
+      sleep: async ms => { fake.clock += ms; },
+    });
+    const verifyStore = openOkxKoruStore(dir, () => fake.clock);
+    t.after(() => { verifyStore.close(); e2.close(); removeTempDir(dir); });
+    const recoveredAp = verifyStore.getAccountPosition(uidNative);
+    assert.ok(recoveredAp);
+    assert.equal(recoveredAp.accountId, 'slot-native', 'native 首单崩溃恢复不得错标为 dedicated');
+    assert.equal(recoveredAp.accountSource, 'native', 'native 首单崩溃恢复必须保留 accountSource=native');
+    assert.equal(recoveredAp.position.accountSource, 'native');
+    assert.equal(recoveredAp.position.status, 'attention');
+
+    // 先 handoff 解除 attention，再直接对虚拟 slot-native 调 updatePoolAccount -> 自动物化落库并成功更新
+    await e2.handoff({ mode: 'flat_confirm', accountId: 'slot-native' }, 'req-t11a-ho', 'sess-1', signal());
+    const updated = await e2.updatePoolAccount(
+      { accountId: 'slot-native', label: 'Native-Materialized', enabled: false, maxEwySharesOverride: 700 },
+      'req-t11a-upd',
+      'sess-1',
+    );
+    assert.equal(updated.account.accountId, 'slot-native');
+    assert.equal(updated.account.label, 'Native-Materialized');
+    assert.equal(updated.account.enabled, false);
+    assert.equal(updated.account.maxEwySharesOverride, 700);
+    assert.equal(verifyStore.getPoolAccount('slot-native')?.kind, 'native');
+  }
+
+  // 11B. 一期 native 模式发单后写盘失败触发 triggerLedgerBlocked -> 保留 native 来源；孤儿残仓行标记 canEdit: false
+  {
+    const dir = makeTempDir('tp-okx-pool-t11b-');
+    const rawStore = openOkxKoruStore(dir, () => nowMs);
+    let failAcceptedOnce = true;
+    const wrappedStore: ReturnType<typeof openOkxKoruStore> = {
+      ...rawStore,
+      recordOrderProgress(order, job, ledger, ap) {
+        if (failAcceptedOnce && order.status === 'working' && order.remoteOrdId !== null) {
+          failAcceptedOnce = false;
+          throw new Error('simulated native first-order write fail');
+        }
+        return rawStore.recordOrderProgress(order, job, ledger, ap);
+      },
+    };
+    const fake = new FakeOkxKoru(nowMs, {
+      extraAccounts: [{ uid: uidNative, ...credsNative, posMode: 'net_mode' }],
+    });
+    configureStandardMarket(fake);
+    let nativeSnap: { credentials: typeof credsNative; uid: string; accountMode: 'cross'; savedAt: string } | null = {
+      credentials: { ...credsNative },
+      uid: uidNative,
+      accountMode: 'cross',
+      savedAt: new Date(nowMs).toISOString(),
+    };
+    const eng = createOkxKoruEngine({
+      dataDir: dir,
+      store: wrappedStore,
+      fetchImpl: (u, i) => fake.fetch(u, i),
+      now: () => fake.clock,
+      nativeOkxAccount: () => nativeSnap,
+      sleep: async ms => { fake.clock += ms; },
+    });
+    t.after(() => { eng.close(); rawStore.close(); removeTempDir(dir); });
+
+    const cfg0 = eng.stateView().config;
+    eng.saveConfig({ expectedRevision: cfg0.revision, config: { accountSource: 'native' } }, 'req-t11b-cfg', 'sess-1');
+    await eng.refreshMarket(signal());
+    const prev = await eng.previewOpen({ totalNotionalUsd: 8_000, sliceEwyNotionalUsd: 6_000, sliceIntervalSec: 0 }, signal());
+    await assert.rejects(
+      () => eng.executeOpen({ previewId: prev.previewId }, 'req-t11b-open', 'sess-1', signal()),
+      (err: unknown) => err instanceof ContractError && err.status === 500 && err.code === 'ledger_blocked',
+    );
+    const apAfter = rawStore.getAccountPosition(uidNative);
+    assert.equal(apAfter?.accountSource, 'native', 'triggerLedgerBlocked 对一期 native 首单不得误标 dedicated');
+    assert.equal(apAfter?.accountId, 'slot-native');
+
+    // 外部移出 native 凭据后，该非平残仓在 pool.accounts 中变为孤儿行 -> canEdit 必须为 false 且含 editBlockedReason
+    nativeSnap = null;
+    const orphanRow = eng.stateView().pool?.accounts.find(a => a.accountId === 'slot-native' || a.accountId.startsWith('orphan-'));
+    assert.ok(orphanRow, '凭据移出后仍须保留孤儿残仓行防 L205 失明');
+    assert.equal(orphanRow.canEdit, false, '无凭据孤儿残仓行必须标 canEdit=false');
+    assert.ok(orphanRow.editBlockedReason && orphanRow.editBlockedReason.length > 0);
+  }
+
+  // 11C. 多号任务崩溃缺失 activeTokenUid -> fail-closed 标全 participantUids 转 attention
+  {
+    const uidA = makeUid(113, 1);
+    const uidB = makeUid(113, 2);
+    const credsA = makeCreds('t11c-a');
+    const credsB = makeCreds('t11c-b');
+    const dir = makeTempDir('tp-okx-pool-t11c-');
+    const fake = new FakeOkxKoru(nowMs, {
+      extraAccounts: [
+        { uid: uidA, ...credsA, posMode: 'net_mode' },
+        { uid: uidB, ...credsB, posMode: 'net_mode' },
+      ],
+    });
+    configureStandardMarket(fake);
+    const e1 = createOkxKoruEngine({
+      dataDir: dir,
+      fetchImpl: (u, i) => fake.fetch(u, i),
+      now: () => fake.clock,
+      sleep: async ms => { fake.clock += ms; },
+    });
+    const idA = (await e1.addPoolAccount({ kind: 'dedicated', label: 'NoTok-A', ...credsA }, signal())).account.accountId;
+    const idB = (await e1.addPoolAccount({ kind: 'dedicated', label: 'NoTok-B', ...credsB }, signal())).account.accountId;
+    e1.close();
+
+    const st = openOkxKoruStore(dir, () => fake.clock);
+    st.upsertJob({
+      id: 'okj-112233445566ff',
+      requestId: 'req-t11c-crash',
+      action: 'open',
+      status: 'running',
+      bindingUid: uidA,
+      scope: 'pool',
+      participatingAccountCount: 2,
+      participantUids: [uidA, uidB],
+      activeTokenUid: null,
+      totalTargetEwyQty: '120',
+      completedEwyQty: '0',
+      completedKoruQty: '0',
+      plannedSlices: 2,
+      completedSlices: 0,
+      repostCount: 0,
+      hedgeRetryCount: 0,
+      stopRequested: false,
+      stopReason: null,
+      errorMessage: null,
+      summary: '缺失 activeTokenUid 崩溃任务',
+      orders: [],
+      createdAt: nowMs - 5_000,
+      updatedAt: nowMs - 4_000,
+      finishedAt: null,
+    });
+    st.close();
+
+    const e2 = createOkxKoruEngine({
+      dataDir: dir,
+      fetchImpl: (u, i) => fake.fetch(u, i),
+      now: () => fake.clock,
+      sleep: async ms => { fake.clock += ms; },
+    });
+    t.after(() => { e2.close(); removeTempDir(dir); });
+    assert.equal(findPoolRow(e2, idA).positionStatus, 'attention', '缺失 activeTokenUid 时须 fail-closed 标记所有 participantUids (A)');
+    assert.equal(findPoolRow(e2, idB).positionStatus, 'attention', '缺失 activeTokenUid 时须 fail-closed 标记所有 participantUids (B)');
+  }
+});
+
+test('T12 [BE-P1-2]：isolate_faulty 故障隔离承接剩余批次时触发单账户 L205 配额上限并移出轮转，绝不突破单号配额', async t => {
+  const nowMs = Date.UTC(2026, 11, 22, 16, 0, 0);
+  const uidA = makeUid(121, 1);
+  const uidB = makeUid(121, 2);
+  const uidC = makeUid(121, 3);
+  const credsA = makeCreds('t12-a');
+  const credsB = makeCreds('t12-b');
+  const credsC = makeCreds('t12-c');
+
+  // 模拟真实按账户配额仲裁器：按实际轮转顺位确定首号(quotaA)限额 $10,000，次号(skipB)保证金跳过，末号(takeoverC)限额 $30,000
+  const maxQuotaByAccountKey = new Map<string, number>();
+  const reservedByAccountKey = new Map<string, number>();
+  let quotaAKey = '';
+  let quotaRejectedOnA = false;
+
+  const h = createPoolHarness(t, {
+    prefix: 'tp-okx-pool-t12-',
+    nowMs,
+    extraAccounts: [
+      { uid: uidA, ...credsA, posMode: 'net_mode' },
+      { uid: uidB, ...credsB, posMode: 'net_mode' },
+      { uid: uidC, ...credsC, posMode: 'net_mode' },
+    ],
+    engineOverrides: {
+      checkL205Quota(input) {
+        const cap = maxQuotaByAccountKey.get(input.accountKey) ?? Infinity;
+        const cur = reservedByAccountKey.get(input.accountKey) ?? 0;
+        if (cur + input.additionalNotionalUsd > cap) {
+          if (input.accountKey === quotaAKey) quotaRejectedOnA = true;
+          throw new ContractError(409, 'l205_quota_exceeded', `账户 ${input.accountKey} 超出 L205 配额上限 $${cap}`);
+        }
+        reservedByAccountKey.set(input.accountKey, cur + input.additionalNotionalUsd);
+        return () => {
+          const prev = reservedByAccountKey.get(input.accountKey) ?? 0;
+          reservedByAccountKey.set(input.accountKey, Math.max(0, prev - input.additionalNotionalUsd));
+        };
+      },
+    },
+  });
+
+  const cfg0 = h.engine.stateView().config;
+  h.engine.saveConfig({
+    expectedRevision: cfg0.revision,
+    config: { poolFaultPolicy: 'isolate_faulty', minAccountAvailMarginUsd: 50_000 },
+  }, 'req-t12-cfg', 'sess-1');
+
+  const added = [
+    { uid: uidA, id: (await h.engine.addPoolAccount({ kind: 'dedicated', label: 'Quota-1', ...credsA }, signal())).account.accountId },
+    { uid: uidB, id: (await h.engine.addPoolAccount({ kind: 'dedicated', label: 'Quota-2', ...credsB }, signal())).account.accountId },
+    { uid: uidC, id: (await h.engine.addPoolAccount({ kind: 'dedicated', label: 'Quota-3', ...credsC }, signal())).account.accountId },
+  ];
+  // 按 accountId 字典序对齐确定性轮转顺位：[0]=先得令牌且限额 $10k，[1]=保证金跳过，[2]=限额 $30k 承接剩余批次
+  added.sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
+  const [slotA, slotB, slotC] = [added[0]!, added[1]!, added[2]!];
+  quotaAKey = `okx:${slotA.uid}`;
+  maxQuotaByAccountKey.set(`okx:${slotA.uid}`, 10_000);
+  maxQuotaByAccountKey.set(`okx:${slotB.uid}`, 30_000);
+  maxQuotaByAccountKey.set(`okx:${slotC.uid}`, 30_000);
+  await h.engine.refreshMarket(signal());
+
+  const prev = await h.engine.previewOpen({
+    totalNotionalUsd: 24_000, // 180 EWY -> 3 批 × 60 EWY ($6k EWY + $2k KORU = $8k/批)，3 户各分摊 $8,000
+    sliceEwyNotionalUsd: 6_000,
+    sliceIntervalSec: 0,
+  }, signal());
+  assert.equal(prev.plannedSlices, 3);
+
+  // 预览通过后压低 slotB 可用保证金触发 marginSkipped；第 3 批按水位+lastTokenAt 必先选中 slotA，命中 L205 $10k 上限移出，最终由 slotC 承接完成！
+  h.fake.getAccount(slotB.uid)!.availUsdt = '10000';
+  const res = await h.engine.executeOpen({ previewId: prev.previewId }, 'req-t12-open', 'sess-1', signal());
+  assert.equal(res.job.status, 'completed');
+  assert.equal(quotaRejectedOnA, true, 'A 承接额外批次时必须触发增量 checkL205Quota 校验并被 409 拦截');
+  assert.equal(cmp(findPoolRow(h.engine, slotA.id).ewyQty, '60'), 0, 'A 须严格封顶在 $8,000（60 EWY），绝不突破 $10,000 单号 L205 配额');
+  assert.equal(cmp(findPoolRow(h.engine, slotB.id).ewyQty, '0'), 0, 'B 因可用保证金不足跳过');
+  assert.equal(cmp(findPoolRow(h.engine, slotC.id).ewyQty, '120'), 0, 'A 达 L205 配额移出后由 C 承接完成剩余批次');
+  assert.equal(reservedByAccountKey.get(`okx:${slotA.uid}`), 0, '任务结束 finally 须释放所有已预留配额');
+  assert.equal(reservedByAccountKey.get(`okx:${slotC.uid}`), 0, '任务结束 finally 须释放所有已预留配额');
+
+  // 12B. isolate_faulty 真实故障隔离承接剩余批次触发单号 L205 配额上限（2 户池：A 限额 $10,000、B 第 1 批对冲失败隔离 -> A 承接剩余 30 EWY 触发增量配额拒接并安全停批）
+  {
+    const uidF1 = makeUid(122, 1);
+    const uidF2 = makeUid(122, 2);
+    const credsF1 = makeCreds('t12b-1');
+    const credsF2 = makeCreds('t12b-2');
+    const resMap = new Map<string, number>();
+    let rejectedF1 = false;
+    const h2 = createPoolHarness(t, {
+      prefix: 'tp-okx-pool-t12b-',
+      nowMs,
+      extraAccounts: [
+        { uid: uidF1, ...credsF1, posMode: 'net_mode' },
+        { uid: uidF2, ...credsF2, posMode: 'net_mode' },
+      ],
+      engineOverrides: {
+        checkL205Quota(input) {
+          const cap = input.accountKey === `okx:${uidF1}` ? 10_000 : 30_000;
+          const cur = resMap.get(input.accountKey) ?? 0;
+          if (cur + input.additionalNotionalUsd > cap) {
+            if (input.accountKey === `okx:${uidF1}`) rejectedF1 = true;
+            throw new ContractError(409, 'l205_quota_exceeded', `超出配额 $${cap}`);
+          }
+          resMap.set(input.accountKey, cur + input.additionalNotionalUsd);
+          return () => {
+            resMap.set(input.accountKey, Math.max(0, (resMap.get(input.accountKey) ?? 0) - input.additionalNotionalUsd));
+          };
+        },
+      },
+    });
+    const cfgF = h2.engine.stateView().config;
+    h2.engine.saveConfig({ expectedRevision: cfgF.revision, config: { poolFaultPolicy: 'isolate_faulty' } }, 'req-t12b-cfg', 'sess-1');
+    const rF1 = await h2.engine.addPoolAccount({ kind: 'dedicated', label: 'IsoQ-A', ...credsF1 }, signal());
+    const rF2 = await h2.engine.addPoolAccount({ kind: 'dedicated', label: 'IsoQ-B', ...credsF2 }, signal());
+    h2.fake.getAccount(uidF2)!.failNextKoruIoc = 5;
+    await h2.engine.refreshMarket(signal());
+
+    // 总 $16,000（120 EWY），单批 30 EWY（$4,000/批，4 批）：预览 F1=60($8k), F2=60($8k)；
+    // 运行中 F2 第 1 批对冲失败转 attention 隔离（完成 30 EWY），F1 完成自身 60 EWY($8k) 后欲承接剩余 30 EWY($4k) -> 合计 $12k > $10k 被拒！
+    const prev2 = await h2.engine.previewOpen({
+      totalNotionalUsd: 16_000,
+      sliceEwyNotionalUsd: 3_000,
+      sliceIntervalSec: 0,
+    }, signal());
+    const res2 = await h2.engine.executeOpen({ previewId: prev2.previewId }, 'req-t12b-open', 'sess-1', signal());
+    assert.equal(rejectedF1, true, 'isolate_faulty 隔离 F2 后 F1 承接剩余批次必须命中单号 L205 配额上限');
+    assert.equal(cmp(findPoolRow(h2.engine, rF1.account.accountId).ewyQty, '60'), 0, 'F1 须停在 60 EWY（$8,000 <= $10,000）');
+    assert.equal(findPoolRow(h2.engine, rF2.account.accountId).positionStatus, 'attention');
+    assert.match(res2.job.stopReason ?? '', /L205|配额/);
+    assert.equal(resMap.get(`okx:${uidF1}`), 0);
+    assert.equal(resMap.get(`okx:${uidF2}`), 0);
+  }
+});
+
+test('T13 [BE-P1-3 / BE-P1-4]：pause_all 自动调仓先健康后失配竞态与手动入口拦截 add_long_ewy 放行减多，及 previewRebalance 刷新 positionRevision', async t => {
+  const closeWindowUtc = Date.UTC(2026, 11, 23, 20, 40, 0);
+
+  // 13A. pause_all 自动调仓：A（健康 add_long_ewy，排首位）先评估通过，B（排第二位）远端失配转 attention -> 必须阻断 A 的加多零发单！
+  {
+    const uidA = makeUid(131, 1);
+    const uidB = makeUid(131, 2);
+    const credsA = makeCreds('t13a-a');
+    const credsB = makeCreds('t13a-b');
+    const h = createPoolHarness(t, {
+      prefix: 'tp-okx-pool-t13a-',
+      nowMs: closeWindowUtc,
+      extraAccounts: [
+        { uid: uidA, ...credsA, posMode: 'net_mode', ewyLong: '100', ewyAvgPx: '100.00', koruShort: '100', koruAvgPx: '50.000' },
+        { uid: uidB, ...credsB, posMode: 'net_mode', ewyLong: '100', ewyAvgPx: '100.00', koruShort: '100', koruAvgPx: '50.000' },
+      ],
+    });
+    const idA = (await h.engine.addPoolAccount({ kind: 'dedicated', label: 'Race-A', ...credsA }, signal())).account.accountId;
+    const idB = (await h.engine.addPoolAccount({ kind: 'dedicated', label: 'Race-B', ...credsB }, signal())).account.accountId;
+    await h.engine.refreshMarket(signal());
+    await h.engine.handoff({ mode: 'sync_remote', accountId: idA }, 'req-t13a-sa', 'sess-1', signal());
+    await h.engine.handoff({ mode: 'sync_remote', accountId: idB }, 'req-t13a-sb', 'sess-1', signal());
+
+    // 让 accountId 排在后面的账户远端实仓失配（不管随机 acc-xxxx 字典序，按 account_positions 顺序取后一个制造失配）
+    const orderedIds = [idA, idB].sort();
+    const firstUid = orderedIds[0] === idA ? uidA : uidB;
+    const secondUid = orderedIds[1] === idA ? uidA : uidB;
+    h.fake.getAccount(secondUid)!.setPosition(OKX_EWY_INST_ID, 'long', '40', '100.00'); // 本地 100 vs 远端 40 严重失配
+
+    const cfg0 = h.engine.stateView().config;
+    h.engine.saveConfig({
+      expectedRevision: cfg0.revision,
+      config: { autoRebalanceEnabled: true, poolFaultPolicy: 'pause_all' },
+    }, 'req-t13a-cfg', 'sess-1');
+
+    const ordersBefore = h.fake.count('POST /api/v5/trade/order');
+    await h.engine.evaluateAutoRebalance(signal());
+    assert.equal(h.fake.count('POST /api/v5/trade/order'), ordersBefore, 'pause_all 下同轮后号失配必须阻断先号 add_long_ewy 零发单');
+    assert.equal(findPoolRow(h.engine, orderedIds[1]!).positionStatus, 'attention');
+    assert.equal(findPoolRow(h.engine, orderedIds[0]!).positionStatus, 'open');
+    assert.equal(cmp(findPoolRow(h.engine, orderedIds[0]!).ewyQty, '100'), 0);
+
+    // 13B. 手动 previewRebalance 在 pause_all + attention 下对 add_long_ewy 抛 409 pool_paused_by_fault
+    await assert.rejects(
+      () => h.engine.previewRebalance({ accountId: orderedIds[0]! }, signal()),
+      (err: unknown) => err instanceof ContractError && err.status === 409 && err.code === 'pool_paused_by_fault',
+      'pause_all 存在 attention 账户时手动 previewRebalance(add_long_ewy) 必须抛 409 pool_paused_by_fault',
+    );
+    assert.ok(firstUid);
+  }
+
+  // 13C. 手动 executeRebalance 拦截预览后新出现的 pause_all+attention；且 BE-P1-4：previewRebalance 循环中 B 失配抬高 positionRevision 时，A 的合法减多预览仍能成功提交！
+  {
+    const uidA = makeUid(132, 1);
+    const uidB = makeUid(132, 2);
+    const credsA = makeCreds('t13c-a');
+    const credsB = makeCreds('t13c-b');
+    const h = createPoolHarness(t, {
+      prefix: 'tp-okx-pool-t13c-',
+      nowMs: closeWindowUtc,
+      extraAccounts: [
+        // A: 200 EWY / 100 KORU -> 减多 50（L084 放行）；B: 100 EWY / 100 KORU -> 远端失配在预览循环中转 attention 抬高 revision
+        { uid: uidA, ...credsA, posMode: 'net_mode', ewyLong: '200', ewyAvgPx: '100.00', koruShort: '100', koruAvgPx: '50.000' },
+        { uid: uidB, ...credsB, posMode: 'net_mode', ewyLong: '100', ewyAvgPx: '100.00', koruShort: '100', koruAvgPx: '50.000' },
+      ],
+    });
+    const idA = (await h.engine.addPoolAccount({ kind: 'dedicated', label: 'Rev-Reduce-A', ...credsA }, signal())).account.accountId;
+    const idB = (await h.engine.addPoolAccount({ kind: 'dedicated', label: 'Rev-Mismatch-B', ...credsB }, signal())).account.accountId;
+    await h.engine.refreshMarket(signal());
+    await h.engine.handoff({ mode: 'sync_remote', accountId: idA }, 'req-t13c-sa', 'sess-1', signal());
+    await h.engine.handoff({ mode: 'sync_remote', accountId: idB }, 'req-t13c-sb', 'sess-1', signal());
+
+    // 先测 executeRebalance 拦截：B 当前正常且为 add_long_ewy，先预览 B，随后给 A 制造 attention -> 提交 B 必抛 409 pool_paused_by_fault
+    const addPrevB = await h.engine.previewRebalance({ accountId: idB }, signal());
+    assert.equal(addPrevB.direction, 'add_long_ewy');
+    // 借远端失配让 B 在全池 previewRebalance 中转 attention（同时抬高 aggregate positionRevision），而 A 为合法 reduce_long_ewy
+    h.fake.getAccount(uidB)!.setPosition(OKX_EWY_INST_ID, 'long', '40', '100.00');
+    const revBeforePreview = h.engine.stateView().position.revision;
+    const poolReducePrev = await h.engine.previewRebalance({}, signal());
+    const revAfterPreview = h.engine.stateView().position.revision;
+    assert.ok(revAfterPreview > revBeforePreview, '前置条件：B 失配转 attention 须抬高聚合 positionRevision');
+    assert.equal(poolReducePrev.positionRevision, revAfterPreview, 'BE-P1-4：previewRebalance 须刷新最终 positionRevision');
+    assert.equal(poolReducePrev.direction, 'reduce_long_ewy');
+
+    // 旧 addPrevB 在 pause_all + B attention 下提交 -> 必抛 409 pool_paused_by_fault
+    await assert.rejects(
+      () => h.engine.executeRebalance({ previewId: addPrevB.previewId }, 'req-t13c-exec-add-blk', 'sess-1', signal()),
+      (err: unknown) => err instanceof ContractError && err.status === 409 && err.code === 'pool_paused_by_fault',
+      'pause_all 下 executeRebalance(add_long_ewy) 必须抛 409 pool_paused_by_fault',
+    );
+
+    // 提交包含最新 positionRevision 的 A 合法减多预览 -> L084 放行成功，绝不误抛 preview_stale！
+    const reduceExec = await h.engine.executeRebalance(
+      { previewId: poolReducePrev.previewId },
+      'req-t13c-exec-red-ok',
+      'sess-1',
+      signal(),
+    );
+    assert.equal(reduceExec.job.status, 'completed');
+    assert.equal(cmp(findPoolRow(h.engine, idA).ewyQty, '150'), 0, 'A 合法减多预览必须顺利提交并减至 150 股');
+  }
+});
+
+test('T14 [BE-P1-5]：多账户 rebalance 预览仅 A 跨 950，执行前行情致 B 新增跨 950 或 A 扩大跨档股数均抛 409 preview_stale 零发单', async t => {
+  const closeWindowUtc = Date.UTC(2026, 11, 23, 20, 40, 0);
+  const uidA = makeUid(141, 1);
+  const uidB = makeUid(141, 2);
+  const credsA = makeCreds('t14-a');
+  const credsB = makeCreds('t14-b');
+
+  const h = createPoolHarness(t, {
+    prefix: 'tp-okx-pool-t14-',
+    nowMs: closeWindowUtc,
+    extraAccounts: [
+      // A: 935 EWY / 640 KORU @ 50 => 目标 960 股（预览跨 950）
+      // B: 900 EWY / 620 KORU @ 50 => 目标 930 股（预览不跨 950）；当 KORU 涨至 52 => B 目标 967.2 股（新跨 950！）
+      { uid: uidA, ...credsA, posMode: 'net_mode', ewyLong: '935', ewyAvgPx: '100.00', koruShort: '640', koruAvgPx: '50.000', equityUsd: '300000', availUsdt: '200000' },
+      { uid: uidB, ...credsB, posMode: 'net_mode', ewyLong: '900', ewyAvgPx: '100.00', koruShort: '620', koruAvgPx: '50.000', equityUsd: '300000', availUsdt: '200000' },
+    ],
+  });
+  const cfg0 = h.engine.stateView().config;
+  h.engine.saveConfig({
+    expectedRevision: cfg0.revision,
+    config: { rebalanceBlockAboveTierLine: false },
+  }, 'req-t14-cfg', 'sess-1');
+
+  const idA = (await h.engine.addPoolAccount({ kind: 'dedicated', label: 'Cross-A', ...credsA }, signal())).account.accountId;
+  const idB = (await h.engine.addPoolAccount({ kind: 'dedicated', label: 'Safe-B', ...credsB }, signal())).account.accountId;
+  await h.engine.refreshMarket(signal());
+  await h.engine.handoff({ mode: 'sync_remote', accountId: idA }, 'req-t14-sa', 'sess-1', signal());
+  await h.engine.handoff({ mode: 'sync_remote', accountId: idB }, 'req-t14-sb', 'sess-1', signal());
+
+  // 14A. 预览仅披露 A 跨 950，执行前 KORU 涨至 52.00 致 B 新增跨 950 -> 即使传 confirmCrossTier950=true 仍须抛 409 preview_stale 零发单
+  const prev1 = await h.engine.previewRebalance({}, signal());
+  assert.equal(prev1.tierCrossRequiresConfirm, true);
+  assert.deepEqual(prev1.tierCrossAccounts?.map(a => a.accountId), [idA], '预览仅披露 A 跨 950，不含 B');
+
+  h.fake.indexes[OKX_KORU_ULY] = { idxPx: '52.000', tsOffsetMs: -100 };
+  const ordersBefore1 = h.fake.count('POST /api/v5/trade/order');
+  await assert.rejects(
+    () => h.engine.executeRebalance({ previewId: prev1.previewId, confirmCrossTier950: true }, 'req-t14-exec-1', 'sess-1', signal()),
+    (err: unknown) => err instanceof ContractError && err.status === 409 && err.code === 'preview_stale',
+    '执行前 B 新增跨 950 必须抛 409 preview_stale，严禁借 A 的布尔标志静默跨档',
+  );
+  assert.equal(h.fake.count('POST /api/v5/trade/order'), ordersBefore1, 'preview_stale 拦截必须零发单');
+
+  // 14B. 单户 A 预览跨至 960 股，执行前 KORU 涨至 53 致 A 跨档投后扩大 -> 同样抛 409 preview_stale 零发单
+  h.fake.indexes[OKX_KORU_ULY] = { idxPx: '50.000', tsOffsetMs: -100 };
+  await h.engine.refreshMarket(signal());
+  const prevA = await h.engine.previewRebalance({ accountId: idA }, signal());
+  assert.equal(prevA.tierCrossAccounts?.[0]?.projectedEwyQty, '960');
+  h.fake.indexes[OKX_KORU_ULY] = { idxPx: '53.000', tsOffsetMs: -100 };
+  const ordersBefore2 = h.fake.count('POST /api/v5/trade/order');
+  await assert.rejects(
+    () => h.engine.executeRebalance({ previewId: prevA.previewId, confirmCrossTier950: true }, 'req-t14-exec-2', 'sess-1', signal()),
+    (err: unknown) => err instanceof ContractError && err.status === 409 && err.code === 'preview_stale',
+    '已披露跨档账户的投后股数扩大时必须抛 409 preview_stale 重新确认',
+  );
+  assert.equal(h.fake.count('POST /api/v5/trade/order'), ordersBefore2);
+});
+
+test('T15 [BE-P1-6]：assertWriter 失租阻断全部池凭据写/改/删盘；saveDedicatedAccount 跨来源 UID 冲突不脏写且写库失败自动回滚磁盘', async t => {
+  const nowMs = Date.UTC(2026, 11, 22, 16, 0, 0);
+  const uidA = makeUid(151, 1);
+  const uidB = makeUid(151, 2);
+  const uidNative = makeUid(151, 3);
+  const credsA1 = makeCreds('t15-a1');
+  const credsA2 = makeCreds('t15-a2');
+  const credsB = makeCreds('t15-b');
+  const credsNative = makeCreds('t15-nat');
+
+  // 15A. assertWriter 失租全面阻断：add / rotate / update(rename) / remove / saveDedicated / resetDedicated 均不得动盘
+  {
+    let leaseLost = false;
+    const assertWriter = () => {
+      if (leaseLost) throw new ContractError(409, 'writer_lease_lost', '唯一写者租约已失效，禁止写盘或写库');
+    };
+    const h = createPoolHarness(t, {
+      prefix: 'tp-okx-pool-t15a-',
+      nowMs,
+      extraAccounts: [
+        { uid: uidA, ...credsA1, posMode: 'net_mode' },
+        { uid: uidA, ...credsA2, posMode: 'net_mode' },
+        { uid: uidB, ...credsB, posMode: 'net_mode' },
+      ],
+      engineOverrides: { assertWriter },
+    });
+
+    const idA = (await h.engine.addPoolAccount({ kind: 'dedicated', label: 'Lease-A', ...credsA1 }, signal())).account.accountId;
+    const credFile = join(h.dir, EXDIV_OKX_ACCOUNT_FILE);
+    const snapshotBefore = readFileSync(credFile, 'utf8');
+
+    leaseLost = true;
+    const isLeaseErr = (err: unknown) => err instanceof ContractError && err.code === 'writer_lease_lost';
+    await assert.rejects(() => h.engine.addPoolAccount({ kind: 'dedicated', label: 'Lease-B', ...credsB }, signal()), isLeaseErr);
+    await assert.rejects(() => h.engine.rotatePoolAccountCredentials({ accountId: idA, ...credsA2 }, signal()), isLeaseErr);
+    await assert.rejects(() => h.engine.updatePoolAccount({ accountId: idA, label: 'Lease-A-New' }, 'req-t15a-upd', 'sess-1'), isLeaseErr);
+    await assert.rejects(() => h.engine.removePoolAccount({ accountId: idA }, 'req-t15a-rem', 'sess-1'), isLeaseErr);
+    await assert.rejects(() => h.engine.saveDedicatedAccount(credsB, signal()), isLeaseErr);
+    assert.throws(() => h.engine.resetDedicatedAccount(), isLeaseErr);
+
+    assert.equal(existsSync(credFile), true, '失租后凭据文件不得被删除');
+    assert.equal(readFileSync(credFile, 'utf8'), snapshotBefore, '失租后凭据文件内容必须毫发无伤');
+  }
+
+  // 15B. saveDedicatedAccount 跨来源 UID 与池内 native 冲突 -> 409 duplicate_uid 且绝不脏写 exdiv-okx-account.json
+  {
+    const h = createPoolHarness(t, {
+      prefix: 'tp-okx-pool-t15b-',
+      nowMs,
+      extraAccounts: [{ uid: uidNative, ...credsNative, posMode: 'net_mode' }],
+      engineOverrides: {
+        nativeOkxAccount: () => ({
+          credentials: { ...credsNative },
+          uid: uidNative,
+          accountMode: 'cross',
+          savedAt: new Date(nowMs).toISOString(),
+        }),
+      },
+    });
+    await h.engine.addPoolAccount({ kind: 'native', label: 'Nat-In-Pool' }, signal());
+    const credFile = join(h.dir, EXDIV_OKX_ACCOUNT_FILE);
+    assert.equal(existsSync(credFile), false);
+
+    await assert.rejects(
+      () => h.engine.saveDedicatedAccount(credsNative, signal()),
+      (err: unknown) => err instanceof ContractError && err.status === 409 && err.code === 'duplicate_uid',
+      'saveDedicatedAccount 提交与池内 native 相同 UID 须抛 409 duplicate_uid',
+    );
+    assert.equal(existsSync(credFile), false, '跨来源 UID 冲突时绝不可脏写磁盘 exdiv-okx-account.json');
+  }
+
+  // 15C. saveDedicatedAccount 写库失败回滚磁盘文件；updatePoolAccount 改专户标签写库失败回滚磁盘原标签
+  {
+    const dir = makeTempDir('tp-okx-pool-t15c-');
+    const rawStore = openOkxKoruStore(dir, () => nowMs);
+    let failNextUpsert = false;
+    const wrappedStore: ReturnType<typeof openOkxKoruStore> = {
+      ...rawStore,
+      upsertPoolAccount(rec, opts) {
+        if (failNextUpsert) {
+          failNextUpsert = false;
+          throw new Error('simulated pool_accounts DB failure');
+        }
+        return rawStore.upsertPoolAccount(rec, opts);
+      },
+    };
+    const fake = new FakeOkxKoru(nowMs, {
+      extraAccounts: [{ uid: uidA, ...credsA1, posMode: 'net_mode' }],
+    });
+    configureStandardMarket(fake);
+    const eng = createOkxKoruEngine({
+      dataDir: dir,
+      store: wrappedStore,
+      fetchImpl: (u, i) => fake.fetch(u, i),
+      now: () => fake.clock,
+    });
+    t.after(() => { eng.close(); rawStore.close(); removeTempDir(dir); });
+
+    const credFile = join(dir, EXDIV_OKX_ACCOUNT_FILE);
+    failNextUpsert = true;
+    await assert.rejects(() => eng.saveDedicatedAccount(credsA1, signal()), /simulated pool_accounts DB failure/);
+    assert.equal(existsSync(credFile), false, 'saveDedicatedAccount 写库失败必须回滚删除新建的磁盘凭据文件');
+
+    // 正常添加后再测试 updatePoolAccount 改标签写库失败回滚磁盘原标签
+    fake.clock += 5_000;
+    const idA = (await eng.addPoolAccount({ kind: 'dedicated', label: 'Orig-Label', ...credsA1 }, signal())).account.accountId;
+    failNextUpsert = true;
+    await assert.rejects(
+      () => eng.updatePoolAccount({ accountId: idA, label: 'Should-Rollback' }, 'req-t15c-upd-fail', 'sess-1'),
+      /simulated pool_accounts DB failure/,
+    );
+    const diskContent = readFileSync(credFile, 'utf8');
+    assert.ok(diskContent.includes('Orig-Label'), 'updatePoolAccount 写库失败后磁盘凭据文件须恢复原标签');
+    assert.equal(diskContent.includes('Should-Rollback'), false, '写库失败的新标签不得残留在磁盘凭据文件');
+  }
+});
+
+test('T16 [FE-P1-2 / FE-P2-5 / BE-P2-1 / BE-P2-3 / BE-P2-4]：满帽 readyAccountCount=0、平仓 effectiveMaxEwyShares、批间资金费 null fail-closed、未知字段 400 与 IOC 0 成交调仓', async t => {
+  const closeWindowUtc = Date.UTC(2026, 11, 23, 20, 40, 0);
+  const uidA = makeUid(161, 1);
+  const uidB = makeUid(161, 2);
+  const credsA = makeCreds('t16-a');
+  const credsB = makeCreds('t16-b');
+
+  // 16A. readyAccountCount 排除 capped、previewClose 返回 effectiveMaxEwyShares、4 个池接口未知字段均抛 400 invalid_body
+  {
+    const h = createPoolHarness(t, {
+      prefix: 'tp-okx-pool-t16a-',
+      nowMs: closeWindowUtc,
+      extraAccounts: [
+        { uid: uidA, ...credsA, posMode: 'net_mode', ewyLong: '200', ewyAvgPx: '100.00', koruShort: '133', koruAvgPx: '50.000' },
+        { uid: uidB, ...credsB, posMode: 'net_mode', ewyLong: '300', ewyAvgPx: '100.00', koruShort: '200', koruAvgPx: '50.000' },
+      ],
+    });
+    const idA = (await h.engine.addPoolAccount({ kind: 'dedicated', label: 'Cap200-A', maxEwySharesOverride: 200, ...credsA }, signal())).account.accountId;
+    const idB = (await h.engine.addPoolAccount({ kind: 'dedicated', label: 'Cap300-B', maxEwySharesOverride: 300, ...credsB }, signal())).account.accountId;
+    await h.engine.refreshMarket(signal());
+    await h.engine.handoff({ mode: 'sync_remote', accountId: idA }, 'req-t16a-sa', 'sess-1', signal());
+    await h.engine.handoff({ mode: 'sync_remote', accountId: idB }, 'req-t16a-sb', 'sess-1', signal());
+
+    const summary = h.engine.stateView().pool!.summary;
+    assert.equal(summary.cappedAccountCount, 2, '两户均满帽时 cappedAccountCount 应为 2');
+    assert.equal(summary.readyAccountCount, 0, 'FE-P1-2：全池满帽时 readyAccountCount 必须为 0（排除 capped）');
+
+    const closePrev = await h.engine.previewClose({ fullClose: false, closeRatio: 0.5, sliceIntervalSec: 0 }, signal());
+    assert.equal(closePrev.allocations?.find(a => a.accountId === idA)?.effectiveMaxEwyShares, 200, 'FE-P2-5：平仓预演须透出单户 effectiveMaxEwyShares');
+    assert.equal(closePrev.allocations?.find(a => a.accountId === idB)?.effectiveMaxEwyShares, 300);
+
+    const isInvalidBody = (err: unknown) => err instanceof ContractError && err.status === 400 && err.code === 'invalid_body';
+    await assert.rejects(
+      () => h.engine.addPoolAccount({ kind: 'dedicated', label: 'Bad', ...credsA, extraField: 1 }, signal()),
+      isInvalidBody,
+      'addPoolAccount 未知字段须抛 400 invalid_body',
+    );
+    await assert.rejects(
+      () => h.engine.rotatePoolAccountCredentials({ accountId: idA, ...credsA, unexpected: true }, signal()),
+      isInvalidBody,
+      'rotatePoolAccountCredentials 未知字段须抛 400 invalid_body',
+    );
+    await assert.rejects(
+      () => h.engine.updatePoolAccount({ accountId: idA, label: 'Ok', hack: 1 }, 'req-t16a-unk-upd', 'sess-1'),
+      isInvalidBody,
+      'updatePoolAccount 未知字段须抛 400 invalid_body',
+    );
+    await assert.rejects(
+      () => h.engine.removePoolAccount({ accountId: idA, force: true }, 'req-t16a-unk-rem', 'sess-1'),
+      isInvalidBody,
+      'removePoolAccount 未知字段须抛 400 invalid_body',
+    );
+  }
+
+  // 16B. BE-P2-4：批间开启资金费上限且资金费接口返回空（dailyNetFundingKoruBp === null）-> fail-closed 停发剩余批次
+  {
+    const h = createPoolHarness(t, {
+      prefix: 'tp-okx-pool-t16b-',
+      nowMs: Date.UTC(2026, 11, 22, 16, 0, 0),
+      extraAccounts: [{ uid: uidA, ...credsA, posMode: 'net_mode' }],
+    });
+    const cfg0 = h.engine.stateView().config;
+    h.engine.saveConfig({ expectedRevision: cfg0.revision, config: { maxDailyFundingKoruBp: 50 } }, 'req-t16b-cfg', 'sess-1');
+    await h.engine.addPoolAccount({ kind: 'dedicated', label: 'FundNull-A', ...credsA }, signal());
+    await h.engine.refreshMarket(signal());
+
+    const prev = await h.engine.previewOpen({
+      totalNotionalUsd: 16_000, // 120 EWY -> 2 批 × 60 EWY
+      sliceEwyNotionalUsd: 6_000,
+      sliceIntervalSec: 1,
+    }, signal());
+    assert.equal(prev.plannedSlices, 2);
+
+    // 第 1 批 KORU 对冲后，公开资金费接口返回空 fundingRate -> dailyNetFundingKoruBp 变 null
+    h.fake.getAccount(uidA)!.onPlaceOrder = call => {
+      if (call.body?.instId === OKX_KORU_INST_ID) {
+        h.fake.funding[OKX_EWY_INST_ID].fundingRate = '';
+        h.fake.funding[OKX_EWY_INST_ID].nextFundingRate = '';
+      }
+      return null;
+    };
+
+    const run = await h.engine.executeOpen({ previewId: prev.previewId }, 'req-t16b-open', 'sess-1', signal());
+    assert.equal(run.job.completedSlices, 1, '批间资金费率为 null 且门控开启时必须 fail-closed 停发第 2 批');
+    assert.match(run.job.stopReason ?? '', /资金费.*不可用|fail-closed/);
+  }
+
+  // 16C. BE-P2-1：IOC 0 成交调仓不静默 completed 且不推进 lastAutoNyDate；多片加多跨切价门控停发；post_only 调仓有界重挂成功
+  {
+    const h = createPoolHarness(t, {
+      prefix: 'tp-okx-pool-t16c-',
+      nowMs: closeWindowUtc,
+      extraAccounts: [
+        { uid: uidA, ...credsA, posMode: 'net_mode', ewyLong: '100', ewyAvgPx: '100.00', koruShort: '100', koruAvgPx: '50.000' },
+      ],
+    });
+    const idA = (await h.engine.addPoolAccount({ kind: 'dedicated', label: 'IocZero-A', ...credsA }, signal())).account.accountId;
+    await h.engine.refreshMarket(signal());
+    await h.engine.handoff({ mode: 'sync_remote', accountId: idA }, 'req-t16c-sa', 'sess-1', signal());
+
+    const cfg0 = h.engine.stateView().config;
+    h.engine.saveConfig({ expectedRevision: cfg0.revision, config: { autoRebalanceEnabled: true } }, 'req-t16c-cfg', 'sess-1');
+
+    // 注入 EWY IOC 0 成交 -> 自动调仓必须标 failed 且绝不推进 lastAutoNyDate
+    h.fake.getAccount(uidA)!.iocOutcomeQueue.push({ instId: OKX_EWY_INST_ID, mode: 'zero' });
+    await h.engine.evaluateAutoRebalance(signal());
+    const stZero = h.engine.stateView();
+    assert.equal(stZero.rebalanceState.lastOutcome, 'failed', 'IOC 0 成交调仓不得静默记 completed');
+    assert.equal(stZero.rebalanceState.lastAutoNyDate, null, '0 成交调仓不得推进锁死 lastAutoNyDate');
+    assert.equal(stZero.recentJobs[0]?.status, 'failed');
+
+    // 手动 post_only 调仓遇到 1 次 postOnlyRejected 后自动有界重挂并成交
+    const fakeA = h.fake.getAccount(uidA)!;
+    fakeA.postOnlyRejectCount = 1;
+    fakeA.postOnlyRejectSCode = '51006';
+    const poPrev = await h.engine.previewRebalance({ ordType: 'post_only', accountId: idA }, signal());
+    const poRun = await h.engine.executeRebalance({ previewId: poPrev.previewId }, 'req-t16c-po', 'sess-1', signal());
+    assert.equal(poRun.job.status, 'completed', 'post_only 调仓遇到 1 次 Post-Only 被拒后须有界重挂并完成');
+    assert.ok(poRun.job.repostCount >= 1);
+    assert.equal(cmp(findPoolRow(h.engine, idA).ewyQty, '150'), 0);
+
+    // 多片 add_long_ewy 调仓在批间冷却跨越 2026-12-29 09:00 UTC+8（01:00 UTC）切价时刻 -> 停发第 2 片加多买单
+    const preCutoffMs = Date.UTC(2026, 11, 29, 0, 59, 50); // handoff 后校准到切价前 1 秒
+    const hCut = createPoolHarness(t, {
+      prefix: 'tp-okx-pool-t16d-',
+      nowMs: preCutoffMs,
+      extraAccounts: [
+        { uid: uidB, ...credsB, posMode: 'net_mode', ewyLong: '100', ewyAvgPx: '100.00', koruShort: '100', koruAvgPx: '50.000' },
+      ],
+    });
+    const cfgCut = hCut.engine.stateView().config;
+    hCut.engine.saveConfig({
+      expectedRevision: cfgCut.revision,
+      config: { rebalanceMaxOrderNotionalUsd: 2_500, rebalanceMaxSlicesPerRound: 4, sliceIntervalSec: 2 },
+    }, 'req-t16d-cfg', 'sess-1');
+    const idCut = (await hCut.engine.addPoolAccount({ kind: 'dedicated', label: 'Cutoff-Add', ...credsB }, signal())).account.accountId;
+    await hCut.engine.refreshMarket(signal());
+    await hCut.engine.handoff({ mode: 'sync_remote', accountId: idCut }, 'req-t16d-sync', 'sess-1', signal());
+    // 校准到切价前 1 秒：第 1 片正常执行，随后 2 秒批间冷却跨过 01:00:00 UTC 切价时刻
+    hCut.fake.clock = Date.UTC(2026, 11, 29, 0, 59, 59);
+    await hCut.engine.refreshMarket(signal());
+    const cutPrev = await hCut.engine.previewRebalance({ accountId: idCut }, signal());
+    assert.equal(cutPrev.plannedSlices, 2, '前置条件：需拆 2 片加多');
+    const ordersBeforeCut = hCut.fake.count('POST /api/v5/trade/order');
+    const cutRun = await hCut.engine.executeRebalance({ previewId: cutPrev.previewId }, 'req-t16d-exec', 'sess-1', signal());
+    assert.equal(hCut.fake.count('POST /api/v5/trade/order') - ordersBeforeCut, 1, '批间冷却跨切价时刻后严禁发出第 2 片加多买单');
+    assert.equal(cutRun.job.status, 'stopped');
+    assert.match(cutRun.job.stopReason ?? '', /切价/);
   }
 });

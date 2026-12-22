@@ -191,12 +191,14 @@ export function OpenPreviewBox({
 
 export function ClosePreviewBox({
   preview,
+  accountMaxEwyMap,
   busy,
   pollBlocked,
   onSubmit,
   onCancel,
 }: {
   preview: LocalOkxClosePreview;
+  accountMaxEwyMap?: ReadonlyMap<string, number>;
   busy: boolean;
   pollBlocked: boolean;
   onSubmit: () => void;
@@ -251,7 +253,15 @@ export function ClosePreviewBox({
               {allocations.map(row => {
                 const muted = Boolean(row.skippedReason) || (Number(row.closeEwyQty) <= 0 && Number(row.estCloseKoruQty) <= 0);
                 const remEwy = formatSharesRemaining(row.currentEwyQty, row.closeEwyQty);
-                const tierMeta = calcEwyTierMeta(remEwy, OKX_EWY_DEFAULT_MAX_SHARES);
+                const mappedCap = accountMaxEwyMap?.get(row.accountId);
+                const effectiveMaxEwy = (typeof row.effectiveMaxEwyShares === 'number'
+                  && Number.isFinite(row.effectiveMaxEwyShares)
+                  && row.effectiveMaxEwyShares > 0)
+                  ? row.effectiveMaxEwyShares
+                  : (typeof mappedCap === 'number' && Number.isFinite(mappedCap) && mappedCap > 0)
+                    ? mappedCap
+                    : OKX_EWY_DEFAULT_MAX_SHARES;
+                const tierMeta = calcEwyTierMeta(remEwy, effectiveMaxEwy);
                 return (
                   <tr key={row.accountId} className={muted ? 'is-row-muted' : undefined}>
                     <td className="exdiv-mono-cell">

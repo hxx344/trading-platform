@@ -430,6 +430,7 @@ export interface PoolCloseCandidateInput {
   posMode: OkxPosMode;
   currentEwyQty: string;
   currentKoruQty: string;
+  effectiveMaxEwyShares?: number;
   skippedReason: string | null;
 }
 
@@ -568,6 +569,7 @@ export function planPoolClose(params: PlanPoolCloseParams): PlanPoolCloseResult 
         estCloseKoruQty: '0',
         plannedSlices: 0,
         skippedReason: c.skippedReason,
+        ...(c.effectiveMaxEwyShares !== undefined ? { effectiveMaxEwyShares: c.effectiveMaxEwyShares } : {}),
       };
     }
     const plan = closeByAccount.get(c.accountId) ?? { ewy: '0', koru: '0' };
@@ -598,6 +600,7 @@ export function planPoolClose(params: PlanPoolCloseParams): PlanPoolCloseResult 
       estCloseKoruQty: plan.koru,
       plannedSlices: slices,
       skippedReason: slices === 0 ? '折算待平数量低于最小下单量' : null,
+      ...(c.effectiveMaxEwyShares !== undefined ? { effectiveMaxEwyShares: c.effectiveMaxEwyShares } : {}),
     };
   });
 

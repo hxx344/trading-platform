@@ -166,6 +166,65 @@ const ALLOWED_CONFIG_KEYS = new Set([
   'maxDailyFundingKoruBp',
 ]);
 
+const ALLOWED_ADD_POOL_ACCOUNT_KEYS = new Set([
+  'kind',
+  'label',
+  'enabled',
+  'maxEwySharesOverride',
+  'maxKoruSharesOverride',
+  'apiKey',
+  'apiSecret',
+  'passphrase',
+]);
+
+const ALLOWED_ADD_PLATFORM_POOL_ACCOUNT_KEYS = new Set([
+  'kind',
+  'label',
+  'enabled',
+  'maxEwySharesOverride',
+  'maxKoruSharesOverride',
+]);
+
+const ALLOWED_ROTATE_POOL_CREDENTIAL_KEYS = new Set([
+  'accountId',
+  'apiKey',
+  'apiSecret',
+  'passphrase',
+]);
+
+const ALLOWED_UPDATE_POOL_ACCOUNT_KEYS = new Set([
+  'requestId',
+  'accountId',
+  'expectedPoolRevision',
+  'label',
+  'enabled',
+  'maxEwySharesOverride',
+  'maxKoruSharesOverride',
+]);
+
+const ALLOWED_REMOVE_POOL_ACCOUNT_KEYS = new Set([
+  'requestId',
+  'accountId',
+  'expectedPoolRevision',
+]);
+
+function assertAllowedBodyKeys(
+  body: Record<string, unknown>,
+  allowed: ReadonlySet<string>,
+  context: string,
+  echoKey = true,
+): void {
+  for (const key of Object.keys(body)) {
+    if (!allowed.has(key)) {
+      throw new ContractError(
+        400,
+        'invalid_body',
+        echoKey ? `${context}包含不支持的字段：${key.slice(0, 40)}` : `${context}包含不支持的字段`,
+      );
+    }
+  }
+}
+
 const round2 = (v: number): number => Math.round(v * 100) / 100;
 const round6 = (v: number): number => Math.round(v * 1_000_000) / 1_000_000;
 
@@ -340,6 +399,7 @@ interface AccountRebalanceEvalOk {
   accountId: string;
   label: string;
   uid: string;
+  mainUid: string | null;
   uidMasked: string;
   kind: OkxKoruAccountSource;
   resolved: ResolvedOkxAccount;
@@ -441,6 +501,7 @@ export function createOkxKoruEngine(
   let engineStopping = false;
   let memoryLedgerBlocked = false;
   let memoryLedgerBlockReason: string | null = null;
+  const memoryLedgerBlockedUids = new Set<string>();
 
   const tokenRuntime: TokenRuntimeState = {
     holderAccountId: null,
@@ -484,6 +545,7 @@ export function createOkxKoruEngine(
     client,
     now,
     log,
+    assertWriter: options.assertWriter,
     activePositionOrJob: hasActivePositionOrJob,
     nativeOkxAccount: options.nativeOkxAccount,
     oilOkxBinding: options.oilOkxBinding,
@@ -604,6 +666,205 @@ export function createOkxKoruEngine(
     return stored;
   }
 
+  function accountSourceFromSlotId(accountId: string): OkxKoruAccountSource | null {
+    if (accountId === SLOT_NATIVE_ID) return 'native';
+    if (accountId === SLOT_OIL_ID) return 'oil';
+    return null;
+  }
+
+  function resolveAccountMetaForUid(
+    uid: string,
+    preferredAccountId?: string,
+  ): { accountId: string; accountSource: OkxKoruAccountSource } {
+    const cleanUid = typeof uid === 'string' ? uid.trim() : '';
+    const cleanPreferred = typeof preferredAccountId === 'string' && preferredAccountId.trim().length > 0
+      ? preferredAccountId.trim()
+      : undefined;
+
+    if (cleanUid) {
+      try {
+        const poolRec = store.getPoolAccountByUid(cleanUid);
+        if (poolRec) {
+          return { accountId: poolRec.accountId, accountSource: poolRec.kind };
+        }
+      } catch {
+        // 数据库故障时继续后续降级解析
+      }
+
+      try {
+        const existingAp = store.getAccountPosition(cleanUid);
+        if (existingAp && existingAp.accountId && existingAp.accountSource) {
+          return { accountId: existingAp.accountId, accountSource: existingAp.accountSource };
+        }
+      } catch {
+        // ignore
+      }
+
+      // 优先检查关联订单与任务的 accountId / targetAccountId（防一期 native/oil 首单失写或崩溃错标 dedicated）
+      const explicitFromPreferred = cleanPreferred ? accountSourceFromSlotId(cleanPreferred) : null;
+      if (cleanPreferred && explicitFromPreferred) {
+        return { accountId: cleanPreferred, accountSource: explicitFromPreferred };
+      }
+
+      const inspectOrderOrJobAccountId = (): string | null => {
+        if (activeJob) {
+          const matchedOrder = activeJob.orders.find(o => o.bindingUid === cleanUid && o.accountId);
+          if (matchedOrder?.accountId) return matchedOrder.accountId;
+          if (activeJob.activeTokenUid === cleanUid && activeJob.currentAccountId) {
+            return activeJob.currentAccountId;
+          }
+          if (activeJob.bindingUid === cleanUid && activeJob.targetAccountId) {
+            return activeJob.targetAccountId;
+          }
+        }
+        try {
+          for (const order of store.listUnresolvedOrdersByUid(cleanUid)) {
+            if (order.accountId) return order.accountId;
+          }
+        } catch {
+          // ignore
+        }
+        try {
+          for (const job of store.listActiveJobs()) {
+            const matchedOrder = job.orders.find(o => o.bindingUid === cleanUid && o.accountId);
+            if (matchedOrder?.accountId) return matchedOrder.accountId;
+            if (job.activeTokenUid === cleanUid && job.currentAccountId) return job.currentAccountId;
+            if (job.bindingUid === cleanUid && job.targetAccountId) return job.targetAccountId;
+          }
+        } catch {
+          // ignore
+        }
+        try {
+          for (const job of store.listJobs(20)) {
+            const matchedOrder = job.orders.find(o => o.bindingUid === cleanUid && o.accountId);
+            if (matchedOrder?.accountId) return matchedOrder.accountId;
+            if (job.bindingUid === cleanUid && job.targetAccountId) return job.targetAccountId;
+          }
+        } catch {
+          // ignore
+        }
+        return null;
+      };
+
+      const linkedAccountId = inspectOrderOrJobAccountId();
+      if (linkedAccountId) {
+        const linkedSlotSource = accountSourceFromSlotId(linkedAccountId);
+        if (linkedSlotSource) {
+          return { accountId: linkedAccountId, accountSource: linkedSlotSource };
+        }
+        if (linkedAccountId !== DEFAULT_DEDICATED_ID) {
+          return { accountId: linkedAccountId, accountSource: 'dedicated' };
+        }
+      }
+
+      if (cleanPreferred && cleanPreferred !== DEFAULT_DEDICATED_ID) {
+        return { accountId: cleanPreferred, accountSource: 'dedicated' };
+      }
+
+      try {
+        const config = store.getConfig();
+        const { entries } = listEffectivePoolAccounts(config);
+        const matched = entries.find(e => e.record.uid === cleanUid);
+        if (matched) {
+          return { accountId: matched.record.accountId, accountSource: matched.record.kind };
+        }
+        if (store.listPoolAccounts().length === 0 && (config.accountSource === 'native' || config.accountSource === 'oil')) {
+          return {
+            accountId: config.accountSource === 'native' ? SLOT_NATIVE_ID : SLOT_OIL_ID,
+            accountSource: config.accountSource,
+          };
+        }
+      } catch {
+        // ignore
+      }
+
+      try {
+        const ledger = store.getLedgerState();
+        if (ledger.position.bindingUid === cleanUid && ledger.position.accountSource) {
+          const src = ledger.position.accountSource;
+          return {
+            accountId: src === 'native' ? SLOT_NATIVE_ID : src === 'oil' ? SLOT_OIL_ID : DEFAULT_DEDICATED_ID,
+            accountSource: src,
+          };
+        }
+      } catch {
+        // ignore
+      }
+    }
+
+    const fallbackSlotSource = cleanPreferred ? accountSourceFromSlotId(cleanPreferred) : null;
+    if (cleanPreferred && fallbackSlotSource) {
+      return { accountId: cleanPreferred, accountSource: fallbackSlotSource };
+    }
+    return {
+      accountId: cleanPreferred || DEFAULT_DEDICATED_ID,
+      accountSource: 'dedicated',
+    };
+  }
+
+  function hasAnyAttentionAccountInPool(): boolean {
+    const effectivePositions = listEffectiveAccountPositions();
+    if (effectivePositions.some(ap => ap.position.status === 'attention')) return true;
+    if (store.listUnresolvedOrders().length > 0) return true;
+    const ledger = store.getLedgerState();
+    if (ledger.position.status === 'attention') return true;
+    return false;
+  }
+
+  function collectBlockedScopeUids(): string[] {
+    const uids = new Set<string>();
+    if (activeJob) {
+      if (activeJob.activeTokenUid) uids.add(activeJob.activeTokenUid);
+      for (const u of activeJob.participantUids ?? []) {
+        if (u) uids.add(u);
+      }
+      if (activeJob.bindingUid) uids.add(activeJob.bindingUid);
+    }
+    try {
+      for (const ap of listEffectiveAccountPositions()) {
+        if (
+          ap.position.status !== 'flat'
+          || !isZero(ap.position.ewyQty)
+          || !isZero(ap.position.koruQty)
+          || Object.keys(ap.settledOrderBarriers).length > 0
+        ) {
+          uids.add(ap.uid);
+        }
+      }
+    } catch {
+      // ignore
+    }
+    try {
+      for (const row of store.listPoolAccounts()) {
+        if (row.uid) uids.add(row.uid);
+      }
+    } catch {
+      // ignore
+    }
+    try {
+      for (const u of store.listUnresolvedOrderUids()) {
+        if (u) uids.add(u);
+      }
+    } catch {
+      // ignore
+    }
+    try {
+      const config = store.getConfig();
+      for (const { record } of listEffectivePoolAccounts(config).entries) {
+        if (record.uid) uids.add(record.uid);
+      }
+    } catch {
+      // ignore
+    }
+    try {
+      const ledger = store.getLedgerState();
+      if (ledger.position.bindingUid) uids.add(ledger.position.bindingUid);
+    } catch {
+      // ignore
+    }
+    return uids.size > 0 ? [...uids] : ['*'];
+  }
+
   function getOrCreateAccountPosition(
     uid: string,
     accountId: string,
@@ -611,16 +872,28 @@ export function createOkxKoruEngine(
   ): OkxKoruAccountPositionRecord {
     const existing = getEffectiveAccountPosition(uid);
     if (existing) {
+      const resolvedMeta = existing.accountId && existing.accountSource
+        ? { accountId: existing.accountId, accountSource: existing.accountSource }
+        : resolveAccountMetaForUid(uid, accountId);
       return {
         ...existing,
-        accountId: existing.accountId || accountId,
-        accountSource: existing.accountSource || accountSource,
+        accountId: existing.accountId || resolvedMeta.accountId,
+        accountSource: existing.accountSource || resolvedMeta.accountSource,
         position: { ...existing.position },
         rebalanceState: { ...existing.rebalanceState },
         settledOrderBarriers: { ...existing.settledOrderBarriers },
       };
     }
-    return defaultOkxKoruAccountPositionRecord(uid, accountId, accountSource, now());
+    const resolvedMeta = resolveAccountMetaForUid(uid, accountId);
+    const effectiveSource: OkxKoruAccountSource =
+      accountSource === 'native' || accountSource === 'oil'
+        ? accountSource
+        : resolvedMeta.accountSource;
+    const effectiveAccountId =
+      effectiveSource !== resolvedMeta.accountSource && accountId
+        ? accountId
+        : resolvedMeta.accountId;
+    return defaultOkxKoruAccountPositionRecord(uid, effectiveAccountId, effectiveSource, now());
   }
 
   function listEffectiveAccountPositions(): OkxKoruAccountPositionRecord[] {
@@ -765,14 +1038,20 @@ export function createOkxKoruEngine(
     const reason = `${context}：${sanitizeErrorText(err)}`;
     memoryLedgerBlocked = true;
     memoryLedgerBlockReason = reason;
+    const cleanUid = typeof uid === 'string' && uid.trim().length > 0 ? uid.trim() : undefined;
+    const scopedUids = cleanUid ? [cleanUid] : collectBlockedScopeUids();
+    for (const u of scopedUids) {
+      memoryLedgerBlockedUids.add(u);
+    }
     log(`除息 OKX 原生 [CRITICAL] ledgerBlocked：${reason}`);
     const ts = now();
-    if (uid) {
+    if (cleanUid) {
       try {
-        const poolRec = store.getPoolAccountByUid(uid);
-        const ap = getOrCreateAccountPosition(uid, poolRec?.accountId ?? DEFAULT_DEDICATED_ID, poolRec?.kind ?? 'dedicated');
+        const meta = resolveAccountMetaForUid(cleanUid);
+        const ap = getOrCreateAccountPosition(cleanUid, meta.accountId, meta.accountSource);
         ap.position.status = 'attention';
-        ap.position.bindingUid = uid;
+        ap.position.bindingUid = cleanUid;
+        ap.position.accountSource = ap.position.accountSource ?? meta.accountSource;
         ap.position.attentionReason = reason;
         ap.position.updatedAt = ts;
         ap.updatedAt = ts;
@@ -783,8 +1062,10 @@ export function createOkxKoruEngine(
     }
     try {
       const ledger = store.getLedgerState();
+      const mergedBlockedUids = new Set<string>([...(ledger.ledgerBlockedUids ?? []), ...memoryLedgerBlockedUids]);
       ledger.ledgerBlocked = true;
       ledger.ledgerBlockReason = reason;
+      ledger.ledgerBlockedUids = [...mergedBlockedUids];
       ledger.position.status = 'attention';
       ledger.position.attentionReason = reason;
       ledger.position.revision++;
@@ -838,11 +1119,15 @@ export function createOkxKoruEngine(
     const touchedJobs = new Set<string>();
     const affectedUids = new Set<string>();
     const reasonsByUid = new Map<string, string[]>();
+    const hintAccountIdByUid = new Map<string, string>();
     const allReasons: string[] = [];
 
-    const addReasonForUid = (uid: string, text: string): void => {
+    const addReasonForUid = (uid: string, text: string, accountIdHint?: string | null): void => {
       if (!uid) return;
       affectedUids.add(uid);
+      if (accountIdHint && accountIdHint.trim().length > 0 && !hintAccountIdByUid.has(uid)) {
+        hintAccountIdByUid.set(uid, accountIdHint.trim());
+      }
       const list = reasonsByUid.get(uid) ?? [];
       list.push(text);
       reasonsByUid.set(uid, list);
@@ -851,7 +1136,11 @@ export function createOkxKoruEngine(
     if (unresolvedOrders.length > 0 || activeJobs.length > 0) {
       store.transaction(() => {
         for (const order of unresolvedOrders) {
-          const orderUid = order.bindingUid || store.getJob(order.jobId)?.bindingUid || '';
+          const parentJob = store.getJob(order.jobId);
+          const orderUid = order.bindingUid || parentJob?.bindingUid || '';
+          const orderAccountHint = order.accountId
+            || (parentJob?.activeTokenUid === orderUid ? parentJob.currentAccountId : undefined)
+            || (parentJob?.bindingUid === orderUid ? parentJob.targetAccountId : undefined);
           if (order.status === 'prepared') {
             order.status = 'not_sent';
             order.errorMessage = '进程重启恢复：发单前中止，确认未发送';
@@ -869,7 +1158,7 @@ export function createOkxKoruEngine(
             touchedJobs.add(order.jobId);
             const reasonText = `未决订单 ${order.clOrdId}(${order.status})`;
             allReasons.push(reasonText);
-            addReasonForUid(orderUid, reasonText);
+            addReasonForUid(orderUid, reasonText, orderAccountHint);
           }
         }
 
@@ -878,16 +1167,23 @@ export function createOkxKoruEngine(
           const jobReason = `在途任务 ${job.id}(${job.action})`;
           allReasons.push(jobReason);
           if (job.activeTokenUid && job.activeTokenUid.trim().length > 0) {
-            addReasonForUid(job.activeTokenUid.trim(), jobReason);
+            addReasonForUid(
+              job.activeTokenUid.trim(),
+              jobReason,
+              job.currentAccountId ?? (job.bindingUid === job.activeTokenUid.trim() ? job.targetAccountId : undefined),
+            );
           } else if (job.participantUids && job.participantUids.length > 0) {
             // 多号任务缺失 activeTokenUid：fail-closed 标全参与号，防止漏标真实在途账户
             for (const pUid of job.participantUids) {
               if (pUid && pUid.trim().length > 0) {
-                addReasonForUid(pUid.trim(), jobReason);
+                const trimmed = pUid.trim();
+                const hint = job.orders.find(o => o.bindingUid === trimmed && o.accountId)?.accountId
+                  ?? (job.participantUids.length === 1 ? job.targetAccountId : undefined);
+                addReasonForUid(trimmed, jobReason, hint);
               }
             }
           } else if (job.bindingUid && job.bindingUid.trim().length > 0) {
-            addReasonForUid(job.bindingUid.trim(), jobReason);
+            addReasonForUid(job.bindingUid.trim(), jobReason, job.targetAccountId ?? job.currentAccountId);
           }
 
           job.status = 'attention';
@@ -918,15 +1214,12 @@ export function createOkxKoruEngine(
         if (needsAttention) {
           if (affectedUids.size > 0) {
             for (const uid of affectedUids) {
-              const poolRec = store.getPoolAccountByUid(uid);
-              const existingAp = store.getAccountPosition(uid);
-              const accountId = poolRec?.accountId ?? existingAp?.accountId ?? DEFAULT_DEDICATED_ID;
-              const accountSource = poolRec?.kind ?? existingAp?.accountSource ?? 'dedicated';
-              const ap = getOrCreateAccountPosition(uid, accountId, accountSource);
+              const meta = resolveAccountMetaForUid(uid, hintAccountIdByUid.get(uid));
+              const ap = getOrCreateAccountPosition(uid, meta.accountId, meta.accountSource);
               const uidReasons = reasonsByUid.get(uid) ?? allReasons;
               ap.position.status = 'attention';
               ap.position.bindingUid = uid;
-              ap.position.accountSource = ap.position.accountSource ?? accountSource;
+              ap.position.accountSource = ap.position.accountSource ?? meta.accountSource;
               ap.position.attentionReason = `进程重启恢复发现未决状态（${uidReasons.slice(0, 4).join('、')}），请执行原号核单`;
               ap.position.updatedAt = ts;
               ap.updatedAt = ts;
@@ -964,6 +1257,12 @@ export function createOkxKoruEngine(
     if (ledger.ledgerBlocked) {
       memoryLedgerBlocked = true;
       memoryLedgerBlockReason = ledger.ledgerBlockReason;
+      const persistedBlocked = ledger.ledgerBlockedUids ?? [];
+      if (persistedBlocked.length > 0) {
+        for (const u of persistedBlocked) memoryLedgerBlockedUids.add(u);
+      } else {
+        for (const u of collectBlockedScopeUids()) memoryLedgerBlockedUids.add(u);
+      }
     }
     flushPendingAlerts();
   }
@@ -1321,7 +1620,10 @@ export function createOkxKoruEngine(
     const persistedRows = store.listPoolAccounts();
 
     // 合并有效池账户与外部删档/退池后仍非空的孤儿持仓账户，确保 L205/attention 永不失明
-    const mergedEntries: EffectivePoolEntry[] = [...effectiveEntries];
+    interface PoolViewEntry extends EffectivePoolEntry {
+      isOrphan: boolean;
+    }
+    const mergedEntries: PoolViewEntry[] = effectiveEntries.map(e => ({ ...e, isOrphan: false }));
     const seenUids = new Set(effectiveEntries.map(e => e.record.uid));
     for (const ap of effectivePositions) {
       if (seenUids.has(ap.uid)) continue;
@@ -1329,6 +1631,7 @@ export function createOkxKoruEngine(
       seenUids.add(ap.uid);
       mergedEntries.push({
         isVirtual: true,
+        isOrphan: true,
         record: {
           accountId: ap.accountId || `orphan-${ap.uid.slice(-4)}`,
           kind: ap.accountSource,
@@ -1379,7 +1682,7 @@ export function createOkxKoruEngine(
     const ewyQtys: string[] = [];
     const koruQtys: string[] = [];
 
-    const rows: OkxKoruPoolAccountRow[] = mergedEntries.map(({ record: rec, isVirtual }) => {
+    const rows: OkxKoruPoolAccountRow[] = mergedEntries.map(({ record: rec, isVirtual, isOrphan }) => {
       const ap = posByUid.get(rec.uid) ?? null;
       const pos = ap?.position ?? defaultOkxKoruAccountPositionRecord(rec.uid, rec.accountId, rec.kind, nowMs).position;
       const unresolvedCount = listUnresolvedOrdersForUid(rec.uid).length;
@@ -1440,7 +1743,7 @@ export function createOkxKoruEngine(
           remainingKoruCapShares += Number(koruRemainingCap);
         }
       }
-      if (status === 'healthy' || status === 'active_token' || status === 'capped') {
+      if (status === 'healthy' || status === 'active_token') {
         readyAccountCount++;
       }
       if (status === 'capped') {
@@ -1509,6 +1812,11 @@ export function createOkxKoruEngine(
         ? (resolved ? 'cross' : null)
         : (platformMeta?.accountMode ?? null);
 
+      const canEdit = !isOrphan && !rec.accountId.startsWith('orphan-');
+      const editBlockedReason = canEdit
+        ? null
+        : '该账户凭据已失效或被外部移出，仅支持核单/人工交接，不可编辑配置';
+
       return {
         accountId: rec.accountId,
         label: rec.label,
@@ -1550,6 +1858,8 @@ export function createOkxKoruEngine(
         hasUncertainOrder,
         attentionReason: pos.attentionReason,
         error: resolveError ?? (rec.kind !== 'dedicated' ? (platformMeta?.error ?? null) : null),
+        canEdit,
+        editBlockedReason,
         canRemove,
         removeBlockedReason,
       };
@@ -2437,6 +2747,7 @@ export function createOkxKoruEngine(
       accountId: account.accountId,
       label: account.label,
       uid: account.uid,
+      mainUid: remote.mainUid ?? account.mainUid ?? resolved.mainUid ?? mainUidByUid.get(account.uid) ?? null,
       uidMasked,
       kind: account.kind,
       resolved,
@@ -2543,9 +2854,18 @@ export function createOkxKoruEngine(
         throw new ContractError(409, 'preview_stale', '调仓规划期间配置已变更，请重新预演');
       }
 
-      // 逐号复核持仓版本、open 状态、自动调仓同日去重与 L205 冲突
+      // 逐号复核持仓版本、open 状态、pause_all 故障策略、自动调仓同日去重与 L205 冲突
+      const pauseAddByFault = latestConfig.poolFaultPolicy === 'pause_all' && hasAnyAttentionAccountInPool();
       const validPlans: AccountRebalanceEvalOk[] = [];
       for (const plan of orderedPlans) {
+        if (pauseAddByFault && plan.direction === 'add_long_ewy') {
+          if (auto) continue;
+          throw new ContractError(
+            409,
+            'pool_paused_by_fault',
+            '账户池存在待人工核对（attention）账户且故障策略为 pause_all，已拦截加多调仓（仅放行 L084 只减调仓）',
+          );
+        }
         const curAp = getEffectiveAccountPosition(plan.uid);
         if (!curAp || curAp.position.status !== 'open' || isZero(curAp.position.koruQty)) {
           if (auto) continue;
@@ -2655,7 +2975,6 @@ export function createOkxKoruEngine(
         if (auto) {
           for (const plan of validPlans) {
             const ap = getOrCreateAccountPosition(plan.uid, plan.accountId, plan.kind);
-            ap.rebalanceState.lastAutoNyDate = nyDate;
             ap.rebalanceState.lastRunAt = startTs;
             ap.rebalanceState.lastJobId = job.id;
             ap.updatedAt = startTs;
@@ -2704,7 +3023,58 @@ export function createOkxKoruEngine(
         ? 'partial_capped'
         : 'completed';
       let hasReduceExecuted = false;
+      const attemptedReducePlans: AccountRebalanceEvalOk[] = [];
+      const attemptedReducePlanIds = new Set<string>();
+      const smpVerifiedReduceUids = new Set<string>();
+      const reduceFaultedUids = new Set<string>();
+      const reduceFaultedMainUids = new Set<string>();
+      let reduceFaultedUnknownMainUid = false;
       let anyFaultIsolated = false;
+
+      const recordReduceFault = (faultPlan: AccountRebalanceEvalOk): void => {
+        reduceFaultedUids.add(faultPlan.uid);
+        if (faultPlan.mainUid && faultPlan.mainUid.trim().length > 0) {
+          reduceFaultedMainUids.add(faultPlan.mainUid.trim());
+        } else {
+          reduceFaultedUnknownMainUid = true;
+        }
+      };
+
+      const isAddBlockedByReduceFault = (addPlan: AccountRebalanceEvalOk): boolean => {
+        if (reduceFaultedUids.size === 0) return false;
+        if (reduceFaultedUnknownMainUid) return true;
+        if (!addPlan.mainUid || addPlan.mainUid.trim().length === 0) return true;
+        return reduceFaultedMainUids.has(addPlan.mainUid.trim());
+      };
+
+      const blockAddPlanForSmp = (addPlan: AccountRebalanceEvalOk): void => {
+        const unknownMaster = reduceFaultedUnknownMainUid || !addPlan.mainUid || addPlan.mainUid.trim().length === 0;
+        const reason = unknownMaster
+          ? `SMP 防护拦截：前置减多账户进入 attention 且主账户（mainUid）未知，按 fail-closed 阻断账户「${addPlan.label}」加多调仓以防触发 OKX 自成交保护`
+          : `SMP 防护拦截：同主号前置减多账户进入 attention（存在未决单或 L234 未归零），按 fail-closed 阻断账户「${addPlan.label}」加多调仓以防触发 OKX 自成交保护`;
+        anyFaultIsolated = true;
+        if (overallOutcome === 'completed' || overallOutcome === 'partial_capped') {
+          overallOutcome = 'partial_stopped';
+        }
+        job.stopReason = job.stopReason ?? reason;
+        const tsBlk = now();
+        const ap = getOrCreateAccountPosition(addPlan.uid, addPlan.accountId, addPlan.kind);
+        ap.rebalanceState = {
+          ...ap.rebalanceState,
+          lastRunAt: tsBlk,
+          lastOutcome: 'partial_stopped',
+          lastMessage: reason,
+          lastJobId: job.id,
+        };
+        ap.updatedAt = tsBlk;
+        commitOrBlockLedger(() => store.saveAccountPosition(ap), `保存账户「${addPlan.label}」SMP 阻断态失败`, addPlan.uid);
+        emitAlert(
+          `okx-koru-rb-smp-blk:${job.id}:${addPlan.accountId}`,
+          'exdiv-arb-fault',
+          `okx-koru:rb-smp-blk:${nyDate}:${addPlan.accountId}`,
+          `【除息 OKX 原生 SMP 防护阻断】${reason}`,
+        );
+      };
 
       for (const plan of validPlans) {
         if (stopRequested || engineStopping) {
@@ -2715,55 +3085,99 @@ export function createOkxKoruEngine(
           throw new ContractError(500, 'ledger_blocked', memoryLedgerBlockReason ?? '账本已锁定禁止续发调仓单');
         }
 
-        // SMP 方向切换屏障：从 reduce_long_ewy 切换至 add_long_ewy 前，确保全部已执行账户 0 活动挂单
-        if (hasReduceExecuted && plan.direction === 'add_long_ewy') {
-          for (const prevPlan of validPlans) {
-            if (prevPlan.direction !== 'reduce_long_ewy') continue;
-            let pendingCheck;
-            try {
-              pendingCheck = await withPhaseSignal(settleTimeoutMs, sig =>
-                client.readPendingOrders(prevPlan.resolved.credentials, sig),
-              );
-            } catch (err) {
-              const reason = `SMP 方向切换前核查账户「${prevPlan.label}」挂单失败：${sanitizeErrorText(err)}`;
-              const pos = markJobAndAccountAttention({
-                job,
-                uid: prevPlan.uid,
-                accountId: prevPlan.accountId,
-                accountLabel: prevPlan.label,
-                accountSource: prevPlan.kind,
-                reason,
-                alertKeySuffix: 'rebalance-smp-check',
-                lockRebalanceNyDate: nyDate,
-              });
-              const maskedJob = maskJobForView(job);
-              const maskedPos = maskPositionForView(pos);
-              if (recordTradeRequest) {
-                try { store.updateTradeRequestResponse(requestId, JSON.stringify({ job: maskedJob, position: maskedPos })); } catch { /* ignore */ }
+        // SMP 方向切换屏障：
+        // 1. 若同 mainUid（或任一方 mainUid 未知）前置减多账户已进入 attention，即使 isolate_faulty 也必须 fail-closed 阻断反向加多；
+        // 2. 全部健康已发单减多账户切入加多前仍严格执行 L234 零挂单屏障。
+        if (plan.direction === 'add_long_ewy') {
+          if (isAddBlockedByReduceFault(plan)) {
+            blockAddPlanForSmp(plan);
+            continue;
+          }
+          if (hasReduceExecuted) {
+            for (const prevPlan of attemptedReducePlans) {
+              if (reduceFaultedUids.has(prevPlan.uid) || smpVerifiedReduceUids.has(prevPlan.uid)) continue;
+              let pendingCheck;
+              try {
+                pendingCheck = await withPhaseSignal(settleTimeoutMs, sig =>
+                  client.readPendingOrders(prevPlan.resolved.credentials, sig),
+                );
+              } catch (err) {
+                const reason = `SMP 方向切换前核查账户「${prevPlan.label}」挂单失败：${sanitizeErrorText(err)}`;
+                if (latestConfig.poolFaultPolicy === 'pause_all' || validPlans.length === 1) {
+                  const pos = markJobAndAccountAttention({
+                    job,
+                    uid: prevPlan.uid,
+                    accountId: prevPlan.accountId,
+                    accountLabel: prevPlan.label,
+                    accountSource: prevPlan.kind,
+                    reason,
+                    alertKeySuffix: 'rebalance-smp-check',
+                    lockRebalanceNyDate: nyDate,
+                  });
+                  const maskedJob = maskJobForView(job);
+                  const maskedPos = maskPositionForView(pos);
+                  if (recordTradeRequest) {
+                    try { store.updateTradeRequestResponse(requestId, JSON.stringify({ job: maskedJob, position: maskedPos })); } catch { /* ignore */ }
+                  }
+                  return { job: maskedJob, position: maskedPos, outcome: 'attention' };
+                }
+                anyFaultIsolated = true;
+                recordReduceFault(prevPlan);
+                markSingleAccountAttention({
+                  uid: prevPlan.uid,
+                  accountId: prevPlan.accountId,
+                  accountLabel: prevPlan.label,
+                  accountSource: prevPlan.kind,
+                  reason,
+                  alertKey: `okx-koru-attn:${job.id}:rb-smp-check:${prevPlan.accountId}`,
+                  alertText: `【除息 OKX 原生故障】${reason}`,
+                  lockRebalanceNyDate: nyDate,
+                  jobId: job.id,
+                });
+                continue;
               }
-              return { job: maskedJob, position: maskedPos, outcome: 'attention' };
+              if (pendingCheck.orders.length > 0 || pendingCheck.algos.length > 0) {
+                const reason = `SMP 防护拦截：减多账户「${prevPlan.label}」仍有 ${pendingCheck.orders.length} 笔活动挂单/${pendingCheck.algos.length} 笔条件单未归零，禁止切入加多阶段`;
+                if (latestConfig.poolFaultPolicy === 'pause_all' || validPlans.length === 1) {
+                  const pos = markJobAndAccountAttention({
+                    job,
+                    uid: prevPlan.uid,
+                    accountId: prevPlan.accountId,
+                    accountLabel: prevPlan.label,
+                    accountSource: prevPlan.kind,
+                    reason,
+                    alertKeySuffix: 'rebalance-smp-pending',
+                    lockRebalanceNyDate: nyDate,
+                  });
+                  const maskedJob = maskJobForView(job);
+                  const maskedPos = maskPositionForView(pos);
+                  if (recordTradeRequest) {
+                    try { store.updateTradeRequestResponse(requestId, JSON.stringify({ job: maskedJob, position: maskedPos })); } catch { /* ignore */ }
+                  }
+                  return { job: maskedJob, position: maskedPos, outcome: 'attention' };
+                }
+                anyFaultIsolated = true;
+                recordReduceFault(prevPlan);
+                markSingleAccountAttention({
+                  uid: prevPlan.uid,
+                  accountId: prevPlan.accountId,
+                  accountLabel: prevPlan.label,
+                  accountSource: prevPlan.kind,
+                  reason,
+                  alertKey: `okx-koru-attn:${job.id}:rb-smp-pending:${prevPlan.accountId}`,
+                  alertText: `【除息 OKX 原生故障】${reason}`,
+                  lockRebalanceNyDate: nyDate,
+                  jobId: job.id,
+                });
+                continue;
+              }
+              smpVerifiedReduceUids.add(prevPlan.uid);
             }
-            if (pendingCheck.orders.length > 0 || pendingCheck.algos.length > 0) {
-              const reason = `SMP 防护拦截：减多账户「${prevPlan.label}」仍有 ${pendingCheck.orders.length} 笔活动挂单/${pendingCheck.algos.length} 笔条件单未归零，禁止切入加多阶段`;
-              const pos = markJobAndAccountAttention({
-                job,
-                uid: prevPlan.uid,
-                accountId: prevPlan.accountId,
-                accountLabel: prevPlan.label,
-                accountSource: prevPlan.kind,
-                reason,
-                alertKeySuffix: 'rebalance-smp-pending',
-                lockRebalanceNyDate: nyDate,
-              });
-              const maskedJob = maskJobForView(job);
-              const maskedPos = maskPositionForView(pos);
-              if (recordTradeRequest) {
-                try { store.updateTradeRequestResponse(requestId, JSON.stringify({ job: maskedJob, position: maskedPos })); } catch { /* ignore */ }
-              }
-              return { job: maskedJob, position: maskedPos, outcome: 'attention' };
+            if (isAddBlockedByReduceFault(plan)) {
+              blockAddPlanForSmp(plan);
+              continue;
             }
           }
-          hasReduceExecuted = false;
         }
 
         const side: 'buy' | 'sell' = plan.direction === 'add_long_ewy' ? 'buy' : 'sell';
@@ -2789,6 +3203,14 @@ export function createOkxKoruEngine(
               overallOutcome = 'partial_stopped';
               break;
             }
+          }
+          if (plan.direction === 'add_long_ewy' && now() >= computeNyCutoffUtcMs(OKX_KORU_EX_DATE)) {
+            accountOutcome = isZero(accountCompletedEwy) ? 'skipped_cutoff' : 'partial_stopped';
+            if (overallOutcome === 'completed' || overallOutcome === 'partial_capped') {
+              overallOutcome = isZero(job.completedEwyQty) ? 'skipped_cutoff' : 'partial_stopped';
+            }
+            job.stopReason = '调仓途中到达 2026-12-29 09:00 UTC+8 除息切价时刻，停止继续加多调仓';
+            break;
           }
 
           try {
@@ -2824,7 +3246,7 @@ export function createOkxKoruEngine(
           const sliceQty = computeBoundedSliceQty(remaining, maxSliceQty, plan.ewySpecMinSz, plan.ewySpecLotSz);
           if (cmp(sliceQty, plan.ewySpecMinSz) < 0) break;
 
-          // 发单前落盘当前全局单令牌持有者
+          // 发单前落盘当前全局单令牌持有者，并在减多账户发单前即登记 SMP 屏障追踪
           job.activeTokenUid = plan.uid;
           job.currentAccountId = plan.accountId;
           job.currentAccountLabel = plan.label;
@@ -2835,6 +3257,14 @@ export function createOkxKoruEngine(
           tokenRuntime.currentStepIndex = globalSliceIdx;
           commitOrBlockLedger(() => store.upsertJob(job), '调仓落盘令牌持有账户失败', plan.uid);
 
+          if (plan.direction === 'reduce_long_ewy') {
+            hasReduceExecuted = true;
+            if (!attemptedReducePlanIds.has(plan.accountId)) {
+              attemptedReducePlanIds.add(plan.accountId);
+              attemptedReducePlans.push(plan);
+            }
+          }
+
           const batchIdx = globalSliceIdx;
           globalSliceIdx++;
 
@@ -2844,33 +3274,127 @@ export function createOkxKoruEngine(
             | { ok: false; kind: 'stopped'; message: string };
 
           if (ordType === 'post_only') {
-            const res = await runner.runSinglePostOnlyOrder({
-              resolved: plan.resolved,
-              accountId: plan.accountId,
-              accountLabel: plan.label,
-              job,
-              jobHex14,
-              batchIndex: batchIdx,
-              role: 'rb',
-              attempt: 0,
-              side,
-              posMode: plan.posMode,
-              reduceOnly,
-              px: makerPxCandidate!,
-              sz: sliceQty,
-              makerOrderTimeoutMs: config.makerOrderTimeoutMs,
-              stopSignal: stopController.signal,
-              onInflightChange: qty => {
-                if (isZero(qty)) inflightEwyByUid.delete(plan.uid);
-                else inflightEwyByUid.set(plan.uid, qty);
-              },
-            });
-            if (res.outcome === 'attention') {
-              sliceOutcome = { ok: false, kind: 'attention', reason: res.reason };
-            } else if (res.outcome === 'settled') {
-              sliceOutcome = { ok: true, filledSz: res.filledSz };
-            } else {
-              sliceOutcome = { ok: false, kind: 'stopped', message: res.message };
+            const anchorMakerPx = makerPxCandidate!;
+            let currentMakerPx = anchorMakerPx;
+            let sliceRem = sliceQty;
+            let sliceFilled = '0';
+            let reposts = 0;
+            let attempt = 0;
+            sliceOutcome = { ok: true, filledSz: '0' };
+
+            while (cmp(sliceRem, plan.ewySpecMinSz) >= 0 && attempt <= 99) {
+              if (stopRequested || engineStopping) break;
+              if (attempt > 0 && plan.direction === 'add_long_ewy' && now() >= computeNyCutoffUtcMs(OKX_KORU_EX_DATE)) {
+                sliceOutcome = { ok: false, kind: 'stopped', message: '调仓重挂途中到达除息切价时刻，停止继续加多' };
+                break;
+              }
+              const ticksMoved = side === 'buy'
+                ? (units(currentMakerPx) - units(anchorMakerPx)) / units(plan.ewySpecTickSz)
+                : (units(anchorMakerPx) - units(currentMakerPx)) / units(plan.ewySpecTickSz);
+              if (ticksMoved > BigInt(config.maxChaseTicks)) {
+                sliceOutcome = { ok: false, kind: 'stopped', message: `调仓 Post-Only 追价超过 ${config.maxChaseTicks} ticks 上限，停止本批` };
+                break;
+              }
+
+              const res = await runner.runSinglePostOnlyOrder({
+                resolved: plan.resolved,
+                accountId: plan.accountId,
+                accountLabel: plan.label,
+                job,
+                jobHex14,
+                batchIndex: batchIdx,
+                role: 'rb',
+                attempt: attempt++,
+                side,
+                posMode: plan.posMode,
+                reduceOnly,
+                px: currentMakerPx,
+                sz: sliceRem,
+                makerOrderTimeoutMs: config.makerOrderTimeoutMs,
+                stopSignal: stopController.signal,
+                onInflightChange: qty => {
+                  if (isZero(qty)) inflightEwyByUid.delete(plan.uid);
+                  else inflightEwyByUid.set(plan.uid, qty);
+                },
+              });
+              if (res.outcome === 'attention') {
+                sliceOutcome = { ok: false, kind: 'attention', reason: res.reason };
+                break;
+              }
+              if (res.outcome === 'not_sent') {
+                sliceOutcome = { ok: false, kind: 'stopped', message: res.message };
+                break;
+              }
+              if (res.outcome === 'rejected') {
+                if (res.postOnlyRejected) {
+                  if (reposts >= config.maxRepostsPerSlice) {
+                    sliceOutcome = { ok: false, kind: 'stopped', message: `调仓 Post-Only 重挂次数达上限 ${config.maxRepostsPerSlice}` };
+                    break;
+                  }
+                  reposts++;
+                  job.repostCount++;
+                  commitOrBlockLedger(() => store.upsertJob(job), '调仓重挂计数写盘失败', plan.uid);
+                  try {
+                    await withPhaseSignal(settleTimeoutMs, sig => refreshMarketInternal(sig), [stopController.signal]);
+                  } catch (err) {
+                    sliceOutcome = { ok: false, kind: 'stopped', message: `调仓重挂前行情刷新失败：${sanitizeErrorText(err)}` };
+                    break;
+                  }
+                  const rf = evaluateMarketFreshness(latestEwy, latestKoru, config, now());
+                  const nextMaker = side === 'buy' ? latestEwy.bestBid : latestEwy.bestAsk;
+                  const rfOk = plan.direction === 'add_long_ewy'
+                    ? (rf.fresh && rf.indexFresh && Boolean(nextMaker))
+                    : (rf.bookFresh && Boolean(nextMaker));
+                  if (!rfOk || !nextMaker) {
+                    sliceOutcome = { ok: false, kind: 'stopped', message: rf.staleReason ?? '调仓重挂前盘口或指数价不新鲜，安全停批' };
+                    break;
+                  }
+                  currentMakerPx = nextMaker;
+                  continue;
+                }
+                sliceOutcome = { ok: false, kind: 'stopped', message: res.message };
+                break;
+              }
+
+              // res.outcome === 'settled'
+              if (!isZero(res.filledSz)) {
+                sliceFilled = add(sliceFilled, res.filledSz);
+                sliceRem = cmp(sliceRem, res.filledSz) > 0 ? sub(sliceRem, res.filledSz) : '0';
+                sliceOutcome = { ok: true, filledSz: sliceFilled };
+                break;
+              }
+              if (res.postOnlyCanceled || res.timedOut) {
+                if (res.stopped || stopRequested || engineStopping) {
+                  sliceOutcome = { ok: true, filledSz: sliceFilled };
+                  break;
+                }
+                if (reposts >= config.maxRepostsPerSlice) {
+                  sliceOutcome = { ok: false, kind: 'stopped', message: `调仓 Post-Only 被拒/超时重挂达上限 ${config.maxRepostsPerSlice}` };
+                  break;
+                }
+                reposts++;
+                job.repostCount++;
+                commitOrBlockLedger(() => store.upsertJob(job), '调仓超时重挂计数写盘失败', plan.uid);
+                try {
+                  await withPhaseSignal(settleTimeoutMs, sig => refreshMarketInternal(sig), [stopController.signal]);
+                } catch (err) {
+                  sliceOutcome = { ok: false, kind: 'stopped', message: `调仓重挂前行情刷新失败：${sanitizeErrorText(err)}` };
+                  break;
+                }
+                const rf = evaluateMarketFreshness(latestEwy, latestKoru, config, now());
+                const nextMaker = side === 'buy' ? latestEwy.bestBid : latestEwy.bestAsk;
+                const rfOk = plan.direction === 'add_long_ewy'
+                  ? (rf.fresh && rf.indexFresh && Boolean(nextMaker))
+                  : (rf.bookFresh && Boolean(nextMaker));
+                if (!rfOk || !nextMaker) {
+                  sliceOutcome = { ok: false, kind: 'stopped', message: rf.staleReason ?? '调仓重挂前盘口或指数价不新鲜，安全停批' };
+                  break;
+                }
+                currentMakerPx = nextMaker;
+                continue;
+              }
+              sliceOutcome = { ok: true, filledSz: sliceFilled };
+              break;
             }
           } else {
             const iocPx = computeIocLimitPx(side, refPx, config.slippageBp, plan.ewySpecTickSz);
@@ -2913,6 +3437,9 @@ export function createOkxKoruEngine(
             }
             accountAttention = true;
             accountOutcome = 'attention';
+            if (plan.direction === 'reduce_long_ewy') {
+              recordReduceFault(plan);
+            }
             if (latestConfig.poolFaultPolicy === 'pause_all' || validPlans.length === 1) {
               const pos = markJobAndAccountAttention({
                 job,
@@ -2931,7 +3458,7 @@ export function createOkxKoruEngine(
               }
               return { job: maskedJob, position: maskedPos, outcome: 'attention' };
             }
-            // isolate_faulty：隔离故障账户，其余健康账户继续串行调仓
+            // isolate_faulty：隔离故障账户，其余非同主号健康账户继续串行调仓（同主号/未知主号加多将被 SMP 屏障 fail-closed 阻断）
             anyFaultIsolated = true;
             markSingleAccountAttention({
               uid: plan.uid,
@@ -2948,27 +3475,49 @@ export function createOkxKoruEngine(
           }
 
           if (!sliceOutcome.ok) {
-            accountOutcome = 'partial_stopped';
-            overallOutcome = 'partial_stopped';
+            accountOutcome = isZero(accountCompletedEwy) ? 'failed' : 'partial_stopped';
+            if (overallOutcome === 'completed' || overallOutcome === 'partial_capped') {
+              overallOutcome = isZero(job.completedEwyQty) ? 'failed' : 'partial_stopped';
+            }
             job.errorMessage = sliceOutcome.message;
             break;
           }
 
-          if (plan.direction === 'reduce_long_ewy') {
-            hasReduceExecuted = true;
-          }
           remaining = cmp(remaining, sliceOutcome.filledSz) > 0 ? sub(remaining, sliceOutcome.filledSz) : '0';
           accountCompletedEwy = add(accountCompletedEwy, sliceOutcome.filledSz);
-          job.completedSlices++;
+          if (!isZero(sliceOutcome.filledSz)) {
+            job.completedSlices++;
+          }
           job.updatedAt = now();
           commitOrBlockLedger(() => store.upsertJob(job), '调仓批次进度写盘失败', plan.uid);
         }
 
         if (!accountAttention) {
+          if (cmp(remaining, plan.ewySpecMinSz) >= 0) {
+            if (isZero(accountCompletedEwy)) {
+              if (accountOutcome === 'completed' || accountOutcome === 'partial_capped') {
+                accountOutcome = stopRequested || engineStopping ? 'partial_stopped' : 'failed';
+              }
+              if (overallOutcome === 'completed' || overallOutcome === 'partial_capped') {
+                overallOutcome = isZero(job.completedEwyQty) ? accountOutcome : 'partial_stopped';
+              }
+              if (accountOutcome === 'failed' && !job.errorMessage) {
+                job.errorMessage = `账户「${plan.label}」调仓未成交（剩余 ${remaining} 股）`;
+              }
+            } else {
+              if (accountOutcome === 'completed' || accountOutcome === 'partial_capped') {
+                accountOutcome = 'partial_stopped';
+              }
+              if (overallOutcome === 'completed' || overallOutcome === 'partial_capped') {
+                overallOutcome = 'partial_stopped';
+              }
+              job.stopReason = job.stopReason ?? `账户「${plan.label}」分片耗尽仍有 ${remaining} 股未成交`;
+            }
+          }
           const tsAcc = now();
           const ap = getOrCreateAccountPosition(plan.uid, plan.accountId, plan.kind);
           ap.rebalanceState = {
-            lastAutoNyDate: auto ? nyDate : ap.rebalanceState.lastAutoNyDate,
+            lastAutoNyDate: auto && !isZero(accountCompletedEwy) ? nyDate : ap.rebalanceState.lastAutoNyDate,
             lastRunAt: tsAcc,
             lastOutcome: accountOutcome,
             lastMessage: `账户「${plan.label}」${auto ? '自动' : '手动'}调仓结束（${accountOutcome}），EWY ${accountCompletedEwy}/${plan.deltaEwyQty} 股`,
@@ -2981,7 +3530,15 @@ export function createOkxKoruEngine(
 
       const endTs = now();
       if (job.status === 'running' || job.status === 'stopping') {
-        job.status = stopRequested || engineStopping ? 'stopped' : overallOutcome === 'failed' ? 'failed' : 'completed';
+        if (stopRequested || engineStopping) {
+          job.status = 'stopped';
+        } else if (overallOutcome === 'failed' || (overallOutcome === 'partial_stopped' && isZero(job.completedEwyQty))) {
+          job.status = 'failed';
+        } else if (overallOutcome === 'partial_stopped' || overallOutcome === 'skipped_cutoff') {
+          job.status = 'stopped';
+        } else {
+          job.status = 'completed';
+        }
         job.activeTokenUid = null;
         job.currentAccountId = null;
         job.currentAccountLabel = null;
@@ -3030,6 +3587,7 @@ export function createOkxKoruEngine(
 
   /** 校验当前是否允许变更池凭据/元数据。 */
   function assertCanMutatePool(ledgerBlockedStatus: 409 | 500 = 500): void {
+    options.assertWriter?.();
     if (engineStopping) {
       throw new ContractError(409, 'engine_stopping', '引擎正在停机，禁止修改账户池');
     }
@@ -3042,28 +3600,92 @@ export function createOkxKoruEngine(
     }
   }
 
-  function materializeLegacyDedicatedEntriesIfNeeded(): void {
-    if (store.listPoolAccounts().length > 0) return;
-    const diskEntries = accounts.listDedicatedEntries();
-    if (diskEntries.length === 0) return;
+  function materializeLegacyPoolEntriesIfNeeded(targetVirtualAccountId?: string): void {
+    const persisted = store.listPoolAccounts();
     const ts = now();
-    for (const entry of diskEntries) {
-      store.upsertPoolAccount(
-        {
-          accountId: entry.accountId,
-          kind: 'dedicated',
-          uid: entry.uid,
-          mainUid: entry.mainUid,
-          label: entry.label,
-          enabled: true,
-          maxEwySharesOverride: null,
-          maxKoruSharesOverride: null,
-          posMode: posModeByUid.get(entry.uid) ?? entry.posMode,
-          createdAt: Date.parse(entry.savedAt) || ts,
-          updatedAt: Date.parse(entry.savedAt) || ts,
-        },
-        { bumpRevision: false },
+    const config = store.getConfig();
+
+    if (persisted.length === 0) {
+      const seenUids = new Set<string>();
+      const diskEntries = accounts.listDedicatedEntries();
+      for (const entry of diskEntries) {
+        if (seenUids.has(entry.uid)) continue;
+        seenUids.add(entry.uid);
+        store.upsertPoolAccount(
+          {
+            accountId: entry.accountId,
+            kind: 'dedicated',
+            uid: entry.uid,
+            mainUid: entry.mainUid,
+            label: entry.label,
+            enabled: true,
+            maxEwySharesOverride: null,
+            maxKoruSharesOverride: null,
+            posMode: posModeByUid.get(entry.uid) ?? entry.posMode,
+            createdAt: Date.parse(entry.savedAt) || ts,
+            updatedAt: Date.parse(entry.savedAt) || ts,
+          },
+          { bumpRevision: false },
+        );
+      }
+
+      // 若当前一期来源为 native/oil 或存在活跃 native/oil 持仓，一并无损物化虚拟平台槽位，防新增专户覆盖或丢失来源
+      const platformSources = accounts.inspectPlatformSources();
+      const virtualPlatformKinds = new Set<'native' | 'oil'>();
+      if (config.accountSource === 'native' || config.accountSource === 'oil') {
+        virtualPlatformKinds.add(config.accountSource);
+      }
+      if (targetVirtualAccountId === SLOT_NATIVE_ID) virtualPlatformKinds.add('native');
+      if (targetVirtualAccountId === SLOT_OIL_ID) virtualPlatformKinds.add('oil');
+      for (const ap of listEffectiveAccountPositions()) {
+        if (
+          (ap.accountSource === 'native' || ap.accountSource === 'oil')
+          && (
+            ap.position.status !== 'flat'
+            || !isZero(ap.position.ewyQty)
+            || !isZero(ap.position.koruQty)
+            || listUnresolvedOrdersForUid(ap.uid).length > 0
+            || store.getAccountSettledBarriers(ap.uid).length > 0
+          )
+        ) {
+          virtualPlatformKinds.add(ap.accountSource);
+        }
+      }
+      for (const kind of virtualPlatformKinds) {
+        const inspected = platformSources[kind];
+        if (!inspected.configured || !inspected.uid || seenUids.has(inspected.uid)) continue;
+        seenUids.add(inspected.uid);
+        const slotId = kind === 'native' ? SLOT_NATIVE_ID : SLOT_OIL_ID;
+        store.upsertPoolAccount(
+          {
+            accountId: slotId,
+            kind,
+            uid: inspected.uid,
+            mainUid: mainUidByUid.get(inspected.uid) ?? null,
+            label: defaultLabelForKind(kind),
+            enabled: true,
+            maxEwySharesOverride: null,
+            maxKoruSharesOverride: null,
+            posMode: posModeByUid.get(inspected.uid) ?? null,
+            createdAt: ts,
+            updatedAt: ts,
+          },
+          { bumpRevision: false },
+        );
+      }
+      return;
+    }
+
+    if (
+      (targetVirtualAccountId === SLOT_NATIVE_ID || targetVirtualAccountId === SLOT_OIL_ID)
+      && !store.getPoolAccount(targetVirtualAccountId)
+    ) {
+      const virtualEntry = listEffectivePoolAccounts(config).entries.find(
+        e => e.isVirtual && e.record.accountId === targetVirtualAccountId,
       );
+      if (virtualEntry && !store.getPoolAccountByUid(virtualEntry.record.uid)) {
+        store.upsertPoolAccount(virtualEntry.record, { bumpRevision: false });
+      }
     }
   }
 
@@ -3096,6 +3718,21 @@ export function createOkxKoruEngine(
     }
     for (const entry of accounts.listDedicatedEntries()) {
       uids.add(entry.uid);
+    }
+    const config = store.getConfig();
+    for (const { record } of listEffectivePoolAccounts(config).entries) {
+      if (record.uid) uids.add(record.uid);
+    }
+    for (const ap of listEffectiveAccountPositions()) {
+      if (
+        ap.position.status !== 'flat'
+        || !isZero(ap.position.ewyQty)
+        || !isZero(ap.position.koruQty)
+        || listUnresolvedOrdersForUid(ap.uid).length > 0
+        || store.getAccountSettledBarriers(ap.uid).length > 0
+      ) {
+        uids.add(ap.uid);
+      }
     }
     return uids;
   }
@@ -3255,15 +3892,14 @@ export function createOkxKoruEngine(
           continue;
         }
 
-        // pause_all 策略下若全池存在任意 attention 账户，自动调仓仅拦截加多、L084 仍放行减多
-        const anyAttentionInPool = listEffectiveAccountPositions().some(p => p.position.status === 'attention');
-        if (config.poolFaultPolicy === 'pause_all' && anyAttentionInPool && plan.direction === 'add_long_ewy') {
-          continue;
-        }
         executablePlans.push(plan);
       }
 
-      if (executablePlans.length === 0) return;
+      // pause_all 策略下须在全部 dueAccounts 评估完成后统一复核 attention，杜绝先健康后失配的顺序竞态（保留 L084 减多）
+      const finalPlans = config.poolFaultPolicy === 'pause_all' && hasAnyAttentionAccountInPool()
+        ? executablePlans.filter(plan => plan.direction === 'reduce_long_ewy')
+        : executablePlans;
+      if (finalPlans.length === 0) return;
 
       const autoReqId = `auto-rb-${nyDate}-${randomUUID().slice(0, 8)}`;
       await trackTask(
@@ -3273,12 +3909,12 @@ export function createOkxKoruEngine(
           payloadHash: null,
           auto: true,
           nyDate,
-          plans: executablePlans,
+          plans: finalPlans,
           ordType: 'ioc',
           config,
-          scope: executablePlans.length > 1 ? 'pool' : 'account',
-          targetAccountId: executablePlans.length === 1 ? executablePlans[0]!.accountId : null,
-          targetAccountLabel: executablePlans.length === 1 ? executablePlans[0]!.label : null,
+          scope: finalPlans.length > 1 ? 'pool' : 'account',
+          targetAccountId: finalPlans.length === 1 ? finalPlans[0]!.accountId : null,
+          targetAccountLabel: finalPlans.length === 1 ? finalPlans[0]!.label : null,
           recordTradeRequest: false,
         }),
       );
@@ -3322,39 +3958,65 @@ export function createOkxKoruEngine(
     },
 
     async saveDedicatedAccount(body: unknown, signal: AbortSignal): Promise<OkxKoruAccountView> {
-      const view = await accounts.saveDedicated(body, signal);
-      const entry = accounts.listDedicatedEntries().find(e => e.accountId === DEFAULT_DEDICATED_ID)
-        ?? accounts.listDedicatedEntries()[0];
-      if (entry) {
-        posModeByUid.set(entry.uid, entry.posMode);
-        if (entry.mainUid) mainUidByUid.set(entry.uid, entry.mainUid);
-        const existing = store.getPoolAccount(DEFAULT_DEDICATED_ID);
-        const ts = now();
-        store.upsertPoolAccount(
-          {
-            accountId: DEFAULT_DEDICATED_ID,
-            kind: 'dedicated',
-            uid: entry.uid,
-            mainUid: entry.mainUid,
-            label: existing?.label ?? entry.label,
-            enabled: existing?.enabled ?? true,
-            maxEwySharesOverride: existing?.maxEwySharesOverride ?? null,
-            maxKoruSharesOverride: existing?.maxKoruSharesOverride ?? null,
-            posMode: entry.posMode,
-            createdAt: existing?.createdAt ?? ts,
-            updatedAt: ts,
-          },
-          { bumpRevision: true },
-        );
+      const canMutateDedicated = (): void => {
+        options.assertWriter?.();
+        if (engineStopping) {
+          throw new ContractError(409, 'engine_stopping', '引擎正在停机，禁止修改 OKX 专户');
+        }
+      };
+      canMutateDedicated();
+      const existingUids = collectAllExistingPoolUids();
+      const curDedicated = store.getPoolAccount(DEFAULT_DEDICATED_ID)
+        ?? accounts.listDedicatedEntries().find(e => e.accountId === DEFAULT_DEDICATED_ID)
+        ?? null;
+      if (curDedicated) {
+        existingUids.delete(curDedicated.uid);
       }
+
+      await accounts.saveDedicated(body, signal, {
+        existingUids,
+        canMutate: canMutateDedicated,
+        onCommitted: entry => {
+          store.transaction(() => {
+            canMutateDedicated();
+            const existing = store.getPoolAccount(DEFAULT_DEDICATED_ID);
+            const ts = now();
+            store.upsertPoolAccount(
+              {
+                accountId: DEFAULT_DEDICATED_ID,
+                kind: 'dedicated',
+                uid: entry.uid,
+                mainUid: entry.mainUid,
+                label: existing?.label ?? entry.label,
+                enabled: existing?.enabled ?? true,
+                maxEwySharesOverride: existing?.maxEwySharesOverride ?? null,
+                maxKoruSharesOverride: existing?.maxKoruSharesOverride ?? null,
+                posMode: entry.posMode,
+                createdAt: existing?.createdAt ?? ts,
+                updatedAt: ts,
+              },
+              { bumpRevision: true },
+            );
+          });
+          posModeByUid.set(entry.uid, entry.posMode);
+          if (entry.mainUid) mainUidByUid.set(entry.uid, entry.mainUid);
+        },
+      });
       const config = store.getConfig();
       return buildAccountView(config);
     },
 
     resetDedicatedAccount(): OkxKoruAccountView {
+      const canResetDedicated = (): void => {
+        options.assertWriter?.();
+        if (engineStopping) {
+          throw new ContractError(409, 'engine_stopping', '引擎正在停机，禁止移除 OKX 专户');
+        }
+      };
+      canResetDedicated();
       const config = store.getConfig();
       const dedicatedRows = store.listPoolAccounts().filter(r => r.kind === 'dedicated');
-      const view = accounts.resetDedicated(config.accountSource);
+      const view = accounts.resetDedicated(config.accountSource, { canMutate: canResetDedicated });
       for (const row of dedicatedRows) {
         if (!hasAccountPositionOrPending(row.uid)) {
           store.deletePoolAccount(row.accountId);
@@ -3375,6 +4037,12 @@ export function createOkxKoruEngine(
       if (kind !== 'dedicated' && kind !== 'native' && kind !== 'oil') {
         throw new ContractError(400, 'invalid_body', '账户类型 kind 须为 dedicated、native 或 oil');
       }
+      assertAllowedBodyKeys(
+        body,
+        kind === 'dedicated' ? ALLOWED_ADD_POOL_ACCOUNT_KEYS : ALLOWED_ADD_PLATFORM_POOL_ACCOUNT_KEYS,
+        '新增池账户请求体',
+        false,
+      );
       const label = validatePoolLabel(body.label);
       const maxEwySharesOverride = parseOptionalShareCap(body.maxEwySharesOverride, 1, 50_000, '单账户 EWY 硬帽覆写');
       const maxKoruSharesOverride = parseOptionalShareCap(body.maxKoruSharesOverride, 1, 500_000, '单账户 KORU 硬帽覆写');
@@ -3383,8 +4051,8 @@ export function createOkxKoruEngine(
         throw new ContractError(400, 'invalid_body', 'enabled 须为布尔值');
       }
 
-      // 若之前仅有磁盘 v1 专户尚未入库 pool_accounts，先无损物化到 pool_accounts，防迁移后丢失原专户与重名冲突
-      materializeLegacyDedicatedEntriesIfNeeded();
+      // 若之前仅有磁盘 v1 专户或活跃虚拟 native/oil 槽位尚未入库 pool_accounts，先无损物化，防迁移后丢失来源与重名冲突
+      materializeLegacyPoolEntriesIfNeeded();
       assertPoolCapacityAvailable(kind);
       assertUniquePoolLabel(label);
       const existingUids = collectAllExistingPoolUids();
@@ -3539,12 +4207,13 @@ export function createOkxKoruEngine(
       if (!isObject(body)) {
         throw new ContractError(400, 'invalid_body', '轮换凭据请求体须为对象');
       }
+      assertAllowedBodyKeys(body, ALLOWED_ROTATE_POOL_CREDENTIAL_KEYS, '轮换凭据请求体', false);
       const accountId = typeof body.accountId === 'string' ? body.accountId.trim() : '';
       if (!accountId) {
         throw new ContractError(400, 'invalid_body', '缺少有效的 accountId');
       }
 
-      materializeLegacyDedicatedEntriesIfNeeded();
+      materializeLegacyPoolEntriesIfNeeded();
       const rec = store.getPoolAccount(accountId);
       if (!rec) {
         throw new ContractError(409, 'account_not_found', `账户池中未找到账户 ${accountId}`);
@@ -3591,6 +4260,7 @@ export function createOkxKoruEngine(
         if (!isObject(body)) {
           throw new ContractError(400, 'invalid_body', '更新池账户请求体须为对象');
         }
+        assertAllowedBodyKeys(body, ALLOWED_UPDATE_POOL_ACCOUNT_KEYS, '更新池账户请求体');
         const accountId = typeof body.accountId === 'string' ? body.accountId.trim() : '';
         if (!accountId) {
           throw new ContractError(400, 'invalid_body', '缺少有效的 accountId');
@@ -3611,8 +4281,15 @@ export function createOkxKoruEngine(
           }
         }
 
-        materializeLegacyDedicatedEntriesIfNeeded();
-        const rec = store.getPoolAccount(accountId);
+        // 先定位已有池记录或有效虚拟投影槽位（slot-native / slot-oil / 磁盘 v1 专户），全部校验通过后再无损物化落库
+        const curConfigForLookup = store.getConfig();
+        const existingPersisted = store.getPoolAccount(accountId);
+        const virtualMatch = !existingPersisted
+          ? listEffectivePoolAccounts(curConfigForLookup).entries.find(
+            e => e.isVirtual && e.record.accountId === accountId,
+          )?.record ?? null
+          : null;
+        const rec = existingPersisted ?? virtualMatch;
         if (!rec) {
           throw new ContractError(409, 'account_not_found', `账户池中未找到账户 ${accountId}`);
         }
@@ -3637,13 +4314,16 @@ export function createOkxKoruEngine(
           ? parseOptionalShareCap(body.maxKoruSharesOverride, 1, 500_000, '单账户 KORU 硬帽覆写')
           : rec.maxKoruSharesOverride;
 
-        if (rec.kind === 'dedicated' && nextLabel !== rec.label) {
+        const prevLabel = rec.label;
+        let diskLabelUpdated = false;
+        if (rec.kind === 'dedicated' && nextLabel !== prevLabel) {
           await accounts.updateDedicatedEntryLabel(rec.accountId, nextLabel, () => {
             assertCanMutatePool(409);
             if (expectedPoolRevision !== undefined && store.getPoolRevision() !== expectedPoolRevision) {
               throw new ContractError(409, 'pool_revision_conflict', '账户池版本已变更，请刷新后重试');
             }
           });
+          diskLabelUpdated = true;
         }
 
         const nextRec: OkxKoruPoolAccountRecord = {
@@ -3655,37 +4335,46 @@ export function createOkxKoruEngine(
           updatedAt: now(),
         };
 
-        return store.transaction(() => {
-          assertCanMutatePool(409);
-          assertUniquePoolLabel(nextRec.label, nextRec.accountId);
-          store.upsertPoolAccount(nextRec, {
-            bumpRevision: true,
-            ...(expectedPoolRevision !== undefined ? { expectedPoolRevision } : {}),
+        try {
+          return store.transaction(() => {
+            assertCanMutatePool(409);
+            materializeLegacyPoolEntriesIfNeeded(accountId);
+            assertUniquePoolLabel(nextRec.label, nextRec.accountId);
+            store.upsertPoolAccount(nextRec, {
+              bumpRevision: true,
+              ...(expectedPoolRevision !== undefined ? { expectedPoolRevision } : {}),
+            });
+            const config = store.getConfig();
+            const pool = buildPoolView(config, now());
+            const account = pool.accounts.find(a => a.accountId === nextRec.accountId)!;
+            const accountView = buildAccountView(config);
+            const result: OkxKoruPoolMutationResult = { account, pool, accountView };
+            store.saveTradeRequest({
+              requestId,
+              subject,
+              operation: 'okx-account-update',
+              state: 'accepted',
+              rejectionCode: null,
+              referenceKind: 'pool_account',
+              referenceId: nextRec.accountId,
+              payloadHash,
+              responseJson: JSON.stringify(result),
+              acceptedAt: now(),
+            });
+            return result;
           });
-          const config = store.getConfig();
-          const pool = buildPoolView(config, now());
-          const account = pool.accounts.find(a => a.accountId === nextRec.accountId)!;
-          const accountView = buildAccountView(config);
-          const result: OkxKoruPoolMutationResult = { account, pool, accountView };
-          store.saveTradeRequest({
-            requestId,
-            subject,
-            operation: 'okx-account-update',
-            state: 'accepted',
-            rejectionCode: null,
-            referenceKind: 'pool_account',
-            referenceId: nextRec.accountId,
-            payloadHash,
-            responseJson: JSON.stringify(result),
-            acceptedAt: now(),
-          });
-          return result;
-        });
+        } catch (err) {
+          if (diskLabelUpdated) {
+            await accounts.updateDedicatedEntryLabel(rec.accountId, prevLabel).catch(() => undefined);
+          }
+          throw err;
+        }
       });
     },
 
     async removePoolAccount(body: unknown, requestId: string, subject: string): Promise<OkxKoruPoolRemoveResult> {
       return runIdempotent(requestId, subject, 'okx-account-remove', body, async payloadHash => {
+        options.assertWriter?.();
         if (engineStopping) {
           throw new ContractError(409, 'engine_stopping', '引擎正在停机，禁止移除账户');
         }
@@ -3699,6 +4388,7 @@ export function createOkxKoruEngine(
         if (!isObject(body)) {
           throw new ContractError(400, 'invalid_body', '移除池账户请求体须为对象');
         }
+        assertAllowedBodyKeys(body, ALLOWED_REMOVE_POOL_ACCOUNT_KEYS, '移除池账户请求体');
         const accountId = typeof body.accountId === 'string' ? body.accountId.trim() : '';
         if (!accountId) {
           throw new ContractError(400, 'invalid_body', '缺少有效的 accountId');
@@ -3720,13 +4410,14 @@ export function createOkxKoruEngine(
           }
         }
 
-        materializeLegacyDedicatedEntriesIfNeeded();
+        materializeLegacyPoolEntriesIfNeeded();
         const rec = store.getPoolAccount(accountId);
         if (!rec) {
           throw new ContractError(409, 'account_not_found', `账户池中未找到账户 ${accountId}`);
         }
 
         const assertRemovable = (): void => {
+          options.assertWriter?.();
           if (activeJob !== null) {
             throw new ContractError(409, 'job_in_progress', '存在正在运行的任务，禁止移除池账户');
           }
@@ -4263,10 +4954,17 @@ export function createOkxKoruEngine(
           effectiveMaxKoru: number;
           plannedEwyQty: string;
           plannedKoruEstQty: string;
+          reservedEwyNotionalUsd: number;
+          reservedKoruNotionalUsd: number;
+          reservedNotionalUsd: number;
+          usedEwyNotionalUsd: number;
+          usedKoruNotionalUsd: number;
+          usedNotionalUsd: number;
           lastTokenAt: number;
           faulted: boolean;
           capped: boolean;
           marginSkipped: boolean;
+          quotaCapped: boolean;
         }
 
         const resolvedParticipants: { ref: CachedParticipantRef; resolved: ResolvedOkxAccount }[] = [];
@@ -4301,16 +4999,19 @@ export function createOkxKoruEngine(
             }
 
             // 按参与 UID 逐户预留 L205 配额，任一失败 finally 统一回滚释放
-            if (options.checkL205Quota) {
-              for (const { ref, resolved } of resolvedParticipants) {
-                const ewyNotional = round2(Number(ref.plannedEwyQty) * Number(pv.ewyMakerBidPx));
-                const koruNotional = round2(Number(ref.plannedKoruEstQty) * Number(pv.koruIndexPx));
+            const initialReservedByUid = new Map<string, { ewy: number; koru: number }>();
+            for (const { ref, resolved } of resolvedParticipants) {
+              const ewyNotional = round2(Number(ref.plannedEwyQty) * Number(pv.ewyMakerBidPx));
+              const koruNotional = round2(Number(ref.plannedKoruEstQty) * Number(pv.koruIndexPx));
+              const ewyReserve = ewyNotional > 0 ? ewyNotional : pv.ewyTargetNotionalUsd;
+              const koruReserve = koruNotional > 0 ? koruNotional : pv.koruTargetNotionalUsd;
+              if (options.checkL205Quota) {
                 const r1 = options.checkL205Quota({
                   venue: 'okx',
                   accountKey: `okx:${resolved.uid}`,
                   symbol: OKX_EWY_SYMBOL,
                   action: 'open',
-                  additionalNotionalUsd: ewyNotional > 0 ? ewyNotional : pv.ewyTargetNotionalUsd,
+                  additionalNotionalUsd: ewyReserve,
                 });
                 if (typeof r1 === 'function') quotaReleases.push(r1);
                 const r2 = options.checkL205Quota({
@@ -4318,10 +5019,11 @@ export function createOkxKoruEngine(
                   accountKey: `okx:${resolved.uid}`,
                   symbol: OKX_KORU_SYMBOL,
                   action: 'open',
-                  additionalNotionalUsd: koruNotional > 0 ? koruNotional : pv.koruTargetNotionalUsd,
+                  additionalNotionalUsd: koruReserve,
                 });
                 if (typeof r2 === 'function') quotaReleases.push(r2);
               }
+              initialReservedByUid.set(resolved.uid, { ewy: ewyReserve, koru: koruReserve });
             }
 
             // 逐户发单前远端挂单/条件单/逐仓/未归属仓核查
@@ -4332,6 +5034,7 @@ export function createOkxKoruEngine(
                 allowRemotePosition: ap?.position.status === 'open',
                 expectedUid: ap?.position.bindingUid ?? resolved.uid,
               });
+              const initRes = initialReservedByUid.get(resolved.uid) ?? { ewy: 0, koru: 0 };
               runtimes.push({
                 accountId: ref.accountId,
                 uid: resolved.uid,
@@ -4344,10 +5047,17 @@ export function createOkxKoruEngine(
                 effectiveMaxKoru: ref.effectiveMaxKoru,
                 plannedEwyQty: ref.plannedEwyQty,
                 plannedKoruEstQty: ref.plannedKoruEstQty,
+                reservedEwyNotionalUsd: initRes.ewy,
+                reservedKoruNotionalUsd: initRes.koru,
+                reservedNotionalUsd: round2(initRes.ewy + initRes.koru),
+                usedEwyNotionalUsd: 0,
+                usedKoruNotionalUsd: 0,
+                usedNotionalUsd: 0,
                 lastTokenAt: 0,
                 faulted: false,
                 capped: false,
                 marginSkipped: false,
+                quotaCapped: false,
               });
             }
 
@@ -4503,7 +5213,7 @@ export function createOkxKoruEngine(
                   job.stopReason = f.staleReason ?? '续批前行情或指数价过期，安全停批';
                   break;
                 }
-                // 可选批间进场贴水与日化净资金费门控复核
+                // 可选批间进场贴水与日化净资金费门控复核（指标缺失按 fail-closed 停发剩余批次）
                 const curCfg = store.getConfig();
                 const stepMetrics = computeOkxKoruMetrics({
                   config: curCfg,
@@ -4512,21 +5222,25 @@ export function createOkxKoruEngine(
                   position: store.getLedgerState().position,
                   now: now(),
                 });
-                if (
-                  curCfg.maxEntryBasisKoruBp !== null
-                  && stepMetrics.netEntryBasisKoruBp !== null
-                  && stepMetrics.netEntryBasisKoruBp > curCfg.maxEntryBasisKoruBp
-                ) {
-                  job.stopReason = `批间进场综合贴水 ${stepMetrics.netEntryBasisKoruBp} bp 超过上限 ${curCfg.maxEntryBasisKoruBp} bp，安全停批`;
-                  break;
+                if (curCfg.maxEntryBasisKoruBp !== null) {
+                  if (stepMetrics.netEntryBasisKoruBp === null) {
+                    job.stopReason = `批间进场综合贴水门控已开启（上限 ${curCfg.maxEntryBasisKoruBp} bp），但当前贴水指标不可用，按 fail-closed 安全停批`;
+                    break;
+                  }
+                  if (stepMetrics.netEntryBasisKoruBp > curCfg.maxEntryBasisKoruBp) {
+                    job.stopReason = `批间进场综合贴水 ${stepMetrics.netEntryBasisKoruBp} bp 超过上限 ${curCfg.maxEntryBasisKoruBp} bp，安全停批`;
+                    break;
+                  }
                 }
-                if (
-                  curCfg.maxDailyFundingKoruBp !== null
-                  && stepMetrics.dailyNetFundingKoruBp !== null
-                  && stepMetrics.dailyNetFundingKoruBp > curCfg.maxDailyFundingKoruBp
-                ) {
-                  job.stopReason = `批间日化净资金费 ${stepMetrics.dailyNetFundingKoruBp} bp 超过上限 ${curCfg.maxDailyFundingKoruBp} bp，安全停批`;
-                  break;
+                if (curCfg.maxDailyFundingKoruBp !== null) {
+                  if (stepMetrics.dailyNetFundingKoruBp === null) {
+                    job.stopReason = `批间日化净资金费门控已开启（上限 ${curCfg.maxDailyFundingKoruBp} bp），但当前资金费率指标不可用，按 fail-closed 安全停批`;
+                    break;
+                  }
+                  if (stepMetrics.dailyNetFundingKoruBp > curCfg.maxDailyFundingKoruBp) {
+                    job.stopReason = `批间日化净资金费 ${stepMetrics.dailyNetFundingKoruBp} bp 超过上限 ${curCfg.maxDailyFundingKoruBp} bp，安全停批`;
+                    break;
+                  }
                 }
               }
 
@@ -4535,15 +5249,19 @@ export function createOkxKoruEngine(
                 : '0';
               if (cmp(remTargetEwy, cached.ewySpecMinSz) < 0) break;
 
-              // 选取下一个水位最低且健康、未满帽、保证金充足的账户接管全局唯一令牌
+              // 选取下一个水位最低且健康、未满帽、保证金与 L205 配额充足的账户接管全局唯一令牌
               const curConfig = store.getConfig();
-              let picked: { acct: OpenParticipantRuntime; headroomEwy: string } | null = null;
+              const sliceNotionalCap = Math.min(pv.sliceEwyNotionalUsd, Number(cached.ewySpecMaxLmtAmt));
+              const maxSliceEwy = divFloorToStep(numberToDecimal(sliceNotionalCap), latestEwy.bestBid!, cached.ewySpecLotSz);
+              const hardMaxLmtEwy = divFloorToStep(cached.ewySpecMaxLmtAmt, latestEwy.bestBid!, cached.ewySpecLotSz);
+              let picked: { acct: OpenParticipantRuntime; headroomEwy: string; sliceTargetEwy: string } | null = null;
               let pauseJobResult: { job: OkxKoruJob; position: OkxKoruPosition } | null = null;
+              let lastQuotaSkipReason: string | null = null;
 
               for (;;) {
                 const eligible: { acct: OpenParticipantRuntime; ewyQty: string; headroomEwy: string }[] = [];
                 for (const rt of runtimes) {
-                  if (rt.faulted || rt.capped || rt.marginSkipped) continue;
+                  if (rt.faulted || rt.capped || rt.marginSkipped || rt.quotaCapped) continue;
                   const ap = getOrCreateAccountPosition(rt.uid, rt.accountId, rt.kind);
                   if (ap.position.status === 'attention') {
                     rt.faulted = true;
@@ -4643,7 +5361,84 @@ export function createOkxKoruEngine(
                   }
                 }
 
-                picked = { acct: candidate.acct, headroomEwy: candidate.headroomEwy };
+                const hardMaxEwy = decMin(hardMaxLmtEwy, candidate.headroomEwy);
+                const candidateSliceEwy = computeBoundedSliceQty(
+                  remTargetEwy,
+                  maxSliceEwy,
+                  cached.ewySpecMinSz,
+                  cached.ewySpecLotSz,
+                  hardMaxEwy,
+                );
+                if (cmp(candidateSliceEwy, cached.ewySpecMinSz) < 0) {
+                  candidate.acct.capped = true;
+                  continue;
+                }
+
+                // BE-P1-2：故障隔离/跳过承接剩余批次时追加单账户 L205 配额增量校验与预留，防止突破单号配额上限
+                if (options.checkL205Quota) {
+                  const sliceEwyNotional = round2(Number(candidateSliceEwy) * Number(latestEwy.bestBid!));
+                  const sliceKoruEstQty = computeKoruHedgeQty(
+                    candidateSliceEwy,
+                    latestEwy.indexPrice!,
+                    latestKoru.indexPrice!,
+                    cached.koruSpecLotSz,
+                  );
+                  const sliceKoruNotional = round2(Number(sliceKoruEstQty) * Number(latestKoru.indexPrice!));
+                  const sliceTotalNotional = round2(sliceEwyNotional + sliceKoruNotional);
+                  if (candidate.acct.usedNotionalUsd + sliceTotalNotional > candidate.acct.reservedNotionalUsd + 0.01) {
+                    const deltaEwy = round2(
+                      Math.max(0, candidate.acct.usedEwyNotionalUsd + sliceEwyNotional - candidate.acct.reservedEwyNotionalUsd),
+                    );
+                    const deltaKoru = round2(
+                      Math.max(0, candidate.acct.usedKoruNotionalUsd + sliceKoruNotional - candidate.acct.reservedKoruNotionalUsd),
+                    );
+                    const stepReleases: (() => void)[] = [];
+                    try {
+                      if (deltaEwy > 0) {
+                        const r1 = options.checkL205Quota({
+                          venue: 'okx',
+                          accountKey: `okx:${candidate.acct.uid}`,
+                          symbol: OKX_EWY_SYMBOL,
+                          action: 'open',
+                          additionalNotionalUsd: deltaEwy,
+                        });
+                        if (typeof r1 === 'function') stepReleases.push(r1);
+                      }
+                      if (deltaKoru > 0) {
+                        const r2 = options.checkL205Quota({
+                          venue: 'okx',
+                          accountKey: `okx:${candidate.acct.uid}`,
+                          symbol: OKX_KORU_SYMBOL,
+                          action: 'open',
+                          additionalNotionalUsd: deltaKoru,
+                        });
+                        if (typeof r2 === 'function') stepReleases.push(r2);
+                      }
+                      for (const rel of stepReleases) quotaReleases.push(rel);
+                      candidate.acct.reservedEwyNotionalUsd = round2(candidate.acct.reservedEwyNotionalUsd + deltaEwy);
+                      candidate.acct.reservedKoruNotionalUsd = round2(candidate.acct.reservedKoruNotionalUsd + deltaKoru);
+                      candidate.acct.reservedNotionalUsd = round2(
+                        candidate.acct.reservedEwyNotionalUsd + candidate.acct.reservedKoruNotionalUsd,
+                      );
+                    } catch (err) {
+                      for (const rel of stepReleases) {
+                        try { rel(); } catch { /* ignore */ }
+                      }
+                      if (err instanceof ContractError && (err.status === 409 || err.code.startsWith('l205_'))) {
+                        candidate.acct.quotaCapped = true;
+                        lastQuotaSkipReason = err.message;
+                        continue;
+                      }
+                      throw err;
+                    }
+                  }
+                }
+
+                picked = {
+                  acct: candidate.acct,
+                  headroomEwy: candidate.headroomEwy,
+                  sliceTargetEwy: candidateSliceEwy,
+                };
                 break;
               }
 
@@ -4652,28 +5447,16 @@ export function createOkxKoruEngine(
                 if (runtimes.every(r => r.faulted)) {
                   job.status = 'attention';
                   job.stopReason = '所有参与账户均已触发故障隔离，任务转待人工核对';
-                } else if (runtimes.every(r => r.capped || r.faulted || r.marginSkipped)) {
-                  job.stopReason = '所有剩余健康账户均已达硬帽或可用保证金下限，停止续批';
+                } else if (runtimes.every(r => r.capped || r.faulted || r.marginSkipped || r.quotaCapped)) {
+                  job.stopReason = lastQuotaSkipReason
+                    ? `所有剩余健康账户均已达硬帽、L205 配额或可用保证金下限（${lastQuotaSkipReason}），停止续批`
+                    : '所有剩余健康账户均已达硬帽或可用保证金下限，停止续批';
                 }
                 break;
               }
 
               const acct = picked.acct;
-              const sliceNotionalCap = Math.min(pv.sliceEwyNotionalUsd, Number(cached.ewySpecMaxLmtAmt));
-              const maxSliceEwy = divFloorToStep(numberToDecimal(sliceNotionalCap), latestEwy.bestBid!, cached.ewySpecLotSz);
-              const hardMaxLmtEwy = divFloorToStep(cached.ewySpecMaxLmtAmt, latestEwy.bestBid!, cached.ewySpecLotSz);
-              const hardMaxEwy = decMin(hardMaxLmtEwy, picked.headroomEwy);
-              const sliceTargetEwy = computeBoundedSliceQty(
-                remTargetEwy,
-                maxSliceEwy,
-                cached.ewySpecMinSz,
-                cached.ewySpecLotSz,
-                hardMaxEwy,
-              );
-              if (cmp(sliceTargetEwy, cached.ewySpecMinSz) < 0) {
-                acct.capped = true;
-                continue;
-              }
+              const sliceTargetEwy = picked.sliceTargetEwy;
 
               // 授予全局唯一令牌并在发单前落盘（供崩溃恢复精准定位受影响 UID）
               acct.lastTokenAt = ++tokenSeq;
@@ -4853,6 +5636,7 @@ export function createOkxKoruEngine(
                 );
 
                 let hedgeFaulted = false;
+                let sliceFilledKoru = '0';
                 if (cmp(targetKoruQty, cached.koruSpecMinSz) >= 0) {
                   let remKoruQty = targetKoruQty;
                   let curKoruBid = freshIndex.koruBestBid;
@@ -4929,6 +5713,7 @@ export function createOkxKoruEngine(
                     }
 
                     if (!isZero(hRes.filledSz)) {
+                      sliceFilledKoru = add(sliceFilledKoru, hRes.filledSz);
                       remKoruQty = cmp(remKoruQty, hRes.filledSz) > 0 ? sub(remKoruQty, hRes.filledSz) : '0';
                     }
                   }
@@ -4955,6 +5740,17 @@ export function createOkxKoruEngine(
                     : '0';
                   unhedgedEwyByUid.set(acct.uid, acctUnhedgedEwy);
                 }
+
+                // 累计本账户实际消耗名义额，供后续承接剩余批次时精确核算 L205 配额增量
+                const filledEwyNotional = round2(
+                  Number(sliceFilledEwy) * Number(latestEwy.bestBid ?? latestEwy.indexPrice ?? pv.ewyMakerBidPx),
+                );
+                const filledKoruNotional = round2(
+                  Number(sliceFilledKoru) * Number(latestKoru.indexPrice ?? pv.koruIndexPx),
+                );
+                acct.usedEwyNotionalUsd = round2(acct.usedEwyNotionalUsd + filledEwyNotional);
+                acct.usedKoruNotionalUsd = round2(acct.usedKoruNotionalUsd + filledKoruNotional);
+                acct.usedNotionalUsd = round2(acct.usedEwyNotionalUsd + acct.usedKoruNotionalUsd);
 
                 // 本批完结，释放全局唯一令牌
                 job.activeTokenUid = null;
@@ -5067,6 +5863,7 @@ export function createOkxKoruEngine(
         label: string;
         kind: OkxKoruAccountSource;
         uid: string;
+        effectiveMaxEwyShares: number;
         ap: OkxKoruAccountPositionRecord;
       }
 
@@ -5081,6 +5878,7 @@ export function createOkxKoruEngine(
         const uid = poolRec?.uid ?? posFallback!.uid;
         const kind = poolRec?.kind ?? posFallback!.accountSource;
         const label = poolRec?.label ?? defaultLabelForKind(kind);
+        const effMaxEwy = poolRec ? effectiveMaxEwyShares(poolRec, config) : config.defaultMaxEwySharesPerAccount;
         const ap = getEffectiveAccountPosition(uid);
         if (!ap || ap.position.status !== 'open' || (isZero(ap.position.ewyQty) && isZero(ap.position.koruQty))) {
           throw new ContractError(
@@ -5092,7 +5890,7 @@ export function createOkxKoruEngine(
           );
         }
         targetAccountLabel = label;
-        targetList = [{ accountId: targetAccountId, label, kind, uid, ap }];
+        targetList = [{ accountId: targetAccountId, label, kind, uid, effectiveMaxEwyShares: effMaxEwy, ap }];
       } else {
         for (const ap of allPositions) {
           if (ap.position.status === 'flat' && isZero(ap.position.ewyQty) && isZero(ap.position.koruQty)) continue;
@@ -5102,6 +5900,7 @@ export function createOkxKoruEngine(
             label: poolRec?.label ?? defaultLabelForKind(ap.accountSource),
             kind: poolRec?.kind ?? ap.accountSource,
             uid: ap.uid,
+            effectiveMaxEwyShares: poolRec ? effectiveMaxEwyShares(poolRec, config) : config.defaultMaxEwySharesPerAccount,
             ap,
           });
         }
@@ -5202,6 +6001,7 @@ export function createOkxKoruEngine(
         posMode: x.posMode,
         currentEwyQty: x.item.ap.position.ewyQty,
         currentKoruQty: x.item.ap.position.koruQty,
+        effectiveMaxEwyShares: x.item.effectiveMaxEwyShares,
         skippedReason: x.skippedReason,
       }));
 
@@ -5250,7 +6050,7 @@ export function createOkxKoruEngine(
           kind: x.item.kind,
           label: x.item.label,
           positionRevision: x.item.ap.position.revision,
-          effectiveMaxEwy: config.defaultMaxEwySharesPerAccount,
+          effectiveMaxEwy: x.item.effectiveMaxEwyShares,
           effectiveMaxKoru: config.defaultMaxKoruSharesPerAccount,
           plannedEwyQty: alloc.closeEwyQty,
           plannedKoruEstQty: alloc.estCloseKoruQty,
@@ -6183,12 +6983,42 @@ export function createOkxKoruEngine(
         evalResults.push(res);
       }
 
-      const okPlans = orderRebalancePlansForSmp(
+      let okPlans = orderRebalancePlansForSmp(
         evalResults.filter((r): r is AccountRebalanceEvalOk => r.ok),
       );
       const failedPlans = evalResults.filter((r): r is AccountRebalanceEvalFail => !r.ok);
 
+      // BE-P1-3：pause_all 且池内存在任意 attention 账户时，拦截加多调仓（仅放行 L084 只减调仓）
+      if (config.poolFaultPolicy === 'pause_all' && hasAnyAttentionAccountInPool()) {
+        const kept: AccountRebalanceEvalOk[] = [];
+        for (const p of okPlans) {
+          if (p.direction === 'add_long_ewy') {
+            failedPlans.push({
+              ok: false,
+              accountId: p.accountId,
+              label: p.label,
+              uid: p.uid,
+              uidMasked: p.uidMasked,
+              outcome: 'skipped_hold',
+              status: 409,
+              code: 'pool_paused_by_fault',
+              message: `账户池存在待人工核对（attention）账户且策略为 pause_all，已拦截账户「${p.label}」加多调仓（仅放行 L084 只减调仓）`,
+              currentEwyQty: p.currentEwyQty,
+              effectiveMaxEwyShares: p.effectiveMaxEwyShares,
+              direction: p.direction,
+            });
+          } else {
+            kept.push(p);
+          }
+        }
+        okPlans = kept;
+      }
+
       if (okPlans.length === 0) {
+        const pausedFail = failedPlans.find(f => f.code === 'pool_paused_by_fault');
+        if (pausedFail) {
+          throw new ContractError(409, 'pool_paused_by_fault', pausedFail.message);
+        }
         const tierBlocked = failedPlans.find(f => f.code === 'tier_950_cross_blocked');
         if (tierBlocked) {
           throw new ContractError(409, 'tier_950_cross_blocked', tierBlocked.message);
@@ -6266,6 +7096,7 @@ export function createOkxKoruEngine(
 
       const lead = okPlans[0]!;
       const poolRevision = store.getPoolRevision();
+      const finalPositionRevision = store.getLedgerState().position.revision;
       const scope: 'pool' | 'account' = targetAccountId !== null
         ? 'account'
         : (targetAccounts.length > 1 || poolEntries.length > 1 ? 'pool' : 'account');
@@ -6274,7 +7105,7 @@ export function createOkxKoruEngine(
         previewId: `okp-rb-${randomUUID().slice(0, 12)}`,
         expiresAt: now() + PREVIEW_TTL_MS,
         configRevision: config.revision,
-        positionRevision: ledger.position.revision,
+        positionRevision: finalPositionRevision,
         nyDate: lead.nyDate,
         direction: aggregateDirection,
         ewyIndexPx: lead.ewyIndexPx,
@@ -6359,21 +7190,27 @@ export function createOkxKoruEngine(
 
         const ledger = store.getLedgerState();
         const confirmCrossTier950 = body.confirmCrossTier950 === true;
-        // 若预览要求显式跨 950 确认但调用方未传 confirmCrossTier950=true，保留预览不提前销毁，便于勾选后换新 requestId 直接提交
+        // BE-P1-3：pause_all 且池内存在 attention 账户时，对含 add_long_ewy 的调仓预览直接抛 409 pool_paused_by_fault（放行 L084 减多）
         if (typeof body.previewId === 'string' && body.previewId.trim()) {
           const peeked = previewCache.get(body.previewId);
-          if (
-            peeked
-            && peeked.kind === 'rebalance'
-            && now() <= peeked.preview.expiresAt
-            && peeked.preview.tierCrossRequiresConfirm
-            && !confirmCrossTier950
-          ) {
-            throw new ContractError(
-              409,
-              'tier_950_confirm_required',
-              '本次调仓将越过 950 股 40× 跨档红线，须显式传入 confirmCrossTier950=true 确认执行',
-            );
+          if (peeked && peeked.kind === 'rebalance' && now() <= peeked.preview.expiresAt) {
+            const peekedHasAdd = peeked.preview.allocations
+              ? peeked.preview.allocations.some(a => a.plannedSlices > 0 && a.direction === 'add_long_ewy')
+              : peeked.preview.direction === 'add_long_ewy';
+            if (config.poolFaultPolicy === 'pause_all' && hasAnyAttentionAccountInPool() && peekedHasAdd) {
+              throw new ContractError(
+                409,
+                'pool_paused_by_fault',
+                '账户池存在待人工核对（attention）账户且故障策略为 pause_all，已拦截加多调仓（仅放行 L084 只减调仓）',
+              );
+            }
+            if (peeked.preview.tierCrossRequiresConfirm && !confirmCrossTier950) {
+              throw new ContractError(
+                409,
+                'tier_950_confirm_required',
+                '本次调仓将越过 950 股 40× 跨档红线，须显式传入 confirmCrossTier950=true 确认执行',
+              );
+            }
           }
         }
         const cached = consumePreview(body.previewId, 'rebalance', config, ledger.position);
@@ -6453,15 +7290,43 @@ export function createOkxKoruEngine(
           throw new ContractError(first.status, first.code, first.message);
         }
 
-        // 执行前重算防绕过校验：若新进入跨 950 股而原预览未标 tierCrossRequiresConfirm -> 强制 409 preview_stale
-        const freshRequiresConfirm = freshPlans.some(p => p.tierCrossRequiresConfirm);
-        if (freshRequiresConfirm && !cached.preview.tierCrossRequiresConfirm) {
+        // BE-P1-3：执行前重算若触发 pause_all + attention，拦截任何 add_long_ewy 方向（放行 L084 减多）
+        if (
+          config.poolFaultPolicy === 'pause_all'
+          && hasAnyAttentionAccountInPool()
+          && freshPlans.some(p => p.direction === 'add_long_ewy')
+        ) {
           throw new ContractError(
             409,
-            'preview_stale',
-            '盘口指数变动导致本次调仓新触碰 950 股跨档红线，旧预览未包含跨档确认，请重新预演',
+            'pool_paused_by_fault',
+            '账户池存在待人工核对（attention）账户且故障策略为 pause_all，已拦截加多调仓（仅放行 L084 只减调仓）',
           );
         }
+
+        // BE-P1-5：执行前逐账户防绕过校验（禁止借另一账户布尔标志静默跨 950 股，或扩大已披露投后股数）
+        const previewTierCrossById = new Map(
+          (cached.preview.tierCrossAccounts ?? []).map(a => [a.accountId, a]),
+        );
+        for (const p of freshPlans) {
+          if (!p.tierCrossRequiresConfirm) continue;
+          const freshProjected = p.tierCrossAccount?.projectedEwyQty ?? add(p.currentEwyQty, p.deltaEwyQty);
+          const disclosed = previewTierCrossById.get(p.accountId);
+          if (!cached.preview.tierCrossRequiresConfirm || !disclosed) {
+            throw new ContractError(
+              409,
+              'preview_stale',
+              `盘口指数变动导致账户「${p.label}」新触碰 950 股跨档红线（预计投后 ${freshProjected} 股），旧预览未披露该账户跨档，请重新预演确认`,
+            );
+          }
+          if (cmp(freshProjected, disclosed.projectedEwyQty) > 0) {
+            throw new ContractError(
+              409,
+              'preview_stale',
+              `盘口指数变动导致账户「${p.label}」跨档投后股数由预览披露的 ${disclosed.projectedEwyQty} 股扩大至 ${freshProjected} 股，请重新预演确认`,
+            );
+          }
+        }
+        const freshRequiresConfirm = freshPlans.some(p => p.tierCrossRequiresConfirm);
         if (freshRequiresConfirm && !confirmCrossTier950) {
           throw new ContractError(
             409,
@@ -7477,12 +8342,11 @@ export function createOkxKoruEngine(
             targetAp.position.updatedAt = t;
             targetAp.updatedAt = t;
 
-            // 仅结清目标 UID 归属的未决订单，严禁跨号清除其他账户未决订单
+            // 仅结清目标 UID 归属的未决订单，严禁跨号清除其他账户未决订单；仅当全池受阻 UID/未决/attention/屏障全部归零才解封 ledgerBlocked
             const unresolvedOrders = listUnresolvedOrdersForUid(target.uid);
-            const otherUnresolvedExist = store.listUnresolvedOrders().some(
-              o => !unresolvedOrders.some(u => u.clOrdId === o.clOrdId),
-            );
             let savedPos = targetAp.position;
+            let canClearLedgerBlocked = false;
+            let nextRemainingBlockedUids: string[] = [];
 
             const buildResult = (): OkxKoruHandoffResult => ({
               job: maskJobForView(job),
@@ -7502,15 +8366,63 @@ export function createOkxKoruEngine(
                 store.recordOrderProgress(o);
               }
               savedPos = store.saveAccountPosition(targetAp).position;
-              if (!otherUnresolvedExist) {
-                const ledger = store.getLedgerState();
-                if (ledger.ledgerBlocked) {
+
+              const otherUnresolvedExist = store.listUnresolvedOrders().length > 0;
+              const allApsAfter = store.listAccountPositions();
+              const otherAttentionExist = allApsAfter.some(
+                ap => ap.uid !== target.uid && ap.position.status === 'attention',
+              );
+              const otherBarriersExist = store.listAllSettledBarriers().length > 0;
+
+              const ledger = store.getLedgerState();
+              const remainingBlocked = new Set<string>([
+                ...(ledger.ledgerBlockedUids ?? []),
+                ...memoryLedgerBlockedUids,
+              ]);
+              if (remainingBlocked.has('*')) {
+                remainingBlocked.delete('*');
+                for (const row of store.listPoolAccounts()) {
+                  if (row.uid) remainingBlocked.add(row.uid);
+                }
+                for (const { record } of listEffectivePoolAccounts(config).entries) {
+                  if (record.uid) remainingBlocked.add(record.uid);
+                }
+                for (const ap of allApsAfter) {
+                  if (
+                    ap.position.status !== 'flat'
+                    || !isZero(ap.position.ewyQty)
+                    || !isZero(ap.position.koruQty)
+                    || Object.keys(ap.settledOrderBarriers).length > 0
+                  ) {
+                    remainingBlocked.add(ap.uid);
+                  }
+                }
+              }
+              remainingBlocked.delete(target.uid);
+
+              canClearLedgerBlocked =
+                !otherUnresolvedExist
+                && !otherAttentionExist
+                && !otherBarriersExist
+                && remainingBlocked.size === 0;
+              nextRemainingBlockedUids = [...remainingBlocked];
+
+              if (ledger.ledgerBlocked || memoryLedgerBlocked) {
+                if (canClearLedgerBlocked) {
                   ledger.ledgerBlocked = false;
                   ledger.ledgerBlockReason = null;
+                  ledger.ledgerBlockedUids = [];
+                  ledger.updatedAt = t;
+                  store.saveLedgerState(ledger);
+                } else {
+                  ledger.ledgerBlocked = true;
+                  ledger.ledgerBlockReason = ledger.ledgerBlockReason ?? memoryLedgerBlockReason;
+                  ledger.ledgerBlockedUids = nextRemainingBlockedUids;
                   ledger.updatedAt = t;
                   store.saveLedgerState(ledger);
                 }
               }
+
               store.upsertJob(job);
               store.saveTradeRequest({
                 requestId,
@@ -7526,9 +8438,15 @@ export function createOkxKoruEngine(
               });
             });
 
-            if (!otherUnresolvedExist) {
+            if (canClearLedgerBlocked) {
               memoryLedgerBlocked = false;
               memoryLedgerBlockReason = null;
+              memoryLedgerBlockedUids.clear();
+            } else if (memoryLedgerBlocked) {
+              memoryLedgerBlockedUids.clear();
+              for (const u of nextRemainingBlockedUids) {
+                memoryLedgerBlockedUids.add(u);
+              }
             }
 
             emitAlert(

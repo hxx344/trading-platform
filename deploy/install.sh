@@ -1704,23 +1704,19 @@ patch_executor_dex_unit() { # unit_file -> strip --dex-socket
     { print }
   ' "$file" >"$file.next" && mv -Tf -- "$file.next" "$file"
 }
-stop_dex_unit() { # ensures DEX is inactive with MainPID=0; echoes stopped|unchanged
-  local state pid stopped=0
+stop_dex_unit() { # ensures DEX is inactive with MainPID=0
+  local state pid
   state=$(systemctl show -p ActiveState --value "$DEX" 2>/dev/null || true)
   pid=$(systemctl show -p MainPID --value "$DEX" 2>/dev/null || true)
-  if [[ "$state" == inactive && "$pid" == 0 ]]; then printf 'unchanged\n'; return 0; fi
+  if [[ "$state" == inactive && "$pid" == 0 ]]; then return 0; fi
   steady systemctl stop "$DEX" || return 1
-  stopped=1
   state=$(systemctl show -p ActiveState --value "$DEX" 2>/dev/null || true)
   if [[ "$state" == failed ]]; then
     steady systemctl reset-failed "$DEX" 2>/dev/null || true
     state=$(systemctl show -p ActiveState --value "$DEX" 2>/dev/null || true)
   fi
   pid=$(systemctl show -p MainPID --value "$DEX" 2>/dev/null || true)
-  if [[ "$state" == inactive && "$pid" == 0 ]]; then
-    if ((stopped)); then printf 'stopped\n'; else printf 'unchanged\n'; fi
-    return 0
-  fi
+  if [[ "$state" == inactive && "$pid" == 0 ]]; then return 0; fi
   printf '未能确认 %s 已停止（ActiveState=%s，MainPID=%s），操作已中止。\n' "$DEX" "${state:-未知}" "${pid:-未知}" >&2
   return 1
 }
@@ -2116,7 +2112,7 @@ activate() {
     cmp -s "$to/dex.env" "$APP_DIR/dex.env" || change_dex=1
   elif [[ "$dex_mode" == masked ]]; then
     if [[ "$TEST_MODE" != 1 ]]; then
-      stop_dex_unit >/dev/null || return 1
+      stop_dex_unit || return 1
     fi
     if [[ -L "$APP_DIR/dex" || -f "$APP_DIR/dex.env" || -e "$APP_DIR/.restarting-dex" || -e "$APP_DIR/.dex-loaded-generation" ]]; then
       rm -f "$APP_DIR/dex" "$APP_DIR/dex.env" "$APP_DIR/.restarting-dex" "$APP_DIR/.dex-loaded-generation" || return 1
@@ -2127,10 +2123,8 @@ activate() {
     if [[ "$TEST_MODE" != 1 ]]; then
       if [[ -f "$UNIT_DIR/$DEX.service" ]] && ! is_unit_masked "$DEX.service"; then
         steady systemctl disable --now --quiet "$DEX" || return 1
-        stop_dex_unit >/dev/null || return 1
-      elif is_unit_masked "$DEX.service"; then
-        stop_dex_unit >/dev/null || return 1
       fi
+      stop_dex_unit || return 1
       if [[ "$(read_value "$DEX_DB_MARK")" == dex ]]; then
         # move-db.ts is not part of the DEX fingerprint, and masked mode removes $APP_DIR/dex: fall back to current/previous/executor.
         dex_from=''
@@ -2278,7 +2272,7 @@ activate() {
       changes+=("DEX 价差服务已$([[ $action_dex == start ]] && echo 启动 || echo 重启)")
     else skipped+=('DEX 价差服务（运行正常）'); fi
   elif [[ "$dex_mode" == masked ]]; then
-    stop_dex_unit >/dev/null || return 1
+    stop_dex_unit || return 1
     rm -f "$APP_DIR/.restarting-dex" || return 1
     skipped+=('DEX 价差服务（已屏蔽，保留 mask）')
   fi

@@ -1088,7 +1088,7 @@ test('B-P1-5：切换另一 UID 账户后调 reconcile / handoff 必抛 409 uid_
     },
   });
 
-  // 切到 native 账户 A（8800112233）开仓并进入 attention
+  // 切到 native 账户 A（FAKE_OKX_UID）开仓并进入 attention
   const cfg0 = ctx.engine.stateView().config;
   ctx.engine.saveConfig({ expectedRevision: cfg0.revision, config: { accountSource: 'native' } }, 'req-bp15-src', 'sess-1');
   ctx.fake.koruIocMode = 'zero';

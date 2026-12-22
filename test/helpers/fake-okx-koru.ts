@@ -21,7 +21,8 @@ export type OkxFakeRow = Record<string, unknown>;
 export const FAKE_OKX_API_KEY = 'okx-koru-test-api-key';
 export const FAKE_OKX_API_SECRET = 'okx-koru-test-api-secret';
 export const FAKE_OKX_PASSPHRASE = 'okx-koru-test-passphrase';
-export const FAKE_OKX_UID = '8800112233';
+// node --test 按文件启动进程。隔离并行套件的 Linux 账户锁，同进程仍共用一个 UID。
+export const FAKE_OKX_UID = `8800${process.pid}2233`;
 export const FAKE_OKX_CREDENTIALS = {
   apiKey: FAKE_OKX_API_KEY,
   apiSecret: FAKE_OKX_API_SECRET,

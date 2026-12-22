@@ -31,6 +31,16 @@ import {
 } from './schema.ts';
 import type { DailyReportStore } from './store.ts';
 
+// 旧版将模拟盘、实盘及在持仓合计写入 netUsd。只修正展示，不覆盖存档。
+function reportForDisplay(record: DailyReportRecord): DailyReportRecord {
+  const rows = record.facts?.pnlAttribution;
+  const legacy = (row: NonNullable<typeof rows>[number]) => row.module === 'exdivArb' && row.realizedBasis !== 'gross';
+  if (!Array.isArray(rows) || !rows.some(legacy)) return record;
+  const pnlAttribution = rows.map(row => legacy(row)
+    ? { ...row, netUsd: null, note: '旧版混合口径，净额未知' } : row);
+  return { ...record, facts: { ...record.facts, pnlAttribution } };
+}
+
 export const DAILY_REPORT_TICK_MS = 15_000;
 const MANUAL_COOLDOWN_MS = 15_000;
 const WARMUP_MS = 90_000;
@@ -508,7 +518,7 @@ export function createDailyReportService(options: DailyReportServiceOptions) {
       if (updated.deliveryStatus !== 'sent') {
         throw new ContractError(502, 'feishu_send_failed', updated.deliveryError ?? '重发飞书卡片失败');
       }
-      return updated;
+      return reportForDisplay(updated);
     } finally {
       sendingReportIds.delete(reportId);
     }
@@ -518,7 +528,7 @@ export function createDailyReportService(options: DailyReportServiceOptions) {
     if (!store.available) throw new ContractError(503, 'daily_report_store_unavailable', store.error ?? '每日汇报存储不可用');
     const record = store.getReport(reportId);
     if (!record) throw new ContractError(404, 'report_not_found', '未找到指定的日报记录');
-    return record;
+    return reportForDisplay(record);
   }
 
   async function tick(): Promise<void> {
@@ -579,7 +589,7 @@ export function createDailyReportService(options: DailyReportServiceOptions) {
       } : null,
       nextRunAt,
       schedule,
-      latest: reports[0] ?? null,
+      latest: reports[0] ? reportForDisplay(reports[0]) : null,
       reports: reports.map(toSummaryItem),
       runs,
       memory,

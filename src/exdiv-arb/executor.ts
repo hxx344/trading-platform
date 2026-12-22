@@ -4840,20 +4840,21 @@ function buildEngine(options: ExDivEngineOptions, bridge?: CrossBridge) {
               }
             } else if (relatedJob.action !== 'rebalance' && pos.leg1Venue === 'binance' && pos.leg2Venue === 'binance'
               && !checkExclusiveBinancePosition(pos, ownJobSet, recoveryAction) && binance.readAccountSnapshot) {
+              // L091：冷目录可能阻塞，等规则就绪后再核对原账户和最终实仓。
+              const [step1, step2] = await Promise.all([
+                resolveBinanceStepSize(pos.leg1Symbol, signal),
+                resolveBinanceStepSize(pos.leg2Symbol, signal),
+              ]);
               const resolved = resolveBn();
               const storedBnKey = store.getAccountKey('binance');
-              if (resolved && (storedBnKey === null || resolved.key === storedBnKey)) {
+              if (resolved && resolved.key === preBnKey && (storedBnKey === null || resolved.key === storedBnKey)) {
                 try {
-                  const [step1, step2, snapshot] = await Promise.all([
-                    resolveBinanceStepSize(pos.leg1Symbol, signal),
-                    resolveBinanceStepSize(pos.leg2Symbol, signal),
-                    binance.readAccountSnapshot({
-                      binding: resolved.binding,
-                      credentials: resolved.credentials,
-                      symbols: [pos.leg1Symbol, pos.leg2Symbol],
-                      signal,
-                    }),
-                  ]);
+                  const snapshot = await binance.readAccountSnapshot({
+                    binding: resolved.binding,
+                    credentials: resolved.credentials,
+                    symbols: [pos.leg1Symbol, pos.leg2Symbol],
+                    signal,
+                  });
                   const activeOrders = snapshot.openOrders.filter(o => o.symbol === pos.leg1Symbol || o.symbol === pos.leg2Symbol);
                   const rev1 = positionOf(snapshot, pos.leg1Symbol, oppositeSide(pos.leg1Side));
                   const rev2 = positionOf(snapshot, pos.leg2Symbol, oppositeSide(pos.leg2Side));

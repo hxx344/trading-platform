@@ -3252,6 +3252,7 @@ test('#274 / #48 P0-3: 平仓核单豁免无关故障，L205 同户冲突、持�
   let unrelatedError = false;
   const gates: (string | undefined)[] = [];
   let snapshots = 0;
+  let liveQty = '10';
   const binance2: ExDivBinanceAdapter = {
     placeIoc: async p => {
       h.placed.push(p);
@@ -3266,7 +3267,7 @@ test('#274 / #48 P0-3: 平仓核单豁免无关故障，L205 同户冲突、持�
         accountId: OIL_BINDING.accountId,
         positionModes: { AAAUSDT: 'one-way', BBBUSDT: 'one-way' },
         positions: [
-          { symbol: 'AAAUSDT', side: 'short', quantity: '10' },
+          { symbol: 'AAAUSDT', side: 'short', quantity: liveQty },
           { symbol: 'BBBUSDT', side: 'short', quantity: '10' },
         ],
         openOrders: [],
@@ -3306,6 +3307,23 @@ test('#274 / #48 P0-3: 平仓核单豁免无关故障，L205 同户冲突、持�
   assert.deepEqual(gates, ['close']);
   assert.equal(snapshots, 0);
   externalConflict = [];
+  gates.length = 0;
+  clock += 6_000;
+
+  // L091 冷缓存补目录期间发生部分成交，不得用等待前的快照确认未成交。
+  const resolveRule = h.feed.resolveBinanceRule;
+  h.feed.resolveBinanceRule = async (...args) => {
+    const rule = await resolveRule(...args);
+    liveQty = '9';
+    return rule;
+  };
+  const changedDuringRules = await engine2.reconcilePosition(opened.position.id, 'p03-rec-cold', 's1', signal);
+  assert.equal(changedDuringRules.status, 'attention');
+  assert.equal(liveQty, '9');
+  assert.equal(h.store.getJob(attn.job.id)?.legs[0]?.status, 'uncertain');
+  h.feed.resolveBinanceRule = resolveRule;
+  liveQty = '10';
+  snapshots = 0;
   gates.length = 0;
   clock += 6_000;
 

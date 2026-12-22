@@ -200,13 +200,15 @@ test('单飞互斥、按 runId 取消、未配机器人跳过与重发，以及 
 
   let sentCount = 0;
   let feishuShouldFail = false;
+  let sentCard = '';
   const service = createDailyReportService({
     store,
     dir,
     runner,
     collectors: {},
-    fetchImpl: async () => {
+    fetchImpl: async (_url, init) => {
       sentCount += 1;
+      sentCard = String(init?.body);
       if (feishuShouldFail) return new Response(JSON.stringify({ code: 19021, msg: 'sign match fail' }), { status: 200 });
       return new Response(JSON.stringify({ code: 0 }), { status: 200 });
     },
@@ -258,10 +260,22 @@ test('单飞互斥、按 runId 取消、未配机器人跳过与重发，以及 
   assert.equal(service.getReport(reportId).deliveryStatus, 'failed');
   assert.ok(service.getReport(reportId).deliveryError);
 
+  // #256 历史日报原样留存，读取和重发都不可认定旧版混合数为实盘净额。
+  const archived = store.getReport(reportId)!;
+  archived.facts.pnlAttribution = [{ module: 'exdivArb', label: '除息套利', window: '累计已实现',
+    realizedUsd: 120, unrealizedUsd: null, netUsd: 120, fundingUsd: null }];
+  store.saveReport(archived);
+  assert.equal(service.view().latest?.facts.pnlAttribution?.[0]?.netUsd, null);
+  assert.equal(service.getReport(reportId).facts.pnlAttribution?.[0]?.netUsd, null);
+
   // Resend succeeds -> upgrades to 'sent'
   feishuShouldFail = false;
   const resent = await service.resendReport(reportId);
   assert.equal(resent.deliveryStatus, 'sent');
+  assert.equal(resent.facts.pnlAttribution?.[0]?.netUsd, null);
+  assert.match(sentCard, /旧版混合口径/);
+  assert.doesNotMatch(sentCard, /(?:毛额|净额)[^\d]{0,5}120/);
+  assert.equal(store.getReport(reportId)?.facts.pnlAttribution?.[0]?.netUsd, 120);
   assert.equal(sentCount, 2);
 
   // HTTP module refuses read-token access on every route

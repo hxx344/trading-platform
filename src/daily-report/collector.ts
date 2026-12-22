@@ -1128,16 +1128,16 @@ function buildPnlAttribution(strategies: Record<string, Record<string, unknown>>
     const partial = round(parseNum(exdiv.partialGrossUsd), 2);
     const shadow = round(parseNum(exdiv.shadowGrossUsd), 2);
     if (realized !== null) rows.push({
-      module: 'exdivArb', label: '除息套利实盘', window: '可见已平仓累计',
+      module: 'exdivArb', label: '除息套利实盘', realizedBasis: 'gross', window: '可见已平仓累计',
       realizedUsd: realized, unrealizedUsd: null, fundingUsd: null, netUsd: net,
       note: net === null || fees === null ? '成交费用或收益记录不全，净额未知' : '已扣手续费 ' + fees.toFixed(2) + ' USD',
     });
     if (partial !== null) rows.push({
-      module: 'exdivArb', label: '除息套利实盘在持', window: '在持仓已实现累计',
+      module: 'exdivArb', label: '除息套利实盘在持', realizedBasis: 'gross', window: '在持仓已实现累计',
       realizedUsd: partial, unrealizedUsd: null, fundingUsd: null, netUsd: null, note: '未结清，费用未分摊',
     });
     if (shadow !== null) rows.push({
-      module: 'exdivArbShadow', label: '除息套利模拟盘', window: '可见已平仓累计',
+      module: 'exdivArbShadow', label: '除息套利模拟盘', realizedBasis: 'gross', window: '可见已平仓累计',
       realizedUsd: shadow, unrealizedUsd: null, fundingUsd: null, netUsd: null, note: '模拟结果，未扣费',
     });
   }

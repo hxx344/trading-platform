@@ -121,6 +121,7 @@ export interface DailyReportStrategyPnlItem {
   label: string;
   window: string;
   currency?: string | null;
+  realizedBasis?: 'gross';
   realizedUsd: number | null;
   unrealizedUsd: number | null;
   fundingUsd: number | null;

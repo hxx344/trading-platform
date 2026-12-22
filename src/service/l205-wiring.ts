@@ -200,7 +200,8 @@ function readExecutorQuotas(db: DatabaseSync | undefined): L205ExecutorQuota[] {
       if (job.market !== undefined && job.market !== market) throw unavailable();
       const locked = JSON.parse(String(row.resources)) as string[];
       const expected = lockResources(job);
-      if (locked.length && (locked.length !== expected.length || expected.some(key => !locked.includes(key)))) throw unavailable();
+      if (new Set(expected).size !== expected.length || (locked.length && (locked.length !== expected.length
+        || expected.some(key => !locked.includes(key))))) throw unavailable();
       const accounts = new Set<string>();
       let notionalUsd = 0;
       for (const leg of job.legs) {

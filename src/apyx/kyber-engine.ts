@@ -1557,14 +1557,14 @@ export class ApyxKyberChannel {
             }
             continue;
           }
+          if (verified.cancelMismatch) {
+            await checkCancelMismatch(order, verified.cancelMismatch, fill);
+            continue;
+          }
           if ((order.status === 'attention' || shortOfTerminal) && (!verified.conservationOk
             || verified.totalMakingRaw > BigInt(order.filledMakingRaw))) {
             // 本单还有未终局成交时到期分支不会接手，须在这里补扫重叠窗口以外的旧块。
             enqueueRescan(order, finalizedBlock, true);
-            continue;
-          }
-          if (verified.cancelMismatch) {
-            await checkCancelMismatch(order, verified.cancelMismatch, fill);
             continue;
           }
           if (exactAmounts && verified.conservationOk) {
@@ -1651,6 +1651,10 @@ export class ApyxKyberChannel {
           const { verified, localFills } = await this.proveOrderFills(host, rpc, order, finalizedBlock, latestBlock.number, readReceipt, signal);
           if (signal.aborted || !isLiveKyberOrderInVault(order, host.getVaultAddress())
             || host.store.getMeta(kyberOrderConflictKey(order.orderHash))) continue;
+          if (verified.cancelMismatch) {
+            await checkCancelMismatch(order, verified.cancelMismatch);
+            continue;
+          }
           if (verified.awaitingCancelEvidence) {
             const proof = parseFullRescanProof(host.store.getMeta(fullRescanProofKey(order.orderHash)));
             if (!proof || proof.endBlock > finalizedBlock.number) enqueueRescan(order, finalizedBlock, true, { forMissingCancel: true });

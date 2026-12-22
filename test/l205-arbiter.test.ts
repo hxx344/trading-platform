@@ -217,6 +217,8 @@ test('#246 持久额度读取失败拒绝新增，真实平仓确认与原单撤
       const bz = { ...openIntent(), symbol: 'BZUSDT' };
       const pending = await ex.preview(bz, SESSION);
       const row = db.prepare('SELECT json FROM jobs WHERE id = ?').get(held.id)!;
+      db.prepare("UPDATE jobs SET json = json_set(json, '$.legs[1]', json_extract(json, '$.legs[0]')) WHERE id = ?").run(held.id);
+      assert.equal(arbiter.snapshot().failClosed, true, '重复腿不能代替另一个账户的锁');
       for (const [field, value] of [
         ['quantity', '0'], ['instrument.contractSize', '0'],
         ['accountKey', accountKey({ ...SIM_BINDINGS[0], environment: 'mainnet' })],

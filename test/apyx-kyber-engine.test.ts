@@ -650,7 +650,8 @@ test('Kyber 待核单已有未终局碎单或成交时，仍补扫早期成交�
   });
 });
 
-test('#279 预对冲后零尾笔重组，缺撤单的补扫跨重启收敛，迟到证据只结算一次', async t => {
+for (const cancel of ['late', 'wrong', 'lateWrong'] as const) {
+test('#279 预对冲后零尾笔重组，缺失或错量撤单的补扫跨重启收敛 ' + cancel, async t => {
   const dir = mkdtempSync(join(tmpdir(), 'apyx-kyber-rescan-'));
   const db = join(dir, APYX_EXEC_DB_FILE);
   const first = makeKyberRecoveryFixture(t, db);
@@ -685,6 +686,12 @@ test('#279 预对冲后零尾笔重组，缺撤单的补扫跨重启收敛，迟
   assert.ok(Number(hedge) > 0);
 
   first.logs.pop();
+  const wrongCancel = {
+    address: KYBER_DSLO_CONTRACTS.protocol, topics: [KYBER_ORDER_CANCELED_TOPIC, abiCoder.encode(['address'], [VAULT_ADDR])],
+    data: abiCoder.encode(['bytes32', 'uint256'], [orderHash, 200_000_001n]), blockNumber: height,
+    blockHash: blockHashFor(height), transactionHash: blockHashFor(92793), logIndex: 0,
+  };
+  if (cancel === 'wrong') first.logs.push(wrongCancel);
   first.remaining.set(orderHash, 1n);
   first.chain.latest = height + 2;
   first.chain.finalized = height;
@@ -698,6 +705,7 @@ test('#279 预对冲后零尾笔重组，缺撤单的补扫跨重启收敛，迟
   Object.assign(chain, first.chain);
   logs.push(early);
   remaining.set(orderHash, 1n);
+  if (cancel === 'wrong') logs.push(wrongCancel);
   assert.deepEqual(queue(store), tasks);
   // 补扫的第一个区间读取失败，不能提前写完成证明或解除保护。
   chain.onRange = from => from === tasks[0].nextBlock ? null : undefined;
@@ -708,6 +716,17 @@ test('#279 预对冲后零尾笔重组，缺撤单的补扫跨重启收敛，迟
   assert.equal(store.getKyberOrder(orderHash)?.status, 'partial');
   assert.equal(halts.length, 0);
   for (let i = 0; i < 5; i++) await poll();
+  if (cancel !== 'late') {
+    if (cancel === 'lateWrong') logs.push(wrongCancel);
+    for (let i = 0; i < 6; i++) await poll();
+    assert.equal(store.getKyberOrder(orderHash)?.status, 'attention');
+    assert.deepEqual(queue(store), []);
+    assert.equal(store.getMeta('kyber_cancel_rescan_done:' + orderHash), blockHashFor(height));
+    assert.equal(store.getPosition(fill.positionId!)?.hedgedStrcQty, hedge);
+    assert.equal(binance.orders.length, 0);
+    assert.ok(halts.some(reason => reason.includes('撤前') || reason.includes('撤单')));
+    return;
+  }
   assert.deepEqual({ status: store.getKyberOrder(orderHash)?.status, queue: queue(store), proof: store.getMeta(proof) },
     { status: 'attention', queue: [], proof: `${height}:${blockHashFor(height)}` });
   assert.equal(tasks[0].forMissingCancel, true);
@@ -735,6 +754,7 @@ test('#279 预对冲后零尾笔重组，缺撤单的补扫跨重启收敛，迟
   assert.equal(binance.orders.length, 0);
   assert.equal(halts.length, 1);
 });
+}
 
 test('#279 零尾笔已重组，未记成交的到期单也必须完成缺撤单补扫并停止重排', async t => {
   const { store, chain, host, logs, addOrder, poll, halts, binance } = makeKyberRecoveryFixture(t);

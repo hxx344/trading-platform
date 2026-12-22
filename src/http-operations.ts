@@ -28,7 +28,6 @@ export interface LogsQueryViewParams {
 
 export interface OperationsViews {
   crowdsec?(): Promise<import('./service/crowdsec.ts').CrowdSecView>;
-  xyzLab?(): Promise<import('./service/xyz-lab.ts').XyzLabView>;
   logs?(filter: 'all' | 'problems', before: number | null, limit: number): unknown;
   /** Upgraded cross-process log query & trace stitching (src/service/log-aggregator.ts). */
   logsQuery?(params: LogsQueryViewParams, signal: AbortSignal): unknown | Promise<unknown>;
@@ -301,11 +300,6 @@ export function operationsHttp(views: OperationsViews | undefined): ModuleHttp {
         if (!views?.crowdsec) return missing('本服务没有拦截统计');
         const view = await views.crowdsec();
         return ok(access === 'read-token' ? readTokenCrowdSecView(view) : view);
-      } },
-      { method: 'GET', path: '/api/xyz-lab', async handle({ access, url }) {
-        if (access !== 'session') return { status: 403, body: { code: 'read_only', message: '研究进度仅向登录页面开放' } };
-        if (url.search) return { status: 400, body: { code: 'invalid_query', message: '研究进度不接受查询参数' } };
-        return views?.xyzLab ? ok(await views.xyzLab()) : missing('本服务没有研究进度');
       } },
       { method: 'GET', path: '/api/dependencies/history', handle: dependencyHistory },
       { method: 'GET', path: '/api/update/rollback-preview', timeoutMs: 15_000, handle: rollbackPreview },

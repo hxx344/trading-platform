@@ -341,3 +341,50 @@ test('DEX 自适应套利页：4–10 bps 宽哥预设、5 秒波幅熔断倍数
     await browser.close();
   }
 });
+
+test('DEX 未开启态零 404（含冷启动直达 #/varlighter/arb）与已下线 #/xyz-lab 回落总览（1280×800 与 390×844）', async t => {
+  const browser = await launchBrowser();
+  try {
+    const site = await serve(t, () => ({ views: {} }));
+    for (const size of [viewport, mobile]) {
+      const page = await openPage(t, browser, site, size);
+      let varlighterRequests = 0;
+      await page.route('**/api/varlighter/**', async route => {
+        varlighterRequests++;
+        await route.abort();
+      });
+
+      await page.goto(`${site.origin}/#/varlighter`);
+      const vlPage = page.locator('[data-varlighter]');
+      await vlPage.getByText('DEX 价差服务未开启', { exact: true }).waitFor();
+      assert.equal(varlighterRequests, 0, 'DEX 未启用时不得轮询 /api/varlighter/*');
+      assert.equal(await vlPage.locator('a[href="#/xyz-lab"]').count(), 0, '不应保留已下线的 #/xyz-lab 链接');
+      assert.equal(await vlPage.locator('[style]').count(), 0, '严禁内联 style 属性');
+      assert.equal(await page.evaluate(() => document.body.innerText.includes('xyz-io-ladder')), false, '不应提及已停产外部原型服务');
+      assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), `视口 ${size.width}×${size.height} 不应横向溢出`);
+
+      // 冷启动直接打开 #/varlighter/arb（在 /api/shell 返回前即拦截子页签轮询）
+      const coldPage = await openPage(t, browser, site, size);
+      let coldVarRequests = 0;
+      await coldPage.route('**/api/varlighter/**', async route => {
+        coldVarRequests++;
+        await route.abort();
+      });
+      await coldPage.goto(`${site.origin}/#/varlighter/arb`);
+      await coldPage.locator('[data-varlighter]').getByText('DEX 价差服务未开启', { exact: true }).waitFor();
+      assert.equal(coldVarRequests, 0, '冷启动直达 #/varlighter/arb 在 /api/shell 就绪前亦不得发 /api/varlighter/* 请求');
+      await coldPage.close();
+
+      // 访问已移除的 #/xyz-lab 自动回落总览驾驶舱，/api/xyz-lab 返回 404
+      await page.goto(`${site.origin}/#/xyz-lab`);
+      await page.locator('section.ov-page').waitFor();
+      assert.equal(await page.locator('.breadcrumb strong').textContent(), '总览驾驶舱');
+      assert.equal(await page.locator('[data-xyz-lab]').count(), 0);
+      const apiStatus = await page.evaluate(async () => (await fetch('/api/xyz-lab')).status);
+      assert.equal(apiStatus, 404, '已移除接口 /api/xyz-lab 应返回 404');
+      await page.close();
+    }
+  } finally {
+    await browser.close();
+  }
+});

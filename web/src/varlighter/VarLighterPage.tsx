@@ -49,7 +49,7 @@ function useVarLighterState(onExpired: () => void, intervalMs = STATE_REFRESH_MS
 
 export function VarLighterPage({ tab, enabled, onExpired }: { tab: VarLighterTab; enabled?: boolean | null; onExpired: () => void }) {
   const independent = INDEPENDENT_TABS.has(tab);
-  // While /api/shell is still pending (enabled === null), wait before polling /api/varlighter/* so disabled/external modes emit zero 404s.
+  // While /api/shell is still pending (enabled === null), wait before polling /api/varlighter/* so disabled mode emits zero 404s.
   const shellPending = enabled === null;
   const active = enabled === undefined ? true : enabled === true;
   const live = useVarLighterState(onExpired, independent ? STATE_BACKGROUND_REFRESH_MS : STATE_REFRESH_MS, active);
@@ -68,11 +68,9 @@ export function VarLighterPage({ tab, enabled, onExpired }: { tab: VarLighterTab
       <header className="wb-heading"><div><h1>DEX 价差</h1></div></header>
       <StatePanel
         kind="empty"
-        title="DEX 价差服务未开启或已由外部原型接管"
-        detail="当前已停用内建 DEX 价差服务（或已切换为外部原型机 xyz-io-ladder.service 待机接管）。如需查看独立原型机实时采集、研究与实盘状态，请前往「XYZ–IO 迭代」。"
-      >
-        <a className="button" href="#/xyz-lab">前往 XYZ–IO 迭代（#/xyz-lab）</a>
-      </StatePanel>
+        title="DEX 价差服务未开启"
+        detail="当前未开启内建 DEX 价差服务（config.json 中已关闭或服务单元已屏蔽）。如需启用，请移除配置中的禁用项后重新部署。"
+      />
     </div>;
   }
 

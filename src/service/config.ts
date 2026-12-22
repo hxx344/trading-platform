@@ -72,8 +72,8 @@ export interface ServiceConfig {
   varScreener?: boolean;
   /** 独立 CrossEx 模块开关。旧 crossex 配置仍拒绝载入。 */
   crossExKoru?: boolean;
-  /** Var 与 Lighter（RH、主网）价差采集与模拟盘（docs/varlighter.md）；不写为开启，`"varLighter": false` 关闭，`"varLighter": "external"` 由外部实盘原型接管并保持平台 DEX 待机。 */
-  varLighter?: boolean | 'external';
+  /** Var 与 Lighter（RH、主网）价差采集与模拟盘（docs/varlighter.md）；不写为开启，`"varLighter": false` 关闭（遗留值 `"external"` 兼容并等同于 `false`）。 */
+  varLighter?: boolean;
   /**
    * Modules switched off from the settings page. Their blocks above are still parsed and their keys still checked, so
    * switching one on again cannot fail on a stale block; the service runs on `activeConfig`, which leaves them out.
@@ -122,7 +122,7 @@ export function formatConfigSummary(
   for (const mod of DISABLED_DEFAULT_MODULES) {
     if (disabled.has(mod.id)) off.push(mod.shortLabel);
   }
-  const dex = config.varLighter === 'external' ? '，DEX 待机' : config.varLighter === false ? '，DEX 已关闭' : '';
+  const dex = config.varLighter === false ? '，DEX 已关闭' : '';
   return `配置有效：${info.accountCount} 个账户，端口 ${config.port}，飞书${info.feishu ? '已配置' : '未配置'}，监听 127.0.0.1${config.host ? ` 与 ${urlHost(config.host)}` : ''}，登录密码${info.password ? '已设置' : '未设置'}，页面 ${info.assetCount} 个文件${enabled.length ? `，模块：${enabled.join('、')}` : ''}${dex}${off.length ? `，已关闭：${off.join('、')}` : ''}`;
 }
 
@@ -153,9 +153,9 @@ export function parseServiceConfig(raw: unknown): ServiceConfig {
     const setting = value[key];
     if (key === 'varLighter') {
       if (setting !== undefined && typeof setting !== 'boolean' && setting !== 'external') {
-        throw new Error(`${key} 须为 true、false 或 "external"（${description}，不写为开启）`);
+        throw new Error(`${key} 须为 true 或 false（${description}，不写为开启）`);
       }
-      if (setting === false || setting === 'external') flags.varLighter = setting;
+      if (setting === false || setting === 'external') flags.varLighter = false;
       continue;
     }
     if (setting !== undefined && typeof setting !== 'boolean') throw new Error(`${key} 须为 true 或 false（${description}，不写为开启）`);
@@ -164,16 +164,11 @@ export function parseServiceConfig(raw: unknown): ServiceConfig {
   return { port, host, budget: { limitPerMinute }, secretsFile: value.secretsFile, ...(oil ? { oil } : {}), ...(options ? { options } : {}), ...(monitor ? { monitor } : {}), ...(asset ? { asset } : {}), ...(summary ? { summary } : {}), ...(mev ? { mev } : {}), ...(watch ? { watch } : {}), ...flags, ...(disabledModules.length ? { disabledModules } : {}) };
 }
 
-export type DexRuntimeMode = 'on' | 'off' | 'external';
+export type DexRuntimeMode = 'on' | 'off';
 
-/** Resolves whether DEX runs locally (`on`), is disabled (`off`), or stands by for an external prototype (`external`). */
-export function resolveDexRuntimeMode(
-  config: Pick<ServiceConfig, 'varLighter'>,
-  externalEnv = process.env.TP_DEX_EXTERNAL === '1',
-): DexRuntimeMode {
-  if (config.varLighter === false) return 'off';
-  if (config.varLighter === 'external' || externalEnv) return 'external';
-  return 'on';
+/** Resolves whether DEX runs locally (`on`) or is disabled (`off`). */
+export function resolveDexRuntimeMode(config: Pick<ServiceConfig, 'varLighter'>): DexRuntimeMode {
+  return config.varLighter === false ? 'off' : 'on';
 }
 
 function parseDisabledModules(raw: unknown, configured: readonly string[]): DisabledModuleKey[] {

@@ -123,7 +123,7 @@
 | 交易中心 | 原生跨所套利 | `#/native-spread`（直达配对 `#/native-spread/<SYMBOL>/<long>/<short>`） | 接入原生跨所、原油、Var 标的筛选或合约价差监控任一时显示 | 《原生跨所套利：页面重排为交易工作区》《交易账户独立模块与原生跨所页精简》，做法见 [native-spread.md](native-spread.md) |
 | 交易中心 | CrossEx | `#/crossex` | 服务开启 CrossEx（`modules.crossExKoru`，默认开启，可在模块开关停用） | 《CrossEx 分时等股对冲（R3，回滚 v0.302.1）》，做法见 [crossex.md](crossex.md) |
 | 交易中心 | 交易账户 | `#/native-accounts`（聚焦单所 `#/native-accounts/<venue>`） | 总是显示 | 《交易账户独立模块与原生跨所页精简（`#/native-accounts`，v0.269.0，R3，回滚版本 v0.268.0）》 |
-| 交易中心 | DEX 价差 | `#/varlighter`，子页 `#/varlighter/ready`（实盘）、`#/varlighter/settings`（设置）、`#/varlighter/arb`（自适应套利）、`#/varlighter/maker`（预测挂单）、`#/varlighter/order-bench`（下单测速）、`#/varlighter/accounts`（资产，v0.249.0）；v0.237.0 起其余旧子页地址回到总览 | 服务开启该模块（`modules.varlighter`，默认开启，`"varLighter": false` 或 `"external"` 关闭） | 《DEX 价差页》（以最上面三条「v0.249.0 资产」「v0.238.0 恢复」「v0.237.0 精简」为准，下面各条是历史做法），内容见 [varlighter.md](varlighter.md) 第 10 节、[dexspread.md](dexspread.md) 第 10–49 节 |
+| 交易中心 | DEX 价差 | `#/varlighter`，子页 `#/varlighter/ready`（实盘）、`#/varlighter/settings`（设置）、`#/varlighter/arb`（自适应套利）、`#/varlighter/maker`（预测挂单）、`#/varlighter/order-bench`（下单测速）、`#/varlighter/accounts`（资产，v0.249.0）；v0.237.0 起其余旧子页地址回到总览 | 服务开启该模块（`modules.varlighter`，默认开启，`"varLighter": false` 关闭，遗留 `"external"` 折算为 `false`） | 《DEX 价差页》（以最上面三条「v0.249.0 资产」「v0.238.0 恢复」「v0.237.0 精简」为准，下面各条是历史做法），内容见 [varlighter.md](varlighter.md) 第 10 节、[dexspread.md](dexspread.md) 第 10–49 节 |
 | 交易中心 | 除息套利 | `#/exdiv-arb`，子页 `#/exdiv-arb/desk`、`#/exdiv-arb/positions`、`#/exdiv-arb/settings` | 启用除息套利（`modules.exdivArb`，默认开启；常驻只读监控，实盘需显式切换并录入/复用账户） | 《除息套利页（`#/exdiv-arb`，R3，回滚版本 v0.256.0）》，内容见 [exdiv-arb.md](exdiv-arb.md) |
 | 策略与风险 | 资金费组合 | `#/fundingbook`，子页 `#/fundingbook/plan`、`#/fundingbook/paper`、`#/fundingbook/settings` | 启用资金费组合（`modules.fundingbook`，默认显示入口但策略关闭，在本页设置里打开） | 《资金费组合页》，内容见 [fundingbook.md](fundingbook.md) |
 | 策略与风险 | 资金费套利 | `#/funding-arb`（单币详情 `#/funding-arb/<crypto\|equity>/<SYMBOL>`） | 命令行入口默认启用（`modules.fundingArb` 为真时显示） | 《跨所资金费套利监控页（`#/funding-arb`，R2，回滚版本 v0.287.1）》，做法见 [funding-arb.md](funding-arb.md) |
@@ -132,7 +132,6 @@
 | 链上 | 链上折价套利 | `#/chain-arb` | 总是显示（未配置时可进入设置，监控关闭时可进入合约价差开关） | 《链上折价套利》，测算见 [chain-arb.md](chain-arb.md) |
 | 链上 | Apyx 监控 | `#/apyx`，子页 `#/apyx/trade`、`#/apyx/wallet`、`#/apyx/history`、`#/apyx/flash-loop` | 命令行入口默认启用（`modules.apyx` 为真时显示） | 《Apyx 独立监控与 CoW Swap 实盘执行页》《Apyx apyUSD 单块循环贷页签》，做法见 [apyx.md](apyx.md) |
 | 链上 | Cap YT | `#/cap-yt`，子页 `#/cap-yt/hedge`（对冲方案与空单）、`#/cap-yt/market`（全网与市场）、`#/cap-yt/alerts`（告警与配置） | 命令行入口默认启用（`modules.capYt` 为真时显示） | 《Cap Pendle YT-stcUSD 监控页（`#/cap-yt`，R3，回滚版本 v0.254.1）》，做法见 [cap-yt.md](cap-yt.md) |
-| 研究室 | XYZ–IO 迭代 | `#/xyz-lab` | 总是显示（只读本机独立原型 `127.0.0.1:18744/18745` 摘要，不向只读令牌开放） | 《XYZ–IO 迭代》《XYZ–IO 迭代进展与内容》《XYZ–IO 实盘执行器只读面板》《XYZ–IO r23 执行质量指标与 24/7 影子模拟对照》 |
 | 研究室 | 历史回放 | `#/replay` | 总是显示（Wave 3 离线回放与多策略模拟，独立懒加载 `ReplayPage.tsx` + `replay-model.ts` + `replay.css`） | 做法见 [replay-sim.md](replay-sim.md)（R2，回滚 `v0.311.0`） |
 | 系统 | 运行状态 | `#/status`（默认页：`#/`、空地址与未知地址，含已下线的 `#/pair/<配对>`、`#/aster-wick`，均落于此） | 总是显示 | F2、《日志页与定时摘要状态》、《ASTER 配对下线（v0.244.0）》 |
 | 系统 | 日志 | `#/logs` | 总是显示 | 《日志页与定时摘要状态》 |
@@ -1513,6 +1512,8 @@ DEX 价差详情在采集缺口处断开价差、基线和入场带。图形限�
   - `NativeAccountCard` 扩展支持 `select` 下拉字段（用于 OKX 保证金模式 `cross` 全仓 / `isolated` 逐仓）以及静态托管只读态（OKX 已被 `config.oil` 托管时禁用录入与移除并展示掩码 UID 与模式）；Binance 与 Bybit 展示当前工作台导入托管状态与直达 `#/settings` 入口；
   - `web/src/NativeSpreadPage.tsx` 顶部移除 8 张配置卡片与 8 路 10 秒轮询，改为精简的已绑定场所概览条 + 「管理交易账户」按钮；下单面板选中未绑定场所时直达 `#/native-accounts/<venue>`。
 - **本地预览与回滚**：离线替身 `pnpm build:web; node scripts/dev-var-screener.ts [--port 4735]`（覆盖 `#/native-accounts`、OKX 保存/移除/托管只读态与 `#/native-spread` 跳转）。**回滚**：`sudo bash install.sh --version v0.268.0`（若页面配置过 OKX 账户，先停止相关规则、结清持仓并在页面移除 OKX 账户）。
+
+> 注：以下四节记录的「XYZ–IO 迭代」研究室页面（`#/xyz-lab`）已随独立原型机迭代彻底关停一并移除（访问 `#/xyz-lab` 回落总览页，`/api/xyz-lab` 返回 `404`，`#/varlighter` 未开启态不再引导前往 `#/xyz-lab`），内容仅作历史留档，详见 [dexspread.md](dexspread.md) 第 94 节。
 
 ## XYZ–IO r23 执行质量指标与 24/7 影子模拟对照（研究室 `#/xyz-lab`，R2，回滚版本 v0.281.1；结算待核与冻结遥测修正见 v0.284.2，回滚 v0.284.0）
 

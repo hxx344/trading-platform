@@ -798,14 +798,13 @@ test('配置与密钥：旧版 CrossEx 已移除，旧 config.json 与 secrets.j
   );
 });
 
-test('DEX 外部接管待机模式：配置解析、启动跳过 dexSocketPath、收敛故障历史且保持 ready 与其余巡检', async () => {
+test('DEX 遗留 external 兼容关闭与停用收敛：配置折算为 false、启动跳过 dexSocketPath、/api/xyz-lab 返回 404 且保持 ready 与其余巡检', async () => {
   const extCfg = parseServiceConfig(configRaw({ varLighter: 'external' }));
-  assert.equal(extCfg.varLighter, 'external');
-  assert.equal(resolveDexRuntimeMode(extCfg, false), 'external');
-  assert.equal(resolveDexRuntimeMode(parseServiceConfig(configRaw({ varLighter: false })), true), 'off');
-  assert.equal(resolveDexRuntimeMode(parseServiceConfig(configRaw()), true), 'external');
-  assert.equal(resolveDexRuntimeMode(parseServiceConfig(configRaw()), false), 'on');
-  assert.throws(() => parseServiceConfig(configRaw({ varLighter: 'invalid' })), /须为 true、false 或 "external"/);
+  assert.equal(extCfg.varLighter, false);
+  assert.equal(resolveDexRuntimeMode(extCfg), 'off');
+  assert.equal(resolveDexRuntimeMode(parseServiceConfig(configRaw({ varLighter: false }))), 'off');
+  assert.equal(resolveDexRuntimeMode(parseServiceConfig(configRaw())), 'on');
+  assert.throws(() => parseServiceConfig(configRaw({ varLighter: 'invalid' })), /须为 true 或 false/);
 
   const dir = tempDir();
   const dataDir = join(dir, 'data');
@@ -847,6 +846,8 @@ test('DEX 外部接管待机模式：配置解析、启动跳过 dexSocketPath�
     assert.equal(shell.modules.varlighter, false);
     const varRes = await fetch(`http://127.0.0.1:${port}/api/varlighter/state`, { headers: { cookie } });
     assert.equal(varRes.status, 404);
+    const xyzLabRes = await fetch(`http://127.0.0.1:${port}/api/xyz-lab`, { headers: { cookie } });
+    assert.equal(xyzLabRes.status, 404);
     const status = await (await fetch(`http://127.0.0.1:${port}/api/status`, { headers: { cookie } })).json() as { dependencies: { dex?: unknown } };
     assert.equal(status.dependencies.dex, undefined);
     const host = await (await fetch(`http://127.0.0.1:${port}/api/host`, { headers: { cookie } })).json() as { connections: { id: string }[] };

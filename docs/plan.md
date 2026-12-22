@@ -24,7 +24,7 @@
 | 金油双腿 | `oil`（共用） | v0.74.0 | G1 同所 XAU 对 CL/BZ 等金额、跨所 XAU，与原油共用执行账户与执行器，任务按全部腿判定品种；未实盘，自动规则、名义平衡、四腿、盈亏后置 | [goldoil.md](goldoil.md) |
 | 原生跨所套利与交易账户 | `oil` / 页面独立账户（`#/native-accounts`） | v0.144.0（独立账户页 v0.269.0） | 支持 Binance、Bybit、OKX、Variational、Hyperliquid（主盘与 `xyz:`）、Aster、Bitget、Gate、Lighter、Lighter RH 等多所手动/自动规则、金额梯度（v0.271.0）、1:1 股票/ETF 永续、资金费开平条件（v0.292.0）与持仓归属；交易账户集中管理于 `#/native-accounts`，多所真实账户首次开平仓仍待实测 | [native-spread.md](native-spread.md) |
 | CrossEx（KORU 等股对冲） | `crossExKoru`（默认开启；旧 `crossex` 已于 v0.214.0 移除） | v0.303.0（双盘口 v0.305.0、成交历史手续费与差价损失 v0.306.0） | 独立全仓模块（`#/crossex`，`crossex-koru.sqlite`），Gate 多 KORU 对 Binance/OKX 空同股永续，支持单次/分时限价 FOK 开平仓、专用 UID 锁、逐腿带仓调杠杆（v0.304.0）、Gate 普通/含 RPI 双盘口 SSE 对照与成交历史配对成本统计；实盘专户与成交回报待实测 | [crossex.md](crossex.md) |
-| DEX 价差（原 Var / Lighter 价差回归） | `varLighter`（默认开启，支持 `false` / `"external"`） | v0.80.0（v0.88.0 推广两腿、v0.90.0 独立 `dex` 进程） | 覆盖 Var、Lighter 主网、Lighter RH、Entropy、XYZ 等多场所价差采集、逐笔录制（含 Binance/Arcus 参考腿）、自适应套利、预测挂单（Maker）、下单测速、单边剥头皮与返佣对账凭证；支持 `"external"` 交由外部原型机托管 | [varlighter.md](varlighter.md)、[dexspread.md](dexspread.md) |
+| DEX 价差（原 Var / Lighter 价差回归） | `varLighter`（默认开启，支持 `false`；遗留 `"external"` 折算为 `false`） | v0.80.0（v0.88.0 推广两腿、v0.90.0 独立 `dex` 进程） | 覆盖 Var、Lighter 主网、Lighter RH、Entropy、XYZ 等多场所价差采集、逐笔录制（含 Binance/Arcus 参考腿）、自适应套利、预测挂单（Maker）、下单测速、单边剥头皮与返佣对账凭证 | [varlighter.md](varlighter.md)、[dexspread.md](dexspread.md) |
 | 除息套利 | 无（页面常驻只读，实盘显式启用，`exdiv-arb.sqlite`） | v0.257.0（KORU/EWY 自动调仓 v0.302.0） | 路径 A（杠杆 ETF+正股）、路径 B（站内多空双空）、路径 C（Hyperliquid `xyz:`+Binance 1:1）机会监控、Shadow 模拟盘、双腿实盘与 KORU/EWY 仅 EWY 侧美股收盘前自动/手动单腿调仓 | [exdiv-arb.md](exdiv-arb.md) |
 | 期权 Greeks | `options`（及 Deribit IV 监控） | v0.11.0（M50 v0.99.0、M50+BTC 永续 v0.137.0） | G1/G2a–G2c、Deribit IV 监控、AI 方案与 M50 均线择边/同开 BTC 永续已发布；G1d 与 M50 实盘待用户实测 | [options.md](options.md) |
 | 资金费组合 | 无（页面开关，参数在 `fundingbook.sqlite`） | v0.105.0 | P1：多所多账户资金费套利的只读规划器与模拟盘（已结算资金费、安全距离求解与路径规划），默认不启用，不读账户、不下单；真实账户读取与执行后置 | [fundingbook.md](fundingbook.md) |
@@ -37,7 +37,6 @@
 | EQN 快讯与异动行情 | `news`（默认开启，`"news": false` 关闭） | v0.72.0 | 服务端常驻 EQN WebSocket 接收快讯主频道（`#/news`）及四类异动频道（并入行情监控「异动行情」页签），纯只读 | [news.md](news.md) |
 | Var 标的筛选 | `varScreener`（默认开启，`"varScreener": false` 关闭） | v0.149.0 | OI 与点差双低扫描、WS 实时状态与标记价、历史资金费稳定性与点差回本（`var-screener.sqlite`），支持一键带入原生跨所 | [var-screener.md](var-screener.md) |
 | 币种阶段与见顶见底研判 | 无（命令行入口默认启用，`token-regime.sqlite`） | v0.267.0 | 纯只读研判与告警模块：复用 11 所永续行情与公开批量 REST 跑全市场初筛雷达，深度观察池（上限 20 币）四维采样、6 阶段可解释状态机、三联同步叠图复盘与 `monitorRobot` 飞书 Card 2.0 告警 | [token-regime.md](token-regime.md) |
-| XYZ–IO 迭代（研究室只读面板） | 无（常驻入口，只读本机原型 `127.0.0.1:18744/18745`） | v0.276.0 | 研究室 `#/xyz-lab` 独立懒加载，只读展示独立原型机 `xyz-io-lab` 的研究进度、实盘执行器指标与 24/7 影子模拟对照（仅限登录会话，零写入与零只读令牌开放） | [frontend.md](frontend.md)、[dexspread.md](dexspread.md) |
 | 资产账本与持仓 | `asset` | v0.12.0（EVM 扫描 v0.247.0、双线对照 v0.291.0） | A-1 至 A-6 完成（多所连接与同步、DEX 价差账户并入去重、EVM 钱包 Zerion 扫描、持仓页、成交标记、走势双线对照与每日盈亏柱图），A14 不迁移 | [asset.md](asset.md) |
 | AI 每日汇报 | 无（常驻入口，`daily-report.sqlite`） | v0.211.0 | 复用无头 `agy` 运行器与独立飞书日报机器人（严禁复用告警/摘要机器人），聚合资产净值日变动、系统健康与各策略只读摘要、昨日 Delta 与飞书卡片 2.0 留档 | [daily-report.md](daily-report.md) |
 | 飞书告警开关 | 无（页面开关，存在 `notify.sqlite`） | v0.154.0 | 系统工作区「飞书告警」页按类别开关无独立页面设置的飞书通知；关闭后仅写日志，重开不补发 | [feishu-alerts.md](feishu-alerts.md) |
@@ -51,6 +50,7 @@
 | CEX 接针（已下线） | `cexWick`（已下线，平滑忽略） | v0.259.0 | 已于 v0.326.0 彻底移除（旧 `config.json`/`secrets.json`/历史库平滑忽略，路由 `#/cex-wick*` 回落总览页，回退版本 v0.325.0） | [archive/cex-wick.md](archive/cex-wick.md)、[archive/cex-wick-recording.md](archive/cex-wick-recording.md) |
 | Aster 接针（已下线） | `asterWick`（已下线） | v0.180.0 | 已于 v0.259.0 下线，原替代模块 `cex-wick` 亦已于 v0.326.0 下线 | [archive/aster-wick.md](archive/aster-wick.md)、[archive/cex-wick.md](archive/cex-wick.md) |
 | Ondo 挂单奖励（已移除） | `ondo`（已移除，平滑忽略） | v0.60.0 | 已于 v0.212.0 移除（旧 `config.json`/`secrets.json`/`disabledModules` 残留键平滑忽略，回退版本 v0.211.1） | 已移除 |
+| XYZ–IO 迭代（已移除） | 无（已移除；遗留 `"varLighter": "external"` 折算为 `false`） | v0.276.0 | 已随独立原型机迭代彻底关停并移除，旧地址 `#/xyz-lab` 回落总览页，`/api/xyz-lab` 返回 404，安装脚本移除 `external` 待机并保留针对残留 `xyz-io-ladder.service` 的 fail-closed 防双写守卫，回退版本 v0.354.0 | [dexspread.md](dexspread.md) 第 94 节 |
 
 页面与地址见 [frontend.md](frontend.md)《页面一览》；回退到旧版本前要做的事见 [README](../README.md)《回退到旧版本》。下面第 1–7 节是第一阶段（ASTER）的方案与记录（第 3 节的目录树已含后续模块）；配对下线后其中关于配对的内容只作历史记录，项目形态、运行形态、导入助手与页面会话等条目仍适用于整个服务。
 

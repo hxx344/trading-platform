@@ -56,7 +56,6 @@ import { createSummary } from './summary.ts';
 import { createTickerTapeService } from './ticker-tape.ts';
 import { legacyUpdateJob } from './update-legacy.ts';
 import type { Watch } from './watch.ts';
-import { createXyzLabReader } from './xyz-lab.ts';
 
 export type { StartOptions };
 export { marketAlertHooks, runIsolatedShutdownSteps, shouldOpenMonitorOutbox, syncHyperliquidAccount, syncNativeVenueAccount, syncVariationalAccount };
@@ -450,7 +449,6 @@ async function startWired(
         host: domains.hostView,
         status: statusView,
         crowdsec: readCrowdSec,
-        xyzLab: createXyzLabReader(),
         summary: { setInterval: (minutes: number) => alerts.summary.setInterval(minutes), sendNow: () => alerts.summary.sendNow() },
         feishuAlerts: alerts.feishuAlertsView,
         ...(logs ? { logs: (filter: 'all' | 'problems', before: number | null, limit: number) => logs.page({ filter, before, limit }) } : {}),

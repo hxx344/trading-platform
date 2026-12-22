@@ -3483,6 +3483,8 @@ v0.237.0 精简页面时去掉了第 14 节的「账户资产」页签（后端�
 
 ## 81. XYZ–IO 独立原型与自动升级（R3）
 
+> 注：XYZ–IO 独立原型机迭代、平台研究室 `#/xyz-lab` 模块与 `external` 待机共存模式已于第 94 节彻底关停并移除。第 81–88 节与第 90–92 节中涉及独立原型机及研究室只读面板的内容仅作历史留档（其中第 88 节标题与回退规则依据仍保留供历史回退预览校验）。
+
 **行为**。本地用公开成交、资金费和只读 MCP 行情验证，区分开仓、加仓、减仓、清仓和翻仓。服务器单独定时运行小程序，按固定通道检查新版本，未更新时直接运行现版，有更新时先验签、校验内容、试运行，成功才切换。只减仓标记取自公开历史委托，匹配不到保留未知。已查看的历史时段只用作探索，锁定规则后再用新增样本前向验证。
 
 **影响面**。在 `tools/varlighter/reference-*.ts`、`tools/varlighter/lab-*.ts`、`deploy/install-xyz-lab.sh`、相应定向测试、CI 验收和本文档内处理。主机用专用 systemd 服务、计时器、状态目录和低权限身份，不开放端口。发布机用独立签名密钥，服务器只持固定公钥。平台的安装、配置、更新入口、实盘执行、数据目录和 GitHub 最新版指向均保持原有语义。
@@ -3670,3 +3672,26 @@ v0.237.0 精简页面时去掉了第 14 节的「账户资产」页签（后端�
 - **影响面与待改文件**：`src/varlighter/{orders,lighter-private,margin-guardian,accounts,engine,scalp-live,live-recovery,live,order-bench}.ts`、`src/dex/ipc.ts`、`web/src/varlighter/{dex-trade-requests,parts,VarLighterOrderBench,varlighter-order-bench-form,VarLighterLive,VarLighterRebateLedger,varlighter-maker-form}.ts(x)`、对应 `test/` 与 `web/test/` 单测及本文档。不改 SQLite 表结构、不改 `config.json` 格式、不新增外部依赖。
 - **失败路径与回滚版本**：所有异常、超时、冲突、写盘失败与陈旧快照路径均保持 fail-closed（不猜零成交、不漏对冲、不放行开新仓，紧急降险与人工平仓通道保持可用）。回滚直接切回 `v0.326.1`（无库结构或配置迁移）。
 - **范围外事项**：不触碰 `src/exdiv-arb/*`、`src/live/*`、`src/crossex/*`、`src/security/*`、`src/service/*` 及非 VarLighter 模块。
+
+## 94. 彻底关停 XYZ–IO 独立原型机迭代并移除研究室模块（R3，回滚版本 v0.354.0）
+
+- **用户可见行为**：
+  1. **移除研究室 `#/xyz-lab` 与 `GET /api/xyz-lab`**：彻底删除平台侧 XYZ–IO 迭代研究只读模块（`#/xyz-lab` 页面、样式、后端读取器与路由）。侧栏「研究室」工作区保留「历史回放（`#/replay`）」，全局快捷命令面板移除 `xyz-lab` 词条；访问旧地址 `#/xyz-lab` 回落至总览驾驶舱（`#/overview`），调用 `GET /api/xyz-lab` 返回 `404`。
+  2. **移除 `external` 待机共存模式与 `TP_DEX_EXTERNAL=1`**：停用与独立原型机 `xyz-io-ladder.service` 的待机共存语义。`#/varlighter` 在内建 DEX 未开启（`modules.varlighter === false`）时展示“DEX 价差服务未开启”静态提示，不再引用 `xyz-io-ladder.service` 或引导跳转 `#/xyz-lab`，冷启动直达子页签仍保持零 `/api/varlighter/*` 404。
+  3. **遗留配置平滑兼容**：`config.json` 中遗留的 `"varLighter": "external"` 继续平滑容忍并统一折算为 `false`（配置摘要统一显示「DEX 已关闭」，不再显示「DEX 待机」）；`resolveDexRuntimeMode` 收敛为 `'on' | 'off'` 两态，不再读取 `TP_DEX_EXTERNAL`。
+  4. **部署脚本防双写守卫（fail-closed）**：`deploy/install.sh` 将 `dex_mode` 收敛为 `none | masked | off | on` 四态，去掉保留待机 `trading-platform-dex.service` 的 `external` 分支与 `TP_DEX_EXTERNAL=1` 注入；保留 `masked` 屏蔽单元保护与 `v0.89.0` 交接路径。当目标配置启用平台 DEX（`on`）时，在准备切换与启用/重启 DEX 前继续执行 fail-closed 检查：若宿主机上已停产的 `xyz-io-ladder.service` 仍在运行（含 `MainPID > 0`、`activating`/`deactivating` 或 `mask` 后仍活跃）、处于自启状态或 systemd 状态未知，候选部署直接报错中止并输出完整手工关停命令，绝不自动强杀外部进程，严防账户双写。
+- **影响面与待改文件**：
+  - 删除：`src/service/xyz-lab.ts`、`web/src/research/XyzLabPage.tsx`、`web/src/research/xyz-lab.css`、`test/xyz-lab.test.ts`、`test/fixtures/xyz-lab-v1.json`、`test/fixtures/xyz-lab-research.json`、`web/browser/xyz-lab.test.mjs`。
+  - 后端与配置：`src/http-operations.ts`、`src/service/main.ts`、`src/service/config.ts`。
+  - 前端：`web/src/route-parse.ts`、`web/src/workspace-nav.ts`、`web/src/App.tsx`、`web/src/TerminalShell.tsx`、`web/src/command-palette-model.ts`、`web/src/varlighter/VarLighterPage.tsx`。
+  - 部署与实机验收：`deploy/install.sh`、`deploy/test-install.sh`、`deploy/test-platform-systemd.sh`。
+  - 测试与文档：`scripts/test-durations.json`、`test/workspace-nav.test.ts`、`test/service.test.ts`、`test/config-retired-pairs.test.ts`、`web/browser/sidebar.test.mjs`、`web/browser/varlighter-arb-loading.test.mjs`、`docs/dexspread.md`、`docs/frontend.md`、`docs/plan.md`、`docs/observability.md`、`docs/update.md`。
+- **失败路径与回滚版本**：
+  - 宿主机残留活跃、自启或状态未知的 `xyz-io-ladder.service` 且配置未禁用 `varLighter` 时，`install.sh` 在准备阶段 fail-closed 报错中止，不修改已有单元或进程，待人工停用原型或配置 `"varLighter": false` 后重试。
+  - 若在候选执行面已启动后的二次确认阶段才发生外部原型状态查询失败或新起冲突，自动回退将平台 DEX 置为 `off`（停服、交回库、移除 DEX 单元并剥离 `--dex-socket`），确保执行、控制与行情服务完整回退到上一版而非卡死在失败候选版，同时明确报错提示核实 `xyz-io-ladder.service` 后重跑安装。
+  - 写有遗留 `"varLighter": "external"` 的服务器平滑升级按 `off` 收敛，不触发配置报错，也不与可能尚未停机的外部原型争抢账户。
+  - **回滚版本**：`v0.354.0`（无数据库结构与配置迁移；配置中保留 `"varLighter": "external"` 时回退早于 `v0.281.0` 的版本仍由既有 `dex-external-config` 规则阻断）。
+- **范围外事项**：
+  - 不改动平台内建 Hyperliquid HIP-3 `xyz` 交易与监控代码（`src/varlighter/*`、`src/dex/*`、`src/exdiv-arb/hl-xyz-client.ts`、`src/native-spread/*`、`src/monitor/*`、`test/dex-rolling-inventory.test.ts`、`test/dex-reference-contract.test.ts`）。
+  - 不改动「研究室」工作区与「历史回放（`#/replay`）」、不改动 `README.md` `v0.281.0` 回退行与 `src/service/rollback-rules.ts` `dex-external-config` 规则、不改动 `deploy/test-dex-handoff.sh` 与历史审查存档。
+  - 不在仓库代码或安装脚本中 SSH 操作服务器，不自动强杀或删除宿主机上的 `xyz-io-ladder.service` / `xyz-io-lab-*` 服务，亦不修改独立仓库 `hxx344/xyz-io-lab` 或本机 Codex 调度；上述仓库外停机与归档动作由用户自行执行。

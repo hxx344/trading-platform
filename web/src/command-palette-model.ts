@@ -39,7 +39,6 @@ const ENTRY_KEYWORDS: Record<NavEntry, readonly string[]> = {
   'chain-arb': ['chain-arb', 'dex', 'discount', '链上折价', '折价'],
   apyx: ['apyx', 'strc', 'morpho', 'cow', 'kyber', 'flash', '循环贷', '闪电贷', '链上'],
   'cap-yt': ['cap', 'yt', 'pendle', 'stcusd', 'cap-yt'],
-  'xyz-lab': ['xyz', 'io', 'lab', '迭代', '实验'],
   replay: ['replay', 'sim', 'backtest', '历史回放', '回放', '模拟'],
   status: ['status', 'health', 'host', '运行状态', '状态', '健康', '巡检'],
   logs: ['logs', 'log', 'trace', '日志', '链路', '导出'],

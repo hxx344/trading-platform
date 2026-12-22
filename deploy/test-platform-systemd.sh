@@ -726,51 +726,23 @@ mv -- "$fixture/saved-main-config" "$conf/config.json"
 printf '\n\n\n' | bash "$source/deploy/install.sh" --set-dex-keys --dex-keys-stdin >"$fixture/out" 2>&1
 dex_probe "$app/dex"
 
-echo 'External prototype xyz-io-ladder.service takeover keeps DEX unit loaded & stopped without executor alerts'
-# A unit in /run can be masked in /etc without unlinking its source. Hold start in ExecStartPre to exercise
-# ActiveState=activating before there is a MainPID. No private keys or external connections are involved.
-cat >"$prototype" <<'UNIT'
-[Unit]
-Description=CI Mock External Live Prototype
-[Service]
-Type=simple
-ExecStartPre=/bin/sh -c 'until test -f /opt/trading-platform/.ci-xyz-ready; do sleep 0.1; done'
-ExecStart=/bin/sleep infinity
-[Install]
-WantedBy=multi-user.target
-UNIT
-dex_mark=$(stat -c '%d:%i' "$app/.dex-db")
-assert_standby() {
-  [[ $(cat "$app/.deployment/dex-mode") == external && $(cat "$app/.dex-db") == dex &&
-     $(stat -c '%d:%i' "$app/.dex-db") == "$dex_mark" ]]
-  [[ $(systemctl show -p LoadState --value "$dex") == loaded && $(systemctl show -p UnitFileState --value "$dex") == disabled ]]
+echo 'Legacy varLighter: "external" and false both disable DEX cleanly without TP_DEX_EXTERNAL or alerts'
+assert_dex_off() {
+  [[ $(cat "$app/.deployment/dex-mode") == off && $(cat "$app/.dex-db") == executor ]]
+  [[ ! -e "$unitdir/$dex.service" && ! -L "$app/dex" && ! -e "$app/.deployment/dex" ]]
   [[ $(systemctl show -p ActiveState --value "$dex") == inactive && $(systemctl show -p MainPID --value "$dex") == 0 ]]
-  [[ -f "$unitdir/$dex.service" && ! -L "$unitdir/$dex.service" ]]
-  grep -Fxq 'Environment=TP_DEX_EXTERNAL=1' "$unitdir/$service.service"
-  grep -zFxq 'TP_DEX_EXTERNAL=1' "/proc/$(pid "$service")/environ"
-  if grep -q -- '--dex-socket' "$unitdir/$service.service"; then echo 'Executor unit still contains --dex-socket' >&2; exit 1; fi
+  if grep -Eq 'TP_DEX_EXTERNAL|--dex-socket' "$unitdir/$service.service"; then echo 'Executor unit still contains TP_DEX_EXTERNAL or --dex-socket' >&2; exit 1; fi
+  if grep -zq 'TP_DEX_EXTERNAL=' "/proc/$(pid "$service")/environ"; then echo 'Executor environ still contains TP_DEX_EXTERNAL' >&2; exit 1; fi
 }
-systemctl daemon-reload
-systemctl enable xyz-io-ladder.service
-[[ $(systemctl show -p ActiveState --value xyz-io-ladder.service) == inactive ]]
-systemctl is-enabled --quiet xyz-io-ladder.service
-install_release 1
-assert_standby
-systemctl disable xyz-io-ladder.service
-systemctl start --no-block xyz-io-ladder.service
-for _ in {1..50}; do
-  [[ $(systemctl show -p ActiveState --value xyz-io-ladder.service) == activating ]] && break
-  sleep 0.1
+runuser -u "$service" -- cat "$conf/config.json" >"$fixture/initial-dex-config"
+for setting in '"external"' false; do
+  runuser -u "$service" -- node -e '
+    const fs = require("fs"), file = process.argv[1], config = JSON.parse(fs.readFileSync(file, "utf8"));
+    config.varLighter = JSON.parse(process.argv[2]); fs.writeFileSync(file, JSON.stringify(config));
+  ' "$conf/config.json" "$setting"
+  install_release 1
+  assert_dex_off
 done
-[[ $(systemctl show -p ActiveState --value xyz-io-ladder.service) == activating && $(systemctl show -p MainPID --value xyz-io-ladder.service) == 0 ]]
-install_release 1
-assert_standby
-touch "$app/.ci-xyz-ready"
-systemctl start xyz-io-ladder.service
-prototype_pid=$(pid xyz-io-ladder.service)
-systemctl is-active --quiet xyz-io-ladder.service
-install_release 1
-assert_standby
 login
 [[ $(curl --noproxy '*' -sS -o /dev/null -w '%{http_code}' --max-time 3 "$(url /api/ready)") == 200 ]]
 status_body=$(curl --noproxy '*' -fsS --max-time 3 -b "$fixture/cookie" "$(url /api/status)")
@@ -781,15 +753,25 @@ node -e '
   if ((status.dependencies.incidents ?? []).some(i => i.key === "dex")) process.exit(1);
   if (host.connections.some(c => c.id === "dex")) process.exit(1);
 ' "$status_body" "$host_body"
+runuser -u "$service" -- tee "$conf/config.json" <"$fixture/initial-dex-config" >/dev/null
 
-echo 'Masking the running prototype without --now must not start a second DEX writer'
-systemctl mask xyz-io-ladder.service
-[[ $(systemctl show -p LoadState --value xyz-io-ladder.service) == masked &&
-   $(systemctl show -p ActiveState --value xyz-io-ladder.service) == active && -d /proc/$prototype_pid ]]
-# Observe even a transient enable, restart, health probe or database transfer, without logging installer arguments.
-cat >"$fixture/observe-standby" <<'SH'
+echo 'Retired xyz-io-ladder.service still enabled/activating/active/masked-active/unknown blocks DEX activation fail-closed'
+# A unit in /run can be masked in /etc without unlinking its source. Hold start in ExecStartPre to exercise
+# ActiveState=activating before there is a MainPID. No private keys or external connections are involved.
+cat >"$prototype" <<'UNIT'
+[Unit]
+Description=CI Mock Retired XYZ-IO Prototype
+[Service]
+Type=simple
+ExecStartPre=/bin/sh -c 'until test -f /opt/trading-platform/.ci-xyz-ready; do sleep 0.1; done'
+ExecStart=/bin/sleep infinity
+[Install]
+WantedBy=multi-user.target
+UNIT
+# Observe even a transient enable, restart, health probe or start, without logging installer arguments.
+cat >"$fixture/observe-dex" <<'SH'
 set -T
-trap 'case ${FUNCNAME[0]:-} in probe_dex|healthy_dex|copy_dex_db|restart_checked_dex) echo "${FUNCNAME[0]}" >>"$CI_DEX_TRACE" ;; esac' DEBUG
+trap 'case ${FUNCNAME[0]:-} in probe_dex|healthy_dex|restart_checked_dex) echo "${FUNCNAME[0]}" >>"$CI_DEX_TRACE" ;; esac' DEBUG
 SH
 mkdir "$fixture/observe-bin"
 cat >"$fixture/observe-bin/systemctl" <<'SH'
@@ -809,78 +791,96 @@ esac
 exec /usr/bin/systemctl "$@"
 SH
 chmod 700 "$fixture/observe-bin/systemctl"
-standby_install() {
-  PATH="$fixture/observe-bin:$PATH" BASH_ENV="$fixture/observe-standby" CI_DEX_TRACE="$fixture/dex-activations" install_release "${1:-1}"
+guarded_install() {
+  PATH="$fixture/observe-bin:$PATH" BASH_ENV="$fixture/observe-dex" CI_DEX_TRACE="$fixture/dex-activations" install_release "${1:-1}"
 }
-standby_install
-assert_standby
-if CI_UNKNOWN_XYZ=1 standby_install; then echo 'Accepted unknown prototype state' >&2; exit 1; fi
-grep -Fq '无法确认 xyz-io-ladder.service' "$fixture/out"
-assert_standby
+systemctl daemon-reload
+systemctl enable xyz-io-ladder.service
+[[ $(systemctl show -p ActiveState --value xyz-io-ladder.service) == inactive ]]
+systemctl is-enabled --quiet xyz-io-ladder.service
+if guarded_install; then echo 'Accepted enabled retired prototype' >&2; exit 1; fi
+grep -Fq '已拒绝启用平台 DEX 价差服务' "$fixture/out"
+grep -Fq 'sudo systemctl disable --now xyz-io-ladder.service' "$fixture/out"
+assert_dex_off
+systemctl disable xyz-io-ladder.service
+systemctl start --no-block xyz-io-ladder.service
+for _ in {1..50}; do
+  [[ $(systemctl show -p ActiveState --value xyz-io-ladder.service) == activating ]] && break
+  sleep 0.1
+done
+[[ $(systemctl show -p ActiveState --value xyz-io-ladder.service) == activating && $(systemctl show -p MainPID --value xyz-io-ladder.service) == 0 ]]
+if guarded_install; then echo 'Accepted activating retired prototype' >&2; exit 1; fi
+grep -Fq '已拒绝启用平台 DEX 价差服务' "$fixture/out"
+assert_dex_off
+touch "$app/.ci-xyz-ready"
+systemctl start xyz-io-ladder.service
+prototype_pid=$(pid xyz-io-ladder.service)
+systemctl is-active --quiet xyz-io-ladder.service
+if guarded_install; then echo 'Accepted active retired prototype' >&2; exit 1; fi
+grep -Fq '已拒绝启用平台 DEX 价差服务' "$fixture/out"
+assert_dex_off
+
+echo 'Masking the running prototype without --now must still refuse starting a second DEX writer'
+systemctl mask xyz-io-ladder.service
+[[ $(systemctl show -p LoadState --value xyz-io-ladder.service) == masked &&
+   $(systemctl show -p ActiveState --value xyz-io-ladder.service) == active && -d /proc/$prototype_pid ]]
+if guarded_install; then echo 'Accepted masked-while-active retired prototype' >&2; exit 1; fi
+grep -Fq '已拒绝启用平台 DEX 价差服务' "$fixture/out"
+if CI_UNKNOWN_XYZ=1 guarded_install; then echo 'Accepted unknown prototype state' >&2; exit 1; fi
+grep -Fq '无法确认已停产原型 xyz-io-ladder.service' "$fixture/out"
+assert_dex_off
 [[ ! -e "$fixture/dex-activations" && -d /proc/$prototype_pid && $(systemctl show -p ActiveState --value xyz-io-ladder.service) == active ]]
 
 # Reintroduce the old LoadState guard in a test copy. Stop before activation and require the exact wrong decision.
 # shellcheck disable=SC2016
-sed -e '/^xyz_ladder_taking_over() {/a\  [[ $(systemctl show -p LoadState --value "$XYZ_LADDER_SERVICE") == loaded ]] || return 1' \
+sed -e '/^xyz_ladder_active() {/a\  [[ $(systemctl show -p LoadState --value "$XYZ_LADDER_SERVICE") == loaded ]] || return 1' \
     -e '/^  dex_mode=$(resolve_dex_mode /a\  echo "CI masked prototype selected $dex_mode" >&2; return 1' \
     "$source/deploy/install.sh" >"$fixture/old-load-guard.sh"
 [[ $(grep -Fc 'CI masked prototype selected' "$fixture/old-load-guard.sh") == 1 ]]
 if bash "$fixture/old-load-guard.sh" --package "$fixture/release-1" >"$fixture/out" 2>&1; then exit 1; fi
 grep -Fx 'CI masked prototype selected on' "$fixture/out"
-assert_standby
+assert_dex_off
 
-echo 'Masking DEX unit preserves /dev/null symlink across upgrades and warns compatibly'
-rm -f "$unitdir/$dex.service"
-systemctl daemon-reload
+echo 'Masking DEX unit preserves /dev/null symlink across upgrades without TP_DEX_EXTERNAL'
 systemctl mask "$dex"
 bash "$source/deploy/install.sh" --package "$fixture/release-1" >"$fixture/out" 2>&1
 [[ -L "$unitdir/$dex.service" && "$(readlink -- "$unitdir/$dex.service")" == /dev/null ]]
-[[ $(systemctl show -p UnitFileState --value "$dex") == masked ]]
-grep -q '如需兼容旧版原型可先 systemctl unmask' "$fixture/out"
+[[ $(systemctl show -p UnitFileState --value "$dex") == masked && $(cat "$app/.deployment/dex-mode") == masked ]]
+grep -Fq 'DEX 价差服务（已屏蔽，保留 mask）' "$fixture/out"
+if grep -q '如需兼容旧版原型' "$fixture/out"; then echo 'Legacy prototype unmask hint still printed' >&2; exit 1; fi
+if grep -Eq 'TP_DEX_EXTERNAL|--dex-socket' "$unitdir/$service.service"; then echo 'Masked DEX left TP_DEX_EXTERNAL or --dex-socket' >&2; exit 1; fi
 
 systemctl unmask "$dex"
 systemctl stop xyz-io-ladder.service
 [[ $(systemctl show -p LoadState --value xyz-io-ladder.service) == masked &&
    $(systemctl show -p ActiveState --value xyz-io-ladder.service) == inactive && $(systemctl show -p MainPID --value xyz-io-ladder.service) == 0 ]]
 install_release 1
-[[ $(cat "$app/.deployment/dex-mode") == on ]]
+[[ $(cat "$app/.deployment/dex-mode") == on && $(cat "$app/.dex-db") == dex ]]
 systemctl is-active --quiet "$dex"
 systemctl is-enabled --quiet "$dex"
+dex_probe "$app/dex"
 systemctl unmask xyz-io-ladder.service
 rm -f "$prototype" "$app/.ci-xyz-ready"
 systemctl daemon-reload
 
-echo 'A persistent prototype query failure after executor activation must allow a standby rollback'
+echo 'A persistent prototype query failure after executor activation must roll back cleanly with DEX off'
 original_release=$(readlink "$app/current")
 original_executor=$(readlink "$app/executor")
 cp "$source/src/service/main.ts" "$fixture/before-late-failure"
 printf '\n// changed executor for the late failure test\n' >>"$source/src/service/main.ts"
 build 95
 mv "$fixture/before-late-failure" "$source/src/service/main.ts"
-if CI_UNKNOWN_XYZ=late standby_install 95; then echo 'Accepted late loss of prototype state' >&2; exit 1; fi
+if CI_UNKNOWN_XYZ=late guarded_install 95; then echo 'Accepted late loss of prototype state' >&2; exit 1; fi
 [[ $(grep -Fxc failed "$fixture/dex-activations.first") == 2 && ! -e "$fixture/dex-activations" ]]
-grep -Fq '已回退到 v99.1.1，平台 DEX 保持待机' "$fixture/out"
+grep -Fq '已回退到 v99.1.1，平台 DEX 已停用' "$fixture/out"
 [[ $(readlink "$app/current") == "$original_release" && $(cat "$app/.deployment/current") == "$original_release" &&
    $(readlink "/proc/$(pid "$service")/cwd") == "$original_executor" ]]
-assert_standby
+assert_dex_off
 login
 assert_page v99.1.1
 
-echo 'Explicit external and disabled configurations still take effect without the prototype'
-runuser -u "$service" -- cat "$conf/config.json" >"$fixture/initial-dex-config"
-for setting in '"external"' false; do
-  runuser -u "$service" -- node -e '
-    const fs = require("fs"), file = process.argv[1], config = JSON.parse(fs.readFileSync(file, "utf8"));
-    config.varLighter = JSON.parse(process.argv[2]); fs.writeFileSync(file, JSON.stringify(config));
-  ' "$conf/config.json" "$setting"
-  install_release 1
-  if [[ $setting == false ]]; then
-    [[ $(cat "$app/.deployment/dex-mode") == off && ! -e "$unitdir/$dex.service" && $(cat "$app/.dex-db") == executor ]]
-    if grep -Eq 'TP_DEX_EXTERNAL|--dex-socket' "$unitdir/$service.service"; then exit 1; fi
-  else assert_standby; fi
-done
-runuser -u "$service" -- tee "$conf/config.json" <"$fixture/initial-dex-config" >/dev/null
 install_release 1
+[[ $(cat "$app/.deployment/dex-mode") == on && $(cat "$app/.dex-db") == dex ]]
 systemctl is-active --quiet "$dex"
 systemctl is-enabled --quiet "$dex"
 dex_probe "$app/dex"

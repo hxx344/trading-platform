@@ -22,7 +22,7 @@
 
 ## 自定义目录与 DEX 接管（R3，#211、#212、#224）
 
-- **行为**　页面更新和失败回退沿用安装时的程序、配置、数据、导入、更新、DEX 配置目录。外部原型被屏蔽后只要还在运行，平台 DEX 继续待机。平台 DEX 自身被屏蔽时，回退到无独立 DEX 的旧版仍需把最新库交回执行服务。
+- **行为**　页面更新和失败回退沿用安装时的程序、配置、数据、导入、更新、DEX 配置目录。外部原型被屏蔽后只要还在运行，平台 DEX 继续待机。平台 DEX 自身被屏蔽时，回退到无独立 DEX 的旧版仍需把最新库交回执行服务。（注：后续彻底关停 XYZ–IO 原型机迭代时已移除 `external` 待机共存与 `TP_DEX_EXTERNAL=1`，改为对残留 `xyz-io-ladder.service` 执行 fail-closed 拒启防双写，详见 [dexspread.md](dexspread.md) 第 94 节。）
 - **影响面与文件**　`deploy/install.sh` 的持锁升级、组件选择与单元渲染，`deploy/trading-platform-update.service` 和 `src/service/update-helper.ts` 的 root 启动参数，`test/update.test.ts`、`deploy/test-install.sh`、`deploy/test-platform-systemd.sh`、`deploy/test-dex-handoff.sh` 的失败回归，以及本文和 [DEX 说明](dexspread.md)。页面请求不接收路径。
 - **失败与回滚**　不能确认部署路径或外部服务状态时停止相关切换，保留现有库。候选失败按原目录恢复上一版。需要回滚时，沿用原安装环境变量，用本版安装器执行 `sudo bash install.sh --version v0.287.0`（自定义变量须传给 sudo 后的脚本）。退回旧助手后，自定义目录继续用命令行升级。
 - **边界**　不修改交易逻辑、数据库结构、配置格式与 CI 编排，不操作外部服务。真实 systemd、安装全流程和故障注入由集成 CI 在一次性环境验收。

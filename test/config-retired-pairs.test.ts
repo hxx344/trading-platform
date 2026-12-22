@@ -168,10 +168,11 @@ test('formatConfigSummary：精简单行摘要，不含模块细项与已下线�
     varLighter: 'external',
     disabledModules: ['monitor', 'asset'],
   });
+  assert.equal(full.varLighter, false);
   const line = formatConfigSummary(full, { accountCount: 3, feishu: true, password: true, assetCount: 144 });
   assert.equal(
     line,
-    '配置有效：3 个账户，端口 4720，飞书已配置，监听 127.0.0.1 与 [2001:db8::1]，登录密码已设置，页面 144 个文件，模块：原油、期权、MEV、巡检心跳，DEX 待机，已关闭：行情监控、资产账本',
+    '配置有效：3 个账户，端口 4720，飞书已配置，监听 127.0.0.1 与 [2001:db8::1]，登录密码已设置，页面 144 个文件，模块：原油、期权、MEV、巡检心跳，DEX 已关闭，已关闭：行情监控、资产账本',
   );
   assert.ok(line.length < 200, `摘要长度 ${line.length} 应远低于 update-helper 300 字符上限`);
   assert.doesNotMatch(line, /ASTER 配对已下线|流通股|凭据版本|最大亏损上限/);

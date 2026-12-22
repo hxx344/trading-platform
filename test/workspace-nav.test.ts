@@ -24,7 +24,7 @@ test('every address keeps its entry and gets the workspace of the plan', () => {
     ['#/fundingbook', 'fundingbook', '策略与风险'], ['#/fundingbook/plan', 'fundingbook', '策略与风险'], ['#/fundingbook/paper', 'fundingbook', '策略与风险'], ['#/fundingbook/settings', 'fundingbook', '策略与风险'], ['#/fundingbook/unknown', 'overview', '总览与资产'],
     ['#/funding-arb', 'funding-arb', '策略与风险'], ['#/funding-arb/crypto/CAP', 'funding-arb', '策略与风险'], ['#/funding-arb/equity/AAPL', 'funding-arb', '策略与风险'], ['#/funding-arb/invalid/CAP', 'overview', '总览与资产'],
     ['#/options', 'options', '期权'], ['#/options/rfq', 'options', '期权'], ['#/options/performance', 'options', '期权'], ['#/options/iv', 'options', '期权'],
-    ['#/xyz-lab', 'xyz-lab', '研究室'], ['#/replay', 'replay', '研究室'], ['#/replay/', 'replay', '研究室'],
+    ['#/xyz-lab', 'overview', '总览与资产'], ['#/replay', 'replay', '研究室'], ['#/replay/', 'replay', '研究室'],
     ['#/status', 'status', '系统'], ['#/logs', 'logs', '系统'], ['#/crowdsec', 'crowdsec', '系统'], ['#/audit', 'audit', '系统'], ['#/feishu-alerts', 'feishu-alerts', '系统'], ['#/settings', 'settings', '系统'], ['#/unknown', 'overview', '总览与资产'],
   ];
   for (const [hash, entry, workspace] of cases) {
@@ -41,7 +41,7 @@ test('entries keep the addresses the pages had before the regrouping', () => {
 test('groups follow the plan order and leave out workspaces without an entry', () => {
   const all = workspaceGroups(new Set(Object.keys(navEntries) as NavEntry[]));
   assert.deepEqual(all.map(group => group.label), ['总览与资产', '市场与机会', '交易中心', '策略与风险', '期权', '链上', '研究室', '系统']);
-  assert.deepEqual(all.find(group => group.id === 'research')!.entries, ['xyz-lab', 'replay']);
+  assert.deepEqual(all.find(group => group.id === 'research')!.entries, ['replay']);
   assert.deepEqual(all.find(group => group.id === 'onchain')!.entries, ['mev', 'chain-arb', 'apyx', 'cap-yt']);
   assert.deepEqual(all.find(group => group.id === 'strategy')!.entries, ['fundingbook', 'funding-arb'], '策略与风险包含资金费组合与跨所资金费套利监控');
   assert.deepEqual(all[0]!.entries, ['overview', 'analytics', 'asset', 'positions', 'daily-report'], '总览驾驶舱在总览与资产首位，随后依次为绩效归因、资产、持仓与 AI 每日汇报');

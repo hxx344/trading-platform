@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { armAdl, createAdlMonitor, disarmAdl } from './adl.ts';
-import { autoResumeAt, grantAutoResume, HEDGE_WAIT_MS, runAutoResume } from './auto-resume.ts';
+import { autoResumeAt, autoResumeJob, grantAutoResume, HEDGE_WAIT_MS, runAutoResume } from './auto-resume.ts';
 import { ContractError, exactSecretKeys } from '../contracts.ts';
 import type { RunContext } from '../executor-module.ts';
 import { holdAccountLocks } from '../live/setup.ts';
@@ -699,7 +699,7 @@ export function openCrossEx({ dividendDesk, dir, assertWriter, now = Date.now, m
       activePair: viewPair, ownedPair: s.activePair,
       adl: adl.view(),
       rebalance: buildRebalanceView(rebState, rebMetrics),
-      job: s.job,
+      job: s.job, autoRecovering: !blocked() && Boolean(autoResumeJob(s)),
       notice: blocked() ? '执行账本暂不可写，已拦截所有新委托，恢复后须人工核对' : s.notice,
     };
   }
@@ -1227,12 +1227,12 @@ export function openCrossEx({ dividendDesk, dir, assertWriter, now = Date.now, m
           const receipt = accept({ message: msg, jobId: job.id }, draft => {
             draft.inBatch = true;
             draft.job!.pendingHedge = { ...inferred, consecutiveRejects: 0, manual: true };
-            allowAutoResume(draft.job!);
             draft.job!.status = 'running';
             draft.job!.message = msg;
             draft.job!.nextAt = at;
             draft.job!.validUntil = at + 86_400_000;
             draft.job!.updatedAt = at;
+            allowAutoResume(draft.job!);
           });
           automaticCheck = false;
           return receipt;
@@ -1295,10 +1295,10 @@ export function openCrossEx({ dividendDesk, dir, assertWriter, now = Date.now, m
           transition(draft, status, message, now());
           delete draft.job!.autoResume;
           if (resume) {
-            allowAutoResume(draft.job!);
             delete draft.job!.openRetry;
             draft.job!.nextAt = now();
             draft.job!.validUntil = now() + 86_400_000;
+            allowAutoResume(draft.job!);
           }
         });
         if (genericReviewStop) automaticCheck = false;

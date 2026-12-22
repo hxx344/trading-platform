@@ -569,7 +569,7 @@ export interface Job {
   openRetry?: { done: string; attempts: number; version?: number; accountCheck?: { positionVersion?: string }; checkAt?: number };
   hedgeCheck?: { beforeA: string; beforeB: string; maxA: string; targetB: string; capped?: boolean; firstAt?: number };
   /** 分批任务的自动续跑授权。人工暂停、停止、急停、改参数、换连接、ADL 或账本故障时删除。 */
-  autoResume?: { attempts: number; done?: string; at?: number; nextAt?: number; tries?: number; reduces?: number };
+  autoResume?: { attempts: number; until: number; done?: string; at?: number; nextAt?: number; tries?: number; reduces?: number };
   chaseCount?: number;
   exitTriggered?: boolean;
   id: string;
@@ -625,6 +625,8 @@ export interface State {
   ownedPair?: PairConfig;
   rebalance?: RebalanceStatusView;
   job: Job | null;
+  /** 服务端仍会自动核清并续跑该任务。 */
+  autoRecovering?: boolean;
   notice: string | null;
 }
 export interface Receipt { message: string; jobId?: string }

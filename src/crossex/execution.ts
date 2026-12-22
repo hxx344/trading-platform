@@ -60,9 +60,9 @@ export function markRestart(book: Book, now: number, autoResume = true) {
   ));
   if (jobInFlight) {
     const valid = Number.isSafeInteger(job!.validUntil) && now < job!.validUntil && now >= job!.validUntil - 86_400_000;
-    const auto = autoResume && valid && !job!.stopRequested && canAutoResume(job!.plan) && (job!.status === 'running' || Boolean(job!.autoResume));
+    const auto = autoResume && valid && !job!.stopRequested && canAutoResume(job!.plan) && (job!.status === 'running' || job!.autoResume?.until === job!.validUntil);
     book.update(s => {
-      if (auto) s.job!.autoResume = { attempts: 0, ...s.job!.autoResume, nextAt: now };
+      if (auto) s.job!.autoResume = { attempts: 0, ...s.job!.autoResume, until: s.job!.validUntil, nextAt: now };
       else delete s.job!.autoResume;
       transition(s, s.inBatch ? 'review' : 'paused', auto ? '服务已重启，正在自动核对，通过后继续执行' : '服务已重启，核对后手动继续', now);
     });

@@ -19,7 +19,7 @@ import {
 import { OrderRows } from './CrossExOrderRows.tsx';
 import { CrossExOpeningHistory } from './CrossExOpeningHistory.tsx';
 import { CrossExTaskOverview } from './CrossExTaskOverview.tsx';
-import { autoRecovering, routineMaker } from './crossex-display.ts';
+import { routineMaker } from './crossex-display.ts';
 import type { CrossExVM } from './use-crossex.ts';
 
 const STATUS = { running: '执行中', paused: '已暂停', review: '待核对', completed: '已完成', stopped: '已停止' };
@@ -52,7 +52,7 @@ function MakerProgress({ job, state }: { job: Job; state: State }) {
       ? `已入账净敞口 ${formatDecimal(net.toFixed(), 8, { signed: true })} 股`
       : `已入账 ${formatLegShort(pair.legA)} ${ownedMap[pair.legA.symbol] ?? '0'} / ${formatLegShort(pair.legB)} ${ownedMap[pair.legB.symbol] ?? '0'}`}，实际敞口待核。{conflict
       ? '系统不会自动解除冲突或撤单；请先在 CrossEx 核实原委托终态、撤清余单并对照实仓，再使用下方「核实并结清冲突委托」或外部全平满 120 秒后交接。'
-      : autoRecovering(job, state) ? '系统正在按原号自动核对。' : status === 'review'
+      : state.autoRecovering ? '系统正在按原号自动核对。' : status === 'review'
         ? '请在 CrossEx 按原号核查挂单、末笔成交和持仓，若仍有余单请撤销，再核对订单与持仓。'
         : '撤单期间仍可能成交，请勿重复发送。'}</p>
   </>;
@@ -67,7 +67,7 @@ export function CrossExProgressPanel({ vm, job, state, onExpired }: { vm: CrossE
   const { makerSpec } = resolveRoleSpecs(pair, makerLeg);
   const maker = isMakerMode(plan.mode), unsettled = !!pending || !!job.ioc;
   const locked = vm.unavailable || vm.busy;
-  const recovering = autoRecovering(job, state);
+  const recovering = Boolean(state.autoRecovering);
   const review = status === 'review' && !recovering;
   const paused = status === 'paused' && !recovering;
   const waitingHedge = status === 'running' && Boolean(job.pendingHedge) && !unsettled;

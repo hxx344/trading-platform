@@ -13,18 +13,23 @@ const RESIDUAL_DELAYS = [2, 4, 8, 15, 30, 30, 30, 60] as const;
 const MAX_ATTEMPTS = 40;
 const TRIES_PER_STRATEGY = 3;
 const MAX_REDUCES = 3;
+const NOTICE_AT = 6;
 const STABLE_MS = 600_000;
 export const HEDGE_WAIT_MS = 60_000;
 
 export function grantAutoResume(job: Job) {
-  if (canAutoResume(job.plan)) job.autoResume = { attempts: 0 };
+  if (canAutoResume(job.plan)) job.autoResume = { attempts: 0, until: job.validUntil };
   else delete job.autoResume;
 }
 
-/** 系统停下且仍持有自动续跑授权的任务。冲突证据、ADL 和待核调仓只能人工处理。 */
+/**
+ * 系统停下且仍持有自动续跑授权的任务。冲突证据、ADL 和待核调仓只能人工处理。
+ * 旧版会原样保留授权字段。有效期对不上，说明用户在旧版里重新继续过，其后的暂停不得被唤醒。
+ */
 export function autoResumeJob(s: Ledger): Job | undefined {
   const job = s.job, io = s.iocEvidence, adl = s.adl?.incident?.status;
-  if (!job?.autoResume || !['paused', 'review'].includes(job.status) || job.stopRequested ||
+  if (!job?.autoResume || job.autoResume.until !== job.validUntil ||
+      !['paused', 'review'].includes(job.status) || job.stopRequested ||
       s.pendingConflict || s.pendingIdentityConflict || io?.pendingConflict || io?.pendingIdentityConflict ||
       s.rebalance?.pending || adl === 'checking' || adl === 'pending') return;
   return job;
@@ -105,6 +110,7 @@ export async function runAutoResume({ runtime, lock, guardL205, notify }: Deps) 
     const strategy: BalanceStrategy = opening && Math.floor((auto.tries ?? 0) / TRIES_PER_STRATEGY) % 2 === 0 ? 'hedge' : 'reduce';
     const local = residualInfo(book.state.owned, plan.short);
     if (local.kind !== 'residual') throw conflict(local.kind === 'abnormal' ? local.reason : '两腿持仓已平衡，等待复查');
+    if (opening && local.residualSide === 'short') return giveUp('开仓任务的空腿多于多腿，不属于正常分批单腿');
     const target = strategy === 'reduce' ? local.reduceOrder : local.hedgeOrder;
     const readTarget = async () => {
       if (market.readQuote) return market.readQuote(target.venue, { fresh: true, capacity: !target.reduceOnly, funding: false });
@@ -262,5 +268,11 @@ export async function runAutoResume({ runtime, lock, guardL205, notify }: Deps) 
       j.message = reason + '。' + wait / 1000 + ' 秒后自动恢复（' + attempts + '/' + MAX_ATTEMPTS + '）';
       if (j.pushChecks?.[0]?.reason !== '自动恢复时，' + reason) logCheck(j, now(), '自动恢复时，' + reason, '继续自动复查');
     });
+    if (attempts === NOTICE_AT) {
+      try {
+        notify?.('cx-auto-wait-' + job.id + '-' + book.state.job!.done,
+          '【CrossEx 分批任务】' + reason + '。已自动恢复 ' + attempts + ' 次仍未通过，系统会继续重试，需要人工处理时请先点暂停');
+      } catch { /* 通知故障不得影响账本 */ }
+    }
   }
 }

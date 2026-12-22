@@ -6,7 +6,7 @@ import { join } from 'node:path';
 import { test, type TestContext } from 'node:test';
 import { OrderRejected } from '../src/crossex/client.ts';
 import { D } from '../src/crossex/guards.ts';
-import { flat } from '../src/crossex/ledger.ts';
+import { flat, openLedger, type Ledger } from '../src/crossex/ledger.ts';
 import type { Quote } from '../src/crossex/market.ts';
 import { canAutoResume, PAIR_PRESETS } from '../src/crossex/pair.ts';
 import { openCrossEx, type Operation, type ServiceOptions } from '../src/crossex/service.ts';
@@ -88,7 +88,15 @@ async function fixture(t: TestContext, extra: Partial<ServiceOptions> = {}) {
     a, flags, orders, notices, state, job, command,
     get sent() { return sent; },
     get service() { return service; },
-    restart() { service.close(); service = openCrossEx(opts); },
+    restart(edit?: (s: Ledger) => void) {
+      service.close();
+      if (edit) {
+        const book = openLedger(dir, () => {});
+        book.update(edit);
+        book.close();
+      }
+      service = openCrossEx(opts);
+    },
     async start(changes: Partial<Plan> = {}) {
       const view = await service.preview({ ...plan, ...changes }, 'session');
       await command('start', { previewId: view.previewId, ...(changes.mode ? { mode: changes.mode } : {}),
@@ -156,7 +164,7 @@ test('对冲腿一直无法成交时最多减仓 3 次，停在两腿配平并�
   assert.match(job.message, /连续 3 次补齐失败并减仓，已停止自动恢复/);
   assert.equal(texts(f, 'koru-br-').length, 3);
   assert.equal(net(f), '0');
-  assert.equal(f.notices.length, 1);
+  assert.equal(f.notices.filter(n => /已停止自动恢复/.test(n)).length, 1);
   const { sent } = f;
   await f.run(600);
   assert.equal(f.sent, sent);
@@ -312,11 +320,12 @@ test('实仓与归属不符时不下单，恢复一致后才续跑；授权满 2
   await f.start();
   await f.run(1);
   f.a.positions.GATE = '20';
-  await f.run(120);
+  await f.run(600);
   assert.equal(f.orders.length, 2);
+  assert.equal(f.notices.filter(n => /已自动恢复 6 次仍未通过，系统会继续重试/.test(n)).length, 1);
   assert.match((await f.job()).message, /秒后自动恢复（\d+\/40）/);
   f.a.positions.GATE = '15';
-  await f.run(200, status(f, 'completed'));
+  await f.run(500, status(f, 'completed'));
   assert.deepEqual(f.a.positions, { GATE: '45', BINANCE: '-45', OKX: '0' });
 
   const e = await fixture(t);
@@ -381,6 +390,64 @@ test('普通 Maker 与 RPI 分批任务对冲失败后同样自动补齐并续�
     assert.equal(texts(f, 'koru-bh-').length, 1, mode);
     assert.deepEqual(f.a.positions, { GATE: '20', BINANCE: '-20', OKX: '0' }, mode);
   }
+});
+
+test('降级期间用户重新继续又暂停的任务，再次升级后不唤醒；授权未变时照常续跑', async t => {
+  for (const touched of [true, false]) {
+    const f = await fixture(t);
+    await f.start();
+    await f.run(1);
+    f.restart(s => {
+      s.job!.status = 'paused';
+      s.job!.nextAt = null;
+      if (touched) s.job!.validUntil += 5000;
+    });
+    assert.ok((await f.job()).autoResume);
+    assert.equal((await f.state()).autoRecovering, !touched);
+    if (!touched) await f.run(60, status(f, 'completed'));
+    else {
+      await f.run(300);
+      assert.equal(f.orders.length, 2);
+      assert.equal((await f.job()).status, 'paused');
+    }
+  }
+});
+
+test('委托身份冲突、ADL 待核时服务端不自动处理，页面状态同步为需人工处理', async t => {
+  for (const kind of ['identity', 'adl', 'none'] as const) {
+    const f = await fixture(t);
+    f.flags.place = i => i.venue === 'BINANCE' ? REFUSED : undefined;
+    await f.start();
+    await f.service.tick();
+    f.restart(s => {
+      if (kind === 'identity') s.pendingIdentityConflict = true;
+      if (kind === 'adl') s.adl = { seen: [], incident: { id: 'a', at: f.flags.now, status: 'checking', message: 'ADL 待核' } } as unknown as Ledger['adl'];
+    });
+    assert.equal((await f.state()).autoRecovering, kind === 'none', kind);
+    f.flags.place = () => undefined;
+    await f.run(30);
+    assert.equal(f.orders.length > 1, kind === 'none', kind);
+  }
+});
+
+test('开仓任务空腿多于多腿、空腿挂单模式出现单腿时不下单，直接通知人工', async t => {
+  const f = await fixture(t);
+  await f.start();
+  await f.run(1);
+  f.a.positions.BINANCE = '-20';
+  f.restart(s => { s.owned.BINANCE = '-20'; });
+  await f.run(60, async () => !(await f.job()).autoResume);
+  assert.match((await f.job()).message, /空腿多于多腿.*已停止自动恢复/);
+  assert.equal(f.orders.length, 2);
+  assert.equal(f.notices.length, 1);
+
+  const g = await fixture(t);
+  g.flags.place = i => i.venue === 'GATE' ? REFUSED : undefined;
+  await g.start({ mode: 'maker', makerLeg: 'B', qty: '20', slice: '10' });
+  await g.run(120, async () => !(await g.job()).autoResume);
+  assert.match((await g.job()).message, /存在单腿.*已停止自动恢复/);
+  assert.equal(texts(g, 'koru-b').length, 0);
+  assert.equal(g.notices.length, 1);
 });
 
 test('除息、KORU/EWY 名义组合和单批计划不授予自动续跑', () => {

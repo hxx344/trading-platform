@@ -19,6 +19,7 @@ import { registerModuleHttp } from '../src/module-routes.ts';
 import { openExDivArb } from '../src/service/exdiv-arb.ts';
 import { wireL205Arbiter } from '../src/service/l205-wiring.ts';
 import { assembleNativeVenues } from '../src/service/native-accounts-assembly.ts';
+import { openStore } from '../src/store.ts';
 import { createExecutorServer } from './executor-http-fixture.ts';
 import { bindAccounts, createHarness } from './harness.ts';
 import { FAKE_OKX_CREDENTIALS, FAKE_OKX_UID, FakeOkxKoru } from './helpers/fake-okx-koru.ts';
@@ -164,8 +165,9 @@ test('L205 跨模块仲裁：与 native-spread/oil 同 UID 合约互斥、开仓
 
   let mgrRef: ReturnType<typeof openExDivArb> | undefined;
   const l205Dir = makeTempDir('tp-okx-l205-db-');
+  const executorStore = openStore(join(l205Dir, 'executor.sqlite'));
   const l205 = wireL205Arbiter({
-    executorDb: () => undefined,
+    executorDb: () => executorStore.db,
     oil: () => undefined,
     oilRules: () => undefined,
     oilBinanceBinding: () => undefined,
@@ -176,7 +178,7 @@ test('L205 跨模块仲裁：与 native-spread/oil 同 UID 合约互斥、开仓
     options: () => undefined,
     fundingbook: () => undefined,
   }, { dir: l205Dir, now: () => fake.clock });
-  t.after(() => { l205.close(); removeTempDir(l205Dir); });
+  t.after(() => { l205.close(); executorStore.close(); removeTempDir(l205Dir); });
 
   // 设置同账户配额上限 $5,000（低于开仓 $8,000，测试配额拦截；平仓须豁免）
   l205.arbiter.setQuota({

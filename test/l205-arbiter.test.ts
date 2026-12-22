@@ -45,6 +45,7 @@ import {
 } from '../src/service/l205-arbiter.ts';
 import { wireL205Arbiter } from '../src/service/l205-wiring.ts';
 import { openStore } from '../src/store.ts';
+import { bindAccounts, openIntent, SESSION, START } from './harness.ts';
 import { closeServer, listenServer, loginCookie } from './helpers/http-server.ts';
 import { withTempDir as withManagedTempDir } from './helpers/temp-dir.ts';
 import { FakeOptions, FRIDAY, UID as OPTIONS_UID } from './options-fake.ts';
@@ -58,11 +59,220 @@ function makeExecutorDb(): DatabaseSync {
   db.exec(`
     CREATE TABLE accounts (account_key TEXT PRIMARY KEY, venue TEXT NOT NULL, environment TEXT NOT NULL, account_id TEXT NOT NULL);
     CREATE TABLE locks (resource TEXT PRIMARY KEY, job_id TEXT NOT NULL);
-    CREATE TABLE jobs (id TEXT PRIMARY KEY, status TEXT NOT NULL, json TEXT NOT NULL);
+    CREATE TABLE jobs (id TEXT PRIMARY KEY, status TEXT NOT NULL, final INTEGER NOT NULL DEFAULT 0, json TEXT NOT NULL);
     CREATE TABLE native_spread_rules (id TEXT PRIMARY KEY, json TEXT NOT NULL, ended INTEGER NOT NULL DEFAULT 0);
   `);
   return db;
 }
+
+function openQuotaExecutor(dir: string, now: () => number, { binance, bybit }: ReturnType<typeof createSimulatedVenues>) {
+  const store = openStore(join(dir, 'executor.sqlite'));
+  const wired = wireL205Arbiter({
+    executorDb: () => store.db,
+    oil: () => undefined, oilRules: () => undefined, oilBinanceBinding: () => SIM_BINDINGS[0],
+    apyx: () => undefined, exdivArb: () => undefined, crossEx: () => undefined, options: () => undefined, fundingbook: () => undefined,
+  }, { dir, now });
+  const ex = createExecutor({
+    store, connectors: [binance, bybit], now, budgets: { previewTtlMs: 120_000 },
+    checkExternalConflict: wired.checkExternalExecutorConflict,
+  });
+  assert.equal(ex.acquire(), true);
+  bindAccounts(ex);
+  return {
+    ex, wired, arbiter: wired.arbiter, db: store.db,
+    close() { ex.close(); wired.close(); store.close(); },
+  };
+}
+
+const confirmBody = (previewId: string) => ({ previewId, requestId: randomUUID(), confirmLive: true });
+const quotaExceeded = (err: unknown) => err instanceof ContractError && err.code === 'l205_quota_exceeded' && err.status === 409;
+
+test('#246 CL 限价挂单跨 59999 / 60000 / 60001ms，BZ 预览和确认均受限，撤清后释放', async () => {
+  await withTempDir(async dir => {
+    let clock = START;
+    const now = () => clock;
+    const venues = createSimulatedVenues(now);
+    const run = openQuotaExecutor(dir, now, venues);
+    const { ex, arbiter, db } = run;
+    const bn = accountKey(SIM_BINDINGS[0]);
+    const bz = { ...openIntent(), symbol: 'BZUSDT' };
+    try {
+      arbiter.setQuota({ module: 'oil', maxNotionalUsd: 100 });
+      arbiter.setQuota({ accountKey: bn, maxNotionalUsd: 100 });
+      arbiter.setQuota({ module: 'oil', accountKey: bn, maxNotionalUsd: 100 });
+      const second = await ex.preview(bz, SESSION);
+      const first = await ex.preview(openIntent({ orderType: 'limit', limitPrice: '68', timeoutMs: 180_000 }), SESSION);
+      const held = ex.confirm(confirmBody(first.id), SESSION).job;
+      await ex.tick();
+      assert.equal(ex.jobView(held.id).legs[0].operation?.state, 'open');
+      const inspect = new DatabaseSync(join(dir, L205_ARBITER_DB_FILE), { readOnly: true });
+      try {
+        assert.equal(inspect.prepare('SELECT count(*) AS n FROM l205_reservations').get()!.n, 0, '执行器任务不依赖可过期或续租的记录');
+      } finally { inspect.close(); }
+      // 写者心跳独立于额度。无需续租，短租约失效或清理均不得释放持锁任务。
+      clock = START + 30_000;
+      assert.equal(ex.acquire(), true);
+      for (const elapsed of [59_999, 60_000, 60_001]) {
+        clock = START + elapsed;
+        assert.equal(ex.acquire(), true);
+        assert.equal(arbiter.extendQuota(held.id), false);
+        arbiter.pruneExpiredReservations();
+        const snap = arbiter.snapshot();
+        assert.equal(snap.activeReservationCount, 1);
+        assert.equal(snap.quotas.length, 3);
+        for (const q of snap.quotas) {
+          assert.equal(q.usedNotionalUsd, Number(first.notional), q.scopeId);
+          assert.equal(q.activeReservations, 1);
+        }
+        await assert.rejects(ex.preview(bz, SESSION), quotaExceeded);
+        assert.throws(() => ex.confirm(confirmBody(second.id), SESSION), quotaExceeded);
+        assert.equal(db.prepare('SELECT COUNT(*) AS n FROM jobs').get()!.n, 1);
+      }
+      assert.equal(venues.binance.calls.place, 1);
+      assert.equal(venues.bybit.calls.place, 0);
+      const peer = { module: 'exdiv-arb' as const, venue: 'binance', accountKey: bn, symbol: 'KORUUSDT', notionalUsd: 35 };
+      assert.equal(arbiter.reserveQuota(peer).ok, false, '账户额度跨策略共享');
+      assert.equal(arbiter.checkQuotasBatch([{ ...peer, notionalUsd: 15 }, { ...peer, notionalUsd: 15 }]).ok, false);
+      assert.equal(arbiter.checkQuotaAvailable({ ...peer, accountKey: 'binance:simulated:other' }).ok, true);
+      const short = arbiter.reserveQuota({ ...peer, notionalUsd: 20 });
+      assert.ok(short.ok);
+      assert.equal(arbiter.snapshot().activeReservationCount, 2);
+      assert.equal(arbiter.getQuotas().find(q => q.scopeKind === 'account')?.usedNotionalUsd, Number(first.notional) + 20);
+      arbiter.releaseQuota(short.reservationId);
+      ex.requestStop(held.id, randomUUID(), SESSION);
+      for (let i = 0; i < 5 && ex.jobView(held.id).locked; i++) await ex.tick();
+      assert.equal(ex.jobView(held.id).status, 'stopped');
+      assert.equal(arbiter.snapshot().activeReservationCount, 0);
+      assert.equal(ex.confirm(confirmBody(second.id), SESSION).accepted, true);
+    } finally { run.close(); }
+  });
+});
+
+test('#246 重启保留 attention 开仓占额，兼容旧预留且人工解锁回滚不能释放额度', async () => {
+  await withTempDir(async dir => {
+    let clock = START;
+    const now = () => clock;
+    const venues = createSimulatedVenues(now);
+    const before = openQuotaExecutor(dir, now, venues);
+    let jobId: string, usd: number;
+    try {
+      before.arbiter.setQuota({ module: 'oil', maxNotionalUsd: 100 });
+      venues.bybit.inject({ operation: 'place', mode: 'reject' });
+      const preview = await before.ex.preview(openIntent(), SESSION);
+      usd = Number(preview.notional);
+      jobId = before.ex.confirm(confirmBody(preview.id), SESSION).job.id;
+      for (let i = 0; i < 8 && before.ex.jobView(jobId).status !== 'attention'; i++) await before.ex.tick();
+      assert.equal(before.ex.jobView(jobId).status, 'attention');
+      assert.equal(before.ex.jobView(jobId).locked, true);
+      before.ex.close();
+      assert.equal(before.arbiter.snapshot().activeReservationCount, 1, '交还写租约不释放持锁任务');
+    } finally { before.close(); }
+    const legacy = createL205Arbiter({ dir, now });
+    try {
+      assert.ok(legacy.reserveQuota({
+        module: 'oil', venue: 'binance', accountKey: accountKey(SIM_BINDINGS[0]),
+        symbol: 'CLUSDT', notionalUsd: usd, reason: 'oil confirm',
+      }).ok);
+    } finally { legacy.close(); }
+    const after = openQuotaExecutor(dir, now, venues);
+    const { ex, db, arbiter } = after;
+    const bz = { ...openIntent(), symbol: 'BZUSDT' };
+    try {
+      assert.equal(arbiter.snapshot().activeReservationCount, 1, '旧短租约与持锁任务不双扣');
+      assert.equal(arbiter.getQuotas()[0]?.usedNotionalUsd, usd);
+      const extra = arbiter.reserveQuota({
+        module: 'oil', venue: 'binance', accountKey: accountKey(SIM_BINDINGS[0]),
+        symbol: 'BZUSDT', notionalUsd: 10, reason: 'oil confirm',
+      });
+      assert.ok(extra.ok);
+      assert.equal(arbiter.snapshot().activeReservationCount, 2, '本次新预留即使备注相同也正常计入');
+      arbiter.releaseQuota(extra.reservationId);
+      clock += 30_000;
+      assert.ok(ex.acquire());
+      clock += 30_001;
+      assert.ok(ex.acquire());
+      await assert.rejects(ex.preview(bz, SESSION), quotaExceeded);
+      db.exec("CREATE TRIGGER fail_release AFTER DELETE ON locks BEGIN SELECT RAISE(ABORT, 'release failed'); END");
+      assert.throws(() => ex.acknowledge(jobId, randomUUID(), SESSION), /release failed/);
+      assert.equal(arbiter.snapshot().activeReservationCount, 1);
+      assert.equal(ex.jobView(jobId).locked, true);
+      db.exec('DROP TRIGGER fail_release');
+      assert.equal(ex.acknowledge(jobId, randomUUID(), SESSION).locked, false);
+      assert.equal(arbiter.snapshot().activeReservationCount, 0);
+      await ex.preview(bz, SESSION);
+    } finally { after.close(); }
+  });
+});
+
+test('#246 持久额度读取失败拒绝新增，真实平仓确认与原单撤单仍可用', async () => {
+  await withTempDir(async dir => {
+    const now = () => START;
+    const venues = createSimulatedVenues(now);
+    const run = openQuotaExecutor(dir, now, venues);
+    const { ex, db, arbiter } = run;
+    try {
+      arbiter.setQuota({ module: 'oil', maxNotionalUsd: 1_000 });
+      const held = ex.confirm(confirmBody((await ex.preview(openIntent({ orderType: 'limit', limitPrice: '68' }), SESSION)).id), SESSION).job;
+      await ex.tick();
+      const bz = { ...openIntent(), symbol: 'BZUSDT' };
+      const pending = await ex.preview(bz, SESSION);
+      const row = db.prepare('SELECT json FROM jobs WHERE id = ?').get(held.id)!;
+      db.prepare("UPDATE jobs SET json = json_set(json, '$.legs[0].instrument.contractSize', 'PRIVATE-ACCOUNT-ID') WHERE id = ?").run(held.id);
+      const unavailable = (err: unknown) => err instanceof ContractError && err.code === 'l205_store_unavailable' && err.status === 503;
+      assert.throws(() => ex.confirm(confirmBody(pending.id), SESSION), unavailable);
+      await assert.rejects(ex.preview(bz, SESSION), unavailable);
+      const snap = arbiter.snapshot();
+      assert.equal(snap.failClosed, true);
+      assert.equal(snap.storeAvailable, false);
+      assert.doesNotMatch(JSON.stringify(snap), /PRIVATE-ACCOUNT-ID/);
+      assert.equal(arbiter.checkStoreHealth().ok, false);
+      const peer = { module: 'exdiv-arb' as const, venue: 'binance', accountKey: accountKey(SIM_BINDINGS[0]), symbol: 'KORUUSDT', notionalUsd: 1 };
+      assert.equal(arbiter.reserveQuota(peer).ok, false);
+      assert.equal(arbiter.checkQuotasBatch([peer]).ok, false);
+      venues.binance.setPosition(SIM_BINDINGS[0].accountId, 'BZUSDT', 'long', '1');
+      venues.bybit.setPosition(SIM_BINDINGS[1].accountId, 'BZUSDT', 'short', '1');
+      const close = await ex.preview({ ...bz, action: 'close' }, SESSION);
+      const closing = ex.confirm(confirmBody(close.id), SESSION).job;
+      assert.equal(closing.action, 'close');
+      db.prepare('UPDATE jobs SET json = ? WHERE id = ?').run(row.json!, held.id);
+      assert.equal(arbiter.snapshot().activeReservationCount, 1, '恢复读取后只计开仓，不计平仓');
+      db.prepare("UPDATE jobs SET json = json_set(json, '$.market', 'invalid') WHERE id = ?").run(held.id);
+      assert.equal(arbiter.checkStoreHealth().ok, false);
+      ex.requestStop(held.id, randomUUID(), SESSION);
+      for (let i = 0; i < 8 && (ex.jobView(held.id).locked || ex.jobView(closing.id).locked); i++) await ex.tick();
+      assert.equal(ex.jobView(held.id).status, 'stopped');
+      assert.equal(ex.jobView(closing.id).status, 'completed');
+      assert.equal(arbiter.snapshot().activeReservationCount, 0);
+    } finally { run.close(); }
+  });
+});
+
+test('#246 未写 market 的旧金油与海力士任务按两腿识别，每账户仅占用一次', async () => {
+  await withTempDir(async dir => {
+    const now = () => START;
+    const run = openQuotaExecutor(dir, now, createSimulatedVenues(now));
+    const { ex, arbiter } = run;
+    try {
+      const bn = accountKey(SIM_BINDINGS[0]);
+      for (const market of ['goldoil', 'hynix'] as const) {
+        const [short, long] = market === 'goldoil' ? ['CLUSDT', 'XAUUSDT'] : ['SKHYUSDT', 'SKHYNIXUSDT'];
+        const plan = await ex.preview({
+          market, preset: 'same-exchange', action: 'open', timeoutMs: 60_000,
+          legs: [
+            { venue: 'binance', symbol: short, side: 'short', orderType: 'market', notional: '1000' },
+            { venue: 'binance', symbol: long, side: 'long', orderType: 'market', notional: '1000' },
+          ],
+        }, SESSION);
+        ex.confirm(confirmBody(plan.id), SESSION);
+        const cap = arbiter.setQuota({ module: market, accountKey: bn, maxNotionalUsd: 1500 }).quota!;
+        assert.equal(cap.activeReservations, 1);
+        assert.equal(cap.usedNotionalUsd, Math.round(Number(plan.notional) * 100) / 100);
+      }
+      assert.equal(arbiter.setQuota({ module: 'oil', maxNotionalUsd: 1000 }).quota?.usedNotionalUsd, 0);
+      assert.equal(arbiter.setQuota({ accountKey: bn, maxNotionalUsd: 3000 }).quota?.activeReservations, 2);
+    } finally { run.close(); }
+  });
+});
 
 test('归一化键 (venue, accountKey, symbol)：统一跨模块格式且不合并不同账户与期权合约', () => {
   // Apyx 4 段 hedgeAccountKey 与 3 段 accountKey 与裸 UID 精确对齐
@@ -1260,7 +1470,7 @@ test('P0-1 & P2-2：hl-xyz 含冒号 HIP-3 锁精准解析与畸形锁 fail-clos
     const hlAddr = '0x111122223333444455556666777788889999aaaa';
     const hlOther = '0xaaaa22223333444455556666777788889999bbbb';
     execDb.prepare('INSERT INTO accounts(account_key, venue, environment, account_id) VALUES (?, ?, ?, ?)').run(`hl-xyz:simulated:${hlAddr}`, 'hl-xyz', 'simulated', hlAddr);
-    execDb.prepare('INSERT INTO jobs(id, status, json) VALUES (?, ?, ?)').run('job-hl-1', 'running', JSON.stringify({ market: 'native' }));
+    execDb.prepare('INSERT INTO jobs(id, status, json) VALUES (?, ?, ?)').run('job-hl-1', 'running', JSON.stringify({ id: 'job-hl-1', market: 'native', action: 'close' }));
     execDb.prepare('INSERT INTO locks(resource, job_id) VALUES (?, ?)').run(`hl-xyz:mainnet:${hlAddr}:XYZ:NVDA`, 'job-hl-1');
 
     const wired = wireL205Arbiter({
@@ -1423,9 +1633,18 @@ test('P0-2 & P1-2：双腿配额不 2x 双扣、预览配额校验、四腿第 2
         ],
       };
       const fourPreview = await ex.previewFourLeg(fourIntent, 'test-session-0001');
+      // 同一事务内第一组插入后，第二组必须读取它的额度，拒绝合计超限且整体回滚。
+      wired.arbiter.setQuota({ module: 'oil', maxNotionalUsd: 100 });
+      assert.ok(fourPreview.parts.every(part => Number(part.notional) < 100));
+      assert.ok(Number(fourPreview.notional) > 100);
+      assert.throws(() => ex.confirmFourLeg(confirmBody(fourPreview.id), SESSION), quotaExceeded);
+      assert.equal(store.db.prepare('SELECT COUNT(*) AS n FROM jobs').get()!.n, 0);
+      assert.equal(store.db.prepare('SELECT COUNT(*) AS n FROM locks').get()!.n, 0);
+      assert.equal(wired.arbiter.snapshot().activeReservationCount, 0);
+      wired.arbiter.setQuota({ module: 'oil', maxNotionalUsd: 50_000 });
       // 模拟确认前第 2 组（Bybit）合约已被锁定 -> confirmFourLeg 第 1 组已预留、第 2 组抛 symbol_locked -> 整笔回滚
       store.db.prepare('INSERT INTO jobs(id, status, final, version, created_at, updated_at, json) VALUES (?, ?, 0, 1, ?, ?, ?)').run(
-        'blocking-job-bybit', 'running', clockMs, clockMs, JSON.stringify({ id: 'blocking-job-bybit', market: 'oil' }),
+        'blocking-job-bybit', 'running', clockMs, clockMs, JSON.stringify({ id: 'blocking-job-bybit', market: 'oil', action: 'close' }),
       );
       store.db.prepare('INSERT INTO locks(resource, job_id) VALUES (?, ?)').run(`${byAcc}:BZUSDT`, 'blocking-job-bybit');
       assert.throws(

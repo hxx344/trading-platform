@@ -8,7 +8,7 @@
 
 - **跨策略标的占用统一仲裁**：原先分散在 `src/service/main.ts`、`src/apyx/l205-coordinator.ts` 中的点对点互锁收敛到平台级 `L205Arbiter`，并补齐 **`crossex`**、**`options`**、**`fundingbook`** 与 **`oil`/`hynix`/`goldoil`** 双腿执行器双向互锁，全部 7 类在用执行域在同一 `(venue, accountKey, symbol)` 上自动互斥（本地执行库合约锁与原生跨所规则读取抽离至 `src/service/local-l205.ts`）。
 - **Fail-Closed 故障阻断与 L084 平仓保护**：开仓路径下任一已注册 L205 提供方读取抛错、状态库降级、畸形合约锁、账户锁缺失或初始化未核实时，默认拒绝同账户（或全局）新开仓/发单请求，返回明确冲突来源与脱敏原因，不静默放行；减险平仓（`action='close'`）与已成交期权的永续对冲仍核查同账户实际占标与明确共享该账户的异常状态，但绝不被无关模块的全局故障或开仓配额阻断（守 L084 / L227）。
-- **跨策略名义配额仲裁（7 域全覆盖）**：新增单策略、账户级或「策略 + 账户」三档名义配额上限（`maxNotionalUsd`）。默认不配置任何上限时**不额外拦截已有策略**；配置后覆盖全部 7 类执行域（含 `oil`/`hynix`/`goldoil`、`native-spread`、`apyx`、`exdiv-arb`、`crossex`、`options`、`fundingbook`；旧库中已下线 `cex-wick` 配额行静默跳过并保留磁盘），在预览/开仓前同步预留并防并发超扣（跨所双腿对冲按策略级计一次单边名义、各账户分腿计各自实际名义，绝不 2× 双扣），事务回滚或任务终态时主动释放预留。减险/平仓单（`close` / `reduce`）不受开仓配额阻断（守 L084）。
+- **跨策略名义配额仲裁（7 域全覆盖）**：新增单策略、账户级或「策略 + 账户」三档名义配额上限（`maxNotionalUsd`）。默认不配置任何上限时**不额外拦截已有策略**；配置后覆盖全部 7 类执行域（含 `oil`/`hynix`/`goldoil`、`native-spread`、`apyx`、`exdiv-arb`、`crossex`、`options`、`fundingbook`；旧库中已下线 `cex-wick` 配额行静默跳过并保留磁盘），在预览/开仓前同步预留并防并发超扣（跨所双腿对冲按策略级计一次单边名义、各账户分腿计各自实际名义，绝不 2× 双扣），事务回滚或任务结清解锁时释放预留。减险/平仓单（`close` / `reduce`）不受开仓配额阻断（守 L084）。
 - **受控只读与配额接口**：新增 `GET /api/risk/l205`（全字段脱敏，供页面总览与驾驶舱读取）与 `POST /api/risk/l205/quotas`（设置/清除名义配额上限），均仅对登录页面会话开放，只读 API 令牌一律返回 `403 read_only`。
 
 ### 1.2 影响面
@@ -24,7 +24,7 @@
   - `src/crossex/service.ts`、`src/crossex/execution.ts`：新增纯本地只读 `l205Claims()` 与开仓前 `checkL205` 钩子（不动 RPI 挂单/撤单/IOC 对冲/恢复状态机）。
   - `src/options/engine.ts`、`src/service/options.ts`：新增纯本地只读 `l205Claims()` 与开仓/永续对冲前 `checkL205Order` 钩子。
   - `src/fundingbook/engine.ts`、`src/service/fundingbook.ts`：新增纯本地只读 `l205Claims()` 与 `round()` 落盘前 `checkL205Order` 钩子。
-  - `src/legs/executor.ts`、`src/legs/acceptance.ts`、`src/executor.ts`、`src/native-spread/executor-runtime.ts`、`src/native-spread/execution-module.ts`：新增可选 `checkExternalConflict` 钩子覆盖 `oil`/`hynix`/`goldoil`/`native` 预览（含名义配额只读校验）与确认阶段（写事务失败/四腿第 2 组失败自动回滚预留，终态/人工确认释放预留），`native` 冲突检查透传 `action` 守 L084，不新增跨层依赖（通过 `test/architecture.test.ts`）。
+  - `src/legs/executor.ts`、`src/legs/acceptance.ts`、`src/executor.ts`、`src/native-spread/executor-runtime.ts`、`src/native-spread/execution-module.ts`：新增可选 `checkExternalConflict` 钩子覆盖 `oil`/`hynix`/`goldoil`/`native` 预览（含名义配额只读校验）与确认阶段（写事务失败/四腿第 2 组失败自动回滚预留，结清/人工确认解锁后释放预留），`native` 冲突检查透传 `action` 守 L084，不新增跨层依赖（通过 `test/architecture.test.ts`）。
   - `src/exdiv-arb/executor.ts`、`src/service/exdiv-arb.ts`、`src/apyx/exec-engine.ts`、`src/apyx/flash-loop-engine.ts`：补齐实盘开仓名义配额与坏库 fail-closed 拦截（平仓/减杠杆/对冲豁免）。
 - **独立数据库**：`<data-dir>/l205-arbiter.sqlite`（`CREATE TABLE IF NOT EXISTS`，WAL + `journal_size_limit=4194304`），不修改 `executor-live.sqlite` 或其他任何既有业务库表结构。
 - **未触碰目录/文件**：`web/`、`deploy/`、`src/security/`、`src/sessions.ts`、`src/login-password.ts`、`src/service/global-risk.ts`、`src/service/kill-switch.ts`、`src/service/service-log.ts`、`src/service/metrics-history.ts`。
@@ -36,7 +36,7 @@
   - 提供方返回 `status: 'degraded' | 'unknown'` 且声明 `affectedAccounts` → 对受影响 `(venue, accountKey)` 严格 fail-closed，不误伤无关场所；未声明 `affectedAccounts` 时按全局 fail-closed 处理。
 - **`l205-arbiter.sqlite` 异常**：
   - 打开或写入失败不阻断服务启动，但配额仲裁进入 fail-closed：`reserveQuota` / `checkQuotaAvailable` 返回 `l205_store_unavailable`，`POST /api/risk/l205/quotas` 返回 `503`，`GET /api/risk/l205` 标记 `storeAvailable: false, failClosed: true`。
-- **回滚基线**：**`v0.310.0`**。
+- **首次引入时的回滚基线**：**`v0.310.0`**。#246 的回退基线为 `v0.358.0`，须先按第 4 节核清任务。
   - 由于不修改任何既有 SQLite 表结构或 `config.json` 格式，回退至 `v0.310.0` 时旧版完全忽略 `<data-dir>/l205-arbiter.sqlite`，无需数据迁移或手工改配置，回滚无损。
 
 ### 1.4 本次不做而单独登记的事项
@@ -70,7 +70,7 @@
 
 | 执行域 | 提供方键 | 占用声明来源 | 发单前仲裁点 | 异常 / 未决 fail-closed | 原有 L205 语义保留 |
 | --- | --- | --- | --- | --- | --- |
-| 原油 / 海力士 / 金油 | `oil`（覆盖 `oil`/`hynix`/`goldoil`） | `executor-live.sqlite` 非 native `locks`（按前 3 冒号解析保留 HIP-3 `XYZ:NVDA`）、`oil-rules.sqlite` 活跃/持仓/待核实规则 | `legs/executor.ts` `planPair`/`previewRebalance`/`previewFourLeg` 预览配额与 `confirm`/`confirmFourLeg` 事务预留（失败回滚、终态释放） | `oil-rules` 不可用或 `locks` 含畸形锁行时 fail-closed | 保留 `locks`、`checkHynixRebalance` 与四腿确认原子事务；平仓不受无关模块故障与开仓配额阻断 |
+| 原油 / 海力士 / 金油 | `oil`（覆盖 `oil`/`hynix`/`goldoil`） | `executor-live.sqlite` 非 native `locks`（按前 3 冒号解析保留 HIP-3 `XYZ:NVDA`）、`oil-rules.sqlite` 活跃/持仓/待核实规则 | `legs/executor.ts` `planPair`/`previewRebalance`/`previewFourLeg` 预览配额与 `confirm`/`confirmFourLeg` 事务占额（失败回滚、结清解锁后释放） | `oil-rules` 不可用或 `locks` 含畸形锁行时 fail-closed | 保留 `locks`、`checkHynixRebalance` 与四腿确认原子事务；平仓不受无关模块故障与开仓配额阻断 |
 | 原生跨所 | `native-spread` | `executor-live.sqlite` `native` 锁（完整保留 `hl-xyz` 含冒号标的）、`native_spread_rules (ended=0)` | `prepareNative`、`startNative`、`checkManualOwnership`（透传 `action`）、预览/确认配额预留 | 规则 JSON 损坏、缺少 `symbol` 或 `locks` 畸形时触发 fail-closed | 保留 `apyx_busy` / `exdiv_arb_busy` 409 错误码与 L084 平仓豁免 |
 | Apyx（STRC/Morpho） | `apyx` | `ApyxManager.l205Status()`（CoW + Flash-Loop `busySymbols` 与绑定账户） | `ApyxL205Coordinator` 激活校验（`beginActivation`/`commitActivation`）+ CoW 买单梯队预检与下单预留 + Flash-Loop 开仓预检与广播前原子预留（卖单/还款/减杠杆/平空豁免） | CoW 或 Flash-Loop 降级/账本离线或配额库不可用时 fail-closed | 保留双引擎共享 STRCUSDT 子账本、按账户串行对冲队列与 `computeSafeCloseShortCap` |
 | 除息套利 | `exdiv-arb` | `ExDivArbManager.busySymbols()`（复用 oil Binance 的活跃持仓/在途任务/待核异常） | `exdivExternalOilConflicts`（透传 `action`）+ `exdivQuotaCheck` 实盘开仓预览只读校验与确认事务预留（事务失败回滚、执行结束释放；平仓豁免） | `exdiv-arb.sqlite` 或配额库降级时对共享 oil Binance fail-closed | 保留远端 Binance 持仓/挂单核查与 HL-XYZ 签名器隔离 |
@@ -81,6 +81,14 @@
 ---
 
 ## 4. 跨策略名义配额仲裁（`l205-arbiter.sqlite`）
+
+### 执行器在途任务（R3，#246）
+
+原油、海力士、金油及原生跨所的在途开仓额度直接取自执行器库。预览、确认、其他策略申请额度与风险快照均读取 `jobs.final = 0` 与 `locks.job_id` 的并集，按任务去重。旧记录按原生标记或两腿标的还原市场。每项任务按确认时的最大单腿名义金额计算一次，每个涉及的账户也各计一次。确认与任务写入使用同一执行器连接和事务，四腿的第二组须合计第一组，任一组失败时整体回滚。
+
+只要任务未结或仍持锁，经过 60 秒、重启和进入 `attention` 均保留额度。任务结清或人工确认释放合约锁后解除占用。升级前旧执行器确认留下的短时预留不重复计入，仍按原时限清理。其他策略的短时预留继续按下节累计。任务读取或归属还原失败时拒绝新增开仓，快照标记不可用，减险仍按原有条件核查。回退前须暂停新增风险并核清在途，基线及改动文件见[执行器说明](executor.md)。
+
+### 短时预留与配额存储
 
 - SQLite 配置：`PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA busy_timeout=5000; PRAGMA journal_size_limit=4194304;`
 - 表结构（均为 `CREATE TABLE IF NOT EXISTS`）：

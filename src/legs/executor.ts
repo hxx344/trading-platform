@@ -308,6 +308,8 @@ export interface ExternalConflictCheck {
   readonly market: Market;
   readonly action: Action;
   readonly stage: 'preview' | 'confirm';
+  /** A confirm inside insertJob persists its quota in this job, in the same synchronous transaction. */
+  readonly jobId?: string;
   readonly legs: readonly { venue: Venue; accountKey: string; symbol: string; notionalUsd?: number }[];
   readonly notionalUsd: number | null;
 }
@@ -375,7 +377,7 @@ const legLabel = (legs: readonly Pick<PlannedLeg, 'venue' | 'symbol'>[], index: 
   return legs.length < 2 || legs[0]!.venue === legs[1]!.venue ? `${VENUE_NAMES[leg.venue]} ${leg.symbol}` : VENUE_NAMES[leg.venue];
 };
 /** Per-job notional limits use the largest single leg. */
-const jobNotional = (legs: readonly PlannedLeg[]): string => maxOf(...legs.map(legNotional));
+export const jobNotional = (legs: readonly PlannedLeg[]): string => maxOf(...legs.map(legNotional));
 /** Fill-weighted average price over a leg's orders, truncated at 18 digits; null before any fill. */
 const averageOf = (ops: readonly Pick<Operation, 'filledQuantity' | 'averagePrice'>[]): string | null => {
   let weight = 0n, total = 0n;
@@ -1343,6 +1345,7 @@ export function createExecutorCore<Pruned extends Record<string, number>, Public
         market: plan.rebalance ? 'hynix' : plan.intent.market,
         action,
         stage: 'confirm',
+        jobId,
         legs: plan.legs.map(leg => ({ venue: leg.venue, accountKey: leg.accountKey, symbol: leg.symbol })),
         notionalUsd: Number.isFinite(notionalNum) && notionalNum > 0 ? notionalNum : null,
       });

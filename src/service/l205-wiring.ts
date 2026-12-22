@@ -4,12 +4,13 @@
 import type { DatabaseSync, StatementSync } from 'node:sqlite';
 import { APYX_HEDGE_SYMBOL } from '../apyx/contracts.ts';
 import type { ApyxL205QuotaCheckInput, ApyxL205QuotaCheckResult } from '../apyx/l205-coordinator.ts';
-import { accountKey, ContractError, HYNIX_SYMBOLS, OIL_SYMBOLS, type AccountBinding, type Action, type Venue } from '../contracts.ts';
+import { accountKey, ContractError, HYNIX_SYMBOLS, MARKET_SYMBOLS, OIL_SYMBOLS, VENUES, type AccountBinding, type Action, type Venue } from '../contracts.ts';
 import type { CrossExL205CheckInput, CrossExService } from '../crossex/service.ts';
 import type { ExDivL205QuotaCheck } from '../exdiv-arb/executor.ts';
 import type { OkxKoruL205QuotaCheck, OkxKoruSymbol } from '../exdiv-arb/okx-koru/types.ts';
 import type { FundingBookL205OrderCheck } from '../fundingbook/engine.ts';
-import type { ExternalConflictCheck } from '../legs/executor.ts';
+import { jobNotional, type ExternalConflictCheck, type Job } from '../legs/executor.ts';
+import { legacyPairRecords } from '../legs/legacy-pair-records.ts';
 import type { OptionsL205OrderCheck } from '../options/engine.ts';
 import type { ApyxManager } from './apyx.ts';
 import type { ExDivArbManager } from './exdiv-arb.ts';
@@ -23,6 +24,7 @@ import {
   type L205AffectedAccount,
   type L205ArbiterOptions,
   type L205Claim,
+  type L205ExecutorQuota,
   type L205ModuleKey,
   type L205ProviderReading,
 } from './l205-arbiter.ts';
@@ -123,6 +125,7 @@ interface DbStmtCache {
   hasTable: StatementSync;
   locksWithJobs?: StatementSync;
   locksOnly?: StatementSync;
+  activeJobs?: StatementSync;
   accounts?: StatementSync;
   nativeRules?: StatementSync;
 }
@@ -169,6 +172,47 @@ function readLockRows(db: DatabaseSync): LockJobRow[] {
     resource: typeof row.resource === 'string' ? row.resource : '',
     jobJson: typeof row.jobJson === 'string' ? row.jobJson : null,
   }));
+}
+
+// 只缓存语句。四腿确认的第二次检查必须读到同一事务刚写入的第一组。
+function readExecutorQuotas(db: DatabaseSync | undefined): L205ExecutorQuota[] {
+  const unavailable = () => new ContractError(503, 'l205_store_unavailable', 'L205 无法核实执行器在途开仓额度，暂停新增风险');
+  if (!db) throw unavailable();
+  try {
+    const cache = stmtCacheFor(db);
+    cache.activeJobs ??= db.prepare(`
+      SELECT active.id, j.json FROM (
+        SELECT id FROM jobs WHERE final = 0
+        UNION SELECT job_id FROM locks
+      ) AS active LEFT JOIN jobs j ON j.id = active.id
+    `);
+    const quotas: L205ExecutorQuota[] = [];
+    for (const row of cache.activeJobs.all()) {
+      if (typeof row.json !== 'string') throw unavailable();
+      const job = JSON.parse(row.json) as Job;
+      if (job.id !== row.id) throw unavailable();
+      if (job.action === 'close') continue;
+      if (job.action !== 'open' || !Array.isArray(job.legs) || job.legs.length !== (job.rebalance ? 1 : 2)) throw unavailable();
+      const market = legacyPairRecords.marketOfJob(job);
+      if (job.market !== undefined && job.market !== market) throw unavailable();
+      const accounts = new Set<string>();
+      for (const leg of job.legs) {
+        if (!VENUES.includes(leg.venue) || !leg.symbol || (market !== 'native' && !MARKET_SYMBOLS[market].includes(leg.symbol))
+          || !leg.accountId || !(['mainnet', 'simulated'] as const).some(environment =>
+            leg.accountKey === accountKey({ venue: leg.venue, environment, accountId: leg.accountId }))) throw unavailable();
+        const key = normalizeL205AccountKey(leg.venue, leg.accountKey);
+        if (key === '*') throw unavailable();
+        accounts.add(key);
+      }
+      const notionalUsd = Number(jobNotional(job.legs));
+      if (!Number.isFinite(notionalUsd) || notionalUsd <= 0) throw unavailable();
+      quotas.push({ module: market === 'native' ? 'native-spread' : market, notionalUsd, accounts });
+    }
+    return quotas;
+  } catch {
+    // SQLite / JSON / 十进制解析错误可能含任务原文，禁止透传到风险快照。
+    throw unavailable();
+  }
 }
 
 function readAccountKeys(db: DatabaseSync): Map<string, string> {
@@ -224,7 +268,7 @@ interface OilRulesViewShape {
 }
 
 export function wireL205Arbiter(sources: L205WiringSources, options: L205ArbiterOptions = {}): L205Wiring {
-  const arbiter = createL205Arbiter(options);
+  const arbiter = createL205Arbiter({ ...options, readExecutorQuotas: () => readExecutorQuotas(sources.executorDb()) });
 
   const oilAccountKeyForVenue = (venue: string): string => {
     const normVenue = normalizeL205Venue(venue);
@@ -771,8 +815,10 @@ export function wireL205Arbiter(sources: L205WiringSources, options: L205Arbiter
       }
     }
     // 仅开仓检查名义配额（L084：减险平仓绝不受开仓配额阻断）
-    if (request.action !== 'open' || request.notionalUsd === null || !Number.isFinite(request.notionalUsd) || request.notionalUsd <= 0) {
-      return;
+    if (request.action !== 'open') return;
+    if (request.stage === 'preview' && request.notionalUsd === null) return; // 首轮只核对标的冲突
+    if (request.notionalUsd === null || !Number.isFinite(request.notionalUsd) || request.notionalUsd <= 0) {
+      throw new ContractError(409, 'invalid_input', '无法核实开仓名义金额');
     }
     // 按 (venue, accountKey) 去重，单笔套利策略级 module:<module> 只计一次单边名义额，避免跨所双腿 2× 重复累加
     const uniqueLegs: { venue: Venue; accountKey: string; symbol: string; notionalUsd: number }[] = [];
@@ -793,17 +839,21 @@ export function wireL205Arbiter(sources: L205WiringSources, options: L205Arbiter
       seenIdx.set(k, uniqueLegs.length);
       uniqueLegs.push({ venue: leg.venue, accountKey: leg.accountKey, symbol: leg.symbol, notionalUsd: legUsd });
     }
-    if (request.stage === 'confirm') {
+    // 只有独立调用（无执行器任务）使用短时预留。insertJob 同步检查后立即落库，事务回滚一起撤销。
+    if (request.stage === 'confirm' && !request.jobId) {
       const r = arbiter.reserveOrderQuota({
         module: requesterModule,
         moduleNotionalUsd: request.notionalUsd,
         legs: uniqueLegs,
-        reason: `${requesterModule} confirm`,
+        reason: `${requesterModule} standalone`,
       });
       if (!r.ok) {
         throw new ContractError(r.code === 'l205_store_unavailable' ? 503 : 409, r.code, r.reason);
       }
       return () => { arbiter.releaseQuota(r.reservationId); };
+    }
+    if (request.stage === 'confirm' && !sources.executorDb()?.isTransaction) {
+      throw new ContractError(503, 'l205_store_unavailable', 'L205 未接入执行器受理事务');
     }
     const check = arbiter.checkOrderQuota({
       module: requesterModule,

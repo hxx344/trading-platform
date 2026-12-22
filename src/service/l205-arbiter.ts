@@ -6,7 +6,7 @@
 //    未知/降级未决态时拒绝放行并发新单，返回脱敏冲突来源与原因；
 // 3) 跨策略名义配额仲裁：独立 SQLite（l205-arbiter.sqlite，CREATE TABLE IF NOT EXISTS，WAL +
 //    journal_size_limit=4194304，回滚至 v0.307.1 无损），保存策略级/账户级上限（默认未设不拦截）与带 TTL 的
-//    活跃预留槽位，通过同步 BEGIN IMMEDIATE 事务防并发超扣与孤儿锁；
+//    短时预留槽位，另按执行器的未结束和持锁任务实时合计在途额度；
 // 4) 输出面向 GET /api/risk/l205 的全量脱敏视图，严禁泄露凭据、完整 UID 或明文私钥。
 import { createHash, randomUUID } from 'node:crypto';
 import { join } from 'node:path';
@@ -281,6 +281,14 @@ export type L205QuotaCheckResult =
       readonly reason: string;
     };
 
+export interface L205ExecutorQuota {
+  readonly module: L205ModuleKey;
+  readonly notionalUsd: number;
+  readonly accounts: ReadonlySet<string>;
+}
+
+type ExecutorUsage = { count: number; byScope: Map<string, { used: number; count: number }> };
+
 export interface L205ArbiterOptions {
   /** 数据目录（会在其下建 l205-arbiter.sqlite）；与 dbPath 二选一。 */
   readonly dir?: string;
@@ -288,6 +296,8 @@ export interface L205ArbiterOptions {
   readonly dbPath?: string;
   readonly now?: () => number;
   readonly log?: (line: string) => void;
+  /** 同步读取执行器库中仍须占额的开仓任务，每次准入重读，包括当前未提交的四腿子任务。 */
+  readonly readExecutorQuotas?: () => readonly L205ExecutorQuota[];
 }
 
 export function isL205ModuleKey(value: unknown): value is L205ModuleKey {
@@ -584,6 +594,7 @@ interface QuotaStoreStatements {
 export class L205Arbiter {
   private readonly now: () => number;
   private readonly log: (line: string) => void;
+  private readonly readExecutorQuotas: L205ArbiterOptions['readExecutorQuotas'];
   private readonly providers = new Map<L205DomainKey, L205ClaimProvider>();
   private managed: ManagedSqlite | null = null;
   private db: DatabaseSync | null = null;
@@ -594,6 +605,7 @@ export class L205Arbiter {
   constructor(options: L205ArbiterOptions = {}) {
     this.now = options.now ?? Date.now;
     this.log = options.log ?? (() => undefined);
+    this.readExecutorQuotas = options.readExecutorQuotas;
     const filePath = options.dbPath ?? (options.dir ? join(options.dir, L205_ARBITER_DB_FILE) : ':memory:');
     let managed: ManagedSqlite | null = null;
     try {
@@ -643,6 +655,12 @@ export class L205Arbiter {
         db.exec('UPDATE l205_reservations SET module_notional_usd = notional_usd WHERE module_notional_usd = 0');
       }
       db.exec('CREATE INDEX IF NOT EXISTS l205_reservations_group ON l205_reservations(group_id)');
+      // 旧版执行器确认组没有任务号，只能按旧接线的固定模块与备注识别。原行留给 TTL 回收。
+      const reservations = this.readExecutorQuotas
+        ? `(SELECT * FROM l205_reservations WHERE NOT (
+            module_key IN ('oil', 'hynix', 'goldoil', 'native-spread') AND reason = module_key || ' confirm'
+          ))`
+        : 'l205_reservations';
       this.managed = managed;
       this.db = db;
       this.stmts = {
@@ -665,13 +683,13 @@ export class L205Arbiter {
         `),
         deleteReservation: db.prepare('DELETE FROM l205_reservations WHERE reservation_id = ? OR group_id = ?'),
         extendReservation: db.prepare('UPDATE l205_reservations SET expires_at = ? WHERE (reservation_id = ? OR group_id = ?) AND expires_at > ?'),
-        sumByModule: db.prepare('SELECT COALESCE(SUM(module_notional_usd), 0) AS total, COUNT(DISTINCT group_id) AS cnt FROM l205_reservations WHERE module_key = ? AND expires_at > ?'),
-        sumByAccount: db.prepare('SELECT COALESCE(SUM(notional_usd), 0) AS total, COUNT(DISTINCT group_id) AS cnt FROM l205_reservations WHERE account_key = ? AND expires_at > ?'),
-        sumByModuleAccount: db.prepare('SELECT COALESCE(SUM(notional_usd), 0) AS total, COUNT(DISTINCT group_id) AS cnt FROM l205_reservations WHERE module_key = ? AND account_key = ? AND expires_at > ?'),
-        sumByModuleExcl: db.prepare('SELECT COALESCE(SUM(module_notional_usd), 0) AS total, COUNT(DISTINCT group_id) AS cnt FROM l205_reservations WHERE module_key = ? AND expires_at > ? AND group_id != ? AND reservation_id != ?'),
-        sumByAccountExcl: db.prepare('SELECT COALESCE(SUM(notional_usd), 0) AS total, COUNT(DISTINCT group_id) AS cnt FROM l205_reservations WHERE account_key = ? AND expires_at > ? AND group_id != ? AND reservation_id != ?'),
-        sumByModuleAccountExcl: db.prepare('SELECT COALESCE(SUM(notional_usd), 0) AS total, COUNT(DISTINCT group_id) AS cnt FROM l205_reservations WHERE module_key = ? AND account_key = ? AND expires_at > ? AND group_id != ? AND reservation_id != ?'),
-        countActiveReservations: db.prepare('SELECT COUNT(DISTINCT group_id) AS cnt FROM l205_reservations WHERE expires_at > ?'),
+        sumByModule: db.prepare(`SELECT COALESCE(SUM(module_notional_usd), 0) AS total, COUNT(DISTINCT group_id) AS cnt FROM ${reservations} WHERE module_key = ? AND expires_at > ?`),
+        sumByAccount: db.prepare(`SELECT COALESCE(SUM(notional_usd), 0) AS total, COUNT(DISTINCT group_id) AS cnt FROM ${reservations} WHERE account_key = ? AND expires_at > ?`),
+        sumByModuleAccount: db.prepare(`SELECT COALESCE(SUM(notional_usd), 0) AS total, COUNT(DISTINCT group_id) AS cnt FROM ${reservations} WHERE module_key = ? AND account_key = ? AND expires_at > ?`),
+        sumByModuleExcl: db.prepare(`SELECT COALESCE(SUM(module_notional_usd), 0) AS total, COUNT(DISTINCT group_id) AS cnt FROM ${reservations} WHERE module_key = ? AND expires_at > ? AND group_id != ? AND reservation_id != ?`),
+        sumByAccountExcl: db.prepare(`SELECT COALESCE(SUM(notional_usd), 0) AS total, COUNT(DISTINCT group_id) AS cnt FROM ${reservations} WHERE account_key = ? AND expires_at > ? AND group_id != ? AND reservation_id != ?`),
+        sumByModuleAccountExcl: db.prepare(`SELECT COALESCE(SUM(notional_usd), 0) AS total, COUNT(DISTINCT group_id) AS cnt FROM ${reservations} WHERE module_key = ? AND account_key = ? AND expires_at > ? AND group_id != ? AND reservation_id != ?`),
+        countActiveReservations: db.prepare(`SELECT COUNT(DISTINCT group_id) AS cnt FROM ${reservations} WHERE expires_at > ?`),
       };
     } catch (error) {
       managed?.close();
@@ -948,10 +966,30 @@ export class L205Arbiter {
     return { managed: this.managed, db: this.db, stmts: this.stmts };
   }
 
+  private executorUsage(): ExecutorUsage {
+    const byScope: ExecutorUsage['byScope'] = new Map();
+    const jobs = this.readExecutorQuotas?.() ?? [];
+    for (const job of jobs) {
+      const add = (scope: string) => {
+        const usage = byScope.get(scope) ?? { used: 0, count: 0 };
+        usage.used += job.notionalUsd;
+        usage.count++;
+        byScope.set(scope, usage);
+      };
+      add(`module:${job.module}`);
+      for (const account of job.accounts) {
+        add(`account:${account}`);
+        add(`module_account:${job.module}:${account}`);
+      }
+    }
+    return { count: jobs.length, byScope };
+  }
+
   private readScopeUsage(
     stmts: QuotaStoreStatements,
     quota: QuotaRow,
     at: number,
+    jobs: ExecutorUsage,
     excludeReservationId?: string,
   ): { used: number; count: number } {
     let raw: Record<string, unknown> | undefined;
@@ -970,14 +1008,16 @@ export class L205Arbiter {
     } else {
       raw = stmts.sumByModuleAccount.get(quota.moduleKey, quota.accountKey, at) as Record<string, unknown> | undefined;
     }
+    // 短时预留的替换或排除不得扣除执行器任务。按原值比较上限，只有展示值取整到美分。
+    const active = jobs.byScope.get(quota.scopeKey);
     return {
-      used: raw ? roundUsd(Math.max(0, rowNum(raw, 'total'))) : 0,
-      count: raw ? Math.max(0, Math.trunc(rowNum(raw, 'cnt'))) : 0,
+      used: (raw ? Math.max(0, rowNum(raw, 'total')) : 0) + (active?.used ?? 0),
+      count: (raw ? Math.max(0, Math.trunc(rowNum(raw, 'cnt'))) : 0) + (active?.count ?? 0),
     };
   }
 
-  private toQuotaView(stmts: QuotaStoreStatements, quota: QuotaRow, at: number, zeroUsage = false): L205QuotaView {
-    const { used, count } = zeroUsage ? { used: 0, count: 0 } : this.readScopeUsage(stmts, quota, at);
+  private toQuotaView(stmts: QuotaStoreStatements, quota: QuotaRow, at: number, jobs: ExecutorUsage, zeroUsage = false): L205QuotaView {
+    const { used, count } = zeroUsage ? { used: 0, count: 0 } : this.readScopeUsage(stmts, quota, at, jobs);
     return {
       scopeId: quota.scopeId,
       scopeKind: quota.scopeKind,
@@ -986,7 +1026,7 @@ export class L205Arbiter {
       accountMasked: maskL205AccountKey(quota.accountKey),
       accountRef: accountRefOf(quota.accountKey),
       maxNotionalUsd: roundUsd(quota.maxNotionalUsd),
-      usedNotionalUsd: used,
+      usedNotionalUsd: roundUsd(used),
       remainingNotionalUsd: roundUsd(Math.max(0, quota.maxNotionalUsd - used)),
       activeReservations: count,
       updatedAt: quota.updatedAt,
@@ -1028,8 +1068,9 @@ export class L205Arbiter {
       } {
     let tightestRemaining: number | null = null;
     let tightestScopeId: string | null = null;
+    const jobs = this.executorUsage();
     const checkOneCap = (cap: QuotaRow, requestedUsd: number) => {
-      const { used } = this.readScopeUsage(stmts, cap, at, excludeReservationId);
+      const { used } = this.readScopeUsage(stmts, cap, at, jobs, excludeReservationId);
       const remaining = Math.max(0, cap.maxNotionalUsd - used);
       if (used + requestedUsd > cap.maxNotionalUsd + EPSILON_USD) {
         const maskedAcc = maskL205AccountKey(cap.accountKey);
@@ -1098,6 +1139,7 @@ export class L205Arbiter {
     }
     try {
       this.stmts.countActiveReservations.get(this.now());
+      this.executorUsage();
       return { ok: true };
     } catch (error) {
       return {
@@ -1267,6 +1309,7 @@ export class L205Arbiter {
     let tightestRemaining: number | null = null;
     let tightestScopeId: string | null = null;
     try {
+      const jobs = this.executorUsage();
       for (const item of items) {
         if (!isL205ModuleKey(item.module) || typeof item.notionalUsd !== 'number' || !Number.isFinite(item.notionalUsd) || item.notionalUsd <= 0) {
           return {
@@ -1286,7 +1329,7 @@ export class L205Arbiter {
         const acc = normalizeL205AccountKey(v, item.accountKey);
         const caps = this.applicableCaps(this.stmts, item.module, acc);
         for (const cap of caps) {
-          const { used } = this.readScopeUsage(this.stmts, cap, at);
+          const { used } = this.readScopeUsage(this.stmts, cap, at, jobs);
           const pending = addedByScope.get(cap.scopeKey) ?? 0;
           const effectiveUsed = used + pending;
           const remaining = Math.max(0, cap.maxNotionalUsd - effectiveUsed);
@@ -1450,6 +1493,8 @@ export class L205Arbiter {
     const expiresAt = at + Math.ceil(ttlMs);
     const groupId = randomUUID();
     const safeReason = sanitizeL205Reason(input.reason ?? '', 120);
+    // 新短租约即使与升级前的执行器固定备注同名，重启后也必须继续计额。
+    const storedReason = this.readExecutorQuotas && safeReason === `${input.module} confirm` ? `TTL ${safeReason}` : safeReason;
     const excludeId = input.replaceReservationId ?? input.excludeReservationId;
 
     const rowsToInsert = normalizedLegs.length > 0
@@ -1502,7 +1547,7 @@ export class L205Arbiter {
             rowModuleUsd,
             at,
             expiresAt,
-            safeReason,
+            storedReason,
           );
         }
         return {
@@ -1565,6 +1610,7 @@ export class L205Arbiter {
   setQuota(input: L205SetQuotaInput): L205QuotaMutationResult {
     const { managed, stmts } = this.requireStore();
     const at = this.now();
+    const jobs = this.executorUsage();
 
     if (input.maxNotionalUsd !== null) {
       if (
@@ -1621,7 +1667,7 @@ export class L205Arbiter {
       return {
         updatedAt: at,
         cleared: false,
-        quota: this.toQuotaView(stmts, decodeQuotaRow(updatedRaw), at),
+        quota: this.toQuotaView(stmts, decodeQuotaRow(updatedRaw), at, jobs),
         quotas: this.getQuotas(),
       };
     }
@@ -1698,7 +1744,7 @@ export class L205Arbiter {
     return {
       updatedAt: at,
       cleared: false,
-      quota: this.toQuotaView(stmts, decodeQuotaRow(savedRaw), at),
+      quota: this.toQuotaView(stmts, decodeQuotaRow(savedRaw), at, jobs),
       quotas: this.getQuotas(),
     };
   }
@@ -1737,7 +1783,8 @@ export class L205Arbiter {
       this.stmts.purgeExpired.run(at);
       const rows = (this.stmts.listQuotas.all() as Record<string, unknown>[])
         .filter(row => !RETIRED_L205_MODULES.has(rowStr(row, 'module_key')));
-      return rows.map(row => this.toQuotaView(this.stmts!, decodeQuotaRow(row), at));
+      const jobs = this.executorUsage();
+      return rows.map(row => this.toQuotaView(this.stmts!, decodeQuotaRow(row), at, jobs));
     } catch (error) {
       this.log(`l205-arbiter: 读取配额列表失败：${sanitizeL205Reason(error)}`);
       return [];
@@ -1830,11 +1877,12 @@ export class L205Arbiter {
       try {
         // 纯只读快照不执行 DELETE 写盘；countActiveReservations 与 readScopeUsage 均带 expires_at > ? 过滤。
         const cntRow = this.stmts.countActiveReservations.get(updatedAt) as Record<string, unknown> | undefined;
-        activeReservationCount = cntRow ? Math.max(0, Math.trunc(rowNum(cntRow, 'cnt'))) : 0;
+        const jobs = this.executorUsage();
+        activeReservationCount = (cntRow ? Math.max(0, Math.trunc(rowNum(cntRow, 'cnt'))) : 0) + jobs.count;
         const rows = (this.stmts.listQuotas.all() as Record<string, unknown>[])
           .filter(row => !RETIRED_L205_MODULES.has(rowStr(row, 'module_key')));
         const zeroUsage = activeReservationCount === 0;
-        quotas = rows.map(row => this.toQuotaView(this.stmts!, decodeQuotaRow(row), updatedAt, zeroUsage));
+        quotas = rows.map(row => this.toQuotaView(this.stmts!, decodeQuotaRow(row), updatedAt, jobs, zeroUsage));
       } catch (error) {
         storeAvailable = false;
         failClosed = true;

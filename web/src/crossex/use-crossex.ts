@@ -470,9 +470,10 @@ export function useCrossEx(onExpired: () => void, retired: boolean, showHistory 
       formatPairLabel(pair),
       enable && pair.ratioMode === 'notional' ? (koreaPair(pair) && state.rebalance?.config.indexTarget
         ? '按指数价计算目标数量。变更计价方式需重新授权。' : '按两腿标记价折算名义敞口。变更计价方式需重新授权。') : '',
-      enable ? '确认 ADL 成交、原单和双腿持仓后，只对多余的一腿发送一笔限价 IOC。按对手一档最多滑点 10 bp，数量不超过本次减仓对应的缺口。'
-        : '停用后仍监测 ADL。在途委托仍须核对。',
-      enable ? '不补仓。未足额成交需人工处理。更换任务、主动暂停、急停或重启会撤销授权。' : '',
+      enable ? '确认单笔新发生的 ADL 成交、原单和双腿实仓后，按护栏拆批对多余一腿发送 reduce_only 市价单（MARKET/IOC），不回落限价单。'
+        : '停用后仍监测 ADL。在途保护单仍须按原号核对。',
+      enable ? '护栏：首单 60 秒内准入，单批上限 10,000 USD 且不超合约 maxMarket，最多 10 批，总耗时 45 秒（不晚于事件后 120 秒）；盘口点差与最优价偏离标记价限 100 bp，可见深度扫单冲击限 50 bp。' : '',
+      enable ? '不支持市价单、熔断、拒单、部分/零成交、余量低于最小下单量或重启均停批转人工（重启只核清在途批，不自动续发）；不补仓、不重启原任务。' : '',
     ].filter(Boolean).join('\n');
     if (!await dialog.confirm(message, { title: enable ? '确认开启 ADL 自动只减' : '停用 ADL 自动只减',
       confirmLabel: enable ? '确认开启实盘保护' : '确认停用', tone: 'danger' })) return;

@@ -2707,3 +2707,72 @@ test('CrossEx ADL 原始排名方向、累计成交与显式零仓时间严格�
     await assert.rejects(fixture({ ...args, ...invalid }, undefined, '19').client.adlAccount!());
   }
 });
+
+test('ADL 市价只减 cx-reb-adl-* 校验、回显参考价兼容、RISK_CHECK_MARKET_FORBIDDEN 与禁查无归档', async () => {
+  const adlText = 'cx-reb-adl-11111111-1111-4111-8111-111111111111';
+  const cases: Array<{ venue: Intent['venue']; symbol: string }> = [
+    { venue: 'GATE', symbol: 'GATE_FUTURE_KORU_USDT' },
+    { venue: 'BINANCE', symbol: 'BINANCE_FUTURE_KORU_USDT' },
+    { venue: 'OKX', symbol: 'OKX_FUTURE_KORU_USDT' },
+    { venue: 'BYBIT', symbol: 'BYBIT_FUTURE_ETH_USDT' },
+    { venue: 'HYPERLIQUID', symbol: 'HYPERLIQUID_FUTURE_ETH_USDC' },
+  ];
+  for (const { venue, symbol } of cases) {
+    const intent: Intent = {
+      venue, symbol, side: 'SELL', qty: '2', price: '', reduceOnly: true,
+      orderType: 'MARKET', tif: 'IOC', text: adlText,
+    };
+    const { client, calls } = fixture({ orders: { order_id: '9001', text: adlText } }, () => {}, '19');
+    assert.equal(await client.place(intent), '9001');
+    const body = JSON.parse(calls[0]!.body) as Record<string, unknown>;
+    assert.equal(body.type, 'MARKET');
+    assert.equal(body.time_in_force, 'IOC');
+    assert.equal(body.reduce_only, 'true');
+    assert.equal('price' in body, false);
+
+    // lookup 回显参考价仍匹配并规范化为空串
+    const echoed = await fixture({
+      'orders/9001': {
+        user_id: '19', exchange_type: venue, business_type: 'FUTURE', symbol,
+        order_id: '9001', text: adlText, side: 'SELL', qty: '2', price: '6.241',
+        type: 'MARKET', time_in_force: 'GTC', position_side: 'NONE', reduce_only: 'true',
+        state: 'FILLED', executed_qty: '2', executed_avg_price: '6.24', update_time: stamp,
+      },
+    }, undefined, '19').client.lookup(intent, '9001');
+    assert.equal(echoed?.orderType, 'MARKET');
+    assert.equal(echoed?.tif, 'IOC');
+    assert.equal(echoed?.price, '');
+    assert.equal(echoed?.average, '6.24');
+
+    // 拒绝回落限价、非只减或带价格的 cx-reb-adl-*
+    for (const bad of [
+      { ...intent, orderType: 'LIMIT' as const, price: '6.2' },
+      { ...intent, reduceOnly: false },
+      { ...intent, price: '6.2' },
+      { ...intent, text: 'cx-reb-adl-invalid' },
+      { ...intent, text: 'cx-reb-11111111-1111-4111-8111-111111111111' },
+    ]) {
+      await assert.rejects(client.place(bad), OrderRejected);
+    }
+
+    // 市价 ADL 单不得走查无归档
+    await assert.rejects(
+      fixture({}, undefined, '19').client.proveMissing(intent, Number(stamp) - 180_000),
+      /双 FOK/,
+    );
+  }
+
+  // RISK_CHECK_MARKET_FORBIDDEN 保留 code 并返回明确市价禁用文案
+  const forbidden: Intent = {
+    venue: 'OKX', symbol: 'OKX_FUTURE_KORU_USDT', side: 'BUY', qty: '1', price: '',
+    reduceOnly: true, orderType: 'MARKET', tif: 'IOC', text: adlText,
+  };
+  await assert.rejects(
+    fixture({
+      orders: Response.json({ label: 'RISK_CHECK_MARKET_FORBIDDEN', message: 'market disabled' }, { status: 400 }),
+    }, () => {}, '19').client.place(forbidden),
+    (err: unknown) => err instanceof OrderRejected && err.fatal
+      && err.code === 'RISK_CHECK_MARKET_FORBIDDEN'
+      && /禁止市价委托/.test(err.message),
+  );
+});

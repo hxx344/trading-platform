@@ -10,7 +10,7 @@ import { parseTiers } from './market.ts';
 import { openPrivate, subscribePrivate, type PrivateSocket } from './private-stream.ts';
 import { executionPrices } from './maker-market.ts';
 import { intentSymbol, isLegacyKoruPair, isLegacyVenue, legacyKoruSymbol, ownedSymbolMap, parseSymbolInfo, resolvePair, splitKoruOpen } from './pair.ts';
-import { ALL_VENUES, isTradingVenue, batchPrefix, incremental, iocBatch, isIncrementalOrder, isMakerTif, isMarketOrder, isRebalanceOrderText, LEGACY_VENUES, makerBatch, usesKoruOpenRecovery } from './types.ts';
+import { ALL_VENUES, isAdlRebalanceOrderText, isTradingVenue, batchPrefix, incremental, iocBatch, isIncrementalOrder, isMakerTif, isMarketOrder, isRebalanceOrderText, LEGACY_VENUES, makerBatch, usesKoruOpenRecovery } from './types.ts';
 import type { Account, Credentials, CrossExClient, EvidenceWatch, HistoryKind, HistoryPageHeaders, HistoryPageReply, Intent, LegacyVenue, Observation, Order, Plan, PositionDetail, ReadWatch, Trade, Venue } from './types.ts';
 
 const HOST = 'https://api.gateio.ws';
@@ -46,10 +46,12 @@ const REFUSED = new Set([
 export class OrderRejected extends Error {
   readonly fatal: boolean;
   readonly marketMiss: boolean;
-  constructor(message: string, fatal = true, marketMiss = false) {
+  readonly code?: string;
+  constructor(message: string, fatal = true, marketMiss = false, code?: string) {
     super(message);
     this.fatal = fatal;
     this.marketMiss = marketMiss;
+    this.code = code;
   }
 }
 const transientReadStatus = (status: number) => [408, 429, 500, 502, 503, 504].includes(status);
@@ -285,7 +287,7 @@ const REDUCE_ONLY_LABELS = new Set([
 ]);
 const RISK_FORBIDDEN_LABELS = new Set([
   'TRADE_DELIST_OPEN_PROHIBITED_ERROR', 'TRADE_LEVERAGE_MARGIN_OPEN_ERROR',
-  'RISK_CHECK_MARKET_FORBIDDEN', 'TRADE_NOT_SUPPORT_SYMBOLS_ERROR',
+  'TRADE_NOT_SUPPORT_SYMBOLS_ERROR',
 ]);
 
 // Both a synchronous refusal and an accepted request that fails at the venue can
@@ -321,6 +323,7 @@ function classifyLabel(label: string, tif: unknown): { message: string; fatal: b
   if (NOTIONAL_LABELS.has(label)) return { message: '超出合约名义额或风险档位上限，委托已拒绝', fatal: true, code: label };
   if (RULE_LABELS.has(label)) return { message: '委托价格或数量不符合合约规则，委托已拒绝', fatal: true, code: label };
   if (REDUCE_ONLY_LABELS.has(label)) return { message: '只减平仓数量、方向或价格不符，委托已拒绝', fatal: true, code: label };
+  if (label === 'RISK_CHECK_MARKET_FORBIDDEN') return { message: '当前合约或账户禁止市价委托，委托已拒绝', fatal: true, code: label };
   if (RISK_FORBIDDEN_LABELS.has(label)) return { message: '合约或账户风控禁止开仓，委托已拒绝', fatal: true, code: label };
   if (REFUSED.has(label)) return { message: 'CrossEx 拒绝委托，请核对合约限制、持仓和可用保证金', fatal: true, code: label };
 }
@@ -1133,6 +1136,12 @@ function validIntent(intent: Intent): void {
   check(intent.orderType === undefined || intent.orderType === 'LIMIT' || intent.orderType === 'MARKET');
   check(intent.side === 'BUY' || intent.side === 'SELL');
   check(typeof intent.text === 'string' && /^[a-z0-9_-]{1,63}$/.test(intent.text));
+  if (isAdlRebalanceOrderText(intent.text)) {
+    check(isTradingVenue(intent.venue) && isMarketOrder(intent) && intent.reduceOnly === true
+      && intent.tif === 'IOC' && intent.price === '');
+    amount(intent.qty, 'positive');
+    return;
+  }
   if (isRebalanceOrderText(intent.text)) {
     check(!isMarketOrder(intent) && (intent.tif === 'IOC' || intent.tif === 'FOK'));
     amount(intent.qty, 'positive');
@@ -1550,7 +1559,7 @@ export function createClient(credentials: Credentials, fetchImpl: typeof fetch =
       if (path === 'orders') {
         const refusal = orderRefusal(error, payload.type === 'MARKET' ? undefined : payload.time_in_force);
         if (refusal) throw new OrderRejected(refusal.message, refusal.fatal,
-          (reply.status === 400 || reply.status === 422) && plainMiss(error, payload.time_in_force));
+          (reply.status === 400 || reply.status === 422) && plainMiss(error, payload.time_in_force), refusal.code);
       }
       if (REFUSED.has(error.label)) throw new OrderRejected(path === 'orders'
         ? 'CrossEx 拒绝委托，请核对合约限制、持仓和可用保证金'
@@ -1734,7 +1743,7 @@ export function createClient(credentials: Credentials, fetchImpl: typeof fetch =
             (absent(data) || (isRecord(data) && !Object.keys(data).length))) {
           throw new OrderRejected(refusal.message, refusal.fatal,
             (result.code === '100001' || result.code === '100005') && plainMiss(result, watch.intent.tif, true) &&
-            Object.keys(reply).every(k => ['time', 'time_ms', 'channel', 'event', 'request_id', 'result', 'payload'].includes(k)));
+            Object.keys(reply).every(k => ['time', 'time_ms', 'channel', 'event', 'request_id', 'result', 'payload'].includes(k)), refusal.code);
         }
         throw new OrderEvidence();
       }

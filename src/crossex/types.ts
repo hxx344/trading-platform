@@ -94,6 +94,7 @@ export interface RebalanceConfig {
 }
 export interface RebalancePending {
   adlOrderId?: string;
+  adlBatch?: { index: number; priorReduced: string; priorBatches: number };
   intent: Intent;
   pair: PairConfig;
   targetLeg: 'legA' | 'legB';
@@ -237,7 +238,9 @@ export const isIncrementalOrder = (intent?: Pick<Intent, 'tif' | 'orderType'> | 
 // Reserve even malformed batch references so they never fall through to FOK matching.
 export const batchPrefix = /^(?:koru|cx)-[mri]-/;
 export const rebalancePrefix = /^cx-reb-/;
+export const adlRebalancePrefix = /^cx-reb-adl-[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/;
 export const isRebalanceOrderText = (text: string) => rebalancePrefix.test(text);
+export const isAdlRebalanceOrderText = (text: string) => adlRebalancePrefix.test(text);
 // Delayed hedges and balance orders are FOK even on a maker job. Legacy
 // dual-FOK jobs may omit the TIF. Never archive a maker/IOC/market hedge or rebalance as missing FOK.
 export function isJobFok(mode: unknown, intent: Pick<Intent, 'tif' | 'text' | 'orderType'>) {
@@ -447,6 +450,7 @@ export interface AdlView {
   incident?: {
     symbol: string; at: number; qty: string; status: 'checking' | 'pending' | 'review' | 'done';
     message: string; target?: string; requested?: string; reduced?: string;
+    orderType?: 'MARKET'; batches?: number; maxBatches?: number; currentBatchQty?: string; stopReason?: string;
   };
 }
 export interface CrossExClient {

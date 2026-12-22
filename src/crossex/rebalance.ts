@@ -30,18 +30,19 @@ import {
   setOwnedSymbol,
 } from './pair.ts';
 export { DEFAULT_REBALANCE_CONFIG, REBALANCE_LIMITS };
-import type {
-  Account,
-  EvidenceWatch,
-  Intent,
-  Observation,
-  Order,
-  PairConfig,
-  RebalanceConfig,
-  RebalanceMetrics,
-  RebalancePending,
-  RebalanceState,
-  RebalanceStatusView,
+import {
+  isMarketOrder,
+  type Account,
+  type EvidenceWatch,
+  type Intent,
+  type Observation,
+  type Order,
+  type PairConfig,
+  type RebalanceConfig,
+  type RebalanceMetrics,
+  type RebalancePending,
+  type RebalanceState,
+  type RebalanceStatusView,
 } from './types.ts';
 
 const down = (v: Decimal, step: string) => v.div(step).floor().times(step);
@@ -665,6 +666,10 @@ function validateRebalanceReport(pending: RebalancePending, order: Order) {
   const timeOk = Number.isSafeInteger(order.at) && (
     order.at >= lastAt || (fullFilled && lastAt - order.at <= FULL_FILL_TIME_SKEW_MS)
   );
+  const market = isMarketOrder(intent);
+  const priceOk = market
+    ? intent.price === '' && (order.price === '' || (/^\d{1,30}(?:\.\d{1,36})?$/.test(order.price) && new D(order.price).gte(0)))
+    : order.price !== '' && intent.price !== '' && new D(order.price).eq(intent.price);
   const ok = !pending.conflict
     && order.text === intent.text
     && order.venue === intent.venue
@@ -674,7 +679,7 @@ function validateRebalanceReport(pending: RebalancePending, order: Order) {
     && order.side === intent.side
     && order.reduceOnly === intent.reduceOnly
     && new D(order.qty).eq(intent.qty)
-    && order.price !== '' && new D(order.price).eq(intent.price)
+    && priceOk
     && new D(order.filled).gte(pending.filled)
     && new D(order.filled).lte(intent.qty)
     && !(pending.positive && !new D(order.filled).gt(0))
@@ -687,7 +692,7 @@ function validateRebalanceReport(pending: RebalancePending, order: Order) {
 
 export function rebalanceAbsentAfter(state: Ledger): number | null {
   const p = state.rebalance?.pending;
-  if (!p || p.orderId || p.filled !== '0' || p.positive || p.conflict || p.evidenceSeen) return null;
+  if (!p || isMarketOrder(p.intent) || p.orderId || p.filled !== '0' || p.positive || p.conflict || p.evidenceSeen) return null;
   return Number.isSafeInteger(p.sentAt) ? p.sentAt + REBALANCE_SETTLEMENT_DELAY_MS : null;
 }
 
@@ -830,7 +835,7 @@ export async function verifyHandoffRebalanceConflict({ book, now, client, pause 
   };
 }
 
-function finalizePendingDraft(draft: Ledger, pending: RebalancePending, order: Order, now: number, auto: boolean) {
+function finalizePendingDraft(draft: Ledger, pending: RebalancePending, order: Order, now: number, auto: boolean, keepArmForAdl = false) {
   const sym = pending.intent.symbol ?? '';
   const filled = new D(order.filled);
   if (filled.gt(0) && sym) {
@@ -847,11 +852,27 @@ function finalizePendingDraft(draft: Ledger, pending: RebalancePending, order: O
   if (pending.adlOrderId) {
     const adl = draft.adl;
     if (!adl?.incident || adl.event?.id !== pending.adlOrderId || !pending.intent.reduceOnly) throw conflict('ADL 保护记录不符');
+    const priorReduced = pending.adlBatch?.priorReduced ?? adl.reducedTotal ?? '0';
+    const priorBatches = pending.adlBatch?.priorBatches ?? adl.batchesDone ?? 0;
+    const totalReduced = new D(priorReduced).plus(order.filled).toFixed();
+    const batches = priorBatches + 1;
     adl.fillAt = order.at;
-    adl.incident.reduced = order.filled;
+    adl.reducedTotal = totalReduced;
+    adl.batchesDone = batches;
+    adl.incident.reduced = totalReduced;
+    adl.incident.batches = batches;
+    delete adl.incident.currentBatchQty;
     adl.incident.status = 'review';
-    adl.incident.message = full ? '保护单已成交，请复核双腿和剩余偏差' : '保护单未足额成交，请人工处理剩余敞口';
-    if (!full) delete adl.arm;
+    adl.incident.message = filled.isZero()
+      ? '本批市价保护单零成交，已停批，请人工处理剩余敞口'
+      : !full
+        ? '本批市价保护单部分成交，已停批，请人工处理剩余敞口'
+        : keepArmForAdl
+          ? `第 ${batches} 批市价保护单已成交，正在复核双腿实仓`
+          : `第 ${batches} 批市价保护单已核清（不再自动续发），请核对双腿实仓与剩余敞口`;
+    if (filled.isZero() || !full) adl.incident.stopReason = 'partial';
+    else if (!keepArmForAdl) adl.incident.stopReason = 'manual-reconcile';
+    if (!full || !keepArmForAdl) delete adl.arm;
     reb.lastResult = { at: now, status: 'partial', message: adl.incident.message, orderId: order.id,
       symbol: sym, side: order.side, filledQty: order.filled };
     return;
@@ -897,7 +918,7 @@ function finalizePendingDraft(draft: Ledger, pending: RebalancePending, order: O
   draft.rebalance = reb;
 }
 
-export async function resolvePendingRebalance(runtime: Runtime): Promise<string> {
+export async function resolvePendingRebalance(runtime: Runtime, opts?: { keepArmForAdl?: boolean }): Promise<string> {
   const { book, client, now, pause } = runtime;
   const initial = book.state.rebalance?.pending;
   if (!initial) return '无待核调仓委托';
@@ -943,7 +964,7 @@ export async function resolvePendingRebalance(runtime: Runtime): Promise<string>
     }
     if (order.terminal) {
       const beforeOwned = ownedSymbolMap(book.state.owned, book.state.ownedBySymbol);
-      book.update(s => finalizePendingDraft(s, latest, order, now(), Boolean(latest.auto)));
+      book.update(s => finalizePendingDraft(s, latest, order, now(), Boolean(latest.auto), Boolean(opts?.keepArmForAdl)));
       const acc = await readAccountAfterGenericSettled(runtime, api, [{ order, settledAt: now() }], beforeOwned);
       requireOwned(book.state, acc, now());
       if (!latest.adlOrderId && (koreaPair(latest.pair) || latest.pair.navQtyRatio) && new D(order.filled).gt(0)) {

@@ -5,7 +5,7 @@ import { routineMaker, taskPercent, verifiedLeverageNotice } from '../src/crosse
 import { compareDepth, evaluatePricing } from '../../src/crossex/pricing.ts';
 import { displayBook, newestChange, rememberWithdrawals } from '../src/crossex/use-crossex-books.ts';
 import {
-  activePairOfDraft, adlRankView, koruQuote, allUnsettledConflicted, availableToClose, balanceBarrier, canArchiveMissing, canHandoffConflict, canSettleLeverage,
+  activePairOfDraft, adlRankView, adlStopReasonLabel, koruQuote, allUnsettledConflicted, availableToClose, balanceBarrier, canArchiveMissing, canHandoffConflict, canSettleLeverage,
   checkRebalanceConfirmDrift, checkRemainingMargin, classifyRiskLevel, closeSwitchPatch, computeRemainingMargin, conflictResolveBarrier, confirmedRefusal, confirmMode, costTone,
   costUnavailableText, credentialsInputError, DEFAULT_DRAFT, estimateAmountDisplay, estimateDraftBatchUsd, estimateOpeningMargin, formatDecimal, formatFee, formatFeeSummary, formatFundingCountdown,
   formatMarginRate, gateRiskPct, historyModeLabel, historyPagePath, inferGateAvgPrice, legFundingInfo, leverageDraft, marginLegLabels, matchedBase, modeLabel,
@@ -1976,4 +1976,20 @@ test('adlRankView 明确展示各所上游刻度方向、次高危与两层综�
   assert.equal(unknownLow.level, 'normal');
   assert.equal(unknownLow.badge, null);
   assert.equal(unknownLow.summaryText, '上游 1 · CrossEx 2/5');
+});
+
+test('adlStopReasonLabel 与禁止市价单拒绝文案映射覆盖全部熔断与停批原因', () => {
+  assert.equal(adlStopReasonLabel(undefined), null);
+  assert.equal(adlStopReasonLabel('unknown-code'), null);
+  assert.equal(adlStopReasonLabel('unsupported'), '不支持市价单');
+  assert.equal(adlStopReasonLabel('spread'), '点差熔断');
+  assert.equal(adlStopReasonLabel('mark-dev'), '偏离标记价熔断');
+  assert.equal(adlStopReasonLabel('depth'), '深度/冲击熔断');
+  assert.equal(adlStopReasonLabel('dust'), '余量低于最小下单量');
+  assert.equal(adlStopReasonLabel('notional-cap'), '单批名义超限');
+  assert.equal(adlStopReasonLabel('max-batches'), '已达最大批数');
+  assert.equal(adlStopReasonLabel('timeout'), '超时停批');
+  assert.equal(adlStopReasonLabel('partial'), '部分/零成交停批');
+  assert.equal(adlStopReasonLabel('manual-reconcile'), '核清后已停批');
+  assert.match(refusalHint(409, 'precondition_failed', '当前合约或账户禁止市价委托，委托已拒绝') ?? '', /未回落限价单/);
 });

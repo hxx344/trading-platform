@@ -7,7 +7,7 @@ import {
 } from '../../../src/crossex/pair.ts';
 import Decimal from '../../../src/vendor/decimal.mjs';
 import {
-  adlRankView, availableToClose, availableToCloseForPair, balanceBarrier, calibratedLegView, canSettleLeverage, closeSwitchPatch,
+  adlRankView, adlStopReasonLabel, availableToClose, availableToCloseForPair, balanceBarrier, calibratedLegView, canSettleLeverage, closeSwitchPatch,
   formatDecimal, koruQuote, legFundingInfo, leverageBarrier, num, positionMetrics, positionRiskThermometer, quoteView,
   spreadTone, summarizeLegFunding, VENUE,
   type RebalanceDraftEnvelope, type ResidualSummary, type RiskLevel, type RiskThermometerView, type RiskTrack,
@@ -60,10 +60,15 @@ function AdlProtection({ vm, state }: { vm: CrossExVM; state: State }) {
         })}
       </div>
       <small className="muted">排名查询{fresh(a.rankAt, 30_000) ? ' ' + clock(a.rankAt!) : '待更新'} · 上游先触发才会按 CrossEx 内部（5最高）分摊；Gate 1最高、BN 4最高、OKX/Bybit 5最高。排名仅预警。</small>
+      <small className="muted">保护规则：拆批 reduce_only 市价单，不回落限价 · 单批 ≤ 10,000 USD 且不超 maxMarket · 最多 10 批 · 总耗时 ≤ 45 秒 · 点差/偏离 ≤ 100 bp · 扫单冲击 ≤ 50 bp。</small>
     </>}
     {incident && <Callout tone={incident.status === 'done' ? 'info' : 'warning'}>
-      {stamp(incident.at)} · {incident.symbol} 减仓 {incident.qty}。{incident.message}
-      {incident.target && <> · {incident.target} 已核减 {incident.reduced ?? '待核'} / {incident.requested}</>}
+      {stamp(incident.at)} · {incident.symbol} 减仓 {incident.qty}{incident.orderType === 'MARKET' ? '（拆批市价只减）' : ''}。{incident.message}
+      {incident.target && <> · {incident.target} 已核减 {incident.reduced ?? '待核'} / {incident.requested}
+        {incident.batches !== undefined && incident.maxBatches !== undefined && <> · {incident.batches} / {incident.maxBatches} 批</>}
+        {incident.currentBatchQty ? <>（在途 {incident.currentBatchQty}）</> : null}
+      </>}
+      {adlStopReasonLabel(incident.stopReason) ? <> · {adlStopReasonLabel(incident.stopReason)}</> : null}
     </Callout>}
   </div>;
 }

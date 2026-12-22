@@ -115,6 +115,7 @@ const refusalHints = new Map([
   ['ADL 成交监测尚未就绪', 'ADL 成交监测尚未就绪，请刷新后重试。'],
   ['ADL 保护记录不符', 'ADL 保护记录不符，请按原号核查。'],
   ['持仓身份或时间不完整，无法开启 ADL 保护', '持仓身份或时间不完整，无法开启 ADL 保护。'],
+  ['当前合约或账户禁止市价委托，委托已拒绝', '当前合约或账户禁止市价委托，未回落限价单，请人工处理。'],
   ['挂单腿仅支持主腿（A）或对冲腿（B）', '挂单腿仅支持主腿（A）或对冲腿（B）。'],
   ['仅 Maker 或 RPI 模式支持切换挂单腿', '仅 Maker 或 RPI 模式支持切换挂单腿。'],
   ['挂单身份已变化，不能撤单', '挂单身份已变化，不能撤单。'],
@@ -2203,6 +2204,30 @@ const ADL_UPSTREAM_SCALES: Partial<Record<Venue, {
   OKX: { scale: ['5', '4', '3', '2', '1', '0'], maxValue: '5', direction: '5最高', mediumEnd: 3 },
   BYBIT: { scale: ['5', '4', '3', '2', '1', '0'], maxValue: '5', direction: '5最高', mediumEnd: 3 },
 };
+
+const ADL_STOP_REASON_LABELS: Readonly<Record<string, string>> = {
+  unsupported: '不支持市价单',
+  rejected: '拒单停批',
+  spread: '点差熔断',
+  'mark-dev': '偏离标记价熔断',
+  depth: '深度/冲击熔断',
+  dust: '余量低于最小下单量',
+  'notional-cap': '单批名义超限',
+  'max-batches': '已达最大批数',
+  timeout: '超时停批',
+  partial: '部分/零成交停批',
+  cap: '已达事件上限',
+  'zero-gap': '剩余缺口已归零',
+  book: '盘口不可用',
+  'stale-mark': '标记价或汇率过期',
+  conflict: '原单或持仓冲突',
+  'manual-reconcile': '核清后已停批',
+};
+
+export function adlStopReasonLabel(reason?: string): string | null {
+  if (!reason) return null;
+  return ADL_STOP_REASON_LABELS[reason] ?? null;
+}
 
 /** 将两层 ADL 原始档位换算为带刻度方向与综合风险分级的纯展示视图（不改变核仓与下单）。 */
 export function adlRankView(rank: AdlRank): AdlRankView {

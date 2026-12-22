@@ -3399,7 +3399,11 @@ test('CrossEx ADL 逐腿排名、实盘授权、停用和异常提醒，1280 / 3
   await page.setViewportSize(mobile);
   await layout(page, 'adl-rank-error-390');
   await page.setViewportSize(viewport);
+  await panel.getByText(/拆批 reduce_only 市价单，不回落限价/).waitFor();
+  assert.equal(await panel.locator('[style]').count(), 0);
   await button('开启 ADL 自动只减').click();
+  await page.locator('#tp-dialog-message').getByText(/不回落限价单/).waitFor();
+  await page.locator('#tp-dialog-message').getByText(/10,000 USD/).waitFor();
   await button('确认开启实盘保护').click();
   await button('停用 ADL 自动只减').waitFor();
   assert.equal((await service.state('BINANCE')).adl.enabled, true);
@@ -3422,7 +3426,7 @@ test('CrossEx ADL 逐腿排名、实盘授权、停用和异常提醒，1280 / 3
   positions.GATE = '975';
   flags.adlEvents = [{ id: '92211', created: Date.now(), at: Date.now(), symbol: 'GATE_FUTURE_KORU_USDT', side: 'SELL', filled: '25' }];
   await service.pollAdl();
-  await panel.getByText(/减仓 25/).waitFor();
+  await panel.getByText(/减仓 25（拆批市价只减）/).waitFor();
   assert.equal(await auto.isChecked(), false);
   assert.equal(await page.getByText(/已开启自动调仓/).count(), 0);
   assert.equal(orders.length, 2);

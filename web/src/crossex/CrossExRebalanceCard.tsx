@@ -305,7 +305,7 @@ export function CrossExRebalanceCard({
     {metrics?.cappedReason && <Callout tone="warning">{metrics.cappedReason}</Callout>}
     {reb?.pending && <Callout tone={reb.pending.conflict ? 'error' : 'warning'}>
       <div className="cx-line">
-        <span>调仓委托待核对：{reb.pending.symbol} {reb.pending.side === 'BUY' ? '买' : '卖'} {reb.pending.qty} 股（原号 <code>{reb.pending.clientOrderId}</code>）。系统不会重复发单。</span>
+        <span>{reb.pending.clientOrderId.startsWith('cx-reb-adl-') ? 'ADL 市价保护单待核对：' : '调仓委托待核对：'}{reb.pending.symbol} {reb.pending.side === 'BUY' ? '买' : '卖'} {reb.pending.qty} 股（原号 <code>{reb.pending.clientOrderId}</code>）。系统不会重复发单。</span>
         <span className="toolbar">
           <button
             type="button"

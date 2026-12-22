@@ -13,7 +13,7 @@
 | CrossEx 单腿平衡未实现盈亏校准（MWA 成本漂移只读校准与 fail-closed 降级） | [docs/crossex.md](crossex.md#crossex-单腿平衡未实现盈亏校准2026-12-22r2) |
 | CrossEx 分批开平仓自动恢复、先补齐后减仓的单腿处理、自动续跑授权与重启续跑 | [docs/crossex.md](crossex.md#crossex-分批开平仓自动恢复自动处理单腿与重启续跑2026-12-22r3) |
 | KORU 分批开仓重挂、批末及原号复查期间资产更新，核实配平后按原间隔续批 | [docs/crossex.md](crossex.md#koru-分批开仓核仓遇到资产更新2026-12-22r3) |
-| CrossEx ADL 两层排名、成交核查、授权只减对侧与保护单恢复 | [docs/crossex.md](crossex.md) |
+| CrossEx ADL 两层排名、成交核查、授权拆批市价只减保护与保护单恢复 | [docs/crossex.md](crossex.md#拆批市价只减改造2026-12-22r3回滚-v03554) |
 | KORU 普通 Maker 满成后逐笔与资金补读并发、按同组已对冲量核实净差 | [docs/crossex.md](crossex.md#koru-满成后逐笔与资金补读并发2026-12-22r3) |
 | KORU 分批开仓部分成交后资金快照失效、旧委托推送、撤余后原号复查与差额对冲 | [docs/crossex.md](crossex.md#koru-分批开仓部分成交后复查对冲2026-12-22r3) |
 | CrossEx 暂停后修改开平仓参数、KORU 普通 Maker 开平仓排位、Binance 原生一档保护撤单、开仓撤单期间的零成交旧活单复查、跟踪核仓时挂单列表提前返回撤单终态、分批开仓撤单查无与满成并发、KORU 分批开仓暂停条件、撤单期间原号暂时读不到、委托与私有推送自动复查记录、跨所多币种保证金、单一 USDT 快速额度、对冲前补读及自动续批、分批开仓滞后非终态回报兼容、批间无害推送回声与无敞口异常有界自动恢复 | [docs/crossex.md](crossex.md) |

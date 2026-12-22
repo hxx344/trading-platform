@@ -10,7 +10,8 @@ import { AccountDataError, createClient, OrderEvidence, OrderRejected, ReadFailu
 import { readCredentials, saveCredentials } from '../src/crossex/credentials.ts';
 import { digest, emptyEvidence, flat, type Ledger } from '../src/crossex/ledger.ts';
 import { legacyKoruPair, pairKey, PAIR_PRESETS } from '../src/crossex/pair.ts';
-import { adlReduction } from '../src/crossex/adl.ts';
+import { adlReduction, ADL_MAX_BATCHES } from '../src/crossex/adl.ts';
+import { rebalanceAbsentAfter } from '../src/crossex/rebalance.ts';
 import type { AdlOrder, AdlSnapshot } from '../src/crossex/types.ts';
 import type { Quote } from '../src/crossex/market.ts';
 import { crossExModule } from '../src/crossex/module.ts';
@@ -99,7 +100,8 @@ async function fixture(t: TestContext, extraOpts: Partial<ServiceOptions> = {}) 
         if (intent.venue !== 'GATE' && flags.rejectHedge) throw new OrderRejected('交易所拒绝');
         const filled = intent.venue === 'GATE' && flags.gateFill ? flags.gateFill : intent.qty;
         const order: Order = {
-          ...intent, id: String(orders.length + 1), at: flags.now, terminal: true, filled, average: filled === '0' ? null : intent.price,
+          ...intent, id: String(orders.length + 1), at: flags.now, terminal: true, filled,
+          average: filled === '0' ? null : (intent.price || '10'),
           status: filled === intent.qty ? 'FILLED' : 'CANCELLED',
         };
         orders.push(order);
@@ -4793,8 +4795,11 @@ test('ADL 两层最高档不交易，核实多腿或空腿 ADL 后只减另一�
     assert.ok(alerts.some(msg => msg.includes('已核实对侧')));
     assert.ok(checks.includes('close'));
     const order = f.orders[2]!;
-    assert.deepEqual([order.symbol, order.side, order.tif, order.reduceOnly, order.qty],
-      [short ? a : b, short ? 'SELL' : 'BUY', 'IOC', true, '4']);
+    assert.deepEqual([order.symbol, order.side, order.orderType, order.tif, order.price, order.reduceOnly, order.qty],
+      [short ? a : b, short ? 'SELL' : 'BUY', 'MARKET', 'IOC', '', true, '4']);
+    assert.equal(state.adl?.incident?.orderType, 'MARKET');
+    assert.equal(state.adl?.incident?.batches, 1);
+    assert.equal(state.adl?.incident?.maxBatches, ADL_MAX_BATCHES);
     assert.deepEqual(state.owned, { GATE: '11', BINANCE: '-11', OKX: '0' });
     assert.notEqual(state.job?.status, 'running');
     await f.service.pollAdl();
@@ -4904,7 +4909,7 @@ test('ADL 保护单回执丢失，重启只按原号结清，部分和拒绝均�
     assert.equal(state.adl?.incident?.status, 'review', mode);
     assert.equal(state.rebalance?.pending, null, mode);
     assert.equal(f.orders.length, mode === 'reject' ? 2 : 3);
-    assert.equal(state.adl?.incident?.reduced, mode === 'unknown' ? '4' : mode === 'partial' ? '1' : undefined);
+    assert.equal(state.adl?.incident?.reduced, mode === 'unknown' ? '4' : mode === 'partial' ? '1' : '0');
     assert.deepEqual(state.owned, f.a.positions);
   }
 });
@@ -4916,19 +4921,19 @@ test('ADL 名义 1:3 只减本次缺口，保持既有偏差；不同步标记�
     ...emptyEvidence(), binding: null, bindingVersion: 'fixture', notice: null, leverage: null, job: null, inBatch: false,
     pendingAt: null, owned: { ...flat(), BINANCE: '-' + amount }, ownedBySymbol: { [b]: other },
   });
-  const quote = (leg: typeof p.legA, mark: string): Quote => ({
-    ...leg, at: now, markAt: now, ruleAt: now, mark, ask: '101', bid: '100',
-    asks: [['101', '20']], bids: [['100', '20']], error: null, capacity: null, capacityError: null, capacityAt: 0,
+  const quote = (leg: typeof p.legA, mark: string, bid: string, ask: string): Quote => ({
+    ...leg, at: now, markAt: now, ruleAt: now, mark, ask, bid,
+    asks: [[ask, '20']], bids: [[bid, '20']], error: null, capacity: null, capacityError: null, capacityAt: 0,
     funding: null, nextFunding: null, rule: { min: '0.1', step: '0.1', tick: '0.01', maxLimit: '50', maxMarket: '20',
       defaultLeverage: '5', tiers: [], minNotional: '5' },
   });
-  const quotes = { gate: quote(p.legA, '10'), short: quote(p.legB, '100') };
+  const quotes = { gate: quote(p.legA, '10', '9.99', '10.01'), short: quote(p.legB, '100', '100', '101') };
   const feed = { read: async () => quotes };
   const account: Account = { uid: '5', at: now, positions: flat(), openOrders: [], leverage: flat(), equity: '10',
     available: '10', initialMargin: '0', risks: {}, openBlocked: null };
   const calc = (other: string, filled = '4') => adlReduction(p, state('100', other), state(String(100 - Number(filled)), other),
     { id: '77', symbol: a, side: 'BUY', filled, created: now, at: now }, account, quotes, feed, now, false);
-  assert.deepEqual(calc('30'), { target: p.legB, side: 'SELL', qty: '1.2', price: '100', exact: true });
+  assert.deepEqual(calc('30'), { target: p.legB, side: 'SELL', qty: '1.2', price: '', worst: '100', exact: true, moreBatches: false, remainingAfter: '0' });
   assert.equal(calc('32').qty, '1.2');
   assert.equal(calc('29.19').qty, '0.3');
   assert.throws(() => calc('28.8'));
@@ -4937,13 +4942,50 @@ test('ADL 名义 1:3 只减本次缺口，保持既有偏差；不同步标记�
     { id: '78', symbol: b, side: 'SELL', filled: '1', created: now, at: now }, account, quotes, feed, now, false);
   assert.equal(reverse.qty, '3.3');
   assert.equal(reverse.side, 'BUY');
+  assert.equal(reverse.price, '');
   quotes.gate.markAt -= 2001;
   assert.throws(() => calc('30'));
   quotes.gate.markAt = now;
-  quotes.short.bids = [['100', '1'], ['99.89', '10']];
-  assert.throws(() => calc('30'));
-  quotes.short.bids[1]![0] = '99.90';
-  assert.equal(calc('30').price, '99.9');
+  // 深度冲击超 50 bp 熔断；50 bp 以内放行
+  quotes.short.bids = [['100', '1'], ['99.49', '10']];
+  assert.throws(() => calc('30'), /深度/);
+  quotes.short.bids[1]![0] = '99.50';
+  assert.equal(calc('30').worst, '99.5');
+  // 点差 > 100 bp 熔断
+  quotes.short.bids = [['100', '20']];
+  quotes.short.ask = '101.1';
+  quotes.short.asks = [['101.1', '20']];
+  assert.throws(() => calc('30'), /点差/);
+  quotes.short.ask = '101';
+  quotes.short.asks = [['101', '20']];
+  // 最优价偏离标记价 > 100 bp 熔断
+  quotes.short.mark = '101.2';
+  assert.throws(() => calc('30'), /偏离标记价/);
+  quotes.short.mark = '100';
+  // maxMarket 无效/为 0 拒绝并报不支持市价单（不回落限价）
+  quotes.short.rule!.maxMarket = '0';
+  assert.throws(() => calc('30'), /不支持市价单/);
+  quotes.short.rule!.maxMarket = '20';
+  // 防碎收缩：totalStep = 1.2，maxMarket = 1.0，min = 0.4 -> 收缩首批为 0.8，留 0.4 >= min
+  quotes.short.rule!.maxMarket = '1';
+  quotes.short.rule!.min = '0.4';
+  const shrunk = calc('30');
+  assert.equal(shrunk.qty, '0.8');
+  assert.equal(shrunk.moreBatches, true);
+  assert.equal(shrunk.remainingAfter, '0.4');
+  // 单批名义上限约束
+  quotes.short.rule!.maxMarket = '20';
+  quotes.short.rule!.min = '0.1';
+  const capped = adlReduction(p, state('100', '30'), state('96', '30'),
+    { id: '77', symbol: a, side: 'BUY', filled: '4', created: now, at: now }, account, quotes, feed, now, false,
+    { maxBatchNotionalUsd: '50' });
+  assert.equal(capped.qty, '0.5');
+  assert.equal(capped.moreBatches, true);
+  assert.equal(capped.remainingAfter, '0.7');
+  // 单步长名义额超过上限 -> notional-cap 熔断
+  assert.throws(() => adlReduction(p, state('100', '30'), state('96', '30'),
+    { id: '77', symbol: a, side: 'BUY', filled: '4', created: now, at: now }, account, quotes, feed, now, false,
+    { maxBatchNotionalUsd: '5' }), /名义/);
 });
 
 test('ADL 先到的换仓、第二原号、更新回退与成交冲突不能被后到的旧值覆盖', async t => {
@@ -5091,6 +5133,469 @@ test('ADL 整腿清零时，双读显式零仓并验证保护单成交后的零�
   assert.equal(state.adl?.incident?.status, 'done');
   assert.equal(state.adl?.enabled, false);
   assert.deepEqual(state.owned, flat());
+  assert.equal(f.orders[2]?.orderType, 'MARKET');
+  assert.equal(f.orders[2]?.price, '');
   assert.equal(f.orders[2]?.reduceOnly, true);
   assert.equal(f.orders[2]?.qty, '15');
+});
+
+test('ADL 超单笔市价限额自动拆批连续减仓，每批 L054 核实实仓且首单跨过 60 秒窗口仍完成', async t => {
+  const pair = legacyKoruPair('BINANCE');
+  const dir2 = mkdtempSync(join(tmpdir(), 'tp-crossex-adl-batch-'));
+  const a2: Account = {
+    uid: '42', at: 1_700_000_000_000, equity: '100000', available: '100000', initialMargin: '0',
+    positions: flat(), openOrders: [], leverage: { GATE: '25', BINANCE: '20', OKX: '20' }, risks: {}, openBlocked: null,
+  };
+  const nowRef = { v: 1_700_000_000_000 };
+  const orders2: Order[] = [];
+  const events2: AdlOrder[] = [];
+  const maxMarketRef = { v: '10', min: '1', step: '0.5', spreadAsk: '10.02', mark: '10', depthQty: '10000', secondPrice: '' };
+  let rejectCode: string | null = null;
+  let unknownAtBatch = 0;
+  let killAtBatch = 0;
+  let secondAdlAtBatch = 0;
+  let openOrderAtBatch = 0;
+  let replacePosAtBatch = 0;
+  let delayMsAtBatch = 0;
+  let batchSent = 0;
+  let partialFillAtBatch = 0;
+  let lagCount = 0;
+  let adlAccountReads = 0;
+  let svc2!: ReturnType<typeof openCrossEx>;
+  const makeQuote = (venue: Venue, sym: string): Quote => {
+    const bid = '10', ask = maxMarketRef.spreadAsk;
+    const levels: [string, string][] = maxMarketRef.secondPrice
+      ? [[bid, '2'], [maxMarketRef.secondPrice, '50']]
+      : [[bid, maxMarketRef.depthQty]];
+    const askLevels: [string, string][] = [[ask, maxMarketRef.depthQty]];
+    return {
+      venue, symbol: sym, at: nowRef.v, bid, ask, bids: levels, asks: askLevels,
+      mark: maxMarketRef.mark, markAt: nowRef.v, capacity: null, capacityAt: nowRef.v, capacityError: null,
+      funding: '0', nextFunding: nowRef.v + 90_000, ruleAt: nowRef.v, error: null,
+      rule: { min: maxMarketRef.min, minNotional: '5', step: maxMarketRef.step, maxLimit: '50000',
+        maxMarket: maxMarketRef.v, tick: '0.01', defaultLeverage: '5',
+        tiers: [{ min: '0', max: '999999', leverage: '25', maintenance: '0.01', deduction: '0' }] },
+    };
+  };
+  const adlSnap = async (): Promise<AdlSnapshot> => {
+    adlAccountReads++;
+    if (lagCount > 0) {
+      lagCount--;
+      return {
+        account: structuredClone({ ...a2, at: nowRef.v }),
+        positions: {
+          [pair.legA.symbol]: { identity: '1', updated: nowRef.v - 10_000 },
+          [pair.legB.symbol]: { identity: '2', updated: nowRef.v },
+        },
+      };
+    }
+    return {
+      account: structuredClone({ ...a2, at: nowRef.v }),
+      positions: {
+        [pair.legA.symbol]: { identity: '1', updated: nowRef.v },
+        [pair.legB.symbol]: { identity: replacePosAtBatch && batchSent >= replacePosAtBatch ? 'replaced' : '2', updated: nowRef.v },
+      },
+    };
+  };
+  const opts2: ServiceOptions = {
+    dir: dir2, now: () => nowRef.v,
+    async pause(ms) { nowRef.v += ms; },
+    assertWriter() {},
+    holdLocks: async () => ({ release() {} }),
+    market: {
+      async read(short) { return { gate: makeQuote('GATE', pair.legA.symbol), short: makeQuote(short, pair.legB.symbol) }; },
+      async readPair(p) { return { gate: makeQuote(p.legA.venue, p.legA.symbol), short: makeQuote(p.legB.venue, p.legB.symbol) }; },
+    },
+    clientFactory: (_c, _f, guard) => ({
+      adlAccount: adlSnap,
+      adlOrders: async () => events2,
+      adlDetail: async () => events2[0]!,
+      adlRank: async symbol => ({ symbol, highest: false, exchange: '2', internal: '2' }),
+      async account() { return structuredClone({ ...a2, at: nowRef.v }); },
+      async history() { return { orders: orders2, trades: [] }; },
+      async place(intent) {
+        guard!();
+        if (intent.text.startsWith('cx-reb-adl-')) {
+          batchSent++;
+          assert.equal(intent.orderType, 'MARKET');
+          assert.equal(intent.tif, 'IOC');
+          assert.equal(intent.reduceOnly, true);
+          assert.equal(intent.price, '');
+          if (rejectCode) throw new OrderRejected('当前合约或账户禁止市价委托，委托已拒绝', true, false, rejectCode);
+          if (secondAdlAtBatch === batchSent) {
+            events2.push({ id: '9999', symbol: pair.legB.symbol, side: 'BUY', created: nowRef.v, at: nowRef.v, filled: '1' });
+            await svc2.pollAdl();
+          }
+          if (openOrderAtBatch === batchSent) a2.openOrders = [orders2[0]!];
+          if (killAtBatch === batchSent) svc2.preemptInFlight();
+          if (delayMsAtBatch && batchSent === 1) nowRef.v += delayMsAtBatch;
+          const filled = partialFillAtBatch === batchSent ? '2' : intent.qty;
+          const order: Order = {
+            ...intent, id: String(orders2.length + 1), at: nowRef.v, terminal: true, filled,
+            average: filled === '0' ? null : '10', status: filled === intent.qty ? 'FILLED' : 'CANCELLED',
+          };
+          orders2.push(order);
+          const lv = intent.venue as 'GATE' | 'BINANCE' | 'OKX';
+          a2.positions[lv] = String(Number(a2.positions[lv]) + Number(filled) * (intent.side === 'BUY' ? 1 : -1));
+          if (unknownAtBatch === batchSent) throw new Error('timeout');
+          return order.id;
+        }
+        const order: Order = {
+          ...intent, id: String(orders2.length + 1), at: nowRef.v, terminal: true, filled: intent.qty,
+          average: intent.price || '10', status: 'FILLED',
+        };
+        orders2.push(order);
+        const lv = intent.venue as 'GATE' | 'BINANCE' | 'OKX';
+        a2.positions[lv] = String(Number(a2.positions[lv]) + Number(intent.qty) * (intent.side === 'BUY' ? 1 : -1));
+        return order.id;
+      },
+      async lookup(intent) {
+        const found = orders2.find(o => o.text === intent.text);
+        if (!found) return null;
+        // 模拟 Gate CrossEx 市价单回显参考价
+        return found.orderType === 'MARKET' ? { ...found, price: '10.01' } : found;
+      },
+      async proveMissing() { throw new Error('unexpected proveMissing'); },
+      async setLeverage() {},
+    }),
+  };
+  svc2 = openCrossEx(opts2);
+  t.after(() => { svc2.close(); rmSync(dir2, { recursive: true, force: true }); });
+  const send2 = (op: Operation, params: object) => svc2.command(op, { ...params, confirm: true, requestId: randomUUID() }, subject);
+  await send2('setup', { credentials, bindingVersion: (await svc2.state('BINANCE')).bindingVersion });
+  const { previewId } = await svc2.preview({ ...plan, qty: '25', slice: '25' }, subject);
+  await send2('start', { previewId });
+  await svc2.tick();
+  a2.positionVersion = 'pos-v2';
+  await svc2.pollAdl();
+  const st0 = await svc2.state('BINANCE');
+  await send2('rebalance-config', { bindingVersion: st0.bindingVersion, revision: st0.revision,
+    config: { adl: true, pair: pairKey(pair), positionVersion: 'pos-v2' } });
+  // 首单准入 58s，拆 3 批：10 / 10 / 5（每批 L054 实仓核对）
+  nowRef.v += 1000;
+  events2.push({ id: '900', symbol: pair.legA.symbol, side: 'SELL', created: nowRef.v - 10, at: nowRef.v, filled: '25' });
+  a2.positions.GATE = '0';
+  nowRef.v += 58_000;
+  await svc2.pollAdl();
+  await svc2.tick();
+  const st1 = await svc2.state('BINANCE');
+  assert.equal(st1.adl?.incident?.status, 'done', JSON.stringify(st1.adl));
+  assert.equal(st1.adl?.incident?.reduced, '25');
+  assert.equal(st1.adl?.incident?.requested, '25');
+  assert.equal(st1.adl?.incident?.batches, 3);
+  assert.equal(st1.adl?.incident?.maxBatches, ADL_MAX_BATCHES);
+  assert.deepEqual(orders2.slice(2).map(o => [o.orderType, o.reduceOnly, o.price, o.qty]), [
+    ['MARKET', true, '', '10'],
+    ['MARKET', true, '', '10'],
+    ['MARKET', true, '', '5'],
+  ]);
+  assert.deepEqual(st1.owned, flat());
+  assert.ok(adlAccountReads >= 9);
+
+  // 场景 helper：新建独立实例运行失败注入
+  const runScenario = async (name: string, setupFn: (ctx: {
+    nowRef: { v: number }; maxMarketRef: typeof maxMarketRef;
+    setReject: (c: string | null) => void; setUnknown: (b: number) => void;
+    setKill: (b: number) => void; setSecondAdl: (b: number) => void;
+    setOpenOrder: (b: number) => void; setReplace: (b: number) => void;
+    setDelay: (ms: number) => void; setPartial: (b: number) => void;
+    a: Account; events: AdlOrder[]; orders: Order[];
+    restart: () => void; read: () => ReturnType<typeof svc2.state>;
+    poll: () => Promise<void>; tick: (ms?: number) => Promise<void>;
+    reconcile: () => Promise<void>; dir: string;
+  }) => Promise<void>) => {
+    const d = mkdtempSync(join(tmpdir(), 'tp-crossex-adl-' + name + '-'));
+    const acct: Account = {
+      uid: '42', at: 1_700_000_000_000, equity: '100000', available: '100000', initialMargin: '0',
+      positions: flat(), openOrders: [], leverage: { GATE: '25', BINANCE: '20', OKX: '20' }, risks: {}, openBlocked: null,
+    };
+    const nr = { v: 1_700_000_000_000 };
+    const mm = { v: '10', min: '1', step: '0.5', spreadAsk: '10.02', mark: '10', depthQty: '10000', secondPrice: '' };
+    const ords: Order[] = [], evs: AdlOrder[] = [];
+    let rej: string | null = null, unk = 0, kill = 0, snd = 0, oo = 0, rep = 0, dly = 0, part = 0, sent = 0;
+    let svc!: ReturnType<typeof openCrossEx>;
+    const o: ServiceOptions = {
+      dir: d, now: () => nr.v, async pause(ms) { nr.v += ms; }, assertWriter() {},
+      holdLocks: async () => ({ release() {} }),
+      market: {
+        async read(short) {
+          const mk = (v: Venue, s: string): Quote => ({
+            venue: v, symbol: s, at: nr.v, bid: '10', ask: mm.spreadAsk,
+            bids: mm.secondPrice ? [['10', '2'], [mm.secondPrice, '50']] : [['10', mm.depthQty]],
+            asks: mm.secondPrice ? [['10.02', '2'], [mm.secondPrice, '50']] : [[mm.spreadAsk, mm.depthQty]], mark: mm.mark, markAt: nr.v,
+            capacity: null, capacityAt: nr.v, capacityError: null, funding: '0', nextFunding: nr.v + 90_000,
+            ruleAt: nr.v, error: null,
+            rule: { min: mm.min, minNotional: '5', step: mm.step, maxLimit: '50000', maxMarket: mm.v,
+              tick: '0.01', defaultLeverage: '5',
+              tiers: [{ min: '0', max: '999999', leverage: '25', maintenance: '0.01', deduction: '0' }] },
+          });
+          return { gate: mk('GATE', pair.legA.symbol), short: mk(short, pair.legB.symbol) };
+        },
+        async readPair(p) {
+          const mk = (v: Venue, s: string): Quote => ({
+            venue: v, symbol: s, at: nr.v, bid: '10', ask: mm.spreadAsk,
+            bids: mm.secondPrice ? [['10', '2'], [mm.secondPrice, '50']] : [['10', mm.depthQty]],
+            asks: mm.secondPrice ? [['10.02', '2'], [mm.secondPrice, '50']] : [[mm.spreadAsk, mm.depthQty]], mark: mm.mark, markAt: nr.v,
+            capacity: null, capacityAt: nr.v, capacityError: null, funding: '0', nextFunding: nr.v + 90_000,
+            ruleAt: nr.v, error: null,
+            rule: { min: mm.min, minNotional: '5', step: mm.step, maxLimit: '50000', maxMarket: mm.v,
+              tick: '0.01', defaultLeverage: '5',
+              tiers: [{ min: '0', max: '999999', leverage: '25', maintenance: '0.01', deduction: '0' }] },
+          });
+          return { gate: mk(p.legA.venue, p.legA.symbol), short: mk(p.legB.venue, p.legB.symbol) };
+        },
+      },
+      clientFactory: (_c, _f, guard) => ({
+        adlAccount: async () => ({
+          account: structuredClone({ ...acct, at: nr.v }),
+          positions: {
+            [pair.legA.symbol]: { identity: '1', updated: nr.v },
+            [pair.legB.symbol]: { identity: rep && sent >= rep ? 'replaced' : '2', updated: nr.v },
+          },
+        }),
+        adlOrders: async () => evs,
+        adlDetail: async () => evs[0]!,
+        adlRank: async symbol => ({ symbol, highest: false, exchange: '2', internal: '2' }),
+        async account() { return structuredClone({ ...acct, at: nr.v }); },
+        async history() { return { orders: ords, trades: [] }; },
+        async place(intent) {
+          guard!();
+          if (intent.text.startsWith('cx-reb-adl-')) {
+            sent++;
+            assert.equal(intent.orderType, 'MARKET');
+            assert.equal(intent.price, '');
+            assert.equal(intent.reduceOnly, true);
+            if (rej) throw new OrderRejected('当前合约或账户禁止市价委托，委托已拒绝', true, false, rej);
+            if (snd === sent) {
+              evs.push({ id: '9998', symbol: pair.legB.symbol, side: 'BUY', created: nr.v, at: nr.v, filled: '1' });
+              await svc.pollAdl();
+            }
+            if (oo === sent) acct.openOrders = [ords[0]!];
+            if (kill === sent) svc.preemptInFlight();
+            if (dly && sent === 1) nr.v += dly;
+            const filled = part === sent ? '2' : intent.qty;
+            const order: Order = {
+              ...intent, id: String(ords.length + 1), at: nr.v, terminal: true, filled,
+              average: filled === '0' ? null : '10', status: filled === intent.qty ? 'FILLED' : 'CANCELLED',
+            };
+            ords.push(order);
+            const lv = intent.venue as 'GATE' | 'BINANCE' | 'OKX';
+            acct.positions[lv] = String(Number(acct.positions[lv]) + Number(filled) * (intent.side === 'BUY' ? 1 : -1));
+            if (unk === sent) throw new Error('timeout');
+            return order.id;
+          }
+          const order: Order = {
+            ...intent, id: String(ords.length + 1), at: nr.v, terminal: true, filled: intent.qty,
+            average: intent.price || '10', status: 'FILLED',
+          };
+          ords.push(order);
+          const lv = intent.venue as 'GATE' | 'BINANCE' | 'OKX';
+          acct.positions[lv] = String(Number(acct.positions[lv]) + Number(intent.qty) * (intent.side === 'BUY' ? 1 : -1));
+          return order.id;
+        },
+        async lookup(intent) {
+          const found = ords.find(x => x.text === intent.text);
+          if (!found) return null;
+          return found.orderType === 'MARKET' ? { ...found, price: '10.01' } : found;
+        },
+        async proveMissing() { throw new Error('unexpected proveMissing'); },
+        async setLeverage() {},
+      }),
+    };
+    svc = openCrossEx(o);
+    t.after(() => { svc.close(); rmSync(d, { recursive: true, force: true }); });
+    const sndCmd = (op: Operation, params: object) => svc.command(op, { ...params, confirm: true, requestId: randomUUID() }, subject);
+    await sndCmd('setup', { credentials, bindingVersion: (await svc.state('BINANCE')).bindingVersion });
+    const { previewId: pid } = await svc.preview({ ...plan, qty: '25', slice: '25' }, subject);
+    await sndCmd('start', { previewId: pid });
+    await svc.tick();
+    acct.positionVersion = 'pv';
+    await svc.pollAdl();
+    const s0 = await svc.state('BINANCE');
+    await sndCmd('rebalance-config', { bindingVersion: s0.bindingVersion, revision: s0.revision,
+      config: { adl: true, pair: pairKey(pair), positionVersion: 'pv' } });
+    await setupFn({
+      nowRef: nr, maxMarketRef: mm, a: acct, events: evs, orders: ords, dir: d,
+      setReject: c => { rej = c; }, setUnknown: n => { unk = n; }, setKill: n => { kill = n; },
+      setSecondAdl: n => { snd = n; }, setOpenOrder: n => { oo = n; }, setReplace: n => { rep = n; },
+      setDelay: ms => { dly = ms; }, setPartial: n => { part = n; },
+      restart: () => { svc.close(); svc = openCrossEx(o); },
+      read: () => svc.state('BINANCE'),
+      poll: () => svc.pollAdl(),
+      tick: async (ms = 0) => { nr.v += ms; await svc.tick(); },
+      reconcile: async () => { await sndCmd('control', { action: 'reconcile-rebalance', jobId: 'rebalance' }); },
+    });
+  };
+
+  // 1) maxMarket=0 与 RISK_CHECK_MARKET_FORBIDDEN 均 fail-closed，绝不发限价单
+  await runScenario('no-maxmarket', async ctx => {
+    ctx.maxMarketRef.v = '0';
+    ctx.nowRef.v += 1000;
+    ctx.events.push({ id: '901', symbol: pair.legA.symbol, side: 'SELL', created: ctx.nowRef.v - 10, at: ctx.nowRef.v, filled: '10' });
+    ctx.a.positions.GATE = '15';
+    await ctx.poll();
+    await ctx.tick();
+    const s = await ctx.read();
+    assert.equal(s.adl?.incident?.status, 'review');
+    assert.equal(s.adl?.incident?.stopReason, 'unsupported');
+    assert.equal(s.adl?.enabled, false);
+    assert.equal(ctx.orders.length, 2);
+  });
+  await runScenario('market-forbidden', async ctx => {
+    ctx.setReject('RISK_CHECK_MARKET_FORBIDDEN');
+    ctx.nowRef.v += 1000;
+    ctx.events.push({ id: '902', symbol: pair.legA.symbol, side: 'SELL', created: ctx.nowRef.v - 10, at: ctx.nowRef.v, filled: '10' });
+    ctx.a.positions.GATE = '15';
+    await ctx.poll();
+    await ctx.tick();
+    const s = await ctx.read();
+    assert.equal(s.adl?.incident?.status, 'review');
+    assert.equal(s.adl?.incident?.stopReason, 'unsupported');
+    assert.equal(s.adl?.enabled, false);
+    assert.equal(ctx.orders.length, 2);
+  });
+
+  // 2) 点差 / 偏离标记价 / 深度冲击熔断停批
+  for (const kind of ['spread', 'mark-dev', 'depth'] as const) {
+    await runScenario(kind, async ctx => {
+      if (kind === 'spread') ctx.maxMarketRef.spreadAsk = '10.2';
+      if (kind === 'mark-dev') { ctx.maxMarketRef.mark = '10.2'; ctx.maxMarketRef.spreadAsk = '10.02'; }
+      if (kind === 'depth') ctx.maxMarketRef.secondPrice = '10.1';
+      ctx.nowRef.v += 1000;
+      ctx.events.push({ id: '903', symbol: pair.legA.symbol, side: 'SELL', created: ctx.nowRef.v - 10, at: ctx.nowRef.v, filled: '10' });
+      ctx.a.positions.GATE = '15';
+      await ctx.poll();
+      await ctx.tick();
+      const s = await ctx.read();
+      assert.equal(s.adl?.incident?.status, 'review', kind);
+      assert.equal(s.adl?.incident?.stopReason, kind, kind);
+      assert.equal(s.adl?.enabled, false, kind);
+      assert.equal(ctx.orders.length, 2, kind);
+    });
+  }
+
+  // 3) 达最大批数（maxMarket=1, filled=12 -> 停在 10 批）
+  await runScenario('max-batches', async ctx => {
+    ctx.maxMarketRef.v = '1';
+    ctx.nowRef.v += 1000;
+    ctx.events.push({ id: '904', symbol: pair.legA.symbol, side: 'SELL', created: ctx.nowRef.v - 10, at: ctx.nowRef.v, filled: '12' });
+    ctx.a.positions.GATE = '13';
+    await ctx.poll();
+    await ctx.tick();
+    const s = await ctx.read();
+    assert.equal(s.adl?.incident?.status, 'review');
+    assert.equal(s.adl?.incident?.stopReason, 'max-batches');
+    assert.equal(s.adl?.incident?.batches, ADL_MAX_BATCHES);
+    assert.equal(s.adl?.incident?.reduced, '10');
+    assert.equal(ctx.orders.length, 2 + ADL_MAX_BATCHES);
+    assert.equal(s.adl?.enabled, false);
+  });
+
+  // 4) 第 2 批前超时 / 部分成交 / 并发二次 ADL / 外部挂单 / 换仓 / 急停
+  await runScenario('timeout', async ctx => {
+    ctx.setDelay(46_000);
+    ctx.nowRef.v += 1000;
+    ctx.events.push({ id: '905', symbol: pair.legA.symbol, side: 'SELL', created: ctx.nowRef.v - 10, at: ctx.nowRef.v, filled: '25' });
+    ctx.a.positions.GATE = '0';
+    await ctx.poll();
+    await ctx.tick();
+    const s = await ctx.read();
+    assert.equal(s.adl?.incident?.status, 'review');
+    assert.equal(s.adl?.incident?.stopReason, 'timeout');
+    assert.equal(s.adl?.incident?.reduced, '10');
+    assert.equal(s.adl?.incident?.batches, 1);
+    assert.equal(ctx.orders.length, 3);
+  });
+  await runScenario('partial', async ctx => {
+    ctx.setPartial(1);
+    ctx.nowRef.v += 1000;
+    ctx.events.push({ id: '906', symbol: pair.legA.symbol, side: 'SELL', created: ctx.nowRef.v - 10, at: ctx.nowRef.v, filled: '25' });
+    ctx.a.positions.GATE = '0';
+    await ctx.poll();
+    await ctx.tick();
+    const s = await ctx.read();
+    assert.equal(s.adl?.incident?.status, 'review');
+    assert.equal(s.adl?.incident?.stopReason, 'partial');
+    assert.equal(s.adl?.incident?.reduced, '2');
+    assert.equal(s.adl?.incident?.batches, 1);
+    assert.equal(ctx.orders.length, 3);
+  });
+  for (const kind of ['second-adl', 'open-order', 'replace', 'kill'] as const) {
+    await runScenario(kind, async ctx => {
+      if (kind === 'second-adl') ctx.setSecondAdl(1);
+      if (kind === 'open-order') ctx.setOpenOrder(1);
+      if (kind === 'replace') ctx.setReplace(1);
+      if (kind === 'kill') ctx.setKill(1);
+      ctx.nowRef.v += 1000;
+      ctx.events.push({ id: '907', symbol: pair.legA.symbol, side: 'SELL', created: ctx.nowRef.v - 10, at: ctx.nowRef.v, filled: '25' });
+      ctx.a.positions.GATE = '0';
+      await ctx.poll();
+      await ctx.tick();
+      const s = await ctx.read();
+      assert.equal(s.adl?.enabled, false, kind);
+      assert.equal(ctx.orders.length, 3, kind);
+      assert.notEqual(s.adl?.incident?.status, 'done', kind);
+      assert.equal(s.adl?.incident?.reduced, '10', kind);
+      assert.equal(s.adl?.incident?.batches, 1, kind);
+    });
+  }
+
+  // 5) 第 2 批回执丢失 + 重启：只按原号核清第 2 批（含回显参考价），不发第 3 批，且禁止查无归档
+  await runScenario('batch2-unknown-restart', async ctx => {
+    ctx.setUnknown(2);
+    ctx.nowRef.v += 1000;
+    ctx.events.push({ id: '908', symbol: pair.legA.symbol, side: 'SELL', created: ctx.nowRef.v - 10, at: ctx.nowRef.v, filled: '25' });
+    ctx.a.positions.GATE = '0';
+    await ctx.poll();
+    await ctx.tick();
+    const pendingState = await ctx.read();
+    assert.equal(pendingState.adl?.incident?.status, 'pending');
+    assert.equal(pendingState.adl?.incident?.reduced, '10');
+    assert.equal(pendingState.adl?.incident?.batches, 1);
+    assert.equal(pendingState.adl?.incident?.currentBatchQty, '10');
+    assert.equal(ctx.orders.length, 4);
+    const db = new DatabaseSync(join(ctx.dir, 'crossex-koru.sqlite'));
+    const rawLedger = JSON.parse(String(db.prepare('SELECT payload FROM ledger').get()!.payload)) as Ledger;
+    db.close();
+    assert.equal(rebalanceAbsentAfter(rawLedger), null);
+    ctx.restart();
+    await ctx.tick(3000);
+    await ctx.poll();
+    const after = await ctx.read();
+    assert.equal(after.adl?.enabled, false);
+    assert.equal(after.rebalance?.pending, null);
+    assert.equal(after.adl?.incident?.status, 'review');
+    assert.equal(after.adl?.incident?.reduced, '20');
+    assert.equal(after.adl?.incident?.batches, 2);
+    assert.equal(after.adl?.incident?.stopReason, 'manual-reconcile');
+    assert.equal(ctx.orders.length, 4);
+  });
+
+  // 6) 兼容旧 SQLite 账本（缺 adlBatch / orderType / batchesDone 字段）重启核清
+  await runScenario('legacy-ledger', async ctx => {
+    ctx.setUnknown(1);
+    ctx.nowRef.v += 1000;
+    ctx.events.push({ id: '909', symbol: pair.legA.symbol, side: 'SELL', created: ctx.nowRef.v - 10, at: ctx.nowRef.v, filled: '10' });
+    ctx.a.positions.GATE = '15';
+    await ctx.poll();
+    await ctx.tick();
+    const db = new DatabaseSync(join(ctx.dir, 'crossex-koru.sqlite'));
+    const raw = JSON.parse(String(db.prepare('SELECT payload FROM ledger').get()!.payload)) as Ledger;
+    delete raw.rebalance!.pending!.adlBatch;
+    delete raw.adl!.batchesDone;
+    delete raw.adl!.reducedTotal;
+    delete raw.adl!.incident!.orderType;
+    delete raw.adl!.incident!.batches;
+    delete raw.adl!.incident!.maxBatches;
+    db.prepare('UPDATE ledger SET payload=?').run(JSON.stringify(raw));
+    db.close();
+    ctx.restart();
+    await ctx.reconcile();
+    const after = await ctx.read();
+    assert.equal(after.rebalance?.pending, null);
+    assert.equal(after.adl?.incident?.status, 'review');
+    assert.equal(after.adl?.incident?.reduced, '10');
+    assert.equal(after.adl?.incident?.batches, 1);
+    assert.equal(after.adl?.enabled, false);
+  });
 });

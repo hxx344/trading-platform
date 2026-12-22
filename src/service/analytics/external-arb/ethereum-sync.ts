@@ -377,6 +377,36 @@ async function fetchExplorerAction(
   throw rateLimitError ?? lastError;
 }
 
+function lpManagerOf(to: string, transfers: readonly RawTokenTransfer[]): string | null {
+  if (to === ETH_ARB_CONTRACTS.uniV4PosManager || to === ETH_ARB_CONTRACTS.uniV4PoolManager
+    || transfers.some(e => e.from === ETH_ARB_CONTRACTS.uniV4PoolManager || e.to === ETH_ARB_CONTRACTS.uniV4PoolManager)) {
+    return ETH_ARB_CONTRACTS.uniV4PosManager;
+  }
+  return to === ETH_ARB_CONTRACTS.uniV3PosManager || to === ETH_ARB_CONTRACTS.pancakeV3PosManager ? to : null;
+}
+
+type LpHoldingEvent = { blockNumber: number; manager: string } & (
+  | { direction: 1 | -1; tokenID: string }
+  | { direction: 0; hash: string }
+);
+
+function includeLpChangesWhileHeld(events: LpHoldingEvent[], included: Set<string>): void {
+  // 同块没有逐笔先后证据，先计入收到的 NFT，最后再移除转出的 NFT，避免遗漏可能的成本变动。
+  events.sort((a, b) => a.blockNumber - b.blockNumber || b.direction - a.direction);
+  const held = new Map<string, Set<string>>();
+  for (const event of events) {
+    const ids = held.get(event.manager);
+    if (event.direction === 0) {
+      if (ids?.size) included.add(event.hash);
+    } else if (event.direction === 1) {
+      if (ids) ids.add(event.tokenID);
+      else held.set(event.manager, new Set([event.tokenID]));
+    } else {
+      ids?.delete(event.tokenID);
+    }
+  }
+}
+
 export function classifyAndBuildOnchainTxs(input: {
   walletAddress: string;
   tokenTransfers: readonly RawTokenTransfer[];
@@ -404,17 +434,10 @@ export function classifyAndBuildOnchainTxs(input: {
     txByHash.set(tx.hash, tx);
   }
   const nftsByHash = new Map<string, RawNftTransfer[]>();
-  const hashesByNftKey = new Map<string, Set<string>>();
   for (const nft of input.nftTransfers) {
     const list = nftsByHash.get(nft.hash) ?? [];
     list.push(nft);
     nftsByHash.set(nft.hash, list);
-    if (LP_NFT_CONTRACTS.has(nft.contractAddress)) {
-      const key = `${nft.contractAddress}:${nft.tokenID}`;
-      const set = hashesByNftKey.get(key) ?? new Set<string>();
-      set.add(nft.hash);
-      hashesByNftKey.set(key, set);
-    }
   }
 
   // 第一遍：找出直接触碰核心生态代币（apxUSD/apyUSD/sUSDat/PT/YT/Curve LP）的交易哈希及关联 LP NFT tokenId
@@ -458,42 +481,35 @@ export function classifyAndBuildOnchainTxs(input: {
   const hasPrior = Boolean(input.priorHasHistory);
   if (coreHashes.size === 0 && !hasPrior && coreNftKeys.size === 0) return [];
 
-  // 第二遍：扩展关联交易集合——纳入同 tokenId 的单边 USDC 建仓/撤出交易，以及核心活跃期间（或已有历史钱包的增量批次）内的相关协议交易
+  // 第二遍：活跃期内还可能发现单边稳定币建仓。先收齐 NFT 编号，再关联同一批次的后续变动。
   const includedHashes = new Set<string>(coreHashes);
-  for (const key of coreNftKeys) {
-    for (const h of hashesByNftKey.get(key) ?? []) {
-      includedHashes.add(h);
-    }
-  }
+  const lpEvents: LpHoldingEvent[] = [];
   const marginSec = 3 * 86_400;
-  const isTrackedProtocolTx = (to: string, list: readonly RawTokenTransfer[]): boolean => (
-    to === ETH_ARB_CONTRACTS.uniV4PosManager
-    || to === ETH_ARB_CONTRACTS.uniV4PoolManager
-    || to === ETH_ARB_CONTRACTS.uniV3PosManager
-    || to === ETH_ARB_CONTRACTS.pancakeV3PosManager
-    || to === ETH_ARB_CONTRACTS.curveApxUsdcPool
+  const isOtherTrackedProtocolTx = (to: string, list: readonly RawTokenTransfer[]): boolean => (
+    to === ETH_ARB_CONTRACTS.curveApxUsdcPool
     || to === ETH_ARB_CONTRACTS.curveApyApxPool
     || to === ETH_ARB_CONTRACTS.unlockReceipt
     || to === ETH_ARB_CONTRACTS.merklDistributor
     || to === ETH_ARB_CONTRACTS.ccipRouter
     || MORPHO_CONTRACTS.has(to)
     || to === ETH_ARB_CONTRACTS.pendleRouterV4
-    || list.some(e => (
-      e.from === ETH_ARB_CONTRACTS.uniV4PoolManager
-      || e.to === ETH_ARB_CONTRACTS.uniV4PoolManager
-      || MORPHO_CONTRACTS.has(e.from)
-      || MORPHO_CONTRACTS.has(e.to)
-    ))
+    || list.some(e => MORPHO_CONTRACTS.has(e.from) || MORPHO_CONTRACTS.has(e.to))
   );
 
   for (const [hash, list] of tokensByHash.entries()) {
     if (includedHashes.has(hash)) continue;
     const ts = list[0]?.timeStamp ?? 0;
     const inCoreWindow = coreHashes.size > 0 && ts >= minCoreTs - marginSec && ts <= maxCoreTs + marginSec;
-    if (!hasPrior && !inCoreWindow) continue;
     const tx = txByHash.get(hash);
     const to = tx?.to ?? '';
-    if (isTrackedProtocolTx(to, list)) {
+    const manager = lpManagerOf(to, list);
+    if (!hasPrior && !inCoreWindow) {
+      if (manager && !nftsByHash.get(hash)?.some(n => LP_NFT_CONTRACTS.has(n.contractAddress))) {
+        lpEvents.push({ blockNumber: tx?.blockNumber ?? list[0]!.blockNumber, manager, direction: 0, hash });
+      }
+      continue;
+    }
+    if (manager || isOtherTrackedProtocolTx(to, list)) {
       includedHashes.add(hash);
       for (const nft of nftsByHash.get(hash) ?? []) {
         if (LP_NFT_CONTRACTS.has(nft.contractAddress)) {
@@ -507,6 +523,16 @@ export function classifyAndBuildOnchainTxs(input: {
       }
     }
   }
+  for (const nft of input.nftTransfers) {
+    const { contractAddress: manager, tokenID, blockNumber } = nft;
+    if (!coreNftKeys.has(`${manager}:${tokenID}`)) continue;
+    includedHashes.add(nft.hash);
+    if (hasPrior || manager === ETH_ARB_CONTRACTS.unlockReceipt || nft.from === nft.to) continue;
+    if (nft.to === wallet) lpEvents.push({ manager, tokenID, blockNumber, direction: 1 });
+    else if (nft.from === wallet) lpEvents.push({ manager, tokenID, blockNumber, direction: -1 });
+  }
+  includeLpChangesWhileHeld(lpEvents, includedHashes);
+
   // 无代币转账的 CCIP 调用和协议失败调用也可能消耗 Gas，沿用相同的钱包历史和活跃期门槛。
   for (const tx of input.normalTxs) {
     if (includedHashes.has(tx.hash)) continue;
@@ -542,6 +568,7 @@ export function classifyAndBuildOnchainTxs(input: {
     const nfts = nftsByHash.get(hash) ?? [];
     const lpTransfers = nfts.filter(n => LP_NFT_CONTRACTS.has(n.contractAddress) && n.contractAddress !== ETH_ARB_CONTRACTS.unlockReceipt);
     const to = tx?.to ?? '';
+    const manager = lpManagerOf(to, list);
     const blockNumber = tx?.blockNumber ?? list[0]?.blockNumber ?? 0;
     const tsSec = tx?.timeStamp ?? list[0]?.timeStamp ?? 0;
     const tsMs = tsSec * 1000;
@@ -598,9 +625,7 @@ export function classifyAndBuildOnchainTxs(input: {
       const incoming = deltas.some(v => v > 0), outgoing = deltas.some(v => v < 0);
       action = incoming === outgoing ? 'bridge_call' : incoming ? 'bridge_in' : 'bridge_out';
     } else if (
-      to === ETH_ARB_CONTRACTS.uniV4PosManager
-      || to === ETH_ARB_CONTRACTS.uniV4PoolManager
-      || list.some(e => e.from === ETH_ARB_CONTRACTS.uniV4PoolManager || e.to === ETH_ARB_CONTRACTS.uniV4PoolManager)
+      manager === ETH_ARB_CONTRACTS.uniV4PosManager
       || nfts.some(n => n.contractAddress === ETH_ARB_CONTRACTS.uniV4PosManager)
     ) {
       protocol = 'uniswap_v4';
@@ -618,7 +643,7 @@ export function classifyAndBuildOnchainTxs(input: {
                 ? 'swap'
                 : 'lp_modify';
     } else if (
-      to === ETH_ARB_CONTRACTS.uniV3PosManager
+      manager === ETH_ARB_CONTRACTS.uniV3PosManager
       || nfts.some(n => n.contractAddress === ETH_ARB_CONTRACTS.uniV3PosManager)
     ) {
       protocol = 'uniswap_v3';
@@ -630,7 +655,7 @@ export function classifyAndBuildOnchainTxs(input: {
           ? 'lp_remove'
           : 'lp_modify';
     } else if (
-      to === ETH_ARB_CONTRACTS.pancakeV3PosManager
+      manager === ETH_ARB_CONTRACTS.pancakeV3PosManager
       || nfts.some(n => n.contractAddress === ETH_ARB_CONTRACTS.pancakeV3PosManager)
     ) {
       protocol = 'pancake_v3';

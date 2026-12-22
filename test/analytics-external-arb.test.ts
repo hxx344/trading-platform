@@ -2324,6 +2324,51 @@ test('#270 STRC 资金费以发生时的账户持仓判定，跨窗口、部分�
   assert.equal(report('90d').summary.netPnlUsd, null);
 });
 
+test('#271 首次整批同步保留 NFT 持有期间的无仓号变动，过滤无关转账', async t => {
+  const { uniV4PosManager: v4, uniV3PosManager: v3, pancakeV3PosManager: pancake, uniV4PoolManager: pool,
+    usdc, apxUsd, cowSettlement, morphoBlue } = ETH_ARB_CONTRACTS;
+  const wallet = SYNTH_WALLET_A, zero = '0x' + '0'.repeat(40);
+  for (const [manager, change, depositApx] of [[v4, -200, true], [v4, 0, true], [v3, 200, true], [pancake, -200, false]] as const) {
+    const dir = makeTmpDir(), store = new ExternalArbStore(join(dir, EXTERNAL_ARB_DB_FILE));
+    t.after(() => { store.close(); rmSync(dir, { recursive: true, force: true }); });
+    const tokentx: unknown[] = [], txlist: unknown[] = [], tokennfttx: unknown[] = [];
+    const add = (hash: string, days: number, to: string, amount: number, apx = 0, tokenID?: string) => {
+      const common = { hash, blockNumber: String(100 - days), timeStamp: String((NOW_MS - days * DAY_MS) / 1000) };
+      txlist.push({ ...common, from: wallet, to, gasUsed: '0', gasPrice: '0', isError: '0' });
+      for (const [contractAddress, tokenSymbol, decimals, qty] of [[usdc, 'USDC', 6, amount], [apxUsd, 'apxUSD', 18, apx]] as const) {
+        if (!qty) continue;
+        const counterparty = to === v4 ? pool : to;
+        tokentx.push({ ...common, contractAddress, tokenSymbol, tokenDecimal: String(decimals), value: wei(Math.abs(qty), decimals),
+          from: qty < 0 ? wallet : counterparty, to: qty < 0 ? counterparty : wallet });
+      }
+      if (tokenID) tokennfttx.push({ ...common, contractAddress: to, tokenID,
+        from: amount < 0 ? zero : wallet, to: amount < 0 ? wallet : zero });
+    };
+    add('0xbefore', 20, manager, -100);
+    add('0xbuy', 15, cowSettlement, -1, 1);
+    add('0xmint', 14, manager, -1000, depositApx ? -1 : 0, '1');
+    add('0xother', 10, manager === v4 ? v3 : v4, -100);
+    if (change) add('0xchange', 9, manager, change);
+    add('0xloan', 8, morphoBlue, 100);
+    add('0xunrelated', 7, manager, -100, 0, '99');
+    add('0xburn', 2, manager, 1100, 0, '1');
+    add('0xafter', 1, manager, 100);
+    const rows: Record<string, unknown[]> = { tokentx, txlist, tokennfttx };
+    await syncEthereumAddress({
+      store, address: wallet, dedupKeys: EMPTY_DEDUP, now: () => NOW_MS, spacingMs: 0,
+      fetcher: async url => jsonResp({ status: '1', message: 'OK', result: rows[new URL(String(url)).searchParams.get('action')!] }),
+    });
+    const report = buildExternalArbReport({ store, storeError: null, range: '7d', nowMs: NOW_MS,
+      inProgress: false, lastRunAt: NOW_MS, globalCooldownUntil: 0, discoveredSources: [], dedupKeys: EMPTY_DEDUP }).report;
+    const lp = report.apyxOnchainArb.onchainProtocols[0]!;
+    assert.equal(lp.matchedRealizedUsd, change ? null : 99);
+    assert.equal(report.apyxOnchainArb.summary.dataQuality, change ? 'partial' : 'complete');
+    assert.equal(report.warnings.some(w => /LP.*成本待核/.test(w)), Boolean(change));
+    assert.deepEqual(store.queryOnchainTxsUpTo(NOW_MS).map(tx => tx.txHash),
+      ['0xbuy', '0xmint', ...(change ? ['0xchange'] : []), '0xburn']);
+  }
+});
+
 test('#271 从链上转账重算 NFT 成本，混合代币退出和缺少仓号的窗口外追加、撤出均待核', t => {
   const dir = makeTmpDir(), store = new ExternalArbStore(join(dir, EXTERNAL_ARB_DB_FILE));
   t.after(() => { store.close(); rmSync(dir, { recursive: true, force: true }); });

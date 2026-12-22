@@ -21,6 +21,7 @@ export type MakerLink = Awaited<ReturnType<Open>> & {
     samples: Map<string, Map<string, FillSample>>;
     trades: Map<string, PendingEvidence['pendingTrades']>;
     tradeRechecks: Map<string, number>;
+    cancelStarts: Map<string, number>;
     fillTimes?: Partial<Record<LegacyVenue, number>>;
     repairedAtDone?: string;
   };
@@ -359,6 +360,13 @@ function limitIdleBalance(link: MakerLink, value: string, at: number, now = Date
   link.idleAvailable = { at: Math.max(at, link.idleAvailable?.at ?? 0), value: D.min(prev, value).toFixed() };
 }
 
+function terminalEchoTime(known: Order, past: Order, history: MakerLink['recent'], now: number) {
+  const sent = history?.tradeRechecks.get(known.text) ?? 0;
+  const cancel = known.status === 'CANCELLED' ? history?.cancelStarts.get(known.text) ?? 0 : 0;
+  return past.at >= Math.max(known.at - FULL_FILL_TIME_SKEW_MS, sent - 1000, cancel - 1000) &&
+    past.at <= Math.max(known.at, now) + 1000;
+}
+
 function isHarmlessIdlePush(link: MakerLink, channel: string, row: Row, at: number, now = Date.now()): boolean {
   const v = link.verified;
   if (!v || row.attribute === 'ADL' || !cleanMakerFields(row)) return false;
@@ -430,7 +438,7 @@ function isHarmlessIdlePush(link: MakerLink, channel: string, row: Row, at: numb
       }
       const past = pushedOrder(row, watch);
       return cleanMakerReport(past) && past.terminal && sameTerminal(past, known) &&
-        past.at >= known.at - FULL_FILL_TIME_SKEW_MS && past.at <= Math.max(known.at, now) + 1000;
+        terminalEchoTime(known, past, link.recent, now);
     } catch {
       return false;
     }
@@ -441,12 +449,15 @@ function isHarmlessIdlePush(link: MakerLink, channel: string, row: Row, at: numb
 // A trade cannot straddle an earlier cumulative fill. Equal exchange
 // timestamps do not establish trade order. Market hedges have no price cap.
 function coveredByOrder(order: Order, trades: PendingEvidence['pendingTrades'], sentAt: number,
-  samples: Map<string, FillSample> | undefined) {
+  samples: Map<string, FillSample> | undefined, liveIncrement = false) {
   const maker = order.venue === 'GATE' && order.side === 'BUY' && order.tif === 'POC' && order.orderType !== 'MARKET';
   const market = order.venue === 'BINANCE' && order.side === 'SELL' && order.tif === 'IOC' && order.orderType === 'MARKET';
-  if ((!maker && !market) || order.reduceOnly || !order.terminal || !order.average || order.at < sentAt - 1000 ||
-      !((order.status === 'FILLED' && new D(order.filled).eq(order.qty)) ||
-        (maker && order.status === 'CANCELLED' && new D(order.filled).lt(order.qty)))) return false;
+  if ((!maker && !market) || order.reduceOnly || !order.average || order.at < sentAt - 1000) return false;
+  const filled = new D(order.filled);
+  if (liveIncrement) {
+    if (!maker || order.terminal || order.status !== 'PARTIALLY_FILLED' || !filled.gt(0) || !filled.lt(order.qty)) return false;
+  } else if (!order.terminal || !((order.status === 'FILLED' && filled.eq(order.qty)) ||
+      (order.status === 'CANCELLED' && (maker ? filled.lt(order.qty) : filled.eq(order.qty))))) return false;
   const lastTrade = order.at + (order.status === 'FILLED' ? FULL_FILL_TIME_SKEW_MS : 0);
   const rows = [];
   for (const trade of Object.values(trades)) {
@@ -510,8 +521,8 @@ export function makerState(link: MakerLink, book: Book, initialBase: Account, si
   const checkLate = usesKoruOpenRecovery(plan) && splitKoruOpen(plan);
   const splitOpen = splitOpenPlan(plan);
   let fault: PushFault | undefined, assetNotice: AssetNotice | undefined;
-  let protocolVeto = '', recovered = false, keepReadLimit = false;
-  const cancelStarts = new Map<string, number>();
+  let protocolVeto = '', tradeVeto = '', recovered = false, keepReadLimit = false;
+  const cancelStarts = new Map(link.recent?.cancelStarts);
   const cancellations = new Map<string, Order>();
   // Keep source times attached to the quantities they actually described.
   // A later trade ID or repeated fill must not date an earlier increment.
@@ -520,6 +531,7 @@ export function makerState(link: MakerLink, book: Book, initialBase: Account, si
   const fillTimes = { ...link.recent?.fillTimes };
   const afterRepair = checkLate && link.recent?.repairedAtDone === book.state.job!.done;
   let repairedAtDone = afterRepair ? book.state.job!.done : undefined;
+  let leadingPartial: string | undefined;
   function observeCumulative(order: Order) {
     const pending = order.text === book.state.job?.pending?.text && order.id === book.evidence.pendingId;
     // The ledger releases the pending ID before the hedge and final audit.
@@ -529,6 +541,18 @@ export function makerState(link: MakerLink, book: Book, initialBase: Account, si
     const cumulative = samplesByMaker.get(order.text) ?? new Map<string, FillSample>();
     samplesByMaker.set(order.text, cumulative);
     const qty = new D(order.filled);
+    // A trade can precede its first cumulative report. A strictly older,
+    // same-price live prefix below that trade was never credited as a
+    // separate fill. Keep it subject to the normal lag/regression checks.
+    if (pending && leadingPartial === order.text && !order.terminal && qty.gt(0) && !book.state.pendingOrderRegressed &&
+        !tradeRechecks.has(order.text) && cleanMakerReport(order) && book.state.pendingAt && order.at >= book.state.pendingAt - 1000) {
+      const trades = Object.values(book.evidence.pendingTrades);
+      const [first] = trades;
+      if (trades.length === 1 && first.orderId === order.id && first.at && order.at < first.at &&
+          first.filled && qty.lt(first.filled) && first.tradePrice && sameDecimal(order.average, first.tradePrice) &&
+          [...cumulative].every(([q, sample]) => q === '0' || (q === first.filled &&
+            sample.first >= first.at! && sameDecimal(sample.average, first.tradePrice!)))) return;
+    }
     const sample = cumulative.get(order.filled);
     const incompatible = sample && !sameDecimal(sample.average, order.average);
     const reversed = [...cumulative].some(([filled, seen]) =>
@@ -597,11 +621,15 @@ export function makerState(link: MakerLink, book: Book, initialBase: Account, si
     const updated = makerBase(a)?.positionUpdates;
     return venues.some(v => (updated?.[v] ?? 0) < (fillTimes[v] ?? 0));
   }
-  function laggingQuantities(a: Account) {
+  function laggingQuantities(a: Account, duringHedge = false) {
     const different = venues.filter(v => !new D(a.positions[v]).eq(book.state.owned[v]));
-    const updated = makerBase(a)?.positionUpdates;
-    return different.length > 0 && different.every(v => validIdentity(a, v) &&
-      (updated?.[v] ?? Infinity) < (fillTimes[v] ?? 0)) && Object.entries(a.positionsBySymbol ?? {}).every(([symbol, qty]) =>
+    const updates = makerBase(a)?.positionUpdates;
+    return different.length > 0 && different.every(v => {
+      const at = updates?.[v], fill = fillTimes[v];
+      // During the hedge, a partial position may share a millisecond with
+      // its final fill. It can only consume a read, never authorize a send.
+      return validIdentity(a, v) && at && fill && (at < fill || (duringHedge && at === fill));
+    }) && Object.entries(a.positionsBySymbol ?? {}).every(([symbol, qty]) =>
       new D(qty).isZero() || venues.some(v => symbol === legacyKoruSymbol(v) && new D(qty).eq(a.positions[v])));
   }
   const initialLag = checkLate && positionLag(initialBase);
@@ -695,7 +723,7 @@ export function makerState(link: MakerLink, book: Book, initialBase: Account, si
   };
   const aliases = new Set<string>();
   const fills = new Map(link.recent?.trades);
-  const history = { trades: fills, samples: samplesByMaker, tradeRechecks };
+  const history = { trades: fills, samples: samplesByMaker, tradeRechecks, cancelStarts };
   const settledOrders = new Map<string, Order>();
   link.remember = (order, trades) => {
     fills.set(order.text, { ...trades });
@@ -759,6 +787,7 @@ export function makerState(link: MakerLink, book: Book, initialBase: Account, si
       if (!legacyPair) { assetDisabled = true; return false; }
       throw new Error();
     }
+    if (checkLate && row.attribute === 'ADL') rejectPosition(venue, '持仓推送标记为 ADL');
     const qty = decimal(row.position_qty);
     const direction = venue === 'GATE' ? 1 : -1;
     const sign = direction * batchDirection;
@@ -930,8 +959,11 @@ export function makerState(link: MakerLink, book: Book, initialBase: Account, si
               // A terminal echo can have a later publication time. Do not
               // move the endpoint of a settled partial fill to that time.
               if (past.terminal && sameTerminal(past, known) && (!checkLate || cleanMakerReport(past)) &&
-                  (past.at <= known.at || (past.at <= known.at + FULL_FILL_TIME_SKEW_MS && past.at <= maxSkewAt))) return false;
-              observeReport(past);
+                  past.at <= known.at + FULL_FILL_TIME_SKEW_MS && past.at <= maxSkewAt &&
+                  (!checkLate || terminalEchoTime(known, past, history, Date.now()))) {
+                if (past.at < known.at) observeReport(past);
+                if (!external && (!checkLate || !protocolVeto)) return false;
+              } else observeReport(past);
               // A smaller cumulative fill can still be newer than an
               // earlier execution. Route that contradiction to lost() so
               // the *current* live maker is withdrawn immediately.
@@ -964,9 +996,11 @@ export function makerState(link: MakerLink, book: Book, initialBase: Account, si
         if (conflict || !cleanMakerFields(row) || !fact?.tradeId || !fact.orderId || fact.orderId !== watch.orderId ||
             row.side !== watch.intent.side || row.attribute === 'ADL' || !fact.tradePrice ||
             !fact.filled || !new D(fact.filled).gt(0) || !fact.at || fact.at > Date.now() + 1000) {
-          protocolVeto ||= watch.intent.venue + ' 逐笔成交身份、数量、价格或时间异常';
-          if (row.attribute === 'ADL') external ||= protocolVeto;
+          tradeVeto ||= watch.intent.venue + ' 逐笔成交身份、数量、价格或时间异常';
+          protocolVeto ||= tradeVeto;
           if (tradeRechecks.has(watch.intent.text)) watch.record([{ conflict: true }]);
+        } else if (slot === 'pending' && !priorGate.pendingPositive && new D(fact.filled).lt(watch.intent.qty)) {
+          leadingPartial = watch.intent.text;
         }
       }
       return true; // The ledger owns all live trade IDs until terminal settlement.
@@ -1109,14 +1143,14 @@ export function makerState(link: MakerLink, book: Book, initialBase: Account, si
           // A partial frame can restrict available funds even when it cannot
           // fund an order. Retain a lower bound on costs across REST refreshes.
           assetOnly = !currentMaker && fresh(time);
-          if (assetOnly || assetDisabled || fault || !available || !equity || !im || !mm ||
+          if (assetOnly || assetDisabled || fault || !available || !equity || !im || !mm || mm.gt(base.maintenanceMargin ?? 0) ||
               ['coin', 'exchange_type', 'price', 'liability', 'borrowing_initial_margin', 'borrowing_maintenance_margin', 'available_balance', 'equity']
                 .some(key => row[key] == null)) {
             let cap = new D(base.available);
             if (im) cap = cap.minus(D.max(0, im.minus(base.initialMargin)));
             if (equity) cap = D.min(cap.minus(D.max(0, new D(base.equity).minus(equity))), equity.minus(im ?? 0));
             if (available) cap = D.min(cap, available);
-            if (assetOnly && mm) cap = D.min(cap, (equity ?? new D(base.equity)).minus(mm),
+            if (mm) cap = D.min(cap, (equity ?? new D(base.equity)).minus(mm),
               cap.minus(D.max(0, mm.minus(base.maintenanceMargin ?? 0))));
             for (const debit of debits) if (time <= debit.at) cap = cap.minus(debit.cost);
             keepReadLimit = true;
@@ -1457,6 +1491,15 @@ export function makerState(link: MakerLink, book: Book, initialBase: Account, si
       const prior = cancellations.get(text) ?? reports.get(text)?.order;
       return prior?.terminal && prior.status === 'CANCELLED' && prior.filled === '0' ? prior.at : undefined;
     },
+    laggingCancelCopy(order: Order) {
+      const latest = cancellations.get(order.text), at = cancelStarts.get(order.text);
+      if (!checkLate || !latest || !at || !link.ws.alive || streamDisabled || protocolVeto || external ||
+          changedPosition || terminalDispute || !order.terminal || !sameTerminal(order, latest) ||
+          !cleanMakerReport(order) || !cleanMakerReport(latest) || !fresh(latest.at) || order.at >= latest.at ||
+          order.at < at - 1000 || !terminalEchoTime(latest, order, history, Date.now())) return false;
+      validateReport(book, latest);
+      return true;
+    },
     hasNewerCancel(order: Order) {
       const prior = cancellations.get(order.text) ?? reports.get(order.text)?.order;
       return Boolean(prior && prior.status === 'CANCELLED' && order.at > prior.at);
@@ -1468,6 +1511,7 @@ export function makerState(link: MakerLink, book: Book, initialBase: Account, si
     get invalidStream() { return streamDisabled || !!fault; },
     get pushFault() { return fault; },
     get pendingAssets() { return primaryPending || !!link.assetFeed?.pending.size; },
+    get pendingPrimary() { return primaryPending; },
     acceptIdleRead(before: number | undefined) {
       if (before === revision) primaryPending = false;
     },
@@ -1478,14 +1522,19 @@ export function makerState(link: MakerLink, book: Book, initialBase: Account, si
         !terminalDispute && !external && !changedPosition && !blockedByRead && !invalidIdentity &&
         !uncertainOrigin && lastOtherPush <= since && (!fault || !!fault.late);
     },
-    requireSettledTrades(order: Order, sentAt: number) {
-      const trades = order.text === book.state.job?.pending?.text ? book.evidence.pendingTrades : fills.get(order.text) ?? {};
-      if (!coveredByOrder(order, trades, sentAt, samplesByMaker.get(order.text))) {
+    requireFillTrades(order: Order, sentAt: number) {
+      if (tradeVeto) throw conflict(tradeVeto);
+      const pending = order.text === book.state.job?.pending?.text;
+      const trades = pending ? book.evidence.pendingTrades : fills.get(order.text) ?? {};
+      const live = !order.terminal && pending && order.id === book.evidence.pendingId &&
+        new D(order.filled).eq(book.state.job!.makerFilled!);
+      if (live && !Object.keys(trades).length) return;
+      if (!coveredByOrder(order, trades, sentAt, samplesByMaker.get(order.text), live)) {
         throw conflict(order.venue + ' 逐笔与原单时间、分段成交或成交均价不符');
       }
       // Keep checking through settlement, including new trades received
       // while Binance is acknowledging this hedge or a later slice.
-      tradeRechecks.set(order.text, sentAt);
+      if (!live) tradeRechecks.set(order.text, sentAt);
     },
     canRecheckHedge(id: string, raw?: Account) {
       const proof = fault?.late;
@@ -1493,7 +1542,6 @@ export function makerState(link: MakerLink, book: Book, initialBase: Account, si
           blockedByRead || changedPosition || external || uncertainOrigin ||
           (fault && !(proof && 'lookupId' in proof && proof.partial && proof.lookupId === id))) return false;
       if (!raw) return true;
-      if (positionLag(raw)) return false;
       const snapshot = makerBase(raw);
       return venues.every(v => {
         const live = positions.get(v);
@@ -1665,7 +1713,10 @@ export function makerState(link: MakerLink, book: Book, initialBase: Account, si
       revision++;
     },
     guard(recheckingHedge = false) {
-      if (initialLag || ((recovered || afterRepair) && invalidIdentity)) throw conflict('复查后持仓身份或交易所时间无效，禁止自动继续');
+      if (tradeVeto) throw conflict(tradeVeto);
+      if (initialLag || ((recovered || afterRepair || fillTimes.GATE || fillTimes.BINANCE) && invalidIdentity)) {
+        throw conflict('复查后持仓身份或交易所时间无效，禁止自动继续');
+      }
       if ((recheckingHedge || recovered || afterRepair) && protocolVeto) throw conflict(protocolVeto + '，禁止自动继续');
       for (const id of aliases) {
         if (id !== book.evidence.pendingId && id !== book.iocEvidence?.pendingId &&
@@ -1732,11 +1783,12 @@ export function makerState(link: MakerLink, book: Book, initialBase: Account, si
       if (checkLate) {
         // The next batch recognises at most the ledger's recent 20 rows.
         // Never carry samples into a different job, binding or private UID.
-        const keep = new Set(book.state.job?.lastOrders.filter(o => new D(o.filled).gt(0)).map(o => o.text));
+        const keep = new Set(book.state.job?.lastOrders.map(o => o.text));
         link.recent = {
           samples: new Map([...samplesByMaker].filter(([text]) => keep.has(text))),
           trades: new Map([...fills].filter(([text]) => keep.has(text))),
           tradeRechecks: new Map([...tradeRechecks].filter(([text]) => keep.has(text))),
+          cancelStarts: new Map([...cancelStarts].filter(([text]) => keep.has(text))),
           fillTimes,
           repairedAtDone,
         };

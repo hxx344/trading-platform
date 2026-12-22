@@ -980,8 +980,10 @@ export async function executeMaker(rt: Runtime, initialPrice: Pricing, initialGu
       missing = inspectAsset(acc, stage);
       // A valid single-USDT notification tightens the available amount
       // directly. A pooled account instead advances its own feed version.
-      if (!missing && auditAssets && version !== undefined && fast && version !== fast.revision &&
-          fast.canRefreshAssets(version) && verifiedAssets(acc) && completeOpenOrderList(acc.openOrders)) {
+      // liveAccount passes through a proven stale settled-order list to
+      // retain its risk limits, then discards it on the list's own budget.
+      if (!missing && !acc.openOrders.length && auditAssets && version !== undefined && fast?.pendingPrimary && version !== fast.revision &&
+          verifiedAssets(acc) && completeOpenOrderList(acc.openOrders)) {
         missing = stage + '时，单一 USDT 资产已更新';
         changed = true;
       }
@@ -1006,7 +1008,14 @@ export async function executeMaker(rt: Runtime, initialPrice: Pricing, initialGu
         if (acc.openOrders.length || strict || interrupted()) throw conflict(missing);
         requireOwned(book.state, acc, now());
       }
-      if (!missing && auditAssets && !recoveryVeto && fast?.positionLag(acc)) return 'refresh-positions';
+      if (!missing && !acc.openOrders.length && auditAssets && !recoveryVeto) {
+        // Every supplemental read must independently prove a lagging
+        // quantity. A newer shortfall is a veto even if the next GET agrees.
+        if ((strict || refreshing) && !(betweenFills(acc.positions, start, book.state.owned) && fast?.laggingQuantities(acc))) {
+          requireOwned(book.state, acc, now());
+        }
+        if (fast?.positionLag(acc)) return 'refresh-positions';
+      }
     }, start, settledInBatch, () => {
       if (refreshing) requireRefresh();
       return fast?.debitCount;
@@ -1479,7 +1488,7 @@ export async function executeMaker(rt: Runtime, initialPrice: Pricing, initialGu
         throw conflict('对冲补读期间新增成交尚未由同号满成终态核清');
       }
       verifiedHedgeGroup(gate);
-      fast.requireSettledTrades(gate, s.pendingAt);
+      fast.requireFillTrades(gate, s.pendingAt);
     }
     function requireHedgeRecheck(sending?: string) {
       requireWindow();
@@ -1503,14 +1512,14 @@ export async function executeMaker(rt: Runtime, initialPrice: Pricing, initialGu
       fast?.guard(true);
       // The last fill can win the cancellation race. Keep checking the
       // settled maker's earlier cumulative fills throughout the repair.
-      if (recovering) fast!.requireSettledTrades(recovering, placedAt);
+      if (recovering) fast!.requireFillTrades(recovering, placedAt);
       if (needsLookup()) {
         requireCoveredTrades(s);
         return true;
       }
       // A first trade can also be delayed until after this maker settles.
       if (!recovering && verified?.terminal && verified.status === 'FILLED') {
-        fast?.requireSettledTrades(verified, s.pendingAt ?? placedAt);
+        fast?.requireFillTrades(verified, s.pendingAt ?? placedAt);
       }
       return false;
     }
@@ -1582,14 +1591,33 @@ export async function executeMaker(rt: Runtime, initialPrice: Pricing, initialGu
             if (hedgeRechecks && (acc.openOrders.length || !completeOpenOrderList(acc.openOrders))) {
               throw conflict('对冲补读未核实完整空挂单列表');
             }
-            const issue = inspectAsset(acc, '对冲核仓');
+            if (auditAssets && hedgeRechecks &&
+                !(betweenFills(acc.positions, orderBase.positions, book.state.owned) && fast?.laggingQuantities(acc, true))) {
+              requireOwned(book.state, acc, now());
+            }
+            const lagging = auditAssets && fast?.positionLag(acc);
+            const assetIssue = inspectAsset(acc, '对冲核仓');
             if (auditAssets && acc.openBlocked) throw conflict(acc.openBlocked);
+            if (lagging && !assetIssue && !hedgeRechecks && !recovering &&
+                book.state.job?.pending?.text === maker.text && new D(book.state.job.makerFilled!).lt(maker.qty)) {
+              // Start withdrawal immediately. The live-order loop retains
+              // the ID and handles cancellation races during position lag.
+              if (!withdrawing) withdraw('risk');
+              return 'refresh-positions';
+            }
+            const issue = assetIssue ?? (lagging ? '对冲核仓时持仓更新时间早于已确认成交或缺失' : undefined);
             if (issue) {
               // liveAccount has proved the only possible live row is this
               // maker. This snapshot may veto a retry, never authorize one.
               const partial = new D(book.state.job!.makerFilled!).lt(maker.qty);
               if (acc.openBlocked || (acc.openOrders.length && !partial)) throw conflict(issue);
               const snapshot = { ...acc, openOrders: [] };
+              if (lagging && completeOpenOrderList(acc.openOrders) &&
+                  betweenFills(acc.positions, orderBase.positions, book.state.owned) && fast?.laggingQuantities(acc)) {
+                requireCurrent(snapshot, now());
+                if (partial && !recovering) throw new DrainBeforeHedge(issue);
+                return 'refresh-positions';
+              }
               if (!partial || !observeAccount(snapshot)) requireOwned(book.state, snapshot, now());
               missing = issue;
             }
@@ -1738,8 +1766,9 @@ export async function executeMaker(rt: Runtime, initialPrice: Pricing, initialGu
             if (trackingError) throw trackingError;
             if (hedgeRechecks) requireHedgeRecheck(hedgeIntent.text);
             if (recovering) verifiedHedgeGroup(recovering);
-            if (auditAssets && !hedgeRechecks && verified?.status === 'FILLED') {
-              fast!.requireSettledTrades(verified, book.state.pendingAt ?? placedAt);
+            const gate = final ?? verified;
+            if (auditAssets && gate && new D(gate.filled).gt(0)) {
+              fast!.requireFillTrades(gate, book.state.pendingAt ?? placedAt);
             }
             fast?.guard();
             if (latest.version !== fast?.revision) throw conflict('对冲临发前专户状态已变化');
@@ -1784,7 +1813,7 @@ export async function executeMaker(rt: Runtime, initialPrice: Pricing, initialGu
           if (!new D(result.filled).eq(qty)) {
             throw conflict((marketHedge ? '市价对冲' : 'IOC') + ' 未足额成交，已停止追单，请核对残腿');
           }
-          if (auditAssets && result.status === 'FILLED') fast!.requireSettledTrades(result, hedgeSentAt);
+          if (auditAssets) fast!.requireFillTrades(result, hedgeSentAt);
           usedDepth = usedDepth.plus(qty);
           usedAt = Math.max(q.at, result.at, usedAt);
           if (!closing) {
@@ -1909,6 +1938,10 @@ export async function executeMaker(rt: Runtime, initialPrice: Pricing, initialGu
                 watchEvidence(book)?.record([{ conflict: true }]);
                 throw conflict('部分成交撤余期间原单终态不一致');
               }
+              // An older identical cancellation may only consume a lookup.
+              // Wait for the original ID to catch up before credit or hedge.
+              if (fast?.laggingCancelCopy(o)) throw new SupersededOpen();
+              verified = o;
               fast?.credit(o);
             },
             validateLagging(o) {
@@ -2130,7 +2163,7 @@ export async function executeMaker(rt: Runtime, initialPrice: Pricing, initialGu
       priorCancelAt();
       recordGateCapacity(final.filled, final.average);
       if (partialRead) await recoverPartial(final, partialRead);
-      if (auditAssets && new D(final.filled).gt(0)) fast!.requireSettledTrades(final, placedAt);
+      if (auditAssets && new D(final.filled).gt(0)) fast!.requireFillTrades(final, placedAt);
       if (!matched(book.state.owned, plan.short)) {
         throw conflict('存在未对冲零头或残腿，请使用一键平衡、继续等价差补对冲或到 CrossEx 处理后核对');
       }
@@ -2979,6 +3012,7 @@ export async function executeMaker(rt: Runtime, initialPrice: Pricing, initialGu
       // account GET, or on the WS-only path. Use the current limits as a
       // veto here. The next batch still needs a fresh account and market.
       fast.guard(true);
+      if (fast.pendingAssets) throw conflict('批末仍有未核实的专户资产更新');
       const restricted = fast.restrict(exitAccount);
       const risk = restricted.openBlocked ?? koruWaitRisk(link?.prices.snapshot(plan) ?? initialBasis,
         plan, restricted, current.done, current.startOwned);

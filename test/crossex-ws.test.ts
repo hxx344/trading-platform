@@ -58,7 +58,7 @@ async function exchange(t: TestContext, commits?: number[], extraOptions?: Parti
   const ids = { GATE: '10', BINANCE: '11', OKX: '12' };
   const hooks = {
     reply: undefined as undefined | Record<string, unknown>, beforeReject: (_payload: Row) => {},
-    beforePositions: async () => {}, onDepthRead: () => {}, onCapacity: () => {},
+    beforePositions: async () => {}, onDepthRead: () => {}, onCapacity: () => {}, beforeCapacity: async () => {},
     depthFailure: undefined as Response | undefined, capacityFailure: undefined as Response | undefined,
     restPosition: (row: Row): Row => row,
     restAssets: (row: Row): Row[] => [row], beforeAssetAck: () => {}, onAssetsSubscribed: () => {},
@@ -246,6 +246,7 @@ async function exchange(t: TestContext, commits?: number[], extraOptions?: Parti
       leverage_max: '2', maintenance_rate: '0.01', quick_cal_amount: '0' }] : [])] })));
     if (path === 'rule/open_capacity') {
       hooks.onCapacity();
+      await hooks.beforeCapacity();
       if (hooks.capacityFailure) return hooks.capacityFailure;
       if (flags.capacityFail) return new Response('unavailable', { status: 503 });
       return json(flags.capacity
@@ -9286,9 +9287,9 @@ test('残腿落账后立即补齐，本地从发现到发单不超过 0.1 秒', 
     assert.equal(f.orders.filter(o => o.text.startsWith('koru-bh-')).length, 1);
   }
   const sorted = samples.toSorted((a, b) => a - b);
-  // 个别样本会受测试机负载影响，只用中位数设门槛。
+  // 个别样本会受测试机负载影响，中位数按要求设门槛，高分位只防明显变慢。
   t.diagnostic('本地发现到发单 ms：中位 ' + sorted[10].toFixed(1) + '，最大 ' + sorted[19].toFixed(1));
-  assert.ok(sorted[10] <= 100, JSON.stringify(sorted));
+  assert.ok(sorted[10] <= 100 && sorted[18] <= 250, JSON.stringify(sorted));
 });
 
 for (const list of ['own', 'foreign', 'two', 'other-id', 'truncated'] as const) {
@@ -9358,6 +9359,60 @@ for (const [filled, races] of (['0.4', '6'] as const).flatMap(q => [1, 2, 3].map
     assert.equal(f.flags.cancels, 0, note);
     assert.equal(s.job!.pushChecks?.length ?? 0, 0, note);
     assert.equal(f.dispatched.filter(o => o.type === 'MARKET').reduce((n, o) => n.plus(o.qty), new D(0)).toFixed(), '10', note);
+  });
+}
+
+// 同一次核仓里，账户已读完、行情仍在途时到达的推送也只作废本次结果。
+for (const [kind, filled] of (['pooled', 'position', 'single', 'single-low', 'single-churn'] as const).flatMap(k => (['0.4', '6'] as const).map(q => [k, q] as const))) {
+  test('跟踪核仓途中账户读完后到达的推送 ' + kind + ' ' + filled, { timeout: 15_000 }, async t => {
+    t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
+    const f = await exchange(t, undefined, { autoResume: false, pause: async ms => {
+      t.mock.timers.tick(ms);
+      await delay(1);
+      f.publish('GATE'); f.publish('BINANCE');
+    } });
+    await f.start({ qty: '20' });
+    if (kind === 'pooled') { f.flags.initial = '20'; f.hooks.restAssets = poolRows; }
+    if (kind === 'position') f.flags.skipPosition = true;
+    const hostile = kind === 'single-low' || kind === 'single-churn';
+    let sent = 0, clock: ReturnType<typeof setInterval> | undefined;
+    t.after(() => clearInterval(clock));
+    f.flags.onMaker = o => {
+      if (clock) return f.fill(o, o.qty); // 撤单并核清后，剩余数量可以正常重挂。
+      const from = Date.now();
+      f.fill(o, filled);
+      const update = () => {
+        if (o.state !== 'PARTIALLY_FILLED') return;
+        sent++;
+        if (kind === 'position') f.push('position', f.position('GATE'));
+        else if (kind === 'pooled') f.push('asset', { ...poolRows(f.asset())[1], futures_initial_margin: String(18 + sent) });
+        else f.push('asset', { ...f.asset(), futures_initial_margin: String(sent),
+          ...(kind === 'single-low' ? { available_balance: '1' } : {}) });
+      };
+      if (kind === 'single-churn') f.hooks.afterAccount = update;
+      else f.hooks.beforeCapacity = async () => { await delay(5); update(); };
+      clock = setInterval(() => {
+        t.mock.timers.tick(100);
+        f.publish('GATE'); f.publish('BINANCE');
+        if (o.state === 'PARTIALLY_FILLED' && Date.now() - from >= 6000) f.fill(o, o.qty);
+      }, 10);
+    };
+    await f.service.tick();
+    clearInterval(clock);
+    const s = f.ledger();
+    const note = JSON.stringify([kind, sent, f.flags.cancels, s.owned, s.job!.message, s.job!.pushChecks]);
+    t.diagnostic(note);
+    assert.ok(sent, note);
+    if (hostile) {
+      assert.equal(f.flags.cancels, 1, note);
+      assert.ok(sent <= (kind === 'single-low' ? 1 : 2 * LIVE_REREAD_MAX), note);
+      if (kind === 'single-churn' && filled === '6') assert.deepEqual([s.job!.status, s.owned.GATE, s.owned.BINANCE], ['running', '10', '-10'], note);
+      else assert.deepEqual([s.owned.GATE, s.owned.BINANCE], [filled, filled === '6' ? '-6' : '0'], note);
+      return;
+    }
+    assert.equal(f.flags.cancels, 0, note);
+    assert.equal(s.job!.status, 'running', note);
+    assert.deepEqual([s.owned.GATE, s.owned.BINANCE], ['10', '-10'], note);
   });
 }
 

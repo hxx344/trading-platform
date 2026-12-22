@@ -1448,6 +1448,11 @@ function excludeTrades(data: unknown, intent: Intent, uid: string, from: number,
 
 // 客户端按次创建，限频须跨实例保留。
 const limitedUntil = new Map<string, number>();
+function retryAfterMs(value: string | null, at: number) {
+  const seconds = Number(value ?? NaN), date = Date.parse(value ?? '');
+  const ms = Number.isFinite(seconds) ? seconds * 1000 : Number.isFinite(date) ? date - at : 1000;
+  return Math.min(Math.max(ms, 1000), 30_000);
+}
 export function createClient(credentials: Credentials, fetchImpl: typeof fetch = fetch, beforeSubmit?: () => void,
   expectedUid?: string, socket?: (url: string) => WebSocket, trackedSymbols?: () => readonly string[]): CrossExClient {
   const { key, secret } = validateCredentials(credentials);
@@ -1486,8 +1491,8 @@ export function createClient(credentials: Credentials, fetchImpl: typeof fetch =
         received = response.status;
         headers = response.headers;
         if (received === 429) {
-          const seconds = Number(headers.get('retry-after') ?? 1);
-          limitedUntil.set(key, Date.now() + Math.min(Math.max(Number.isFinite(seconds) ? seconds : 1, 1), 30) * 1000);
+          const at = Date.now();
+          limitedUntil.set(key, Math.max(limitedUntil.get(key) ?? 0, at + retryAfterMs(headers.get('retry-after'), at)));
         }
         return response;
       }, timeoutMs, {

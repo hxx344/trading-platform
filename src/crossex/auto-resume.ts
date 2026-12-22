@@ -83,6 +83,19 @@ export async function runAutoResume({ runtime, lock, guardL205, notify }: Deps) 
       runtime.killFence?.() === fence && !runtime.stopping() && !book.blocked;
   };
   const alive = () => authorized() && Boolean(autoResumeJob(book.state));
+  const limitedMs = () => {
+    try { return client().readBackoff?.() ?? 0; }
+    catch { return 0; } // 没有可用连接时按常规间隔重试
+  };
+  // 只推迟首次恢复。之后的间隔已包含限频等待，不会因持续限频无限推迟。
+  const first = limitedMs();
+  if (job.autoResume!.nextAt === undefined && first > 0) {
+    book.update(s => {
+      s.job!.autoResume!.nextAt = now() + first;
+      s.job!.message = '接口限频，' + first / 1000 + ' 秒后自动恢复';
+    });
+    return;
+  }
 
   function giveUp(reason: string) {
     const message = reason + '，已停止自动恢复，请人工核对后继续';
@@ -304,16 +317,13 @@ export async function runAutoResume({ runtime, lock, guardL205, notify }: Deps) 
       if (['paused', 'review'].includes(book.state.job!.status)) giveUp(reason);
       return;
     }
-    let limited = 0;
-    try { limited = client().readBackoff?.() ?? 0; }
-    catch { /* 没有可用连接时按常规间隔重试 */ }
-    const hurried = urgent(book.state), wait = Math.max(delayMs(book.state, attempts), limited);
+    const hurried = urgent(book.state), wait = Math.max(delayMs(book.state, attempts), limitedMs());
     book.update(s => {
       const j = s.job!;
       j.autoResume!.nextAt = now() + wait;
       j.updatedAt = now();
       j.message = reason + '。' + wait / 1000 + ' 秒后自动恢复（' + attempts + '/' + MAX_ATTEMPTS + '）';
-      if (j.pushChecks?.[0]?.reason !== '自动恢复时，' + reason) logCheck(j, now(), '自动恢复时，' + reason, '继续自动复查');
+      logCheck(j, now(), '自动恢复时，' + reason, '继续自动复查');
     });
     if (attempts >= (hurried ? URGENT_NOTICE_AT : NOTICE_AT)) {
       try {

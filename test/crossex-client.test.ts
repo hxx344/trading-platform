@@ -1698,6 +1698,22 @@ test('CrossEx credentials are isolated, bounded, atomically replaced, revocable 
   assert.equal(readCredentials(dir), null);
 });
 
+test('429 等待按较晚的截止时间计，支持秒数和日期，上限 30 秒', async () => {
+  const keys = { key: 'limit-key', secret: 'limit-secret' };
+  const hit = async (value: string | undefined, credentials = keys) => {
+    const client = createClient(credentials, async () => new Response('', { status: 429, ...(value ? { headers: { 'retry-after': value } } : {}) }));
+    await assert.rejects(client.account());
+    return client.readBackoff!();
+  };
+  const within = (ms: number, low: number, high: number) => assert.ok(ms > low && ms <= high, String(ms));
+  within(await hit('10'), 9000, 10_000);
+  within(await hit(undefined), 9000, 10_000);
+  within(await hit(new Date(Date.now() + 21_000).toUTCString()), 19_000, 21_000);
+  within(await hit('600'), 29_000, 30_000);
+  within(await hit('bad', { key: 'other-limit-key', secret: 's' }), 500, 1000);
+  assert.equal(createClient({ key: 'idle-limit-key', secret: 's' }).readBackoff!(), 0);
+});
+
 test('KORU 分批开仓只以明确的原号零成或无矛盾拒单识别 FOK 流动性不足', async () => {
   const label = 'TRADE_ORDER_FOK_NOT_FILLED';
   for (const reason of [undefined, label, JSON.stringify({ label, message: 'miss' }), 'UNKNOWN',

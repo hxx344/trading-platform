@@ -1347,10 +1347,11 @@ export function makerState(link: MakerLink, book: Book, initialBase: Account, si
       positionMaxLeverage: risk.positionMaxLeverage, available: budget.toFixed(),
     };
   }
-  function restrict(a: Account) {
+  // 重叠期间也要看到已收紧的额度和杠杆，只忽略“待核实”本身。
+  function restrict(a: Account, ignorePending = false) {
     if (closing) return a;
     if (blockedByRead) return { ...a, openBlocked: blockedByRead };
-    if (link.assetFeed?.pending.size) return { ...a, openBlocked: '专户资产已变化，等待核实全户保证金' };
+    if (!ignorePending && link.assetFeed?.pending.size) return { ...a, openBlocked: '专户资产已变化，等待核实全户保证金' };
     let availableAmt = D.min(a.available, readLimit ?? a.available);
     for (const [key, samples] of limits) {
       for (const [at, entry] of samples.values) {

@@ -534,8 +534,15 @@ test('接口返回 429 后按要求等待，不随快速重试继续请求', asy
   f.flags.limited = 5000;
   await f.start();
   await f.service.tick();
+  const before = f.sent;
+  await f.service.tick();
+  assert.equal(f.sent, before);
+  assert.match((await f.job()).message, /接口限频，5 秒后自动恢复/);
+  // 仍在限频时也只推迟首次，不会一直等下去。
+  f.flags.now += 5000;
   await f.service.tick();
   const { sent } = f, at = f.flags.now;
+  assert.equal(sent, before + 1);
   f.flags.now += 4900;
   await f.service.tick();
   assert.equal(f.sent, sent);

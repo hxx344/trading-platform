@@ -468,6 +468,8 @@ export function useCrossEx(onExpired: () => void, retired: boolean, showHistory 
     const positionVersion = account?.positionVersion;
     const message = [
       formatPairLabel(pair),
+      enable && state.job?.plan.action === 'open' && (state.job.status === 'paused' || state.job.status === 'stopped')
+        ? `开仓任务保持${state.job.status === 'paused' ? '暂停' : '停止'}，开启保护不会自动恢复开仓。` : '',
       enable && pair.ratioMode === 'notional' ? (koreaPair(pair) && state.rebalance?.config.indexTarget
         ? '按指数价计算目标数量。变更计价方式需重新授权。' : '按两腿标记价折算名义敞口。变更计价方式需重新授权。') : '',
       enable ? '确认单笔新发生的 ADL 成交、原单和双腿实仓后，按护栏拆批对多余一腿发送 reduce_only 市价单（MARKET/IOC），不回落限价单。'
@@ -479,7 +481,7 @@ export function useCrossEx(onExpired: () => void, retired: boolean, showHistory 
       confirmLabel: enable ? '确认开启实盘保护' : '确认停用', tone: 'danger' })) return;
     const current = latest.current;
     if (current.unavailable || current.state?.bindingVersion !== state.bindingVersion ||
-        current.state.revision !== state.revision || (enable && (!positionVersion ||
+        current.state.revision !== state.revision || (enable && (!current.state.adl?.canArm || !positionVersion ||
         current.state.account?.positionVersion !== positionVersion))) throw new Error('持仓或任务已变化，请重新确认');
     await write('rebalance-config', { bindingVersion: state.bindingVersion, revision: state.revision,
       config: { adl: enable, pair: pairKey(pair), ...(enable ? { positionVersion } : {}) } });

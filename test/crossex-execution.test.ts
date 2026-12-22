@@ -11,7 +11,7 @@ import { readCredentials, saveCredentials } from '../src/crossex/credentials.ts'
 import { digest, emptyEvidence, flat, type Ledger } from '../src/crossex/ledger.ts';
 import { legacyKoruPair, pairKey, PAIR_PRESETS } from '../src/crossex/pair.ts';
 import {
-  adlReduction, ADL_MAX_BATCHES, ADL_MAX_MERGED_EVENTS, ADL_MAX_PARTIAL_FILLS,
+  adlReduction, armAdl, evaluateAdlRestart, ADL_MAX_BATCHES, ADL_MAX_MERGED_EVENTS, ADL_MAX_PARTIAL_FILLS,
   ADL_MAX_TOTAL_MS, ADL_MAX_TRANSIENT_RETRIES, ADL_MAX_ZERO_FILLS, ADL_RESTART_MAX_GAP_MS,
 } from '../src/crossex/adl.ts';
 import { rebalanceAbsentAfter } from '../src/crossex/rebalance.ts';
@@ -4781,6 +4781,170 @@ async function adlFixture(t: TestContext, arm = true, batch = false) {
   };
   return { f, a, b, config, alerts, events, snapshot, checks, hit };
 }
+
+test('ADL 暂停或停止分批开仓后撤销旧授权，重新授权仅减对侧，跨批和重启都不续开', async t => {
+  for (const action of ['pause', 'stop'] as const) {
+    const { f, config, hit, a, b } = await adlFixture(t, true, true);
+    const stopped = action === 'stop';
+    const initial = (await f.read()).job!;
+    assert.ok(initial.autoResume);
+    await f.control(action);
+    const inactive = await f.read();
+    assert.equal(inactive.adl?.enabled, false);
+    assert.equal(inactive.adl?.canArm, true);
+    assert.equal(inactive.job?.status, stopped ? 'stopped' : 'paused');
+    assert.equal(Boolean(inactive.job?.stopRequested), stopped);
+    assert.equal(inactive.job?.autoResume, undefined);
+    await assert.rejects(f.send('rebalance-config', config), /状态已变化/);
+    await f.send('rebalance-config', { ...config, revision: inactive.revision });
+    await f.tick(20_000);
+    assert.equal((await f.read()).adl?.enabled, true);
+    assert.equal(f.orders.length, 2);
+    hit(stopped);
+    await f.service.pollAdl();
+    assert.equal((await f.read()).adl?.incident?.status, 'checking');
+    if (stopped) f.restart();
+    await f.tick(1000);
+    const result = await f.read();
+    assert.equal(result.adl?.incident?.status, 'done', JSON.stringify(result.adl));
+    assert.deepEqual(result.owned, { GATE: '11', BINANCE: '-11', OKX: '0' });
+    const order = f.orders[2]!;
+    assert.deepEqual([order.symbol, order.side, order.qty, order.orderType, order.tif, order.reduceOnly],
+      [stopped ? a : b, stopped ? 'SELL' : 'BUY', '4', 'MARKET', 'IOC', true]);
+    assert.deepEqual(result.job, inactive.job);
+    f.restart();
+    await f.tick(60_000);
+    const after = await f.read();
+    assert.deepEqual(after.job, inactive.job);
+    assert.equal(after.autoRecovering, false);
+    assert.equal(after.adl?.enabled, false);
+    if (stopped) await assert.rejects(f.control('resume'), /当前状态不能执行/);
+    assert.equal(f.orders.length, 3);
+  }
+});
+
+test('ADL 自动恢复期间点暂停会撤销原授权，核清后可重新开启且不唤醒下一批', async t => {
+  const { f, config } = await adlFixture(t, true, true);
+  f.a.positions.BINANCE = '-14';
+  await f.tick(16_000);
+  f.a.positions.BINANCE = '-15';
+  const recovering = await f.read();
+  assert.equal(recovering.autoRecovering, true, recovering.job?.message);
+  assert.equal(recovering.adl?.enabled, true);
+  await f.control('pause');
+  await f.service.pollAdl();
+  const paused = await f.read();
+  assert.equal(paused.job?.status, 'paused');
+  assert.equal(paused.adl?.enabled, false);
+  assert.equal(paused.adl?.canArm, true);
+  await f.send('rebalance-config', { ...config, revision: paused.revision });
+  await f.tick(60_000);
+  assert.equal((await f.read()).job?.autoResume, undefined);
+  assert.equal(f.orders.length, 2);
+});
+
+test('ADL 暂停后再停止仍撤权，停止后保护单回执丢失仅按原号核清，不补开', async t => {
+  const { f, config, hit } = await adlFixture(t, false, true);
+  const arm = async () => f.send('rebalance-config', { ...config, revision: (await f.read()).revision });
+  await f.control('pause');
+  await arm();
+  await f.control('stop');
+  assert.equal((await f.read()).adl?.enabled, false);
+  await arm();
+  f.flags.unknown = true;
+  hit();
+  await f.service.pollAdl();
+  await f.tick();
+  const pending = await f.read();
+  assert.equal(pending.adl?.incident?.status, 'pending');
+  assert.equal(pending.rebalance?.pending?.clientOrderId, f.orders[2]!.text);
+  f.restart();
+  await f.tick(3000);
+  await f.tick(60_000);
+  const result = await f.read();
+  assert.equal(result.adl?.incident?.status, 'done');
+  assert.equal(result.adl?.incident?.reduced, '4');
+  assert.equal(result.rebalance?.pending, null);
+  assert.equal(result.job?.status, 'stopped');
+  assert.equal(result.job?.stopRequested, true);
+  assert.equal(result.job?.autoResume, undefined);
+  assert.equal(f.orders.length, 3);
+});
+
+test('ADL 暂停与停止后授权复读实仓、挂单和身份，拒绝过期监测与确认期间的变化', async t => {
+  for (const action of ['pause', 'stop'] as const) {
+    const { f, config, snapshot, a } = await adlFixture(t, false, true);
+    await f.control(action);
+    const arm = async () => f.send('rebalance-config', { ...config, revision: (await f.read()).revision });
+    f.a.openOrders = f.orders.slice(1);
+    assert.equal((await f.read()).adl?.canArm, false);
+    await assert.rejects(arm(), /仍有挂单/);
+    f.a.openOrders = [];
+    f.a.positions.BINANCE = '-14';
+    assert.equal((await f.read()).adl?.canArm, false);
+    await assert.rejects(arm(), /实际持仓/);
+    f.a.positions.BINANCE = '-15';
+    assert.equal((await f.read()).adl?.canArm, true);
+    f.flags.adl.adlAccount = async () => {
+      const s = await snapshot();
+      delete s.positions[a];
+      return s;
+    };
+    await assert.rejects(arm(), /持仓身份/);
+    f.flags.adl.adlAccount = snapshot;
+    f.a.positionVersion = 'changed';
+    await assert.rejects(arm(), /状态已变化/);
+    f.flags.now += 10_000;
+    await assert.rejects(arm(), /监测尚未就绪/);
+    assert.equal((await f.read()).adl?.enabled, false);
+    assert.equal(f.orders.length, 2);
+  }
+});
+
+test('ADL 停止后只接受新授权，末批达标可开启，待核、在途、自动恢复和暂停停止平仓不放行', async t => {
+  const { f, snapshot, hit, config } = await adlFixture(t, false, true);
+  const readLedger = () => {
+    const db = new DatabaseSync(join(f.dir, 'crossex-koru.sqlite'), { readOnly: true });
+    try { return JSON.parse(String(db.prepare('SELECT payload FROM ledger').get()!.payload)) as Ledger; }
+    finally { db.close(); }
+  };
+  const base = readLedger(), snap = await snapshot();
+  base.job!.status = 'paused';
+  assert.ok(base.job!.autoResume);
+  assert.throws(() => armAdl(base, snap, f.flags.now), /核清/);
+  delete base.job!.autoResume;
+  for (const change of [
+    (s: Ledger) => { s.inBatch = true; },
+    (s: Ledger) => { s.job!.pending = f.orders[0]!; },
+    (s: Ledger) => { s.job!.ioc = f.orders[1]!; },
+    (s: Ledger) => { s.iocEvidence = { ...emptyEvidence(), pendingIdentityConflict: true }; },
+    (s: Ledger) => { s.job!.hedgeCheck = { beforeA: '0', beforeB: '0', maxA: '15', targetB: '15' }; },
+    (s: Ledger) => { s.job!.status = 'review'; },
+    (s: Ledger) => { s.job!.stopRequested = true; },
+    (s: Ledger) => { s.job!.plan.action = 'close'; },
+    (s: Ledger) => { s.job!.plan.action = 'close'; s.job!.status = 'stopped'; s.job!.stopRequested = true; },
+    (s: Ledger) => { s.owned.BINANCE = '-14'; },
+  ]) {
+    const s = structuredClone(base);
+    change(s);
+    assert.throws(() => armAdl(s, snap, f.flags.now), /核清/);
+    assert.equal(s.adl?.arm, undefined);
+  }
+  base.job!.status = 'completed';
+  base.job!.done = base.job!.plan.qty;
+  base.job!.stopRequested = true;
+  armAdl(base, snap, f.flags.now);
+  assert.equal(base.adl?.arm?.afterStop, true);
+  assert.equal(base.job!.stopRequested, true);
+  await f.control('stop');
+  await f.send('rebalance-config', { ...config, revision: (await f.read()).revision });
+  hit();
+  await f.service.pollAdl();
+  const checking = readLedger();
+  assert.equal(evaluateAdlRestart(checking, f.flags.now, true).action, 'resume');
+  delete checking.adl!.arm!.afterStop;
+  assert.equal(evaluateAdlRestart(checking, f.flags.now, true).action, 'disarm');
+});
 
 test('ADL 两层最高档不交易，核实多腿或空腿 ADL 后只减另一腿，重复推送和重启不重复下单', async t => {
   for (const short of [false, true]) {

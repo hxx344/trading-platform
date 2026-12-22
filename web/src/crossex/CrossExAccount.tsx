@@ -25,14 +25,15 @@ function AdlProtection({ vm, state }: { vm: CrossExVM; state: State }) {
   const fresh = (at: number | null, ttl: number) => at != null && at <= vm.now && vm.now - at < ttl && !vm.stale;
   const current = fresh(a.checkedAt, 10_000);
   const incident = a.incident;
-  const canArm = current && state.account?.positionVersion && a.symbols.length === 2 && !state.pendingLeverage &&
-    !state.job?.pending && !state.job?.ioc && !state.job?.pendingHedge && !state.job?.plan.dividendMandate &&
-    !state.job?.stopRequested && (state.job?.status === 'completed' || state.job?.status === 'running') && !state.rebalance?.pending;
+  const canArm = current && a.canArm && state.account?.positionVersion && a.symbols.length === 2;
+  const inactiveOpen = state.job?.plan.action === 'open' && (state.job.status === 'paused' || state.job.status === 'stopped');
   return <div className="cx-adl" aria-label="ADL 监测">
     <div className="cx-adl-head">
       <strong>ADL 自动减仓</strong>
       {a.symbols.length > 0 && <small className={current ? 'muted' : 'cx-warn'}>
         {current ? '成交核查 ' + clock(a.checkedAt!) : '成交监测待更新'} · 自动只减{a.enabled ? '已开启' : '未开启'}
+        {inactiveOpen && current && !a.enabled && !canArm && !vm.marketOnly &&
+          (state.autoRecovering ? ' · 请先点「暂停」退出自动恢复' : ' · 请先核清委托和两腿持仓')}
       </small>}
       {!vm.marketOnly && state.ownedPair && (a.enabled || a.symbols.length > 0) &&
         <button type="button" className="button secondary" disabled={vm.busy || vm.unavailable || (!a.enabled && !canArm)}

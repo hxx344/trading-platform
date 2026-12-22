@@ -705,7 +705,7 @@ export function openCrossEx({ dividendDesk, dir, assertWriter, now = Date.now, m
       owned: s.owned, ownedBySymbol: ownedMap,
       ...(pnlCalibrations ? { pnlCalibrations } : {}),
       activePair: viewPair, ownedPair: s.activePair,
-      adl: adl.view(),
+      adl: adl.view(account),
       rebalance: buildRebalanceView(rebState, rebMetrics),
       job: s.job, autoRecovering: !blocked() && Boolean(autoResumeJob(s)),
       notice: blocked() ? '执行账本暂不可写，已拦截所有新委托，恢复后须人工核对' : s.notice,
@@ -1248,6 +1248,7 @@ export function openCrossEx({ dividendDesk, dir, assertWriter, now = Date.now, m
         if (action === 'pause' && job.autoResume && ['paused', 'review'].includes(job.status)) {
           const message = '已停止自动恢复，请核对委托和两腿后继续';
           return accept({ message, jobId: job.id }, draft => {
+            disarmAdl(draft, '任务已暂停或停止，请人工核查 ADL');
             delete draft.job!.autoResume;
             draft.job!.message = message;
             draft.job!.updatedAt = now();

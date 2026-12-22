@@ -450,6 +450,8 @@ export type AdlPhase =
   | 'reconciling-pending' | 'restarting' | 'merging';
 export interface AdlView {
   enabled: boolean;
+  /** 账本和当前账户读数允许申请授权，确认时服务端重新核验。 */
+  canArm: boolean;
   checkedAt: number | null;
   rankAt: number | null;
   ranks: AdlRank[];

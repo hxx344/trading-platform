@@ -3363,7 +3363,7 @@ test('KORU/EWY 隔离其他组合的持仓、比例预填保留止盈、切换�
   assert.equal(writes, 0);
 });
 
-test('CrossEx ADL 逐腿排名、实盘授权、停用和异常提醒，1280 / 390', { timeout: 60000 }, async t => {
+async function adlSite(t, qty = '1000') {
   const { site, service, orders, flags, positions } = await tradingSite(t);
   const send = (op, data, id) => service.command(op, { requestId: id, confirm: true, ...data }, 'adl');
   await send('setup', {
@@ -3371,7 +3371,7 @@ test('CrossEx ADL 逐腿排名、实盘授权、停用和异常提醒，1280 / 3
     bindingVersion: (await service.state('BINANCE')).bindingVersion,
   }, 'adl-setup');
   const { previewId } = await service.preview({
-    action: 'open', short: 'BINANCE', qty: '1000', slice: '1000', intervalSec: 60,
+    action: 'open', short: 'BINANCE', qty, slice: '1000', intervalSec: 60,
     spreadBps: '-30', slippageBps: '10', capital: '100000', gateLeverage: '25', shortLeverage: '20', feeBps: '7.5', dividend: '0',
   }, 'adl');
   await send('start', { previewId }, 'adl-start');
@@ -3385,6 +3385,41 @@ test('CrossEx ADL 逐腿排名、实盘授权、停用和异常提醒，1280 / 3
   await page.goto(site.origin + '/#/crossex');
   const panel = page.locator('.cx-adl');
   const button = name => page.getByRole('button', { name, exact: true });
+  return { page, service, flags, orders, positions, panel, button };
+}
+
+test('CrossEx ADL 暂停与停止开仓后可重新确认保护，有挂单时禁用，1280 / 390', { timeout: 30000 }, async t => {
+  const { page, service, flags, orders, panel, button } = await adlSite(t, '2000');
+  const enable = button('开启 ADL 自动只减');
+  for (const [operation, status, size] of [['暂停', 'paused', viewport], ['停止任务', 'stopped', mobile]]) {
+    await page.setViewportSize(size);
+    if (status === 'paused') flags.openOrders = orders.slice(0, 1);
+    await button(operation).click();
+    await button('确认' + operation).click();
+    await page.locator('.cx-progress').getByText(status === 'paused' ? '已暂停' : '已停止', { exact: true }).waitFor();
+    await enable.waitFor();
+    if (status === 'paused') {
+      await panel.getByText(/请先核清委托和两腿持仓/).waitFor();
+      assert.ok(await enable.isDisabled());
+      flags.openOrders = [];
+    }
+    await service.pollAdl();
+    await enable.click();
+    await page.locator('#tp-dialog-message').getByText(/开启保护不会自动恢复开仓/).waitFor();
+    await button('确认开启实盘保护').click();
+    await button('停用 ADL 自动只减').waitFor();
+    await service.tick();
+    const state = await service.state('BINANCE');
+    assert.equal(state.adl.enabled, true);
+    assert.equal(state.job.status, status);
+    assert.equal(state.job.autoResume, undefined);
+    assert.equal(orders.length, 2);
+    await layout(page, 'adl-' + status + '-' + size.width);
+  }
+});
+
+test('CrossEx ADL 逐腿排名、实盘授权、停用和异常提醒，1280 / 390', { timeout: 60000 }, async t => {
+  const { page, service, flags, orders, positions, panel, button } = await adlSite(t);
   await panel.getByText('上游 1/5（1最高·最高档） · CrossEx 5/5').waitFor();
   assert.equal(await panel.getByText('极高危', { exact: true }).count(), 1);
   assert.equal(await panel.getByText('上游 1/4（4最高·偏低） · CrossEx 5/5').count(), 1);

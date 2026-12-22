@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import Decimal from '../vendor/decimal.mjs';
+import { autoResumeJob } from './auto-resume.ts';
 import type { Runtime } from './execution.ts';
 import { isFlat, matchedPairPositions, requireOwned, requireTradingPair } from './guards.ts';
 import { conflict, type Ledger } from './ledger.ts';
@@ -10,7 +11,7 @@ import {
 } from './pair.ts';
 import { emptyRebalanceState, resolvePendingRebalance, watchRebalanceEvidence } from './rebalance.ts';
 import { AccountDataError, OrderEvidence, OrderRejected, parseAdlOrder, ReadFailure } from './client.ts';
-import { isMarketOrder, isTradingVenue, type Account, type AdlOrder, type AdlPhase, type AdlRank, type AdlSnapshot, type AdlView, type Intent, type PairConfig } from './types.ts';
+import { isMarketOrder, isTradingVenue, type Account, type AdlOrder, type AdlPhase, type AdlRank, type AdlSnapshot, type AdlView, type Intent, type Job, type PairConfig } from './types.ts';
 
 // Use integer step counts. Never round a quotient up through the neutral point.
 const D = Decimal.clone({ precision: 320, rounding: Decimal.ROUND_DOWN });
@@ -116,7 +117,11 @@ export interface AdlRecoveryState {
 }
 
 export interface AdlState {
-  arm?: { since: number; job: string; pair: string; positions: AdlSnapshot['positions']; index: boolean };
+  arm?: {
+    since: number; job: string; pair: string; positions: AdlSnapshot['positions']; index: boolean;
+    /** 仅用户在开仓停止并核清后重新确认时写入，旧授权不能越过停止。 */
+    afterStop?: true;
+  };
   seen: AdlOrder[];
   event?: AdlOrder;
   mergedEvents?: AdlOrder[];
@@ -204,6 +209,16 @@ export function disarmAdl(s: Ledger, message: string, stopReason?: AdlStopReason
   }
 }
 
+function stoppedOpen(job: Job) {
+  // 停止时末批恰好达标，postMatchedStatus 会优先归为 completed。
+  return job.plan.action === 'open' && (job.status === 'stopped' || (job.status === 'completed' && job.stopRequested === true));
+}
+
+function canProtectJob(job: Job, arm: NonNullable<AdlState['arm']>) {
+  if (arm.afterStop === true) return stoppedOpen(job);
+  return !job.stopRequested && (job.status === 'paused' || job.status === 'completed');
+}
+
 export function evaluateAdlRestart(s: Ledger, now: number, autoResume: boolean): { action: 'none' | 'resume' | 'disarm'; message?: string; stopReason?: AdlStopReason } {
   const adl = s.adl;
   if (!adl?.arm) return { action: 'none' };
@@ -219,9 +234,9 @@ export function evaluateAdlRestart(s: Ledger, now: number, autoResume: boolean):
       arm.job !== j.id || (koreaPair(p) && !!s.rebalance?.config.indexTarget !== arm.index)) {
     return { action: 'disarm', message: '重启后账户或组合授权变化，已停批请人工核对', stopReason: 'conflict' };
   }
-  if (j.stopRequested || j.status === 'running' || s.rebalance?.config.enabled ||
+  if (!canProtectJob(j, arm) || s.rebalance?.config.enabled ||
       j.pending || j.ioc || j.pendingHedge || j.hedgeCheck ||
-      s.pendingConflict || s.pendingIdentityConflict || s.iocEvidence?.pendingConflict ||
+      s.pendingConflict || s.pendingIdentityConflict || s.iocEvidence?.pendingConflict || s.iocEvidence?.pendingIdentityConflict ||
       s.leverage || s.dividendPosition || j.plan.dividendMandate) {
     return { action: 'disarm', message: '重启后存在任务冲突或未决委托，已停批请人工核对', stopReason: 'conflict' };
   }
@@ -274,7 +289,7 @@ export function applyAdlRestart(s: Ledger, now: number, autoResume: boolean) {
 function ready(s: Ledger, continuingAdl = false, allowFlat = false) {
   const j = s.job, p = s.activePair;
   if (!j || !p || !s.binding || s.inBatch || j.pending || j.ioc || j.pendingHedge || j.hedgeCheck ||
-      s.pendingConflict || s.pendingIdentityConflict || s.iocEvidence?.pendingConflict || s.rebalance?.pending ||
+      s.pendingConflict || s.pendingIdentityConflict || s.iocEvidence?.pendingConflict || s.iocEvidence?.pendingIdentityConflict || s.rebalance?.pending ||
       s.leverage || s.dividendPosition || j.plan.dividendMandate || pairKey(resolvePair(j.plan)) !== pairKey(p)) {
     throw conflict('请先核清原单和两腿归属持仓');
   }
@@ -299,18 +314,30 @@ function ready(s: Ledger, continuingAdl = false, allowFlat = false) {
   return p;
 }
 
-export function armAdl(s: Ledger, snapshot: AdlSnapshot, now: number) {
+function requireArmable(s: Ledger, account: Account, now: number) {
   const pair = ready(s);
-  requireOwned(s, snapshot.account, now);
-  if (s.job!.status === 'review' || s.job!.status === 'paused' || s.job!.stopRequested ||
-      s.adl?.incident?.status === 'checking') throw conflict('请先核清原单和两腿归属持仓');
+  const job = s.job!;
+  const allowed = stoppedOpen(job) || (!job.stopRequested && (job.status === 'running' || job.status === 'completed' ||
+    (job.status === 'paused' && job.plan.action === 'open' && !autoResumeJob(s))));
+  if (!allowed || s.adl?.incident?.status === 'checking' || s.adl?.incident?.status === 'pending') {
+    throw conflict('请先核清原单和两腿归属持仓');
+  }
+  requireOwned(s, account, now);
+  return pair;
+}
+
+export function armAdl(s: Ledger, snapshot: AdlSnapshot, now: number) {
+  const pair = requireArmable(s, snapshot.account, now);
+  const job = s.job!;
   const positions: AdlSnapshot['positions'] = {};
   for (const { symbol } of [pair.legA, pair.legB]) {
     const pos = snapshot.positions[symbol];
     if (!pos?.identity || !Number.isSafeInteger(pos.updated) || pos.updated > now) throw conflict('持仓身份或时间不完整，无法开启 ADL 保护');
     positions[symbol] = { ...pos };
   }
-  (s.adl ??= { seen: [] }).arm = { since: now, job: s.job!.id, pair: pairKey(pair), positions,
+  if (job.status !== 'running') delete job.autoResume;
+  (s.adl ??= { seen: [] }).arm = { since: now, job: job.id, pair: pairKey(pair), positions,
+    ...(stoppedOpen(job) ? { afterStop: true } : {}),
     index: koreaPair(pair) && !!s.rebalance?.config.indexTarget };
 }
 
@@ -717,8 +744,8 @@ export async function protectAdl(rt: Runtime, checkClose: (pair: PairConfig) => 
     guard();
     const continuing = !firstBatch || (adl.appliedEventIds?.length ?? 0) > 0;
     const pair = ready(before, continuing, postCheckRequired && queued.length === 0);
-    if (arm.job !== before.job!.id || arm.pair !== pairKey(pair) || before.job!.stopRequested ||
-        before.job!.status === 'running' || before.rebalance?.config.enabled) throw conflict('任务状态已变化');
+    if (arm.job !== before.job!.id || arm.pair !== pairKey(pair) || !canProtectJob(before.job!, arm) ||
+        before.rebalance?.config.enabled) throw conflict('任务状态已变化');
     const targetSymbol = event.symbol === pair.legA.symbol ? pair.legB.symbol : pair.legA.symbol;
 
     const hitLeg = event.symbol === pair.legA.symbol ? pair.legA : pair.legB;
@@ -1487,10 +1514,15 @@ export function createAdlMonitor(rt: Runtime, interrupt: () => void, storageFail
   function poll() {
     return flight ??= scan().finally(() => { flight = undefined; });
   }
-  function view(): AdlView | undefined {
+  function view(account?: Account | null): AdlView | undefined {
     const s = book.state, current = key() === scope, owned = symbols();
     if (!s.binding || (!owned.length && !s.adl?.incident)) return;
-    return { enabled: !!s.adl?.arm, symbols: owned, checkedAt: current ? checkedAt : null,
+    let canArm = false;
+    if (account?.positionVersion && !s.adl?.arm && !book.blocked) {
+      try { requireArmable(s, account, now()); canArm = true; }
+      catch { /* 页面只预判，确认时仍须重读原账户并逐腿核实身份。 */ }
+    }
+    return { enabled: !!s.adl?.arm, canArm, symbols: owned, checkedAt: current ? checkedAt : null,
       rankAt: current ? rankAt : null, ranks: current ? ranks.filter(r => owned.includes(r.symbol)) : [],
       rankErrors: current ? rankErrors.filter(r => owned.includes(r.symbol)) : [],
       incident: s.adl?.incident };

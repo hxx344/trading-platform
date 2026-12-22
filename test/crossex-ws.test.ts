@@ -8912,6 +8912,7 @@ for (const scenario of [
   { action: 'pause' as const, kind: 'partial' as const },
   { action: 'stop' as const, kind: 'partial' as const },
   { action: 'pause' as const, kind: 'full-plan' as const },
+  { action: 'stop' as const, kind: 'full-plan' as const },
 ]) {
   test(`KORU 跨所保证金成交并发 ${scenario.action} (${scenario.kind})，对冲核仓与批末核仓均正常完成`, async t => {
     if (scenario.kind === 'full-plan') t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
@@ -8950,6 +8951,17 @@ for (const scenario of [
     assert.equal(job.pendingHedge, undefined);
     assert.deepEqual(s.owned, f.qty);
     assert.doesNotMatch(job.message, /单一 USDT|当前模式不使用多条资产记录/);
+    await f.service.pollAdl();
+    const state = await f.state();
+    assert.equal(state.adl?.canArm, true, state.accountError ?? job.message);
+    await f.service.command('rebalance-config', { requestId: randomUUID(), confirm: true, bindingVersion: state.bindingVersion,
+      revision: state.revision, config: { adl: true, pair: pairKey(state.ownedPair!), positionVersion: state.account!.positionVersion } }, 'session');
+    const armed = await f.tick();
+    assert.equal(armed.adl?.enabled, true);
+    assert.equal(armed.job?.status, job.status);
+    assert.equal(armed.job?.stopRequested, job.stopRequested);
+    assert.equal(armed.job?.autoResume, undefined);
+    assert.equal(f.orders.length, baseCount + 2);
   });
 }
 

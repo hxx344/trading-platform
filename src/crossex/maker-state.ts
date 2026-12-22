@@ -20,7 +20,7 @@ export type MakerLink = Awaited<ReturnType<Open>> & {
   recent?: {
     samples: Map<string, Map<string, FillSample>>;
     trades: Map<string, PendingEvidence['pendingTrades']>;
-    fullRechecks: Map<string, number>;
+    tradeRechecks: Map<string, number>;
     repairedAtDone?: string;
   };
   idleAssetIssue?: AssetNotice;
@@ -428,19 +428,21 @@ function isHarmlessIdlePush(link: MakerLink, channel: string, row: Row, at: numb
 
 // Only the Gate BUY maker is eligible. A trade cannot straddle an earlier
 // cumulative fill. Equal exchange timestamps do not establish trade order.
-function coveredByFullMaker(gate: Order, trades: PendingEvidence['pendingTrades'], sentAt: number,
+function coveredByMaker(gate: Order, trades: PendingEvidence['pendingTrades'], sentAt: number,
   samples: Map<string, FillSample> | undefined) {
-  if (!gate.terminal || gate.status !== 'FILLED' || !gate.average || gate.at < sentAt - 1000) return false;
+  if (!gate.terminal || !gate.average || gate.at < sentAt - 1000 ||
+      !(gate.status === 'FILLED' || (gate.status === 'CANCELLED' && new D(gate.filled).lt(gate.qty)))) return false;
+  const lastTrade = gate.at + (gate.status === 'FILLED' ? FULL_FILL_TIME_SKEW_MS : 0);
   const rows = [];
   for (const trade of Object.values(trades)) {
     if (trade.orderId !== gate.id || !trade.tradeId || !trade.filled || !new D(trade.filled).gt(0) ||
         !trade.tradePrice || !trade.at || trade.at < sentAt - 1000 || trade.at > Date.now() + 1000 ||
-        trade.at > gate.at + FULL_FILL_TIME_SKEW_MS) return false;
+        trade.at > lastTrade) return false;
     const qty = new D(trade.filled);
     rows.push({ at: trade.at, qty, value: qty.times(trade.tradePrice) });
   }
   const points = [...samples ?? []].sort(([a], [b]) => new D(a).cmp(b));
-  points.push([gate.filled, { first: gate.at + FULL_FILL_TIME_SKEW_MS, last: gate.at, average: gate.average }]);
+  points.push([gate.filled, { first: lastTrade, last: gate.at, average: gate.average }]);
   // Require a concrete assignment of whole trades to consecutive segments.
   // Keep arrival order for ties. If it cannot prove consistency do not guess.
   rows.sort((a, b) => a.at - b.at);
@@ -482,7 +484,7 @@ export function makerState(link: MakerLink, book: Book, initialBase: Account, si
   // Keep source times attached to the quantities they actually described.
   // A later trade ID or repeated fill must not date an earlier increment.
   const samplesByMaker = new Map(link.recent?.samples);
-  const fullRechecks = new Map(link.recent?.fullRechecks);
+  const tradeRechecks = new Map(link.recent?.tradeRechecks);
   const afterRepair = checkLate && link.recent?.repairedAtDone === book.state.job!.done;
   let repairedAtDone = afterRepair ? book.state.job!.done : undefined;
   function observeCumulative(order: Order) {
@@ -510,10 +512,10 @@ export function makerState(link: MakerLink, book: Book, initialBase: Account, si
     } else cumulative.set(order.filled, { first: order.at, last: order.at, average: order.average });
     // The partial report itself may be the last evidence to arrive, even
     // after this maker settled and a different order became active.
-    const sentAt = fullRechecks.get(order.text);
+    const sentAt = tradeRechecks.get(order.text);
     if (sentAt && !pending) {
       const known = settledOrders.get(order.id) ?? previousOrders.find(o => o.text === order.text && o.id === order.id);
-      if (!known || known.text !== order.text || !coveredByFullMaker(known, fills.get(order.text) ?? {}, sentAt, cumulative)) {
+      if (!known || known.text !== order.text || !coveredByMaker(known, fills.get(order.text) ?? {}, sentAt, cumulative)) {
         external ||= 'Gate 迟到的部分成交与已核实逐笔不符';
       }
     }
@@ -629,9 +631,9 @@ export function makerState(link: MakerLink, book: Book, initialBase: Account, si
   link.checkTerminal = (slot, order) => {
     observeReport(order);
     if (!order.terminal) return;
-    const sentAt = fullRechecks.get(order.text);
+    const sentAt = tradeRechecks.get(order.text);
     if (sentAt && (!cleanMakerReport(order) ||
-        !coveredByFullMaker(order, book.evidence.pendingTrades, sentAt, samplesByMaker.get(order.text)))) {
+        !coveredByMaker(order, book.evidence.pendingTrades, sentAt, samplesByMaker.get(order.text)))) {
       watchEvidence(book, slot)?.record([{ conflict: true }]);
       throw conflict('Gate 满成补读后逐笔与原单不符，禁止续批');
     }
@@ -789,6 +791,13 @@ export function makerState(link: MakerLink, book: Book, initialBase: Account, si
       return false;
     }
     if (!recent(at)) throw new PushProblem(venue + ' 持仓推送时间超出有效窗口');
+    // An unchanged, settled position supplies no new authorization. Ignore
+    // the echo without clearing any outstanding leverage restriction.
+    if (checkLate && !currentMaker && !protocolVeto && prior && row.attribute !== 'ADL' &&
+        id === prior.id && created === prior.created && Number(created) <= at && at >= prior.at && fresh(at) &&
+        qty.eq(prior.qty) && qty.eq(owned[venue]) && !qty.isZero() && max.eq(prior.max) && max.gte(base.leverage[venue])) {
+      return false;
+    }
     observeLimit(venue, at, max.toFixed(), () => {
       if (!max.gt(0) || (qty.isZero() && !decimal(row.position_value).isZero())) throw new PushProblem(venue + ' 持仓价值或杠杆上限无效');
       if (!fresh(at) || at < (prior?.at ?? 0)) {
@@ -830,8 +839,8 @@ export function makerState(link: MakerLink, book: Book, initialBase: Account, si
         (old.at && old.at !== at) || (old.orderId && old.orderId !== order.id))) return false;
     const next = { ...known, [key]: { ...old, tradeId: trade, orderId: order.id, filled: qty, tradePrice: price, at } };
     if (Object.values(next).reduce((n, v) => n.plus(v.filled ?? '0'), new D(0)).gt(order.filled)) return false;
-    const sentAt = fullRechecks.get(order.text);
-    if (sentAt && !coveredByFullMaker(order, next, sentAt, samplesByMaker.get(order.text))) return false;
+    const sentAt = tradeRechecks.get(order.text);
+    if (sentAt && !coveredByMaker(order, next, sentAt, samplesByMaker.get(order.text))) return false;
     fills.set(order.text, next);
     return true;
   }
@@ -919,7 +928,7 @@ export function makerState(link: MakerLink, book: Book, initialBase: Account, si
             row.side !== watch.intent.side || row.attribute === 'ADL' || !fact.tradePrice ||
             !fact.filled || !new D(fact.filled).gt(0) || !fact.at || fact.at > Date.now() + 1000) {
           protocolVeto ||= 'Gate 逐笔成交身份、数量、价格或时间异常';
-          if (fullRechecks.has(watch.intent.text)) watch.record([{ conflict: true }]);
+          if (tradeRechecks.has(watch.intent.text)) watch.record([{ conflict: true }]);
         }
       }
       return true; // The ledger owns all live trade IDs until terminal settlement.
@@ -1008,8 +1017,11 @@ export function makerState(link: MakerLink, book: Book, initialBase: Account, si
     reports.set(order.text, { order, trades: advanced ? count(slot) : covered ?? 0 });
     return true;
   }
-  function wake() {
+  let lastOtherPush = 0;
+  let idleMargin: { fault: PushFault; margin: Margin; available: string } | undefined;
+  function wake(assetOnly = false) {
     revision++;
+    if (!assetOnly) lastOtherPush = revision;
     for (const waiter of [...waiters]) waiter();
     signal();
   }
@@ -1028,6 +1040,7 @@ export function makerState(link: MakerLink, book: Book, initialBase: Account, si
   link.notify = (channel, row, time) => {
     if (channel === 'asset' && closing) return;
     let shouldWake = true;
+    let assetOnly = false;
     try {
       if (checkLate && channel === 'asset' && link.assetFeed &&
           (link.assetFeed.pooled || pooledRow(row) || (row.coin !== 'USDT' && auxiliaryPush(row, link.ws.uid)?.retryable))) {
@@ -1037,7 +1050,7 @@ export function makerState(link: MakerLink, book: Book, initialBase: Account, si
         if (before === link.assetFeed.version) return;
         assetDisabled = true;
         funds = undefined;
-        wake();
+        wake(true);
         return;
       }
       if (checkLate && channel === 'asset' && row.coin !== 'USDT') {
@@ -1085,6 +1098,19 @@ export function makerState(link: MakerLink, book: Book, initialBase: Account, si
                 funds = update;
                 assetRevision = revision;
               }
+              assetOnly = checkLate && !currentMaker;
+              if (assetOnly && fault?.late) {
+                // Multiple replies may cover one and the same account change.
+                // Keep the tightest limit above even for an identical echo.
+                const prior = idleMargin?.fault === fault ? idleMargin.margin : undefined;
+                const available = decimal(row.available_balance).toFixed();
+                if (prior && time >= prior.at && idleMargin?.available === available &&
+                    prior.available === update.available && prior.equity === update.equity &&
+                    prior.initialMargin === update.initialMargin && prior.maintenanceMargin === update.maintenanceMargin) {
+                  shouldWake = false;
+                }
+                idleMargin = { fault, margin: update, available };
+              }
             });
           } catch {
             funds = undefined;
@@ -1104,7 +1130,7 @@ export function makerState(link: MakerLink, book: Book, initialBase: Account, si
       invalidate(!late);
       if (changedPosition || external || book.blocked) lost();
     }
-    if (shouldWake) wake();
+    if (shouldWake) wake(assetOnly);
   };
 
   function report(slot: Slot) {
@@ -1398,14 +1424,21 @@ export function makerState(link: MakerLink, book: Book, initialBase: Account, si
     get streamHealthy() { return link.ws.alive && !streamDisabled && !fault; },
     get invalidStream() { return streamDisabled || !!fault; },
     get pushFault() { return fault; },
-    requireFullTrades(gate: Order, sentAt: number) {
+    // Only an asset notification may invalidate the funding snapshot without
+    // changing the order/position evidence of an ongoing settlement check.
+    canRefreshAssets(since: number) {
+      return checkLate && link.ws.alive && !streamDisabled && !currentMaker && !protocolVeto &&
+        !terminalDispute && !external && !changedPosition && !blockedByRead && !invalidIdentity &&
+        !uncertainOrigin && lastOtherPush <= since && (!fault || !!fault.late);
+    },
+    requireSettledTrades(gate: Order, sentAt: number) {
       const trades = gate.text === book.state.job?.pending?.text ? book.evidence.pendingTrades : fills.get(gate.text) ?? {};
-      if (!coveredByFullMaker(gate, trades, sentAt, samplesByMaker.get(gate.text))) {
-        throw conflict('对冲补读期间 Gate 逐笔与原单时间、分段成交或满成均价不符');
+      if (!coveredByMaker(gate, trades, sentAt, samplesByMaker.get(gate.text))) {
+        throw conflict('对冲补读期间 Gate 逐笔与原单时间、分段成交或成交均价不符');
       }
       // Keep checking through settlement, including new trades received
       // while Binance is acknowledging this hedge or a later slice.
-      fullRechecks.set(gate.text, sentAt);
+      tradeRechecks.set(gate.text, sentAt);
     },
     canRecheckHedge(id: string, raw?: Account) {
       const proof = fault?.late;
@@ -1652,7 +1685,7 @@ export function makerState(link: MakerLink, book: Book, initialBase: Account, si
         link.recent = {
           samples: new Map([...samplesByMaker].filter(([text]) => keep.has(text))),
           trades: new Map([...fills].filter(([text]) => keep.has(text))),
-          fullRechecks: new Map([...fullRechecks].filter(([text]) => keep.has(text))),
+          tradeRechecks: new Map([...tradeRechecks].filter(([text]) => keep.has(text))),
           repairedAtDone,
         };
       }

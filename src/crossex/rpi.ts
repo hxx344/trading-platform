@@ -471,7 +471,7 @@ function classifyOpenOrders(
 async function liveAccount(
   rt: Runtime,
   maker: Intent | null,
-  refresh?: (a: Account) => void,
+  refresh?: (a: Account, assetsChanged?: boolean) => void,
   settled?: ReadonlyMap<string, SettledOrder>,
   requireAllSymbols = false,
 ): Promise<Account> {
@@ -518,14 +518,16 @@ async function liveAccount(
   if (kind === 'foreign') throw conflict('存在本任务以外或身份不明的 KORU 挂单');
   if (kind === 'stale-settled') stale(a);
   const meta = makerBase(a);
+  let assetsChanged = false;
   if (feed && rt.link?.assetFeed === feed && meta && !meta.assetIssue) {
     const pending = checkAssetFeed(rt.link, a, beforeAssets, book);
     if (pending) {
+      assetsChanged = beforeAssets !== feed.version;
       meta.singleUsdt = false;
       meta.assetIssue = { reason: pending, retryable: true };
     }
   }
-  refresh?.(a);
+  refresh?.(a, assetsChanged);
   return { ...a, openOrders: [] };
 }
 
@@ -615,7 +617,7 @@ async function confirmedAccount(
   maker: Intent | null,
   previous: Account['positions'],
   advanced?: (a: Account) => boolean,
-  check?: (a: Account, debitStart?: number) => void,
+  check?: (a: Account, debitStart?: number, assetsChanged?: boolean) => 'refresh-assets' | void,
   start?: Account['positions'],
   settled?: ReadonlyMap<string, SettledOrder>,
   beforeRead?: () => number | undefined,
@@ -630,7 +632,13 @@ async function confirmedAccount(
     const debitStart = beforeRead?.();
     let a: Account;
     try {
-      a = await liveAccount(rt, maker, check ? acc => check(acc, debitStart) : undefined, settled, requireAllSymbols);
+      let retryAssets = false;
+      a = await liveAccount(rt, maker, check ? (acc, changed) => {
+        retryAssets = check(acc, debitStart, changed) === 'refresh-assets';
+      } : undefined, settled, requireAllSymbols);
+      // Stay inside this read loop. Position and open-order lag counters
+      // must survive an intervening asset update.
+      if (retryAssets) continue;
     } catch (error) {
       // Only retry an idle read. Never delay withdrawal of a live order.
       if (!maker && !requireAllSymbols && networkAttempt < 2 && canRepeatIdleRead(rt, error)) {
@@ -920,10 +928,39 @@ export async function executeMaker(rt: Runtime, initialPrice: Pricing, initialGu
     throw conflict(reason);
   }
 
-  async function idleSnapshot(stage: string, previous: Account['positions'], start: Account['positions'], strict: boolean) {
+  function idleTaskCurrent(fault: PushFault | undefined) {
+    const s = book.state, current = s.job;
+    return !stopBatch && !rt.stopping() && !disconnected && link?.ws.alive && link === rt.link &&
+      link.ws.uid === s.binding?.uid && link.binding === s.bindingVersion && link.version === linkVersion &&
+      current?.id === job.id && current.status === 'running' && !current.stopRequested && s.inBatch &&
+      !current.pending && !current.ioc && !current.pendingHedge && !current.hedgeCheck && !s.rebalance?.pending &&
+      !s.pendingConflict && !s.pendingIdentityConflict && !s.pendingReads && !s.iocEvidence && !s.orderEvidence &&
+      !s.leverage && s.pendingAt == null && !s.pendingId && !s.pendingPositive && !s.pendingAliases?.length &&
+      !Object.keys(s.pendingTrades).length && new D(s.pendingFill).isZero() &&
+      !book.blocked && fast?.pushFault === fault && !fast?.terminalDispute;
+  }
+
+  // Shared by all strict reads in this batch, including the final read after
+  // original-ID verification. Never create or replace a pending order check.
+  let assetRefreshes = 0;
+  let refreshedAtDone: string | undefined;
+  const pairedAfterRefresh = () => refreshedAtDone === book.state.job!.done && new D(refreshedAtDone).gt(batchStartDone);
+  async function idleSnapshot(stage: string, previous: Account['positions'], start: Account['positions'], strict: boolean,
+    finalCheck = false): Promise<{ a: Account; raw?: Account; version?: number }> {
     let raw: Account | undefined;
     let missing: string | undefined;
-    const a = await confirmedAccount(rt, null, previous, undefined, (acc, readStart) => {
+    const fault = fast?.pushFault;
+    let version = fast?.revision;
+    let refreshing = false;
+    const requireRefresh = () => {
+      requireWindow();
+      if (recoveryVeto || repeatedId || prematureCancel || now() >= batchDeadline || !idleTaskCurrent(fault) ||
+          version === undefined || !fast?.canRefreshAssets(version)) {
+        throw conflict('资产补读期间专户、任务或委托证据已变化');
+      }
+      fast.guard(true);
+    };
+    const a = await confirmedAccount(rt, null, previous, undefined, (acc, readStart, changed) => {
       raw = acc;
       fast?.checkRest(acc, readStart);
       // A cancel-not-found with a proven full fill still needs the account
@@ -935,12 +972,35 @@ export async function executeMaker(rt: Runtime, initialPrice: Pricing, initialGu
         return;
       }
       missing = inspectAsset(acc, stage);
+      // A valid single-USDT notification tightens the available amount
+      // directly. A pooled account instead advances its own feed version.
+      if (!missing && finalCheck && version !== undefined && fast && version !== fast.revision &&
+          fast.canRefreshAssets(version) && verifiedAssets(acc) && completeOpenOrderList(acc.openOrders)) {
+        missing = stage + '时，单一 USDT 资产已更新';
+        changed = true;
+      }
       if (missing) {
+        if (changed) refreshedAtDone = book.state.job!.done;
+        if (strict && changed && !acc.openOrders.length) {
+          // An otherwise complete REST result may veto a retry but cannot
+          // fund another order. Only the asset feed may have advanced.
+          requirePlan(book.state, acc, plan, now(), book.state.job!.done, job.startOwned ?? '0');
+          requireRefresh();
+          if (assetRefreshes >= 2) throw conflict(missing + '，本批资产补读已达上限');
+          assetRefreshes++;
+          refreshing = true;
+          version = fast!.revision;
+          book.update(s => logCheck(s.job!, now(), missing!, '废弃本次快照，第 ' + assetRefreshes + ' 次补读完整专户'));
+          return 'refresh-assets';
+        }
         // Never turn a lagging position or a stale list into ownership proof.
         if (acc.openOrders.length || strict || interrupted()) throw conflict(missing);
         requireOwned(book.state, acc, now());
       }
-    }, start, settledInBatch, () => fast?.debitCount, strict, !auditAssets ? undefined : async error => {
+    }, start, settledInBatch, () => {
+      if (refreshing) requireRefresh();
+      return fast?.debitCount;
+    }, strict, !auditAssets ? undefined : async error => {
       const reason = stage + '时，' + executionReason(error, '账户读取失败');
       const partial = readVeto(error);
       const blockedByFirstError = Boolean(partial?.assetIssue) || Boolean(book.state.job && partialReadRisk(error, book.state.job));
@@ -982,18 +1042,26 @@ export async function executeMaker(rt: Runtime, initialPrice: Pricing, initialGu
       }
     });
     fast?.guard();
-    if (missing) {
-      requestAccountCheck(link?.lastGroup[0]?.id, missing);
+    if (refreshing) {
+      requireRefresh();
+      if (!raw || !verifiedAssets(raw) || !completeOpenOrderList(raw.openOrders) || raw.openOrders.length) {
+        throw conflict('资产补读未取得完整账户或空挂单列表');
+      }
+      requirePlan(book.state, fast!.restrict(a), plan, now(), book.state.job!.done, job.startOwned ?? '0');
+    }
+    if ((finalCheck || refreshing) && version !== fast?.revision) throw conflict('复查核仓期间专户推送变化');
+    if (missing || (refreshing && !fault && !missingCancelId)) {
+      requestAccountCheck(link?.lastGroup[0]?.id, missing ?? stage + '补读后核实本组原单');
       return checkLatePush(fast!.pushFault!);
     }
-    return { a, raw };
+    return { a, raw, version };
   }
   async function readIdleAccount(previous: Account['positions'], start: Account['positions'] = batchStartOwned) {
     for (let attempt = 0; attempt < 3; attempt++) {
       const version = fast?.revision;
-      const { a, raw } = await idleSnapshot('重挂核仓', previous, start, pushChecks > 0);
-      if (version === fast?.revision) {
-        if (raw) fast?.resetBase(raw, false, version);
+      const { a, raw, version: verified } = await idleSnapshot('重挂核仓', previous, start, pushChecks > 0);
+      if (version === fast?.revision || (pairedAfterRefresh() && verified === fast?.revision)) {
+        if (raw) fast?.resetBase(raw, false, verified ?? version);
         return { a, version: fast?.revision };
       }
     }
@@ -1396,7 +1464,7 @@ export async function executeMaker(rt: Runtime, initialPrice: Pricing, initialGu
         throw conflict('对冲补读期间新增成交尚未由同号满成终态核清');
       }
       verifiedHedgeGroup(gate);
-      fast.requireFullTrades(gate, s.pendingAt);
+      fast.requireSettledTrades(gate, s.pendingAt);
     }
     function requireHedgeRecheck(sending?: string) {
       requireWindow();
@@ -1418,13 +1486,16 @@ export async function executeMaker(rt: Runtime, initialPrice: Pricing, initialGu
       }
       // Missing transaction IDs leave the trade count unchanged.
       fast?.guard(true);
+      // The last fill can win the cancellation race. Keep checking the
+      // settled maker's earlier cumulative fills throughout the repair.
+      if (recovering) fast!.requireSettledTrades(recovering, placedAt);
       if (needsLookup()) {
         requireCoveredTrades(s);
         return true;
       }
       // A first trade can also be delayed until after this maker settles.
       if (!recovering && verified?.terminal && verified.status === 'FILLED') {
-        fast?.requireFullTrades(verified, s.pendingAt ?? placedAt);
+        fast?.requireSettledTrades(verified, s.pendingAt ?? placedAt);
       }
       return false;
     }
@@ -2176,16 +2247,8 @@ export async function executeMaker(rt: Runtime, initialPrice: Pricing, initialGu
     pushChecks++;
     const checkTask = () => {
       requireWindow();
-      const s = book.state, current = s.job;
-      if (stopBatch || rt.stopping() || disconnected || !link?.ws.alive || link !== rt.link ||
-          link.ws.uid !== s.binding?.uid || link.binding !== s.bindingVersion || link.version !== linkVersion ||
-          current?.id !== job.id || current.status !== 'running' || current.stopRequested || !s.inBatch ||
-          current.pending || current.ioc || current.pendingHedge || current.hedgeCheck || s.rebalance?.pending ||
-          s.pendingConflict || s.pendingIdentityConflict || s.pendingReads || s.iocEvidence || s.orderEvidence ||
-          book.blocked || fast?.pushFault !== fault || fast.terminalDispute) {
-        throw new PauseMaker('复查期间任务、连接或委托证据已变化');
-      }
-      fast.guard();
+      if (!idleTaskCurrent(fault)) throw new PauseMaker('复查期间任务、连接或委托证据已变化');
+      fast!.guard();
     };
     checkTask();
     if (!checking) recordPush(fault, '复查未完成', true);
@@ -2197,14 +2260,7 @@ export async function executeMaker(rt: Runtime, initialPrice: Pricing, initialGu
     pushCheckStage = '盘口和容量复查';
     const prices = await link.prices.read(market, plan, false, true);
     pushCheckStage = '专户挂单、双腿持仓和保证金复查';
-    const version = fast.revision;
-    let raw: Account | undefined;
-    const account = await confirmedAccount(rt, null, lastPrevious, undefined, (a, start) => {
-      raw = a;
-      fast!.checkRest(a, start);
-      const issue = inspectAsset(a, '专户复查');
-      if (issue) throw conflict(issue);
-    }, batchStartOwned, settledInBatch, () => fast!.debitCount, true);
+    const { a: account, raw, version } = await idleSnapshot('专户复查', lastPrevious, batchStartOwned, true, true);
     checkTask();
     if (!raw || version !== fast.revision) throw new PauseMaker('复查核仓期间专户推送变化');
     fast.audit(raw);
@@ -2215,11 +2271,11 @@ export async function executeMaker(rt: Runtime, initialPrice: Pricing, initialGu
       const risk = koruWaitRisk(adjustMarketCapacity(prices), plan, restricted, current.done, job.startOwned);
       if (risk) throw new PauseMaker(risk);
     }
-    fast.confirmLate(fault, raw, repairedPartial);
+    fast.confirmLate(fault, raw, repairedPartial || pairedAfterRefresh());
     recordPush(fault, '第 ' + pushChecks + ' 次复查通过，原单、对冲、挂单和持仓已核实');
     pushCheckStage = '余单核实';
     refreshAfterReconnect = true;
-    return { a: account, raw };
+    return { a: account, raw, version: fast.revision };
   }
 
   async function handleInterruption(): Promise<MakerOutcome | undefined> {
@@ -2241,6 +2297,7 @@ export async function executeMaker(rt: Runtime, initialPrice: Pricing, initialGu
       if (repairedPartial) {
         return { pause: false, message: '部分成交已补齐并核实，剩余股数按原间隔进入下一批' };
       }
+      if (pairedAfterRefresh()) return { pause: false, message: '资产更新后已核实原单和双腿持仓，余量按原间隔进入下一批' };
       return;
     }
     if (fast?.invalidStream) return pause(fast.pushFault?.reason ?? '私有推送数据校验失败');
@@ -2490,6 +2547,12 @@ export async function executeMaker(rt: Runtime, initialPrice: Pricing, initialGu
         let quotePace: MakerPace | undefined;
         let quoteRevision: number | undefined;
         const reprice = () => {
+          // A portfolio update may also arrive after the account GET, while
+          // we are refreshing the quote or waiting to repost. Never submit
+          // against that snapshot or turn its provisional block into a pause.
+          if (auditAssets && (link?.assetFeed?.pending.size || pairedAfterRefresh())) {
+            return { kind: 'check-assets' } as const;
+          }
           // 取盘期间可能收到资产或杠杆收紧。使用同一时刻的预算与修订号，防止旧余额配上新版本。
           account = fast?.restrict(account) ?? account;
           quoteRevision = fast?.revision;
@@ -2591,6 +2654,22 @@ export async function executeMaker(rt: Runtime, initialPrice: Pricing, initialGu
           }
         }
 
+        if (priced.kind === 'check-assets') {
+          const current = book.state.job!;
+          const risk = koruWaitRisk(adjustMarketCapacity(snapshot), plan, account, current.done, job.startOwned);
+          if (risk) throw new PauseMaker(risk);
+          if (link?.assetFeed?.pending.size) {
+            refreshedAtDone = current.done;
+            requestAccountCheck(link.lastGroup[0]?.id, '重挂取价期间专户资产已更新');
+            const checked = await checkLatePush(fast!.pushFault!);
+            account = checked.a;
+          }
+          requireWindow();
+          fast!.guard(true);
+          requirePlan(book.state, fast!.restrict(account), plan, now(), current.done, job.startOwned ?? '0');
+          if (pairedAfterRefresh()) return { pause: false, message: '资产更新后已核实原单和双腿持仓，余量按原间隔进入下一批' };
+          return { pause: true, recoverable: true, message: '重挂前资产更新，已核实本批零成交' };
+        }
         if (priced.kind === 'batch-done') {
           await settleAccountBeforeExit(false);
           return { pause: false, message: label + ' 本批已完成并核实，余量并入下一批' };

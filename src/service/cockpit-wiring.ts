@@ -220,7 +220,7 @@ function optionsRfq(view: unknown): JsonObj | null {
 
 function confirmedOptionStops(state: unknown, rfqView: unknown, taskIds: string[], rfqId: string | null): number | null {
   // History is bounded. busy and pendingOrders cover the entire task set and journal, including admissions.
-  if (!isObj(state) || state.busy !== false || state.rfqActive === true || !isObj(state.schedule) || state.schedule.enabled !== false
+  if (!isObj(state) || state.busy !== false || state.rfqActive === true || !isObj(state.schedule) || state.schedule.enabled !== false || state.schedule.stopPending
     || !isObj(state.reconciliation) || state.reconciliation.pendingOrders !== 0
     || (Array.isArray(state.orders) && state.orders.some(o => !isObj(o) || o.terminal !== true))
     || !isObj(rfqView) || rfqView.finished !== true) return null;
@@ -650,7 +650,7 @@ function buildKillSwitchTargets(input: CockpitWiringInput): KillSwitchTarget[] {
       let paused = 0;
       const taskIds: string[] = [];
 
-      if (isObj(state) && isObj(state.schedule) && state.schedule.enabled === true) {
+      if (isObj(state) && isObj(state.schedule) && (state.schedule.enabled === true || state.schedule.stopPending === true)) {
         try {
           await Promise.resolve(opt.views.autoOpen({ enabled: false, requestId: ctx.deriveUuid('auto-open') }, ctx.sessionId));
           paused += 1;
@@ -681,8 +681,12 @@ function buildKillSwitchTargets(input: CockpitWiringInput): KillSwitchTarget[] {
         const rfqId = strOrNull(rfqObj.rfqId);
         if (rfqId) {
           try {
-            await opt.views.rfqCancel({ rfqId, requestId: ctx.deriveUuid(`rfq:${rfqId}`) }, ctx.sessionId);
-            requestedRfqId = rfqId;
+            const reply = await opt.views.rfqCancel({ rfqId, requestId: ctx.deriveUuid(`rfq:${rfqId}`) }, ctx.sessionId);
+            if (isObj(reply) && reply.rfqId === rfqId && reply.status === 'Active') {
+              errors.push('期权询价撤销被拒绝，请核对原询价后重试');
+            } else {
+              requestedRfqId = rfqId;
+            }
           } catch (error) {
             errors.push(`撤 RFQ ${rfqId}: ${errMessage(error)}`);
           }

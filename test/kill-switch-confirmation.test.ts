@@ -143,8 +143,37 @@ function options(t: TestContext, moduleTimeoutMs?: number) {
   const views = optionsViews(engine);
   const cockpit = openCockpit({ dir, moduleTimeoutMs, log() {}, options: { running: () => true, views } });
   t.after(async () => { cockpit.close(); await engine.close(); store.close(); removeTempDir(dir); });
-  return { fake, engine, cockpit, views };
+  return { fake, engine, cockpit, views, store };
 }
+
+test('#248 期权停发标记和主库同时写失败，重试须再次持久化定时停发', async t => {
+  const { store, cockpit, views } = options(t, 250);
+  await views.autoOpen({ enabled: true, requestId: randomUUID() }, SESSION);
+  const { save, markScheduleStopped } = store;
+  const fail = () => { throw new Error('offline disk full'); };
+  const savedEnabled = () => (store.load() as { schedule: { enabled: boolean } }).schedule.enabled;
+  store.markScheduleStopped = fail;
+  store.save = fail;
+  try {
+    for (let i = 0; i < 2; i++) {
+      const result = await stop(cockpit, 'options');
+      assert.equal(result.allConfirmedStopped, false);
+      assert.equal(result.modules[0].status, 'failed');
+      assert.equal(result.modules[0].pausedCount, 0);
+      assert.equal(views.state().schedule.enabled, false);
+      assert.equal(savedEnabled(), true);
+      assert.equal(store.scheduleStopPending(), false);
+    }
+  } finally {
+    store.save = save;
+    store.markScheduleStopped = markScheduleStopped;
+  }
+  const retry = await stop(cockpit, 'options');
+  assert.equal(retry.allConfirmedStopped, true);
+  assert.equal(retry.modules[0].pausedCount, 1);
+  assert.equal(savedEnabled(), false);
+  assert.equal(store.scheduleStopPending(), false);
+});
 
 for (const fill of ['rest', 'invisible'] as const) {
   test(`#248 期权 stopTask 后核对原任务和委托，${fill === 'rest' ? '已撤清才确认' : '查无转 recovery_needed 后仍可重试'}`, async t => {
@@ -177,6 +206,18 @@ for (const fill of ['rest', 'invisible'] as const) {
     assert.equal(fake.creates, 2);
   });
 }
+
+test('#248 期权 RFQ 撤销明确被拒时保留原询价，立即报失败且不计撤单', async t => {
+  const { fake, engine, cockpit, views } = options(t, 250);
+  await engine.createRfq({ requestId: randomUUID(), confirmLive: true });
+  fake.rfqWrite = 'refused';
+  const event = await stop(cockpit, 'options');
+  assert.equal(event.allConfirmedStopped, false);
+  assert.equal(event.modules[0].status, 'failed');
+  assert.equal(event.modules[0].cancelledCount, 0);
+  assert.equal(views.rfq().rfq?.status, 'Active');
+  assert.equal(fake.calls.filter(c => c.path === '/v5/rfq/cancel-rfq').length, 1);
+});
 
 test('#248 期权 RFQ 撤销请求已送达，CancelUnknown 仍要等待原询价核实', async t => {
   const { fake, engine, cockpit, views } = options(t, 150);

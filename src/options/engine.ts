@@ -2973,7 +2973,10 @@ export function createOptionsEngine({ client, market, store, uid, settings, now 
       historyCache = { revision: performanceRevision, result: buildHistory() };
     }
     return {
-      ...aiStateView(snapshot), ...historyCache.result, schedule: scheduleView(), m50: m50View(),
+      ...aiStateView(snapshot), ...historyCache.result,
+      // Closing the in-memory switch can precede the durable stop. Keep this out of stored command receipts.
+      schedule: { ...scheduleView(), ...(pendingScheduleStop && { stopPending: true }) },
+      m50: m50View(),
       executions: state.executions.slice(0, 50),
       market: { at: snapshot?.at ?? null, stale: !snapshot || now() - snapshot.at > QUOTE_STALE_MS, error: market.error()?.message ?? null },
     };

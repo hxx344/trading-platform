@@ -10,7 +10,7 @@
 ## 全局急停核实原任务与撤单终态（R3，#248）
 
 - 双腿、期权和 DEX 下单测速发出停止请求后，急停等待原任务结清。仍有在途委托、待核、缺失证据或超时时，模块返回 `unknown`，不计已撤，整体 `allConfirmedStopped=false`，支持核对后重试。明确写入失败继续报 `failed`。
-- `src/service/cockpit-wiring.ts` 在各模块原时限内有界复读，`src/legs/executor.ts` 提供全量未结委托、锁及原任务的只读核验，期权核对任务、未决委托和询价，`src/varlighter/order-bench.ts` 和 `views.ts` 区分测速记录不可用与未配置凭据。离线接线测试见 `test/kill-switch-confirmation.test.ts`、`test/global-risk.test.ts`。
+- `src/service/cockpit-wiring.ts` 在各模块原时限内有界复读，`src/legs/executor.ts` 提供全量未结委托、锁及原任务的只读核验，期权核对任务、未决委托和询价，定时停发尚未落盘时重试写入，询价明确拒撤即报失败，`src/varlighter/order-bench.ts` 和 `views.ts` 区分测速记录不可用与未配置凭据。离线接线测试见 `test/kill-switch-confirmation.test.ts`、`test/global-risk.test.ts`。
 - 停止写入后最多核验 9 次，退避等待合计 6.35 秒，含读写仍受模块默认 8 秒上限约束。测速按原 `runId` 核实历史终态和当前账本。重试时即使 `active` 为空，仍要检查 `pending`、旧记录缺口及账本可用性。原单核实零成交或人工结清后可恢复空闲，保留历史未知和意外成交标记。
 - 失败时保留已提交的停止意图与原有核单流程，人工处理残腿或未决委托。同号重放保留原回执，重试使用新号核实当前状态。回退到 `v0.358.0` 无需迁移，先在各模块核清挂单和在途任务，旧版可能将受理误报为已撤。
 - 不改模块发单、撤单、对冲、自动恢复、锁释放或人工确认规则，不自动平仓，不更改权限、配置和数据库结构。

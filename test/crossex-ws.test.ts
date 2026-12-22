@@ -1429,14 +1429,193 @@ for (const stage of ['repost', 'single-repost', 'single-quote', 'quote', 'quote-
   });
 }
 
-for (const mode of ['partial', 'full', 'cancel-filled', 'partial-quantity', 'full-quantity', 'partial-stale',
+for (const leg of ['GATE', 'BINANCE'] as const) {
+  for (const mode of ['catch-up', 'fresh', 'fresh-after', 'zero', 'two-old', 'future', 'stale-id']) {
+    test('KORU 分批普通核仓逐次确认成交时序 ' + leg + '/' + mode, async t => {
+      t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
+      const f = await exchange(t);
+      await f.start({ qty: '300', slice: '200', intervalSec: 5 });
+      f.flags.initial = '20';
+      f.flags.skipPosition = true;
+      f.hooks.restAssets = poolRows;
+      const hedge = leg === 'GATE';
+      let reads = 0;
+      f.hooks.restPosition = row => {
+        if (!f.orders.length || row.symbol !== symbol(leg) || f.orders.length !== (hedge ? 1 : 2)) return row;
+        if (++reads > (mode === 'fresh-after' || mode === 'two-old' ? 2 : 1)) return row;
+        const reduced = mode === 'fresh' || (mode === 'fresh-after' && reads === 2);
+        const filledAt = Number(f.orders[hedge ? 0 : 1].update_time);
+        if (reduced) t.mock.timers.tick(10);
+        const qty = mode === 'zero' ? 0 : reduced ? 100 : 120;
+        return { ...row, position_qty: String(hedge ? qty : -qty),
+          update_time: String(filledAt + (reduced || mode === 'future' ? 10 : -100)),
+          position_id: mode === 'stale-id' && reads === 1 ? '999' : row.position_id };
+      };
+      await f.service.tick();
+      const j = f.ledger().job!;
+      const note = JSON.stringify([reads, j.message, j.pushChecks]);
+      const safe = mode === 'catch-up' || mode === 'two-old';
+      assert.equal(j.done, safe || !hedge ? '200' : '0', note);
+      if (safe) {
+        assert.equal(reads, mode === 'catch-up' ? 2 : 3, note);
+        assert.equal(j.status, 'running', note);
+        assert.equal(j.nextAt, Date.now() + 5000, note);
+      } else {
+        assert.match(j.status, /paused|review/, note);
+        assert.equal(reads, mode === 'fresh-after' || mode === 'stale-id' ? 2 : 1, note);
+      }
+      f.hooks.restPosition = row => row;
+      t.mock.timers.tick(5000);
+      f.publish('GATE'); f.publish('BINANCE');
+      await f.service.tick();
+      assert.deepEqual(f.orders.map(o => o.executed_qty), safe ? ['200', '200', '100', '100'] : hedge ? ['200'] : ['200', '200'], note);
+    });
+  }
+}
+
+for (const leg of ['GATE', 'BINANCE'] as const) {
+  for (const mode of ['good', 'missing', 'last', 'bad-copy', 'future', 'bad-price', 'adl']) {
+    test('KORU 分批应答前无客户端单号的逐笔 ' + leg + '/' + mode, async t => {
+      t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
+      const f = await exchange(t);
+      await f.start({ qty: '300', slice: '200', intervalSec: 5 });
+      if (mode === 'last') {
+        await f.service.tick();
+        t.mock.timers.tick(5000);
+        f.publish('GATE'); f.publish('BINANCE');
+      }
+      f.flags.delayedAck = 40;
+      const beforeAck = (o: Row) => {
+        const row = { user_id: uid, order_id: o.order_id, symbol: o.symbol, side: o.side,
+          transaction_id: mode === 'missing' || mode === 'last' ? '' : '771', qty: o.qty,
+          price: ['bad-price', 'missing', 'last'].includes(mode) ? '8' : o.price ?? '10',
+          create_time: String(Date.now() + (mode === 'future' ? 1001 : 0)) };
+        if (mode === 'bad-copy') f.push('usertrades', row);
+        f.push('usertrades', { ...row, price: mode === 'bad-copy' ? '' : row.price,
+          attribute: mode === 'adl' ? 'ADL' : 'COMMON' });
+        f.fill(o, o.qty, Date.now(), o.price ?? '10');
+      };
+      if (leg === 'GATE') f.flags.onMaker = beforeAck;
+      else f.flags.onIoc = beforeAck;
+      await f.service.tick();
+      const job = f.ledger().job!;
+      if (mode === 'good') {
+        assert.equal(job.status, 'running', job.message);
+        assert.equal(job.done, '200');
+        assert.equal(job.nextAt, Date.now() + 5000);
+        assert.equal(f.orders.length, 2);
+      } else {
+        assert.equal(job.status, 'review', job.message);
+        const count = (mode === 'last' ? 2 : 0) + (leg === 'GATE' ? 1 : 2);
+        assert.equal(f.orders.length, count, job.message);
+        t.mock.timers.tick(5000);
+        f.publish('GATE'); f.publish('BINANCE');
+        await f.service.tick();
+        assert.equal(f.orders.length, count);
+      }
+    });
+  }
+}
+
+for (const mode of ['early', 'early-last', 'disputed', 'disputed-last', 'clean']) {
+  test('KORU 分批结清前的撤单回报 ' + mode, { timeout: 7000 }, async t => {
+    t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
+    const f = await exchange(t, undefined, { pause: async ms => {
+      t.mock.timers.tick(Math.min(ms, 300));
+      await delay(2);
+    } });
+    await f.start({ qty: '400', slice: '200', intervalSec: 5 });
+    if (mode.endsWith('last')) {
+      await f.service.tick();
+      t.mock.timers.tick(5000);
+      f.publish('GATE'); f.publish('BINANCE');
+    }
+    const prior = f.orders.length;
+    f.flags.onIoc = o => {
+      f.fill(o, o.qty);
+      t.mock.timers.tick(100);
+      f.publish('GATE'); f.publish('BINANCE');
+      f.tickers.at(-1)!.push(bookTicker('10.01', '10.02'));
+    };
+    f.flags.onMaker = o => {
+      if (f.orders.length > prior + 1) return f.fill(o, o.qty);
+      f.push('order', o);
+      setImmediate(() => {
+        t.mock.timers.tick(2000);
+        f.publish('GATE'); f.publish('BINANCE');
+        f.tickers.at(-1)!.push(bookTicker(o.price, '10.02'));
+      });
+    };
+    f.flags.onCancel = o => {
+      const at = Date.now();
+      f.fill(o, '120', at - (mode.startsWith('early') ? 1500 : 0));
+      o.state = 'CANCELLED';
+      f.push('order', o);
+      o.update_time = String(at);
+      if (mode.startsWith('disputed')) {
+        o.executed_qty = '150';
+        f.qty.GATE = String(prior ? 350 : 150);
+      } else f.push('order', o);
+    };
+    await f.service.tick();
+    const j = f.ledger().job!;
+    assert.equal(f.flags.cancels, 1, j.message);
+    if (mode === 'clean') {
+      assert.equal(j.status, 'running', j.message);
+      assert.deepEqual(f.orders.map(o => o.executed_qty), ['120', '120', '80', '80']);
+      assert.equal(j.done, '200');
+      assert.equal(j.nextAt, Date.now() + 5000);
+    } else {
+      assert.match(j.status, /review|paused/, j.message);
+      assert.equal(f.orders.filter(o => o.exchange_type === 'GATE').length, prior / 2 + 1, j.message);
+      t.mock.timers.tick(5000);
+      f.publish('GATE'); f.publish('BINANCE');
+      await f.service.tick();
+      assert.equal(f.orders.filter(o => o.exchange_type === 'GATE').length, prior / 2 + 1);
+    }
+  });
+}
+
+for (const offset of [0, 1, -1]) {
+  test('KORU 分批同量撤单不能推迟已确认的部分成交 ' + offset, { timeout: 8000 }, async t => {
+    const f = await exchange(t);
+    let failOnce = true;
+    f.flags.onMaker = o => {
+      if (f.orders.length !== 1) return f.fill(o, o.qty);
+      f.qty.GATE = '4';
+      const at = Date.now();
+      Object.assign(o, { state: 'PARTIALLY_FILLED', executed_qty: '4', executed_avg_price: o.price, update_time: String(at) });
+      f.push('usertrades', {
+        user_id: uid, order_id: o.order_id, text: o.text, symbol: o.symbol, side: o.side,
+        transaction_id: '900091', price: o.price, qty: '4', create_time: String(at + offset),
+      });
+      f.hooks.detailResponse = () => {
+        if (failOnce) { failOnce = false; return new Response('offline', { status: 503 }); }
+        return undefined;
+      };
+    };
+    f.flags.onCancel = o => {
+      Object.assign(o, { state: 'CANCELLED', update_time: String(Date.now()) });
+      f.push('order', o);
+    };
+    await f.start({ qty: '20', slice: '10', intervalSec: 5 });
+    await f.service.tick();
+    const j = f.ledger().job!;
+    assert.equal(failOnce, false);
+    assert.equal(j.status, 'running', j.message);
+    assert.equal(j.done, '10');
+    assert.deepEqual(f.orders.map(o => o.executed_qty), ['4', '4', '6', '6']);
+  });
+}
+
+for (const mode of ['partial', 'full', 'cancel-filled', 'partial-quantity', 'partial-pushed', 'full-quantity', 'partial-stale',
   'full-stale', 'partial-reduced', 'full-reduced', 'partial-low', 'full-low', 'partial-id', 'full-id', 'partial-expired', 'full-expired']) {
   test('KORU 分批对冲前补读持仓时间 ' + mode, async t => {
     t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
     const f = await exchange(t);
     await f.start({ qty: '300', slice: '200', intervalSec: 5 });
     f.flags.initial = '20';
-    f.flags.skipPosition = true;
+    f.flags.skipPosition = mode !== 'partial-pushed';
     f.hooks.restAssets = poolRows;
     const full = mode.startsWith('full');
     const paired = full || mode === 'cancel-filled' ? '200' : '199.5';
@@ -1456,7 +1635,7 @@ for (const mode of ['partial', 'full', 'cancel-filled', 'partial-quantity', 'ful
       positions++;
       if (positions === 2 || (positions === 3 && mode.endsWith('stale'))) {
         row.update_time = String(Number(f.orders[0].update_time) - 100);
-        if (mode.endsWith('quantity')) row.position_qty = '120';
+        if (mode.endsWith('quantity') || mode === 'partial-pushed') row.position_qty = '120';
         if (mode.endsWith('reduced')) {
           t.mock.timers.tick(10);
           row.position_qty = '100';
@@ -1470,7 +1649,7 @@ for (const mode of ['partial', 'full', 'cancel-filled', 'partial-quantity', 'ful
     const j = f.ledger().job!;
     const note = JSON.stringify([reads, positions, j.message, j.pushChecks]);
     assert.ok(positions >= 2 && positions <= 3, note);
-    if (['partial', 'full', 'cancel-filled', 'partial-quantity', 'full-quantity'].includes(mode)) {
+    if (['partial', 'full', 'cancel-filled', 'partial-quantity', 'partial-pushed', 'full-quantity'].includes(mode)) {
       assert.equal(positions, 3, note);
       assert.deepEqual(f.orders.map(o => o.executed_qty), [paired, paired], note);
       assert.equal(j.status, 'running', note);
@@ -1721,18 +1900,24 @@ for (const mode of ['cancel-full', 'cancel-missing', 'cancel-partial', 'bad-gate
   });
 }
 
-for (const mode of ['same', 'late-position', 'adl-position', 'late-conflict']) {
+for (const mode of ['same', 'late-position', 'late-strict', 'adl-position', 'late-conflict']) {
   test('KORU 分批单币核仓同时收到持仓回报 ' + mode, async t => {
     t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
     const f = await exchange(t);
     await f.start({ qty: '300', slice: '200', intervalSec: 5 });
     f.flags.skipPosition = true;
-    let pushed = false;
+    let pushed = false, first = true;
     const lookups: string[] = [];
     f.flags.onIoc = o => {
       f.fill(o, o.qty);
       f.hooks.beforeAccount = async () => {
         if (pushed) return;
+        if (first && mode === 'late-strict') {
+          first = false;
+          f.hooks.onLookup = row => { lookups.push(row.exchange_type); };
+          f.push('asset', { ...f.asset(), available_balance: '90000' });
+          return;
+        }
         pushed = true;
         f.push('position', { ...f.position('BINANCE'), attribute: mode === 'adl-position' ? 'ADL' : 'COMMON',
           update_time: String(Date.now() - (mode.startsWith('late-') ? 500 : 0)) });
@@ -1745,7 +1930,7 @@ for (const mode of ['same', 'late-position', 'adl-position', 'late-conflict']) {
     const j = f.ledger().job!;
     assert.ok(pushed, j.message);
     assert.equal(j.done, '200', j.message);
-    if (mode === 'same' || mode === 'late-position') {
+    if (mode === 'same' || mode === 'late-position' || mode === 'late-strict') {
       assert.equal(j.status, 'running', j.message);
       assert.deepEqual(lookups.sort(), ['BINANCE', 'GATE']);
       assert.equal(j.nextAt, Date.now() + 5000);

@@ -617,7 +617,7 @@ async function confirmedAccount(
   maker: Intent | null,
   previous: Account['positions'],
   advanced?: (a: Account) => boolean,
-  check?: (a: Account, debitStart?: number, assetsChanged?: boolean) => 'refresh-assets' | 'refresh-positions' | void,
+  check?: (a: Account, debitStart?: number, assetsChanged?: boolean) => 'refresh-assets' | 'refresh-positions' | 'verify' | void,
   start?: Account['positions'],
   settled?: ReadonlyMap<string, SettledOrder>,
   beforeRead?: () => number | undefined,
@@ -631,17 +631,14 @@ async function confirmedAccount(
   while (posAttempt < positionDelays.length) {
     const debitStart = beforeRead?.();
     let a: Account;
-    let laggingTime = false;
+    const inspection: { result?: ReturnType<NonNullable<typeof check>> } = {};
     try {
-      let retryAssets = false;
       a = await liveAccount(rt, maker, check ? (acc, changed) => {
-        const retry = check(acc, debitStart, changed);
-        retryAssets = retry === 'refresh-assets';
-        laggingTime = retry === 'refresh-positions';
+        inspection.result = check(acc, debitStart, changed);
       } : undefined, settled, requireAllSymbols);
       // Stay inside this read loop. Position and open-order lag counters
       // must survive an intervening asset update.
-      if (retryAssets) continue;
+      if (inspection.result === 'refresh-assets') continue;
     } catch (error) {
       // Only retry an idle read. Never delay withdrawal of a live order.
       if (!maker && !requireAllSymbols && networkAttempt < 2 && canRepeatIdleRead(rt, error)) {
@@ -668,11 +665,12 @@ async function confirmedAccount(
     }
     try {
       requireOwned(rt.book.state, a, rt.now());
-      if (laggingTime) throw conflict('复查时持仓更新时间早于已确认成交或缺失');
+      if (inspection.result === 'refresh-positions') throw conflict('复查时持仓更新时间早于已确认成交或缺失');
       return a;
     } catch (error) {
-      // During asynchronous reconciliation each leg can reflect a different
-      // prefix of this batch. Only an exact final match can release the batch.
+      // Only an explicitly classified lag can be retried in a split
+      // KORU opening. Other execution modes keep their original policy.
+      if (inspection.result === 'verify') throw error;
       const lag = start && betweenFills(a.positions, start, rt.book.state.owned);
       posAttempt++;
       if (posAttempt >= positionDelays.length || rt.stopping() || (!lag && venues.some(v => !new D(a.positions[v]).eq(previous[v])))) {
@@ -934,6 +932,20 @@ export async function executeMaker(rt: Runtime, initialPrice: Pricing, initialGu
     throw conflict(reason);
   }
 
+  // Classify every account while its raw venue timestamps are still present.
+  // An advancing maker can only trigger an order lookup. Neither an asset
+  // refresh nor an earlier lagging read excuses a newer position shortfall.
+  function positionProof(a: Account, start: Account['positions'], maker?: Intent) {
+    if (!auditAssets) return;
+    const snapshot = { ...a, openOrders: [] };
+    requireCurrent(snapshot, now());
+    if (maker && book.state.job?.pending?.text === maker.text &&
+        new D(a.positions.GATE).gt(book.state.owned.GATE) && withinMaker(rt, maker, a)) return 'advance';
+    if (betweenFills(a.positions, start, book.state.owned) && fast!.laggingQuantities(a, !!maker)) return 'prefix';
+    requireOwned(book.state, snapshot, now());
+    return fast!.positionLag(a) ? 'old-time' : 'current';
+  }
+
   function idleTaskCurrent(fault: PushFault | undefined) {
     const s = book.state, current = s.job;
     return !stopBatch && !rt.stopping() && !disconnected && link?.ws.alive && link === rt.link &&
@@ -969,13 +981,15 @@ export async function executeMaker(rt: Runtime, initialPrice: Pricing, initialGu
     const a = await confirmedAccount(rt, null, previous, undefined, (acc, readStart, changed) => {
       raw = acc;
       fast?.checkRest(acc, readStart);
+      const position = positionProof(acc, start);
+      const verdict = position === 'prefix' || position === 'old-time' ? 'refresh-positions' : position ? 'verify' : undefined;
       // A cancel-not-found with a proven full fill still needs the account
       // check below. Preserve its risk denial as a pause once ownership agrees.
       if (auditAssets && missingCancelId && acc.openBlocked) {
         const detail = makerBase(acc)?.assetIssue?.reason;
         recoveryVeto ||= acc.openBlocked + (detail ? '，' + detail : '');
         noteFailure(recoveryVeto);
-        return;
+        return verdict;
       }
       missing = inspectAsset(acc, stage);
       // A valid single-USDT notification tightens the available amount
@@ -992,10 +1006,9 @@ export async function executeMaker(rt: Runtime, initialPrice: Pricing, initialGu
         // A position can lag the same execution as its balance update.
         // Only a provably older prefix can use the existing position retry.
         // Charge both budgets and still require exact ownership afterwards.
-        const lag = changed && betweenFills(acc.positions, start, book.state.owned) && fast?.laggingQuantities(acc);
+        const lag = verdict === 'refresh-positions';
         if ((strict || refreshing || lag) && changed && !acc.openOrders.length) {
-          if (lag) requireCurrent(acc, now());
-          else requirePlan(book.state, acc, plan, now(), book.state.job!.done, job.startOwned ?? '0');
+          if (!lag) requirePlan(book.state, acc, plan, now(), book.state.job!.done, job.startOwned ?? '0');
           requireRefresh();
           if (assetRefreshes >= 2) throw conflict(missing + '，本批资产补读已达上限');
           assetRefreshes++;
@@ -1008,14 +1021,7 @@ export async function executeMaker(rt: Runtime, initialPrice: Pricing, initialGu
         if (acc.openOrders.length || strict || interrupted()) throw conflict(missing);
         requireOwned(book.state, acc, now());
       }
-      if (!missing && !acc.openOrders.length && auditAssets && !recoveryVeto) {
-        // Every supplemental read must independently prove a lagging
-        // quantity. A newer shortfall is a veto even if the next GET agrees.
-        if ((strict || refreshing) && !(betweenFills(acc.positions, start, book.state.owned) && fast?.laggingQuantities(acc))) {
-          requireOwned(book.state, acc, now());
-        }
-        if (fast?.positionLag(acc)) return 'refresh-positions';
-      }
+      return verdict;
     }, start, settledInBatch, () => {
       if (refreshing) requireRefresh();
       return fast?.debitCount;
@@ -1586,16 +1592,16 @@ export async function executeMaker(rt: Runtime, initialPrice: Pricing, initialGu
           previous,
           advanced,
           (acc, readStart) => {
-            if (recovering && !fast?.canRecheckHedge(recovering.id, acc)) throw conflict('部分成交复查时专户风险或持仓身份未核实');
             fast?.checkRest(acc, readStart);
+            const position = positionProof(acc, orderBase.positions, maker);
+            if (recovering && !fast?.canRecheckHedge(recovering.id, acc, position === 'prefix')) {
+              throw conflict('部分成交复查时专户风险或持仓身份未核实');
+            }
             if (hedgeRechecks && (acc.openOrders.length || !completeOpenOrderList(acc.openOrders))) {
               throw conflict('对冲补读未核实完整空挂单列表');
             }
-            if (auditAssets && hedgeRechecks &&
-                !(betweenFills(acc.positions, orderBase.positions, book.state.owned) && fast?.laggingQuantities(acc, true))) {
-              requireOwned(book.state, acc, now());
-            }
-            const lagging = auditAssets && fast?.positionLag(acc);
+            if (hedgeRechecks && position === 'advance') throw conflict('对冲补读时实仓超出已确认的原单成交');
+            const lagging = position === 'old-time' || position === 'prefix';
             const assetIssue = inspectAsset(acc, '对冲核仓');
             if (auditAssets && acc.openBlocked) throw conflict(acc.openBlocked);
             if (lagging && !assetIssue && !hedgeRechecks && !recovering &&
@@ -1612,15 +1618,14 @@ export async function executeMaker(rt: Runtime, initialPrice: Pricing, initialGu
               const partial = new D(book.state.job!.makerFilled!).lt(maker.qty);
               if (acc.openBlocked || (acc.openOrders.length && !partial)) throw conflict(issue);
               const snapshot = { ...acc, openOrders: [] };
-              if (lagging && completeOpenOrderList(acc.openOrders) &&
-                  betweenFills(acc.positions, orderBase.positions, book.state.owned) && fast?.laggingQuantities(acc)) {
-                requireCurrent(snapshot, now());
+              if (position === 'prefix' && completeOpenOrderList(acc.openOrders)) {
                 if (partial && !recovering) throw new DrainBeforeHedge(issue);
                 return 'refresh-positions';
               }
               if (!partial || !observeAccount(snapshot)) requireOwned(book.state, snapshot, now());
               missing = issue;
             }
+            return position ? 'verify' : undefined;
           },
           marketHedge && fast ? orderBase.positions : undefined,
           settledInBatch,
@@ -3006,6 +3011,7 @@ export async function executeMaker(rt: Runtime, initialPrice: Pricing, initialGu
       return { pause: true, message: message.includes(reason) ? message : reason + '，' + message };
     }
     const current = book.state.job!;
+    if (auditAssets && !outcome.pause) fast?.guard();
     if (auditAssets && fast && exitAccount && !outcome.pause && !interrupted() && !stopBatch &&
         current.status === 'running' && new D(current.done).gt(batchStartDone) && new D(current.done).lt(plan.qty)) {
       // A restriction can arrive with the hedge itself, before the final

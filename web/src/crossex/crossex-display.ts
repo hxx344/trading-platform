@@ -14,6 +14,11 @@ export function verifiedLeverageNotice({ notice, pendingLeverage }: Pick<State, 
   return Boolean(match && (isLegacyVenue(match[1]) || parseSymbolInfo(match[1])));
 }
 
+/** 系统停下后仍会自动核对并续跑。冲突和待核调仓只能人工处理。 */
+export const autoRecovering = (job: Job, state: State) =>
+  Boolean(job.autoResume) && (job.status === 'paused' || job.status === 'review') && !job.stopRequested &&
+  !state.pendingConflict && !state.iocConflict && !state.rebalance?.pending;
+
 export function taskPercent(done: string, target: string) {
   const pct = new ProgressDecimal(done).times(100).div(target);
   if (!pct.isFinite()) return { label: '—', value: undefined };

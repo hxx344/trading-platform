@@ -17,7 +17,7 @@ const plan: Plan = {
   mode: 'rpi', action: 'open', short: 'BINANCE', qty: '10', slice: '10', intervalSec: 3,
   spreadBps: '1', slippageBps: '5', capital: '100000', gateLeverage: '10', shortLeverage: '10', feeBps: '5', dividend: '0',
 };
-async function fixture(t: TestContext) {
+async function fixture(t: TestContext, extra: Partial<ServiceOptions> = {}) {
   const dir = mkdtempSync(join(tmpdir(), 'tp-rpi-'));
   const a: Account = {
     uid: '42', at: 0, available: '100000', equity: '100000', initialMargin: '0', positions: flat(), openOrders: [], risks: {},
@@ -131,6 +131,7 @@ async function fixture(t: TestContext) {
       },
       async proveMissing() { assert.fail(); }, async setLeverage() { assert.fail(); },
     }),
+    ...extra,
   };
   let service = openCrossEx(opts), jobId = '';
   t.after(() => { service.close(); rmSync(dir, { recursive: true, force: true }); });
@@ -1200,7 +1201,7 @@ for (const leg of ['RPI', 'IOC', 'foreign']) {
 }
 
 test('已有归属配对持仓发起 RPI 继续开仓：1s 跟踪、增量对冲、跨重启恢复及合并跨档自动撤单', async t => {
-  const f = await fixture(t);
+  const f = await fixture(t, { autoResume: false });
   // 1. 首次空仓 RPI 开仓 10 股完成
   await f.start({ qty: '10', slice: '10' });
   f.flags.placing = o => { if (o.tif === 'RPI') f.fill(o, '10'); };
@@ -1345,7 +1346,7 @@ for (const mode of ['maker', 'rpi'] as const) {
 }
 
 for (const mode of ['maker', 'rpi'] as const) test(mode + ' 残腿补对冲须显式确认原模式，补齐后暂停且不重复累加批次', async t => {
-  const f = await fixture(t);
+  const f = await fixture(t, { autoResume: false });
   f.flags.ioc = '0';
   f.flags.placing = o => {
     if (o.tif === (mode === 'maker' ? 'POC' : 'RPI')) f.fill(o, '4', true);

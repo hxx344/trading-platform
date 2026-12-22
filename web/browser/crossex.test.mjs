@@ -5,6 +5,7 @@ import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { test } from 'node:test';
 import { saveCredentials } from '../../src/crossex/credentials.ts';
+import { OrderRejected } from '../../src/crossex/client.ts';
 import { openLedger } from '../../src/crossex/ledger.ts';
 import { crossExModule, crossExTradeRequests } from '../../src/crossex/module.ts';
 import { openCrossEx } from '../../src/crossex/service.ts';
@@ -138,6 +139,7 @@ async function tradingSite(t, leverage = { GATE: '25', BINANCE: '20', OKX: '12' 
         },
         async place(intent) {
           guard();
+          if (flags.rejectHedge && intent.venue !== 'GATE') throw new OrderRejected('交易所拒绝');
           const id = String(orders.length + 1);
           const filled = flags.skipHedge && intent.venue !== 'GATE' ? '0' :
             intent.tif === 'IOC' && flags.iocFill ? flags.iocFill : intent.qty;
@@ -320,7 +322,7 @@ test('CrossEx 开仓挂单在途时，任务和草稿独立显示整笔双腿预
     ];
     if (mode !== 'pending') body.pendingId = 'confirmed-id';
     if (mode === 'almost') body.job.done = '999.999999999999999999999999';
-    if (mode === 'cancel') body.job.status = 'paused';
+    if (mode === 'cancel') { body.job.status = 'paused'; delete body.job.autoResume; }
     if (mode === 'conflict') body.pendingConflict = true;
     if (mode === 'blocked') body.notice = '执行账本暂不可写，已拦截所有新委托，恢复后须人工核对';
     if (mode === 'reverse') {
@@ -1217,6 +1219,10 @@ test('CrossEx 连接换版、原号封存、未决杠杆及查无委托的独立
   await page.locator('.cx-progress').getByText('执行中').waitFor();
   await service.tick();
   await refresh();
+  await page.locator('.cx-progress').getByText('自动恢复中', { exact: true }).waitFor();
+  assert.equal(await button('归档查无委托').count(), 0);
+  await click('暂停');
+  await confirm('确认暂停');
   await button('归档查无委托').waitFor();
   assert.ok(await button('归档查无委托').isDisabled());
   now += 120001;
@@ -2199,6 +2205,71 @@ test('CrossEx 常驻持仓情况、拒单后自动待补对冲恢复与双腿一
   await layout(page, '390-positions-balanced');
 });
 
+test('CrossEx 分批任务单腿时显示自动恢复中，可暂停退出，放行后自动补齐续跑，1280 / 390', { timeout: 60000 }, async t => {
+  const { site, service, positions, orders, flags } = await tradingSite(t);
+  const send = (op, data, id) => service.command(op, { requestId: id, confirm: true, ...data }, 'auto');
+  await send('setup', { bindingVersion: (await service.state('BINANCE')).bindingVersion,
+    credentials: { key: 'fixture-key', secret: 'fixture-secret' } }, 'auto-setup');
+  const browser = await launchBrowser();
+  t.after(async () => browser.close());
+  const page = await openPage(t, browser, site, viewport);
+  const button = name => page.getByRole('button', { name, exact: true });
+  const progress = page.locator('.cx-progress');
+  const badge = name => progress.getByText(name, { exact: true }).waitFor();
+  const refresh = async () => {
+    const next = page.waitForResponse(r => r.url().includes('/api/crossex/state?') && r.ok());
+    await page.locator('.cx-header').getByRole('button', { name: '刷新' }).click();
+    await next;
+  };
+  const singleLeg = async id => {
+    flags.rejectHedge = true;
+    const view = await service.preview({ action: 'open', short: 'BINANCE', qty: '200', slice: '100', intervalSec: 1,
+      spreadBps: '-30', slippageBps: '10', capital: '100000', gateLeverage: '25', shortLeverage: '20', feeBps: '7.5', dividend: '0' }, 'auto');
+    await send('start', { previewId: view.previewId }, id);
+    await service.tick();
+    assert.equal((await service.state('BINANCE')).job.status, 'review');
+  };
+
+  await singleLeg('auto-start');
+  await page.goto(site.origin + '/#/crossex');
+  await badge('自动恢复中');
+  await progress.getByText(/当前有多头单腿 100 股，先按任务滑点上限补齐，连续 3 次补不上再只减仓平掉/).waitFor();
+  for (const name of ['继续执行', '修改参数', '去一键平衡', '核对订单与持仓', '已在外部全平', '继续等价差补对冲']) {
+    assert.equal(await progress.getByRole('button', { name, exact: true }).count(), 0, name);
+  }
+  await layout(page, '1280-auto-recovering');
+  await page.setViewportSize(mobile);
+  await layout(page, '390-auto-recovering');
+
+  flags.rejectHedge = false;
+  const deadline = Date.now() + 20_000;
+  while ((await service.state('BINANCE')).job.status !== 'completed') {
+    assert.ok(Date.now() < deadline, (await service.state('BINANCE')).job.message);
+    await new Promise(resolve => setTimeout(resolve, 200));
+    await service.tick();
+  }
+  assert.deepEqual(positions, { GATE: '200', BINANCE: '-200', OKX: '0' });
+  assert.equal(orders.filter(o => o.text.startsWith('koru-bh-')).length, 1);
+  await refresh();
+  await badge('已完成');
+
+  await page.setViewportSize(viewport);
+  await singleLeg('auto-again');
+  await refresh();
+  await badge('自动恢复中');
+  await button('暂停').click();
+  await page.getByRole('dialog').getByText(/停止自动恢复。未决委托和单腿须人工核对/).waitFor();
+  await page.getByRole('dialog').getByRole('button', { name: '确认暂停', exact: true }).click();
+  await badge('待核对');
+  assert.ok(await button('核对订单与持仓').isEnabled());
+  assert.equal((await service.state('BINANCE')).job.autoResume, undefined);
+  flags.rejectHedge = false;
+  const sent = orders.length;
+  await new Promise(resolve => setTimeout(resolve, 2500));
+  await service.tick();
+  assert.equal(orders.length, sent);
+  await layout(page, '1280-auto-exited');
+});
 test('CrossEx 冲突死循环解困：实盘升级态隐藏普通核对、409 白名单提示、核实结清与满 120 秒外部全平交接，1280 / 390', { timeout: 30000 }, async t => {
   const browser = await launchBrowser();
   t.after(async () => browser.close());

@@ -177,6 +177,9 @@ export function isLegacyExecution(plan: Pick<Plan, 'pair' | 'short' | 'mode' | '
   return isLegacyKoruPair(resolvePair(plan)) && resolveMakerLeg(plan) === 'A';
 }
 
+export const canAutoResume = (plan: Plan) =>
+  !plan.dividendMandate && !plan.korea && !koreaPair(resolvePair(plan)) && new Decimal(plan.qty).gt(plan.slice);
+
 export function resolveRoleSpecs(pair: PairConfig, makerLeg: MakerLeg): { makerLeg: MakerLeg; makerSpec: LegSpec; hedgeSpec: LegSpec } {
   return makerLeg === 'B'
     ? { makerLeg: 'B', makerSpec: pair.legB, hedgeSpec: pair.legA }

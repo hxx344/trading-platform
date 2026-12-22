@@ -1,0 +1,393 @@
+import assert from 'node:assert/strict';
+import { randomUUID } from 'node:crypto';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { test, type TestContext } from 'node:test';
+import { OrderRejected } from '../src/crossex/client.ts';
+import { D } from '../src/crossex/guards.ts';
+import { flat } from '../src/crossex/ledger.ts';
+import type { Quote } from '../src/crossex/market.ts';
+import { canAutoResume, PAIR_PRESETS } from '../src/crossex/pair.ts';
+import { openCrossEx, type Operation, type ServiceOptions } from '../src/crossex/service.ts';
+import type { Account, Intent, LegacyVenue, Order, Plan, Venue } from '../src/crossex/types.ts';
+
+const plan: Plan = {
+  action: 'open', short: 'BINANCE', qty: '45', slice: '15', intervalSec: 5,
+  spreadBps: '-50', slippageBps: '5', capital: '100000', gateLeverage: '10', shortLeverage: '10', feeBps: '5', dividend: '0',
+};
+const REFUSED = new OrderRejected('交易所拒绝');
+
+async function fixture(t: TestContext, extra: Partial<ServiceOptions> = {}) {
+  const dir = mkdtempSync(join(tmpdir(), 'tp-cx-resume-'));
+  const a: Account = {
+    uid: '42', at: 0, available: '100000', equity: '100000', initialMargin: '0', positions: flat(), openOrders: [], risks: {},
+    leverage: { GATE: '10', BINANCE: '10', OKX: '10' }, openBlocked: null,
+  };
+  const orders: Order[] = [], notices: string[] = [];
+  let sent = 0, locked = false;
+  const flags = {
+    now: Date.now(), shortBid: '10.01', hidden: false, lost: false,
+    place: (_: Intent): string | Error | undefined => undefined,
+    onPlaced: (_: Order) => {},
+    beforePlace: async (_: Intent) => {},
+  };
+  const quote = (venue: Venue): Quote => {
+    const bid = venue === 'GATE' ? '9.99' : flags.shortBid, ask = venue === 'GATE' ? '10' : '10.02';
+    return {
+      venue, at: flags.now, bid, ask, bids: [[bid, '10000']], asks: [[ask, '10000']],
+      mark: '10', markAt: flags.now, capacity: null, capacityAt: flags.now, capacityError: null,
+      funding: '0', nextFunding: flags.now + 90000, ruleAt: flags.now, error: null,
+      rule: { supportRpi: true, min: '0.1', minNotional: '5', step: '0.1', maxLimit: '50000', maxMarket: '1000', tick: '0.001',
+        defaultLeverage: '5', tiers: [{ min: '0', max: '999999', leverage: '25', maintenance: '0.01', deduction: '0' }] },
+    };
+  };
+  const opts: ServiceOptions = {
+    dir, now: () => flags.now, assertWriter() {},
+    async pause(ms) { flags.now += ms; },
+    holdLocks: async () => { assert.equal(locked, false); locked = true; return { release() { locked = false; } }; },
+    market: { async read(short) { return { gate: quote('GATE'), short: quote(short) }; } },
+    notifyOnce: (_key, text) => { notices.push(text); },
+    clientFactory: (_credentials, _fetch, guard) => ({
+      async account() { return structuredClone({ ...a, at: flags.now }); },
+      async history() { return { orders: [], trades: [] }; },
+      async subscribe() { return () => {}; },
+      async place(intent) {
+        await flags.beforePlace(intent);
+        try { guard!(); }
+        catch { throw new OrderRejected('CrossEx 发送前检查未通过，请求未发出'); }
+        assert.ok(locked);
+        sent++;
+        const outcome = flags.place(intent);
+        if (outcome instanceof Error) throw outcome;
+        const filled = outcome ?? intent.qty;
+        const order: Order = { ...intent, id: String(sent), at: flags.now, terminal: true, filled,
+          average: filled === '0' ? null : intent.price || flags.shortBid, status: filled === intent.qty ? 'FILLED' : 'CANCELLED' };
+        orders.push(order);
+        const v = intent.venue as LegacyVenue;
+        a.positions[v] = new D(a.positions[v]).plus(new D(filled).times(intent.side === 'BUY' ? 1 : -1)).toFixed();
+        flags.onPlaced(order);
+        if (flags.lost) throw new Error('connection lost');
+        return order.id;
+      },
+      async lookup(intent) { return flags.hidden ? null : orders.find(o => o.text === intent.text) ?? null; },
+      async cancel() { assert.fail('不应撤单'); },
+      async proveMissing() { assert.fail('不应归档'); },
+      async setLeverage() { assert.fail('不应调杠杆'); },
+    }),
+    ...extra,
+  };
+  let service = openCrossEx(opts);
+  t.after(() => { service.close(); rmSync(dir, { recursive: true, force: true }); });
+  const command = (op: Operation, params: object) =>
+    service.command(op, { requestId: randomUUID(), confirm: true, ...params }, 'session');
+  const state = () => service.state('BINANCE');
+  await command('setup', { bindingVersion: (await state()).bindingVersion, credentials: { key: 'fictional-key', secret: 'fictional-secret' } });
+  const job = async () => (await state()).job!;
+  return {
+    a, flags, orders, notices, state, job, command,
+    get sent() { return sent; },
+    get service() { return service; },
+    restart() { service.close(); service = openCrossEx(opts); },
+    async start(changes: Partial<Plan> = {}) {
+      const view = await service.preview({ ...plan, ...changes }, 'session');
+      await command('start', { previewId: view.previewId, ...(changes.mode ? { mode: changes.mode } : {}),
+        ...(changes.makerLeg ? { makerLeg: changes.makerLeg } : {}) });
+    },
+    async control(action: string, fields: object = {}) {
+      return command('control', { jobId: (await job()).id, action, ...fields });
+    },
+    async run(seconds: number, until?: () => Promise<boolean>) {
+      for (let i = 0; i < seconds; i++) {
+        flags.now += 1000;
+        await service.tick();
+        if (await until?.()) return;
+      }
+      if (until) assert.fail('未在时限内到达预期状态：' + JSON.stringify(await job()));
+    },
+  };
+}
+type Fixture = Awaited<ReturnType<typeof fixture>>;
+const status = (f: Fixture, value: string) => async () => (await f.job()).status === value;
+const net = (f: Fixture) => new D(f.a.positions.GATE).plus(f.a.positions.BINANCE).toFixed();
+const texts = (f: Fixture, prefix: string) => f.orders.filter(o => o.text.startsWith(prefix));
+
+test('分批开仓对冲被拒后自动补齐缺失腿并续跑到完成，无需人工命令', async t => {
+  const f = await fixture(t);
+  let refused = 0;
+  f.flags.place = i => i.text.startsWith('koru-h-') && !refused++ ? REFUSED : undefined;
+  await f.start();
+  await f.service.tick();
+  assert.equal((await f.job()).status, 'review');
+  assert.equal(net(f), '15');
+  await f.run(60, status(f, 'completed'));
+  const [repair, ...more] = texts(f, 'koru-bh-');
+  assert.equal(more.length, 0);
+  assert.deepEqual([repair.venue, repair.side, repair.qty, repair.tif, repair.reduceOnly], ['BINANCE', 'SELL', '15', 'FOK', false]);
+  assert.ok(new D(repair.price).gte(new D('10.01').times('0.9995').minus('0.001')), repair.price);
+  assert.deepEqual(f.a.positions, { GATE: '45', BINANCE: '-45', OKX: '0' });
+  assert.equal((await f.job()).done, '45');
+  assert.equal(texts(f, 'koru-br-').length, 0);
+  assert.equal(new Set(f.orders.map(o => o.text)).size, f.orders.length);
+  assert.deepEqual(f.notices, []);
+});
+
+test('补齐连续 3 次不成交后只减仓平掉多出的一腿，盘口恢复后继续计划', async t => {
+  const f = await fixture(t);
+  let blocked = true;
+  f.flags.place = i => i.venue === 'BINANCE' && !i.reduceOnly && blocked ? '0' : undefined;
+  f.flags.onPlaced = o => { if (o.text.startsWith('koru-br-')) blocked = false; };
+  await f.start();
+  await f.run(400, status(f, 'completed'));
+  assert.equal(texts(f, 'koru-bh-').filter(o => o.filled === '0').length, 3);
+  const [reduce, ...more] = texts(f, 'koru-br-');
+  assert.equal(more.length, 0);
+  assert.deepEqual([reduce.venue, reduce.side, reduce.qty, reduce.reduceOnly], ['GATE', 'SELL', '15', true]);
+  assert.deepEqual(f.a.positions, { GATE: '45', BINANCE: '-45', OKX: '0' });
+});
+
+test('对冲腿一直无法成交时最多减仓 3 次，停在两腿配平并通知人工', async t => {
+  const f = await fixture(t);
+  f.flags.place = i => i.venue === 'BINANCE' && !i.reduceOnly ? REFUSED : undefined;
+  await f.start();
+  await f.run(2000, async () => !(await f.job()).autoResume);
+  const job = await f.job();
+  assert.equal(job.status, 'paused');
+  assert.match(job.message, /连续 3 次补齐失败并减仓，已停止自动恢复/);
+  assert.equal(texts(f, 'koru-br-').length, 3);
+  assert.equal(net(f), '0');
+  assert.equal(f.notices.length, 1);
+  const { sent } = f;
+  await f.run(600);
+  assert.equal(f.sent, sent);
+});
+
+test('平仓出现单腿只发只减仓委托，不反向补仓', async t => {
+  const f = await fixture(t);
+  await f.start();
+  await f.run(60, status(f, 'completed'));
+  const before = f.orders.length;
+  let refused = 0;
+  f.flags.place = i => i.venue === 'BINANCE' && refused++ < 7 ? REFUSED : undefined;
+  await f.start({ action: 'close', qty: '30', spreadBps: '-100' });
+  await f.run(600, status(f, 'completed'));
+  assert.ok(texts(f, 'koru-br-').length > 0);
+  assert.ok(f.orders.slice(before).every(o => o.reduceOnly));
+  assert.equal(texts(f, 'koru-bh-').length, 0);
+  assert.deepEqual(f.a.positions, { GATE: '15', BINANCE: '-15', OKX: '0' });
+});
+
+test('重启前运行中的分批任务按原号核清后自动续跑，未决委托不重发', async t => {
+  for (const when of ['between', 'pending'] as const) {
+    const f = await fixture(t);
+    await f.start();
+    if (when === 'between') await f.run(1);
+    else {
+      f.flags.lost = f.flags.hidden = true;
+      await f.service.tick();
+      assert.ok((await f.job()).pending);
+    }
+    const before = f.orders.length;
+    f.restart();
+    assert.match((await f.job()).message, /正在自动核对/);
+    f.flags.lost = f.flags.hidden = false;
+    await f.run(120, status(f, 'completed'));
+    assert.deepEqual(f.a.positions, { GATE: '45', BINANCE: '-45', OKX: '0' }, when);
+    assert.ok(f.orders.length > before);
+    assert.equal(new Set(f.orders.map(o => o.text)).size, f.orders.length);
+    assert.equal(f.sent, f.orders.length);
+  }
+});
+
+test('升级前已暂停的任务、单批任务和关闭自动续跑的服务重启后都不续跑', async t => {
+  const single = await fixture(t);
+  single.flags.place = i => i.venue === 'BINANCE' ? REFUSED : undefined;
+  await single.start({ qty: '15' });
+  await single.run(300);
+  assert.equal((await single.job()).autoResume, undefined);
+  assert.equal((await single.job()).status, 'review');
+  assert.equal(single.orders.length, 1);
+
+  const off = await fixture(t, { autoResume: false });
+  await off.start();
+  await off.run(1);
+  off.restart();
+  await off.run(300);
+  assert.equal((await off.job()).status, 'paused');
+  assert.equal(off.orders.length, 2);
+
+  const paused = await fixture(t);
+  await paused.start();
+  await paused.run(1);
+  await paused.control('pause');
+  paused.restart();
+  await paused.run(300);
+  assert.equal((await paused.job()).status, 'paused');
+  assert.equal(paused.orders.length, 2);
+});
+
+test('自动恢复期间暂停、停止、急停、重连账户后不再下单，重启也不唤醒', async t => {
+  for (const action of ['pause', 'stop', 'kill', 'setup'] as const) {
+    const f = await fixture(t);
+    f.flags.place = i => i.venue === 'BINANCE' ? REFUSED : undefined;
+    await f.start();
+    await f.service.tick();
+    assert.ok((await f.job()).autoResume, action);
+    assert.equal((await f.job()).status, 'review');
+    if (action === 'pause') assert.match((await f.control('pause')).message, /已停止自动恢复/);
+    if (action === 'stop') {
+      await assert.rejects(f.control('stop'), /当前状态/);
+      await f.control('pause');
+    }
+    if (action === 'kill') f.service.preemptInFlight();
+    if (action === 'setup') await f.command('setup', {
+      bindingVersion: (await f.state()).bindingVersion, credentials: { key: 'next-key', secret: 'next-secret' },
+    });
+    assert.equal((await f.job()).autoResume, undefined, action);
+    f.flags.place = () => undefined;
+    const { sent } = f;
+    await f.run(300);
+    f.restart();
+    await f.run(300);
+    assert.equal(f.sent, sent, action);
+    assert.equal(net(f), '15');
+  }
+});
+
+test('自动补齐发出前收到暂停，在发送边界拦下', async t => {
+  const f = await fixture(t);
+  f.flags.place = i => i.text.startsWith('koru-h-') ? REFUSED : undefined;
+  await f.start();
+  await f.service.tick();
+  let paused = 0;
+  f.flags.beforePlace = async i => {
+    if (!i.text.startsWith('koru-bh-')) return;
+    assert.equal((await f.job()).pending!.text, i.text);
+    paused++;
+    await f.control('pause');
+  };
+  await f.run(120);
+  const job = await f.job();
+  assert.equal(paused, 1);
+  assert.equal(job.autoResume, undefined);
+  assert.equal(job.pending, null);
+  assert.equal(texts(f, 'koru-bh-').length, 0);
+  assert.equal(net(f), '15');
+});
+
+test('自动补齐回执丢失时保留原号，只查不重发，达上限后转人工', async t => {
+  const f = await fixture(t);
+  f.flags.place = i => {
+    if (i.text.startsWith('koru-h-')) return REFUSED;
+    if (i.text.startsWith('koru-bh-')) f.flags.lost = f.flags.hidden = true;
+    return undefined;
+  };
+  await f.start();
+  await f.run(10, async () => Boolean((await f.job()).pending));
+  const { text } = (await f.job()).pending!;
+  const { sent } = f;
+  await f.run(16_000, async () => !(await f.job()).autoResume);
+  assert.equal(f.sent, sent);
+  const job = await f.job();
+  assert.equal(job.pending!.text, text);
+  assert.equal(job.status, 'review');
+  assert.match(job.message, /40 次仍未通过，已停止自动恢复/);
+
+  // 同一场景若原号稍后可查，则按成交入账并续跑。
+  const g = await fixture(t);
+  g.flags.place = i => {
+    if (i.text.startsWith('koru-bh-')) g.flags.lost = g.flags.hidden = true;
+    return i.text.startsWith('koru-h-') && !g.orders.some(o => o.text.startsWith('koru-bh-')) ? REFUSED : undefined;
+  };
+  await g.start();
+  await g.run(10, async () => Boolean((await g.job()).pending));
+  g.flags.lost = g.flags.hidden = false;
+  await g.run(200, status(g, 'completed'));
+  assert.equal(texts(g, 'koru-bh-').length, 1);
+  assert.deepEqual(g.a.positions, { GATE: '45', BINANCE: '-45', OKX: '0' });
+});
+
+test('实仓与归属不符时不下单，恢复一致后才续跑；授权满 24 小时转人工', async t => {
+  const f = await fixture(t);
+  await f.start();
+  await f.run(1);
+  f.a.positions.GATE = '20';
+  await f.run(120);
+  assert.equal(f.orders.length, 2);
+  assert.match((await f.job()).message, /秒后自动恢复（\d+\/40）/);
+  f.a.positions.GATE = '15';
+  await f.run(200, status(f, 'completed'));
+  assert.deepEqual(f.a.positions, { GATE: '45', BINANCE: '-45', OKX: '0' });
+
+  const e = await fixture(t);
+  e.flags.place = i => i.venue === 'BINANCE' ? REFUSED : undefined;
+  await e.start();
+  await e.service.tick();
+  e.flags.now += 86_400_000;
+  e.flags.place = () => undefined;
+  await e.run(60);
+  assert.equal(e.orders.length, 1);
+  assert.match((await e.job()).message, /24 小时.*已停止自动恢复/);
+});
+
+test('L205 不允许开仓时改为只减仓，不绕过仲裁补齐', async t => {
+  let blocked = false;
+  const f = await fixture(t, { checkL205() { if (blocked) throw new Error('L205 占用'); } });
+  f.flags.place = i => i.venue === 'BINANCE' ? REFUSED : undefined;
+  f.flags.onPlaced = () => { blocked = true; };
+  await f.start();
+  await f.run(200, async () => texts(f, 'koru-br-').length > 0);
+  assert.equal(texts(f, 'koru-bh-').length, 0);
+  assert.equal(net(f), '0');
+});
+
+test('等价差补对冲满 60 秒改按滑点上限补齐；用户选择继续等价差时一直等待', async t => {
+  const f = await fixture(t);
+  f.flags.onPlaced = o => { if (o.text.startsWith('koru-f-')) f.flags.shortBid = '9.5'; };
+  await f.start({ spreadBps: '0' });
+  await f.service.tick();
+  assert.equal((await f.job()).pendingHedge!.lastKind, 'spread');
+  await f.run(55);
+  assert.equal(f.orders.length, 1);
+  await f.run(15, async () => net(f) === '0');
+  assert.equal(texts(f, 'koru-bh-').length, 1);
+
+  const m = await fixture(t);
+  m.flags.onPlaced = o => { if (o.text.startsWith('koru-f-')) m.flags.shortBid = '9.5'; };
+  await m.start({ spreadBps: '0' });
+  await m.service.tick();
+  await m.control('pause');
+  const paused = await m.state();
+  await m.control('resume-hedge', { uid: '42', residualQty: '15', revision: paused.revision, mode: 'fok' });
+  await m.run(300);
+  assert.equal(m.orders.length, 1);
+  m.restart();
+  await m.run(300);
+  assert.equal(m.orders.length, 1, '重启后仍按用户选择等价差');
+  assert.equal((await m.job()).status, 'running');
+  m.flags.onPlaced = () => {};
+  m.flags.shortBid = '10.01';
+  await m.run(120, status(m, 'completed'));
+  assert.equal(texts(m, 'koru-b').length, 0);
+});
+
+test('普通 Maker 与 RPI 分批任务对冲失败后同样自动补齐并续跑', async t => {
+  for (const mode of ['maker', 'rpi'] as const) {
+    const f = await fixture(t);
+    let refused = 0;
+    f.flags.place = i => i.tif === 'IOC' && !refused++ ? '0' : undefined;
+    await f.start({ mode, qty: '20', slice: '10' });
+    await f.run(200, status(f, 'completed'));
+    assert.equal(texts(f, 'koru-bh-').length, 1, mode);
+    assert.deepEqual(f.a.positions, { GATE: '20', BINANCE: '-20', OKX: '0' }, mode);
+  }
+});
+
+test('除息、KORU/EWY 名义组合和单批计划不授予自动续跑', () => {
+  assert.equal(canAutoResume(plan), true);
+  assert.equal(canAutoResume({ ...plan, qty: plan.slice }), false);
+  assert.equal(canAutoResume({ ...plan, dividendMandate: {} as NonNullable<Plan['dividendMandate']> }), false);
+  const korea = PAIR_PRESETS.find(p => p.legB.symbol.includes('EWY') && p.legA.venue === 'BINANCE' && p.ratio === '3');
+  assert.ok(korea);
+  assert.equal(canAutoResume({ ...plan, pair: korea }), false);
+});

@@ -6,7 +6,7 @@ import { rememberEvidence, validateReport, watchEvidence, type privateReads } fr
 import { executePairBatch, reconcileGenericPending } from './generic-exec.ts';
 import { conflict, emptyEvidence, flat, venues, type Book, type Ledger } from './ledger.ts';
 import type { MarketFeed } from './market.ts';
-import { accountLevFor, isLegacyExecution, isLegacyKoruPair, isLegacyVenue, legacyKoruSymbol, resolvePair, splitOpenPlan } from './pair.ts';
+import { canAutoResume, accountLevFor, isLegacyExecution, isLegacyKoruPair, isLegacyVenue, legacyKoruSymbol, resolvePair, splitOpenPlan } from './pair.ts';
 import { koruWaitRisk, onlyMarketIssues, planHedgeSlice, priceBalance, pricePlan } from './pricing.ts';
 import { MarketMoved } from './maker-market.ts';
 import { advanceOrWaitOpen, executionReason, finishOpenCheck, logCheck, openReadCheck, readBatchInputs, waitForOpen } from './open-retry.ts';
@@ -53,13 +53,19 @@ export function transition(state: Ledger, status: Job['status'], message: string
   job.updatedAt = now;
   job.nextAt = status === 'running' ? now + job.plan.intervalSec * 1000 : null;
 }
-export function markRestart(book: Book, now: number) {
+export function markRestart(book: Book, now: number, autoResume = true) {
   const { job, inBatch, rebalance } = book.state;
   const jobInFlight = Boolean(job && (
     job.status === 'running' || job.pending || job.ioc || job.pendingHedge || (inBatch && !rebalance?.pending)
   ));
   if (jobInFlight) {
-    book.update(s => transition(s, s.inBatch ? 'review' : 'paused', '服务已重启，核对后手动继续', now));
+    const valid = Number.isSafeInteger(job!.validUntil) && now < job!.validUntil && now >= job!.validUntil - 86_400_000;
+    const auto = autoResume && valid && !job!.stopRequested && canAutoResume(job!.plan) && (job!.status === 'running' || Boolean(job!.autoResume));
+    book.update(s => {
+      if (auto) s.job!.autoResume = { attempts: 0, ...s.job!.autoResume, nextAt: now };
+      else delete s.job!.autoResume;
+      transition(s, s.inBatch ? 'review' : 'paused', auto ? '服务已重启，正在自动核对，通过后继续执行' : '服务已重启，核对后手动继续', now);
+    });
   } else if (rebalance?.pending) {
     book.update(s => {
       s.notice = '服务已重启，存在待核调仓委托，请核对后继续';

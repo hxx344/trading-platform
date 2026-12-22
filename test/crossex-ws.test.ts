@@ -1433,7 +1433,7 @@ for (const leg of ['GATE', 'BINANCE'] as const) {
   for (const mode of ['catch-up', 'fresh', 'fresh-after', 'zero', 'two-old', 'future', 'stale-id']) {
     test('KORU 分批普通核仓逐次确认成交时序 ' + leg + '/' + mode, async t => {
       t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
-      const f = await exchange(t);
+      const f = await exchange(t, undefined, { autoResume: false });
       await f.start({ qty: '300', slice: '200', intervalSec: 5 });
       f.flags.initial = '20';
       f.flags.skipPosition = true;
@@ -1477,7 +1477,7 @@ for (const leg of ['GATE', 'BINANCE'] as const) {
   for (const mode of ['good', 'missing', 'last', 'bad-copy', 'future', 'bad-price', 'adl']) {
     test('KORU 分批应答前无客户端单号的逐笔 ' + leg + '/' + mode, async t => {
       t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
-      const f = await exchange(t);
+      const f = await exchange(t, undefined, { autoResume: false });
       await f.start({ qty: '300', slice: '200', intervalSec: 5 });
       if (mode === 'last') {
         await f.service.tick();
@@ -1612,7 +1612,7 @@ for (const mode of ['partial', 'full', 'cancel-filled', 'partial-quantity', 'par
   'full-stale', 'partial-reduced', 'full-reduced', 'partial-low', 'full-low', 'partial-id', 'full-id', 'partial-expired', 'full-expired']) {
   test('KORU 分批对冲前补读持仓时间 ' + mode, async t => {
     t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
-    const f = await exchange(t);
+    const f = await exchange(t, undefined, { autoResume: false });
     await f.start({ qty: '300', slice: '200', intervalSec: 5 });
     f.flags.initial = '20';
     f.flags.skipPosition = mode !== 'partial-pushed';
@@ -1859,7 +1859,7 @@ test('KORU 分批足量撤销的市价单也核对逐笔金额', async t => {
 for (const mode of ['cancel-full', 'cancel-missing', 'cancel-partial', 'bad-gate', 'bad-short', 'copy-gate', 'copy-short']) {
   test('KORU 分批撤余和最后一批逐笔冲突 ' + mode, async t => {
     t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
-    const f = await exchange(t);
+    const f = await exchange(t, undefined, { autoResume: false });
     await f.start({ qty: '300', slice: '200', intervalSec: 5 });
     const cancel = mode.startsWith('cancel-');
     if (!cancel) {
@@ -1948,7 +1948,7 @@ for (const event of ['ordinary', 'low', 'partial-low', 'low-risk', 'mm-full', 'm
   'gate-price', 'short-price', 'gate-adl', 'short-adl']) {
   test('KORU 分批正常满成两腿推送与批末核仓 ' + event, async t => {
     t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
-    const f = await exchange(t);
+    const f = await exchange(t, undefined, { autoResume: false });
     await f.start({ qty: '300', slice: '200', intervalSec: 5 });
     if (event.endsWith('-time')) f.flags.skipPosition = true;
     function trade(o: Row) {
@@ -1995,7 +1995,7 @@ for (const event of ['gate-price', 'short-price', 'adl', 'first-trade', 'same-tr
   'short-echo', 'short-bad-echo', 'gate-time', 'short-time', 'lag-caught-up', 'next-time', 'cancel-time', 'cancel-next-time']) {
   test('KORU 分批复查满成后成交与持仓 ' + event, { timeout: 8000 }, async t => {
     t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
-    const f = await exchange(t);
+    const f = await exchange(t, undefined, { autoResume: false });
     await f.start({ qty: '300', slice: '200', intervalSec: 5 });
     f.flags.initial = '20';
     f.flags.skipPosition = true;
@@ -2111,7 +2111,7 @@ for (const event of ['echo-before', 'echo-after', 'echo-price', 'echo-new-fill',
 for (const event of ['good', 'before-hedge', 'after-hedge', 'cancelled-price']) {
   test('KORU 分批撤余后补读核实分段成交 ' + event, async t => {
     t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
-    const f = await exchange(t);
+    const f = await exchange(t, undefined, { autoResume: false });
     await f.start({ qty: '400', slice: '200', intervalSec: 5 });
     f.flags.initial = '20';
     f.hooks.restAssets = poolRows;
@@ -2777,7 +2777,7 @@ for (const matched of [true, false]) {
 for (const when of ['early-zero', 'late-loss', 'late-zero', 'early-gap']) {
   test('KORU 跨所保证金首读与跨批推送 ' + when, async t => {
     t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
-    const f = await exchange(t);
+    const f = await exchange(t, undefined, { autoResume: false });
     f.flags.initial = '20';
     f.hooks.restAssets = poolRows;
     const zero = { ...zeroUsdc, exchange_type: 'GATE' };
@@ -3263,7 +3263,7 @@ test('KORU 逐币核仓附属币种风险和同轮行情故障分别记下证据
 for (const phase of ['订阅', '批前', '重连', '批间', '批间断线', '在途', '并发', '缺失后冲突', '零行后人工暂停']) {
   test('KORU 逐币核仓不得用后续零行盖过风险 ' + phase, async t => {
     t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
-    const f = await exchange(t);
+    const f = await exchange(t, undefined, { autoResume: false });
     const id = await f.start({ qty: '20' });
     const risk = { ...zeroUsdc, liability: '0.000000000000000001' };
     const pushRisk = () => { f.push('asset', risk); f.push('asset', zeroUsdc); };

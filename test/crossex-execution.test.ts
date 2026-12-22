@@ -201,7 +201,7 @@ test('暂停编辑双 FOK 校验持仓、剩余保证金与读取期间急停，
 });
 
 test('CrossEx 真实账本分时开仓、暂停、重启、原号重放与只减平仓，停止后不得平外部仓', async t => {
-  const f = await fixture(t);
+  const f = await fixture(t, { autoResume: false });
   const { previewId } = await f.service.preview(plan, subject);
   const start = await f.send('start', { previewId }, 'same');
   assert.deepEqual(await f.send('start', { previewId }, 'same'), start);
@@ -268,7 +268,7 @@ test('CrossEx 首腿 POST 断开且查无时保锁，恢复只记确认成交，
 
 test('CrossEx 首腿后的风险档变化、滞后空仓、明确拒绝、部分成交都留痕并停止后续批次；价差暂不足则进入待补对冲等待并禁止开新批', async t => {
   for (const reason of ['tier', 'delay', 'refused', 'partial']) {
-    const f = await fixture(t);
+    const f = await fixture(t, { autoResume: false });
     f.flags.onPlace = async () => {
       if (reason === 'tier') f.a.risks.BINANCE = [{ min: '0', max: '1000000', leverage: '5', maintenance: '0.01', deduction: '0' }];
       if (reason === 'delay') f.flags.delayed = true;
@@ -365,7 +365,7 @@ test('CrossEx 等价差 24 小时后首次达标不得发单，恢复后获得�
 });
 
 test('KORU 分批开仓相同进度共享复查上限，人工续行与真实配对进度才重计', async t => {
-  const f = await fixture(t);
+  const f = await fixture(t, { autoResume: false });
   await f.start({ intervalSec: 1 });
   const expiry = (await f.read()).job!.validUntil;
   for (const [i, seconds] of [1, 2, 4, 8, 15, 30, 30, 30].entries()) {
@@ -401,7 +401,7 @@ test('KORU 分批开仓相同进度共享复查上限，人工续行与真实配
 
 test('KORU 分批开仓复查期间的人工控制、抢占、重启和风控变化均禁止恢复下单', async t => {
   for (const action of ['pause', 'stop', 'kill', 'restart', 'expire', 'margin', 'foreign', 'auth', 'unknown'] as const) {
-    const f = await fixture(t);
+    const f = await fixture(t, { autoResume: false });
     await f.start();
     f.flags.stale = true;
     await f.tick();
@@ -1270,8 +1270,8 @@ function privateReads(paths: Record<string, unknown>) {
   }, undefined, '42');
 }
 
-async function unresolved(t: TestContext) {
-  const f = await fixture(t);
+async function unresolved(t: TestContext, options?: Partial<ServiceOptions>) {
+  const f = await fixture(t, options);
   f.flags.unknown = f.flags.missing = f.flags.hideHistory = true;
   await f.start();
   await f.tick();
@@ -2018,7 +2018,7 @@ test('CrossEx 未回齐的匹配读取跨重启保留约束，另一完整读取
 
 for (const source of ['history', 'POST', 'unrelated']) {
   test('CrossEx 首次绑定订单号同步核对其他在途读取的无原号成交，重启不丢下限 ' + source, async t => {
-    const f = await fixture(t);
+    const f = await fixture(t, { autoResume: false });
     f.flags.missing = f.flags.hideHistory = true;
     f.flags.unknown = source !== 'POST';
     f.flags.onPlace = async () => {
@@ -2398,7 +2398,7 @@ test('CrossEx historyLoaded 与 historyError 反映真实加载结果：失败�
 });
 
 test('CrossEx review 60 秒休眠期间 state 遇 SQLITE_BUSY 触发 saveEvidence 失败立即唤醒进入 3 秒恢复', { timeout: 5000 }, async t => {
-  const { f, trade } = await unresolved(t);
+  const { f, trade } = await unresolved(t, { autoResume: false });
   const delays: number[] = [];
   const sleeping = signal(), woken = signal(), releaseRecovery = signal(), recovered = signal();
   const run = f.service.run({

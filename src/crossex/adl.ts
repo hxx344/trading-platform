@@ -273,6 +273,7 @@ export function createAdlMonitor(rt: Runtime, interrupt: () => void, storageFail
   }
   function stopAdding(draft: Ledger, message: string) {
     if (draft.rebalance) draft.rebalance.config.enabled = false;
+    if (draft.job) delete draft.job.autoResume;
     if (draft.job?.status === 'running') {
       draft.job.status = 'paused';
       draft.job.nextAt = null;
@@ -281,7 +282,7 @@ export function createAdlMonitor(rt: Runtime, interrupt: () => void, storageFail
     }
   }
   function suspend(message: string) {
-    if (book.state.job?.status === 'running' || book.state.rebalance?.config.enabled || book.state.adl?.arm) {
+    if (book.state.job?.status === 'running' || book.state.job?.autoResume || book.state.rebalance?.config.enabled || book.state.adl?.arm) {
       book.update(s => {
         stopAdding(s, message);
         s.adl ??= { seen: [] };

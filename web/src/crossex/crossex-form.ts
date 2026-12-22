@@ -6,7 +6,7 @@ import type { CostUnavailableReason, FeeSummary, UnmatchedReason } from '../../.
 import { computeLegBTargetQty, D, estimatePairBatchUsd, pickTierForNotional, qtyForPairAmount } from '../../../src/crossex/pair-pricing.ts';
 import {
   accountLevFor, accountMaxLevFor, accountPosFor, accountRisksFor,
-  baseCoinOf, formatLegShort, formatPairLabel, fxRateForCoin, isLegacyExecution, isLegacyKoruPair, isLegacyVenue,
+  baseCoinOf, canAutoResume, formatLegShort, formatPairLabel, fxRateForCoin, isLegacyExecution, isLegacyKoruPair, isLegacyVenue,
   koreaPair, isTradingPair, legacyKoruPair, legacyKoruSymbol, ownedSymbolMap, PAIR_PRESETS, parseSymbolInfo, quoteCoinOf, READ_ONLY_MARKET,
   REBALANCE_LIMITS, resolveMakerLeg, resolvePair, resolveRoleSpecs, samePair, signedFactor, supportsMinSpread, VENUE_SHORT_NAME,
 } from '../../../src/crossex/pair.ts';
@@ -2111,6 +2111,13 @@ export function historyModeLabel(pair: {
   return pair.fokRepair === 'partial' ? base + ' · 含 FOK 补对冲' : base;
 }
 
+function recoverySummary(plan: Plan) {
+  if (!canAutoResume(plan)) return [];
+  const residual = !isLegacyExecution(plan) ? '出现单腿时停下转人工。'
+    : plan.action === 'open' ? '出现单腿先按滑点上限补齐，连续 3 次补不上再只减仓平掉。' : '出现单腿时只减仓平掉。';
+  return ['中断后按原号核清并自动继续，服务重启后同样续跑。' + residual];
+}
+
 export function summary(plan: Plan, exitTriggered = false) {
   const opening = plan.action === 'open';
   const maker = isMakerMode(plan.mode) && MAKER_MODES[plan.mode].label;
@@ -2127,6 +2134,7 @@ export function summary(plan: Plan, exitTriggered = false) {
       `主腿 ${plan.qty} ${quantityLabel(baseA)}${makerLeg === 'B' ? `（锚定 ${formatLegShort(p.legA)}）` : ''}，每批最多 ${plan.slice} ${sizeLabel(baseA)}，间隔 ${plan.intervalSec} 秒`,
       ...(koreaPair(p) ? ['开仓偏离容限 2%，未对冲时限从挂单起算，超时撤余核单。', ...(exitTriggered ? ['退出条件已触发，恢复后继续只减，不再等待门槛。'] : []), ...Object.entries(plan.korea ?? {}).filter(([key]) => !exitTriggered || key.startsWith('maxNaked')).map(([k, v]) => koreaFields[k as keyof typeof koreaFields] + ' ' + v)] : []),
       `配比方式：${p.ratioMode === 'notional' ? `按名义 1:${p.ratio}` : `按${shareUnit(baseA) ? '等股' : '数量'} 1:${p.ratio}`}${supportsMinSpread(p) ? `，最低价差 ${plan.spreadBps} bp` : '，最低价差不适用'}，滑点上限 ${plan.slippageBps} bp`,
+      ...recoverySummary(plan),
     ].join('\n');
   }
   const marketHedge = usesMarketHedge(plan);
@@ -2142,6 +2150,7 @@ export function summary(plan: Plan, exitTriggered = false) {
     ...(usesQueuePricing(plan) ? [
       `优先在${opening ? '买一上方' : '卖一下方'}一档排队，未成交时 ${makerQueueWaitMs(plan) / 1000} 秒后重估追价。Binance 原生最优价可提前触发保护撤单。`,
     ] : []),
+    ...recoverySummary(plan),
   ].join('\n');
 }
 

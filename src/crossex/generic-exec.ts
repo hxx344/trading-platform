@@ -93,7 +93,7 @@ export async function readAccountAfterGenericSettled(
   return account;
 }
 
-function isPairCleanlyMatched(s: Ledger, pair: PairConfig, settledOrder?: Order): boolean {
+export function isPairCleanlyMatched(s: Ledger, pair: PairConfig, settledOrder?: Order): boolean {
   const ownedMap = ownedSymbolMap(s.owned, s.ownedBySymbol);
   if (pair.ratioMode === 'qty') {
     return matchedPairPositions(ownedMap, pair, { allowRatioDrift: false });

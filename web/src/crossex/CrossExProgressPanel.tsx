@@ -19,7 +19,7 @@ import {
 import { OrderRows } from './CrossExOrderRows.tsx';
 import { CrossExOpeningHistory } from './CrossExOpeningHistory.tsx';
 import { CrossExTaskOverview } from './CrossExTaskOverview.tsx';
-import { routineMaker } from './crossex-display.ts';
+import { autoRecovering, routineMaker } from './crossex-display.ts';
 import type { CrossExVM } from './use-crossex.ts';
 
 const STATUS = { running: '执行中', paused: '已暂停', review: '待核对', completed: '已完成', stopped: '已停止' };
@@ -52,7 +52,7 @@ function MakerProgress({ job, state }: { job: Job; state: State }) {
       ? `已入账净敞口 ${formatDecimal(net.toFixed(), 8, { signed: true })} 股`
       : `已入账 ${formatLegShort(pair.legA)} ${ownedMap[pair.legA.symbol] ?? '0'} / ${formatLegShort(pair.legB)} ${ownedMap[pair.legB.symbol] ?? '0'}`}，实际敞口待核。{conflict
       ? '系统不会自动解除冲突或撤单；请先在 CrossEx 核实原委托终态、撤清余单并对照实仓，再使用下方「核实并结清冲突委托」或外部全平满 120 秒后交接。'
-      : status === 'review'
+      : autoRecovering(job, state) ? '系统正在按原号自动核对。' : status === 'review'
         ? '请在 CrossEx 按原号核查挂单、末笔成交和持仓，若仍有余单请撤销，再核对订单与持仓。'
         : '撤单期间仍可能成交，请勿重复发送。'}</p>
   </>;
@@ -67,7 +67,9 @@ export function CrossExProgressPanel({ vm, job, state, onExpired }: { vm: CrossE
   const { makerSpec } = resolveRoleSpecs(pair, makerLeg);
   const maker = isMakerMode(plan.mode), unsettled = !!pending || !!job.ioc;
   const locked = vm.unavailable || vm.busy;
-  const review = status === 'review';
+  const recovering = autoRecovering(job, state);
+  const review = status === 'review' && !recovering;
+  const paused = status === 'paused' && !recovering;
   const waitingHedge = status === 'running' && Boolean(job.pendingHedge) && !unsettled;
   const computedRemaining = useMemo(() => computeRemainingMargin(state), [state]);
   const remaining = vm.unavailable && !vm.reviewing ? null : checkRemainingMargin(computedRemaining, state, vm.now);
@@ -78,15 +80,15 @@ export function CrossExProgressPanel({ vm, job, state, onExpired }: { vm: CrossE
   const pendingUnit = pending?.symbol ? sizeLabel(baseCoinOf(pending.symbol) ?? '标的单位') : unit;
   const base = baseCoinOf(pair.legA.symbol);
   const otherBase = baseCoinOf(pair.legB.symbol);
-  const tone = conflict || review ? 'error' : waitingHedge || (unsettled && !routine) || vm.stale
+  const tone = conflict || review ? 'error' : recovering || waitingHedge || (unsettled && !routine) || vm.stale
     ? 'warning' : status === 'completed' ? 'success' : status === 'running' ? 'running' : 'quiet';
   const residual = isLegacyPair ? new Decimal(state.owned.GATE).plus(state.owned[plan.short]) : new Decimal(0);
   const ownedRes = isLegacyPair ? residualSummary(state.owned, plan.short) : { kind: 'matched' as const, pairedQty: '0', shortVenue: null };
-  const canResume = status === 'paused' ? resumeScope(state, vm.now) : null;
-  const editable = status === 'paused' && editScope(state, vm.now);
+  const canResume = paused ? resumeScope(state, vm.now) : null;
+  const editable = paused && editScope(state, vm.now);
   const [editing, setEditing] = useState<{ key: string; values: PausedDraft } | null>(null);
   const editKey = JSON.stringify([state.sessionScope, state.bindingVersion, job.id, state.revision]);
-  const draft = status === 'paused' && editing?.key === editKey ? editing.values : null;
+  const draft = paused && editing?.key === editKey ? editing.values : null;
   const left = draft && /^\d{1,12}(?:\.\d{1,8})?$/.test(draft.qty.trim()) ? new Decimal(draft.qty.trim()).minus(job.done) : null;
   function parameter(key: keyof PausedDraft, label: string, suffix: string) {
     return <label>{label}<span className="cx-control">
@@ -95,10 +97,10 @@ export function CrossExProgressPanel({ vm, job, state, onExpired }: { vm: CrossE
       <span>{suffix}</span>
     </span></label>;
   }
-  const canResumeHedge = isLegacy && (status === 'paused' || review) && !unsettled && !residual.isZero()
+  const canResumeHedge = isLegacy && (paused || review) && !unsettled && !residual.isZero()
     ? resumeHedgeScope(state, vm.now) : null;
   const showResumeHedge = Boolean(
-    isLegacy && (status === 'paused' || review) && !unsettled && !job.stopRequested &&
+    isLegacy && (paused || review) && !unsettled && !job.stopRequested &&
     ownedRes.kind === 'residual' && ownedRes.shortVenue === plan.short &&
     ownedRes.residualSide === (plan.action === 'open' ? 'long' : 'short') && inferGateAvgPrice(job),
   );
@@ -134,12 +136,12 @@ export function CrossExProgressPanel({ vm, job, state, onExpired }: { vm: CrossE
     <div className="panel-heading">
       <h2><strong>{base === otherBase ? base : base + ' / ' + otherBase}</strong>
         <span>{plan.action === 'open' ? plan.qty === plan.slice ? '开仓' : '分批开仓' : '只减平仓'}</span>
-        <span className="cx-state" data-tone={tone}>{waitingHedge ? '待补对冲' : STATUS[status]}</span>
+        <span className="cx-state" data-tone={tone}>{recovering ? '自动恢复中' : waitingHedge ? '待补对冲' : STATUS[status]}</span>
         <small>{isLegacyPair ? `Gate / ${VENUE[plan.short]}` : formatPairLabel(pair)} · {modeLabel(plan.mode, plan.short, undefined, plan.makerLeg, pair)}</small>
       </h2>
       <div className="toolbar">
-        {status === 'running' && <button type="button" className="button secondary" disabled={vm.stopBusy} onClick={() => void vm.control('pause')}><Pause size={14} aria-hidden="true" />暂停</button>}
-        {status === 'paused' && !showResumeHedge && !draft && <>
+        {(status === 'running' || recovering) && <button type="button" className="button secondary" disabled={vm.stopBusy} onClick={() => void vm.control('pause')}><Pause size={14} aria-hidden="true" />暂停</button>}
+        {paused && !showResumeHedge && !draft && <>
           <button type="button" className="button secondary" disabled={locked || !editable}
             onClick={() => setEditing({ key: editKey, values: pausedDraft(job) })}>修改参数</button>
           <button type="button" className="button primary" disabled={locked || !canResume} onClick={() => void vm.control('resume')}>继续执行</button>
@@ -148,9 +150,9 @@ export function CrossExProgressPanel({ vm, job, state, onExpired }: { vm: CrossE
         {review && !isLegacy && !unsettled && !state.rebalance?.pending &&
           <button type="button" className="button danger" disabled={locked} onClick={() => void vm.control('stop')}>核实归属并停止</button>}
         {(status === 'running' || status === 'paused') && <button type="button" className="button danger" disabled={vm.stopBusy} onClick={() => void vm.control('stop')}><Square size={12} aria-hidden="true" />停止任务</button>}
-        {isLegacyPair && status !== 'running' && !unsettled && !residual.isZero() && <button type="button" className="button secondary" disabled={locked} onClick={jumpBalance}>去一键平衡</button>}
-        {(review && !allConflicted || (!vm.busyJob && hasOwned(state))) && <button type="button" className="button secondary" disabled={locked} onClick={() => void vm.control('reconcile')}>核对订单与持仓</button>}
-        {status !== 'running' && !unsettled && hasOwned(state) && <button type="button" className="button danger" disabled={locked} onClick={() => void vm.control('handoff')}>已在外部全平</button>}
+        {isLegacyPair && status !== 'running' && !recovering && !unsettled && !residual.isZero() && <button type="button" className="button secondary" disabled={locked} onClick={jumpBalance}>去一键平衡</button>}
+        {(review && !allConflicted || (!recovering && !vm.busyJob && hasOwned(state))) && <button type="button" className="button secondary" disabled={locked} onClick={() => void vm.control('reconcile')}>核对订单与持仓</button>}
+        {status !== 'running' && !recovering && !unsettled && hasOwned(state) && <button type="button" className="button danger" disabled={locked} onClick={() => void vm.control('handoff')}>已在外部全平</button>}
         {canClose && <button type="button" className="button primary" disabled={locked} onClick={fillClose}>填入平仓计划</button>}
       </div>
     </div>
@@ -178,16 +180,22 @@ export function CrossExProgressPanel({ vm, job, state, onExpired }: { vm: CrossE
           </div>
         </div>
       </form>}
+      {recovering && <Callout tone="warning">
+        <p>系统正在按原号核清委托和两腿持仓，通过后自动继续。{!isLegacy || unsettled || residual.isZero() ? ''
+          : `当前有${residual.gt(0) ? '多' : '空'}头单腿 ${residual.abs().toFixed()} 股，${job.pendingHedge?.manual ? '核清后继续等价差补对冲。'
+            : plan.action === 'open' ? '先按任务滑点上限补齐，连续 3 次补不上再只减仓平掉。' : '将只减仓平掉。'}`}</p>
+        <p>需要人工处理时，点「暂停」退出自动恢复。</p>
+      </Callout>}
       {waitingHedge && job.pendingHedge && <Callout tone="warning">
-        <p>正在自动等待价差补对冲。本轮目标 {job.pendingHedge.gateFilled} 股（Gate 均价 {job.pendingHedge.gateAvgPrice} USDT），本轮已补 {job.pendingHedge.hedgedQty} 股，当前待补 {residual.abs().toFixed()} 股。未配平前不会开启下一批。</p>
+        <p>正在自动等待价差补对冲。本轮目标 {job.pendingHedge.gateFilled} 股（Gate 均价 {job.pendingHedge.gateAvgPrice} USDT），本轮已补 {job.pendingHedge.hedgedQty} 股，当前待补 {residual.abs().toFixed()} 股。未配平前不会开启下一批。{job.autoResume && !job.pendingHedge.manual ? '等满 60 秒仍未补齐，将改按任务滑点上限自动处理单腿。' : ''}</p>
         <p>已尝试 {job.pendingHedge.attempts} 次{job.pendingHedge.lastReason ? ' · ' + job.pendingHedge.lastReason : ''}。可随时暂停，并在下方「当前持仓情况」使用双腿一键平衡。</p>
       </Callout>}
-      {status === 'paused' && !canResume && !canResumeHedge && <Callout tone="warning">请核对最新账户、委托和持仓。未核实前不能继续执行。</Callout>}
-      {status === 'paused' && canResumeHedge && <Callout tone="warning">已暂停自动补对冲，当前仍有未对冲残腿 {canResumeHedge.residualQty} 股。可点击「继续等价差补对冲」，或在下方「当前持仓情况」使用一键平衡。</Callout>}
+      {paused && !canResume && !canResumeHedge && <Callout tone="warning">请核对最新账户、委托和持仓。未核实前不能继续执行。</Callout>}
+      {paused && canResumeHedge && <Callout tone="warning">已暂停自动补对冲，当前仍有未对冲残腿 {canResumeHedge.residualQty} 股。可点击「继续等价差补对冲」，或在下方「当前持仓情况」使用一键平衡。</Callout>}
       {review && !unsettled && !isLegacyPair && <Callout tone="error">本任务处于待核对状态（无未决委托），请核对两腿持仓是否符合目标比例；可点击「核对订单与持仓」，确认无未决后「核实归属并停止」再修复持仓，或在 CrossEx 人工平仓全部归属合约后选择「已在外部全平」。</Callout>}
       {review && !unsettled && !residual.isZero() && <Callout tone="error">本模块有{residual.gt(0) ? '多' : '空'}头残腿 {residual.abs().toFixed()} 股。{showResumeHedge ? '可点击「继续等价差补对冲」等待价差恢复，或' : '可'}在下方「当前持仓情况」使用「双腿一键平衡」立即拉平；如已在 CrossEx 人工全平{isLegacyPair ? '三腿' : '全部归属合约'}，确认后选择「已在外部全平」。</Callout>}
       {!routine && (maker && (isMakerTif(pending?.tif) || !!job.ioc) ? <Callout tone={conflict || review ? 'error' : 'warning'}>
-        {pending && !conflict && !review && (job.stopRequested || status === 'paused' || status === 'stopped') && <strong>挂单撤销结果待核实</strong>}
+        {pending && !conflict && !review && !recovering && (job.stopRequested || status === 'paused' || status === 'stopped') && <strong>挂单撤销结果待核实</strong>}
         <MakerProgress job={job} state={state} />
       </Callout> : pending && <Callout tone={conflict || review ? 'error' : 'warning'}>
         <p>待查 {pending.symbol ?? VENUE[pending.venue]} {pending.tif ?? (isJobFok(plan.mode, pending) ? 'FOK' : '')} {side[pending.side]} {pending.qty} {pendingUnit}，{isMarketOrder(pending) ? '市价单（无保护限价）' : '限价 ' + pending.price}，原号 {pending.text}，订单号 {state.pendingId ?? '待核实'}。</p>

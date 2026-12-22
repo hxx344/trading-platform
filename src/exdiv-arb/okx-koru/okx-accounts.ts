@@ -223,6 +223,7 @@ export function createOkxKoruAccounts(options: OkxKoruAccountsOptions): OkxKoruA
   let epoch = state?.credentialVersion ?? 0;
   let lastSaveAt = -Infinity;
   let saving = false;
+  let savingDedicatedCount = 0;
   let saveQueue: Promise<unknown> = Promise.resolve();
 
   function serial<T>(fn: () => Promise<T>): Promise<T> {
@@ -522,90 +523,95 @@ export function createOkxKoruAccounts(options: OkxKoruAccountsOptions): OkxKoruA
   }
 
   async function saveDedicated(body: unknown, signal: AbortSignal): Promise<OkxKoruAccountView> {
-    return serial(async () => {
-      const raw = exactSecretKeys(body, ['apiKey', 'apiSecret', 'passphrase'], ['accountMode']);
-      if (raw.accountMode !== undefined && raw.accountMode !== 'cross') {
-        throw new ContractError(400, 'okx_account', 'OKX 原生 1:3 策略专用账户仅支持全仓（cross）模式');
-      }
-      const apiKey = typeof raw.apiKey === 'string' ? raw.apiKey.trim() : '';
-      const apiSecret = typeof raw.apiSecret === 'string' ? raw.apiSecret.trim() : '';
-      if (!API_KEY_RE.test(apiKey)) {
-        throw new ContractError(400, 'okx_account', 'API Key 须为 1–128 位可打印字符，不含空格');
-      }
-      if (!API_SECRET_RE.test(apiSecret)) {
-        throw new ContractError(400, 'okx_account', 'API Secret 须为 1–256 位可打印字符，不含空格');
-      }
-      if (!validPassphrase(raw.passphrase)) {
-        throw new ContractError(400, 'okx_account', 'Passphrase 须为 8–128 位可打印字符，且首尾不能有空格');
-      }
-      const passphrase = raw.passphrase;
+    savingDedicatedCount++;
+    try {
+      return await serial(async () => {
+        const raw = exactSecretKeys(body, ['apiKey', 'apiSecret', 'passphrase'], ['accountMode']);
+        if (raw.accountMode !== undefined && raw.accountMode !== 'cross') {
+          throw new ContractError(400, 'okx_account', 'OKX 原生 1:3 策略专用账户仅支持全仓（cross）模式');
+        }
+        const apiKey = typeof raw.apiKey === 'string' ? raw.apiKey.trim() : '';
+        const apiSecret = typeof raw.apiSecret === 'string' ? raw.apiSecret.trim() : '';
+        if (!API_KEY_RE.test(apiKey)) {
+          throw new ContractError(400, 'okx_account', 'API Key 须为 1–128 位可打印字符，不含空格');
+        }
+        if (!API_SECRET_RE.test(apiSecret)) {
+          throw new ContractError(400, 'okx_account', 'API Secret 须为 1–256 位可打印字符，不含空格');
+        }
+        if (!validPassphrase(raw.passphrase)) {
+          throw new ContractError(400, 'okx_account', 'Passphrase 须为 8–128 位可打印字符，且首尾不能有空格');
+        }
+        const passphrase = raw.passphrase;
 
-      if (now() - lastSaveAt < OKX_SAVE_INTERVAL_MS) {
-        throw new ContractError(429, 'okx_account_rate', 'OKX 专户保存过于频繁，请 3 秒后再试');
-      }
-      lastSaveAt = now();
+        if (now() - lastSaveAt < OKX_SAVE_INTERVAL_MS) {
+          throw new ContractError(429, 'okx_account_rate', 'OKX 专户保存过于频繁，请 3 秒后再试');
+        }
+        lastSaveAt = now();
 
-      verifyDedicatedIdentity();
-      if (activePositionOrJob()) {
-        throw new ContractError(409, 'account_busy', '存在活跃持仓或未结束任务，禁止覆盖或更换当前在用 OKX 专户');
-      }
+        verifyDedicatedIdentity();
+        if (activePositionOrJob()) {
+          throw new ContractError(409, 'account_busy', '存在活跃持仓或未结束任务，禁止覆盖或更换当前在用 OKX 专户');
+        }
 
-      const verifySignal = anySignal([signal], VERIFY_TIMEOUT_MS);
-      let verified;
-      try {
-        verified = await client.verifyCredentials({ apiKey, apiSecret, passphrase }, verifySignal);
-      } catch (err) {
-        if (err instanceof ContractError) throw err;
-        if (err instanceof OkxAccountDenied) throw new ContractError(400, 'okx_denied', err.message);
-        const msg = err instanceof Error && /^暂时无法/.test(err.message)
-          ? err.message.slice(0, 160)
-          : '暂时无法向 OKX 核实专户凭据，请稍后重试';
-        throw new ContractError(503, 'okx_unavailable', msg);
-      }
+        const verifySignal = anySignal([signal], VERIFY_TIMEOUT_MS);
+        let verified;
+        try {
+          verified = await client.verifyCredentials({ apiKey, apiSecret, passphrase }, verifySignal);
+        } catch (err) {
+          if (err instanceof ContractError) throw err;
+          if (err instanceof OkxAccountDenied) throw new ContractError(400, 'okx_denied', err.message);
+          const msg = err instanceof Error && /^暂时无法/.test(err.message)
+            ? err.message.slice(0, 160)
+            : '暂时无法向 OKX 核实专户凭据，请稍后重试';
+          throw new ContractError(503, 'okx_unavailable', msg);
+        }
 
-      if (!OKX_USER_ID.test(verified.uid)) {
-        throw new ContractError(503, 'okx_unavailable', '暂时无法向 OKX 核实账户 UID，请稍后重试');
-      }
+        if (!OKX_USER_ID.test(verified.uid)) {
+          throw new ContractError(503, 'okx_unavailable', '暂时无法向 OKX 核实账户 UID，请稍后重试');
+        }
 
-      verifyDedicatedIdentity();
-      const expectedIdentity = seen;
-      const credentialVersion = Math.max(epoch, state?.credentialVersion ?? 0) + 1;
-      const next: SavedDedicatedOkx = {
-        userId: verified.uid,
-        apiKey,
-        apiSecret,
-        passphrase,
-        accountMode: 'cross',
-        posMode: verified.posMode,
-        credentialVersion,
-        savedAt: new Date(now()).toISOString(),
-        ...(verified.warnings.length > 0 ? { warnings: verified.warnings.slice(0, 5) } : {}),
-      };
-      const serialized = `${JSON.stringify(next)}\n`;
+        verifyDedicatedIdentity();
+        const expectedIdentity = seen;
+        const credentialVersion = Math.max(epoch, state?.credentialVersion ?? 0) + 1;
+        const next: SavedDedicatedOkx = {
+          userId: verified.uid,
+          apiKey,
+          apiSecret,
+          passphrase,
+          accountMode: 'cross',
+          posMode: verified.posMode,
+          credentialVersion,
+          savedAt: new Date(now()).toISOString(),
+          ...(verified.warnings.length > 0 ? { warnings: verified.warnings.slice(0, 5) } : {}),
+        };
+        const serialized = `${JSON.stringify(next)}\n`;
 
-      saving = true;
-      try {
-        seen = await atomicWriteDedicatedFile(file, serialized, expectedIdentity, () => {
-          if (activePositionOrJob()) {
-            throw new ContractError(409, 'account_busy', '核验期间已有活跃持仓或任务启动，取消覆写 OKX 专户');
-          }
-        });
-        state = next;
-        epoch = credentialVersion;
-        problem = '';
-        revokedByChange = false;
-      } finally {
-        saving = false;
-      }
+        saving = true;
+        try {
+          seen = await atomicWriteDedicatedFile(file, serialized, expectedIdentity, () => {
+            if (activePositionOrJob()) {
+              throw new ContractError(409, 'account_busy', '核验期间已有活跃持仓或任务启动，取消覆写 OKX 专户');
+            }
+          });
+          state = next;
+          epoch = credentialVersion;
+          problem = '';
+          revokedByChange = false;
+        } finally {
+          saving = false;
+        }
 
-      log(`除息 OKX 原生：已保存专用全仓账户（UID ${maskOkx(next.userId)}，持仓模式 ${next.posMode}）`);
-      return view('dedicated', { posMode: next.posMode });
-    });
+        log(`除息 OKX 原生：已保存专用全仓账户（UID ${maskOkx(next.userId)}，持仓模式 ${next.posMode}）`);
+        return view('dedicated', { posMode: next.posMode });
+      });
+    } finally {
+      savingDedicatedCount--;
+    }
   }
 
   function resetDedicated(activeSource: OkxKoruAccountSource = 'dedicated'): OkxKoruAccountView {
-    if (saving) {
-      throw new ContractError(409, 'account_busy', 'OKX 专户正在核验保存中，请稍后再试');
+    if (savingDedicatedCount > 0 || saving) {
+      throw new ContractError(409, 'account_busy', '专户凭据正在核验保存中，请稍后再重置');
     }
     verifyDedicatedIdentity();
     if (activePositionOrJob()) {

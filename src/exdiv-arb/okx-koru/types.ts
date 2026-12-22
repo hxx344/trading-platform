@@ -328,6 +328,10 @@ export interface OkxKoruOrderRecord {
   remoteOrdId: string | null;
   status: OkxKoruOrderStatus;
   filledSz: string;
+  /** 已与 applyFillDeltaToPosition 同事务入账的累计成交量（在途轮询绝不改动）。 */
+  bookedFilledSz?: string;
+  /** 已与 applyFillDeltaToPosition 同事务入账的累计手续费（在途轮询绝不改动）。 */
+  bookedFee?: string;
   /** 仅对冲单/首腿对冲跟踪用：已对应对冲的 EWY 股数 */
   hedgedEwySz: string;
   avgPx: string | null;
@@ -351,6 +355,9 @@ export interface OkxKoruSettledBarrier {
   remoteOrdId: string;
   instId: OkxKoruInstId;
   side: 'buy' | 'sell';
+  posMode?: OkxPosMode;
+  posSide?: 'net' | 'long' | 'short';
+  tdMode?: 'cross';
   reduceOnly: boolean;
   ordType: 'post_only' | 'ioc';
   requestedSz: string;
@@ -679,6 +686,8 @@ export interface OkxKoruEngineOptions {
     action: 'open' | 'close' | 'rebalance' | 'repair',
   ) => string[];
   checkL205Quota?: (input: OkxKoruL205QuotaCheck) => (() => void) | void;
+  /** 可选外部 KORU 贴水已兑现进度（%），用于收盘加多调仓贴水兑现护栏。 */
+  getDiscountRealizedPct?: () => number | null;
   notify?: (category: 'exdiv-arb-fault' | 'exdiv-arb-progress', text: string) => void;
   notifyOnce?: (deliveryKey: string, category: 'exdiv-arb-fault' | 'exdiv-arb-progress', text: string) => boolean | void;
   log?: (line: string) => void;

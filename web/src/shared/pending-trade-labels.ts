@@ -24,6 +24,14 @@ export const DOMAIN_OPERATION_LABELS: Readonly<Record<ManagedDomain, Readonly<Re
     'koru-rebalance-config': 'KORU 调仓设置',
     rebalance: 'EWY 单腿调仓',
     'sync-remote': '按实仓同步恢复',
+    'okx-config': 'OKX 1:3 参数配置',
+    'okx-open': 'OKX 1:3 分批开仓',
+    'okx-close': 'OKX 1:3 只减平仓',
+    'okx-stop': 'OKX 1:3 停止续批',
+    'okx-rebalance': 'OKX 1:3 EWY 收盘调仓',
+    'okx-reconcile': 'OKX 1:3 原号核单',
+    'okx-repair': 'OKX 1:3 残腿修复',
+    'okx-handoff': 'OKX 1:3 人工交接',
   },
   apyx: {
     config: '保存参数',
@@ -77,6 +85,7 @@ export const DOMAIN_VERIFY_GUIDES: Readonly<Record<TradeRequestDomain, readonly 
   ],
   'exdiv-arb': [
     '复制原号，核对 Binance 与 Hyperliquid 对应合约的挂单与成交明细',
+    'OKX 原生 1:3（EWY-USDT-SWAP / KORU-USDT-SWAP）请按 ek1 前缀订单号核对挂单、成交与持仓，必要时执行原号核单',
     '确认双腿持仓比例一致，再刷新本页或执行按实仓同步恢复',
   ],
   apyx: [

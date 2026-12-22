@@ -27,13 +27,6 @@ const SCALE = 10n ** 18n;
 const TEN_THOUSAND_SCALED = 10_000n * SCALE;
 const MAX_FUTURE_SKEW_MS = 5_000;
 
-/** 2026-12-14 基线 KORU 流通股数与锁定 EWY 实物股息池，供收盘加多贴水兑现护栏核算。 */
-const KORU_BASELINE_SHARES = 111_298_482;
-const KORU_BASELINE_EWY_SHARES = 2_832_553;
-const EWY_EXDIV_PER_SHARE_USD = 16.081677;
-const KORU_LOCKED_DIVIDEND_POOL_USD = KORU_BASELINE_EWY_SHARES * EWY_EXDIV_PER_SHARE_USD;
-const KORU_EXPENSE_DEFICIT_BP = 60;
-
 const round2 = (v: number): number => Math.round(v * 100) / 100;
 const round4 = (v: number): number => Math.round(v * 10_000) / 10_000;
 
@@ -226,26 +219,6 @@ export function evaluateMarketFreshness(
     indexFresh,
     staleReason: fresh ? null : reasons.join('；'),
   };
-}
-
-/** 估算当前 KORU 盘口相对指数价贴水已兑现保守穿透估值的百分比（供收盘加多护栏使用）。 */
-export function estimateKoruDiscountRealizedPct(koru: OkxKoruLegQuote): number | null {
-  if (!isPositivePrice(koru.indexPrice)) return null;
-  const idx = Number(koru.indexPrice);
-  const mid = koru.mid !== null && Number.isFinite(koru.mid) && koru.mid > 0
-    ? koru.mid
-    : isPositivePrice(koru.bestBid) && isPositivePrice(koru.bestAsk)
-      ? (Number(koru.bestBid) + Number(koru.bestAsk)) / 2
-      : null;
-  if (mid === null || !(idx > 0)) return null;
-  const discountBp = ((idx - mid) / idx) * 10_000;
-  if (discountBp <= 0) return 0;
-  const grossPerShare = KORU_LOCKED_DIVIDEND_POOL_USD / KORU_BASELINE_SHARES;
-  const grossYieldBp = (grossPerShare / idx) * 10_000;
-  const conservativeYieldBp = Math.max(0, grossYieldBp - KORU_EXPENSE_DEFICIT_BP);
-  const denomBp = conservativeYieldBp > 0 ? conservativeYieldBp : grossYieldBp;
-  if (!(denomBp > 0)) return null;
-  return round2((discountBp / denomBp) * 100);
 }
 
 export interface ComputeOkxKoruMetricsParams {

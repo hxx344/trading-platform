@@ -64,6 +64,14 @@ function fmtUtcTime(ts: number | null | undefined): string {
   return formatCutoffUtc8(ts);
 }
 
+/** 进场贴水成本配色：正值代表进场贴水成本（>120 bp 大贴水标红，>40 bp 标黄，低成本或负值溢价标绿）。 */
+function entryBasisTone(bp: number | null | undefined): string {
+  if (bp === null || bp === undefined || !Number.isFinite(bp)) return '';
+  if (bp > 120) return 'danger';
+  if (bp > 40) return 'warn';
+  return 'ok';
+}
+
 function CountdownStrip({
   cutoffUtcMs,
   nyClose,
@@ -396,7 +404,7 @@ function LegQuoteCard({
 
 export function ExDivOkxKoruTab({ onExpired }: { onExpired: () => void }) {
   const vm = useOkxKoru(onExpired, true);
-  const { state, status, error, pollBlocked, banner, busy, busyKey } = vm;
+  const { state, status, error, pollBlocked, banner, busy, busyKey, stopping } = vm;
 
   const jobsList = useMemo<OkxKoruJob[]>(() => {
     if (!state) return [];
@@ -449,17 +457,20 @@ export function ExDivOkxKoruTab({ onExpired }: { onExpired: () => void }) {
   const repairHighlighted = position.status === 'attention' || state.ledgerBlocked || hasUncertainOrder;
   const sourceSwitchLocked = position.status !== 'flat' || Boolean(activeJob);
 
-  const liveMakerBp = vm.configDraft ? Number(vm.configDraft.makerFeeBp) : config.makerFeeBp;
-  const liveTakerBp = vm.configDraft ? Number(vm.configDraft.takerFeeBp) : config.takerFeeBp;
+  const liveMakerRaw = vm.configDraft?.makerFeeBp.trim() ?? '';
+  const liveTakerRaw = vm.configDraft?.takerFeeBp.trim() ?? '';
+  const liveMakerBp = liveMakerRaw !== '' ? Number(liveMakerRaw) : config.makerFeeBp;
+  const liveTakerBp = liveTakerRaw !== '' ? Number(liveTakerRaw) : config.takerFeeBp;
   const feePreview = calcFeeSummary(
     Number.isFinite(liveMakerBp) ? liveMakerBp : config.makerFeeBp,
     Number.isFinite(liveTakerBp) ? liveTakerBp : config.takerFeeBp,
   );
+  const configRevisionStale = Boolean(vm.configDraft && config.revision > vm.configDraft.revision);
 
   const openDisabled = busy || pollBlocked || Boolean(state.degradedReason) || state.ledgerBlocked
     || position.status === 'attention' || Boolean(activeJob) || !account.ready || metrics.pastCutoff;
   const closeDisabled = busy || pollBlocked || Boolean(state.degradedReason) || state.ledgerBlocked
-    || Boolean(activeJob) || !account.ready || !hasPosition;
+    || position.status !== 'open' || Boolean(activeJob) || !account.ready || !hasPosition;
   const rebalanceDisabled = busy || pollBlocked || Boolean(state.degradedReason) || state.ledgerBlocked
     || position.status !== 'open' || Boolean(activeJob) || !account.ready;
 
@@ -712,19 +723,19 @@ export function ExDivOkxKoruTab({ onExpired }: { onExpired: () => void }) {
             </div>
             <div className="exdiv-koru-card">
               <div className="exdiv-koru-label">KORU 进场贴水 / EWY 偏移</div>
-              <div className={`exdiv-koru-val ${metrics.koruEntryBasisBp !== null && metrics.koruEntryBasisBp > 0 ? 'ok' : ''}`}>
+              <div className={`exdiv-koru-val ${entryBasisTone(metrics.koruEntryBasisBp)}`}>
                 {formatBpOptional(metrics.koruEntryBasisBp)}
               </div>
               <div className="exdiv-koru-sub">
-                EWY 买一相对指数：{formatBpOptional(metrics.ewyEntryBasisBp)}
+                EWY 买一相对指数：{formatBpOptional(metrics.ewyEntryBasisBp)}（正值为成本）
               </div>
             </div>
             <div className="exdiv-koru-card">
               <div className="exdiv-koru-label">合成进场贴水（KORU 1× 口径）</div>
-              <div className={`exdiv-koru-val ${metrics.netEntryBasisKoruBp !== null && metrics.netEntryBasisKoruBp > 0 ? 'ok' : 'warn'}`}>
+              <div className={`exdiv-koru-val ${entryBasisTone(metrics.netEntryBasisKoruBp)}`}>
                 {formatBpOptional(metrics.netEntryBasisKoruBp)}
               </div>
-              <div className="exdiv-koru-sub">基于双腿新鲜指数价与盘口最优档</div>
+              <div className="exdiv-koru-sub">基于双腿新鲜指数价与盘口最优档（正值为贴水成本）</div>
             </div>
             <div className="exdiv-koru-card">
               <div className="exdiv-koru-label">组合日化净资金费（KORU 1×）</div>
@@ -738,34 +749,44 @@ export function ExDivOkxKoruTab({ onExpired }: { onExpired: () => void }) {
           </div>
 
           {vm.configDraft ? (
-            <div className="exdiv-okx-fee-bar">
-              <label className="exdiv-field">
-                <span>实际 Maker 费率（bp，groupId=4 默认 2）</span>
-                <input
-                  inputMode="decimal"
-                  value={vm.configDraft.makerFeeBp}
-                  onChange={e => vm.updateConfigDraft(d => ({ ...d, makerFeeBp: e.target.value }))}
-                />
-              </label>
-              <label className="exdiv-field">
-                <span>实际 Taker 费率（bp，groupId=4 默认 5）</span>
-                <input
-                  inputMode="decimal"
-                  value={vm.configDraft.takerFeeBp}
-                  onChange={e => vm.updateConfigDraft(d => ({ ...d, takerFeeBp: e.target.value }))}
-                />
-              </label>
-              <div className="exdiv-form-actions">
-                <button
-                  type="button"
-                  className="button secondary"
-                  disabled={busy || pollBlocked}
-                  onClick={() => void vm.onSaveFeeConfig()}
-                >
-                  保存费率配置
-                </button>
+            <>
+              {configRevisionStale ? (
+                <Callout tone="warning">
+                  配置已在其他窗口更新为 v{config.revision}（当前草稿基于 v{vm.configDraft.revision}），请先同步后再保存费率。{' '}
+                  <button type="button" className="button secondary exdiv-btn-sm" onClick={vm.reloadLatestConfig}>
+                    载入最新配置
+                  </button>
+                </Callout>
+              ) : null}
+              <div className="exdiv-okx-fee-bar">
+                <label className="exdiv-field">
+                  <span>实际 Maker 费率（bp，-5–50，groupId=4 默认 2）</span>
+                  <input
+                    inputMode="decimal"
+                    value={vm.configDraft.makerFeeBp}
+                    onChange={e => vm.updateConfigDraft(d => ({ ...d, makerFeeBp: e.target.value }))}
+                  />
+                </label>
+                <label className="exdiv-field">
+                  <span>实际 Taker 费率（bp，0–100，groupId=4 默认 5）</span>
+                  <input
+                    inputMode="decimal"
+                    value={vm.configDraft.takerFeeBp}
+                    onChange={e => vm.updateConfigDraft(d => ({ ...d, takerFeeBp: e.target.value }))}
+                  />
+                </label>
+                <div className="exdiv-form-actions">
+                  <button
+                    type="button"
+                    className="button secondary"
+                    disabled={busy || pollBlocked || configRevisionStale}
+                    onClick={() => void vm.onSaveFeeConfig()}
+                  >
+                    保存费率配置
+                  </button>
+                </div>
               </div>
-            </div>
+            </>
           ) : null}
         </div>
       </section>
@@ -803,10 +824,15 @@ export function ExDivOkxKoruTab({ onExpired }: { onExpired: () => void }) {
                   <button
                     type="button"
                     className="button danger"
-                    disabled={busy || activeJob.stopRequested}
+                    disabled={stopping || activeJob.stopRequested}
                     onClick={() => void vm.onStopJob(activeJob.id)}
                   >
-                    <Square size={13} aria-hidden="true" /> {activeJob.stopRequested ? '已请求停止续批（等待当前对冲完成）' : '停止续批（当前对冲完成即停）'}
+                    <Square size={13} aria-hidden="true" />{' '}
+                    {activeJob.stopRequested
+                      ? '已请求停止续批（等待当前对冲完成）'
+                      : stopping
+                        ? '正在发送停止续批…'
+                        : '停止续批（当前对冲完成即停）'}
                   </button>
                 </div>
               </div>
@@ -818,7 +844,7 @@ export function ExDivOkxKoruTab({ onExpired }: { onExpired: () => void }) {
                 <input
                   inputMode="decimal"
                   value={vm.openForm.totalNotionalUsd}
-                  onChange={e => vm.setOpenForm(f => ({ ...f, totalNotionalUsd: e.target.value }))}
+                  onChange={e => vm.updateOpenForm(f => ({ ...f, totalNotionalUsd: e.target.value }))}
                 />
               </label>
               <label className="exdiv-field">
@@ -826,7 +852,7 @@ export function ExDivOkxKoruTab({ onExpired }: { onExpired: () => void }) {
                 <input
                   inputMode="decimal"
                   value={vm.openForm.sliceEwyNotionalUsd}
-                  onChange={e => vm.setOpenForm(f => ({ ...f, sliceEwyNotionalUsd: e.target.value }))}
+                  onChange={e => vm.updateOpenForm(f => ({ ...f, sliceEwyNotionalUsd: e.target.value }))}
                 />
               </label>
               <label className="exdiv-field">
@@ -834,7 +860,7 @@ export function ExDivOkxKoruTab({ onExpired }: { onExpired: () => void }) {
                 <input
                   inputMode="decimal"
                   value={vm.openForm.slippageBp}
-                  onChange={e => vm.setOpenForm(f => ({ ...f, slippageBp: e.target.value }))}
+                  onChange={e => vm.updateOpenForm(f => ({ ...f, slippageBp: e.target.value }))}
                 />
               </label>
               <label className="exdiv-field">
@@ -842,7 +868,7 @@ export function ExDivOkxKoruTab({ onExpired }: { onExpired: () => void }) {
                 <input
                   inputMode="numeric"
                   value={vm.openForm.maxChaseTicks}
-                  onChange={e => vm.setOpenForm(f => ({ ...f, maxChaseTicks: e.target.value }))}
+                  onChange={e => vm.updateOpenForm(f => ({ ...f, maxChaseTicks: e.target.value }))}
                 />
               </label>
               <label className="exdiv-field">
@@ -850,7 +876,7 @@ export function ExDivOkxKoruTab({ onExpired }: { onExpired: () => void }) {
                 <input
                   inputMode="numeric"
                   value={vm.openForm.maxRepostsPerSlice}
-                  onChange={e => vm.setOpenForm(f => ({ ...f, maxRepostsPerSlice: e.target.value }))}
+                  onChange={e => vm.updateOpenForm(f => ({ ...f, maxRepostsPerSlice: e.target.value }))}
                 />
               </label>
               <label className="exdiv-field">
@@ -858,7 +884,7 @@ export function ExDivOkxKoruTab({ onExpired }: { onExpired: () => void }) {
                 <input
                   inputMode="decimal"
                   value={vm.openForm.sliceIntervalSec}
-                  onChange={e => vm.setOpenForm(f => ({ ...f, sliceIntervalSec: e.target.value }))}
+                  onChange={e => vm.updateOpenForm(f => ({ ...f, sliceIntervalSec: e.target.value }))}
                 />
               </label>
             </div>
@@ -923,6 +949,12 @@ export function ExDivOkxKoruTab({ onExpired }: { onExpired: () => void }) {
               </span>
             </div>
 
+            {position.status === 'attention' ? (
+              <Callout tone="warning">
+                当前持仓处于待人工核对（attention）状态，已禁用普通平仓；请先前往下方「残腿与未决修复控制台」完成原号核单、残腿修复或人工交接。
+              </Callout>
+            ) : null}
+
             <div className="exdiv-form-actions">
               <button
                 type="button"
@@ -940,7 +972,7 @@ export function ExDivOkxKoruTab({ onExpired }: { onExpired: () => void }) {
                 <span>退出方式</span>
                 <select
                   value={vm.closeForm.mode}
-                  onChange={e => vm.setCloseForm(f => ({ ...f, mode: e.target.value as 'full' | 'ratio' | 'qty' }))}
+                  onChange={e => vm.updateCloseForm(f => ({ ...f, mode: e.target.value as 'full' | 'ratio' | 'qty' }))}
                 >
                   <option value="full">一键全平（100%）</option>
                   <option value="ratio">按比例分批退出</option>
@@ -953,7 +985,7 @@ export function ExDivOkxKoruTab({ onExpired }: { onExpired: () => void }) {
                   <input
                     inputMode="decimal"
                     value={vm.closeForm.closeRatioPct}
-                    onChange={e => vm.setCloseForm(f => ({ ...f, closeRatioPct: e.target.value }))}
+                    onChange={e => vm.updateCloseForm(f => ({ ...f, closeRatioPct: e.target.value }))}
                   />
                 </label>
               ) : null}
@@ -964,7 +996,7 @@ export function ExDivOkxKoruTab({ onExpired }: { onExpired: () => void }) {
                     inputMode="decimal"
                     value={vm.closeForm.ewyCloseQty}
                     placeholder={position.ewyQty}
-                    onChange={e => vm.setCloseForm(f => ({ ...f, ewyCloseQty: e.target.value }))}
+                    onChange={e => vm.updateCloseForm(f => ({ ...f, ewyCloseQty: e.target.value }))}
                   />
                 </label>
               ) : null}
@@ -973,7 +1005,7 @@ export function ExDivOkxKoruTab({ onExpired }: { onExpired: () => void }) {
                 <input
                   inputMode="decimal"
                   value={vm.closeForm.sliceEwyNotionalUsd}
-                  onChange={e => vm.setCloseForm(f => ({ ...f, sliceEwyNotionalUsd: e.target.value }))}
+                  onChange={e => vm.updateCloseForm(f => ({ ...f, sliceEwyNotionalUsd: e.target.value }))}
                 />
               </label>
               <label className="exdiv-field">
@@ -981,7 +1013,7 @@ export function ExDivOkxKoruTab({ onExpired }: { onExpired: () => void }) {
                 <input
                   inputMode="decimal"
                   value={vm.closeForm.slippageBp}
-                  onChange={e => vm.setCloseForm(f => ({ ...f, slippageBp: e.target.value }))}
+                  onChange={e => vm.updateCloseForm(f => ({ ...f, slippageBp: e.target.value }))}
                 />
               </label>
               <label className="exdiv-field">
@@ -989,7 +1021,7 @@ export function ExDivOkxKoruTab({ onExpired }: { onExpired: () => void }) {
                 <input
                   inputMode="numeric"
                   value={vm.closeForm.maxChaseTicks}
-                  onChange={e => vm.setCloseForm(f => ({ ...f, maxChaseTicks: e.target.value }))}
+                  onChange={e => vm.updateCloseForm(f => ({ ...f, maxChaseTicks: e.target.value }))}
                 />
               </label>
               <label className="exdiv-field">
@@ -997,7 +1029,7 @@ export function ExDivOkxKoruTab({ onExpired }: { onExpired: () => void }) {
                 <input
                   inputMode="numeric"
                   value={vm.closeForm.maxRepostsPerSlice}
-                  onChange={e => vm.setCloseForm(f => ({ ...f, maxRepostsPerSlice: e.target.value }))}
+                  onChange={e => vm.updateCloseForm(f => ({ ...f, maxRepostsPerSlice: e.target.value }))}
                 />
               </label>
               <label className="exdiv-field">
@@ -1005,7 +1037,7 @@ export function ExDivOkxKoruTab({ onExpired }: { onExpired: () => void }) {
                 <input
                   inputMode="decimal"
                   value={vm.closeForm.sliceIntervalSec}
-                  onChange={e => vm.setCloseForm(f => ({ ...f, sliceIntervalSec: e.target.value }))}
+                  onChange={e => vm.updateCloseForm(f => ({ ...f, sliceIntervalSec: e.target.value }))}
                 />
               </label>
             </div>
@@ -1118,7 +1150,7 @@ export function ExDivOkxKoruTab({ onExpired }: { onExpired: () => void }) {
 
           {vm.showRebalanceConfig && vm.configDraft ? (
             <div className="exdiv-form-box exdiv-okx-subbox">
-              {vm.configDirty && config.revision > vm.configDraft.revision ? (
+              {configRevisionStale ? (
                 <Callout tone="warning">
                   配置已在其他窗口更新为 v{config.revision}（当前草稿基于 v{vm.configDraft.revision}）。{' '}
                   <button type="button" className="button secondary exdiv-btn-sm" onClick={vm.reloadLatestConfig}>
@@ -1136,14 +1168,14 @@ export function ExDivOkxKoruTab({ onExpired }: { onExpired: () => void }) {
               </label>
               <div className="exdiv-grid">
                 <label className="exdiv-field">
-                  <span>收盘前窗口开始（分钟，5–60）</span>
+                  <span>收盘前窗口开始（分钟，2–180）</span>
                   <input
                     value={vm.configDraft.rebalanceWindowStartBeforeCloseMin}
                     onChange={e => vm.updateConfigDraft(d => ({ ...d, rebalanceWindowStartBeforeCloseMin: e.target.value }))}
                   />
                 </label>
                 <label className="exdiv-field">
-                  <span>收盘前窗口结束（分钟，1–30）</span>
+                  <span>收盘前窗口结束（分钟，0–60）</span>
                   <input
                     value={vm.configDraft.rebalanceWindowEndBeforeCloseMin}
                     onChange={e => vm.updateConfigDraft(d => ({ ...d, rebalanceWindowEndBeforeCloseMin: e.target.value }))}
@@ -1231,7 +1263,7 @@ export function ExDivOkxKoruTab({ onExpired }: { onExpired: () => void }) {
                 <button
                   type="button"
                   className="button primary"
-                  disabled={busy || pollBlocked || (vm.configDirty && config.revision > vm.configDraft.revision)}
+                  disabled={busy || pollBlocked || configRevisionStale}
                   onClick={() => void vm.onSaveRebalanceConfig()}
                 >
                   保存调仓与风控配置（基于 v{vm.configDraft.revision}）

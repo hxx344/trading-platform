@@ -18,6 +18,7 @@ import { createOkxAccount } from '../src/live/okx-account.ts';
 import { registerModuleHttp } from '../src/module-routes.ts';
 import { openExDivArb } from '../src/service/exdiv-arb.ts';
 import { wireL205Arbiter } from '../src/service/l205-wiring.ts';
+import { assembleNativeVenues } from '../src/service/native-accounts-assembly.ts';
 import { createExecutorServer } from './executor-http-fixture.ts';
 import { bindAccounts, createHarness } from './harness.ts';
 import { FAKE_OKX_CREDENTIALS, FAKE_OKX_UID, FakeOkxKoru } from './helpers/fake-okx-koru.ts';
@@ -453,4 +454,326 @@ test('exdivArbHttp 全部 16 条路由与 exdivArbTradeRequests 编号交易回�
   // 16. POST /account/dedicated/reset
   const rReset = await postJson('/api/exdiv-arb/okx-koru/account/dedicated/reset');
   assert.equal(rReset.status, 200);
+});
+
+test('F-P1-1：通过 /api/trade-requests/v1/write 提交触发 409 拒绝的 OKX 请求，status 查询返回 state=rejected 且可换新号重提', async t => {
+  const dir = makeTempDir('tp-okx-wire-fp11-');
+  const fake = new FakeOkxKoru(Date.UTC(2026, 11, 23, 20, 40, 0));
+  fake.books[OKX_EWY_INST_ID] = { bid: '100.00', ask: '100.02', tickSz: '0.01', depthSize: '2000', tsOffsetMs: -100 };
+  fake.books[OKX_KORU_INST_ID] = { bid: '50.000', ask: '50.020', tickSz: '0.001', depthSize: '2000', tsOffsetMs: -100 };
+  fake.indexes[OKX_EWY_ULY] = { idxPx: '100.00', tsOffsetMs: -100 };
+  fake.indexes[OKX_KORU_ULY] = { idxPx: '50.000', tsOffsetMs: -100 };
+
+  const mgr = openExDivArb({
+    dataDir: dir,
+    okxFetchImpl: (url, init) => fake.fetch(url, init),
+    now: () => fake.clock,
+    log() {},
+  });
+  t.after(async () => { await mgr.drain(); removeTempDir(dir); });
+
+  const h = createHarness();
+  bindAccounts(h.ex);
+  const server = createExecutorServer({
+    executor: h.ex,
+    accessToken: 'tok-fp11-wire',
+    moduleHttp: registerModuleHttp([
+      exdivArbHttp(mgr.engine, mgr.degradedReason, mgr.okxKoru, mgr.okxKoruDegradedReason),
+    ]),
+    tradeRequests: { 'exdiv-arb': exdivArbTradeRequests(mgr.engine, mgr.okxKoru) },
+    log() {},
+  });
+  const { base } = await listenServer(server);
+  t.after(async () => {
+    await closeServer(server);
+    h.dispose();
+  });
+
+  const cookie = await loginCookie(base, 'tok-fp11-wire');
+  const getJson = (path: string) => fetch(`${base}${path}`, { headers: { cookie } });
+  const postJson = (path: string, body: unknown = {}) => fetch(`${base}${path}`, {
+    method: 'POST',
+    headers: { cookie, 'content-type': 'application/json', 'x-pa-executor': '1' },
+    body: JSON.stringify(body),
+  });
+
+  assert.equal((await postJson('/api/exdiv-arb/okx-koru/account/dedicated', FAKE_OKX_CREDENTIALS)).status, 200);
+  assert.equal((await postJson('/api/exdiv-arb/okx-koru/refresh')).status, 200);
+
+  // 1. 经版本化写入路径提交过期 previewId 触发 409 preview_expired
+  const rejOpenId = '22222222-2222-4222-8222-222222222201';
+  const rOpenRej = await postJson('/api/trade-requests/v1/write/exdiv-arb/okx-koru/open', {
+    requestId: rejOpenId,
+    previewId: 'okp-open-does-not-exist',
+  });
+  assert.equal(rOpenRej.status, 409);
+
+  const openStatusRes = await getJson(`/api/trade-requests/v1/status?domain=exdiv-arb&operation=okx-open&requestId=${rejOpenId}`);
+  assert.equal(openStatusRes.status, 200);
+  const openStatusBody = await openStatusRes.json() as { state: string; code?: string };
+  assert.equal(openStatusBody.state, 'rejected', '409 preview_expired 须在 trade-requests/v1/status 返回 state=rejected');
+  assert.ok(typeof openStatusBody.code === 'string' && openStatusBody.code.length > 0);
+
+  // 2. 经版本化写入路径提交过期 expectedRevision 触发 409 config_revision_conflict -> status 返回 rejected -> 换新号重提成功
+  const rejCfgId = '22222222-2222-4222-8222-222222222202';
+  const rCfgRej = await postJson('/api/trade-requests/v1/write/exdiv-arb/okx-koru/config', {
+    requestId: rejCfgId,
+    expectedRevision: 999,
+    config: { slippageBp: 42 },
+  });
+  assert.equal(rCfgRej.status, 409);
+
+  const cfgRejStatus = await (await getJson(`/api/trade-requests/v1/status?domain=exdiv-arb&operation=okx-config&requestId=${rejCfgId}`)).json() as { state: string };
+  assert.equal(cfgRejStatus.state, 'rejected', '409 config_revision_conflict 须返回 state=rejected');
+
+  const st0 = await (await getJson('/api/exdiv-arb/okx-koru/state')).json() as { config: { revision: number } };
+  const okCfgId = '22222222-2222-4222-8222-222222222203';
+  const rCfgOk = await postJson('/api/trade-requests/v1/write/exdiv-arb/okx-koru/config', {
+    requestId: okCfgId,
+    expectedRevision: st0.config.revision,
+    config: { slippageBp: 42 },
+  });
+  assert.equal(rCfgOk.status, 200);
+  const cfgOkStatus = await (await getJson(`/api/trade-requests/v1/status?domain=exdiv-arb&operation=okx-config&requestId=${okCfgId}`)).json() as { state: string };
+  assert.equal(cfgOkStatus.state, 'accepted');
+});
+
+test('B-P2-6：覆盖 native-accounts-assembly 真实 beforeChange 反向护盾（含活跃持仓与 okxKoruDegradedReason 降级态拒改）', async t => {
+  const fake = new FakeOkxKoru(Date.UTC(2026, 11, 22, 16, 0, 0));
+  fake.books[OKX_EWY_INST_ID] = { bid: '100.00', ask: '100.02', tickSz: '0.01', depthSize: '1000', tsOffsetMs: -100 };
+  fake.books[OKX_KORU_INST_ID] = { bid: '50.000', ask: '50.020', tickSz: '0.001', depthSize: '1000', tsOffsetMs: -100 };
+  fake.indexes[OKX_EWY_ULY] = { idxPx: '100.00', tsOffsetMs: -100 };
+  fake.indexes[OKX_KORU_ULY] = { idxPx: '50.000', tsOffsetMs: -100 };
+
+  // 1. 活跃 native 持仓占用期间，经 assembleNativeVenues 真实 okxAccount.beforeChange 拦截修改与移除
+  const dir1 = makeTempDir('tp-okx-wire-na-act-');
+  const h1 = createHarness();
+  t.after(() => h1.dispose());
+
+  const mgrActive = openExDivArb({
+    dataDir: dir1,
+    okxFetchImpl: (url, init) => fake.fetch(url, init),
+    now: () => fake.clock,
+    nativeOkxAccount: () => ({
+      credentials: { ...FAKE_OKX_CREDENTIALS },
+      uid: FAKE_OKX_UID,
+      accountMode: 'cross',
+      savedAt: new Date(fake.clock).toISOString(),
+    }),
+    log() {},
+  });
+  t.after(async () => { await mgrActive.drain(); removeTempDir(dir1); });
+
+  const cfg0 = mgrActive.okxKoru!.stateView().config;
+  mgrActive.okxKoru!.saveConfig({ expectedRevision: cfg0.revision, config: { accountSource: 'native' } }, 'req-na-src', 'sess-1');
+  await mgrActive.okxKoru!.refreshMarket(signal());
+  const prev = await mgrActive.okxKoru!.previewOpen({
+    totalNotionalUsd: 8_000,
+    sliceEwyNotionalUsd: 6_000,
+    slippageBp: 35,
+    maxChaseTicks: 5,
+    maxRepostsPerSlice: 5,
+    sliceIntervalSec: 1,
+  }, signal());
+  await mgrActive.okxKoru!.executeOpen({ previewId: prev.previewId }, 'req-na-open', 'sess-1', signal());
+
+  const venuesActive = assembleNativeVenues({
+    config: { port: 0, host: null, budget: { limitPerMinute: 1200 }, secretsFile: join(dir1, 'secrets.json') },
+    secrets: { accounts: new Map(), feishu: null },
+    dir: dir1,
+    db: h1.store.db,
+    okxFetch: (url, init) => fake.fetch(url, init),
+    getExecutor: () => h1.ex,
+    getExdivArb: () => mgrActive,
+    getPerpetual: () => null,
+    notifyJobFault: () => {},
+    log: () => {},
+  });
+  t.after(() => venuesActive.stopAllAccounts());
+
+  assert.ok(venuesActive.okxAccount !== null);
+  await assert.rejects(
+    () => venuesActive.okxAccount!.update({ ...FAKE_OKX_CREDENTIALS, accountMode: 'cross' }),
+    (err: unknown) => err instanceof ContractError && err.status === 409 && err.code === 'account_busy',
+    '真实 native-accounts-assembly 护盾在 OKX 原生持仓占用期间必须拒改 okx-account.json',
+  );
+  await assert.rejects(
+    () => venuesActive.okxAccount!.remove({}),
+    (err: unknown) => err instanceof ContractError && err.status === 409 && err.code === 'account_busy',
+    '真实 native-accounts-assembly 护盾在 OKX 原生持仓占用期间必须拒绝移除 okx-account.json',
+  );
+
+  // 2. OKX 子库高版本损坏导致 okxKoruDegradedReason !== null 时，真实 beforeChange 必须 fail-closed 拒改与拒删 okx-account.json
+  const dir2 = makeTempDir('tp-okx-wire-na-deg-');
+  const h2 = createHarness();
+  t.after(() => h2.dispose());
+
+  const badDb = new DatabaseSync(join(dir2, OKX_KORU_DB_FILE));
+  badDb.exec('PRAGMA user_version = 99;');
+  badDb.close();
+
+  const mgrDegraded = openExDivArb({
+    dataDir: dir2,
+    okxFetchImpl: (url, init) => fake.fetch(url, init),
+    now: () => fake.clock,
+    nativeOkxAccount: () => ({
+      credentials: { ...FAKE_OKX_CREDENTIALS },
+      uid: FAKE_OKX_UID,
+      accountMode: 'cross',
+      savedAt: new Date(fake.clock).toISOString(),
+    }),
+    log() {},
+  });
+  t.after(async () => { await mgrDegraded.drain(); removeTempDir(dir2); });
+
+  assert.ok(mgrDegraded.okxKoruDegradedReason !== null, '前置条件：子引擎须处于降级态');
+  assert.equal(mgrDegraded.okxL205Claims().usesNativeOkxAccount, true);
+
+  const venuesDegraded = assembleNativeVenues({
+    config: { port: 0, host: null, budget: { limitPerMinute: 1200 }, secretsFile: join(dir2, 'secrets.json') },
+    secrets: { accounts: new Map(), feishu: null },
+    dir: dir2,
+    db: h2.store.db,
+    okxFetch: (url, init) => fake.fetch(url, init),
+    getExecutor: () => h2.ex,
+    getExdivArb: () => mgrDegraded,
+    getPerpetual: () => null,
+    notifyJobFault: () => {},
+    log: () => {},
+  });
+  t.after(() => venuesDegraded.stopAllAccounts());
+
+  await assert.rejects(
+    () => venuesDegraded.okxAccount!.update({ ...FAKE_OKX_CREDENTIALS, accountMode: 'cross' }),
+    (err: unknown) => err instanceof ContractError && err.status === 409 && err.code === 'account_busy' && /降级/.test(err.message),
+    'okxKoruDegradedReason !== null 降级态下真实 beforeChange 必须拒改 okx-account.json',
+  );
+  await assert.rejects(
+    () => venuesDegraded.okxAccount!.remove({}),
+    (err: unknown) => err instanceof ContractError && err.status === 409 && err.code === 'account_busy' && /降级/.test(err.message),
+    'okxKoruDegradedReason !== null 降级态下真实 beforeChange 必须拒绝移除 okx-account.json',
+  );
+});
+
+test('B-P1-6：openExDivArb 正常装配下 okxKoru 接通主引擎贴水兑现进度来源并阻断高贴水加多', async t => {
+  const dir = makeTempDir('tp-okx-wire-bp16-');
+  const nowMs = Date.UTC(2026, 11, 23, 20, 40, 0); // 15:40 ET，美股常规收盘调仓窗口内
+  const fake = new FakeOkxKoru(nowMs);
+  fake.books[OKX_EWY_INST_ID] = { bid: '100.00', ask: '100.02', tickSz: '0.01', depthSize: '2000', tsOffsetMs: -100 };
+  fake.books[OKX_KORU_INST_ID] = { bid: '50.000', ask: '50.020', tickSz: '0.001', depthSize: '2000', tsOffsetMs: -100 };
+  fake.indexes[OKX_EWY_ULY] = { idxPx: '100.00', tsOffsetMs: -100 };
+  fake.indexes[OKX_KORU_ULY] = { idxPx: '50.000', tsOffsetMs: -100 };
+
+  const sampleKoruCsv = [
+    '\uFEFFAccount,KORU',
+    'Fund Name,"Direxion Daily South Korea Bull 3X Shares"',
+    'Shares Outstanding:111,298,482',
+    '',
+    'TradeDate,AccountTicker,StockTicker,SecurityDescription,Shares,Price,MarketValue,Cusip,HoldingsPercent',
+    '12/23/2026,KORU,EWY,"ISHARES MSCI SOUTH KOREA ETF","2,832,553",100.00,"$283,255,300.00",464286772,55.00%',
+    '12/23/2026,KORU,CASH,US DOLLAR,231754336,1.00,231754336.00,,45.00',
+  ].join('\r\n');
+
+  // 离线主引擎行情替身：KORU 指数 40.00、盘口中间价 39.84（贴水 -40bp，保守估值 ~42.32bp -> 兑现进度 ~94.5% >= 80%）
+  const mainFetch = async (url: string): Promise<Response> => {
+    const u = new URL(url);
+    if (u.hostname === 'www.direxion.com' && u.pathname === '/holdings/KORU.csv') {
+      return new Response(sampleKoruCsv, { status: 200, headers: { 'content-type': 'text/csv; charset=utf-8' } });
+    }
+    if (u.hostname === 'fapi.binance.com') {
+      if (u.pathname === '/fapi/v1/exchangeInfo') {
+        const makeSym = (symbol: string) => ({
+          symbol,
+          filters: [
+            { filterType: 'LOT_SIZE', stepSize: '0.01', minQty: '0.01' },
+            { filterType: 'PRICE_FILTER', tickSize: '0.01' },
+            { filterType: 'MIN_NOTIONAL', notional: '5' },
+          ],
+        });
+        return Response.json({ symbols: [makeSym('KORUUSDT'), makeSym('EWYUSDT')] });
+      }
+      if (u.pathname === '/fapi/v1/fundingInfo') {
+        return Response.json([
+          { symbol: 'KORUUSDT', fundingIntervalHours: 8 },
+          { symbol: 'EWYUSDT', fundingIntervalHours: 8 },
+        ]);
+      }
+      if (u.pathname === '/fapi/v1/depth') {
+        const sym = u.searchParams.get('symbol');
+        if (sym === 'KORUUSDT') {
+          return Response.json({ E: fake.clock - 100, bids: [['39.83', '1000']], asks: [['39.85', '1000']] });
+        }
+        if (sym === 'EWYUSDT') {
+          return Response.json({ E: fake.clock - 100, bids: [['99.99', '1000']], asks: [['100.01', '1000']] });
+        }
+      }
+      if (u.pathname === '/fapi/v1/premiumIndex') {
+        const sym = u.searchParams.get('symbol');
+        if (sym === 'KORUUSDT') {
+          return Response.json({
+            symbol: 'KORUUSDT',
+            markPrice: '39.84',
+            indexPrice: '40.00',
+            lastFundingRate: '0.0001',
+            nextFundingTime: fake.clock + 3_600_000,
+            time: fake.clock - 100,
+          });
+        }
+        if (sym === 'EWYUSDT') {
+          return Response.json({
+            symbol: 'EWYUSDT',
+            markPrice: '100.00',
+            indexPrice: '100.00',
+            lastFundingRate: '0.0001',
+            nextFundingTime: fake.clock + 3_600_000,
+            time: fake.clock - 100,
+          });
+        }
+      }
+      if (u.pathname === '/fapi/v1/ticker/24hr') {
+        return Response.json({ quoteVolume: '50000000' });
+      }
+    }
+    return new Response(JSON.stringify({ code: -1, msg: 'not mocked' }), { status: 404 });
+  };
+
+  const mgr = openExDivArb({
+    dataDir: dir,
+    fetchImpl: mainFetch,
+    okxFetchImpl: (url, init) => fake.fetch(url, init),
+    now: () => fake.clock,
+    log() {},
+  });
+  t.after(async () => { await mgr.drain(); removeTempDir(dir); });
+
+  assert.ok(mgr.engine && mgr.okxKoru);
+  await mgr.engine.refreshKoruHoldings(signal(), { force: true });
+  await mgr.engine.refreshQuotes(signal());
+  const discountPct = mgr.engine.stateView({ readonly: true }).koruMonitor?.market.discountRealizedPct ?? null;
+  assert.ok(discountPct !== null && discountPct >= 85, `主引擎 KORU 贴水兑现进度应 >= 85%，实得 ${String(discountPct)}`);
+
+  // OKX 子引擎建仓并开启自动调仓 -> 触发 add_long_ewy 时被主引擎传来的贴水兑现进度阻断（blocked_discount）
+  const okx = mgr.okxKoru;
+  await okx.saveDedicatedAccount(FAKE_OKX_CREDENTIALS, signal());
+  await okx.refreshMarket(signal());
+  const openPrev = await okx.previewOpen({
+    totalNotionalUsd: 16_000,
+    sliceEwyNotionalUsd: 12_000,
+    slippageBp: 35,
+    maxChaseTicks: 5,
+    maxRepostsPerSlice: 5,
+    sliceIntervalSec: 1,
+  }, signal());
+  await okx.executeOpen({ previewId: openPrev.previewId }, 'req-wire-bp16-open', 'sess-1', signal());
+
+  const cfg0 = okx.stateView().config;
+  okx.saveConfig({ expectedRevision: cfg0.revision, config: { autoRebalanceEnabled: true } }, 'req-wire-bp16-cfg', 'sess-1');
+
+  fake.indexes[OKX_KORU_ULY] = { idxPx: '58.000', tsOffsetMs: -100 };
+  const ordersBefore = fake.count('POST /api/v5/trade/order');
+  await okx.refreshMarket(signal());
+  await okx.evaluateAutoRebalance(signal());
+
+  assert.equal(fake.count('POST /api/v5/trade/order'), ordersBefore, '接通主引擎贴水兑现进度后，加多调仓必须零发单');
+  assert.equal(okx.stateView().rebalanceState.lastOutcome, 'blocked_discount');
 });

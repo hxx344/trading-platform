@@ -216,6 +216,13 @@ export function openExDivArb(options: ExDivArbServiceOptions): ExDivArbManager {
       ...(options.acquireOkxUidLock ? { acquireUidLock: options.acquireOkxUidLock } : {}),
       ...(options.checkOkxL205Conflict ? { checkOkxL205Conflict: options.checkOkxL205Conflict } : {}),
       ...(options.checkOkxL205Quota ? { checkL205Quota: options.checkOkxL205Quota } : {}),
+      getDiscountRealizedPct: () => {
+        try {
+          return engine?.stateView({ readonly: true }).koruMonitor?.market.discountRealizedPct ?? null;
+        } catch {
+          return null;
+        }
+      },
       ...(options.notify ? { notify: options.notify } : {}),
       ...(options.notifyOnce ? { notifyOnce: options.notifyOnce } : {}),
       log,

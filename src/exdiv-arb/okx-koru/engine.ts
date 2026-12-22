@@ -5,7 +5,8 @@ import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import { anySignal } from '../../any-signal.mjs';
 import { ContractError, isObject } from '../../contracts.ts';
 import { add, cmp, decimal, fromUnits, isZero, min as decMin, mul, sub, units } from '../../decimal.ts';
-import { validTradeRequestId } from '../../trade-request.ts';
+import { maskOkx } from '../../live/okx-account.ts';
+import { validTradeRequestId, type TradeRequestRejectionCode } from '../../trade-request.ts';
 import { computeNyCutoffUtcMs } from '../calendar.ts';
 import { sanitizeErrorText } from '../types.ts';
 import { createOkxKoruAccounts, type OkxKoruAccounts, type ResolvedOkxAccount } from './okx-accounts.ts';
@@ -71,6 +72,8 @@ const SCALE = 10n ** 18n;
 const PREVIEW_TTL_MS = 30_000;
 const MAX_PREVIEWS = 64;
 const L234_MAX_PENDING_CHECKS = 5;
+const L234_BARRIER_WINDOW_MS = 10_000;
+const MAX_PLANNED_SLICES = 200;
 const MAX_HEDGE_RETRIES = 3;
 const MAX_INDEX_REFRESH_RETRIES = 3;
 const DEFAULT_RECONCILE_GRACE_MS = 160_000;
@@ -114,6 +117,58 @@ const ALLOWED_CONFIG_KEYS = new Set([
 
 const round2 = (v: number): number => Math.round(v * 100) / 100;
 const round6 = (v: number): number => Math.round(v * 1_000_000) / 1_000_000;
+
+function maskPositionForView(pos: OkxKoruPosition): OkxKoruPosition {
+  return {
+    ...pos,
+    bindingUid: pos.bindingUid ? (maskOkx(pos.bindingUid) ?? '***') : null,
+  };
+}
+
+function maskJobForView(job: OkxKoruJob): OkxKoruJob {
+  return {
+    ...job,
+    bindingUid: job.bindingUid ? (maskOkx(job.bindingUid) ?? '***') : '',
+    orders: job.orders.map(o => ({ ...o })),
+  };
+}
+
+/** 单批下单上限裁剪：末批仍严格遵守单批上限，仅合并严格小于 minSz 的极小尾差（B-P2-3）。 */
+function computeBoundedSliceQty(
+  remaining: string,
+  maxSliceQty: string,
+  minSz: string,
+  lotSz: string,
+  hardMaxQty?: string,
+): string {
+  const cappedRem = hardMaxQty !== undefined && cmp(hardMaxQty, '0') > 0
+    ? decMin(remaining, hardMaxQty)
+    : remaining;
+  const effectiveCap = cmp(maxSliceQty, minSz) >= 0 ? maxSliceQty : cappedRem;
+  let qty = decMin(cappedRem, effectiveCap);
+  if (cmp(cappedRem, qty) > 0) {
+    const tail = sub(cappedRem, qty);
+    if (cmp(tail, minSz) < 0) {
+      qty = cappedRem;
+    }
+  }
+  return floorToStep(qty, lotSz);
+}
+
+/** 单阶段独立有界信号（B-P0-3，严禁跨批共享外层 settleSignal，统一走 anySignal / L206）。 */
+async function withPhaseSignal<T>(
+  timeoutMs: number,
+  fn: (phaseSignal: AbortSignal) => Promise<T>,
+  extraSignals: readonly (AbortSignal | null | undefined)[] = [],
+): Promise<T> {
+  const phaseController = new AbortController();
+  const phaseSignal = anySignal([phaseController.signal, ...extraSignals], timeoutMs);
+  try {
+    return await fn(phaseSignal);
+  } finally {
+    phaseController.abort();
+  }
+}
 
 function canonicalJson(value: unknown): string {
   if (value === null || typeof value !== 'object') return JSON.stringify(value);
@@ -291,7 +346,7 @@ interface InFlightRequest {
 }
 
 export function createOkxKoruEngine(
-  options: OkxKoruEngineOptions & { store?: OkxKoruStore; getDiscountRealizedPct?: () => number | null },
+  options: OkxKoruEngineOptions & { store?: OkxKoruStore },
 ): OkxKoruEngine {
   const now = options.now ?? Date.now;
   const log = options.log ?? (() => {});
@@ -609,9 +664,94 @@ export function createOkxKoruEngine(
       throw new ContractError(409, 'request_id_conflict', 'requestId 已被用于不同的参数、操作或会话');
     }
     if (existing.state === 'rejected') {
-      throw new ContractError(409, existing.rejectionCode ?? 'precondition_failed', '该 requestId 此前已被拒绝');
+      const parsed = (() => {
+        try { return JSON.parse(existing.responseJson) as { message?: string }; } catch { return null; }
+      })();
+      throw new ContractError(409, existing.rejectionCode ?? 'precondition_failed', parsed?.message ?? '该 requestId 此前已被拒绝');
     }
     return { hit: true, value: JSON.parse(existing.responseJson) as T };
+  }
+
+  function recordRejected(
+    requestId: string,
+    subject: string,
+    operation: string,
+    code: TradeRequestRejectionCode,
+    message: string,
+    payloadHash: string | null = null,
+  ): void {
+    try {
+      store.saveTradeRequest({
+        requestId,
+        subject,
+        operation,
+        state: 'rejected',
+        rejectionCode: code,
+        referenceKind: 'rejected',
+        referenceId: requestId,
+        payloadHash,
+        responseJson: JSON.stringify({ code, message }),
+        acceptedAt: now(),
+      });
+    } catch {
+      // 拒绝落盘失败不覆盖原业务错误
+    }
+  }
+
+  function mapRejectionCode(err: ContractError): TradeRequestRejectionCode {
+    if (err.status === 400) return 'invalid_request';
+    if (err.status === 403) return 'not_permitted';
+    return 'precondition_failed';
+  }
+
+  function recordIfDeterministicContractError(
+    requestId: string,
+    subject: string,
+    operation: string,
+    payloadHash: string | null,
+    err: unknown,
+  ): void {
+    if (
+      err instanceof ContractError
+      && err.status >= 400
+      && err.status < 500
+      && err.status !== 429
+      && err.status !== 499
+      && err.code !== 'request_id_conflict'
+      && err.code !== 'request_reused'
+      && err.code !== 'invalid_request_id'
+      && err.code !== 'job_in_progress'
+      && err.code !== 'uid_lock_busy'
+    ) {
+      if (store.getTradeRequestAnySubject(requestId) === null) {
+        recordRejected(requestId, subject, operation, mapRejectionCode(err), err.message, payloadHash);
+      }
+    }
+  }
+
+  function commitOrBlockLedger<T>(fn: () => T, context: string): T {
+    try {
+      return fn();
+    } catch (err) {
+      triggerLedgerBlocked(err, context);
+      throw new ContractError(500, 'ledger_blocked', memoryLedgerBlockReason ?? `${context}：${sanitizeErrorText(err)}`);
+    }
+  }
+
+  function assertOwnershipMatchesUid(actualUid: string): void {
+    const ledger = store.getLedgerState();
+    if (ledger.position.bindingUid && ledger.position.bindingUid !== actualUid) {
+      throw new ContractError(409, 'uid_mismatch', 'OKX 当前账户 UID 与本地持仓归属 UID 不一致，拒绝跨账户核单/交接');
+    }
+    const checkedJobs = new Set<string>();
+    for (const order of store.listUnresolvedOrders()) {
+      if (checkedJobs.has(order.jobId)) continue;
+      checkedJobs.add(order.jobId);
+      const job = store.getJob(order.jobId);
+      if (job && job.bindingUid && job.bindingUid !== actualUid) {
+        throw new ContractError(409, 'uid_mismatch', `OKX 当前账户 UID 与未决订单 ${order.clOrdId} 所属任务归属 UID 不一致，拒绝跨账户核单/交接`);
+      }
+    }
   }
 
   async function runIdempotent<T>(
@@ -636,6 +776,9 @@ export function createOkxKoruEngine(
     const promise = (async () => {
       try {
         return await work(payloadHash);
+      } catch (err) {
+        recordIfDeterministicContractError(requestId, subject, operation, payloadHash, err);
+        throw err;
       } finally {
         inFlightRequests.delete(requestId);
       }
@@ -702,9 +845,9 @@ export function createOkxKoruEngine(
         staleReason: freshness.staleReason,
         metrics,
       },
-      position: ledger.position,
-      activeJob,
-      recentJobs,
+      position: maskPositionForView(ledger.position),
+      activeJob: activeJob ? maskJobForView(activeJob) : null,
+      recentJobs: recentJobs.map(maskJobForView),
       rebalanceState: ledger.rebalanceState,
       l205BusySymbols: currentL205BusySymbols(config, ledger),
     };
@@ -794,6 +937,7 @@ export function createOkxKoruEngine(
   async function verifyOrderSettledWithL234Barrier(
     resolved: ResolvedOkxAccount,
     order: OkxKoruOrderRecord,
+    posMode: OkxPosMode,
     signal: AbortSignal,
   ): Promise<{ ok: true } | { ok: false; reason: string }> {
     if (!order.remoteOrdId) {
@@ -806,6 +950,9 @@ export function createOkxKoruEngine(
       remoteOrdId: order.remoteOrdId,
       instId: order.instId,
       side: order.side,
+      posMode,
+      posSide: order.posSide,
+      tdMode: 'cross',
       reduceOnly: order.reduceOnly,
       ordType: order.ordType,
       requestedSz: order.requestedSz,
@@ -852,12 +999,22 @@ export function createOkxKoruEngine(
             reason: `L234 挂单核清发现非本单活动挂单（ordId=${row.ordId}, clOrdId=${row.clOrdId || '空'}），0 重试转人工核对`,
           };
         }
+        const barrierPosMode: OkxPosMode = barrier.posMode ?? (barrier.posSide === 'net' ? 'one-way' : 'hedge');
+        const barrierPosSide = barrier.posSide ?? (barrierPosMode === 'one-way' ? 'net' : order.posSide);
+        const barrierTdMode = barrier.tdMode ?? 'cross';
+        const tdModeOk = !row.tdMode || row.tdMode === barrierTdMode;
+        const windowOk = now() - barrier.settledAt <= L234_BARRIER_WINDOW_MS;
+        const modeSideOk = barrierPosMode === 'one-way'
+          ? (row.reduceOnly === barrier.reduceOnly && row.posSide === 'net')
+          : (row.posSide === barrierPosSide);
         const exactMatch =
-          row.ordId === barrier.remoteOrdId
+          windowOk
+          && tdModeOk
+          && modeSideOk
+          && row.ordId === barrier.remoteOrdId
           && row.instId === barrier.instId
           && row.side === barrier.side
           && row.ordType === barrier.ordType
-          && row.reduceOnly === barrier.reduceOnly
           && cmp(row.sz, barrier.requestedSz) === 0
           && cmp(row.px, barrier.requestedPx) === 0
           && cmp(row.accFillSz, barrier.filledSz) <= 0
@@ -865,7 +1022,7 @@ export function createOkxKoruEngine(
         if (!exactMatch) {
           return {
             ok: false,
-            reason: `L234 挂单滞留回显字段与刚结清本单 ${barrier.clOrdId} 矛盾，禁止静默过滤，转人工核对`,
+            reason: `L234 挂单滞留回显字段与刚结清本单 ${barrier.clOrdId} 矛盾或超时窗，禁止静默过滤，转人工核对`,
           };
         }
       }
@@ -901,7 +1058,11 @@ export function createOkxKoruEngine(
     pos.bindingUid = params.bindingUid;
     pos.accountSource = params.accountSource;
     pos.posMode = params.posMode;
-    pos.feesUsd = round6(pos.feesUsd + Math.abs(Number(params.feeDelta) || 0));
+    // OKX 手续费负数表示扣费、正数表示 VIP 返佣，故累加 -feeDelta 核算净手续费支出（B-P2-4）
+    const feeNum = Number(params.feeDelta);
+    if (Number.isFinite(feeNum)) {
+      pos.feesUsd = round6(pos.feesUsd + (-feeNum));
+    }
 
     if (params.instId === OKX_EWY_INST_ID && params.side === 'buy') {
       pos.ewyAvgPx = weightedAvgPrice(pos.ewyQty, pos.ewyAvgPx, params.deltaQty, params.avgPx);
@@ -953,6 +1114,85 @@ export function createOkxKoruEngine(
     pos.revision++;
     pos.updatedAt = t;
     ledger.updatedAt = t;
+  }
+
+  /**
+   * B-P0-1：bookedFilledSz / bookedFee 仅在与 applyFillDeltaToPosition 同一 SQLite 事务提交后推进，
+   * 杜绝在途轮询更新 order.filledSz 后重启或撤单异常导致的永久丢账。
+   */
+  function bookOrderFillDeltaInTx(params: {
+    order: OkxKoruOrderRecord;
+    job?: OkxKoruJob;
+    bindingUid: string;
+    accountSource: OkxKoruAccountSource;
+    posMode: OkxPosMode;
+    initialEwyIndexPx?: string;
+    updateJobCompletedQty?: boolean;
+  }): { deltaFilled: string; deltaFee: string } {
+    const prevBookedSz = params.order.bookedFilledSz ?? '0';
+    const prevBookedFee = params.order.bookedFee ?? '0';
+    const finalFilledSz = params.order.filledSz;
+    const finalFee = params.order.fee;
+    const deltaFilled = cmp(finalFilledSz, prevBookedSz) > 0 ? sub(finalFilledSz, prevBookedSz) : '0';
+    const deltaFee = sub(finalFee, prevBookedFee);
+    const hasDeltaFill = !isZero(deltaFilled) && params.order.avgPx !== null;
+    const nextBookedSz = hasDeltaFill ? finalFilledSz : prevBookedSz;
+    const nextBookedFee = hasDeltaFill ? finalFee : prevBookedFee;
+
+    const prevCompletedEwy = params.job?.completedEwyQty;
+    const prevCompletedKoru = params.job?.completedKoruQty;
+    const prevJobUpdatedAt = params.job?.updatedAt;
+
+    try {
+      store.transaction(() => {
+        let ledgerToSave: OkxKoruLedgerState | undefined;
+        if (hasDeltaFill) {
+          const ledger = store.getLedgerState();
+          const addInitial = params.initialEwyIndexPx
+            && params.order.instId === OKX_EWY_INST_ID
+            && params.order.side === 'buy'
+            ? Number(deltaFilled) * Number(params.initialEwyIndexPx)
+            : undefined;
+          applyFillDeltaToPosition(ledger, {
+            instId: params.order.instId,
+            side: params.order.side,
+            deltaQty: deltaFilled,
+            avgPx: params.order.avgPx!,
+            feeDelta: deltaFee,
+            bindingUid: params.bindingUid,
+            accountSource: params.accountSource,
+            posMode: params.posMode,
+            addInitialEwyNotionalUsd: addInitial,
+          });
+          ledgerToSave = ledger;
+          if (params.job && params.updateJobCompletedQty) {
+            if (params.order.instId === OKX_KORU_INST_ID) {
+              params.job.completedKoruQty = add(params.job.completedKoruQty, deltaFilled);
+            } else {
+              params.job.completedEwyQty = add(params.job.completedEwyQty, deltaFilled);
+            }
+            params.job.updatedAt = now();
+          }
+        }
+        const orderToPersist: OkxKoruOrderRecord = {
+          ...params.order,
+          bookedFilledSz: nextBookedSz,
+          bookedFee: nextBookedFee,
+        };
+        store.recordOrderProgress(orderToPersist, params.job, ledgerToSave);
+      });
+    } catch (err) {
+      if (params.job && params.updateJobCompletedQty) {
+        if (prevCompletedEwy !== undefined) params.job.completedEwyQty = prevCompletedEwy;
+        if (prevCompletedKoru !== undefined) params.job.completedKoruQty = prevCompletedKoru;
+        if (prevJobUpdatedAt !== undefined) params.job.updatedAt = prevJobUpdatedAt;
+      }
+      throw err;
+    }
+
+    params.order.bookedFilledSz = nextBookedSz;
+    params.order.bookedFee = nextBookedFee;
+    return { deltaFilled, deltaFee };
   }
 
   function markJobAndPositionAttention(
@@ -1081,7 +1321,6 @@ export function createOkxKoruEngine(
     px: string;
     sz: string;
     makerOrderTimeoutMs: number;
-    settleSignal: AbortSignal;
     stopSignal: AbortSignal;
     ewyIndexPxForInitial?: string;
   }): Promise<
@@ -1112,7 +1351,6 @@ export function createOkxKoruEngine(
       px,
       sz,
       makerOrderTimeoutMs,
-      settleSignal,
       stopSignal,
       ewyIndexPxForInitial,
     } = params;
@@ -1137,6 +1375,8 @@ export function createOkxKoruEngine(
       remoteOrdId: null,
       status: 'prepared',
       filledSz: '0',
+      bookedFilledSz: '0',
+      bookedFee: '0',
       hedgedEwySz: '0',
       avgPx: null,
       fee: '0',
@@ -1169,29 +1409,35 @@ export function createOkxKoruEngine(
     try {
       store.recordOrderProgress(order, job);
     } catch (err) {
-      return { outcome: 'not_sent', order, message: `发单前状态更新失败，零发单：${sanitizeErrorText(err)}` };
+      order.status = 'not_sent';
+      order.sentAt = null;
+      order.errorMessage = `发单前状态更新失败，零发单：${sanitizeErrorText(err)}`;
+      order.updatedAt = now();
+      return { outcome: 'not_sent', order, message: order.errorMessage };
     }
 
-    const placeRes = await client.placeOrder(
-      resolved.credentials,
-      {
-        instId: OKX_EWY_INST_ID,
-        clOrdId,
-        side,
-        posMode,
-        posSide: posMapping.posSide,
-        ordType: 'post_only',
-        px,
-        sz,
-        reduceOnly,
-      },
-      {
-        signal: settleSignal,
-        beforeSend: () => {
-          resolved.assertStillValid();
-          options.assertWriter?.();
+    const placeRes = await withPhaseSignal(settleTimeoutMs, placeSignal =>
+      client.placeOrder(
+        resolved.credentials,
+        {
+          instId: OKX_EWY_INST_ID,
+          clOrdId,
+          side,
+          posMode,
+          posSide: posMapping.posSide,
+          ordType: 'post_only',
+          px,
+          sz,
+          reduceOnly,
         },
-      },
+        {
+          signal: placeSignal,
+          beforeSend: () => {
+            resolved.assertStillValid();
+            options.assertWriter?.();
+          },
+        },
+      ),
     );
 
     if (placeRes.kind === 'not_sent') {
@@ -1251,10 +1497,12 @@ export function createOkxKoruEngine(
       prefetchedDetail = null;
       if (detail === null) {
         try {
-          detail = await client.queryOrder(
-            resolved.credentials,
-            { instId: OKX_EWY_INST_ID, ordId: placeRes.ordId, clOrdId },
-            settleSignal,
+          detail = await withPhaseSignal(settleTimeoutMs, querySignal =>
+            client.queryOrder(
+              resolved.credentials,
+              { instId: OKX_EWY_INST_ID, ordId: placeRes.ordId, clOrdId },
+              querySignal,
+            ),
           );
         } catch (err) {
           order.status = 'uncertain';
@@ -1275,7 +1523,9 @@ export function createOkxKoruEngine(
 
       if (detail.terminal) {
         try {
-          await syncOrderDetailAndFills(resolved, order, detail, settleSignal);
+          await withPhaseSignal(settleTimeoutMs, fillsSignal =>
+            syncOrderDetailAndFills(resolved, order, detail!, fillsSignal),
+          );
         } catch (err) {
           order.status = 'uncertain';
           order.errorMessage = sanitizeErrorText(err);
@@ -1284,35 +1534,26 @@ export function createOkxKoruEngine(
           return { outcome: 'attention', reason: `EWY 挂单 ${clOrdId} 成交明细核对失败：${sanitizeErrorText(err)}` };
         }
 
-        // 先落盘成交与持仓增量（防后续 L234 失败丢失实际成交账目）
+        // 先同事务落盘成交增量、持仓与 bookedFilledSz/bookedFee（B-P0-1，防后续 L234 失败丢失实际成交账目）
         try {
-          const ledger = store.getLedgerState();
-          if (!isZero(order.filledSz) && order.avgPx) {
-            const addInitial = ewyIndexPxForInitial && side === 'buy'
-              ? Number(order.filledSz) * Number(ewyIndexPxForInitial)
-              : undefined;
-            applyFillDeltaToPosition(ledger, {
-              instId: OKX_EWY_INST_ID,
-              side,
-              deltaQty: order.filledSz,
-              avgPx: order.avgPx,
-              feeDelta: order.fee,
-              bindingUid: resolved.uid,
-              accountSource: store.getConfig().accountSource,
-              posMode,
-              addInitialEwyNotionalUsd: addInitial,
-            });
-            job.completedEwyQty = add(job.completedEwyQty, order.filledSz);
-            job.updatedAt = now();
-          }
-          store.recordOrderProgress(order, job, !isZero(order.filledSz) ? ledger : undefined);
+          bookOrderFillDeltaInTx({
+            order,
+            job,
+            bindingUid: resolved.uid,
+            accountSource: resolved.source,
+            posMode,
+            initialEwyIndexPx: ewyIndexPxForInitial,
+            updateJobCompletedQty: true,
+          });
         } catch (err) {
           triggerLedgerBlocked(err, `EWY 挂单 ${clOrdId} 终态成交写盘失败`);
           return { outcome: 'attention', reason: `EWY 挂单终态写盘失败：${sanitizeErrorText(err)}` };
         }
 
-        // L234 刚结清本单 orders-pending 有界核清
-        const l234 = await verifyOrderSettledWithL234Barrier(resolved, order, settleSignal);
+        // L234 刚结清本单 orders-pending 独立预算有界核清（B-P0-3 / B-P1-1）
+        const l234 = await withPhaseSignal(settleTimeoutMs, l234Signal =>
+          verifyOrderSettledWithL234Barrier(resolved, order, posMode, l234Signal),
+        );
         if (!l234.ok) {
           return { outcome: 'attention', reason: l234.reason };
         }
@@ -1329,10 +1570,11 @@ export function createOkxKoruEngine(
         };
       }
 
-      // 仍在途：更新状态
+      // 仍在途：仅更新远端观测字段，绝不改动 bookedFilledSz / bookedFee（B-P0-1）
       order.status = detail.status;
       order.filledSz = detail.accFillSz;
       order.avgPx = detail.avgPx;
+      order.fee = detail.fee;
       order.exchangeUpdatedAt = detail.uTime;
       order.updatedAt = now();
       try {
@@ -1342,87 +1584,97 @@ export function createOkxKoruEngine(
         return { outcome: 'attention', reason: `挂单进度写盘失败：${sanitizeErrorText(err)}` };
       }
 
-      // 检查是否收到停止请求或超时 -> 发起撤单并等待终态
+      // 检查是否收到停止请求或超时 -> 使用独立撤单阶段有界信号发起撤单并等待终态（B-P0-3）
       if (stopRequested || engineStopping || now() >= deadline) {
         if (stopRequested || engineStopping) stopped = true;
         else timedOut = true;
 
         order.status = 'canceling';
         order.updatedAt = now();
-        try { store.recordOrderProgress(order, job); } catch { /* 继续撤单 */ }
+        try {
+          store.recordOrderProgress(order, job);
+        } catch (dbErr) {
+          // 写盘失败记 ledgerBlocked，但仍必须完成撤单避免活单遗留盘口
+          triggerLedgerBlocked(dbErr, `撤单前写盘失败（${clOrdId}）`);
+        }
 
-        const cancelRes = await client.cancelOrder(
-          resolved.credentials,
-          { instId: OKX_EWY_INST_ID, ordId: placeRes.ordId, clOrdId },
-          {
-            signal: settleSignal,
-            beforeSend: () => {
-              resolved.assertStillValid();
+        const cancelOutcome = await withPhaseSignal(settleTimeoutMs, async cancelSignal => {
+          const cancelRes = await client.cancelOrder(
+            resolved.credentials,
+            { instId: OKX_EWY_INST_ID, ordId: placeRes.ordId, clOrdId },
+            {
+              signal: cancelSignal,
+              beforeSend: () => {
+                resolved.assertStillValid();
+              },
             },
-          },
-        );
+          );
 
-        if (cancelRes.kind === 'uncertain' || cancelRes.kind === 'rejected' || cancelRes.kind === 'not_sent') {
-          // 撤单回执不明/被拒：查单确认是否已终态，否则转 attention
-          try {
-            const check = await client.queryOrder(
-              resolved.credentials,
-              { instId: OKX_EWY_INST_ID, ordId: placeRes.ordId, clOrdId },
-              settleSignal,
-            );
-            if (check && check.terminal) {
-              prefetchedDetail = check;
-              continue; // 回到循环顶部按终态核清
+          if (cancelRes.kind === 'uncertain' || cancelRes.kind === 'rejected' || cancelRes.kind === 'not_sent') {
+            try {
+              const check = await client.queryOrder(
+                resolved.credentials,
+                { instId: OKX_EWY_INST_ID, ordId: placeRes.ordId, clOrdId },
+                cancelSignal,
+              );
+              if (check && check.terminal) {
+                return { kind: 'terminal' as const, detail: check };
+              }
+            } catch {
+              // ignore
             }
-          } catch {
-            // ignore
+            return {
+              kind: 'attention' as const,
+              errorMessage: cancelRes.message,
+              reason: `EWY 挂单 ${clOrdId} 撤单回执未决（${cancelRes.message}），转人工核单`,
+            };
           }
-          order.status = 'uncertain';
-          order.errorMessage = cancelRes.message;
-          order.updatedAt = now();
-          try { store.recordOrderProgress(order, job); } catch (dbErr) { triggerLedgerBlocked(dbErr, '撤单未决写盘失败'); }
-          return { outcome: 'attention', reason: `EWY 挂单 ${clOrdId} 撤单回执未决（${cancelRes.message}），转人工核单` };
-        }
 
-        // 撤单已受理或已终态（51400）：有界轮询直到 terminal
-        let settledDetail: OkxRemoteOrderDetail | null = null;
-        for (let poll = 0; poll < MAX_CANCEL_POLL_ATTEMPTS; poll++) {
-          let check: OkxRemoteOrderDetail | null;
-          try {
-            check = await client.queryOrder(
-              resolved.credentials,
-              { instId: OKX_EWY_INST_ID, ordId: placeRes.ordId, clOrdId },
-              settleSignal,
-            );
-          } catch (err) {
-            order.status = 'uncertain';
-            order.errorMessage = sanitizeErrorText(err);
-            order.updatedAt = now();
-            try { store.recordOrderProgress(order, job); } catch (dbErr) { triggerLedgerBlocked(dbErr, '撤单后查单异常写盘失败'); }
-            return { outcome: 'attention', reason: `撤单后查单失败：${sanitizeErrorText(err)}` };
+          // 撤单已受理或已终态（51400）：有界轮询直到 terminal
+          for (let poll = 0; poll < MAX_CANCEL_POLL_ATTEMPTS; poll++) {
+            let check: OkxRemoteOrderDetail | null;
+            try {
+              check = await client.queryOrder(
+                resolved.credentials,
+                { instId: OKX_EWY_INST_ID, ordId: placeRes.ordId, clOrdId },
+                cancelSignal,
+              );
+            } catch (err) {
+              return {
+                kind: 'attention' as const,
+                errorMessage: sanitizeErrorText(err),
+                reason: `撤单后查单失败：${sanitizeErrorText(err)}`,
+              };
+            }
+            if (check && check.terminal) {
+              return { kind: 'terminal' as const, detail: check };
+            }
+            if (poll + 1 < MAX_CANCEL_POLL_ATTEMPTS) {
+              await sleep(Math.min(200, pollIntervalMs), cancelSignal);
+            }
           }
-          if (check && check.terminal) {
-            settledDetail = check;
-            break;
-          }
-          if (poll + 1 < MAX_CANCEL_POLL_ATTEMPTS) {
-            await sleep(Math.min(200, pollIntervalMs), settleSignal);
-          }
-        }
-        if (!settledDetail) {
+          return {
+            kind: 'attention' as const,
+            errorMessage: '撤单后多次轮询仍未达终态',
+            reason: `EWY 挂单 ${clOrdId} 撤单后仍未达终态，转人工核单`,
+          };
+        });
+
+        if (cancelOutcome.kind === 'attention') {
           order.status = 'uncertain';
-          order.errorMessage = '撤单后多次轮询仍未达终态';
+          order.errorMessage = cancelOutcome.errorMessage;
           order.updatedAt = now();
           try { store.recordOrderProgress(order, job); } catch (dbErr) { triggerLedgerBlocked(dbErr, '撤单未收敛写盘失败'); }
-          return { outcome: 'attention', reason: `EWY 挂单 ${clOrdId} 撤单后仍未达终态，转人工核单` };
+          return { outcome: 'attention', reason: cancelOutcome.reason };
         }
+
         // 复用主循环终态处理逻辑（直接传递已核得的终态回报，避免额外查单）
-        prefetchedDetail = settledDetail;
+        prefetchedDetail = cancelOutcome.detail;
         continue;
       }
 
       const waitMs = Math.min(pollIntervalMs, Math.max(1, deadline - now()));
-      await sleep(waitMs, anySignal([settleSignal, stopSignal]));
+      await sleep(waitMs, stopSignal);
     }
   }
 
@@ -1442,9 +1694,8 @@ export function createOkxKoruEngine(
     reduceOnly: boolean;
     px: string;
     sz: string;
-    settleSignal: AbortSignal;
     hedgedEwySz?: string;
-    addInitialEwyNotionalUsd?: number;
+    initialEwyIndexPx?: string;
   }): Promise<
     | { outcome: 'settled'; order: OkxKoruOrderRecord; filledSz: string; avgPx: string | null; fee: string }
     | { outcome: 'rejected'; order: OkxKoruOrderRecord; message: string }
@@ -1464,9 +1715,8 @@ export function createOkxKoruEngine(
       reduceOnly,
       px,
       sz,
-      settleSignal,
       hedgedEwySz = '0',
-      addInitialEwyNotionalUsd,
+      initialEwyIndexPx,
     } = params;
     const intent = instId === OKX_EWY_INST_ID
       ? (side === 'buy' ? 'open_long' : 'close_long')
@@ -1489,6 +1739,8 @@ export function createOkxKoruEngine(
       remoteOrdId: null,
       status: 'prepared',
       filledSz: '0',
+      bookedFilledSz: '0',
+      bookedFee: '0',
       hedgedEwySz,
       avgPx: null,
       fee: '0',
@@ -1520,29 +1772,35 @@ export function createOkxKoruEngine(
     try {
       store.recordOrderProgress(order, job);
     } catch (err) {
-      return { outcome: 'not_sent', order, message: `IOC 发单前更新状态失败：${sanitizeErrorText(err)}` };
+      order.status = 'not_sent';
+      order.sentAt = null;
+      order.errorMessage = `IOC 发单前更新状态失败：${sanitizeErrorText(err)}`;
+      order.updatedAt = now();
+      return { outcome: 'not_sent', order, message: order.errorMessage };
     }
 
-    const placeRes = await client.placeOrder(
-      resolved.credentials,
-      {
-        instId,
-        clOrdId,
-        side,
-        posMode,
-        posSide: posMapping.posSide,
-        ordType: 'ioc',
-        px,
-        sz,
-        reduceOnly,
-      },
-      {
-        signal: settleSignal,
-        beforeSend: () => {
-          resolved.assertStillValid();
-          options.assertWriter?.();
+    const placeRes = await withPhaseSignal(settleTimeoutMs, placeSignal =>
+      client.placeOrder(
+        resolved.credentials,
+        {
+          instId,
+          clOrdId,
+          side,
+          posMode,
+          posSide: posMapping.posSide,
+          ordType: 'ioc',
+          px,
+          sz,
+          reduceOnly,
         },
-      },
+        {
+          signal: placeSignal,
+          beforeSend: () => {
+            resolved.assertStillValid();
+            options.assertWriter?.();
+          },
+        },
+      ),
     );
 
     if (placeRes.kind === 'not_sent') {
@@ -1593,10 +1851,12 @@ export function createOkxKoruEngine(
     // 查单核实 IOC 终态（若异常处于 live 非终态，立即撤单并按 non_ioc 转 attention）
     let detail: OkxRemoteOrderDetail | null = null;
     try {
-      detail = await client.queryOrder(
-        resolved.credentials,
-        { instId, ordId: placeRes.ordId, clOrdId },
-        settleSignal,
+      detail = await withPhaseSignal(settleTimeoutMs, querySignal =>
+        client.queryOrder(
+          resolved.credentials,
+          { instId, ordId: placeRes.ordId, clOrdId },
+          querySignal,
+        ),
       );
     } catch (err) {
       order.status = 'uncertain';
@@ -1615,42 +1875,50 @@ export function createOkxKoruEngine(
     }
 
     if (!detail.terminal) {
-      // IOC 异常处于非终态（live / partially_filled）：立即撤单并按 non_ioc 转 attention
-      await client.cancelOrder(
-        resolved.credentials,
-        { instId, ordId: placeRes.ordId, clOrdId },
-        { signal: settleSignal },
-      );
-      try {
-        const afterCancel = await client.queryOrder(
+      // IOC 异常处于非终态（live / partially_filled）：独立预算撤单（含 L207 beforeSend）并按 non_ioc 转 attention
+      await withPhaseSignal(settleTimeoutMs, cancelSignal =>
+        client.cancelOrder(
           resolved.credentials,
           { instId, ordId: placeRes.ordId, clOrdId },
-          settleSignal,
+          {
+            signal: cancelSignal,
+            beforeSend: () => {
+              resolved.assertStillValid();
+            },
+          },
+        ),
+      );
+      let afterCancel: OkxRemoteOrderDetail | null = null;
+      try {
+        afterCancel = await withPhaseSignal(settleTimeoutMs, querySignal =>
+          client.queryOrder(
+            resolved.credentials,
+            { instId, ordId: placeRes.ordId, clOrdId },
+            querySignal,
+          ),
         );
         if (afterCancel) {
-          await syncOrderDetailAndFills(resolved, order, afterCancel, settleSignal);
-          if (!isZero(order.filledSz) && order.avgPx) {
-            const ledger = store.getLedgerState();
-            applyFillDeltaToPosition(ledger, {
-              instId,
-              side,
-              deltaQty: order.filledSz,
-              avgPx: order.avgPx,
-              feeDelta: order.fee,
-              bindingUid: resolved.uid,
-              accountSource: store.getConfig().accountSource,
-              posMode,
-              addInitialEwyNotionalUsd,
-            });
-            if (instId === OKX_KORU_INST_ID) job.completedKoruQty = add(job.completedKoruQty, order.filledSz);
-            else job.completedEwyQty = add(job.completedEwyQty, order.filledSz);
-            store.recordOrderProgress(order, job, ledger);
-          } else {
-            store.recordOrderProgress(order, job);
-          }
+          await withPhaseSignal(settleTimeoutMs, fillsSignal =>
+            syncOrderDetailAndFills(resolved, order, afterCancel!, fillsSignal),
+          );
         }
       } catch {
-        // 仍转 attention
+        // 读取异常仍转 attention
+      }
+      if (afterCancel) {
+        try {
+          bookOrderFillDeltaInTx({
+            order,
+            job,
+            bindingUid: resolved.uid,
+            accountSource: resolved.source,
+            posMode,
+            initialEwyIndexPx,
+            updateJobCompletedQty: true,
+          });
+        } catch (dbErr) {
+          triggerLedgerBlocked(dbErr, `IOC 异常撤单后成交写盘失败（${clOrdId}）`);
+        }
       }
       return {
         outcome: 'attention',
@@ -1659,7 +1927,9 @@ export function createOkxKoruEngine(
     }
 
     try {
-      await syncOrderDetailAndFills(resolved, order, detail, settleSignal);
+      await withPhaseSignal(settleTimeoutMs, fillsSignal =>
+        syncOrderDetailAndFills(resolved, order, detail!, fillsSignal),
+      );
     } catch (err) {
       order.status = 'uncertain';
       order.errorMessage = sanitizeErrorText(err);
@@ -1678,24 +1948,15 @@ export function createOkxKoruEngine(
     }
 
     try {
-      const ledger = store.getLedgerState();
-      if (!isZero(order.filledSz) && order.avgPx) {
-        applyFillDeltaToPosition(ledger, {
-          instId,
-          side,
-          deltaQty: order.filledSz,
-          avgPx: order.avgPx,
-          feeDelta: order.fee,
-          bindingUid: resolved.uid,
-          accountSource: store.getConfig().accountSource,
-          posMode,
-          addInitialEwyNotionalUsd,
-        });
-        if (instId === OKX_KORU_INST_ID) job.completedKoruQty = add(job.completedKoruQty, order.filledSz);
-        else job.completedEwyQty = add(job.completedEwyQty, order.filledSz);
-        job.updatedAt = now();
-      }
-      store.recordOrderProgress(order, job, !isZero(order.filledSz) ? ledger : undefined);
+      bookOrderFillDeltaInTx({
+        order,
+        job,
+        bindingUid: resolved.uid,
+        accountSource: resolved.source,
+        posMode,
+        initialEwyIndexPx,
+        updateJobCompletedQty: true,
+      });
     } catch (err) {
       triggerLedgerBlocked(err, `IOC 订单 ${clOrdId} 成交写盘失败`);
       return { outcome: 'attention', reason: `IOC 成交写盘失败：${sanitizeErrorText(err)}` };
@@ -1710,7 +1971,7 @@ export function createOkxKoruEngine(
     };
   }
 
-  /** 对冲前获取双腿新鲜指数价（最多短重试 3 次，缺新鲜指数价 fail-closed，绝不降级 mid/markPrice）。 */
+  /** 对冲前获取双腿新鲜指数价与新鲜盘口（最多短重试 3 次，缺新鲜指数价 fail-closed，绝不降级 mid/markPrice）。 */
   async function fetchFreshIndexForHedge(
     config: OkxKoruConfig,
     signal: AbortSignal,
@@ -1719,7 +1980,8 @@ export function createOkxKoruEngine(
       await refreshMarketInternal(signal);
       const fresh = evaluateMarketFreshness(latestEwy, latestKoru, config, now());
       if (
-        fresh.indexFresh
+        fresh.fresh
+        && fresh.indexFresh
         && latestEwy.indexPrice
         && latestKoru.indexPrice
         && latestKoru.bestBid
@@ -2132,8 +2394,10 @@ export function createOkxKoruEngine(
     ewySpecTickSz: string;
     resolved: ResolvedOkxAccount;
     config: OkxKoruConfig;
+    expectedPositionRevision: number;
+    expectedConfigRevision?: number;
     recordTradeRequest: boolean;
-  }): Promise<{ job: OkxKoruJob; position: OkxKoruPosition; outcome: OkxKoruRebalanceOutcome }> {
+  }): Promise<{ job: OkxKoruJob; position: OkxKoruPosition; outcome: OkxKoruRebalanceOutcome } | null> {
     const {
       requestId,
       subject,
@@ -2153,55 +2417,121 @@ export function createOkxKoruEngine(
       ewySpecTickSz,
       resolved,
       config,
+      expectedPositionRevision,
+      expectedConfigRevision,
       recordTradeRequest,
     } = params;
 
     const uidLock = await accounts.acquireUidLock(resolved.uid);
     const quotaReleases: (() => void)[] = [];
-    const jobHex14 = randomBytes(7).toString('hex');
-    const jobId = `okj-${jobHex14}`;
-    const startTs = now();
-
-    const initialLedger = store.getLedgerState();
-    const job: OkxKoruJob = {
-      id: jobId,
-      requestId,
-      action: 'rebalance',
-      status: 'running',
-      bindingUid: resolved.uid,
-      totalTargetEwyQty: deltaEwyQty,
-      completedEwyQty: '0',
-      completedKoruQty: '0',
-      plannedSlices,
-      completedSlices: 0,
-      repostCount: 0,
-      hedgeRetryCount: 0,
-      stopRequested: false,
-      stopReason: null,
-      errorMessage: null,
-      summary: `${auto ? '自动' : '手动'} EWY 单腿调仓（${direction === 'add_long_ewy' ? '加多' : '减多'} ${deltaEwyQty} 股）`,
-      rebalanceStart: {
-        nyDate,
-        direction,
-        startEwyQty: initialLedger.position.ewyQty,
-        startEwyAvgPx: initialLedger.position.ewyAvgPx,
-        startKoruQty: initialLedger.position.koruQty,
-        targetDeltaEwyQty: deltaEwyQty,
-        ewyIndexPx,
-        koruIndexPx,
-        auto,
-      },
-      orders: [],
-      createdAt: startTs,
-      updatedAt: startTs,
-      finishedAt: null,
-    };
-
-    const settleController = new AbortController();
-    const settleSignal = anySignal([settleController.signal], settleTimeoutMs);
-    const stopController = new AbortController();
+    let jobActivated = false;
 
     try {
+      // B-P1-2：拿锁后立即在 try/finally 内复核全部状态、修订号、自动开关与 L205 冲突，任何变化立即中止且零发单
+      if (engineStopping) {
+        if (auto) return null;
+        throw new ContractError(409, 'engine_stopping', '引擎正在停机，中止调仓');
+      }
+      if (activeJob !== null) {
+        if (auto) return null;
+        throw new ContractError(409, 'job_in_progress', '已有在途任务执行中，中止调仓');
+      }
+
+      const latestConfig = store.getConfig();
+      const initialLedger = store.getLedgerState();
+      if (memoryLedgerBlocked || initialLedger.ledgerBlocked) {
+        if (auto) return null;
+        throw new ContractError(
+          409,
+          'ledger_blocked',
+          `账本已锁定禁止调仓：${memoryLedgerBlockReason ?? initialLedger.ledgerBlockReason ?? ''}`,
+        );
+      }
+      if (initialLedger.position.status !== 'open' || isZero(initialLedger.position.koruQty)) {
+        if (auto) return null;
+        throw new ContractError(409, 'no_open_position', '调仓前持仓已平仓或进入非 open 状态，中止调仓且零发单');
+      }
+      if (initialLedger.position.revision !== expectedPositionRevision) {
+        if (auto) return null;
+        throw new ContractError(409, 'preview_stale', '调仓规划期间持仓版本已变更，中止调仓且零发单');
+      }
+      if (initialLedger.position.bindingUid && initialLedger.position.bindingUid !== resolved.uid) {
+        if (auto) return null;
+        throw new ContractError(409, 'uid_mismatch', '账户 UID 与持仓归属不一致，中止调仓');
+      }
+      if (latestConfig.accountSource !== resolved.source) {
+        if (auto) return null;
+        throw new ContractError(409, 'preview_stale', 'OKX 账户来源已切换，中止调仓');
+      }
+      if (auto) {
+        if (!latestConfig.autoRebalanceEnabled) {
+          return null;
+        }
+        if (initialLedger.rebalanceState.lastAutoNyDate === nyDate) {
+          return null;
+        }
+      } else if (expectedConfigRevision !== undefined && latestConfig.revision !== expectedConfigRevision) {
+        throw new ContractError(409, 'preview_stale', '调仓规划期间配置已变更，请重新预演');
+      }
+
+      const l205Action = direction === 'add_long_ewy' ? 'rebalance' : 'close';
+      const l205Conflicts = options.checkOkxL205Conflict?.(resolved.uid, [OKX_EWY_SYMBOL], l205Action) ?? [];
+      if (l205Conflicts.length > 0) {
+        const msg = `L205 跨模块冲突阻断 EWY 调仓：${l205Conflicts.join('、')}`;
+        if (auto) {
+          initialLedger.rebalanceState = {
+            ...initialLedger.rebalanceState,
+            lastRunAt: now(),
+            lastOutcome: 'blocked_l205',
+            lastMessage: msg,
+          };
+          initialLedger.updatedAt = now();
+          try { store.saveLedgerState(initialLedger); } catch { /* ignore */ }
+          return null;
+        }
+        throw new ContractError(409, 'l205_conflict', msg);
+      }
+
+      const jobHex14 = randomBytes(7).toString('hex');
+      const jobId = `okj-${jobHex14}`;
+      const startTs = now();
+
+      const job: OkxKoruJob = {
+        id: jobId,
+        requestId,
+        action: 'rebalance',
+        status: 'running',
+        bindingUid: resolved.uid,
+        totalTargetEwyQty: deltaEwyQty,
+        completedEwyQty: '0',
+        completedKoruQty: '0',
+        plannedSlices,
+        completedSlices: 0,
+        repostCount: 0,
+        hedgeRetryCount: 0,
+        stopRequested: false,
+        stopReason: null,
+        errorMessage: null,
+        summary: `${auto ? '自动' : '手动'} EWY 单腿调仓（${direction === 'add_long_ewy' ? '加多' : '减多'} ${deltaEwyQty} 股）`,
+        rebalanceStart: {
+          nyDate,
+          direction,
+          startEwyQty: initialLedger.position.ewyQty,
+          startEwyAvgPx: initialLedger.position.ewyAvgPx,
+          startKoruQty: initialLedger.position.koruQty,
+          targetDeltaEwyQty: deltaEwyQty,
+          ewyIndexPx,
+          koruIndexPx,
+          auto,
+        },
+        orders: [],
+        createdAt: startTs,
+        updatedAt: startTs,
+        finishedAt: null,
+      };
+
+      const stopController = new AbortController();
+
       if (direction === 'add_long_ewy' && options.checkL205Quota) {
         const rel = options.checkL205Quota({
           venue: 'okx',
@@ -2233,7 +2563,7 @@ export function createOkxKoruEngine(
             referenceKind: 'job',
             referenceId: job.id,
             payloadHash,
-            responseJson: JSON.stringify({ job, position: ledger.position }),
+            responseJson: JSON.stringify({ job: maskJobForView(job), position: maskPositionForView(ledger.position) }),
             acceptedAt: startTs,
           });
         }
@@ -2242,6 +2572,7 @@ export function createOkxKoruEngine(
       activeJob = job;
       activeStopController = stopController;
       stopRequested = false;
+      jobActivated = true;
 
       const side: 'buy' | 'sell' = direction === 'add_long_ewy' ? 'buy' : 'sell';
       const reduceOnly = direction === 'reduce_long_ewy';
@@ -2255,18 +2586,33 @@ export function createOkxKoruEngine(
           break;
         }
         if (slice > 0 && config.sliceIntervalSec > 0) {
-          await sleep(config.sliceIntervalSec * 1_000, anySignal([settleSignal, stopController.signal]));
+          await sleep(config.sliceIntervalSec * 1_000, stopController.signal);
           if (stopRequested || engineStopping) {
             outcome = 'partial_stopped';
             break;
           }
         }
 
-        await refreshMarketInternal(settleSignal);
+        try {
+          await withPhaseSignal(settleTimeoutMs, sig => refreshMarketInternal(sig), [stopController.signal]);
+        } catch (err) {
+          if (stopRequested || engineStopping) {
+            outcome = 'partial_stopped';
+          } else {
+            outcome = 'failed';
+            job.errorMessage = `调仓途中行情刷新失败：${sanitizeErrorText(err)}`;
+          }
+          break;
+        }
+        const f = evaluateMarketFreshness(latestEwy, latestKoru, config, now());
         const refPx = side === 'buy' ? latestEwy.bestAsk : latestEwy.bestBid;
-        if (!refPx) {
+        const makerPxCandidate = side === 'buy' ? latestEwy.bestBid : latestEwy.bestAsk;
+        const marketReady = direction === 'add_long_ewy'
+          ? (f.fresh && f.indexFresh && Boolean(refPx) && (ordType !== 'post_only' || Boolean(makerPxCandidate)))
+          : (f.bookFresh && Boolean(refPx) && (ordType !== 'post_only' || Boolean(makerPxCandidate)));
+        if (!marketReady || !refPx) {
           outcome = 'failed';
-          job.errorMessage = '调仓途中 EWY 盘口缺失，停止剩余分片';
+          job.errorMessage = f.staleReason ?? '调仓途中盘口或指数价不新鲜，停止剩余分片';
           break;
         }
         const maxSliceQty = divFloorToStep(
@@ -2274,13 +2620,11 @@ export function createOkxKoruEngine(
           refPx,
           ewySpecLotSz,
         );
-        const sliceQty = slice === plannedSlices - 1
-          ? remaining
-          : decMin(remaining, cmp(maxSliceQty, ewySpecMinSz) >= 0 ? maxSliceQty : remaining);
+        const sliceQty = computeBoundedSliceQty(remaining, maxSliceQty, ewySpecMinSz, ewySpecLotSz);
         if (cmp(sliceQty, ewySpecMinSz) < 0) break;
 
         if (ordType === 'post_only') {
-          const makerPx = side === 'buy' ? latestEwy.bestBid! : latestEwy.bestAsk!;
+          const makerPx = makerPxCandidate!;
           const res = await runSinglePostOnlyOrder({
             resolved,
             job,
@@ -2294,24 +2638,32 @@ export function createOkxKoruEngine(
             px: makerPx,
             sz: sliceQty,
             makerOrderTimeoutMs: config.makerOrderTimeoutMs,
-            settleSignal,
             stopSignal: stopController.signal,
           });
           if (res.outcome === 'attention') {
-            const pos = markJobAndPositionAttention(job, res.reason, 'rebalance');
-            const ledger = store.getLedgerState();
-            ledger.rebalanceState = {
-              lastAutoNyDate: nyDate,
-              lastRunAt: now(),
-              lastOutcome: 'attention',
-              lastMessage: res.reason,
-              lastJobId: job.id,
-            };
-            try { store.saveLedgerState(ledger); } catch { /* ignore */ }
-            if (recordTradeRequest) {
-              try { store.updateTradeRequestResponse(requestId, JSON.stringify({ job, position: pos })); } catch { /* ignore */ }
+            if (memoryLedgerBlocked) {
+              throw new ContractError(500, 'ledger_blocked', memoryLedgerBlockReason ?? res.reason);
             }
-            return { job, position: pos, outcome: 'attention' };
+            const pos = markJobAndPositionAttention(job, res.reason, 'rebalance');
+            try {
+              const ledger = store.getLedgerState();
+              ledger.rebalanceState = {
+                lastAutoNyDate: nyDate,
+                lastRunAt: now(),
+                lastOutcome: 'attention',
+                lastMessage: res.reason,
+                lastJobId: job.id,
+              };
+              store.saveLedgerState(ledger);
+            } catch (dbErr) {
+              triggerLedgerBlocked(dbErr, '调仓转 attention 后记录调仓态失败');
+            }
+            const maskedJob = maskJobForView(job);
+            const maskedPos = maskPositionForView(pos);
+            if (recordTradeRequest) {
+              try { store.updateTradeRequestResponse(requestId, JSON.stringify({ job: maskedJob, position: maskedPos })); } catch { /* ignore */ }
+            }
+            return { job: maskedJob, position: maskedPos, outcome: 'attention' };
           }
           if (res.outcome === 'settled') {
             remaining = cmp(remaining, res.filledSz) > 0 ? sub(remaining, res.filledSz) : '0';
@@ -2335,9 +2687,11 @@ export function createOkxKoruEngine(
             reduceOnly,
             px: iocPx,
             sz: sliceQty,
-            settleSignal,
           });
           if (res.outcome === 'attention') {
+            if (memoryLedgerBlocked) {
+              throw new ContractError(500, 'ledger_blocked', memoryLedgerBlockReason ?? res.reason);
+            }
             // 遇 uncertain / non_ioc：立即停发并锁定当日 nyDate
             const pos = markJobAndPositionAttention(job, res.reason, 'rebalance');
             try {
@@ -2350,11 +2704,15 @@ export function createOkxKoruEngine(
                 lastJobId: job.id,
               };
               store.saveLedgerState(ledger);
-            } catch { /* ignore */ }
-            if (recordTradeRequest) {
-              try { store.updateTradeRequestResponse(requestId, JSON.stringify({ job, position: pos })); } catch { /* ignore */ }
+            } catch (dbErr) {
+              triggerLedgerBlocked(dbErr, '调仓转 attention 后记录调仓态失败');
             }
-            return { job, position: pos, outcome: 'attention' };
+            const maskedJob = maskJobForView(job);
+            const maskedPos = maskPositionForView(pos);
+            if (recordTradeRequest) {
+              try { store.updateTradeRequestResponse(requestId, JSON.stringify({ job: maskedJob, position: maskedPos })); } catch { /* ignore */ }
+            }
+            return { job: maskedJob, position: maskedPos, outcome: 'attention' };
           }
           if (res.outcome === 'settled') {
             remaining = cmp(remaining, res.filledSz) > 0 ? sub(remaining, res.filledSz) : '0';
@@ -2367,7 +2725,7 @@ export function createOkxKoruEngine(
 
         job.completedSlices++;
         job.updatedAt = now();
-        store.upsertJob(job);
+        commitOrBlockLedger(() => store.upsertJob(job), '调仓批次进度写盘失败');
       }
 
       const endTs = now();
@@ -2387,13 +2745,17 @@ export function createOkxKoruEngine(
         lastJobId: job.id,
       };
       ledger.updatedAt = endTs;
-      store.transaction(() => {
-        store.upsertJob(job);
-        store.saveLedgerState(ledger);
-        if (recordTradeRequest) {
-          store.updateTradeRequestResponse(requestId, JSON.stringify({ job, position: ledger.position }));
-        }
-      });
+      const maskedJob = maskJobForView(job);
+      const maskedPos = maskPositionForView(ledger.position);
+      commitOrBlockLedger(() => {
+        store.transaction(() => {
+          store.upsertJob(job);
+          store.saveLedgerState(ledger);
+          if (recordTradeRequest) {
+            store.updateTradeRequestResponse(requestId, JSON.stringify({ job: maskedJob, position: maskedPos }));
+          }
+        });
+      }, '调仓完成终态写盘失败');
 
       if (!isZero(job.completedEwyQty)) {
         emitAlert(
@@ -2404,12 +2766,13 @@ export function createOkxKoruEngine(
         );
       }
 
-      return { job, position: ledger.position, outcome };
+      return { job: maskedJob, position: maskedPos, outcome };
     } finally {
-      settleController.abort();
-      activeJob = null;
-      activeStopController = null;
-      stopRequested = false;
+      if (jobActivated) {
+        activeJob = null;
+        activeStopController = null;
+        stopRequested = false;
+      }
       for (const rel of quotaReleases) {
         try { rel(); } catch { /* ignore */ }
       }
@@ -2474,6 +2837,7 @@ export function createOkxKoruEngine(
       const resolved = accounts.tryResolve(config.accountSource);
       if (!resolved) return;
 
+      const expectedPositionRevision = ledger.position.revision;
       const plan = await evaluateRebalancePlan({
         config,
         ledger,
@@ -2484,6 +2848,10 @@ export function createOkxKoruEngine(
 
       if (!plan.ok) {
         const curLedger = store.getLedgerState();
+        // 仅当持仓未在异步规划期间发生变更（如已被手动平仓）时才落盘调仓结果/attention
+        if (curLedger.position.revision !== expectedPositionRevision || curLedger.position.status !== 'open') {
+          return;
+        }
         curLedger.rebalanceState = {
           ...curLedger.rebalanceState,
           lastRunAt: now(),
@@ -2531,6 +2899,7 @@ export function createOkxKoruEngine(
           ewySpecTickSz: plan.ewySpecTickSz,
           resolved,
           config,
+          expectedPositionRevision,
           recordTradeRequest: false,
         }),
       );
@@ -2541,31 +2910,36 @@ export function createOkxKoruEngine(
       const stored = checkStoredTradeRequest<OkxKoruConfig>(requestId, subject, 'okx-config', payloadHash);
       if (stored.hit) return stored.value;
 
-      const current = store.getConfig();
-      if (!Number.isSafeInteger(input.expectedRevision) || input.expectedRevision !== current.revision) {
-        throw new ContractError(
-          409,
-          'config_revision_conflict',
-          `配置版本冲突（期望 ${String(input.expectedRevision)}，当前 ${current.revision}），请刷新后重试`,
-        );
-      }
-      const next = validateConfigUpdate(current, input.config);
-      return store.transaction(() => {
-        store.saveConfig(next);
-        store.saveTradeRequest({
-          requestId,
-          subject,
-          operation: 'okx-config',
-          state: 'accepted',
-          rejectionCode: null,
-          referenceKind: 'config',
-          referenceId: String(next.revision),
-          payloadHash,
-          responseJson: JSON.stringify(next),
-          acceptedAt: now(),
+      try {
+        const current = store.getConfig();
+        if (!Number.isSafeInteger(input.expectedRevision) || input.expectedRevision !== current.revision) {
+          throw new ContractError(
+            409,
+            'config_revision_conflict',
+            `配置版本冲突（期望 ${String(input.expectedRevision)}，当前 ${current.revision}），请刷新后重试`,
+          );
+        }
+        const next = validateConfigUpdate(current, input.config);
+        return store.transaction(() => {
+          store.saveConfig(next);
+          store.saveTradeRequest({
+            requestId,
+            subject,
+            operation: 'okx-config',
+            state: 'accepted',
+            rejectionCode: null,
+            referenceKind: 'config',
+            referenceId: String(next.revision),
+            payloadHash,
+            responseJson: JSON.stringify(next),
+            acceptedAt: now(),
+          });
+          return next;
         });
-        return next;
-      });
+      } catch (err) {
+        recordIfDeterministicContractError(requestId, subject, 'okx-config', payloadHash, err);
+        throw err;
+      }
     },
 
     async saveDedicatedAccount(body: unknown, signal: AbortSignal): Promise<OkxKoruAccountView> {
@@ -2630,6 +3004,15 @@ export function createOkxKoruEngine(
       if (!Number.isFinite(sliceIntervalSec) || sliceIntervalSec < 0 || sliceIntervalSec > 300) {
         throw new ContractError(400, 'invalid_interval', '批间间隔须在 0–300 秒之间');
       }
+      if (!Number.isInteger(maxChaseTicks) || maxChaseTicks < 0 || maxChaseTicks > 50) {
+        throw new ContractError(400, 'invalid_chase', '追价 tick 上限须为 0–50 的整数');
+      }
+      if (!Number.isInteger(maxRepostsPerSlice) || maxRepostsPerSlice < 0 || maxRepostsPerSlice > 50) {
+        throw new ContractError(400, 'invalid_reposts', '单批重挂上限须为 0–50 的整数');
+      }
+      if (!Number.isFinite(sliceIntervalSec) || sliceIntervalSec < 0 || sliceIntervalSec > 300) {
+        throw new ContractError(400, 'invalid_interval', '批间间隔须在 0–300 秒之间');
+      }
 
       const cutoffUtcMs = computeNyCutoffUtcMs(OKX_KORU_EX_DATE);
       if (now() >= cutoffUtcMs) {
@@ -2683,6 +3066,13 @@ export function createOkxKoruEngine(
       }
 
       const plannedSlices = Math.max(1, Math.ceil(ewyTargetNotionalUsd / sliceEwyNotionalUsd));
+      if (plannedSlices > MAX_PLANNED_SLICES) {
+        throw new ContractError(
+          400,
+          'too_many_slices',
+          `预计分批数 ${plannedSlices} 超过上限 ${MAX_PLANNED_SLICES}，请调大单批 EWY 名义上限`,
+        );
+      }
       const ewyMakerBidPx = latestEwy.bestBid;
       const koruEstIocLimitPx = computeIocLimitPx('sell', latestKoru.bestBid, slippageBp, latestKoru.spec.tickSz);
 
@@ -2769,6 +3159,9 @@ export function createOkxKoruEngine(
       signal: AbortSignal,
     ): Promise<{ job: OkxKoruJob; position: OkxKoruPosition }> {
       return runIdempotent(requestId, subject, 'okx-open', body, async payloadHash => {
+        if (engineStopping) {
+          throw new ContractError(409, 'engine_stopping', '引擎正在停机，拒绝新开仓');
+        }
         const block = isLedgerBlocked();
         if (block.blocked) {
           throw new ContractError(409, 'ledger_blocked', `账本已锁定禁止开仓：${block.reason ?? ''}`);
@@ -2802,10 +3195,15 @@ export function createOkxKoruEngine(
         const quotaReleases: (() => void)[] = [];
 
         const run = async (): Promise<{ job: OkxKoruJob; position: OkxKoruPosition }> => {
-          const settleController = new AbortController();
-          const settleSignal = anySignal([settleController.signal], settleTimeoutMs);
           const stopController = new AbortController();
+          let jobActivated = false;
           try {
+            if (engineStopping) {
+              throw new ContractError(409, 'engine_stopping', '引擎正在停机，中止开仓');
+            }
+            if (activeJob !== null) {
+              throw new ContractError(409, 'job_in_progress', '已有在途任务执行中');
+            }
             if (options.checkL205Quota) {
               const r1 = options.checkL205Quota({
                 venue: 'okx',
@@ -2873,7 +3271,7 @@ export function createOkxKoruEngine(
                 referenceKind: 'job',
                 referenceId: job.id,
                 payloadHash,
-                responseJson: JSON.stringify({ job, position: store.getLedgerState().position }),
+                responseJson: JSON.stringify({ job: maskJobForView(job), position: maskPositionForView(store.getLedgerState().position) }),
                 acceptedAt: startTs,
               });
             });
@@ -2881,6 +3279,7 @@ export function createOkxKoruEngine(
             activeJob = job;
             activeStopController = stopController;
             stopRequested = false;
+            jobActivated = true;
 
             let unhedgedEwyQty = '0';
             let haltedZeroExposure = false;
@@ -2892,12 +3291,19 @@ export function createOkxKoruEngine(
                 break;
               }
               if (slice > 0 && pv.sliceIntervalSec > 0) {
-                await sleep(pv.sliceIntervalSec * 1_000, anySignal([settleSignal, stopController.signal]));
+                await sleep(pv.sliceIntervalSec * 1_000, stopController.signal);
                 if (stopRequested || engineStopping) break;
               }
 
               if (slice > 0) {
-                await refreshMarketInternal(settleSignal);
+                try {
+                  await withPhaseSignal(settleTimeoutMs, sig => refreshMarketInternal(sig), [stopController.signal]);
+                } catch (err) {
+                  if (!stopRequested && !engineStopping) {
+                    job.stopReason = `续批前行情刷新失败，安全停批：${sanitizeErrorText(err)}`;
+                  }
+                  break;
+                }
                 const f = evaluateMarketFreshness(latestEwy, latestKoru, config, now());
                 if (!f.fresh || !f.indexFresh || !latestEwy.bestBid || !latestEwy.indexPrice) {
                   job.stopReason = f.staleReason ?? '续批前行情或指数价过期，安全停批';
@@ -2912,9 +3318,14 @@ export function createOkxKoruEngine(
 
               const sliceNotionalCap = Math.min(pv.sliceEwyNotionalUsd, Number(cached.ewySpecMaxLmtAmt));
               const maxSliceEwy = divFloorToStep(numberToDecimal(sliceNotionalCap), latestEwy.bestBid!, cached.ewySpecLotSz);
-              const sliceTargetEwy = slice === pv.plannedSlices - 1
-                ? decMin(remTargetEwy, divFloorToStep(cached.ewySpecMaxLmtAmt, latestEwy.bestBid!, cached.ewySpecLotSz))
-                : decMin(remTargetEwy, cmp(maxSliceEwy, cached.ewySpecMinSz) >= 0 ? maxSliceEwy : remTargetEwy);
+              const hardMaxEwy = divFloorToStep(cached.ewySpecMaxLmtAmt, latestEwy.bestBid!, cached.ewySpecLotSz);
+              const sliceTargetEwy = computeBoundedSliceQty(
+                remTargetEwy,
+                maxSliceEwy,
+                cached.ewySpecMinSz,
+                cached.ewySpecLotSz,
+                hardMaxEwy,
+              );
               if (cmp(sliceTargetEwy, cached.ewySpecMinSz) < 0) break;
 
               // 首腿：EWY Post-Only 买单（有界追价与 Post-Only 被拒重挂）
@@ -2949,7 +3360,6 @@ export function createOkxKoruEngine(
                   px: currentBidPx,
                   sz: sliceRemainingEwy,
                   makerOrderTimeoutMs: config.makerOrderTimeoutMs,
-                  settleSignal,
                   stopSignal: stopController.signal,
                   ewyIndexPxForInitial: latestEwy.indexPrice ?? undefined,
                 });
@@ -2959,8 +3369,10 @@ export function createOkxKoruEngine(
                     throw new ContractError(500, 'ledger_blocked', memoryLedgerBlockReason ?? res.reason);
                   }
                   const pos = markJobAndPositionAttention(job, res.reason, 'open-maker');
-                  try { store.updateTradeRequestResponse(requestId, JSON.stringify({ job, position: pos })); } catch { /* ignore */ }
-                  return { job, position: pos };
+                  const maskedJob = maskJobForView(job);
+                  const maskedPos = maskPositionForView(pos);
+                  try { store.updateTradeRequestResponse(requestId, JSON.stringify({ job: maskedJob, position: maskedPos })); } catch { /* ignore */ }
+                  return { job: maskedJob, position: maskedPos };
                 }
 
                 if (res.outcome === 'not_sent') {
@@ -2978,9 +3390,19 @@ export function createOkxKoruEngine(
                     }
                     reposts++;
                     job.repostCount++;
-                    store.upsertJob(job);
-                    await refreshMarketInternal(settleSignal);
-                    if (!latestEwy.bestBid) {
+                    commitOrBlockLedger(() => store.upsertJob(job), '开仓重挂计数写盘失败');
+                    try {
+                      await withPhaseSignal(settleTimeoutMs, sig => refreshMarketInternal(sig), [stopController.signal]);
+                    } catch (err) {
+                      if (!stopRequested && !engineStopping) {
+                        job.stopReason = `重挂前行情刷新失败：${sanitizeErrorText(err)}`;
+                      }
+                      haltedZeroExposure = isZero(sliceFilledEwy);
+                      break;
+                    }
+                    const f = evaluateMarketFreshness(latestEwy, latestKoru, config, now());
+                    if (!f.fresh || !f.indexFresh || !latestEwy.bestBid || !latestEwy.indexPrice) {
+                      job.stopReason = f.staleReason ?? '重挂前行情或指数价过期，安全停批';
                       haltedZeroExposure = isZero(sliceFilledEwy);
                       break;
                     }
@@ -3011,9 +3433,19 @@ export function createOkxKoruEngine(
                   }
                   reposts++;
                   job.repostCount++;
-                  store.upsertJob(job);
-                  await refreshMarketInternal(settleSignal);
-                  if (!latestEwy.bestBid) {
+                  commitOrBlockLedger(() => store.upsertJob(job), '开仓超时重挂计数写盘失败');
+                  try {
+                    await withPhaseSignal(settleTimeoutMs, sig => refreshMarketInternal(sig), [stopController.signal]);
+                  } catch (err) {
+                    if (!stopRequested && !engineStopping) {
+                      job.stopReason = `重挂前行情刷新失败：${sanitizeErrorText(err)}`;
+                    }
+                    haltedZeroExposure = isZero(sliceFilledEwy);
+                    break;
+                  }
+                  const f = evaluateMarketFreshness(latestEwy, latestKoru, config, now());
+                  if (!f.fresh || !f.indexFresh || !latestEwy.bestBid || !latestEwy.indexPrice) {
+                    job.stopReason = f.staleReason ?? '重挂前行情或指数价过期，安全停批';
                     haltedZeroExposure = isZero(sliceFilledEwy);
                     break;
                   }
@@ -3024,18 +3456,25 @@ export function createOkxKoruEngine(
                 break;
               }
 
-              // 对冲腿：首腿有新增成交 -> 在 settleTimeoutMs 保护期内（不受普通 stopRequested 中断）秒级对冲 KORU 空单
+              // 对冲腿：首腿有新增成交 -> 独立阶段有界信号（B-P0-3，不受外层总时长或普通 stopRequested 中断）秒级对冲 KORU 空单
               if (!isZero(sliceFilledEwy)) {
                 unhedgedEwyQty = add(unhedgedEwyQty, sliceFilledEwy);
-                const freshIndex = await fetchFreshIndexForHedge(config, settleSignal);
+                let freshIndex: { ewyIdx: string; koruIdx: string; koruBestBid: string } | null = null;
+                try {
+                  freshIndex = await withPhaseSignal(settleTimeoutMs, sig => fetchFreshIndexForHedge(config, sig));
+                } catch {
+                  freshIndex = null;
+                }
                 if (!freshIndex) {
                   const pos = markJobAndPositionAttention(
                     job,
                     `首腿 EWY 已成交 ${sliceFilledEwy} 股，但双腿新鲜指数价不可用，拒绝回退 mid/markPrice 对冲，已停发续批`,
                     'open-index-missing',
                   );
-                  try { store.updateTradeRequestResponse(requestId, JSON.stringify({ job, position: pos })); } catch { /* ignore */ }
-                  return { job, position: pos };
+                  const maskedJob = maskJobForView(job);
+                  const maskedPos = maskPositionForView(pos);
+                  try { store.updateTradeRequestResponse(requestId, JSON.stringify({ job: maskedJob, position: maskedPos })); } catch { /* ignore */ }
+                  return { job: maskedJob, position: maskedPos };
                 }
 
                 const targetKoruQty = computeKoruHedgeQty(
@@ -3053,16 +3492,31 @@ export function createOkxKoruEngine(
                     if (cmp(remKoruQty, cached.koruSpecMinSz) < 0) break;
                     if (hAttempt > 0) {
                       job.hedgeRetryCount++;
-                      store.upsertJob(job);
-                      await refreshMarketInternal(settleSignal);
-                      if (!latestKoru.bestBid) {
+                      commitOrBlockLedger(() => store.upsertJob(job), '开仓对冲重试计数写盘失败');
+                      try {
+                        await withPhaseSignal(settleTimeoutMs, sig => refreshMarketInternal(sig));
+                      } catch (err) {
                         const pos = markJobAndPositionAttention(
                           job,
-                          `KORU 对冲重试（第 ${hAttempt + 1} 次）盘口缺失，剩余 ${remKoruQty} 张未对冲`,
+                          `KORU 对冲重试（第 ${hAttempt + 1} 次）行情刷新失败，剩余 ${remKoruQty} 张未对冲：${sanitizeErrorText(err)}`,
                           'open-hedge-book',
                         );
-                        try { store.updateTradeRequestResponse(requestId, JSON.stringify({ job, position: pos })); } catch { /* ignore */ }
-                        return { job, position: pos };
+                        const maskedJob = maskJobForView(job);
+                        const maskedPos = maskPositionForView(pos);
+                        try { store.updateTradeRequestResponse(requestId, JSON.stringify({ job: maskedJob, position: maskedPos })); } catch { /* ignore */ }
+                        return { job: maskedJob, position: maskedPos };
+                      }
+                      const f = evaluateMarketFreshness(latestEwy, latestKoru, config, now());
+                      if (!f.fresh || !f.indexFresh || !latestKoru.bestBid) {
+                        const pos = markJobAndPositionAttention(
+                          job,
+                          `KORU 对冲重试（第 ${hAttempt + 1} 次）行情或指数价不新鲜，剩余 ${remKoruQty} 张未对冲：${f.staleReason ?? ''}`,
+                          'open-hedge-book',
+                        );
+                        const maskedJob = maskJobForView(job);
+                        const maskedPos = maskPositionForView(pos);
+                        try { store.updateTradeRequestResponse(requestId, JSON.stringify({ job: maskedJob, position: maskedPos })); } catch { /* ignore */ }
+                        return { job: maskedJob, position: maskedPos };
                       }
                       curKoruBid = latestKoru.bestBid;
                     }
@@ -3081,7 +3535,6 @@ export function createOkxKoruEngine(
                       reduceOnly: false,
                       px: iocPx,
                       sz: remKoruQty,
-                      settleSignal,
                       hedgedEwySz: unhedgedEwyQty,
                     });
 
@@ -3090,8 +3543,10 @@ export function createOkxKoruEngine(
                         throw new ContractError(500, 'ledger_blocked', memoryLedgerBlockReason ?? hRes.reason);
                       }
                       const pos = markJobAndPositionAttention(job, hRes.reason, 'open-hedge');
-                      try { store.updateTradeRequestResponse(requestId, JSON.stringify({ job, position: pos })); } catch { /* ignore */ }
-                      return { job, position: pos };
+                      const maskedJob = maskJobForView(job);
+                      const maskedPos = maskPositionForView(pos);
+                      try { store.updateTradeRequestResponse(requestId, JSON.stringify({ job: maskedJob, position: maskedPos })); } catch { /* ignore */ }
+                      return { job: maskedJob, position: maskedPos };
                     }
                     if (hRes.outcome === 'rejected' || hRes.outcome === 'not_sent') {
                       const pos = markJobAndPositionAttention(
@@ -3099,8 +3554,10 @@ export function createOkxKoruEngine(
                         `首腿 EWY 已成交但 KORU 对冲单被拒/未发出（${hRes.message}），剩余 ${remKoruQty} 张未对冲`,
                         'open-hedge-rejected',
                       );
-                      try { store.updateTradeRequestResponse(requestId, JSON.stringify({ job, position: pos })); } catch { /* ignore */ }
-                      return { job, position: pos };
+                      const maskedJob = maskJobForView(job);
+                      const maskedPos = maskPositionForView(pos);
+                      try { store.updateTradeRequestResponse(requestId, JSON.stringify({ job: maskedJob, position: maskedPos })); } catch { /* ignore */ }
+                      return { job: maskedJob, position: maskedPos };
                     }
 
                     if (!isZero(hRes.filledSz)) {
@@ -3114,8 +3571,10 @@ export function createOkxKoruEngine(
                       `KORU 限价 IOC 对冲重试 ${MAX_HEDGE_RETRIES} 次耗尽，仍有 ${remKoruQty} 张未对冲，已停发续批`,
                       'open-hedge-exhausted',
                     );
-                    try { store.updateTradeRequestResponse(requestId, JSON.stringify({ job, position: pos })); } catch { /* ignore */ }
-                    return { job, position: pos };
+                    const maskedJob = maskJobForView(job);
+                    const maskedPos = maskPositionForView(pos);
+                    try { store.updateTradeRequestResponse(requestId, JSON.stringify({ job: maskedJob, position: maskedPos })); } catch { /* ignore */ }
+                    return { job: maskedJob, position: maskedPos };
                   }
 
                   // 扣除已对冲等效 EWY 股数（18 位定点精确扣除，防止跨批累计截断漂移）
@@ -3129,7 +3588,7 @@ export function createOkxKoruEngine(
 
                 job.completedSlices++;
                 job.updatedAt = now();
-                store.upsertJob(job);
+                commitOrBlockLedger(() => store.upsertJob(job), '开仓批次完成写盘失败');
               } else {
                 if (fatalRejected || haltedZeroExposure || stopRequested || engineStopping) {
                   break;
@@ -3152,10 +3611,14 @@ export function createOkxKoruEngine(
             }
 
             const finalPos = store.getLedgerState().position;
-            store.transaction(() => {
-              store.upsertJob(job);
-              store.updateTradeRequestResponse(requestId, JSON.stringify({ job, position: finalPos }));
-            });
+            const maskedJob = maskJobForView(job);
+            const maskedPos = maskPositionForView(finalPos);
+            commitOrBlockLedger(() => {
+              store.transaction(() => {
+                store.upsertJob(job);
+                store.updateTradeRequestResponse(requestId, JSON.stringify({ job: maskedJob, position: maskedPos }));
+              });
+            }, '开仓任务终态写盘失败');
 
             if (!isZero(job.completedEwyQty)) {
               emitAlert(
@@ -3166,12 +3629,13 @@ export function createOkxKoruEngine(
               );
             }
 
-            return { job, position: finalPos };
+            return { job: maskedJob, position: maskedPos };
           } finally {
-            settleController.abort();
-            activeJob = null;
-            activeStopController = null;
-            stopRequested = false;
+            if (jobActivated) {
+              activeJob = null;
+              activeStopController = null;
+              stopRequested = false;
+            }
             for (const rel of quotaReleases) {
               try { rel(); } catch { /* ignore */ }
             }
@@ -3225,6 +3689,15 @@ export function createOkxKoruEngine(
       if (!Number.isFinite(slippageBp) || slippageBp < 1 || slippageBp > 500) {
         throw new ContractError(400, 'invalid_slippage', '滑点保护须在 1–500 bp 之间');
       }
+      if (!Number.isInteger(maxChaseTicks) || maxChaseTicks < 0 || maxChaseTicks > 50) {
+        throw new ContractError(400, 'invalid_chase', '追价 tick 上限须为 0–50 的整数');
+      }
+      if (!Number.isInteger(maxRepostsPerSlice) || maxRepostsPerSlice < 0 || maxRepostsPerSlice > 50) {
+        throw new ContractError(400, 'invalid_reposts', '单批重挂上限须为 0–50 的整数');
+      }
+      if (!Number.isFinite(sliceIntervalSec) || sliceIntervalSec < 0 || sliceIntervalSec > 300) {
+        throw new ContractError(400, 'invalid_interval', '批间间隔须在 0–300 秒之间');
+      }
 
       let fullClose = raw.fullClose === true;
       let closeRatio = 1;
@@ -3273,6 +3746,13 @@ export function createOkxKoruEngine(
 
       const ewyNotional = Number(ewyCloseQty) * Number(latestEwy.bestAsk);
       const plannedSlices = Math.max(1, Math.ceil(Math.max(ewyNotional, 1) / sliceEwyNotionalUsd));
+      if (plannedSlices > MAX_PLANNED_SLICES) {
+        throw new ContractError(
+          400,
+          'too_many_slices',
+          `预计平仓分批数 ${plannedSlices} 超过上限 ${MAX_PLANNED_SLICES}，请调大单批 EWY 名义上限`,
+        );
+      }
       const ewyMakerAskPx = latestEwy.bestAsk;
       const koruEstIocBuyPx = computeIocLimitPx('buy', latestKoru.bestAsk, slippageBp, latestKoru.spec.tickSz);
 
@@ -3326,6 +3806,9 @@ export function createOkxKoruEngine(
       signal: AbortSignal,
     ): Promise<{ job: OkxKoruJob; position: OkxKoruPosition }> {
       return runIdempotent(requestId, subject, 'okx-close', body, async payloadHash => {
+        if (engineStopping) {
+          throw new ContractError(409, 'engine_stopping', '引擎正在停机，拒绝发起新平仓');
+        }
         const block = isLedgerBlocked();
         if (block.blocked) {
           throw new ContractError(409, 'ledger_blocked', `账本已锁定禁止平仓：${block.reason ?? ''}`);
@@ -3355,10 +3838,15 @@ export function createOkxKoruEngine(
 
         const uidLock = await accounts.acquireUidLock(resolved.uid);
         const run = async (): Promise<{ job: OkxKoruJob; position: OkxKoruPosition }> => {
-          const settleController = new AbortController();
-          const settleSignal = anySignal([settleController.signal], settleTimeoutMs);
           const stopController = new AbortController();
+          let jobActivated = false;
           try {
+            if (engineStopping) {
+              throw new ContractError(409, 'engine_stopping', '引擎正在停机，中止平仓');
+            }
+            if (activeJob !== null) {
+              throw new ContractError(409, 'job_in_progress', '已有在途任务执行中');
+            }
             const remote = await preflightRemoteState(resolved, signal, {
               allowRemotePosition: true,
               expectedUid: ledger.position.bindingUid,
@@ -3412,7 +3900,7 @@ export function createOkxKoruEngine(
                 referenceKind: 'job',
                 referenceId: job.id,
                 payloadHash,
-                responseJson: JSON.stringify({ job, position: store.getLedgerState().position }),
+                responseJson: JSON.stringify({ job: maskJobForView(job), position: maskPositionForView(store.getLedgerState().position) }),
                 acceptedAt: startTs,
               });
             });
@@ -3420,6 +3908,7 @@ export function createOkxKoruEngine(
             activeJob = job;
             activeStopController = stopController;
             stopRequested = false;
+            jobActivated = true;
 
             let unhedgedClosedEwy = '0';
             let haltedZero = false;
@@ -3427,13 +3916,21 @@ export function createOkxKoruEngine(
             for (let slice = 0; slice < pv.plannedSlices; slice++) {
               if (stopRequested || engineStopping) break;
               if (slice > 0 && pv.sliceIntervalSec > 0) {
-                await sleep(pv.sliceIntervalSec * 1_000, anySignal([settleSignal, stopController.signal]));
+                await sleep(pv.sliceIntervalSec * 1_000, stopController.signal);
                 if (stopRequested || engineStopping) break;
               }
               if (slice > 0) {
-                await refreshMarketInternal(settleSignal);
-                if (!latestEwy.bestAsk || !latestKoru.bestAsk) {
-                  job.stopReason = '续批平仓前盘口缺失，安全停批';
+                try {
+                  await withPhaseSignal(settleTimeoutMs, sig => refreshMarketInternal(sig), [stopController.signal]);
+                } catch (err) {
+                  if (!stopRequested && !engineStopping) {
+                    job.stopReason = `续批平仓前行情刷新失败，安全停批：${sanitizeErrorText(err)}`;
+                  }
+                  break;
+                }
+                const f = evaluateMarketFreshness(latestEwy, latestKoru, config, now());
+                if (!f.bookFresh || !latestEwy.bestAsk || !latestKoru.bestAsk) {
+                  job.stopReason = f.staleReason ?? '续批平仓前盘口不新鲜，安全停批';
                   break;
                 }
               }
@@ -3444,9 +3941,12 @@ export function createOkxKoruEngine(
               if (cmp(remEwyTarget, cached.ewySpecMinSz) < 0) break;
 
               const maxSliceEwy = divFloorToStep(numberToDecimal(pv.sliceEwyNotionalUsd), latestEwy.bestAsk!, cached.ewySpecLotSz);
-              const sliceTargetEwy = slice === pv.plannedSlices - 1
-                ? remEwyTarget
-                : decMin(remEwyTarget, cmp(maxSliceEwy, cached.ewySpecMinSz) >= 0 ? maxSliceEwy : remEwyTarget);
+              const sliceTargetEwy = computeBoundedSliceQty(
+                remEwyTarget,
+                maxSliceEwy,
+                cached.ewySpecMinSz,
+                cached.ewySpecLotSz,
+              );
               if (cmp(sliceTargetEwy, cached.ewySpecMinSz) < 0) break;
 
               // 首腿：EWY Post-Only 只减卖单
@@ -3480,7 +3980,6 @@ export function createOkxKoruEngine(
                   px: currentAskPx,
                   sz: sliceRemainingEwy,
                   makerOrderTimeoutMs: config.makerOrderTimeoutMs,
-                  settleSignal,
                   stopSignal: stopController.signal,
                 });
 
@@ -3489,8 +3988,10 @@ export function createOkxKoruEngine(
                     throw new ContractError(500, 'ledger_blocked', memoryLedgerBlockReason ?? res.reason);
                   }
                   const pos = markJobAndPositionAttention(job, res.reason, 'close-maker');
-                  try { store.updateTradeRequestResponse(requestId, JSON.stringify({ job, position: pos })); } catch { /* ignore */ }
-                  return { job, position: pos };
+                  const maskedJob = maskJobForView(job);
+                  const maskedPos = maskPositionForView(pos);
+                  try { store.updateTradeRequestResponse(requestId, JSON.stringify({ job: maskedJob, position: maskedPos })); } catch { /* ignore */ }
+                  return { job: maskedJob, position: maskedPos };
                 }
                 if (res.outcome === 'not_sent') {
                   job.errorMessage = res.message;
@@ -3505,9 +4006,22 @@ export function createOkxKoruEngine(
                     }
                     reposts++;
                     job.repostCount++;
-                    store.upsertJob(job);
-                    await refreshMarketInternal(settleSignal);
-                    if (!latestEwy.bestAsk) { haltedZero = isZero(sliceFilledEwy); break; }
+                    commitOrBlockLedger(() => store.upsertJob(job), '平仓重挂计数写盘失败');
+                    try {
+                      await withPhaseSignal(settleTimeoutMs, sig => refreshMarketInternal(sig), [stopController.signal]);
+                    } catch (err) {
+                      if (!stopRequested && !engineStopping) {
+                        job.stopReason = `平仓重挂前行情刷新失败：${sanitizeErrorText(err)}`;
+                      }
+                      haltedZero = isZero(sliceFilledEwy);
+                      break;
+                    }
+                    const f = evaluateMarketFreshness(latestEwy, latestKoru, config, now());
+                    if (!f.bookFresh || !latestEwy.bestAsk) {
+                      job.stopReason = f.staleReason ?? '平仓重挂前盘口不新鲜，安全停批';
+                      haltedZero = isZero(sliceFilledEwy);
+                      break;
+                    }
                     currentAskPx = latestEwy.bestAsk;
                     continue;
                   }
@@ -3532,9 +4046,22 @@ export function createOkxKoruEngine(
                   }
                   reposts++;
                   job.repostCount++;
-                  store.upsertJob(job);
-                  await refreshMarketInternal(settleSignal);
-                  if (!latestEwy.bestAsk) { haltedZero = isZero(sliceFilledEwy); break; }
+                  commitOrBlockLedger(() => store.upsertJob(job), '平仓超时重挂计数写盘失败');
+                  try {
+                    await withPhaseSignal(settleTimeoutMs, sig => refreshMarketInternal(sig), [stopController.signal]);
+                  } catch (err) {
+                    if (!stopRequested && !engineStopping) {
+                      job.stopReason = `平仓重挂前行情刷新失败：${sanitizeErrorText(err)}`;
+                    }
+                    haltedZero = isZero(sliceFilledEwy);
+                    break;
+                  }
+                  const f = evaluateMarketFreshness(latestEwy, latestKoru, config, now());
+                  if (!f.bookFresh || !latestEwy.bestAsk) {
+                    job.stopReason = f.staleReason ?? '平仓重挂前盘口不新鲜，安全停批';
+                    haltedZero = isZero(sliceFilledEwy);
+                    break;
+                  }
                   currentAskPx = latestEwy.bestAsk;
                   continue;
                 }
@@ -3568,13 +4095,24 @@ export function createOkxKoruEngine(
                     if (cmp(remKoru, cached.koruSpecMinSz) < 0) break;
                     if (hAttempt > 0) {
                       job.hedgeRetryCount++;
-                      store.upsertJob(job);
+                      commitOrBlockLedger(() => store.upsertJob(job), '平仓对冲重试计数写盘失败');
                     }
-                    await refreshMarketInternal(settleSignal);
-                    if (!latestKoru.bestAsk) {
-                      const pos = markJobAndPositionAttention(job, `KORU 平空对冲盘口缺失，剩余 ${remKoru} 张未平`, 'close-hedge-book');
-                      try { store.updateTradeRequestResponse(requestId, JSON.stringify({ job, position: pos })); } catch { /* ignore */ }
-                      return { job, position: pos };
+                    try {
+                      await withPhaseSignal(settleTimeoutMs, sig => refreshMarketInternal(sig));
+                    } catch (err) {
+                      const pos = markJobAndPositionAttention(job, `KORU 平空对冲盘口刷新失败（剩余 ${remKoru} 张）：${sanitizeErrorText(err)}`, 'close-hedge-book');
+                      const maskedJob = maskJobForView(job);
+                      const maskedPos = maskPositionForView(pos);
+                      try { store.updateTradeRequestResponse(requestId, JSON.stringify({ job: maskedJob, position: maskedPos })); } catch { /* ignore */ }
+                      return { job: maskedJob, position: maskedPos };
+                    }
+                    const f = evaluateMarketFreshness(latestEwy, latestKoru, config, now());
+                    if (!f.bookFresh || !latestKoru.bestAsk) {
+                      const pos = markJobAndPositionAttention(job, `KORU 平空对冲盘口不新鲜或缺失（剩余 ${remKoru} 张）：${f.staleReason ?? ''}`, 'close-hedge-book');
+                      const maskedJob = maskJobForView(job);
+                      const maskedPos = maskPositionForView(pos);
+                      try { store.updateTradeRequestResponse(requestId, JSON.stringify({ job: maskedJob, position: maskedPos })); } catch { /* ignore */ }
+                      return { job: maskedJob, position: maskedPos };
                     }
                     const iocPx = computeIocLimitPx('buy', latestKoru.bestAsk, pv.slippageBp, cached.koruSpecTickSz);
                     const hRes = await runSingleIocOrder({
@@ -3590,7 +4128,6 @@ export function createOkxKoruEngine(
                       reduceOnly: true,
                       px: iocPx,
                       sz: remKoru,
-                      settleSignal,
                       hedgedEwySz: unhedgedClosedEwy,
                     });
 
@@ -3599,13 +4136,17 @@ export function createOkxKoruEngine(
                         throw new ContractError(500, 'ledger_blocked', memoryLedgerBlockReason ?? hRes.reason);
                       }
                       const pos = markJobAndPositionAttention(job, hRes.reason, 'close-hedge');
-                      try { store.updateTradeRequestResponse(requestId, JSON.stringify({ job, position: pos })); } catch { /* ignore */ }
-                      return { job, position: pos };
+                      const maskedJob = maskJobForView(job);
+                      const maskedPos = maskPositionForView(pos);
+                      try { store.updateTradeRequestResponse(requestId, JSON.stringify({ job: maskedJob, position: maskedPos })); } catch { /* ignore */ }
+                      return { job: maskedJob, position: maskedPos };
                     }
                     if (hRes.outcome === 'rejected' || hRes.outcome === 'not_sent') {
                       const pos = markJobAndPositionAttention(job, `KORU 平空 IOC 被拒/未发（${hRes.message}），剩余 ${remKoru} 张`, 'close-hedge-rejected');
-                      try { store.updateTradeRequestResponse(requestId, JSON.stringify({ job, position: pos })); } catch { /* ignore */ }
-                      return { job, position: pos };
+                      const maskedJob = maskJobForView(job);
+                      const maskedPos = maskPositionForView(pos);
+                      try { store.updateTradeRequestResponse(requestId, JSON.stringify({ job: maskedJob, position: maskedPos })); } catch { /* ignore */ }
+                      return { job: maskedJob, position: maskedPos };
                     }
                     if (!isZero(hRes.filledSz)) {
                       remKoru = cmp(remKoru, hRes.filledSz) > 0 ? sub(remKoru, hRes.filledSz) : '0';
@@ -3621,54 +4162,104 @@ export function createOkxKoruEngine(
                       `KORU 平空 IOC 重试 ${MAX_HEDGE_RETRIES} 次耗尽，仍有 ${remKoru} 张未平`,
                       'close-hedge-exhausted',
                     );
-                    try { store.updateTradeRequestResponse(requestId, JSON.stringify({ job, position: pos })); } catch { /* ignore */ }
-                    return { job, position: pos };
+                    const maskedJob = maskJobForView(job);
+                    const maskedPos = maskPositionForView(pos);
+                    try { store.updateTradeRequestResponse(requestId, JSON.stringify({ job: maskedJob, position: maskedPos })); } catch { /* ignore */ }
+                    return { job: maskedJob, position: maskedPos };
                   }
                   unhedgedClosedEwy = '0';
                 }
 
                 job.completedSlices++;
                 job.updatedAt = now();
-                store.upsertJob(job);
+                commitOrBlockLedger(() => store.upsertJob(job), '平仓批次进度写盘失败');
               } else if (fatalRejected || haltedZero || stopRequested || engineStopping) {
                 break;
               }
               if (fatalRejected || haltedZero || stopRequested || engineStopping) break;
             }
 
-            // 特殊兜底：全平场景若 EWY 已归零但仍有 KORU 空仓残留，补发最后一笔只减平空
+            // 特殊兜底：全平场景若 EWY 已归零但仍有 KORU 空仓残留，按 MAX_HEDGE_RETRIES 循环补发只减平空（B-P1-3）
             if (pv.fullClose && !stopRequested && !engineStopping) {
               const curPos = store.getLedgerState().position;
               if (isZero(curPos.ewyQty) && !isZero(curPos.koruQty)) {
-                const remClose = floorToStep(decMin(curPos.koruQty, remainingRemoteKoru), cached.koruSpecLotSz);
+                let remClose = floorToStep(decMin(curPos.koruQty, remainingRemoteKoru), cached.koruSpecLotSz);
                 if (cmp(remClose, cached.koruSpecMinSz) >= 0) {
-                  await refreshMarketInternal(settleSignal);
-                  if (!latestKoru.bestAsk) {
-                    const pos = markJobAndPositionAttention(job, '全平尾单 KORU 盘口缺失', 'close-tail-book');
-                    try { store.updateTradeRequestResponse(requestId, JSON.stringify({ job, position: pos })); } catch { /* ignore */ }
-                    return { job, position: pos };
+                  for (let hAttempt = 0; hAttempt < MAX_HEDGE_RETRIES; hAttempt++) {
+                    if (cmp(remClose, cached.koruSpecMinSz) < 0) break;
+                    if (memoryLedgerBlocked) {
+                      throw new ContractError(500, 'ledger_blocked', memoryLedgerBlockReason ?? '账本已锁定禁止平仓');
+                    }
+                    if (hAttempt > 0) {
+                      job.hedgeRetryCount++;
+                      commitOrBlockLedger(() => store.upsertJob(job), '全平尾单重试计数写盘失败');
+                    }
+                    try {
+                      await withPhaseSignal(settleTimeoutMs, sig => refreshMarketInternal(sig));
+                    } catch (err) {
+                      const pos = markJobAndPositionAttention(job, `全平尾单 KORU 盘口刷新失败（剩余 ${remClose} 张）：${sanitizeErrorText(err)}`, 'close-tail-book');
+                      const maskedJob = maskJobForView(job);
+                      const maskedPos = maskPositionForView(pos);
+                      try { store.updateTradeRequestResponse(requestId, JSON.stringify({ job: maskedJob, position: maskedPos })); } catch { /* ignore */ }
+                      return { job: maskedJob, position: maskedPos };
+                    }
+                    const f = evaluateMarketFreshness(latestEwy, latestKoru, config, now());
+                    if (!f.bookFresh || !latestKoru.bestAsk) {
+                      const pos = markJobAndPositionAttention(job, `全平尾单 KORU 盘口不新鲜或缺失（剩余 ${remClose} 张）：${f.staleReason ?? ''}`, 'close-tail-book');
+                      const maskedJob = maskJobForView(job);
+                      const maskedPos = maskPositionForView(pos);
+                      try { store.updateTradeRequestResponse(requestId, JSON.stringify({ job: maskedJob, position: maskedPos })); } catch { /* ignore */ }
+                      return { job: maskedJob, position: maskedPos };
+                    }
+                    const iocPx = computeIocLimitPx('buy', latestKoru.bestAsk, pv.slippageBp, cached.koruSpecTickSz);
+                    const hRes = await runSingleIocOrder({
+                      resolved,
+                      job,
+                      jobHex14,
+                      batchIndex: pv.plannedSlices,
+                      role: 'hc',
+                      attempt: hAttempt,
+                      instId: OKX_KORU_INST_ID,
+                      side: 'buy',
+                      posMode,
+                      reduceOnly: true,
+                      px: iocPx,
+                      sz: remClose,
+                    });
+                    if (hRes.outcome === 'attention') {
+                      if (memoryLedgerBlocked) {
+                        throw new ContractError(500, 'ledger_blocked', memoryLedgerBlockReason ?? hRes.reason);
+                      }
+                      const pos = markJobAndPositionAttention(job, `全平尾单 KORU 平空异常：${hRes.reason}`, 'close-tail');
+                      const maskedJob = maskJobForView(job);
+                      const maskedPos = maskPositionForView(pos);
+                      try { store.updateTradeRequestResponse(requestId, JSON.stringify({ job: maskedJob, position: maskedPos })); } catch { /* ignore */ }
+                      return { job: maskedJob, position: maskedPos };
+                    }
+                    if (hRes.outcome === 'rejected' || hRes.outcome === 'not_sent') {
+                      const pos = markJobAndPositionAttention(job, `全平尾单 KORU 平空被拒/未发（${hRes.message}），剩余 ${remClose} 张`, 'close-tail-rejected');
+                      const maskedJob = maskJobForView(job);
+                      const maskedPos = maskPositionForView(pos);
+                      try { store.updateTradeRequestResponse(requestId, JSON.stringify({ job: maskedJob, position: maskedPos })); } catch { /* ignore */ }
+                      return { job: maskedJob, position: maskedPos };
+                    }
+                    if (!isZero(hRes.filledSz)) {
+                      remClose = cmp(remClose, hRes.filledSz) > 0 ? sub(remClose, hRes.filledSz) : '0';
+                      remainingRemoteKoru = cmp(remainingRemoteKoru, hRes.filledSz) > 0
+                        ? sub(remainingRemoteKoru, hRes.filledSz)
+                        : '0';
+                    }
                   }
-                  const iocPx = computeIocLimitPx('buy', latestKoru.bestAsk, pv.slippageBp, cached.koruSpecTickSz);
-                  const hRes = await runSingleIocOrder({
-                    resolved,
-                    job,
-                    jobHex14,
-                    batchIndex: pv.plannedSlices,
-                    role: 'hc',
-                    attempt: 0,
-                    instId: OKX_KORU_INST_ID,
-                    side: 'buy',
-                    posMode,
-                    reduceOnly: true,
-                    px: iocPx,
-                    sz: remClose,
-                    settleSignal,
-                  });
-                  if (hRes.outcome !== 'settled') {
-                    const msg = hRes.outcome === 'attention' ? hRes.reason : hRes.message;
-                    const pos = markJobAndPositionAttention(job, `全平尾单 KORU 平空失败：${msg}`, 'close-tail');
-                    try { store.updateTradeRequestResponse(requestId, JSON.stringify({ job, position: pos })); } catch { /* ignore */ }
-                    return { job, position: pos };
+                  if (cmp(remClose, cached.koruSpecMinSz) >= 0) {
+                    const pos = markJobAndPositionAttention(
+                      job,
+                      `全平尾单 KORU 平空 IOC 重试 ${MAX_HEDGE_RETRIES} 次耗尽，仍有 ${remClose} 张空仓未平，已转 attention`,
+                      'close-tail-exhausted',
+                    );
+                    const maskedJob = maskJobForView(job);
+                    const maskedPos = maskPositionForView(pos);
+                    try { store.updateTradeRequestResponse(requestId, JSON.stringify({ job: maskedJob, position: maskedPos })); } catch { /* ignore */ }
+                    return { job: maskedJob, position: maskedPos };
                   }
                 }
               }
@@ -3683,10 +4274,14 @@ export function createOkxKoruEngine(
             }
 
             const finalPos = store.getLedgerState().position;
-            store.transaction(() => {
-              store.upsertJob(job);
-              store.updateTradeRequestResponse(requestId, JSON.stringify({ job, position: finalPos }));
-            });
+            const maskedJob = maskJobForView(job);
+            const maskedPos = maskPositionForView(finalPos);
+            commitOrBlockLedger(() => {
+              store.transaction(() => {
+                store.upsertJob(job);
+                store.updateTradeRequestResponse(requestId, JSON.stringify({ job: maskedJob, position: maskedPos }));
+              });
+            }, '平仓任务终态写盘失败');
 
             if (!isZero(job.completedEwyQty) || !isZero(job.completedKoruQty)) {
               emitAlert(
@@ -3697,12 +4292,13 @@ export function createOkxKoruEngine(
               );
             }
 
-            return { job, position: finalPos };
+            return { job: maskedJob, position: maskedPos };
           } finally {
-            settleController.abort();
-            activeJob = null;
-            activeStopController = null;
-            stopRequested = false;
+            if (jobActivated) {
+              activeJob = null;
+              activeStopController = null;
+              stopRequested = false;
+            }
             uidLock.release();
           }
         };
@@ -3731,6 +4327,8 @@ export function createOkxKoruEngine(
         activeStopController?.abort();
 
         const position = store.getLedgerState().position;
+        const maskedJob = maskJobForView(activeJob);
+        const maskedPos = maskPositionForView(position);
         store.transaction(() => {
           store.upsertJob(activeJob!);
           store.saveTradeRequest({
@@ -3742,12 +4340,12 @@ export function createOkxKoruEngine(
             referenceKind: 'job',
             referenceId: activeJob!.id,
             payloadHash,
-            responseJson: JSON.stringify({ job: activeJob, position }),
+            responseJson: JSON.stringify({ job: maskedJob, position: maskedPos }),
             acceptedAt: now(),
           });
         });
 
-        return { job: { ...activeJob, orders: [...activeJob.orders] }, position };
+        return { job: maskedJob, position: maskedPos };
       });
     },
 
@@ -3842,6 +4440,9 @@ export function createOkxKoruEngine(
       signal: AbortSignal,
     ): Promise<{ job: OkxKoruJob; position: OkxKoruPosition }> {
       return runIdempotent(requestId, subject, 'okx-rebalance', body, async payloadHash => {
+        if (engineStopping) {
+          throw new ContractError(409, 'engine_stopping', '引擎正在停机，拒绝发起调仓');
+        }
         const block = isLedgerBlocked();
         if (block.blocked) {
           throw new ContractError(409, 'ledger_blocked', `账本已锁定禁止调仓：${block.reason ?? ''}`);
@@ -3858,6 +4459,8 @@ export function createOkxKoruEngine(
           throw new ContractError(409, 'uid_mismatch', '账户 UID 在预览后已变更');
         }
 
+        const expectedPositionRevision = ledger.position.revision;
+        const expectedConfigRevision = config.revision;
         const plan = await evaluateRebalancePlan({
           config,
           ledger,
@@ -3868,18 +4471,20 @@ export function createOkxKoruEngine(
         if (!plan.ok) {
           if (plan.markAttention) {
             const curLedger = store.getLedgerState();
-            curLedger.position.status = 'attention';
-            curLedger.position.attentionReason = plan.message;
-            curLedger.position.revision++;
-            curLedger.position.updatedAt = now();
-            curLedger.rebalanceState = {
-              ...curLedger.rebalanceState,
-              lastRunAt: now(),
-              lastOutcome: plan.outcome,
-              lastMessage: plan.message,
-            };
-            curLedger.updatedAt = now();
-            store.saveLedgerState(curLedger);
+            if (curLedger.position.revision === expectedPositionRevision && curLedger.position.status === 'open') {
+              curLedger.position.status = 'attention';
+              curLedger.position.attentionReason = plan.message;
+              curLedger.position.revision++;
+              curLedger.position.updatedAt = now();
+              curLedger.rebalanceState = {
+                ...curLedger.rebalanceState,
+                lastRunAt: now(),
+                lastOutcome: plan.outcome,
+                lastMessage: plan.message,
+              };
+              curLedger.updatedAt = now();
+              store.saveLedgerState(curLedger);
+            }
           }
           throw new ContractError(plan.status, plan.code, plan.message);
         }
@@ -3907,288 +4512,354 @@ export function createOkxKoruEngine(
             ewySpecTickSz: plan.ewySpecTickSz,
             resolved,
             config,
+            expectedPositionRevision,
+            expectedConfigRevision,
             recordTradeRequest: true,
           }),
         );
+        if (!res) {
+          throw new ContractError(409, 'preview_stale', '调仓前持仓或状态已变更，请重新预演');
+        }
         return { job: res.job, position: res.position };
       });
     },
 
     async reconcile(requestId: string, subject: string, signal: AbortSignal): Promise<OkxKoruReconcileResult> {
-      return runIdempotent(requestId, subject, 'okx-reconcile', {}, async payloadHash => {
-        if (activeJob !== null) {
-          throw new ContractError(409, 'job_in_progress', '存在正在运行的任务，请等待停止后再核单');
-        }
-        const config = store.getConfig();
-        const resolved = accounts.resolve(config.accountSource);
-        const uidLock = await accounts.acquireUidLock(resolved.uid);
-
-        try {
-          const acctCfg = await client.readAccountConfig(resolved.credentials, signal);
-          if (acctCfg.uid !== resolved.uid) {
-            throw new ContractError(409, 'uid_mismatch', 'OKX 返回 UID 与当前配置账户不一致');
+      return await trackTask(
+        runIdempotent(requestId, subject, 'okx-reconcile', {}, async payloadHash => {
+          if (activeJob !== null) {
+            throw new ContractError(409, 'job_in_progress', '存在正在运行的任务，请等待停止后再核单');
           }
-          latestPosMode = acctCfg.posMode;
+          const config = store.getConfig();
+          const resolved = accounts.resolve(config.accountSource);
+          const uidLock = await accounts.acquireUidLock(resolved.uid);
 
-          const pending = await client.readPendingOrders(resolved.credentials, signal);
-          const remotePositions = await client.readPositions(resolved.credentials, acctCfg.posMode, signal);
-          const extracted = extractRemoteLegQuantities(remotePositions);
-          const pendingByClOrdId = new Set(pending.orders.map(o => o.clOrdId).filter(Boolean));
-
-          // 同步最新公开行情以计算 3:1 失配建议（不阻断核单）
           try {
-            await refreshMarketInternal(signal);
-          } catch {
-            // best effort
-          }
-
-          const ledger = store.getLedgerState();
-          const unresolved = store.listUnresolvedOrders();
-          const notes: string[] = [];
-          let stillUnresolvedCount = 0;
-          const t = now();
-
-          for (const order of unresolved) {
-            if (order.status === 'prepared') {
-              order.status = 'not_sent';
-              order.updatedAt = t;
-              store.recordOrderProgress(order);
-              continue;
+            const acctCfg = await client.readAccountConfig(resolved.credentials, signal);
+            if (acctCfg.uid !== resolved.uid) {
+              throw new ContractError(409, 'uid_mismatch', 'OKX 返回 UID 与当前配置账户不一致');
             }
+            // B-P1-5：严格核对本地持仓与全部未决任务归属 UID，杜绝跨账户核销
+            assertOwnershipMatchesUid(acctCfg.uid);
+            latestPosMode = acctCfg.posMode;
 
-            let detail: OkxRemoteOrderDetail | null;
-            try {
-              detail = await client.queryOrder(
-                resolved.credentials,
-                { instId: order.instId, ordId: order.remoteOrdId, clOrdId: order.clOrdId },
-                signal,
-              );
-            } catch (err) {
-              stillUnresolvedCount++;
-              notes.push(`订单 ${order.clOrdId} 查单失败（${sanitizeErrorText(err)}），保留未决`);
-              continue;
-            }
+            // 先读一次当前现场；若存在未决订单，在全部 queryOrder/readOrderFills 完成后按 L091 重读新鲜现场（B-P0-2）
+            let pending = await client.readPendingOrders(resolved.credentials, signal);
+            let remotePositions = await client.readPositions(resolved.credentials, acctCfg.posMode, signal);
 
-            if (detail !== null) {
-              const prevFilled = order.filledSz;
-              const prevFee = order.fee;
-              await syncOrderDetailAndFills(resolved, order, detail, signal);
-              const deltaFilled = cmp(order.filledSz, prevFilled) > 0 ? sub(order.filledSz, prevFilled) : '0';
-              const deltaFee = sub(order.fee, prevFee);
+            const unresolved = store.listUnresolvedOrders();
+            const notes: string[] = [];
+            let stillUnresolvedCount = 0;
+            const notFoundCandidates: OkxKoruOrderRecord[] = [];
 
-              if (!isZero(deltaFilled) && order.avgPx) {
-                applyFillDeltaToPosition(ledger, {
-                  instId: order.instId,
-                  side: order.side,
-                  deltaQty: deltaFilled,
-                  avgPx: order.avgPx,
-                  feeDelta: deltaFee,
-                  bindingUid: resolved.uid,
-                  accountSource: config.accountSource,
-                  posMode: acctCfg.posMode,
-                });
+            for (const order of unresolved) {
+              if (order.status === 'prepared') {
+                order.status = 'not_sent';
+                order.updatedAt = now();
+                commitOrBlockLedger(() => store.recordOrderProgress(order), `核单标记未发单 ${order.clOrdId} 写盘失败`);
+                continue;
               }
 
-              store.recordOrderProgress(order, undefined, !isZero(deltaFilled) ? ledger : undefined);
-              if (!detail.terminal) {
+              let detail: OkxRemoteOrderDetail | null;
+              try {
+                detail = await client.queryOrder(
+                  resolved.credentials,
+                  { instId: order.instId, ordId: order.remoteOrdId, clOrdId: order.clOrdId },
+                  signal,
+                );
+              } catch (err) {
+                // B-P2-2：查单异常必须重置连续查无计数（L093）
+                order.notFoundChecks = 0;
+                order.firstNotFoundAt = null;
+                order.lastNotFoundAt = null;
+                order.updatedAt = now();
+                commitOrBlockLedger(() => store.recordOrderProgress(order), `核单异常重置 ${order.clOrdId} 写盘失败`);
                 stillUnresolvedCount++;
-                notes.push(`订单 ${order.clOrdId} 仍在挂单（state=${detail.state}）`);
+                notes.push(`订单 ${order.clOrdId} 查单失败（${sanitizeErrorText(err)}），保留未决`);
+                continue;
+              }
+
+              if (detail !== null) {
+                order.notFoundChecks = 0;
+                order.firstNotFoundAt = null;
+                order.lastNotFoundAt = null;
+                try {
+                  await syncOrderDetailAndFills(resolved, order, detail, signal);
+                } catch (err) {
+                  order.status = 'uncertain';
+                  order.errorMessage = sanitizeErrorText(err);
+                  order.updatedAt = now();
+                  commitOrBlockLedger(() => store.recordOrderProgress(order), `核单同步成交失败写盘（${order.clOrdId}）`);
+                  stillUnresolvedCount++;
+                  notes.push(`订单 ${order.clOrdId} 成交明细核对失败（${sanitizeErrorText(err)}），保留未决`);
+                  continue;
+                }
+
+                // B-P0-1：统一按 bookedFilledSz/bookedFee 计算待入账增量并同事务入账
+                commitOrBlockLedger(
+                  () =>
+                    bookOrderFillDeltaInTx({
+                      order,
+                      bindingUid: resolved.uid,
+                      accountSource: resolved.source,
+                      posMode: acctCfg.posMode,
+                    }),
+                  `核单入账 ${order.clOrdId} 写盘失败`,
+                );
+
+                if (!detail.terminal) {
+                  stillUnresolvedCount++;
+                  notes.push(`订单 ${order.clOrdId} 仍在挂单（state=${detail.state}）`);
+                } else {
+                  notes.push(`订单 ${order.clOrdId} 核实终态 ${order.status}（成交 ${order.filledSz}）`);
+                }
+                continue;
+              }
+
+              // detail === null (51603)：延后至 L091 重读新鲜挂单与持仓后再判定未建单与反证（B-P0-2）
+              notFoundCandidates.push(order);
+            }
+
+            // B-P0-2（L091）：全部 queryOrder 与 readOrderFills 完成后重新拉取新鲜挂单与持仓
+            if (unresolved.length > 0) {
+              pending = await client.readPendingOrders(resolved.credentials, signal);
+              remotePositions = await client.readPositions(resolved.credentials, acctCfg.posMode, signal);
+            }
+            const extracted = extractRemoteLegQuantities(remotePositions);
+            const pendingByClOrdId = new Set(pending.orders.map(o => o.clOrdId).filter(Boolean));
+            const pendingByOrdId = new Set(pending.orders.map(o => o.ordId).filter(Boolean));
+            const freshLedgerForEvidence = store.getLedgerState();
+
+            for (const order of notFoundCandidates) {
+              const tCheck = now();
+              // B-P2-2：已受理过且存在 remoteOrdId 的订单禁止判为 not_created（可能已超 7 天归档）
+              if (order.remoteOrdId !== null) {
+                order.status = 'uncertain';
+                order.updatedAt = tCheck;
+                commitOrBlockLedger(() => store.recordOrderProgress(order), `核单保留已受理未决单 ${order.clOrdId} 写盘失败`);
+                stillUnresolvedCount++;
+                notes.push(`订单 ${order.clOrdId}（已受理 ordId=${order.remoteOrdId}）查无记录，禁止判为未建单，请核实远端状态后走人工交接（handoff）`);
+                continue;
+              }
+
+              const inPending = pendingByClOrdId.has(order.clOrdId)
+                || (order.remoteOrdId !== null && pendingByOrdId.has(order.remoteOrdId));
+              if (inPending) {
+                order.notFoundChecks = 0;
+                order.firstNotFoundAt = null;
+                order.lastNotFoundAt = null;
               } else {
-                notes.push(`订单 ${order.clOrdId} 核实终态 ${order.status}（成交 ${order.filledSz}）`);
+                const canCountCheck = order.lastNotFoundAt === null || (tCheck - order.lastNotFoundAt) >= reconcileMinGapMs;
+                if (canCountCheck) {
+                  order.notFoundChecks += 1;
+                  if (order.firstNotFoundAt === null) order.firstNotFoundAt = tCheck;
+                  order.lastNotFoundAt = tCheck;
+                }
               }
-              continue;
+
+              const sentAt = order.sentAt ?? order.createdAt;
+              const elapsedSinceSend = tCheck - sentAt;
+              const gracePassed = elapsedSinceSend >= reconcileGraceMs;
+              const spanMs = order.firstNotFoundAt !== null && order.lastNotFoundAt !== null
+                ? order.lastNotFoundAt - order.firstNotFoundAt
+                : 0;
+              const spanOk = spanMs >= 2 * reconcileMinGapMs;
+              const hasFillEvidence =
+                !isZero(order.filledSz)
+                || !isZero(order.bookedFilledSz ?? '0')
+                || Object.keys(order.fillsByTradeId).length > 0;
+              const hasPositionCounterEvidence =
+                (order.instId === OKX_EWY_INST_ID && order.side === 'buy' && cmp(extracted.ewyLong, freshLedgerForEvidence.position.ewyQty) > 0)
+                || (order.instId === OKX_EWY_INST_ID && order.side === 'sell' && cmp(extracted.ewyLong, freshLedgerForEvidence.position.ewyQty) < 0)
+                || (order.instId === OKX_KORU_INST_ID && order.side === 'sell' && cmp(extracted.koruShort, freshLedgerForEvidence.position.koruQty) > 0)
+                || (order.instId === OKX_KORU_INST_ID && order.side === 'buy' && cmp(extracted.koruShort, freshLedgerForEvidence.position.koruQty) < 0);
+
+              if (
+                gracePassed
+                && order.notFoundChecks >= 3
+                && spanOk
+                && !hasFillEvidence
+                && !inPending
+                && !hasPositionCounterEvidence
+              ) {
+                order.status = 'not_created';
+                order.errorMessage = '满足满观察窗、连续 3 次间隔查无且无成交/持仓反证，确认为未建单';
+                order.updatedAt = tCheck;
+                commitOrBlockLedger(() => store.recordOrderProgress(order), `核单标记未建单 ${order.clOrdId} 写盘失败`);
+                notes.push(`订单 ${order.clOrdId} 确认为未建单（not_created）`);
+              } else {
+                order.status = 'uncertain';
+                order.updatedAt = tCheck;
+                commitOrBlockLedger(() => store.recordOrderProgress(order), `核单保留未决 ${order.clOrdId} 写盘失败`);
+                stillUnresolvedCount++;
+                const remSec = Math.max(0, Math.ceil((reconcileGraceMs - elapsedSinceSend) / 1_000));
+                const reasons: string[] = [];
+                if (!gracePassed) reasons.push(`观察窗剩余 ${remSec}s`);
+                if (order.notFoundChecks < 3) reasons.push(`间隔查无 ${order.notFoundChecks}/3 次`);
+                if (hasFillEvidence || hasPositionCounterEvidence) reasons.push('存在成交或远端持仓反证');
+                if (inPending) reasons.push('仍在挂单列表');
+                notes.push(`订单 ${order.clOrdId} 保持未决（${reasons.join('、') || '间隔不足'}）`);
+              }
             }
 
-            // detail === null (51603)：严格执行 L039/L093 满观察窗 + 连续 >=3 次间隔核查 + 无反证门槛
-            const canCountCheck = order.lastNotFoundAt === null || (t - order.lastNotFoundAt) >= reconcileMinGapMs;
-            if (canCountCheck) {
-              order.notFoundChecks += 1;
-              if (order.firstNotFoundAt === null) order.firstNotFoundAt = t;
-              order.lastNotFoundAt = t;
+            // 清理已不在新鲜挂单列表中的 L234 屏障
+            for (const barrier of store.getSettledBarriers()) {
+              if (!pendingByClOrdId.has(barrier.clOrdId) && !pendingByOrdId.has(barrier.remoteOrdId)) {
+                commitOrBlockLedger(() => store.deleteSettledBarrier(barrier.clOrdId), '核单清理 L234 屏障写盘失败');
+              }
             }
 
-            const sentAt = order.sentAt ?? order.createdAt;
-            const elapsedSinceSend = t - sentAt;
-            const gracePassed = elapsedSinceSend >= reconcileGraceMs;
-            const spanMs = order.firstNotFoundAt !== null && order.lastNotFoundAt !== null
-              ? order.lastNotFoundAt - order.firstNotFoundAt
-              : 0;
-            const spanOk = spanMs >= 2 * reconcileMinGapMs;
-            const hasFillEvidence = !isZero(order.filledSz) || Object.keys(order.fillsByTradeId).length > 0;
-            const inPending = pendingByClOrdId.has(order.clOrdId);
-            const hasPositionCounterEvidence =
-              (order.instId === OKX_EWY_INST_ID && order.side === 'buy' && cmp(extracted.ewyLong, ledger.position.ewyQty) > 0)
-              || (order.instId === OKX_EWY_INST_ID && order.side === 'sell' && cmp(extracted.ewyLong, ledger.position.ewyQty) < 0)
-              || (order.instId === OKX_KORU_INST_ID && order.side === 'sell' && cmp(extracted.koruShort, ledger.position.koruQty) > 0)
-              || (order.instId === OKX_KORU_INST_ID && order.side === 'buy' && cmp(extracted.koruShort, ledger.position.koruQty) < 0);
-
-            if (
-              gracePassed
-              && order.notFoundChecks >= 3
-              && spanOk
-              && !hasFillEvidence
-              && !inPending
-              && !hasPositionCounterEvidence
-            ) {
-              order.status = 'not_created';
-              order.errorMessage = '满足满观察窗、连续 3 次间隔查无且无成交/持仓反证，确认为未建单';
-              order.updatedAt = t;
-              store.recordOrderProgress(order);
-              notes.push(`订单 ${order.clOrdId} 确认为未建单（not_created）`);
-            } else {
-              order.status = 'uncertain';
-              order.updatedAt = t;
-              store.recordOrderProgress(order);
-              stillUnresolvedCount++;
-              const remSec = Math.max(0, Math.ceil((reconcileGraceMs - elapsedSinceSend) / 1_000));
-              const reasons: string[] = [];
-              if (!gracePassed) reasons.push(`观察窗剩余 ${remSec}s`);
-              if (order.notFoundChecks < 3) reasons.push(`间隔查无 ${order.notFoundChecks}/3 次`);
-              if (hasFillEvidence || hasPositionCounterEvidence) reasons.push('存在成交或远端持仓反证');
-              if (inPending) reasons.push('仍在挂单列表');
-              notes.push(`订单 ${order.clOrdId} 保持未决（${reasons.join('、') || '间隔不足'}）`);
+            // 同步最新公开行情以核验 3:1 平衡及推荐修复方向（缺新鲜指数价按 B-P1-4 fail-closed）
+            let marketRefreshFailed = false;
+            try {
+              await refreshMarketInternal(signal);
+            } catch {
+              marketRefreshFailed = true;
             }
-          }
+            const t = now();
+            const freshness = evaluateMarketFreshness(latestEwy, latestKoru, config, t);
 
-          // 清理已不在挂单列表中的 L234 屏障
-          for (const barrier of store.getSettledBarriers()) {
-            if (!pendingByClOrdId.has(barrier.clOrdId)) {
-              store.deleteSettledBarrier(barrier.clOrdId);
-            }
-          }
+            let recommendedRepair: OkxKoruRepairMode | null = null;
+            let balanced = true;
+            const ewyZero = isZero(extracted.ewyLong);
+            const koruZero = isZero(extracted.koruShort);
 
-          // 判断 3:1 敞口是否平衡及推荐修复方向
-          let recommendedRepair: OkxKoruRepairMode | null = null;
-          let balanced = true;
-          const ewyZero = isZero(extracted.ewyLong);
-          const koruZero = isZero(extracted.koruShort);
-
-          if (!ewyZero || !koruZero) {
-            if (!ewyZero && koruZero) {
-              balanced = false;
-              recommendedRepair = 'hedge_fill';
-            } else if (ewyZero && !koruZero) {
-              balanced = false;
-              recommendedRepair = 'reduce_residual';
-            } else if (latestEwy.indexPrice && latestKoru.indexPrice) {
-              const koruLotSz = latestKoru.spec?.lotSz ?? OKX_KORU_VERIFIED_SPECS[OKX_KORU_INST_ID].lotSz;
-              const koruMinSz = latestKoru.spec?.minSz ?? OKX_KORU_VERIFIED_SPECS[OKX_KORU_INST_ID].minSz;
-              const expectedKoru = computeKoruHedgeQty(extracted.ewyLong, latestEwy.indexPrice, latestKoru.indexPrice, koruLotSz);
-              const diffKoru = cmp(expectedKoru, extracted.koruShort) >= 0
-                ? sub(expectedKoru, extracted.koruShort)
-                : sub(extracted.koruShort, expectedKoru);
-              const driftRatio = Number(expectedKoru) > 0 ? Number(diffKoru) / Number(expectedKoru) : 0;
-              if (cmp(diffKoru, koruMinSz) >= 0 && driftRatio > 0.02) {
+            if (!ewyZero || !koruZero) {
+              if (!ewyZero && koruZero) {
                 balanced = false;
-                recommendedRepair = cmp(expectedKoru, extracted.koruShort) > 0 ? 'hedge_fill' : 'reduce_residual';
+                recommendedRepair = 'hedge_fill';
+              } else if (ewyZero && !koruZero) {
+                balanced = false;
+                recommendedRepair = 'reduce_residual';
+              } else if (marketRefreshFailed || !freshness.indexFresh || !latestEwy.indexPrice || !latestKoru.indexPrice) {
+                // B-P1-4：双腿非零且缺新鲜双腿指数价时 fail-closed，绝不误判平衡并解除 attention
+                balanced = false;
+                notes.push(`缺新鲜双腿指数价（${freshness.staleReason ?? '行情读取失败'}），无法核验 3:1 平衡，保留 attention`);
+              } else {
+                const koruLotSz = latestKoru.spec?.lotSz ?? OKX_KORU_VERIFIED_SPECS[OKX_KORU_INST_ID].lotSz;
+                const koruMinSz = latestKoru.spec?.minSz ?? OKX_KORU_VERIFIED_SPECS[OKX_KORU_INST_ID].minSz;
+                const expectedKoru = computeKoruHedgeQty(extracted.ewyLong, latestEwy.indexPrice, latestKoru.indexPrice, koruLotSz);
+                const diffKoru = cmp(expectedKoru, extracted.koruShort) >= 0
+                  ? sub(expectedKoru, extracted.koruShort)
+                  : sub(extracted.koruShort, expectedKoru);
+                const driftRatio = Number(expectedKoru) > 0 ? Number(diffKoru) / Number(expectedKoru) : 0;
+                if (cmp(diffKoru, koruMinSz) >= 0 && driftRatio > 0.02) {
+                  balanced = false;
+                  recommendedRepair = cmp(expectedKoru, extracted.koruShort) > 0 ? 'hedge_fill' : 'reduce_residual';
+                }
               }
             }
-          }
 
-          const latestLedger = store.getLedgerState();
-          const block = isLedgerBlocked();
-          const localMatchesRemote =
-            cmp(latestLedger.position.ewyQty, extracted.ewyLong) === 0
-            && cmp(latestLedger.position.koruQty, extracted.koruShort) === 0;
+            const latestLedger = store.getLedgerState();
+            const block = isLedgerBlocked();
+            const localMatchesRemote =
+              cmp(latestLedger.position.ewyQty, extracted.ewyLong) === 0
+              && cmp(latestLedger.position.koruQty, extracted.koruShort) === 0;
 
-          let resolvedClean = false;
-          if (
-            stillUnresolvedCount === 0
-            && pending.orders.length === 0
-            && pending.algos.length === 0
-            && !extracted.hasIsolated
-            && isZero(extracted.ewyShort)
-            && isZero(extracted.koruLong)
-            && !block.blocked
-          ) {
-            if (ewyZero && koruZero) {
-              latestLedger.position.status = 'flat';
-              latestLedger.position.ewyQty = '0';
-              latestLedger.position.ewyAvgPx = null;
-              latestLedger.position.koruQty = '0';
-              latestLedger.position.koruAvgPx = null;
-              latestLedger.position.initialEwyNotionalUsd = 0;
-              latestLedger.position.bindingUid = null;
-              latestLedger.position.accountSource = null;
-              latestLedger.position.posMode = null;
-              latestLedger.position.attentionReason = null;
-              latestLedger.position.closedAt = t;
-              latestLedger.position.revision++;
-              latestLedger.position.updatedAt = t;
-              resolvedClean = true;
-            } else if (balanced && localMatchesRemote) {
-              latestLedger.position.status = 'open';
-              latestLedger.position.attentionReason = null;
-              latestLedger.position.revision++;
-              latestLedger.position.updatedAt = t;
-              resolvedClean = true;
+            let resolvedClean = false;
+            if (
+              stillUnresolvedCount === 0
+              && pending.orders.length === 0
+              && pending.algos.length === 0
+              && !extracted.hasIsolated
+              && isZero(extracted.ewyShort)
+              && isZero(extracted.koruLong)
+              && !block.blocked
+            ) {
+              if (ewyZero && koruZero && localMatchesRemote) {
+                // B-P0-2：归零转 flat 必须同时满足 localMatchesRemote，本地非零绝不静默清零
+                latestLedger.position.status = 'flat';
+                latestLedger.position.ewyQty = '0';
+                latestLedger.position.ewyAvgPx = null;
+                latestLedger.position.koruQty = '0';
+                latestLedger.position.koruAvgPx = null;
+                latestLedger.position.initialEwyNotionalUsd = 0;
+                latestLedger.position.bindingUid = null;
+                latestLedger.position.accountSource = null;
+                latestLedger.position.posMode = null;
+                latestLedger.position.attentionReason = null;
+                latestLedger.position.closedAt = t;
+                latestLedger.position.revision++;
+                latestLedger.position.updatedAt = t;
+                resolvedClean = true;
+              } else if (!ewyZero && !koruZero && balanced && localMatchesRemote) {
+                latestLedger.position.status = 'open';
+                latestLedger.position.attentionReason = null;
+                latestLedger.position.revision++;
+                latestLedger.position.updatedAt = t;
+                resolvedClean = true;
+              } else if (ewyZero && koruZero && !localMatchesRemote) {
+                notes.push('本地台账持仓非零而远端持仓为 0，账实不符，禁止单次核单静默归零，请核实后执行 L233 人工交接（handoff flat_confirm）');
+              }
             }
-          }
 
-          const jobHex14 = randomBytes(7).toString('hex');
-          const message = notes.length > 0
-            ? notes.join('；')
-            : resolvedClean
-              ? '核单通过：无未决订单与活动挂单，台账与远端实仓一致'
-              : `核单完成：远端 EWY 多=${extracted.ewyLong}、KORU 空=${extracted.koruShort}，活动挂单=${pending.orders.length}、条件单=${pending.algos.length}`;
+            const jobHex14 = randomBytes(7).toString('hex');
+            const message = notes.length > 0
+              ? notes.join('；')
+              : resolvedClean
+                ? '核单通过：无未决订单与活动挂单，台账与远端实仓一致'
+                : `核单完成：远端 EWY 多=${extracted.ewyLong}、KORU 空=${extracted.koruShort}，活动挂单=${pending.orders.length}、条件单=${pending.algos.length}`;
 
-          const job: OkxKoruJob = {
-            id: `okj-${jobHex14}`,
-            requestId,
-            action: 'reconcile',
-            status: 'completed',
-            bindingUid: resolved.uid,
-            totalTargetEwyQty: '0',
-            completedEwyQty: '0',
-            completedKoruQty: '0',
-            plannedSlices: 0,
-            completedSlices: 0,
-            repostCount: 0,
-            hedgeRetryCount: 0,
-            stopRequested: false,
-            stopReason: null,
-            errorMessage: null,
-            summary: message,
-            orders: [],
-            createdAt: t,
-            updatedAt: t,
-            finishedAt: t,
-          };
-
-          const result: OkxKoruReconcileResult = {
-            job,
-            position: latestLedger.position,
-            resolved: resolvedClean,
-            remoteEwyLong: extracted.ewyLong,
-            remoteKoruShort: extracted.koruShort,
-            pendingOrderCount: pending.orders.length,
-            pendingAlgoCount: pending.algos.length,
-            recommendedRepair,
-            message,
-          };
-
-          store.transaction(() => {
-            store.saveLedgerState(latestLedger);
-            store.upsertJob(job);
-            store.saveTradeRequest({
+            const job: OkxKoruJob = {
+              id: `okj-${jobHex14}`,
               requestId,
-              subject,
-              operation: 'okx-reconcile',
-              state: 'accepted',
-              rejectionCode: null,
-              referenceKind: 'job',
-              referenceId: job.id,
-              payloadHash,
-              responseJson: JSON.stringify(result),
-              acceptedAt: t,
-            });
-          });
+              action: 'reconcile',
+              status: 'completed',
+              bindingUid: resolved.uid,
+              totalTargetEwyQty: '0',
+              completedEwyQty: '0',
+              completedKoruQty: '0',
+              plannedSlices: 0,
+              completedSlices: 0,
+              repostCount: 0,
+              hedgeRetryCount: 0,
+              stopRequested: false,
+              stopReason: null,
+              errorMessage: null,
+              summary: message,
+              orders: [],
+              createdAt: t,
+              updatedAt: t,
+              finishedAt: t,
+            };
 
-          return result;
-        } finally {
-          uidLock.release();
-        }
-      });
+            const result: OkxKoruReconcileResult = {
+              job: maskJobForView(job),
+              position: maskPositionForView(latestLedger.position),
+              resolved: resolvedClean,
+              remoteEwyLong: extracted.ewyLong,
+              remoteKoruShort: extracted.koruShort,
+              pendingOrderCount: pending.orders.length,
+              pendingAlgoCount: pending.algos.length,
+              recommendedRepair,
+              message,
+            };
+
+            commitOrBlockLedger(() => {
+              store.transaction(() => {
+                store.saveLedgerState(latestLedger);
+                store.upsertJob(job);
+                store.saveTradeRequest({
+                  requestId,
+                  subject,
+                  operation: 'okx-reconcile',
+                  state: 'accepted',
+                  rejectionCode: null,
+                  referenceKind: 'job',
+                  referenceId: job.id,
+                  payloadHash,
+                  responseJson: JSON.stringify(result),
+                  acceptedAt: t,
+                });
+              });
+            }, '核单结果终态写盘失败');
+
+            return result;
+          } finally {
+            uidLock.release();
+          }
+        }),
+      );
     },
 
     async previewRepair(body: unknown, signal: AbortSignal): Promise<OkxKoruRepairPreview> {
@@ -4358,6 +5029,9 @@ export function createOkxKoruEngine(
       signal: AbortSignal,
     ): Promise<{ job: OkxKoruJob; position: OkxKoruPosition }> {
       return runIdempotent(requestId, subject, 'okx-repair', body, async payloadHash => {
+        if (engineStopping) {
+          throw new ContractError(409, 'engine_stopping', '引擎正在停机，拒绝发起残腿修复');
+        }
         const block = isLedgerBlocked();
         if (block.blocked) {
           throw new ContractError(409, 'ledger_blocked', `账本已锁定禁止修复下单：${block.reason ?? ''}`);
@@ -4377,9 +5051,25 @@ export function createOkxKoruEngine(
 
         const uidLock = await accounts.acquireUidLock(resolved.uid);
         const run = async (): Promise<{ job: OkxKoruJob; position: OkxKoruPosition }> => {
-          const settleController = new AbortController();
-          const settleSignal = anySignal([settleController.signal], settleTimeoutMs);
+          let jobActivated = false;
           try {
+            if (engineStopping) {
+              throw new ContractError(409, 'engine_stopping', '引擎正在停机，中止残腿修复');
+            }
+            if (activeJob !== null) {
+              throw new ContractError(409, 'job_in_progress', '已有在途任务执行中');
+            }
+            if (isLedgerBlocked().blocked) {
+              throw new ContractError(409, 'ledger_blocked', `账本已锁定禁止修复下单：${isLedgerBlocked().reason ?? ''}`);
+            }
+            // B-P2-4：持锁后复核 L205 跨模块冲突（hedge_fill 按 repair，reduce_residual 按 close）
+            const repairSym = pv.instId === OKX_EWY_INST_ID ? OKX_EWY_SYMBOL : OKX_KORU_SYMBOL;
+            const repairAction = pv.mode === 'hedge_fill' ? 'repair' : 'close';
+            const repairConflicts = options.checkOkxL205Conflict?.(resolved.uid, [repairSym], repairAction) ?? [];
+            if (repairConflicts.length > 0) {
+              throw new ContractError(409, 'l205_conflict', `L205 跨模块冲突阻断残腿修复：${repairConflicts.join('、')}`);
+            }
+
             const remote = await preflightRemoteState(resolved, signal, {
               allowRemotePosition: true,
               expectedUid: ledger.position.bindingUid,
@@ -4422,12 +5112,13 @@ export function createOkxKoruEngine(
                 referenceKind: 'job',
                 referenceId: job.id,
                 payloadHash,
-                responseJson: JSON.stringify({ job, position: store.getLedgerState().position }),
+                responseJson: JSON.stringify({ job: maskJobForView(job), position: maskPositionForView(store.getLedgerState().position) }),
                 acceptedAt: startTs,
               });
             });
 
             activeJob = job;
+            jobActivated = true;
             let remQty = pv.qty;
             const role: 'rh' | 'rr' = pv.mode === 'hedge_fill' ? 'rh' : 'rr';
 
@@ -4435,15 +5126,26 @@ export function createOkxKoruEngine(
               if (cmp(remQty, cached.specMinSz) < 0) break;
               if (attempt > 0) {
                 job.hedgeRetryCount++;
-                store.upsertJob(job);
+                commitOrBlockLedger(() => store.upsertJob(job), '残腿修复重试计数写盘失败');
               }
-              await refreshMarketInternal(settleSignal);
+              try {
+                await withPhaseSignal(settleTimeoutMs, sig => refreshMarketInternal(sig));
+              } catch (err) {
+                const pos = markJobAndPositionAttention(job, `残腿修复 ${pv.instId} 盘口刷新失败：${sanitizeErrorText(err)}`, 'repair-book');
+                const maskedJob = maskJobForView(job);
+                const maskedPos = maskPositionForView(pos);
+                try { store.updateTradeRequestResponse(requestId, JSON.stringify({ job: maskedJob, position: maskedPos })); } catch { /* ignore */ }
+                return { job: maskedJob, position: maskedPos };
+              }
+              const f = evaluateMarketFreshness(latestEwy, latestKoru, config, now());
               const leg = pv.instId === OKX_EWY_INST_ID ? latestEwy : latestKoru;
               const refPx = pv.side === 'buy' ? leg.bestAsk : leg.bestBid;
-              if (!refPx) {
-                const pos = markJobAndPositionAttention(job, `残腿修复 ${pv.instId} 盘口缺失`, 'repair-book');
-                try { store.updateTradeRequestResponse(requestId, JSON.stringify({ job, position: pos })); } catch { /* ignore */ }
-                return { job, position: pos };
+              if (!f.bookFresh || !refPx) {
+                const pos = markJobAndPositionAttention(job, `残腿修复 ${pv.instId} 盘口不新鲜或缺失：${f.staleReason ?? ''}`, 'repair-book');
+                const maskedJob = maskJobForView(job);
+                const maskedPos = maskPositionForView(pos);
+                try { store.updateTradeRequestResponse(requestId, JSON.stringify({ job: maskedJob, position: maskedPos })); } catch { /* ignore */ }
+                return { job: maskedJob, position: maskedPos };
               }
               const iocPx = computeIocLimitPx(pv.side, refPx, pv.slippageBp, cached.specTickSz);
               const res = await runSingleIocOrder({
@@ -4459,17 +5161,23 @@ export function createOkxKoruEngine(
                 reduceOnly: pv.reduceOnly,
                 px: iocPx,
                 sz: remQty,
-                settleSignal,
               });
               if (res.outcome === 'attention') {
+                if (memoryLedgerBlocked) {
+                  throw new ContractError(500, 'ledger_blocked', memoryLedgerBlockReason ?? res.reason);
+                }
                 const pos = markJobAndPositionAttention(job, res.reason, 'repair');
-                try { store.updateTradeRequestResponse(requestId, JSON.stringify({ job, position: pos })); } catch { /* ignore */ }
-                return { job, position: pos };
+                const maskedJob = maskJobForView(job);
+                const maskedPos = maskPositionForView(pos);
+                try { store.updateTradeRequestResponse(requestId, JSON.stringify({ job: maskedJob, position: maskedPos })); } catch { /* ignore */ }
+                return { job: maskedJob, position: maskedPos };
               }
               if (res.outcome === 'rejected' || res.outcome === 'not_sent') {
                 const pos = markJobAndPositionAttention(job, `残腿修复单被拒/未发出：${res.message}`, 'repair-rejected');
-                try { store.updateTradeRequestResponse(requestId, JSON.stringify({ job, position: pos })); } catch { /* ignore */ }
-                return { job, position: pos };
+                const maskedJob = maskJobForView(job);
+                const maskedPos = maskPositionForView(pos);
+                try { store.updateTradeRequestResponse(requestId, JSON.stringify({ job: maskedJob, position: maskedPos })); } catch { /* ignore */ }
+                return { job: maskedJob, position: maskedPos };
               }
               if (!isZero(res.filledSz)) {
                 remQty = cmp(remQty, res.filledSz) > 0 ? sub(remQty, res.filledSz) : '0';
@@ -4482,13 +5190,35 @@ export function createOkxKoruEngine(
                 `残腿修复重试 ${MAX_HEDGE_RETRIES} 次后仍有 ${remQty} 未成交`,
                 'repair-exhausted',
               );
-              try { store.updateTradeRequestResponse(requestId, JSON.stringify({ job, position: pos })); } catch { /* ignore */ }
-              return { job, position: pos };
+              const maskedJob = maskJobForView(job);
+              const maskedPos = maskPositionForView(pos);
+              try { store.updateTradeRequestResponse(requestId, JSON.stringify({ job: maskedJob, position: maskedPos })); } catch { /* ignore */ }
+              return { job: maskedJob, position: maskedPos };
             }
 
-            // 修复后重读远端实仓并收敛持仓状态
-            const afterPosList = await client.readPositions(resolved.credentials, posMode, settleSignal);
+            // B-P2-1：修复后重读远端实仓加 try/catch 并校验无逐仓/反向仓，异常或违规立即转 attention
+            let afterPosList: OkxRemotePosition[];
+            try {
+              afterPosList = await withPhaseSignal(settleTimeoutMs, sig =>
+                client.readPositions(resolved.credentials, posMode, sig),
+              );
+            } catch (err) {
+              const pos = markJobAndPositionAttention(job, `残腿修复成交后重读远端持仓失败：${sanitizeErrorText(err)}`, 'repair-read-pos');
+              const maskedJob = maskJobForView(job);
+              const maskedPos = maskPositionForView(pos);
+              try { store.updateTradeRequestResponse(requestId, JSON.stringify({ job: maskedJob, position: maskedPos })); } catch { /* ignore */ }
+              return { job: maskedJob, position: maskedPos };
+            }
             const after = extractRemoteLegQuantities(afterPosList);
+            if (after.hasIsolated || !isZero(after.ewyShort) || !isZero(after.koruLong)) {
+              const issue = after.hasIsolated ? '存在逐仓（isolated）持仓' : '存在反向持仓（EWY 空或 KORU 多）';
+              const pos = markJobAndPositionAttention(job, `残腿修复成交后远端仓位异常（${issue}），转人工核对`, 'repair-pos-invalid');
+              const maskedJob = maskJobForView(job);
+              const maskedPos = maskPositionForView(pos);
+              try { store.updateTradeRequestResponse(requestId, JSON.stringify({ job: maskedJob, position: maskedPos })); } catch { /* ignore */ }
+              return { job: maskedJob, position: maskedPos };
+            }
+
             const curLedger = store.getLedgerState();
             const endTs = now();
             curLedger.position.ewyQty = after.ewyLong;
@@ -4509,7 +5239,7 @@ export function createOkxKoruEngine(
             } else {
               curLedger.position.status = 'open';
               curLedger.position.bindingUid = resolved.uid;
-              curLedger.position.accountSource = config.accountSource;
+              curLedger.position.accountSource = resolved.source;
               curLedger.position.posMode = posMode;
               curLedger.position.attentionReason = null;
               curLedger.position.openedAt = curLedger.position.openedAt ?? endTs;
@@ -4527,11 +5257,15 @@ export function createOkxKoruEngine(
             job.updatedAt = endTs;
             job.summary = `残腿修复完成：远端 EWY 多=${after.ewyLong}，KORU 空=${after.koruShort}，状态恢复为 ${curLedger.position.status}`;
 
-            store.transaction(() => {
-              store.upsertJob(job);
-              store.saveLedgerState(curLedger);
-              store.updateTradeRequestResponse(requestId, JSON.stringify({ job, position: curLedger.position }));
-            });
+            const maskedJob = maskJobForView(job);
+            const maskedPos = maskPositionForView(curLedger.position);
+            commitOrBlockLedger(() => {
+              store.transaction(() => {
+                store.upsertJob(job);
+                store.saveLedgerState(curLedger);
+                store.updateTradeRequestResponse(requestId, JSON.stringify({ job: maskedJob, position: maskedPos }));
+              });
+            }, '残腿修复完成终态写盘失败');
 
             emitAlert(
               `okx-koru-repair:${job.id}`,
@@ -4540,10 +5274,11 @@ export function createOkxKoruEngine(
               `【除息 OKX 原生残腿修复】${job.summary}`,
             );
 
-            return { job, position: curLedger.position };
+            return { job: maskedJob, position: maskedPos };
           } finally {
-            settleController.abort();
-            activeJob = null;
+            if (jobActivated) {
+              activeJob = null;
+            }
             uidLock.release();
           }
         };
@@ -4558,202 +5293,215 @@ export function createOkxKoruEngine(
       subject: string,
       signal: AbortSignal,
     ): Promise<OkxKoruHandoffResult> {
-      return runIdempotent(requestId, subject, 'okx-handoff', body, async payloadHash => {
-        if (activeJob !== null) {
-          throw new ContractError(409, 'job_in_progress', '存在正在运行的任务，无法执行人工交接');
-        }
-        if (!isObject(body) || (body.mode !== 'flat_confirm' && body.mode !== 'sync_remote')) {
-          throw new ContractError(400, 'invalid_handoff_mode', 'mode 须为 flat_confirm 或 sync_remote');
-        }
-        const mode: 'flat_confirm' | 'sync_remote' = body.mode;
+      return await trackTask(
+        runIdempotent(requestId, subject, 'okx-handoff', body, async payloadHash => {
+          if (activeJob !== null) {
+            throw new ContractError(409, 'job_in_progress', '存在正在运行的任务，无法执行人工交接');
+          }
+          if (!isObject(body) || (body.mode !== 'flat_confirm' && body.mode !== 'sync_remote')) {
+            throw new ContractError(400, 'invalid_handoff_mode', 'mode 须为 flat_confirm 或 sync_remote');
+          }
+          if (body.note !== undefined && body.note !== null && typeof body.note !== 'string') {
+            throw new ContractError(400, 'invalid_body', 'note 须为字符串');
+          }
+          const mode: 'flat_confirm' | 'sync_remote' = body.mode;
+          // F-P2-4：清洗可选交接审计备注（去控制字符、trim、限 200 字）
+          const cleanNote = typeof body.note === 'string'
+            ? body.note.replace(/[\x00-\x1f\x7f]/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 200)
+            : '';
+          const noteSuffix = cleanNote ? `；备注：${cleanNote}` : '';
 
-        const config = store.getConfig();
-        const resolved = accounts.resolve(config.accountSource);
-        const uidLock = await accounts.acquireUidLock(resolved.uid);
+          const config = store.getConfig();
+          const resolved = accounts.resolve(config.accountSource);
+          const uidLock = await accounts.acquireUidLock(resolved.uid);
 
-        try {
-          const acctCfg = await client.readAccountConfig(resolved.credentials, signal);
-          if (acctCfg.uid !== resolved.uid) {
-            throw new ContractError(409, 'uid_mismatch', 'OKX 返回 UID 与当前配置账户不一致');
-          }
-          latestPosMode = acctCfg.posMode;
+          try {
+            const acctCfg = await client.readAccountConfig(resolved.credentials, signal);
+            if (acctCfg.uid !== resolved.uid) {
+              throw new ContractError(409, 'uid_mismatch', 'OKX 返回 UID 与当前配置账户不一致');
+            }
+            // B-P1-5：严格核对本地持仓与未决任务归属 UID，禁止跨账户交接核销
+            assertOwnershipMatchesUid(acctCfg.uid);
+            latestPosMode = acctCfg.posMode;
 
-          // L233：第 1 次独立远端核查（0 活动挂单 + 0 条件单）
-          const pending1 = await client.readPendingOrders(resolved.credentials, signal);
-          if (pending1.orders.length > 0 || pending1.algos.length > 0) {
-            throw new ContractError(
-              409,
-              'handoff_open_orders',
-              `L233 第 1 次独立核查发现远端仍有活动挂单（${pending1.orders.length}）或条件单（${pending1.algos.length}），拒绝人工交接`,
-            );
-          }
-          const pos1 = extractRemoteLegQuantities(await client.readPositions(resolved.credentials, acctCfg.posMode, signal));
-          if (pos1.hasIsolated) {
-            throw new ContractError(409, 'isolated_position_exists', '第 1 次核查发现逐仓持仓，拒绝交接');
-          }
-          if (!isZero(pos1.ewyShort) || !isZero(pos1.koruLong)) {
-            throw new ContractError(409, 'remote_position_mismatch', '第 1 次核查发现反向持仓（EWY 空或 KORU 多），拒绝交接');
-          }
-          if (mode === 'flat_confirm' && (!isZero(pos1.ewyLong) || !isZero(pos1.koruShort))) {
-            throw new ContractError(
-              409,
-              'handoff_position_not_flat',
-              `L233 第 1 次独立核查发现远端仍有持仓（EWY 多=${pos1.ewyLong}，KORU 空=${pos1.koruShort}），禁止全平交接`,
-            );
-          }
+            // L233：第 1 次独立远端核查（0 活动挂单 + 0 条件单）
+            const pending1 = await client.readPendingOrders(resolved.credentials, signal);
+            if (pending1.orders.length > 0 || pending1.algos.length > 0) {
+              throw new ContractError(
+                409,
+                'handoff_open_orders',
+                `L233 第 1 次独立核查发现远端仍有活动挂单（${pending1.orders.length}）或条件单（${pending1.algos.length}），拒绝人工交接`,
+              );
+            }
+            const pos1 = extractRemoteLegQuantities(await client.readPositions(resolved.credentials, acctCfg.posMode, signal));
+            if (pos1.hasIsolated) {
+              throw new ContractError(409, 'isolated_position_exists', '第 1 次核查发现逐仓持仓，拒绝交接');
+            }
+            if (!isZero(pos1.ewyShort) || !isZero(pos1.koruLong)) {
+              throw new ContractError(409, 'remote_position_mismatch', '第 1 次核查发现反向持仓（EWY 空或 KORU 多），拒绝交接');
+            }
+            if (mode === 'flat_confirm' && (!isZero(pos1.ewyLong) || !isZero(pos1.koruShort))) {
+              throw new ContractError(
+                409,
+                'handoff_position_not_flat',
+                `L233 第 1 次独立核查发现远端仍有持仓（EWY 多=${pos1.ewyLong}，KORU 空=${pos1.koruShort}），禁止全平交接`,
+              );
+            }
 
-          // 强制等待 >= handoffReadGapMs（默认 3 秒）后再做第 2 次独立核查
-          await sleep(handoffReadGapMs, signal);
-          if (signal.aborted) {
-            throw new ContractError(499, 'aborted', '人工交接等待期间请求已取消');
-          }
+            // 强制等待 >= handoffReadGapMs（默认 3 秒）后再做第 2 次独立核查
+            await sleep(handoffReadGapMs, signal);
+            if (signal.aborted) {
+              throw new ContractError(499, 'aborted', '人工交接等待期间请求已取消');
+            }
 
-          // L233：第 2 次独立远端核查
-          const pending2 = await client.readPendingOrders(resolved.credentials, signal);
-          if (pending2.orders.length > 0 || pending2.algos.length > 0) {
-            throw new ContractError(
-              409,
-              'handoff_open_orders',
-              `L233 第 2 次独立核查发现远端仍有活动挂单（${pending2.orders.length}）或条件单（${pending2.algos.length}），拒绝人工交接`,
-            );
-          }
-          const pos2 = extractRemoteLegQuantities(await client.readPositions(resolved.credentials, acctCfg.posMode, signal));
-          if (pos2.hasIsolated) {
-            throw new ContractError(409, 'isolated_position_exists', '第 2 次核查发现逐仓持仓，拒绝交接');
-          }
-          if (!isZero(pos2.ewyShort) || !isZero(pos2.koruLong)) {
-            throw new ContractError(409, 'remote_position_mismatch', '第 2 次核查发现反向持仓，拒绝交接');
-          }
-          if (cmp(pos1.ewyLong, pos2.ewyLong) !== 0 || cmp(pos1.koruShort, pos2.koruShort) !== 0) {
-            throw new ContractError(
-              409,
-              'handoff_position_changed',
-              'L233 两次独立核查期间远端持仓发生变化，拒绝交接，请稍后重试',
-            );
-          }
-          if (mode === 'flat_confirm' && (!isZero(pos2.ewyLong) || !isZero(pos2.koruShort))) {
-            throw new ContractError(
-              409,
-              'handoff_position_not_flat',
-              `L233 第 2 次独立核查发现远端仍有持仓（EWY 多=${pos2.ewyLong}，KORU 空=${pos2.koruShort}），禁止全平交接`,
-            );
-          }
+            // L233：第 2 次独立远端核查
+            const pending2 = await client.readPendingOrders(resolved.credentials, signal);
+            if (pending2.orders.length > 0 || pending2.algos.length > 0) {
+              throw new ContractError(
+                409,
+                'handoff_open_orders',
+                `L233 第 2 次独立核查发现远端仍有活动挂单（${pending2.orders.length}）或条件单（${pending2.algos.length}），拒绝人工交接`,
+              );
+            }
+            const pos2 = extractRemoteLegQuantities(await client.readPositions(resolved.credentials, acctCfg.posMode, signal));
+            if (pos2.hasIsolated) {
+              throw new ContractError(409, 'isolated_position_exists', '第 2 次核查发现逐仓持仓，拒绝交接');
+            }
+            if (!isZero(pos2.ewyShort) || !isZero(pos2.koruLong)) {
+              throw new ContractError(409, 'remote_position_mismatch', '第 2 次核查发现反向持仓，拒绝交接');
+            }
+            if (cmp(pos1.ewyLong, pos2.ewyLong) !== 0 || cmp(pos1.koruShort, pos2.koruShort) !== 0) {
+              throw new ContractError(
+                409,
+                'handoff_position_changed',
+                'L233 两次独立核查期间远端持仓发生变化，拒绝交接，请稍后重试',
+              );
+            }
+            if (mode === 'flat_confirm' && (!isZero(pos2.ewyLong) || !isZero(pos2.koruShort))) {
+              throw new ContractError(
+                409,
+                'handoff_position_not_flat',
+                `L233 第 2 次独立核查发现远端仍有持仓（EWY 多=${pos2.ewyLong}，KORU 空=${pos2.koruShort}），禁止全平交接`,
+              );
+            }
 
-          const t = now();
-          const jobHex14 = randomBytes(7).toString('hex');
-          const message = mode === 'flat_confirm'
-            ? 'L233 两次独立核查均确认 0 挂单 0 条件单且双腿归零，已完成全平人工交接'
-            : `L233 两次独立核查均确认 0 挂单 0 条件单，已将本地台账同步为远端实仓（EWY 多=${pos2.ewyLong}，KORU 空=${pos2.koruShort}）`;
+            const t = now();
+            const jobHex14 = randomBytes(7).toString('hex');
+            const baseMessage = mode === 'flat_confirm'
+              ? 'L233 两次独立核查均确认 0 挂单 0 条件单且双腿归零，已完成全平人工交接'
+              : `L233 两次独立核查均确认 0 挂单 0 条件单，已将本地台账同步为远端实仓（EWY 多=${pos2.ewyLong}，KORU 空=${pos2.koruShort}）`;
+            const message = `${baseMessage}${noteSuffix}`;
 
-          const job: OkxKoruJob = {
-            id: `okj-${jobHex14}`,
-            requestId,
-            action: 'handoff',
-            status: 'completed',
-            bindingUid: resolved.uid,
-            totalTargetEwyQty: '0',
-            completedEwyQty: '0',
-            completedKoruQty: '0',
-            plannedSlices: 0,
-            completedSlices: 0,
-            repostCount: 0,
-            hedgeRetryCount: 0,
-            stopRequested: false,
-            stopReason: null,
-            errorMessage: null,
-            summary: message,
-            orders: [],
-            createdAt: t,
-            updatedAt: t,
-            finishedAt: t,
-          };
+            const job: OkxKoruJob = {
+              id: `okj-${jobHex14}`,
+              requestId,
+              action: 'handoff',
+              status: 'completed',
+              bindingUid: resolved.uid,
+              totalTargetEwyQty: '0',
+              completedEwyQty: '0',
+              completedKoruQty: '0',
+              plannedSlices: 0,
+              completedSlices: 0,
+              repostCount: 0,
+              hedgeRetryCount: 0,
+              stopRequested: false,
+              stopReason: null,
+              errorMessage: null,
+              summary: message,
+              orders: [],
+              createdAt: t,
+              updatedAt: t,
+              finishedAt: t,
+            };
 
-          const ledger = store.getLedgerState();
-          ledger.settledOrderBarriers = {};
-          ledger.ledgerBlocked = false;
-          ledger.ledgerBlockReason = null;
+            const ledger = store.getLedgerState();
+            ledger.settledOrderBarriers = {};
+            ledger.ledgerBlocked = false;
+            ledger.ledgerBlockReason = null;
 
-          if (mode === 'flat_confirm' || (isZero(pos2.ewyLong) && isZero(pos2.koruShort))) {
-            ledger.position.status = 'flat';
-            ledger.position.ewyQty = '0';
-            ledger.position.ewyAvgPx = null;
-            ledger.position.koruQty = '0';
-            ledger.position.koruAvgPx = null;
-            ledger.position.initialEwyNotionalUsd = 0;
-            ledger.position.bindingUid = null;
-            ledger.position.accountSource = null;
-            ledger.position.posMode = null;
-            ledger.position.attentionReason = null;
-            ledger.position.closedAt = t;
-          } else {
-            ledger.position.status = 'open';
-            ledger.position.ewyQty = pos2.ewyLong;
-            ledger.position.ewyAvgPx = pos2.ewyLongPos?.avgPx ?? ledger.position.ewyAvgPx;
-            ledger.position.koruQty = pos2.koruShort;
-            ledger.position.koruAvgPx = pos2.koruShortPos?.avgPx ?? ledger.position.koruAvgPx;
-            ledger.position.bindingUid = resolved.uid;
-            ledger.position.accountSource = config.accountSource;
-            ledger.position.posMode = acctCfg.posMode;
-            ledger.position.attentionReason = null;
-            ledger.position.openedAt = ledger.position.openedAt ?? t;
-            ledger.position.closedAt = null;
-            if (ledger.position.initialEwyNotionalUsd <= 0) {
-              const refPx = latestEwy.indexPrice ?? pos2.ewyLongPos?.avgPx ?? pos2.ewyLongPos?.markPx;
-              if (refPx) {
-                ledger.position.initialEwyNotionalUsd = round2(Number(pos2.ewyLong) * Number(refPx));
+            if (mode === 'flat_confirm' || (isZero(pos2.ewyLong) && isZero(pos2.koruShort))) {
+              ledger.position.status = 'flat';
+              ledger.position.ewyQty = '0';
+              ledger.position.ewyAvgPx = null;
+              ledger.position.koruQty = '0';
+              ledger.position.koruAvgPx = null;
+              ledger.position.initialEwyNotionalUsd = 0;
+              ledger.position.bindingUid = null;
+              ledger.position.accountSource = null;
+              ledger.position.posMode = null;
+              ledger.position.attentionReason = null;
+              ledger.position.closedAt = t;
+            } else {
+              ledger.position.status = 'open';
+              ledger.position.ewyQty = pos2.ewyLong;
+              ledger.position.ewyAvgPx = pos2.ewyLongPos?.avgPx ?? ledger.position.ewyAvgPx;
+              ledger.position.koruQty = pos2.koruShort;
+              ledger.position.koruAvgPx = pos2.koruShortPos?.avgPx ?? ledger.position.koruAvgPx;
+              ledger.position.bindingUid = resolved.uid;
+              ledger.position.accountSource = resolved.source;
+              ledger.position.posMode = acctCfg.posMode;
+              ledger.position.attentionReason = null;
+              ledger.position.openedAt = ledger.position.openedAt ?? t;
+              ledger.position.closedAt = null;
+              if (ledger.position.initialEwyNotionalUsd <= 0) {
+                const refPx = latestEwy.indexPrice ?? pos2.ewyLongPos?.avgPx ?? pos2.ewyLongPos?.markPx;
+                if (refPx) {
+                  ledger.position.initialEwyNotionalUsd = round2(Number(pos2.ewyLong) * Number(refPx));
+                }
               }
             }
-          }
-          ledger.position.revision++;
-          ledger.position.updatedAt = t;
-          ledger.updatedAt = t;
+            ledger.position.revision++;
+            ledger.position.updatedAt = t;
+            ledger.updatedAt = t;
 
-          const unresolvedOrders = store.listUnresolvedOrders();
-          const result: OkxKoruHandoffResult = {
-            job,
-            position: ledger.position,
-            mode,
-            message,
-          };
+            const unresolvedOrders = store.listUnresolvedOrders();
+            const result: OkxKoruHandoffResult = {
+              job: maskJobForView(job),
+              position: maskPositionForView(ledger.position),
+              mode,
+              message,
+            };
 
-          store.transaction(() => {
-            for (const o of unresolvedOrders) {
-              o.status = o.status === 'prepared' ? 'not_sent' : 'canceled';
-              o.errorMessage = `L233 人工双读交接结清（${mode}）`;
-              o.updatedAt = t;
-              store.recordOrderProgress(o);
-            }
-            store.saveLedgerState(ledger);
-            store.upsertJob(job);
-            store.saveTradeRequest({
-              requestId,
-              subject,
-              operation: 'okx-handoff',
-              state: 'accepted',
-              rejectionCode: null,
-              referenceKind: 'job',
-              referenceId: job.id,
-              payloadHash,
-              responseJson: JSON.stringify(result),
-              acceptedAt: t,
+            store.transaction(() => {
+              for (const o of unresolvedOrders) {
+                o.status = o.status === 'prepared' ? 'not_sent' : 'canceled';
+                o.errorMessage = `L233 人工双读交接结清（${mode}）`;
+                o.updatedAt = t;
+                store.recordOrderProgress(o);
+              }
+              store.saveLedgerState(ledger);
+              store.upsertJob(job);
+              store.saveTradeRequest({
+                requestId,
+                subject,
+                operation: 'okx-handoff',
+                state: 'accepted',
+                rejectionCode: null,
+                referenceKind: 'job',
+                referenceId: job.id,
+                payloadHash,
+                responseJson: JSON.stringify(result),
+                acceptedAt: t,
+              });
             });
-          });
 
-          memoryLedgerBlocked = false;
-          memoryLedgerBlockReason = null;
+            memoryLedgerBlocked = false;
+            memoryLedgerBlockReason = null;
 
-          emitAlert(
-            `okx-koru-handoff:${job.id}`,
-            'exdiv-arb-progress',
-            `okx-koru:handoff:${job.id}`,
-            `【除息 OKX 原生人工交接】${message}`,
-          );
+            emitAlert(
+              `okx-koru-handoff:${job.id}`,
+              'exdiv-arb-progress',
+              `okx-koru:handoff:${job.id}`,
+              `【除息 OKX 原生人工交接】${message}`,
+            );
 
-          return result;
-        } finally {
-          uidLock.release();
-        }
-      });
+            return result;
+          } finally {
+            uidLock.release();
+          }
+        }),
+      );
     },
 
     tradeRequest(requestId: string, subject: string): OkxKoruTradeRequestRecord | null {

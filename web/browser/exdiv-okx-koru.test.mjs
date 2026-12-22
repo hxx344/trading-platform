@@ -53,7 +53,7 @@ function createStubBackend(initialNow) {
   let position = {
     status: 'flat',
     revision: 1,
-    bindingUid: '8800112233',
+    bindingUid: '8800…2233',
     accountSource: 'dedicated',
     posMode: 'one-way',
     ewyQty: '0',
@@ -68,6 +68,7 @@ function createStubBackend(initialNow) {
     closedAt: null,
     updatedAt: now,
   };
+  let activeJob = null;
   let recentJobs = [];
   let rebalanceState = {
     lastAutoNyDate: null,
@@ -241,7 +242,7 @@ function createStubBackend(initialNow) {
         },
       },
       position,
-      activeJob: null,
+      activeJob,
       recentJobs,
       rebalanceState,
       l205BusySymbols: [],
@@ -264,7 +265,7 @@ function createStubBackend(initialNow) {
         requestId,
         action: 'open',
         status: 'completed',
-        bindingUid: '8800112233',
+        bindingUid: '8800…2233',
         totalTargetEwyQty: '120',
         completedEwyQty: '120',
         completedKoruQty: '80',
@@ -333,7 +334,7 @@ function createStubBackend(initialNow) {
         requestId,
         action: 'rebalance',
         status: 'completed',
-        bindingUid: '8800112233',
+        bindingUid: '8800…2233',
         totalTargetEwyQty: '12',
         completedEwyQty: '12',
         completedKoruQty: '0',
@@ -392,7 +393,7 @@ function createStubBackend(initialNow) {
         requestId,
         action: 'close',
         status: 'completed',
-        bindingUid: '8800112233',
+        bindingUid: '8800…2233',
         totalTargetEwyQty: '132',
         completedEwyQty: '132',
         completedKoruQty: '80',
@@ -456,7 +457,7 @@ function createStubBackend(initialNow) {
         requestId,
         action: 'reconcile',
         status: 'completed',
-        bindingUid: '8800112233',
+        bindingUid: '8800…2233',
         totalTargetEwyQty: '0',
         completedEwyQty: '0',
         completedKoruQty: '0',
@@ -492,7 +493,7 @@ function createStubBackend(initialNow) {
         requestId,
         action: 'repair_hedge',
         status: 'completed',
-        bindingUid: '8800112233',
+        bindingUid: '8800…2233',
         totalTargetEwyQty: '0',
         completedEwyQty: '0',
         completedKoruQty: '40',
@@ -529,7 +530,7 @@ function createStubBackend(initialNow) {
         requestId,
         action: 'handoff',
         status: 'completed',
-        bindingUid: '8800112233',
+        bindingUid: '8800…2233',
         totalTargetEwyQty: '0',
         completedEwyQty: '0',
         completedKoruQty: '0',
@@ -556,6 +557,75 @@ function createStubBackend(initialNow) {
       recentJobs = [job, ...recentJobs];
       return { job, position, mode, message: 'L233 双读验证通过，人工交接完成' };
     },
+    startRunningOpen(requestId) {
+      now = Date.now();
+      activeJob = {
+        id: 'job-open-running',
+        requestId,
+        action: 'open',
+        status: 'running',
+        bindingUid: '8800…2233',
+        totalTargetEwyQty: '120',
+        completedEwyQty: '60',
+        completedKoruQty: '40',
+        plannedSlices: 2,
+        completedSlices: 1,
+        repostCount: 0,
+        hedgeRetryCount: 0,
+        stopRequested: false,
+        stopReason: null,
+        errorMessage: null,
+        summary: '分批开仓执行中（1/2 批）',
+        orders: [],
+        createdAt: now,
+        updatedAt: now,
+        finishedAt: null,
+      };
+      return activeJob;
+    },
+    requestStop(jobId) {
+      now = Date.now();
+      if (activeJob && activeJob.id === jobId) {
+        activeJob = {
+          ...activeJob,
+          status: 'stopping',
+          stopRequested: true,
+          stopReason: '人工请求停止续批（当前对冲收敛即停）',
+          updatedAt: now,
+        };
+      }
+      return { job: activeJob, position };
+    },
+    finishStoppedOpen(requestId) {
+      now = Date.now();
+      const job = {
+        ...(activeJob ?? {
+          id: 'job-open-running',
+          action: 'open',
+          bindingUid: '8800…2233',
+          totalTargetEwyQty: '120',
+          completedEwyQty: '0',
+          completedKoruQty: '0',
+          plannedSlices: 2,
+          completedSlices: 0,
+          repostCount: 0,
+          hedgeRetryCount: 0,
+          errorMessage: null,
+          orders: [],
+          createdAt: now,
+        }),
+        requestId,
+        status: 'stopped',
+        stopRequested: true,
+        stopReason: '人工请求停止续批（当前对冲收敛即停）',
+        summary: '分批开仓已按停止指令安全停批',
+        updatedAt: now,
+        finishedAt: now,
+      };
+      activeJob = null;
+      recentJobs = [job, ...recentJobs];
+      return { job, position };
+    },
   };
 }
 
@@ -571,14 +641,28 @@ test('OKX 原生 1:3 页签：1280px/390px 零报错/CSP/溢出、隐藏 CrossDe
     const page = await openPage(t, browser, site, size);
     const consoleErrors = [];
     const failedResponses = [];
+    let expectIntentional409 = false;
     page.on('console', msg => {
-      if (msg.type() === 'error') consoleErrors.push(msg.text());
+      if (msg.type() === 'error') {
+        if (expectIntentional409 && /status of 409/.test(msg.text())) return;
+        consoleErrors.push(msg.text());
+      }
     });
     page.on('response', res => {
-      if (res.status() >= 400) failedResponses.push(`${res.status()} ${res.url()}`);
+      if (res.status() >= 400) {
+        if (expectIntentional409 && res.status() === 409 && /\/exdiv-arb\/okx-koru\/handoff$/.test(new URL(res.url()).pathname)) {
+          return;
+        }
+        failedResponses.push(`${res.status()} ${res.url()}`);
+      }
     });
 
     const recordedWrites = [];
+    const previewCloseBodies = [];
+    const rejectedRequestIds = new Set();
+    let holdNextOpen = false;
+    let releaseHeldOpen = null;
+    let failNextHandoff409 = false;
 
     await page.route('**/api/shell', route => json(route, {
       generation: 1,
@@ -611,11 +695,22 @@ test('OKX 原生 1:3 页签：1280px/390px 零报错/CSP/溢出、隐藏 CrossDe
     }));
     await page.route(/\/api\/trade-requests\/v1\/status(?:\?|$)/, route => {
       const url = new URL(route.request().url());
+      const reqId = url.searchParams.get('requestId') ?? '';
+      if (rejectedRequestIds.has(reqId)) {
+        return json(route, {
+          version: 1,
+          domain: url.searchParams.get('domain') ?? 'exdiv-arb',
+          operation: url.searchParams.get('operation') ?? 'okx-handoff',
+          requestId: reqId,
+          state: 'rejected',
+          code: 'precondition_failed',
+        });
+      }
       return json(route, {
         version: 1,
         domain: url.searchParams.get('domain') ?? 'exdiv-arb',
         operation: url.searchParams.get('operation') ?? 'okx-open',
-        requestId: url.searchParams.get('requestId') ?? '',
+        requestId: reqId,
         state: 'unknown',
       });
     });
@@ -662,10 +757,22 @@ test('OKX 原生 1:3 页签：1280px/390px 零报错/CSP/溢出、隐藏 CrossDe
         warnings: [],
       });
     });
-    await page.route(/\/api\/(?:trade-requests\/v1\/write\/)?exdiv-arb\/okx-koru\/open$/, route => {
+    await page.route(/\/api\/(?:trade-requests\/v1\/write\/)?exdiv-arb\/okx-koru\/open$/, async route => {
       const body = route.request().postDataJSON();
+      if (holdNextOpen) {
+        holdNextOpen = false;
+        recordedWrites.push({ op: 'open-held', body });
+        stub.startRunningOpen(body.requestId);
+        await new Promise(resolve => { releaseHeldOpen = resolve; });
+        return json(route, stub.finishStoppedOpen(body.requestId));
+      }
       recordedWrites.push({ op: 'open', body });
       return json(route, stub.executeOpen(body.requestId));
+    });
+    await page.route(/\/api\/(?:trade-requests\/v1\/write\/)?exdiv-arb\/okx-koru\/stop$/, route => {
+      const body = route.request().postDataJSON();
+      recordedWrites.push({ op: 'stop', body });
+      return json(route, stub.requestStop(body.jobId));
     });
     await page.route(/\/api\/exdiv-arb\/okx-koru\/preview\/rebalance$/, route => {
       const s = stub.stateView();
@@ -696,6 +803,7 @@ test('OKX 原生 1:3 页签：1280px/390px 零报错/CSP/溢出、隐藏 CrossDe
       return json(route, stub.executeRebalance(body.requestId));
     });
     await page.route(/\/api\/exdiv-arb\/okx-koru\/preview\/close$/, route => {
+      previewCloseBodies.push(route.request().postDataJSON());
       const s = stub.stateView();
       return json(route, {
         previewId: 'prev-close-1',
@@ -758,13 +866,29 @@ test('OKX 原生 1:3 页签：1280px/390px 零报错/CSP/溢出、隐藏 CrossDe
     });
     await page.route(/\/api\/(?:trade-requests\/v1\/write\/)?exdiv-arb\/okx-koru\/handoff$/, route => {
       const body = route.request().postDataJSON();
+      if (failNextHandoff409) {
+        failNextHandoff409 = false;
+        rejectedRequestIds.add(body.requestId);
+        recordedWrites.push({ op: 'handoff-409', body });
+        return json(route, {
+          code: 'handoff_open_orders',
+          message: 'L233 第 1 次独立核查发现远端仍有活动挂单',
+        }, 409);
+      }
       recordedWrites.push({ op: 'handoff', body });
       return json(route, stub.executeHandoff(body.requestId, body.mode));
     });
 
     const assertNoOverflow = async (stage) => {
-      const overflow = await page.evaluate(() => document.documentElement.scrollWidth > document.documentElement.clientWidth);
+      const { overflow, inlineStyles } = await page.evaluate(() => ({
+        overflow: document.documentElement.scrollWidth > document.documentElement.clientWidth,
+        // Playwright fullPage 截图为隐藏光标会临时设空 style="" 留在 <input> 上，仅校验非空内联样式。
+        inlineStyles: [...document.querySelectorAll('[style]')]
+          .filter(el => (el.getAttribute('style') ?? '').trim().length > 0)
+          .map(el => `${el.tagName.toLowerCase()}.${el.className || ''}[style=${el.getAttribute('style')}]`),
+      }));
       assert.equal(overflow, false, `${size.width}px 在「${stage}」不得出现横向溢出`);
+      assert.equal(inlineStyles.length, 0, `${size.width}px 在「${stage}」不得存在任何内联 [style] 属性: ${inlineStyles.slice(0, 5).join('; ')}`);
     };
 
     // 1. 进入 #/exdiv-arb/okx-koru，确认隐藏 CrossDesk 且 9 大核心区块全部就位
@@ -829,14 +953,41 @@ test('OKX 原生 1:3 页签：1280px/390px 零报错/CSP/溢出、隐藏 CrossDe
     await page.locator('dialog.tp-dialog').getByRole('button', { name: '确认执行调仓' }).click();
     await page.getByTestId('okx-close-panel').getByText('132 股').waitFor();
 
-    // 5. 预演并确认一键全平
-    await page.getByTestId('okx-close-panel').getByRole('button', { name: '一键全平（预演）' }).click();
+    // 5. F-P1-3：先切换平仓模式为 ratio，再点击「一键全平（预演）」必须成功弹出全平预览（不得静默丢弃），并确认完成全平
+    const closePanel = page.getByTestId('okx-close-panel');
+    await closePanel.getByLabel('退出方式').selectOption('ratio');
+    await closePanel.getByLabel('平仓比例（%，0.01–100）').waitFor();
+    await closePanel.getByRole('button', { name: '一键全平（预演）' }).click();
     await page.getByTestId('okx-close-preview').waitFor();
+    await page.getByTestId('okx-close-preview').getByText(/一键全平/).waitFor();
+    assert.equal(previewCloseBodies.at(-1)?.fullClose, true, `${size.width}px ratio 模式下点「一键全平（预演）」须发出 fullClose=true`);
     await page.getByTestId('okx-close-preview').getByRole('button', { name: '确认只减平仓' }).click();
     await page.locator('dialog.tp-dialog').getByRole('button', { name: '确认只减平仓' }).click();
-    await page.getByTestId('okx-close-panel').getByText('空仓', { exact: true }).waitFor();
+    await closePanel.getByText('空仓', { exact: true }).waitFor();
+    await assertNoOverflow('一键全平完成');
 
-    // 6. 故障恢复场景（模拟 attention）：原号核单 -> 残腿限价补齐 -> L233 人工交接
+    // 5b. F-P1-2：模拟挂起中的分批开仓请求期间，「停止续批」按钮仍可点击并成功发出 okx-stop
+    holdNextOpen = true;
+    await page.getByTestId('okx-open-panel').getByRole('button', { name: '预演开仓' }).click();
+    await page.getByTestId('okx-open-preview').waitFor();
+    await page.getByTestId('okx-open-preview').getByRole('button', { name: '确认提交开仓' }).click();
+    await page.locator('dialog.tp-dialog').getByRole('button', { name: '确认实盘开仓' }).click();
+
+    const activeJobBox = page.getByTestId('okx-active-job');
+    await activeJobBox.waitFor({ timeout: 10_000 });
+    const stopBtn = activeJobBox.getByRole('button', { name: /停止续批/ });
+    assert.equal(await stopBtn.isDisabled(), false, `${size.width}px 挂起开仓请求期间「停止续批」按钮不得被共享 busy 锁禁用`);
+    await stopBtn.click();
+    await page.getByText(/已发送停止续批指令/).waitFor();
+    assert.ok(
+      recordedWrites.some(w => w.op === 'stop' && w.body?.jobId === 'job-open-running'),
+      `${size.width}px 必须成功发出 okx-stop 请求`,
+    );
+    releaseHeldOpen?.();
+    await activeJobBox.waitFor({ state: 'detached' });
+    await assertNoOverflow('挂起开仓期间停止续批完成');
+
+    // 6. 故障恢复场景（模拟 attention）：原号核单 -> 残腿限价补齐 -> F-P1-1（409 拒绝后 status=rejected 不自锁，立即重试 L233 交接成功）
     stub.enterAttention();
     await page.getByTestId('okx-market-panel').getByRole('button', { name: '刷新盘口与指数' }).click();
     const repairPanel = page.getByTestId('okx-repair-panel');
@@ -851,17 +1002,34 @@ test('OKX 原生 1:3 页签：1280px/390px 零报错/CSP/溢出、隐藏 CrossDe
     await page.locator('dialog.tp-dialog').getByRole('button', { name: '确认提交修复单' }).click();
     await page.getByTestId('okx-close-panel').getByText('40 张').waitFor();
 
-    // L233 人工交接交互：勾选确认框后按钮解锁并可提交
+    // F-P1-1 + L233 人工交接交互：首次提交返回 409 handoff_open_orders 且 status=rejected -> 清晰展示错误指引且可换新号立即重试成功
     await repairPanel.getByRole('checkbox').check();
+    failNextHandoff409 = true;
+    expectIntentional409 = true;
+    await repairPanel.getByRole('button', { name: '按实仓同步交接（sync_remote）' }).click();
+    await page.locator('dialog.tp-dialog').getByRole('button', { name: '确认提交交接' }).click();
+    await page.getByText(/人工交接被拒绝（L233）/).waitFor();
+    expectIntentional409 = false;
+    await assertNoOverflow('409 拒绝指引展示');
+
+    // 立即重新提交（不被 sessionStorage 未决请求自锁），换新 requestId 成功完成交接
     await repairPanel.getByRole('button', { name: '按实仓同步交接（sync_remote）' }).click();
     await page.locator('dialog.tp-dialog').getByRole('button', { name: '确认提交交接' }).click();
     await page.getByText('L233 双读验证通过，人工交接完成').waitFor();
+    const rejectedHo = recordedWrites.find(w => w.op === 'handoff-409');
+    const succeededHo = recordedWrites.find(w => w.op === 'handoff');
+    assert.ok(rejectedHo && succeededHo, `${size.width}px 须完整记录 409 拒绝与重试成功两次 handoff`);
+    assert.notEqual(
+      rejectedHo.body?.requestId,
+      succeededHo.body?.requestId,
+      `${size.width}px 409 拒绝经 status=rejected 释放后，立即重试必须使用全新 requestId`,
+    );
     await assertNoOverflow('故障恢复完成');
 
-    assert.deepEqual(failedResponses, [], `${size.width}px 不得出现 HTTP 4xx/5xx`);
+    assert.deepEqual(failedResponses, [], `${size.width}px 不得出现意外 HTTP 4xx/5xx`);
     assert.deepEqual(consoleErrors, [], `${size.width}px 不得出现 console.error`);
     const ops = recordedWrites.map(w => w.op);
-    for (const expectedOp of ['dedicated', 'open', 'rebalance', 'close', 'reconcile', 'repair', 'handoff']) {
+    for (const expectedOp of ['dedicated', 'open', 'open-held', 'stop', 'rebalance', 'close', 'reconcile', 'repair', 'handoff-409', 'handoff']) {
       assert.ok(ops.includes(expectedOp), `${size.width}px 缺少演练动作 ${expectedOp}`);
     }
   }

@@ -3,7 +3,7 @@
 ## 2026-12-22 · OKX 原生 3× EWY Maker + 1× KORU Taker 除息套利（R3，回滚版本 `v0.354.0`）
 
 - **用户可见行为**：
-  - 在 `#/exdiv-arb` 新增独立页签 **「OKX 1:3 Maker-Taker」**（`#/exdiv-arb/okx-koru`，进入该页签时隐藏 CrossEx 实盘面板防误操作，原有 CrossEx 实盘、Shadow 模拟盘与旧实仓核对页签行为不变）。
+  - 在 `#/exdiv-arb` 新增独立页签 **「OKX 原生 1:3」**（`#/exdiv-arb/okx-koru`，进入该页签时隐藏 CrossEx 实盘面板防误操作，原有 CrossEx 实盘、Shadow 模拟盘与旧实仓核对页签行为不变）。
   - **OKX 原生全仓账户**：支持在页面录入专用 OKX 主/子账户 API Key（`<dataDir>/exdiv-okx-account.json`，0600 原子落盘 + L207 每次读写文件身份核验，保存前通过 `/api/v5/account/config` 核验 UID、仅 `read_only,trade` 权限、严格 IP 白名单、`acctLv` 2/3 与持仓模式），或显式切换复用平台既有全仓 `native`（`okx-account.json`）/`oil`（`config.oil`）OKX 账户；仅允许全仓 `cross` 模式，明确提示资产账本只读 OKX 凭据不可下单。
   - **实时双腿行情与成本试算**：直接读取 OKX 公开 `instruments`、`market/books`（20 档）、`market/index-tickers`（底层 `EWY-USDT` / `KORU-USDT` 指数价，保留保守来源时间戳）与 `public/funding-rate`（8h 周期，±1% 上限）；严格对齐实查合约规格（`EWY-USDT-SWAP`: `ctVal=1, ctMult=1, lotSz=0.01, minSz=0.01, tickSz=0.01, lever=50, maxMktSz=1400, maxLmtAmt=20000000, groupId=4, instCategory=3`；`KORU-USDT-SWAP`: `ctVal=1, ctMult=1, lotSz=0.01, minSz=0.01, tickSz=0.001, lever=20, maxMktSz=47000, maxLmtAmt=20000000, groupId=4, instCategory=3`）；支持页面配置实际账户 Maker/Taker 费率（默认 groupId=4 普通档 `2 bp / 5 bp`）实时试算往返总成本、进场贴水与日化净资金费。
   - **分时拆批开仓（3× EWY Maker 买 + 1× KORU Taker 卖）**：预览确认经 `requestId` 幂等提交并受 Step-Up 保护；首腿在 `EWY-USDT-SWAP`（75% 组合名义）下 `post_only` 限价买单，支持买一排位、有界追价与 Post-Only 被拒（`cancelSource=31`）重挂；每批确认新增成交（含部分成交撤余核清与 L234 挂单列表滞留有界核清）后，秒级按双腿新鲜指数价换算 1/3 名义量向 `KORU-USDT-SWAP` 发带滑点保护的限价 IOC 卖单对冲空腿（缺新鲜指数价 fail-closed，绝不回退 `mid`/`markPrice`）。
@@ -11,11 +11,11 @@
   - **美股收盘 EWY 单腿调仓与残腿/未决修复**：复用美东交易日历自动适配常规 `16:00 ET`、半日市（`12/24 13:00 ET`）及 `2026-12-29 09:00 UTC+8` 切价门控，按双腿新鲜指数价核算 `3 × Q_KORU × P_idx,KORU − Q_EWY × P_idx,EWY` 的 EWY 单腿调仓（手动预览确认 + 默认关闭的自动开关；跌市减多放行、涨市加多受名义/倍数/可用保证金/贴水与资金费四道护栏保护）；提供残腿与未决任务的原号核单（`reconcile`）、限价补齐（`hedge_fill`）、只减修复（`reduce_residual`）及 L233 间隔 ≥3 秒两次零挂单独立复核人工交接（`handoff`）。
 - **影响面与待改文件**：
   - **新增后端隔离目录**：`src/exdiv-arb/okx-koru/{types,okx-client,okx-market,okx-accounts,pricing,store,engine}.ts`、独立状态库 `<dataDir>/exdiv-okx-koru.sqlite`（`WAL` + `synchronous=FULL` + `user_version=1`，确定性 25 位 `ek1...` `clOrdId`）与独立凭据 `<dataDir>/exdiv-okx-account.json`（0600 权限）。
-  - **最小接入修改**：`src/exdiv-arb/{http,scheduler}.ts`、`src/service/{exdiv-arb,domain-assembly,l205-wiring,native-accounts-assembly,feishu-alerts,security-wiring}.ts`、`src/security/step-up.ts`、`src/read-projections.ts`、`scripts/dev-exdiv-arb.ts`。
+  - **最小接入修改**：`src/exdiv-arb/{http,scheduler}.ts`、`src/service/{exdiv-arb,domain-assembly,l205-wiring,native-accounts-assembly,feishu-alerts,security-wiring}.ts`、`src/security/step-up.ts`、`scripts/dev-exdiv-arb.ts`。
   - **前端与测试文档**：新增 `web/src/exdiv-arb/{ExDivOkxKoruTab.tsx,okx-koru-form.ts,use-okx-koru.ts}`、`test/helpers/fake-okx-koru.ts`、`test/exdiv-okx-koru-{client,engine,rebalance,wiring}.test.ts`、`web/test/okx-koru-form.test.mjs`、`web/browser/exdiv-okx-koru.test.mjs`；修改 `web/src/{route-parse.ts,api.ts}`、`web/src/exdiv-arb/{ExDivArbPage.tsx,exdiv-arb-form.ts,exdiv-arb.css}`、`test/{security-audit,read-token}.test.ts`、`docs/{exdiv-arb,frontend,module-index}.md`。
   - **明确不改**：`exdiv-arb.sqlite` 表结构与 `EXDIV_SCHEMA_VERSION=1`、`executor-live.sqlite`、`src/live/okx.ts`、`src/exdiv-arb/{executor,store,cross-desk}.ts`、`src/crossex/*`、`src/varlighter/*`、`config.json`、`deploy/install.sh`。
 - **失败路径与回滚方案（回滚版本 `v0.354.0`）**：
-  - `exdiv-okx-koru.sqlite` 损坏或 `user_version > 1` → 仅降级 OKX 1:3 子引擎（返回 503 `okx_koru_degraded`）并向 L205 上报 fail-closed，不影响 CrossEx 与主服务其他模块。
+  - `exdiv-okx-koru.sqlite` 损坏或 `user_version > 1` → 仅降级 OKX 1:3 子引擎（返回 503 `exdiv_okx_degraded`）并向 L205 上报 fail-closed，不影响 CrossEx 与主服务其他模块。
   - 缺新鲜指数价、双腿盘口过期或时间窗差超限、非全仓模式、L207 凭据失效、同 UID 进程锁冲突、远端存在未归属实仓/挂单或与 `native-spread`/`oil` 触发 L205 冲突 → 一律 fail-closed 零发单。
   - 发单前先在 `BEGIN IMMEDIATE` + `synchronous=FULL` 事务落盘意图与确定性 `clOrdId` 并核验主写者租约；发单前落盘失败零发单；发单后写盘失败立即置 `ledgerBlocked=true` 停发新单并告警。
   - 超时/5xx/回报畸形/身份冲突一律记 `uncertain` 绝不盲目重发，按原 `clOrdId` 查单与 `trade/fills` 分页核验（L039/L093：满观察窗且连续 ≥3 次无反证查无才判未建单）；撤单后 `orders-pending` 滞留刚结清本单按 L234 严格全字段短窗有界重读，陌生挂单或矛盾 0 重试转 `attention`。

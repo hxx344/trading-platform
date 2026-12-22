@@ -241,8 +241,11 @@ const fakeFetch: typeof fetch = (async (input: string | URL | Request, init?: Re
       return okxOk([]);
     }
     if (parsedUrl.pathname === '/api/v5/account/config') {
+      const reqHeaders = new Headers(init?.headers);
+      const accessKey = reqHeaders.get('OK-ACCESS-KEY');
+      const uid = accessKey === 'demo-okx-native-key-1' ? '900100201' : '900100200';
       return okxOk([{
-        uid: '900100200',
+        uid,
         posMode: 'net_mode',
         acctLv: '2',
         perm: 'read_only,trade',

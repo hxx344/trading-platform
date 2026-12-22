@@ -33,6 +33,7 @@ export const OKX_ALGO_ORD_TYPES = [
   'oco',
   'trigger',
   'move_order_stop',
+  'iceberg',
   'twap',
   'chase',
 ] as const;
@@ -48,7 +49,9 @@ export interface FakeOkxCall {
   at: number;
 }
 
-export type FakeOkxScriptHandler = (call: FakeOkxCall) => Response | Promise<Response> | null | undefined;
+export type FakeOkxScriptHandler = (
+  call: FakeOkxCall,
+) => Response | null | undefined | Promise<Response | null | undefined>;
 
 export interface PlaceOrderFault {
   instId?: OkxKoruInstId;
@@ -60,6 +63,13 @@ export interface PlaceOrderFault {
   createRemote?: boolean;
   remoteFillMode?: 'filled' | 'partial' | 'live' | 'canceled';
   remotePartialRatio?: number;
+}
+
+export interface IocOutcomeOverride {
+  instId?: OkxKoruInstId;
+  side?: 'buy' | 'sell';
+  mode: 'full' | 'zero' | 'partial' | 'non_ioc_live';
+  partialRatio?: number;
 }
 
 export type IndexFaultMode =
@@ -243,6 +253,8 @@ export class FakeOkxKoru {
   koruIocPartialRatio = 0.5;
   /** koruIocMode='partial' 仅对前 N 笔生效（默认 Infinity，之后恢复满成）。 */
   koruIocPartialCount = Number.POSITIVE_INFINITY;
+  /** 定向单次 IOC 成交结果注入队列（按匹配顺序消费，优先于 koruIocMode，供 B-P1-3 尾单测试）。 */
+  iocOutcomeQueue: IocOutcomeOverride[] = [];
 
   /** L234：撤单/结清后该订单在 GET /api/v5/trade/orders-pending 中短暂滞留的读次数（Infinity 表示持续滞留）。 */
   pendingLagReads = 0;
@@ -251,7 +263,7 @@ export class FakeOkxKoru {
 
   /** 外来非 ek1... 活动挂单。 */
   foreignPendingOrders: OkxFakeRow[] = [];
-  /** 外来 6 类条件单（orders-algo-pending）。 */
+  /** 外来 7 类条件单（orders-algo-pending，含 iceberg）。 */
   foreignAlgos: OkxFakeRow[] = [];
 
   /** 发单故障注入队列（按匹配顺序消费）。 */
@@ -266,6 +278,10 @@ export class FakeOkxKoru {
 
   /** 可选直接覆盖 /api/v5/account/positions 返回行（用于异常形态或外来仓位注入）。 */
   positionsOverride: OkxFakeRow[] | null = null;
+  /** B-P0-2 / L091 辅助开关：前 N 次 GET /api/v5/account/positions 返回滞后空仓 []。 */
+  positionsEmptyReads = 0;
+  /** B-P0-2 / L091 辅助开关：在 GET /api/v5/trade/order 首次查到订单前，GET /api/v5/account/positions 持续返回滞后空仓 []。 */
+  positionsLagUntilOrderQuery = false;
 
   /** 内部状态（精确十进制持仓与全量订单/成交账本）。 */
   private netPos = new Map<OkxKoruInstId, { qty: string; avgPx: string }>();
@@ -551,7 +567,26 @@ export class FakeOkxKoru {
       }
     } else {
       // IOC order (KORU hedge / repair / rebalance IOC)
-      if (this.koruIocMode === 'non_ioc_live') {
+      const queuedIoc = this.matchIocOutcome(instId, side);
+      if (queuedIoc) {
+        if (queuedIoc.mode === 'non_ioc_live') {
+          state = 'live';
+          accFillSz = '0';
+        } else if (queuedIoc.mode === 'zero') {
+          state = 'canceled';
+          accFillSz = '0';
+          cancelSource = '14';
+        } else if (queuedIoc.mode === 'partial') {
+          const ratio = queuedIoc.partialRatio ?? this.koruIocPartialRatio;
+          accFillSz = floorToStep((Number(sz) * ratio).toFixed(6), lotSz);
+          if (isZero(accFillSz) && cmp(sz, lotSz) >= 0) accFillSz = lotSz;
+          state = cmp(accFillSz, sz) >= 0 ? 'filled' : 'canceled';
+          cancelSource = state === 'canceled' ? '14' : '';
+        } else {
+          state = 'filled';
+          accFillSz = sz;
+        }
+      } else if (this.koruIocMode === 'non_ioc_live') {
         state = 'live';
         accFillSz = '0';
       } else if (this.koruIocMode === 'zero') {
@@ -632,6 +667,14 @@ export class FakeOkxKoru {
     );
     if (idx < 0) return null;
     return this.placeOrderFaultQueue.splice(idx, 1)[0]!;
+  }
+
+  private matchIocOutcome(instId: OkxKoruInstId, side: 'buy' | 'sell'): IocOutcomeOverride | null {
+    const idx = this.iocOutcomeQueue.findIndex(item =>
+      (!item.instId || item.instId === instId) && (!item.side || item.side === side),
+    );
+    if (idx < 0) return null;
+    return this.iocOutcomeQueue.splice(idx, 1)[0]!;
   }
 
   fetch: FetchLike = async (url: string, init: RequestInit): Promise<Response> => {
@@ -789,6 +832,13 @@ export class FakeOkxKoru {
 
       case 'GET /api/v5/account/positions': {
         const filterInst = p.get('instId');
+        if (this.positionsEmptyReads > 0) {
+          this.positionsEmptyReads -= 1;
+          return okResponse([]);
+        }
+        if (this.positionsLagUntilOrderQuery) {
+          return okResponse([]);
+        }
         if (this.positionsOverride !== null) {
           return okResponse(
             filterInst
@@ -886,7 +936,11 @@ export class FakeOkxKoru {
           .filter(row => (!filterInst || row.instId === filterInst))
           .filter(row => allowedTypes.size === 0 || allowedTypes.has(String(row.ordType)))
           .filter(row => !after || BigInt(String(row.algoId)) < BigInt(after))
-          .sort((a, b) => (BigInt(String(b.algoId)) > BigInt(String(a.algoId)) ? 1 : -1));
+          .sort((a, b) => {
+            const ba = BigInt(String(a.algoId));
+            const bb = BigInt(String(b.algoId));
+            return bb > ba ? 1 : bb < ba ? -1 : 0;
+          });
         return okResponse(rows.slice(0, limit));
       }
 
@@ -899,6 +953,9 @@ export class FakeOkxKoru {
         }
         const found = this.findOrder(instId, ordId, clOrdId);
         if (!found) return failEnvelope('51603', 'Order does not exist');
+        if (this.positionsLagUntilOrderQuery) {
+          this.positionsLagUntilOrderQuery = false;
+        }
         found.queryCount += 1;
         if (
           found.fillAfterQueries
@@ -984,7 +1041,11 @@ export class FakeOkxKoru {
           .filter(f => (!instId || f.instId === instId))
           .filter(f => (!ordId || f.ordId === ordId))
           .filter(f => (!after || BigInt(String(f.billId)) < BigInt(after)))
-          .sort((a, b) => (BigInt(String(b.billId)) > BigInt(String(a.billId)) ? 1 : -1));
+          .sort((a, b) => {
+            const ba = BigInt(String(a.billId));
+            const bb = BigInt(String(b.billId));
+            return bb > ba ? 1 : bb < ba ? -1 : 0;
+          });
         return okResponse(filtered.slice(0, limit));
       }
 

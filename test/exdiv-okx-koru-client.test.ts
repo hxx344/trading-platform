@@ -97,7 +97,7 @@ test('OKX 客户端签名、50102 时钟偏移单次校时自愈、acctLv/权限
   assert.equal(viaHttp.uid, FAKE_OKX_UID);
   assert.equal(viaHttp.posMode, 'one-way');
 
-  // 5. queryOrder 51603 返回 null、readPendingOrders 覆盖全部 6 类条件单、readOrderFills 多页分页（>100条）与重复 tradeId 去重
+  // 5. queryOrder 51603 返回 null、readPendingOrders 覆盖全部 7 类条件单（含 iceberg）、readOrderFills 多页分页（>100条）与重复 tradeId 去重
   assert.equal(
     await client.queryOrder(FAKE_OKX_CREDENTIALS, { instId: OKX_EWY_INST_ID, clOrdId: formatOkxKoruClOrdId('11223344556677', 'mo', 99, 0) }, signal()),
     null,
@@ -107,7 +107,8 @@ test('OKX 客户端签名、50102 时钟偏移单次校时自愈、acctLv/权限
     fake.addForeignAlgo(OKX_KORU_INST_ID, algoType);
   }
   const pending = await client.readPendingOrders(FAKE_OKX_CREDENTIALS, signal());
-  assert.equal(pending.algos.length, OKX_ALGO_ORD_TYPES.length, 'readPendingOrders 须覆盖全部 6 类条件单');
+  assert.equal(pending.algos.length, OKX_ALGO_ORD_TYPES.length, 'readPendingOrders 须覆盖全部 7 类条件单（含 iceberg）');
+  assert.ok(pending.algos.some(a => a.ordType === 'iceberg'), 'readPendingOrders 必须检出 iceberg 冰山策略委托');
 
   const fillOrdId = '9001234567890001';
   for (let i = 0; i < 105; i++) {
@@ -377,4 +378,169 @@ test('专户 0600 落盘、L207 外部删档/篡改即时吊销、同 UID 锁互
   assert.equal(afterCorrupt.account.sources.dedicated.configured, false);
   assert.equal(afterCorrupt.account.ready, false);
   assert.ok(readFileSync(acctFile, 'utf8').startsWith('{corrupt'));
+});
+
+test('B-P1-7：首次写请求前未遇 50102 也须主动调用 /api/v5/public/time 校时，且 readPendingOrders 检出 iceberg 策略委托', async () => {
+  // 1. 零时钟偏移、零 50102 场景下，新客户端首次 placeOrder 必须先调 /api/v5/public/time 再发 POST /api/v5/trade/order
+  const fake = new FakeOkxKoru(Date.UTC(2026, 11, 22, 16, 0, 0));
+  fake.serverClockSkewMs = 0;
+  fake.inject50102Count = 0;
+  const client = createOkxKoruClient({
+    fetchImpl: (url, init) => fake.fetch(url, init),
+    now: () => fake.clock,
+  });
+
+  assert.equal(fake.count('GET /api/v5/public/time'), 0);
+  const placeRes = await client.placeOrder(
+    FAKE_OKX_CREDENTIALS,
+    {
+      instId: OKX_EWY_INST_ID,
+      clOrdId: formatOkxKoruClOrdId('aabbccddeeff01', 'mo', 1, 0),
+      side: 'buy',
+      posMode: 'one-way',
+      posSide: 'net',
+      ordType: 'post_only',
+      px: '118.48',
+      sz: '1',
+      reduceOnly: false,
+    },
+    { signal: signal() },
+  );
+  assert.equal(placeRes.kind, 'accepted', '首次写请求校时后应正常受理');
+  assert.equal(fake.count('GET /api/v5/public/time'), 1, '首次写请求前必须主动调用 1 次 /api/v5/public/time 校时');
+  const timeIdx = fake.calls.findIndex(c => c.method === 'GET' && c.path === '/api/v5/public/time');
+  const postIdx = fake.calls.findIndex(c => c.method === 'POST' && c.path === '/api/v5/trade/order');
+  assert.ok(timeIdx >= 0 && postIdx > timeIdx, '/api/v5/public/time 必须在首次 POST /api/v5/trade/order 之前调用');
+
+  // 2. 服务端存在 20s 时钟偏移（低于 30s 不会触发 50102）时，首次写请求提前校时直接一次通过
+  const skewedFake = new FakeOkxKoru(Date.UTC(2026, 11, 22, 16, 0, 0));
+  skewedFake.serverClockSkewMs = 20_000;
+  const skewedClient = createOkxKoruClient({
+    fetchImpl: (url, init) => skewedFake.fetch(url, init),
+    now: () => skewedFake.clock,
+  });
+  const skewedPlace = await skewedClient.placeOrder(
+    FAKE_OKX_CREDENTIALS,
+    {
+      instId: OKX_EWY_INST_ID,
+      clOrdId: formatOkxKoruClOrdId('aabbccddeeff02', 'mo', 1, 0),
+      side: 'buy',
+      posMode: 'one-way',
+      posSide: 'net',
+      ordType: 'post_only',
+      px: '118.48',
+      sz: '1',
+      reduceOnly: false,
+    },
+    { signal: signal() },
+  );
+  assert.equal(skewedPlace.kind, 'accepted');
+  assert.equal(skewedFake.count('GET /api/v5/public/time'), 1);
+  assert.equal(skewedFake.count('POST /api/v5/trade/order'), 1, '主动校时后单次 POST 即应成功');
+
+  // 3. readPendingOrders 单独检出第 7 类 iceberg 冰山策略委托
+  fake.foreignAlgos = [];
+  fake.addForeignAlgo(OKX_EWY_INST_ID, 'iceberg', '980000000001');
+  const pendingIceberg = await client.readPendingOrders(FAKE_OKX_CREDENTIALS, signal());
+  assert.equal(pendingIceberg.algos.length, 1);
+  assert.equal(pendingIceberg.algos[0]!.ordType, 'iceberg');
+  assert.equal(pendingIceberg.algos[0]!.algoId, '980000000001');
+});
+
+test('B-P2-5：fetchInstrument 遇 ctVal !== 1 fail-closed 拒接；readOrderFills 强制 billId 严格递减拒绝重复与逆序', async t => {
+  // 1. ctVal !== '1'（如 '10'）时 fetchInstrument 必须 fail-closed 拒接，且行情刷新判 fresh=false
+  const dir = makeTempDir('tp-okx-koru-ctval-');
+  const fake = new FakeOkxKoru(Date.UTC(2026, 11, 22, 16, 0, 0));
+  fake.instruments[OKX_EWY_INST_ID] = {
+    ...fake.instruments[OKX_EWY_INST_ID],
+    ctVal: '10',
+  };
+  const market = createOkxKoruMarket({
+    fetchImpl: (url, init) => fake.fetch(url, init),
+    now: () => fake.clock,
+  });
+  const badLeg = await market.fetchLeg(OKX_EWY_INST_ID, signal());
+  assert.equal(badLeg.spec, null, 'ctVal !== 1 时 spec 必须为 null（fail-closed）');
+  assert.ok(badLeg.error !== null && badLeg.error.length > 0, 'ctVal !== 1 须返回明确错误说明');
+
+  const engine = createOkxKoruEngine({
+    dataDir: dir,
+    fetchImpl: (url, init) => fake.fetch(url, init),
+    now: () => fake.clock,
+    sleep: async (ms) => { fake.clock += ms; },
+  });
+  t.after(() => { engine.close(); removeTempDir(dir); });
+  const mktView = await engine.refreshMarket(signal());
+  assert.equal(mktView.market.fresh, false, '合约面值非 1 时市场视图不得判 fresh');
+  assert.equal(mktView.market.ewy.spec, null);
+
+  // 2. readOrderFills 强制 billId 严格递减：同页重复 billId、同页逆序（递增）billId、跨页停滞 billId 一律拒绝防死循环
+  const fillFake = new FakeOkxKoru(Date.UTC(2026, 11, 22, 16, 0, 0));
+  const fillClient = createOkxKoruClient({
+    fetchImpl: (url, init) => fillFake.fetch(url, init),
+    now: () => fillFake.clock,
+  });
+  const ordId = '9008880000001';
+  const makeFillRow = (tradeId: string, billId: string) => ({
+    instType: 'SWAP',
+    instId: OKX_EWY_INST_ID,
+    tradeId,
+    ordId,
+    clOrdId: formatOkxKoruClOrdId('11223344556677', 'mo', 1, 0),
+    billId,
+    fillPx: '118.48',
+    fillSz: '1',
+    side: 'buy',
+    posSide: 'net',
+    execType: 'M',
+    feeCcy: 'USDT',
+    fee: '-0.02',
+    ts: String(fillFake.clock),
+  });
+
+  // 2a. 同页重复 billId
+  fillFake.script('GET /api/v5/trade/fills', () => new Response(
+    JSON.stringify({
+      code: '0',
+      msg: '',
+      data: [makeFillRow('7001', '900100'), makeFillRow('7002', '900100')],
+    }),
+    { status: 200, headers: { 'content-type': 'application/json' } },
+  ));
+  await assert.rejects(
+    () => fillClient.readOrderFills(FAKE_OKX_CREDENTIALS, { instId: OKX_EWY_INST_ID, ordId }, signal()),
+    /billId|递减|游标|分页|成交/,
+    '同页出现重复 billId 必须 fail-closed 拒接',
+  );
+
+  // 2b. 同页逆序（递增）billId
+  fillFake.script('GET /api/v5/trade/fills', () => new Response(
+    JSON.stringify({
+      code: '0',
+      msg: '',
+      data: [makeFillRow('7003', '900100'), makeFillRow('7004', '900105')],
+    }),
+    { status: 200, headers: { 'content-type': 'application/json' } },
+  ));
+  await assert.rejects(
+    () => fillClient.readOrderFills(FAKE_OKX_CREDENTIALS, { instId: OKX_EWY_INST_ID, ordId }, signal()),
+    /billId|递减|游标|分页|成交/,
+    '同页出现逆序（递增）billId 必须 fail-closed 拒接',
+  );
+
+  // 2c. 跨页重复/倒退 billId（满页 100 条触发翻页，第 2 页返回与第 1 页末尾相同的 billId 试图制造死循环）
+  const page1 = Array.from({ length: 100 }, (_, i) => makeFillRow(String(7100 + i), String(950_000 - i)));
+  fillFake.script('GET /api/v5/trade/fills', () => new Response(
+    JSON.stringify({ code: '0', msg: '', data: page1 }),
+    { status: 200, headers: { 'content-type': 'application/json' } },
+  ));
+  fillFake.script('GET /api/v5/trade/fills', () => new Response(
+    JSON.stringify({ code: '0', msg: '', data: [makeFillRow('7999', String(950_000 - 99))] }),
+    { status: 200, headers: { 'content-type': 'application/json' } },
+  ));
+  await assert.rejects(
+    () => fillClient.readOrderFills(FAKE_OKX_CREDENTIALS, { instId: OKX_EWY_INST_ID, ordId }, signal()),
+    /billId|递减|游标|分页|成交/,
+    '跨页游标未严格递减必须 fail-closed 拒绝死循环',
+  );
 });

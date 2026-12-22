@@ -52,12 +52,13 @@ const POST_ONLY_TAKER_CANCEL = '31';
 
 const TARGET_INST_IDS = new Set<string>([OKX_EWY_INST_ID, OKX_KORU_INST_ID]);
 
-/** 6 类 OKX 条件/策略委托类型，逐项拉取防止遗漏外来活动策略单。 */
+/** 7 类 OKX 条件/策略委托类型，逐项拉取防止遗漏外来活动策略单。 */
 const ALGO_ORD_TYPES = [
   'conditional',
   'oco',
   'trigger',
   'move_order_stop',
+  'iceberg',
   'twap',
   'chase',
 ] as const;
@@ -355,7 +356,7 @@ export function createOkxKoruClient(options: OkxKoruClientOptions = {}): OkxKoru
   }
 
   function needsClockResync(): boolean {
-    if (!clockSynced) return false;
+    if (!clockSynced) return true;
     const elapsed = now() - clockSynced.at;
     const elapsedMono = monotonic() - clockSynced.mono;
     return elapsedMono > CLOCK_SYNC_TTL_MS || Math.abs(elapsed - elapsedMono) > CLOCK_JUMP_MS;
@@ -1052,9 +1053,10 @@ export function createOkxKoruClient(options: OkxKoruClientOptions = {}): OkxKoru
     signal: AbortSignal,
   ): Promise<OkxOrderFillEvidence[]> {
     const byTradeId = new Map<string, OkxOrderFillEvidence>();
+    const seenBillIds = new Set<string>();
     const cursorGuard = createPageCursorGuard('成交分页游标重复，无法确认读全');
     let after = '';
-    let prevNumericCursor: bigint | null = null;
+    let prevBillIdNum: bigint | null = null;
 
     try {
       for (let page = 0; ; page++) {
@@ -1072,12 +1074,27 @@ export function createOkxKoruClient(options: OkxKoruClientOptions = {}): OkxKoru
           signal,
         );
         const rows = list(data, '成交明细', PAGE_SIZE);
-        let lastCursor: string | null = null;
+        let lastBillId: string | null = null;
         for (const item of rows) {
           const row = record(item, '成交明细');
           if (row.instId !== params.instId) throw new ShapeError('成交明细合约与请求不一致');
           const ordId = checkedOrderId(row.ordId, params.ordId);
           const tradeId = identifier(row.tradeId, '成交编号');
+          const billId = identifier(row.billId, '成交分页编号 billId');
+          if (!/^\d{1,30}$/.test(billId)) {
+            throw new ShapeError(`成交分页编号 billId 格式无效：${billId.slice(0, 32)}`);
+          }
+          if (seenBillIds.has(billId)) {
+            throw new ShapeError(`成交分页编号 billId(${billId}) 重复`);
+          }
+          const curBillNum = BigInt(billId);
+          if (prevBillIdNum !== null && curBillNum >= prevBillIdNum) {
+            throw new ShapeError(`成交分页编号 billId 未严格逐行递减（${billId} >= ${prevBillIdNum}）`);
+          }
+          seenBillIds.add(billId);
+          prevBillIdNum = curBillNum;
+          lastBillId = billId;
+
           const side = parseSide(row.side);
           const fillSz = amount(row.fillSz, '成交数量', 'positive');
           const fillPx = amount(row.fillPx, '成交价格', 'positive');
@@ -1101,24 +1118,12 @@ export function createOkxKoruClient(options: OkxKoruClientOptions = {}): OkxKoru
               ts,
             });
           }
-
-          const rawCursor = row.billId !== undefined && row.billId !== null && row.billId !== ''
-            ? identifier(row.billId, '成交分页编号')
-            : tradeId;
-          lastCursor = rawCursor;
         }
 
         if (rows.length < PAGE_SIZE) break;
-        if (!lastCursor) throw new ShapeError('成交分页缺少游标');
-        if (/^\d{1,30}$/.test(lastCursor)) {
-          const curNum = BigInt(lastCursor);
-          if (prevNumericCursor !== null && curNum >= prevNumericCursor) {
-            throw new ShapeError('成交分页游标未严格单调递减');
-          }
-          prevNumericCursor = curNum;
-        }
-        cursorGuard(lastCursor, rows.length);
-        after = lastCursor;
+        if (!lastBillId) throw new ShapeError('成交分页缺少 billId 游标');
+        cursorGuard(lastBillId, rows.length);
+        after = lastBillId;
       }
 
       return [...byTradeId.values()].sort((a, b) => a.ts - b.ts || a.tradeId.localeCompare(b.tradeId));

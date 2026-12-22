@@ -34,15 +34,18 @@ test('calcFeeSummary 按 groupId=4 默认 2bp/5bp 与自定义 VIP 费率准确�
   assert.equal(Number(rebate.roundTripFeeTotalBp.toFixed(6)), 1.25);
 });
 
-test('validateOkxDedicatedAccountInput 拦截空字段、空白与超短/非法 Passphrase', () => {
-  assert.equal(
-    validateOkxDedicatedAccountInput({
-      apiKey: 'okx-live-key-001',
-      apiSecret: 'okx-live-secret-001',
-      passphrase: 'my-valid-passphrase',
-    }),
-    null,
-  );
+test('validateOkxDedicatedAccountInput 拦截空字段、空白与超短/非法 Passphrase（8–128 位）', () => {
+  for (const goodPass of ['12345678', 'my-valid-passphrase', 'p'.repeat(128)]) {
+    assert.equal(
+      validateOkxDedicatedAccountInput({
+        apiKey: 'okx-live-key-001',
+        apiSecret: 'okx-live-secret-001',
+        passphrase: goodPass,
+      }),
+      null,
+      `合法 Passphrase（长度 ${goodPass.length}）应放行`,
+    );
+  }
 
   for (const bad of [
     { apiKey: '', apiSecret: 'sec', passphrase: 'valid-passphrase' },
@@ -50,6 +53,9 @@ test('validateOkxDedicatedAccountInput 拦截空字段、空白与超短/非法 
     { apiKey: 'key', apiSecret: '', passphrase: 'valid-passphrase' },
     { apiKey: 'key', apiSecret: 'sec', passphrase: '' },
     { apiKey: 'key', apiSecret: 'sec', passphrase: '   ' },
+    { apiKey: 'key', apiSecret: 'sec', passphrase: '1234567' },
+    { apiKey: 'key', apiSecret: 'sec', passphrase: 'short' },
+    { apiKey: 'key', apiSecret: 'sec', passphrase: 'p'.repeat(129) },
     { apiKey: 'key', apiSecret: 'sec', passphrase: 'bad\npass' },
     { apiKey: 'key with space', apiSecret: 'sec', passphrase: 'valid-passphrase' },
   ]) {
@@ -92,7 +98,24 @@ test('validateOkxKoruConfigDraft 校验费率、滑点、窗口与调仓护栏�
     null,
   );
 
+  // VIP 负返佣 Maker 费率（-5 bp）与相等强制阈值应放行
+  assert.equal(
+    validateOkxKoruConfigDraft({ makerFeeBp: -5, takerFeeBp: 5 }),
+    null,
+    'VIP 负返佣 makerFeeBp=-5 须放行',
+  );
+  assert.equal(
+    validateOkxKoruConfigDraft({ rebalanceMinDeltaUsd: 500, rebalanceForceDeltaUsd: 500 }),
+    null,
+    'rebalanceForceDeltaUsd === rebalanceMinDeltaUsd 须放行',
+  );
+
   // 非法草稿必须拦截
+  assert.ok(validateOkxKoruConfigDraft({ makerFeeBp: -5.1 }) !== null, 'makerFeeBp < -5 须拦截');
+  assert.ok(
+    validateOkxKoruConfigDraft({ rebalanceMinDeltaUsd: 500, rebalanceForceDeltaUsd: 400 }) !== null,
+    'rebalanceForceDeltaUsd < rebalanceMinDeltaUsd 须拦截',
+  );
   assert.ok(validateOkxKoruConfigDraft({ slippageBp: -1 }) !== null);
   assert.ok(validateOkxKoruConfigDraft({ slippageBp: Number.NaN }) !== null);
   assert.ok(validateOkxKoruConfigDraft({ maxTotalNotionalUsd: 0 }) !== null);
@@ -195,22 +218,59 @@ test('validateOkxKoruCloseInput 覆盖一键全平、按比例与按股数退出
 
   // 无持仓或超额/非正比例/股数均拦截
   assert.ok('error' in validateOkxKoruCloseInput(base, '0'), '无持仓禁止提交平仓');
+  assert.ok('error' in validateOkxKoruCloseInput(base, '0', '0'), '双腿均为 0 禁止提交平仓');
   assert.ok('error' in validateOkxKoruCloseInput({ ...base, mode: 'ratio', closeRatioPct: '0' }, '100'));
   assert.ok('error' in validateOkxKoruCloseInput({ ...base, mode: 'ratio', closeRatioPct: '105' }, '100'));
   assert.ok('error' in validateOkxKoruCloseInput({ ...base, mode: 'qty', ewyCloseQty: '0' }, '100'));
   assert.ok('error' in validateOkxKoruCloseInput({ ...base, mode: 'qty', ewyCloseQty: '120' }, '100'), '超当前持仓股数须拦截');
+
+  // F-P1-4：EWY 已归零但 KORU 仍有残余空仓（ewyQty='0', koruQty='10'）-> full 与 ratio 放行，qty 拦截
+  const koruOnlyFull = validateOkxKoruCloseInput({ ...base, mode: 'full' }, '0', '10');
+  assert.ok('payload' in koruOnlyFull, 'ewyQty=0 且 koruQty=10 时 full 一键全平须放行');
+  if ('payload' in koruOnlyFull) {
+    assert.equal(koruOnlyFull.payload.fullClose, true);
+  }
+  const koruOnlyRatio = validateOkxKoruCloseInput({ ...base, mode: 'ratio', closeRatioPct: '50' }, '0', '10');
+  assert.ok('payload' in koruOnlyRatio, 'ewyQty=0 且 koruQty=10 时 ratio 按比例退出须放行');
+  if ('payload' in koruOnlyRatio) {
+    assert.equal(koruOnlyRatio.payload.fullClose, false);
+    assert.equal(Number((koruOnlyRatio.payload.closeRatio ?? 0).toFixed(4)), 0.5);
+  }
+  const koruOnlyQty = validateOkxKoruCloseInput({ ...base, mode: 'qty', ewyCloseQty: '1' }, '0', '10');
+  assert.ok('error' in koruOnlyQty, 'ewyQty=0 且 koruQty=10 时按 EWY 股数退出（qty）须拦截');
 });
 
 test('formatOkxKoruErrorHint 按 L233 针对全部关键 409 与风控错误码输出清晰中文处理指引', () => {
   const cases = [
     { status: 409, code: 'l205_conflict', message: 'L205 冲突' },
+    { status: 409, code: 'l205_quota_exceeded', message: 'L205 配额超限' },
+    { status: 409, code: 'l205_degraded', message: 'L205 降级' },
+    { status: 503, code: 'l205_store_unavailable', message: 'L205 存储不可用' },
     { status: 409, code: 'foreign_open_order', message: '存在外来挂单' },
+    { status: 409, code: 'open_orders_exist', message: '存在未结本模块挂单' },
+    { status: 409, code: 'unresolved_orders_exist', message: '存在未决订单' },
     { status: 409, code: 'remote_position_exists', message: '远端已有持仓' },
+    { status: 409, code: 'isolated_position_exists', message: '存在逐仓持仓' },
+    { status: 409, code: 'remote_position_mismatch', message: '远端存在反向持仓' },
+    { status: 409, code: 'position_mismatch', message: '本地与远端持仓不一致' },
     { status: 409, code: 'account_busy', message: '账户占用中' },
+    { status: 409, code: 'okx_account_revoked', message: 'OKX 账户凭据已吊销' },
+    { status: 409, code: 'okx_not_cross', message: '非全仓模式' },
+    { status: 409, code: 'uid_mismatch', message: 'UID 不一致' },
     { status: 409, code: 'handoff_open_orders', message: '交接前存在挂单' },
+    { status: 409, code: 'handoff_position_not_flat', message: '全平交接但远端有持仓' },
+    { status: 409, code: 'handoff_position_changed', message: '交接两次读取间持仓变化' },
     { status: 409, code: 'index_stale', message: '指数价不可用或陈旧' },
+    { status: 409, code: 'quote_stale', message: '盘口陈旧' },
     { status: 409, code: 'ledger_blocked', message: '账本落盘故障阻断' },
     { status: 409, code: 'uid_lock_busy', message: '同 UID 锁被占用' },
+    { status: 409, code: 'position_attention', message: '持仓待核对' },
+    { status: 409, code: 'preview_expired', message: '预览已过期' },
+    { status: 409, code: 'preview_stale', message: '预览已失效' },
+    { status: 409, code: 'config_revision_conflict', message: '配置版本冲突' },
+    { status: 409, code: 'request_id_conflict', message: '请求号冲突' },
+    { status: 409, code: 'past_cutoff', message: '已过切价' },
+    { status: 503, code: 'exdiv_okx_degraded', message: '子引擎降级' },
   ];
 
   for (const err of cases) {
@@ -218,6 +278,11 @@ test('formatOkxKoruErrorHint 按 L233 针对全部关键 409 与风控错误码�
     assert.equal(typeof hint, 'string');
     assert.ok(hint.trim().length >= 8, `错误码 ${err.code} 须返回明确中文指引，实得：${hint}`);
     assert.match(hint, /[\u4e00-\u9fa5]/, `错误码 ${err.code} 指引须包含中文说明`);
+    assert.equal(
+      hint.startsWith('状态冲突（409）：'),
+      false,
+      `错误码 ${err.code} 应命中专属指引而非通用 409 兜底，实得：${hint}`,
+    );
   }
 
   // 通用 Error / 未知异常兜底

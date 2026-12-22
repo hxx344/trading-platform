@@ -138,13 +138,15 @@ export function createOkxKoruMarket(options: OkxKoruMarketOptions = {}): OkxKoru
     if (row.settleCcy !== 'USDT') {
       throw new ShapeError(`${instId} 结算币种不是 USDT`);
     }
-    if (row.ctValCcy !== undefined && row.ctValCcy !== '' && row.ctValCcy !== baseCcy && row.ctValCcy !== 'USDT') {
-      throw new ShapeError(`${instId} 合约面值币种异常（${String(row.ctValCcy)}）`);
+    if (row.ctValCcy !== undefined && row.ctValCcy !== '' && row.ctValCcy !== baseCcy) {
+      throw new ShapeError(`${instId} 合约面值币种异常（期望 ${baseCcy}，实为 ${String(row.ctValCcy)}）`);
     }
     const ctVal = amount(row.ctVal, 'ctVal', 'positive');
     const ctMult = amount(row.ctMult, 'ctMult', 'positive');
     const contractSize = mul(ctVal, ctMult);
-    if (isZero(contractSize)) throw new ShapeError(`${instId} 合约乘数面值为零`);
+    if (isZero(contractSize) || cmp(contractSize, '1') !== 0) {
+      throw new ShapeError(`${instId} 合约面值乘数 contractSize=${contractSize} 不等于 1（ctVal=${ctVal}, ctMult=${ctMult}），fail-closed 拒接`);
+    }
 
     const lotSz = amount(row.lotSz, 'lotSz', 'positive');
     const minSz = amount(row.minSz, 'minSz', 'positive');

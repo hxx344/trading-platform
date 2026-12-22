@@ -334,6 +334,20 @@ export function openOkxKoruStore(
     );
   }
 
+  function parseOrderRow(json: string): OkxKoruOrderRecord {
+    const parsed = JSON.parse(json) as OkxKoruOrderRecord;
+    const isTerminalBooked = parsed.status === 'filled' || parsed.status === 'canceled' || parsed.status === 'expired';
+    return {
+      ...parsed,
+      bookedFilledSz: typeof parsed.bookedFilledSz === 'string'
+        ? parsed.bookedFilledSz
+        : (isTerminalBooked ? (parsed.filledSz ?? '0') : '0'),
+      bookedFee: typeof parsed.bookedFee === 'string'
+        ? parsed.bookedFee
+        : (isTerminalBooked ? (parsed.fee ?? '0') : '0'),
+    };
+  }
+
   function loadOrdersByJobs(jobIds: readonly string[]): Map<string, OkxKoruOrderRecord[]> {
     const map = new Map<string, OkxKoruOrderRecord[]>();
     if (jobIds.length === 0) return map;
@@ -343,7 +357,7 @@ export function openOkxKoruStore(
     ).all(...jobIds) as { job_id: string; json: string }[];
     for (const row of rows) {
       const bucket = map.get(row.job_id) ?? [];
-      bucket.push(JSON.parse(row.json) as OkxKoruOrderRecord);
+      bucket.push(parseOrderRow(row.json));
       map.set(row.job_id, bucket);
     }
     return map;
@@ -401,19 +415,19 @@ export function openOkxKoruStore(
     },
     getOrder(clOrdId) {
       const row = db.prepare('SELECT json FROM orders WHERE cl_ord_id = ?').get(clOrdId) as { json: string } | undefined;
-      return row ? (JSON.parse(row.json) as OkxKoruOrderRecord) : null;
+      return row ? parseOrderRow(row.json) : null;
     },
     listOrdersForJob(jobId) {
       const rows = db.prepare(
         'SELECT json FROM orders WHERE job_id = ? ORDER BY batch_index ASC, created_at ASC, rowid ASC',
       ).all(jobId) as { json: string }[];
-      return rows.map(r => JSON.parse(r.json) as OkxKoruOrderRecord);
+      return rows.map(r => parseOrderRow(r.json));
     },
     listUnresolvedOrders() {
       const rows = db.prepare(
         "SELECT json FROM orders WHERE status IN ('prepared', 'sending', 'working', 'partially_filled', 'canceling', 'uncertain') ORDER BY created_at ASC, rowid ASC",
       ).all() as { json: string }[];
-      return rows.map(r => JSON.parse(r.json) as OkxKoruOrderRecord);
+      return rows.map(r => parseOrderRow(r.json));
     },
     upsertJob(job) {
       transaction(() => {

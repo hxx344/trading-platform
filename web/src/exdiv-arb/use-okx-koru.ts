@@ -20,10 +20,8 @@ import type {
 import { api, ApiError, writeTradeRequest } from '../api.ts';
 import { useDialogGuard } from '../AppDialog.tsx';
 import {
-  sessionPending,
+  scopedStopQuestion,
   submitDomainTrade,
-  watchPendingTradeRequests,
-  type PendingDomainRequest,
 } from '../domain-trade-requests.ts';
 import { isPreDispatchAuthRejection } from '../shared/pre-dispatch-rejection.ts';
 import { StepUpCancelledError, StepUpUnavailableError } from '../shared/step-up-client.ts';
@@ -32,9 +30,11 @@ import {
   ACCOUNT_SOURCE_LABELS,
   configToPayload,
   formatOkxKoruErrorHint,
+  isOkxKoruConfigDraftDirty,
   JOB_STATUS_LABELS,
   okxKoruConfigToDraft,
   parseOkxKoruConfigDraft,
+  parseOkxKoruFeeDraft,
   validateOkxDedicatedAccountInput,
   validateOkxKoruCloseInput,
   validateOkxKoruConfigDraft,
@@ -76,13 +76,13 @@ export function useOkxKoru(onExpired: () => void, enabled = true) {
     if (isAlive()) setBusyKey(next);
   }, [isAlive]);
 
-  // 未决编号交易回执状态（暴露给恢复提示与交互状态）
-  const [pendingTrades, setPendingTrades] = useState<PendingDomainRequest[]>(() =>
-    sessionPending('exdiv-arb').filter(item => item.operation.startsWith('okx-')),
-  );
-  useEffect(() => watchPendingTradeRequests('exdiv-arb', () => {
-    setPendingTrades(sessionPending('exdiv-arb').filter(item => item.operation.startsWith('okx-')));
-  }), []);
+  // 独立停止链路状态（严禁与 busyRef/busyKey 互斥，确保任务执行中仍可立即急停）
+  const [stopping, setStopping] = useState(false);
+  const stoppingRef = useRef(false);
+  const setStoppingSync = useCallback((next: boolean) => {
+    stoppingRef.current = next;
+    if (isAlive()) setStopping(next);
+  }, [isAlive]);
 
   // 专户凭据仅存组件局部 state，严禁落入 storage/URL/控制台；保存成功或卸载时立即清零
   const [apiKey, setApiKey] = useState('');
@@ -101,21 +101,39 @@ export function useOkxKoru(onExpired: () => void, enabled = true) {
 
   // 配置草稿（费率 + 收盘调仓护栏）
   const [configDraft, setConfigDraft] = useState<OkxKoruConfigDraft | null>(null);
+  const configDraftRef = useRef<OkxKoruConfigDraft | null>(null);
+  configDraftRef.current = configDraft;
   const [configDirty, setConfigDirty] = useState(false);
+  const configDirtyRef = useRef(false);
+  configDirtyRef.current = configDirty;
   const configDraftSeqRef = useRef(0);
+  const feeDraftSeqRef = useRef(0);
   const [showRebalanceConfig, setShowRebalanceConfig] = useState(false);
 
   const updateConfigDraft = useCallback((updater: (prev: OkxKoruConfigDraft) => OkxKoruConfigDraft) => {
     configDraftSeqRef.current += 1;
+    configDirtyRef.current = true;
     setConfigDirty(true);
-    setConfigDraft(prev => (prev ? updater(prev) : prev));
+    setConfigDraft(prev => {
+      if (!prev) return prev;
+      const next = updater(prev);
+      if (next.makerFeeBp !== prev.makerFeeBp || next.takerFeeBp !== prev.takerFeeBp) {
+        feeDraftSeqRef.current += 1;
+      }
+      configDraftRef.current = next;
+      return next;
+    });
   }, []);
 
   const reloadLatestConfig = useCallback(() => {
     const cfg = stateRef.current?.config;
     if (!cfg) return;
     configDraftSeqRef.current += 1;
-    setConfigDraft(okxKoruConfigToDraft(cfg));
+    feeDraftSeqRef.current += 1;
+    const next = okxKoruConfigToDraft(cfg);
+    configDraftRef.current = next;
+    configDirtyRef.current = false;
+    setConfigDraft(next);
     setConfigDirty(false);
   }, []);
 
@@ -132,6 +150,12 @@ export function useOkxKoru(onExpired: () => void, enabled = true) {
   const [openPreview, setOpenPreview] = useState<LocalOkxOpenPreview | null>(null);
   const openPreviewSeqRef = useRef(0);
 
+  const updateOpenForm = useCallback((updater: (prev: OkxKoruOpenInput) => OkxKoruOpenInput) => {
+    openPreviewSeqRef.current += 1;
+    setOpenPreview(null);
+    setOpenForm(updater);
+  }, []);
+
   // 只减平仓表单
   const [closeForm, setCloseForm] = useState<OkxKoruCloseInput>({
     mode: 'full',
@@ -146,6 +170,12 @@ export function useOkxKoru(onExpired: () => void, enabled = true) {
   const closeInitRef = useRef(false);
   const [closePreview, setClosePreview] = useState<LocalOkxClosePreview | null>(null);
   const closePreviewSeqRef = useRef(0);
+
+  const updateCloseForm = useCallback((updater: (prev: OkxKoruCloseInput) => OkxKoruCloseInput) => {
+    closePreviewSeqRef.current += 1;
+    setClosePreview(null);
+    setCloseForm(updater);
+  }, []);
 
   // 收盘调仓预览
   const [rebalancePreview, setRebalancePreview] = useState<LocalOkxRebalancePreview | null>(null);
@@ -191,33 +221,6 @@ export function useOkxKoru(onExpired: () => void, enabled = true) {
     }
   }, [state, configDraft, configDirty]);
 
-  // 表单变动时立即作废旧开仓/平仓预览
-  useEffect(() => {
-    openPreviewSeqRef.current += 1;
-    setOpenPreview(null);
-  }, [
-    openForm.totalNotionalUsd,
-    openForm.sliceEwyNotionalUsd,
-    openForm.slippageBp,
-    openForm.maxChaseTicks,
-    openForm.maxRepostsPerSlice,
-    openForm.sliceIntervalSec,
-  ]);
-
-  useEffect(() => {
-    closePreviewSeqRef.current += 1;
-    setClosePreview(null);
-  }, [
-    closeForm.mode,
-    closeForm.closeRatioPct,
-    closeForm.ewyCloseQty,
-    closeForm.sliceEwyNotionalUsd,
-    closeForm.slippageBp,
-    closeForm.maxChaseTicks,
-    closeForm.maxRepostsPerSlice,
-    closeForm.sliceIntervalSec,
-  ]);
-
   // 服务端配置/持仓/来源修订变更时立即作废对应预览
   useEffect(() => {
     if (!state) return;
@@ -234,7 +237,7 @@ export function useOkxKoru(onExpired: () => void, enabled = true) {
       closePreview
       && (state.config.revision !== closePreview.configRevision
         || state.position.revision !== closePreview.positionRevision
-        || state.position.status === 'flat')
+        || state.position.status !== 'open')
     ) {
       closePreviewSeqRef.current += 1;
       setClosePreview(null);
@@ -301,7 +304,7 @@ export function useOkxKoru(onExpired: () => void, enabled = true) {
     const payload = {
       apiKey: apiKey.trim(),
       apiSecret: apiSecret.trim(),
-      passphrase: passphrase.trim(),
+      passphrase,
     };
     setBusySync('save-dedicated');
     setBanner(null);
@@ -352,11 +355,11 @@ export function useOkxKoru(onExpired: () => void, enabled = true) {
 
   // 通用配置提交（okx-config）
   const submitConfigUpdate = async (
-    busyTag: string,
+    mergeMode: 'full' | 'fee' | 'source',
     expectedRevision: number,
     nextConfig: Omit<OkxKoruConfig, 'revision' | 'updatedAt'>,
     successText: string,
-    seqAtSave?: number,
+    seqs?: { fullSeq?: number; feeSeq?: number },
   ) => {
     const res = await submitDomainTrade<OkxKoruConfig>(
       'exdiv-arb',
@@ -372,25 +375,63 @@ export function useOkxKoru(onExpired: () => void, enabled = true) {
       const cur = stateRef.current;
       if (cur) commit({ ...cur, config: res.value });
       if (isAlive()) {
-        if (seqAtSave === undefined || configDraftSeqRef.current === seqAtSave) {
-          setConfigDraft(okxKoruConfigToDraft(res.value));
-          setConfigDirty(false);
+        const prevDraft = configDraftRef.current;
+        let nextDraft: OkxKoruConfigDraft;
+        let nextDirty: boolean;
+        if (mergeMode === 'fee') {
+          if (!prevDraft) {
+            nextDraft = okxKoruConfigToDraft(res.value);
+            nextDirty = false;
+          } else if (seqs?.feeSeq === undefined || feeDraftSeqRef.current === seqs.feeSeq) {
+            nextDraft = {
+              ...prevDraft,
+              revision: res.value.revision,
+              makerFeeBp: String(res.value.makerFeeBp),
+              takerFeeBp: String(res.value.takerFeeBp),
+            };
+            nextDirty = isOkxKoruConfigDraftDirty(nextDraft, res.value);
+          } else {
+            nextDraft = { ...prevDraft, revision: res.value.revision };
+            nextDirty = true;
+          }
+        } else if (mergeMode === 'source') {
+          if (!prevDraft || !configDirtyRef.current) {
+            nextDraft = okxKoruConfigToDraft(res.value);
+            nextDirty = false;
+          } else {
+            nextDraft = {
+              ...prevDraft,
+              revision: res.value.revision,
+              accountSource: res.value.accountSource,
+            };
+            nextDirty = isOkxKoruConfigDraftDirty(nextDraft, res.value);
+          }
+        } else if (seqs?.fullSeq === undefined || configDraftSeqRef.current === seqs.fullSeq) {
+          nextDraft = okxKoruConfigToDraft(res.value);
+          nextDirty = false;
         } else {
-          setConfigDraft(prev => (prev ? { ...prev, revision: res.value.revision } : okxKoruConfigToDraft(res.value)));
+          nextDraft = prevDraft
+            ? { ...prevDraft, revision: res.value.revision }
+            : okxKoruConfigToDraft(res.value);
+          nextDirty = true;
         }
+        configDraftRef.current = nextDraft;
+        configDirtyRef.current = nextDirty;
+        setConfigDraft(nextDraft);
+        setConfigDirty(nextDirty);
         setBanner({ tone: 'success', text: `${successText}（v${res.value.revision}）` });
       }
       void refresh();
     } else if (res.state === 'recovered') {
       if (isAlive()) {
-        if (seqAtSave === undefined || configDraftSeqRef.current === seqAtSave) {
+        if (mergeMode === 'full' && (seqs?.fullSeq === undefined || configDraftSeqRef.current === seqs.fullSeq)) {
+          configDirtyRef.current = false;
           setConfigDirty(false);
         }
         setBanner({ tone: 'info', text: `已按原请求号 ${res.requestId} 核实配置更新，已同步最新状态` });
       }
       void refresh();
     }
-    void busyTag;
   };
 
   // 4a. 切换 OKX 账户来源（dedicated / native / oil）
@@ -411,7 +452,7 @@ export function useOkxKoru(onExpired: () => void, enabled = true) {
       );
       if (!ok || !isAlive()) return;
       await submitConfigUpdate(
-        `source-${nextSource}`,
+        'source',
         state.config.revision,
         basePayload,
         `已切换账户来源为 ${ACCOUNT_SOURCE_LABELS[nextSource]}`,
@@ -427,28 +468,33 @@ export function useOkxKoru(onExpired: () => void, enabled = true) {
   // 4b. 保存费率配置（Maker/Taker bp）
   const onSaveFeeConfig = async () => {
     if (busyRef.current || !state || !configDraft) return;
-    const maker = Number(configDraft.makerFeeBp.trim());
-    const taker = Number(configDraft.takerFeeBp.trim());
-    const errMsg = validateOkxKoruConfigDraft({ makerFeeBp: maker, takerFeeBp: taker });
-    if (errMsg) {
-      setBanner({ tone: 'warning', text: errMsg });
+    if (state.config.revision > configDraft.revision) {
+      setBanner({
+        tone: 'warning',
+        text: `配置已在其他窗口更新为 v${state.config.revision}（当前草稿基于 v${configDraft.revision}），请先点击「载入最新配置」后再保存`,
+      });
       return;
     }
-    const seqAtSave = configDraftSeqRef.current;
+    const parsed = parseOkxKoruFeeDraft(configDraft.makerFeeBp, configDraft.takerFeeBp);
+    if ('error' in parsed) {
+      setBanner({ tone: 'warning', text: parsed.error });
+      return;
+    }
+    const feeSeqAtSave = feeDraftSeqRef.current;
     const nextPayload = {
       ...configToPayload(state.config),
-      makerFeeBp: maker,
-      takerFeeBp: taker,
+      makerFeeBp: parsed.makerFeeBp,
+      takerFeeBp: parsed.takerFeeBp,
     };
     setBusySync('save-fee');
     setBanner(null);
     try {
       await submitConfigUpdate(
-        'save-fee',
+        'fee',
         configDraft.revision,
         nextPayload,
-        `已保存费率试算参数（Maker ${maker} bp / Taker ${taker} bp）`,
-        seqAtSave,
+        `已保存费率试算参数（Maker ${parsed.makerFeeBp} bp / Taker ${parsed.takerFeeBp} bp）`,
+        { feeSeq: feeSeqAtSave },
       );
     } catch (err) {
       if (!isPreDispatchAuthRejection(err)) void refresh();
@@ -461,6 +507,13 @@ export function useOkxKoru(onExpired: () => void, enabled = true) {
   // 4c. 保存自动调仓与完整风控配置
   const onSaveRebalanceConfig = async () => {
     if (busyRef.current || !state || !configDraft) return;
+    if (state.config.revision > configDraft.revision) {
+      setBanner({
+        tone: 'warning',
+        text: `配置已在其他窗口更新为 v${state.config.revision}（当前草稿基于 v${configDraft.revision}），请先点击「载入最新配置」后再保存`,
+      });
+      return;
+    }
     const parsed = parseOkxKoruConfigDraft(configDraft);
     if ('error' in parsed) {
       setBanner({ tone: 'warning', text: parsed.error });
@@ -478,11 +531,11 @@ export function useOkxKoru(onExpired: () => void, enabled = true) {
         if (!ok || !isAlive()) return;
       }
       await submitConfigUpdate(
-        'save-config',
+        'full',
         configDraft.revision,
         parsed.payload,
         '已保存 OKX 1:3 调仓与风控配置',
-        seqAtSave,
+        { fullSeq: seqAtSave },
       );
     } catch (err) {
       if (!isPreDispatchAuthRejection(err)) void refresh();
@@ -568,7 +621,11 @@ export function useOkxKoru(onExpired: () => void, enabled = true) {
         setBanner({ tone: 'info', text: `已按原请求号 ${res.requestId} 核实开仓受理，请核对下方持仓与审计明细` });
       }
     } catch (err) {
-      if (!isPreDispatchAuthRejection(err)) void refresh();
+      if (!isPreDispatchAuthRejection(err)) {
+        openPreviewSeqRef.current += 1;
+        if (isAlive()) setOpenPreview(null);
+        void refresh();
+      }
       handleError(err, '提交 OKX 分批开仓失败');
     } finally {
       setBusySync(null);
@@ -581,13 +638,17 @@ export function useOkxKoru(onExpired: () => void, enabled = true) {
     const effectiveInput: OkxKoruCloseInput = forceFull
       ? { ...closeForm, mode: 'full' }
       : closeForm;
-    if (forceFull && closeForm.mode !== 'full') {
-      setCloseForm(prev => ({ ...prev, mode: 'full' }));
-    }
-    const checked = validateOkxKoruCloseInput(effectiveInput, state.position.ewyQty);
+    const checked = validateOkxKoruCloseInput(
+      effectiveInput,
+      state.position.ewyQty,
+      state.position.koruQty,
+    );
     if ('error' in checked) {
       setBanner({ tone: 'warning', text: checked.error });
       return;
+    }
+    if (forceFull && closeForm.mode !== 'full') {
+      setCloseForm(prev => ({ ...prev, mode: 'full' }));
     }
     const seq = ++closePreviewSeqRef.current;
     setBusySync('preview-close');
@@ -657,19 +718,27 @@ export function useOkxKoru(onExpired: () => void, enabled = true) {
         setBanner({ tone: 'info', text: `已按原请求号 ${res.requestId} 核实平仓受理，请查看最新持仓与审计明细` });
       }
     } catch (err) {
-      if (!isPreDispatchAuthRejection(err)) void refresh();
+      if (!isPreDispatchAuthRejection(err)) {
+        closePreviewSeqRef.current += 1;
+        if (isAlive()) setClosePreview(null);
+        void refresh();
+      }
       handleError(err, '提交只减平仓失败');
     } finally {
       setBusySync(null);
     }
   };
 
-  // 9. 停止续批（当前对冲完成即停）
+  // 9. 停止续批（当前对冲完成即停；独立 stoppingRef/stopping 链路，严禁与 busyRef 互斥）
   const onStopJob = async (jobId: string) => {
-    if (busyRef.current || !jobId) return;
-    setBusySync('stop-job');
-    setBanner(null);
+    if (stoppingRef.current || !jobId) return;
+    setStoppingSync(true);
     try {
+      const sameActiveJob = (snap: OkxKoruStateView | null | undefined): boolean => {
+        const job = snap?.activeJob;
+        return isAlive()
+          && Boolean(job && job.id === jobId && (job.status === 'running' || job.status === 'stopping') && !job.stopRequested);
+      };
       const res = await submitDomainTrade<{ job: OkxKoruJob; position: OkxKoruPosition }>(
         'exdiv-arb',
         'okx-stop',
@@ -677,11 +746,34 @@ export function useOkxKoru(onExpired: () => void, enabled = true) {
           requestId,
           jobId,
         }),
-        { accepts: r => Boolean(r?.job?.id) },
+        {
+          accepts: r => Boolean(r?.job?.id),
+          stop: {
+            target: jobId,
+            visible: () => sameActiveJob(stateRef.current),
+            current: async () => sameActiveJob(
+              await api<OkxKoruStateView>('/api/exdiv-arb/okx-koru/state', { timeoutMs: 10_000 }),
+            ),
+            confirm: originalId => confirm(
+              scopedStopQuestion(
+                originalId,
+                `任务 ${jobId} 仍在运行。确认再次发送「停止续批」指令？当前对冲结清后将停止后续批次，已有仓位不会自动平仓。`,
+              ),
+              { title: '确认再次发送停止续批', confirmLabel: '确认停止续批', tone: 'danger' },
+            ),
+          },
+        },
       );
+      if (res.state === 'cancelled') return;
       if (res.state === 'submitted') {
         const cur = stateRef.current;
-        if (cur) commit({ ...cur, position: res.value.position, activeJob: res.value.job.status === 'running' || res.value.job.status === 'stopping' ? res.value.job : null });
+        if (cur) {
+          commit({
+            ...cur,
+            position: res.value.position,
+            activeJob: res.value.job.status === 'running' || res.value.job.status === 'stopping' ? res.value.job : null,
+          });
+        }
       }
       await refresh();
       if (!isAlive()) return;
@@ -695,7 +787,7 @@ export function useOkxKoru(onExpired: () => void, enabled = true) {
       if (!isPreDispatchAuthRejection(err)) void refresh();
       handleError(err, '停止续批失败');
     } finally {
-      setBusySync(null);
+      setStoppingSync(false);
     }
   };
 
@@ -771,9 +863,11 @@ export function useOkxKoru(onExpired: () => void, enabled = true) {
         setBanner({ tone: 'info', text: `已按原请求号 ${res.requestId} 核实 EWY 调仓受理` });
       }
     } catch (err) {
-      rebalancePreviewSeqRef.current += 1;
-      setRebalancePreview(null);
-      if (!isPreDispatchAuthRejection(err)) void refresh();
+      if (!isPreDispatchAuthRejection(err)) {
+        rebalancePreviewSeqRef.current += 1;
+        if (isAlive()) setRebalancePreview(null);
+        void refresh();
+      }
       handleError(err, '执行 EWY 单腿调仓失败');
     } finally {
       setBusySync(null);
@@ -888,7 +982,11 @@ export function useOkxKoru(onExpired: () => void, enabled = true) {
         setBanner({ tone: 'info', text: `已按原请求号 ${res.requestId} 核实残腿修复受理` });
       }
     } catch (err) {
-      if (!isPreDispatchAuthRejection(err)) void refresh();
+      if (!isPreDispatchAuthRejection(err)) {
+        repairPreviewSeqRef.current += 1;
+        if (isAlive()) setRepairPreview(null);
+        void refresh();
+      }
       handleError(err, '执行残腿修复失败');
     } finally {
       setBusySync(null);
@@ -955,7 +1053,7 @@ export function useOkxKoru(onExpired: () => void, enabled = true) {
     banner,
     busyKey,
     busy: busyKey !== null,
-    pendingTrades,
+    stopping,
     // Account & credentials
     apiKey,
     setApiKey,
@@ -978,7 +1076,7 @@ export function useOkxKoru(onExpired: () => void, enabled = true) {
     onSaveRebalanceConfig,
     // Open
     openForm,
-    setOpenForm,
+    updateOpenForm,
     openPreview,
     cancelOpenPreview: () => {
       openPreviewSeqRef.current += 1;
@@ -988,7 +1086,7 @@ export function useOkxKoru(onExpired: () => void, enabled = true) {
     onSubmitOpen,
     // Close
     closeForm,
-    setCloseForm,
+    updateCloseForm,
     closePreview,
     cancelClosePreview: () => {
       closePreviewSeqRef.current += 1;

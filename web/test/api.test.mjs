@@ -194,3 +194,81 @@ test('F-P2-3 & #85 P2-3: 除息套利调仓/同步与状态写入型 /api/replay
     });
   }
 });
+
+test('F-P2-7: OKX 原生 1:3 的 5 条只读/预览 POST 不走写锁，10 条写/凭据路由严格走写语义', async () => {
+  const okxQueryPaths = [
+    '/api/exdiv-arb/okx-koru/refresh',
+    '/api/exdiv-arb/okx-koru/preview/open',
+    '/api/exdiv-arb/okx-koru/preview/close',
+    '/api/exdiv-arb/okx-koru/preview/rebalance',
+    '/api/exdiv-arb/okx-koru/preview/repair',
+  ];
+
+  for (const path of okxQueryPaths) {
+    await withFetch((_input, init) => new Promise((_resolve, reject) => {
+      init.signal.addEventListener('abort', () => reject(init.signal.reason), { once: true });
+    }), async () => {
+      await assert.rejects(
+        api(path, { body: { sample: true }, timeoutMs: 5 }),
+        error => !(error instanceof ApiError) && error.name === 'TimeoutError' && /数据读取超时/.test(error.message),
+        `${path} 须归类只读查询，超时不得误报写操作结果未知`,
+      );
+    });
+
+    await withFetch(async () => new Response('null', { status: 200 }), async () => {
+      await assert.rejects(
+        api(path, { body: { sample: true } }),
+        error => !(error instanceof ApiError) && /响应无法解析，稍后自动重试/.test(error.message),
+        `${path} null JSON 须按只读解析错误提示`,
+      );
+    });
+  }
+
+  const okxNumberedWritePaths = [
+    '/api/exdiv-arb/okx-koru/config',
+    '/api/exdiv-arb/okx-koru/open',
+    '/api/exdiv-arb/okx-koru/close',
+    '/api/exdiv-arb/okx-koru/stop',
+    '/api/exdiv-arb/okx-koru/rebalance',
+    '/api/exdiv-arb/okx-koru/reconcile',
+    '/api/exdiv-arb/okx-koru/repair',
+    '/api/exdiv-arb/okx-koru/handoff',
+  ];
+  const okxCredentialWritePaths = [
+    '/api/exdiv-arb/okx-koru/account/dedicated',
+    '/api/exdiv-arb/okx-koru/account/dedicated/reset',
+  ];
+  const allOkxWritePaths = [...okxNumberedWritePaths, ...okxCredentialWritePaths];
+
+  for (const path of allOkxWritePaths) {
+    await withFetch((_input, init) => new Promise((_resolve, reject) => {
+      init.signal.addEventListener('abort', () => reject(init.signal.reason), { once: true });
+    }), async () => {
+      await assert.rejects(
+        api(path, { body: { sample: true }, timeoutMs: 5 }),
+        error => !(error instanceof ApiError) && error.name === 'TimeoutError' && /请求超时，结果未知/.test(error.message),
+        `${path} 须走写语义，超时必须报结果未知`,
+      );
+    });
+
+    await withFetch(async () => new Response('null', { status: 200 }), async () => {
+      await assert.rejects(
+        api(path, { body: { sample: true } }),
+        error => !(error instanceof ApiError) && /响应无法解析，结果未知/.test(error.message),
+        `${path} null JSON 须按写语义报结果未知`,
+      );
+    });
+  }
+
+  for (const path of okxNumberedWritePaths) {
+    await withFetch((_input, init) => new Promise((_resolve, reject) => {
+      init.signal.addEventListener('abort', () => reject(init.signal.reason), { once: true });
+    }), async () => {
+      await assert.rejects(
+        writeTradeRequest(path, { requestId: '12345678-0000-0000-0000-123456789abc', sample: true }, { timeoutMs: 5 }),
+        error => !(error instanceof ApiError) && error.name === 'TimeoutError' && /请求超时，结果未知/.test(error.message),
+        `${path} writeTradeRequest 超时必须报结果未知`,
+      );
+    });
+  }
+});

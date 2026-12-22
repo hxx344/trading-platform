@@ -664,7 +664,7 @@ test('外来挂单与全部 6 类条件单拦截开仓；发单后 DB 失败触�
   assert.equal(foreignCase.fake.count('POST /api/v5/trade/order'), 0);
   foreignCase.fake.foreignPendingOrders = [];
 
-  // 2. 6 类条件单逐一拦截（conditional, oco, trigger, move_order_stop, twap, chase）
+  // 2. 7 类条件单逐一拦截（conditional, oco, trigger, move_order_stop, iceberg, twap, chase）
   for (const algoType of OKX_ALGO_ORD_TYPES) {
     foreignCase.fake.foreignAlgos = [];
     foreignCase.fake.addForeignAlgo(OKX_KORU_INST_ID, algoType);
@@ -729,4 +729,486 @@ test('外来挂单与全部 6 类条件单拦截开仓；发单后 DB 失败触�
     (err: unknown) => err instanceof ContractError && err.status === 409,
     'ledgerBlocked 激活期间必须 fail-closed 拦截所有新开仓预演',
   );
+});
+
+test('B-P0-1：Post-Only 在途部分成交后撤单遇网络错/重启转 attention -> reconcile 完整入账且费用不丢不重复', async t => {
+  // 场景 1：60 股在途部分成交 30 股 -> 撤单遇网络错转 attention -> 远端撤清余量 -> reconcile 完整入账 30 股，二次 reconcile 不重复记账
+  const c1 = await createReadyEngine(t);
+  c1.fake.ewyFillMode = 'partial_rest';
+  c1.fake.ewyPartialRatio = 0.5;
+  c1.fake.ewyPartialCount = 1;
+  c1.fake.script('POST /api/v5/trade/cancel-order', () => {
+    throw new TypeError('socket hang up during cancel');
+  });
+
+  const p1 = await c1.engine.previewOpen({
+    totalNotionalUsd: 8_000, // 单批 EWY 60 股
+    sliceEwyNotionalUsd: 6_000,
+    slippageBp: 35,
+    maxChaseTicks: 5,
+    maxRepostsPerSlice: 3,
+    sliceIntervalSec: 1,
+  }, signal());
+  const r1 = await c1.engine.executeOpen({ previewId: p1.previewId }, 'req-bp01-open1', 'sess-1', signal());
+  assert.equal(r1.position.status, 'attention', '在途部分成交后撤单网络异常必须转 attention');
+  assert.equal(cmp(r1.position.ewyQty, '0'), 0, '未终态前本地仓位尚未入账');
+
+  // 远端将剩余 30 股撤清（终态 canceled，累计成交 30 股）
+  const remoteOrd1 = [...c1.fake.orders.values()][0]!;
+  remoteOrd1.row.state = 'canceled';
+  remoteOrd1.row.cancelSource = '1';
+
+  const rec1 = await c1.engine.reconcile('req-bp01-rec1', 'sess-1', signal());
+  assert.equal(cmp(rec1.position.ewyQty, '30'), 0, 'reconcile 必须完整入账在途已成的 30 股，绝不丢账');
+  assert.ok(rec1.position.feesUsd > 0.5 && rec1.position.feesUsd < 0.7, `费用应约 0.60 USDT，实得 ${rec1.position.feesUsd}`);
+
+  const feesAfterFirstRec = rec1.position.feesUsd;
+  const rec1Again = await c1.engine.reconcile('req-bp01-rec1-again', 'sess-1', signal());
+  assert.equal(cmp(rec1Again.position.ewyQty, '30'), 0, '重复 reconcile 不得重复记账');
+  assert.equal(rec1Again.position.feesUsd, feesAfterFirstRec, '重复 reconcile 不得重复累计手续费');
+
+  // 场景 2：60 股在途部分成交 30 股 -> 撤单异常 -> 进程重启 -> 远端后续补齐成交满 60 股 -> 重启后 reconcile 完整入账全量 60 股
+  const dir2 = makeTempDir('tp-okx-koru-bp01-boot-');
+  const fake2 = new FakeOkxKoru(Date.UTC(2026, 11, 22, 16, 0, 0));
+  fake2.books[OKX_EWY_INST_ID] = { bid: '100.00', ask: '100.02', tickSz: '0.01', depthSize: '2000', tsOffsetMs: -100 };
+  fake2.books[OKX_KORU_INST_ID] = { bid: '50.000', ask: '50.020', tickSz: '0.001', depthSize: '2000', tsOffsetMs: -100 };
+  fake2.indexes[OKX_EWY_ULY] = { idxPx: '100.00', tsOffsetMs: -100 };
+  fake2.indexes[OKX_KORU_ULY] = { idxPx: '50.000', tsOffsetMs: -100 };
+  fake2.ewyFillMode = 'partial_rest';
+  fake2.ewyPartialRatio = 0.5;
+  fake2.ewyPartialCount = 1;
+  fake2.script('POST /api/v5/trade/cancel-order', () => {
+    throw new TypeError('network reset before reboot');
+  });
+
+  const e1 = createOkxKoruEngine({
+    dataDir: dir2,
+    fetchImpl: (url, init) => fake2.fetch(url, init),
+    now: () => fake2.clock,
+    sleep: async (ms) => { fake2.clock += ms; },
+  });
+  await e1.saveDedicatedAccount(FAKE_OKX_CREDENTIALS, signal());
+  await e1.refreshMarket(signal());
+  const p2 = await e1.previewOpen({
+    totalNotionalUsd: 8_000,
+    sliceEwyNotionalUsd: 6_000,
+    slippageBp: 35,
+    maxChaseTicks: 5,
+    maxRepostsPerSlice: 3,
+    sliceIntervalSec: 1,
+  }, signal());
+  const r2 = await e1.executeOpen({ previewId: p2.previewId }, 'req-bp01-open2', 'sess-1', signal());
+  assert.equal(r2.position.status, 'attention');
+  e1.close();
+
+  // 模拟崩溃期间远端成交剩余 30 股（总计 60 股，新增独立 tradeId 与更大 billId）
+  const remoteOrd2 = [...fake2.orders.values()][0]!;
+  remoteOrd2.row.state = 'filled';
+  remoteOrd2.row.accFillSz = '60';
+  remoteOrd2.row.avgPx = '100.00';
+  remoteOrd2.row.fee = '-1.200000';
+  fake2.setPosition(OKX_EWY_INST_ID, 'long', '60', '100.00');
+  fake2.fills.push({
+    instType: 'SWAP',
+    instId: OKX_EWY_INST_ID,
+    tradeId: '799000000001',
+    ordId: remoteOrd2.row.ordId,
+    clOrdId: remoteOrd2.row.clOrdId,
+    billId: '899000000000000001',
+    fillPx: '100.00',
+    fillSz: '30',
+    side: 'buy',
+    posSide: 'net',
+    execType: 'M',
+    feeCcy: 'USDT',
+    fee: '-0.600000',
+    ts: String(fake2.clock + 100),
+  });
+
+  const e2 = createOkxKoruEngine({
+    dataDir: dir2,
+    fetchImpl: (url, init) => fake2.fetch(url, init),
+    now: () => fake2.clock,
+    sleep: async (ms) => { fake2.clock += ms; },
+  });
+  t.after(() => { e2.close(); removeTempDir(dir2); });
+
+  const rec2 = await e2.reconcile('req-bp01-rec2', 'sess-1', signal());
+  assert.equal(cmp(rec2.position.ewyQty, '60'), 0, '重启后 reconcile 必须补齐并完整入账全量 60 股');
+  assert.ok(rec2.position.feesUsd > 1.1 && rec2.position.feesUsd < 1.3, `两笔成交总费用应约 1.20 USDT，实得 ${rec2.position.feesUsd}`);
+  const rec2Again = await e2.reconcile('req-bp01-rec2-again', 'sess-1', signal());
+  assert.equal(cmp(rec2Again.position.ewyQty, '60'), 0);
+  assert.equal(rec2Again.position.feesUsd, rec2.position.feesUsd);
+});
+
+test('B-P0-2 (L091)：reconcile 首读 positions 滞后空仓而 queryOrder 已成 60 股绝不抹零；远端突变 0 不绕过 L233 handoff', async t => {
+  // 1. 构造 502 uncertain 但远端已成 60 股，reconcile 首读 positions 滞后返回 []，queryOrder 返回已成 60 股 -> 引擎重读新鲜现场，绝不抹零
+  const lagCase = await createReadyEngine(t);
+  lagCase.fake.placeOrderFaultQueue.push({
+    instId: OKX_EWY_INST_ID,
+    kind: 'http_502',
+    createRemote: true,
+    remoteFillMode: 'filled',
+  });
+  const p1 = await lagCase.engine.previewOpen({
+    totalNotionalUsd: 8_000,
+    sliceEwyNotionalUsd: 6_000,
+    slippageBp: 35,
+    maxChaseTicks: 5,
+    maxRepostsPerSlice: 5,
+    sliceIntervalSec: 1,
+  }, signal());
+  const r1 = await lagCase.engine.executeOpen({ previewId: p1.previewId }, 'req-bp02-open', 'sess-1', signal());
+  assert.equal(r1.position.status, 'attention');
+  assert.equal(cmp(r1.position.ewyQty, '0'), 0);
+
+  lagCase.fake.positionsLagUntilOrderQuery = true;
+  const rec1 = await lagCase.engine.reconcile('req-bp02-rec-l091', 'sess-1', signal());
+  assert.equal(cmp(rec1.position.ewyQty, '60'), 0, 'L091：reconcile 绝不可用陈旧空仓抹零刚入账的 60 股');
+  assert.equal(cmp(rec1.remoteEwyLong, '60'), 0, 'reconcile 须在查单后重读新鲜远端持仓');
+  assert.equal(rec1.position.status, 'attention', '单边 60 股 EWY 无 KORU 对冲须保持 attention 等待修复');
+  assert.equal(rec1.resolved, false);
+
+  // 2. 本地非零（60 股 EWY）而远端突变为 0 -> 单次 reconcile 必须保持 attention，不得静默归零绕过 L233 handoff
+  lagCase.fake.setPosition(OKX_EWY_INST_ID, 'long', '0');
+  lagCase.fake.setPosition(OKX_KORU_INST_ID, 'short', '0');
+  const recZero = await lagCase.engine.reconcile('req-bp02-rec-zero', 'sess-1', signal());
+  assert.equal(recZero.resolved, false, '本地非零但远端突变为 0 时单次 reconcile 绝不可判 resolved=true');
+  assert.equal(recZero.position.status, 'attention', '必须保持 attention，强制走 L233 双读 handoff(flat_confirm)');
+  assert.equal(cmp(recZero.position.ewyQty, '60'), 0, '未走 L233 handoff 前不得静默把本地持仓抹零');
+});
+
+test('B-P0-3：多批开仓累计耗时超过短 settleTimeoutMs，首腿超时仍正常撤单且成交后 KORU 对冲不被中止', async t => {
+  const dir = makeTempDir('tp-okx-koru-bp03-');
+  const fake = new FakeOkxKoru(Date.UTC(2026, 11, 22, 16, 0, 0));
+  fake.books[OKX_EWY_INST_ID] = { bid: '100.00', ask: '100.02', tickSz: '0.01', depthSize: '2000', tsOffsetMs: -100 };
+  fake.books[OKX_KORU_INST_ID] = { bid: '50.000', ask: '50.020', tickSz: '0.001', depthSize: '2000', tsOffsetMs: -100 };
+  fake.indexes[OKX_EWY_ULY] = { idxPx: '100.00', tsOffsetMs: -100 };
+  fake.indexes[OKX_KORU_ULY] = { idxPx: '50.000', tsOffsetMs: -100 };
+
+  const shortSettleMs = 500;
+  const engine = createOkxKoruEngine({
+    dataDir: dir,
+    fetchImpl: (url, init) => fake.fetch(url, init),
+    now: () => fake.clock,
+    settleTimeoutMs: shortSettleMs,
+    pendingLagRetryDelayMs: 20,
+    sleep: async (ms, sig) => {
+      if (sig?.aborted) return;
+      const wallMs = Math.min(ms, 220);
+      await new Promise<void>(resolve => {
+        const onAbort = () => {
+          clearTimeout(timer);
+          resolve();
+        };
+        const timer = setTimeout(() => {
+          sig?.removeEventListener('abort', onAbort);
+          resolve();
+        }, wallMs);
+        sig?.addEventListener('abort', onAbort, { once: true });
+      });
+      if (!sig?.aborted) fake.clock += ms;
+    },
+  });
+  t.after(() => { engine.close(); removeTempDir(dir); });
+
+  await engine.saveDedicatedAccount(FAKE_OKX_CREDENTIALS, signal());
+  const cfg0 = engine.stateView().config;
+  engine.saveConfig({
+    expectedRevision: cfg0.revision,
+    config: { makerOrderTimeoutMs: 600 },
+  }, 'req-bp03-cfg', 'sess-1');
+  await engine.refreshMarket(signal());
+
+  // 第 1 批首单挂单等待 600ms（真实墙钟 > shortSettleMs=500ms）后触发超时撤单，撤单后切换立即满成并完成 2 批全量对冲
+  fake.ewyFillMode = 'rest';
+  fake.ewyFillAfterQueries = 0;
+  fake.script('POST /api/v5/trade/cancel-order', () => {
+    fake.ewyFillMode = 'full';
+    return null;
+  });
+
+  const prev = await engine.previewOpen({
+    totalNotionalUsd: 16_000, // 2 批：每批 60 EWY + 40 KORU
+    sliceEwyNotionalUsd: 6_000,
+    slippageBp: 35,
+    maxChaseTicks: 5,
+    maxRepostsPerSlice: 5,
+    sliceIntervalSec: 1,
+  }, signal());
+
+  const wallStart = Date.now();
+  const res = await engine.executeOpen({ previewId: prev.previewId }, 'req-bp03-open', 'sess-1', signal());
+  const wallElapsed = Date.now() - wallStart;
+
+  assert.ok(wallElapsed >= shortSettleMs, `累计墙钟耗时（${wallElapsed}ms）须超过 settleTimeoutMs（${shortSettleMs}ms）以覆盖外层超时回归`);
+  assert.ok(fake.count('POST /api/v5/trade/cancel-order') >= 1, '首腿超时必须正常发起撤单，绝不可跳过撤单留活单');
+  assert.equal(res.job.status, 'completed', '单阶段独立预算下多批开仓与 KORU 对冲须全部完成');
+  assert.equal(res.position.status, 'open');
+  assert.equal(cmp(res.position.ewyQty, '120'), 0);
+  assert.equal(cmp(res.position.koruQty, '80'), 0);
+});
+
+test('B-P1-1：long_short_mode 双向持仓只减平仓遇 L234 orders-pending 短暂滞留（回显 reduceOnly=false）有界重试通过', async t => {
+  const hedge = await createReadyEngine(t, { posMode: 'long_short_mode' });
+  const openPrev = await hedge.engine.previewOpen({
+    totalNotionalUsd: 8_000, // EWY 60 股 + KORU 40 张
+    sliceEwyNotionalUsd: 6_000,
+    slippageBp: 35,
+    maxChaseTicks: 5,
+    maxRepostsPerSlice: 5,
+    sliceIntervalSec: 1,
+  }, signal());
+  await hedge.engine.executeOpen({ previewId: openPrev.previewId }, 'req-bp11-open', 'sess-1', signal());
+
+  // 双向只减平仓：首腿 50% 部分成交撤余并在 orders-pending 短暂滞留 2 次（远端回显 reduceOnly="false"）
+  hedge.fake.ewyFillMode = 'partial_rest';
+  hedge.fake.ewyPartialRatio = 0.5;
+  hedge.fake.ewyPartialCount = 1;
+  hedge.fake.pendingLagReads = 2;
+
+  await hedge.engine.refreshMarket(signal());
+  const closePrev = await hedge.engine.previewClose({
+    fullClose: false,
+    closeRatio: 0.5, // 目标平 30 股 EWY -> 50% 部分成交 15 股 -> 对冲平 10 张 KORU
+    sliceEwyNotionalUsd: 6_000,
+    slippageBp: 35,
+    maxChaseTicks: 5,
+    maxRepostsPerSlice: 5,
+    sliceIntervalSec: 1,
+  }, signal());
+
+  const pendingReadsBefore = hedge.fake.count('GET /api/v5/trade/orders-pending');
+  const closed = await hedge.engine.executeClose({ previewId: closePrev.previewId }, 'req-bp11-close', 'sess-1', signal());
+  const pendingReadsDelta = hedge.fake.count('GET /api/v5/trade/orders-pending') - pendingReadsBefore;
+
+  assert.equal(closed.job.status, 'completed', '双向持仓只减平仓 L234 滞留回显 reduceOnly=false 不得误转 attention');
+  assert.equal(closed.position.status, 'open');
+  assert.equal(cmp(closed.position.ewyQty, '45'), 0);
+  assert.equal(cmp(closed.position.koruQty, '30'), 0);
+  assert.ok(pendingReadsDelta >= 3, `L234 滞留应触发多次 orders-pending 复读核清，实得 ${pendingReadsDelta}`);
+});
+
+test('B-P1-3：executeClose 全平兜底 KORU 尾单遇 IOC 零成交或部分成交耗尽重试 -> 转 attention + 告警，绝不静默标 completed', async t => {
+  const seedKoruOnlyOpen = async () => {
+    const ctx = await createReadyEngine(t);
+    ctx.fake.setPosition(OKX_EWY_INST_ID, 'long', '0');
+    ctx.fake.setPosition(OKX_KORU_INST_ID, 'short', '40', '50.000');
+    const ho = await ctx.engine.handoff({ mode: 'sync_remote', confirmed: true }, 'req-bp13-seed', 'sess-1', signal());
+    assert.equal(ho.position.status, 'open');
+    assert.equal(cmp(ho.position.ewyQty, '0'), 0);
+    assert.equal(cmp(ho.position.koruQty, '40'), 0);
+    await ctx.engine.refreshMarket(signal());
+    return ctx;
+  };
+
+  // 1. 全平兜底 KORU 尾单连续 IOC 零成交耗尽重试
+  const zeroTail = await seedKoruOnlyOpen();
+  for (let i = 0; i < 5; i++) {
+    zeroTail.fake.iocOutcomeQueue.push({ instId: OKX_KORU_INST_ID, side: 'buy', mode: 'zero' });
+  }
+  const zp = await zeroTail.engine.previewClose({
+    fullClose: true,
+    sliceEwyNotionalUsd: 6_000,
+    slippageBp: 35,
+    maxChaseTicks: 5,
+    maxRepostsPerSlice: 5,
+    sliceIntervalSec: 1,
+  }, signal());
+  const zr = await zeroTail.engine.executeClose({ previewId: zp.previewId }, 'req-bp13-zero', 'sess-1', signal());
+  assert.equal(zr.job.status, 'attention', '全平 KORU 尾单零成交耗尽重试绝不可静默标 completed');
+  assert.equal(zr.position.status, 'attention');
+  assert.equal(cmp(zr.position.koruQty, '40'), 0);
+  assert.ok(zeroTail.alerts.some(a => a.category === 'exdiv-arb-fault'), '尾单零成交失败必须触发 exdiv-arb-fault 告警');
+  assert.equal(
+    zeroTail.fake.callsFor('POST /api/v5/trade/order').filter(c => c.body?.instId === OKX_KORU_INST_ID).length,
+    3,
+    '全平尾单须执行有界重试（3 次）后再转 attention',
+  );
+
+  // 2. 全平兜底 KORU 尾单连续 IOC 部分成交耗尽重试仍留残仓
+  const partialTail = await seedKoruOnlyOpen();
+  for (let i = 0; i < 5; i++) {
+    partialTail.fake.iocOutcomeQueue.push({ instId: OKX_KORU_INST_ID, side: 'buy', mode: 'partial', partialRatio: 0.2 });
+  }
+  const pp = await partialTail.engine.previewClose({
+    fullClose: true,
+    sliceEwyNotionalUsd: 6_000,
+    slippageBp: 35,
+    maxChaseTicks: 5,
+    maxRepostsPerSlice: 5,
+    sliceIntervalSec: 1,
+  }, signal());
+  const pr = await partialTail.engine.executeClose({ previewId: pp.previewId }, 'req-bp13-partial', 'sess-1', signal());
+  assert.equal(pr.job.status, 'attention', '全平 KORU 尾单部分成交耗尽仍有余量绝不可静默标 completed');
+  assert.equal(pr.position.status, 'attention');
+  assert.ok(cmp(pr.position.koruQty, '0') > 0 && cmp(pr.position.koruQty, '40') < 0, '应准确扣除已部分平掉的 KORU 并保留余量');
+  assert.ok(partialTail.alerts.some(a => a.category === 'exdiv-arb-fault'), '尾单部分成交未清必须触发 exdiv-arb-fault 告警');
+  assert.equal(
+    partialTail.fake.callsFor('POST /api/v5/trade/order').filter(c => c.body?.instId === OKX_KORU_INST_ID).length,
+    3,
+  );
+});
+
+test('B-P1-4：残腿失衡在缺新鲜指数价时 reconcile 仍保持 attention（fail-closed）', async t => {
+  const ctx = await createReadyEngine(t);
+  ctx.fake.koruIocMode = 'partial';
+  ctx.fake.koruIocPartialRatio = 0.2;
+  ctx.fake.koruIocPartialCount = 10;
+
+  const prev = await ctx.engine.previewOpen({
+    totalNotionalUsd: 8_000, // EWY 60 股，目标 KORU 40 张，IOC 部分成交留下严重失衡双腿
+    sliceEwyNotionalUsd: 6_000,
+    slippageBp: 35,
+    maxChaseTicks: 5,
+    maxRepostsPerSlice: 5,
+    sliceIntervalSec: 1,
+  }, signal());
+  const opened = await ctx.engine.executeOpen({ previewId: prev.previewId }, 'req-bp14-open', 'sess-1', signal());
+  assert.equal(opened.position.status, 'attention');
+  assert.ok(cmp(opened.position.ewyQty, '60') === 0 && cmp(opened.position.koruQty, '0') > 0 && cmp(opened.position.koruQty, '35') < 0);
+
+  // 令 KORU 指数价缺失，reconcile 绝不可 fail-open 清除 attention
+  ctx.fake.indexFaults[OKX_KORU_ULY] = 'missing';
+  const rec = await ctx.engine.reconcile('req-bp14-rec', 'sess-1', signal());
+  assert.equal(rec.resolved, false, '双腿均非零但缺新鲜指数价时 reconcile 必须 fail-closed 不可恢复 open');
+  assert.equal(rec.position.status, 'attention');
+});
+
+test('B-P1-5：切换另一 UID 账户后调 reconcile / handoff 必抛 409 uid_mismatch 且不抹平原持仓', async t => {
+  let activeUid = FAKE_OKX_UID;
+  const ctx = await createReadyEngine(t, {
+    engineOverrides: {
+      nativeOkxAccount: () => ({
+        credentials: { ...FAKE_OKX_CREDENTIALS },
+        uid: activeUid,
+        accountMode: 'cross',
+        savedAt: new Date(Date.UTC(2026, 11, 22, 16, 0, 0)).toISOString(),
+      }),
+    },
+  });
+
+  // 切到 native 账户 A（8800112233）开仓并进入 attention
+  const cfg0 = ctx.engine.stateView().config;
+  ctx.engine.saveConfig({ expectedRevision: cfg0.revision, config: { accountSource: 'native' } }, 'req-bp15-src', 'sess-1');
+  ctx.fake.koruIocMode = 'zero';
+  await ctx.engine.refreshMarket(signal());
+  const prev = await ctx.engine.previewOpen({
+    totalNotionalUsd: 8_000,
+    sliceEwyNotionalUsd: 6_000,
+    slippageBp: 35,
+    maxChaseTicks: 5,
+    maxRepostsPerSlice: 5,
+    sliceIntervalSec: 1,
+  }, signal());
+  await ctx.engine.executeOpen({ previewId: prev.previewId }, 'req-bp15-open', 'sess-1', signal());
+  assert.equal(ctx.engine.stateView().position.status, 'attention');
+
+  // 模拟外部将 native 账户替换为另一空仓账户 B（9900223344）
+  activeUid = '9900223344';
+  ctx.fake.uid = '9900223344';
+  ctx.fake.setPosition(OKX_EWY_INST_ID, 'long', '0');
+  ctx.fake.setPosition(OKX_KORU_INST_ID, 'short', '0');
+
+  await assert.rejects(
+    () => ctx.engine.reconcile('req-bp15-rec', 'sess-1', signal()),
+    (err: unknown) => err instanceof ContractError && err.status === 409 && err.code === 'uid_mismatch',
+    '跨 UID 调 reconcile 必须抛 409 uid_mismatch',
+  );
+  await assert.rejects(
+    () => ctx.engine.handoff({ mode: 'flat_confirm', confirmed: true }, 'req-bp15-ho', 'sess-1', signal()),
+    (err: unknown) => err instanceof ContractError && err.status === 409 && err.code === 'uid_mismatch',
+    '跨 UID 调 handoff 必须抛 409 uid_mismatch',
+  );
+
+  const after = ctx.engine.stateView();
+  assert.equal(after.position.status, 'attention', '跨 UID 拦截后原持仓不得被篡改或归零');
+  assert.equal(cmp(after.position.ewyQty, '60'), 0);
+});
+
+test('F-P1-1：400/409 确定性业务拒绝落盘 tradeRequest.state=rejected，换新 requestId 可立即重试成功', async t => {
+  const { fake, engine } = await createReadyEngine(t);
+
+  // 1. preview_expired -> state === 'rejected' -> 换新 requestId 立即成功
+  await assert.rejects(
+    () => engine.executeOpen({ previewId: 'okp-open-nonexistent' }, 'req-fp11-open-rej', 'sess-1', signal()),
+    (err: unknown) => err instanceof ContractError && err.status === 409 && err.code === 'preview_expired',
+  );
+  const openRejRec = engine.tradeRequest('req-fp11-open-rej', 'sess-1');
+  assert.ok(openRejRec !== null && openRejRec.state === 'rejected', 'preview_expired 拒绝须落盘 tradeRequest.state=rejected');
+
+  const prev = await engine.previewOpen({
+    totalNotionalUsd: 8_000,
+    sliceEwyNotionalUsd: 6_000,
+    slippageBp: 35,
+    maxChaseTicks: 5,
+    maxRepostsPerSlice: 5,
+    sliceIntervalSec: 1,
+  }, signal());
+  const openOk = await engine.executeOpen({ previewId: prev.previewId }, 'req-fp11-open-ok', 'sess-1', signal());
+  assert.equal(openOk.job.status, 'completed');
+  assert.equal(engine.tradeRequest('req-fp11-open-ok', 'sess-1')?.state, 'accepted');
+
+  // 2. config_revision_conflict -> state === 'rejected' -> 换新 requestId 立即成功
+  assert.throws(
+    () => engine.saveConfig({ expectedRevision: 999, config: { slippageBp: 45 } }, 'req-fp11-cfg-rej', 'sess-1'),
+    (err: unknown) => err instanceof ContractError && err.status === 409 && err.code === 'config_revision_conflict',
+  );
+  assert.equal(engine.tradeRequest('req-fp11-cfg-rej', 'sess-1')?.state, 'rejected');
+
+  const curRev = engine.stateView().config.revision;
+  const cfgOk = engine.saveConfig({ expectedRevision: curRev, config: { slippageBp: 45 } }, 'req-fp11-cfg-ok', 'sess-1');
+  assert.equal(cfgOk.slippageBp, 45);
+  assert.equal(engine.tradeRequest('req-fp11-cfg-ok', 'sess-1')?.state, 'accepted');
+
+  // 3. handoff_open_orders -> state === 'rejected' -> 清挂单后换新 requestId 立即成功
+  fake.addForeignOrder(OKX_EWY_INST_ID, 'foreignOrdFp11');
+  await assert.rejects(
+    () => engine.handoff({ mode: 'sync_remote', confirmed: true }, 'req-fp11-ho-rej', 'sess-1', signal()),
+    (err: unknown) => err instanceof ContractError && err.status === 409 && err.code === 'handoff_open_orders',
+  );
+  assert.equal(engine.tradeRequest('req-fp11-ho-rej', 'sess-1')?.state, 'rejected');
+
+  fake.foreignPendingOrders = [];
+  const hoOk = await engine.handoff({ mode: 'sync_remote', confirmed: true }, 'req-fp11-ho-ok', 'sess-1', signal());
+  assert.equal(hoOk.mode, 'sync_remote');
+  assert.equal(engine.tradeRequest('req-fp11-ho-ok', 'sess-1')?.state, 'accepted');
+});
+
+test('F-P2-4 & B-P2-5：handoff 审计备注写入 job.summary；stateView 与写回执对 bindingUid 打码脱敏且内部 l205Claims 保持原 UID', async t => {
+  const { fake, engine } = await createReadyEngine(t);
+
+  const prev = await engine.previewOpen({
+    totalNotionalUsd: 8_000,
+    sliceEwyNotionalUsd: 6_000,
+    slippageBp: 35,
+    maxChaseTicks: 5,
+    maxRepostsPerSlice: 5,
+    sliceIntervalSec: 1,
+  }, signal());
+  const opened = await engine.executeOpen({ previewId: prev.previewId }, 'req-mask-open', 'sess-1', signal());
+
+  // B-P2-5：写回执与 stateView 绝不暴露明文 UID，内部 l205Claims 保持完整原 UID
+  assert.equal(JSON.stringify(opened).includes(FAKE_OKX_UID), false, 'executeOpen 回执不得暴露明文 UID');
+  assert.notEqual(opened.position.bindingUid, FAKE_OKX_UID);
+  assert.notEqual(opened.job.bindingUid, FAKE_OKX_UID);
+
+  const st = engine.stateView();
+  assert.equal(JSON.stringify(st).includes(FAKE_OKX_UID), false, 'stateView 不得暴露明文 UID');
+  assert.ok(st.position.bindingUid !== null && st.position.bindingUid !== FAKE_OKX_UID);
+  assert.ok(st.recentJobs.length > 0 && st.recentJobs.every(j => j.bindingUid !== FAKE_OKX_UID));
+  assert.equal(engine.l205Claims().uid, FAKE_OKX_UID, '内部 l205Claims().uid 必须保留完整原 UID');
+
+  // F-P2-4：handoff 传入可选 note 并进入 job.summary（且回执同样脱敏）
+  fake.setPosition(OKX_EWY_INST_ID, 'long', '0');
+  fake.setPosition(OKX_KORU_INST_ID, 'short', '0');
+  const auditNote = '已在 OKX 人工清仓并核对零挂单 #audit-42';
+  const hoRes = await engine.handoff(
+    { mode: 'flat_confirm', confirmed: true, note: auditNote },
+    'req-note-ho',
+    'sess-1',
+    signal(),
+  );
+  assert.ok(hoRes.job.summary.includes(auditNote), `handoff note 须写入 job.summary，实得：${hoRes.job.summary}`);
+  assert.equal(JSON.stringify(hoRes).includes(FAKE_OKX_UID), false, 'handoff 回执不得暴露明文 UID');
 });

@@ -24,7 +24,7 @@ async function fixture(t: TestContext, extra: Partial<ServiceOptions> = {}) {
     uid: '42', at: 0, available: '100000', equity: '100000', initialMargin: '0', positions: flat(), openOrders: [], risks: {},
     leverage: { GATE: '10', BINANCE: '10', OKX: '10' }, openBlocked: null,
   };
-  const orders: Order[] = [], notices: string[] = [];
+  const orders: Order[] = [], notices: string[] = [], noticeKeys = new Set<string>();
   let sent = 0, locked = false;
   const flags = {
     now: Date.now(), shortBid: '10.01', hidden: false, lost: false,
@@ -47,7 +47,7 @@ async function fixture(t: TestContext, extra: Partial<ServiceOptions> = {}) {
     async pause(ms) { flags.now += ms; },
     holdLocks: async () => { assert.equal(locked, false); locked = true; return { release() { locked = false; } }; },
     market: { async read(short) { return { gate: quote('GATE'), short: quote(short) }; } },
-    notifyOnce: (_key, text) => { notices.push(text); },
+    notifyOnce: (key, text) => { if (!noticeKeys.has(key)) { noticeKeys.add(key); notices.push(text); } },
     clientFactory: (_credentials, _fetch, guard) => ({
       async account() { return structuredClone({ ...a, at: flags.now }); },
       async history() { return { orders: [], trades: [] }; },
@@ -322,7 +322,7 @@ test('实仓与归属不符时不下单，恢复一致后才续跑；授权满 2
   f.a.positions.GATE = '20';
   await f.run(600);
   assert.equal(f.orders.length, 2);
-  assert.equal(f.notices.filter(n => /已自动恢复 6 次仍未通过，系统会继续重试/.test(n)).length, 1);
+  assert.equal(f.notices.filter(n => /已自动恢复 \d+ 次仍未通过，系统会继续重试/.test(n)).length, 1);
   assert.match((await f.job()).message, /秒后自动恢复（\d+\/40）/);
   f.a.positions.GATE = '15';
   await f.run(500, status(f, 'completed'));
@@ -409,6 +409,8 @@ test('降级期间用户重新继续又暂停的任务，再次升级后不唤�
       await f.run(300);
       assert.equal(f.orders.length, 2);
       assert.equal((await f.job()).status, 'paused');
+      assert.equal((await f.job()).autoResume?.attempts, 0);
+      assert.deepEqual(f.notices, []);
     }
   }
 });

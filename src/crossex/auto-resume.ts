@@ -268,7 +268,7 @@ export async function runAutoResume({ runtime, lock, guardL205, notify }: Deps) 
       j.message = reason + '。' + wait / 1000 + ' 秒后自动恢复（' + attempts + '/' + MAX_ATTEMPTS + '）';
       if (j.pushChecks?.[0]?.reason !== '自动恢复时，' + reason) logCheck(j, now(), '自动恢复时，' + reason, '继续自动复查');
     });
-    if (attempts === NOTICE_AT) {
+    if (attempts >= NOTICE_AT) {
       try {
         notify?.('cx-auto-wait-' + job.id + '-' + book.state.job!.done,
           '【CrossEx 分批任务】' + reason + '。已自动恢复 ' + attempts + ' 次仍未通过，系统会继续重试，需要人工处理时请先点暂停');

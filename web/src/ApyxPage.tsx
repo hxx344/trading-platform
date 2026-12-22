@@ -808,6 +808,9 @@ export function ApyxPage({ tab, onExpired }: { tab: ApyxTab; onExpired: () => vo
               ) : snap.morpho.markets.map(m => {
                 const highUtil = (m.utilization ?? 0) >= 0.9;
                 const midUtil = !highUtil && (m.utilization ?? 0) >= 0.85;
+                const showUsd = m.rpcPriceAt === undefined || (
+                  snap.sources.rpc.ok && !isSnapshotStale && now - m.rpcPriceAt <= apyxStaleAfterMs(snap)
+                );
                 return <tr key={m.marketId}>
                   <td>
                     <div className="apyx-market-cell">
@@ -817,19 +820,20 @@ export function ApyxPage({ tab, onExpired }: { tab: ApyxTab; onExpired: () => vo
                       </span>
                     </div>
                     <small className="apyx-cell-sub">{fmtShortAddr(m.marketId)}</small>
+                    {showUsd && m.rpcPriceAt !== undefined ? <small className="apyx-cell-sub">美元估值用 RPC 报价 · {fmtDateTime(m.rpcPriceAt)}</small> : null}
                   </td>
                   <td className="num">{fmtFractionPct(m.lltv, 0)}</td>
                   <td className="num">
                     {fmtCompactAmount(m.supplyAssets)} {m.loanSymbol}
-                    {m.supplyUsd !== null ? <small className="apyx-cell-sub">{fmtCompactUsd(m.supplyUsd)}</small> : null}
+                    {showUsd && m.supplyUsd !== null ? <small className="apyx-cell-sub">{fmtCompactUsd(m.supplyUsd)}</small> : null}
                   </td>
                   <td className="num">
                     {fmtCompactAmount(m.borrowAssets)} {m.loanSymbol}
-                    {m.borrowUsd !== null ? <small className="apyx-cell-sub">{fmtCompactUsd(m.borrowUsd)}</small> : null}
+                    {showUsd && m.borrowUsd !== null ? <small className="apyx-cell-sub">{fmtCompactUsd(m.borrowUsd)}</small> : null}
                   </td>
                   <td className="num">
                     {fmtCompactAmount(m.liquidityAssets)} {m.loanSymbol}
-                    {m.liquidityUsd !== null ? <small className="apyx-cell-sub">{fmtCompactUsd(m.liquidityUsd)}</small> : null}
+                    {showUsd && m.liquidityUsd !== null ? <small className="apyx-cell-sub">{fmtCompactUsd(m.liquidityUsd)}</small> : null}
                   </td>
                   <td className="num">
                     <span className={`apyx-pill ${highUtil ? 'err' : midUtil ? 'warn' : 'ok'}`}>

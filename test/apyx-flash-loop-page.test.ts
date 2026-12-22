@@ -25,6 +25,7 @@ import {
   validateFlashLoopConfig,
 } from '../src/apyx/flash-loop-types.ts';
 import { buildFlashLoopOwnerCalldata, serializeFlashLoopGuardConfig } from '../src/apyx/flash-loop-wallet.ts';
+import { buildClosePreviewKey, matchesClosePreview, type ClosePreviewIntent } from '../web/src/ApyxFlashLoopClosePreview.ts';
 import { APYX_TABS, apyxHref } from '../web/src/apyx-exec-form.ts';
 import {
   buildFlashLoopRejectAddresses,
@@ -4057,6 +4058,46 @@ test('主网实盘开平仓试单表单门禁、小额格式化与确认文案�
     warnings: [],
     quotedAt: 1_800_000_000_000,
   };
+  // #247：预检与确认都使用原始整数。指定仓应先扣已撤押量，再受整库余额限制。
+  const intent: ClosePreviewIntent = {
+    closeMode: 'ratio_50', positionId: pos1.id, routerPreference: 'pendle', customWithdrawApy: '', customRepayShares: '',
+  };
+  const key = buildClosePreviewKey(closeState, intent);
+  for (const delta of [
+    { revision: closeState.revision + 1 }, { sessionId: 'new-session' },
+    { mode: closeState.mode === 'live' ? 'observe' as const : 'live' as const },
+    { wallet: { ...closeState.wallet, operatorAddress: 'other' } },
+    { binance: { ...closeState.binance, account: 'other' } },
+    { activePositions: [{ ...pos1, borrowSharesRaw: '75000000000001' }] },
+    { activePositions: [{ ...pos1, binanceAccountKey: 'new-account' }] },
+    { activePositions: [{ ...pos1, closedCollateralApyRaw: '1' }] },
+  ]) assert.notEqual(buildClosePreviewKey({ ...closeState, ...delta }, intent), key);
+  assert.equal(buildClosePreviewKey({ ...closeState, updatedAt: closeState.updatedAt + 1 }, intent), key);
+  assert.equal(matchesClosePreview(closeState, intent, closePreviewMock), true);
+  for (const delta of [
+    { vaultCollateralRaw: '160000000000000000000' }, { vaultBorrowSharesRaw: '75000000000001' },
+    { vaultAddress: 'other' }, { positionId: null }, { closeRatioPct: 25 },
+    { resolvedWithdrawApyRaw: '40000000000000000001' }, { resolvedRepayShares: '75000000000001' },
+    { resolvedRepayShares: '-1' }, { resolvedRepayShares: null },
+  ]) assert.equal(matchesClosePreview(closeState, intent, { ...closePreviewMock, ...delta }), false);
+  for (const ratio of [25, 50] as const) {
+    for (const [positionId, remaining, expectedBase] of [
+      [null, 40n, 80n], [pos1.id, 110n, 80n], [pos1.id, 57n, 57n], [pos1.id, 1n, 1n],
+    ] as const) {
+      const vault = 80n * 10n ** 18n + 7n;
+      const rem = remaining === 1n ? 1n : remaining * 10n ** 18n + 7n;
+      const partial = structuredClone(closeState);
+      partial.wallet.onchain!.positionState!.collateral = vault.toString();
+      partial.activePositions[0]!.collateralApyRaw = (rem + 100n).toString();
+      partial.activePositions[0]!.closedCollateralApyRaw = '100';
+      const base = expectedBase === 80n ? vault : rem;
+      const desired = base * BigInt(ratio) / 100n || 1n;
+      const request = { ...intent, closeMode: `ratio_${ratio}` as const, positionId };
+      const preview = { ...closePreviewMock, positionId, closeRatioPct: ratio, vaultCollateralRaw: vault.toString(), resolvedWithdrawApyRaw: desired.toString() };
+      assert.equal(matchesClosePreview(partial, request, preview), true);
+      assert.equal(matchesClosePreview(partial, request, { ...preview, resolvedWithdrawApyRaw: (desired + 1n).toString() }), false);
+    }
+  }
   const closeTxt = flashLoopLiveTestCloseConfirmText(closeState, {
     closeMode: 'ratio_50',
     positionId: 'pos-live-1',
@@ -4190,7 +4231,8 @@ test('主网实盘开平仓试单表单门禁、小额格式化与确认文案�
   assert.match(flTabSrc, /tone:\s*'danger'/);
   assert.match(flTabSrc, /formatRawToken\(rawToString\(ps\.collateral\),\s*18,\s*18\)/);
   assert.match(flTabSrc, /liveTestActionLockRef/);
-  assert.match(flTabSrc, /buildLivePositionsDigest/);
+  assert.match(flTabSrc, /matchesClosePreview\(syncedState, closeIntent, res\)/);
+  assert.match(flTabSrc, /matchesClosePreview\(cur, closeIntent, preview\)/);
   assert.match(flTabSrc, /unmountAbortRef/);
   assert.match(flTabSrc, /buildOpenPreviewKey\(beforeState,/);
   assert.match(flTabSrc, /buildClosePreviewKey\(\s*beforeState,/);

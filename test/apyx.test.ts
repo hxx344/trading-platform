@@ -759,6 +759,105 @@ test('Feed 休市参考锚分离、Chainlink phase 边界回填与手动刷新 1
   feed.close();
 });
 
+for (const absent of ['404', 'null'] as const) {
+  test(`#264 RPC 失效后 Morpho 新状态与 ${absent} 无价、负缓存、独立价格分别处理`, async t => {
+    let now = 1_775_375_600_000;
+    let failRpc = false;
+    let supply = 500_000n;
+    let priceRequests = 0;
+    let independentPrice: number | null = null;
+    let stateLatency = 0;
+    const apx = restMarketRow(264);
+    const apy = restMarketRow(265, { collateral_token: APYX_CONTRACTS.apxUsd, loan_token: APYX_CONTRACTS.apyUsd });
+    const feed = createApyxFeed({
+      now: () => now, activePollMs: 30_000, idlePollMs: 30_000, enableBackfill: false, log: () => {},
+      rpc: {
+        async fetchOnchainSnapshot() {
+          if (failRpc) throw new Error('RPC unavailable');
+          const result = refOnchain({ at: now, cappedCr: 0.9, roundAgg: 1n, cappedCrUpdatedAt: now, strcOracleUsd: 90, strcOracleUpdatedAt: now });
+          result.curves.apxUsdc.spotMidPrice = 0.85;
+          result.curves.apyApx.spotMidPrice = 1.4;
+          return result;
+        },
+        async fetchOracleRoundsBatch() { return []; },
+      },
+      strc: {
+        async fetchComparison(oraclePrice) {
+          return { ok: true, error: null, detail: 'mock', comparison: {
+            source: 'monitor', primaryVenue: 'binance', markPrice: 90, fundingAnnualized: 0, oraclePrice, perpVsOraclePct: 0, venues: [],
+          } };
+        },
+      },
+      fetchImpl: async url => {
+        const u = new URL(url);
+        if (u.pathname === '/v0/blue/markets') return jsonResponse({ data: [apx, apy], cursor: null });
+        if (u.pathname.endsWith('/state')) {
+          const id = u.pathname.includes(apx.market_id) ? apx.market_id : apy.market_id;
+          if (id === apx.market_id) now += stateLatency;
+          return jsonResponse(restStatePayload(id, {
+            total_supply_assets: (supply * 10n ** 18n).toString(),
+            total_borrow_assets: (200_000n * 10n ** 18n).toString(),
+          }));
+        }
+        if (u.pathname.endsWith('/price')) {
+          priceRequests++;
+          if (independentPrice === null && absent === '404') return jsonResponse({}, 404);
+          return jsonResponse({ data: { price: independentPrice } });
+        }
+        throw new Error(`unexpected: ${url}`);
+      },
+    });
+    t.after(() => feed.close());
+    const first = await feed.pollOnce();
+    assert.equal(priceRequests, 2);
+    assert.equal(first.morpho.markets.find(m => m.marketId === apx.market_id)?.supplyUsd, 425_000);
+    assert.equal(first.morpho.markets.find(m => m.marketId === apy.market_id)?.supplyUsd, 595_000);
+    for (const m of first.morpho.markets) assert.equal(m.rpcPriceAt, now);
+    now += first.staleAfterMs + 1;
+    failRpc = true;
+    supply = 1_000_000n;
+    const missing = await feed.pollOnce();
+    assert.equal(priceRequests, 2, '命中无价负缓存');
+    assert.equal(missing.sources.rpc.error, 'RPC unavailable');
+    assert.equal(missing.stale, true);
+    assert.equal(missing.sources.morpho.ok, true);
+    assert.equal(missing.sources.morpho.at, now);
+    const verifyNoPrice = (markets: typeof first.morpho.markets) => {
+      assert.equal(markets.length, 2);
+      for (const m of markets) {
+        assert.equal(m.source, 'rest');
+        assert.equal(m.supplyAssets, 1_000_000);
+        assert.equal(m.borrowAssets, 200_000);
+        assert.equal(m.liquidityAssets, 800_000);
+        assert.ok(m.borrowApy !== null);
+        assert.equal(m.rpcPriceAt, undefined);
+        assert.deepEqual([m.supplyUsd, m.borrowUsd, m.liquidityUsd], [null, null, null]);
+      }
+    };
+    verifyNoPrice(missing.morpho.markets);
+    now += 300_001;
+    verifyNoPrice((await feed.pollOnce()).morpho.markets);
+    assert.equal(priceRequests, 4, '负缓存过期后重新请求价格');
+    now += 300_001;
+    independentPrice = 0.92;
+    const independent = await feed.pollOnce();
+    assert.equal(independent.sources.rpc.ok, false);
+    for (const m of independent.morpho.markets) {
+      assert.equal(m.rpcPriceAt, undefined);
+      assert.deepEqual([m.supplyUsd, m.borrowUsd, m.liquidityUsd], [920_000, 184_000, 736_000]);
+    }
+    // 本轮 RPC 成功，但 REST 返回时它已过期，不能把美元价格时间改成 REST 完成时间。
+    failRpc = false;
+    independentPrice = null;
+    now += 60_001;
+    stateLatency = first.staleAfterMs + 1;
+    const slow = await feed.pollOnce();
+    assert.equal(slow.sources.rpc.ok, true);
+    assert.equal(slow.sources.morpho.at, now);
+    verifyNoPrice(slow.morpho.markets);
+  });
+}
+
 test('P1-1：STRC 与 Morpho 采集失败过期后不复用旧价且绝不污染历史样本', async () => {
   let t = 1_775_386_000_000;
   let strcFail = false;

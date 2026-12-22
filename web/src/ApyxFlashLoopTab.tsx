@@ -21,10 +21,11 @@ import {
   Square,
   Zap,
 } from 'lucide-react';
-import { useEffect, useMemo, useRef, useState, type Dispatch, type SetStateAction } from 'react';
+import { useEffect, useLayoutEffect, useMemo, useRef, useState, type Dispatch, type SetStateAction } from 'react';
 import { tradeRequestWritePath } from '../../src/trade-request.ts';
 import { api, ApiError } from './api.ts';
 import { useDialogGuard } from './AppDialog.tsx';
+import { buildClosePreviewKey, matchesClosePreview, type ClosePreviewIntent } from './ApyxFlashLoopClosePreview.ts';
 import { ApyxLoopVaultPanel } from './ApyxLoopVaultPanel.tsx';
 import { copyTextSafe, downloadJsonFile } from './apyx-browser-utils.ts';
 import type { DeployedProfileFile, DeploySessionMemory } from './apyx-vault-deploy.ts';
@@ -739,12 +740,6 @@ export function ApyxFlashLoopTab({
       setLiveTestCloseLoading(false);
     }
   };
-  const buildLivePositionsDigest = (s: FlashLoopStateView): string =>
-    s.activePositions
-      .filter(p => p.mode === 'live' && p.status !== 'closed')
-      .map(p => `${p.id}:${p.status}:${p.hedgeQty}:${p.unwoundHedgeQty}:${p.collateralApyRaw}:${p.closedCollateralApyRaw}`)
-      .join(',');
-
   const buildOpenPreviewKey = (
     s: FlashLoopStateView,
     equityStr: string,
@@ -762,41 +757,29 @@ export function ApyxFlashLoopTab({
       router,
     ].join('|');
   };
-  const buildClosePreviewKey = (
-    s: FlashLoopStateView,
-    mode: FlashLoopLiveTestCloseMode,
-    posId: string,
-    router: FlashLoopRouterPreference,
-    withdrawApyStr: string,
-    repaySharesStr: string,
-  ): string => {
-    const vsLocal = s.wallet.onchain?.vaultState;
-    return [
-      s.wallet.vaultAddress ?? '',
-      String(s.revision),
-      String(vsLocal?.paused ?? ''),
-      String(vsLocal?.allowOperatorDeLoop ?? ''),
-      rawToString(vsLocal?.minSellPrice) ?? '',
-      String(vsLocal?.maxLtvBps ?? ''),
-      buildLivePositionsDigest(s),
-      mode,
-      posId,
-      router,
-      withdrawApyStr,
-      repaySharesStr,
-    ].join('|');
-  };
 
   const liveTestOpenEquityNum = Number(liveTestOpenEquity.trim());
   const liveTestOpenKey = buildOpenPreviewKey(state, liveTestOpenEquity.trim(), liveTestOpenRouter);
-  const liveTestCloseKey = buildClosePreviewKey(
-    state,
-    liveTestCloseMode,
-    liveTestClosePosId,
-    liveTestCloseRouter,
-    liveTestCustomWithdrawApy.trim(),
-    liveTestCustomRepayShares.trim(),
-  );
+  const closeIntent: ClosePreviewIntent = {
+    closeMode: liveTestCloseMode,
+    positionId: liveTestClosePosId || null,
+    routerPreference: liveTestCloseRouter,
+    customWithdrawApy: liveTestCustomWithdrawApy.trim(),
+    customRepayShares: liveTestCustomRepayShares.trim(),
+  };
+  const liveTestCloseKey = buildClosePreviewKey(state, closeIntent);
+  const closeGeneration = useRef(0);
+  useLayoutEffect(() => {
+    // 同一笔操作中即使又切回原选择，也不能接收上一次的迟到应答。
+    closeGeneration.current++;
+    liveTestCloseAbortRef.current?.abort();
+    setLiveTestClosePreview(null);
+  }, [liveTestCloseKey, liveTestTab, liveError]);
+
+  const rejectChangedClose = () => {
+    setLiveTestClosePreview(null);
+    setLiveTestCloseError('预检与当前金库、会话、账户或持仓不一致，已中止平仓，请重新预检');
+  };
 
   const fetchLiveTestOpenPreview = async (
     fromAction = false,
@@ -893,14 +876,11 @@ export function ApyxFlashLoopTab({
   };
 
   const fetchLiveTestClosePreview = async (
-    fromAction = false,
-  ): Promise<{ preview: FlashLoopLiveTestPreview; syncedState: FlashLoopStateView | null } | null> => {
-    if (!fromAction && liveTestActionLockRef.current) return null;
-    const mode = liveTestCloseMode;
-    const posId = liveTestClosePosId;
-    const router = liveTestCloseRouter;
-    const withdrawApyStr = liveTestCustomWithdrawApy.trim();
-    const repaySharesStr = liveTestCustomRepayShares.trim();
+    actionState?: FlashLoopStateView,
+  ): Promise<{ preview: FlashLoopLiveTestPreview; syncedState: FlashLoopStateView } | null> => {
+    if (!actionState && liveTestActionLockRef.current) return null;
+    const key = buildClosePreviewKey(actionState ?? stateRef.current, closeIntent);
+    const { closeMode: mode, positionId: posId, customWithdrawApy: withdrawApyStr, customRepayShares: repaySharesStr } = closeIntent;
     if (mode === 'position' && !posId) {
       setLiveTestCloseError('请先选择目标实盘持仓');
       return null;
@@ -916,37 +896,42 @@ export function ApyxFlashLoopTab({
     liveTestCloseAbortRef.current = ctrl;
     setLiveTestCloseLoading(true);
     setLiveTestCloseError(null);
+    setLiveTestClosePreview(null);
     try {
       const res = await api<FlashLoopLiveTestPreview>(`${APYX_FLASH_LOOP_BASE}/live-test/preview`, {
         body: buildLiveTestClosePreviewBody(),
         timeoutMs: 20_000,
         signal: ctrl.signal,
       });
-      if (ctrl.signal.aborted) return null;
-      let syncedState: FlashLoopStateView | null = null;
+      if (ctrl.signal.aborted || !dialog.isAlive()) return null;
+      const readState = () => api<FlashLoopStateView>(`${APYX_FLASH_LOOP_BASE}/state`, {
+        timeoutMs: 12_000,
+        signal: ctrl.signal,
+      });
+      let syncedState: FlashLoopStateView;
       try {
-        syncedState = await api<FlashLoopStateView>(`${APYX_FLASH_LOOP_BASE}/state`, {
-          timeoutMs: 12_000,
-          signal: ctrl.signal,
-        });
-      } catch (syncErr) {
-        if (ctrl.signal.aborted) return null;
-        if (syncErr instanceof ApiError && syncErr.status === 401) { onExpired(); return null; }
+        syncedState = await readState();
+      } catch (error) {
+        if (ctrl.signal.aborted || !dialog.isAlive()) return null;
+        if (error instanceof ApiError && error.status === 401) throw error;
+        if (!actionState) {
+          void onRefresh();
+          throw error;
+        }
+        // 提交路径只补读一次。补读仍须核对原始预检，失败时不缓存。
+        syncedState = await readState();
       }
-      if (ctrl.signal.aborted) return null;
-      if (syncedState) {
-        onCommit?.(syncedState);
-        setLiveTestClosePreview({
-          key: buildClosePreviewKey(syncedState, mode, posId, router, withdrawApyStr, repaySharesStr),
-          data: res,
-        });
-      } else {
-        setLiveTestClosePreview({
-          key: buildClosePreviewKey(stateRef.current, mode, posId, router, withdrawApyStr, repaySharesStr),
-          data: res,
-        });
-        void onRefresh();
+      if (ctrl.signal.aborted || !dialog.isAlive()) return null;
+      if (buildClosePreviewKey(stateRef.current, closeIntent) !== key) {
+        rejectChangedClose();
+        return null;
       }
+      onCommit?.(syncedState);
+      if (buildClosePreviewKey(syncedState, closeIntent) !== key || (res.ok && !matchesClosePreview(syncedState, closeIntent, res))) {
+        rejectChangedClose();
+        return null;
+      }
+      setLiveTestClosePreview({ key, data: res });
       return { preview: res, syncedState };
     } catch (error) {
       if (ctrl.signal.aborted) return null;
@@ -1167,15 +1152,20 @@ export function ApyxFlashLoopTab({
     setLiveTestActionBusy(true);
     const unmountSignal = getUnmountSignal();
     try {
-      let beforeState = stateRef.current;
+      const generation = closeGeneration.current;
+      let beforeState: FlashLoopStateView;
       setLiveTestCloseLoading(true);
       try {
         const fresh = await api<FlashLoopStateView>(`${APYX_FLASH_LOOP_BASE}/state`, {
           timeoutMs: 12_000,
           signal: unmountSignal,
         });
-        if (!dialog.isAlive()) return;
+        if (!dialog.isAlive() || closeGeneration.current !== generation) return;
         onCommit?.(fresh);
+        if (buildClosePreviewKey(fresh, closeIntent) !== liveTestCloseKey) {
+          rejectChangedClose();
+          return;
+        }
         beforeState = fresh;
       } catch (error) {
         if (unmountSignal.aborted || !dialog.isAlive()) return;
@@ -1187,64 +1177,25 @@ export function ApyxFlashLoopTab({
       }
       if (!dialog.isAlive() || busyRef.current) return;
 
-      const closeBlockerOpts = {
-        closeMode: liveTestCloseMode,
-        positionId: liveTestClosePosId || null,
-        routerPreference: liveTestCloseRouter,
-        customWithdrawApy: liveTestCustomWithdrawApy,
-        customRepayShares: liveTestCustomRepayShares,
-      };
-      const closeBlocker = flashLoopLiveTestCloseBlocker(beforeState, null, closeBlockerOpts);
+      const closeBlocker = flashLoopLiveTestCloseBlocker(beforeState, liveErrorRef.current, closeIntent);
       if (closeBlocker) {
         setNotice({ tone: 'warning', text: closeBlocker });
         return;
       }
 
-      const beforeCol = rawToString(beforeState.wallet.onchain?.positionState?.collateral);
-      const beforeShares = rawToString(beforeState.wallet.onchain?.positionState?.borrowShares);
-      const beforeCloseKey = buildClosePreviewKey(
-        beforeState,
-        liveTestCloseMode,
-        liveTestClosePosId,
-        liveTestCloseRouter,
-        liveTestCustomWithdrawApy.trim(),
-        liveTestCustomRepayShares.trim(),
-      );
+      const beforeCloseKey = buildClosePreviewKey(beforeState, closeIntent);
       let preview = liveTestClosePreview
         && liveTestClosePreview.key === beforeCloseKey
         && (Date.now() - liveTestClosePreview.data.quotedAt <= 15_000)
-        && liveTestClosePreview.data.vaultAddress === beforeState.wallet.vaultAddress
-        && liveTestClosePreview.data.vaultCollateralRaw === beforeCol
-        && liveTestClosePreview.data.vaultBorrowSharesRaw === beforeShares
+        && matchesClosePreview(beforeState, closeIntent, liveTestClosePreview.data)
         ? liveTestClosePreview.data
         : null;
       if (!preview) {
-        const fetched = await fetchLiveTestClosePreview(true);
-        if (!fetched || !dialog.isAlive() || busyRef.current) return;
+        const fetched = await fetchLiveTestClosePreview(beforeState);
+        if (!fetched || !dialog.isAlive() || busyRef.current || closeGeneration.current !== generation) return;
         preview = fetched.preview;
-        if (!preview.ok) {
-          setNotice({ tone: 'warning', text: preview.blockers[0] ?? '平仓试单预检未通过，请查看阻塞项' });
-          return;
-        }
-        if (fetched.syncedState) {
-          beforeState = fetched.syncedState;
-        } else {
-          try {
-            const synced = await api<FlashLoopStateView>(`${APYX_FLASH_LOOP_BASE}/state`, {
-              timeoutMs: 12_000,
-              signal: unmountSignal,
-            });
-            if (!dialog.isAlive() || busyRef.current) return;
-            onCommit?.(synced);
-            beforeState = synced;
-          } catch (error) {
-            if (unmountSignal.aborted || !dialog.isAlive()) return;
-            if (error instanceof ApiError && error.status === 401) { onExpired(); return; }
-            handleApiError(error, '平仓试单预检后同步状态失败');
-            return;
-          }
-        }
-        const reCloseBlocker = flashLoopLiveTestCloseBlocker(beforeState, null, closeBlockerOpts);
+        beforeState = fetched.syncedState;
+        const reCloseBlocker = flashLoopLiveTestCloseBlocker(beforeState, liveErrorRef.current, closeIntent);
         if (reCloseBlocker) {
           setNotice({ tone: 'warning', text: reCloseBlocker });
           return;
@@ -1262,14 +1213,6 @@ export function ApyxFlashLoopTab({
         return;
       }
       const snapSessionId = latestBeforeConfirm.sessionId;
-      const snapMode = latestBeforeConfirm.mode;
-      const snapOnchainCollateral = rawToString(latestBeforeConfirm.wallet.onchain?.positionState?.collateral);
-      const snapOnchainBorrowShares = rawToString(latestBeforeConfirm.wallet.onchain?.positionState?.borrowShares);
-      const snapPaused = latestBeforeConfirm.wallet.onchain?.vaultState?.paused ?? null;
-      const snapAllowOperatorDeLoop = latestBeforeConfirm.wallet.onchain?.vaultState?.allowOperatorDeLoop ?? null;
-      const snapMinSellPrice = rawToString(latestBeforeConfirm.wallet.onchain?.vaultState?.minSellPrice);
-      const snapMaxLtvBps = latestBeforeConfirm.wallet.onchain?.vaultState?.maxLtvBps ?? null;
-      const snapPositionsDigest = buildLivePositionsDigest(latestBeforeConfirm);
       const isRatioMode = liveTestCloseMode === 'ratio_25' || liveTestCloseMode === 'ratio_50';
       const effectivePosId = (liveTestCloseMode === 'position' || liveTestCloseMode === 'short_only')
         ? (liveTestClosePosId || preview.positionId || null)
@@ -1305,7 +1248,7 @@ export function ApyxFlashLoopTab({
           tone: 'danger',
         },
       );
-      if (!ok || !dialog.isAlive() || busyRef.current) return;
+      if (!ok || !dialog.isAlive() || busyRef.current || closeGeneration.current !== generation) return;
 
       setBusySync('fl-deloop');
       setNotice(null);
@@ -1314,28 +1257,17 @@ export function ApyxFlashLoopTab({
           timeoutMs: 12_000,
           signal: unmountSignal,
         });
-        if (!dialog.isAlive()) return;
+        if (!dialog.isAlive() || closeGeneration.current !== generation) return;
         onCommit?.(cur);
-        const afterCloseBlocker = flashLoopLiveTestCloseBlocker(cur, null, {
-          ...closeBlockerOpts,
+        const afterCloseBlocker = flashLoopLiveTestCloseBlocker(cur, liveErrorRef.current, {
+          ...closeIntent,
           positionId: effectivePosId,
         });
         if (afterCloseBlocker) {
           setNotice({ tone: 'warning', text: `确认期间平仓条件已变化：${afterCloseBlocker}` });
           return;
         }
-        if (
-          cur.wallet.vaultAddress !== snapVault
-          || cur.sessionId !== snapSessionId
-          || cur.mode !== snapMode
-          || rawToString(cur.wallet.onchain?.positionState?.collateral) !== snapOnchainCollateral
-          || rawToString(cur.wallet.onchain?.positionState?.borrowShares) !== snapOnchainBorrowShares
-          || (cur.wallet.onchain?.vaultState?.paused ?? null) !== snapPaused
-          || (cur.wallet.onchain?.vaultState?.allowOperatorDeLoop ?? null) !== snapAllowOperatorDeLoop
-          || rawToString(cur.wallet.onchain?.vaultState?.minSellPrice) !== snapMinSellPrice
-          || (cur.wallet.onchain?.vaultState?.maxLtvBps ?? null) !== snapMaxLtvBps
-          || buildLivePositionsDigest(cur) !== snapPositionsDigest
-        ) {
+        if (buildClosePreviewKey(cur, closeIntent) !== beforeCloseKey || !matchesClosePreview(cur, closeIntent, preview)) {
           setNotice({ tone: 'warning', text: '确认期间金库护栏、会话、模式、实盘持仓或链上抵押/借债份额已变化，已中止平仓，请重新预检确认' });
           return;
         }
@@ -1741,13 +1673,7 @@ export function ApyxFlashLoopTab({
       binding,
       flashLoopLiveTestOpenBlocker(state, liveError, liveTestOpenEquityNum, liveTestOpenRouter),
     );
-  const liveTestCloseEffectiveBlocker = flashLoopLiveTestCloseBlocker(state, liveError, {
-    closeMode: liveTestCloseMode,
-    positionId: liveTestClosePosId || null,
-    routerPreference: liveTestCloseRouter,
-    customWithdrawApy: liveTestCustomWithdrawApy,
-    customRepayShares: liveTestCustomRepayShares,
-  });
+  const liveTestCloseEffectiveBlocker = flashLoopLiveTestCloseBlocker(state, liveError, closeIntent);
   const matchedOpenPreview = liveTestOpenPreview && liveTestOpenPreview.key === liveTestOpenKey
     ? liveTestOpenPreview.data
     : null;

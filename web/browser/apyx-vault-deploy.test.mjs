@@ -369,6 +369,153 @@ describe('Apyx 一键部署与自动生成热钱包浏览器验收', { concurren
   before(async () => { browser = await launchBrowser(); });
   after(async () => { await browser?.close(); });
 
+  for (const size of [viewport, mobile]) {
+    test(`#247 循环贷比例平仓丢弃异代预检，同源整数仅提交一次（${size.width}）`, async t => {
+      const bound = {
+        vaultAddress: '0x4444444444444444444444444444444444444444',
+        operator: '0x5555555555555555555555555555555555555555',
+        expectedOwner: COLD_OWNER, expectedCodeHash: RUNTIME_HASH,
+        marketId: FLASH_LOOP_CONTRACTS.morphoApyUsdcMarketId.toLowerCase(),
+      };
+      const state = makeFlashState(bound, Date.now());
+      const ps = state.wallet.onchain.positionState;
+      ps.collateral = '100000000000000000007';
+      ps.borrowShares = '75000000000000000003';
+      state.activePositions.push({
+        id: 'pos-247', mode: 'live', status: 'hedged', createdAt: Date.now(), vaultAddress: bound.vaultAddress,
+        marketId: bound.marketId, marketKey: 'apyusd-usdc', equityUsdc: 25, debtUsdc: 75, collateralApy: 80,
+        collateralApyRaw: '80000000000000000007', closedCollateralApyRaw: '10000000000000000000',
+        borrowSharesRaw: ps.borrowShares, hedgeQty: '0', unwoundHedgeQty: '0', routerUsed: 'pendle',
+      });
+      const requests = [];
+      const writes = [];
+      let afterPreview;
+      let syncFailures = 0;
+      let failedReads = 0;
+      const stub = makeStubModule({
+        getCowBound: () => null,
+        onFlashState: () => {
+          if (syncFailures > 0) {
+            syncFailures--;
+            failedReads++;
+            return { status: 503, body: { error: 'sync_failed', message: '模拟同步失败' } };
+          }
+          return { status: 200, body: state };
+        },
+        extraRoutes: [
+          { method: 'POST', path: '/api/apyx/flash-loop/live-test/preview', handle: async ctx => {
+            const input = await ctx.readJson();
+            requests.push(input);
+            const base = input.positionId ? 70000000000000000007n : BigInt(ps.collateral);
+            const preview = {
+              ...input, direction: 'close', ok: true, marketKey: 'apyusd-usdc', loanSymbol: 'USDC', loanDecimals: 6,
+              vaultAddress: bound.vaultAddress, vaultCollateralRaw: ps.collateral, vaultBorrowSharesRaw: ps.borrowShares,
+              closeAll: false, forceCloseShortOnly: false, positionId: input.positionId ?? null,
+              resolvedWithdrawApyRaw: (base * BigInt(input.closeRatioPct) / 100n).toString(),
+              resolvedRepayShares: '25400000000000000001', quotedAt: Date.now(), blockers: [], warnings: [],
+            };
+            await afterPreview?.();
+            return { status: 200, body: preview };
+          } },
+          { method: 'POST', path: '/api/apyx/flash-loop/deloop', handle: async ctx => {
+            writes.push(await ctx.readJson());
+            state.stats.totalDeLoops++;
+            return { status: 200, body: state };
+          } },
+        ],
+      });
+      const site = await serve(t, () => ({
+        moduleHttp: registerModuleHttp([stub]),
+        tradeRequests: {
+          apyx: {
+            domain: 'apyx', operations: ['fl-deloop'], writePaths: ['/api/apyx/flash-loop/deloop'],
+            async read() { return { state: 'unknown' }; },
+          },
+        },
+        shell: () => ({ modules: { apyx: true }, monitor: null }),
+      }));
+      const page = await openPage(t, browser, site, size);
+      await page.goto(`${site.origin}/#/apyx/flash-loop`);
+      await page.getByRole('tab', { name: /平仓试单/ }).click();
+      const mode = page.locator('#fl-live-test-close-mode');
+      const execute = page.getByRole('button', { name: '执行实盘平仓试单' });
+      const preflight = page.getByRole('button', { name: '只读平仓预检' });
+      const confirm = page.locator('dialog.tp-dialog').getByRole('button', { name: '确认主网实盘平仓' });
+      const rejected = page.getByText(/预检与当前金库、会话、账户或持仓不一致/);
+      await mode.selectOption('ratio_25');
+      afterPreview = () => { ps.collateral = '200000000000000000007'; };
+      await execute.click();
+      await rejected.waitFor();
+      assert.equal(await confirm.count(), 0);
+      assert.equal(writes.length, 0);
+      await checkApyxLayout(page, `#247-${size.width}`);
+      await mode.selectOption('ratio_50');
+      await page.locator('#fl-live-test-close-pos').selectOption('pos-247');
+      afterPreview = () => { syncFailures = 1; ps.borrowShares = '75000000000000000004'; };
+      await execute.click();
+      await rejected.waitFor();
+      assert.equal(failedReads, 1);
+      assert.equal(await confirm.count(), 0);
+      assert.equal(writes.length, 0);
+
+      // 缓存分支在弹窗后重新核对，若配置版本变化则不提交。
+      afterPreview = undefined;
+      await preflight.click();
+      await page.getByText('平仓预检通过，可执行').waitFor();
+      await execute.click();
+      await confirm.waitFor();
+      assert.equal(requests.length, 3);
+      state.revision++;
+      await confirm.click();
+      await page.getByText(/确认期间金库护栏/).waitFor();
+      assert.equal(writes.length, 0);
+
+      // 同源预检只提交一次，并保持超过 Number 安全整数的末位。
+      if (size === viewport) {
+        await mode.selectOption('ratio_25');
+        await page.locator('#fl-live-test-close-pos').selectOption('');
+      }
+      await execute.click();
+      await confirm.click();
+      await page.getByText(/主网实盘平仓试单已受理/).waitFor();
+      assert.equal(writes.length, 1);
+      assert.equal(writes[0].withdrawApyRaw, size === viewport ? '50000000000000000001' : '35000000000000000003');
+      assert.equal(writes[0].repayShares, '25400000000000000001');
+      assert.equal(writes[0].positionId, size === viewport ? undefined : 'pos-247');
+      assert.equal(writes[0].confirmWallet, bound.vaultAddress);
+      assert.equal(writes[0].expectedSessionId, state.sessionId);
+    });
+
+    test(`#264 Morpho 独立标注新鲜 RPC 估值，失效时撤下美元值（${size.width}）`, async t => {
+      const stub = makeStubModule({
+        getCowBound: () => null, getLoopBound: () => null,
+        onSnapshot: now => {
+          const snap = makeSnapshot(now);
+          const row = { ...snap.morpho.markets[1], source: 'rest', label: '测试池', rpcPriceAt: now - 1_000 };
+          snap.morpho.markets = [
+            row, { ...row, label: '过期池', marketId: '0x' + 'ab'.repeat(32), rpcPriceAt: now - snap.staleAfterMs - 1 },
+            { ...row, label: '独立价池', marketId: '0x' + 'cd'.repeat(32), rpcPriceAt: undefined },
+          ];
+          return { status: 200, body: snap };
+        },
+      });
+      const site = await serve(t, () => ({
+        moduleHttp: registerModuleHttp([stub]),
+        shell: () => ({ modules: { apyx: true }, monitor: null }),
+      }));
+      const page = await openPage(t, browser, site, size);
+      await page.goto(`${site.origin}/#/apyx`);
+      const pool = name => page.locator('tr').filter({ hasText: name });
+      await pool('测试池').getByText(/美元估值用 RPC 报价/).waitFor();
+      assert.match(await pool('测试池').innerText(), /\$2\.80M/);
+      assert.match(await pool('过期池').innerText(), /3\.00M apxUSD/);
+      assert.doesNotMatch(await pool('过期池').innerText(), /\$|RPC 报价/);
+      assert.match(await pool('独立价池').innerText(), /\$2\.80M/);
+      assert.doesNotMatch(await pool('独立价池').innerText(), /RPC 报价/);
+      await checkApyxLayout(page, `#264-${size.width}`);
+    });
+  }
+
   test('1280×800 与 390×844 默认 3 步一键部署、自动生成热钱包零落盘，CoW 瞬态 RPC 重试后自动绑定并展示 profile.json 下载', async t => {
     let cowBound = null;
     const cowCalls = [];

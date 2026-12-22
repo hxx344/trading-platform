@@ -481,7 +481,11 @@ export function createApyxFeed(options: ApyxFeedOptions = {}): ApyxFeed {
     const morphoExpired = morphoHealth.at === null
       || t - morphoHealth.at > staleAfterMs
       || (!morphoHealth.ok && t - morphoHealth.at > Math.max(180_000, activePollMs * 3));
-    const visibleMorphoMarkets = morphoExpired ? [] : lastMorphoMarkets;
+    const visibleMorphoMarkets = morphoExpired ? [] : lastMorphoMarkets.map(m => {
+      // REST 刷新数量不能替 Curve 报价续期，包括发现市场期间刚好跨过有效期的情况。
+      if (m.rpcPriceAt === undefined || (rpcFresh && m.rpcPriceAt <= t && t - m.rpcPriceAt <= staleAfterMs)) return m;
+      return { ...m, supplyUsd: null, borrowUsd: null, liquidityUsd: null, rpcPriceAt: undefined };
+    });
 
     const strcRef = currentStrcRef(onchain);
     // F17：K 线来源（binance_kline / hyperliquid_kline）只与同一场所的新鲜现价配对，避免跨所基差按 β 进入估算 CR
@@ -587,6 +591,7 @@ export function createApyxFeed(options: ApyxFeedOptions = {}): ApyxFeed {
 
   async function runPoll(signal?: AbortSignal, bypassEmptyCache = false): Promise<ApyxSnapshotView> {
     const mergedSignal = anySignal([stopController.signal, signal]);
+    const rpcPriceAt = now();
     const [rpcRes, strcRes] = await Promise.allSettled([
       rpc.fetchOnchainSnapshot(mergedSignal),
       strc.fetchComparison(lastOnchain?.strcOracleUsd ?? null, mergedSignal),
@@ -631,12 +636,14 @@ export function createApyxFeed(options: ApyxFeedOptions = {}): ApyxFeed {
       strcHealth = { ok: false, at: strcHealth.at, error: 'STRC 永续行情采集失败', detail: strcHealth.detail };
     }
 
+    const curves = rpcRes.status === 'fulfilled' ? rpcRes.value.curves : null;
+    const apxSpotMid = curves?.apxUsdc.spotMidPrice ?? null;
+    const apyInApxMid = curves?.apyApx.spotMidPrice ?? null;
     const spots = {
-      apxSpotMid: lastOnchain?.curves.apxUsdc.spotMidPrice ?? null,
-      apyInApxMid: lastOnchain?.curves.apyApx.spotMidPrice ?? null,
-      apyImpliedUsd: lastOnchain?.curves.apxUsdc.spotMidPrice && lastOnchain?.curves.apyApx.spotMidPrice
-        ? lastOnchain.curves.apxUsdc.spotMidPrice * lastOnchain.curves.apyApx.spotMidPrice
-        : null,
+      rpcPriceAt: curves ? rpcPriceAt : undefined,
+      apxSpotMid,
+      apyInApxMid,
+      apyImpliedUsd: apxSpotMid && apyInApxMid ? apxSpotMid * apyInApxMid : null,
     };
     const coreMap = rpcSucceeded ? (lastOnchain?.morphoCoreMarkets ?? new Map()) : new Map();
     const coreDetails = rpcSucceeded ? lastOnchain?.morphoCoreDetails : undefined;

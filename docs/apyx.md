@@ -1246,3 +1246,10 @@ Morpho 开仓以实际预算变化计本金，减仓分别记录撤押量与实�
   - 市场来源枚举与字段更新为 `source: 'onchain_irm' | 'rest' | 'onchain_fallback'`、`borrowApySource: 'onchain_irm' | 'rest' | null` 与 `discoveryComplete` / `discoveryError`；前端 `web/src/ApyxPage.tsx` 扩展池标签由 `GraphQL` 更新为 `Morpho API`，告警文案更新为 `Morpho REST`。
   - **保持不变**：`src/apyx/exec/*`、`src/apyx/flash-loop/*`、链上核心两池 `Multicall3 + AdaptiveCurveIrm + Oracle.price()` 主供数与实盘路径、SQLite schema、配置及 `install.sh` 均零改动。
 - **回滚版本**：**`v0.328.2`**（基线提交 `5a4372a7`），无数据或配置迁移，可无损回滚。
+
+## 32 循环贷平仓试单预检与 Morpho 估值时效（#247、#264，R3）
+
+- 平仓试单在申请预检前记录金库、市场、钱包、对冲账户、配置版本、会话、模式、实盘持仓及链上抵押和借债份额。读取缓存、获取新预检、同步状态和确认后复查时均须匹配。25% 和 50% 按整库抵押或指定仓剩余抵押与整库抵押的较小值，用链上整数单位核对撤押量。状态变化、同步失败或切页时丢弃旧结果，重新预检前不提交。
+- Morpho API 缺价时，apxUSD 和 apyUSD 只允许用本轮有效的 RPC 价格估值，沿用其独立采样时间。RPC 失败或过期时撤下依赖该报价的美元值，保留 REST 数量、利率及其独立有效的美元估值。保留 RPC 错误提示和告警保护。
+- 涉及 `web/src/ApyxFlashLoopTab.tsx`、平仓预检纯函数、`web/src/ApyxPage.tsx`、`src/apyx/{feed,morpho,model}.ts` 及对应页面、采集和浏览器替身测试。沿用现有页面、确认弹窗和编号请求。范围外包括执行器、自动开平仓、合约、共享 Morpho 客户端、凭据及数据库结构。
+- 回滚前停止新试单，核清在途链上交易和 STRC 委托，按原流程切回 `v0.358.0`（`e77e1a26`），无需迁移配置和数据。旧版仍有上述风险，回退后避免使用比例试单及 RPC 异常时的美元估值。

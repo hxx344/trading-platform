@@ -15,6 +15,7 @@ import type { FetchImpl, OnchainMorphoCoreState } from './rpc.ts';
 const MORPHO_TIMEOUT_MS = 12_000;
 
 export interface MorphoSpotPrices {
+  rpcPriceAt?: number;
   apxSpotMid: number | null;
   apyInApxMid: number | null;
   apyImpliedUsd: number | null;
@@ -68,7 +69,24 @@ function oracleVsSpotPct(collateralAddr: string, loanAddr: string, oraclePrice: 
 
 const CORE_ORDER = new Map<string, number>(MORPHO_CORE_MARKETS.map((m, i) => [m.marketId.toLowerCase(), i]));
 
-function mapRestMarket(item: MorphoRestMarketItem): MorphoMarketMetrics {
+// REST 独立价格优先。缺价时从原始数量折算，避免使用已为页面展示舍入的资产数量。
+function rpcValuation(item: MorphoRestMarketItem, spots: MorphoSpotPrices) {
+  const { supplyAssetsRaw: supply, borrowAssetsRaw: borrow, loanDecimals } = item;
+  if (item.supplyUsd !== null || supply === null || borrow === null || loanDecimals === null) return;
+  const loan = normalizeAddress(item.loanAddress);
+  const price = loan === normalizeAddress(APYX_CONTRACTS.apxUsd) ? spots.apxSpotMid
+    : loan === normalizeAddress(APYX_CONTRACTS.apyUsd) ? spots.apyImpliedUsd : null;
+  if (price === null || !Number.isFinite(price) || price <= 0) return;
+  const usd = (raw: bigint) => roundNum(scaleBigInt(raw, loanDecimals, 8) * price, 2);
+  return {
+    rpcPriceAt: spots.rpcPriceAt,
+    supplyUsd: usd(supply),
+    borrowUsd: usd(borrow),
+    liquidityUsd: usd(supply > borrow ? supply - borrow : 0n),
+  };
+}
+
+function mapRestMarket(item: MorphoRestMarketItem, spots: MorphoSpotPrices): MorphoMarketMetrics {
   return {
     marketId: item.marketId,
     label: `${item.collateralSymbol} / ${item.loanSymbol}`,
@@ -88,6 +106,7 @@ function mapRestMarket(item: MorphoRestMarketItem): MorphoMarketMetrics {
     supplyUsd: item.supplyUsd,
     borrowUsd: item.borrowUsd,
     liquidityUsd: item.liquidityUsd,
+    ...rpcValuation(item, spots),
     utilization: item.utilization,
     borrowApy: item.borrowApy,
     borrowApySource: item.borrowApy !== null ? 'rest' : null,
@@ -143,6 +162,8 @@ export function buildOnchainMorphoFallback(
       supplyUsd: supplyAssets !== null && loanUsdRate !== null ? roundNum(supplyAssets * loanUsdRate, 2) : null,
       borrowUsd: borrowAssets !== null && loanUsdRate !== null ? roundNum(borrowAssets * loanUsdRate, 2) : null,
       liquidityUsd: liquidityAssets !== null && loanUsdRate !== null ? roundNum(liquidityAssets * loanUsdRate, 2) : null,
+      rpcPriceAt: loanUsdRate !== null && normalizeAddress(meta.loanAddress) === normalizeAddress(APYX_CONTRACTS.apxUsd)
+        ? spots.rpcPriceAt : undefined,
       utilization,
       borrowApy,
       borrowApySource: hasOnchainIrm ? 'onchain_irm' : null,
@@ -196,6 +217,7 @@ export function mergeMorphoMarkets(
         supplyUsd: oc.supplyUsd ?? restItem.supplyUsd,
         borrowUsd: oc.borrowUsd ?? restItem.borrowUsd,
         liquidityUsd: oc.liquidityUsd ?? restItem.liquidityUsd,
+        rpcPriceAt: oc.supplyUsd !== null ? oc.rpcPriceAt : restItem.rpcPriceAt,
         supplyApy: oc.supplyApy ?? restItem.supplyApy,
       });
     } else {
@@ -220,6 +242,7 @@ export function mergeMorphoMarkets(
           supplyUsd: restItem.supplyUsd ?? oc.supplyUsd,
           borrowUsd: restItem.borrowUsd ?? oc.borrowUsd,
           liquidityUsd: restItem.liquidityUsd ?? oc.liquidityUsd,
+          rpcPriceAt: restItem.supplyUsd !== null ? restItem.rpcPriceAt : oc.rpcPriceAt,
           utilization: restItem.utilization ?? oc.utilization,
           oraclePriceRaw: oc.oraclePriceRaw ?? restItem.oraclePriceRaw ?? null,
           lastUpdate: oc.lastUpdate ?? restItem.lastUpdate ?? null,
@@ -305,12 +328,6 @@ export function createApyxMorphoClient(options: ApyxMorphoOptions = {}): ApyxMor
       const fallbackTokenUsdPrices = new Map<string, number>([
         [normalizeAddress(APYX_CONTRACTS.usdc), 1],
       ]);
-      if (spots.apxSpotMid !== null && Number.isFinite(spots.apxSpotMid) && spots.apxSpotMid > 0) {
-        fallbackTokenUsdPrices.set(normalizeAddress(APYX_CONTRACTS.apxUsd), spots.apxSpotMid);
-      }
-      if (spots.apyImpliedUsd !== null && Number.isFinite(spots.apyImpliedUsd) && spots.apyImpliedUsd > 0) {
-        fallbackTokenUsdPrices.set(normalizeAddress(APYX_CONTRACTS.apyUsd), spots.apyImpliedUsd);
-      }
 
       try {
         const restRes = await restClient.discoverMarkets({
@@ -328,7 +345,7 @@ export function createApyxMorphoClient(options: ApyxMorphoOptions = {}): ApyxMor
         const parsed: MorphoMarketMetrics[] = [];
         for (const item of restRes.markets) {
           if (item.skippedEmptyUnlisted) continue;
-          parsed.push(mapRestMarket(item));
+          parsed.push(mapRestMarket(item, spots));
         }
         const merged = mergeMorphoMarkets(parsed, onchainCore, spots, onchainDetails);
         return morphoOutcome(merged, restRes.complete ? null : (restRes.error ?? 'Morpho REST API 暂不可用'));

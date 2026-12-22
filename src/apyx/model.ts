@@ -143,6 +143,8 @@ export interface MorphoMarketMetrics {
   supplyUsd: number | null;
   borrowUsd: number | null;
   liquidityUsd: number | null;
+  /** 仅在美元估值使用 Curve 报价时记录 RPC 采样时间，独立于 Morpho 状态更新时间。 */
+  rpcPriceAt?: number;
   /** 利用率（0–1）。 */
   utilization: number | null;
   /** 借款年化（小数，如 0.325 = 32.5%）。 */

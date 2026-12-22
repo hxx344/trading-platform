@@ -1863,4 +1863,52 @@ test('单腿平衡未实现盈亏校准：positionMetrics 与 calibratedLegView 
   assert.equal(deg.calibratedRepairCount, 0);
   assert.equal(deg.calibrationUnavailableReason, '存在在途成交或待核委托，已按交易所原值展示');
   assert.equal(calibratedLegView(baseState.account.positionDetails.GATE, degradedState.pnlCalibrations.GATE_FUTURE_KORU_USDT).unavailableReason, '存在在途成交或待核委托，已按交易所原值展示');
+
+  // 4. [R2 P2-3] 多腿混合态（一腿 adjusted、另一腿 unavailable）：校准总浮盈、原值对照与降级原因同时保留
+  const mixedState = {
+    ...baseState,
+    pnlCalibrations: {
+      GATE_FUTURE_KORU_USDT: adjustedState.pnlCalibrations.GATE_FUTURE_KORU_USDT,
+      BINANCE_FUTURE_KORU_USDT: {
+        status: 'unavailable',
+        repairCount: 1,
+        reason: '对侧实仓与本模块记录不一致，已按交易所原值展示',
+      },
+    },
+  };
+  const mixed = positionMetrics(mixedState, 'BINANCE');
+  assert.equal(mixed.totalUnrealizedPnl, '-15.7786');
+  assert.equal(mixed.rawTotalUnrealizedPnl, '61.8614');
+  assert.equal(mixed.calibratedRepairCount, 1);
+  assert.equal(mixed.calibrationUnavailableReason, '对侧实仓与本模块记录不一致，已按交易所原值展示');
+
+  // 5. [R2 P2-3] 仅 extraSymbols 存在校准：不影响 KORU 三腿汇总，单腿视图仍生效
+  const ethSym = 'GATE_FUTURE_ETH_USDT';
+  const ethDetail = { qty: '10', entryPrice: '2966.6667', markPrice: '2800', notional: '28000', unrealizedPnl: '-1666.667' };
+  const extraOnlyState = {
+    ...baseState,
+    pnlCalibrations: {
+      [ethSym]: {
+        status: 'adjusted',
+        entryPrice: '3000',
+        unrealizedPnl: '-2000',
+        pnlDelta: '-333.333',
+        repairRealizedPnl: '-20',
+        repairCount: 1,
+        cancelledQty: '2',
+        mode: 'full',
+      },
+    },
+  };
+  const extraMetrics = positionMetrics(extraOnlyState, 'BINANCE');
+  assert.equal(extraMetrics.totalUnrealizedPnl, '61.8614');
+  assert.equal(extraMetrics.calibratedRepairCount, 0);
+  assert.equal(extraMetrics.calibrationDelta, null);
+  assert.equal(extraMetrics.calibrationUnavailableReason, null);
+  const ethLeg = calibratedLegView(ethDetail, extraOnlyState.pnlCalibrations[ethSym]);
+  assert.equal(ethLeg.calibrated, true);
+  assert.equal(ethLeg.entryPrice, '3000');
+  assert.equal(ethLeg.rawEntryPrice, '2966.6667');
+  assert.equal(ethLeg.unrealizedPnl, '-2000');
+  assert.equal(ethLeg.rawUnrealizedPnl, '-1666.667');
 });

@@ -159,7 +159,41 @@ function resolveEqualQtyPartner(
   activePair?: PairConfig,
   job?: Job | null,
 ): { ok: true; partner: string | null } | { ok: false; reason: string } {
+  const pair = job?.plan.pair ?? activePair;
+  if (pair && (pair.legA.symbol === sym || pair.legB.symbol === sym)) {
+    const ratio = safeDec(pair.ratio);
+    if (
+      pair.ratioMode !== 'qty'
+      || !ratio
+      || !ratio.eq(1)
+      || pair.navQtyRatio
+      || pair.indexQtyRatio
+      || koreaPair(pair)
+      || pair.legA.side === pair.legB.side
+    ) {
+      return { ok: false, reason: '非等量组合暂不支持单腿盈亏校准，已按交易所原值展示' };
+    }
+    const other = pair.legA.symbol === sym ? pair.legB : pair.legA;
+    if (!isTradingVenue(other.venue) || other.symbol === sym) {
+      return { ok: false, reason: '对侧腿不可交易或合约相同，已按交易所原值展示' };
+    }
+    if (!isLegacyKoruPair(pair)) {
+      return { ok: true, partner: other.symbol };
+    }
+  }
   if (LEGACY_SYM_SET.has(sym)) {
+    const hasNonLegacyActive = [
+      ...positions.keys(),
+      ...Object.entries(ownedMap)
+        .filter(([, v]) => {
+          const d = safeDec(v);
+          return Boolean(d && !d.isZero());
+        })
+        .map(([k]) => k),
+    ].some(s => !LEGACY_SYM_SET.has(s));
+    if (hasNonLegacyActive) {
+      return { ok: false, reason: '存在非默认组合持仓，无法确定配对归属，已按交易所原值展示' };
+    }
     const gateSym = legacyKoruSymbol('GATE');
     const bnSym = legacyKoruSymbol('BINANCE');
     const okxSym = legacyKoruSymbol('OKX');
@@ -178,23 +212,12 @@ function resolveEqualQtyPartner(
     if (job?.plan.short === 'BINANCE' || job?.plan.short === 'OKX') {
       return { ok: true, partner: legacyKoruSymbol(job.plan.short) };
     }
-    if (activePair && isLegacyKoruPair(activePair)) {
-      return { ok: true, partner: activePair.legB.symbol };
+    if (pair && isLegacyKoruPair(pair)) {
+      return { ok: true, partner: pair.legB.symbol };
     }
     return { ok: true, partner: bnSym };
   }
-  const pair = job?.plan.pair ?? activePair;
-  if (!pair || (pair.legA.symbol !== sym && pair.legB.symbol !== sym)) {
-    return { ok: false, reason: '当前合约未匹配到活跃等量配对，已按交易所原值展示' };
-  }
-  if (pair.ratioMode !== 'qty' || pair.navQtyRatio || pair.indexQtyRatio || koreaPair(pair)) {
-    return { ok: false, reason: '非等量组合暂不支持单腿盈亏校准，已按交易所原值展示' };
-  }
-  const other = pair.legA.symbol === sym ? pair.legB : pair.legA;
-  if (!isTradingVenue(other.venue) || other.symbol === sym) {
-    return { ok: false, reason: '对侧腿不可交易或合约相同，已按交易所原值展示' };
-  }
-  return { ok: true, partner: other.symbol };
+  return { ok: false, reason: '当前合约未匹配到活跃等量配对，已按交易所原值展示' };
 }
 
 function extractSymbolWindow(
@@ -216,13 +239,11 @@ function extractSymbolWindow(
   const reversed: WindowItem[] = [];
   for (let i = symRows.length - 1; i >= 0; i--) {
     const row = symRows[i]!;
-    if (createdMs !== null) {
-      if (typeof row.order.at !== 'number' || !Number.isFinite(row.order.at)) {
-        return { ok: false, reason: '持仓历史成交缺少有效时间戳，已按交易所原值展示' };
-      }
-      if (row.order.at < createdMs - TIME_SLACK_MS) {
-        break;
-      }
+    if (typeof row.order.at !== 'number' || !Number.isFinite(row.order.at)) {
+      return { ok: false, reason: '持仓历史成交缺少有效时间戳，已按交易所原值展示' };
+    }
+    if (createdMs !== null && row.order.at < createdMs - TIME_SLACK_MS) {
+      break;
     }
     if (row.order.side !== 'BUY' && row.order.side !== 'SELL') {
       return { ok: false, reason: '持仓历史成交缺少有效方向，已按交易所原值展示' };
@@ -317,12 +338,13 @@ function hasUnrecordedWindowEvent(
       }
     }
   }
-  const last = rebalance?.lastResult;
-  if (last && last.at >= floorAt) {
-    const filled = safeDec(last.filledQty);
-    const hasFillOrUnknown = Boolean((filled && filled.gt(0)) || last.status === 'unknown');
-    if (hasFillOrUnknown && (!last.symbol || symbols.has(last.symbol))) {
-      return '本轮持仓包含调仓成交记录，已按交易所原值展示';
+  if (rebalance) {
+    if (typeof rebalance.lastAutoAt === 'number' && Number.isFinite(rebalance.lastAutoAt) && rebalance.lastAutoAt >= floorAt) {
+      return '本轮持仓包含调仓记录，已按交易所原值展示';
+    }
+    const last = rebalance.lastResult;
+    if (last && typeof last.at === 'number' && Number.isFinite(last.at) && last.at >= floorAt) {
+      return '本轮持仓包含调仓记录，已按交易所原值展示';
     }
   }
   return null;
@@ -459,6 +481,10 @@ function calibrateSingleSymbol(
   const balanceOrdersInWindow = symWindow.filter(item => item.balKind !== null);
   if (balanceOrdersInWindow.length === 0) return undefined;
 
+  if (input.executionsTruncated) {
+    return unavailable('本地成交记录已截断，已按交易所原值展示', balanceOrdersInWindow.length);
+  }
+
   if (input.blocked) {
     return unavailable('执行账本暂不可写，已按交易所原值展示', balanceOrdersInWindow.length);
   }
@@ -485,10 +511,11 @@ function calibrateSingleSymbol(
     return unavailable('存在在途成交或待核委托，已按交易所原值展示', balanceOrdersInWindow.length);
   }
 
+  const symFirstAt = symWindow[0]!.order.at;
   const windowFloorAt = createdMs !== null
     ? createdMs - TIME_SLACK_MS
-    : fullHistory
-      ? symWindow[0]!.order.at - TIME_SLACK_MS
+    : fullHistory && typeof symFirstAt === 'number' && Number.isFinite(symFirstAt)
+      ? symFirstAt - TIME_SLACK_MS
       : Number.NEGATIVE_INFINITY;
   const unrecordedReason = hasUnrecordedWindowEvent(pairSyms, windowFloorAt, input);
   if (unrecordedReason) {
@@ -502,12 +529,13 @@ function calibrateSingleSymbol(
     return unavailable('交易所持仓均价或浮盈字段缺失，已按交易所原值展示', balanceOrdersInWindow.length);
   }
   const markNow = safeDec(detail?.markPrice);
-  if (markNow && markNow.gt(0)) {
-    const expectedU = qNow.mul(markNow.minus(entryNow));
-    const tol = D.max(LINEAR_UPNL_ABS_TOL, qNow.abs().mul(markNow).mul(LINEAR_UPNL_REL_TOL));
-    if (uNow.minus(expectedU).abs().gt(tol)) {
-      return unavailable('合约浮盈口径与线性公式不符，已按交易所原值展示', balanceOrdersInWindow.length);
-    }
+  if (!markNow || markNow.lte(0)) {
+    return unavailable('交易所持仓标记价缺失，无法校验线性浮盈口径，已按交易所原值展示', balanceOrdersInWindow.length);
+  }
+  const expectedU = qNow.mul(markNow.minus(entryNow));
+  const tol = D.max(LINEAR_UPNL_ABS_TOL, qNow.abs().mul(markNow).mul(LINEAR_UPNL_REL_TOL));
+  if (uNow.minus(expectedU).abs().gt(tol)) {
+    return unavailable('合约浮盈口径与线性公式不符，已按交易所原值展示', balanceOrdersInWindow.length);
   }
 
   let partnerWindow: WindowItem[] = [];
@@ -517,6 +545,19 @@ function calibrateSingleSymbol(
     const partnerExtract = extractSymbolWindow(partnerSym, partnerAccQty, partnerCreatedParsed.ms, executions);
     if (!partnerExtract.ok) return unavailable('对侧' + partnerExtract.reason, balanceOrdersInWindow.length);
     partnerWindow = partnerExtract.window;
+  }
+
+  // Ensure partnerWindow covers every filled partner execution occurring during sym's lifecycle.
+  const symFirstRowid = symWindow[0]!.rowid;
+  const partnerWindowRowids = new Set(partnerWindow.map(item => item.rowid));
+  const missingPartnerFill = executions.some(row => {
+    if (row.rowid < symFirstRowid || partnerWindowRowids.has(row.rowid)) return false;
+    if (safeOrderSymbol(row.order) !== partnerSym) return false;
+    const filled = safeDec(row.order.filled);
+    return !filled || filled.gt(0);
+  });
+  if (missingPartnerFill) {
+    return unavailable('对侧生命周期不完整，无法核验跨腿平衡归属，已按交易所原值展示', balanceOrdersInWindow.length);
   }
 
   const batchAlloc = allocateUnhedgedByBatch(sym, partnerSym, symWindow, partnerWindow, executions);
@@ -543,6 +584,9 @@ function calibrateSingleSymbol(
       continue;
     }
 
+    if ((item.balKind === 'reduce') !== !item.isOpen) {
+      return unavailable('单腿平衡委托方向与只减标记矛盾，已按交易所原值展示', balanceOrdersInWindow.length);
+    }
     const ownStack = item.balKind === 'reduce' ? unhedgedOpen[leg]! : unhedgedClose[leg]!;
     const oppStack = item.balKind === 'reduce' ? unhedgedClose[other]! : unhedgedOpen[other]!;
     const ownAvail = stackTotal(ownStack);
@@ -554,6 +598,11 @@ function calibrateSingleSymbol(
     if (ownAvail.gte(item.filled)) {
       const popped = popLifo(ownStack, item.filled);
       if (!popped) return unavailable('单腿平衡匹配失败，已按交易所原值展示', balanceOrdersInWindow.length);
+      for (const lot of popped) {
+        if (item.order.side === lot.side) {
+          return unavailable('单腿平衡与前置单腿方向冲突，已按交易所原值展示', balanceOrdersInWindow.length);
+        }
+      }
       if (leg === sym) {
         cancelQtyByRowid.set(item.rowid, (cancelQtyByRowid.get(item.rowid) ?? ZERO).plus(item.filled));
         repairCount += 1;
@@ -569,6 +618,11 @@ function calibrateSingleSymbol(
       // Catch-up balance on opposite leg (Case 2 / Case 3): no MWA distortion on `leg`.
       const popped = popLifo(oppStack, item.filled);
       if (!popped) return unavailable('对侧单腿平衡匹配失败，已按交易所原值展示', balanceOrdersInWindow.length);
+      for (const lot of popped) {
+        if (item.order.side === lot.side) {
+          return unavailable('对侧单腿平衡与前置单腿方向冲突，已按交易所原值展示', balanceOrdersInWindow.length);
+        }
+      }
     } else {
       return unavailable(
         leg === sym

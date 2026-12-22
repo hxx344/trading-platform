@@ -538,6 +538,146 @@ test('全部 fail-closed 失败路径与 0 成交挂单不降级验证', () => {
     ],
   });
   assert.equal(withEmptyRows?.[GATE_SYM]?.status, 'adjusted');
+
+  // 13) [R2 P1-1] executionsTruncated=true 严格 fail-closed
+  const truncRes = calibratePositionPnl({ ...baseInput(), executionsTruncated: true });
+  assert.equal(truncRes?.[GATE_SYM]?.status, 'unavailable');
+  assert.match(truncRes![GATE_SYM]!.reason!, /截断/);
+
+  // 14) [R2 P1-2] LEGACY_SYM_SET 成员处于 koreaPair / exdiv(navQtyRatio/indexQtyRatio) / 非 1:1 / 同向组合时全部 fail-closed
+  const krOnKoruPair: PairConfig = {
+    id: 'korea-koru-ewy',
+    legA: { venue: 'BINANCE', symbol: KORU, side: 'SHORT' },
+    legB: { venue: 'GATE', symbol: EWY, side: 'LONG' },
+    ratioMode: 'notional',
+    ratio: '3',
+  };
+  const krOnKoruAcc = makeAccount(
+    { BINANCE: '-100', extra: { [KORU]: '-100', [EWY]: '20' } },
+    {
+      [KORU]: { qty: '-100', entryPrice: '6.5', markPrice: '6.2', unrealizedPnl: '30' },
+      [EWY]: { qty: '20', entryPrice: '100', markPrice: '98', unrealizedPnl: '-40' },
+    },
+  );
+  const krOnKoruRes = calibratePositionPnl({
+    account: krOnKoruAcc,
+    owned: { GATE: '0', BINANCE: '-100', OKX: '0' },
+    ownedBySymbol: { [KORU]: '-100', [EWY]: '20' },
+    activePair: krOnKoruPair,
+    executions: [
+      rec(1, makeOrder({ venue: 'BINANCE', symbol: KORU, side: 'SELL', qty: '100', filled: '100', average: '6.5', reduceOnly: false, text: `cx-m-${UUID1}` })),
+      rec(2, makeOrder({ venue: 'BINANCE', symbol: KORU, side: 'SELL', qty: '20', filled: '20', average: '6.3', reduceOnly: false, text: `cx-m-${UUID2}` })),
+      rec(3, makeOrder({ venue: 'BINANCE', symbol: KORU, side: 'BUY', qty: '20', filled: '20', average: '6.32', reduceOnly: true, text: `cx-br-${UUID3}` })),
+    ],
+  });
+  assert.equal(krOnKoruRes?.[KORU]?.status, 'unavailable');
+  assert.match(krOnKoruRes![KORU]!.reason!, /非等量/);
+
+  const exdivPair: PairConfig = {
+    id: 'exdiv-koru',
+    legA: { venue: 'GATE', symbol: GATE_SYM, side: 'LONG' },
+    legB: { venue: 'BINANCE', symbol: BN_SYM, side: 'SHORT' },
+    ratioMode: 'qty',
+    ratio: '1',
+    navQtyRatio: '1.05',
+  };
+  const exdivRes = calibratePositionPnl({ ...baseInput(), activePair: exdivPair });
+  assert.equal(exdivRes?.[GATE_SYM]?.status, 'unavailable');
+  assert.match(exdivRes![GATE_SYM]!.reason!, /非等量/);
+
+  const ratio2Pair: PairConfig = {
+    id: 'eth-1to2',
+    legA: { venue: 'GATE', symbol: 'GATE_FUTURE_ETH_USDT', side: 'LONG' },
+    legB: { venue: 'BINANCE', symbol: 'BINANCE_FUTURE_ETH_USDT', side: 'SHORT' },
+    ratioMode: 'qty',
+    ratio: '2',
+  };
+  const r2Acc = makeAccount(
+    { extra: { GATE_FUTURE_ETH_USDT: '10', BINANCE_FUTURE_ETH_USDT: '-20' } },
+    {
+      GATE_FUTURE_ETH_USDT: { qty: '10', entryPrice: '3000', markPrice: '2900', unrealizedPnl: '-1000' },
+      BINANCE_FUTURE_ETH_USDT: { qty: '-20', entryPrice: '3000', markPrice: '2900', unrealizedPnl: '2000' },
+    },
+  );
+  const r2Res = calibratePositionPnl({
+    account: r2Acc,
+    owned: { GATE: '0', BINANCE: '0', OKX: '0' },
+    ownedBySymbol: { GATE_FUTURE_ETH_USDT: '10', BINANCE_FUTURE_ETH_USDT: '-20' },
+    activePair: ratio2Pair,
+    executions: [
+      rec(1, makeOrder({ venue: 'GATE', symbol: 'GATE_FUTURE_ETH_USDT', side: 'BUY', qty: '10', filled: '10', average: '3000', reduceOnly: false, text: `cx-m-${UUID1}` })),
+      rec(2, makeOrder({ venue: 'BINANCE', symbol: 'BINANCE_FUTURE_ETH_USDT', side: 'SELL', qty: '20', filled: '20', average: '3000', reduceOnly: false, text: `cx-i-${UUID1}-0000000000000001` })),
+      rec(3, makeOrder({ venue: 'GATE', symbol: 'GATE_FUTURE_ETH_USDT', side: 'BUY', qty: '2', filled: '2', average: '2900', reduceOnly: false, text: `cx-m-${UUID2}` })),
+      rec(4, makeOrder({ venue: 'GATE', symbol: 'GATE_FUTURE_ETH_USDT', side: 'SELL', qty: '2', filled: '2', average: '2890', reduceOnly: true, text: `cx-br-${UUID3}` })),
+    ],
+  });
+  assert.equal(r2Res?.GATE_FUTURE_ETH_USDT?.status, 'unavailable');
+  assert.match(r2Res!.GATE_FUTURE_ETH_USDT!.reason!, /非等量/);
+
+  // 15) [R2 P1-3] 对侧平零（partnerAccQty=0）或先平零再重开导致 partnerWindow 遗漏历史 Case 2 bh，严格 fail-closed
+  const zeroPartnerRaw = mwaEntry([
+    { qty: '200', price: '7', isOpen: true },
+    { qty: '200', price: '6.2', isOpen: true },
+    { qty: '200', price: '6.5', isOpen: false },
+  ]);
+  const zeroPartnerAcc = makeAccount(
+    { GATE: '200', BINANCE: '0' },
+    {
+      [GATE_SYM]: { qty: '200', entryPrice: zeroPartnerRaw.entry, markPrice: '6.5', unrealizedPnl: new D('200').mul(new D('6.5').minus(zeroPartnerRaw.entry)).toFixed(6) },
+    },
+  );
+  const zeroPartnerRes = calibratePositionPnl({
+    account: zeroPartnerAcc,
+    owned: { GATE: '200', BINANCE: '0', OKX: '0' },
+    executions: [
+      rec(1, makeOrder({ venue: 'GATE', side: 'BUY', qty: '200', filled: '200', average: '7', reduceOnly: false, text: `koru-m-${UUID1}` })),
+      rec(2, makeOrder({ venue: 'BINANCE', side: 'SELL', qty: '200', filled: '200', average: '7', reduceOnly: false, text: `koru-i-${UUID1}-0000000000000001` })),
+      rec(3, makeOrder({ venue: 'GATE', side: 'BUY', qty: '200', filled: '200', average: '6.2', reduceOnly: false, text: `koru-m-${UUID2}` })),
+      rec(4, makeOrder({ venue: 'BINANCE', side: 'SELL', qty: '200', filled: '200', average: '6.21', reduceOnly: false, text: `koru-bh-${UUID3}` })),
+      rec(5, makeOrder({ venue: 'BINANCE', side: 'BUY', qty: '400', filled: '400', average: '6.5', reduceOnly: true, text: `cx-m-${UUID4}` })),
+      rec(6, makeOrder({ venue: 'GATE', side: 'SELL', qty: '200', filled: '200', average: '6.5', reduceOnly: true, text: `koru-br-${UUID5}` })),
+    ],
+  });
+  assert.equal(zeroPartnerRes?.[GATE_SYM]?.status, 'unavailable');
+  assert.match(zeroPartnerRes![GATE_SYM]!.reason!, /对侧生命周期不完整/);
+
+  // 16) [R2 P1-4] 窗口内调仓成交被后续 skipped/capped/failed 或 lastAutoAt 覆盖时仍严格 fail-closed
+  const skippedReb = baseInput();
+  skippedReb.rebalance = {
+    config: { enabled: true, mode: 'interval', windowStartBeforeCloseMin: 15, windowEndBeforeCloseMin: 5, intervalMin: 10, minDriftPct: 1, minDeltaUsd: 50, forceDeltaUsd: 500, slippageBps: 10, tierGuard: 'cap' },
+    lastAutoNyDate: null, lastAutoAt: null, pending: null, cooldownUntil: null, consecutiveZeroFills: 1,
+    lastResult: { at: 1_760_000_005_000, status: 'skipped', message: 'IOC 0 成交', symbol: GATE_SYM, filledQty: '0' },
+  };
+  assert.equal(calibratePositionPnl(skippedReb)?.[GATE_SYM]?.status, 'unavailable');
+  assert.match(calibratePositionPnl(skippedReb)![GATE_SYM]!.reason!, /调仓/);
+
+  const autoAtReb = baseInput();
+  autoAtReb.rebalance = {
+    config: { enabled: true, mode: 'interval', windowStartBeforeCloseMin: 15, windowEndBeforeCloseMin: 5, intervalMin: 10, minDriftPct: 1, minDeltaUsd: 50, forceDeltaUsd: 500, slippageBps: 10, tierGuard: 'cap' },
+    lastAutoNyDate: '2026-12-22', lastAutoAt: 1_760_000_005_000, pending: null, cooldownUntil: null, consecutiveZeroFills: 0,
+    lastResult: null,
+  };
+  assert.equal(calibratePositionPnl(autoAtReb)?.[GATE_SYM]?.status, 'unavailable');
+
+  // 17) [R2 P2-1] createdMs 为空时非有限 order.at 严格 fail-closed（防 windowFloorAt=NaN 绕过事件守卫）
+  const badAt = baseInput();
+  badAt.executions = badAt.executions.map((e, i) => i === 0 ? { ...e, order: { ...e.order, at: Number.NaN } } : e);
+  assert.equal(calibratePositionPnl(badAt)?.[GATE_SYM]?.status, 'unavailable');
+  assert.match(calibratePositionPnl(badAt)![GATE_SYM]!.reason!, /时间戳/);
+
+  // 18) [R2 P2-2] 缺少 markPrice 时严格 fail-closed（不跳过线性合约口径核验）
+  const noMark = baseInput();
+  delete noMark.account!.positionDetails!.GATE!.markPrice;
+  delete noMark.account!.positionDetailsBySymbol![GATE_SYM]!.markPrice;
+  assert.equal(calibratePositionPnl(noMark)?.[GATE_SYM]?.status, 'unavailable');
+  assert.match(calibratePositionPnl(noMark)![GATE_SYM]!.reason!, /标记价/);
+
+  // 19) [R2 P3-1] 平衡单前缀与开平方向矛盾时严格 fail-closed
+  const badBalPrefix = baseInput();
+  badBalPrefix.executions = badBalPrefix.executions.map((e, i) =>
+    i === 3 ? { ...e, order: { ...e.order, text: `koru-bh-${UUID4}` } } : e);
+  assert.equal(calibratePositionPnl(badBalPrefix)?.[GATE_SYM]?.status, 'unavailable');
+  assert.match(calibratePositionPnl(badBalPrefix)![GATE_SYM]!.reason!, /矛盾/);
 });
 
 test('服务集成：openCrossEx 在 history=0/1 下均输出校准、不污染 account/latestAccount/koreaView、不外泄 position_id', async t => {

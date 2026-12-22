@@ -482,8 +482,18 @@ test('Engine 端到端 Margin Guardian：>=75% 拦截新开仓 + 选最大切片
   pushBook('entropy', 1, 'NVDA', 99.9, 100.1);
   pushBook('entropy', 2, 'AAPL', 99.9, 100.1);
 
-  // 拉高 Entropy 保证金使用率至 80%（>=75%）
+  // #161 首次触发时 closing 保存失败，真实状态机必须回滚仓位，风险锁存独立生效。
   entMarginUsed = 8000;
+  const failClose = t.mock.method(store, 'saveLive', () => { throw new Error('SQLITE_BUSY'); });
+  await assert.rejects(engine.guardianTick(), /SQLITE_BUSY/);
+  failClose.mock.restore();
+  assert.equal(store.state<string[]>('guardianTriggeredPools')?.length, 1);
+  assert.equal(placedOrders.length, 0);
+  assert.deepEqual(engine.live()!.active().map(p => p.state), ['open', 'open']);
+  entMarginUsed = 7000;
+  clock += 1_000;
+  pushBook('lighter', 2, 'AAPL', 99.9, 100.1);
+  pushBook('entropy', 2, 'AAPL', 99.9, 100.1);
   const gView = await engine.guardianTick();
   assert.ok(gView.blockedVenues.includes('entropy'));
   assert.ok(engine.liveAlerts().some(a => a.key.startsWith('guardian:triggered:')));
@@ -906,4 +916,42 @@ test('R3 P1-13 & P1-14 & P2-12：单所挂起不拖死健康高危所、HL 切�
     const posAfter = engine.live()!.active().find(p => p.id === 'hl-pos-1');
     assert.ok(!posAfter || posAfter.state === 'closing', 'HL 85% 已在同轮下发 margin_guardian 减仓信号');
   }
+});
+
+test('#161 各池先锁存，单池减仓失败不会跳过其他池，重启后 70% 仍拦截', async t => {
+  const dir = makeTempDir('dex-guardian-close-');
+  const store = openVarLighterStore(path.join(dir, 'vl.sqlite'));
+  t.after(() => { store.close(); removeTempDir(dir); });
+  const cfg = readArbConfig({ enabled: true, guardianEnabled: true, guardianTriggerPct: 75, guardianRecoverPct: 65 });
+  let usage = 80, fail = true;
+  const calls: string[] = [];
+  const boot = () => createMarginGuardian({
+    store, now: () => T0, maxAgeMs: 180_000,
+    activeVenues: () => ['lighter', 'entropy', 'xyz'],
+    accounts: () => ({ lighter: { accountIndex: 1 }, entropy: { address: MAIN_ADDR } }),
+    readAccount: venue => ({ at: T0, error: null, snapshot: {
+      accountMode: venue === 'lighter' ? undefined : 'unifiedAccount', positions: [],
+      equity: 1000, collateral: 1000, marginUsed: usage * 10, available: 1000 - usage * 10,
+    } }),
+    refreshAccounts: async () => {},
+    openPositions: () => [makePos('one', 'lighter:A|rh:A', 'lighter', 'rh', 500),
+      makePos('two', 'rh:B|xyz:B', 'rh', 'xyz', 900)],
+    requestClosePosition(id) {
+      calls.push(id);
+      if (fail && calls.length === 1) throw new Error('busy');
+      return true;
+    },
+  });
+  const signal = new AbortController().signal;
+  await assert.rejects(boot().runCycle(cfg, signal), /busy/);
+  assert.deepEqual(calls.sort(), ['one', 'two']);
+  assert.equal(store.state<string[]>('guardianTriggeredPools')?.length, 2);
+  fail = false;
+  usage = 70;
+  const next = boot();
+  assert.deepEqual((await next.runCycle(cfg, signal)).blockedVenues, ['lighter', 'entropy', 'xyz']);
+  assert.equal(calls.length, 4);
+  usage = 65;
+  assert.deepEqual((await next.runCycle(cfg, signal)).blockedVenues, []);
+  assert.equal(calls.length, 4);
 });

@@ -29,7 +29,7 @@ export type DexOperation = keyof typeof DEX_COMMANDS;
 export const DEX_OPERATIONS = Object.keys(DEX_COMMANDS) as DexOperation[];
 export const isDexOperation = (value: unknown): value is DexOperation => typeof value === 'string' && Object.hasOwn(DEX_COMMANDS, value);
 type DexCommandIntent = 'stop' | 'write';
-const commandIdPrefix = (operation: DexOperation, intent: DexCommandIntent) => `dex-v1-${operation}-${intent}-`;
+const commandIdPrefix = (operation: DexOperation, intent: DexCommandIntent, version = 'v2') => `dex-${version}-${operation}-${intent}-`;
 const UUID_LENGTH = 36;
 const FINGERPRINT_LENGTH = 43;
 // The last base64url character has two zero padding bits for a 32-byte digest.
@@ -60,8 +60,13 @@ export function isDexCommandId(value: unknown, operation: DexOperation, intent?:
   const header = value.slice(0, separator), nonce = header.slice(-UUID_LENGTH);
   if (nonce !== nonce.toLowerCase() || !UUID.test(nonce)) return false;
   const prefix = header.slice(0, -UUID_LENGTH);
-  return intent ? prefix === commandIdPrefix(operation, intent)
-    : prefix === commandIdPrefix(operation, 'stop') || prefix === commandIdPrefix(operation, 'write');
+  const version = isLegacyDexCommandId(value) ? 'v1' : 'v2';
+  return intent ? prefix === commandIdPrefix(operation, intent, version)
+    : prefix === commandIdPrefix(operation, 'stop', version) || prefix === commandIdPrefix(operation, 'write', version);
+}
+
+export function isLegacyDexCommandId(id: string): boolean {
+  return id.startsWith('dex-v1-');
 }
 
 export const isTradeSubject = (value: unknown): value is string => typeof value === 'string' && value.length === 43 && /^[\w-]+$/.test(value);

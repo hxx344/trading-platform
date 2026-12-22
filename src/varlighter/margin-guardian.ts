@@ -510,7 +510,6 @@ export function createMarginGuardian(deps: MarginGuardianDeps) {
         if (!activePoolKeys.has(key)) poolState.delete(key);
       }
 
-      const openList = deps.openPositions();
       const wasTriggeredByKey = new Map(pools.map(p => [p.stateKey, isPoolTriggered(p)]));
       const cycleOutcomes = new Map<string, GuardianVenueStatus>();
       for (const pool of pools) {
@@ -641,31 +640,6 @@ export function createMarginGuardian(deps: MarginGuardianDeps) {
             note: `${VENUE_NAMES[pool.primaryVenue]} 保证金使用率回落至 ${displayPct}%（≤ ${settings.recoverPct}%），解除拦截`,
           });
         }
-
-        // L091：仅当强制重读后最新使用率仍处于触发态且严格高于恢复阈值时才发起 1 笔最大名义额 reduceOnly 减仓
-        if (nextStatus === 'triggered' && usagePct > settings.recoverPct) {
-          const poolTargetSet = new Set<LiveVenue>(pool.venues);
-          const alreadyClosingGuardian = openList.some(pos =>
-            pos.state === 'closing'
-            && pos.closeReason === 'margin_guardian'
-            && (poolTargetSet.has(pos.a.venue) || poolTargetSet.has(pos.b.venue)));
-          if (!alreadyClosingGuardian) {
-            const target = pickGuardianUnwindClip(openList, pool.venues);
-            if (target && deps.requestClosePosition(target.id, 'margin_guardian', time)) {
-              const notional = round2(positionNotional(target));
-              pushEvent({
-                at: time,
-                venue: pool.primaryVenue,
-                kind: 'unwind',
-                usagePct: displayPct,
-                positionId: target.id,
-                pairKey: target.symbol,
-                notionalUsd: notional,
-                note: `触发 ${target.symbol}（${notional} USD）reduceOnly 减仓`,
-              });
-            }
-          }
-        }
       }
 
       // 协同更新并迁移 triggered 键：确保 HL 统一/分账切换时既不绕过迟滞恢复线，也不在库中残留旧幽灵键。
@@ -723,6 +697,36 @@ export function createMarginGuardian(deps: MarginGuardianDeps) {
       }
       if (riskChanged) pendingSave = true;
       persistRisk();
+
+      // 所有池先锁存，再尝试减仓。持仓保存失败仍需处理其余池，同一切片本轮最多申请一次。
+      const attempted = new Set<string>();
+      const errors: unknown[] = [];
+      for (const pool of pools) {
+        if (cycleOutcomes.get(pool.stateKey) !== 'triggered') continue;
+        const at = deps.now();
+        if (parentSignal.aborted || configEpoch !== epochAtStart) break;
+        const state = effectivePoolState(pool, at);
+        if (state.status !== 'triggered') continue;
+        const positions = deps.openPositions();
+        if (positions.some(pos => pos.state === 'closing' && pos.closeReason === 'margin_guardian'
+          && (pool.venues.includes(pos.a.venue) || pool.venues.includes(pos.b.venue)))) continue;
+        const target = pickGuardianUnwindClip(positions, pool.venues);
+        if (!target || attempted.has(target.id)) continue;
+        attempted.add(target.id);
+        try {
+          if (!deps.requestClosePosition(target.id, 'margin_guardian', at)) continue;
+        } catch (error) {
+          errors.push(error);
+          continue;
+        }
+        const notional = round2(positionNotional(target));
+        pushEvent({
+          at, venue: pool.primaryVenue, kind: 'unwind', usagePct: state.usagePct,
+          positionId: target.id, pairKey: target.symbol, notionalUsd: notional,
+          note: `触发 ${target.symbol}（${notional} USD）reduceOnly 减仓`,
+        });
+      }
+      if (errors.length) throw errors[0];
       return view(config);
     };
 

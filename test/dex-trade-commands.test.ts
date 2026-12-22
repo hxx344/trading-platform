@@ -655,27 +655,69 @@ test('R3 P2-18：command-store 限制持续写库故障下的 null-row 兜底滞
   assert.equal(afterRow.operation, 'settings');
   assert.ok(afterRow.receipt !== undefined, '裁剪载荷后须保留 receipt 证明');
   assert.equal(afterRow.result, undefined, '过期回执的冗余 result 载荷应被裁剪');
+});
 
-  // 3) 真实 SQLite store.pruneCommandStates 仅删 >90d 已终态回执，保留未终态占位、近期回执及其他 state 键
-  const realDir = makeTempDir('dex-cmd-prune-');
-  const realStore = openVarLighterStore(join(realDir, 'varlighter.sqlite'));
+test('#269 测速终态只压缩结果，SQLite 重启后旧号不再派发', async () => {
+  const dir = makeTempDir('dex-cmd-prune-');
+  const file = join(dir, 'varlighter.sqlite');
+  let db = openVarLighterStore(file);
+  let clock = 1_700_000_000_000;
+  const operation = 'order-bench-start', subject = 's'.repeat(43), input = { confirmed: true, count: 1 };
+  const make = () => ({ requestId: commandId(operation, input), input });
+  const request = make(), rejected = make(), pending = make(), fresh = make();
+  const old = (id: string) => id.replace('dex-v2-', 'dex-v1-');
+  const key = dexCommandKey(request.requestId);
+  const project = () => undefined;
+  let runs = 0, dispatches = 0;
+  const submit = (cs: ReturnType<typeof createDexCommandStore>, item = request, session = subject) =>
+    cs.submit(operation, item, session, async (_, commit) => {
+      runs++;
+      commit!(() => { dispatches++; }, 'ob-cmd-fixture', { big: 'x'.repeat(2048) });
+      return { status: 200, body: {} };
+    }, project);
   try {
-    const oldAt = clock - COMMAND_RETENTION_MS - 60_000;
-    const freshAt = clock - 60_000;
-    realStore.setState('dexCommand:v1:old-done', { subject, operation: 'settings', fingerprint: 'a', receipt: { acceptedAt: oldAt } }, oldAt);
-    realStore.setState('dexCommandReduction:v1:old-rej', { subject, operation: 'live-close', fingerprint: 'b', rejected: { status: 409, code: 'busy', message: 'busy' } }, oldAt);
-    realStore.setState('dexCommand:v1:old-inflight', { subject, operation: 'settings', fingerprint: 'c' }, oldAt);
-    realStore.setState('dexCommand:v1:fresh-done', { subject, operation: 'settings', fingerprint: 'd', receipt: { acceptedAt: freshAt } }, freshAt);
-    realStore.setState('other:state:key', { receipt: true }, oldAt);
-    const deleted = realStore.pruneCommandStates(clock - COMMAND_RETENTION_MS, 100);
-    assert.equal(deleted, 2, '仅删除 2 条超龄已终态命令回执');
-    assert.equal(realStore.state('dexCommand:v1:old-done'), null);
-    assert.equal(realStore.state('dexCommandReduction:v1:old-rej'), null);
-    assert.ok(realStore.state('dexCommand:v1:old-inflight') !== null, '未终态在途占位绝不得被裁剪');
-    assert.ok(realStore.state('dexCommand:v1:fresh-done') !== null, '保留期内回执不得被裁剪');
-    assert.ok(realStore.state('other:state:key') !== null, '非命令键不得被误删');
+    const cs = createDexCommandStore(db, () => clock);
+    assert.equal((await submit(cs)).status, 200);
+    await cs.submit(operation, rejected, subject, async () => ({ status: 409, body: { code: 'busy', message: 'busy' } }), project);
+    await cs.submit(operation, pending, subject, async () => ({ status: 500, body: {} }), project);
+    const accepted = db.state<Record<string, unknown>>(key)!;
+    assert.ok(accepted.result);
+    const legacy = old(request.requestId);
+    db.setState(dexCommandKey(legacy), accepted, clock);
+    const reduction = 'dexCommandReduction:v1:fixture';
+    db.setState(reduction, { ...accepted, extra: 42 }, clock);
+    db.setState('other:key', accepted, clock);
+    clock += COMMAND_RETENTION_MS;
+    assert.equal(cs.prune(), 0);
+    assert.ok(db.state<typeof accepted>(key)?.result);
+    db.setState(dexCommandKey(fresh.requestId), accepted, clock);
+    clock++;
+    db.close();
+    db = openVarLighterStore(file);
+    assert.equal(db.pruneCommandStates(clock - COMMAND_RETENTION_MS, 1), 1);
+    assert.equal(createDexCommandStore(db, () => clock).prune(), 2);
+    assert.equal(db.state<typeof accepted>(key)?.result, undefined);
+    assert.equal(db.state<typeof accepted>(reduction)?.extra, 42);
+    assert.ok(db.state<typeof accepted>(dexCommandKey(fresh.requestId))?.result);
+    assert.deepEqual(db.state('other:key'), accepted);
+    db.close();
+    db = openVarLighterStore(file);
+    clock += 10 * COMMAND_RETENTION_MS;
+    const restarted = createDexCommandStore(db, () => clock);
+    for (const requestId of [request.requestId, legacy]) {
+      const res = await submit(restarted, { requestId, input });
+      assert.deepEqual((res.body as { receipt: unknown }).receipt, accepted.receipt);
+      assert.equal((await submit(restarted, { requestId, input }, 'x'.repeat(43))).status, 409);
+      assert.equal((await submit(restarted, { requestId, input: { ...input, count: 2 } })).status, 409);
+    }
+    assert.equal((await submit(restarted, rejected)).status, 409);
+    assert.equal(((await submit(restarted, pending)).body as TradeRequestStatus).state, 'unknown');
+    assert.equal(((await submit(restarted, { requestId: old(make().requestId), input })).body as TradeRequestStatus).state, 'unknown');
+    const failed = createDexCommandStore({ ...db, pruneCommandStates() { throw new Error('busy'); } }, () => clock);
+    assert.equal(((await submit(failed)).body as TradeRequestStatus).state, 'accepted');
+    assert.deepEqual([runs, dispatches], [1, 1]);
   } finally {
-    realStore.close();
-    removeTempDir(realDir);
+    db.close();
+    removeTempDir(dir);
   }
 });

@@ -4088,3 +4088,31 @@ test('R3 P0-5 & P1-12 & P2-10/11/12：兄弟 stuck/pending 隔离账户恢复、
     assert.equal(live.view().halt, null, '匹配当前 haltSeq 允许恢复');
   }
 });
+
+test('#273 Entropy 冲突回包在重启后仍按原 clientId 核单且不再发送', async t => {
+  const h = harness(t), { s } = h, live = h.boot();
+  h.enable(live, [NVDA]);
+  live.update({ exec: { firstLeg: 'entropy' } }, () => true);
+  let sent = 0;
+  s.realTrader.entropy = createEntropyTrader({ key: s.keys.entropy!, now: () => s.clock, fetchImpl: async (url, init) => {
+    const req = JSON.parse(String(init.body));
+    if (String(url).endsWith('/exchange')) {
+      sent++;
+      return Response.json({ status: 'err', response: { type: 'order', data: { statuses: [{ filled: { totalSz: '1', avgPx: '100' } }] } } });
+    }
+    if (req.type === 'perpDexs') return Response.json([null, { name: 'io' }]);
+    if (req.type === 'orderStatus') return Response.json({ status: 'unknownOid' });
+    return agentResponse(req.type, ADDRESS) ?? assert.fail('未知授权请求');
+  } });
+  assert.equal(await h.open(live, NVDA), null);
+  assert.equal(sent, 1);
+  const original = h.position(live).pending?.clientId;
+  assert.ok(original);
+  delete s.realTrader.entropy;
+  const restarted = h.boot();
+  await h.step(restarted, 5_000);
+  assert.equal(s.resolved.at(-1)?.clientId, original);
+  assert.equal(h.position(restarted).pending?.clientId, original);
+  assert.deepEqual([sent, h.orders()], [1, []]);
+  h.check();
+});

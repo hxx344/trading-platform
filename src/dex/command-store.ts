@@ -4,7 +4,7 @@ import { TRADE_REQUEST_CONFLICT_CODE, TRADE_REQUEST_VERSION, tradeRequestResolut
 } from '../trade-request.ts';
 import { dexCommandKey, type DexCommandWrite } from './command-write.ts';
 import type { DexPageAnswer } from './protocol.ts';
-import { DEX_COMMANDS, canonicalJson, dexReductionInput, isDexCommandId, isDexOperation, isPureDexReduction, type DexOperation } from './trade-commands.ts';
+import { DEX_COMMANDS, canonicalJson, dexReductionInput, isDexCommandId, isLegacyDexCommandId, isDexOperation, isPureDexReduction, type DexOperation } from './trade-commands.ts';
 
 interface CommandIdentity {
   subject: string;
@@ -23,7 +23,7 @@ export interface CommandStorage {
   state<T>(key: string): T | null;
   setState(key: string, value: unknown, at: number): void;
   writeLiveTransaction(write: () => void): void;
-  /** 可选：删除 updated_at < olderThan 的过期命令回执（dexCommand:v1:* / dexCommandReduction:v1:*），返回删除条数。 */
+  /** 可选：仅压缩超龄终态的 result，永久保留请求身份、占位及终态，返回压缩条数。 */
   pruneCommandStates?(olderThan: number, limit: number): number;
 }
 
@@ -253,6 +253,8 @@ export function createDexCommandStore(store: CommandStorage, now: () => number) 
       };
       const prior = find(requestId);
       if (prior !== null) return existingReply(prior);
+      // 旧版可能已删除这个编号的回执，查无不能证明从未派发。
+      if (isLegacyDexCommandId(requestId)) return reply(unknownRequest);
       try {
         const concurrent = reserve(requestId, row, primary);
         if (concurrent !== null) return existingReply(concurrent);

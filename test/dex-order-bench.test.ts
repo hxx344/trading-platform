@@ -11,7 +11,7 @@ import { backup, DatabaseSync } from 'node:sqlite';
 import { closeServer, listenServer, loginCookie } from './helpers/http-server.ts';
 import { makeTempDir, removeTempDir, withTempDir } from './helpers/temp-dir.ts';
 import { dexCommandKey, type DexCommandWrite } from '../src/dex/command-write.ts';
-import { createDexCommandStore } from '../src/dex/command-store.ts';
+import { COMMAND_RETENTION_MS, createDexCommandStore } from '../src/dex/command-store.ts';
 import { dexCommandFixtureId } from './dex-command-fixture.ts';
 import type { TradeRequestStatus } from '../src/trade-request.ts';
 import { openVarLighter, varLighterViews, localDexForward } from '../src/dex/host.ts';
@@ -2191,3 +2191,48 @@ test('R3 P0-7 & P1-18 & P2-14：真实 EntropyTrader + AgentProofCache 停服 4s
     store.close();
   }
 }));
+
+test('#269 #273 测速冲突后保留原号，超龄清理并重开数据库也不能重发', async t => {
+  const dir = makeTempDir('dex-bench-conflict-'), file = path.join(dir, VARLIGHTER_FILE);
+  const keys = setupKeys(dir);
+  let store = openVarLighterStore(file), now = T0, sends = 0, starts = 0;
+  t.after(() => { store.close(); removeTempDir(dir); });
+  const trader = createEntropyTrader({
+    key: { address: ADDRESS, privateKey: ENTROPY_KEY }, now: () => now,
+    fetchImpl: async (url, init) => {
+      const body = JSON.parse(String(init.body));
+      if (body.type === 'perpDexs') return Response.json([null, { name: 'io' }]);
+      if (url.endsWith('/exchange')) {
+        sends++;
+        return Response.json({ status: 'err', response: { type: 'order', data: { statuses: [{ resting: { oid: 1 } }] } } });
+      }
+      return agentResponse(body.type, ADDRESS) ?? assert.fail('意外请求');
+    },
+  });
+  const boot = () => createOrderBencher({
+    store, keys, now: () => now, monoNow: () => 1, stopped: () => false, stopSignal: new AbortController().signal, log() {},
+    fetchImpl: async () => Response.json('unifiedAccount'), trader: () => trader, venueProblem: () => null,
+    markets: venue => [MARKET_NVDA(venue)], market: venue => MARKET_NVDA(venue),
+    quote: () => ({ bid: 182, ask: 182.2, at: now }), hasActivePosition: () => false, privateWsSubscribed: () => false,
+  });
+  const input = { confirmed: true, venue: 'entropy', symbol: 'NVDA', count: 1, intervalMs: 500 };
+  const requestId = dexCommandFixtureId('order-bench-start', input);
+  let bench = boot();
+  const submit = () => createDexCommandStore(store, () => now).submit('order-bench-start', { requestId, input }, 's'.repeat(43),
+    async (body, commit) => { starts++; return { status: 200, body: bench.start(body, commit) }; },
+    (_, runId) => bench.runStatus(runId));
+  const first = await submit();
+  const view = await waitDone(() => bench.view());
+  const clientId = view.history[0]!.probes[0]!.clientId;
+  assert.equal(view.pending[0]?.clientId, clientId);
+  assert.ok(bench.liveBlock('entropy', 'NVDA'));
+  now += COMMAND_RETENTION_MS + 1;
+  createDexCommandStore(store, () => now).prune();
+  store.close();
+  store = openVarLighterStore(file);
+  bench = boot();
+  const replay = await submit();
+  assert.deepEqual((replay.body as { receipt: unknown }).receipt, (first.body as { receipt: unknown }).receipt);
+  assert.equal(bench.view().pending[0]?.clientId, clientId);
+  assert.deepEqual([starts, sends], [1, 1]);
+});

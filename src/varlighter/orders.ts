@@ -291,7 +291,7 @@ export function createEntropyTrader({ key, dex = 'io', nextNonce, fetchImpl, now
     const meta: OutcomeMeta = { ackAt, confirmAt: ackAt, confirmSource: 'sync', ...(timings ?? {}), ...(submitTransport ? { submitTransport } : {}) };
     if (body.status === 'err') {
       // 仅允许 WS 或 HTTP 200/400/422/429 的确定拒单；408/499/5xx 等中间层或服务端异常一律 unknown（L039/L212）。
-      if (!isHttpClientReject(httpStatus)) return null;
+      if (!isHttpClientReject(httpStatus) || hasOrderLiveTrace(body)) return null;
       const note = `交易所拒绝：${scrub(typeof body.response === 'string' ? body.response : '未说明原因')}`;
       return Array.from({ length: count }, () => rejected(note, meta));
     }
@@ -538,7 +538,7 @@ export function createEntropyTrader({ key, dex = 'io', nextNonce, fetchImpl, now
     const body = sent.body;
     if (isRecord(body)) {
       if (body.status === 'err') {
-        if (isHttpClientReject(sent.httpStatus)) {
+        if (isHttpClientReject(sent.httpStatus) && !hasOrderLiveTrace(body)) {
           const rawResp = typeof body.response === 'string' ? body.response : '未说明原因';
           const rateLimited = sent.httpStatus === 429 || RATE_LIMIT_TEXT.test(rawResp);
           const note = `交易所拒绝：${scrub(rawResp)}`;
@@ -652,7 +652,7 @@ export function createEntropyTrader({ key, dex = 'io', nextNonce, fetchImpl, now
     const body = sent.body;
     if (isRecord(body)) {
       if (body.status === 'err') {
-        if (isHttpClientReject(sent.httpStatus)) {
+        if (isHttpClientReject(sent.httpStatus) && !hasOrderLiveTrace(body)) {
           const rawResp = typeof body.response === 'string' ? body.response : '未说明原因';
           const rateLimited = sent.httpStatus === 429 || RATE_LIMIT_TEXT.test(rawResp);
           const note = `撤单被拒绝：${scrub(rawResp)}`;

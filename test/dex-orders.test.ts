@@ -2558,3 +2558,46 @@ test('R3 P2-13 & P2-14：queryOrderStatus fail-closed + scheduledCancel、Lighte
   await monoTrader.resolve(order(M7, 6011), wall, signalFor);
   assert.equal(tokenBuilds, 2, '墙钟回拨后仍应按单调时钟正常续期 auth token');
 });
+
+test('#273 外层 err 不得覆盖内层成交、挂单或撤单成功证据', async t => {
+  const socket = makeMockSocket();
+  const stream = new EntropyExecStream({ connect: () => socket, now: () => T0 });
+  t.after(() => stream.close());
+  let response: unknown;
+  let code: number | null = 200;
+  const trader = createEntropyTrader({ key: { address: ADDRESS, privateKey: ENTROPY_KEY }, now: () => T0, execStream: stream,
+    fetchImpl: async (url, init) => {
+      const { type } = JSON.parse(String(init.body));
+      if (type === 'perpDexs') return json([null, { name: 'io' }]);
+      if (url === EXCHANGE) {
+        assert.notEqual(code, null);
+        return json(response, code!);
+      }
+      return agentResponse(type, ADDRESS) ?? assert.fail('意外读取');
+    },
+  });
+  let id = 9000;
+  async function receive<T>(promise: Promise<T>) {
+    if (code === null) {
+      await new Promise(resolve => setImmediate(resolve));
+      const frame = JSON.parse(socket.sent.at(-1)!);
+      socket.push({ channel: 'post', data: { id: frame.id, response: { type: 'action', payload: response } } });
+    }
+    return promise;
+  }
+  for (code of [200, 400, 422, 429, null]) {
+    if (code === null) { stream.start(); socket.triggerOpen(); }
+    for (const item of [{ filled: { totalSz: '0.5', avgPx: '100' } }, { resting: { oid: 123 } }]) {
+      response = { status: 'err', response: { type: 'order', data: { statuses: [item] } } };
+      assert.equal((await receive(trader.place(order(IO, ++id), signalFor))).kind, 'unknown');
+      assert.equal((await receive(trader.placeAlo!(order(IO, ++id), signalFor))).kind, 'unknown');
+      response = { status: 'err', response: { type: 'order', data: { statuses: [{ error: 'invalid' }, item] } } };
+      const batch = await receive(trader.placeBatch!([order(IO, ++id), order(IO, ++id)], signalFor));
+      assert.deepEqual(batch.map(row => row.kind), ['unknown', 'unknown']);
+    }
+    response = { status: 'err', response: { type: 'cancel', data: { statuses: ['success'] } } };
+    assert.equal((await receive(trader.cancelByCloid!({ market: IO, clientId: ++id }, signalFor))).kind, 'unknown');
+    response = { status: 'err', response: 'explicit refusal' };
+    assert.equal((await receive(trader.placeAlo!(order(IO, ++id), signalFor))).kind, 'rejected');
+  }
+});

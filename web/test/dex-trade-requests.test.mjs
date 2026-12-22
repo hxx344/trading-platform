@@ -9,8 +9,8 @@ test('刷新后只保留原编号和目标，阻止再发同一操作并允许�
   const entries = new Map();
   const storage = () => ({ getItem: key => entries.get(key) ?? null, setItem: (key, value) => entries.set(key, value), removeItem: key => entries.delete(key) });
   const firstNonce = '44111111-eeee-4333-9444-555555555555', nextNonce = '44111111-eeee-4333-9444-555555555556';
-  const first = 'dex-v1-live-settings-write-' + firstNonce + '.' + fingerprint('{"limits":{"maxNotionalUsd":200},"on":true}');
-  const next = 'dex-v1-live-settings-stop-' + nextNonce + '.' + fingerprint('{"on":false}');
+  const first = 'dex-v2-live-settings-write-' + firstNonce + '.' + fingerprint('{"limits":{"maxNotionalUsd":200},"on":true}');
+  const next = 'dex-v2-live-settings-stop-' + nextNonce + '.' + fingerprint('{"on":false}');
   const tab = createPendingDexCommands(storage, () => firstNonce);
   tab.begin('live-settings', { on: true, limits: { maxNotionalUsd: 200 } });
   assert.equal([...entries.values()][0].includes('maxNotionalUsd'), false);
@@ -45,7 +45,7 @@ test('无法存储编号时拒绝发送，损坏的记录保留到用户核对',
 test('存储拒绝写入时，纯停用保留原编号，旧有待查编号和混合设置仍受门禁', () => {
   const pendingId = 'dex-v1-pair-mode-stop-44111111-eeee-4333-9444-555555555555.' + fingerprint('{"mode":"off","revision":1,"symbol":"A"}');
   const stopNonce = '44111111-eeee-4333-9444-555555555556';
-  const stopId = 'dex-v1-live-settings-stop-' + stopNonce + '.' + fingerprint('{"on":false}');
+  const stopId = 'dex-v2-live-settings-stop-' + stopNonce + '.' + fingerprint('{"on":false}');
   const storage = () => ({
     getItem: () => JSON.stringify([{ operation: 'pair-mode', target: '停用 A', requestId: pendingId }]),
     setItem: () => { throw new Error('quota'); },
@@ -94,7 +94,7 @@ test('无法读取浏览器存储时，停止测速和关闭实盘仍用原带�
   const pending = dexPendingCommands.getSnapshot().items;
   assert.deepEqual(pending.map(item => item.requestId), sent.map(item => item.body.requestId));
   for (const [index, item] of pending.entries()) {
-    const prefix = 'dex-v1-' + item.operation + '-stop-';
+    const prefix = 'dex-v2-' + item.operation + '-stop-';
     const [header, hash] = item.requestId.split('.');
     assert.equal(header.slice(0, -36), prefix);
     assert.match(header.slice(-36), /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/);
@@ -128,7 +128,7 @@ test('请求指纹使用将发送的 JSON 快照，保留数组顺序和 Unicode
   source.limits.a.push(99);
   source.limits.z = '改动后';
   assert.deepEqual(submission.input, { on: false, limits: { z: '配对', a: [null, null, 0, 17] } });
-  assert.equal(submission.requestId, 'dex-v1-live-settings-write-' + nonce + '.'
+  assert.equal(submission.requestId, 'dex-v2-live-settings-write-' + nonce + '.'
     + fingerprint('{"limits":{"a":[null,null,0,17],"z":"配对"},"on":false}'));
   assert.equal(Object.hasOwn(JSON.parse(saved)[0], 'input'), false);
 });

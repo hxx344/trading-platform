@@ -1662,6 +1662,7 @@ export function createOrderBencher(deps: OrderBenchDeps) {
       active: activeRun ? cloneRun(activeRun) : null,
       history: history.map(cloneRun),
       pending: pending.map(p => ({ ...p })),
+      ...((ledgerProblem || savedRunProblem) && { ledgerUnavailable: true as const }),
       ...(legacy && { legacy: { ...legacy } }),
     };
   }

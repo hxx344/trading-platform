@@ -1,6 +1,7 @@
 // 全平台总览驾驶舱与一键全局急停的执行服务接线层（docs/global-risk.md）：
 // - 集中封装所有策略模块的只读快照采集器与急停执行目标，使 src/service/main.ts 仅需极简数行调用
 // - 遵守四进程隔离：仅经 DexForward IPC 访问 DEX 价差，严禁导入 src/varlighter/**
+import { setTimeout as delay } from 'node:timers/promises';
 import { DexOutcomeUnknown } from '../dex/ipc.ts';
 import type { ExecutorModule } from '../executor-module.ts';
 import type { CredentialReuseManager } from './credential-reuse.ts';
@@ -68,6 +69,7 @@ export interface CockpitWiringInput {
   asset?: GlobalRiskCollectors['asset'];
   executor?: {
     unfinished(): string[];
+    confirmedJobStops(ids: readonly string[]): number | null;
     requestStop(jobId: string, requestId: string, session: string): unknown;
     nativeConfigured(): boolean;
     nativeState(): unknown;
@@ -184,7 +186,24 @@ function waitBounded(promise: Promise<void>, timeoutMs: number, signal?: AbortSi
   });
 }
 
+// Only read after issuing all stop commands. The module's existing timeout also bounds slow IPC reads.
+async function confirmStopCount(signal: AbortSignal, read: () => number | null | Promise<number | null>): Promise<number | null> {
+  // Options waits for its 3 s sampler before finishing. Leave time for readback within the default 8 s.
+  for (const ms of [0, 50, 100, 200, 400, 800, 1600, 1600, 1600]) {
+    if (ms) await delay(ms, undefined, { signal });
+    signal.throwIfAborted();
+    try {
+      const result = await read();
+      if (result !== null) return result;
+    } catch (error) {
+      throw new KillSwitchUnknownError(`停机后核对失败：${errMessage(error)}`);
+    }
+  }
+  return null;
+}
+
 const OPTIONS_ACTIVE_TASK_STATUSES = new Set(['accepted', 'running', 'stopping', 'recovering', 'recovery_needed']);
+const OPTIONS_TERMINAL_TASK_STATUSES = new Set(['completed', 'partial', 'stopped', 'failed']);
 const OPTIONS_TERMINAL_RFQ_STATUSES = new Set(['filled', 'canceled', 'cancelled', 'expired', 'failed']);
 
 function extractOptionsTaskList(state: unknown): JsonObj[] {
@@ -192,6 +211,35 @@ function extractOptionsTaskList(state: unknown): JsonObj[] {
   if (Array.isArray(state.tasks)) return state.tasks.filter(isObj);
   if (isObj(state.tasks)) return Object.values(state.tasks).filter(isObj);
   return [];
+}
+
+function optionsRfq(view: unknown): JsonObj | null {
+  if (!isObj(view)) return null;
+  return [view.rfq, view.active, view.current].find(isObj) ?? null;
+}
+
+function confirmedOptionStops(state: unknown, rfqView: unknown, taskIds: string[], rfqId: string | null): number | null {
+  // History is bounded. busy and pendingOrders cover the entire task set and journal, including admissions.
+  if (!isObj(state) || state.busy !== false || state.rfqActive === true || !isObj(state.schedule) || state.schedule.enabled !== false
+    || !isObj(state.reconciliation) || state.reconciliation.pendingOrders !== 0
+    || (Array.isArray(state.orders) && state.orders.some(o => !isObj(o) || o.terminal !== true))
+    || !isObj(rfqView) || rfqView.finished !== true) return null;
+  const tasks = extractOptionsTaskList(state);
+  if ((!Array.isArray(state.tasks) && !isObj(state.tasks)) || tasks.length !== Object.keys(state.tasks).length
+    || tasks.some(t => !strOrNull(t.id) || typeof t.status !== 'string' || !OPTIONS_TERMINAL_TASK_STATUSES.has(t.status))) return null;
+  const byId = new Map(tasks.map(t => [t.id, t.status]));
+  if (byId.size !== tasks.length || taskIds.some(id => !byId.has(id))) return null;
+  const rfq = optionsRfq(rfqView);
+  const status = String(rfq?.status ?? '').toLowerCase();
+  if ((rfq && !OPTIONS_TERMINAL_RFQ_STATUSES.has(status)) || (rfqId && rfq?.rfqId !== rfqId)) return null;
+  // A fill that raced cancellation may also be terminal. Never report it as cancelled.
+  return taskIds.filter(id => byId.get(id) === 'stopped').length + Number(!!rfqId && (status === 'canceled' || status === 'cancelled'));
+}
+
+// Historical unknown/fill flags survive manual review. The separate ledger tracks what still needs review.
+function orderBenchClear(view: unknown): view is JsonObj {
+  return isObj(view) && view.active === null && Array.isArray(view.pending) && view.pending.length === 0
+    && !view.legacy && !view.ledgerUnavailable;
 }
 
 function extractExDivAutoRules(raw: unknown): JsonObj[] {
@@ -305,21 +353,24 @@ function buildKillSwitchTargets(input: CockpitWiringInput): KillSwitchTarget[] {
     async execute(ctx): Promise<KillSwitchModuleOutcome> {
       const exec = input.executor!;
       const unfinished = exec.unfinished();
-      if (unfinished.length === 0) return { status: 'idle', message: '无未结束的执行任务' };
-      let cancelled = 0;
       const errors: string[] = [];
       for (const jobId of unfinished) {
         try {
           exec.requestStop(jobId, ctx.deriveExecutionRequestId(`job:${jobId}`), ctx.sessionId);
-          cancelled += 1;
         } catch (error) {
           errors.push(`${jobId.slice(0, 8)}: ${errMessage(error)}`);
         }
       }
       if (errors.length > 0) {
-        return { status: 'failed', cancelledCount: cancelled, message: `部分在途任务停止失败（已请求停止 ${cancelled}，失败 ${errors.length}）`, error: errors.join('；') };
+        return { status: 'failed', message: `在途任务停止请求失败 ${errors.length} 项，请核对并重试`, error: errors.join('；') };
       }
-      return { status: 'cancelled', cancelledCount: cancelled, message: `已对 ${cancelled} 个在途任务发出停止/撤单指令` };
+      const cancelled = await confirmStopCount(ctx.signal, () => exec.confirmedJobStops(unfinished));
+      if (cancelled === null) {
+        return { status: 'unknown', message: '双腿任务或委托尚未核清，请核对交易所和待处理任务后重试', error: '双腿任务仍在途、持锁或委托未结清' };
+      }
+      return cancelled > 0
+        ? { status: 'cancelled', cancelledCount: cancelled, message: `已核实 ${cancelled} 个双腿任务停止，无未结委托` }
+        : { status: 'idle', message: '无未结束的执行任务和待核委托' };
     },
   });
 
@@ -592,11 +643,12 @@ function buildKillSwitchTargets(input: CockpitWiringInput): KillSwitchTarget[] {
       if (!opt.running()) {
         return { status: 'failed', message: '期权引擎未启动（后台重试中），无法确认停止', error: 'options_not_running' };
       }
-      const state = opt.views.state();
-      const rfqView = opt.views.rfq();
-      let paused = 0;
-      let cancelled = 0;
       const errors: string[] = [];
+      let state: unknown, rfqView: unknown;
+      try { state = opt.views.state(); } catch (error) { errors.push(`读取任务失败: ${errMessage(error)}`); }
+      try { rfqView = opt.views.rfq(); } catch (error) { errors.push(`读取询价失败: ${errMessage(error)}`); }
+      let paused = 0;
+      const taskIds: string[] = [];
 
       if (isObj(state) && isObj(state.schedule) && state.schedule.enabled === true) {
         try {
@@ -613,15 +665,14 @@ function buildKillSwitchTargets(input: CockpitWiringInput): KillSwitchTarget[] {
         if (!taskId || !st || !OPTIONS_ACTIVE_TASK_STATUSES.has(st)) continue;
         try {
           await Promise.resolve(opt.views.stop(taskId, { requestId: ctx.deriveUuid(`task:${taskId}`) }, ctx.sessionId));
-          cancelled += 1;
+          taskIds.push(taskId);
         } catch (error) {
           errors.push(`停单 ${taskId}: ${errMessage(error)}`);
         }
       }
       let rfqUnknownError: string | null = null;
-      const rfqObj = isObj(rfqView)
-        ? (isObj(rfqView.rfq) ? rfqView.rfq : isObj(rfqView.active) ? rfqView.active : isObj(rfqView.current) ? rfqView.current : null)
-        : null;
+      const rfqObj = optionsRfq(rfqView);
+      let requestedRfqId: string | null = null;
       const rfqStatusLower = rfqObj ? String(rfqObj.status ?? '').toLowerCase() : '';
       const rfqIsFinished = isObj(rfqView) && typeof rfqView.finished === 'boolean'
         ? rfqView.finished
@@ -631,7 +682,7 @@ function buildKillSwitchTargets(input: CockpitWiringInput): KillSwitchTarget[] {
         if (rfqId) {
           try {
             await opt.views.rfqCancel({ rfqId, requestId: ctx.deriveUuid(`rfq:${rfqId}`) }, ctx.sessionId);
-            cancelled += 1;
+            requestedRfqId = rfqId;
           } catch (error) {
             errors.push(`撤 RFQ ${rfqId}: ${errMessage(error)}`);
           }
@@ -643,7 +694,6 @@ function buildKillSwitchTargets(input: CockpitWiringInput): KillSwitchTarget[] {
         return {
           status: 'failed',
           pausedCount: paused,
-          cancelledCount: cancelled,
           message: '期权急停存在失败项',
           error: [...errors, ...(rfqUnknownError ? [rfqUnknownError] : [])].join('；'),
         };
@@ -652,10 +702,15 @@ function buildKillSwitchTargets(input: CockpitWiringInput): KillSwitchTarget[] {
         return {
           status: 'unknown',
           pausedCount: paused,
-          cancelledCount: cancelled,
           message: '存在未获得交易所编号的在途期权 RFQ，无法确认已撤销，请立即人工核对',
           error: rfqUnknownError,
         };
+      }
+      const cancelled = await confirmStopCount(ctx.signal, () => opt.running()
+        ? confirmedOptionStops(opt.views.state(), opt.views.rfq(), taskIds, requestedRfqId)
+        : null);
+      if (cancelled === null) {
+        return { status: 'unknown', message: '期权急停尚未核清，请核对任务、定时开仓和询价后重试', error: '期权任务、委托或询价尚未确认结束' };
       }
       if (cancelled > 0) return { status: 'cancelled', pausedCount: paused, cancelledCount: cancelled, message: `已停止 ${cancelled} 项活动期权任务/询价${paused ? '并关闭自动开仓' : ''}` };
       if (paused > 0) return { status: 'paused', pausedCount: paused, message: '已关闭期权定时自动开仓' };
@@ -772,8 +827,6 @@ function buildKillSwitchTargets(input: CockpitWiringInput): KillSwitchTarget[] {
       const makerBody = makerRes?.status === 200 && isObj(makerRes.body) ? makerRes.body : null;
       const orderBenchBody = orderBenchRes?.status === 200 && isObj(orderBenchRes.body) ? orderBenchRes.body : null;
       const orderBenchActive = orderBenchBody && isObj(orderBenchBody.active) ? orderBenchBody.active : null;
-      const orderBenchStatus = orderBenchActive ? strOrNull(orderBenchActive.status) : null;
-      const orderBenchRunning = Boolean(orderBenchActive && (orderBenchStatus === 'running' || orderBenchStatus === null));
       const orderBenchRunId = orderBenchActive ? strOrNull(orderBenchActive.id) : null;
 
       // 如果连只读状态都读不到，尝试直接发减险关停指令（fail-closed：不猜它是空闲）；
@@ -824,16 +877,16 @@ function buildKillSwitchTargets(input: CockpitWiringInput): KillSwitchTarget[] {
           else if (r) errors.push(`maker/config HTTP ${r.status}`);
         })());
       }
-      if (orderBenchRunning) {
-        if (orderBenchRunId) {
-          ops.push((async () => {
-            const r = await callDex('POST', 'order-bench/stop', { runId: orderBenchRunId });
-            if (r && r.status === 200) cancelled += 1;
-            else if (r) errors.push(`order-bench/stop HTTP ${r.status}`);
-          })());
-        } else {
-          errors.push('order-bench 存在活动测速任务但缺少 runId');
-        }
+      let benchStopRequested = false;
+      if (orderBenchRunId) {
+        ops.push((async () => {
+          const r = await callDex('POST', 'order-bench/stop', { runId: orderBenchRunId });
+          if (r?.status === 200) benchStopRequested = true;
+          else if (r) errors.push(`order-bench/stop HTTP ${r.status}`);
+        })());
+      } else if (orderBenchRes?.status === 200 && !orderBenchClear(orderBenchBody)) {
+        hadUnknown = true;
+        errors.push('order-bench 存在待核探针、活动编号缺失或账本不可用，请核对后重试');
       }
 
       if (ops.length === 0 && errors.length === 0) {
@@ -841,12 +894,31 @@ function buildKillSwitchTargets(input: CockpitWiringInput): KillSwitchTarget[] {
       }
       await Promise.all(ops);
 
+      // stop() aborts the run and returns immediately, before the in-flight probe writes its final outcome.
+      if (benchStopRequested) {
+        const stopped = await confirmStopCount(ctx.signal, async () => {
+          const after = await callDex('GET', 'order-bench');
+          if (after?.status !== 200) throw new Error(`order-bench 停止后读取失败（${after?.status ?? '无应答'}）`);
+          if (!orderBenchClear(after.body) || !Array.isArray(after.body.history)) return null;
+          const run = after.body.history.find(item => isObj(item) && item.id === orderBenchRunId);
+          if (!isObj(run) || run.unknownOutcome || run.unexpectedFill) return null;
+          if (run.status === 'stopped') return 1;
+          return run.status === 'completed' ? 0 : null;
+        });
+        if (stopped === null) {
+          hadUnknown = true;
+          errors.push('order-bench 原测速任务或探针未核清');
+        } else {
+          cancelled += stopped;
+        }
+      }
       if (hadUnknown) {
-        throw new KillSwitchUnknownError(errors.join('；') || 'DEX 价差急停应答丢失，状态未知');
+        return { status: 'unknown', pausedCount: paused, message: 'DEX 急停尚未确认，请核对策略和测速单后重试', error: errors.join('；') };
       }
       if (errors.length > 0) {
         return { status: 'failed', pausedCount: paused, cancelledCount: cancelled, message: 'DEX 价差部分策略关停失败', error: errors.join('；') };
       }
+      if (paused === 0 && cancelled === 0) return { status: 'idle', message: 'DEX 测速已结束，无在途测速单' };
       return cancelled > 0
         ? { status: 'cancelled', pausedCount: paused, cancelledCount: cancelled, message: `已关停 DEX 策略 ${paused} 项并停止挂单/测速会话 ${cancelled} 项` }
         : { status: 'paused', pausedCount: paused, message: `已关停 DEX 价差 ${paused} 项实盘/自动策略` };

@@ -7,6 +7,14 @@
 
 ---
 
+## 全局急停核实原任务与撤单终态（R3，#248）
+
+- 双腿、期权和 DEX 下单测速发出停止请求后，急停等待原任务结清。仍有在途委托、待核、缺失证据或超时时，模块返回 `unknown`，不计已撤，整体 `allConfirmedStopped=false`，支持核对后重试。明确写入失败继续报 `failed`。
+- `src/service/cockpit-wiring.ts` 在各模块原时限内有界复读，`src/legs/executor.ts` 提供全量未结委托、锁及原任务的只读核验，期权核对任务、未决委托和询价，`src/varlighter/order-bench.ts` 和 `views.ts` 区分测速记录不可用与未配置凭据。离线接线测试见 `test/kill-switch-confirmation.test.ts`、`test/global-risk.test.ts`。
+- 停止写入后最多核验 9 次，退避等待合计 6.35 秒，含读写仍受模块默认 8 秒上限约束。测速按原 `runId` 核实历史终态和当前账本。重试时即使 `active` 为空，仍要检查 `pending`、旧记录缺口及账本可用性。原单核实零成交或人工结清后可恢复空闲，保留历史未知和意外成交标记。
+- 失败时保留已提交的停止意图与原有核单流程，人工处理残腿或未决委托。同号重放保留原回执，重试使用新号核实当前状态。回退到 `v0.358.0` 无需迁移，先在各模块核清挂单和在途任务，旧版可能将受理误报为已撤。
+- 不改模块发单、撤单、对冲、自动恢复、锁释放或人工确认规则，不自动平仓，不更改权限、配置和数据库结构。
+
 ## 总览只读聚合修正（R2，#249–#252、#261、#262）
 
 - 资产补充按账户、清算范围、合约与方向识别独立仓位。已配置的持仓缓存拒绝、未采集、失败或陈旧时，总览标出缺口。保留的旧值带来源时间，健康空仓与未配置不告警。
@@ -83,14 +91,14 @@
 | --- | --- | --- | --- |
 | `oil-rules` | 原油 / 海力士自动规则 | 停用全部已启用实盘规则（`disable`）并停止观察规则（`stop`） | 规则库不可用或任一停用失败即标 `failed` |
 | `native-spread` | 原生跨所自动规则 | 对全部未结束规则调用 `stopNative`（带派生 `requestId`） | 全部已停标 `paused`，任一失败标 `failed` |
-| `executor-jobs` | 执行器未结束双腿任务 | 对 `executor.unfinished()` 逐一 `requestStop` | 有停止请求成功标 `cancelled`，任一失败标 `failed` |
+| `executor-jobs` | 执行器未结束双腿任务 | 对 `executor.unfinished()` 逐一 `requestStop` | 原任务已结清且无未结束任务、锁和未结委托方可确认，未清标 `unknown` |
 | `apyx-exec` | Apyx 脱锚执行（CoW/Kyber） | 运行/暂停/待自动恢复/有在途买单时调用 `emergencyCancel` | 进入 `halted` 且撤单完成标 `cancelled`，不可用/抛错标 `failed` |
 | `apyx-flash-loop` | Apyx 循环贷（Morpho） | 运行/暂停时调用 `stop`；待自动恢复时调用 `cancelAutoResume` | 确认停机标 `paused`，不可用/抛错标 `failed` |
 | `crossex` | CrossEx 跨所全仓 | 活动任务调用 `control(action: 'stop')` 并中止 RPI 挂单 | 账本阻塞或失败标 `failed` |
 | `exdiv-arb` | 除息套利 | 关闭全部已启用自动规则与 KORU 自动调仓 | 降级或失败标 `failed`；存在在途任务时如实提示 |
-| `options` | Bybit 期权 | 关闭定时自动开仓（`autoOpen: false`）、停止活动任务并撤销活动 RFQ | 未启动降级或任一停单/撤 RFQ 失败标 `failed` |
+| `options` | Bybit 期权 | 关闭定时自动开仓（`autoOpen: false`）、停止活动任务并撤销活动 RFQ | 任务、全账委托和询价未结清标 `unknown`，未启动或明确写失败标 `failed` |
 | `mev` | MEV 套利 | 实盘态调用 `mev.views.stop` 退回观察模式 | 确认退回观察标 `paused`，失联/超时标 `unknown`/`failed` |
-| `dex` | DEX 价差（IPC 转发，若启用） | 经 `dex.forward.page` 关闭实盘/剥头皮/挂单/自适应套利并全局暂停（遵守四进程隔离，不导入 `src/varlighter/`） | 遇 `DexOutcomeUnknown` 或超时明确标 `unknown` |
+| `dex` | DEX 价差（IPC 转发，若启用） | 经 `dex.forward.page` 关闭实盘/剥头皮/挂单/自适应套利并全局暂停（遵守四进程隔离，不导入 `src/varlighter/`） | 按原 `runId` 停止下单测速，活动或待核测速、应答丢失、超时标 `unknown` |
 
 ---
 

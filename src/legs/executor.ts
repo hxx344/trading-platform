@@ -3042,6 +3042,15 @@ export function createExecutorCore<Pruned extends Record<string, number>, Public
     tickJobs,
     jobView,
     unfinished: () => unfinishedJobs().map(job => job.id),
+    /** A stop request only sets intent. Include locked attention jobs and every unsettled attempt, even on retry. */
+    confirmedJobStops(ids: readonly string[]): number | null {
+      const row = db.prepare(`SELECT COUNT(*) AS resolved, COUNT(*) FILTER (WHERE status = 'stopped') AS stopped
+        FROM jobs WHERE id IN (SELECT value FROM json_each(?)) AND final = 1 AND status IN ('completed', 'failed', 'stopped')
+        HAVING NOT EXISTS (SELECT 1 FROM jobs WHERE final = 0)
+          AND NOT EXISTS (SELECT 1 FROM locks)
+          AND NOT EXISTS (SELECT 1 FROM operations WHERE settled = 0)`).get(JSON.stringify(ids));
+      return row?.resolved === ids.length ? Number(row.stopped) : null;
+    },
     /** null when no caps are configured. */
     environment,
     notionalLimits: notionalView,

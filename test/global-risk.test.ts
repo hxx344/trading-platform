@@ -738,6 +738,7 @@ test('cockpit-wiring：DEX IPC 急停在未配置子引擎时不误发写请求�
               : { live: null, scalp: null, arb: { config: { enabled: false }, liveOn: false } },
           };
         }
+        if (req.method === 'GET' && req.path === 'order-bench') return { status: 200, body: { active: null, pending: [] } };
         if (req.method === 'GET' && req.path === 'maker') {
           return {
             status: 200,
@@ -784,6 +785,7 @@ test('cockpit-wiring：DEX IPC 急停在未配置子引擎时不误发写请求�
       page: async req => {
         if (req.method === 'GET' && req.path === 'report-summary') return { status: 503, body: { error: 'booting' } };
         if (req.method === 'GET' && req.path === 'maker') return { status: 200, body: { sessionId: 'mk-1', mode: 'paper', config: { on: false } } };
+        if (req.method === 'GET' && req.path === 'order-bench') return { status: 200, body: { active: null, pending: [] } };
         return { status: 200, body: { ok: true } };
       },
     },
@@ -845,9 +847,11 @@ test('cockpit-wiring 真实契约回归：CrossEx confirm:true/在途批次、Op
       views: {
         state: () => ({
           schedule: { enabled: false },
+          busy: optionsRfqCancelled.length === 0,
+          reconciliation: { pendingOrders: 2 - optionsStopped.length },
           tasks: [
-            { id: 'opt-run-1', status: 'running' },
-            { id: 'opt-rec-2', status: 'recovery_needed' },
+            { id: 'opt-run-1', status: optionsStopped.includes('opt-run-1') ? 'stopped' : 'running' },
+            { id: 'opt-rec-2', status: optionsStopped.includes('opt-rec-2') ? 'stopped' : 'recovery_needed' },
             { id: 'opt-done-3', status: 'completed' },
           ],
         }),
@@ -856,6 +860,7 @@ test('cockpit-wiring 真实契约回归：CrossEx confirm:true/在途批次、Op
         stop: id => { optionsStopped.push(id); return { ok: true }; },
         rfqCancel: async body => {
           optionsRfqCancelled.push(String((body as { rfqId?: unknown }).rfqId ?? ''));
+          optionsRfqState = { rfq: { rfqId: 'rfq-live-1', status: 'Canceled' }, finished: true };
           return { ok: true };
         },
       },
@@ -913,6 +918,7 @@ test('cockpit-wiring 真实契约回归：CrossEx confirm:true/在途批次、Op
   assert.deepEqual(optionsStopped, ['opt-run-1', 'opt-rec-2']);
   assert.deepEqual(optionsRfqCancelled, ['rfq-live-1']);
   assert.equal(byMod.get('options')?.status, 'cancelled');
+  assert.equal(byMod.get('options')?.cancelledCount, 3);
 
   // P0-3 MEV: 远端 worker offline/stale 即使 mode='observe' 也必须 fail-closed -> unknown
   assert.equal(byMod.get('mev')?.status, 'unknown');
@@ -3071,6 +3077,7 @@ test('P2-1 全局急停：DEX IPC 急停同步中止活动中的实盘 order-ben
   const tmp = makeTempDir();
   const calls: Array<{ method: string; path: string; body?: unknown }> = [];
   let benchMode: 'ok' | 'stop_500' | 'stop_unknown' | 'get_503' = 'ok';
+  let benchStopped = false;
   const runtime = openCockpit({
     dir: tmp.dir,
     log() {},
@@ -3085,12 +3092,16 @@ test('P2-1 全局急停：DEX IPC 急停同步中止活动中的实盘 order-ben
         }
         if (req.method === 'GET' && req.path === 'order-bench') {
           if (benchMode === 'get_503') return { status: 503, body: { code: 'unavailable' } };
-          return { status: 200, body: { active: { id: 'bench-run-42', status: 'running' } } };
+          if (benchMode === 'ok' && benchStopped) {
+            return { status: 200, body: { active: null, pending: [], history: [{ id: 'bench-run-42', status: 'stopped' }] } };
+          }
+          return { status: 200, body: { active: { id: 'bench-run-42', status: 'running' }, pending: [] } };
         }
         if (req.method === 'POST' && req.path === 'order-bench/stop') {
           if (benchMode === 'stop_500') return { status: 500, body: { code: 'internal' } };
           if (benchMode === 'stop_unknown') throw new DexOutcomeUnknown('order-bench stop lost');
-          return { status: 200, body: { active: null } };
+          benchStopped = true;
+          return { status: 200, body: { active: { id: 'bench-run-42', status: 'running' }, pending: [] } };
         }
         return { status: 200, body: { ok: true } };
       },

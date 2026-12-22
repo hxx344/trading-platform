@@ -890,6 +890,8 @@ export interface OrderBenchView {
   active: OrderBenchRunView | null;
   history: OrderBenchRunView[];
   pending: OrderBenchPendingView[];
+  /** 无法核验测速历史或未决账本时，空列表也不能证明停机。 */
+  ledgerUnavailable?: true;
   legacy?: OrderBenchLegacyView;
 }
 

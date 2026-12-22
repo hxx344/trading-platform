@@ -303,6 +303,14 @@ export function marketHedgeSize(q: Quote, plan: Plan, unhedged: string): string 
   return qty.toFixed();
 }
 
+/** 深度或单笔上限不足时也会得到零对冲量，只有数量本身不够最小委托量才算零头。 */
+export function belowHedgeMinimum(q: Quote, plan: Plan, unhedged: string, slippageBps = '0'): boolean {
+  if (!q.rule || !q.bid || !q.ask) return false;
+  const opening = plan.action === 'open';
+  const price = opening ? D.min(q.mark ?? q.bid, q.bid).times(new D(1).minus(new D(slippageBps).div(10000))) : new D(q.ask);
+  return price.gt(0) && new D(unhedged).lt(up(minimum(q.rule, price, opening), q.rule.step));
+}
+
 function makerLimits(result: Pricing, market: Market, plan: Plan, depth: Fill | null, slipLimit: Decimal, pace?: MakerPace) {
   if (!depth) {
     marketIssue(result, '对冲盘口深度不足以覆盖整批');

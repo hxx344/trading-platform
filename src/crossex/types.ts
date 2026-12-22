@@ -199,6 +199,9 @@ export interface RebalancePreview {
 }
 export type OrderType = 'LIMIT' | 'MARKET';
 export const MAKER_TTL_MS = 45_000, MAKER_DUST_MS = 2000;
+// 低于对冲腿最小委托量的零头无法立即对冲，留在活单上等后续成交凑足再补。
+export const MAKER_DUST_HOLD_MS = 30_000;
+export const HEDGE_RECHECK_MAX = 8;
 export const MAKER_CHASE_COOLDOWN_MS = 300, MAKER_CHASE_DEBOUNCE_MS = 150;
 export const MAKER_REPOST_MIN_GAP_MS = 250;
 export const MAKER_PLACE_WINDOW_MS = 10_000, MAKER_PLACE_WINDOW_MAX = 20;
@@ -580,7 +583,7 @@ export interface Job {
   openRetry?: { done: string; attempts: number; version?: number; accountCheck?: { positionVersion?: string }; checkAt?: number };
   hedgeCheck?: { beforeA: string; beforeB: string; maxA: string; targetB: string; capped?: boolean; firstAt?: number };
   /** 分批任务的自动续跑授权。人工暂停、停止、急停、改参数、换连接、ADL 或账本故障时删除。 */
-  autoResume?: { attempts: number; until: number; done?: string; at?: number; nextAt?: number; tries?: number; reduces?: number };
+  autoResume?: { attempts: number; until: number; done?: string; at?: number; nextAt?: number; tries?: number; reduces?: number; residual?: string };
   chaseCount?: number;
   exitTriggered?: boolean;
   id: string;

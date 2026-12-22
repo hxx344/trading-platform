@@ -1610,7 +1610,7 @@ for (const offset of [0, 1, -1]) {
 }
 
 for (const mode of ['partial', 'full', 'cancel-filled', 'partial-quantity', 'partial-pushed', 'full-quantity', 'partial-stale',
-  'full-stale', 'partial-reduced', 'full-reduced', 'partial-low', 'full-low', 'partial-id', 'full-id', 'partial-expired', 'full-expired']) {
+  'full-stale', 'partial-stale-short', 'full-stale-short', 'partial-reduced', 'full-reduced', 'partial-low', 'full-low', 'partial-id', 'full-id', 'partial-expired', 'full-expired']) {
   test('KORU 分批对冲前补读持仓时间 ' + mode, async t => {
     t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
     const f = await exchange(t, undefined, { autoResume: false });
@@ -1634,7 +1634,7 @@ for (const mode of ['partial', 'full', 'cancel-filled', 'partial-quantity', 'par
     f.hooks.restPosition = row => {
       if (row.symbol !== symbol('GATE') || f.orders[1]) return row;
       positions++;
-      if (positions === 2 || (positions === 3 && mode.endsWith('stale'))) {
+      if (positions === 2 || (positions > 2 && mode.endsWith('stale')) || (positions === 3 && mode.endsWith('stale-short'))) {
         row.update_time = String(Number(f.orders[0].update_time) - 100);
         if (mode.endsWith('quantity') || mode === 'partial-pushed') row.position_qty = '120';
         if (mode.endsWith('reduced')) {
@@ -1649,9 +1649,11 @@ for (const mode of ['partial', 'full', 'cancel-filled', 'partial-quantity', 'par
     await f.service.tick();
     const j = f.ledger().job!;
     const note = JSON.stringify([reads, positions, j.message, j.pushChecks]);
-    assert.ok(positions >= 2 && positions <= 3, note);
-    if (['partial', 'full', 'cancel-filled', 'partial-quantity', 'partial-pushed', 'full-quantity'].includes(mode)) {
-      assert.equal(positions, 3, note);
+    // 持续落后时补读有界且不发单，短暂落后恢复后只对冲一次。
+    if (mode.endsWith('stale')) assert.ok(positions > 3 && positions <= 10, note);
+    else assert.ok(positions >= 2 && positions <= (mode.endsWith('stale-short') ? 4 : 3), note);
+    if (['partial-stale-short', 'full-stale-short', 'partial', 'full', 'cancel-filled', 'partial-quantity', 'partial-pushed', 'full-quantity'].includes(mode)) {
+      assert.equal(positions, mode.endsWith('stale-short') ? 4 : 3, note);
       assert.deepEqual(f.orders.map(o => o.executed_qty), [paired, paired], note);
       assert.equal(j.status, 'running', note);
       assert.equal(j.done, paired);
@@ -2394,7 +2396,7 @@ for (const scenario of ['partial', 'tail', 'during-read', 'full', 'second', 'twi
         await f.service.tick();
         assert.equal(f.dispatched.length, scenario === 'unknown' ? 2 : 1);
       } else assert.equal(job.pendingHedge?.gateFilled, '199.5', job.message);
-      if (scenario === 'held') assert.ok(reads <= 3);
+      if (scenario === 'held') assert.ok(reads > 3 && reads <= 10, String(reads));
       if (scenario === 'recheck-conflict') assert.match(job.message, /原单与已核实的成交不符/);
     }
   });
@@ -2547,7 +2549,7 @@ for (const fault of ['list-back', 'list-average', 'push-average', 'trade-clock',
   });
 }
 
-for (const fault of ['clock', 'position-churn', 'lagging-rest', 'bad-id', 'future-id', 'missing-id', 'natural', 'split-hedge']) {
+for (const fault of ['clock', 'position-churn', 'lagging-rest', 'position-churn-short', 'lagging-rest-short', 'bad-id', 'future-id', 'missing-id', 'natural', 'split-hedge']) {
   test('KORU 部成复查时钟、身份与独立预算 ' + fault, async t => {
     t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
     const f = await exchange(t);
@@ -2556,7 +2558,7 @@ for (const fault of ['clock', 'position-churn', 'lagging-rest', 'bad-id', 'futur
     f.hooks.restAssets = poolRows;
     let reads = 0;
     f.flags.onMaker = o => {
-      f.flags.skipPosition = fault.endsWith('-id') || fault === 'lagging-rest';
+      f.flags.skipPosition = fault.endsWith('-id') || fault.startsWith('lagging-rest');
       f.fill(o, '199.5');
       if (fault === 'clock') {
         t.mock.timers.tick(75);
@@ -2567,7 +2569,7 @@ for (const fault of ['clock', 'position-churn', 'lagging-rest', 'bad-id', 'futur
       }
       if (fault === 'natural') f.cancel(o);
       f.hooks.restPosition = row => {
-        if (fault === 'lagging-rest' && (reads === 2 || reads === 3)) return { ...row, position_qty: '100', position_value: '1000' };
+        if (reads >= 2 && (fault === 'lagging-rest' || (fault === 'lagging-rest-short' && reads <= 3))) return { ...row, position_qty: '100', position_value: '1000' };
         if (fault === 'bad-id') return { ...row, position_id: 'bogus', create_time: '0' };
         if (fault === 'future-id') return { ...row, create_time: String(Date.now() + 990000), update_time: String(Date.now() + 990000) };
         if (fault === 'missing-id' && !f.flags.cancels) return { ...row, position_id: '', create_time: '' };
@@ -2577,7 +2579,7 @@ for (const fault of ['clock', 'position-churn', 'lagging-rest', 'bad-id', 'futur
         if (++reads === 1) {
           f.push('asset', usdcCash);
           if (fault === 'clock') t.mock.timers.tick(4550);
-        } else if (fault === 'position-churn' && reads <= 3) f.push('position', f.position('GATE'));
+        } else if (fault === 'position-churn' || (fault === 'position-churn-short' && reads <= 3)) f.push('position', f.position('GATE'));
       };
     };
     f.flags.onCancel = o => {
@@ -2589,8 +2591,8 @@ for (const fault of ['clock', 'position-churn', 'lagging-rest', 'bad-id', 'futur
     await f.service.tick();
     const job = f.ledger().job!;
     const markets = f.dispatched.filter(o => o.type === 'MARKET').map(o => o.qty);
-    if (fault === 'natural' || fault === 'split-hedge') {
-      assert.deepEqual(markets, fault === 'natural' ? ['199.5'] : ['100', '99.5'], job.message);
+    if (fault === 'natural' || fault === 'split-hedge' || fault.endsWith('-short')) {
+      assert.deepEqual(markets, fault === 'split-hedge' ? ['100', '99.5'] : ['199.5'], job.message);
       assert.equal(job.done, '199.5');
       if (fault === 'natural') {
         assert.equal(f.flags.cancels, 0);
@@ -2599,7 +2601,7 @@ for (const fault of ['clock', 'position-churn', 'lagging-rest', 'bad-id', 'futur
     } else {
       assert.deepEqual(markets, [], job.message);
       assert.equal(job.status, 'review');
-      if (fault === 'position-churn' || fault === 'lagging-rest') assert.equal(reads, 3);
+      if (fault === 'position-churn' || fault === 'lagging-rest') assert.ok(reads > 3 && reads <= 10, String(reads));
     }
   });
 }
@@ -3019,9 +3021,9 @@ for (const failure of ['network', 'field', 'rest-filled', 'during', 'delayed-deb
       assert.match(JSON.stringify(job.pushChecks), /对冲前账户补读通过/);
     } else assert.match(job.status, /^(review|paused|stopped)$/);
     if (failure === 'held') {
-      assert.ok(reads >= 3 && reads <= 4);
+      assert.ok(reads > 4 && reads <= 10, String(reads));
       assert.ok((job.pushChecks?.length ?? 0) >= 2);
-      for (const check of job.pushChecks ?? []) assert.match(check.result, /中止|未通过|停止/);
+      for (const check of job.pushChecks ?? []) assert.match(check.result, /中止|未通过|停止|立即转入自动补齐/);
     }
     assert.doesNotMatch(JSON.stringify(job.pushChecks), /offline-private|fictional/);
   });
@@ -9170,3 +9172,119 @@ test('隔离回归：多币种 review 态分批任务执行人工核对不误启
   assert.equal(s.inBatch, false);
   assert.equal(job.pending, null);
 });
+
+// 只看批次结束时两腿是否配平，便于用同一份用例对比不同版本的残腿数。
+for (const [fault, count] of [
+  ...[1, 2, 3, 4, 5, 6, 7, 8].map(n => ['asset', n] as const),
+  ...[1, 2, 3, 4, 5, 6, 7, 8].map(n => ['read', n] as const),
+  ...[1, 2, 3, 4, 5, 6, 7, 8].map(n => ['field', n] as const),
+  ...(['partial-asset', 'partial-read', 'partial-field'] as const).flatMap(k => [1, 2, 3, 4, 5, 6, 7, 8].map(n => [k, n] as const)),
+  ...[2500, 5000, 10_000, 20_000].map(n => ['dust', n] as const),
+] as const) {
+  test('残腿故障回放 ' + fault + ' ' + count, { timeout: 15_000 }, async t => {
+    t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
+    const f = await exchange(t, undefined, { pause: async ms => {
+      t.mock.timers.tick(ms);
+      await delay(1);
+      f.publish('GATE'); f.publish('BINANCE');
+    } });
+    await f.start({ qty: '20' });
+    f.flags.initial = '20';
+    f.hooks.restAssets = poolRows;
+    let reads = 0, clock: ReturnType<typeof setInterval> | undefined;
+    t.after(() => clearInterval(clock));
+    f.flags.onMaker = o => {
+      if (fault === 'dust') {
+        const from = Date.now();
+        f.fill(o, '0.4');
+        clock = setInterval(() => {
+          t.mock.timers.tick(100);
+          f.publish('GATE'); f.publish('BINANCE');
+          if (o.state === 'PARTIALLY_FILLED' && Date.now() - from >= count) f.fill(o, o.qty);
+        }, 10);
+        return;
+      }
+      const partial = fault.startsWith('partial-');
+      f.fill(o, partial ? '6' : o.qty);
+      if (partial) clock = setInterval(() => {
+        t.mock.timers.tick(20);
+        f.publish('GATE'); f.publish('BINANCE');
+        if (reads > count && o.state === 'PARTIALLY_FILLED') f.fill(o, o.qty);
+      }, 20);
+      f.hooks.beforeAccount = async () => {
+        if (++reads > count) return;
+        if (fault.endsWith('asset')) f.push('asset', usdcCash);
+        if (fault.endsWith('read')) throw new Error('offline');
+      };
+      if (fault.endsWith('field')) f.hooks.restAssets = row => {
+        const rows = poolRows(row);
+        if (reads <= count) delete (rows[2] as Partial<Row>).liability;
+        return rows;
+      };
+    };
+    await f.service.tick();
+    clearInterval(clock);
+    const s = f.ledger();
+    const note = JSON.stringify([s.job!.message, s.job!.pushChecks]);
+    const partial = fault.startsWith('partial-');
+    if (!partial) assert.equal(s.owned.GATE, '10', note);
+    assert.ok(new D(s.owned.GATE).gte('6') && new D(s.owned.GATE).plus(s.owned.BINANCE).isZero(), note);
+    assert.equal(s.job!.status, 'running', note);
+    const hedges = f.dispatched.filter(o => o.type === 'MARKET');
+    assert.equal(hedges.reduce((sum, o) => sum.plus(o.qty), new D(0)).toFixed(), s.owned.GATE, note);
+    if (!partial) assert.equal(f.dispatched.length, 2, note);
+  });
+}
+
+test('残腿落账后立即补齐，本地从发现到发单不超过 0.1 秒', { timeout: 20_000 }, async t => {
+  const samples: number[] = [];
+  for (let i = 0; i < 20; i++) {
+    const f = await exchange(t);
+    await f.start({ qty: '20' });
+    f.flags.denied = 'IOC';
+    await f.service.tick();
+    assert.equal(f.ledger().job!.status, 'review');
+    assert.deepEqual([f.qty.GATE, f.qty.BINANCE], ['10', '0']);
+    const found = performance.now();
+    let sent = 0;
+    f.flags.onMaker = o => { sent = performance.now(); f.fill(o, o.qty); };
+    await f.service.tick();
+    assert.ok(sent, f.ledger().job!.message);
+    samples.push(sent - found);
+    assert.deepEqual([f.qty.GATE, f.qty.BINANCE], ['10', '-10']);
+    assert.equal(f.orders.filter(o => o.text.startsWith('koru-bh-')).length, 1);
+  }
+  const sorted = samples.toSorted((a, b) => a - b);
+  t.diagnostic('本地发现到发单 ms：中位 ' + sorted[10].toFixed(1) + '，最大 ' + sorted[19].toFixed(1));
+  assert.ok(sorted[18] <= 100, JSON.stringify(sorted));
+});
+
+for (const list of ['own', 'foreign', 'two', 'other-id', 'truncated'] as const) {
+  test('余额读取失败时只认本任务原号活单 ' + list, { timeout: 8000 }, async t => {
+    t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
+    const f = await exchange(t, undefined, { autoResume: false });
+    await f.start({ qty: '20' });
+    f.flags.initial = '20';
+    f.hooks.restAssets = poolRows;
+    let reads = 0;
+    f.flags.onMaker = o => {
+      f.fill(o, '6');
+      f.hooks.beforeAccount = async () => { if (!reads++) throw new Error('offline'); };
+      if (list === 'truncated') f.hooks.openHeaders = { 'x-pagination-total': '2' };
+      if (list !== 'own' && list !== 'truncated') f.hooks.openOrders = rows => {
+        const other = { ...o, order_id: '998', text: list === 'other-id' ? o.text : 'external' };
+        return list === 'two' ? [...rows, other] : [other];
+      };
+    };
+    await f.service.tick();
+    const markets = f.dispatched.filter(o => o.type === 'MARKET').map(o => o.qty);
+    const { job } = f.ledger();
+    if (list === 'own') {
+      assert.deepEqual(markets, ['6'], job!.message);
+      assert.equal(job!.status, 'running', job!.message);
+    } else {
+      assert.deepEqual(markets, [], job!.message);
+      assert.notEqual(job!.status, 'running');
+    }
+  });
+}

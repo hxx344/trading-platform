@@ -9,18 +9,18 @@ import { D, matched, requireCurrent, requireOwned, requirePlan } from './guards.
 import { conflict, emptyEvidence, venues, type Ledger } from './ledger.ts';
 import { checkAssetFeed, makerState, MAX_MAKER_RECONNECTS, recheckMakerGroup, verifySettledReports, type PushFault } from './maker-state.ts';
 import { MarketMoved } from './maker-market.ts';
-import { activeOpenReadCheck, canRepeatIdleRead, executionReason, logCheck, openReadCheck, partialReadRisk } from './open-retry.ts';
+import { activeOpenReadCheck, canRepeatIdleRead, executionReason, logCheck, openReadCheck, partialReadRisk, PUSH_CHECK_LIMIT } from './open-retry.ts';
 import { InvalidOpenProtection, type Market, type Quote } from './market.ts';
 import { intentSymbol, isLegacyVenue, legacyKoruSymbol, splitOpenPlan } from './pair.ts';
 import { canReconnect, privateFailureMessage } from './private-stream.ts';
 import {
   checkHedge, checkMarketHedge, evaluateMaker, freshHedgeQuote, hedgeSize, koruWaitRisk, makerHedgeLimit, makerMarketExpired,
-  marketHedgeDebit, marketHedgeSize, priceMakerOrder, type MakerPace, type Pricing,
+  belowHedgeMinimum, marketHedgeDebit, marketHedgeSize, priceMakerOrder, type MakerPace, type Pricing,
 } from './pricing.ts';
 import {
   iocBatch, isMakerMode, isMakerTif, isMarketOrder, makerBatch, MAKER_ACCOUNT_REFRESH_MS,
   MAKER_ACCOUNT_REUSE_MAX_AGE_MS, MAKER_BATCH_MAX_MS, MAKER_CHASE_COOLDOWN_MS, MAKER_CHASE_DEBOUNCE_MS,
-  MAKER_DUST_MS, MAKER_MAX_ENTRY_BOUNCES, MAKER_MAX_ORDERS_PER_BATCH, MAKER_MAX_POST_ONLY_COOLDOWNS, MAKER_MODES,
+  HEDGE_RECHECK_MAX, MAKER_DUST_HOLD_MS, MAKER_DUST_MS, MAKER_MAX_ENTRY_BOUNCES, MAKER_MAX_ORDERS_PER_BATCH, MAKER_MAX_POST_ONLY_COOLDOWNS, MAKER_MODES,
   MAKER_PLACE_WINDOW_MAX, MAKER_PLACE_WINDOW_MS, MAKER_POST_ONLY_BOUNCE_WINDOW_MS, MAKER_POST_ONLY_COOLDOWN_MS,
   MAKER_REPOST_MIN_GAP_MS, MAKER_TTL_MS, MAKER_WAIT_MARKET_MS, makerQueueWaitMs, usesKoruOpenRecovery, usesMarketHedge, usesQueuePricing,
   type Account, type CrossExClient, type Intent, type Job, type Order,
@@ -763,14 +763,14 @@ export async function executeMaker(rt: Runtime, initialPrice: Pricing, initialGu
       if (index >= 0 && checking === fault && !start) {
         const updated = [...history];
         updated[index] = entry;
-        current.pushChecks = updated.slice(0, 10);
+        current.pushChecks = updated.slice(0, PUSH_CHECK_LIMIT);
         return;
       }
       if (index >= 0) {
         if (checking === fault) history.splice(index, 1);
         else history[index].result = '复查期间出现新异常，已中止';
       }
-      current.pushChecks = [entry, ...history].slice(0, 10);
+      current.pushChecks = [entry, ...history].slice(0, PUSH_CHECK_LIMIT);
       if (start) {
         current.message = fault.reason + '，正在按原号复查委托、对冲和双腿实仓';
         current.updatedAt = now();
@@ -1137,6 +1137,7 @@ export async function executeMaker(rt: Runtime, initialPrice: Pricing, initialGu
     let firstCancelAt: number | undefined;
     let wake: (() => void) | undefined;
     let exposedAt: number | undefined, expires = orderPricing.expiresAt;
+    let dust: { qty: string; at: number } | undefined;
     let accountedGateFill = new D(0);
     const recordGateCapacity = (filledQty: string, avgPrice?: string | null) => {
       if (closing) return;
@@ -1174,6 +1175,7 @@ export async function executeMaker(rt: Runtime, initialPrice: Pricing, initialGu
     const requiredFill = () => D.max(observed, book.evidence.pendingFill);
     const more = () => book.state.job?.pending?.text === maker.text && requiredFill().gt(book.state.job.makerFilled!);
     const needsLookup = () => more() || (book.state.job?.pending?.text === maker.text && trades().length > checkedTrades);
+    const hedgeable = () => { const delta = gap(book.state); return delta.gt(0) && !(dust && delta.eq(dust.qty)); };
     const readShort = async () => market.readQuote
       ? market.readQuote(plan.short, { fresh: true, capacity: !closing, funding: false })
       : (await market.read(plan.short, true)).short;
@@ -1453,12 +1455,13 @@ export async function executeMaker(rt: Runtime, initialPrice: Pricing, initialGu
       if (s.job?.pending?.text !== maker.text) return;
       const e = book.evidence;
       if (needsLookup() && wake) { clearChase(); prefetch(); wake(); }
-      if (new D(e.pendingFill).gt(s.job.makerFilled!) || gap(s).gt(0)) exposedAt ??= now();
+      if (new D(e.pendingFill).gt(s.job.makerFilled!) || hedgeable()) exposedAt ??= now();
       if (stopBatch || rt.stopping() || s.job.status !== 'running') withdraw('stop');
       else if (e.pendingConflict || book.iocEvidence?.pendingConflict) withdraw('risk');
       else if (now() >= deadline) withdraw('ttl');
       else if (now() >= expires || now() < s.pendingAt!) withdraw('adverse');
-      else if (exposedAt !== undefined && now() - exposedAt >= MAKER_DUST_MS) withdraw('dust');
+      else if ((exposedAt !== undefined && now() - exposedAt >= MAKER_DUST_MS) ||
+          (dust && now() - dust.at >= MAKER_DUST_HOLD_MS)) withdraw('dust');
       // 静盘补评只由定时器触发。成交循环调用 monitor 时只做既有保护，不在发对冲前评估追价。
       else if (periodic && queuePricing && !catchUp && orderActive && !withdrawing && !hedging &&
           exposedAt === undefined && !s.job.ioc && !needsLookup() && pace(now())?.catchUp) evaluateLiveMarket();
@@ -1479,14 +1482,14 @@ export async function executeMaker(rt: Runtime, initialPrice: Pricing, initialGu
     let recovering: Order | undefined;
     let nextSliceRead = false;
     let retry: PushFault | undefined;
-    function finishHedgeRead(result: string) {
+    function finishHedgeRead(result: string, open = false) {
       const entry = retry;
       if (!entry || book.blocked || book.state.job?.id !== job.id) return;
       book.update(s => {
         const note = s.job!.pushChecks?.find(c => c.at === entry.at && c.reason === entry.reason);
         if (note) note.result = result;
       });
-      retry = undefined;
+      if (!open) retry = undefined;
     }
     // A retained FILLED report already credits the whole maker. A later trade
     // can corroborate it, never add quantity or clear the pending identity.
@@ -1591,7 +1594,7 @@ export async function executeMaker(rt: Runtime, initialPrice: Pricing, initialGu
         'Gate 累计成交 ' + gate.filled + ' 股，已按未对冲差额补齐，正在核实整组委托'));
     }
     async function readPositions(advanced?: (a: Account) => boolean) {
-      for (let attempt = 0; attempt < 3; attempt++) {
+      for (let attempt = 0; attempt < (auditAssets ? HEDGE_RECHECK_MAX + 1 : 3); attempt++) {
         const version = fast?.revision;
         let missing = '';
         if (retry || recovering) requireHedgeRecheck();
@@ -1644,7 +1647,7 @@ export async function executeMaker(rt: Runtime, initialPrice: Pricing, initialGu
             if (recovering) {
               requireHedgeRecheck();
               if (nextSliceRead) nextSliceRead = false;
-              else if (hedgeRechecks >= 2) throw conflict('部分成交对冲前账户补读已达上限');
+              else if (hedgeRechecks >= HEDGE_RECHECK_MAX) throw conflict('部分成交对冲前账户补读已达上限');
               else hedgeRechecks++;
             }
             return fast?.debitCount;
@@ -1672,17 +1675,21 @@ export async function executeMaker(rt: Runtime, initialPrice: Pricing, initialGu
           const confirmed = current.pending ? book.evidence.pendingId && current.pending.text === maker.text :
             gate && settled && gate.terminal && gate.status === 'FILLED' && sameMaker(maker, gate, gate.id) &&
             new D(gate.filled).eq(maker.qty) && matchesSettledOpenOrder(gate, settled, now());
-          if (!auditAssets || attempt >= 2 || hedgeRechecks >= 2 ||
+          if (!auditAssets || hedgeRechecks >= HEDGE_RECHECK_MAX ||
               (!recovering && (!confirmed || !new D(current.makerFilled!).eq(maker.qty)))) {
             noteFailure(retry?.reason ?? reason);
             throw conflict(reason);
           }
           requireHedgeRecheck();
-          finishHedgeRead('对冲前补读未通过，' + reason);
-          retry = { at: now(), reason };
           const nextCheck = recovering ? hedgeRechecks + 1 : ++hedgeRechecks;
-          book.update(s => logCheck(s.job!, retry!.at, reason, '对冲前第 ' + nextCheck + ' 次补读全户保证金'));
-          await rt.pause(50 * nextCheck);
+          const progress = '对冲前第 ' + nextCheck + ' 次补读全户保证金';
+          if (retry?.reason === reason) finishHedgeRead(progress, true);
+          else {
+            finishHedgeRead('对冲前补读未通过，' + reason);
+            retry = { at: now(), reason };
+            book.update(s => logCheck(s.job!, retry!.at, reason, progress));
+          }
+          await rt.pause(50 * Math.min(nextCheck, 4));
           continue;
         }
         if (retry) {
@@ -1705,10 +1712,12 @@ export async function executeMaker(rt: Runtime, initialPrice: Pricing, initialGu
         for (let slice = 0; slice < maxSlices; slice++) {
           const delta = gap(book.state);
           if (delta.isZero()) {
+            dust = undefined;
             if (!needsLookup()) { exposedAt = undefined; prefetched = undefined; }
             return;
           }
           if (delta.lt(0) || delta.gt(maker.qty) || book.state.job?.ioc) throw conflict('对冲进度异常，未追加委托');
+          if (dust && delta.eq(dust.qty)) return;
           exposedAt ??= now();
           const early = slice === 0 ? prefetched : undefined;
           if (slice === 0) prefetched = undefined;
@@ -1766,7 +1775,13 @@ export async function executeMaker(rt: Runtime, initialPrice: Pricing, initialGu
           const bound = marketHedge ? null : makerHedgeLimit(q, plan, maker.price, limit!);
           if (q.capacityAt > shortCapacityUpdated) shortCapacityUsed = new D(0);
           const qty = marketHedge ? marketHedgeSize(q, plan, delta.toFixed()) : hedgeSize(q, plan, delta.toFixed(), bound!);
-          if (qty === '0') return;
+          if (qty === '0') {
+            if (auditAssets && !recovering && belowHedgeMinimum(q, plan, delta.toFixed())) {
+              dust = { qty: delta.toFixed(), at: dust?.at ?? now() };
+              if (!needsLookup()) exposedAt = undefined;
+            }
+            return;
+          }
           if (reserved && !closing && !reserved.openBlocked) {
             const need = marketHedgeDebit(q, plan, reserved, qty, q.bid);
             if (need && new D(reserved.available).lt(need)) {
@@ -1837,6 +1852,7 @@ export async function executeMaker(rt: Runtime, initialPrice: Pricing, initialGu
             shortCapacityUsed = shortCapacityUsed.plus(new D(qty).times(D.max(q.mark!, q.bid!, capPrice, result.average ?? capPrice)));
             shortCapacityUpdated = now();
           }
+          dust = undefined;
           if (gap(book.state).isZero()) {
             if (!needsLookup()) exposedAt = undefined;
             return;
@@ -1971,7 +1987,7 @@ export async function executeMaker(rt: Runtime, initialPrice: Pricing, initialGu
               checkedTrades = tradeCount;
               recordGateCapacity(book.state.job?.makerFilled ?? '0', verified?.average);
               if (failures.length) return;
-              if (gap(book.state).gt(0)) exposedAt ??= checkedAt;
+              if (hedgeable()) exposedAt ??= checkedAt;
               try { await hedge(); } catch (error) { failures.push(error); }
             },
           }, undefined, recordSettled, error => lookupFailure('Gate 撤单复查', error), priorCancelAt);
@@ -2033,7 +2049,7 @@ export async function executeMaker(rt: Runtime, initialPrice: Pricing, initialGu
             continue;
           } finally { fetched = undefined; }
         }
-        if (gap(book.state).gt(0)) exposedAt ??= checkedAt;
+        if (hedgeable()) exposedAt ??= checkedAt;
         monitor();
         const hadGap = gap(book.state).gt(0);
         if (!rt.stopping()) await hedge();
@@ -2256,6 +2272,8 @@ export async function executeMaker(rt: Runtime, initialPrice: Pricing, initialGu
                 lastKind: 'partial',
                 lastReason: label + ' 对冲中止留下残腿，可一键平衡或继续等价差补对冲',
               };
+              logCheck(s.job!, now(), '留下残腿 ' + residual.toFixed() + ' 股，' + executionReason(error, '账户、盘口或委托暂时无法核实'),
+                s.job!.autoResume ? '立即转入自动补齐' : '等待人工处理');
             });
           } catch { /* preserve original error */ }
         }

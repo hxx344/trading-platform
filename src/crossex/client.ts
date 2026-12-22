@@ -1617,6 +1617,16 @@ export function createClient(credentials: Credentials, fetchImpl: typeof fetch =
     if (Array.isArray(data) && isTruncated(data.length, headers, 1000)) truncatedOpenOrders.add(data);
     return data;
   };
+  // 余额读取失败时，列表里唯一的挂单若逐项符合正在跟踪的原单，就不是外部委托。仍不据此记账或授权下单。
+  function ownLiveMaker(open: unknown[], watch: ReadWatch | undefined) {
+    if (!watch || !('intent' in watch) || !watch.orderId || open.length !== 1 || truncatedOpenOrders.has(open)) return false;
+    try {
+      const [order] = readList(open, id(uid), 1, parseOrder, new Set(resolveTracked()));
+      if (!order || order.terminal || order.id !== watch.orderId) return false;
+      bound(watch, order, order.id);
+      return true;
+    } catch { return false; }
+  }
   // A replacement key has not yet proved its UID. Do not accept anonymous rows
   // under that key until the sibling account response independently binds it.
   async function candidateAccount(watch: ReadWatch, auditMaker: boolean) {
@@ -1838,7 +1848,8 @@ export function createClient(credentials: Credentials, fetchImpl: typeof fetch =
             positions.status === 'fulfilled' && limits.status === 'fulfilled',
         };
         if (open.status === 'fulfilled') {
-          check(Array.isArray(open.value) && !open.value.length, 'CrossEx 仍有挂单，请先核对');
+          check(Array.isArray(open.value) && (!open.value.length || (auditMaker && ownLiveMaker(open.value, watch))),
+            'CrossEx 仍有挂单，请先核对');
           if (expected && truncatedOpenOrders.has(open.value)) {
             throw new ReadFailure('CrossEx 列表不完整或格式异常', false, false, 'open_orders', 'pagination');
           }

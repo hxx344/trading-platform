@@ -1,19 +1,25 @@
 import { randomUUID } from 'node:crypto';
 import { executeAcceptedBalance, transition, verifyReconcile, type Runtime } from './execution.ts';
 import { isPairCleanlyMatched, reconcileGenericPending } from './generic-exec.ts';
-import { D, requireBalanceReady, requireJobWindow, requireOwned, requirePlan, residualInfo } from './guards.ts';
+import { D, matched, requireBalanceReady, requireJobWindow, requireOwned, requirePlan, residualInfo } from './guards.ts';
 import { conflict, emptyEvidence, type Ledger } from './ledger.ts';
 import { executionReason, logCheck } from './open-retry.ts';
 import { canAutoResume, isLegacyExecution, resolvePair } from './pair.ts';
-import { priceBalance } from './pricing.ts';
+import { belowHedgeMinimum, priceBalance } from './pricing.ts';
 import type { BalancePreview, BalanceStrategy, Intent, Job, PairConfig, ShortVenue } from './types.ts';
 
 const DELAYS = [2, 5, 10, 20, 30, 60, 60, 120, 120, 300] as const;
-const RESIDUAL_DELAYS = [2, 4, 8, 15, 30, 30, 30, 60] as const;
+// 单腿和未核清的原单每多等一刻都是敞口。首次立即处理，随后快速重试，再逐步退避。
+const URGENT_DELAYS = [0, 0.1, 0.25, 0.5, 1, 2, 4, 8, 15, 30, 30, 30, 60] as const;
+// 原单未核清时前几次同样快查，随后退到长间隔，保持数小时的核对时长。
+const PENDING_DELAYS = [0, 0.1, 0.25, 0.5, 1, 2, 5, 10, 20, 30, 60, 60, 120, 120, 300] as const;
 const MAX_ATTEMPTS = 40;
 const TRIES_PER_STRATEGY = 3;
 const MAX_REDUCES = 3;
+// 补齐连续失败后已减到配平，没有敞口。隔开再开仓，避免短时故障几秒内用完减仓次数。
+const REOPEN_WAIT_MS = 15_000;
 const NOTICE_AT = 6;
+const URGENT_NOTICE_AT = 10;
 const STABLE_MS = 600_000;
 export const HEDGE_WAIT_MS = 60_000;
 
@@ -38,8 +44,16 @@ export function autoResumeJob(s: Ledger): Job | undefined {
 const hasResidual = (s: Ledger) => Boolean(s.job && isLegacyExecution(s.job.plan) && !s.job.pending && !s.job.ioc &&
   residualInfo(s.owned, s.job.plan.short).kind === 'residual');
 
+const urgent = (s: Ledger) => hasResidual(s) || Boolean(s.job?.pending || s.job?.ioc);
+const residualKey = (s: Ledger) => hasResidual(s) ? s.owned.GATE + '/' + s.owned[s.job!.plan.short] : undefined;
+// 新出现或数量变化的单腿重新计次，不继承同一进度上一次的退避档位。减仓次数仍按任务进度累计。
+const used = (s: Ledger) => {
+  const auto = s.job!.autoResume!, key = residualKey(s);
+  return auto.done !== s.job!.done || (key !== undefined && auto.residual !== key) ? 0 : auto.attempts;
+};
+
 const delayMs = (s: Ledger, attempts: number) => {
-  const delays = hasResidual(s) ? RESIDUAL_DELAYS : DELAYS;
+  const delays = hasResidual(s) ? URGENT_DELAYS : s.job?.pending || s.job?.ioc ? PENDING_DELAYS : DELAYS;
   return delays[Math.min(attempts, delays.length - 1)]! * 1000;
 };
 
@@ -47,7 +61,7 @@ export function autoResumeAt(s: Ledger) {
   const job = autoResumeJob(s);
   if (!job) return null;
   const auto = job.autoResume!;
-  return auto.nextAt ?? job.updatedAt + delayMs(s, auto.done === job.done ? auto.attempts : 0);
+  return auto.nextAt ?? job.updatedAt + delayMs(s, used(s));
 }
 
 interface Deps {
@@ -107,18 +121,29 @@ export async function runAutoResume({ runtime, lock, guardL205, notify }: Deps) 
     const auto = book.state.job!.autoResume!;
     const opening = plan.action === 'open';
     // 平仓时补齐缺失腿等于重新开仓，只允许减掉多出的一腿。
-    const strategy: BalanceStrategy = opening && Math.floor((auto.tries ?? 0) / TRIES_PER_STRATEGY) % 2 === 0 ? 'hedge' : 'reduce';
+    let strategy: BalanceStrategy = opening && Math.floor((auto.tries ?? 0) / TRIES_PER_STRATEGY) % 2 === 0 ? 'hedge' : 'reduce';
     const local = residualInfo(book.state.owned, plan.short);
     if (local.kind !== 'residual') throw conflict(local.kind === 'abnormal' ? local.reason : '两腿持仓已平衡，等待复查');
     if (opening && local.residualSide === 'short') return giveUp('开仓任务的空腿多于多腿，不属于正常分批单腿');
-    const target = strategy === 'reduce' ? local.reduceOrder : local.hedgeOrder;
-    const readTarget = async () => {
+    const exhausted = opening && strategy === 'reduce';
+    let target = strategy === 'reduce' ? local.reduceOrder : local.hedgeOrder;
+    const readTarget = async (target: typeof local.reduceOrder | typeof local.hedgeOrder) => {
       if (market.readQuote) return market.readQuote(target.venue, { fresh: true, capacity: !target.reduceOnly, funding: false });
       const snap = await market.read(local.shortVenue, true);
       return target.venue === 'GATE' ? snap.gate : snap.short;
     };
-    const [quote, account] = await Promise.all([readTarget(), client().account()]);
+    // 与账户并行预取减仓腿盘口。零头改为减仓时无需再等一轮行情。
+    const reduceQuote = strategy === 'hedge' ? readTarget(local.reduceOrder).catch(() => undefined) : undefined;
+    let [quote, account] = await Promise.all([readTarget(target), client().account()]);
     if (!alive()) return;
+    if (strategy === 'hedge' && belowHedgeMinimum(quote, plan, local.residualQty, plan.slippageBps)) {
+      const reducing = await reduceQuote;
+      if (!alive()) return;
+      if (!reducing) throw conflict('零头低于补齐腿最小委托量，减仓腿盘口读取失败');
+      strategy = 'reduce';
+      target = local.reduceOrder;
+      quote = reducing;
+    }
     requireOwned(book.state, account, now());
     let release: (() => void) | void = undefined;
     const before = { ...book.state.owned };
@@ -200,7 +225,8 @@ export async function runAutoResume({ runtime, lock, guardL205, notify }: Deps) 
       book.update(s => {
         const a = s.job!.autoResume!;
         a.tries = 0;
-        a.nextAt = now();
+        delete a.residual;
+        a.nextAt = now() + (exhausted && matched(s.owned, plan.short) ? REOPEN_WAIT_MS * (a.reduces ?? 1) : 0);
       });
     } finally {
       if (release && (!sent || (!book.state.job?.pending && !book.state.job?.ioc))) {
@@ -210,9 +236,13 @@ export async function runAutoResume({ runtime, lock, guardL205, notify }: Deps) 
   }
 
   book.update(s => {
-    const j = s.job!, a = j.autoResume!, at = now();
+    const j = s.job!, a = j.autoResume!, at = now(), key = residualKey(s);
     if (a.done !== j.done) Object.assign(a, { done: j.done, attempts: 0, tries: 0, reduces: 0 });
+    else if (key !== undefined && a.residual !== key) Object.assign(a, { attempts: 0, tries: 0 });
     else if (a.at !== undefined && at - a.at > STABLE_MS + plan.intervalSec * 1000) a.attempts = 0;
+    // 原单未核清时保留标记，核清后仍是同一处单腿就继续累计，避免反复清零绕过次数上限。
+    if (key !== undefined) a.residual = key;
+    else if (!j.pending && !j.ioc) delete a.residual;
     a.attempts++;
     a.at = at;
     delete a.nextAt;
@@ -226,11 +256,14 @@ export async function runAutoResume({ runtime, lock, guardL205, notify }: Deps) 
     if (!alive()) return;
     if (isLegacyExecution(plan)) {
       let change: ((s: Ledger) => void) | undefined;
-      try { change = await verifyReconcile(runtime); }
-      catch (error) {
-        if (!alive() || !hasResidual(book.state)) throw error;
+      // 单腿处理自己会读取并核对实仓。没有未决原单时不重复读一轮账户。
+      if (!hasResidual(book.state)) {
+        try { change = await verifyReconcile(runtime); }
+        catch (error) {
+          if (!alive() || !hasResidual(book.state)) throw error;
+        }
+        if (!alive()) return;
       }
-      if (!alive()) return;
       if (!change) return await (book.state.job!.pendingHedge?.manual ? resumeSpreadWait() : settleResidual());
       book.update(change);
     } else {
@@ -260,7 +293,7 @@ export async function runAutoResume({ runtime, lock, guardL205, notify }: Deps) 
       if (['paused', 'review'].includes(book.state.job!.status)) giveUp(reason);
       return;
     }
-    const wait = delayMs(book.state, attempts);
+    const hurried = urgent(book.state), wait = delayMs(book.state, attempts);
     book.update(s => {
       const j = s.job!;
       j.autoResume!.nextAt = now() + wait;
@@ -268,7 +301,7 @@ export async function runAutoResume({ runtime, lock, guardL205, notify }: Deps) 
       j.message = reason + '。' + wait / 1000 + ' 秒后自动恢复（' + attempts + '/' + MAX_ATTEMPTS + '）';
       if (j.pushChecks?.[0]?.reason !== '自动恢复时，' + reason) logCheck(j, now(), '自动恢复时，' + reason, '继续自动复查');
     });
-    if (attempts >= NOTICE_AT) {
+    if (attempts >= (hurried ? URGENT_NOTICE_AT : NOTICE_AT)) {
       try {
         notify?.('cx-auto-wait-' + job.id + '-' + book.state.job!.done,
           '【CrossEx 分批任务】' + reason + '。已自动恢复 ' + attempts + ' 次仍未通过，系统会继续重试，需要人工处理时请先点暂停');

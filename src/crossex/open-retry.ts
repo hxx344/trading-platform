@@ -31,8 +31,11 @@ export function executionReason(error: unknown, fallback: string) {
   return source + ' ' + cause + (issue ? '，' + issue.reason : '');
 }
 
+// 一次残腿会连续写入核仓、中止和恢复三类记录，过短会挤掉最初的原因。
+export const PUSH_CHECK_LIMIT = 20;
+
 export function logCheck(job: Job, at: number, reason: string, result: string) {
-  job.pushChecks = [{ at, reason, result }, ...job.pushChecks ?? []].slice(0, 10);
+  job.pushChecks = [{ at, reason, result }, ...job.pushChecks ?? []].slice(0, PUSH_CHECK_LIMIT);
 }
 
 export function finishOpenCheck(job: Job, result: string) {

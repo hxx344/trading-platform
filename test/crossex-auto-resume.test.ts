@@ -460,3 +460,68 @@ test('除息、KORU/EWY 名义组合和单批计划不授予自动续跑', () =>
   assert.ok(korea);
   assert.equal(canAutoResume({ ...plan, pair: korea }), false);
 });
+
+test('残腿首次立即补齐，后续快速重试，新残腿不继承旧退避', async t => {
+  const f = await fixture(t);
+  f.flags.place = i => i.venue === 'BINANCE' ? REFUSED : undefined;
+  await f.start();
+  await f.service.tick();
+  const found = f.flags.now;
+  const tries: number[] = [];
+  f.flags.beforePlace = async i => { if (i.text.startsWith('koru-bh-')) tries.push(f.flags.now - found); };
+  await f.service.tick();
+  assert.deepEqual(tries, [0]);
+  for (let i = 0; i < 50; i++) { f.flags.now += 10; await f.service.tick(); }
+  assert.deepEqual(tries, [0, 100, 350]);
+
+  const g = await fixture(t);
+  let reject = true;
+  g.flags.place = i => i.text.startsWith('koru-h-') && reject ? REFUSED : undefined;
+  await g.start();
+  await g.service.tick();
+  g.a.openBlocked = '保证金率不足';
+  for (let i = 0; i < 40; i++) { g.flags.now += 1000; await g.service.tick(); }
+  assert.ok((await g.job()).autoResume!.attempts > 3);
+  g.a.openBlocked = null;
+  await g.run(60, async () => net(g) === '0');
+  await g.run(60, async () => net(g) === '15');
+  const { sent } = g, at = g.flags.now;
+  reject = false;
+  await g.service.tick();
+  assert.equal(g.sent, sent + 1);
+  assert.equal(g.flags.now, at);
+  assert.equal(net(g), '0');
+});
+
+test('零头低于补齐腿最小委托量时直接减仓，不空等补齐失败', async t => {
+  const f = await fixture(t);
+  let dust = true;
+  f.flags.place = i => {
+    if (i.tif !== 'IOC' || !dust) return undefined;
+    dust = false;
+    return '9.6';
+  };
+  await f.start({ mode: 'maker', qty: '20', slice: '10' });
+  await f.service.tick();
+  assert.equal(net(f), '0.4');
+  await f.service.tick();
+  assert.equal(net(f), '0');
+  assert.equal(texts(f, 'koru-bh-').length, 0);
+  assert.deepEqual(texts(f, 'koru-br-').map(o => [o.venue, o.side, o.qty, o.reduceOnly]), [['GATE', 'SELL', '0.4', true]]);
+  await f.run(120, status(f, 'completed'));
+  assert.equal(net(f), '0');
+});
+
+test('补齐连续失败减仓后隔开再开仓，短时故障不会几秒内用完减仓次数', async t => {
+  const f = await fixture(t);
+  f.flags.place = i => i.venue === 'BINANCE' && !i.reduceOnly ? REFUSED : undefined;
+  await f.start();
+  await f.run(60, async () => texts(f, 'koru-br-').length === 1);
+  const opened = f.orders.length, reducedAt = f.flags.now;
+  await f.run(14);
+  assert.equal(f.orders.length, opened);
+  await f.run(60, async () => f.orders.length > opened);
+  assert.ok(f.flags.now - reducedAt >= 15_000);
+  await f.run(10);
+  assert.equal((await f.job()).autoResume!.reduces, 2);
+});

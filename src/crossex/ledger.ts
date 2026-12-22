@@ -51,6 +51,7 @@ export interface Ledger extends PendingEvidence {
   pendingAt: number | null;
 }
 export interface Command { requestId: string; operation: string; subject: string; hash: string }
+export interface ExecutionRecord { rowid: number; jobId: string | null; order: Order }
 interface Decision extends Command { at: number; receipt: Receipt | null; rejection: string | null }
 export const conflict = (message: string) => new ContractError(409, 'precondition_failed', message);
 
@@ -308,6 +309,23 @@ export function openLedger(dir: string, assertWriter: () => void, onBlock?: () =
       if (!db || !state.job) return [];
       return db.prepare('SELECT payload FROM executions WHERE jobId=? LIMIT ?')
         .all(state.job.id, limit).map(row => JSON.parse(String(row.payload)) as Order);
+    },
+    recentExecutions(limit: number): { rows: ExecutionRecord[]; truncated: boolean } {
+      assertOpen();
+      if (!db || limit <= 0) return { rows: [], truncated: false };
+      const raw = db.prepare('SELECT rowid, jobId, payload FROM executions ORDER BY rowid DESC LIMIT ?')
+        .all(limit + 1) as { rowid: number; jobId: string | null; payload: string }[];
+      const truncated = raw.length > limit;
+      const sliced = truncated ? raw.slice(0, limit) : raw;
+      sliced.reverse();
+      return {
+        rows: sliced.map(row => ({
+          rowid: Number(row.rowid),
+          jobId: row.jobId === null ? null : String(row.jobId),
+          order: JSON.parse(String(row.payload)) as Order,
+        })),
+        truncated,
+      };
     },
     get evidence() { return unsaved ?? state; }, get iocEvidence() { return unsavedIoc ?? state.iocEvidence; },
     get blocked() { return blocked(); },

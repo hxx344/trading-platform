@@ -5,7 +5,7 @@ import type { RunContext } from '../executor-module.ts';
 import { holdAccountLocks } from '../live/setup.ts';
 import { nyseMarketCloseInfo } from '../market/nyse-calendar.ts';
 import { validTradeRequestId } from '../trade-request.ts';
-import { createClient, OrderRejected, ReadFailure } from './client.ts';
+import { createClient, makerBase, OrderRejected, ReadFailure } from './client.ts';
 import { createCatalog, type CatalogQuery } from './catalog.ts';
 import { readCredentials, saveCredentials, validateCredentials } from './credentials.ts';
 import { absentAfter, conflictHandoffAfter, executeAcceptedBalance, executeBatch, executeHedgeTick, inferPendingHedge, markRestart, reconcile, transition, verifyHandoff, verifyHandoffConflict, verifyMissing, verifyLeverage, verifyReconcile, verifyResolveConflict, type Runtime } from './execution.ts';
@@ -15,7 +15,7 @@ import { active, D, isFlat, matched, matchedPairPositions, parseBalanceStrategy,
 import { analyzeCrossExHistory, type HistoryAnalysis } from './history.ts';
 import { executionReason, logCheck } from './open-retry.ts';
 import { createOpeningScan, OPENING_ORDER_LIMIT } from './opening-history.ts';
-import { conflict, digest, emptyEvidence, openLedger, venues, type Command, type Ledger } from './ledger.ts';
+import { conflict, digest, emptyEvidence, openLedger, venues, type Command, type ExecutionRecord, type Ledger } from './ledger.ts';
 import { createMarket, type MarketFeed } from './market.ts';
 import {
   accountLevFor,
@@ -55,6 +55,7 @@ import {
   resolveRoleSpecs,
 } from './pair.ts';
 import { leverageCheck, priceBalance, pricePlan } from './pricing.ts';
+import { calibratePositionPnl } from './pnl-calibration.ts';
 import {
   assertRebalancePreviewReady,
   buildRebalanceView,
@@ -274,6 +275,14 @@ export function openCrossEx({ dividendDesk, dir, assertWriter, now = Date.now, m
   };
   const inflightStates = new Map<string, Promise<StateSnapshot>>();
   let latestAccountCache: { account: Account; bindingFingerprint: string; updatedAt: number } | null = null;
+  let recentExecsCache: { revision: number; rows: ExecutionRecord[]; truncated: boolean } | null = null;
+  function readRecentExecutions() {
+    const rev = book.revision;
+    if (recentExecsCache && recentExecsCache.revision === rev) return recentExecsCache;
+    const loaded = book.recentExecutions(10_000);
+    recentExecsCache = { revision: rev, ...loaded };
+    return recentExecsCache;
+  }
   let historyEpoch = 0;
   let openingCache: {
     revision: number; lastAccess: number; scan: ReturnType<typeof createOpeningScan>;
@@ -641,6 +650,22 @@ export function openCrossEx({ dividendDesk, dir, assertWriter, now = Date.now, m
       catch (error) { leverageBlocked = error instanceof ContractError ? error.message : '无法核实持仓归属'; }
     }
     const ownedMap = ownedSymbolMap(s.owned, s.ownedBySymbol);
+    const recentExecs = account && binding && account.uid === binding.uid ? readRecentExecutions() : null;
+    const pnlCalibrations = recentExecs ? calibratePositionPnl({
+      account,
+      owned: s.owned,
+      ownedBySymbol: ownedMap,
+      activePair: s.activePair,
+      job: s.job,
+      rebalance: s.rebalance,
+      adl: s.adl,
+      blocked: blocked(),
+      evidence,
+      iocEvidence: book.iocEvidence,
+      positionIdentitiesBySymbol: makerBase(account!)?.positionsBySymbol,
+      executions: recentExecs.rows,
+      executionsTruncated: recentExecs.truncated,
+    }) : undefined;
     const rebState = s.rebalance ?? emptyRebalanceState();
     const rebMetrics = s.binding && isTradingPair(viewPair) ? computeRebalanceMetrics({
       pair: viewPair,
@@ -661,7 +686,9 @@ export function openCrossEx({ dividendDesk, dir, assertWriter, now = Date.now, m
       iocConflict: book.iocEvidence?.pendingConflict, iocPositive: book.iocEvidence?.pendingPositive,
       now: now(), configured: Boolean(binding), market: quotes, account, accountError,
       historyError, historyLoaded, orders, trades, ordersTruncated, tradesTruncated,
-      owned: s.owned, ownedBySymbol: ownedMap, activePair: viewPair, ownedPair: s.activePair,
+      owned: s.owned, ownedBySymbol: ownedMap,
+      ...(pnlCalibrations ? { pnlCalibrations } : {}),
+      activePair: viewPair, ownedPair: s.activePair,
       adl: adl.view(),
       rebalance: buildRebalanceView(rebState, rebMetrics),
       job: s.job,

@@ -1,5 +1,5 @@
 import { koreaFields, parseKoreaRules } from '../../../src/crossex/korea.ts';
-import type { Account, BalanceStrategy, HistoryTruncatedReason, HistoryVenueFilter, HistoryView, Job, LegacyVenue, MakerLeg, OrderType, PairConfig, Plan, Preview, RebalanceConfig, ShortVenue, State, Venue } from '../../../src/crossex/types.ts';
+import type { Account, BalanceStrategy, HistoryTruncatedReason, HistoryVenueFilter, HistoryView, Job, LegacyVenue, MakerLeg, OrderType, PairConfig, Plan, PositionDetail, PositionPnlCalibration, Preview, RebalanceConfig, ShortVenue, State, Venue } from '../../../src/crossex/types.ts';
 import type { Quote } from '../../../src/crossex/market.ts';
 import { isFokMode, isJobFok, isMakerMode, isTradingVenue, LEGACY_VENUES, MAKER_MODES, makerQueueWaitMs, usesMarketHedge, usesQueuePricing } from '../../../src/crossex/types.ts';
 import type { CostUnavailableReason, FeeSummary, UnmatchedReason } from '../../../src/crossex/history.ts';
@@ -1354,6 +1354,48 @@ export function koruQuote(market: State['market'], venue: LegacyVenue): Quote | 
   return venue === 'GATE' ? gate : venue === short.venue ? short : null;
 }
 
+export interface CalibratedLegView {
+  entryPrice: string | undefined;
+  rawEntryPrice: string | undefined;
+  unrealizedPnl: string | undefined;
+  rawUnrealizedPnl: string | undefined;
+  calibrated: boolean;
+  pnlDelta: string | undefined;
+  repairRealizedPnl: string | undefined;
+  repairCount: number;
+  unavailableReason: string | undefined;
+}
+
+export function calibratedLegView(
+  detail: PositionDetail | undefined,
+  cal: PositionPnlCalibration | undefined,
+): CalibratedLegView {
+  if (cal?.status === 'adjusted' && cal.entryPrice !== undefined && cal.unrealizedPnl !== undefined) {
+    return {
+      entryPrice: cal.entryPrice,
+      rawEntryPrice: detail?.entryPrice,
+      unrealizedPnl: cal.unrealizedPnl,
+      rawUnrealizedPnl: detail?.unrealizedPnl,
+      calibrated: true,
+      pnlDelta: cal.pnlDelta,
+      repairRealizedPnl: cal.repairRealizedPnl,
+      repairCount: cal.repairCount,
+      unavailableReason: undefined,
+    };
+  }
+  return {
+    entryPrice: detail?.entryPrice,
+    rawEntryPrice: undefined,
+    unrealizedPnl: detail?.unrealizedPnl,
+    rawUnrealizedPnl: undefined,
+    calibrated: false,
+    pnlDelta: undefined,
+    repairRealizedPnl: undefined,
+    repairCount: cal?.repairCount ?? 0,
+    unavailableReason: cal?.status === 'unavailable' ? (cal.reason ?? '单腿校准暂不可用，已按交易所原值展示') : undefined,
+  };
+}
+
 export function positionMetrics(state: State, fallbackShort?: ShortVenue) {
   const { account, owned, market, job } = state;
   const shortHint = job?.plan.short ?? fallbackShort;
@@ -1362,17 +1404,48 @@ export function positionMetrics(state: State, fallbackShort?: ShortVenue) {
   const venuesList: LegacyVenue[] = ['GATE', 'BINANCE', 'OKX'];
   const hasMismatch = Boolean(account && venuesList.some(v => !new Decimal(account.positions[v]).eq(owned[v])));
   let pnlSum = new Decimal(0), pnlCount = 0, activeCount = 0;
+  let rawPnlSum = new Decimal(0), rawPnlCount = 0;
+  let calibratedRepairCount = 0;
+  let calibrationDeltaSum = new Decimal(0);
+  let calibrationRealizedSum = new Decimal(0);
+  let hasCalibrationRealized = false;
+  let calibrationUnavailableReason: string | null = null;
   let notionalSum = new Decimal(0), notionalCount = 0;
   for (const v of venuesList) {
     const qty = new Decimal(account ? account.positions[v] : owned[v]);
     if (qty.isZero()) continue;
     activeCount++;
     const detail = account?.positionDetails?.[v];
-    if (detail?.unrealizedPnl !== undefined) {
+    const cal = state.pnlCalibrations?.[legacyKoruSymbol(v)];
+    const leg = calibratedLegView(detail, cal);
+    if (leg.unrealizedPnl !== undefined) {
       try {
-        const u = new Decimal(detail.unrealizedPnl);
+        const u = new Decimal(leg.unrealizedPnl);
         if (u.isFinite()) { pnlSum = pnlSum.plus(u); pnlCount++; }
       } catch { /* ignore */ }
+    }
+    if (detail?.unrealizedPnl !== undefined) {
+      try {
+        const rawU = new Decimal(detail.unrealizedPnl);
+        if (rawU.isFinite()) { rawPnlSum = rawPnlSum.plus(rawU); rawPnlCount++; }
+      } catch { /* ignore */ }
+    }
+    if (leg.calibrated) {
+      calibratedRepairCount += leg.repairCount;
+      if (leg.pnlDelta !== undefined) {
+        try {
+          const d = new Decimal(leg.pnlDelta);
+          if (d.isFinite()) calibrationDeltaSum = calibrationDeltaSum.plus(d);
+        } catch { /* ignore */ }
+      }
+      if (leg.repairRealizedPnl !== undefined) {
+        try {
+          const r = new Decimal(leg.repairRealizedPnl);
+          if (r.isFinite()) { calibrationRealizedSum = calibrationRealizedSum.plus(r); hasCalibrationRealized = true; }
+        } catch { /* ignore */ }
+      }
+    } else if (leg.unavailableReason && !calibrationUnavailableReason) {
+      calibrationUnavailableReason = leg.unavailableReason;
     }
     const mark = detail?.markPrice ?? koruQuote(market, v)?.mark;
     const legNotional = detail?.notional ?? (mark ? qty.abs().times(mark).toFixed() : null);
@@ -1384,12 +1457,20 @@ export function positionMetrics(state: State, fallbackShort?: ShortVenue) {
     }
   }
   const totalUnrealizedPnl = activeCount === 0 ? '0' : pnlCount > 0 ? pnlSum.toFixed() : null;
+  const rawTotalUnrealizedPnl = activeCount === 0 ? '0' : rawPnlCount > 0 ? rawPnlSum.toFixed() : null;
   const totalNotional = activeCount === 0 ? '0' : notionalCount > 0 ? notionalSum.toFixed() : null;
   return {
     residual,
     accountResidual,
     hasMismatch,
     totalUnrealizedPnl,
+    rawTotalUnrealizedPnl,
+    calibratedRepairCount,
+    calibrationDelta: calibratedRepairCount > 0 ? (calibrationDeltaSum.isZero() ? '0' : calibrationDeltaSum.toFixed()) : null,
+    calibrationRepairRealized: calibratedRepairCount > 0 && hasCalibrationRealized
+      ? (calibrationRealizedSum.isZero() ? '0' : calibrationRealizedSum.toFixed())
+      : null,
+    calibrationUnavailableReason,
     pnlPartial: activeCount > 0 && pnlCount > 0 && pnlCount < activeCount,
     totalNotional,
     notionalPartial: activeCount > 0 && notionalCount > 0 && notionalCount < activeCount,

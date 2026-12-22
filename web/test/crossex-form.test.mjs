@@ -9,7 +9,7 @@ import {
   checkRebalanceConfirmDrift, checkRemainingMargin, classifyRiskLevel, closeSwitchPatch, computeRemainingMargin, conflictResolveBarrier, confirmedRefusal, confirmMode, costTone,
   costUnavailableText, credentialsInputError, DEFAULT_DRAFT, estimateAmountDisplay, estimateDraftBatchUsd, estimateOpeningMargin, formatDecimal, formatFee, formatFeeSummary, formatFundingCountdown,
   formatMarginRate, gateRiskPct, historyModeLabel, historyPagePath, inferGateAvgPrice, legFundingInfo, leverageDraft, marginLegLabels, matchedBase, modeLabel,
-  ownershipError, pausedChanges, pausedDraft, editScope, parseRebalanceConfigDraft, positionMetrics, positionRiskThermometer, previewLimits, rebalanceConfigSignature, rebalanceDraftDirty,
+  ownershipError, pausedChanges, pausedDraft, editScope, parseRebalanceConfigDraft, calibratedLegView, positionMetrics, positionRiskThermometer, previewLimits, rebalanceConfigSignature, rebalanceDraftDirty,
   quoteView, rebalanceDraftFromConfig, refusalHint, remainingMargin, residualSummary,
   resolveConflictTarget, resolveConflictTargets, resumeHedgeScope, resumeScope, spreadTone, STATE_PATH, summarizeLegFunding,
   summary, switchToQuantityPatch, toClose, toPlan, truncatedReasonText, tryConvertAmountToShares, unmatchedReasonText,
@@ -1790,4 +1790,77 @@ test('Lighter 新标记不能延长旧 WS 预估有效期', () => {
   assert.equal(expired.expired, false);
   assert.equal(expired.rate, '—');
   assert.equal(expired.next, null);
+});
+
+test('单腿平衡未实现盈亏校准：positionMetrics 与 calibratedLegView 的校准态、降级态及无单腿原态', () => {
+  const baseState = {
+    owned: { GATE: '5684.9', BINANCE: '-5684.9', OKX: '0' },
+    market,
+    account: {
+      positions: { GATE: '5684.9', BINANCE: '-5684.9', OKX: '0' },
+      positionDetails: {
+        GATE: { qty: '5684.9', entryPrice: '6.660078', markPrice: '6.276', notional: '35678.43', unrealizedPnl: '-2183.4463' },
+        BINANCE: { qty: '-5684.9', entryPrice: '6.671653', markPrice: '6.276693', notional: '35682.37', unrealizedPnl: '2245.3077' },
+      },
+    },
+  };
+  // 1. 无单腿平衡时与原逻辑完全一致
+  const plain = positionMetrics(baseState, 'BINANCE');
+  assert.equal(plain.totalUnrealizedPnl, '61.8614');
+  assert.equal(plain.rawTotalUnrealizedPnl, '61.8614');
+  assert.equal(plain.calibratedRepairCount, 0);
+  assert.equal(plain.calibrationDelta, null);
+  assert.equal(plain.calibrationUnavailableReason, null);
+  assert.deepEqual(calibratedLegView(baseState.account.positionDetails.GATE, undefined), {
+    entryPrice: '6.660078', rawEntryPrice: undefined,
+    unrealizedPnl: '-2183.4463', rawUnrealizedPnl: undefined,
+    calibrated: false, pnlDelta: undefined, repairRealizedPnl: undefined, repairCount: 0, unavailableReason: undefined,
+  });
+
+  // 2. 校准态：主值切换为精准未实现盈亏，保留交易所原值与偏移
+  const adjustedState = {
+    ...baseState,
+    pnlCalibrations: {
+      GATE_FUTURE_KORU_USDT: {
+        status: 'adjusted',
+        entryPrice: '6.673735',
+        unrealizedPnl: '-2261.0863',
+        pnlDelta: '-77.64',
+        repairRealizedPnl: '-2.4',
+        repairCount: 1,
+        cancelledQty: '200',
+        mode: 'reverse',
+      },
+    },
+  };
+  const adj = positionMetrics(adjustedState, 'BINANCE');
+  assert.equal(adj.totalUnrealizedPnl, '-15.7786');
+  assert.equal(adj.rawTotalUnrealizedPnl, '61.8614');
+  assert.equal(adj.calibratedRepairCount, 1);
+  assert.equal(adj.calibrationDelta, '-77.64');
+  assert.equal(adj.calibrationRepairRealized, '-2.4');
+  assert.equal(adj.calibrationUnavailableReason, null);
+  const gateLeg = calibratedLegView(baseState.account.positionDetails.GATE, adjustedState.pnlCalibrations.GATE_FUTURE_KORU_USDT);
+  assert.equal(gateLeg.calibrated, true);
+  assert.equal(gateLeg.entryPrice, '6.673735');
+  assert.equal(gateLeg.rawEntryPrice, '6.660078');
+  assert.equal(gateLeg.unrealizedPnl, '-2261.0863');
+  assert.equal(gateLeg.rawUnrealizedPnl, '-2183.4463');
+
+  // 3. 降级态：fail-closed 退回交易所原值并输出原因
+  const degradedState = {
+    ...baseState,
+    pnlCalibrations: {
+      GATE_FUTURE_KORU_USDT: {
+        status: 'unavailable',
+        repairCount: 1,
+        reason: '存在在途成交或待核委托，已按交易所原值展示',
+      },
+    },
+  };
+  const deg = positionMetrics(degradedState, 'BINANCE');
+  assert.equal(deg.totalUnrealizedPnl, '61.8614');
+  assert.equal(deg.calibratedRepairCount, 0);
+  assert.equal(deg.calibrationUnavailableReason, '存在在途成交或待核委托，已按交易所原值展示');
+  assert.equal(calibratedLegView(baseState.account.positionDetails.GATE, degradedState.pnlCalibrations.GATE_FUTURE_KORU_USDT).unavailableReason, '存在在途成交或待核委托，已按交易所原值展示');
 });

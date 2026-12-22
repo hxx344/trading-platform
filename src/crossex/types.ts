@@ -304,6 +304,17 @@ export interface PositionDetail {
   maintenanceMargin?: string;
   liqPrice?: string;
 }
+export interface PositionPnlCalibration {
+  status: 'adjusted' | 'unavailable';
+  entryPrice?: string;
+  unrealizedPnl?: string;
+  pnlDelta?: string;
+  repairRealizedPnl?: string;
+  repairCount: number;
+  cancelledQty?: string;
+  mode?: 'full' | 'reverse';
+  reason?: string;
+}
 export interface Account {
   uid: string;
   at: number;
@@ -605,6 +616,7 @@ export interface State {
   tradesTruncated?: boolean;
   owned: Record<LegacyVenue, string>;
   ownedBySymbol?: Record<string, string>;
+  pnlCalibrations?: Record<string, PositionPnlCalibration>;
   activePair?: PairConfig;
   ownedPair?: PairConfig;
   rebalance?: RebalanceStatusView;

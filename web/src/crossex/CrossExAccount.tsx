@@ -7,7 +7,7 @@ import {
 } from '../../../src/crossex/pair.ts';
 import Decimal from '../../../src/vendor/decimal.mjs';
 import {
-  availableToClose, availableToCloseForPair, balanceBarrier, canSettleLeverage, closeSwitchPatch,
+  availableToClose, availableToCloseForPair, balanceBarrier, calibratedLegView, canSettleLeverage, closeSwitchPatch,
   formatDecimal, koruQuote, legFundingInfo, leverageBarrier, num, positionMetrics, positionRiskThermometer, quoteView,
   spreadTone, summarizeLegFunding, VENUE,
   type RebalanceDraftEnvelope, type ResidualSummary, type RiskLevel, type RiskThermometerView, type RiskTrack,
@@ -259,7 +259,10 @@ export function Positions({ vm, state }: { vm: CrossExVM; state: State }) {
   const prevFlatQuietRef = useRef<boolean | null>(null);
   const metrics = useMemo(() => positionMetrics(state, vm.draft.short), [state, vm.draft.short]);
   const thermo = useMemo(() => account ? positionRiskThermometer(account) : null, [account]);
-  const { residual, accountResidual, hasMismatch, totalUnrealizedPnl, pnlPartial, totalNotional, notionalPartial, imrText, mmrText } = metrics;
+  const {
+    residual, accountResidual, hasMismatch, totalUnrealizedPnl, rawTotalUnrealizedPnl,
+    calibratedRepairCount, calibrationUnavailableReason, pnlPartial, totalNotional, notionalPartial, imrText, mmrText,
+  } = metrics;
   const pair = vm.activePair;
   const isLegacyPair = isLegacyKoruPair(pair);
   const ownedMap = useMemo(() => ownedSymbolMap(state.owned, state.ownedBySymbol), [state.owned, state.ownedBySymbol]);
@@ -422,7 +425,16 @@ export function Positions({ vm, state }: { vm: CrossExVM; state: State }) {
             name="KORU 三腿未实现盈亏"
             value={totalUnrealizedPnl !== null ? formatDecimal(totalUnrealizedPnl, 4, { signed: true }) + ' USDT' : '—'}
             tone={spreadTone(totalUnrealizedPnl)}
-            note={'名义 ' + (totalNotional !== null ? num(totalNotional, 2) + ' USDT' : '—') + (notionalPartial ? '（部分腿缺名义）' : '') + (pnlPartial ? '（部分腿缺浮盈）' : '') + (hasMismatch ? ' · 实仓与本模块有差异' : '')}
+            note={(calibratedRepairCount > 0
+              ? '已剔除 ' + calibratedRepairCount + ' 笔单腿平衡偏移（交易所原值 '
+                + (rawTotalUnrealizedPnl !== null ? formatDecimal(rawTotalUnrealizedPnl, 4, { signed: true }) + ' USDT' : '—')
+                + '） · '
+              : '')
+              + '名义 ' + (totalNotional !== null ? num(totalNotional, 2) + ' USDT' : '—')
+              + (notionalPartial ? '（部分腿缺名义）' : '')
+              + (pnlPartial ? '（部分腿缺浮盈）' : '')
+              + (hasMismatch ? ' · 实仓与本模块有差异' : '')
+              + (calibrationUnavailableReason ? ' · ' + calibrationUnavailableReason : '')}
           /></>}
         </div>
         {thermo && fundingSummary && <RiskThermometer showLegacy={!koreaPair(pair)} thermo={thermo} imrText={imrText} mmrText={mmrText} fundingSummary={fundingSummary} />}
@@ -433,9 +445,15 @@ export function Positions({ vm, state }: { vm: CrossExVM; state: State }) {
             const posQty = account.positions[v], ownedQty = state.owned[v];
             const mismatch = !new Decimal(posQty).eq(ownedQty);
             const detail = account.positionDetails?.[v];
+            const leg = calibratedLegView(detail, state.pnlCalibrations?.[legacyKoruSymbol(v)]);
             const mark = detail?.markPrice ?? koruQuote(state.market, v)?.mark;
             const notional = detail?.notional ?? (!new Decimal(posQty).isZero() && mark ? new Decimal(posQty).abs().times(mark).toFixed() : null);
-            const uTone = spreadTone(detail?.unrealizedPnl);
+            const uTone = spreadTone(leg.unrealizedPnl);
+            const legCalTitle = leg.calibrated
+              ? '已剔除 ' + leg.repairCount + ' 笔单腿平衡均价偏移'
+                + (leg.pnlDelta !== undefined ? '（校准 ' + formatDecimal(leg.pnlDelta, 4, { signed: true }) + ' USDT）' : '')
+                + (leg.repairRealizedPnl !== undefined ? '，单腿实际已实现 ' + formatDecimal(leg.repairRealizedPnl, 4, { signed: true }) + ' USDT' : '')
+              : undefined;
             const fund = legFundings[idx]!;
             const settleText = fund.status === 'ok' && fund.nextFunding !== null && fund.countdown !== null
               ? (fund.nextFunding - vm.now >= 86_400_000 ? stamp(fund.nextFunding) : clock(fund.nextFunding)) + ' · ' + fund.countdown
@@ -447,10 +465,20 @@ export function Positions({ vm, state }: { vm: CrossExVM; state: State }) {
                 {posQty} / {ownedQty}
                 {mismatch ? <small className="cx-cell-note">与本模块不一致</small> : null}
               </td>
-              <td>{detail?.entryPrice ? formatDecimal(detail.entryPrice, 6) : '—'}</td>
+              <td>
+                {leg.entryPrice ? formatDecimal(leg.entryPrice, 6) : '—'}
+                {leg.calibrated && leg.rawEntryPrice ? <small className="cx-cell-note">交易所 {formatDecimal(leg.rawEntryPrice, 6)}</small> : null}
+              </td>
               <td>{mark ? formatDecimal(mark, 6) : '—'}</td>
               <td>{notional !== null ? num(notional, 2) + ' USDT' : '—'}</td>
-              <td className={uTone && 'cx-' + uTone}>{detail?.unrealizedPnl !== undefined ? formatDecimal(detail.unrealizedPnl, 4, { signed: true }) + ' USDT' : '—'}</td>
+              <td className={uTone && 'cx-' + uTone} title={legCalTitle}>
+                {leg.unrealizedPnl !== undefined ? formatDecimal(leg.unrealizedPnl, 4, { signed: true }) + ' USDT' : '—'}
+                {leg.calibrated && leg.rawUnrealizedPnl !== undefined
+                  ? <small className="cx-cell-note">交易所 {formatDecimal(leg.rawUnrealizedPnl, 4, { signed: true })}</small>
+                  : leg.unavailableReason
+                    ? <small className="cx-cell-note cx-warn">{leg.unavailableReason}</small>
+                    : null}
+              </td>
               <td>{detail?.liqPrice ? formatDecimal(detail.liqPrice, 6) : '—'}</td>
               <td>
                 {fund.rateText}
@@ -467,21 +495,37 @@ export function Positions({ vm, state }: { vm: CrossExVM; state: State }) {
             const ownedQty = ownedMap[sym] ?? '0';
             const mismatch = !new Decimal(posQty).eq(ownedQty);
             const detail = accountDetailFor(account, sym);
+            const leg = calibratedLegView(detail, state.pnlCalibrations?.[sym]);
             const lev = accountLevFor(account, sym) ?? '—';
             const quote = sym === vm.mainSymbol ? null : state.market.gate.symbol === sym ? state.market.gate : state.market.short.symbol === sym ? state.market.short : null;
             const view = quote && quoteView(quote, vm.now);
             const mark = detail?.markPrice ?? (view && !view.expired ? quote?.mark : null);
             const notional = detail?.notional ?? (!new Decimal(posQty).isZero() && mark ? new Decimal(posQty).abs().times(mark).toFixed() : null);
-            const uTone = spreadTone(detail?.unrealizedPnl);
+            const uTone = spreadTone(leg.unrealizedPnl);
             const qCoin = parsed?.quote ?? 'USD';
+            const legCalTitle = leg.calibrated
+              ? '已剔除 ' + leg.repairCount + ' 笔单腿平衡均价偏移'
+                + (leg.pnlDelta !== undefined ? '（校准 ' + formatDecimal(leg.pnlDelta, 4, { signed: true }) + ' ' + qCoin + '）' : '')
+                + (leg.repairRealizedPnl !== undefined ? '，单腿实际已实现 ' + formatDecimal(leg.repairRealizedPnl, 4, { signed: true }) + ' ' + qCoin : '')
+              : undefined;
             return <tr key={sym}>
               <td>{parsed && <VenueMark venue={parsed.venue} />}<b>{parsed ? `${VENUE[parsed.venue]} ${parsed.base}` : sym}</b><small className="cx-cell-note">{sym}</small></td>
               <td>{lev}×</td>
               <td className={mismatch ? 'cx-warn' : undefined}>{posQty} / {ownedQty}{!isLegacyPair && parsed && ' ' + parsed.base}{mismatch ? <small className="cx-cell-note">与本模块不一致</small> : null}</td>
-              <td>{detail?.entryPrice ? formatDecimal(detail.entryPrice, 6) : '—'}</td>
+              <td>
+                {leg.entryPrice ? formatDecimal(leg.entryPrice, 6) : '—'}
+                {leg.calibrated && leg.rawEntryPrice ? <small className="cx-cell-note">交易所 {formatDecimal(leg.rawEntryPrice, 6)}</small> : null}
+              </td>
               <td>{mark ? formatDecimal(mark, 12) : '—'}</td>
               <td>{notional !== null ? `${num(notional, 2)} ${qCoin}` : '—'}</td>
-              <td className={uTone && 'cx-' + uTone}>{detail?.unrealizedPnl !== undefined ? `${formatDecimal(detail.unrealizedPnl, 4, { signed: true })} ${qCoin}` : '—'}</td>
+              <td className={uTone && 'cx-' + uTone} title={legCalTitle}>
+                {leg.unrealizedPnl !== undefined ? `${formatDecimal(leg.unrealizedPnl, 4, { signed: true })} ${qCoin}` : '—'}
+                {leg.calibrated && leg.rawUnrealizedPnl !== undefined
+                  ? <small className="cx-cell-note">交易所 {formatDecimal(leg.rawUnrealizedPnl, 4, { signed: true })}</small>
+                  : leg.unavailableReason
+                    ? <small className="cx-cell-note cx-warn">{leg.unavailableReason}</small>
+                    : null}
+              </td>
               <td>{detail?.liqPrice ? formatDecimal(detail.liqPrice, 6) : '—'}</td>
               <td>{view?.rate ?? '—'}{view && <small className="cx-cell-note">
                 {view.period && view.period + ' · '}{view.continuous ? '连续结算' : view.next ? stamp(view.next) : '—'}

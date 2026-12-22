@@ -443,6 +443,7 @@ export function assembleDomainRuntimes(input: DomainAssemblyInput) {
     ? openCrossEx({ dir, assertWriter: executor.assertWriter, checkL205: l205.crossExCheck,
       dividendDesk: () => refs.exdivArb?.engine?.cross,
       notifyOnce: (key, text) => { notifier.notifyOnce(key, text, 'crossex-fault'); },
+      log,
     })
     : undefined;
   refs.crossEx = crossEx;

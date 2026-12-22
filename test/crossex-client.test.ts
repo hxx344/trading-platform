@@ -2664,7 +2664,7 @@ test('CrossEx ADL 原始排名方向、累计成交与显式零仓时间严格�
   const row = { ...position, position_id: '72', position_qty: '0', create_time: stamp, update_time: stamp };
   const args = { open_orders: [], positions: [row], history_orders: [adl], ['orders/' + order.order_id]: adl, adl_rank: [rank] };
   const { client, calls } = fixture(args, undefined, '19');
-  assert.equal((await client.adlRank!(gate)).highest, true);
+  assert.equal((await client.adlRank!(gate))?.highest, true);
   const all = await client.adlOrders!(Number(stamp) - 500, Number(stamp));
   assert.equal(all[0]?.filled, '0.1');
   assert.match(calls[1]!.query, /^attributes=ADL&from=\d+&to=\d+&page=1&limit=100$/);
@@ -2675,11 +2675,25 @@ test('CrossEx ADL 原始排名方向、累计成交与显式零仓时间严格�
   assert.equal(JSON.stringify(read.account).includes('position_id'), false);
   for (const exchange_adl_rank of ['0', '4']) {
     const api = fixture({ adl_rank: [{ ...rank, symbol: binance, exchange_adl_rank }] }, undefined, '19').client;
-    assert.equal((await api.adlRank!(binance)).highest, exchange_adl_rank === '4');
+    assert.equal((await api.adlRank!(binance))?.highest, exchange_adl_rank === '4');
   }
   for (const invalid of [{ symbol: binance }, { user_id: '20' }, { exchange_adl_rank: '0' }, { crossex_adl_rank: '6' }]) {
     await assert.rejects(fixture({ adl_rank: [{ ...rank, ...invalid }] }, undefined, '19').client.adlRank!(gate));
   }
+  const ranked = (body: unknown, status = 200) => createClient({ key: 'fictional-key', secret: 'fictional-secret' },
+    async () => Response.json(body, { status }), undefined, '19').adlRank!(gate);
+  assert.deepEqual(await ranked(rank), { symbol: gate, internal: '5', exchange: '1', highest: true });
+  assert.equal(await ranked([]), null);
+  await assert.rejects(ranked([rank, rank]), AccountDataError);
+  await assert.rejects(ranked({ ...rank, user_id: '20' }), /账户与专户不符/);
+  await assert.rejects(ranked({ ...rank, symbol: binance }), /合约与请求不符/);
+  await assert.rejects(ranked({ ...rank, crossex_adl_rank: '' }), /内部排名档位无效/);
+  await assert.rejects(ranked({ ...rank, exchange_adl_rank: '0' }), /上游排名档位无效/);
+  await assert.rejects(ranked({ label: 'PRIVATE_LABEL', message: 'private text' }), (error: Error) =>
+    error instanceof AccountDataError && /错误标记/.test(error.message) && !/private/i.test(error.message));
+  await assert.rejects(ranked({ label: 'PRIVATE_LABEL', message: 'private text' }, 400), (error: Error) =>
+    error instanceof ReadFailure && /HTTP 400/.test(error.message) && !/private/i.test(error.message));
+  await assert.rejects(ranked({}, 403), (error: Error) => error instanceof ReadFailure && error.auth);
   for (const invalid of [{ attribute: 'COMMON' }, { attribute: 'LIQ' }, { state: 'OPEN' }, { user_id: '20' },
     { executed_qty: '10' }, { executed_qty: '0' }, { update_time: 'bad' }, { position_side: 'LONG' }]) {
     await assert.rejects(fixture({ history_orders: [{ ...adl, ...invalid }] }, undefined, '19').client.adlOrders!(+stamp - 1, +stamp));

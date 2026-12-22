@@ -4806,6 +4806,49 @@ test('ADL 两层最高档不交易，核实多腿或空腿 ADL 后只减另一�
   }
 });
 
+test('ADL 单腿排名失败不影响另一腿和成交监测，原因限频记入日志且不带未知错误原文', async t => {
+  const lines: string[] = [];
+  const f = await fixture(t, { log: line => { lines.push(line); } });
+  await f.start({ qty: '15' });
+  await f.tick();
+  const pair = legacyKoruPair('BINANCE'), a = pair.legA.symbol, b = pair.legB.symbol;
+  let failure: Error | undefined = new ReadFailure('排名接口返回 HTTP 400');
+  f.flags.adl.adlOrders = async () => [];
+  f.flags.adl.adlRank = async symbol => {
+    if (symbol === a && failure) throw failure;
+    return symbol === a ? null : { symbol, highest: false, exchange: '2', internal: '3' };
+  };
+  const poll = async () => {
+    f.flags.now += 15_000;
+    await f.service.pollAdl();
+    return (await f.read()).adl!;
+  };
+  let adl = await poll();
+  assert.deepEqual(adl.rankErrors, [{ symbol: a, message: '排名接口返回 HTTP 400' }]);
+  assert.deepEqual(adl.ranks.map(r => r.symbol), [b]);
+  assert.equal(adl.checkedAt, f.flags.now);
+  await poll();
+  assert.deepEqual(lines, ['CrossEx ADL 排名查询失败：' + a + '，排名接口返回 HTTP 400']);
+  failure = new Error('secret upstream text');
+  adl = await poll();
+  assert.equal(adl.rankErrors[0]?.message, '读取异常');
+  assert.equal(lines.length, 2);
+  assert.equal(JSON.stringify([adl, lines]).includes('secret'), false);
+  failure = undefined;
+  adl = await poll();
+  assert.deepEqual([adl.rankErrors, adl.ranks.length], [[], 1]);
+  assert.match(lines[2]!, /读取恢复/);
+  await poll();
+  assert.equal(lines.length, 3);
+  failure = new ReadFailure('排名接口返回 HTTP 400');
+  await poll();
+  assert.equal(lines.length, 3);
+  f.flags.now += 1_800_000;
+  await poll();
+  assert.equal(lines.length, 4);
+  assert.equal(f.orders.length, 2);
+});
+
 test('ADL 未授权、挂单、旧仓、换仓、零仓缺行、错原号、双侧异常、过期盘口和并发急停都不发送', async t => {
   for (const failure of ['disabled', 'open', 'stale', 'replaced', 'missing', 'detail', 'both', 'book', 'kill', 'drift', 'side', 'history']) {
     const { f, hit, events, snapshot, a, b } = await adlFixture(t, failure !== 'disabled');

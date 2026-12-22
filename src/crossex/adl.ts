@@ -9,12 +9,13 @@ import {
   pairKey, quoteCoinOf, resolvePair, setOwnedSymbol,
 } from './pair.ts';
 import { emptyRebalanceState, resolvePendingRebalance, watchRebalanceEvidence } from './rebalance.ts';
-import { AccountDataError, OrderEvidence, OrderRejected, parseAdlOrder } from './client.ts';
+import { AccountDataError, OrderEvidence, OrderRejected, parseAdlOrder, ReadFailure } from './client.ts';
 import type { Account, AdlOrder, AdlRank, AdlSnapshot, AdlView, Intent, PairConfig } from './types.ts';
 
 // Use integer step counts. Never round a quotient up through the neutral point.
 const D = Decimal.clone({ precision: 320, rounding: Decimal.ROUND_DOWN });
 const DAY = 86_400_000;
+const RANK_LOG_INTERVAL = 1_800_000;
 const sameOrder = (x: AdlOrder, y: AdlOrder) => x.id === y.id && x.symbol === y.symbol && x.side === y.side &&
   x.at === y.at && x.created === y.created && new D(x.filled).eq(y.filled);
 type Incident = NonNullable<AdlView['incident']>;
@@ -252,10 +253,13 @@ export async function protectAdl(rt: Runtime, checkClose: (pair: PairConfig) => 
 }
 
 export function createAdlMonitor(rt: Runtime, interrupt: () => void, storageFailure: () => void,
-  checkClose: (pair: PairConfig) => void, notify?: (key: string, text: string) => void) {
+  checkClose: (pair: PairConfig) => void, notify?: (key: string, text: string) => void, log?: (line: string) => void) {
   const { book, now } = rt;
   let scope = '', checkedAt: number | null = null, rankAt: number | null = null;
   let ranks: AdlRank[] = [];
+  let rankErrors: AdlView['rankErrors'] = [];
+  const rankLogged = new Map<string, number>();
+  const rankFailing = new Set<string>();
   let flight: Promise<void> | undefined;
   let nextAttempt = 0;
   const key = () => book.state.bindingVersion + ':' + book.state.job?.id;
@@ -270,6 +274,31 @@ export function createAdlMonitor(rt: Runtime, interrupt: () => void, storageFail
   function alert(id: string, message: string) {
     try { notify?.('cx-adl-' + book.state.bindingVersion + '-' + id, '【CrossEx ADL】' + message); }
     catch { /* 页面和账本仍保留处置结果 */ }
+  }
+  function logRank(line: string) {
+    try { log?.('CrossEx ADL 排名' + line); }
+    catch { /* 日志故障不影响成交监测 */ }
+  }
+  function recordRanks(targets: string[], data: PromiseSettledResult<AdlRank | null>[], at: number) {
+    ranks = [];
+    rankErrors = [];
+    for (const [i, result] of data.entries()) {
+      const symbol = targets[i]!;
+      if (result.status === 'fulfilled') {
+        if (result.value) ranks.push(result.value);
+        if (rankFailing.delete(symbol)) logRank('读取恢复：' + symbol);
+        continue;
+      }
+      const error: unknown = result.reason;
+      // Only the client's fixed texts are safe to show. Other errors may quote the reply.
+      const message = error instanceof ReadFailure || error instanceof AccountDataError ? error.message : '读取异常';
+      rankErrors.push({ symbol, message });
+      const id = symbol + message, last = rankLogged.get(id);
+      if (last !== undefined && at >= last && at - last < RANK_LOG_INTERVAL) continue;
+      rankLogged.set(id, at);
+      rankFailing.add(symbol);
+      logRank('查询失败：' + symbol + '，' + message);
+    }
   }
   function stopAdding(draft: Ledger, message: string) {
     if (draft.rebalance) draft.rebalance.config.enabled = false;
@@ -329,7 +358,7 @@ export function createAdlMonitor(rt: Runtime, interrupt: () => void, storageFail
     const start = now(), source = key(), targets = symbols();
     if (rt.stopping() || book.blocked || !book.state.binding || !monitored().length) return;
     const current = () => !rt.stopping() && !book.blocked && key() === source;
-    if (scope !== source) { checkedAt = rankAt = null; ranks = []; scope = source; }
+    if (scope !== source) { checkedAt = rankAt = null; ranks = []; rankErrors = []; scope = source; }
     async function readOrders() {
       let list: AdlOrder[];
       try { list = await rt.client().adlOrders!(start - DAY, start); }
@@ -351,7 +380,7 @@ export function createAdlMonitor(rt: Runtime, interrupt: () => void, storageFail
       const data = await Promise.allSettled(targets.map(async sym => rt.client().adlRank!(sym)));
       if (!current()) return;
       rankAt = start;
-      ranks = data.flatMap(r => r.status === 'fulfilled' ? [r.value] : []);
+      recordRanks(targets, data, start);
       for (const rank of ranks) {
         if (rank.highest) alert(rank.symbol + '-' + Math.floor(start / 1_800_000),
           rank.symbol + ' 上游排在最高档，CrossEx 内部 ' + rank.internal + '/5，尚不能据此判定成交');
@@ -367,6 +396,7 @@ export function createAdlMonitor(rt: Runtime, interrupt: () => void, storageFail
     if (!s.binding || (!owned.length && !s.adl?.incident)) return;
     return { enabled: !!s.adl?.arm, symbols: owned, checkedAt: current ? checkedAt : null,
       rankAt: current ? rankAt : null, ranks: current ? ranks.filter(r => owned.includes(r.symbol)) : [],
+      rankErrors: current ? rankErrors.filter(r => owned.includes(r.symbol)) : [],
       incident: s.adl?.incident };
   }
   function delay() {

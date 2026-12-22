@@ -5,7 +5,7 @@ import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { test } from 'node:test';
 import { saveCredentials } from '../../src/crossex/credentials.ts';
-import { OrderRejected } from '../../src/crossex/client.ts';
+import { OrderRejected, ReadFailure } from '../../src/crossex/client.ts';
 import { openLedger } from '../../src/crossex/ledger.ts';
 import { crossExModule, crossExTradeRequests } from '../../src/crossex/module.ts';
 import { openCrossEx } from '../../src/crossex/service.ts';
@@ -109,6 +109,8 @@ async function tradingSite(t, leverage = { GATE: '25', BINANCE: '20', OKX: '12' 
       } },
       clientFactory: (_credentials, _fetch, guard, _uid, _sock, trackedSymbols) => ({
         async adlRank(symbol) {
+          if (flags.adlRankError && symbol.startsWith('BINANCE')) throw new ReadFailure(flags.adlRankError);
+          if (flags.adlRankError) return null;
           return { symbol, highest: symbol.startsWith('GATE'), exchange: '1', internal: '5' };
         },
         async adlOrders() { return flags.adlEvents ?? []; },
@@ -3311,7 +3313,7 @@ test('KORU/EWY 隔离其他组合的持仓、比例预填保留止盈、切换�
   assert.equal(writes, 0);
 });
 
-test('CrossEx ADL 逐腿排名、实盘授权、停用和异常提醒，1280 / 390', { timeout: 30000 }, async t => {
+test('CrossEx ADL 逐腿排名、实盘授权、停用和异常提醒，1280 / 390', { timeout: 60000 }, async t => {
   const { site, service, orders, flags, positions } = await tradingSite(t);
   const send = (op, data, id) => service.command(op, { requestId: id, confirm: true, ...data }, 'adl');
   await send('setup', {
@@ -3336,6 +3338,18 @@ test('CrossEx ADL 逐腿排名、实盘授权、停用和异常提醒，1280 / 3
   await panel.getByText('上游 1（最高档） · CrossEx 5/5').waitFor();
   assert.equal(await panel.getByText('上游 1 · CrossEx 5/5').count(), 1);
   await layout(page, 'adl-1280');
+  flags.adlRankError = '排名响应的合约与请求不符';
+  const failed = panel.getByText('排名查询失败：排名响应的合约与请求不符', { exact: true });
+  for (let i = 0; i < 20 && !await failed.count(); i++) {
+    await service.pollAdl();
+    await page.waitForTimeout(1000);
+  }
+  await failed.waitFor();
+  await panel.getByText('排名暂无数据', { exact: true }).waitFor();
+  await layout(page, 'adl-rank-error-1280');
+  await page.setViewportSize(mobile);
+  await layout(page, 'adl-rank-error-390');
+  await page.setViewportSize(viewport);
   await button('开启 ADL 自动只减').click();
   await button('确认开启实盘保护').click();
   await button('停用 ADL 自动只减').waitFor();

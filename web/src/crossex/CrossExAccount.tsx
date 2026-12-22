@@ -42,16 +42,18 @@ function AdlProtection({ vm, state }: { vm: CrossExVM; state: State }) {
       <div className="cx-adl-legs">
         {a.symbols.map(symbol => {
           const rank = fresh(a.rankAt, 30_000) && a.ranks.find(r => r.symbol === symbol);
+          const failure = fresh(a.rankAt, 30_000) && a.rankErrors?.find(r => r.symbol === symbol);
           const info = parseSymbolInfo(symbol);
           return <div key={symbol}>
             <b>{info ? VENUE[info.venue] + ' ' + info.base + '/' + info.quote : symbol}</b>
             {rank ? <span className={rank.highest ? 'cx-warn' : ''}>
               上游 {rank.exchange}{rank.highest && '（最高档）'} · CrossEx {rank.internal}/5
-            </span> : <span className="muted">排名暂无有效数据</span>}
+            </span> : failure ? <span className="cx-warn">排名查询失败：{failure.message}</span>
+              : <span className="muted">排名暂无数据</span>}
           </div>;
         })}
       </div>
-      <small className="muted">排名{fresh(a.rankAt, 30_000) ? ' ' + clock(a.rankAt!) : '待更新'} · 上游按各所原始档位显示，内部 5 最高。排名仅预警。</small>
+      <small className="muted">排名查询{fresh(a.rankAt, 30_000) ? ' ' + clock(a.rankAt!) : '待更新'} · 上游按各所原始档位显示，内部 5 最高。排名仅预警。</small>
     </>}
     {incident && <Callout tone={incident.status === 'done' ? 'info' : 'warning'}>
       {stamp(incident.at)} · {incident.symbol} 减仓 {incident.qty}。{incident.message}

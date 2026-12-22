@@ -442,6 +442,7 @@ export interface AdlView {
   checkedAt: number | null;
   rankAt: number | null;
   ranks: AdlRank[];
+  rankErrors: { symbol: string; message: string }[];
   symbols: string[];
   incident?: {
     symbol: string; at: number; qty: string; status: 'checking' | 'pending' | 'review' | 'done';
@@ -449,7 +450,8 @@ export interface AdlView {
   };
 }
 export interface CrossExClient {
-  adlRank?(symbol: string): Promise<AdlRank>;
+  /** 上游没有该合约的排名时返回 null。 */
+  adlRank?(symbol: string): Promise<AdlRank | null>;
   adlOrders?(from: number, to: number): Promise<AdlOrder[]>;
   adlDetail?(orderId: string): Promise<AdlOrder>;
   adlAccount?(): Promise<AdlSnapshot>;

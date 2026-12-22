@@ -187,6 +187,7 @@ export interface ServiceOptions {
     reset(plan: Job['plan']): string;
   } | undefined;
   notifyOnce?: (key: string, text: string) => void;
+  log?: (line: string) => void;
   dir: string;
   assertWriter: () => void;
   market?: MarketFeed;
@@ -231,7 +232,7 @@ export interface CrossExLocalSnapshot {
   readonly notice: string | null;
 }
 
-export function openCrossEx({ dividendDesk, dir, assertWriter, now = Date.now, market = createMarket(), clientFactory = createClient, holdLocks = holdAccountLocks, pause, checkL205, notifyOnce, autoResume = true }: ServiceOptions) {
+export function openCrossEx({ dividendDesk, dir, assertWriter, now = Date.now, market = createMarket(), clientFactory = createClient, holdLocks = holdAccountLocks, pause, checkL205, notifyOnce, log, autoResume = true }: ServiceOptions) {
   const allowAutoResume = (job: Job) => { if (autoResume) grantAutoResume(job); };
   const alerts = new Map<string, number>();
   const warn = (key: string, detail: string) => {
@@ -531,7 +532,7 @@ export function openCrossEx({ dividendDesk, dir, assertWriter, now = Date.now, m
     const symbols = [normL205Sym(pair.legA.symbol), normL205Sym(pair.legB.symbol)];
     checkL205?.({ action: 'close', uid: book.state.binding!.uid, venues: [pair.legA.venue, pair.legB.venue],
       symbol: symbols[0]!, symbols, notionalUsd: null, reserve: false });
-  }, notifyOnce);
+  }, notifyOnce, log);
   function retireIdleLink() {
     const { job, bindingVersion } = book.state, link = runtime.link;
     if (link && !working && (stopping || job?.status !== 'running' || job.id !== link.job ||

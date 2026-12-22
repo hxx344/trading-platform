@@ -1749,16 +1749,24 @@ export function createClient(credentials: Credentials, fetchImpl: typeof fetch =
       const info = parseSymbolInfo(sym);
       check(info && resolveTracked().includes(sym));
       const reply = await request('GET', 'adl_rank', 'symbol=' + encodeURIComponent(sym), undefined, 3000);
-      const [row] = rows(dataOf(reply), 1);
-      check(row && row.user_id === id(uid) && row.symbol === sym && cleanMakerFields(row));
+      if (reply.status !== 200 && reply.status !== 401 && reply.status !== 403) {
+        throw new ReadFailure(`排名接口返回 HTTP ${reply.status}`, false, transientReadStatus(reply.status), reply.source, 'http');
+      }
+      const data = dataOf(reply);
+      // Gate's schema and SDKs declare one object, while its sample response is an array.
+      const [row] = isRecord(data) ? [data] : rows(data, 1);
+      if (!row) return null;
+      check(cleanMakerFields(row), '排名响应带错误标记');
+      check(row.user_id === id(uid), '排名响应的账户与专户不符');
+      check(row.symbol === sym, '排名响应的合约与请求不符');
       const { crossex_adl_rank: internal, exchange_adl_rank: exchange } = row;
       const ranks: Partial<Record<Venue, string[]>> = {
         GATE: ['1', '2', '3', '4', '5'], BINANCE: ['4', '3', '2', '1', '0'],
         OKX: ['5', '4', '3', '2', '1', '0'], BYBIT: ['5', '4', '3', '2', '1', '0'],
       };
       const scale = ranks[info.venue];
-      check(typeof internal === 'string' && /^[1-5]$/.test(internal) && typeof exchange === 'string' &&
-        (scale ? scale.includes(exchange) : /^\d{1,3}$/.test(exchange)));
+      check(typeof internal === 'string' && /^[1-5]$/.test(internal), '内部排名档位无效');
+      check(typeof exchange === 'string' && (scale ? scale.includes(exchange) : /^\d{1,3}$/.test(exchange)), '上游排名档位无效');
       return { symbol: sym, internal, exchange, highest: exchange === scale?.[0] };
     },
     async adlOrders(from, to) {

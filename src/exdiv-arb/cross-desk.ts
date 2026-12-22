@@ -65,11 +65,17 @@ export function createCrossDesk(store: ExDivStore, get: CrossBridge, now: () => 
   function legacyBlocked() {
     return store.listActivePositions().some(p => p.mode === 'live') || store.listInFlightJobs().some(j => j.mode === 'live');
   }
-  function available() {
-    const state = get()?.readonlyState();
-    if (!state?.configured) return '请连接 CrossEx 专户';
-    if (state.leverageBlocked || state.ledgerBlocked || state.pendingId || state.iocId || state.rebalance?.pending)
-      return 'CrossEx 锁、杠杆或委托待核对';
+  function available(closing = false, cx = get()) {
+    const state = cx?.readonlyState();
+    if (!cx || !state?.configured) return '请连接 CrossEx 专户';
+    if (state.ledgerBlocked || state.inBatch || state.pendingId || state.iocId || state.rebalance?.pending ||
+      state.job?.pending || state.job?.ioc || state.job?.pendingHedge) return 'CrossEx 账本、批次或委托待核对';
+    if (state.pendingLeverage && closing) {
+      // leverageBlocked 同时包含失锁。仅杠杆原号待核时可沿原授权只减，不能依赖提示文案判断锁状态。
+      const claims = cx.l205Claims();
+      if (!claims.configured || claims.uid !== state.accountUid || claims.blocked || claims.lockMissing)
+        return 'CrossEx 账本或账户锁待核对';
+    } else if (state.leverageBlocked || state.pendingLeverage) return 'CrossEx 账户锁或杠杆待核对';
     if (state.job && state.job.status !== 'completed' && state.job.status !== 'stopped') return '请先处理 CrossEx 当前任务';
     if (legacyBlocked()) return '旧账户仍有实仓或未决，请先核对交接';
     return null;
@@ -216,7 +222,7 @@ export function createCrossDesk(store: ExDivStore, get: CrossBridge, now: () => 
   }
   async function auto(rule: ExDivAutoRule, signal: AbortSignal) {
     const cx = get(), auth = rule.crossAuthorization, s = store.getSettings();
-    if (!cx || !auth || available() || s.mode !== 'live' || signal.aborted ||
+    if (!cx || !auth || s.mode !== 'live' || signal.aborted ||
       store.getAutoRuleByEvent(rule.eventId)?.crossAuthorization?.token !== auth.token) return;
     const state = cx.readonlyState(), parent = state.job, holding = state.dividendPosition;
     const m = holding?.dividendMandate;
@@ -237,6 +243,11 @@ export function createCrossDesk(store: ExDivStore, get: CrossBridge, now: () => 
     if (expected === seq) return;
     let action: string | null = null, error: string | null = null;
     try {
+      const blocked = available(!!closing, cx);
+      if (blocked) {
+        if (!closing) return;
+        fail(blocked);
+      }
       const start = async () => {
         if (!closing) return open(event!, auth, subject, auth.token);
         const pair = holding!.pair!;

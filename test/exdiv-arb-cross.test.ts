@@ -123,10 +123,11 @@ async function fixture(t: TestContext, start = now, initialNav = 40) {
   const alerts: string[] = [], sent: Intent[] = [], orders: Order[] = [], positions: Record<string, string> = {};
   const ctrl = new AbortController();
   const hooks = { stale: false, before: () => {}, navS: initialNav, max: '10000', move: false, cap: null as string | null,
+    lockBusy: false, leverageCalls: 0, leverage: '5',
     pair: dual.pair, shift: '', exitStep: '', maxB: '', highBid: false, partial: false, quotas: [] as number[], slow: false, observe: () => {} };
   const account = (): Account => ({ uid: '1001', at: clock, equity: '500000', initialMargin: '0', maintenanceMargin: '0',
     available: '400000', leverage: { GATE: '5', BINANCE: '5', OKX: '5' }, positions: { GATE: '0', BINANCE: positions.BINANCE_FUTURE_KORU_USDT ?? '0', OKX: '0' },
-    positionsBySymbol: { ...positions }, leverageBySymbol: Object.fromEntries(all.map(c => [c.symbol, '5'])),
+    positionsBySymbol: { ...positions }, leverageBySymbol: Object.fromEntries(all.map(c => [c.symbol, c.symbol === dual.pair.legA.symbol ? hooks.leverage : '5'])),
     assetPrices: { USDT: '1' }, assetCoins: ['USDT'], openOrders: [], risks: {}, openBlocked: null, positionVersion: 'pv' });
   const read = async () => {
     const gate = quote(hooks.pair.legA, clock), short = quote(hooks.pair.legB, clock);
@@ -145,9 +146,12 @@ async function fixture(t: TestContext, start = now, initialNav = 40) {
     return { gate, short };
   };
   let desk!: ReturnType<typeof createCrossDesk>;
-  const cx = openCrossEx({ dir, assertWriter() {}, now: () => clock, dividendDesk: () => desk,
+  const startService = () => openCrossEx({ dir, assertWriter() {}, now: () => clock, dividendDesk: () => desk,
     checkL205: input => { if (input.reserve && input.notionalUsd) hooks.quotas.push(input.notionalUsd); },
-    pause: async ms => { clock += ms; }, holdLocks: async () => ({ release() {} }),
+    pause: async ms => { clock += ms; }, holdLocks: async () => {
+      if (hooks.lockBusy) throw Error('UID busy');
+      return { release() {} };
+    },
     market: { read, readPair: read, async readQuoteBySymbol(symbol, side) {
       if (hooks.slow && symbol.includes('SLOW')) { hooks.observe(); clock += 7000; }
       return quote({ venue: symbol.split('_')[0] as Venue, symbol, side }, clock);
@@ -166,8 +170,10 @@ async function fixture(t: TestContext, start = now, initialNav = 40) {
         return id;
       },
       async lookup(i) { return orders.find(o => o.text === i.text) ?? null; },
-      async cancel() {}, async proveMissing() {}, async setLeverage() {},
+      async cancel() {}, async proveMissing() {},
+      async setLeverage() { guard?.(); hooks.leverageCalls++; throw Error('unknown result'); },
     }) });
+  let cx = startService();
   t.after(() => { ctrl.abort(); cx.close(); store.close(); rmSync(dir, { recursive: true, force: true }); });
   cx.catalog = async () => ({ items: all, updatedAt: clock, stale: hooks.stale, error: null, totalMatches: 9, totalCrossPerps: 9 });
   desk = createCrossDesk(store, () => cx, () => clock, (_, text) => alerts.push(text), async url => {
@@ -189,7 +195,13 @@ async function fixture(t: TestContext, start = now, initialNav = 40) {
     maxTotalNotionalUsd: 2000, exitAfterCutoffMinutes: 15, confirmUnverifiedExemption: false,
     lastAction: null, lastError: null, lastEvaluatedAt: null, updatedAt: clock };
   const authorize = () => store.upsertAutoRule({ ...rule, crossAuthorization: desk.authorize(e, { ...body, token: '' }) });
-  return { cx, store, dir, account, hooks, alerts, desk, preview, submit, body, sent, refresh, rule, authorize, advance(t: number) { clock = t; } };
+  function restart() {
+    const catalog = cx.catalog;
+    cx.close();
+    cx = startService();
+    cx.catalog = catalog;
+  }
+  return { get cx() { return cx; }, restart, store, dir, account, hooks, alerts, desk, preview, submit, body, sent, refresh, rule, authorize, advance(t: number) { clock = t; } };
 }
 
 test('真实账本桥接只认本会话，目录失效、设置变更及发单瞬间撤权阻断首腿', async t => {
@@ -233,6 +245,77 @@ test('双 FOK 真实执行链使用净值股数，非授权旧规则不发，累
   assert.equal(h.sent.length, 6, h.store.getAutoRuleByEvent(e.id)?.lastError ?? h.cx.readonlyState().job?.message);
   assert(h.sent.slice(4).every(i => i.reduceOnly));
 });
+
+for (const settledFirst of [false, true]) {
+  test('#283 已配对除息持仓到期只减，杠杆原号在退出' + (settledFirst ? '前' : '后') + '核实', async t => {
+    const h = await fixture(t);
+    h.authorize();
+    await h.refresh();
+    await h.cx.tick();
+    const { symbol, venue } = dual.pair.legA;
+    const original = h.cx.readonlyState();
+    assert.equal(original.job?.status, 'completed');
+    const mandate = original.dividendPosition!.dividendMandate!;
+    const lock = 'cross-owner/' + mandate.token;
+    await h.cx.command('leverage', { requestId: 'pending-lev', confirm: true, uid: h.account().uid, symbol, venue,
+      leverage: '10', expectedLeverage: '5', expectedPosition: h.account().positionsBySymbol![symbol],
+      positionVersion: h.account().positionVersion, revision: original.revision }, 'session');
+    assert.equal(h.cx.readonlyState().pendingLeverage?.requestId, 'pending-lev');
+    await h.refresh();
+    assert.equal(h.cx.readonlyState().job?.id, original.job?.id, '未到期不得继续下一批开仓');
+    assert.match(h.desk.view().liveBlock!, /杠杆/);
+    h.advance(mandate.exitAt);
+    h.hooks.lockBusy = true;
+    h.restart();
+    await h.cx.tick();
+    await h.refresh();
+    assert.equal(h.store.getMeta(lock), 'first-open');
+    assert.equal(h.cx.readonlyState().job?.id, original.job?.id);
+    assert.equal(h.cx.l205Claims().lockMissing, true);
+    assert.match(h.store.getAutoRuleByEvent(e.id)!.lastError!, /账户锁/);
+    h.hooks.lockBusy = false;
+    if (settledFirst) h.hooks.leverage = '10';
+    h.advance(mandate.exitAt + 4000);
+    await h.cx.tick();
+    assert.equal(h.cx.l205Claims().lockMissing, false);
+    assert.equal(h.cx.readonlyState().pendingLeverage?.requestId, settledFirst ? undefined : 'pending-lev');
+    const read = h.cx.readonlyState;
+    for (const block of [{ ledgerBlocked: true }, { pendingId: 'unknown' }, { iocId: 'unknown' }, { inBatch: true }]) {
+      h.cx.readonlyState = () => ({ ...read(), ...block });
+      await h.refresh();
+      assert.equal(h.store.getMeta(lock), 'first-open');
+      assert.match(h.store.getAutoRuleByEvent(e.id)!.lastError!, /账本、批次或委托/);
+    }
+    h.cx.readonlyState = read;
+    await h.refresh();
+    const exit = h.cx.readonlyState().job!;
+    assert.equal(exit.plan.action, 'close', h.store.getAutoRuleByEvent(e.id)?.lastError ?? '到期未交接退出');
+    assert.equal(exit.plan.dividendMandate?.parentId, original.job!.id);
+    assert.equal(h.store.getAutoRuleByEvent(e.id)?.lastError, null);
+    assert.equal(h.store.getMeta(lock), original.job!.id + '-exit');
+    await h.cx.command('control', { requestId: 'pause-exit', confirm: true, jobId: exit.id, action: 'pause' }, 'session');
+    await h.refresh();
+    await h.cx.tick();
+    assert.equal(h.cx.readonlyState().job?.status, 'paused');
+    assert.equal(h.sent.length, 2);
+    await h.cx.command('control', { requestId: 'resume-exit', confirm: true, jobId: exit.id, action: 'resume',
+      uid: h.account().uid, remaining: exit.plan.qty, mode: 'fok', revision: h.cx.readonlyState().revision }, 'session');
+    await h.cx.tick();
+    assert.equal(h.cx.readonlyState().job?.status, 'completed', h.cx.readonlyState().job?.message);
+    assert.equal(h.cx.readonlyState().pendingLeverage?.requestId, settledFirst ? undefined : 'pending-lev');
+    h.hooks.leverage = '10';
+    h.restart();
+    await h.cx.tick();
+    await h.refresh();
+    await h.refresh();
+    assert.equal(h.cx.readonlyState().pendingLeverage, null);
+    assert.equal(h.cx.readonlyState().job?.id, exit.id);
+    assert.equal(h.hooks.leverageCalls, 1);
+    assert.equal(h.sent.length, 4);
+    assert(h.sent.slice(2).every(i => i.reduceOnly));
+    assert.deepEqual(h.sent.slice(2).map(i => i.qty), h.sent.slice(0, 2).map(i => i.qty));
+  });
+}
 
 test('跨日收盘只调第二腿，等待新净值且同日不重复', async t => {
   const h = await fixture(t, Date.parse('2026-12-21T23:00Z'));

@@ -1,7 +1,7 @@
 // 除息套利净收益定价引擎（纯函数，覆盖路径 A / B / C；docs/exdiv-arb.md）。
 import { computeNyCutoffUtcMs, isNyStandardTime } from './calendar.ts';
 import {
-  effectiveLegQuoteAt, type DepthLevel, type ExDivEvent, type ExDivEventQuote, type ExDivLegQuote, type ExDivPricing,
+  currentFundingInterval, effectiveLegQuoteAt, type DepthLevel, type ExDivEvent, type ExDivEventQuote, type ExDivLegQuote, type ExDivPricing,
   type ExDivSide, type ExDivWarningCode,
 } from './types.ts';
 
@@ -172,11 +172,7 @@ export function computeEventPricing(
     warnings.push('winter_est_funding_trap');
   }
 
-  if (!quote || !quote.leg1 || !quote.leg2 || quote.error
-    || quote.leg1.symbol !== event.leg1.symbol || quote.leg1.venue !== event.leg1.venue
-    || quote.leg2.symbol !== event.leg2.symbol || quote.leg2.venue !== event.leg2.venue) {
-    warnings.push('quote_missing');
-    blockReasons.push(quote?.error ? `行情不可用：${quote.error}` : '缺少双腿实时行情');
+  function unavailable(): ExDivPricing {
     return {
       eventId: event.id,
       binanceWindow,
@@ -203,6 +199,13 @@ export function computeEventPricing(
     };
   }
 
+  if (!quote || !quote.leg1 || !quote.leg2 || quote.error
+    || quote.leg1.symbol !== event.leg1.symbol || quote.leg1.venue !== event.leg1.venue
+    || quote.leg2.symbol !== event.leg2.symbol || quote.leg2.venue !== event.leg2.venue) {
+    warnings.push('quote_missing');
+    blockReasons.push(quote?.error ? `行情不可用：${quote.error}` : '缺少双腿实时行情');
+    return unavailable();
+  }
   const leg1Q = quote.leg1;
   const leg2Q = quote.leg2;
   const age1 = nowMs - effectiveLegQuoteAt(leg1Q);
@@ -216,6 +219,13 @@ export function computeEventPricing(
   if (!leg1BookOk || !leg2BookOk) {
     if (!warnings.includes('quote_missing')) warnings.push('quote_missing');
     blockReasons.push('双腿盘口买一/卖一无效或倒挂');
+  }
+  const interval1 = currentFundingInterval(leg1Q, nowMs);
+  const interval2 = currentFundingInterval(leg2Q, nowMs);
+  if (interval1 === null || interval2 === null) {
+    warnings.push('funding_interval_unknown');
+    blockReasons.push('资金费周期缺失或过期，无法估算持仓成本和净收益');
+    return unavailable();
   }
 
   // 1. 毛除息收益（按 Leg 1 名义 bp）
@@ -276,11 +286,11 @@ export function computeEventPricing(
 
   // 5. 资金费按计划持仓区间计算。手动预览从当前时刻开始。
   const bnSettle1 = event.leg1.venue === 'binance'
-    ? countBinanceFundingSettlements(fundingStartMs, holdEndMs, leg1Q.fundingIntervalHours || 8)
+    ? countBinanceFundingSettlements(fundingStartMs, holdEndMs, interval1)
     : 0;
   const bnSettle2 = binanceWindow
-    ? countDividendFundingSettlements(fundingStartMs, holdEndMs, leg2Q.fundingIntervalHours || 8, binanceWindow)
-    : countBinanceFundingSettlements(fundingStartMs, holdEndMs, leg2Q.fundingIntervalHours || 8);
+    ? countDividendFundingSettlements(fundingStartMs, holdEndMs, interval2, binanceWindow)
+    : countBinanceFundingSettlements(fundingStartMs, holdEndMs, interval2);
   const hlSettle1 = event.leg1.venue === 'hyperliquid-xyz'
     ? countHyperliquidFundingSettlements(fundingStartMs, holdEndMs)
     : 0;

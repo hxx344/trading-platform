@@ -44,7 +44,8 @@ export function DividendWindow({ row }: { row: ExDivEventRowView }) {
 }
 
 export function yieldLabel({ event, pricing }: ExDivEventRowView): string {
-  if (pricing.warnings.includes('quote_missing') || pricing.warnings.includes('quote_stale')) return '—';
+  if (pricing.warnings.includes('quote_missing') || pricing.warnings.includes('quote_stale')
+    || pricing.warnings.includes('funding_interval_unknown')) return '—';
   if (event.path === 'A' && !event.leg1.dividendUsd) return '待公告';
   const low = formatBp(pricing.netYieldLeg1Bp);
   const high = pricing.netYieldHighBp === undefined ? '' : ` 至 ${formatBp(pricing.netYieldHighBp)}`;

@@ -10,6 +10,9 @@ import { homeViews } from './loading-fixture.mjs';
 function state(now) {
   const settings = { ...defaultExDivSettings(now), mode: 'live' };
   const event = { ...buildSeedEvents(now).find(e => e.leg1.symbol === 'SQQQUSDT'), cutoffUtcMs: now + 3600000 };
+  const leg = (spec, mid) => ({ venue: spec.venue, symbol: spec.symbol, mid, bid: mid - 0.01, ask: mid + 0.01,
+    fundingRate: 0.0005, fundingIntervalHours: null, receivedAt: now });
+  const quote = { leg1: leg(event.leg1, 40), leg2: leg(event.leg2, 54), stale: false, error: null };
   const rows = matchRoutes(event, ['BINANCE', 'OKX'].flatMap(venue => ['SQQQ', 'TQQQ'].map(base =>
     ({ venue, base, symbol: venue + '_FUTURE_' + base + '_USDT' })))).map((r, i) => ({
     ...r, reason: i > 1 ? '净收益未达标' : null,
@@ -20,8 +23,8 @@ function state(now) {
       expiresAt: now + 5000, lead: now - 60000, deadline: now + 120000, exitAt: now + 7200000 },
   }));
   return { settings, now, crossSession: 'a'.repeat(64), accounts: { dedicatedBinance: {}, hyperliquidXyz: {} }, positions: [], busySymbols: [], attentionCount: 0,
-    recentJobs: [], events: [{ event, quote: null, entryTerms: autoEntryTerms(event), activeModes: [], autoRule: null,
-      openPositionCount: 0, openNotionalLeg1Usd: 0, pricing: computeEventPricing(event, null,
+    recentJobs: [], events: [{ event, quote, entryTerms: autoEntryTerms(event), activeModes: [], autoRule: null,
+      openPositionCount: 0, openNotionalLeg1Usd: 0, pricing: computeEventPricing(event, quote,
         { ...settings, notionalLeg1Usd: 500, nowMs: now, exitHoldMinutes: 15 }) }],
     cross: { rows, uid: '1001', binding: 'demo', liveBlock: null, nav: { day: '2026-12-22', SQQQ: 40, TQQQ: 54 } } };
 }
@@ -49,6 +52,13 @@ test('除息 CrossEx 比价、确认与交易入口仅使用专户，桌面与�
     await page.goto(site.origin + '/#/exdiv-arb');
     const panel = page.locator('.exdiv-cross');
     await panel.getByText('2 / 4 达标').waitFor();
+    const row = page.locator('tr').filter({ hasText: '资金费周期未知' });
+    await row.waitFor();
+    assert.match(await row.innerText(), /40\.0000.*5\.0 bp\/期，周期未知/);
+    assert.equal(await row.locator('td').nth(3).innerText(), '—');
+    const net = await row.locator('td').nth(4).innerText();
+    assert.match(net, /^—/);
+    assert.match(net, /资金费周期缺失或过期/);
     assert.equal(await page.evaluate(() => document.documentElement.scrollWidth > innerWidth), false);
     if (process.env.TP_EXDIV_SHOTS) await page.screenshot({ path: process.env.TP_EXDIV_SHOTS + '/' + size.width + '.png' });
     await panel.getByRole('radio').nth(1).check();

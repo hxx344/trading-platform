@@ -152,6 +152,7 @@ test('资金费按持仓方向标明收或付', () => {
   assert.equal(formatFundingFlow('long', 0.00013, 8), '多单付 1.3 bp/8h（费率 +1.3）');
   assert.equal(formatFundingFlow('long', -0.00001, 1), '多单收 0.1 bp/1h（费率 -0.1）');
   assert.equal(formatFundingFlow('long', 0, 8), '多单不收不付（费率 0.0 bp/8h）');
+  assert.equal(formatFundingFlow('long', 0.0005, null), '多单付 5.0 bp/期，周期未知（费率 +5.0）');
   assert.equal(formatFundingNet(23.6), '资金费付 23.6');
   assert.equal(formatFundingNet(-6.6), '资金费收 6.6');
   assert.equal(formatFundingNet(0), '资金费 0');
@@ -217,6 +218,8 @@ test('KORU 实物穿透监控纯格式化函数覆盖估值、鲜度、资金费
     { periodText: '单期 净付 28.5 bp', dailyText: '日化 净付 85.5 bp', tone: 'danger' },
   );
   assert.equal(formatKoruFundingSummary({ syntheticFundingCostBp: null, dailySyntheticFundingCostBp: null }).tone, 'muted');
+  assert.deepEqual(formatKoruFundingSummary({ syntheticFundingCostBp: 15, dailySyntheticFundingCostBp: null }),
+    { periodText: '单期 净付 15.0 bp', dailyText: '日化未知（周期待核）', tone: 'warn' });
 
   const eveClose = Date.UTC(2026, 11, 24, 18, 0, 0);
   const nextClose = Date.UTC(2026, 11, 28, 21, 0, 0);

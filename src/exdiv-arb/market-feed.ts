@@ -4,13 +4,13 @@ import { anySignal } from '../any-signal.mjs';
 import { hip3Asset } from '../live/hyperliquid-signing.ts';
 import type { FetchLike } from '../live/http.ts';
 import {
+  currentFundingInterval, EXDIV_CATALOG_TTL_MS as CATALOG_TTL_MS,
   effectiveLegQuoteAt, sanitizeErrorText, type DepthLevel, type ExDivEvent, type ExDivEventQuote, type ExDivLegQuote,
 } from './types.ts';
 
 const BN_FAPI = 'https://fapi.binance.com';
 const HL_INFO = 'https://api.hyperliquid.xyz/info';
 const REQUEST_TIMEOUT_MS = 8_000;
-const CATALOG_TTL_MS = 10 * 60_000;
 /** 缓存盘口时间允许相对当前墙钟的最大超前容差；超过此值视为墙钟回拨或未来跳变（P2-9）。 */
 const FUTURE_CLOCK_TOLERANCE_MS = 5_000;
 
@@ -19,6 +19,12 @@ interface BnRule {
   tickSize: string;
   minQty: string;
   minNotional: number;
+}
+
+interface BnCatalog {
+  rules: Map<string, BnRule>;
+  fundingIntervals: Map<string, number> | null;
+  fetchedAt: number;
 }
 
 interface HlXyzMeta {
@@ -109,12 +115,7 @@ export function createExDivMarketFeed(options: ExDivMarketFeedOptions = {}): ExD
 
   const quoteCache = new Map<string, ExDivEventQuote>();
   const bnSymbolCache = new Map<string, ExDivLegQuote>();
-  let bnCatalog: {
-    rules: Map<string, BnRule>;
-    fundingIntervals: Map<string, number>;
-    fetchedAt: number;
-    fundingInfoStale: boolean;
-  } | null = null;
+  let bnCatalog: BnCatalog | null = null;
   let hlDexIndexCache: { dexIndex: number; fetchedAt: number } | null = null;
 
   function parseFundingIntervals(fundingRaw: unknown): Map<string, number> | null {
@@ -122,34 +123,35 @@ export function createExDivMarketFeed(options: ExDivMarketFeedOptions = {}): ExD
     const map = new Map<string, number>();
     for (const row of fundingRaw as Record<string, unknown>[]) {
       const symbol = typeof row?.symbol === 'string' ? row.symbol : '';
-      const hours = asNumber(row?.fundingIntervalHours);
-      if (symbol && hours && hours > 0) map.set(symbol, hours);
+      const raw = row?.fundingIntervalHours;
+      const hours = typeof raw === 'string' && /^\d{1,2}$/.test(raw) ? Number(raw) : raw;
+      // 有坏行或重复合约时不能证明未列出的合约为默认周期。
+      if (!/^[\p{L}\p{N}_.-]+$/u.test(symbol) || symbol !== symbol.toUpperCase() || map.has(symbol)
+        || typeof hours !== 'number' || !Number.isInteger(hours) || hours < 1 || hours > 24) return null;
+      map.set(symbol, hours);
     }
     return map;
   }
 
-  async function loadBinanceCatalog(signal: AbortSignal): Promise<{ rules: Map<string, BnRule>; fundingIntervals: Map<string, number> }> {
-    const catalogAge = bnCatalog ? now() - bnCatalog.fetchedAt : Infinity;
-    if (bnCatalog && catalogAge >= 0 && catalogAge < CATALOG_TTL_MS) {
-      if (bnCatalog.fundingInfoStale) {
-        try {
-          const fundingRaw = await fetchJson(fetchImpl, `${BN_FAPI}/fapi/v1/fundingInfo`, { method: 'GET' }, signal, timeoutMs);
-          const parsed = parseFundingIntervals(fundingRaw);
-          if (parsed) {
-            bnCatalog.fundingIntervals = parsed;
-            bnCatalog.fundingInfoStale = false;
-          }
-        } catch {
-          // 保留旧资金费周期表并维持 fundingInfoStale=true，下轮继续重试，绝不将空表缓存 10 分钟
-        }
-      }
-      return bnCatalog;
+  async function loadFundingIntervals(signal: AbortSignal) {
+    const raw = await fetchJson(fetchImpl, `${BN_FAPI}/fapi/v1/fundingInfo`, { method: 'GET' }, signal, timeoutMs)
+      .catch(() => null);
+    return parseFundingIntervals(raw);
+  }
+
+  async function loadBinanceCatalog(signal: AbortSignal): Promise<BnCatalog> {
+    const cached = bnCatalog;
+    const fetchedAt = now();
+    if (cached && fetchedAt >= cached.fetchedAt && fetchedAt - cached.fetchedAt < CATALOG_TTL_MS) {
+      if (cached.fundingIntervals) return cached;
+      // 精度目录仍有效时仅重试周期，不延长原目录寿命，不把旧请求结果写回新目录。
+      const refreshed = { ...cached, fundingIntervals: await loadFundingIntervals(signal) };
+      if (bnCatalog === cached && refreshed.fundingIntervals && !signal.aborted) bnCatalog = refreshed;
+      return refreshed;
     }
-    const [infoRaw, fundingRes] = await Promise.all([
+    const [infoRaw, fundingIntervals] = await Promise.all([
       fetchJson(fetchImpl, `${BN_FAPI}/fapi/v1/exchangeInfo`, { method: 'GET' }, signal, timeoutMs),
-      fetchJson(fetchImpl, `${BN_FAPI}/fapi/v1/fundingInfo`, { method: 'GET' }, signal, timeoutMs)
-        .then(data => ({ ok: true as const, data }))
-        .catch(() => ({ ok: false as const, data: null })),
+      loadFundingIntervals(signal),
     ]);
     const rules = new Map<string, BnRule>();
     const symbols = Array.isArray((infoRaw as { symbols?: unknown })?.symbols)
@@ -174,11 +176,9 @@ export function createExDivMarketFeed(options: ExDivMarketFeedOptions = {}): ExD
     if (rules.size === 0) {
       throw new Error('Binance exchangeInfo 返回合约目录为空或缺少有效精度规则');
     }
-    const parsedIntervals = fundingRes.ok ? parseFundingIntervals(fundingRes.data) : null;
-    const fundingIntervals = parsedIntervals ?? (bnCatalog ? new Map(bnCatalog.fundingIntervals) : new Map<string, number>());
-    const fundingInfoStale = parsedIntervals === null;
-    bnCatalog = { rules, fundingIntervals, fetchedAt: now(), fundingInfoStale };
-    return bnCatalog;
+    const catalog = { rules, fundingIntervals, fetchedAt };
+    if (!signal.aborted && (bnCatalog === cached || !bnCatalog || fetchedAt > bnCatalog.fetchedAt)) bnCatalog = catalog;
+    return catalog;
   }
 
   async function loadHlXyzMeta(signal: AbortSignal): Promise<HlXyzMeta> {
@@ -242,7 +242,7 @@ export function createExDivMarketFeed(options: ExDivMarketFeedOptions = {}): ExD
 
   async function fetchBinanceLegQuote(
     symbol: string,
-    catalog: { rules: Map<string, BnRule>; fundingIntervals: Map<string, number> },
+    catalog: BnCatalog,
     signal: AbortSignal,
   ): Promise<ExDivLegQuote> {
     const q = encodeURIComponent(symbol);
@@ -292,7 +292,8 @@ export function createExDivMarketFeed(options: ExDivMarketFeedOptions = {}): ExD
       markPrice: markPrice > 0 ? markPrice : mid,
       indexPrice,
       fundingRate,
-      fundingIntervalHours: catalog.fundingIntervals.get(symbol) ?? 8,
+      fundingIntervalHours: catalog.fundingIntervals ? (catalog.fundingIntervals.get(symbol) ?? 8) : null,
+      fundingIntervalAt: catalog.fetchedAt,
       nextFundingTimeMs,
       volume24hUsd,
       openInterestUsd: null,
@@ -312,6 +313,7 @@ export function createExDivMarketFeed(options: ExDivMarketFeedOptions = {}): ExD
     };
     const prevCached = bnSymbolCache.get(symbol);
     const curNow = now();
+    quote.fundingIntervalHours = currentFundingInterval(quote, curNow);
     const prevEffective = prevCached ? effectiveLegQuoteAt(prevCached) : -Infinity;
     const prevInFuture = prevCached !== undefined && prevEffective > curNow + FUTURE_CLOCK_TOLERANCE_MS;
     if (!prevCached || prevInFuture || effectiveLegQuoteAt(quote) >= prevEffective) {
@@ -401,7 +403,7 @@ export function createExDivMarketFeed(options: ExDivMarketFeedOptions = {}): ExD
     }
 
     const [catalogRes, hlMetaRes] = await Promise.allSettled([
-      bnSymbols.size > 0 ? loadBinanceCatalog(signal) : Promise.resolve({ rules: new Map<string, BnRule>(), fundingIntervals: new Map<string, number>() }),
+      bnSymbols.size > 0 ? loadBinanceCatalog(signal) : Promise.resolve({ rules: new Map<string, BnRule>(), fundingIntervals: null, fetchedAt: now() }),
       hlCoins.size > 0 ? loadHlXyzMeta(signal) : Promise.resolve(null),
     ]);
 
@@ -446,8 +448,8 @@ export function createExDivMarketFeed(options: ExDivMarketFeedOptions = {}): ExD
     const fallbackAt = now();
     const out = new Map<string, ExDivEventQuote>();
     for (const evt of active) {
-      const leg1 = evt.leg1.venue === 'binance' ? (bnLegQuotes.get(evt.leg1.symbol) ?? null) : (hlLegQuotes.get(evt.leg1.symbol) ?? null);
-      const leg2 = evt.leg2.venue === 'binance' ? (bnLegQuotes.get(evt.leg2.symbol) ?? null) : (hlLegQuotes.get(evt.leg2.symbol) ?? null);
+      const leg1 = evt.leg1.venue === 'binance' ? currentLeg(bnLegQuotes.get(evt.leg1.symbol) ?? null, fallbackAt) : (hlLegQuotes.get(evt.leg1.symbol) ?? null);
+      const leg2 = evt.leg2.venue === 'binance' ? currentLeg(bnLegQuotes.get(evt.leg2.symbol) ?? null, fallbackAt) : (hlLegQuotes.get(evt.leg2.symbol) ?? null);
       const err1 = evt.leg1.venue === 'binance' ? bnErrors.get(evt.leg1.symbol) : hlErrors.get(evt.leg1.symbol);
       const err2 = evt.leg2.venue === 'binance' ? bnErrors.get(evt.leg2.symbol) : hlErrors.get(evt.leg2.symbol);
       const err = [err1, err2].filter(Boolean).join('；') || null;
@@ -487,6 +489,11 @@ export function createExDivMarketFeed(options: ExDivMarketFeedOptions = {}): ExD
     return out;
   }
 
+  function currentLeg(leg: ExDivLegQuote | null, at: number) {
+    if (!leg || currentFundingInterval(leg, at) === leg.fundingIntervalHours) return leg;
+    return { ...leg, fundingIntervalHours: null };
+  }
+
   async function refreshEvents(
     events: readonly ExDivEvent[],
     signal: AbortSignal,
@@ -509,16 +516,20 @@ export function createExDivMarketFeed(options: ExDivMarketFeedOptions = {}): ExD
     getCachedQuote(eventId) {
       const cached = quoteCache.get(eventId);
       if (!cached) return null;
-      const limit = now() + FUTURE_CLOCK_TOLERANCE_MS;
+      const at = now();
+      const limit = at + FUTURE_CLOCK_TOLERANCE_MS;
       const future = cached.fetchedAt > limit
         || (cached.leg1 !== null && effectiveLegQuoteAt(cached.leg1) > limit)
         || (cached.leg2 !== null && effectiveLegQuoteAt(cached.leg2) > limit);
-      return future && !cached.stale ? { ...cached, stale: true } : cached;
+      const leg1 = currentLeg(cached.leg1, at), leg2 = currentLeg(cached.leg2, at);
+      return future || leg1 !== cached.leg1 || leg2 !== cached.leg2
+        ? { ...cached, leg1, leg2, stale: cached.stale || future } : cached;
     },
     getCachedBinanceQuote(symbol) {
       const cached = bnSymbolCache.get(symbol);
       if (!cached) return null;
-      return effectiveLegQuoteAt(cached) > now() + FUTURE_CLOCK_TOLERANCE_MS ? null : cached;
+      const at = now();
+      return effectiveLegQuoteAt(cached) > at + FUTURE_CLOCK_TOLERANCE_MS ? null : currentLeg(cached, at);
     },
     async resolveHlXyzAsset(coin, signal) {
       const meta = await loadHlXyzMeta(signal);

@@ -14,7 +14,7 @@ import type { ExDivAccountsManager } from './accounts.ts';
 import { autoEntryTerms, computeNyCutoffUtcMs, normalizeExemptSymbols, nyseMarketCloseInfo, parseEventInput } from './calendar.ts';
 import { formatHlPrice, formatHlSize, generateHlCloid, type HlXyzClient } from './hl-xyz-client.ts';
 import {
-  computeKoruMonitorView, createKoruHoldingsFetcher, evaluateKoruMonitorAlerts,
+  computeKoruMonitorView, createKoruHoldingsFetcher, evaluateKoruMonitorAlerts, koruFundingMetrics,
   isValidKoruHoldingsSnapshot, KORU_EVENT_ID, KORU_EX_DATE,
 } from './koru-monitor.ts';
 import { requireHlSizeDecimals, type ExDivMarketFeed } from './market-feed.ts';
@@ -3228,6 +3228,12 @@ function buildEngine(options: ExDivEngineOptions, bridge?: CrossBridge) {
     }
   }
 
+  function fundingPauseReason(cost: number | null, threshold: number): string | null {
+    if (threshold <= 0) return null;
+    if (cost === null || !Number.isFinite(cost)) return '资金费周期或费率缺失、无效或过期，无法核实日化合成资金费成本';
+    return cost >= threshold ? `日化合成资金费成本 ${cost.toFixed(1)} bp 达到暂停加多阈值 ${threshold} bp` : null;
+  }
+
   async function runRebalanceSlices(params: {
     source: 'auto' | 'manual';
     pos: ExDivPosition;
@@ -3240,6 +3246,7 @@ function buildEngine(options: ExDivEngineOptions, bridge?: CrossBridge) {
     koruIndexPrice: number;
     ewyIndexPrice: number;
     initialEwyQuote: ExDivLegQuote;
+    initialKoruQuote?: ExDivLegQuote;
     quoteValidUntil: number;
     previewExpiresAt?: number;
     positionCheck: KoruPositionCheck;
@@ -3386,7 +3393,10 @@ function buildEngine(options: ExDivEngineOptions, bridge?: CrossBridge) {
     }
 
     const rebalanceStart = job.rebalanceStart!;
-    const rebalanceSliceBlockReason = (slice: number, sliceQuoteValidUntil: number): string | null => {
+    const guardFunding = source === 'auto' && !reduceOnly && config.pauseAddAboveDailyFundingBp > 0;
+    let currentKoruQuote = params.initialKoruQuote ?? null;
+    let currentEwyQuote = initialEwyQuote;
+    const rebalanceSliceBlockReason = (slice: number, sliceQuoteValidUntil: number | null): string | null => {
       if (signal.aborted) return '收到停机或取消信号，停止后续拆单';
       const curSettings = store.getSettings();
       const curConfig = store.getKoruRebalanceConfig();
@@ -3403,15 +3413,20 @@ function buildEngine(options: ExDivEngineOptions, bridge?: CrossBridge) {
       if (slice === 1 && previewExpiresAt !== undefined && at >= previewExpiresAt) {
         return '调仓预览已过期，停止发单';
       }
-      if (at > sliceQuoteValidUntil) {
+      if (sliceQuoteValidUntil === null) return null; // 刷新前只查运行状态和授权
+      if (!(at <= sliceQuoteValidUntil)) {
         return `第 ${slice} 笔 EWYUSDT 盘口行情已过期，停止后续拆单`;
+      }
+      if (guardFunding) {
+        const funding = koruFundingMetrics(currentKoruQuote, currentEwyQuote, at);
+        const reason = fundingPauseReason(funding.dailySyntheticFundingCostBp, config.pauseAddAboveDailyFundingBp);
+        if (reason) return `第 ${slice} 笔${reason}，停止后续加多拆单`;
       }
       return null;
     };
 
     try {
       let filledSoFar = '0';
-      let currentEwyQuote = initialEwyQuote;
       let stoppedReason: string | null = null;
       let marginStopped = false;
       let latestAvailMargin: number | null = positionCheck.availableMarginUsd;
@@ -3428,18 +3443,25 @@ function buildEngine(options: ExDivEngineOptions, bridge?: CrossBridge) {
             break;
           }
         } else {
-          const preRefreshBlock = rebalanceSliceBlockReason(slice, Number.POSITIVE_INFINITY);
+          const preRefreshBlock = rebalanceSliceBlockReason(slice, null);
           if (preRefreshBlock) {
             stoppedReason = preRefreshBlock;
             break;
           }
           try {
-            if (feed.fetchBinanceQuote) {
+            if (!guardFunding && feed.fetchBinanceQuote) {
               currentEwyQuote = await feed.fetchBinanceQuote('EWYUSDT', signal);
             } else {
               const refreshed = await feed.fetchEventQuote(event, signal);
               if (!refreshed.leg2 || refreshed.leg2.symbol !== 'EWYUSDT') {
                 throw new Error(refreshed.error ?? 'EWYUSDT 盘口缺失');
+              }
+              if (guardFunding) {
+                if (refreshed.stale || refreshed.error || refreshed.leg1?.symbol !== 'KORUUSDT'
+                  || refreshed.leg1.venue !== 'binance' || refreshed.leg2.venue !== 'binance') {
+                  throw new Error(refreshed.error ?? '无法核实双腿资金费');
+                }
+                currentKoruQuote = refreshed.leg1;
               }
               currentEwyQuote = refreshed.leg2;
             }
@@ -3451,6 +3473,14 @@ function buildEngine(options: ExDivEngineOptions, bridge?: CrossBridge) {
           const curEwyAt = effectiveLegQuoteAt(currentEwyQuote);
           const curNow = now();
           sliceQuoteValidUntil = curEwyAt + curSettings.maxQuoteAgeMs;
+          if (guardFunding && currentKoruQuote) {
+            const koruAt = effectiveLegQuoteAt(currentKoruQuote);
+            sliceQuoteValidUntil = Math.min(sliceQuoteValidUntil, koruAt + curSettings.maxQuoteAgeMs);
+            if (koruAt > curNow + 5_000) {
+              stoppedReason = `第 ${slice} 笔 KORUUSDT 时间超前，停止后续拆单`;
+              break;
+            }
+          }
           if (curNow > sliceQuoteValidUntil || curNow - curEwyAt < -5_000 || !(currentEwyQuote.bid > 0) || !(currentEwyQuote.ask >= currentEwyQuote.bid)) {
             stoppedReason = `第 ${slice} 笔 EWYUSDT 盘口已过期、时间超前或倒挂，停止后续拆单`;
             break;
@@ -3845,18 +3875,15 @@ function buildEngine(options: ExDivEngineOptions, bridge?: CrossBridge) {
       availableMarginUsd = await readAvailableMarginForAdd(signal);
     } else {
       // 涨市加多：贴水/资金费仅警示；可用保证金与 EWY 名义上限为硬拦
-      const koruView = buildKoruMonitorView(settings, store.listActivePositions(), t, { koruQuote: koruQ, ewyQuote: ewyQ });
+      const koruView = buildKoruMonitorView(settings, store.listActivePositions(), now(), { koruQuote: koruQ, ewyQuote: ewyQ });
       if (config.pauseAddAboveDiscountRealizedPct > 0
         && !koruView.holdingsStale
         && koruView.market.discountRealizedPct !== null
         && koruView.market.discountRealizedPct >= config.pauseAddAboveDiscountRealizedPct) {
         warnings.push(`警示：当前贴水已兑现 ${koruView.market.discountRealizedPct.toFixed(1)}%（≥ 自动暂停阈值 ${config.pauseAddAboveDiscountRealizedPct}%），请评估是否改为止盈减空 KORU`);
       }
-      if (config.pauseAddAboveDailyFundingBp > 0
-        && koruView.market.dailySyntheticFundingCostBp !== null
-        && koruView.market.dailySyntheticFundingCostBp >= config.pauseAddAboveDailyFundingBp) {
-        warnings.push(`警示：日化合成资金费成本 ${koruView.market.dailySyntheticFundingCostBp.toFixed(1)} bp（≥ 自动暂停阈值 ${config.pauseAddAboveDailyFundingBp} bp），继续加多将放大资金费损耗`);
-      }
+      const fundingWarning = fundingPauseReason(koruView.market.dailySyntheticFundingCostBp, config.pauseAddAboveDailyFundingBp);
+      if (fundingWarning) warnings.push(`警示：${fundingWarning}，请核对资金费后再加多`);
       availableMarginUsd = await readAvailableMarginForAdd(signal);
       if (availableMarginUsd === null) {
         throw new ContractError(409, 'insufficient_margin', '无法读取币安可用保证金余额，按安全底线拒绝加多 EWY');
@@ -4350,7 +4377,7 @@ function buildEngine(options: ExDivEngineOptions, bridge?: CrossBridge) {
           }
         } else {
           // 加多三道硬护栏
-          const koruView = buildKoruMonitorView(settings, store.listActivePositions(), qt, { koruQuote: koruQ, ewyQuote: ewyQ });
+          const koruView = buildKoruMonitorView(settings, store.listActivePositions(), now(), { koruQuote: koruQ, ewyQuote: ewyQ });
           if (config.pauseAddAboveDiscountRealizedPct > 0
             && !koruView.holdingsStale
             && koruView.market.discountRealizedPct !== null
@@ -4361,15 +4388,8 @@ function buildEngine(options: ExDivEngineOptions, bridge?: CrossBridge) {
               null,
             );
           }
-          if (config.pauseAddAboveDailyFundingBp > 0
-            && koruView.market.dailySyntheticFundingCostBp !== null
-            && koruView.market.dailySyntheticFundingCostBp >= config.pauseAddAboveDailyFundingBp) {
-            return recordGuardrailBlock(
-              'blocked_funding',
-              `日化合成资金费成本 ${koruView.market.dailySyntheticFundingCostBp.toFixed(1)} bp 达到暂停加多阈值 ${config.pauseAddAboveDailyFundingBp} bp`,
-              null,
-            );
-          }
+          const fundingBlock = fundingPauseReason(koruView.market.dailySyntheticFundingCostBp, config.pauseAddAboveDailyFundingBp);
+          if (fundingBlock) return recordGuardrailBlock('blocked_funding', fundingBlock, null);
           availableMarginUsd = await readAvailableMarginForAdd(signal);
           if (availableMarginUsd === null || availableMarginUsd < config.minAvailableMarginUsd) {
             const msg = availableMarginUsd === null
@@ -4426,6 +4446,7 @@ function buildEngine(options: ExDivEngineOptions, bridge?: CrossBridge) {
             koruIndexPrice: koruIdx,
             ewyIndexPrice: ewyIdx,
             initialEwyQuote: ewyQ,
+            initialKoruQuote: koruQ,
             quoteValidUntil,
             positionCheck: { ...remoteCheck.check, availableMarginUsd },
             requestId: randomUUID(),
@@ -4792,11 +4813,15 @@ function buildEngine(options: ExDivEngineOptions, bridge?: CrossBridge) {
           // 叠加交易所实仓（严格 <= step/2 绝对容差，禁用百分比容差）与零挂单校验；确认无冲突后方可收敛为 canceled。
           const boundedNotFoundVerifiedIds = new Set<string>();
           const stillUncertain = relatedJob.legs.filter(l => l.status === 'uncertain' || l.status === 'submitted');
+          // L084：只减意图和实际子单须一致。两次独占检查共用原任务的动作，不能按核单入口一律放宽。
+          const reduction = relatedJob.action === 'close' || (relatedJob.action === 'rebalance'
+            && relatedJob.rebalanceStart?.side === 'short' && pos.leg2Side === 'long');
+          const recoveryAction = reduction && relatedJob.legs.every(l => l.reduceOnly === true) ? 'close' : 'open';
           const checkTime = now();
           if (pos.mode === 'live' && stillUncertain.length > 0 && stillUncertain.every(l => isBoundedNotFoundLeg(l, relatedJob, checkTime))) {
             const ownJobSet = new Set([relatedJob.id]);
             if (relatedJob.action === 'rebalance' && relatedJob.rebalanceStart
-              && !checkExclusiveBinancePosition(pos, ownJobSet, 'open') && binance.readAccountSnapshot) {
+              && !checkExclusiveBinancePosition(pos, ownJobSet, recoveryAction) && binance.readAccountSnapshot) {
               const [step1, step2] = await Promise.all([
                 resolveBinanceStepSize(pos.leg1Symbol, signal),
                 resolveBinanceStepSize(pos.leg2Symbol, signal),
@@ -4814,7 +4839,7 @@ function buildEngine(options: ExDivEngineOptions, bridge?: CrossBridge) {
                 for (const l of stillUncertain) boundedNotFoundVerifiedIds.add(l.id);
               }
             } else if (relatedJob.action !== 'rebalance' && pos.leg1Venue === 'binance' && pos.leg2Venue === 'binance'
-              && !checkExclusiveBinancePosition(pos, ownJobSet, 'open') && binance.readAccountSnapshot) {
+              && !checkExclusiveBinancePosition(pos, ownJobSet, recoveryAction) && binance.readAccountSnapshot) {
               const resolved = resolveBn();
               const storedBnKey = store.getAccountKey('binance');
               if (resolved && (storedBnKey === null || resolved.key === storedBnKey)) {
@@ -4940,7 +4965,7 @@ function buildEngine(options: ExDivEngineOptions, bridge?: CrossBridge) {
             const t = now();
             if (boundedNotFoundVerifiedIds.size > 0) {
               const ownJobSet = new Set([relatedJob.id]);
-              const bnOverlap = usesBn && checkExclusiveBinancePosition(latestPos, ownJobSet, 'open') !== null;
+              const bnOverlap = usesBn && checkExclusiveBinancePosition(latestPos, ownJobSet, recoveryAction) !== null;
               const hlOverlap = usesHl && hasHlSymbolOverlap(latestPos, ownJobSet);
               if (bnOverlap || hlOverlap) {
                 boundedNotFoundVerifiedIds.clear();

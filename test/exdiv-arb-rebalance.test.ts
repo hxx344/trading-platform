@@ -372,6 +372,7 @@ function makeRebalanceHarness(t: TestContext, initNowMs = Date.UTC(2026, 11, 16,
   return {
     get engine() { return engine; },
     get store() { return store; },
+    feed, now,
     quoteSpec,
     remoteState,
     api,
@@ -391,6 +392,167 @@ function makeRebalanceHarness(t: TestContext, initNowMs = Date.UTC(2026, 11, 16,
     },
   };
 }
+
+function fundingHarness(t: TestContext) {
+  const h = makeRebalanceHarness(t, Date.UTC(2026, 11, 16, 20, 31));
+  const http = { directory: null as unknown, attempts: 0, koruIndex: 6 };
+  const feed = createExDivMarketFeed({
+    now: h.now,
+    async fetchImpl(url) {
+      const { pathname, searchParams } = new URL(url);
+      const ewy = searchParams.get('symbol') === 'EWYUSDT';
+      const index = ewy ? 120 : http.koruIndex;
+      switch (pathname) {
+        case '/fapi/v1/exchangeInfo':
+          return Response.json({ symbols: ['KORUUSDT', 'EWYUSDT'].map(symbol => ({ symbol, filters: [
+            { filterType: 'LOT_SIZE', stepSize: '0.01', minQty: '0.01' },
+            { filterType: 'PRICE_FILTER', tickSize: '0.01' },
+          ] })) });
+        case '/fapi/v1/fundingInfo':
+          http.attempts++;
+          return http.directory === null ? new Response('err', { status: 503 }) : Response.json(http.directory);
+        case '/fapi/v1/depth':
+          return Response.json({ E: h.now() - 11, bids: [[index - 0.01, 100]], asks: [[index + 0.01, 100]] });
+        case '/fapi/v1/premiumIndex':
+          return Response.json({ time: h.now() - 7, indexPrice: index, markPrice: index, lastFundingRate: ewy ? '0.0005' : '0' });
+        case '/fapi/v1/ticker/24hr': return Response.json({ quoteVolume: '100000000' });
+        default: throw Error('unexpected ' + pathname);
+      }
+    },
+  });
+  Object.assign(h.feed, feed);
+  h.seedPosition();
+  h.updateConfig({ enabled: true, pauseAddAboveDailyFundingBp: 75, maxOrderNotionalUsd: 2000 });
+  const market = () => h.engine.stateView().koruMonitor!.market;
+  return { ...h, http, market, evaluate: () => h.engine.evaluateKoruAutoRebalance(signal) };
+}
+
+test('#267 冷启动 503 和非法周期不按 8h 放行，恢复后 4h 日化 90bp 超过 75bp', async t => {
+  const h = fundingHarness(t);
+  for (const bad of [null, 0, -1, 'bad', 1.5, 25]) {
+    h.http.directory = bad === null ? null : [{ symbol: 'EWYUSDT', fundingIntervalHours: bad }];
+    const blocked = await h.evaluate();
+    assert.equal(blocked.outcome, 'blocked_funding');
+    assert.match(blocked.message!, /资金费周期/);
+    assert.equal(h.market().quoteFresh, true);
+    assert.equal(h.market().syntheticFundingCostBp, 15);
+    assert.equal(h.market().dailySyntheticFundingCostBp, null);
+    const quote = h.feed.getCachedBinanceQuote!('EWYUSDT')!;
+    assert.equal(quote.fundingIntervalHours, null);
+    assert.equal(quote.bookReceivedAt, h.now() - 11);
+    assert.equal(quote.indexReceivedAt, h.now() - 7);
+    assert.equal(h.placed.length, 0);
+    h.advanceClock(61_000);
+  }
+  const preview = await h.engine.previewRebalance({}, signal);
+  assert(preview.warnings.some(w => w.includes('资金费周期')));
+  h.engine.evaluateKoruAlerts();
+  assert(!h.alerts.some(a => a.text.includes('合成资金费飙升')));
+  h.http.directory = [{ symbol: 'EWYUSDT', fundingIntervalHours: 4 }];
+  const expensive = await h.evaluate();
+  assert.equal(expensive.outcome, 'blocked_funding');
+  assert.equal(h.market().ewyFundingIntervalHours, 4);
+  assert.equal(h.market().koruFundingIntervalHours, 8);
+  assert.equal(h.market().dailySyntheticFundingCostBp, 90);
+  assert.match(expensive.message!, /90\.0 bp.*75 bp/);
+  h.engine.evaluateKoruAlerts();
+  assert(h.alerts.some(a => /合成资金费飙升.*日化净付 90\.0 bp/.test(a.text)));
+  assert.equal(h.placed.length, 0);
+  assert.equal(h.store.getKoruRebalanceState().lastAutoNyDate, null);
+});
+
+test('#267 有效空表为 8h，目录过期后持续失败拒绝加多，明确 8h 恢复为 45bp', async t => {
+  const h = fundingHarness(t);
+  h.http.directory = [];
+  const event = h.store.getEvent(KORU_EVENT_ID)!;
+  const sample = () => h.feed.refreshEvents([event], signal);
+  await sample();
+  assert.equal(h.market().dailySyntheticFundingCostBp, 45);
+  h.advanceClock(600_000 - 1000);
+  await sample();
+  assert.equal(h.http.attempts, 1);
+  h.advanceClock(1000);
+  assert.equal(h.market().quoteFresh, true);
+  assert.equal(h.market().dailySyntheticFundingCostBp, null);
+  assert.equal(h.feed.getCachedQuote(event.id)?.leg2?.fundingIntervalHours, null);
+  const pricing = h.engine.stateView().events.find(r => r.event.id === event.id)!.pricing;
+  assert.equal(pricing.executable, false);
+  assert(pricing.blockReasons.some(reason => reason.includes('资金费周期')));
+  h.http.directory = null;
+  for (let i = 0; i < 2; i++) {
+    assert.equal((await h.evaluate()).outcome, 'blocked_funding');
+    assert.equal(h.market().dailySyntheticFundingCostBp, null);
+    assert.equal(h.placed.length, 0);
+    h.advanceClock(61_000);
+  }
+  h.http.directory = [{ symbol: 'EWYUSDT', fundingIntervalHours: 8 }];
+  assert.equal((await h.evaluate()).outcome, 'completed');
+  assert.equal(h.market().dailySyntheticFundingCostBp, 45);
+  assert.equal(h.placed.length, 1);
+  assert.equal(h.placed[0]!.reduceOnly, false);
+});
+
+test('#267 核仓跨过目录有效期，保留新鲜盘口且零发单', async t => {
+  const h = fundingHarness(t);
+  h.http.directory = [];
+  await h.feed.fetchBinanceQuote!('EWYUSDT', signal);
+  h.advanceClock(599_500);
+  h.remoteState.onSnapshot = () => { h.advanceClock(500); };
+  assert.equal((await h.evaluate()).outcome, 'blocked_funding');
+  assert.equal(h.market().quoteFresh, true);
+  assert.equal(h.placed.length, 0);
+});
+
+test('#267 临发跨过周期目录有效期，beforeSend 拒绝本次加多', async t => {
+  const h = fundingHarness(t);
+  h.http.directory = [];
+  await h.feed.fetchBinanceQuote!('EWYUSDT', signal);
+  h.advanceClock(599_500);
+  let sent = 0;
+  const place = h.api.place;
+  h.api.place = async p => {
+    h.advanceClock(500);
+    try { p.beforeSend(); }
+    catch (err) {
+      return { status: 'rejected', filledQty: '0', avgPrice: null, remoteOrderId: null, error: (err as Error).message };
+    }
+    sent++;
+    return place(p);
+  };
+  const result = await h.evaluate();
+  assert.equal(result.outcome, 'failed');
+  assert.match(result.message!, /资金费周期/);
+  assert.equal(sent, 0);
+  assert.equal(h.remoteState.ewyLongQty, 140);
+});
+
+test('#267 第一笔加多成交后重新取双腿资金费，目录失效时停止后续拆单', async t => {
+  const h = fundingHarness(t);
+  h.updateConfig({ maxOrderNotionalUsd: 600, maxSlicesPerRound: 5 });
+  h.http.directory = [];
+  await h.feed.fetchBinanceQuote!('EWYUSDT', signal);
+  h.advanceClock(599_500);
+  const place = h.api.place;
+  h.api.place = async p => {
+    const receipt = await place(p);
+    h.advanceClock(500);
+    h.http.directory = null;
+    return receipt;
+  };
+  const result = await h.evaluate();
+  assert.equal(result.outcome, 'partial_stopped');
+  assert.match(result.message!, /第 2 笔资金费周期/);
+  assert.equal(h.placed.length, 1);
+  assert.equal(Number(result.position!.leg2Qty), h.remoteState.ewyLongQty);
+});
+
+test('#267 资金费目录不可用时仍可只减', async t => {
+  const h = fundingHarness(t);
+  h.http.koruIndex = 5;
+  assert.equal((await h.evaluate()).outcome, 'completed');
+  assert.equal(h.placed.length, 1);
+  assert.equal(h.placed[0]!.reduceOnly, true);
+});
 
 test('常规收盘窗、12/24 提前收盘窗触发自动加多；休市/窗外/过切价拦截；当日锁与全零成交有限重试', async t => {
   const h = makeRebalanceHarness(t);
@@ -2170,7 +2332,7 @@ test('P0-6: KORU/EWY 实盘加多严格接入 L205 配额仲裁（预览校验�
   assert.equal(quotaCalls.length, 0);
 });
 
-test('#48 P1-5 & P0-1: 无关模块 L205 故障豁免跌市减多与恢复路径（阻断涨市加多），且调仓查无收敛严格按 <= step/2', async t => {
+test('#274 / #48 P1-5 & P0-1: 无关模块 L205 故障豁免跌市减多与恢复路径（阻断涨市加多），且调仓查无收敛严格按 <= step/2', async t => {
   const dir = mkdtempSync(join(tmpdir(), 'tp-exdiv-reb-p15-'));
   let clock = Date.UTC(2026, 6, 15, 19, 45, 0); // 美东 15:45 交易日收盘窗内
   const store = openExDivStore(dir, () => clock);
@@ -2182,6 +2344,8 @@ test('#48 P1-5 & P0-1: 无关模块 L205 故障豁免跌市减多与恢复路径
   let remoteEwy = 200; // current = 20,000；koruIdx=5 -> target = 15,000（跌市减多）
   const externalActions: (string | undefined)[] = [];
   let placeMode: 'fill' | 'timeout' = 'fill';
+  let snapshots = 0;
+  let hasOrder = false;
 
   const makeQ = (sym: string, px: number): ExDivLegQuote => ({
     venue: 'binance', symbol: sym, bid: px - 0.05, ask: px + 0.05, mid: px, markPrice: px, indexPrice: px,
@@ -2220,6 +2384,7 @@ test('#48 P1-5 & P0-1: 无关模块 L205 故障豁免跌市减多与恢复路径
       return { status: 'uncertain', filledQty: '0', avgPrice: null, remoteOrderId: null, notFound: true, error: '-2013' };
     },
     async readAccountSnapshot() {
+      snapshots++;
       return {
         venue: 'binance', accountId: OIL_BINDING.accountId,
         positionModes: { KORUUSDT: 'one-way', EWYUSDT: 'one-way' },
@@ -2227,7 +2392,7 @@ test('#48 P1-5 & P0-1: 无关模块 L205 故障豁免跌市减多与恢复路径
           { symbol: 'KORUUSDT', side: 'short', quantity: String(remoteKoru) },
           { symbol: 'EWYUSDT', side: 'long', quantity: String(remoteEwy) },
         ],
-        openOrders: [], receivedAt: clock,
+        openOrders: hasOrder ? [{ symbol: 'EWYUSDT', clientOrderId: 'pending', remoteId: '1' }] : [], receivedAt: clock,
       };
     },
     async readAccountBalance() {
@@ -2312,7 +2477,28 @@ test('#48 P1-5 & P0-1: 无关模块 L205 故障豁免跌市减多与恢复路径
   clock += 30_000;
   await engine.reconcilePosition(posId, 'p01-reb-rec-2', 's1', signal);
   clock += 100_000;
+  externalActions.length = 0;
+  snapshots = 0;
   const rebRec3 = await engine.reconcilePosition(posId, 'p01-reb-rec-3', 's1', signal);
+  assert.deepEqual(externalActions, ['close']);
+  assert.equal(snapshots, 1, '确实进入核仓，不能被无关模块故障提前拦截');
   assert.equal(rebRec3.status, 'attention', '调仓查无收敛禁止使用 2% 百分比容差抹除 1% 真成交');
   assert.equal(store.getJob(attnReb.job.id)?.legs[0]?.status, 'uncertain');
+  clock += 6_000;
+  remoteEwy = 999.9949;
+  assert.equal((await engine.reconcilePosition(posId, 'p01-reb-over', 's1', signal)).status, 'attention');
+  clock += 6_000;
+  remoteEwy = 999.995;
+  hasOrder = true;
+  assert.equal((await engine.reconcilePosition(posId, 'p01-reb-order', 's1', signal)).status, 'attention');
+  assert.equal(store.getJob(attnReb.job.id)?.legs[0]?.status, 'uncertain');
+  clock += 6_000;
+  hasOrder = false;
+  externalActions.length = 0;
+  const recovered = await engine.reconcilePosition(posId, 'p01-reb-half', 's1', signal);
+  assert.equal(snapshots, 4);
+  assert.deepEqual(externalActions, ['close', 'close']);
+  assert.equal(recovered.status, 'open');
+  assert.equal(recovered.leg2Qty, '1000');
+  assert.equal(store.getJob(attnReb.job.id)?.legs[0]?.status, 'canceled');
 });

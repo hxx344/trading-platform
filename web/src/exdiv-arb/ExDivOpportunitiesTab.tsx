@@ -306,7 +306,7 @@ export function ExDivOpportunitiesTab({
                         )}
                       </td>
                       <td className="exdiv-mono-cell">
-                        {fresh ? <>
+                        {fresh && !pricing.warnings.includes('funding_interval_unknown') ? <>
                           <div>毛除息 {formatBp(pricing.grossDividendLeg1Bp)}</div>
                           <div className="muted">
                             基差 {pricing.entryBasisBp.toFixed(1)} · 费 {pricing.feeCostLeg1Bp.toFixed(1)} · 滑 {pricing.slippageCostLeg1Bp.toFixed(1)} · {formatFundingNet(pricing.fundingCostLeg1Bp)} bp（计划窗口 {settleHint}）

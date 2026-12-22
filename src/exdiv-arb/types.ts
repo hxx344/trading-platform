@@ -101,7 +101,10 @@ export interface ExDivLegQuote {
   indexPrice?: number | null;
   /** Binance 为单期资金费率（通常 8h，偶见 4h）；HL 为 1h 资金费率。小数形式，如 -0.0005 表示 -5 bp。 */
   fundingRate: number;
-  fundingIntervalHours: number;
+  /** 仅成功读取有效目录后才有周期。缺失时仍保留单期费率和盘口。 */
+  fundingIntervalHours: number | null;
+  /** Binance 周期目录有效期的保守起点，独立于盘口和 premiumIndex。 */
+  fundingIntervalAt?: number;
   nextFundingTimeMs: number | null;
   volume24hUsd: number | null;
   openInterestUsd: number | null;
@@ -142,6 +145,16 @@ export function effectiveLegQuoteAt(
   return earliest;
 }
 
+export const EXDIV_CATALOG_TTL_MS = 10 * 60_000;
+
+export function currentFundingInterval(quote: ExDivLegQuote | null | undefined, at: number): number | null {
+  if (!quote) return null;
+  const { fundingIntervalHours: hours, fundingIntervalAt: sampled } = quote;
+  if (hours === null || !Number.isInteger(hours) || hours < 1 || hours > 24) return null;
+  if (sampled !== undefined && !(sampled <= at && at - sampled < EXDIV_CATALOG_TTL_MS)) return null;
+  return hours;
+}
+
 export interface PendingExDivAlertHandoff {
   deliveryKey: string;
   category: 'exdiv-arb-fault' | 'exdiv-arb-progress';
@@ -163,6 +176,7 @@ export interface ExDivEventQuote {
 }
 
 export type ExDivWarningCode =
+  | 'funding_interval_unknown'
   | 'quote_missing'
   | 'quote_stale'
   | 'exemption_unverified'

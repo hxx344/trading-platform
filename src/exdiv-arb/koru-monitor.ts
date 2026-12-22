@@ -4,7 +4,7 @@ import { anySignal } from '../any-signal.mjs';
 import type { FetchLike } from '../live/http.ts';
 import { computeNyCutoffUtcMs, nyseMarketCloseInfo } from './calendar.ts';
 import {
-  effectiveLegQuoteAt,
+  currentFundingInterval, effectiveLegQuoteAt,
   sanitizeErrorText,
   type ExDivLegQuote,
   type ExDivMode,
@@ -505,6 +505,25 @@ function validPositive(v: number | null | undefined): number | null {
   return typeof v === 'number' && Number.isFinite(v) && v > 0 ? v : null;
 }
 
+export function koruFundingMetrics(koruQuote: ExDivLegQuote | null, ewyQuote: ExDivLegQuote | null, nowMs: number) {
+  const koruFundingRate = koruQuote && Number.isFinite(koruQuote.fundingRate) ? koruQuote.fundingRate : null;
+  const koruFundingIntervalHours = currentFundingInterval(koruQuote, nowMs);
+  const ewyFundingRate = ewyQuote && Number.isFinite(ewyQuote.fundingRate) ? ewyQuote.fundingRate : null;
+  const ewyFundingIntervalHours = currentFundingInterval(ewyQuote, nowMs);
+  const syntheticFundingCostBp = koruFundingRate !== null && ewyFundingRate !== null
+    ? round2((-koruFundingRate + 3 * ewyFundingRate) * 10_000)
+    : null;
+  const dailySyntheticFundingCostBp = koruFundingRate !== null && koruFundingIntervalHours !== null
+    && ewyFundingRate !== null && ewyFundingIntervalHours !== null
+    ? round2(
+      (-koruFundingRate * 10_000) * (24 / koruFundingIntervalHours)
+      + (3 * ewyFundingRate * 10_000) * (24 / ewyFundingIntervalHours),
+    )
+    : null;
+  return { koruFundingRate, koruFundingIntervalHours, ewyFundingRate, ewyFundingIntervalHours,
+    syntheticFundingCostBp, dailySyntheticFundingCostBp };
+}
+
 export function computeKoruMonitorView(params: ComputeKoruMonitorViewParams): KoruMonitorView {
   const {
     holdings,
@@ -587,22 +606,6 @@ export function computeKoruMonitorView(params: ComputeKoruMonitorViewParams): Ko
     ? round2(Math.max(0, (-rawBasisBp / rawConservativeYieldBp) * 100))
     : null;
 
-  const koruFundingRate = koruQuote && Number.isFinite(koruQuote.fundingRate) ? koruQuote.fundingRate : null;
-  const koruFundingIntervalHours = koruQuote && koruQuote.fundingIntervalHours > 0 ? koruQuote.fundingIntervalHours : null;
-  const ewyFundingRate = ewyQuote && Number.isFinite(ewyQuote.fundingRate) ? ewyQuote.fundingRate : null;
-  const ewyFundingIntervalHours = ewyQuote && ewyQuote.fundingIntervalHours > 0 ? ewyQuote.fundingIntervalHours : null;
-
-  const syntheticFundingCostBp = koruFundingRate !== null && ewyFundingRate !== null
-    ? round2((-koruFundingRate + 3 * ewyFundingRate) * 10_000)
-    : null;
-  const dailySyntheticFundingCostBp = koruFundingRate !== null && koruFundingIntervalHours !== null
-    && ewyFundingRate !== null && ewyFundingIntervalHours !== null
-    ? round2(
-      (-koruFundingRate * 10_000) * (24 / koruFundingIntervalHours)
-      + (3 * ewyFundingRate * 10_000) * (24 / ewyFundingIntervalHours),
-    )
-    : null;
-
   const quoteReceivedAt = koruAt !== null && ewyAt !== null
     ? Math.min(koruAt, ewyAt)
     : koruAt ?? ewyAt ?? null;
@@ -615,12 +618,7 @@ export function computeKoruMonitorView(params: ComputeKoruMonitorViewParams): Ko
     ewyIndexPrice,
     koruBasisBp,
     discountRealizedPct,
-    koruFundingRate,
-    koruFundingIntervalHours,
-    ewyFundingRate,
-    ewyFundingIntervalHours,
-    syntheticFundingCostBp,
-    dailySyntheticFundingCostBp,
+    ...koruFundingMetrics(koruQuote, ewyQuote, nowMs),
     quoteReceivedAt,
   };
 

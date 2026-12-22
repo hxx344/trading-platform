@@ -28,6 +28,7 @@ export const PATH_SHORT_LABELS: Record<ExDivPath, string> = {
 };
 
 export const WARNING_LABELS: Record<ExDivWarningCode, string> = {
+  funding_interval_unknown: '资金费周期未知',
   quote_missing: '行情缺失',
   quote_stale: '行情过期',
   exemption_unverified: '豁免未核实',
@@ -143,10 +144,13 @@ export function formatKoruFundingSummary(market: KoruMarketMetrics): {
 } {
   const p = market.syntheticFundingCostBp;
   const d = market.dailySyntheticFundingCostBp;
-  if (p === null || d === null || !Number.isFinite(p) || !Number.isFinite(d)) {
+  if (p === null || !Number.isFinite(p)) {
     return { periodText: '单期 —', dailyText: '日化 —', tone: 'muted' };
   }
   const dir = (v: number) => (Math.abs(v) < 0.05 ? '0.0 bp' : `${v > 0 ? '净付' : '净收'} ${Math.abs(v).toFixed(1)} bp`);
+  if (d === null || !Number.isFinite(d)) {
+    return { periodText: `单期 ${dir(p)}`, dailyText: '日化未知（周期待核）', tone: p >= 25 ? 'danger' : 'warn' };
+  }
   const tone = p >= 25 || d >= 75 ? 'danger' : p > 0 || d > 0 ? 'warn' : 'ok';
   return {
     periodText: `单期 ${dir(p)}`,
@@ -209,12 +213,13 @@ export function formatCutoffUtc8(utcMs: number): string {
 }
 
 /** 单腿资金费方向：多头付正费率、收负费率；空头收正费率、付负费率（与 pricing.ts 一致）。 */
-export function formatFundingFlow(side: ExDivSide, fundingRate: number, intervalHours: number): string {
+export function formatFundingFlow(side: ExDivSide, fundingRate: number, intervalHours: number | null): string {
   const bp = fundingRate * 10_000;
   const sideLabel = side === 'short' ? '空单' : '多单';
-  if (!Number.isFinite(bp) || Math.abs(bp) < 0.05) return `${sideLabel}不收不付（费率 0.0 bp/${intervalHours}h）`;
+  const interval = intervalHours === null ? '期，周期未知' : `${intervalHours}h`;
+  if (!Number.isFinite(bp) || Math.abs(bp) < 0.05) return `${sideLabel}不收不付（费率 0.0 bp/${interval}）`;
   const receive = side === 'short' ? bp > 0 : bp < 0;
-  return `${sideLabel}${receive ? '收' : '付'} ${Math.abs(bp).toFixed(1)} bp/${intervalHours}h（费率 ${bp > 0 ? '+' : ''}${bp.toFixed(1)}）`;
+  return `${sideLabel}${receive ? '收' : '付'} ${Math.abs(bp).toFixed(1)} bp/${interval}（费率 ${bp > 0 ? '+' : ''}${bp.toFixed(1)}）`;
 }
 
 /** 持仓期资金费净额：正值为支出（付），负值为净收入（收）。 */

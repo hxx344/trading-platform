@@ -2869,7 +2869,7 @@ test('P1-17: MarketFeed 空目录不缓存、fundingInfo 失败保旧并重试�
   // 2. fundingInfo 首次失败不缓存空表 10 分钟；恢复后下轮立即重试拿到 4h 周期
   const beforeQ1Calls = fundingInfoCalls;
   const q1 = await feed.fetchBinanceQuote!('AAAUSDT', signal);
-  assert.equal(q1.fundingIntervalHours, 8);
+  assert.equal(q1.fundingIntervalHours, null);
   assert.equal(fundingInfoCalls, beforeQ1Calls + 1);
   fundingInfoFail = false;
   clock += 1_000;
@@ -3210,12 +3210,48 @@ test('#48 P0-2: HlXyzClient 畸形体/非数组 clearinghouse 必抛错，reconc
   assert.equal(ok.status, 'open');
 });
 
-test('#48 P0-3: reconcilePosition 异步查仓期间发生 L205 冲突、持仓变更或凭据变更，提交事务内必拦截绝不误收敛', async t => {
+test('#274 开仓原号连续查无时仍按 open 拦截无关模块故障，不能仅凭零仓收敛', async t => {
+  const h = liveHarness(t);
+  h.api.fill = async () => h.missing;
+  h.api.query = async () => ({ ...h.missing, notFound: true });
+  const pos = await h.open();
+  assert.equal(pos.status, 'attention');
+  let clock = pos.updatedAt + 30_000;
+  const actions: (string | undefined)[] = [];
+  let snapshots = 0;
+  const engine = createExDivEngine({
+    store: h.store, feed: h.feed, accounts: h.accounts, hlClient: h.hlClient, now: () => clock,
+    binanceAdapter: {
+      async placeIoc() { assert.fail('核单不重发'); },
+      queryOrder: p => h.api.query(p.clientOrderId),
+      async readAccountSnapshot() {
+        snapshots++;
+        return { venue: 'binance', accountId: OIL_BINDING.accountId, positions: [], openOrders: [], positionModes: {}, receivedAt: clock };
+      },
+    },
+    externalOilConflicts: (_, action) => {
+      actions.push(action);
+      return action === 'open' ? ['unrelated provider error'] : [];
+    },
+  });
+  await engine.reconcilePosition(pos.id, 'open-missing-2', 's1', signal);
+  clock += 100_000;
+  const held = await engine.reconcilePosition(pos.id, 'open-missing-3', 's1', signal);
+  assert.equal(held.status, 'attention');
+  assert.deepEqual(actions, ['open']);
+  assert.equal(snapshots, 0);
+  assert.equal(h.store.findLatestJobForPosition(pos.id)?.legs[0]?.status, 'uncertain');
+});
+
+test('#274 / #48 P0-3: 平仓核单豁免无关故障，L205 同户冲突、持仓或凭据变更仍阻断事务', async t => {
   const h = liveHarness(t);
   let clock = Date.UTC(2026, 11, 28, 22, 0, 0);
   h.setClock(clock);
   let externalConflict: string[] = [];
   let onSnapshotRead: (() => void) | null = null;
+  let unrelatedError = false;
+  const gates: (string | undefined)[] = [];
+  let snapshots = 0;
   const binance2: ExDivBinanceAdapter = {
     placeIoc: async p => {
       h.placed.push(p);
@@ -3223,6 +3259,7 @@ test('#48 P0-3: reconcilePosition 异步查仓期间发生 L205 冲突、持仓�
     },
     queryOrder: async p => await h.api.query(p.clientOrderId),
     readAccountSnapshot: async () => {
+      snapshots++;
       onSnapshotRead?.();
       return {
         venue: 'binance',
@@ -3240,7 +3277,10 @@ test('#48 P0-3: reconcilePosition 异步查仓期间发生 L205 冲突、持仓�
   const engine2 = createExDivEngine({
     store: h.store, feed: h.feed, accounts: h.accounts, hlClient: h.hlClient,
     binanceAdapter: binance2, now: () => clock,
-    externalOilConflicts: () => externalConflict,
+    externalOilConflicts: (_, action) => {
+      gates.push(action);
+      return unrelatedError && action !== 'close' ? ['unrelated provider error'] : externalConflict;
+    },
   });
 
   const pOpen = await engine2.previewOpen({ eventId: liveEvent.id, notionalLeg1Usd: 250 }, signal);
@@ -3257,11 +3297,24 @@ test('#48 P0-3: reconcilePosition 异步查仓期间发生 L205 冲突、持仓�
   await engine2.reconcilePosition(opened.position.id, 'p03-rec-2', 's1', signal);
   clock += 100_000;
   h.setClock(clock);
+  unrelatedError = true;
+  externalConflict = ['oil 占用 AAAUSDT'];
+  gates.length = 0;
+  snapshots = 0;
+  const alreadyBusy = await engine2.reconcilePosition(opened.position.id, 'p03-rec-busy', 's1', signal);
+  assert.equal(alreadyBusy.status, 'attention');
+  assert.deepEqual(gates, ['close']);
+  assert.equal(snapshots, 0);
+  externalConflict = [];
+  gates.length = 0;
+  clock += 6_000;
 
   // Case 1: 异步查仓返回前其他模块通过 L205 占用同合约 -> 提交事务清空 boundedNotFoundVerifiedIds，保持 attention
   onSnapshotRead = () => { externalConflict = ['oil 占用 AAAUSDT']; };
   const blockedL205 = await engine2.reconcilePosition(opened.position.id, 'p03-rec-l205', 's1', signal);
   assert.equal(blockedL205.status, 'attention');
+  assert.equal(snapshots, 1);
+  assert.deepEqual(gates, ['close', 'close']);
   assert.equal(h.store.getJob(attn.job.id)?.legs[0]?.status, 'uncertain');
   externalConflict = [];
 
@@ -3288,6 +3341,13 @@ test('#48 P0-3: reconcilePosition 异步查仓期间发生 L205 冲突、持仓�
   h.credentials.apiKey = origKey;
   onSnapshotRead = null;
   assert.equal(h.store.getJob(attn.job.id)?.legs[0]?.status, 'uncertain');
+  clock += 6_000;
+  gates.length = 0;
+  const restored = await engine2.reconcilePosition(opened.position.id, 'p03-rec-ok', 's1', signal);
+  assert.equal(restored.status, 'open');
+  assert.deepEqual(gates, ['close', 'close']);
+  assert.equal(h.store.getJob(attn.job.id)?.legs[0]?.status, 'canceled');
+  assert.equal(h.placed.length, 3);
 });
 
 test('#48 P1-6: 正式服务在远端异常或无冲突时均禁止原生实盘，不触发远端请求', async t => {

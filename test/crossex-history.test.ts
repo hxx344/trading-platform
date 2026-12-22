@@ -111,6 +111,27 @@ test('同一任务的 Gate Maker 与对侧独立原号补齐按完整批次计�
   }
 });
 
+test('无订单号的同名逐笔按合约归属，其他合约的多单回退不吞手续费', () => {
+  const shared = { venue: 'GATE', side: 'BUY', text: 'web', feeCoin: 'USDT' } as const;
+  const a = makeOrder({ ...shared, id: '1', fee: '0.01' });
+  const b = makeOrder({ ...shared, id: '2', fee: '0.01' });
+  const koru = makeTrade({ ...shared, id: '44', fee: '0.01' });
+  const ewy = makeTrade({ ...shared, id: '44', symbol: 'GATE_FUTURE_EWY_USDT', fee: '0.03' });
+  for (const fills of [[koru, ewy], [ewy, koru]]) {
+    for (const orders of [[a, b], [a]]) {
+      const result = analyzeCrossExHistory(orders, fills);
+      assert.equal(result.unmatched.length, orders.length + 1);
+      assert.equal(result.unmatched.find(l => l.symbol === ewy.symbol)?.fee.byCoin.USDT, '0.03');
+      assert.equal(result.summary.allFees.byCoin.USDT, orders.length === 2 ? '0.05' : '0.04');
+      assert.equal(result.summary.allFees.complete, true);
+    }
+    const scoped = analyzeCrossExHistory([{ ...a, fee: undefined }, { ...b, symbol: ewy.symbol, fee: undefined }], fills);
+    assert.equal(scoped.orderFees.get(a.id)?.byCoin.USDT, '0.01');
+    assert.equal(scoped.orderFees.get(b.id)?.byCoin.USDT, '0.03');
+    assert.equal(scoped.summary.allFees.complete, true);
+  }
+});
+
 test('同场所不同合约的同号匿名成交不互相覆盖，挂单只影响本合约', () => {
   const koru = makeTrade({ id: '44', venue: 'GATE', side: 'BUY', fee: '0.01', feeCoin: 'USDT' });
   const ewy = { ...koru, symbol: 'GATE_FUTURE_EWY_USDT', fee: '0.03' };

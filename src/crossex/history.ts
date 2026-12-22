@@ -779,14 +779,26 @@ export function analyzeCrossExHistory(
     }
   }
 
-  const ordersByVenueSideText = new Map<string, Order[]>();
+  const textKey = (row: Order | Trade) => referenceKey(row, row.side + ':' + row.text);
+  const venueTextKey = (row: Order | Trade) => row.venue + ':' + row.side + ':' + row.text;
+  const ordersByContractText = new Map<string, Order[]>();
+  // A lone reference on a different contract is conflicting evidence. Never
+  // use a shared label (e.g. "web") to charge one contract's fills to another.
+  const loneReferences = new Map<string, Order | null>();
   for (const order of uniqueOrders) {
     if (order.text) {
-      const k = `${order.venue}:${order.side}:${order.text}`;
-      const list = ordersByVenueSideText.get(k) ?? [];
+      const k = textKey(order);
+      const list = ordersByContractText.get(k) ?? [];
       list.push(order);
-      ordersByVenueSideText.set(k, list);
+      ordersByContractText.set(k, list);
+      const ref = venueTextKey(order);
+      loneReferences.set(ref, loneReferences.has(ref) ? null : order);
     }
+  }
+  for (const trade of uniqueTrades) {
+    const order = lookup(trade);
+    if (order?.text) loneReferences.delete(venueTextKey(order));
+    if (trade.text && ordersByContractText.has(textKey(trade))) loneReferences.delete(venueTextKey(trade));
   }
 
   const orderFills = new Map<Order, Trade[]>();
@@ -826,7 +838,7 @@ export function analyzeCrossExHistory(
       continue;
     }
     if (trade.text) {
-      const matches = ordersByVenueSideText.get(`${trade.venue}:${trade.side}:${trade.text}`);
+      const matches = ordersByContractText.get(textKey(trade));
       if (matches && matches.length === 1) {
         const match = matches[0];
         const list = orderFills.get(match) ?? [];
@@ -842,6 +854,8 @@ export function analyzeCrossExHistory(
         ambiguousTextTrades.push({ trade, matches });
         continue;
       }
+      const conflict = loneReferences.get(venueTextKey(trade));
+      if (conflict) orderInconsistent.add(conflict);
       const key = referenceKey(trade, trade.side + ':txt:' + trade.text);
       const list = orphanTxtGroups.get(key) ?? [];
       list.push(trade);
@@ -1182,7 +1196,8 @@ export function analyzeCrossExHistory(
   for (const [key, fills] of orphanGroups) {
     const first = fills[0];
     const firstSym = safeRecordSymbol(first);
-    const uniform = fills.every(f => f.venue === first.venue && f.side === first.side &&
+    const conflictingText = !first.orderId && !!first.text && !!loneReferences.get(venueTextKey(first));
+    const uniform = !conflictingText && fills.every(f => f.venue === first.venue && f.side === first.side &&
       safeRecordSymbol(f) === firstSym &&
       (!(linkedPrefix.test(f.text ?? '') || balancePrefix.test(f.text ?? '')) || f.text === first.text));
     const summed = sumFills(fills);

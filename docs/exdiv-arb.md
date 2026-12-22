@@ -1,5 +1,33 @@
 # `exdiv-arb`：美股 ETF 除息套利模块（路径 A / B / C 与 OKX 原生 1:3 Maker-Taker）
 
+## 2026-12-23 · OKX 原生 1:3 二期：多账户 40× 甜点档凭据池与全局单令牌轮转调度（R3，回滚版本 `v0.358.2`）
+
+- **用户可见行为**：
+  - **多账户 40× 甜点档凭据池（无损兼容一期单户）**：扩展 `exdiv-okx-account.json`（上限 16 个专户）支持录入、命名标签、启用/停用、凭据轮换与移除多个 OKX 原生全仓（`cross`）主/子账户 API Key，并支持可选接入平台既有非只读全仓 `native`（`okx-account.json`）/`oil`（`config.oil`）OKX 账户；仅配 1 个账户时与一期行为完全兼容。保存时逐号向 `/api/v5/account/config` 核验真实 UID、`mainUid`、全仓模式（`cross`）、持仓模式（`posMode`）、仅 `read_only,trade` 权限与 IP 白名单，按真实 UID 跨来源严格去重；全池凭据 0600 原子改名落盘 + 每次签名前 L207 文件身份复核；每个启用 UID 按字典序独立持有进程锁与 Linux 抽象套接字跨进程锁并各自执行 L205 跨模块合约互斥与配额检查；严禁资产总账只读 OKX Key；前端与日志仅显示标签与打码 UID/API Key。
+  - **单号股数硬帽（锁死 EWY 第 2 档 40× 甜点档）**：支持池级默认与单号覆写硬帽，默认单号 EWY 持仓上限 `935` 股（预留 `15` 股给跨日美股收盘 1:3 补多缓冲，严防越过 `950` 股第 2 档 40× 红线跌落 20×）、KORU 空单上限 `50,000` 股（20× 红线）。开仓单批裁剪精确满足总计划剩余额度、单批上限与单号「当前持仓 + 在途 + 本批 <= 单号股数硬帽」，达帽账户自动标满额移出本轮开仓轮转。收盘补多调仓若将触碰 `950` 股跨档线，自动调仓始终硬顶在 `950` 股并推 `exdiv-arb-fault` 告警；手动调仓默认硬顶拦截（`rebalanceBlockAboveTierLine=true`），关闭硬顶后也须显式勾选确认（`confirmCrossTier950=true` 且纳入请求幂等摘要），绝不静默跨档。
+  - **全局单令牌轮转分时调度（Round-Robin Token Scheduler）与故障隔离**：全池共享唯一执行令牌，严禁多账户同秒并发挂 EWY Maker 抢买一或同毫秒并发扫 KORU Taker；任一时刻全池最多 1 个账户挂 1 批 `EWY-USDT-SWAP` Post-Only 限价单，待该号本批成交核清（含部成撤余、L039/L093/L212/L233/L234 零挂单屏障）并由**同一账户**完成 1/3 新鲜指数名义 `KORU-USDT-SWAP` 限价 IOC 对冲、经过批间冷却（`sliceIntervalSec`）与行情/指数/基差/资金费门控复核后，按「当前已建仓水位最低优先」将令牌切换给下一个健康、未满帽且保证金充足的账户继续下一批。单号出现残腿、超时未知待核或保证金告警时立即标 `attention` 冻结续批并推飞书高优告警，支持配置「任意账户异常即暂停全池（`pause_all`，默认保守）」或「隔离故障号、其余健康账户继续轮转（`isolate_faulty`）」；进程重启按各号 UID 与原确定性 `clOrdId` 独立核清在途单，绝不跨账号混账。美股收盘 1:3 调仓（含 12/24 半日市及 `2026-12-29 09:00 UTC+8` 切价门控，强制先串行减多并 L234 归零再串行加多）、池级按比例分批只减/一键全平、单号独立只减/残腿修复/L233 人工交接全部走全局单令牌串行执行，杜绝同主号下跨子账户反向挂单触发 OKX 自成交保护（SMP）。
+  - **前端面板升级（`#/exdiv-arb/okx-koru`）**：新增「多账户池与甜点档总览」区与多账户明细表，汇总全池总 EWY/KORU 股数与名义额、全池合计 IM/MM 与综合有效杠杆、当前持令牌活跃账户与轮转进度、故障隔离策略切换，逐行展示各号标签、打码 UID、EWY 股数/硬帽余量（如 `935/950 股 · 40× 档`）、KORU 股数（`20× 档`）、IM/MM 缓冲率、1:3 配平偏差、状态徽标与单号启停/只减/残腿修复/L233 人工交接入口；开/平/调预演确认（`requestId` 幂等）清晰展示池级目标在各启用账户间的分摊、预计封顶股数与所处杠杆档位；严守零内联 `style=`、零 `<script>`、严格 CSP 与 1280px/390px 双视口零横向溢出。
+- **影响面与待改文件**：
+  - **后端核心与模块化拆分**：修改 `src/exdiv-arb/okx-koru/{types,okx-client,okx-accounts,pricing,store,engine}.ts`，新增 `src/exdiv-arb/okx-koru/{order-runner,pool-scheduler}.ts`；`<dataDir>/exdiv-okx-koru.sqlite` 升级至 `user_version=2`（单事务无损迁入一期单账户持仓/未决单/L234 屏障至按真实 UID 隔离的 `pool_accounts`、`account_positions` 与 `orders.uid`，同时维护 `ledger_state` 汇总镜像）；`<dataDir>/exdiv-okx-account.json` 兼容一期 v1 单户与二期 v2 凭据池。
+  - **服务装配与安全接线**：`src/exdiv-arb/http.ts`（新增 4 条池管理路由与按 `accountId` 路由参数）、`src/security/step-up.ts`、`src/service/{l205-wiring,native-accounts-assembly,exdiv-arb,security-wiring}.ts`。
+  - **前端、测试与文档**：修改 `web/src/exdiv-arb/{ExDivOkxKoruTab.tsx,use-okx-koru.ts,okx-koru-form.ts,exdiv-arb.css}`，新增 `web/src/exdiv-arb/{OkxKoruPoolPanel.tsx,OkxKoruPreviews.tsx}`，`web/src/shared/pending-trade-labels.ts`；升级 `test/helpers/fake-okx-koru.ts`，新增 `test/exdiv-okx-koru-pool.test.ts`，扩展 `test/{exdiv-okx-koru-wiring,security-audit,read-token}.test.ts`、`web/test/okx-koru-form.test.mjs`、`web/browser/exdiv-okx-koru.test.mjs`；更新 `docs/{exdiv-arb,frontend,module-index}.md` 并归档 `docs/reviews/` 独立 R3 审查记录。
+  - **明确不改**：`exdiv-arb.sqlite` 表结构与 `EXDIV_SCHEMA_VERSION=1`、`executor-live.sqlite`、`src/live/okx.ts`、`src/exdiv-arb/{executor,store,cross-desk}.ts`、`src/crossex/*`、`src/varlighter/*`、`config.json`、`deploy/install.sh`。
+- **失败路径与回滚方案（回滚版本 `v0.358.2`）**：
+  - `exdiv-okx-koru.sqlite` 损坏或 `user_version > 2` → 仅降级 OKX 1:3 子引擎（返回 503 `exdiv_okx_degraded`）并向 L205 上报 `accountKey='*'` fail-closed，不影响 CrossEx 与主服务其他模块。
+  - 凭据池文件触发 L207 删档/篡改/非 600 权限 → 立即清空全池专户内存密钥，所有签名前复核抛 409 `okx_account_revoked` 零发单，已有持仓或未决单的 UID 仍保持 L205 占仓声明；存在 `activeJob` 时拒改凭据文件（409 `job_in_progress`）。
+  - 多 UID 按字典序加锁遇冲突 → 自动回滚释放已占锁并抛 409 `uid_lock_busy` 零发单；任一参与 UID 命中 L205 跨模块冲突或配额不足 → 零发单并释放全部配额预留。
+  - 发单后 SQLite 落盘失败置 `memoryLedgerBlocked=true` → 任何故障策略下均立即锁停全池并告警；单号残腿、对冲重试耗尽、未知超时、L234 滞留异常或保证金告警 → 故障号立转 `attention` 并经两阶段 `pending_alert_handoffs` + `notifyOnce` 推 `exdiv-arb-fault` 告警，`pause_all` 下停全池，`isolate_faulty` 下仅隔离故障号继续健康号轮转。
+  - 进程崩溃重启 → 仅对存在未决单或崩溃时持令牌的 UID 标 `attention`（缺持令牌记录时 fail-closed 标全参与号），其余已齐平健康账户保持 `open`；零自动发单/撤单，须按账户与原 `clOrdId` 人工 `reconcile`/`repair`/`handoff`。
+  - **回滚步骤**：先在 `#/exdiv-arb/okx-koru` 关闭收盘自动调仓开关、停止在途任务，将全池所有账户的 `EWY-USDT-SWAP`/`KORU-USDT-SWAP` 持仓只减平清并核清全部 `attention` 与远端零挂单；确认全池空仓无未决后，归档移走 `<dataDir>/exdiv-okx-koru.sqlite*`（若已落盘 v2 多号凭据文件亦归档 `<dataDir>/exdiv-okx-account.json`），再执行 `sudo bash install.sh --version v0.358.2`（`v0.358.2` 对 `user_version > 1` 严格 fail-closed，物理杜绝带多号持仓误回滚脑裂；主库、`exdiv-arb.sqlite` 与 `config.json` 零迁移无损回退）。
+- **范围外事项**：
+  - 不自动修改 OKX 杠杆倍数、全仓/逐仓保证金模式或单双向持仓模式；
+  - 不执行跨交易所或主/子账户间的自动资金划转；
+  - 不对只读令牌开放 `/api/exdiv-arb/okx-koru/*`（含新增 4 条池管理路由统一 403）；
+  - 不修改 CrossEx、Binance/HL 旧实盘状态机、`src/live/okx.ts` 与 `deploy/install.sh`；
+  - 不在开发与验证阶段连接真实 OKX 实盘账户或向线上服务器同步/部署代码。
+
+---
+
 ## 资金费周期与已授权持仓减险（#267、#274、#283，R3，回滚 v0.358.0）
 
 - 行为。币安只有在有效的资金费周期目录中缺项时才采用 8 小时。目录失效或周期非法时单期费率与盘口、指数仍按各自时效展示，日化成本不可用，启用日化成本阈值时暂停自动加多。旧原生任务核单以原始动作区分开仓和只减。CrossEx 到期只减退出按带仓调杠杆契约核查，仅有杠杆结果待核时允许使用原授权退出。

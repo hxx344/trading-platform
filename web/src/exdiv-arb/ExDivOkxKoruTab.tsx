@@ -1,22 +1,20 @@
 // OKX 原生 3× EWY Maker + 1× KORU Taker 除息套利专属页签（#/exdiv-arb/okx-koru）。
-// 严守 CSP（零内联样式与脚本），复用 StateViews、DomainTradeRecovery、useCoarseNow 与平台设计令牌。
+// 严守 CSP（零内联样式与脚本），复用 StateViews、DomainTradeRecovery、useCoarseNow 与平台设计令牌；
+// 区块 2 委托 OkxKoruPoolPanel，4 类预演卡片委托 OkxKoruPreviews，严格保留一期全部 7 个区块与 data-testid。
 import {
   Activity,
   AlertTriangle,
   ArrowLeftRight,
-  CheckCircle2,
   Clock,
   RefreshCw,
   Scale,
   ShieldAlert,
   SlidersHorizontal,
   Square,
-  Wallet,
   Wrench,
 } from 'lucide-react';
 import { useMemo } from 'react';
 import type {
-  OkxKoruAccountSource,
   OkxKoruJob,
   OkxKoruLegQuote,
   OkxKoruNyCloseInfo,
@@ -27,7 +25,6 @@ import { Callout, StatePanel, TableEmpty } from '../StateViews.tsx';
 import { useCoarseNow } from '../use-live-resource.ts';
 import { formatBpOptional, formatCutoffUtc8, formatSignedPct, formatUsd } from './exdiv-arb-form.ts';
 import {
-  ACCOUNT_SOURCE_LABELS,
   calcFeeSummary,
   formatMsDuration,
   formatNyCloseBanner,
@@ -35,18 +32,18 @@ import {
   JOB_STATUS_LABELS,
   ORDER_ROLE_LABELS,
   ORDER_STATUS_LABELS,
+  POOL_ACCOUNT_STATUS_LABELS,
   REBALANCE_ACTION_LABELS,
   REBALANCE_OUTCOME_LABELS,
 } from './okx-koru-form.ts';
+import { OkxKoruPoolPanel } from './OkxKoruPoolPanel.tsx';
 import {
-  useOkxKoru,
-  type LocalOkxClosePreview,
-  type LocalOkxOpenPreview,
-  type LocalOkxRebalancePreview,
-  type LocalOkxRepairPreview,
-} from './use-okx-koru.ts';
-
-const SOURCES: readonly OkxKoruAccountSource[] = ['dedicated', 'native', 'oil'];
+  ClosePreviewBox,
+  OpenPreviewBox,
+  RebalancePreviewBox,
+  RepairPreviewBox,
+} from './OkxKoruPreviews.tsx';
+import { useOkxKoru } from './use-okx-koru.ts';
 
 function fmtRateBp(rate: number | null | undefined): string {
   if (rate === null || rate === undefined || !Number.isFinite(rate)) return '—';
@@ -100,255 +97,6 @@ function CountdownStrip({
         美股收盘：{formatNyCloseBanner(nyClose)}
         {msToClose > 0 ? `（距收盘 ${formatMsDuration(msToClose)}）` : ''}
       </span>
-    </div>
-  );
-}
-
-function OpenPreviewBox({
-  preview,
-  busy,
-  pollBlocked,
-  onSubmit,
-  onCancel,
-}: {
-  preview: LocalOkxOpenPreview;
-  busy: boolean;
-  pollBlocked: boolean;
-  onSubmit: () => void;
-  onCancel: () => void;
-}) {
-  const nowMs = useCoarseNow(1_000);
-  const remainSec = Math.max(0, Math.ceil((preview.localExpiresAt - nowMs) / 1_000));
-  const expired = remainSec <= 0;
-  return (
-    <div className="exdiv-preview-box" data-testid="okx-open-preview">
-      <h3>
-        分批开仓预演（{preview.plannedSlices} 批 · {preview.uidMasked} · {preview.posMode === 'hedge' ? '双向' : '单向'} · {expired ? '已过期，请重新预演' : `剩余 ${remainSec} 秒`}）
-      </h3>
-      <div className="exdiv-leg-pair">
-        <div className="exdiv-leg-card">
-          <div className="muted">Leg 1（75% 名义 · EWY Post-Only 买）</div>
-          <strong>买入 EWY-USDT-SWAP {preview.ewyTotalQty} 股</strong>
-          <div className="exdiv-mono-sub">
-            目标名义 ${preview.ewyTargetNotionalUsd.toFixed(2)} · 买一挂价 {preview.ewyMakerBidPx} · 指数价 {preview.ewyIndexPx}
-          </div>
-          <div className="exdiv-mono-sub">
-            单批上限 ${preview.sliceEwyNotionalUsd} · 追价 ≤{preview.maxChaseTicks} ticks · 重挂 ≤{preview.maxRepostsPerSlice} 次 · 间隔 {preview.sliceIntervalSec}s
-          </div>
-        </div>
-        <div className="exdiv-leg-card">
-          <div className="muted">Leg 2（25% 名义 · KORU Limit IOC 卖对冲）</div>
-          <strong>卖出 KORU-USDT-SWAP 估算 {preview.koruEstTotalQty} 张</strong>
-          <div className="exdiv-mono-sub">
-            目标名义 ${preview.koruTargetNotionalUsd.toFixed(2)} · IOC 保护限价 {preview.koruEstIocLimitPx}（滑点 {preview.slippageBp} bp）
-          </div>
-          <div className="exdiv-mono-sub">
-            KORU 指数价 {preview.koruIndexPx} · 按每批实际成交 1/3 指数名义秒级对冲
-          </div>
-        </div>
-      </div>
-      <div className="exdiv-summary-strip">
-        <span>预估往返费用：${preview.estRoundTripFeeUsd.toFixed(2)}（KORU 1× 口径 {preview.roundTripFeeKoruBp.toFixed(1)} bp）</span>
-        <span>KORU 进场贴水：{formatBpOptional(preview.koruEntryBasisBp)}</span>
-        <span>日化净资金费：{fmtSignedFundingBp(preview.dailyNetFundingKoruBp)}</span>
-        <span>
-          预估保证金：{preview.estRequiredMarginUsd !== null ? `$${preview.estRequiredMarginUsd.toFixed(2)}` : '—'}
-          （可用 USDT {preview.availUsdt ?? '—'} · 杠杆 EWY {preview.ewyLeverage ?? '—'}× / KORU {preview.koruLeverage ?? '—'}×）
-        </span>
-      </div>
-      {preview.warnings.length > 0 ? (
-        <Callout tone="warning">{preview.warnings.join('；')}</Callout>
-      ) : null}
-      <div className="exdiv-form-actions">
-        <button
-          type="button"
-          className="button danger"
-          disabled={busy || pollBlocked || expired}
-          onClick={onSubmit}
-        >
-          <CheckCircle2 size={14} aria-hidden="true" /> 确认提交开仓
-        </button>
-        <button type="button" className="button secondary" disabled={busy} onClick={onCancel}>
-          放弃预览
-        </button>
-      </div>
-    </div>
-  );
-}
-
-function ClosePreviewBox({
-  preview,
-  busy,
-  pollBlocked,
-  onSubmit,
-  onCancel,
-}: {
-  preview: LocalOkxClosePreview;
-  busy: boolean;
-  pollBlocked: boolean;
-  onSubmit: () => void;
-  onCancel: () => void;
-}) {
-  const nowMs = useCoarseNow(1_000);
-  const remainSec = Math.max(0, Math.ceil((preview.localExpiresAt - nowMs) / 1_000));
-  const expired = remainSec <= 0;
-  return (
-    <div className="exdiv-preview-box" data-testid="okx-close-preview">
-      <h3>
-        只减平仓预演（{preview.fullClose ? '一键全平' : `按 ${(preview.closeRatio * 100).toFixed(1)}% 分批退出`} · {preview.plannedSlices} 批 · {expired ? '已过期，请重新预演' : `剩余 ${remainSec} 秒`}）
-      </h3>
-      <div className="exdiv-leg-pair">
-        <div className="exdiv-leg-card">
-          <div className="muted">Leg 1 · EWY Maker 卖平多（reduceOnly）</div>
-          <strong>卖出 EWY-USDT-SWAP {preview.ewyCloseQty} 股</strong>
-          <div className="exdiv-mono-sub">
-            卖一挂价 {preview.ewyMakerAskPx} · 单批上限 ${preview.sliceEwyNotionalUsd} · 追价 ≤{preview.maxChaseTicks} ticks
-          </div>
-        </div>
-        <div className="exdiv-leg-card">
-          <div className="muted">Leg 2 · KORU IOC 买平空（reduceOnly）</div>
-          <strong>买入 KORU-USDT-SWAP 估算 {preview.koruEstCloseQty} 张</strong>
-          <div className="exdiv-mono-sub">
-            IOC 保护买价 {preview.koruEstIocBuyPx}（滑点 {preview.slippageBp} bp）· 强制防反向开仓钳制
-          </div>
-        </div>
-      </div>
-      {preview.warnings.length > 0 ? (
-        <Callout tone="warning">{preview.warnings.join('；')}</Callout>
-      ) : null}
-      <div className="exdiv-form-actions">
-        <button
-          type="button"
-          className="button danger"
-          disabled={busy || pollBlocked || expired}
-          onClick={onSubmit}
-        >
-          <CheckCircle2 size={14} aria-hidden="true" /> 确认只减平仓
-        </button>
-        <button type="button" className="button secondary" disabled={busy} onClick={onCancel}>
-          放弃预览
-        </button>
-      </div>
-    </div>
-  );
-}
-
-function RebalancePreviewBox({
-  preview,
-  busy,
-  pollBlocked,
-  onSubmit,
-  onCancel,
-}: {
-  preview: LocalOkxRebalancePreview;
-  busy: boolean;
-  pollBlocked: boolean;
-  onSubmit: () => void;
-  onCancel: () => void;
-}) {
-  const nowMs = useCoarseNow(1_000);
-  const remainSec = Math.max(0, Math.ceil((preview.localExpiresAt - nowMs) / 1_000));
-  const expired = remainSec <= 0;
-  const isAdd = preview.direction === 'add_long_ewy';
-  return (
-    <div className="exdiv-preview-box" data-testid="okx-rebalance-preview">
-      <h3>
-        EWY 单腿调仓预演（{preview.nyDate} · {isAdd ? '买入加多 EWY' : '卖出减多 EWY'} · {expired ? '已过期，请重新预演' : `剩余 ${remainSec} 秒`}）
-      </h3>
-      <div className="exdiv-leg-pair">
-        <div className="exdiv-leg-card">
-          <div className="muted">双腿新鲜指数价口径</div>
-          <div className="exdiv-mono-sub">EWY 指数价 {preview.ewyIndexPx} · KORU 指数价 {preview.koruIndexPx}</div>
-          <div className="exdiv-mono-sub">
-            目标 EWY 名义 ${preview.targetEwyIndexNotionalUsd.toFixed(2)} / 当前 ${preview.currentEwyIndexNotionalUsd.toFixed(2)}
-          </div>
-        </div>
-        <div className="exdiv-leg-card">
-          <div className="muted">单腿执行计划（KORU 空单保持不变）</div>
-          <strong>
-            {isAdd ? '买入加多' : '卖出减多'} EWY-USDT-SWAP {preview.deltaEwyQty} 股（约 ${Math.abs(preview.deltaEwyUsd).toFixed(2)}）
-          </strong>
-          <div className="exdiv-mono-sub">
-            预计 {preview.plannedSlices} 批 · 保护限价 {preview.limitPx}（滑点 {preview.slippageBp} bp）
-            {preview.cappedByGuard ? ' · 已按护栏上限截断' : ''}
-          </div>
-        </div>
-      </div>
-      {preview.guardNotes.length > 0 ? (
-        <Callout tone="info">{preview.guardNotes.join('；')}</Callout>
-      ) : null}
-      {preview.warnings.length > 0 ? (
-        <Callout tone="warning">{preview.warnings.join('；')}</Callout>
-      ) : null}
-      <div className="exdiv-form-actions">
-        <button
-          type="button"
-          className="button danger"
-          disabled={busy || pollBlocked || expired}
-          onClick={onSubmit}
-        >
-          <CheckCircle2 size={14} aria-hidden="true" /> 确认执行调仓
-        </button>
-        <button type="button" className="button secondary" disabled={busy} onClick={onCancel}>
-          放弃预览
-        </button>
-      </div>
-    </div>
-  );
-}
-
-function RepairPreviewBox({
-  preview,
-  busy,
-  pollBlocked,
-  onSubmit,
-  onCancel,
-}: {
-  preview: LocalOkxRepairPreview;
-  busy: boolean;
-  pollBlocked: boolean;
-  onSubmit: () => void;
-  onCancel: () => void;
-}) {
-  const nowMs = useCoarseNow(1_000);
-  const remainSec = Math.max(0, Math.ceil((preview.localExpiresAt - nowMs) / 1_000));
-  const expired = remainSec <= 0;
-  return (
-    <div className="exdiv-preview-box" data-testid="okx-repair-preview">
-      <h3>
-        残腿修复预演（{preview.mode === 'hedge_fill' ? '限价补齐 hedge_fill' : '只减清理 reduce_residual'} · {expired ? '已过期，请重新预演' : `剩余 ${remainSec} 秒`}）
-      </h3>
-      <div className="exdiv-leg-pair">
-        <div className="exdiv-leg-card">
-          <div className="muted">待执行修复单（限价 IOC）</div>
-          <strong>
-            {preview.side === 'buy' ? '买入' : '卖出'} {preview.instId} {preview.qty} @ 限价 {preview.limitPx}
-            {preview.reduceOnly ? '（reduceOnly）' : ''}
-          </strong>
-          <div className="exdiv-mono-sub">滑点保护 {preview.slippageBp} bp · {preview.residualDescription}</div>
-        </div>
-        <div className="exdiv-leg-card">
-          <div className="muted">远端实仓与指数参考</div>
-          <div className="exdiv-mono-sub">远端 EWY 多仓 {preview.remoteEwyLong} 股 · 远端 KORU 空仓 {preview.remoteKoruShort} 张</div>
-          <div className="exdiv-mono-sub">指数参考：EWY {preview.ewyIndexPx ?? '—'} / KORU {preview.koruIndexPx ?? '—'}</div>
-        </div>
-      </div>
-      {preview.warnings.length > 0 ? (
-        <Callout tone="warning">{preview.warnings.join('；')}</Callout>
-      ) : null}
-      <div className="exdiv-form-actions">
-        <button
-          type="button"
-          className="button danger"
-          disabled={busy || pollBlocked || expired}
-          onClick={onSubmit}
-        >
-          <CheckCircle2 size={14} aria-hidden="true" /> 确认执行残腿修复
-        </button>
-        <button type="button" className="button secondary" disabled={busy} onClick={onCancel}>
-          放弃预览
-        </button>
-      </div>
     </div>
   );
 }
@@ -433,6 +181,25 @@ export function ExDivOkxKoruTab({ onExpired }: { onExpired: () => void }) {
     return rows;
   }, [jobsList]);
 
+  const filteredJobs = useMemo<OkxKoruJob[]>(() => {
+    const filterId = vm.auditFilterAccountId;
+    if (!filterId) return jobsList;
+    return jobsList.filter(job =>
+      job.targetAccountId === filterId
+      || job.currentAccountId === filterId
+      || job.orders.some(o => o.accountId === filterId),
+    );
+  }, [jobsList, vm.auditFilterAccountId]);
+
+  const filteredOrders = useMemo<{ job: OkxKoruJob; order: OkxKoruOrderRecord }[]>(() => {
+    const filterId = vm.auditFilterAccountId;
+    if (!filterId) return auditOrders;
+    return auditOrders.filter(({ job, order }) => {
+      if (order.accountId) return order.accountId === filterId;
+      return job.targetAccountId === filterId || job.currentAccountId === filterId;
+    });
+  }, [auditOrders, vm.auditFilterAccountId]);
+
   if (status === 'loading' && !state) {
     return <StatePanel kind="loading" title="正在加载 OKX 原生 1:3（EWY/KORU）工作台…" />;
   }
@@ -450,12 +217,56 @@ export function ExDivOkxKoruTab({ onExpired }: { onExpired: () => void }) {
     );
   }
 
-  const { account, market, position, activeJob, rebalanceState, config } = state;
+  const { account, pool, market, position, activeJob, rebalanceState, config } = state;
   const { metrics } = market;
-  const hasPosition = Number(position.ewyQty) > 0 || Number(position.koruQty) > 0;
+  const poolAccounts = pool?.accounts ?? [];
+  const multiPool = poolAccounts.length > 1;
+  const poolAttentionCount = pool?.summary.attentionAccountCount ?? 0;
+  const poolPausedByFault = Boolean(pool?.token.pausedByFault);
+  const pauseAllBlocked = Boolean(
+    pool && (pool.token.pausedByFault || (pool.faultPolicy === 'pause_all' && pool.summary.attentionAccountCount > 0)),
+  );
+
+  const closeTargetAccount = vm.closeTargetAccountId
+    ? poolAccounts.find(a => a.accountId === vm.closeTargetAccountId) ?? null
+    : null;
+  const rebalanceTargetAccount = vm.rebalanceTargetAccountId
+    ? poolAccounts.find(a => a.accountId === vm.rebalanceTargetAccountId) ?? null
+    : null;
+  const repairTargetAccount = vm.repairTargetAccountId
+    ? poolAccounts.find(a => a.accountId === vm.repairTargetAccountId) ?? null
+    : null;
+
+  const closeScopeEwyQty = closeTargetAccount
+    ? closeTargetAccount.ewyQty
+    : (pool?.summary.totalEwyQty ?? position.ewyQty);
+  const closeScopeKoruQty = closeTargetAccount
+    ? closeTargetAccount.koruQty
+    : (pool?.summary.totalKoruQty ?? position.koruQty);
+  const closeScopeEwyAvgPx = closeTargetAccount ? closeTargetAccount.ewyAvgPx : position.ewyAvgPx;
+  const closeScopeKoruAvgPx = closeTargetAccount ? closeTargetAccount.koruAvgPx : position.koruAvgPx;
+  const closeScopeStatus = closeTargetAccount
+    ? closeTargetAccount.positionStatus
+    : pool
+      ? (poolAccounts.some(a => a.positionStatus === 'open')
+          ? 'open'
+          : poolAttentionCount > 0
+            ? 'attention'
+            : 'flat')
+      : position.status;
+  const hasClosePosition = Number(closeScopeEwyQty) > 0 || Number(closeScopeKoruQty) > 0;
+
+  const hasRebalanceOpenPosition = rebalanceTargetAccount
+    ? rebalanceTargetAccount.positionStatus === 'open'
+    : pool
+      ? poolAccounts.some(a => a.positionStatus === 'open')
+      : position.status === 'open';
+
   const hasUncertainOrder = auditOrders.some(item => item.order.status === 'uncertain');
-  const repairHighlighted = position.status === 'attention' || state.ledgerBlocked || hasUncertainOrder;
-  const sourceSwitchLocked = position.status !== 'flat' || Boolean(activeJob);
+  const repairHighlighted = position.status === 'attention'
+    || poolAttentionCount > 0
+    || state.ledgerBlocked
+    || hasUncertainOrder;
 
   const liveMakerRaw = vm.configDraft?.makerFeeBp.trim() ?? '';
   const liveTakerRaw = vm.configDraft?.takerFeeBp.trim() ?? '';
@@ -467,12 +278,26 @@ export function ExDivOkxKoruTab({ onExpired }: { onExpired: () => void }) {
   );
   const configRevisionStale = Boolean(vm.configDraft && config.revision > vm.configDraft.revision);
 
+  const openAccountReady = pool
+    ? pool.summary.enabledAccountCount > 0 && (pool.summary.readyAccountCount > 0 || pool.summary.cappedAccountCount > 0)
+    : account.ready;
+  const closeAccountReady = pool ? poolAccounts.length > 0 : account.ready;
+  const repairAccountReady = pool ? poolAccounts.length > 0 : account.ready;
+
   const openDisabled = busy || pollBlocked || Boolean(state.degradedReason) || state.ledgerBlocked
-    || position.status === 'attention' || Boolean(activeJob) || !account.ready || metrics.pastCutoff;
+    || Boolean(activeJob) || !openAccountReady || metrics.pastCutoff
+    || (pool ? pauseAllBlocked : position.status === 'attention');
   const closeDisabled = busy || pollBlocked || Boolean(state.degradedReason) || state.ledgerBlocked
-    || position.status !== 'open' || Boolean(activeJob) || !account.ready || !hasPosition;
+    || closeScopeStatus !== 'open' || Boolean(activeJob) || !closeAccountReady || !hasClosePosition;
   const rebalanceDisabled = busy || pollBlocked || Boolean(state.degradedReason) || state.ledgerBlocked
-    || position.status !== 'open' || Boolean(activeJob) || !account.ready;
+    || !hasRebalanceOpenPosition || Boolean(activeJob) || !closeAccountReady;
+
+  const activeJobHolderLabel = activeJob?.currentAccountLabel ?? pool?.token.holderLabel ?? null;
+  const activeJobScopeText = activeJob?.scope === 'pool'
+    ? `全池轮转${activeJob.participatingAccountCount ? `（${activeJob.participatingAccountCount} 户参与）` : ''}`
+    : activeJob?.scope === 'account'
+      ? `单号定向（${activeJob.targetAccountLabel ?? activeJob.targetAccountId ?? '—'}）`
+      : null;
 
   return (
     <div className="exdiv-stack exdiv-okx-tab" data-testid="okx-koru-tab">
@@ -491,7 +316,15 @@ export function ExDivOkxKoruTab({ onExpired }: { onExpired: () => void }) {
         </Callout>
       ) : null}
 
-      {position.status === 'attention' ? (
+      {poolPausedByFault ? (
+        <Callout tone="error">
+          多账户池已触发故障暂停（共 {poolAttentionCount} 个待人工核对账户）：{pool?.token.pauseReason ?? '当前策略为「任一号异常暂停全池」，已冻结新开仓与续批；请核清故障账户后再恢复。'}
+        </Callout>
+      ) : poolAttentionCount > 0 ? (
+        <Callout tone="warning">
+          账户池存在 {poolAttentionCount} 个待人工核对（attention）账户（隔离策略：{pool?.faultPolicy === 'isolate_faulty' ? '隔离故障号，余号可续跑' : '暂停全池'}），请在下方「残腿与未决修复控制台」选择受影响账户逐一核清。
+        </Callout>
+      ) : position.status === 'attention' ? (
         <Callout tone="warning">
           持仓处于待人工核对（attention）状态：{position.attentionReason ?? '存在未决订单或残腿失配，请先在下方「残腿与未决修复控制台」核清后再新开仓'}
         </Callout>
@@ -514,157 +347,8 @@ export function ExDivOkxKoruTab({ onExpired }: { onExpired: () => void }) {
 
       {banner ? <Callout tone={banner.tone}>{banner.text}</Callout> : null}
 
-      {/* === 2. OKX 原生全仓账户面板 === */}
-      <section className="panel" data-testid="okx-account-panel">
-        <div className="panel-heading">
-          <h2><Wallet size={15} aria-hidden="true" /> OKX 原生全仓账户（Cross）</h2>
-          <div className="exdiv-header-actions">
-            <span className={`exdiv-pill ${account.ready ? 'ok' : 'warn'}`}>
-              {account.ready ? '全仓账户就绪' : '账户未就绪'}
-            </span>
-            <span className="exdiv-pill muted-pill">
-              当前来源：{ACCOUNT_SOURCE_LABELS[account.activeSource]}
-            </span>
-          </div>
-        </div>
-        <div className="exdiv-card-body">
-          <Callout tone="info">
-            {account.readOnlyAssetNote || '资产总账 OKX Key 为只读用途，不参与本策略下单。本策略仅支持 OKX 原生全仓（cross）主/子账户，独立维护台账与 L205 同 UID 互斥。'}
-          </Callout>
-
-          {account.error ? <Callout tone="warning">当前账户状态提示：{account.error}</Callout> : null}
-
-          <div className="exdiv-okx-source-grid" role="group" aria-label="OKX 账户来源切换">
-            {SOURCES.map(src => {
-              const info = account.sources[src];
-              const active = account.activeSource === src;
-              return (
-                <div key={src} className={`exdiv-okx-source-card${active ? ' active' : ''}`}>
-                  <div className="exdiv-cell-title">
-                    <strong>{ACCOUNT_SOURCE_LABELS[src]}</strong>
-                    {active ? <span className="exdiv-tag ok">当前启用</span> : null}
-                    <span className={`exdiv-tag ${info.available && info.crossOnlyOk ? 'ok' : 'warn'}`}>
-                      {info.configured
-                        ? info.crossOnlyOk
-                          ? '全仓可用'
-                          : info.accountMode === 'isolated'
-                            ? '逐仓不支持'
-                            : '未就绪'
-                        : '未配置'}
-                    </span>
-                  </div>
-                  <div className="exdiv-mono-sub">
-                    UID：{info.uidMasked ?? '—'} · Key：{info.apiKeyMasked ?? '—'}
-                  </div>
-                  {info.error ? <div className="exdiv-unverified-note">{info.error}</div> : null}
-                  <div className="exdiv-form-actions">
-                    <button
-                      type="button"
-                      className={`button ${active ? 'secondary' : 'primary'} exdiv-btn-sm`}
-                      disabled={active || busy || pollBlocked || sourceSwitchLocked}
-                      title={sourceSwitchLocked ? '存在持仓或活跃任务时禁止切换账户来源' : undefined}
-                      onClick={() => void vm.onSwitchAccountSource(src)}
-                    >
-                      {active ? '已选定' : '切换到此来源'}
-                    </button>
-                  </div>
-                </div>
-              );
-            })}
-          </div>
-
-          <div className="exdiv-koru-grid exdiv-okx-kpi-grid">
-            <div className="exdiv-koru-card">
-              <div className="exdiv-koru-label">账户 UID / Key（打码）</div>
-              <div className="exdiv-koru-val">{account.uidMasked ?? '未连接'}</div>
-              <div className="exdiv-koru-sub">API Key：{account.apiKeyMasked ?? '—'}</div>
-            </div>
-            <div className="exdiv-koru-card">
-              <div className="exdiv-koru-label">持仓模式与保证金模式</div>
-              <div className="exdiv-koru-val">
-                {account.posMode === 'hedge'
-                  ? '双向持仓'
-                  : account.posMode === 'one-way'
-                    ? '单向持仓'
-                    : '待核验'}
-              </div>
-              <div className="exdiv-koru-sub">
-                模式：{account.accountMode === 'cross' ? '全仓 cross' : account.accountMode ?? '—'}
-              </div>
-            </div>
-            <div className="exdiv-koru-card">
-              <div className="exdiv-koru-label">全仓可用 USDT / 总权益</div>
-              <div className="exdiv-koru-val">
-                {account.balance?.availUsdt ? `$${account.balance.availUsdt}` : '—'}
-              </div>
-              <div className="exdiv-koru-sub">
-                权益：{account.balance?.equityUsd ? `$${account.balance.equityUsd}` : '—'}
-              </div>
-            </div>
-            <div className="exdiv-koru-card">
-              <div className="exdiv-koru-label">当前全仓杠杆档位</div>
-              <div className="exdiv-koru-val">
-                EWY {account.balance?.ewyLeverage ?? '—'}× / KORU {account.balance?.koruLeverage ?? '—'}×
-              </div>
-              <div className="exdiv-koru-sub">合约上限：EWY 50× · KORU 20×（不自动修改）</div>
-            </div>
-          </div>
-
-          <div className="exdiv-form-box exdiv-okx-subbox" data-testid="okx-dedicated-form">
-            <h3>OKX 专户凭据录入（600 权限独立落盘，保存/切换页签/卸载后自动清零密钥）</h3>
-            <div className="exdiv-grid">
-              <label className="exdiv-field">
-                <span>OKX 专户 API Key</span>
-                <input
-                  type="text"
-                  autoComplete="off"
-                  value={vm.apiKey}
-                  placeholder="仅填写实盘主网全仓主/子账户 API Key"
-                  onChange={e => vm.setApiKey(e.target.value)}
-                />
-              </label>
-              <label className="exdiv-field">
-                <span>OKX 专户 API Secret</span>
-                <input
-                  type="password"
-                  autoComplete="new-password"
-                  value={vm.apiSecret}
-                  placeholder="仅存组件内存，不落本地缓存"
-                  onChange={e => vm.setApiSecret(e.target.value)}
-                />
-              </label>
-              <label className="exdiv-field">
-                <span>OKX 专户 Passphrase</span>
-                <input
-                  type="password"
-                  autoComplete="new-password"
-                  value={vm.passphrase}
-                  placeholder="API Key 创建口令"
-                  onChange={e => vm.setPassphrase(e.target.value)}
-                />
-              </label>
-            </div>
-            <div className="exdiv-form-actions">
-              <button
-                type="button"
-                className="button primary"
-                disabled={busy || pollBlocked || !vm.apiKey.trim() || !vm.apiSecret.trim() || !vm.passphrase.trim()}
-                onClick={() => void vm.onSaveDedicatedAccount()}
-              >
-                验证并保存 OKX 专户
-              </button>
-              <button
-                type="button"
-                className="button secondary"
-                disabled={busy || pollBlocked || !account.sources.dedicated.configured}
-                onClick={() => void vm.onResetDedicatedAccount()}
-              >
-                重置专户凭据
-              </button>
-            </div>
-          </div>
-        </div>
-      </section>
+      {/* === 2. OKX 多账户甜点档池 / 一期回退账户面板 === */}
+      <OkxKoruPoolPanel state={state} vm={vm} />
 
       {/* === 3. 双腿盘口、新鲜指数与费率试算卡 === */}
       <section className="panel" data-testid="okx-market-panel">
@@ -809,6 +493,10 @@ export function ExDivOkxKoruTab({ onExpired }: { onExpired: () => void }) {
                   <span className={`exdiv-status-pill st-${activeJob.status === 'attention' ? 'attention' : 'closing'}`}>
                     {JOB_STATUS_LABELS[activeJob.status]}
                   </span>
+                  {activeJobHolderLabel ? (
+                    <span className="exdiv-okx-token-badge">持令牌：{activeJobHolderLabel}</span>
+                  ) : null}
+                  {activeJobScopeText ? <span className="exdiv-tag">{activeJobScopeText}</span> : null}
                 </div>
                 <progress
                   className="exdiv-okx-progress"
@@ -899,6 +587,10 @@ export function ExDivOkxKoruTab({ onExpired }: { onExpired: () => void }) {
                 预演开仓
               </button>
               {metrics.pastCutoff ? <span className="muted">已过切价时间，禁止新开仓</span> : null}
+              {pool && pauseAllBlocked ? <span className="muted">全池故障暂停中，请先核清待核账户</span> : null}
+              {pool && !pauseAllBlocked && pool.summary.readyAccountCount === 0 && pool.summary.cappedAccountCount > 0 ? (
+                <span className="muted">当前已启用账户均已达 40× 甜点硬帽</span>
+              ) : null}
             </div>
 
             {vm.openPreview ? (
@@ -915,43 +607,76 @@ export function ExDivOkxKoruTab({ onExpired }: { onExpired: () => void }) {
         </section>
 
         {/* === 5. 当前归属持仓与只减平仓（reduceOnly）面板 === */}
-        <section className="panel" data-testid="okx-close-panel">
+        <section ref={vm.closePanelRef} className="panel" data-testid="okx-close-panel">
           <div className="panel-heading">
             <h2><Scale size={15} aria-hidden="true" /> 当前归属持仓与只减平仓（reduceOnly）</h2>
-            <span className={`exdiv-status-pill st-${position.status === 'open' ? 'open' : position.status === 'attention' ? 'attention' : 'closed'}`}>
-              {position.status === 'open' ? '持仓中' : position.status === 'attention' ? '待人工核对' : '空仓'}
+            <span className={`exdiv-status-pill st-${closeScopeStatus === 'open' ? 'open' : closeScopeStatus === 'attention' ? 'attention' : 'closed'}`}>
+              {closeScopeStatus === 'open' ? '持仓中' : closeScopeStatus === 'attention' ? '待人工核对' : '空仓'}
             </span>
           </div>
           <div className="exdiv-card-body">
+            {pool && poolAccounts.length > 0 ? (
+              <div className="exdiv-okx-scope-bar">
+                {multiPool ? (
+                  <label className="exdiv-field">
+                    <span>平仓作用范围（全池串行 / 单号定向）</span>
+                    <select
+                      data-testid="okx-close-scope-select"
+                      value={vm.closeTargetAccountId}
+                      onChange={e => vm.setCloseTargetAccountId(e.target.value)}
+                    >
+                      <option value="">全池串行退出（汇总 EWY {pool.summary.totalEwyQty} 股 / KORU {pool.summary.totalKoruQty} 张）</option>
+                      {poolAccounts.map(acc => (
+                        <option key={acc.accountId} value={acc.accountId}>
+                          单号 · {acc.label}（{acc.uidMasked ?? '—'} · EWY {acc.ewyQty} / KORU {acc.koruQty} · {POOL_ACCOUNT_STATUS_LABELS[acc.status]}）
+                        </option>
+                      ))}
+                    </select>
+                  </label>
+                ) : (
+                  <span className="exdiv-mono-sub">
+                    当前目标账户：<strong>{poolAccounts[0]!.label}</strong>（{poolAccounts[0]!.uidMasked ?? '—'}）
+                  </span>
+                )}
+              </div>
+            ) : null}
+
             <div className="exdiv-leg-pair">
               <div className="exdiv-leg-card">
-                <div className="muted">归属 EWY 多头持仓</div>
-                <strong className="exdiv-mono-strong">{position.ewyQty} 股</strong>
+                <div className="muted">
+                  {closeTargetAccount ? `单号 EWY 多头（${closeTargetAccount.label}）` : '归属 EWY 多头持仓'}
+                </div>
+                <strong className="exdiv-mono-strong">{closeScopeEwyQty} 股</strong>
                 <div className="exdiv-mono-sub">
-                  均价：{position.ewyAvgPx ?? '—'} · 初始基准名义 ${position.initialEwyNotionalUsd.toFixed(0)}
+                  均价：{closeScopeEwyAvgPx ?? '—'}
+                  {!closeTargetAccount ? ` · 初始基准名义 $${position.initialEwyNotionalUsd.toFixed(0)}` : ''}
                 </div>
               </div>
               <div className="exdiv-leg-card">
-                <div className="muted">归属 KORU 空头持仓</div>
-                <strong className="exdiv-mono-strong">{position.koruQty} 张</strong>
-                <div className="exdiv-mono-sub">均价：{position.koruAvgPx ?? '—'}</div>
+                <div className="muted">
+                  {closeTargetAccount ? `单号 KORU 空头（${closeTargetAccount.label}）` : '归属 KORU 空头持仓'}
+                </div>
+                <strong className="exdiv-mono-strong">{closeScopeKoruQty} 张</strong>
+                <div className="exdiv-mono-sub">均价：{closeScopeKoruAvgPx ?? '—'}</div>
               </div>
             </div>
 
             <div className="exdiv-summary-strip">
-              <span>已实现盈亏：{formatUsd(position.realizedPnlUsd)}</span>
-              <span>累计手续费：${position.feesUsd.toFixed(2)}</span>
+              <span>已实现盈亏：{formatUsd(pool?.summary.realizedPnlUsd ?? position.realizedPnlUsd)}</span>
+              <span>累计手续费：${(pool?.summary.feesUsd ?? position.feesUsd).toFixed(2)}</span>
               <span>
-                当前 3:1 指数偏离：{formatSignedPct(metrics.rebalanceAdvice.driftPct)}
-                {metrics.rebalanceAdvice.deltaEwyUsd !== null
+                当前 3:1 指数偏离：{formatSignedPct(closeTargetAccount ? closeTargetAccount.driftPct : metrics.rebalanceAdvice.driftPct)}
+                {!closeTargetAccount && metrics.rebalanceAdvice.deltaEwyUsd !== null
                   ? `（${formatUsd(metrics.rebalanceAdvice.deltaEwyUsd)} / ${metrics.rebalanceAdvice.deltaEwyShares ?? '0'} 股）`
-                  : ''}
+                  : closeTargetAccount?.deltaEwyShares
+                    ? `（差额 ${closeTargetAccount.deltaEwyShares} 股）`
+                    : ''}
               </span>
             </div>
 
-            {position.status === 'attention' ? (
+            {closeScopeStatus === 'attention' ? (
               <Callout tone="warning">
-                当前持仓处于待人工核对（attention）状态，已禁用普通平仓；请先前往下方「残腿与未决修复控制台」完成原号核单、残腿修复或人工交接。
+                当前作用范围内的持仓处于待人工核对（attention）状态，已禁用普通平仓；请先前往下方「残腿与未决修复控制台」完成原号核单、残腿修复或人工交接。
               </Callout>
             ) : null}
 
@@ -964,7 +689,7 @@ export function ExDivOkxKoruTab({ onExpired }: { onExpired: () => void }) {
               >
                 一键全平（预演）
               </button>
-              <span className="muted">只减平仓（L084）不受切价截止与开仓配额限制</span>
+              <span className="muted">只减平仓（L084）不受切价截止、账户停用与开仓配额限制</span>
             </div>
 
             <div className="exdiv-grid">
@@ -991,11 +716,11 @@ export function ExDivOkxKoruTab({ onExpired }: { onExpired: () => void }) {
               ) : null}
               {vm.closeForm.mode === 'qty' ? (
                 <label className="exdiv-field">
-                  <span>EWY 平仓股数（≤ {position.ewyQty}）</span>
+                  <span>EWY 平仓股数（≤ {closeScopeEwyQty}）</span>
                   <input
                     inputMode="decimal"
                     value={vm.closeForm.ewyCloseQty}
-                    placeholder={position.ewyQty}
+                    placeholder={closeScopeEwyQty}
                     onChange={e => vm.updateCloseForm(f => ({ ...f, ewyCloseQty: e.target.value }))}
                   />
                 </label>
@@ -1093,6 +818,38 @@ export function ExDivOkxKoruTab({ onExpired }: { onExpired: () => void }) {
           </div>
         </div>
         <div className="exdiv-card-body">
+          {pool && poolAccounts.length > 0 ? (
+            <div className="exdiv-okx-scope-bar">
+              {multiPool ? (
+                <label className="exdiv-field">
+                  <span>调仓作用范围（全池串行先减后加防 SMP / 单号定向）</span>
+                  <select
+                    data-testid="okx-rebalance-scope-select"
+                    value={vm.rebalanceTargetAccountId}
+                    onChange={e => vm.setRebalanceTargetAccountId(e.target.value)}
+                  >
+                    <option value="">全池串行调仓（先减多并 L234 归零，再加多）</option>
+                    {poolAccounts.map(acc => (
+                      <option key={acc.accountId} value={acc.accountId}>
+                        单号 · {acc.label}（{acc.uidMasked ?? '—'} · EWY {acc.ewyQty} 股 · 偏离 {formatSignedPct(acc.driftPct)}）
+                      </option>
+                    ))}
+                  </select>
+                </label>
+              ) : (
+                <span className="exdiv-mono-sub">
+                  调仓账户：<strong>{poolAccounts[0]!.label}</strong>（{poolAccounts[0]!.uidMasked ?? '—'}）
+                </span>
+              )}
+              {rebalanceTargetAccount ? (
+                <span className="exdiv-mono-sub">
+                  该号偏离：{formatSignedPct(rebalanceTargetAccount.driftPct)}
+                  {rebalanceTargetAccount.deltaEwyShares ? ` · 差额 ${rebalanceTargetAccount.deltaEwyShares} 股` : ''}
+                </span>
+              ) : null}
+            </div>
+          ) : null}
+
           <div className="exdiv-koru-grid exdiv-okx-kpi-grid">
             <div className="exdiv-koru-card">
               <div className="exdiv-koru-label">当前指数偏离方向（3×Q_KORU×P_idx − Q_EWY×P_idx）</div>
@@ -1143,6 +900,8 @@ export function ExDivOkxKoruTab({ onExpired }: { onExpired: () => void }) {
               preview={vm.rebalancePreview}
               busy={busy}
               pollBlocked={pollBlocked}
+              confirmCrossTier={vm.rebalanceConfirmCrossTier}
+              onConfirmCrossTierChange={vm.setRebalanceConfirmCrossTier}
               onSubmit={() => void vm.onSubmitRebalance()}
               onCancel={vm.cancelRebalancePreview}
             />
@@ -1276,6 +1035,7 @@ export function ExDivOkxKoruTab({ onExpired }: { onExpired: () => void }) {
 
       {/* === 7. 残腿与未决修复控制台 === */}
       <section
+        ref={vm.repairPanelRef}
         className={`panel${repairHighlighted ? ' exdiv-okx-repair-alert' : ''}`}
         data-testid="okx-repair-panel"
       >
@@ -1287,10 +1047,47 @@ export function ExDivOkxKoruTab({ onExpired }: { onExpired: () => void }) {
             {' '}残腿与未决修复控制台
           </h2>
           <div className="exdiv-header-actions">
-            {repairHighlighted ? <span className="exdiv-pill danger">需要核查修复</span> : <span className="exdiv-pill ok">无未决异常</span>}
+            {repairHighlighted ? (
+              <span className="exdiv-pill danger">
+                {poolAttentionCount > 0 ? `需要核查修复（${poolAttentionCount} 户待核）` : '需要核查修复'}
+              </span>
+            ) : (
+              <span className="exdiv-pill ok">无未决异常</span>
+            )}
           </div>
         </div>
         <div className="exdiv-card-body">
+          {pool && poolAccounts.length > 0 ? (
+            <div className="exdiv-okx-scope-bar">
+              {multiPool ? (
+                <label className="exdiv-field">
+                  <span>目标修复 / 交接账户（按真实 UID 独立核单，严禁跨号混账）</span>
+                  <select
+                    data-testid="okx-repair-scope-select"
+                    value={vm.repairTargetAccountId}
+                    onChange={e => vm.setRepairTargetAccountId(e.target.value)}
+                  >
+                    {poolAccounts.map(acc => {
+                      const attn = acc.status === 'attention' || acc.positionStatus === 'attention' || acc.hasUncertainOrder;
+                      return (
+                        <option key={acc.accountId} value={acc.accountId}>
+                          {attn ? '[待核] ' : ''}{acc.label}（{acc.uidMasked ?? '—'} · EWY {acc.ewyQty} / KORU {acc.koruQty} · {POOL_ACCOUNT_STATUS_LABELS[acc.status]}）
+                        </option>
+                      );
+                    })}
+                  </select>
+                </label>
+              ) : (
+                <span className="exdiv-mono-sub">
+                  修复目标账户：<strong>{poolAccounts[0]!.label}</strong>（{poolAccounts[0]!.uidMasked ?? '—'}）
+                </span>
+              )}
+              {repairTargetAccount?.attentionReason ? (
+                <div className="exdiv-attention-note">待核原因：{repairTargetAccount.attentionReason}</div>
+              ) : null}
+            </div>
+          ) : null}
+
           <p className="muted">
             遇到超时/未知（uncertain）或首腿成交但对冲未齐时，先点「原号核单」核清 OKX 远端持仓与挂单，再选择「限价补齐」「只减清理」或 L233 双读人工交接，严禁盲目重发。
           </p>
@@ -1299,7 +1096,7 @@ export function ExDivOkxKoruTab({ onExpired }: { onExpired: () => void }) {
             <button
               type="button"
               className="button secondary"
-              disabled={busy || pollBlocked || Boolean(state.degradedReason) || Boolean(activeJob) || !account.ready}
+              disabled={busy || pollBlocked || Boolean(state.degradedReason) || Boolean(activeJob) || !repairAccountReady}
               onClick={() => void vm.onReconcile()}
             >
               原号核单（Reconcile）
@@ -1307,7 +1104,7 @@ export function ExDivOkxKoruTab({ onExpired }: { onExpired: () => void }) {
             <button
               type="button"
               className="button primary"
-              disabled={busy || pollBlocked || Boolean(state.degradedReason) || state.ledgerBlocked || Boolean(activeJob) || !account.ready}
+              disabled={busy || pollBlocked || Boolean(state.degradedReason) || state.ledgerBlocked || Boolean(activeJob) || !repairAccountReady}
               onClick={() => void vm.onPreviewRepair('hedge_fill')}
             >
               预演限价补齐（hedge_fill）
@@ -1315,7 +1112,7 @@ export function ExDivOkxKoruTab({ onExpired }: { onExpired: () => void }) {
             <button
               type="button"
               className="button secondary"
-              disabled={busy || pollBlocked || Boolean(state.degradedReason) || state.ledgerBlocked || Boolean(activeJob) || !account.ready}
+              disabled={busy || pollBlocked || Boolean(state.degradedReason) || state.ledgerBlocked || Boolean(activeJob) || !repairAccountReady}
               onClick={() => void vm.onPreviewRepair('reduce_residual')}
             >
               预演只减清理（reduce_residual）
@@ -1324,6 +1121,12 @@ export function ExDivOkxKoruTab({ onExpired }: { onExpired: () => void }) {
 
           {vm.reconcileResult ? (
             <div className="exdiv-summary-strip" data-testid="okx-reconcile-result">
+              {vm.reconcileResult.accountLabel || vm.reconcileResult.uidMasked ? (
+                <span>
+                  核单账户：{vm.reconcileResult.accountLabel ?? vm.reconcileResult.accountId ?? '—'}
+                  {vm.reconcileResult.uidMasked ? `（${vm.reconcileResult.uidMasked}）` : ''}
+                </span>
+              ) : null}
               <span>核单结果：{vm.reconcileResult.resolved ? '已收敛' : '存在残腿或未决'}</span>
               <span>远端 EWY 多仓：{vm.reconcileResult.remoteEwyLong} 股</span>
               <span>远端 KORU 空仓：{vm.reconcileResult.remoteKoruShort} 张</span>
@@ -1373,7 +1176,7 @@ export function ExDivOkxKoruTab({ onExpired }: { onExpired: () => void }) {
               <button
                 type="button"
                 className="button danger"
-                disabled={busy || pollBlocked || Boolean(state.degradedReason) || Boolean(activeJob) || !account.ready || !vm.handoffConfirmed}
+                disabled={busy || pollBlocked || Boolean(state.degradedReason) || Boolean(activeJob) || !repairAccountReady || !vm.handoffConfirmed}
                 onClick={() => void vm.onHandoff('flat_confirm')}
               >
                 空仓交接（flat_confirm）
@@ -1381,7 +1184,7 @@ export function ExDivOkxKoruTab({ onExpired }: { onExpired: () => void }) {
               <button
                 type="button"
                 className="button secondary"
-                disabled={busy || pollBlocked || Boolean(state.degradedReason) || Boolean(activeJob) || !account.ready || !vm.handoffConfirmed}
+                disabled={busy || pollBlocked || Boolean(state.degradedReason) || Boolean(activeJob) || !repairAccountReady || !vm.handoffConfirmed}
                 onClick={() => void vm.onHandoff('sync_remote')}
               >
                 按实仓同步交接（sync_remote）
@@ -1394,28 +1197,67 @@ export function ExDivOkxKoruTab({ onExpired }: { onExpired: () => void }) {
       {/* === 8. 最近任务与订单审计明细表 === */}
       <section className="panel" data-testid="okx-jobs-table">
         <div className="panel-heading">
-          <h2><AlertTriangle size={15} aria-hidden="true" /> 最近任务与订单审计明细（{jobsList.length} 笔任务 / {auditOrders.length} 笔委托）</h2>
+          <h2><AlertTriangle size={15} aria-hidden="true" /> 最近任务与订单审计明细（{filteredJobs.length} 笔任务 / {filteredOrders.length} 笔委托）</h2>
         </div>
 
+        {pool && poolAccounts.length > 0 ? (
+          <div className="exdiv-okx-account-chips" role="group" aria-label="按账户筛选任务与审计记录">
+            <span className="muted">按账户筛选：</span>
+            <button
+              type="button"
+              data-testid="okx-audit-filter-all"
+              className={`exdiv-chip${vm.auditFilterAccountId === '' ? ' active' : ''}`}
+              onClick={() => vm.setAuditFilterAccountId('')}
+            >
+              全部账户
+            </button>
+            {poolAccounts.map(acc => (
+              <button
+                key={acc.accountId}
+                type="button"
+                data-testid={`okx-audit-filter-${acc.accountId}`}
+                className={`exdiv-chip${vm.auditFilterAccountId === acc.accountId ? ' active' : ''}`}
+                onClick={() => vm.setAuditFilterAccountId(acc.accountId)}
+              >
+                {acc.label}
+              </button>
+            ))}
+          </div>
+        ) : null}
+
         <div className="exdiv-table-wrap">
-          {jobsList.length === 0 ? (
-            <TableEmpty>暂无 OKX 原生 1:3 执行任务记录。</TableEmpty>
+          {filteredJobs.length === 0 ? (
+            <TableEmpty>暂无匹配的 OKX 原生 1:3 执行任务记录。</TableEmpty>
           ) : (
             <table className="data exdiv-table exdiv-okx-jobs-summary">
               <thead>
                 <tr>
                   <th>任务编号 / 动作</th>
+                  <th>归属账户</th>
                   <th>状态</th>
                   <th>批次与成交进度</th>
                   <th>说明与异常</th>
                 </tr>
               </thead>
               <tbody>
-                {jobsList.map(job => (
+                {filteredJobs.map(job => (
                   <tr key={job.id}>
                     <td className="exdiv-mono-cell">
                       <strong>{job.id}</strong>
                       <div className="muted">{JOB_ACTION_LABELS[job.action]} · {fmtUtcTime(job.createdAt)}</div>
+                    </td>
+                    <td className="exdiv-mono-cell">
+                      {job.scope === 'pool' ? (
+                        <>
+                          <div>全池轮转（{job.participatingAccountCount ?? '—'} 户）</div>
+                          {job.currentAccountLabel ? <div className="muted">当前 {job.currentAccountLabel}</div> : null}
+                        </>
+                      ) : (
+                        <>
+                          <div>{job.targetAccountLabel ?? job.currentAccountLabel ?? '单账户'}</div>
+                          <div className="muted">{job.bindingUid || '—'}</div>
+                        </>
+                      )}
                     </td>
                     <td>
                       <span className={`exdiv-status-pill st-${job.status === 'completed' ? 'open' : job.status === 'attention' || job.status === 'failed' ? 'attention' : job.status === 'running' || job.status === 'stopping' ? 'closing' : 'closed'}`}>
@@ -1437,12 +1279,13 @@ export function ExDivOkxKoruTab({ onExpired }: { onExpired: () => void }) {
           )}
         </div>
 
-        {auditOrders.length > 0 ? (
+        {filteredOrders.length > 0 ? (
           <div className="exdiv-table-wrap exdiv-okx-orders-wrap">
             <table className="data exdiv-table exdiv-okx-audit-table">
               <thead>
                 <tr>
                   <th>clOrdId</th>
+                  <th>归属账户</th>
                   <th>角色</th>
                   <th>合约与方向</th>
                   <th>类型</th>
@@ -1452,11 +1295,15 @@ export function ExDivOkxKoruTab({ onExpired }: { onExpired: () => void }) {
                 </tr>
               </thead>
               <tbody>
-                {auditOrders.map(({ order }) => (
+                {filteredOrders.map(({ job, order }) => (
                   <tr key={order.clOrdId}>
                     <td className="exdiv-mono-cell">
                       <div>{order.clOrdId}</div>
                       {order.remoteOrdId ? <div className="muted">ordId {order.remoteOrdId}</div> : null}
+                    </td>
+                    <td className="exdiv-mono-cell">
+                      <div>{order.accountLabel ?? job.targetAccountLabel ?? job.currentAccountLabel ?? '—'}</div>
+                      <div className="muted">{order.uidMasked ?? job.bindingUid ?? '—'}</div>
                     </td>
                     <td className="exdiv-mono-cell">
                       <span className="exdiv-tag">{order.role}</span>

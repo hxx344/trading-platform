@@ -323,7 +323,11 @@ export function assembleNativeVenues(input: NativeVenuesAssemblyInput) {
     beforeChange: () => {
       const okxClaims = getExdivArb()?.okxL205Claims?.();
       if (okxClaims) {
-        if (okxClaims.usesNativeOkxAccount && okxClaims.hasActivePositionOrJob) {
+        const accountClaims = okxClaims.accountClaims;
+        const nativeBusy = accountClaims && accountClaims.length > 0
+          ? accountClaims.some(claim => claim.accountSource === 'native' && (claim.hasActivePositionOrJob || claim.attention))
+          : (okxClaims.usesNativeOkxAccount && okxClaims.hasActivePositionOrJob);
+        if (nativeBusy) {
           throw new ContractError(
             409,
             'account_busy',

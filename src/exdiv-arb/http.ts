@@ -37,6 +37,29 @@ function requireRequestId(raw: unknown): string {
   return raw;
 }
 
+const CREDENTIAL_FIELD_NAMES = new Set(['apiKey', 'apiSecret', 'passphrase', 'accountId', 'dedicated', 'native', 'isolated', 'cross']);
+
+function redactCredentialError(error: unknown, body: unknown): never {
+  if (!(error instanceof ContractError)) throw error;
+  let message = error.message;
+  if (body && typeof body === 'object' && !Array.isArray(body)) {
+    const rec = body as Record<string, unknown>;
+    for (const key of ['apiSecret', 'passphrase', 'apiKey'] as const) {
+      const val = rec[key];
+      if (typeof val !== 'string') continue;
+      const trimmed = val.trim();
+      if (trimmed.length >= 6 && !CREDENTIAL_FIELD_NAMES.has(trimmed) && message.includes(trimmed)) {
+        message = message.split(trimmed).join('[redacted]');
+      }
+    }
+  }
+  const clean = sanitizeErrorText(message, 400);
+  if (clean !== error.message) {
+    throw new ContractError(error.status, error.code, clean);
+  }
+  throw error;
+}
+
 export function exdivArbTradeRequests(
   engine: ExDivEngine | undefined,
   okxKoru?: OkxKoruEngine | undefined,
@@ -45,6 +68,7 @@ export function exdivArbTradeRequests(
     operations: [
       'settings', 'auto-rule', 'open', 'close', 'reconcile', 'dismiss', 'koru-rebalance-config', 'rebalance', 'sync-remote',
       'okx-config', 'okx-open', 'okx-close', 'okx-stop', 'okx-rebalance', 'okx-reconcile', 'okx-repair', 'okx-handoff',
+      'okx-account-update', 'okx-account-remove',
     ],
     writePaths: [
       `${basePath}/settings`,
@@ -64,6 +88,8 @@ export function exdivArbTradeRequests(
       `${okxBasePath}/reconcile`,
       `${okxBasePath}/repair`,
       `${okxBasePath}/handoff`,
+      `${okxBasePath}/accounts/update`,
+      `${okxBasePath}/accounts/remove`,
     ],
     read({ operation, requestId }, { subject }) {
       const rec = operation.startsWith('okx-')
@@ -243,6 +269,32 @@ export function exdivArbHttp(
         return ok(await active.saveDedicatedAccount(body, request.signal));
       }),
       okxRoute('POST', `${okxBasePath}/account/dedicated/reset`, active => ok(active.resetDedicatedAccount())),
+      okxRoute('POST', `${okxBasePath}/accounts/add`, async (active, request) => {
+        const body = await request.readJson({ maxBytes: MAX_JSON_BYTES });
+        try {
+          return ok(await active.addPoolAccount(body, request.signal));
+        } catch (error) {
+          redactCredentialError(error, body);
+        }
+      }),
+      okxRoute('POST', `${okxBasePath}/accounts/credentials`, async (active, request) => {
+        const body = await request.readJson({ maxBytes: MAX_JSON_BYTES });
+        try {
+          return ok(await active.rotatePoolAccountCredentials(body, request.signal));
+        } catch (error) {
+          redactCredentialError(error, body);
+        }
+      }),
+      okxRoute('POST', `${okxBasePath}/accounts/update`, async (active, request, sessionId) => {
+        const body = await request.readJson({ maxBytes: MAX_JSON_BYTES });
+        const requestId = requireRequestId((body as { requestId?: unknown })?.requestId);
+        return ok(await active.updatePoolAccount(body, requestId, sessionId));
+      }),
+      okxRoute('POST', `${okxBasePath}/accounts/remove`, async (active, request, sessionId) => {
+        const body = await request.readJson({ maxBytes: MAX_JSON_BYTES });
+        const requestId = requireRequestId((body as { requestId?: unknown })?.requestId);
+        return ok(await active.removePoolAccount(body, requestId, sessionId));
+      }),
       okxRoute('POST', `${okxBasePath}/preview/open`, async (active, request) => {
         const body = await request.readJson({ maxBytes: MAX_JSON_BYTES });
         return ok(await active.previewOpen(body, request.signal));
@@ -276,9 +328,9 @@ export function exdivArbHttp(
         return ok(await active.executeRebalance(body, requestId, sessionId, request.signal));
       }),
       okxRoute('POST', `${okxBasePath}/reconcile`, async (active, request, sessionId) => {
-        const body = exactKeys(await request.readJson({ maxBytes: MAX_JSON_BYTES }), ['requestId']);
+        const body = exactKeys(await request.readJson({ maxBytes: MAX_JSON_BYTES }), ['requestId'], ['accountId']);
         const requestId = requireRequestId(body.requestId);
-        return ok(await active.reconcile(requestId, sessionId, request.signal));
+        return ok(await active.reconcile(requestId, sessionId, request.signal, body));
       }),
       okxRoute('POST', `${okxBasePath}/preview/repair`, async (active, request) => {
         const body = await request.readJson({ maxBytes: MAX_JSON_BYTES });

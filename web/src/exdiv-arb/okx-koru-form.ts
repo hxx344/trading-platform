@@ -1,4 +1,9 @@
 // OKX 原生 3× EWY Maker + 1× KORU Taker 除息套利前端纯函数表单校验、费率试算与错误指引（无 DOM 依赖，便于 web/test 离线单测）。
+import {
+  OKX_EWY_DEFAULT_MAX_SHARES,
+  OKX_EWY_TIER2_CROSSOVER_SHARES,
+  OKX_KORU_DEFAULT_MAX_SHARES,
+} from '../../../src/exdiv-arb/okx-koru/types.ts';
 import type {
   OkxKoruAccountSource,
   OkxKoruConfig,
@@ -7,8 +12,12 @@ import type {
   OkxKoruNyCloseInfo,
   OkxKoruOrderRole,
   OkxKoruOrderStatus,
+  OkxKoruPoolAccountKind,
+  OkxKoruPoolAccountStatus,
+  OkxKoruPoolFaultPolicy,
   OkxKoruRebalanceAdviceAction,
   OkxKoruRebalanceOutcome,
+  OkxKoruTierStatus,
 } from '../../../src/exdiv-arb/okx-koru/types.ts';
 import { formatCutoffUtc8 } from './exdiv-arb-form.ts';
 
@@ -16,7 +25,41 @@ const API_KEY_RE = /^[\x21-\x7e]{1,128}$/;
 const API_SECRET_RE = /^[\x21-\x7e]{1,256}$/;
 const PASSPHRASE_RE = /^[\x21-\x7e](?:[\x20-\x7e]{6,126})[\x21-\x7e]$/;
 const DECIMAL_POS_RE = /^\d+(?:\.\d{1,8})?$/;
+const CONTROL_CHAR_RE = /[\x00-\x1f\x7f]/;
 const ACCOUNT_SOURCES: readonly OkxKoruAccountSource[] = ['dedicated', 'native', 'oil'];
+const POOL_FAULT_POLICIES: readonly OkxKoruPoolFaultPolicy[] = ['pause_all', 'isolate_faulty'];
+const POOL_ACCOUNT_KINDS: readonly OkxKoruPoolAccountKind[] = ['dedicated', 'native', 'oil'];
+const MAX_POOL_LABEL_LENGTH = 32;
+const MIN_EWY_CAP_SHARES = 1;
+const MAX_EWY_CAP_SHARES = 50_000;
+const MIN_KORU_CAP_SHARES = 1;
+const MAX_KORU_CAP_SHARES = 500_000;
+
+export const POOL_FAULT_POLICY_LABELS: Record<OkxKoruPoolFaultPolicy, string> = {
+  pause_all: '任一号异常暂停全池（保守默认）',
+  isolate_faulty: '隔离故障号，余号继续轮转',
+};
+
+export const POOL_ACCOUNT_STATUS_LABELS: Record<OkxKoruPoolAccountStatus, string> = {
+  active_token: '持令牌执行中',
+  healthy: '健康就绪',
+  capped: '已达甜点硬帽',
+  attention: '待人工核对',
+  disabled: '已停用',
+  unavailable: '不可用',
+};
+
+export const TIER_STATUS_LABELS: Record<OkxKoruTierStatus, string> = {
+  sweet_40x: '40× 甜点档',
+  buffer_zone: '935–950 股缓冲带',
+  crossed_20x: '已跨档 · 20× 档',
+};
+
+export const POOL_ACCOUNT_KIND_LABELS: Record<OkxKoruPoolAccountKind, string> = {
+  dedicated: '独立专户',
+  native: '复用交易账户',
+  oil: '复用托管全仓',
+};
 
 export const ACCOUNT_SOURCE_LABELS: Record<OkxKoruAccountSource, string> = {
   dedicated: 'OKX 专户（独立录入）',
@@ -160,6 +203,322 @@ export function validateOkxDedicatedAccountInput(input: {
   return null;
 }
 
+export interface OkxKoruEwyTierMeta {
+  shares: number;
+  effectiveCap: number;
+  tierLine: number;
+  tierStatus: OkxKoruTierStatus;
+  tierShortLabel: string;
+  summaryLabel: string;
+  progressValue: number;
+  progressMax: number;
+  tone: 'ok' | 'warn' | 'danger';
+}
+
+export function calcEwyTierMeta(
+  ewyQty: string | number,
+  effectiveMaxEwyShares: number,
+): OkxKoruEwyTierMeta {
+  const rawShares = typeof ewyQty === 'string'
+    ? (ewyQty.trim() ? Number(ewyQty.trim()) : 0)
+    : ewyQty;
+  const shares = typeof rawShares === 'number' && Number.isFinite(rawShares) && rawShares > 0
+    ? round4(rawShares)
+    : 0;
+  const effectiveCap = typeof effectiveMaxEwyShares === 'number'
+    && Number.isFinite(effectiveMaxEwyShares)
+    && effectiveMaxEwyShares > 0
+    ? round4(effectiveMaxEwyShares)
+    : OKX_EWY_DEFAULT_MAX_SHARES;
+  const tierLine = OKX_EWY_TIER2_CROSSOVER_SHARES;
+  const progressMax = tierLine;
+  const progressValue = Math.min(progressMax, Math.max(0, shares));
+
+  let tierStatus: OkxKoruTierStatus;
+  let tierShortLabel: string;
+  let tone: 'ok' | 'warn' | 'danger';
+  if (shares > tierLine) {
+    tierStatus = 'crossed_20x';
+    tierShortLabel = '20× 档';
+    tone = 'danger';
+  } else if (shares > effectiveCap) {
+    tierStatus = 'buffer_zone';
+    tierShortLabel = '缓冲带';
+    tone = 'warn';
+  } else {
+    tierStatus = 'sweet_40x';
+    tierShortLabel = '40× 档';
+    tone = 'ok';
+  }
+
+  const sharesText = String(shares);
+  return {
+    shares,
+    effectiveCap,
+    tierLine,
+    tierStatus,
+    tierShortLabel,
+    summaryLabel: `${sharesText}/${tierLine} 股 · ${tierShortLabel}`,
+    progressValue,
+    progressMax,
+    tone,
+  };
+}
+
+export function calcPoolEffectiveLeverage(
+  totalNotionalUsd: number | null | undefined,
+  totalEquityUsd: number | null | undefined,
+): number | null {
+  if (
+    typeof totalNotionalUsd !== 'number'
+    || typeof totalEquityUsd !== 'number'
+    || !Number.isFinite(totalNotionalUsd)
+    || !Number.isFinite(totalEquityUsd)
+    || totalNotionalUsd < 0
+    || totalEquityUsd <= 0
+  ) {
+    return null;
+  }
+  const lev = totalNotionalUsd / totalEquityUsd;
+  if (!Number.isFinite(lev)) return null;
+  return round4(lev);
+}
+
+export function formatMarginBuffer(pct: number | null | undefined): string {
+  if (typeof pct !== 'number' || !Number.isFinite(pct)) return '—';
+  const fixed = pct.toFixed(1);
+  if (Number(fixed) === 0) return '0.0%';
+  return `${fixed}%`;
+}
+
+function validatePoolAccountLabel(raw: string | undefined): { ok: true; value: string } | { ok: false; error: string } {
+  const source = raw ?? '';
+  if (CONTROL_CHAR_RE.test(source)) {
+    return { ok: false, error: '账户标签不能包含换行或控制字符' };
+  }
+  const trimmed = source.trim();
+  if (!trimmed) {
+    return { ok: false, error: '请填写账户标签' };
+  }
+  if (trimmed.length > MAX_POOL_LABEL_LENGTH) {
+    return { ok: false, error: `账户标签长度不能超过 ${MAX_POOL_LABEL_LENGTH} 个字符` };
+  }
+  return { ok: true, value: trimmed };
+}
+
+function parseOptionalCapOverride(
+  raw: string | undefined,
+  min: number,
+  max: number,
+  label: string,
+): { ok: true; value: number | null } | { ok: false; error: string } {
+  if (raw === undefined || raw === null) return { ok: true, value: null };
+  const trimmed = raw.trim();
+  if (!trimmed) return { ok: true, value: null };
+  const parsed = parseStrictFinite(trimmed, min, max, label);
+  if (!parsed.ok) return parsed;
+  return { ok: true, value: parsed.value };
+}
+
+function ewyCapAboveTierWarning(cap: number | null): string[] {
+  if (cap !== null && cap > OKX_EWY_TIER2_CROSSOVER_SHARES) {
+    return [
+      `EWY 单账户硬帽（${cap} 股）已超过 ${OKX_EWY_TIER2_CROSSOVER_SHARES} 股（OKX 第 2 档 40× 红线），建仓越过 ${OKX_EWY_TIER2_CROSSOVER_SHARES} 股将掉入 20× 档并显著抬高保证金占用。`,
+    ];
+  }
+  return [];
+}
+
+export interface OkxPoolAccountInput {
+  kind: OkxKoruPoolAccountKind;
+  label: string;
+  apiKey?: string;
+  apiSecret?: string;
+  passphrase?: string;
+  maxEwySharesOverride?: string;
+  maxKoruSharesOverride?: string;
+  enabled?: boolean;
+}
+
+export interface OkxPoolAccountPayload {
+  kind: OkxKoruPoolAccountKind;
+  label: string;
+  apiKey?: string;
+  apiSecret?: string;
+  passphrase?: string;
+  maxEwySharesOverride: number | null;
+  maxKoruSharesOverride: number | null;
+  enabled: boolean;
+}
+
+export function validateOkxPoolAccountInput(
+  input: OkxPoolAccountInput,
+): { error: string } | { payload: OkxPoolAccountPayload; warnings: string[] } {
+  if (!input || typeof input !== 'object') {
+    return { error: '账户参数无效' };
+  }
+  if (!POOL_ACCOUNT_KINDS.includes(input.kind)) {
+    return { error: '账户类型须为独立专户、复用交易账户或复用托管全仓之一' };
+  }
+  const labelRes = validatePoolAccountLabel(input.label);
+  if (!labelRes.ok) return { error: labelRes.error };
+
+  if (input.enabled !== undefined && typeof input.enabled !== 'boolean') {
+    return { error: '启用状态须为布尔值' };
+  }
+
+  let dedicatedCreds: { apiKey: string; apiSecret: string; passphrase: string } | null = null;
+  if (input.kind === 'dedicated') {
+    const credErr = validateOkxDedicatedAccountInput({
+      apiKey: input.apiKey ?? '',
+      apiSecret: input.apiSecret ?? '',
+      passphrase: input.passphrase ?? '',
+    });
+    if (credErr) return { error: credErr };
+    dedicatedCreds = {
+      apiKey: (input.apiKey ?? '').trim(),
+      apiSecret: (input.apiSecret ?? '').trim(),
+      passphrase: input.passphrase ?? '',
+    };
+  }
+
+  const ewyCap = parseOptionalCapOverride(
+    input.maxEwySharesOverride,
+    MIN_EWY_CAP_SHARES,
+    MAX_EWY_CAP_SHARES,
+    '单账户 EWY 硬帽覆写（股）',
+  );
+  if (!ewyCap.ok) return { error: ewyCap.error };
+
+  const koruCap = parseOptionalCapOverride(
+    input.maxKoruSharesOverride,
+    MIN_KORU_CAP_SHARES,
+    MAX_KORU_CAP_SHARES,
+    '单账户 KORU 硬帽覆写（股）',
+  );
+  if (!koruCap.ok) return { error: koruCap.error };
+
+  const payload: OkxPoolAccountPayload = {
+    kind: input.kind,
+    label: labelRes.value,
+    ...(dedicatedCreds ?? {}),
+    maxEwySharesOverride: ewyCap.value,
+    maxKoruSharesOverride: koruCap.value,
+    enabled: input.enabled ?? true,
+  };
+  return {
+    payload,
+    warnings: ewyCapAboveTierWarning(ewyCap.value),
+  };
+}
+
+export interface OkxPoolAccountPatchInput {
+  label: string;
+  enabled: boolean;
+  maxEwySharesOverride: string;
+  maxKoruSharesOverride: string;
+}
+
+export interface OkxPoolAccountPatchPayload {
+  label: string;
+  enabled: boolean;
+  maxEwySharesOverride: number | null;
+  maxKoruSharesOverride: number | null;
+}
+
+export function validateOkxPoolAccountPatchInput(
+  input: OkxPoolAccountPatchInput,
+): { error: string } | { payload: OkxPoolAccountPatchPayload; warnings: string[] } {
+  if (!input || typeof input !== 'object') {
+    return { error: '账户编辑参数无效' };
+  }
+  const labelRes = validatePoolAccountLabel(input.label);
+  if (!labelRes.ok) return { error: labelRes.error };
+
+  if (typeof input.enabled !== 'boolean') {
+    return { error: '启用状态须为布尔值' };
+  }
+
+  const ewyCap = parseOptionalCapOverride(
+    input.maxEwySharesOverride,
+    MIN_EWY_CAP_SHARES,
+    MAX_EWY_CAP_SHARES,
+    '单账户 EWY 硬帽覆写（股）',
+  );
+  if (!ewyCap.ok) return { error: ewyCap.error };
+
+  const koruCap = parseOptionalCapOverride(
+    input.maxKoruSharesOverride,
+    MIN_KORU_CAP_SHARES,
+    MAX_KORU_CAP_SHARES,
+    '单账户 KORU 硬帽覆写（股）',
+  );
+  if (!koruCap.ok) return { error: koruCap.error };
+
+  return {
+    payload: {
+      label: labelRes.value,
+      enabled: input.enabled,
+      maxEwySharesOverride: ewyCap.value,
+      maxKoruSharesOverride: koruCap.value,
+    },
+    warnings: ewyCapAboveTierWarning(ewyCap.value),
+  };
+}
+
+export interface OkxPoolDefaultsDraftInput {
+  poolFaultPolicy: OkxKoruPoolFaultPolicy;
+  defaultMaxEwySharesPerAccount: string;
+  defaultMaxKoruSharesPerAccount: string;
+  rebalanceBlockAboveTierLine: boolean;
+}
+
+export interface OkxPoolDefaultsPayload {
+  poolFaultPolicy: OkxKoruPoolFaultPolicy;
+  defaultMaxEwySharesPerAccount: number;
+  defaultMaxKoruSharesPerAccount: number;
+  rebalanceBlockAboveTierLine: boolean;
+}
+
+export function validateOkxPoolDefaultsDraft(
+  input: OkxPoolDefaultsDraftInput,
+): { error: string } | { payload: OkxPoolDefaultsPayload; warnings: string[] } {
+  if (!input || typeof input !== 'object') {
+    return { error: '账户池默认配置无效' };
+  }
+  if (!POOL_FAULT_POLICIES.includes(input.poolFaultPolicy)) {
+    return { error: '故障隔离策略须为暂停全池或隔离故障号之一' };
+  }
+  if (typeof input.rebalanceBlockAboveTierLine !== 'boolean') {
+    return { error: '950 股跨档拦截开关须为布尔值' };
+  }
+  const ewyCap = parseStrictFinite(
+    input.defaultMaxEwySharesPerAccount,
+    MIN_EWY_CAP_SHARES,
+    MAX_EWY_CAP_SHARES,
+    '池级默认单账户 EWY 硬帽（股）',
+  );
+  if (!ewyCap.ok) return { error: ewyCap.error };
+
+  const koruCap = parseStrictFinite(
+    input.defaultMaxKoruSharesPerAccount,
+    MIN_KORU_CAP_SHARES,
+    MAX_KORU_CAP_SHARES,
+    '池级默认单账户 KORU 硬帽（股）',
+  );
+  if (!koruCap.ok) return { error: koruCap.error };
+
+  return {
+    payload: {
+      poolFaultPolicy: input.poolFaultPolicy,
+      defaultMaxEwySharesPerAccount: ewyCap.value,
+      defaultMaxKoruSharesPerAccount: koruCap.value,
+      rebalanceBlockAboveTierLine: input.rebalanceBlockAboveTierLine,
+    },
+    warnings: ewyCapAboveTierWarning(ewyCap.value),
+  };
+}
+
 export function validateOkxKoruConfigDraft(draft: Partial<OkxKoruConfig>): string | null {
   if (!draft || typeof draft !== 'object') return '配置对象无效';
 
@@ -168,6 +527,12 @@ export function validateOkxKoruConfigDraft(draft: Partial<OkxKoruConfig>): strin
   }
   if (draft.autoRebalanceEnabled !== undefined && typeof draft.autoRebalanceEnabled !== 'boolean') {
     return '自动调仓开关须为布尔值';
+  }
+  if (draft.poolFaultPolicy !== undefined && !POOL_FAULT_POLICIES.includes(draft.poolFaultPolicy)) {
+    return '故障隔离策略须为暂停全池或隔离故障号之一';
+  }
+  if (draft.rebalanceBlockAboveTierLine !== undefined && typeof draft.rebalanceBlockAboveTierLine !== 'boolean') {
+    return '950 股跨档拦截开关须为布尔值';
   }
 
   const numericChecks: readonly [keyof OkxKoruConfig, number, number, string, boolean?][] = [
@@ -196,6 +561,10 @@ export function validateOkxKoruConfigDraft(draft: Partial<OkxKoruConfig>): strin
     ['rebalancePauseAddAboveDiscountRealizedPct', 0, 100, '贴水兑现暂停加多阈值（%）'],
     ['rebalancePauseAddAboveDailyFundingBp', 0, 1_000, '日化资金费暂停加多阈值（bp）'],
     ['rebalanceMismatchTolerancePct', 0.1, 20, '实仓核对容差（%）'],
+    ['defaultMaxEwySharesPerAccount', MIN_EWY_CAP_SHARES, MAX_EWY_CAP_SHARES, '池级默认单账户 EWY 硬帽（股）'],
+    ['defaultMaxKoruSharesPerAccount', MIN_KORU_CAP_SHARES, MAX_KORU_CAP_SHARES, '池级默认单账户 KORU 硬帽（股）'],
+    ['minAccountAvailMarginUsd', 0, 10_000_000, '单账户最低可用保证金门控（USD）'],
+    ['minMarginRatioAlarm', 0, 1_000, '单账户保证金率告警阈值'],
   ];
 
   for (const [key, min, max, label, integer] of numericChecks) {
@@ -204,6 +573,15 @@ export function validateOkxKoruConfigDraft(draft: Partial<OkxKoruConfig>): strin
       const err = checkNumericRange(val, min, max, label, Boolean(integer));
       if (err) return err;
     }
+  }
+
+  if (draft.maxEntryBasisKoruBp !== undefined && draft.maxEntryBasisKoruBp !== null) {
+    const err = checkNumericRange(draft.maxEntryBasisKoruBp, -10_000, 10_000, '批间进场综合贴水门控上限（bp）');
+    if (err) return err;
+  }
+  if (draft.maxDailyFundingKoruBp !== undefined && draft.maxDailyFundingKoruBp !== null) {
+    const err = checkNumericRange(draft.maxDailyFundingKoruBp, -10_000, 10_000, '批间日化净资金费门控上限（bp）');
+    if (err) return err;
   }
 
   if (
@@ -463,6 +841,44 @@ const ERROR_CODE_HINTS: Readonly<Record<string, string>> = {
     '已过 2026-12-29 09:00 UTC+8 除息切价门控，已停止新开仓与加多调仓（只减平仓与减多调仓不受限制）。',
   exdiv_okx_degraded:
     'OKX 原生 1:3 子引擎当前处于降级状态，请先核查服务日志与独立状态库。',
+  duplicate_uid:
+    '该 OKX 账户真实 UID 已存在于账户池中（主/子账户按真实 UID 严格去重，跨独立专户与平台复用来源共享去重），无需重复录入；如需更换密钥请执行凭据轮换。',
+  pool_empty:
+    'OKX 多账户凭据池为空，尚未录入或接入任何全仓账户；请先在上方「多账户池管理」录入专户或接入平台全仓账户后再操作。',
+  no_enabled_accounts:
+    '账户池中当前没有已启用且就绪的全仓账户，无法分配轮转执行令牌；请先启用至少一个健康账户并核验全仓模式后再试。',
+  pool_all_capped:
+    '所有已启用账户均已达到 EWY（默认 935 股 40× 甜点档）或 KORU 硬帽上限，当前无剩余可开仓容量；请新增账户、调整硬帽或降低目标名义额后再预演。',
+  pool_paused_by_fault:
+    '账户池因存在待人工核对（attention）账户且当前策略为「任一号异常暂停全池」，已冻结全池新开仓与续批；请先核清故障账户，或审慎评估后切换为「隔离故障号」策略。',
+  pool_token_busy:
+    '全局单令牌轮转调度器正被另一账户持有执行（任一时刻全池仅允许单户挂单与对冲），请等待当前批次结清释放令牌，或点击「停止续批」收敛后再试。',
+  account_not_found:
+    '未在 OKX 账户池中找到指定账户（可能已被移除或编号已失效），请刷新页面同步最新账户池列表后再操作。',
+  account_disabled:
+    '目标 OKX 账户当前处于停用状态，已拒绝新开仓或加多请求（只减平仓与残腿修复不受停用限制）；请先启用该账户后再试。',
+  account_has_position:
+    '该 OKX 账户当前仍有活跃持仓、待人工核对（attention）状态或未结清委托/屏障记录，禁止移除；请先只减平清全部持仓并完成原号核单或人工交接后再移除。',
+  account_cap_exceeded:
+    '目标下单量超出该账户有效 EWY 或 KORU 股数硬帽上限，已按单号风控硬顶拦截；请调低目标名义额、检查单号硬帽或改用池级轮转分摊。',
+  tier_950_cross_blocked:
+    '收盘补多调仓将使账户 EWY 持仓越过 950 股（OKX 第 2 档 40× 红线，超线掉入 20× 档），当前已开启硬顶拦截；请维持 40× 甜点档安全仓位，或关闭自动拦截后重新预演并显式确认。',
+  tier_950_confirm_required:
+    '本次手动调仓将使部分账户 EWY 持仓越过 950 股并掉入 20× 杠杆档，须在预演区显式勾选「确认越过 950 股红线」后方可提交执行。',
+  account_label_duplicate:
+    '账户标签与池内现有账户重名，请更换为唯一的区分标签（如「子户-A」「主户-01」）后重试。',
+  pool_revision_conflict:
+    'OKX 账户池配置已在其他窗口发生变更（poolRevision 冲突），请刷新页面核对最新账户状态与硬帽后再重新操作。',
+  smp_same_master_conflict:
+    '检测到同主账户（mainUid）下多个子账户存在潜在自成交（SMP）风险，已阻断并发或反向挂单；请等待当前令牌账户委托 L234 归零结清后再串行执行。',
+  read_only_key_rejected:
+    '检测到提交的 OKX API Key 为只读权限（缺少交易权限），本模块严禁接入只读或资产账本密钥；请在 OKX 创建带交易权限且绑定出口 IP 白名单的全仓 API Key 后重录。',
+  account_id_required:
+    '多账户池模式下须明确指定目标账户（accountId）以防跨号误操作，请先在操作区选择具体账户后再提交。',
+  pool_full:
+    'OKX 独立专户数量已达池容量上限（最多 16 个专户），无法继续新增；请先移除已平清的闲置专户后再录入。',
+  okx_account_changed:
+    '轮换提交的新 OKX 凭据对应真实 UID 与原账户不一致，已拒绝覆盖以防账本串户；如需接入新 UID 请通过「新增账户」录入。',
 };
 
 const KNOWN_ERROR_CODES = Object.keys(ERROR_CODE_HINTS).sort((a, b) => b.length - a.length);
@@ -572,6 +988,14 @@ export interface OkxKoruConfigDraft {
   rebalancePauseAddAboveDiscountRealizedPct: string;
   rebalancePauseAddAboveDailyFundingBp: string;
   rebalanceMismatchTolerancePct: string;
+  poolFaultPolicy: OkxKoruPoolFaultPolicy;
+  defaultMaxEwySharesPerAccount: string;
+  defaultMaxKoruSharesPerAccount: string;
+  rebalanceBlockAboveTierLine: boolean;
+  minAccountAvailMarginUsd?: string;
+  minMarginRatioAlarm?: string;
+  maxEntryBasisKoruBp?: string;
+  maxDailyFundingKoruBp?: string;
 }
 
 export function okxKoruConfigToDraft(config: OkxKoruConfig): OkxKoruConfigDraft {
@@ -604,8 +1028,51 @@ export function okxKoruConfigToDraft(config: OkxKoruConfig): OkxKoruConfigDraft 
     rebalancePauseAddAboveDiscountRealizedPct: String(config.rebalancePauseAddAboveDiscountRealizedPct),
     rebalancePauseAddAboveDailyFundingBp: String(config.rebalancePauseAddAboveDailyFundingBp),
     rebalanceMismatchTolerancePct: String(config.rebalanceMismatchTolerancePct),
+    poolFaultPolicy: config.poolFaultPolicy ?? 'pause_all',
+    defaultMaxEwySharesPerAccount: String(config.defaultMaxEwySharesPerAccount ?? OKX_EWY_DEFAULT_MAX_SHARES),
+    defaultMaxKoruSharesPerAccount: String(config.defaultMaxKoruSharesPerAccount ?? OKX_KORU_DEFAULT_MAX_SHARES),
+    rebalanceBlockAboveTierLine: config.rebalanceBlockAboveTierLine ?? true,
+    minAccountAvailMarginUsd: String(config.minAccountAvailMarginUsd ?? 0),
+    minMarginRatioAlarm: String(config.minMarginRatioAlarm ?? 0),
+    maxEntryBasisKoruBp:
+      config.maxEntryBasisKoruBp === null || config.maxEntryBasisKoruBp === undefined
+        ? ''
+        : String(config.maxEntryBasisKoruBp),
+    maxDailyFundingKoruBp:
+      config.maxDailyFundingKoruBp === null || config.maxDailyFundingKoruBp === undefined
+        ? ''
+        : String(config.maxDailyFundingKoruBp),
   };
 }
+
+export const configToOkxKoruDraft = okxKoruConfigToDraft;
+
+type OkxKoruRequiredNumericDraftKey =
+  | 'makerFeeBp'
+  | 'takerFeeBp'
+  | 'defaultTotalNotionalUsd'
+  | 'defaultSliceEwyNotionalUsd'
+  | 'maxTotalNotionalUsd'
+  | 'slippageBp'
+  | 'maxQuoteAgeMs'
+  | 'maxPairSkewMs'
+  | 'maxChaseTicks'
+  | 'maxRepostsPerSlice'
+  | 'makerOrderTimeoutMs'
+  | 'sliceIntervalSec'
+  | 'rebalanceWindowStartBeforeCloseMin'
+  | 'rebalanceWindowEndBeforeCloseMin'
+  | 'rebalanceMinDriftPct'
+  | 'rebalanceMinDeltaUsd'
+  | 'rebalanceForceDeltaUsd'
+  | 'rebalanceMaxOrderNotionalUsd'
+  | 'rebalanceMaxSlicesPerRound'
+  | 'rebalanceMaxEwyNotionalUsd'
+  | 'rebalanceMaxEwyMultiplierOfBase'
+  | 'rebalanceMinAvailableMarginUsd'
+  | 'rebalancePauseAddAboveDiscountRealizedPct'
+  | 'rebalancePauseAddAboveDailyFundingBp'
+  | 'rebalanceMismatchTolerancePct';
 
 export function parseOkxKoruConfigDraft(
   draft: OkxKoruConfigDraft,
@@ -618,7 +1085,7 @@ export function parseOkxKoruConfigDraft(
     return { ok: true, value: v };
   };
 
-  const fields: readonly [keyof Omit<OkxKoruConfigDraft, 'revision' | 'accountSource' | 'autoRebalanceEnabled'>, string][] = [
+  const fields: readonly [OkxKoruRequiredNumericDraftKey, string][] = [
     ['makerFeeBp', 'Maker 费率（bp）'],
     ['takerFeeBp', 'Taker 费率（bp）'],
     ['defaultTotalNotionalUsd', '默认总名义额（USD）'],
@@ -653,6 +1120,48 @@ export function parseOkxKoruConfigDraft(
     parsed[key] = r.value;
   }
 
+  let defaultMaxEwySharesPerAccount = OKX_EWY_DEFAULT_MAX_SHARES;
+  if (draft.defaultMaxEwySharesPerAccount !== undefined) {
+    const r = num(draft.defaultMaxEwySharesPerAccount, '池级默认单账户 EWY 硬帽（股）');
+    if (!r.ok) return { error: r.error };
+    defaultMaxEwySharesPerAccount = r.value;
+  }
+
+  let defaultMaxKoruSharesPerAccount = OKX_KORU_DEFAULT_MAX_SHARES;
+  if (draft.defaultMaxKoruSharesPerAccount !== undefined) {
+    const r = num(draft.defaultMaxKoruSharesPerAccount, '池级默认单账户 KORU 硬帽（股）');
+    if (!r.ok) return { error: r.error };
+    defaultMaxKoruSharesPerAccount = r.value;
+  }
+
+  let minAccountAvailMarginUsd = 0;
+  if (draft.minAccountAvailMarginUsd !== undefined && draft.minAccountAvailMarginUsd.trim() !== '') {
+    const r = num(draft.minAccountAvailMarginUsd, '单账户最低可用保证金门控（USD）');
+    if (!r.ok) return { error: r.error };
+    minAccountAvailMarginUsd = r.value;
+  }
+
+  let minMarginRatioAlarm = 0;
+  if (draft.minMarginRatioAlarm !== undefined && draft.minMarginRatioAlarm.trim() !== '') {
+    const r = num(draft.minMarginRatioAlarm, '单账户保证金率告警阈值');
+    if (!r.ok) return { error: r.error };
+    minMarginRatioAlarm = r.value;
+  }
+
+  let maxEntryBasisKoruBp: number | null = null;
+  if (draft.maxEntryBasisKoruBp !== undefined && draft.maxEntryBasisKoruBp.trim() !== '') {
+    const r = num(draft.maxEntryBasisKoruBp, '批间进场综合贴水门控上限（bp）');
+    if (!r.ok) return { error: r.error };
+    maxEntryBasisKoruBp = r.value;
+  }
+
+  let maxDailyFundingKoruBp: number | null = null;
+  if (draft.maxDailyFundingKoruBp !== undefined && draft.maxDailyFundingKoruBp.trim() !== '') {
+    const r = num(draft.maxDailyFundingKoruBp, '批间日化净资金费门控上限（bp）');
+    if (!r.ok) return { error: r.error };
+    maxDailyFundingKoruBp = r.value;
+  }
+
   const payload: Omit<OkxKoruConfig, 'revision' | 'updatedAt'> = {
     accountSource: draft.accountSource,
     makerFeeBp: parsed.makerFeeBp!,
@@ -681,6 +1190,14 @@ export function parseOkxKoruConfigDraft(
     rebalancePauseAddAboveDiscountRealizedPct: parsed.rebalancePauseAddAboveDiscountRealizedPct!,
     rebalancePauseAddAboveDailyFundingBp: parsed.rebalancePauseAddAboveDailyFundingBp!,
     rebalanceMismatchTolerancePct: parsed.rebalanceMismatchTolerancePct!,
+    poolFaultPolicy: draft.poolFaultPolicy ?? 'pause_all',
+    defaultMaxEwySharesPerAccount,
+    defaultMaxKoruSharesPerAccount,
+    rebalanceBlockAboveTierLine: draft.rebalanceBlockAboveTierLine ?? true,
+    minAccountAvailMarginUsd,
+    minMarginRatioAlarm,
+    maxEntryBasisKoruBp,
+    maxDailyFundingKoruBp,
   };
 
   const err = validateOkxKoruConfigDraft(payload);
@@ -719,7 +1236,14 @@ export function isOkxKoruConfigDraftDirty(
   const baseline = okxKoruConfigToDraft(config);
   if (draft.accountSource !== baseline.accountSource) return true;
   if (draft.autoRebalanceEnabled !== baseline.autoRebalanceEnabled) return true;
-  const numericKeys: readonly (keyof Omit<OkxKoruConfigDraft, 'revision' | 'accountSource' | 'autoRebalanceEnabled'>)[] = [
+  if (draft.poolFaultPolicy !== undefined && draft.poolFaultPolicy !== baseline.poolFaultPolicy) return true;
+  if (
+    draft.rebalanceBlockAboveTierLine !== undefined
+    && draft.rebalanceBlockAboveTierLine !== baseline.rebalanceBlockAboveTierLine
+  ) {
+    return true;
+  }
+  const numericKeys: readonly OkxKoruRequiredNumericDraftKey[] = [
     'makerFeeBp',
     'takerFeeBp',
     'defaultTotalNotionalUsd',
@@ -746,10 +1270,40 @@ export function isOkxKoruConfigDraftDirty(
     'rebalancePauseAddAboveDailyFundingBp',
     'rebalanceMismatchTolerancePct',
   ];
-  return numericKeys.some(key => draft[key].trim() !== baseline[key]);
+  if (numericKeys.some(key => draft[key].trim() !== baseline[key])) return true;
+
+  const poolNumericKeys: readonly (
+    | 'defaultMaxEwySharesPerAccount'
+    | 'defaultMaxKoruSharesPerAccount'
+    | 'minAccountAvailMarginUsd'
+    | 'minMarginRatioAlarm'
+    | 'maxEntryBasisKoruBp'
+    | 'maxDailyFundingKoruBp'
+  )[] = [
+    'defaultMaxEwySharesPerAccount',
+    'defaultMaxKoruSharesPerAccount',
+    'minAccountAvailMarginUsd',
+    'minMarginRatioAlarm',
+    'maxEntryBasisKoruBp',
+    'maxDailyFundingKoruBp',
+  ];
+  return poolNumericKeys.some(key => {
+    const val = draft[key];
+    return val !== undefined && val.trim() !== (baseline[key] ?? '');
+  });
 }
 
 export function configToPayload(config: OkxKoruConfig): Omit<OkxKoruConfig, 'revision' | 'updatedAt'> {
   const { revision: _r, updatedAt: _u, ...rest } = config;
-  return rest;
+  return {
+    ...rest,
+    poolFaultPolicy: rest.poolFaultPolicy ?? 'pause_all',
+    defaultMaxEwySharesPerAccount: rest.defaultMaxEwySharesPerAccount ?? OKX_EWY_DEFAULT_MAX_SHARES,
+    defaultMaxKoruSharesPerAccount: rest.defaultMaxKoruSharesPerAccount ?? OKX_KORU_DEFAULT_MAX_SHARES,
+    rebalanceBlockAboveTierLine: rest.rebalanceBlockAboveTierLine ?? true,
+    minAccountAvailMarginUsd: rest.minAccountAvailMarginUsd ?? 0,
+    minMarginRatioAlarm: rest.minMarginRatioAlarm ?? 0,
+    maxEntryBasisKoruBp: rest.maxEntryBasisKoruBp ?? null,
+    maxDailyFundingKoruBp: rest.maxDailyFundingKoruBp ?? null,
+  };
 }

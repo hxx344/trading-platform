@@ -6,8 +6,17 @@ import type { LiveCredentials } from '../../live/values.ts';
 import type { TradeRequestRejectionCode } from '../../trade-request.ts';
 
 export const OKX_KORU_DB_FILE = 'exdiv-okx-koru.sqlite';
-export const OKX_KORU_SCHEMA_VERSION = 1;
+export const OKX_KORU_SCHEMA_VERSION = 2;
 export const EXDIV_OKX_ACCOUNT_FILE = 'exdiv-okx-account.json';
+
+/** 单账户 EWY 默认持仓硬帽（股）：预留 15 股给收盘 1:3 补多缓冲，锁死 OKX 第 2 档 40× 甜点档（<=950 股）。 */
+export const OKX_EWY_DEFAULT_MAX_SHARES = 935;
+/** OKX EWY-USDT-SWAP 第 2 档 40× 上限红线（超过 950 股掉入 20× 档）。 */
+export const OKX_EWY_TIER2_CROSSOVER_SHARES = 950;
+/** 单账户 KORU 空单默认上限（股）：OKX 第 1 档 20× 红线。 */
+export const OKX_KORU_DEFAULT_MAX_SHARES = 50_000;
+/** 凭据池专户上限（不含平台复用槽位 native/oil）。 */
+export const MAX_POOL_DEDICATED_ACCOUNTS = 16;
 
 export const OKX_EWY_INST_ID = 'EWY-USDT-SWAP' as const;
 export const OKX_KORU_INST_ID = 'KORU-USDT-SWAP' as const;
@@ -78,7 +87,18 @@ export const OKX_GROUP4_DEFAULT_MAKER_FEE_BP = 2;
 export const OKX_GROUP4_DEFAULT_TAKER_FEE_BP = 5;
 
 export type OkxKoruAccountSource = 'dedicated' | 'native' | 'oil';
+export type OkxKoruPoolAccountKind = OkxKoruAccountSource;
 export type OkxPosMode = 'one-way' | 'hedge';
+
+export type OkxKoruPoolFaultPolicy = 'pause_all' | 'isolate_faulty';
+export type OkxKoruPoolAccountStatus =
+  | 'active_token'
+  | 'healthy'
+  | 'capped'
+  | 'attention'
+  | 'disabled'
+  | 'unavailable';
+export type OkxKoruTierStatus = 'sweet_40x' | 'buffer_zone' | 'crossed_20x';
 
 export type OkxKoruOrderRole = 'mo' | 'ho' | 'mc' | 'hc' | 'rb' | 'rh' | 'rr';
 
@@ -138,6 +158,22 @@ export interface OkxKoruConfig {
   rebalancePauseAddAboveDiscountRealizedPct: number;
   rebalancePauseAddAboveDailyFundingBp: number;
   rebalanceMismatchTolerancePct: number;
+  /** 多账户池故障隔离策略：pause_all（默认保守，任一号异常暂停全池）或 isolate_faulty（隔离故障号余号续跑）。 */
+  poolFaultPolicy: OkxKoruPoolFaultPolicy;
+  /** 池级默认单账户 EWY 股数硬帽（默认 935 股，锁死 40× 甜点档并预留 15 股收盘调仓缓冲）。 */
+  defaultMaxEwySharesPerAccount: number;
+  /** 池级默认单账户 KORU 空单硬帽（默认 50,000 股，锁死 20× 第 1 档）。 */
+  defaultMaxKoruSharesPerAccount: number;
+  /** 收盘补多调仓触碰 950 股跨档线时是否硬顶拦截（true 硬顶拦截告警；false 允许手动显式勾选确认跨档，自动调仓仍绝不静默跨档）。 */
+  rebalanceBlockAboveTierLine: boolean;
+  /** 单账户轮转开仓最低可用保证金门控（USDT，0 表示仅按批次估算保证金核验）。 */
+  minAccountAvailMarginUsd: number;
+  /** 单账户保证金率告警阈值（OKX mgnRatio 低于此值标 attention 并告警，0 表示不启用静态线）。 */
+  minMarginRatioAlarm: number;
+  /** 可选批间进场综合贴水门控上限（bp，超过则暂停续批等待，null 不启用）。 */
+  maxEntryBasisKoruBp: number | null;
+  /** 可选批间日化净资金费门控上限（bp，超过则暂停续批等待，null 不启用）。 */
+  maxDailyFundingKoruBp: number | null;
   updatedAt: number;
 }
 
@@ -155,6 +191,10 @@ export interface OkxKoruAccountSourceInfo {
 export interface OkxKoruBalanceSummary {
   equityUsd: string | null;
   availUsdt: string | null;
+  imUsd?: string | null;
+  mmUsd?: string | null;
+  mgnRatio?: string | null;
+  marginBufferPct?: number | null;
   ewyLeverage: string | null;
   koruLeverage: string | null;
   fetchedAt: number;
@@ -316,6 +356,14 @@ export interface OkxOrderFillEvidence {
 export interface OkxKoruOrderRecord {
   clOrdId: string;
   jobId: string;
+  /** 订单归属真实 OKX UID（二期多账户隔离键；一期历史单迁移时自 job.bindingUid 回填）。 */
+  bindingUid?: string;
+  /** 订单归属池账户 ID。 */
+  accountId?: string;
+  /** 订单归属账户标签（展示/审计用）。 */
+  accountLabel?: string;
+  /** 打码 UID（前端展示用，严禁放原始明文 UID 到前端响应）。 */
+  uidMasked?: string;
   batchIndex: number;
   role: OkxKoruOrderRole;
   instId: OkxKoruInstId;
@@ -353,6 +401,8 @@ export interface OkxKoruOrderRecord {
 export interface OkxKoruSettledBarrier {
   clOrdId: string;
   remoteOrdId: string;
+  bindingUid?: string;
+  accountId?: string;
   instId: OkxKoruInstId;
   side: 'buy' | 'sell';
   posMode?: OkxPosMode;
@@ -427,6 +477,17 @@ export interface OkxKoruJob {
   action: OkxKoruJobAction;
   status: OkxKoruJobStatus;
   bindingUid: string;
+  /** 作业作用范围：pool（全池轮转/串行）或 account（单账户定向）。 */
+  scope?: 'pool' | 'account';
+  targetAccountId?: string | null;
+  targetAccountLabel?: string | null;
+  participatingAccountCount?: number;
+  /** 本任务参与过的真实 OKX UID 列表（内部落库与 L205/恢复用，对外视图打码或省略）。 */
+  participantUids?: string[];
+  /** 当前或崩溃时持有全局执行令牌的真实 OKX UID（内部恢复定位用，对外视图不透出原文）。 */
+  activeTokenUid?: string | null;
+  currentAccountId?: string | null;
+  currentAccountLabel?: string | null;
   totalTargetEwyQty: string;
   completedEwyQty: string;
   completedKoruQty: string;
@@ -469,6 +530,142 @@ export interface OkxKoruRebalanceState {
   lastJobId: string | null;
 }
 
+/** 持久化在 SQLite pool_accounts 表的账户池元信息（严禁含任何密钥）。 */
+export interface OkxKoruPoolAccountRecord {
+  accountId: string;
+  kind: OkxKoruPoolAccountKind;
+  uid: string;
+  mainUid: string | null;
+  label: string;
+  enabled: boolean;
+  maxEwySharesOverride: number | null;
+  maxKoruSharesOverride: number | null;
+  posMode: OkxPosMode | null;
+  createdAt: number;
+  updatedAt: number;
+}
+
+/** 持久化在 SQLite account_positions 表的按真实 UID 隔离单账户账本。 */
+export interface OkxKoruAccountPositionRecord {
+  uid: string;
+  accountId: string;
+  accountSource: OkxKoruAccountSource;
+  position: OkxKoruPosition;
+  rebalanceState: OkxKoruRebalanceState;
+  settledOrderBarriers: Record<string, OkxKoruSettledBarrier>;
+  updatedAt: number;
+}
+
+export interface OkxKoruPoolSummary {
+  poolRevision: number;
+  totalAccountCount: number;
+  enabledAccountCount: number;
+  readyAccountCount: number;
+  cappedAccountCount: number;
+  attentionAccountCount: number;
+  totalEwyQty: string;
+  totalKoruQty: string;
+  totalEwyNotionalUsd: number;
+  totalKoruNotionalUsd: number;
+  totalNotionalUsd: number;
+  totalEwyCapShares: number;
+  remainingEwyCapShares: number;
+  totalKoruCapShares: number;
+  remainingKoruCapShares: number;
+  totalEquityUsd: number | null;
+  totalAvailUsdt: number | null;
+  totalImUsd: number | null;
+  totalMmUsd: number | null;
+  effectiveLeverage: number | null;
+  minMarginBufferPct: number | null;
+  poolDriftPct: number | null;
+  realizedPnlUsd: number;
+  feesUsd: number;
+  hasSharedMainUid: boolean;
+}
+
+export interface OkxKoruPoolTokenState {
+  holderAccountId: string | null;
+  holderLabel: string | null;
+  holderUidMasked: string | null;
+  jobId: string | null;
+  action: OkxKoruJobAction | null;
+  rotationOrder: string[];
+  currentStepIndex: number;
+  totalPlannedSteps: number;
+  cooldownUntilMs: number | null;
+  pausedByFault: boolean;
+  pauseReason: string | null;
+}
+
+export interface OkxKoruPoolAccountRow {
+  accountId: string;
+  label: string;
+  kind: OkxKoruPoolAccountKind;
+  enabled: boolean;
+  status: OkxKoruPoolAccountStatus;
+  holdingToken: boolean;
+  uidMasked: string | null;
+  apiKeyMasked: string | null;
+  sharedMainUidGroup: string | null;
+  accountMode: 'cross' | 'isolated' | null;
+  posMode: OkxPosMode | null;
+  savedAt: string | null;
+  maxEwySharesOverride: number | null;
+  maxKoruSharesOverride: number | null;
+  effectiveMaxEwyShares: number;
+  effectiveMaxKoruShares: number;
+  ewyInflightQty: string;
+  ewyRemainingCapShares: string;
+  ewyTierStatus: OkxKoruTierStatus;
+  koruRemainingCapShares: string;
+  positionRevision: number;
+  positionStatus: OkxKoruPositionStatus;
+  ewyQty: string;
+  ewyAvgPx: string | null;
+  koruQty: string;
+  koruAvgPx: string | null;
+  driftPct: number | null;
+  deltaEwyShares: string | null;
+  equityUsd: string | null;
+  availUsdt: string | null;
+  imUsd: string | null;
+  mmUsd: string | null;
+  marginBufferPct: number | null;
+  mgnRatio: string | null;
+  ewyLeverage: string | null;
+  koruLeverage: string | null;
+  l205BusySymbols: string[];
+  hasUncertainOrder: boolean;
+  attentionReason: string | null;
+  error: string | null;
+  canRemove: boolean;
+  removeBlockedReason: string | null;
+}
+
+export interface OkxKoruPoolView {
+  faultPolicy: OkxKoruPoolFaultPolicy;
+  summary: OkxKoruPoolSummary;
+  token: OkxKoruPoolTokenState;
+  accounts: OkxKoruPoolAccountRow[];
+  platformSources: {
+    native: OkxKoruAccountSourceInfo & { alreadyInPool: boolean };
+    oil: OkxKoruAccountSourceInfo & { alreadyInPool: boolean };
+  };
+}
+
+export interface OkxKoruPoolMutationResult {
+  account: OkxKoruPoolAccountRow;
+  pool: OkxKoruPoolView;
+  accountView: OkxKoruAccountView;
+}
+
+export interface OkxKoruPoolRemoveResult {
+  removedAccountId: string;
+  pool: OkxKoruPoolView;
+  accountView: OkxKoruAccountView;
+}
+
 export interface OkxKoruStateView {
   now: number;
   degradedReason: string | null;
@@ -476,12 +673,72 @@ export interface OkxKoruStateView {
   ledgerBlockReason: string | null;
   config: OkxKoruConfig;
   account: OkxKoruAccountView;
+  pool?: OkxKoruPoolView;
   market: OkxKoruMarketView;
   position: OkxKoruPosition;
   activeJob: OkxKoruJob | null;
   recentJobs: OkxKoruJob[];
   rebalanceState: OkxKoruRebalanceState;
   l205BusySymbols: string[];
+}
+
+export interface OkxKoruOpenAccountAllocation {
+  accountId: string;
+  label: string;
+  uidMasked: string;
+  posMode: OkxPosMode;
+  currentEwyQty: string;
+  plannedEwyQty: string;
+  projectedEwyQty: string;
+  effectiveMaxEwyShares: number;
+  projectedEwyTier: OkxKoruTierStatus;
+  currentKoruQty: string;
+  plannedKoruEstQty: string;
+  projectedKoruQty: string;
+  plannedSlices: number;
+  estRequiredMarginUsd: number | null;
+  availUsdt: string | null;
+  ewyLeverage: string | null;
+  koruLeverage: string | null;
+  cappedByAccountLimit: boolean;
+  skippedReason: string | null;
+}
+
+export interface OkxKoruCloseAccountAllocation {
+  accountId: string;
+  label: string;
+  uidMasked: string;
+  posMode: OkxPosMode;
+  currentEwyQty: string;
+  closeEwyQty: string;
+  currentKoruQty: string;
+  estCloseKoruQty: string;
+  plannedSlices: number;
+  skippedReason: string | null;
+}
+
+export interface OkxKoruTierCrossAccount {
+  accountId: string;
+  label: string;
+  currentEwyQty: string;
+  projectedEwyQty: string;
+  tierLineShares: number;
+}
+
+export interface OkxKoruRebalanceAccountAllocation {
+  accountId: string;
+  label: string;
+  uidMasked: string;
+  direction: 'add_long_ewy' | 'reduce_long_ewy';
+  currentEwyQty: string;
+  deltaEwyQty: string;
+  projectedEwyQty: string;
+  projectedEwyTier: OkxKoruTierStatus;
+  plannedSlices: number;
+  cappedByTier950: boolean;
+  cappedByGuard: boolean;
+  guardNotes: string[];
+  skippedReason: string | null;
 }
 
 export interface OkxKoruOpenPreview {
@@ -515,6 +772,9 @@ export interface OkxKoruOpenPreview {
   availUsdt: string | null;
   ewyLeverage: string | null;
   koruLeverage: string | null;
+  poolRevision?: number;
+  unallocatedEwyQty?: string;
+  allocations?: OkxKoruOpenAccountAllocation[];
   warnings: string[];
 }
 
@@ -538,6 +798,11 @@ export interface OkxKoruClosePreview {
   maxChaseTicks: number;
   maxRepostsPerSlice: number;
   sliceIntervalSec: number;
+  poolRevision?: number;
+  scope?: 'pool' | 'account';
+  targetAccountId?: string | null;
+  targetAccountLabel?: string | null;
+  allocations?: OkxKoruCloseAccountAllocation[];
   warnings: string[];
 }
 
@@ -559,6 +824,14 @@ export interface OkxKoruRebalancePreview {
   slippageBp: number;
   cappedByGuard: boolean;
   guardNotes: string[];
+  poolRevision?: number;
+  scope?: 'pool' | 'account';
+  targetAccountId?: string | null;
+  targetAccountLabel?: string | null;
+  tierCrossBlocked?: boolean;
+  tierCrossRequiresConfirm?: boolean;
+  tierCrossAccounts?: OkxKoruTierCrossAccount[];
+  allocations?: OkxKoruRebalanceAccountAllocation[];
   warnings: string[];
 }
 
@@ -580,6 +853,9 @@ export interface OkxKoruRepairPreview {
   remoteKoruShort: string;
   residualDescription: string;
   slippageBp: number;
+  accountId?: string;
+  accountLabel?: string;
+  uidMasked?: string;
   warnings: string[];
 }
 
@@ -596,6 +872,15 @@ export interface OkxKoruTradeRequestRecord {
   acceptedAt: number;
 }
 
+export interface OkxKoruL205AccountClaim {
+  accountId: string;
+  uid: string;
+  accountSource: OkxKoruAccountSource;
+  busySymbols: OkxKoruSymbol[];
+  hasActivePositionOrJob: boolean;
+  attention: boolean;
+}
+
 export interface OkxKoruL205ClaimSnapshot {
   degradedReason: string | null;
   uid: string | null;
@@ -604,11 +889,16 @@ export interface OkxKoruL205ClaimSnapshot {
   hasActivePositionOrJob: boolean;
   usesNativeOkxAccount: boolean;
   usesOilOkxAccount: boolean;
+  /** 二期多账户逐 UID 占用声明；为空时调用方回退至上方单户字段。 */
+  accountClaims?: OkxKoruL205AccountClaim[];
 }
 
 export interface OkxKoruReconcileResult {
   job: OkxKoruJob;
   position: OkxKoruPosition;
+  accountId?: string;
+  accountLabel?: string;
+  uidMasked?: string;
   resolved: boolean;
   remoteEwyLong: string;
   remoteKoruShort: string;
@@ -621,6 +911,9 @@ export interface OkxKoruReconcileResult {
 export interface OkxKoruHandoffResult {
   job: OkxKoruJob;
   position: OkxKoruPosition;
+  accountId?: string;
+  accountLabel?: string;
+  uidMasked?: string;
   mode: 'flat_confirm' | 'sync_remote';
   message: string;
 }
@@ -633,6 +926,10 @@ export interface OkxKoruEngine {
   saveConfig(input: { expectedRevision: unknown; config: unknown }, requestId: string, subject: string): OkxKoruConfig;
   saveDedicatedAccount(body: unknown, signal: AbortSignal): Promise<OkxKoruAccountView>;
   resetDedicatedAccount(): OkxKoruAccountView;
+  addPoolAccount(body: unknown, signal: AbortSignal): Promise<OkxKoruPoolMutationResult>;
+  rotatePoolAccountCredentials(body: unknown, signal: AbortSignal): Promise<OkxKoruPoolMutationResult>;
+  updatePoolAccount(body: unknown, requestId: string, subject: string): Promise<OkxKoruPoolMutationResult>;
+  removePoolAccount(body: unknown, requestId: string, subject: string): Promise<OkxKoruPoolRemoveResult>;
   previewOpen(body: unknown, signal: AbortSignal): Promise<OkxKoruOpenPreview>;
   executeOpen(body: unknown, requestId: string, subject: string, signal: AbortSignal): Promise<{ job: OkxKoruJob; position: OkxKoruPosition }>;
   previewClose(body: unknown, signal: AbortSignal): Promise<OkxKoruClosePreview>;
@@ -640,7 +937,7 @@ export interface OkxKoruEngine {
   stopJob(body: unknown, requestId: string, subject: string): Promise<{ job: OkxKoruJob; position: OkxKoruPosition }>;
   previewRebalance(body: unknown, signal: AbortSignal): Promise<OkxKoruRebalancePreview>;
   executeRebalance(body: unknown, requestId: string, subject: string, signal: AbortSignal): Promise<{ job: OkxKoruJob; position: OkxKoruPosition }>;
-  reconcile(requestId: string, subject: string, signal: AbortSignal): Promise<OkxKoruReconcileResult>;
+  reconcile(requestId: string, subject: string, signal: AbortSignal, body?: unknown): Promise<OkxKoruReconcileResult>;
   previewRepair(body: unknown, signal: AbortSignal): Promise<OkxKoruRepairPreview>;
   executeRepair(body: unknown, requestId: string, subject: string, signal: AbortSignal): Promise<{ job: OkxKoruJob; position: OkxKoruPosition }>;
   handoff(body: unknown, requestId: string, subject: string, signal: AbortSignal): Promise<OkxKoruHandoffResult>;
@@ -680,6 +977,7 @@ export interface OkxKoruEngineOptions {
   oilOkxBinding?: AccountBinding;
   oilOkxCredentials?: LiveCredentials;
   acquireUidLock?: (uid: string) => OkxKoruUidLock;
+  acquireUidLocks?: (uids: readonly string[]) => OkxKoruUidLock;
   checkOkxL205Conflict?: (
     uid: string,
     symbols: readonly OkxKoruSymbol[],
@@ -729,6 +1027,14 @@ export function defaultOkxKoruConfig(now = Date.now()): OkxKoruConfig {
     rebalancePauseAddAboveDiscountRealizedPct: 80,
     rebalancePauseAddAboveDailyFundingBp: 35,
     rebalanceMismatchTolerancePct: 3,
+    poolFaultPolicy: 'pause_all',
+    defaultMaxEwySharesPerAccount: OKX_EWY_DEFAULT_MAX_SHARES,
+    defaultMaxKoruSharesPerAccount: OKX_KORU_DEFAULT_MAX_SHARES,
+    rebalanceBlockAboveTierLine: true,
+    minAccountAvailMarginUsd: 0,
+    minMarginRatioAlarm: 0,
+    maxEntryBasisKoruBp: null,
+    maxDailyFundingKoruBp: null,
     updatedAt: now,
   };
 }

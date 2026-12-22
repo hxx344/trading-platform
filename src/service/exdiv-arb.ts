@@ -52,6 +52,7 @@ export interface ExDivArbServiceOptions {
   checkOkxL205Conflict?: OkxKoruEngineOptions['checkOkxL205Conflict'];
   checkOkxL205Quota?: OkxKoruEngineOptions['checkL205Quota'];
   acquireOkxUidLock?: OkxKoruEngineOptions['acquireUidLock'];
+  acquireOkxUidLocks?: OkxKoruEngineOptions['acquireUidLocks'];
   notify?: (category: 'exdiv-arb-fault' | 'exdiv-arb-progress', text: string) => void;
   /** 可选按稳定 deliveryKey 幂等入队（对接 Feishu notifier.notifyOnce，用于跨库两阶段可靠告警交接）。 */
   notifyOnce?: (deliveryKey: string, category: 'exdiv-arb-fault' | 'exdiv-arb-progress', text: string) => boolean | void;
@@ -214,6 +215,7 @@ export function openExDivArb(options: ExDivArbServiceOptions): ExDivArbManager {
       ...(options.oilOkxBinding ? { oilOkxBinding: options.oilOkxBinding } : {}),
       ...(options.oilOkxCredentials ? { oilOkxCredentials: options.oilOkxCredentials } : {}),
       ...(options.acquireOkxUidLock ? { acquireUidLock: options.acquireOkxUidLock } : {}),
+      ...(options.acquireOkxUidLocks ? { acquireUidLocks: options.acquireOkxUidLocks } : {}),
       ...(options.checkOkxL205Conflict ? { checkOkxL205Conflict: options.checkOkxL205Conflict } : {}),
       ...(options.checkOkxL205Quota ? { checkL205Quota: options.checkOkxL205Quota } : {}),
       getDiscountRealizedPct: () => {
@@ -268,6 +270,7 @@ export function openExDivArb(options: ExDivArbServiceOptions): ExDivArbManager {
       hasActivePositionOrJob: false,
       usesNativeOkxAccount: usesNative,
       usesOilOkxAccount: usesOil,
+      accountClaims: [],
     };
   };
 
@@ -335,8 +338,14 @@ export function openExDivArb(options: ExDivArbServiceOptions): ExDivArbManager {
       }
       if (okxKoru) {
         const claims = okxKoru.l205Claims();
-        if (claims.usesOilOkxAccount && claims.hasActivePositionOrJob) {
+        const accountClaims = claims.accountClaims;
+        const oilBusy = accountClaims && accountClaims.length > 0
+          ? accountClaims.some(claim => claim.accountSource === 'oil' && (claim.hasActivePositionOrJob || claim.attention))
+          : (claims.usesOilOkxAccount && claims.hasActivePositionOrJob);
+        if (oilBusy) {
           blockers.push('除息套利（OKX 原生）正在使用主服务托管 OKX 账户且存在持仓或未结束任务，请先平仓或核清');
+        } else if (claims.degradedReason !== null && claims.usesOilOkxAccount) {
+          blockers.push(`除息套利 OKX 原生状态库不可用（${claims.degradedReason}），暂无法确认是否占用主服务 OKX`);
         }
       } else if (okxKoruDegradedReason !== null && options.oilOkxBinding) {
         blockers.push(`除息套利 OKX 原生状态库不可用（${okxKoruDegradedReason}），暂无法确认是否占用主服务 OKX`);

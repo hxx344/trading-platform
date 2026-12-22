@@ -588,14 +588,23 @@ export function wireL205Arbiter(sources: L205WiringSources, options: L205Arbiter
       }
       const okxClaims = exdiv.okxL205Claims?.();
       if (okxClaims) {
-        if (okxClaims.uid) {
+        if (okxClaims.degradedReason !== null) {
+          out.push({ venue: 'okx', accountKey: '*' });
+        } else if (okxClaims.accountClaims && okxClaims.accountClaims.length > 0) {
+          const seenOkxKeys = new Set<string>();
+          for (const claim of okxClaims.accountClaims) {
+            const uid = claim.uid.trim();
+            if (!uid) continue;
+            const accKey = normalizeL205AccountKey('okx', `okx:${uid}`);
+            if (seenOkxKeys.has(accKey)) continue;
+            seenOkxKeys.add(accKey);
+            out.push({ venue: 'okx', accountKey: accKey });
+          }
+          if (seenOkxKeys.size === 0 && okxClaims.uid) {
+            out.push({ venue: 'okx', accountKey: normalizeL205AccountKey('okx', `okx:${okxClaims.uid}`) });
+          }
+        } else if (okxClaims.uid) {
           out.push({ venue: 'okx', accountKey: normalizeL205AccountKey('okx', `okx:${okxClaims.uid}`) });
-        } else if (okxClaims.degradedReason !== null) {
-          const platOkx = sources.platformOkxAccountKey?.();
-          out.push({
-            venue: 'okx',
-            accountKey: platOkx ? normalizeL205AccountKey('okx', platOkx) : '*',
-          });
         }
       }
       return out;
@@ -634,6 +643,25 @@ export function wireL205Arbiter(sources: L205WiringSources, options: L205Arbiter
           degradedErrors.push(`除息套利 OKX 原生状态库不可用（fail-closed）：${okxClaims.degradedReason}`);
           // 状态库不可读时无法确认原配置来源，按 okx 通配保护共享 OKX 账户且不波及非 OKX 场所
           affectedAccounts.push({ venue: 'okx', accountKey: '*' });
+        } else if (okxClaims.accountClaims && okxClaims.accountClaims.length > 0) {
+          const seenClaimKeys = new Set<string>();
+          for (const claim of okxClaims.accountClaims) {
+            const uid = claim.uid.trim();
+            if (!uid || claim.busySymbols.length === 0) continue;
+            const okxAccKey = normalizeL205AccountKey('okx', `okx:${uid}`);
+            for (const sym of claim.busySymbols) {
+              const dedupKey = `${okxAccKey}|${normalizeL205Symbol(sym, 'okx')}`;
+              if (seenClaimKeys.has(dedupKey)) continue;
+              seenClaimKeys.add(dedupKey);
+              claims.push({
+                venue: 'okx',
+                accountKey: okxAccKey,
+                symbol: sym,
+                kind: 'position',
+                reason: `${normalizeL205Symbol(sym, 'okx')} 正在「除息套利（OKX 原生）」中使用同一 OKX 账户持仓或未决任务（L205 隔离）`,
+              });
+            }
+          }
         } else if (okxClaims.uid && okxClaims.busySymbols.length > 0) {
           const okxAccKey = normalizeL205AccountKey('okx', `okx:${okxClaims.uid}`);
           for (const sym of okxClaims.busySymbols) {

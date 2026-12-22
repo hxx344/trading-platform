@@ -905,3 +905,364 @@ test('RB2-P1-1：主引擎 koruMonitor 行情过期或持仓陈旧时 getDiscoun
   assert.notEqual(okx1.stateView().rebalanceState.lastOutcome, 'blocked_discount', '主引擎 holdingsStale=true 时不得误触发 blocked_discount');
   assert.ok(fake1.count('POST /api/v5/trade/order') > ordersBefore2, 'holdingsStale=true 时应放行加多调仓');
 });
+
+test('二期多账户池 L205 逐 UID 申报与 native-accounts-assembly 精准反向护盾（专户持仓不误拦、native attention 必拦）', async t => {
+  const nowMs = Date.UTC(2026, 11, 22, 16, 0, 0);
+  const pidTag = String(process.pid % 10_000).padStart(4, '0');
+  const uidDedA = `89${pidTag}0101`;
+  const uidDedB = `89${pidTag}0102`;
+  const uidNative = `89${pidTag}0103`;
+  const uidOther = `89${pidTag}0199`;
+  const credsA = { apiKey: `wire-pool-a-${pidTag}`, apiSecret: `wire-sec-a-${pidTag}`, passphrase: `PassA-${pidTag}-123` };
+  const credsB = { apiKey: `wire-pool-b-${pidTag}`, apiSecret: `wire-sec-b-${pidTag}`, passphrase: `PassB-${pidTag}-123` };
+  const credsNative = { apiKey: `wire-pool-nat-${pidTag}`, apiSecret: `wire-sec-nat-${pidTag}`, passphrase: `PassNat-${pidTag}-123` };
+
+  const dir = makeTempDir('tp-okx-wire-pool-l205-');
+  const l205Dir = makeTempDir('tp-okx-wire-pool-arb-');
+  const fake = new FakeOkxKoru(nowMs, {
+    extraAccounts: [
+      { uid: uidDedA, ...credsA, posMode: 'net_mode' },
+      { uid: uidDedB, ...credsB, posMode: 'long_short_mode' },
+      { uid: uidNative, ...credsNative, posMode: 'net_mode' },
+    ],
+  });
+  fake.books[OKX_EWY_INST_ID] = { bid: '100.00', ask: '100.02', tickSz: '0.01', depthSize: '2000', tsOffsetMs: -100 };
+  fake.books[OKX_KORU_INST_ID] = { bid: '50.000', ask: '50.020', tickSz: '0.001', depthSize: '2000', tsOffsetMs: -100 };
+  fake.indexes[OKX_EWY_ULY] = { idxPx: '100.00', tsOffsetMs: -100 };
+  fake.indexes[OKX_KORU_ULY] = { idxPx: '50.000', tsOffsetMs: -100 };
+
+  let mgrRef: ReturnType<typeof openExDivArb> | undefined;
+  const executorStore = openStore(join(l205Dir, 'executor.sqlite'));
+  const l205 = wireL205Arbiter({
+    executorDb: () => executorStore.db,
+    oil: () => undefined,
+    oilRules: () => undefined,
+    oilBinanceBinding: () => undefined,
+    platformOkxAccountKey: () => `okx:mainnet:${uidNative}`,
+    apyx: () => undefined,
+    exdivArb: () => mgrRef,
+    crossEx: () => undefined,
+    options: () => undefined,
+    fundingbook: () => undefined,
+  }, { dir: l205Dir, now: () => fake.clock });
+  t.after(() => { l205.close(); executorStore.close(); removeTempDir(l205Dir); });
+
+  const mgr = openExDivArb({
+    dataDir: dir,
+    okxFetchImpl: (url, init) => fake.fetch(url, init),
+    now: () => fake.clock,
+    nativeOkxAccount: () => ({
+      credentials: { ...credsNative },
+      uid: uidNative,
+      accountMode: 'cross',
+      savedAt: new Date(fake.clock).toISOString(),
+    }),
+    checkOkxL205Conflict: l205.exdivOkxConflictCheck,
+    checkOkxL205Quota: l205.exdivOkxQuotaCheck,
+    log() {},
+  });
+  mgrRef = mgr;
+  t.after(async () => { await mgr.drain(); removeTempDir(dir); });
+
+  const okx = mgr.okxKoru!;
+  await okx.addPoolAccount({ kind: 'dedicated', label: 'Wire-Ded-A', ...credsA }, signal());
+  await okx.addPoolAccount({ kind: 'dedicated', label: 'Wire-Ded-B', ...credsB }, signal());
+  await okx.refreshMarket(signal());
+
+  // 1. 仅两个专户开仓：L205 必须为每个 UID 独立申报占仓
+  const prevDed = await okx.previewOpen({
+    totalNotionalUsd: 16_000, // 120 EWY -> A 60 + B 60
+    sliceEwyNotionalUsd: 6_000,
+    slippageBp: 35,
+    maxChaseTicks: 5,
+    maxRepostsPerSlice: 5,
+    sliceIntervalSec: 0,
+  }, signal());
+  await okx.executeOpen({ previewId: prevDed.previewId }, 'req-wire-pool-open-ded', 'sess-1', signal());
+
+  const claims1 = mgr.okxL205Claims();
+  assert.equal(claims1.accountClaims?.length, 2);
+  const snap1 = l205.arbiter.snapshot();
+  const okxExdivClaims = snap1.claims.filter(c => c.module === 'exdiv-arb' && c.venue === 'okx');
+  const distinctRefs = new Set(okxExdivClaims.map(c => c.accountRef));
+  assert.equal(distinctRefs.size, 2, 'L205 快照须为 2 个专户 UID 分别产出独立脱敏 accountRef 声明');
+  assert.equal(okxExdivClaims.filter(c => c.symbol === OKX_EWY_SYMBOL).length, 2, '2 个专户均须独立申报 EWYUSDT 占仓');
+  assert.equal(okxExdivClaims.filter(c => c.symbol === OKX_KORU_SYMBOL).length, 2, '2 个专户均须独立申报 KORUUSDT 占仓');
+  assert.equal(JSON.stringify(snap1).includes(uidDedA), false, 'L205 对外快照严禁透出明文 UID A');
+  assert.equal(JSON.stringify(snap1).includes(uidDedB), false, 'L205 对外快照严禁透出明文 UID B');
+  for (const uid of [uidDedA, uidDedB]) {
+    const conflictEwy = l205.arbiter.checkSymbolConflict('native-spread', 'okx', `okx:${uid}`, OKX_EWY_SYMBOL, { action: 'open' });
+    assert.equal(conflictEwy.ok, false, `同 UID ${uid} 跨模块开仓 EWYUSDT 须被 L205 仲裁拦截`);
+    const conflictKoru = l205.arbiter.checkSymbolConflict('native-spread', 'okx', `okx:${uid}`, OKX_KORU_SYMBOL, { action: 'open' });
+    assert.equal(conflictKoru.ok, false, `同 UID ${uid} 跨模块开仓 KORUUSDT 须被 L205 仲裁拦截`);
+  }
+  const unrelatedCheck = l205.arbiter.checkSymbolConflict('native-spread', 'okx', `okx:${uidOther}`, OKX_EWY_SYMBOL, { action: 'open' });
+  assert.equal(unrelatedCheck.ok, true, '未占用 UID 不得被误拦截');
+
+  // 2. 仅专户持仓、native 尚未接入池时：native-accounts-assembly 不得误拦 native 账户修改
+  const h = createHarness();
+  t.after(() => h.dispose());
+  const nativeDir = makeTempDir('tp-okx-wire-pool-nat-');
+  t.after(() => removeTempDir(nativeDir));
+  const venues = assembleNativeVenues({
+    config: { port: 0, host: null, budget: { limitPerMinute: 1200 }, secretsFile: join(nativeDir, 'secrets.json') },
+    secrets: { accounts: new Map(), feishu: null },
+    dir: nativeDir,
+    db: h.store.db,
+    okxFetch: async (url, init) => {
+      // verifyOkxAccount 内部用真实墙钟 Date.now() 校验服务器时差，临时对齐 fake.clock 并在返回后恢复
+      const prevClock = fake.clock;
+      fake.clock = Date.now();
+      try {
+        return await fake.fetch(url, init);
+      } finally {
+        fake.clock = prevClock;
+      }
+    },
+    getExecutor: () => h.ex,
+    getExdivArb: () => mgr,
+    getPerpetual: () => null,
+    notifyJobFault: () => {},
+    log: () => {},
+  });
+  t.after(() => venues.stopAllAccounts());
+
+  await venues.okxAccount!.update({ ...credsNative, accountMode: 'cross' });
+  assert.equal(venues.okxAccount!.view().configured, true, '仅专户持仓时不得误拦未接入的 native 账户修改');
+
+  // 3. 将 native 接入池并使 native 槽位进入 attention（KORU IOC 失败）-> native-accounts-assembly 必须拦截 409 account_busy
+  const addedNat = await okx.addPoolAccount({ kind: 'native', label: 'Wire-Native-Slot' }, signal());
+  assert.equal(addedNat.account.accountId, 'slot-native');
+  fake.getAccount(uidNative)!.failNextKoruIoc = 5;
+  await okx.refreshMarket(signal());
+  const prevNat = await okx.previewOpen({
+    totalNotionalUsd: 8_000,
+    sliceEwyNotionalUsd: 6_000,
+    accountIds: ['slot-native'],
+    slippageBp: 35,
+    maxChaseTicks: 5,
+    maxRepostsPerSlice: 5,
+    sliceIntervalSec: 0,
+  }, signal());
+  await okx.executeOpen({ previewId: prevNat.previewId }, 'req-wire-pool-nat-attn', 'sess-1', signal());
+  const natClaim = mgr.okxL205Claims().accountClaims?.find(c => c.accountSource === 'native');
+  assert.equal(natClaim?.attention, true, '前置条件：native 槽位须处于 attention');
+
+  // 重新装配同目录实例避开单实例保存限频冷却，直接验证 native-accounts-assembly 的 beforeChange 反向护盾
+  const venuesAfterAttn = assembleNativeVenues({
+    config: { port: 0, host: null, budget: { limitPerMinute: 1200 }, secretsFile: join(nativeDir, 'secrets.json') },
+    secrets: { accounts: new Map(), feishu: null },
+    dir: nativeDir,
+    db: h.store.db,
+    okxFetch: async (url, init) => {
+      const prevClock = fake.clock;
+      fake.clock = Date.now();
+      try {
+        return await fake.fetch(url, init);
+      } finally {
+        fake.clock = prevClock;
+      }
+    },
+    getExecutor: () => h.ex,
+    getExdivArb: () => mgr,
+    getPerpetual: () => null,
+    notifyJobFault: () => {},
+    log: () => {},
+  });
+  t.after(() => venuesAfterAttn.stopAllAccounts());
+
+  await assert.rejects(
+    () => venuesAfterAttn.okxAccount!.update({ ...credsNative, accountMode: 'cross' }),
+    (err: unknown) => err instanceof ContractError && err.status === 409 && err.code === 'account_busy',
+    'native 槽位处于 attention 时 native-accounts-assembly 必须拦截修改（409 account_busy）',
+  );
+  await assert.rejects(
+    () => venues.okxAccount!.remove({}),
+    (err: unknown) => err instanceof ContractError && err.status === 409 && err.code === 'account_busy',
+    'native 槽位处于 attention 时 native-accounts-assembly 必须拦截移除（409 account_busy）',
+  );
+});
+
+test('二期 HTTP 池路由端到端（/accounts/add、/credentials、/update、/remove、/reconcile 带 accountId 及凭据报错脱敏）', async t => {
+  const nowMs = Date.UTC(2026, 11, 22, 16, 0, 0);
+  const pidTag = String(process.pid % 10_000).padStart(4, '0');
+  const uidA = `89${pidTag}0201`;
+  const uidB = `89${pidTag}0202`;
+  const credsA1 = { apiKey: `http-pool-key-a1-${pidTag}`, apiSecret: `HTTP_SECRET_A1_${pidTag}_SUPER`, passphrase: `HttpPassA1_${pidTag}` };
+  const credsA2 = { apiKey: `http-pool-key-a2-${pidTag}`, apiSecret: `HTTP_SECRET_A2_${pidTag}_ROTATED`, passphrase: `HttpPassA2_${pidTag}` };
+  const credsB = { apiKey: `http-pool-key-b1-${pidTag}`, apiSecret: `HTTP_SECRET_B1_${pidTag}_SUPER`, passphrase: `HttpPassB1_${pidTag}` };
+
+  const dir = makeTempDir('tp-okx-wire-pool-http-');
+  const fake = new FakeOkxKoru(nowMs, {
+    extraAccounts: [
+      { uid: uidA, ...credsA1, posMode: 'net_mode' },
+      { uid: uidA, ...credsA2, posMode: 'net_mode' },
+      { uid: uidB, ...credsB, posMode: 'long_short_mode' },
+    ],
+  });
+  fake.books[OKX_EWY_INST_ID] = { bid: '100.00', ask: '100.02', tickSz: '0.01', depthSize: '2000', tsOffsetMs: -100 };
+  fake.books[OKX_KORU_INST_ID] = { bid: '50.000', ask: '50.020', tickSz: '0.001', depthSize: '2000', tsOffsetMs: -100 };
+  fake.indexes[OKX_EWY_ULY] = { idxPx: '100.00', tsOffsetMs: -100 };
+  fake.indexes[OKX_KORU_ULY] = { idxPx: '50.000', tsOffsetMs: -100 };
+
+  const mgr = openExDivArb({
+    dataDir: dir,
+    okxFetchImpl: (url, init) => fake.fetch(url, init),
+    now: () => fake.clock,
+    log() {},
+  });
+  t.after(async () => { await mgr.drain(); removeTempDir(dir); });
+
+  const h = createHarness();
+  bindAccounts(h.ex);
+  const reader = exdivArbTradeRequests(mgr.engine, mgr.okxKoru);
+  for (const op of ['okx-account-update', 'okx-account-remove']) {
+    assert.ok(reader.operations.includes(op), `exdivArbTradeRequests 须注册操作 ${op}`);
+  }
+
+  const server = createExecutorServer({
+    executor: h.ex,
+    accessToken: 'tok-pool-http',
+    moduleHttp: registerModuleHttp([
+      exdivArbHttp(mgr.engine, mgr.degradedReason, mgr.okxKoru, mgr.okxKoruDegradedReason),
+    ]),
+    tradeRequests: { 'exdiv-arb': reader },
+    log() {},
+  });
+  const { base } = await listenServer(server);
+  t.after(async () => {
+    await closeServer(server);
+    h.dispose();
+  });
+
+  const cookie = await loginCookie(base, 'tok-pool-http');
+  const getJson = (path: string) => fetch(`${base}${path}`, { headers: { cookie } });
+  const postJson = (path: string, body: unknown = {}) => fetch(`${base}${path}`, {
+    method: 'POST',
+    headers: { cookie, 'content-type': 'application/json', 'x-pa-executor': '1' },
+    body: JSON.stringify(body),
+  });
+
+  // 1. POST /accounts/add（专户 A 与 B）
+  const rAddA = await postJson('/api/exdiv-arb/okx-koru/accounts/add', { kind: 'dedicated', label: 'HTTP-A', ...credsA1 });
+  assert.equal(rAddA.status, 200);
+  const addABody = await rAddA.json() as { account: { accountId: string }; pool: { summary: { poolRevision: number } } };
+  const idA = addABody.account.accountId;
+  assert.equal(JSON.stringify(addABody).includes(uidA), false);
+  assert.equal(JSON.stringify(addABody).includes(credsA1.apiSecret), false);
+
+  const rAddB = await postJson('/api/exdiv-arb/okx-koru/accounts/add', { kind: 'dedicated', label: 'HTTP-B', ...credsB });
+  assert.equal(rAddB.status, 200);
+  const addBBody = await rAddB.json() as { account: { accountId: string }; pool: { summary: { poolRevision: number } } };
+  const idB = addBBody.account.accountId;
+
+  // 2. POST /accounts/credentials（同 UID 轮换成功；换不同 UID 拒接 409 okx_account_changed 且零密钥泄露）
+  const rRotBad = await postJson('/api/exdiv-arb/okx-koru/accounts/credentials', { accountId: idA, ...credsB });
+  assert.equal(rRotBad.status, 409);
+  const rotBadText = await rRotBad.text();
+  assert.equal((JSON.parse(rotBadText) as { code: string }).code, 'okx_account_changed');
+  assert.equal(rotBadText.includes(credsB.apiSecret), false);
+  assert.equal(rotBadText.includes(credsB.passphrase), false);
+
+  const rRotOk = await postJson('/api/exdiv-arb/okx-koru/accounts/credentials', { accountId: idA, ...credsA2 });
+  assert.equal(rRotOk.status, 200);
+
+  // 3. POST /accounts/update（经版本化写入路径 + okx-account-update 幂等重放与冲突校验）
+  const updReqId = '33333333-3333-4333-8333-333333333301';
+  const updPayload = { requestId: updReqId, accountId: idB, label: 'HTTP-B-Renamed', maxEwySharesOverride: 880, enabled: false };
+  const rUpd1 = await postJson('/api/trade-requests/v1/write/exdiv-arb/okx-koru/accounts/update', updPayload);
+  assert.equal(rUpd1.status, 200);
+  const updBody1 = await rUpd1.json() as { account: { label: string; maxEwySharesOverride: number; enabled: boolean } };
+  assert.equal(updBody1.account.label, 'HTTP-B-Renamed');
+  assert.equal(updBody1.account.maxEwySharesOverride, 880);
+  assert.equal(updBody1.account.enabled, false);
+
+  // 同 requestId 同载荷幂等重放 -> 200
+  const rUpdReplay = await postJson('/api/trade-requests/v1/write/exdiv-arb/okx-koru/accounts/update', updPayload);
+  assert.equal(rUpdReplay.status, 200);
+  // 同 requestId 换载荷 -> 409 request_id_conflict
+  const rUpdConflict = await postJson('/api/trade-requests/v1/write/exdiv-arb/okx-koru/accounts/update', {
+    ...updPayload,
+    maxEwySharesOverride: 700,
+  });
+  assert.equal(rUpdConflict.status, 409);
+  assert.equal(((await rUpdConflict.json()) as { code: string }).code, 'request_id_conflict');
+
+  const updStatus = await getJson(`/api/trade-requests/v1/status?domain=exdiv-arb&operation=okx-account-update&requestId=${updReqId}`);
+  assert.equal(updStatus.status, 200);
+  assert.equal(((await updStatus.json()) as { state: string }).state, 'accepted');
+
+  // 4. POST /reconcile 带 accountId 与不带 accountId 的多号歧义校验
+  const rRecAmbig = await postJson('/api/exdiv-arb/okx-koru/reconcile', {
+    requestId: '33333333-3333-4333-8333-333333333302',
+  });
+  assert.equal(rRecAmbig.status, 400);
+  assert.equal(((await rRecAmbig.json()) as { code: string }).code, 'account_id_required');
+
+  const rRecWithId = await postJson('/api/exdiv-arb/okx-koru/reconcile', {
+    requestId: '33333333-3333-4333-8333-333333333303',
+    accountId: idA,
+  });
+  assert.equal(rRecWithId.status, 200);
+  const recWithIdBody = await rRecWithId.json() as { accountId: string; resolved: boolean };
+  assert.equal(recWithIdBody.accountId, idA);
+  assert.equal(recWithIdBody.resolved, true);
+
+  // 5. POST /accounts/remove（经版本化写入路径 + okx-account-remove 幂等重放）
+  const remReqId = '33333333-3333-4333-8333-333333333304';
+  const remPayload = { requestId: remReqId, accountId: idB };
+  const rRem1 = await postJson('/api/trade-requests/v1/write/exdiv-arb/okx-koru/accounts/remove', remPayload);
+  assert.equal(rRem1.status, 200);
+  assert.equal(((await rRem1.json()) as { removedAccountId: string }).removedAccountId, idB);
+
+  const rRemReplay = await postJson('/api/trade-requests/v1/write/exdiv-arb/okx-koru/accounts/remove', remPayload);
+  assert.equal(rRemReplay.status, 200);
+
+  const remStatus = await getJson(`/api/trade-requests/v1/status?domain=exdiv-arb&operation=okx-account-remove&requestId=${remReqId}`);
+  assert.equal(remStatus.status, 200);
+  assert.equal(((await remStatus.json()) as { state: string }).state, 'accepted');
+
+  // 6. 凭据路由报错脱敏（redactCredentialError）：即便引擎异常文案意外回显了 apiKey/apiSecret/passphrase，HTTP 响应须彻底脱敏
+  const leakySecret = 'LEAKY_SECRET_VAL_998877';
+  const leakyPass = 'LEAKY_PASS_VAL_665544';
+  const leakyKey = 'LEAKY_KEY_VAL_332211';
+  const hRedact = createHarness();
+  bindAccounts(hRedact.ex);
+  const leakyOkx = {
+    ...mgr.okxKoru!,
+    async addPoolAccount() {
+      throw new ContractError(400, 'okx_denied', `upstream echo ${leakyKey} / ${leakySecret} / ${leakyPass}`);
+    },
+    async rotatePoolAccountCredentials() {
+      throw new ContractError(400, 'okx_denied', `rotate echo ${leakyKey} / ${leakySecret} / ${leakyPass}`);
+    },
+  };
+  const redactServer = createExecutorServer({
+    executor: hRedact.ex,
+    accessToken: 'tok-pool-redact',
+    moduleHttp: registerModuleHttp([
+      exdivArbHttp(mgr.engine, mgr.degradedReason, leakyOkx, null),
+    ]),
+    log() {},
+  });
+  const { base: redactBase } = await listenServer(redactServer);
+  t.after(async () => {
+    await closeServer(redactServer);
+    hRedact.dispose();
+  });
+
+  const redactCookie = await loginCookie(redactBase, 'tok-pool-redact');
+  for (const path of ['/api/exdiv-arb/okx-koru/accounts/add', '/api/exdiv-arb/okx-koru/accounts/credentials']) {
+    const r = await fetch(`${redactBase}${path}`, {
+      method: 'POST',
+      headers: { cookie: redactCookie, 'content-type': 'application/json', 'x-pa-executor': '1' },
+      body: JSON.stringify({ accountId: idA, kind: 'dedicated', label: 'Redact', apiKey: leakyKey, apiSecret: leakySecret, passphrase: leakyPass }),
+    });
+    assert.equal(r.status, 400);
+    const bodyText = await r.text();
+    assert.equal(bodyText.includes(leakyKey), false, `${path} 报错不得泄露 apiKey`);
+    assert.equal(bodyText.includes(leakySecret), false, `${path} 报错不得泄露 apiSecret`);
+    assert.equal(bodyText.includes(leakyPass), false, `${path} 报错不得泄露 passphrase`);
+    assert.ok(bodyText.includes('[redacted]'), `${path} 脱敏后应替换为 [redacted]`);
+  }
+});

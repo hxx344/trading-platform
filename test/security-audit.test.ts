@@ -1772,7 +1772,7 @@ test('P2-4: POST /login 携带正确密码 + 错误 TOTP 复用单挑战尝试�
   }
 });
 
-test('除息套利 OKX 原生 1:3：10 条新增写路由（含版本化路径）Step-Up 分类与 file:exdiv-okx-account.json 凭据轮换发现', () => {
+test('除息套利 OKX 原生 1:3：14 条写与多账户池路由（含版本化路径）Step-Up 分类与 file:exdiv-okx-account.json 凭据轮换发现', () => {
   const okxStepUpCases: readonly [string, string][] = [
     ['/api/exdiv-arb/okx-koru/config', 'live_start'],
     ['/api/exdiv-arb/okx-koru/open', 'live_start'],
@@ -1784,6 +1784,10 @@ test('除息套利 OKX 原生 1:3：10 条新增写路由（含版本化路径�
     ['/api/exdiv-arb/okx-koru/stop', 'emergency_stop'],
     ['/api/exdiv-arb/okx-koru/account/dedicated', 'wallet_credential'],
     ['/api/exdiv-arb/okx-koru/account/dedicated/reset', 'wallet_credential'],
+    ['/api/exdiv-arb/okx-koru/accounts/add', 'wallet_credential'],
+    ['/api/exdiv-arb/okx-koru/accounts/credentials', 'wallet_credential'],
+    ['/api/exdiv-arb/okx-koru/accounts/update', 'wallet_credential'],
+    ['/api/exdiv-arb/okx-koru/accounts/remove', 'wallet_credential'],
   ];
 
   for (const [directPath, expectedCategory] of okxStepUpCases) {

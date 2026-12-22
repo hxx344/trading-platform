@@ -2138,12 +2138,16 @@ test('只读令牌：/api/exdiv-arb/okx-koru/* 全部读写路由一律返回 40
     assert.equal(stateRes.status, 403, '只读令牌访问 GET /api/exdiv-arb/okx-koru/state 须返回 403');
     assert.equal((await stateRes.json() as { code: string }).code, 'read_only');
 
-    // 全部 15 条 OKX POST 路由一律返回 403
+    // 全部 19 条 OKX POST 路由（含二期 4 条多账户池路由）一律返回 403
     const okxPostPaths = [
       '/api/exdiv-arb/okx-koru/refresh',
       '/api/exdiv-arb/okx-koru/config',
       '/api/exdiv-arb/okx-koru/account/dedicated',
       '/api/exdiv-arb/okx-koru/account/dedicated/reset',
+      '/api/exdiv-arb/okx-koru/accounts/add',
+      '/api/exdiv-arb/okx-koru/accounts/credentials',
+      '/api/exdiv-arb/okx-koru/accounts/update',
+      '/api/exdiv-arb/okx-koru/accounts/remove',
       '/api/exdiv-arb/okx-koru/preview/open',
       '/api/exdiv-arb/okx-koru/open',
       '/api/exdiv-arb/okx-koru/preview/close',

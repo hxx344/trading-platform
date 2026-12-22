@@ -32,6 +32,8 @@ export const DOMAIN_OPERATION_LABELS: Readonly<Record<ManagedDomain, Readonly<Re
     'okx-reconcile': 'OKX 1:3 原号核单',
     'okx-repair': 'OKX 1:3 残腿修复',
     'okx-handoff': 'OKX 1:3 人工交接',
+    'okx-account-update': '更新 OKX 账户池配置',
+    'okx-account-remove': '移除 OKX 池账户',
   },
   apyx: {
     config: '保存参数',

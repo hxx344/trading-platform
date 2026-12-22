@@ -94,8 +94,18 @@ export class OkxKoruClientError extends Error {
   }
 }
 
+/** OKX 密钥为只读权限（缺少 trade 权限），供账户池精准映射为 400 read_only_key_rejected。 */
+export class OkxReadOnlyKeyError extends OkxAccountDenied {
+  readonly code = 'read_only_key_rejected' as const;
+  constructor(message: string) {
+    super(message);
+    this.name = 'OkxReadOnlyKeyError';
+  }
+}
+
 export interface OkxAccountConfigInfo {
   uid: string;
+  mainUid: string | null;
   posMode: OkxPosMode;
   acctLv: string;
   warnings: string[];
@@ -105,6 +115,9 @@ export interface OkxBalanceInfo {
   equityUsd: string | null;
   availUsdt: string | null;
   usdtEquity: string | null;
+  imUsd: string | null;
+  mmUsd: string | null;
+  mgnRatio: string | null;
   fetchedAt: number;
 }
 
@@ -312,6 +325,29 @@ function parseBoolFlag(value: unknown): boolean {
 
 function isTargetInstId(value: unknown): value is OkxKoruInstId {
   return typeof value === 'string' && TARGET_INST_IDS.has(value);
+}
+
+function parseOptionalMainUid(value: unknown): string | null {
+  if (typeof value !== 'string') return null;
+  const trimmed = value.trim();
+  return OKX_USER_ID.test(trimmed) ? trimmed : null;
+}
+
+function isReadOnlyOkxPerm(perm: unknown): boolean {
+  if (typeof perm !== 'string') return false;
+  const granted = perm
+    .split(',')
+    .map(item => item.trim())
+    .filter(Boolean);
+  return granted.includes('read_only') && !granted.includes('trade') && !granted.includes('withdraw');
+}
+
+function optionalBalanceMetric(value: unknown, name: string): string | null {
+  try {
+    return optionalCash(value, name);
+  } catch {
+    return null;
+  }
 }
 
 export function createOkxKoruClient(options: OkxKoruClientOptions = {}): OkxKoruClient {
@@ -571,13 +607,22 @@ export function createOkxKoruClient(options: OkxKoruClientOptions = {}): OkxKoru
         if (!row) throw new Error('暂时无法向 OKX 核实账户配置');
         const uid = typeof row.uid === 'string' ? row.uid.trim() : '';
         if (!OKX_USER_ID.test(uid)) throw new Error('暂时无法向 OKX 核实账户 UID');
-        const permOrIp = okxPermissionProblem(row.perm) ?? okxIpProblem(row.ip);
-        if (permOrIp) throw new OkxAccountDenied(`OKX 密钥权限或 IP 不符合要求：${permOrIp}`);
+        const mainUid = parseOptionalMainUid(row.mainUid);
+        const permProblem = okxPermissionProblem(row.perm);
+        if (permProblem) {
+          if (isReadOnlyOkxPerm(row.perm)) {
+            throw new OkxReadOnlyKeyError(`OKX 密钥为只读权限（缺少交易权限），严禁用于交易：${permProblem}`);
+          }
+          throw new OkxAccountDenied(`OKX 密钥权限或 IP 不符合要求：${permProblem}`);
+        }
+        const ipProblem = okxIpProblem(row.ip);
+        if (ipProblem) throw new OkxAccountDenied(`OKX 密钥权限或 IP 不符合要求：${ipProblem}`);
         const accountProblem = okxAccountProblem(row.acctLv, row.posMode);
         if (accountProblem) throw new OkxAccountDenied(accountProblem);
         const posMode: OkxPosMode = row.posMode === 'net_mode' ? 'one-way' : 'hedge';
         return {
           uid,
+          mainUid,
           posMode,
           acctLv: String(row.acctLv),
           warnings: [],
@@ -611,12 +656,25 @@ export function createOkxKoruClient(options: OkxKoruClientOptions = {}): OkxKoru
     const row = record(data[0], '账户配置');
     const uid = identifier(row.uid, 'OKX UID');
     if (!OKX_USER_ID.test(uid)) throw new OkxKoruClientError('read-failed', `OKX UID 格式无效（${maskOkx(uid) ?? '***'}）`);
-    const permOrIp = okxPermissionProblem(row.perm) ?? okxIpProblem(row.ip);
-    if (permOrIp) throw new OkxKoruClientError('read-failed', `OKX 密钥权限或 IP 不符合要求：${permOrIp}`);
+    const mainUid = parseOptionalMainUid(row.mainUid);
+    const permProblem = okxPermissionProblem(row.perm);
+    if (permProblem) {
+      if (isReadOnlyOkxPerm(row.perm)) {
+        throw new OkxKoruClientError(
+          'read-failed',
+          `OKX 密钥为只读权限（缺少交易权限），严禁用于交易：${permProblem}`,
+          'read_only_key_rejected',
+        );
+      }
+      throw new OkxKoruClientError('read-failed', `OKX 密钥权限或 IP 不符合要求：${permProblem}`);
+    }
+    const ipProblem = okxIpProblem(row.ip);
+    if (ipProblem) throw new OkxKoruClientError('read-failed', `OKX 密钥权限或 IP 不符合要求：${ipProblem}`);
     const accountProblem = okxAccountProblem(row.acctLv, row.posMode);
     if (accountProblem) throw new OkxKoruClientError('read-failed', accountProblem);
     return {
       uid,
+      mainUid,
       posMode: row.posMode === 'net_mode' ? 'one-way' : 'hedge',
       acctLv: String(row.acctLv),
       warnings: [],
@@ -629,6 +687,9 @@ export function createOkxKoruClient(options: OkxKoruClientOptions = {}): OkxKoru
     try {
       const acct = record(data[0], '账户余额');
       const equityUsd = optionalCash(acct.totalEq, '账户总权益');
+      const imUsd = optionalBalanceMetric(acct.imr, '初始保证金');
+      const mmUsd = optionalBalanceMetric(acct.mmr, '维持保证金');
+      const mgnRatio = optionalBalanceMetric(acct.mgnRatio, '保证金率');
       const details = Array.isArray(acct.details) ? acct.details.map(item => record(item, '币种余额')) : [];
       const usdt = details.find(item => item.ccy === 'USDT');
       const availEq = optionalCash(usdt?.availEq, 'USDT 可用权益');
@@ -638,6 +699,9 @@ export function createOkxKoruClient(options: OkxKoruClientOptions = {}): OkxKoru
         equityUsd,
         availUsdt: availEq ?? availBal,
         usdtEquity,
+        imUsd,
+        mmUsd,
+        mgnRatio,
         fetchedAt: now(),
       };
     } catch (err) {

@@ -1656,6 +1656,24 @@ test('#262 CrossEx 非 KORU 首腿成交后第二腿零成交、部分成交及�
   }
 });
 
+test('#261 恢复补对冲的 startedAt 不能刷新旧成交均价', async () => {
+  for (const expired of [true, false]) {
+    const view = await collectGlobalRiskOverview({
+      now: () => riskNow,
+      crossExState: () => ({
+        configured: true, owned: { GATE: '10', BINANCE: '0', OKX: '0' },
+        job: {
+          status: 'review', pendingHedge: { gateAvgPrice: '50', startedAt: riskNow },
+          lastOrders: [{ venue: 'GATE', symbol: 'GATE_FUTURE_KORU_USDT', average: '50',
+            at: riskNow - (expired ? 31 : 1) * 60_000 }],
+        },
+      }),
+    });
+    assert.equal(view.risk.dataQuality.missingSources.includes('CrossEx 持仓参考价'), expired);
+    assert.equal(view.risk.totalGrossNotionalUsd, expired ? 0 : 500);
+  }
+});
+
 test('#261/#262 总览按报价币折算，精确判断停止后的配比、方向与清零', async () => {
   const a = 'GATE_FUTURE_BTC_USDC', b = 'BINANCE_FUTURE_BTC_USDT';
   const pair = { ...btcRiskPair, legA: { ...btcRiskPair.legA, symbol: a }, ratio: '2' };

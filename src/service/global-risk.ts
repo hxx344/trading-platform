@@ -460,7 +460,7 @@ function resolveCrossExPrices(
     if (Array.isArray(job.lastOrders)) {
       for (const o of job.lastOrders.filter(isObj)) record(o.venue, o.symbol, o.average ?? o.price, o.at);
     }
-    if (isObj(job.pendingHedge)) record('GATE', undefined, job.pendingHedge.gateAvgPrice, job.pendingHedge.startedAt);
+    // pendingHedge.startedAt 是恢复补对冲的时间。原成交均价仅沿用 lastOrders 的原始时间。
     for (const o of [job.pending, job.ioc]) {
       if (isObj(o)) record(o.venue, o.symbol, o.price, o.at);
     }

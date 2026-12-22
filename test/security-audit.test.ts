@@ -1771,3 +1771,57 @@ test('P2-4: POST /login 携带正确密码 + 错误 TOTP 复用单挑战尝试�
     removeTempDir(dir);
   }
 });
+
+test('除息套利 OKX 原生 1:3：10 条新增写路由（含版本化路径）Step-Up 分类与 file:exdiv-okx-account.json 凭据轮换发现', () => {
+  const okxStepUpCases: readonly [string, string][] = [
+    ['/api/exdiv-arb/okx-koru/config', 'live_start'],
+    ['/api/exdiv-arb/okx-koru/open', 'live_start'],
+    ['/api/exdiv-arb/okx-koru/rebalance', 'live_start'],
+    ['/api/exdiv-arb/okx-koru/close', 'force_unwind'],
+    ['/api/exdiv-arb/okx-koru/reconcile', 'force_unwind'],
+    ['/api/exdiv-arb/okx-koru/repair', 'force_unwind'],
+    ['/api/exdiv-arb/okx-koru/handoff', 'force_unwind'],
+    ['/api/exdiv-arb/okx-koru/stop', 'emergency_stop'],
+    ['/api/exdiv-arb/okx-koru/account/dedicated', 'wallet_credential'],
+    ['/api/exdiv-arb/okx-koru/account/dedicated/reset', 'wallet_credential'],
+  ];
+
+  for (const [directPath, expectedCategory] of okxStepUpCases) {
+    const versionedPath = `/api/trade-requests/v1/write${directPath.slice('/api'.length)}`;
+    for (const path of [directPath, versionedPath]) {
+      const rule = classifyHighRiskWrite('POST', path);
+      assert.ok(rule !== null, `POST ${path} 须受 Step-Up 保护`);
+      assert.equal(rule.category, expectedCategory, `POST ${path} 分类应为 ${expectedCategory}`);
+      assert.equal(classifyHighRiskWrite('GET', path), null, `GET ${path} 不应触发 Step-Up`);
+    }
+  }
+
+  // 只读与预览路径不得误触发 Step-Up
+  for (const readonlyPath of [
+    '/api/exdiv-arb/okx-koru/state',
+    '/api/exdiv-arb/okx-koru/refresh',
+    '/api/exdiv-arb/okx-koru/preview/open',
+    '/api/exdiv-arb/okx-koru/preview/close',
+    '/api/exdiv-arb/okx-koru/preview/rebalance',
+    '/api/exdiv-arb/okx-koru/preview/repair',
+  ]) {
+    assert.equal(classifyHighRiskWrite('POST', readonlyPath), null, `只读/预览路径 POST ${readonlyPath} 不应触发 Step-Up`);
+    assert.equal(classifyHighRiskWrite('GET', readonlyPath), null, `GET ${readonlyPath} 不应触发 Step-Up`);
+  }
+
+  // 动态凭据自动发现须包含 file:exdiv-okx-account.json
+  const dir = makeDir('tp-sec-okx-koru-');
+  let runtime: ReturnType<typeof createSecurityRuntime> | undefined;
+  try {
+    writeFileSync(join(dir, 'exdiv-okx-account.json'), '{"encrypted":"x"}', { mode: 0o600 });
+    runtime = createSecurityRuntime({ dir, log() {} });
+    const items = runtime.keyRotation.view().items;
+    assert.ok(
+      items.some(i => i.id === 'file:exdiv-okx-account.json' && i.kind === 'api_key'),
+      '应自动发现除息套利 OKX 原生专户凭据 file:exdiv-okx-account.json',
+    );
+  } finally {
+    runtime?.close();
+    removeTempDir(dir);
+  }
+});

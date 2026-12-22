@@ -223,6 +223,7 @@ test('只读令牌：白名单外的 GET、所有 POST、页面、静态资源�
     assert.equal(readTokenAllows(new URL('/api/crossex/books', 'http://x')), false);
     assert.equal(readTokenScope(new URL('/api/exdiv-arb/state', 'http://x')), 'portfolio');
     assert.equal(readTokenAllows(new URL('/api/exdiv-arb/state?foo=1', 'http://x')), false);
+    assert.equal(readTokenAllows(new URL('/api/exdiv-arb/okx-koru/state', 'http://x')), false);
     assert.equal(readTokenScope(new URL('/api/cap-yt', 'http://x')), 'portfolio');
     assert.equal(readTokenScope(new URL('/api/cap-yt/history?range=30d', 'http://x')), 'portfolio');
     assert.equal(readTokenAllows(new URL('/api/cap-yt/alerts', 'http://x')), false);
@@ -2121,6 +2122,83 @@ test('P1-A3 & P2-3: 只读令牌 GET /api/mev/state 脱敏远端 worker.urlHost/
     assert.equal(text.includes('hetzner-eth-01'), false, 'GET /api/mev/state 严禁泄露远端 workerId');
     assert.match(body.worker.urlHost, /^acct-[0-9a-f]{8}$/);
     assert.match(body.worker.workerId, /^acct-[0-9a-f]{8}$/);
+  } finally {
+    await s.close();
+  }
+});
+
+test('只读令牌：/api/exdiv-arb/okx-koru/* 全部读写路由一律返回 403，且 /api/exdiv-arb/state 不泄露任何 OKX 字段', async () => {
+  const s = await start();
+  try {
+    const token = await s.generate([...READ_SCOPES], 'exdiv-okx-readonly-check');
+
+    // GET /api/exdiv-arb/okx-koru/state 禁止只读令牌访问
+    assert.equal(readTokenAllows(new URL('/api/exdiv-arb/okx-koru/state', 'http://x')), false);
+    const stateRes = await s.read(token, '/api/exdiv-arb/okx-koru/state');
+    assert.equal(stateRes.status, 403, '只读令牌访问 GET /api/exdiv-arb/okx-koru/state 须返回 403');
+    assert.equal((await stateRes.json() as { code: string }).code, 'read_only');
+
+    // 全部 15 条 OKX POST 路由一律返回 403
+    const okxPostPaths = [
+      '/api/exdiv-arb/okx-koru/refresh',
+      '/api/exdiv-arb/okx-koru/config',
+      '/api/exdiv-arb/okx-koru/account/dedicated',
+      '/api/exdiv-arb/okx-koru/account/dedicated/reset',
+      '/api/exdiv-arb/okx-koru/preview/open',
+      '/api/exdiv-arb/okx-koru/open',
+      '/api/exdiv-arb/okx-koru/preview/close',
+      '/api/exdiv-arb/okx-koru/close',
+      '/api/exdiv-arb/okx-koru/stop',
+      '/api/exdiv-arb/okx-koru/preview/rebalance',
+      '/api/exdiv-arb/okx-koru/rebalance',
+      '/api/exdiv-arb/okx-koru/reconcile',
+      '/api/exdiv-arb/okx-koru/preview/repair',
+      '/api/exdiv-arb/okx-koru/repair',
+      '/api/exdiv-arb/okx-koru/handoff',
+    ];
+    for (const path of okxPostPaths) {
+      assert.equal(readTokenAllows(new URL(path, 'http://x')), false, path);
+      const res = await s.read(token, path, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', 'x-pa-executor': '1' },
+        body: '{}',
+      });
+      assert.equal(res.status, 403, `只读令牌访问 POST ${path} 须返回 403`);
+    }
+
+    // readTokenExDivStateView 白名单投影严禁透出任何 OKX 字段或密钥
+    const projected = readTokenExDivStateView({
+      now: 1,
+      settings: {
+        mode: 'live', binanceSource: 'dedicated', defaultNotionalUsd: 500, maxSingleNotionalUsd: 2000,
+        maxSlippageBp: 30, maxQuoteAgeMs: 10000, binanceTakerFeeBp: 4, hlTakerFeeBp: 4.5,
+        alertMinNetYieldBp: 40, alertOpportunityEnabled: false, defaultExitHoldMinutes: 15,
+        exemptSymbols: ['KORUUSDT'], revision: 1, updatedAt: 1,
+      },
+      accounts: {
+        binanceSource: 'dedicated', oilBinanceAvailable: false,
+        dedicatedBinance: { configured: false, status: 'missing', sourceLabel: null, maskedId: null, extraMasked: null, validUntil: null, updatedAt: null, error: null },
+        hyperliquidXyz: { configured: false, status: 'missing', sourceLabel: null, maskedId: null, extraMasked: null, validUntil: null, updatedAt: null, error: null },
+        activeBinanceReady: false, activeHlReady: false,
+        okxAccount: { uidMasked: '8800…2233', apiKeyMasked: 'okx-…key', apiSecret: 'OKX-LEAK-SECRET' },
+      },
+      events: [],
+      positions: [],
+      recentJobs: [],
+      busySymbols: [],
+      attentionCount: 0,
+      lastRefreshAt: 1,
+      lastRefreshError: null,
+      okxKoru: {
+        account: { uidMasked: '8800…2233', apiKeyMasked: 'okx-…key', activeSource: 'dedicated' },
+        position: { ewyQty: '100', koruQty: '90', bindingUid: '8800112233' },
+      },
+      okxKoruDegradedReason: 'SECRET-OKX-DEGRADED',
+    } as never);
+    const serialized = JSON.stringify(projected);
+    for (const forbidden of ['okxKoru', 'okxAccount', 'OKX-LEAK-SECRET', '8800112233', '8800…2233', 'SECRET-OKX-DEGRADED']) {
+      assert.equal(serialized.includes(forbidden), false, `readTokenExDivStateView 不得泄露 OKX 字段：${forbidden}`);
+    }
   } finally {
     await s.close();
   }

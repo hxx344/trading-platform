@@ -6,12 +6,13 @@ import type {
   KoruRebalanceConfig, KoruRebalanceOutcome,
 } from '../../../src/exdiv-arb/types.ts';
 
-export type ExDivTab = 'opportunities' | 'desk' | 'positions' | 'settings';
+export type ExDivTab = 'opportunities' | 'desk' | 'positions' | 'settings' | 'okx-koru';
 export const EXDIV_TABS: readonly { id: ExDivTab; label: string; href: string }[] = [
   { id: 'opportunities', label: '机会榜与日历', href: '#/exdiv-arb' },
   { id: 'desk', label: '双腿预览与自动规则', href: '#/exdiv-arb/desk' },
   { id: 'positions', label: '持仓、任务与核对', href: '#/exdiv-arb/positions' },
   { id: 'settings', label: '账户与风控设置', href: '#/exdiv-arb/settings' },
+  { id: 'okx-koru', label: 'OKX 原生 1:3', href: '#/exdiv-arb/okx-koru' },
 ];
 
 export const PATH_LABELS: Record<ExDivPath, string> = {

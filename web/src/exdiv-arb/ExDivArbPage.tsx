@@ -7,6 +7,7 @@ import { CalendarClock, RefreshCw, ShieldAlert } from 'lucide-react';
 import { DomainTradeRecovery } from '../DomainTradeRecovery.tsx';
 import { EXDIV_TABS, type ExDivTab } from './exdiv-arb-form.ts';
 import { ExDivDeskTab } from './ExDivDeskTab.tsx';
+import { ExDivOkxKoruTab } from './ExDivOkxKoruTab.tsx';
 import { ExDivOpportunitiesTab } from './ExDivOpportunitiesTab.tsx';
 import { ExDivPositionsTab } from './ExDivPositionsTab.tsx';
 import { ExDivSettingsTab } from './ExDivSettingsTab.tsx';
@@ -14,7 +15,7 @@ import { modeLabel } from './shared.tsx';
 import { useExDivArb } from './use-exdiv-arb.ts';
 import { Callout, StatePanel } from '../StateViews.tsx';
 
-export function ExDivArbPage({ tab, onExpired }: { tab: ExDivTab; onExpired: () => void }) {
+function ExDivLegacyWorkspace({ tab, onExpired }: { tab: Exclude<ExDivTab, 'okx-koru'>; onExpired: () => void }) {
   const vm = useExDivArb(tab, onExpired);
   const { state, status, error, refresh, pollBlocked, banner, busyKey, busy } = vm;
 
@@ -205,4 +206,40 @@ export function ExDivArbPage({ tab, onExpired }: { tab: ExDivTab; onExpired: () 
       ) : null}
     </div>
   );
+}
+
+export function ExDivArbPage({ tab, onExpired }: { tab: ExDivTab; onExpired: () => void }) {
+  if (tab === 'okx-koru') {
+    return (
+      <div className="exdiv-page">
+        <header className="exdiv-header panel">
+          <div className="exdiv-header-main">
+            <div>
+              <h1 className="exdiv-title"><CalendarClock size={18} aria-hidden="true" /> 除息套利</h1>
+              <p className="muted">
+                OKX 原生全仓 3× EWY Maker + 1× KORU Taker 独立工作台，独立账本与 L205 风控隔离，不经 Gate CrossEx。
+              </p>
+            </div>
+            <div className="exdiv-header-actions">
+              <span className="exdiv-pill ok">OKX 原生全仓 1:3</span>
+            </div>
+          </div>
+          <nav className="exdiv-tabs" aria-label="除息套利子页签">
+            {EXDIV_TABS.map(item => (
+              <a
+                key={item.id}
+                href={item.href}
+                className={`exdiv-tab${tab === item.id ? ' active' : ''}`}
+                aria-current={tab === item.id ? 'page' : undefined}
+              >
+                {item.label}
+              </a>
+            ))}
+          </nav>
+        </header>
+        <ExDivOkxKoruTab onExpired={onExpired} />
+      </div>
+    );
+  }
+  return <ExDivLegacyWorkspace tab={tab} onExpired={onExpired} />;
 }

@@ -1,15 +1,17 @@
 // 除息套利 HTTP 路由与编号交易回执读取器（/api/exdiv-arb/*；docs/exdiv-arb.md、docs/mcp.md）。
 // - GET /api/exdiv-arb/state 允许 portfolio 只读令牌访问（stateView({ readonly: true }) 跳过写恢复，0 外网请求、0 库写入，经白名单投影脱敏）；
-// - 其余读路由与全部写/凭据路由仅限已登录网页会话（只读令牌返回 403）。
+// - 其余读路由、全部 /api/exdiv-arb/okx-koru/* 路由与全部写/凭据路由仅限已登录网页会话（只读令牌返回 403）。
 import { sessionScope } from '../crossex/service.ts';
 import { ContractError, exactKeys } from '../contracts.ts';
 import type { ModuleHttp, ModuleJsonReply, ModuleRequest, ModuleRoute } from '../module-routes.ts';
 import { readTokenExDivStateView } from '../read-token.ts';
 import { validTradeRequestId, type TradeRequestStatusReader } from '../trade-request.ts';
 import type { ExDivEngine } from './executor.ts';
+import type { OkxKoruEngine } from './okx-koru/types.ts';
 import { sanitizeErrorText } from './types.ts';
 
-const basePath = '/api/exdiv-arb';
+const basePath = '/api/exdiv-arb' as const;
+const okxBasePath = '/api/exdiv-arb/okx-koru' as const;
 const eventDeletePath = /^\/api\/exdiv-arb\/events\/([a-z0-9][a-z0-9_-]{1,63})\/delete$/;
 const autoRuleDeletePath = /^\/api\/exdiv-arb\/auto-rules\/([a-z0-9][a-z0-9_-]{1,63})\/delete$/;
 const positionReconcilePath = /^\/api\/exdiv-arb\/positions\/(exp-[0-9a-f-]{6,36})\/reconcile$/;
@@ -19,6 +21,7 @@ const MAX_JSON_BYTES = 32 * 1024;
 
 const ok = (body: unknown): ModuleJsonReply => ({ status: 200, body });
 const unconfigured: ModuleJsonReply = { status: 404, body: { code: 'not_found', message: '本服务未启用除息套利模块' } };
+const okxUnconfigured: ModuleJsonReply = { status: 404, body: { code: 'not_found', message: '本服务未启用除息套利 OKX 原生模块' } };
 
 function requireSession(request: ModuleRequest): string {
   if (request.access !== 'session') {
@@ -34,9 +37,15 @@ function requireRequestId(raw: unknown): string {
   return raw;
 }
 
-export function exdivArbTradeRequests(engine: ExDivEngine | undefined): TradeRequestStatusReader {
+export function exdivArbTradeRequests(
+  engine: ExDivEngine | undefined,
+  okxKoru?: OkxKoruEngine | undefined,
+): TradeRequestStatusReader {
   return {
-    operations: ['settings', 'auto-rule', 'open', 'close', 'reconcile', 'dismiss', 'koru-rebalance-config', 'rebalance', 'sync-remote'],
+    operations: [
+      'settings', 'auto-rule', 'open', 'close', 'reconcile', 'dismiss', 'koru-rebalance-config', 'rebalance', 'sync-remote',
+      'okx-config', 'okx-open', 'okx-close', 'okx-stop', 'okx-rebalance', 'okx-reconcile', 'okx-repair', 'okx-handoff',
+    ],
     writePaths: [
       `${basePath}/settings`,
       `${basePath}/auto-rules`,
@@ -47,10 +56,20 @@ export function exdivArbTradeRequests(engine: ExDivEngine | undefined): TradeReq
       `${basePath}/koru-rebalance/config`,
       `${basePath}/rebalance`,
       positionSyncRemotePath,
+      `${okxBasePath}/config`,
+      `${okxBasePath}/open`,
+      `${okxBasePath}/close`,
+      `${okxBasePath}/stop`,
+      `${okxBasePath}/rebalance`,
+      `${okxBasePath}/reconcile`,
+      `${okxBasePath}/repair`,
+      `${okxBasePath}/handoff`,
     ],
     read({ operation, requestId }, { subject }) {
-      if (!engine) return { state: 'unavailable' };
-      const rec = engine.tradeRequest(requestId, subject);
+      const rec = operation.startsWith('okx-')
+        ? (okxKoru ? okxKoru.tradeRequest(requestId, subject) : undefined)
+        : (engine ? engine.tradeRequest(requestId, subject) : undefined);
+      if (rec === undefined) return { state: 'unavailable' };
       if (!rec || rec.operation !== operation) return { state: 'unknown' };
       if (rec.state === 'rejected') {
         return { state: 'rejected', code: rec.rejectionCode ?? 'precondition_failed' };
@@ -66,7 +85,12 @@ export function exdivArbTradeRequests(engine: ExDivEngine | undefined): TradeReq
   };
 }
 
-export function exdivArbHttp(engine: ExDivEngine | undefined, degradedReason: string | null = null): ModuleHttp {
+export function exdivArbHttp(
+  engine: ExDivEngine | undefined,
+  degradedReason: string | null = null,
+  okxKoru?: OkxKoruEngine | undefined,
+  okxKoruDegradedReason: string | null = null,
+): ModuleHttp {
   const route = (
     method: ModuleRoute['method'],
     path: ModuleRoute['path'],
@@ -87,9 +111,28 @@ export function exdivArbHttp(engine: ExDivEngine | undefined, degradedReason: st
     },
   });
 
+  const okxRoute = (
+    method: ModuleRoute['method'],
+    path: ModuleRoute['path'],
+    handle: (active: OkxKoruEngine, request: ModuleRequest, sessionId: string) => ModuleJsonReply | Promise<ModuleJsonReply>,
+  ): ModuleRoute => ({
+    method,
+    path,
+    async handle(request) {
+      const sessionId = requireSession(request);
+      if (!okxKoru) {
+        if (okxKoruDegradedReason) {
+          return { status: 503, body: { code: 'exdiv_okx_degraded', message: `除息套利 OKX 原生模块降级不可用：${okxKoruDegradedReason}` } };
+        }
+        return okxUnconfigured;
+      }
+      return await handle(okxKoru, request, sessionId);
+    },
+  });
+
   return {
     key: 'exdivArb',
-    enabled: () => engine !== undefined || degradedReason !== null,
+    enabled: () => engine !== undefined || degradedReason !== null || okxKoru !== undefined || okxKoruDegradedReason !== null,
     routes: [
       route('GET', `${basePath}/state`, (active, request) => ok(
         request.access === 'read-token'
@@ -187,6 +230,70 @@ export function exdivArbHttp(engine: ExDivEngine | undefined, degradedReason: st
         return ok(await active.accounts.saveHyperliquidXyz(body, request.signal));
       }),
       route('POST', `${basePath}/accounts/hl/reset`, active => ok(active.accounts.resetHyperliquidXyz())),
+      // OKX 原生 3× EWY Maker + 1× KORU Taker 独立路由组（全部要求网页会话，只读令牌一律 403）
+      okxRoute('GET', `${okxBasePath}/state`, active => ok(active.stateView())),
+      okxRoute('POST', `${okxBasePath}/refresh`, async (active, request) => ok(await active.refreshMarket(request.signal))),
+      okxRoute('POST', `${okxBasePath}/config`, async (active, request, sessionId) => {
+        const body = exactKeys(await request.readJson({ maxBytes: MAX_JSON_BYTES }), ['requestId', 'expectedRevision', 'config']);
+        const requestId = requireRequestId(body.requestId);
+        return ok(active.saveConfig({ expectedRevision: body.expectedRevision, config: body.config }, requestId, sessionId));
+      }),
+      okxRoute('POST', `${okxBasePath}/account/dedicated`, async (active, request) => {
+        const body = await request.readJson({ maxBytes: MAX_JSON_BYTES });
+        return ok(await active.saveDedicatedAccount(body, request.signal));
+      }),
+      okxRoute('POST', `${okxBasePath}/account/dedicated/reset`, active => ok(active.resetDedicatedAccount())),
+      okxRoute('POST', `${okxBasePath}/preview/open`, async (active, request) => {
+        const body = await request.readJson({ maxBytes: MAX_JSON_BYTES });
+        return ok(await active.previewOpen(body, request.signal));
+      }),
+      okxRoute('POST', `${okxBasePath}/open`, async (active, request, sessionId) => {
+        const body = await request.readJson({ maxBytes: MAX_JSON_BYTES });
+        const requestId = requireRequestId((body as { requestId?: unknown })?.requestId);
+        return ok(await active.executeOpen(body, requestId, sessionId, request.signal));
+      }),
+      okxRoute('POST', `${okxBasePath}/preview/close`, async (active, request) => {
+        const body = await request.readJson({ maxBytes: MAX_JSON_BYTES });
+        return ok(await active.previewClose(body, request.signal));
+      }),
+      okxRoute('POST', `${okxBasePath}/close`, async (active, request, sessionId) => {
+        const body = await request.readJson({ maxBytes: MAX_JSON_BYTES });
+        const requestId = requireRequestId((body as { requestId?: unknown })?.requestId);
+        return ok(await active.executeClose(body, requestId, sessionId, request.signal));
+      }),
+      okxRoute('POST', `${okxBasePath}/stop`, async (active, request, sessionId) => {
+        const body = await request.readJson({ maxBytes: MAX_JSON_BYTES });
+        const requestId = requireRequestId((body as { requestId?: unknown })?.requestId);
+        return ok(await active.stopJob(body, requestId, sessionId));
+      }),
+      okxRoute('POST', `${okxBasePath}/preview/rebalance`, async (active, request) => {
+        const body = await request.readJson({ maxBytes: MAX_JSON_BYTES });
+        return ok(await active.previewRebalance(body, request.signal));
+      }),
+      okxRoute('POST', `${okxBasePath}/rebalance`, async (active, request, sessionId) => {
+        const body = await request.readJson({ maxBytes: MAX_JSON_BYTES });
+        const requestId = requireRequestId((body as { requestId?: unknown })?.requestId);
+        return ok(await active.executeRebalance(body, requestId, sessionId, request.signal));
+      }),
+      okxRoute('POST', `${okxBasePath}/reconcile`, async (active, request, sessionId) => {
+        const body = exactKeys(await request.readJson({ maxBytes: MAX_JSON_BYTES }), ['requestId']);
+        const requestId = requireRequestId(body.requestId);
+        return ok(await active.reconcile(requestId, sessionId, request.signal));
+      }),
+      okxRoute('POST', `${okxBasePath}/preview/repair`, async (active, request) => {
+        const body = await request.readJson({ maxBytes: MAX_JSON_BYTES });
+        return ok(await active.previewRepair(body, request.signal));
+      }),
+      okxRoute('POST', `${okxBasePath}/repair`, async (active, request, sessionId) => {
+        const body = await request.readJson({ maxBytes: MAX_JSON_BYTES });
+        const requestId = requireRequestId((body as { requestId?: unknown })?.requestId);
+        return ok(await active.executeRepair(body, requestId, sessionId, request.signal));
+      }),
+      okxRoute('POST', `${okxBasePath}/handoff`, async (active, request, sessionId) => {
+        const body = await request.readJson({ maxBytes: MAX_JSON_BYTES });
+        const requestId = requireRequestId((body as { requestId?: unknown })?.requestId);
+        return ok(await active.handoff(body, requestId, sessionId, request.signal));
+      }),
     ],
   };
 }

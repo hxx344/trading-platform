@@ -241,6 +241,12 @@ async function startWired(
       oil: () => oil,
       oilRules: () => refs.oilRules,
       oilBinanceBinding: () => oil?.config.accounts.find(a => a.venue === 'binance'),
+      platformOkxAccountKey: () => {
+        const creds = venuesRef?.okxAccount?.credentials();
+        if (creds) return `okx:mainnet:${creds.userId}`;
+        const oilOkx = oil?.config.accounts.find(a => a.venue === 'okx') ?? config.oil?.accounts.find(a => a.venue === 'okx');
+        return oilOkx ? `okx:${oilOkx.environment}:${oilOkx.accountId}` : undefined;
+      },
       platformBitgetAccountKey: () => {
         const creds = venuesRef?.bitgetAccount.credentials();
         return creds ? `bitget:mainnet:${creds.userId}` : undefined;
@@ -382,7 +388,7 @@ async function startWired(
       config, secrets, dir, port, socketPath, marketSocketPath, effectiveDexSocketPath, password,
       db: store.db, executor, oil, options: optionsSupervisor, marketClient, logs, l205, venues, alerts,
       lifecycle, refs, varDirectory: observation.varDirectory, readNewsFlash: observation.readNewsFlash,
-      readVarScreener: observation.readVarScreener, fetchImpl, oilFetch, monitorFetch, notifyFetch, gateFetch,
+      readVarScreener: observation.readVarScreener, fetchImpl, oilFetch, okxFetch, monitorFetch, notifyFetch, gateFetch,
       optionsIv: optionsIvOptions, apyx: apyxOptions, capYt: capYtOptions, tokenRegime: tokenRegimeOptions,
       fundingArb: fundingArbOptions, exdivArb: exdivArbOptions, mevOptions,
       dailyReportRunner: gatedDailyReportRunner,
@@ -435,7 +441,8 @@ async function startWired(
         ...independentTradeRequestReaders({
           crossEx: domains.crossEx,
           apyx: domains.apyx?.views.exec, apyxFlashLoop: domains.apyx?.views.flashLoop,
-          options: optionsSupervisor?.views, mev: domains.mev.views, exdivArb: domains.exdivArb?.engine,
+          options: optionsSupervisor?.views, mev: domains.mev.views,
+          exdivArb: domains.exdivArb?.engine, exdivArbOkxKoru: domains.exdivArb?.okxKoru,
         }),
         dex: dexTradeRequestReader(domains.dex?.forward),
         'oil-rules': domains.oilRules?.tradeRequests,

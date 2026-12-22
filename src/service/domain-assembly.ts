@@ -11,6 +11,7 @@ import { openCrossEx } from '../crossex/service.ts';
 import { createDailyReportService, type DailyReportService } from '../daily-report/service.ts';
 import { DAILY_REPORT_DATABASE, openDailyReportStore } from '../daily-report/store.ts';
 import type { Executor } from '../executor.ts';
+import type { OkxKoruNativeAccountSnapshot } from '../exdiv-arb/okx-koru/types.ts';
 import { createHostStatus, processLoopHistogram } from '../host-status.ts';
 import type { PasswordHash } from '../login-password.ts';
 import type { MarketClient } from '../market/ipc.ts';
@@ -87,6 +88,7 @@ export interface DomainAssemblyInput {
   readonly readVarScreener?: ReturnType<typeof prepareObserverModules>['readVarScreener'];
   readonly fetchImpl?: (url: string, init: RequestInit) => Promise<Response>;
   readonly oilFetch?: (url: string, init: RequestInit) => Promise<Response>;
+  readonly okxFetch?: (url: string, init: RequestInit) => Promise<Response>;
   readonly monitorFetch?: (url: string, init: RequestInit) => Promise<Response>;
   readonly notifyFetch?: (url: string, init: RequestInit) => Promise<Response>;
   readonly gateFetch?: (url: string, init: RequestInit) => Promise<Response>;
@@ -109,7 +111,7 @@ export function assembleDomainRuntimes(input: DomainAssemblyInput) {
     config, secrets, dir, port, socketPath, marketSocketPath, effectiveDexSocketPath, password,
     db, executor, oil, options, marketClient, logs, l205, venues, alerts, lifecycle, refs,
     varDirectory, readNewsFlash, readVarScreener,
-    fetchImpl, oilFetch, monitorFetch, notifyFetch, gateFetch,
+    fetchImpl, oilFetch, okxFetch, monitorFetch, notifyFetch, gateFetch,
     optionsIv: optionsIvOptions, apyx: apyxOptions, capYt: capYtOptions,
     tokenRegime: tokenRegimeOptions, fundingArb: fundingArbOptions, exdivArb: exdivArbOptions,
     mevOptions, dailyReportRunner,
@@ -381,12 +383,35 @@ export function assembleDomainRuntimes(input: DomainAssemblyInput) {
   if (fundingArb) lifecycle.register('fundingArb.close', () => fundingArb.close(), { phase: 'drain' });
 
   const oilBinanceCredentials = oilBinanceBinding ? secrets.exchanges?.get('binance') : undefined;
+  const oilOkxBinding = oil?.config.accounts.find(a => a.venue === 'okx')
+    ?? config.oil?.accounts.find(a => a.venue === 'okx');
+  const oilOkxCredentials = oilOkxBinding ? secrets.exchanges?.get('okx') : undefined;
+  const nativeOkxAccount = (): OkxKoruNativeAccountSnapshot | null => {
+    const creds = venues.okxAccount?.credentials();
+    if (!creds) return null;
+    const view = venues.okxAccount?.view();
+    return {
+      credentials: {
+        apiKey: creds.apiKey,
+        apiSecret: creds.apiSecret,
+        passphrase: creds.passphrase,
+      },
+      uid: creds.userId,
+      accountMode: creds.accountMode,
+      savedAt: view?.savedAt ?? null,
+    };
+  };
   const exdivFetch = exdivArbOptions?.fetchImpl ?? fetchImpl;
+  const exdivOkxFetch = exdivArbOptions?.okxFetchImpl ?? okxFetch ?? exdivFetch;
   const exdivArb = exdivArbOptions
     ? openExDivArb({
       dataDir: dir,
       ...(oilBinanceBinding && oilBinanceCredentials ? { oilBinanceBinding, oilBinanceCredentials } : {}),
+      ...(oilOkxBinding && oilOkxCredentials ? { oilOkxBinding, oilOkxCredentials } : {}),
+      nativeOkxAccount,
+      assertWriter: executor.assertWriter,
       ...(exdivFetch ? { fetchImpl: exdivFetch } : {}),
+      ...(exdivOkxFetch ? { okxFetchImpl: exdivOkxFetch } : {}),
       otherWallets: () => [
         ...asterWallets,
         ...venues.asterAccount.walletAddresses(),
@@ -397,6 +422,8 @@ export function assembleDomainRuntimes(input: DomainAssemblyInput) {
       ],
       externalOilConflicts: l205.exdivExternalOilConflicts,
       checkL205Quota: l205.exdivQuotaCheck,
+      checkOkxL205Conflict: l205.exdivOkxConflictCheck,
+      checkOkxL205Quota: l205.exdivOkxQuotaCheck,
       log,
       notify: (category, text) => notifier.notify(text, category),
       notifyOnce: (deliveryKey, category, text) => notifier.notifyOnce(deliveryKey, text, category),

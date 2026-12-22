@@ -7,6 +7,14 @@ import { join } from 'node:path';
 import { parseArgs } from 'node:util';
 import { createExecutor } from '../src/executor.ts';
 import { exdivArbHttp, exdivArbTradeRequests } from '../src/exdiv-arb/http.ts';
+import {
+  OKX_EWY_INST_ID,
+  OKX_EWY_ULY,
+  OKX_KORU_INST_ID,
+  OKX_KORU_ULY,
+  OKX_KORU_VERIFIED_SPECS,
+  type OkxKoruInstId,
+} from '../src/exdiv-arb/okx-koru/types.ts';
 import { openExDivStore } from '../src/exdiv-arb/store.ts';
 import { runExecutor } from '../src/runtime.ts';
 import { openExDivArb } from '../src/service/exdiv-arb.ts';
@@ -90,11 +98,314 @@ let mockAvailableBalance = 25_000;
 let mockOrderSeq = 10_000;
 const mockOrders = new Map<string, Record<string, unknown>>();
 
+// OKX 原生 1:3 Maker-Taker 离线替身状态（严格对齐 EWY-USDT-SWAP / KORU-USDT-SWAP 已实查合约参数）
+const OKX_QUOTES: Record<OkxKoruInstId, { mid: number; indexPrice: number; fundingRate: number; tickDecimals: number }> = {
+  [OKX_EWY_INST_ID]: { mid: 120.78, indexPrice: 120.78, fundingRate: 0.00005, tickDecimals: 2 },
+  [OKX_KORU_INST_ID]: { mid: 5.802, indexPrice: 5.84, fundingRate: 0.00003, tickDecimals: 3 },
+};
+const okxPositions = new Map<OkxKoruInstId, { qty: number; avgPx: number }>();
+interface MockOkxOrder {
+  ordId: string;
+  clOrdId: string;
+  instId: OkxKoruInstId;
+  tdMode: 'cross';
+  side: 'buy' | 'sell';
+  posSide: string;
+  ordType: string;
+  px: string;
+  sz: string;
+  accFillSz: string;
+  avgPx: string;
+  fee: string;
+  feeCcy: string;
+  state: string;
+  reduceOnly: string;
+  cancelSource: string;
+  cTime: string;
+  uTime: string;
+}
+interface MockOkxFill {
+  billId: string;
+  tradeId: string;
+  ordId: string;
+  instId: OkxKoruInstId;
+  side: 'buy' | 'sell';
+  fillSz: string;
+  fillPx: string;
+  fee: string;
+  feeCcy: string;
+  ts: string;
+}
+const okxOrdersByClOrdId = new Map<string, MockOkxOrder>();
+const okxOrdersByOrdId = new Map<string, MockOkxOrder>();
+const okxFills: MockOkxFill[] = [];
+let okxOrdSeq = 500_000;
+let okxTradeSeq = 800_000;
+
+function makeOkxBook(instId: OkxKoruInstId, levels = 20) {
+  const quote = OKX_QUOTES[instId];
+  const tick = Number(OKX_KORU_VERIFIED_SPECS[instId].tickSz);
+  const halfSpread = Math.max(tick, Math.round((quote.mid * 0.00015) / tick) * tick);
+  const bids: [string, string, string, string][] = [];
+  const asks: [string, string, string, string][] = [];
+  for (let i = 0; i < levels; i++) {
+    const bp = Math.max(tick, quote.mid - halfSpread - i * tick);
+    const ap = quote.mid + halfSpread + i * tick;
+    const sz = (30_000 / bp).toFixed(2);
+    bids.push([bp.toFixed(quote.tickDecimals), sz, '0', '1']);
+    asks.push([ap.toFixed(quote.tickDecimals), sz, '0', '1']);
+  }
+  return { bids, asks, ts: String(Date.now()) };
+}
+
+function buildOkxInstrumentRow(instId: OkxKoruInstId) {
+  const spec = OKX_KORU_VERIFIED_SPECS[instId];
+  const baseCcy = instId === OKX_EWY_INST_ID ? 'EWY' : 'KORU';
+  return {
+    instType: 'SWAP',
+    instId: spec.instId,
+    uly: spec.uly,
+    instFamily: spec.uly,
+    ctVal: spec.ctVal,
+    ctMult: spec.ctMult,
+    ctValCcy: baseCcy,
+    settleCcy: 'USDT',
+    ctType: 'linear',
+    lotSz: spec.lotSz,
+    minSz: spec.minSz,
+    tickSz: spec.tickSz,
+    lever: spec.lever,
+    maxMktSz: spec.maxMktSz,
+    maxLmtSz: '200000',
+    maxLmtAmt: spec.maxLmtAmt,
+    groupId: spec.groupId,
+    instCategory: spec.instCategory,
+    ruleType: 'normal',
+    expTime: '',
+    state: 'live',
+  };
+}
+
 const fakeFetch: typeof fetch = (async (input: string | URL | Request, init?: RequestInit) => {
   const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
   const parsedUrl = new URL(url);
   const method = (init?.method ?? 'GET').toUpperCase();
   const json = (data: unknown, status = 200) => new Response(JSON.stringify(data), { status, headers: { 'content-type': 'application/json' } });
+
+  if (parsedUrl.pathname.startsWith('/api/v5/')) {
+    const okxOk = (data: unknown[]) => json({ code: '0', msg: '', data });
+    if (parsedUrl.pathname === '/api/v5/public/time') {
+      return okxOk([{ ts: String(Date.now()) }]);
+    }
+    if (parsedUrl.pathname === '/api/v5/public/instruments') {
+      const instId = parsedUrl.searchParams.get('instId');
+      if (instId === OKX_EWY_INST_ID || instId === OKX_KORU_INST_ID) {
+        return okxOk([buildOkxInstrumentRow(instId)]);
+      }
+      return okxOk([buildOkxInstrumentRow(OKX_EWY_INST_ID), buildOkxInstrumentRow(OKX_KORU_INST_ID)]);
+    }
+    if (parsedUrl.pathname === '/api/v5/market/books') {
+      const instId = parsedUrl.searchParams.get('instId');
+      const sz = Math.min(20, Math.max(1, Number(parsedUrl.searchParams.get('sz') ?? '20') || 20));
+      if (instId === OKX_EWY_INST_ID || instId === OKX_KORU_INST_ID) {
+        return okxOk([makeOkxBook(instId, sz)]);
+      }
+      return okxOk([]);
+    }
+    if (parsedUrl.pathname === '/api/v5/market/index-tickers') {
+      const instId = parsedUrl.searchParams.get('instId');
+      const nowStr = String(Date.now());
+      if (instId === OKX_EWY_ULY) {
+        return okxOk([{ instId: OKX_EWY_ULY, idxPx: OKX_QUOTES[OKX_EWY_INST_ID].indexPrice.toFixed(2), ts: nowStr }]);
+      }
+      if (instId === OKX_KORU_ULY) {
+        return okxOk([{ instId: OKX_KORU_ULY, idxPx: OKX_QUOTES[OKX_KORU_INST_ID].indexPrice.toFixed(3), ts: nowStr }]);
+      }
+      return okxOk([]);
+    }
+    if (parsedUrl.pathname === '/api/v5/public/funding-rate') {
+      const instId = parsedUrl.searchParams.get('instId');
+      if (instId === OKX_EWY_INST_ID || instId === OKX_KORU_INST_ID) {
+        const eightHours = 8 * 3_600_000;
+        const fundingTime = Math.ceil(Date.now() / eightHours) * eightHours;
+        const rate = OKX_QUOTES[instId].fundingRate;
+        return okxOk([{
+          instId,
+          instType: 'SWAP',
+          fundingRate: String(rate),
+          nextFundingRate: String(rate),
+          fundingTime: String(fundingTime),
+          nextFundingTime: String(fundingTime + eightHours),
+        }]);
+      }
+      return okxOk([]);
+    }
+    if (parsedUrl.pathname === '/api/v5/account/config') {
+      return okxOk([{
+        uid: '900100200',
+        posMode: 'net_mode',
+        acctLv: '2',
+        perm: 'read_only,trade',
+        ip: '127.0.0.1',
+      }]);
+    }
+    if (parsedUrl.pathname === '/api/v5/account/balance') {
+      return okxOk([{
+        totalEq: '150000',
+        details: [{
+          ccy: 'USDT',
+          eq: '150000',
+          availBal: '120000',
+          availEq: '120000',
+          cashBal: '150000',
+        }],
+      }]);
+    }
+    if (parsedUrl.pathname === '/api/v5/account/leverage-info') {
+      const requested = (parsedUrl.searchParams.get('instId') ?? `${OKX_EWY_INST_ID},${OKX_KORU_INST_ID}`)
+        .split(',')
+        .map(s => s.trim())
+        .filter((s): s is OkxKoruInstId => s === OKX_EWY_INST_ID || s === OKX_KORU_INST_ID);
+      return okxOk(requested.map(instId => ({
+        instId,
+        mgnMode: 'cross',
+        posSide: 'net',
+        lever: '5',
+      })));
+    }
+    if (parsedUrl.pathname === '/api/v5/account/positions') {
+      const reqInstId = parsedUrl.searchParams.get('instId');
+      const rows: Record<string, unknown>[] = [];
+      for (const [instId, pos] of okxPositions) {
+        if (reqInstId && reqInstId !== instId) continue;
+        if (Math.abs(pos.qty) < 1e-9) continue;
+        rows.push({
+          instType: 'SWAP',
+          instId,
+          ccy: 'USDT',
+          mgnMode: 'cross',
+          posSide: 'net',
+          pos: String(Number(pos.qty.toFixed(4))),
+          avgPx: pos.avgPx.toFixed(OKX_QUOTES[instId].tickDecimals),
+          markPx: OKX_QUOTES[instId].mid.toFixed(OKX_QUOTES[instId].tickDecimals),
+          upl: '0',
+          lever: '5',
+          uTime: String(Date.now()),
+        });
+      }
+      return okxOk(rows);
+    }
+    if (parsedUrl.pathname === '/api/v5/trade/orders-pending' || parsedUrl.pathname === '/api/v5/trade/orders-algo-pending') {
+      return okxOk([]);
+    }
+    if (parsedUrl.pathname === '/api/v5/trade/order' && method === 'POST') {
+      const payload = JSON.parse(String(init?.body ?? '{}')) as {
+        instId?: string;
+        side?: string;
+        posSide?: string;
+        ordType?: string;
+        px?: string;
+        sz?: string;
+        clOrdId?: string;
+        reduceOnly?: boolean | string;
+      };
+      const instId = (payload.instId === OKX_EWY_INST_ID || payload.instId === OKX_KORU_INST_ID)
+        ? payload.instId
+        : OKX_EWY_INST_ID;
+      const side: 'buy' | 'sell' = payload.side === 'sell' ? 'sell' : 'buy';
+      const ordType = payload.ordType ?? 'ioc';
+      const quote = OKX_QUOTES[instId];
+      const szNum = Number(payload.sz ?? '0');
+      const fillPxNum = ordType === 'post_only' && Number.isFinite(Number(payload.px)) && Number(payload.px) > 0
+        ? Number(payload.px)
+        : quote.mid;
+      const fillPx = fillPxNum.toFixed(quote.tickDecimals);
+      const nowStr = String(Date.now());
+      const ordId = String(++okxOrdSeq);
+      const clOrdId = payload.clOrdId ?? `devokx${ordId}`;
+      const feeRate = ordType === 'post_only' ? 0.0002 : 0.0005;
+      const fee = (-szNum * fillPxNum * feeRate).toFixed(6);
+
+      const prev = okxPositions.get(instId) ?? { qty: 0, avgPx: fillPxNum };
+      const signedDelta = side === 'buy' ? szNum : -szNum;
+      const nextQty = Number((prev.qty + signedDelta).toFixed(4));
+      if (Math.abs(nextQty) < 1e-9) {
+        okxPositions.delete(instId);
+      } else {
+        const sameDir = prev.qty === 0 || Math.sign(prev.qty) === Math.sign(signedDelta);
+        const nextAvg = sameDir
+          ? (Math.abs(prev.qty) * prev.avgPx + szNum * fillPxNum) / Math.abs(nextQty)
+          : (Math.sign(nextQty) === Math.sign(prev.qty) ? prev.avgPx : fillPxNum);
+        okxPositions.set(instId, { qty: nextQty, avgPx: nextAvg });
+      }
+
+      const order: MockOkxOrder = {
+        ordId,
+        clOrdId,
+        instId,
+        tdMode: 'cross',
+        side,
+        posSide: payload.posSide ?? 'net',
+        ordType,
+        px: payload.px ?? fillPx,
+        sz: String(payload.sz ?? '0'),
+        accFillSz: String(payload.sz ?? '0'),
+        avgPx: fillPx,
+        fee,
+        feeCcy: 'USDT',
+        state: 'filled',
+        reduceOnly: String(Boolean(payload.reduceOnly)),
+        cancelSource: '',
+        cTime: nowStr,
+        uTime: nowStr,
+      };
+      okxOrdersByClOrdId.set(clOrdId, order);
+      okxOrdersByOrdId.set(ordId, order);
+      const tradeId = String(++okxTradeSeq);
+      okxFills.unshift({
+        billId: tradeId,
+        tradeId,
+        ordId,
+        instId,
+        side,
+        fillSz: order.accFillSz,
+        fillPx,
+        fee,
+        feeCcy: 'USDT',
+        ts: nowStr,
+      });
+      return okxOk([{ ordId, clOrdId, sCode: '0', sMsg: '', ts: nowStr }]);
+    }
+    if (parsedUrl.pathname === '/api/v5/trade/order' && method === 'GET') {
+      const clOrdId = parsedUrl.searchParams.get('clOrdId');
+      const ordId = parsedUrl.searchParams.get('ordId');
+      const found = (clOrdId ? okxOrdersByClOrdId.get(clOrdId) : undefined)
+        ?? (ordId ? okxOrdersByOrdId.get(ordId) : undefined);
+      return found ? okxOk([found]) : json({ code: '51603', msg: 'Order does not exist', data: [] });
+    }
+    if (parsedUrl.pathname === '/api/v5/trade/cancel-order' && method === 'POST') {
+      const payload = JSON.parse(String(init?.body ?? '{}')) as { ordId?: string; clOrdId?: string };
+      const found = (payload.clOrdId ? okxOrdersByClOrdId.get(payload.clOrdId) : undefined)
+        ?? (payload.ordId ? okxOrdersByOrdId.get(payload.ordId) : undefined);
+      if (found?.state === 'filled') {
+        return okxOk([{ ordId: found.ordId, clOrdId: found.clOrdId, sCode: '51400', sMsg: 'Cancellation failed as the order has already been filled' }]);
+      }
+      return okxOk([{ ordId: found?.ordId ?? payload.ordId ?? String(++okxOrdSeq), clOrdId: found?.clOrdId ?? payload.clOrdId ?? '', sCode: '0', sMsg: '' }]);
+    }
+    if (parsedUrl.pathname === '/api/v5/trade/fills') {
+      const instId = parsedUrl.searchParams.get('instId');
+      const ordId = parsedUrl.searchParams.get('ordId');
+      const after = parsedUrl.searchParams.get('after');
+      const limit = Math.min(100, Math.max(1, Number(parsedUrl.searchParams.get('limit') ?? '100') || 100));
+      const matched = okxFills.filter(f =>
+        (!instId || f.instId === instId)
+        && (!ordId || f.ordId === ordId)
+        && (!after || BigInt(f.billId) < BigInt(after)),
+      );
+      return okxOk(matched.slice(0, limit));
+    }
+    return json({ code: '50000', msg: `Unhandled OKX stub route: ${parsedUrl.pathname}`, data: [] }, 404);
+  }
 
   if (parsedUrl.pathname === '/api/v3/account') {
     return json({ uid: 1000001 });
@@ -302,17 +613,30 @@ const exdivArb = openExDivArb({
   dataDir: dir,
   oilBinanceBinding: { venue: 'binance', environment: 'mainnet', accountId: 'demo-oil-bn', accountMode: 'standard', credentialVersion: 1 },
   oilBinanceCredentials: { apiKey: 'demo-oil-api-key-123456', apiSecret: 'demo-oil-api-secret-123456' },
+  oilOkxBinding: { venue: 'okx', environment: 'mainnet', accountId: '900100200', accountMode: 'cross', credentialVersion: 1 },
+  oilOkxCredentials: { apiKey: 'demo-okx-oil-key-1234', apiSecret: 'demo-okx-oil-secret-1234', passphrase: 'demo-okx-passphrase-1' },
+  nativeOkxAccount: () => ({
+    credentials: { apiKey: 'demo-okx-native-key-1', apiSecret: 'demo-okx-native-sec-1', passphrase: 'demo-okx-passphrase-2' },
+    uid: '900100201',
+    accountMode: 'cross',
+    savedAt: new Date().toISOString(),
+  }),
+  okxBaseUrl: 'https://www.okx.com',
+  okxFetchImpl: fakeFetch,
+  assertWriter: executor.assertWriter,
   fetchImpl: fakeFetch,
   checkRemoteBinanceL205: false,
   intervalMs: 60_000,
+  okxKoruIntervalMs: 15_000,
 });
 if (!exdivArb.engine) throw new Error(`除息套利本地预览初始化失败：${exdivArb.degradedReason ?? 'unknown'}`);
 const engine = exdivArb.engine;
 
-// 初始化切换到 live 模式并预拉一次离线替身行情与 KORU.csv 快照，方便浏览器直接验收 EWY 实盘调仓与设置面板
+// 初始化切换到 live 模式并预拉一次离线替身行情与 KORU.csv 快照，方便浏览器直接验收 EWY 实盘调仓与 OKX 原生 1:3 面板
 const initCtrl = new AbortController();
 await engine.refreshQuotes(initCtrl.signal);
 await engine.refreshKoruHoldings(initCtrl.signal);
+await exdivArb.okxKoru?.refreshMarket(initCtrl.signal);
 engine.saveSettings({
   expectedRevision: 1,
   settings: { mode: 'live' },
@@ -325,9 +649,9 @@ const runtime = runExecutor({
   port,
   app,
   passes: [],
-  tradeRequests: { 'exdiv-arb': exdivArbTradeRequests(engine) },
+  tradeRequests: { 'exdiv-arb': exdivArbTradeRequests(engine, exdivArb.okxKoru) },
   ...demoHttp(executor, {
-    modules: [exdivArbHttp(engine)],
+    modules: [exdivArbHttp(engine, exdivArb.degradedReason, exdivArb.okxKoru, exdivArb.okxKoruDegradedReason)],
     flags: { exdivArb: true },
   }),
   startedMessage: `除息套利本地预览（替身后端）已启动，数据目录 ${dir}`,
@@ -339,7 +663,7 @@ for (let i = 0; i < 100 && !loginUrl; i++) {
   try { loginUrl = readFileSync(join(dir, 'access-url'), 'utf8').trim().split(/\r?\n/).at(-1)!; }
   catch { await new Promise(resolve => setTimeout(resolve, 50)); }
 }
-process.stdout.write(`除息套利本地预览已启动：\n  登录链接：${loginUrl}\n  页面地址：http://127.0.0.1:${port}/#/exdiv-arb\n`);
+process.stdout.write(`除息套利本地预览已启动：\n  登录链接：${loginUrl}\n  页面地址：http://127.0.0.1:${port}/#/exdiv-arb\n  OKX 原生 1:3：http://127.0.0.1:${port}/#/exdiv-arb/okx-koru\n`);
 
 const stop = async () => {
   await exdivArb.drain().catch(() => undefined);

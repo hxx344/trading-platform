@@ -1289,7 +1289,6 @@ test('旧库原账户接续平仓，部分平仓结算写失败重启核单仅�
 
 test('openExDivArb 遇到高版本损坏数据库严格 fail-closed 降级，不拖垮主服务并返回 503', async t => {
   const dir = mkdtempSync(join(tmpdir(), 'tp-exdiv-degraded-'));
-  t.after(() => rmSync(dir, { recursive: true, force: true }));
   const db = new DatabaseSync(join(dir, EXDIV_DB_FILE));
   db.exec('PRAGMA user_version = 99;');
   db.close();
@@ -1299,6 +1298,10 @@ test('openExDivArb 遇到高版本损坏数据库严格 fail-closed 降级，不
     dataDir: dir,
     oilBinanceBinding: OIL_BINDING,
     notify: (_c, text) => alerts.push(text),
+  });
+  t.after(async () => {
+    await mgr.drain();
+    rmSync(dir, { recursive: true, force: true });
   });
   assert.equal(mgr.engine, undefined);
   assert.ok(mgr.degradedReason?.includes('版本 99'));

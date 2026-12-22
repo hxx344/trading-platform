@@ -317,8 +317,29 @@ export function assembleNativeVenues(input: NativeVenuesAssemblyInput) {
   if (okxManagedByOil && existsSync(join(dir, OKX_ACCOUNT_FILE))) {
     log(`原生跨所：检测到 config.oil 已托管 OKX 账户，忽略数据目录中的 ${OKX_ACCOUNT_FILE}`);
   }
+  const okxHooks = venueAccountHooks('okx');
   const okxAccount = okxManagedByOil ? null : createOkxAccount({
-    ...venueAccountHooks('okx'),
+    ...okxHooks,
+    beforeChange: () => {
+      const okxClaims = getExdivArb()?.okxL205Claims?.();
+      if (okxClaims) {
+        if (okxClaims.usesNativeOkxAccount && okxClaims.hasActivePositionOrJob) {
+          throw new ContractError(
+            409,
+            'account_busy',
+            '该 OKX 账户正被「除息套利（OKX 原生）」占用且存在持仓或未结束任务，请先平仓/核清后再更换或移除',
+          );
+        }
+        if (okxClaims.degradedReason !== null && okxClaims.usesNativeOkxAccount) {
+          throw new ContractError(
+            409,
+            'account_busy',
+            `除息套利（OKX 原生）状态库降级（${okxClaims.degradedReason}），暂无法确认该 OKX 账户是否空闲，请先恢复或核清后再更换或移除`,
+          );
+        }
+      }
+      okxHooks.beforeChange();
+    },
     verify: (key, signal) => verifyOkxAccount(key, signal, okxFetch ? { fetchImpl: okxFetch } : {}),
     onChange: target => venueAccountChanged('okx', target),
   });

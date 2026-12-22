@@ -124,7 +124,7 @@
 | 交易中心 | CrossEx | `#/crossex` | 服务开启 CrossEx（`modules.crossExKoru`，默认开启，可在模块开关停用） | 《CrossEx 分时等股对冲（R3，回滚 v0.302.1）》，做法见 [crossex.md](crossex.md) |
 | 交易中心 | 交易账户 | `#/native-accounts`（聚焦单所 `#/native-accounts/<venue>`） | 总是显示 | 《交易账户独立模块与原生跨所页精简（`#/native-accounts`，v0.269.0，R3，回滚版本 v0.268.0）》 |
 | 交易中心 | DEX 价差 | `#/varlighter`，子页 `#/varlighter/ready`（实盘）、`#/varlighter/settings`（设置）、`#/varlighter/arb`（自适应套利）、`#/varlighter/maker`（预测挂单）、`#/varlighter/order-bench`（下单测速）、`#/varlighter/accounts`（资产，v0.249.0）；v0.237.0 起其余旧子页地址回到总览 | 服务开启该模块（`modules.varlighter`，默认开启，`"varLighter": false` 关闭，遗留 `"external"` 折算为 `false`） | 《DEX 价差页》（以最上面三条「v0.249.0 资产」「v0.238.0 恢复」「v0.237.0 精简」为准，下面各条是历史做法），内容见 [varlighter.md](varlighter.md) 第 10 节、[dexspread.md](dexspread.md) 第 10–49 节 |
-| 交易中心 | 除息套利 | `#/exdiv-arb`，子页 `#/exdiv-arb/desk`、`#/exdiv-arb/positions`、`#/exdiv-arb/settings` | 启用除息套利（`modules.exdivArb`，默认开启；常驻只读监控，实盘需显式切换并录入/复用账户） | 《除息套利页（`#/exdiv-arb`，R3，回滚版本 v0.256.0）》，内容见 [exdiv-arb.md](exdiv-arb.md) |
+| 交易中心 | 除息套利 | `#/exdiv-arb`，子页 `#/exdiv-arb/desk`、`#/exdiv-arb/positions`、`#/exdiv-arb/settings`、`#/exdiv-arb/okx-koru` | 启用除息套利（`modules.exdivArb`，默认开启；常驻只读监控，实盘需显式切换并录入/复用账户） | 《除息套利页（`#/exdiv-arb`，R3，回滚版本 v0.256.0）》《除息套利 OKX 原生 1:3 Maker-Taker 页签（`#/exdiv-arb/okx-koru`，R3，回滚版本 `v0.354.0`）》，内容见 [exdiv-arb.md](exdiv-arb.md) |
 | 策略与风险 | 资金费组合 | `#/fundingbook`，子页 `#/fundingbook/plan`、`#/fundingbook/paper`、`#/fundingbook/settings` | 启用资金费组合（`modules.fundingbook`，默认显示入口但策略关闭，在本页设置里打开） | 《资金费组合页》，内容见 [fundingbook.md](fundingbook.md) |
 | 策略与风险 | 资金费套利 | `#/funding-arb`（单币详情 `#/funding-arb/<crypto\|equity>/<SYMBOL>`） | 命令行入口默认启用（`modules.fundingArb` 为真时显示） | 《跨所资金费套利监控页（`#/funding-arb`，R2，回滚版本 v0.287.1）》，做法见 [funding-arb.md](funding-arb.md) |
 | 期权 | 期权 | `#/options`，子页 `#/options/positions`、`#/options/orders`、`#/options/performance`、`#/options/rfq`、`#/options/ai`、`#/options/iv` | 已配置期权（`modules.options`，后台重试期间也显示）或启用 Deribit IV 监控（`modules.optionsIv`） | 《期权页》，做法见 [options.md](options.md) |
@@ -1593,3 +1593,13 @@ DEX 价差详情在采集缺口处断开价差、基线和入场带。图形限�
 ## v0.345.2 页面回归修复（R3）
 
 web/src 的 eth-browser-wallet 保持异步发现前后的钱包选择，apyx-vault-shared 只在提供者变化时重新订阅，不改签名授权。svg-plot-geometry 保留 Apyx 阶梯跳点、缺口和真实时间，连续曲线保留按像素抽样。CrossEx 双入口按场所和计价币展示，全部成交按实际流列出筛选场所，非 USDT 计价说明不折算合计成本，chain-arb 在报价失效时撤下旧收益，asset 返回实际刷新任务，金额格式化保留精度。复用现有 React 与 SVG、轮询和交互，异常不替换已选钱包、不编造数值。桌面与手机用离线替身验证。无数据和路由变动，核清未决后可回退 v0.345.1。
+
+## 除息套利 OKX 原生 1:3 Maker-Taker 页签（`#/exdiv-arb/okx-koru`，R3，回滚版本 `v0.354.0`）
+
+- **对照与定位**：工作台无同功能页面；挂载在 `#/exdiv-arb` 既有交易中心入口下的第 5 子页签 `#/exdiv-arb/okx-koru`（「OKX 原生 1:3」），不新增顶层导航项，零改动 `workspace-nav.ts` 与 `App.tsx`。切入 `okx-koru` 页签时自动隐藏 `CrossDesk` 与原 4 个子页签，避免与 CrossEx 专户实盘混淆；沿用 `web/src/exdiv-arb/exdiv-arb.css`、`StateViews.tsx`、`use-live-resource.ts`、`domain-trade.ts`、`DomainTradeRecovery.tsx` 与 `tokens.css` 语义令牌，新增 `web/src/exdiv-arb/{ExDivOkxKoruTab.tsx,use-okx-koru.ts,okx-koru-form.ts}`，零内联 `style=`、零 `<script>`、满足生产严格 CSP。
+- **交互边界与权限安全**：
+  - **轮询隔离**：仅在 `#/exdiv-arb/okx-koru` 页签激活且页面可见时以 4 秒间隔轮询 `GET /api/exdiv-arb/okx-koru/state`，切离页签立即停止轮询；写操作与刷新后触发状态缓存失效（L089）。
+  - **账户与凭据清零**：支持 3 选 1 OKX 原生全仓来源（`dedicated` 专户 `exdiv-okx-account.json` / `native` 交易账户 / `oil` 托管全仓），页面明示「资产总账 OKX Key 为只读用途，永不参与本策略下单」；专户录入表单的 `apiSecret` 与 `passphrase` 仅存组件局部内存态，保存成功、切离页签或卸载时立即清零，永不落入浏览器存储、URL 或控制台日志。
+  - **编号交易与只读令牌隔离**：全部 8 类写操作（`okx-config`/`okx-open`/`okx-close`/`okx-stop`/`okx-rebalance`/`okx-reconcile`/`okx-repair`/`okx-handoff`）统一走 `submitDomainTrade('exdiv-arb', ...)` + `request-ids.ts` 编号幂等与 `DomainTradeRecovery` 恢复；全部 10 条写/凭据路由均受 Step-Up 二次校验保护；全部 16 条 `/api/exdiv-arb/okx-koru/*` 路由拒绝只读令牌（返回 403），且 `GET /api/exdiv-arb/state` 的只读投影不泄露任何 OKX 字段。
+- **页面区块**：顶部状态/故障横幅（降级、`ledgerBlocked`、`attention`、L205 占仓提示与编号交易恢复条）→ OKX 原生全仓账户与来源面板 → 双腿盘口/新鲜指数价/`groupId=4` 费率试算与 `2026-12-29 09:00 UTC+8` 切价及美股收盘（含 12/24 13:00 ET 半日市）倒计时 → 3× EWY Maker + 1× KORU Taker 分批预演确认开仓与停发续批 → 归属持仓与 `reduceOnly` 按比例/股数/一键全平 → 美股收盘前 EWY 单腿调仓（手动预演确认与自动调仓护栏配置）→ `attention` 残腿与未决修复控制台（原号核单 `reconcile`、限价补齐 `hedge_fill` / 只减清理 `reduce_residual`、L233 双读人工交接 `flat_confirm` / `sync_remote`）→ 横向可滚最近任务与订单审计明细表（`.table-wrap`）。
+- **验收与回滚**：无 DOM 纯表单单测位于 `web/test/okx-koru-form.test.mjs`，无头 Chrome 离线双视口验收位于 `web/browser/exdiv-okx-koru.test.mjs`（覆盖 `1280×800` 与 `390×844` 零报错、零 CSP 违规、零横向溢出、切页清零凭据与完整开/调/平/恢复交互，支持 `OKX_KORU_SCREENSHOT_DIR` 输出验收截图）。**回滚**：先关闭 OKX 自动调仓、停止在途任务并核清 `attention` 与 OKX 持仓/挂单，随后执行 `sudo bash install.sh --version v0.354.0`；独立库 `exdiv-okx-koru.sqlite` 与专户凭据 `exdiv-okx-account.json` 留存磁盘无害，主库、`exdiv-arb.sqlite` 与 `config.json` 零迁移无损回退。

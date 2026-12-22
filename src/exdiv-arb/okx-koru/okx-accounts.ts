@@ -1116,6 +1116,8 @@ export function createOkxKoruAccounts(options: OkxKoruAccountsOptions): OkxKoruA
           } catch (dbErr) {
             saving = true;
             try {
+              // R2-P2-2：若写库失败源于写者失租，严禁再触碰共享凭据磁盘文件
+              options.assertWriter?.();
               if (prevSerialized === null) {
                 try {
                   unlinkSync(file);
@@ -1126,7 +1128,9 @@ export function createOkxKoruAccounts(options: OkxKoruAccountsOptions): OkxKoruA
                 seen = '';
               } else {
                 const curId = seen;
-                seen = await atomicWriteDedicatedFile(file, prevSerialized, curId, () => {});
+                seen = await atomicWriteDedicatedFile(file, prevSerialized, curId, () => {
+                  options.assertWriter?.();
+                });
                 poolState = prevPoolState;
               }
               fileRevision = prevFileRevision;
@@ -1134,7 +1138,7 @@ export function createOkxKoruAccounts(options: OkxKoruAccountsOptions): OkxKoruA
               problem = prevProblem;
               revokedByChange = prevRevokedByChange;
             } catch {
-              // 尽力回滚磁盘凭据文件，不掩盖原始写库异常
+              // 尽力回滚磁盘凭据文件（失租时跳过动盘），绝不掩盖原始写库异常
             } finally {
               saving = false;
             }

@@ -3154,3 +3154,261 @@ test('T16 [FE-P1-2 / FE-P2-5 / BE-P2-1 / BE-P2-3 / BE-P2-4]：满帽 readyAccoun
     assert.match(cutRun.job.stopReason ?? '', /切价/);
   }
 });
+
+// ==================== T17：二轮复审 R2-P1-1 自动收盘调仓失败有界重试与退避冷却 ====================
+
+test('T17 [R2-P1-1]：自动收盘调仓连续 0 成交受 90s 冷却与当日 3 次上限保护，绝不 4 秒无界重发，且不阻断手动调仓', async t => {
+  const closeWindowUtc = Date.UTC(2026, 11, 22, 20, 35, 0); // 15:35 ET（美股收盘前 25 分钟）
+  const uidA = makeUid(17, 1);
+  const credsA = makeCreds('t17-a');
+
+  const h = createPoolHarness(t, {
+    prefix: 'tp-okx-pool-t17-',
+    nowMs: closeWindowUtc,
+    extraAccounts: [
+      { uid: uidA, ...credsA, posMode: 'net_mode', ewyLong: '100', ewyAvgPx: '100.00', koruShort: '100', koruAvgPx: '50.000' },
+    ],
+  });
+  const idA = (await h.engine.addPoolAccount({ kind: 'dedicated', label: 'AutoCap-A', ...credsA }, signal())).account.accountId;
+  await h.engine.refreshMarket(signal());
+  await h.engine.handoff({ mode: 'sync_remote', accountId: idA }, 'req-t17-sync', 'sess-1', signal());
+
+  const cfg0 = h.engine.stateView().config;
+  h.engine.saveConfig({ expectedRevision: cfg0.revision, config: { autoRebalanceEnabled: true } }, 'req-t17-cfg', 'sess-1');
+
+  const fakeA = h.fake.getAccount(uidA)!;
+  const countOrders = () => h.fake.count('POST /api/v5/trade/order');
+
+  // 第 1 次失败：IOC 0 成交
+  fakeA.iocOutcomeQueue.push({ instId: OKX_EWY_INST_ID, mode: 'zero' });
+  const c0 = countOrders();
+  await h.engine.evaluateAutoRebalance(signal());
+  const c1 = countOrders();
+  assert.ok(c1 > c0, '第 1 次自动调仓应尝试发单');
+  assert.equal(h.engine.stateView().rebalanceState.lastAutoNyDate, null);
+  assert.equal(h.engine.stateView().rebalanceState.autoFailCount, 1);
+
+  // 4 秒后再次触发（< 90s 退避冷却）-> 必须跳过，0 新增下单
+  h.fake.clock += 4_000;
+  await h.engine.refreshMarket(signal());
+  await h.engine.evaluateAutoRebalance(signal());
+  assert.equal(countOrders(), c1, '90 秒退避冷却期内严禁重复发起自动调仓发单');
+
+  // 95 秒后第 2 次失败
+  h.fake.clock += 95_000;
+  await h.engine.refreshMarket(signal());
+  fakeA.iocOutcomeQueue.push({ instId: OKX_EWY_INST_ID, mode: 'zero' });
+  await h.engine.evaluateAutoRebalance(signal());
+  const c2 = countOrders();
+  assert.ok(c2 > c1, '冷却期过后允许第 2 次有界重试');
+  assert.equal(h.engine.stateView().rebalanceState.autoFailCount, 2);
+  assert.equal(h.engine.stateView().rebalanceState.lastAutoNyDate, null);
+
+  // 4 秒后仍在冷却 -> 0 新增下单
+  h.fake.clock += 4_000;
+  await h.engine.refreshMarket(signal());
+  await h.engine.evaluateAutoRebalance(signal());
+  assert.equal(countOrders(), c2, '第 2 次失败后冷却期内严禁重复发单');
+
+  // 95 秒后第 3 次失败 -> 达到当日上限 3 次，写入 lastAutoNyDate 并推告警
+  h.fake.clock += 95_000;
+  await h.engine.refreshMarket(signal());
+  fakeA.iocOutcomeQueue.push({ instId: OKX_EWY_INST_ID, mode: 'zero' });
+  await h.engine.evaluateAutoRebalance(signal());
+  const c3 = countOrders();
+  assert.ok(c3 > c2, '冷却期过后允许第 3 次（末次）自动重试');
+  assert.equal(h.engine.stateView().rebalanceState.autoFailCount, 3);
+  assert.equal(h.engine.stateView().rebalanceState.lastAutoNyDate, '2026-12-22', '达到当日失败上限后必须锁定当日不再自动重试');
+  assert.ok(
+    h.alerts.some(a => a.category === 'exdiv-arb-fault' && a.text.includes('自动调仓达失败上限')),
+    '达到当日失败上限后必须推送高优故障告警转人工',
+  );
+
+  // 200 秒后继续调度 -> 当日已封顶，严禁再发单
+  h.fake.clock += 200_000;
+  await h.engine.refreshMarket(signal());
+  await h.engine.evaluateAutoRebalance(signal());
+  assert.equal(countOrders(), c3, '达到当日上限后即使跨过冷却期也严禁自动重发');
+
+  // 手动调仓不受 lastAutoNyDate 限制，仍可正常恢复执行
+  const manPrev = await h.engine.previewRebalance({ accountId: idA }, signal());
+  const manRun = await h.engine.executeRebalance({ previewId: manPrev.previewId }, 'req-t17-manual', 'sess-1', signal());
+  assert.equal(manRun.job.status, 'completed', '自动上限锁定当日后手动调仓仍须正常可用');
+  assert.equal(cmp(findPoolRow(h.engine, idA).ewyQty, '150'), 0);
+});
+
+// ==================== T18：二轮复审 R2-P1-2 / R2-P2-1 / R2-P2-2 / R2-P2-3 ====================
+
+test('T18 [R2-P1-2 / R2-P2-1..3]：含 unavailable 零仓池户时 ledgerBlocked 不死锁、503 l205_store_unavailable 不被吞、saveDedicated 失租回滚不动盘', async t => {
+  const nowMs = Date.UTC(2026, 11, 22, 16, 0, 0);
+  const uidA = makeUid(18, 1);
+  const uidB = makeUid(18, 2);
+  const uidC = makeUid(18, 3);
+  const credsA = makeCreds('t18-a');
+  const credsB = makeCreds('t18-b');
+  const credsC = makeCreds('t18-c');
+
+  // 18A. R2-P1-2 + R2-P2-3：池内有活跃户 A 与零仓 unavailable 平台户 B；A 终态写盘失败及旧库缺 ledgerBlockedUids 重启后，仅对 A 执行 handoff 即可解封
+  {
+    const dir = makeTempDir('tp-okx-pool-t18a-');
+    t.after(() => removeTempDir(dir));
+    const fake = new FakeOkxKoru(nowMs, {
+      extraAccounts: [
+        { uid: uidA, ...credsA, posMode: 'net_mode', equityUsd: '200000', availUsdt: '150000' },
+        { uid: uidB, ...credsB, posMode: 'net_mode', equityUsd: '200000', availUsdt: '150000' },
+      ],
+    });
+    fake.books[OKX_EWY_INST_ID] = { bid: '100.00', ask: '100.02', tickSz: '0.01', depthSize: '2000', tsOffsetMs: -100 };
+    fake.books[OKX_KORU_INST_ID] = { bid: '50.000', ask: '50.020', tickSz: '0.001', depthSize: '2000', tsOffsetMs: -100 };
+    fake.indexes[OKX_EWY_ULY] = { idxPx: '100.00', tsOffsetMs: -100 };
+    fake.indexes[OKX_KORU_ULY] = { idxPx: '50.000', tsOffsetMs: -100 };
+
+    let nativeAvailable = true;
+    const buildEngine = () => createOkxKoruEngine({
+      dataDir: dir,
+      fetchImpl: (url, init) => fake.fetch(url, init),
+      now: () => fake.clock,
+      nativeOkxAccount: () => (nativeAvailable
+        ? { credentials: { ...credsB }, uid: uidB, accountMode: 'cross', savedAt: new Date(fake.clock).toISOString() }
+        : null),
+      handoffReadGapMs: 5,
+      pendingLagRetryDelayMs: 5,
+      sleep: async ms => { fake.clock += ms; },
+      log() {},
+    });
+
+    const eng1 = buildEngine();
+    const idA = (await eng1.addPoolAccount({ kind: 'dedicated', label: 'Alive-A', ...credsA }, signal())).account.accountId;
+    const idB = (await eng1.addPoolAccount({ kind: 'native', label: 'Native-Idle-B' }, signal())).account.accountId;
+    await eng1.updatePoolAccount({ accountId: idB, enabled: false }, 'req-t18a-dis-b', 'sess-1');
+    await eng1.refreshMarket(signal());
+
+    // 让平台 native 解绑使零仓 B 变为 unavailable
+    nativeAvailable = false;
+    assert.equal(findPoolRow(eng1, idB).status, 'unavailable', '前置条件：零仓 B 处于 unavailable');
+
+    // A 开仓建仓成功，随后模拟开仓终态落盘触发 ledgerBlocked（或直接注入旧库 ledgerBlocked=true 且缺 ledgerBlockedUids）
+    const prev = await eng1.previewOpen({
+      totalNotionalUsd: 8_000,
+      sliceEwyNotionalUsd: 6_000,
+      sliceIntervalSec: 0,
+    }, signal());
+    const openRes = await eng1.executeOpen({ previewId: prev.previewId }, 'req-t18a-open', 'sess-1', signal());
+    assert.equal(openRes.job.status, 'completed');
+    await eng1.close();
+
+    // 直接改写 SQLite ledger_state 模拟旧库 ledgerBlocked=true 且 JSON 中无 ledgerBlockedUids 字段（覆盖 R2-P2-3 + R2-P1-2）
+    const rawDb = new DatabaseSync(join(dir, OKX_KORU_DB_FILE));
+    const row = rawDb.prepare('SELECT json FROM ledger_state WHERE id = 1').get() as { json: string };
+    const parsed = JSON.parse(row.json) as Record<string, unknown>;
+    parsed.ledgerBlocked = true;
+    parsed.ledgerBlockReason = '模拟旧库写盘失败';
+    delete parsed.ledgerBlockedUids;
+    rawDb.prepare('UPDATE ledger_state SET json = ? WHERE id = 1').run(JSON.stringify(parsed));
+    rawDb.close();
+
+    // R2-P2-3：直接用 store.getLedgerState() 读取也应返回非空 ledgerBlockedUids（不含 unavailable 零仓 B）
+    const directStore = openOkxKoruStore(dir, () => fake.clock);
+    const directLedger = directStore.getLedgerState();
+    assert.equal(directLedger.ledgerBlocked, true);
+    assert.ok((directLedger.ledgerBlockedUids ?? []).length > 0, '旧库缺 ledgerBlockedUids 时 readLedgerState 须返回非空兜底');
+    assert.equal(directLedger.ledgerBlockedUids?.includes(uidB), false, '不得把零仓 unavailable 账户 B 写入 ledgerBlockedUids');
+    directStore.close();
+
+    // 重启引擎后，仅对实际有仓账户 A 执行 L233 handoff 即可解封全池（绝不被 unavailable 零仓 B 死锁）
+    const eng2 = buildEngine();
+    try {
+      assert.equal(eng2.stateView().ledgerBlocked, true);
+      await eng2.handoff({ mode: 'sync_remote', accountId: idA }, 'req-t18a-ho-a', 'sess-1', signal());
+      assert.equal(eng2.stateView().ledgerBlocked, false, '仅交接有仓/参与账户 A 即可解封全局 ledgerBlocked，绝不被 unavailable 零仓 B 死锁');
+    } finally {
+      await eng2.close();
+    }
+  }
+
+  // 18B. R2-P2-1：executeOpen 承接剩余批次时增量 L205 返回 503 l205_store_unavailable 不得当单号 quotaCapped 吞掉
+  {
+    let quotaCalls = 0;
+    const h = createPoolHarness(t, {
+      prefix: 'tp-okx-pool-t18b-',
+      nowMs,
+      extraAccounts: [
+        { uid: uidA, ...credsA, posMode: 'net_mode', equityUsd: '500000', availUsdt: '400000' },
+        { uid: uidB, ...credsB, posMode: 'net_mode', equityUsd: '500000', availUsdt: '400000' },
+        { uid: uidC, ...credsC, posMode: 'net_mode', equityUsd: '500000', availUsdt: '400000' },
+      ],
+      engineOverrides: {
+        checkL205Quota: input => {
+          quotaCalls++;
+          // 前 6 次为初始 3 户 × 双腿预留；第 7 次起（承接增量预留）模拟 L205 存储库损坏 503
+          if (quotaCalls > 6 && input.action === 'open') {
+            throw new ContractError(503, 'l205_store_unavailable', 'L205 配额状态库不可用');
+          }
+          return () => {};
+        },
+      },
+    });
+    const cfg0 = h.engine.stateView().config;
+    h.engine.saveConfig({
+      expectedRevision: cfg0.revision,
+      config: { poolFaultPolicy: 'isolate_faulty', minAccountAvailMarginUsd: 100_000 },
+    }, 'req-t18b-cfg', 'sess-1');
+    await h.engine.addPoolAccount({ kind: 'dedicated', label: 'L205-A', ...credsA }, signal());
+    await h.engine.addPoolAccount({ kind: 'dedicated', label: 'L205-B', ...credsB }, signal());
+    await h.engine.addPoolAccount({ kind: 'dedicated', label: 'L205-C', ...credsC }, signal());
+    await h.engine.refreshMarket(signal());
+
+    const prev = await h.engine.previewOpen({
+      totalNotionalUsd: 36_000, // 270 EWY -> 3 户各预留 90 EWY
+      sliceEwyNotionalUsd: 9_000,
+      sliceIntervalSec: 0,
+    }, signal());
+
+    // 让 B 可用保证金跌破门控被跳过，迫使 A/C 承接剩余批次触发增量 L205 校验
+    h.fake.getAccount(uidB)!.availUsdt = '5000';
+
+    await assert.rejects(
+      () => h.engine.executeOpen({ previewId: prev.previewId }, 'req-t18b-open', 'sess-1', signal()),
+      (err: unknown) => err instanceof ContractError && err.status === 503 && err.code === 'l205_store_unavailable',
+      '503 l205_store_unavailable 必须 fail-closed 向上抛出中止，绝不能被吞成 quotaCapped 继续发单',
+    );
+  }
+
+  // 18C. R2-P2-2：saveDedicatedAccount 在 onCommitted 回调内发生写者失租时，回滚分支须跳过动盘（assertWriter 守卫）
+  {
+    const dir = makeTempDir('tp-okx-pool-t18c-');
+    t.after(() => removeTempDir(dir));
+    const fake = new FakeOkxKoru(nowMs, {
+      extraAccounts: [{ uid: uidA, ...credsA, posMode: 'net_mode' }],
+    });
+    let writerValid = true;
+    const accts = createOkxKoruAccounts({
+      dataDir: dir,
+      client: createOkxKoruClient({ fetchImpl: (url, init) => fake.fetch(url, init), now: () => fake.clock }),
+      now: () => fake.clock,
+      activePositionOrJob: () => false,
+      assertWriter: () => {
+        if (!writerValid) throw new ContractError(409, 'not_primary_writer', '写者租约已失效');
+      },
+      log() {},
+    });
+
+    const accFile = join(dir, EXDIV_OKX_ACCOUNT_FILE);
+    await assert.rejects(
+      () => accts.saveDedicated(
+        { ...credsA },
+        signal(),
+        {
+          onCommitted: () => {
+            // 模拟写库瞬间失租
+            writerValid = false;
+            throw new ContractError(409, 'not_primary_writer', '提交事务时写者失租');
+          },
+        },
+      ),
+      (err: unknown) => err instanceof ContractError && err.code === 'not_primary_writer',
+    );
+    // 因回滚前 assertWriter() 立即拦截，失租进程严禁再 unlinkSync 删除已落盘文件
+    assert.equal(existsSync(accFile), true, '写者失租后回滚分支必须跳过动盘，不执行 unlinkSync');
+  }
+});

@@ -121,6 +121,8 @@ const DEFAULT_SETTLE_TIMEOUT_MS = 60_000;
 const DEFAULT_PENDING_LAG_RETRY_DELAY_MS = 300;
 const VERIFY_PLATFORM_TIMEOUT_MS = 20_000;
 const MAX_REFRESH_CONCURRENCY = 2;
+const AUTO_REBALANCE_MAX_FAILURES_PER_DAY = 3;
+const AUTO_REBALANCE_RETRY_COOLDOWN_MS = 90_000;
 const CONTROL_CHAR_RE = /[\x00-\x1f\x7f]/;
 const DEFAULT_DEDICATED_ID = 'dedicated';
 const SLOT_NATIVE_ID = 'slot-native';
@@ -835,13 +837,6 @@ export function createOkxKoruEngine(
       // ignore
     }
     try {
-      for (const row of store.listPoolAccounts()) {
-        if (row.uid) uids.add(row.uid);
-      }
-    } catch {
-      // ignore
-    }
-    try {
       for (const u of store.listUnresolvedOrderUids()) {
         if (u) uids.add(u);
       }
@@ -849,16 +844,17 @@ export function createOkxKoruEngine(
       // ignore
     }
     try {
-      const config = store.getConfig();
-      for (const { record } of listEffectivePoolAccounts(config).entries) {
-        if (record.uid) uids.add(record.uid);
-      }
-    } catch {
-      // ignore
-    }
-    try {
       const ledger = store.getLedgerState();
-      if (ledger.position.bindingUid) uids.add(ledger.position.bindingUid);
+      if (
+        ledger.position.bindingUid
+        && (
+          ledger.position.status !== 'flat'
+          || !isZero(ledger.position.ewyQty)
+          || !isZero(ledger.position.koruQty)
+        )
+      ) {
+        uids.add(ledger.position.bindingUid);
+      }
     } catch {
       // ignore
     }
@@ -1034,18 +1030,23 @@ export function createOkxKoruEngine(
     };
   }
 
-  function triggerLedgerBlocked(err: unknown, context: string, uid?: string): void {
+  function triggerLedgerBlocked(err: unknown, context: string, uidOrUids?: string | readonly string[]): void {
     const reason = `${context}：${sanitizeErrorText(err)}`;
     memoryLedgerBlocked = true;
     memoryLedgerBlockReason = reason;
-    const cleanUid = typeof uid === 'string' && uid.trim().length > 0 ? uid.trim() : undefined;
-    const scopedUids = cleanUid ? [cleanUid] : collectBlockedScopeUids();
+    const explicitUids = typeof uidOrUids === 'string'
+      ? (uidOrUids.trim().length > 0 ? [uidOrUids.trim()] : [])
+      : Array.isArray(uidOrUids)
+        ? [...new Set(uidOrUids.map(u => (typeof u === 'string' ? u.trim() : '')).filter(Boolean))]
+        : [];
+    const scopedUids = explicitUids.length > 0 ? explicitUids : collectBlockedScopeUids();
     for (const u of scopedUids) {
       memoryLedgerBlockedUids.add(u);
     }
     log(`除息 OKX 原生 [CRITICAL] ledgerBlocked：${reason}`);
     const ts = now();
-    if (cleanUid) {
+    if (explicitUids.length === 1) {
+      const cleanUid = explicitUids[0]!;
       try {
         const meta = resolveAccountMetaForUid(cleanUid);
         const ap = getOrCreateAccountPosition(cleanUid, meta.accountId, meta.accountSource);
@@ -1257,7 +1258,7 @@ export function createOkxKoruEngine(
     if (ledger.ledgerBlocked) {
       memoryLedgerBlocked = true;
       memoryLedgerBlockReason = ledger.ledgerBlockReason;
-      const persistedBlocked = ledger.ledgerBlockedUids ?? [];
+      const persistedBlocked = (ledger.ledgerBlockedUids ?? []).filter(u => u && u !== '*');
       if (persistedBlocked.length > 0) {
         for (const u of persistedBlocked) memoryLedgerBlockedUids.add(u);
       } else {
@@ -1424,11 +1425,11 @@ export function createOkxKoruEngine(
     }
   }
 
-  function commitOrBlockLedger<T>(fn: () => T, context: string, uid?: string): T {
+  function commitOrBlockLedger<T>(fn: () => T, context: string, uidOrUids?: string | readonly string[]): T {
     try {
       return fn();
     } catch (err) {
-      triggerLedgerBlocked(err, context, uid);
+      triggerLedgerBlocked(err, context, uidOrUids);
       throw new ContractError(500, 'ledger_blocked', memoryLedgerBlockReason ?? `${context}：${sanitizeErrorText(err)}`);
     }
   }
@@ -3061,6 +3062,8 @@ export function createOkxKoruEngine(
         const ap = getOrCreateAccountPosition(addPlan.uid, addPlan.accountId, addPlan.kind);
         ap.rebalanceState = {
           ...ap.rebalanceState,
+          // 自动调仓触发 SMP 阻断时必须推进 lastAutoNyDate，防止 4 秒调度循环在减多账户转 attention 后脱离 SMP 校验再次自动加多
+          lastAutoNyDate: auto ? nyDate : ap.rebalanceState.lastAutoNyDate,
           lastRunAt: tsBlk,
           lastOutcome: 'partial_stopped',
           lastMessage: reason,
@@ -3516,15 +3519,49 @@ export function createOkxKoruEngine(
           }
           const tsAcc = now();
           const ap = getOrCreateAccountPosition(plan.uid, plan.accountId, plan.kind);
+          const prevFailCount = ap.rebalanceState.autoFailNyDate === nyDate
+            ? (ap.rebalanceState.autoFailCount ?? 0)
+            : 0;
+          let nextLastAutoNyDate = ap.rebalanceState.lastAutoNyDate;
+          let nextAutoFailNyDate = ap.rebalanceState.autoFailNyDate ?? null;
+          let nextAutoFailCount = prevFailCount;
+          let hitDailyFailCap = false;
+          if (auto) {
+            if (!isZero(accountCompletedEwy)) {
+              nextLastAutoNyDate = nyDate;
+              nextAutoFailNyDate = null;
+              nextAutoFailCount = 0;
+            } else {
+              nextAutoFailNyDate = nyDate;
+              nextAutoFailCount = prevFailCount + 1;
+              if (nextAutoFailCount >= AUTO_REBALANCE_MAX_FAILURES_PER_DAY) {
+                nextLastAutoNyDate = nyDate;
+                hitDailyFailCap = true;
+              }
+            }
+          }
+          const capSuffix = hitDailyFailCap
+            ? `（当日自动调仓连续 0 成交/失败已达上限 ${AUTO_REBALANCE_MAX_FAILURES_PER_DAY} 次，已停止自动重试，请人工核查后手动调仓）`
+            : '';
           ap.rebalanceState = {
-            lastAutoNyDate: auto && !isZero(accountCompletedEwy) ? nyDate : ap.rebalanceState.lastAutoNyDate,
+            lastAutoNyDate: nextLastAutoNyDate,
+            autoFailNyDate: nextAutoFailNyDate,
+            autoFailCount: nextAutoFailCount,
             lastRunAt: tsAcc,
             lastOutcome: accountOutcome,
-            lastMessage: `账户「${plan.label}」${auto ? '自动' : '手动'}调仓结束（${accountOutcome}），EWY ${accountCompletedEwy}/${plan.deltaEwyQty} 股`,
+            lastMessage: `账户「${plan.label}」${auto ? '自动' : '手动'}调仓结束（${accountOutcome}），EWY ${accountCompletedEwy}/${plan.deltaEwyQty} 股${capSuffix}`,
             lastJobId: job.id,
           };
           ap.updatedAt = tsAcc;
           commitOrBlockLedger(() => store.saveAccountPosition(ap), `保存账户「${plan.label}」调仓态失败`, plan.uid);
+          if (hitDailyFailCap) {
+            emitAlert(
+              `okx-koru-rb-auto-cap:${nyDate}:${plan.accountId}`,
+              'exdiv-arb-fault',
+              `okx-koru:rb-auto-cap:${nyDate}:${plan.accountId}`,
+              `【除息 OKX 原生自动调仓达失败上限】账户「${plan.label}」（${plan.uidMasked}）当日自动调仓连续 ${nextAutoFailCount} 次未成交/失败（最新结果 ${accountOutcome}），已停止自动重试，请人工核查盘口后手动调仓。`,
+            );
+          }
         }
       }
 
@@ -3558,7 +3595,7 @@ export function createOkxKoruEngine(
             store.updateTradeRequestResponse(requestId, JSON.stringify({ job: maskedJob, position: maskedPos }));
           }
         });
-      }, '调仓完成终态写盘失败');
+      }, '调仓完成终态写盘失败', job.participantUids);
 
       if (!isZero(job.completedEwyQty)) {
         emitAlert(
@@ -3819,6 +3856,17 @@ export function createOkxKoruEngine(
       const dueAccounts: { account: OkxKoruPoolAccountRecord; ap: OkxKoruAccountPositionRecord; resolved: ResolvedOkxAccount }[] = [];
       for (const ap of openPositions) {
         if (ap.rebalanceState.lastAutoNyDate === nyDate) continue;
+        const sameDayFailCount = ap.rebalanceState.autoFailNyDate === nyDate
+          ? (ap.rebalanceState.autoFailCount ?? 0)
+          : 0;
+        if (sameDayFailCount >= AUTO_REBALANCE_MAX_FAILURES_PER_DAY) continue;
+        if (
+          sameDayFailCount > 0
+          && ap.rebalanceState.lastRunAt !== null
+          && (t - ap.rebalanceState.lastRunAt) < AUTO_REBALANCE_RETRY_COOLDOWN_MS
+        ) {
+          continue;
+        }
         const poolRec: OkxKoruPoolAccountRecord = entryByUid.get(ap.uid) ?? {
           accountId: ap.accountId,
           kind: ap.accountSource,
@@ -5172,7 +5220,7 @@ export function createOkxKoruEngine(
                 alertText: `【除息 OKX 原生故障】开仓任务 ${job.id} 账户「${acct.label}」（${acct.uidMasked}）已隔离转 attention，其余健康账户按 isolate_faulty 继续轮转：${reason}`,
                 jobId: job.id,
               });
-              commitOrBlockLedger(() => store.upsertJob(job), '隔离故障账户后写盘任务失败');
+              commitOrBlockLedger(() => store.upsertJob(job), '隔离故障账户后写盘任务失败', acct.uid);
               return { haltJob: false };
             };
 
@@ -5424,7 +5472,11 @@ export function createOkxKoruEngine(
                       for (const rel of stepReleases) {
                         try { rel(); } catch { /* ignore */ }
                       }
-                      if (err instanceof ContractError && (err.status === 409 || err.code.startsWith('l205_'))) {
+                      if (
+                        err instanceof ContractError
+                        && err.code !== 'l205_store_unavailable'
+                        && (err.status === 409 || err.code === 'l205_quota_exceeded')
+                      ) {
                         candidate.acct.quotaCapped = true;
                         lastQuotaSkipReason = err.message;
                         continue;
@@ -5803,7 +5855,7 @@ export function createOkxKoruEngine(
                 store.upsertJob(job);
                 store.updateTradeRequestResponse(requestId, JSON.stringify({ job: maskedJob, position: maskedPos }));
               });
-            }, '开仓任务终态写盘失败');
+            }, '开仓任务终态写盘失败', job.participantUids);
 
             if (!isZero(job.completedEwyQty)) {
               emitAlert(
@@ -6323,7 +6375,7 @@ export function createOkxKoruEngine(
                 alertText: `【除息 OKX 原生故障】平仓任务 ${job.id} 账户「${acct.label}」（${acct.uidMasked}）已隔离转 attention，余号继续只减平仓：${reason}`,
                 jobId: job.id,
               });
-              commitOrBlockLedger(() => store.upsertJob(job), '平仓隔离故障账户后写盘任务失败');
+              commitOrBlockLedger(() => store.upsertJob(job), '平仓隔离故障账户后写盘任务失败', acct.uid);
               return { haltJob: false };
             };
 
@@ -6803,7 +6855,7 @@ export function createOkxKoruEngine(
                 store.upsertJob(job);
                 store.updateTradeRequestResponse(requestId, JSON.stringify({ job: maskedJob, position: maskedPos }));
               });
-            }, '平仓任务终态写盘失败');
+            }, '平仓任务终态写盘失败', job.participantUids);
 
             if (!isZero(job.completedEwyQty) || !isZero(job.completedKoruQty)) {
               emitAlert(
@@ -8381,11 +8433,8 @@ export function createOkxKoruEngine(
               ]);
               if (remainingBlocked.has('*')) {
                 remainingBlocked.delete('*');
-                for (const row of store.listPoolAccounts()) {
-                  if (row.uid) remainingBlocked.add(row.uid);
-                }
-                for (const { record } of listEffectivePoolAccounts(config).entries) {
-                  if (record.uid) remainingBlocked.add(record.uid);
+                for (const u of store.listUnresolvedOrderUids()) {
+                  if (u) remainingBlocked.add(u);
                 }
                 for (const ap of allApsAfter) {
                   if (

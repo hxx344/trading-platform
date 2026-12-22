@@ -524,6 +524,8 @@ export type OkxKoruRebalanceOutcome =
 
 export interface OkxKoruRebalanceState {
   lastAutoNyDate: string | null;
+  autoFailNyDate?: string | null;
+  autoFailCount?: number;
   lastRunAt: number | null;
   lastOutcome: OkxKoruRebalanceOutcome | null;
   lastMessage: string | null;

@@ -3,6 +3,7 @@
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { ContractError } from '../../contracts.ts';
+import { isZero } from '../../decimal.ts';
 import type { TradeRequestRejectionCode } from '../../trade-request.ts';
 import { aggregatePositions } from './pricing.ts';
 import {
@@ -101,6 +102,8 @@ export function defaultOkxKoruPosition(nowMs: number = Date.now()): OkxKoruPosit
 export function defaultOkxKoruRebalanceState(): OkxKoruRebalanceState {
   return {
     lastAutoNyDate: null,
+    autoFailNyDate: null,
+    autoFailCount: 0,
     lastRunAt: null,
     lastOutcome: null,
     lastMessage: null,
@@ -552,9 +555,25 @@ export function openOkxKoruStore(
     const def = defaultOkxKoruLedgerState(now());
     if (!row) return def;
     const parsed = JSON.parse(row.json) as Partial<OkxKoruLedgerState>;
+    const mergedPos = { ...def.position, ...(parsed.position ?? {}) };
+    const parsedBlockedUids = Array.isArray(parsed.ledgerBlockedUids)
+      ? [...new Set(parsed.ledgerBlockedUids.filter((u): u is string => typeof u === 'string' && u.trim().length > 0))]
+      : null;
+    const legacyBlockedFallback = parsed.ledgerBlocked === true
+      ? (
+        mergedPos.bindingUid
+        && (
+          mergedPos.status !== 'flat'
+          || !isZero(mergedPos.ewyQty)
+          || !isZero(mergedPos.koruQty)
+        )
+          ? [mergedPos.bindingUid]
+          : ['*']
+      )
+      : [];
     return {
       revision: Number.isSafeInteger(row.revision) ? row.revision : (parsed.revision ?? def.revision),
-      position: { ...def.position, ...(parsed.position ?? {}) },
+      position: mergedPos,
       rebalanceState: { ...def.rebalanceState, ...(parsed.rebalanceState ?? {}) },
       settledOrderBarriers: parsed.settledOrderBarriers && typeof parsed.settledOrderBarriers === 'object'
         ? { ...parsed.settledOrderBarriers }
@@ -564,9 +583,7 @@ export function openOkxKoruStore(
         : [],
       ledgerBlocked: parsed.ledgerBlocked === true,
       ledgerBlockReason: typeof parsed.ledgerBlockReason === 'string' ? parsed.ledgerBlockReason : null,
-      ledgerBlockedUids: Array.isArray(parsed.ledgerBlockedUids)
-        ? [...new Set(parsed.ledgerBlockedUids.filter((u): u is string => typeof u === 'string' && u.trim().length > 0))]
-        : [],
+      ledgerBlockedUids: parsedBlockedUids ?? legacyBlockedFallback,
       updatedAt: typeof parsed.updatedAt === 'number' ? parsed.updatedAt : def.updatedAt,
     };
   }

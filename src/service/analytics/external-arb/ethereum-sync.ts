@@ -391,18 +391,26 @@ type LpHoldingEvent = { blockNumber: number; manager: string } & (
 );
 
 function includeLpChangesWhileHeld(events: LpHoldingEvent[], included: Set<string>): void {
-  // 同块没有逐笔先后证据，先计入收到的 NFT，最后再移除转出的 NFT，避免遗漏可能的成本变动。
-  events.sort((a, b) => a.blockNumber - b.blockNumber || b.direction - a.direction);
-  const held = new Map<string, Set<string>>();
-  for (const event of events) {
-    const ids = held.get(event.manager);
-    if (event.direction === 0) {
-      if (ids?.size) included.add(event.hash);
-    } else if (event.direction === 1) {
-      if (ids) ids.add(event.tokenID);
-      else held.set(event.manager, new Set([event.tokenID]));
-    } else {
-      ids?.delete(event.tokenID);
+  // Apply a whole block at once. An NFT sent out and received back in one block remains held
+  // regardless of the explorer's ordering, and can affect adjustments within that block.
+  events.sort((a, b) => a.manager.localeCompare(b.manager) || a.blockNumber - b.blockNumber);
+  const held = new Set<string>();
+  for (let i = 0; i < events.length;) {
+    const { manager, blockNumber } = events[i]!;
+    if (events[i - 1]?.manager !== manager) held.clear();
+    const net = new Map<string, number>();
+    const changes: string[] = [];
+    do {
+      const event = events[i++]!;
+      if (event.direction === 0) changes.push(event.hash);
+      else net.set(event.tokenID, (net.get(event.tokenID) ?? 0) + event.direction);
+    } while (events[i]?.manager === manager && events[i]?.blockNumber === blockNumber);
+    if (held.size || net.size) {
+      for (const hash of changes) included.add(hash);
+    }
+    for (const [id, balance] of net) {
+      if (balance > 0) held.add(id);
+      if (balance < 0) held.delete(id);
     }
   }
 }

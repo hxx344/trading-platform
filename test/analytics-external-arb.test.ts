@@ -2328,7 +2328,10 @@ test('#271 首次整批同步保留 NFT 持有期间的无仓号变动，过滤�
   const { uniV4PosManager: v4, uniV3PosManager: v3, pancakeV3PosManager: pancake, uniV4PoolManager: pool,
     usdc, apxUsd, cowSettlement, morphoBlue } = ETH_ARB_CONTRACTS;
   const wallet = SYNTH_WALLET_A, zero = '0x' + '0'.repeat(40);
-  for (const [manager, change, depositApx] of [[v4, -200, true], [v4, 0, true], [v3, 200, true], [pancake, -200, false]] as const) {
+  for (const [manager, change, depositApx, roundTrip] of [
+    [v4, -200, true, null], [v4, 0, true, null], [v3, 200, true, null], [pancake, -200, false, null],
+    [v4, -200, true, 'out-first'], [v4, -200, true, 'in-first'], [v4, -200, true, 'next-block'],
+  ] as const) {
     const dir = makeTmpDir(), store = new ExternalArbStore(join(dir, EXTERNAL_ARB_DB_FILE));
     t.after(() => { store.close(); rmSync(dir, { recursive: true, force: true }); });
     const tokentx: unknown[] = [], txlist: unknown[] = [], tokennfttx: unknown[] = [];
@@ -2347,6 +2350,14 @@ test('#271 首次整批同步保留 NFT 持有期间的无仓号变动，过滤�
     add('0xbefore', 20, manager, -100);
     add('0xbuy', 15, cowSettlement, -1, 1);
     add('0xmint', 14, manager, -1000, depositApx ? -1 : 0, '1');
+    if (roundTrip) {
+      // 同一 NFT 的授权转移没有钱包普通交易，API 排序不确定。往返后仍持仓。
+      const nft = { contractAddress: manager, tokenID: '1', blockNumber: '89' };
+      const sent = { ...nft, hash: '0xsend', from: wallet, to: SYNTH_WALLET_B };
+      const received = { ...nft, hash: '0xreceive', from: SYNTH_WALLET_B, to: wallet,
+        blockNumber: roundTrip === 'next-block' ? '90' : '89' };
+      tokennfttx.push(...(roundTrip === 'in-first' ? [received, sent] : [sent, received]));
+    }
     add('0xother', 10, manager === v4 ? v3 : v4, -100);
     if (change) add('0xchange', 9, manager, change);
     add('0xloan', 8, morphoBlue, 100);

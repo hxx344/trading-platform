@@ -1,5 +1,5 @@
 import { koreaFields, parseKoreaRules } from '../../../src/crossex/korea.ts';
-import type { Account, BalanceStrategy, HistoryTruncatedReason, HistoryVenueFilter, HistoryView, Job, LegacyVenue, MakerLeg, OrderType, PairConfig, Plan, PositionDetail, PositionPnlCalibration, Preview, RebalanceConfig, ShortVenue, State, Venue } from '../../../src/crossex/types.ts';
+import type { Account, AdlRank, BalanceStrategy, HistoryTruncatedReason, HistoryVenueFilter, HistoryView, Job, LegacyVenue, MakerLeg, OrderType, PairConfig, Plan, PositionDetail, PositionPnlCalibration, Preview, RebalanceConfig, ShortVenue, State, Venue } from '../../../src/crossex/types.ts';
 import type { Quote } from '../../../src/crossex/market.ts';
 import { isFokMode, isJobFok, isMakerMode, isTradingVenue, LEGACY_VENUES, MAKER_MODES, makerQueueWaitMs, usesMarketHedge, usesQueuePricing } from '../../../src/crossex/types.ts';
 import type { CostUnavailableReason, FeeSummary, UnmatchedReason } from '../../../src/crossex/history.ts';
@@ -2179,4 +2179,89 @@ export function previewLimits({ plan, pricing }: Preview) {
   }
   return '预览首批 ' + pricing.next + ' 股，Gate ' + (maker ? maker + ' 挂单价 ' : '限价 ') + pricing.gateLimit +
     '，' + VENUE[plan.short] + (maker ? ' IOC 保护价 ' : ' 限价 ') + pricing.shortLimit + ' USDT。';
+}
+
+export type AdlRankLevel = 'danger' | 'warn' | 'normal' | 'safe';
+
+export interface AdlRankView {
+  level: AdlRankLevel;
+  badge: string | null;
+  upstreamText: string;
+  internalText: string;
+  summaryText: string;
+  detailTone: 'danger' | 'warn' | 'normal';
+}
+
+const ADL_UPSTREAM_SCALES: Partial<Record<Venue, {
+  readonly scale: readonly string[];
+  readonly maxValue: string;
+  readonly direction: string;
+  readonly mediumEnd: number;
+}>> = {
+  GATE: { scale: ['1', '2', '3', '4', '5'], maxValue: '5', direction: '1最高', mediumEnd: 2 },
+  BINANCE: { scale: ['4', '3', '2', '1', '0'], maxValue: '4', direction: '4最高', mediumEnd: 2 },
+  OKX: { scale: ['5', '4', '3', '2', '1', '0'], maxValue: '5', direction: '5最高', mediumEnd: 3 },
+  BYBIT: { scale: ['5', '4', '3', '2', '1', '0'], maxValue: '5', direction: '5最高', mediumEnd: 3 },
+};
+
+/** 将两层 ADL 原始档位换算为带刻度方向与综合风险分级的纯展示视图（不改变核仓与下单）。 */
+export function adlRankView(rank: AdlRank): AdlRankView {
+  const venue = parseSymbolInfo(rank.symbol)?.venue;
+  const spec = venue ? ADL_UPSTREAM_SCALES[venue] : undefined;
+  const idx = spec ? spec.scale.indexOf(rank.exchange) : -1;
+  const internalNum = /^[1-5]$/.test(rank.internal) ? Number(rank.internal) : 0;
+  const internalHigh = internalNum >= 4;
+  const internalText = `CrossEx ${rank.internal}/5`;
+
+  let upstreamLevel: AdlRankLevel | 'unknown' = 'unknown';
+  let upstreamText = `上游 ${rank.exchange}`;
+  if (spec && idx >= 0) {
+    if (rank.highest || idx === 0) {
+      upstreamLevel = 'danger';
+      upstreamText = `上游 ${rank.exchange}/${spec.maxValue}（${spec.direction}·最高档）`;
+    } else if (idx === 1) {
+      upstreamLevel = 'warn';
+      upstreamText = `上游 ${rank.exchange}/${spec.maxValue}（${spec.direction}·次高危）`;
+    } else if (idx <= spec.mediumEnd) {
+      upstreamLevel = 'normal';
+      upstreamText = `上游 ${rank.exchange}/${spec.maxValue}（${spec.direction}·中等）`;
+    } else {
+      upstreamLevel = 'safe';
+      upstreamText = `上游 ${rank.exchange}/${spec.maxValue}（${spec.direction}·偏低）`;
+    }
+  } else if (rank.highest) {
+    upstreamLevel = 'danger';
+    upstreamText = `上游 ${rank.exchange}（最高档）`;
+  }
+
+  let level: AdlRankLevel = 'normal';
+  let badge: string | null = null;
+  let detailTone: AdlRankView['detailTone'] = 'normal';
+  if (upstreamLevel === 'danger') {
+    level = 'danger';
+    badge = internalHigh ? '极高危' : '上游最高危';
+    detailTone = 'danger';
+  } else if (upstreamLevel === 'warn') {
+    level = 'warn';
+    badge = internalHigh ? '偏高危' : '上游次高危';
+    detailTone = 'warn';
+  } else if (upstreamLevel === 'normal') {
+    level = 'normal';
+    badge = internalHigh ? '中等 · 内部靠前' : '中等';
+  } else if (upstreamLevel === 'safe') {
+    level = 'safe';
+    badge = internalHigh ? '低风险 · 内部靠前' : '低风险';
+  } else if (internalHigh) {
+    level = 'normal';
+    badge = '内部靠前';
+  }
+
+  return {
+    level,
+    badge,
+    upstreamText,
+    internalText,
+    summaryText: `${upstreamText} · ${internalText}`,
+    detailTone,
+  };
 }

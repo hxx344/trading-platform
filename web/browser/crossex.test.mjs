@@ -3382,8 +3382,10 @@ test('CrossEx ADL 逐腿排名、实盘授权、停用和异常提醒，1280 / 3
   await page.goto(site.origin + '/#/crossex');
   const panel = page.locator('.cx-adl');
   const button = name => page.getByRole('button', { name, exact: true });
-  await panel.getByText('上游 1（最高档） · CrossEx 5/5').waitFor();
-  assert.equal(await panel.getByText('上游 1 · CrossEx 5/5').count(), 1);
+  await panel.getByText('上游 1/5（1最高·最高档） · CrossEx 5/5').waitFor();
+  assert.equal(await panel.getByText('极高危', { exact: true }).count(), 1);
+  assert.equal(await panel.getByText('上游 1/4（4最高·偏低） · CrossEx 5/5').count(), 1);
+  assert.equal(await panel.getByText('低风险 · 内部靠前', { exact: true }).count(), 1);
   await layout(page, 'adl-1280');
   flags.adlRankError = '排名响应的合约与请求不符';
   const failed = panel.getByText('排名查询失败：排名响应的合约与请求不符', { exact: true });

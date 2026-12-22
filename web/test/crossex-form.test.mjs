@@ -5,7 +5,7 @@ import { routineMaker, taskPercent, verifiedLeverageNotice } from '../src/crosse
 import { compareDepth, evaluatePricing } from '../../src/crossex/pricing.ts';
 import { displayBook, newestChange, rememberWithdrawals } from '../src/crossex/use-crossex-books.ts';
 import {
-  activePairOfDraft, koruQuote, allUnsettledConflicted, availableToClose, balanceBarrier, canArchiveMissing, canHandoffConflict, canSettleLeverage,
+  activePairOfDraft, adlRankView, koruQuote, allUnsettledConflicted, availableToClose, balanceBarrier, canArchiveMissing, canHandoffConflict, canSettleLeverage,
   checkRebalanceConfirmDrift, checkRemainingMargin, classifyRiskLevel, closeSwitchPatch, computeRemainingMargin, conflictResolveBarrier, confirmedRefusal, confirmMode, costTone,
   costUnavailableText, credentialsInputError, DEFAULT_DRAFT, estimateAmountDisplay, estimateDraftBatchUsd, estimateOpeningMargin, formatDecimal, formatFee, formatFeeSummary, formatFundingCountdown,
   formatMarginRate, gateRiskPct, historyModeLabel, historyPagePath, inferGateAvgPrice, legFundingInfo, leverageDraft, marginLegLabels, matchedBase, modeLabel,
@@ -1912,4 +1912,68 @@ test('单腿平衡未实现盈亏校准：positionMetrics 与 calibratedLegView 
   assert.equal(ethLeg.rawEntryPrice, '2966.6667');
   assert.equal(ethLeg.unrealizedPnl, '-2000');
   assert.equal(ethLeg.rawUnrealizedPnl, '-1666.667');
+});
+
+test('adlRankView 明确展示各所上游刻度方向、次高危与两层综合风险分级', () => {
+  // Gate 1 最高（与 BN 方向相反）：2 为次高危，配 CrossEx 4/5 显示「偏高危」
+  const gate2 = adlRankView({ symbol: 'GATE_FUTURE_KORU_USDT', exchange: '2', internal: '4', highest: false });
+  assert.equal(gate2.level, 'warn');
+  assert.equal(gate2.badge, '偏高危');
+  assert.equal(gate2.detailTone, 'warn');
+  assert.equal(gate2.summaryText, '上游 2/5（1最高·次高危） · CrossEx 4/5');
+
+  const gate1 = adlRankView({ symbol: 'GATE_FUTURE_KORU_USDT', exchange: '1', internal: '5', highest: true });
+  assert.equal(gate1.level, 'danger');
+  assert.equal(gate1.badge, '极高危');
+  assert.equal(gate1.detailTone, 'danger');
+  assert.equal(gate1.summaryText, '上游 1/5（1最高·最高档） · CrossEx 5/5');
+
+  const gate5 = adlRankView({ symbol: 'GATE_FUTURE_KORU_USDT', exchange: '5', internal: '2', highest: false });
+  assert.equal(gate5.level, 'safe');
+  assert.equal(gate5.badge, '低风险');
+  assert.equal(gate5.summaryText, '上游 5/5（1最高·偏低） · CrossEx 2/5');
+
+  // Binance 4 最高：同为「上游 2」+ CrossEx 4/5 时为中等，避免与 Gate 2 混淆
+  const bn2 = adlRankView({ symbol: 'BINANCE_FUTURE_KORU_USDT', exchange: '2', internal: '4', highest: false });
+  assert.equal(bn2.level, 'normal');
+  assert.equal(bn2.badge, '中等 · 内部靠前');
+  assert.equal(bn2.detailTone, 'normal');
+  assert.equal(bn2.summaryText, '上游 2/4（4最高·中等） · CrossEx 4/5');
+
+  const bn1 = adlRankView({ symbol: 'BINANCE_FUTURE_KORU_USDT', exchange: '1', internal: '5', highest: false });
+  assert.equal(bn1.level, 'safe');
+  assert.equal(bn1.badge, '低风险 · 内部靠前');
+  assert.equal(bn1.summaryText, '上游 1/4（4最高·偏低） · CrossEx 5/5');
+
+  const bn3 = adlRankView({ symbol: 'BINANCE_FUTURE_KORU_USDT', exchange: '3', internal: '2', highest: false });
+  assert.equal(bn3.level, 'warn');
+  assert.equal(bn3.badge, '上游次高危');
+  assert.equal(bn3.summaryText, '上游 3/4（4最高·次高危） · CrossEx 2/5');
+
+  const bn4 = adlRankView({ symbol: 'BINANCE_FUTURE_KORU_USDT', exchange: '4', internal: '2', highest: true });
+  assert.equal(bn4.level, 'danger');
+  assert.equal(bn4.badge, '上游最高危');
+  assert.equal(bn4.summaryText, '上游 4/4（4最高·最高档） · CrossEx 2/5');
+
+  // OKX / Bybit 5 最高
+  const okx4 = adlRankView({ symbol: 'OKX_FUTURE_KORU_USDT', exchange: '4', internal: '4', highest: false });
+  assert.equal(okx4.level, 'warn');
+  assert.equal(okx4.badge, '偏高危');
+  assert.equal(okx4.summaryText, '上游 4/5（5最高·次高危） · CrossEx 4/5');
+
+  const bybit0 = adlRankView({ symbol: 'BYBIT_FUTURE_ETH_USDT', exchange: '0', internal: '1', highest: false });
+  assert.equal(bybit0.level, 'safe');
+  assert.equal(bybit0.badge, '低风险');
+  assert.equal(bybit0.summaryText, '上游 0/5（5最高·偏低） · CrossEx 1/5');
+
+  // 未知刻度场所保留原值，不编造刻度方向
+  const unknownHigh = adlRankView({ symbol: 'HYPERLIQUID_FUTURE_ETH_USDC', exchange: '3', internal: '4', highest: false });
+  assert.equal(unknownHigh.level, 'normal');
+  assert.equal(unknownHigh.badge, '内部靠前');
+  assert.equal(unknownHigh.summaryText, '上游 3 · CrossEx 4/5');
+
+  const unknownLow = adlRankView({ symbol: 'HYPERLIQUID_FUTURE_ETH_USDC', exchange: '1', internal: '2', highest: false });
+  assert.equal(unknownLow.level, 'normal');
+  assert.equal(unknownLow.badge, null);
+  assert.equal(unknownLow.summaryText, '上游 1 · CrossEx 2/5');
 });

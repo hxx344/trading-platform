@@ -7,7 +7,7 @@ import {
 } from '../../../src/crossex/pair.ts';
 import Decimal from '../../../src/vendor/decimal.mjs';
 import {
-  availableToClose, availableToCloseForPair, balanceBarrier, calibratedLegView, canSettleLeverage, closeSwitchPatch,
+  adlRankView, availableToClose, availableToCloseForPair, balanceBarrier, calibratedLegView, canSettleLeverage, closeSwitchPatch,
   formatDecimal, koruQuote, legFundingInfo, leverageBarrier, num, positionMetrics, positionRiskThermometer, quoteView,
   spreadTone, summarizeLegFunding, VENUE,
   type RebalanceDraftEnvelope, type ResidualSummary, type RiskLevel, type RiskThermometerView, type RiskTrack,
@@ -44,16 +44,22 @@ function AdlProtection({ vm, state }: { vm: CrossExVM; state: State }) {
           const rank = fresh(a.rankAt, 30_000) && a.ranks.find(r => r.symbol === symbol);
           const failure = fresh(a.rankAt, 30_000) && a.rankErrors?.find(r => r.symbol === symbol);
           const info = parseSymbolInfo(symbol);
-          return <div key={symbol}>
+          const view = rank ? adlRankView(rank) : null;
+          const rowClass = view?.level === 'danger' ? 'cx-adl-leg-danger'
+            : view?.level === 'warn' ? 'cx-adl-leg-warn' : undefined;
+          const textClass = view?.detailTone === 'danger' ? 'cx-down'
+            : view?.detailTone === 'warn' ? 'cx-warn' : '';
+          return <div key={symbol} className={rowClass}>
             <b>{info ? VENUE[info.venue] + ' ' + info.base + '/' + info.quote : symbol}</b>
-            {rank ? <span className={rank.highest ? 'cx-warn' : ''}>
-              上游 {rank.exchange}{rank.highest && '（最高档）'} · CrossEx {rank.internal}/5
+            {view ? <span className="cx-adl-meta">
+              {view.badge && <span className={`cx-adl-pill cx-adl-pill-${view.level}`}>{view.badge}</span>}
+              <span className={textClass}>{view.summaryText}</span>
             </span> : failure ? <span className="cx-warn">排名查询失败：{failure.message}</span>
               : <span className="muted">排名暂无数据</span>}
           </div>;
         })}
       </div>
-      <small className="muted">排名查询{fresh(a.rankAt, 30_000) ? ' ' + clock(a.rankAt!) : '待更新'} · 上游按各所原始档位显示，内部 5 最高。排名仅预警。</small>
+      <small className="muted">排名查询{fresh(a.rankAt, 30_000) ? ' ' + clock(a.rankAt!) : '待更新'} · 上游先触发才会按 CrossEx 内部（5最高）分摊；Gate 1最高、BN 4最高、OKX/Bybit 5最高。排名仅预警。</small>
     </>}
     {incident && <Callout tone={incident.status === 'done' ? 'info' : 'warning'}>
       {stamp(incident.at)} · {incident.symbol} 减仓 {incident.qty}。{incident.message}

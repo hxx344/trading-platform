@@ -67,6 +67,12 @@ test('同一任务的 Gate Maker 与对侧独立原号补齐按完整批次计�
     [repair.text, '1', '0.392504', '1.392504']);
   assert.equal(result.summary.unmatchedFees.byCoin.USDT, undefined);
   assert.equal(analyzeCrossExHistory(orders, fills, { repairBatches, openOrders: [gate] }).pairs.length, 0);
+  const unrelated = { ...gate, symbol: 'GATE_FUTURE_EWY_USDT', text: 'other', terminal: false, filled: '0' };
+  assert.equal(analyzeCrossExHistory(orders, fills, { repairBatches, openOrders: [unrelated] }).pairs.length, 1);
+  const external = makeTrade({ id: '44', venue: 'GATE', symbol: unrelated.symbol, side: 'BUY', fee: '0.03', feeCoin: 'USDT' });
+  const withExternal = analyzeCrossExHistory(orders, [external], { repairBatches });
+  assert.equal(withExternal.unmatched.length, 1);
+  assert.equal(withExternal.summary.allFees.byCoin.USDT, '0.422504');
   assert.equal(analyzeCrossExHistory(orders, [...fills, { ...fills[0], id: 'extra' }], { repairBatches }).pairs.length, 0);
   for (const row of orders) {
     const live = { ...row, id: 'other', terminal: false };
@@ -102,6 +108,25 @@ test('同一任务的 Gate Maker 与对侧独立原号补齐按完整批次计�
     { side: 'BUY' }, { filled: '199.9' }, { reduceOnly: true }, { tif: 'IOC' }, { average: '6.23' },
   ] as Partial<Order>[]) {
     assert.deepEqual(historyRepairBatches(executions, [gate, { ...repair, ...change }]), {}, JSON.stringify(change));
+  }
+});
+
+test('同场所不同合约的同号匿名成交不互相覆盖，挂单只影响本合约', () => {
+  const koru = makeTrade({ id: '44', venue: 'GATE', side: 'BUY', fee: '0.01', feeCoin: 'USDT' });
+  const ewy = { ...koru, symbol: 'GATE_FUTURE_EWY_USDT', fee: '0.03' };
+  const open = makeOrder({ id: '42', venue: 'GATE', side: 'BUY', terminal: false });
+  for (const patch of [{}, { text: 'other' }]) {
+    for (const rows of [[koru, ewy], [ewy, koru]]) {
+      const result = analyzeCrossExHistory([], rows.map(row => ({ ...row, ...patch })));
+      assert.equal(result.unmatched.length, 2);
+      assert.equal(result.summary.allFees.byCoin.USDT, '0.04');
+    }
+  }
+  for (const patch of [{}, { orderId: open.id }, { text: open.text }]) {
+    const result = analyzeCrossExHistory([], [{ ...ewy, ...patch }], { openOrders: [open] });
+    assert.notEqual(result.unmatched[0].reason, 'non-terminal');
+    assert.equal(result.summary.allFees.complete, true);
+    assert.equal(analyzeCrossExHistory([], [{ ...koru, ...patch }], { openOrders: [open] }).unmatched[0].reason, 'non-terminal');
   }
 });
 

@@ -796,10 +796,12 @@ export class ExternalArbStore {
     }
   }
 
-  queryVenueFills(strategy: ExternalArbStrategy, windowStartMs: number | null, windowEndMs: number): VenueFillRow[] {
+  queryVenueFills(strategy: ExternalArbStrategy, windowStartMs: number | null, windowEndMs: number, includePriorBinance = false): VenueFillRow[] {
     const sql = windowStartMs === null
       ? 'SELECT * FROM venue_fills WHERE strategy = ? AND ts_ms <= ? ORDER BY ts_ms ASC, fill_key ASC'
-      : 'SELECT * FROM venue_fills WHERE strategy = ? AND ts_ms >= ? AND ts_ms <= ? ORDER BY ts_ms ASC, fill_key ASC';
+      : includePriorBinance
+        ? "SELECT * FROM venue_fills WHERE strategy = ? AND (ts_ms >= ? OR venue = 'binance') AND ts_ms <= ? ORDER BY ts_ms ASC, fill_key ASC"
+        : 'SELECT * FROM venue_fills WHERE strategy = ? AND ts_ms >= ? AND ts_ms <= ? ORDER BY ts_ms ASC, fill_key ASC';
     const rows = (windowStartMs === null
       ? this.db.prepare(sql).all(strategy, windowEndMs)
       : this.db.prepare(sql).all(strategy, windowStartMs, windowEndMs)) as Array<Record<string, unknown>>;

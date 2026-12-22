@@ -540,6 +540,7 @@ export function classifyAndBuildOnchainTxs(input: {
     const list = tokensByHash.get(hash) ?? [];
     const tx = txByHash.get(hash);
     const nfts = nftsByHash.get(hash) ?? [];
+    const lpTransfers = nfts.filter(n => LP_NFT_CONTRACTS.has(n.contractAddress) && n.contractAddress !== ETH_ARB_CONTRACTS.unlockReceipt);
     const to = tx?.to ?? '';
     const blockNumber = tx?.blockNumber ?? list[0]?.blockNumber ?? 0;
     const tsSec = tx?.timeStamp ?? list[0]?.timeStamp ?? 0;
@@ -601,11 +602,11 @@ export function classifyAndBuildOnchainTxs(input: {
       || nfts.some(n => n.contractAddress === ETH_ARB_CONTRACTS.uniV4PosManager)
     ) {
       protocol = 'uniswap_v4';
-      const lpNft = nfts.find(n => n.contractAddress === ETH_ARB_CONTRACTS.uniV4PosManager);
+      const lpNft = lpTransfers.length === 1 && lpTransfers[0]?.contractAddress === ETH_ARB_CONTRACTS.uniV4PosManager ? lpTransfers[0] : undefined;
       if (lpNft) lpPositionKey = `${lpNft.contractAddress}:${lpNft.tokenID}`;
-      action = nfts.some(n => n.from === ZERO_ADDR)
+      action = lpNft?.from === ZERO_ADDR && lpNft.to === wallet
         ? 'lp_add'
-        : nfts.some(n => n.to === ZERO_ADDR)
+        : lpNft?.from === wallet && lpNft.to === ZERO_ADDR
           ? 'lp_remove'
           : (usdcDelta < 0 && apxDelta <= 0 && apyDelta <= 0 && susdatDelta <= 0)
             ? 'lp_add'
@@ -619,11 +620,11 @@ export function classifyAndBuildOnchainTxs(input: {
       || nfts.some(n => n.contractAddress === ETH_ARB_CONTRACTS.uniV3PosManager)
     ) {
       protocol = 'uniswap_v3';
-      const lpNft = nfts.find(n => n.contractAddress === ETH_ARB_CONTRACTS.uniV3PosManager);
+      const lpNft = lpTransfers.length === 1 && lpTransfers[0]?.contractAddress === ETH_ARB_CONTRACTS.uniV3PosManager ? lpTransfers[0] : undefined;
       if (lpNft) lpPositionKey = `${lpNft.contractAddress}:${lpNft.tokenID}`;
-      action = nfts.some(n => n.from === ZERO_ADDR)
+      action = lpNft?.from === ZERO_ADDR && lpNft.to === wallet
         ? 'lp_add'
-        : nfts.some(n => n.to === ZERO_ADDR)
+        : lpNft?.from === wallet && lpNft.to === ZERO_ADDR
           ? 'lp_remove'
           : 'lp_modify';
     } else if (
@@ -631,11 +632,11 @@ export function classifyAndBuildOnchainTxs(input: {
       || nfts.some(n => n.contractAddress === ETH_ARB_CONTRACTS.pancakeV3PosManager)
     ) {
       protocol = 'pancake_v3';
-      const lpNft = nfts.find(n => n.contractAddress === ETH_ARB_CONTRACTS.pancakeV3PosManager);
+      const lpNft = lpTransfers.length === 1 && lpTransfers[0]?.contractAddress === ETH_ARB_CONTRACTS.pancakeV3PosManager ? lpTransfers[0] : undefined;
       if (lpNft) lpPositionKey = `${lpNft.contractAddress}:${lpNft.tokenID}`;
-      action = nfts.some(n => n.from === ZERO_ADDR)
+      action = lpNft?.from === ZERO_ADDR && lpNft.to === wallet
         ? 'lp_add'
-        : nfts.some(n => n.to === ZERO_ADDR)
+        : lpNft?.from === wallet && lpNft.to === ZERO_ADDR
           ? 'lp_remove'
           : 'lp_modify';
     } else if (
@@ -707,6 +708,9 @@ export function classifyAndBuildOnchainTxs(input: {
       else if (Math.abs(v) > 1e-8) cleanOtherFlows[k] = Number(v.toFixed(6));
     }
 
+    if (lpTransfers.length > 1 && (protocol === 'uniswap_v4' || protocol === 'uniswap_v3' || protocol === 'pancake_v3')) {
+      action = 'lp_ambiguous';
+    }
     results.push({
       walletHash: wHash,
       txHash: hash,

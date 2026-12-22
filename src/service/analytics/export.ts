@@ -3,6 +3,7 @@
 // - 强制 2,000 行 + 2 MiB 双上限（CSV 与 JSON 均受控），绝不泄露敏感凭据、完整 UID、钱包地址或绝对路径
 import type { ExternalArbRange, ExternalArbReport } from './external-arb/types.ts';
 import {
+  round2,
   sanitizeNote,
   type AnalyticsExportFormat,
   type AnalyticsExportKind,
@@ -96,6 +97,11 @@ function buildTable(
       for (const p of externalArb.apyxOnchainArb.onchainProtocols) {
         // eth_gas 为界面聚合展示行，各协议行已分别携带自身 gas_eth / fees_or_gas_usd，导出时跳过避免汇总双计
         if (p.protocol === 'eth_gas') continue;
+        // 页面以负数展示已结清利息。导出沿用汇总的费用口径，仅扣一次。
+        const interest = p.protocol === 'morpho_blue' ? externalArb.apyxOnchainArb.morphoStatus.closedInterestCostUsd : null;
+        const gross = interest === null ? p.matchedRealizedUsd : 0;
+        const costs = p.gasUsd === null ? null : round2(p.gasUsd + (interest ?? 0));
+        const net = gross === null || costs === null ? null : round2(gross - costs);
         rows.push({
           strategy: 'apyx-onchain-arb',
           category: 'onchain_protocol',
@@ -107,13 +113,13 @@ function buildTable(
           apx_or_sell: p.apxNet,
           apy_delta: p.apyNet,
           susdat_delta: p.susdatNet,
-          gross_or_matched_usd: p.matchedRealizedUsd,
-          fees_or_gas_usd: p.gasUsd,
+          gross_or_matched_usd: gross,
+          fees_or_gas_usd: costs,
           funding_usd: null,
-          net_pnl_usd: p.matchedRealizedUsd,
+          net_pnl_usd: net,
           gas_eth: p.gasEth,
           isolated: p.isolated,
-          data_quality: p.isolated ? 'partial' : 'complete',
+          data_quality: p.isolated || net === null ? 'partial' : 'complete',
           note: p.note ?? '',
         });
       }

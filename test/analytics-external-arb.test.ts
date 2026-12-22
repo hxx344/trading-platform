@@ -2270,3 +2270,86 @@ test('R3 二轮回归：真实 AssetStore 错误传播与凭据轮换保护（P1
     rmSync(raceDir, { recursive: true, force: true });
   }
 });
+
+test('#270 STRC 资金费以发生时的账户持仓判定，跨窗口、部分平仓及换钥不串账', t => {
+  const dir = makeTmpDir(), store = new ExternalArbStore(join(dir, EXTERNAL_ARB_DB_FILE));
+  t.after(() => { store.close(); rmSync(dir, { recursive: true, force: true }); });
+  const base = { strategy: 'apyx-onchain-arb', venue: 'binance', symbol: 'STRCUSDT', accountRef: 'asset:binance(um)',
+    credentialRev: 'rev1', walletHash: null } as const;
+  const fill = (orderId: string, days: number, side: 'buy' | 'sell', qty: string) => ({
+    ...base, orderId, tsMs: NOW_MS - days * DAY_MS, fillKey: orderId, qty, side, price: '100', realizedPnlUsd: 0,
+    feeUsd: 0, feeAsset: 'USDT', txHash: null, sourceKind: 'fill' as const,
+  });
+  const funding = { ...base, tsMs: NOW_MS - DAY_MS, fundingKey: 'funding', asset: 'USDT', amountUsd: 7 };
+  const report = (range: '7d' | '30d' | '90d', missingOrderEvidence = false) => buildExternalArbReport({
+    store, storeError: null, range, nowMs: NOW_MS, inProgress: false, lastRunAt: NOW_MS, globalCooldownUntil: 0,
+    discoveredSources: [], activeBinanceRev: 'rev1',
+    dedupKeys: { ...EMPTY_DEDUP, missingOrderEvidence, binanceOrderIds: new Set(['auto', 'partial', 'close']) },
+  }).report.apyxOnchainArb;
+  store.upsertVenueFills([fill('auto', 45, 'sell', '10'), fill('partial', 8, 'buy', '4'),
+    { ...fill('other', 5, 'sell', '5'), credentialRev: 'rev0' }]);
+  store.upsertVenueFunding([funding]);
+  const stream = { ...base, streamKey: 'bn:um:trades:STRCUSDT', cursorMs: NOW_MS, coveredFromMs: NOW_MS - 80 * DAY_MS,
+    cursorBlock: 0, lastAttemptAt: NOW_MS, lastSuccessAt: NOW_MS, cooldownUntil: 0, status: 'ok' as const,
+    truncated: false, recordCount: 4, errorSummary: null };
+  store.upsertCursor(stream);
+  for (const range of ['7d', '30d', '90d'] as const) {
+    assert.equal(report(range).summary.enabled, false);
+    assert.match(report(range).hedgeVenues[0]?.note ?? '', /跳过 1 笔资金费/);
+  }
+  store.upsertVenueFills([fill('manual', 4, 'sell', '5')]);
+  assert.equal(report('7d').summary.netPnlUsd, null);
+  assert.match(report('7d').hedgeVenues[0]?.note ?? '', /待核/);
+  store.upsertVenueFills([fill('close', 2, 'buy', '6')]);
+  assert.equal(report('7d').summary.netPnlUsd, 7);
+  assert.equal(report('30d', true).summary.netPnlUsd, null);
+  store.upsertCursor({ ...stream, truncated: true });
+  assert.equal(report('7d').summary.netPnlUsd, null);
+  store.upsertCursor(stream);
+  store.upsertVenueFunding([{ ...funding, accountRef: 'asset:binance(pm-um)', fundingKey: 'missing' }]);
+  assert.equal(report('90d').summary.netPnlUsd, null);
+});
+
+test('#271 #272 同一 NFT 全退出实现损益，净额在 CSV 和 JSON 只扣一次实际费用', t => {
+  const dir = makeTmpDir(), store = new ExternalArbStore(join(dir, EXTERNAL_ARB_DB_FILE));
+  t.after(() => { store.close(); rmSync(dir, { recursive: true, force: true }); });
+  const row = (id: string, days: number, amount: number, action: string, nft = 'nft:1', gas: number | null = 0): OnchainTxRow => ({
+    walletHash: addressHash(SYNTH_WALLET_A), walletRef: 'fixture', txHash: id, blockNumber: 90 - days, tsMs: NOW_MS - days * DAY_MS,
+    protocol: 'uniswap_v4', action, methodId: null, toAddress: null, usdcDelta: amount, apxDelta: 0, apyDelta: 0,
+    otherTokenFlowsJson: '{}', ethGasEth: gas === 0 ? 0 : 0.001, ethPriceUsd: gas === null ? null : 3000,
+    gasUsd: gas, ccipFlagged: false, automatedSource: null, txStatus: 1, lpPositionKey: nft,
+  });
+  const report = () => buildExternalArbReport({ store, storeError: null, range: '7d', nowMs: NOW_MS,
+    inProgress: false, lastRunAt: NOW_MS, globalCooldownUntil: 0, discoveredSources: [], dedupKeys: EMPTY_DEDUP }).report;
+  const check = (gross: number | null, fees: number | null, net: number | null) => {
+    const view = report();
+    assert.equal(view.apyxOnchainArb.onchainProtocols[0]!.matchedRealizedUsd, gross);
+    if (gross !== null) assert.equal(view.apyxOnchainArb.summary.netPnlUsd, net);
+    const { rows } = JSON.parse(formatAnalyticsExport(view, 'external-arb', 'json').body);
+    assert.equal(rows.length, 1);
+    assert.deepEqual([rows[0].gross_or_matched_usd, rows[0].fees_or_gas_usd, rows[0].net_pnl_usd], [gross, fees, net]);
+    const cells = formatAnalyticsExport(view, 'external-arb', 'csv').body.split('\n')[1]!.split(',');
+    assert.deepEqual([cells[10], cells[11], cells[13]], [gross, fees, net].map(v => String(v ?? '')));
+  };
+  store.upsertOnchainTxs([row('0x1', 10, -1000, 'lp_add'), row('0x2', 9, -2000, 'lp_add', 'nft:2'),
+    row('0x8', 5, 900, 'lp_modify', 'nft:2')]);
+  check(null, 0, null);
+  store.upsertOnchainTxs([row('0x3', 5, 1100, 'lp_remove', 'nft:1', null)]);
+  check(100, null, null);
+  store.upsertOnchainTxs([row('0x3', 5, 900, 'lp_remove', 'nft:1', 3)]);
+  check(-100, 3, -103);
+  store.upsertOnchainTxs([row('0x3', 5, 1100, 'lp_remove', 'nft:1', 3)]);
+  check(100, 3, 97);
+  store.upsertOnchainTxs([row('0x3', 5, 900, 'lp_remove'), row('0x4', 4, 1000, 'lp_remove', 'nft:2')]);
+  check(-200, 0, -200);
+  store.upsertOnchainTxs([row('0x5', 3, 50, 'lp_remove')]);
+  assert.ok(report().warnings.some(w => w.includes('LP 撤出')));
+  const morpho = (id: string, days: number, amount: number) => ({ ...row(id, days, amount, amount > 0 ? 'borrow' : 'repay', '', 3),
+    protocol: 'morpho_blue' as const, lpPositionKey: null });
+  store.upsertOnchainTxs([morpho('0x6', 2, 1000), morpho('0x7', 1, -1010)]);
+  const view = report();
+  const { rows } = JSON.parse(formatAnalyticsExport(view, 'external-arb', 'json').body);
+  assert.equal(rows.length, 2);
+  assert.deepEqual([rows[1].gross_or_matched_usd, rows[1].fees_or_gas_usd, rows[1].net_pnl_usd], [0, 16, -16]);
+  assert.equal(view.apyxOnchainArb.summary.netPnlUsd, rows[0].net_pnl_usd + rows[1].net_pnl_usd);
+});

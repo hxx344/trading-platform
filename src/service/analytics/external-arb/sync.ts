@@ -135,7 +135,7 @@ export function createExternalArbCoordinator(opts: ExternalArbCoordinatorOptions
     try {
       return opts.readAutomatedDedupKeys?.() ?? EMPTY_DEDUP;
     } catch {
-      return EMPTY_DEDUP;
+      return { ...EMPTY_DEDUP, missingOrderEvidence: true };
     }
   };
 

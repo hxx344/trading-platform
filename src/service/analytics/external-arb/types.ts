@@ -201,6 +201,7 @@ export interface ExternalArbDedupKeys {
   execTxHashes?: ReadonlySet<string>;
   flashLoopTxHashes?: ReadonlySet<string>;
   binanceOrderIds: ReadonlySet<string>;
+  missingOrderEvidence?: boolean;
 }
 
 export interface AssetExternalArbSources {

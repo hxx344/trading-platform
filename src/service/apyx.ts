@@ -127,6 +127,7 @@ export interface ApyxManager {
     execTxHashes: ReadonlySet<string>;
     flashLoopTxHashes: ReadonlySet<string>;
     binanceOrderIds: ReadonlySet<string>;
+    missingOrderEvidence?: boolean;
   };
   loop(context: ApyxLoopContext): Promise<void>;
   shutdown(): void;
@@ -384,6 +385,7 @@ export function openApyx(dir: string, options: ApyxServiceOptions, hooks: Hooks)
       const execTxHashes = new Set<string>();
       const flashLoopTxHashes = new Set<string>();
       const binanceOrderIds = new Set<string>();
+      let missingOrderEvidence = false;
       try {
         const k = exec?.automatedDedupKeys();
         if (k) {
@@ -393,7 +395,7 @@ export function openApyx(dir: string, options: ApyxServiceOptions, hooks: Hooks)
           }
           for (const id of k.binanceOrderIds) binanceOrderIds.add(id);
         }
-      } catch { /* fail-soft */ }
+      } catch { missingOrderEvidence = true; }
       try {
         const k = flashLoop?.automatedDedupKeys();
         if (k) {
@@ -403,8 +405,8 @@ export function openApyx(dir: string, options: ApyxServiceOptions, hooks: Hooks)
           }
           for (const id of k.binanceOrderIds) binanceOrderIds.add(id);
         }
-      } catch { /* fail-soft */ }
-      return { walletAddresses, txHashes, execTxHashes, flashLoopTxHashes, binanceOrderIds };
+      } catch { missingOrderEvidence = true; }
+      return { walletAddresses, txHashes, execTxHashes, flashLoopTxHashes, binanceOrderIds, missingOrderEvidence };
     },
     shutdown(): void {
       const steps: Array<[string, () => void]> = [

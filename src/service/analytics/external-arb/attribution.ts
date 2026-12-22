@@ -90,11 +90,52 @@ interface VenueAgg {
   incomplete: boolean;
 }
 
+type FundingOwner = 'automatic' | 'manual' | 'unknown';
+
+// 两组流水均按时间升序。只消费资金费时点以前的成交，不能拿窗口内后来的交易反推归属。
+function strcFundingOwners(fills: VenueFillRow[], fundings: VenueFundingRow[], keys: ExternalArbDedupKeys,
+  historyComplete: (row: VenueFundingRow) => boolean) {
+  const owners = new Map<string, FundingOwner>();
+  const balances = new Map<string, { automatic: InstanceType<typeof TokenAmount>; manual: InstanceType<typeof TokenAmount>;
+    incomplete: boolean; lastManual: number; lastAutomatic: number }>();
+  const scope = (row: VenueFillRow | VenueFundingRow) => JSON.stringify([row.credentialRev, row.accountRef, row.symbol]);
+  let cursor = 0;
+  for (const funding of fundings) {
+    if (funding.venue !== 'binance') continue;
+    while (cursor < fills.length && fills[cursor]!.tsMs <= funding.tsMs) {
+      const fill = fills[cursor++]!;
+      if (fill.venue !== 'binance') continue;
+      const id = scope(fill);
+      const held = balances.get(id) ?? {
+        automatic: new TokenAmount(0), manual: new TokenAmount(0), incomplete: false, lastManual: -1, lastAutomatic: -1,
+      };
+      balances.set(id, held);
+      if (!fill.orderId || !/^\d+(?:\.\d+)?$/.test(fill.qty) || new TokenAmount(fill.qty).isZero()) {
+        held.incomplete = true;
+        continue;
+      }
+      const owner = keys.binanceOrderIds.has(fill.orderId) ? 'automatic' : 'manual';
+      if (owner === 'manual') held.lastManual = fill.tsMs;
+      else held.lastAutomatic = fill.tsMs;
+      held[owner] = fill.side === 'sell' ? held[owner].minus(fill.qty) : held[owner].plus(fill.qty);
+    }
+    const held = balances.get(scope(funding));
+    let owner: FundingOwner = 'unknown';
+    if (funding.credentialRev && held && !held.incomplete && !keys.missingOrderEvidence && historyComplete(funding)) {
+      if (!held.automatic.isZero() && held.manual.isZero() && held.lastManual !== funding.tsMs) owner = 'automatic';
+      else if (held.automatic.isZero() && !held.manual.isZero() && Math.max(held.lastManual, held.lastAutomatic) < funding.tsMs) owner = 'manual';
+    }
+    owners.set(funding.fundingKey, owner);
+  }
+  return owners;
+}
+
 function aggregateVenueLegs(
   fills: readonly VenueFillRow[],
   fundings: readonly VenueFundingRow[],
   excludeBinanceOrderIds: ReadonlySet<string>,
   rhGaps = new Map<string, Set<typeof RH_HISTORY[number]>>(),
+  fundingOwners?: ReadonlyMap<string, FundingOwner>,
 ): VenueAgg {
   interface Bucket {
     venue: string;
@@ -180,9 +221,13 @@ function aggregateVenueLegs(
 
   for (const f of fundings) {
     const b = getBucket(f.venue, f.symbol);
-    // L205：若共用 Binance 账户该标的仅有被剔除的自动化执行单、无任何手动成交，不把自动化持仓的资金费归入手动外部套利
-    if (f.venue === 'binance' && b.excludedAutomatedFillCount > 0 && !b.hasFills) {
+    const owner = fundingOwners?.get(f.fundingKey);
+    if (owner === 'automatic') {
       b.excludedAutomatedFundingCount += 1;
+      continue;
+    }
+    if (owner === 'unknown') {
+      b.fundingKnown = false;
       continue;
     }
     b.hasFunding = true;
@@ -212,7 +257,9 @@ function aggregateVenueLegs(
     const active = b.hasFills || b.hasFunding;
     const gaps = b.venue === 'rh-lighter' ? rhGaps.get(b.symbol) : undefined;
     const missingFills = !b.hasFills && gaps?.has('trades');
-    const missingFunding = !b.hasFunding && gaps?.has('positionFunding');
+    const uncertainOwner = b.venue === 'binance' && fundingOwners && !b.fundingKnown;
+    const missingFunding = uncertainOwner || (!b.hasFunding && gaps?.has('positionFunding') === true);
+    if (uncertainOwner) { allFundingKnown = false; incomplete = true; }
     const grossPnlUsd = active && !missingFills && b.grossKnown ? round2(b.grossSum) : null;
     const feesUsd = active && !missingFills && b.feeKnown ? round2(b.feeSum) : null;
     const fundingUsd = active && !missingFunding && b.fundingKnown ? round2(b.fundingSum) : null;
@@ -235,9 +282,8 @@ function aggregateVenueLegs(
     if (b.excludedAutomatedFillCount > 0) notes.push(`已剔除 ${b.excludedAutomatedFillCount} 笔平台自动化对冲单`);
     if (b.excludedAutomatedFundingCount > 0) {
       notes.push(`共用账户仅有自动化对冲单，已跳过 ${b.excludedAutomatedFundingCount} 笔资金费`);
-    } else if (b.venue === 'binance' && b.excludedAutomatedFillCount > 0 && b.hasFunding) {
-      notes.push('含共用 Binance 账户该标的资金费，请留意与自动化持仓归属边界');
     }
+    if (uncertainOwner) notes.push('资金费时点的持仓归属或金额无法核实，净额待核');
     if (b.venue === 'rh-lighter') {
       if (gaps?.size) {
         const fields = [gaps.has('trades') && '成交', gaps.has('positionFunding') && '资金费'].filter(Boolean);
@@ -341,6 +387,7 @@ function aggregateOnchainLegs(
     protocol: OnchainProtocol;
     costUsd: number;
     hadDeposit: boolean;
+    missingCost: boolean;
   }
   interface PendingUnlockEntry {
     costedApyQty: number;
@@ -626,12 +673,16 @@ function aggregateOnchainLegs(
 
     // 5b. 链上 LP 跨交易本金池（仅限非 swap 的 LP 动作，按仓位/NFT tokenId 与协议隔离核算，严禁吞掉直接卖出或一把清零全部 LP 本金）
     if (LP_PROTOCOLS.has(tx.protocol) && tx.action !== 'swap') {
+      if (tx.action === 'lp_ambiguous') {
+        if (inWin) unmatchedLpExitCount++;
+        continue;
+      }
       // 建仓/增资（流出 USDC 和/或核心代币，无正向 USDC 卖款、无核心代币流入）：把本金记入对应 LP 仓位
       if (positives.length === 0 && tx.usdcDelta <= 1e-4 && (tx.usdcDelta < -1e-4 || negatives.length > 0)) {
         const lpKey = tx.lpPositionKey || tx.protocol;
         let entry = pools.lpPositions.get(lpKey);
         if (!entry) {
-          entry = { protocol: tx.protocol, costUsd: 0, hadDeposit: false };
+          entry = { protocol: tx.protocol, costUsd: 0, hadDeposit: false, missingCost: false };
           pools.lpPositions.set(lpKey, entry);
         }
         let addedCost = 0;
@@ -640,6 +691,7 @@ function aggregateOnchainLegs(
         }
         for (const neg of negatives) {
           const consumed = consumeCostPool(pools[neg.sym], -neg.delta);
+          if (consumed.unmatchedQty > 1e-6) entry.missingCost = true;
           addedCost += consumed.costUsd;
         }
         if (addedCost > 1e-4) {
@@ -652,9 +704,8 @@ function aggregateOnchainLegs(
       const resolveLpTargets = (): LpPoolEntry[] => {
         if (tx.lpPositionKey) {
           const exact = pools.lpPositions.get(tx.lpPositionKey);
-          if (exact) return [exact];
-          const protoFallback = pools.lpPositions.get(tx.protocol);
-          return protoFallback ? [protoFallback] : [];
+          if (exact) return exact.protocol === tx.protocol ? [exact] : [];
+          return [];
         }
         const matched: LpPoolEntry[] = [];
         for (const entry of pools.lpPositions.values()) {
@@ -710,10 +761,29 @@ function aggregateOnchainLegs(
         continue;
       }
 
+      // NFT 销毁时结转该仓全部剩余成本。缺少唯一匹配时，不能消耗其他 NFT 或协议池的本金。
+      if (isFullClose && tx.protocol !== 'curve_apx' && positives.length === 0 && negatives.length === 0 && tx.usdcDelta >= 0) {
+        const entry = tx.lpPositionKey ? pools.lpPositions.get(tx.lpPositionKey) : undefined;
+        if (!entry || entry.protocol !== tx.protocol || !entry.hadDeposit || entry.missingCost) {
+          if (inWin) unmatchedLpExitCount++;
+          continue;
+        }
+        pools.lpPositions.delete(tx.lpPositionKey!);
+        if (inWin) {
+          const realized = tx.usdcDelta - entry.costUsd;
+          const pb = getProto(tx.protocol);
+          pb.matchedRealized += realized;
+          pb.hasMatched = true;
+          matchedRealizedTotal += realized;
+          hasMatchedRealized = true;
+        }
+        continue;
+      }
+
       // 纯 USDC 撤出或收手续费（无核心代币流）：先冲减本仓/本协议 LP 本金；无任何追踪建仓记录时绝不虚计为 100% 利润
       if (positives.length === 0 && negatives.length === 0 && tx.usdcDelta > 1e-4) {
         const targets = resolveLpTargets();
-        const hadTrackedDeposit = targets.some(t => t.hadDeposit);
+        const hadTrackedDeposit = targets.length === 1 && targets[0]!.hadDeposit && !targets[0]!.missingCost;
         if (!hadTrackedDeposit) {
           if (inWin) unmatchedLpExitCount += 1;
           continue;
@@ -1288,7 +1358,7 @@ export function buildExternalArbReport(input: BuildExternalArbReportInput): {
   };
 
   // 2. Apyx 链上 + STRC 对冲归因
-  const strcFills = input.store.queryVenueFills('apyx-onchain-arb', windowStartMs, windowEndMs)
+  const strcHistory = input.store.queryVenueFills('apyx-onchain-arb', windowStartMs, windowEndMs, true)
     .filter(f => (f.venue === 'binance' ? isBinanceActive(f.credentialRev) : isVenueWalletActive(f.venue, f.walletHash)));
   const strcFundings = input.store.queryVenueFunding('apyx-onchain-arb', windowStartMs, windowEndMs)
     .filter(f => (f.venue === 'binance' ? isBinanceActive(f.credentialRev) : isVenueWalletActive(f.venue, f.walletHash)));
@@ -1307,7 +1377,18 @@ export function buildExternalArbReport(input: BuildExternalArbReportInput): {
   const allOnchainUpToEnd = input.store.queryOnchainTxsUpTo(windowEndMs)
     .filter(tx => isVenueWalletActive('ethereum', tx.walletHash));
 
-  const strcAgg = aggregateVenueLegs(strcFills, strcFundings, input.dedupKeys.binanceOrderIds);
+  const strcFills = strcHistory.filter(f => windowStartMs === null || f.tsMs >= windowStartMs);
+  const owners = strcFundingOwners(strcHistory, strcFundings, input.dedupKeys, row => {
+    const product = /^asset:binance\((um|pm-um)\)$/.exec(row.accountRef)?.[1];
+    const stream = product && streams.get(`bn:${product}:trades:${row.symbol}`);
+    // 已记录的截断、缺页或凭据切换不能用其他产品的流水补齐。
+    if (!stream) return false;
+    return stream.credentialRev === row.credentialRev && stream.status === 'ok' && !stream.truncated
+      && stream.cursorMs >= row.tsMs && (stream.coveredFromMs ?? 0) <= row.tsMs;
+  });
+  const disputedFunding = [...owners.values()].includes('unknown');
+  if (disputedFunding) warn('apyx-onchain-arb', 'Binance STRC 资金费存在混合持仓或归属证据不足，资金费与净额待核。');
+  const strcAgg = aggregateVenueLegs(strcFills, strcFundings, input.dedupKeys.binanceOrderIds, undefined, owners);
   const onchainAgg = aggregateOnchainLegs(allOnchainUpToEnd, windowStartMs, input.dedupKeys.txHashes);
 
   const ccip = onchainAgg.ccipIsolation;
@@ -1348,7 +1429,7 @@ export function buildExternalArbReport(input: BuildExternalArbReportInput): {
   if (apyxEnabled) {
     const strcGrossPart = hasStrcActivity ? strcAgg.grossPnlUsd : 0;
     const strcFeePart = hasStrcActivity ? strcAgg.feesUsd : 0;
-    const strcFundPart = hasStrcActivity ? strcAgg.fundingUsd : 0;
+    const strcFundPart = disputedFunding ? null : hasStrcActivity ? strcAgg.fundingUsd : 0;
 
     const onchainGrossPart = onchainAgg.hasMatchedRealized ? onchainAgg.matchedRealizedUsd : 0;
     const morphoCostPart = onchainAgg.morphoStatus.closedInterestCostUsd ?? 0;

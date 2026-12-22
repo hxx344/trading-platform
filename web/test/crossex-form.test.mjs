@@ -1154,6 +1154,7 @@ test('historyPagePath、truncatedReasonText 与 unmatchedReasonText 输出准确
   assert.equal(unmatchedReasonText('non-terminal'), '委托未结清或关联挂单');
   assert.equal(unmatchedReasonText('inconsistent'), '记录字段不一致');
   assert.equal(unmatchedReasonText('direction-mismatch'), '方向或只减不匹配');
+  assert.equal(unmatchedReasonText('balance'), '独立调平或缺少同批补齐依据');
   assert.equal(unmatchedReasonText('unpaired'), '未能关联完整批次');
   assert.equal(unmatchedReasonText(undefined), '未能关联完整批次');
 });

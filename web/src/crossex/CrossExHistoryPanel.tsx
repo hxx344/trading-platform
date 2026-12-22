@@ -19,13 +19,14 @@ export function CrossExHistoryBody({ state, onExpired }: { state: State; onExpir
   const analysis = useMemo(
     () => canAnalyze
       ? analyzeCrossExHistory(state.orders, state.trades, {
+          repairBatches: state.historyRepairBatches,
           ordersTruncated: state.ordersTruncated,
           tradesTruncated: state.tradesTruncated,
           openOrders: state.account?.openOrders,
           makerJob: isMakerMode(state.job?.plan.mode),
         })
       : null,
-    [canAnalyze, state.orders, state.trades, state.ordersTruncated, state.tradesTruncated, state.account?.openOrders, state.job?.plan.mode],
+    [canAnalyze, state.orders, state.trades, state.historyRepairBatches, state.ordersTruncated, state.tradesTruncated, state.account?.openOrders, state.job?.plan.mode],
   );
   const hasTradeView = Boolean(state.trades.length || analysis?.pairs.length || analysis?.unmatched.length);
   const rowsEmpty = tab === 'orders' ? !state.orders.length : !hasTradeView;

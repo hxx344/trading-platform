@@ -1770,6 +1770,14 @@ test('CrossEx 全部成交按需加载、多页翻页、筛选、子视图、继
   const now = Date.now();
   let batchMode = 'initial';
   let historyCalls = 0;
+  const repairedOrders = [
+    { venue: 'GATE', id: 'first', side: 'BUY', price: '6.233', fee: '0.174524', at: now - 2000, tif: 'POC',
+      text: 'koru-m-11111111-2222-4333-8444-555555555555' },
+    { venue: 'BINANCE', id: 'catch-up', side: 'SELL', price: '6.228', fee: '0.21798', at: now,
+      text: 'koru-bh-aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee' },
+  ].map(o => ({ ...o, average: o.price, terminal: true, status: 'FILLED', qty: '200', filled: '200', feeCoin: 'USDT', reduceOnly: false }));
+  const repairedTrades = repairedOrders.map(o => ({ venue: o.venue, side: o.side, qty: o.filled, price: o.average,
+    at: o.at, id: 'fill-' + o.id, orderId: o.id, fee: o.fee, feeCoin: 'USDT' }));
   const gateTradesPage = page => {
     const start = (page - 1) * 100;
     const total = 620;
@@ -1787,6 +1795,10 @@ test('CrossEx 全部成交按需加载、多页翻页、筛选、子视图、继
         legB: { venue: 'OKX', symbol: 'OKX_FUTURE_BTC_USDC', side: 'SHORT' }, ratioMode: 'qty', ratio: '1' };
     });
     book.close();
+    const db = new DatabaseSync(join(h.dir, 'crossex-koru.sqlite'));
+    const insert = db.prepare('INSERT INTO executions VALUES(?,?,?)');
+    for (const row of repairedOrders) insert.run(row.text, 'repaired-job', JSON.stringify(row));
+    db.close();
     service = openCrossEx({
       dir: h.dir, assertWriter() {}, holdLocks: async () => ({ release() {} }),
       now: () => now,
@@ -1801,6 +1813,7 @@ test('CrossEx 全部成交按需加载、多页翻页、筛选、子视图、继
           };
         },
         async history() {
+          if (batchMode === 'repair') return { orders: repairedOrders, trades: repairedTrades };
           return { orders: [], trades: [], ordersTruncated: true, tradesTruncated: false };
         },
         async historyPage(kind, venue, page, symbol) {
@@ -1809,6 +1822,17 @@ test('CrossEx 全部成交按需加载、多页翻页、筛选、子视图、继
           if (batchMode === 'auth-err') {
             const { ReadFailure } = await import('../../src/crossex/client.ts');
             throw new ReadFailure('CrossEx 鉴权失败，请检查密钥、权限与 IP 白名单', true);
+          }
+          if (batchMode === 'repair') {
+            const rows = (kind === 'orders' ? repairedOrders : repairedTrades).filter(o => o.venue === venue && page === 1);
+            if (kind === 'orders' && venue === 'GATE') {
+              while (rows.length < 100) {
+                const id = 'cancel-' + page + '-' + rows.length;
+                rows.push({ ...repairedOrders[0], id, text: id, status: 'CANCELLED', filled: '0', average: null });
+              }
+            }
+            return { rows, rawCount: rows.length, foreignVenueCount: 0, nonKoruCount: 0,
+              headers: { total: null, offset: (page - 1) * 100, limit: 100, headerInvalid: false, hasContentRange: false } };
           }
           if (kind === 'orders' && symbol.endsWith('_BTC_USDC')) {
             const id = '11111111-1111-4111-8111-111111111111';
@@ -1946,6 +1970,29 @@ test('CrossEx 全部成交按需加载、多页翻页、筛选、子视图、继
   await page.getByRole('button', { name: '刷新最新', exact: true }).click();
   await page.locator('.cx-history').getByText(/保留上次已加载快照/).waitFor();
   await page.locator('.cx-pagination').getByText('共 621 条 · 第 1 / 7 页').waitFor();
+
+  // Refresh from the pairs tab, even when Gate's order stream stops at 500.
+  await page.getByRole('group', { name: '明细视图' }).getByRole('button', { name: /双腿配对明细/ }).click();
+  await allPairs.filter({ hasText: 'Bybit / OKX' }).waitFor();
+  batchMode = 'repair';
+  await page.getByRole('button', { name: '刷新最新', exact: true }).click();
+  await allPairs.filter({ hasText: '普通 Maker + FOK 补对冲' }).waitFor();
+  assert.equal(await allPairs.count(), 1);
+  assert.match(await allPairs.first().innerText(), /Gate \/ Binance.*200 股.*6\.233 \/ 6\.228.*0\.392504 USDT.*1\.3925 USDT/s);
+  assert.match(await page.locator('.cx-history').innerText(), /Gate委托（5 页 \/ 500 条/);
+  await page.getByRole('button', { name: '未计入配对成本（0）' }).waitFor();
+  for (const size of [viewport, mobile]) {
+    await page.setViewportSize(size);
+    await layout(page, size.width + '-repaired-pairs');
+    if (process.env.TP_CROSSEX_SCREENSHOTS) {
+      await page.locator('.cx-history').screenshot({ path: 'output/playwright/repaired-pairs-' + size.width + '.png', caret: 'initial' });
+    }
+  }
+  await page.setViewportSize(viewport);
+  await page.getByRole('button', { name: '近期成交', exact: true }).click();
+  await allPairs.filter({ hasText: '普通 Maker + FOK 补对冲' }).waitFor();
+  await page.getByRole('button', { name: '全部成交', exact: true }).click();
+  await page.locator('.cx-pagination').getByText('共 2 条 · 第 1 / 1 页').waitFor();
 
   // Auth error clears snapshot and shows error
   batchMode = 'auth-err';

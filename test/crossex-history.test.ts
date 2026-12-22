@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { analyzeCrossExHistory, combineFeeSummaries } from '../src/crossex/history.ts';
+import { historyRepairBatches } from '../src/crossex/history-repairs.ts';
 import type { Order, Trade, Venue } from '../src/crossex/types.ts';
 
 const T0 = 1_797_512_500_000;
@@ -45,6 +46,68 @@ function rpiBatch() {
   });
   return { gate, first, second };
 }
+
+test('同一任务的 Gate Maker 与对侧独立原号补齐按完整批次计算，保留原号和实际成本', () => {
+  const gate = makeOrder({ id: 'gate', venue: 'GATE', side: 'BUY', qty: '200', price: '6.233',
+    tif: 'POC', text: 'koru-m-11111111-2222-4333-8444-555555555555', fee: '0.174524', feeCoin: 'USDT' });
+  const repair = makeOrder({ id: 'repair', venue: 'BINANCE', side: 'SELL', qty: '200', price: '6.228',
+    text: 'koru-bh-aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee', at: T0 + 2000, fee: '0.21798', feeCoin: 'USDT' });
+  const orders = [repair, gate];
+  const fills = orders.map(o => makeTrade({ id: 'trade-' + o.id, orderId: o.id, text: o.text, at: o.at,
+    venue: o.venue, side: o.side, qty: o.filled, price: o.average!, fee: o.fee, feeCoin: o.feeCoin }));
+  const ledger = (rows: Order[]) => rows.map(order => ({ jobId: 'same-job', order }));
+  const executions = ledger([gate, repair]);
+  assert.equal(analyzeCrossExHistory(orders, fills).pairs.length, 0);
+  const repairBatches = historyRepairBatches(executions, orders);
+  const result = analyzeCrossExHistory(orders, fills, { repairBatches, ordersTruncated: true });
+  const [pair] = result.pairs;
+  assert.deepEqual([result.pairs.length, result.unmatched.length, pair.at, pair.qty, pair.action, pair.mode, pair.fokRepair],
+    [1, 0, repair.at, '200', 'open', 'maker', 'full']);
+  assert.deepEqual([pair.short.text, pair.spreadLoss, pair.fee.byCoin.USDT, pair.totalCostUsdt],
+    [repair.text, '1', '0.392504', '1.392504']);
+  assert.equal(result.summary.unmatchedFees.byCoin.USDT, undefined);
+  assert.equal(analyzeCrossExHistory(orders, fills, { repairBatches, openOrders: [gate] }).pairs.length, 0);
+  assert.equal(analyzeCrossExHistory(orders, [...fills, { ...fills[0], id: 'extra' }], { repairBatches }).pairs.length, 0);
+
+  const undo = makeOrder({ id: 'undo', venue: 'GATE', side: 'SELL', reduceOnly: true, qty: '200',
+    text: 'koru-br-aaaaaaaa-bbbb-4ccc-8ddd-ffffffffffff' });
+  for (const rows of [
+    [], [repair], [gate], [repair, gate], [gate, undo, repair], [gate, { ...gate, text: gate.text.slice(0, -1) + '0' }, repair],
+  ]) assert.deepEqual(historyRepairBatches(ledger(rows), [...orders, ...rows.filter(o => !orders.includes(o))]), {});
+  assert.deepEqual(historyRepairBatches([executions[0], { jobId: 'next-job', order: repair }], orders), {});
+  for (const rows of [[gate], [repair], [gate, repair, { ...repair, id: 'dupe' }]]) {
+    assert.deepEqual(historyRepairBatches(executions, rows), {});
+  }
+  for (const change of [
+    { terminal: false }, { id: 'other' }, { symbol: 'BINANCE_FUTURE_BTC_USDT' }, { venue: 'OKX' },
+    { side: 'BUY' }, { filled: '199.9' }, { reduceOnly: true }, { tif: 'IOC' }, { average: '6.23' },
+  ] as Partial<Order>[]) {
+    assert.deepEqual(historyRepairBatches(executions, [gate, { ...repair, ...change }]), {}, JSON.stringify(change));
+  }
+});
+
+test('补齐兼容 IOC 先结清、分片 FOK 和对侧只减平仓，不跨批拼接或借用残量', () => {
+  const { gate, first, second } = rpiBatch();
+  const repair = { ...second, tif: 'FOK' as const, text: 'koru-bh-11111111-1111-4111-8111-111111111111' };
+  const close = makeOrder({ id: 'close', venue: 'GATE', side: 'SELL', reduceOnly: true,
+    text: 'koru-f-22222222-2222-4222-8222-222222222222', at: T0 + 10000 });
+  const reduce = makeOrder({ id: 'reduce', venue: 'OKX', side: 'BUY', reduceOnly: true, tif: 'FOK',
+    text: 'koru-br-33333333-3333-4333-8333-333333333333', at: T0 + 120000 });
+  const rows = [first, gate, { ...repair, id: 'reject', text: repair.text.slice(0, -1) + '2', filled: '0' },
+    repair, close, reduce];
+  const analyze = (local: Order[], remote: Order[] = local) => analyzeCrossExHistory(remote, [], {
+    repairBatches: historyRepairBatches(local.map(order => ({ jobId: order.reduceOnly ? 'close' : 'open', order })), remote),
+  });
+  const result = analyze(rows);
+  assert.deepEqual(result.pairs.map(p => [p.action, p.qty, p.fokRepair]), [['close', '10', undefined], ['open', '10', 'partial']]);
+  assert.equal(result.pairs[1].totalCostUsdt, '-0.76');
+  assert.equal(result.unmatched.length, 0);
+  assert.equal(analyze([first, gate, repair], [gate, repair]).pairs.length, 0);
+  assert.equal(analyze([first, gate, { ...repair, filled: '7', qty: '7' }]).pairs.length, 0);
+  assert.equal(analyze([gate, { ...repair, filled: '10', qty: '10', text: repair.text.replace('-bh-', '-br-') }]).pairs.length, 0);
+  const slice = { ...repair, filled: '3', qty: '3' };
+  assert.equal(analyze([first, gate, slice, { ...slice, id: 'last', text: slice.text.slice(0, -1) + '3' }]).pairs.length, 1);
+});
 
 test('POC 按同批多笔 IOC 汇总，模式、原号、回报或终态缺失不与附近双 FOK 猜配', () => {
   const { gate, first, second } = rpiBatch();

@@ -15,6 +15,7 @@ const fokReference = /^koru-[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/;
 export type CostUnavailableReason = 'missing-fee' | 'non-usdt-fee' | 'unknown-fee-coin' | 'non-usdt-quote';
 export type UnmatchedReason =
   | 'unpaired'
+  | 'balance'
   | 'truncated-boundary'
   | 'non-terminal'
   | 'inconsistent'
@@ -100,6 +101,7 @@ export interface HistoryAnalysis {
 }
 
 export interface AnalyzeOptions {
+  repairBatches?: Readonly<Record<string, string>>;
   makerJob?: boolean;
   ordersTruncated?: boolean;
   tradesTruncated?: boolean;
@@ -620,7 +622,8 @@ function matchAction(
 }
 
 // Linked batch orders (POC/RPI + Market/IOC and Dual-FOK first + delayed/sliced hedges) share an opaque batch id.
-// One-click balance orders (koru-br-/koru-bh-/cx-br-/cx-bh-) and rebalance orders (cx-reb-) are standalone repair legs excluded from time-based guess pairing.
+// Balance orders never participate in time-based matching. Only a verified
+// opposite-leg repair can complete its original batch.
 const linkedPrefix = /^(?:koru|cx)-[mrifh]-/;
 export const balancePrefix = /^(?:koru|cx)-b[rh]-|^cx-reb-/;
 function linkedPair(group: InternalLeg[], orders: Map<string, Order>, live: Set<string>): PairedExecution | undefined {
@@ -673,7 +676,8 @@ function linkedPair(group: InternalLeg[], orders: Map<string, Order>, live: Set<
       sawLimitIoc = true;
       return !maker || iocBatch(h.text ?? '') !== id;
     }
-    return hedgeTif !== 'FOK' || !fokHedgeRe.test(h.text ?? '');
+    return hedgeTif !== 'FOK' || !(fokHedgeRe.test(h.text ?? '') ||
+      h.text?.startsWith(closing ? 'koru-br-' : 'koru-bh-'));
   })) return;
   const qty = hedges.reduce((n, h) => n.plus(h.qtyDec), new D(0));
   if (!qty.eq(makerLeg.qtyDec)) return;
@@ -696,7 +700,7 @@ function linkedPair(group: InternalLeg[], orders: Map<string, Order>, live: Set<
     : undefined;
   const pair = matchSameQty(closing ? 'close' : 'open', [gate], [short], mode, hedgeOrderType).pairs[0];
   if (pair && maker) {
-    const repairs = hedges.filter(h => /^(?:koru|cx)-h-/.test(h.text ?? '')).length;
+    const repairs = hedges.filter(h => /^(?:koru|cx)-(?:h|bh|br)-/.test(h.text ?? '')).length;
     if (repairs) pair.fokRepair = repairs === hedges.length ? 'full' : 'partial';
   }
   return pair;
@@ -1201,12 +1205,14 @@ export function analyzeCrossExHistory(
   for (const leg of legs) {
     const order = leg.orderId ? orderById.get(leg.orderId) : undefined;
     const tif = order?.tif;
-    if (balancePrefix.test(leg.text ?? '')) {
-      unmatched.push(toPublicLeg(leg, leg.reason ?? 'unpaired'));
+    const repairBatch = leg.text && /^koru-b[rh]-/.test(leg.text) && order?.text === leg.text
+      ? opts.repairBatches?.[leg.text] : undefined;
+    if (balancePrefix.test(leg.text ?? '') && !repairBatch) {
+      unmatched.push(toPublicLeg(leg, leg.reason ?? 'balance'));
       continue;
     }
-    if (linkedPrefix.test(leg.text ?? '') || incremental(tif) || isMarketOrder(order)) {
-      const key = makerBatch(leg.text ?? '', tif)?.id
+    if (repairBatch || linkedPrefix.test(leg.text ?? '') || incremental(tif) || isMarketOrder(order)) {
+      const key = repairBatch ?? makerBatch(leg.text ?? '', tif)?.id
         ?? iocBatch(leg.text ?? '')
         ?? leg.text?.match(/^(?:koru|cx)-[fh]-([0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12})(?:-[0-9a-f]{16})?$/)?.[1]
         ?? '';

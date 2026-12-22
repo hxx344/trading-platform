@@ -1,5 +1,6 @@
 import Decimal from '../vendor/decimal.mjs';
 import { analyzeCrossExHistory, balancePrefix, type HistorySummary } from './history.ts';
+import { historyRepairBatches } from './history-repairs.ts';
 import { conflict } from './ledger.ts';
 import { intentSymbol, openOrderSide, resolvePair } from './pair.ts';
 import { isMarketOrder } from './types.ts';
@@ -140,7 +141,8 @@ function acceptPage(stream: Stream, page: HistoryPageReply, trades: Trade[]) {
 export function createOpeningScan(job: Job, executions: Order[]) {
   if (executions.length > OPENING_ORDER_LIMIT) throw conflict('本次开仓委托超过自动核对上限');
   const pair = resolvePair(job.plan);
-  const orders = executions.filter(o => new D(o.filled).gt(0) && !balancePrefix.test(o.text));
+  const repairBatches = historyRepairBatches(executions.map(order => ({ jobId: job.id, order })), executions);
+  const orders = executions.filter(o => new D(o.filled).gt(0) && (!balancePrefix.test(o.text) || repairBatches[o.text]));
   const streams = [pair.legA, pair.legB].map(leg => streamFor(leg, orders, job.done));
   const targets = streams.flatMap(s => [...s.byId.values()]);
   if (targets.length !== orders.length) throw invalid();
@@ -169,6 +171,7 @@ export function createOpeningScan(job: Job, executions: Order[]) {
     const result = analyzeCrossExHistory(
       targets.map(({ order }) => ({ ...order, id: scoped(order, order.id) })),
       trades.map(t => ({ ...t, id: scoped(t, t.id), orderId: scoped(t, t.orderId!) })),
+      { repairBatches },
     );
     const completePairs = !result.unmatched.length && result.summary.pairedQty !== null && new D(result.summary.pairedQty).eq(job.done);
     // The account-wide summary only aggregates USDT. Here every batch has the same quote.

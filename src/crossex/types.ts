@@ -616,6 +616,7 @@ export interface State {
   accountError: string | null;
   historyError: string | null;
   historyLoaded?: boolean;
+  historyRepairBatches?: Record<string, string>;
   orders: Order[];
   trades: Trade[];
   ordersTruncated?: boolean;

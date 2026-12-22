@@ -14,6 +14,7 @@ import { privateReads, rememberEvidence, watchEvidence } from './evidence.ts';
 import { computePairPricing, estimatePairBatchUsd, pickTierForNotional, reconcileGenericPending } from './generic-exec.ts';
 import { active, D, isFlat, matched, matchedPairPositions, parseBalanceStrategy, parsePlan, parseShort, parseSlippageBps, requireBalanceReady, requireCurrent, requireLeverageReady, requireOwned, requirePlan, requireTradingPair, residualInfo } from './guards.ts';
 import { analyzeCrossExHistory, type HistoryAnalysis } from './history.ts';
+import { historyRepairBatches } from './history-repairs.ts';
 import { executionReason, logCheck } from './open-retry.ts';
 import { createOpeningScan, OPENING_ORDER_LIMIT } from './opening-history.ts';
 import { conflict, digest, emptyEvidence, openLedger, venues, type Command, type ExecutionRecord, type Ledger } from './ledger.ts';
@@ -695,6 +696,8 @@ export function openCrossEx({ dividendDesk, dir, assertWriter, now = Date.now, m
       iocConflict: book.iocEvidence?.pendingConflict, iocPositive: book.iocEvidence?.pendingPositive,
       now: now(), configured: Boolean(binding), market: quotes, account, accountError,
       historyError, historyLoaded, orders, trades, ordersTruncated, tradesTruncated,
+      ...(recentExecs && historyLoaded && !blocked()
+        ? { historyRepairBatches: historyRepairBatches(recentExecs.rows, orders) } : {}),
       owned: s.owned, ownedBySymbol: ownedMap,
       ...(pnlCalibrations ? { pnlCalibrations } : {}),
       activePair: viewPair, ownedPair: s.activePair,
@@ -2605,6 +2608,7 @@ export function openCrossEx({ dividendDesk, dir, assertWriter, now = Date.now, m
         const openOrdersIncluded = Boolean(acct && acct.updatedAt <= checkedAt && checkedAt - acct.updatedAt < ACCOUNT_OPEN_ORDERS_MAX_AGE_MS);
         const openOrders = openOrdersIncluded && acct ? acct.account.openOrders : [];
         const analysis = analyzeCrossExHistory(mergedOrders, mergedTrades, {
+          repairBatches: blocked() ? undefined : historyRepairBatches(readRecentExecutions().rows, mergedOrders),
           ordersTruncated,
           tradesTruncated,
           truncatedTailByVenue,

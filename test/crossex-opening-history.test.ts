@@ -39,6 +39,27 @@ const fake = (reader: (kind: HistoryKind, venue: Venue, page: number) => History
   ({ historyPage: async (kind: HistoryKind, venue: Venue, page: number) => reader(kind, venue, page) }) as CrossExClient;
 const current = () => true;
 
+test('本次开仓补查纳入同任务对侧补齐，保留逐笔原号，排除同腿回退和残量不符', async () => {
+  const one = { ...job, done: '200', plan: { ...job.plan, qty: '200' } };
+  const gate = orders[0];
+  const repair: Order = { ...orders[1], tif: 'FOK', price: '10', orderType: 'LIMIT',
+    text: 'koru-bh-aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee' };
+  const scan = createOpeningScan(one, [gate, repair]);
+  await scan.advance(fake((kind, venue) => {
+    assert.equal(kind, 'trades');
+    const o = venue === 'GATE' ? gate : repair;
+    return reply([{ id: 'fill', orderId: o.id, venue, text: o.text, side: o.side, qty: o.qty,
+      price: o.average!, at: o.at, fee: '0.01', feeCoin: 'USDT' }]);
+  }), current, Date.now);
+  const result = scan.result('a', 1);
+  assert.equal(result.issue, null);
+  assert.deepEqual([result.coveredOrders, result.summary?.pairedQty, result.summary?.totalCostUsdt], [2, '200', '-3.98']);
+  assert.ok(result.trades.some(t => t.text === repair.text));
+  assert.throws(() => createOpeningScan(one, [gate, { ...repair, filled: '100', qty: '100' }]), /终态委托记录不全/);
+  const undo: Order = { ...repair, venue: 'GATE', reduceOnly: true, text: repair.text.replace('-bh-', '-br-') };
+  assert.throws(() => createOpeningScan(one, [gate, undo, repair]), /终态委托记录不全/);
+});
+
 test('开仓自动补查按合约和原单逐个核对，七批 Maker 分页去重，按实际成交计价并保留返佣', async () => {
   const calls: string[] = [];
   const api = fake((kind, venue, page) => {

@@ -307,7 +307,7 @@ export function openLedger(dir: string, assertWriter: () => void, onBlock?: () =
     currentExecutions(limit: number): Order[] {
       assertOpen();
       if (!db || !state.job) return [];
-      return db.prepare('SELECT payload FROM executions WHERE jobId=? LIMIT ?')
+      return db.prepare('SELECT payload FROM executions WHERE jobId=? ORDER BY rowid LIMIT ?')
         .all(state.job.id, limit).map(row => JSON.parse(String(row.payload)) as Order);
     },
     recentExecutions(limit: number): { rows: ExecutionRecord[]; truncated: boolean } {

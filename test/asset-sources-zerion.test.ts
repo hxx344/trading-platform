@@ -211,8 +211,10 @@ test('多页大小写地址、相对与对象 links.next、先过滤再去重，
 
   const badLinks: [unknown, string][] = [
     ['https://evil.example/v1/wallets/' + lowerAddr + '/positions/?page[after]=2', 'next_url'],
+    ['http://api.zerion.io/v1/wallets/' + lowerAddr + '/positions/?page[after]=2', 'next_url'],
     ['//evil.example/v1/wallets/' + lowerAddr + '/positions/?page[after]=2', 'next_url'],
     ['https://user:pass@api.zerion.io/v1/wallets/' + lowerAddr + '/positions/?page[after]=2', 'next_url'],
+    ['https://api.zerion.io/v1/wallets/' + lowerAddr + '/positions/../../other/positions/?page[after]=2', 'next_url'],
     ['https://api.zerion.io/v1/wallets/' + ADDRESS + '/positions/?page[after]=2', 'next_url'],
     [{ meta: {} }, 'next_url'],
     [123, 'next_url'],
@@ -304,10 +306,10 @@ test('标准 Portfolio：兼容未归桶 DeFi（reward/investment）、多链舍
   assert.equal(defi.summaryOnly, true);
   assert.equal(defi.updatedAt, new Date(AT).toISOString(), 'updatedAt 必须取请求发起时间（L049）');
 
-  // Borrowed > 0 with small unbucketed reward still proves net deduction (byTypeNet < net < positiveByType - tol)
+  // Borrowed can be negative or positive in Zerion; small unbucketed reward still proves net deduction.
   const borrowWithReward = await readZerionPortfolio(KEY, ADDRESS, fake(() => Response.json(makePortfolio({
     positions_distribution_by_chain: { ethereum: 1005 },
-    positions_distribution_by_type: { wallet: 1000, deposited: 20, locked: 2, staked: 8, borrowed: 30 },
+    positions_distribution_by_type: { wallet: 1000, deposited: 20, locked: 2, staked: 8, borrowed: -30 },
     total: { positions: 1005 },
   }, { errors: null }))).fetcher, undefined, () => AT);
   assert.equal(borrowWithReward.total, 1005);
@@ -346,10 +348,15 @@ test('标准 Portfolio：兼容未归桶 DeFi（reward/investment）、多链舍
       positions_distribution_by_type: { wallet: 30, borrowed: 30 },
       total: { positions: 0 },
     }), 'portfolio_reconcile'],
-    // Missing borrowed key
+    // Missing borrowed or wallet key
     [makePortfolio({
       positions_distribution_by_chain: { ethereum: 100 },
       positions_distribution_by_type: { wallet: 100 },
+      total: { positions: 100 },
+    }), 'portfolio_shape'],
+    [makePortfolio({
+      positions_distribution_by_chain: { ethereum: 100 },
+      positions_distribution_by_type: { borrowed: 0 },
       total: { positions: 100 },
     }), 'portfolio_shape'],
     // Non-empty errors array

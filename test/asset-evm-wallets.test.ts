@@ -165,6 +165,8 @@ test('纯函数：状态解析容错、到期判断、退避时间与汇总行�
   assert.equal(isEvmPortfolioFailure(ZERION_ERRORS.rejected), true);
   assert.equal(isEvmPortfolioFailure(ZERION_ERRORS.invalid), true);
   assert.equal(isEvmPortfolioFailure(new ZerionError('invalid', null, false, 'portfolio_reconcile').message), true);
+  assert.equal(isEvmPortfolioFailure(new ZerionError('invalid', null, false, 'too_many_positions').message), false);
+  assert.equal(isEvmPortfolioFailure(new ZerionError('invalid', null, false, 'duplicate_conflict').message), false);
 
   assert.deepEqual(readEvmCooldown(undefined), emptyEvmCooldown());
   assert.deepEqual(readEvmCooldown('{bad'), emptyEvmCooldown());
@@ -1199,4 +1201,20 @@ test('明细 429 转标准汇总失败：多地址保留窗口供其余地址降
   await w.sync(31 * MINUTE);
   assert.deepEqual(w.control.modes, ['positions', 'positions']);
   assert.deepEqual(w.state().wallets.map(x => x.value), [111, 222]);
+
+  // A positions-only error on wallet 1 (e.g. too_many_positions) must NOT cause wallet 2's portfolio failure
+  // to clear the shared portfolioUntil window before wallet 1 ever tries portfolio.
+  w.control.modes.length = 0;
+  w.control.answers.set(address(1), [new ZerionError('invalid', null, false, 'too_many_positions')]);
+  w.control.answers.set(address(2), [new ZerionError('rate-limited', 1000), new ZerionError('invalid', null, false, 'portfolio_reconcile')]);
+  await w.sync(31 * MINUTE);
+  assert.deepEqual(w.control.modes, ['positions', 'positions', 'portfolio']);
+  assert.match(w.state().wallets[0]!.error ?? '', /仓位数量超限/);
+
+  w.control.modes.length = 0;
+  w.control.answers.set(address(1), [{ ...valued(333, 'USD'), summaryOnly: true }]);
+  await w.sync(31 * MINUTE);
+  assert.equal(w.control.modes[0], 'portfolio');
+  assert.equal(w.state().wallets[0]!.value, 333);
+  assert.equal(w.state().wallets[0]!.summaryOnly, true);
 });

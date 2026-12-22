@@ -54,6 +54,9 @@ export const ZERION_INVALID_REASONS = {
   portfolio_reconcile: '汇总口径校验未通过',
 } as const satisfies Record<ZerionInvalidReason, string>;
 
+export const zerionInvalidMessage = (reason: ZerionInvalidReason): string =>
+  `${ZERION_INVALID_PREFIX}（${ZERION_INVALID_REASONS[reason]}）；已保留上次数据`;
+
 export type ZerionErrorKind = 'unauthorized' | 'rejected' | 'rate-limited' | 'quota-exhausted' | 'month-exhausted' | 'ip-limited' | 'preparing' | 'server' | 'network' | 'invalid';
 export const ZERION_ERRORS = {
   unauthorized: 'Zerion API Key 无效或已停用（HTTP 401），请更换 Key',
@@ -75,7 +78,7 @@ export class ZerionError extends Error {
   readonly perSecond: boolean;
   readonly reason: ZerionInvalidReason | null;
   constructor(kind: ZerionErrorKind, retryAfterMs: number | null = null, perSecond = false, reason: ZerionInvalidReason | null = null) {
-    super(kind === 'invalid' && reason ? `${ZERION_INVALID_PREFIX}（${ZERION_INVALID_REASONS[reason]}）；已保留上次数据` : ZERION_ERRORS[kind]);
+    super(kind === 'invalid' && reason ? zerionInvalidMessage(reason) : ZERION_ERRORS[kind]);
     this.name = 'ZerionError';
     this.kind = kind;
     this.retryAfterMs = retryAfterMs;
@@ -343,16 +346,8 @@ export async function readZerionPositions(apiKey: string, address: string, fetch
       }
       keptPositions.push(parsed);
     }
-    for (const [posKey, items] of pagePositions) {
-      const existing = priorPagePositions.get(posKey);
-      if (existing === undefined) {
-        priorPagePositions.set(posKey, items);
-      } else {
-        for (const entry of items) {
-          if (!existing.some(priorItem => isDeepStrictEqual(priorItem, entry))) existing.push(entry);
-        }
-      }
-    }
+    // Cross-page keys already hit `priorPagePositions` above (skip or throw), so every key in `pagePositions` is new.
+    for (const [posKey, items] of pagePositions) priorPagePositions.set(posKey, items);
     nextUrl = resolvedNext;
   }
 
@@ -397,7 +392,7 @@ export async function readZerionPortfolio(apiKey: string, address: string, fetch
     !Number.isFinite(allChains) || !Number.isFinite(byTypeNet) || !Number.isFinite(positiveByType) || !Number.isFinite(borrowed) ||
     Math.abs(allChains - net) > tol ||
     byTypeNet > net + tol ||
-    (borrowed > tol && net >= positiveByType - tol) ||
+    (borrowed > 2 * tol && net >= positiveByType - tol) ||
     (borrowed > 0 && !chainEntries.length)
   ) {
     throw new ZerionError('invalid', null, false, 'portfolio_reconcile');

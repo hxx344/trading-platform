@@ -8919,35 +8919,40 @@ for (const scenario of [
   });
 }
 
-test('KORU 跨所保证金暂停收尾遇挂单列表滞留终态单，保留风险快照有界重读后干净暂停', async t => {
-  const f = await exchange(t);
-  f.flags.initial = '20';
-  f.hooks.restAssets = poolRows;
-  const id = await f.start({ qty: '400', slice: '200', intervalSec: 5 });
-  let paused: Promise<unknown> | undefined;
-  let staleReturned = false;
-  let makerRow: Row | undefined;
-  f.flags.onMaker = o => {
-    makerRow = o;
-    f.push('order', o);
-    paused = f.pause(id);
-  };
-  f.hooks.openOrders = active => {
-    if (makerRow && makerRow.state === 'CANCELLED' && !staleReturned) {
-      staleReturned = true;
-      return [{ ...makerRow }];
-    }
-    return active;
-  };
-  await f.service.tick();
-  await paused;
-  const s = f.ledger(), job = s.job!;
-  assert.equal(staleReturned, true);
-  assert.equal(job.status, 'paused', job.message);
-  assert.equal(s.inBatch, false, job.message);
-  assert.deepEqual(s.owned, f.qty);
-  assert.doesNotMatch(job.message, /单一 USDT|挂单滞留时缺少专户风险快照/);
-});
+for (const staleKind of ['zero-cancel', 'filled'] as const) {
+  test('KORU 跨所保证金暂停收尾遇挂单列表滞留终态单，保留风险快照有界重读后干净暂停：' + staleKind, async t => {
+    const f = await exchange(t);
+    f.flags.initial = '20';
+    f.hooks.restAssets = poolRows;
+    const id = await f.start({ qty: '400', slice: '200', intervalSec: 5 });
+    let paused: Promise<unknown> | undefined;
+    let staleReturned = false;
+    let makerRow: Row | undefined;
+    f.flags.onMaker = o => {
+      makerRow = o;
+      if (staleKind === 'filled') f.fill(o, o.qty);
+      else f.push('order', o);
+      paused = f.pause(id);
+    };
+    f.hooks.openOrders = active => {
+      const targetState = staleKind === 'filled' ? 'FILLED' : 'CANCELLED';
+      if (makerRow && makerRow.state === targetState && f.ledger().job?.status === 'paused' && !staleReturned) {
+        staleReturned = true;
+        return [{ ...makerRow }];
+      }
+      return active;
+    };
+    await f.service.tick();
+    await paused;
+    const s = f.ledger(), job = s.job!;
+    assert.equal(staleReturned, true);
+    assert.equal(job.status, 'paused', job.message);
+    assert.equal(s.inBatch, false, job.message);
+    assert.equal(job.done, staleKind === 'filled' ? '200' : '0');
+    assert.deepEqual(s.owned, f.qty);
+    assert.doesNotMatch(job.message, /单一 USDT|挂单滞留时缺少专户风险快照|挂单滞留且缺少可核实的专户风险快照/);
+  });
+}
 
 test('KORU 跨所保证金未绑原号即暂停且首次查单失败，撤单备用查单保留多币种审计并防御撤单', async t => {
   const f = await exchange(t);
@@ -8981,11 +8986,13 @@ test('KORU 跨所保证金未绑原号即暂停且首次查单失败，撤单备
   assert.doesNotMatch(job.message, /单一 USDT|当前模式不使用多条资产记录|撤单备用查询/);
 });
 
-test('KORU 跨所保证金批内等待盘口及跟踪核仓滞留重读跨越暂停，均不误报单一 USDT', async t => {
+test('KORU 跨所保证金批内等待盘口及跟踪核仓滞留重读跨越暂停，均不误报单一 USDT', { timeout: 8000 }, async t => {
   t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
   // 1) 批内 wait-market 等待重挂期间暂停
   {
-    const f = await exchange(t);
+    const f = await exchange(t, undefined, {
+      pause: async () => { await new Promise<void>(resolve => setImmediate(resolve)); },
+    });
     f.flags.initial = '20';
     f.flags.gateAsk = '10.10';
     f.flags.shortBid = '10.05';
@@ -9005,18 +9012,23 @@ test('KORU 跨所保证金批内等待盘口及跟踪核仓滞留重读跨越暂
     };
     f.flags.onCancel = o => {
       f.cancel(o);
-      enteredWaitMarket = true;
-      setTimeout(() => { paused = f.pause(id); }, 20);
+      t.mock.timers.tick(300);
+      f.publish('GATE');
+      f.publish('BINANCE');
     };
     const running = f.service.tick();
-    for (let i = 0; i < 20 && !paused; i++) {
-      await new Promise<void>(resolve => setTimeout(resolve, 10));
-      t.mock.timers.tick(10);
+    for (let i = 0; i < 60 && !paused; i++) {
+      await delay(10);
+      if (f.ledger().job?.message.includes('等待盘口深度或价差恢复后自动重挂')) {
+        enteredWaitMarket = true;
+        paused = f.pause(id);
+      }
     }
+    paused ??= f.pause(id);
     await running;
     await paused;
     const s = f.ledger(), job = s.job!;
-    assert.equal(enteredWaitMarket, true);
+    assert.equal(enteredWaitMarket, true, job.message);
     assert.equal(f.flags.cancels, 1);
     assert.equal(job.status, 'paused', job.message);
     assert.equal(s.inBatch, false, job.message);

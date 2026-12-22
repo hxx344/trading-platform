@@ -50,7 +50,7 @@ export function openReadCheck(rt: Runtime) {
 
 export function activeOpenReadCheck(rt: Runtime, jobId: string) {
   const { job, owned, ownedBySymbol, inBatch } = rt.book.state;
-  if (job?.id === jobId && (job.status === 'running' || inBatch) && splitOpenPlan(job.plan)) {
+  if (job?.id === jobId && (job.status === 'running' || (inBatch && (job.status === 'paused' || job.status === 'stopped'))) && splitOpenPlan(job.plan)) {
     return { owned, ownedBySymbol, plan: job.plan };
   }
 }

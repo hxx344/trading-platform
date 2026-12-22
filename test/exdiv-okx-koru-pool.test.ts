@@ -3326,52 +3326,102 @@ test('T18 [R2-P1-2 / R2-P2-1..3]：含 unavailable 零仓池户时 ledgerBlocked
     }
   }
 
-  // 18B. R2-P2-1：executeOpen 承接剩余批次时增量 L205 返回 503 l205_store_unavailable 不得当单号 quotaCapped 吞掉
+  // 18B. R2-P2-1 + R3-P1-1：executeOpen 承接剩余批次时增量 L205 返回 503 l205_store_unavailable 不得当单号 quotaCapped 吞掉，且终态落盘后重启不误锁
   {
-    let quotaCalls = 0;
-    const h = createPoolHarness(t, {
-      prefix: 'tp-okx-pool-t18b-',
-      nowMs,
+    const dir = makeTempDir('tp-okx-pool-t18b-');
+    t.after(() => removeTempDir(dir));
+    const fake = new FakeOkxKoru(nowMs, {
       extraAccounts: [
         { uid: uidA, ...credsA, posMode: 'net_mode', equityUsd: '500000', availUsdt: '400000' },
         { uid: uidB, ...credsB, posMode: 'net_mode', equityUsd: '500000', availUsdt: '400000' },
         { uid: uidC, ...credsC, posMode: 'net_mode', equityUsd: '500000', availUsdt: '400000' },
       ],
-      engineOverrides: {
-        checkL205Quota: input => {
-          quotaCalls++;
-          // 前 6 次为初始 3 户 × 双腿预留；第 7 次起（承接增量预留）模拟 L205 存储库损坏 503
-          if (quotaCalls > 6 && input.action === 'open') {
-            throw new ContractError(503, 'l205_store_unavailable', 'L205 配额状态库不可用');
-          }
-          return () => {};
-        },
-      },
     });
-    const cfg0 = h.engine.stateView().config;
-    h.engine.saveConfig({
-      expectedRevision: cfg0.revision,
-      config: { poolFaultPolicy: 'isolate_faulty', minAccountAvailMarginUsd: 100_000 },
-    }, 'req-t18b-cfg', 'sess-1');
-    await h.engine.addPoolAccount({ kind: 'dedicated', label: 'L205-A', ...credsA }, signal());
-    await h.engine.addPoolAccount({ kind: 'dedicated', label: 'L205-B', ...credsB }, signal());
-    await h.engine.addPoolAccount({ kind: 'dedicated', label: 'L205-C', ...credsC }, signal());
-    await h.engine.refreshMarket(signal());
+    fake.books[OKX_EWY_INST_ID] = { bid: '100.00', ask: '100.02', tickSz: '0.01', depthSize: '2000', tsOffsetMs: -100 };
+    fake.books[OKX_KORU_INST_ID] = { bid: '50.000', ask: '50.020', tickSz: '0.001', depthSize: '2000', tsOffsetMs: -100 };
+    fake.indexes[OKX_EWY_ULY] = { idxPx: '100.00', tsOffsetMs: -100 };
+    fake.indexes[OKX_KORU_ULY] = { idxPx: '50.000', tsOffsetMs: -100 };
 
-    const prev = await h.engine.previewOpen({
-      totalNotionalUsd: 36_000, // 270 EWY -> 3 户各预留 90 EWY
-      sliceEwyNotionalUsd: 9_000,
-      sliceIntervalSec: 0,
-    }, signal());
+    let quotaCalls = 0;
+    const eng1 = createOkxKoruEngine({
+      dataDir: dir,
+      fetchImpl: (url, init) => fake.fetch(url, init),
+      now: () => fake.clock,
+      handoffReadGapMs: 5,
+      pendingLagRetryDelayMs: 5,
+      sleep: async ms => { fake.clock += ms; },
+      checkL205Quota: input => {
+        quotaCalls++;
+        // 前 6 次为初始 3 户 × 双腿预留；第 7 次起（承接增量预留）模拟 L205 存储库损坏 503
+        if (quotaCalls > 6 && input.action === 'open') {
+          throw new ContractError(503, 'l205_store_unavailable', 'L205 配额状态库不可用');
+        }
+        return () => {};
+      },
+      log() {},
+    });
+    try {
+      const cfg0 = eng1.stateView().config;
+      eng1.saveConfig({
+        expectedRevision: cfg0.revision,
+        config: { poolFaultPolicy: 'isolate_faulty', minAccountAvailMarginUsd: 100_000 },
+      }, 'req-t18b-cfg', 'sess-1');
+      await eng1.addPoolAccount({ kind: 'dedicated', label: 'L205-A', ...credsA }, signal());
+      await eng1.addPoolAccount({ kind: 'dedicated', label: 'L205-B', ...credsB }, signal());
+      await eng1.addPoolAccount({ kind: 'dedicated', label: 'L205-C', ...credsC }, signal());
+      await eng1.refreshMarket(signal());
 
-    // 让 B 可用保证金跌破门控被跳过，迫使 A/C 承接剩余批次触发增量 L205 校验
-    h.fake.getAccount(uidB)!.availUsdt = '5000';
+      const prev = await eng1.previewOpen({
+        totalNotionalUsd: 36_000, // 270 EWY -> 3 户各预留 90 EWY
+        sliceEwyNotionalUsd: 9_000,
+        sliceIntervalSec: 0,
+      }, signal());
 
-    await assert.rejects(
-      () => h.engine.executeOpen({ previewId: prev.previewId }, 'req-t18b-open', 'sess-1', signal()),
-      (err: unknown) => err instanceof ContractError && err.status === 503 && err.code === 'l205_store_unavailable',
-      '503 l205_store_unavailable 必须 fail-closed 向上抛出中止，绝不能被吞成 quotaCapped 继续发单',
-    );
+      // 让 B 可用保证金跌破门控被跳过，迫使 A/C 承接剩余批次触发增量 L205 校验
+      fake.getAccount(uidB)!.availUsdt = '5000';
+
+      await assert.rejects(
+        () => eng1.executeOpen({ previewId: prev.previewId }, 'req-t18b-open', 'sess-1', signal()),
+        (err: unknown) => err instanceof ContractError && err.status === 503 && err.code === 'l205_store_unavailable',
+        '503 l205_store_unavailable 必须 fail-closed 向上抛出中止，绝不能被吞成 quotaCapped 继续发单',
+      );
+
+      // R3-P1-1：503 中止前必须将 jobs 与 trade_requests 收敛落盘为终态（非 running），且重启不得误锁参与账户为 attention
+      const afterAbort = eng1.stateView();
+      assert.equal(afterAbort.activeJob, null, '503 中止后 activeJob 必须为空');
+      const abortedJob = afterAbort.recentJobs[0];
+      assert.ok(abortedJob && (abortedJob.status === 'stopped' || abortedJob.status === 'failed'), 'jobs 表必须收敛为 stopped/failed 终态，严禁遗留僵尸 running');
+      assert.ok(abortedJob.finishedAt !== null, '终态任务必须记录 finishedAt');
+
+      const ordersBeforeReplay = fake.count('POST /api/v5/trade/order');
+      const replayRes = await eng1.executeOpen({ previewId: prev.previewId }, 'req-t18b-open', 'sess-1', signal());
+      assert.equal(replayRes.job.status, abortedJob.status, '同一 requestId 幂等重放必须返回收敛终态而非僵尸 running');
+      assert.equal(fake.count('POST /api/v5/trade/order'), ordersBeforeReplay, '幂等重放绝不再发新单');
+    } finally {
+      await eng1.close();
+    }
+
+    // 重启新引擎实例验证 recoverInFlight 不会误把已齐平健康账户或跳过账户标为 attention
+    const restarted = createOkxKoruEngine({
+      dataDir: dir,
+      fetchImpl: (url, init) => fake.fetch(url, init),
+      now: () => fake.clock,
+      handoffReadGapMs: 5,
+      pendingLagRetryDelayMs: 5,
+      sleep: async ms => { fake.clock += ms; },
+      log() {},
+    });
+    try {
+      const restartedView = restarted.stateView();
+      assert.equal(restartedView.activeJob, null);
+      assert.equal(
+        restartedView.pool?.accounts.some(a => a.positionStatus === 'attention'),
+        false,
+        '503 中止收口终态后重启，严禁误锁任何健康账户为 attention',
+      );
+    } finally {
+      await restarted.close();
+    }
   }
 
   // 18C. R2-P2-2：saveDedicatedAccount 在 onCommitted 回调内发生写者失租时，回滚分支须跳过动盘（assertWriter 守卫）

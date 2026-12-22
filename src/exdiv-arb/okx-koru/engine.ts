@@ -5481,6 +5481,30 @@ export function createOkxKoruEngine(
                         lastQuotaSkipReason = err.message;
                         continue;
                       }
+                      const abortTs = now();
+                      const abortMsg = sanitizeErrorText(err);
+                      job.status = isZero(job.completedEwyQty) ? 'failed' : 'stopped';
+                      job.activeTokenUid = null;
+                      job.currentAccountId = null;
+                      job.currentAccountLabel = null;
+                      job.errorMessage = abortMsg;
+                      job.stopReason = abortMsg;
+                      job.finishedAt = abortTs;
+                      job.updatedAt = abortTs;
+                      const isoNote = isolatedCount > 0 ? `（隔离故障账户 ${isolatedCount} 户）` : '';
+                      job.summary = `开仓因 L205 校验异常中止（${job.status}）：EWY 成交 ${job.completedEwyQty} 股，KORU 对冲 ${job.completedKoruQty} 张（${job.completedSlices}/${job.plannedSlices} 批）${isoNote}`;
+                      const abortPos = store.getLedgerState().position;
+                      const maskedAbortJob = maskJobForView(job);
+                      const maskedAbortPos = maskPositionForView(abortPos);
+                      commitOrBlockLedger(() => {
+                        store.transaction(() => {
+                          store.upsertJob(job);
+                          store.updateTradeRequestResponse(
+                            requestId,
+                            JSON.stringify({ job: maskedAbortJob, position: maskedAbortPos }),
+                          );
+                        });
+                      }, '开仓增量 L205 异常中止终态写盘失败', job.participantUids);
                       throw err;
                     }
                   }

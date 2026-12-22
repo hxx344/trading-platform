@@ -816,7 +816,9 @@ function projectExDivArb(raw: unknown, degradedReason: string | null): Record<st
         path: strOrNull(ev.path),
         exDate: strOrNull(ev.exDate),
         exemptionStatus: strOrNull(ev.exemptionStatus),
-        netYieldLeg1Bp: pr ? numOrNull(pr.netYieldLeg1Bp) : null,
+        netYieldLeg1Bp: pr && !(Array.isArray(pr.warnings) && pr.warnings.some(code =>
+          code === 'quote_missing' || code === 'quote_stale' || code === 'funding_interval_unknown'))
+          ? numOrNull(pr.netYieldLeg1Bp) : null,
         openPositionCount: numOrNull(row.openPositionCount) ?? 0,
       };
     });

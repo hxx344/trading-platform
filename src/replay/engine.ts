@@ -579,7 +579,8 @@ export async function runReplaySimulation(options: RunReplayOptions): Promise<Re
   const mark = (leg: OpenSimPosition['legA']) => {
     if (leg.qty === '0') return 0;
     const key = legMapKey(leg.venue, leg.symbol);
-    const q = legs.get(key)?.quote ?? lastKnownQuotes.get(key);
+    // Only valid, uncrossed quote events update this cache. A gap or a crossed top must not replace it.
+    const q = lastKnownQuotes.get(key);
     return q ? Number(leg.side === 'buy' ? q.bid : q.ask) : Number(leg.openPrice);
   };
   const openingLeg = (leg: PendingLegFill) => ({
@@ -659,7 +660,10 @@ export async function runReplaySimulation(options: RunReplayOptions): Promise<Re
         price,
         pnl: (price - open) * (leg.side === 'buy' ? 1 : -1) * quantity,
         fee: fill && fill.filledPrice !== null ? fill.feeUsd : price * quantity * execution.takerFeeBps / 10_000,
-        trade: { ...leg, closePrice: leg.qty === '0' ? '' : formatPriceDecimal(price) },
+        trade: {
+          venue: leg.venue, symbol: leg.symbol, side: leg.side, qty: leg.qty,
+          openPrice: leg.openPrice, closePrice: leg.qty === '0' ? '' : formatPriceDecimal(price),
+        },
       };
     };
     const a = settleLeg('legA', exact.a);

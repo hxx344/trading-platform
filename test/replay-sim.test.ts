@@ -1647,7 +1647,9 @@ test('#254 开仓 A/B 任一腿已成交，另一腿缺价、过期、深度不�
     assert.deepEqual(trade!.partialFill, { phase: 'open', filledLeg: firstA ? 'legA' : 'legB', filledAt: replayStart });
     assert.equal(trade![firstA ? 'legA' : 'legB'].qty, '1');
     assert.equal(trade![firstA ? 'legB' : 'legA'].qty, '0');
-    assert.equal(trade![firstA ? 'legB' : 'legA'].openPrice, '');
+    assert.deepEqual(trade![firstA ? 'legB' : 'legA'], {
+      venue: late, symbol: 'BTCUSDT', side: firstA ? 'sell' : 'buy', qty: '0', openPrice: '', closePrice: '',
+    });
     assert.equal(trade!.exitSpread, null);
     assert.equal(trade!.notionalUsd, 100);
     const price = reason === 'end_of_stream' ? (firstA ? 99 : 101) : (firstA ? 102 : 103);
@@ -1695,5 +1697,21 @@ test('#255 终帧、截断、报价年龄边界和尾部 gap 均不允许区间�
     assert.equal(trade.closeTs, report.stats.endTs);
     assert.equal(trade.holdMs, trade.closeTs - trade.openTs);
     assert.ok(report.equityCurve.every((p, i, arr) => p.ts <= report.stats.endTs! && (!i || arr[i - 1]!.ts <= p.ts)));
+  }
+});
+
+test('#254 倒挂的末帧不能替代最近有效盘口或更改已平腿的价格', async () => {
+  const crossed = replayQuote('binance', 100, '1000', '90');
+  for (const close of [true, false]) {
+    const report = close
+      ? await delayedReplay(500, 0, [replayQuote('okx', 10, '97', '98'), crossed], true)
+      : await delayedReplay(0, 500, [crossed]);
+    const trade = report.trades[0]!;
+    assert.equal(Number(trade.legA.closePrice), 99);
+    assert.equal(trade.legB.closePrice, close ? '98.000000' : '');
+    assert.equal(trade.grossPnlUsd, close ? 1 : -1);
+    assert.equal(trade.feeUsd, close ? 0.3186 : 0.199);
+    assert.equal(report.equityCurve.at(-1)?.equityUsd, 1000 + trade.netPnlUsd);
+    assert.ok(report.equityCurve.every(p => p.equityUsd < 1001));
   }
 });

@@ -1370,6 +1370,9 @@ test('#256 除息毛额、手续费、净额和模拟仓在事实、提示和卡
     const collected = await collectDailyReportContext(buildDailyReportCollectors({
       host: async () => ({}), status: () => ({}),
       exdivArb: { state: () => ({
+        events: ['funding_interval_unknown', 'quote_missing', 'quote_stale', 'negative_net_yield'].map((code, i) => ({
+          event: { id: 'event-' + i, enabled: true }, pricing: { warnings: [code], netYieldLeg1Bp: 0 },
+        })),
         positions: [
           { id: 'live', status: 'closed', mode: 'live', realizedPnlUsd: 120, closedAt: now - 10 },
           { id: 'partial', status: 'open', mode: 'live', realizedPnlUsd: -5, estimatedPnlUsd: 300 },
@@ -1384,6 +1387,10 @@ test('#256 除息毛额、手续费、净额和模拟仓在事实、提示和卡
       ['除息套利实盘', 120, fee === null ? null : 115], ['除息套利实盘在持', -5, null], ['除息套利模拟盘', 88, null],
     ]);
     const { prompt } = buildDailyReportPrompt({ collected, memory: emptyDailyReportMemory(), settings: DEFAULT_DAILY_REPORT_SETTINGS, now });
+    const events = collected.payload.strategies.exdivArb!.upcomingEvents as Array<{ netYieldLeg1Bp: number | null }>;
+    assert.deepEqual(events.map(event => event.netYieldLeg1Bp), [null, null, null, 0]);
+    assert.equal(prompt.match(/"netYieldLeg1Bp":null/g)?.length, 3);
+    assert.match(prompt, /"netYieldLeg1Bp":0/);
     const card = JSON.stringify(dailyReportCard(makeRecord(collected.facts.reportDate, collected, { executiveSummary: '核对' })));
     for (const text of [prompt, card]) {
       assert.match(text, /除息套利模拟盘/);

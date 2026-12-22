@@ -1,5 +1,12 @@
 # CrossEx · 通用跨所全仓执行与自动调仓
 
+## KORU 分批开仓暂停与停止收尾的多币种保证金审计（2026-12-23，R3）
+
+- **用户可见行为**　跨所多币种保证金账户（如同时持有 USDT 与 USDC 余额或跨所负债）运行 KORU 普通 Maker 做多 + Binance 市价做空分批开仓时，用户在批内点击「暂停」「停止」，或触发急停、停服与 ADL 暂停后，活跃批次的撤单收尾、成交后的市价对冲前核仓、挂单跟踪重试及批末核仓继续按跨所全户保证金规则校验，不再因 `job.status` 已先切换为 `paused`/`stopped` 而误退回「单一 USDT 核验失败 / 当前模式不使用多条资产记录」，避免已配平任务被误打入「待核对」或阻断已成交部分的市价对冲。核清后按原语义干净落回 `paused`、`stopped`（或已达总量时落 `completed`）。
+- **影响面与待改文件**　`src/crossex/open-retry.ts` 新增 `activeOpenReadCheck(rt, jobId)`（保留原有 `openReadCheck(rt)` 仅服务 `running` 状态，不波及 `verifyReconcile`、`recoverMaker`、`readAccountAfterSettled`、`execution.ts` / `generic-exec.ts` 批前读与 `rebalance.ts`）；`src/crossex/rpi.ts` 在 `executeMaker` 中通过 `batchReadCheck` 向 `liveAccount`、`liveAccountWithRetry`、`confirmedAccount` 及活跃撤核 `LiveDrain.readCheck` 透传批内校验上下文；`test/crossex-ws.test.ts` 补充暂停、停止、急停、ADL、部分成交并发对冲、滞留挂单、跟踪/备用查单及真实跨所保证金冲突与人工核对隔离的失败路径回归测试；同步更新本页、[模块索引](module-index.md)与审查记录。无数据库结构、配置或前端变更。
+- **失败路径与回滚版本**　严格保持 fail-closed：暂停或停止收尾期间若真实存在跨所保证金冲突（缺借款保证金、负债不符、逐币保证金不足等）、外部合约非零持仓或零仓异常字段、持仓归属不符、杠杆变化、未清外部挂单或持续无法覆盖的资产推送，仍立即拦截并进入 `review`（待核对），绝不放宽暂停后的新增挂单、自动补读或续批权限。无数据迁移；回滚前先暂停活动任务并按原号核清在途委托、对冲与双腿持仓归属，保留账本与凭据退回已发布的 **`v0.357.0`**（`30b65f73`）。
+- **范围外事项**　不改变 `client.ts` 的多币种与单 USDT 核验算法、不放宽 `openReadCheck(rt)` 及 `readAccountAfterSettled` / `recoverMaker` / `rebalance` 的校验边界、不放宽 `idleTaskCurrent` / `requireHedgeRecheck` 的暂停拦截、不修改自动续跑授权或前端展示。
+
 ## KORU 对侧补齐的历史配对（2026-12-22，R2）
 
 在「账户记录 → 全部成交 → 双腿配对明细」刷新时，普通 Maker、RPI 和双 FOK 的已结清批次可计入同任务下补齐对侧的 FOK 成交。开仓认对侧 `koru-bh-`，平仓认对侧只减 `koru-br-`。普通 Maker 全量补齐标为「普通 Maker + FOK 补对冲」，原有市价或 IOC 只对冲一部分时标为「含 FOK 补对冲」。配对时间取两腿较晚的成交时间，价差和两腿手续费只统计一次。

@@ -48,6 +48,13 @@ export function openReadCheck(rt: Runtime) {
   if (job?.status === 'running' && splitOpenPlan(job.plan)) return { owned, ownedBySymbol, plan: job.plan };
 }
 
+export function activeOpenReadCheck(rt: Runtime, jobId: string) {
+  const { job, owned, ownedBySymbol, inBatch } = rt.book.state;
+  if (job?.id === jobId && (job.status === 'running' || inBatch) && splitOpenPlan(job.plan)) {
+    return { owned, ownedBySymbol, plan: job.plan };
+  }
+}
+
 function isOpenStateMatched(s: Ledger, job: Job) {
   const pair = resolvePair(job.plan);
   const expectedA = new D(job.startOwned ?? '0').plus(job.done);

@@ -9,7 +9,7 @@ import { D, matched, requireCurrent, requireOwned, requirePlan } from './guards.
 import { conflict, emptyEvidence, venues, type Ledger } from './ledger.ts';
 import { checkAssetFeed, makerState, MAX_MAKER_RECONNECTS, recheckMakerGroup, verifySettledReports, type PushFault } from './maker-state.ts';
 import { MarketMoved } from './maker-market.ts';
-import { canRepeatIdleRead, executionReason, logCheck, openReadCheck, partialReadRisk } from './open-retry.ts';
+import { activeOpenReadCheck, canRepeatIdleRead, executionReason, logCheck, openReadCheck, partialReadRisk } from './open-retry.ts';
 import { InvalidOpenProtection, type Market, type Quote } from './market.ts';
 import { intentSymbol, isLegacyVenue, legacyKoruSymbol, splitOpenPlan } from './pair.ts';
 import { canReconnect, privateFailureMessage } from './private-stream.ts';
@@ -276,8 +276,10 @@ async function readOrder(rt: Runtime, slot: Slot, identified?: (order: Order) =>
 
 class SupersededOpen extends Error {}
 class DrainBeforeHedge extends Error {}
+type ReadCheck = () => ReturnType<typeof openReadCheck>;
 interface DrainMark { floor: string; trades: number; settled: number }
 interface LiveDrain {
+  readCheck?: ReadCheck;
   inspectFallback(snapshot?: Account, error?: unknown): void;
   pushed?(): Order | undefined;
   cancel(id: string): void;
@@ -349,7 +351,7 @@ async function finishOrder(rt: Runtime, slot: Slot, cancelSent = false, live?: L
         // A missing detail endpoint need not strand a live maker. Only a full private
         // open-order identity is sufficient for DELETE, never for credit or settlement.
         const watch = watchEvidence(rt.book)!;
-        const snapshot = await rt.client().account(watch, openReadCheck(rt)).catch(cause => {
+        const snapshot = await rt.client().account(watch, live?.readCheck ? live.readCheck() : openReadCheck(rt)).catch(cause => {
           live?.inspectFallback(undefined, cause);
           return null;
         });
@@ -474,6 +476,7 @@ async function liveAccount(
   refresh?: (a: Account, assetsChanged?: boolean) => void,
   settled?: ReadonlyMap<string, SettledOrder>,
   requireAllSymbols = false,
+  readCheck: ReadCheck = () => openReadCheck(rt),
 ): Promise<Account> {
   const { book } = rt;
   const activeMaker = maker && book.state.job?.pending?.text === maker.text ? maker : null;
@@ -494,7 +497,7 @@ async function liveAccount(
   const feed = rt.link?.assetFeed;
   const beforeAssets = feed?.version;
   try {
-    a = await rt.client().account(watch, openReadCheck(rt));
+    a = await rt.client().account(watch, readCheck());
   } catch (error) {
     if (error instanceof TerminalOpenOrdersError) {
       if (requireAllSymbols && !completeOpenOrderList(error.openOrders)) throw conflict('专户挂单列表含其他合约，请核对委托');
@@ -537,6 +540,7 @@ async function liveAccountWithRetry(
   refresh?: (a: Account, debitStart?: number) => void,
   settled?: ReadonlyMap<string, SettledOrder>,
   beforeRead?: () => number | undefined,
+  readCheck?: ReadCheck,
 ): Promise<Account> {
   for (let i = 0; i < SETTLE_OPEN_ORDER_DELAYS.length; i++) {
     const wait = SETTLE_OPEN_ORDER_DELAYS[i];
@@ -547,7 +551,7 @@ async function liveAccountWithRetry(
     }
     const debitStart = beforeRead?.();
     try {
-      return await liveAccount(rt, maker, refresh ? a => refresh(a, debitStart) : undefined, settled);
+      return await liveAccount(rt, maker, refresh ? a => refresh(a, debitStart) : undefined, settled, false, readCheck);
     } catch (error) {
       if (error instanceof StaleSettledOpenOrderError) {
         if (last || rt.stopping()) throw conflict(STALE_OPEN_ORDER_ERROR);
@@ -623,6 +627,7 @@ async function confirmedAccount(
   beforeRead?: () => number | undefined,
   requireAllSymbols = false,
   recoverRead?: (error: ReadFailure) => Promise<Account>,
+  readCheck?: ReadCheck,
 ) {
   const positionDelays = [0, 150, 350] as const;
   let posAttempt = 0;
@@ -635,7 +640,7 @@ async function confirmedAccount(
     try {
       a = await liveAccount(rt, maker, check ? (acc, changed) => {
         inspection.result = check(acc, debitStart, changed);
-      } : undefined, settled, requireAllSymbols);
+      } : undefined, settled, requireAllSymbols, readCheck);
       // Stay inside this read loop. Position and open-order lag counters
       // must survive an intervening asset update.
       if (inspection.result === 'refresh-assets') continue;
@@ -743,6 +748,7 @@ export async function executeMaker(rt: Runtime, initialPrice: Pricing, initialGu
   let checking: PushFault | undefined;
   let deferredFailure: PushFault | undefined;
   const auditAssets = openRecovery && split && !!link;
+  const batchReadCheck: ReadCheck = () => activeOpenReadCheck(rt, job.id);
   function noteFailure(reason: string) {
     if (!checking && !fast?.pushFault) deferredFailure ??= { at: now(), reason };
   }
@@ -1068,7 +1074,7 @@ export async function executeMaker(rt: Runtime, initialPrice: Pricing, initialGu
         }
         throw recheckError;
       }
-    });
+    }, batchReadCheck);
     fast?.guard();
     if (refreshing) {
       requireRefresh();
@@ -1644,6 +1650,8 @@ export async function executeMaker(rt: Runtime, initialPrice: Pricing, initialGu
             return fast?.debitCount;
           },
           !!recovering,
+          undefined,
+          batchReadCheck,
         ).catch(error => {
           const partial = error instanceof ReadFailure && error.transient && readVeto(error);
           if (!auditAssets || !partial || !partial.onlyBalanceMissing || !partial.positions || Object.keys(partial.risks).length) throw error;
@@ -1920,6 +1928,7 @@ export async function executeMaker(rt: Runtime, initialPrice: Pricing, initialGu
           clearChase();
           const failures: unknown[] = [];
           final = await finishOrder(rt, 'pending', !!cancellation, {
+            readCheck: batchReadCheck,
             cancel: startCancel, inFlight: () => cancelInFlight, needsLookup, wait: waitForFill,
             inspectFallback(snapshot, error) {
               // A list can identify a live order for defensive cancellation.
@@ -2065,7 +2074,7 @@ export async function executeMaker(rt: Runtime, initialPrice: Pricing, initialGu
           const account = liveAccountWithRetry(rt, maker, (a, readStart) => {
             fast?.checkRest(a, readStart);
             raw = a;
-          }, settledInBatch, () => fast?.debitCount).then(a => {
+          }, settledInBatch, () => fast?.debitCount, batchReadCheck).then(a => {
             if (!interruptedRead && !observeAccount(a)) requireOwned(book.state, a, now());
             return a;
           });

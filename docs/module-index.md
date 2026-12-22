@@ -9,6 +9,7 @@
 | 任何页面（新模块页面、已有页面改版） | [docs/frontend.md](frontend.md)《页面开发规则》 |
 | 新模块接入、范围与决策 | [docs/plan.md](plan.md) |
 | 执行器语义 | [docs/executor.md](executor.md) |
+| CrossEx KORU 分批开仓暂停与停止收尾的多币种保证金审计 | [docs/crossex.md](crossex.md#koru-分批开仓暂停与停止收尾的多币种保证金审计2026-12-23r3) |
 | CrossEx 全部成交、近期成交和开仓成本中的对侧补齐 | [docs/crossex.md](crossex.md#koru-对侧补齐的历史配对2026-12-22r2) |
 | CrossEx 单腿平衡未实现盈亏校准（MWA 成本漂移只读校准与 fail-closed 降级） | [docs/crossex.md](crossex.md#crossex-单腿平衡未实现盈亏校准2026-12-22r2) |
 | CrossEx 分批开平仓自动恢复、先补齐后减仓的单腿处理、自动续跑授权与重启续跑 | [docs/crossex.md](crossex.md#crossex-分批开平仓自动恢复自动处理单腿与重启续跑2026-12-22r3) |

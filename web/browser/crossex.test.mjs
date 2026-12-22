@@ -96,8 +96,8 @@ async function tradingSite(t, leverage = { GATE: '25', BINANCE: '20', OKX: '12' 
         const mk = (leg, px) => ({
           ...quote(leg.venue, at),
           symbol: leg.symbol,
-          bid: px, ask: flags.wideSpread ? '10.5' : (Number(px) + 0.01).toFixed(2), mark: px,
-          bids: [[px, '100000']], asks: [[flags.wideSpread ? '10.5' : (Number(px) + 0.01).toFixed(2), '100000']],
+          bid: px, ask: flags.wideSpread ? '10.5' : flags.wideSpread === false ? (Number(px) + 0.01).toFixed(2) : px, mark: px,
+          bids: [[px, '100000']], asks: [[flags.wideSpread ? '10.5' : flags.wideSpread === false ? (Number(px) + 0.01).toFixed(2) : px, '100000']],
           rule: {
             min: '0.1', step: '0.1', minNotional: '5', tick: '0.01', maxLimit: '100000', maxMarket: '40000',
             defaultLeverage: '5', supportRpi: leg.venue === 'GATE', supportCross: leg.venue !== 'HYPERLIQUID',

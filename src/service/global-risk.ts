@@ -3,7 +3,9 @@
 // - 任一子源缺失或报错独立隔离并如实标记 dataQuality.partial / missingSources，绝不把缺失数据当成零风险（L228）
 // - 严禁返回凭据、原始账户 UID、私钥或未脱敏敏感路径
 import { redactClientAddresses, redactDiagnostic } from '../redact-diagnostic.ts';
-import type { GateMarginCacheItem } from './gate-margin-cache.ts';
+import { computeGateRiskPct, type GateMarginCacheItem } from './gate-margin-cache.ts';
+import { fxRateForCoin, isLegacyVenue, legacyKoruPair, legacyKoruSymbol, parsePairConfig, parseSymbolInfo } from '../crossex/pair.ts';
+import { matchedPairPositions } from '../crossex/guards.ts';
 import type { KillSwitchEvent } from './kill-switch.ts';
 
 export type RiskLevel = 'normal' | 'warn' | 'danger';
@@ -330,155 +332,155 @@ const UNHEDGED_WARN_USD = 25_000;
 const UNHEDGED_DANGER_USD = 100_000;
 
 function isFreshTimestamp(ts: number | null, now: number, maxAgeMs: number): boolean {
-  return ts !== null && ts <= now + 60_000 && now - ts <= maxAgeMs;
+  return ts !== null && ts <= now && now - ts <= maxAgeMs;
+}
+
+interface AssetPositionRow {
+  exchange: string;
+  scope: string | null;
+  position: JsonObj;
+  liveAt: number | null;
+}
+
+function assetPositionRows(raw: unknown, now: number, missing: string[]): AssetPositionRow[] {
+  if (!isObj(raw) || !Array.isArray(raw.exchanges)) return [];
+  const rows = new Map<string, AssetPositionRow>();
+  for (const ex of raw.exchanges.filter(isObj)) {
+    const exchange = strOrNull(ex.id) ?? 'exchange';
+    const accounts = Array.isArray(ex.accounts) ? ex.accounts.filter(isObj) : [];
+    for (const [index, acc] of accounts.entries()) {
+      if (acc.configured !== true) continue;
+      const scopes = Array.isArray(acc.scopes) ? acc.scopes.filter(isObj) : [];
+      for (const [scopeIndex, sc] of scopes.entries()) {
+        if (sc.status === 'unsupported' || sc.status === 'unconfigured') continue;
+        if (sc.status !== 'live' && sc.status !== 'stale') {
+          missing.push(sc.status === 'loading' ? '资产持仓未采集' : '资产持仓读取失败');
+          continue;
+        }
+        const fetchedAt = Date.parse(strOrNull(sc.fetchedAt) ?? '');
+        const live = sc.status === 'live' && fetchedAt <= now && now - fetchedAt < PORTFOLIO_STALE_MS;
+        if (!live) {
+          const time = Number.isFinite(fetchedAt) ? new Date(fetchedAt).toISOString() : '来源时间未知';
+          missing.push(`资产持仓陈旧（${time}）`);
+        }
+        const scope = strOrNull(sc.id);
+        const positions = Array.isArray(sc.positions) ? sc.positions.filter(isObj) : [];
+        for (const position of positions) {
+          const contract = strOrNull(position.instrumentId) ?? strOrNull(position.symbol);
+          if (!contract) continue;
+          // Only the local key includes the account. Never send it in source tags or diagnostics.
+          const key = JSON.stringify([exchange, strOrNull(acc.id) ?? index, scope ?? scopeIndex, contract, position.side]);
+          if (!rows.has(key) || live && rows.get(key)?.liveAt === null) {
+            rows.set(key, { exchange, scope, position, liveAt: live ? fetchedAt : null });
+          }
+        }
+      }
+    }
+  }
+  return [...rows.values()];
+}
+
+function crossExOwned(raw: JsonObj) {
+  const quantities: Record<string, string> = {};
+  const bySymbol = isObj(raw.ownedBySymbol) ? raw.ownedBySymbol : {};
+  for (const [symbol, value] of Object.entries(bySymbol)) {
+    if (parseSymbolInfo(symbol) && numOrNull(value) !== null) quantities[symbol] = String(value);
+  }
+  if (isObj(raw.owned)) {
+    for (const [venue, value] of Object.entries(raw.owned)) {
+      if (isLegacyVenue(venue) && numOrNull(value) !== null) quantities[legacyKoruSymbol(venue)] = String(value);
+    }
+  }
+  const legs = Object.entries(quantities).flatMap(([symbol, value]) => {
+    const qty = Number(value);
+    return qty === 0 ? [] : [{ ...parseSymbolInfo(symbol)!, qty }];
+  });
+  if (!legs.length) return { legs, residual: false };
+  // The service also checks fills for incomplete notional hedges. Older snapshots carry only quantities.
+  if (typeof raw.residualOwned === 'boolean') return { legs, residual: raw.residualOwned };
+  try {
+    const pair = raw.activePair ? parsePairConfig(raw.activePair)
+      : legacyKoruPair(legs.some(leg => leg.venue === 'OKX') ? 'OKX' : 'BINANCE');
+    return { legs, residual: !matchedPairPositions(quantities, pair) };
+  } catch {
+    return { legs, residual: true };
+  }
 }
 
 function resolveCrossExPrices(
-  raw: JsonObj,
-  job: JsonObj | null,
-  cachedAssetPositions: unknown,
-  now: number,
-): {
-  byVenue: Partial<Record<'GATE' | 'BINANCE' | 'OKX', number>>;
-  fallback: number | null;
-} {
-  const byVenue: Partial<Record<'GATE' | 'BINANCE' | 'OKX', number>> = {};
-  let fallback: number | null = null;
-  let fallbackAt = -Infinity;
-  const recordVenue = (venue: 'GATE' | 'BINANCE' | 'OKX', px: number | null, at: number) => {
-    if (px === null || px <= 0 || !Number.isFinite(px)) return;
-    if (byVenue[venue] === undefined) byVenue[venue] = px;
-    if (at >= fallbackAt) {
-      fallback = px;
-      fallbackAt = at;
-    }
+  raw: JsonObj, job: JsonObj | null, assets: AssetPositionRow[], now: number,
+  legs: ReturnType<typeof crossExOwned>['legs'],
+) {
+  const prices = new Map<string, { price: number; at: number }>();
+  const account = isObj(raw.account) ? raw.account : null;
+  const rates = isObj(raw.quoteRates) ? raw.quoteRates : account;
+  const ratesAt = numOrNull(rates?.at);
+  const assetPrices = isObj(rates?.assetPrices) && isFreshTimestamp(ratesAt, now, CROSSEX_PRICE_FRESH_MS)
+    ? rates.assetPrices as Record<string, string> : undefined;
+  const record = (venue: unknown, symbol: unknown, px: unknown, time: unknown) => {
+    const v = strOrNull(venue)?.toUpperCase();
+    const info = parseSymbolInfo(symbol ?? (isLegacyVenue(v) ? legacyKoruSymbol(v) : null));
+    const at = numOrNull(time);
+    const price = numOrNull(px);
+    if (!info || v !== info.venue || price === null || price <= 0 || at === null
+      || !isFreshTimestamp(at, now, CROSSEX_PRICE_FRESH_MS) || (prices.get(info.symbol)?.at ?? -Infinity) >= at) return;
+    const rate = numOrNull(fxRateForCoin(info.quote, assetPrices));
+    if (rate !== null && rate > 0) prices.set(info.symbol, { price: price * rate, at });
+  };
+  const positionPrice = (pos: JsonObj) => {
+    const mark = numOrNull(pos.markPrice);
+    if (mark !== null && mark > 0) return mark;
+    const qty = numOrNull(pos.qty) ?? numOrNull(pos.quantity) ?? numOrNull(pos.size);
+    const amount = numOrNull(pos.notional);
+    return qty && amount ? Math.abs(amount / qty) : null;
   };
 
-  // 1. 账户持仓详情（带新鲜 account.at）：仅提取参考单价，绝不用整户 notional 覆盖策略 owned 敞口（L205）
-  const account = isObj(raw.account) ? raw.account : null;
-  const accountAt = account ? numOrNull(account.at) : null;
-  if (account && isFreshTimestamp(accountAt, now, CROSSEX_PRICE_FRESH_MS)) {
-    const details = isObj(account.positionDetails) ? account.positionDetails : null;
-    if (details) {
-      for (const venue of ['GATE', 'BINANCE', 'OKX'] as const) {
-        const d = isObj(details[venue]) ? details[venue] : null;
-        if (!d) continue;
-        const notional = numOrNull(d.notional);
-        const qty = numOrNull(d.qty) ?? numOrNull(d.quantity) ?? numOrNull(d.size);
-        const derivedPx = notional !== null && qty !== null && Math.abs(qty) > 1e-9 && Math.abs(notional) > 0
-          ? Math.abs(notional) / Math.abs(qty)
-          : null;
-        const unitPx = numOrNull(d.markPrice) ?? derivedPx ?? numOrNull(d.entryPrice);
-        if (unitPx !== null && unitPx > 0) recordVenue(venue, unitPx, accountAt!);
+  // Extract only a price, never the whole shared account's position amount (L205).
+  if (account) {
+    if (isObj(account.positionDetailsBySymbol)) {
+      for (const [symbol, pos] of Object.entries(account.positionDetailsBySymbol)) {
+        if (isObj(pos)) record(parseSymbolInfo(symbol)?.venue, symbol, positionPrice(pos), account.at);
+      }
+    }
+    if (isObj(account.positionDetails)) {
+      for (const [venue, pos] of Object.entries(account.positionDetails)) {
+        if (isObj(pos)) record(venue, pos.symbol, positionPrice(pos), account.at);
       }
     }
   }
-
-  // 2. 盘口行情（若快照携带 market）
-  const market = isObj(raw.market) ? raw.market : null;
-  if (market) {
-    for (const qRaw of [market.gate, market.short]) {
-      if (!isObj(qRaw)) continue;
-      const vRaw = strOrNull(qRaw.venue)?.toUpperCase();
-      const venue = vRaw === 'GATE' || vRaw === 'BINANCE' || vRaw === 'OKX' ? vRaw : null;
-      const mark = numOrNull(qRaw.mark);
-      const markAt = numOrNull(qRaw.markAt) ?? numOrNull(qRaw.at);
-      if (venue && mark !== null && mark > 0 && isFreshTimestamp(markAt, now, CROSSEX_PRICE_FRESH_MS)) {
-        recordVenue(venue, mark, markAt!);
-        continue;
-      }
-      const qAt = numOrNull(qRaw.at);
-      const bid = numOrNull(qRaw.bid);
-      const ask = numOrNull(qRaw.ask);
-      const mid = bid !== null && ask !== null && bid > 0 && ask > 0
-        ? (bid + ask) / 2
-        : (bid !== null && bid > 0 ? bid : (ask !== null && ask > 0 ? ask : null));
-      if (venue && mid !== null && isFreshTimestamp(qAt, now, CROSSEX_PRICE_FRESH_MS)) {
-        recordVenue(venue, mid, qAt!);
-      }
+  if (isObj(raw.market)) {
+    for (const q of [raw.market.gate, raw.market.short]) {
+      if (!isObj(q)) continue;
+      record(q.venue, q.symbol, q.mark, q.markAt ?? q.at);
+      const bid = numOrNull(q.bid), ask = numOrNull(q.ask);
+      if (bid && bid > 0 && ask && ask > 0) record(q.venue, q.symbol, (bid + ask) / 2, q.at);
     }
   }
-
-  // 3. 任务近期订单 / 对冲均价 / 挂单参考价（均受新鲜度窗约束）
   if (job) {
-    const lastOrders = Array.isArray(job.lastOrders) ? job.lastOrders.filter(isObj) : [];
-    const sortedOrders = [...lastOrders].sort((a, b) => (numOrNull(b.at) ?? 0) - (numOrNull(a.at) ?? 0));
-    for (const ord of sortedOrders) {
-      const ordAt = numOrNull(ord.at);
-      if (!isFreshTimestamp(ordAt, now, CROSSEX_PRICE_FRESH_MS)) continue;
-      const px = numOrNull(ord.average) ?? numOrNull(ord.price);
-      if (px === null || px <= 0) continue;
-      const vRaw = strOrNull(ord.venue)?.toUpperCase();
-      if (vRaw === 'GATE' || vRaw === 'BINANCE' || vRaw === 'OKX') {
-        recordVenue(vRaw, px, ordAt!);
-      } else if (ordAt! >= fallbackAt) {
-        fallback = px;
-        fallbackAt = ordAt!;
-      }
+    if (Array.isArray(job.lastOrders)) {
+      for (const o of job.lastOrders.filter(isObj)) record(o.venue, o.symbol, o.average ?? o.price, o.at);
     }
-    const pendingHedge = isObj(job.pendingHedge) ? job.pendingHedge : null;
-    if (pendingHedge) {
-      const startedAt = numOrNull(pendingHedge.startedAt);
-      const avg = numOrNull(pendingHedge.gateAvgPrice);
-      if (avg !== null && avg > 0 && isFreshTimestamp(startedAt, now, CROSSEX_PRICE_FRESH_MS)) {
-        recordVenue('GATE', avg, startedAt!);
-      }
-    }
-    const jobUpdatedAt = numOrNull(job.updatedAt);
-    if (isFreshTimestamp(jobUpdatedAt, now, CROSSEX_PRICE_FRESH_MS)) {
-      for (const intent of [job.pending, job.ioc]) {
-        if (!isObj(intent)) continue;
-        const px = numOrNull(intent.price);
-        const vRaw = strOrNull(intent.venue)?.toUpperCase();
-        if (px !== null && px > 0 && (vRaw === 'GATE' || vRaw === 'BINANCE' || vRaw === 'OKX')) {
-          recordVenue(vRaw, px, jobUpdatedAt!);
-        }
-      }
+    if (isObj(job.pendingHedge)) record('GATE', undefined, job.pendingHedge.gateAvgPrice, job.pendingHedge.startedAt);
+    for (const o of [job.pending, job.ioc]) {
+      if (isObj(o)) record(o.venue, o.symbol, o.price, o.at);
     }
   }
 
-  // 4. 直接透传参考价（若提供且未超期）
-  const directPx = numOrNull(raw.referencePrice) ?? numOrNull(raw.markPrice);
-  const directAt = numOrNull(raw.referencePriceAt) ?? numOrNull(raw.markPriceAt) ?? numOrNull(raw.now);
-  if (directPx !== null && directPx > 0 && isFreshTimestamp(directAt, now, CROSSEX_PRICE_FRESH_MS) && directAt! >= fallbackAt) {
-    fallback = directPx;
-    fallbackAt = directAt!;
-  }
-
-  // 5. 同平台 live 资产持仓缓存中的 KORU 参考价兜底（0 外网请求）
-  if (fallback === null && isObj(cachedAssetPositions) && Array.isArray(cachedAssetPositions.exchanges)) {
-    for (const ex of cachedAssetPositions.exchanges.filter(isObj)) {
-      const accounts = Array.isArray(ex.accounts) ? ex.accounts.filter(isObj) : [];
-      for (const acc of accounts) {
-        if (acc.configured !== true) continue;
-        const scopes = Array.isArray(acc.scopes) ? acc.scopes.filter(isObj) : [];
-        for (const sc of scopes) {
-          if (sc.status !== 'live') continue;
-          const positions = Array.isArray(sc.positions) ? sc.positions.filter(isObj) : [];
-          for (const p of positions) {
-            const sym = strOrNull(p.symbol) ?? strOrNull(p.instrumentId);
-            if (!sym || normalizeSymbolBase(sym) !== 'KORU') continue;
-            const mark = numOrNull(p.markPrice);
-            if (mark !== null && mark > 0) {
-              fallback = mark;
-              break;
-            }
-            const notional = numOrNull(p.notional);
-            const qty = numOrNull(p.quantity) ?? numOrNull(p.size) ?? numOrNull(p.qty);
-            if (notional !== null && qty !== null && Math.abs(qty) > 1e-9 && Math.abs(notional) > 0) {
-              fallback = Math.abs(notional) / Math.abs(qty);
-              break;
-            }
-          }
-          if (fallback !== null) break;
-        }
-        if (fallback !== null) break;
-      }
-      if (fallback !== null) break;
+  // An external account may supply a matching live contract's price, never a different venue or quote.
+  for (const { exchange, position: p, liveAt } of assets) {
+    if (liveAt === null) continue;
+    const contract = (strOrNull(p.instrumentId) ?? strOrNull(p.symbol))?.toUpperCase().replace(/[-_/]/g, '');
+    for (const leg of legs) {
+      const name = leg.base + leg.quote;
+      if (leg.venue !== exchange.toUpperCase() || (contract !== name && contract !== name + 'SWAP')) continue;
+      if (p.priceCurrency && p.priceCurrency !== leg.quote) continue;
+      const size = numOrNull(p.contractSize);
+      if ((numOrNull(p.markPrice) ?? 0) <= 0 && (p.notionalCurrency && p.notionalCurrency !== leg.quote
+        || size !== null && size !== 1)) continue;
+      record(leg.venue, leg.symbol, positionPrice(p), liveAt);
     }
   }
-
-  return { byVenue, fallback };
+  return prices;
 }
 
 function safeSync<T>(fn: (() => T) | undefined, onError?: (err: string) => void): T | null {
@@ -563,9 +565,11 @@ function createExposureAccumulator() {
     totalGrossNotionalUsd: number;
     totalNetDeltaUsd: number;
     symbolExposures: SymbolExposureItem[];
+    level: RiskLevel;
   } => {
     let totalGross = 0;
     let totalNet = 0;
+    let exposureLevel: RiskLevel = 'normal';
     const items: SymbolExposureItem[] = [];
     for (const b of buckets.values()) {
       const longUsd = round2(b.longUsd);
@@ -579,10 +583,11 @@ function createExposureAccumulator() {
       const hedgeRatioPct = maxSide > 0 && minSide > 0 ? round2((minSide / maxSide) * 100) : null;
       // Manual legs stay in the net figure but do not raise the level: the level is for strategy residue.
       const manualNet = round2(b.manualLongUsd - b.manualShortUsd);
-      const strategyNet = Math.abs(net - manualNet);
+      const strategyNet = Math.abs(round2(net - manualNet));
       let level: RiskLevel = 'normal';
       if (strategyNet >= UNHEDGED_DANGER_USD) level = 'danger';
       else if (strategyNet >= UNHEDGED_WARN_USD) level = 'warn';
+      exposureLevel = worstLevel(exposureLevel, level);
       items.push({
         symbol: b.symbol,
         longNotionalUsd: longUsd,
@@ -600,6 +605,7 @@ function createExposureAccumulator() {
       totalGrossNotionalUsd: round2(totalGross),
       totalNetDeltaUsd: round2(totalNet),
       symbolExposures: items.slice(0, 30),
+      level: exposureLevel,
     };
   };
 
@@ -621,6 +627,18 @@ function classifyMarginLevel(
     return 'warn';
   }
   return 'normal';
+}
+
+function gatePoolSnapshot(native: VenueMarginItem, cache: VenueMarginItem): VenueMarginItem {
+  // Keep one coherent balance and its ratios. A stale poll cannot override a healthy fresh sample.
+  if (!native.error && !cache.error && !cache.permissionDenied && native.stale !== cache.stale) {
+    const fresh = native.stale ? cache : native;
+    if (fresh.marginUsagePct !== null || fresh.maintMarginRatePct !== null) return fresh;
+  }
+  if (native.level !== cache.level) return LEVEL_RANK[native.level] > LEVEL_RANK[cache.level] ? native : cache;
+  const peak = (item: VenueMarginItem) => Math.max(item.marginUsagePct ?? -1, item.maintMarginRatePct ?? -1);
+  if (peak(cache) !== peak(native)) return peak(cache) > peak(native) ? cache : native;
+  return (cache.maintMarginRatePct ?? -1) > (native.maintMarginRatePct ?? -1) ? cache : native;
 }
 
 function parseHealthFactor1e4(raw: unknown): number | null {
@@ -747,13 +765,11 @@ export async function collectGlobalRiskOverview(
     staleReason: null,
     error: null,
   };
-  let cachedAssetPositions: unknown = null;
+  let cachedAssetPositions: AssetPositionRow[] = [];
   if (collectors.asset) {
-    const posCall = collectors.asset.cachedOverviewPositions
-      ? collectors.asset.cachedOverviewPositions()
-      : collectors.asset.cachedPositions
-        ? collectors.asset.cachedPositions()
-        : Promise.resolve(null);
+    const asset = collectors.asset;
+    const posCall = Promise.resolve().then(() =>
+      asset.cachedOverviewPositions ? asset.cachedOverviewPositions() : asset.cachedPositions?.() ?? null);
     let ledgerRes: PromiseSettledResult<unknown>;
     let dailyRes: PromiseSettledResult<unknown>;
     let posRes: PromiseSettledResult<unknown>;
@@ -777,7 +793,8 @@ export async function collectGlobalRiskOverview(
         posCall,
       ]);
     }
-    if (posRes.status === 'fulfilled') cachedAssetPositions = posRes.value;
+    if (posRes.status === 'fulfilled') cachedAssetPositions = assetPositionRows(posRes.value, now, missingSources);
+    else missingSources.push('资产持仓缓存');
 
     if (ledgerRes.status === 'rejected') {
       const err = cleanText(ledgerRes.reason, 140) ?? '资产账本读取失败';
@@ -1002,11 +1019,14 @@ export async function collectGlobalRiskOverview(
       const initialMarginUsd = balData ? numOrNull(balData.initialMargin) : null;
       const maintMarginUsd = balData ? numOrNull(balData.maintMargin) : null;
       let marginUsagePct: number | null = null;
-      if (equityUsd !== null && equityUsd > 0) {
+      if (venue === 'gate' && initialMarginUsd !== null) {
+        marginUsagePct = computeGateRiskPct(initialMarginUsd, equityUsd, null);
+      } else if (equityUsd !== null && equityUsd > 0) {
         if (initialMarginUsd !== null) marginUsagePct = round2((initialMarginUsd / equityUsd) * 100);
         else if (availableUsd !== null) marginUsagePct = round2(Math.max(0, ((equityUsd - availableUsd) / equityUsd) * 100));
       }
-      const maintMarginRatePct = (equityUsd !== null && equityUsd > 0 && maintMarginUsd !== null)
+      const maintMarginRatePct = venue === 'gate' ? computeGateRiskPct(maintMarginUsd, equityUsd, null)
+        : (equityUsd !== null && equityUsd > 0 && maintMarginUsd !== null)
         ? round2((maintMarginUsd / equityUsd) * 100)
         : null;
 
@@ -1321,46 +1341,9 @@ export async function collectGlobalRiskOverview(
       const leverageBlocked = isObj(raw) && Boolean(strOrNull(raw.leverageBlocked));
       const jobInReview = jobStatus === 'review';
 
-      const ownedObj = isObj(raw) && isObj(raw.owned) ? raw.owned : null;
-      const ownedBySymbolObj = isObj(raw) && isObj(raw.ownedBySymbol) ? raw.ownedBySymbol : null;
-      const ownedLegs = (['GATE', 'BINANCE', 'OKX'] as const).map(venue => ({
-        venue,
-        venueKey: venue.toLowerCase(),
-        qty: ownedObj ? (numOrNull(ownedObj[venue]) ?? 0) : 0,
-      }));
-      const gateQty = ownedLegs[0]!.qty;
-      const bnQty = ownedLegs[1]!.qty;
-      const okxQty = ownedLegs[2]!.qty;
-      const nonZeroOwned = ownedLegs.filter(leg => Math.abs(leg.qty) > 1e-9);
-      const extraSymbolLegs: { symbol: string; base: string; venueKey: string; qty: number }[] = [];
-      if (ownedBySymbolObj) {
-        const legacySet = new Set(['GATE_FUTURE_KORU_USDT', 'BINANCE_FUTURE_KORU_USDT', 'OKX_FUTURE_KORU_USDT']);
-        for (const [sym, val] of Object.entries(ownedBySymbolObj)) {
-          if (legacySet.has(sym)) continue;
-          const q = numOrNull(val) ?? 0;
-          if (Math.abs(q) <= 1e-9) continue;
-          const parts = sym.split('_');
-          if (parts.length < 4) continue;
-          extraSymbolLegs.push({ symbol: sym, base: parts[2]!, venueKey: parts[0]!.toLowerCase(), qty: q });
-        }
-      }
-      const hasAnyOwned = nonZeroOwned.length > 0 || extraSymbolLegs.length > 0;
-      const activePairObj = isObj(raw) && isObj(raw.activePair) ? raw.activePair : null;
-      const pairLegASym = activePairObj && isObj(activePairObj.legA) && typeof activePairObj.legA.symbol === 'string' ? activePairObj.legA.symbol : '';
-      const pairLegBSym = activePairObj && isObj(activePairObj.legB) && typeof activePairObj.legB.symbol === 'string' ? activePairObj.legB.symbol : '';
-      const activePairSyms = new Set([pairLegASym, pairLegBSym].filter(Boolean));
-      const allLegsMatchNonLegacyPair = extraSymbolLegs.length > 0
-        && activePairSyms.size === 2
-        && nonZeroOwned.every(leg => activePairSyms.has(`${leg.venue}_FUTURE_KORU_USDT`))
-        && extraSymbolLegs.every(leg => activePairSyms.has(leg.symbol));
-      const hasResidualOwned = nonZeroOwned.length > 0 && !allLegsMatchNonLegacyPair && (
-        gateQty < -1e-9
-        || bnQty > 1e-9
-        || okxQty > 1e-9
-        || (Math.abs(bnQty) > 1e-9 && Math.abs(okxQty) > 1e-9)
-        || Math.abs(gateQty + bnQty + okxQty) > 1e-9
-      );
-      const nonRunningResidual = jobStatus !== 'running' && hasResidualOwned;
+      const owned = crossExOwned(isObj(raw) ? raw : {});
+      const hasAnyOwned = owned.legs.length > 0;
+      const nonRunningResidual = jobStatus !== 'running' && owned.residual;
 
       const rebObj = isObj(raw) && isObj(raw.rebalance) ? raw.rebalance : null;
       const rebPendingConflict = Boolean(rebObj && isObj(rebObj.pending) && rebObj.pending.conflict === true);
@@ -1390,38 +1373,18 @@ export async function collectGlobalRiskOverview(
         missingSources.push('CrossEx 跨所全仓');
       }
       if (isObj(raw) && hasAnyOwned) {
-        const prices = resolveCrossExPrices(raw, job, cachedAssetPositions, now);
+        const prices = resolveCrossExPrices(raw, job, cachedAssetPositions, now, owned.legs);
         let unpriced = false;
-        for (const leg of nonZeroOwned) {
-          const unitPx = prices.byVenue[leg.venue] ?? prices.fallback;
-          const notionalUsd = unitPx !== null ? Math.abs(leg.qty) * unitPx : null;
-          if (notionalUsd === null || !Number.isFinite(notionalUsd) || notionalUsd < 0.01) {
+        for (const leg of owned.legs) {
+          const unitPx = prices.get(leg.symbol)?.price;
+          const notionalUsd = unitPx ? Math.abs(leg.qty) * unitPx : null;
+          if (notionalUsd === null || !Number.isFinite(notionalUsd)) {
             unpriced = true;
             continue;
           }
-          const side: 'long' | 'short' = leg.qty > 0 ? 'long' : 'short';
-          // 使用独立的 gate-crossex:* 场所去重键，避免误去重用户独立 Binance / OKX 账户的 KORU 持仓
-          exposure.addLeg('KORU', side, notionalUsd, `crossex:${leg.venueKey}`, `gate-crossex:${leg.venueKey}`);
-        }
-        // 非 legacy KORU 合约按真实 base 资产独立归集敞口（防止 EWY 误计入 KORU）
-        for (const extra of extraSymbolLegs) {
-          let unitPx: number | null = null;
-          if (job && Array.isArray(job.lastOrders)) {
-            for (const o of job.lastOrders) {
-              if (isObj(o) && o.symbol === extra.symbol) {
-                const avg = numOrNull(o.average) ?? numOrNull(o.price);
-                if (avg !== null && avg > 0) { unitPx = avg; break; }
-              }
-            }
-          }
-          if (unitPx === null) {
-            unpriced = true;
-            continue;
-          }
-          const notionalUsd = Math.abs(extra.qty) * unitPx;
-          if (!Number.isFinite(notionalUsd) || notionalUsd < 0.01) continue;
-          const side: 'long' | 'short' = extra.qty > 0 ? 'long' : 'short';
-          exposure.addLeg(extra.base, side, notionalUsd, `crossex:${extra.venueKey}`, `gate-crossex:${extra.venueKey}:${extra.base}`);
+          // The CrossEx clearing pool is independent from users' direct exchange accounts.
+          const venue = leg.venue.toLowerCase();
+          exposure.addLeg(leg.base, leg.qty > 0 ? 'long' : 'short', notionalUsd, `crossex:${venue}`, `gate-crossex:${venue}`);
         }
         if (unpriced) missingSources.push('CrossEx 持仓参考价');
       }
@@ -1460,7 +1423,7 @@ export async function collectGlobalRiskOverview(
                 : pending > 0
                   ? '存在在途操作'
                   : hasAnyOwned
-                    ? `已配对持仓（${Math.abs(gateQty)} 股）`
+                    ? `已配对持仓（${owned.legs.length} 腿）`
                     : '空闲待命',
         canKillSwitch: true,
       });
@@ -1617,13 +1580,9 @@ export async function collectGlobalRiskOverview(
     const snap = safeSync(collectors.gateMargins);
     const items = snap && Array.isArray(snap.items) ? snap.items : [];
     if (items.length > 0) {
-      const hasNativeGate = venueMargins.some(m => m.venue === 'gate' && m.source === 'native-spread');
-      const nativeGateUidHash = hasNativeGate ? (safeSync(collectors.nativeGateUidHash) ?? null) : null;
+      const nativeGateIndex = venueMargins.findIndex(m => m.venue === 'gate' && m.source === 'native-spread');
+      const nativeGateUidHash = nativeGateIndex >= 0 ? safeSync(collectors.nativeGateUidHash) : null;
       for (const item of items) {
-        // 仅当 native-spread:gate 与 overview:gate 明确为同一 Gate UID 时跳过常规池避免重复；CrossEx 永远是独立清算池，严禁去重合并
-        if (item.venue === 'gate' && hasNativeGate && nativeGateUidHash !== null && item.uidHash !== null && item.uidHash === nativeGateUidHash) {
-          continue;
-        }
         const err = cleanText(item.error, 140);
         const hasValidData = item.equityUsd !== null || item.marginUsagePct !== null || item.maintMarginRatePct !== null;
         const level = classifyMarginLevel(
@@ -1633,7 +1592,7 @@ export async function collectGlobalRiskOverview(
           item.stale || (Boolean(err) && hasValidData),
           item.permissionDenied || !hasValidData ? err : null,
         );
-        venueMargins.push({
+        const row: VenueMarginItem = {
           venue: item.venue,
           source: item.source,
           equityUsd: item.equityUsd !== null ? round2(item.equityUsd) : null,
@@ -1650,7 +1609,12 @@ export async function collectGlobalRiskOverview(
           reuseSource: item.reuseSource,
           uidMasked: item.uidMasked,
           permissionDenied: item.permissionDenied,
-        });
+        };
+        if (item.venue === 'gate' && nativeGateUidHash && item.uidHash === nativeGateUidHash) {
+          venueMargins[nativeGateIndex] = gatePoolSnapshot(venueMargins[nativeGateIndex]!, row);
+        } else {
+          venueMargins.push(row);
+        }
         if (err || item.permissionDenied) {
           missingSources.push(item.venue === 'gate-crossex' ? 'Gate CrossEx 保证金' : 'Gate 保证金');
         }
@@ -1946,42 +1910,18 @@ export async function collectGlobalRiskOverview(
     }
   }
 
-  // ---- 13. 补充来自 asset.cachedPositions() 的非重复缓存持仓（0 外网请求） ----
-  if (isObj(cachedAssetPositions) && Array.isArray(cachedAssetPositions.exchanges)) {
-    for (const ex of cachedAssetPositions.exchanges.filter(isObj)) {
-      const exId = strOrNull(ex.id) ?? 'exchange';
-      const accounts = Array.isArray(ex.accounts) ? ex.accounts.filter(isObj) : [];
-      for (const acc of accounts) {
-        if (acc.configured !== true) continue;
-        const scopes = Array.isArray(acc.scopes) ? acc.scopes.filter(isObj) : [];
-        for (const sc of scopes) {
-          if (sc.status !== 'live' && sc.status !== 'stale') continue;
-          const scId = strOrNull(sc.id);
-          // Match Hyperliquid sub-scopes and Lighter RH against all canonical venue aliases used by native-spread and DEX modules.
-          const venueKey = exId === 'hyperliquid' && scId === 'xyz'
-            ? 'hl-xyz'
-            : exId === 'hyperliquid' && scId === 'io'
-              ? 'entropy'
-              : exId;
-          const dedupVenues = exId === 'hyperliquid' && scId === 'xyz'
-            ? ['hl-xyz', 'xyz']
-            : exId === 'hyperliquid' && scId === 'io'
-              ? ['entropy', 'hyperliquid']
-              : exId === 'rh-lighter'
-                ? ['rh-lighter', 'rh']
-                : [venueKey];
-          const positions = Array.isArray(sc.positions) ? sc.positions.filter(isObj) : [];
-          for (const p of positions) {
-            const sym = strOrNull(p.symbol) ?? strOrNull(p.instrumentId);
-            const side: 'long' | 'short' = p.side === 'short' ? 'short' : 'long';
-            const notional = numOrNull(p.notional);
-            if (!sym || notional === null) continue;
-            if (!dedupVenues.some(v => exposure.hasVenueSide(v, sym, side))) {
-              exposure.addLeg(sym, side, notional, `asset:${venueKey}`, venueKey);
-            }
-          }
-        }
-      }
+  // Asset rows already have account/scope/contract identity. Only strategies mark venue coverage.
+  for (const { exchange, scope, position } of cachedAssetPositions) {
+    const sym = strOrNull(position.symbol) ?? strOrNull(position.instrumentId);
+    const side = position.side === 'short' ? 'short' : 'long';
+    if (!sym) continue;
+    const aliases = exchange === 'hyperliquid' && scope === 'xyz'
+      ? ['hl-xyz', 'xyz']
+      : exchange === 'hyperliquid' && scope === 'io'
+        ? ['entropy', 'hyperliquid']
+        : exchange === 'rh-lighter' ? ['rh-lighter', 'rh'] : [exchange];
+    if (!aliases.some(v => exposure.hasVenueSide(v, sym, side))) {
+      exposure.addLeg(sym, side, numOrNull(position.notional), `asset:${aliases[0]}`);
     }
   }
 
@@ -2050,12 +1990,11 @@ export async function collectGlobalRiskOverview(
   }
 
   const finalizedExposure = exposure.finalize();
-  const exposureLevel = worstLevel(...finalizedExposure.symbolExposures.map(s => s.level));
   const marginLevel = worstLevel(...venueMargins.map(m => m.level));
   const defiLevel = worstLevel(...defiHealth.map(d => d.level));
   const dataQualityPartial = missingSources.length > 0;
   const riskLevel = worstLevel(
-    exposureLevel,
+    finalizedExposure.level,
     marginLevel,
     defiLevel,
     dataQualityPartial ? 'warn' : 'normal',

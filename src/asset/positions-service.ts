@@ -393,10 +393,11 @@ export function createPositionsService(options: PositionsServiceOptions = {}) {
   async function readSnapshot(database: DatabaseSource, unseal: Unseal, spec: { exchange?: PositionsExchangeId; pending?: Set<Promise<void>>; triggerRefresh: boolean; overview?: boolean }): Promise<HubPositions> {
     const { exchange, pending, triggerRefresh, overview } = spec;
     const file = database(); selectFile(file);
-    if (overview && !triggerRefresh && entries.size === 0) {
+    const allAccounts = sourceAccounts(file, variationalSession, credentialFallback);
+    // A cold configured scope must stay visible as loading. This projection never schedules a refresh.
+    if (overview && !triggerRefresh && entries.size === 0 && !allAccounts.some(a => a.row || a.sharedVar || a.reusedHl)) {
       return { schemaVersion: 1, generatedAt: new Date(now()).toISOString(), exchanges: [] };
     }
-    const allAccounts = sourceAccounts(file, variationalSession, credentialFallback);
     // Build eviction keep-set from every configured account so a single-exchange read never evicts sibling exchange caches.
     const keep = new Set<string>();
     for (const catalog of POSITIONS_CATALOG) {

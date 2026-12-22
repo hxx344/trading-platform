@@ -5,6 +5,10 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { test } from 'node:test';
+import { createPositionsService } from '../src/asset/positions-service.ts';
+import type { Quote } from '../src/crossex/market.ts';
+import { PAIR_PRESETS } from '../src/crossex/pair.ts';
+import type { Order, PairConfig } from '../src/crossex/types.ts';
 import { ContractError } from '../src/contracts.ts';
 import { DexOutcomeUnknown } from '../src/dex/ipc.ts';
 import { OrderRejected } from '../src/crossex/client.ts';
@@ -1356,6 +1360,327 @@ test('全局风险总览：模拟/观察模式下出现真实风险（MEV异常�
   assert.doesNotMatch(mevReservedCard?.summary ?? '', /0 笔未结清/);
 });
 
+const riskNow = Date.UTC(2026, 11, 18, 14);
+const riskAsset = {
+  ledger: async () => ({ imported: true, importedAt: new Date(riskNow).toISOString(), summary: { measures: { held: 1000 } } }),
+  dailyChanges: async () => ({}),
+};
+function assetScope(id: string, positions: unknown[]) {
+  return { id, status: 'live', fetchedAt: new Date(riskNow).toISOString(), positions };
+}
+function riskPositions(id: string, accounts: unknown[]) {
+  return { ...riskAsset, cachedPositions: async () => ({ exchanges: [{ id, accounts }] }) };
+}
+
+test('#249 总览按账户、清算范围、合约及方向汇总资产，重复事实只计一次', async () => {
+  const btc = { symbol: 'BTC', instrumentId: 'BTCUSDT', side: 'long', notional: 60_000 };
+  const usdc = { ...btc, instrumentId: 'BTCUSDC' };
+  const first = assetScope('linear-usdt', [btc, { ...btc }]);
+  const other = assetScope('linear-usdc', [usdc]);
+  const account = (id: string, ...scopes: unknown[]) => ({ id, configured: true, scopes });
+  for (const asset of [
+    riskPositions('aster', [account('private-1', first), account('private-2', first)]),
+    riskPositions('bybit', [account('private-1', first, other)]),
+    riskPositions('bybit', [account('private-1', assetScope('linear', [btc, usdc]))]),
+  ]) {
+    const overview = await collectGlobalRiskOverview({ asset, now: () => riskNow });
+    const { risk } = overview;
+    assert.equal(risk.totalGrossNotionalUsd, 120_000);
+    assert.equal(risk.totalNetDeltaUsd, 120_000);
+    assert.equal(risk.symbolExposures.length, 1);
+    assert.equal(risk.symbolExposures[0]?.longNotionalUsd, 120_000);
+    assert.equal(risk.symbolExposures[0]?.level, 'danger');
+    assert.equal(risk.level, 'danger');
+    assert.equal(overview.overallLevel, 'danger');
+    assert.doesNotMatch(JSON.stringify(overview), /private-/);
+  }
+  const { risk } = await collectGlobalRiskOverview({
+    now: () => riskNow,
+    asset: riskPositions('bybit', [account('private-1', assetScope('linear', [btc, { ...btc, side: 'short' }]))]),
+    nativeState: () => ({ portfolio: { unmatched: [{ ...btc, venue: 'bybit', manual: true }] } }),
+  });
+  assert.equal(risk.totalGrossNotionalUsd, 120_000);
+  assert.equal(risk.totalNetDeltaUsd, 0);
+  assert.equal(risk.symbolExposures[0]?.manualNetUsd, 60_000);
+});
+
+test('#250 总览独立处理持仓读取失败、冷缓存、陈旧、空仓及未配置源', async t => {
+  const now = () => riskNow;
+  const position = { symbol: 'BTCUSDT', side: 'long', notional: 1000 };
+  const live = assetScope('linear', [position]);
+  const cached = (scope: unknown, configured = true) => riskPositions('bybit', [{ configured, scopes: [scope] }]);
+  const failed = { status: 'error', error: 'private-raw-detail', positions: [] };
+  const fetchedAt = new Date(riskNow - 90_000).toISOString();
+  const cold = createPositionsService({
+    now, read: async () => assert.fail('总览不得刷新持仓'),
+    credentialFallback: {
+      gate: () => null, revision: () => '1',
+      hyperliquid: () => ({ revision: '1', walletAddress: '0x' + '1'.repeat(40), sourceId: 'hl', sourceLabel: 'HL' }),
+    },
+  });
+  t.after(() => cold.close());
+  const reject = () => { throw new Error('private-raw-detail'); };
+  for (const asset of [
+    { ...riskAsset, cachedOverviewPositions: async () => reject() },
+    { ...riskAsset, cachedPositions: reject },
+    { ...riskAsset, cachedOverviewPositions: () => cold.readCachedOverview(() => null, reject) },
+    cached(failed),
+  ]) {
+    const overview = await collectGlobalRiskOverview({ now, asset, nativeState: () => ({
+      portfolio: { unmatched: [{ symbol: 'ETH', venue: 'gate', side: 'long', notional: 500, manual: true }] },
+    }) });
+    assert.equal(overview.risk.totalGrossNotionalUsd, 500);
+    assert.equal(overview.risk.dataQuality.partial, true);
+    assert.match(overview.risk.dataQuality.note!, /资产持仓/);
+    assert.doesNotMatch(JSON.stringify(overview), /private-raw-detail/);
+    assert.equal(overview.risk.level, 'warn');
+    assert.equal(overview.overallLevel, 'warn');
+  }
+  for (const status of ['live', 'stale']) {
+    const overview = await collectGlobalRiskOverview({ now, asset: cached({ ...live, status, fetchedAt }) });
+    assert.equal(overview.risk.totalGrossNotionalUsd, 1000);
+    assert.ok(overview.risk.dataQuality.note?.includes(fetchedAt));
+    assert.equal(overview.overallLevel, 'warn');
+  }
+  for (const asset of [cached(assetScope('linear', [])), cached(failed, false)]) {
+    const overview = await collectGlobalRiskOverview({ now, asset });
+    assert.equal(overview.risk.totalGrossNotionalUsd, 0);
+    assert.equal(overview.risk.dataQuality.partial, false);
+    assert.equal(overview.overallLevel, 'normal');
+  }
+});
+
+test('#251 Gate 常规池正保证金与非正权益为 100%，同 UID 保留新鲜且风险更严的一行', async () => {
+  const uidHash = hashGateUid('12345678');
+  for (const equity of [0, -100, 10_000]) {
+    for (const used of [0, 500]) {
+      const nativeState = () => ({ portfolio: { accounts: [{
+        venue: 'gate', balance: { data: { equity, initialMargin: used, maintMargin: used / 5 }, receivedAt: riskNow },
+      }] } });
+      const usage = !used ? 0 : equity <= 0 ? 100 : 5;
+      const maint = !used ? 0 : equity <= 0 ? 100 : 1;
+      for (const mode of ['native', 'same', 'worse', 'stale']) {
+        const danger = mode === 'worse' || mode === 'stale';
+        const overview = await collectGlobalRiskOverview({
+          now: () => riskNow, nativeState, nativeGateUidHash: () => uidHash,
+          gateMargins: mode === 'native' ? undefined : () => ({ items: [{
+            venue: 'gate', source: 'crossex', uidHash, uidMasked: null, accountMode: 'unified-multi', reuseSource: 'crossex',
+            equityUsd: danger ? 0 : 10_000, initialMarginUsd: danger ? 500 : 0, maintMarginUsd: danger ? 100 : 0,
+            marginUsagePct: danger ? 100 : 0, maintMarginRatePct: danger ? 100 : 0,
+            updatedAt: riskNow - (mode === 'stale' ? 100_000 : 1000), availableUsd: 0,
+            stale: mode === 'stale', error: null, permissionDenied: false,
+          }] }),
+        });
+        const [row] = overview.risk.venueMargins;
+        assert.equal(overview.risk.venueMargins.length, 1);
+        assert.equal(row!.marginUsagePct, mode === 'worse' ? 100 : usage);
+        assert.equal(row!.maintMarginRatePct, mode === 'worse' ? 100 : maint);
+        assert.equal(row!.level, mode === 'worse' || usage === 100 ? 'danger' : 'normal');
+        assert.equal(row!.level, overview.risk.level);
+        assert.equal(row!.level, overview.overallLevel);
+        assert.equal(row!.stale, false);
+        assert.equal('uidHash' in row!, false);
+      }
+    }
+  }
+});
+
+test('#252 前 30 项以外仍定级，手动仓不触发或抵消策略风险', async () => {
+  const manual = Array.from({ length: 30 }, (_, i) =>
+    ({ symbol: 'M' + i, venue: 'gate', side: 'long', notional: 150_000, manual: true }));
+  const overview = (symbol: string, notional: number) => collectGlobalRiskOverview({
+    now: () => riskNow,
+    nativeState: () => ({ portfolio: { unmatched: manual } }),
+    asset: riskPositions('bybit', [{ configured: true, scopes: [assetScope('linear', [{ symbol, notional, side: 'short' }])] }]),
+  });
+  for (const [amount, level] of [[0, 'normal'], [24_999.99, 'normal'], [25_000, 'warn'], [100_000, 'danger'],
+    [120_000, 'danger'], [160_000, 'danger']] as const) {
+    const { risk, overallLevel } = await overview('BTC', amount);
+    assert.equal(risk.symbolExposures.length, 30);
+    assert.equal(risk.symbolExposures.some(item => item.symbol === 'BTC'), amount > 150_000);
+    assert.equal(risk.totalGrossNotionalUsd, 4_500_000 + amount);
+    assert.equal(risk.totalNetDeltaUsd, 4_500_000 - amount);
+    assert.equal(risk.level, level);
+    assert.equal(overallLevel, level);
+  }
+  const { risk } = await overview('M0', 150_000);
+  assert.equal(risk.symbolExposures.at(-1)?.netDeltaUsd, 0);
+  assert.equal(risk.symbolExposures.at(-1)?.level, 'danger');
+  assert.equal(risk.level, 'danger');
+});
+
+const btcRiskPair: PairConfig = {
+  id: 'btc', ratioMode: 'qty', ratio: '1',
+  legA: { venue: 'GATE', symbol: 'GATE_FUTURE_BTC_USDT', side: 'LONG' },
+  legB: { venue: 'BINANCE', symbol: 'BINANCE_FUTURE_BTC_USDT', side: 'SHORT' },
+};
+
+async function openRiskPair(t: import('node:test').TestContext, pair: PairConfig, secondFill?: string) {
+  const tmp = makeTempDir();
+  let clock = riskNow;
+  const orders = new Map<string, Order>();
+  const a = pair.legA.symbol, b = pair.legB.symbol;
+  const positions = { [a]: '0', [b]: '0' };
+  const sameVenue = pair.legA.venue === pair.legB.venue;
+  const qty = sameVenue ? '30' : '10';
+  const price = (symbol: string) => symbol === a ? '100' : sameVenue ? '50' : '102';
+  const quote = ({ venue, symbol }: PairConfig['legA']): Quote => {
+    const mark = price(symbol), bid = (Number(mark) - 0.01).toFixed(2), ask = (Number(mark) + 0.01).toFixed(2);
+    return {
+      venue, symbol, quoteCoin: 'USDT', at: clock, mark, markAt: clock, bid, ask,
+      bids: [[bid, '5000']], asks: [[ask, '5000']], funding: '0', nextFunding: clock + 3600_000,
+      capacity: null, capacityAt: clock, capacityError: null, error: null, ruleAt: clock,
+      rule: {
+        min: '0.1', minNotional: '5', step: '0.1', maxLimit: '10000', maxMarket: '5000', tick: '0.01',
+        defaultLeverage: '10', supportRpi: true, supportCross: true,
+        tiers: [{ min: '0', max: '1000000', leverage: '20', maintenance: '0.02', deduction: '0' }],
+      },
+    };
+  };
+  const read = async () => ({ gate: quote(pair.legA), short: quote(pair.legB) });
+  const open = () => openCrossEx({
+    dir: tmp.dir, now: () => clock, assertWriter() {}, pause: async ms => { clock += ms; },
+    holdLocks: async () => ({ release() {} }),
+    market: { read, readPair: read, isBookCurrent: () => true },
+    clientFactory: (_creds, _fetch, guard) => ({
+      async account() {
+        return {
+          uid: '1001', at: clock, positions: { GATE: '0', BINANCE: sameVenue ? positions[a]! : '0', OKX: '0' },
+          positionsBySymbol: { ...positions }, leverage: { GATE: '20', BINANCE: '20', OKX: '20' },
+          leverageBySymbol: { [a]: '20', [b]: '20' }, risks: {}, assetPrices: { USDT: '1' },
+          openOrders: [], available: '400000', equity: '500000', initialMargin: '0', maintenanceMargin: '0',
+          openBlocked: null, positionVersion: 'p1',
+        };
+      },
+      async history() { return { orders: [...orders.values()], trades: [] }; },
+      async place(intent) {
+        guard?.();
+        const symbol = intent.symbol!, id = String(orders.size + 1);
+        const filled = symbol === b && secondFill !== undefined ? secondFill : intent.qty;
+        const status = filled === intent.qty ? 'FILLED' : 'CANCELLED';
+        positions[symbol] = String(Number(positions[symbol]) + Number(filled) * (intent.side === 'BUY' ? 1 : -1));
+        orders.set(intent.text, { ...intent, id, at: clock, terminal: true, filled, average: filled === '0' ? null : price(symbol), status });
+        return id;
+      },
+      async lookup(intent) { return orders.get(intent.text) ?? null; },
+      async proveMissing() {}, async setLeverage() {},
+    }),
+  });
+  let svc = open();
+  const cockpit = openCockpit({ dir: tmp.dir, log() {}, now: () => clock, crossEx: () => svc });
+  t.after(() => { cockpit.close(); svc.close(); tmp.cleanup(); });
+  await svc.command('setup', {
+    requestId: 'risk-setup', confirm: true, bindingVersion: (await svc.state('BINANCE')).bindingVersion,
+    credentials: { key: 'k'.repeat(24), secret: 's'.repeat(40) },
+  }, 'tester');
+  const preview = await svc.preview({
+    pair, action: 'open', mode: 'fok', short: 'BINANCE', qty, slice: qty, intervalSec: 60,
+    spreadBps: '0', slippageBps: '20', capital: '100000', gateLeverage: '20', shortLeverage: '20',
+    legALeverage: '20', legBLeverage: '20', feeBps: '5', dividend: '0',
+  }, 'tester');
+  const { jobId } = await svc.command('start', { requestId: 'risk-start', confirm: true, previewId: preview.previewId, mode: 'fok' }, 'tester');
+  await svc.tick();
+  assert.equal(orders.size, 2, svc.readonlyState().job?.message);
+  const control = (action: string) => svc.command('control', { action, jobId, requestId: 'risk-' + action, confirm: true }, 'tester');
+  return {
+    state: () => svc.readonlyState(),
+    overview() { clock += 1100; return cockpit.views.overview(new AbortController().signal); },
+    stop: () => control('stop'),
+    async restart() { svc.close(); svc = open(); await svc.state('BINANCE', 'tester', { pair }); },
+    async handoff() { positions[a] = positions[b] = '0'; clock += 11_000; await control('handoff'); },
+  };
+}
+
+test('#261 CrossEx 同 Binance 组合通过实际 readonlyState 接线按完整合约及时间选价', async t => {
+  const pair = PAIR_PRESETS.find(p => p.id === 'bn-koru-bn-ewy-3x')!;
+  const ctx = await openRiskPair(t, pair);
+  const state = ctx.state();
+  assert.equal(state.job?.status, 'completed');
+  assert.equal(state.ownedBySymbol?.[pair.legA.symbol], '-30');
+  assert.equal(state.ownedBySymbol?.[pair.legB.symbol], '180');
+  const check = (view: Awaited<ReturnType<typeof ctx.overview>>) => {
+    assert.equal(view.risk.symbolExposures.find(s => s.symbol === 'KORU')?.shortNotionalUsd, 3000);
+    assert.equal(view.risk.symbolExposures.find(s => s.symbol === 'EWY')?.longNotionalUsd, 9000);
+    assert.equal(view.risk.totalGrossNotionalUsd, 12_000);
+    assert.equal(view.risk.totalNetDeltaUsd, 6000);
+    assert.equal(view.strategies.find(s => s.key === 'crossex')?.attentionCount, 0);
+  };
+  check(await ctx.overview());
+  const orders = state.job!.lastOrders;
+  const now = state.now;
+  const fromOrders = (lastOrders: unknown[]) => collectGlobalRiskOverview({
+    now: () => now, crossExState: () => ({ ...state, job: { ...state.job, lastOrders } }),
+  });
+  const [ewy, koru] = orders;
+  assert.equal(ewy?.symbol, pair.legB.symbol);
+  check(await fromOrders([{ ...koru, at: now }, { ...ewy, at: now - 1000 }, { ...koru, at: now - 2000, average: '1' }]));
+  for (const wrong of [
+    { ...koru, at: now - 31 * 60_000 }, { ...koru, symbol: 'BINANCE_FUTURE_KORU_USDC' },
+    { ...koru, venue: 'GATE', symbol: 'GATE_FUTURE_KORU_USDT' }, { ...koru, venue: 'GATE' },
+  ]) {
+    const view = await fromOrders([ewy, wrong]);
+    assert.equal(view.risk.totalGrossNotionalUsd, 9000);
+    assert.ok(view.risk.dataQuality.missingSources.includes('CrossEx 持仓参考价'));
+  }
+});
+
+test('#262 CrossEx 非 KORU 首腿成交后第二腿零成交、部分成交及完整成交，停止、重启与外部全平交接', async t => {
+  for (const second of ['0', '4', '10']) {
+    const ctx = await openRiskPair(t, btcRiskPair, second);
+    const full = second === '10';
+    assert.equal(ctx.state().job?.status, full ? 'completed' : 'review');
+    assert.equal(ctx.state().job?.pending, null, ctx.state().job?.message);
+    assert.ok(!ctx.state().inBatch && !ctx.state().job?.ioc, ctx.state().job?.message);
+    if (!full) {
+      await ctx.stop();
+      assert.equal(ctx.state().job?.status, 'stopped');
+    }
+    const strategy = async () => (await ctx.overview()).strategies.find(s => s.key === 'crossex')!;
+    for (const restart of [false, true]) {
+      if (restart) await ctx.restart();
+      const row = await strategy();
+      assert.equal(row.attentionCount, full ? 0 : 1, row.summary);
+      if (!full) {
+        assert.equal(row.state, 'attention');
+        assert.match(row.summary, /残腿/);
+      }
+    }
+    await ctx.handoff();
+    assert.equal((await strategy()).attentionCount, 0);
+  }
+});
+
+test('#261/#262 总览按报价币折算，精确判断停止后的配比、方向与清零', async () => {
+  const a = 'GATE_FUTURE_BTC_USDC', b = 'BINANCE_FUTURE_BTC_USDT';
+  const pair = { ...btcRiskPair, legA: { ...btcRiskPair.legA, symbol: a }, ratio: '2' };
+  const overview = (qtyB: string, at: number, price?: string) => collectGlobalRiskOverview({
+    now: () => riskNow,
+    crossExState: () => ({
+      configured: true, ownedBySymbol: { [a]: '10', [b]: qtyB }, activePair: pair,
+      quoteRates: { at, assetPrices: { USDC: price } },
+      job: {
+        status: 'stopped', lastOrders: [
+          { venue: 'GATE', symbol: a, at: riskNow, average: '100' },
+          { venue: 'GATE', symbol: 'GATE_FUTURE_BTC_USDT', at: riskNow, average: '800' },
+          { venue: 'BINANCE', symbol: b, at: riskNow, average: '50' },
+        ],
+      },
+    }),
+  });
+  const balanced = await overview('-20', riskNow, '0.95');
+  assert.equal(balanced.risk.totalGrossNotionalUsd, 1950);
+  assert.equal(balanced.risk.totalNetDeltaUsd, -50);
+  assert.equal(balanced.strategySummary.attentionTotal, 0);
+  for (const q of ['-10', '20', '0']) {
+    const view = await overview(q, riskNow, '1');
+    assert.equal(view.strategySummary.attentionTotal, 1);
+  }
+  for (const view of [await overview('-20', riskNow), await overview('-20', riskNow - 31 * 60_000, '1')]) {
+    assert.equal(view.risk.totalGrossNotionalUsd, 1000);
+    assert.ok(view.risk.dataQuality.missingSources.includes('CrossEx 持仓参考价'));
+  }
+});
+
 test('全局风险总览：资产账本 hyperliquid xyz/io 与策略侧 hl-xyz/hyperliquid/entropy 真实结构去重，未覆盖仓位正常补入', async () => {
   const now = Date.UTC(2026, 11, 18, 13, 0, 0);
   const overview = await collectGlobalRiskOverview({
@@ -1386,6 +1711,7 @@ test('全局风险总览：资产账本 hyperliquid xyz/io 与策略侧 hl-xyz/h
               {
                 id: 'xyz',
                 status: 'live',
+                fetchedAt: new Date(now).toISOString(),
                 positions: [
                   { symbol: 'xyz:NVDA', side: 'short', notional: 40_000 },
                   { symbol: 'xyz:META', side: 'long', notional: 15_000 },
@@ -1394,6 +1720,7 @@ test('全局风险总览：资产账本 hyperliquid xyz/io 与策略侧 hl-xyz/h
               {
                 id: 'io',
                 status: 'live',
+                fetchedAt: new Date(now).toISOString(),
                 positions: [
                   { symbol: 'io:TSLA', side: 'long', notional: 20_000 },
                   { symbol: 'io:AAPL', side: 'short', notional: 10_000 },
@@ -2490,6 +2817,7 @@ test('审计回归[#51 P1-6 & #77 P1-3]：CrossEx 异常/在途/残腿/持仓敞
             configured: true,
             scopes: [{
               status: 'live',
+              fetchedAt: new Date(now).toISOString(),
               positions: [
                 { symbol: 'KORUUSDT', side: 'long', size: 100, markPrice: 50, notional: 5_000 },
               ],
@@ -2622,6 +2950,7 @@ test('审计回归[#51 P1-6 & #77 P1-3]：CrossEx 异常/在途/残腿/持仓敞
             configured: true,
             scopes: [{
               status: 'live',
+              fetchedAt: new Date(now).toISOString(),
               positions: [
                 { symbol: 'KORUUSDT', side: 'long', quantity: '100', markPrice: null, notional: '5000' },
               ],
@@ -2635,6 +2964,7 @@ test('审计回归[#51 P1-6 & #77 P1-3]：CrossEx 异常/在途/残腿/持仓敞
       ledgerBlocked: false,
       job: null,
       owned: { GATE: '10', BINANCE: '-10', OKX: '0' },
+      market: { gate: { venue: 'GATE', mark: '50', markAt: now } },
     }),
   });
   const qtyKoru = ovPosQty.risk.symbolExposures.find(s => s.symbol === 'KORU')!;

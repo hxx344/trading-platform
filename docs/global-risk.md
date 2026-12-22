@@ -7,6 +7,14 @@
 
 ---
 
+## 总览只读聚合修正（R2，#249–#252、#261、#262）
+
+- 资产补充按账户、清算范围、合约与方向识别独立仓位。已配置的持仓缓存拒绝、未采集、失败或陈旧时，总览标出缺口。保留的旧值带来源时间，健康空仓与未配置不告警。
+- Gate 常规池正保证金且权益非正时按 100% 危险显示。同 UID 去重保留更严的有效风险，CrossEx 清算池独立。全量标的先定级再展示净额前 30 项，手动仓继续只计入金额。
+- CrossEx 仅用同场所、同完整合约且时效可核实的价格估算归属。非 USDT 报价缺少有效换算价时报缺价。停止后按组合方向、配比和实际剩余归属提示残腿，配平或核实清零后解除。
+- 范围限 `src/service/global-risk.ts`、`src/asset/positions-service.ts` 和 `src/crossex/service.ts` 的本地只读投影、`test/global-risk.test.ts`。不新增外网请求，不改变交易执行、账本、凭据、急停与页面接口。离线验证缺源、重复、陈旧、非正权益、截断、同所异合约及停机重启。
+- 回滚到 `v0.358.0` 时无需迁移数据。旧版可能低估多账户敞口、漏报残腿与缺失，回滚后应同时核对资产、策略页和交易所仓位。
+
 ## 1. R3 变更前四项对齐
 
 ### 1.1 要改变的用户可见行为
@@ -121,7 +129,7 @@
    - `token-regime`、`funding-arb`、`cap-yt`、`monitor`、`fundingbook`、`mev`、`exdiv-arb`、`apyx-exec`、`apyx-flash-loop`、`native-spread`、`oil`/`hynix`/`goldoil`、`oil/rules`、`legs/executor` 均新增或复用总览专用轻量只读方法（`overviewStatus()` / `overviewState()` / `overviewView()` / `recentJobStatuses()`），跳过历史 K 线回算、全量候选池扫描、secp256k1 签名验证与逐条 N+1 任务查库。
 2. **资产快照与最新单日变动合并（单事务）**：
    - `src/asset/daily-changes.ts` 提供 `readLatestDailyChange()`，仅读取窗口内最新有效快照与前一日基准并精确复用 `assetMeasures`（与 `readDailyChanges().days[0]` 数值完全一致），避免全量解析 90 天快照、现金流和持仓归因；并修复 `global-risk.ts` 此前用 `days.at(-1)` 在倒序数组中误取最旧一日的缺陷。
-   - `src/asset/store.ts` 提供 `overviewSnapshot()`（同一次只读快照事务合并账本与最新单日变动，按 `PRAGMA data_version`、本进程写序号与北京时间日期失效）及 `cachedOverviewPositions()`（零缓存 O(1) 返回、跳过周期历史查库）。
+   - `src/asset/store.ts` 提供 `overviewSnapshot()`（同一次只读快照事务合并账本与最新单日变动，按 `PRAGMA data_version`、本进程写序号与北京时间日期失效）及 `cachedOverviewPositions()`（冷缓存核对本地配置，跳过周期历史查库）。
 3. **L205 / 告警 / 急停只读热路径零写盘**：
    - `L205Arbiter.snapshot()` 移除同步 `DELETE` 过期预留写盘（所有读 SQL 均按 `expires_at > ?` 过滤，写路径照常懒清理），零活跃预留时短路 N+1 `SUM` 查询，跳过总览不需要的账号列表构造，缓存 `accountRefOf()` 哈希与 `l205-wiring.ts` 预编译语句。
    - `alert-policy.ts` 缓存未确认高危告警计数与列表（写入与 `PRAGMA data_version` 变化时立即失效）；`kill-switch.ts` 内存维护近期历史并按 `PRAGMA data_version` 懒同步。

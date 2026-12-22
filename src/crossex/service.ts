@@ -11,7 +11,7 @@ import { createCatalog, type CatalogQuery } from './catalog.ts';
 import { readCredentials, saveCredentials, validateCredentials } from './credentials.ts';
 import { absentAfter, conflictHandoffAfter, executeAcceptedBalance, executeBatch, executeHedgeTick, inferPendingHedge, markRestart, reconcile, transition, verifyHandoff, verifyHandoffConflict, verifyMissing, verifyLeverage, verifyReconcile, verifyResolveConflict, type Runtime } from './execution.ts';
 import { privateReads, rememberEvidence, watchEvidence } from './evidence.ts';
-import { computePairPricing, estimatePairBatchUsd, pickTierForNotional, reconcileGenericPending } from './generic-exec.ts';
+import { computePairPricing, estimatePairBatchUsd, isPairCleanlyMatched, pickTierForNotional, reconcileGenericPending } from './generic-exec.ts';
 import { active, D, isFlat, matched, matchedPairPositions, parseBalanceStrategy, parsePlan, parseShort, parseSlippageBps, requireBalanceReady, requireCurrent, requireLeverageReady, requireOwned, requirePlan, requireTradingPair, residualInfo } from './guards.ts';
 import { analyzeCrossExHistory, historyRowKey, type HistoryAnalysis } from './history.ts';
 import { historyRepairBatches } from './history-repairs.ts';
@@ -227,6 +227,8 @@ export interface CrossExLocalSnapshot {
   readonly owned: State['owned'];
   readonly ownedBySymbol?: Record<string, string>;
   readonly activePair?: PairConfig;
+  readonly residualOwned?: boolean;
+  readonly quoteRates?: { at: number; assetPrices: Record<string, string> };
   readonly dividendPosition?: Job['plan'];
   readonly rebalance?: State['rebalance'];
   readonly job: State['job'];
@@ -2073,6 +2075,16 @@ export function openCrossEx({ dividendDesk, dir, assertWriter, now = Date.now, m
   /** Pure synchronous local state snapshot for read-only tokens and daily reports (0 external HTTP calls). */
   function readonlyState(): CrossExLocalSnapshot {
     const s = book.state, evidence = book.evidence;
+    const activePair = !s.activePair && !active(s) && !new D(s.owned.OKX).isZero() ? legacyKoruPair('OKX') : currentActivePair();
+    const ownedBySymbol = ownedSymbolMap(s.owned, s.ownedBySymbol);
+    const quotes = new Set(Object.keys(ownedBySymbol).filter(sym => !new D(ownedBySymbol[sym]!).isZero()).map(quoteCoinOf));
+    const prices = latestAccountCache?.account.assetPrices;
+    const needsRates = prices && [...quotes].some(coin => coin && prices[coin] !== undefined && (coin !== 'USDT' || prices[coin] !== '1'));
+    const cached = needsRates ? latestAccount()?.account : null;
+    const quoteRates = cached?.assetPrices ? {
+      at: cached.at,
+      assetPrices: Object.fromEntries(Object.entries(cached.assetPrices).filter(([coin]) => quotes.has(coin))),
+    } : undefined;
     const isBlocked = blocked();
     const lockMissing = Boolean(s.binding) && (!held || held.uid !== s.binding!.uid);
     const leverageBlocked = isBlocked
@@ -2106,8 +2118,10 @@ export function openCrossEx({ dividendDesk, dir, assertWriter, now = Date.now, m
       iocPositive: Boolean(book.iocEvidence?.pendingPositive),
       iocConflict: Boolean(book.iocEvidence?.pendingConflict),
       owned: s.owned,
-      ownedBySymbol: ownedSymbolMap(s.owned, s.ownedBySymbol),
-      activePair: currentActivePair(),
+      ownedBySymbol,
+      activePair,
+      residualOwned: !isPairCleanlyMatched(s, activePair),
+      quoteRates,
       ...(dividendPosition(s) ? { dividendPosition: dividendPosition(s) } : {}),
       rebalance: buildRebalanceView(s.rebalance, null),
       job: s.job,

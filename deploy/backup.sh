@@ -1103,11 +1103,16 @@ resolve_gid() {
   fi
 }
 
+stamp_taken() {
+  local target="$BACKUP_DIR/tp-backup-$1.tar.gz"
+  [[ -e "$target" || -L "$target" || -e "$target.sha256" || -L "$target.sha256" ]]
+}
 if [[ -n "$STAMP_OVERRIDE" ]]; then
   stamp=$STAMP_OVERRIDE
+  if stamp_taken "$stamp"; then fail "备份时间戳已占用：$stamp"; fi
 else
   stamp=$(date -u +%Y%m%dT%H%M%SZ)
-  while [[ -e "$BACKUP_DIR/tp-backup-$stamp.tar.gz" || -e "$BACKUP_DIR/tp-backup-$stamp.tar.gz.sha256" ]]; do
+  while stamp_taken "$stamp"; do
     sleep 1
     stamp=$(date -u +%Y%m%dT%H%M%SZ)
   done
@@ -1332,13 +1337,23 @@ pack_result=$(run_as_root_py pack-archive "$work_dir/stage" "$backup_id" "$archi
   rm -f -- "$archive_tmp" "$sha_tmp" 2>/dev/null || true
   fail '打包备份归档失败'
 }
-# 先落盘 .sha256 再落盘 .tar.gz，若中途失败一并清理目标文件，防止残留无校验孤儿 .tar.gz 挤占保留配额
-if ! mv -Tf -- "$sha_tmp" "$final_sha" || ! mv -Tf -- "$archive_tmp" "$final_archive" || ! sync "$BACKUP_DIR"; then
-  rm -f -- "$archive_tmp" "$sha_tmp" "$final_archive" "$final_sha" 2>/dev/null || true
-  fail '原子落盘备份归档失败'
+# 同目录不覆盖移动。部分 mv -n 遇到重名会成功返回但保留源文件。
+publish_new() {
+  mv -Tn -- "$1" "$2" && [[ ! -e "$1" ]]
+}
+if ! publish_new "$sha_tmp" "$final_sha"; then
+  fail '发布备份校验文件失败'
+fi
+sha_tmp=''
+if ! publish_new "$archive_tmp" "$final_archive"; then
+  rm -f -- "$final_sha" 2>/dev/null || true
+  fail '发布备份归档失败'
 fi
 archive_tmp=''
-sha_tmp=''
+if ! sync "$BACKUP_DIR"; then
+  rm -f -- "$final_archive" "$final_sha" 2>/dev/null || true
+  fail '同步备份目录失败'
+fi
 
 rotate_result=$(run_as_root_py rotate-backups "$BACKUP_DIR" "$BACKUP_KEEP") || fail '本地备份保留轮换失败'
 sync "$BACKUP_DIR" || true

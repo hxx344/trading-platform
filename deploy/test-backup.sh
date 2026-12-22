@@ -138,6 +138,40 @@ touch "$tmp/wal-stop"
 wait "$wal_pid"
 wal_pid=''
 
+# #260 显式重名在发布前拒绝，新目标失败只回收本次已发布的文件。
+publish_bin="$tmp/publish-bin"
+mkdir "$publish_bin"
+cp "$archive1" "$tmp/original.tar.gz"
+cp "$archive1.sha256" "$tmp/original.sha256"
+cat >"$publish_bin/mv" <<'STUB'
+#!/usr/bin/env bash
+case "${!#}" in
+  *.tar.gz.sha256) step=sha ;;
+  *.tar.gz) step=archive ;;
+  *) step=other ;;
+esac
+if [[ "$step" == "$TP_TEST_FAIL_PUBLISH" ]]; then exit 1; fi
+exec /usr/bin/mv "$@"
+STUB
+cat >"$publish_bin/sync" <<'STUB'
+#!/usr/bin/env bash
+if [[ "$TP_TEST_FAIL_PUBLISH" == sync ]]; then exit 1; fi
+exec /usr/bin/sync "$@"
+STUB
+chmod 700 "$publish_bin/mv" "$publish_bin/sync"
+failed_stamp=20261218T010011Z
+failed_archive="$backup_dir/tp-backup-$failed_stamp.tar.gz"
+for fault in sha archive sync; do
+  TP_TEST_FAIL_PUBLISH="$fault" PATH="$publish_bin:$PATH" run_backup --stamp "$stamp1" --keep 1 && status=0 || status=$?
+  check "原备份重名先于 $fault 失败且不受损" '[[ $status -ne 0 ]] && grep -q "备份时间戳已占用" "$tmp/out" && cmp "$tmp/original.tar.gz" "$archive1" && cmp "$tmp/original.sha256" "$archive1.sha256"'
+  TP_TEST_FAIL_PUBLISH="$fault" PATH="$publish_bin:$PATH" run_backup --stamp "$failed_stamp" --keep 1 && status=0 || status=$?
+  check "新备份 $fault 失败无孤儿且不轮换" '[[ $status -ne 0 && ! -e "$failed_archive" && ! -e "$failed_archive.sha256" ]] && grep -Eq "(发布备份校验文件|发布备份归档|同步备份目录)失败" "$tmp/out" && cmp "$tmp/original.tar.gz" "$archive1" && cmp "$tmp/original.sha256" "$archive1.sha256"'
+done
+ln -s -- missing "$failed_archive.sha256"
+run_backup --stamp "$failed_stamp" && status=0 || status=$?
+check '只有悬空摘要也保留旧目标' '[[ $status -ne 0 && -L "$failed_archive.sha256" && ! -e "$failed_archive" ]] && grep -q "备份时间戳已占用" "$tmp/out"'
+rm -- "$failed_archive.sha256"
+
 # 2. --dry-run and --drill verify WAL consistency, L207 exclusion, and secret preservation
 run_restore --dry-run "$archive1" && status=0 || status=$?
 check '--dry-run 只读核验通过且输出正式恢复指引' '[[ $status -eq 0 ]] && grep -q "校验通过（dry-run" "$tmp/out" && grep -q "受控生产恢复指引" "$tmp/out"'

@@ -13,6 +13,7 @@ export function CapYtSettlementPanel({ data, ready, now, salePct }: {
   const pending = Math.max(0, ...wallets.map(w => w.interestPendingBlocks ?? 0));
   const finalizedAt = wallets.find(w => w.interestFinalizedAt != null)?.interestFinalizedAt;
   const verified = wallets.some(w => w.interestSource === 'pendle');
+  const hasMatch = (data.saleBasis?.matchedValue ?? s?.matchedCap ?? 0) > 0;
   const notes: string[] = [];
   if (s) {
     if (s.missingCosts) notes.push(`${s.missingCosts} 个钱包缺少原始投入`);
@@ -25,10 +26,10 @@ export function CapYtSettlementPanel({ data, ready, now, salePct }: {
     if (s.cash && hedge.positions.some(h => h.source === 'manual' || !h.id.startsWith('asset:binance:') || h.symbol !== 'CAPUSDT')) {
       notes.push('其他合约和手动空单仅计锁价，历史收支仅含 Binance CAPUSDT');
     }
-    if (!s.confirmedCap) notes.push('暂无官方已分配 CAP');
+    if (!(data.saleBasis?.confirmed ?? s.confirmedCap)) notes.push('暂无官方已分配 CAP');
     if (s.matchedCap === null) notes.push(hedge.positions.some(h => h.markDependentQty)
       ? '空单含随标记价变化的折算数量，暂停锁价核算' : '等待空单持仓更新');
-    else if (s.matchedCap === 0 && s.confirmedCap) notes.push('当前没有空单可配对');
+    else if (!hasMatch && s.matchedCap === 0 && s.confirmedCap) notes.push('当前没有空单可配对');
     else if (s.matchedValueUsd === null) notes.push('部分空单缺少开仓价');
     if (s.excessShortCap) notes.push(`超额空单 ${fmtCapQty(s.excessShortCap, 4)} CAP 未计入锁定，仍有价格风险`);
   }
@@ -61,7 +62,7 @@ export function CapYtSettlementPanel({ data, ready, now, salePct }: {
       <h3 className="capyt-hold-title">持有 YT 至到期 · 按当前已分配量</h3>
       <dl className="capyt-kv-grid capyt-settlement num" aria-label="持有 YT 至到期">
         <div>
-          <dt>{s.matchedCap === 0 && s.lockedPnlUsd !== null ? '已清仓净收支' : '锁定净盈亏'}</dt>
+          <dt>{!hasMatch && s.matchedCap === 0 && s.lockedPnlUsd !== null ? '已清仓净收支' : '锁定净盈亏'}</dt>
           <dd><strong className={s.lockedPnlUsd === null ? '' : s.lockedPnlUsd >= 0 ? 'capyt-pos' : 'capyt-neg'}>{fmtSignedUsd(s.lockedPnlUsd)}</strong></dd>
         </div>
         <div><dt>已分配 CAP 净成本价</dt><dd>{fmtUsd(s.costPerCapUsd, 6)}</dd></div>
@@ -70,7 +71,7 @@ export function CapYtSettlementPanel({ data, ready, now, salePct }: {
         <div><dt>累计已领 YT 底息{overrides ? ` · ${overrides} 户补录` : verified ? ' · Pendle 回执' : ' · 链上'}</dt><dd>{fmtUsd(s.claimedYieldUsd)}</dd></div>
         <div><dt>扣除底息与空单净收入后投入</dt><dd>{fmtUsd(s.netCostUsd)}</dd></div>
         <div><dt>已配对 / 官方已分配 CAP</dt><dd>{fmtCapQty(s.matchedCap, 2)} / {fmtCapQty(s.confirmedCap, 2)}</dd></div>
-        <div><dt>配对金额 / 空单均价</dt><dd>{fmtUsd(s.matchedValueUsd)} / {fmtPriceUsd(s.matchedValueUsd != null && s.matchedCap ? hedge.weightedEntryPriceUsd : null, 6)}</dd></div>
+        <div><dt>配对金额 / 空单均价</dt><dd>{fmtUsd(s.matchedValueUsd)} / {fmtPriceUsd(s.matchedValueUsd != null && hasMatch ? hedge.weightedEntryPriceUsd : null, 6)}</dd></div>
         {s.cash !== undefined && <>
           <div><dt>已结算资金费</dt><dd>{fmtSignedUsd(s.cash?.fundingUsd ?? null)}</dd></div>
           <div><dt>成交手续费</dt><dd>{fmtSignedUsd(s.cash?.feesUsd ?? null)}</dd></div>

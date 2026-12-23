@@ -342,6 +342,9 @@ test('现在卖出只用官方已分配量与配对入场金额，扣全额剩�
   s.saleBasis.matchedValue = .00097;
   close(calc().locked, .00097 - v.remaining);
   s.settlement.matchedCap = 0;
+  s.saleBasis.matchedValue = .00001 * .0982256234567;
+  close(calc().locked, s.saleBasis.matchedValue - v.remaining);
+  s.saleBasis.matchedValue = 0;
   assert.equal(calc().locked, null);
   assert.equal(calc().cost, v.cost);
   s.saleBasis.confirmed = 0;

@@ -45,7 +45,7 @@ export function currentSale(data: CapYtSnapshotView, now: number, salePct: strin
     && (!s.cash || capYtFreshAt(s.cash.at, now, CAP_YT_CASH_MAX_AGE_MS));
   const remaining = valid && basis.adjusted !== null ? basis.adjusted - proceeds : null;
   const cost = remaining !== null && positive(basis.confirmed) ? remaining / basis.confirmed : null;
-  const locked = remaining !== null && positive(s.matchedCap) && s.matchedValueUsd !== null && positive(basis.matchedValue)
+  const locked = remaining !== null && s.matchedCap !== null && s.matchedValueUsd !== null && positive(basis.matchedValue)
     ? basis.matchedValue - remaining : null;
   return { proceeds, remaining, cost, locked, loss, price };
 }

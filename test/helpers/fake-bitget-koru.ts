@@ -443,6 +443,7 @@ export function createFakeBitgetKoruHarness(initialNow = Date.parse('2026-12-24T
       if (p === '/fapi/v1/exchangeInfo') {
         const symbols = (['KORUUSDT', 'SKHYNIXUSDT', 'SKHYUSDT'] as const).map(symbol => ({
           symbol,
+          status: 'TRADING',
           filters: [
             { filterType: 'PRICE_FILTER', tickSize: '0.01' },
             { filterType: 'LOT_SIZE', stepSize: '0.01', minQty: '0.01', maxQty: '100000' },
@@ -590,6 +591,7 @@ export function createFakeBitgetKoruHarness(initialNow = Date.parse('2026-12-24T
         const ov = behavior.okxContractSpec?.[instId];
         const row: Record<string, unknown> = {
           instId,
+          state: 'live',
           lotSz: ov?.lotSz ?? '0.01',
           minSz: ov?.minSz ?? '0.01',
           tickSz: '0.01',

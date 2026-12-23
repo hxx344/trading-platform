@@ -7,10 +7,11 @@ export const money = (n: number) => Math.round(n * 100) / 100;
 export const sideSign = (venue: Venue, sym: Symbol) => (venue === 'bitget') === (sym === KORU_SYMBOL) ? 1 : -1;
 export const taker = (cfg: Config, venue: Venue) => cfg.fees[`${venue}TakerBps`] / 10_000;
 
-export const tradable = (state?: string | null) => !state || ['normal', 'TRADING', 'live'].includes(state);
+export const tradable = (venue: Venue, state?: string | null) =>
+  state === ({ bitget: 'normal', binance: 'TRADING', okx: 'live' })[venue];
 
 export function available(leg: Leg | null, cfg: Config, now: number): leg is Leg {
-  return !!leg && tradable(leg.tradingState) && !leg.error && leg.effectiveBookAt != null && leg.effectiveBookAt <= now
+  return !!leg && tradable(leg.venue, leg.tradingState) && !leg.error && leg.effectiveBookAt != null && leg.effectiveBookAt <= now
     && now - leg.effectiveBookAt < cfg.maxBookAgeMs && !!leg.spec
     && Number(leg.bestBid) > 0 && Number(leg.bestAsk) >= Number(leg.bestBid);
 }
@@ -40,7 +41,8 @@ export function carry(positions: { leg: Leg; signed: number }[], now: number, un
     const { nextFundingTime: next, fundingIntervalHours: hours, fundingRate: rate } = leg;
     if (!next || next <= now || !Number.isSafeInteger(next)) return null;
     if (next > until) continue;
-    const price = Number(leg.markPrice) || referencePriceOfLeg(leg);
+    const price = leg.markPrice == null || leg.markPrice === '' ? referencePriceOfLeg(leg) : Number(leg.markPrice);
+    if (!price || !Number.isFinite(price) || price <= 0) return null;
     if (rate == null || !Number.isFinite(rate) || !price || !hours || hours < 1 || hours > 24 || !Number.isInteger(hours)) return null;
     for (let at = next; at <= until; at += hours * 3_600_000) {
       const row = periods.get(at) ?? { at, cost: 0, projected: false, legs: [] };
@@ -93,7 +95,7 @@ export function entryQuote(cfg: Config, market: Market, target: number, now: num
   const net = funding !== null && gross !== null ? gross - entry - exit - fees - funding : null;
   const quote: EntryQuote = {
     targetUsd: aligned.koruNotionalUsd, shares, until, gross, prices,
-    entry: money(entry), exit: money(exit), funding, periods: periods ?? [], fees: money(fees), takerFees: money(takerFees),
+    entry: money(entry), entryBp: entry / grossBase * 10_000, exit: money(exit), funding, periods: periods ?? [], fees: money(fees), takerFees: money(takerFees),
     net: net === null ? null : money(net),
     conservative: net === null ? null : money(net + fees - takerFees),
     maxEntryBp: net === null ? null : (net + entry) / grossBase * 10_000,

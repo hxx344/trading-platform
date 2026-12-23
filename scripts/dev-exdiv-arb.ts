@@ -340,6 +340,7 @@ function createDevBitgetKoruEngine(): BitgetKoruEngine {
       tierSource: 'fallback',
       bookSourceTs: ts,
       bookReceivedAt: updatedAt,
+      tradingState: { bitget: 'normal', binance: 'TRADING', okx: 'live' }[venue],
       effectiveBookAt: ts,
       error: null,
     };

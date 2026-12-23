@@ -11,6 +11,7 @@ export interface EntryQuote {
   until: number;
   gross: number | null;
   entry: number;
+  entryBp: number;
   exit: number;
   funding: number | null;
   periods: CarryPeriod[];
@@ -32,6 +33,7 @@ export interface DeskPlan {
   issue: string | null;
   quote: EntryQuote | null;
   maximum: number | null;
+  maximumInput: number | null;
   stress: { k: number; h: number; bg: number; ct: number }[];
   worst: number | null;
   drop: number;
@@ -45,6 +47,7 @@ export interface VenueEvent {
   warning: boolean;
 }
 export interface Portfolio {
+  expiresAt: number;
   rows: { venue: string; account: string; symbol: string; qty: number; avg: number | null;
     mid: number | null; pnl: number | null; exitPnl: number | null }[];
   realized: number;

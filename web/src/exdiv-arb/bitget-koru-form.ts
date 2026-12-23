@@ -1124,7 +1124,7 @@ export function parseConfigDraft(
     ['maxSlippageBps', parseFinite(draft.maxSlippageBps, '最大滑点（bp）', 1, 500)],
     ['maxChaseAttempts', parseFinite(draft.maxChaseAttempts, '最大追价次数', 0, 50)],
     ['chaseWaitMs', parseFinite(draft.chaseWaitMs, '追价等待（ms）', 100, 30_000)],
-    ['sliceIntervalSec', parseFinite(draft.sliceIntervalSec, '批间冷却（秒）', 0, 300)],
+    ['sliceIntervalSec', parseFinite(draft.sliceIntervalSec, '批间冷却（秒）', 0, 3600)],
     ['maxSpreadBps', parseFinite(draft.maxSpreadBps, '最大盘口价差（bp）', 1, 500)],
     ['maxBookAgeMs', parseFinite(draft.maxBookAgeMs, '最大盘口时效（ms）', 500, 60_000)],
     ['bitgetMakerBps', parseFinite(draft.bitgetMakerBps, 'Bitget Maker 费率（bp）', -10, 50)],
@@ -1148,6 +1148,7 @@ export function parseConfigDraft(
     values[key] = res.value;
   }
 
+  if (values.sliceIntervalSec > 0 && values.sliceIntervalSec < 0.1) return { error: '批间冷却须为 0 或 0.1 至 3600 秒' };
   let dividendTermsPayload: ConfigSavePayload['dividendTerms'];
   if (opts.includeDividendTerms !== false) {
     const validatedTerms = validateDividendTermsDraft(draft.dividendTerms, { requireConfirmable: false });

@@ -653,20 +653,29 @@ async function settleOriginal(
     const readFills = (ordId: string) => phase(sig => client.readOrderFills(account.credentials, { symbol, ordId }, sig, mode));
 
     let detail: RemoteOrderDetailInfo | null;
+    const acceptedMaker = knownExternalQty === null && order.orderType === 'post_only' && order.acceptedAt != null;
+    let canceled = false;
+    const cancelOnce = async () => {
+      if (canceled) return;
+      canceled = true;
+      await cancel();
+    };
     try {
+      // 抢先核原号。短时查无可等索引，查询异常或持续查无必须按已受理原号撤余后复查。
       try {
-        // 立即核原号，已成无需空等。刚受理时索引可能滞后，回退到原查询时点。
         detail = await query();
-        if (!detail && makerWaitMs && !stopSignal?.aborted) {
-          await sleepAbortable(Math.max(0, deadline - performance.now()), stopSignal);
-          detail = await query();
-        }
       } catch (err) {
-        // 急停时首查失败也按原号撤余。交易所号丢失时使用落盘的客户端号，撤余回执不作成交结论。
-        if (stopSignal?.aborted) await cancel();
-        throw err;
+        if (!acceptedMaker && !stopSignal?.aborted) throw err;
+        detail = null;
+        await cancelOnce();
       }
-      if (detail === null && stopSignal?.aborted) await cancel();
+      if (!detail && makerWaitMs && !canceled && !stopSignal?.aborted) {
+        await sleepAbortable(Math.max(0, deadline - performance.now()), stopSignal);
+      }
+      if (!detail && (acceptedMaker || stopSignal?.aborted)) {
+        await cancelOnce();
+        detail = await query();
+      }
     } catch (err) {
       return unresolved(`核单查询失败（已清零查无计数）：${sanitizeErrorText(err)}`);
     }
@@ -721,12 +730,16 @@ async function settleOriginal(
     }
 
     // 只撤一次。每次查到的累计成交先以未决状态持久化，再等待网络，避免撤余或重启抹掉下界。
-    for (let attempt = 0; ; attempt++) {
+    for (let attempt = 0, early = 0; ; ) {
       order.consecutiveMisses = 0;
       order.acceptedAt ??= deps.now();
       try {
         validateOriginal(order, detail, account);
       } catch (err) {
+        // 冲突详情不能替换受理时的原号。
+        if (acceptedMaker && !canceled) {
+          try { await cancelOnce(); } catch (cancelError) { return unresolved(sanitizeErrorText(cancelError)); }
+        }
         return unresolved(sanitizeErrorText(err));
       }
       order.remoteOrdId = detail.ordId;
@@ -738,10 +751,23 @@ async function settleOriginal(
       if (detail.terminal) break;
       if (attempt === 4 || signal.aborted) return unresolved('原单撤余后仍未核清终态', 'still_working');
       try {
-        if (attempt === 0) {
-          if (isZero(order.filledQty)) await sleepAbortable(Math.max(0, deadline - performance.now()), stopSignal);
-          await cancel();
+        if (!canceled) {
+          // 仅对零成交挂单增加两次有界复查。成交后立即核余，撤后查单次数独立计数。
+          const pause = early === 0 ? 150 : 400;
+          if (acceptedMaker && early < 2 && isZero(order.filledQty)
+            && deadline - performance.now() > pause + 200 && !stopSignal?.aborted) {
+            early++;
+            await sleepAbortable(pause, stopSignal);
+            if (!stopSignal?.aborted) {
+              const next = await query().catch(() => null);
+              if (next) { detail = next; continue; }
+            }
+          } else if (isZero(order.filledQty)) {
+            await sleepAbortable(Math.max(0, deadline - performance.now()), stopSignal);
+          }
+          await cancelOnce();
         } else await sleepAbortable(50, signal);
+        attempt++;
         detail = await query();
       } catch (err) {
         return unresolved(`撤余后查单失败：${sanitizeErrorText(err)}`);

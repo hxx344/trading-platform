@@ -550,7 +550,9 @@ export function detectFundingTrap(
       hasUnknownInterval = true;
     }
     if (costBps > maxCycleCostBps) maxCycleCostBps = costBps;
-    if (leg.nextFundingTime !== null) {
+    if (leg.nextFundingTime === null || !Number.isSafeInteger(leg.nextFundingTime) || leg.nextFundingTime <= nowMs) {
+      hasUnknownInterval = true;
+    } else {
       byTime.set(leg.nextFundingTime, (byTime.get(leg.nextFundingTime) ?? 0) + costBps);
       if (nearestSettlementMs === null || leg.nextFundingTime < nearestSettlementMs) {
         nearestSettlementMs = leg.nextFundingTime;
@@ -583,6 +585,7 @@ export function detectFundingTrap(
     };
   }
 
+  if (hasUnknownInterval) nearestSettlementMs = null;
   const checkMs = nearestSettlementMs ?? nowMs;
   const dt = new Date(checkMs);
   const utcMonth = dt.getUTCMonth() + 1;

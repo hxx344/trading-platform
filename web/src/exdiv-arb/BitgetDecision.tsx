@@ -84,10 +84,10 @@ export function Scenario({ plan }: { plan: DeskPlan }) {
           <Metric label="净收益 / 本金回报" value={signed(q?.net)} tone={q?.net} hint={formatPct(q?.roi)} />
           <Metric label="全 Taker 净收益" value={signed(q?.conservative)} tone={q?.conservative} hint={'往返费 ' + usd(q?.takerFees)} />
           <Metric label="盈亏平衡派息率" value={formatPct(q?.breakEvenPct, 3)} hint={'预计毛息 ' + usd(q?.gross)} />
-          <Metric label="入场成本上限" value={formatBps(q?.maxEntryBp)} hint={'当前 ' + usd(q?.entry)} />
+          <Metric label="入场成本上限" value={formatBps(q?.maxEntryBp)} hint={'当前 ' + formatBps(q?.entryBp) + ' · ' + usd(q?.entry)} />
         </div>
         <small>退出成本 {usd(q?.exit)}　混合费 {usd(q?.fees)}　资金费支出 {signed(q?.funding)}</small>
-        <small className="muted">两所按同股数逐档取价。假设退出时跨所中价收敛，保留当前反向深度成本。混合费用按 KORU 吃单、海力士挂单，负支出为收入。</small>
+        <small className="muted">两所按同股数逐档取价。假设退出时跨所中价收敛，保留当前反向深度成本。混合费用按 KORU 吃单、海力士挂单，负支出为收入。资金费缺标记价时采用盘口中价。</small>
         {q && <details><summary>参考成交均价及逐期资金费 · 至 {formatTimeUtc8(q.until)}</summary>
           <div className="exdiv-table-wrap"><table className="data exdiv-table"><thead><tr><th>合约</th><th>股数</th><th>入场</th><th>反向</th></tr></thead>
             <tbody>{q.prices.map(p => <tr key={p.leg}><td>{p.leg}</td><td>{p.buy ? '+' : '−'}{p.qty}</td><td>{formatUsdPrice(p.open)}</td><td>{formatUsdPrice(p.close)}</td></tr>)}</tbody></table></div>
@@ -112,7 +112,7 @@ export function Scenario({ plan }: { plan: DeskPlan }) {
 
 export function Positions({ desk, now, blocked }: { desk: DeskView; now: number; blocked: boolean }) {
   const p = desk.portfolio, s = desk.statement;
-  const fresh = !blocked && now < desk.plan.expiresAt;
+  const fresh = !blocked && now < p.expiresAt;
   return <section className="panel" id="bk-settlement" data-testid="bg-settlement">
     <div className="panel-heading"><div className="exdiv-bg-panel-head"><h2>持仓与退出测算</h2>
       <small className="muted">当前绑定账户 · 本模块累计 · USDT</small></div></div>

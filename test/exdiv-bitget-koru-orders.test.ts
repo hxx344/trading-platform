@@ -174,7 +174,12 @@ test('reconcile cancels a still-working original order and settles only the fina
   const f = fixture(t);
   f.h.behavior.placeMode = () => ({ fillQty: '3', stayLive: true });
   f.h.behavior.queryMode = () => 'error_500';
+  let cancels = 0;
+  // 首查与及时撤余都失败，重核仍须按原号撤掉滞留单。
+  f.mock.fetch = async (url, init) => url.includes('/cancel-order') && ++cancels === 1
+    ? Response.json({ code: '50001' }, { status: 500 }) : f.h.fetch(url, init);
   assert.equal((await f.execute()).status, 'uncertain');
+  assert.equal(cancels, 1);
   assert.equal(f.h.orders[0]!.status, 'partially_filled');
   f.h.behavior.queryMode = undefined;
   assert.equal((await f.reconcile()).status, 'settled');
@@ -187,6 +192,8 @@ test('reconcile never discards accepted evidence without a venue ID or with a co
   for (const noId of [true, false]) {
     const f = fixture(t);
     f.mock.fetch = async (url, init) => {
+      // 查无后原号撤余也没有补回交易所号，验证仅持有客户端号的恢复路径。
+      if (url.includes('/cancel-order')) return Response.json({ code: '50001' }, { status: 500 });
       const response = await f.h.fetch(url, init);
       if (!noId || !url.includes('/place-order')) return response;
       return Response.json({ code: '00000', data: { clientOid: f.h.orders[0]!.clOrdId } });

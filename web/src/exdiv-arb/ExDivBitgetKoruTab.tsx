@@ -62,6 +62,8 @@ export function ExDivBitgetKoruTab({ onExpired }: { onExpired: () => void }) {
   }
 
   const { config, market, risk, exposure, activeJob, recentJobs } = state;
+  const staleQuote = market.stale || pollBlocked || !market.refreshedAt || vm.clock - market.refreshedAt >= config.maxBookAgeMs
+    || market.legs.some(l => !l.effectiveBookAt || vm.clock - l.effectiveBookAt >= config.maxBookAgeMs);
   const lag = lagGuardView(risk, config);
   const trap = normalizeFundingTrap(market.fundingTrap);
   const draft = vm.configDraft;
@@ -306,8 +308,8 @@ export function ExDivBitgetKoruTab({ onExpired }: { onExpired: () => void }) {
         <div className="panel-heading">
           <div className="exdiv-bg-panel-head">
             <h2>实时三所盘口、资金费与档位 IM/MM 对比</h2>
-            <span className={`exdiv-pill ${market.stale ? 'warn' : 'ok'}`}>
-              {market.stale ? '行情陈旧' : '实时快照'} · {formatTimeUtc8(market.refreshedAt)}
+            <span className={`exdiv-pill ${staleQuote ? 'warn' : 'ok'}`}>
+              {staleQuote ? '行情陈旧' : '实时快照'} · {formatTimeUtc8(market.refreshedAt)}
             </span>
           </div>
         </div>

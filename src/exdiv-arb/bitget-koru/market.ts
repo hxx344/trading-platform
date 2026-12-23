@@ -245,6 +245,8 @@ export function createBitgetKoruMarket(options: BitgetKoruMarketOptions = {}): B
 
       const fundRaw = assertBgOk(fundingRes, '资金费率');
       const fund = Array.isArray(fundRaw) ? record(fundRaw[0], '资金费率') : record(fundRaw, '资金费率');
+      if ([ticker, fund].some(row => row.symbol !== undefined && row.symbol !== symbol)) throw new ShapeError('Bitget 行情或费率标的不符');
+      if (leg.markPrice) requiredPositiveDecimal(leg.markPrice, 'markPrice');
       leg.fundingRate = optionalNum(fund.fundingRate ?? ticker.fundingRate);
       leg.fundingIntervalHours = parseOptionalIntervalHours(fund.fundingRateInterval);
       leg.nextFundingTime = optionalMillis(fund.nextUpdate, '下次结算时间');
@@ -319,13 +321,16 @@ export function createBitgetKoruMarket(options: BitgetKoruMarketOptions = {}): B
         throw new Error(`Binance premiumIndex 读取失败（HTTP ${premRes.status}）`);
       }
       leg.markPrice = premRes.data.markPrice !== undefined ? String(premRes.data.markPrice) : null;
+      if (premRes.data.symbol !== undefined && premRes.data.symbol !== symbol) throw new ShapeError('Binance 资金费率标的不符');
+      if (leg.markPrice) requiredPositiveDecimal(leg.markPrice, 'markPrice');
       leg.indexPrice = premRes.data.indexPrice !== undefined ? String(premRes.data.indexPrice) : leg.markPrice;
       leg.fundingRate = optionalNum(premRes.data.lastFundingRate);
       leg.nextFundingTime = optionalMillis(premRes.data.nextFundingTime, '下次结算时间');
       let intervalHours: number | null = null;
       if (fundInfoRes && fundInfoRes.status === 200 && Array.isArray(fundInfoRes.data)) {
         const fi = fundInfoRes.data.find(item => isRecord(item) && item.symbol === symbol);
-        intervalHours = isRecord(fi) ? parseOptionalIntervalHours(fi.fundingIntervalHours) : null;
+        intervalHours = isRecord(fi) ? parseOptionalIntervalHours(fi.fundingIntervalHours)
+          : fundInfoRes.data.every(row => isRecord(row) && typeof row.symbol === 'string') ? 8 : null;
       }
       leg.fundingIntervalHours = intervalHours;
       // Binance 公开端无 leverageBracket（须私有签名读取），保留 fallback 并由引擎用私有刷新覆盖

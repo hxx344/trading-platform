@@ -14,6 +14,7 @@ import { stressPlan, type StressAccount } from './stress.ts';
 // - 全部 14 项写操作幂等 requestId 回执。
 import { createHash, randomUUID } from 'node:crypto';
 import { add, cmp, floorToStep, fromUnits, isZero, min as decMin, mul, sub } from '../../decimal.ts';
+import { anySignal } from '../../any-signal.mjs';
 import { singleFlight } from '../../legs/single-flight.ts';
 import { sanitizeErrorText } from '../types.ts';
 import { createBitgetKoruAccounts, maskUid, type ResolvedAccountCredentials } from './accounts.ts';
@@ -223,6 +224,7 @@ export function createBitgetKoruEngine(options: BitgetKoruEngineOptions): Bitget
   let activeJob: BitgetKoruJob | null = null;
   let activeJobId: string | null = null;
   let activeRunPromise: Promise<void> | null = null;
+  let checkWaitingAccounts: (() => Promise<void>) | null = null;
   let activeTokenUid: string | null = store.getLedgerState().tokenHolderUid;
   const activeJobUids = new Set<string>();
   const isolatedOkxUids = new Set<string>();
@@ -593,6 +595,7 @@ export function createBitgetKoruEngine(options: BitgetKoruEngineOptions): Bitget
       const j = store.getJob(jid);
       if (j && j.status === 'running') {
         j.status = 'attention';
+        if (j.schedule) j.schedule.nextAt = null;
         j.message = '进程重启后发现未完成任务或未决委托，已冻结等待人工核单（reconcile）';
         j.updatedAt = now();
         store.upsertJob(j);
@@ -985,9 +988,11 @@ export function createBitgetKoruEngine(options: BitgetKoruEngineOptions): Bitget
     const unreliable = positions.some(p => hasAnyOwnedQty(p) && !records.some(r => p.venue === r.venue && p.uid === r.uid
       && isAccountCacheFresh(r, cfg.maxBookAgeMs, t) && resolvePoolRecord(r) && ALL_SYMBOLS.every(sym => cmp(
         computeL205SafeReduceCap(r, p, sym, remoteCache.get(cacheKey(r.venue, r.uid))!.positions), p.ownedQtyBySymbol[sym]) >= 0)));
+    const accountExpiry = Math.min(t + cfg.maxBookAgeMs, ...positions.filter(hasAnyOwnedQty)
+      .map(p => (remoteCache.get(cacheKey(p.venue, p.uid))?.updatedAt ?? 0) + cfg.maxBookAgeMs));
     const desk: DeskView = {
       plan, events: [...notices, ...tradingEvents(marketState, t, cfg)],
-      portfolio: portfolio(cfg, marketState, positions, t, unreliable || !!activeRaw || memoryLedgerBlocked),
+      portfolio: portfolio(cfg, marketState, positions, t, unreliable || !!activeRaw || memoryLedgerBlocked, accountExpiry),
       statement: scope === billScope && !accounts.revokedReason() ? latestStatement : null,
       history: scope === historyScope ? history.slice() : [],
     };
@@ -1106,8 +1111,13 @@ export function createBitgetKoruEngine(options: BitgetKoruEngineOptions): Bitget
       errors: fetched.errors,
     };
 
-    const recs = store.listPoolAccounts().filter(r => r.enabled);
-    await Promise.all(recs.map(r => refreshAccountRemote(r, signal, 'idle')));
+    if (activeJobId) {
+      // 等待中沿用持锁核仓，已见的超额不能被后来读数覆盖。
+      await checkWaitingAccounts?.();
+    } else {
+      const recs = store.listPoolAccounts().filter(r => r.enabled);
+      await Promise.all(recs.map(r => refreshAccountRemote(r, signal, 'idle')));
+    }
     if (epoch !== refreshEpoch) return;
 
     // 若已配置 Bitget/Binance 凭据，尝试补拉私有杠杆档位
@@ -2074,7 +2084,7 @@ export function createBitgetKoruEngine(options: BitgetKoruEngineOptions): Bitget
 
     const targetKoruUsd = opts?.fixedTargetKoruUsd
       ?? normParams.targetKoruUsd
-      ?? previewPlan({ accountId: ctRec?.accountId }).plan.maximum ?? 0;
+      ?? previewPlan({ accountId: ctRec?.accountId }).plan.maximumInput ?? 0;
 
     const aligned = planAlignedFourLegShares({
       targetKoruUsd,
@@ -2123,7 +2133,7 @@ export function createBitgetKoruEngine(options: BitgetKoruEngineOptions): Bitget
     const projectedRisk = projectAdditions(legs, blockers, warnings);
     const slices = validateSlices(legs, normParams.sliceUsd, blockers);
     const sliceCount = slices.length;
-    if (legs.some(l => !tradable(findLegQuote(marketState, l.venue, l.symbol)?.tradingState))) blockers.push('存在交易状态异常的合约，禁止新增风险');
+    if (legs.some(l => !tradable(l.venue, findLegQuote(marketState, l.venue, l.symbol)?.tradingState))) blockers.push('存在交易状态异常的合约，禁止新增风险');
     const earliestEnd = t + Math.max(0, sliceCount - 1) * normParams.intervalSec * 1000;
     const stopAt = parseUtc8TimestampMs(cfg.dividendTerms.snapshotTimeUtc8);
     const cut = parseUtc8TimestampMs(cfg.dividendTerms.reduceOnlyWindowStartUtc8);
@@ -2772,7 +2782,7 @@ export function createBitgetKoruEngine(options: BitgetKoruEngineOptions): Bitget
           for (const q of fresh) {
             const i = marketState.legs.findIndex(l => l.venue === q.venue && l.symbol === q.symbol);
             if (i < 0 || q.error) throw new Error(q.error ?? '缺少所选盘口');
-            if (!preview.l084Exempt && !tradable(q.tradingState)) throw new Error('合约交易状态异常，已停止新增风险');
+            if (!preview.l084Exempt && !tradable(q.venue, q.tradingState)) throw new Error('合约交易状态异常，已停止新增风险');
             const prev = confirmedSpecs.get(q.venue + ':' + q.symbol);
             if (prev?.quantityStep !== q.spec?.quantityStep || prev?.contractMultiplier !== q.spec?.contractMultiplier) {
               throw new Error('合约规格已变更，请重新预览');
@@ -2921,21 +2931,37 @@ export function createBitgetKoruEngine(options: BitgetKoruEngineOptions): Bitget
               job.schedule.nextAt = now() + wait;
               job.updatedAt = now();
               store.upsertJob(job);
-              while (wait > 0 && !execSignal.aborted && !job.stopRequested) {
-                const part = Math.min(15_000, wait);
-                await sleepAbortable(part, execSignal);
-                wait -= part;
-                if (execSignal.aborted || job.stopRequested) break;
-                if (!preview.l084Exempt) {
-                  const gate = evaluateDividendTermsGate(cfg.dividendTerms, now());
-                  if (!gate.ok) throw new Error(gate.blockers.join('；'));
-                  for (const key of reservedQuotaKeys) {
-                    if (options.renewL205Quota && !options.renewL205Quota({ key })) throw new Error('等待期间预留失效，已停止续批');
+              const interrupt = new AbortController();
+              const delaySignal = anySignal([execSignal, interrupt.signal]);
+              let pending: Promise<void> | null = null;
+              let fault: Error | null = null;
+              checkWaitingAccounts = () => pending ??= verifyRemote().catch(err => {
+                fault = new Error('批间核仓失败，' + sanitizeErrorText(err));
+                interrupt.abort();
+              }).finally(() => { pending = null; });
+              try {
+                while (wait > 0 && !delaySignal.aborted && !job.stopRequested) {
+                  const part = Math.min(15_000, wait);
+                  await sleepAbortable(part, delaySignal);
+                  wait -= part;
+                  if (delaySignal.aborted || job.stopRequested) break;
+                  if (!preview.l084Exempt) {
+                    const gate = evaluateDividendTermsGate(cfg.dividendTerms, now());
+                    if (!gate.ok) throw new Error(gate.blockers.join('；'));
+                    for (const key of reservedQuotaKeys) {
+                      if (options.renewL205Quota && !options.renewL205Quota({ key })) throw new Error('等待期间预留失效，已停止续批');
+                    }
                   }
                 }
+              } finally {
+                checkWaitingAccounts = null;
+                interrupt.abort();
+                await pending;
               }
+              if (fault) throw fault;
               refreshEpoch++; // 丢弃等待期未返回的监测快照，下一批重新核仓
               job.schedule.nextAt = null;
+              if (wait === 0 && job.schedule.intervalSec > 0) store.upsertJob(job);
             }
             if (job.stopRequested || execSignal.aborted) { job.status = 'stopped'; job.message = '已停止续批'; break; }
             if (index) await verifyRemote();
@@ -3041,7 +3067,7 @@ export function createBitgetKoruEngine(options: BitgetKoruEngineOptions): Bitget
 
       activeRunPromise = runTask().finally(() => { activeRunPromise = null; });
       // 分时任务受理后立即返回已落盘的编号。后续跟踪沿用相同请求，不依赖浏览器长连接。
-      if (input.intervalSec !== undefined && batches.length > 1 && (preview.intervalSec ?? 0) > 0) {
+      if (batches.length > 1 && (preview.intervalSec ?? 0) > 0) {
         void activeRunPromise.catch(() => markLedgerBlocked('global', '分时任务收尾失败，请按原号核清'));
         return { job: maskJobForView(job), state: stateView() };
       }
@@ -3423,14 +3449,27 @@ export function createBitgetKoruEngine(options: BitgetKoruEngineOptions): Bitget
       while (history.length > 180) history.shift();
     }
     const snap = parseUtc8TimestampMs(cfg.dividendTerms.snapshotTimeUtc8);
-    if (!snap) return;
     const bg = getBitgetPoolRecord();
-    const ref = 'snapshot-' + scope;
-    if (bg && t < snap && snap - t <= 30_000) {
-      const pos = store.getAccountPosition('bitget', bg.uid);
-      const clean = pos && ready(agg.bgView) && pos.status !== 'attention' && !pos.reductionPending
-        && !store.listUnresolvedOrders().length && !agg.risk.externalPositionsDetected.some(p => p.venue === 'bitget' && p.symbol === KORU_SYMBOL);
-      store.setMeta(ref, JSON.stringify({ at: t, revision: pos?.revision, qty: clean ? Number(pos.ownedQtyBySymbol.KORUUSDT) : null }));
+    const cache = bg && remoteCache.get(cacheKey(bg.venue, bg.uid));
+    const pos = bg && store.getAccountPosition('bitget', bg.uid);
+    const ref = 'snapshot-' + hashPayload('bitget-snapshot', [bg?.uid, snap]);
+    const observed = cache?.updatedAt ?? 0;
+    const clean = bg && pos && cache && resolvePoolRecord(bg) && isAccountCacheFresh(bg, cfg.maxBookAgeMs, t)
+      && pos.status !== 'attention' && !pos.reductionPending && !store.listUnresolvedOrders().length
+      && ![...cache.pendingOrders, ...cache.pendingAlgos].some(o => o.symbol === KORU_SYMBOL)
+      && !cache.positions.some(p => p.symbol === KORU_SYMBOL && p.side !== 'long' && !isZero(p.qty))
+      && cmp(sameSideRemoteQty(cache.positions, 'bitget', KORU_SYMBOL), pos.ownedQtyBySymbol.KORUUSDT) === 0
+      && cmp(computeL205SafeReduceCap(bg, pos, KORU_SYMBOL, cache.positions), pos.ownedQtyBySymbol.KORUUSDT) === 0;
+    if (bg && snap && t < snap && snap - t <= 30_000) {
+      store.setMeta(ref, JSON.stringify({ at: observed, revision: pos?.revision, qty: clean ? Number(pos.ownedQtyBySymbol.KORUUSDT) : null }));
+    }
+    const frozen = store.getMeta(ref + '-verified');
+    let qty: number | null = frozen ? JSON.parse(frozen).qty : null;
+    const postRead = snap && observed >= snap && observed <= t && !cache?.error;
+    if (bg && snap && !frozen && postRead && t < snap + 86_400_000) {
+      const sample = JSON.parse(store.getMeta(ref) ?? 'null') as { at: number; qty: number | null; revision: number } | null;
+      qty = clean && sample && sample.at < snap && snap - sample.at <= 30_000 && sample.revision === pos.revision ? sample.qty : null;
+      store.setMeta(ref + '-verified', JSON.stringify({ qty }));
     }
     const billKey = 'statement-' + scope;
     if (scope !== billScope) {
@@ -3444,27 +3483,24 @@ export function createBitgetKoruEngine(options: BitgetKoruEngineOptions): Bitget
       if (!valid()) { lastNotices = -Infinity; return; }
       notices = next;
     }
-    if (bg && t >= snap - 86_400_000 && t < snap + 86_400_000 && (t - lastBills >= 60_000 || (t >= snap && lastBills < snap))) {
-      const sample = JSON.parse(store.getMeta(ref) ?? 'null') as { at: number; qty: number | null; revision: number } | null;
-      const pos = store.getAccountPosition('bitget', bg.uid);
-      const qty = latestStatement && latestStatement.checked >= snap ? latestStatement.qty
-        : (t >= snap && sample && pos && pos.status !== 'attention' && !pos.reductionPending
-        && sample.revision === pos.revision && snap - sample.at <= 30_000
-        && ready(agg.bgView) && !agg.risk.externalPositionsDetected.some(p => p.venue === 'bitget' && p.symbol === KORU_SYMBOL)
-        && !store.listUnresolvedOrders().length ? sample.qty : null);
-      const involved = store.listPoolAccounts().filter(r => r.enabled && (r.venue === 'bitget'
-        || store.getAccountPosition(r.venue, r.uid)?.openedAt != null));
+    if (!snap) return;
+    if (bg && t >= snap - 86_400_000 && t < snap + 86_400_000
+      && (t - lastBills >= 60_000 || (t >= snap && lastBills < snap) || (!frozen && postRead))) {
+      const involved = store.listPoolAccounts().filter(r => {
+        const holding = store.getAccountPosition(r.venue, r.uid);
+        return r.venue === 'bitget' || (holding && (hasAnyOwnedQty(holding) || holding.openedAt != null));
+      });
       const reads = await Promise.allSettled(involved.map(async rec => {
         const account = resolvePoolRecord(rec);
         const client = clientOf(rec.venue);
-        if (!account || !client.readCash) throw new Error('流水账户未就绪');
+        if (!rec.enabled || !account || !client.readCash) throw new Error('流水账户未就绪');
         const rows = await withPhaseSignal(settleTimeoutMs, s => client.readCash!(account.credentials, snap - 86_400_000, t, s,
           rec.accountMode === 'portfolio-margin' ? 'portfolio-margin' : 'standard'), [signal]);
         return rows.map(r => ({ ...r, account: maskUid(rec.venue, rec.uid) ?? '***' }));
       }));
       if (!valid()) return;
       accounts.checkIdentity();
-      if (!involved.every(r => !!resolvePoolRecord(r))) { latestStatement = null; return; }
+      if (!involved.every(r => !r.enabled || !!resolvePoolRecord(r))) { latestStatement = null; return; }
       latestStatement = statement(snap, t, qty, cfg.dividendTerms.perShareUsd ?? null, reads);
       store.setMeta(billKey, JSON.stringify(latestStatement));
       lastBills = t;
@@ -3473,7 +3509,7 @@ export function createBitgetKoruEngine(options: BitgetKoruEngineOptions): Bitget
   });
 
   async function tickAuto(): Promise<void> {
-    const waiting = () => !!activeJob?.schedule?.nextAt && !activeJob.stopRequested;
+    const waiting = () => !!checkWaitingAccounts && !!activeJob?.schedule?.nextAt && !activeJob.stopRequested;
     if (stopped || mutationPending || ((activeJobId !== null || activeRunPromise) && !waiting()) || memoryLedgerBlocked) return;
     // 定期轻量刷新公开行情与活跃账户快照（不在自动循环里未经确认盲目下单）
     const cfg = store.getConfig();

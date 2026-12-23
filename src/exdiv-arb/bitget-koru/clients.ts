@@ -844,6 +844,7 @@ export function createBitgetClient(options: VenueClientOptions = {}): VenuePriva
 export async function readCashPages(venue: BitgetKoruVenue, from: number, to: number,
   read: (cursor: string, page: number) => Promise<{ rows: unknown[]; next?: unknown }>): Promise<CashBill[]> {
   const bills = new Map<string, CashBill>();
+  const seen = new Set<string>();
   const guard = createPageCursorGuard();
   let cursor = '';
   for (let page = 1; page <= MAX_PAGES; page++) {
@@ -858,6 +859,9 @@ export async function readCashPages(venue: BitgetKoruVenue, from: number, to: nu
       const symbol = venue === 'okx' ? SYMBOL_BY_OKX_INST_ID[identifier(row.instId, '合约')] : row.symbol;
       if (venue === 'okx' && !symbol) continue;
       if (typeof symbol !== 'string') throw new ShapeError('流水合约缺失');
+      const key = venue === 'binance' ? symbol + ':' + last : last;
+      if (!seen.has(key)) added++;
+      seen.add(key);
       if (!TARGET_SYMBOLS.has(symbol)) continue;
       const business = venue === 'bitget' ? row.businessType : venue === 'okx' ? row.type : row.incomeType;
       if (typeof business !== 'string' || !business) throw new ShapeError('流水类型缺失');
@@ -871,10 +875,9 @@ export async function readCashPages(venue: BitgetKoruVenue, from: number, to: nu
       }
       const value = cashAmount(venue === 'bitget' ? row.amount : venue === 'okx' ? row.balChg : row.income, '流水金额');
       const bill = { id: last, venue, symbol, time, amount: Number(value), kind };
-      const prior = bills.get(last);
+      const prior = bills.get(key);
       if (prior && JSON.stringify(prior) !== JSON.stringify(bill)) throw new ShapeError('同号流水冲突');
-      if (!prior) added++;
-      bills.set(last, bill);
+      bills.set(key, bill);
     }
     if (rows.length < PAGE_SIZE) return [...bills.values()];
     if (venue === 'binance' && page > 1 && !added) throw new ShapeError('流水未推进');

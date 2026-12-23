@@ -327,7 +327,7 @@ function makeBitgetKoruState(now, overrides = {}) {
       },
       events: [{ venue: 'OKX', text: 'KORU · SCHEDULED · LARGE', url: 'https://www.okx.com/zh-hans/help/corporate-actions-handling-mechanism', at: now, warning: true }],
       statement: { snapshot: now + 86400000, checked: now, qty: null, expected: null, received: null, funding: -2, note: '等待快照', bills: [] },
-      portfolio: { rows: [], realized: 301, fees: 28, floating: 19, exit: 255, exitFees: 26, carry: 21, issue: null },
+      portfolio: { expiresAt: now + 120_000, rows: [], realized: 301, fees: 28, floating: 19, exit: 255, exitFees: 26, carry: 21, issue: null },
       history: Array.from({ length: 50 }, (_,i) => ({ t: now - (49-i)*8000, bg: 10100 + 120 * Math.cos(i/6),
         ct: 12300 + 125*Math.sin(i/8), basis: i===22 ? null : 10 + Math.sin(i/6) + 0.2*Math.sin(i) })),
     },

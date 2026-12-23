@@ -5,7 +5,7 @@ import { findLegQuote, parseUtc8TimestampMs, referencePriceOfLeg } from './prici
 import type { Portfolio, Statement } from './desk-model.ts';
 import type { CashBill } from './clients.ts';
 
-export function portfolio(cfg: Config, market: Market, positions: Position[], now: number, stale: boolean): Portfolio {
+export function portfolio(cfg: Config, market: Market, positions: Position[], now: number, stale: boolean, expiresAt = now + cfg.maxBookAgeMs): Portfolio {
   const rows: Portfolio['rows'] = [];
   let realized = 0, fees = 0, floating = 0, exit = 0, exitFees = 0;
   let invalid = stale, thin = false;
@@ -22,6 +22,7 @@ export function portfolio(cfg: Config, market: Market, positions: Position[], no
     const accounts = positions.filter(p => p.venue === venue && Number(p.ownedQtyBySymbol[symbol]) > 0);
     const total = accounts.reduce((n, p) => n + Number(p.ownedQtyBySymbol[symbol]), 0);
     if (!total) continue;
+    expiresAt = Math.min(expiresAt, (leg.effectiveBookAt ?? 0) + cfg.maxBookAgeMs);
     const fresh = available(leg, cfg, now);
     const close = fresh ? sweep(leg, -sign * total) : null;
     const mid = fresh ? referencePriceOfLeg(leg) : null;
@@ -42,7 +43,9 @@ export function portfolio(cfg: Config, market: Market, positions: Position[], no
   if (positions.some(p => ALL_SYMBOLS.some(s => Number(p.ownedQtyBySymbol[s]) && !findLegQuote(market, p.venue, s)))) invalid = true;
   const cutoff = parseUtc8TimestampMs(cfg.dividendTerms.snapshotTimeUtc8) ?? now;
   const periods = invalid ? null : carry(holding, now, Math.max(now, cutoff) + 3_600_000);
-  return { rows, realized: money(realized), fees: money(fees), floating: invalid ? null : money(floating),
+  if (cutoff > now) expiresAt = Math.min(expiresAt, cutoff);
+  if (periods?.length) expiresAt = Math.min(expiresAt, periods[0].at);
+  return { expiresAt, rows, realized: money(realized), fees: money(fees), floating: invalid ? null : money(floating),
     exit: invalid || thin ? null : money(realized - fees + exit - exitFees),
     exitFees: invalid || thin ? null : money(exitFees), next: periods?.[0] ?? null,
     carry: periods ? money(periods.reduce((n, row) => n + row.cost, 0)) : null,

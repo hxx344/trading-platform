@@ -28,8 +28,10 @@ export function stressPlan(cfg: Config, market: Market, now: number, target: num
     asOf: now, expiresAt: Math.min(now, bg?.at ?? now, ct?.at ?? now, ...relevant.map(l => l.effectiveBookAt ?? 0)) + cfg.maxBookAgeMs,
     revision: cfg.revision, venue: cfg.counterVenue, account: ct?.label ?? null,
     ...entryQuote(cfg, market, target, now, until),
-    drop, maximum: null, worst: null, stress: [], stressIssue: null,
+    drop, maximum: null, maximumInput: null, worst: null, stress: [], stressIssue: null,
   };
+  if (cutoff && cutoff > now) plan.expiresAt = Math.min(plan.expiresAt, cutoff);
+  if (plan.quote?.periods.length) plan.expiresAt = Math.min(plan.expiresAt, plan.quote.periods[0].at);
   if (!bg || !ct || now >= plan.expiresAt || relevant.some(l => !available(l, cfg, now))) {
     plan.stressIssue = '缺少可核实的双边账户、维持保证金或新鲜盘口';
     return plan;
@@ -103,7 +105,7 @@ export function stressPlan(cfg: Config, market: Market, now: number, target: num
     }
     return { fit, small, amount: aligned.koruNotionalUsd };
   };
-  const current = evaluate(target, true);
+  const current = evaluate(target, !!plan.quote);
   if (!current.fit || current.small || target > capitalLimit) plan.stressIssue = '试算量超出资金、深度、步长或压力约束';
   let lo = 0, hi = capitalLimit;
   let maximum = 0;
@@ -115,6 +117,7 @@ export function stressPlan(cfg: Config, market: Market, now: number, target: num
     if (v.fit && !v.small) maximum = Math.max(maximum, Math.floor(mid * 100) / 100);
   }
   const verify = maximum > 0 ? evaluate(maximum, false) : null;
-  plan.maximum = verify?.fit && !verify.small ? maximum : 0;
+  plan.maximum = verify?.fit && !verify.small ? verify.amount : 0;
+  plan.maximumInput = plan.maximum ? maximum : 0;
   return plan;
 }

@@ -1,3 +1,4 @@
+import { tradable } from './economics.ts';
 import { createHash } from 'node:crypto';
 import { ALL_SYMBOLS, type BitgetKoruConfig as Config, type BitgetKoruMarketView as Market,
   type BitgetKoruEngineOptions, type BitgetKoruRiskView } from './types.ts';
@@ -14,7 +15,7 @@ export function tradingEvents(market: Market, now: number, cfg: Config): VenueEv
   return market.legs.filter(l => ALL_SYMBOLS.includes(l.symbol)).map(l => {
     const stale = !!l.error || !l.effectiveBookAt || now - l.effectiveBookAt >= cfg.maxBookAgeMs;
     const state = stale ? '行情过期' : l.tradingState || '交易状态待核';
-    const normal = ['normal', 'TRADING', 'live'].includes(state);
+    const normal = tradable(l.venue, state);
     return { venue: l.venue, at: l.effectiveBookAt ?? 0,
       text: l.symbol + ' · ' + state + ' · ' + (l.fundingIntervalHours ? l.fundingIntervalHours + 'h' : '周期待核'),
       url: sources[l.venue], warning: !normal };
@@ -29,12 +30,14 @@ export function dispatchAlerts(store: BitgetKoruStore, opts: BitgetKoruEngineOpt
     const id = 'bg-koru-' + createHash('sha256').update([snapshot, cfg.dividendTerms.termsRevision, key].join('/')).digest('hex').slice(0, 32);
     const category = fault ? 'exdiv-arb-fault' : 'exdiv-arb-progress';
     try {
-      if (store.wasAlertSentRecently(id, repeat || 90 * 86_400_000, now)) return;
+      if (store.wasAlertSentRecently(id, repeat || 90 * 86_400_000, now)) return true;
       const body = '【Bitget 四腿 · ' + cfg.dividendTerms.snapshotTimeUtc8 + '】' + text;
       if (opts.notifyOnce) {
-        if (opts.notifyOnce(id + (repeat ? '-' + Math.floor(now / repeat) : ''), category, body) === false) return;
+        // 通知队列返回 false 表示已入队去重，抛错时才需要重试。
+        opts.notifyOnce(id + (repeat ? '-' + Math.floor(now / repeat) : ''), category, body);
       } else opts.notify?.(category, body);
       store.markAlertSent(id, now);
+      return true;
     } catch { /* 交接失败不标记成功，下一轮重试 */ }
   };
   const left = snapshot - now;
@@ -59,7 +62,7 @@ export function dispatchAlerts(store: BitgetKoruStore, opts: BitgetKoruEngineOpt
   for (const e of events.filter(e => ['binance','okx','bitget'].includes(e.venue))) {
     const key = 'monitor:' + e.venue + ':' + e.text.split(' ')[0];
     const prior = store.getMeta(key);
-    if (prior && prior !== e.text) send(key + e.text, e.venue + ' 交易状态或周期变更 ' + prior + ' → ' + e.text);
+    if (prior && prior !== e.text && !send(key + e.text, e.venue + ' 交易状态或周期变更 ' + prior + ' → ' + e.text)) continue;
     if (prior !== e.text) store.setMeta(key, e.text);
   }
   if (left <= 0 && statement?.received != null) {

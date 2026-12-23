@@ -65,6 +65,7 @@ function mockLeg(
     tierSource: 'fallback',
     bookSourceTs: Date.parse('2026-12-23T23:59:59Z'),
     bookReceivedAt: Date.parse('2026-12-23T23:59:59Z'),
+    tradingState: { bitget: 'normal', binance: 'TRADING', okx: 'live' }[venue],
     effectiveBookAt: Date.parse('2026-12-23T23:59:59Z'),
     error: null,
   };
@@ -385,4 +386,47 @@ test('同一事件按真实流水号去重，资金费不充作股息，错币�
     await assert.rejects(read(rows));
     assert.equal((await get(rows)).received, null);
   }
+});
+
+test('结算时点无效撤下净额但保留高费告警，标记价不能倒置支出，流水跳过整页无关合约', async () => {
+  const { carry } = await import('../src/exdiv-arb/bitget-koru/economics.ts');
+  const { readCashPages } = await import('../src/exdiv-arb/bitget-koru/clients.ts');
+  const m = mockMarket(), now = m.refreshedAt!, leg = m.legs[0];
+  leg.fundingRate = 0.003;
+  for (const time of [null, now - 1000]) {
+    leg.nextFundingTime = time;
+    const alarm = detectFundingTrap(m.legs, 'binance', 0, 'split_50_50', 25, now);
+    assert.equal(alarm.active, true);
+    assert.equal(alarm.nextSettlementUtc8, null);
+    assert.equal(alarm.netCycleBps, null);
+  }
+  leg.nextFundingTime = now + 1000;
+  leg.markPrice = '-100';
+  assert.equal(carry([{ leg, signed: 1 }], now, now + 5000), null);
+  const pages = await readCashPages('binance', now - 1, now + 1, async (_, n) => ({
+    rows: n < 3 ? Array.from({length: 100}, (_, i) => ({ symbol: 'ETHUSDT', tranId: String(n * 1000 + i) }))
+      : [{ symbol: KORU_SYMBOL, tranId: '3', time: now, asset: 'USDT', income: '1', incomeType: 'FUNDING_FEE' }],
+  }));
+  assert.equal(pages.length, 1);
+});
+
+test('实盘口步长上限使用对齐名义，超深度撤下压力值，结算和派息到时分别失效', async () => {
+  const { stressPlan } = await import('../src/exdiv-arb/bitget-koru/stress.ts');
+  const market = mockMarket(), now = market.refreshedAt!, cfg = defaultBitgetKoruConfig(now);
+  cfg.hynixRatio = 0;
+  cfg.dividendTerms.snapshotTimeUtc8 = '2026-12-24 08:00';
+  for (const leg of market.legs) {
+    leg.spec!.quantityStep = '1';
+    leg.asks[0].size = leg.bids[0].size = '20';
+    leg.nextFundingTime = now + 1000;
+  }
+  const a = { at: now, label: 'mock', equity: 20000, available: 20000, mm: 100,
+    qty: { KORUUSDT: 0, SKHYNIXUSDT: 0, SKHYUSDT: 0 }, cap: { KORUUSDT: 1e6, SKHYNIXUSDT: 1e6, SKHYUSDT: 1e6 } };
+  const plan = (q: number) => stressPlan(cfg, market, now, q, null, 30000, { ...a, venue: 'bitget' }, { ...a, venue: 'binance' });
+  assert.equal(plan(3000).maximum, 2000);
+  assert.equal(plan(3000).worst, null);
+  assert.equal(plan(3000).stress.length, 0);
+  assert.equal(plan(1500).expiresAt, now + 1000);
+  for (const leg of market.legs) leg.nextFundingTime = now + 60000;
+  assert.equal(plan(1500).expiresAt, Date.parse('2026-12-24T00:00:00Z'));
 });

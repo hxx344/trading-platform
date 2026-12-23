@@ -75,7 +75,7 @@ export function BitgetKoruPreviewCard({
         <span>KORU 单边名义：{formatUsdAbs(preview.totalKoruUsd)}（{preview.totalKoruShares} 股）</span>
         {preview.sliceUsd !== undefined && preview.sliceCount !== undefined ? (
           <span data-testid="bg-preview-slices">预计 {preview.sliceCount} 批 · KORU 单边每批上限 {formatUsdAbs(preview.sliceUsd)}
-            {preview.intervalSec !== undefined ? ` · 核清后等待 ${preview.intervalSec}s · 总等待至少 ${((preview.sliceCount - 1) * preview.intervalSec).toFixed(1)}s` : ''}</span>
+            {preview.intervalSec !== undefined ? ` · 核清后等待 ${preview.intervalSec}s · 总等待至少 ${(Math.max(0, preview.sliceCount - 1) * preview.intervalSec).toFixed(1)}s` : ''}</span>
         ) : null}
         <span>海力士全部护盾委托名义合计 {formatUsdAbs(preview.totalHynixUsd)}</span>
         <span>预估手续费：{formatUsdAbs(preview.estimatedFeeUsd)}</span>

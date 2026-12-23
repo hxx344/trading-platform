@@ -780,7 +780,7 @@ test('L039 实成后丢回执，重启和三次查无不能把自己的成交变
     for (let i = 0; i < 3; i++) {
       const rec = await e.reconcile({}, { requestId: 'lost-' + i });
       assert.equal(rec.job.status, 'attention');
-      assert.ok(e.l205Claims().some(c => c.venue === 'bitget'));
+      assert.ok(e.l205Claims().some(c => c.venue === 'bitget' && c.inFlight && c.attention && c.symbols.includes(KORU_SYMBOL)));
     }
     assert.equal(h.orders.length, 1);
     assert.equal((await e.previewRebalance({})).ok, false);
@@ -804,6 +804,8 @@ test('开平按单边限额分批，Maker 只减不跨价，调仓不能从空�
     const params = { targetKoruUsd: 20_000, sliceUsd: 5000 };
     const pre = await e.previewOpen(params);
     assert.equal(pre.sliceCount, 4);
+    assert.equal(pre.totalHynixUsd, Math.round(pre.legs.filter(l => l.symbol !== KORU_SYMBOL).reduce((n, l) => n + l.notionalUsd, 0) * 100) / 100);
+    assert.ok(pre.totalHynixUsd > 59_000);
     const opened = await execWithPreview(e, 'open', params, { requestId: 'sliced' });
     assert.equal(opened.job.status, 'completed', opened.job.message ?? '');
     assert.equal(opened.state.exposure.koruBitgetLongShares, '199.9');
@@ -933,6 +935,7 @@ test('未使用护盾合约陈旧不阻断，实发价格超滑点拒绝，过�
     const expired = await e.previewOpen(params);
     assert.equal(expired.ok, false);
     assert.match(expired.blockers.join(' '), /快照/);
+    await assert.rejects(() => e.saveConfig({ dividendTerms: { confirmed: true } }, { requestId: 'late-confirm' }), /快照已过期/);
   });
 });
 
@@ -969,6 +972,8 @@ test('占用配额期间停止，锁内不得受理任务或发送订单', async
   await withEngine(async (e, h) => {
     const opening = execWithPreview(e, 'open', { targetKoruUsd: 5000 }, { requestId: 'waiting' });
     await started;
+    await assert.rejects(() => e.handoff({ mode: 'flat_confirm' }, { requestId: 'busy', sessionId: 'session' }), /正在处理/);
+    assert.equal((await e.tradeRequest('bg-handoff', 'busy', 'session'))?.state, 'rejected');
     await e.stopJob({}, { requestId: 'stop-before' });
     release();
     await assert.rejects(opening, /受理前已停止/);
@@ -986,4 +991,121 @@ test('有仓时切换为其他 UID 的 native 账户拒绝且保留持仓与占�
     assert.equal(e.stateView().exposure.koruBitgetLongShares, opened.state.exposure.koruBitgetLongShares);
     assert.ok(e.l205Claims().some(c => c.venue === 'bitget' && c.uid === uid));
   }, { nativeBitget: { load: () => ({ uid: 'bg-uid-20002', apiKey: 'bg-k2', apiSecret: 'bg-s2', passphrase: 'bg-p2' }) } });
+});
+
+async function addOkx(e: ReturnType<typeof createBitgetKoruEngine>, n: number, accountId = 'okx-account-' + n) {
+  return e.addOkxAccount({
+    source: 'dedicated', accountId, apiKey: 'okx-key-' + n, apiSecret: 'okx-secret', passphrase: 'okx-pass',
+  }, { requestId: 'link-' + accountId });
+}
+
+test('多户只减先按两侧共同步长取整，再分配持仓账户，IOC 按 Taker 计费', async () => {
+  await withEngine(async (e, h) => {
+    h.behavior.okxContractSpec = { 'KORU-USDT-SWAP': { lotSz: '1', minSz: '1' } };
+    h.venues.okxByApiKey.set('okx-key-2', { ...h.venues.okxByApiKey.get('okx-key-1')!, uid: '100002', positions: [] });
+    await addOkx(e, 1);
+    await addOkx(e, 2);
+    await e.saveConfig({ counterVenue: 'okx', hynixRatio: 0 }, { requestId: 'okx-mode' });
+    await e.refreshMarket({ force: true });
+    for (const n of [1, 2]) {
+      const opened = await execWithPreview(e, 'open', { targetKoruUsd: 301, accountId: 'okx-account-' + n }, { requestId: 'open-' + n });
+      assert.equal(opened.job.status, 'completed', opened.job.message ?? '');
+      if (n === 1) {
+        const odd = await e.previewClose({ ratio: 0.5 });
+        assert.deepEqual(odd.legs.map(l => l.shares), ['1', '1']);
+      }
+    }
+    const pre = await e.previewClose({ ratio: 0.5, orderType: 'ioc' });
+    assert.equal(pre.ok, true, pre.blockers.join(' '));
+    assert.equal(pre.totalKoruShares, '3');
+    assert.equal(pre.legs.filter(l => l.venue === 'okx').reduce((sum, l) => sum + Number(l.shares), 0), 3);
+    assert.ok(pre.legs.every(l => l.orderType === 'ioc' && l.estimatedFeeUsd > 0));
+    const done = await execWithPreview(e, 'close', { ratio: 0.5, orderType: 'ioc' }, { requestId: 'multi-trim' });
+    assert.equal(done.job.status, 'completed', done.job.message ?? '');
+    assert.equal(done.state.exposure.balanced, true);
+    assert.equal(done.state.exposure.koruBitgetLongShares, '3');
+  });
+});
+
+test('追价重读费率、余额和合约规则，任一恶化都不发第二笔', async () => {
+  for (const mismatch of ['funding', 'available'] as const) {
+    await withEngine(async (e, h) => {
+      h.behavior.placeMode = (_v, _b, n) => {
+        if (n > 1) return 'fill';
+        if (mismatch === 'funding') h.behavior.fundingRateOverride = { 'bitget:KORUUSDT': { rate: 0.01, intervalHours: 8 } };
+        else h.venues.binance.availableUsd = 0;
+        return 'post_only_reject';
+      };
+      const result = await execWithPreview(e, 'open', { targetKoruUsd: 5000 }, { requestId: mismatch });
+      assert.equal(result.job.status, 'failed');
+      assert.match(result.job.message ?? '', mismatch === 'funding' ? /资金费/ : /可用保证金不足/);
+      assert.equal(h.placedRequests.length, 1);
+    });
+  }
+});
+
+test('锁内观察到新增同向仓位时拒绝旧平仓，刷新后 ADL 仍保留新增外仓', async () => {
+  await withEngine(async (e, h) => {
+    await execWithPreview(e, 'open', { targetKoruUsd: 10_005, sliceUsd: 15_000 }, { requestId: 'open' });
+    const params = { fullClose: true, accountId: 'binance-dedicated' };
+    const pre = await e.previewClose(params);
+    const row = h.venues.binance.positions!.find(p => p.symbol === KORU_SYMBOL)!;
+    const count = h.placedRequests.length;
+    row.signedQty = '-130';
+    await assert.rejects(() => e.executeClose({ ...params, previewId: pre.previewId, requestDigest: pre.requestDigest },
+      { requestId: 'stale-reduce' }), /远端实仓/);
+    assert.equal(h.placedRequests.length, count);
+    await e.refreshMarket({ force: true });
+    row.signedQty = '-100';
+    await e.refreshMarket({ force: true });
+    assert.equal((await e.previewClose(params)).totalKoruShares, '70');
+    assert.equal((await e.previewClose({ fullClose: true })).ok, false);
+  });
+});
+
+test('OKX 专户拒绝占用有仓账户或预留平台编号，拒绝与交接成功均可查原号', async () => {
+  await withEngine(async (e, h) => {
+    await execWithPreview(e, 'open', { targetKoruUsd: 5000 }, { requestId: 'open' });
+    for (const id of ['bitget-dedicated', 'binance-dedicated', 'binance-native', 'okx-oil']) {
+      await assert.rejects(() => addOkx(e, 1, id), (err: unknown) => err instanceof BitgetKoruError && err.code === 'duplicate_account_id');
+    }
+    assert.equal(e.stateView().accounts.okx.length, 0);
+    assert.equal(e.stateView().exposure.koruBitgetLongShares, h.orders[0]!.filledQty);
+    const sessionId = 'owner';
+    for (const accountId of ['bitget-dedicated', 'missing']) {
+      const requestId = 'fail-' + accountId;
+      await assert.rejects(() => e.handoff({ mode: 'flat_confirm', accountId }, { requestId, sessionId }));
+      assert.equal((await e.tradeRequest('bg-handoff', requestId, sessionId))?.state, 'rejected');
+    }
+    const requestId = 'confirmed';
+    const input = { mode: 'sync_remote', accountId: 'bitget-dedicated', confirmed: true };
+    const result = await e.handoff(input, { requestId, sessionId });
+    assert.equal((await e.tradeRequest('bg-handoff', requestId, sessionId))?.referenceId, result.job.id);
+    assert.equal((await e.handoff(input, { requestId, sessionId })).job.id, result.job.id);
+  });
+});
+
+test('切换对手所后按实际持仓户只减，旧版 OKX 占用仅禁止新风险', async () => {
+  await withEngine(async (e, h) => {
+    await addOkx(e, 1);
+    const params = { targetKoruUsd: 5000 };
+    await e.refreshMarket({ force: true });
+    const open = await execWithPreview(e, 'open', params, { requestId: 'open' });
+    assert.equal(open.job.status, 'completed');
+    await e.saveConfig({ counterVenue: 'okx' }, { requestId: 'switch' });
+    await e.refreshMarket({ force: true });
+    assert.match((await e.previewOpen(params)).blockers.join(' '), /旧版隔离/);
+    const close = await execWithPreview(e, 'close', { fullClose: true, accountId: 'bitget-dedicated' }, { requestId: 'bg-only' });
+    assert.equal(close.job.status, 'attention');
+    await e.reconcile({}, { requestId: 'verified' });
+    const hedge = await e.previewRepair({ mode: 'hedge_missing' });
+    assert.match(hedge.blockers.join(' '), /旧版隔离/);
+    const reb = await e.previewRebalance({});
+    assert.equal(reb.ok, true, reb.blockers.join(' '));
+    assert.ok(reb.legs.length && reb.legs.every(l => l.venue === 'binance' && l.reduceOnly));
+    const done = await execWithPreview(e, 'rebalance', {}, { requestId: 'real-holder' });
+    assert.equal(done.job.status, 'completed', done.job.message ?? '');
+    assert.equal(done.state.exposure.balanced, true);
+    assert.equal(h.orders.filter(o => o.venue === 'okx').length, 0);
+  }, { legacyOkxBlocker: '旧版隔离' });
 });

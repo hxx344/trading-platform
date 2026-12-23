@@ -137,7 +137,7 @@ export function ExDivBitgetKoruTab({ onExpired }: { onExpired: () => void }) {
               <button
                 type="button"
                 className="button secondary exdiv-btn-sm"
-                disabled={vm.busy}
+                disabled={vm.busy || vm.stopping}
                 onClick={() => void vm.onRefreshMarket()}
                 data-testid="bg-refresh-btn"
               >

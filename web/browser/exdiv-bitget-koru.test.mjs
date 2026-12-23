@@ -397,6 +397,30 @@ function makeBitgetKoruState(now, overrides = {}) {
   };
 }
 
+// 开仓分拆两种海力士合约，平仓覆盖已有的 Binance 对手仓，各合约按股数配对。
+function makePreviewLegs(close) {
+  const counter = close ? 'binance' : 'okx';
+  const legs = [];
+  for (const [symbol, suffix, price] of [['KORUUSDT', 'k', 50], ['SKHYNIXUSDT', 's', 150], ['SKHYUSDT', 'a', 150]]) {
+    const koru = symbol === 'KORUUSDT';
+    const qty = (koru ? 400 : 100) * (close ? 6 : 1);
+    for (const venue of ['bitget', counter]) {
+      const bg = venue === 'bitget';
+      const long = koru === bg;
+      const prefix = bg ? (close ? 'o' : 'b') : (close ? 'x' : 'c');
+      legs.push({
+        venue, symbol, role: prefix + suffix,
+        accountId: bg ? 'bitget-dedicated' : close ? 'binance-dedicated' : 'okx-sub-1',
+        uidMasked: bg ? 'bg***8821' : close ? 'bn***4410' : 'ox***1001',
+        side: long !== close ? 'buy' : 'sell', reduceOnly: close, orderType: 'post_only',
+        shares: String(qty), limitPrice: String(price), notionalUsd: qty * price,
+        estimatedFeeUsd: venue === 'binance' ? 0 : qty * price * 0.0002,
+      });
+    }
+  }
+  return legs;
+}
+
 async function assertCleanLayout(page, label) {
   const report = await page.evaluate(() => {
     const inlineStyles = [...document.querySelectorAll('[style]')].filter(el => el.getAttribute('style')?.trim());
@@ -434,8 +458,9 @@ test('Bitget 50× 四腿专页：真实 types.ts 契约、双视口、两步确�
   const closePosts = [];
   const rebalancePosts = [];
   const okxUpdatePosts = [];
-  let stopCalled = 0;
-  let releaseRefresh = null;
+  const stopPosts = [];
+  const stopPath = tradeRequestWritePath('/api/exdiv-arb/bitget-koru/stop');
+  let dropNextStop = false;
   let nextExecuteError = null;
   let allowExpectedHttpErrors = false;
   const consoleErrors = [];
@@ -444,6 +469,7 @@ test('Bitget 50× 四腿专页：真实 types.ts 契约、双视口、两步确�
     page.on('console', msg => {
       if (msg.type() !== 'error') return;
       if (allowExpectedHttpErrors && /status of (409|503)/.test(msg.text())) return;
+      if (msg.location().url.endsWith(stopPath) && /net::ERR_FAILED/.test(msg.text())) return;
       consoleErrors.push(msg.text());
     });
     page.on('response', res => {
@@ -473,8 +499,9 @@ test('Bitget 50× 四腿专页：真实 types.ts 契约、双视口、两步确�
         domain: url.searchParams.get('domain') ?? 'exdiv-arb',
         operation: url.searchParams.get('operation') ?? 'bg-open',
         requestId: url.searchParams.get('requestId') ?? '',
-        state: 'rejected',
-        code: 'precondition_failed',
+        ...(url.searchParams.get('operation') === 'bg-stop'
+          ? { state: 'unknown' }
+          : { state: 'rejected', code: 'precondition_failed' }),
       });
     });
     await page.route('**' + tradeRequestWritePath('/api/exdiv-arb/bitget-koru/config'), async route => {
@@ -516,13 +543,17 @@ test('Bitget 50× 四腿专页：真实 types.ts 契约、双视口、两步确�
       currentState.accounts.okx[0].enabled = body.enabled;
       await json(route, currentState);
     });
-    await page.route('**/api/exdiv-arb/bitget-koru/refresh', async route => {
-      await new Promise(resolve => { releaseRefresh = () => { resolve(); }; });
-      await json(route, currentState);
-    });
-    await page.route('**' + tradeRequestWritePath('/api/exdiv-arb/bitget-koru/stop'), async route => {
-      stopCalled += 1;
-      await json(route, { job: null, state: currentState });
+    await page.route('**/api/exdiv-arb/bitget-koru/refresh', route => json(route, currentState));
+    await page.route('**' + stopPath, async route => {
+      stopPosts.push(route.request().postDataJSON());
+      if (dropNextStop) {
+        dropNextStop = false;
+        await route.abort('failed');
+        return;
+      }
+      const job = currentState.activeJob && { ...currentState.activeJob, status: 'stopped', stopRequested: true };
+      if (job) currentState = { ...currentState, activeJob: null, recentJobs: [job, ...currentState.recentJobs] };
+      await json(route, { job, state: currentState });
     });
     await page.route('**' + tradeRequestWritePath('/api/exdiv-arb/bitget-koru/handoff'), async route => {
       handoffPosts.push(route.request().postDataJSON());
@@ -545,16 +576,13 @@ test('Bitget 50× 四腿专页：真实 types.ts 契约、双视口、两步确�
       requestDigest: 'digest0123456789abcdef',
       expectedTermsRevision: currentState.config.dividendTerms.termsRevision,
       expiresAt: now + 120_000,
-      legs: [
-        { venue: 'bitget', accountId: 'bitget-dedicated', uidMasked: 'bg***8821', symbol: 'KORUUSDT', side: 'buy', reduceOnly: false, orderType: 'post_only', shares: '400', limitPrice: '49.800', notionalUsd: 20_000, estimatedFeeUsd: 4.0, role: 'bk' },
-        { venue: 'okx', accountId: 'okx-sub-1', uidMasked: 'ox***1001', symbol: 'KORUUSDT', side: 'sell', reduceOnly: false, orderType: 'post_only', shares: '400', limitPrice: '49.790', notionalUsd: 20_000, estimatedFeeUsd: 0.0, role: 'ck' },
-      ],
+      legs: makePreviewLegs(false),
       sliceCount: 4,
       sliceUsd: 5_000,
       totalKoruUsd: 20_000,
       totalKoruShares: '400',
-      totalHynixUsd: 30_000,
-      estimatedFeeUsd: 4.0,
+      totalHynixUsd: 60_000,
+      estimatedFeeUsd: 20,
       projectedRisk: { ...currentState.risk, preShockBufferPct: 20.5, postShockBufferPct: 15.5, lagGuardStatus: 'ok', lagGuardReason: '预演缓冲充足' },
       warnings: ['除息前负资金费陷阱监测中，请复核对手所费率'],
       blockers: [],
@@ -572,15 +600,13 @@ test('Bitget 50× 四腿专页：真实 types.ts 契约、双视口、两步确�
       requestDigest: 'digestclose99887766',
       expectedTermsRevision: currentState.config.dividendTerms.termsRevision,
       expiresAt: now + 120_000,
-      legs: [
-        { venue: 'bitget', accountId: 'bitget-dedicated', uidMasked: 'bg***8821', symbol: 'KORUUSDT', side: 'sell', reduceOnly: true, orderType: 'post_only', shares: '2400', limitPrice: '49.820', notionalUsd: 120_000, estimatedFeeUsd: 24.0, role: 'bk' },
-      ],
+      legs: makePreviewLegs(true),
       totalKoruUsd: 120_000,
       sliceCount: Math.ceil(120_000 / body.sliceUsd),
       sliceUsd: body.sliceUsd,
       totalKoruShares: '2400',
-      totalHynixUsd: 180_000,
-      estimatedFeeUsd: 24.0,
+      totalHynixUsd: 360_000,
+      estimatedFeeUsd: 60,
       projectedRisk: currentState.risk,
       warnings: [],
       blockers: [],
@@ -660,9 +686,12 @@ test('Bitget 50× 四腿专页：真实 types.ts 契约、双视口、两步确�
   await desktop.locator('[data-testid="bg-preview-terms-open"]').waitFor();
   await desktop.locator('[data-testid="bg-preview-risk-open"]').waitFor();
   assert.match(await desktop.getByTestId('bg-preview-slices').textContent(), /预计 4 批/);
+  const openShield = '海力士全部护盾委托名义合计 $60,000.00';
+  await desktop.getByTestId('bg-preview-open').getByText(openShield).waitFor();
 
   nextExecuteError = { status: 409, body: { code: 'preview_stale', error: 'preview_stale', message: 'preview expired' } };
   await desktop.locator('[data-testid="bg-preview-open"]').getByRole('button', { name: /确认提交/ }).click();
+  assert.ok((await desktop.getByRole('dialog').textContent()).includes(openShield));
   await desktop.getByRole('dialog').getByRole('button', { name: '确认实盘提交' }).click();
   await desktop.getByText(/预览已过期、参数漂移/).waitFor();
   allowExpectedHttpErrors = false;
@@ -685,6 +714,7 @@ test('Bitget 50× 四腿专页：真实 types.ts 契约、双视口、两步确�
   assert.equal(await desktop.getByLabel('退出方式').inputValue(), 'full');
   assert.deepEqual(closePosts[0], { fullClose: true, ratio: 1, sliceUsd: 4_000 });
   assert.match(await desktop.getByTestId('bg-preview-slices').textContent(), /预计 30 批/);
+  await desktop.getByTestId('bg-preview-close').getByText('海力士全部护盾委托名义合计 $360,000.00').waitFor();
   await desktop.getByLabel('调仓允许减仓的账户').selectOption('okx-sub-1');
   assert.equal(await desktop.getByTestId('bg-preview-close').count(), 0);
   await desktop.getByRole('button', { name: '生成调仓预览' }).click();
@@ -722,15 +752,84 @@ test('Bitget 50× 四腿专页：真实 types.ts 契约、双视口、两步确�
   assert.equal(await desktop.locator('[data-testid="bg-cred-bitget-secret"]').inputValue(), '');
   assert.equal(await desktop.locator('[data-testid="bg-cred-bitget-pass"]').inputValue(), '');
 
-  // 6) busy 期间 stop 急停仍可点击
-  await desktop.locator('[data-testid="bg-refresh-btn"]').click();
-  await desktop.locator('[data-testid="bg-refresh-btn"][disabled]').waitFor();
-  assert.equal(await desktop.locator('[data-testid="bg-stop-btn"]').isDisabled(), false, 'busy 期间急停按钮必须可点');
-  await desktop.locator('[data-testid="bg-stop-btn"]').click();
-  await desktop.getByText(/当前没有可停止的任务/).waitFor();
-  assert.equal(stopCalled, 1);
-  if (releaseRefresh) releaseRefresh();
-  await desktop.locator('[data-testid="bg-refresh-btn"]:not([disabled])').waitFor();
+  // 6) 手动刷新在途时仍可急停。停止后到达的旧失败不能覆盖停止结果。
+  const refreshPath = '**/api/exdiv-arb/bitget-koru/refresh';
+  const refreshBtn = desktop.getByTestId('bg-refresh-btn');
+  const refreshReady = desktop.locator('[data-testid="bg-refresh-btn"]:not([disabled])');
+  const stopBtn = desktop.getByTestId('bg-stop-btn');
+  const staleError = await nextRequest(desktop, refreshPath);
+  await refreshBtn.click();
+  const errorRoute = await staleError.taken;
+  assert.equal(await stopBtn.isDisabled(), false, 'busy 期间急停按钮必须可点');
+  await stopBtn.click();
+  const idle = desktop.getByText(/当前没有可停止的任务/);
+  await idle.waitFor();
+  assert.equal(stopPosts.length, 1);
+  allowExpectedHttpErrors = true;
+  await json(errorRoute, { message: '急停前的旧刷新异常' }, 503);
+  await refreshReady.waitFor();
+  allowExpectedHttpErrors = false;
+  assert.equal(await idle.isVisible(), true);
+
+  // 首次停发请求未抵达。重试必须核实同一任务并显式确认，保留未知原号。
+  const jobId = 'bgj-running-002';
+  currentState = {
+    ...currentState,
+    activeJob: { ...currentState.recentJobs[0], id: jobId, status: 'running', message: '正在执行第二批' },
+  };
+  await refreshBtn.click();
+  const running = desktop.getByTestId('bg-overview-panel').getByText('正在执行第二批');
+  await running.waitFor();
+  const oldState = structuredClone(currentState);
+  const staleRefresh = await nextRequest(desktop, refreshPath);
+  await refreshBtn.click();
+  const staleRoute = await staleRefresh.taken;
+  dropNextStop = true;
+  await stopBtn.click();
+  await desktop.getByText(/仍在核对原请求/).waitFor();
+  assert.equal(stopPosts.length, 2);
+  assert.equal(stopPosts[1].jobId, jobId);
+  const originalId = stopPosts[1].requestId;
+  await stopBtn.click();
+  const retryDialog = desktop.getByRole('dialog');
+  await retryDialog.getByRole('button', { name: '确认再次停发' }).waitFor();
+  assert.ok((await retryDialog.textContent()).includes(originalId));
+  assert.ok((await retryDialog.textContent()).includes(jobId));
+  assert.equal(stopPosts.length, 2);
+  await retryDialog.getByRole('button', { name: '确认再次停发' }).click();
+  const stopped = desktop.getByText('已发出停止续批指令，任务 ' + jobId);
+  await stopped.waitFor();
+  assert.equal(stopPosts.length, 3);
+  assert.equal(stopPosts[2].jobId, jobId);
+  assert.notEqual(stopPosts[2].requestId, originalId);
+  await desktop.locator('[data-receipt-status="unknown"]').getByText(originalId).waitFor();
+  assert.equal(await running.isVisible(), false);
+  // 急停后的 GET 已确认任务结束。旧刷新响应不得恢复运行中任务或覆盖急停横幅。
+  await json(staleRoute, oldState);
+  await refreshReady.waitFor();
+  assert.equal(await running.isVisible(), false);
+  assert.equal(await stopped.isVisible(), true);
+
+  // 二次确认期间切换任务，不能向新目标重发。新任务仍可直接停发。
+  const beforeChange = { ...oldState.activeJob, id: 'bgj-running-003', message: '原任务仍在运行' };
+  currentState = { ...currentState, activeJob: beforeChange };
+  await refreshBtn.click();
+  await desktop.getByTestId('bg-overview-panel').getByText(beforeChange.message).waitFor();
+  dropNextStop = true;
+  await stopBtn.click();
+  await desktop.getByText(/仍在核对原请求/).waitFor();
+  assert.equal(stopPosts[3].jobId, beforeChange.id);
+  await stopBtn.click();
+  await retryDialog.getByRole('button', { name: '确认再次停发' }).waitFor();
+  const afterChange = { ...beforeChange, id: 'bgj-running-004', message: '新任务已启动' };
+  currentState = { ...currentState, activeJob: afterChange };
+  await retryDialog.getByRole('button', { name: '确认再次停发' }).click();
+  await desktop.getByText('停发目标已变化，请核对当前状态').waitFor();
+  await desktop.getByTestId('bg-overview-panel').getByText(afterChange.message).waitFor();
+  assert.equal(stopPosts.length, 4);
+  await stopBtn.click();
+  await desktop.getByText('已发出停止续批指令，任务 ' + afterChange.id).waitFor();
+  assert.equal(stopPosts[4].jobId, afterChange.id);
 
   // 7) 切页卸载清零凭据
   await desktop.locator('[data-testid="bg-cred-bitget-key"]').fill('unsaved_key_999');

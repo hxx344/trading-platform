@@ -76,7 +76,7 @@ export function BitgetKoruPreviewCard({
         {preview.sliceUsd !== undefined && preview.sliceCount !== undefined ? (
           <span data-testid="bg-preview-slices">预计 {preview.sliceCount} 批 · KORU 单边每批上限 {formatUsdAbs(preview.sliceUsd)}</span>
         ) : null}
-        <span>海力士总名义：{formatUsdAbs(preview.totalHynixUsd)}</span>
+        <span>海力士全部护盾委托名义合计 {formatUsdAbs(preview.totalHynixUsd)}</span>
         <span>预估手续费：{formatUsdAbs(preview.estimatedFeeUsd)}</span>
         <span>请求摘要：{preview.requestDigest.slice(0, 14)}</span>
       </div>

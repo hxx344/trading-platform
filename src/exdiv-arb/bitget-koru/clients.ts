@@ -174,6 +174,8 @@ export interface RemoteOrderDetailInfo {
   filledQty: string;
   avgPx: string | null;
   fee: string;
+  /** 仅用于交易所明确提供、可与逐笔 USDT 合计比对的费用。 */
+  reportedFeeUsd?: string;
   feeCcy: string | null;
   status: 'working' | 'partially_filled' | 'filled' | 'canceled' | 'expired';
   terminal: boolean;
@@ -707,7 +709,8 @@ export function createBitgetClient(options: VenueClientOptions = {}): VenuePriva
         else throw new ShapeError(`无法识别的 Bitget 订单状态：${rawState}`);
         const qty = amount(data.size, 'size', 'positive');
         const filledQty = cumulativeFill(data.baseVolume, qty, status);
-        const fee = optionalCash(data.fee ?? data.totalFee, 'fee') ?? '0';
+        const reportedFee = optionalCash(data.fee ?? data.totalFee, 'fee');
+        if (data.feeCoin && data.feeCoin !== 'USDT') throw new ShapeError('Bitget 详情手续费币种不可比');
         return {
           venue: 'bitget',
           symbol: params.symbol,
@@ -720,7 +723,8 @@ export function createBitgetClient(options: VenueClientOptions = {}): VenuePriva
           qty,
           filledQty,
           avgPx: isZero(filledQty) ? null : optionalPrice(data.priceAvg, 'priceAvg'),
-          fee,
+          fee: reportedFee ?? '0',
+          reportedFeeUsd: reportedFee ?? undefined,
           feeCcy: 'USDT',
           status,
           terminal: status === 'filled' || status === 'canceled',
@@ -782,15 +786,18 @@ export function createBitgetClient(options: VenueClientOptions = {}): VenuePriva
           if (Array.isArray(row.feeDetail) && row.feeDetail.length > 0) {
             for (const entry of row.feeDetail) {
               if (!isRecord(entry)) throw new VenueClientError('bitget', 'read-failed', 'Bitget 成交 feeDetail 格式无效');
-              const partFee = cashAmount(String(entry.totalFee ?? '0'), 'totalFee');
-              const ccy = typeof entry.feeCoin === 'string' && entry.feeCoin.trim() ? entry.feeCoin.trim().toUpperCase() : 'USDT';
+              const partFee = cashAmount(entry.totalFee, 'totalFee');
+              const ccy = typeof entry.feeCoin === 'string' && entry.feeCoin.trim() ? entry.feeCoin.trim().toUpperCase() : '';
+              if (!ccy) throw new ShapeError('Bitget 逐笔手续费缺少币种');
               if (ccy !== 'USDT' && !isZero(partFee)) {
                 throw new VenueClientError('bitget', 'read-failed', `Bitget 成交含非 USDT 手续费（${ccy}），须人工折算`);
               }
               fee = add(fee, partFee);
             }
-          } else if (row.fee !== undefined && row.fee !== '') {
-            fee = cashAmount(String(row.fee), 'fee');
+          } else if (row.feeDetail === undefined && row.feeCoin === 'USDT') {
+            fee = cashAmount(row.fee, 'fee');
+          } else {
+            throw new ShapeError('Bitget 逐笔手续费明细缺失或无效');
           }
           collectFill(byTradeId, {
             tradeId,
@@ -1291,7 +1298,9 @@ export function createBinanceClient(options: VenueClientOptions = {}): VenuePriv
 }
 
 /** OKX 私有客户端（KORU-USDT-SWAP / SKHYNIX-USDT-SWAP / SKHY-USDT-SWAP，含 7 类 algo 与 billId 分页校验）。 */
-export function createOkxClient(options: VenueClientOptions = {}): VenuePrivateClient {
+export function createOkxClient(options: VenueClientOptions & {
+  currentSpec?: (symbol: BitgetKoruSymbol) => { contractMultiplier: string; quantityStep: string } | null;
+} = {}): VenuePrivateClient {
   const fetchImpl: FetchLike = options.fetchImpl ?? ((url, init) => fetch(url, init));
   const now = options.now ?? Date.now;
   const timeoutMs = options.timeoutMs ?? DEFAULT_TIMEOUT_MS;
@@ -1303,9 +1312,14 @@ export function createOkxClient(options: VenueClientOptions = {}): VenuePrivateC
   async function getOkxContractSpec(
     symbol: BitgetKoruSymbol,
     signal: AbortSignal,
+    force = false,
   ): Promise<{ mult: string; lotSz: string; minSz: string }> {
+    const matchesMarket = (mult: string, lot: string) => {
+      const expected = options.currentSpec?.(symbol);
+      return !expected || (cmp(mult, expected.contractMultiplier) === 0 && cmp(mul(mult, lot), expected.quantityStep) === 0);
+    };
     const cached = okxSpecCache.get(symbol);
-    if (cached && now() - cached.fetchedAt <= OKX_SPEC_TTL_MS) {
+    if (!force && cached && now() - cached.fetchedAt <= OKX_SPEC_TTL_MS && matchesMarket(cached.mult, cached.lotSz)) {
       return { mult: cached.mult, lotSz: cached.lotSz, minSz: cached.minSz };
     }
     const instId = OKX_INST_ID_BY_SYMBOL[symbol];
@@ -1332,6 +1346,7 @@ export function createOkxClient(options: VenueClientOptions = {}): VenuePrivateC
       const mult = amount(mul(ctVal, ctMult), 'ctVal*ctMult', 'positive');
       const lotSz = reqPos(row.lotSz, 'lotSz');
       const minSz = reqPos(row.minSz, 'minSz');
+      if (!matchesMarket(mult, lotSz)) throw new ShapeError('OKX 私有折算与预览乘数或股数步长不一致');
       okxSpecCache.set(symbol, { mult, lotSz, minSz, fetchedAt: now() });
       return { mult, lotSz, minSz };
     } catch (err) {
@@ -1622,11 +1637,14 @@ export function createOkxClient(options: VenueClientOptions = {}): VenuePrivateC
       }
       let spec: { mult: string; lotSz: string; minSz: string };
       try {
-        spec = await getOkxContractSpec(input.symbol, options.signal);
+        spec = await getOkxContractSpec(input.symbol, options.signal, true);
       } catch (err) {
         return { kind: 'not-sent', message: describe(err) };
       }
       const szContracts = divFloorToStep(input.qty, spec.mult, spec.lotSz);
+      if (cmp(contractsToShares(szContracts, spec.mult), input.qty) !== 0) {
+        return { kind: 'not-sent', message: 'OKX 股数无法按当前合约乘数和步长精确折算' };
+      }
       if (isZero(szContracts) || cmp(szContracts, spec.minSz) < 0) {
         return {
           kind: 'not-sent',

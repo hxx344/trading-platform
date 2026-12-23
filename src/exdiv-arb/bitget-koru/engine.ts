@@ -8,7 +8,7 @@
 // - L039/L093/L207/L212/L233/L234 完整状态机与优雅停机；
 // - 全部 14 项写操作幂等 requestId 回执。
 import { createHash, randomUUID } from 'node:crypto';
-import { add, cmp, floorToStep, isZero, min as decMin, mul, sub } from '../../decimal.ts';
+import { add, cmp, floorToStep, fromUnits, isZero, min as decMin, mul, sub } from '../../decimal.ts';
 import { singleFlight } from '../../legs/single-flight.ts';
 import { sanitizeErrorText } from '../types.ts';
 import { createBitgetKoruAccounts, maskUid, type ResolvedAccountCredentials } from './accounts.ts';
@@ -200,7 +200,10 @@ export function createBitgetKoruEngine(options: BitgetKoruEngineOptions): Bitget
 
   const bitgetClient = createBitgetClient({ fetchImpl: options.fetch, now, timeoutMs: settleTimeoutMs });
   const binanceClient = createBinanceClient({ fetchImpl: options.fetch, now, timeoutMs: settleTimeoutMs });
-  const okxClient = createOkxClient({ fetchImpl: options.fetch, now, timeoutMs: settleTimeoutMs });
+  const okxClient = createOkxClient({
+    fetchImpl: options.fetch, now, timeoutMs: settleTimeoutMs,
+    currentSpec: symbol => findLegQuote(marketState, 'okx', symbol)?.spec ?? null,
+  });
   const clientOf = (venue: BitgetKoruVenue): VenuePrivateClient =>
     venue === 'bitget' ? bitgetClient : venue === 'binance' ? binanceClient : okxClient;
 
@@ -987,6 +990,7 @@ export function createBitgetKoruEngine(options: BitgetKoruEngineOptions): Bitget
 
     const recs = store.listPoolAccounts().filter(r => r.enabled);
     await Promise.all(recs.map(r => refreshAccountRemote(r, signal)));
+    if (epoch !== refreshEpoch) return;
 
     // 若已配置 Bitget/Binance 凭据，尝试补拉私有杠杆档位
     const bgRec = getBitgetPoolRecord();
@@ -998,6 +1002,7 @@ export function createBitgetKoruEngine(options: BitgetKoruEngineOptions): Bitget
       if (bgRes) {
         tierUpdates.push(
           bitgetClient.readTiers(bgRes.credentials, sym, signal).then(res => {
+            if (epoch !== refreshEpoch) return;
             const leg = marketState.legs.find(l => l.venue === 'bitget' && l.symbol === sym);
             if (leg && res.source === 'venue') { leg.tiers = res.tiers; leg.tierSource = 'venue'; }
           }).catch(() => undefined),
@@ -1006,6 +1011,7 @@ export function createBitgetKoruEngine(options: BitgetKoruEngineOptions): Bitget
       if (bnRes) {
         tierUpdates.push(
           binanceClient.readTiers(bnRes.credentials, sym, signal).then(res => {
+            if (epoch !== refreshEpoch) return;
             const leg = marketState.legs.find(l => l.venue === 'binance' && l.symbol === sym);
             if (leg && res.source === 'venue') { leg.tiers = res.tiers; leg.tierSource = 'venue'; }
           }).catch(() => undefined),
@@ -1053,7 +1059,7 @@ export function createBitgetKoruEngine(options: BitgetKoruEngineOptions): Bitget
         try {
           const parsed = JSON.parse(existing.responseJson) as { status?: number; code?: string; message?: string };
           throw new BitgetKoruError(
-            parsed.status === 400 ? 400 : 409,
+            parsed.status === 400 || parsed.status === 404 ? parsed.status : 409,
             parsed.code ?? 'request_id_rejected',
             parsed.message ?? '该请求编号已被权威拒单',
           );
@@ -1064,7 +1070,7 @@ export function createBitgetKoruEngine(options: BitgetKoruEngineOptions): Bitget
       }
       if (existing.responseJson) {
         const result = JSON.parse(existing.responseJson);
-        if (existing.referenceKind === 'job' && result?.job?.status === 'running') {
+        if (existing.referenceKind === 'job' && (result?.job?.status === 'running' || (result?.job && !result.state))) {
           const job = store.getJob(existing.referenceId);
           if (job) return { job: maskJobForView(job), state: stateView() } as T;
         }
@@ -1073,12 +1079,13 @@ export function createBitgetKoruEngine(options: BitgetKoruEngineOptions): Bitget
     }
 
     const writes = op !== 'bg-stop';
-    if (writes && mutationPending) throw new BitgetKoruError(409, 'job_in_progress', '已有账户变更或任务正在处理');
-    if (writes) { mutationPending = true; refreshEpoch++; }
+    const ownsMutation = writes && !mutationPending;
+    if (ownsMutation) { mutationPending = true; refreshEpoch++; }
     let dispatched = false;
     const markDispatched = (): void => { dispatched = true; };
     const promise = (async () => {
       try {
+        if (writes && !ownsMutation) throw new BitgetKoruError(409, 'job_in_progress', '已有账户变更或任务正在处理');
         const result = await fn(requestId, markDispatched);
         const refId = (result as { job?: { id?: string } })?.job?.id ?? requestId;
         if (dispatched && store.getTradeRequest(requestId)) {
@@ -1102,7 +1109,7 @@ export function createBitgetKoruEngine(options: BitgetKoruEngineOptions): Bitget
         if (
           !dispatched
           && err instanceof BitgetKoruError
-          && (err.status === 400 || err.status === 409)
+          && (err.status === 400 || err.status === 404 || err.status === 409)
           && err.code !== 'request_id_conflict'
         ) {
           try {
@@ -1130,7 +1137,7 @@ export function createBitgetKoruEngine(options: BitgetKoruEngineOptions): Bitget
     try {
       return await promise;
     } finally {
-      if (writes) { mutationPending = false; refreshEpoch++; }
+      if (ownsMutation) { mutationPending = false; refreshEpoch++; }
       inFlightRequests.delete(requestId);
     }
   }
@@ -1270,6 +1277,9 @@ export function createBitgetKoruEngine(options: BitgetKoruEngineOptions): Bitget
           if (!next.dividendTerms.inSettlementQueue || !next.dividendTerms.snapshotTimeUtc8.trim()) {
             throw new BitgetKoruError(400, 'dividend_terms_incomplete', '确认派息条款须勾选「处于现金股息结算队列」并填写快照时间（UTC+8）');
           }
+          if ((parseUtc8TimestampMs(next.dividendTerms.snapshotTimeUtc8) ?? 0) <= now()) {
+            throw new BitgetKoruError(409, 'dividend_terms_changed', '派息快照已过期，须重新填写再确认');
+          }
           if (dt.expectedTermsHash !== undefined && dt.expectedTermsHash !== nextHash) {
             throw new BitgetKoruError(409, 'dividend_terms_changed', '派息条款确认哈希不匹配，请刷新后重新确认');
           }
@@ -1297,6 +1307,11 @@ export function createBitgetKoruEngine(options: BitgetKoruEngineOptions): Bitget
   }
 
   function assertAccountReplaceable(rec: BitgetKoruPoolAccountRecord | null, newUid: string, newId: string): void {
+    const other = store.getPoolAccount(newId);
+    if (other && (other.accountId !== rec?.accountId || other.venue !== rec.venue
+      || (newId.startsWith('okx-') && other.kind === 'dedicated'))) {
+      throw new BitgetKoruError(409, 'duplicate_account_id', '账户编号已被其他账户占用');
+    }
     if (!rec || (rec.uid === newUid && rec.accountId === newId)) return;
     const pos = store.getAccountPosition(rec.venue, rec.uid);
     if ((pos && (pos.status !== 'flat' || hasAnyOwnedQty(pos))) || store.listUnresolvedOrdersByVenueUid(rec.venue, rec.uid).length) {
@@ -1535,6 +1550,9 @@ export function createBitgetKoruEngine(options: BitgetKoruEngineOptions): Bitget
       const accountId = typeof input.accountId === 'string' && /^[A-Za-z0-9][A-Za-z0-9_-]{1,40}$/.test(input.accountId.trim())
         ? input.accountId.trim()
         : `okx-${randomUUID().slice(0, 8)}`;
+      if (store.getPoolAccount(accountId) || /^(?:bitget|binance|okx)-(?:native|oil|dedicated)$/.test(accountId)) {
+        throw new BitgetKoruError(409, 'duplicate_account_id', 'OKX 专户不能使用已占用或平台保留的账户编号');
+      }
       const t = now();
       await accounts.upsertDedicatedOkx({
         accountId,
@@ -1975,7 +1993,7 @@ export function createBitgetKoruEngine(options: BitgetKoruEngineOptions): Bitget
     const totalEstimatedFee = Math.round(legs.reduce((s, l) => s + l.estimatedFeeUsd, 0) * 100) / 100;
     const totalKoruUsd = legs.find(l => l.venue === 'bitget' && l.symbol === KORU_SYMBOL)?.notionalUsd ?? 0;
     const totalKoruShares = legs.find(l => l.venue === 'bitget' && l.symbol === KORU_SYMBOL)?.shares ?? '0';
-    const totalHynixUsd = Math.round(legs.filter(l => l.venue === 'bitget' && l.symbol !== KORU_SYMBOL).reduce((s, l) => s + l.notionalUsd, 0) * 100) / 100;
+    const totalHynixUsd = Math.round(legs.filter(l => l.symbol !== KORU_SYMBOL).reduce((s, l) => s + l.notionalUsd, 0) * 100) / 100;
 
     const previewId = `bgp-${randomUUID().slice(0, 12)}`;
     const digest = hashPayload(`preview-${action}`, { legs, normParams, termsHash: termsGate.expectedHash, termsRevision: cfg.dividendTerms.termsRevision });
@@ -2058,6 +2076,27 @@ export function createBitgetKoruEngine(options: BitgetKoruEngineOptions): Bitget
       }
     }
 
+    // 对已配平合约只取整一次，按各户安全上限分配，不能逐户取整后裸平一边。
+    const paired = new Map<BitgetKoruSymbol, { bg: string; counter: string }>();
+    if (!normParams.accountId) {
+      for (const sym of ALL_SYMBOLS) {
+        let bg = '0';
+        let counter = '0';
+        let step: string | undefined;
+        for (const rec of allRecs) {
+          const qty = store.getAccountPosition(rec.venue, rec.uid)?.ownedQtyBySymbol[sym] ?? '0';
+          if (isZero(qty)) continue;
+          if (rec.venue === 'bitget') bg = add(bg, qty);
+          else counter = add(counter, qty);
+          const local = findLegQuote(marketState, rec.venue, sym)?.spec?.quantityStep;
+          if (local) step = step ? commonCoarserStep(step, local) : local;
+        }
+        if (!step || isZero(bg) || cmp(bg, counter) !== 0) continue;
+        const goal = floorToStep(effectiveRatio < 1 ? numberToDecimal(Number(bg) * effectiveRatio) : bg, step);
+        if (isZero(goal) || (normParams.fullClose && cmp(goal, bg) !== 0)) blockers.push(`${sym} 无法按共同步长等量平仓`);
+        paired.set(sym, { bg: goal, counter: goal });
+      }
+    }
     const legs: BitgetKoruPreviewLeg[] = [];
     for (const rec of allRecs) {
       const pos = store.getAccountPosition(rec.venue, rec.uid);
@@ -2082,14 +2121,21 @@ export function createBitgetKoruEngine(options: BitgetKoruEngineOptions): Bitget
           blockers.push(`缺少 ${rec.venue}:${sym} 合约步长规格`);
           continue;
         }
-        const scaledQty = effectiveRatio < 1 ? floorToStep(numberToDecimal(Number(capQty) * effectiveRatio), step) : floorToStep(capQty, step);
+        const allocation = paired.get(sym);
+        const bucket = rec.venue === 'bitget' ? 'bg' : 'counter';
+        const scaledQty = allocation
+          ? floorToStep(decMin(capQty, allocation[bucket]), step)
+          : floorToStep(effectiveRatio < 1 ? numberToDecimal(Number(capQty) * effectiveRatio) : capQty, step);
+        if (allocation) allocation[bucket] = sub(allocation[bucket], scaledQty);
         if (isZero(scaledQty)) continue;
         const side: 'buy' | 'sell' = expectedSide === 'long' ? 'sell' : 'buy';
         assertAllowedDirection(rec.venue, sym, side, true);
         const px = orderPrice(q, side, normParams.orderType);
         if (!px) { blockers.push(`${rec.venue}:${sym} 缺少平仓报价`); continue; }
         const notionalUsd = Math.round(Number(scaledQty) * Number(px) * 100) / 100;
-        const feeBps = rec.venue === 'bitget' ? cfg.fees.bitgetMakerBps : rec.venue === 'binance' ? cfg.fees.binanceMakerBps : cfg.fees.okxMakerBps;
+        const feeBps = normParams.orderType === 'ioc'
+          ? rec.venue === 'bitget' ? cfg.fees.bitgetTakerBps : rec.venue === 'binance' ? cfg.fees.binanceTakerBps : cfg.fees.okxTakerBps
+          : rec.venue === 'bitget' ? cfg.fees.bitgetMakerBps : rec.venue === 'binance' ? cfg.fees.binanceMakerBps : cfg.fees.okxMakerBps;
         legs.push({
           venue: rec.venue,
           accountId: rec.accountId,
@@ -2107,6 +2153,9 @@ export function createBitgetKoruEngine(options: BitgetKoruEngineOptions): Bitget
       }
     }
 
+    for (const [sym, remaining] of paired) {
+      if (!isZero(remaining.bg) || !isZero(remaining.counter)) blockers.push(`${sym} 账户可减量不足，无法等量平仓，请先交接`);
+    }
     if (legs.length === 0 && blockers.length === 0) blockers.push('当前没有可只减平仓的本模块归属持仓');
     const agg = computeAggregateState();
     const sliceCount = validateSlices(legs, normParams.sliceUsd, blockers);
@@ -2171,6 +2220,8 @@ export function createBitgetKoruEngine(options: BitgetKoruEngineOptions): Bitget
       cfg.counterVenue,
       mode,
       (venue, sym) => {
+        // 只减差额先保留完整股数，再按实际持仓账户的场所步长分配。
+        if (l084Exempt) return fromUnits(1n);
         const step = findLegQuote(marketState, venue, sym)?.spec?.quantityStep;
         if (!step) throw new BitgetKoruError(409, 'gate_blocked', `缺少 ${venue}:${sym} 合约步长规格`);
         return step;
@@ -2180,12 +2231,12 @@ export function createBitgetKoruEngine(options: BitgetKoruEngineOptions): Bitget
     for (const item of orderReduceBeforeAdd(plan)) {
       if (item.reduceOnly) {
         // reduce_residual：按实际持仓号拆分并逐户按 L205 封顶（支持 OKX 多号池与指定 accountId）
-        const holders = normParams.accountId
-          ? [store.getPoolAccount(normParams.accountId)!].filter(r => r.venue === item.venue)
-          : store.listPoolAccounts(item.venue).filter(r => {
-            const p = store.getAccountPosition(r.venue, r.uid);
-            return Boolean(p && !isZero(p.ownedQtyBySymbol[item.symbol] ?? '0'));
-          });
+        const holders = store.listPoolAccounts().filter(r => {
+          if ((r.venue === 'bitget') !== (item.venue === 'bitget')) return false;
+          if (normParams.accountId && r.accountId !== normParams.accountId) return false;
+          const p = store.getAccountPosition(r.venue, r.uid);
+          return p && !isZero(p.ownedQtyBySymbol[item.symbol]);
+        });
         let remaining = item.shares;
         for (const rec of holders) {
           if (isZero(remaining)) break;
@@ -2197,10 +2248,10 @@ export function createBitgetKoruEngine(options: BitgetKoruEngineOptions): Bitget
             continue;
           }
           const safeCap = computeL205SafeReduceCap(rec, pos, item.symbol, cache.positions);
-          const q = findLegQuote(marketState, item.venue, item.symbol);
+          const q = findLegQuote(marketState, rec.venue, item.symbol);
           const step = q?.spec?.quantityStep;
           if (!step) {
-            blockers.push(`缺少 ${item.venue}:${item.symbol} 合约步长规格`);
+            blockers.push(`缺少 ${rec.venue}:${item.symbol} 合约步长规格`);
             continue;
           }
           const shares = floorToStep(decMin(remaining, safeCap), step);
@@ -2209,9 +2260,9 @@ export function createBitgetKoruEngine(options: BitgetKoruEngineOptions): Bitget
           const px = orderPrice(q, item.side, 'ioc');
           if (!px) { blockers.push('缺少只减修复报价'); continue; }
           const notionalUsd = Math.round(Number(shares) * Number(px) * 100) / 100;
-          const feeBps = item.venue === 'bitget' ? cfg.fees.bitgetTakerBps : item.venue === 'binance' ? cfg.fees.binanceTakerBps : cfg.fees.okxTakerBps;
+          const feeBps = rec.venue === 'bitget' ? cfg.fees.bitgetTakerBps : rec.venue === 'binance' ? cfg.fees.binanceTakerBps : cfg.fees.okxTakerBps;
           legs.push({
-            venue: item.venue,
+            venue: rec.venue,
             accountId: rec.accountId,
             uidMasked: maskUid(rec.venue, rec.uid),
             symbol: item.symbol,
@@ -2222,9 +2273,10 @@ export function createBitgetKoruEngine(options: BitgetKoruEngineOptions): Bitget
             limitPrice: px,
             notionalUsd,
             estimatedFeeUsd: Math.round(notionalUsd * (feeBps / 10_000) * 100) / 100,
-            role: roleForLeg(item.venue, item.symbol, action),
+            role: roleForLeg(rec.venue, item.symbol, action),
           });
         }
+        if (!isZero(remaining)) blockers.push(`${item.symbol} 指定范围内仍有 ${remaining} 股无法安全只减，请核对持仓户和步长`);
         continue;
       }
 
@@ -2269,7 +2321,7 @@ export function createBitgetKoruEngine(options: BitgetKoruEngineOptions): Bitget
     }
 
     const projectedRisk = l084Exempt ? agg.risk : projectAdditions(legs, blockers, warnings);
-    if (legs.length === 0 && blockers.length === 0) blockers.push('当前四腿净敞口已平衡，无需残腿修复');
+    if (legs.length === 0 && blockers.length === 0) blockers.push(agg.exposure.balanced ? '当前四腿净敞口已平衡，无需残腿修复' : '净敞口低于可执行步长，请人工核对');
     const termsHash = l084Exempt ? null : computeDividendTermsHash(cfg.dividendTerms);
     const previewId = `bgp-${randomUUID().slice(0, 12)}`;
     const preview: BitgetKoruPreview = {
@@ -2463,14 +2515,15 @@ export function createBitgetKoruEngine(options: BitgetKoruEngineOptions): Bitget
         if (!latest.ok || latest.requestDigest !== preview.requestDigest) {
           throw new BitgetKoruError(409, 'preview_stale', latest.blockers.join('；') || '锁内复核发现执行方案已变化');
         }
-        if (action !== 'close') {
+        {
           for (const rec of lockedRecs) {
             const pos = store.getAccountPosition(rec.venue, rec.uid);
             const cache = remoteCache.get(cacheKey(rec.venue, rec.uid));
             if (!cache || cache.error || !resolvePoolRecord(rec)) throw new BitgetKoruError(409, 'precondition_failed', '缺少锁内账户快照');
             for (const sym of ALL_SYMBOLS) {
               const peer = knownPeerOwned.get(cacheKey(rec.venue, rec.uid))?.[sym] ?? '0';
-              if (cmp(sameSideRemoteQty(cache.positions, rec.venue, sym), add(pos?.ownedQtyBySymbol[sym] ?? '0', peer)) !== 0) {
+              const diff = cmp(sameSideRemoteQty(cache.positions, rec.venue, sym), add(pos?.ownedQtyBySymbol[sym] ?? '0', peer));
+              if (diff > 0 || (diff < 0 && action !== 'close')) {
                 throw new BitgetKoruError(409, 'preview_stale', '远端实仓与已知归属不一致，请刷新核对');
               }
             }
@@ -2556,7 +2609,12 @@ export function createBitgetKoruEngine(options: BitgetKoruEngineOptions): Bitget
           }
         };
 
-        const refreshBatch = async (batch: BitgetKoruPreviewLeg[]): Promise<void> => {
+        let remainingLegs: BitgetKoruPreviewLeg[] = [];
+        let batchQuotes: BitgetKoruPreviewLeg[] = [];
+        let quoteCheckedAt = 0;
+        const refreshBatch = async (): Promise<void> => {
+          quoteCheckedAt = now();
+          const batch = batchQuotes;
           const unique = new Map(batch.map(l => [`${l.venue}:${l.symbol}`, l]));
           const fresh = await Promise.all([...unique.values()].map(l => marketReader.fetchLeg(l.venue, l.symbol, execSignal)));
           for (const q of fresh) {
@@ -2575,20 +2633,22 @@ export function createBitgetKoruEngine(options: BitgetKoruEngineOptions): Bitget
           }
           assertContinue();
           const at = now();
-          for (const leg of batch) {
+          const repriced = remainingLegs.map(leg => {
             const q = findLegQuote(marketState, leg.venue, leg.symbol);
             const px = orderPrice(q, leg.side, leg.orderType);
             if (!px) throw new Error('缺少可执行报价');
             checkSendQuote(leg, leg.shares, px, q, at, cfg.maxBookAgeMs, cfg.maxSpreadBps, cfg.maxSlippageBps);
-          }
+            const limitPrice = decMax(px, leg.limitPrice);
+            return { ...leg, limitPrice, estimatedFeeUsd: leg.estimatedFeeUsd * Number(limitPrice) / Number(leg.limitPrice) };
+          });
           if (!preview.l084Exempt) {
             const blockers: string[] = [];
-            projectAdditions(batch, blockers, []);
+            projectAdditions(repriced, blockers, []);
             if (blockers.length) throw new Error(blockers.join('；'));
           }
         };
 
-        const send = async (leg: BitgetKoruPreviewLeg, qty: string): Promise<string> => {
+        const send = async (leg: BitgetKoruPreviewLeg, qty: string, firstOfPair = false): Promise<string> => {
           const rec = targetRecs.find(r => r.accountId === leg.accountId)!;
           const currentSeq = seq++;
           if (rec.venue === 'okx') {
@@ -2603,23 +2663,31 @@ export function createBitgetKoruEngine(options: BitgetKoruEngineOptions): Bitget
           }
           const attempts = leg.orderType === 'post_only' ? Math.min(100, Math.max(1, options.maxChaseAttempts ?? cfg.maxChaseAttempts)) : 1;
           for (let attempt = 0; attempt < attempts; attempt++) {
-            assertContinue();
+            if (job.stopRequested || execSignal.aborted || stopped) throw new Error('已停止续批');
             accounts.checkIdentity();
             const account = resolvePoolRecord(rec);
             if (!account) {
               job.status = 'attention';
               throw new Error('L207 账户身份已变化，停止发单');
             }
+            if (attempt > 0 || (firstOfPair && now() - quoteCheckedAt >= cfg.maxBookAgeMs / 3)) {
+              if (!preview.l084Exempt) await verifyRemote();
+              await refreshBatch();
+            }
+            assertContinue();
             if (leg.reduceOnly) {
               const mode = rec.accountMode === 'portfolio-margin' ? 'portfolio-margin' : 'standard';
               const positions = await withPhaseSignal(settleTimeoutMs, s =>
                 clientOf(rec.venue).readPositions(account.credentials, account.posMode, s, mode), [execSignal]);
               const pos = ensureAccountPosition(store, account, now());
+              const known = knownPeerOwned.get(cacheKey(rec.venue, rec.uid))?.[leg.symbol] ?? '0';
+              if (cmp(sameSideRemoteQty(positions, rec.venue, leg.symbol), add(pos.ownedQtyBySymbol[leg.symbol], known)) > 0) {
+                throw new Error('只减前发现新外仓，请刷新复核后重新预览');
+              }
               const cap = computeL205SafeReduceCap(rec, pos, leg.symbol, positions);
               if (cmp(qty, cap) > 0) throw new Error(`${leg.symbol} 可减量已降至 ${cap}，请重新核对`);
             }
-            const q = attempt === 0 ? findLegQuote(marketState, leg.venue, leg.symbol)
-              : await marketReader.fetchLeg(leg.venue, leg.symbol, execSignal);
+            const q = findLegQuote(marketState, leg.venue, leg.symbol);
             const price = orderPrice(q, leg.side, leg.orderType);
             if (!price) throw new Error('下单前无有效限价');
             const beforeSendGuard = (): void => {
@@ -2638,7 +2706,10 @@ export function createBitgetKoruEngine(options: BitgetKoruEngineOptions): Bitget
               beforeSendGuard, checkLedgerBlocked: () => memoryLedgerBlocked,
             });
             if (!isZero(result.filledQty)) anyLegFilled = true;
-            if (result.status === 'settled') return result.filledQty;
+            if (result.status === 'settled') {
+              remainingLegs = remainingLegs.filter(l => l !== leg);
+              return result.filledQty;
+            }
             if (result.status === 'rejected' && result.postOnlyRejected && attempt + 1 < attempts) {
               await sleepAbortable(Math.min(500, options.chaseWaitMs ?? cfg.chaseWaitMs), execSignal);
               continue;
@@ -2677,7 +2748,9 @@ export function createBitgetKoruEngine(options: BitgetKoruEngineOptions): Bitget
             if (index) await sleepAbortable(cfg.sliceIntervalSec * 1000, execSignal);
             if (job.stopRequested || execSignal.aborted) { job.status = 'stopped'; job.message = '已停止续批'; break; }
             if (index) await verifyRemote();
-            await refreshBatch(batch);
+            batchQuotes = batch;
+            remainingLegs = [...batch];
+            await refreshBatch();
             for (const sym of ALL_SYMBOLS) {
               const group = batch.filter(l => l.symbol === sym);
               if (!group.length) continue;
@@ -2690,7 +2763,7 @@ export function createBitgetKoruEngine(options: BitgetKoruEngineOptions): Bitget
                 requested = sub(cumulative, filled[sym]);
                 if (isZero(requested)) throw new Error('首腿部成不足以建立护盾，停止并核对残腿');
               }
-              const firstQty = await send(first, requested);
+              const firstQty = await send(first, requested, true);
               const shortFill = cmp(firstQty, requested) !== 0;
               if (shortFill) partial = true;
               if (isZero(firstQty)) {
@@ -2704,6 +2777,7 @@ export function createBitgetKoruEngine(options: BitgetKoruEngineOptions): Bitget
               filled[sym] = add(filled[sym], firstQty);
               const peers = group.slice(1);
               const paired = first.venue === 'bitget' && peers.length && cmp(add(...peers.map(l => l.shares)), first.shares) === 0;
+              if (!paired && shortFill && peers.length) throw new Error(`${sym} 非配平首腿部成，已暂停后续委托`);
               let remaining = firstQty;
               for (const leg of peers) {
                 const qty = paired ? decMin(remaining, leg.shares) : leg.shares;
@@ -3009,7 +3083,6 @@ export function createBitgetKoruEngine(options: BitgetKoruEngineOptions): Bitget
         createdAt: t,
         updatedAt: t,
       };
-      markDispatched();
       activeJobId = job.id;
       for (const rec of targets) activeJobUids.add(cacheKey(rec.venue, rec.uid));
 
@@ -3084,7 +3157,12 @@ export function createBitgetKoruEngine(options: BitgetKoruEngineOptions): Bitget
         job.status = 'completed';
         job.message = `L233 双读人工交接完成（mode=${mode}，账户数 ${targets.length}）`;
         job.updatedAt = now();
-        store.saveHandoff(updates, job);
+        store.acceptJob(job, {
+          requestId, operation: 'bg-handoff', subject: context?.sessionId?.trim() ?? '',
+          payloadHash: hashPayload('bg-handoff', input), state: 'accepted', rejectionCode: null,
+          responseJson: JSON.stringify({ job }), referenceKind: 'job', referenceId: job.id, acceptedAt: job.updatedAt,
+        }, updates);
+        markDispatched();
         for (const pos of updates) {
           const key = cacheKey(pos.venue, pos.uid);
           knownPeerOwned.set(key, pos.knownPeerOwnedBySymbol!);
@@ -3125,7 +3203,7 @@ export function createBitgetKoruEngine(options: BitgetKoruEngineOptions): Bitget
     const receipt = store.getTradeRequest(requestId, op || undefined, subject.trim());
     if (receipt?.state === 'accepted' && receipt.referenceKind === 'job' && receipt.responseJson) {
       const result = JSON.parse(receipt.responseJson);
-      if (result?.job?.status === 'running') {
+      if ((result?.job?.status === 'running' || (result?.job && !result.state))) {
         const job = store.getJob(receipt.referenceId);
         if (job) return { ...receipt, responseJson: JSON.stringify({ job: maskJobForView(job), state: stateView() }) };
       }

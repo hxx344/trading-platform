@@ -247,3 +247,40 @@ test('detail and per-trade identity, side and size must agree with the submitted
     assert.equal(f.read().bookedFilledQty, '0');
   }
 });
+
+for (const failure of ['error_500', 'not_found'] as const) {
+  test('急停丢失交易所号且首查 ' + failure + ' 时用原客户端号撤余，恢复后只入账实成量', async t => {
+    const f = fixture(t);
+    f.h.behavior.placeMode = () => ({ fillQty: '2', stayLive: true });
+    f.h.behavior.queryMode = () => failure;
+    f.mock.fetch = async (url, init) => {
+      const result = await f.h.fetch(url, init);
+      if (url.includes('/place-order')) {
+        f.stop.abort();
+        throw new Error('lost reply');
+      }
+      return result;
+    };
+    assert.equal((await f.execute()).status, 'uncertain');
+    assert.equal(f.h.orders[0]!.status, 'canceled');
+    assert.equal(f.read().remoteOrdId, f.h.orders[0]!.ordId);
+    assert.ok(f.read().acceptedAt);
+    assert.equal(f.owned(), '0');
+    f.h.behavior.queryMode = undefined;
+    assert.equal((await f.reconcile()).status, 'settled');
+    assert.equal(f.owned(), '2');
+    assert.equal(f.h.placedRequests.length, 1);
+  });
+}
+
+test('Bitget 逐笔手续费缺失、币种不明或与详情冲突不能结清', async t => {
+  for (const entries of [[], [{ feeCoin: 'USDT' }], [{ totalFee: '-0.2' }], [{ feeCoin: 'USDT', totalFee: '-9' }]]) {
+    const f = fixture(t);
+    f.h.behavior.bitgetFeeDetailOverride = entries;
+    const result = await f.execute();
+    assert.equal(result.status, 'uncertain');
+    assert.equal(f.owned(), '0');
+    assert.equal(f.read().bookedFee, '0');
+    assert.equal(f.read().filledQty, '10');
+  }
+});

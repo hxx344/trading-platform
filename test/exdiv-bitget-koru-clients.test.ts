@@ -186,14 +186,14 @@ test('R3 fixes: OKX ctVal*ctMult conversion & fail-closed parsing, market books 
   const creds = { apiKey: 'okx-key-1', apiSecret: 'okx-secret-1', passphrase: 'okx-passphrase-1' };
   const client = createOkxClient({ fetchImpl: harness.fetch, now: harness.now });
 
-  // Place 25 shares with ctVal*ctMult=10, lotSz=1 -> floor(25/10)=2 contracts sent
+  // 20 股精确折成 2 张，不允许向下取整后静默少发。
   const placed = await client.placeOrder(creds, {
     symbol: KORU_SYMBOL,
     clOrdId: 'bk1000000000001ok000900',
     side: 'sell',
     orderType: 'post_only',
     price: '100.00',
-    qty: '25',
+    qty: '20',
     reduceOnly: false,
     posMode: 'one-way',
   }, { signal: AbortSignal.timeout(5000) });
@@ -418,4 +418,26 @@ test('Binance PM uses adjusted equity and filters multi-order account trades by 
   }
   const fills = await bn.readOrderFills(creds, { symbol: KORU_SYMBOL, ordId: h.orders[1]!.ordId }, signal, mode);
   assert.deepEqual(fills.map(f => [f.ordId, f.qty]), [[h.orders[1]!.ordId, '2']]);
+});
+
+test('OKX 乘数暖缓存切换后按最新规格发单，拒绝余股与显式规格冲突', async () => {
+  const h = createFakeBitgetKoruHarness();
+  const creds = { apiKey: 'okx-key-1', apiSecret: 'okx-secret-1', passphrase: 'okx-passphrase-1' };
+  let mult = '1';
+  const client = createOkxClient({ fetchImpl: h.fetch, now: h.now, currentSpec: () => ({ contractMultiplier: mult, quantityStep: mult }) });
+  const place = (id: string, qty = '10') => client.placeOrder(creds, {
+    symbol: KORU_SYMBOL, clOrdId: id, side: 'sell', orderType: 'post_only',
+    price: '100', qty, reduceOnly: false, posMode: 'one-way',
+  }, { signal: AbortSignal.timeout(5000) });
+  const set = (ctVal: string) => { h.behavior.okxContractSpec = { 'KORU-USDT-SWAP': { ctVal, lotSz: '1', minSz: '1' } }; };
+  set('1');
+  assert.equal((await place('initial')).kind, 'accepted');
+  assert.equal(h.placedRequests[0]!.body.sz, '10');
+  set('2');
+  assert.equal((await place('mismatch')).kind, 'not-sent');
+  mult = '2';
+  assert.equal((await place('aligned')).kind, 'accepted');
+  assert.equal(h.placedRequests[1]!.body.sz, '5');
+  assert.equal((await place('odd', '11')).kind, 'not-sent');
+  assert.equal(h.placedRequests.length, 2);
 });

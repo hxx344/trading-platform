@@ -547,8 +547,8 @@ function createDevBitgetKoruEngine(): BitgetKoruEngine {
     const totalKoruUsd = action === 'open' ? Number(input.targetKoruUsd ?? 10_000) : 0;
     const sliceUsd = Number(input.sliceUsd ?? config.defaultSliceUsd);
     const totalKoruShares = (totalKoruUsd / 5.802).toFixed(2);
-    const totalHynixUsd = Number((totalKoruUsd * config.hynixRatio).toFixed(2));
-    const halfHynixUsd = Number((totalHynixUsd * (config.hynixSplitMode === 'split_50_50' ? 0.5 : 1)).toFixed(2));
+    const oneSideHynixUsd = Number((totalKoruUsd * config.hynixRatio).toFixed(2));
+    const halfHynixUsd = Number((oneSideHynixUsd * (config.hynixSplitMode === 'split_50_50' ? 0.5 : 1)).toFixed(2));
     const counterVenue: CounterVenue = config.counterVenue;
     const counterAcc = counterVenue === 'okx'
       ? accounts.okx.find(a => a.enabled && (!input.accountId || input.accountId === a.accountId))
@@ -623,7 +623,7 @@ function createDevBitgetKoruEngine(): BitgetKoruEngine {
     if (action !== 'open') legs.length = 0;
     else {
       for (const leg of legs.slice(1, 3)) {
-        if (!totalHynixUsd || (config.hynixSplitMode === 'skhy_only' && leg.symbol === 'SKHYNIXUSDT')
+        if (!oneSideHynixUsd || (config.hynixSplitMode === 'skhy_only' && leg.symbol === 'SKHYNIXUSDT')
           || (config.hynixSplitMode === 'skhynix_only' && leg.symbol === 'SKHYUSDT')) {
           legs.splice(legs.indexOf(leg), 1);
           continue;
@@ -653,7 +653,7 @@ function createDevBitgetKoruEngine(): BitgetKoruEngine {
       ...(action === 'open' || action === 'close' ? { sliceUsd, sliceCount: Math.ceil(totalKoruUsd / sliceUsd) } : {}),
       totalKoruUsd,
       totalKoruShares,
-      totalHynixUsd,
+      totalHynixUsd: Number(legs.filter(l => l.symbol !== 'KORUUSDT').reduce((sum, leg) => sum + leg.notionalUsd, 0).toFixed(2)),
       estimatedFeeUsd: Number(legs.reduce((sum, leg) => sum + leg.estimatedFeeUsd, 0).toFixed(2)),
       projectedRisk,
       warnings: action === 'open' ? ['离线替身预览，未连接真实交易所'] : [],

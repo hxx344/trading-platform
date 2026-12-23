@@ -4,7 +4,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { api, ApiError, writeTradeRequest } from '../api.ts';
 import { useDialogGuard } from '../AppDialog.tsx';
-import { submitDomainTrade } from '../domain-trade-requests.ts';
+import { scopedStopQuestion, submitDomainTrade } from '../domain-trade-requests.ts';
 import { isPreDispatchAuthRejection } from '../shared/pre-dispatch-rejection.ts';
 import { RequestIds } from '../shared/request-ids.ts';
 import { StepUpCancelledError, StepUpUnavailableError } from '../shared/step-up-client.ts';
@@ -24,6 +24,7 @@ import {
   estimateCapitalPlan,
   finiteNum,
   formatBitgetKoruErrorHint,
+  formatUsdAbs,
   HANDOFF_MODE_LABELS,
   isConfigDraftDirty,
   isDividendTermsContentChanged,
@@ -117,6 +118,7 @@ export function useBitgetKoru(onExpired: () => void, enabled = true) {
   // 独立停止链路，严禁与 busyRef 互斥，保证任务执行期间可随时急停
   const [stopping, setStopping] = useState(false);
   const stoppingRef = useRef(false);
+  const stopGeneration = useRef(0);
   const setStoppingSync = useCallback((next: boolean) => {
     stoppingRef.current = next;
     if (isAlive()) setStopping(next);
@@ -411,16 +413,17 @@ export function useBitgetKoru(onExpired: () => void, enabled = true) {
 
   // 1. 刷新三所实时行情
   const onRefreshMarket = async () => {
-    if (busyRef.current) return;
+    if (busyRef.current || stoppingRef.current) return;
+    const generation = stopGeneration.current;
     setBusySync('refresh');
     setBanner(null);
     try {
       const next = await api<BitgetKoruStateView>(`${BASE}/refresh`, { body: {}, timeoutMs: 20_000 });
-      if (!isAlive()) return;
+      if (!isAlive() || generation !== stopGeneration.current) return;
       if (next && typeof next === 'object') commit(next);
       setBanner({ tone: 'success', text: '已刷新 Bitget / Binance / OKX 三所盘口、资金费、档位与账户快照' });
     } catch (err) {
-      handleError(err, '刷新三所行情失败');
+      if (generation === stopGeneration.current) handleError(err, '刷新三所行情失败');
     } finally {
       setBusySync(null);
     }
@@ -720,7 +723,7 @@ export function useBitgetKoru(onExpired: () => void, enabled = true) {
         : '';
       const scope = [...new Set(preview.legs.map(leg => `${leg.venue.toUpperCase()} ${leg.uidMasked ?? leg.accountId}`))].join('、');
       const ok = await confirm(
-        `确认提交「${ACTION_LABELS[action]}」？账户为 ${scope}。${batch}共 ${preview.legs.length} 条腿，KORU 总量 ${preview.totalKoruShares} 股（$${preview.totalKoruUsd.toFixed(2)}），海力士名义 $${preview.totalHynixUsd.toFixed(2)}，预估手续费 $${preview.estimatedFeeUsd.toFixed(2)}。`,
+        `确认提交「${ACTION_LABELS[action]}」？账户为 ${scope}。${batch}共 ${preview.legs.length} 条腿，KORU 总量 ${preview.totalKoruShares} 股（$${preview.totalKoruUsd.toFixed(2)}），海力士全部护盾委托名义合计 ${formatUsdAbs(preview.totalHynixUsd)}，预估手续费 $${preview.estimatedFeeUsd.toFixed(2)}。`,
         { title: `确认${ACTION_LABELS[action]}`, confirmLabel: '确认实盘提交', tone: action === 'close' ? 'default' : 'danger' },
       );
       if (!ok || !isAlive() || !stillValid()) return;
@@ -761,11 +764,15 @@ export function useBitgetKoru(onExpired: () => void, enabled = true) {
   // 5. 紧急停止续批（独立锁，不阻塞于 busyRef）
   const onStopJob = async () => {
     if (stoppingRef.current) return;
+    // 手动刷新走独立 POST。急停后不允许其旧快照和提示覆盖重新核对的结果。
+    stopGeneration.current += 1;
     setStoppingSync(true);
     clearPreviews();
     setBanner(null);
     try {
       const activeId = stateRef.current?.activeJob?.id;
+      const sameTarget = (view: BitgetKoruStateView | null) =>
+        isAlive() && view !== null && view.activeJob?.id === activeId;
       const res = await submitDomainTrade<{ job: BitgetKoruJob | null }>(
         'exdiv-arb',
         'bg-stop',
@@ -773,8 +780,24 @@ export function useBitgetKoru(onExpired: () => void, enabled = true) {
           requestId,
           ...(activeId ? { jobId: activeId } : {}),
         }, { timeoutMs: 15_000 }),
-        { accepts: r => Boolean(r && typeof r === 'object' && 'job' in r) },
+        {
+          accepts: r => Boolean(r && typeof r === 'object' && 'job' in r && (!activeId || r.job === null || r.job?.id === activeId)),
+          stop: {
+            // 首次点击直接停发。原号结果未知时，确认前后都要现读核对同一个任务。
+            target: `bg-stop:${activeId ?? 'pending'}`,
+            visible: () => sameTarget(stateRef.current),
+            current: async () => {
+              const latest = await api<BitgetKoruStateView>(`${BASE}/state`, { timeoutMs: 10_000 });
+              return sameTarget(latest) && sameTarget(stateRef.current) && !latest.activeJob?.stopRequested;
+            },
+            confirm: originalId => confirm(scopedStopQuestion(originalId,
+              activeId ? `确认再次停止任务 ${activeId} 的后续批次？` : '尚未显示任务编号，确认再次停止在途提交的后续批次？'), {
+              title: '再次停止续批', confirmLabel: '确认再次停发', tone: 'danger',
+            }),
+          },
+        },
       );
+      if (res.state === 'cancelled') return;
       await refresh();
       if (isAlive()) {
         setBanner({
@@ -783,11 +806,12 @@ export function useBitgetKoru(onExpired: () => void, enabled = true) {
             ? res.value.job
               ? `已发出停止续批指令，任务 ${res.value.job.id} 处于「${JOB_STATUS_LABELS[res.value.job.status]}」。请核对原号成交、撤余和剩余敞口。`
               : '当前没有可停止的任务。若提交仍在途中，请继续核对任务和委托状态。'
-            : `已按原请求号核实停止指令（${res.state}）`,
+            : `已按原请求号 ${res.requestId} 核实停止指令，请核对最新任务状态。`,
         });
       }
     } catch (err) {
       handleError(err, '停止续批失败');
+      if (isAlive()) void refresh();
     } finally {
       setStoppingSync(false);
     }

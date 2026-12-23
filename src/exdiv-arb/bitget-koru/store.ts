@@ -148,7 +148,6 @@ export interface BitgetKoruStore {
   listAccountPositions(venue?: BitgetKoruVenue): BitgetKoruAccountPositionRecord[];
   getAccountPosition(venue: BitgetKoruVenue, uid: string): BitgetKoruAccountPositionRecord | null;
   saveAccountPosition(record: BitgetKoruAccountPositionRecord): BitgetKoruAccountPositionRecord;
-  saveHandoff(positions: BitgetKoruAccountPositionRecord[], job: BitgetKoruJob): void;
   acceptJob(job: BitgetKoruJob, receipt: BitgetKoruTradeRequestRecord, positions: BitgetKoruAccountPositionRecord[]): void;
   upsertJob(job: BitgetKoruJob): void;
   getJob(id: string): BitgetKoruJob | null;
@@ -699,10 +698,6 @@ export function openBitgetKoruStore(
       listAccountPositions,
       getAccountPosition,
       saveAccountPosition,
-      saveHandoff: (positions, job) => tx(() => {
-        for (const pos of positions) saveAccountPositionRow(pos);
-        saveJobRow(job);
-      }),
       acceptJob: (job, receipt, positions) => tx(() => {
         for (const pos of positions) saveAccountPositionRow(pos);
         saveJobRow(job);

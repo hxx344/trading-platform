@@ -639,13 +639,13 @@ async function settleOriginal(
       const result = await phase(sig => client.cancelOrder(account.credentials, ref(), { signal: sig, mode })).catch(() => null);
       // 撤单超时、查无、被拒都不证明原单终态，以原号重查为准。
       if (result?.kind !== 'accepted') return;
-      if ((result.ordId && result.ordId !== order.remoteOrdId) || (result.clOrdId && result.clOrdId !== clOrdId)) {
+      if ((result.ordId && order.remoteOrdId && result.ordId !== order.remoteOrdId) || (result.clOrdId && result.clOrdId !== clOrdId)) {
         throw new Error('撤余回执与原号不一致');
       }
-      if (result.filledQty !== undefined && cmp(result.filledQty, order.filledQty) > 0) {
-        order.filledQty = result.filledQty;
-        persist('撤余回执成交下界写盘');
-      }
+      if (result.ordId && result.clOrdId === clOrdId) order.remoteOrdId ??= result.ordId;
+      order.acceptedAt ??= deps.now();
+      if (result.filledQty !== undefined && cmp(result.filledQty, order.filledQty) > 0) order.filledQty = result.filledQty;
+      persist('撤余回执与成交下界写盘');
     };
     const readFills = (ordId: string) => phase(sig => client.readOrderFills(account.credentials, { symbol, ordId }, sig, mode));
 
@@ -654,11 +654,11 @@ async function settleOriginal(
       try {
         detail = await query();
       } catch (err) {
-        // 急停时已收到交易所订单号，即使首查失败也尝试撤余。失败证据不能靠一次撤单回执消除。
-        if (stopSignal?.aborted && order.remoteOrdId) await cancel();
+        // 急停时首查失败也按原号撤余。交易所号丢失时使用落盘的客户端号，撤余回执不作成交结论。
+        if (stopSignal?.aborted) await cancel();
         throw err;
       }
-      if (detail === null && stopSignal?.aborted && order.remoteOrdId) await cancel();
+      if (detail === null && stopSignal?.aborted) await cancel();
     } catch (err) {
       return unresolved(`核单查询失败（已清零查无计数）：${sanitizeErrorText(err)}`);
     }
@@ -748,6 +748,9 @@ async function settleOriginal(
       const sum = summarizeFills(order.fillsByTradeId);
       if (cmp(sum.totalQty, detail.filledQty) !== 0 || cmp(summarizeFills(fresh.fillsByTradeId).totalQty, detail.filledQty) !== 0) {
         throw new Error(`成交明细与委托详情不一致（${sum.totalQty}/${detail.filledQty}）`);
+      }
+      if (detail.reportedFeeUsd !== undefined && cmp(sum.totalFee, detail.reportedFeeUsd) !== 0) {
+        throw new Error('逐笔 USDT 手续费与原单详情不一致');
       }
       order.avgPx = sum.avgPx;
       order.fee = sum.totalFee;

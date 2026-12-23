@@ -33,5 +33,5 @@ test('分组状态分别提示，未核对合约需提醒持仓偏低', () => {
   assert.equal(poolGroupingText(pool({})), null);
   const partial = poolGroupingText(pool({ grouping: 'ready', group: { count: 1, notional: 1, unchecked: 3, checkedAt: 1 } }));
   assert.equal(partial.warn, true);
-  assert.match(partial.text, /3 个合约未核对/);
+  assert.match(partial.text, /3 个合约无法核对/);
 });

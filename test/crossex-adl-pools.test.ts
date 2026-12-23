@@ -53,18 +53,20 @@ async function settled(pools: AdlPools, symbol = GATE_KORU) {
   throw new Error('分组核对未结束');
 }
 
-test('同池判定要求至少 3 个共同日期且逐日相等，空池不算同池', () => {
+test('同池判定要求至少 3 个共同日期且逐日相等，空池和天数不足时无法判断', () => {
   const target = parseGateHistory(days(5, 4, 3, 2));
   assert.equal(samePool(target, parseGateHistory(days(5, 4, 3))), true);
-  assert.equal(samePool(target, parseGateHistory(days(5, 4))), false);
+  assert.equal(samePool(target, parseGateHistory(days(5, 4))), null);
+  assert.equal(samePool(target, parseGateHistory(days(5, 9))), false);
   assert.equal(samePool(target, parseGateHistory(days(5, 4, 3.01))), false);
-  assert.equal(samePool(parseGateHistory(days(0, 0, 0)), parseGateHistory(days(0, 0, 0))), false);
+  assert.equal(samePool(parseGateHistory(days(0, 0, 0)), parseGateHistory(days(0, 0, 0))), null);
 });
 
 test('Gate 持仓按单边折算，坏行不影响其他合约，深度只计 1% 以内', () => {
   const { rows, skipped } = parseGateTickers([
-    ticker('KORU_USDT', '200'), ticker('BAD_USDT', 'x'), ticker('NEW_USDT', '2', { change_percentage: 'n/a' }),
+    ticker('KORU_USDT', '200'), ticker('BAD_USDT', 'x'), ticker('NEW_USDT', '2', { change_percentage: 'n/a' }), ticker('FLAT_USDT', '2', { change_percentage: 0 }),
   ]);
+  assert.equal(rows.get('FLAT_USDT')!.change, 0);
   assert.equal(rows.get('KORU_USDT')!.notional, 5000);
   assert.equal(rows.get('NEW_USDT')!.change, null);
   assert.deepEqual(skipped, ['BAD_USDT']);
@@ -122,6 +124,14 @@ test('少量合约核对失败时计入未核对数', async t => {
 
 test('同池合约的持仓数据无效时计入未核对数，其他池的不计', async t => {
   const f = fixture({ '/usdt/tickers': [ticker('KORU_USDT', '200'), ticker('SOXL_USDT', 'x'), ticker('BTC_USDT', 'x')] });
+  t.after(() => f.pools.stop());
+  const { group } = await settled(f.pools);
+  assert.equal(group!.count, 1);
+  assert.equal(group!.unchecked, 1);
+});
+
+test('新上市合约历史不足 3 天且余额相同时计入未核对数', async t => {
+  const f = fixture({ '/insurance/SOXL_USDT': days(143, 142) });
   t.after(() => f.pools.stop());
   const { group } = await settled(f.pools);
   assert.equal(group!.count, 1);

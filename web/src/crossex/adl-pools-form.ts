@@ -36,7 +36,7 @@ export function poolGroupingText(pool: AdlPool): { text: string; warn: boolean }
   if (!pool.group) return pool.grouping ? { text: '同池持仓暂无数据', warn: true } : null;
   const { unchecked, checkedAt } = pool.group;
   return {
-    text: '同池按余额历史推断 · ' + stamp(checkedAt) + (unchecked ? ' · 另有 ' + unchecked + ' 个合约未核对，同池持仓可能偏低' : ''),
+    text: '同池按余额历史推断 · ' + stamp(checkedAt) + (unchecked ? ' · 另有 ' + unchecked + ' 个合约无法核对，同池持仓可能偏低' : ''),
     warn: unchecked > 0,
   };
 }

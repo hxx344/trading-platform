@@ -8,7 +8,7 @@ import { openBitgetKoruStore } from '../src/exdiv-arb/bitget-koru/store.ts';
 import { BitgetKoruError, EXDIV_BITGET_KORU_ACCOUNTS_FILE, KORU_SYMBOL } from '../src/exdiv-arb/bitget-koru/types.ts';
 import { DatabaseSync } from 'node:sqlite';
 import { writeFileSync } from 'node:fs';
-import { createFakeBitgetKoruHarness } from './helpers/fake-bitget-koru.ts';
+import { createFakeBitgetKoruHarness as createBaseHarness } from './helpers/fake-bitget-koru.ts';
 
 function makeTempDir(): string {
   return mkdtempSync(join(tmpdir(), 'bk-engine-test-'));
@@ -40,12 +40,17 @@ async function execWithPreview(
   return engine.executeRepair(payload, context);
 }
 
-async function setupConfiguredEngine(dir: string, harness: ReturnType<typeof createFakeBitgetKoruHarness>, extraOpts: Record<string, unknown> = {}) {
+function createFakeBitgetKoruHarness() {
+  const harness = createBaseHarness();
   // 引擎与凭据池用例会在同一 Linux runner 并行，真实 UID 锁不按临时数据目录隔离。
   // 同一用例重启复用 harness，继续使用原 UID，保留跨进程锁的生产行为。
   harness.venues.bitget.uid = `engine-bg-${process.pid}`;
   harness.venues.binance.uid = `engine-bn-${process.pid}`;
   harness.venues.okxByApiKey.get('okx-key-1')!.uid = `71${process.pid}01`;
+  return harness;
+}
+
+async function setupConfiguredEngine(dir: string, harness: ReturnType<typeof createFakeBitgetKoruHarness>, extraOpts: Record<string, unknown> = {}) {
   const engine = createBitgetKoruEngine({
     dataDir: dir,
     now: harness.now,

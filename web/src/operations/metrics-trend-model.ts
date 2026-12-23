@@ -253,8 +253,12 @@ export function buildChartGeometry(
     return Math.round((PAD_TOP + (1 - ratio) * plotH) * 10) / 10;
   };
 
-  // Long ranges must not bridge downtime just because the selected span is large.
-  const gapBreakMs = bucketMs * 2;
+  // Aggregated timestamps are the last actual sample, not the centre of a bucket.
+  // Clamp the inclusive right endpoint to the final bucket just as the server does.
+  const lastSlot = Math.ceil(span / bucketMs) - 1;
+  const slot = (ts: number) => Math.min(lastSlot, Math.floor((ts - from) / bucketMs));
+  const separated = (previous: number, current: number) => bucketMs > 60_000
+    ? slot(current) > slot(previous) + 1 : current - previous > bucketMs * 1.5;
   const seriesPaths = series.map(s => {
     const segments: string[] = [];
     let prevTs: number | null = null;
@@ -268,7 +272,7 @@ export function buildChartGeometry(
       }
       const x = xOf(pt.ts);
       const y = yOf(val);
-      const cmd = prevTs === null || pt.ts - prevTs > gapBreakMs ? 'M' : 'L';
+      const cmd = prevTs === null || separated(prevTs, pt.ts) ? 'M' : 'L';
       // An SVG move without a following line has no ink. Retain it as a separate marker.
       if (cmd === 'M' && single) isolated.push(single);
       single = cmd === 'M' ? { x, y } : null;

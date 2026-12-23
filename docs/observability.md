@@ -108,7 +108,7 @@ node --expose-gc scripts/measure-runtime-memory.ts ring
 ### 6.3 执行器堆与四服务 CPU、GC 历史（2026-12-24，R3）
 
 - 交付范围为执行器、行情、DEX、控制面四个常驻服务。仅 `deploy/trading-platform.service` 将默认老生代从 384 调至 768 MiB，保留现有环境覆盖。更新涉及组件重启，需由运维安排无在途交易的维护窗口。独立远程 MEV 节点、外部进程、交易逻辑、风控、账户、鉴权、业务库和采集频率保持原状。
-- `src/core/` 采集进程累计 CPU 与主 V8 实例 GC，`src/market/server.ts`、`src/dex/{server,protocol}.ts` 沿用私有状态通道，`src/control/main.ts` 仅在回环就绪探测转入私有套接字时附带本进程计数。经 `src/http.ts`、`src/service/{main,health-watch,obs-wiring,metrics-history}.ts` 传递。就绪响应不变，采样不能影响可用判据。只在原有登录会话的历史接口展示，不扩展只读令牌权限。
+- `src/core/` 采集进程累计 CPU 与主 V8 实例 GC，`src/market/server.ts`、`src/dex/{server,protocol}.ts` 沿用私有状态通道，`src/control/main.ts` 仅在回环就绪探测转入私有套接字时附带本进程计数。经 `src/http.ts`、`src/service/{main,health-watch,obs-wiring,metrics-history}.ts` 传递。通过本轮就绪请求的随机标识关联控制面计数，繁忙或旧版未回传时留空。就绪响应不变，采样不能影响可用判据。只在原有登录会话的历史接口展示，不扩展只读令牌权限。
 - 运行状态 `web/src/operations/MetricsTrendPanel.tsx` 与趋势模型沿用 SVG、1h/6h/24h/7d、本页选择状态和原轮询。独立两图按进程对照，横轴为时间，纵轴为 CPU 单核百分比或 GC 指标。上限 240 个时间点，缺数断线。桌面与手机检查键盘、触摸、陈旧和空态。每分钟按进程单调时钟差分，CPU 可高于 100%，GC 统计次数、大回收次数、耗时与时间占比，后者不能当作 GC 工作线程 CPU。重启、陈旧、倒退、旧进程缺值均留空。
 - 从长期驻留的行情投影、读缓存和观测查询检查对象保留，按实测优化。对照上一版以相同输入验证结果和耗时、CPU 时间、内存占用，分项记录 5 倍目标。服务端真实峰值需更新后同负载复核。
 - `metrics_runtime` 以时间和服务为主键。CPU 取 `process.cpuUsage()` 用户与内核微秒增量除以实际区间毫秒数再除 10。GC 取 `PerformanceObserver` 的 minor 和 major 事件，不重复计增量步骤和弱回调。每个桶保留 CPU 与 GC 占比的各自峰值，GC 毫秒数和大小回收次数仅加总有效观测。短于 30 秒或长于 90 秒的间隔留空，长区间各进程峰值可能不同步。只保留首尾、近期告警所需的原始行和图表聚合点，避免 7 天全量复制。

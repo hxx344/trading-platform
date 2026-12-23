@@ -148,7 +148,7 @@ export function createSettlementCollector({ clock, store, cache, reader, quotes,
     hydrate();
   }
 
-  function terms(e: Entry, records: SettledFundingRecord[], skipUnchanged = false) {
+  function terms(e: Entry, records: SettledFundingRecord[], mode: 'sync' | 'publish' | 'commit' = 'commit') {
     const q = quotes.get(e.key), m = e.market;
     if (m.exchange === 'kraken') return { interval: 3_600_000, anchor: 0 };
     const valid = q && q.historyIdentity === e.identity && (q.listedAt ?? null) === e.listedAt;
@@ -156,8 +156,10 @@ export function createSettlementCollector({ clock, store, cache, reader, quotes,
       ? q.fundingIntervalHours : m.fundingIntervalHours;
     const next = (valid && q.nextFundingAt) || Number(m.nextFundingAt);
     // A new bid/ask alone does not change the schedule. Never retain a superseded quote.
-    if (skipUnchanged) {
-      if (e.termsHours === hours && Object.is(e.termsNext, next)) return e.data.schedule ?? null;
+    // Remember the inputs of the complete month even when its tail lies outside the
+    // nine-day view. A commit may use an incomplete page and must not alter this cache.
+    if (mode !== 'commit') {
+      if (mode === 'sync' && e.termsHours === hours && Object.is(e.termsNext, next)) return e.data.schedule ?? null;
       e.termsHours = hours;
       e.termsNext = next;
     }
@@ -165,8 +167,7 @@ export function createSettlementCollector({ clock, store, cache, reader, quotes,
   }
   function publish(e: Entry, records: SettledFundingRecord[]) {
     const s = e.state, to = s.to, from = Math.max(s.from, to - MONTH);
-    e.termsNext = undefined; // The fallback cadence depends on the new records.
-    const schedule = terms(e, records);
+    const schedule = terms(e, records, 'publish');
     const last = records.at(-1)?.time;
     const slot = schedule && to ? settlementSlot(to, schedule) : 0;
     e.late = slot && slot >= from && (!last || last < slot) ? slot : null;
@@ -197,7 +198,7 @@ export function createSettlementCollector({ clock, store, cache, reader, quotes,
   function syncTerms(e: Entry) {
     if (!e.state.to) return;
     if (e.market.exchange === 'kraken') return; // Fixed hourly terms, also used by publish().
-    const schedule = terms(e, e.data.records, true), old = e.data.schedule;
+    const schedule = terms(e, e.data.records, 'sync'), old = e.data.schedule;
     if (schedule?.interval === old?.interval && (!schedule || (schedule.anchor - old!.anchor) % schedule.interval === 0)) return;
     publish(e, month(e));
   }

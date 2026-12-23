@@ -93,7 +93,7 @@ export interface ImportChannel { submit(body: unknown): { id: string; at: number
 
 /** Process status, operator settings and projections supplied by the service composition. */
 export interface ExecutorViews extends OperationsViews {
-  observeControl?(sample: string): void;
+  observeControl?(sample: string, id: string | null): void;
   status?(): Record<string, unknown>;
   host?(): Promise<unknown>;
   update?: { status(): unknown; check(): Promise<unknown>; apply(body: unknown): unknown };
@@ -702,7 +702,7 @@ export function createExecutorServer({ executor, accessToken, sessions: given, s
         headers[LISTEN_HEADER] = JSON.stringify([browserPort, host ?? null]);
         const sample = request.headers[CONTROL_COUNTERS_HEADER];
         if (typeof sample === 'string' && sample.length <= 512) {
-          try { views?.observeControl?.(sample); } catch { /* telemetry cannot affect readiness */ }
+          try { views?.observeControl?.(sample, url.searchParams.get('runtimeProbe')); } catch { /* telemetry cannot affect readiness */ }
         }
         const check = request.headers[CONFIG_CHECK_HEADER];
         if (configBuild && typeof check === 'string' && /^[a-f0-9]{64}$/.test(check)) headers[CONFIG_MATCH_HEADER] = sameSecret(check, configBuild) ? '1' : '0';

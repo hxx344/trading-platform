@@ -6,7 +6,7 @@ import { setImmediate as turn } from 'node:timers/promises';
 import { createSettlementCollector } from '../src/monitor/settlement-collector.ts';
 import { fundingBackfill } from '../src/funding-arb/backfill.ts';
 import { buildFundingArbSnapshot } from '../src/funding-arb/snapshot.ts';
-import { openSettlementStore, SETTLEMENT_FILE } from '../src/monitor/settlement-store.ts';
+import { blankCheckpoint, openSettlementStore, SETTLEMENT_FILE } from '../src/monitor/settlement-store.ts';
 import type { FundingHistoryRange, SettledFundingRecord } from '../src/vendor/exchange-funding-history.mjs';
 import type { PerpetualFundingReader } from '../src/vendor/perpetual-funding-reader.mjs';
 import { perpetualPriceIdentity } from '../src/vendor/perpetual-price-history.ts';
@@ -866,4 +866,21 @@ test('行情重报价不重读归档，周期、上市身份与移除仍即时�
   assert.equal(read().schedule?.interval, HOUR);
   f.quotes.clear();
   assert.equal(read().schedule?.interval, 8 * HOUR);
+});
+
+test('近九天没有记录时仍沿用整月推断出的周期，连续读取不重新发布', async t => {
+  const f = fixture(t, async () => []);
+  const m = { ...market(), fundingIntervalHours: null, nextFundingAt: null };
+  const from = NOW - 28 * DAY;
+  f.store.commit({ id: 0, identity: perpetualPriceIdentity(m), listedAt: m.listedAt!, host: m.exchange },
+    { ...blankCheckpoint(), from, to: NOW, fetched: NOW }, rows({ from, to: from + 2 * DAY }), NOW);
+  f.catalog(m.exchange, [m]);
+  await f.restart();
+  const before = f.service.version();
+  for (let i = 0; i < 10; i++) {
+    const leg = f.service.fundingArchive(m.id)!;
+    assert.equal(leg.records.length, 0);
+    assert.equal(leg.schedule?.interval, 8 * HOUR);
+  }
+  assert.equal(f.service.version(), before);
 });

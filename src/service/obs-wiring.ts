@@ -1,4 +1,4 @@
-import { countersFrom, createRuntimeCounters, type RuntimeCounters } from '../core/runtime-metrics.ts';
+import { createRuntimeCounters } from '../core/runtime-metrics.ts';
 // Minimal wiring module for observability Wave 2:
 // 1. 60s persistent time-series metrics (metrics-history.sqlite) + REST 429/403 log telemetry + trend warnings
 // 2. Cross-service log aggregation (executor + market + dex + control + mev-worker) + trace correlation + CSV/JSON export
@@ -35,7 +35,7 @@ const INITIAL_METRICS_WARMUP_MS = 2_000;
 export interface ObservabilityWiringOptions {
   dataDir: string;
   readHost: () => Promise<HostStatus>;
-  health: Pick<HealthWatch, 'view'> & Partial<Pick<HealthWatch, 'counters'>>;
+  health: Pick<HealthWatch, 'view'> & Partial<Pick<HealthWatch, 'counters' | 'observeControl'>>;
   perpetual?: () => PerpetualStatusView | null;
   serviceLog?: ServiceLog | null;
   marketSocketPath?: string;
@@ -95,10 +95,6 @@ export function createObservabilityWiring({
   }
 
   const runtime = metricsHistory ? createRuntimeCounters() : null;
-  let control: RuntimeCounters | null = null;
-  function observeControl(raw: string) {
-    try { control = countersFrom(JSON.parse(raw)); } catch { control = null; }
-  }
   const sampler = metricsHistory
     ? createMetricsSampler(metricsHistory, {
         dataDir,
@@ -106,7 +102,7 @@ export function createObservabilityWiring({
         readCounters: () => {
           const view = health.view(), remote = health.counters?.();
           return { executor: runtime?.read(), market: freshProcess(view.market) ? remote?.market : null,
-            dex: freshProcess(view.dex) ? remote?.dex : null, control: view.control?.ok ? control : null };
+            dex: freshProcess(view.dex) ? remote?.dex : null, control: view.control?.ok ? remote?.control : null };
         },
         readMarketProcess: () => freshProcess(health.view().market),
         readDexProcess: () => freshProcess(health.view().dex),
@@ -190,7 +186,7 @@ export function createObservabilityWiring({
   }
 
   return {
-    observeControl,
+    observeControl: health.observeControl,
     metricsHistory: metricsHistoryView,
     ...(logAggregator ? { logsQuery: logsQueryView } : {}),
     restTracker,

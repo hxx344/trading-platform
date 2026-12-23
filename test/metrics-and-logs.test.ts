@@ -47,7 +47,7 @@ import {
 } from '../src/service/metrics-history.ts';
 import { createObservabilityWiring } from '../src/service/obs-wiring.ts';
 import { createServiceLog } from '../src/service/service-log.ts';
-import { buildChartGeometry, formatSignedMib, memorySeries, metricsHistoryPath } from '../web/src/operations/metrics-trend-model.ts';
+import { buildChartGeometry, formatSignedMib, memorySeries, metricsHistoryPath, runtimeSeries } from '../web/src/operations/metrics-trend-model.ts';
 import {
   buildLogsUrl,
   buildTraceTimeline,
@@ -947,6 +947,7 @@ test('P1-1 真实拆分控制面集成：createControl + createExecutorServer �
   const base = `http://127.0.0.1:${controlPort}`;
 
   let observed = '';
+  const health = createHealthWatch({ controlPort, notify() {} });
   const execServer = createExecutorServer({
     executor: h.ex,
     accessToken: 'split-ctrl-access-token',
@@ -955,7 +956,7 @@ test('P1-1 真实拆分控制面集成：createControl + createExecutorServer �
     browserPort: controlPort,
     executionBuild: 'development',
     views: {
-      observeControl: raw => { observed = raw; },
+      observeControl: (raw, id) => { observed = raw; health.observeControl(raw, id); },
       metricsHistory: obs.metricsHistory,
       logs: (filter, before, limit) => serviceLog.page({ filter, before, limit }),
       logsQuery: obs.logsQuery,
@@ -984,6 +985,9 @@ test('P1-1 真实拆分控制面集成：createControl + createExecutorServer �
     assert.deepEqual(await ready.json(), { ready: true });
     assert.equal(ready.headers.get(CONTROL_COUNTERS_HEADER), null);
     assert.ok(countersFrom(JSON.parse(observed)), '控制面仅透传本机计数，不信任客户端头');
+    assert.equal(health.counters().control, null);
+    await health.tick();
+    assert.equal(health.counters().control?.instance, countersFrom(JSON.parse(observed))!.instance);
     // 1. 未登录一律 401，绝不泄露控制面日志
     const anon = await fetch(`${base}/api/logs/control`);
     assert.equal(anon.status, 401);
@@ -1393,4 +1397,40 @@ test('四进程 CPU 保峰，GC 次数和耗时累加，缺测与同点覆盖、
   assert.equal(count(), 0);
   history.prune(now() + METRICS_RETENTION_MS + 1);
   assert.equal(db.prepare('SELECT count(*) n FROM metrics_runtime').get()!.n, 0);
+});
+
+test('CPU 与 GC 趋势跳过空桶，保留不等距相邻桶与最右端样本', () => {
+  const minute = 60000, day = 1440 * minute;
+  const line = (times: number[], width = 6) => {
+    const points = times.map(m => ({ ...healthyPoints()[0]!, ts: START + m * minute,
+      runtime: { executor: { cpuPct: 225, gcMs: 200, gcPct: 1, gcCount: 2, majorCount: 1, spanMs: minute } } }));
+    return buildChartGeometry(points, [...runtimeSeries('gcPct'), ...runtimeSeries('cpuPct')], START, START + day, 1, width * minute)
+      .seriesPaths.filter(s => s.path).map(s => s.isolated.length);
+  };
+  assert.deepEqual(line([5, 17]), [2, 2]);
+  assert.deepEqual(line([1, 11]), [0, 0]);
+  assert.deepEqual(line([1432, 1440]), [0, 0]);
+  assert.deepEqual(line([1, 3], 1), [2, 2]);
+  assert.deepEqual(line([1, 2.1], 1), [0, 0]);
+});
+
+test('控制面旧版、繁忙和错轮次探测不复用计数，保留 HTTP 可达判据', async () => {
+  const sample = JSON.stringify({ instance: 'control', at: START, mono: 10, cpuUs: 12, gcMs: 2, gcCount: 3, majorCount: 1 });
+  let mode = 'current', last = '';
+  const health = createHealthWatch({ controlPort: 1, notify() {},
+    probeControl: async (_port, id) => {
+      if (mode === 'current') health.observeControl(sample, id);
+      if (mode === 'late') health.observeControl(sample, last);
+      if (mode === 'malformed') health.observeControl('{', id);
+      if (mode === 'offline') throw new Error('offline');
+      last = id;
+    },
+  });
+  for (mode of ['current', 'legacy', 'current', 'late', 'current', 'busy', 'current', 'malformed', 'current', 'offline']) {
+    await health.tick();
+    health.observeControl(sample, null);
+    health.observeControl(sample, last);
+    assert.equal(health.view().control?.ok, mode !== 'offline');
+    assert.equal(health.counters().control?.instance ?? null, mode === 'current' ? 'control' : null);
+  }
 });

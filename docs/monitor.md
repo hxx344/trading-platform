@@ -1414,4 +1414,4 @@ Bitget 只有 BTC、ETH、SOL 三个合约走 WebSocket，其余合约靠每 5 �
 
 ## 合约报价索引和结算检查减负（2026-12-24）
 
-`src/monitor/perpetual.ts` 将随订阅更新的报价索引提供给 `src/vendor/perpetual-{scanner-data,price-history,funding-history,market-metrics}-service.mjs` 的同步校验。保留快照来源兼容，仍逐次校验目录、合约身份、下架时间和输入上限。停止、重置、移除沿用原索引清理，不保留第二份快照。`src/monitor/settlement-collector.ts` 仅记结算条款，`src/vendor/funding-schedule.ts` 和 `perpetual-funding-history.ts` 减少临时数组。保留上市代次、结算窗口、缺口、报价时效和过期语义。错误与缺档仍显示缺失，禁止推断费率为零。不改调度、数据库、交易和告警。随[运行指标更新](observability.md)回滚到 v0.365.1。
+`src/monitor/perpetual.ts` 将随订阅更新的报价索引提供给 `src/vendor/perpetual-{scanner-data,price-history,funding-history,market-metrics}-service.mjs` 的同步校验。兼容原快照来源，保持各入口原有的目录、合约身份和输入限制。筛选和市场指标仍校验下架时间，价格和费率历史沿用原先的校验范围。停止、重置、移除沿用原索引清理，不保留第二份快照。`src/monitor/settlement-collector.ts` 仅记结算条款，`src/vendor/funding-schedule.ts` 和 `perpetual-funding-history.ts` 减少临时数组。保留上市代次、结算窗口、缺口、报价时效和过期语义。错误与缺档仍显示缺失，禁止推断费率为零。不改调度、数据库、交易和告警。随[运行指标更新](observability.md)回滚到 v0.365.1。

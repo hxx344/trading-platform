@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto';
 import { countersFrom, type RuntimeCounters } from '../core/runtime-metrics.ts';
 // The parts the trading service depends on but does not run itself: the public market process, the control process in
 // front of the page, the DEX process and the perpetual collector's venues. A problem that lasts is posted to
@@ -134,7 +135,7 @@ export interface HealthWatchOptions {
   log?: (line: string) => void;
   probeMarket?: (socketPath: string) => Promise<unknown>;
   probeDex?: (socketPath: string) => Promise<DexStatus>;
-  probeControl?: (port: number) => Promise<void>;
+  probeControl?: (port: number, id: string) => Promise<void>;
 }
 
 const clip = (text: string, max = 160) => text.length > max ? `${text.slice(0, max)}…` : text;
@@ -142,8 +143,8 @@ const reason = (error: unknown) => clip(redactDiagnostic(error instanceof Error 
 const FEED_STATUS: Record<string, string> = { connecting: '连接中', stale: '数据过期', error: '出错', disabled: '已停用', live: '正常' };
 
 /** Any HTTP answer from the control port means the control process is up; only a refused, reset or silent connection is not. */
-async function probeControlPort(port: number): Promise<void> {
-  const response = await fetch(`http://127.0.0.1:${port}/api/ready`, { signal: AbortSignal.timeout(PROBE_TIMEOUT_MS), redirect: 'manual' });
+async function probeControlPort(port: number, id: string): Promise<void> {
+  const response = await fetch(`http://127.0.0.1:${port}/api/ready?runtimeProbe=${id}`, { signal: AbortSignal.timeout(PROBE_TIMEOUT_MS), redirect: 'manual' });
   await response.body?.cancel();
 }
 
@@ -223,9 +224,26 @@ export function createHealthWatch({ marketSocketPath, dexSocketPath, controlPort
     incidents.observe('dex', 'DEX 价差服务不可用', 'DEX 价差进程（trading-platform-dex）', dex.ok ? null : `无法连接：${dex.error}；DEX 价差页面暂不可用，交易执行不受影响`, { afterMs: DEX_DOWN_AFTER_MS, repeatMs: HEALTH_REPEAT_MS });
   }
 
+  // Only a counter returned via the private hop for this particular check counts.
+  // Busy or legacy controls can answer HTTP without sending any counters.
+  let controlRuntime: RuntimeCounters | null = null;
+  let pending: { id: string; sample: RuntimeCounters | null } | null = null;
+  function observeControl(raw: string, id: string | null) {
+    if (!pending || pending.id !== id) return;
+    try { pending.sample = countersFrom(JSON.parse(raw)); } catch { pending.sample = null; }
+  }
   async function checkControl(): Promise<void> {
     if (!control || controlPort === undefined) return;
-    try { await probeControl(controlPort); record(control, null); } catch (error) { record(control, error); }
+    const check = { id: randomUUID(), sample: null };
+    pending = check;
+    try {
+      await probeControl(controlPort, check.id);
+      controlRuntime = check.sample;
+      record(control, null);
+    } catch (error) {
+      controlRuntime = null;
+      record(control, error);
+    } finally { pending = null; }
     incidents.observe('control', '页面控制面不可用', `控制面进程（trading-platform-control，端口 ${controlPort}）`, control.ok ? null : `无法连接：${control.error}；页面打不开，交易执行不受影响（探测经控制面转回本服务，本服务长时间繁忙时也会如此）`, { afterMs: PROCESS_DOWN_AFTER_MS, repeatMs: HEALTH_REPEAT_MS });
   }
 
@@ -247,7 +265,8 @@ export function createHealthWatch({ marketSocketPath, dexSocketPath, controlPort
       checkFeeds();
       incidents.flush();
     },
-    counters: () => ({ market: market?.ok ? marketRuntime : null, dex: dex?.ok ? dexRuntime : null }),
+    observeControl,
+    counters: () => ({ market: market?.ok ? marketRuntime : null, dex: dex?.ok ? dexRuntime : null, control: controlRuntime }),
     view: () => ({ market, ...(dex ? { dex } : {}), control, incidents: incidents.view() }),
     /** What the service is connected to, one line each, for the page's top bar; parts that are not set up are left out. */
     connections(heartbeat: WatchStatus | null): ConnectionView[] {

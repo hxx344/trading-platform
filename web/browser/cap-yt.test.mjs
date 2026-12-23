@@ -57,20 +57,23 @@ async function startCapYtPage(t, size, { empty = false, initialClock = Date.UTC(
       alertSendTest: async text => { sentTests.push(text); },
       clients: {
         async fetchInterest(addresses, head, at) {
+          if (sourceMode === 'walletPending') {
+            return { head, through: head - 4060, finalizedBlock: head - 60, finalizedAt: at - 720_000, amounts: null };
+          }
           return { head, through: head - 60, finalizedBlock: head - 60, finalizedAt: at - 720_000,
             amounts: new Map(addresses.map(a => [a, a === W1_ADDR ? 500 : 0])) };
         },
         async fetchOnchainYt(addresses) {
           const balances = new Map();
           for (const a of addresses) {
-            balances.set(a, a === W1_ADDR ? 1_000_000 : a === W2_ADDR ? 150_000 : 0);
+            balances.set(a, a === W1_ADDR ? 1_000_000 : a === W2_ADDR && !sourceMode.startsWith('wallet') ? 150_000 : 0);
           }
           return {
             endpointLabel: 'mock-rpc',
             totalSupply: 18_420_000,
             balances,
             blockNumber: ++block,
-            blockHash: '0x' + block.toString(16).padStart(64, '0'),
+            blockHash: sourceMode === 'walletAnchor' ? null : '0x' + block.toString(16).padStart(64, '0'),
             blockTimestamp: clock,
             dumpWallets: [
               { key: 'safe_6b00', capBalance: 62_600_000, ethBalance: 0.012 },
@@ -118,7 +121,7 @@ async function startCapYtPage(t, size, { empty = false, initialClock = Date.UTC(
             cumulativeCapAllocated: 1_965_000,
           };
         },
-        async fetchCapAccount(addr) {
+        async fetchCapAccount(addr, _signal, snapshotMs) {
           if (addr === W1_ADDR) {
             return {
               asOf: new Date(clock - 600_000).toISOString(),
@@ -128,8 +131,9 @@ async function startCapYtPage(t, size, { empty = false, initialClock = Date.UTC(
               cumulativeCapAllocated: 148_250,
             };
           }
+          const cached = sourceMode.startsWith('wallet') && snapshotMs !== clock - 600_000;
           return {
-            asOf: new Date(clock - 600_000).toISOString(),
+            asOf: new Date(clock - 600_000 - (cached ? 3_600_000 : 0)).toISOString(),
             ytBalance: 0,
             ytTotal: 15_970_000,
             allocatedShare: 0,
@@ -412,6 +416,34 @@ describe('cap-yt browser', { concurrency: 2 }, () => {
     await panel.getByText('不加空可覆盖净衰减').waitFor();
     await panel.getByRole('button', { name: '收起曲线与假设' }).click();
     assert.equal(await panel.locator('svg').count(), 0);
+    assert.deepEqual(consoleErrors.filter(s => !s.includes('404')), []);
+  });
+
+  test('空钱包跨整点复查后主钱包恢复预测，底息区分缺块、进度和核实后的零值', async t => {
+    const { page, consoleErrors, refreshWith } = await startCapYtPage(t, viewport, { initialClock: Date.UTC(2026, 11, 22) });
+    const panel = page.locator('#capyt-wallets');
+    const rows = panel.locator('tbody tr');
+    const claim = rows.first().locator('td').nth(6);
+    await refreshWith('walletAnchor');
+    await claim.getByText('余额区块待核').waitFor();
+    assert.equal(await panel.getByText('正常', { exact: true }).count(), 2);
+    assert.match(await rows.first().locator('td').nth(4).innerText(), /[1-9]/);
+    assert.equal(await rows.last().locator('td').nth(4).innerText(), '0');
+    await refreshWith('walletPending');
+    await claim.getByText('待扫 4,000 块').waitFor();
+    for (const size of [viewport, mobile]) {
+      await page.setViewportSize(size);
+      await claim.scrollIntoViewIfNeeded();
+      await assertCleanLayout(page, '钱包回溯 ' + size.width);
+      if (process.env.CAP_YT_SCREENSHOT_DIR) {
+        await panel.screenshot({ caret: 'initial', path: process.env.CAP_YT_SCREENSHOT_DIR + '/wallet-' + size.width + '.png' });
+      }
+    }
+    await page.setViewportSize(viewport);
+    await refreshWith('walletDone');
+    await claim.getByText('链上折算').waitFor();
+    assert.match(await claim.innerText(), /\$500\.00/);
+    assert.match(await rows.last().locator('td').nth(6).innerText(), /\$0\.00/);
     assert.deepEqual(consoleErrors.filter(s => !s.includes('404')), []);
   });
 

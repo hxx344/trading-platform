@@ -5,7 +5,7 @@
 // - $CAP 实时价格与多所资金费率优先复用平台 monitor.perpetual.liveQuotes()，缺失时并发回退公开接口；
 // - 遵循 L206（统一 anySignal）与 L208（BigInt 精度缩放）；全部错误文本剥离 42 位以太坊地址。
 import { anySignal } from '../any-signal.mjs';
-import { createInterestScanner, interestBlock, type InterestScan } from './interest.ts';
+import { createInterestScanner, interestBlock, InterestUnavailable, type InterestIssue, type InterestScan } from './interest.ts';
 import {
   ABI_SELECTORS,
   borrowRatePerSecondToApy,
@@ -80,6 +80,7 @@ const DEFAULT_HTTP_TIMEOUT_MS = 10_000;
 const MORPHO_TIMEOUT_MS = 10_000;
 const DEFAULT_RPC_PER_URL_TIMEOUT_MS = 7_000;
 const DEFAULT_RPC_BUDGET_MS = 16_000;
+const INTEREST_HISTORY_RPC = 'https://eth.drpc.org';
 const RPC_COOLDOWN_MS = 45_000;
 const LOG_ERROR_COOLDOWN_MS = 30_000;
 const LOG_RATE_LIMIT_COOLDOWN_MS = 45_000;
@@ -162,7 +163,7 @@ export interface CapYtClients {
   fetchInterest?(addresses: readonly string[], head: number, headAt: number, headHash: string, signal?: AbortSignal): Promise<InterestScan>;
   fetchOnchainYt(addresses: readonly string[], signal?: AbortSignal): Promise<OnchainYtReadResult>;
   fetchCapCampaign(signal?: AbortSignal): Promise<CapYtCampaignInput>;
-  fetchCapAccount(address: string, signal?: AbortSignal): Promise<CapAccountApiResult>;
+  fetchCapAccount(address: string, signal?: AbortSignal, snapshotMs?: number): Promise<CapAccountApiResult>;
   fetchCapTimeseries(range: CapYtHistoryRange, signal?: AbortSignal): Promise<CapYtHistoryPoint[]>;
   fetchPendleMarket(signal?: AbortSignal): Promise<Omit<CapYtMarketInput, 'capPriceUsd' | 'capPriceSource'>>;
   fetchCapPriceAndFunding(platformQuotes: readonly CapPerpetualQuoteInput[], signal?: AbortSignal): Promise<CapPriceFundingResult>;
@@ -330,6 +331,7 @@ async function fetchJson(
     signal?: AbortSignal;
     timeoutMs: number;
     maxBytes?: number;
+    logRangeErrors?: boolean;
     label: string;
   },
 ): Promise<unknown> {
@@ -345,9 +347,21 @@ async function fetchJson(
     signal: sig,
   });
   if (!res.ok) {
+    // 一些节点用 HTTP 400 返回 JSON-RPC 区间上限。仅用于缩段，错误体绝不能当作成功数据。
+    if (opts.logRangeErrors && res.status === 400) {
+      const raw = await readJsonResponse(res, { maxBytes: 16_384, signal: sig });
+      if (isRecord(raw) && isRecord(raw.error) && isInterestRangeLimit(String(raw.error.message ?? ''))) {
+        throw new Error('block range');
+      }
+    }
     throw new Error(`${opts.label} HTTP ${res.status}`);
   }
   return readJsonResponse(res, { maxBytes: opts.maxBytes ?? MAX_JSON_BYTES, signal: sig });
+}
+
+function isInterestRangeLimit(msg: string): boolean {
+  return isLogChunkLimitMessage(msg) || (!LOG_RATE_LIMIT_RE.test(msg)
+    && /ranges? over \d+ blocks|limited to .*blocks? range|requested blocks|up to (?:a )?\d+ blocks?/i.test(msg));
 }
 
 function isPlatformCapQuote(q: CapPerpetualQuoteInput): boolean {
@@ -390,29 +404,37 @@ export function createCapYtClients(options: CapYtClientsOptions = {}): CapYtClie
   const logCooldownUntil = new Map<string, number>();
   const oiCooldownUntil = new Map<string, number>();
   const scanInterest = createInterestScanner();
-  let interestProvider = 0;
+  // 仅调整底息的初始读取顺序。公开节点里优先使用可查历史状态的节点，保留自定义节点优先。
+  const interestUrls = resolvedRpc.urls;
+  let interestProvider = options.rpcUrls?.length || resolvedRpc.customUrl ? 0 : Math.max(0, interestUrls.indexOf(INTEREST_HISTORY_RPC));
   async function fetchInterest(addresses: readonly string[], head: number, headAt: number, headHash: string, signal?: AbortSignal): Promise<InterestScan> {
     const budget = anySignal(signal ? [signal] : [], Math.min(6_000, rpcBudgetMs));
-    for (let i = 0; i < resolvedRpc.urls.length && !budget.aborted; i++) {
-      const url = resolvedRpc.urls[interestProvider]!;
+    let issue: InterestIssue = '回溯节点不可用';
+    for (let i = 0; i < interestUrls.length && !budget.aborted; i++) {
+      const url = interestUrls[interestProvider]!;
+      const maxBlocks = url === INTEREST_HISTORY_RPC ? 100 : 10_000;
       try {
         return await scanInterest(async (method, params) => {
+          issue = method === 'eth_call' ? '历史汇率待核'
+            : method === 'eth_getLogs' ? '历史日志待核'
+            : method === 'eth_getBlockByNumber' ? '确认区块待核' : '回溯节点不可用';
           const raw = await fetchJson(fetcher, url, {
             method: 'POST', label: 'YT 底息', signal: budget, maxBytes: MAX_RPC_LOG_BYTES,
+            logRangeErrors: method === 'eth_getLogs',
             timeoutMs: Math.min(2_500, rpcPerUrlTimeoutMs),
             body: JSON.stringify({ jsonrpc: '2.0', id: 1, method, params }),
           });
           if (!isRecord(raw) || raw.error || raw.id !== 1 || raw.jsonrpc !== '2.0') {
             const msg = isRecord(raw) && isRecord(raw.error) ? String(raw.error.message ?? '') : '';
-            throw new Error(isLogChunkLimitMessage(msg) ? 'block range' : '底息 RPC 异常');
+            throw new Error(method === 'eth_getLogs' && isInterestRangeLimit(msg) ? 'block range' : '底息 RPC 异常');
           }
           return raw.result;
-        }, addresses, head, headAt, headHash, budget);
+        }, addresses, head, headAt, headHash, budget, maxBlocks);
       } catch {
-        interestProvider = (interestProvider + 1) % resolvedRpc.urls.length;
+        interestProvider = (interestProvider + 1) % interestUrls.length;
       }
     }
-    throw new Error('未能核清底息历史或领取时汇率');
+    throw new InterestUnavailable(budget.aborted ? '回溯超时' : issue);
   }
   let upbitCooldownUntil = 0;
   let gateContractCache: { quantoMultiplier: number; fundingIntervalSec: number | null; fetchedAt: number } | null = null;
@@ -655,12 +677,13 @@ export function createCapYtClients(options: CapYtClientsOptions = {}): CapYtClie
     const ordered = candidates.length > 0 ? candidates : resolvedRpc.urls;
     const budgetSignal = anySignal(signal ? [signal] : [], rpcBudgetMs);
     let lastErr = '以太坊 RPC 不可用';
+    let fallback: OnchainYtReadResult | undefined;
 
     for (const url of ordered) {
       if (budgetSignal.aborted) break;
       const label = rpcEndpointLabel(url, url === resolvedRpc.customUrl);
       try {
-        // EIP-1898 将余额调用本身限定在规范块。旧节点不支持时保留余额读取，禁用该轮底息。
+        // 先保留普通余额，再尝试其他节点的 EIP-1898 同块余额，不能把另一个节点的哈希贴到旧余额上。
         const header = (height: number | 'latest') => interestBlock(async (method, params) => {
           const res = await fetchJson(fetcher, url, {
             method: 'POST', body: JSON.stringify({ jsonrpc: '2.0', id: 1, method, params }),
@@ -669,6 +692,7 @@ export function createCapYtClients(options: CapYtClientsOptions = {}): CapYtClie
           return isRecord(res) && res.id === 1 && !res.error ? res.result : null;
         }, height).catch(() => null);
         let anchor = validAddrs.length ? await header('latest') : null;
+        if (!anchor && fallback) continue;
         const readBalances = (hash: string | null) => fetchJson(fetcher, url, {
           method: 'POST',
           body: bodyAt(hash),
@@ -678,6 +702,7 @@ export function createCapYtClients(options: CapYtClientsOptions = {}): CapYtClie
         });
         let raw = anchor ? await readBalances(anchor.hash).catch(() => null) : null;
         if (!isRecord(raw) || raw.error || raw.id !== 1 || typeof raw.result !== 'string' || raw.result.length < 66) {
+          if (fallback) continue;
           anchor = null;
           raw = await readBalances(null);
         }
@@ -777,7 +802,12 @@ export function createCapYtClients(options: CapYtClientsOptions = {}): CapYtClie
           return { key: w.key, capBalance, ethBalance };
         });
         rpcCooldownUntil.delete(url);
-        return { endpointLabel: label, totalSupply, balances, blockNumber, blockTimestamp, blockHash, morphoCore, dumpWallets };
+        const result = { endpointLabel: label, totalSupply, balances, blockNumber, blockTimestamp, blockHash, morphoCore, dumpWallets };
+        if (!validAddrs.length) return result;
+        if (blockHash && (!fallback || (blockNumber !== null && blockNumber >= (fallback.blockNumber ?? 0)
+          && blockTimestamp !== null && blockTimestamp >= (fallback.blockTimestamp ?? 0) && totalSupply !== null
+          && validAddrs.every(addr => balances.get(addr) != null)))) return result;
+        fallback ??= result;
       } catch (error) {
         if (signal?.aborted) {
           throw error;
@@ -786,6 +816,7 @@ export function createCapYtClients(options: CapYtClientsOptions = {}): CapYtClie
         lastErr = sanitizeCapYtError(error, `ETH RPC(${label}) 读取失败`);
       }
     }
+    if (fallback && !signal?.aborted) return fallback;
     throw new Error(lastErr);
   }
 
@@ -821,13 +852,15 @@ export function createCapYtClients(options: CapYtClientsOptions = {}): CapYtClie
     };
   }
 
-  async function fetchCapAccount(address: string, signal?: AbortSignal): Promise<CapAccountApiResult> {
+  async function fetchCapAccount(address: string, signal?: AbortSignal, snapshotMs?: number): Promise<CapAccountApiResult> {
     const addr = address.trim().toLowerCase();
     if (!/^0x[0-9a-f]{40}$/.test(addr)) throw new Error('无效的 EVM 地址');
     try {
-      const raw = await fetchJson(fetcher, `${CAP_YT_URLS.capApiBase}/accounts/${addr}`, {
+      // 账户端点可缓存 300 秒。仅错期复查按全网快照分开缓存，响应仍需校验。
+      const query = snapshotMs === undefined ? '' : '?snapshot=' + snapshotMs;
+      const raw = await fetchJson(fetcher, `${CAP_YT_URLS.capApiBase}/accounts/${addr}${query}`, {
         signal,
-        timeoutMs: httpTimeoutMs,
+        timeoutMs: snapshotMs === undefined ? httpTimeoutMs : Math.min(2_500, httpTimeoutMs),
         label: 'Cap Account API',
       });
       if (!isRecord(raw)) throw new Error('Cap 账户接口返回格式无效');

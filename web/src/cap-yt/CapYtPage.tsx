@@ -1028,7 +1028,9 @@ export function CapYtPage({ tab, onExpired }: { tab: CapYtTab; onExpired: () => 
                       {fmtUsd(w.claimedYieldUsd)}
                       <span className="capyt-cell-sub">
                         {w.claimedYieldOverrideUsd != null ? '手动覆盖' : w.claimedYieldUsd != null ? '链上折算'
-                          : w.interestPendingBlocks ? `待扫 ${fmtCapQty(w.interestPendingBlocks, 0)} 块` : '回溯未完成'}
+                          : !display.sources.rpc.ok ? '余额区块待核'
+                          : w.interestPendingBlocks ? `待扫 ${fmtCapQty(w.interestPendingBlocks, 0)} 块`
+                          : w.interestIssue ?? '等待回溯'}
                       </span>
                     </td>
                     <td>

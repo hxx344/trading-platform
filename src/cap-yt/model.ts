@@ -8,6 +8,7 @@ import {
   type CapYtDumpMonitorView,
 } from './dump-model.ts';
 import type { HubPositions } from '../asset/positions-types.ts';
+import type { InterestIssue } from './interest.ts';
 
 export type CapYtHistoryRange = '7d' | '30d' | 'all';
 
@@ -72,6 +73,10 @@ export function capYtSourcesAt(sources: CollectedSources, now: number, staleAfte
   };
 }
 
+export function capAccountMatches(epoch: number, total: number | null, asOf: string | null, accountTotal?: number | null): boolean {
+  return Number.isFinite(epoch) && Date.parse(asOf ?? '') === epoch && (accountTotal == null || accountTotal === total);
+}
+
 export interface CapYtWalletInput {
   accountReadAt?: number | null;
   accountYtTotal?: number | null;
@@ -88,6 +93,7 @@ export interface CapYtWalletInput {
   autoClaimedYieldUsd?: number | null;
   claimedYieldOverrideUsd?: number | null;
   interestPendingBlocks?: number | null;
+  interestIssue?: InterestIssue | null;
   interestFinalizedAt?: number | null;
   error: string | null;
 }
@@ -108,6 +114,7 @@ export interface CapYtWalletView {
   claimedYieldUsd: number | null;
   claimedYieldOverrideUsd: number | null;
   interestPendingBlocks: number | null;
+  interestIssue?: InterestIssue | null;
   interestFinalizedAt: number | null;
   currentValueUsd: number | null;
   expectedYieldUsd: number | null;
@@ -663,8 +670,7 @@ export function buildCapYtSnapshot(input: BuildCapYtSnapshotInput): CapYtSnapsho
     if (w.unreadable || !input.sources.asset.ok) return '钱包读取失败';
     if (stale || w.accountReadAt === null || (w.accountReadAt !== undefined && (w.accountReadAt > now || now - w.accountReadAt > staleAfterMs))) return '账户奖励快照已过期';
     if (finiteNonNeg(w.eligibleYt) === null || finiteNonNeg(w.accruedCap) === null) return '账户奖励数据缺失';
-    if (!Number.isFinite(epoch) || epoch > now || Date.parse(w.asOf ?? '') !== epoch
-      || (w.accountYtTotal != null && w.accountYtTotal !== ytTotal)) return '账户与全网资格快照不一致';
+    if (epoch > now || !capAccountMatches(epoch, ytTotal, w.asOf, w.accountYtTotal)) return '账户与全网资格快照不一致';
     return null;
   });
   // Replace the group's entire snapshot balance together. Mixing per-wallet fallbacks counts a transfer twice.
@@ -730,7 +736,8 @@ export function buildCapYtSnapshot(input: BuildCapYtSnapshotInput): CapYtSnapsho
       costUsd: roundNum(costUsd, 2),
       claimedYieldUsd: roundNum(claimed, 6),
       claimedYieldOverrideUsd: override,
-      interestPendingBlocks: override === null ? w.interestPendingBlocks ?? null : null,
+      interestPendingBlocks: override === null && sources.rpc.ok ? w.interestPendingBlocks ?? null : null,
+      interestIssue: claimed === null ? (sources.rpc.ok ? w.interestIssue ?? null : '余额区块待核') : null,
       interestFinalizedAt: override === null && claimed !== null ? w.interestFinalizedAt ?? null : null,
       currentValueUsd: roundNum(currentValueUsd, 2),
       expectedYieldUsd: roundNum(expectedYieldUsd, 2),

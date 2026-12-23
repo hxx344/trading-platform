@@ -9,6 +9,16 @@ const WORD = /^0x[0-9a-f]{64}$/i;
 const hex = (n: number) => '0x' + n.toString(16);
 const record = (value: unknown): value is Record<string, unknown> => !!value && typeof value === 'object';
 
+export type InterestIssue = '余额区块待核' | '确认区块待核' | '历史日志待核' | '历史汇率待核' | '回溯超时' | '回溯节点不可用';
+
+export class InterestUnavailable extends Error {
+  readonly issue: InterestIssue;
+  constructor(issue: InterestIssue) {
+    super('未能核清底息历史或领取时汇率');
+    this.issue = issue;
+  }
+}
+
 export interface InterestScan {
   through: number;
   head: number;
@@ -42,12 +52,29 @@ export async function interestBlock(rpc: Rpc, height: number | 'latest' | 'final
 
 class SplitRange extends Error {}
 
-async function readRange(rpc: Rpc, from: number, end: Block, owners: ReadonlyMap<string, string>) {
-  const logs = await rpc('eth_getLogs', [{
-    address: CAP_YT_CONTRACTS.yt, topics: [REDEEM_INTEREST_TOPIC],
-    fromBlock: hex(from), toBlock: hex(end.number),
-  }]);
-  if (!Array.isArray(logs)) throw new Error('底息历史响应异常');
+async function readRange(rpc: Rpc, from: number, end: Block, owners: ReadonlyMap<string, string>, maxBlocks: number) {
+  // 小跨度节点并发读取至多四个连续子区间。只在每段都完整且边界复核通过后整体推进游标。
+  const count = Math.ceil((end.number - from + 1) / maxBlocks);
+  const parts = await Promise.allSettled(Array.from({ length: count }, async (_, i) => {
+    const lo = from + i * maxBlocks;
+    const hi = Math.min(end.number, lo + maxBlocks - 1);
+    const rows = await rpc('eth_getLogs', [{
+      address: CAP_YT_CONTRACTS.yt, topics: [REDEEM_INTEREST_TOPIC],
+      fromBlock: hex(lo), toBlock: hex(hi),
+    }]);
+    if (!Array.isArray(rows)) throw new Error('底息历史响应异常');
+    if (rows.length >= 1000) throw new SplitRange();
+    for (const row of rows) {
+      if (!record(row) || row.blockNumber == null) throw new Error('底息日志不完整');
+      const height = uint(row.blockNumber);
+      if (height < lo || height > hi) throw new Error('底息日志越界');
+    }
+    return rows;
+  }));
+  const logs = parts.flatMap(part => {
+    if (part.status === 'rejected') throw part.reason;
+    return part.value;
+  });
   if (logs.length >= 1000) throw new SplitRange();
   const seen = new Map<string, string>();
   const claims = new Map<number, { hash: string; totals: Map<string, bigint> }>();
@@ -60,7 +87,6 @@ async function readRange(rpc: Rpc, from: number, end: Block, owners: ReadonlyMap
       || typeof row.transactionHash !== 'string' || !WORD.test(row.transactionHash)
       || typeof row.data !== 'string' || !WORD.test(row.data)) throw new Error('底息日志不完整');
     const height = uint(row.blockNumber);
-    if (height < from || height > end.number) throw new Error('底息日志越界');
     const key = height + '/' + uint(row.logIndex);
     const hash = row.blockHash.toLowerCase();
     const fingerprint = hash + row.transactionHash + row.topics[1] + row.data;
@@ -99,7 +125,9 @@ export function createInterestScanner() {
   let span = 10_000;
   let successes = 0;
   const totals = new Map<string, bigint>();
-  return async (rpc: Rpc, addresses: readonly string[], balanceHeight: number, balanceAt: number, balanceHash: string, signal: AbortSignal): Promise<InterestScan> => {
+  return async (rpc: Rpc, addresses: readonly string[], balanceHeight: number, balanceAt: number, balanceHash: string,
+    signal: AbortSignal, maxBlocks = 10_000): Promise<InterestScan> => {
+    if (!Number.isSafeInteger(maxBlocks) || maxBlocks < 1) throw new Error('底息扫描跨度无效');
     if (!addresses.length || new Set(addresses).size !== addresses.length || addresses.some(a => !/^0x[a-f0-9]{40}$/.test(a))) {
       throw new Error('底息钱包无效');
     }
@@ -138,31 +166,37 @@ export function createInterestScanner() {
       cursor = start;
     }
     const owners = new Map(ordered.map((a, i) => ['0x' + a.slice(2).padStart(64, '0'), String(i)]));
-    for (let step = 0; step < 6 && cursor.number < head; step++) {
-      signal.throwIfAborted();
-      const from = cursor.number + 1;
-      const to = Math.min(head, from + span - 1);
-      const end = to === head ? tip : await interestBlock(rpc, to);
-      if (end.at <= cursor.at || end.at > tip.at) throw new Error('底息区块顺序异常');
-      let delta: Map<string, bigint>;
-      try {
-        delta = await readRange(rpc, from, end, owners);
-      } catch (error) {
-        if (from === to || !(error instanceof SplitRange || (error instanceof Error && /range|too many results|limit exceeded|413|response_limit/i.test(error.message)))) throw error;
-        span = Math.ceil((to - from + 1) / 2);
-        successes = 0;
-        continue;
+    const initialHeight = cursor.number;
+    try {
+      for (let step = 0; step < 6 && cursor.number < head; step++) {
+        signal.throwIfAborted();
+        const from = cursor.number + 1;
+        const to = Math.min(head, from + Math.min(span, maxBlocks * 4) - 1);
+        const end = to === head ? tip : await interestBlock(rpc, to);
+        if (end.at <= cursor.at || end.at > tip.at) throw new Error('底息区块顺序异常');
+        let delta: Map<string, bigint>;
+        try {
+          delta = await readRange(rpc, from, end, owners, maxBlocks);
+        } catch (error) {
+          if (from === to || !(error instanceof SplitRange || (error instanceof Error && /range|too many results|limit exceeded|413|response_limit/i.test(error.message)))) throw error;
+          span = Math.ceil(Math.min(maxBlocks, to - from + 1) / 2);
+          successes = 0;
+          continue;
+        }
+        // 切换供应商或扫描期间发生重组时，不能将新分支的区间接到旧余额之后。
+        const [previous, current] = await Promise.all([interestBlock(rpc, cursor.number), interestBlock(rpc, to)]);
+        if (previous.hash !== cursor.hash || current.hash !== end.hash) throw new Error('底息回溯期间区块变化');
+        signal.throwIfAborted();
+        for (const [addr, amount] of delta) totals.set(addr, (totals.get(addr) ?? 0n) + amount);
+        cursor = end;
+        if (to - from + 1 === span && ++successes >= 3) {
+          span = Math.min(10_000, span * 2);
+          successes = 0;
+        }
       }
-      // 切换供应商或扫描期间发生重组时，不能将新分支的区间接到旧余额之后。
-      const [previous, current] = await Promise.all([interestBlock(rpc, cursor.number), interestBlock(rpc, to)]);
-      if (previous.hash !== cursor.hash || current.hash !== end.hash) throw new Error('底息回溯期间区块变化');
-      signal.throwIfAborted();
-      for (const [addr, amount] of delta) totals.set(addr, (totals.get(addr) ?? 0n) + amount);
-      cursor = end;
-      if (to - from + 1 === span && ++successes >= 3) {
-        span = Math.min(10_000, span * 2);
-        successes = 0;
-      }
+    } catch (error) {
+      // 已提交部分区间后用尽本轮预算，仍可报告已核实进度。中断的区间留给下轮重读。
+      if (!signal.aborted || cursor.number <= initialHeight) throw error;
     }
     return {
       through: cursor.number, head: balanceHeight, finalizedBlock: head, finalizedAt: headAt,

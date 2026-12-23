@@ -678,6 +678,81 @@ test('createCapYtFeed：L089 并发写不被在途轮询覆盖、10 秒刷新冷
   });
 });
 
+test('整点切换仅复查错期钱包，零仓也须核清，不能在持续错期、总量冲突或复查失败时拼接预测', async () => {
+  await withTempDir('tp-cap-yt-hour-', async dir => {
+    const clock = CAP_YT_CAMPAIGN.startMs + 3_660_000;
+    const epoch = clock - 60_000;
+    const asOf = new Date(epoch).toISOString();
+    const previous = new Date(epoch - 3_600_000).toISOString();
+    let mode = 'recover';
+    const reads: string[] = [];
+    const api = createCapYtClients({ fetchImpl: async url => {
+      const { pathname, search } = new URL(url);
+      const main = pathname.endsWith(W1_ADDR);
+      reads.push((main ? 'main' : 'other') + search);
+      if (main) return Response.json({ asOf, ytTotal: '16000000', ytBalance: '1310000', allocatedShare: '0.081875', cumulativeCapAllocated: '107714.2' });
+      if (search && mode === 'fail') return new Response('', { status: 503 });
+      return Response.json({
+        asOf: mode === 'total' || (search && mode !== 'old') ? asOf : previous,
+        ytTotal: mode === 'total' ? '15000000' : search && mode === 'missing' ? null : '16000000',
+        ytBalance: '0', allocatedShare: '0', cumulativeCapAllocated: search && mode === 'sold' ? '200' : '0',
+      });
+    } });
+    const feed = createCapYtFeed({
+      dir, now: () => clock,
+      clients: {
+        async fetchOnchainYt() {
+          return { endpointLabel: 'mock', totalSupply: 18_000_000, blockNumber: 1200, blockTimestamp: clock,
+            blockHash: mode === 'unanchored' ? null : '0x' + 'a'.repeat(64), balances: new Map([[W1_ADDR, 1_310_000], [W2_ADDR, 0]]) };
+        },
+        async fetchInterest(addresses, head, at) {
+          assert.deepEqual(addresses, [W1_ADDR, W2_ADDR]);
+          if (mode === 'error') throw new Error(W1_ADDR);
+          return { head, through: 1140, finalizedBlock: 1140, finalizedAt: at - 720_000, amounts: new Map([[W1_ADDR, 300], [W2_ADDR, 0]]) };
+        },
+        async fetchCapCampaign() {
+          return { ...CAP_YT_CAMPAIGN, asOf, capTotal: 15_000_000, ytTotal: 16_000_000, holders: 300, cumulativeCapAllocated: 1_500_000 };
+        },
+        fetchCapAccount: api.fetchCapAccount,
+        async fetchCapTimeseries() { return []; },
+        async fetchPendleMarket() { return { ytPriceUsd: 0.044, ptPriceUsd: 0.956, syPriceUsd: 1, impliedApy: 0.125, underlyingApy: 0.07, liquidityUsd: 3_000_000, volume24hUsd: 400_000, totalTvlUsd: 16_000_000 }; },
+        async fetchCapPriceAndFunding() { return { capPriceUsd: 0.04, capPriceSource: 'Gate', capPriceAt: clock, funding: [], errors: [] }; },
+      },
+      readEvmWallets: async () => ({ imported: true, wallets: [
+        { id: W1_ID, name: '主力钱包', label: '1a2b', address: W1_ADDR, unreadable: false },
+        { id: W2_ID, name: '空钱包', label: '3c4d', address: W2_ADDR, unreadable: false },
+      ] }),
+    });
+    try {
+      feed.saveCostBasis(W1_ID, 40_000);
+      const first = await feed.pollOnce();
+      assert.deepEqual(reads, ['main', 'other', 'other?snapshot=' + epoch]);
+      assert.equal(first.wallets[1]!.error, null);
+      assert.equal(first.wallets[1]!.expectedTotalCap, 0);
+      assert.ok(first.wallets[0]!.expectedTotalCap! > 107_714);
+      assert.equal(first.wallets[0]!.expectedTotalCap, first.position.expectedTotalCap);
+      assert.equal(first.settlement?.netCostUsd, 39_700);
+      for (mode of ['old', 'total', 'missing', 'fail']) {
+        reads.length = 0;
+        const blocked = await feed.pollOnce();
+        assert.equal(reads.length, 3);
+        assert.match(blocked.wallets[1]!.error!, /资格快照不一致/);
+        assert.equal(blocked.position.expectedTotalCap, null);
+        assert.equal(blocked.settlement, null);
+      }
+      mode = 'sold';
+      assert.equal((await feed.pollOnce()).wallets[1]!.expectedTotalCap, 200);
+      for (mode of ['unanchored', 'error']) {
+        const pending = await feed.pollOnce();
+        assert.equal(pending.wallets[0]!.interestIssue, mode === 'error' ? '回溯节点不可用' : '余额区块待核');
+        assert.equal(pending.wallets[0]!.claimedYieldUsd, null);
+        assert.equal(pending.settlement?.netCostUsd, null);
+        assert.equal(JSON.stringify(pending).includes(W1_ADDR), false);
+      }
+    } finally { feed.close(); }
+  });
+});
+
 test('openCapYt.capRewards：给资产账本的累计 $CAP 仅在最近一次 Cap 官方接口成功时提供，失败后不再外推', async () => {
   await withTempDir('tp-cap-yt-rewards-', async dir => {
     let clock = CAP_YT_CAMPAIGN.startMs + 86_400_000;

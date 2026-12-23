@@ -12,6 +12,7 @@ import type { FeishuCard } from '../service/feishu-card.ts';
 import { createCapYtAlertEngine, type CapYtAlertsView } from './alerts.ts';
 import { CAP_YT_CAMPAIGN, sanitizeCapYtError } from './contracts.ts';
 import { createCapYtClients, type CapAccountApiResult, type CapPerpetualQuoteInput, type CapYtClients } from './clients.ts';
+import { InterestUnavailable, type InterestIssue } from './interest.ts';
 import {
   buildUpbitMarketView,
   CAP_DUMP_UPBIT_MAX_AGE_MS,
@@ -25,6 +26,7 @@ import {
   CAP_YT_OI_MAX_AGE_MS,
   CAP_YT_POSITIONS_MAX_AGE_MS,
   CAP_YT_PRICE_MAX_AGE_MS,
+  capAccountMatches,
   capYtFreshAt,
   upbitTickersAt,
   readCapHedges,
@@ -453,15 +455,16 @@ export function createCapYtFeed(options: CapYtFeedOptions = {}): CapYtFeed {
     const platformQuotes = options.perpetualQuotes ? options.perpetualQuotes() : [];
 
     // 2. 并发拉取：以太坊 Multicall3、Cap 活动、各钱包 Cap 奖励、Pendle V2 市场、$CAP 价格与资金费率、Upbit 盘口
+    const campaignRequest = clients.fetchCapCampaign(pollSignal).then(
+      value => ({ ok: true as const, value }),
+      error => ({ ok: false as const, error }),
+    );
     const [rpcRes, capRes, pendleRes, priceRes, upbitRes, accountResults] = await Promise.all([
       clients.fetchOnchainYt(validAddresses, pollSignal).then(
         value => ({ ok: true as const, value, receivedAt: now() }),
         error => ({ ok: false as const, error }),
       ),
-      clients.fetchCapCampaign(pollSignal).then(
-        value => ({ ok: true as const, value }),
-        error => ({ ok: false as const, error }),
-      ),
+      campaignRequest,
       clients.fetchPendleMarket(pollSignal).then(
         value => ({ ok: true as const, value }),
         error => ({ ok: false as const, error }),
@@ -483,6 +486,19 @@ export function createCapYtFeed(options: CapYtFeedOptions = {}): CapYtFeed {
           }
           try {
             const value = await clients.fetchCapAccount(w.address, pollSignal);
+            const campaign = await campaignRequest;
+            if (campaign.ok && !pollSignal.aborted) {
+              const epoch = Date.parse(campaign.value.asOf ?? '');
+              const total = campaign.value.ytTotal;
+              // 整点切换时账户缓存可能仍是上一期。即使余额为零也要核实，组内转账不能按旧资格计算。
+              if (Number.isFinite(epoch) && epoch <= now() && total !== null
+                && !capAccountMatches(epoch, total, value.asOf, value.ytTotal)) {
+                const retry = await clients.fetchCapAccount(w.address, pollSignal, epoch).catch(() => null);
+                if (retry && retry.ytTotal !== null && capAccountMatches(epoch, total, retry.asOf, retry.ytTotal)) {
+                  return { ok: true as const, value: retry };
+                }
+              }
+            }
             return { ok: true as const, value };
           } catch (error) {
             return { ok: false as const, error: sanitizeCapYtError(error, 'Cap 账户奖励读取失败') };
@@ -680,7 +696,20 @@ export function createCapYtFeed(options: CapYtFeedOptions = {}): CapYtFeed {
     const bases = store.listCostBasis();
     const interestAddresses = evmWallets.flatMap(w =>
       w.address && !w.unreadable && bases?.get(w.id)?.claimedYieldOverrideUsd == null ? [w.address] : []);
-    const [morphoRes, ptScanRes, mcScanRes, capScanRes, interest] = await Promise.all([
+    const readInterest = async () => {
+      if (!clients.fetchInterest || !bases || !interestAddresses.length) return { interest: null, interestIssue: null };
+      if (badBlock || !rpcRes.ok || !rpcRes.value.blockHash || currentBlock === null || !capYtFreshAt(blockAt, readAt, staleAfterMs)) {
+        return { interest: null, interestIssue: '余额区块待核' as const };
+      }
+      try {
+        const interest = await clients.fetchInterest(interestAddresses, currentBlock, blockAt, rpcRes.value.blockHash, pollSignal);
+        return { interest, interestIssue: null };
+      } catch (error) {
+        const interestIssue: InterestIssue = error instanceof InterestUnavailable ? error.issue : '回溯节点不可用';
+        return { interest: null, interestIssue };
+      }
+    };
+    const [morphoRes, ptScanRes, mcScanRes, capScanRes, { interest, interestIssue }] = await Promise.all([
       shouldFetchMorpho && clients.fetchMorphoMarkets
         ? clients.fetchMorphoMarkets(onchainMorphoCore, pollSignal).then(
             value => ({ ok: true as const, value }),
@@ -705,10 +734,7 @@ export function createCapYtFeed(options: CapYtFeedOptions = {}): CapYtFeed {
             error => ({ ok: false as const, error }),
           )
         : Promise.resolve(null),
-      clients.fetchInterest && bases && interestAddresses.length && !badBlock && rpcRes.ok && rpcRes.value.blockHash
-        && currentBlock !== null && capYtFreshAt(blockAt, readAt, staleAfterMs)
-        ? clients.fetchInterest(interestAddresses, currentBlock, blockAt, rpcRes.value.blockHash, pollSignal).catch(() => null)
-        : null,
+      readInterest(),
     ]);
 
     if (stopController.signal.aborted) {
@@ -778,6 +804,7 @@ export function createCapYtFeed(options: CapYtFeedOptions = {}): CapYtFeed {
           ? interest.amounts?.get(address) ?? null : null;
         return {
           ...wallet, autoClaimedYieldUsd,
+          interestIssue,
           interestFinalizedAt: autoClaimedYieldUsd !== null ? interest?.finalizedAt ?? null : null,
           interestPendingBlocks: interest && address && interestAddresses.includes(address)
             ? Math.max(0, interest.finalizedBlock - interest.through) : null,

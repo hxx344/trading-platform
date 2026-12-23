@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { createCapYtClients } from '../src/cap-yt/clients.ts';
 import { CAP_YT_CAMPAIGN as campaign, CAP_YT_CONTRACTS } from '../src/cap-yt/contracts.ts';
-import { createInterestScanner, REDEEM_INTEREST_TOPIC } from '../src/cap-yt/interest.ts';
+import { createInterestScanner, InterestUnavailable, REDEEM_INTEREST_TOPIC } from '../src/cap-yt/interest.ts';
 import { buildCapYtSnapshot, type BuildCapYtSnapshotInput } from '../src/cap-yt/model.ts';
 
 const a = '0x' + '1'.repeat(40);
@@ -171,6 +171,60 @@ test('临时单块限幅解除后，空闲轮询中每次新增 12 块也能追�
     const result = await scan(rpc, [a], head, blockAt(head), word(head), signal);
     if (head === 1039) assert.equal(result.amounts?.get(a), 14.6);
   }
+});
+
+test('小跨度节点子段漏读或越界均不推进，预算耗尽保留已核实进度，续扫只入账一次', async () => {
+  const { rpc, state } = mockChain();
+  const scan = createInterestScanner();
+  const read = (mode: string) => {
+    const budget = new AbortController();
+    return scan(async (method, args) => {
+      if (method === 'eth_getLogs') {
+        const from = Number((args[0] as { fromBlock: string }).fromBlock);
+        if (from === 1002 && mode === 'missing') throw new Error('unavailable');
+        if (from === 1002 && mode === 'wrong') return rpc(method, [{ ...(args[0] as object), fromBlock: hex(1000) }]);
+        if (from === 1008 && mode === 'timeout') budget.abort();
+      }
+      return rpc(method, args);
+    }, [a, b], 1010, blockAt(1010), word(1010), budget.signal, 2);
+  };
+  await assert.rejects(read('missing'), /unavailable/);
+  await assert.rejects(read('wrong'), /越界/);
+  const partial = await read('timeout');
+  assert.equal(partial.through, 1007);
+  assert.equal(partial.amounts, null);
+  state.ranges.length = 0;
+  assert.deepEqual((await read('ok')).amounts, new Map([[a, 14.6], [b, 2.2]]));
+  assert.deepEqual(state.ranges, [[1008, 1009], [1010, 1010]]);
+});
+
+test('历史节点按上限拆段，不携带钱包地址，HTTP 400 跨度限制可恢复，其他错误不能当空日志', async () => {
+  const { rpc, state } = mockChain();
+  let reject = true;
+  const clients = createCapYtClients({
+    rpcUrls: ['https://eth.drpc.org'],
+    fetchImpl: async (url, init) => {
+      assert.equal(url, 'https://eth.drpc.org');
+      assert.ok(!String(init.body).includes(a.slice(2)));
+      const { method, params } = JSON.parse(String(init.body));
+      if (method === 'eth_getLogs') {
+        const width = Number(params[0].toBlock) - Number(params[0].fromBlock) + 1;
+        assert.ok(width <= 100);
+        if (reject) return Response.json({ result: [], error: { message: 'quota ' + a } }, { status: 400 });
+        if (width > 50) return Response.json({ error: { message: 'ranges over 50 blocks are not supported on free plan' } }, { status: 400 });
+      }
+      return Response.json({ jsonrpc: '2.0', id: 1, result: await rpc(method, params) });
+    },
+  });
+  const read = () => clients.fetchInterest!([a], 1500, blockAt(1500), word(1500));
+  await assert.rejects(read(), err => err instanceof InterestUnavailable && err.issue === '历史日志待核' && !String(err).includes(a));
+  reject = false;
+  let result = await read();
+  assert.equal(result.amounts, null);
+  for (let i = 0; i < 6 && !result.amounts; i++) result = await read();
+  assert.equal(result.amounts?.get(a), 14.6);
+  assert.equal(state.ranges[0]![0], 1000);
+  assert.equal(state.ranges.at(-1)![1], 1500);
 });
 
 test('底息独立 RPC 失败切换节点，不把地址或上游错误带回页面', async () => {

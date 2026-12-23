@@ -2167,6 +2167,7 @@ test('除息套利 Bitget 50× 四腿：14 条写与凭据池路由（含版本�
   for (const readonlyPath of [
     '/api/exdiv-arb/bitget-koru/state',
     '/api/exdiv-arb/bitget-koru/refresh',
+    '/api/exdiv-arb/bitget-koru/preview/plan',
     '/api/exdiv-arb/bitget-koru/preview/open',
     '/api/exdiv-arb/bitget-koru/preview/close',
     '/api/exdiv-arb/bitget-koru/preview/rebalance',

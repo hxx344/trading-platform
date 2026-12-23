@@ -308,10 +308,7 @@ test('R3 fixes: date rollover, fail-closed reduceOnly window, missing interval/s
     existingBitgetNotionalBySymbol: { KORUUSDT: 150_000 },
   });
   assert.ok(extPlan.safeMaxKoruUsd < basePlan.safeMaxKoruUsd);
-  assert.equal(
-    basePlan.expectedNetPnlUsd,
-    Math.round((basePlan.expectedGrossDividendUsd - basePlan.roundTripMakerTakerFeeUsd - basePlan.expectedFundingDragUsd - basePlan.expectedBasisCostUsd) * 100) / 100,
-  );
+  assert.ok(basePlan.roundTripMakerTakerFeeUsd > 0);
 
   // computeLagGuard blocks negative equity or equity <= mm even when koruNotional=0
   const negEq = computeLagGuard({ bitgetEquityUsd: -10, bitgetMmUsd: 0, bitgetKoruNotionalUsd: 0, lagDropPct: 5, minBitgetLagBufferPct: 7.5 });
@@ -337,4 +334,55 @@ test('R3 fixes: date rollover, fail-closed reduceOnly window, missing interval/s
   assert.equal(risk.bitgetMmUsd, 12_000);
   assert.equal(risk.counterMmUsd, 9_000);
   assert.equal(risk.reduceOnlyWindowActive, true);
+});
+
+test('决策使用双边实际股数和逐档成本，跨所贴水、周期、过期与深度缺口可见', async () => {
+  const { entryQuote, carry, sweep } = await import('../src/exdiv-arb/bitget-koru/economics.ts');
+  const market = mockMarket();
+  const now = market.refreshedAt!;
+  const cfg = defaultBitgetKoruConfig(now);
+  Object.assign(cfg.dividendTerms, { inSettlementQueue: true, confirmed: true, perShareUsd: 2, snapshotTimeUtc8: '2026-12-24 08:10' });
+  const until = now + 9 * 3_600_000;
+  const plan = () => entryQuote(cfg, market, 5000, now, until).quote!;
+  const a = plan();
+  assert.equal(a.gross, 100);
+  assert.equal(a.periods.length, 2);
+  assert.equal(a.periods[1].projected, true);
+  assert.equal(a.periods[0].cost, 0);
+  const bg = market.legs[0];
+  bg.asks = [{ price: '100.05', size: '10' }, { price: '100.15', size: '30' }];
+  assert.equal(sweep(bg, 20), 2002);
+  assert.equal(plan(), null);
+  bg.asks[1].size = '100';
+  const ct = market.legs[3];
+  ct.mid = ct.bestBid = ct.bids[0].price = '96';
+  ct.bestAsk = ct.asks[0].price = '96.05';
+  assert.ok(plan().entry > a.entry + 180);
+  assert.ok(plan().net! < a.net!);
+  ct.fundingRate = -0.001;
+  ct.nextFundingTime = now + 3_600_000;
+  assert.ok(plan().funding! > 0);
+  assert.equal(plan().periods.length, 4);
+  ct.fundingIntervalHours = null;
+  assert.equal(plan().net, null);
+  assert.equal(carry([{ leg: ct, signed: -1 }], now, now + 1000)?.length, 0);
+  bg.effectiveBookAt = now - cfg.maxBookAgeMs;
+  assert.equal(plan(), null);
+});
+
+test('同一事件按真实流水号去重，资金费不充作股息，错币、同号冲突和满页缺游标不报到账', async () => {
+  const { readCashPages } = await import('../src/exdiv-arb/bitget-koru/clients.ts');
+  const { statement } = await import('../src/exdiv-arb/bitget-koru/portfolio.ts');
+  const time = Date.parse('2026-12-24T00:00:00Z');
+  const row = { cTime: String(time), symbol: KORU_SYMBOL, coin: 'USDT', amount: '12', businessType: 'contract_settle_fee', billId: '1' };
+  const paid = { ...row, billId: '2', businessType: 'cash_dividend' };
+  const read = (rows: unknown[]) => readCashPages('bitget', time - 1, time + 1, async () => ({ rows }));
+  const get = async (rows: unknown[]) => statement(time, time + 1, 3, 4, await Promise.allSettled([read(rows)]));
+  assert.equal((await get([row])).received, null);
+  assert.equal((await get([row, paid, paid])).received, 12);
+  assert.equal((await get([row, paid])).funding, 12);
+  for (const rows of [[paid, { ...paid, amount: '10' }], [{ ...paid, coin: 'USDC' }], Array(100).fill(paid)]) {
+    await assert.rejects(read(rows));
+    assert.equal((await get(rows)).received, null);
+  }
 });

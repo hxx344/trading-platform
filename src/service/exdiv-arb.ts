@@ -251,6 +251,7 @@ export function openExDivArb(options: ExDivArbServiceOptions): ExDivArbManager {
       ...(bitgetKoruFetch ? { fetch: bitgetKoruFetch as typeof fetch } : {}),
       ...(options.assertWriter ? { assertWriter: options.assertWriter } : {}),
       notify: (category, text) => safeNotify(category, text),
+      notifyOnce: options.notifyOnce,
       readKoruDiscountPct: () => {
         try {
           const mon = engine?.stateView({ readonly: true }).koruMonitor;

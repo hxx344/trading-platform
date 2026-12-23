@@ -20,7 +20,6 @@ import {
   DEFAULT_SWEET_SPOT_CAPS,
   DIRECTION_GUARD_BANNER,
   dividendTermsGateStatus,
-  estimateCapitalPlan,
   externalPositionsForVenue,
   formatBitgetKoruErrorHint,
   isConfigDraftDirty,
@@ -400,25 +399,11 @@ test('market / account / risk / fundingTrap / exposure 辅助函数对齐真实 
   assert.equal(trap.netCycleBps, -35.2);
 });
 
-test('总本金配比与 ROI 试算器输出真实 CapitalPlanLegBreakdown 字段', () => {
-  const plan = estimateCapitalPlan({
-    totalCapitalUsd: 60_000,
-    counterVenue: 'binance',
-    hynixRatio: 1.5,
-    hynixSplitMode: 'split_50_50',
-    minBitgetLagBufferPct: 7.5,
-    lagDropPct: 5.0,
-    expectedDividendPct: 2.8,
-    koruPriceUsd: 50,
-    fees: { ...DEFAULT_FEES },
-    caps: { ...DEFAULT_SWEET_SPOT_CAPS },
-  });
-  assert.equal(typeof plan.safeMaxKoruShares, 'string');
-  assert.equal(plan.legsBreakdown.length, 6);
-  assert.ok(plan.legsBreakdown.every(l => l.side === 'buy' || l.side === 'sell'));
-  assert.ok(plan.legsBreakdown.every(l => typeof l.shares === 'string' && typeof l.maxLeverage === 'number' && l.tierSource === 'fallback'));
-  assert.ok(plan.roundTripMakerFeeUsd < plan.roundTripMakerTakerFeeUsd);
-  assert.ok(plan.roundTripMakerTakerFeeUsd < plan.roundTripTakerFeeUsd);
+test('分时开平仓保留秒数并拒绝无效输入', () => {
+  const input = { targetKoruUsd: '20000', sliceUsd: '5000', counterVenue: 'binance', hynixRatio: '1.5', hynixSplitMode: 'split_50_50', intervalSec: '75' };
+  assert.equal(validateOpenInput(input).payload.intervalSec, 75);
+  assert.equal(validateCloseInput({ ...input, mode: 'full' }).payload.intervalSec, 75);
+  for (const intervalSec of ['-1', '0.01', 'NaN', '3601']) assert.ok('error' in validateOpenInput({ ...input, intervalSec }));
 });
 
 test('动作与账户池表单校验：close 使用 ratio，OKX 使用 source / Override 字段', () => {

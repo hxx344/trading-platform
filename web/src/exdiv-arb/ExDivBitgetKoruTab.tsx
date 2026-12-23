@@ -1,3 +1,4 @@
+import { Overview, Scenario, Positions, Events, remaining } from './BitgetDecision.tsx';
 // Bitget 50× 跨所四腿 + 海力士保证金护盾主专页（#/exdiv-arb/bitget-koru）。
 // 严格零内联 style=、零 <script>、兼容严格 CSP；1280/960/640/390 全视口零横向溢出。
 // 全部展示/提交字段与 src/exdiv-arb/bitget-koru/types.ts 1:1 对齐。
@@ -13,7 +14,6 @@ import {
   formatBps,
   formatLeverage,
   formatPct,
-  formatPctSigned,
   formatShares,
   formatTimeUtc8,
   formatUsdAbs,
@@ -132,7 +132,7 @@ export function ExDivBitgetKoruTab({ onExpired }: { onExpired: () => void }) {
                 条款：{vm.termsGate.label}
               </span>
               <span className={`exdiv-pill ${lag.status === 'ok' ? 'ok' : lag.status === 'blocked' ? 'danger' : 'warn'}`}>
-                -5% 护栏：{lag.statusLabel}
+                -{lag.dropPct.toFixed(1)}% 护栏：{lag.statusLabel}
               </span>
               <button
                 type="button"
@@ -156,6 +156,12 @@ export function ExDivBitgetKoruTab({ onExpired }: { onExpired: () => void }) {
           </div>
         </div>
         <div className="exdiv-card-body">
+          <nav className="exdiv-summary-strip" aria-label="四腿快捷定位">
+            {[['controls', '分时委托'], ['capital-calc', '收益与压力'], ['market', '盘口'], ['terms', '派息条款'], ['settlement', '持仓与对账'], ['jobs', '委托记录']].map(([id, label]) =>
+              <button key={id} type="button" className="button secondary exdiv-btn-sm"
+                onClick={() => document.getElementById('bk-' + id)?.scrollIntoView({ block: 'start' })}>{label}</button>)}
+          </nav>
+          <Overview state={state} now={vm.clock} blocked={pollBlocked} />
           <div className="exdiv-bg-overview-grid">
             <div className="exdiv-bg-kpi">
               <span className="exdiv-bg-kpi-label">Bitget 权益 / 保证金</span>
@@ -175,7 +181,7 @@ export function ExDivBitgetKoruTab({ onExpired }: { onExpired: () => void }) {
                 {formatPct(lag.postShockPct)}
               </strong>
               <span className="exdiv-bg-kpi-sub">冲击前 (E−MM)/Q：{formatPct(lag.preShockPct)}</span>
-              <span className="exdiv-bg-kpi-sub">安全阈值：≥ {formatPct(lag.minPct)}</span>
+              <span className="exdiv-bg-kpi-sub">冲击前阈值：≥ {formatPct(lag.minPct)}</span>
             </div>
             <div className={`exdiv-bg-kpi ${state.attentionAccounts.length > 0 || state.ledgerBlocked ? 'is-danger' : 'is-ok'}`}>
               <span className="exdiv-bg-kpi-label">账本与风险锁定</span>
@@ -183,7 +189,7 @@ export function ExDivBitgetKoruTab({ onExpired }: { onExpired: () => void }) {
                 {state.ledgerBlocked ? '台账锁定' : state.attentionAccounts.length > 0 ? `${state.attentionAccounts.length} 户待核` : '运行正常'}
               </strong>
               <span className="exdiv-bg-kpi-sub">锁定 UID：{state.blockedUids.length} · 外部仓位：{extPositions.length}</span>
-              <span className="exdiv-bg-kpi-sub">贴水兑现：{formatPct(market.koruDiscountRealizedPct)}</span>
+              <span className="exdiv-bg-kpi-sub">币安贴水兑现：{formatPct(market.koruDiscountRealizedPct)}</span>
             </div>
           </div>
 
@@ -195,14 +201,433 @@ export function ExDivBitgetKoruTab({ onExpired }: { onExpired: () => void }) {
                   委托 {activeJob.orders.length} 笔 · ID {activeJob.id}
                 </span>
               </div>
+              {activeJob.schedule && <>
+                <progress className="exdiv-bg-progress" value={activeJob.schedule.completed} max={activeJob.schedule.total} />
+                <span>已核清 {activeJob.schedule.completed} / {activeJob.schedule.total} 批 · {activeJob.schedule.nextAt ? '下一批等待 ' + remaining(activeJob.schedule.nextAt, vm.clock) : '核仓与执行中'}</span>
+              </>}
               {activeJob.message ? <div className="exdiv-mono-sub">{activeJob.message}</div> : null}
             </div>
           ) : null}
         </div>
       </section>
 
+      {state.desk && <Positions desk={state.desk} now={vm.clock} blocked={pollBlocked} />}
+      <Events state={state} now={vm.clock} />
+      {/* 区块 5：总本金配比与 ROI 试算器 */}
+      <section className="panel" id="bk-capital-calc" data-testid="bg-capital-calc-panel">
+        <div className="panel-heading">
+          <div className="exdiv-bg-panel-head">
+            <h2>总本金配比与 ROI 试算器</h2>
+            <span className="muted">试算独立于实盘配置 · 持有时间默认至快照后一小时</span>
+          </div>
+        </div>
+        <div className="exdiv-card-body">
+          <div className="exdiv-grid">
+            <label className="exdiv-field">
+              <span>拟投入总本金（USD）</span>
+              <input
+                data-testid="bg-calc-capital"
+                value={vm.calcCapitalUsd}
+                onChange={e => vm.setCalcCapitalUsd(e.target.value)}
+              />
+            </label>
+            <label className="exdiv-field">
+              <span>试算单边名义（USD）</span>
+              <input data-testid="bg-calc-target" value={vm.calcTarget} placeholder={String(config.defaultSliceUsd)} onChange={e => vm.setCalcTarget(e.target.value)} />
+            </label>
+            <label className="exdiv-field">
+              <span>持有小时数（可选）</span>
+              <input value={vm.calcHours} placeholder="随快照" onChange={e => vm.setCalcHours(e.target.value)} />
+            </label>
+            <label className="exdiv-field">
+              <span>试算对手所</span>
+              <select value={vm.calcVenue} onChange={e => vm.setCalcVenue(e.target.value as CounterVenue)}>
+                <option value="binance">Binance 单号</option>
+                <option value="okx">OKX 单号/多号池</option>
+              </select>
+            </label>
+            <label className="exdiv-field">
+              <span>海力士护盾比例（× Q_KORU）</span>
+              <input value={vm.calcHynixRatio} onChange={e => vm.setCalcHynixRatio(e.target.value)} />
+            </label>
+            <label className="exdiv-field">
+              <span>海力士拆分方式</span>
+              <select value={vm.calcSplitMode} onChange={e => vm.setCalcSplitMode(e.target.value as HynixSplitMode)}>
+                <option value="split_50_50">{HYNIX_SPLIT_LABELS.split_50_50}</option>
+                <option value="skhynix_only">{HYNIX_SPLIT_LABELS.skhynix_only}</option>
+                <option value="skhy_only">{HYNIX_SPLIT_LABELS.skhy_only}</option>
+              </select>
+            </label>
+          </div>
+
+          {vm.decision ? <Scenario plan={vm.decision} /> : <p className="muted">{vm.calcError || '等待服务端试算与新鲜行情'}</p>}
+          {plan && <details><summary>本金配比 · 理论上限 {formatUsdAbs(plan.safeMaxKoruUsd)} · 未计实时账户与深度</summary>
+          <div className="exdiv-summary-strip">
+            <span>Bitget {formatUsdAbs(plan.recommendedBitgetUsd)} ({formatPct(plan.recommendedBitgetPct)})</span>
+            <span>对手所 {formatUsdAbs(plan.recommendedCounterUsd)} ({formatPct(plan.recommendedCounterPct)})</span>
+            <span>上限往返费　MM {formatUsdAbs(plan.roundTripMakerFeeUsd)} · MT {formatUsdAbs(plan.roundTripMakerTakerFeeUsd)} · TT {formatUsdAbs(plan.roundTripTakerFeeUsd)}</span>
+          </div>
+          {plan.legsBreakdown.length > 0 ? (
+            <div className="exdiv-table-wrap">
+              <table className="data exdiv-table exdiv-bg-capital-table">
+                <thead>
+                  <tr>
+                    <th>交易所</th>
+                    <th>合约</th>
+                    <th>方向</th>
+                    <th className="exdiv-bg-num">名义（USD）/ 股数</th>
+                    <th className="exdiv-bg-num">最大杠杆 / 来源</th>
+                    <th className="exdiv-bg-num">IM / MM</th>
+                    <th className="exdiv-bg-num">Maker / Taker</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {plan.legsBreakdown.map((l, i) => (
+                    <tr key={`${l.venue}-${l.symbol}-${l.side}-${i}`}>
+                      <td>{l.venue.toUpperCase()}</td>
+                      <td className="exdiv-mono-strong">{l.symbol}</td>
+                      <td>{l.side === 'buy' ? '买入做多' : '卖出做空'}</td>
+                      <td className="exdiv-bg-num">{formatUsdAbs(l.notionalUsd, 0)}（{formatShares(l.shares)} 股）</td>
+                      <td className="exdiv-bg-num">{formatLeverage(l.maxLeverage)} · {l.tierSource}</td>
+                      <td className="exdiv-bg-num">{formatUsdAbs(l.imUsd, 0)} / {formatUsdAbs(l.mmUsd, 0)}</td>
+                      <td className="exdiv-bg-num">{l.makerFeeBps} / {l.takerFeeBps} bp</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          ) : null}
+          </details>}
+        </div>
+      </section>
+
+      {/* 区块 6：实时三所盘口 / 档位 / IM / MM 对比表 */}
+      <section className="panel" id="bk-market" data-testid="bg-market-panel">
+        <div className="panel-heading">
+          <div className="exdiv-bg-panel-head">
+            <h2>实时三所盘口、资金费与档位 IM/MM 对比</h2>
+            <span className={`exdiv-pill ${market.stale ? 'warn' : 'ok'}`}>
+              {market.stale ? '行情陈旧' : '实时快照'} · {formatTimeUtc8(market.refreshedAt)}
+            </span>
+          </div>
+        </div>
+        <div className="exdiv-card-body">
+          {market.errors.length > 0 ? (
+            <Callout tone="warning">部分行情抓取异常：{market.errors.join('；')}</Callout>
+          ) : null}
+          <div className="exdiv-table-wrap">
+            <table className="data exdiv-table exdiv-bg-market-table" data-testid="bg-market-table">
+              <thead>
+                <tr>
+                  <th>交易所</th>
+                  <th>合约</th>
+                  <th className="exdiv-bg-num">买一 / 卖一</th>
+                  <th className="exdiv-bg-num">价差</th>
+                  <th className="exdiv-bg-num">指数 / 标记价</th>
+                  <th className="exdiv-bg-num">资金费率（周期）</th>
+                  <th className="exdiv-bg-num">最高杠杆 / 档位</th>
+                  <th className="exdiv-bg-num">IMR / MMR</th>
+                  <th className="exdiv-bg-num">时效</th>
+                </tr>
+              </thead>
+              <tbody>
+                {market.legs.length === 0 ? (
+                  <tr>
+                    <td colSpan={9} className="muted">尚无三所行情快照，请点击「刷新三所行情」。</td>
+                  </tr>
+                ) : market.legs.map(leg => {
+                  const tier = legTopTier(leg);
+                  const ageMs = legBookAgeMs(leg, vm.clock);
+                  const rateBps = leg.fundingRate !== null ? leg.fundingRate * 10_000 : null;
+                  return (
+                    <tr key={`${leg.venue}-${leg.symbol}`}>
+                      <td>{leg.venue.toUpperCase()}</td>
+                      <td className="exdiv-mono-strong">
+                        {leg.symbol}
+                        {leg.venueSymbol !== leg.symbol ? <div className="muted">{leg.venueSymbol}</div> : null}
+                        {leg.error ? <div className="exdiv-unverified-note">{leg.error}</div> : null}
+                      </td>
+                      <td className="exdiv-bg-num">
+                        {formatUsdPrice(leg.bestBid)} / {formatUsdPrice(leg.bestAsk)}
+                      </td>
+                      <td className="exdiv-bg-num">{formatBps(leg.spreadBps)}</td>
+                      <td className="exdiv-bg-num">
+                        {formatUsdPrice(leg.indexPrice)} / {formatUsdPrice(leg.markPrice)}
+                      </td>
+                      <td className="exdiv-bg-num">
+                        {formatBps(rateBps)}
+                        <span className="muted"> ({leg.fundingIntervalHours ?? '?'}h)</span><div className="muted">{formatTimeUtc8(leg.nextFundingTime)}</div>
+                      </td>
+                      <td className="exdiv-bg-num">
+                        {formatLeverage(tier?.maxLeverage)}
+                        <div className="muted">{legTierSummary(tier)}{leg.tierSource === 'fallback' ? '（保守默认）' : ''}</div>
+                      </td>
+                      <td className="exdiv-bg-num">
+                        {tier ? formatPct(tier.imr * 100, 2) : '—'} / {tier ? formatPct(tier.mmr * 100, 2) : '—'}
+                      </td>
+                      <td className="exdiv-bg-num">{ageMs !== null ? `${Math.round(ageMs)} ms` : '—'}</td>
+                    </tr>
+                  );
+                })}
+              </tbody>
+            </table>
+          </div>
+        </div>
+      </section>
+
+      {/* 区块 4：跨所同品种净敞口条 */}
+      <section className="panel" data-testid="bg-exposure-panel">
+        <div className="panel-heading">
+          <div className="exdiv-bg-panel-head">
+            <h2>跨所同品种净敞口核对</h2>
+            <span className={`exdiv-pill ${exposure.balanced ? 'ok' : 'warn'}`}>
+              {exposure.balanced ? '敞口配平' : `偏差 ${formatUsdAbs(exposure.totalNotionalDriftUsd)}`}
+            </span>
+          </div>
+        </div>
+        <div className="exdiv-card-body">
+          <div className="exdiv-bg-exposure-grid">
+            <div className={`exdiv-bg-exposure-item${Math.abs(finiteNum(exposure.koruNetShares) ?? 0) > 0.01 ? ' is-drift' : ' is-balanced'}`}>
+              <span className="exdiv-bg-kpi-label">KORU 净敞口（股）</span>
+              <strong className="exdiv-bg-kpi-val">{formatShares(exposure.koruNetShares)}</strong>
+              <span className="exdiv-bg-kpi-sub">
+                BG 多 {formatShares(exposure.koruBitgetLongShares)} / 对手空 {formatShares(exposure.koruCounterShortShares)}
+              </span>
+            </div>
+            <div className={`exdiv-bg-exposure-item${Math.abs(finiteNum(exposure.skhynixNetShares) ?? 0) > 0.01 ? ' is-drift' : ' is-balanced'}`}>
+              <span className="exdiv-bg-kpi-label">SKHYNIX 净敞口（股）</span>
+              <strong className="exdiv-bg-kpi-val">{formatShares(exposure.skhynixNetShares)}</strong>
+              <span className="exdiv-bg-kpi-sub">
+                BG 空 {formatShares(exposure.skhynixBitgetShortShares)} / 对手多 {formatShares(exposure.skhynixCounterLongShares)}
+              </span>
+            </div>
+            <div className={`exdiv-bg-exposure-item${Math.abs(finiteNum(exposure.skhyNetShares) ?? 0) > 0.01 ? ' is-drift' : ' is-balanced'}`}>
+              <span className="exdiv-bg-kpi-label">SKHY 净敞口（股）</span>
+              <strong className="exdiv-bg-kpi-val">{formatShares(exposure.skhyNetShares)}</strong>
+              <span className="exdiv-bg-kpi-sub">
+                BG 空 {formatShares(exposure.skhyBitgetShortShares)} / 对手多 {formatShares(exposure.skhyCounterLongShares)}
+              </span>
+            </div>
+            <div className="exdiv-bg-exposure-item">
+              <span className="exdiv-bg-kpi-label">总名义偏差（USD）</span>
+              <strong className="exdiv-bg-kpi-val">{formatUsdAbs(exposure.totalNotionalDriftUsd)}</strong>
+              <span className="exdiv-bg-kpi-sub">目标：四腿净股数均收敛至 0</span>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      {/* 区块 7：四腿开平仓 / 调仓 / 残腿修复与 L233 交接控制台 */}
+      <section className="panel" id="bk-controls" data-testid="bg-controls-panel">
+        <div className="panel-heading">
+          <h2>四腿执行、调仓、残腿修复与 L233 人工交接控制台</h2>
+        </div>
+        <div className="exdiv-card-body">
+          {vm.preview ? (
+            <BitgetKoruPreviewCard
+              preview={vm.preview}
+              busy={vm.busy || vm.stopping}
+              pollBlocked={pollBlocked || Boolean(activeJob) || (!vm.preview.l084Exempt && (!vm.termsGate.canOpen || vm.configDirty))}
+              onConfirm={() => void vm.onExecuteAction()}
+              onCancel={vm.clearPreviews}
+            />
+          ) : null}
+
+          <div className="exdiv-bg-control-grid">
+            {/* 四腿开仓 */}
+            <div className="exdiv-bg-subbox">
+              <h3>四腿分批开仓（先预览后确认）</h3>
+              <div className="exdiv-grid">
+                <label className="exdiv-field">
+                  <span>目标 KORU 名义额（USD）</span>
+                  <input value={vm.openForm.targetKoruUsd} onChange={e => vm.setOpenForm(p => ({ ...p, targetKoruUsd: e.target.value }))} />
+                </label>
+                <label className="exdiv-field">
+                  <span>KORU 单边单批上限（USD）</span>
+                  <input value={vm.openForm.sliceUsd ?? String(state.config.defaultSliceUsd)} onChange={e => vm.setOpenForm(p => ({ ...p, sliceUsd: e.target.value }))} />
+                </label>
+                <label className="exdiv-field">
+                  <span>开仓批间等待（秒）</span>
+                  <input data-testid="bg-open-spacing" placeholder={String(config.sliceIntervalSec)} value={vm.openForm.intervalSec ?? ''} onChange={e => vm.setOpenForm(p => ({ ...p, intervalSec: e.target.value }))} />
+                </label>
+                {activeVenue === 'okx' ? (
+                  <label className="exdiv-field">
+                    <span>开仓 OKX 对手账户</span>
+                    <select value={vm.openForm.targetOkxAccountId} onChange={e => vm.setOpenForm(p => ({ ...p, targetOkxAccountId: e.target.value }))}>
+                      <option value="">按池选择可用账户</option>
+                      {state.accounts.okx.map(a => (
+                        <option key={a.accountId} value={a.accountId} disabled={!a.enabled || !a.configured}>{a.label} · {a.uidMasked}</option>
+                      ))}
+                    </select>
+                  </label>
+                ) : null}
+                <label className="exdiv-field">
+                  <span>海力士护盾比例（已保存配置）</span>
+                  <input value={String(state.config.hynixRatio)} readOnly />
+                </label>
+                <label className="exdiv-field">
+                  <span>海力士拆分（已保存配置）</span>
+                  <input
+                    value={state.config.hynixSplitMode === 'split_50_50' ? '50/50 拆分' : state.config.hynixSplitMode === 'skhynix_only' ? '仅 SKHYNIX' : '仅 SKHY'}
+                    readOnly
+                  />
+                </label>
+              </div>
+              <p className="muted">使用已保存的 {activeVenue.toUpperCase()} 策略。确认后立即开始，上一批核清后等待 0 或 0.1–3600 秒，留空沿用配置。部成按实成配套后停止。</p>
+              <div className="exdiv-form-actions">
+                <button
+                  type="button"
+                  className="button primary"
+                  disabled={vm.busy || pollBlocked || vm.configDirty}
+                  onClick={() => void vm.onPreviewAction('open')}
+                  data-testid="bg-preview-open-btn"
+                >
+                  生成开仓预览
+                </button>
+                {vm.configDirty ? <span className="exdiv-tag warn">请先保存或载入最新配置</span>
+                  : !vm.termsGate.canOpen ? <span className="exdiv-tag warn">条款未就绪（预演将展示阻断）</span> : null}
+              </div>
+            </div>
+
+            {/* 只减平仓 */}
+            <div className="exdiv-bg-subbox">
+              <h3>四腿只减平仓（L084 豁免）</h3>
+              <div className="exdiv-grid">
+                <label className="exdiv-field">
+                  <span>退出方式</span>
+                  <select value={vm.closeForm.mode} onChange={e => vm.setCloseForm(p => ({ ...p, mode: e.target.value as 'full' | 'ratio' | 'usd' }))}>
+                    <option value="full">全平（仅本模块归属）</option>
+                    <option value="ratio">按比例（%）</option>
+                    <option value="usd">按 KORU 单边名义额（USD）</option>
+                  </select>
+                </label>
+                {vm.closeForm.mode === 'ratio' ? (
+                  <label className="exdiv-field">
+                    <span>平仓比例（%）</span>
+                    <input value={vm.closeForm.ratioPct} onChange={e => vm.setCloseForm(p => ({ ...p, ratioPct: e.target.value }))} />
+                  </label>
+                ) : vm.closeForm.mode === 'usd' ? (
+                  <label className="exdiv-field">
+                    <span>KORU 单边平仓名义额（USD）</span>
+                    <input value={vm.closeForm.closeKoruUsd} onChange={e => vm.setCloseForm(p => ({ ...p, closeKoruUsd: e.target.value }))} />
+                  </label>
+                ) : null}
+                <label className="exdiv-field">
+                  <span>平仓批间等待（秒）</span>
+                  <input data-testid="bg-close-spacing" placeholder={String(config.sliceIntervalSec)} value={vm.closeForm.intervalSec ?? ''} onChange={e => vm.setCloseForm(p => ({ ...p, intervalSec: e.target.value }))} />
+                </label>
+                <label className="exdiv-field">
+                  <span>KORU 单边单批只减上限（USD）</span>
+                  <input value={vm.closeForm.sliceUsd} onChange={e => vm.setCloseForm(p => ({ ...p, sliceUsd: e.target.value }))} />
+                </label>
+              </div>
+              <div className="exdiv-form-actions">
+                <button type="button" className="button primary" disabled={vm.busy || pollBlocked} onClick={() => void vm.onPreviewAction('close')}>
+                  生成只减预览
+                </button>
+                <button type="button" className="button secondary" disabled={vm.busy || pollBlocked} onClick={() => void vm.onPreviewAction('close', { forceFullClose: true })}>
+                  一键全平预览
+                </button>
+              </div>
+              {vm.closeForm.targetAccountId ? (
+                <div className="exdiv-form-actions">
+                  <span className="exdiv-tag warn">当前仅平单户：{vm.closeForm.targetAccountId}</span>
+                  <button
+                    type="button"
+                    className="button secondary"
+                    onClick={() => vm.setCloseForm(p => ({ ...p, targetAccountId: '' }))}
+                  >
+                    清除单户筛选
+                  </button>
+                </div>
+              ) : null}
+            </div>
+
+            {/* 调仓与原号核单 */}
+            <div className="exdiv-bg-subbox">
+              <h3>跨所净敞口只减调仓</h3>
+              <p className="muted">逐合约只减多余股数。空仓或已配平时不下单，补齐缺失腿需另做修复预览。</p>
+              <label className="exdiv-field">
+                <span>调仓允许减仓的账户</span>
+                <select value={vm.rebalanceAccountId} onChange={e => vm.setRebalanceAccountId(e.target.value)}>
+                  <option value="">全部账户</option>
+                  {accountOptions}
+                </select>
+              </label>
+              <div className="exdiv-form-actions">
+                <button type="button" className="button secondary" disabled={vm.busy || pollBlocked} onClick={() => void vm.onPreviewAction('rebalance')}>
+                  生成调仓预览
+                </button>
+                <button type="button" className="button secondary" disabled={vm.busy || pollBlocked} onClick={() => void vm.onReconcile()}>
+                  全部账户原号核单（bk1）
+                </button>
+              </div>
+            </div>
+
+            {/* 残腿修复与 L233 人工交接 */}
+            <div className={`exdiv-bg-subbox${state.attentionAccounts.length > 0 ? ' exdiv-bg-repair-alert' : ''}`}>
+              <h3><Wrench size={14} aria-hidden="true" /> 残腿修复与 L233 双读人工交接</h3>
+              <div className="exdiv-grid">
+                <label className="exdiv-field">
+                  <span>修复策略</span>
+                  <select value={vm.repairMode} onChange={e => vm.setRepairMode(e.target.value as RepairMode)}>
+                    <option value="reduce_residual">{REPAIR_MODE_LABELS.reduce_residual}</option>
+                    <option value="hedge_missing">{REPAIR_MODE_LABELS.hedge_missing}</option>
+                  </select>
+                </label>
+                <label className="exdiv-field">
+                  <span>交接模式（L233）</span>
+                  <select value={vm.handoffMode} onChange={e => vm.setHandoffMode(e.target.value as HandoffMode)}>
+                    <option value="flat_confirm">{HANDOFF_MODE_LABELS.flat_confirm}</option>
+                    <option value="sync_remote">{HANDOFF_MODE_LABELS.sync_remote}</option>
+                  </select>
+                </label>
+                <label className="exdiv-field">
+                  <span>交接账户</span>
+                  <select value={vm.handoffAccountId} onChange={e => vm.setHandoffAccountId(e.target.value)}>
+                    <option value="">{vm.handoffMode === 'sync_remote' ? '请选择单个账户' : '全部账户'}</option>
+                    {accountOptions}
+                  </select>
+                </label>
+                <label className="exdiv-field">
+                  <span>交接备注</span>
+                  <input value={vm.handoffNote} onChange={e => vm.setHandoffNote(e.target.value)} placeholder="记录核对结果" />
+                </label>
+              </div>
+              {vm.handoffMode === 'sync_remote' ? (
+                <p className="muted">仅下修所选账户在本模块的账本数量。保留已有外仓，不认领新增外仓。其他账户不受影响。</p>
+              ) : null}
+              <label className="exdiv-bg-check-row">
+                <input type="checkbox" disabled={handoffAccountMissing || vm.busy} checked={vm.handoffConfirmed} onChange={e => vm.setHandoffConfirmed(e.target.checked)} />
+                <span>我已核对远端成交与持仓，理解交接须通过间隔 ≥3s 双读零挂单验证</span>
+              </label>
+              <div className="exdiv-form-actions">
+                <button type="button" className="button secondary" disabled={vm.busy || pollBlocked} onClick={() => void vm.onPreviewAction('repair')}>
+                  生成修复预览
+                </button>
+                <button type="button" className="button danger" disabled={vm.busy || pollBlocked || handoffAccountMissing || !vm.handoffConfirmed} onClick={() => void vm.onHandoff()}>
+                  提交 L233 人工交接
+                </button>
+              </div>
+              {vm.repairAccountId ? (
+                <div className="exdiv-form-actions">
+                  <span className="exdiv-tag warn">当前仅修复单户：{vm.repairAccountId}</span>
+                  <button
+                    type="button"
+                    className="button secondary"
+                    onClick={() => vm.setRepairAccountId('')}
+                  >
+                    清除单户筛选
+                  </button>
+                </div>
+              ) : null}
+            </div>
+          </div>
+        </div>
+      </section>
+
       {/* 区块 2：派息队列与条款强门禁（两步确认） */}
-      <section className="panel" data-testid="bg-terms-panel">
+      <section className="panel" id="bk-terms" data-testid="bg-terms-panel">
         <div className="panel-heading">
           <div className="exdiv-bg-panel-head">
             <div>
@@ -253,6 +678,10 @@ export function ExDivBitgetKoruTab({ onExpired }: { onExpired: () => void }) {
                     <option value="estimated">预估（estimated）</option>
                     <option value="announced">已公告（announced）</option>
                   </select>
+                </label>
+                <label className="exdiv-field">
+                  <span>每股派息 USD（优先，可选）</span>
+                  <input value={draft.dividendTerms.perShareUsd ?? ''} onChange={e => vm.updateDividendTermsDraft(t => ({ ...t, perShareUsd: e.target.value }))} />
                 </label>
                 <label className="exdiv-field">
                   <span>预期派息率（%）</span>
@@ -453,26 +882,26 @@ export function ExDivBitgetKoruTab({ onExpired }: { onExpired: () => void }) {
       {/* 区块 3：除息瞬时 -5% 滞后防爆仓护栏与冬令时 08:00 负资金费陷阱告警 */}
       <section className="panel" data-testid="bg-guard-panel">
         <div className="panel-heading">
-          <h2>除息瞬时 -5% 滞后防爆仓护栏与资金费陷阱监测</h2>
+          <h2>除息冲击与资金费监测</h2>
         </div>
         <div className="exdiv-card-body">
           {trap.active ? (
             <Callout tone={trap.severity === 'critical' ? 'error' : 'warning'}>
               <strong data-testid="bg-funding-trap-alert">冬令时 08:00 UTC+8 负资金费陷阱告警</strong>（{trap.nextSettlementUtc8}）：{trap.reason}
-              {trap.netCycleBps !== null ? ` · 单周期净费率 ${formatBps(trap.netCycleBps)}` : ''}
+              {trap.netCycleBps !== null ? ` · 最近结算净费率 ${formatBps(trap.netCycleBps)}` : ''}
               {trap.netDailyBps !== null ? ` · 日化净费率 ${formatBps(trap.netDailyBps)}` : ''}
               {trap.trappedSymbols.length > 0 ? ` · 涉及 ${trap.trappedSymbols.join(', ')}` : ''}
             </Callout>
           ) : (
             <Callout tone="info">
-              {trap.nextSettlementUtc8} 负资金费陷阱监测正常：阈值 {formatBps(config.fundingTrapThresholdBps)}，临近除息前务必复核对手所空头 KORU 结算费率。
+              {trap.nextSettlementUtc8} {trap.netDailyBps === null ? '费率周期不完整' : '尚未触发高费率告警'}：阈值 {formatBps(config.fundingTrapThresholdBps)}，临近除息前务必复核对手所空头 KORU 结算费率。
             </Callout>
           )}
 
           <div className="exdiv-bg-guard-grid">
             <div className={`exdiv-bg-guard-card ${lag.toneClass}`} data-testid="bg-lag-guard-card">
               <div className="exdiv-bg-panel-head">
-                <strong>Bitget -5% 滞后护栏</strong>
+                <strong>Bitget -{lag.dropPct.toFixed(1)}% 滞后护栏</strong>
                 <span className={`exdiv-pill ${lag.status === 'ok' ? 'ok' : lag.status === 'blocked' ? 'danger' : 'warn'}`}>
                   {lag.statusLabel}
                 </span>
@@ -481,7 +910,7 @@ export function ExDivBitgetKoruTab({ onExpired }: { onExpired: () => void }) {
                 (E − MM) / Q = {formatPct(lag.preShockPct)}
               </div>
               <div className="exdiv-bg-kpi-sub">
-                扣 -{lag.dropPct.toFixed(1)}% 冲击后剩余：{formatPct(lag.postShockPct)}（安全阈值 ≥ {formatPct(lag.minPct)}）
+                扣 -{lag.dropPct.toFixed(1)}% 冲击后剩余：{formatPct(lag.postShockPct)}（冲击前阈值 ≥ {formatPct(lag.minPct)}）
               </div>
               <progress
                 className={`exdiv-bg-guard-meter ${lag.meterClass}`}
@@ -554,426 +983,8 @@ export function ExDivBitgetKoruTab({ onExpired }: { onExpired: () => void }) {
         </div>
       </section>
 
-      {/* 区块 4：跨所同品种净敞口条 */}
-      <section className="panel" data-testid="bg-exposure-panel">
-        <div className="panel-heading">
-          <div className="exdiv-bg-panel-head">
-            <h2>跨所同品种净敞口核对</h2>
-            <span className={`exdiv-pill ${exposure.balanced ? 'ok' : 'warn'}`}>
-              {exposure.balanced ? '敞口配平' : `偏差 ${formatUsdAbs(exposure.totalNotionalDriftUsd)}`}
-            </span>
-          </div>
-        </div>
-        <div className="exdiv-card-body">
-          <div className="exdiv-bg-exposure-grid">
-            <div className={`exdiv-bg-exposure-item${Math.abs(finiteNum(exposure.koruNetShares) ?? 0) > 0.01 ? ' is-drift' : ' is-balanced'}`}>
-              <span className="exdiv-bg-kpi-label">KORU 净敞口（股）</span>
-              <strong className="exdiv-bg-kpi-val">{formatShares(exposure.koruNetShares)}</strong>
-              <span className="exdiv-bg-kpi-sub">
-                BG 多 {formatShares(exposure.koruBitgetLongShares)} / 对手空 {formatShares(exposure.koruCounterShortShares)}
-              </span>
-            </div>
-            <div className={`exdiv-bg-exposure-item${Math.abs(finiteNum(exposure.skhynixNetShares) ?? 0) > 0.01 ? ' is-drift' : ' is-balanced'}`}>
-              <span className="exdiv-bg-kpi-label">SKHYNIX 净敞口（股）</span>
-              <strong className="exdiv-bg-kpi-val">{formatShares(exposure.skhynixNetShares)}</strong>
-              <span className="exdiv-bg-kpi-sub">
-                BG 空 {formatShares(exposure.skhynixBitgetShortShares)} / 对手多 {formatShares(exposure.skhynixCounterLongShares)}
-              </span>
-            </div>
-            <div className={`exdiv-bg-exposure-item${Math.abs(finiteNum(exposure.skhyNetShares) ?? 0) > 0.01 ? ' is-drift' : ' is-balanced'}`}>
-              <span className="exdiv-bg-kpi-label">SKHY 净敞口（股）</span>
-              <strong className="exdiv-bg-kpi-val">{formatShares(exposure.skhyNetShares)}</strong>
-              <span className="exdiv-bg-kpi-sub">
-                BG 空 {formatShares(exposure.skhyBitgetShortShares)} / 对手多 {formatShares(exposure.skhyCounterLongShares)}
-              </span>
-            </div>
-            <div className="exdiv-bg-exposure-item">
-              <span className="exdiv-bg-kpi-label">总名义偏差（USD）</span>
-              <strong className="exdiv-bg-kpi-val">{formatUsdAbs(exposure.totalNotionalDriftUsd)}</strong>
-              <span className="exdiv-bg-kpi-sub">目标：四腿净股数均收敛至 0</span>
-            </div>
-          </div>
-        </div>
-      </section>
-
-      {/* 区块 5：总本金配比与 ROI 试算器 */}
-      <section className="panel" data-testid="bg-capital-calc-panel">
-        <div className="panel-heading">
-          <div className="exdiv-bg-panel-head">
-            <h2>总本金配比与 ROI 试算器</h2>
-            <span className="muted">约束瓶颈：{plan.bindingConstraint}</span>
-          </div>
-        </div>
-        <div className="exdiv-card-body">
-          <div className="exdiv-grid">
-            <label className="exdiv-field">
-              <span>拟投入总本金（USD）</span>
-              <input
-                data-testid="bg-calc-capital"
-                value={vm.calcCapitalUsd}
-                onChange={e => vm.setCalcCapitalUsd(e.target.value)}
-              />
-            </label>
-            <label className="exdiv-field">
-              <span>试算对手所</span>
-              <select value={vm.calcVenue} onChange={e => vm.setCalcVenue(e.target.value as CounterVenue)}>
-                <option value="binance">Binance 单号</option>
-                <option value="okx">OKX 单号/多号池</option>
-              </select>
-            </label>
-            <label className="exdiv-field">
-              <span>海力士护盾比例（× Q_KORU）</span>
-              <input value={vm.calcHynixRatio} onChange={e => vm.setCalcHynixRatio(e.target.value)} />
-            </label>
-            <label className="exdiv-field">
-              <span>海力士拆分方式</span>
-              <select value={vm.calcSplitMode} onChange={e => vm.setCalcSplitMode(e.target.value as HynixSplitMode)}>
-                <option value="split_50_50">{HYNIX_SPLIT_LABELS.split_50_50}</option>
-                <option value="skhynix_only">{HYNIX_SPLIT_LABELS.skhynix_only}</option>
-                <option value="skhy_only">{HYNIX_SPLIT_LABELS.skhy_only}</option>
-              </select>
-            </label>
-          </div>
-
-          <div className="exdiv-bg-calc-summary" data-testid="bg-calc-summary">
-            <div className="exdiv-bg-kpi">
-              <span className="exdiv-bg-kpi-label">推荐 Bitget / 对手所配资</span>
-              <strong className="exdiv-bg-kpi-val">{formatUsdAbs(plan.recommendedBitgetUsd, 0)} / {formatUsdAbs(plan.recommendedCounterUsd, 0)}</strong>
-              <span className="exdiv-bg-kpi-sub">{formatPct(plan.recommendedBitgetPct, 1)} / {formatPct(plan.recommendedCounterPct, 1)}</span>
-            </div>
-            <div className="exdiv-bg-kpi">
-              <span className="exdiv-bg-kpi-label">安全最大 Q_KORU</span>
-              <strong className="exdiv-bg-kpi-val">{formatUsdAbs(plan.safeMaxKoruUsd, 0)}</strong>
-              <span className="exdiv-bg-kpi-sub">约 {formatShares(plan.safeMaxKoruShares)} 股</span>
-            </div>
-            <div className="exdiv-bg-kpi">
-              <span className="exdiv-bg-kpi-label">往返手续费（MM / MT / TT）</span>
-              <strong className="exdiv-bg-kpi-val">{formatUsdAbs(plan.roundTripMakerTakerFeeUsd)}</strong>
-              <span className="exdiv-bg-kpi-sub">
-                MM {formatUsdAbs(plan.roundTripMakerFeeUsd)} · TT {formatUsdAbs(plan.roundTripTakerFeeUsd)}
-              </span>
-            </div>
-            <div className={`exdiv-bg-kpi ${plan.expectedNetPnlUsd >= 0 ? 'is-ok' : 'is-danger'}`}>
-              <span className="exdiv-bg-kpi-label">预计净收益 / 本金 ROI</span>
-              <strong className={`exdiv-bg-kpi-val ${plan.expectedNetPnlUsd >= 0 ? 'ok' : 'danger'}`}>
-                {formatUsdSigned(plan.expectedNetPnlUsd)}（{formatPctSigned(plan.expectedNetRoiOnCapitalPct)}）
-              </strong>
-              <span className="exdiv-bg-kpi-sub">
-                毛息 {formatUsdAbs(plan.expectedGrossDividendUsd)} · 费率拖累 {formatUsdAbs(plan.expectedFundingDragUsd)} · 基差 {formatUsdAbs(plan.expectedBasisCostUsd)}
-              </span>
-            </div>
-          </div>
-
-          {plan.legsBreakdown.length > 0 ? (
-            <div className="exdiv-table-wrap">
-              <table className="data exdiv-table exdiv-bg-capital-table">
-                <thead>
-                  <tr>
-                    <th>交易所</th>
-                    <th>合约</th>
-                    <th>方向</th>
-                    <th className="exdiv-bg-num">名义（USD）/ 股数</th>
-                    <th className="exdiv-bg-num">最大杠杆 / 来源</th>
-                    <th className="exdiv-bg-num">IM / MM</th>
-                    <th className="exdiv-bg-num">Maker / Taker</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  {plan.legsBreakdown.map((l, i) => (
-                    <tr key={`${l.venue}-${l.symbol}-${l.side}-${i}`}>
-                      <td>{l.venue.toUpperCase()}</td>
-                      <td className="exdiv-mono-strong">{l.symbol}</td>
-                      <td>{l.side === 'buy' ? '买入做多' : '卖出做空'}</td>
-                      <td className="exdiv-bg-num">{formatUsdAbs(l.notionalUsd, 0)}（{formatShares(l.shares)} 股）</td>
-                      <td className="exdiv-bg-num">{formatLeverage(l.maxLeverage)} · {l.tierSource}</td>
-                      <td className="exdiv-bg-num">{formatUsdAbs(l.imUsd, 0)} / {formatUsdAbs(l.mmUsd, 0)}</td>
-                      <td className="exdiv-bg-num">{l.makerFeeBps} / {l.takerFeeBps} bp</td>
-                    </tr>
-                  ))}
-                </tbody>
-              </table>
-            </div>
-          ) : null}
-        </div>
-      </section>
-
-      {/* 区块 6：实时三所盘口 / 档位 / IM / MM 对比表 */}
-      <section className="panel" data-testid="bg-market-panel">
-        <div className="panel-heading">
-          <div className="exdiv-bg-panel-head">
-            <h2>实时三所盘口、资金费与档位 IM/MM 对比</h2>
-            <span className={`exdiv-pill ${market.stale ? 'warn' : 'ok'}`}>
-              {market.stale ? '行情陈旧' : '实时快照'} · {formatTimeUtc8(market.refreshedAt)}
-            </span>
-          </div>
-        </div>
-        <div className="exdiv-card-body">
-          {market.errors.length > 0 ? (
-            <Callout tone="warning">部分行情抓取异常：{market.errors.join('；')}</Callout>
-          ) : null}
-          <div className="exdiv-table-wrap">
-            <table className="data exdiv-table exdiv-bg-market-table" data-testid="bg-market-table">
-              <thead>
-                <tr>
-                  <th>交易所</th>
-                  <th>合约</th>
-                  <th className="exdiv-bg-num">买一 / 卖一</th>
-                  <th className="exdiv-bg-num">价差</th>
-                  <th className="exdiv-bg-num">指数 / 标记价</th>
-                  <th className="exdiv-bg-num">资金费率（周期）</th>
-                  <th className="exdiv-bg-num">最高杠杆 / 档位</th>
-                  <th className="exdiv-bg-num">IMR / MMR</th>
-                  <th className="exdiv-bg-num">时效</th>
-                </tr>
-              </thead>
-              <tbody>
-                {market.legs.length === 0 ? (
-                  <tr>
-                    <td colSpan={9} className="muted">尚无三所行情快照，请点击「刷新三所行情」。</td>
-                  </tr>
-                ) : market.legs.map(leg => {
-                  const tier = legTopTier(leg);
-                  const ageMs = legBookAgeMs(leg, state.updatedAt);
-                  const rateBps = leg.fundingRate !== null ? leg.fundingRate * 10_000 : null;
-                  return (
-                    <tr key={`${leg.venue}-${leg.symbol}`}>
-                      <td>{leg.venue.toUpperCase()}</td>
-                      <td className="exdiv-mono-strong">
-                        {leg.symbol}
-                        {leg.venueSymbol !== leg.symbol ? <div className="muted">{leg.venueSymbol}</div> : null}
-                        {leg.error ? <div className="exdiv-unverified-note">{leg.error}</div> : null}
-                      </td>
-                      <td className="exdiv-bg-num">
-                        {formatUsdPrice(leg.bestBid)} / {formatUsdPrice(leg.bestAsk)}
-                      </td>
-                      <td className="exdiv-bg-num">{formatBps(leg.spreadBps)}</td>
-                      <td className="exdiv-bg-num">
-                        {formatUsdPrice(leg.indexPrice)} / {formatUsdPrice(leg.markPrice)}
-                      </td>
-                      <td className="exdiv-bg-num">
-                        {formatBps(rateBps)}
-                        <span className="muted"> ({leg.fundingIntervalHours ?? '?'}h)</span>
-                      </td>
-                      <td className="exdiv-bg-num">
-                        {formatLeverage(tier?.maxLeverage)}
-                        <div className="muted">{legTierSummary(tier)}{leg.tierSource === 'fallback' ? '（保守默认）' : ''}</div>
-                      </td>
-                      <td className="exdiv-bg-num">
-                        {tier ? formatPct(tier.imr * 100, 2) : '—'} / {tier ? formatPct(tier.mmr * 100, 2) : '—'}
-                      </td>
-                      <td className="exdiv-bg-num">{ageMs !== null ? `${Math.round(ageMs)} ms` : '—'}</td>
-                    </tr>
-                  );
-                })}
-              </tbody>
-            </table>
-          </div>
-        </div>
-      </section>
-
-      {/* 区块 7：四腿开平仓 / 调仓 / 残腿修复与 L233 交接控制台 */}
-      <section className="panel" data-testid="bg-controls-panel">
-        <div className="panel-heading">
-          <h2>四腿执行、调仓、残腿修复与 L233 人工交接控制台</h2>
-        </div>
-        <div className="exdiv-card-body">
-          {vm.preview ? (
-            <BitgetKoruPreviewCard
-              preview={vm.preview}
-              busy={vm.busy || vm.stopping}
-              pollBlocked={pollBlocked || Boolean(activeJob) || (!vm.preview.l084Exempt && (!vm.termsGate.canOpen || vm.configDirty))}
-              onConfirm={() => void vm.onExecuteAction()}
-              onCancel={vm.clearPreviews}
-            />
-          ) : null}
-
-          <div className="exdiv-bg-control-grid">
-            {/* 四腿开仓 */}
-            <div className="exdiv-bg-subbox">
-              <h3>四腿分批开仓（先预览后确认）</h3>
-              <div className="exdiv-grid">
-                <label className="exdiv-field">
-                  <span>目标 KORU 名义额（USD）</span>
-                  <input value={vm.openForm.targetKoruUsd} onChange={e => vm.setOpenForm(p => ({ ...p, targetKoruUsd: e.target.value }))} />
-                </label>
-                <label className="exdiv-field">
-                  <span>KORU 单边单批上限（USD）</span>
-                  <input value={String(state.config.defaultSliceUsd)} readOnly />
-                </label>
-                {activeVenue === 'okx' ? (
-                  <label className="exdiv-field">
-                    <span>开仓 OKX 对手账户</span>
-                    <select value={vm.openForm.targetOkxAccountId} onChange={e => vm.setOpenForm(p => ({ ...p, targetOkxAccountId: e.target.value }))}>
-                      <option value="">按池选择可用账户</option>
-                      {state.accounts.okx.map(a => (
-                        <option key={a.accountId} value={a.accountId} disabled={!a.enabled || !a.configured}>{a.label} · {a.uidMasked}</option>
-                      ))}
-                    </select>
-                  </label>
-                ) : null}
-                <label className="exdiv-field">
-                  <span>海力士护盾比例（已保存配置）</span>
-                  <input value={String(state.config.hynixRatio)} readOnly />
-                </label>
-                <label className="exdiv-field">
-                  <span>海力士拆分（已保存配置）</span>
-                  <input
-                    value={state.config.hynixSplitMode === 'split_50_50' ? '50/50 拆分' : state.config.hynixSplitMode === 'skhynix_only' ? '仅 SKHYNIX' : '仅 SKHY'}
-                    readOnly
-                  />
-                </label>
-              </div>
-              <p className="muted">使用已保存的 {activeVenue.toUpperCase()} 策略。单批额度和海力士比例可在上方高级参数中修改。护盾数量按已核清的实际成交调整。</p>
-              <div className="exdiv-form-actions">
-                <button
-                  type="button"
-                  className="button primary"
-                  disabled={vm.busy || pollBlocked || vm.configDirty}
-                  onClick={() => void vm.onPreviewAction('open')}
-                  data-testid="bg-preview-open-btn"
-                >
-                  生成开仓预览
-                </button>
-                {vm.configDirty ? <span className="exdiv-tag warn">请先保存或载入最新配置</span>
-                  : !vm.termsGate.canOpen ? <span className="exdiv-tag warn">条款未就绪（预演将展示阻断）</span> : null}
-              </div>
-            </div>
-
-            {/* 只减平仓 */}
-            <div className="exdiv-bg-subbox">
-              <h3>四腿只减平仓（L084 豁免）</h3>
-              <div className="exdiv-grid">
-                <label className="exdiv-field">
-                  <span>退出方式</span>
-                  <select value={vm.closeForm.mode} onChange={e => vm.setCloseForm(p => ({ ...p, mode: e.target.value as 'full' | 'ratio' | 'usd' }))}>
-                    <option value="full">全平（仅本模块归属）</option>
-                    <option value="ratio">按比例（%）</option>
-                    <option value="usd">按 KORU 单边名义额（USD）</option>
-                  </select>
-                </label>
-                {vm.closeForm.mode === 'ratio' ? (
-                  <label className="exdiv-field">
-                    <span>平仓比例（%）</span>
-                    <input value={vm.closeForm.ratioPct} onChange={e => vm.setCloseForm(p => ({ ...p, ratioPct: e.target.value }))} />
-                  </label>
-                ) : vm.closeForm.mode === 'usd' ? (
-                  <label className="exdiv-field">
-                    <span>KORU 单边平仓名义额（USD）</span>
-                    <input value={vm.closeForm.closeKoruUsd} onChange={e => vm.setCloseForm(p => ({ ...p, closeKoruUsd: e.target.value }))} />
-                  </label>
-                ) : null}
-                <label className="exdiv-field">
-                  <span>KORU 单边单批只减上限（USD）</span>
-                  <input value={vm.closeForm.sliceUsd} onChange={e => vm.setCloseForm(p => ({ ...p, sliceUsd: e.target.value }))} />
-                </label>
-              </div>
-              <div className="exdiv-form-actions">
-                <button type="button" className="button primary" disabled={vm.busy || pollBlocked} onClick={() => void vm.onPreviewAction('close')}>
-                  生成只减预览
-                </button>
-                <button type="button" className="button secondary" disabled={vm.busy || pollBlocked} onClick={() => void vm.onPreviewAction('close', { forceFullClose: true })}>
-                  一键全平预览
-                </button>
-              </div>
-              {vm.closeForm.targetAccountId ? (
-                <div className="exdiv-form-actions">
-                  <span className="exdiv-tag warn">当前仅平单户：{vm.closeForm.targetAccountId}</span>
-                  <button
-                    type="button"
-                    className="button secondary"
-                    onClick={() => vm.setCloseForm(p => ({ ...p, targetAccountId: '' }))}
-                  >
-                    清除单户筛选
-                  </button>
-                </div>
-              ) : null}
-            </div>
-
-            {/* 调仓与原号核单 */}
-            <div className="exdiv-bg-subbox">
-              <h3>跨所净敞口只减调仓</h3>
-              <p className="muted">逐合约只减多余股数。空仓或已配平时不下单，补齐缺失腿需另做修复预览。</p>
-              <label className="exdiv-field">
-                <span>调仓允许减仓的账户</span>
-                <select value={vm.rebalanceAccountId} onChange={e => vm.setRebalanceAccountId(e.target.value)}>
-                  <option value="">全部账户</option>
-                  {accountOptions}
-                </select>
-              </label>
-              <div className="exdiv-form-actions">
-                <button type="button" className="button secondary" disabled={vm.busy || pollBlocked} onClick={() => void vm.onPreviewAction('rebalance')}>
-                  生成调仓预览
-                </button>
-                <button type="button" className="button secondary" disabled={vm.busy || pollBlocked} onClick={() => void vm.onReconcile()}>
-                  全部账户原号核单（bk1）
-                </button>
-              </div>
-            </div>
-
-            {/* 残腿修复与 L233 人工交接 */}
-            <div className={`exdiv-bg-subbox${state.attentionAccounts.length > 0 ? ' exdiv-bg-repair-alert' : ''}`}>
-              <h3><Wrench size={14} aria-hidden="true" /> 残腿修复与 L233 双读人工交接</h3>
-              <div className="exdiv-grid">
-                <label className="exdiv-field">
-                  <span>修复策略</span>
-                  <select value={vm.repairMode} onChange={e => vm.setRepairMode(e.target.value as RepairMode)}>
-                    <option value="reduce_residual">{REPAIR_MODE_LABELS.reduce_residual}</option>
-                    <option value="hedge_missing">{REPAIR_MODE_LABELS.hedge_missing}</option>
-                  </select>
-                </label>
-                <label className="exdiv-field">
-                  <span>交接模式（L233）</span>
-                  <select value={vm.handoffMode} onChange={e => vm.setHandoffMode(e.target.value as HandoffMode)}>
-                    <option value="flat_confirm">{HANDOFF_MODE_LABELS.flat_confirm}</option>
-                    <option value="sync_remote">{HANDOFF_MODE_LABELS.sync_remote}</option>
-                  </select>
-                </label>
-                <label className="exdiv-field">
-                  <span>交接账户</span>
-                  <select value={vm.handoffAccountId} onChange={e => vm.setHandoffAccountId(e.target.value)}>
-                    <option value="">{vm.handoffMode === 'sync_remote' ? '请选择单个账户' : '全部账户'}</option>
-                    {accountOptions}
-                  </select>
-                </label>
-                <label className="exdiv-field">
-                  <span>交接备注</span>
-                  <input value={vm.handoffNote} onChange={e => vm.setHandoffNote(e.target.value)} placeholder="记录核对结果" />
-                </label>
-              </div>
-              {vm.handoffMode === 'sync_remote' ? (
-                <p className="muted">仅下修所选账户在本模块的账本数量。保留已有外仓，不认领新增外仓。其他账户不受影响。</p>
-              ) : null}
-              <label className="exdiv-bg-check-row">
-                <input type="checkbox" disabled={handoffAccountMissing || vm.busy} checked={vm.handoffConfirmed} onChange={e => vm.setHandoffConfirmed(e.target.checked)} />
-                <span>我已核对远端成交与持仓，理解交接须通过间隔 ≥3s 双读零挂单验证</span>
-              </label>
-              <div className="exdiv-form-actions">
-                <button type="button" className="button secondary" disabled={vm.busy || pollBlocked} onClick={() => void vm.onPreviewAction('repair')}>
-                  生成修复预览
-                </button>
-                <button type="button" className="button danger" disabled={vm.busy || pollBlocked || handoffAccountMissing || !vm.handoffConfirmed} onClick={() => void vm.onHandoff()}>
-                  提交 L233 人工交接
-                </button>
-              </div>
-              {vm.repairAccountId ? (
-                <div className="exdiv-form-actions">
-                  <span className="exdiv-tag warn">当前仅修复单户：{vm.repairAccountId}</span>
-                  <button
-                    type="button"
-                    className="button secondary"
-                    onClick={() => vm.setRepairAccountId('')}
-                  >
-                    清除单户筛选
-                  </button>
-                </div>
-              ) : null}
-            </div>
-          </div>
-        </div>
-      </section>
-
       {/* 区块 8：任务与委托记录 */}
-      <section className="panel" data-testid="bg-jobs-panel">
+      <section className="panel" id="bk-jobs" data-testid="bg-jobs-panel">
         <div className="panel-heading">
           <h2>任务与委托审计记录（bk1 前缀）</h2>
         </div>

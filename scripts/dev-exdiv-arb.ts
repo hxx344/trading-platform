@@ -7,6 +7,8 @@ import { join } from 'node:path';
 import { parseArgs } from 'node:util';
 import { createExecutor } from '../src/executor.ts';
 import { exdivArbHttp, exdivArbTradeRequests } from '../src/exdiv-arb/http.ts';
+import { stressPlan } from '../src/exdiv-arb/bitget-koru/stress.ts';
+import { portfolio } from '../src/exdiv-arb/bitget-koru/portfolio.ts';
 import { evaluateDividendTermsGate, parseUtc8TimestampMs } from '../src/exdiv-arb/bitget-koru/pricing.ts';
 import {
   BitgetKoruError,
@@ -438,11 +440,6 @@ function createDevBitgetKoruEngine(): BitgetKoruEngine {
       roundTripMakerTakerFeeUsd: Number((safeMaxKoruUsd * 0.0036).toFixed(2)),
       roundTripTakerFeeUsd: Number((safeMaxKoruUsd * 0.0065).toFixed(2)),
       expectedGrossDividendUsd: Number((safeMaxKoruUsd * (config.dividendTerms.expectedDividendPct / 100)).toFixed(2)),
-      expectedFundingDragUsd: Number((safeMaxKoruUsd * 0.0042).toFixed(2)),
-      expectedBasisCostUsd: Number((safeMaxKoruUsd * 0.0011).toFixed(2)),
-      expectedNetPnlUsd: Number((safeMaxKoruUsd * 0.0914).toFixed(2)),
-      expectedNetRoiPct: 9.14,
-      expectedNetRoiOnCapitalPct: Number(((safeMaxKoruUsd * 0.0914 / total) * 100).toFixed(2)),
     };
   };
 
@@ -484,7 +481,7 @@ function createDevBitgetKoruEngine(): BitgetKoruEngine {
     };
   };
 
-  const stateView = (): DevBitgetKoruStateView => ({
+  const baseView = (): DevBitgetKoruStateView => ({
     version: 1,
     updatedAt: Date.now(),
     degradedReason: null,
@@ -529,6 +526,24 @@ function createDevBitgetKoruEngine(): BitgetKoruEngine {
     attentionAccounts: [],
     tokenHolderUid: null,
   });
+
+  const previewPlan = (input: Record<string, unknown>) => {
+    const { market, capitalPlan } = baseView();
+    const cfg = { ...config,
+      ...(input.counterVenue === 'binance' || input.counterVenue === 'okx' ? { counterVenue: input.counterVenue } : {}),
+      ...(typeof input.totalCapitalUsd === 'number' ? { totalCapitalUsd: input.totalCapitalUsd } : {}),
+      ...(typeof input.hynixRatio === 'number' ? { hynixRatio: input.hynixRatio } : {}) } as BitgetKoruConfig;
+    const sample = { label: '离线演示', at: Date.now(), equity: 30000, available: 28000, mm: 500,
+      cap: { KORUUSDT: 150000, SKHYNIXUSDT: 100000, SKHYUSDT: 100000 } };
+    const account = { ...sample, qty: { KORUUSDT: 0, SKHYNIXUSDT: 0, SKHYUSDT: 0 } };
+    return { capitalPlan, plan: stressPlan(cfg, market, Date.now(), Number(input.targetUsd) || cfg.defaultSliceUsd,
+      Number(input.hours) || null, capitalPlan.safeMaxKoruUsd, { ...account, venue: 'bitget' }, { ...account, venue: cfg.counterVenue }) };
+  };
+  const stateView = (): DevBitgetKoruStateView => {
+    const state = baseView();
+    return { ...state, desk: { plan: previewPlan({}).plan, events: [], statement: null, history: [],
+      portfolio: portfolio(config, state.market, [], Date.now(), false) } };
+  };
 
   const makePreview = (action: 'open' | 'close' | 'rebalance' | 'repair', rawInput: unknown): DevBitgetKoruPreview => {
     const input = (rawInput && typeof rawInput === 'object' && !Array.isArray(rawInput) ? rawInput : {}) as Record<string, unknown>;
@@ -954,6 +969,7 @@ function createDevBitgetKoruEngine(): BitgetKoruEngine {
       recordReceipt('bg-okx-remove', input, ctx, 'bitget-koru-account', id, state);
       return state;
     },
+    previewPlan,
     previewOpen: async (input: unknown) => makePreview('open', input),
     previewClose: async (input: unknown) => makePreview('close', input),
     previewRebalance: async (input: unknown) => makePreview('rebalance', input),

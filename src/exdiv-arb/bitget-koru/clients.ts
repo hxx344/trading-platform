@@ -219,7 +219,9 @@ export interface VenueClientOptions {
   spotBaseUrl?: string;
 }
 
+export type CashBill = import('./desk-model.ts').Statement['bills'][number];
 export interface VenuePrivateClient {
+  readCash?(creds: LiveCredentials, from: number, to: number, signal: AbortSignal, mode?: BinanceAccountMode): Promise<CashBill[]>;
   readonly venue: BitgetKoruVenue;
   verifyCredentials(creds: LiveCredentials, signal: AbortSignal, mode?: BinanceAccountMode): Promise<VerifiedAccountInfo>;
   readBalance(creds: LiveCredentials, signal: AbortSignal, mode?: BinanceAccountMode): Promise<RemoteBalanceInfo>;
@@ -437,6 +439,16 @@ export function createBitgetClient(options: VenueClientOptions = {}): VenuePriva
         throw new BitgetKoruError(400, 'bitget_isolated_unsupported', 'Bitget 合约账户必须为全仓（crossed）模式');
       }
       return { venue: 'bitget', uid, mainUid: null, posMode: 'one-way', accountMode: 'cross', warnings };
+    },
+
+    async readCash(creds, from, to, signal) {
+      return readCashPages('bitget', from, to, async cursor => {
+        const result = record(await signedGet(creds, '/api/v2/mix/account/bill', {
+          productType: BITGET_PRODUCT_TYPE, startTime: String(from), endTime: String(to),
+          limit: String(PAGE_SIZE), ...(cursor ? { idLessThan: cursor } : {}),
+        }, signal), 'Bitget 流水');
+        return { rows: list(result.bills, '流水', PAGE_SIZE), next: result.endId };
+      });
     },
 
     async readBalance(creds, signal): Promise<RemoteBalanceInfo> {
@@ -828,6 +840,50 @@ export function createBitgetClient(options: VenueClientOptions = {}): VenuePriva
   };
 }
 
+// 给定窗口内按原流水编号去重。查不到明确的现金股息类型时，不从普通资金费猜测股息。
+export async function readCashPages(venue: BitgetKoruVenue, from: number, to: number,
+  read: (cursor: string, page: number) => Promise<{ rows: unknown[]; next?: unknown }>): Promise<CashBill[]> {
+  const bills = new Map<string, CashBill>();
+  const guard = createPageCursorGuard();
+  let cursor = '';
+  for (let page = 1; page <= MAX_PAGES; page++) {
+    const { rows, next } = await read(cursor, page);
+    if (rows.length > PAGE_SIZE) throw new ShapeError('流水分页超限');
+    let last = '';
+    let added = 0;
+    for (const raw of rows) {
+      const row = record(raw, '账户流水');
+      const rawId = venue === 'binance' ? row.tranId : row.billId;
+      last = identifier(typeof rawId === 'number' && Number.isSafeInteger(rawId) ? String(rawId) : rawId, '流水号');
+      const symbol = venue === 'okx' ? SYMBOL_BY_OKX_INST_ID[identifier(row.instId, '合约')] : row.symbol;
+      if (venue === 'okx' && !symbol) continue;
+      if (typeof symbol !== 'string') throw new ShapeError('流水合约缺失');
+      if (!TARGET_SYMBOLS.has(symbol)) continue;
+      const business = venue === 'bitget' ? row.businessType : venue === 'okx' ? row.type : row.incomeType;
+      if (typeof business !== 'string' || !business) throw new ShapeError('流水类型缺失');
+      const kind = venue === 'bitget' ? (business === 'contract_settle_fee' ? 'funding'
+        : ['cash_dividend', 'contract_cash_dividend'].includes(business) ? 'dividend' : /dividend/i.test(business) ? 'review' : null)
+        : (business === (venue === 'okx' ? '8' : 'FUNDING_FEE') ? 'funding' : null);
+      if (!kind) continue;
+      const time = millis(venue === 'bitget' ? row.cTime : venue === 'okx' ? row.ts : row.time, '流水时间');
+      if (time < from || time > to || (venue === 'bitget' ? row.coin : venue === 'okx' ? row.ccy : row.asset) !== 'USDT') {
+        throw new ShapeError('流水时间或币种不符');
+      }
+      const value = cashAmount(venue === 'bitget' ? row.amount : venue === 'okx' ? row.balChg : row.income, '流水金额');
+      const bill = { id: last, venue, symbol, time, amount: Number(value), kind };
+      const prior = bills.get(last);
+      if (prior && JSON.stringify(prior) !== JSON.stringify(bill)) throw new ShapeError('同号流水冲突');
+      if (!prior) added++;
+      bills.set(last, bill);
+    }
+    if (rows.length < PAGE_SIZE) return [...bills.values()];
+    if (venue === 'binance' && page > 1 && !added) throw new ShapeError('流水未推进');
+    cursor = venue === 'bitget' ? identifier(next, '流水游标') : venue === 'okx' ? last : String(page);
+    guard(cursor, rows.length);
+  }
+  throw new ShapeError('账户流水未读全');
+}
+
 /** Binance 私有客户端（支持 standard 与 portfolio-margin，KORUUSDT / SKHYNIXUSDT / SKHYUSDT）。 */
 export function createBinanceClient(options: VenueClientOptions = {}): VenuePrivateClient {
   const fetchImpl: FetchLike = options.fetchImpl ?? ((url, init) => fetch(url, init));
@@ -944,6 +1000,17 @@ export function createBinanceClient(options: VenueClientOptions = {}): VenuePriv
       }
       const posMode: 'one-way' | 'hedge' = cfgRes.data.dualSidePosition ? 'hedge' : 'one-way';
       return { venue: 'binance', uid, mainUid: null, posMode, accountMode: mode, warnings: [] };
+    },
+
+    async readCash(creds, from, to, signal, mode = 'standard') {
+      const urls = ep(mode);
+      return readCashPages('binance', from, to, async (_, page) => {
+        const res = await signedReq(creds, 'GET', urls.host + urls.prefix + '/income', {
+          incomeType: 'FUNDING_FEE', startTime: String(from), endTime: String(to), limit: String(PAGE_SIZE), page: String(page),
+        }, { signal });
+        if (res.status !== 200) throw new ShapeError('Binance 流水不可用');
+        return { rows: list(res.data, '流水', PAGE_SIZE) };
+      });
     },
 
     async readBalance(creds, signal, mode = 'standard'): Promise<RemoteBalanceInfo> {
@@ -1455,6 +1522,16 @@ export function createOkxClient(options: VenueClientOptions & {
       const mainUid = typeof cfg.mainUid === 'string' && OKX_USER_ID.test(cfg.mainUid) ? cfg.mainUid : null;
       const posMode: OkxPosMode = cfg.posMode === 'long_short_mode' ? 'hedge' : 'one-way';
       return { venue: 'okx', uid, mainUid, posMode, accountMode: 'cross', warnings: [] };
+    },
+
+    async readCash(creds, from, to, signal) {
+      return readCashPages('okx', from, to, async cursor => {
+        const data = await signedGet(creds, '/api/v5/account/bills-archive', {
+          instType: 'SWAP', type: '8', begin: String(from), end: String(to), limit: String(PAGE_SIZE),
+          ...(cursor ? { after: cursor } : {}),
+        }, signal);
+        return { rows: list(data, '流水', PAGE_SIZE) };
+      });
     },
 
     async readBalance(creds, signal): Promise<RemoteBalanceInfo> {

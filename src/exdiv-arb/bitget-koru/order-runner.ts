@@ -555,12 +555,11 @@ export async function executeSingleOrder(
     order.filledQty = outcome.filledQty ?? '0';
     order.updatedAt = deps.now();
     persistPostSend(deps, params.account, order, params.job, undefined, '受理回执写盘');
-    if (params.orderType === 'post_only' && (params.waitMsBeforeCancel ?? 0) > 0) {
-      await sleepAbortable(params.waitMsBeforeCancel!, params.signal);
-    }
+
   }
 
-  const result = await settleOriginal(deps, params.job, order, params.account, null, params.signal);
+  const result = await settleOriginal(deps, params.job, order, params.account, null, params.signal,
+    params.orderType === 'post_only' && outcome.kind === 'accepted' ? params.waitMsBeforeCancel : 0);
   return {
     status: result.status === 'settled' || result.status === 'attention' ? result.status : 'uncertain',
     order,
@@ -612,6 +611,7 @@ async function settleOriginal(
   account: ResolvedAccountCredentials,
   knownExternalQty: string | null,
   stopSignal?: AbortSignal,
+  makerWaitMs = 0,
 ): Promise<Settlement> {
   if (account.venue !== order.venue || account.accountId !== order.accountId || account.uid !== order.uid || job.id !== order.jobId) {
     return { status: 'error', message: '核单账户、UID 或任务归属不符' };
@@ -633,7 +633,8 @@ async function settleOriginal(
   };
 
   if (order.status === 'working' || order.status === 'partially_filled') order.acceptedAt ??= order.updatedAt;
-  return withPhaseSignal(4 * deps.settleTimeoutMs + deps.l234WindowMs, async signal => {
+  const deadline = performance.now() + makerWaitMs;
+  return withPhaseSignal(makerWaitMs + 5 * deps.settleTimeoutMs + deps.l234WindowMs, async signal => {
     const phase = <T>(fn: (sig: AbortSignal) => Promise<T>): Promise<T> =>
       withPhaseSignal(deps.settleTimeoutMs, fn, [signal]);
     const query = () => phase(sig => client.queryOrder(account.credentials, ref(), sig, mode));
@@ -654,7 +655,12 @@ async function settleOriginal(
     let detail: RemoteOrderDetailInfo | null;
     try {
       try {
+        // 立即核原号，已成无需空等。刚受理时索引可能滞后，回退到原查询时点。
         detail = await query();
+        if (!detail && makerWaitMs && !stopSignal?.aborted) {
+          await sleepAbortable(Math.max(0, deadline - performance.now()), stopSignal);
+          detail = await query();
+        }
       } catch (err) {
         // 急停时首查失败也按原号撤余。交易所号丢失时使用落盘的客户端号，撤余回执不作成交结论。
         if (stopSignal?.aborted) await cancel();
@@ -732,8 +738,10 @@ async function settleOriginal(
       if (detail.terminal) break;
       if (attempt === 4 || signal.aborted) return unresolved('原单撤余后仍未核清终态', 'still_working');
       try {
-        if (attempt === 0) await cancel();
-        else await sleepAbortable(50, signal);
+        if (attempt === 0) {
+          if (isZero(order.filledQty)) await sleepAbortable(Math.max(0, deadline - performance.now()), stopSignal);
+          await cancel();
+        } else await sleepAbortable(50, signal);
         detail = await query();
       } catch (err) {
         return unresolved(`撤余后查单失败：${sanitizeErrorText(err)}`);

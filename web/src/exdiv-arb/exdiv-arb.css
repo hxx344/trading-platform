@@ -220,3 +220,17 @@ table.exdiv-opportunities{table-layout:fixed;min-width:1120px}
   .exdiv-bg-overview-grid,.exdiv-bg-guard-grid,.exdiv-bg-exposure-grid,.exdiv-bg-calc-summary{grid-template-columns:minmax(0,1fr)}
   .exdiv-bg-textarea,.exdiv-bg-inline-edit input,.exdiv-bg-inline-edit select{font-size:16px}
 }
+
+/* Bitget 四腿 · 除息决策与压力测试 */
+.exdiv-bg-tab .bk-metrics {gap:var(--space-sm)}
+.exdiv-bg-tab .bk-bg,.exdiv-bg-tab a {color:var(--accent)}
+.exdiv-bg-tab .bk-ct {color:var(--warning)}
+.exdiv-bg-tab .bk-stress td {font-family:var(--font-mono);text-align:right;line-height:1.55}
+.exdiv-bg-tab .bk-safe {background:var(--emerald-soft)}
+.exdiv-bg-tab .bk-low {background:var(--warning-soft);color:var(--warning)}
+.exdiv-bg-tab .bk-loss {background:var(--error-soft);color:var(--error);font-weight:600}
+.exdiv-bg-tab .bk-periods {max-height:18rem;overflow:auto;font-size:.78rem;line-height:1.7}
+.exdiv-bg-tab small,.exdiv-bg-tab summary {font-size:.78rem;line-height:1.55;overflow-wrap:anywhere}
+.exdiv-bg-tab summary {cursor:pointer}
+.exdiv-bg-tab .exdiv-bg-subbox .svg-plot {height:158px}
+@media(max-width:640px){.exdiv-bg-tab .bk-metrics{grid-template-columns:repeat(2,minmax(0,1fr))}.exdiv-bg-tab .bk-metrics .exdiv-bg-kpi-val{font-size:1rem}}

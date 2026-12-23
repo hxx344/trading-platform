@@ -2148,6 +2148,7 @@ test('只读令牌：/api/exdiv-arb/bitget-koru/* 全部读写路由一律返回
       '/api/exdiv-arb/bitget-koru/accounts/okx/credentials',
       '/api/exdiv-arb/bitget-koru/accounts/okx/update',
       '/api/exdiv-arb/bitget-koru/accounts/okx/remove',
+      '/api/exdiv-arb/bitget-koru/preview/plan',
       '/api/exdiv-arb/bitget-koru/preview/open',
       '/api/exdiv-arb/bitget-koru/open',
       '/api/exdiv-arb/bitget-koru/preview/close',

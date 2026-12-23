@@ -239,6 +239,7 @@ export interface DividendTermsConfig {
   snapshotTimeUtc8: string;
   basis: DividendBasis;
   expectedDividendPct: number;
+  perShareUsd?: number | null;
   reduceOnlyWindowStartUtc8: string;
   reduceOnlyWindowEndUtc8: string;
   termsRevision: number;
@@ -332,6 +333,7 @@ export interface BitgetKoruLegQuote {
   venue: BitgetKoruVenue;
   symbol: BitgetKoruSymbol;
   venueSymbol: string;
+  tradingState?: string;
   bids: BookLevel[];
   asks: BookLevel[];
   bestBid: string | null;
@@ -477,11 +479,6 @@ export interface BitgetKoruCapitalPlan {
   roundTripMakerTakerFeeUsd: number;
   roundTripTakerFeeUsd: number;
   expectedGrossDividendUsd: number;
-  expectedFundingDragUsd: number;
-  expectedBasisCostUsd: number;
-  expectedNetPnlUsd: number;
-  expectedNetRoiPct: number;
-  expectedNetRoiOnCapitalPct: number;
 }
 
 export interface BitgetKoruOrderFill {
@@ -567,6 +564,7 @@ export interface BitgetKoruJob {
   counterVenue: CounterVenue;
   l084Exempt: boolean;
   stopRequested: boolean;
+  schedule?: { total: number; completed: number; intervalSec: number; nextAt: number | null };
   orders: BitgetKoruOrderRecord[];
   createdAt: number;
   updatedAt: number;
@@ -595,6 +593,7 @@ export interface BitgetKoruPreview {
   legs: BitgetKoruPreviewLeg[];
   sliceUsd?: number;
   sliceCount?: number;
+  intervalSec?: number;
   totalKoruUsd: number;
   totalKoruShares: string;
   totalHynixUsd: number;
@@ -635,6 +634,7 @@ export interface BitgetKoruStateView {
   risk: BitgetKoruRiskView;
   exposure: BitgetKoruExposureView;
   capitalPlan: BitgetKoruCapitalPlan;
+  desk?: import('./desk-model.ts').DeskView;
   activeJob: BitgetKoruJob | null;
   recentJobs: BitgetKoruJob[];
   ledgerBlocked: boolean;
@@ -719,6 +719,7 @@ export interface BitgetKoruEngineOptions {
   now?: () => number;
   fetch?: FetchLike;
   assertWriter?: () => void;
+  notifyOnce?: (key: string, category: 'exdiv-arb-fault' | 'exdiv-arb-progress', text: string) => boolean | void;
   notify?: (category: 'exdiv-arb-fault' | 'exdiv-arb-progress', text: string) => void;
   readKoruDiscountPct?: () => number | null;
   nativeBitget?: BitgetKoruAccountLoader<BitgetAccountLoadValue> | null;
@@ -757,6 +758,7 @@ export interface BitgetKoruEngine {
   rotateOkxAccountCredentials(input: Record<string, unknown>, context?: BitgetKoruWriteContext): Promise<BitgetKoruStateView>;
   updateOkxAccount(input: Record<string, unknown>, context?: BitgetKoruWriteContext): Promise<BitgetKoruStateView>;
   removeOkxAccount(input: Record<string, unknown>, context?: BitgetKoruWriteContext): Promise<BitgetKoruStateView>;
+  previewPlan?(input: Record<string, unknown>): { plan: import('./desk-model.ts').DeskPlan; capitalPlan: BitgetKoruCapitalPlan };
   previewOpen(input: unknown): Promise<BitgetKoruPreview>;
   previewClose(input: unknown): Promise<BitgetKoruPreview>;
   previewRebalance(input: unknown): Promise<BitgetKoruPreview>;

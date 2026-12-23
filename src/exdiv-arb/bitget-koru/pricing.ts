@@ -220,6 +220,7 @@ export function computeDividendTermsHash(
     | 'snapshotTimeUtc8'
     | 'basis'
     | 'expectedDividendPct'
+    | 'perShareUsd'
     | 'reduceOnlyWindowStartUtc8'
     | 'reduceOnlyWindowEndUtc8'
   >,
@@ -229,6 +230,7 @@ export function computeDividendTermsHash(
     snapshotTimeUtc8: terms.snapshotTimeUtc8.trim(),
     basis: terms.basis,
     expectedDividendPct: round4(Number(terms.expectedDividendPct) || 0),
+    ...(terms.perShareUsd ? { perShareUsd: terms.perShareUsd } : {}),
     reduceOnlyWindowStartUtc8: terms.reduceOnlyWindowStartUtc8.trim(),
     reduceOnlyWindowEndUtc8: terms.reduceOnlyWindowEndUtc8.trim(),
   });
@@ -533,11 +535,12 @@ export function detectFundingTrap(
   let hasUnknownInterval = false;
   let maxCycleCostBps = 0;
   let nearestSettlementMs: number | null = null;
+  const byTime = new Map<number, number>();
   const trappedSymbols: string[] = [];
   let hasAnyFunding = false;
 
   const accountLeg = (leg: BitgetKoruLegQuote | null, side: 'long' | 'short', weight: number): void => {
-    if (!leg || leg.fundingRate === null || !Number.isFinite(leg.fundingRate)) return;
+    if (!leg || leg.fundingRate === null || !Number.isFinite(leg.fundingRate)) { hasUnknownInterval = true; return; }
     hasAnyFunding = true;
     // 正数费率：多头支付、空头收取。costBps > 0 表示本腿付出资金费。
     const costBps = (side === 'long' ? leg.fundingRate : -leg.fundingRate) * 10_000 * weight;
@@ -548,6 +551,7 @@ export function detectFundingTrap(
     }
     if (costBps > maxCycleCostBps) maxCycleCostBps = costBps;
     if (leg.nextFundingTime !== null) {
+      byTime.set(leg.nextFundingTime, (byTime.get(leg.nextFundingTime) ?? 0) + costBps);
       if (nearestSettlementMs === null || leg.nextFundingTime < nearestSettlementMs) {
         nearestSettlementMs = leg.nextFundingTime;
       }
@@ -584,7 +588,7 @@ export function detectFundingTrap(
   const utcMonth = dt.getUTCMonth() + 1;
   const isWinterDst = utcMonth >= 11 || utcMonth <= 3;
   const isUtc0Settlement = nearestSettlementMs !== null && dt.getUTCHours() === 0;
-  const netCycleApprox = round2(maxCycleCostBps);
+  const netCycleApprox = nearestSettlementMs === null || hasUnknownInterval ? null : round2(byTime.get(nearestSettlementMs) ?? 0);
   const netDailyRounded: number | null = hasUnknownInterval ? null : round2(netDailyBps);
 
   // 特别警惕：除息前冬令时 08:00 UTC+8（00:00 UTC）负资金费（空 KORU 付息或净日化过高）
@@ -690,6 +694,13 @@ export function planAlignedFourLegShares(params: {
 }
 
 /** 资金配比与成本/ROI 自动测算器。 */
+export function shockPct(cfg: BitgetKoruConfig, market: BitgetKoruMarketView): number {
+  const px = referencePriceOfLeg(findLegQuote(market, 'bitget', KORU_SYMBOL));
+  const perShare = cfg.dividendTerms.perShareUsd;
+  return Math.max(MIN_LAG_DROP_PCT_FLOOR, cfg.lagDropPct, cfg.dividendTerms.expectedDividendPct,
+    perShare && px ? 100 * perShare / px : 0);
+}
+
 export function computeCapitalPlan(params: {
   config: BitgetKoruConfig;
   market: BitgetKoruMarketView;
@@ -703,7 +714,7 @@ export function computeCapitalPlan(params: {
   const counter = config.counterVenue;
   const hynixRatio = Math.max(0, config.hynixRatio);
   const splitMode = config.hynixSplitMode;
-  const lagDropPct = Math.max(MIN_LAG_DROP_PCT_FLOOR, config.lagDropPct);
+  const lagDropPct = shockPct(config, market);
   const minLagBufPct = Math.max(MIN_BITGET_LAG_BUFFER_FLOOR_PCT, config.minBitgetLagBufferPct);
   const okxMultiplier = counter === 'okx' ? Math.max(1, params.okxPoolAccountsCount ?? 1) : 1;
 
@@ -738,11 +749,6 @@ export function computeCapitalPlan(params: {
       roundTripMakerTakerFeeUsd: 0,
       roundTripTakerFeeUsd: 0,
       expectedGrossDividendUsd: 0,
-      expectedFundingDragUsd: 0,
-      expectedBasisCostUsd: 0,
-      expectedNetPnlUsd: 0,
-      expectedNetRoiPct: 0,
-      expectedNetRoiOnCapitalPct: 0,
     };
   }
 
@@ -901,7 +907,7 @@ export function computeCapitalPlan(params: {
     }
   }
 
-  const safeMaxKoruUsd = round2(lo);
+  const safeMaxKoruUsd = Math.floor(lo * 100) / 100;
   const finalEval = requiredForQ(safeMaxKoruUsd);
   const totalReq = finalEval.bgReqUsd + finalEval.ctReqUsd;
   let recommendedBitgetUsd = 0;
@@ -937,22 +943,7 @@ export function computeCapitalPlan(params: {
   roundTripTakerFeeUsd = round2(roundTripTakerFeeUsd);
 
   const expectedDivPct = Math.max(0, Number(config.dividendTerms.expectedDividendPct) || 0);
-  const expectedGrossDividendUsd = round2(safeMaxKoruUsd * (expectedDivPct / 100));
-
-  // 预计 1 天资金费拖累
-  const netDailyBps = market.fundingTrap.netDailyBps ?? 0;
-  const expectedFundingDragUsd = round2(safeMaxKoruUsd * (Math.max(0, netDailyBps) / 10_000));
-
-  // 基差成本估算（Bitget 卖一/买一差与跨所基差保守计 10bp）
-  const bgSpread = bgKoruLeg?.spreadBps ?? 10;
-  const ctSpread = ctKoruLeg?.spreadBps ?? 10;
-  const expectedBasisCostUsd = round2(safeMaxKoruUsd * ((Math.max(0, bgSpread) + Math.max(0, ctSpread)) / 2 / 10_000));
-
-  const expectedNetPnlUsd = round2(
-    expectedGrossDividendUsd - roundTripMakerTakerFeeUsd - expectedFundingDragUsd - expectedBasisCostUsd,
-  );
-  const expectedNetRoiPct = safeMaxKoruUsd > 0 ? round2((expectedNetPnlUsd / safeMaxKoruUsd) * 100) : 0;
-  const expectedNetRoiOnCapitalPct = totalCapital > 0 ? round2((expectedNetPnlUsd / totalCapital) * 100) : 0;
+  const expectedGrossDividendUsd = round2(safeMaxKoruUsd * (config.dividendTerms.perShareUsd ? config.dividendTerms.perShareUsd / koruPx : expectedDivPct / 100));
 
   return {
     totalCapitalUsd: round2(totalCapital),
@@ -971,11 +962,6 @@ export function computeCapitalPlan(params: {
     roundTripMakerTakerFeeUsd,
     roundTripTakerFeeUsd,
     expectedGrossDividendUsd,
-    expectedFundingDragUsd,
-    expectedBasisCostUsd,
-    expectedNetPnlUsd,
-    expectedNetRoiPct,
-    expectedNetRoiOnCapitalPct,
   };
 }
 
@@ -1029,7 +1015,7 @@ export function computeRiskView(params: {
     bitgetEquityUsd: params.bitgetEquityUsd,
     bitgetMmUsd: bgMm,
     bitgetKoruNotionalUsd: bgKoruNotional,
-    lagDropPct: params.config.lagDropPct,
+    lagDropPct: shockPct(params.config, params.market),
     minBitgetLagBufferPct: params.config.minBitgetLagBufferPct,
   });
 
@@ -1051,7 +1037,7 @@ export function computeRiskView(params: {
     bitgetImUsd: round2(bgIm),
     bitgetMmUsd: round2(bgMm),
     bitgetKoruNotionalUsd: bgKoruNotional,
-    bitgetLagDropPct: Math.max(MIN_LAG_DROP_PCT_FLOOR, params.config.lagDropPct),
+    bitgetLagDropPct: shockPct(params.config, params.market),
     preShockBufferPct: lag.preShockBufferPct,
     postShockBufferPct: lag.postShockBufferPct,
     minBitgetLagBufferPct: Math.max(MIN_BITGET_LAG_BUFFER_FLOOR_PCT, params.config.minBitgetLagBufferPct),

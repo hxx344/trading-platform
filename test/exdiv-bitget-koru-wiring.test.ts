@@ -1,4 +1,4 @@
-// 除息套利 Bitget 50× 四腿 + 海力士护盾接线与安全测试（HTTP 20 路由、read-token 403、Step-Up、幂等 requestId、L205、降级隔离、调度与 drain）。
+// 除息套利 Bitget 50× 四腿 + 海力士护盾接线与安全测试（HTTP 21 路由、read-token 403、Step-Up、幂等 requestId、L205、降级隔离、调度与 drain）。
 import assert from 'node:assert/strict';
 import { mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -51,9 +51,10 @@ function asJson(reply: ModuleReply): ModuleJsonReply {
   return reply as ModuleJsonReply;
 }
 
-const ALL_20_ROUTES: readonly { method: 'GET' | 'POST'; path: string; op?: string; stepUp?: string; scope?: 'trade' | 'standard'; engineMethod: string }[] = [
+const ALL_21_ROUTES: readonly { method: 'GET' | 'POST'; path: string; op?: string; stepUp?: string; scope?: 'trade' | 'standard'; engineMethod: string }[] = [
   { method: 'GET', path: '/api/exdiv-arb/bitget-koru/state', engineMethod: 'stateView' },
   { method: 'POST', path: '/api/exdiv-arb/bitget-koru/refresh', engineMethod: 'refreshMarket' },
+  { method: 'POST', path: '/api/exdiv-arb/bitget-koru/preview/plan', engineMethod: 'previewPlan' },
   { method: 'POST', path: '/api/exdiv-arb/bitget-koru/preview/open', engineMethod: 'previewOpen' },
   { method: 'POST', path: '/api/exdiv-arb/bitget-koru/preview/close', engineMethod: 'previewClose' },
   { method: 'POST', path: '/api/exdiv-arb/bitget-koru/preview/rebalance', engineMethod: 'previewRebalance' },
@@ -97,6 +98,7 @@ function createStubEngine() {
     rotateOkxAccountCredentials: async (input: unknown, ctx: unknown) => record('rotateOkxAccountCredentials', [input, ctx]),
     updateOkxAccount: async (input: unknown, ctx: unknown) => record('updateOkxAccount', [input, ctx]),
     removeOkxAccount: async (input: unknown, ctx: unknown) => record('removeOkxAccount', [input, ctx]),
+    previewPlan: (input: unknown) => record('previewPlan', [input]),
     previewOpen: async (input: unknown) => record('previewOpen', [input]),
     previewClose: async (input: unknown) => record('previewClose', [input]),
     previewRebalance: async (input: unknown) => record('previewRebalance', [input]),
@@ -137,15 +139,15 @@ function createStubEngine() {
   };
 }
 
-test('HTTP 20 路由转发、read-token 403、幂等 requestId 校验、凭据错误脱敏与 BitgetKoruError 映射', async () => {
+test('HTTP 21 路由转发、read-token 403、幂等 requestId 校验、凭据错误脱敏与 BitgetKoruError 映射', async () => {
   const stub = createStubEngine();
   const http = exdivArbHttp(undefined, null, stub.engine, null);
   assert.equal(http.enabled(), true);
 
-  for (const spec of ALL_20_ROUTES) {
+  for (const spec of ALL_21_ROUTES) {
     const route = findRoute(http.routes, spec.method, spec.path);
 
-    // 全部 20 条路由拒绝只读令牌
+    // 全部 21 条路由拒绝只读令牌
     await assert.rejects(
       () => Promise.resolve(route.handle(makeRequest({ access: 'read-token', body: { requestId: 'req-rt-1' } }))),
       (err: unknown) => err instanceof ContractError && err.status === 403 && err.code === 'read_token_forbidden',
@@ -202,7 +204,7 @@ test('HTTP 20 路由转发、read-token 403、幂等 requestId 校验、凭据�
 });
 
 test('Step-Up 分类与 scope：14 条写/凭据路由与 6 条读/预览路由严格对齐', () => {
-  for (const spec of ALL_20_ROUTES) {
+  for (const spec of ALL_21_ROUTES) {
     const versionedPath = `/api/trade-requests/v1/write${spec.path.slice('/api'.length)}`;
     if (!spec.op) {
       assert.equal(classifyHighRiskWrite(spec.method, spec.path), null, `${spec.path} 不应触发 Step-Up`);
@@ -220,9 +222,9 @@ test('Step-Up 分类与 scope：14 条写/凭据路由与 6 条读/预览路由�
 test('exdivArbTradeRequests：14 个 bg-* op 登记与幂等回执读取', async () => {
   const stub = createStubEngine();
   const reader = exdivArbTradeRequests(undefined, stub.engine);
-  const bgOps = ALL_20_ROUTES.filter(r => r.op).map(r => r.op!);
+  const bgOps = ALL_21_ROUTES.filter(r => r.op).map(r => r.op!);
   assert.equal(bgOps.length, 14);
-  for (const spec of ALL_20_ROUTES.filter(r => r.op)) {
+  for (const spec of ALL_21_ROUTES.filter(r => r.op)) {
     assert.ok(reader.operations.includes(spec.op!), `缺少 operation ${spec.op}`);
     assert.ok(reader.writePaths?.includes(spec.path as `/api/${string}`), `缺少 writePath ${spec.path}`);
   }

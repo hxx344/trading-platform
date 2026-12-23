@@ -330,6 +330,10 @@ export function exdivArbHttp(
       // Bitget 50× 四腿 + 海力士保证金护盾独立路由组（20 条，全部要求网页会话，只读令牌一律 403）
       bitgetKoruRoute('GET', `${bitgetKoruBasePath}/state`, active => ok(active.stateView())),
       bitgetKoruRoute('POST', `${bitgetKoruBasePath}/refresh`, async (active, request) => ok(await active.refreshMarket({ force: true, signal: request.signal }))),
+      bitgetKoruRoute('POST', `${bitgetKoruBasePath}/preview/plan`, async (active, request) => {
+        if (!active.previewPlan) return bitgetKoruUnconfigured;
+        return ok(active.previewPlan(readObjectBody(await request.readJson({ maxBytes: MAX_JSON_BYTES }))));
+      }),
       bitgetKoruRoute('POST', `${bitgetKoruBasePath}/preview/open`, async (active, request) => ok(await active.previewOpen(readObjectBody(await request.readJson({ maxBytes: MAX_JSON_BYTES }))))),
       bitgetKoruRoute('POST', `${bitgetKoruBasePath}/preview/close`, async (active, request) => ok(await active.previewClose(readObjectBody(await request.readJson({ maxBytes: MAX_JSON_BYTES }))))),
       bitgetKoruRoute('POST', `${bitgetKoruBasePath}/preview/rebalance`, async (active, request) => ok(await active.previewRebalance(readObjectBody(await request.readJson({ maxBytes: MAX_JSON_BYTES }))))),

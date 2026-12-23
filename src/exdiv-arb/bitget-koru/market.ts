@@ -2,6 +2,7 @@
 // 严格受控白名单映射（绝不走会被 EXCLUDED_NATIVE_BASES 排除的 bitgetSymbolOf）；
 // 使用 anySignal（L206）与保守判龄 effectiveBookAt = min(startedAt, receivedAt, sourceTs)（L100）。
 // 任一交易所分档接口不可用时回退保守已核验默认分档表并显式标 tierSource = 'fallback'。
+import type { VenueEvent } from './desk-model.ts';
 import { anySignal } from '../../any-signal.mjs';
 import { cmp, mul } from '../../decimal.ts';
 import { BITGET_HOST, BITGET_PRODUCT_TYPE, bitgetQuery } from '../../live/bitget-signing.ts';
@@ -36,6 +37,7 @@ export interface BitgetKoruMarketOptions {
 }
 
 export interface BitgetKoruMarketReader {
+  announcements(signal: AbortSignal): Promise<VenueEvent[]>;
   fetchAll(signal: AbortSignal): Promise<{ legs: BitgetKoruLegQuote[]; errors: string[]; refreshedAt: number }>;
   fetchLeg(venue: BitgetKoruVenue, symbol: BitgetKoruSymbol, signal: AbortSignal): Promise<BitgetKoruLegQuote>;
   emptyLeg(venue: BitgetKoruVenue, symbol: BitgetKoruSymbol): BitgetKoruLegQuote;
@@ -204,6 +206,7 @@ export function createBitgetKoruMarket(options: BitgetKoruMarketOptions = {}): B
       if (!isRecord(specRow)) {
         throw new Error(`Bitget 合约目录缺少 ${symbol} 规格`);
       }
+      if (typeof specRow.symbolStatus === 'string') leg.tradingState = specRow.symbolStatus;
       const pricePlace = Number(specRow.pricePlace);
       const endStep = String(specRow.priceEndStep ?? '').trim();
       if (!/^\d+$/.test(endStep) || !Number.isInteger(pricePlace) || pricePlace < 0 || pricePlace > 18) {
@@ -237,7 +240,7 @@ export function createBitgetKoruMarket(options: BitgetKoruMarketOptions = {}): B
 
       const tickerRaw = assertBgOk(tickerRes, '行情');
       const ticker = Array.isArray(tickerRaw) ? record(tickerRaw[0], '行情') : record(tickerRaw, '行情');
-      leg.markPrice = ticker.markPrice !== undefined ? String(ticker.markPrice) : leg.mid;
+      leg.markPrice = ticker.markPrice !== undefined ? String(ticker.markPrice) : null;
       leg.indexPrice = ticker.indexPrice !== undefined && ticker.indexPrice !== '' ? String(ticker.indexPrice) : leg.markPrice;
 
       const fundRaw = assertBgOk(fundingRes, '资金费率');
@@ -282,6 +285,7 @@ export function createBitgetKoruMarket(options: BitgetKoruMarketOptions = {}): B
       if (!isRecord(symRow) || !Array.isArray(symRow.filters)) {
         throw new Error(`Binance exchangeInfo 缺少 ${symbol} 规格`);
       }
+      if (typeof symRow.status === 'string') leg.tradingState = symRow.status;
       const priceFilter = symRow.filters.find(f => isRecord(f) && f.filterType === 'PRICE_FILTER') as Record<string, unknown> | undefined;
       const lotFilter = symRow.filters.find(f => isRecord(f) && f.filterType === 'LOT_SIZE') as Record<string, unknown> | undefined;
       const minNotionalFilter = symRow.filters.find(f => isRecord(f) && (f.filterType === 'MIN_NOTIONAL' || f.filterType === 'NOTIONAL')) as Record<string, unknown> | undefined;
@@ -314,7 +318,7 @@ export function createBitgetKoruMarket(options: BitgetKoruMarketOptions = {}): B
       if (premRes.status !== 200 || !isRecord(premRes.data)) {
         throw new Error(`Binance premiumIndex 读取失败（HTTP ${premRes.status}）`);
       }
-      leg.markPrice = premRes.data.markPrice !== undefined ? String(premRes.data.markPrice) : leg.mid;
+      leg.markPrice = premRes.data.markPrice !== undefined ? String(premRes.data.markPrice) : null;
       leg.indexPrice = premRes.data.indexPrice !== undefined ? String(premRes.data.indexPrice) : leg.markPrice;
       leg.fundingRate = optionalNum(premRes.data.lastFundingRate);
       leg.nextFundingTime = optionalMillis(premRes.data.nextFundingTime, '下次结算时间');
@@ -362,6 +366,7 @@ export function createBitgetKoruMarket(options: BitgetKoruMarketOptions = {}): B
       }
       const row = instRows[0];
       if (row.instId !== instId) throw new ShapeError('OKX 合约规格与请求标的不符');
+      if (typeof row.state === 'string') leg.tradingState = row.state;
       const ctVal = requiredPositiveDecimal(row.ctVal, 'OKX ctVal');
       const ctMult = requiredPositiveDecimal(row.ctMult, 'OKX ctMult');
       const contractMultiplier = amount(mul(ctVal, ctMult), 'OKX 合约乘数', 'positive');
@@ -397,7 +402,7 @@ export function createBitgetKoruMarket(options: BitgetKoruMarketOptions = {}): B
       const idxRows = assertOkxOk(idxRes, 'index-tickers');
       if (idxRows.length > 0 && isRecord(idxRows[0])) {
         leg.indexPrice = idxRows[0].idxPx !== undefined ? String(idxRows[0].idxPx) : leg.mid;
-        leg.markPrice = leg.indexPrice;
+        leg.markPrice = null;
       }
 
       const fundRows = assertOkxOk(fundRes, 'funding-rate');
@@ -457,5 +462,37 @@ export function createBitgetKoruMarket(options: BitgetKoruMarketOptions = {}): B
     return { legs, errors, refreshedAt: now() };
   }
 
-  return { fetchAll, fetchLeg, emptyLeg: emptyLegQuote };
+  async function announcements(signal: AbortSignal): Promise<VenueEvent[]> {
+    const at = now();
+    const [bg, ok] = await Promise.allSettled([
+      getJson(bitgetBase + '/api/v2/public/annoucements?language=en_US&limit=10', signal),
+      getJson(okxBase + '/api/v5/public/corporate-actions?instId=KORU-USDT-SWAP&limit=100', signal),
+    ]);
+    const events: VenueEvent[] = [];
+    const queue = 'https://www.bitget.com/trade-info/corporate-action';
+    const ca = 'https://www.okx.com/zh-hans/help/corporate-actions-handling-mechanism';
+    const bgData = bg.status === 'fulfilled' && bg.value.status === 200 && isRecord(bg.value.data) ? bg.value.data : null;
+    if (bgData?.code === '00000' && Array.isArray(bgData.data)) {
+      const matches = bgData.data.filter(isRecord).filter(r => typeof r.annTitle === 'string' && /\b(KORU|SKHYNIX|SKHY)(USDT)?\b/i.test(r.annTitle));
+      for (const m of matches.slice(0, 5)) {
+        const id = String(m.annId);
+        events.push({ venue: 'Bitget', at, text: String(m.annTitle).slice(0, 180), warning: true,
+          url: /^\d{1,30}$/.test(id) ? 'https://www.bitget.com/support/articles/' + id : queue });
+      }
+      if (!matches.length) events.push({ venue: 'Bitget', at, text: '最近公告标题未命中，入队与每股金额须核对结算队列', url: queue, warning: false });
+    } else events.push({ venue: 'Bitget', at, text: '公告读取失败，请核对结算队列', url: queue, warning: true });
+    const okData = ok.status === 'fulfilled' && ok.value.status === 200 && isRecord(ok.value.data) ? ok.value.data : null;
+    const page = okData?.code === '0' && Array.isArray(okData.data) ? okData.data[0] : null;
+    if (isRecord(page) && page.dataStatus === 'SUCCESS' && Array.isArray(page.events)) {
+      const rows = page.events.filter(isRecord).filter(e => e.underlying === 'KORU' && e.status !== 'COMPLETED' && e.status !== 'CANCELED');
+      for (const e of rows.slice(0, 5)) {
+        const inst = Array.isArray(e.instruments) && e.instruments.find(i => isRecord(i) && i.instId === 'KORU-USDT-SWAP');
+        events.push({ venue: 'OKX', at, text: ['KORU', e.actionType, e.dividendSize, e.cashDividend, e.status, inst?.state ?? '合约待核', e.plannedCutoverAt].join(' · ').slice(0, 200),
+          url: ca, warning: true });
+      }
+      if (!rows.length) events.push({ venue: 'OKX', at, text: page.nextAfter ? '公司行动未读全' : '本页无进行中或计划中的 KORU 公司行动', url: ca, warning: !!page.nextAfter });
+    } else events.push({ venue: 'OKX', at, text: '公司行动待核，请检查停牌与恢复安排', url: ca, warning: true });
+    return events;
+  }
+  return { fetchAll, fetchLeg, announcements, emptyLeg: emptyLegQuote };
 }

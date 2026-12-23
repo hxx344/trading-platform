@@ -85,6 +85,7 @@ export interface BitgetKoruDividendTerms {
   snapshotTimeUtc8: string;
   basis: DividendBasis;
   expectedDividendPct: number;
+  perShareUsd?: number | null;
   reduceOnlyWindowStartUtc8: string;
   reduceOnlyWindowEndUtc8: string;
   termsRevision: number;
@@ -296,11 +297,6 @@ export interface BitgetKoruCapitalPlan {
   roundTripMakerTakerFeeUsd: number;
   roundTripTakerFeeUsd: number;
   expectedGrossDividendUsd: number;
-  expectedFundingDragUsd: number;
-  expectedBasisCostUsd: number;
-  expectedNetPnlUsd: number;
-  expectedNetRoiPct: number;
-  expectedNetRoiOnCapitalPct: number;
 }
 
 export interface BitgetKoruOrderFill {
@@ -355,6 +351,7 @@ export interface BitgetKoruJob {
   counterVenue: CounterVenue;
   l084Exempt: boolean;
   stopRequested: boolean;
+  schedule?: { total: number; completed: number; intervalSec: number; nextAt: number | null };
   orders: BitgetKoruOrderRecord[];
   createdAt: number;
   updatedAt: number;
@@ -385,6 +382,7 @@ export interface BitgetKoruPreview {
   legs: BitgetKoruPreviewLeg[];
   sliceUsd?: number;
   sliceCount?: number;
+  intervalSec?: number;
   totalKoruUsd: number;
   totalKoruShares: string;
   totalHynixUsd: number;
@@ -407,6 +405,7 @@ export interface BitgetKoruStateView {
   risk: BitgetKoruRiskView;
   exposure: BitgetKoruExposureView;
   capitalPlan: BitgetKoruCapitalPlan;
+  desk?: import('../../../src/exdiv-arb/bitget-koru/desk-model.ts').DeskView;
   activeJob: BitgetKoruJob | null;
   recentJobs: BitgetKoruJob[];
   ledgerBlocked: boolean;
@@ -758,6 +757,7 @@ export function computeDividendTermsHash(
     | 'snapshotTimeUtc8'
     | 'basis'
     | 'expectedDividendPct'
+    | 'perShareUsd'
     | 'reduceOnlyWindowStartUtc8'
     | 'reduceOnlyWindowEndUtc8'
   >,
@@ -767,6 +767,7 @@ export function computeDividendTermsHash(
     snapshotTimeUtc8: terms.snapshotTimeUtc8.trim(),
     basis: terms.basis,
     expectedDividendPct: round4(Number(terms.expectedDividendPct) || 0),
+    ...(terms.perShareUsd ? { perShareUsd: terms.perShareUsd } : {}),
     reduceOnlyWindowStartUtc8: terms.reduceOnlyWindowStartUtc8.trim(),
     reduceOnlyWindowEndUtc8: terms.reduceOnlyWindowEndUtc8.trim(),
   });
@@ -806,6 +807,7 @@ export interface DividendTermsDraft {
   snapshotTimeUtc8: string;
   basis: DividendBasis;
   expectedDividendPct: string;
+  perShareUsd?: string;
   reduceOnlyWindowStartUtc8: string;
   reduceOnlyWindowEndUtc8: string;
   confirmed: boolean;
@@ -878,6 +880,7 @@ export function configToDraft(config: BitgetKoruConfig): BitgetKoruConfigDraft {
       inSettlementQueue: Boolean(t?.inSettlementQueue),
       snapshotTimeUtc8: t?.snapshotTimeUtc8 ?? '',
       basis: t?.basis === 'announced' ? 'announced' : 'estimated',
+      perShareUsd: String(t?.perShareUsd ?? ''),
       expectedDividendPct: String(t?.expectedDividendPct ?? 0),
       reduceOnlyWindowStartUtc8: t?.reduceOnlyWindowStartUtc8 ?? '',
       reduceOnlyWindowEndUtc8: t?.reduceOnlyWindowEndUtc8 ?? '',
@@ -894,6 +897,7 @@ export function isDividendTermsContentChanged(
   if (draft.inSettlementQueue !== Boolean(serverTerms.inSettlementQueue)) return true;
   if (draft.snapshotTimeUtc8.trim() !== (serverTerms.snapshotTimeUtc8 ?? '').trim()) return true;
   if (draft.basis !== (serverTerms.basis === 'announced' ? 'announced' : 'estimated')) return true;
+  if ((draft.perShareUsd ?? '').trim() !== String(serverTerms.perShareUsd ?? '')) return true;
   if (draft.expectedDividendPct.trim() !== String(serverTerms.expectedDividendPct ?? 0)) return true;
   if (draft.reduceOnlyWindowStartUtc8.trim() !== (serverTerms.reduceOnlyWindowStartUtc8 ?? '').trim()) return true;
   if (draft.reduceOnlyWindowEndUtc8.trim() !== (serverTerms.reduceOnlyWindowEndUtc8 ?? '').trim()) return true;
@@ -1006,11 +1010,14 @@ export function validateDividendTermsDraft(
     | 'snapshotTimeUtc8'
     | 'basis'
     | 'expectedDividendPct'
+    | 'perShareUsd'
     | 'reduceOnlyWindowStartUtc8'
     | 'reduceOnlyWindowEndUtc8'
     | 'confirmed'
   >;
 } | { error: string } {
+  const perShare = terms.perShareUsd?.trim() ? Number(terms.perShareUsd) : null;
+  if (perShare !== null && (!Number.isFinite(perShare) || perShare <= 0 || perShare > 10000)) return { error: '每股派息金额无效' };
   const pct = parseFinite(terms.expectedDividendPct, '预期派息率（%）', 0, 100);
   if ('error' in pct) return pct;
   if (terms.snapshotTimeUtc8.trim() && parseUtc8TimestampStrict(terms.snapshotTimeUtc8) === null) {
@@ -1041,6 +1048,7 @@ export function validateDividendTermsDraft(
       snapshotTimeUtc8: terms.snapshotTimeUtc8.trim(),
       basis: terms.basis,
       expectedDividendPct: pct.value,
+      perShareUsd: perShare,
       reduceOnlyWindowStartUtc8: startStr,
       reduceOnlyWindowEndUtc8: endStr,
       confirmed: opts.requireConfirmable ? true : false,
@@ -1096,6 +1104,7 @@ export interface ConfigSavePayload extends Omit<BitgetKoruConfig, 'revision' | '
     | 'snapshotTimeUtc8'
     | 'basis'
     | 'expectedDividendPct'
+    | 'perShareUsd'
     | 'reduceOnlyWindowStartUtc8'
     | 'reduceOnlyWindowEndUtc8'
     | 'confirmed'
@@ -1233,6 +1242,7 @@ export function buildConfirmTermsPayload(
         snapshotTimeUtc8: serverTerms.snapshotTimeUtc8.trim(),
         basis: serverTerms.basis,
         expectedDividendPct: serverTerms.expectedDividendPct,
+        perShareUsd: serverTerms.perShareUsd ?? null,
         reduceOnlyWindowStartUtc8: serverTerms.reduceOnlyWindowStartUtc8.trim(),
         reduceOnlyWindowEndUtc8: serverTerms.reduceOnlyWindowEndUtc8.trim(),
         confirmed: true,
@@ -1294,159 +1304,15 @@ export function buildExecutePayload(
   };
 }
 
-/** 交互式前端配资与 ROI 试算器（在用户改本金/比例但尚未保存配置时即时预演）。 */
-export function estimateCapitalPlan(params: {
-  totalCapitalUsd: number;
-  counterVenue: CounterVenue;
-  hynixRatio: number;
-  hynixSplitMode: HynixSplitMode;
-  minBitgetLagBufferPct: number;
-  lagDropPct: number;
-  expectedDividendPct: number;
-  fundingDragPct?: number;
-  basisCostPct?: number;
-  koruPriceUsd?: number;
-  fees: BitgetKoruFees;
-  caps: BitgetKoruCaps;
-}): BitgetKoruCapitalPlan {
-  const totalCapitalUsd = Math.max(0, params.totalCapitalUsd);
-  const ratio = Math.max(0, params.hynixRatio);
-  const bgMmRate = 0.00667 + ratio * 0.00667;
-  const bgReqPctOfKoru = Math.max(params.minBitgetLagBufferPct, params.lagDropPct + 1.0) / 100 + bgMmRate;
-  const counterImRate = params.counterVenue === 'binance'
-    ? 0.04 + ratio * 0.025
-    : 0.05 + ratio * 0.025;
-  const counterReqPctOfKoru = counterImRate + 0.04;
-
-  const capLimitKoruByBg = params.caps.bitgetPerContractUsd;
-  const hynixFactor = params.hynixSplitMode === 'split_50_50' ? Math.max(0.01, ratio / 2) : Math.max(0.01, ratio);
-  const capLimitKoruByHynix = Math.min(
-    params.caps.bitgetPerContractUsd,
-    params.counterVenue === 'binance' ? params.caps.binanceHynixPerContractUsd : params.caps.okxHynixPerContractUsd,
-  ) / hynixFactor;
-  const capLimitKoruByCounter = params.counterVenue === 'binance'
-    ? params.caps.binanceKoruUsd
-    : (params.koruPriceUsd && params.koruPriceUsd > 0
-      ? params.caps.okxKoruMaxShares * params.koruPriceUsd
-      : params.caps.binanceKoruUsd);
-
-  const capitalKoruMax = (bgReqPctOfKoru + counterReqPctOfKoru) > 0
-    ? totalCapitalUsd / (bgReqPctOfKoru + counterReqPctOfKoru)
-    : 0;
-
-  let bindingConstraint = '总本金（满足 -5% 滞后护栏）';
-  let safeMaxKoruUsd = capitalKoruMax;
-  if (capLimitKoruByBg < safeMaxKoruUsd) {
-    safeMaxKoruUsd = capLimitKoruByBg;
-    bindingConstraint = 'Bitget KORU 单合约甜点档硬帽';
-  }
-  if (capLimitKoruByHynix < safeMaxKoruUsd) {
-    safeMaxKoruUsd = capLimitKoruByHynix;
-    bindingConstraint = '海力士单合约甜点档硬帽';
-  }
-  if (capLimitKoruByCounter < safeMaxKoruUsd) {
-    safeMaxKoruUsd = capLimitKoruByCounter;
-    bindingConstraint = params.counterVenue === 'binance' ? 'Binance KORU 甜点档硬帽' : 'OKX KORU 股数硬帽';
-  }
-
-  const totalWeight = bgReqPctOfKoru + counterReqPctOfKoru;
-  const recommendedBitgetPct = totalWeight > 0 ? (bgReqPctOfKoru / totalWeight) * 100 : 50;
-  const recommendedCounterPct = 100 - recommendedBitgetPct;
-  const recommendedBitgetUsd = (totalCapitalUsd * recommendedBitgetPct) / 100;
-  const recommendedCounterUsd = totalCapitalUsd - recommendedBitgetUsd;
-
-  const hynixTotalUsd = safeMaxKoruUsd * ratio;
-  const cMakerBps = params.counterVenue === 'binance' ? params.fees.binanceMakerBps : params.fees.okxMakerBps;
-  const cTakerBps = params.counterVenue === 'binance' ? params.fees.binanceTakerBps : params.fees.okxTakerBps;
-  const bgMakerBps = params.fees.bitgetMakerBps;
-  const bgTakerBps = params.fees.bitgetTakerBps;
-
-  const legNotionalBg = safeMaxKoruUsd + hynixTotalUsd;
-  const roundTripMakerFeeUsd = (legNotionalBg * bgMakerBps * 2 + legNotionalBg * cMakerBps * 2) / 10_000;
-  const roundTripMakerTakerFeeUsd =
-    (hynixTotalUsd * bgMakerBps * 2 + safeMaxKoruUsd * bgTakerBps * 2
-      + hynixTotalUsd * cMakerBps * 2 + safeMaxKoruUsd * cTakerBps * 2) / 10_000;
-  const roundTripTakerFeeUsd = (legNotionalBg * bgTakerBps * 2 + legNotionalBg * cTakerBps * 2) / 10_000;
-
-  const expectedGrossDividendUsd = safeMaxKoruUsd * (params.expectedDividendPct / 100);
-  const expectedFundingDragUsd = safeMaxKoruUsd * ((params.fundingDragPct ?? 0.25) / 100);
-  const expectedBasisCostUsd = safeMaxKoruUsd * ((params.basisCostPct ?? 0.15) / 100);
-  const expectedNetPnlUsd = expectedGrossDividendUsd - roundTripMakerTakerFeeUsd - expectedFundingDragUsd - expectedBasisCostUsd;
-  const expectedNetRoiPct = safeMaxKoruUsd > 0 ? (expectedNetPnlUsd / safeMaxKoruUsd) * 100 : 0;
-  const expectedNetRoiOnCapitalPct = totalCapitalUsd > 0 ? (expectedNetPnlUsd / totalCapitalUsd) * 100 : 0;
-  const safeMaxKoruSharesStr = params.koruPriceUsd && params.koruPriceUsd > 0
-    ? (safeMaxKoruUsd / params.koruPriceUsd).toFixed(2)
-    : '0';
-
-  const makeBreakdown = (
-    venue: BitgetKoruVenue,
-    symbol: BitgetKoruSymbol,
-    side: 'buy' | 'sell',
-    notionalUsd: number,
-    maxLeverage: number,
-    makerFeeBps: number,
-    takerFeeBps: number,
-    shares = '0',
-  ): BitgetKoruLegBreakdown => ({
-    venue,
-    symbol,
-    side,
-    notionalUsd,
-    shares,
-    imUsd: maxLeverage > 0 ? notionalUsd / maxLeverage : 0,
-    mmUsd: maxLeverage > 0 ? notionalUsd / (maxLeverage * 2) : 0,
-    maxLeverage,
-    tierSource: 'fallback',
-    makerFeeBps,
-    takerFeeBps,
-  });
-
-  const legsBreakdown: BitgetKoruLegBreakdown[] = [
-    makeBreakdown('bitget', KORU_SYMBOL, 'buy', safeMaxKoruUsd, 50, bgMakerBps, bgTakerBps, safeMaxKoruSharesStr),
-    makeBreakdown(params.counterVenue, KORU_SYMBOL, 'sell', safeMaxKoruUsd, params.counterVenue === 'binance' ? 25 : 20, cMakerBps, cTakerBps, safeMaxKoruSharesStr),
-  ];
-  if (params.hynixSplitMode === 'split_50_50') {
-    const half = hynixTotalUsd / 2;
-    legsBreakdown.push(
-      makeBreakdown('bitget', SKHYNIX_SYMBOL, 'sell', half, 75, bgMakerBps, bgTakerBps),
-      makeBreakdown('bitget', SKHY_SYMBOL, 'sell', half, 75, bgMakerBps, bgTakerBps),
-      makeBreakdown(params.counterVenue, SKHYNIX_SYMBOL, 'buy', half, 40, cMakerBps, cTakerBps),
-      makeBreakdown(params.counterVenue, SKHY_SYMBOL, 'buy', half, 40, cMakerBps, cTakerBps),
-    );
-  } else {
-    const sym: BitgetKoruSymbol = params.hynixSplitMode === 'skhy_only' ? SKHY_SYMBOL : SKHYNIX_SYMBOL;
-    legsBreakdown.push(
-      makeBreakdown('bitget', sym, 'sell', hynixTotalUsd, 75, bgMakerBps, bgTakerBps),
-      makeBreakdown(params.counterVenue, sym, 'buy', hynixTotalUsd, 40, cMakerBps, cTakerBps),
-    );
-  }
-
-  return {
-    totalCapitalUsd,
-    counterVenue: params.counterVenue,
-    hynixRatio: ratio,
-    hynixSplitMode: params.hynixSplitMode,
-    recommendedBitgetUsd,
-    recommendedCounterUsd,
-    recommendedBitgetPct,
-    recommendedCounterPct,
-    safeMaxKoruUsd,
-    safeMaxKoruShares: safeMaxKoruSharesStr,
-    bindingConstraint,
-    legsBreakdown,
-    roundTripMakerFeeUsd,
-    roundTripMakerTakerFeeUsd,
-    roundTripTakerFeeUsd,
-    expectedGrossDividendUsd,
-    expectedFundingDragUsd,
-    expectedBasisCostUsd,
-    expectedNetPnlUsd,
-    expectedNetRoiPct,
-    expectedNetRoiOnCapitalPct,
-  };
+function intervalField(text?: string): { intervalSec?: number } | { error: string } {
+  if (!text?.trim()) return {};
+  const n = Number(text);
+  if (!Number.isFinite(n) || n < 0 || n > 3600 || (n > 0 && n < 0.1)) return { error: '批间等待为 0 或 0.1 至 3600 秒' };
+  return { intervalSec: n };
 }
 
 export interface OpenActionInput {
+  intervalSec?: string;
   targetKoruUsd: string;
   sliceUsd: string;
   counterVenue: CounterVenue;
@@ -1458,6 +1324,8 @@ export interface OpenActionInput {
 export function validateOpenInput(input: OpenActionInput): { payload: Record<string, unknown> } | { error: string } {
   const koru = parseFinite(input.targetKoruUsd, '目标 KORU 名义额（USD）', 100, 5_000_000);
   if ('error' in koru) return koru;
+  const cadence = intervalField(input.intervalSec);
+  if ('error' in cadence) return cadence;
   const slice = parseFinite(input.sliceUsd, '单批金额（USD）', 50, 500_000);
   if ('error' in slice) return slice;
   const ratio = parseFinite(input.hynixRatio, '海力士护盾比例', 0, 4);
@@ -1468,7 +1336,7 @@ export function validateOpenInput(input: OpenActionInput): { payload: Record<str
   return {
     payload: {
       targetKoruUsd: koru.value,
-      sliceUsd: slice.value,
+      sliceUsd: slice.value, ...cadence,
       counterVenue: input.counterVenue,
       hynixRatio: ratio.value,
       hynixSplitMode: input.hynixSplitMode,
@@ -1478,6 +1346,7 @@ export function validateOpenInput(input: OpenActionInput): { payload: Record<str
 }
 
 export interface CloseActionInput {
+  intervalSec?: string;
   mode: 'full' | 'ratio' | 'usd';
   ratioPct: string;
   closeKoruUsd: string;
@@ -1486,6 +1355,8 @@ export interface CloseActionInput {
 }
 
 export function validateCloseInput(input: CloseActionInput): { payload: Record<string, unknown> } | { error: string } {
+  const cadence = intervalField(input.intervalSec);
+  if ('error' in cadence) return cadence;
   const slice = parseFinite(input.sliceUsd, '单批只减金额（USD）', 50, 500_000);
   if ('error' in slice) return slice;
   if (input.mode === 'ratio') {
@@ -1495,7 +1366,7 @@ export function validateCloseInput(input: CloseActionInput): { payload: Record<s
       payload: {
         fullClose: r.value >= 100,
         ratio: r.value / 100,
-        sliceUsd: slice.value,
+        sliceUsd: slice.value, ...cadence,
         ...(input.targetAccountId ? { accountId: input.targetAccountId } : {}),
       },
     };
@@ -1507,7 +1378,7 @@ export function validateCloseInput(input: CloseActionInput): { payload: Record<s
       payload: {
         fullClose: false,
         closeKoruUsd: amt.value,
-        sliceUsd: slice.value,
+        sliceUsd: slice.value, ...cadence,
         ...(input.targetAccountId ? { accountId: input.targetAccountId } : {}),
       },
     };
@@ -1516,7 +1387,7 @@ export function validateCloseInput(input: CloseActionInput): { payload: Record<s
     payload: {
       fullClose: true,
       ratio: 1,
-      sliceUsd: slice.value,
+      sliceUsd: slice.value, ...cadence,
       ...(input.targetAccountId ? { accountId: input.targetAccountId } : {}),
     },
   };

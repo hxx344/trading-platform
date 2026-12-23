@@ -1,3 +1,4 @@
+import type { DeskPlan } from '../../../src/exdiv-arb/bitget-koru/desk-model.ts';
 // Bitget 50× 跨所四腿 + 海力士保证金护盾前端状态与操作 Hook。
 // 仅在 #/exdiv-arb/bitget-koru 页签挂载时轮询 GET /api/exdiv-arb/bitget-koru/state（4000ms）。
 // 全部明文密钥仅保存在组件内存，提交成功、取消/清零、切换来源、卸载及 pagehide 时立即清空，绝不写入 storage/URL。
@@ -8,29 +9,21 @@ import { scopedStopQuestion, submitDomainTrade } from '../domain-trade-requests.
 import { isPreDispatchAuthRejection } from '../shared/pre-dispatch-rejection.ts';
 import { RequestIds } from '../shared/request-ids.ts';
 import { StepUpCancelledError, StepUpUnavailableError } from '../shared/step-up-client.ts';
-import { useLiveResource } from '../use-live-resource.ts';
+import { useCoarseNow, useLiveResource } from '../use-live-resource.ts';
 import {
   ACTION_LABELS,
   buildConfirmTermsPayload,
   buildExecutePayload,
   buildSaveTermsPayload,
   configToDraft,
-  DEFAULT_FEES,
   DEFAULT_HYNIX_RATIO,
-  DEFAULT_LAG_DROP_PCT,
-  DEFAULT_MIN_BITGET_LAG_BUFFER_PCT,
-  DEFAULT_SWEET_SPOT_CAPS,
   dividendTermsGateStatus,
-  estimateCapitalPlan,
-  finiteNum,
   formatBitgetKoruErrorHint,
   formatUsdAbs,
   HANDOFF_MODE_LABELS,
   isConfigDraftDirty,
   isDividendTermsContentChanged,
   JOB_STATUS_LABELS,
-  KORU_SYMBOL,
-  legReferencePrice,
   parseConfigDraft,
   parseUtc8TimestampStrict,
   previewContextKey,
@@ -209,7 +202,7 @@ export function useBitgetKoru(onExpired: () => void, enabled = true) {
   const calcInitRef = useRef(false);
 
   // 操作表单与预览（任一表单改动立即清对应预览）
-  const [openForm, setOpenFormState] = useState<Pick<OpenActionInput, 'targetKoruUsd' | 'targetOkxAccountId'>>({
+  const [openForm, setOpenFormState] = useState<Pick<OpenActionInput, 'targetKoruUsd' | 'targetOkxAccountId' | 'intervalSec'> & { sliceUsd?: string }>({
     targetKoruUsd: '20000',
     targetOkxAccountId: '',
   });
@@ -352,36 +345,43 @@ export function useBitgetKoru(onExpired: () => void, enabled = true) {
   const snapshotMs = parseUtc8TimestampStrict(state?.config.dividendTerms.snapshotTimeUtc8 ?? '');
   const snapshotValid = snapshotMs !== null && snapshotMs > serverNow();
 
-  // 动态资金配比与 ROI 试算（与服务端已保存配置一致时优先展示服务端 capitalPlan）
-  const activeCapitalPlan: BitgetKoruCapitalPlan = useMemo(() => {
-    const cfg = state?.config;
-    const inputCap = finiteNum(calcCapitalUsd) ?? cfg?.totalCapitalUsd ?? 60_000;
-    const inputRatio = finiteNum(calcHynixRatio) ?? cfg?.hynixRatio ?? DEFAULT_HYNIX_RATIO;
-    const matchesServer = Boolean(
-      state?.capitalPlan
-      && cfg
-      && Math.abs(inputCap - (cfg.totalCapitalUsd ?? 0)) < 1
-      && calcVenue === cfg.counterVenue
-      && Math.abs(inputRatio - (cfg.hynixRatio ?? DEFAULT_HYNIX_RATIO)) < 0.001
-      && calcSplitMode === cfg.hynixSplitMode,
-    );
-    if (matchesServer && state?.capitalPlan) return state.capitalPlan;
-
-    const koruLeg = state?.market.legs.find(l => l.symbol === KORU_SYMBOL);
-    const koruPx = legReferencePrice(koruLeg) ?? undefined;
-    return estimateCapitalPlan({
-      totalCapitalUsd: inputCap,
-      counterVenue: calcVenue,
-      hynixRatio: inputRatio,
-      hynixSplitMode: calcSplitMode,
-      minBitgetLagBufferPct: cfg?.minBitgetLagBufferPct ?? DEFAULT_MIN_BITGET_LAG_BUFFER_PCT,
-      lagDropPct: cfg?.lagDropPct ?? DEFAULT_LAG_DROP_PCT,
-      expectedDividendPct: cfg?.dividendTerms.expectedDividendPct ?? 0,
-      koruPriceUsd: koruPx,
-      fees: cfg?.fees ?? { ...DEFAULT_FEES },
-      caps: cfg?.caps ?? { ...DEFAULT_SWEET_SPOT_CAPS },
-    });
-  }, [state?.capitalPlan, state?.config, state?.market.legs, calcCapitalUsd, calcVenue, calcHynixRatio, calcSplitMode]);
+  const [calcTarget, setCalcTarget] = useState('');
+  const [calcHours, setCalcHours] = useState('');
+  const [scenario, setScenario] = useState<{ key: string; plan: DeskPlan; capitalPlan: BitgetKoruCapitalPlan } | null>(null);
+  const [calcError, setCalcError] = useState('');
+  const cfg = state?.config;
+  const planInput = JSON.stringify({ totalCapitalUsd: Number(calcCapitalUsd), counterVenue: calcVenue,
+    hynixRatio: calcHynixRatio.trim() ? Number(calcHynixRatio) : null, hynixSplitMode: calcSplitMode,
+    targetUsd: calcTarget.trim() ? Number(calcTarget) : cfg?.defaultSliceUsd,
+    hours: calcHours.trim() ? Number(calcHours) || -1 : null,
+    accountId: calcVenue === 'okx' ? openForm.targetOkxAccountId : '' });
+  const key = JSON.stringify([planInput, contextKey, cfg?.revision]);
+  const custom = !!cfg && (!!calcTarget.trim() || !!calcHours.trim() || !calcHynixRatio.trim() ||
+    Number(calcCapitalUsd) !== cfg.totalCapitalUsd || Number(calcHynixRatio) !== cfg.hynixRatio ||
+    calcSplitMode !== cfg.hynixSplitMode || calcVenue !== cfg.counterVenue || (calcVenue === 'okx' && !!openForm.targetOkxAccountId));
+  useEffect(() => {
+    let current = true;
+    setCalcError('');
+    if (!custom || pollBlocked || !enabled) return;
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => {
+      void api<{ plan: DeskPlan; capitalPlan: BitgetKoruCapitalPlan }>(BASE + '/preview/plan',
+        { body: JSON.parse(planInput), timeoutMs: 5000, signal: ctrl.signal }).then(result => {
+        if (current && result.plan.revision === cfg?.revision) setScenario({ key, ...result });
+      }).catch(err => {
+        if (!current) return;
+        setScenario(null);
+        if (err instanceof ApiError && err.status === 401) onExpired();
+        setCalcError('试算未完成，请检查金额、比例和持有时间');
+      });
+    }, 180);
+    return () => { current = false; clearTimeout(timer); ctrl.abort(); };
+  }, [key, planInput, custom, pollBlocked, enabled, state?.updatedAt, cfg?.revision, onExpired]);
+  useCoarseNow(1000);
+  const clock = serverNow();
+  const resolved = custom ? scenario?.key === key ? scenario : null : state?.desk ? { plan: state.desk.plan, capitalPlan: state.capitalPlan } : null;
+  const decision = !pollBlocked && resolved && clock < resolved.plan.expiresAt ? resolved.plan : null;
+  const activeCapitalPlan = decision ? resolved!.capitalPlan : null;
 
   const toLocalExpiresAt = useCallback((preview: BitgetKoruPreview): number => {
     const serverExp = typeof preview.expiresAt === 'number' && Number.isFinite(preview.expiresAt)
@@ -613,7 +613,7 @@ export function useBitgetKoru(onExpired: () => void, enabled = true) {
       const checked = validateOpenInput({
         ...openForm,
         counterVenue: cfg.counterVenue,
-        sliceUsd: String(cfg.defaultSliceUsd),
+        sliceUsd: openForm.sliceUsd ?? String(cfg.defaultSliceUsd),
         hynixRatio: String(cfg.hynixRatio),
         hynixSplitMode: cfg.hynixSplitMode,
       });
@@ -719,7 +719,7 @@ export function useBitgetKoru(onExpired: () => void, enabled = true) {
     setBanner(null);
     try {
       const batch = preview.sliceCount && preview.sliceUsd
-        ? `预计 ${preview.sliceCount} 批，KORU 单边每批上限 $${preview.sliceUsd}。`
+        ? `预计 ${preview.sliceCount} 批，KORU 单边每批上限 $${preview.sliceUsd}，上批核清后等待 ${preview.intervalSec ?? stateRef.current?.config.sliceIntervalSec ?? 0} 秒。`
         : '';
       const scope = [...new Set(preview.legs.map(leg => `${leg.venue.toUpperCase()} ${leg.uidMasked ?? leg.accountId}`))].join('、');
       const ok = await confirm(
@@ -1127,7 +1127,7 @@ export function useBitgetKoru(onExpired: () => void, enabled = true) {
     setCalcHynixRatio,
     calcSplitMode,
     setCalcSplitMode,
-    activeCapitalPlan,
+    activeCapitalPlan, decision, clock, calcTarget, setCalcTarget, calcHours, setCalcHours, calcError,
     openForm,
     setOpenForm,
     closeForm,

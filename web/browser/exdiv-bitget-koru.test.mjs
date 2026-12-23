@@ -316,6 +316,21 @@ function makeBitgetKoruState(now, overrides = {}) {
       totalNotionalDriftUsd: 0,
       balanced: true,
     },
+    desk: {
+      plan: {
+        venue: 'binance', asOf: now, expiresAt: now + 120_000, revision: 3, maximum: 120000, account: 'Binance',
+        drop: 5, worst: 2100, stressIssue: null, issue: null,
+        stress: [-5,0,10].flatMap(k => [-2,0,2].map(h => ({ k,h,bg: 10100 + 1000*k - 1500*h,ct: 24000 - 1000*k + 1500*h }))),
+        quote: { targetUsd: 5000, shares: 100, until: now + 90000000, gross: 140, prices: [], entry: 6, exit: 3,
+          funding: 4, periods: [{ at: now + 3600000, legs: ['binance/KORUUSDT'], cost: 4 }], fees: 14, takerFees: 24,
+          net: 113, conservative: 103, maxEntryBp: 238, breakEvenPct: 0.54, roi: 0.188 },
+      },
+      events: [{ venue: 'OKX', text: 'KORU · SCHEDULED · LARGE', url: 'https://www.okx.com/zh-hans/help/corporate-actions-handling-mechanism', at: now, warning: true }],
+      statement: { snapshot: now + 86400000, checked: now, qty: null, expected: null, received: null, funding: -2, note: '等待快照', bills: [] },
+      portfolio: { rows: [], realized: 301, fees: 28, floating: 19, exit: 255, exitFees: 26, carry: 21, issue: null },
+      history: Array.from({ length: 50 }, (_,i) => ({ t: now - (49-i)*8000, bg: 10100 + 120 * Math.cos(i/6),
+        ct: 12300 + 125*Math.sin(i/8), basis: i===22 ? null : 10 + Math.sin(i/6) + 0.2*Math.sin(i) })),
+    },
     capitalPlan: {
       totalCapitalUsd: 60_000,
       counterVenue: 'binance',
@@ -569,6 +584,12 @@ test('Bitget 50× 四腿专页：真实 types.ts 契约、双视口、两步确�
         l084Exempt: true, requiresTermsHash: null, generatedAt: now,
       });
     });
+    await page.route('**/api/exdiv-arb/bitget-koru/preview/plan', route => {
+      const input = route.request().postDataJSON();
+      const plan = currentState.desk.plan;
+      return json(route, { capitalPlan: currentState.capitalPlan, plan: { ...plan, revision: currentState.config.revision,
+        venue: input.counterVenue, quote: { ...plan.quote, net: input.targetUsd === 2500 ? 51 : 113 } } });
+    });
     await page.route('**/api/exdiv-arb/bitget-koru/preview/open', route => json(route, {
       ok: true,
       action: 'open',
@@ -577,6 +598,7 @@ test('Bitget 50× 四腿专页：真实 types.ts 契约、双视口、两步确�
       expectedTermsRevision: currentState.config.dividendTerms.termsRevision,
       expiresAt: now + 120_000,
       legs: makePreviewLegs(false),
+      intervalSec: route.request().postDataJSON().intervalSec,
       sliceCount: 4,
       sliceUsd: 5_000,
       totalKoruUsd: 20_000,
@@ -638,6 +660,15 @@ test('Bitget 50× 四腿专页：真实 types.ts 契约、双视口、两步确�
   await desktop.locator('[data-testid="bg-l205-binance"]').waitFor();
   await desktop.locator('[data-testid="bg-external-positions-table"]').waitFor();
   await assertCleanLayout(desktop, 'desktop-1280');
+  assert.match(await desktop.getByTestId('bg-decision').textContent(), /113.00/);
+  await desktop.getByText('联合压力', { exact: false }).first().waitFor();
+  await desktop.getByTestId('bg-settlement').waitFor();
+  assert.equal(await desktop.locator('.bk-stress tbody td').count(), 9);
+  if (process.env.TP_KORU_SCREEN) await desktop.screenshot({ path: process.env.TP_KORU_SCREEN + '-1280.png' });
+  await desktop.getByTestId('bg-calc-target').fill('2500');
+  await desktop.getByTestId('bg-capital-calc-panel').getByText('+$51.00').waitFor();
+  await desktop.getByTestId('bg-calc-target').fill('');
+  await desktop.getByTestId('bg-open-spacing').fill('90');
 
   // 1) 两步派息条款确认
   assert.equal(await desktop.locator('[data-testid="bg-terms-badge"]').textContent(), '已确认');
@@ -700,6 +731,7 @@ test('Bitget 50× 四腿专页：真实 types.ts 契约、双视口、两步确�
   assert.equal(executePosts[0].body.accountId, 'okx-sub-1');
   assert.equal(executePosts[0].body.counterVenue, 'okx');
   assert.equal(executePosts[0].body.sliceUsd, 5_000);
+  assert.equal(executePosts[0].body.intervalSec, 90);
   assert.equal(executePosts[0].body.previewId, 'prv-open-001');
   assert.equal(executePosts[0].body.requestDigest, 'digest0123456789abcdef');
   assert.equal(executePosts[0].body.expectedTermsRevision, currentState.config.dividendTerms.termsRevision);
@@ -850,6 +882,7 @@ test('Bitget 50× 四腿专页：真实 types.ts 契约、双视口、两步确�
   await phone.locator('[data-testid="bg-market-table"]').waitFor();
   await phone.locator('[data-testid="bg-okx-pool-table"]').waitFor();
   await assertCleanLayout(phone, 'mobile-390');
+  if (process.env.TP_KORU_SCREEN) await phone.screenshot({ path: process.env.TP_KORU_SCREEN + '-390.png' });
 
   // 旧路由兼容回退
   await hash(phone, '#/exdiv-arb/okx-koru');

@@ -1292,3 +1292,141 @@ test('未决只减核清后归属为零，双读不符仍跨重启保留占用�
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('统一试算保留外仓、联合压力、每股金额与配置身份，不引入写操作', async () => {
+  const dir = makeTempDir(), h = createFakeBitgetKoruHarness();
+  const e = await setupConfiguredEngine(dir, h);
+  try {
+    const initial = e.stateView();
+    assert.equal(initial.desk?.plan.maximum, null);
+    h.behavior.balanceMmOverride = { bitget: '800', binance: '1000' };
+    await e.refreshMarket({ force: true });
+    const saved = await e.saveConfig({ dividendTerms: { perShareUsd: 10 } }, { requestId: 'per-share' });
+    assert.equal(saved.config.dividendTerms.confirmed, false);
+    assert.notEqual(saved.config.dividendTerms.termsRevision, initial.config.dividendTerms.termsRevision);
+    assert.ok(saved.risk.bitgetLagDropPct > 9.9);
+    const a = e.previewPlan!({ targetUsd: 5000 }).plan;
+    const b = e.previewPlan!({ targetUsd: 5000, totalCapitalUsd: 60001 }).plan;
+    assert.ok(a.quote && b.quote);
+    assert.equal(a.quote.net, b.quote.net);
+    assert.equal(a.quote.gross, a.quote.shares * 10);
+    assert.equal(a.stress.length, 9);
+    assert.ok(a.stress[0].bg > a.stress[2].bg);
+    assert.ok(a.maximum! > 0);
+    assert.equal(e.stateView().config.totalCapitalUsd, 60000);
+    h.venues.bitget.availableUsd = 0;
+    await e.refreshMarket({ force: true });
+    assert.equal(e.previewPlan!({}).plan.maximum, 0);
+    h.advance(30000);
+    assert.equal(e.previewPlan!({}).plan.maximum, null);
+    assert.equal(h.orders.length, 0);
+  } finally { e.close(); rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('分时计划固化等待，跨快照拒绝，已受理可在 90 秒间隔中急停，不续发或换号重发', async () => {
+  const dir = makeTempDir(), h = createFakeBitgetKoruHarness();
+  const e = await setupConfiguredEngine(dir, h);
+  try {
+    const input = { targetKoruUsd: 10000, sliceUsd: 5000, intervalSec: 90 };
+    const pre = await e.previewOpen(input);
+    assert.equal(pre.intervalSec, 90);
+    assert.equal(pre.sliceCount, 2);
+    await assert.rejects(e.executeOpen({ ...input, intervalSec: 0, previewId: pre.previewId, requestDigest: pre.requestDigest },
+      { requestId: 'bad-gap' }), /参数/);
+    const body = { ...input, previewId: pre.previewId, requestDigest: pre.requestDigest,
+      expectedTermsRevision: pre.expectedTermsRevision, expectedTermsHash: pre.requiresTermsHash };
+    const result = await e.executeOpen(body, { requestId: 'timed' });
+    assert.equal(result.job.status, 'running');
+    for (let n = 0; n < 100 && !e.stateView().activeJob?.schedule?.nextAt; n++) await new Promise(resolve => setTimeout(resolve, 20));
+    assert.equal(e.stateView().activeJob?.schedule?.completed, 1);
+    assert.equal(h.orders.length, 6);
+    await assert.rejects(e.saveConfig({ totalCapitalUsd: 100 }, { requestId: 'change-running' }), /已有/);
+    await assert.rejects(e.stopJob({ jobId: 'old' }, { requestId: 'stop-stale' }), /目标/);
+    assert.equal((await e.stopJob({ jobId: result.job.id }, { requestId: 'stop-real' })).job?.status, 'stopped');
+    assert.equal((await e.executeOpen(body, { requestId: 'timed' })).job.status, 'stopped');
+    assert.equal(h.orders.length, 6);
+    h.setNow(Date.parse('2026-12-29T04:59:20+08:00'));
+    await e.refreshMarket({ force: true });
+    const late = await e.previewOpen(input);
+    assert.match(late.blockers.join(' '), /跨越快照/);
+  } finally { e.beginStop(); await e.settled(); e.close(); rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('分时开平实际按 2 批推进，失租停止，盈亏和共享深度仅计归属', async () => {
+  for (const lose of [false, true]) {
+    const dir = makeTempDir(), h = createFakeBitgetKoruHarness();
+    let valid = true;
+    const e = await setupConfiguredEngine(dir, h, {
+      reserveL205QuotaGroup: () => ({ blocked: false }), renewL205Quota: () => valid,
+    });
+    try {
+      const input = { targetKoruUsd: 10000, sliceUsd: 5000, intervalSec: 0.25 };
+      const accepted = await execWithPreview(e, 'open', input, { requestId: 't1' });
+      assert.equal(accepted.job.status, 'running');
+      for (let n = 0; n < 120 && !e.stateView().activeJob?.schedule?.nextAt; n++) await new Promise(resolve => setTimeout(resolve, 10));
+      valid = !lose;
+      const keep = setInterval(() => {}, 1000);
+      try {
+        await e.settled();
+        const done = e.stateView();
+        assert.equal(done.recentJobs[0].status, lose ? 'attention' : 'completed', done.recentJobs[0].message ?? '');
+        assert.equal(h.orders.length, lose ? 6 : 12);
+        if (!lose) {
+          assert.equal(done.desk?.portfolio.rows.length, 6);
+          assert.ok(Number.isFinite(done.desk?.portfolio.exit));
+          await execWithPreview(e, 'close', { fullClose: true, sliceUsd: 5500, intervalSec: 0.1 }, { requestId: 't2' });
+          await e.settled();
+          assert.equal(e.stateView().recentJobs.find(j => j.requestId === 't2')?.schedule?.completed, 2);
+          assert.equal(e.stateView().desk?.portfolio.rows.length, 0);
+        }
+      } finally { clearInterval(keep); }
+    } finally { e.beginStop(); await e.settled(); e.close(); rmSync(dir, { recursive: true, force: true }); }
+  }
+});
+
+test('三所事件、快照与到账以独立流水核实，通知失败重试、重启去重，监测从不下单', async () => {
+  const dir = makeTempDir(), h = createFakeBitgetKoruHarness();
+  const snap = Date.parse('2026-12-29T05:00:00+08:00');
+  const notices: string[] = [];
+  const fetchImpl = h.fetch;
+  h.fetch = async (url, init) => {
+    const path = new URL(String(url)).pathname;
+    if (path.endsWith('/annoucements')) return Response.json({ code: '00000', data: [{ annTitle: 'KORUUSDT Cash Dividend', annId: '111' }] });
+    if (path.endsWith('/corporate-actions')) return Response.json({ code: '0', data: [{ dataStatus: 'SUCCESS', events: [
+      { underlying: 'KORU', dividendSize: 'LARGE', actionType: 'CASH_DIVIDEND', status: 'SCHEDULED', instruments: [{ instId: 'KORU-USDT-SWAP', state: 'live' }] },
+    ] }] });
+    if (path.endsWith('/account/bill')) return Response.json({ code: '00000', data: { bills: h.now() < snap ? [] : [
+      { cTime: String(snap), symbol: KORU_SYMBOL, coin: 'USDT', amount: '120', businessType: 'cash_dividend', billId: '22' },
+    ] } });
+    if (path.endsWith('/income')) return Response.json([]);
+    return fetchImpl(url, init);
+  };
+  let fails = 1;
+  const notifyOnce = (_key: string, _category: string, text: string) => {
+    if (text.includes('距离快照') && fails-- > 0) throw new Error('unavailable');
+    notices.push(text);
+    return true;
+  };
+  let e = await setupConfiguredEngine(dir, h, { notifyOnce });
+  try {
+    h.setNow(snap - 20000);
+    await e.tickAuto();
+    h.advance(8000);
+    await e.tickAuto();
+    assert.ok(e.stateView().desk?.events.some(x => x.text.includes('LARGE')));
+    assert.equal(notices.filter(m => m.includes('距离快照')).length, 1);
+    e.close();
+    e = createBitgetKoruEngine({ dataDir: dir, now: h.now, fetch: h.fetch, notifyOnce });
+    await e.tickAuto();
+    assert.equal(notices.filter(m => m.includes('距离快照')).length, 1);
+    h.advance(65000);
+    await e.tickAuto();
+    assert.equal(e.stateView().desk?.statement?.received, 120);
+    e.close();
+    h.advance(86_400_000);
+    e = createBitgetKoruEngine({ dataDir: dir, now: h.now, fetch: h.fetch, notifyOnce });
+    await e.tickAuto();
+    assert.equal(e.stateView().desk?.statement?.received, 120);
+    assert.equal(h.orders.length, 0);
+  } finally { e.close(); rmSync(dir, { recursive: true, force: true }); }
+});

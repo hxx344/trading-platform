@@ -40,7 +40,7 @@ async function assertCleanLayout(page, label) {
   }
 }
 
-async function startCapYtPage(t, size, { empty = false, initialClock = Date.UTC(2026, 10, 21, 8, 0, 0), installClock = false, seedExit = false } = {}) {
+async function startCapYtPage(t, size, { empty = false, initialClock = Date.UTC(2026, 10, 21, 8, 0, 0), installClock = false, seedExit = false, useImpliedQuote = false } = {}) {
   let clock = initialClock;
   let sourceMode = 'live';
   let binanceOiUsd = 18_500_000;
@@ -156,9 +156,10 @@ async function startCapYtPage(t, size, { empty = false, initialClock = Date.UTC(
           }));
         },
         async fetchPendleMarket() {
+          const pt = useImpliedQuote ? 1.1252 ** ((clock - CAP_YT_CAMPAIGN.maturityMs) / (365 * 86_400_000)) : .9555;
           return {
-            ytPriceUsd: 0.0445,
-            ptPriceUsd: 0.9555,
+            ytPriceUsd: useImpliedQuote ? 1 - pt : .0445,
+            ptPriceUsd: pt,
             syPriceUsd: 1.001,
             impliedApy: 0.1252,
             underlyingApy: 0.0725,
@@ -307,6 +308,8 @@ async function startCapYtPage(t, size, { empty = false, initialClock = Date.UTC(
     });
     if (seedExit) {
       sourceMode = 'partial';
+      clock = initialClock - 2 * 86_400_000;
+      await feed.pollOnce();
       for (let i = 24; i > 0; i--) {
         clock = initialClock - i * 300_000;
         await feed.pollOnce();
@@ -376,11 +379,32 @@ describe('cap-yt browser', { concurrency: 2 }, () => {
     const { page, consoleErrors, getHistoryPollCount, refreshWith, advanceServerAndPoll } =
       await startCapYtPage(t, viewport, { initialClock, seedExit: true });
     const panel = page.getByRole('region', { name: 'YT 退出评估' });
+    const sale = page.getByRole('region', { name: '逐日卖出 YT' });
     await panel.getByText('不加空可覆盖净衰减').waitFor();
+    await sale.getByText('仅比较差额').waitFor();
+    await sale.getByText(/至今的涨跌幅线性变化一次/).waitFor();
+    await sale.getByText(/现有空单 380,000 CAP/).waitFor();
     assert.equal(getHistoryPollCount(), 0);
     await advanceServerAndPoll(initialClock + 300_000);
     await refreshWith('partial');
     await panel.getByText('补空情景可覆盖净衰减').waitFor();
+    await sale.getByText(/现有空单 150,000 CAP/).waitFor();
+    await sale.getByRole('button', { name: '维持现值' }).click();
+    await sale.getByText(/价格与规模保持不变/).waitFor();
+    await sale.getByRole('button', { name: '自定义到期值' }).click();
+    const endPrice = sale.getByLabel('到期 CAP 价格');
+    await endPrice.fill('0');
+    await sale.getByText(/价格须为正/).waitFor();
+    assert.equal(await sale.locator('svg').count(), 0);
+    await endPrice.fill('0.02');
+    await sale.getByLabel('到期全网合格 YT').fill('70');
+    await sale.getByText(/达到扩容门槛/).waitFor();
+    await sale.getByRole('button', { name: '套保与费用假设' }).click();
+    await sale.getByLabel('逐日补空比例').fill('50');
+    await sale.getByText(/每日补空未覆盖新增的 50/).waitFor();
+    await sale.getByRole('button', { name: '恢复默认情景' }).click();
+    await sale.getByRole('button', { name: '套保与费用假设' }).click();
+    assert.equal(getHistoryPollCount(), 0, '前瞻不订阅历史');
     await panel.getByRole('button', { name: '展开动态曲线与假设' }).click();
     await panel.locator('svg').waitFor();
     await panel.getByText(/补空情景最近于.*回到 1×/).waitFor();
@@ -414,9 +438,11 @@ describe('cap-yt browser', { concurrency: 2 }, () => {
     }
     await refreshWith('rateOnly');
     await panel.getByText('等待有效的 CAP 价格').waitFor();
+    assert.equal(await sale.locator('svg').count(), 0);
     assert.equal(await panel.locator('dl').count(), 0);
     await refreshWith('stale');
     await panel.getByText('等待完整的固定数量空单记录').waitFor();
+    assert.equal(await sale.locator('svg').count(), 0);
     await refreshWith('live');
     await panel.getByText('不加空可覆盖净衰减').waitFor();
     await panel.getByRole('button', { name: '收起曲线与假设' }).click();
@@ -454,7 +480,7 @@ describe('cap-yt browser', { concurrency: 2 }, () => {
 
   test('已领底息自动回溯、累计覆盖与清空，配对锁价独立于现价，持仓过期撤下', async t => {
     const { page, consoleErrors, refreshWith } = await startCapYtPage(t, viewport, {
-      initialClock: Date.UTC(2026, 11, 22),
+      initialClock: Date.UTC(2026, 11, 22), useImpliedQuote: true,
     });
     const panel = page.getByRole('region', { name: '当前锁定盈亏与 CAP 成本' });
     await panel.getByText(/底息链上已确认至/).waitFor();
@@ -473,6 +499,37 @@ describe('cap-yt browser', { concurrency: 2 }, () => {
     // 148250 × 0.0428 − 6000 + 500 + 60 = 905.10，余下空单不计入。
     await panel.getByText('+$905.10', { exact: true }).waitFor();
     for (const text of ['+$17.00', '-$5.00', '+$48.00', '+$60.00']) await panel.getByText(text, { exact: true }).waitFor();
+    const sale = page.getByRole('region', { name: '逐日卖出 YT' });
+    await sale.getByText('净收益测算').waitFor();
+    await sale.getByRole('button', { name: '自定义到期值' }).click();
+    await sale.getByLabel('到期 CAP 价格').fill('0.016');
+    await sale.getByLabel('到期全网合格 YT').fill('32');
+    await sale.getByText(/情景最高点 · 持有 \d+ 天/).waitFor();
+    const chart = sale.locator('svg');
+    await chart.press('Home');
+    await sale.locator('.capyt-tip-time').filter({ hasText: /2026-12-22/ }).waitFor();
+    await chart.press('ArrowRight');
+    await sale.locator('.capyt-tip-time').filter({ hasText: /2026-12-23/ }).waitFor();
+    await chart.press('End');
+    await sale.locator('.capyt-tip-time').filter({ hasText: /2027-03-18/ }).waitFor();
+    await chart.press('Escape');
+    for (const size of [viewport, mobile]) {
+      await page.setViewportSize(size);
+      await assertCleanLayout(page, '逐日卖出 ' + size.width);
+      assert.equal(await sale.locator('.capyt-sale-peak circle').count(), 1);
+      await chart.click({ position: { x: 110, y: 140 } });
+      await sale.getByText('累计 CAP 估值', { exact: true }).waitFor();
+      await chart.press('Escape');
+      await page.mouse.move(1, 1);
+      if (process.env.CAP_YT_SCREENSHOT_DIR) {
+        await page.setViewportSize({ width: size.width, height: 1350 });
+        await chart.evaluate(el => el.blur());
+        await sale.evaluate(el => el.scrollIntoView({ block: 'center' }));
+        await sale.screenshot({ caret: 'initial', path: process.env.CAP_YT_SCREENSHOT_DIR + '/sale-' + size.width + '.png' });
+        await page.setViewportSize(size);
+      }
+    }
+    await page.setViewportSize(viewport);
     await panel.getByText(/超额空单 231,750 CAP/).waitFor();
     await panel.getByText('$0.036695', { exact: true }).waitFor();
     const override = page.getByLabel('主力钱包 补录已领底息 USD');

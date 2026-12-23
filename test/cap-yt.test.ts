@@ -534,6 +534,10 @@ test('createCapYtStore 持久化、30 条上限、5 分钟分桶与损坏路径�
       const samples = store.querySamples(base - 60_000, base + 300_000);
       assert.equal(samples.length, 1);
       assert.equal(samples[0]!.ytTotal, 11_000_000);
+      const day = 86_400_000;
+      assert.equal(store.saleReference(base + day), null, '未满一天的桶不能用作卖出参考');
+      assert.deepEqual(store.saleReference(base + day + 300_000), { at: base, capPriceUsd: .031, ytTotal: 11e6 });
+      assert.equal(store.saleReference(base + 7 * day + 1), null);
       assert.deepEqual(store.queryExitSamples(base, base + 300_000), [], '旧行情不回填套保历史');
       const exit = { at: base + 80_000, capPriceUsd: .09, ytTotal: 12e6, fullK: 2, existingShare: 0.4 };
       store.recordExitSample(exit);

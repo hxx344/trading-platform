@@ -2,6 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { capYtExitWindow, evaluateCapYtExit, EXIT_BUCKET_MS } from '../../src/cap-yt/exit.ts';
 import { buildExitPlot } from '../src/cap-yt/cap-yt-exit-plot.ts';
+import { defaultSaleInputs, projectSale } from '../src/cap-yt/cap-yt-sale.ts';
 import { parseCapYtHistory } from '../src/cap-yt/cap-yt-form.ts';
 
 const now = Date.UTC(2026, 11, 23, 18);
@@ -23,6 +24,120 @@ function snapshot() {
     settlement: { confirmedCap: 100, matchedCap: 100 },
   };
 }
+
+function portfolio() {
+  const s = snapshot();
+  Object.assign(s.campaign, { expansionThresholdYt: 65e6, currentPoolCap: 15e6, expandedPoolCap: 25e6 });
+  Object.assign(s.settlement, { missingCosts: 0, missingClaims: 0, netCostUsd: 275, claimedYieldUsd: 25 });
+  s.position.totalCostUsd = 300;
+  s.hedge.positions = [{ qty: 100, entryPriceUsd: .09 }];
+  return s;
+}
+
+function project(s, options = {}) {
+  const w = capYtExitWindow(s);
+  assert.notEqual(typeof w, 'string');
+  return projectSale(s, w, { ...defaultSaleInputs, ...options });
+}
+const targets = (p, yt) => ({ mode: 'custom', endPrice: String(p), endMillions: String(yt) });
+const close = (actual, expected) => assert.ok(Math.abs(actual - expected) < 1e-7, actual + ' vs ' + expected);
+
+test('逐日卖出从实时报价起步，底息、外推、旧空盈亏各一次，最后一段按实际长度归零', () => {
+  const s = portfolio();
+  s.campaign.maturityAt = now + 2.25 * day;
+  const r = project(s);
+  assert.deepEqual(r.rows.map(v => v.time), [now, now + day, now + 2 * day, now + 2.25 * day]);
+  close(r.today.net, 267 + 120 * .08 + 100 * (.09 - .08) - 275);
+  close(r.rows[1].proceeds, 267 * (1 - 1.1246 ** (-1.25 / 365)) / (1 - 1.1246 ** (-2.25 / 365)));
+  close(r.last.rewards, 60 * 2.25);
+  close(r.last.proceeds, 0);
+  close(r.last.net, 9500 * (1.0386 ** (2.25 / 365) - 1) + 255 * .08 + 1 - 275);
+  assert.equal(r.best, r.today);
+  s.campaign.maturityAt = now + 5000;
+  assert.equal(project(s).rows.length, 2);
+});
+
+test('最高点比较所有日期，可在中途、到期、现在或全亏中出现，显示到分相同取最早', () => {
+  const s = portfolio();
+  assert.equal(project(s).best.time, s.campaign.maturityAt);
+  s.settlement.netCostUsd = 5_000;
+  const r = project(s, targets(.015, 32));
+  assert.ok(r.best.time > now && r.best.time < s.campaign.maturityAt);
+  assert.equal(r.best.value, Math.max(...r.rows.map(v => v.value)));
+  assert.ok(r.best.value < 0);
+  s.market.capPriceUsd = .001;
+  assert.equal(project(s).best.time, now);
+  s.market.ytPriceUsd = 1e-8;
+  s.campaign.maturityAt = now + 1;
+  const tied = project(s);
+  assert.equal(tied.best.value, tied.last.value);
+  assert.equal(tied.best.time, now);
+});
+
+test('逐日卖出按每一段的合格份额积分，不用到期规模重算前期，扩容前不提前放量并封顶', () => {
+  const s = portfolio();
+  const r = project(s, targets(.08, 44));
+  close(r.last.rewards, 60 * 84 * Math.log(2));
+  close(r.rows[42].rewards, 60 * 84 * Math.log(1.5));
+  s.campaign.expansionThresholdYt = 33e6;
+  const expanded = project(s, targets(.08, 44));
+  close(expanded.expansion, 42);
+  close(expanded.rows[42].rewards, r.rows[42].rewards);
+  close(expanded.last.rewards, r.rows[42].rewards + 25e6 / 112 * 84 * 10_000 / 22e6 * Math.log(44 / 33));
+  s.campaign.remainingCapPool = 66_000;
+  close(project(s).last.rewards, 30);
+});
+
+test('存量超额先抵未来累计，按每天末价格补空，计资金成本和卖出损耗，币价恒定时补空不凭空增益', () => {
+  const s = portfolio();
+  s.hedge.positions[0].qty = s.hedge.totalHedgedCap = 210;
+  s.campaign.maturityAt = now + 3 * day;
+  const r = project(s, { ...targets(.02, 22), extraPct: '50', carryPct: '36.5', salePct: '1' });
+  assert.deepEqual(r.rows.map(v => v.extraQty), [0, 0, 15, 45]);
+  close(r.today.proceeds, 267 * .99);
+  close(r.last.hedgePnl, 210 * (.09 - .02) + 15 * (.04 - .02));
+  close(r.last.carry, (210 * (.07 + .05) + 225 * .03) * .001);
+  close(r.last.net, r.last.interest + r.last.capValue + r.last.hedgePnl - r.last.carry - 275);
+  close(project(s, { extraPct: '100' }).last.net, project(s).last.net);
+  assert.ok(project(s, { carryPct: '-20' }).last.net > project(s).last.net);
+});
+
+test('缺少开仓均价、投入或底息只比较与现在的差额，超额空单和未对冲 CAP 仍随价格重估', () => {
+  const s = portfolio(), opts = targets(.15, 30);
+  const r = project(s, opts);
+  for (const change of [v => v.hedge.positions.push({ qty: 1, entryPriceUsd: null }),
+    v => v.settlement.missingCosts++, v => v.settlement.missingClaims++, v => { v.settlement.netCostUsd = null; }]) {
+    const other = structuredClone(s);
+    change(other);
+    const relative = project(other, opts);
+    assert.equal(relative.today.value, 0);
+    assert.equal(relative.last.net, null);
+    close(relative.last.delta, r.last.net - r.today.net);
+    close(relative.last.delta, r.last.delta);
+  }
+  s.hedge.totalHedgedCap = 0;
+  s.hedge.positions = [];
+  close(project(s, opts).last.delta - r.last.delta, 100 * (.15 - .08));
+});
+
+test('实测变幅只走一次，刷新锚定新值，参考不足时持平，拒绝不合法的输入和零隐含 APY', () => {
+  const s = portfolio();
+  s.saleReference = { at: now - 6 * day, capPriceUsd: .1, ytTotal: 20e6 };
+  const r = project(s);
+  close(r.last.price, .064);
+  close(r.last.total, 24.2e6);
+  close(r.rows[42].total, 23.1e6);
+  s.market.capPriceUsd = .05;
+  close(project(s).last.price, .025);
+  close(project(s, { mode: 'flat' }).last.price, .05);
+  s.saleReference.at = now - 3_600_000;
+  close(project(s).last.price, .05);
+  for (const bad of [targets(0, 33), targets(.1, .001), { salePct: '100' }, { extraPct: '-1' }, { carryPct: '' }]) {
+    assert.equal(typeof project(s, bad), 'string');
+  }
+  s.market.impliedApyPct = 0;
+  assert.equal(typeof project(s), 'string');
+});
 
 test('实际空单优先匹配累计含外推，旧开仓价和浮盈不影响继续持有；超额最多覆盖一窗新增', () => {
   const s = snapshot();

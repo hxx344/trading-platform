@@ -301,6 +301,8 @@ export interface CapYtSettlement {
 
 export interface CapYtSnapshotView {
   generatedAt: number;
+  /** 供逐日卖出情景参考，只含本地历史桶里的公开行情。 */
+  saleReference?: Pick<CapYtExitSample, 'at' | 'capPriceUsd' | 'ytTotal'> | null;
   stale: boolean;
   staleAfterMs: number;
   assetStatus: {

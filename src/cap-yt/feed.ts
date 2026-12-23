@@ -270,7 +270,7 @@ export function createCapYtFeed(options: CapYtFeedOptions = {}): CapYtFeed {
       refPriceUsd,
       priceOk: refPriceFresh,
     });
-    return markImmutableView(buildCapYtSnapshot({
+    const snapshot = buildCapYtSnapshot({
       now: snapshotAt,
       staleAfterMs,
       assetEnabled,
@@ -291,7 +291,9 @@ export function createCapYtFeed(options: CapYtFeedOptions = {}): CapYtFeed {
       sources: collected.sources,
       storage: costMap === null ? { degraded: true, error: '读取成本与底息失败，等待本地库恢复' }
         : manualHedges === null ? { degraded: true, error: '读取手动对冲失败，等待本地库恢复' } : store.status(),
-    }));
+    });
+    snapshot.saleReference = store.saleReference(snapshotAt);
+    return markImmutableView(snapshot);
   }
 
   function snapshotStaticValidUntil(at: number): number | null {

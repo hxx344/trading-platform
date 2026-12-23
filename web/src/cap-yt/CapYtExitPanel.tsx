@@ -8,6 +8,7 @@ import {
   fmtCapQty, fmtDateTime, fmtPct, fmtPriceUsd, fmtSignedUsd, fmtUsd, parseCapYtHistory,
 } from './cap-yt-form.ts';
 import { buildExitPlot, type ExitRow } from './cap-yt-exit-plot.ts';
+import { CapYtSalePanel } from './CapYtSalePanel.tsx';
 
 const layers: readonly PlotLayer[] = [
   { kind: 'line', key: 'scenarioK', color: 'var(--accent)', width: 2.4, active: true, dots: 0.5 },
@@ -76,13 +77,12 @@ export function CapYtExitPanel({ data, ready, now, onExpired }: {
     return extraPct.trim() && costPct.trim() && extra >= 0 && extra <= 100 && cost >= -100 && cost < 100
       ? { extraShare: extra / 100, costRate: cost / 100 } : null;
   }, [extraPct, costPct]);
-  const assessment = ready ? capYtExitWindow(data, now) : '等待重新获取监控数据';
+  const checked = ready ? capYtExitWindow(data, now) : '等待重新获取监控数据';
+  const reason = typeof checked === 'string' ? checked : null;
+  // 同一份快照的数值固定，只有来源有效性会随逐秒时钟改变。
+  const assessment = useMemo(() => checked, [data, reason]);
   const w = typeof assessment === 'string' ? null : assessment;
-  // 与当前快照同生效同过期，逐秒时钟只负责撤下过期结论，不重画整周历史。
-  const current = useMemo(() => {
-    if (typeof assessment === 'string') return null;
-    return assessment.sample;
-  }, [data, !!w]);
+  const current = w?.sample ?? null;
   const result = w && params ? evaluateCapYtExit(w, params) : null;
   const end = data.generatedAt;
   const timing = w && w.days < 1 ? '持有至到期' : '再持有 24 小时';
@@ -91,10 +91,12 @@ export function CapYtExitPanel({ data, ready, now, onExpired }: {
     : result.existingDelta >= 0 ? '不加空可覆盖净衰减'
     : result.scenarioDelta >= 0 ? '补空情景可覆盖净衰减'
     : result.extraNeeded === null ? '全额套保仍不足，关注退出' : '当前情景未覆盖净衰减';
-  return <section className="panel capyt-panel" aria-label="YT 退出评估">
+  return <>
+  <CapYtSalePanel data={data} assessment={assessment} />
+  <section className="panel capyt-panel" aria-label="YT 退出评估">
     <div className="section-head">
       <div className="capyt-head-title-row">
-        <h2>YT 退出评估</h2>
+        <h2>24 小时套保覆盖率</h2>
         <span className={'capyt-badge ' + (!result ? 'info' : result.scenarioDelta >= 0 ? 'ok' : 'warn')}>{title}</span>
       </div>
       <button className="button secondary xs" type="button" aria-expanded={open} onClick={() => setOpen(v => !v)}>
@@ -140,5 +142,6 @@ export function CapYtExitPanel({ data, ready, now, onExpired }: {
     <p className="capyt-footnote">
       相对现在卖出的增量估值，按当前 APY、CAP 价与全网规模滚动测算。未套保新增按零计，净成本 {params ? costPct + '%' : '—'}，不含 YT 卖出滑点及费用。1× 表示持平，不保证最佳卖点。
     </p>
-  </section>;
+  </section>
+  </>;
 }

@@ -37,6 +37,7 @@ export interface CapYtStore extends CapYtAlertPersistence {
   querySamples(fromMs: number, toMs: number): CapYtHistoryPoint[];
   recordExitSample(point: CapYtExitSample): void;
   queryExitSamples(fromMs: number, toMs: number): CapYtExitSample[];
+  saleReference(now: number): Pick<CapYtExitSample, 'at' | 'capPriceUsd' | 'ytTotal'> | null;
   close(): void;
 }
 
@@ -305,6 +306,19 @@ export function createCapYtStore(options: { dir?: string; log?: (line: string) =
         lastError = null;
       } catch (error) {
         lastError = sanitizeCapYtError(error, '写入采样失败');
+      }
+    },
+    saleReference(now) {
+      if (!db || degraded || closed) return null;
+      // 只读跨日的公开行情。以五分钟桶结束时间判断是否已满一天，不依赖新功能的账户历史。
+      try {
+        const row = db.prepare(`SELECT bucket_at AS at, cap_price_usd AS capPriceUsd, yt_total AS ytTotal
+          FROM cap_yt_samples WHERE bucket_at BETWEEN ? AND ? AND cap_price_usd > 0 AND yt_total > 0
+          ORDER BY bucket_at LIMIT 1`).get(now - 7 * 86_400_000, now - 86_400_000 - EXIT_BUCKET_MS);
+        return row ? { at: Number(row.at), capPriceUsd: Number(row.capPriceUsd), ytTotal: Number(row.ytTotal) } : null;
+      } catch (error) {
+        lastError = sanitizeCapYtError(error, '读取卖出情景参考行情失败');
+        return null;
       }
     },
     querySamples(fromMs, toMs) {

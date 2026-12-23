@@ -535,13 +535,14 @@ test('createCapYtStore 持久化、30 条上限、5 分钟分桶与损坏路径�
       assert.equal(samples.length, 1);
       assert.equal(samples[0]!.ytTotal, 11_000_000);
       const day = 86_400_000;
-      assert.equal(store.saleReference(base + day), null, '未满一天的桶不能用作卖出参考');
-      assert.deepEqual(store.saleReference(base + day + 300_000), { at: base, capPriceUsd: .031, ytTotal: 11e6 });
-      assert.equal(store.saleReference(base + 7 * day + 1), null);
+      assert.equal(store.saleReference(base + 2 * day), null, '普通行情自带的旧规模、同桶拼接的价量都不能作卖出参考');
       assert.deepEqual(store.queryExitSamples(base, base + 300_000), [], '旧行情不回填套保历史');
       const exit = { at: base + 80_000, capPriceUsd: .09, ytTotal: 12e6, fullK: 2, existingShare: 0.4 };
       store.recordExitSample(exit);
       store.recordExitSample({ ...exit, at: base + 20_000, existingShare: 1 });
+      assert.equal(store.saleReference(exit.at + day - 1), null, '按采样时刻而非桶起点判断是否够一天');
+      assert.deepEqual(store.saleReference(exit.at + day), { at: exit.at, capPriceUsd: .09, ytTotal: 12e6 });
+      assert.equal(store.saleReference(exit.at + 7 * day + 1), null);
       assert.deepEqual({ ...store.queryExitSamples(base, base + 300_000)[0] }, exit);
       const next = { ...exit, at: base + 90_000, fullK: null, existingShare: 0 };
       store.recordExitSample(next);

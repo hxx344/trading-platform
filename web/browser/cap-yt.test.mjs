@@ -501,6 +501,7 @@ describe('cap-yt browser', { concurrency: 2 }, () => {
     for (const text of ['+$17.00', '-$5.00', '+$48.00', '+$60.00']) await panel.getByText(text, { exact: true }).waitFor();
     const sale = page.getByRole('region', { name: '逐日卖出 YT' });
     await sale.getByText('净收益测算').waitFor();
+    await sale.getByText(/Binance 空单历史净收支 \+\$60.00/).waitFor();
     await sale.getByRole('button', { name: '自定义到期值' }).click();
     await sale.getByLabel('到期 CAP 价格').fill('0.016');
     await sale.getByLabel('到期全网合格 YT').fill('32');
@@ -555,10 +556,13 @@ describe('cap-yt browser', { concurrency: 2 }, () => {
     await page.setViewportSize(viewport);
     await refreshWith('historyMissing');
     await panel.getByText(/历史汇率待核/).waitFor();
+    await sale.getByText('仅比较差额').waitFor();
     assert.equal(await panel.getByText('+$905.10', { exact: true }).count(), 0);
     await panel.getByText('+$60.00', { exact: true }).waitFor();
     await refreshWith('cashMissing');
     await panel.getByText(/等待 Binance 流水/).waitFor();
+    await sale.getByText(/缺少 Binance 空单历史流水/).waitFor();
+    assert.equal(await sale.getByText('最高净收益', { exact: true }).count(), 0);
     await panel.getByText('$500.00', { exact: true }).waitFor();
     assert.equal(await panel.getByText('+$905.10', { exact: true }).count(), 0);
     await refreshWith('stale');

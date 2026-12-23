@@ -63,7 +63,8 @@ function averageShare(q: number, a: number, b: number) {
 export function projectSale(data: CapYtSnapshotView, w: Window, input: SaleInputs) {
   const path = salePath(data, w, input);
   if (typeof path === 'string') return path;
-  const { campaign: c, market: m, position: p, hedge: h, settlement: s, generatedAt: start } = data;
+  const { campaign: c, position: p, hedge: h, settlement: s, generatedAt: start } = data;
+  const m = data.exitMarket ?? data.market;
   const days = (c.maturityAt - start) / DAY;
   const implied = m.impliedApyPct, underlying = m.underlyingApyPct;
   if (!positive(days) || days > 366 || !positive(implied) || !positive(m.ytPriceUsd)
@@ -74,18 +75,21 @@ export function projectSale(data: CapYtSnapshotView, w: Window, input: SaleInput
     return '期限、奖励池或 APY 与有效 YT 报价不匹配，暂停逐日测算。';
   }
   const shorts = h.totalHedgedCap, accrued = p.accruedCap;
-  const completeEntry = shorts === 0 || (positive(h.weightedEntryPriceUsd) && h.positions.length > 0
-    && h.positions.every(v => positive(v.entryPriceUsd)));
+  const completeEntry = shorts === 0 || (h.positions.length > 0 && h.positions.every(v => positive(v.entryPriceUsd))
+    && positive(h.lockedCapValueUsd));
   const missing = [];
   if (!s || s.missingCosts || !Number.isFinite(p.totalCostUsd)) missing.push('YT 投入成本');
   if (!s || s.missingClaims || !Number.isFinite(s.claimedYieldUsd)) missing.push('已领底息');
+  if (s?.cash === null || s?.cashIssue) missing.push('Binance 空单历史流水');
   if (!missing.length && !Number.isFinite(s?.netCostUsd)) missing.push('净投入');
   if (!completeEntry) missing.push('空单开仓价');
   const qty = p.totalOnchainYt;
   const rate = Math.log1p(implied / 100) / 365;
   const ytFactor = (t: number) => -Math.expm1(-rate * t);
   const todayProceeds = qty * m.ytPriceUsd * (1 - path.sale);
-  const todayShort = shorts === 0 ? 0 : completeEntry ? shorts * (h.weightedEntryPriceUsd! - path.price) : null;
+  // lockedCapValueUsd 可能补入缺价空单的市值，须先核实每笔开仓价，不能用已舍入的展示均价反算。
+  const todayShort = shorts === 0 ? 0 : completeEntry ? h.lockedCapValueUsd! - shorts * path.price : null;
+  // 净投入已扣减已领底息及已核实的 Binance 空单净收支，不再叠加历史盈亏。
   const todayNet = missing.length ? null : todayProceeds + accrued * path.price + todayShort! - s!.netCostUsd!;
   const priceAt = (t: number) => t === days ? path.endPrice : path.price + (path.endPrice - path.price) * t / days;
   const sizeAt = (t: number) => t === days ? path.endTotal : path.total + (path.endTotal - path.total) * t / days;

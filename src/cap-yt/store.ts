@@ -310,11 +310,11 @@ export function createCapYtStore(options: { dir?: string; log?: (line: string) =
     },
     saleReference(now) {
       if (!db || degraded || closed) return null;
-      // 只读跨日的公开行情。以五分钟桶结束时间判断是否已满一天，不依赖新功能的账户历史。
+      // 只取同轮通过退出时效校验的公开价量。普通行情桶可能混有不同时刻的字段。
       try {
-        const row = db.prepare(`SELECT bucket_at AS at, cap_price_usd AS capPriceUsd, yt_total AS ytTotal
-          FROM cap_yt_samples WHERE bucket_at BETWEEN ? AND ? AND cap_price_usd > 0 AND yt_total > 0
-          ORDER BY bucket_at LIMIT 1`).get(now - 7 * 86_400_000, now - 86_400_000 - EXIT_BUCKET_MS);
+        const row = db.prepare(`SELECT recorded_at AS at, cap_price AS capPriceUsd, yt_total AS ytTotal
+          FROM cap_yt_exit_samples WHERE recorded_at BETWEEN ? AND ? AND cap_price > 0 AND yt_total > 0
+          ORDER BY bucket_at LIMIT 1`).get(now - 7 * 86_400_000, now - 86_400_000);
         return row ? { at: Number(row.at), capPriceUsd: Number(row.capPriceUsd), ytTotal: Number(row.ytTotal) } : null;
       } catch (error) {
         lastError = sanitizeCapYtError(error, '读取卖出情景参考行情失败');

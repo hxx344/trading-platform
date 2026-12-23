@@ -99,7 +99,7 @@ export const CapYtSalePanel = memo(function CapYtSalePanel({ data, assessment }:
       {field('endPrice', '到期 CAP 价格（USD）')}{field('endMillions', '到期全网合格 YT（百万）')}
     </div> : null}
     {r ? <>
-      {r.missing.length ? <p className="capyt-note">缺少{r.missing.join('、')}，仅展示比现在卖出多得或少得的金额。固定成本不影响日期排序。</p> : null}
+      {r.missing.length ? <p className="capyt-note">缺少 {r.missing.join('、')}，仅展示比现在卖出多得或少得的金额。固定成本不影响日期排序。</p> : null}
       <SalePlot result={r}/>
       <p className="capyt-note-text">
         CAP {fmtPriceUsd(r.path.price)} → {fmtPriceUsd(r.path.endPrice)}，全网合格 YT {fmtCompactNum(r.path.total)} → {fmtCompactNum(r.path.endTotal)}。
@@ -126,8 +126,9 @@ export const CapYtSalePanel = memo(function CapYtSalePanel({ data, assessment }:
       <div className="capyt-form-actions"><button type="button" className="button secondary xs" onClick={() => setInput(defaultSaleInputs)}>恢复默认情景</button></div>
     </div> : null}
     <p className="capyt-footnote">
-      净收益 = YT 卖出净额 + 新增净底息 + 累计 CAP 估值 + 空单盈亏 − 空单成本 − 已扣实收底息的投入。
-      假设保留已累计奖励，CAP 到活动结束领取，按退出日价格估值并模拟平空。未计历史平仓与资金费、此前未领底息、基差及领取前价格变动。
+      净收益 = YT 卖出净额 + 新增净底息 + 累计 CAP 估值 + 空单盈亏 − 未来空单成本 − 净投入。
+      净投入已扣实收底息{data.settlement?.cash ? '和 Binance 空单历史净收支 ' + fmtSignedUsd(data.settlement.cash.netUsd) : ''}，其他平台历史收支未计。
+      假设保留已累计奖励，CAP 到活动结束领取，按退出日价格估值并模拟平空。未计此前未领底息、基差及领取前价格变动。
       最高点仅对当前情景有效。日期为本地时间，同分取最早。
     </p>
   </section>;

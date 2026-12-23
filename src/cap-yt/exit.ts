@@ -5,7 +5,8 @@ export const EXIT_BUCKET_MS = 300_000;
 
 /** 只看从这一刻起持有带来的变化。两条路径相同的已分配奖励、旧空单浮盈不重复入账。 */
 export function capYtExitWindow(data: CapYtSnapshotView, now = data.generatedAt) {
-  const { campaign: c, market: m, position: p, hedge, settlement } = data;
+  const { campaign: c, position: p, hedge, settlement } = data;
+  const m = data.exitMarket ?? data.market;
   const at = data.generatedAt;
   const sources = capYtSourcesAt(data.sources, now, data.staleAfterMs);
   if (now >= c.maturityAt) return 'YT 已到期，停止计算新增收益';

@@ -303,6 +303,8 @@ export interface CapYtSnapshotView {
   generatedAt: number;
   /** 供逐日卖出情景参考，只含本地历史桶里的公开行情。 */
   saleReference?: Pick<CapYtExitSample, 'at' | 'capPriceUsd' | 'ytTotal'> | null;
+  /** 展示精度的单价乘大额数量会改变退出排序。只给退出测算提供同一轮的原始市场值。 */
+  exitMarket?: Pick<CapYtSnapshotView['market'], 'ytPriceUsd' | 'capPriceUsd' | 'impliedApyPct' | 'underlyingApyPct'>;
   stale: boolean;
   staleAfterMs: number;
   assetStatus: {
@@ -1036,6 +1038,11 @@ export function buildCapYtSnapshot(input: BuildCapYtSnapshotInput): CapYtSnapsho
 
   return {
     generatedAt: now,
+    exitMarket: {
+      ytPriceUsd, capPriceUsd,
+      impliedApyPct: impliedApy === null ? null : impliedApy * 100,
+      underlyingApyPct: underlyingApy === null ? null : underlyingApy * 100,
+    },
     stale,
     staleAfterMs,
     assetStatus: {

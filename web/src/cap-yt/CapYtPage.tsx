@@ -903,7 +903,9 @@ export function CapYtPage({ tab, onExpired }: { tab: CapYtTab; onExpired: () => 
     {/* 页签 1：仓位与收益（#/cap-yt） */}
     {tab === 'overview' ? <>
       {wallets.length ? <CapYtSettlementPanel data={display} ready={snapRes.status === 'ready'} /> : null}
-      {wallets.length ? <CapYtExitPanel data={data} now={sourceNow} ready={snapRes.status === 'ready' && !snapRes.resuming} onExpired={onExpired} /> : null}
+      {wallets.length ? <CapYtExitPanel
+        data={display.settlement === data.settlement ? data : { ...data, settlement: display.settlement }}
+        now={sourceNow} ready={snapRes.status === 'ready' && !snapRes.resuming} onExpired={onExpired} /> : null}
       <section className="panel capyt-pulse-strip" aria-label="市场关键指标速览">
         <div className="capyt-pulse-cell">
           <span>$CAP 现价</span>

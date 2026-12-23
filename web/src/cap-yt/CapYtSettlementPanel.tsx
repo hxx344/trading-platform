@@ -1,11 +1,12 @@
 import type { CapYtSnapshotView } from '../../../src/cap-yt/model.ts';
-import { fmtCapQty, fmtIsoShort, fmtPriceUsd, fmtSignedUsd, fmtUsd } from './cap-yt-form.ts';
+import { fmtCapQty, fmtDateTime, fmtIsoShort, fmtPriceUsd, fmtSignedUsd, fmtUsd } from './cap-yt-form.ts';
 
 export function CapYtSettlementPanel({ data, ready }: { data: CapYtSnapshotView; ready: boolean }) {
   const { campaign, hedge, wallets, storage } = data;
   const s = ready ? data.settlement : null;
   const overrides = wallets.filter(w => w.claimedYieldOverrideUsd != null).length;
   const pending = Math.max(0, ...wallets.map(w => w.interestPendingBlocks ?? 0));
+  const finalizedAt = wallets.find(w => w.interestFinalizedAt != null)?.interestFinalizedAt;
   const notes: string[] = [];
   if (s) {
     if (s.missingCosts) notes.push(`${s.missingCosts} 个钱包缺少原始投入`);
@@ -43,6 +44,7 @@ export function CapYtSettlementPanel({ data, ready }: { data: CapYtSnapshotView;
       </dl>
       {notes.length ? <p className="capyt-note"><span className="capyt-badge warn">{notes.join(' · ')}</span></p> : null}
       <p className="capyt-footnote">
+        {finalizedAt != null ? `底息链上已确认至 ${fmtDateTime(finalizedAt)}，之后领取的部分待确认。` : ''}
         按 {fmtIsoShort(campaign.asOf)} 官方分配量平摊净投入。锁定盈亏 = 配对量 ×（空单均价 − 成本价），假设持有至兑付。
         不含小时内外推、剩余 YT 市值、未领息、资金费、交易费和历史平仓盈亏。
       </p>

@@ -12,6 +12,8 @@ const record = (value: unknown): value is Record<string, unknown> => !!value && 
 export interface InterestScan {
   through: number;
   head: number;
+  finalizedBlock: number;
+  finalizedAt: number;
   /** Only a complete scan can report zero. Never serialize this address-keyed map. */
   amounts: ReadonlyMap<string, number> | null;
 }
@@ -26,13 +28,13 @@ function uint(value: unknown): number {
   return Number(value);
 }
 
-export async function interestBlock(rpc: Rpc, height: number | 'latest'): Promise<Block> {
-  const row = await rpc('eth_getBlockByNumber', [height === 'latest' ? height : hex(height), false]);
+export async function interestBlock(rpc: Rpc, height: number | 'latest' | 'finalized'): Promise<Block> {
+  const row = await rpc('eth_getBlockByNumber', [typeof height === 'number' ? hex(height) : height, false]);
   if (!record(row) || typeof row.hash !== 'string' || !WORD.test(row.hash)) {
     throw new Error('底息区块不可用');
   }
   const number = uint(row.number);
-  if (height !== 'latest' && height !== number) throw new Error('底息区块高度无效');
+  if (typeof height === 'number' && height !== number) throw new Error('底息区块高度无效');
   const at = uint(row.timestamp) * 1000;
   if (!Number.isSafeInteger(at) || at <= 0) throw new Error('底息区块时间无效');
   return { number, hash: row.hash.toLowerCase(), at };
@@ -97,7 +99,7 @@ export function createInterestScanner() {
   let span = 10_000;
   let successes = 0;
   const totals = new Map<string, bigint>();
-  return async (rpc: Rpc, addresses: readonly string[], head: number, headAt: number, headHash: string, signal: AbortSignal): Promise<InterestScan> => {
+  return async (rpc: Rpc, addresses: readonly string[], balanceHeight: number, balanceAt: number, balanceHash: string, signal: AbortSignal): Promise<InterestScan> => {
     if (!addresses.length || new Set(addresses).size !== addresses.length || addresses.some(a => !/^0x[a-f0-9]{40}$/.test(a))) {
       throw new Error('底息钱包无效');
     }
@@ -111,11 +113,18 @@ export function createInterestScanner() {
       span = 10_000;
       successes = 0;
     }
-    if (await rpc('eth_chainId', []) !== '0x1' || !Number.isSafeInteger(head) || head <= 0
-      || !Number.isSafeInteger(headAt) || headAt < CAP_YT_CAMPAIGN.startMs) throw new Error('底息链头无效');
-    const tip = await interestBlock(rpc, head);
-    if (tip.at !== headAt || tip.hash !== headHash || (cursor && cursor.number > head)) throw new Error('底息链头不一致');
-    // 同高复用本轮已和余额核对的 tip，避免再次读取时切到另一分叉。
+    if (await rpc('eth_chainId', []) !== '0x1' || !Number.isSafeInteger(balanceHeight) || balanceHeight <= 0
+      || !Number.isSafeInteger(balanceAt)) throw new Error('底息链头无效');
+    // 空日志无法自证所属分支。每个候选节点只回溯至自身已最终确认的块，绝不把未确认尾部写进游标。
+    const balance = await interestBlock(rpc, balanceHeight);
+    if (balance.at !== balanceAt || balance.hash !== balanceHash) throw new Error('底息链头不一致');
+    const tip = await interestBlock(rpc, 'finalized');
+    const { number: head, at: headAt, hash: headHash } = tip;
+    if (head > balanceHeight || headAt > balanceAt || headAt < CAP_YT_CAMPAIGN.startMs
+      || balanceAt - headAt > 30 * 60_000 || (cursor && cursor.number > head)) throw new Error('底息最终确认链头异常或滞后');
+    const canonical = head === balanceHeight ? balance : await interestBlock(rpc, head);
+    if (canonical.hash !== headHash || canonical.at !== headAt) throw new Error('底息最终确认块不一致');
+    // 同高复用已核对的最终确认块，避免再次读取时切到另一分叉。
     if (cursor && (cursor.number === head ? tip : await interestBlock(rpc, cursor.number)).hash !== cursor.hash) {
       // A reorg invalidates all later results, including previously empty ranges.
       totals.clear();
@@ -156,7 +165,7 @@ export function createInterestScanner() {
       }
     }
     return {
-      through: cursor.number, head,
+      through: cursor.number, head: balanceHeight, finalizedBlock: head, finalizedAt: headAt,
       amounts: cursor.number === head && cursor.hash === headHash
         ? new Map(ordered.map((a, i) => [a, Number(totals.get(String(i)) ?? 0n) / 1e18]))
         : null,

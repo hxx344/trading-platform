@@ -15,6 +15,7 @@ const sy = 10n ** 18n;
 function mockChain() {
   const state = {
     fork: 0, ratesMissing: false, invalid: false, limit: false, removed: false,
+    finalized: null as number | null, lastHeight: 0,
     calls: [] as number[], ranges: [] as number[][],
   };
   const hash = (n: number) => word(n + state.fork);
@@ -26,7 +27,8 @@ function mockChain() {
   const rpc = async (method: string, params: unknown[]) => {
     if (method === 'eth_chainId') return '0x1';
     if (method === 'eth_getBlockByNumber') {
-      const n = Number(params[0]);
+      const n = params[0] === 'finalized' ? state.finalized ?? state.lastHeight : Number(params[0]);
+      state.lastHeight = n;
       return { number: hex(n), hash: hash(n), timestamp: hex(blockAt(n) / 1000) };
     }
     if (method === 'eth_call') {
@@ -51,6 +53,42 @@ function mockChain() {
   };
   return { state, rpc };
 }
+
+test('未最终确认的同高分叉不能用空日志推进，最终确认后只补计一次', async () => {
+  const { rpc, state } = mockChain();
+  const scan = createInterestScanner();
+  const signal = new AbortController().signal;
+  let forkReads = 0;
+  const read = (height: number) => scan(async (method, params) => {
+    if (method === 'eth_getLogs' && Number((params[0] as { toBlock: string }).toBlock) > state.finalized!) {
+      forkReads++;
+      return []; // B 分支在 1002 为空，A 实际有 3 SY。未确认前不应请求这一段。
+    }
+    return rpc(method, params);
+  }, [a], height, blockAt(height), word(height), signal);
+  state.finalized = 1001;
+  const first = await read(1002);
+  assert.equal(first.through, 1001);
+  assert.equal(first.finalizedAt, blockAt(1001));
+  assert.equal(first.head, 1002);
+  assert.equal(first.amounts?.get(a), 11);
+  assert.equal((await read(1003)).amounts?.get(a), 11);
+  assert.equal(forkReads, 0);
+  state.finalized = 1002;
+  assert.equal((await read(1004)).amounts?.get(a), 14.6);
+  assert.equal((await read(1005)).amounts?.get(a), 14.6);
+  assert.deepEqual(state.ranges, [[1000, 1001], [1002, 1002]]);
+  state.finalized = 1001;
+  await assert.rejects(read(1006), /最终确认/);
+  state.finalized = 1009;
+  await assert.rejects(read(1006), /最终确认/);
+  await assert.rejects(read(1180), /滞后/);
+  await assert.rejects(scan(async (method, args) => args[0] === 'finalized' ? null : rpc(method, args),
+    [a], 1010, blockAt(1010), word(1010), signal), /区块不可用/);
+  await assert.rejects(scan(async (method, args) => args[0] === 'finalized'
+    ? { number: hex(1008), hash: word(99), timestamp: hex(blockAt(1008) / 1000) } : rpc(method, args),
+    [a], 1010, blockAt(1010), word(1010), signal), /最终确认块不一致/);
+});
 
 test('领取净 SY 按领取块汇率折算，重放去重、同块复用，续扫与换钱包、重组不串账', async () => {
   const { state, rpc } = mockChain();

@@ -761,12 +761,15 @@ export function createCapYtFeed(options: CapYtFeedOptions = {}): CapYtFeed {
       market: nextMarket,
       wallets: nextWallets.map((wallet, i) => {
         const address = evmWallets[i]?.address;
-        const autoClaimedYieldUsd = address && interest?.head === currentBlock && interest.through === currentBlock
+        const autoClaimedYieldUsd = address && interest && interest.head === currentBlock
+          && interest.through === interest.finalizedBlock && interest.finalizedBlock <= currentBlock
+          && blockAt != null && interest.finalizedAt <= blockAt
           ? interest.amounts?.get(address) ?? null : null;
         return {
           ...wallet, autoClaimedYieldUsd,
+          interestFinalizedAt: autoClaimedYieldUsd !== null ? interest?.finalizedAt ?? null : null,
           interestPendingBlocks: interest && address && interestAddresses.includes(address)
-            ? Math.max(0, interest.head - interest.through) : null,
+            ? Math.max(0, interest.finalizedBlock - interest.through) : null,
         };
       }),
       autoHedges,

@@ -487,6 +487,7 @@ export function readTokenCapYtView(view: CapYtSnapshotView): unknown {
       asOf: w.asOf,
       costUsd: w.costUsd,
       claimedYieldUsd: w.claimedYieldUsd,
+      interestFinalizedAt: w.interestFinalizedAt,
       currentValueUsd: w.currentValueUsd,
       expectedYieldUsd: w.expectedYieldUsd,
       expectedRemainingCap: w.expectedRemainingCap,

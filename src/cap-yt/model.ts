@@ -72,6 +72,7 @@ export interface CapYtWalletInput {
   autoClaimedYieldUsd?: number | null;
   claimedYieldOverrideUsd?: number | null;
   interestPendingBlocks?: number | null;
+  interestFinalizedAt?: number | null;
   error: string | null;
 }
 
@@ -91,6 +92,7 @@ export interface CapYtWalletView {
   claimedYieldUsd: number | null;
   claimedYieldOverrideUsd: number | null;
   interestPendingBlocks: number | null;
+  interestFinalizedAt: number | null;
   currentValueUsd: number | null;
   expectedYieldUsd: number | null;
   expectedRemainingCap: number | null;
@@ -703,6 +705,7 @@ export function buildCapYtSnapshot(input: BuildCapYtSnapshotInput): CapYtSnapsho
       claimedYieldUsd: roundNum(claimed, 6),
       claimedYieldOverrideUsd: override,
       interestPendingBlocks: override === null ? w.interestPendingBlocks ?? null : null,
+      interestFinalizedAt: override === null && claimed !== null ? w.interestFinalizedAt ?? null : null,
       currentValueUsd: roundNum(currentValueUsd, 2),
       expectedYieldUsd: roundNum(expectedYieldUsd, 2),
       expectedRemainingCap: roundNum(expectedRemainingCap, 2),

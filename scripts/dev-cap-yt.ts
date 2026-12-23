@@ -54,8 +54,9 @@ if (!values.empty) {
 }
 
 const clients: CapYtClients = {
-  async fetchInterest(addresses, head) {
-    return { head, through: head, amounts: new Map(addresses.map(a => [a, a === W1_ADDR ? 3_500 : 0])) };
+  async fetchInterest(addresses, head, at) {
+    return { head, through: head - 60, finalizedBlock: head - 60, finalizedAt: at - 720_000,
+      amounts: new Map(addresses.map(a => [a, a === W1_ADDR ? 3_500 : 0])) };
   },
   async fetchOnchainYt(addresses) {
     const balances = new Map<string, number | null>();

@@ -203,7 +203,7 @@ export function capYtDisplayAt(data: CapYtSnapshotView, at: number) {
             ? data.wallets.map(w => ({
               ...w,
               ...(pendleExpired ? { currentValueUsd: null, expectedYieldUsd: null } : {}),
-              ...(!rpcOk ? { claimedYieldUsd: w.claimedYieldOverrideUsd ?? null, interestPendingBlocks: null } : {}),
+              ...(!rpcOk ? { claimedYieldUsd: w.claimedYieldOverrideUsd ?? null, interestPendingBlocks: null, interestFinalizedAt: null } : {}),
             }))
             : data.wallets,
         }

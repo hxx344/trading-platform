@@ -56,8 +56,9 @@ async function startCapYtPage(t, size, { empty = false, initialClock = Date.UTC(
       alertNotify: () => true,
       alertSendTest: async text => { sentTests.push(text); },
       clients: {
-        async fetchInterest(addresses, head) {
-          return { head, through: head, amounts: new Map(addresses.map(a => [a, a === W1_ADDR ? 500 : 0])) };
+        async fetchInterest(addresses, head, at) {
+          return { head, through: head - 60, finalizedBlock: head - 60, finalizedAt: at - 720_000,
+            amounts: new Map(addresses.map(a => [a, a === W1_ADDR ? 500 : 0])) };
         },
         async fetchOnchainYt(addresses) {
           const balances = new Map();
@@ -354,6 +355,7 @@ describe('cap-yt browser', { concurrency: 2 }, () => {
       initialClock: Date.UTC(2026, 11, 22),
     });
     const panel = page.getByRole('region', { name: '当前锁定盈亏与 CAP 成本' });
+    await panel.getByText(/底息链上已确认至/).waitFor();
     await panel.getByText('2 个钱包缺少原始投入', { exact: false }).waitFor();
     await panel.getByRole('button', { name: '填写投入与底息' }).click();
     const inputs = page.locator('.capyt-inline-edit');

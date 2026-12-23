@@ -97,7 +97,7 @@ export function mergeTimingsEwma({ staticMap = {}, liveMap = {}, observations = 
 function simulateShardSkew(unitFiles, assignWeights, trueWeights, shardCount) {
   if (!unitFiles.length || shardCount < 2) return 1;
   const trueKnown = unitFiles.map(f => trueWeights[f]).filter(v => typeof v === 'number' && Number.isFinite(v) && v >= 0).sort((a, b) => a - b);
-  const trueFallback = trueKnown.length ? trueKnown[Math.floor(trueKnown.length / 2)] : assignFallback;
+  const trueFallback = trueKnown.length ? trueKnown[Math.floor(trueKnown.length / 2)] : 1;
   const trueWeightOf = f => (typeof trueWeights[f] === 'number' && Number.isFinite(trueWeights[f]) && trueWeights[f] >= 0 ? trueWeights[f] : trueFallback);
 
   const actual = Array.from({ length: shardCount }, (_, i) => shardFiles(unitFiles, assignWeights, i + 1, shardCount)

@@ -435,6 +435,10 @@ test('分片合并、浏览器 3 分片最长优先排序与动态 EWMA 耗时�
   assert.equal(ewma.prunedCount, 1);
   assert.equal(ewma.addedCount, 1);
 
+  const noObservations = { unitFiles: ['a', 'b', 'c'], staticMap: { a: 2, b: 1, c: 1 }, shardCount: 2 };
+  assert.equal(analyzeStaticDrift(noObservations).predictedSkew, 2);
+  assert.equal(analyzeStaticDrift({ ...noObservations, liveMap: { 'web/browser/a.test.mjs': 42 } }).predictedSkew, 2);
+
   const drift = analyzeStaticDrift({
     staticMap: { 'test/a.test.ts': 500, 'test/b.test.ts': 500, 'test/stale.test.ts': 500 },
     liveMap: { 'test/a.test.ts': 10_000, 'test/b.test.ts': 500, 'test/c.test.ts': 10_000, 'test/d.test.ts': 500 },

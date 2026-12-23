@@ -314,6 +314,8 @@ function parseStoredTotp(raw: unknown): StoredTotpConfig {
 }
 
 export interface TotpManagerOptions {
+  /** 仅在验证方式即将更改时调用，常规验证码消费不改变授权。 */
+  beforeFactorChange?: () => void;
   dir: string;
   now?: () => number;
   issuer?: string;
@@ -338,6 +340,7 @@ export interface TotpManager {
 
 export function openTotpManager({
   dir,
+  beforeFactorChange,
   now = Date.now,
   issuer = TOTP_ISSUER,
   accountName = TOTP_DEFAULT_ACCOUNT,
@@ -649,6 +652,7 @@ export function openTotpManager({
           lastAcceptedStep: check.matchedStep,
           recoveryCodes: entries,
         };
+        beforeFactorChange?.();
         writeAtomic(next);
         revision++;
         pending.clear();
@@ -723,6 +727,7 @@ export function openTotpManager({
 
     disable(): { enabled: false } {
       syncFromDisk();
+      beforeFactorChange?.();
       pending.clear();
       try {
         rmSync(filePath, { force: true });
@@ -751,6 +756,7 @@ export function openTotpManager({
         if (stored.secretBase32 !== priorSecret) {
           throw new ContractError(409, 'totp_changed', 'totp.json 在操作期间发生变更，请重试');
         }
+        beforeFactorChange?.();
         writeAtomic({ ...stored, recoveryCodes: entries });
         revision++;
         log('已重新生成 8 枚一次性恢复码（旧恢复码已全部作废）');

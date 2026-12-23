@@ -14,9 +14,22 @@ import { RISK_TTL_MS, STEP_UP_TTL_MS, TRADING_IDLE_MS, TRADING_MODE_MS, UPDATE_T
 import { createUpdateGrants } from './update-grants.ts';
 
 const SETTING_REQUIRE_WITHOUT_2FA = 'step_up_require_without_2fa';
+const UPDATE_FACTOR_EPOCH = 'update_factor_epoch';
 const MAX_ACTIVE_TOKENS = 128;
 const MAX_CONCURRENT_STEP_UP = 4;
 const TOKEN_PATTERN = /^tps_[A-Za-z0-9_-]{43}$/;
+
+/** 在因子文件变更前持久推进标记。即使旧行清理失败，先开启再关闭 2FA 也不能恢复旧授权。 */
+export function advanceUpdateFactorEpoch(db: DatabaseSync, at: number): void {
+  try {
+    db.prepare(`
+      INSERT INTO security_settings (key, value, updated_at) VALUES (?, ?, ?)
+      ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at
+    `).run(UPDATE_FACTOR_EPOCH, randomBytes(16).toString('hex'), at);
+  } catch {
+    throw new ContractError(503, 'update_epoch_failed', '未能撤销原系统更新授权，验证方式未变更，请稍后重试');
+  }
+}
 
 export interface HighRiskRule {
   readonly id: string;
@@ -378,7 +391,8 @@ export function createStepUpManager({
     const factor = totp.authorizationEpoch();
     const setting = selectSetting.get(SETTING_REQUIRE_WITHOUT_2FA);
     if (factor === null || (factor === 'disabled' && setting?.value !== '1')) return null;
-    return digestToken(JSON.stringify([factor, setting?.value, setting?.updated_at]));
+    const generation = selectSetting.get(UPDATE_FACTOR_EPOCH)?.value;
+    return digestToken(JSON.stringify([factor, generation, setting?.value, setting?.updated_at]));
   }, log);
   // 撤销同时使尚在异步核验中的请求失效，迟到结果不得重建授权。
   const pending = new Set<{ sessionId: string }>();

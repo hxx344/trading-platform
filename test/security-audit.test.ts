@@ -1582,6 +1582,17 @@ test('系统更新授权跨正常重启、固定 24 小时、绑定会话和验�
   restart();
   assert.equal(allowed(), false, '旧记录无法清理时，重启也只能恢复当前策略的授权');
   await issue();
+  const again = rt.totp.beginSetup('a');
+  await rt.totp.confirmSetup('a', generateTotp(again.secretBase32, at));
+  rt.database.db.exec("CREATE TRIGGER deny_epoch BEFORE UPDATE ON security_settings BEGIN SELECT RAISE(ABORT, 'fixture'); END");
+  assert.throws(() => rt.totp.disable(), { code: 'update_epoch_failed' });
+  assert.equal(rt.totp.isEnabled(), true, '无法持久撤销时不得提前删除因子文件');
+  rt.database.db.exec('DROP TRIGGER deny_epoch');
+  rt.totp.disable();
+  assert.equal(rt.database.db.prepare('SELECT COUNT(*) AS n FROM update_grants').get()!.n, 1);
+  restart();
+  assert.equal(allowed(), false, '先开启再关闭 2FA，重启后不能复活旧密码授权');
+  await issue();
   rt.bridge.stepUp!.revokeSession('a');
   assert.equal(allowed(), false, '撤销落盘失败也须停止使用已有授权');
 });

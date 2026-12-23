@@ -12,7 +12,7 @@ import { openSecurityDatabase, type SecurityDatabase } from '../security/db.ts';
 import { openTotpManager, type TotpManager } from '../security/totp.ts';
 import { createPersistentLoginThrottle, type PersistentLoginThrottle } from '../security/login-throttle.ts';
 import { createAuditLogStore, type AuditLogStore } from '../security/audit-log.ts';
-import { createStepUpManager, type StepUpManager } from '../security/step-up.ts';
+import { advanceUpdateFactorEpoch, createStepUpManager, type StepUpManager } from '../security/step-up.ts';
 import { createKeyRotationTracker, type DiscoveredKeyMetadata, type KeyRotationTracker } from '../security/key-rotation.ts';
 import { securityHttp } from '../security/http.ts';
 import type { SecurityHttpBridge } from '../security/types.ts';
@@ -195,7 +195,7 @@ export function createSecurityRuntime({
 }: SecurityRuntimeOptions): SecurityRuntime {
   const database = openSecurityDatabase(dir);
   try {
-    const totp = openTotpManager({ dir, now, log });
+    const totp = openTotpManager({ dir, now, log, beforeFactorChange: () => advanceUpdateFactorEpoch(database.db, now()) });
     const throttle = createPersistentLoginThrottle(database.db, { now });
     const audit = createAuditLogStore(database.db, { now });
     const stepUp = createStepUpManager({

@@ -1069,7 +1069,8 @@ test('托管 Binance 统一账户按来源核验，模式更改后不复用原�
       paths.push(path);
       const response = await h.fetch(url, init);
       if (path !== '/sapi/v1/account/apiRestrictions') return response;
-      return Response.json({ ...await response.json(), enableFutures: false, enablePortfolioMarginTrading: true });
+      const permissions = await response.json() as Record<string, unknown>;
+      return Response.json({ ...permissions, enableFutures: false, enablePortfolioMarginTrading: true });
     },
   });
   try {

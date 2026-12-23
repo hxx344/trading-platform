@@ -5,6 +5,10 @@
 - **回滚版本**：`v0.367.0`（提交 `9a7b8016`）
 - **验收环境**：Windows 原生（全程替身与隔离临时 SQLite 库，未触碰真实账户下单、`probes/`、服务器部署或 WSL）
 
+## 合入后补记的逃逸缺陷
+
+原验收未覆盖首腿实成且丢回执、按单边限额跨批执行、调仓误开仓、异步长平仓、交接外仓误认、急停后查撤、全仓保证金增量以及升级残留占用的组合路径。部分旧断言还把空仓调仓和认领外仓当成成功。后续核验与修复见[四腿执行与恢复复核](2026-12-24-exdiv-bitget-koru-recovery.md)，通用经验已补入 L212。原记录保留当时的审核结果。
+
 ## 1. 变更摘要
 
 - 完整移除旧单所 OKX `KORU − 3×EWY` 专页与子模块（22 文件，含 `src/exdiv-arb/okx-koru/*`、`ExDivOkxKoruTab`/`OkxKoruPoolPanel`/`OkxKoruPreviews`、`okx-koru-form`/`use-okx-koru` 与旧测试）；保留 `src/crossex/pair.ts`（`gate-okx-koru-1x`）、`src/exdiv-arb/koru-monitor.ts`、`cross-desk` 与其余既有 `exdiv-arb` 页签。

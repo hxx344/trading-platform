@@ -29,7 +29,7 @@
 | ASTER 配对整体下线（v0.244.0：划转、ADL、拆单、导入与配置兼容、回滚；原说明归档） | [docs/pair-removal.md](pair-removal.md)，归档 [docs/archive/aster-pairs.md](archive/aster-pairs.md)、[docs/archive/aster-unwind.md](archive/aster-unwind.md) |
 | CrossEx 双腿对照与任务提示分级、盘口显示档位、合约价差入口、KORU/EWY 名义组合条件交易与修复、双腿盘口与委托页、跨所全仓通用双腿与 KORU 分时开平仓、九所行情（Deribit、Lighter、Aster、Kraken 只读）及五所执行深度换算、OKX X-Perps 与 Bybit USDC、Hyperliquid 分市场只读行情、Gate 小数张与 Bybit 50 档增量盘口、按金额分批与总量/单批提示、开仓草稿与进度的每腿及合计保证金估算、双边可选 Maker 挂单腿与 RPI 智能默认、自动调仓、专用账户、同 UID 锁、双 FOK、普通 Maker 与 RPI 常驻 WS 挂撤及批内自动追价、Gate 多 KORU 对 Binance 等股空的普通 Maker 买一排位与开仓进度追价、Post-Only 拒单识别、连续触价有界重挂与普通 Maker 私有连接中断后的原号复核及重连、Gate 成交触发 Binance 市价对冲（含参考价回显兼容）、异步核仓、开仓同毫秒中间仓位与跨批迟到推送核验、已结清委托 `open_orders` 滞留识别与有界重试、已结清延迟推送与 WS 空载荷撤单回执兼容、OKX 限价 IOC、REST 核对、冲突委托人工结清与外部全平交接、补对冲、一键平衡与残腿交接 | [docs/crossex.md](crossex.md) |
 | CEX 接针（已下线归档，旧配置与历史库静默兼容；原 `aster-wick` 一并归档） | 归档 [docs/archive/cex-wick.md](archive/cex-wick.md)、[docs/archive/cex-wick-recording.md](archive/cex-wick-recording.md)、[docs/archive/aster-wick.md](archive/aster-wick.md) |
-| 除息套利（A/B/C 自动匹配 CrossEx 专户，TQQQ/SQQQ 同所与跨所净盈亏比、收盘净值配平和飞书提醒；及 Bitget 50× + 对手所 Binance/OKX 跨所 KORU 除息四腿 + 海力士保证金护盾子引擎 `src/exdiv-arb/bitget-koru/*`、凭据池 `exdiv-bitget-koru-accounts.json` v1、独立库 `exdiv-bitget-koru.sqlite` v1、L205 单组配额预留与 `#/exdiv-arb/bitget-koru` 页签） | [docs/exdiv-arb.md](exdiv-arb.md)、[docs/frontend.md](frontend.md) |
+| 除息套利（A/B/C 自动匹配 CrossEx 专户，TQQQ/SQQQ 同所与跨所净盈亏比、收盘净值配平和飞书提醒；及 Bitget 50× + 对手所 Binance/OKX 跨所 KORU 除息四腿 + 海力士保证金护盾子引擎 `src/exdiv-arb/bitget-koru/*`、凭据池 `exdiv-bitget-koru-accounts.json` v1、独立库 `exdiv-bitget-koru.sqlite` v1、L205 单组配额预留与续期、旧 OKX 账本隔离及 `#/exdiv-arb/bitget-koru` 页签） | [docs/exdiv-arb.md](exdiv-arb.md)、[docs/frontend.md](frontend.md) |
 | 原油双腿 | [docs/oil.md](oil.md) |
 | 海力士双腿交易 | [docs/hynix.md](hynix.md) |
 | 金油双腿交易（XAU 对 CL / BZ） | [docs/goldoil.md](goldoil.md) |
@@ -71,6 +71,7 @@
 | 改动涉及 | 条目 |
 | --- | --- |
 | 下单、平仓、对冲、执行状态机 | L039 L054 L084 L091 L092 L093 L095 L100 L110 L212 |
+| Bitget 四腿分批、外仓识别、急停查撤与旧 OKX 账本隔离 | L039 L054 L084 L089 L093 L205 L207 L212 L233 L234 |
 | 调度、轮询、恢复、页面读写竞争与空闲 WAL 检查点 | L049 L089 L091 L202 |
 | 撤单、改挂和订单链路延时统计 | L203 |
 | 行情、盘口新鲜度、价差保护、链上与交易所数量步长、同所 REST 与 WS 数量换算 | L100 L208 |

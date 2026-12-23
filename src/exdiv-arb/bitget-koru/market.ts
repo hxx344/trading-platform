@@ -108,7 +108,9 @@ function pow10(exp: number): string {
   return exp >= 0 ? `1${'0'.repeat(exp)}` : `0.${'0'.repeat(-exp - 1)}1`;
 }
 
-function normalizeOkxTiers(rawRows: unknown[]): LeverageTier[] {
+function normalizeOkxTiers(rawRows: unknown[], contractMultiplier = '1'): LeverageTier[] {
+  const multNum = Number(contractMultiplier);
+  if (!Number.isFinite(multNum) || multNum <= 0) return [];
   const tiers: LeverageTier[] = [];
   for (const item of rawRows) {
     if (!isRecord(item)) continue;
@@ -119,13 +121,25 @@ function normalizeOkxTiers(rawRows: unknown[]): LeverageTier[] {
     if (maxLever === null || maxLever <= 0 || mmr === null || mmr <= 0) continue;
     tiers.push({
       maxNotionalUsd: null,
-      maxShares: maxSz !== null && maxSz > 0 ? maxSz : null,
+      maxShares: maxSz !== null && maxSz > 0 ? maxSz * multNum : null,
       maxLeverage: maxLever,
       imr: imr !== null && imr > 0 ? imr : 1 / maxLever,
       mmr,
     });
   }
   return tiers.sort((a, b) => (a.maxShares ?? Infinity) - (b.maxShares ?? Infinity));
+}
+
+function requiredPositiveDecimal(raw: unknown, label: string): string {
+  if (raw === undefined || raw === null) throw new ShapeError(`缺少${label}`);
+  const text = String(raw).trim();
+  if (!text) throw new ShapeError(`缺少${label}`);
+  return amount(text, label, 'positive');
+}
+
+function parseOptionalIntervalHours(raw: unknown): number | null {
+  const h = optionalNum(raw);
+  return h !== null && h >= 1 && h <= 24 ? h : null;
 }
 
 function normalizeBitgetTiers(rawRows: unknown[]): LeverageTier[] {
@@ -186,24 +200,27 @@ export function createBitgetKoruMarket(options: BitgetKoruMarketOptions = {}): B
 
       const contracts = list(assertBgOk(contractsRes, '合约目录'), '合约目录', 5_000);
       const specRow = contracts.find(item => isRecord(item) && item.symbol === symbol);
-      if (isRecord(specRow)) {
-        const pricePlace = Number(specRow.pricePlace ?? 2);
-        const endStep = String(specRow.priceEndStep ?? '1');
-        const tickSize = /^\d+$/.test(endStep) && Number.isInteger(pricePlace) && pricePlace >= 0 && pricePlace <= 18
-          ? mul(endStep, pow10(-pricePlace))
-          : '0.01';
-        leg.spec = {
-          venue: 'bitget',
-          symbol,
-          venueSymbol: symbol,
-          tickSize,
-          quantityStep: String(specRow.sizeMultiplier ?? '0.01'),
-          minQuantity: String(specRow.minTradeNum ?? '0.01'),
-          maxQuantity: String(specRow.maxOrderQty ?? '100000'),
-          contractMultiplier: '1',
-          minNotionalUsd: String(specRow.minTradeUSDT ?? '5'),
-        };
+      if (!isRecord(specRow)) {
+        throw new Error(`Bitget 合约目录缺少 ${symbol} 规格`);
       }
+      const pricePlace = Number(specRow.pricePlace);
+      const endStep = String(specRow.priceEndStep ?? '').trim();
+      if (!/^\d+$/.test(endStep) || !Number.isInteger(pricePlace) || pricePlace < 0 || pricePlace > 18) {
+        throw new Error(`Bitget ${symbol} tickSize 规格无效`);
+      }
+      const tickSize = mul(endStep, pow10(-pricePlace));
+      amount(tickSize, 'tickSize', 'positive');
+      leg.spec = {
+        venue: 'bitget',
+        symbol,
+        venueSymbol: symbol,
+        tickSize,
+        quantityStep: requiredPositiveDecimal(specRow.sizeMultiplier, 'sizeMultiplier'),
+        minQuantity: requiredPositiveDecimal(specRow.minTradeNum, 'minTradeNum'),
+        maxQuantity: requiredPositiveDecimal(specRow.maxOrderQty, 'maxOrderQty'),
+        contractMultiplier: '1',
+        minNotionalUsd: requiredPositiveDecimal(specRow.minTradeUSDT, 'minTradeUSDT'),
+      };
 
       const depth = record(assertBgOk(depthRes, '盘口'), 'Bitget 盘口');
       leg.bids = parseLevels(depth.bids, 'bids');
@@ -225,7 +242,7 @@ export function createBitgetKoruMarket(options: BitgetKoruMarketOptions = {}): B
       const fundRaw = assertBgOk(fundingRes, '资金费率');
       const fund = Array.isArray(fundRaw) ? record(fundRaw[0], '资金费率') : record(fundRaw, '资金费率');
       leg.fundingRate = optionalNum(fund.fundingRate ?? ticker.fundingRate);
-      leg.fundingIntervalHours = optionalNum(fund.fundingRateInterval) ?? 8;
+      leg.fundingIntervalHours = parseOptionalIntervalHours(fund.fundingRateInterval);
       leg.nextFundingTime = optionalMillis(fund.nextUpdate, '下次结算时间');
 
       if (tierRes) {
@@ -261,22 +278,23 @@ export function createBitgetKoruMarket(options: BitgetKoruMarketOptions = {}): B
         throw new Error(`Binance exchangeInfo 读取失败（HTTP ${infoRes.status}）`);
       }
       const symRow = infoRes.data.symbols.find(item => isRecord(item) && item.symbol === symbol);
-      if (isRecord(symRow) && Array.isArray(symRow.filters)) {
-        const priceFilter = symRow.filters.find(f => isRecord(f) && f.filterType === 'PRICE_FILTER') as Record<string, unknown> | undefined;
-        const lotFilter = symRow.filters.find(f => isRecord(f) && f.filterType === 'LOT_SIZE') as Record<string, unknown> | undefined;
-        const minNotionalFilter = symRow.filters.find(f => isRecord(f) && (f.filterType === 'MIN_NOTIONAL' || f.filterType === 'NOTIONAL')) as Record<string, unknown> | undefined;
-        leg.spec = {
-          venue: 'binance',
-          symbol,
-          venueSymbol: symbol,
-          tickSize: String(priceFilter?.tickSize ?? '0.01'),
-          quantityStep: String(lotFilter?.stepSize ?? '0.01'),
-          minQuantity: String(lotFilter?.minQty ?? '0.01'),
-          maxQuantity: String(lotFilter?.maxQty ?? '100000'),
-          contractMultiplier: '1',
-          minNotionalUsd: String(minNotionalFilter?.notional ?? minNotionalFilter?.minNotional ?? '5'),
-        };
+      if (!isRecord(symRow) || !Array.isArray(symRow.filters)) {
+        throw new Error(`Binance exchangeInfo 缺少 ${symbol} 规格`);
       }
+      const priceFilter = symRow.filters.find(f => isRecord(f) && f.filterType === 'PRICE_FILTER') as Record<string, unknown> | undefined;
+      const lotFilter = symRow.filters.find(f => isRecord(f) && f.filterType === 'LOT_SIZE') as Record<string, unknown> | undefined;
+      const minNotionalFilter = symRow.filters.find(f => isRecord(f) && (f.filterType === 'MIN_NOTIONAL' || f.filterType === 'NOTIONAL')) as Record<string, unknown> | undefined;
+      leg.spec = {
+        venue: 'binance',
+        symbol,
+        venueSymbol: symbol,
+        tickSize: requiredPositiveDecimal(priceFilter?.tickSize, 'tickSize'),
+        quantityStep: requiredPositiveDecimal(lotFilter?.stepSize, 'stepSize'),
+        minQuantity: requiredPositiveDecimal(lotFilter?.minQty, 'minQty'),
+        maxQuantity: requiredPositiveDecimal(lotFilter?.maxQty, 'maxQty'),
+        contractMultiplier: '1',
+        minNotionalUsd: requiredPositiveDecimal(minNotionalFilter?.notional ?? minNotionalFilter?.minNotional, 'minNotional'),
+      };
 
       if (depthRes.status !== 200 || !isRecord(depthRes.data)) {
         throw new Error(`Binance depth 读取失败（HTTP ${depthRes.status}）`);
@@ -299,11 +317,10 @@ export function createBitgetKoruMarket(options: BitgetKoruMarketOptions = {}): B
       leg.indexPrice = premRes.data.indexPrice !== undefined ? String(premRes.data.indexPrice) : leg.markPrice;
       leg.fundingRate = optionalNum(premRes.data.lastFundingRate);
       leg.nextFundingTime = optionalMillis(premRes.data.nextFundingTime, '下次结算时间');
-      let intervalHours = 8;
+      let intervalHours: number | null = null;
       if (fundInfoRes && fundInfoRes.status === 200 && Array.isArray(fundInfoRes.data)) {
         const fi = fundInfoRes.data.find(item => isRecord(item) && item.symbol === symbol);
-        const h = isRecord(fi) ? optionalNum(fi.fundingIntervalHours) : null;
-        if (h !== null && h > 0 && h <= 24) intervalHours = h;
+        intervalHours = isRecord(fi) ? parseOptionalIntervalHours(fi.fundingIntervalHours) : null;
       }
       leg.fundingIntervalHours = intervalHours;
       // Binance 公开端无 leverageBracket（须私有签名读取），保留 fallback 并由引擎用私有刷新覆盖
@@ -339,28 +356,33 @@ export function createBitgetKoruMarket(options: BitgetKoruMarketOptions = {}): B
       };
 
       const instRows = assertOkxOk(instRes, 'instruments');
-      if (instRows.length > 0 && isRecord(instRows[0])) {
-        const row = instRows[0];
-        const ctVal = String(row.ctVal ?? '1');
-        const ctMult = String(row.ctMult ?? '1');
-        const spec: ContractRule = {
-          venue: 'okx',
-          symbol,
-          venueSymbol: instId,
-          tickSize: String(row.tickSz ?? '0.01'),
-          quantityStep: String(row.lotSz ?? '0.01'),
-          minQuantity: String(row.minSz ?? '0.01'),
-          maxQuantity: String(row.maxLmtSz ?? '100000'),
-          contractMultiplier: mul(ctVal, ctMult),
-          minNotionalUsd: '5',
-        };
-        leg.spec = spec;
+      if (instRows.length === 0 || !isRecord(instRows[0])) {
+        throw new Error(`OKX instruments 缺少 ${instId} 规格`);
       }
+      const row = instRows[0];
+      const ctVal = requiredPositiveDecimal(row.ctVal, 'OKX ctVal');
+      const ctMult = requiredPositiveDecimal(row.ctMult, 'OKX ctMult');
+      const contractMultiplier = amount(mul(ctVal, ctMult), 'OKX 合约乘数', 'positive');
+      const lotSz = requiredPositiveDecimal(row.lotSz, 'OKX lotSz');
+      const minSz = requiredPositiveDecimal(row.minSz, 'OKX minSz');
+      const maxLmtSz = requiredPositiveDecimal(row.maxLmtSz, 'OKX maxLmtSz');
+      const spec: ContractRule = {
+        venue: 'okx',
+        symbol,
+        venueSymbol: instId,
+        tickSize: requiredPositiveDecimal(row.tickSz, 'OKX tickSz'),
+        quantityStep: amount(mul(lotSz, contractMultiplier), 'OKX 股数步长', 'positive'),
+        minQuantity: amount(mul(minSz, contractMultiplier), 'OKX 最小股数', 'positive'),
+        maxQuantity: amount(mul(maxLmtSz, contractMultiplier), 'OKX 最大股数', 'positive'),
+        contractMultiplier,
+        minNotionalUsd: '5',
+      };
+      leg.spec = spec;
 
       const bookRows = assertOkxOk(bookRes, 'books');
       const book = record(bookRows[0], 'OKX 盘口');
-      leg.bids = parseLevels(book.bids, 'bids');
-      leg.asks = parseLevels(book.asks, 'asks');
+      leg.bids = parseLevels(book.bids, 'bids').map(lvl => ({ price: lvl.price, size: mul(lvl.size, contractMultiplier) }));
+      leg.asks = parseLevels(book.asks, 'asks').map(lvl => ({ price: lvl.price, size: mul(lvl.size, contractMultiplier) }));
       leg.bestBid = leg.bids[0]!.price;
       leg.bestAsk = leg.asks[0]!.price;
       const ms = midAndSpread(leg.bestBid, leg.bestAsk);
@@ -385,9 +407,9 @@ export function createBitgetKoruMarket(options: BitgetKoruMarketOptions = {}): B
         leg.nextFundingTime = nft ?? ft;
         if (ft !== null && nft !== null && nft > ft) {
           const hrs = Math.round((nft - ft) / 3_600_000);
-          leg.fundingIntervalHours = hrs >= 1 && hrs <= 24 ? hrs : 8;
+          leg.fundingIntervalHours = hrs >= 1 && hrs <= 24 ? hrs : null;
         } else {
-          leg.fundingIntervalHours = 8;
+          leg.fundingIntervalHours = null;
         }
       }
 
@@ -395,7 +417,7 @@ export function createBitgetKoruMarket(options: BitgetKoruMarketOptions = {}): B
       if (tierRes) {
         const body = isRecord(tierRes.data) ? tierRes.data : null;
         if (tierRes.status === 200 && body?.code === '0' && Array.isArray(body.data)) {
-          const parsed = normalizeOkxTiers(body.data);
+          const parsed = normalizeOkxTiers(body.data, contractMultiplier);
           if (parsed.length > 0) {
             leg.tiers = parsed;
             tierSource = 'venue';

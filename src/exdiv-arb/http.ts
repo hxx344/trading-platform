@@ -114,7 +114,7 @@ export function exdivArbTradeRequests(
     ],
     async read({ operation, requestId }, { subject }) {
       const rec = operation.startsWith('bg-')
-        ? (bitgetKoru ? await bitgetKoru.tradeRequest(operation, requestId) : undefined)
+        ? (bitgetKoru ? await bitgetKoru.tradeRequest(operation, requestId, subject) : undefined)
         : (engine ? engine.tradeRequest(requestId, subject) : undefined);
       if (rec === undefined) return { state: 'unavailable' };
       if (!rec || rec.operation !== operation) return { state: 'unknown' };

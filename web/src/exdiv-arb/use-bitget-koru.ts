@@ -1,6 +1,6 @@
 // Bitget 50× 跨所四腿 + 海力士保证金护盾前端状态与操作 Hook。
 // 仅在 #/exdiv-arb/bitget-koru 页签挂载时轮询 GET /api/exdiv-arb/bitget-koru/state（4000ms）。
-// 全部明文密钥仅保存在组件内存，提交成功、取消/清零、卸载及 pagehide 时立即清空，绝不写入 storage/URL。
+// 全部明文密钥仅保存在组件内存，提交成功、取消/清零、切换来源、卸载及 pagehide 时立即清空，绝不写入 storage/URL。
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { api, ApiError, writeTradeRequest } from '../api.ts';
 import { useDialogGuard } from '../AppDialog.tsx';
@@ -11,7 +11,11 @@ import { StepUpCancelledError, StepUpUnavailableError } from '../shared/step-up-
 import { useLiveResource } from '../use-live-resource.ts';
 import {
   ACTION_LABELS,
+  buildConfirmTermsPayload,
+  buildExecutePayload,
+  buildSaveTermsPayload,
   configToDraft,
+  DEFAULT_FEES,
   DEFAULT_HYNIX_RATIO,
   DEFAULT_LAG_DROP_PCT,
   DEFAULT_MIN_BITGET_LAG_BUFFER_PCT,
@@ -23,6 +27,8 @@ import {
   isConfigDraftDirty,
   isDividendTermsContentChanged,
   JOB_STATUS_LABELS,
+  KORU_SYMBOL,
+  legReferencePrice,
   parseConfigDraft,
   validateBinanceAccountInput,
   validateBitgetAccountInput,
@@ -32,6 +38,8 @@ import {
   validateOkxUpdateInput,
   validateOpenInput,
   validateRepairInput,
+  type BinanceAccountMode,
+  type BitgetKoruAccountSource,
   type BitgetKoruCapitalPlan,
   type BitgetKoruConfig,
   type BitgetKoruConfigDraft,
@@ -52,7 +60,10 @@ import type { ExDivBanner } from './shared.tsx';
 const POLL_MS = 4_000;
 const BASE = '/api/exdiv-arb/bitget-koru';
 
-export type LocalBitgetPreview = BitgetKoruPreview & { localExpiresAt: number };
+export type LocalBitgetPreview = BitgetKoruPreview & {
+  localExpiresAt: number;
+  requestParams: Record<string, unknown>;
+};
 
 export function useBitgetKoru(onExpired: () => void, enabled = true) {
   const { confirm, isAlive } = useDialogGuard();
@@ -99,17 +110,17 @@ export function useBitgetKoru(onExpired: () => void, enabled = true) {
   const [bitgetPassphrase, setBitgetPassphrase] = useState('');
 
   const [binanceLabel, setBinanceLabel] = useState('Binance 对手号');
-  const [binanceAccountMode, setBinanceAccountMode] = useState<'standard' | 'portfolio-margin'>('standard');
+  const [binanceAccountMode, setBinanceAccountMode] = useState<BinanceAccountMode>('standard');
   const [binanceApiKey, setBinanceApiKey] = useState('');
   const [binanceApiSecret, setBinanceApiSecret] = useState('');
 
-  const [okxAddKind, setOkxAddKind] = useState<'dedicated' | 'native' | 'oil'>('dedicated');
+  const [okxAddSource, setOkxAddSourceState] = useState<BitgetKoruAccountSource>('dedicated');
   const [okxAddLabel, setOkxAddLabel] = useState('');
   const [okxAddApiKey, setOkxAddApiKey] = useState('');
   const [okxAddApiSecret, setOkxAddApiSecret] = useState('');
   const [okxAddPassphrase, setOkxAddPassphrase] = useState('');
-  const [okxAddMaxKoruShares, setOkxAddMaxKoruShares] = useState('');
-  const [okxAddMaxHynixUsd, setOkxAddMaxHynixUsd] = useState('');
+  const [okxAddMaxKoruSharesOverride, setOkxAddMaxKoruSharesOverride] = useState('');
+  const [okxAddMaxHynixUsdOverride, setOkxAddMaxHynixUsdOverride] = useState('');
 
   const [okxRotateApiKey, setOkxRotateApiKey] = useState('');
   const [okxRotateApiSecret, setOkxRotateApiSecret] = useState('');
@@ -145,6 +156,11 @@ export function useBitgetKoru(onExpired: () => void, enabled = true) {
     clearOkxRotateSecrets();
   }, [clearBitgetSecrets, clearBinanceSecrets, clearOkxAddSecrets, clearOkxRotateSecrets]);
 
+  const setOkxAddSource = useCallback((next: BitgetKoruAccountSource) => {
+    setOkxAddSourceState(next);
+    if (next !== 'dedicated') clearOkxAddSecrets();
+  }, [clearOkxAddSecrets]);
+
   useEffect(() => {
     const onPageHide = () => clearAllSecrets();
     window.addEventListener('pagehide', onPageHide);
@@ -154,11 +170,12 @@ export function useBitgetKoru(onExpired: () => void, enabled = true) {
     };
   }, [clearAllSecrets]);
 
-  // 配置与派息条款草稿
+  // 配置与派息条款草稿（两步确认：编辑 -> 保存条款 confirmed:false -> 核实并确认派息条款）
   const [configDraft, setConfigDraft] = useState<BitgetKoruConfigDraft | null>(null);
   const configDraftRef = useRef<BitgetKoruConfigDraft | null>(null);
   configDraftRef.current = configDraft;
   const [configDirty, setConfigDirty] = useState(false);
+  const [termsAckChecked, setTermsAckChecked] = useState(false);
 
   // 交互式本金试算器输入
   const [calcCapitalUsd, setCalcCapitalUsd] = useState('60000');
@@ -167,8 +184,8 @@ export function useBitgetKoru(onExpired: () => void, enabled = true) {
   const [calcSplitMode, setCalcSplitMode] = useState<HynixSplitMode>('split_50_50');
   const calcInitRef = useRef(false);
 
-  // 操作表单
-  const [openForm, setOpenForm] = useState<OpenActionInput>({
+  // 操作表单与预览（任一表单改动立即清对应预览）
+  const [openForm, setOpenFormState] = useState<OpenActionInput>({
     targetKoruUsd: '20000',
     sliceUsd: '5000',
     counterVenue: 'binance',
@@ -178,7 +195,7 @@ export function useBitgetKoru(onExpired: () => void, enabled = true) {
   });
   const openInitRef = useRef(false);
 
-  const [closeForm, setCloseForm] = useState<CloseActionInput>({
+  const [closeForm, setCloseFormState] = useState<CloseActionInput>({
     mode: 'full',
     ratioPct: '50',
     closeKoruUsd: '',
@@ -186,9 +203,9 @@ export function useBitgetKoru(onExpired: () => void, enabled = true) {
     targetAccountId: '',
   });
 
-  const [rebalanceAccountId, setRebalanceAccountId] = useState('');
-  const [repairMode, setRepairMode] = useState<RepairMode>('reduce_residual');
-  const [repairAccountId, setRepairAccountId] = useState('');
+  const [rebalanceAccountId, setRebalanceAccountIdState] = useState('');
+  const [repairMode, setRepairModeState] = useState<RepairMode>('reduce_residual');
+  const [repairAccountId, setRepairAccountIdState] = useState('');
   const [handoffMode, setHandoffMode] = useState<HandoffMode>('flat_confirm');
   const [handoffAccountId, setHandoffAccountId] = useState('');
   const [handoffNote, setHandoffNote] = useState('');
@@ -203,6 +220,31 @@ export function useBitgetKoru(onExpired: () => void, enabled = true) {
     setOpenPreview(null);
     setClosePreview(null);
     setRebalancePreview(null);
+    setRepairPreview(null);
+  }, []);
+
+  const setOpenForm = useCallback((updater: OpenActionInput | ((prev: OpenActionInput) => OpenActionInput)) => {
+    setOpenFormState(updater);
+    setOpenPreview(null);
+  }, []);
+
+  const setCloseForm = useCallback((updater: CloseActionInput | ((prev: CloseActionInput) => CloseActionInput)) => {
+    setCloseFormState(updater);
+    setClosePreview(null);
+  }, []);
+
+  const setRebalanceAccountId = useCallback((next: string) => {
+    setRebalanceAccountIdState(next);
+    setRebalancePreview(null);
+  }, []);
+
+  const setRepairMode = useCallback((next: RepairMode) => {
+    setRepairModeState(next);
+    setRepairPreview(null);
+  }, []);
+
+  const setRepairAccountId = useCallback((next: string) => {
+    setRepairAccountIdState(next);
     setRepairPreview(null);
   }, []);
 
@@ -225,14 +267,14 @@ export function useBitgetKoru(onExpired: () => void, enabled = true) {
     }
     if (!openInitRef.current) {
       openInitRef.current = true;
-      setOpenForm(prev => ({
+      setOpenFormState(prev => ({
         ...prev,
         sliceUsd: String(cfg.defaultSliceUsd ?? 5_000),
         counterVenue: cfg.counterVenue ?? 'binance',
         hynixRatio: String(cfg.hynixRatio ?? DEFAULT_HYNIX_RATIO),
         hynixSplitMode: cfg.hynixSplitMode ?? 'split_50_50',
       }));
-      setCloseForm(prev => ({
+      setCloseFormState(prev => ({
         ...prev,
         sliceUsd: String(cfg.defaultSliceUsd ?? 5_000),
       }));
@@ -240,55 +282,57 @@ export function useBitgetKoru(onExpired: () => void, enabled = true) {
   }, [state?.config, configDraft, configDirty]);
 
   const updateConfigDraft = useCallback((updater: (prev: BitgetKoruConfigDraft) => BitgetKoruConfigDraft) => {
+    clearPreviews();
     setConfigDraft(prev => {
       if (!prev) return prev;
       const next = updater(prev);
       configDraftRef.current = next;
       const serverCfg = stateRef.current?.config;
+      const dirty = serverCfg ? isConfigDraftDirty(next, serverCfg) : true;
+      setConfigDirty(dirty);
+      return next;
+    });
+  }, [clearPreviews]);
+
+  // 编辑任一条款字段时清除 confirmed 与二次核实勾选（强制两步：先保存条款 -> 再核实并确认）
+  const updateDividendTermsDraft = useCallback((updater: (prev: DividendTermsDraft) => DividendTermsDraft) => {
+    clearPreviews();
+    setTermsAckChecked(false);
+    setConfigDraft(prev => {
+      if (!prev) return prev;
+      const nextTerms = { ...updater(prev.dividendTerms), confirmed: false };
+      const next = { ...prev, dividendTerms: nextTerms };
+      configDraftRef.current = next;
+      const serverCfg = stateRef.current?.config;
       setConfigDirty(serverCfg ? isConfigDraftDirty(next, serverCfg) : true);
       return next;
     });
-  }, []);
-
-  // 编辑任意条款内容字段时强制取消旧确认勾选
-  const updateDividendTermsDraft = useCallback((updater: (prev: DividendTermsDraft) => DividendTermsDraft) => {
-    updateConfigDraft(prev => {
-      const nextTerms = updater(prev.dividendTerms);
-      const serverTerms = stateRef.current?.config.dividendTerms;
-      const onlyConfirmToggled =
-        nextTerms.confirmed !== prev.dividendTerms.confirmed
-        && nextTerms.inQueue === prev.dividendTerms.inQueue
-        && nextTerms.snapshotAt === prev.dividendTerms.snapshotAt
-        && nextTerms.basis === prev.dividendTerms.basis
-        && nextTerms.expectedDividendRatePct === prev.dividendTerms.expectedDividendRatePct
-        && nextTerms.expectedDividendUsdPerShare === prev.dividendTerms.expectedDividendUsdPerShare
-        && nextTerms.reduceOnlyWindowActive === prev.dividendTerms.reduceOnlyWindowActive
-        && nextTerms.reduceOnlyStartAt === prev.dividendTerms.reduceOnlyStartAt
-        && nextTerms.reduceOnlyEndAt === prev.dividendTerms.reduceOnlyEndAt
-        && nextTerms.note === prev.dividendTerms.note;
-      const finalTerms = !onlyConfirmToggled && serverTerms && isDividendTermsContentChanged(nextTerms, serverTerms)
-        ? { ...nextTerms, confirmed: false }
-        : !onlyConfirmToggled && nextTerms.confirmed !== false
-          ? { ...nextTerms, confirmed: false }
-          : nextTerms;
-      return { ...prev, dividendTerms: finalTerms };
-    });
-  }, [updateConfigDraft]);
+  }, [clearPreviews]);
 
   const reloadLatestConfig = useCallback(() => {
     const cfg = stateRef.current?.config;
     if (!cfg) return;
     setConfigDraft(configToDraft(cfg));
     setConfigDirty(false);
+    setTermsAckChecked(false);
     clearPreviews();
   }, [clearPreviews]);
 
+  const termsContentDirty = useMemo(() => {
+    if (!state?.config.dividendTerms || !configDraft?.dividendTerms) return false;
+    return isDividendTermsContentChanged(configDraft.dividendTerms, state.config.dividendTerms);
+  }, [state?.config.dividendTerms, configDraft?.dividendTerms]);
+
   const termsGate = useMemo(
-    () => dividendTermsGateStatus(state?.config.dividendTerms, configDraft?.dividendTerms),
-    [state?.config.dividendTerms, configDraft?.dividendTerms],
+    () => dividendTermsGateStatus(
+      state?.config.dividendTerms,
+      configDraft?.dividendTerms,
+      Boolean(state?.risk.reduceOnlyWindowActive),
+    ),
+    [state?.config.dividendTerms, configDraft?.dividendTerms, state?.risk.reduceOnlyWindowActive],
   );
 
-  // 动态资金配比与 ROI 试算（与服务端已保存配置完全一致时优先展示服务端 capitalPlan）
+  // 动态资金配比与 ROI 试算（与服务端已保存配置一致时优先展示服务端 capitalPlan）
   const activeCapitalPlan: BitgetKoruCapitalPlan = useMemo(() => {
     const cfg = state?.config;
     const inputCap = finiteNum(calcCapitalUsd) ?? cfg?.totalCapitalUsd ?? 60_000;
@@ -303,8 +347,8 @@ export function useBitgetKoru(onExpired: () => void, enabled = true) {
     );
     if (matchesServer && state?.capitalPlan) return state.capitalPlan;
 
-    const koruLeg = state?.market?.legs.find(l => l.symbol.toUpperCase().includes('KORU'));
-    const koruPx = finiteNum(koruLeg?.indexPrice) ?? finiteNum(koruLeg?.mid) ?? undefined;
+    const koruLeg = state?.market.legs.find(l => l.symbol === KORU_SYMBOL);
+    const koruPx = legReferencePrice(koruLeg) ?? undefined;
     return estimateCapitalPlan({
       totalCapitalUsd: inputCap,
       counterVenue: calcVenue,
@@ -312,19 +356,12 @@ export function useBitgetKoru(onExpired: () => void, enabled = true) {
       hynixSplitMode: calcSplitMode,
       minBitgetLagBufferPct: cfg?.minBitgetLagBufferPct ?? DEFAULT_MIN_BITGET_LAG_BUFFER_PCT,
       lagDropPct: cfg?.lagDropPct ?? DEFAULT_LAG_DROP_PCT,
-      expectedDividendRatePct: cfg?.dividendTerms.expectedDividendRatePct ?? 2.5,
+      expectedDividendPct: cfg?.dividendTerms.expectedDividendPct ?? 0,
       koruPriceUsd: koruPx,
-      fees: cfg?.fees ?? {
-        bitgetMakerBps: 2,
-        bitgetTakerBps: 6,
-        binanceMakerBps: 0,
-        binanceTakerBps: 5,
-        okxMakerBps: 2,
-        okxTakerBps: 5,
-      },
+      fees: cfg?.fees ?? { ...DEFAULT_FEES },
       caps: cfg?.caps ?? { ...DEFAULT_SWEET_SPOT_CAPS },
     });
-  }, [state?.capitalPlan, state?.config, state?.market?.legs, calcCapitalUsd, calcVenue, calcHynixRatio, calcSplitMode]);
+  }, [state?.capitalPlan, state?.config, state?.market.legs, calcCapitalUsd, calcVenue, calcHynixRatio, calcSplitMode]);
 
   const toLocalExpiresAt = useCallback((preview: BitgetKoruPreview): number => {
     const serverExp = typeof preview.expiresAt === 'number' && Number.isFinite(preview.expiresAt)
@@ -343,6 +380,17 @@ export function useBitgetKoru(onExpired: () => void, enabled = true) {
     if (isAlive()) setBanner({ tone, text });
   }, [onExpired, isAlive]);
 
+  const applySavedState = useCallback((val: unknown) => {
+    if (!val || typeof val !== 'object') return;
+    const maybeState = (val as { state?: BitgetKoruStateView }).state;
+    const nextState = maybeState ?? ((val as BitgetKoruStateView).config ? (val as BitgetKoruStateView) : null);
+    if (nextState) {
+      commit(nextState);
+      setConfigDraft(configToDraft(nextState.config));
+      setConfigDirty(false);
+    }
+  }, [commit]);
+
   // 1. 刷新三所实时行情
   const onRefreshMarket = async () => {
     if (busyRef.current) return;
@@ -360,82 +408,177 @@ export function useBitgetKoru(onExpired: () => void, enabled = true) {
     }
   };
 
-  // 2. 保存配置与派息条款
-  const onSaveConfig = async (overridePayload?: Omit<BitgetKoruConfig, 'revision' | 'updatedAt'>) => {
-    if (busyRef.current) return;
-    let payload: Omit<BitgetKoruConfig, 'revision' | 'updatedAt'>;
-    if (overridePayload) {
-      payload = overridePayload;
-    } else if (configDraft) {
-      const parsed = parseConfigDraft(configDraft);
-      if ('error' in parsed) {
-        setBanner({ tone: 'warning', text: parsed.error });
-        return;
-      }
-      payload = parsed.payload;
-    } else {
+  // 2a. 两步确认 · 第 1 步：保存条款（强制 confirmed: false）
+  const onSaveDividendTerms = async () => {
+    if (busyRef.current || !configDraft || !stateRef.current) return;
+    const expectedRevision = stateRef.current.config.revision;
+    const checked = buildSaveTermsPayload('placeholder', expectedRevision, configDraft.dividendTerms);
+    if ('error' in checked) {
+      setBanner({ tone: 'warning', text: checked.error });
       return;
     }
-    setBusySync('save-config');
+    setBusySync('save-terms');
     setBanner(null);
     try {
-      const expectedRevision = stateRef.current?.config.revision;
-      const res = await submitDomainTrade<BitgetKoruConfig | { config?: BitgetKoruConfig; state?: BitgetKoruStateView }>(
+      const res = await submitDomainTrade<BitgetKoruStateView | { state?: BitgetKoruStateView }>(
         'exdiv-arb',
         'bg-config',
-        requestId => writeTradeRequest(`${BASE}/config`, {
-          requestId,
-          ...(typeof expectedRevision === 'number' ? { expectedRevision } : {}),
-          ...payload,
-        }),
+        requestId => {
+          const built = buildSaveTermsPayload(requestId, expectedRevision, configDraft.dividendTerms);
+          if ('error' in built) throw new Error(built.error);
+          return writeTradeRequest(`${BASE}/config`, built.payload);
+        },
         { accepts: r => Boolean(r && typeof r === 'object') },
       );
       clearPreviews();
+      setTermsAckChecked(false);
       if (res.state === 'submitted' && isAlive()) {
-        const maybeState = (res.value as { state?: BitgetKoruStateView })?.state;
-        const nextCfg = (res.value as { config?: BitgetKoruConfig })?.config ?? (res.value as BitgetKoruConfig);
-        if (maybeState) commit(maybeState);
-        if (nextCfg && 'counterVenue' in nextCfg) {
-          setConfigDraft(configToDraft(nextCfg));
-          setConfigDirty(false);
-        }
+        applySavedState(res.value);
+      }
+      await refresh();
+      if (isAlive()) {
+        setBanner({
+          tone: 'info',
+          text: res.state === 'submitted'
+            ? '已保存派息条款（confirmed: false）。请核对各项内容后勾选核实框并点击「核实并确认派息条款」。'
+            : `已按原请求号核实条款保存回执（${res.state}）`,
+        });
+      }
+    } catch (err) {
+      handleError(err, '保存派息条款失败');
+    } finally {
+      setBusySync(null);
+    }
+  };
+
+  // 2b. 两步确认 · 第 2 步：核实并确认派息条款（携带 expectedRevision、不变条款、confirmed: true 与 expectedTermsHash）
+  const onConfirmDividendTerms = async () => {
+    if (busyRef.current || !stateRef.current) return;
+    const curConfig = stateRef.current.config;
+    if (configDraft && isDividendTermsContentChanged(configDraft.dividendTerms, curConfig.dividendTerms)) {
+      setBanner({ tone: 'warning', text: '条款有未保存修改：请先点击「保存条款」（confirmed: false），保存后再确认。' });
+      return;
+    }
+    if (!termsAckChecked) {
+      setBanner({ tone: 'warning', text: '请先勾选「我已逐项核实 Bitget 派息队列、快照时间与只减窗口条款」。' });
+      return;
+    }
+    const checked = buildConfirmTermsPayload('placeholder', curConfig.revision, curConfig.dividendTerms);
+    if ('error' in checked) {
+      setBanner({ tone: 'warning', text: checked.error });
+      return;
+    }
+    setBusySync('confirm-terms');
+    setBanner(null);
+    try {
+      const res = await submitDomainTrade<BitgetKoruStateView | { state?: BitgetKoruStateView }>(
+        'exdiv-arb',
+        'bg-config',
+        requestId => {
+          const built = buildConfirmTermsPayload(requestId, curConfig.revision, curConfig.dividendTerms);
+          if ('error' in built) throw new Error(built.error);
+          return writeTradeRequest(`${BASE}/config`, built.payload);
+        },
+        { accepts: r => Boolean(r && typeof r === 'object') },
+      );
+      clearPreviews();
+      setTermsAckChecked(false);
+      if (res.state === 'submitted' && isAlive()) {
+        applySavedState(res.value);
       }
       await refresh();
       if (isAlive()) {
         setBanner({
           tone: res.state === 'submitted' ? 'success' : 'info',
           text: res.state === 'submitted'
-            ? '已保存 Bitget 50× 四腿配置与派息队列条款'
+            ? `已核实并确认派息条款（摘要 ${checked.expectedTermsHash}）`
+            : `已按原请求号核实条款确认回执（${res.state}）`,
+        });
+      }
+    } catch (err) {
+      handleError(err, '核实并确认派息条款失败');
+    } finally {
+      setBusySync(null);
+    }
+  };
+
+  // 2c. 保存配置（始终携带 expectedRevision；条款已变动时强制 confirmed: false，未变动时不动服务端确认状态）
+  const onSaveConfig = async (overridePayload?: Record<string, unknown>) => {
+    if (busyRef.current || !stateRef.current) return;
+    const expectedRevision = stateRef.current.config.revision;
+    let payload: Record<string, unknown>;
+    if (overridePayload) {
+      payload = overridePayload;
+    } else if (configDraft) {
+      const serverTerms = stateRef.current.config.dividendTerms;
+      const dtChanged = isDividendTermsContentChanged(configDraft.dividendTerms, serverTerms);
+      const parsed = parseConfigDraft(configDraft, {
+        includeDividendTerms: dtChanged,
+        forceTermsUnconfirmed: dtChanged,
+      });
+      if ('error' in parsed) {
+        setBanner({ tone: 'warning', text: parsed.error });
+        return;
+      }
+      payload = { ...parsed.payload };
+    } else {
+      return;
+    }
+    setBusySync('save-config');
+    setBanner(null);
+    try {
+      const res = await submitDomainTrade<BitgetKoruStateView | { state?: BitgetKoruStateView }>(
+        'exdiv-arb',
+        'bg-config',
+        requestId => writeTradeRequest(`${BASE}/config`, {
+          requestId,
+          expectedRevision,
+          ...payload,
+        }),
+        { accepts: r => Boolean(r && typeof r === 'object') },
+      );
+      clearPreviews();
+      if (res.state === 'submitted' && isAlive()) {
+        applySavedState(res.value);
+      }
+      await refresh();
+      if (isAlive()) {
+        setBanner({
+          tone: res.state === 'submitted' ? 'success' : 'info',
+          text: res.state === 'submitted'
+            ? '已保存 Bitget 50× 四腿配置（如修改了派息条款，请再点击「核实并确认派息条款」）'
             : `已按原请求号核实配置保存回执（${res.state}）`,
         });
       }
     } catch (err) {
-      handleError(err, '保存配置与派息条款失败');
+      handleError(err, '保存配置失败');
     } finally {
       setBusySync(null);
     }
   };
 
   const onSwitchCounterVenue = async (venue: CounterVenue) => {
+    clearPreviews();
     setCalcVenue(venue);
-    setOpenForm(prev => ({ ...prev, counterVenue: venue }));
+    setOpenFormState(prev => ({ ...prev, counterVenue: venue }));
     updateConfigDraft(prev => ({ ...prev, counterVenue: venue }));
     const cfg = stateRef.current?.config;
     if (!cfg || cfg.counterVenue === venue || configDirty) return;
-    await onSaveConfig({ ...parseConfigOrKeep(cfg), counterVenue: venue });
+    await onSaveConfig({ ...parseConfigOrKeepWithoutTerms(cfg), counterVenue: venue });
   };
 
   const onSwitchPoolFaultPolicy = async (policy: PoolFaultPolicy) => {
+    clearPreviews();
     updateConfigDraft(prev => ({ ...prev, poolFaultPolicy: policy }));
     const cfg = stateRef.current?.config;
     if (!cfg || cfg.poolFaultPolicy === policy || configDirty) return;
-    await onSaveConfig({ ...parseConfigOrKeep(cfg), poolFaultPolicy: policy });
+    await onSaveConfig({ ...parseConfigOrKeepWithoutTerms(cfg), poolFaultPolicy: policy });
   };
 
-  // 3. 预览四类动作
+  // 3. 预览四类动作（缓存精确 requestParams 供执行时原样透传）
   const onPreviewAction = async (
     action: 'open' | 'close' | 'rebalance' | 'repair',
-    forceFullClose = false,
+    options?: { forceFullClose?: boolean; accountId?: string; repairMode?: RepairMode },
   ) => {
     if (busyRef.current) return;
     let body: Record<string, unknown> = {};
@@ -447,7 +590,11 @@ export function useBitgetKoru(onExpired: () => void, enabled = true) {
       }
       body = checked.payload;
     } else if (action === 'close') {
-      const eff: CloseActionInput = forceFullClose ? { ...closeForm, mode: 'full' } : closeForm;
+      const eff: CloseActionInput = {
+        ...closeForm,
+        ...(options?.forceFullClose ? { mode: 'full' as const } : {}),
+        ...(options?.accountId !== undefined ? { targetAccountId: options.accountId } : {}),
+      };
       const checked = validateCloseInput(eff);
       if ('error' in checked) {
         setBanner({ tone: 'warning', text: checked.error });
@@ -455,9 +602,13 @@ export function useBitgetKoru(onExpired: () => void, enabled = true) {
       }
       body = checked.payload;
     } else if (action === 'rebalance') {
-      body = rebalanceAccountId ? { accountId: rebalanceAccountId } : {};
+      const acct = options?.accountId ?? rebalanceAccountId;
+      body = acct ? { accountId: acct } : {};
     } else {
-      body = validateRepairInput(repairMode, repairAccountId).payload;
+      body = validateRepairInput(
+        options?.repairMode ?? repairMode,
+        options?.accountId ?? repairAccountId,
+      ).payload;
     }
 
     setBusySync(`preview-${action}`);
@@ -468,7 +619,11 @@ export function useBitgetKoru(onExpired: () => void, enabled = true) {
         timeoutMs: 20_000,
       });
       if (!isAlive()) return;
-      const local: LocalBitgetPreview = { ...preview, localExpiresAt: toLocalExpiresAt(preview) };
+      const local: LocalBitgetPreview = {
+        ...preview,
+        localExpiresAt: toLocalExpiresAt(preview),
+        requestParams: { ...body },
+      };
       if (action === 'open') setOpenPreview(local);
       else if (action === 'close') setClosePreview(local);
       else if (action === 'rebalance') setRebalancePreview(local);
@@ -483,7 +638,7 @@ export function useBitgetKoru(onExpired: () => void, enabled = true) {
     }
   };
 
-  // 4. 确认执行四类动作（统一经过二次弹窗 + submitDomainTrade requestId 幂等）
+  // 4. 确认执行四类动作（提交完整原参数 + previewId + requestDigest + expectedTermsHash + expectedTermsRevision）
   const onExecuteAction = async (action: 'open' | 'close' | 'rebalance' | 'repair', preview: LocalBitgetPreview) => {
     if (busyRef.current) return;
     if (preview.localExpiresAt <= Date.now()) {
@@ -506,12 +661,11 @@ export function useBitgetKoru(onExpired: () => void, enabled = true) {
       const res = await submitDomainTrade<{ job?: BitgetKoruJob }>(
         'exdiv-arb',
         op,
-        requestId => writeTradeRequest(`${BASE}/${action}`, {
-          requestId,
-          requestDigest: preview.requestDigest,
-          ...(preview.previewId ? { previewId: preview.previewId } : {}),
-          ...(preview.requiresTermsHash ? { termsHash: preview.requiresTermsHash } : {}),
-        }, { timeoutMs: 60_000 }),
+        requestId => writeTradeRequest(
+          `${BASE}/${action}`,
+          buildExecutePayload(requestId, preview, preview.requestParams),
+          { timeoutMs: 60_000 },
+        ),
         { accepts: r => Boolean(r && typeof r === 'object') },
       );
       if (action === 'open') setOpenPreview(null);
@@ -525,7 +679,7 @@ export function useBitgetKoru(onExpired: () => void, enabled = true) {
         const statusLabel = j ? (JOB_STATUS_LABELS[j.status] ?? j.status) : '已受理';
         setBanner({
           tone: j?.status === 'attention' ? 'warning' : j?.status === 'failed' ? 'error' : 'success',
-          text: j?.summary || `${ACTION_LABELS[action]}任务已受理（${statusLabel}）`,
+          text: j?.message || `${ACTION_LABELS[action]}任务已受理（${statusLabel}）`,
         });
       } else if (res.state === 'recovered') {
         setBanner({ tone: 'info', text: `已按原请求号 ${res.requestId} 核实受理状态，请核对下方任务与委托明细` });
@@ -582,7 +736,7 @@ export function useBitgetKoru(onExpired: () => void, enabled = true) {
     setBusySync('reconcile');
     setBanner(null);
     try {
-      const res = await submitDomainTrade<{ summary?: string; resolved?: number; attentionCount?: number }>(
+      const res = await submitDomainTrade<{ job?: BitgetKoruJob }>(
         'exdiv-arb',
         'bg-reconcile',
         requestId => writeTradeRequest(`${BASE}/reconcile`, {
@@ -594,9 +748,9 @@ export function useBitgetKoru(onExpired: () => void, enabled = true) {
       await refresh();
       if (isAlive()) {
         setBanner({
-          tone: 'info',
+          tone: res.state === 'submitted' && res.value?.job?.status === 'attention' ? 'warning' : 'info',
           text: res.state === 'submitted'
-            ? (res.value?.summary || '已完成原号核单，请核对下方持仓与委托状态')
+            ? (res.value?.job?.message || '已完成原号核单，请核对下方持仓与委托状态')
             : `已按原请求号核实核单回执（${res.state}）`,
         });
       }
@@ -628,7 +782,7 @@ export function useBitgetKoru(onExpired: () => void, enabled = true) {
         { title: '确认 L233 双读人工交接', confirmLabel: '执行交接', tone: 'danger' },
       );
       if (!ok || !isAlive()) return;
-      const res = await submitDomainTrade<{ summary?: string }>(
+      const res = await submitDomainTrade<{ job?: BitgetKoruJob }>(
         'exdiv-arb',
         'bg-handoff',
         requestId => writeTradeRequest(`${BASE}/handoff`, {
@@ -644,7 +798,7 @@ export function useBitgetKoru(onExpired: () => void, enabled = true) {
         setBanner({
           tone: res.state === 'submitted' ? 'success' : 'info',
           text: res.state === 'submitted'
-            ? (res.value?.summary || '已完成 L233 双读人工交接')
+            ? (res.value?.job?.message || '已完成 L233 双读人工交接')
             : `已按原请求号核实人工交接（${res.state}）`,
         });
       }
@@ -669,6 +823,7 @@ export function useBitgetKoru(onExpired: () => void, enabled = true) {
       return;
     }
     const payload = {
+      source: 'dedicated' as const,
       label: bitgetLabel.trim() || 'Bitget 主号',
       apiKey: bitgetApiKey.trim(),
       apiSecret: bitgetApiSecret.trim(),
@@ -702,6 +857,7 @@ export function useBitgetKoru(onExpired: () => void, enabled = true) {
       return;
     }
     const payload = {
+      source: 'dedicated' as const,
       label: binanceLabel.trim() || 'Binance 对手号',
       accountMode: binanceAccountMode,
       apiKey: binanceApiKey.trim(),
@@ -725,13 +881,13 @@ export function useBitgetKoru(onExpired: () => void, enabled = true) {
   const onAddOkxAccount = async (): Promise<boolean> => {
     if (busyRef.current) return false;
     const checked = validateOkxAddInput({
-      kind: okxAddKind,
+      source: okxAddSource,
       label: okxAddLabel,
       apiKey: okxAddApiKey,
       apiSecret: okxAddApiSecret,
       passphrase: okxAddPassphrase,
-      maxKoruShares: okxAddMaxKoruShares,
-      maxHynixUsd: okxAddMaxHynixUsd,
+      maxKoruSharesOverride: okxAddMaxKoruSharesOverride,
+      maxHynixUsdOverride: okxAddMaxHynixUsdOverride,
     });
     if ('error' in checked) {
       setBanner({ tone: 'warning', text: checked.error });
@@ -740,12 +896,12 @@ export function useBitgetKoru(onExpired: () => void, enabled = true) {
     setBusySync('okx-add');
     setBanner(null);
     try {
-      await credIdsRef.current.run('bg-okx-add', `${okxAddKind}:${okxAddLabel.trim()}:${okxAddApiKey.slice(-6)}`, requestId =>
+      await credIdsRef.current.run('bg-okx-add', `${okxAddSource}:${okxAddLabel.trim()}:${okxAddApiKey.slice(-6)}`, requestId =>
         writeTradeRequest(`${BASE}/accounts/okx/add`, { requestId, ...checked.payload }, { timeoutMs: 25_000 }));
       clearOkxAddSecrets();
       setOkxAddLabel('');
-      setOkxAddMaxKoruShares('');
-      setOkxAddMaxHynixUsd('');
+      setOkxAddMaxKoruSharesOverride('');
+      setOkxAddMaxHynixUsdOverride('');
       await refresh();
       if (isAlive()) setBanner({ tone: 'success', text: '已核验并新增 OKX 池账户（本地密钥已清零）' });
       return true;
@@ -790,8 +946,8 @@ export function useBitgetKoru(onExpired: () => void, enabled = true) {
     accountId: string;
     label: string;
     enabled: boolean;
-    maxKoruShares: string;
-    maxHynixUsd: string;
+    maxKoruSharesOverride: string;
+    maxHynixUsdOverride: string;
   }): Promise<boolean> => {
     if (busyRef.current) return false;
     const checked = validateOkxUpdateInput(input);
@@ -860,6 +1016,9 @@ export function useBitgetKoru(onExpired: () => void, enabled = true) {
     stopping,
     configDraft,
     configDirty,
+    termsContentDirty,
+    termsAckChecked,
+    setTermsAckChecked,
     updateConfigDraft,
     updateDividendTermsDraft,
     reloadLatestConfig,
@@ -900,6 +1059,8 @@ export function useBitgetKoru(onExpired: () => void, enabled = true) {
     repairPreview,
     setRepairPreview,
     onRefreshMarket,
+    onSaveDividendTerms,
+    onConfirmDividendTerms,
     onSaveConfig,
     onSwitchCounterVenue,
     onSwitchPoolFaultPolicy,
@@ -928,8 +1089,8 @@ export function useBitgetKoru(onExpired: () => void, enabled = true) {
     setBinanceApiSecret,
     clearBinanceSecrets,
     onSaveBinanceAccount,
-    okxAddKind,
-    setOkxAddKind,
+    okxAddSource,
+    setOkxAddSource,
     okxAddLabel,
     setOkxAddLabel,
     okxAddApiKey,
@@ -938,10 +1099,10 @@ export function useBitgetKoru(onExpired: () => void, enabled = true) {
     setOkxAddApiSecret,
     okxAddPassphrase,
     setOkxAddPassphrase,
-    okxAddMaxKoruShares,
-    setOkxAddMaxKoruShares,
-    okxAddMaxHynixUsd,
-    setOkxAddMaxHynixUsd,
+    okxAddMaxKoruSharesOverride,
+    setOkxAddMaxKoruSharesOverride,
+    okxAddMaxHynixUsdOverride,
+    setOkxAddMaxHynixUsdOverride,
     clearOkxAddSecrets,
     onAddOkxAccount,
     okxRotateApiKey,
@@ -957,8 +1118,8 @@ export function useBitgetKoru(onExpired: () => void, enabled = true) {
   };
 }
 
-function parseConfigOrKeep(cfg: BitgetKoruConfig): Omit<BitgetKoruConfig, 'revision' | 'updatedAt'> {
-  const { revision: _r, updatedAt: _u, ...rest } = cfg;
+function parseConfigOrKeepWithoutTerms(cfg: BitgetKoruConfig): Omit<BitgetKoruConfig, 'revision' | 'updatedAt' | 'dividendTerms'> {
+  const { revision: _r, updatedAt: _u, dividendTerms: _t, ...rest } = cfg;
   return rest;
 }
 

@@ -1,6 +1,6 @@
 // 除息套利服务生命周期管理器（docs/exdiv-arb.md）。
 // 常驻挂载，不依赖 config.json 配置；独立 SQLite（exdiv-arb.sqlite 与 exdiv-bitget-koru.sqlite）与 600 权限凭据文件，
-// 暴露 L205 隔离接口（usesOilBinance / usesOilOkx / busySymbols / oilSwitchBlockers / hlSignerAddresses / bitgetKoruL205Claims）供主服务双向互锁。
+// 暴露 L205 隔离接口（engineUsesOilBinance / usesOilBinance / usesOilOkx / busySymbols / oilSwitchBlockers / hlSignerAddresses / bitgetKoruL205Claims）供主服务双向互锁。
 import { ContractError, type AccountBinding } from '../contracts.ts';
 import { isZero } from '../decimal.ts';
 import type { RunContext } from '../executor-module.ts';
@@ -54,6 +54,8 @@ export interface ExDivArbServiceOptions {
   readAssetReadOnlyKeys?: BitgetKoruEngineOptions['readAssetReadOnlyKeys'];
   checkBitgetKoruL205Conflict?: BitgetKoruEngineOptions['checkL205Conflict'];
   checkBitgetKoruL205Quota?: BitgetKoruEngineOptions['checkL205Quota'];
+  reserveBitgetKoruL205Quota?: BitgetKoruEngineOptions['reserveL205Quota'];
+  releaseBitgetKoruL205Quota?: BitgetKoruEngineOptions['releaseL205Quota'];
   notify?: (category: 'exdiv-arb-fault' | 'exdiv-arb-progress', text: string) => void;
   /** 可选按稳定 deliveryKey 幂等入队（对接 Feishu notifier.notifyOnce，用于跨库两阶段可靠告警交接）。 */
   notifyOnce?: (deliveryKey: string, category: 'exdiv-arb-fault' | 'exdiv-arb-progress', text: string) => boolean | void;
@@ -68,6 +70,7 @@ export interface ExDivArbManager {
   loop(ctx: RunContext): Promise<void>;
   beginStop(): void;
   drain(): Promise<void>;
+  engineUsesOilBinance(): boolean;
   usesOilBinance(): boolean;
   usesOilOkx(): boolean;
   busySymbols(): ReadonlySet<string>;
@@ -257,6 +260,8 @@ export function openExDivArb(options: ExDivArbServiceOptions): ExDivArbManager {
       ...(options.readAssetReadOnlyKeys ? { readAssetReadOnlyKeys: options.readAssetReadOnlyKeys } : {}),
       ...(options.checkBitgetKoruL205Conflict ? { checkL205Conflict: options.checkBitgetKoruL205Conflict } : {}),
       ...(options.checkBitgetKoruL205Quota ? { checkL205Quota: options.checkBitgetKoruL205Quota } : {}),
+      ...(options.reserveBitgetKoruL205Quota ? { reserveL205Quota: options.reserveBitgetKoruL205Quota } : {}),
+      ...(options.releaseBitgetKoruL205Quota ? { releaseL205Quota: options.releaseBitgetKoruL205Quota } : {}),
     });
   } catch (err) {
     if (bitgetKoruStore) {
@@ -355,6 +360,7 @@ export function openExDivArb(options: ExDivArbServiceOptions): ExDivArbManager {
         }
       }
     },
+    engineUsesOilBinance: () => (engine ? engine.usesOilBinance() : Boolean(options.oilBinanceBinding)),
     usesOilBinance: () => (engine ? engine.usesOilBinance() : Boolean(options.oilBinanceBinding))
       || (bitgetKoru ? bitgetKoru.usesOilBinance() : (bitgetKoruDegradedReason !== null && Boolean(oilBinanceLoader?.load()))),
     usesOilOkx: () => (bitgetKoru ? bitgetKoru.usesOilOkx() : (bitgetKoruDegradedReason !== null && Boolean(oilOkxLoader?.load()))),

@@ -20,6 +20,7 @@ import {
   type BitgetKoruSymbol,
   type BitgetKoruVenue,
   type CapitalPlanLegBreakdown,
+  type ContractRule,
   type CounterVenue,
   type DividendTermsConfig,
   type ExternalPositionInfo,
@@ -40,6 +41,50 @@ export function numberToDecimal(value: number, maxFrac = 8): string {
   if (!Number.isFinite(value) || value <= 0) return '0';
   const fixed = value.toFixed(maxFrac).replace(/\.?0+$/, '');
   return fixed === '' || fixed === '-0' ? '0' : fixed;
+}
+
+export function signedNumberToDecimal(value: number, maxFrac = 8): string {
+  if (!Number.isFinite(value) || value === 0) return '0';
+  const abs = Math.abs(value).toFixed(maxFrac).replace(/\.?0+$/, '');
+  if (abs === '' || abs === '0') return '0';
+  return value < 0 ? `-${abs}` : abs;
+}
+
+/** 按 tickSize 对齐限价：买单被动向下取整、卖单被动向上取整；激进方向相反。 */
+export function alignPriceToTick(
+  price: string,
+  tickSize: string,
+  side: 'buy' | 'sell',
+  mode: 'passive' | 'aggressive' = 'passive',
+): string {
+  const p = units(price);
+  const tick = units(tickSize);
+  if (p <= 0n || tick <= 0n) return price;
+  const rem = p % tick;
+  if (rem === 0n) return fromUnits(p);
+  const roundUp = (side === 'sell' && mode === 'passive') || (side === 'buy' && mode === 'aggressive');
+  return fromUnits(roundUp ? p + (tick - rem) : p - rem);
+}
+
+/** 校验委托数量与名义额是否满足合约 spec 的步长/上下限/最小名义额。 */
+export function validateOrderAgainstSpec(
+  qty: string,
+  price: string,
+  spec: ContractRule | null,
+): string | null {
+  if (!spec) return '缺少合约规则规格（spec）';
+  const q = units(qty);
+  const p = units(price);
+  if (q <= 0n || p <= 0n) return '委托数量与价格必须为正数';
+  const minQ = units(spec.minQuantity);
+  const maxQ = units(spec.maxQuantity);
+  const minNotional = units(spec.minNotionalUsd);
+  if (q < minQ) return `${spec.venue}:${spec.symbol} 数量 ${qty} 低于最小下单量 ${spec.minQuantity}`;
+  if (q > maxQ) return `${spec.venue}:${spec.symbol} 数量 ${qty} 超过最大下单量 ${spec.maxQuantity}`;
+  if (units(mul(qty, price)) < minNotional) {
+    return `${spec.venue}:${spec.symbol} 名义额低于最小下单额 $${spec.minNotionalUsd}`;
+  }
+  return null;
 }
 
 export function gcdBigInt(a: bigint, b: bigint): bigint {
@@ -190,16 +235,35 @@ export function computeDividendTermsHash(
   return createHash('sha256').update(payload).digest('hex').slice(0, 16);
 }
 
-/** 解析 UTC+8 时间串（支持 YYYY-MM-DD HH:mm[:ss]、YYYY-MM-DDTHH:mm[:ss] 或含时区 ISO 字符串）。 */
+/** 解析 UTC+8 时间串（支持 YYYY-MM-DD HH:mm[:ss]、YYYY-MM-DDTHH:mm[:ss] 或含时区 ISO 字符串，严防日期滚月如 02-31）。 */
 export function parseUtc8TimestampMs(raw: string): number | null {
   const text = raw.trim();
   if (!text) return null;
+  const checkCalendar = (y: number, m: number, d: number, hh: number, mm: number, ss: number): boolean => {
+    if (m < 1 || m > 12 || d < 1 || d > 31 || hh < 0 || hh > 23 || mm < 0 || mm > 59 || ss < 0 || ss > 59) return false;
+    const probe = new Date(Date.UTC(y, m - 1, d, hh, mm, ss));
+    return probe.getUTCFullYear() === y
+      && probe.getUTCMonth() === m - 1
+      && probe.getUTCDate() === d
+      && probe.getUTCHours() === hh
+      && probe.getUTCMinutes() === mm
+      && probe.getUTCSeconds() === ss;
+  };
   if (/(?:Z|[+-]\d{2}:?\d{2})$/i.test(text)) {
+    const isoMatch = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2})(?::(\d{2}))?(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2})$/i.exec(text);
+    if (isoMatch) {
+      const y = Number(isoMatch[1]), m = Number(isoMatch[2]), d = Number(isoMatch[3]);
+      const hh = Number(isoMatch[4]), mm = Number(isoMatch[5]), ss = Number(isoMatch[6] ?? '0');
+      if (!checkCalendar(y, m, d, hh, mm, ss)) return null;
+    }
     const parsed = Date.parse(text);
     return Number.isFinite(parsed) ? parsed : null;
   }
   const match = /^(\d{4})-(\d{2})-(\d{2})[ T](\d{2}):(\d{2})(?::(\d{2}))?$/.exec(text);
   if (!match) return null;
+  const y = Number(match[1]), m = Number(match[2]), d = Number(match[3]);
+  const hh = Number(match[4]), mm = Number(match[5]), ss = Number(match[6] ?? '0');
+  if (!checkCalendar(y, m, d, hh, mm, ss)) return null;
   const iso = `${match[1]}-${match[2]}-${match[3]}T${match[4]}:${match[5]}:${match[6] ?? '00'}+08:00`;
   const parsed = Date.parse(iso);
   return Number.isFinite(parsed) ? parsed : null;
@@ -220,10 +284,18 @@ export function isInReduceOnlyWindow(
   startUtc8: string,
   endUtc8: string,
 ): boolean {
-  const start = parseUtc8TimestampMs(startUtc8);
-  const end = parseUtc8TimestampMs(endUtc8);
-  if (start === null && end === null) return false;
-  if (start !== null && end !== null) return nowMs >= start && nowMs <= end;
+  const startRaw = startUtc8.trim();
+  const endRaw = endUtc8.trim();
+  if (!startRaw && !endRaw) return false;
+  const start = startRaw ? parseUtc8TimestampMs(startRaw) : null;
+  const end = endRaw ? parseUtc8TimestampMs(endRaw) : null;
+  // fail-closed：非空时间串解析失败或起止倒置，均按处于只减窗口内阻断开仓
+  if (startRaw && start === null) return true;
+  if (endRaw && end === null) return true;
+  if (start !== null && end !== null) {
+    if (start > end) return true;
+    return nowMs >= start && nowMs <= end;
+  }
   if (start !== null) return nowMs >= start;
   return nowMs <= end!;
 }
@@ -331,7 +403,19 @@ export function computeLagGuard(params: {
 }): LagGuardResult {
   const effectiveLagDrop = Math.max(MIN_LAG_DROP_PCT_FLOOR, params.lagDropPct);
   const effectiveMinBuf = Math.max(MIN_BITGET_LAG_BUFFER_FLOOR_PCT, params.minBitgetLagBufferPct);
+  const equity = Number.isFinite(params.bitgetEquityUsd) ? params.bitgetEquityUsd : 0;
+  const mm = Number.isFinite(params.bitgetMmUsd) ? params.bitgetMmUsd : 0;
   if (!Number.isFinite(params.bitgetKoruNotionalUsd) || params.bitgetKoruNotionalUsd <= 0) {
+    if (equity < 0 || (mm > 0 && equity <= mm)) {
+      return {
+        preShockBufferPct: null,
+        postShockBufferPct: null,
+        tolerableBitgetDivergencePct: null,
+        lagGuardStatus: 'blocked',
+        lagGuardReason: `Bitget 账户权益（$${round2(equity)}）不足以覆盖维持保证金（$${round2(mm)}）`,
+        blocked: true,
+      };
+    }
     return {
       preShockBufferPct: null,
       postShockBufferPct: null,
@@ -341,8 +425,6 @@ export function computeLagGuard(params: {
       blocked: false,
     };
   }
-  const equity = Number.isFinite(params.bitgetEquityUsd) ? params.bitgetEquityUsd : 0;
-  const mm = Number.isFinite(params.bitgetMmUsd) ? params.bitgetMmUsd : 0;
   const koru = params.bitgetKoruNotionalUsd;
 
   const preShock = ((equity - mm) / koru) * 100;
@@ -444,6 +526,7 @@ export function detectFundingTrap(
   const hynixWeights = getActiveHynixSymbols(hynixSplitMode);
 
   let netDailyBps = 0;
+  let hasUnknownInterval = false;
   let maxCycleCostBps = 0;
   let nearestSettlementMs: number | null = null;
   const trappedSymbols: string[] = [];
@@ -452,11 +535,13 @@ export function detectFundingTrap(
   const accountLeg = (leg: BitgetKoruLegQuote | null, side: 'long' | 'short', weight: number): void => {
     if (!leg || leg.fundingRate === null || !Number.isFinite(leg.fundingRate)) return;
     hasAnyFunding = true;
-    const intervalHours = leg.fundingIntervalHours && leg.fundingIntervalHours > 0 ? leg.fundingIntervalHours : 8;
     // 正数费率：多头支付、空头收取。costBps > 0 表示本腿付出资金费。
     const costBps = (side === 'long' ? leg.fundingRate : -leg.fundingRate) * 10_000 * weight;
-    const dailyCostBps = costBps * (24 / intervalHours);
-    netDailyBps += dailyCostBps;
+    if (leg.fundingIntervalHours !== null && Number.isFinite(leg.fundingIntervalHours) && leg.fundingIntervalHours > 0) {
+      netDailyBps += costBps * (24 / leg.fundingIntervalHours);
+    } else {
+      hasUnknownInterval = true;
+    }
     if (costBps > maxCycleCostBps) maxCycleCostBps = costBps;
     if (leg.nextFundingTime !== null) {
       if (nearestSettlementMs === null || leg.nextFundingTime < nearestSettlementMs) {
@@ -496,29 +581,31 @@ export function detectFundingTrap(
   const isWinterDst = utcMonth >= 11 || utcMonth <= 3;
   const isUtc0Settlement = nearestSettlementMs !== null && dt.getUTCHours() === 0;
   const netCycleApprox = round2(maxCycleCostBps);
-  const netDailyRounded = round2(netDailyBps);
+  const netDailyRounded: number | null = hasUnknownInterval ? null : round2(netDailyBps);
 
   // 特别警惕：除息前冬令时 08:00 UTC+8（00:00 UTC）负资金费（空 KORU 付息或净日化过高）
   const koruShortNegTrap = ctKoru?.fundingRate !== null && ctKoru !== null
     && (-ctKoru.fundingRate * 10_000) >= Math.min(10, thresholdBps * 0.5);
 
-  if (trappedSymbols.length > 0 && (netDailyRounded >= thresholdBps * 3 || koruShortNegTrap || maxCycleCostBps >= thresholdBps)) {
+  if (trappedSymbols.length > 0 && ((netDailyRounded !== null && netDailyRounded >= thresholdBps * 3) || koruShortNegTrap || maxCycleCostBps >= thresholdBps)) {
     const label = isUtc0Settlement || isWinterDst ? '冬令时 08:00 UTC+8 / 00:00 UTC 负资金费陷阱' : '高资金费拖累告警';
+    const dailyText = netDailyRounded !== null ? `预计净日化资金费支出 ${netDailyRounded} bp` : '资金费结算周期缺失，无法可靠折算日化';
     return {
       active: true,
       severity: 'critical',
-      reason: `${label}：预计净日化资金费支出 ${netDailyRounded} bp（触发腿：${trappedSymbols.join('、')}）`,
+      reason: `${label}：${dailyText}（触发腿：${trappedSymbols.join('、')}）`,
       nextSettlementUtc8: nearestSettlementMs !== null ? formatUtc8Timestamp(nearestSettlementMs) : null,
       netCycleBps: netCycleApprox,
       netDailyBps: netDailyRounded,
       trappedSymbols,
     };
   }
-  if (netDailyRounded >= thresholdBps || (isWinterDst && isUtc0Settlement && koruShortNegTrap)) {
+  if ((netDailyRounded !== null && netDailyRounded >= thresholdBps) || (isWinterDst && isUtc0Settlement && koruShortNegTrap)) {
+    const dailyText = netDailyRounded !== null ? `预计净日化支出 ${netDailyRounded} bp` : '单周期费率偏高（结算周期缺失）';
     return {
       active: true,
       severity: 'warn',
-      reason: `资金费偏高提醒：预计净日化支出 ${netDailyRounded} bp（留意 08:00 UTC+8 结算窗口）`,
+      reason: `资金费偏高提醒：${dailyText}（留意 08:00 UTC+8 结算窗口）`,
       nextSettlementUtc8: nearestSettlementMs !== null ? formatUtc8Timestamp(nearestSettlementMs) : null,
       netCycleBps: netCycleApprox,
       netDailyBps: netDailyRounded,
@@ -557,10 +644,8 @@ export function planAlignedFourLegShares(params: {
   if (!bgKoruPx || !ctKoruPx) return null;
 
   const koruAvgPx = (bgKoruPx + ctKoruPx) / 2;
-  const koruStep = commonCoarserStep(
-    bgKoru?.spec?.quantityStep ?? '0.01',
-    ctKoru?.spec?.quantityStep ?? '0.01',
-  );
+  if (!bgKoru?.spec?.quantityStep || !ctKoru?.spec?.quantityStep) return null;
+  const koruStep = commonCoarserStep(bgKoru.spec.quantityStep, ctKoru.spec.quantityStep);
   const koruShares = divFloorToStep(
     numberToDecimal(params.targetKoruUsd),
     numberToDecimal(koruAvgPx),
@@ -579,12 +664,9 @@ export function planAlignedFourLegShares(params: {
     const ctH = findLegQuote(params.market, params.counterVenue, hw.symbol);
     const bgPx = referencePriceOfLeg(bgH);
     const ctPx = referencePriceOfLeg(ctH);
-    if (!bgPx || !ctPx) return null;
+    if (!bgPx || !ctPx || !bgH?.spec?.quantityStep || !ctH?.spec?.quantityStep) return null;
     const avgPx = (bgPx + ctPx) / 2;
-    const step = commonCoarserStep(
-      bgH?.spec?.quantityStep ?? '0.01',
-      ctH?.spec?.quantityStep ?? '0.01',
-    );
+    const step = commonCoarserStep(bgH.spec.quantityStep, ctH.spec.quantityStep);
     const shares = divFloorToStep(
       numberToDecimal(totalTargetHynixUsd * hw.weight),
       numberToDecimal(avgPx),
@@ -623,14 +705,41 @@ export function computeCapitalPlan(params: {
 
   const bgKoruLeg = findLegQuote(market, 'bitget', KORU_SYMBOL);
   const ctKoruLeg = findLegQuote(market, counter, KORU_SYMBOL);
-  const koruPx = referencePriceOfLeg(bgKoruLeg) ?? referencePriceOfLeg(ctKoruLeg) ?? 100;
+  const koruPx = referencePriceOfLeg(bgKoruLeg) ?? referencePriceOfLeg(ctKoruLeg);
   const hynixWeights = getActiveHynixSymbols(splitMode);
   const hynixPxMap = new Map<BitgetKoruSymbol, number>();
+  let missingPrice = koruPx === null;
   for (const hw of hynixWeights) {
     const px = referencePriceOfLeg(findLegQuote(market, 'bitget', hw.symbol))
-      ?? referencePriceOfLeg(findLegQuote(market, counter, hw.symbol))
-      ?? 100;
-    hynixPxMap.set(hw.symbol, px);
+      ?? referencePriceOfLeg(findLegQuote(market, counter, hw.symbol));
+    if (px === null) missingPrice = true;
+    else hynixPxMap.set(hw.symbol, px);
+  }
+  if (missingPrice || koruPx === null) {
+    const half = round2(totalCapital * 0.5);
+    return {
+      totalCapitalUsd: round2(totalCapital),
+      counterVenue: counter,
+      hynixRatio,
+      hynixSplitMode: splitMode,
+      recommendedBitgetUsd: half,
+      recommendedCounterUsd: round2(totalCapital - half),
+      recommendedBitgetPct: totalCapital > 0 ? 50 : 0,
+      recommendedCounterPct: totalCapital > 0 ? 50 : 0,
+      safeMaxKoruUsd: 0,
+      safeMaxKoruShares: '0',
+      bindingConstraint: 'market_unavailable',
+      legsBreakdown: [],
+      roundTripMakerFeeUsd: 0,
+      roundTripMakerTakerFeeUsd: 0,
+      roundTripTakerFeeUsd: 0,
+      expectedGrossDividendUsd: 0,
+      expectedFundingDragUsd: 0,
+      expectedBasisCostUsd: 0,
+      expectedNetPnlUsd: 0,
+      expectedNetRoiPct: 0,
+      expectedNetRoiOnCapitalPct: 0,
+    };
   }
 
   const bgKoruTiers = getTiersFor(market, 'bitget', KORU_SYMBOL);
@@ -705,7 +814,7 @@ export function computeCapitalPlan(params: {
 
     for (const hw of hynixWeights) {
       const hUsd = qKoruUsd * hynixRatio * hw.weight;
-      const hPx = hynixPxMap.get(hw.symbol) ?? 100;
+      const hPx = hynixPxMap.get(hw.symbol)!;
       const hShares = hPx > 0 ? hUsd / hPx : 0;
       const bgT = getTiersFor(market, 'bitget', hw.symbol);
       const ctT = getTiersFor(market, counter, hw.symbol);
@@ -754,14 +863,14 @@ export function computeCapitalPlan(params: {
       );
     }
 
-    // Bitget 所需最低权益：同时满足 IM 留 5% 余量、(权益-MM)/Q_KORU >= minLagBufPct%、且扣 -lagDropPct% 仍 > MM
-    const bgLagReq = bgMm + (Math.max(minLagBufPct, lagDropPct + 1.5) / 100) * qKoruUsd;
+    // Bitget 所需最低权益：计入存量 extBg KORU 名义，同时满足 IM 留 5% 余量、(权益-MM)/Q_KORU >= minLagBufPct%、且扣 -lagDropPct% 仍 > MM
+    const bgLagReq = bgMm + (Math.max(minLagBufPct, lagDropPct + 1.5) / 100) * bgKoruTotalUsd;
     const bgImReq = bgIm * 1.05;
     const bgReqUsd = Math.max(bgLagReq, bgImReq);
 
-    // 对手所所需最低权益：IM 留 10% 余量，且能承受 warnCounterDivergencePct%（或至少 5%）KORU 反向偏离
+    // 对手所所需最低权益：计入存量 extCt KORU 名义，IM 留 10% 余量，且能承受 warnCounterDivergencePct%（或至少 5%）KORU 反向偏离
     const divPct = Math.max(5, config.warnCounterDivergencePct || 10);
-    const ctDivReq = ctMm + (divPct / 100) * qKoruUsd;
+    const ctDivReq = ctMm + (divPct / 100) * ctKoruTotalUsd;
     const ctImReq = ctIm * 1.1;
     const ctReqUsd = Math.max(ctDivReq, ctImReq);
 
@@ -836,7 +945,7 @@ export function computeCapitalPlan(params: {
   const expectedBasisCostUsd = round2(safeMaxKoruUsd * ((Math.max(0, bgSpread) + Math.max(0, ctSpread)) / 2 / 10_000));
 
   const expectedNetPnlUsd = round2(
-    expectedGrossDividendUsd - roundTripMakerFeeUsd - expectedFundingDragUsd - expectedBasisCostUsd,
+    expectedGrossDividendUsd - roundTripMakerTakerFeeUsd - expectedFundingDragUsd - expectedBasisCostUsd,
   );
   const expectedNetRoiPct = safeMaxKoruUsd > 0 ? round2((expectedNetPnlUsd / safeMaxKoruUsd) * 100) : 0;
   const expectedNetRoiOnCapitalPct = totalCapital > 0 ? round2((expectedNetPnlUsd / totalCapital) * 100) : 0;
@@ -872,17 +981,20 @@ export function computeRiskView(params: {
   market: BitgetKoruMarketView;
   bitgetEquityUsd: number;
   counterEquityUsd: number;
+  bitgetRemoteMmUsd?: number | null;
+  counterRemoteMmUsd?: number | null;
   bitgetTotalNotionalBySymbol: Partial<Record<BitgetKoruSymbol, number>>;
   bitgetTotalSharesBySymbol: Partial<Record<BitgetKoruSymbol, number>>;
   counterTotalNotionalBySymbol: Partial<Record<BitgetKoruSymbol, number>>;
   counterTotalSharesBySymbol: Partial<Record<BitgetKoruSymbol, number>>;
   externalPositionsDetected: ExternalPositionInfo[];
   extraGateBlockers?: string[];
+  reduceOnlyWindowActive?: boolean;
 }): BitgetKoruRiskView {
   let bgIm = 0;
-  let bgMm = 0;
+  let bgMmComputed = 0;
   let ctIm = 0;
-  let ctMm = 0;
+  let ctMmComputed = 0;
 
   for (const sym of ALL_SYMBOLS) {
     const bgNotional = Math.abs(params.bitgetTotalNotionalBySymbol[sym] ?? 0);
@@ -890,16 +1002,30 @@ export function computeRiskView(params: {
     if (bgNotional > 0) {
       const m = computeTieredMargin(bgNotional, bgShares, getTiersFor(params.market, 'bitget', sym).tiers);
       bgIm += m.imUsd;
-      bgMm += m.mmUsd;
+      bgMmComputed += m.mmUsd;
     }
     const ctNotional = Math.abs(params.counterTotalNotionalBySymbol[sym] ?? 0);
     const ctShares = Math.abs(params.counterTotalSharesBySymbol[sym] ?? 0);
     if (ctNotional > 0) {
       const m = computeTieredMargin(ctNotional, ctShares, getTiersFor(params.market, params.config.counterVenue, sym).tiers);
       ctIm += m.imUsd;
-      ctMm += m.mmUsd;
+      ctMmComputed += m.mmUsd;
     }
   }
+
+  // 取 max(计算MM, 远端总MM)，确保同全仓其他品种保证金占用计入 -5% 护栏
+  const bgMm = Math.max(
+    bgMmComputed,
+    params.bitgetRemoteMmUsd !== null && params.bitgetRemoteMmUsd !== undefined && Number.isFinite(params.bitgetRemoteMmUsd) && params.bitgetRemoteMmUsd > 0
+      ? params.bitgetRemoteMmUsd
+      : 0,
+  );
+  const ctMm = Math.max(
+    ctMmComputed,
+    params.counterRemoteMmUsd !== null && params.counterRemoteMmUsd !== undefined && Number.isFinite(params.counterRemoteMmUsd) && params.counterRemoteMmUsd > 0
+      ? params.counterRemoteMmUsd
+      : 0,
+  );
 
   const bgKoruNotional = round2(Math.abs(params.bitgetTotalNotionalBySymbol[KORU_SYMBOL] ?? 0));
   const ctKoruNotional = round2(Math.abs(params.counterTotalNotionalBySymbol[KORU_SYMBOL] ?? 0));
@@ -914,6 +1040,12 @@ export function computeRiskView(params: {
   const tolerableCounterDivergencePct = ctKoruNotional > 0
     ? round2(((params.counterEquityUsd - ctMm) / ctKoruNotional) * 100)
     : null;
+
+  const reduceOnlyWindowActive = params.reduceOnlyWindowActive ?? isInReduceOnlyWindow(
+    Date.now(),
+    params.config.dividendTerms.reduceOnlyWindowStartUtc8,
+    params.config.dividendTerms.reduceOnlyWindowEndUtc8,
+  );
 
   const blockers: string[] = [...(params.extraGateBlockers ?? [])];
   if (lag.blocked && lag.lagGuardReason) blockers.push(lag.lagGuardReason);
@@ -935,6 +1067,7 @@ export function computeRiskView(params: {
     counterKoruNotionalUsd: ctKoruNotional,
     tolerableBitgetDivergencePct: lag.tolerableBitgetDivergencePct,
     tolerableCounterDivergencePct,
+    reduceOnlyWindowActive,
     externalPositionsDetected: params.externalPositionsDetected,
     gateBlockers: blockers,
   };

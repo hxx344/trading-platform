@@ -2,7 +2,7 @@
 // 复用 src/live/{bitget-signing,bitget-account,permissions,http,values}.ts 与 src/vendor/{binance,okx}.mjs，
 // 不修改任何共享连接器。严控白名单合约映射（避免 bitgetSymbolOf 排除 SKHY/SKHYNIX）。
 // 统一错误分类：not-sent / rejected / uncertain / read-failed；严格脱敏 API Key / Secret / Passphrase。
-import { cmp, isZero, sub } from '../../decimal.ts';
+import { add, cmp, isZero, mul, sub } from '../../decimal.ts';
 import { BITGET_DENIED_CODES, BITGET_USER_ID } from '../../live/bitget-account.ts';
 import { BITGET_HOST, BITGET_PRODUCT_TYPE, bitgetHeaders, bitgetQuery, type BitgetCredentials } from '../../live/bitget-signing.ts';
 import { exchange, isRecord, type FetchLike, type HttpReply } from '../../live/http.ts';
@@ -38,7 +38,7 @@ import {
 import { binanceSignedQuery } from '../../vendor/binance.mjs';
 import { okxAuthHeaders } from '../../vendor/okx.mjs';
 import { sanitizeErrorText } from '../types.ts';
-import { assertAllowedDirection } from './pricing.ts';
+import { assertAllowedDirection, divFloorToStep } from './pricing.ts';
 import {
   ALL_SYMBOLS,
   BitgetKoruError,
@@ -391,10 +391,12 @@ export function createBitgetClient(options: VenueClientOptions = {}): VenuePriva
       const rows = list(data, 'Bitget 账户余额', 50);
       const usdt = rows.find(item => isRecord(item) && item.marginCoin === 'USDT');
       if (!isRecord(usdt)) throw new VenueClientError('bitget', 'read-failed', 'Bitget 未返回 USDT 合约账户');
-      const equityUsd = optionalFiniteNumber(usdt.accountEquity ?? usdt.equity ?? usdt.usdtEquity) ?? 0;
-      const availableUsd = optionalFiniteNumber(usdt.crossedMaxAvailable ?? usdt.available ?? usdt.maxTransferOut) ?? equityUsd;
+      const equityUsd = optionalFiniteNumber(usdt.accountEquity ?? usdt.equity ?? usdt.usdtEquity);
+      if (equityUsd === null) throw new VenueClientError('bitget', 'read-failed', 'Bitget 余额缺少权益字段');
+      const availableUsd = optionalFiniteNumber(usdt.crossedMaxAvailable ?? usdt.available ?? usdt.maxTransferOut);
+      if (availableUsd === null) throw new VenueClientError('bitget', 'read-failed', 'Bitget 余额缺少可用保证金字段');
       const imUsd = optionalFiniteNumber(usdt.crossedMargin ?? usdt.locked);
-      const mmUsd = optionalFiniteNumber(usdt.crossedRiskRate !== undefined ? undefined : usdt.maintenanceMargin);
+      const mmUsd = optionalFiniteNumber(usdt.maintenanceMargin ?? usdt.crossedMaintenanceMargin ?? usdt.mm);
       return { equityUsd, availableUsd, imUsd, mmUsd, fetchedAt: now() };
     },
 
@@ -429,7 +431,10 @@ export function createBitgetClient(options: VenueClientOptions = {}): VenuePriva
       const seenOrders = new Set<string>();
       const orderCursor = createPageCursorGuard('Bitget 挂单分页游标重复');
       let cursor: string | undefined;
-      for (let page = 0; page < MAX_PAGES; page++) {
+      for (let page = 0; ; page++) {
+        if (page >= MAX_PAGES) {
+          throw new VenueClientError('bitget', 'read-failed', 'Bitget 挂单分页超过上限（L093）');
+        }
         const data = record(
           await signedGet(creds, '/api/v2/mix/order/orders-pending', { productType: BITGET_PRODUCT_TYPE, limit: String(PAGE_SIZE), ...(cursor ? { idLessThan: cursor } : {}) }, signal),
           'Bitget 挂单',
@@ -457,8 +462,9 @@ export function createBitgetClient(options: VenueClientOptions = {}): VenuePriva
           });
         }
         if (rows.length < PAGE_SIZE) break;
-        const next = identifier(data.endId, 'endId');
+        let next: string;
         try {
+          next = identifier(data.endId, 'endId');
           orderCursor(next, rows.length);
         } catch (err) {
           throw new VenueClientError('bitget', 'read-failed', redactSecrets(describe(err), creds));
@@ -469,31 +475,52 @@ export function createBitgetClient(options: VenueClientOptions = {}): VenuePriva
       const algos: RemotePendingOrderInfo[] = [];
       const seenPlans = new Set<string>();
       for (const planType of BITGET_PLAN_TYPES) {
-        const data = record(
-          await signedGet(creds, '/api/v2/mix/order/orders-plan-pending', { productType: BITGET_PRODUCT_TYPE, planType, limit: String(PAGE_SIZE) }, signal),
-          'Bitget 计划委托',
-        );
-        const rows = data.entrustedList === null || data.entrustedList === undefined ? [] : list(data.entrustedList, 'Bitget 计划委托列表', PAGE_SIZE);
-        for (const item of rows) {
-          const row = record(item, 'Bitget 计划委托行');
-          if (typeof row.symbol !== 'string' || !TARGET_SYMBOLS.has(row.symbol)) continue;
-          const ordId = identifier(row.orderId, 'planOrderId');
-          if (seenPlans.has(ordId)) continue;
-          seenPlans.add(ordId);
-          algos.push({
-            venue: 'bitget',
-            symbol: row.symbol as BitgetKoruSymbol,
-            ordId,
-            clOrdId: typeof row.clientOid === 'string' ? row.clientOid : '',
-            side: row.side === 'sell' ? 'sell' : 'buy',
-            reduceOnly: row.reduceOnly === 'YES' || row.reduceOnly === true,
-            orderType: planType,
-            tif: 'plan',
-            qty: amount(String(row.size ?? '0'), '计划委托量', 'nonnegative'),
-            filledQty: '0',
-            price: row.executePrice !== undefined ? String(row.executePrice) : String(row.triggerPrice ?? '0'),
-            isAlgo: true,
-          });
+        const planCursor = createPageCursorGuard(`Bitget 计划委托(${planType})分页游标重复`);
+        let planEndId: string | undefined;
+        for (let page = 0; ; page++) {
+          if (page >= MAX_PAGES) {
+            throw new VenueClientError('bitget', 'read-failed', `Bitget 计划委托(${planType})分页超过上限（L093）`);
+          }
+          const data = record(
+            await signedGet(
+              creds,
+              '/api/v2/mix/order/orders-plan-pending',
+              { productType: BITGET_PRODUCT_TYPE, planType, limit: String(PAGE_SIZE), ...(planEndId ? { idLessThan: planEndId } : {}) },
+              signal,
+            ),
+            'Bitget 计划委托',
+          );
+          const rows = data.entrustedList === null || data.entrustedList === undefined ? [] : list(data.entrustedList, 'Bitget 计划委托列表', PAGE_SIZE);
+          for (const item of rows) {
+            const row = record(item, 'Bitget 计划委托行');
+            if (typeof row.symbol !== 'string' || !TARGET_SYMBOLS.has(row.symbol)) continue;
+            const ordId = identifier(row.orderId, 'planOrderId');
+            if (seenPlans.has(ordId)) continue;
+            seenPlans.add(ordId);
+            algos.push({
+              venue: 'bitget',
+              symbol: row.symbol as BitgetKoruSymbol,
+              ordId,
+              clOrdId: typeof row.clientOid === 'string' ? row.clientOid : '',
+              side: row.side === 'sell' ? 'sell' : 'buy',
+              reduceOnly: row.reduceOnly === 'YES' || row.reduceOnly === true,
+              orderType: planType,
+              tif: 'plan',
+              qty: amount(String(row.size ?? '0'), '计划委托量', 'nonnegative'),
+              filledQty: '0',
+              price: row.executePrice !== undefined ? String(row.executePrice) : String(row.triggerPrice ?? '0'),
+              isAlgo: true,
+            });
+          }
+          if (rows.length < PAGE_SIZE) break;
+          let next: string;
+          try {
+            next = identifier(data.endId, 'endId');
+            planCursor(next, rows.length);
+          } catch (err) {
+            throw new VenueClientError('bitget', 'read-failed', redactSecrets(describe(err), creds));
+          }
+          planEndId = next;
         }
       }
       return { orders, algos };
@@ -593,9 +620,12 @@ export function createBitgetClient(options: VenueClientOptions = {}): VenuePriva
         throw new VenueClientError('bitget', 'read-failed', 'Bitget 查单成功但返回空数据（L093）');
       }
       try {
+        if (data.symbol !== params.symbol) {
+          throw new ShapeError(`Bitget 查单合约不一致：期望 ${params.symbol}，返回 ${String(data.symbol ?? '')}`);
+        }
         const ordId = checkedOrderId(data.orderId, params.ordId ?? undefined);
         const clOrdId = typeof data.clientOid === 'string' ? data.clientOid : '';
-        if (params.clOrdId && clOrdId && clOrdId !== params.clOrdId) {
+        if (params.clOrdId && clOrdId !== params.clOrdId) {
           throw new ShapeError('Bitget 查单 clientOid 不一致');
         }
         const rawState = String(data.state ?? data.status ?? '');
@@ -679,8 +709,16 @@ export function createBitgetClient(options: VenueClientOptions = {}): VenuePriva
           const qty = amount(String(row.baseVolume), 'baseVolume', 'positive');
           const price = amount(String(row.price), 'price', 'positive');
           let fee = '0';
-          if (Array.isArray(row.feeDetail) && row.feeDetail.length > 0 && isRecord(row.feeDetail[0])) {
-            fee = cashAmount(String(row.feeDetail[0].totalFee ?? '0'), 'totalFee');
+          if (Array.isArray(row.feeDetail) && row.feeDetail.length > 0) {
+            for (const entry of row.feeDetail) {
+              if (!isRecord(entry)) throw new VenueClientError('bitget', 'read-failed', 'Bitget 成交 feeDetail 格式无效');
+              const partFee = cashAmount(String(entry.totalFee ?? '0'), 'totalFee');
+              const ccy = typeof entry.feeCoin === 'string' && entry.feeCoin.trim() ? entry.feeCoin.trim().toUpperCase() : 'USDT';
+              if (ccy !== 'USDT' && !isZero(partFee)) {
+                throw new VenueClientError('bitget', 'read-failed', `Bitget 成交含非 USDT 手续费（${ccy}），须人工折算`);
+              }
+              fee = add(fee, partFee);
+            }
           } else if (row.fee !== undefined && row.fee !== '') {
             fee = cashAmount(String(row.fee), 'fee');
           }
@@ -791,7 +829,7 @@ export function createBinanceClient(options: VenueClientOptions = {}): VenuePriv
       const [idRes, permRes, cfgRes] = await Promise.all([
         signedReq(creds, 'GET', urls.identity, {}, { signal }),
         signedReq(creds, 'GET', urls.permissions, {}, { signal }),
-        signedReq(creds, 'GET', urls.config, {}, { signal }).catch(() => null),
+        signedReq(creds, 'GET', urls.config, {}, { signal }),
       ]);
       const idStatus = classifyBinanceCode(idRes);
       if (!idStatus.ok || !isRecord(idRes.data)) {
@@ -824,10 +862,14 @@ export function createBinanceClient(options: VenueClientOptions = {}): VenuePriv
           : '';
       if (!uid) throw new BitgetKoruError(502, 'binance_verify_failed', 'Binance 未返回账户 UID');
 
-      let posMode: 'one-way' | 'hedge' = 'one-way';
-      if (cfgRes && classifyBinanceCode(cfgRes).ok && isRecord(cfgRes.data)) {
-        posMode = cfgRes.data.dualSidePosition === true ? 'hedge' : 'one-way';
+      const cfgStatus = classifyBinanceCode(cfgRes);
+      if (!cfgStatus.ok || !isRecord(cfgRes.data)) {
+        throw new BitgetKoruError(502, 'binance_verify_failed', redactSecrets(`无法核实 Binance 持仓模式配置（HTTP ${cfgRes.status} ${cfgStatus.msg}）`, creds));
       }
+      if (typeof cfgRes.data.dualSidePosition !== 'boolean') {
+        throw new BitgetKoruError(502, 'binance_verify_failed', 'Binance accountConfig 缺少 dualSidePosition 字段');
+      }
+      const posMode: 'one-way' | 'hedge' = cfgRes.data.dualSidePosition ? 'hedge' : 'one-way';
       return { venue: 'binance', uid, mainUid: null, posMode, accountMode: mode, warnings: [] };
     },
 
@@ -839,8 +881,10 @@ export function createBinanceClient(options: VenueClientOptions = {}): VenuePriv
         throw new VenueClientError('binance', 'read-failed', redactSecrets(`Binance 余额读取失败（HTTP ${reply.status} ${status.msg}）`, creds));
       }
       const d = reply.data;
-      const equityUsd = optionalFiniteNumber(d.actualEquity ?? d.accountEquity ?? d.totalMarginBalance ?? d.totalWalletBalance) ?? 0;
-      const availableUsd = optionalFiniteNumber(d.totalAvailableBalance ?? d.availableBalance ?? d.totalCrossUnPnl) ?? equityUsd;
+      const equityUsd = optionalFiniteNumber(d.actualEquity ?? d.accountEquity ?? d.totalMarginBalance ?? d.totalWalletBalance);
+      if (equityUsd === null) throw new VenueClientError('binance', 'read-failed', 'Binance 余额缺少权益字段');
+      const availableUsd = optionalFiniteNumber(d.totalAvailableBalance ?? d.availableBalance);
+      if (availableUsd === null) throw new VenueClientError('binance', 'read-failed', 'Binance 余额缺少可用保证金字段');
       const imUsd = optionalFiniteNumber(d.totalInitialMargin ?? d.accountInitialMargin);
       const mmUsd = optionalFiniteNumber(d.totalMaintMargin ?? d.accountMaintMargin);
       return { equityUsd, availableUsd, imUsd, mmUsd, fetchedAt: now() };
@@ -879,11 +923,15 @@ export function createBinanceClient(options: VenueClientOptions = {}): VenuePriv
       const urls = ep(mode);
       const [ordRes, algoRes] = await Promise.all([
         signedReq(creds, 'GET', urls.openOrders, {}, { signal }),
-        signedReq(creds, 'GET', urls.openAlgoOrders, {}, { signal }).catch(() => null),
+        signedReq(creds, 'GET', urls.openAlgoOrders, {}, { signal }),
       ]);
       const ordStatus = classifyBinanceCode(ordRes);
       if (!ordStatus.ok || !Array.isArray(ordRes.data)) {
         throw new VenueClientError('binance', 'read-failed', redactSecrets(`Binance 挂单读取失败（HTTP ${ordRes.status}）`, creds));
+      }
+      const algoStatus = classifyBinanceCode(algoRes);
+      if (!algoStatus.ok || !Array.isArray(algoRes.data)) {
+        throw new VenueClientError('binance', 'read-failed', redactSecrets(`Binance 条件单读取失败（HTTP ${algoRes.status} ${algoStatus.msg}）`, creds));
       }
       const orders: RemotePendingOrderInfo[] = [];
       for (const item of ordRes.data) {
@@ -904,24 +952,22 @@ export function createBinanceClient(options: VenueClientOptions = {}): VenuePriv
         });
       }
       const algos: RemotePendingOrderInfo[] = [];
-      if (algoRes && classifyBinanceCode(algoRes).ok && Array.isArray(algoRes.data)) {
-        for (const item of algoRes.data) {
-          if (!isRecord(item) || typeof item.symbol !== 'string' || !TARGET_SYMBOLS.has(item.symbol)) continue;
-          algos.push({
-            venue: 'binance',
-            symbol: item.symbol as BitgetKoruSymbol,
-            ordId: identifier(item.algoId ?? item.orderId, 'algoId'),
-            clOrdId: typeof item.clientAlgoId === 'string' ? item.clientAlgoId : '',
-            side: item.side === 'SELL' ? 'sell' : 'buy',
-            reduceOnly: item.reduceOnly === true || item.reduceOnly === 'true',
-            orderType: String(item.orderType ?? 'ALGO').toLowerCase(),
-            tif: 'algo',
-            qty: amount(String(item.quantity ?? '0'), 'quantity', 'nonnegative'),
-            filledQty: '0',
-            price: String(item.price ?? item.triggerPrice ?? '0'),
-            isAlgo: true,
-          });
-        }
+      for (const item of algoRes.data) {
+        if (!isRecord(item) || typeof item.symbol !== 'string' || !TARGET_SYMBOLS.has(item.symbol)) continue;
+        algos.push({
+          venue: 'binance',
+          symbol: item.symbol as BitgetKoruSymbol,
+          ordId: identifier(item.algoId ?? item.orderId, 'algoId'),
+          clOrdId: typeof item.clientAlgoId === 'string' ? item.clientAlgoId : '',
+          side: item.side === 'SELL' ? 'sell' : 'buy',
+          reduceOnly: item.reduceOnly === true || item.reduceOnly === 'true',
+          orderType: String(item.orderType ?? 'ALGO').toLowerCase(),
+          tif: 'algo',
+          qty: amount(String(item.quantity ?? '0'), 'quantity', 'nonnegative'),
+          filledQty: '0',
+          price: String(item.price ?? item.triggerPrice ?? '0'),
+          isAlgo: true,
+        });
       }
       return { orders, algos };
     },
@@ -1028,7 +1074,14 @@ export function createBinanceClient(options: VenueClientOptions = {}): VenuePriv
       }
       try {
         const data = record(reply.data, 'Binance 委托详情');
+        if (data.symbol !== params.symbol) {
+          throw new ShapeError(`Binance 查单合约不一致：期望 ${params.symbol}，返回 ${String(data.symbol ?? '')}`);
+        }
         const ordId = checkedOrderId(data.orderId, params.ordId ?? undefined);
+        const clOrdId = typeof data.clientOrderId === 'string' ? data.clientOrderId : '';
+        if (params.clOrdId && clOrdId !== params.clOrdId) {
+          throw new ShapeError('Binance 查单 clientOrderId 不一致');
+        }
         const rawStatus = String(data.status ?? '');
         let status: RemoteOrderDetailInfo['status'];
         if (rawStatus === 'NEW') status = 'working';
@@ -1043,7 +1096,7 @@ export function createBinanceClient(options: VenueClientOptions = {}): VenuePriv
           venue: 'binance',
           symbol: params.symbol,
           ordId,
-          clOrdId: typeof data.clientOrderId === 'string' ? data.clientOrderId : '',
+          clOrdId,
           side: data.side === 'SELL' ? 'sell' : 'buy',
           reduceOnly: data.reduceOnly === true || data.reduceOnly === 'true',
           orderType: String(data.type ?? 'LIMIT').toLowerCase(),
@@ -1085,7 +1138,9 @@ export function createBinanceClient(options: VenueClientOptions = {}): VenuePriv
           clOrdId: typeof reply.data.clientOrderId === 'string' ? reply.data.clientOrderId : (params.clOrdId ?? ''),
         };
       }
-      if (st.code === -2011) return { kind: 'already_closed', code: '-2011', message: redactSecrets(st.msg || 'Unknown order sent', creds) };
+      if (st.code === -2011 && isPlainCodeMsgRefusal(reply.data)) {
+        return { kind: 'already_closed', code: '-2011', message: redactSecrets(st.msg || 'Unknown order sent', creds) };
+      }
       if (st.code !== undefined && BINANCE_REJECTED.has(st.code) && isPlainCodeMsgRefusal(reply.data)) {
         return { kind: 'rejected', code: String(st.code), message: redactSecrets(st.msg, creds) };
       }
@@ -1109,19 +1164,23 @@ export function createBinanceClient(options: VenueClientOptions = {}): VenuePriv
           throw new VenueClientError('binance', 'read-failed', redactSecrets(`Binance userTrades 读取失败（HTTP ${reply.status} ${st.msg}）`, creds));
         }
         const rows = reply.data;
-        let lastId: string | null = null;
+        let maxId: bigint | null = null;
         for (const item of rows) {
           const row = record(item, 'Binance 成交行');
           if (identifier(row.orderId, 'orderId') !== params.ordId || row.symbol !== params.symbol) {
             throw new VenueClientError('binance', 'read-failed', 'Binance 成交归属不一致');
           }
           const tradeId = identifier(row.id, 'tradeId');
-          lastId = tradeId;
+          if (!/^\d+$/.test(tradeId)) {
+            throw new VenueClientError('binance', 'read-failed', `Binance tradeId 非数字游标：${tradeId}`);
+          }
+          const tidNum = BigInt(tradeId);
+          if (maxId === null || tidNum > maxId) maxId = tidNum;
           const qty = amount(String(row.qty), 'qty', 'positive');
           const price = amount(String(row.price), 'price', 'positive');
-          // Binance commission 为正数扣费，统一转为负数口径（与 Bitget/OKX 保持一致：净费用支出 = -fee）
+          // Binance commission 正数为扣费、负数为返佣；统一转为负数扣费/正数返佣口径（净费用支出 = -fee）
           const rawComm = row.commission !== undefined && row.commission !== '' ? cashAmount(String(row.commission), 'commission') : '0';
-          const fee = cmp(rawComm, '0') > 0 ? sub('0', rawComm) : rawComm;
+          const fee = sub('0', rawComm);
           const existing = byTradeId.get(tradeId);
           if (existing) {
             if (cmp(existing.qty, qty) !== 0 || cmp(existing.price, price) !== 0) {
@@ -1142,15 +1201,16 @@ export function createBinanceClient(options: VenueClientOptions = {}): VenuePriv
           }
         }
         if (rows.length < PAGE_SIZE) break;
-        if (!lastId || !/^\d+$/.test(lastId)) {
+        if (maxId === null) {
           throw new VenueClientError('binance', 'read-failed', 'Binance userTrades 缺少有效分页游标');
         }
+        const cursorId = String(maxId);
         try {
-          cursorGuard(lastId, rows.length);
+          cursorGuard(cursorId, rows.length);
         } catch (err) {
           throw new VenueClientError('binance', 'read-failed', redactSecrets(describe(err), creds));
         }
-        fromId = String(BigInt(lastId) + 1n);
+        fromId = String(maxId + 1n);
       }
       return [...byTradeId.values()].sort((a, b) => a.ts - b.ts || a.tradeId.localeCompare(b.tradeId));
     },
@@ -1163,6 +1223,51 @@ export function createOkxClient(options: VenueClientOptions = {}): VenuePrivateC
   const now = options.now ?? Date.now;
   const timeoutMs = options.timeoutMs ?? DEFAULT_TIMEOUT_MS;
   const baseUrl = (options.baseUrl ?? 'https://www.okx.com').replace(/\/+$/, '');
+
+  const okxSpecCache = new Map<BitgetKoruSymbol, { mult: string; lotSz: string; minSz: string; fetchedAt: number }>();
+  const OKX_SPEC_TTL_MS = 5 * 60_000;
+
+  async function getOkxContractSpec(
+    symbol: BitgetKoruSymbol,
+    signal: AbortSignal,
+  ): Promise<{ mult: string; lotSz: string; minSz: string }> {
+    const cached = okxSpecCache.get(symbol);
+    if (cached && now() - cached.fetchedAt <= OKX_SPEC_TTL_MS) {
+      return { mult: cached.mult, lotSz: cached.lotSz, minSz: cached.minSz };
+    }
+    const instId = OKX_INST_ID_BY_SYMBOL[symbol];
+    const url = `${baseUrl}/api/v5/public/instruments?instType=SWAP&instId=${encodeURIComponent(instId)}`;
+    let reply: HttpReply;
+    try {
+      reply = await exchange(fetchImpl, timeoutMs, { url, method: 'GET', headers: { accept: 'application/json' }, allowUnparsed: true }, { signal });
+    } catch (err) {
+      throw new VenueClientError('okx', 'read-failed', `OKX 合约规格读取失败（${instId}）：${describe(err)}`);
+    }
+    const env = parseOkxReply(reply);
+    if (reply.status !== 200 || env.code !== '0' || env.data.length === 0 || !isRecord(env.data[0])) {
+      throw new VenueClientError('okx', 'read-failed', `OKX 合约规格缺失或无效（${instId}）`);
+    }
+    const row = env.data[0];
+    try {
+      const reqPos = (v: unknown, label: string): string => {
+        if (v === undefined || v === null || String(v).trim() === '') throw new ShapeError(`缺少${label}`);
+        return amount(String(v).trim(), label, 'positive');
+      };
+      const ctVal = reqPos(row.ctVal, 'ctVal');
+      const ctMult = reqPos(row.ctMult, 'ctMult');
+      const mult = amount(mul(ctVal, ctMult), 'ctVal*ctMult', 'positive');
+      const lotSz = reqPos(row.lotSz, 'lotSz');
+      const minSz = reqPos(row.minSz, 'minSz');
+      okxSpecCache.set(symbol, { mult, lotSz, minSz, fetchedAt: now() });
+      return { mult, lotSz, minSz };
+    } catch (err) {
+      throw new VenueClientError('okx', 'read-failed', `OKX 合约乘数解析失败（${instId}）：${describe(err)}`);
+    }
+  }
+
+  function contractsToShares(contracts: string, mult: string): string {
+    return mul(contracts, mult);
+  }
 
   function parseOkxReply(reply: HttpReply): { code: string | null; msg: string; data: unknown[] } {
     const root = isRecord(reply.data) ? reply.data : null;
@@ -1265,8 +1370,10 @@ export function createOkxClient(options: VenueClientOptions = {}): VenuePrivateC
       const acct = record(data[0], 'OKX 余额');
       const details = Array.isArray(acct.details) ? acct.details.map(item => record(item, 'detail')) : [];
       const usdt = details.find(d => d.ccy === 'USDT');
-      const equityUsd = optionalFiniteNumber(acct.totalEq ?? usdt?.eq) ?? 0;
-      const availableUsd = optionalFiniteNumber(usdt?.availEq ?? usdt?.availBal) ?? equityUsd;
+      const equityUsd = optionalFiniteNumber(acct.totalEq ?? usdt?.eq);
+      if (equityUsd === null) throw new VenueClientError('okx', 'read-failed', 'OKX 余额缺少权益字段');
+      const availableUsd = optionalFiniteNumber(usdt?.availEq ?? usdt?.availBal);
+      if (availableUsd === null) throw new VenueClientError('okx', 'read-failed', 'OKX 余额缺少可用保证金字段');
       return {
         equityUsd,
         availableUsd,
@@ -1283,8 +1390,10 @@ export function createOkxClient(options: VenueClientOptions = {}): VenuePrivateC
         const row = record(item, 'OKX 持仓行');
         if (typeof row.instId !== 'string' || !TARGET_OKX_INST_IDS.has(row.instId)) continue;
         const symbol = SYMBOL_BY_OKX_INST_ID[row.instId]!;
-        const rawPos = cashAmount(String(row.pos ?? '0'), 'pos');
-        if (isZero(rawPos)) continue;
+        const rawPosContracts = cashAmount(String(row.pos ?? '0'), 'pos');
+        if (isZero(rawPosContracts)) continue;
+        const spec = await getOkxContractSpec(symbol, signal);
+        const rawPos = contractsToShares(rawPosContracts, spec.mult);
         const posSide = row.posSide === 'long' || row.posSide === 'short' ? row.posSide : 'net';
         const side: 'long' | 'short' = posSide === 'net' ? (cmp(rawPos, '0') > 0 ? 'long' : 'short') : posSide;
         const qty = absDec(rawPos);
@@ -1310,7 +1419,10 @@ export function createOkxClient(options: VenueClientOptions = {}): VenuePrivateC
       const seenOrders = new Set<string>();
       const orderGuard = createPageCursorGuard('OKX 挂单游标重复');
       let after = '';
-      for (let page = 0; page < MAX_PAGES; page++) {
+      for (let page = 0; ; page++) {
+        if (page >= MAX_PAGES) {
+          throw new VenueClientError('okx', 'read-failed', 'OKX 挂单分页超过上限（L093）');
+        }
         const data = await signedGet(creds, '/api/v5/trade/orders-pending', { instType: 'SWAP', limit: String(PAGE_SIZE), ...(after ? { after } : {}) }, signal);
         const rows = data ?? [];
         let lastId = '';
@@ -1321,23 +1433,27 @@ export function createOkxClient(options: VenueClientOptions = {}): VenuePrivateC
           if (seenOrders.has(ordId)) throw new VenueClientError('okx', 'read-failed', 'OKX 挂单重复');
           seenOrders.add(ordId);
           if (typeof row.instId !== 'string' || !TARGET_OKX_INST_IDS.has(row.instId)) continue;
+          const symbol = SYMBOL_BY_OKX_INST_ID[row.instId]!;
+          const spec = await getOkxContractSpec(symbol, signal);
           orders.push({
             venue: 'okx',
-            symbol: SYMBOL_BY_OKX_INST_ID[row.instId]!,
+            symbol,
             ordId,
             clOrdId: typeof row.clOrdId === 'string' ? row.clOrdId : '',
             side: row.side === 'sell' ? 'sell' : 'buy',
             reduceOnly: row.reduceOnly === true || row.reduceOnly === 'true',
             orderType: String(row.ordType ?? 'post_only'),
             tif: String(row.ordType ?? 'post_only'),
-            qty: amount(String(row.sz ?? '0'), 'sz', 'nonnegative'),
-            filledQty: amount(String(row.accFillSz ?? '0'), 'accFillSz', 'nonnegative'),
+            qty: contractsToShares(amount(String(row.sz ?? '0'), 'sz', 'nonnegative'), spec.mult),
+            filledQty: contractsToShares(amount(String(row.accFillSz ?? '0'), 'accFillSz', 'nonnegative'), spec.mult),
             price: String(row.px ?? '0'),
             isAlgo: false,
           });
         }
         if (rows.length < PAGE_SIZE) break;
-        if (!lastId) break;
+        if (!lastId) {
+          throw new VenueClientError('okx', 'read-failed', 'OKX 挂单分页缺少游标（L093）');
+        }
         try {
           orderGuard(lastId, rows.length);
         } catch (err) {
@@ -1349,27 +1465,54 @@ export function createOkxClient(options: VenueClientOptions = {}): VenuePrivateC
       const algos: RemotePendingOrderInfo[] = [];
       const seenAlgos = new Set<string>();
       for (const ordType of OKX_ALGO_TYPES) {
-        const data = await signedGet(creds, '/api/v5/trade/orders-algo-pending', { instType: 'SWAP', ordType, limit: String(PAGE_SIZE) }, signal);
-        for (const item of data ?? []) {
-          const row = record(item, 'OKX 策略单');
-          if (typeof row.instId !== 'string' || !TARGET_OKX_INST_IDS.has(row.instId)) continue;
-          const algoId = identifier(row.algoId, 'algoId');
-          if (seenAlgos.has(algoId)) continue;
-          seenAlgos.add(algoId);
-          algos.push({
-            venue: 'okx',
-            symbol: SYMBOL_BY_OKX_INST_ID[row.instId]!,
-            ordId: algoId,
-            clOrdId: typeof row.algoClOrdId === 'string' ? row.algoClOrdId : '',
-            side: row.side === 'sell' ? 'sell' : 'buy',
-            reduceOnly: row.reduceOnly === true || row.reduceOnly === 'true',
-            orderType: ordType,
-            tif: 'algo',
-            qty: amount(String(row.sz ?? '0'), 'sz', 'nonnegative'),
-            filledQty: '0',
-            price: String(row.px ?? row.triggerPx ?? '0'),
-            isAlgo: true,
-          });
+        const algoGuard = createPageCursorGuard(`OKX 策略单(${ordType})游标重复`);
+        let algoAfter = '';
+        for (let page = 0; ; page++) {
+          if (page >= MAX_PAGES) {
+            throw new VenueClientError('okx', 'read-failed', `OKX 策略单(${ordType})分页超过上限（L093）`);
+          }
+          const data = await signedGet(
+            creds,
+            '/api/v5/trade/orders-algo-pending',
+            { instType: 'SWAP', ordType, limit: String(PAGE_SIZE), ...(algoAfter ? { after: algoAfter } : {}) },
+            signal,
+          );
+          const rows = data ?? [];
+          let lastAlgoId = '';
+          for (const item of rows) {
+            const row = record(item, 'OKX 策略单');
+            const algoId = identifier(row.algoId, 'algoId');
+            lastAlgoId = algoId;
+            if (typeof row.instId !== 'string' || !TARGET_OKX_INST_IDS.has(row.instId)) continue;
+            if (seenAlgos.has(algoId)) continue;
+            seenAlgos.add(algoId);
+            const symbol = SYMBOL_BY_OKX_INST_ID[row.instId]!;
+            const spec = await getOkxContractSpec(symbol, signal);
+            algos.push({
+              venue: 'okx',
+              symbol,
+              ordId: algoId,
+              clOrdId: typeof row.algoClOrdId === 'string' ? row.algoClOrdId : '',
+              side: row.side === 'sell' ? 'sell' : 'buy',
+              reduceOnly: row.reduceOnly === true || row.reduceOnly === 'true',
+              orderType: ordType,
+              tif: 'algo',
+              qty: contractsToShares(amount(String(row.sz ?? '0'), 'sz', 'nonnegative'), spec.mult),
+              filledQty: '0',
+              price: String(row.px ?? row.triggerPx ?? '0'),
+              isAlgo: true,
+            });
+          }
+          if (rows.length < PAGE_SIZE) break;
+          if (!lastAlgoId) {
+            throw new VenueClientError('okx', 'read-failed', `OKX 策略单(${ordType})分页缺少游标（L093）`);
+          }
+          try {
+            algoGuard(lastAlgoId, rows.length);
+          } catch (err) {
+            throw new VenueClientError('okx', 'read-failed', redactSecrets(describe(err), creds));
+          }
+          algoAfter = lastAlgoId;
         }
       }
       return { orders, algos };
@@ -1409,6 +1552,19 @@ export function createOkxClient(options: VenueClientOptions = {}): VenuePrivateC
       } catch (err) {
         return { kind: 'not-sent', message: describe(err) };
       }
+      let spec: { mult: string; lotSz: string; minSz: string };
+      try {
+        spec = await getOkxContractSpec(input.symbol, options.signal);
+      } catch (err) {
+        return { kind: 'not-sent', message: describe(err) };
+      }
+      const szContracts = divFloorToStep(input.qty, spec.mult, spec.lotSz);
+      if (isZero(szContracts) || cmp(szContracts, spec.minSz) < 0) {
+        return {
+          kind: 'not-sent',
+          message: `OKX ${input.symbol} 股数 ${input.qty} 按合约乘数 ${spec.mult} 折算张数 ${szContracts} 低于最小下单张数 ${spec.minSz}`,
+        };
+      }
       const instId = OKX_INST_ID_BY_SYMBOL[input.symbol];
       const posSide = input.posMode === 'one-way'
         ? 'net'
@@ -1421,7 +1577,7 @@ export function createOkxClient(options: VenueClientOptions = {}): VenuePrivateC
         posSide,
         ordType: input.orderType,
         px: input.price,
-        sz: input.qty,
+        sz: szContracts,
         ...(input.posMode === 'one-way' ? { reduceOnly: input.reduceOnly } : {}),
       };
       const res = await signedPost(creds, '/api/v5/trade/order', body, { signal: options.signal, beforeSend: options.beforeSend });
@@ -1465,9 +1621,17 @@ export function createOkxClient(options: VenueClientOptions = {}): VenuePrivateC
       const data = await signedGet(creds, '/api/v5/trade/order', { instId, ...(params.ordId ? { ordId: params.ordId } : { clOrdId: params.clOrdId! }) }, signal, true);
       if (data === null) return null;
       if (data.length === 0) throw new VenueClientError('okx', 'read-failed', 'OKX 查单成功但返回空数据（L093）');
+      const spec = await getOkxContractSpec(params.symbol, signal);
       try {
         const row = record(data[0], 'OKX 委托详情');
+        if (row.instId !== instId) {
+          throw new ShapeError(`OKX 查单合约不一致：期望 ${instId}，返回 ${String(row.instId ?? '')}`);
+        }
         const ordId = checkedOrderId(row.ordId, params.ordId ?? undefined);
+        const clOrdId = typeof row.clOrdId === 'string' ? row.clOrdId : '';
+        if (params.clOrdId && clOrdId !== params.clOrdId) {
+          throw new ShapeError('OKX 查单 clOrdId 不一致');
+        }
         const rawState = String(row.state ?? '');
         let status: RemoteOrderDetailInfo['status'];
         if (rawState === 'live') status = 'working';
@@ -1476,13 +1640,13 @@ export function createOkxClient(options: VenueClientOptions = {}): VenuePrivateC
         else if (rawState === 'canceled' && row.ordType === 'post_only' && row.cancelSource === '31') status = 'expired';
         else if (rawState === 'canceled' || rawState === 'mmp_canceled') status = 'canceled';
         else throw new ShapeError(`无法识别的 OKX 状态：${rawState}`);
-        const filledQty = amount(String(row.accFillSz || '0'), 'accFillSz', 'nonnegative');
-        const qty = amount(String(row.sz), 'sz', 'positive');
+        const filledQty = contractsToShares(amount(String(row.accFillSz || '0'), 'accFillSz', 'nonnegative'), spec.mult);
+        const qty = contractsToShares(amount(String(row.sz), 'sz', 'positive'), spec.mult);
         return {
           venue: 'okx',
           symbol: params.symbol,
           ordId,
-          clOrdId: typeof row.clOrdId === 'string' ? row.clOrdId : '',
+          clOrdId,
           side: row.side === 'sell' ? 'sell' : 'buy',
           reduceOnly: row.reduceOnly === true || row.reduceOnly === 'true',
           orderType: String(row.ordType ?? 'post_only'),
@@ -1518,6 +1682,7 @@ export function createOkxClient(options: VenueClientOptions = {}): VenuePrivateC
 
     async readOrderFills(creds, params, signal): Promise<BitgetKoruOrderFill[]> {
       const instId = OKX_INST_ID_BY_SYMBOL[params.symbol];
+      const spec = await getOkxContractSpec(params.symbol, signal);
       const byTradeId = new Map<string, BitgetKoruOrderFill>();
       const seenBillIds = new Set<string>();
       const cursorGuard = createPageCursorGuard('OKX 成交 billId 分页游标重复');
@@ -1545,7 +1710,7 @@ export function createOkxClient(options: VenueClientOptions = {}): VenuePrivateC
           prevBillNum = curNum;
           lastBillId = billId;
 
-          const qty = amount(String(row.fillSz), 'fillSz', 'positive');
+          const qty = contractsToShares(amount(String(row.fillSz), 'fillSz', 'positive'), spec.mult);
           const price = amount(String(row.fillPx), 'fillPx', 'positive');
           const fee = row.fee !== undefined && row.fee !== '' ? cashAmount(String(row.fee), 'fee') : '0';
           const existing = byTradeId.get(tradeId);

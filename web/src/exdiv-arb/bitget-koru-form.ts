@@ -1,14 +1,42 @@
 // Bitget 50× 跨所四腿 + 海力士保证金护盾纯函数工具（无 DOM 依赖，供页面与 Node 单测共用）。
-// 对齐冻结契约（20 条 /api/exdiv-arb/bitget-koru/* 路由与 BitgetKoruStateView）。
+// 与唯一契约真相源 src/exdiv-arb/bitget-koru/types.ts（含 previewId / expectedTermsRevision / expiresAt / risk.reduceOnlyWindowActive）1:1 对齐。
 
+export type BitgetKoruVenue = 'bitget' | 'binance' | 'okx';
+export type BitgetKoruSymbol = 'KORUUSDT' | 'SKHYNIXUSDT' | 'SKHYUSDT';
 export type CounterVenue = 'binance' | 'okx';
 export type HynixSplitMode = 'split_50_50' | 'skhynix_only' | 'skhy_only';
 export type PoolFaultPolicy = 'pause_all' | 'isolate_faulty';
 export type DividendBasis = 'estimated' | 'announced';
 export type HandoffMode = 'flat_confirm' | 'sync_remote';
 export type RepairMode = 'reduce_residual' | 'hedge_missing';
+export type BinanceAccountMode = 'standard' | 'portfolio-margin';
+export type BitgetKoruAccountSource = 'dedicated' | 'native' | 'oil';
+export type TierSource = 'venue' | 'fallback';
 export type LagGuardStatus = 'ok' | 'warn' | 'blocked';
 export type BitgetKoruAction = 'open' | 'close' | 'rebalance' | 'repair';
+export type BitgetKoruJobAction = BitgetKoruAction | 'reconcile' | 'handoff';
+export type BitgetKoruJobStatus = 'running' | 'completed' | 'stopped' | 'failed' | 'attention';
+export type BitgetKoruOrderRole =
+  | 'bk' | 'ck' | 'bs' | 'cs' | 'ba' | 'ca'
+  | 'ok' | 'xk' | 'os' | 'xs' | 'oa' | 'xa'
+  | 'rk' | 'rs' | 'ra'
+  | 'qk' | 'qs' | 'qa';
+export type BitgetKoruOrderStatus =
+  | 'intent'
+  | 'working'
+  | 'partially_filled'
+  | 'filled'
+  | 'canceled'
+  | 'expired'
+  | 'rejected'
+  | 'not_sent'
+  | 'uncertain'
+  | 'not_found_cleared';
+
+export const KORU_SYMBOL: BitgetKoruSymbol = 'KORUUSDT';
+export const SKHYNIX_SYMBOL: BitgetKoruSymbol = 'SKHYNIXUSDT';
+export const SKHY_SYMBOL: BitgetKoruSymbol = 'SKHYUSDT';
+export const ALL_SYMBOLS: readonly BitgetKoruSymbol[] = [KORU_SYMBOL, SKHYNIX_SYMBOL, SKHY_SYMBOL];
 
 export const DEFAULT_LAG_DROP_PCT = 5.0;
 export const MIN_LAG_DROP_PCT_FLOOR = 5.0;
@@ -23,6 +51,15 @@ export const DEFAULT_SWEET_SPOT_CAPS = {
   binanceKoruUsd: 250_000,
   okxHynixPerContractUsd: 200_000,
   okxKoruMaxShares: 50_000,
+} as const;
+
+export const DEFAULT_FEES = {
+  bitgetMakerBps: 2,
+  bitgetTakerBps: 6,
+  binanceMakerBps: 0,
+  binanceTakerBps: 5,
+  okxMakerBps: 2,
+  okxTakerBps: 5,
 } as const;
 
 export interface BitgetKoruFees {
@@ -43,24 +80,20 @@ export interface BitgetKoruCaps {
 }
 
 export interface BitgetKoruDividendTerms {
-  inQueue: boolean;
-  snapshotAt: string;
-  basis: DividendBasis;
-  expectedDividendRatePct: number;
-  expectedDividendUsdPerShare: number;
-  reduceOnlyWindowActive: boolean;
-  reduceOnlyStartAt?: string | null;
-  reduceOnlyEndAt?: string | null;
-  note?: string;
   confirmed: boolean;
-  confirmedAt?: number | null;
-  termsRevision?: number;
-  termsHash?: string | null;
+  inSettlementQueue: boolean;
+  snapshotTimeUtc8: string;
+  basis: DividendBasis;
+  expectedDividendPct: number;
+  reduceOnlyWindowStartUtc8: string;
+  reduceOnlyWindowEndUtc8: string;
+  termsRevision: number;
+  confirmedAt: number | null;
+  confirmedTermsHash: string | null;
 }
 
 export interface BitgetKoruConfig {
-  revision?: number;
-  updatedAt?: number;
+  revision: number;
   counterVenue: CounterVenue;
   hynixRatio: number;
   hynixSplitMode: HynixSplitMode;
@@ -80,164 +113,170 @@ export interface BitgetKoruConfig {
   dividendTerms: BitgetKoruDividendTerms;
   fundingTrapThresholdBps: number;
   warnCounterDivergencePct: number;
+  updatedAt: number;
+}
+
+export interface BookLevel {
+  price: string;
+  size: string;
+}
+
+export interface ContractRule {
+  venue: BitgetKoruVenue;
+  symbol: BitgetKoruSymbol;
+  venueSymbol: string;
+  tickSize: string;
+  quantityStep: string;
+  minQuantity: string;
+  maxQuantity: string;
+  contractMultiplier: string;
+  minNotionalUsd: string;
+}
+
+export interface LeverageTier {
+  maxNotionalUsd: number | null;
+  maxShares: number | null;
+  maxLeverage: number;
+  imr: number;
+  mmr: number;
 }
 
 export interface BitgetKoruLegQuote {
-  venue: 'bitget' | 'binance' | 'okx';
-  symbol: string;
-  instId?: string;
-  bid?: number | string | null;
-  ask?: number | string | null;
-  mid?: number | string | null;
-  bidSize?: number | string | null;
-  askSize?: number | string | null;
-  spreadBps?: number | null;
-  indexPrice?: number | string | null;
-  markPrice?: number | string | null;
-  fundingRate?: number | null;
-  fundingRateBps?: number | null;
-  fundingIntervalHours?: number | null;
-  nextFundingTime?: number | null;
-  maxLeverage?: number | null;
-  imr?: number | null;
-  mmr?: number | null;
-  tierLabel?: string | null;
-  tierSource?: 'exchange' | 'fallback' | string | null;
-  bookAgeMs?: number | null;
-  receivedAt?: number | null;
-  error?: string | null;
+  venue: BitgetKoruVenue;
+  symbol: BitgetKoruSymbol;
+  venueSymbol: string;
+  bids: BookLevel[];
+  asks: BookLevel[];
+  bestBid: string | null;
+  bestAsk: string | null;
+  mid: string | null;
+  spreadBps: number | null;
+  markPrice: string | null;
+  indexPrice: string | null;
+  fundingRate: number | null;
+  fundingIntervalHours: number | null;
+  nextFundingTime: number | null;
+  spec: ContractRule | null;
+  tiers: LeverageTier[];
+  tierSource: TierSource;
+  bookSourceTs: number | null;
+  bookReceivedAt: number | null;
+  effectiveBookAt: number | null;
+  error: string | null;
 }
 
 export interface BitgetKoruFundingTrap {
-  active?: boolean;
-  severity?: 'ok' | 'warn' | 'danger' | string;
-  windowLabel?: string;
-  fundingRateBps?: number | null;
-  thresholdBps?: number | null;
-  message?: string | null;
+  active: boolean;
+  severity: 'none' | 'warn' | 'critical';
+  reason: string | null;
+  nextSettlementUtc8: string | null;
+  netCycleBps: number | null;
+  netDailyBps: number | null;
+  trappedSymbols: string[];
 }
 
 export interface BitgetKoruMarketView {
   refreshedAt: number | null;
   stale: boolean;
   koruDiscountRealizedPct: number | null;
-  fundingTrap: BitgetKoruFundingTrap | boolean | null;
+  fundingTrap: BitgetKoruFundingTrap;
   legs: BitgetKoruLegQuote[];
   errors: string[];
 }
 
-export interface BitgetKoruAccountBase {
-  configured: boolean;
-  accountId?: string;
-  kind?: 'dedicated' | 'native' | 'oil' | string;
-  label?: string;
-  uidMasked?: string | null;
-  apiKeyMasked?: string | null;
-  accountMode?: string | null;
-  posMode?: string | null;
-  marginMode?: string | null;
-  enabled?: boolean;
-  status?: 'ready' | 'ok' | 'missing' | 'disabled' | 'attention' | 'revoked' | 'error' | string;
-  positionStatus?: 'flat' | 'open' | 'attention' | string;
-  equityUsd?: number | null;
-  availUsd?: number | null;
-  imUsd?: number | null;
-  mmUsd?: number | null;
-  koruShares?: number | null;
-  koruNotionalUsd?: number | null;
-  skhynixShares?: number | null;
-  skhynixNotionalUsd?: number | null;
-  skhyShares?: number | null;
-  skhyNotionalUsd?: number | null;
-  capUsedUsd?: number | null;
-  capLimitUsd?: number | null;
-  capUsedShares?: number | null;
-  capLimitShares?: number | null;
-  externalPositionCount?: number;
-  hasUncertainOrder?: boolean;
-  lastError?: string | null;
-  updatedAt?: number | null;
-  revision?: number;
-  positionRevision?: number;
+export interface BitgetKoruExternalPosition {
+  venue: BitgetKoruVenue;
+  uidMasked: string;
+  symbol: BitgetKoruSymbol;
+  side: 'long' | 'short';
+  remoteQty: string;
+  moduleOwnedQty: string;
+  externalQty: string;
+  notionalUsd: number;
+  note: string;
 }
 
-export interface BitgetKoruOkxAccountRow extends BitgetKoruAccountBase {
+export interface BitgetKoruAccountView {
   accountId: string;
+  venue: BitgetKoruVenue;
+  source: BitgetKoruAccountSource;
   label: string;
   enabled: boolean;
-  isTokenHolder?: boolean;
-  maxKoruShares?: number | null;
-  maxHynixUsd?: number | null;
+  configured: boolean;
+  uidMasked: string | null;
+  apiKeyMasked: string | null;
+  accountMode: BinanceAccountMode | 'cross' | null;
+  posMode: 'one-way' | 'hedge' | null;
+  status: 'missing' | 'ready' | 'attention' | 'disabled' | 'capped' | 'active_token' | 'unavailable';
+  attentionReason: string | null;
+  equityUsd: number | null;
+  availableUsd: number | null;
+  imUsd: number | null;
+  mmUsd: number | null;
+  maxKoruSharesOverride: number | null;
+  maxHynixUsdOverride: number | null;
+  ownedQtyBySymbol: Record<BitgetKoruSymbol, string>;
+  externalQtyBySymbol: Record<BitgetKoruSymbol, string>;
+  sharedMainUidGroup: string | null;
+  warnings: string[];
+  error: string | null;
+  updatedAt: number | null;
 }
 
 export interface BitgetKoruAccountsView {
-  bitget: BitgetKoruAccountBase | null;
-  binance: BitgetKoruAccountBase | null;
-  okx: BitgetKoruOkxAccountRow[];
-}
-
-export interface BitgetKoruExternalPosition {
-  venue: 'bitget' | 'binance' | 'okx' | string;
-  uidMasked?: string | null;
-  accountId?: string | null;
-  symbol: string;
-  side?: 'long' | 'short' | string;
-  totalRemoteShares?: number | string | null;
-  moduleOwnedShares?: number | string | null;
-  externalShares?: number | string | null;
-  notionalUsd?: number | null;
-  source?: string | null;
-  note?: string | null;
+  bitget: BitgetKoruAccountView;
+  binance: BitgetKoruAccountView;
+  okx: BitgetKoruAccountView[];
 }
 
 export interface BitgetKoruRiskView {
-  bitgetEquityUsd: number | null;
-  bitgetImUsd: number | null;
-  bitgetMmUsd: number | null;
-  bitgetKoruNotionalUsd: number | null;
+  bitgetEquityUsd: number;
+  bitgetImUsd: number;
+  bitgetMmUsd: number;
+  bitgetKoruNotionalUsd: number;
   bitgetLagDropPct: number;
   preShockBufferPct: number | null;
   postShockBufferPct: number | null;
   minBitgetLagBufferPct: number;
   lagGuardStatus: LagGuardStatus;
   lagGuardReason: string | null;
-  counterEquityUsd: number | null;
-  counterImUsd: number | null;
-  counterMmUsd: number | null;
-  counterKoruNotionalUsd: number | null;
+  counterEquityUsd: number;
+  counterImUsd: number;
+  counterMmUsd: number;
+  counterKoruNotionalUsd: number;
   tolerableBitgetDivergencePct: number | null;
   tolerableCounterDivergencePct: number | null;
   externalPositionsDetected: BitgetKoruExternalPosition[];
   gateBlockers: string[];
+  reduceOnlyWindowActive: boolean;
 }
 
 export interface BitgetKoruExposureView {
-  koruBitgetLongShares: number;
-  koruCounterShortShares: number;
-  koruNetShares: number;
-  skhynixBitgetShortShares: number;
-  skhynixCounterLongShares: number;
-  skhynixNetShares: number;
-  skhyBitgetShortShares: number;
-  skhyCounterLongShares: number;
-  skhyNetShares: number;
+  koruBitgetLongShares: string;
+  koruCounterShortShares: string;
+  koruNetShares: string;
+  skhynixBitgetShortShares: string;
+  skhynixCounterLongShares: string;
+  skhynixNetShares: string;
+  skhyBitgetShortShares: string;
+  skhyCounterLongShares: string;
+  skhyNetShares: string;
   totalNotionalDriftUsd: number;
   balanced: boolean;
 }
 
 export interface BitgetKoruLegBreakdown {
-  venue: 'bitget' | 'binance' | 'okx' | string;
-  symbol: string;
-  side: 'long' | 'short' | string;
-  role?: string;
+  venue: BitgetKoruVenue;
+  symbol: BitgetKoruSymbol;
+  side: 'buy' | 'sell';
   notionalUsd: number;
-  shares?: number | null;
-  leverage?: number | null;
-  imUsd?: number | null;
-  mmUsd?: number | null;
-  tierLabel?: string | null;
-  makerFeeBps?: number | null;
-  takerFeeBps?: number | null;
+  shares: string;
+  imUsd: number;
+  mmUsd: number;
+  maxLeverage: number;
+  tierSource: TierSource;
+  makerFeeBps: number;
+  takerFeeBps: number;
 }
 
 export interface BitgetKoruCapitalPlan {
@@ -250,8 +289,8 @@ export interface BitgetKoruCapitalPlan {
   recommendedBitgetPct: number;
   recommendedCounterPct: number;
   safeMaxKoruUsd: number;
-  safeMaxKoruShares: number | null;
-  bindingConstraint: string | null;
+  safeMaxKoruShares: string;
+  bindingConstraint: string;
   legsBreakdown: BitgetKoruLegBreakdown[];
   roundTripMakerFeeUsd: number;
   roundTripMakerTakerFeeUsd: number;
@@ -264,82 +303,108 @@ export interface BitgetKoruCapitalPlan {
   expectedNetRoiOnCapitalPct: number;
 }
 
+export interface BitgetKoruOrderFill {
+  tradeId: string;
+  ordId: string;
+  symbol: BitgetKoruSymbol;
+  side: 'buy' | 'sell';
+  qty: string;
+  price: string;
+  fee: string;
+  feeCcy: string | null;
+  ts: number;
+}
+
 export interface BitgetKoruOrderRecord {
   clOrdId: string;
-  remoteOrderId?: string | null;
-  venue: 'bitget' | 'binance' | 'okx' | string;
-  uidMasked?: string | null;
-  symbol: string;
-  side: 'buy' | 'sell' | string;
-  orderType?: string | null;
-  reduceOnly?: boolean;
-  requestedQty?: string | number | null;
-  filledQty?: string | number | null;
-  avgPrice?: string | number | null;
-  fee?: string | number | null;
-  status: string;
-  error?: string | null;
-  updatedAt?: number | null;
+  jobId: string;
+  venue: BitgetKoruVenue;
+  accountId: string;
+  uid?: string;
+  uidMasked?: string;
+  role: BitgetKoruOrderRole;
+  symbol: BitgetKoruSymbol;
+  side: 'buy' | 'sell';
+  orderType: 'post_only' | 'ioc';
+  reduceOnly: boolean;
+  price: string;
+  qty: string;
+  remoteOrdId: string | null;
+  status: BitgetKoruOrderStatus;
+  filledQty: string;
+  avgPx: string | null;
+  fee: string;
+  bookedFilledQty: string;
+  bookedFee: string;
+  fillsByTradeId: Record<string, BitgetKoruOrderFill>;
+  lastPossibleSendAt: number | null;
+  consecutiveMisses: number;
+  lastError: string | null;
+  createdAt: number;
+  updatedAt: number;
 }
 
 export interface BitgetKoruJob {
   id: string;
-  requestId?: string | null;
-  action: BitgetKoruAction | 'handoff' | 'reconcile' | string;
-  status: 'queued' | 'running' | 'stopping' | 'completed' | 'partial' | 'attention' | 'failed' | 'stopped' | string;
-  summary?: string | null;
-  targetAccountId?: string | null;
-  completedSlices?: number;
-  totalSlices?: number;
-  createdAt?: number | null;
-  updatedAt?: number | null;
-  orders?: BitgetKoruOrderRecord[];
+  requestId: string;
+  action: BitgetKoruJobAction;
+  status: BitgetKoruJobStatus;
+  message: string | null;
+  targetKoruUsd: number | null;
+  targetKoruShares: string | null;
+  counterVenue: CounterVenue;
+  l084Exempt: boolean;
+  stopRequested: boolean;
+  orders: BitgetKoruOrderRecord[];
+  createdAt: number;
+  updatedAt: number;
 }
 
 export interface BitgetKoruPreviewLeg {
-  venue: 'bitget' | 'binance' | 'okx' | string;
-  accountId?: string | null;
-  uidMasked?: string | null;
-  symbol: string;
-  side: 'buy' | 'sell' | 'long' | 'short' | string;
-  orderMode?: 'post_only' | 'ioc' | 'limit' | string;
-  reduceOnly?: boolean;
-  qtyShares?: number | string;
-  notionalUsd?: number;
-  limitPrice?: number | string | null;
-  estimatedFeeUsd?: number | null;
-  note?: string | null;
+  venue: BitgetKoruVenue;
+  accountId: string;
+  uidMasked: string | null;
+  symbol: BitgetKoruSymbol;
+  side: 'buy' | 'sell';
+  reduceOnly: boolean;
+  orderType: 'post_only' | 'ioc';
+  shares: string;
+  limitPrice: string;
+  notionalUsd: number;
+  estimatedFeeUsd: number;
+  role: BitgetKoruOrderRole;
 }
 
 export interface BitgetKoruPreview {
   ok: boolean;
   action: BitgetKoruAction;
+  previewId: string;
   requestDigest: string;
+  expectedTermsRevision: number;
+  expiresAt: number;
   legs: BitgetKoruPreviewLeg[];
   totalKoruUsd: number;
-  totalKoruShares: number;
+  totalKoruShares: string;
   totalHynixUsd: number;
   estimatedFeeUsd: number;
-  projectedRisk: Partial<BitgetKoruRiskView> | null;
+  projectedRisk: BitgetKoruRiskView;
   warnings: string[];
   blockers: string[];
   l084Exempt: boolean;
   requiresTermsHash: string | null;
   generatedAt: number;
-  expiresAt?: number;
-  previewId?: string;
 }
 
 export interface BitgetKoruStateView {
-  version: number;
+  version: 1;
   updatedAt: number;
   degradedReason: string | null;
   config: BitgetKoruConfig;
-  market: BitgetKoruMarketView | null;
+  market: BitgetKoruMarketView;
   accounts: BitgetKoruAccountsView;
-  risk: BitgetKoruRiskView | null;
-  exposure: BitgetKoruExposureView | null;
-  capitalPlan: BitgetKoruCapitalPlan | null;
+  risk: BitgetKoruRiskView;
+  exposure: BitgetKoruExposureView;
+  capitalPlan: BitgetKoruCapitalPlan;
   activeJob: BitgetKoruJob | null;
   recentJobs: BitgetKoruJob[];
   ledgerBlocked: boolean;
@@ -386,11 +451,8 @@ export const ACTION_LABELS: Record<string, string> = {
 };
 
 export const JOB_STATUS_LABELS: Record<string, string> = {
-  queued: '排队中',
   running: '执行中',
-  stopping: '停止中',
   completed: '已完成',
-  partial: '部分完成',
   attention: '待人工核对',
   failed: '失败',
   stopped: '已停止',
@@ -507,47 +569,251 @@ export function capBarTone(used: number | null | undefined, limit: number | null
   return 'is-ok';
 }
 
-export function normalizeFundingTrap(trap: BitgetKoruMarketView['fundingTrap'] | undefined): {
+export function legReferencePrice(leg: BitgetKoruLegQuote | undefined): number | null {
+  if (!leg) return null;
+  return finiteNum(leg.indexPrice) ?? finiteNum(leg.markPrice) ?? finiteNum(leg.mid);
+}
+
+export function legTopTier(leg: BitgetKoruLegQuote): LeverageTier | null {
+  return leg.tiers.length > 0 ? leg.tiers[0]! : null;
+}
+
+export function legTierSummary(tier: LeverageTier | null): string {
+  if (!tier) return '—';
+  if (tier.maxShares !== null && tier.maxShares > 0) return `≤ ${formatShares(tier.maxShares, 0)} 股`;
+  if (tier.maxNotionalUsd !== null && tier.maxNotionalUsd > 0) return `≤ ${formatUsdAbs(tier.maxNotionalUsd, 0)}`;
+  return '无限档';
+}
+
+export function legBookAgeMs(leg: BitgetKoruLegQuote, referenceNowMs: number): number | null {
+  const ts = leg.effectiveBookAt ?? leg.bookReceivedAt ?? leg.bookSourceTs;
+  if (ts === null || !Number.isFinite(ts)) return null;
+  return Math.max(0, referenceNowMs - ts);
+}
+
+export function accountExternalPositionCount(account: BitgetKoruAccountView | null | undefined): number {
+  if (!account) return 0;
+  let count = 0;
+  for (const sym of ALL_SYMBOLS) {
+    const qty = finiteNum(account.externalQtyBySymbol[sym]);
+    if (qty !== null && qty > 0) count += 1;
+  }
+  return count;
+}
+
+export function accountSymbolNotionalUsd(
+  account: BitgetKoruAccountView | null | undefined,
+  symbol: BitgetKoruSymbol,
+  legs: readonly BitgetKoruLegQuote[],
+): number {
+  if (!account) return 0;
+  const owned = finiteNum(account.ownedQtyBySymbol[symbol]) ?? 0;
+  const ext = finiteNum(account.externalQtyBySymbol[symbol]) ?? 0;
+  const totalQty = Math.abs(owned) + Math.abs(ext);
+  if (totalQty <= 0) return 0;
+  const leg = legs.find(l => l.venue === account.venue && l.symbol === symbol);
+  const px = legReferencePrice(leg) ?? 0;
+  return totalQty * px;
+}
+
+export function accountMaxContractNotionalUsd(
+  account: BitgetKoruAccountView | null | undefined,
+  legs: readonly BitgetKoruLegQuote[],
+): number {
+  if (!account) return 0;
+  return Math.max(...ALL_SYMBOLS.map(sym => accountSymbolNotionalUsd(account, sym, legs)));
+}
+
+export function accountKoruTotalShares(account: BitgetKoruAccountView | null | undefined): number {
+  if (!account) return 0;
+  const owned = Math.abs(finiteNum(account.ownedQtyBySymbol[KORU_SYMBOL]) ?? 0);
+  const ext = Math.abs(finiteNum(account.externalQtyBySymbol[KORU_SYMBOL]) ?? 0);
+  return owned + ext;
+}
+
+export function normalizeFundingTrap(trap: BitgetKoruFundingTrap | null | undefined): {
   active: boolean;
-  message: string;
-  windowLabel: string;
-  fundingRateBps: number | null;
+  severity: 'none' | 'warn' | 'critical';
+  reason: string;
+  nextSettlementUtc8: string;
+  netCycleBps: number | null;
+  netDailyBps: number | null;
+  trappedSymbols: string[];
 } {
   if (!trap) {
-    return { active: false, message: '', windowLabel: '冬令时 08:00 UTC+8（00:00 UTC）', fundingRateBps: null };
-  }
-  if (typeof trap === 'boolean') {
     return {
-      active: trap,
-      windowLabel: '冬令时 08:00 UTC+8（00:00 UTC）',
-      fundingRateBps: null,
-      message: trap
-        ? '检测到除息前冬令时 08:00 UTC+8 负资金费陷阱风险：空头 KORU 可能承受高额负费率扣费，请核对结算周期与净收益后再开仓。'
-        : '',
+      active: false,
+      severity: 'none',
+      reason: '',
+      nextSettlementUtc8: '冬令时 08:00 UTC+8（00:00 UTC）',
+      netCycleBps: null,
+      netDailyBps: null,
+      trappedSymbols: [],
     };
   }
   const active = Boolean(trap.active);
   return {
     active,
-    windowLabel: trap.windowLabel || '冬令时 08:00 UTC+8（00:00 UTC）',
-    fundingRateBps: finiteNum(trap.fundingRateBps),
-    message: trap.message
-      || (active
-        ? '检测到除息前冬令时 08:00 UTC+8 负资金费陷阱风险：请核对对手所资金费率、结算周期与预计拖累后再执行开仓。'
-        : ''),
+    severity: trap.severity ?? (active ? 'warn' : 'none'),
+    reason: trap.reason ?? (active
+      ? '检测到除息前冬令时 08:00 UTC+8 负资金费陷阱风险：请核对对手所资金费率、结算周期与预计拖累后再执行开仓。'
+      : ''),
+    nextSettlementUtc8: trap.nextSettlementUtc8 || '冬令时 08:00 UTC+8（00:00 UTC）',
+    netCycleBps: finiteNum(trap.netCycleBps),
+    netDailyBps: finiteNum(trap.netDailyBps),
+    trappedSymbols: Array.isArray(trap.trappedSymbols) ? trap.trappedSymbols : [],
   };
 }
 
+// 纯 JS SHA-256（FIPS 180-4），与后端 pricing.ts computeDividendTermsHash 完全一致，
+// 在纯 HTTP 内网环境无 crypto.subtle 时也可同步计算 16 位条款摘要。
+const SHA256_K = [
+  0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
+  0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+  0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+  0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+  0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+  0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+  0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+  0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
+];
+
+function rotr(x: number, n: number): number {
+  return (x >>> n) | (x << (32 - n));
+}
+
+function sha256HexUtf8(text: string): string {
+  const bytes = new TextEncoder().encode(text);
+  const bitLen = bytes.length * 8;
+  const paddedLen = Math.ceil((bytes.length + 9) / 64) * 64;
+  const buf = new Uint8Array(paddedLen);
+  buf.set(bytes);
+  buf[bytes.length] = 0x80;
+  const view = new DataView(buf.buffer);
+  view.setUint32(paddedLen - 8, Math.floor(bitLen / 0x1_0000_0000), false);
+  view.setUint32(paddedLen - 4, bitLen >>> 0, false);
+
+  let h0 = 0x6a09e667;
+  let h1 = 0xbb67ae85;
+  let h2 = 0x3c6ef372;
+  let h3 = 0xa54ff53a;
+  let h4 = 0x510e527f;
+  let h5 = 0x9b05688c;
+  let h6 = 0x1f83d9ab;
+  let h7 = 0x5be0cd19;
+  const w = new Uint32Array(64);
+
+  for (let offset = 0; offset < paddedLen; offset += 64) {
+    for (let i = 0; i < 16; i++) w[i] = view.getUint32(offset + i * 4, false);
+    for (let i = 16; i < 64; i++) {
+      const s0 = rotr(w[i - 15]!, 7) ^ rotr(w[i - 15]!, 18) ^ (w[i - 15]! >>> 3);
+      const s1 = rotr(w[i - 2]!, 17) ^ rotr(w[i - 2]!, 19) ^ (w[i - 2]! >>> 10);
+      w[i] = (w[i - 16]! + s0 + w[i - 7]! + s1) >>> 0;
+    }
+    let a = h0;
+    let b = h1;
+    let c = h2;
+    let d = h3;
+    let e = h4;
+    let f = h5;
+    let g = h6;
+    let h = h7;
+    for (let i = 0; i < 64; i++) {
+      const S1 = rotr(e, 6) ^ rotr(e, 11) ^ rotr(e, 25);
+      const ch = (e & f) ^ (~e & g);
+      const temp1 = (h + S1 + ch + SHA256_K[i]! + w[i]!) >>> 0;
+      const S0 = rotr(a, 2) ^ rotr(a, 13) ^ rotr(a, 22);
+      const maj = (a & b) ^ (a & c) ^ (b & c);
+      const temp2 = (S0 + maj) >>> 0;
+      h = g;
+      g = f;
+      f = e;
+      e = (d + temp1) >>> 0;
+      d = c;
+      c = b;
+      b = a;
+      a = (temp1 + temp2) >>> 0;
+    }
+    h0 = (h0 + a) >>> 0;
+    h1 = (h1 + b) >>> 0;
+    h2 = (h2 + c) >>> 0;
+    h3 = (h3 + d) >>> 0;
+    h4 = (h4 + e) >>> 0;
+    h5 = (h5 + f) >>> 0;
+    h6 = (h6 + g) >>> 0;
+    h7 = (h7 + h) >>> 0;
+  }
+
+  return [h0, h1, h2, h3, h4, h5, h6, h7].map(v => v.toString(16).padStart(8, '0')).join('');
+}
+
+const round4 = (v: number): number => Math.round(v * 10_000) / 10_000;
+
+export function computeDividendTermsHash(
+  terms: Pick<
+    BitgetKoruDividendTerms,
+    | 'inSettlementQueue'
+    | 'snapshotTimeUtc8'
+    | 'basis'
+    | 'expectedDividendPct'
+    | 'reduceOnlyWindowStartUtc8'
+    | 'reduceOnlyWindowEndUtc8'
+  >,
+): string {
+  const payload = JSON.stringify({
+    inSettlementQueue: Boolean(terms.inSettlementQueue),
+    snapshotTimeUtc8: terms.snapshotTimeUtc8.trim(),
+    basis: terms.basis,
+    expectedDividendPct: round4(Number(terms.expectedDividendPct) || 0),
+    reduceOnlyWindowStartUtc8: terms.reduceOnlyWindowStartUtc8.trim(),
+    reduceOnlyWindowEndUtc8: terms.reduceOnlyWindowEndUtc8.trim(),
+  });
+  return sha256HexUtf8(payload).slice(0, 16);
+}
+
+/** 严格解析 UTC+8 时间串（防 02-31 滚月），支持 YYYY-MM-DD HH:mm[:ss] 或含时区 ISO 串。 */
+export function parseUtc8TimestampStrict(raw: string): number | null {
+  const text = raw.trim();
+  if (!text) return null;
+  if (/(?:Z|[+-]\d{2}:?\d{2})$/i.test(text)) {
+    const mDate = /^(\d{4})-(\d{2})-(\d{2})/.exec(text);
+    if (mDate) {
+      const y = Number(mDate[1]);
+      const mo = Number(mDate[2]);
+      const d = Number(mDate[3]);
+      const check = new Date(Date.UTC(y, mo - 1, d));
+      if (check.getUTCFullYear() !== y || check.getUTCMonth() !== mo - 1 || check.getUTCDate() !== d) {
+        return null;
+      }
+    }
+    const parsed = Date.parse(text);
+    return Number.isFinite(parsed) ? parsed : null;
+  }
+  const match = /^(\d{4})-(\d{2})-(\d{2})[ T](\d{2}):(\d{2})(?::(\d{2}))?$/.exec(text);
+  if (!match) return null;
+  const y = Number(match[1]);
+  const mo = Number(match[2]);
+  const d = Number(match[3]);
+  const hh = Number(match[4]);
+  const mm = Number(match[5]);
+  const ss = Number(match[6] ?? '0');
+  if (hh > 23 || mm > 59 || ss > 59) return null;
+  const check = new Date(Date.UTC(y, mo - 1, d));
+  if (check.getUTCFullYear() !== y || check.getUTCMonth() !== mo - 1 || check.getUTCDate() !== d) {
+    return null;
+  }
+  const iso = `${match[1]}-${match[2]}-${match[3]}T${match[4]}:${match[5]}:${match[6] ?? '00'}+08:00`;
+  const parsed = Date.parse(iso);
+  return Number.isFinite(parsed) ? parsed : null;
+}
+
 export interface DividendTermsDraft {
-  inQueue: boolean;
-  snapshotAt: string;
+  inSettlementQueue: boolean;
+  snapshotTimeUtc8: string;
   basis: DividendBasis;
-  expectedDividendRatePct: string;
-  expectedDividendUsdPerShare: string;
-  reduceOnlyWindowActive: boolean;
-  reduceOnlyStartAt: string;
-  reduceOnlyEndAt: string;
-  note: string;
+  expectedDividendPct: string;
+  reduceOnlyWindowStartUtc8: string;
+  reduceOnlyWindowEndUtc8: string;
   confirmed: boolean;
 }
 
@@ -595,54 +861,48 @@ export function configToDraft(config: BitgetKoruConfig): BitgetKoruConfigDraft {
     poolFaultPolicy: config.poolFaultPolicy ?? 'pause_all',
     totalCapitalUsd: String(config.totalCapitalUsd ?? 60_000),
     defaultSliceUsd: String(config.defaultSliceUsd ?? 5_000),
-    maxSlippageBps: String(config.maxSlippageBps ?? 35),
-    maxChaseAttempts: String(config.maxChaseAttempts ?? 5),
+    maxSlippageBps: String(config.maxSlippageBps ?? 25),
+    maxChaseAttempts: String(config.maxChaseAttempts ?? 3),
     chaseWaitMs: String(config.chaseWaitMs ?? 1_500),
-    sliceIntervalSec: String(config.sliceIntervalSec ?? 2),
-    maxSpreadBps: String(config.maxSpreadBps ?? 40),
-    maxBookAgeMs: String(config.maxBookAgeMs ?? 5_000),
-    bitgetMakerBps: String(config.fees?.bitgetMakerBps ?? 2),
-    bitgetTakerBps: String(config.fees?.bitgetTakerBps ?? 6),
-    binanceMakerBps: String(config.fees?.binanceMakerBps ?? 0),
-    binanceTakerBps: String(config.fees?.binanceTakerBps ?? 5),
-    okxMakerBps: String(config.fees?.okxMakerBps ?? 2),
-    okxTakerBps: String(config.fees?.okxTakerBps ?? 5),
+    sliceIntervalSec: String(config.sliceIntervalSec ?? 1),
+    maxSpreadBps: String(config.maxSpreadBps ?? 80),
+    maxBookAgeMs: String(config.maxBookAgeMs ?? 10_000),
+    bitgetMakerBps: String(config.fees?.bitgetMakerBps ?? DEFAULT_FEES.bitgetMakerBps),
+    bitgetTakerBps: String(config.fees?.bitgetTakerBps ?? DEFAULT_FEES.bitgetTakerBps),
+    binanceMakerBps: String(config.fees?.binanceMakerBps ?? DEFAULT_FEES.binanceMakerBps),
+    binanceTakerBps: String(config.fees?.binanceTakerBps ?? DEFAULT_FEES.binanceTakerBps),
+    okxMakerBps: String(config.fees?.okxMakerBps ?? DEFAULT_FEES.okxMakerBps),
+    okxTakerBps: String(config.fees?.okxTakerBps ?? DEFAULT_FEES.okxTakerBps),
     bitgetPerContractUsd: String(config.caps?.bitgetPerContractUsd ?? DEFAULT_SWEET_SPOT_CAPS.bitgetPerContractUsd),
     binanceHynixPerContractUsd: String(config.caps?.binanceHynixPerContractUsd ?? DEFAULT_SWEET_SPOT_CAPS.binanceHynixPerContractUsd),
     binanceKoruUsd: String(config.caps?.binanceKoruUsd ?? DEFAULT_SWEET_SPOT_CAPS.binanceKoruUsd),
     okxHynixPerContractUsd: String(config.caps?.okxHynixPerContractUsd ?? DEFAULT_SWEET_SPOT_CAPS.okxHynixPerContractUsd),
     okxKoruMaxShares: String(config.caps?.okxKoruMaxShares ?? DEFAULT_SWEET_SPOT_CAPS.okxKoruMaxShares),
     fundingTrapThresholdBps: String(config.fundingTrapThresholdBps ?? 25),
-    warnCounterDivergencePct: String(config.warnCounterDivergencePct ?? 8),
+    warnCounterDivergencePct: String(config.warnCounterDivergencePct ?? 10),
     dividendTerms: {
-      inQueue: Boolean(t?.inQueue),
-      snapshotAt: t?.snapshotAt ?? '',
+      inSettlementQueue: Boolean(t?.inSettlementQueue),
+      snapshotTimeUtc8: t?.snapshotTimeUtc8 ?? '',
       basis: t?.basis === 'announced' ? 'announced' : 'estimated',
-      expectedDividendRatePct: String(t?.expectedDividendRatePct ?? 0),
-      expectedDividendUsdPerShare: String(t?.expectedDividendUsdPerShare ?? 0),
-      reduceOnlyWindowActive: Boolean(t?.reduceOnlyWindowActive),
-      reduceOnlyStartAt: t?.reduceOnlyStartAt ?? '',
-      reduceOnlyEndAt: t?.reduceOnlyEndAt ?? '',
-      note: t?.note ?? '',
+      expectedDividendPct: String(t?.expectedDividendPct ?? 0),
+      reduceOnlyWindowStartUtc8: t?.reduceOnlyWindowStartUtc8 ?? '',
+      reduceOnlyWindowEndUtc8: t?.reduceOnlyWindowEndUtc8 ?? '',
       confirmed: Boolean(t?.confirmed),
     },
   };
 }
 
-/** 仅比较影响派息队列门禁的条款字段；任一变化均须重新勾选确认。 */
+/** 仅比较影响派息队列门禁的 6 个条款字段；任一变化均须先保存（confirmed: false）再二次确认。 */
 export function isDividendTermsContentChanged(
   draft: DividendTermsDraft,
   serverTerms: BitgetKoruDividendTerms,
 ): boolean {
-  if (draft.inQueue !== Boolean(serverTerms.inQueue)) return true;
-  if (draft.snapshotAt.trim() !== (serverTerms.snapshotAt ?? '').trim()) return true;
+  if (draft.inSettlementQueue !== Boolean(serverTerms.inSettlementQueue)) return true;
+  if (draft.snapshotTimeUtc8.trim() !== (serverTerms.snapshotTimeUtc8 ?? '').trim()) return true;
   if (draft.basis !== (serverTerms.basis === 'announced' ? 'announced' : 'estimated')) return true;
-  if (draft.expectedDividendRatePct.trim() !== String(serverTerms.expectedDividendRatePct ?? 0)) return true;
-  if (draft.expectedDividendUsdPerShare.trim() !== String(serverTerms.expectedDividendUsdPerShare ?? 0)) return true;
-  if (draft.reduceOnlyWindowActive !== Boolean(serverTerms.reduceOnlyWindowActive)) return true;
-  if (draft.reduceOnlyStartAt.trim() !== (serverTerms.reduceOnlyStartAt ?? '').trim()) return true;
-  if (draft.reduceOnlyEndAt.trim() !== (serverTerms.reduceOnlyEndAt ?? '').trim()) return true;
-  if (draft.note.trim() !== (serverTerms.note ?? '').trim()) return true;
+  if (draft.expectedDividendPct.trim() !== String(serverTerms.expectedDividendPct ?? 0)) return true;
+  if (draft.reduceOnlyWindowStartUtc8.trim() !== (serverTerms.reduceOnlyWindowStartUtc8 ?? '').trim()) return true;
+  if (draft.reduceOnlyWindowEndUtc8.trim() !== (serverTerms.reduceOnlyWindowEndUtc8 ?? '').trim()) return true;
   return false;
 }
 
@@ -665,6 +925,7 @@ export function isConfigDraftDirty(draft: BitgetKoruConfigDraft, config: BitgetK
 export function dividendTermsGateStatus(
   terms: BitgetKoruDividendTerms | null | undefined,
   draft?: DividendTermsDraft | null,
+  reduceOnlyWindowActive = false,
 ): {
   code: 'confirmed' | 'pending' | 'reconfirm_needed' | 'reduce_only_window';
   label: string;
@@ -672,6 +933,15 @@ export function dividendTermsGateStatus(
   canOpen: boolean;
   detail: string;
 } {
+  if (reduceOnlyWindowActive) {
+    return {
+      code: 'reduce_only_window',
+      label: '只减窗口中',
+      tone: 'danger',
+      canOpen: false,
+      detail: '当前处于 Bitget reduce-only 只减窗口（risk.reduceOnlyWindowActive），禁止新开仓/加仓；只减平仓与减险修复按 L084 不受阻断。',
+    };
+  }
   if (!terms) {
     return {
       code: 'pending',
@@ -681,45 +951,26 @@ export function dividendTermsGateStatus(
       detail: '尚未读取到派息队列条款，实盘开仓已阻断。',
     };
   }
-  const activeReduceOnly = draft ? draft.reduceOnlyWindowActive : Boolean(terms.reduceOnlyWindowActive);
-  if (activeReduceOnly) {
-    return {
-      code: 'reduce_only_window',
-      label: '只减窗口中',
-      tone: 'danger',
-      canOpen: false,
-      detail: '当前处于 Bitget reduce-only 只减窗口，禁止新开仓/加仓；只减平仓与减险修复按 L084 不受阻断。',
-    };
-  }
   if (draft && isDividendTermsContentChanged(draft, terms)) {
     return {
       code: 'reconfirm_needed',
-      label: '条款变更需重确认',
+      label: '条款已改需先保存',
       tone: 'warn',
       canOpen: false,
-      detail: '条款内容已编辑，保存前必须重新勾选「我已核实 Bitget 派息队列与快照条款」并保存。',
+      detail: '条款内容已编辑，已清除确认状态。请先点击「保存条款」（提交 confirmed: false），保存后再点击「核实并确认派息条款」。',
     };
   }
-  if (draft && !draft.confirmed) {
+  if (!terms.inSettlementQueue || !terms.confirmed || !terms.snapshotTimeUtc8.trim() || !terms.confirmedTermsHash) {
     return {
       code: 'pending',
       label: '待确认',
       tone: 'warn',
       canOpen: false,
-      detail: '请核实 KORUUSDT 在现金股息结算队列内、填写快照时间并勾选确认。',
-    };
-  }
-  if (!terms.inQueue || !terms.confirmed || !terms.snapshotAt.trim()) {
-    return {
-      code: 'pending',
-      label: '待确认',
-      tone: 'warn',
-      canOpen: false,
-      detail: !terms.inQueue
-        ? '当前未标记 KORUUSDT 位于现金股息结算队列内，禁止实盘开仓。'
-        : !terms.snapshotAt.trim()
-          ? '缺少派息快照时间，请填写后重新确认。'
-          : '派息条款尚未确认，禁止实盘开仓。',
+      detail: !terms.inSettlementQueue
+        ? '当前未标记 KORUUSDT 位于现金股息结算队列内，请勾选并保存条款后再确认。'
+        : !terms.snapshotTimeUtc8.trim()
+          ? '缺少派息快照时间（UTC+8），请填写并保存条款后再确认。'
+          : '条款已保存但尚未完成二次核实确认，请勾选核实框并点击「核实并确认派息条款」。',
     };
   }
   return {
@@ -727,7 +978,7 @@ export function dividendTermsGateStatus(
     label: '已确认',
     tone: 'ok',
     canOpen: true,
-    detail: `已绑定快照 ${terms.snapshotAt}（${DIVIDEND_BASIS_LABELS[terms.basis]}，预期派息率 ${formatPct(terms.expectedDividendRatePct)} / $${terms.expectedDividendUsdPerShare}）。`,
+    detail: `已绑定快照 ${terms.snapshotTimeUtc8}（${DIVIDEND_BASIS_LABELS[terms.basis]}，预期派息率 ${formatPct(terms.expectedDividendPct)}，修订 v${terms.termsRevision}，摘要 ${terms.confirmedTermsHash}）。`,
   };
 }
 
@@ -738,6 +989,55 @@ function parseFinite(raw: string, label: string, min: number, max: number): { va
   if (!Number.isFinite(n)) return { error: `${label}必须为有效数字` };
   if (n < min || n > max) return { error: `${label}须在 ${min} 至 ${max} 之间` };
   return { value: n };
+}
+
+export function validateDividendTermsDraft(
+  terms: DividendTermsDraft,
+  opts: { requireConfirmable?: boolean } = {},
+): {
+  dividendTerms: Pick<
+    BitgetKoruDividendTerms,
+    | 'inSettlementQueue'
+    | 'snapshotTimeUtc8'
+    | 'basis'
+    | 'expectedDividendPct'
+    | 'reduceOnlyWindowStartUtc8'
+    | 'reduceOnlyWindowEndUtc8'
+    | 'confirmed'
+  >;
+} | { error: string } {
+  const pct = parseFinite(terms.expectedDividendPct, '预期派息率（%）', 0, 100);
+  if ('error' in pct) return pct;
+  const startStr = terms.reduceOnlyWindowStartUtc8.trim();
+  const endStr = terms.reduceOnlyWindowEndUtc8.trim();
+  let startMs: number | null = null;
+  let endMs: number | null = null;
+  if (startStr) {
+    startMs = parseUtc8TimestampStrict(startStr);
+    if (startMs === null) return { error: 'reduce-only 起始时间格式无效（须为有效 UTC+8 时间，如 2026-12-29 04:30）' };
+  }
+  if (endStr) {
+    endMs = parseUtc8TimestampStrict(endStr);
+    if (endMs === null) return { error: 'reduce-only 结束时间格式无效（须为有效 UTC+8 时间，如 2026-12-29 06:00）' };
+  }
+  if (startMs !== null && endMs !== null && startMs > endMs) {
+    return { error: 'reduce-only 起始时间不得晚于结束时间' };
+  }
+  if (opts.requireConfirmable) {
+    if (!terms.inSettlementQueue) return { error: '确认派息条款前，必须勾选「KORUUSDT 已在现金股息结算队列内」' };
+    if (!terms.snapshotTimeUtc8.trim()) return { error: '确认派息条款前，必须填写快照时间（UTC+8）' };
+  }
+  return {
+    dividendTerms: {
+      inSettlementQueue: terms.inSettlementQueue,
+      snapshotTimeUtc8: terms.snapshotTimeUtc8.trim(),
+      basis: terms.basis,
+      expectedDividendPct: pct.value,
+      reduceOnlyWindowStartUtc8: startStr,
+      reduceOnlyWindowEndUtc8: endStr,
+      confirmed: opts.requireConfirmable ? true : false,
+    },
+  };
 }
 
 export function validateConfigPayload(payload: Partial<BitgetKoruConfig>): string | null {
@@ -775,15 +1075,29 @@ export function validateConfigPayload(payload: Partial<BitgetKoruConfig>): strin
   }
   const t = payload.dividendTerms;
   if (t && t.confirmed) {
-    if (!t.inQueue) return '勾选确认派息条款时，必须同时勾选「KORUUSDT 已在现金股息结算队列内」';
-    if (!t.snapshotAt.trim()) return '勾选确认派息条款时，必须填写快照时间（如 2026-12-29 05:00 UTC+8）';
+    if (!t.inSettlementQueue) return '确认派息条款时，必须勾选「KORUUSDT 已在现金股息结算队列内」';
+    if (!t.snapshotTimeUtc8.trim()) return '确认派息条款时，必须填写快照时间（如 2026-12-29 05:00 UTC+8）';
   }
   return null;
 }
 
+export interface ConfigSavePayload extends Omit<BitgetKoruConfig, 'revision' | 'updatedAt' | 'dividendTerms'> {
+  dividendTerms?: Pick<
+    BitgetKoruDividendTerms,
+    | 'inSettlementQueue'
+    | 'snapshotTimeUtc8'
+    | 'basis'
+    | 'expectedDividendPct'
+    | 'reduceOnlyWindowStartUtc8'
+    | 'reduceOnlyWindowEndUtc8'
+    | 'confirmed'
+  >;
+}
+
 export function parseConfigDraft(
   draft: BitgetKoruConfigDraft,
-): { payload: Omit<BitgetKoruConfig, 'revision' | 'updatedAt'> } | { error: string } {
+  opts: { includeDividendTerms?: boolean; forceTermsUnconfirmed?: boolean } = {},
+): { payload: ConfigSavePayload } | { error: string } {
   const numChecks = [
     ['hynixRatio', parseFinite(draft.hynixRatio, '海力士护盾比例', 0, 4)],
     ['lagDropPct', parseFinite(draft.lagDropPct, '滞后冲击跌幅（%）', MIN_LAG_DROP_PCT_FLOOR, 30)],
@@ -809,8 +1123,6 @@ export function parseConfigDraft(
     ['okxKoruMaxShares', parseFinite(draft.okxKoruMaxShares, 'OKX KORU 硬帽（股）', 100, 500_000)],
     ['fundingTrapThresholdBps', parseFinite(draft.fundingTrapThresholdBps, '资金费陷阱阈值（bp）', 1, 500)],
     ['warnCounterDivergencePct', parseFinite(draft.warnCounterDivergencePct, '对手所偏离告警阈值（%）', 1, 100)],
-    ['expectedDividendRatePct', parseFinite(draft.dividendTerms.expectedDividendRatePct, '预期派息率（%）', 0, 100)],
-    ['expectedDividendUsdPerShare', parseFinite(draft.dividendTerms.expectedDividendUsdPerShare, '预期每股派息（USD）', 0, 1_000)],
   ] as const;
 
   const values: Record<string, number> = {};
@@ -819,7 +1131,17 @@ export function parseConfigDraft(
     values[key] = res.value;
   }
 
-  const payload: Omit<BitgetKoruConfig, 'revision' | 'updatedAt'> = {
+  let dividendTermsPayload: ConfigSavePayload['dividendTerms'];
+  if (opts.includeDividendTerms !== false) {
+    const validatedTerms = validateDividendTermsDraft(draft.dividendTerms, { requireConfirmable: false });
+    if ('error' in validatedTerms) return validatedTerms;
+    dividendTermsPayload = {
+      ...validatedTerms.dividendTerms,
+      confirmed: opts.forceTermsUnconfirmed ? false : draft.dividendTerms.confirmed,
+    };
+  }
+
+  const payload: ConfigSavePayload = {
     counterVenue: draft.counterVenue,
     hynixRatio: values.hynixRatio!,
     hynixSplitMode: draft.hynixSplitMode,
@@ -849,25 +1171,79 @@ export function parseConfigDraft(
       okxHynixPerContractUsd: values.okxHynixPerContractUsd!,
       okxKoruMaxShares: Math.floor(values.okxKoruMaxShares!),
     },
-    dividendTerms: {
-      inQueue: draft.dividendTerms.inQueue,
-      snapshotAt: draft.dividendTerms.snapshotAt.trim(),
-      basis: draft.dividendTerms.basis,
-      expectedDividendRatePct: values.expectedDividendRatePct!,
-      expectedDividendUsdPerShare: values.expectedDividendUsdPerShare!,
-      reduceOnlyWindowActive: draft.dividendTerms.reduceOnlyWindowActive,
-      reduceOnlyStartAt: draft.dividendTerms.reduceOnlyStartAt.trim() || null,
-      reduceOnlyEndAt: draft.dividendTerms.reduceOnlyEndAt.trim() || null,
-      note: draft.dividendTerms.note.trim(),
-      confirmed: draft.dividendTerms.confirmed,
-    },
+    ...(dividendTermsPayload ? { dividendTerms: dividendTermsPayload } : {}),
     fundingTrapThresholdBps: values.fundingTrapThresholdBps!,
     warnCounterDivergencePct: values.warnCounterDivergencePct!,
   };
 
-  const err = validateConfigPayload(payload);
+  const err = validateConfigPayload(payload as Partial<BitgetKoruConfig>);
   if (err) return { error: err };
   return { payload };
+}
+
+/** 构造两步派息条款保存请求（confirmed: false）。 */
+export function buildSaveTermsPayload(
+  requestId: string,
+  expectedRevision: number,
+  draft: DividendTermsDraft,
+): { payload: Record<string, unknown> & { requestId: string } } | { error: string } {
+  const checked = validateDividendTermsDraft(draft, { requireConfirmable: false });
+  if ('error' in checked) return checked;
+  return {
+    payload: {
+      requestId,
+      expectedRevision,
+      dividendTerms: { ...checked.dividendTerms, confirmed: false },
+    },
+  };
+}
+
+/** 构造两步派息条款二次确认请求（仅允许在条款内容已保存且无未保存改动时调用）。 */
+export function buildConfirmTermsPayload(
+  requestId: string,
+  expectedRevision: number,
+  serverTerms: BitgetKoruDividendTerms,
+): { payload: Record<string, unknown> & { requestId: string }; expectedTermsHash: string } | { error: string } {
+  if (!serverTerms.inSettlementQueue) {
+    return { error: '请先勾选「KORUUSDT 处于现金股息结算队列内」并点击「保存条款」' };
+  }
+  if (!serverTerms.snapshotTimeUtc8.trim()) {
+    return { error: '请先填写派息快照时间（UTC+8）并点击「保存条款」' };
+  }
+  const expectedTermsHash = computeDividendTermsHash(serverTerms);
+  return {
+    expectedTermsHash,
+    payload: {
+      requestId,
+      expectedRevision,
+      expectedTermsHash,
+      dividendTerms: {
+        inSettlementQueue: serverTerms.inSettlementQueue,
+        snapshotTimeUtc8: serverTerms.snapshotTimeUtc8.trim(),
+        basis: serverTerms.basis,
+        expectedDividendPct: serverTerms.expectedDividendPct,
+        reduceOnlyWindowStartUtc8: serverTerms.reduceOnlyWindowStartUtc8.trim(),
+        reduceOnlyWindowEndUtc8: serverTerms.reduceOnlyWindowEndUtc8.trim(),
+        confirmed: true,
+      },
+    },
+  };
+}
+
+/** 构造预览→执行提交体，严格绑定原参数与预览快照元信息。 */
+export function buildExecutePayload(
+  requestId: string,
+  preview: BitgetKoruPreview,
+  params: Record<string, unknown>,
+): Record<string, unknown> & { requestId: string } {
+  return {
+    ...params,
+    requestId,
+    previewId: preview.previewId,
+    requestDigest: preview.requestDigest,
+    expectedTermsRevision: preview.expectedTermsRevision,
+    expectedTermsHash: preview.requiresTermsHash,
+  };
 }
 
 /** 交互式前端配资与 ROI 试算器（在用户改本金/比例但尚未保存配置时即时预演）。 */
@@ -878,7 +1254,7 @@ export function estimateCapitalPlan(params: {
   hynixSplitMode: HynixSplitMode;
   minBitgetLagBufferPct: number;
   lagDropPct: number;
-  expectedDividendRatePct: number;
+  expectedDividendPct: number;
   fundingDragPct?: number;
   basisCostPct?: number;
   koruPriceUsd?: number;
@@ -887,12 +1263,12 @@ export function estimateCapitalPlan(params: {
 }): BitgetKoruCapitalPlan {
   const totalCapitalUsd = Math.max(0, params.totalCapitalUsd);
   const ratio = Math.max(0, params.hynixRatio);
-  const bgMmRate = 0.00667 + ratio * 0.00667; // 甜点档参考 MM 近似（KORU + 海力士）
+  const bgMmRate = 0.00667 + ratio * 0.00667;
   const bgReqPctOfKoru = Math.max(params.minBitgetLagBufferPct, params.lagDropPct + 1.0) / 100 + bgMmRate;
   const counterImRate = params.counterVenue === 'binance'
     ? 0.04 + ratio * 0.025
     : 0.05 + ratio * 0.025;
-  const counterReqPctOfKoru = counterImRate + 0.04; // 含偏离缓冲 4%
+  const counterReqPctOfKoru = counterImRate + 0.04;
 
   const capLimitKoruByBg = params.caps.bitgetPerContractUsd;
   const hynixFactor = params.hynixSplitMode === 'split_50_50' ? Math.max(0.01, ratio / 2) : Math.max(0.01, ratio);
@@ -944,30 +1320,56 @@ export function estimateCapitalPlan(params: {
       + hynixTotalUsd * cMakerBps * 2 + safeMaxKoruUsd * cTakerBps * 2) / 10_000;
   const roundTripTakerFeeUsd = (legNotionalBg * bgTakerBps * 2 + legNotionalBg * cTakerBps * 2) / 10_000;
 
-  const expectedGrossDividendUsd = safeMaxKoruUsd * (params.expectedDividendRatePct / 100);
+  const expectedGrossDividendUsd = safeMaxKoruUsd * (params.expectedDividendPct / 100);
   const expectedFundingDragUsd = safeMaxKoruUsd * ((params.fundingDragPct ?? 0.25) / 100);
   const expectedBasisCostUsd = safeMaxKoruUsd * ((params.basisCostPct ?? 0.15) / 100);
   const expectedNetPnlUsd = expectedGrossDividendUsd - roundTripMakerTakerFeeUsd - expectedFundingDragUsd - expectedBasisCostUsd;
   const expectedNetRoiPct = safeMaxKoruUsd > 0 ? (expectedNetPnlUsd / safeMaxKoruUsd) * 100 : 0;
   const expectedNetRoiOnCapitalPct = totalCapitalUsd > 0 ? (expectedNetPnlUsd / totalCapitalUsd) * 100 : 0;
-  const safeMaxKoruShares = params.koruPriceUsd && params.koruPriceUsd > 0 ? safeMaxKoruUsd / params.koruPriceUsd : null;
+  const safeMaxKoruSharesStr = params.koruPriceUsd && params.koruPriceUsd > 0
+    ? (safeMaxKoruUsd / params.koruPriceUsd).toFixed(2)
+    : '0';
+
+  const makeBreakdown = (
+    venue: BitgetKoruVenue,
+    symbol: BitgetKoruSymbol,
+    side: 'buy' | 'sell',
+    notionalUsd: number,
+    maxLeverage: number,
+    makerFeeBps: number,
+    takerFeeBps: number,
+    shares = '0',
+  ): BitgetKoruLegBreakdown => ({
+    venue,
+    symbol,
+    side,
+    notionalUsd,
+    shares,
+    imUsd: maxLeverage > 0 ? notionalUsd / maxLeverage : 0,
+    mmUsd: maxLeverage > 0 ? notionalUsd / (maxLeverage * 2) : 0,
+    maxLeverage,
+    tierSource: 'fallback',
+    makerFeeBps,
+    takerFeeBps,
+  });
 
   const legsBreakdown: BitgetKoruLegBreakdown[] = [
-    { venue: 'bitget', symbol: 'KORUUSDT', side: 'long', role: '收息主腿（禁反）', notionalUsd: safeMaxKoruUsd, shares: safeMaxKoruShares, leverage: 50, makerFeeBps: bgMakerBps, takerFeeBps: bgTakerBps },
-    { venue: params.counterVenue, symbol: params.counterVenue === 'okx' ? 'KORU-USDT-SWAP' : 'KORUUSDT', side: 'short', role: '豁免对冲腿', notionalUsd: safeMaxKoruUsd, shares: safeMaxKoruShares, leverage: params.counterVenue === 'binance' ? 25 : 20, makerFeeBps: cMakerBps, takerFeeBps: cTakerBps },
+    makeBreakdown('bitget', KORU_SYMBOL, 'buy', safeMaxKoruUsd, 50, bgMakerBps, bgTakerBps, safeMaxKoruSharesStr),
+    makeBreakdown(params.counterVenue, KORU_SYMBOL, 'sell', safeMaxKoruUsd, params.counterVenue === 'binance' ? 25 : 20, cMakerBps, cTakerBps, safeMaxKoruSharesStr),
   ];
   if (params.hynixSplitMode === 'split_50_50') {
+    const half = hynixTotalUsd / 2;
     legsBreakdown.push(
-      { venue: 'bitget', symbol: 'SKHYNIXUSDT', side: 'short', role: '海力士护盾 50%', notionalUsd: hynixTotalUsd / 2, leverage: 75, makerFeeBps: bgMakerBps, takerFeeBps: bgTakerBps },
-      { venue: 'bitget', symbol: 'SKHYUSDT', side: 'short', role: '海力士护盾 50%', notionalUsd: hynixTotalUsd / 2, leverage: 75, makerFeeBps: bgMakerBps, takerFeeBps: bgTakerBps },
-      { venue: params.counterVenue, symbol: params.counterVenue === 'okx' ? 'SKHYNIX-USDT-SWAP' : 'SKHYNIXUSDT', side: 'long', role: '海力士等股对冲 50%', notionalUsd: hynixTotalUsd / 2, leverage: 40, makerFeeBps: cMakerBps, takerFeeBps: cTakerBps },
-      { venue: params.counterVenue, symbol: params.counterVenue === 'okx' ? 'SKHY-USDT-SWAP' : 'SKHYUSDT', side: 'long', role: '海力士等股对冲 50%', notionalUsd: hynixTotalUsd / 2, leverage: 40, makerFeeBps: cMakerBps, takerFeeBps: cTakerBps },
+      makeBreakdown('bitget', SKHYNIX_SYMBOL, 'sell', half, 75, bgMakerBps, bgTakerBps),
+      makeBreakdown('bitget', SKHY_SYMBOL, 'sell', half, 75, bgMakerBps, bgTakerBps),
+      makeBreakdown(params.counterVenue, SKHYNIX_SYMBOL, 'buy', half, 40, cMakerBps, cTakerBps),
+      makeBreakdown(params.counterVenue, SKHY_SYMBOL, 'buy', half, 40, cMakerBps, cTakerBps),
     );
   } else {
-    const baseSym = params.hynixSplitMode === 'skhy_only' ? 'SKHY' : 'SKHYNIX';
+    const sym: BitgetKoruSymbol = params.hynixSplitMode === 'skhy_only' ? SKHY_SYMBOL : SKHYNIX_SYMBOL;
     legsBreakdown.push(
-      { venue: 'bitget', symbol: `${baseSym}USDT`, side: 'short', role: '海力士护盾 100%', notionalUsd: hynixTotalUsd, leverage: 75, makerFeeBps: bgMakerBps, takerFeeBps: bgTakerBps },
-      { venue: params.counterVenue, symbol: params.counterVenue === 'okx' ? `${baseSym}-USDT-SWAP` : `${baseSym}USDT`, side: 'long', role: '海力士等股对冲 100%', notionalUsd: hynixTotalUsd, leverage: 40, makerFeeBps: cMakerBps, takerFeeBps: cTakerBps },
+      makeBreakdown('bitget', sym, 'sell', hynixTotalUsd, 75, bgMakerBps, bgTakerBps),
+      makeBreakdown(params.counterVenue, sym, 'buy', hynixTotalUsd, 40, cMakerBps, cTakerBps),
     );
   }
 
@@ -981,7 +1383,7 @@ export function estimateCapitalPlan(params: {
     recommendedBitgetPct,
     recommendedCounterPct,
     safeMaxKoruUsd,
-    safeMaxKoruShares,
+    safeMaxKoruShares: safeMaxKoruSharesStr,
     bindingConstraint,
     legsBreakdown,
     roundTripMakerFeeUsd,
@@ -1044,7 +1446,7 @@ export function validateCloseInput(input: CloseActionInput): { payload: Record<s
     return {
       payload: {
         fullClose: r.value >= 100,
-        closeRatio: r.value / 100,
+        ratio: r.value / 100,
         sliceUsd: slice.value,
         ...(input.targetAccountId ? { accountId: input.targetAccountId } : {}),
       },
@@ -1065,7 +1467,7 @@ export function validateCloseInput(input: CloseActionInput): { payload: Record<s
   return {
     payload: {
       fullClose: true,
-      closeRatio: 1,
+      ratio: 1,
       sliceUsd: slice.value,
       ...(input.targetAccountId ? { accountId: input.targetAccountId } : {}),
     },
@@ -1115,7 +1517,7 @@ export function validateBitgetAccountInput(input: {
 
 export function validateBinanceAccountInput(input: {
   label: string;
-  accountMode: 'standard' | 'portfolio-margin';
+  accountMode: BinanceAccountMode;
   apiKey: string;
   apiSecret: string;
 }): string | null {
@@ -1127,21 +1529,21 @@ export function validateBinanceAccountInput(input: {
 }
 
 export function validateOkxAddInput(input: {
-  kind: 'dedicated' | 'native' | 'oil';
+  source: BitgetKoruAccountSource;
   label: string;
   apiKey: string;
   apiSecret: string;
   passphrase: string;
-  maxKoruShares: string;
-  maxHynixUsd: string;
+  maxKoruSharesOverride: string;
+  maxHynixUsdOverride: string;
 }): { payload: Record<string, unknown> } | { error: string } {
   if (!input.label.trim()) return { error: '请输入 OKX 账户标签' };
   if (input.label.trim().length > 40) return { error: '账户标签长度不能超过 40 字符' };
   const payload: Record<string, unknown> = {
-    kind: input.kind,
+    source: input.source,
     label: input.label.trim(),
   };
-  if (input.kind === 'dedicated') {
+  if (input.source === 'dedicated') {
     if (!input.apiKey.trim()) return { error: '请输入 OKX API Key' };
     if (!input.apiSecret.trim()) return { error: '请输入 OKX API Secret' };
     if (!input.passphrase) return { error: '请输入 OKX Passphrase' };
@@ -1149,15 +1551,15 @@ export function validateOkxAddInput(input: {
     payload.apiSecret = input.apiSecret.trim();
     payload.passphrase = input.passphrase;
   }
-  if (input.maxKoruShares.trim()) {
-    const k = parseFinite(input.maxKoruShares, 'OKX KORU 硬帽（股）', 100, 500_000);
+  if (input.maxKoruSharesOverride.trim()) {
+    const k = parseFinite(input.maxKoruSharesOverride, 'OKX KORU 硬帽（股）', 100, 500_000);
     if ('error' in k) return k;
-    payload.maxKoruShares = Math.floor(k.value);
+    payload.maxKoruSharesOverride = Math.floor(k.value);
   }
-  if (input.maxHynixUsd.trim()) {
-    const h = parseFinite(input.maxHynixUsd, 'OKX 海力士单合约硬帽（USD）', 1_000, 5_000_000);
+  if (input.maxHynixUsdOverride.trim()) {
+    const h = parseFinite(input.maxHynixUsdOverride, 'OKX 海力士单合约硬帽（USD）', 1_000, 5_000_000);
     if ('error' in h) return h;
-    payload.maxHynixUsd = h.value;
+    payload.maxHynixUsdOverride = h.value;
   }
   return { payload };
 }
@@ -1166,8 +1568,8 @@ export function validateOkxUpdateInput(input: {
   accountId: string;
   label: string;
   enabled: boolean;
-  maxKoruShares: string;
-  maxHynixUsd: string;
+  maxKoruSharesOverride: string;
+  maxHynixUsdOverride: string;
 }): { payload: Record<string, unknown> } | { error: string } {
   if (!input.accountId.trim()) return { error: '缺少目标 OKX 账户编号' };
   if (!input.label.trim()) return { error: '账户标签不能为空' };
@@ -1176,15 +1578,19 @@ export function validateOkxUpdateInput(input: {
     label: input.label.trim(),
     enabled: input.enabled,
   };
-  if (input.maxKoruShares.trim()) {
-    const k = parseFinite(input.maxKoruShares, 'OKX KORU 硬帽（股）', 100, 500_000);
+  if (input.maxKoruSharesOverride.trim()) {
+    const k = parseFinite(input.maxKoruSharesOverride, 'OKX KORU 硬帽（股）', 100, 500_000);
     if ('error' in k) return k;
-    payload.maxKoruShares = Math.floor(k.value);
+    payload.maxKoruSharesOverride = Math.floor(k.value);
+  } else {
+    payload.maxKoruSharesOverride = null;
   }
-  if (input.maxHynixUsd.trim()) {
-    const h = parseFinite(input.maxHynixUsd, 'OKX 海力士单合约硬帽（USD）', 1_000, 5_000_000);
+  if (input.maxHynixUsdOverride.trim()) {
+    const h = parseFinite(input.maxHynixUsdOverride, 'OKX 海力士单合约硬帽（USD）', 1_000, 5_000_000);
     if ('error' in h) return h;
-    payload.maxHynixUsd = h.value;
+    payload.maxHynixUsdOverride = h.value;
+  } else {
+    payload.maxHynixUsdOverride = null;
   }
   return { payload };
 }
@@ -1228,66 +1634,134 @@ export function lagGuardView(risk: BitgetKoruRiskView | null | undefined, config
 
 export function externalPositionsForVenue(
   risk: BitgetKoruRiskView | null | undefined,
-  venue: 'bitget' | 'binance' | 'okx',
+  venue: BitgetKoruVenue,
 ): BitgetKoruExternalPosition[] {
   return (risk?.externalPositionsDetected ?? []).filter(p => p.venue === venue);
 }
 
-const REFUSAL_HINTS: Readonly<Record<string, string>> = {
-  dividend_terms_unconfirmed:
-    'Bitget 派息队列条款尚未核实确认（或缺失快照时间），已拒绝实盘开仓；请在「派息队列与条款门禁」卡片勾选确认并保存。',
-  dividend_terms_changed:
-    '派息队列条款已发生变更（termsHash 不匹配），旧预览与确认已失效；请重新核对并勾选确认后重新预演。',
-  reduce_only_window_active:
-    '当前处于 Bitget reduce-only 只减窗口，已拒绝新开仓/加仓；只减平仓与减险修复按 L084 不受阻断。',
-  reverse_direction_forbidden:
-    '触发方向硬约束：严禁在 Bitget 做空 KORUUSDT 或反转四腿方向（Bitget 仅允许多 KORU + 空海力士）。',
-  lag_buffer_insufficient:
-    '除息瞬时 -5% 滞后防爆仓护栏未通过：(Bitget 权益 − MM) / Q_KORU 低于阈值或扣冲击后不足维持保证金，请补保证金或降低开仓名义额。',
-  l205_external_conflict:
-    '命中 L205 共用账户冲突：目标 UID 或合约正被其他模块占用，已阻断写入；请确认归属与在途任务结清后再试。',
-  l205_quota_exceeded:
-    '超出 L205 跨模块共享账户可用配额，已拒绝开仓。',
-  external_position_detected:
-    '远端检测到外部存量仓位（L205），已计入档位与保证金；本模块只减与修复严禁认领或误平外部仓。',
-  ledger_blocked:
-    '本地资金台账写盘异常已触发保护锁（ledgerBlocked），已停止全部新单与续批；请先执行「原号核单」核查实仓并排查 SQLite。',
-  uid_lock_busy:
-    '同 UID 唯一写者锁正被其他任务占用，请等待当前批次收敛或点击「停止续批」后再试。',
-  quote_stale:
-    '三所盘口缺失、价差过宽或数据过期，请点击「刷新三所行情」重新获取新鲜盘口。',
-  preview_expired:
-    '当前预览已过期或已被使用，请重新生成预览后再确认提交。',
+/** 与 src/exdiv-arb/bitget-koru/* 全部 BitgetKoruError 错误码及 HTTP/新契约拒绝码 1:1 对应。 */
+export const REFUSAL_HINTS: Readonly<Record<string, string>> = {
+  // 预览、条款、配置与参数校验
   preview_stale:
-    '配置、账户状态或派息条款版本已变更，旧预览已失效，请重新预演。',
+    '预览已过期、参数漂移或配置/账户状态已变更，旧预览已失效；请重新生成预览后再确认提交。',
+  dividend_terms_changed:
+    '派息队列条款已发生变更（expectedTermsHash/termsRevision 不匹配），旧预览已失效；请重新核实并确认条款后再预演。',
+  dividend_terms_incomplete:
+    '派息队列条款不完整：确认条款须先勾选「处于现金股息结算队列」并填写快照时间（UTC+8）。',
   config_revision_conflict:
-    '配置已在其他窗口更新（revision 冲突），请点击「载入最新配置」同步后再保存。',
+    '配置已在其他窗口更新（expectedRevision 冲突），请点击「载入最新配置」同步后再保存。',
+  invalid_config:
+    '配置参数越界或格式不合法（如费率返佣区间、UTC+8 时间格式或起止倒置），请核对提示后重新保存。',
+  invalid_close_params:
+    '平仓参数无效或缺失：须明确指定 fullClose、ratio 或 closeKoruUsd，禁止隐式全平。',
+  invalid_lag_drop_pct:
+    '滞后冲击跌幅不得低于安全下限 5.0%，已拒绝保存。',
+  invalid_lag_buffer_pct:
+    'Bitget 最低滞后缓冲阈值不得低于安全下限 6.0%，已拒绝保存。',
+  invalid_step:
+    '合约数量步长无效（必须为正数），请刷新三所合约规格后重试。',
+  invalid_request_id:
+    '请求编号 requestId 缺失或格式无效，请刷新页面后重试。',
   request_id_conflict:
-    '请求编号与历史提交摘要冲突，请先查看顶部待核回执并按原号核对后再发起新请求。',
-  pool_paused_by_fault:
-    'OKX 账户池存在 attention 故障账户且当前策略为保守暂停全池，已冻结续批；请先核清故障号或评估切换「隔离故障号」。',
-  pool_token_busy:
-    'OKX 账户池单令牌轮转锁正被另一账户持有，请等待本批结清并过 L234 屏障后再试。',
-  pool_full:
-    'OKX 独立专户数量已达上限（最多 16 个），请先移除闲置空仓专户。',
-  duplicate_uid:
-    '该真实 UID 已在账户池中登记（跨专户与平台复用来源严格去重），无需重复录入；如需更换密钥请使用凭据轮换。',
-  account_has_position:
-    '该账户仍存在活跃仓位、attention 状态或未决订单，严禁移除；请先只减平清并完成核单或交接。',
-  read_only_key_rejected:
-    '检测到只读权限 API Key（或资产账本只读密钥），严禁接入交易池；请更换具备交易权限且绑定 IP 白名单的 Key。',
-  order_conflict_requires_handoff:
-    'L233：存在委托冲突或未核清原单，系统绝不静默清除！请先执行原号核单确认终态，或在满 120s 后完成间隔 ≥3s 双读 0 挂单人工交接（handoff）。',
-  handoff_min_gap_not_met:
-    'L233 双读人工交接失败：两次独立远端复核间隔不足 3 秒，请稍候重新提交交接。',
-  handoff_open_orders_remaining:
-    'L233 双读人工交接被拒：远端仍存在未结清挂单或条件单，必须先撤清挂单后再交接。',
-  handoff_position_mismatch:
-    'L233 双读人工交接被拒：远端实仓与所选交接模式（flat_confirm 零仓）不一致，请改选按实仓同步或先核清仓位。',
-  exdiv_bitget_koru_degraded:
-    'Bitget 50× 四腿子引擎当前处于降级状态（503），请排查独立账本 exdiv-bitget-koru.sqlite 与服务日志；主模块与 CrossEx 不受影响。',
+    '请求编号 requestId 已被用于其他操作或参数，请先查看顶部待核回执并按原号核对。',
+  request_id_rejected:
+    '该请求编号 requestId 先前已被拒绝，请核对失败原因后重新发起新操作。',
+  // 方向硬约束与风控门禁
+  bitget_short_koru_forbidden:
+    '触发方向硬约束：严禁在 Bitget 开空 KORUUSDT（本策略 Bitget 仅允许多 KORUUSDT 收取补息）。',
+  bitget_long_hynix_forbidden:
+    '触发方向硬约束：Bitget 海力士开仓仅允许做空（sell）以构造保证金护盾。',
+  counter_long_koru_forbidden:
+    '触发方向硬约束：严禁在对手所开多 KORU（对手所仅允许空 KORU 豁免不扣息）。',
+  counter_short_hynix_forbidden:
+    '触发方向硬约束：对手所海力士开仓仅允许做多（buy）以 1:1 对冲 Bitget 海力士空单。',
+  invalid_reduce_direction:
+    '只减平仓方向与策略持仓方向不符，已拒绝发单。',
+  gate_blocked:
+    '开仓/加仓风控门禁阻断（条款未确认、只减窗口、-5% 滞后护栏不足、行情陈旧或资金费陷阱），请按阻断项逐一核清。',
+  precondition_failed:
+    '前置条件未满足（如无可只减归属仓位、账本锁定或远端实仓不足），请刷新核对后再试。',
+  l205_conflict:
+    '命中 L205 共用账户冲突：目标 UID 或合约正被其他模块占用，已阻断写入；请确认在途任务结清后再试。',
+  l205_quota_exceeded:
+    '超出 L205 跨模块共享账户可用配额（按同任务全腿汇总名义额预留），已拒绝开仓。',
+  // 任务、账本与锁
+  job_in_progress:
+    '已有任务在执行中，禁止并发下单或修改账户凭据；请等待收敛或点击「停止续批」。',
+  ledger_blocked:
+    '本地资金台账写盘异常已触发保护锁（ledgerBlocked），已停止全部新单与续批；请先执行「原号核单」并排查 SQLite。',
+  uid_lock_busy:
+    '同 UID 唯一写者锁正被其他任务或本机其他进程占用，请等待当前批次收敛后再试。',
   engine_stopping:
     'Bitget 50× 四腿子引擎正在停机收敛，暂不接受新写入或下单请求。',
+  exdiv_bitget_koru_degraded:
+    'Bitget 50× 四腿子引擎当前处于降级状态（503），请排查独立账本 exdiv-bitget-koru.sqlite 与服务日志；主模块与 CrossEx 不受影响。',
+  // L233 人工交接与未决单
+  unresolved_orders_exist:
+    'L233：账户仍存在未决委托，须先执行「原号核单（reconcile）」确认终态后再进行交接。',
+  pending_orders_detected:
+    'L233 双读人工交接被拒：远端仍发现未结清挂单或条件单，必须先撤清后再交接。',
+  handoff_gap_not_met:
+    'L233 双读人工交接失败：两次独立远端复核间隔不足 3 秒，请稍候重试。',
+  positions_changed_during_handoff:
+    'L233 双读期间远端持仓发生变化，拒绝交接，请确认无成交/人工操作后重试。',
+  remote_not_flat:
+    'L233 人工交接被拒：远端仍有未平持仓（flat_confirm 模式要求零仓），请平清或改选 sync_remote 同步归属。',
+  // 账户池与凭据管理
+  account_not_found:
+    '未找到指定的账户记录，请刷新账户池列表后重试。',
+  account_has_position_or_unresolved:
+    '该账户仍存在本模块持仓或未决单，禁止移除或直接替换为其他 UID；请先只减平清并核清原单。',
+  account_credentials_revoked:
+    '账户凭据已不可用或被 L207 吊销，无法执行远端核验或交易，请重新配置或轮换凭据。',
+  platform_account_missing:
+    '平台尚未配置对应的复用账户（native / oil），请先在「交易账户」页面完成配置或改选独立专户。',
+  native_account_missing:
+    '平台尚未配置 native Bitget 账户，请先在「交易账户」页面配置或改用独立专户。',
+  duplicate_account_id:
+    '目标 OKX accountId 已存在，请更换标签/编号或使用凭据轮换。',
+  duplicate_uid:
+    '该真实 UID 已在 OKX 账户池中登记（跨专户与平台复用来源严格去重），如需更换密钥请使用凭据轮换。',
+  uid_mismatch:
+    '新凭据解析出的真实 UID 与原账户不一致，严禁跨 UID 轮换凭据。',
+  okx_pool_limit_exceeded:
+    'OKX 独立专户数量已达上限（最多 16 个），请先移除闲置空仓专户。',
+  invalid_credentials:
+    '账户凭据不完整（API Key / Secret / Passphrase 须全部填写且非空）。',
+  read_only_key_rejected:
+    '检测到只读权限 API Key（或资产总账只读密钥），严禁接入交易池；请更换具备交易权限且绑定 IP 白名单的 Key。',
+  // 三所核验、权限、IP 白名单与持仓模式
+  bitget_verify_failed:
+    'Bitget 凭据核验失败（无法确认 UID、权限清单或持仓模式），请检查网络与密钥有效性。',
+  bitget_permission_denied:
+    '该 Bitget API Key 缺少合约持仓读取权限，请开通对应权限后重试。',
+  bitget_ip_unrestricted:
+    'Bitget API Key 未绑定受限 IP 白名单，安全策略拒绝接入交易池。',
+  bitget_hedge_mode_unsupported:
+    'Bitget 合约账户当前为双向持仓，请先切换为单向持仓（one_way_mode）后接入。',
+  bitget_isolated_unsupported:
+    'Bitget 合约账户必须为全仓（crossed）模式，逐仓账户拒绝接入。',
+  binance_verify_failed:
+    'Binance 凭据核验失败（无法确认 UID 或 API Key 权限），请检查网络与账户模式。',
+  binance_permission_denied:
+    '该 Binance API Key 缺少必要的合约/统一账户交易或读取权限，请检查权限配置。',
+  binance_ip_unrestricted:
+    'Binance API Key 未绑定受限 IP 白名单，安全策略拒绝接入交易池。',
+  okx_verify_failed:
+    'OKX 凭据核验失败（无法确认 UID 或账户配置应答无效），请检查网络与密钥有效性。',
+  okx_permission_denied:
+    '该 OKX API Key 缺少必要权限，请开通合约读写权限后重试。',
+  okx_ip_unrestricted:
+    'OKX API Key 未绑定受限 IP 白名单，安全策略拒绝接入交易池。',
+  okx_account_mode_unsupported:
+    'OKX 账户模式不支持（须为跨币种/单币种全仓保证金模式），请先在交易所调整后重试。',
+  // HTTP 路由层通用码
+  read_token_forbidden:
+    '只读令牌无权访问 Bitget 50× 四腿接口，请使用已登录的网页会话操作。',
+  invalid_input:
+    '请求体格式无效（须为合法 JSON 对象），请刷新页面后重试。',
+  not_found:
+    '当前服务未启用 Bitget 50× 四腿子模块或路由不存在。',
 };
 
 const KNOWN_REFUSAL_CODES = Object.keys(REFUSAL_HINTS).sort((a, b) => b.length - a.length);

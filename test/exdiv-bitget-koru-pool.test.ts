@@ -154,7 +154,7 @@ test('single-token round-robin selects lowest fill ratio and skips capped/attent
   assert.deepEqual(ordered.map(x => x.id), ['red-1', 'red-2', 'add-1', 'add-2']);
 });
 
-test('poolFaultPolicy pause_all vs isolate_faulty', async () => {
+test('poolFaultPolicy pause_all vs isolate_faulty (never marks completed on naked timeout) and real 2-account preview rotation', async () => {
   const runCase = async (policy: 'pause_all' | 'isolate_faulty') => {
     const dir = makeTempDir();
     const harness = createFakeBitgetKoruHarness();
@@ -164,32 +164,66 @@ test('poolFaultPolicy pause_all vs isolate_faulty', async () => {
       fetch: harness.fetch,
       chaseWaitMs: 5,
       maxChaseAttempts: 1,
+      handoffMinGapMs: 10,
     });
     try {
+      harness.venues.okxByApiKey.set('okx-key-2', {
+        uid: '100002',
+        mainUid: '900000',
+        equityUsd: 20_000,
+        availableUsd: 20_000,
+        posMode: 'one-way',
+        marginMode: 'cross',
+        ipRestricted: true,
+        positions: [],
+        pendingOrders: [],
+      });
       await engine.configureBitgetAccount({ source: 'dedicated', apiKey: 'bg-k', apiSecret: 'bg-s', passphrase: 'bg-p' }, { requestId: 'r-bg' });
-      await engine.addOkxAccount({ source: 'dedicated', apiKey: 'okx-key-1', apiSecret: 'okx-sec-1', passphrase: 'okx-passphrase-1' }, { requestId: 'r-okx' });
+      await engine.addOkxAccount({ accountId: 'okx-a', source: 'dedicated', apiKey: 'okx-key-1', apiSecret: 'okx-sec-1', passphrase: 'okx-passphrase-1' }, { requestId: 'r-okx-1' });
+      await engine.addOkxAccount({ accountId: 'okx-b', source: 'dedicated', apiKey: 'okx-key-2', apiSecret: 'okx-sec-2', passphrase: 'okx-passphrase-2' }, { requestId: 'r-okx-2' });
       await engine.saveConfig({
         counterVenue: 'okx',
         poolFaultPolicy: policy,
-        dividendTerms: { inSettlementQueue: true, snapshotTimeUtc8: '2026-12-29 05:00', basis: 'announced', expectedDividendPct: 8, confirmed: true },
-      }, { requestId: 'r-cfg' });
+        dividendTerms: { inSettlementQueue: true, snapshotTimeUtc8: '2026-12-29 05:00', basis: 'announced', expectedDividendPct: 8, confirmed: false },
+      }, { requestId: 'r-cfg-a' });
+      await engine.saveConfig({ dividendTerms: { confirmed: true } }, { requestId: 'r-cfg-b' });
       await engine.refreshMarket({ force: true });
 
-      // Timeout ONLY on OKX KORU leg
+      // Timeout ONLY on OKX KORU leg -> isolate_faulty MUST halt job in attention (NOT completed!)
       harness.behavior.placeMode = (venue) => (venue === 'okx' ? 'timeout_5xx' : 'fill');
-      return await engine.executeOpen({ targetKoruUsd: 5_000 }, { requestId: 'r-open' });
+      const pre1 = await engine.previewOpen({ targetKoruUsd: 5_000 });
+      assert.equal(pre1.ok, true, pre1.blockers.join('; '));
+      const picked1 = pre1.legs.find(l => l.venue === 'okx')!.accountId;
+      assert.equal(picked1, 'okx-a');
+
+      const res = await engine.executeOpen({
+        targetKoruUsd: 5_000,
+        previewId: pre1.previewId,
+        requestDigest: pre1.requestDigest,
+        expectedTermsRevision: pre1.expectedTermsRevision,
+        expectedTermsHash: pre1.requiresTermsHash,
+      }, { requestId: 'r-open' });
+
+      // On isolate_faulty, next preview MUST rotate to healthy okx-b (solidified at preview time!)
+      let rotatedAccount: string | null = null;
+      if (policy === 'isolate_faulty') {
+        const pre2 = await engine.previewOpen({ targetKoruUsd: 5_000 });
+        rotatedAccount = pre2.legs.find(l => l.venue === 'okx')?.accountId ?? null;
+      }
+      return { res, rotatedAccount };
     } finally {
       engine.close();
       rmSync(dir, { recursive: true, force: true });
     }
   };
 
-  const pauseRes = await runCase('pause_all');
-  assert.equal(pauseRes.job.status, 'attention');
+  const pauseOut = await runCase('pause_all');
+  assert.equal(pauseOut.res.job.status, 'attention');
 
-  const isolateRes = await runCase('isolate_faulty');
-  assert.equal(isolateRes.job.status, 'completed');
-  assert.equal(isolateRes.state.accounts.okx[0]!.status, 'attention');
+  const isolateOut = await runCase('isolate_faulty');
+  assert.equal(isolateOut.res.job.status, 'attention');
+  assert.equal(isolateOut.res.state.accounts.okx.find(a => a.accountId === 'okx-a')!.status, 'attention');
+  assert.equal(isolateOut.rotatedAccount, 'okx-b');
 });
 
 test('L207 credential file tampering wipes in-memory keys immediately while keeping L205 claims', async () => {
@@ -206,10 +240,18 @@ test('L207 credential file tampering wipes in-memory keys immediately while keep
     await engine.addOkxAccount({ source: 'dedicated', apiKey: 'okx-key-1', apiSecret: 'okx-sec-1', passphrase: 'okx-passphrase-1' }, { requestId: 'r-okx' });
     await engine.saveConfig({
       counterVenue: 'okx',
-      dividendTerms: { inSettlementQueue: true, snapshotTimeUtc8: '2026-12-29 05:00', basis: 'announced', expectedDividendPct: 8, confirmed: true },
-    }, { requestId: 'r-cfg' });
+      dividendTerms: { inSettlementQueue: true, snapshotTimeUtc8: '2026-12-29 05:00', basis: 'announced', expectedDividendPct: 8, confirmed: false },
+    }, { requestId: 'r-cfg-a' });
+    await engine.saveConfig({ dividendTerms: { confirmed: true } }, { requestId: 'r-cfg-b' });
     await engine.refreshMarket({ force: true });
-    const open = await engine.executeOpen({ targetKoruUsd: 5_000 }, { requestId: 'r-open' });
+    const pre = await engine.previewOpen({ targetKoruUsd: 5_000 });
+    const open = await engine.executeOpen({
+      targetKoruUsd: 5_000,
+      previewId: pre.previewId,
+      requestDigest: pre.requestDigest,
+      expectedTermsRevision: pre.expectedTermsRevision,
+      expectedTermsHash: pre.requiresTermsHash,
+    }, { requestId: 'r-open' });
     assert.equal(open.job.status, 'completed');
 
     // Tamper credential file!
@@ -219,10 +261,10 @@ test('L207 credential file tampering wipes in-memory keys immediately while keep
     assert.equal(view.accounts.bitget.configured, false);
     assert.equal(view.accounts.okx[0]!.configured, false);
 
-    // L205 claims MUST still be retained for owning accounts!
+    // L205 claims MUST still be retained for owning accounts with environment='mainnet'!
     const claims = engine.l205Claims();
-    assert.ok(claims.some(c => c.venue === 'bitget' && c.owning === true));
-    assert.ok(claims.some(c => c.venue === 'okx' && c.owning === true));
+    assert.ok(claims.some(c => c.venue === 'bitget' && c.owning === true && c.environment === 'mainnet'));
+    assert.ok(claims.some(c => c.venue === 'okx' && c.owning === true && c.environment === 'mainnet'));
   } finally {
     engine.close();
     rmSync(dir, { recursive: true, force: true });

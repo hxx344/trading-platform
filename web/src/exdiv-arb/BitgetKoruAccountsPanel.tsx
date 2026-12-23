@@ -1,9 +1,12 @@
 // Bitget 主号 + 对手所切换（Binance 单号 / OKX 单号或多号池）账户管理面板。
-// 展示打码 UID / API Key、甜点档硬帽进度条、L205 外部存量仓位提示、启停/轮换/移除与单号只减/修复/L233 交接出口。
+// 所有字段与 src/exdiv-arb/bitget-koru/types.ts BitgetKoruAccountView 1:1 对齐。
 import { useState } from 'react';
 import { KeyRound, ShieldAlert, Trash2, Wrench } from 'lucide-react';
 import { Callout } from '../StateViews.tsx';
 import {
+  accountExternalPositionCount,
+  accountKoruTotalShares,
+  accountMaxContractNotionalUsd,
   capBarTone,
   DEFAULT_SWEET_SPOT_CAPS,
   externalPositionsForVenue,
@@ -12,27 +15,31 @@ import {
   formatUsdAbs,
   MAX_OKX_POOL_DEDICATED_ACCOUNTS,
   POOL_FAULT_POLICY_LABELS,
-  type BitgetKoruOkxAccountRow,
+  type BinanceAccountMode,
+  type BitgetKoruAccountSource,
+  type BitgetKoruAccountView,
   type BitgetKoruStateView,
   type CounterVenue,
   type PoolFaultPolicy,
 } from './bitget-koru-form.ts';
 import type { BitgetKoruVm } from './use-bitget-koru.ts';
 
-function statusToneClass(status: string | undefined): string {
-  if (status === 'ready' || status === 'ok') return 'exdiv-pill ok';
-  if (status === 'attention' || status === 'revoked' || status === 'error') return 'exdiv-pill danger';
+function statusToneClass(status: BitgetKoruAccountView['status']): string {
+  if (status === 'ready' || status === 'active_token') return 'exdiv-pill ok';
+  if (status === 'attention' || status === 'unavailable') return 'exdiv-pill danger';
+  if (status === 'capped') return 'exdiv-pill warn';
   return 'exdiv-pill muted-pill';
 }
 
-function statusLabel(status: string | undefined, configured: boolean): string {
-  if (!configured) return '未配置';
-  if (status === 'ready' || status === 'ok') return '就绪';
+function statusLabel(status: BitgetKoruAccountView['status'], configured: boolean): string {
+  if (!configured && status === 'missing') return '未配置';
+  if (status === 'ready') return '就绪';
+  if (status === 'active_token') return '持令牌执行中';
+  if (status === 'capped') return '已达硬帽';
   if (status === 'attention') return '待人工核对';
-  if (status === 'revoked') return '凭据失效';
+  if (status === 'unavailable') return '凭据不可用';
   if (status === 'disabled') return '已停用';
-  if (status === 'error') return '异常';
-  return '已配置';
+  return '未配置';
 }
 
 export function BitgetKoruAccountsPanel({
@@ -42,9 +49,9 @@ export function BitgetKoruAccountsPanel({
   state: BitgetKoruStateView;
   vm: BitgetKoruVm;
 }) {
-  const { accounts, config, risk, tokenHolderUid } = state;
-  const activeVenue: CounterVenue = vm.configDraft?.counterVenue ?? config.counterVenue ?? 'binance';
-  const faultPolicy: PoolFaultPolicy = vm.configDraft?.poolFaultPolicy ?? config.poolFaultPolicy ?? 'pause_all';
+  const { accounts, config, market, risk, tokenHolderUid } = state;
+  const activeVenue: CounterVenue = vm.configDraft?.counterVenue ?? config.counterVenue;
+  const faultPolicy: PoolFaultPolicy = vm.configDraft?.poolFaultPolicy ?? config.poolFaultPolicy;
 
   const bgExt = externalPositionsForVenue(risk, 'bitget');
   const bnExt = externalPositionsForVenue(risk, 'binance');
@@ -53,20 +60,20 @@ export function BitgetKoruAccountsPanel({
   const [editingOkxId, setEditingOkxId] = useState<string | null>(null);
   const [editLabel, setEditLabel] = useState('');
   const [editEnabled, setEditEnabled] = useState(true);
-  const [editMaxKoruShares, setEditMaxKoruShares] = useState('');
-  const [editMaxHynixUsd, setEditMaxHynixUsd] = useState('');
+  const [editMaxKoruSharesOverride, setEditMaxKoruSharesOverride] = useState('');
+  const [editMaxHynixUsdOverride, setEditMaxHynixUsdOverride] = useState('');
   const [rotatingOkxId, setRotatingOkxId] = useState<string | null>(null);
 
-  const openEdit = (row: BitgetKoruOkxAccountRow) => {
+  const openEdit = (row: BitgetKoruAccountView) => {
     setRotatingOkxId(null);
     setEditingOkxId(row.accountId);
     setEditLabel(row.label);
     setEditEnabled(row.enabled);
-    setEditMaxKoruShares(row.maxKoruShares ? String(row.maxKoruShares) : '');
-    setEditMaxHynixUsd(row.maxHynixUsd ? String(row.maxHynixUsd) : '');
+    setEditMaxKoruSharesOverride(row.maxKoruSharesOverride !== null ? String(row.maxKoruSharesOverride) : '');
+    setEditMaxHynixUsdOverride(row.maxHynixUsdOverride !== null ? String(row.maxHynixUsdOverride) : '');
   };
 
-  const openRotate = (row: BitgetKoruOkxAccountRow) => {
+  const openRotate = (row: BitgetKoruAccountView) => {
     setEditingOkxId(null);
     vm.clearOkxRotateSecrets();
     setRotatingOkxId(row.accountId);
@@ -74,12 +81,12 @@ export function BitgetKoruAccountsPanel({
 
   const bgAcc = accounts.bitget;
   const bnAcc = accounts.binance;
-  const okxList = accounts.okx ?? [];
+  const okxList = accounts.okx;
 
-  const bgCapUsed = Math.max(bgAcc?.koruNotionalUsd ?? 0, bgAcc?.skhynixNotionalUsd ?? 0, bgAcc?.skhyNotionalUsd ?? 0);
-  const bgCapLimit = bgAcc?.capLimitUsd ?? config.caps?.bitgetPerContractUsd ?? DEFAULT_SWEET_SPOT_CAPS.bitgetPerContractUsd;
-  const bnCapUsed = Math.max(bnAcc?.koruNotionalUsd ?? 0, bnAcc?.skhynixNotionalUsd ?? 0, bnAcc?.skhyNotionalUsd ?? 0);
-  const bnCapLimit = bnAcc?.capLimitUsd ?? config.caps?.binanceKoruUsd ?? DEFAULT_SWEET_SPOT_CAPS.binanceKoruUsd;
+  const bgCapUsed = accountMaxContractNotionalUsd(bgAcc, market.legs);
+  const bgCapLimit = config.caps.bitgetPerContractUsd ?? DEFAULT_SWEET_SPOT_CAPS.bitgetPerContractUsd;
+  const bnCapUsed = accountMaxContractNotionalUsd(bnAcc, market.legs);
+  const bnCapLimit = config.caps.binanceKoruUsd ?? DEFAULT_SWEET_SPOT_CAPS.binanceKoruUsd;
 
   return (
     <section className="panel" data-testid="bg-accounts-panel">
@@ -118,24 +125,27 @@ export function BitgetKoruAccountsPanel({
         <div className="exdiv-bg-account-cards">
           {/* Bitget 主账户 */}
           <div
-            className={`exdiv-bg-account-card is-active${bgAcc?.status === 'attention' ? ' is-attention' : ''}`}
+            className={`exdiv-bg-account-card is-active${bgAcc.status === 'attention' ? ' is-attention' : ''}`}
             data-testid="bg-account-bitget"
           >
             <div className="exdiv-bg-panel-head">
               <strong>Bitget 主账户（仅允许多 KORU + 空海力士）</strong>
-              <span className={statusToneClass(bgAcc?.status)}>
-                {statusLabel(bgAcc?.status, Boolean(bgAcc?.configured))}
+              <span className={statusToneClass(bgAcc.status)}>
+                {statusLabel(bgAcc.status, bgAcc.configured)}
               </span>
             </div>
             <div className="exdiv-mono-sub">
-              标签：{bgAcc?.label ?? '未命名'} · UID：{bgAcc?.uidMasked ?? '—'} · Key：{bgAcc?.apiKeyMasked ?? '—'} · 模式：{bgAcc?.posMode ?? 'one_way'} / {bgAcc?.marginMode ?? 'crossed'}
+              标签：{bgAcc.label} · 来源：{bgAcc.source} · UID：{bgAcc.uidMasked ?? '—'} · Key：{bgAcc.apiKeyMasked ?? '—'} · 模式：{bgAcc.posMode ?? '—'} / {bgAcc.accountMode ?? 'cross'}
             </div>
             <div className="exdiv-summary-strip">
-              <span>权益：{formatUsdAbs(bgAcc?.equityUsd)}</span>
-              <span>可用：{formatUsdAbs(bgAcc?.availUsd)}</span>
-              <span>IM：{formatUsdAbs(bgAcc?.imUsd)}</span>
-              <span>MM：{formatUsdAbs(bgAcc?.mmUsd)}</span>
+              <span>权益：{formatUsdAbs(bgAcc.equityUsd)}</span>
+              <span>可用：{formatUsdAbs(bgAcc.availableUsd)}</span>
+              <span>IM：{formatUsdAbs(bgAcc.imUsd)}</span>
+              <span>MM：{formatUsdAbs(bgAcc.mmUsd)}</span>
             </div>
+            {bgAcc.error || bgAcc.attentionReason ? (
+              <div className="exdiv-unverified-note">{bgAcc.attentionReason ?? bgAcc.error}</div>
+            ) : null}
             <div>
               <div className="exdiv-bg-kpi-label">
                 Bitget 单合约甜点档占用：{formatUsdAbs(bgCapUsed)} / {formatUsdAbs(bgCapLimit)}（{formatCapUsagePct(bgCapUsed, bgCapLimit).toFixed(1)}%）
@@ -150,7 +160,7 @@ export function BitgetKoruAccountsPanel({
             {bgExt.length > 0 ? (
               <div className="exdiv-bg-l205-box" data-testid="bg-l205-bitget">
                 <ShieldAlert size={13} aria-hidden="true" /> L205 外部存量仓位：检测到 {bgExt.length} 笔（计入档位但不误平）：
-                {bgExt.map(p => `${p.symbol} ${p.side ?? ''} ${formatShares(p.externalShares)} 股`).join('；')}
+                {bgExt.map(p => `${p.symbol} ${p.side} ${formatShares(p.externalQty)} 股`).join('；')}
               </div>
             ) : (
               <div className="exdiv-bg-l205-box is-owned">本模块归属清晰：未检测到 Bitget 外部存量仓位。</div>
@@ -165,19 +175,25 @@ export function BitgetKoruAccountsPanel({
                   </label>
                   <label className="exdiv-field">
                     <span>API Key</span>
-                    <input value={vm.bitgetApiKey} onChange={e => vm.setBitgetApiKey(e.target.value)} autoComplete="off" />
+                    <input data-testid="bg-cred-bitget-key" value={vm.bitgetApiKey} onChange={e => vm.setBitgetApiKey(e.target.value)} autoComplete="off" />
                   </label>
                   <label className="exdiv-field">
                     <span>API Secret</span>
-                    <input type="password" value={vm.bitgetApiSecret} onChange={e => vm.setBitgetApiSecret(e.target.value)} autoComplete="new-password" />
+                    <input data-testid="bg-cred-bitget-secret" type="password" value={vm.bitgetApiSecret} onChange={e => vm.setBitgetApiSecret(e.target.value)} autoComplete="new-password" />
                   </label>
                   <label className="exdiv-field">
                     <span>Passphrase</span>
-                    <input type="password" value={vm.bitgetPassphrase} onChange={e => vm.setBitgetPassphrase(e.target.value)} autoComplete="new-password" />
+                    <input data-testid="bg-cred-bitget-pass" type="password" value={vm.bitgetPassphrase} onChange={e => vm.setBitgetPassphrase(e.target.value)} autoComplete="new-password" />
                   </label>
                 </div>
                 <div className="exdiv-form-actions">
-                  <button type="button" className="button primary exdiv-btn-sm" disabled={vm.busy || vm.pollBlocked} onClick={() => void vm.onSaveBitgetAccount()}>
+                  <button
+                    type="button"
+                    className="button primary exdiv-btn-sm"
+                    data-testid="bg-cred-bitget-save"
+                    disabled={vm.busy || vm.pollBlocked}
+                    onClick={() => void vm.onSaveBitgetAccount()}
+                  >
                     核验并保存 Bitget 凭据
                   </button>
                   <button type="button" className="button secondary exdiv-btn-sm" onClick={vm.clearBitgetSecrets}>
@@ -190,24 +206,27 @@ export function BitgetKoruAccountsPanel({
 
           {/* Binance 对手单号 */}
           <div
-            className={`exdiv-bg-account-card${activeVenue === 'binance' ? ' is-active' : ''}${bnAcc?.status === 'attention' ? ' is-attention' : ''}`}
+            className={`exdiv-bg-account-card${activeVenue === 'binance' ? ' is-active' : ''}${bnAcc.status === 'attention' ? ' is-attention' : ''}`}
             data-testid="bg-account-binance"
           >
             <div className="exdiv-bg-panel-head">
               <strong>Binance 对手单号{activeVenue === 'binance' ? '（当前启用）' : ''}</strong>
-              <span className={statusToneClass(bnAcc?.status)}>
-                {statusLabel(bnAcc?.status, Boolean(bnAcc?.configured))}
+              <span className={statusToneClass(bnAcc.status)}>
+                {statusLabel(bnAcc.status, bnAcc.configured)}
               </span>
             </div>
             <div className="exdiv-mono-sub">
-              标签：{bnAcc?.label ?? '未命名'} · UID：{bnAcc?.uidMasked ?? '—'} · Key：{bnAcc?.apiKeyMasked ?? '—'} · 模式：{bnAcc?.accountMode ?? 'standard'}
+              标签：{bnAcc.label} · 来源：{bnAcc.source} · UID：{bnAcc.uidMasked ?? '—'} · Key：{bnAcc.apiKeyMasked ?? '—'} · 模式：{bnAcc.accountMode ?? '—'}
             </div>
             <div className="exdiv-summary-strip">
-              <span>权益：{formatUsdAbs(bnAcc?.equityUsd)}</span>
-              <span>可用：{formatUsdAbs(bnAcc?.availUsd)}</span>
-              <span>IM：{formatUsdAbs(bnAcc?.imUsd)}</span>
-              <span>MM：{formatUsdAbs(bnAcc?.mmUsd)}</span>
+              <span>权益：{formatUsdAbs(bnAcc.equityUsd)}</span>
+              <span>可用：{formatUsdAbs(bnAcc.availableUsd)}</span>
+              <span>IM：{formatUsdAbs(bnAcc.imUsd)}</span>
+              <span>MM：{formatUsdAbs(bnAcc.mmUsd)}</span>
             </div>
+            {bnAcc.error || bnAcc.attentionReason ? (
+              <div className="exdiv-unverified-note">{bnAcc.attentionReason ?? bnAcc.error}</div>
+            ) : null}
             <div>
               <div className="exdiv-bg-kpi-label">
                 Binance 单合约甜点档占用：{formatUsdAbs(bnCapUsed)} / {formatUsdAbs(bnCapLimit)}（{formatCapUsagePct(bnCapUsed, bnCapLimit).toFixed(1)}%）
@@ -221,8 +240,8 @@ export function BitgetKoruAccountsPanel({
             </div>
             {bnExt.length > 0 ? (
               <div className="exdiv-bg-l205-box" data-testid="bg-l205-binance">
-                <ShieldAlert size={13} aria-hidden="true" /> L205 外部存量仓位（如 CrossEx BN KORU 空单，计入档位但不误平）：
-                {bnExt.map(p => `${p.symbol} ${p.side ?? ''} 外部 ${formatShares(p.externalShares)} 股 / 本模块 ${formatShares(p.moduleOwnedShares)} 股`).join('；')}
+                <ShieldAlert size={13} aria-hidden="true" /> L205 外部存量仓位（计入档位但不误平）：
+                {bnExt.map(p => `${p.symbol} ${p.side} 外部 ${formatShares(p.externalQty)} 股 / 本模块 ${formatShares(p.moduleOwnedQty)} 股`).join('；')}
               </div>
             ) : (
               <div className="exdiv-bg-l205-box is-owned">本模块归属清晰：未检测到 Binance 外部存量仓位。</div>
@@ -237,7 +256,7 @@ export function BitgetKoruAccountsPanel({
                   </label>
                   <label className="exdiv-field">
                     <span>账户模式</span>
-                    <select value={vm.binanceAccountMode} onChange={e => vm.setBinanceAccountMode(e.target.value as 'standard' | 'portfolio-margin')}>
+                    <select value={vm.binanceAccountMode} onChange={e => vm.setBinanceAccountMode(e.target.value as BinanceAccountMode)}>
                       <option value="standard">标准 U 本位（standard）</option>
                       <option value="portfolio-margin">统一账户（portfolio-margin）</option>
                     </select>
@@ -292,7 +311,7 @@ export function BitgetKoruAccountsPanel({
           {okxExt.length > 0 ? (
             <Callout tone="warning">
               L205 外部存量仓位：OKX 检测到 {okxExt.length} 笔非本模块仓位（计入档位与保证金，绝不认领或误平）：
-              {okxExt.map(p => `${p.uidMasked ?? p.accountId ?? ''} ${p.symbol} 外部 ${formatShares(p.externalShares)} 股`).join('；')}
+              {okxExt.map(p => `${p.uidMasked} ${p.symbol} 外部 ${formatShares(p.externalQty)} 股`).join('；')}
             </Callout>
           ) : null}
 
@@ -314,10 +333,11 @@ export function BitgetKoruAccountsPanel({
                 </thead>
                 <tbody>
                   {okxList.map(row => {
-                    const isHolder = Boolean(row.isTokenHolder || (tokenHolderUid && row.uidMasked === tokenHolderUid));
-                    const isAttn = row.status === 'attention' || row.positionStatus === 'attention' || Boolean(row.hasUncertainOrder);
-                    const capShares = row.maxKoruShares ?? row.capLimitShares ?? config.caps?.okxKoruMaxShares ?? DEFAULT_SWEET_SPOT_CAPS.okxKoruMaxShares;
-                    const usedShares = row.capUsedShares ?? Math.abs(row.koruShares ?? 0);
+                    const isHolder = row.status === 'active_token' || Boolean(tokenHolderUid && row.uidMasked === tokenHolderUid);
+                    const isAttn = row.status === 'attention';
+                    const capShares = row.maxKoruSharesOverride ?? config.caps.okxKoruMaxShares ?? DEFAULT_SWEET_SPOT_CAPS.okxKoruMaxShares;
+                    const usedShares = accountKoruTotalShares(row);
+                    const extCount = accountExternalPositionCount(row);
                     return (
                       <tr
                         key={row.accountId}
@@ -326,7 +346,7 @@ export function BitgetKoruAccountsPanel({
                         <td>
                           <strong>{row.label}</strong>
                           <div className="muted">
-                            {row.kind ?? 'dedicated'} {isHolder ? <span className="exdiv-bg-token-badge">持令牌</span> : null}
+                            {row.source} {row.sharedMainUidGroup ? `· 组 ${row.sharedMainUidGroup}` : ''} {isHolder ? <span className="exdiv-bg-token-badge">持令牌</span> : null}
                           </div>
                         </td>
                         <td className="exdiv-mono-sub">
@@ -335,9 +355,11 @@ export function BitgetKoruAccountsPanel({
                         </td>
                         <td>
                           <span className={statusToneClass(row.enabled ? row.status : 'disabled')}>
-                            {row.enabled ? statusLabel(row.status, true) : '已停用'}
+                            {row.enabled ? statusLabel(row.status, row.configured) : '已停用'}
                           </span>
-                          {row.lastError ? <div className="exdiv-unverified-note">{row.lastError}</div> : null}
+                          {row.attentionReason || row.error ? (
+                            <div className="exdiv-unverified-note">{row.attentionReason ?? row.error}</div>
+                          ) : null}
                         </td>
                         <td className="exdiv-bg-num">
                           <div>{formatShares(usedShares)} / {formatShares(capShares)} 股</div>
@@ -353,8 +375,8 @@ export function BitgetKoruAccountsPanel({
                           <div className="muted">IM {formatUsdAbs(row.imUsd, 0)} / MM {formatUsdAbs(row.mmUsd, 0)}</div>
                         </td>
                         <td>
-                          {(row.externalPositionCount ?? 0) > 0 ? (
-                            <span className="exdiv-tag warn">外部 {row.externalPositionCount} 笔（不误平）</span>
+                          {extCount > 0 ? (
+                            <span className="exdiv-tag warn">外部 {extCount} 笔（不误平）</span>
                           ) : (
                             <span className="exdiv-tag ok">归属清晰</span>
                           )}
@@ -369,8 +391,8 @@ export function BitgetKoruAccountsPanel({
                                 accountId: row.accountId,
                                 label: row.label,
                                 enabled: !row.enabled,
-                                maxKoruShares: row.maxKoruShares ? String(row.maxKoruShares) : '',
-                                maxHynixUsd: row.maxHynixUsd ? String(row.maxHynixUsd) : '',
+                                maxKoruSharesOverride: row.maxKoruSharesOverride !== null ? String(row.maxKoruSharesOverride) : '',
+                                maxHynixUsdOverride: row.maxHynixUsdOverride !== null ? String(row.maxHynixUsdOverride) : '',
                               })}
                             >
                               {row.enabled ? '停用' : '启用'}
@@ -378,7 +400,7 @@ export function BitgetKoruAccountsPanel({
                             <button type="button" className="button secondary exdiv-btn-sm" disabled={vm.busy} onClick={() => openEdit(row)}>
                               硬帽
                             </button>
-                            {row.kind === 'dedicated' || !row.kind ? (
+                            {row.source === 'dedicated' ? (
                               <button type="button" className="button secondary exdiv-btn-sm" disabled={vm.busy} onClick={() => openRotate(row)}>
                                 轮换
                               </button>
@@ -388,8 +410,8 @@ export function BitgetKoruAccountsPanel({
                               className="button secondary exdiv-btn-sm"
                               disabled={vm.busy}
                               onClick={() => {
-                                vm.setCloseForm(prev => ({ ...prev, targetAccountId: row.accountId }));
-                                void vm.onPreviewAction('close', true);
+                                vm.setCloseForm(prev => ({ ...prev, mode: 'full', targetAccountId: row.accountId }));
+                                void vm.onPreviewAction('close', { forceFullClose: true, accountId: row.accountId });
                               }}
                             >
                               只减
@@ -401,7 +423,7 @@ export function BitgetKoruAccountsPanel({
                               onClick={() => {
                                 vm.setRepairAccountId(row.accountId);
                                 vm.setRepairMode('reduce_residual');
-                                void vm.onPreviewAction('repair');
+                                void vm.onPreviewAction('repair', { repairMode: 'reduce_residual', accountId: row.accountId });
                               }}
                             >
                               <Wrench size={12} aria-hidden="true" /> 修复
@@ -442,11 +464,11 @@ export function BitgetKoruAccountsPanel({
                 </label>
                 <label className="exdiv-field">
                   <span>KORU 硬帽（股）</span>
-                  <input value={editMaxKoruShares} onChange={e => setEditMaxKoruShares(e.target.value)} placeholder={String(DEFAULT_SWEET_SPOT_CAPS.okxKoruMaxShares)} />
+                  <input value={editMaxKoruSharesOverride} onChange={e => setEditMaxKoruSharesOverride(e.target.value)} placeholder={String(DEFAULT_SWEET_SPOT_CAPS.okxKoruMaxShares)} />
                 </label>
                 <label className="exdiv-field">
                   <span>海力士单合约硬帽（USD）</span>
-                  <input value={editMaxHynixUsd} onChange={e => setEditMaxHynixUsd(e.target.value)} placeholder={String(DEFAULT_SWEET_SPOT_CAPS.okxHynixPerContractUsd)} />
+                  <input value={editMaxHynixUsdOverride} onChange={e => setEditMaxHynixUsdOverride(e.target.value)} placeholder={String(DEFAULT_SWEET_SPOT_CAPS.okxHynixPerContractUsd)} />
                 </label>
               </div>
               <label className="exdiv-bg-check-row">
@@ -463,8 +485,8 @@ export function BitgetKoruAccountsPanel({
                       accountId: editingOkxId,
                       label: editLabel,
                       enabled: editEnabled,
-                      maxKoruShares: editMaxKoruShares,
-                      maxHynixUsd: editMaxHynixUsd,
+                      maxKoruSharesOverride: editMaxKoruSharesOverride,
+                      maxHynixUsdOverride: editMaxHynixUsdOverride,
                     }).then(ok => { if (ok) setEditingOkxId(null); });
                   }}
                 >
@@ -518,7 +540,7 @@ export function BitgetKoruAccountsPanel({
               <div className="exdiv-grid">
                 <label className="exdiv-field">
                   <span>来源类型</span>
-                  <select value={vm.okxAddKind} onChange={e => vm.setOkxAddKind(e.target.value as 'dedicated' | 'native' | 'oil')}>
+                  <select value={vm.okxAddSource} onChange={e => vm.setOkxAddSource(e.target.value as BitgetKoruAccountSource)}>
                     <option value="dedicated">独立专户（录入密钥）</option>
                     <option value="native">复用平台 native OKX</option>
                     <option value="oil">复用平台 oil OKX</option>
@@ -530,13 +552,13 @@ export function BitgetKoruAccountsPanel({
                 </label>
                 <label className="exdiv-field">
                   <span>KORU 硬帽（股，可选）</span>
-                  <input value={vm.okxAddMaxKoruShares} onChange={e => vm.setOkxAddMaxKoruShares(e.target.value)} placeholder={String(DEFAULT_SWEET_SPOT_CAPS.okxKoruMaxShares)} />
+                  <input value={vm.okxAddMaxKoruSharesOverride} onChange={e => vm.setOkxAddMaxKoruSharesOverride(e.target.value)} placeholder={String(DEFAULT_SWEET_SPOT_CAPS.okxKoruMaxShares)} />
                 </label>
                 <label className="exdiv-field">
                   <span>海力士硬帽（USD，可选）</span>
-                  <input value={vm.okxAddMaxHynixUsd} onChange={e => vm.setOkxAddMaxHynixUsd(e.target.value)} placeholder={String(DEFAULT_SWEET_SPOT_CAPS.okxHynixPerContractUsd)} />
+                  <input value={vm.okxAddMaxHynixUsdOverride} onChange={e => vm.setOkxAddMaxHynixUsdOverride(e.target.value)} placeholder={String(DEFAULT_SWEET_SPOT_CAPS.okxHynixPerContractUsd)} />
                 </label>
-                {vm.okxAddKind === 'dedicated' ? (
+                {vm.okxAddSource === 'dedicated' ? (
                   <>
                     <label className="exdiv-field">
                       <span>API Key</span>

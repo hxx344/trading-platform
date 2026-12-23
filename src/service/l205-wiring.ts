@@ -34,7 +34,7 @@ import type { OptionsSupervisor } from './options.ts';
 export type L205ExDivSource = Pick<
   ExDivArbManager,
   'degradedReason' | 'usesOilBinance' | 'busySymbols'
-> & Partial<Pick<ExDivArbManager, 'bitgetKoruDegradedReason' | 'bitgetKoruL205Claims' | 'usesOilOkx'>>;
+> & Partial<Pick<ExDivArbManager, 'engineUsesOilBinance' | 'bitgetKoruDegradedReason' | 'bitgetKoruL205Claims' | 'usesOilOkx'>>;
 
 export interface L205WiringSources {
   readonly executorDb: () => DatabaseSync | undefined;
@@ -70,13 +70,24 @@ export interface L205Wiring {
     venue: 'bitget' | 'binance' | 'okx';
     uid: string;
     symbols: string[];
+    environment?: string;
   }) => { blocked: boolean; reason?: string };
   readonly exdivBitgetKoruQuotaCheck: (params: {
     venue: 'bitget' | 'binance' | 'okx';
     uid: string;
     symbol: string;
     notionalUsd: string;
+    environment?: string;
   }) => { blocked: boolean; reason?: string };
+  readonly exdivBitgetKoruReserveQuota: (params: {
+    venue: 'bitget' | 'binance' | 'okx';
+    uid: string;
+    symbol: string;
+    notionalUsd: string;
+    key: string;
+    environment?: string;
+  }) => { blocked: boolean; reason?: string };
+  readonly exdivBitgetKoruReleaseQuota: (params: { key: string }) => void;
   readonly crossExCheck: (input: CrossExL205CheckInput) => (() => void) | void;
   readonly optionsCheck: (input: OptionsL205OrderCheck) => (() => void) | void;
   readonly fundingBookCheck: (orders: readonly FundingBookL205OrderCheck[]) => (() => void) | void;
@@ -282,6 +293,14 @@ interface OilRulesViewShape {
 
 export function wireL205Arbiter(sources: L205WiringSources, options: L205ArbiterOptions = {}): L205Wiring {
   const arbiter = createL205Arbiter({ ...options, readExecutorQuotas: () => readExecutorQuotas(sources.executorDb()) });
+  const bitgetKoruQuotaReservations = new Map<string, string>();
+  const bitgetKoruAccountKey = (venue: string, uid: string, environment?: string): string => {
+    const trimmed = uid.trim();
+    if (!trimmed || trimmed === '*') return '*';
+    if (trimmed.includes(':')) return normalizeL205AccountKey(venue, trimmed);
+    const env = environment?.trim().toLowerCase() || 'mainnet';
+    return normalizeL205AccountKey(venue, `${venue}:${env}:${trimmed}`);
+  };
 
   const oilAccountKeyForVenue = (venue: string): string => {
     const normVenue = normalizeL205Venue(venue);
@@ -605,7 +624,7 @@ export function wireL205Arbiter(sources: L205WiringSources, options: L205Arbiter
         for (const claim of exdiv.bitgetKoruL205Claims?.() ?? []) {
           const uid = claim.uid.trim();
           if (!uid) continue;
-          pushUnique(claim.venue, normalizeL205AccountKey(claim.venue, `${claim.venue}:${uid}`));
+          pushUnique(claim.venue, bitgetKoruAccountKey(claim.venue, uid, claim.environment ?? 'mainnet'));
         }
       }
       return out;
@@ -615,6 +634,7 @@ export function wireL205Arbiter(sources: L205WiringSources, options: L205Arbiter
       if (!exdiv) return { status: 'ok', claims: [] };
       const oilBin = sources.oilBinanceBinding();
       const oilBinKey = oilBin ? accountKey(oilBin) : '*';
+      const mainUsesOilBinance = exdiv.engineUsesOilBinance ? exdiv.engineUsesOilBinance() : exdiv.usesOilBinance();
       const claims: L205Claim[] = [];
       const degradedErrors: string[] = [];
       const affectedAccounts: L205AffectedAccount[] = [];
@@ -628,12 +648,12 @@ export function wireL205Arbiter(sources: L205WiringSources, options: L205Arbiter
 
       if (exdiv.degradedReason !== null) {
         degradedErrors.push(`除息套利状态库不可用（fail-closed）：${exdiv.degradedReason}`);
-        if (exdiv.usesOilBinance()) {
+        if (mainUsesOilBinance) {
           pushAffected('binance', oilBinKey);
         } else {
           pushAffected('hl-xyz', '*');
         }
-      } else if (exdiv.usesOilBinance()) {
+      } else if (mainUsesOilBinance) {
         for (const sym of exdiv.busySymbols()) {
           claims.push({
             venue: 'binance',
@@ -656,7 +676,7 @@ export function wireL205Arbiter(sources: L205WiringSources, options: L205Arbiter
       for (const claim of exdiv.bitgetKoruL205Claims?.() ?? []) {
         const uid = claim.uid.trim();
         if (!uid) continue;
-        const accKey = normalizeL205AccountKey(claim.venue, `${claim.venue}:${uid}`);
+        const accKey = bitgetKoruAccountKey(claim.venue, uid, claim.environment ?? 'mainnet');
         const syms = claim.symbols.length > 0
           ? claim.symbols
           : (claim.inFlight || claim.attention || claim.owning ? ['*'] : []);
@@ -986,8 +1006,9 @@ export function wireL205Arbiter(sources: L205WiringSources, options: L205Arbiter
     venue: 'bitget' | 'binance' | 'okx';
     uid: string;
     symbols: string[];
+    environment?: string;
   }): { blocked: boolean; reason?: string } => {
-    const acc = normalizeL205AccountKey(params.venue, params.uid || '*');
+    const acc = bitgetKoruAccountKey(params.venue, params.uid || '*', params.environment);
     const conflicts: string[] = [];
     for (const sym of params.symbols) {
       const check = arbiter.checkSymbolConflict('exdiv-arb', params.venue, acc, sym, { action: 'open' });
@@ -1004,13 +1025,14 @@ export function wireL205Arbiter(sources: L205WiringSources, options: L205Arbiter
     uid: string;
     symbol: string;
     notionalUsd: string;
+    environment?: string;
   }): { blocked: boolean; reason?: string } => {
     const notional = Number(params.notionalUsd);
     if (!Number.isFinite(notional) || notional <= 0) {
       const health = arbiter.checkStoreHealth();
       return health.ok ? { blocked: false } : { blocked: true, reason: health.reason };
     }
-    const acc = normalizeL205AccountKey(params.venue, params.uid || '*');
+    const acc = bitgetKoruAccountKey(params.venue, params.uid || '*', params.environment);
     const check = arbiter.checkQuotaAvailable({
       module: 'exdiv-arb',
       venue: params.venue,
@@ -1018,6 +1040,54 @@ export function wireL205Arbiter(sources: L205WiringSources, options: L205Arbiter
       notionalUsd: notional,
     });
     return check.ok ? { blocked: false } : { blocked: true, reason: check.reason };
+  };
+
+  const exdivBitgetKoruReserveQuota = (params: {
+    venue: 'bitget' | 'binance' | 'okx';
+    uid: string;
+    symbol: string;
+    notionalUsd: string;
+    key: string;
+    environment?: string;
+  }): { blocked: boolean; reason?: string } => {
+    const key = params.key.trim();
+    if (!key) {
+      return { blocked: true, reason: 'L205 配额预留缺少 key' };
+    }
+    const notional = Number(params.notionalUsd);
+    if (!Number.isFinite(notional) || notional < 0) {
+      return { blocked: true, reason: 'L205 配额预留名义金额非法' };
+    }
+    if (notional === 0) {
+      const health = arbiter.checkStoreHealth();
+      return health.ok ? { blocked: false } : { blocked: true, reason: health.reason };
+    }
+    const acc = bitgetKoruAccountKey(params.venue, params.uid || '*', params.environment);
+    const prevId = bitgetKoruQuotaReservations.get(key);
+    const res = arbiter.reserveOrderQuota({
+      module: 'exdiv-arb',
+      moduleNotionalUsd: notional,
+      legs: [{
+        venue: params.venue,
+        accountKey: acc,
+        symbol: params.symbol,
+        notionalUsd: notional,
+      }],
+      ...(prevId ? { replaceReservationId: prevId } : {}),
+      reason: '除息套利（Bitget 50× 四腿）实盘开仓',
+    });
+    if (!res.ok) return { blocked: true, reason: res.reason };
+    bitgetKoruQuotaReservations.set(key, res.reservationId);
+    return { blocked: false };
+  };
+
+  const exdivBitgetKoruReleaseQuota = (params: { key: string }): void => {
+    const key = params.key.trim();
+    if (!key) return;
+    const reservationId = bitgetKoruQuotaReservations.get(key);
+    if (!reservationId) return;
+    bitgetKoruQuotaReservations.delete(key);
+    arbiter.releaseQuota(reservationId);
   };
 
   const crossExCheck = (input: CrossExL205CheckInput): (() => void) | void => {
@@ -1128,9 +1198,14 @@ export function wireL205Arbiter(sources: L205WiringSources, options: L205Arbiter
     exdivQuotaCheck,
     exdivBitgetKoruConflictCheck,
     exdivBitgetKoruQuotaCheck,
+    exdivBitgetKoruReserveQuota,
+    exdivBitgetKoruReleaseQuota,
     crossExCheck,
     optionsCheck,
     fundingBookCheck,
-    close: () => arbiter.close(),
+    close: () => {
+      bitgetKoruQuotaReservations.clear();
+      arbiter.close();
+    },
   };
 }

@@ -1,5 +1,6 @@
 // Bitget 50× 跨所四腿 + 海力士保证金护盾主专页（#/exdiv-arb/bitget-koru）。
 // 严格零内联 style=、零 <script>、兼容严格 CSP；1280/960/640/390 全视口零横向溢出。
+// 全部展示/提交字段与 src/exdiv-arb/bitget-koru/types.ts 1:1 对齐。
 import { RefreshCw, ShieldAlert, Square, Wrench } from 'lucide-react';
 import { DomainTradeRecovery } from '../DomainTradeRecovery.tsx';
 import { Callout, StatePanel } from '../StateViews.tsx';
@@ -8,6 +9,7 @@ import {
   ACTION_LABELS,
   COUNTER_VENUE_LABELS,
   DIRECTION_GUARD_BANNER,
+  finiteNum,
   formatBps,
   formatLeverage,
   formatPct,
@@ -21,6 +23,9 @@ import {
   HYNIX_SPLIT_LABELS,
   JOB_STATUS_LABELS,
   lagGuardView,
+  legBookAgeMs,
+  legTierSummary,
+  legTopTier,
   normalizeFundingTrap,
   REPAIR_MODE_LABELS,
   type CounterVenue,
@@ -58,17 +63,25 @@ export function ExDivBitgetKoruTab({ onExpired }: { onExpired: () => void }) {
 
   const { config, market, risk, exposure, activeJob, recentJobs } = state;
   const lag = lagGuardView(risk, config);
-  const trap = normalizeFundingTrap(market?.fundingTrap);
+  const trap = normalizeFundingTrap(market.fundingTrap);
   const draft = vm.configDraft;
   const plan = vm.activeCapitalPlan;
-  const extPositions = risk?.externalPositionsDetected ?? [];
-  const allOrders = recentJobs.flatMap(j => (j.orders ?? []).map(o => ({ jobId: j.id, order: o })));
+  const extPositions = risk.externalPositionsDetected;
+  const allOrders = recentJobs.flatMap(j => j.orders.map(o => ({ jobId: j.id, order: o })));
   const activeVenue = config.counterVenue;
   const gateClass = vm.termsGate.tone === 'ok'
     ? 'is-confirmed'
     : vm.termsGate.tone === 'danger'
       ? 'is-blocked'
       : 'is-unconfirmed';
+  const serverTerms = config.dividendTerms;
+  const canConfirmTerms = !vm.busy
+    && !pollBlocked
+    && !vm.termsContentDirty
+    && serverTerms.inSettlementQueue
+    && serverTerms.snapshotTimeUtc8.trim() !== ''
+    && vm.termsAckChecked
+    && !serverTerms.confirmed;
 
   return (
     <div className="exdiv-stack exdiv-bg-tab" data-testid="bitget-koru-tab">
@@ -140,15 +153,15 @@ export function ExDivBitgetKoruTab({ onExpired }: { onExpired: () => void }) {
           <div className="exdiv-bg-overview-grid">
             <div className="exdiv-bg-kpi">
               <span className="exdiv-bg-kpi-label">Bitget 权益 / 保证金</span>
-              <strong className="exdiv-bg-kpi-val">{formatUsdAbs(risk?.bitgetEquityUsd)}</strong>
-              <span className="exdiv-bg-kpi-sub">IM {formatUsdAbs(risk?.bitgetImUsd)} / MM {formatUsdAbs(risk?.bitgetMmUsd)}</span>
-              <span className="exdiv-bg-kpi-sub">KORU 多头：{formatUsdAbs(risk?.bitgetKoruNotionalUsd)}</span>
+              <strong className="exdiv-bg-kpi-val">{formatUsdAbs(risk.bitgetEquityUsd)}</strong>
+              <span className="exdiv-bg-kpi-sub">IM {formatUsdAbs(risk.bitgetImUsd)} / MM {formatUsdAbs(risk.bitgetMmUsd)}</span>
+              <span className="exdiv-bg-kpi-sub">KORU 多头：{formatUsdAbs(risk.bitgetKoruNotionalUsd)}</span>
             </div>
             <div className="exdiv-bg-kpi">
               <span className="exdiv-bg-kpi-label">对手所（{activeVenue.toUpperCase()}）权益</span>
-              <strong className="exdiv-bg-kpi-val">{formatUsdAbs(risk?.counterEquityUsd)}</strong>
-              <span className="exdiv-bg-kpi-sub">IM {formatUsdAbs(risk?.counterImUsd)} / MM {formatUsdAbs(risk?.counterMmUsd)}</span>
-              <span className="exdiv-bg-kpi-sub">KORU 空头：{formatUsdAbs(risk?.counterKoruNotionalUsd)}</span>
+              <strong className="exdiv-bg-kpi-val">{formatUsdAbs(risk.counterEquityUsd)}</strong>
+              <span className="exdiv-bg-kpi-sub">IM {formatUsdAbs(risk.counterImUsd)} / MM {formatUsdAbs(risk.counterMmUsd)}</span>
+              <span className="exdiv-bg-kpi-sub">KORU 空头：{formatUsdAbs(risk.counterKoruNotionalUsd)}</span>
             </div>
             <div className={`exdiv-bg-kpi ${lag.toneClass === 'is-blocked' ? 'is-danger' : lag.toneClass}`}>
               <span className="exdiv-bg-kpi-label">扣 -{lag.dropPct.toFixed(1)}% 冲击后剩余缓冲</span>
@@ -164,7 +177,7 @@ export function ExDivBitgetKoruTab({ onExpired }: { onExpired: () => void }) {
                 {state.ledgerBlocked ? '台账锁定' : state.attentionAccounts.length > 0 ? `${state.attentionAccounts.length} 户待核` : '运行正常'}
               </strong>
               <span className="exdiv-bg-kpi-sub">锁定 UID：{state.blockedUids.length} · 外部仓位：{extPositions.length}</span>
-              <span className="exdiv-bg-kpi-sub">贴水兑现：{formatPct(market?.koruDiscountRealizedPct)}</span>
+              <span className="exdiv-bg-kpi-sub">贴水兑现：{formatPct(market.koruDiscountRealizedPct)}</span>
             </div>
           </div>
 
@@ -173,34 +186,33 @@ export function ExDivBitgetKoruTab({ onExpired }: { onExpired: () => void }) {
               <div className="exdiv-bg-panel-head">
                 <strong>进行中任务：{ACTION_LABELS[activeJob.action] ?? activeJob.action}（{JOB_STATUS_LABELS[activeJob.status] ?? activeJob.status}）</strong>
                 <span className="exdiv-mono-sub">
-                  进度 {activeJob.completedSlices ?? 0}/{activeJob.totalSlices ?? '?'} 批 · ID {activeJob.id}
+                  委托 {activeJob.orders.length} 笔 · ID {activeJob.id}
                 </span>
               </div>
-              <progress
-                className="exdiv-bg-progress"
-                max={Math.max(1, activeJob.totalSlices ?? 1)}
-                value={Math.min(activeJob.completedSlices ?? 0, activeJob.totalSlices ?? 1)}
-                aria-label="任务执行进度"
-              />
-              {activeJob.summary ? <div className="exdiv-mono-sub">{activeJob.summary}</div> : null}
+              {activeJob.message ? <div className="exdiv-mono-sub">{activeJob.message}</div> : null}
             </div>
           ) : null}
         </div>
       </section>
 
-      {/* 区块 2：派息队列与条款强门禁 */}
+      {/* 区块 2：派息队列与条款强门禁（两步确认） */}
       <section className="panel" data-testid="bg-terms-panel">
         <div className="panel-heading">
           <div className="exdiv-bg-panel-head">
             <div>
-              <h2>派息队列与条款强门禁</h2>
+              <h2>派息队列与条款强门禁（两步确认）</h2>
               <p className="muted">
-                开仓前必须核实 KORUUSDT 位于 Bitget 现金股息结算队列并绑定快照时间；编辑任一条款字段都会自动清除勾选，需重新确认后方可开仓。
+                第 1 步：编辑任一条款字段后清除确认状态，先点击「保存条款」（confirmed: false）；第 2 步：核对后勾选并点击「核实并确认派息条款」。只减窗口状态以服务端风控视图为准。
               </p>
             </div>
-            <span className={`exdiv-pill ${vm.termsGate.tone === 'ok' ? 'ok' : vm.termsGate.tone === 'danger' ? 'danger' : 'warn'}`} data-testid="bg-terms-badge">
-              {vm.termsGate.label}
-            </span>
+            <div className="exdiv-bg-head-badges">
+              {risk.reduceOnlyWindowActive ? (
+                <span className="exdiv-pill danger" data-testid="bg-reduce-only-pill">只减窗口生效中</span>
+              ) : null}
+              <span className={`exdiv-pill ${vm.termsGate.tone === 'ok' ? 'ok' : vm.termsGate.tone === 'danger' ? 'danger' : 'warn'}`} data-testid="bg-terms-badge">
+                {vm.termsGate.label}
+              </span>
+            </div>
           </div>
         </div>
         <div className="exdiv-card-body">
@@ -209,14 +221,21 @@ export function ExDivBitgetKoruTab({ onExpired }: { onExpired: () => void }) {
               <Callout tone={vm.termsGate.tone === 'ok' ? 'success' : vm.termsGate.tone === 'danger' ? 'error' : 'warning'}>
                 {vm.termsGate.detail}
               </Callout>
+              <div className="exdiv-summary-strip">
+                <span>条款修订：v{serverTerms.termsRevision}</span>
+                <span>确认状态：{serverTerms.confirmed ? '已确认' : '未确认'}</span>
+                <span>确认时间：{formatTimeUtc8(serverTerms.confirmedAt)}</span>
+                <span>摘要：{serverTerms.confirmedTermsHash ?? '—'}</span>
+                <span>只减窗口（risk.reduceOnlyWindowActive）：{risk.reduceOnlyWindowActive ? '生效中（禁开仓）' : '未生效'}</span>
+              </div>
               <div className="exdiv-grid">
                 <label className="exdiv-field">
-                  <span>快照时间（如 2026-12-29 05:00 UTC+8）</span>
+                  <span>快照时间 UTC+8（如 2026-12-29 05:00）</span>
                   <input
                     data-testid="bg-terms-snapshot"
-                    value={draft.dividendTerms.snapshotAt}
-                    onChange={e => vm.updateDividendTermsDraft(t => ({ ...t, snapshotAt: e.target.value }))}
-                    placeholder="2026-12-29 05:00 UTC+8"
+                    value={draft.dividendTerms.snapshotTimeUtc8}
+                    onChange={e => vm.updateDividendTermsDraft(t => ({ ...t, snapshotTimeUtc8: e.target.value }))}
+                    placeholder="2026-12-29 05:00"
                   />
                 </label>
                 <label className="exdiv-field">
@@ -232,68 +251,69 @@ export function ExDivBitgetKoruTab({ onExpired }: { onExpired: () => void }) {
                 <label className="exdiv-field">
                   <span>预期派息率（%）</span>
                   <input
-                    value={draft.dividendTerms.expectedDividendRatePct}
-                    onChange={e => vm.updateDividendTermsDraft(t => ({ ...t, expectedDividendRatePct: e.target.value }))}
+                    value={draft.dividendTerms.expectedDividendPct}
+                    onChange={e => vm.updateDividendTermsDraft(t => ({ ...t, expectedDividendPct: e.target.value }))}
                   />
                 </label>
                 <label className="exdiv-field">
-                  <span>预期每股派息（USD）</span>
+                  <span>reduce-only 起始时间 UTC+8（可选）</span>
                   <input
-                    value={draft.dividendTerms.expectedDividendUsdPerShare}
-                    onChange={e => vm.updateDividendTermsDraft(t => ({ ...t, expectedDividendUsdPerShare: e.target.value }))}
+                    value={draft.dividendTerms.reduceOnlyWindowStartUtc8}
+                    onChange={e => vm.updateDividendTermsDraft(t => ({ ...t, reduceOnlyWindowStartUtc8: e.target.value }))}
+                    placeholder="例如 2026-12-29 04:30"
                   />
                 </label>
                 <label className="exdiv-field">
-                  <span>reduce-only 起始时间（可选）</span>
+                  <span>reduce-only 结束时间 UTC+8（可选）</span>
                   <input
-                    value={draft.dividendTerms.reduceOnlyStartAt}
-                    onChange={e => vm.updateDividendTermsDraft(t => ({ ...t, reduceOnlyStartAt: e.target.value }))}
-                    placeholder="可选"
-                  />
-                </label>
-                <label className="exdiv-field">
-                  <span>reduce-only 结束时间（可选）</span>
-                  <input
-                    value={draft.dividendTerms.reduceOnlyEndAt}
-                    onChange={e => vm.updateDividendTermsDraft(t => ({ ...t, reduceOnlyEndAt: e.target.value }))}
-                    placeholder="可选"
+                    value={draft.dividendTerms.reduceOnlyWindowEndUtc8}
+                    onChange={e => vm.updateDividendTermsDraft(t => ({ ...t, reduceOnlyWindowEndUtc8: e.target.value }))}
+                    placeholder="例如 2026-12-29 06:00"
                   />
                 </label>
               </div>
-              <label className="exdiv-field">
-                <span>公告 / 条款核实备注</span>
-                <textarea
-                  className="exdiv-bg-textarea"
-                  value={draft.dividendTerms.note}
-                  onChange={e => vm.updateDividendTermsDraft(t => ({ ...t, note: e.target.value }))}
-                  placeholder="记录官方公告链接、截图核验说明或异常备注"
-                />
-              </label>
               <label className="exdiv-bg-check-row">
                 <input
                   type="checkbox"
-                  checked={draft.dividendTerms.inQueue}
-                  onChange={e => vm.updateDividendTermsDraft(t => ({ ...t, inQueue: e.target.checked }))}
+                  checked={draft.dividendTerms.inSettlementQueue}
+                  onChange={e => vm.updateDividendTermsDraft(t => ({ ...t, inSettlementQueue: e.target.checked }))}
                 />
                 <span>KORUUSDT 已确认处于 Bitget 现金股息结算队列内</span>
               </label>
-              <label className="exdiv-bg-check-row">
-                <input
-                  type="checkbox"
-                  checked={draft.dividendTerms.reduceOnlyWindowActive}
-                  onChange={e => vm.updateDividendTermsDraft(t => ({ ...t, reduceOnlyWindowActive: e.target.checked }))}
-                />
-                <span>当前处于 Bitget reduce-only 只减窗口（勾选后立即拦截新开仓，L084 只减平仓不受阻断）</span>
-              </label>
+              <div className="exdiv-form-actions">
+                <button
+                  type="button"
+                  className="button secondary"
+                  disabled={vm.busy || pollBlocked}
+                  onClick={() => void vm.onSaveDividendTerms()}
+                  data-testid="bg-save-terms-btn"
+                >
+                  保存条款
+                </button>
+                {vm.termsContentDirty ? <span className="exdiv-tag warn">请先点击「保存条款」（confirmed: false）</span> : null}
+              </div>
+
               <label className="exdiv-bg-check-row">
                 <input
                   type="checkbox"
                   data-testid="bg-terms-confirm"
-                  checked={draft.dividendTerms.confirmed}
-                  onChange={e => vm.updateDividendTermsDraft(t => ({ ...t, confirmed: e.target.checked }))}
+                  disabled={vm.termsContentDirty || serverTerms.confirmed}
+                  checked={!vm.termsContentDirty && (serverTerms.confirmed || vm.termsAckChecked)}
+                  onChange={e => vm.setTermsAckChecked(e.target.checked)}
                 />
-                <strong>我已逐项核实 Bitget 派息队列、快照时间与只减窗口条款，同意绑定该条款摘要</strong>
+                <strong>我已逐项核实 Bitget 派息队列、快照时间与只减窗口条款，同意绑定当前条款摘要</strong>
               </label>
+              <div className="exdiv-form-actions">
+                <button
+                  type="button"
+                  className="button primary"
+                  disabled={!canConfirmTerms}
+                  onClick={() => void vm.onConfirmDividendTerms()}
+                  data-testid="bg-confirm-terms-btn"
+                >
+                  核实并确认派息条款
+                </button>
+              </div>
 
               <details>
                 <summary className="muted">高级参数配置（-5% 护栏阈值 / 手续费 / 甜点档硬帽 / 执行保护）</summary>
@@ -339,7 +359,7 @@ export function ExDivBitgetKoruTab({ onExpired }: { onExpired: () => void }) {
                     <input value={draft.maxBookAgeMs} onChange={e => vm.updateConfigDraft(p => ({ ...p, maxBookAgeMs: e.target.value }))} />
                   </label>
                   <label className="exdiv-field">
-                    <span>Bitget Maker（bp）</span>
+                    <span>Bitget Maker（bp，允许 -10..50）</span>
                     <input value={draft.bitgetMakerBps} onChange={e => vm.updateConfigDraft(p => ({ ...p, bitgetMakerBps: e.target.value }))} />
                   </label>
                   <label className="exdiv-field">
@@ -347,7 +367,7 @@ export function ExDivBitgetKoruTab({ onExpired }: { onExpired: () => void }) {
                     <input value={draft.bitgetTakerBps} onChange={e => vm.updateConfigDraft(p => ({ ...p, bitgetTakerBps: e.target.value }))} />
                   </label>
                   <label className="exdiv-field">
-                    <span>Binance Maker（bp）</span>
+                    <span>Binance Maker（bp，允许 -10..50）</span>
                     <input value={draft.binanceMakerBps} onChange={e => vm.updateConfigDraft(p => ({ ...p, binanceMakerBps: e.target.value }))} />
                   </label>
                   <label className="exdiv-field">
@@ -355,7 +375,7 @@ export function ExDivBitgetKoruTab({ onExpired }: { onExpired: () => void }) {
                     <input value={draft.binanceTakerBps} onChange={e => vm.updateConfigDraft(p => ({ ...p, binanceTakerBps: e.target.value }))} />
                   </label>
                   <label className="exdiv-field">
-                    <span>OKX Maker（bp）</span>
+                    <span>OKX Maker（bp，允许 -10..50）</span>
                     <input value={draft.okxMakerBps} onChange={e => vm.updateConfigDraft(p => ({ ...p, okxMakerBps: e.target.value }))} />
                   </label>
                   <label className="exdiv-field">
@@ -389,11 +409,11 @@ export function ExDivBitgetKoruTab({ onExpired }: { onExpired: () => void }) {
                 <button
                   type="button"
                   className="button primary"
-                  disabled={vm.busy || vm.pollBlocked}
+                  disabled={vm.busy || pollBlocked}
                   onClick={() => void vm.onSaveConfig()}
                   data-testid="bg-save-config-btn"
                 >
-                  保存配置与条款确认
+                  保存配置
                 </button>
                 <button
                   type="button"
@@ -417,13 +437,15 @@ export function ExDivBitgetKoruTab({ onExpired }: { onExpired: () => void }) {
         </div>
         <div className="exdiv-card-body">
           {trap.active ? (
-            <Callout tone="error">
-              <strong data-testid="bg-funding-trap-alert">冬令时 08:00 UTC+8 负资金费陷阱告警</strong>：{trap.message}
-              {trap.fundingRateBps !== null ? `（当前监测费率 ${formatBps(trap.fundingRateBps)}）` : ''}
+            <Callout tone={trap.severity === 'critical' ? 'error' : 'warning'}>
+              <strong data-testid="bg-funding-trap-alert">冬令时 08:00 UTC+8 负资金费陷阱告警</strong>（{trap.nextSettlementUtc8}）：{trap.reason}
+              {trap.netCycleBps !== null ? ` · 单周期净费率 ${formatBps(trap.netCycleBps)}` : ''}
+              {trap.netDailyBps !== null ? ` · 日化净费率 ${formatBps(trap.netDailyBps)}` : ''}
+              {trap.trappedSymbols.length > 0 ? ` · 涉及 ${trap.trappedSymbols.join(', ')}` : ''}
             </Callout>
           ) : (
             <Callout tone="info">
-              冬令时 08:00 UTC+8（00:00 UTC）负资金费陷阱监测正常：阈值 {formatBps(config.fundingTrapThresholdBps)}，临近除息前务必复核对手所空头 KORU 结算费率。
+              {trap.nextSettlementUtc8} 负资金费陷阱监测正常：阈值 {formatBps(config.fundingTrapThresholdBps)}，临近除息前务必复核对手所空头 KORU 结算费率。
             </Callout>
           )}
 
@@ -453,7 +475,7 @@ export function ExDivBitgetKoruTab({ onExpired }: { onExpired: () => void }) {
             <div className="exdiv-bg-guard-card">
               <strong>可容忍跟踪偏离（双边）</strong>
               <div className="exdiv-bg-kpi-val">
-                BG {formatPct(risk?.tolerableBitgetDivergencePct)} / 对手 {formatPct(risk?.tolerableCounterDivergencePct)}
+                BG {formatPct(risk.tolerableBitgetDivergencePct)} / 对手 {formatPct(risk.tolerableCounterDivergencePct)}
               </div>
               <div className="exdiv-bg-kpi-sub">
                 对手所偏离告警线：{formatPct(config.warnCounterDivergencePct)}
@@ -464,8 +486,8 @@ export function ExDivBitgetKoruTab({ onExpired }: { onExpired: () => void }) {
             </div>
 
             <div className="exdiv-bg-guard-card">
-              <strong>当前门禁阻断项（{risk?.gateBlockers.length ?? 0}）</strong>
-              {risk && risk.gateBlockers.length > 0 ? (
+              <strong>当前门禁阻断项（{risk.gateBlockers.length}）</strong>
+              {risk.gateBlockers.length > 0 ? (
                 <ul className="exdiv-bg-list">
                   {risk.gateBlockers.map((b, i) => <li key={i}>{b}</li>)}
                 </ul>
@@ -487,20 +509,22 @@ export function ExDivBitgetKoruTab({ onExpired }: { onExpired: () => void }) {
                     <th className="exdiv-bg-num">远端总仓</th>
                     <th className="exdiv-bg-num">本模块归属</th>
                     <th className="exdiv-bg-num">外部存量（不误平）</th>
-                    <th>来源 / 说明</th>
+                    <th className="exdiv-bg-num">外部名义</th>
+                    <th>说明</th>
                   </tr>
                 </thead>
                 <tbody>
                   {extPositions.map((p, idx) => (
-                    <tr key={`${p.venue}-${p.symbol}-${idx}`}>
+                    <tr key={`${p.venue}-${p.uidMasked}-${p.symbol}-${idx}`}>
                       <td>{p.venue.toUpperCase()}</td>
-                      <td className="exdiv-mono-sub">{p.uidMasked ?? p.accountId ?? '—'}</td>
+                      <td className="exdiv-mono-sub">{p.uidMasked}</td>
                       <td className="exdiv-mono-strong">{p.symbol}</td>
-                      <td><span className="exdiv-tag warn">{p.side ?? '—'}</span></td>
-                      <td className="exdiv-bg-num">{formatShares(p.totalRemoteShares)}</td>
-                      <td className="exdiv-bg-num">{formatShares(p.moduleOwnedShares)}</td>
-                      <td className="exdiv-bg-num"><strong>{formatShares(p.externalShares)}</strong></td>
-                      <td className="exdiv-mono-sub">{p.source ?? 'L205 外部存量'} {p.note ?? ''}</td>
+                      <td><span className="exdiv-tag warn">{p.side}</span></td>
+                      <td className="exdiv-bg-num">{formatShares(p.remoteQty)}</td>
+                      <td className="exdiv-bg-num">{formatShares(p.moduleOwnedQty)}</td>
+                      <td className="exdiv-bg-num"><strong>{formatShares(p.externalQty)}</strong></td>
+                      <td className="exdiv-bg-num">{formatUsdAbs(p.notionalUsd)}</td>
+                      <td className="exdiv-mono-sub">{p.note}</td>
                     </tr>
                   ))}
                 </tbody>
@@ -515,37 +539,37 @@ export function ExDivBitgetKoruTab({ onExpired }: { onExpired: () => void }) {
         <div className="panel-heading">
           <div className="exdiv-bg-panel-head">
             <h2>跨所同品种净敞口核对</h2>
-            <span className={`exdiv-pill ${exposure?.balanced ? 'ok' : 'warn'}`}>
-              {exposure?.balanced ? '敞口配平' : `偏差 ${formatUsdAbs(exposure?.totalNotionalDriftUsd)}`}
+            <span className={`exdiv-pill ${exposure.balanced ? 'ok' : 'warn'}`}>
+              {exposure.balanced ? '敞口配平' : `偏差 ${formatUsdAbs(exposure.totalNotionalDriftUsd)}`}
             </span>
           </div>
         </div>
         <div className="exdiv-card-body">
           <div className="exdiv-bg-exposure-grid">
-            <div className={`exdiv-bg-exposure-item${Math.abs(exposure?.koruNetShares ?? 0) > 0.01 ? ' is-drift' : ' is-balanced'}`}>
+            <div className={`exdiv-bg-exposure-item${Math.abs(finiteNum(exposure.koruNetShares) ?? 0) > 0.01 ? ' is-drift' : ' is-balanced'}`}>
               <span className="exdiv-bg-kpi-label">KORU 净敞口（股）</span>
-              <strong className="exdiv-bg-kpi-val">{formatShares(exposure?.koruNetShares ?? 0)}</strong>
+              <strong className="exdiv-bg-kpi-val">{formatShares(exposure.koruNetShares)}</strong>
               <span className="exdiv-bg-kpi-sub">
-                BG 多 {formatShares(exposure?.koruBitgetLongShares ?? 0)} / 对手空 {formatShares(exposure?.koruCounterShortShares ?? 0)}
+                BG 多 {formatShares(exposure.koruBitgetLongShares)} / 对手空 {formatShares(exposure.koruCounterShortShares)}
               </span>
             </div>
-            <div className={`exdiv-bg-exposure-item${Math.abs(exposure?.skhynixNetShares ?? 0) > 0.01 ? ' is-drift' : ' is-balanced'}`}>
+            <div className={`exdiv-bg-exposure-item${Math.abs(finiteNum(exposure.skhynixNetShares) ?? 0) > 0.01 ? ' is-drift' : ' is-balanced'}`}>
               <span className="exdiv-bg-kpi-label">SKHYNIX 净敞口（股）</span>
-              <strong className="exdiv-bg-kpi-val">{formatShares(exposure?.skhynixNetShares ?? 0)}</strong>
+              <strong className="exdiv-bg-kpi-val">{formatShares(exposure.skhynixNetShares)}</strong>
               <span className="exdiv-bg-kpi-sub">
-                BG 空 {formatShares(exposure?.skhynixBitgetShortShares ?? 0)} / 对手多 {formatShares(exposure?.skhynixCounterLongShares ?? 0)}
+                BG 空 {formatShares(exposure.skhynixBitgetShortShares)} / 对手多 {formatShares(exposure.skhynixCounterLongShares)}
               </span>
             </div>
-            <div className={`exdiv-bg-exposure-item${Math.abs(exposure?.skhyNetShares ?? 0) > 0.01 ? ' is-drift' : ' is-balanced'}`}>
+            <div className={`exdiv-bg-exposure-item${Math.abs(finiteNum(exposure.skhyNetShares) ?? 0) > 0.01 ? ' is-drift' : ' is-balanced'}`}>
               <span className="exdiv-bg-kpi-label">SKHY 净敞口（股）</span>
-              <strong className="exdiv-bg-kpi-val">{formatShares(exposure?.skhyNetShares ?? 0)}</strong>
+              <strong className="exdiv-bg-kpi-val">{formatShares(exposure.skhyNetShares)}</strong>
               <span className="exdiv-bg-kpi-sub">
-                BG 空 {formatShares(exposure?.skhyBitgetShortShares ?? 0)} / 对手多 {formatShares(exposure?.skhyCounterLongShares ?? 0)}
+                BG 空 {formatShares(exposure.skhyBitgetShortShares)} / 对手多 {formatShares(exposure.skhyCounterLongShares)}
               </span>
             </div>
             <div className="exdiv-bg-exposure-item">
               <span className="exdiv-bg-kpi-label">总名义偏差（USD）</span>
-              <strong className="exdiv-bg-kpi-val">{formatUsdAbs(exposure?.totalNotionalDriftUsd ?? 0)}</strong>
+              <strong className="exdiv-bg-kpi-val">{formatUsdAbs(exposure.totalNotionalDriftUsd)}</strong>
               <span className="exdiv-bg-kpi-sub">目标：四腿净股数均收敛至 0</span>
             </div>
           </div>
@@ -557,7 +581,7 @@ export function ExDivBitgetKoruTab({ onExpired }: { onExpired: () => void }) {
         <div className="panel-heading">
           <div className="exdiv-bg-panel-head">
             <h2>总本金配比与 ROI 试算器</h2>
-            <span className="muted">约束瓶颈：{plan.bindingConstraint ?? '—'}</span>
+            <span className="muted">约束瓶颈：{plan.bindingConstraint}</span>
           </div>
         </div>
         <div className="exdiv-card-body">
@@ -600,7 +624,7 @@ export function ExDivBitgetKoruTab({ onExpired }: { onExpired: () => void }) {
             <div className="exdiv-bg-kpi">
               <span className="exdiv-bg-kpi-label">安全最大 Q_KORU</span>
               <strong className="exdiv-bg-kpi-val">{formatUsdAbs(plan.safeMaxKoruUsd, 0)}</strong>
-              <span className="exdiv-bg-kpi-sub">{plan.safeMaxKoruShares !== null ? `约 ${formatShares(plan.safeMaxKoruShares)} 股` : '等待实时价格折算股数'}</span>
+              <span className="exdiv-bg-kpi-sub">约 {formatShares(plan.safeMaxKoruShares)} 股</span>
             </div>
             <div className="exdiv-bg-kpi">
               <span className="exdiv-bg-kpi-label">往返手续费（MM / MT / TT）</span>
@@ -627,23 +651,23 @@ export function ExDivBitgetKoruTab({ onExpired }: { onExpired: () => void }) {
                   <tr>
                     <th>交易所</th>
                     <th>合约</th>
-                    <th>方向 / 角色</th>
-                    <th className="exdiv-bg-num">名义（USD）</th>
-                    <th className="exdiv-bg-num">参考杠杆</th>
+                    <th>方向</th>
+                    <th className="exdiv-bg-num">名义（USD）/ 股数</th>
+                    <th className="exdiv-bg-num">最大杠杆 / 来源</th>
                     <th className="exdiv-bg-num">IM / MM</th>
                     <th className="exdiv-bg-num">Maker / Taker</th>
                   </tr>
                 </thead>
                 <tbody>
                   {plan.legsBreakdown.map((l, i) => (
-                    <tr key={`${l.venue}-${l.symbol}-${i}`}>
+                    <tr key={`${l.venue}-${l.symbol}-${l.side}-${i}`}>
                       <td>{l.venue.toUpperCase()}</td>
                       <td className="exdiv-mono-strong">{l.symbol}</td>
-                      <td>{l.side === 'long' ? '多' : '空'} · {l.role ?? '—'}</td>
-                      <td className="exdiv-bg-num">{formatUsdAbs(l.notionalUsd, 0)}</td>
-                      <td className="exdiv-bg-num">{formatLeverage(l.leverage)}</td>
+                      <td>{l.side === 'buy' ? '买入做多' : '卖出做空'}</td>
+                      <td className="exdiv-bg-num">{formatUsdAbs(l.notionalUsd, 0)}（{formatShares(l.shares)} 股）</td>
+                      <td className="exdiv-bg-num">{formatLeverage(l.maxLeverage)} · {l.tierSource}</td>
                       <td className="exdiv-bg-num">{formatUsdAbs(l.imUsd, 0)} / {formatUsdAbs(l.mmUsd, 0)}</td>
-                      <td className="exdiv-bg-num">{l.makerFeeBps ?? '—'} / {l.takerFeeBps ?? '—'} bp</td>
+                      <td className="exdiv-bg-num">{l.makerFeeBps} / {l.takerFeeBps} bp</td>
                     </tr>
                   ))}
                 </tbody>
@@ -658,13 +682,13 @@ export function ExDivBitgetKoruTab({ onExpired }: { onExpired: () => void }) {
         <div className="panel-heading">
           <div className="exdiv-bg-panel-head">
             <h2>实时三所盘口、资金费与档位 IM/MM 对比</h2>
-            <span className={`exdiv-pill ${market?.stale ? 'warn' : 'ok'}`}>
-              {market?.stale ? '行情陈旧' : '实时快照'} · {formatTimeUtc8(market?.refreshedAt)}
+            <span className={`exdiv-pill ${market.stale ? 'warn' : 'ok'}`}>
+              {market.stale ? '行情陈旧' : '实时快照'} · {formatTimeUtc8(market.refreshedAt)}
             </span>
           </div>
         </div>
         <div className="exdiv-card-body">
-          {market?.errors?.length ? (
+          {market.errors.length > 0 ? (
             <Callout tone="warning">部分行情抓取异常：{market.errors.join('；')}</Callout>
           ) : null}
           <div className="exdiv-table-wrap">
@@ -683,38 +707,44 @@ export function ExDivBitgetKoruTab({ onExpired }: { onExpired: () => void }) {
                 </tr>
               </thead>
               <tbody>
-                {(market?.legs ?? []).length === 0 ? (
+                {market.legs.length === 0 ? (
                   <tr>
                     <td colSpan={9} className="muted">尚无三所行情快照，请点击「刷新三所行情」。</td>
                   </tr>
-                ) : (market?.legs ?? []).map(leg => (
-                  <tr key={`${leg.venue}-${leg.symbol}`}>
-                    <td>{leg.venue.toUpperCase()}</td>
-                    <td className="exdiv-mono-strong">
-                      {leg.symbol}
-                      {leg.error ? <div className="exdiv-unverified-note">{leg.error}</div> : null}
-                    </td>
-                    <td className="exdiv-bg-num">
-                      {formatUsdPrice(leg.bid)} / {formatUsdPrice(leg.ask)}
-                    </td>
-                    <td className="exdiv-bg-num">{formatBps(leg.spreadBps)}</td>
-                    <td className="exdiv-bg-num">
-                      {formatUsdPrice(leg.indexPrice)} / {formatUsdPrice(leg.markPrice)}
-                    </td>
-                    <td className="exdiv-bg-num">
-                      {formatBps(leg.fundingRateBps ?? (leg.fundingRate !== null && leg.fundingRate !== undefined ? leg.fundingRate * 10_000 : null))}
-                      <span className="muted"> ({leg.fundingIntervalHours ?? '?'}h)</span>
-                    </td>
-                    <td className="exdiv-bg-num">
-                      {formatLeverage(leg.maxLeverage)}
-                      <div className="muted">{leg.tierLabel ?? '—'}{leg.tierSource === 'fallback' ? '（保守默认）' : ''}</div>
-                    </td>
-                    <td className="exdiv-bg-num">
-                      {leg.imr !== null && leg.imr !== undefined ? formatPct(leg.imr * 100, 2) : '—'} / {leg.mmr !== null && leg.mmr !== undefined ? formatPct(leg.mmr * 100, 2) : '—'}
-                    </td>
-                    <td className="exdiv-bg-num">{leg.bookAgeMs !== null && leg.bookAgeMs !== undefined ? `${Math.round(leg.bookAgeMs)} ms` : '—'}</td>
-                  </tr>
-                ))}
+                ) : market.legs.map(leg => {
+                  const tier = legTopTier(leg);
+                  const ageMs = legBookAgeMs(leg, state.updatedAt);
+                  const rateBps = leg.fundingRate !== null ? leg.fundingRate * 10_000 : null;
+                  return (
+                    <tr key={`${leg.venue}-${leg.symbol}`}>
+                      <td>{leg.venue.toUpperCase()}</td>
+                      <td className="exdiv-mono-strong">
+                        {leg.symbol}
+                        {leg.venueSymbol !== leg.symbol ? <div className="muted">{leg.venueSymbol}</div> : null}
+                        {leg.error ? <div className="exdiv-unverified-note">{leg.error}</div> : null}
+                      </td>
+                      <td className="exdiv-bg-num">
+                        {formatUsdPrice(leg.bestBid)} / {formatUsdPrice(leg.bestAsk)}
+                      </td>
+                      <td className="exdiv-bg-num">{formatBps(leg.spreadBps)}</td>
+                      <td className="exdiv-bg-num">
+                        {formatUsdPrice(leg.indexPrice)} / {formatUsdPrice(leg.markPrice)}
+                      </td>
+                      <td className="exdiv-bg-num">
+                        {formatBps(rateBps)}
+                        <span className="muted"> ({leg.fundingIntervalHours ?? '?'}h)</span>
+                      </td>
+                      <td className="exdiv-bg-num">
+                        {formatLeverage(tier?.maxLeverage)}
+                        <div className="muted">{legTierSummary(tier)}{leg.tierSource === 'fallback' ? '（保守默认）' : ''}</div>
+                      </td>
+                      <td className="exdiv-bg-num">
+                        {tier ? formatPct(tier.imr * 100, 2) : '—'} / {tier ? formatPct(tier.mmr * 100, 2) : '—'}
+                      </td>
+                      <td className="exdiv-bg-num">{ageMs !== null ? `${Math.round(ageMs)} ms` : '—'}</td>
+                    </tr>
+                  );
+                })}
               </tbody>
             </table>
           </div>
@@ -836,7 +866,7 @@ export function ExDivBitgetKoruTab({ onExpired }: { onExpired: () => void }) {
                 <button type="button" className="button primary" disabled={vm.busy || pollBlocked} onClick={() => void vm.onPreviewAction('close')}>
                   生成只减预览
                 </button>
-                <button type="button" className="button secondary" disabled={vm.busy || pollBlocked} onClick={() => void vm.onPreviewAction('close', true)}>
+                <button type="button" className="button secondary" disabled={vm.busy || pollBlocked} onClick={() => void vm.onPreviewAction('close', { forceFullClose: true })}>
                   一键全平预览
                 </button>
               </div>
@@ -912,8 +942,8 @@ export function ExDivBitgetKoruTab({ onExpired }: { onExpired: () => void }) {
                   <th>任务 ID</th>
                   <th>动作</th>
                   <th>状态</th>
-                  <th className="exdiv-bg-num">批次</th>
-                  <th>摘要</th>
+                  <th className="exdiv-bg-num">委托数</th>
+                  <th>消息</th>
                   <th>更新时间</th>
                 </tr>
               </thead>
@@ -929,8 +959,8 @@ export function ExDivBitgetKoruTab({ onExpired }: { onExpired: () => void }) {
                         {JOB_STATUS_LABELS[j.status] ?? j.status}
                       </span>
                     </td>
-                    <td className="exdiv-bg-num">{j.completedSlices ?? 0}/{j.totalSlices ?? '—'}</td>
-                    <td className="exdiv-mono-sub">{j.summary ?? '—'}</td>
+                    <td className="exdiv-bg-num">{j.orders.length}</td>
+                    <td className="exdiv-mono-sub">{j.message ?? '—'}</td>
                     <td className="exdiv-mono-sub">{formatTimeUtc8(j.updatedAt)}</td>
                   </tr>
                 ))}
@@ -948,7 +978,7 @@ export function ExDivBitgetKoruTab({ onExpired }: { onExpired: () => void }) {
                     <th>合约</th>
                     <th>方向</th>
                     <th className="exdiv-bg-num">委托 / 成交</th>
-                    <th className="exdiv-bg-num">均价</th>
+                    <th className="exdiv-bg-num">限价 / 均价</th>
                     <th className="exdiv-bg-num">手续费</th>
                     <th>状态 / 错误</th>
                   </tr>
@@ -960,10 +990,10 @@ export function ExDivBitgetKoruTab({ onExpired }: { onExpired: () => void }) {
                       <td>{order.venue.toUpperCase()}</td>
                       <td className="exdiv-mono-strong">{order.symbol}</td>
                       <td>{order.side}{order.reduceOnly ? ' · 只减' : ''}</td>
-                      <td className="exdiv-bg-num">{formatShares(order.requestedQty)} / {formatShares(order.filledQty)}</td>
-                      <td className="exdiv-bg-num">{formatUsdPrice(order.avgPrice)}</td>
+                      <td className="exdiv-bg-num">{formatShares(order.qty)} / {formatShares(order.filledQty)}</td>
+                      <td className="exdiv-bg-num">{formatUsdPrice(order.price)} / {formatUsdPrice(order.avgPx)}</td>
                       <td className="exdiv-bg-num">{formatUsdAbs(order.fee)}</td>
-                      <td className="exdiv-mono-sub">{order.status}{order.error ? `（${order.error}）` : ''}</td>
+                      <td className="exdiv-mono-sub">{order.status}{order.lastError ? `（${order.lastError}）` : ''}</td>
                     </tr>
                   ))}
                 </tbody>

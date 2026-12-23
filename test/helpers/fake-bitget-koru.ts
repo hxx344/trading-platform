@@ -50,8 +50,28 @@ export interface FakeBehavior {
   fundingRateOverride?: Partial<Record<string, { rate: number; intervalHours?: number; nextFundingTime?: number }>>;
   bookPrices?: Partial<Record<BitgetKoruSymbol, { bid: string; ask: string; mark?: string; index?: string }>>;
   bookTsOffsetMs?: number;
+  legBookTsOffsetMs?: Partial<Record<string, number>>;
   fillsPageBreak?: boolean;
   fillsDuplicateBillId?: boolean;
+  okxContractSpec?: Partial<Record<string, { ctVal?: string | null; ctMult?: string | null; lotSz?: string; minSz?: string }>>;
+  binanceOpenAlgoError?: boolean;
+  binanceAccountConfigError?: boolean;
+  binanceCommissionOverride?: string;
+  binanceCancelMalformed2011?: boolean;
+  bitgetCrossedRiskRateWithMm?: string;
+  bitgetFeeDetailOverride?: unknown[];
+  bitgetOrdersPendingFullPage?: boolean;
+  bitgetPlanPendingFullPage?: boolean;
+  okxOrdersPendingFullPage?: boolean;
+  okxAlgoPendingFullPage?: boolean;
+  missingBalanceEquity?: Partial<Record<BitgetKoruVenue, boolean>>;
+  queryMismatchSymbol?: Partial<Record<BitgetKoruVenue, boolean>>;
+  queryMismatchClOrdId?: Partial<Record<BitgetKoruVenue, boolean>>;
+  fillsEmptyWhenFilled?: Partial<Record<BitgetKoruVenue, boolean>>;
+  fillsRegressQty?: Partial<Record<BitgetKoruVenue, string>>;
+  balanceMmOverride?: Partial<Record<BitgetKoruVenue, string>>;
+  onPlaceHook?: (venue: BitgetKoruVenue, body: Record<string, unknown>, count: number) => void;
+  fundingIntervalMissing?: Partial<Record<string, boolean>>;
 }
 
 export interface FakeBitgetKoruHarness {
@@ -162,13 +182,20 @@ export function createFakeBitgetKoruHarness(initialNow = Date.parse('2026-12-24T
     return venues.okxByApiKey.get(apiKey) ?? [...venues.okxByApiKey.values()][0]!;
   }
 
-  function fundingFor(venue: BitgetKoruVenue, sym: BitgetKoruSymbol): { rate: number; intervalHours: number; nextFundingTime: number } {
+  function fundingFor(venue: BitgetKoruVenue, sym: BitgetKoruSymbol): { rate: number; intervalHours: number | null; nextFundingTime: number | null } {
+    if (behavior.fundingIntervalMissing?.[`${venue}:${sym}`] || behavior.fundingIntervalMissing?.[sym]) {
+      return { rate: 0.0001, intervalHours: null, nextFundingTime: currentNow + 4 * 3_600_000 };
+    }
     const ov = behavior.fundingRateOverride?.[`${venue}:${sym}`] ?? behavior.fundingRateOverride?.[sym];
     return {
       rate: ov?.rate ?? 0.0001,
       intervalHours: ov?.intervalHours ?? 8,
       nextFundingTime: ov?.nextFundingTime ?? (currentNow + 4 * 3_600_000),
     };
+  }
+
+  function bookTsFor(venue: BitgetKoruVenue, sym: BitgetKoruSymbol): number {
+    return currentNow + (behavior.legBookTsOffsetMs?.[`${venue}:${sym}`] ?? behavior.bookTsOffsetMs ?? 0);
   }
 
   function makeOrder(
@@ -185,6 +212,7 @@ export function createFakeBitgetKoruHarness(initialNow = Date.parse('2026-12-24T
   ): { resp: Response; error?: boolean } {
     placeCount += 1;
     placedRequests.push({ venue, body });
+    behavior.onPlaceHook?.(venue, body, placeCount);
     const mode = behavior.placeMode?.(venue, body, placeCount) ?? 'fill';
 
     if (mode === 'post_only_reject') {
@@ -284,7 +312,7 @@ export function createFakeBitgetKoruHarness(initialNow = Date.parse('2026-12-24T
       if (p === '/api/v2/mix/market/merge-depth') {
         const sym = (url.searchParams.get('symbol') ?? 'KORUUSDT') as BitgetKoruSymbol;
         const px = priceOf(sym);
-        return jsonResp(200, { code: '00000', data: { bids: [[px.bid, '500']], asks: [[px.ask, '500']], ts: String(ts) } });
+        return jsonResp(200, { code: '00000', data: { bids: [[px.bid, '500']], asks: [[px.ask, '500']], ts: String(bookTsFor('bitget', sym)) } });
       }
       if (p === '/api/v2/mix/market/ticker') {
         const sym = (url.searchParams.get('symbol') ?? 'KORUUSDT') as BitgetKoruSymbol;
@@ -295,7 +323,7 @@ export function createFakeBitgetKoruHarness(initialNow = Date.parse('2026-12-24T
       if (p === '/api/v2/mix/market/current-fund-rate') {
         const sym = (url.searchParams.get('symbol') ?? 'KORUUSDT') as BitgetKoruSymbol;
         const f = fundingFor('bitget', sym);
-        return jsonResp(200, { code: '00000', data: [{ symbol: sym, fundingRate: String(f.rate), fundingRateInterval: String(f.intervalHours), nextUpdate: String(f.nextFundingTime) }] });
+        return jsonResp(200, { code: '00000', data: [{ symbol: sym, fundingRate: String(f.rate), ...(f.intervalHours !== null ? { fundingRateInterval: String(f.intervalHours) } : {}), nextUpdate: String(f.nextFundingTime) }] });
       }
       if (p === '/api/v2/mix/market/query-position-lever') {
         if (behavior.tiersUnavailable?.bitget) return jsonResp(500, { code: '50001', msg: 'unavailable' });
@@ -320,7 +348,16 @@ export function createFakeBitgetKoruHarness(initialNow = Date.parse('2026-12-24T
       }
       if (p === '/api/v2/mix/account/accounts') {
         const cfg = venues.bitget;
-        return jsonResp(200, { code: '00000', data: [{ marginCoin: 'USDT', accountEquity: String(cfg.equityUsd), crossedMaxAvailable: String(cfg.availableUsd) }] });
+        if (behavior.missingBalanceEquity?.bitget) {
+          return jsonResp(200, { code: '00000', data: [{ marginCoin: 'USDT', crossedMaxAvailable: String(cfg.availableUsd) }] });
+        }
+        const mmVal = behavior.bitgetCrossedRiskRateWithMm ?? behavior.balanceMmOverride?.bitget;
+        return jsonResp(200, { code: '00000', data: [{
+          marginCoin: 'USDT',
+          accountEquity: String(cfg.equityUsd),
+          crossedMaxAvailable: String(cfg.availableUsd),
+          ...(behavior.bitgetCrossedRiskRateWithMm !== undefined ? { crossedRiskRate: '0.15', maintenanceMargin: mmVal } : mmVal !== undefined ? { maintenanceMargin: mmVal } : {}),
+        }] });
       }
       if (p === '/api/v2/mix/position/all-position') {
         const list = (venues.bitget.positions ?? []).map(pos => ({
@@ -335,6 +372,10 @@ export function createFakeBitgetKoruHarness(initialNow = Date.parse('2026-12-24T
         return jsonResp(200, { code: '00000', data: list });
       }
       if (p === '/api/v2/mix/order/orders-pending') {
+        if (behavior.bitgetOrdersPendingFullPage) {
+          const fake = Array.from({ length: 100 }, (_, i) => ({ orderId: `bg-${1000 - i}`, clientOid: '', symbol: 'KORUUSDT', side: 'buy', reduceOnly: 'NO', orderType: 'limit', force: 'gtc', size: '1', baseVolume: '0', price: '100' }));
+          return jsonResp(200, { code: '00000', data: { entrustedList: fake, endId: 'bg-901' } });
+        }
         const list: unknown[] = [];
         for (const ext of venues.bitget.pendingOrders ?? []) {
           if (ext.isAlgo) continue;
@@ -347,6 +388,10 @@ export function createFakeBitgetKoruHarness(initialNow = Date.parse('2026-12-24T
         return jsonResp(200, { code: '00000', data: { entrustedList: list, endId: '' } });
       }
       if (p === '/api/v2/mix/order/orders-plan-pending') {
+        if (behavior.bitgetPlanPendingFullPage) {
+          const fake = Array.from({ length: 100 }, (_, i) => ({ orderId: `bgp-${1000 - i}`, clientOid: '', symbol: 'KORUUSDT', side: 'buy', size: '1', triggerPrice: '100' }));
+          return jsonResp(200, { code: '00000', data: { entrustedList: fake, endId: 'bgp-901' } });
+        }
         const list = (venues.bitget.pendingOrders ?? []).filter(e => e.isAlgo).map(e => ({ orderId: e.ordId, clientOid: e.clOrdId, symbol: e.symbol, side: e.side, size: e.qty, triggerPrice: e.price }));
         return jsonResp(200, { code: '00000', data: { entrustedList: list, endId: '' } });
       }
@@ -369,15 +414,19 @@ export function createFakeBitgetKoruHarness(initialNow = Date.parse('2026-12-24T
         if (qm === 'not_found') return jsonResp(400, { code: '40109', msg: 'not found', data: {} });
         const o = orders.find(x => x.venue === 'bitget' && (x.ordId === id || x.clOrdId === id));
         if (!o) return jsonResp(400, { code: '40109', msg: 'not found', data: {} });
-        return jsonResp(200, { code: '00000', data: { orderId: o.ordId, clientOid: o.clOrdId, symbol: o.symbol, side: o.side, reduceOnly: o.reduceOnly ? 'YES' : 'NO', orderType: 'limit', force: o.orderType, size: o.qty, baseVolume: o.filledQty, priceAvg: o.avgPx, totalFee: o.fee, state: o.status, uTime: String(currentNow) } });
+        const retSym = behavior.queryMismatchSymbol?.bitget ? 'BTCUSDT' : o.symbol;
+        const retCl = behavior.queryMismatchClOrdId?.bitget ? 'wrong-cl' : o.clOrdId;
+        const retFill = behavior.fillsRegressQty?.bitget ?? o.filledQty;
+        return jsonResp(200, { code: '00000', data: { orderId: o.ordId, clientOid: retCl, symbol: retSym, side: o.side, reduceOnly: o.reduceOnly ? 'YES' : 'NO', orderType: 'limit', force: o.orderType, size: o.qty, baseVolume: retFill, priceAvg: o.avgPx, totalFee: o.fee, state: o.status, uTime: String(currentNow) } });
       }
       if (p === '/api/v2/mix/order/fills') {
         const ordId = url.searchParams.get('orderId') ?? '';
         const o = orders.find(x => x.venue === 'bitget' && x.ordId === ordId);
-        if (!o || Number(o.filledQty) <= 0) return jsonResp(200, { code: '00000', data: { fillList: [], endId: '' } });
+        if (!o || Number(o.filledQty) <= 0 || behavior.fillsEmptyWhenFilled?.bitget) return jsonResp(200, { code: '00000', data: { fillList: [], endId: '' } });
         const qm = behavior.queryMode?.('bitget', ordId, 1);
         const fillVol = qm === 'mismatch_fills' ? '0.01' : o.filledQty;
-        return jsonResp(200, { code: '00000', data: { fillList: [{ orderId: o.ordId, tradeId: `t-${o.ordId}`, symbol: o.symbol, side: o.side, baseVolume: fillVol, price: o.avgPx, feeDetail: [{ totalFee: o.fee }], cTime: String(currentNow) }], endId: '' } });
+        const feeDetail = behavior.bitgetFeeDetailOverride ?? [{ feeCoin: 'USDT', totalFee: o.fee }];
+        return jsonResp(200, { code: '00000', data: { fillList: [{ orderId: o.ordId, tradeId: `t-${o.ordId}`, symbol: o.symbol, side: o.side, baseVolume: fillVol, price: o.avgPx, feeDetail, cTime: String(currentNow) }], endId: '' } });
       }
     }
 
@@ -398,7 +447,7 @@ export function createFakeBitgetKoruHarness(initialNow = Date.parse('2026-12-24T
       if (p === '/fapi/v1/depth') {
         const sym = (url.searchParams.get('symbol') ?? 'KORUUSDT') as BitgetKoruSymbol;
         const px = priceOf(sym);
-        return jsonResp(200, { E: ts, bids: [[px.bid, '500']], asks: [[px.ask, '500']] });
+        return jsonResp(200, { E: bookTsFor('binance', sym), bids: [[px.bid, '500']], asks: [[px.ask, '500']] });
       }
       if (p === '/fapi/v1/premiumIndex') {
         const sym = (url.searchParams.get('symbol') ?? 'KORUUSDT') as BitgetKoruSymbol;
@@ -434,9 +483,22 @@ export function createFakeBitgetKoruHarness(initialNow = Date.parse('2026-12-24T
           enableSpotAndMarginTrading: false,
         });
       }
-      if (p.endsWith('/accountConfig')) return jsonResp(200, { dualSidePosition: venues.binance.posMode === 'hedge' });
+      if (p.endsWith('/accountConfig')) {
+        if (behavior.binanceAccountConfigError) return jsonResp(500, { code: -1001, msg: 'config down' });
+        return jsonResp(200, { dualSidePosition: venues.binance.posMode === 'hedge' });
+      }
       if (p === '/fapi/v3/account' || p === '/papi/v1/account') {
-        return jsonResp(200, { totalMarginBalance: String(venues.binance.equityUsd), availableBalance: String(venues.binance.availableUsd), actualEquity: String(venues.binance.equityUsd), totalAvailableBalance: String(venues.binance.availableUsd) });
+        if (behavior.missingBalanceEquity?.binance) {
+          return jsonResp(200, { totalCrossUnPnl: '123' });
+        }
+        const mmVal = behavior.balanceMmOverride?.binance;
+        return jsonResp(200, {
+          totalMarginBalance: String(venues.binance.equityUsd),
+          availableBalance: String(venues.binance.availableUsd),
+          actualEquity: String(venues.binance.equityUsd),
+          totalAvailableBalance: String(venues.binance.availableUsd),
+          ...(mmVal !== undefined ? { totalMaintMargin: mmVal, accountMaintMargin: mmVal } : {}),
+        });
       }
       if (p === '/fapi/v3/positionRisk' || p === '/papi/v1/um/positionRisk') {
         const list = (venues.binance.positions ?? []).map(pos => ({
@@ -462,6 +524,7 @@ export function createFakeBitgetKoruHarness(initialNow = Date.parse('2026-12-24T
         return jsonResp(200, list);
       }
       if (p.endsWith('/openAlgoOrders')) {
+        if (behavior.binanceOpenAlgoError) return jsonResp(500, { code: -1001, msg: 'algo down' });
         return jsonResp(200, (venues.binance.pendingOrders ?? []).filter(e => e.isAlgo).map(e => ({ algoId: e.ordId, clientAlgoId: e.clOrdId, symbol: e.symbol, side: e.side.toUpperCase(), quantity: e.qty, price: e.price })));
       }
       if (p.endsWith('/order') && method === 'POST') {
@@ -470,6 +533,9 @@ export function createFakeBitgetKoruHarness(initialNow = Date.parse('2026-12-24T
         return makeOrder('binance', venues.binance, body.symbol as BitgetKoruSymbol, body.newClientOrderId ?? '', body.side === 'SELL' ? 'sell' : 'buy', body.timeInForce === 'GTX' ? 'post_only' : 'ioc', body.reduceOnly === 'true', body.price ?? '0', body.quantity ?? '0', body).resp;
       }
       if (p.endsWith('/order') && method === 'DELETE') {
+        if (behavior.binanceCancelMalformed2011) {
+          return jsonResp(400, { code: -2011, msg: 'Unknown order sent', executedQty: '5' });
+        }
         const id = url.searchParams.get('orderId') ?? url.searchParams.get('origClientOrderId') ?? '';
         const found = orders.find(o => o.venue === 'binance' && (o.ordId === id || o.clOrdId === id));
         if (found) found.status = 'canceled';
@@ -484,18 +550,22 @@ export function createFakeBitgetKoruHarness(initialNow = Date.parse('2026-12-24T
         if (qm === 'not_found') return jsonResp(400, { code: -2013, msg: 'Order does not exist.' });
         const o = orders.find(x => x.venue === 'binance' && (x.ordId === id || x.clOrdId === id));
         if (!o) return jsonResp(400, { code: -2013, msg: 'Order does not exist.' });
-        return jsonResp(200, { orderId: o.ordId, clientOrderId: o.clOrdId, symbol: o.symbol, side: o.side.toUpperCase(), reduceOnly: o.reduceOnly, type: 'LIMIT', timeInForce: o.orderType === 'post_only' ? 'GTX' : 'IOC', origQty: o.qty, executedQty: o.filledQty, avgPrice: o.avgPx, status: o.status.toUpperCase(), updateTime: currentNow });
+        const retSym = behavior.queryMismatchSymbol?.binance ? 'BTCUSDT' : o.symbol;
+        const retCl = behavior.queryMismatchClOrdId?.binance ? 'wrong-cl' : o.clOrdId;
+        const retFill = behavior.fillsRegressQty?.binance ?? o.filledQty;
+        return jsonResp(200, { orderId: o.ordId, clientOrderId: retCl, symbol: retSym, side: o.side.toUpperCase(), reduceOnly: o.reduceOnly, type: 'LIMIT', timeInForce: o.orderType === 'post_only' ? 'GTX' : 'IOC', origQty: o.qty, executedQty: retFill, avgPrice: o.avgPx, status: o.status.toUpperCase(), updateTime: currentNow });
       }
       if (p.endsWith('/userTrades')) {
         const ordId = url.searchParams.get('orderId') ?? '';
         const o = orders.find(x => x.venue === 'binance' && x.ordId === ordId);
-        if (!o || Number(o.filledQty) <= 0) return jsonResp(200, []);
+        if (!o || Number(o.filledQty) <= 0 || behavior.fillsEmptyWhenFilled?.binance) return jsonResp(200, []);
         if (behavior.fillsPageBreak) {
           // 返回满页 100 条且无前进游标测试 L093
           const fakeRows = Array.from({ length: 100 }, (_, i) => ({ id: '100', orderId: o.ordId, symbol: o.symbol, side: o.side.toUpperCase(), qty: '0.01', price: o.avgPx, commission: '0.001', commissionAsset: 'USDT', time: currentNow + i }));
           return jsonResp(200, fakeRows);
         }
-        return jsonResp(200, [{ id: `900${o.ordId}`, orderId: o.ordId, symbol: o.symbol, side: o.side.toUpperCase(), qty: o.filledQty, price: o.avgPx, commission: String(Math.abs(Number(o.fee))), commissionAsset: 'USDT', time: currentNow }]);
+        const comm = behavior.binanceCommissionOverride ?? String(Math.abs(Number(o.fee)));
+        return jsonResp(200, [{ id: `900${o.ordId}`, orderId: o.ordId, symbol: o.symbol, side: o.side.toUpperCase(), qty: o.filledQty, price: o.avgPx, commission: comm, commissionAsset: 'USDT', time: currentNow }]);
       }
     }
 
@@ -504,13 +574,23 @@ export function createFakeBitgetKoruHarness(initialNow = Date.parse('2026-12-24T
       const p = url.pathname;
       if (p === '/api/v5/public/instruments') {
         const instId = url.searchParams.get('instId') ?? 'KORU-USDT-SWAP';
-        return jsonResp(200, { code: '0', data: [{ instId, ctVal: '1', ctMult: '1', lotSz: '0.01', minSz: '0.01', tickSz: '0.01', maxLmtSz: '100000' }] });
+        const ov = behavior.okxContractSpec?.[instId];
+        const row: Record<string, unknown> = {
+          instId,
+          lotSz: ov?.lotSz ?? '0.01',
+          minSz: ov?.minSz ?? '0.01',
+          tickSz: '0.01',
+          maxLmtSz: '100000',
+        };
+        if (ov?.ctVal !== null) row.ctVal = ov?.ctVal ?? '1';
+        if (ov?.ctMult !== null) row.ctMult = ov?.ctMult ?? '1';
+        return jsonResp(200, { code: '0', data: [row] });
       }
       if (p === '/api/v5/market/books') {
         const instId = url.searchParams.get('instId') ?? 'KORU-USDT-SWAP';
         const sym = SYMBOL_BY_OKX_INST_ID[instId] ?? 'KORUUSDT';
         const px = priceOf(sym);
-        return jsonResp(200, { code: '0', data: [{ bids: [[px.bid, '500']], asks: [[px.ask, '500']], ts: String(ts) }] });
+        return jsonResp(200, { code: '0', data: [{ bids: [[px.bid, '500']], asks: [[px.ask, '500']], ts: String(bookTsFor('okx', sym)) }] });
       }
       if (p === '/api/v5/market/index-tickers') {
         const instId = url.searchParams.get('instId') ?? 'KORU-USDT';
@@ -521,7 +601,7 @@ export function createFakeBitgetKoruHarness(initialNow = Date.parse('2026-12-24T
         const instId = url.searchParams.get('instId') ?? 'KORU-USDT-SWAP';
         const sym = SYMBOL_BY_OKX_INST_ID[instId] ?? 'KORUUSDT';
         const f = fundingFor('okx', sym);
-        return jsonResp(200, { code: '0', data: [{ instId, fundingRate: String(f.rate), fundingTime: String(f.nextFundingTime - f.intervalHours * 3_600_000), nextFundingTime: String(f.nextFundingTime) }] });
+        return jsonResp(200, { code: '0', data: [{ instId, fundingRate: String(f.rate), ...(f.intervalHours !== null && f.nextFundingTime !== null ? { fundingTime: String(f.nextFundingTime - f.intervalHours * 3_600_000), nextFundingTime: String(f.nextFundingTime) } : {}) }] });
       }
       if (p === '/api/v5/public/position-tiers') {
         if (behavior.tiersUnavailable?.okx) return jsonResp(500, { code: '50001', msg: 'unavailable', data: [] });
@@ -544,7 +624,11 @@ export function createFakeBitgetKoruHarness(initialNow = Date.parse('2026-12-24T
       }
       if (p === '/api/v5/account/balance') {
         const cfg = resolveOkxConfig(headers);
-        return jsonResp(200, { code: '0', data: [{ totalEq: String(cfg.equityUsd), details: [{ ccy: 'USDT', availEq: String(cfg.availableUsd), eq: String(cfg.equityUsd) }] }] });
+        if (behavior.missingBalanceEquity?.okx) {
+          return jsonResp(200, { code: '0', data: [{ details: [] }] });
+        }
+        const mmVal = behavior.balanceMmOverride?.okx;
+        return jsonResp(200, { code: '0', data: [{ totalEq: String(cfg.equityUsd), ...(mmVal !== undefined ? { mmr: mmVal } : {}), details: [{ ccy: 'USDT', availEq: String(cfg.availableUsd), eq: String(cfg.equityUsd) }] }] });
       }
       if (p === '/api/v5/account/positions') {
         const cfg = resolveOkxConfig(headers);
@@ -560,6 +644,10 @@ export function createFakeBitgetKoruHarness(initialNow = Date.parse('2026-12-24T
         return jsonResp(200, { code: '0', data });
       }
       if (p === '/api/v5/trade/orders-pending') {
+        if (behavior.okxOrdersPendingFullPage) {
+          const fake = Array.from({ length: 100 }, (_, i) => ({ ordId: `ox-${1000 - i}`, clOrdId: '', instId: 'KORU-USDT-SWAP', side: 'buy', reduceOnly: 'false', ordType: 'post_only', sz: '1', accFillSz: '0', px: '100' }));
+          return jsonResp(200, { code: '0', data: fake });
+        }
         const cfg = resolveOkxConfig(headers);
         const list: unknown[] = [];
         for (const ext of cfg.pendingOrders ?? []) {
@@ -573,6 +661,10 @@ export function createFakeBitgetKoruHarness(initialNow = Date.parse('2026-12-24T
         return jsonResp(200, { code: '0', data: list });
       }
       if (p === '/api/v5/trade/orders-algo-pending') {
+        if (behavior.okxAlgoPendingFullPage && url.searchParams.get('ordType') === 'conditional') {
+          const fake = Array.from({ length: 100 }, (_, i) => ({ algoId: `oxa-${1000 - i}`, algoClOrdId: '', instId: 'KORU-USDT-SWAP', side: 'buy', sz: '1', triggerPx: '100' }));
+          return jsonResp(200, { code: '0', data: fake });
+        }
         const cfg = resolveOkxConfig(headers);
         const ordType = url.searchParams.get('ordType');
         const list = (cfg.pendingOrders ?? []).filter(e => e.isAlgo && ordType === 'conditional').map(e => ({ algoId: e.ordId, algoClOrdId: e.clOrdId, instId: OKX_INST_ID_BY_SYMBOL[e.symbol], side: e.side, sz: e.qty, triggerPx: e.price }));
@@ -600,12 +692,15 @@ export function createFakeBitgetKoruHarness(initialNow = Date.parse('2026-12-24T
         if (qm === 'not_found') return jsonResp(200, { code: '51603', msg: 'Order does not exist', data: [] });
         const o = orders.find(x => x.venue === 'okx' && (x.ordId === id || x.clOrdId === id));
         if (!o) return jsonResp(200, { code: '51603', msg: 'Order does not exist', data: [] });
-        return jsonResp(200, { code: '0', data: [{ ordId: o.ordId, clOrdId: o.clOrdId, instId: OKX_INST_ID_BY_SYMBOL[o.symbol], side: o.side, reduceOnly: String(o.reduceOnly), ordType: o.orderType, sz: o.qty, accFillSz: o.filledQty, avgPx: o.avgPx, fee: o.fee, feeCcy: 'USDT', state: o.status, uTime: String(currentNow), cTime: String(o.createdAt) }] });
+        const retInst = behavior.queryMismatchSymbol?.okx ? 'BTC-USDT-SWAP' : OKX_INST_ID_BY_SYMBOL[o.symbol];
+        const retCl = behavior.queryMismatchClOrdId?.okx ? 'wrong-cl' : o.clOrdId;
+        const retFill = behavior.fillsRegressQty?.okx ?? o.filledQty;
+        return jsonResp(200, { code: '0', data: [{ ordId: o.ordId, clOrdId: retCl, instId: retInst, side: o.side, reduceOnly: String(o.reduceOnly), ordType: o.orderType, sz: o.qty, accFillSz: retFill, avgPx: o.avgPx, fee: o.fee, feeCcy: 'USDT', state: o.status, uTime: String(currentNow), cTime: String(o.createdAt) }] });
       }
       if (p === '/api/v5/trade/fills') {
         const ordId = url.searchParams.get('ordId') ?? '';
         const o = orders.find(x => x.venue === 'okx' && x.ordId === ordId);
-        if (!o || Number(o.filledQty) <= 0) return jsonResp(200, { code: '0', data: [] });
+        if (!o || Number(o.filledQty) <= 0 || behavior.fillsEmptyWhenFilled?.okx) return jsonResp(200, { code: '0', data: [] });
         if (behavior.fillsDuplicateBillId) {
           return jsonResp(200, { code: '0', data: [
             { instId: OKX_INST_ID_BY_SYMBOL[o.symbol], ordId: o.ordId, tradeId: 'tr-1', billId: '500', side: o.side, fillSz: '0.5', fillPx: o.avgPx, fee: '-0.01', feeCcy: 'USDT', ts: String(currentNow) },

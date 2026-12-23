@@ -261,3 +261,80 @@ test('external signed qty math, exposure drift, and repair planning work cleanly
   assert.equal(hedgePlan.length, 2);
   assert.ok(hedgePlan.every(p => p.reduceOnly === false));
 });
+
+test('R3 fixes: date rollover, fail-closed reduceOnly window, missing interval/spec, capitalPlan extBg & maker-taker, lagGuard negative equity, remote MM', async () => {
+  const { isInReduceOnlyWindow, parseUtc8TimestampMs, computeRiskView } = await import('../src/exdiv-arb/bitget-koru/pricing.ts');
+
+  // 02-31 date rollover rejected
+  assert.equal(parseUtc8TimestampMs('2026-02-31 10:00'), null);
+  assert.equal(parseUtc8TimestampMs('2026-02-28 10:00') !== null, true);
+
+  // Invalid format or inverted window fails closed (true = block opening)
+  assert.equal(isInReduceOnlyWindow(Date.parse('2026-12-24T00:00:00Z'), 'bad-date', ''), true);
+  assert.equal(isInReduceOnlyWindow(Date.parse('2026-12-24T00:00:00Z'), '2026-12-30 05:00', '2026-12-29 05:00'), true);
+  assert.equal(isInReduceOnlyWindow(Date.parse('2026-12-24T00:00:00Z'), '', ''), false);
+
+  // Missing fundingIntervalHours -> netDailyBps must be null
+  const mktNullInterval = mockMarket();
+  mktNullInterval.legs[0]!.fundingIntervalHours = null;
+  const trap = detectFundingTrap(mktNullInterval.legs, 'binance', 1.5, 'split_50_50', 25, Date.parse('2026-12-23T23:00:00Z'));
+  assert.equal(trap.netDailyBps, null);
+
+  // Missing spec -> planAlignedFourLegShares returns null (never falls back to 0.01)
+  const mktNoSpec = mockMarket();
+  mktNoSpec.legs[0]!.spec = null;
+  assert.equal(planAlignedFourLegShares({
+    targetKoruUsd: 10_000,
+    counterVenue: 'binance',
+    hynixRatio: 1.5,
+    hynixSplitMode: 'split_50_50',
+    market: mktNoSpec,
+  }), null);
+
+  // computeCapitalPlan without market prices returns safeMaxKoruUsd=0 & market_unavailable (no fake $100)
+  const cfg = defaultBitgetKoruConfig();
+  const emptyMkt = { ...mockMarket(), legs: [] };
+  const emptyPlan = computeCapitalPlan({ config: cfg, market: emptyMkt });
+  assert.equal(emptyPlan.safeMaxKoruUsd, 0);
+  assert.equal(emptyPlan.bindingConstraint, 'market_unavailable');
+
+  // computeCapitalPlan accounts for extBg notional and uses Maker-Taker fee
+  cfg.totalCapitalUsd = 60_000;
+  cfg.dividendTerms.expectedDividendPct = 8;
+  const basePlan = computeCapitalPlan({ config: cfg, market: mockMarket() });
+  const extPlan = computeCapitalPlan({
+    config: cfg,
+    market: mockMarket(),
+    existingBitgetNotionalBySymbol: { KORUUSDT: 150_000 },
+  });
+  assert.ok(extPlan.safeMaxKoruUsd < basePlan.safeMaxKoruUsd);
+  assert.equal(
+    basePlan.expectedNetPnlUsd,
+    Math.round((basePlan.expectedGrossDividendUsd - basePlan.roundTripMakerTakerFeeUsd - basePlan.expectedFundingDragUsd - basePlan.expectedBasisCostUsd) * 100) / 100,
+  );
+
+  // computeLagGuard blocks negative equity or equity <= mm even when koruNotional=0
+  const negEq = computeLagGuard({ bitgetEquityUsd: -10, bitgetMmUsd: 0, bitgetKoruNotionalUsd: 0, lagDropPct: 5, minBitgetLagBufferPct: 7.5 });
+  assert.equal(negEq.blocked, true);
+  const underMm = computeLagGuard({ bitgetEquityUsd: 100, bitgetMmUsd: 200, bitgetKoruNotionalUsd: 0, lagDropPct: 5, minBitgetLagBufferPct: 7.5 });
+  assert.equal(underMm.blocked, true);
+
+  // computeRiskView takes max(computedMM, remoteTotalMM) and exposes reduceOnlyWindowActive
+  const risk = computeRiskView({
+    config: cfg,
+    market: mockMarket(),
+    bitgetEquityUsd: 20_000,
+    counterEquityUsd: 20_000,
+    bitgetRemoteMmUsd: 12_000,
+    counterRemoteMmUsd: 9_000,
+    bitgetTotalNotionalBySymbol: { KORUUSDT: 10_000 },
+    bitgetTotalSharesBySymbol: { KORUUSDT: 100 },
+    counterTotalNotionalBySymbol: { KORUUSDT: 10_000 },
+    counterTotalSharesBySymbol: { KORUUSDT: 100 },
+    externalPositionsDetected: [],
+    reduceOnlyWindowActive: true,
+  });
+  assert.equal(risk.bitgetMmUsd, 12_000);
+  assert.equal(risk.counterMmUsd, 9_000);
+  assert.equal(risk.reduceOnlyWindowActive, true);
+});

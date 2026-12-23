@@ -323,6 +323,10 @@ export function openBitgetKoruStore(
           throw new Error(`exdiv-bitget-koru.sqlite 缺少必需表 ${table}，已 fail-closed 拒载`);
         }
       }
+      const ledgerRow = db.prepare('SELECT id FROM ledger_state WHERE id = 1').get() as { id: number } | undefined;
+      if (!ledgerRow) {
+        throw new Error('exdiv-bitget-koru.sqlite 缺少 ledger_state(id=1) 记录，已 fail-closed 拒载');
+      }
     }
 
     const saveJobRow = (job: BitgetKoruJob): void => {
@@ -442,7 +446,9 @@ export function openBitgetKoruStore(
 
     const getLedgerState = (): BitgetKoruLedgerState => {
       const row = db.prepare('SELECT json FROM ledger_state WHERE id = 1').get() as { json: string } | undefined;
-      if (!row) return defaultLedgerState(now());
+      if (!row) {
+        throw new Error('exdiv-bitget-koru.sqlite 缺少 ledger_state(id=1) 记录，已 fail-closed 拒载');
+      }
       const parsed = JSON.parse(row.json) as Partial<BitgetKoruLedgerState>;
       return {
         ...defaultLedgerState(now()),
@@ -598,8 +604,8 @@ export function openBitgetKoruStore(
           | { payload_hash: string; operation: string; subject: string }
           | undefined;
         if (existing) {
-          if (existing.payload_hash !== record.payloadHash || existing.operation !== record.operation) {
-            throw new BitgetKoruError(409, 'request_id_conflict', '请求编号 requestId 已被用于其他内容');
+          if (existing.payload_hash !== record.payloadHash || existing.operation !== record.operation || existing.subject !== record.subject) {
+            throw new BitgetKoruError(409, 'request_id_conflict', '请求编号 requestId 已被用于其他内容或会话');
           }
           return;
         }
@@ -642,7 +648,7 @@ export function openBitgetKoruStore(
       } | undefined;
       if (!row) return null;
       if (operation && row.operation !== operation) return null;
-      if (subject !== undefined && subject !== '' && row.subject !== '' && row.subject !== subject) return null;
+      if (subject !== undefined && (!subject || row.subject !== subject)) return null;
       return {
         requestId: row.request_id,
         operation: row.operation as BitgetKoruOpName,

@@ -106,7 +106,13 @@ function createStubEngine() {
     stopJob: async (input: unknown, ctx: unknown) => record('stopJob', [input, ctx]),
     reconcile: async (input: unknown, ctx: unknown) => record('reconcile', [input, ctx]),
     handoff: async (input: unknown, ctx: unknown) => record('handoff', [input, ctx]),
-    tradeRequest: async (op: string, requestId: string) => receipts.get(`${op}:${requestId}`) ?? null,
+    tradeRequest: async (op: string, requestId: string, subject?: string) => {
+      calls.push({ method: 'tradeRequest', args: [op, requestId, subject] });
+      const rec = receipts.get(`${op}:${requestId}`) ?? null;
+      if (!rec) return null;
+      if (typeof rec.subject === 'string' && (!subject || rec.subject !== subject)) return null;
+      return rec;
+    },
     l205Claims: (): BitgetKoruL205Claim[] => [],
     usesOilBinance: () => false,
     usesOilOkx: () => false,
@@ -221,6 +227,7 @@ test('exdivArbTradeRequests：14 个 bg-* op 登记与幂等回执读取', async
 
   stub.receipts.set('bg-open:req-1', {
     operation: 'bg-open',
+    subject: 'sess-1',
     state: 'accepted',
     acceptedAt: 123456,
     referenceKind: 'bitget-koru-job',
@@ -231,14 +238,31 @@ test('exdivArbTradeRequests：14 个 bg-* op 登记与幂等回执读取', async
     { domain: 'exdiv-arb', operation: 'bg-open', requestId: 'req-1' },
     { subject: 'sess-1', signal: new AbortController().signal },
   );
+  assert.deepEqual(stub.calls.at(-1), { method: 'tradeRequest', args: ['bg-open', 'req-1', 'sess-1'] });
   assert.deepEqual(okRes, {
     state: 'accepted',
     receipt: { acceptedAt: 123456, reference: { kind: 'bitget-koru-job', id: 'bgj-001' } },
     result: { state: 'available', value: { ok: true, id: 'bgj-001' } },
   });
 
+  // 不同 subject 或空 subject 必须隔离，不得读取他人回执
+  const wrongSubject = await reader.read(
+    { domain: 'exdiv-arb', operation: 'bg-open', requestId: 'req-1' },
+    { subject: 'sess-other', signal: new AbortController().signal },
+  );
+  assert.deepEqual(stub.calls.at(-1), { method: 'tradeRequest', args: ['bg-open', 'req-1', 'sess-other'] });
+  assert.deepEqual(wrongSubject, { state: 'unknown' });
+
+  const emptySubject = await reader.read(
+    { domain: 'exdiv-arb', operation: 'bg-open', requestId: 'req-1' },
+    { subject: '', signal: new AbortController().signal },
+  );
+  assert.deepEqual(stub.calls.at(-1), { method: 'tradeRequest', args: ['bg-open', 'req-1', ''] });
+  assert.deepEqual(emptySubject, { state: 'unknown' });
+
   stub.receipts.set('bg-config:req-2', {
     operation: 'bg-config',
+    subject: 'sess-1',
     state: 'rejected',
     rejectionCode: 'precondition_failed',
   });
@@ -275,6 +299,13 @@ test('exdiv-bitget-koru.sqlite 高版本损坏隔离降级：不拖垮主模块�
     assert.equal(mgr.degradedReason, null);
     assert.equal(mgr.bitgetKoru, undefined);
     assert.ok(mgr.bitgetKoruDegradedReason !== null && mgr.bitgetKoruDegradedReason.length > 0);
+    // 默认 settings.binanceSource 为 'oil'，主引擎确实声明占用 oilBinance；切回 'dedicated' 后须拆分归因
+    assert.equal(mgr.engineUsesOilBinance(), true, '主引擎默认 binanceSource=oil 时 engineUsesOilBinance() 须为 true');
+    assert.equal(mgr.usesOilBinance(), true, '组合 usesOilBinance() 须为 true');
+    const rev = mgr.engine.stateView({ readonly: true }).settings.revision;
+    mgr.engine.saveSettings({ expectedRevision: rev, settings: { binanceSource: 'dedicated' } }, 'req-switch-dedicated', 'sess-test');
+    assert.equal(mgr.engineUsesOilBinance(), false, '主引擎切至 dedicated 后 engineUsesOilBinance() 须为 false');
+    assert.equal(mgr.usesOilBinance(), true, 'bitgetKoru 降级且存在 oilBinance 时组合 usesOilBinance() 仍须为 true');
     assert.equal(mgr.usesOilOkx(), true, '降级且存在 oilOkx 时须保守声明占用');
 
     const blockers = mgr.oilSwitchBlockers();
@@ -397,6 +428,7 @@ test('createExDivScheduler：独立轮询 bitgetKoru.tickAuto()，异常隔离�
 });
 
 test('drain() 收敛契约：beginStop() 后并行等待 settled() 再关闭资源', async () => {
+  // 验证 drain() 收敛契约
   const stub = createStubEngine();
   // 验证 stub.engine 的 beginStop -> settled -> close 顺序语义可被正常驱动
   stub.engine.beginStop();
@@ -411,4 +443,200 @@ test('drain() 收敛契约：beginStop() 后并行等待 settled() 再关闭资�
   stub.resolveSettled();
   await drainPromise;
   assert.equal(stub.closed, 1);
+});
+
+test('wireL205Arbiter：配额预留/替换/释放闭环、environment 账户键隔离与 engineUsesOilBinance 降级归因', () => {
+  const dir = makeTempDir('tp-bg-l205-r3-');
+  let mainDegraded: string | null = null;
+  let mainUsesOilBinance = false;
+  let combinedUsesOilBinance = true;
+  let mainBusy = new Set<string>(['EWYUSDT']);
+  let claims: (BitgetKoruL205Claim & { environment?: string })[] = [
+    {
+      venue: 'binance',
+      uid: '33088812',
+      environment: 'simulated',
+      accountSource: 'oil',
+      symbols: ['KORUUSDT'],
+      inFlight: false,
+      attention: false,
+      owning: true,
+      qtyBySymbol: { KORUUSDT: '10' },
+    },
+  ];
+
+  const execDb = new DatabaseSync(':memory:');
+  execDb.exec(`
+    CREATE TABLE jobs (id TEXT PRIMARY KEY, final INTEGER NOT NULL DEFAULT 0, json TEXT NOT NULL);
+    CREATE TABLE locks (resource TEXT PRIMARY KEY, job_id TEXT NOT NULL);
+  `);
+  const l205 = wireL205Arbiter({
+    executorDb: () => execDb,
+    oil: () => undefined,
+    oilRules: () => undefined,
+    oilBinanceBinding: () => ({
+      venue: 'binance',
+      environment: 'mainnet',
+      accountId: '100200300',
+      accountMode: 'standard',
+      credentialVersion: 1,
+    }),
+    apyx: () => undefined,
+    exdivArb: () => ({
+      degradedReason: mainDegraded,
+      engineUsesOilBinance: () => mainUsesOilBinance,
+      usesOilBinance: () => combinedUsesOilBinance,
+      busySymbols: () => mainBusy,
+      bitgetKoruDegradedReason: null,
+      bitgetKoruL205Claims: () => claims,
+    }),
+    crossEx: () => undefined,
+    options: () => undefined,
+    fundingbook: () => undefined,
+  }, { dir, log() {} });
+
+  try {
+    // 1. non-mainnet environment 账户键严格隔离：simulated 声明不得误拦 mainnet
+    assert.equal(
+      l205.arbiter.checkSymbolConflict('fundingbook', 'binance', 'binance:simulated:33088812', 'KORUUSDT', { action: 'open' }).ok,
+      false,
+      'simulated 账户必须命中冲突',
+    );
+    assert.equal(
+      l205.arbiter.checkSymbolConflict('fundingbook', 'binance', 'binance:mainnet:33088812', 'KORUUSDT', { action: 'open' }).ok,
+      true,
+      'mainnet 同 UID 不得被 simulated 声明误拦',
+    );
+
+    // 2. 主引擎未用 oilBinance 而 bitgetKoru 用了 oilBinance 时，主引擎健康不把 main busySymbols 归到 oilBinance
+    assert.equal(
+      l205.arbiter.checkSymbolConflict('fundingbook', 'binance', 'binance:mainnet:100200300', 'EWYUSDT', { action: 'open' }).ok,
+      true,
+      '主引擎未用 oilBinance 时不得把 EWYUSDT 误归因到 oilBinance',
+    );
+
+    // 3. 主引擎独立降级且 engineUsesOilBinance()=false、usesOilBinance()=true 时，必须保护 hl-xyz|*
+    mainDegraded = 'main store corrupt';
+    assert.equal(
+      l205.arbiter.checkSymbolConflict('fundingbook', 'hl-xyz', 'hl-xyz:mainnet:0xabc', 'EWY', { action: 'open' }).ok,
+      false,
+      '主引擎独立降级且未用 oilBinance 时必须保护 hl-xyz|*',
+    );
+    assert.equal(
+      l205.arbiter.checkSymbolConflict('fundingbook', 'binance', 'binance:mainnet:100200300', 'BTCUSDT', { action: 'open' }).ok,
+      true,
+      '主引擎独立降级且未用 oilBinance 时不得误把归因记到 binance oilBinKey',
+    );
+
+    // 反之，若主引擎确实用了 oilBinance，则保护 binance oilBinKey
+    mainUsesOilBinance = true;
+    assert.equal(
+      l205.arbiter.checkSymbolConflict('fundingbook', 'binance', 'binance:mainnet:100200300', 'BTCUSDT', { action: 'open' }).ok,
+      false,
+    );
+    mainDegraded = null;
+    mainUsesOilBinance = false;
+    combinedUsesOilBinance = false;
+    mainBusy = new Set<string>();
+    claims = [];
+
+    // 4. 配额预留/替换/释放闭环 + environment 隔离 + 异常输入 fail-closed
+    l205.arbiter.setQuota({ module: 'exdiv-arb', maxNotionalUsd: 5000 });
+    assert.equal(
+      l205.exdivBitgetKoruReserveQuota({ venue: 'bitget', uid: '77104421', symbol: 'KORUUSDT', notionalUsd: '4000', key: '' }).blocked,
+      true,
+    );
+    assert.equal(
+      l205.exdivBitgetKoruReserveQuota({ venue: 'bitget', uid: '77104421', symbol: 'KORUUSDT', notionalUsd: '-10', key: 'k-bad' }).blocked,
+      true,
+    );
+    assert.equal(
+      l205.exdivBitgetKoruReserveQuota({ venue: 'bitget', uid: '77104421', symbol: 'KORUUSDT', notionalUsd: 'NaN', key: 'k-nan' }).blocked,
+      true,
+    );
+
+    const r1 = l205.exdivBitgetKoruReserveQuota({
+      venue: 'bitget',
+      uid: '77104421',
+      symbol: 'KORUUSDT',
+      notionalUsd: '4000',
+      key: 'job-1:bitget:77104421',
+      environment: 'simulated',
+    });
+    assert.equal(r1.blocked, false);
+
+    // 并发第二笔超额被阻断
+    const r2 = l205.exdivBitgetKoruReserveQuota({
+      venue: 'bitget',
+      uid: '77104421',
+      symbol: 'KORUUSDT',
+      notionalUsd: '2000',
+      key: 'job-2:bitget:77104421',
+      environment: 'simulated',
+    });
+    assert.equal(r2.blocked, true);
+
+    // 同一 key 原子替换失败不得丢失原 4000 预留
+    const rReplaceFail = l205.exdivBitgetKoruReserveQuota({
+      venue: 'bitget',
+      uid: '77104421',
+      symbol: 'KORUUSDT',
+      notionalUsd: '6000',
+      key: 'job-1:bitget:77104421',
+      environment: 'simulated',
+    });
+    assert.equal(rReplaceFail.blocked, true);
+    assert.equal(
+      l205.exdivBitgetKoruQuotaCheck({ venue: 'bitget', uid: '77104421', symbol: 'KORUUSDT', notionalUsd: '2000', environment: 'simulated' }).blocked,
+      true,
+      '替换失败后原 4000 预留必须保留',
+    );
+
+    // 释放后额度恢复；重复释放与未知 key 幂等
+    l205.exdivBitgetKoruReleaseQuota({ key: 'job-1:bitget:77104421' });
+    l205.exdivBitgetKoruReleaseQuota({ key: 'job-1:bitget:77104421' });
+    l205.exdivBitgetKoruReleaseQuota({ key: 'job-unknown' });
+    assert.equal(
+      l205.exdivBitgetKoruReserveQuota({
+        venue: 'bitget',
+        uid: '77104421',
+        symbol: 'KORUUSDT',
+        notionalUsd: '4500',
+        key: 'job-3:bitget:77104421',
+        environment: 'simulated',
+      }).blocked,
+      false,
+    );
+    l205.exdivBitgetKoruReleaseQuota({ key: 'job-3:bitget:77104421' });
+
+    // account-level 配额按 environment 隔离
+    l205.arbiter.setQuota({ venue: 'binance', accountKey: 'binance:simulated:33088812', maxNotionalUsd: 1000 });
+    assert.equal(
+      l205.exdivBitgetKoruReserveQuota({
+        venue: 'binance',
+        uid: '33088812',
+        symbol: 'KORUUSDT',
+        notionalUsd: '1500',
+        key: 'env-sim',
+        environment: 'simulated',
+      }).blocked,
+      true,
+    );
+    assert.equal(
+      l205.exdivBitgetKoruReserveQuota({
+        venue: 'binance',
+        uid: '33088812',
+        symbol: 'KORUUSDT',
+        notionalUsd: '1500',
+        key: 'env-main',
+        environment: 'mainnet',
+      }).blocked,
+      false,
+    );
+    l205.exdivBitgetKoruReleaseQuota({ key: 'env-main' });
+  } finally {
+    l205.close();
+    execDb.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
 });

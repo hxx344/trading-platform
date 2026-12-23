@@ -427,6 +427,7 @@ export interface BitgetKoruRiskView {
   counterKoruNotionalUsd: number;
   tolerableBitgetDivergencePct: number | null;
   tolerableCounterDivergencePct: number | null;
+  reduceOnlyWindowActive: boolean;
   externalPositionsDetected: ExternalPositionInfo[];
   gateBlockers: string[];
 }
@@ -586,6 +587,7 @@ export interface BitgetKoruPreviewLeg {
 }
 
 export interface BitgetKoruPreview {
+  previewId: string;
   ok: boolean;
   action: 'open' | 'close' | 'rebalance' | 'repair';
   requestDigest: string;
@@ -599,12 +601,15 @@ export interface BitgetKoruPreview {
   blockers: string[];
   l084Exempt: boolean;
   requiresTermsHash: string | null;
+  expectedTermsRevision: number;
   generatedAt: number;
+  expiresAt: number;
 }
 
 export interface BitgetKoruL205Claim {
   venue: BitgetKoruVenue;
   uid: string;
+  environment?: string;
   accountSource: BitgetKoruAccountSource;
   symbols: string[];
   inFlight: boolean;
@@ -720,6 +725,8 @@ export interface BitgetKoruEngineOptions {
   oilOkx?: BitgetKoruAccountLoader<OkxAccountLoadValue> | null;
   checkL205Conflict?: (params: BitgetKoruL205ConflictCheckParams) => BitgetKoruL205CheckResult | Promise<BitgetKoruL205CheckResult>;
   checkL205Quota?: (params: BitgetKoruL205QuotaCheckParams) => BitgetKoruL205CheckResult | Promise<BitgetKoruL205CheckResult>;
+  reserveL205Quota?: (params: { venue: BitgetKoruVenue; uid: string; symbol: string; notionalUsd: string; key: string }) => BitgetKoruL205CheckResult | Promise<BitgetKoruL205CheckResult>;
+  releaseL205Quota?: (params: { key: string }) => void | Promise<void>;
   readAssetReadOnlyKeys?: () => { bitgetApiKeys?: string[]; binanceApiKeys?: string[]; okxApiKeys?: string[] };
   settleTimeoutMs?: number;
   maxChaseAttempts?: number;
@@ -751,7 +758,7 @@ export interface BitgetKoruEngine {
   stopJob(input: Record<string, unknown>, context?: BitgetKoruWriteContext): Promise<{ job: BitgetKoruJob | null; state: BitgetKoruStateView }>;
   reconcile(input: Record<string, unknown>, context?: BitgetKoruWriteContext): Promise<{ job: BitgetKoruJob; state: BitgetKoruStateView }>;
   handoff(input: Record<string, unknown>, context?: BitgetKoruWriteContext): Promise<{ job: BitgetKoruJob; state: BitgetKoruStateView }>;
-  tradeRequest(op: string, requestId: string, _subject?: string): Promise<BitgetKoruTradeRequestRecord | null>;
+  tradeRequest(op: string, requestId: string, subject?: string): Promise<BitgetKoruTradeRequestRecord | null>;
   l205Claims(): BitgetKoruL205Claim[];
   usesOilBinance(): boolean;
   usesOilOkx(): boolean;

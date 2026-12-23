@@ -175,3 +175,170 @@ test('OKX client validates billId pagination (L093), rejects read-only key, and 
     (err: unknown) => err instanceof BitgetKoruError && err.code === 'read_only_key_rejected',
   );
 });
+
+test('R3 fixes: OKX ctVal*ctMult conversion & fail-closed parsing, market books scaling', async () => {
+  const { createBitgetKoruMarket } = await import('../src/exdiv-arb/bitget-koru/market.ts');
+  const harness = createFakeBitgetKoruHarness();
+  harness.behavior.okxContractSpec = {
+    'KORU-USDT-SWAP': { ctVal: '10', ctMult: '1', lotSz: '1', minSz: '1' },
+  };
+  const creds = { apiKey: 'okx-key-1', apiSecret: 'okx-secret-1', passphrase: 'okx-passphrase-1' };
+  const client = createOkxClient({ fetchImpl: harness.fetch, now: harness.now });
+
+  // Place 25 shares with ctVal*ctMult=10, lotSz=1 -> floor(25/10)=2 contracts sent
+  const placed = await client.placeOrder(creds, {
+    symbol: KORU_SYMBOL,
+    clOrdId: 'bk1000000000001ok000900',
+    side: 'sell',
+    orderType: 'post_only',
+    price: '100.00',
+    qty: '25',
+    reduceOnly: false,
+    posMode: 'one-way',
+  }, { signal: AbortSignal.timeout(5000) });
+  assert.equal(placed.kind, 'accepted');
+  assert.equal(harness.placedRequests[0]!.body.sz, '2');
+
+  // Position, queryOrder, fills convert 2 contracts back to 20 shares
+  const positions = await client.readPositions(creds, 'one-way', AbortSignal.timeout(5000));
+  assert.equal(positions[0]!.qty, '20');
+  if (placed.kind === 'accepted') {
+    const det = await client.queryOrder(creds, { symbol: KORU_SYMBOL, ordId: placed.ordId, clOrdId: placed.clOrdId }, AbortSignal.timeout(5000));
+    assert.equal(det?.filledQty, '20');
+    const fills = await client.readOrderFills(creds, { symbol: KORU_SYMBOL, ordId: placed.ordId }, AbortSignal.timeout(5000));
+    assert.equal(fills[0]!.qty, '20');
+  }
+
+  // Market books scaled by ctVal*ctMult=10 (500 contracts -> 5000 shares)
+  const market = createBitgetKoruMarket({ fetchImpl: harness.fetch, now: harness.now });
+  const leg = await market.fetchLeg('okx', KORU_SYMBOL, AbortSignal.timeout(5000));
+  assert.equal(leg.spec?.contractMultiplier, '10');
+  assert.equal(leg.bids[0]!.size, '5000');
+
+  // Missing ctVal fails closed (no silent fallback to 1)
+  const hMissing = createFakeBitgetKoruHarness();
+  hMissing.behavior.okxContractSpec = { 'KORU-USDT-SWAP': { ctVal: null, ctMult: '1' } };
+  const cMissing = createOkxClient({ fetchImpl: hMissing.fetch, now: hMissing.now });
+  const resMissing = await cMissing.placeOrder(creds, {
+    symbol: KORU_SYMBOL,
+    clOrdId: 'bk1000000000001ok000901',
+    side: 'sell',
+    orderType: 'post_only',
+    price: '100.00',
+    qty: '10',
+    reduceOnly: false,
+    posMode: 'one-way',
+  }, { signal: AbortSignal.timeout(5000) });
+  assert.equal(resMissing.kind, 'not-sent');
+});
+
+test('R3 fixes: Binance openAlgoOrders/accountConfig fail-closed, hedge mode, rebate sign, -2011 check, balance/query/pagination guards', async () => {
+  const harness = createFakeBitgetKoruHarness();
+  const bn = createBinanceClient({ fetchImpl: harness.fetch, now: harness.now });
+  const bg = createBitgetClient({ fetchImpl: harness.fetch, now: harness.now });
+  const okx = createOkxClient({ fetchImpl: harness.fetch, now: harness.now });
+  const bnCreds = { apiKey: 'bn-key-1', apiSecret: 'bn-sec-1' };
+  const bgCreds = { apiKey: 'bg-key-1', apiSecret: 'bg-sec-1', passphrase: 'bg-p' };
+  const okxCreds = { apiKey: 'okx-key-1', apiSecret: 'okx-sec-1', passphrase: 'okx-p' };
+
+  // Binance openAlgoOrders error throws read-failed
+  harness.behavior.binanceOpenAlgoError = true;
+  await assert.rejects(() => bn.readPendingOrders(bnCreds, AbortSignal.timeout(5000)), VenueClientError);
+  harness.behavior.binanceOpenAlgoError = false;
+
+  // Binance accountConfig error fails verifyCredentials
+  harness.behavior.binanceAccountConfigError = true;
+  await assert.rejects(() => bn.verifyCredentials(bnCreds, AbortSignal.timeout(5000), 'standard'), BitgetKoruError);
+  harness.behavior.binanceAccountConfigError = false;
+
+  // Binance hedge mode sets positionSide
+  harness.venues.binance.posMode = 'hedge';
+  const hedgePlaced = await bn.placeOrder(bnCreds, {
+    symbol: KORU_SYMBOL,
+    clOrdId: 'bk1000000000001ok000200',
+    side: 'sell',
+    orderType: 'ioc',
+    price: '100.00',
+    qty: '1',
+    reduceOnly: false,
+    posMode: 'hedge',
+  }, { signal: AbortSignal.timeout(5000), mode: 'portfolio-margin' });
+  assert.equal(hedgePlaced.kind, 'accepted');
+  assert.equal(harness.placedRequests.at(-1)!.body.positionSide, 'SHORT');
+
+  // Negative commission (rebate) flips sign to positive fee credit
+  harness.behavior.binanceCommissionOverride = '-0.25';
+  if (hedgePlaced.kind === 'accepted') {
+    const fills = await bn.readOrderFills(bnCreds, { symbol: KORU_SYMBOL, ordId: hedgePlaced.ordId }, AbortSignal.timeout(5000));
+    assert.equal(fills[0]!.fee, '0.25');
+  }
+
+  // Malformed -2011 cancel is treated as uncertain (not already_closed)
+  harness.behavior.binanceCancelMalformed2011 = true;
+  const cancelRes = await bn.cancelOrder(bnCreds, { symbol: KORU_SYMBOL, ordId: '9999' }, { signal: AbortSignal.timeout(5000) });
+  assert.equal(cancelRes.kind, 'uncertain');
+  harness.behavior.binanceCancelMalformed2011 = false;
+
+  // Bitget mmUsd preserved even with crossedRiskRate, multi feeDetail summed, non-USDT rejected
+  harness.behavior.bitgetCrossedRiskRateWithMm = '1234.5';
+  const bgBal = await bg.readBalance(bgCreds, AbortSignal.timeout(5000));
+  assert.equal(bgBal.mmUsd, 1234.5);
+
+  const bgPlaced = await bg.placeOrder(bgCreds, {
+    symbol: KORU_SYMBOL,
+    clOrdId: 'bk1000000000001bk000300',
+    side: 'buy',
+    orderType: 'post_only',
+    price: '100.00',
+    qty: '2',
+    reduceOnly: false,
+    posMode: 'one-way',
+  }, { signal: AbortSignal.timeout(5000) });
+  assert.equal(bgPlaced.kind, 'accepted');
+  if (bgPlaced.kind === 'accepted') {
+    harness.behavior.bitgetFeeDetailOverride = [
+      { feeCoin: 'USDT', totalFee: '-0.1' },
+      { feeCoin: 'USDT', totalFee: '-0.05' },
+    ];
+    const fills = await bg.readOrderFills(bgCreds, { symbol: KORU_SYMBOL, ordId: bgPlaced.ordId }, AbortSignal.timeout(5000));
+    assert.equal(fills[0]!.fee, '-0.15');
+    harness.behavior.bitgetFeeDetailOverride = [{ feeCoin: 'BGB', totalFee: '-0.1' }];
+    await assert.rejects(() => bg.readOrderFills(bgCreds, { symbol: KORU_SYMBOL, ordId: bgPlaced.ordId }, AbortSignal.timeout(5000)), VenueClientError);
+    harness.behavior.bitgetFeeDetailOverride = undefined;
+  }
+
+  // Missing equity/available throws read-failed on all 3 venues
+  harness.behavior.missingBalanceEquity = { bitget: true, binance: true, okx: true };
+  await assert.rejects(() => bg.readBalance(bgCreds, AbortSignal.timeout(5000)), VenueClientError);
+  await assert.rejects(() => bn.readBalance(bnCreds, AbortSignal.timeout(5000)), VenueClientError);
+  await assert.rejects(() => okx.readBalance(okxCreds, AbortSignal.timeout(5000)), VenueClientError);
+  harness.behavior.missingBalanceEquity = undefined;
+
+  // queryOrder symbol & clOrdId mismatch throw read-failed
+  if (bgPlaced.kind === 'accepted') {
+    harness.behavior.queryMismatchSymbol = { bitget: true };
+    await assert.rejects(() => bg.queryOrder(bgCreds, { symbol: KORU_SYMBOL, ordId: bgPlaced.ordId, clOrdId: bgPlaced.clOrdId }, AbortSignal.timeout(5000)), VenueClientError);
+    harness.behavior.queryMismatchSymbol = undefined;
+    harness.behavior.queryMismatchClOrdId = { bitget: true };
+    await assert.rejects(() => bg.queryOrder(bgCreds, { symbol: KORU_SYMBOL, ordId: bgPlaced.ordId, clOrdId: bgPlaced.clOrdId }, AbortSignal.timeout(5000)), VenueClientError);
+    harness.behavior.queryMismatchClOrdId = undefined;
+  }
+  if (hedgePlaced.kind === 'accepted') {
+    harness.behavior.queryMismatchSymbol = { binance: true };
+    await assert.rejects(() => bn.queryOrder(bnCreds, { symbol: KORU_SYMBOL, ordId: hedgePlaced.ordId, clOrdId: hedgePlaced.clOrdId }, AbortSignal.timeout(5000)), VenueClientError);
+    harness.behavior.queryMismatchSymbol = undefined;
+  }
+
+  // Pagination MAX_PAGES / missing cursor throws read-failed (Bitget & OKX pending + plan/algo)
+  harness.behavior.bitgetOrdersPendingFullPage = true;
+  await assert.rejects(() => bg.readPendingOrders(bgCreds, AbortSignal.timeout(5000)), VenueClientError);
+  harness.behavior.bitgetOrdersPendingFullPage = false;
+  harness.behavior.bitgetPlanPendingFullPage = true;
+  await assert.rejects(() => bg.readPendingOrders(bgCreds, AbortSignal.timeout(5000)), VenueClientError);
+  harness.behavior.bitgetPlanPendingFullPage = false;
+  harness.behavior.okxOrdersPendingFullPage = true;
+  await assert.rejects(() => okx.readPendingOrders(okxCreds, AbortSignal.timeout(5000)), VenueClientError);
+  harness.behavior.okxOrdersPendingFullPage = false;
+  harness.behavior.okxAlgoPendingFullPage = true;
+  await assert.rejects(() => okx.readPendingOrders(okxCreds, AbortSignal.timeout(5000)), VenueClientError);
+});

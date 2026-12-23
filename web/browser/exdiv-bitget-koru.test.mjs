@@ -1,9 +1,11 @@
 // Bitget 50× 跨所四腿 + 海力士保证金护盾（#/exdiv-arb/bitget-koru）无头 Chrome 双视口验收测试（全离线）。
-// 验收范围：1280×800 与 390×844 双宽度、零 console.error、零 pageerror、零 CSP 违规、零内联 [style]、
-// 零页面横向溢出（宽表在 .exdiv-table-wrap 内独立滚动），交互覆盖：条款编辑需重确认、资金试算、切换 BN/OKX、
-// 开仓/只减预览弹窗（含 L084、termsHash、-5% 冲击预演）、资金费陷阱告警与 L205 外部存量仓位提示。
+// mock 100% 对齐 src/exdiv-arb/bitget-koru/types.ts（含 previewId / expectedTermsRevision / expiresAt / risk.reduceOnlyWindowActive）。
+// 覆盖：1280/390 双视口零 CSP / 零内联 style / 零横向溢出、两步派息条款确认、预览→执行全参数绑定与防漂移清预览、
+// OKX source/Override 键名、凭据保存与切页清零、busy 期间急停可点、409 preview_stale 与 503 degraded 错误提示。
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
+import { TRADE_REQUEST_STATUS_PATH, tradeRequestWritePath } from '../../src/trade-request.ts';
+import { computeDividendTermsHash } from '../../web/src/exdiv-arb/bitget-koru-form.ts';
 import { defaultExDivSettings } from '../../src/exdiv-arb/store.ts';
 import { hash, json, launchBrowser, mobile, openPage, serve, viewport } from './fixture.mjs';
 
@@ -32,13 +34,155 @@ function makeLegacyExDivState(now) {
 }
 
 function makeBitgetKoruState(now, overrides = {}) {
+  const dividendTerms = {
+    confirmed: true,
+    inSettlementQueue: true,
+    snapshotTimeUtc8: '2026-12-29 05:00',
+    basis: 'announced',
+    expectedDividendPct: 2.8,
+    reduceOnlyWindowStartUtc8: '',
+    reduceOnlyWindowEndUtc8: '',
+    termsRevision: 2,
+    confirmedAt: now - 60_000,
+    confirmedTermsHash: '',
+  };
+  dividendTerms.confirmedTermsHash = computeDividendTermsHash(dividendTerms);
+
+  const legs = [
+    {
+      venue: 'bitget',
+      symbol: 'KORUUSDT',
+      venueSymbol: 'KORUUSDT',
+      bids: [{ price: '49.800', size: '1200' }],
+      asks: [{ price: '49.820', size: '1200' }],
+      bestBid: '49.800',
+      bestAsk: '49.820',
+      mid: '49.810',
+      spreadBps: 4.0,
+      markPrice: '49.815',
+      indexPrice: '49.850',
+      fundingRate: 0.0002,
+      fundingIntervalHours: 8,
+      nextFundingTime: now + 3_600_000,
+      spec: { venue: 'bitget', symbol: 'KORUUSDT', venueSymbol: 'KORUUSDT', tickSize: '0.001', quantityStep: '0.1', minQuantity: '0.1', maxQuantity: '50000', contractMultiplier: '1', minNotionalUsd: '5' },
+      tiers: [{ maxNotionalUsd: 200_000, maxShares: null, maxLeverage: 50, imr: 0.02, mmr: 0.01 }],
+      tierSource: 'fallback',
+      bookSourceTs: now - 180,
+      bookReceivedAt: now - 100,
+      effectiveBookAt: now - 180,
+      error: null,
+    },
+    {
+      venue: 'bitget',
+      symbol: 'SKHYNIXUSDT',
+      venueSymbol: 'SKHYNIXUSDT',
+      bids: [{ price: '142.10', size: '300' }],
+      asks: [{ price: '142.15', size: '300' }],
+      bestBid: '142.10',
+      bestAsk: '142.15',
+      mid: '142.125',
+      spreadBps: 3.5,
+      markPrice: '142.12',
+      indexPrice: '142.11',
+      fundingRate: 0.00012,
+      fundingIntervalHours: 8,
+      nextFundingTime: now + 3_600_000,
+      spec: { venue: 'bitget', symbol: 'SKHYNIXUSDT', venueSymbol: 'SKHYNIXUSDT', tickSize: '0.01', quantityStep: '0.01', minQuantity: '0.01', maxQuantity: '10000', contractMultiplier: '1', minNotionalUsd: '5' },
+      tiers: [{ maxNotionalUsd: 200_000, maxShares: null, maxLeverage: 75, imr: 1 / 75, mmr: 0.00667 }],
+      tierSource: 'fallback',
+      bookSourceTs: now - 190,
+      bookReceivedAt: now - 110,
+      effectiveBookAt: now - 190,
+      error: null,
+    },
+    {
+      venue: 'binance',
+      symbol: 'KORUUSDT',
+      venueSymbol: 'KORUUSDT',
+      bids: [{ price: '49.790', size: '1200' }],
+      asks: [{ price: '49.810', size: '1200' }],
+      bestBid: '49.790',
+      bestAsk: '49.810',
+      mid: '49.800',
+      spreadBps: 4.0,
+      markPrice: '49.805',
+      indexPrice: '49.850',
+      fundingRate: -0.00324,
+      fundingIntervalHours: 8,
+      nextFundingTime: now + 3_600_000,
+      spec: { venue: 'binance', symbol: 'KORUUSDT', venueSymbol: 'KORUUSDT', tickSize: '0.001', quantityStep: '0.1', minQuantity: '0.1', maxQuantity: '50000', contractMultiplier: '1', minNotionalUsd: '5' },
+      tiers: [{ maxNotionalUsd: 250_000, maxShares: null, maxLeverage: 25, imr: 0.04, mmr: 0.02 }],
+      tierSource: 'venue',
+      bookSourceTs: now - 160,
+      bookReceivedAt: now - 90,
+      effectiveBookAt: now - 160,
+      error: null,
+    },
+    {
+      venue: 'okx',
+      symbol: 'KORUUSDT',
+      venueSymbol: 'KORU-USDT-SWAP',
+      bids: [{ price: '49.795', size: '1000' }],
+      asks: [{ price: '49.815', size: '1000' }],
+      bestBid: '49.795',
+      bestAsk: '49.815',
+      mid: '49.805',
+      spreadBps: 4.0,
+      markPrice: '49.808',
+      indexPrice: '49.850',
+      fundingRate: -0.0008,
+      fundingIntervalHours: 8,
+      nextFundingTime: now + 3_600_000,
+      spec: { venue: 'okx', symbol: 'KORUUSDT', venueSymbol: 'KORU-USDT-SWAP', tickSize: '0.001', quantityStep: '1', minQuantity: '1', maxQuantity: '50000', contractMultiplier: '1', minNotionalUsd: '5' },
+      tiers: [{ maxNotionalUsd: null, maxShares: 50_000, maxLeverage: 20, imr: 0.05, mmr: 0.025 }],
+      tierSource: 'fallback',
+      bookSourceTs: now - 210,
+      bookReceivedAt: now - 120,
+      effectiveBookAt: now - 210,
+      error: null,
+    },
+  ];
+
+  const risk = {
+    bitgetEquityUsd: 32_000,
+    bitgetImUsd: 7_500,
+    bitgetMmUsd: 3_600,
+    bitgetKoruNotionalUsd: 120_000,
+    bitgetLagDropPct: 5.0,
+    preShockBufferPct: 23.67,
+    postShockBufferPct: 18.67,
+    minBitgetLagBufferPct: 7.5,
+    lagGuardStatus: 'ok',
+    lagGuardReason: '扣减 -5.0% 冲击后仍余 18.67% 安全垫。',
+    counterEquityUsd: 28_000,
+    counterImUsd: 8_000,
+    counterMmUsd: 4_000,
+    counterKoruNotionalUsd: 120_000,
+    tolerableBitgetDivergencePct: 23.67,
+    tolerableCounterDivergencePct: 20.0,
+    externalPositionsDetected: [
+      {
+        venue: 'binance',
+        uidMasked: 'bn***4410',
+        symbol: 'KORUUSDT',
+        side: 'short',
+        remoteQty: '2800',
+        moduleOwnedQty: '2400',
+        externalQty: '400',
+        notionalUsd: 19_940,
+        note: 'L205 外部存量，计入档位但不误平',
+      },
+    ],
+    gateBlockers: [],
+    reduceOnlyWindowActive: false,
+  };
+
   return {
     version: 1,
     updatedAt: now,
     degradedReason: null,
     config: {
       revision: 3,
-      updatedAt: now - 1_000,
       counterVenue: 'binance',
       hynixRatio: 1.5,
       hynixSplitMode: 'split_50_50',
@@ -47,44 +191,18 @@ function makeBitgetKoruState(now, overrides = {}) {
       poolFaultPolicy: 'pause_all',
       totalCapitalUsd: 60_000,
       defaultSliceUsd: 5_000,
-      maxSlippageBps: 35,
-      maxChaseAttempts: 5,
+      maxSlippageBps: 25,
+      maxChaseAttempts: 3,
       chaseWaitMs: 1_500,
-      sliceIntervalSec: 2,
-      maxSpreadBps: 40,
-      maxBookAgeMs: 5_000,
-      fees: {
-        bitgetMakerBps: 2,
-        bitgetTakerBps: 6,
-        binanceMakerBps: 0,
-        binanceTakerBps: 5,
-        okxMakerBps: 2,
-        okxTakerBps: 5,
-      },
-      caps: {
-        bitgetPerContractUsd: 200_000,
-        binanceHynixPerContractUsd: 200_000,
-        binanceKoruUsd: 250_000,
-        okxHynixPerContractUsd: 200_000,
-        okxKoruMaxShares: 50_000,
-      },
-      dividendTerms: {
-        inQueue: true,
-        snapshotAt: '2026-12-29 05:00 UTC+8',
-        basis: 'announced',
-        expectedDividendRatePct: 2.8,
-        expectedDividendUsdPerShare: 1.4,
-        reduceOnlyWindowActive: false,
-        reduceOnlyStartAt: '',
-        reduceOnlyEndAt: '',
-        note: '已核对 Bitget 公告',
-        confirmed: true,
-        confirmedAt: now - 60_000,
-        termsRevision: 2,
-        termsHash: 'terms99887766aabb',
-      },
+      sliceIntervalSec: 1,
+      maxSpreadBps: 80,
+      maxBookAgeMs: 10_000,
+      fees: { bitgetMakerBps: 2, bitgetTakerBps: 6, binanceMakerBps: 0, binanceTakerBps: 5, okxMakerBps: 2, okxTakerBps: 5 },
+      caps: { bitgetPerContractUsd: 200_000, binanceHynixPerContractUsd: 200_000, binanceKoruUsd: 250_000, okxHynixPerContractUsd: 200_000, okxKoruMaxShares: 50_000 },
+      dividendTerms,
       fundingTrapThresholdBps: 25,
-      warnCounterDivergencePct: 8,
+      warnCounterDivergencePct: 10,
+      updatedAt: now - 1_000,
     },
     market: {
       refreshedAt: now - 200,
@@ -92,146 +210,180 @@ function makeBitgetKoruState(now, overrides = {}) {
       koruDiscountRealizedPct: 42.5,
       fundingTrap: {
         active: true,
-        severity: 'danger',
-        windowLabel: '冬令时 08:00 UTC+8',
-        fundingRateBps: -32.4,
-        thresholdBps: 25,
-        message: '对手所 KORU 除息前资金费率为 -32.4 bp，超出 25 bp 陷阱阈值',
+        severity: 'critical',
+        reason: '对手所 KORU 除息前资金费率为 -32.4 bp，超出 25 bp 陷阱阈值',
+        nextSettlementUtc8: '2026-12-29 08:00 UTC+8',
+        netCycleBps: -32.4,
+        netDailyBps: -97.2,
+        trappedSymbols: ['KORUUSDT'],
       },
-      legs: [
-        { venue: 'bitget', symbol: 'KORUUSDT', bid: '49.800', ask: '49.820', mid: '49.810', spreadBps: 4.0, indexPrice: '49.850', markPrice: '49.815', fundingRateBps: 2.0, fundingIntervalHours: 8, maxLeverage: 50, imr: 0.02, mmr: 0.01, tierLabel: '50× 档', tierSource: 'fallback', bookAgeMs: 180 },
-        { venue: 'bitget', symbol: 'SKHYNIXUSDT', bid: '142.10', ask: '142.15', mid: '142.12', spreadBps: 3.5, indexPrice: '142.11', markPrice: '142.12', fundingRateBps: 1.2, fundingIntervalHours: 8, maxLeverage: 75, imr: 0.01333, mmr: 0.00667, tierLabel: '75× 甜点', tierSource: 'fallback', bookAgeMs: 190 },
-        { venue: 'binance', symbol: 'KORUUSDT', bid: '49.790', ask: '49.810', mid: '49.800', spreadBps: 4.0, indexPrice: '49.850', markPrice: '49.805', fundingRateBps: -32.4, fundingIntervalHours: 8, maxLeverage: 25, imr: 0.04, mmr: 0.02, tierLabel: '25× 甜点', tierSource: 'fallback', bookAgeMs: 160 },
-        { venue: 'okx', symbol: 'KORU-USDT-SWAP', bid: '49.795', ask: '49.815', mid: '49.805', spreadBps: 4.0, indexPrice: '49.850', markPrice: '49.808', fundingRateBps: -8.0, fundingIntervalHours: 8, maxLeverage: 20, imr: 0.05, mmr: 0.025, tierLabel: '20× 档', tierSource: 'fallback', bookAgeMs: 210 },
-      ],
+      legs,
       errors: [],
     },
     accounts: {
       bitget: {
-        configured: true,
+        accountId: 'bitget-dedicated',
+        venue: 'bitget',
+        source: 'dedicated',
         label: 'Bitget 主号',
+        enabled: true,
+        configured: true,
         uidMasked: 'bg***8821',
         apiKeyMasked: 'bg_****a91f',
-        posMode: 'one_way',
-        marginMode: 'crossed',
-        enabled: true,
+        accountMode: 'cross',
+        posMode: 'one-way',
         status: 'ready',
+        attentionReason: null,
         equityUsd: 32_000,
-        availUsd: 24_500,
+        availableUsd: 24_500,
         imUsd: 7_500,
         mmUsd: 3_600,
-        koruNotionalUsd: 120_000,
-        skhynixNotionalUsd: 90_000,
-        skhyNotionalUsd: 90_000,
-        capLimitUsd: 200_000,
+        maxKoruSharesOverride: null,
+        maxHynixUsdOverride: null,
+        ownedQtyBySymbol: { KORUUSDT: '2400', SKHYNIXUSDT: '630', SKHYUSDT: '630' },
+        externalQtyBySymbol: { KORUUSDT: '0', SKHYNIXUSDT: '0', SKHYUSDT: '0' },
+        sharedMainUidGroup: null,
+        warnings: [],
+        error: null,
+        updatedAt: now - 500,
       },
       binance: {
-        configured: true,
+        accountId: 'binance-dedicated',
+        venue: 'binance',
+        source: 'dedicated',
         label: 'Binance 对手号',
-        accountMode: 'standard',
+        enabled: true,
+        configured: true,
         uidMasked: 'bn***4410',
         apiKeyMasked: 'bn_****7c22',
-        enabled: true,
+        accountMode: 'standard',
+        posMode: 'one-way',
         status: 'ready',
+        attentionReason: null,
         equityUsd: 28_000,
-        availUsd: 20_000,
+        availableUsd: 20_000,
         imUsd: 8_000,
         mmUsd: 4_000,
-        koruNotionalUsd: 120_000,
-        skhynixNotionalUsd: 90_000,
-        skhyNotionalUsd: 90_000,
-        capLimitUsd: 250_000,
+        maxKoruSharesOverride: null,
+        maxHynixUsdOverride: null,
+        ownedQtyBySymbol: { KORUUSDT: '2400', SKHYNIXUSDT: '630', SKHYUSDT: '630' },
+        externalQtyBySymbol: { KORUUSDT: '400', SKHYNIXUSDT: '0', SKHYUSDT: '0' },
+        sharedMainUidGroup: null,
+        warnings: [],
+        error: null,
+        updatedAt: now - 500,
       },
       okx: [
         {
           accountId: 'okx-sub-1',
-          kind: 'dedicated',
+          venue: 'okx',
+          source: 'dedicated',
           label: 'OKX-子户A',
+          enabled: true,
+          configured: true,
           uidMasked: 'ox***1001',
           apiKeyMasked: 'ox_****3e11',
-          enabled: true,
-          status: 'ready',
-          positionStatus: 'open',
-          isTokenHolder: true,
+          accountMode: 'cross',
+          posMode: 'one-way',
+          status: 'active_token',
+          attentionReason: null,
           equityUsd: 26_000,
+          availableUsd: 19_500,
           imUsd: 6_500,
           mmUsd: 3_200,
-          koruShares: 1_200,
-          maxKoruShares: 50_000,
-          maxHynixUsd: 200_000,
-          externalPositionCount: 1,
+          maxKoruSharesOverride: 50_000,
+          maxHynixUsdOverride: 200_000,
+          ownedQtyBySymbol: { KORUUSDT: '1200', SKHYNIXUSDT: '0', SKHYUSDT: '0' },
+          externalQtyBySymbol: { KORUUSDT: '100', SKHYNIXUSDT: '0', SKHYUSDT: '0' },
+          sharedMainUidGroup: 'grp-1',
+          warnings: [],
+          error: null,
+          updatedAt: now - 500,
         },
       ],
     },
-    risk: {
-      bitgetEquityUsd: 32_000,
-      bitgetImUsd: 7_500,
-      bitgetMmUsd: 3_600,
-      bitgetKoruNotionalUsd: 120_000,
-      bitgetLagDropPct: 5.0,
-      preShockBufferPct: 23.67,
-      postShockBufferPct: 18.67,
-      minBitgetLagBufferPct: 7.5,
-      lagGuardStatus: 'ok',
-      lagGuardReason: '扣减 -5.0% 冲击后仍余 18.67% 安全垫。',
-      counterEquityUsd: 28_000,
-      counterImUsd: 8_000,
-      counterMmUsd: 4_000,
-      counterKoruNotionalUsd: 120_000,
-      tolerableBitgetDivergencePct: 23.67,
-      tolerableCounterDivergencePct: 20.0,
-      externalPositionsDetected: [
-        {
-          venue: 'binance',
-          uidMasked: 'bn***4410',
-          symbol: 'KORUUSDT',
-          side: 'short',
-          totalRemoteShares: 2_800,
-          moduleOwnedShares: 2_400,
-          externalShares: 400,
-          notionalUsd: 19_940,
-          source: 'CrossEx 存量',
-          note: 'L205 外部存量，计入档位但不误平',
-        },
-      ],
-      gateBlockers: [],
-    },
+    risk,
     exposure: {
-      koruBitgetLongShares: 2_400,
-      koruCounterShortShares: 2_400,
-      koruNetShares: 0,
-      skhynixBitgetShortShares: 630,
-      skhynixCounterLongShares: 630,
-      skhynixNetShares: 0,
-      skhyBitgetShortShares: 630,
-      skhyCounterLongShares: 630,
-      skhyNetShares: 0,
+      koruBitgetLongShares: '2400',
+      koruCounterShortShares: '2400',
+      koruNetShares: '0',
+      skhynixBitgetShortShares: '630',
+      skhynixCounterLongShares: '630',
+      skhynixNetShares: '0',
+      skhyBitgetShortShares: '630',
+      skhyCounterLongShares: '630',
+      skhyNetShares: '0',
       totalNotionalDriftUsd: 0,
       balanced: true,
     },
-    capitalPlan: null,
+    capitalPlan: {
+      totalCapitalUsd: 60_000,
+      counterVenue: 'binance',
+      hynixRatio: 1.5,
+      hynixSplitMode: 'split_50_50',
+      recommendedBitgetUsd: 29_000,
+      recommendedCounterUsd: 31_000,
+      recommendedBitgetPct: 48.3,
+      recommendedCounterPct: 51.7,
+      safeMaxKoruUsd: 180_000,
+      safeMaxKoruShares: '3610.83',
+      bindingConstraint: '总本金（满足 -5% 滞后护栏）',
+      legsBreakdown: [
+        { venue: 'bitget', symbol: 'KORUUSDT', side: 'buy', notionalUsd: 180_000, shares: '3610.83', imUsd: 3_600, mmUsd: 1_800, maxLeverage: 50, tierSource: 'fallback', makerFeeBps: 2, takerFeeBps: 6 },
+        { venue: 'binance', symbol: 'KORUUSDT', side: 'sell', notionalUsd: 180_000, shares: '3610.83', imUsd: 7_200, mmUsd: 3_600, maxLeverage: 25, tierSource: 'venue', makerFeeBps: 0, takerFeeBps: 5 },
+      ],
+      roundTripMakerFeeUsd: 180,
+      roundTripMakerTakerFeeUsd: 396,
+      roundTripTakerFeeUsd: 990,
+      expectedGrossDividendUsd: 5_040,
+      expectedFundingDragUsd: 450,
+      expectedBasisCostUsd: 270,
+      expectedNetPnlUsd: 3_924,
+      expectedNetRoiPct: 2.18,
+      expectedNetRoiOnCapitalPct: 6.54,
+    },
     activeJob: null,
     recentJobs: [
       {
         id: 'job-bg-001',
+        requestId: 'req-job-001',
         action: 'open',
         status: 'completed',
-        summary: '四腿分批建仓完成',
-        completedSlices: 4,
-        totalSlices: 4,
+        message: '四腿分批建仓完成',
+        targetKoruUsd: 20_000,
+        targetKoruShares: '400',
+        counterVenue: 'binance',
+        l084Exempt: false,
+        stopRequested: false,
+        createdAt: now - 60_000,
         updatedAt: now - 30_000,
         orders: [
           {
             clOrdId: 'bk1aabbccddeeffbk000101',
+            jobId: 'job-bg-001',
             venue: 'bitget',
+            accountId: 'bitget-dedicated',
+            uidMasked: 'bg***8821',
+            role: 'bk',
             symbol: 'KORUUSDT',
             side: 'buy',
             orderType: 'post_only',
-            requestedQty: '600',
-            filledQty: '600',
-            avgPrice: '49.800',
-            fee: '5.98',
+            reduceOnly: false,
+            price: '49.800',
+            qty: '600',
+            remoteOrdId: 'bg-ord-1',
             status: 'filled',
+            filledQty: '600',
+            avgPx: '49.800',
+            fee: '5.98',
+            bookedFilledQty: '600',
+            bookedFee: '5.98',
+            fillsByTradeId: {},
+            lastPossibleSendAt: null,
+            consecutiveMisses: 0,
+            lastError: null,
+            createdAt: now - 55_000,
+            updatedAt: now - 30_000,
           },
         ],
       },
@@ -250,9 +402,6 @@ async function assertCleanLayout(page, label) {
     const inlineStyles = [...document.querySelectorAll('[style]')].filter(el => el.getAttribute('style')?.trim());
     const overflow = document.documentElement.scrollWidth > document.documentElement.clientWidth;
     const wraps = [...document.querySelectorAll('.exdiv-table-wrap')].map(el => ({
-      cls: el.className,
-      clientWidth: el.clientWidth,
-      scrollWidth: el.scrollWidth,
       overflowX: getComputedStyle(el).overflowX,
     }));
     return {
@@ -270,25 +419,33 @@ async function assertCleanLayout(page, label) {
   }
 }
 
-test('Bitget 50× 四腿专页：1280 与 390 双视口零 CSP / 零内联 style / 零横向溢出 + 完整核心交互', async t => {
+test('Bitget 50× 四腿专页：真实 types.ts 契约、双视口、两步确认、预览参数绑定、凭据清零、busy 急停与 409/503 提示', async t => {
   const browser = await launchBrowser();
   t.after(() => browser.close());
   const site = await serve(t, () => ({
-    shell: () => ({
-      modules: { exdivArb: true },
-      monitor: null,
-    }),
+    shell: () => ({ modules: { exdivArb: true }, monitor: null }),
   }));
   const now = Date.now();
   let currentState = makeBitgetKoruState(now);
+  const configPosts = [];
+  const executePosts = [];
+  const okxUpdatePosts = [];
+  let stopCalled = 0;
+  let releaseRefresh = null;
+  let nextExecuteError = null;
+  let allowExpectedHttpErrors = false;
   const consoleErrors = [];
 
-  const setupRoutes = async page => {
+  const setupCommonRoutes = async page => {
     page.on('console', msg => {
-      if (msg.type() === 'error') consoleErrors.push(msg.text());
+      if (msg.type() !== 'error') return;
+      if (allowExpectedHttpErrors && /status of (409|503)/.test(msg.text())) return;
+      consoleErrors.push(msg.text());
     });
     page.on('response', res => {
-      if (res.status() >= 400) consoleErrors.push(`HTTP ${res.status()} ${new URL(res.url()).pathname}`);
+      if (res.status() < 400) return;
+      if (allowExpectedHttpErrors && (res.status() === 409 || res.status() === 503)) return;
+      consoleErrors.push(`HTTP ${res.status()} ${new URL(res.url()).pathname}`);
     });
     await page.route('**/api/risk/overview', route => json(route, { generatedAt: now, overallLevel: 'normal', asset: { available: false, imported: false }, strategySummary: { totalEnabled: 0, running: 0, paused: 0, stopped: 0, error: 0, attention: 0, idle: 0, attentionTotal: 0, pendingTotal: 0 }, strategies: [], risk: { level: 'normal', totalGrossNotionalUsd: 0, totalNetDeltaUsd: 0, symbolExposures: [], venueMargins: [], defiHealth: [], dataQuality: { partial: false, missingSources: [], note: null } }, alerts: { available: true, unackedCounts: { total: 0, p0: 0, p1: 0 }, recentUnacked: [], quietActive: false, quietUntil: null }, l205: { available: true, updatedAt: now, failClosed: false, degradedProviderCount: 0, providerCount: 0, claimCount: 0, conflictCount: 0, quotaCount: 0, activeReservationCount: 0, conflicts: [] }, killSwitch: { available: true, inProgress: false, lastEvent: null, recentEvents: [], storeError: null } }));
     await page.route('**/api/ticker-tape', route => json(route, { generatedAt: now, staleCount: 0, items: [] }));
@@ -305,112 +462,240 @@ test('Bitget 50× 四腿专页：1280 与 390 双视口零 CSP / 零内联 style
     await page.route('**/api/read-token', route => json(route, { tokens: [], max: 10, error: null }));
     await page.route('**/api/exdiv-arb/state', route => json(route, makeLegacyExDivState(now)));
     await page.route('**/api/exdiv-arb/bitget-koru/state', route => json(route, currentState));
+    await page.route('**' + TRADE_REQUEST_STATUS_PATH + '?*', route => {
+      const url = new URL(route.request().url());
+      return json(route, {
+        version: 1,
+        domain: url.searchParams.get('domain') ?? 'exdiv-arb',
+        operation: url.searchParams.get('operation') ?? 'bg-open',
+        requestId: url.searchParams.get('requestId') ?? '',
+        state: 'rejected',
+        code: 'precondition_failed',
+      });
+    });
+    await page.route('**' + tradeRequestWritePath('/api/exdiv-arb/bitget-koru/config'), async route => {
+      const body = route.request().postDataJSON();
+      configPosts.push(body);
+      const nextTerms = { ...currentState.config.dividendTerms };
+      if (body.dividendTerms) {
+        Object.assign(nextTerms, body.dividendTerms);
+        if (body.dividendTerms.confirmed === false) {
+          nextTerms.termsRevision += 1;
+          nextTerms.confirmed = false;
+          nextTerms.confirmedAt = null;
+          nextTerms.confirmedTermsHash = null;
+        } else if (body.dividendTerms.confirmed === true) {
+          nextTerms.confirmed = true;
+          nextTerms.confirmedAt = now;
+          nextTerms.confirmedTermsHash = computeDividendTermsHash(nextTerms);
+        }
+      }
+      currentState = {
+        ...currentState,
+        updatedAt: now + configPosts.length,
+        config: {
+          ...currentState.config,
+          revision: currentState.config.revision + 1,
+          ...(body.counterVenue ? { counterVenue: body.counterVenue } : {}),
+          ...(body.poolFaultPolicy ? { poolFaultPolicy: body.poolFaultPolicy } : {}),
+          dividendTerms: nextTerms,
+        },
+      };
+      await json(route, currentState);
+    });
+    await page.route('**' + tradeRequestWritePath('/api/exdiv-arb/bitget-koru/accounts/bitget'), async route => {
+      await json(route, currentState);
+    });
+    await page.route('**' + tradeRequestWritePath('/api/exdiv-arb/bitget-koru/accounts/okx/update'), async route => {
+      okxUpdatePosts.push(route.request().postDataJSON());
+      await json(route, currentState);
+    });
+    await page.route('**/api/exdiv-arb/bitget-koru/refresh', async route => {
+      await new Promise(resolve => { releaseRefresh = () => { resolve(); }; });
+      await json(route, currentState);
+    });
+    await page.route('**' + tradeRequestWritePath('/api/exdiv-arb/bitget-koru/stop'), async route => {
+      stopCalled += 1;
+      await json(route, { job: null, state: currentState });
+    });
     await page.route('**/api/exdiv-arb/bitget-koru/preview/open', route => json(route, {
       ok: true,
       action: 'open',
+      previewId: 'prv-open-001',
       requestDigest: 'digest0123456789abcdef',
-      previewId: 'prev-open-1',
+      expectedTermsRevision: currentState.config.dividendTerms.termsRevision,
+      expiresAt: now + 120_000,
       legs: [
-        { venue: 'bitget', symbol: 'KORUUSDT', side: 'buy', orderMode: 'post_only', qtyShares: 400, notionalUsd: 20_000, limitPrice: '49.800', estimatedFeeUsd: 4.0 },
-        { venue: 'binance', symbol: 'KORUUSDT', side: 'short', orderMode: 'ioc', qtyShares: 400, notionalUsd: 20_000, limitPrice: '49.790', estimatedFeeUsd: 10.0 },
-        { venue: 'bitget', symbol: 'SKHYNIXUSDT', side: 'short', orderMode: 'post_only', qtyShares: 105, notionalUsd: 15_000, limitPrice: '142.15', estimatedFeeUsd: 3.0 },
-        { venue: 'binance', symbol: 'SKHYNIXUSDT', side: 'long', orderMode: 'ioc', qtyShares: 105, notionalUsd: 15_000, limitPrice: '142.14', estimatedFeeUsd: 7.5 },
+        { venue: 'bitget', accountId: 'bitget-dedicated', uidMasked: 'bg***8821', symbol: 'KORUUSDT', side: 'buy', reduceOnly: false, orderType: 'post_only', shares: '400', limitPrice: '49.800', notionalUsd: 20_000, estimatedFeeUsd: 4.0, role: 'bk' },
+        { venue: 'binance', accountId: 'binance-dedicated', uidMasked: 'bn***4410', symbol: 'KORUUSDT', side: 'sell', reduceOnly: false, orderType: 'post_only', shares: '400', limitPrice: '49.790', notionalUsd: 20_000, estimatedFeeUsd: 0.0, role: 'ck' },
       ],
       totalKoruUsd: 20_000,
-      totalKoruShares: 400,
+      totalKoruShares: '400',
       totalHynixUsd: 30_000,
-      estimatedFeeUsd: 24.5,
-      projectedRisk: {
-        bitgetLagDropPct: 5.0,
-        preShockBufferPct: 20.5,
-        postShockBufferPct: 15.5,
-        minBitgetLagBufferPct: 7.5,
-        lagGuardStatus: 'ok',
-        lagGuardReason: '预演缓冲充足',
-      },
+      estimatedFeeUsd: 4.0,
+      projectedRisk: { ...currentState.risk, preShockBufferPct: 20.5, postShockBufferPct: 15.5, lagGuardStatus: 'ok', lagGuardReason: '预演缓冲充足' },
       warnings: ['除息前负资金费陷阱监测中，请复核对手所费率'],
       blockers: [],
       l084Exempt: false,
-      requiresTermsHash: 'terms99887766aabb',
+      requiresTermsHash: currentState.config.dividendTerms.confirmedTermsHash,
       generatedAt: now,
-      expiresAt: now + 60_000,
     }));
     await page.route('**/api/exdiv-arb/bitget-koru/preview/close', route => json(route, {
       ok: true,
       action: 'close',
+      previewId: 'prv-close-001',
       requestDigest: 'digestclose99887766',
-      previewId: 'prev-close-1',
+      expectedTermsRevision: currentState.config.dividendTerms.termsRevision,
+      expiresAt: now + 120_000,
       legs: [
-        { venue: 'bitget', symbol: 'KORUUSDT', side: 'sell', orderMode: 'post_only', reduceOnly: true, qtyShares: 2_400, notionalUsd: 120_000, limitPrice: '49.820', estimatedFeeUsd: 24.0 },
+        { venue: 'bitget', accountId: 'bitget-dedicated', uidMasked: 'bg***8821', symbol: 'KORUUSDT', side: 'sell', reduceOnly: true, orderType: 'post_only', shares: '2400', limitPrice: '49.820', notionalUsd: 120_000, estimatedFeeUsd: 24.0, role: 'bk' },
       ],
       totalKoruUsd: 120_000,
-      totalKoruShares: 2_400,
+      totalKoruShares: '2400',
       totalHynixUsd: 180_000,
-      estimatedFeeUsd: 48.0,
-      projectedRisk: null,
+      estimatedFeeUsd: 24.0,
+      projectedRisk: currentState.risk,
       warnings: [],
       blockers: [],
       l084Exempt: true,
       requiresTermsHash: null,
       generatedAt: now,
-      expiresAt: now + 60_000,
     }));
+    await page.route('**' + tradeRequestWritePath('/api/exdiv-arb/bitget-koru/open'), async route => {
+      const body = route.request().postDataJSON();
+      executePosts.push({ action: 'open', body });
+      if (nextExecuteError) {
+        const err = nextExecuteError;
+        nextExecuteError = null;
+        await json(route, err.body, err.status);
+        return;
+      }
+      await json(route, { job: null, state: currentState });
+    });
   };
 
   // === 1280×800 桌面验收 ===
   const desktop = await openPage(t, browser, site, viewport);
-  await setupRoutes(desktop);
+  await setupCommonRoutes(desktop);
   await desktop.goto(site.origin + '/#/exdiv-arb/bitget-koru');
   await desktop.locator('[data-testid="bitget-koru-tab"]').waitFor();
   await desktop.locator('[data-testid="bg-direction-guard"]').waitFor();
   await desktop.locator('[data-testid="bg-funding-trap-alert"]').waitFor();
   await desktop.locator('[data-testid="bg-l205-binance"]').waitFor();
   await desktop.locator('[data-testid="bg-external-positions-table"]').waitFor();
-
   await assertCleanLayout(desktop, 'desktop-1280');
 
-  // 1) 编辑派息快照时间 -> 自动清除确认勾选并切换为「条款变更需重确认」
+  // 1) 两步派息条款确认
   assert.equal(await desktop.locator('[data-testid="bg-terms-badge"]').textContent(), '已确认');
-  await desktop.locator('[data-testid="bg-terms-snapshot"]').fill('2026-12-29 09:00 UTC+8');
-  assert.equal(await desktop.locator('[data-testid="bg-terms-badge"]').textContent(), '条款变更需重确认');
+  await desktop.locator('[data-testid="bg-terms-snapshot"]').fill('2026-12-29 09:00');
+  assert.equal(await desktop.locator('[data-testid="bg-terms-badge"]').textContent(), '条款已改需先保存');
   assert.equal(await desktop.locator('[data-testid="bg-terms-confirm"]').isChecked(), false);
 
-  // 2) 交互式修改本金试算器
-  const beforeCalc = await desktop.locator('[data-testid="bg-calc-summary"]').textContent();
-  await desktop.locator('[data-testid="bg-calc-capital"]').fill('120000');
-  const afterCalc = await desktop.locator('[data-testid="bg-calc-summary"]').textContent();
-  assert.notEqual(beforeCalc, afterCalc, '调整试算总本金后配比与 ROI 摘要须即时更新');
+  await desktop.locator('[data-testid="bg-save-terms-btn"]').click();
+  await desktop.locator('[data-testid="bg-terms-badge"]').filter({ hasText: '待确认' }).waitFor();
+  assert.equal(configPosts.at(-1).expectedRevision, 3);
+  assert.equal(configPosts.at(-1).dividendTerms.confirmed, false);
+  assert.equal(configPosts.at(-1).dividendTerms.snapshotTimeUtc8, '2026-12-29 09:00');
 
-  // 3) 切换对手所 BN -> OKX
+  await desktop.locator('[data-testid="bg-terms-confirm"]').check();
+  await desktop.locator('[data-testid="bg-confirm-terms-btn"]').click();
+  await desktop.locator('[data-testid="bg-terms-badge"]').filter({ hasText: '已确认' }).waitFor();
+  assert.equal(configPosts.at(-1).expectedRevision, 4);
+  assert.equal(configPosts.at(-1).dividendTerms.confirmed, true);
+  assert.equal(configPosts.at(-1).expectedTermsHash, computeDividendTermsHash(currentState.config.dividendTerms));
+
+  // 2) 切换对手所与 OKX override 字段
   await desktop.locator('[data-testid="bg-switch-okx"]').click();
   await desktop.locator('[data-testid="bg-okx-pool-table"]').waitFor();
+  await desktop.locator('[data-testid="bg-okx-pool-table"]').getByRole('button', { name: '停用' }).click();
+  assert.equal(okxUpdatePosts.length, 1);
+  assert.equal(okxUpdatePosts[0].maxKoruSharesOverride, 50_000);
+  assert.equal(okxUpdatePosts[0].maxHynixUsdOverride, 200_000);
+  assert.equal('maxKoruShares' in okxUpdatePosts[0], false);
 
-  // 4) 触发开仓预览弹窗并校验条款摘要 & -5% 冲击预演
+  // 3) 预览→执行全参数绑定 + 409 preview_stale 提示渲染
+  allowExpectedHttpErrors = true;
   await desktop.locator('[data-testid="bg-preview-open-btn"]').click();
   await desktop.locator('[data-testid="bg-preview-open"]').waitFor();
   await desktop.locator('[data-testid="bg-preview-terms-open"]').waitFor();
   await desktop.locator('[data-testid="bg-preview-risk-open"]').waitFor();
 
-  // 5) 触发一键全平只减预览并校验 L084 豁免徽标
+  nextExecuteError = { status: 409, body: { code: 'preview_stale', error: 'preview_stale', message: 'preview expired' } };
+  await desktop.locator('[data-testid="bg-preview-open"]').getByRole('button', { name: /确认提交/ }).click();
+  await desktop.getByRole('dialog').getByRole('button', { name: '确认实盘提交' }).click();
+  await desktop.getByText(/预览已过期、参数漂移/).waitFor();
+  allowExpectedHttpErrors = false;
+  assert.equal(executePosts.length, 1);
+  assert.equal(executePosts[0].body.targetKoruUsd, 20_000);
+  assert.equal(executePosts[0].body.previewId, 'prv-open-001');
+  assert.equal(executePosts[0].body.requestDigest, 'digest0123456789abcdef');
+  assert.equal(executePosts[0].body.expectedTermsRevision, currentState.config.dividendTerms.termsRevision);
+  assert.equal(executePosts[0].body.expectedTermsHash, currentState.config.dividendTerms.confirmedTermsHash);
+
+  // 4) 一键全平只减预览（L084 豁免）
   await desktop.getByRole('button', { name: '一键全平预览' }).click();
   await desktop.locator('[data-testid="bg-preview-close"]').waitFor();
   await desktop.locator('[data-testid="bg-preview-l084-close"]').waitFor();
 
-  await assertCleanLayout(desktop, 'desktop-1280-after-interactions');
+  // 5) 凭据保存后清零
+  await desktop.locator('[data-testid="bg-account-bitget"] summary').click();
+  await desktop.locator('[data-testid="bg-cred-bitget-key"]').fill('bg_test_key_123456');
+  await desktop.locator('[data-testid="bg-cred-bitget-secret"]').fill('bg_test_secret_123456');
+  await desktop.locator('[data-testid="bg-cred-bitget-pass"]').fill('bg_test_pass_123456');
+  await desktop.locator('[data-testid="bg-cred-bitget-save"]').click();
+  await desktop.getByText(/本地密钥已清零/).waitFor();
+  assert.equal(await desktop.locator('[data-testid="bg-cred-bitget-key"]').inputValue(), '');
+  assert.equal(await desktop.locator('[data-testid="bg-cred-bitget-secret"]').inputValue(), '');
+  assert.equal(await desktop.locator('[data-testid="bg-cred-bitget-pass"]').inputValue(), '');
+
+  // 6) busy 期间 stop 急停仍可点击
+  await desktop.locator('[data-testid="bg-refresh-btn"]').click();
+  await desktop.locator('[data-testid="bg-refresh-btn"][disabled]').waitFor();
+  assert.equal(await desktop.locator('[data-testid="bg-stop-btn"]').isDisabled(), false, 'busy 期间急停按钮必须可点');
+  await desktop.locator('[data-testid="bg-stop-btn"]').click();
+  await desktop.getByText(/已发出停止续批指令/).waitFor();
+  assert.equal(stopCalled, 1);
+  if (releaseRefresh) releaseRefresh();
+  await desktop.locator('[data-testid="bg-refresh-btn"]:not([disabled])').waitFor();
+
+  // 7) 切页卸载清零凭据
+  await desktop.locator('[data-testid="bg-cred-bitget-key"]').fill('unsaved_key_999');
+  await desktop.locator('[data-testid="bg-cred-bitget-secret"]').fill('unsaved_secret_999');
+  await hash(desktop, '#/exdiv-arb');
+  await desktop.locator('[data-testid="bitget-koru-tab"]').waitFor({ state: 'detached' });
+  await hash(desktop, '#/exdiv-arb/bitget-koru');
+  await desktop.locator('[data-testid="bitget-koru-tab"]').waitFor();
+  await desktop.locator('[data-testid="bg-account-bitget"] summary').click();
+  assert.equal(await desktop.locator('[data-testid="bg-cred-bitget-key"]').inputValue(), '');
+  assert.equal(await desktop.locator('[data-testid="bg-cred-bitget-secret"]').inputValue(), '');
 
   // === 390×844 手机端验收 ===
   const phone = await openPage(t, browser, site, mobile);
-  await setupRoutes(phone);
+  await setupCommonRoutes(phone);
   await phone.goto(site.origin + '/#/exdiv-arb/bitget-koru');
   await phone.locator('[data-testid="bitget-koru-tab"]').waitFor();
   await phone.locator('[data-testid="bg-market-table"]').waitFor();
   await phone.locator('[data-testid="bg-okx-pool-table"]').waitFor();
   await assertCleanLayout(phone, 'mobile-390');
 
-  // 校验路由切换兼容性（旧 #/exdiv-arb/okx-koru 回退默认总览）
+  // 旧路由兼容回退
   await hash(phone, '#/exdiv-arb/okx-koru');
   await phone.locator('[data-testid="bitget-koru-tab"]').waitFor({ state: 'detached' });
-  assert.equal(await phone.locator('[data-testid="bitget-koru-tab"]').count(), 0);
 
-  assert.deepEqual(consoleErrors, [], '不得出现 console.error');
+  // === 503 degraded 错误提示渲染 ===
+  const degradedPage = await openPage(t, browser, site, viewport);
+  allowExpectedHttpErrors = true;
+  await setupCommonRoutes(degradedPage);
+  await degradedPage.unroute('**/api/exdiv-arb/bitget-koru/state');
+  await degradedPage.route('**/api/exdiv-arb/bitget-koru/state', route => json(route, {
+    code: 'exdiv_bitget_koru_degraded',
+    error: 'exdiv_bitget_koru_degraded',
+    message: '独立账本初始化失败',
+  }, 503));
+  await degradedPage.goto(site.origin + '/#/exdiv-arb/bitget-koru');
+  await degradedPage.getByText('Bitget 50× 四腿子引擎已降级').waitFor();
+  await degradedPage.getByText('独立账本初始化失败').waitFor();
+  allowExpectedHttpErrors = false;
+
+  assert.deepEqual(consoleErrors, [], '不得出现意外 console.error 或未预期 4xx/5xx');
 });

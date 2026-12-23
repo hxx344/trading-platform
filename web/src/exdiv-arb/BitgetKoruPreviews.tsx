@@ -1,5 +1,5 @@
 // Bitget 50× 跨所四腿预览确认卡片（开仓 / 平仓 / 调仓 / 残腿修复）。
-// 展示四腿明细、L084 减险豁免提示、-5% 冲击缓冲预演、派息条款绑定摘要、警告与阻断项；零内联样式。
+// 展示与 src/exdiv-arb/bitget-koru/types.ts 1:1 对齐的 previewId / expectedTermsRevision / legs[] 明细，零内联样式。
 import { CheckCircle2, ShieldAlert } from 'lucide-react';
 import { Callout } from '../StateViews.tsx';
 import { useCoarseNow } from '../use-live-resource.ts';
@@ -16,13 +16,11 @@ import type { LocalBitgetPreview } from './use-bitget-koru.ts';
 function legSideText(side: string): string {
   if (side === 'buy') return '买入';
   if (side === 'sell') return '卖出';
-  if (side === 'long') return '做多';
-  if (side === 'short') return '做空';
   return side;
 }
 
-function orderModeText(mode: string | undefined, reduceOnly?: boolean): string {
-  const base = mode === 'post_only' ? 'Post-Only Maker' : mode === 'ioc' ? 'IOC 限价' : mode === 'limit' ? '限价' : (mode ?? '限价');
+function orderTypeText(orderType: 'post_only' | 'ioc', reduceOnly: boolean): string {
+  const base = orderType === 'post_only' ? 'Post-Only Maker' : 'IOC 限价';
   return reduceOnly ? `${base} · 只减` : base;
 }
 
@@ -44,7 +42,7 @@ export function BitgetKoruPreviewCard({
   const expired = remainSec <= 0;
   const blocked = !preview.ok || preview.blockers.length > 0;
   const projected = preview.projectedRisk;
-  const lagStatus = projected?.lagGuardStatus;
+  const lagStatus = projected.lagGuardStatus;
 
   return (
     <section
@@ -64,32 +62,30 @@ export function BitgetKoruPreviewCard({
           ) : null}
           {preview.requiresTermsHash ? (
             <span className="exdiv-pill" data-testid={`bg-preview-terms-${preview.action}`}>
-              绑定条款摘要 {preview.requiresTermsHash.slice(0, 12)}
+              条款 v{preview.expectedTermsRevision} · {preview.requiresTermsHash.slice(0, 12)}
             </span>
           ) : null}
-          {lagStatus ? (
-            <span className={`exdiv-pill ${lagStatus === 'ok' ? 'ok' : lagStatus === 'warn' ? 'warn' : 'danger'}`}>
-              冲击后护栏：{LAG_GUARD_LABELS[lagStatus]}
-            </span>
-          ) : null}
+          <span className={`exdiv-pill ${lagStatus === 'ok' ? 'ok' : lagStatus === 'warn' ? 'warn' : 'danger'}`}>
+            冲击后护栏：{LAG_GUARD_LABELS[lagStatus]}
+          </span>
         </div>
       </div>
 
       <div className="exdiv-summary-strip">
+        <span>预览编号：{preview.previewId}</span>
         <span>KORU 总名义：{formatUsdAbs(preview.totalKoruUsd)}（{formatShares(preview.totalKoruShares)} 股）</span>
         <span>海力士总名义：{formatUsdAbs(preview.totalHynixUsd)}</span>
         <span>预估手续费：{formatUsdAbs(preview.estimatedFeeUsd)}</span>
         <span>请求摘要：{preview.requestDigest.slice(0, 14)}</span>
       </div>
 
-      {projected ? (
-        <div className="exdiv-summary-strip" data-testid={`bg-preview-risk-${preview.action}`}>
-          <span>预演冲击前缓冲：{formatPct(projected.preShockBufferPct)}</span>
-          <span>扣 -{projected.bitgetLagDropPct ?? 5}% 冲击后缓冲：{formatPct(projected.postShockBufferPct)}</span>
-          <span>最低安全线：{formatPct(projected.minBitgetLagBufferPct)}</span>
-          {projected.lagGuardReason ? <span>说明：{projected.lagGuardReason}</span> : null}
-        </div>
-      ) : null}
+      <div className="exdiv-summary-strip" data-testid={`bg-preview-risk-${preview.action}`}>
+        <span>预演冲击前缓冲：{formatPct(projected.preShockBufferPct)}</span>
+        <span>扣 -{projected.bitgetLagDropPct}% 冲击后缓冲：{formatPct(projected.postShockBufferPct)}</span>
+        <span>最低安全线：{formatPct(projected.minBitgetLagBufferPct)}</span>
+        {projected.reduceOnlyWindowActive ? <span>只减窗口：生效中</span> : null}
+        {projected.lagGuardReason ? <span>说明：{projected.lagGuardReason}</span> : null}
+      </div>
 
       <div className="exdiv-table-wrap">
         <table className="data exdiv-table exdiv-bg-preview-legs">
@@ -102,26 +98,26 @@ export function BitgetKoruPreviewCard({
               <th className="exdiv-bg-num">名义（USD）</th>
               <th className="exdiv-bg-num">参考限价</th>
               <th className="exdiv-bg-num">估算费用</th>
-              <th>备注 / UID</th>
+              <th>角色 / 账户 UID</th>
             </tr>
           </thead>
           <tbody>
             {preview.legs.map((leg, idx) => (
-              <tr key={`${leg.venue}-${leg.symbol}-${leg.side}-${idx}`}>
+              <tr key={`${leg.venue}-${leg.accountId}-${leg.symbol}-${leg.side}-${idx}`}>
                 <td>{leg.venue.toUpperCase()}</td>
                 <td className="exdiv-mono-strong">{leg.symbol}</td>
                 <td>
-                  <span className={`exdiv-tag ${leg.side === 'buy' || leg.side === 'long' ? 'ok' : 'warn'}`}>
+                  <span className={`exdiv-tag ${leg.side === 'buy' ? 'ok' : 'warn'}`}>
                     {legSideText(leg.side)}
                   </span>{' '}
-                  <span className="muted">{orderModeText(leg.orderMode, leg.reduceOnly)}</span>
+                  <span className="muted">{orderTypeText(leg.orderType, leg.reduceOnly)}</span>
                 </td>
-                <td className="exdiv-bg-num">{formatShares(leg.qtyShares)}</td>
+                <td className="exdiv-bg-num">{formatShares(leg.shares)}</td>
                 <td className="exdiv-bg-num">{formatUsdAbs(leg.notionalUsd)}</td>
                 <td className="exdiv-bg-num">{formatUsdPrice(leg.limitPrice)}</td>
                 <td className="exdiv-bg-num">{formatUsdAbs(leg.estimatedFeeUsd)}</td>
                 <td className="exdiv-mono-sub">
-                  {leg.uidMasked ? `${leg.uidMasked} ` : ''}{leg.note ?? '—'}
+                  {leg.role} · {leg.uidMasked ?? leg.accountId}
                 </td>
               </tr>
             ))}

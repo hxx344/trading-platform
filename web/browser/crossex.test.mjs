@@ -261,6 +261,16 @@ test('CrossEx 双腿价差走势跟随 KORU 空腿，一档采样、过期断线
   await chart.getByText('有效 71 / 168 小时').waitFor();
   await range('实时').click();
   assert.ok((await path('open')).split('M').length >= 3);
+  let withSpec = true;
+  await page.route('**/api/crossex/state?short=OKX*', async route => {
+    const body = await (await route.fetch()).json();
+    const quote = body.market.short;
+    quote.symbol = 'OKX_FUTURE_KORU_USDT';
+    quote.mark = withSpec ? '10.2' : '10.1';
+    quote.markAt = simulatedNow;
+    if (withSpec) quote.bookSpec = { native: 'KORU-USDT-SWAP', at: simulatedNow, value: '1' };
+    await route.fulfill({ json: body });
+  });
   await Promise.all([subscribed('OKX'), page.getByRole('button', { name: 'OKX', exact: true }).click()]);
   await chart.getByText('KORU · 多 Gate / 空 OKX', { exact: true }).waitFor();
   await page.locator('.cx-quote').getByText('OKX · 空').waitFor();
@@ -269,6 +279,16 @@ test('CrossEx 双腿价差走势跟随 KORU 空腿，一档采样、过期断线
   await range('30 天').click();
   await chart.getByText('有效 71 / 720 小时').waitFor();
   assert.equal(history.at(-1).pair.shortKey, 'okx:KORU-USDT-SWAP');
+  await range('USDT').click();
+  const count = history.length;
+  for (const present of [false, true]) {
+    withSpec = present;
+    await page.locator('.cx-header').getByRole('button', { name: '刷新' }).click();
+    await page.locator('.cx-quote').getByText(present ? /标记价 10\.2 / : /标记价 10\.1 /).waitFor();
+    assert.equal(await range('30 天').getAttribute('aria-pressed'), 'true');
+    assert.equal(await range('USDT').getAttribute('aria-pressed'), 'true');
+    assert.equal(history.length, count);
+  }
   assert.equal(orders.length, 0);
 });
 

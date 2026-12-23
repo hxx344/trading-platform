@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { PAIR_PRESETS, legacyKoruPair } from '../../src/crossex/pair.ts';
+import { displayBook } from '../src/crossex/use-crossex-books.ts';
 import { PRICE_HOUR_MS as hour, perpetualPriceIdentity } from '../../src/vendor/perpetual-price-history.ts';
 import { LIVE_WINDOW, hourlySpread, readSpreadHistory, recordSpread, spreadPair, spreadUnit, topSpread } from '../src/crossex/spread-series.ts';
 
@@ -58,7 +59,7 @@ test('异标的只按 A、B 原序显示每单位中间价差，不使用对冲�
 test('采样按源秒去重，缺腿、时差超限、任一腿倒序和长时间停顿留下缺口，保留窗口有界', () => {
   const add = (trail, x, y) => recordSpread(trail, x && { ...a, at: x }, y && { ...b, at: y }, false, false);
   const start = add(initial, 10000, 12000);
-  assert.equal(add(start, 11999, 12500), start);
+  assert.equal(add(start, 11999, 12500).rows, start.rows);
   for (const lost of [add(start, null, 12001), add(start, 10000, 12001), add(start, 13000, 11999)]) {
     assert.ok(lost.gap);
     assert.equal(lost.rows.length, 1);
@@ -69,6 +70,42 @@ test('采样按源秒去重，缺腿、时差超限、任一腿倒序和长时�
   assert.deepEqual(add(start, 18000, 18000).rows[1], { time: 15000 });
   const later = 12000 + LIVE_WINDOW;
   assert.equal(add(start, later, later).rows.length, 1);
+});
+
+test('同秒未落点的行情和单腿更新也阻止旧 REST 回填，恢复首点前保留断线', () => {
+  const add = (trail, x, y) => recordSpread(trail, x && { ...a, at: x }, y && { ...b, at: y }, false, false);
+  const start = add(initial, 10000, 10000);
+  const observed = add(start, 10900, 10900);
+  assert.equal(observed.rows, start.rows);
+  assert.equal(observed.gap, false);
+  for (const regressed of [add(observed, 11010, 10100), add(observed, 10100, 11010),
+    add(add(start, 10900, null), 10100, 11010), add(add(start, null, 10900), 11010, 10100)]) {
+    assert.equal(regressed.gap, true);
+    assert.equal(regressed.rows, start.rows);
+    const resumed = add(regressed, 11100, 11200);
+    assert.equal(resumed.gap, false);
+    assert.deepEqual(resumed.rows.map(p => p.open), [100, undefined, 100]);
+    assert.deepEqual(resumed.rows.map(p => p.time), [10000, 10600, 11200]);
+  }
+});
+
+test('图例跟随秒内最新报价，断流的旧 REST 不参与当前价差，单腿满 6 秒暂停', () => {
+  const start = recordSpread(initial, a, { ...b, at: 10000 }, false, false);
+  const left = { ...a, at: 10900 }, right = book(10900, '102', '103');
+  const next = recordSpread(start, left, right, false, false);
+  assert.equal(next.rows.length, 1);
+  assert.equal(next.rows[0].open, 100);
+  assert.equal(next.last.time, 10900);
+  assert.equal(next.last.open, 200);
+  const fallback = displayBook(null, { ...b, at: 10100, venue: 'BINANCE' }, 11200).book;
+  assert.equal(fallback.at, 10100);
+  const blocked = recordSpread(next, { ...a, at: 11200 }, fallback, false, false);
+  assert.equal(blocked.gap, true);
+  assert.equal(blocked.rows, next.rows);
+  const sample = now => recordSpread(next, displayBook(left, null, now).book, displayBook(right, null, now).book, false, false);
+  assert.equal(sample(16500).last.open, 200);
+  assert.equal(sample(16500).gap, false);
+  assert.equal(sample(16900).gap, true);
 });
 
 test('历史拒绝过期身份、倍率、计价币、错误场所、未来记录与缺腿，只按同一已收盘小时相减', () => {

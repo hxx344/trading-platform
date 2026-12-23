@@ -56,25 +56,24 @@ export function spreadUnit(p: SpreadPoint, unit: string): SpreadPoint {
   if (unit === 'bp' || p.first == null) return p;
   return p.open != null ? { ...p, open: p.openPrice, close: p.closePrice } : { ...p, difference: p.differencePrice ?? p.difference };
 }
-type Sample = SpreadPoint & { atA: number; atB: number };
-export type Trail = { rows: SpreadPoint[]; last?: Sample; gap: boolean };
+export type Trail = { rows: SpreadPoint[]; last?: SpreadPoint; gap: boolean; seenA?: number; seenB?: number };
 
 // 调用方先经 displayBook 核对规格、撤盘和时效。以两腿中较新的源时刻落点，
 // 每秒保留首个有效样本。只重绘页面、改变委托量或收到同一盘口时不增加样本。
-export function recordSpread(trail: Trail, a: Book | null, b: Book | null, reverse: boolean, raw: boolean): Trail {
+export function recordSpread(previous: Trail, a: Book | null, b: Book | null, reverse: boolean, raw: boolean): Trail {
+  // 同秒的后续帧、单腿更新也要推进各腿时钟，防止断流时回退到较旧的 REST 报价。
+  const seenA = Math.max(previous.seenA ?? 0, a?.at ?? 0);
+  const seenB = Math.max(previous.seenB ?? 0, b?.at ?? 0);
+  const trail = seenA === previous.seenA && seenB === previous.seenB ? previous : { ...previous, seenA, seenB };
   const { last, rows } = trail;
   const pause = () => trail.gap ? trail : { ...trail, gap: true };
-  if (!a || !b || Math.abs(a.at - b.at) > 2000) return pause();
+  if (!a || !b || a.at < seenA || b.at < seenB || Math.abs(a.at - b.at) > 2000) return pause();
   const time = Math.max(a.at, b.at);
-  if (last) {
-    if (a.at < last.atA || b.at < last.atB) return pause();
-  }
   const [first, second] = reverse ? [b, a] : [a, b];
   const bid = first.bids[0]?.[0], ask = first.asks[0]?.[0];
   const bid2 = second.bids[0]?.[0], ask2 = second.asks[0]?.[0];
   if (!bid || !ask || !bid2 || !ask2 || new Decimal(bid).gt(ask) || new Decimal(bid2).gt(ask2)) return pause();
-  if (last && Math.floor(time / 1000) === Math.floor(last.time / 1000)) return trail;
-  const point: Sample = { time, atA: a.at, atB: b.at };
+  const point: SpreadPoint = { time };
   if (raw) {
     const midA = new Decimal(bid).plus(ask).div(2), midB = new Decimal(bid2).plus(ask2).div(2);
     point.difference = midA.minus(midB).toNumber();
@@ -92,10 +91,13 @@ export function recordSpread(trail: Trail, a: Book | null, b: Book | null, rever
     point.firstBid = bid;
     point.secondAsk = ask2;
   }
+  // 图例跟随最近一次有效报价，不把该秒首个采样点继续当作当前行情。
+  if (last && Math.floor(time / 1000) === Math.floor(last.time / 1000)) return { ...trail, last: point };
   const next = rows.filter(row => row.time > time - LIVE_WINDOW);
-  if (last && next.length && (trail.gap || time - last.time >= 6000)) next.push({ time: (time + last.time) / 2 });
+  const drawn = next.at(-1);
+  if (drawn && (trail.gap || time - drawn.time >= 6000)) next.push({ time: (time + drawn.time) / 2 });
   next.push(point);
-  return { rows: next, last: point, gap: false };
+  return { rows: next, last: point, gap: false, seenA, seenB };
 }
 
 // 完整读取由监控服务按现行目录校验。这里再次核对两腿身份，绝不把别的

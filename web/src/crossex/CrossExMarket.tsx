@@ -127,6 +127,8 @@ export function Quotes({ market, pricing, now, short, feeBps, retired, preview, 
   const mainBooks = [market.gate, market.short].every(q => q.venue !== 'HYPERLIQUID' ||
     (q.bookSpec?.native === baseCoinOf(q.symbol ?? '') && q.bookSpec.at <= time + 1000 && time - q.bookSpec.at < 30_000));
   const trend = mainBooks ? spreadPair(selected) : null;
+  // 与盘口共用按合约记住的原生标识，暂缺规格时保留曲线，真正换约才重置。
+  const trendKey = JSON.stringify([pairKey(selected), restSpecs[symA]?.native, restSpecs[symB]?.native]);
   const cards = !switching && <div className="cx-two">
     <QuoteCard quote={market.gate} now={time} long={isLegacy || pair?.legA.side === 'LONG'} label={!isLegacy ? legATitle : undefined} />
     <QuoteCard quote={market.short} now={time} long={!isLegacy && pair?.legB.side === 'LONG'} label={!isLegacy ? legBTitle : undefined} />
@@ -183,7 +185,7 @@ export function Quotes({ market, pricing, now, short, feeBps, retired, preview, 
       {expired && <small className="cx-warn">本批试算快照已过期，等待状态刷新。</small>}
       {showRpiCol && <small className="muted">含 RPI 为完整盘口，已含普通量，仅供参考。CrossEx 实盘按普通盘复核。</small>}
     </div>
-    {trend && !retired && <CrossExSpreadChart key={JSON.stringify([pairKey(selected), market.gate.bookSpec?.native, market.short.bookSpec?.native])} pair={trend} a={gate.book} b={hedge.book}
+    {trend && !retired && <CrossExSpreadChart key={trendKey} pair={trend} a={gate.book} b={hedge.book}
       now={time} paused={switching || status === '已暂停'} onExpired={onExpired} />}
     {!marketOnly && cards}
     {showSpreadRows && <details className="cx-fees">

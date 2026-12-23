@@ -652,6 +652,12 @@ export function idleAdlCandidate(s: Ledger, autoResume: boolean) {
   return arm;
 }
 
+function coversKnownAdl(adl: AdlState, symbols: string[], createdAt: number, orders: AdlOrder[], from: number, to: number) {
+  const start = Math.max(from, createdAt);
+  return [...adl.seen, ...activeMergedEvents(adl)].every(old =>
+    old.created < start || old.created > to || !symbols.includes(old.symbol) || orders.some(o => sameOrder(o, old)));
+}
+
 /** Revalidate an idle grant without consuming or resetting an incident's restart budget. */
 export async function verifyIdleAdl(rt: Runtime, arm: AdlArm, guard: () => void,
   checkClose: (pair: PairConfig) => void): Promise<AdlArm> {
@@ -686,11 +692,10 @@ export async function verifyIdleAdl(rt: Runtime, arm: AdlArm, guard: () => void,
   };
   const relevant = (o: AdlOrder) => symbols.includes(o.symbol) && o.created >= job.createdAt;
   const seen = s.adl.seen.filter(relevant);
-  const expected = [...seen, ...activeMergedEvents(s.adl).filter(relevant)];
   const history = async (from: number, to: number) => {
     const orders = await api.adlOrders!(from, to);
     current();
-    if (expected.some(old => old.created >= from && old.created <= to && !orders.some(o => sameOrder(o, old)))) {
+    if (!coversKnownAdl(s.adl!, symbols, job.createdAt, orders, from, to)) {
       throw new IdleAdlHistoryError(true);
     }
     if (orders.some(o => relevant(o) && !seen.some(old => sameOrder(o, old)))) {
@@ -1718,10 +1723,11 @@ export function createAdlMonitor(rt: Runtime, interrupt: () => void, storageFail
         observe(list);
         // Bound catch-up work on long-lived positions without writing the
         // ledger every poll. Never skip an interval the read did not cover.
-        const adl = book.state.adl, idle = adl?.arm?.idle;
-        if (idle && !book.state.inBatch && book.state.job?.status !== 'running' && !book.state.rebalance?.pending &&
-            (!adl?.incident || adl.incident.status === 'done') &&
-            start - idle.checkedAt >= DAY / 2 && start - idle.checkedAt <= DAY) {
+        const { adl, job } = book.state, idle = adl?.arm?.idle;
+        if (adl && idle && job && !book.state.inBatch && job.status !== 'running' && !book.state.rebalance?.pending &&
+            (!adl.incident || adl.incident.status === 'done') &&
+            start - idle.checkedAt >= DAY / 2 && start - idle.checkedAt <= DAY &&
+            coversKnownAdl(adl, targets, job.createdAt, list, start - DAY, start)) {
           book.update(s => { s.adl!.arm!.idle!.checkedAt = start; });
         }
       }

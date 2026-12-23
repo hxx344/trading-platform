@@ -4927,6 +4927,34 @@ test('ADL 空闲重启逐窗口双向核对原号，缺单或异量停用，任�
   }
 });
 
+test('ADL 空闲监测只在本次历史包含窗口内全部已知原号时推进重启补查起点', async t => {
+  const day = 86_400_000;
+  for (const complete of [false, true]) {
+    const { f, hit, events } = await idleAdlFixture(t);
+    hit();
+    await f.service.pollAdl();
+    await f.tick();
+    assert.equal((await f.read()).adl?.incident?.status, 'done');
+    f.flags.now += day / 2;
+    const checkpoint = f.flags.now;
+    f.flags.adl.adlOrders = async () => complete ? events : [];
+    await f.service.pollAdl();
+    f.flags.now += day + 1000;
+    let start: number | undefined;
+    f.flags.adl.adlOrders = async from => { start ??= from; return []; };
+    f.restart();
+    await f.tick();
+    const a = (await f.read()).adl!;
+    assert.equal(a.enabled, complete);
+    if (complete) assert.equal(start, checkpoint);
+    else {
+      assert.ok(start !== undefined && start <= events[0]!.created);
+      assert.match(a.restartNote!, /原号缺失或不符/);
+    }
+    assert.equal(f.orders.length, 3);
+  }
+});
+
 test('ADL 空闲重启的历史截止不跨过末次回包，连续重启补查间隙成交并保留人工提示', async t => {
   for (const phase of ['arm', 'restore']) {
     const { f, a, config, events, alerts, snapshot } = await adlFixture(t, false);

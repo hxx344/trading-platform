@@ -442,6 +442,84 @@ test('Multicall3 部分失败隔离（L235/L093）：单追踪钱包失败仅自
   assert.equal(summary.combinedOverhangEstimateCap, null);
 });
 
+test('Upbit 盘口、成交与换汇时钟独立过期，失败后只接受更新的盘口', async () => {
+  await withTempDir('tp-upbit-clock-', async dir => {
+    let now = Date.UTC(2026, 11, 22, 12);
+    let bookAt: number | null = now - 500;
+    let tickerAt = now - 181_000;
+    let fxAt = now;
+    let failed = false;
+    const client = createCapYtClients({
+      now: () => now,
+      fetchImpl: async url => {
+        if (String(url) === CAP_YT_URLS.upbitTickerUrl) return Response.json([
+          { market: 'KRW-CAP', trade_price: 135, timestamp: tickerAt, acc_trade_volume_24h: 500_000 },
+          { market: 'KRW-USDT', trade_price: 1475, timestamp: fxAt },
+        ]);
+        assert.equal(String(url), CAP_YT_URLS.upbitOrderbookUrl);
+        return Response.json([{ market: 'KRW-CAP', timestamp: bookAt, orderbook_units: [
+          { bid_price: 134, bid_size: 600, ask_price: 136, ask_size: 700 },
+        ] }]);
+      },
+    });
+    const unavailable = async (): Promise<never> => { throw new Error('其他来源离线'); };
+    const feed = createCapYtFeed({
+      dir, now: () => now, refreshCooldownMs: 0,
+      clients: {
+        fetchOnchainYt: unavailable, fetchCapCampaign: unavailable, fetchCapAccount: unavailable,
+        fetchCapTimeseries: unavailable, fetchPendleMarket: unavailable,
+        async fetchCapPriceAndFunding() {
+          return { capPriceUsd: 0.09, capPriceAt: now, capPriceSource: 'Gate', funding: [], errors: [] };
+        },
+        async fetchUpbitCapMarket() {
+          if (failed) throw new Error('Upbit 采样失败');
+          return client.fetchUpbitCapMarket!();
+        },
+      },
+    });
+    const refresh = async () => (await feed.refreshNow()).snapshot;
+    try {
+      const fresh = await refresh();
+      assert.equal(fresh.sources.upbit?.at, bookAt);
+      assert.equal(fresh.sources.upbit?.ok, true);
+      assert.equal(fresh.dump!.upbit.priceKrw, null);
+      assert.equal(fresh.dump!.upbit.volume24hCap, null);
+      assert.equal(fresh.dump!.upbit.premiumPct, null);
+      assert.ok(fresh.dump!.upbit.bid2Usd! > 0);
+      now += 10_000;
+      tickerAt = now;
+      fxAt = now - 181_000;
+      bookAt = now - 200;
+      const noFx = await refresh();
+      assert.equal(noFx.dump!.upbit.ok, true);
+      assert.equal(noFx.dump!.upbit.priceKrw, 135);
+      assert.equal(noFx.dump!.upbit.bid2Cap, 600);
+      assert.equal(noFx.dump!.upbit.bid2Usd, null);
+      assert.equal(noFx.dump!.upbit.premiumPct, null);
+      const last = bookAt;
+      failed = true;
+      assert.match((await refresh()).sources.upbit!.error!, /失败/);
+      failed = false;
+      fxAt = now;
+      for (const bad of [last, last - 1, now - 181_000, now + 61_000, null]) {
+        bookAt = bad;
+        const stale = await refresh();
+        assert.equal(stale.sources.upbit?.ok, false);
+        assert.equal(stale.sources.upbit?.at, last);
+        assert.equal(stale.dump!.upbit.bid2Usd, null);
+        assert.match(stale.sources.upbit!.error!, bad === null || bad > now ? /时间缺失或异常/ : bad < now - 180_000 ? /过期/ : /未推进/);
+      }
+      bookAt = now;
+      const recovered = await refresh();
+      assert.equal(recovered.sources.upbit?.ok, true);
+      assert.ok(recovered.dump!.upbit.premiumPct! > 0);
+      assert.ok(recovered.dump!.upbit.bid2Usd! > 0);
+      bookAt -= 1000;
+      assert.equal((await refresh()).sources.upbit?.ok, false, '健康时也不接受回退的盘口');
+    } finally { feed.close(); }
+  });
+});
+
 test('fetchUpbitCapMarket 覆盖 HTTP 400 档位回退、429 Retry-After 退避与 451 15m 冷却', async () => {
   // 1) HTTP 400 回退到不带 count=30 的默认盘口 URL
   const seenUrls: string[] = [];

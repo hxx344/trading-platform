@@ -1,6 +1,6 @@
 import { parseSymbolInfo, type ParsedSymbol } from '../../../src/crossex/pair.ts';
 import type { CatalogResponse, PairConfig } from '../../../src/crossex/types.ts';
-import { entryIdentity } from './entry-identity.ts';
+import { entryIdentity } from '../../../src/crossex/entry-identity.ts';
 
 // URL 只是合约选择。只从在售目录恢复同标的两腿，方向和数量比例固定。
 export function entrySymbols(contracts: string): [ParsedSymbol, ParsedSymbol] | null {

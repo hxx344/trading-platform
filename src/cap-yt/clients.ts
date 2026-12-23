@@ -1759,8 +1759,15 @@ export function createCapYtClients(options: CapYtClientsOptions = {}): CapYtClie
         throw new Error('Upbit 盘口档位为空');
       }
 
-      const rawTs = toPos(capTicker.timestamp) ?? (isRecord(capBook) ? toPos(capBook.timestamp) : null);
-      const exchangeTimestamp = rawTs !== null && rawTs <= fetchedAt + MAX_FUTURE_MS ? rawTs : null;
+      // A quiet ticker can lag a moving book. Each clock only dates its own fields.
+      const receivedAt = now();
+      const sourceTime = (value: unknown) => {
+        const ts = toPos(value);
+        return ts !== null && Number.isSafeInteger(ts) && ts <= receivedAt + 5_000 ? ts : null;
+      };
+      const exchangeTimestamp = isRecord(capBook) ? sourceTime(capBook.timestamp) : null;
+      const tickerAt = sourceTime(capTicker.timestamp);
+      const fxAt = sourceTime(usdtTicker.timestamp);
       const changeRate = toFinite(capTicker.signed_change_rate);
       const change24hPct = changeRate !== null ? changeRate * 100 : null;
       const volume24hCap = toNonNeg(capTicker.acc_trade_volume_24h);
@@ -1770,6 +1777,8 @@ export function createCapYtClients(options: CapYtClientsOptions = {}): CapYtClie
       return {
         fetchedAt,
         exchangeTimestamp,
+        tickerAt: tickerAt === null ? null : Math.min(tickerAt, fetchedAt),
+        fxAt: fxAt === null ? null : Math.min(fxAt, fetchedAt),
         krwUsdt,
         priceKrw,
         change24hPct,

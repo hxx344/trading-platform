@@ -4,6 +4,7 @@ import { CAP_YT_CAMPAIGN, CAP_YT_CONTRACTS, isCapPerpSymbol, shortHex } from './
 import {
   CAP_DUMP_UPBIT_MAX_AGE_MS,
   expireDumpMonitorAt,
+  type CapDumpUpbitMarketView,
   type CapYtDumpMonitorView,
 } from './dump-model.ts';
 import type { HubPositions } from '../asset/positions-types.ts';
@@ -30,6 +31,21 @@ export const CAP_YT_POSITIONS_MAX_AGE_MS = POSITIONS_STALE_MS - 1;
 
 export function capYtFreshAt(at: number | null | undefined, now: number, maxAgeMs: number): at is number {
   return typeof at === 'number' && Number.isFinite(at) && at > 0 && at <= now && now - at <= maxAgeMs;
+}
+
+/** 旧快照没有分项时间，沿用其盘口有效期。新采样缺少时钟时撤下对应估值。 */
+export function upbitTickersAt(view: CapDumpUpbitMarketView, at: number, staleAfterMs: number) {
+  if (!view.ok) return view;
+  const maxAge = Math.min(staleAfterMs, CAP_DUMP_UPBIT_MAX_AGE_MS);
+  const ticker = view.tickerAt === undefined || capYtFreshAt(view.tickerAt, at, maxAge);
+  const fx = view.fxAt === undefined || capYtFreshAt(view.fxAt, at, maxAge);
+  if (ticker && fx) return view;
+  return {
+    ...view,
+    ...(!ticker ? { priceKrw: null, change24hPct: null, volume24hCap: null } : {}),
+    ...(!fx ? { krwUsdt: null, bid2Usd: null, bid5Usd: null, ask2Usd: null, ask5Usd: null } : {}),
+    priceUsd: null, premiumPct: null, volume24hUsd: null,
+  };
 }
 
 type CollectedSources = Omit<CapYtSnapshotView['sources'], 'morpho' | 'positions' | 'funding' | 'upbit'>

@@ -1,7 +1,7 @@
 // Cap Pendle YT-stcUSD 监控页的纯解析、格式化、校验与 SvgPlot 序列构造（无 DOM 依赖，供单元测试直引）。
 import { CAP_YT_CAMPAIGN } from '../../../src/cap-yt/contracts.ts';
 import { expireDumpMonitorAt } from '../../../src/cap-yt/dump-model.ts';
-import { capYtSourcesAt, capYtVenueAt, type CapYtFundingVenueView, type CapYtHistoryPoint, type CapYtHistoryRange, type CapYtHistoryView, type CapYtSnapshotView } from '../../../src/cap-yt/model.ts';
+import { capYtSourcesAt, capYtVenueAt, upbitTickersAt, type CapYtFundingVenueView, type CapYtHistoryPoint, type CapYtHistoryRange, type CapYtHistoryView, type CapYtSnapshotView } from '../../../src/cap-yt/model.ts';
 import { niceAxis } from '../svg-plot-geometry.ts';
 
 export const CAP_YT_SNAPSHOT_PATH = '/api/cap-yt';
@@ -135,8 +135,11 @@ export function capYtDisplayAt(data: CapYtSnapshotView, at: number) {
     data.dump.inventory.coreReadCount > 0
     || data.dump.wallets.some(w => w.capBalance !== null || w.ethBalance !== null)
   );
+  const upbit = data.dump && upbitTickersAt(data.dump.upbit, at, data.staleAfterMs);
+  const dump = data.dump && upbit && upbit !== data.dump.upbit ? { ...data.dump, upbit } : data.dump;
   const dumpNeedsExpire = data.dump !== undefined && (
-    (data.dump.upbit.ok && !upbitOk)
+    dump !== data.dump
+    || (data.dump.upbit.ok && !upbitOk)
     || (!rpcOk && dumpHasOnchainWallets)
     || !dumpPriceOk
     || origDumpRefPriceUsd !== dumpRefPriceUsd
@@ -145,7 +148,7 @@ export function capYtDisplayAt(data: CapYtSnapshotView, at: number) {
   if (priceOk && !pendleExpired && !dumpNeedsExpire && rpcOk && !expiredClaims) return { ...data, settlement, sources, funding };
   const nextDump = data.dump !== undefined
     ? (dumpNeedsExpire
-        ? expireDumpMonitorAt(data.dump, upbitOk, dumpPriceOk, dumpRefPriceUsd, dumpRefPriceSource, rpcOk)
+        ? expireDumpMonitorAt(dump, upbitOk, dumpPriceOk, dumpRefPriceUsd, dumpRefPriceSource, rpcOk)
         : data.dump)
     : undefined;
   const positions = priceOk

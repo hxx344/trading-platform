@@ -173,7 +173,10 @@ export interface CapDumpFlowEventView {
 
 export interface CapDumpUpbitMarketInput {
   fetchedAt: number;
+  /** KRW-CAP order book clock, independent of the two tickers. */
   exchangeTimestamp: number | null;
+  tickerAt?: number | null;
+  fxAt?: number | null;
   krwUsdt: number | null;
   priceKrw: number | null;
   change24hPct: number | null;
@@ -190,7 +193,10 @@ export interface CapDumpUpbitMarketInput {
 export interface CapDumpUpbitMarketView {
   ok: boolean;
   fetchedAt: number | null;
+  /** KRW-CAP order book clock, independent of the two tickers. */
   exchangeTimestamp: number | null;
+  tickerAt?: number | null;
+  fxAt?: number | null;
   krwUsdt: number | null;
   priceKrw: number | null;
   priceUsd: number | null;
@@ -421,6 +427,8 @@ export function buildUpbitMarketView(params: {
     ok: true,
     fetchedAt: raw.fetchedAt,
     exchangeTimestamp: raw.exchangeTimestamp,
+    tickerAt: raw.tickerAt,
+    fxAt: raw.fxAt,
     krwUsdt: roundD(krwUsdt, 2),
     priceKrw: roundD(priceKrw, 4),
     priceUsd: roundD(priceUsd, 5),

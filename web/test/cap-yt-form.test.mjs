@@ -642,6 +642,20 @@ test('capYtDisplayAt 与 summarizeCapYtFundingOi 按独立 openInterestAt 淘汰
       },
     },
   };
+  const separateClocks = (tickerAt, fxAt) => capYtDisplayAt({
+    ...dumpSnap, dump: { ...dumpSnap.dump, upbit: { ...dumpSnap.dump.upbit, tickerAt, fxAt } },
+  }, t0 + 1).dump.upbit;
+  const quiet = separateClocks(t0 - 180_000, t0);
+  assert.equal(quiet.ok, true);
+  assert.equal(quiet.priceKrw, null);
+  assert.equal(quiet.premiumPct, null);
+  assert.equal(quiet.bid2Usd, 125_000);
+  const noFx = separateClocks(t0, t0 - 180_000);
+  assert.equal(noFx.priceKrw, 124);
+  assert.equal(noFx.priceUsd, null);
+  assert.equal(noFx.ask2Usd, null);
+  assert.equal(noFx.premiumPct, null);
+  assert.equal(noFx.bid2Cap, 1_500_000);
   const dumpExpired = capYtDisplayAt(dumpSnap, t0 + 180_001);
   assert.equal(dumpExpired.sources.upbit.ok, false);
   assert.equal(dumpExpired.sources.rpc.ok, false);

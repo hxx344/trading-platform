@@ -1,6 +1,7 @@
-import { isTradingVenue, type Venue } from '../../../src/crossex/types.ts';
-import { isNativeBase, isVenueExcludedTicker, verifiedEquityBase } from '../../../src/live/native-symbols.ts';
-import { canonicalBase } from '../../../src/vendor/asset-identity.mjs';
+import { isTradingVenue, type Venue } from './types.ts';
+import { isNativeBase, isVenueExcludedTicker, verifiedEquityBase } from '../live/native-symbols.ts';
+import type { PerpetualQuote } from '../vendor/perpetual-stream.mjs';
+import { canonicalBase } from '../vendor/asset-identity.mjs';
 
 // 监控行与收藏的链接按同一规则还原交易所合约，避免将同名异物当作等量双腿。
 export function entryIdentity(venue: Venue, base: string, quote: string) {
@@ -28,4 +29,20 @@ export function entryIdentity(venue: Venue, base: string, quote: string) {
 // 监控没有交易限额数据。当前 HL 目录缺少单笔上限，价差入口只提供主盘行情。
 export function entryMarketOnly(venue: Venue) {
   return venue === 'HYPERLIQUID' || !isTradingVenue(venue);
+}
+
+export function crossExContract(leg: PerpetualQuote, base: string, venue: Venue): string | null {
+  const quote = leg.quoteCurrency;
+  const settle = venue === 'HYPERLIQUID' ? 'USDC' : quote;
+  const kraken = venue === 'KRAKEN';
+  if ((venue === 'HYPERLIQUID' && (leg.settlementCurrency !== 'USDC' || quote !== (['HYPE', 'PURR'].includes(base) ? 'USDC' : 'USDT')))
+    || (leg.settlementCurrency !== undefined && leg.settlementCurrency !== settle)
+    || (leg.counterCurrency !== undefined && leg.counterCurrency !== settle)
+    || (leg.collateralCurrency !== undefined && leg.collateralCurrency !== (kraken ? 'MULTI' : settle))
+    || (leg.rawBase !== undefined && (kraken ? canonicalBase(leg.exchange, leg.rawBase) : leg.rawBase) !== base)) return null;
+  const identity = entryIdentity(venue, base, settle);
+  if (!identity || leg.symbol !== identity.native) return null;
+  const { equity } = identity;
+  if (leg.assetClass === 'equity' ? equity !== base : leg.assetClass !== 'crypto' || equity !== null) return null;
+  return venue + '_FUTURE_' + base + '_' + settle;
 }

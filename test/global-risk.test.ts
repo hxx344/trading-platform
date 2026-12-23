@@ -6,6 +6,7 @@ import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { test } from 'node:test';
 import { createPositionsService } from '../src/asset/positions-service.ts';
+import type { PerpetualQuote } from '../src/vendor/perpetual-stream.mjs';
 import type { Quote } from '../src/crossex/market.ts';
 import { PAIR_PRESETS } from '../src/crossex/pair.ts';
 import type { Order, PairConfig } from '../src/crossex/types.ts';
@@ -1552,6 +1553,10 @@ async function openRiskPair(t: import('node:test').TestContext, pair: PairConfig
       async account() {
         return {
           uid: '1001', at: clock, positions: { GATE: '0', BINANCE: sameVenue ? positions[a]! : '0', OKX: '0' },
+          positionDetailsBySymbol: {
+            [a]: { qty: '2000', markPrice: price(a) },
+            [b]: { qty: positions[b]!, markPrice: price(b) },
+          },
           positionsBySymbol: { ...positions }, leverage: { GATE: '20', BINANCE: '20', OKX: '20' },
           leverageBySymbol: { [a]: '20', [b]: '20' }, risks: {}, assetPrices: { USDT: '1' },
           openOrders: [], available: '400000', equity: '500000', initialMargin: '0', maintenanceMargin: '0',
@@ -1573,7 +1578,8 @@ async function openRiskPair(t: import('node:test').TestContext, pair: PairConfig
     }),
   });
   let svc = open();
-  const cockpit = openCockpit({ dir: tmp.dir, log() {}, now: () => clock, crossEx: () => svc });
+  let quotes: PerpetualQuote[] = [];
+  const cockpit = openCockpit({ dir: tmp.dir, log() {}, now: () => clock, crossEx: () => svc, perpetualQuotes: () => quotes });
   t.after(() => { cockpit.close(); svc.close(); tmp.cleanup(); });
   await svc.command('setup', {
     requestId: 'risk-setup', confirm: true, bindingVersion: (await svc.state('BINANCE')).bindingVersion,
@@ -1590,12 +1596,87 @@ async function openRiskPair(t: import('node:test').TestContext, pair: PairConfig
   const control = (action: string) => svc.command('control', { action, jobId, requestId: 'risk-' + action, confirm: true }, 'tester');
   return {
     state: () => svc.readonlyState(),
+    advance(ms: number) { clock += ms; return clock; },
+    setQuotes(rows: PerpetualQuote[]) { quotes = rows; },
+    refreshAccount: () => svc.state('BINANCE', 'tester', { pair, history: false }),
     overview() { clock += 1100; return cockpit.views.overview(new AbortController().signal); },
     stop: () => control('stop'),
     async restart() { svc.close(); svc = open(); await svc.state('BINANCE', 'tester', { pair }); },
     async handoff() { positions[a] = positions[b] = '0'; clock += 11_000; await control('handoff'); },
   };
 }
+
+function riskQuote(exchange: string, symbol: string, at: number, extra: Partial<PerpetualQuote> = {}): PerpetualQuote {
+  return {
+    exchange, symbol, base: 'BTC', rawBase: 'BTC', multiplier: 1, assetClass: 'crypto', identitySource: 'fixture',
+    quoteCurrency: 'USDT', settlementCurrency: 'USDT', bid: null, ask: null, last: null, mark: 100,
+    markAt: at, receivedAt: at, sourceTime: at, transport: 'ws', fundingRate: null, fundingIntervalHours: null,
+    nextFundingAt: null, ...extra,
+  };
+}
+
+test('驾驶舱独立打开时从后台行情补价，订单过期后也可复用账户单价，过期或错约不补', async t => {
+  const ctx = await openRiskPair(t, btcRiskPair);
+  const now = ctx.advance(31 * 60_000);
+  const missing = await ctx.overview();
+  assert.match(missing.risk.dataQuality.note!, /GATE_FUTURE_BTC_USDT/);
+  assert.match(missing.risk.dataQuality.note!, /BINANCE_FUTURE_BTC_USDT/);
+  const gate = riskQuote('gate', 'BTC_USDT', now);
+  const bn = riskQuote('binance', 'BTCUSDT', now, { mark: null, bid: 101, ask: 103, bidAskAt: now });
+  ctx.setQuotes([gate, bn]);
+  const priced = (await ctx.overview()).risk;
+  assert.equal(priced.totalGrossNotionalUsd, 2020);
+  assert.equal(priced.totalNetDeltaUsd, -20);
+  assert.equal(priced.dataQuality.partial, false);
+  for (const bad of [
+    { ...bn, bidAskAt: now - 31_000 }, { ...bn, bidAskAt: now + 60_000 }, { ...bn, bid: 104 },
+    { ...bn, multiplier: 1000 }, { ...bn, symbol: 'BTCUSDC' }, { ...bn, rawBase: 'OTHER' },
+    { ...bn, settlementCurrency: 'USDC' }, { ...bn, contractKind: 'quanto' as const },
+  ]) {
+    ctx.setQuotes([gate, bad]);
+    const view = await ctx.overview();
+    assert.equal(view.risk.totalGrossNotionalUsd, 1000);
+    assert.match(view.risk.dataQuality.note!, /BINANCE_FUTURE_BTC_USDT/);
+    assert.doesNotMatch(view.risk.dataQuality.note!, /GATE_FUTURE/);
+  }
+  ctx.advance(31_000);
+  assert.equal((await ctx.overview()).risk.totalGrossNotionalUsd, 0);
+  await ctx.refreshAccount();
+  const cached = await ctx.overview();
+  assert.equal(cached.risk.totalGrossNotionalUsd, 2020, '只用归属数量，不能计入账户全部 2000 股');
+  assert.equal(cached.risk.dataQuality.partial, false);
+  assert.doesNotMatch(JSON.stringify(cached), /positionDetails|bindingFingerprint|accountUid/);
+  ctx.advance(90_001);
+  assert.equal((await ctx.overview()).risk.totalGrossNotionalUsd, 0);
+});
+
+test('同标的等量配平缺价只预警，独立策略风险和真实残腿仍高危', async () => {
+  const quote = riskQuote('gate', 'KORU_USDT', riskNow, { base: 'EQUITY:KORU', rawBase: 'KORU', assetClass: 'equity', mark: 50 });
+  const overview = (short: string, other = 0, full = false) => collectGlobalRiskOverview({
+    now: () => riskNow,
+    crossExState: () => ({ owned: { GATE: '2500', BINANCE: short }, job: { status: 'completed' } }),
+    perpetualQuotes: () => full ? [quote, { ...quote, exchange: 'binance', symbol: 'KORUUSDT' }] : [quote],
+    asset: !other ? null : {
+      ledger: async () => ({ imported: false }), dailyChanges: async () => null,
+      cachedPositions: async () => ({ exchanges: [{ id: 'okx', accounts: [{ configured: true, scopes: [{
+        status: 'live', fetchedAt: new Date(riskNow).toISOString(), positions: [
+          { symbol: 'KORU', side: 'short', notional: other },
+        ],
+      }] }] }] }),
+    },
+  });
+  const partial = await overview('-2500');
+  assert.equal(partial.overallLevel, 'warn');
+  assert.equal(partial.risk.totalGrossNotionalUsd, 125_000);
+  assert.equal(partial.risk.symbolExposures[0]!.level, 'warn');
+  assert.equal(partial.risk.symbolExposures[0]!.partial, true);
+  assert.equal((await overview('-2500', 125_000)).risk.symbolExposures[0]!.level, 'danger');
+  assert.equal((await overview('-2100')).overallLevel, 'danger');
+  const complete = await overview('-2500', 0, true);
+  assert.equal(complete.overallLevel, 'normal');
+  assert.equal(complete.risk.totalNetDeltaUsd, 0);
+  assert.equal(complete.risk.totalGrossNotionalUsd, 250_000);
+});
 
 test('#261 CrossEx 同 Binance 组合通过实际 readonlyState 接线按完整合约及时间选价', async t => {
   const pair = PAIR_PRESETS.find(p => p.id === 'bn-koru-bn-ewy-3x')!;
@@ -1701,6 +1782,7 @@ test('#261/#262 总览按报价币折算，精确判断停止后的配比、方�
   }
   for (const view of [await overview('-20', riskNow), await overview('-20', riskNow - 31 * 60_000, '1')]) {
     assert.equal(view.risk.totalGrossNotionalUsd, 1000);
+    assert.match(view.risk.dataQuality.note!, /USDC 换算价缺失/);
     assert.ok(view.risk.dataQuality.missingSources.includes('CrossEx 持仓参考价'));
   }
 });

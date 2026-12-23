@@ -1,29 +1,11 @@
 // 借鉴工作台 7745181 modules/monitor/lib/crossex-import.ts。只传两份合约代码，不传委托参数。
 import { isMarketSupportedVenue, type Venue } from '../../../src/crossex/types.ts';
-import { entryIdentity, entryMarketOnly } from '../crossex/entry-identity.ts';
-import { canonicalBase } from '../../../src/vendor/asset-identity.mjs';
+import { crossExContract, entryMarketOnly } from '../../../src/crossex/entry-identity.ts';
 import { normalizedFunding8h, quoteIsFresh, quotePrice, type PerpetualSpread } from '../../../src/vendor/perpetual-spreads.ts';
-import type { PerpetualQuote } from '../../../src/vendor/perpetual-types.ts';
 import type { NativeSpreadImportOptions } from '../native-spread/native-spread-form.ts';
 
 type Options = Omit<NativeSpreadImportOptions, 'connected'>;
 type Result = { href: string; reason: null; marketOnly: boolean } | { href: null; reason: string; marketOnly: false };
-
-function contract(leg: PerpetualQuote, base: string, venue: Venue): string | null {
-  const quote = leg.quoteCurrency;
-  const settle = venue === 'HYPERLIQUID' ? 'USDC' : quote;
-  const kraken = venue === 'KRAKEN';
-  if ((venue === 'HYPERLIQUID' && (leg.settlementCurrency !== 'USDC' || quote !== (['HYPE', 'PURR'].includes(base) ? 'USDC' : 'USDT')))
-    || (leg.settlementCurrency !== undefined && leg.settlementCurrency !== settle)
-    || (leg.counterCurrency !== undefined && leg.counterCurrency !== settle)
-    || (leg.collateralCurrency !== undefined && leg.collateralCurrency !== (kraken ? 'MULTI' : settle))
-    || (leg.rawBase !== undefined && (kraken ? canonicalBase(leg.exchange, leg.rawBase) : leg.rawBase) !== base)) return null;
-  const identity = entryIdentity(venue, base, settle);
-  if (!identity || leg.symbol !== identity.native) return null;
-  const { equity } = identity;
-  if (leg.assetClass === 'equity' ? equity !== base : leg.assetClass !== 'crypto' || equity !== null) return null;
-  return venue + '_FUTURE_' + base + '_' + settle;
-}
 
 export function prepareCrossExImport(row: Pick<PerpetualSpread, 'base' | 'long' | 'short'>, options: Options): Result {
   const unavailable = (reason: string): Result => ({ href: null, reason, marketOnly: false });
@@ -39,7 +21,7 @@ export function prepareCrossExImport(row: Pick<PerpetualSpread, 'base' | 'long' 
     if (!isMarketSupportedVenue(venue) || venue.toLowerCase() !== leg.exchange) return unavailable(side + '场所未接入');
     if (leg.multiplier !== 1 || leg.contractKind === 'quanto' || leg.comparable === false || !leg.identitySource?.trim()) return unavailable(side + '非已核对的等量合约');
     if (leg.delisting || (leg.delistingAt ?? 0) > 0) return unavailable(side + '已公告下架');
-    const symbol = contract(leg, base, venue);
+    const symbol = crossExContract(leg, base, venue);
     if (!symbol) return unavailable(side + '合约不匹配');
     const sourceAt = options.priceMode === 'book' ? leg.bidAskAt : leg.markAt;
     if ((sourceAt ?? 0) > options.now + 5000 || !quoteIsFresh(leg, options.priceMode, options.now, options.staleAfterMs)

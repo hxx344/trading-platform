@@ -3,7 +3,7 @@ import type { Book } from '../../../src/crossex/market.ts';
 import { parseSymbolInfo } from '../../../src/crossex/pair.ts';
 import type { PairConfig } from '../../../src/crossex/types.ts';
 import { PRICE_HOUR_MS, validatePerpetualPriceHistory, type PriceHistoryDays } from '../../../src/vendor/perpetual-price-history.ts';
-import { entryIdentity } from './entry-identity.ts';
+import { entryIdentity } from '../../../src/crossex/entry-identity.ts';
 
 export const LIVE_WINDOW = 15 * 60_000;
 

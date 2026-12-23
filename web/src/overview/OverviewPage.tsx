@@ -170,6 +170,7 @@ export function OverviewPage({ onExpired, onOpenKillSwitch, refreshNonce = 0 }: 
   }
 
   const { asset, strategySummary, strategies, risk, alerts, killSwitch } = data;
+  const missingCrossExPrice = risk.dataQuality.missingSources.includes('CrossEx 持仓参考价');
   const effectiveL205View = l205!;
   const dailyTone = asset.dailyChangeUsd === null ? '' : asset.dailyChangeUsd > 0 ? 'up' : asset.dailyChangeUsd < 0 ? 'down' : '';
   const previous = status !== 'ready' || !!res.cached;
@@ -284,9 +285,9 @@ export function OverviewPage({ onExpired, onOpenKillSwitch, refreshNonce = 0 }: 
             <span className="ov-kpi-head-label"><Scale size={14} aria-hidden="true" />跨策略总敞口与净 Delta</span>
             <span className={`ov-pill ${risk.level}`}>{RISK_LEVEL_LABELS[risk.level]}</span>
           </div>
-          <div className="ov-kpi-value">{formatUsd(risk.totalGrossNotionalUsd)}</div>
+          <div className="ov-kpi-value">{missingCrossExPrice && !risk.symbolExposures.length ? '待估价' : formatUsd(risk.totalGrossNotionalUsd)}</div>
           <div className="ov-kpi-meta">
-            <span>净 Delta {formatSignedDelta(risk.totalNetDeltaUsd)}</span>
+            <span>{missingCrossExPrice ? '净 Delta 待核' : '净 Delta ' + formatSignedDelta(risk.totalNetDeltaUsd)}</span>
             {worstMargin ? (
               <span className={worstMargin.level === 'danger' ? 'err-text' : worstMargin.level === 'warn' ? 'warn-text' : ''}>
                 · 最高保证金 {worstMargin.venue} {formatPct(worstMargin.maintMarginRatePct ?? worstMargin.marginUsagePct)}
@@ -389,7 +390,8 @@ export function OverviewPage({ onExpired, onOpenKillSwitch, refreshNonce = 0 }: 
           <header className="panel-heading">
             <h2><Scale size={15} aria-hidden="true" />跨策略分标的净 Delta（多空轧差）</h2>
             <span className="ov-panel-meta">
-              总名义 {formatUsd(risk.totalGrossNotionalUsd)} · 净敞口 {formatSignedDelta(risk.totalNetDeltaUsd)}
+              {missingCrossExPrice ? '仅含已估价持仓 · 净敞口待核'
+                : `总名义 ${formatUsd(risk.totalGrossNotionalUsd)} · 净敞口 ${formatSignedDelta(risk.totalNetDeltaUsd)}`}
             </span>
           </header>
           {risk.symbolExposures.length > 0 ? (
@@ -413,7 +415,7 @@ export function OverviewPage({ onExpired, onOpenKillSwitch, refreshNonce = 0 }: 
                       <td className="num">{formatUsd(row.longNotionalUsd)}</td>
                       <td className="num">{formatUsd(row.shortNotionalUsd)}</td>
                       <td className={`num ${row.netDeltaUsd > 0 ? 'ok' : row.netDeltaUsd < 0 ? 'err' : ''}`}>
-                        {formatSignedDelta(row.netDeltaUsd)}
+                        {row.partial ? <span className="warn-text">缺价，净额待核</span> : formatSignedDelta(row.netDeltaUsd)}
                         {row.manualNetUsd ? <div className="ov-manual-note">含手动 {formatSignedDelta(row.manualNetUsd)}</div> : null}
                       </td>
                       <td className="num">{row.hedgeRatioPct !== null ? formatPct(row.hedgeRatioPct) : '—'}</td>
@@ -429,7 +431,7 @@ export function OverviewPage({ onExpired, onOpenKillSwitch, refreshNonce = 0 }: 
               </table>
             </div>
           ) : (
-            <TableEmpty>当前缓存中无跨策略持仓敞口。</TableEmpty>
+            <TableEmpty>{missingCrossExPrice ? 'CrossEx 持仓缺价，暂无可估价的敞口。' : '当前缓存中无跨策略持仓敞口。'}</TableEmpty>
           )}
         </section>
 

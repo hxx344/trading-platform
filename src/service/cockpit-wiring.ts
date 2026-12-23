@@ -6,7 +6,7 @@ import { DexOutcomeUnknown } from '../dex/ipc.ts';
 import type { ExecutorModule } from '../executor-module.ts';
 import type { CredentialReuseManager } from './credential-reuse.ts';
 import type { DexForward } from './dex.ts';
-import type { GateMarginCache } from './gate-margin-cache.ts';
+import type { CrossExLiveAccountSnapshot, GateMarginCache } from './gate-margin-cache.ts';
 import { cockpitHttp, type CockpitHttpViews } from './cockpit-http.ts';
 import { collectGlobalRiskOverview, type GlobalRiskCollectors, type GlobalRiskOverview } from './global-risk.ts';
 import {
@@ -107,8 +107,10 @@ export interface CockpitWiringInput {
     };
     flashLoopError?: () => string | null;
   } | null;
+  perpetualQuotes?: GlobalRiskCollectors['perpetualQuotes'];
   crossEx?: () => {
     readonlyState(): unknown;
+    latestAccount?(): CrossExLiveAccountSnapshot | null;
     command(operation: 'control', body: unknown, subject: string): Promise<unknown>;
     preemptInFlight?(): {
       preempted: boolean;
@@ -1066,6 +1068,8 @@ export function openCockpit(input: CockpitWiringInput): CockpitRuntime {
       ...(input.apyx.flashLoopError ? { flashLoopError: input.apyx.flashLoopError } : {}),
     } : null,
     crossExState: input.crossEx ? () => input.crossEx!()?.readonlyState() ?? null : undefined,
+    crossExAccount: () => input.crossEx?.()?.latestAccount?.()?.account ?? null,
+    perpetualQuotes: input.perpetualQuotes,
     exdivArb: input.exdivArb ? {
       state: () => (input.exdivArb!.engine?.overviewState ? input.exdivArb!.engine.overviewState() : input.exdivArb!.engine?.stateView({ readonly: true }) ?? null),
       degradedReason: () => input.exdivArb!.degradedReason(),

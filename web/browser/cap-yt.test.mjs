@@ -191,6 +191,8 @@ async function startCapYtPage(t, size, { empty = false, initialClock = Date.UTC(
           return {
             fetchedAt: clock,
             exchangeTimestamp: clock,
+            tickerAt: clock - 181_000,
+            fxAt: clock,
             krwUsdt: 1475,
             priceKrw: 58.05,
             change24hPct: -1.85,
@@ -717,6 +719,10 @@ describe('cap-yt browser', { concurrency: 2 }, () => {
     const upbitPanel = page.getByRole('region', { name: 'Upbit KRW-CAP 盘口微结构' });
     await upbitPanel.getByText(/按 Upbit KRW-USDT 折算/).waitFor();
     await upbitPanel.getByText('-2% 买盘承接').waitFor();
+    await upbitPanel.getByText(/成交行情已过期或缺失/).waitFor();
+    if (process.env.TP_RISK_SCREENSHOT_DIR) {
+      await upbitPanel.screenshot({ path: process.env.TP_RISK_SCREENSHOT_DIR + '/upbit-1280.png' });
+    }
     const walletPanel = page.getByRole('region', { name: '追踪钱包实时库存' });
     await walletPanel.getByText('主力 Safe 多签').waitFor();
     await walletPanel.getByText('交易所路由与同期观察区（3 仓 · 不计入核心待充合计）').waitFor();
@@ -919,6 +925,9 @@ describe('cap-yt browser', { concurrency: 2 }, () => {
       await page.goto(site.origin + '/' + hash);
       await page.getByRole('heading', { name: 'Cap Pendle YT-stcUSD' }).waitFor();
       await ready();
+      if (hash === '#/cap-yt/dump' && process.env.TP_RISK_SCREENSHOT_DIR) {
+        await upbitPanel.screenshot({ path: process.env.TP_RISK_SCREENSHOT_DIR + '/upbit-390.png' });
+      }
       await assertCleanLayout(page, label);
     }
 

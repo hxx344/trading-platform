@@ -591,6 +591,7 @@ export function assembleDomainRuntimes(input: DomainAssemblyInput) {
     ...(goldoilViewSet ? { goldoilState: () => goldoilViewSet.overviewState() } : {}),
     apyx: apyx ? { exec: apyx.views.exec, execError: () => apyx.views.execError ?? null, flashLoop: apyx.views.flashLoop, flashLoopError: () => apyx.views.flashLoopError ?? null } : null,
     crossEx: () => crossEx,
+    perpetualQuotes: () => monitor?.perpetual?.liveQuotes() ?? [],
     exdivArb: exdivArb ? { degradedReason: () => exdivArb.degradedReason, engine: exdivArb.engine } : null,
     options: options ? { running: () => Boolean(options.running()), views: options.views } : null,
     mev: {

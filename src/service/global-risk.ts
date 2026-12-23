@@ -5,6 +5,9 @@
 import { redactClientAddresses, redactDiagnostic } from '../redact-diagnostic.ts';
 import { computeGateRiskPct, type GateMarginCacheItem } from './gate-margin-cache.ts';
 import { fxRateForCoin, isLegacyVenue, legacyKoruPair, legacyKoruSymbol, parsePairConfig, parseSymbolInfo } from '../crossex/pair.ts';
+import { crossExContract } from '../crossex/entry-identity.ts';
+import type { Account } from '../crossex/types.ts';
+import { PERPETUAL_STALE_MS, type PerpetualQuote } from '../vendor/perpetual-stream.mjs';
 import { matchedPairPositions } from '../crossex/guards.ts';
 import type { KillSwitchEvent } from './kill-switch.ts';
 
@@ -69,6 +72,7 @@ export interface SymbolExposureItem {
   level: RiskLevel;
   /** Net of legs the user marked as manual: counted in netDeltaUsd, left out of level. */
   manualNetUsd: number;
+  partial?: boolean;
 }
 
 export interface VenueMarginItem {
@@ -200,6 +204,8 @@ export interface GlobalRiskCollectors {
     flashLoopError?: () => string | null;
   } | null;
   crossExState?: () => unknown;
+  crossExAccount?: () => Account | null;
+  perpetualQuotes?: () => readonly PerpetualQuote[];
   exdivArb?: {
     state(): unknown;
     degradedReason?: () => string | null;
@@ -409,10 +415,13 @@ function crossExOwned(raw: JsonObj) {
 
 function resolveCrossExPrices(
   raw: JsonObj, job: JsonObj | null, assets: AssetPositionRow[], now: number,
-  legs: ReturnType<typeof crossExOwned>['legs'],
+  legs: ReturnType<typeof crossExOwned>['legs'], collectors: GlobalRiskCollectors,
 ) {
   const prices = new Map<string, { price: number; at: number }>();
-  const account = isObj(raw.account) ? raw.account : null;
+  // latestAccount verifies the current binding on disk. Never attach the account to the public snapshot.
+  const live = safeSync(collectors.crossExAccount);
+  const account = live && live.uid === raw.accountUid && isFreshTimestamp(live.at, now, PORTFOLIO_STALE_MS)
+    ? live : isObj(raw.account) ? raw.account : null;
   const rates = isObj(raw.quoteRates) ? raw.quoteRates : account;
   const ratesAt = numOrNull(rates?.at);
   const assetPrices = isObj(rates?.assetPrices) && isFreshTimestamp(ratesAt, now, CROSSEX_PRICE_FRESH_MS)
@@ -448,6 +457,22 @@ function resolveCrossExPrices(
       }
     }
   }
+  // liveQuotes already drops disconnected shards. Match the native contract just as the spread page does.
+  const quotes = safeSync(collectors.perpetualQuotes) ?? [];
+  for (const leg of legs) {
+    const exchange = leg.venue.toLowerCase();
+    for (const q of quotes) {
+      if (q.exchange !== exchange || (q.base !== leg.base && q.base !== 'EQUITY:' + leg.base)
+        || q.multiplier !== 1 || q.contractKind === 'quanto' || q.comparable === false || !q.identitySource?.trim()
+        || q.delisting || (q.delistingAt ?? 0) > 0 || crossExContract(q, leg.base, leg.venue) !== leg.symbol) continue;
+      if (q.mark !== null && Number.isFinite(q.mark) && q.mark > 0 && isFreshTimestamp(q.markAt ?? null, now, PERPETUAL_STALE_MS)) {
+        record(leg.venue, leg.symbol, q.mark, q.markAt);
+      } else if (q.bid !== null && q.ask !== null && q.bid > 0 && q.ask >= q.bid
+        && isFreshTimestamp(q.bidAskAt ?? null, now, PERPETUAL_STALE_MS)) {
+        record(leg.venue, leg.symbol, (q.bid + q.ask) / 2, q.bidAskAt);
+      }
+    }
+  }
   if (isObj(raw.market)) {
     for (const q of [raw.market.gate, raw.market.short]) {
       if (!isObj(q)) continue;
@@ -480,7 +505,7 @@ function resolveCrossExPrices(
       record(leg.venue, leg.symbol, positionPrice(p), liveAt);
     }
   }
-  return prices;
+  return { prices, assetPrices };
 }
 
 function safeSync<T>(fn: (() => T) | undefined, onError?: (err: string) => void): T | null {
@@ -531,6 +556,9 @@ interface ExposureBucket {
 function createExposureAccumulator() {
   const buckets = new Map<string, ExposureBucket>();
   const seenVenueSide = new Set<string>();
+  // Keep known amounts visible. A missing mark is not evidence that a matched hedge disappeared.
+  const missing = new Map<string, number>();
+  const markMissing = (symbol: string, matchedNet = 0) => missing.set(normalizeSymbolBase(symbol), matchedNet);
 
   const addLeg = (
     rawSymbol: string | null,
@@ -583,8 +611,9 @@ function createExposureAccumulator() {
       const hedgeRatioPct = maxSide > 0 && minSide > 0 ? round2((minSide / maxSide) * 100) : null;
       // Manual legs stay in the net figure but do not raise the level: the level is for strategy residue.
       const manualNet = round2(b.manualLongUsd - b.manualShortUsd);
-      const strategyNet = Math.abs(round2(net - manualNet));
-      let level: RiskLevel = 'normal';
+      const partial = missing.has(b.symbol);
+      const strategyNet = Math.abs(round2(net - manualNet - (missing.get(b.symbol) ?? 0)));
+      let level: RiskLevel = partial ? 'warn' : 'normal';
       if (strategyNet >= UNHEDGED_DANGER_USD) level = 'danger';
       else if (strategyNet >= UNHEDGED_WARN_USD) level = 'warn';
       exposureLevel = worstLevel(exposureLevel, level);
@@ -594,7 +623,8 @@ function createExposureAccumulator() {
         shortNotionalUsd: shortUsd,
         netDeltaUsd: net,
         grossNotionalUsd: gross,
-        hedgeRatioPct,
+        hedgeRatioPct: partial ? null : hedgeRatioPct,
+        ...(partial ? { partial } : {}),
         sources: [...b.sources].sort().slice(0, 8),
         level,
         manualNetUsd: manualNet,
@@ -609,7 +639,7 @@ function createExposureAccumulator() {
     };
   };
 
-  return { addLeg, hasVenueSide, finalize };
+  return { addLeg, hasVenueSide, markMissing, finalize };
 }
 
 function classifyMarginLevel(
@@ -741,6 +771,7 @@ export async function collectGlobalRiskOverview(
 ): Promise<GlobalRiskOverview> {
   const now = (collectors.now ?? Date.now)();
   const missingSources: string[] = [];
+  const missingPrices: string[] = [];
   const strategies: StrategyHealthItem[] = [];
   const venueMargins: VenueMarginItem[] = [];
   const defiHealth: DefiHealthItem[] = [];
@@ -1373,20 +1404,28 @@ export async function collectGlobalRiskOverview(
         missingSources.push('CrossEx 跨所全仓');
       }
       if (isObj(raw) && hasAnyOwned) {
-        const prices = resolveCrossExPrices(raw, job, cachedAssetPositions, now, owned.legs);
-        let unpriced = false;
+        const { prices, assetPrices } = resolveCrossExPrices(raw, job, cachedAssetPositions, now, owned.legs, collectors);
+        const [a, b] = owned.legs;
+        const matched = !owned.residual && owned.legs.length === 2 && a && b && a.base === b.base && a.qty === -b.qty;
+        let knownNet = 0;
         for (const leg of owned.legs) {
           const unitPx = prices.get(leg.symbol)?.price;
           const notionalUsd = unitPx ? Math.abs(leg.qty) * unitPx : null;
           if (notionalUsd === null || !Number.isFinite(notionalUsd)) {
-            unpriced = true;
+            const reason = fxRateForCoin(leg.quote, assetPrices) === null ? leg.quote + ' 换算价缺失' : '无有效报价';
+            missingPrices.push(leg.symbol + '（' + reason + '）');
+            exposure.markMissing(leg.base);
             continue;
           }
           // The CrossEx clearing pool is independent from users' direct exchange accounts.
           const venue = leg.venue.toLowerCase();
           exposure.addLeg(leg.base, leg.qty > 0 ? 'long' : 'short', notionalUsd, `crossex:${venue}`, `gate-crossex:${venue}`);
+          knownNet += leg.qty > 0 ? notionalUsd : -notionalUsd;
         }
-        if (unpriced) missingSources.push('CrossEx 持仓参考价');
+        if (missingPrices.length) {
+          missingSources.push('CrossEx 持仓参考价');
+          if (matched && a) exposure.markMissing(a.base, round2(knownNet));
+        }
       }
 
       const state: StrategyRunState = err || ledgerBlocked ? 'error'
@@ -2028,7 +2067,8 @@ export async function collectGlobalRiskOverview(
       dataQuality: {
         partial: dataQualityPartial,
         missingSources: [...new Set(missingSources)],
-        note: dataQualityPartial ? `部分数据源缺失或异常（${[...new Set(missingSources)].join('、')}），聚合敞口可能不完整` : null,
+        note: dataQualityPartial ? `部分数据源缺失或异常（${[...new Set(missingSources)].join('、')}），聚合敞口可能不完整`
+          + (missingPrices.length ? '。仅计入已估价金额，缺价合约为 ' + missingPrices.join('、') : '') : null,
       },
     },
     alerts: alertsSummary,

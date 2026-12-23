@@ -26,6 +26,7 @@ import {
   CAP_YT_POSITIONS_MAX_AGE_MS,
   CAP_YT_PRICE_MAX_AGE_MS,
   capYtFreshAt,
+  upbitTickersAt,
   readCapHedges,
   type CapYtCampaignInput,
   type CapYtFundingVenueView,
@@ -257,7 +258,7 @@ export function createCapYtFeed(options: CapYtFeedOptions = {}): CapYtFeed {
       refPriceFresh,
     });
     const dumpView = alerts.buildDumpView({
-      upbit: upbitView,
+      upbit: upbitTickersAt(upbitView, snapshotAt, staleAfterMs),
       headBlock: collected.headBlock,
       refPriceUsd,
       priceOk: refPriceFresh,
@@ -329,6 +330,9 @@ export function createCapYtFeed(options: CapYtFeedOptions = {}): CapYtFeed {
         boundFresh(src.at, maxAge);
       }
     }
+    const upbitAge = Math.min(staleAfterMs, CAP_DUMP_UPBIT_MAX_AGE_MS);
+    boundFresh(collected.upbitMarket?.tickerAt, upbitAge);
+    boundFresh(collected.upbitMarket?.fxAt, upbitAge);
     for (const f of collected.funding) {
       boundFresh(f.updatedAt, priceMaxAge);
       const rateAt = f.fundingAt === undefined ? f.updatedAt : f.fundingAt;
@@ -513,12 +517,15 @@ export function createCapYtFeed(options: CapYtFeedOptions = {}): CapYtFeed {
     let nextUpbitHealth: CapYtSourceHealth = prevUpbitHealth;
     if (upbitRes) {
       if (upbitRes.ok) {
-        const sampleAt = upbitRes.value.exchangeTimestamp !== null
-          ? Math.min(upbitRes.value.fetchedAt, upbitRes.value.exchangeTimestamp)
-          : upbitRes.value.fetchedAt;
-        const fresh = capYtFreshAt(sampleAt, readAt, Math.min(staleAfterMs, CAP_DUMP_UPBIT_MAX_AGE_MS))
-          && canResume(prevUpbitHealth, sampleAt);
-        if (fresh) {
+        const { fetchedAt, exchangeTimestamp } = upbitRes.value;
+        const sampleAt = exchangeTimestamp === null ? null : Math.min(fetchedAt, exchangeTimestamp);
+        const maxAge = Math.min(staleAfterMs, CAP_DUMP_UPBIT_MAX_AGE_MS);
+        const previousBook = collected.upbitMarket?.exchangeTimestamp;
+        const invalid = !Number.isSafeInteger(exchangeTimestamp) || exchangeTimestamp === null || exchangeTimestamp <= 0
+          || exchangeTimestamp > readAt + 5_000 || !Number.isSafeInteger(fetchedAt) || fetchedAt > readAt || fetchedAt <= 0;
+        const replay = previousBook != null && exchangeTimestamp !== null
+          && (exchangeTimestamp < previousBook || (!prevUpbitHealth.ok && exchangeTimestamp === previousBook));
+        if (!invalid && !replay && capYtFreshAt(sampleAt, readAt, maxAge) && canResume(prevUpbitHealth, sampleAt)) {
           nextUpbitMarket = upbitRes.value;
           nextUpbitHealth = {
             ok: true,
@@ -527,7 +534,10 @@ export function createCapYtFeed(options: CapYtFeedOptions = {}): CapYtFeed {
             detail: `${upbitRes.value.levels} 档${upbitRes.value.usedFallbackBook ? ' (默认盘口)' : ''}`,
           };
         } else {
-          nextUpbitHealth = { ok: false, at: prevUpbitHealth.at, error: '等待新的 Upbit 盘口采样' };
+          const error = invalid || sampleAt === null ? 'Upbit 盘口时间缺失或异常'
+            : readAt - sampleAt > maxAge ? `Upbit 盘口已过期（${Math.floor((readAt - sampleAt) / 1000)} 秒前）`
+            : 'Upbit 盘口时间未推进，等待新盘口';
+          nextUpbitHealth = { ok: false, at: prevUpbitHealth.at, error };
         }
       } else {
         nextUpbitHealth = {

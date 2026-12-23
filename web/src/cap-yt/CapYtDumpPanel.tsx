@@ -291,7 +291,9 @@ export function CapYtDumpPanel({ dump, funding, rawFunding, upbitHealth, rpcHeal
             <span className="capyt-meta">
               {upbit.fxBasisLabel}
               {upbit.krwUsdt !== null ? `（1 USDT = ${upbit.krwUsdt.toFixed(0)} KRW）` : ''}
-              {upbit.fetchedAt !== null ? ` · 更新于 ${fmtAge(upbit.fetchedAt, sourceNow)}` : ''}
+              {upbit.ok && upbitHealth?.at != null ? ` · 盘口更新于 ${fmtAge(upbitHealth.at, sourceNow)}` : ''}
+              {upbit.ok && upbit.priceKrw === null ? ' · 成交行情已过期或缺失' : ''}
+              {upbit.ok && upbit.krwUsdt === null ? ' · 汇率已过期或缺失' : ''}
             </span>
           </div>
           <span className={`capyt-pill ${upbit.ok ? 'ok' : (upbitHealth?.error ? 'err' : 'muted')}`}>

@@ -28,8 +28,10 @@ export function capYtExitWindow(data: CapYtSnapshotView, now = data.generatedAt)
   if (!sources.pendle.ok || !(m.ytPriceUsd && m.ytPriceUsd > 0) || impliedApyPct == null || impliedApyPct < 0
     || underlyingApyPct == null || underlyingApyPct < 0) return '等待有效的 Pendle 价格和 APY';
   const total = c.ytTotal;
-  const eligible = data.wallets.reduce((sum, w) => sum + Math.min(w.eligibleYt ?? 0, w.onchainYt ?? 0), 0);
-  if (!total || eligible <= 0 || total < eligible || !(c.dailyEmissionCap > 0) || c.remainingCapPool == null) {
+  // 资格只在整点重算。本组转账不改变总量，净加仓仍需等下一次官方确认。
+  const eligible = Math.min(p.totalEligibleYt, qty);
+  if (!total || eligible <= 0 || total < eligible || !(c.dailyEmissionCap > 0) || c.remainingCapPool == null
+    || c.cumulativeCapAllocated == null || !Number.isFinite(c.cumulativeCapAllocated) || c.cumulativeCapAllocated < 0) {
     return '等待合格 YT 和剩余奖励池更新';
   }
 

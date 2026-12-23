@@ -458,6 +458,9 @@ export function summarizeCapYtHedgePositions(
 export function parseCapYtHistory(raw: unknown): CapYtHistoryView {
   if (!raw || typeof raw !== 'object') throw new Error('Cap YT 历史数据格式无效');
   const rec = raw as Record<string, unknown>;
+  if (rec.exitSamples !== undefined && !Array.isArray(rec.exitSamples)) {
+    throw new Error('Cap YT 退出历史序列格式无效');
+  }
   if (!Array.isArray(rec.campaignPoints) || !Array.isArray(rec.localSamples) || typeof rec.from !== 'number' || typeof rec.to !== 'number') {
     throw new Error('Cap YT 历史数据缺少序列字段');
   }

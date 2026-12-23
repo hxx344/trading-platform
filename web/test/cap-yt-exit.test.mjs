@@ -2,6 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { capYtExitWindow, evaluateCapYtExit, EXIT_BUCKET_MS } from '../../src/cap-yt/exit.ts';
 import { buildExitPlot } from '../src/cap-yt/cap-yt-exit-plot.ts';
+import { parseCapYtHistory } from '../src/cap-yt/cap-yt-form.ts';
 
 const now = Date.UTC(2026, 11, 23, 18);
 const day = 86_400_000;
@@ -14,9 +15,9 @@ function snapshot() {
     assetStatus: { positionsStatus: 'ok', evmWalletCount: 1 }, storage: { degraded: false },
     sources: Object.fromEntries(['cap', 'price', 'rpc', 'asset', 'positions', 'pendle'].map(k => [k, { ok: true, at: now }])),
     wallets: [{ onchainYt: 10_000, eligibleYt: 10_000 }],
-    position: { totalOnchainYt: 10_000, dailyAccrualCapNow: 60, accruedCap: 120 },
+    position: { totalOnchainYt: 10_000, totalEligibleYt: 10_000, dailyAccrualCapNow: 60, accruedCap: 120 },
     campaign: { asOf: new Date(now - 900_000).toISOString(), startAt: now - 28 * day, maturityAt: now + 84 * day,
-      dailyEmissionCap: 132_000, ytTotal: 22_000_000, remainingCapPool: 11_088_000 },
+      dailyEmissionCap: 132_000, ytTotal: 22_000_000, remainingCapPool: 11_088_000, cumulativeCapAllocated: 3_912_000 },
     market: { ytPriceUsd: .0267, capPriceUsd: .08, impliedApyPct: 12.46, underlyingApyPct: 3.86 },
     hedge: { totalHedgedCap: 100, positions: [], weightedEntryPriceUsd: .09 },
     settlement: { confirmedCap: 100, matchedCap: 100 },
@@ -66,6 +67,7 @@ test('K 跟随价格、全网规模和释放速率；临到期截断，负净衰
   assert.ok(Math.abs(k() - initial * 5 / 18) < 1e-12);
   s.campaign.maturityAt = now + day / 4;
   s.wallets[0].eligibleYt = 5_000;
+  s.position.totalEligibleYt = 5_000;
   const end = capYtExitWindow(s);
   assert.equal(end.days, .25);
   assert.ok(Math.abs(end.rewards - 55000 / 13200) < 1e-10);
@@ -95,6 +97,14 @@ test('退出条件失效撤下评估，含过期小时、持仓 TTL、折算量�
     const s = snapshot();
     mutate(s);
     assert.equal(typeof capYtExitWindow(s), 'string');
+  }
+});
+
+test('退出历史缺字段兼容旧版，错误序列在读层拦截', () => {
+  const history = { from: now - day, to: now, campaignPoints: [], localSamples: [] };
+  assert.equal(parseCapYtHistory(history).exitSamples, undefined);
+  for (const exitSamples of [{}, 'wrong', null]) {
+    assert.throws(() => parseCapYtHistory({ ...history, exitSamples }), /退出历史序列/);
   }
 });
 

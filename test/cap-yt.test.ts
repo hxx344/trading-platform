@@ -27,6 +27,7 @@ import {
   type CapYtMorphoMarketInput,
 } from '../src/cap-yt/model.ts';
 import { CAP_YT_MAX_MANUAL_HEDGES, createCapYtStore } from '../src/cap-yt/store.ts';
+import { capYtExitWindow } from '../src/cap-yt/exit.ts';
 import { CAP_YT_IDLE_POLL_MS, CAP_YT_STALE_AFTER_MS, createCapYtFeed } from '../src/cap-yt/feed.ts';
 import { createCapYtClients, type CapPerpetualQuoteInput, type CapYtClients } from '../src/cap-yt/clients.ts';
 import { capYtHttp } from '../src/cap-yt/http.ts';
@@ -314,7 +315,18 @@ test('Cap YT 已累计 $CAP 按整点快照时持有 YT 外推到当前，与官
       { ...input.wallets[1]!, eligibleYt: 0, onchainYt: toSecond },
     ],
   });
+  const exitAfterTransfer = (moved: number, allocated: number | null = 2_000_000) => {
+    const group = transfer(moved);
+    return capYtExitWindow(buildCapYtSnapshot({
+      ...group, campaign: { ...group.campaign, cumulativeCapAllocated: allocated },
+      sources: { ...group.sources, positions: { ok: true, at: now, error: null } },
+    }));
+  };
+  const beforeTransfer = exitAfterTransfer(0);
+  assert.notEqual(typeof beforeTransfer, 'string');
+  assert.match(String(exitAfterTransfer(0, null)), /剩余奖励池/, '即使其他视图有按时间估算的剩余池也不计算退出 K');
   for (const moved of [0, 25, 100]) {
+    assert.deepEqual(exitAfterTransfer(moved), beforeTransfer, '组内转账不能改变退出 K');
     const current = buildCapYtSnapshot(transfer(moved));
     assert.equal(current.position.totalEffectiveYt, 100);
     assert.equal(current.scenarios[0]!.mySharePct, 100);

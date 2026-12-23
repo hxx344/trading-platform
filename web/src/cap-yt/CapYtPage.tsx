@@ -836,7 +836,7 @@ export function CapYtPage({ tab, onExpired }: { tab: CapYtTab; onExpired: () => 
           {fmtSignedUsd(position.netPnlUsd)}
         </strong>
         <div className="capyt-kpi-sub">
-          <span>未对冲保本价 {fmtPriceUsd(position.breakevenCapPriceUsd)} · {display.settlement?.netCostUsd != null ? '含已领息' : '未计已领息'}</span>
+          <span>未对冲保本价 {fmtPriceUsd(position.breakevenCapPriceUsd)} · {(display.settlement?.ytNetCostUsd ?? display.settlement?.netCostUsd) != null ? '含已领息' : '未计已领息'}</span>
           <span>$CAP 现价 {fmtPriceUsd(market.capPriceUsd)}{market.capPriceSource ? ` (${market.capPriceSource})` : ''}</span>
         </div>
       </article>
@@ -944,7 +944,8 @@ export function CapYtPage({ tab, onExpired }: { tab: CapYtTab; onExpired: () => 
           <h2>到期稀释与收益情景矩阵</h2>
           <span className="capyt-meta">
             基准成本：{position.basisMode === 'cost' ? `已录入投入 ${fmtUsd(position.basisUsd)}` : position.basisMode === 'mixed' ? `已录入 + 现值折算 ${fmtUsd(position.basisUsd)}` : position.basisMode === 'mark' ? `按当前市值 ${fmtUsd(position.basisUsd)}` : '未持仓'} · $CAP 现价 {fmtPriceUsd(market.capPriceUsd)}
-            {display.settlement?.netCostUsd != null ? ` · 含已领底息 ${fmtUsd(display.settlement.claimedYieldUsd)}` : ' · 未计已领底息'}
+            {(display.settlement?.ytNetCostUsd ?? display.settlement?.netCostUsd) != null ? ` · 含已领底息 ${fmtUsd(display.settlement?.claimedYieldUsd ?? null)}` : ' · 未计已领底息'}
+            {display.settlement?.cash ? ' · 对冲情景已计 Binance 空单净收支' : ''}
           </span>
         </div>
         <div className="capyt-table-wrap">

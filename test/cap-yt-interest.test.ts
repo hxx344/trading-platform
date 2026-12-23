@@ -3,7 +3,7 @@ import { test } from 'node:test';
 import { createCapYtClients } from '../src/cap-yt/clients.ts';
 import { CAP_YT_CAMPAIGN as campaign, CAP_YT_CONTRACTS } from '../src/cap-yt/contracts.ts';
 import { createInterestScanner, InterestUnavailable, REDEEM_INTEREST_TOPIC } from '../src/cap-yt/interest.ts';
-import { buildCapYtSnapshot, type BuildCapYtSnapshotInput } from '../src/cap-yt/model.ts';
+import { buildCapYtSnapshot, readCapHedges, type BuildCapYtSnapshotInput } from '../src/cap-yt/model.ts';
 
 const a = '0x' + '1'.repeat(40);
 const b = '0x' + '2'.repeat(40);
@@ -324,4 +324,44 @@ test('不拿市价填补实投和空单均价，不拿部分底息冒充全部�
   assert.equal(view({ autoHedges: [{ ...base.autoHedges[0]!, markDependentQty: true }] })?.lockedPnlUsd, null);
   assert.equal(view({ manualHedges: [{ ...base.manualHedges[0]!, entryPriceUsd: null }] })?.lockedPnlUsd, null);
   assert.equal(view({ wallets: [{ ...wallet, costUsd: 0 }] })?.costPerCapUsd, -0.005);
+});
+
+test('部分配对时已结算净额全额入账，成本按所有已分配币摊薄，未对冲情景和浮盈不变', () => {
+  const base = input();
+  const original = buildCapYtSnapshot(base);
+  const cash = { at: base.now, from: campaign.startMs, fundingUsd: 30, feesUsd: -5, realizedUsd: 75, netUsd: 100,
+    trades: 7, fundingEvents: 4, bnbEstimated: false };
+  const calc = (patch = {}) => buildCapYtSnapshot({ ...base, capCash: { cash, issue: null }, ...patch });
+  const result = calc();
+  assert.equal(result.settlement?.netCostUsd, 3900);
+  assert.equal(result.settlement?.costPerCapUsd, 0.039);
+  assert.equal(result.settlement?.lockedPnlUsd, 700);
+  assert.equal(result.settlement?.recoverySurplusUsd, -1700);
+  assert.equal(result.settlement?.remainingCostPerCapUsd, 0.02833333);
+  assert.equal(result.scenarios[0]!.hedgedNetPnlUsd, original.scenarios[0]!.hedgedNetPnlUsd! + 100);
+  assert.equal(result.scenarios[0]!.netPnlUsd, original.scenarios[0]!.netPnlUsd);
+  const empty = calc({ autoHedges: [], manualHedges: [] }).settlement!;
+  assert.equal(empty.netCostUsd, 3900);
+  assert.equal(empty.lockedPnlUsd, 100, '已全部清仓仍有本期已结算现金');
+  for (const bad of [null, { ...cash, netUsd: 0 }, { ...cash, at: base.now - 180001 }]) {
+    const pending = calc({ capCash: { cash: bad, issue: null } });
+    assert.equal(pending.settlement?.lockedPnlUsd, null);
+    assert.equal(pending.settlement?.costPerCapUsd, null);
+    assert.equal(pending.settlement?.claimedYieldUsd, 500);
+    assert.equal(pending.scenarios[0]!.hedgedNetPnlUsd, null);
+  }
+});
+
+test('10 万 CAP 的实际开仓价格保留交易所精度，配对金额最后才舍入', () => {
+  const base = input();
+  const { hedges } = readCapHedges({ schemaVersion: 1, generatedAt: new Date(base.now).toISOString(), exchanges: [
+    { id: 'binance', name: 'Binance', accounts: [{ id: 'default', name: '主户', configured: true, revision: 'a', scopes: [
+      { id: 'um', label: '合约', fetchedAt: new Date(base.now).toISOString(), status: 'live', refreshing: false, error: null, positions: [
+        { id: 'cap', symbol: 'CAPUSDT', instrumentId: 'CAPUSDT', side: 'short', quantity: '100000', quantityUnit: 'CAP', contractSize: '1',
+          entryPrice: '0.09783549', markPrice: null, notional: null, unrealizedPnl: null, leverage: null, liquidationPrice: null,
+          priceCurrency: 'USDT', notionalCurrency: 'USDT', pnlCurrency: 'USDT', marginMode: null, sourceUpdatedAt: null },
+      ] },
+    ] }] },
+  ] }, base.now);
+  assert.equal(buildCapYtSnapshot({ ...base, autoHedges: hedges, manualHedges: [] }).settlement?.matchedValueUsd, 9783.55);
 });

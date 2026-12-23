@@ -161,7 +161,7 @@ export interface CapPriceFundingResult {
 
 export interface CapYtClients {
   fetchInterest?(addresses: readonly string[], head: number, headAt: number, headHash: string, signal?: AbortSignal): Promise<InterestScan>;
-  fetchOnchainYt(addresses: readonly string[], signal?: AbortSignal): Promise<OnchainYtReadResult>;
+  fetchOnchainYt(addresses: readonly string[], signal?: AbortSignal, eligibility?: Promise<number>): Promise<OnchainYtReadResult>;
   fetchCapCampaign(signal?: AbortSignal): Promise<CapYtCampaignInput>;
   fetchCapAccount(address: string, signal?: AbortSignal, snapshotMs?: number): Promise<CapAccountApiResult>;
   fetchCapTimeseries(range: CapYtHistoryRange, signal?: AbortSignal): Promise<CapYtHistoryPoint[]>;
@@ -630,7 +630,7 @@ export function createCapYtClients(options: CapYtClientsOptions = {}): CapYtClie
     }
   }
 
-  async function fetchOnchainYt(addresses: readonly string[], signal?: AbortSignal): Promise<OnchainYtReadResult> {
+  async function fetchOnchainYt(addresses: readonly string[], signal?: AbortSignal, eligibility?: Promise<number>): Promise<OnchainYtReadResult> {
     const validAddrs = [...new Set(addresses.map(a => a.trim().toLowerCase()).filter(a => /^0x[0-9a-f]{40}$/.test(a)))];
     const calls: Multicall3Call[] = [
       { target: CAP_YT_CONTRACTS.yt, allowFailure: true, callData: encodeCall(ABI_SELECTORS.totalSupply) },
@@ -813,7 +813,9 @@ export function createCapYtClients(options: CapYtClientsOptions = {}): CapYtClie
         const result = { endpointLabel: label, totalSupply, balances, blockNumber, blockTimestamp, blockHash, morphoCore, dumpWallets };
         if (!validAddrs.length) return result;
         // 规范块只能证明读取的分支，不能代替各子调用成功。缺项保留作最后降级，继续寻找完整快照。
+        const epoch = await eligibility;
         if (blockNumber === null || blockTimestamp === null || blockTimestamp > now() || totalSupply === null
+          || !capYtFreshAt(blockTimestamp, now(), CAP_YT_PRICE_MAX_AGE_MS) || blockTimestamp < (epoch ?? 0)
           || validAddrs.some(addr => balances.get(addr) == null)) {
           partial ??= result;
           continue;

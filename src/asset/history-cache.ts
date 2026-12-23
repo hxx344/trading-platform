@@ -152,7 +152,10 @@ export function accountHistory(database: DatabaseSource, account: string, revisi
       file!.transaction(() => {
         check(); // After taking the writer lock: an external import may have replaced the connections.
         const id = [account, revision, scope, stream.instrument, stream.source];
-        file!.prepare('DELETE FROM asset_history_windows WHERE end<?').bind(anchor - CYCLE_LOOKBACK_MS).run();
+        // Keep verified Binance CAPUSDT windows through the 112-day YT campaign. An expired gap cannot be rebuilt from an empty reply.
+        file!.prepare(`DELETE FROM asset_history_windows WHERE end<? AND
+          (account!='binance' OR instrument!='CAPUSDT' OR scope NOT IN ('um','pm-um') OR end<?)`)
+          .bind(anchor - CYCLE_LOOKBACK_MS, anchor - 180 * DAY).run();
         for (let from = start; from <= end;) {
           const day = Math.floor(from / DAY) * DAY, to = Math.min(end, day + DAY - 1);
           const neighbors = file!.prepare(`SELECT start,end,data FROM asset_history_windows WHERE ${KEY} AND start>=? AND start<=? AND end>=? ORDER BY start`)

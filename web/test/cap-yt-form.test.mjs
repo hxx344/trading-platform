@@ -51,6 +51,11 @@ test('仅空单过期保留 CAP 成本，底息过期撤销收益与自动领取
   const expired = capYtDisplayAt(base, 91_000);
   assert.equal(expired.settlement.lockedPnlUsd, null);
   assert.equal(expired.settlement.costPerCapUsd, 0.1);
+  const withCash = { ...base, settlement: { ...base.settlement, cash: { at: 1_000, netUsd: 8 } } };
+  const expiredCash = capYtDisplayAt(withCash, 91_000);
+  assert.equal(expiredCash.settlement.costPerCapUsd, null);
+  assert.equal(expiredCash.settlement.cash, null);
+  assert.equal(expiredCash.scenarios[0].hedgedNetPnlUsd, null);
   const rpc = capYtDisplayAt({ ...base, sources: { ...base.sources, rpc: { ok: false } } }, 2_000);
   assert.equal(rpc.settlement, null);
   assert.equal(rpc.position.netPnlUsd, null);

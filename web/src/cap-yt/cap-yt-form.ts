@@ -1,7 +1,7 @@
 // Cap Pendle YT-stcUSD 监控页的纯解析、格式化、校验与 SvgPlot 序列构造（无 DOM 依赖，供单元测试直引）。
 import { CAP_YT_CAMPAIGN } from '../../../src/cap-yt/contracts.ts';
 import { expireDumpMonitorAt } from '../../../src/cap-yt/dump-model.ts';
-import { capYtSourcesAt, capYtVenueAt, upbitTickersAt, type CapYtFundingVenueView, type CapYtHistoryPoint, type CapYtHistoryRange, type CapYtHistoryView, type CapYtSnapshotView } from '../../../src/cap-yt/model.ts';
+import { CAP_YT_CASH_MAX_AGE_MS, capYtFreshAt, capYtSourcesAt, capYtVenueAt, upbitTickersAt, type CapYtFundingVenueView, type CapYtHistoryPoint, type CapYtHistoryRange, type CapYtHistoryView, type CapYtSnapshotView } from '../../../src/cap-yt/model.ts';
 import { niceAxis } from '../svg-plot-geometry.ts';
 
 export const CAP_YT_SNAPSHOT_PATH = '/api/cap-yt';
@@ -112,11 +112,15 @@ export function capYtDisplayAt(data: CapYtSnapshotView, at: number) {
   const priceOk = sources.price.ok;
   const rpcOk = sources.rpc?.ok ?? false;
   const balancesOk = rpcOk && sources.cap.ok && sources.asset.ok;
-  const settlement = !balancesOk || !data.settlement ? null : sources.positions.ok ? data.settlement : {
-    ...data.settlement, matchedCap: null, matchedValueUsd: null, excessShortCap: null,
+  const cash = data.settlement?.cash;
+  const cashExpired = cash && (!sources.positions.ok || !capYtFreshAt(cash.at, at, CAP_YT_CASH_MAX_AGE_MS));
+  const settlement = !balancesOk || !data.settlement ? null : sources.positions.ok && !cashExpired ? data.settlement : {
+    ...data.settlement,
+    ...(!sources.positions.ok ? { matchedCap: null, matchedValueUsd: null, excessShortCap: null } : {}),
+    ...(cashExpired ? { cash: null, netCostUsd: null, costPerCapUsd: null, cashIssue: '等待持仓和历史流水更新' } : {}),
     lockedPnlUsd: null, recoverySurplusUsd: null, remainingCostPerCapUsd: null,
   };
-  const expiredClaims = !balancesOk && data.settlement?.netCostUsd != null;
+  const expiredClaims = !balancesOk && (data.settlement?.ytNetCostUsd ?? data.settlement?.netCostUsd) != null;
   const pendleExpired = data.sources.pendle !== undefined && !sources.pendle.ok;
   const upbitOk = sources.upbit?.ok ?? false;
   const bybitQuote = funding.find(
@@ -145,7 +149,7 @@ export function capYtDisplayAt(data: CapYtSnapshotView, at: number) {
     || origDumpRefPriceUsd !== dumpRefPriceUsd
     || (data.dump.upbit.ok && data.dump.upbit.refPriceSource !== dumpRefPriceSource)
   );
-  if (priceOk && !pendleExpired && !dumpNeedsExpire && rpcOk && !expiredClaims) return { ...data, settlement, sources, funding };
+  if (priceOk && !pendleExpired && !dumpNeedsExpire && rpcOk && !expiredClaims && !cashExpired) return { ...data, settlement, sources, funding };
   const nextDump = data.dump !== undefined
     ? (dumpNeedsExpire
         ? expireDumpMonitorAt(dump, upbitOk, dumpPriceOk, dumpRefPriceUsd, dumpRefPriceSource, rpcOk)
@@ -213,6 +217,7 @@ export function capYtDisplayAt(data: CapYtSnapshotView, at: number) {
       : {}),
     scenarios: data.scenarios.map(row => ({
       ...row,
+      ...(cashExpired ? { hedgedNetPnlUsd: null } : {}),
       ...(pendleExpired || expiredClaims ? { expectedTotalReturnUsd: null, netPnlUsd: null, roiPct: null, breakevenCapPriceUsd: null, hedgedNetPnlUsd: null } : {}),
       ...(!priceOk ? { expectedCapValueUsd: null, expectedTotalReturnUsd: null, netPnlUsd: null, roiPct: null, hedgedNetPnlUsd: null } : {}),
     })),

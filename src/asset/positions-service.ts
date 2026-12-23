@@ -16,6 +16,9 @@ import { parseConnection, type Credentials } from './validation.ts';
 import { BINANCE_OPTIONS_SCOPE, POSITIONS_CATALOG } from './positions-catalog.ts';
 import type { PositionsExchangeId, ScopeDefinition } from './positions-catalog.ts';
 import type { HubPositions, Position, PositionCycle, PositionsScope } from './positions-types.ts';
+import { CAP_CASH_TTL, pendingCash, type CapCashRead } from '../cap-yt/cash.ts';
+import { CapCashEvidence, CashPending, capSignature, createBnbPriceReader, readCapCash } from './cap-history.ts';
+import { historyContext } from './positions-history.ts';
 import type { SnapshotScope } from './daily-positions.ts';
 import { POSITIONS_FAILED, PositionsPermissionError } from './positions-values.ts';
 import { accountHistory, historyGeneration, historyPermission, type AccountHistory, type HistoryGeneration } from './history-cache.ts';
@@ -53,6 +56,9 @@ type CycleRead = (credentials: Credentials, scope: string, request: CycleRequest
 /** `entryPrice` joins the signature so a close and same-size reopen between two reads is not mistaken for the old cycle. */
 type CycleSlot = { side: Position['side']; quantity: string; entryPrice: string | null; cycle: PositionCycle; at: number };
 type Entry = { revision: string; sessionRevision?: number; scope: PositionsScope; attemptedAt: number; touchedAt: number; pending?: Promise<void>; abort?: AbortController;
+  capJob?: AbortController;
+  capPromise?: Promise<void>;
+  capResult?: { signature: string; at: number; generation: HistoryGeneration; value: CapCashRead };
   restoredUnder?: HistoryGeneration; positionGeneration?: HistoryGeneration; cycles?: Map<string, CycleSlot>; cycleGeneration?: HistoryGeneration; cycleJob?: Promise<void>; cycleAbort?: AbortController };
 // Variational reads start a Python process per refresh. Lighter RH shares a 60-requests-per-minute limit with other
 // modules; its reader also reuses one account read per address for 30 seconds.
@@ -193,12 +199,12 @@ export function createPositionsService(options: PositionsServiceOptions = {}) {
   const concurrency = Math.max(1, Math.min(3, options.concurrency ?? 3));
   const limited = limiter(concurrency), cycleLimited = limiter(1);
   const filteredLimits = new Map(POSITIONS_CATALOG.map(({ id }) => [id, limiter(Math.max(1, concurrency - 1))]));
-  const stop = (entry: Entry) => { entry.abort?.abort(); entry.cycleAbort?.abort(); };
+  const stop = (entry: Entry) => { entry.abort?.abort(); entry.cycleAbort?.abort(); entry.capJob?.abort(); };
   const cacheKey = (key: string, scope: string) => JSON.stringify([key, scope]);
   function selectFile(file: Database | null) {
     if (file === activeFile) return;
     for (const entry of entries.values()) stop(entry);
-    entries.clear(); activeFile = file;
+    entries.clear(); capEvidence = undefined; activeFile = file;
   }
   function hideRevoked(scope: PositionsScope) {
     scope.status = 'error'; scope.positions = []; scope.fetchedAt = null; scope.error = POSITIONS_FAILED;
@@ -278,6 +284,43 @@ export function createPositionsService(options: PositionsServiceOptions = {}) {
       }
     }).catch(() => {}).finally(() => { entry.cycleJob = undefined; entry.cycleAbort = undefined; });
   }
+  const bnbPrices = createBnbPriceReader(fetcher);
+  let capRequestedAt = -Infinity;
+  let capEvidence: { signal: AbortSignal; proof: CapCashEvidence } | undefined;
+  // No extra connection, permission probe or credential cache. Only a verified Binance sample can start this job.
+  function scheduleCapCash(database: DatabaseSource, account: SourceAccount, entry: Entry, key: string,
+    c: Extract<Credentials, { exchange: 'binance' }>, at: number, generation: HistoryGeneration) {
+    const { positions, id: scope } = entry.scope;
+    if (entry.capJob || (scope !== 'um' && scope !== 'pm-um') || now() - capRequestedAt > 45_000) return;
+    const signature = capSignature(positions);
+    const last = entry.capResult;
+    if (last?.generation.current() && last.signature === signature && at >= last.at
+      && at - last.at < (last.value.cash ? 60_000 : 20_000)) return;
+    const abort = entry.capJob = new AbortController();
+    const signal = anySignal([abort.signal, generation.signal], CYCLE_DEADLINE);
+    const valid = () => !signal.aborted && entries.get(key) === entry && current(database, account, entry.revision)
+      && entry.scope.status === 'live' && capSignature(entry.scope.positions) === signature;
+    const history = accountHistory(database, account.key, entry.revision, scope, valid, generation);
+    const ctx = historyContext('binance', c, { signal, fetcher, now, history });
+    const save = (value: CapCashRead) => {
+      if (!abort.signal.aborted && generation.current() && entries.get(key) === entry
+        && current(database, account, entry.revision) && capSignature(entry.scope.positions) === signature) {
+        entry.capResult = { signature, at, generation, value };
+      }
+    };
+    // The data signal identifies one verified database/account/revision generation, even with independent database getters.
+    if (capEvidence?.signal !== generation.signal) capEvidence = { signal: generation.signal, proof: new CapCashEvidence() };
+    const other = accountHistory(database, account.key, entry.revision, scope === 'um' ? 'pm-um' : 'um', valid, generation);
+    entry.capPromise = readCapCash(ctx, scope, positions, at, history, bnbPrices(signal), { proof: capEvidence.proof, other }).then(cash => {
+      history.check();
+      save({ cash, issue: null });
+    }).catch(error => {
+      if (error instanceof PositionsPermissionError) {
+        if (generation.permissionCurrent() && current(database, account, entry.revision)) generation.deny(error);
+      } else save(pendingCash(error instanceof CashPending ? error.message : 'Binance 成交或资金费账单暂不可用，稍后重试'));
+    }).finally(() => { entry.capJob = undefined; entry.capPromise = undefined; }).catch(() => { entry.capResult = undefined; });
+  }
+
   function refresh(database: DatabaseSource, account: SourceAccount, entry: Entry, key: string, unseal: Unseal, reserveForPeer: boolean) {
     if (entry.pending) return;
     entry.scope.refreshing = true;
@@ -353,6 +396,9 @@ export function createPositionsService(options: PositionsServiceOptions = {}) {
         }
         entry.scope = { ...entry.scope, positions: observedAt === previousObservation ? entry.scope.positions : positions,
           status: 'live', refreshing: false, fetchedAt: observedAt, error: null };
+        if (c.exchange === 'binance' && !restored && !options.read && now() - capRequestedAt <= 45_000) {
+          scheduleCapCash(database, account, entry, key, c, startedAt, generation);
+        }
         if (cyclesFor(account.exchange, entry.scope.id)) scheduleCycles(database, account, entry, key, c, startedAt, generation);
       } catch (error) {
         if (error instanceof PositionsPermissionError) generation.deny(error);
@@ -490,8 +536,36 @@ export function createPositionsService(options: PositionsServiceOptions = {}) {
     if (readOptions.signal?.aborted) return first;
     return readSnapshot(database, unseal, { exchange, triggerRefresh: false });
   }
+  async function readForCapYt(database: DatabaseSource, unseal: Unseal) {
+    capRequestedAt = now();
+    const positions = await read(database, unseal, { wait: true, waitMs: 1800 });
+    const account = positions.exchanges.find(x => x.id === 'binance')?.accounts.find(a => a.configured);
+    if (!account) return { ...positions, capCash: () => pendingCash('未连接 Binance 只读账户，历史流水待核') };
+    const scopes = account.scopes.filter(s => s.id === 'um' || s.id === 'pm-um');
+    const scope = scopes[0];
+    if (scopes.length !== 1 || !scope || scope.status !== 'live' || scope.error) {
+      return { ...positions, capCash: () => pendingCash('等待 Binance 普通或组合保证金持仓确认') };
+    }
+    const key = cacheKey('binance', scope.id);
+    const entry = entries.get(key);
+    const signature = capSignature(scope.positions);
+    const sample = Date.parse(scope.fetchedAt ?? '');
+    const revision = account.revision;
+    const sampleGeneration = entry?.positionGeneration;
+    const capCash = (): CapCashRead => {
+      const result = entry?.capResult;
+      if (!entry || !revision || entry.revision !== revision || entries.get(key) !== entry || !sampleGeneration?.current() || !result?.generation.current()
+        || historyPermission(database(), 'binance', revision) !== 'verified' || entry.scope.status !== 'live'
+        || result.signature !== signature || capSignature(entry.scope.positions) !== signature
+        || !Number.isFinite(sample) || result.at > sample || now() - result.at > CAP_CASH_TTL
+        || revisionOf(connectionRow(database(), 'binance')?.encrypted ?? '') !== revision) return pendingCash();
+      return result.value;
+    };
+    // This private accessor never enters the HTTP positions view or the daily ledger.
+    return { ...positions, capCash };
+  }
   return {
-    read,
+    read, readForCapYt,
     /** Pure cached/local positions snapshot without triggering any external exchange refresh. */
     readCached(database: DatabaseSource, unseal: Unseal): Promise<HubPositions> {
       return readSnapshot(database, unseal, { triggerRefresh: false });
@@ -589,7 +663,7 @@ export function createPositionsService(options: PositionsServiceOptions = {}) {
       return { ready, positions };
     },
     async idle() {
-      while ([...entries.values()].some(entry => entry.pending || entry.cycleJob)) await Promise.allSettled([...entries.values()].flatMap(entry => [entry.pending, entry.cycleJob]));
+      while ([...entries.values()].some(entry => entry.pending || entry.cycleJob || entry.capPromise)) await Promise.allSettled([...entries.values()].flatMap(entry => [entry.pending, entry.cycleJob, entry.capPromise]));
     },
     close() { for (const entry of entries.values()) stop(entry); entries.clear(); },
   };

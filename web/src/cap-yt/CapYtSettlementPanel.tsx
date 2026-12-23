@@ -10,7 +10,15 @@ export function CapYtSettlementPanel({ data, ready }: { data: CapYtSnapshotView;
   const notes: string[] = [];
   if (s) {
     if (s.missingCosts) notes.push(`${s.missingCosts} 个钱包缺少原始投入`);
-    if (s.missingClaims) notes.push(pending ? `底息回溯还剩 ${fmtCapQty(pending, 0)} 块` : '底息历史或汇率未核清，可按钱包补录');
+    if (s.missingClaims) {
+      const interestIssue = wallets.find(w => w.interestIssue)?.interestIssue;
+      if (pending) notes.push(`底息回溯还剩 ${fmtCapQty(pending, 0)} 块`);
+      if (interestIssue || !pending) notes.push((interestIssue ?? '底息历史尚未核清') + '，可按钱包补录');
+    }
+    if (s.cashIssue) notes.push(s.cashIssue);
+    if (s.cash && hedge.positions.some(h => h.source === 'manual' || !h.id.startsWith('asset:binance:') || h.symbol !== 'CAPUSDT')) {
+      notes.push('其他合约和手动空单仅计锁价，历史收支仅含 Binance CAPUSDT');
+    }
     if (!s.confirmedCap) notes.push('暂无官方已分配 CAP');
     if (s.matchedCap === null) notes.push(hedge.positions.some(h => h.markDependentQty)
       ? '空单含随标记价变化的折算数量，暂停锁价核算' : '等待空单持仓更新');
@@ -31,22 +39,32 @@ export function CapYtSettlementPanel({ data, ready }: { data: CapYtSnapshotView;
     {!s ? <p className="capyt-note">{storage.degraded ? '等待本地记录恢复' : '等待钱包、链上余额和官方奖励快照核对完成'}</p> : <>
       <dl className="capyt-kv-grid capyt-settlement num">
         <div>
-          <dt>已配对锁定盈亏</dt>
+          <dt>{s.matchedCap === 0 && s.lockedPnlUsd !== null ? '已清仓净收支' : '锁定净盈亏'}</dt>
           <dd><strong className={s.lockedPnlUsd === null ? '' : s.lockedPnlUsd >= 0 ? 'capyt-pos' : 'capyt-neg'}>{fmtSignedUsd(s.lockedPnlUsd)}</strong></dd>
         </div>
-        <div><dt>已分配 CAP 成本价</dt><dd>{fmtUsd(s.costPerCapUsd, 6)}</dd></div>
+        <div><dt>已分配 CAP 净成本价</dt><dd>{fmtUsd(s.costPerCapUsd, 6)}</dd></div>
         <div><dt>{surplus === null ? '全额回本差额' : surplus < 0 ? '距收回全部投入还差' : '覆盖全部投入后结余'}</dt><dd>{fmtUsd(surplus === null ? null : Math.abs(surplus))}</dd></div>
         <div><dt>未配对 CAP 剩余成本价</dt><dd>{fmtUsd(s.remainingCostPerCapUsd, 6)}</dd></div>
         <div><dt>累计已领 YT 底息{overrides ? ` · ${overrides} 户补录` : ' · 链上'}</dt><dd>{fmtUsd(s.claimedYieldUsd)}</dd></div>
-        <div><dt>扣除已领息后净投入</dt><dd>{fmtUsd(s.netCostUsd)}</dd></div>
+        <div><dt>扣除底息与空单净收入后投入</dt><dd>{fmtUsd(s.netCostUsd)}</dd></div>
         <div><dt>已配对 / 官方已分配 CAP</dt><dd>{fmtCapQty(s.matchedCap, 2)} / {fmtCapQty(s.confirmedCap, 2)}</dd></div>
         <div><dt>配对金额 / 空单均价</dt><dd>{fmtUsd(s.matchedValueUsd)} / {fmtPriceUsd(s.matchedValueUsd != null && s.matchedCap ? hedge.weightedEntryPriceUsd : null, 6)}</dd></div>
+        {s.cash !== undefined && <>
+          <div><dt>已结算资金费</dt><dd>{fmtSignedUsd(s.cash?.fundingUsd ?? null)}</dd></div>
+          <div><dt>成交手续费</dt><dd>{fmtSignedUsd(s.cash?.feesUsd ?? null)}</dd></div>
+          <div><dt>已实现平仓盈亏</dt><dd>{fmtSignedUsd(s.cash?.realizedUsd ?? null)}</dd></div>
+          <div><dt>空单历史净收支</dt><dd>{fmtSignedUsd(s.cash?.netUsd ?? null)}</dd></div>
+        </>}
       </dl>
+      {s.cash && <p className="capyt-note">
+        Binance CAPUSDT 空单 · {fmtDateTime(s.cash.from)} 至 {fmtDateTime(s.cash.at)} · {s.cash.trades} 笔成交、{s.cash.fundingEvents} 笔资金费，含已清仓轮次。收款为正，支出为负。
+        {s.cash.bnbEstimated ? 'BNB 手续费按成交分钟开盘价估算。' : ''}
+      </p>}
       {notes.length ? <p className="capyt-note"><span className="capyt-badge warn">{notes.join(' · ')}</span></p> : null}
       <p className="capyt-footnote">
         {finalizedAt != null ? `底息链上已确认至 ${fmtDateTime(finalizedAt)}，之后领取的部分待确认。` : ''}
-        按 {fmtIsoShort(campaign.asOf)} 官方分配量平摊净投入。锁定盈亏 = 配对量 ×（空单均价 − 成本价），假设持有至兑付。
-        不含小时内外推、剩余 YT 市值、未领息、资金费、交易费和历史平仓盈亏。
+        净成本价按 {fmtIsoShort(campaign.asOf)} 官方分配量平摊。锁定净盈亏 = 配对金额 − 配对部分的 YT 净投入 + 全部空单历史净收支。
+        YT 净投入为原始投入减已领底息。假设持有至兑付，不含未领息、剩余 YT 市值、浮盈及未来费用。
       </p>
     </>}
   </section>;

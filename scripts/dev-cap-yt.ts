@@ -323,7 +323,9 @@ const feed = createCapYtFeed({
           { id: W2_ID, name: '新增仓位', label: '3c4d', address: W2_ADDR, unreadable: false },
         ],
       },
-  readAssetPositions: async (): Promise<HubPositions> => ({
+  readAssetPositions: async (): Promise<HubPositions & { capCash: () => import('../src/cap-yt/cash.ts').CapCashRead }> => ({
+    capCash: () => ({ cash: { at: now, from: CAP_YT_CAMPAIGN.startMs, fundingUsd: 17, feesUsd: -5, realizedUsd: 48,
+      netUsd: 60, trades: 19, fundingEvents: 22, bnbEstimated: false }, issue: null }),
     schemaVersion: 1,
     generatedAt: new Date(now).toISOString(),
     exchanges: values.empty

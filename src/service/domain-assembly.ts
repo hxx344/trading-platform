@@ -338,7 +338,7 @@ export function assembleDomainRuntimes(input: DomainAssemblyInput) {
     ? openCapYt(dir, {
       ...(asset ? {
         readEvmWallets: () => asset.evmWalletAddresses(),
-        readAssetPositions: () => asset.positions({ wait: false }),
+        readAssetPositions: () => asset.capYtPositions(),
       } : {}),
       perpetualQuotes: () => monitor?.perpetual?.liveQuotes() ?? [],
       ...capYtOptions,

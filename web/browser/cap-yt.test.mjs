@@ -1,3 +1,4 @@
+import { InterestUnavailable } from '../../src/cap-yt/interest.ts';
 // Cap Pendle YT-stcUSD 监控页真实无头 Chrome 浏览器验收（1280×800 与 390×844，严格 CSP，5 分区子路由）。
 import assert from 'node:assert/strict';
 import { after, before, describe, test } from 'node:test';
@@ -57,6 +58,7 @@ async function startCapYtPage(t, size, { empty = false, initialClock = Date.UTC(
       alertSendTest: async text => { sentTests.push(text); },
       clients: {
         async fetchInterest(addresses, head, at) {
+          if (sourceMode === 'historyMissing') throw new InterestUnavailable('历史汇率待核');
           if (sourceMode === 'walletPending') {
             return { head, through: head - 4060, finalizedBlock: head - 60, finalizedAt: at - 720_000, amounts: null };
           }
@@ -258,6 +260,9 @@ async function startCapYtPage(t, size, { empty = false, initialClock = Date.UTC(
             ],
           },
       readAssetPositions: async () => ({
+        capCash: () => sourceMode === 'cashMissing' ? { cash: null, issue: '等待 Binance 流水' } : {
+          cash: { at: clock, from: CAP_YT_CAMPAIGN.startMs, fundingUsd: 17, feesUsd: -5, realizedUsd: 48,
+            netUsd: 60, trades: 19, fundingEvents: 22, bnbEstimated: false }, issue: null },
         schemaVersion: 1,
         generatedAt: new Date(clock).toISOString(),
         exchanges: [{
@@ -465,34 +470,43 @@ describe('cap-yt browser', { concurrency: 2 }, () => {
     await save(0);
     await page.getByLabel('新增仓位 投入成本 USDC').fill('1000');
     await save(1);
-    // 148250 × 0.0428 − 6000 + 500 = 845.10，余下空单不计入。
-    await panel.getByText('+$845.10', { exact: true }).waitFor();
+    // 148250 × 0.0428 − 6000 + 500 + 60 = 905.10，余下空单不计入。
+    await panel.getByText('+$905.10', { exact: true }).waitFor();
+    for (const text of ['+$17.00', '-$5.00', '+$48.00', '+$60.00']) await panel.getByText(text, { exact: true }).waitFor();
     await panel.getByText(/超额空单 231,750 CAP/).waitFor();
-    await panel.getByText('$0.037099', { exact: true }).waitFor();
+    await panel.getByText('$0.036695', { exact: true }).waitFor();
     const override = page.getByLabel('主力钱包 补录已领底息 USD');
     await override.fill('0');
     await save(0);
-    await panel.getByText('+$345.10', { exact: true }).waitFor();
+    await panel.getByText('+$405.10', { exact: true }).waitFor();
     await override.fill('250');
     await save(0);
-    await panel.getByText('+$595.10', { exact: true }).waitFor();
+    await panel.getByText('+$655.10', { exact: true }).waitFor();
     await override.fill('');
     await save(0);
-    await panel.getByText('+$845.10', { exact: true }).waitFor();
+    await panel.getByText('+$905.10', { exact: true }).waitFor();
     await refreshWith('rateOnly');
     await page.getByText('$CAP 现价 —', { exact: true }).waitFor();
     for (const size of [viewport, mobile]) {
       await page.setViewportSize(size);
-      await panel.getByText('+$845.10', { exact: true }).waitFor();
+      await panel.getByText('+$905.10', { exact: true }).waitFor();
       await assertCleanLayout(page, '锁定盈亏 ' + size.width);
       if (process.env.CAP_YT_SCREENSHOT_DIR) {
         await panel.screenshot({ caret: 'initial', path: process.env.CAP_YT_SCREENSHOT_DIR + '/lock-' + size.width + '.png' });
       }
     }
     await page.setViewportSize(viewport);
+    await refreshWith('historyMissing');
+    await panel.getByText(/历史汇率待核/).waitFor();
+    assert.equal(await panel.getByText('+$905.10', { exact: true }).count(), 0);
+    await panel.getByText('+$60.00', { exact: true }).waitFor();
+    await refreshWith('cashMissing');
+    await panel.getByText(/等待 Binance 流水/).waitFor();
+    await panel.getByText('$500.00', { exact: true }).waitFor();
+    assert.equal(await panel.getByText('+$905.10', { exact: true }).count(), 0);
     await refreshWith('stale');
     await panel.getByText(/等待空单持仓更新/).waitFor();
-    assert.equal(await panel.getByText('+$845.10', { exact: true }).count(), 0);
+    assert.equal(await panel.getByText('+$905.10', { exact: true }).count(), 0);
     assert.deepEqual(consoleErrors.filter(s => !s.includes('404')), []);
   });
   test('桌面 1280×800：4 分区路由、双进度条、健康抽屉、成本编辑、对冲方案与空单、告警 L089 与 R3 时效保护', async t => {

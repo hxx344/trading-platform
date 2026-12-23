@@ -881,3 +881,76 @@ test('跨模块复用 Hyperliquid 持仓回退：无独立连接时读复用地�
   assert.equal(perp3.status, 'unconfigured');
   assert.deepEqual(perp3.positions, []);
 });
+
+test('Cap YT 在空仓读取完整历史，普通持仓入口不触发或泄漏，拒权和换账户立即撤下', async t => {
+  const f = fixture(); await f.save();
+  const start = Date.parse('2026-11-26T09:00:00Z');
+  let clock = start + 300_000, calls = 0, denied = false;
+  const service = createPositionsService({ now: () => clock, cycle: null,
+    permission: async () => { if (denied) throw new PositionsPermissionError(POSITIONS_FAILED); },
+    fetcher: async input => {
+      const url = new URL(String(input));
+      if (url.hostname === 'papi.binance.com') throw new Error('classic only');
+      if (url.pathname.endsWith('/positionRisk') || url.pathname.endsWith('/position')) return Response.json([]);
+      assert.equal(url.searchParams.get('symbol'), 'CAPUSDT');
+      calls++;
+      if (url.pathname.endsWith('/income')) return Response.json([
+        { symbol: 'CAPUSDT', incomeType: 'FUNDING_FEE', asset: 'USDT', income: '5', time: start + 1, tranId: 1 },
+      ]);
+      return Response.json(['SELL', 'BUY'].map((side, i) => ({ symbol: 'CAPUSDT', positionSide: 'SHORT', side,
+        time: start + i * 2, qty: '100', price: '0.09', id: 10 + i, realizedPnl: i ? '3' : '0', commission: '1', commissionAsset: 'USDT' })));
+    },
+  });
+  t.after(() => { service.close(); f.database.close(); });
+  const read = () => service.readForCapYt(() => f.database, f.unseal);
+  await service.read(() => f.database, f.unseal, { wait: true });
+  await service.idle();
+  assert.equal(calls, 0);
+  clock += 6_000;
+  const snap = await read();
+  await service.idle();
+  assert.equal(snap.capCash().cash?.netUsd, 6);
+  assert.equal(calls, 2);
+  assert.ok(!JSON.stringify(snap).includes('netUsd'));
+  assert.ok(!('capCash' in await service.read(() => f.database, f.unseal)));
+  denied = true; clock += 6000;
+  await read(); await service.idle();
+  assert.equal(snap.capCash().cash, null);
+  assert.equal(calls, 2);
+  denied = false; clock += 6000;
+  const renewed = await read(); await service.idle();
+  assert.equal(renewed.capCash().cash?.netUsd, 6);
+  assert.equal(snap.capCash().cash, null);
+  await f.save();
+  assert.equal(renewed.capCash().cash, null);
+});
+
+test('Cap YT 同一服务改用独立数据库 getter，旧库未完成的回补不得写入新库', async t => {
+  const a = fixture(), b = fixture(); await a.save(); await b.save(); await b.save();
+  const start = Date.parse('2026-11-26T09:00:00Z');
+  const starts: number[] = [];
+  let first = true;
+  const service = createPositionsService({ now: () => start + 3_600_000, cycle: null,
+    permission: async () => {}, fetcher: async input => {
+      const url = new URL(String(input));
+      if (url.hostname === 'papi.binance.com') throw new Error('classic only');
+      if (url.pathname.endsWith('/positionRisk') || url.pathname.endsWith('/position')) return Response.json([]);
+      if (url.pathname.endsWith('/income')) {
+        if (first) throw new Error('timeout');
+        return Response.json([]);
+      }
+      starts.push(Number(url.searchParams.get('startTime')));
+      return Response.json(first ? ['SELL', 'BUY'].map((side, i) => ({ symbol: 'CAPUSDT', positionSide: 'SHORT', side,
+        time: start + i, qty: '10', price: '0.09', id: 10 + i, realizedPnl: i ? '8' : '0', commission: '1', commissionAsset: 'USDT' })) : []);
+    },
+  });
+  t.after(() => { service.close(); a.database.close(); b.database.close(); });
+  const old = await service.readForCapYt(() => a.database, a.unseal); await service.idle();
+  assert.equal(old.capCash().cash, null);
+  first = false;
+  const fresh = await service.readForCapYt(() => b.database, b.unseal); await service.idle();
+  assert.deepEqual(starts, [start, start]);
+  assert.equal(fresh.capCash().cash?.netUsd, 0);
+  assert.equal(old.capCash().cash, null);
+  assert.equal(b.database.prepare("SELECT COUNT(*) AS n FROM asset_history_windows WHERE data!='[]'").get<{ n: number }>()!.n, 0);
+});

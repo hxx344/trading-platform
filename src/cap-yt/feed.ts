@@ -7,6 +7,7 @@ import { anySignal } from '../any-signal.mjs';
 import { markImmutableView } from '../read-view-server.ts';
 import { untilAborted } from '../until-aborted.ts';
 import type { AssetEvmWalletsResult } from '../asset/store.ts';
+import { pendingCash, type CapCashRead } from './cash.ts';
 import type { HubPositions } from '../asset/positions-types.ts';
 import type { FeishuCard } from '../service/feishu-card.ts';
 import { createCapYtAlertEngine, type CapYtAlertsView } from './alerts.ts';
@@ -67,7 +68,7 @@ export interface CapYtFeedOptions {
   clients?: CapYtClients;
   store?: CapYtStore;
   readEvmWallets?: () => Promise<AssetEvmWalletsResult>;
-  readAssetPositions?: () => Promise<HubPositions>;
+  readAssetPositions?: () => Promise<HubPositions & { capCash?: () => CapCashRead }>;
   perpetualQuotes?: () => readonly CapPerpetualQuoteInput[];
   alertRobotName?: string | null;
   alertNotify?: (text: string, card?: FeishuCard) => boolean;
@@ -107,6 +108,7 @@ export interface CapYtFeed {
 
 interface LastCollectedState {
   collectedAt: number;
+  capCash?: () => CapCashRead;
   assetImported: boolean;
   positionsStatus: 'ok' | 'unconfigured' | 'unavailable';
   campaign: CapYtCampaignInput;
@@ -228,6 +230,9 @@ export function createCapYtFeed(options: CapYtFeedOptions = {}): CapYtFeed {
   // 按场所跟踪未平仓量采样状态：失败或过期后仅接受更晚的 openInterestAt 恢复，防止重放旧缓存或价格刷新续期 (#235)。
   const oiTrackByVenue = new Map<string, { ok: boolean; at: number | null }>();
 
+  function cashRead() {
+    try { return collected.capCash?.(); } catch { return pendingCash('等待账户重新核对'); }
+  }
   function rebuildSnapshot(snapshotAt: number): CapYtSnapshotView {
     const costMap = store.listCostBasis();
     const manualHedges = store.listManualHedges();
@@ -277,6 +282,7 @@ export function createCapYtFeed(options: CapYtFeedOptions = {}): CapYtFeed {
       market: collected.market,
       wallets,
       autoHedges: collected.autoHedges,
+      capCash: cashRead(),
       manualHedges: manualHedges ?? [],
       funding: collected.funding,
       morphoMarkets: collected.morphoMarkets,
@@ -406,6 +412,8 @@ export function createCapYtFeed(options: CapYtFeedOptions = {}): CapYtFeed {
     let positionsStatus: LastCollectedState['positionsStatus'] = 'unavailable';
     let positionsHealth: CapYtSourceHealth = { ok: false, at: collected.sources.positions.at, error: '自动持仓不可用' };
     let autoHedges: CapYtHedgePositionView[] = collected.autoHedges;
+    let capCash: (() => CapCashRead) | undefined = options.readAssetPositions
+      ? () => pendingCash('等待 Binance 仓位与流水更新') : undefined;
 
     if (options.readEvmWallets) {
       const [walletsRes, posRes] = await Promise.allSettled([
@@ -430,6 +438,7 @@ export function createCapYtFeed(options: CapYtFeedOptions = {}): CapYtFeed {
         };
       }
       if (posRes.status === 'fulfilled' && posRes.value) {
+        capCash = posRes.value.capCash;
         const read = readCapHedges(posRes.value, now());
         autoHedges = read.hedges;
         if (read.error) {
@@ -459,8 +468,9 @@ export function createCapYtFeed(options: CapYtFeedOptions = {}): CapYtFeed {
       value => ({ ok: true as const, value }),
       error => ({ ok: false as const, error }),
     );
+    const eligibility = campaignRequest.then(res => Date.parse((res.ok ? res.value.asOf : collected.campaign.asOf) ?? ''));
     const [rpcRes, capRes, pendleRes, priceRes, upbitRes, accountResults] = await Promise.all([
-      clients.fetchOnchainYt(validAddresses, pollSignal).then(
+      clients.fetchOnchainYt(validAddresses, pollSignal, eligibility).then(
         value => ({ ok: true as const, value, receivedAt: now() }),
         error => ({ ok: false as const, error }),
       ),
@@ -514,7 +524,7 @@ export function createCapYtFeed(options: CapYtFeedOptions = {}): CapYtFeed {
     }
 
     const blockAt = rpcRes.ok ? rpcRes.value.blockTimestamp : null;
-    const epoch = Date.parse((capRes.ok ? capRes.value.asOf : collected.campaign.asOf) ?? '');
+    const epoch = await eligibility;
     const readAt = now();
     const badBlock = blockAt != null && (!Number.isSafeInteger(blockAt) || blockAt > readAt
       || readAt - blockAt > staleAfterMs || blockAt < epoch);
@@ -793,6 +803,7 @@ export function createCapYtFeed(options: CapYtFeedOptions = {}): CapYtFeed {
     alerts.syncDumpOnchainWallets(rpcRes.ok ? rpcRes.value.dumpWallets : undefined, dumpRpcOk);
     collected = {
       collectedAt: finishedAt,
+      capCash,
       assetImported,
       positionsStatus,
       campaign: nextCampaign,
@@ -906,6 +917,10 @@ export function createCapYtFeed(options: CapYtFeedOptions = {}): CapYtFeed {
 
   function liveSnapshot(): CapYtSnapshotView {
     const at = now();
+    if (collected.capCash && cachedSnapshot.settlement) {
+      const latest = cashRead();
+      if (latest?.cash !== cachedSnapshot.settlement.cash && (latest?.cash || cachedSnapshot.settlement.cash)) return commitSnapshot(at);
+    }
     if (
       cachedSnapshotValidUntil !== null
       && at >= cachedSnapshotEvalAt

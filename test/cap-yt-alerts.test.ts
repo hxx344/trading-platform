@@ -1170,7 +1170,8 @@ test('首节点只读到普通余额时继续找同块余额，次节点不可�
     fetchImpl: async (url, init) => {
       const first = url.includes('first');
       const { method, params } = JSON.parse(String(init.body));
-      const height = !first && mode === 'behind' ? 99 : !first && mode === 'future' ? 101 : 100;
+      const height = first ? (mode === 'stale' ? 80 : mode === 'beforeEpoch' ? 99 : 100)
+        : mode === 'behind' ? 99 : mode === 'future' ? 101 : 100;
       const time = 1_796_918_400 + height * 12;
       const hash = first ? txHashOf('1111') : txHashOf('2222');
       const reply = (result: unknown) => Response.json({ id: 1, jsonrpc: '2.0', result });
@@ -1178,7 +1179,7 @@ test('首节点只读到普通余额时继续找同块余额，次节点不可�
         const reorg = first && mode === 'reorg' && params[0] !== 'latest';
         return reply({ number: '0x' + height.toString(16), timestamp: '0x' + time.toString(16), hash: reorg ? txHashOf('3333') : hash });
       }
-      const unsupported = first ? !['partialAnchor', 'reorg'].includes(mode) : ['unsupported', 'partialPlain', 'reorg'].includes(mode);
+      const unsupported = first ? !['partialAnchor', 'reorg', 'stale', 'beforeEpoch'].includes(mode) : ['unsupported', 'partialPlain', 'reorg'].includes(mode);
       if (typeof params[1] === 'object' && unsupported) {
         return Response.json({ id: 1, jsonrpc: '2.0', error: { code: -32602 } });
       }
@@ -1195,6 +1196,12 @@ test('首节点只读到普通余额时继续找同块余额，次节点不可�
     assert.equal(found.endpointLabel, 'second.invalid', mode);
     assert.equal(found.balances.get(BUYER_A), 2);
     assert.equal(found.blockHash, mode === 'partialPlain' ? null : txHashOf('2222'));
+  }
+  for (mode of ['stale', 'beforeEpoch']) {
+    const epoch = mode === 'beforeEpoch' ? (1_796_918_400 + 100 * 12) * 1000 : 0;
+    const found = await clients.fetchOnchainYt([BUYER_A], undefined, Promise.resolve(epoch));
+    assert.equal(found.endpointLabel, 'second.invalid', mode);
+    assert.equal(found.blockHash, txHashOf('2222'));
   }
   for (mode of ['unsupported', 'behind', 'partial', 'future']) {
     const fallback = await clients.fetchOnchainYt([BUYER_A]);

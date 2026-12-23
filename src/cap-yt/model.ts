@@ -7,6 +7,7 @@ import {
   type CapDumpUpbitMarketView,
   type CapYtDumpMonitorView,
 } from './dump-model.ts';
+import { CAP_CASH_TTL, type CapCashRead, type CapCash } from './cash.ts';
 import type { HubPositions } from '../asset/positions-types.ts';
 import type { InterestIssue } from './interest.ts';
 
@@ -23,6 +24,7 @@ export interface CapYtSourceHealth {
   detail?: string;
 }
 
+export const CAP_YT_CASH_MAX_AGE_MS = CAP_CASH_TTL;
 export const CAP_YT_PRICE_MAX_AGE_MS = 180_000;
 export const CAP_YT_FUNDING_MAX_AGE_MS = 300_000;
 export const CAP_YT_OI_MAX_AGE_MS = 300_000;
@@ -280,6 +282,9 @@ export interface CapYtAlertsSummary {
 }
 
 export interface CapYtSettlement {
+  cash?: CapCash | null;
+  cashIssue?: string | null;
+  ytNetCostUsd?: number | null;
   confirmedCap: number;
   missingCosts: number;
   missingClaims: number;
@@ -563,7 +568,7 @@ export function readCapHedges(positions: HubPositions, now: number) {
             symbol: pos.symbol || pos.instrumentId,
             qty: roundNum(qty, 4) ?? qty,
             ...(unitUpper.includes('USD') ? { markDependentQty: true } : {}),
-            entryPriceUsd: roundNum(entry, 6),
+            entryPriceUsd: entry,
             markPriceUsd: roundNum(mark, 6),
             notionalUsd: roundNum(notional, 2),
             unrealizedPnlUsd: roundNum(upnl, 2),
@@ -600,6 +605,7 @@ export interface BuildCapYtSnapshotInput {
   market: CapYtMarketInput;
   wallets: readonly CapYtWalletInput[];
   autoHedges: readonly CapYtHedgePositionView[];
+  capCash?: CapCashRead;
   manualHedges: readonly CapYtManualHedgeRecord[];
   funding: readonly CapYtFundingVenueView[];
   morphoMarkets?: readonly CapYtMorphoMarketInput[];
@@ -865,24 +871,37 @@ export function buildCapYtSnapshot(input: BuildCapYtSnapshotInput): CapYtSnapsho
 
   // 锁价只配官方已分配量，剔除 ticking、预期底息、未对冲市值与反向合约按标记价折出的数量。
   const confirmed = input.wallets.reduce((sum, w) => sum + (finiteNonNeg(w.accruedCap) ?? 0), 0);
-  const unitCost = netCost !== null && confirmed > 0 ? netCost / confirmed : null;
+  // 全部已结算现金只加一次。配对利润按原 YT 净投入分摊，摊薄成本则按全部已分配量计算。
+  const cash = input.capCash?.cash ?? null;
+  const cashValid = cash && sources.positions.ok && capYtFreshAt(cash.at, now, CAP_YT_CASH_MAX_AGE_MS)
+    && cash.from === CAP_YT_CAMPAIGN.startMs && cash.at >= cash.from
+    && [cash.netUsd, cash.feesUsd, cash.realizedUsd, cash.fundingUsd].every(Number.isFinite)
+    && Math.abs(cash.netUsd - (cash.realizedUsd + cash.feesUsd + cash.fundingUsd)) < 1e-6;
+  const settled = cashValid ? cash.netUsd : input.capCash ? null : 0;
+  const adjusted = netCost !== null && settled !== null ? netCost - settled : null;
+  const unitCost = adjusted !== null && confirmed > 0 ? adjusted / confirmed : null;
   const fixedShorts = sources.positions.ok && input.positionsStatus !== 'unavailable'
     && !allHedges.some(h => h.markDependentQty);
   const matched = fixedShorts ? Math.min(confirmed, totalHedgedCap) : null;
   const completeEntry = allHedges.every(h => h.entryPriceUsd !== null && h.entryPriceUsd > 0);
   const matchedValue = matched === null ? null : matched === 0 ? 0
     : completeEntry && weightedEntryPriceUsd !== null ? matched * weightedEntryPriceUsd : null;
-  const surplus = matchedValue !== null && netCost !== null ? matchedValue - netCost : null;
+  const surplus = matchedValue !== null && adjusted !== null ? matchedValue - adjusted : null;
   // 小于空单数量展示精度的尾差不能充当剩余单价的分母。
   const unmatched = matched === null ? null : confirmed - matched;
   const settlement: CapYtSettlement | null = canSettle ? {
     confirmedCap: roundNum(confirmed, 4) ?? 0, missingCosts, missingClaims,
-    claimedYieldUsd: roundNum(claimedYieldUsd, 2), netCostUsd: roundNum(netCost, 2),
+    ...(input.capCash ? { cash: cashValid ? cash : null,
+      cashIssue: cashValid ? null : (input.capCash.issue ?? '部分持仓未就绪或历史流水已过期，等待更新'),
+      ytNetCostUsd: roundNum(netCost, 2) } : {}),
+    claimedYieldUsd: roundNum(claimedYieldUsd, 2), netCostUsd: roundNum(adjusted, 2),
     costPerCapUsd: roundNum(unitCost, 8), matchedCap: roundNum(matched, 4),
     excessShortCap: fixedShorts ? roundNum(Math.max(0, totalHedgedCap - confirmed), 4) : null,
     matchedValueUsd: roundNum(matchedValue, 2),
-    lockedPnlUsd: matched !== null && matched > 0 && matchedValue !== null && unitCost !== null
-      ? roundNum(matchedValue - matched * unitCost, 2) : null,
+    lockedPnlUsd: matched !== null && matched > 0 && matchedValue !== null && netCost !== null && settled !== null
+      ? roundNum(matchedValue - matched * (netCost / confirmed) + settled, 2)
+      : matched === 0 && totalHedgedCap === 0 && confirmed > 0 && netCost !== null && cashValid && cash.trades > 0
+        ? roundNum(cash.netUsd, 2) : null,
     recoverySurplusUsd: roundNum(surplus, 2),
     remainingCostPerCapUsd: surplus !== null && unmatched !== null && (roundNum(unmatched, 4) ?? 0) > 0
       ? roundNum(-surplus / unmatched, 8) : null,
@@ -923,9 +942,9 @@ export function buildCapYtSnapshot(input: BuildCapYtSnapshotInput): CapYtSnapsho
     const sRoi = sNetPnl !== null && basisUsd !== null && basisUsd > 0 ? (sNetPnl / basisUsd) * 100 : null;
     const sBreakeven = netBurnUsd !== null && totCap > 0 ? Math.max(0, netBurnUsd) / totCap : null;
     let hedgedNetPnlUsd: number | null = null;
-    if (netBurnUsd !== null && capPriceUsd !== null && lockedCapValueUsd !== null) {
+    if (netBurnUsd !== null && capPriceUsd !== null && lockedCapValueUsd !== null && settled !== null) {
       const unhedgedVal = (totCap - totalHedgedCap) * capPriceUsd;
-      hedgedNetPnlUsd = lockedCapValueUsd + unhedgedVal - netBurnUsd;
+      hedgedNetPnlUsd = lockedCapValueUsd + unhedgedVal - netBurnUsd + settled;
     }
     return {
       id: spec.id,

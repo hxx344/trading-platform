@@ -28,24 +28,30 @@ export function binanceTrades(ctx: HistoryContext, scope: string, symbol: string
   return historyWindow<HistoryTrade>({ ...bounds, instrument: symbol, source: path, time: row => millis(row.time),
     fetch: async (from, to) => (await binanceRange(ctx, path, { symbol }, from, to ?? bounds.anchor, 0, to === null)).map(row => fields(row, BINANCE_TRADE)),
     complete: rows => completeTrades(rows, ['commission', 'commissionAsset', 'realizedPnl']),
-    decode: rows => unique(rows, row => identifier(row.id), row => {
-      if (row.symbol !== symbol || (row.side !== 'BUY' && row.side !== 'SELL') || !['BOTH', 'LONG', 'SHORT'].includes(String(row.positionSide))) throw new Error(POSITIONS_INVALID);
-      return { kind: 'trade', id: identifier(row.id), time: millis(row.time), symbol, side: row.side === 'BUY' ? 'buy' : 'sell',
-        positionSide: row.positionSide === 'BOTH' ? 'net' : row.positionSide === 'LONG' ? 'long' : 'short',
-        quantity: positive(row.qty), price: positive(row.price), realizedPnl: optional(row.realizedPnl),
-        fee: fee(row.commission), feeCurrency: row.commissionAsset ? text(row.commissionAsset) : null };
-    }) });
+    decode: rows => decodeBinanceTrades(rows, symbol) });
+}
+export function decodeBinanceTrades(rows: HistoryRow[], symbol: string): HistoryTrade[] {
+  return unique(rows, row => identifier(row.id), row => {
+    if (row.symbol !== symbol || (row.side !== 'BUY' && row.side !== 'SELL') || !['BOTH', 'LONG', 'SHORT'].includes(String(row.positionSide))) throw new Error(POSITIONS_INVALID);
+    return { kind: 'trade', id: identifier(row.id), time: millis(row.time), symbol, side: row.side === 'BUY' ? 'buy' : 'sell',
+      positionSide: row.positionSide === 'BOTH' ? 'net' : row.positionSide === 'LONG' ? 'long' : 'short',
+      quantity: positive(row.qty), price: positive(row.price), realizedPnl: optional(row.realizedPnl),
+      fee: fee(row.commission), feeCurrency: row.commissionAsset ? text(row.commissionAsset) : null };
+  });
 }
 export function binanceFunding(ctx: HistoryContext, scope: string, symbol: string, bounds: HistoryBounds) {
   const path = scope === 'pm-um' ? '/papi/v1/um/income' : '/fapi/v1/income';
   return historyWindow<CycleCash>({ ...bounds, instrument: symbol, source: path, time: row => millis(row.time),
     fetch: async (from, to) => (await binanceRange(ctx, path, { symbol, incomeType: 'FUNDING_FEE' }, from, to ?? bounds.anchor)).map(row => fields(row, BINANCE_CASH)),
-    decode: rows => rows.map(row => {
-      if (row.symbol !== symbol || row.incomeType !== 'FUNDING_FEE') throw new Error(POSITIONS_INVALID);
-      // The transport may round an int64 tranId. Keep each event independently of the display id.
-      const id = typeof row.tranId === 'number' && Number.isFinite(row.tranId) && row.tranId >= 0 ? String(row.tranId) : identifier(row.tranId);
-      return { id, time: millis(row.time), kind: 'funding', amount: decimal(row.income), currency: text(row.asset) };
-    }) });
+    decode: rows => decodeBinanceFunding(rows, symbol) });
+}
+export function decodeBinanceFunding(rows: HistoryRow[], symbol: string): CycleCash[] {
+  return rows.map(row => {
+    if (row.symbol !== symbol || row.incomeType !== 'FUNDING_FEE') throw new Error(POSITIONS_INVALID);
+    // The transport may round an int64 tranId. Keep each event independently of the display id.
+    const id = typeof row.tranId === 'number' && Number.isFinite(row.tranId) && row.tranId >= 0 ? String(row.tranId) : identifier(row.tranId);
+    return { id, time: millis(row.time), kind: 'funding', amount: decimal(row.income), currency: text(row.asset) };
+  });
 }
 
 const BYBIT_LEDGER = ['symbol', 'id', 'category', 'currency', 'baseCoin', 'transactionTime', 'type', 'side', 'qty', 'tradePrice', 'size', 'cashFlow', 'fee', 'funding'];

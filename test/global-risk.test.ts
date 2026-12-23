@@ -1671,8 +1671,12 @@ test('CrossEx 股票标记价冲突时回退到无歧义盘口，两侧任一冲
   const mid = await overview();
   assert.equal(mid.overallLevel, 'normal');
   assert.equal(mid.risk.totalGrossNotionalUsd, 250_000);
-  for (const side of ['bid', 'ask']) {
-    update(at, { [side]: 50 });
+  const markOnly = quote;
+  for (const side of ['bid', 'ask'] as const) {
+    quote = markOnly;
+    const conflict = update(at, { [side]: 50 });
+    assert.equal(conflict.equityEvidence?.[side]?.ambiguous, true);
+    assert.equal(conflict.equityEvidence?.[side === 'bid' ? 'ask' : 'bid']?.ambiguous, false);
     const missing = await overview();
     assert.equal(missing.overallLevel, 'warn');
     assert.match(missing.risk.dataQuality.note!, /GATE_FUTURE_KORU_USDT/);

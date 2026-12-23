@@ -1568,6 +1568,7 @@ test('系统更新授权跨正常重启、固定 24 小时、绑定会话和验�
   restart();
   assert.equal(allowed(), false);
   await issue();
+  rt.database.db.exec("CREATE TRIGGER deny_delete BEFORE DELETE ON update_grants BEGIN SELECT RAISE(ABORT, 'fixture'); END");
   await rt.totp.regenerateRecoveryCodes();
   restart();
   assert.equal(allowed(), false, '重启时也必须识别恢复码组变化');
@@ -1576,7 +1577,11 @@ test('系统更新授权跨正常重启、固定 24 小时、绑定会话和验�
   restart();
   assert.equal(allowed(), false, '恢复时因子缺失，不能在密码校验下继承更新授权');
   await issue();
-  rt.database.db.exec("CREATE TRIGGER deny_delete BEFORE DELETE ON update_grants BEGIN SELECT RAISE(ABORT, 'fixture'); END");
+  rt.stepUp.setRequireWithout2fa(true);
+  assert.equal(allowed(), false);
+  restart();
+  assert.equal(allowed(), false, '旧记录无法清理时，重启也只能恢复当前策略的授权');
+  await issue();
   rt.bridge.stepUp!.revokeSession('a');
   assert.equal(allowed(), false, '撤销落盘失败也须停止使用已有授权');
 });
@@ -2007,6 +2012,12 @@ test('P2-2: POST /api/security/totp/regenerate-recovery 立即吊销既有 Step-
     assert.equal(leakedStepUp.status, 200);
     const leakedToken = ((await leakedStepUp.json()) as { token: string }).token;
 
+    // 恢复码写入后，旧更新授权物理删除失败仍须交付一次性新码。
+    const update = await postJson('/api/security/step-up', cookieA, { scope: 'update', password: PASSWORD });
+    assert.equal(update.status, 200);
+    const updateCookie = cookieA + '; ' + update.headers.getSetCookie()[0]!.split(';')[0];
+    security.database.db.exec("CREATE TRIGGER deny_cleanup BEFORE DELETE ON update_grants BEGIN SELECT RAISE(ABORT, 'fixture'); END");
+
     // Session A rotates recovery codes with a fresh TOTP Step-Up token.
     now += 30_000;
     const ownerStepUp = await postJson('/api/security/step-up', cookieA, { code: generateTotp(setup.secretBase32, now), scope: 'regenerate' });
@@ -2014,7 +2025,13 @@ test('P2-2: POST /api/security/totp/regenerate-recovery 立即吊销既有 Step-
     const ownerToken = ((await ownerStepUp.json()) as { token: string }).token;
     const regen = await postJson('/api/security/totp/regenerate-recovery', cookieA, {}, { [STEP_UP_HEADER]: ownerToken });
     assert.equal(regen.status, 200);
-    const regenBody = await regen.json() as { status: { stepUp: { sessionStepUpExpiresAt: number | null } } };
+    const regenBody = await regen.json() as { recoveryCodes: string[]; status: { stepUp: { sessionStepUpExpiresAt: number | null } } };
+    assert.equal(regenBody.recoveryCodes.length, 8);
+    assert.notDeepEqual(regenBody.recoveryCodes, confirmed.recoveryCodes);
+    assert.equal(security.database.db.prepare('SELECT COUNT(*) AS n FROM update_grants').get()!.n, 1);
+    assert.equal((await postJson('/api/update/apply', updateCookie)).status, 403);
+    assert.equal((await fetch(base + '/api/security/status', { headers: { cookie: cookieA } })).status, 200);
+    assert.equal((await security.totp.verify(regenBody.recoveryCodes[0]!)).ok, true);
     assert.equal(regenBody.status.stepUp.sessionStepUpExpiresAt, null, '重置恢复码响应中的活跃 Step-Up 状态须立即清空');
 
     // Both the leaked recovery-code token AND the owner's previous token MUST be revoked immediately.

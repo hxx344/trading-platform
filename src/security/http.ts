@@ -133,7 +133,7 @@ export function securityHttp({ totp, throttle, audit, stepUp, keyRotation, clien
           const { code } = exactKeys(await request.readJson(), ['code']);
           if (typeof code !== 'string') return bad('totp_invalid_code', '请输入 6 位动态验证码');
           const result = await totp.confirmSetup(sid, code);
-          stepUp.revokeAll();
+          stepUp.policyChanged();
           return ok({ ...result, status: buildStatus(sid) });
         },
       },
@@ -144,7 +144,7 @@ export function securityHttp({ totp, throttle, audit, stepUp, keyRotation, clien
           const sid = requireSession(request);
           exactKeys(await request.readJson(), []);
           const result = totp.disable();
-          stepUp.revokeAll();
+          stepUp.policyChanged();
           return ok({ ...result, status: buildStatus(sid) });
         },
       },
@@ -155,7 +155,7 @@ export function securityHttp({ totp, throttle, audit, stepUp, keyRotation, clien
           const sid = requireSession(request);
           exactKeys(await request.readJson(), []);
           const result = await totp.regenerateRecoveryCodes();
-          stepUp.revokeAll();
+          stepUp.policyChanged();
           return ok({ ...result, status: buildStatus(sid) });
         },
       },

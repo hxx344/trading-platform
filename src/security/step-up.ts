@@ -325,11 +325,13 @@ export interface StepUpManagerOptions {
   hasLoginPassword?: () => boolean;
   now?: () => number;
   monotonicNow?: () => number;
+  log?: (line: string) => void;
   ttlMs?: number;
 }
 
 export interface StepUpManager extends NonNullable<SecurityHttpBridge['stepUp']> {
   clearVolatile(): void;
+  policyChanged(): void;
   beginIssueRead(sessionId: string): () => void;
   status(sessionId: string, browser?: BrowserProof): StepUpStatusView;
   recordActivity(sessionId: string, browser?: BrowserProof): boolean;
@@ -352,6 +354,7 @@ export function createStepUpManager({
   hasLoginPassword = () => Boolean(verifyLoginPassword),
   now = Date.now,
   monotonicNow = () => performance.now(),
+  log = line => process.stderr.write(`${line}\n`),
   ttlMs = STEP_UP_TTL_MS,
 }: StepUpManagerOptions): StepUpManager {
   db.exec(`
@@ -366,7 +369,7 @@ export function createStepUpManager({
   const upsertSetting = db.prepare(`
     INSERT INTO security_settings (key, value, updated_at)
     VALUES (?, ?, ?)
-    ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at
+    ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = MAX(updated_at + 1, excluded.updated_at)
   `);
 
   const tokens = new Map<string, ActiveStepUpToken>();
@@ -376,7 +379,7 @@ export function createStepUpManager({
     const setting = selectSetting.get(SETTING_REQUIRE_WITHOUT_2FA);
     if (factor === null || (factor === 'disabled' && setting?.value !== '1')) return null;
     return digestToken(JSON.stringify([factor, setting?.value, setting?.updated_at]));
-  });
+  }, log);
   // 撤销同时使尚在异步核验中的请求失效，迟到结果不得重建授权。
   const pending = new Set<{ sessionId: string }>();
   function clearSessionVolatile(sessionId: string): void {
@@ -399,12 +402,14 @@ export function createStepUpManager({
   }
 
   let factorRevision = totp.authorizationRevision();
+  // 因子或策略已落盘，旧授权的标记已失效。清理失败不能丢失一次性恢复码的响应。
+  function policyChanged(): void {
+    factorRevision = totp.authorizationRevision();
+    try { revokeAll(); }
+    catch { log('安全设置已生效，旧系统更新授权已失效，但未能清理安全库中的旧记录'); }
+  }
   function syncFactor(): void {
-    const revision = totp.authorizationRevision();
-    if (factorRevision !== revision) {
-      revokeAll();
-      factorRevision = revision;
-    }
+    if (factorRevision !== totp.authorizationRevision()) policyChanged();
   }
 
   function readRequireWithout2fa(): boolean {
@@ -482,6 +487,7 @@ export function createStepUpManager({
     status,
     isActive,
     clearVolatile,
+    policyChanged,
     beginIssueRead(sessionId) {
       syncFactor();
       const reading = { sessionId };
@@ -507,7 +513,7 @@ export function createStepUpManager({
         throw new ContractError(400, 'step_up_no_factor', '当前未设置登录密码且未开启 2FA，请先设置登录密码或启用 2FA 后再开启高危二次校验');
       }
       upsertSetting.run(SETTING_REQUIRE_WITHOUT_2FA, enabled ? '1' : '0', now());
-      revokeAll();
+      policyChanged();
       return status('');
     },
 

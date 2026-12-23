@@ -203,6 +203,7 @@ export function createSecurityRuntime({
       totp,
       throttle,
       now,
+      log,
       ...(stepUpTtlMs !== undefined ? { ttlMs: stepUpTtlMs } : {}),
       ...(password ? {
         verifyLoginPassword: input => verifyPassword(input, password),

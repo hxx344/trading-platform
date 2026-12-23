@@ -1,9 +1,13 @@
 // 安全加固共享契约类型（docs/security-audit.md）：
 // 供 src/http.ts、src/runtime.ts 与前端以纯类型方式引用，避免运行时反向耦合（test/architecture.test.ts）。
 import type { RegisteredModuleHttp } from '../module-routes.ts';
+import type { StepUpScope } from './step-up-scope.ts';
 
 export const STEP_UP_HEADER = 'x-pa-stepup-token';
 export const STEP_UP_TTL_MS = 5 * 60_000;
+export const TRADING_MODE_MS = 6 * 3_600_000;
+export const TRADING_IDLE_MS = 30 * 60_000;
+export const RISK_TTL_MS = 30 * 60_000;
 export const SECURITY_AUDIT_DB_FILE = 'security-audit.sqlite';
 export const TOTP_FILE = 'totp.json';
 
@@ -82,6 +86,7 @@ export interface TotpSetupPayload {
 }
 
 export interface StepUpStatusView {
+  tradingMode?: { remainingMs: number; idleRemainingMs: number } | null;
   active: boolean;
   requireWithout2fa: boolean;
   hasPassword: boolean;
@@ -155,9 +160,9 @@ export interface SecurityHttpBridge {
   };
   /** 高危写接口二次校验守卫。 */
   stepUp?: {
-    checkWrite(input: { method: string; path: string; sessionId: string; token: string | undefined }):
+    checkWrite(input: { method: string; path: string; sessionId: string; token: string | undefined; userAgent?: string; proof?: string }):
       | { ok: true }
-      | { ok: false; category: string; label: string; methods: readonly ('totp' | 'password')[]; message: string };
+      | { ok: false; category: string; label: string; scope: StepUpScope; methods: readonly ('totp' | 'password')[]; message: string };
     revokeSession(sessionId: string): void;
     revokeAll(): void;
   };

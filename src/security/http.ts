@@ -2,7 +2,8 @@
 // - 所有接口均为页面登录会话专属，只读令牌一律 403（不在 READ_TOKEN_ROUTES，且处理器内二次校验 access === 'session'）；
 // - 所有 POST 接口由主 HTTP 入口强制校验 x-pa-executor: 1 与 application/json，高危写操作由 step-up 守卫拦截。
 import { ContractError, exactKeys } from '../contracts.ts';
-import type { ModuleHttp, ModuleJsonReply, ModuleRequest } from '../module-routes.ts';
+import type { ModuleHttp, ModuleJsonReply, ModuleRequest, StepUpBrowser } from '../module-routes.ts';
+import { isStepUpScope } from './step-up-scope.ts';
 import { throttleAddress } from '../login-password.ts';
 import { AUDIT_MAX_EXPORT_LIMIT, AUDIT_MAX_QUERY_LIMIT, type AuditLogStore } from './audit-log.ts';
 import type { KeyRotationTracker } from './key-rotation.ts';
@@ -85,14 +86,14 @@ export interface SecurityHttpDeps {
 }
 
 export function securityHttp({ totp, throttle, audit, stepUp, keyRotation, clientIp }: SecurityHttpDeps): ModuleHttp {
-  const buildStatus = (sessionId: string): SecurityStatusView => {
+  const buildStatus = (sessionId: string, browser?: StepUpBrowser): SecurityStatusView => {
     const head = audit.head();
     const kr = keyRotation.view();
     // 小规模审计表保持 30 秒全量复核周期；超大表随规模平滑放宽至最多 5 分钟，避免高频状态轮询长时间阻塞主线程。
     const verifyTtlMs = Math.min(300_000, Math.max(30_000, Math.floor(head.totalEntries / 2_000) * 30_000));
     return {
       totp: totp.status(sessionId),
-      stepUp: stepUp.status(sessionId),
+      stepUp: stepUp.status(sessionId, browser),
       throttle: { ...throttle.summary(), persistent: true },
       audit: {
         ...head,
@@ -112,7 +113,7 @@ export function securityHttp({ totp, throttle, audit, stepUp, keyRotation, clien
         handle(request) {
           const sid = requireSession(request);
           if (request.url.search) return bad('invalid_query', '不接受查询参数');
-          return ok(buildStatus(sid));
+          return ok(buildStatus(sid, request.stepUpBrowser));
         },
       },
       {
@@ -163,16 +164,43 @@ export function securityHttp({ totp, throttle, audit, stepUp, keyRotation, clien
         path: '/api/security/step-up',
         async handle(request) {
           const sid = requireSession(request);
-          const body = exactKeys(await request.readJson(), [], ['code', 'password']);
+          const body = exactKeys(await request.readJson(), [], ['code', 'password', 'scope', 'tradingMode']);
+          const scope = body.scope === undefined ? 'standard' : body.scope;
+          if (!isStepUpScope(scope) || (body.tradingMode !== undefined && typeof body.tradingMode !== 'boolean')) {
+            return bad('invalid_input', '不支持的二次校验范围');
+          }
           const ip = clientIp ? clientIp(sid) : sid;
           const ipKey = ip.includes('.') || ip.includes(':') ? throttleAddress(ip) : ip;
           const issued = await stepUp.issue({
             sessionId: sid,
             ipKey,
+            scope,
+            tradingMode: body.tradingMode === true,
+            browser: request.stepUpBrowser,
             ...(typeof body.code === 'string' ? { code: body.code } : {}),
             ...(typeof body.password === 'string' ? { password: body.password } : {}),
           });
           return ok(issued);
+        },
+      },
+      {
+        method: 'POST',
+        path: '/api/security/trading-mode/activity',
+        async handle(request) {
+          const sid = requireSession(request);
+          exactKeys(await request.readJson(), []);
+          return ok({ active: stepUp.recordActivity(sid, request.stepUpBrowser) });
+        },
+      },
+      {
+        method: 'POST',
+        path: '/api/security/trading-mode/exit',
+        async handle(request) {
+          const sid = requireSession(request);
+          exactKeys(await request.readJson(), []);
+          stepUp.revokeSession(sid);
+          request.stepUpBrowser?.setProof('');
+          return ok({ active: false });
         },
       },
       {

@@ -193,6 +193,11 @@ export function createExecutorServer({ executor, accessToken, sessions: given, s
   };
   const privateSocket = browserPort !== undefined;
   const cookieName = (request: IncomingMessage) => sessionCookieName(browserPort ?? request.socket.localPort ?? 0);
+  const browserProof = (request: IncomingMessage) => {
+    const prefix = cookieName(request) + '_trade=';
+    const cookie = request.headers.cookie?.split(';').map(v => v.trim()).find(v => v.startsWith(prefix));
+    return { userAgent: request.headers['user-agent'] ?? '', proof: cookie?.slice(prefix.length) };
+  };
   const clientAddress = (request: IncomingMessage): string => {
     const address = privateSocket ? request.headers[CLIENT_ADDRESS_HEADER] : request.socket.remoteAddress;
     return typeof address === 'string' && isIP(address) ? address : '未知地址';
@@ -216,8 +221,11 @@ export function createExecutorServer({ executor, accessToken, sessions: given, s
   const allowedHost = (value: string): boolean => LOOPBACK.test(value) || (host !== undefined && (value === host || (value.startsWith(`${host}:`) && /^\d{1,5}$/.test(value.slice(host.length + 1)))));
   /** A new session for the browser, with its cookie; the one the browser still carried, if any, ends (it is replaced). */
   const sessionCookie = (request: IncomingMessage): string => {
-    const previous = activeCookie(request)?.value;
-    if (previous) sessions.remove(previous);
+    const previous = activeCookie(request);
+    if (previous) {
+      security?.stepUp?.revokeSession(previous.session.id);
+      sessions.remove(previous.value);
+    }
     return `${cookieName(request)}=${sessions.create()}; HttpOnly; SameSite=Strict; Path=/${sessions.maxAgeS ? `; Max-Age=${sessions.maxAgeS}` : ''}`;
   };
   const clearedCookie = (request: IncomingMessage): string => `${cookieName(request)}=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0`;
@@ -753,11 +761,13 @@ export function createExecutorServer({ executor, accessToken, sessions: given, s
         path: url.pathname,
         sessionId: activeSession.id,
         token: stepUpToken,
+        ...browserProof(request),
       });
       if (!stepUpResult.ok) {
         return send(response, 403, {
           code: 'step_up_required',
           category: stepUpResult.category,
+          scope: stepUpResult.scope,
           label: stepUpResult.label,
           methods: stepUpResult.methods,
           message: stepUpResult.message,
@@ -840,6 +850,17 @@ export function createExecutorServer({ executor, accessToken, sessions: given, s
         url, method, params: moduleRoute.params, signal: controller.signal,
         ...(numberedDomain ? { numberedTradeWrite: true as const } : {}),
         ...(tokenAnswer ? { access: 'read-token', scopes: tokenAnswer.scopes } : { access: 'session', sessionId: sessionId(request) }),
+        ...(!token && url.pathname.startsWith('/api/security/') ? {
+          stepUpBrowser: {
+            ...browserProof(request),
+            isCurrent: () => !controller.signal.aborted && activeCookie(request)?.session.id === sessionId(request),
+            setProof(value: string) {
+              const secure = request.headers.origin?.startsWith('https://') ? '; Secure' : '';
+              response.setHeader('set-cookie', cookieName(request) + '_trade=' + value +
+                '; Path=/api/; HttpOnly; SameSite=Strict' + secure + (value ? '' : '; Max-Age=0'));
+            },
+          },
+        } : {}),
         readJson: options => parsed ??= readJson(request, options?.maxBytes, options?.tooLarge).then(body => {
           const requestId = (body as { requestId?: unknown } | null)?.requestId;
           if (numberedDomain) {

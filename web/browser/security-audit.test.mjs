@@ -102,6 +102,27 @@ for (const size of [viewport, mobile]) {
     await secPanel.locator('[data-stepup-submit]').click();
     await secPanel.getByText(/本会话二次校验有效/).waitFor();
 
+    // 模式须显式启用，短时凭据不被写入浏览器。刷新后服务端仍可校验当前设备。
+    const optIn = secPanel.locator('[data-trading-mode]');
+    assert.equal(await optIn.isChecked(), false);
+    await optIn.check();
+    await secPanel.locator('[data-stepup-input]').fill(PASSWORD);
+    await secPanel.locator('[data-stepup-submit]').click();
+    await secPanel.locator('[data-trading-active]').waitFor();
+    const proof = (await page.context().cookies()).find(cookie => cookie.name.endsWith('_trade'));
+    assert.equal(proof?.httpOnly, true);
+    assert.equal(proof?.sameSite, 'Strict');
+    assert.equal(proof?.path, '/api/');
+    assert.equal(proof?.expires, -1);
+    await page.reload();
+    await secPanel.locator('[data-trading-active]').waitFor();
+    assert.equal(await page.evaluate(() => document.documentElement.scrollWidth - innerWidth), 0);
+    assert.equal(await page.evaluate(value =>
+      [document.cookie, ...Object.values(localStorage), ...Object.values(sessionStorage)].some(v => v.includes(value)), proof.value), false);
+    await secPanel.locator('[data-trading-exit]').click();
+    await optIn.waitFor();
+    assert.equal((await page.context().cookies()).some(cookie => cookie.name.endsWith('_trade')), false);
+
     // Optional screenshot of settings security panel (when TP_SECURITY_SHOT_DIR is set).
     if (size.width === viewport.width && process.env.TP_SECURITY_SHOT_DIR) {
       await secPanel.scrollIntoViewIfNeeded();
@@ -276,8 +297,8 @@ for (const size of [viewport, mobile]) {
     assert.equal(modalLayout.overflowX, 0, `StepUpModal ${size.width} 不应横向溢出`);
     assert.equal(modalLayout.inlineStyles, 0, `StepUpModal ${size.width} 不允许内联 style=`);
 
-    if (size.width === viewport.width && process.env.TP_STEPUP_SHOT_DIR) {
-      await page.screenshot({ path: join(process.env.TP_STEPUP_SHOT_DIR, 'stepup-modal-1280.png'), fullPage: false });
+    if (process.env.TP_STEPUP_SHOT_DIR) {
+      await page.screenshot({ path: join(process.env.TP_STEPUP_SHOT_DIR, 'stepup-modal-' + size.width + '.png'), fullPage: false });
     }
 
     // 2. Click Cancel on StepUpModal -> clean abort, NO second kill-switch request, original requestId retained.
@@ -349,6 +370,42 @@ for (const size of [viewport, mobile]) {
     assert.equal(ksNetworkLog[4].status, 200);
     assert.equal(ksNetworkLog[4].stepUpHeader, ksNetworkLog[3].stepUpHeader);
     assert.equal(ksBackendCalls.length, 2);
+
+    // 5 分钟到期，主动开启交易模式。刷新不能续期，真实活动可延长空闲期限。
+    clockMs += 6 * 60_000;
+    await ksDialog.locator('[data-ks-submit]').click();
+    await stepUpModal.waitFor();
+    await stepUpModal.locator('[data-trading-mode]').check();
+    await stepUpModal.locator('[data-stepup-modal-input]').fill(generateTotp(secretBase32, clockMs));
+    const replayed = page.waitForResponse(res => res.url().endsWith('/api/risk/kill-switch') && res.ok());
+    await stepUpModal.locator('[data-stepup-modal-submit]').click();
+    await replayed;
+    assert.equal(ksBackendCalls.length, 3);
+    assert.equal(ksNetworkLog.at(-1).stepUpHeader, null);
+    assert.equal(ksNetworkLog.at(-1).requestId, ksNetworkLog.at(-2).requestId);
+    clockMs += 25 * 60_000;
+    let activities = 0;
+    page.on('request', req => { if (req.url().endsWith('/trading-mode/activity')) activities++; });
+    await page.reload();
+    await page.locator('[data-overview-cockpit]').waitFor();
+    await page.evaluate(() => document.dispatchEvent(new Event('pointerdown', { bubbles: true })));
+    assert.equal(activities, 0);
+    const activity = page.waitForResponse(res => res.url().endsWith('/trading-mode/activity'));
+    await page.locator(triggerSel).click();
+    assert.equal((await (await activity).json()).active, true);
+    clockMs += 10 * 60_000;
+    await ksDialog.locator('[data-ks-confirm-input]').fill('EMERGENCY-STOP');
+    const resumed = page.waitForResponse(res => res.url().endsWith('/api/risk/kill-switch'));
+    await ksDialog.locator('[data-ks-submit]').click();
+    assert.equal((await resumed).status(), 200, '刷新 35 分钟后同浏览器有人工活动，免重复校验');
+    assert.equal(await stepUpModal.count(), 0);
+    assert.equal(ksBackendCalls.length, 4);
+    clockMs += 30 * 60_000;
+    await ksDialog.locator('[data-ks-submit]').click();
+    await stepUpModal.waitFor();
+    await stepUpModal.locator('[data-stepup-modal-cancel]').click();
+    await stepUpModal.waitFor({ state: 'hidden' });
+    assert.equal(ksBackendCalls.length, 4);
 
     // 4. Corrupt totp.json on disk & test fail-closed: both real empty-methods 403 AND explicit totp_file_invalid MUST NOT loop StepUpModal!
     writeFileSync(join(secDir, TOTP_FILE), '{corrupted_totp_json', { mode: 0o600 });

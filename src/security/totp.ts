@@ -322,6 +322,8 @@ export interface TotpManagerOptions {
 }
 
 export interface TotpManager {
+  /** 只随验证因子、恢复码集或外部文件变化，正常消费动态码不影响既有会话。 */
+  authorizationRevision(): number;
   status(sessionId?: string): TotpStatusView;
   isEnabled(): boolean;
   loadError(): string | null;
@@ -342,10 +344,12 @@ export function openTotpManager({
   const filePath = join(dir, TOTP_FILE);
   let stored: StoredTotpConfig | null = null;
   let diskIdentity: string | null = null;
+  let revision = 0;
   let loadError: string | null = null;
   const pending = new Map<string, PendingSetup>();
 
   function clearMemory(): void {
+    if (stored !== null) revision++;
     stored = null;
     diskIdentity = null;
   }
@@ -447,6 +451,7 @@ export function openTotpManager({
         return;
       }
       stored = parseStoredTotp(parsedJson);
+      revision++;
       diskIdentity = `${stat.dev}:${stat.ino}:${stat.size}:${stat.mtimeNs}:${stat.ctimeNs}`;
       loadError = null;
     } catch (error) {
@@ -523,6 +528,10 @@ export function openTotpManager({
   syncFromDisk();
 
   return {
+    authorizationRevision() {
+      syncFromDisk();
+      return revision;
+    },
     status(sessionId?: string): TotpStatusView {
       syncFromDisk();
       prunePending();
@@ -631,6 +640,7 @@ export function openTotpManager({
           recoveryCodes: entries,
         };
         writeAtomic(next);
+        revision++;
         pending.clear();
         log('已启用 TOTP 两步验证（totp.json 已以 0600 落盘）');
         return { enabled: true as const, enabledAt: at, recoveryCodes: plain };
@@ -732,6 +742,7 @@ export function openTotpManager({
           throw new ContractError(409, 'totp_changed', 'totp.json 在操作期间发生变更，请重试');
         }
         writeAtomic({ ...stored, recoveryCodes: entries });
+        revision++;
         log('已重新生成 8 枚一次性恢复码（旧恢复码已全部作废）');
         return { recoveryCodes: plain, remaining: entries.length };
       });

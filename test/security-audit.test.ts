@@ -416,7 +416,8 @@ test('HTTP 全链路集成：2FA 登录、高危写 403 step_up_required、会�
       const r = await fetch(`${base}${p}`, { headers: { authorization: `Bearer ${readToken}` } });
       assert.equal(r.status, 403, `只读令牌访问 GET ${p} 须为 403`);
     }
-    for (const p of ['/api/security/totp/setup', '/api/security/step-up', '/api/security/audit/verify', '/api/security/totp/disable']) {
+    for (const p of ['/api/security/totp/setup', '/api/security/step-up', '/api/security/audit/verify', '/api/security/totp/disable',
+      '/api/security/trading-mode/activity', '/api/security/trading-mode/exit']) {
       const r = await fetch(`${base}${p}`, {
         method: 'POST',
         headers: { authorization: `Bearer ${readToken}`, 'content-type': 'application/json', 'x-pa-executor': '1' },
@@ -558,7 +559,7 @@ test('HTTP 全链路集成：2FA 登录、高危写 403 step_up_required、会�
     assert.equal(((await expiredWrite.json()) as { code: string }).code, 'step_up_required');
 
     const disableTotpCode = generateTotp(setupBody.secretBase32, now);
-    const freshStepUp = await postJson('/api/security/step-up', cookieC, { code: disableTotpCode });
+    const freshStepUp = await postJson('/api/security/step-up', cookieC, { code: disableTotpCode, scope: 'disable' });
     assert.equal(freshStepUp.status, 200);
     const freshToken = ((await freshStepUp.json()) as { token: string }).token;
     const disabled = await postJson('/api/security/totp/disable', cookieC, {}, { [STEP_UP_HEADER]: freshToken });
@@ -1148,7 +1149,7 @@ test('L205 配额写入口 POST /api/risk/l205/quotas 纳管高危二次校验�
 
     // Issue TOTP step-up token and replay POST /api/risk/l205/quotas -> 200 allowed.
     now += 30_000;
-    const stepUpRes = await postJson('/api/security/step-up', { code: generateTotp(secretBase32, now) });
+    const stepUpRes = await postJson('/api/security/step-up', { code: generateTotp(secretBase32, now), scope: 'risk' });
     assert.equal(stepUpRes.status, 200);
     const { token } = await stepUpRes.json() as { token: string };
     const allowed = await postJson('/api/risk/l205/quotas', { venue: 'binance', maxMarginPct: 60 }, { [STEP_UP_HEADER]: token });
@@ -1414,6 +1415,127 @@ test('R3-P1-1 & P2-1: 补齐 7 个高危写接口 Step-Up 白名单与密钥轮�
   }
 });
 
+test('交易模式按会话、浏览器和用途隔离，30 分钟空闲、6 小时绝对到期与在途撤销', async t => {
+  const dir = makeDir();
+  let at = 1_700_000_000_000;
+  const now = () => at;
+  const db = openSecurityDatabase(dir);
+  t.after(() => { db.close(); removeTempDir(dir); });
+  const totp = openTotpManager({ dir, now, log() {} });
+  const step = createStepUpManager({
+    db: db.db, totp, throttle: createPersistentLoginThrottle(db.db, { now }), now,
+    verifyLoginPassword: async input => input === PASSWORD,
+  });
+  step.setRequireWithout2fa(true);
+  const browser = {
+    userAgent: 'fixture-A', proof: '', isCurrent: () => true,
+    setProof(value: string) { this.proof = value; },
+  };
+  const auth = { sessionId: 'a', ipKey: 'client', password: PASSWORD, browser };
+  const mode = () => step.issue({ ...auth, scope: 'trade', tradingMode: true });
+  const allowed = (path: string, token?: string, device = browser, sessionId = 'a') =>
+    step.checkWrite({ method: 'POST', path, sessionId, token, ...device }).ok;
+  const trade = '/api/crossex/start';
+  const risk = '/api/crossex/leverage';
+  const vault = '/api/apyx/exec/vault/emergency-pause';
+  const min = 60_000;
+  assert.equal(allowed(trade), false);
+  const brief = await step.issue({ ...auth, scope: 'trade' });
+  assert.equal(allowed(trade, brief.token), true);
+  assert.equal(allowed(vault, brief.token), false);
+  at += 5 * min;
+  assert.equal(allowed(trade, brief.token), false);
+  const started = await mode();
+  assert.equal(started.token, '');
+  assert.equal(started.ttlMs, 360 * min);
+  assert.equal(allowed(trade, undefined, browser, 'b'), false);
+  for (const path of [trade, '/api/crossex/balance', '/api/crossex/control', '/api/risk/kill-switch', '/api/exdiv-arb/close',
+    '/api/trade-requests/v1/write/crossex/start']) {
+    assert.ok(classifyHighRiskWrite('POST', path), path);
+    assert.equal(allowed(path), true, path);
+  }
+  for (const path of [risk, '/api/risk/l205/quotas', vault, '/api/credential-reuse', '/api/update/apply',
+    '/api/security/settings', '/api/apyx/exec/wallet/approve', '/api/asset/evm-wallets/key']) assert.equal(allowed(path), false, path);
+  const short = await step.issue(auth);
+  const quota = await step.issue({ ...auth, scope: 'risk' });
+  assert.equal(allowed(vault, short.token), true);
+  assert.equal(allowed(risk, short.token), false);
+  assert.equal(allowed(vault, quota.token), false);
+  assert.equal(allowed('/api/risk/l205/quotas', quota.token), true);
+  at += 5 * min;
+  assert.equal(allowed(vault, short.token), false);
+  at += 25 * min - 1;
+  assert.equal(allowed(risk, quota.token), true);
+  assert.equal(step.status('a', browser).tradingMode?.idleRemainingMs, 1);
+  assert.equal(allowed(trade), true);
+  at++;
+  assert.equal(allowed(risk, quota.token), false);
+  assert.equal(step.recordActivity('a', browser), false, '轮询不续期，超时后迟到活动不能恢复');
+  assert.equal(allowed(trade), false);
+  await mode();
+  for (let i = 0; i < 17; i++) {
+    at += 20 * min;
+    assert.equal(step.recordActivity('a', browser), true);
+  }
+  at += 20 * min - 1;
+  assert.equal(allowed(trade), true);
+  at++;
+  assert.equal(allowed(trade), false);
+  await mode();
+  assert.equal(allowed(trade, undefined, { ...browser, proof: '' }), false);
+  assert.equal(allowed(trade), false);
+  await mode();
+  assert.equal(allowed(trade, undefined, { ...browser, userAgent: 'fixture-B' }), false);
+  assert.equal(allowed(trade), false);
+  await mode();
+  step.setRequireWithout2fa(true);
+  assert.equal(allowed(trade), false);
+  for (const revoke of [() => step.revokeSession('a'), () => step.revokeAll()]) {
+    const issuing = mode();
+    revoke();
+    await assert.rejects(issuing, { code: 'step_up_revoked' });
+    assert.equal(allowed(trade), false);
+  }
+  await assert.rejects(step.issue({ ...auth, scope: 'risk', tradingMode: true }), { code: 'trading_mode_unavailable' });
+  const setup = totp.beginSetup('a');
+  await totp.confirmSetup('a', generateTotp(setup.secretBase32, at));
+  await mode();
+  assert.equal(allowed(trade), true);
+  rmSync(join(dir, TOTP_FILE));
+  assert.equal(allowed(trade), false, '外部移除 2FA 后不能沿用旧授权，即使仍有密码校验策略');
+});
+
+test('关闭 2FA 与重置恢复码逐次验证、限定用途、同步消费且不能合并弹窗', async t => {
+  const dir = makeDir();
+  let at = 1_700_000_000_000;
+  const rt = createSecurityRuntime({ dir, password: PASSWORD_HASH, now: () => at, log() {} });
+  t.after(() => { rt.close(); removeTempDir(dir); });
+  const { secretBase32 } = rt.totp.beginSetup('s');
+  await rt.totp.confirmSetup('s', generateTotp(secretBase32, at));
+  const sessionId = 's', ipKey = 'client';
+  const issue = (scope: 'standard' | 'disable' | 'regenerate') =>
+    rt.stepUp.issue({ sessionId, ipKey, scope, code: generateTotp(secretBase32, at += 30_000) });
+  const check = (token: string, action = 'disable') =>
+    rt.stepUp.checkWrite({ sessionId, method: 'POST', path: '/api/security/totp/' + action, token }).ok;
+  await assert.rejects(rt.stepUp.issue({ sessionId, ipKey, scope: 'disable', password: PASSWORD }), { code: 'step_up_totp_required' });
+  assert.equal(check((await issue('standard')).token), false);
+  const once = await issue('disable');
+  assert.equal(check(once.token, 'regenerate-recovery'), false);
+  assert.equal(check(once.token), true);
+  assert.equal(check(once.token), false);
+  const expired = await issue('regenerate');
+  at += 60_000;
+  assert.equal(check(expired.token, 'regenerate-recovery'), false);
+  const client = createStepUpClient({ hasDocument: () => true });
+  const challenge = { scope: 'disable', methods: ['totp'] } as const;
+  const first = client.requestStepUp(challenge);
+  await assert.rejects(client.requestStepUp(challenge), { code: 'step_up_unavailable' });
+  await assert.rejects(client.requestStepUp({ ...challenge, scope: 'trade' }), { code: 'step_up_unavailable' });
+  client.completeStepUp(once);
+  assert.equal((await first).token, once.token);
+  assert.equal(client.getStepUpToken(at - 60_000, 'disable'), null);
+});
+
 test('Step-Up 并发防爆破互斥与审计 CSV 前导空白/换行注入中和', async () => {
   const dir = makeDir('tp-sec-concurrency-');
   const secDb = openSecurityDatabase(dir);
@@ -1674,7 +1796,7 @@ test('P2-2: POST /api/security/totp/regenerate-recovery 立即吊销既有 Step-
 
     // Session A rotates recovery codes with a fresh TOTP Step-Up token.
     now += 30_000;
-    const ownerStepUp = await postJson('/api/security/step-up', cookieA, { code: generateTotp(setup.secretBase32, now) });
+    const ownerStepUp = await postJson('/api/security/step-up', cookieA, { code: generateTotp(setup.secretBase32, now), scope: 'regenerate' });
     assert.equal(ownerStepUp.status, 200);
     const ownerToken = ((await ownerStepUp.json()) as { token: string }).token;
     const regen = await postJson('/api/security/totp/regenerate-recovery', cookieA, {}, { [STEP_UP_HEADER]: ownerToken });

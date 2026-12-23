@@ -15,12 +15,15 @@ import {
   type StepUpFactor,
 } from './step-up-client.ts';
 import { startCoarseClock } from '../use-live-resource.ts';
+import { trackTradingActivity } from './trading-activity.ts';
+import { singleUse } from '../../../src/security/step-up-scope.ts';
 
 interface StepUpModalProps {
   readonly prompt: ActiveStepUpPrompt;
 }
 
 interface StepUpIssueReply {
+  tradingMode?: true;
   token: string;
   expiresAt: number;
   ttlMs: number;
@@ -42,6 +45,7 @@ export function StepUpModal({ prompt }: StepUpModalProps) {
 
   const [mode, setMode] = useState<StepUpFactor>(() => preferredMode(prompt.methods));
   const [credential, setCredential] = useState('');
+  const [tradingMode, setTradingMode] = useState(false);
   const [submitting, setSubmitting] = useState(false);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const [lockUntilMs, setLockUntilMs] = useState<number | null>(null);
@@ -115,7 +119,10 @@ export function StepUpModal({ prompt }: StepUpModalProps) {
     const flightId = prompt.id;
     const body = mode === 'totp' ? { code: credential.trim() } : { password: credential };
     try {
-      const issued = await api<StepUpIssueReply>('/api/security/step-up', { body });
+      const issued = await api<StepUpIssueReply>('/api/security/step-up', {
+        body: { ...body, scope: prompt.scope, ...(tradingMode ? { tradingMode: true } : {}) },
+      });
+      if (issued.tradingMode) trackTradingActivity(true);
       if (!aliveRef.current) return;
       setCredential('');
       completeStepUp(
@@ -260,8 +267,19 @@ export function StepUpModal({ prompt }: StepUpModalProps) {
               </div>
             ) : null}
 
+            {prompt.scope === 'trade' ? (
+              <label className="stepup-trading">
+                <input type="checkbox" data-trading-mode checked={tradingMode} disabled={submitting}
+                  onChange={event => setTradingMode(event.target.checked)} />
+                <span>开启交易模式（最长 6 小时）<small>同一浏览器刷新后仍有效，30 分钟无操作自动锁定。可在设置中退出。</small></span>
+              </label>
+            ) : null}
             <p className="stepup-note">
-              验证通过后将自动保留原请求编号并继续提交；短期令牌仅保存在当前页面内存中 5 分钟（登出、会话失效或刷新页面立即清空，不写入本地存储）。
+              {singleUse(prompt.scope) ? '仅授权本次操作。'
+                : prompt.scope === 'risk' ? '本页调整杠杆和配额的验证有效期为 30 分钟。'
+                : tradingMode ? '交易模式仅适用于日常交易。'
+                : '本页同类操作的验证有效期为 5 分钟，刷新后需重新验证。'}
+              验证通过后将保留原请求编号并继续提交。
             </p>
           </div>
 

@@ -22,6 +22,7 @@ import { readAccessDenied, type ResourceSnapshot } from './live-resource.ts';
 import { ApiError } from './api.ts';
 import { attachStepUpHost, failStepUp, StepUpUnavailableError, type ActiveStepUpPrompt } from './shared/step-up-client.ts';
 import { StepUpModal } from './shared/StepUpModal.tsx';
+import { watchTradingActivity } from './shared/trading-activity.ts';
 import { TradeRequestsPanel } from './shared/TradeRequestsPanel.tsx';
 import { breadcrumbOf, entryOf, type NavEntry } from './workspace-nav.ts';
 
@@ -128,6 +129,7 @@ const StepUpModalHost = memo(function StepUpModalHost() {
   const [prompt, setPrompt] = useState<ActiveStepUpPrompt | null>(null);
 
   useEffect(() => attachStepUpHost(setPrompt), []);
+  useEffect(watchTradingActivity, []);
 
   const handleBoundaryFailure = useCallback((failedPromptId: number) => {
     failStepUp(new StepUpUnavailableError(STEP_UP_RENDER_ERROR), failedPromptId);

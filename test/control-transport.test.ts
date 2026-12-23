@@ -36,6 +36,23 @@ async function listener(t: TestContext, upstream: RequestListener, upstreamLimit
   return { dir, port, base: `http://127.0.0.1:${port}`, server: control.server };
 }
 
+test('控制面转发交易模式的浏览器特征、会话证明和 Set-Cookie', async t => {
+  const marker = 'pa_executor_session_123_trade=fixture; Path=/api/; HttpOnly; SameSite=Strict';
+  const { base } = await listener(t, (request, response) => {
+    assert.equal(request.headers['user-agent'], 'Browser fixture');
+    assert.equal(request.headers.cookie, 'session=fixture; pa_executor_session_123_trade=fixture');
+    response.writeHead(200, { 'set-cookie': marker });
+    response.end('{}');
+  });
+  const result = await fetch(base + '/api/security/step-up', {
+    method: 'POST', body: '{}', headers: {
+      'user-agent': 'Browser fixture', cookie: 'session=fixture; pa_executor_session_123_trade=fixture',
+      'x-pa-executor': '1', 'content-type': 'application/json',
+    },
+  });
+  assert.equal(result.headers.get('set-cookie'), marker);
+});
+
 test('控制面没有上游容量时，查询可重试且交易写入保留原请求号', async t => {
   const { base } = await listener(t, () => assert.fail('容量不足时不能转发'), 0);
   assert.equal((await fetch(base + '/api/state')).status, 503);

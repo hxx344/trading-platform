@@ -3,6 +3,7 @@
 // - 单飞弹窗协调：多个并发写请求同时命中 403 step_up_required 时只弹出一个验证窗，验证成功后统一唤醒原号重放；
 // - 用户取消抛出 StepUpCancelledError（无数字 status，不继承 ApiError），使 RequestIds 保留原 requestId（L229 幂等红线）。
 import type { StepUpMethod } from '../../../src/security/types.ts';
+import { isStepUpScope, singleUse, type StepUpScope } from '../../../src/security/step-up-scope.ts';
 
 export type StepUpFactor = 'totp' | 'password';
 
@@ -13,6 +14,7 @@ export interface StepUpTokenRecord {
 }
 
 export interface StepUpChallenge {
+  readonly scope?: StepUpScope;
   readonly category?: string;
   readonly label?: string;
   readonly methods: readonly StepUpFactor[];
@@ -20,6 +22,7 @@ export interface StepUpChallenge {
 }
 
 export interface ActiveStepUpPrompt {
+  readonly scope: StepUpScope;
   readonly id: number;
   readonly category: string | null;
   readonly labels: readonly string[];
@@ -74,6 +77,7 @@ function isStepUpFactor(value: unknown): value is StepUpFactor {
  */
 export function parseStepUpChallenge(body: unknown, fallbackMessage: string): ParsedStepUpChallenge {
   const obj = body !== null && typeof body === 'object' ? body as {
+    scope?: unknown;
     category?: unknown;
     label?: unknown;
     methods?: unknown;
@@ -83,6 +87,8 @@ export function parseStepUpChallenge(body: unknown, fallbackMessage: string): Pa
   const category = typeof obj?.category === 'string' && obj.category.trim() ? obj.category.trim() : undefined;
   const label = typeof obj?.label === 'string' && obj.label.trim() ? obj.label.trim() : undefined;
   const message = typeof obj?.message === 'string' && obj.message.trim() ? obj.message.trim() : fallbackMessage;
+  if (obj?.scope !== undefined && !isStepUpScope(obj.scope)) return { kind: 'unrecoverable' };
+  const scope = obj?.scope;
 
   if (obj && 'methods' in obj && obj.methods !== undefined) {
     if (!Array.isArray(obj.methods)) return { kind: 'unrecoverable' };
@@ -91,12 +97,12 @@ export function parseStepUpChallenge(body: unknown, fallbackMessage: string): Pa
       if (isStepUpFactor(item) && !methods.includes(item)) methods.push(item);
     }
     if (methods.length === 0) return { kind: 'unrecoverable' };
-    return { kind: 'challenge', challenge: { category, label, methods, message } };
+    return { kind: 'challenge', challenge: { category, label, methods, message, scope } };
   }
 
   return {
     kind: 'challenge',
-    challenge: { category, label, methods: ['totp', 'password'], message },
+    challenge: { category, label, methods: ['totp', 'password'], message, scope },
   };
 }
 
@@ -127,6 +133,7 @@ interface StepUpWaiter {
 
 interface ActiveFlight {
   readonly id: number;
+  readonly scope: StepUpScope;
   category: string | null;
   labels: string[];
   methods: StepUpFactor[];
@@ -144,7 +151,7 @@ export function createStepUpClient(options: StepUpClientOptions = {}) {
   const hasDocument = options.hasDocument ?? (() => typeof (globalThis as { document?: unknown }).document !== 'undefined');
 
   // 严格仅驻留 JS 内存：严禁读写 localStorage / sessionStorage / document.cookie。
-  let cachedToken: StepUpTokenRecord | null = null;
+  const cache = new Map<StepUpScope, StepUpTokenRecord>();
   const tokenListeners = new Set<(record: StepUpTokenRecord | null) => void>();
 
   let hostListener: ((prompt: ActiveStepUpPrompt | null) => void) | null = null;
@@ -152,13 +159,14 @@ export function createStepUpClient(options: StepUpClientOptions = {}) {
   let nextFlightId = 0;
 
   function notifyTokenListeners(): void {
-    for (const listener of tokenListeners) listener(cachedToken);
+    for (const listener of tokenListeners) listener(cache.get('standard') ?? null);
   }
 
   function snapshotPrompt(flight: ActiveFlight | null): ActiveStepUpPrompt | null {
     if (!flight) return null;
     return {
       id: flight.id,
+      scope: flight.scope,
       category: flight.category,
       labels: [...flight.labels],
       methods: [...flight.methods],
@@ -171,30 +179,33 @@ export function createStepUpClient(options: StepUpClientOptions = {}) {
     hostListener?.(snapshotPrompt(activeFlight));
   }
 
-  function getStepUpToken(at = now()): StepUpTokenRecord | null {
+  function getStepUpToken(at = now(), scope: StepUpScope = 'standard'): StepUpTokenRecord | null {
+    const cachedToken = cache.get(scope);
     if (!cachedToken) return null;
     if (at >= cachedToken.expiresAt) {
-      cachedToken = null;
+      cache.delete(scope);
       notifyTokenListeners();
       return null;
     }
     return cachedToken;
   }
 
-  function setStepUpToken(token: string, expiresAt: number, method: StepUpMethod): void {
-    cachedToken = { token, expiresAt, method };
+  function setStepUpToken(token: string, expiresAt: number, method: StepUpMethod, scope: StepUpScope = 'standard'): void {
+    if (!token || singleUse(scope)) return;
+    cache.set(scope, { token, expiresAt, method });
     notifyTokenListeners();
   }
 
   function clearStepUpToken(): void {
-    if (cachedToken === null) return;
-    cachedToken = null;
+    if (!cache.size) return;
+    cache.clear();
     notifyTokenListeners();
   }
 
   function clearStepUpTokenIfMatches(token: string): void {
-    if (cachedToken && cachedToken.token === token) {
-      cachedToken = null;
+    for (const [scope, record] of cache) {
+      if (record.token !== token) continue;
+      cache.delete(scope);
       notifyTokenListeners();
     }
   }
@@ -243,6 +254,10 @@ export function createStepUpClient(options: StepUpClientOptions = {}) {
     }
 
     const requiredMethods: StepUpFactor[] = challenge.methods.length > 0 ? [...challenge.methods] : ['totp', 'password'];
+    const scope = challenge.scope ?? 'standard';
+    if (activeFlight && (scope !== activeFlight.scope || singleUse(scope))) {
+      return Promise.reject(new StepUpUnavailableError('另一项操作正在验证，本次请求未发送。请完成验证后重新操作。'));
+    }
 
     return new Promise<StepUpTokenRecord>((resolve, reject) => {
       const waiter: StepUpWaiter = {
@@ -263,6 +278,7 @@ export function createStepUpClient(options: StepUpClientOptions = {}) {
       } else {
         activeFlight = {
           id: ++nextFlightId,
+          scope,
           category: challenge.category ?? null,
           labels: challenge.label ? [challenge.label] : [],
           methods: requiredMethods,
@@ -295,7 +311,7 @@ export function createStepUpClient(options: StepUpClientOptions = {}) {
     if (expectedFlightId !== undefined && (!activeFlight || activeFlight.id !== expectedFlightId)) {
       return false;
     }
-    setStepUpToken(record.token, record.expiresAt, record.method);
+    setStepUpToken(record.token, record.expiresAt, record.method, activeFlight?.scope);
     const flight = activeFlight;
     activeFlight = null;
     emitHost();

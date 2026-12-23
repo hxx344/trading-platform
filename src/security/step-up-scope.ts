@@ -1,0 +1,36 @@
+// 仅供已命中高危规则的规范路径分级。浏览器用同一映射选择页内令牌，授权由服务端独立判定。
+export type StepUpScope = 'trade' | 'risk' | 'standard' | 'disable' | 'regenerate';
+
+export function isStepUpScope(value: unknown): value is StepUpScope {
+  return value === 'trade' || value === 'risk' || value === 'standard' || value === 'disable' || value === 'regenerate';
+}
+
+export function singleUse(scope: StepUpScope): boolean {
+  return scope === 'disable' || scope === 'regenerate';
+}
+
+// 只放宽日常交易指令。持久化策略设置、密钥、金库（包括紧急暂停）和人工结清等仍需短时验证。
+const trades = new Set([
+  '/api/confirm', '/api/four-leg/confirm', '/api/native-spread/start',
+  '/api/apyx/exec/start', '/api/apyx/exec/emergency-cancel', '/api/apyx/exec/cancel-kyber-orders',
+  '/api/apyx/flash-loop/start', '/api/apyx/flash-loop/trigger', '/api/apyx/flash-loop/deloop',
+  '/api/apyx/flash-loop/live-test/open', '/api/mev/live/start', '/api/mev/live/stop',
+  '/api/crossex/start', '/api/crossex/control', '/api/crossex/balance', '/api/crossex/rebalance',
+  '/api/exdiv-arb/open', '/api/exdiv-arb/rebalance', '/api/exdiv-arb/close',
+  '/api/exdiv-arb/okx-koru/open', '/api/exdiv-arb/okx-koru/close', '/api/exdiv-arb/okx-koru/stop',
+  '/api/exdiv-arb/okx-koru/rebalance', '/api/options/tasks', '/api/options/rfq/execute',
+  '/api/kill-switch', '/api/risk/kill-switch',
+]);
+
+export function stepUpScope(path: string): StepUpScope {
+  if (path === '/api/security/totp/disable') return 'disable';
+  if (path === '/api/security/totp/regenerate-recovery') return 'regenerate';
+  if (path === '/api/crossex/settle-leverage' || /\/leverage(?:\/|$)/.test(path) ||
+      /^\/api\/risk\/l205\/quotas(?:\/|$)/.test(path)) return 'risk';
+  if (trades.has(path) || /^\/api\/jobs\/[0-9a-f-]{36}\/stop$/i.test(path) ||
+      /^\/api\/apyx\/exec\/positions\/[^/]+\/unwind$/.test(path) ||
+      /^\/api\/varlighter\/(?:commands\/v1\/)?(?:live|scalp|maker|arb|order-bench)[/-](?:start|resume|close|stop)$/.test(path) ||
+      /^\/api\/oil\/rules\/[0-9a-f-]{36}\/(?:live|start|enable)$/i.test(path) ||
+      /\/(?:force-unwind|force-close|liquidate)(?:\/|$)/.test(path)) return 'trade';
+  return 'standard';
+}

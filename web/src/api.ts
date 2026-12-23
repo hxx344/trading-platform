@@ -1,4 +1,5 @@
 import { tradeRequestOriginalWritePath, tradeRequestWritePath } from '../../src/trade-request.ts';
+import { stepUpScope } from '../../src/security/step-up-scope.ts';
 import { isDisplayRead, READ_CACHE } from '../../src/read-view.ts';
 import { notifyReadSessionExpired } from './shared/read-cache-events.ts';
 import { invalidateMutationReads, invalidateReadViews, readDisplayView } from './shared/read-view-client.ts';
@@ -59,7 +60,8 @@ export async function api<T>(path: string, { body, signal, timeoutMs = 15_000, m
   const isApiWrite = verb !== 'GET' && pathname.startsWith('/api/');
   const isStepUpEndpoint = pathname === '/api/security/step-up';
   const isLogoutEndpoint = pathname === '/api/session/logout' || pathname === '/api/session/logout-all';
-  const isTotpDisableEndpoint = pathname === '/api/security/totp/disable';
+  const revokesStepUp = ['/api/security/totp/disable', '/api/security/totp/confirm', '/api/security/totp/regenerate-recovery',
+    '/api/security/settings', '/api/security/trading-mode/exit'].includes(pathname);
 
   async function sendOnce(controller: AbortController, known?: string, token?: string): Promise<Response> {
     const headers: Record<string, string> = {};
@@ -72,7 +74,7 @@ export async function api<T>(path: string, { body, signal, timeoutMs = 15_000, m
     const response = await fetch(path, { method: verb === 'GET' ? undefined : verb, credentials: 'same-origin', signal: controller.signal, headers, body: payload });
     if (response.ok) {
       if (isLogoutEndpoint) invalidateStepUpSession();
-      else if (isTotpDisableEndpoint) clearStepUpToken();
+      else if (revokesStepUp) clearStepUpToken();
       return response;
     }
     const data = await response.json().catch(() => null) as { message?: unknown; code?: unknown } | null;
@@ -147,7 +149,8 @@ export async function api<T>(path: string, { body, signal, timeoutMs = 15_000, m
       }
     }
 
-    const cachedAtStart = isApiWrite && !isStepUpEndpoint ? getStepUpToken() : null;
+    const scope = stepUpScope(pathname);
+    const cachedAtStart = isApiWrite && !isStepUpEndpoint ? getStepUpToken(undefined, scope) : null;
     const initialToken = isApiWrite && !isStepUpEndpoint ? (stepUpToken ?? cachedAtStart?.token) : undefined;
     try {
       return await executeAttempt(initialToken);
@@ -171,13 +174,13 @@ export async function api<T>(path: string, { body, signal, timeoutMs = 15_000, m
       }
 
       // 若其他并发请求刚完成二次校验并写入有效新令牌，直接复用而不重复弹窗。
-      const freshCached = getStepUpToken();
+      const freshCached = getStepUpToken(undefined, parsed.challenge.scope ?? scope);
       let replayToken: string;
       if (freshCached && freshCached.token !== initialToken && methodSatisfies(freshCached.method, parsed.challenge.methods)) {
         replayToken = freshCached.token;
       } else {
         try {
-          const verified = await requestStepUp(parsed.challenge, signal);
+          const verified = await requestStepUp({ ...parsed.challenge, scope: parsed.challenge.scope ?? scope }, signal);
           replayToken = verified.token;
         } catch (stepUpError) {
           if (

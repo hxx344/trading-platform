@@ -4,6 +4,14 @@ import type { ReadScope } from './read-token.ts';
 const methods = ['GET', 'POST', 'PUT'] as const;
 export type ModuleMethod = typeof methods[number];
 
+/** 仅由 HTTP 宿主为会话专属安全路由注入。浏览器证明不能由 JSON 参数提供。 */
+export interface StepUpBrowser {
+  readonly userAgent: string;
+  readonly proof?: string;
+  isCurrent(): boolean;
+  setProof(value: string): void;
+}
+
 export type ModuleRequest = {
   readonly url: URL;
   readonly method: string;
@@ -12,6 +20,7 @@ export type ModuleRequest = {
   /** Positional captures from the original URL pathname, without extra decoding. */
   readonly params: readonly (string | undefined)[];
   readonly signal: AbortSignal;
+  readonly stepUpBrowser?: StepUpBrowser;
   readJson(options?: { maxBytes?: number; tooLarge?: string }): Promise<unknown>;
   /** Recheck live state before the host sends the response. Return a refusal if it changed. */
   guardReply(check: () => ModuleJsonReply | undefined): void;

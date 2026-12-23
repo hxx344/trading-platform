@@ -1,6 +1,6 @@
 // 高危写操作后端分级二次校验（Step-Up Auth，docs/security-audit.md）：
-// - 开启 2FA 后对九大类高危写接口强制要求 x-pa-stepup-token（同时覆盖 /api/trade-requests/v1/write/* 规范路径）；
-// - 令牌通过 POST /api/security/step-up 验证 TOTP/恢复码或当前登录密码签发，5 分钟有效、严格绑定当前会话；
+// - 开启 2FA 后对九大类高危写接口强制二次校验（同时覆盖 /api/trade-requests/v1/write/* 规范路径）；
+// - 各档令牌严格绑定会话和用途，只有主动开启的交易模式使用独立浏览器证明；
 // - 未开启 2FA 时默认平滑兼容，可在设置页显式开启「未开 2FA 时要求密码二次校验」（需已设置登录密码防自锁）。
 import { createHash, randomBytes } from 'node:crypto';
 import type { DatabaseSync } from 'node:sqlite';
@@ -8,7 +8,9 @@ import { ContractError } from '../contracts.ts';
 import { tradeRequestOriginalWritePath } from '../trade-request.ts';
 import type { PersistentLoginThrottle } from './login-throttle.ts';
 import type { TotpManager } from './totp.ts';
-import { STEP_UP_TTL_MS, type StepUpMethod, type StepUpStatusView } from './types.ts';
+import type { StepUpBrowser } from '../module-routes.ts';
+import { singleUse, stepUpScope, type StepUpScope } from './step-up-scope.ts';
+import { RISK_TTL_MS, STEP_UP_TTL_MS, TRADING_IDLE_MS, TRADING_MODE_MS, type SecurityHttpBridge, type StepUpMethod, type StepUpStatusView } from './types.ts';
 
 const SETTING_REQUIRE_WITHOUT_2FA = 'step_up_require_without_2fa';
 const MAX_ACTIVE_TOKENS = 128;
@@ -286,10 +288,19 @@ export function classifyHighRiskWrite(method: string, rawPath: string): HighRisk
 }
 
 interface ActiveStepUpToken {
+  scope: StepUpScope;
   sessionId: string;
   method: StepUpMethod;
   issuedAt: number;
   expiresAt: number;
+}
+
+type BrowserProof = { userAgent?: string; proof?: string };
+interface TradingGrant {
+  proofHash: string;
+  agentHash: string;
+  expiresAt: number;
+  lastActive: number;
 }
 
 const digestToken = (token: string) => createHash('sha256').update(`stepup:${token}`).digest('hex');
@@ -304,21 +315,18 @@ export interface StepUpManagerOptions {
   ttlMs?: number;
 }
 
-export interface StepUpManager {
-  status(sessionId: string): StepUpStatusView;
+export interface StepUpManager extends NonNullable<SecurityHttpBridge['stepUp']> {
+  status(sessionId: string, browser?: BrowserProof): StepUpStatusView;
+  recordActivity(sessionId: string, browser?: BrowserProof): boolean;
   isActive(): boolean;
   setRequireWithout2fa(enabled: boolean): StepUpStatusView;
-  issue(input: { sessionId: string; ipKey: string; code?: string; password?: string }): Promise<{
+  issue(input: { sessionId: string; ipKey: string; code?: string; password?: string; scope?: StepUpScope; tradingMode?: boolean; browser?: StepUpBrowser }): Promise<{
     token: string;
     expiresAt: number;
     ttlMs: number;
     method: StepUpMethod;
+    tradingMode?: true;
   }>;
-  checkWrite(input: { method: string; path: string; sessionId: string; token: string | undefined }):
-    | { ok: true }
-    | { ok: false; category: string; label: string; methods: readonly ('totp' | 'password')[]; message: string };
-  revokeSession(sessionId: string): void;
-  revokeAll(): void;
 }
 
 export function createStepUpManager({
@@ -346,6 +354,28 @@ export function createStepUpManager({
   `);
 
   const tokens = new Map<string, ActiveStepUpToken>();
+  const grants = new Map<string, TradingGrant>();
+  // 撤销同时使尚在异步核验中的请求失效，迟到结果不得重建授权。
+  const pending = new Set<{ sessionId: string }>();
+  function revokeSession(sessionId: string): void {
+    for (const attempt of pending) if (attempt.sessionId === sessionId) pending.delete(attempt);
+    for (const [key, entry] of tokens) if (entry.sessionId === sessionId) tokens.delete(key);
+    grants.delete(sessionId);
+  }
+  function revokeAll(): void {
+    pending.clear();
+    tokens.clear();
+    grants.clear();
+  }
+
+  let factorRevision = totp.authorizationRevision();
+  function syncFactor(): void {
+    const revision = totp.authorizationRevision();
+    if (factorRevision !== revision) {
+      revokeAll();
+      factorRevision = revision;
+    }
+  }
 
   function readRequireWithout2fa(): boolean {
     const row = selectSetting.get(SETTING_REQUIRE_WITHOUT_2FA);
@@ -355,8 +385,24 @@ export function createStepUpManager({
   function pruneExpired(): void {
     const at = now();
     for (const [key, entry] of tokens) {
-      if (at >= entry.expiresAt) tokens.delete(key);
+      if (at < entry.issuedAt || at >= entry.expiresAt) tokens.delete(key);
     }
+    for (const [sid, grant] of grants) {
+      if (at < grant.lastActive || at >= grant.expiresAt || at - grant.lastActive >= TRADING_IDLE_MS) grants.delete(sid);
+    }
+  }
+
+  function tradingGrant(sessionId: string, browser?: BrowserProof): TradingGrant | undefined {
+    syncFactor();
+    pruneExpired();
+    const grant = grants.get(sessionId);
+    if (!grant || !browser) return;
+    if (!browser.proof || !browser.userAgent || grant.proofHash !== digestToken(browser.proof) ||
+        grant.agentHash !== digestToken(browser.userAgent) || totp.loadError() !== null || !isActive()) {
+      revokeSession(sessionId);
+      return;
+    }
+    return grant;
   }
 
   function availableMethods(requireTotpOnly = false): ('totp' | 'password')[] {
@@ -374,13 +420,15 @@ export function createStepUpManager({
     pruneExpired();
     let best: ActiveStepUpToken | null = null;
     for (const entry of tokens.values()) {
-      if (entry.sessionId !== sessionId) continue;
+      if (entry.sessionId !== sessionId || entry.scope !== 'standard') continue;
       if (!best || entry.expiresAt > best.expiresAt) best = entry;
     }
     return best;
   }
 
-  function status(sessionId: string): StepUpStatusView {
+  function status(sessionId: string, browser?: BrowserProof): StepUpStatusView {
+    const grant = tradingGrant(sessionId, browser);
+    const at = now();
     const latest = latestForSession(sessionId);
     const requireWithout2fa = readRequireWithout2fa();
     return {
@@ -389,6 +437,10 @@ export function createStepUpManager({
       hasPassword: hasLoginPassword(),
       sessionStepUpExpiresAt: latest?.expiresAt ?? null,
       sessionStepUpMethod: latest?.method ?? null,
+      tradingMode: grant ? {
+        remainingMs: grant.expiresAt - at,
+        idleRemainingMs: Math.min(grant.expiresAt, grant.lastActive + TRADING_IDLE_MS) - at,
+      } : null,
       ttlMs,
       highRiskCategories: HIGH_RISK_CATEGORIES,
     };
@@ -399,6 +451,12 @@ export function createStepUpManager({
   return {
     status,
     isActive,
+    recordActivity(sessionId, browser) {
+      const grant = tradingGrant(sessionId, browser);
+      if (!grant) return false;
+      grant.lastActive = now();
+      return true;
+    },
 
     setRequireWithout2fa(enabled: boolean): StepUpStatusView {
       const totpErr = totp.loadError();
@@ -409,10 +467,12 @@ export function createStepUpManager({
         throw new ContractError(400, 'step_up_no_factor', '当前未设置登录密码且未开启 2FA，请先设置登录密码或启用 2FA 后再开启高危二次校验');
       }
       upsertSetting.run(SETTING_REQUIRE_WITHOUT_2FA, enabled ? '1' : '0', now());
+      revokeAll();
       return status('');
     },
 
-    async issue({ sessionId, ipKey, code, password }) {
+    async issue({ sessionId, ipKey, code, password, scope = 'standard', tradingMode = false, browser }) {
+      syncFactor();
       const waitMs = throttle.stepUpWaitMs(ipKey);
       if (waitMs > 0) {
         throw new ContractError(429, 'step_up_locked', `二次校验失败次数过多，请 ${Math.max(1, Math.ceil(waitMs / 1000))} 秒后再试`);
@@ -425,6 +485,12 @@ export function createStepUpManager({
 
       const hasCode = typeof code === 'string' && code.trim().length > 0;
       const hasPass = typeof password === 'string' && password.length > 0;
+      if (tradingMode && (scope !== 'trade' || !browser?.userAgent || !isActive())) {
+        throw new ContractError(400, 'trading_mode_unavailable', '请先启用二次校验并在当前浏览器验证交易模式');
+      }
+      if (singleUse(scope) && (!hasCode || !totp.isEnabled())) {
+        throw new ContractError(400, 'step_up_totp_required', '本次操作须使用动态验证码或一次性恢复码');
+      }
       if (!hasCode && !hasPass) {
         throw new ContractError(400, 'step_up_input', '请提供 6 位 TOTP 验证码 / 恢复码，或当前登录密码');
       }
@@ -440,6 +506,8 @@ export function createStepUpManager({
       }
 
       verifyingIps.add(ipKey);
+      const attempt = { sessionId };
+      pending.add(attempt);
       let verifiedMethod: StepUpMethod | null = null;
       try {
         const latestWaitMs = throttle.stepUpWaitMs(ipKey);
@@ -468,7 +536,12 @@ export function createStepUpManager({
           }
           verifiedMethod = 'password';
         }
+        syncFactor();
+        if (!pending.has(attempt) || (browser && !browser.isCurrent()) || totp.loadError() !== null) {
+          throw new ContractError(403, 'step_up_revoked', '会话或安全设置已变化，请重新验证');
+        }
       } finally {
+        pending.delete(attempt);
         verifyingIps.delete(ipKey);
       }
 
@@ -478,25 +551,37 @@ export function createStepUpManager({
 
       throttle.stepUpSucceeded(ipKey);
       pruneExpired();
+      const issuedAt = now();
+      if (tradingMode && browser) {
+        const proof = randomBytes(32).toString('base64url');
+        const expiresAt = issuedAt + TRADING_MODE_MS;
+        if (!grants.has(sessionId) && grants.size >= MAX_ACTIVE_TOKENS) grants.delete(grants.keys().next().value!);
+        browser.setProof(proof);
+        grants.set(sessionId, { proofHash: digestToken(proof), agentHash: digestToken(browser.userAgent), expiresAt, lastActive: issuedAt });
+        return { token: '', tradingMode: true, expiresAt, ttlMs: TRADING_MODE_MS, method: verifiedMethod };
+      }
       if (tokens.size >= MAX_ACTIVE_TOKENS) {
         const oldestKey = tokens.keys().next().value;
         if (oldestKey !== undefined) tokens.delete(oldestKey);
       }
       const token = `tps_${randomBytes(32).toString('base64url')}`;
-      const issuedAt = now();
-      const expiresAt = issuedAt + ttlMs;
-      tokens.set(digestToken(token), { sessionId, method: verifiedMethod, issuedAt, expiresAt });
-      return { token, expiresAt, ttlMs, method: verifiedMethod };
+      const duration = scope === 'risk' ? RISK_TTL_MS : singleUse(scope) ? Math.min(ttlMs, 60_000) : ttlMs;
+      const expiresAt = issuedAt + duration;
+      tokens.set(digestToken(token), { sessionId, scope, method: verifiedMethod, issuedAt, expiresAt });
+      return { token, expiresAt, ttlMs: duration, method: verifiedMethod };
     },
 
-    checkWrite({ method, path, sessionId, token }) {
+    checkWrite({ method, path, sessionId, token, userAgent, proof }) {
       const matched = classifyHighRiskWrite(method, path);
       if (!matched) return { ok: true as const };
+      const scope = stepUpScope(matched.canonicalPath);
       // Fail-closed（D4）：totp.json 存在但损坏/权限过宽/为符号链接时，拒绝放行任何高危写接口（含关闭 2FA）。
       const totpErr = totp.loadError();
       if (totpErr !== null) {
+        revokeAll();
         return {
           ok: false as const,
+          scope,
           category: matched.category,
           label: matched.label,
           methods: [] as const,
@@ -505,17 +590,20 @@ export function createStepUpManager({
       }
       if (!isActive()) return { ok: true as const };
 
-      pruneExpired();
+      const grant = tradingGrant(sessionId, { userAgent, proof });
+      if (scope === 'trade' && grant) return { ok: true as const };
       const requireTotpOnly = matched.requireTotpWhen2fa && totp.isEnabled();
       const methods = availableMethods(requireTotpOnly);
       if (typeof token === 'string' && TOKEN_PATTERN.test(token)) {
         const entry = tokens.get(digestToken(token));
-        if (entry && entry.sessionId === sessionId && now() < entry.expiresAt) {
+        if (entry && entry.scope === scope && entry.sessionId === sessionId && now() < entry.expiresAt) {
           if (!requireTotpOnly || entry.method === 'totp' || entry.method === 'recovery') {
+            if (singleUse(scope)) tokens.delete(digestToken(token));
             return { ok: true as const };
           }
           return {
             ok: false as const,
+            scope,
             category: matched.category,
             label: matched.label,
             methods,
@@ -531,6 +619,7 @@ export function createStepUpManager({
           : '请先输入当前登录密码获取二次校验令牌';
       return {
         ok: false as const,
+        scope,
         category: matched.category,
         label: matched.label,
         methods,
@@ -538,14 +627,7 @@ export function createStepUpManager({
       };
     },
 
-    revokeSession(sessionId: string): void {
-      for (const [key, entry] of tokens) {
-        if (entry.sessionId === sessionId) tokens.delete(key);
-      }
-    },
-
-    revokeAll(): void {
-      tokens.clear();
-    },
+    revokeSession,
+    revokeAll,
   };
 }

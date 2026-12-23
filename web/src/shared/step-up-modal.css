@@ -18,6 +18,9 @@
 .stepup-field input{height:var(--control-height-lg);padding:6px 10px;border:1px solid var(--surface-5);border-radius:var(--radius-sm);background:var(--surface-0);color:var(--text-primary);font-family:var(--font-mono);font-size:.875rem;letter-spacing:.04em;width:100%;min-width:0}
 .stepup-field input:focus{border-color:var(--accent);outline:none;box-shadow:0 0 0 2px var(--accent-subtle)}
 .stepup-note{margin:0;font-size:.6875rem;line-height:1.55;color:var(--text-tertiary)}
+.stepup-trading{display:flex;align-items:flex-start;gap:8px;font-size:.875rem;line-height:1.5;cursor:pointer}
+.stepup-trading input{margin:4px 0 0;accent-color:var(--accent)}
+.stepup-trading small{display:block;color:var(--text-secondary);margin-top:4px;font-size:.75rem}
 .stepup-countdown{font-family:var(--font-mono);font-weight:600;color:var(--warning)}
 .stepup-foot{display:flex;align-items:center;justify-content:flex-end;gap:var(--space-sm);flex-wrap:wrap}
 @media(max-width:460px){

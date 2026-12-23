@@ -20,18 +20,20 @@ let browser;
 before(async () => { browser = await launchBrowser(); });
 after(() => browser?.close());
 
-function perpetualVenues(listedAt, shortlist = false) {
+function perpetualVenues(listedAt, shortlist = false, hyperliquid = false) {
   const funding = { ETH: 0.0025, BNB: 0.003, XRP: 0.0018, DOGE: 0.0001 };
   const selected = row => shortlist ? Object.hasOwn(funding, row.base) : row.base === 'ETH';
   const fake = fakePerpetualVenues();
   return { ...fake,
-    exchanges: fake.exchanges.filter(venue => ['binance', 'bybit'].includes(venue.id)),
+    exchanges: fake.exchanges.filter(venue => ['binance', hyperliquid ? 'hyperliquid' : 'bybit'].includes(venue.id)),
     discover: async (...args) => (await fake.discover(...args)).filter(selected)
-      .map(market => listedAt ? { ...market, listedAt } : market),
+      .map(market => market.exchange === 'hyperliquid' ? { ...market, quoteCurrency: 'USDT', settlementCurrency: 'USDC' }
+        : listedAt ? { ...market, listedAt } : market),
     parse(exchange, ...args) {
       const mid = exchange === 'binance' ? 3400 : 3434;
       return fake.parse(exchange, ...args).filter(selected).map(quote => ({
         ...quote, bid: mid - 0.01, ask: mid + 0.01, mark: mid, last: mid, fundingRate: shortlist && exchange === 'bybit' ? funding[quote.base] : 0.0001,
+        ...(exchange === 'hyperliquid' ? { quoteCurrency: 'USDT', fundingRate: -0.001 } : {}),
         ...(shortlist ? { nextFundingAt: Date.now() + 3_600_000 } : {}),
       }));
     },
@@ -117,10 +119,10 @@ test('#68 六个行情页签分别测首次和再次进入；异动 200/204 都�
   for (const row of results) t.diagnostic(JSON.stringify(row));
 });
 
-async function openRanking(t, { settlementGap = false, listedAt, crossEx = false, shortlist = false } = {}) {
+async function openRanking(t, { settlementGap = false, listedAt, crossEx = false, shortlist = false, hyperliquid = false } = {}) {
   const site = await serve(t, async h => {
     const mon = openMonitor(parseMonitorConfig({ perpetual: {} }), h.dir,
-      { env: {}, perpetualOptions: perpetualVenues(listedAt, shortlist), log() {} });
+      { env: {}, perpetualOptions: perpetualVenues(listedAt, shortlist, hyperliquid), log() {} });
     t.after(async () => { stopMonitor(mon); await settleMonitor(mon); closeMonitor(mon); });
     mon.perpetual.start();
     // The first snapshot can precede both simulated WebSocket ticks. Wait for actual quotes.
@@ -338,6 +340,40 @@ test('合约价差独立启用 CrossEx，交易列与详情保留方向，失效
   await page.getByText('无法带入 CrossEx 组合').waitFor();
   assert.equal(new URL(page.url()).hash, target);
   assert.deepEqual(paths, Array(2).fill(['GET', '/api/crossex/catalog']));
+});
+
+test('Hyperliquid 双向导入 CrossEx 行情，价格榜与资金费详情沿用各自方向', async t => {
+  const { page, row, table } = await openRanking(t, { crossEx: true, hyperliquid: true });
+  const requests = [];
+  await page.route('**/api/crossex/**', route => {
+    requests.push([route.request().method(), new URL(route.request().url()).pathname]);
+    return route.fulfill({ json: { stale: false, items: [] } });
+  });
+  const hl = 'HYPERLIQUID_FUTURE_ETH_USDC', bn = 'BINANCE_FUTURE_ETH_USDT';
+  for (const funding of [false, true]) {
+    if (funding) {
+      await page.getByRole('button', { name: '资金费套利', exact: true }).click();
+      // The opposite leg has a negative entry spread. Select it by funding, as on the funding ranking.
+      await page.locator('#perpetual-filter-toggle').click();
+      await page.getByLabel('开仓价差最小值').fill('');
+      await page.getByLabel('资金费差最小值').fill('0.1');
+      await page.locator('.scanner-range-close').click();
+      await row.getByRole('button', { name: /展开 ETH，做多 Hyperliquid .*做空 Binance/ }).click();
+      await page.setViewportSize(mobile);
+    }
+    const container = funding ? table.locator('.perp-detail-actions') : row;
+    const entry = container.getByRole('button', { name: /导入CrossEx 行情/ });
+    await entry.scrollIntoViewIfNeeded();
+    assert.ok(await entry.isEnabled());
+    assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
+    if (process.env.TP_CROSSEX_SCREENSHOTS) await page.screenshot({ path: 'output/playwright/hl-entry-' + page.viewportSize().width + '.png' });
+    await entry.click();
+    await page.getByText('无法带入 CrossEx 组合').waitFor();
+    assert.equal(new URL(page.url()).hash, '#/crossex/' + (funding ? [hl, bn] : [bn, hl]).join('/'));
+    assert.equal(await page.locator('.cx-ticket').count(), 0);
+    if (!funding) await page.goBack();
+  }
+  assert.deepEqual(requests, Array(2).fill(['GET', '/api/crossex/catalog']));
 });
 
 test('未启用 CrossEx 时合约价差保留原生入口', async t => {

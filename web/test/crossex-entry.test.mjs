@@ -6,6 +6,9 @@ import { entrySymbols, resolveEntry } from '../src/crossex/crossex-entry.ts';
 import { entryDraft, activePairOfDraft, DEFAULT_DRAFT, STATE_PATH } from '../src/crossex/crossex-form.ts';
 import { prepareCrossExImport } from '../src/monitor-perpetual/crossex-import.ts';
 import { isTradingPair } from '../../src/crossex/pair.ts';
+import { discoverMarkets, parseMessage } from '../../src/vendor/perpetual-exchanges.mjs';
+import { createPerpetualChangedPatch, mergePerpetualQuote, withMarketMetadata } from '../../src/vendor/perpetual-stream.mjs';
+import { createPerpetualSnapshotAccumulator } from '../src/monitor-perpetual/perpetual-feed.ts';
 
 const now = 1_800_000_000_000;
 const options = { now, staleAfterMs: 10_000, priceMode: 'book', opportunityKind: 'spread' };
@@ -20,6 +23,91 @@ function prepare(overrides = {}, controls = {}) {
   return prepareCrossExImport({ ...row, ...overrides }, { ...options, ...controls });
 }
 const live = items => ({ items, stale: false, error: null });
+
+function streamQuote(market, ...messages) {
+  let quote;
+  for (const message of messages) {
+    const [update] = parseMessage(market.exchange, message, [market], now);
+    quote = withMarketMetadata(mergePerpetualQuote(quote, update, now), market);
+  }
+  return quote;
+}
+
+test('主盘目录经盘口和资金费推送到 CrossEx，计价币与结算币分开核对，双向只带行情', async () => {
+  const names = ['INIT', 'BTC', 'HYPE', 'PURR', 'kPEPE', 'xyz:INIT'];
+  const markets = await discoverMarkets('hyperliquid', {
+    fetchImpl: async () => Response.json({ universe: names.map(name => ({ name })) }), now,
+  });
+  assert.equal(markets.length, names.length - 1);
+  for (const market of markets) {
+    const { base, symbol: coin } = market;
+    const hl = streamQuote(market,
+      { channel: 'bbo', data: { coin, time: now, bbo: [{ px: '99', sz: '1' }, { px: '100', sz: '2' }] } },
+      { channel: 'activeAssetCtx', data: { coin, ctx: { markPx: '100', funding: '-0.0001' } } });
+    const peer = leg('binance', base + 'USDT', { base, rawBase: base });
+    if (coin === 'kPEPE') {
+      assert.equal(prepare({ base, long: peer, short: hl }).reason, '空腿非已核对的等量合约');
+      continue;
+    }
+    assert.equal(hl.quoteCurrency, ['HYPE', 'PURR'].includes(coin) ? 'USDC' : 'USDT');
+    const okx = leg('okx', base + '-USDT-SWAP', { base, rawBase: base });
+    const bybit = leg('bybit', base + 'USDT', { base, rawBase: base });
+    const symbol = 'HYPERLIQUID_FUTURE_' + base + '_USDC';
+    for (const controls of [{}, { opportunityKind: 'funding' }, { opportunityKind: 'funding', priceMode: 'mark' }]) {
+      const forward = prepare({ base, long: okx, short: hl }, controls);
+      const reverse = prepare({ base, long: hl, short: bybit }, controls);
+      if (coin === 'PURR') {
+        // The same ticker on OKX and Bybit is a share.
+        assert.equal(forward.href, null);
+        assert.equal(reverse.href, null);
+        assert.equal(prepare({ base, long: peer, short: hl }, controls).href, '#/crossex/BINANCE_FUTURE_PURR_USDT/' + symbol);
+        continue;
+      }
+      assert.deepEqual(forward, { href: '#/crossex/OKX_FUTURE_' + base + '_USDT/' + symbol, reason: null, marketOnly: true });
+      assert.deepEqual(reverse, { href: '#/crossex/' + symbol + '/BYBIT_FUTURE_' + base + '_USDT', reason: null, marketOnly: true });
+    }
+    assert.equal(hl.settlementCurrency, 'USDC');
+    for (const change of [{ settlementCurrency: undefined }, { settlementCurrency: 'USDT' }, { symbol: 'xyz:' + coin },
+      { rawBase: 'WRONG' }, { counterCurrency: 'USD' }, { contractKind: 'quanto' }]) {
+      const bad = withMarketMetadata(hl, { ...market, ...change });
+      assert.equal(prepare({ base, long: peer, short: bad }).href, null, JSON.stringify(change));
+    }
+  }
+});
+
+test('Kraken 原生 XBT 和多抵押合约的目录证据保留至报价', async () => {
+  const [market] = await discoverMarkets('kraken', { now, fetchImpl: async () => Response.json({
+    result: 'success', instruments: [{ type: 'flexible_futures', tradeable: true, isExpired: false, tradfi: false,
+      quote: 'USD', contractSize: 1, base: 'XBT', symbol: 'PF_XBTUSD', category: 'Layer 1' }],
+  }) });
+  const quote = streamQuote(market, { feed: 'ticker', tag: 'perpetual', product_id: market.symbol, pair: 'XBT:USD',
+    time: now, bid: 99, ask: 100, bid_size: 1, ask_size: 2 });
+  assert.deepEqual([quote.rawBase, quote.base, quote.settlementCurrency, quote.counterCurrency, quote.collateralCurrency,
+    quote.contractKind], ['XBT', 'BTC', 'USD', 'USD', 'MULTI', 'linear']);
+  assert.equal(prepare({ short: quote }).href, '#/crossex/BINANCE_FUTURE_BTC_USDT/KRAKEN_FUTURE_BTC_USD');
+});
+
+test('结算证据随 SSE 增量撤回与恢复，目录刷新不能续鲜', () => {
+  const market = { exchange: 'hyperliquid', symbol: 'BTC', base: 'BTC', rawBase: 'BTC', quoteCurrency: 'USDT',
+    assetClass: 'crypto', identitySource: 'fixture', settlementCurrency: 'USDC' };
+  const key = 'hyperliquid:BTC';
+  const initial = withMarketMetadata(leg('hyperliquid', 'BTC'), market);
+  const previous = new Map([[key, initial]]);
+  const consume = createPerpetualSnapshotAccumulator();
+  const meta = { schemaVersion: 1, monitorId: 'perpetual', generatedAt: now, staleAfterMs: 10_000, streamId: 'test', exchanges: [] };
+  consume({ ...meta, quotes: [initial], sequence: 0 });
+  let quote = initial, sequence = 0;
+  for (const settlementCurrency of [undefined, 'USDT', 'USDC']) {
+    quote = withMarketMetadata(quote, { ...market, settlementCurrency }, now + 11_000);
+    const patch = createPerpetualChangedPatch({ ...meta, baseSequence: sequence, sequence: ++sequence }, new Map([[key, quote]]), previous, [key]);
+    const [received] = consume(JSON.parse(JSON.stringify(patch))).quotes;
+    assert.equal(received.settlementCurrency ?? null, settlementCurrency ?? null);
+    assert.equal(received.bidAskAt, now);
+    assert.equal(received.receivedAt, now);
+    assert.equal(prepare({ short: received }).marketOnly, settlementCurrency === 'USDC');
+  }
+  assert.equal(prepare({ long: quote, short }, { now: now + 11_000 }).reason, '多腿报价无效或已过期');
+});
 
 test('CrossEx 方向随行，原生账户独立，标签只记合约；新草稿不带金额', () => {
   assert.deepEqual(parseRoute('#/crossex'), { page: 'crossex' });

@@ -1,7 +1,7 @@
 // Shared venue collector. One owner runs the catalog, WS generations, REST supplements and source-time merge.
 // Subscribers receive a baseline and bounded incremental batches. Receipt in another process never timestamps a book.
 import { EXCHANGES, createSubscriptions, discoverMarkets, getControlResponse, parseMessage, type PerpetualRequestOptions, type PerpetualSpec, type PerpetualVenue } from '../vendor/perpetual-exchanges.mjs';
-import { carryBybitFunding, fundingRateSourceAt, MAX_FUTURE_MS, mergePerpetualQuote, perpetualPriceIdentity, withMarketMetadata, type PerpetualExchange, type PerpetualMarket, type PerpetualQuote, type PerpetualUpdate } from '../vendor/perpetual-stream.mjs';
+import { carryBybitFunding, CONTRACT_METADATA_FIELDS, fundingRateSourceAt, MAX_FUTURE_MS, mergePerpetualQuote, perpetualPriceIdentity, withMarketMetadata, type PerpetualExchange, type PerpetualMarket, type PerpetualQuote, type PerpetualUpdate } from '../vendor/perpetual-stream.mjs';
 import { createHash } from 'node:crypto';
 import { monitorEventLoopDelay } from 'node:perf_hooks';
 import { anySignal } from '../any-signal.mjs';
@@ -567,7 +567,11 @@ export function createPerpetualFeed({
         });
         const now = clock();
         const identities = new Map(markets.map(market => [market.symbol, market]));
-        const relisted = (market: PerpetualMarket) => listingChanged(confirmedListing(previous?.get(market.symbol)?.listedAt, now), confirmedListing(market.listedAt, now));
+        const contractChanged = (market: PerpetualMarket) => {
+          const old = previous?.get(market.symbol);
+          return listingChanged(confirmedListing(old?.listedAt, now), confirmedListing(market.listedAt, now))
+            || CONTRACT_METADATA_FIELDS.some(field => old?.[field] !== market[field]);
+        };
         const signature = catalogSignature(markets);
         const newGeneration = signature !== state.signature;
         state.markets = identities;
@@ -580,7 +584,7 @@ export function createPerpetualFeed({
           if (!market || (market.delistingAt != null && market.delistingAt <= now) || (newGeneration && (quote.base !== market.base || quote.quoteCurrency !== market.quoteCurrency
             || (quote.multiplier ?? 1) !== (market.multiplier ?? 1) || (market.contractUnit && market.contractUnit !== quote.contractUnit)
             || (market.comparable === false && quote.comparable !== false)
-            || quote.historyIdentity !== perpetualPriceIdentity(market) || relisted(market)))) {
+            || quote.historyIdentity !== perpetualPriceIdentity(market) || contractChanged(market)))) {
             evictQuote(key, exchange, quote.symbol);
             continue;
           }
@@ -595,7 +599,7 @@ export function createPerpetualFeed({
           const market = identities.get(quote.symbol);
           // A new Bybit subscription for the same contract retains the funding
           // observations accepted before this batch was published.
-          if (exchange === 'bybit' && market && !relisted(market) && quote.historyIdentity === perpetualPriceIdentity(market)
+          if (exchange === 'bybit' && market && !contractChanged(market) && quote.historyIdentity === perpetualPriceIdentity(market)
             && (market.comparable !== false || quote.comparable === false)) {
             const published = quotes.get(key);
             const carried = carryBybitFunding(published, quote);

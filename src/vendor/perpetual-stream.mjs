@@ -48,7 +48,9 @@ const VALID_QUOTES = new Set(['USD', 'USDT', 'USDC', 'USD1', 'USDG']);
 const fields = ['bid', 'ask', 'mark', 'equityIndex', 'last', 'fundingRate', 'fundingIntervalHours', 'nextFundingAt'];
 const priceFields = new Set(['bid', 'ask', 'mark', 'equityIndex', 'last']);
 const feeFields = ['takerFeeRate', 'takerFeeAt', 'takerFeeSource'];
-const identityFields = ['assetClass', 'identitySource', 'identityVerified'];
+// These directory fields distinguish contracts even when the price-history key is unchanged.
+export const CONTRACT_METADATA_FIELDS = Object.freeze(['rawBase', 'settlementCurrency', 'counterCurrency', 'contractKind']);
+const identityFields = ['assetClass', 'identitySource', 'identityVerified', ...CONTRACT_METADATA_FIELDS];
 const catalogFields = new Set(['listedAt', 'delisting', 'delistingAt', ...feeFields, ...identityFields]);
 const equityFields = new Set(['bid', 'ask', 'mark', 'equityIndex']);
 const FIELD_SPECS = fields.map(field => {
@@ -387,14 +389,6 @@ export function withMarketMetadata(quote, market, observedAt = quote.receivedAt)
   if (quote.exchange === 'bybit' && quote[fundingSources]?.bybitTickerIntervalAt === undefined
     && market?.fundingIntervalHours !== undefined && quote.fundingIntervalHours !== null
     && quote.fundingIntervalHours !== market.fundingIntervalHours) classified = { ...quote, fundingIntervalHours: null };
-  for (const field of identityFields) {
-    const candidate = market?.[field];
-    const valid = field === 'identityVerified' ? typeof candidate === 'boolean' : typeof candidate === 'string' && candidate.trim().length > 0;
-    const value = valid ? candidate : quote[field] === undefined ? undefined : null;
-    if (value === quote[field]) continue;
-    if (classified === quote) classified = { ...quote };
-    classified[field] = value;
-  }
   // History must match the current directory's complete contract identity,
   // without copying collateral/channel metadata into comparison eligibility.
   let historyIdentity = null;
@@ -408,6 +402,18 @@ export function withMarketMetadata(quote, market, observedAt = quote.receivedAt)
   if (historyIdentity !== quote.historyIdentity) {
     if (classified === quote) classified = { ...quote };
     classified.historyIdentity = historyIdentity;
+  }
+  // Only the matching directory can attest settlement (e.g. HL quotes INIT in
+  // USDT but settles in USDC). A sparse ticker cannot supply or renew this evidence.
+  for (const field of identityFields) {
+    const candidate = historyIdentity ? market[field] : undefined;
+    const valid = field === 'identityVerified' ? typeof candidate === 'boolean'
+      : field === 'contractKind' ? candidate === 'linear' || candidate === 'quanto'
+      : typeof candidate === 'string' && candidate.trim().length > 0;
+    const value = valid ? candidate : quote[field] === undefined ? undefined : null;
+    if (value === quote[field]) continue;
+    if (classified === quote) classified = { ...quote };
+    classified[field] = value;
   }
   // Contract size and product metadata affect amount filters but not the
   // durable price-history key. Propagate a directory-only change via SSE too.

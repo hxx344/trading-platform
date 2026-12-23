@@ -154,6 +154,46 @@ test('采集：断线按退避重连，消息无效重新订阅；合约列表�
   } finally { perpetual.stop(); }
 });
 
+test('目录换代：同名同计价合约的结算币改变时撤下旧报价，等待新盘口', async t => {
+  const venues = fakeVenues();
+  let settlementCurrency = 'USDT';
+  const monitor = createPerpetualMonitor({
+    ...venues.options, exchanges: [{ id: 'alpha', name: 'Alpha', kind: 'cex' }], discoveryIntervalMs: 40, observationIntervalMs: 0,
+    discover: async (...args) => (await venues.options.discover!(...args)).map(market => ({ ...market, settlementCurrency })),
+  });
+  t.after(() => monitor.stop());
+  monitor.start();
+  await until(() => venues.live('alpha').length === 1, '首次订阅');
+  const first = venues.live('alpha')[0]!;
+  venues.book('alpha', 100, 101, { fundingRate: 0.001 });
+  await until(() => monitor.snapshot().quotes.length === 1, '原报价');
+  settlementCurrency = 'USDC';
+  await until(() => first.closed && venues.live('alpha').length === 1, '换代订阅');
+  assert.equal(monitor.snapshot().quotes.length, 0);
+  venues.book('alpha', 98, 99);
+  await until(() => monitor.snapshot().quotes.length === 1, '新报价');
+  const quote = monitor.snapshot().quotes[0]!;
+  assert.deepEqual([quote.settlementCurrency, quote.bid, quote.fundingRate], ['USDC', 98, null]);
+});
+
+test('Bybit 原生标的换代不继承同名合约尚未广播的资金费', async t => {
+  const venues = fakeVenues();
+  let rawBase = 'BTC';
+  const feed = createPerpetualFeed({
+    ...venues.options, exchanges: [{ id: 'bybit', name: 'Bybit', kind: 'cex' }], discoveryIntervalMs: 40, observationIntervalMs: 60_000,
+    discover: async (...args) => (await venues.options.discover!(...args)).map(market => ({ ...market, rawBase })),
+  });
+  t.after(feed.subscribe(() => {}));
+  await until(() => venues.live('bybit').length === 1, '首次订阅');
+  const first = venues.live('bybit')[0]!;
+  venues.book('bybit', 100, 101, { fundingRate: 0.001, fundingIntervalHours: 8, sourceTime: Date.now() });
+  assert.equal(feed.fundingView()[0]!.contracts[0]!.quote?.fundingRate, 0.001);
+  assert.equal(feed.quote('bybit', 'BTCUSDT'), undefined);
+  rawBase = 'OTHER';
+  await until(() => first.closed && venues.live('bybit').length === 1, '换代订阅');
+  assert.equal(feed.quote('bybit', 'BTCUSDT'), undefined);
+});
+
 test('Bitget 单一产品目录超限时保留原目录、报价和订阅，30 秒后重试', async t => {
   t.mock.timers.enable({ apis: ['setTimeout', 'setInterval'] });
   const venues = fakeVenues();

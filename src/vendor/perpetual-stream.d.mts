@@ -18,6 +18,7 @@ export interface PerpetualQuote {
   equityEvidence?: import('./perpetual-types.ts').EquityEvidence;
   fundingIntervalHoursUpdatedAt?: number; nextFundingAtUpdatedAt?: number;
   displayBase?: string; contractUnit?: string; collateralCurrency?: string; marketId?: number;
+  rawBase?: string; settlementCurrency?: string; counterCurrency?: string; contractKind?: 'linear' | 'quanto';
   historyIdentity?: string | null;
   metricsIdentity?: string | null; comparable?: boolean; assetClass?: string | null; identitySource?: string | null; identityVerified?: boolean | null;
   listedAt?: number | null;
@@ -50,6 +51,7 @@ export interface PerpetualMarket {
 }
 
 export const MAX_FUTURE_MS: number;
+export const CONTRACT_METADATA_FIELDS: readonly ['rawBase', 'settlementCurrency', 'counterCurrency', 'contractKind'];
 export const PERPETUAL_STALE_MS: number;
 export function equitySourceWindow(value: unknown, unit?: 'ms' | 'us' | 's'): [number, number] | null;
 export function perpetualPriceIdentity(market: PerpetualMarket): string;

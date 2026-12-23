@@ -96,6 +96,7 @@ test('CI 工作流静态防退化守卫：无注入、无默认重型触发、�
   assert.match(browserBlock, /--version \|\| rc=\$\?[\s\S]*?chrome-version\.status[\s\S]*?actions\/checkout[\s\S]*?test "\$\(cat "\$RUNNER_TEMP\/chrome-version\.status"\)" = 0[\s\S]*?npm run test:web-browser/,
     '预读异常必须在运行浏览器测试前阻断分片');
   assert.match(browserBlock, /NODE_COMPILE_CACHE: \$\{\{ runner\.temp \}\}\/node-compile-cache/);
+  assert.match(browserBlock, /TMPDIR: \/dev\/shm/);
   assert.doesNotMatch(testBlock, /actions\/cache\/restore/, 'test 分片不得各自独立模糊恢复缓存');
   assert.doesNotMatch(browserBlock, /actions\/cache\/restore/, 'web-browser 分片不得各自独立模糊恢复缓存');
   assert.match(testBlock, /ci-timings-test-\$\{\{\s*matrix\.shard\s*\}\}-attempt-\$\{\{\s*github\.run_attempt\s*\}\}/, 'test timings 产物名须带 run_attempt 防重跑 409');
@@ -110,6 +111,11 @@ test('CI 工作流静态防退化守卫：无注入、无默认重型触发、�
   assert.deepEqual(groups.flatMap(g => g.split('+')).sort(), ['1', '2', '3', '4', '5', '6', '7', '8', '9']);
   assert.ok(groups.every(g => g.split('+').length <= 3));
   assert.ok(groups.includes('6') && groups.includes('8'), '吊销沙箱和 MEV 各占一组');
+  const revocations = [...installScript.matchAll(/^  start_install_batch "\$tmp\/rev-([a-z])" rev_sandbox (.+)$/gm)];
+  assert.equal(revocations.length, 4);
+  assert.equal(new Set(revocations.map(m => m[1])).size, 4);
+  assert.deepEqual(revocations.flatMap(m => m[2].trim().split(/\s+/)).sort(),
+    ['fallback', 'final-error', 'missing-candidate', 'missing-fallback', 'ok', 'receipt-sync', 'unconfirmed']);
   assert.doesNotMatch(ci, /(?:install|test)-xyz-lab\.sh/, '独立原型安装由自己的仓库验收');
   assert.match(installBlock, /matrix\.part == 'all'\s+run: bash deploy\/test-install\.sh\s/);
   const shardCount = (block: string) => {

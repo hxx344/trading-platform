@@ -1160,9 +1160,10 @@ else
     local -x TMPDIR="$sb" NODE_COMPILE_CACHE="$sb/node-compile-cache"
     run_revocation_batch "$sb/rev" "$@"
   }
-  start_install_batch "$tmp/rev-a" rev_sandbox ok fallback unconfirmed
+  start_install_batch "$tmp/rev-a" rev_sandbox ok unconfirmed
   start_install_batch "$tmp/rev-b" rev_sandbox final-error missing-candidate
-  start_install_batch "$tmp/rev-c" rev_sandbox missing-fallback receipt-sync
+  start_install_batch "$tmp/rev-c" rev_sandbox missing-fallback fallback
+  start_install_batch "$tmp/rev-d" rev_sandbox receipt-sync
   wait_install_batches
 fi
 "$TP_NODE_BIN" -e 'const fs = require("fs"), p = process.argv[1], c = JSON.parse(fs.readFileSync(p, "utf8")); c.host = "100.64.0.5"; fs.writeFileSync(p, JSON.stringify(c, null, 2));' "$TP_CONF_DIR/config.json"

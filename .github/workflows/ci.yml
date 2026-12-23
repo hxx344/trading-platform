@@ -323,7 +323,7 @@ jobs:
     steps:
       # Cold reads of the runner's browser binary take several seconds. Overlap the mandatory
       # version check with checkout/setup, keeping every descriptor outside the checkout.
-      - name: 预读浏览器版本
+      - name: 预读浏览器版本与冷启动文件
         run: |
           chrome=$(command -v google-chrome || command -v google-chrome-stable || command -v chromium)
           echo "CHROME_PATH=$chrome" >>"$GITHUB_ENV"
@@ -331,6 +331,11 @@ jobs:
             rc=0
             timeout 45s "$chrome" --version || rc=$?
             echo "$rc" >"$RUNNER_TEMP/chrome-version.status"
+            # Warm the page cache using a disposable profile. Playwright still starts
+            # its own browser and must pass every check even if this warmup fails.
+            timeout -k 2s 12s "$chrome" --headless --no-first-run --disable-background-networking \
+              --user-data-dir="$RUNNER_TEMP/chrome-warmup" --dump-dom about:blank \
+              >"$RUNNER_TEMP/chrome-warmup.log" 2>&1 || echo "Chrome warmup exited $?"
           ) </dev/null >"$RUNNER_TEMP/chrome-version.log" 2>&1 &
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
@@ -343,6 +348,7 @@ jobs:
         env:
           BROWSER_SHARD: ${{ matrix.shard }}/5
           TP_BROWSER_CONCURRENCY: '3'
+          TMPDIR: /dev/shm
           NODE_COMPILE_CACHE: ${{ runner.temp }}/node-compile-cache
           TP_WEB_BASELINE_REPORT: ${{ runner.temp }}/web-loading-baseline.json
           TEST_DURATIONS_FILE: ${{ runner.temp }}/ci-cache/test-durations-snapshot.json

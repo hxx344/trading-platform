@@ -91,6 +91,7 @@ import { CapYtAlertsPanel, type CapYtAlertEditorState, type CapYtAlertNotice } f
 import { CapYtDumpPanel } from './CapYtDumpPanel.tsx';
 import { CapYtHedgePlanPanel } from './CapYtHedgePlanPanel.tsx';
 import { CapYtSettlementPanel } from './CapYtSettlementPanel.tsx';
+import { CapYtExitPanel } from './CapYtExitPanel.tsx';
 import { SvgPlot, type PlotLayer } from '../svg-plot.tsx';
 import { useCoarseNow, useLiveResource } from '../use-live-resource.ts';
 
@@ -902,6 +903,7 @@ export function CapYtPage({ tab, onExpired }: { tab: CapYtTab; onExpired: () => 
     {/* 页签 1：仓位与收益（#/cap-yt） */}
     {tab === 'overview' ? <>
       {wallets.length ? <CapYtSettlementPanel data={display} ready={snapRes.status === 'ready'} /> : null}
+      {wallets.length ? <CapYtExitPanel data={data} now={sourceNow} ready={snapRes.status === 'ready' && !snapRes.resuming} onExpired={onExpired} /> : null}
       <section className="panel capyt-pulse-strip" aria-label="市场关键指标速览">
         <div className="capyt-pulse-cell">
           <span>$CAP 现价</span>

@@ -39,7 +39,7 @@ async function assertCleanLayout(page, label) {
   }
 }
 
-async function startCapYtPage(t, size, { empty = false, initialClock = Date.UTC(2026, 10, 21, 8, 0, 0), installClock = false } = {}) {
+async function startCapYtPage(t, size, { empty = false, initialClock = Date.UTC(2026, 10, 21, 8, 0, 0), installClock = false, seedExit = false } = {}) {
   let clock = initialClock;
   let sourceMode = 'live';
   let binanceOiUsd = 18_500_000;
@@ -162,7 +162,8 @@ async function startCapYtPage(t, size, { empty = false, initialClock = Date.UTC(
           };
         },
         async fetchCapPriceAndFunding() {
-          const price = sourceMode === 'rateOnly' ? null : 0.0392;
+          const price = sourceMode === 'rateOnly' ? null : seedExit && clock < initialClock
+            ? 0.028 + 0.013 * Math.cos((clock - initialClock) / 1_500_000) : 0.0392;
           return {
             capPriceUsd: price,
             capPriceSource: 'Gate',
@@ -273,7 +274,7 @@ async function startCapYtPage(t, size, { empty = false, initialClock = Date.UTC(
                 symbol: 'CAPUSDT',
                 instrumentId: 'CAPUSDT',
                 side: 'short',
-                quantity: '380000',
+                quantity: sourceMode === 'partial' ? '150000' : '380000',
                 quantityUnit: 'CAP',
                 contractSize: '1',
                 entryPrice: '0.0428',
@@ -293,6 +294,15 @@ async function startCapYtPage(t, size, { empty = false, initialClock = Date.UTC(
         }],
       }),
     });
+    if (seedExit) {
+      sourceMode = 'partial';
+      for (let i = 24; i > 0; i--) {
+        clock = initialClock - i * 300_000;
+        await feed.pollOnce();
+      }
+      sourceMode = 'live';
+      clock = initialClock;
+    }
     await feed.refreshNow();
     activeFeed = feed;
     t.after(() => feed.close());
@@ -350,6 +360,59 @@ async function startCapYtPage(t, size, { empty = false, initialClock = Date.UTC(
 }
 
 describe('cap-yt browser', { concurrency: 2 }, () => {
+  test('退出评估按空单刷新，展开后才加载曲线，缺价与旧持仓撤下判断', async t => {
+    const initialClock = Date.UTC(2026, 11, 22, 6);
+    const { page, consoleErrors, getHistoryPollCount, refreshWith, advanceServerAndPoll } =
+      await startCapYtPage(t, viewport, { initialClock, seedExit: true });
+    const panel = page.getByRole('region', { name: 'YT 退出评估' });
+    await panel.getByText('不加空可覆盖净衰减').waitFor();
+    assert.equal(getHistoryPollCount(), 0);
+    await advanceServerAndPoll(initialClock + 300_000);
+    await refreshWith('partial');
+    await panel.getByText('补空情景可覆盖净衰减').waitFor();
+    await panel.getByRole('button', { name: '展开动态曲线与假设' }).click();
+    await panel.locator('svg').waitFor();
+    await panel.getByText(/补空情景最近于.*回到 1×/).waitFor();
+    await panel.locator('svg').press('Home');
+    await panel.getByText('全网合格 YT', { exact: true }).waitFor();
+    await panel.locator('svg').press('Escape');
+    await panel.getByRole('button', { name: '7 天' }).click();
+    assert.ok(getHistoryPollCount() > 0);
+    const share = panel.getByLabel('新增奖励未覆盖部分再套保');
+    await share.fill('0');
+    await panel.getByText('当前情景未覆盖净衰减').waitFor();
+    await share.fill('101');
+    await panel.getByText('请修正套保假设').waitFor();
+    await share.fill('100');
+    const cost = panel.getByLabel('套保至领取的综合净成本');
+    await cost.fill('90');
+    await panel.getByText('全额套保仍不足，关注退出').waitFor();
+    await cost.fill('0');
+    await panel.getByRole('button', { name: '24 小时' }).click();
+    for (const size of [viewport, mobile]) {
+      await page.setViewportSize(size);
+      await panel.getByText('补空情景可覆盖净衰减').waitFor();
+      await assertCleanLayout(page, '退出评估 ' + size.width);
+      assert.ok((await panel.locator('svg').boundingBox()).height >= 180);
+      if (process.env.CAP_YT_SCREENSHOT_DIR) {
+        await page.setViewportSize({ width: size.width, height: 1250 });
+        await panel.evaluate(el => el.scrollIntoView({ block: 'center' }));
+        await panel.screenshot({ caret: 'initial', path: process.env.CAP_YT_SCREENSHOT_DIR + '/exit-' + size.width + '.png' });
+        await page.setViewportSize(size);
+      }
+    }
+    await refreshWith('rateOnly');
+    await panel.getByText('等待有效的 CAP 价格').waitFor();
+    assert.equal(await panel.locator('dl').count(), 0);
+    await refreshWith('stale');
+    await panel.getByText('等待完整的固定数量空单记录').waitFor();
+    await refreshWith('live');
+    await panel.getByText('不加空可覆盖净衰减').waitFor();
+    await panel.getByRole('button', { name: '收起曲线与假设' }).click();
+    assert.equal(await panel.locator('svg').count(), 0);
+    assert.deepEqual(consoleErrors.filter(s => !s.includes('404')), []);
+  });
+
   test('已领底息自动回溯、累计覆盖与清空，配对锁价独立于现价，持仓过期撤下', async t => {
     const { page, consoleErrors, refreshWith } = await startCapYtPage(t, viewport, {
       initialClock: Date.UTC(2026, 11, 22),

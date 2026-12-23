@@ -19,9 +19,10 @@ import {
   type CapYtAlertSeverity,
 } from './alerts.ts';
 import { CAP_YT_DB_FILE, sanitizeCapYtError } from './contracts.ts';
-import type { CapYtHistoryPoint, CapYtManualHedgeRecord } from './model.ts';
+import { EXIT_BUCKET_MS } from './exit.ts';
+import type { CapYtExitSample, CapYtHistoryPoint, CapYtManualHedgeRecord } from './model.ts';
 
-export const CAP_YT_SAMPLE_BUCKET_MS = 5 * 60_000;
+export const CAP_YT_SAMPLE_BUCKET_MS = EXIT_BUCKET_MS;
 export const CAP_YT_MAX_MANUAL_HEDGES = 30;
 const CAP_YT_SAMPLE_RETENTION_MS = 180 * 86_400_000;
 
@@ -34,6 +35,8 @@ export interface CapYtStore extends CapYtAlertPersistence {
   deleteManualHedge(id: string): boolean;
   recordSample(point: CapYtHistoryPoint): void;
   querySamples(fromMs: number, toMs: number): CapYtHistoryPoint[];
+  recordExitSample(point: CapYtExitSample): void;
+  queryExitSamples(fromMs: number, toMs: number): CapYtExitSample[];
   close(): void;
 }
 
@@ -79,6 +82,14 @@ export function createCapYtStore(options: { dir?: string; log?: (line: string) =
         cap_price_usd REAL,
         my_effective_yt REAL,
         my_accrued_cap REAL
+      );
+      CREATE TABLE IF NOT EXISTS cap_yt_exit_samples (
+        bucket_at INTEGER PRIMARY KEY,
+        recorded_at INTEGER NOT NULL,
+        cap_price REAL NOT NULL,
+        yt_total REAL NOT NULL,
+        full_k REAL,
+        existing_share REAL NOT NULL
       );
       CREATE TABLE IF NOT EXISTS cap_yt_alert_config (
         id INTEGER PRIMARY KEY CHECK (id = 1),
@@ -235,6 +246,34 @@ export function createCapYtStore(options: { dir?: string; log?: (line: string) =
       const res = handle.prepare('DELETE FROM cap_yt_manual_hedges WHERE id = ?').run(id);
       lastError = null;
       return Number(res.changes ?? 0) > 0;
+    },
+    recordExitSample(point) {
+      if (!db || degraded || closed) return;
+      const bucket = Math.floor(point.at / EXIT_BUCKET_MS) * EXIT_BUCKET_MS;
+      try {
+        db.prepare(`INSERT INTO cap_yt_exit_samples (bucket_at, recorded_at, cap_price, yt_total, full_k, existing_share)
+          VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT(bucket_at) DO UPDATE SET
+          recorded_at=excluded.recorded_at, cap_price=excluded.cap_price, yt_total=excluded.yt_total,
+          full_k=excluded.full_k, existing_share=excluded.existing_share
+          WHERE excluded.recorded_at >= cap_yt_exit_samples.recorded_at`)
+          .run(bucket, point.at, point.capPriceUsd, point.ytTotal, point.fullK, point.existingShare);
+        db.prepare('DELETE FROM cap_yt_exit_samples WHERE bucket_at < ?').run(bucket - 7 * 86_400_000);
+      } catch (error) {
+        lastError = sanitizeCapYtError(error, '写入退出评估采样失败');
+      }
+    },
+    queryExitSamples(fromMs, toMs) {
+      if (!db || degraded || closed) return [];
+      try {
+        return db.prepare(`SELECT recorded_at AS at, cap_price AS capPriceUsd, yt_total AS ytTotal,
+          full_k AS fullK, existing_share AS existingShare FROM cap_yt_exit_samples
+          WHERE recorded_at BETWEEN ? AND ? ORDER BY bucket_at`).all(fromMs, toMs) as Array<{
+            at: number; capPriceUsd: number; ytTotal: number; fullK: number | null; existingShare: number;
+          }>;
+      } catch (error) {
+        lastError = sanitizeCapYtError(error, '查询退出评估采样失败');
+        return [];
+      }
     },
     recordSample(point) {
       if (!db || degraded || closed) return;

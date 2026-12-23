@@ -522,6 +522,16 @@ test('createCapYtStore 持久化、30 条上限、5 分钟分桶与损坏路径�
       const samples = store.querySamples(base - 60_000, base + 300_000);
       assert.equal(samples.length, 1);
       assert.equal(samples[0]!.ytTotal, 11_000_000);
+      assert.deepEqual(store.queryExitSamples(base, base + 300_000), [], '旧行情不回填套保历史');
+      const exit = { at: base + 80_000, capPriceUsd: .09, ytTotal: 12e6, fullK: 2, existingShare: 0.4 };
+      store.recordExitSample(exit);
+      store.recordExitSample({ ...exit, at: base + 20_000, existingShare: 1 });
+      assert.deepEqual({ ...store.queryExitSamples(base, base + 300_000)[0] }, exit);
+      const next = { ...exit, at: base + 90_000, fullK: null, existingShare: 0 };
+      store.recordExitSample(next);
+      assert.deepEqual({ ...store.queryExitSamples(base, base + 300_000)[0] }, next);
+      store.recordExitSample({ ...exit, at: base + 8 * 86_400_000 });
+      assert.equal(store.queryExitSamples(base, base + 300_000).length, 0);
     } finally {
       store.close();
     }
@@ -636,6 +646,10 @@ test('createCapYtFeed：L089 并发写不被在途轮询覆盖、10 秒刷新冷
       assert.ok(later.campaign.cumulativeCapAllocated! > atPoll.campaign.cumulativeCapAllocated!);
       // 历史曲线末尾补当前点，累计已发与快照外推值一致
       const liveHist = await feed.history('7d');
+      assert.equal(liveHist.exitSamples?.length, 1);
+      assert.equal(liveHist.exitSamples[0]?.existingShare, 1, '手动空单进入同轮采样');
+      assert.equal(liveHist.exitSamples[0]?.at, atPoll.generatedAt);
+      assert.equal((await feed.history('7d', undefined, { noFetch: true })).exitSamples, undefined);
       const tail = liveHist.campaignPoints[liveHist.campaignPoints.length - 1]!;
       assert.equal(tail.at, clock);
       assert.equal(tail.cumulativeCapAllocated, later.campaign.cumulativeCapAllocated);
@@ -802,6 +816,9 @@ test('capYtHttp 安全边界：GET 仅 portfolio 令牌脱敏可读（0 外网�
       // 冷缓存下调 GET /api/cap-yt/history（campaignTimeseries 从未拉取）也必须严格 noFetch=true（0 外网请求）
       const roHistRes = await fetch(base + '/api/cap-yt/history?range=30d', { headers: { authorization: `Bearer ${readTok}` } });
       assert.equal(roHistRes.status, 200);
+      const roExit = await fetch(base + '/api/cap-yt/history?range=7d', { headers: { authorization: `Bearer ${readTok}` } });
+      assert.equal(roExit.status, 200);
+      assert.equal('exitSamples' in (await roExit.json() as object), false);
       assert.equal(externalFetchCalls, callsBeforeReadToken, '只读令牌访问 /api/cap-yt 与冷缓存 /api/cap-yt/history 须严格 0 外网请求');
       for (const [method, path, body] of [
         ['POST', '/api/cap-yt/refresh', {}],

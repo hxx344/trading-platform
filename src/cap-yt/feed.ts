@@ -18,6 +18,7 @@ import {
   type CapDumpUpbitMarketInput,
 } from './dump-model.ts';
 import { sanitizeCapTransferLogs } from './dump-registry.ts';
+import { capYtExitWindow } from './exit.ts';
 import {
   buildCapYtSnapshot,
   CAP_YT_FUNDING_MAX_AGE_MS,
@@ -857,6 +858,8 @@ export function createCapYtFeed(options: CapYtFeedOptions = {}): CapYtFeed {
         myEffectiveYt: walletsLoaded && rpcFresh ? cachedSnapshot.position.totalEffectiveYt : null,
         myAccruedCap: walletAccrualOk ? cachedSnapshot.position.accruedCap : null,
       });
+      const exit = capYtExitWindow(cachedSnapshot);
+      if (typeof exit !== 'string') store.recordExitSample(exit.sample);
     }
 
     return cachedSnapshot;
@@ -987,6 +990,8 @@ export function createCapYtFeed(options: CapYtFeedOptions = {}): CapYtFeed {
         to,
         campaignPoints: points,
         localSamples,
+        ...(range === '7d' && !historyOpts?.noFetch
+          ? { exitSamples: store.queryExitSamples(live.generatedAt - 7 * 86_400_000, live.generatedAt) } : {}),
         storage: store.status(),
       };
     },

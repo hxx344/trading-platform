@@ -392,6 +392,15 @@ export interface CapYtHistoryPoint {
   myAccruedCap: number | null;
 }
 
+/** 同一有效快照的派生量。与可能跨轮合并的行情采样隔离，不保存钱包和逐笔空单。 */
+export interface CapYtExitSample {
+  at: number;
+  capPriceUsd: number;
+  ytTotal: number;
+  fullK: number | null;
+  existingShare: number;
+}
+
 export interface CapYtHistoryView {
   generatedAt: number;
   range: CapYtHistoryRange;
@@ -399,6 +408,7 @@ export interface CapYtHistoryView {
   to: number;
   campaignPoints: CapYtHistoryPoint[];
   localSamples: CapYtHistoryPoint[];
+  exitSamples?: CapYtExitSample[];
   storage: {
     degraded: boolean;
     error: string | null;

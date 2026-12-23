@@ -549,7 +549,9 @@ export function openCrossEx({ dividendDesk, dir, assertWriter, now = Date.now, m
       symbol: symbols[0]!, symbols, notionalUsd: null, reserve: false });
   }
   const adl = createAdlMonitor(runtime, interruptAdl, () => { halted = true; interruptAdl(); }, checkAdlClose, notifyOnce, log, softInterruptAdl);
-  const orderStream = adlStream(runtime, adl.pushed);
+  let wakeAdlMonitor: (() => void) | undefined;
+  const orderStream = adlStream(runtime, adl.pushed, () => wakeAdlMonitor?.());
+  runtime.adlOrderPush = orderStream.orderPush;
   async function restoreIdleAdl() {
     const grant = idleGrant, revision = book.revision, fence = killFence;
     if (!grant) return;
@@ -1855,7 +1857,9 @@ export function openCrossEx({ dividendDesk, dir, assertWriter, now = Date.now, m
         if (lockReady && rebalanceRecoveryAttempts < maxAttempts) {
           rebalanceRecoveryAttempts++;
           try {
-            await resolvePendingRebalance(runtime, isAdlArmed ? { keepArmForAdl: true } : undefined);
+            await resolvePendingRebalance(runtime, isAdlArmed
+              ? { keepArmForAdl: true, onSettled: adl.recordSettled }
+              : undefined);
             rebalanceRecoveryText = '';
             rebalanceRecoveryAttempts = 0;
           } catch { /* Keep pending rebalance order for manual reconcile; bounded retry below. */ }
@@ -1876,7 +1880,10 @@ export function openCrossEx({ dividendDesk, dir, assertWriter, now = Date.now, m
             book.update(s => disarmAdl(s, '保护单原号快查已达上限（' + maxAttempts + ' 次），已撤权请按原号人工核对', 'transient-exhausted'));
             nextCheck = now() + (held ? 30_000 : 3000);
           } else {
-            const delayMs = ADL_PENDING_BACKOFF_MS[Math.min(ADL_PENDING_BACKOFF_MS.length - 1, Math.max(0, rebalanceRecoveryAttempts - 1))]!;
+            let clientBackoff = 0;
+            try { clientBackoff = client().readBackoff?.() ?? 0; } catch { /* ignore */ }
+            const baseDelay = ADL_PENDING_BACKOFF_MS[Math.min(ADL_PENDING_BACKOFF_MS.length - 1, Math.max(0, rebalanceRecoveryAttempts - 1))]!;
+            const delayMs = Math.max(baseDelay, clientBackoff);
             const nextAdlCheck = Math.min(now() + delayMs, adlHardDeadline(adlState));
             if (adlState?.arm) {
               book.update(s => {
@@ -2850,9 +2857,50 @@ export function openCrossEx({ dividendDesk, dir, assertWriter, now = Date.now, m
     async run(ctx: RunContext) {
       context = ctx;
       await ready;
-      const scan = () => { void pollAdl().catch(() => { halted = true; wake(); }); };
-      scan();
-      const monitor = setInterval(scan, 3000);
+      let monitorTimer: ReturnType<typeof setTimeout> | undefined;
+      let monitorActive = true;
+      let polling = false;
+      const adlPollInterval = () => {
+        const st = orderStream.status();
+        const inc = book.state.adl?.incident;
+        const hot = st === 'fallback'
+          || (Boolean(book.state.adl?.arm) && (inc?.status === 'checking' || inc?.status === 'pending'))
+          || adl.hasHighestRank();
+        const base = hot ? 500 : st === 'connecting' ? 1000 : 3000;
+        let backoff = 0;
+        if (book.state.binding && held?.uid === book.state.binding.uid) {
+          try { backoff = client().readBackoff?.() ?? 0; } catch { /* ignore */ }
+        }
+        return Math.max(base, backoff);
+      };
+      const runMonitorCycle = () => {
+        if (!monitorActive || ctx.stopped() || stopping || polling) return;
+        polling = true;
+        void pollAdl()
+          .catch(() => { halted = true; wake(); })
+          .finally(() => {
+            polling = false;
+            scheduleMonitor();
+          });
+      };
+      const scheduleMonitor = (delayOverride?: number) => {
+        if (!monitorActive || ctx.stopped() || stopping) return;
+        if (monitorTimer) { clearTimeout(monitorTimer); monitorTimer = undefined; }
+        const wait = delayOverride !== undefined ? Math.max(0, delayOverride) : adlPollInterval();
+        monitorTimer = setTimeout(() => {
+          monitorTimer = undefined;
+          runMonitorCycle();
+        }, wait);
+        monitorTimer.unref?.();
+      };
+      wakeAdlMonitor = () => {
+        let backoff = 0;
+        if (book.state.binding && held?.uid === book.state.binding.uid) {
+          try { backoff = client().readBackoff?.() ?? 0; } catch { /* ignore */ }
+        }
+        scheduleMonitor(backoff);
+      };
+      runMonitorCycle();
       try {
         while (!ctx.stopped() && !stopping) {
           await tick();
@@ -2869,7 +2917,13 @@ export function openCrossEx({ dividendDesk, dir, assertWriter, now = Date.now, m
             }
           }
         }
-      } finally { clearInterval(monitor); orderStream.close(); await adl.drain(); }
+      } finally {
+        monitorActive = false;
+        wakeAdlMonitor = undefined;
+        if (monitorTimer) { clearTimeout(monitorTimer); monitorTimer = undefined; }
+        orderStream.close();
+        await adl.drain();
+      }
       // HTTP reconciliation may own the pending order when SIGTERM wakes the scheduler.
       // Keep the writer alive for that command inside the executor's 20 s drain budget.
       if (needsRecovery() && commanding) {
@@ -2890,12 +2944,12 @@ export function openCrossEx({ dividendDesk, dir, assertWriter, now = Date.now, m
         try {
           await acquireRecoveryLock(true);
           const keepArm = Boolean(book.state.rebalance?.pending?.adlOrderId && book.state.adl?.arm && !book.state.rebalance?.pending?.conflict);
-          await resolvePendingRebalance(drainRuntime, keepArm ? { keepArmForAdl: true } : undefined);
+          await resolvePendingRebalance(drainRuntime, keepArm ? { keepArmForAdl: true, onSettled: adl.recordSettled } : undefined);
         } catch { /* Original IDs survive into the next lease. */ }
       }
     },
     beginStop() { stopping = true; killFence += 1; clearHistoryCache(); runtime.stopMaker?.(); retireIdleLink(); wake(); },
-    close() { stopping = true; orderStream.close(); clearHistoryCache(); wake(); release(); book.close(); },
+    close() { stopping = true; wakeAdlMonitor = undefined; orderStream.close(); clearHistoryCache(); wake(); release(); book.close(); },
   };
 }
 export type CrossExService = ReturnType<typeof openCrossEx>;

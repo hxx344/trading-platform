@@ -4,7 +4,7 @@ import { randomUUID } from 'node:crypto';
 import type Decimal from '../vendor/decimal.mjs';
 import { ContractError } from '../contracts.ts';
 import { nyseMarketCloseInfo } from '../market/nyse-calendar.ts';
-import { beforeRebalanceWindow, isFatalOrderRejection, makerBase, OrderEvidence, OrderRejected } from './client.ts';
+import { beforeRebalanceWindow, isFatalOrderRejection, makerBase, OrderEvidence, OrderRejected, pushedOrder } from './client.ts';
 import { FULL_FILL_TIME_SKEW_MS, rememberEvidence, watchEvidence } from './evidence.ts';
 import type { Runtime } from './execution.ts';
 import { currentMarks, fundingDeadline, koreaSession, koreaView } from './korea.ts';
@@ -31,6 +31,7 @@ import {
 } from './pair.ts';
 export { DEFAULT_REBALANCE_CONFIG, REBALANCE_LIMITS };
 import {
+  isAdlRebalanceOrderText,
   isMarketOrder,
   type Account,
   type Intent,
@@ -653,7 +654,7 @@ function validateRebalanceReport(pending: RebalancePending, order: Order) {
 
 export function rebalanceAbsentAfter(state: Ledger): number | null {
   const p = state.rebalance?.pending;
-  if (!p || isMarketOrder(p.intent) || hasRebalanceEvidence(p)) return null;
+  if (!p || isMarketOrder(p.intent) || isAdlRebalanceOrderText(p.intent.text) || hasRebalanceEvidence(p)) return null;
   return Number.isSafeInteger(p.sentAt) ? p.sentAt + REBALANCE_SETTLEMENT_DELAY_MS : null;
 }
 
@@ -855,12 +856,13 @@ function finalizePendingDraft(draft: Ledger, pending: RebalancePending, order: O
     adl.incident.reduced = totalReduced;
     adl.incident.batches = batches;
     delete adl.incident.currentBatchQty;
+    const orderLabel = isMarketOrder(pending.intent) ? '市价保护单' : '保护限价单';
     if (forbidden || fatalReject) {
       adl.incident.status = 'review';
       adl.incident.stopReason = forbidden ? 'unsupported' : 'rejected';
       adl.incident.message = forbidden
-        ? '当前合约或账户禁止市价只减委托，已停批未回落限价，请人工核对'
-        : `第 ${batches} 批市价保护单被拒绝（${order.rejection ?? order.status}），已停批未回落限价，请人工核对`;
+        ? '当前合约或账户禁止市价只减委托，已停批请人工核对'
+        : `第 ${batches} 批${orderLabel}被拒绝（${order.rejection ?? order.status}），已停批请人工核对`;
       delete adl.incident.phase;
       delete adl.incident.nextRetryAt;
       delete adl.incident.lastRetryReason;
@@ -873,8 +875,10 @@ function finalizePendingDraft(draft: Ledger, pending: RebalancePending, order: O
       const rec = adl.recovery = {
         phase: 'waiting-lag' as const,
         totalRecoveries: prevRec?.totalRecoveries ?? 0,
+        progressRecoveries: filled.gt(0) ? 0 : (prevRec?.progressRecoveries ?? 0),
         transientStreak: prevRec?.transientStreak ?? 0,
         lagStreak: prevRec?.lagStreak ?? 0,
+        staleOpenStreak: prevRec?.staleOpenStreak ?? 0,
         zeroFillStreak: prevRec?.zeroFillStreak ?? 0,
         partialStreak: prevRec?.partialStreak ?? 0,
         restarts: prevRec?.restarts ?? 0,
@@ -890,10 +894,10 @@ function finalizePendingDraft(draft: Ledger, pending: RebalancePending, order: O
       adl.incident.phase = rec.phase;
       adl.incident.retryCount = rec.totalRecoveries;
       adl.incident.message = filled.isZero()
-        ? `第 ${batches} 批市价保护单零成交已核清，正在复核双腿实仓后等待续减`
+        ? `第 ${batches} 批${orderLabel}零成交已核清，正在复核双腿实仓后等待续减`
         : !full
-          ? `第 ${batches} 批市价保护单部分成交（${order.filled}），正在复核双腿实仓后续减`
-          : `第 ${batches} 批市价保护单已成交，正在复核双腿实仓`;
+          ? `第 ${batches} 批${orderLabel}部分成交（${order.filled}），正在复核双腿实仓后续减`
+          : `第 ${batches} 批${orderLabel}已成交，正在复核双腿实仓`;
     } else {
       adl.incident.status = 'review';
       delete adl.incident.phase;
@@ -903,14 +907,14 @@ function finalizePendingDraft(draft: Ledger, pending: RebalancePending, order: O
         adl.incident.stopReason = hasConcurrentAdl ? (adl.incident.stopReason ?? 'conflict') : 'partial';
         if (!hasConcurrentAdl) {
           adl.incident.message = filled.isZero()
-            ? '本批市价保护单零成交，已停批，请人工处理剩余敞口'
-            : '本批市价保护单部分成交，已停批，请人工处理剩余敞口';
+            ? `本批${orderLabel}零成交，已停批，请人工处理剩余敞口`
+            : `本批${orderLabel}部分成交，已停批，请人工处理剩余敞口`;
         }
       } else {
         if (!hasConcurrentAdl) {
           adl.incident.message = keepArmForAdl && !armed
-            ? `第 ${batches} 批市价保护单已核清（授权已撤，不再自动续发），请核对双腿实仓与剩余敞口`
-            : `第 ${batches} 批市价保护单已核清（不再自动续发），请核对双腿实仓与剩余敞口`;
+            ? `第 ${batches} 批${orderLabel}已核清（授权已撤，不再自动续发），请核对双腿实仓与剩余敞口`
+            : `第 ${batches} 批${orderLabel}已核清（不再自动续发），请核对双腿实仓与剩余敞口`;
         }
         adl.incident.stopReason = hasConcurrentAdl ? (adl.incident.stopReason ?? 'conflict') : (adl.incident.stopReason ?? 'manual-reconcile');
       }
@@ -961,7 +965,10 @@ function finalizePendingDraft(draft: Ledger, pending: RebalancePending, order: O
   draft.rebalance = reb;
 }
 
-export async function resolvePendingRebalance(runtime: Runtime, opts?: { keepArmForAdl?: boolean }): Promise<string> {
+export async function resolvePendingRebalance(
+  runtime: Runtime,
+  opts?: { keepArmForAdl?: boolean; onSettled?: (order: Order, at: number) => void },
+): Promise<string> {
   const { book, client, now, pause } = runtime;
   const initial = book.state.rebalance?.pending;
   if (!initial) return '无待核调仓委托';
@@ -978,8 +985,100 @@ export async function resolvePendingRebalance(runtime: Runtime, opts?: { keepArm
     throw conflict('调仓委托存在冲突证据，不能自动结清，请人工核对或在外部全平满 120 秒后交接');
   }
   const api = client();
-  for (let i = 0; i < 3; i++) {
-    if (i) await pause(i * 250);
+  const settleTerminal = async (order: Order) => {
+    rememberEvidence(watch, [order]);
+    const validate = () => {
+      const pending = current();
+      try {
+        validateRebalanceReport(pending, order);
+      } catch (error) {
+        watch.record([{ conflict: true }]);
+        throw error;
+      }
+      return pending;
+    };
+    const { latest, beforeOwned, settledAt } = await runtime.reads.settle(initial.intent.text, () => {
+      const latest = validate();
+      const beforeOwned = ownedSymbolMap(book.state.owned, book.state.ownedBySymbol);
+      const at = now();
+      book.update(s => finalizePendingDraft(s, latest, order, at, Boolean(latest.auto), Boolean(opts?.keepArmForAdl)));
+      return { latest, beforeOwned, settledAt: at };
+    });
+    opts?.onSettled?.(order, settledAt);
+    if (latest.adlOrderId && opts?.keepArmForAdl && book.state.adl?.incident?.status === 'checking' && book.state.adl.arm) {
+      return `已核清调仓委托 ${order.id}（成交 ${order.filled}），交由 ADL 复核实仓`;
+    }
+    const acc = await readAccountAfterGenericSettled(runtime, api, [{ order, settledAt }], beforeOwned);
+    requireOwned(book.state, acc, now());
+    if (!latest.adlOrderId && (koreaPair(latest.pair) || latest.pair.navQtyRatio) && new D(order.filled).gt(0)) {
+      const state = book.state;
+      const flat = [latest.pair.legA, latest.pair.legB].every(leg => new D(ownedQtyFor(state, leg.symbol)).isZero());
+      const m = flat ? undefined : await runtime.market.readPair?.(latest.pair, true);
+      requireOwned(book.state, acc, now());
+      const checked = m && computeRebalanceMetrics({ ...state, pair: latest.pair, account: acc, market: m,
+        config: state.rebalance!.config, daily: state.rebalance!.daily, now: now() });
+      const aligned = flat || checked?.ready && !checked.needsRebalance && !checked.blockedReason && !checked.cappedReason;
+      book.update(s => {
+        const reb = s.rebalance!;
+        const result = reb.lastResult!;
+        result.status = aligned ? 'aligned' : 'partial';
+        result.message = (aligned ? '已进入调仓死区' : '未对齐') + ' · 成交 ' + order.filled + '/' + order.qty
+          + ' 股 · 剩余偏差 ' + (flat ? '0' : checked?.deltaBUsd ?? '待核') + ' USD';
+        if (aligned && latest.auto && latest.nyDate && reb.config.mode === 'close') reb.lastAutoNyDate = latest.nyDate;
+      });
+    }
+    return `已核清调仓委托 ${order.id}（成交 ${order.filled}）`;
+  };
+  // L212: WS push may fast-settle ONLY a strictly verified exact full fill for an
+  // already-bound ADL order. Any partial, zero, cancel, reject or unbound push
+  // wakes REST lookup immediately instead of settling from WS.
+  const inspectWsPush = (): Order | 'lookup' | null => {
+    const push = runtime.adlOrderPush;
+    if (!opts?.keepArmForAdl || !push) return null;
+    const cur = current();
+    if (!cur.adlOrderId || cur.conflict || !cur.orderId) return null;
+    const rows = push.take(cur.intent.text);
+    if (!rows.length) return null;
+    let verifiedFull: Order | null = null;
+    let sawNonFullTerminal = false;
+    for (const row of rows) {
+      try {
+        const parsed = pushedOrder(row, watch);
+        if (parsed.terminal) {
+          if (parsed.status === 'FILLED' && new D(parsed.filled).eq(cur.intent.qty)) {
+            verifiedFull = parsed;
+          } else {
+            sawNonFullTerminal = true;
+          }
+        }
+      } catch {
+        sawNonFullTerminal = true;
+      }
+    }
+    if (sawNonFullTerminal) return 'lookup';
+    return verifiedFull;
+  };
+  if (opts?.keepArmForAdl && runtime.adlOrderPush) {
+    let wsRes = inspectWsPush();
+    if (wsRes && wsRes !== 'lookup') return settleTerminal(wsRes);
+    if (wsRes !== 'lookup' && runtime.adlOrderPush.live() && current().orderId) {
+      await runtime.adlOrderPush.wait(initial.intent.text, 40);
+      wsRes = inspectWsPush();
+      if (wsRes && wsRes !== 'lookup') return settleTerminal(wsRes);
+    }
+  }
+  const ladder = opts?.keepArmForAdl ? [0, 60, 150, 300] : [0, 250, 500];
+  for (let i = 0; i < ladder.length; i++) {
+    const waitMs = ladder[i]!;
+    if (waitMs > 0) {
+      if (opts?.keepArmForAdl && runtime.adlOrderPush?.live()) {
+        await runtime.adlOrderPush.wait(initial.intent.text, waitMs);
+        const wsRes = inspectWsPush();
+        if (wsRes && wsRes !== 'lookup') return settleTerminal(wsRes);
+      } else {
+        await pause(waitMs);
+      }
+    }
     const cur = current();
     if (cur.conflict) {
       throw conflict('调仓委托存在冲突证据，不能自动结清，请人工核对或在外部全平满 120 秒后交接');
@@ -998,50 +1097,18 @@ export async function resolvePendingRebalance(runtime: Runtime, opts?: { keepArm
       throw error;
     });
     if (!order) continue;
-    rememberEvidence(watch, [order]);
-    const validate = () => {
-      const pending = current();
-      try {
-        validateRebalanceReport(pending, order);
-      } catch (error) {
-        watch.record([{ conflict: true }]);
-        throw error;
-      }
-      return pending;
-    };
     if (order.terminal) {
-      const { latest, beforeOwned } = await runtime.reads.settle(initial.intent.text, () => {
-        const latest = validate();
-        const beforeOwned = ownedSymbolMap(book.state.owned, book.state.ownedBySymbol);
-        book.update(s => finalizePendingDraft(s, latest, order, now(), Boolean(latest.auto), Boolean(opts?.keepArmForAdl)));
-        return { latest, beforeOwned };
-      });
-      if (latest.adlOrderId && opts?.keepArmForAdl && book.state.adl?.incident?.status === 'checking' && book.state.adl.arm) {
-        return `已核清调仓委托 ${order.id}（成交 ${order.filled}），交由 ADL 复核实仓`;
-      }
-      const acc = await readAccountAfterGenericSettled(runtime, api, [{ order, settledAt: now() }], beforeOwned);
-      requireOwned(book.state, acc, now());
-      if (!latest.adlOrderId && (koreaPair(latest.pair) || latest.pair.navQtyRatio) && new D(order.filled).gt(0)) {
-        const state = book.state;
-        const flat = [latest.pair.legA, latest.pair.legB].every(leg => new D(ownedQtyFor(state, leg.symbol)).isZero());
-        const m = flat ? undefined : await runtime.market.readPair?.(latest.pair, true);
-        requireOwned(book.state, acc, now());
-        const checked = m && computeRebalanceMetrics({ ...state, pair: latest.pair, account: acc, market: m,
-          config: state.rebalance!.config, daily: state.rebalance!.daily, now: now() });
-        const aligned = flat || checked?.ready && !checked.needsRebalance && !checked.blockedReason && !checked.cappedReason;
-        book.update(s => {
-          const reb = s.rebalance!;
-          const result = reb.lastResult!;
-          result.status = aligned ? 'aligned' : 'partial';
-          result.message = (aligned ? '已进入调仓死区' : '未对齐') + ' · 成交 ' + order.filled + '/' + order.qty
-            + ' 股 · 剩余偏差 ' + (flat ? '0' : checked?.deltaBUsd ?? '待核') + ' USD';
-          if (aligned && latest.auto && latest.nyDate && reb.config.mode === 'close') reb.lastAutoNyDate = latest.nyDate;
-        });
-      }
-      return `已核清调仓委托 ${order.id}（成交 ${order.filled}）`;
+      return settleTerminal(order);
     }
+    rememberEvidence(watch, [order]);
     // The shared watch already saved the non-terminal progress. Never count it as an interrupted read.
-    validate();
+    const pending = current();
+    try {
+      validateRebalanceReport(pending, order);
+    } catch (error) {
+      watch.record([{ conflict: true }]);
+      throw error;
+    }
   }
   // A textless candidate is never proof of a fill or of absence. Give the exact lookup
   // time to bind before requiring a separate, manual two-snapshot flat handoff.

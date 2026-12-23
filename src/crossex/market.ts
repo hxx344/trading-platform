@@ -72,6 +72,7 @@ export interface MarketFeed {
   isMarkCurrent?(quote: Quote): boolean;
   read(short: ShortVenue, fresh: boolean): Promise<Market>;
   readPair?(pair: PairConfig, fresh: boolean): Promise<Market>;
+  readAdlPair?(pair: PairConfig, targetLeg: 'legA' | 'legB', needBothMarks: boolean): Promise<Market>;
   protection?(short: ShortVenue, opening: boolean): Promise<Market>;
   protectionPair?(pair: PairConfig, opening: boolean): Promise<Market>;
   readQuote?(venue: Venue, opts?: QuoteReadOptions): Promise<Quote>;
@@ -476,6 +477,7 @@ export function createMarket(fetchImpl: typeof fetch = fetch): MarketFeed {
     ruleTtl: number,
     wantFunding: boolean,
     korea = false,
+    wantBook = true,
   ): Promise<Quote> {
     const parsed = parseSymbolInfo(targetSymbol);
     const venue: Venue = parsed?.venue ?? 'GATE';
@@ -534,14 +536,14 @@ export function createMarket(fetchImpl: typeof fetch = fetch): MarketFeed {
       const instrument = load(`${GATE}/futures/${settle}/contracts/${native}`, ttl);
       [catalog, tiers, cap, book, mark, q.bookSpec] = await Promise.all([
         contracts, risks, capacity,
-        depthOrCapacity(`${GATE}/futures/${settle}/order_book?contract=${native}&limit=100`, ttl),
+        wantBook ? depthOrCapacity(`${GATE}/futures/${settle}/order_book?contract=${native}&limit=100`, ttl) : null,
         instrument, observeSpec(targetSymbol, instrument, contracts),
       ]);
     } else if (venue === 'BINANCE') {
       const native = `${base}${quoteCoin}`;
       [catalog, tiers, cap, book, mark, funding] = await Promise.all([
         contracts, risks, capacity,
-        depthOrCapacity(`${BN}/depth?symbol=${native}&limit=100`, ttl),
+        wantBook ? depthOrCapacity(`${BN}/depth?symbol=${native}&limit=100`, ttl) : null,
         load(`${BN}/premiumIndex?symbol=${native}`, ttl),
         korea && wantFunding ? load(`${BN}/fundingInfo`, 60_000) : null,
       ]);
@@ -552,7 +554,7 @@ export function createMarket(fetchImpl: typeof fetch = fetch): MarketFeed {
       const instId = xperp ? (await observed)?.native : `${base}-${quoteCoin}-SWAP`;
       [catalog, tiers, cap, book, mark, meta, funding, q.bookSpec] = await Promise.all([
         contracts, risks, capacity,
-        instId ? depthOrCapacity(`${OKX}/market/books?instId=${instId}&sz=100`, ttl) : null,
+        wantBook && instId ? depthOrCapacity(`${OKX}/market/books?instId=${instId}&sz=100`, ttl) : null,
         instId ? load(`${OKX}/public/mark-price?instType=${xperp ? 'FUTURES' : 'SWAP'}&instId=${instId}`, ttl) : null,
         instruments,
         wantFunding && instId ? load(`${OKX}/public/funding-rate?instId=${instId}`, ttl) : null,
@@ -563,7 +565,7 @@ export function createMarket(fetchImpl: typeof fetch = fetch): MarketFeed {
       [catalog, tiers, cap, [book, mark]] = await Promise.all([
         contracts, risks, capacity,
         Promise.all([
-          load(`${BYBIT}/orderbook?category=linear&symbol=${native}&limit=50`, ttl),
+          wantBook ? load(`${BYBIT}/orderbook?category=linear&symbol=${native}&limit=50`, ttl) : null,
           load(`${BYBIT}/tickers?category=linear&symbol=${native}`, ttl),
         ]),
       ]);
@@ -574,7 +576,7 @@ export function createMarket(fetchImpl: typeof fetch = fetch): MarketFeed {
       const dex = coin?.includes(':') ? coin.split(':')[0] : undefined;
       [tiers, cap, book, mark] = await Promise.all([
         risks, capacity,
-        coin ? load(HL, ttl, { type: 'l2Book', coin }) : null,
+        wantBook && coin ? load(HL, ttl, { type: 'l2Book', coin }) : null,
         coin ? load(HL, ttl, { type: 'metaAndAssetCtxs', dex }) : null,
       ]);
       if (q.bookSpec && Date.now() - q.bookSpec.at >= 30_000) q.bookSpec = undefined;
@@ -603,13 +605,15 @@ export function createMarket(fetchImpl: typeof fetch = fetch): MarketFeed {
       let missingMark = false;
       try { readMark(q, targetSymbol, mark, funding); }
       catch { missingMark = true; }
-      try {
-        readBook(q, targetSymbol, book?.data);
-        requireData(specs.current(q));
-      } catch {
-        Object.assign(q, { at: 0, bids: [], asks: [], bid: null, ask: null });
-        if (book === unavailable && !missingMark && !errors.length && specs.current(q, true)) q.bookUnavailable = true;
-        errors.push('盘口或合约乘数不可用');
+      if (wantBook) {
+        try {
+          readBook(q, targetSymbol, book?.data);
+          requireData(specs.current(q));
+        } catch {
+          Object.assign(q, { at: 0, bids: [], asks: [], bid: null, ask: null });
+          if (book === unavailable && !missingMark && !errors.length && specs.current(q, true)) q.bookUnavailable = true;
+          errors.push('盘口或合约乘数不可用');
+        }
       }
       if (missingMark) errors.push('标记价不可用');
     } else {
@@ -697,6 +701,30 @@ export function createMarket(fetchImpl: typeof fetch = fetch): MarketFeed {
         quoteSymbol(pair.legB.symbol, pair.legB.side, contracts, risks, capacity, ttl, ruleTtl, true, pair.id === 'exdiv'),
       ]);
       return { gate: legA, short: legB };
+    },
+    async readAdlPair(pair, targetLeg, needBothMarks) {
+      const ttl = 0;
+      const ruleTtl = 15_000;
+      const target = targetLeg === 'legA' ? pair.legA : pair.legB;
+      const other = targetLeg === 'legA' ? pair.legB : pair.legA;
+      const syms = ruleQuery(needBothMarks ? [pair.legA.symbol, pair.legB.symbol] : [target.symbol]);
+      const contracts = load(`${GATE}/crossex/rule/symbols?symbols=${syms}`, ruleTtl);
+      const trading = isTradingVenue(target.venue) || (needBothMarks && isTradingVenue(other.venue));
+      const risks = trading ? load(`${GATE}/crossex/rule/risk_limits?symbols=${syms}`, ruleTtl) : Promise.resolve(null);
+      const isKorea = koreaPair(pair) || pair.id === 'exdiv';
+      const emptyOther = (): Quote => ({
+        venue: other.venue, symbol: other.symbol, quoteCoin: parseSymbolInfo(other.symbol)?.quote ?? 'USDT',
+        at: 0, bids: [], asks: [], bid: null, ask: null, mark: null, markAt: 0,
+        funding: null, nextFunding: null, rule: null, ruleAt: 0,
+        capacity: null, capacityAt: 0, capacityError: null, error: null,
+      });
+      const [targetQ, otherQ] = await Promise.all([
+        quoteSymbol(target.symbol, target.side, contracts, risks, null, ttl, ruleTtl, false, targetLeg === 'legA' && isKorea, true),
+        needBothMarks
+          ? quoteSymbol(other.symbol, other.side, contracts, risks, null, ttl, ruleTtl, false, targetLeg === 'legB' && isKorea, false)
+          : Promise.resolve(emptyOther()),
+      ]);
+      return targetLeg === 'legA' ? { gate: targetQ, short: otherQ } : { gate: otherQ, short: targetQ };
     },
     async readQuote(venue, { fresh = false, capacity: wantCapacity = true, funding = true } = {}) {
       const ttl = fresh ? 0 : 1000;

@@ -2206,7 +2206,7 @@ const ADL_UPSTREAM_SCALES: Partial<Record<Venue, {
 };
 
 const ADL_STOP_REASON_LABELS: Readonly<Record<string, string>> = {
-  unsupported: '不支持市价单',
+  unsupported: '不支持只减保护单',
   rejected: '拒单停批',
   spread: '点差熔断',
   'mark-dev': '偏离标记价熔断',

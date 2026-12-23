@@ -9,6 +9,8 @@ import { executionReason } from '../src/crossex/open-retry.ts';
 import { readCredentials, saveCredentials, validateCredentials } from '../src/crossex/credentials.ts';
 import { capturePush, FULL_FILL_TIME_SKEW_MS, privateReads, rememberEvidence, validateReport, watchEvidence } from '../src/crossex/evidence.ts';
 import { emptyEvidence, type Book, type PendingEvidence } from '../src/crossex/ledger.ts';
+import { createMarket } from '../src/crossex/market.ts';
+import { legacyKoruPair } from '../src/crossex/pair.ts';
 import type { EvidenceWatch, Intent, Observation, Plan, ReadBatch } from '../src/crossex/types.ts';
 
 const creds = { key: 'test-key', secret: 'test-secret' };
@@ -2760,11 +2762,21 @@ test('ADL 市价只减 cx-reb-adl-* 校验、回显参考价兼容、RISK_CHECK_
     assert.equal(echoed?.price, '');
     assert.equal(echoed?.average, '6.24');
 
-    // 拒绝回落限价、非只减或带价格的 cx-reb-adl-*（含畸形前缀）
+    // 保护限价 IOC 只减（新默认协议）与旧版市价只减均合法，并拒绝非 IOC、非只减、缺价或畸形前缀
+    const limitIntent: Intent = {
+      ...intent, orderType: 'LIMIT', price: '6.2',
+    };
+    const limitPlaced = await fixture({
+      orders: { order_id: '9002', text: adlText },
+    }, () => {}, '19').client.place(limitIntent);
+    assert.equal(limitPlaced, '9002');
     for (const bad of [
-      { ...intent, orderType: 'LIMIT' as const, price: '6.2' },
       { ...intent, reduceOnly: false },
       { ...intent, price: '6.2' },
+      { ...limitIntent, price: '' },
+      { ...limitIntent, price: '0' },
+      { ...limitIntent, tif: 'FOK' as const },
+      { ...limitIntent, reduceOnly: false },
       { ...intent, text: 'cx-reb-adl-invalid' },
       { ...intent, text: 'cx-reb-adl-invalid', orderType: 'LIMIT' as const, price: '6.2' },
       { ...intent, text: 'cx-reb-11111111-1111-4111-8111-111111111111' },
@@ -2772,11 +2784,13 @@ test('ADL 市价只减 cx-reb-adl-* 校验、回显参考价兼容、RISK_CHECK_
       await assert.rejects(client.place(bad), OrderRejected);
     }
 
-    // 市价 ADL 单不得走查无归档
-    await assert.rejects(
-      fixture({}, undefined, '19').client.proveMissing(intent, Number(stamp) - 180_000),
-      /双 FOK/,
-    );
+    // ADL 保护单（含保护限价 LIMIT/IOC 与旧版 MARKET/IOC）均不得走查无归档
+    for (const adlIntent of [intent, limitIntent]) {
+      await assert.rejects(
+        fixture({}, undefined, '19').client.proveMissing(adlIntent, Number(stamp) - 180_000),
+        /双 FOK/,
+      );
+    }
   }
 
   // 非交易场所禁止 cx-reb-adl-* 市价只减
@@ -2813,4 +2827,159 @@ test('ADL 市价只减 cx-reb-adl-* 校验、回显参考价兼容、RISK_CHECK_
     }, () => {}, '19').client.place(forbidden),
     OrderEvidence,
   );
+});
+
+test('CrossEx ADL 极速客户端：adlOrders 按合约并发与二分分页、无关合约隔离、adlAccount 跳过杠杆与 allowStaleOpen、readAdlPair 定向裁剪', async () => {
+  const from = Number(stamp) - 10_000;
+  const to = Number(stamp);
+  const mkAdlRow = (id: string, sym: string, at: number, side: 'BUY' | 'SELL' = 'SELL', extra: Record<string, unknown> = {}) => ({
+    ...order,
+    attribute: 'ADL',
+    order_id: id,
+    text: '',
+    symbol: sym,
+    exchange_type: sym.split('_')[0],
+    side,
+    qty: '1',
+    executed_qty: '1',
+    executed_avg_price: '10',
+    create_time: String(at - 5),
+    update_time: String(at),
+    ...extra,
+  });
+
+  // 1) adlOrders(from, to, symbols): 并发按合约查询、过滤同 UID 合规无关合约残缺行，但对异 UID 或非法合约名 fail-closed
+  {
+    const seenSymbols: string[] = [];
+    const client = createClient(creds, async input => {
+      const url = new URL(String(input));
+      const sym = url.searchParams.get('symbol') ?? '';
+      seenSymbols.push(sym);
+      if (sym === gate) {
+        return Response.json([
+          mkAdlRow('1001', gate, from + 100),
+          // 无关合约即使缺执行字段，只要 user_id 一致且 symbol 格式合法，不得污染目标合约查询
+          { user_id: '19', symbol: 'GATE_FUTURE_ETH_USDT', attribute: 'ADL', state: 'OPEN', executed_qty: 'bad' },
+        ]);
+      }
+      if (sym === binance) return Response.json([mkAdlRow('1002', binance, from + 200, 'BUY')]);
+      return Response.json([]);
+    }, undefined, '19');
+    const rows = await client.adlOrders!(from, to, [gate, binance]);
+    assert.deepEqual(seenSymbols.sort(), [binance, gate]);
+    assert.deepEqual(rows.map(r => r.id), ['1001', '1002']);
+
+    // 无关合约异 UID 或非法合约名仍 fail-closed
+    for (const badRow of [
+      { user_id: '99', symbol: 'GATE_FUTURE_ETH_USDT', attribute: 'ADL' },
+      { user_id: '19', symbol: 'INVALID SYMBOL!!', attribute: 'ADL' },
+    ]) {
+      const badClient = createClient(creds, async () => Response.json([badRow]), undefined, '19');
+      await assert.rejects(badClient.adlOrders!(from, to, [gate]), AccountDataError);
+    }
+  }
+
+  // 2) adlOrders 满页（100 条）二分拆窗自动补齐且去重，冲突重复 ID 或耗尽拆分预算 fail-closed
+  {
+    const allRows = Array.from({ length: 120 }, (_, i) => mkAdlRow(String(2001 + i), gate, from + (i + 1) * 50));
+    const queries: Array<[number, number]> = [];
+    const splitClient = createClient(creds, async input => {
+      const url = new URL(String(input));
+      const qFrom = Number(url.searchParams.get('from'));
+      const qTo = Number(url.searchParams.get('to'));
+      queries.push([qFrom, qTo]);
+      const matched = allRows.filter(r => Number(r.update_time) >= qFrom && Number(r.update_time) <= qTo);
+      return Response.json(matched.slice(0, 100));
+    }, undefined, '19');
+    const res = await splitClient.adlOrders!(from, to, [gate]);
+    assert.equal(res.length, 120);
+    assert.ok(queries.length >= 3, `expected binary split queries, got ${queries.length}`);
+
+    // 跨子窗同 ID 成交量冲突必须 fail-closed
+    let callIdx = 0;
+    const conflictClient = createClient(creds, async () => {
+      callIdx++;
+      if (callIdx === 1) return Response.json(allRows.slice(0, 100));
+      if (callIdx === 2) return Response.json([mkAdlRow('9001', gate, from + 100, 'SELL', { executed_qty: '1' })]);
+      return Response.json([mkAdlRow('9001', gate, from + 100, 'SELL', { executed_qty: '2' })]);
+    }, undefined, '19');
+    await assert.rejects(conflictClient.adlOrders!(from, to, [gate]), AccountDataError);
+
+    // 一直返回满 100 条耗尽拆分预算（<= 6 次拆分）必须 fail-closed
+    const endlessClient = createClient(creds, async () => Response.json(
+      Array.from({ length: 100 }, (_, i) => mkAdlRow(String(3000 + i), gate, from + i)),
+    ), undefined, '19');
+    await assert.rejects(endlessClient.adlOrders!(from, to, [gate]), AccountDataError);
+  }
+
+  // 3) adlAccount({ skipLeverage: true, allowStaleOpen: true }) 跳过 positions/leverage，活跃挂单交回 openOrders、终态挂单抛 TerminalOpenOrdersError 供上层 L234 分类
+  {
+    const row = { ...position, position_id: '72', position_qty: '10', create_time: stamp, update_time: stamp };
+    const staleOpen = { ...order, text: 'cx-reb-adl-11111111-1111-4111-8111-111111111111', order_id: '555', state: 'OPEN', executed_qty: '0', executed_avg_price: '0', time_in_force: 'IOC', reduce_only: 'true' };
+    const terminalOpen = { ...staleOpen, state: 'FILLED', executed_qty: '0.1', executed_avg_price: '6.44' };
+    const { client, calls } = fixture({ open_orders: [staleOpen], positions: [row] }, undefined, '19');
+    const snap = await client.adlAccount!({ skipLeverage: true, allowStaleOpen: true });
+    assert.equal(calls.some(c => c.path === 'positions/leverage'), false);
+    assert.equal(snap.account.openOrders.length, 1);
+    assert.equal(snap.account.openOrders[0]!.id, '555');
+    // 终态挂单仍抛 TerminalOpenOrdersError 携带 openOrders 供上层 classifyOpenOrders 识别
+    await assert.rejects(
+      fixture({ open_orders: [terminalOpen], positions: [row] }, undefined, '19')
+        .client.adlAccount!({ skipLeverage: true, allowStaleOpen: true }),
+      (e: unknown) => e instanceof TerminalOpenOrdersError && e.openOrders[0]?.id === '555',
+    );
+    // 截断挂单列表即使 allowStaleOpen=true 也必须 fail-closed
+    await assert.rejects(
+      fixture({ open_orders: Response.json([staleOpen], { headers: { 'x-pagination-total': '2' } }), positions: [row] }, undefined, '19')
+        .client.adlAccount!({ skipLeverage: true, allowStaleOpen: true }),
+      AccountDataError,
+    );
+  }
+
+  // 4) readAdlPair(pair, targetLeg, needBothMarks): 跳过 open_capacity/funding/非目标腿盘口，按需决定是否读对侧标记价
+  {
+    const seenUrls: string[] = [];
+    const now = Date.now();
+    const feed = createMarket(async input => {
+      const url = String(input);
+      seenUrls.push(url);
+      if (url.includes('/crossex/rule/symbols')) {
+        return Response.json([
+          { symbol: gate, qty_step: '0.1', min_qty: '1', min_notional: '5', tick_size: '0.01', max_limit_size: '50000', max_market_size: '1000', default_leverage: '10' },
+          { symbol: binance, qty_step: '0.1', min_qty: '1', min_notional: '5', tick_size: '0.01', max_limit_size: '50000', max_market_size: '1000', default_leverage: '10' },
+        ]);
+      }
+      if (url.includes('/crossex/rule/risk_limits')) {
+        return Response.json([
+          { symbol: gate, tiers },
+          { symbol: binance, tiers },
+        ]);
+      }
+      if (url.includes('/depth?symbol=KORUUSDT')) {
+        return Response.json({ bids: [['10', '100']], asks: [['10.01', '100']], T: now });
+      }
+      if (url.includes('/premiumIndex?symbol=KORUUSDT')) {
+        return Response.json({ symbol: 'KORUUSDT', markPrice: '10', time: now });
+      }
+      if (url.includes('/contracts/KORU_USDT')) {
+        return Response.json({ name: 'KORU_USDT', type: 'direct', status: 'trading', in_delisting: false, quanto_multiplier: '1', mark_price: '10' });
+      }
+      throw new Error('unexpected url: ' + url);
+    });
+    const pair = legacyKoruPair('BINANCE');
+    const single = await feed.readAdlPair!(pair, 'legB', false);
+    assert.equal(single.short.bid, '10');
+    assert.equal(single.short.ask, '10.01');
+    assert.equal(single.short.mark, '10');
+    assert.equal(single.gate.mark, null);
+    assert.equal(seenUrls.some(u => u.includes('open_capacity') || u.includes('fundingInfo') || u.includes('order_book') || u.includes('/contracts/')), false);
+
+    seenUrls.length = 0;
+    const both = await feed.readAdlPair!(pair, 'legB', true);
+    assert.equal(both.short.ask, '10.01');
+    assert.equal(both.gate.mark, '10');
+    assert.equal(both.gate.bids.length, 0);
+    assert.equal(seenUrls.some(u => u.includes('/contracts/KORU_USDT')), true);
+    assert.equal(seenUrls.some(u => u.includes('open_capacity') || u.includes('fundingInfo') || u.includes('order_book')), false);
+  }
 });

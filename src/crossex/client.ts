@@ -565,9 +565,9 @@ const makerBases = new WeakMap<Account, {
 }>();
 // Private source rows are keyed by the exact account object and never enter the public view.
 const positionRows = new WeakMap<Account, unknown[]>();
-export function adlPositions(account: Account, uid: string | undefined, tracked: readonly string[]) {
+export function adlPositions(account: Account, uid: string | undefined, tracked: readonly string[], allowStaleOpen = false) {
   const raw = positionRows.get(account);
-  check(raw && !truncatedPositions.has(raw) && completeOpenOrderList(account.openOrders) && !account.openOrders.length);
+  check(raw && !truncatedPositions.has(raw) && completeOpenOrderList(account.openOrders) && (allowStaleOpen || !account.openOrders.length));
   const positions: AdlSnapshot['positions'] = {};
   for (const row of rows(raw, 9999)) {
     const info = contractInfo(row, id(uid), new Set(['*']));
@@ -626,7 +626,7 @@ function parseBalance(account: Row, uid?: string) {
 }
 
 function parseAccount(at: number, uid: string | undefined, account: unknown, positions: unknown,
-  open: unknown, leverage: unknown, trackedSet?: ReadonlySet<string>, requiredLevs?: ReadonlySet<string>, auditMaker = false): Account {
+  open: unknown, leverage: unknown, trackedSet?: ReadonlySet<string>, requiredLevs?: ReadonlySet<string>, auditMaker = false, skipLeverage = false): Account {
   checkAccount(isRecord(account), 'CrossEx accounts 响应格式无效');
   checkAccount(isRecord(leverage), 'CrossEx positions/leverage 响应格式无效');
   const { user, initial, maintenance, imRate, mmRate, openBlocked, equity, available } = parseBalance(account, uid);
@@ -638,6 +638,7 @@ function parseAccount(at: number, uid: string | undefined, account: unknown, pos
   const readLegacyLev = (v: LegacyVenue) => {
     const sym = symbol(v);
     if (Object.hasOwn(leverage, sym) && !absent(leverage[sym])) return amount(leverage[sym], 'positive');
+    if (skipLeverage) return '';
     if (!requiredLevs || requiredLevs.has(sym)) return amount(leverage[sym], 'positive');
     return '';
   };
@@ -1163,9 +1164,16 @@ function validIntent(intent: Intent): void {
   check(intent.side === 'BUY' || intent.side === 'SELL');
   check(typeof intent.text === 'string' && /^[a-z0-9_-]{1,63}$/.test(intent.text));
   if (intent.text.startsWith('cx-reb-adl-')) {
-    check(isAdlRebalanceOrderText(intent.text) && isTradingVenue(intent.venue) && isMarketOrder(intent)
-      && intent.reduceOnly === true && intent.tif === 'IOC' && intent.price === '');
-    amount(intent.qty, 'positive');
+    check(isAdlRebalanceOrderText(intent.text) && isTradingVenue(intent.venue)
+      && intent.reduceOnly === true && intent.tif === 'IOC');
+    if (isMarketOrder(intent)) {
+      check(intent.price === '');
+      amount(intent.qty, 'positive');
+    } else {
+      check(intent.orderType === undefined || intent.orderType === 'LIMIT');
+      amount(intent.qty, 'positive');
+      amount(intent.price, 'positive');
+    }
     return;
   }
   if (isRebalanceOrderText(intent.text)) {
@@ -1833,13 +1841,61 @@ export function createClient(credentials: Credentials, fetchImpl: typeof fetch =
       check(typeof exchange === 'string' && (scale ? scale.includes(exchange) : /^\d{1,3}$/.test(exchange)), '上游排名档位无效');
       return { symbol: sym, internal, exchange, highest: exchange === scale?.[0] };
     },
-    async adlOrders(from, to) {
+    async adlOrders(from, to, symbols) {
       check(Number.isSafeInteger(from) && Number.isSafeInteger(to) && from > 0 && to >= from && to - from <= 86_400_000);
-      const reply = await request('GET', 'history_orders',
-        `attributes=ADL&from=${from}&to=${to}&page=1&limit=${HISTORY_LIMIT}`, undefined, 3000);
-      const list = rows(dataOf(reply), HISTORY_LIMIT);
-      check(!isTruncated(list.length, reply.headers, HISTORY_LIMIT));
-      const orders = list.map(adlOrder);
+      const owner = id(uid);
+      const mergeOrders = (lists: AdlOrder[][]) => {
+        const byId = new Map<string, AdlOrder>();
+        for (const chunk of lists) {
+          for (const o of chunk) {
+            const prev = byId.get(o.id);
+            if (prev) {
+              check(prev.symbol === o.symbol && prev.side === o.side && prev.at === o.at &&
+                prev.created === o.created && cmp(prev.filled, o.filled) === 0);
+            } else {
+              byId.set(o.id, o);
+            }
+          }
+        }
+        return [...byId.values()];
+      };
+      const fetchRange = async (wFrom: number, wTo: number, targetSym: string | undefined, budget: { left: number }): Promise<AdlOrder[]> => {
+        const symParam = targetSym ? `&symbol=${encodeURIComponent(targetSym)}` : '';
+        const reply = await request('GET', 'history_orders',
+          `attributes=ADL&from=${wFrom}&to=${wTo}&page=1&limit=${HISTORY_LIMIT}${symParam}`, undefined, 3000);
+        const list = rows(dataOf(reply), HISTORY_LIMIT);
+        if (isTruncated(list.length, reply.headers, HISTORY_LIMIT)) {
+          if (wTo - wFrom >= 2 && budget.left >= 2) {
+            budget.left -= 2;
+            const mid = Math.floor((wFrom + wTo) / 2);
+            const [left, right] = await Promise.all([
+              fetchRange(wFrom, mid, targetSym, budget),
+              fetchRange(mid + 1, wTo, targetSym, budget),
+            ]);
+            return mergeOrders([left, right]);
+          }
+          check(false);
+        }
+        const parsed: AdlOrder[] = [];
+        for (const row of list) {
+          if (targetSym) {
+            check(isRecord(row) && typeof row.symbol === 'string' && /^[A-Z]+_[A-Z]+_\S+_[A-Z0-9]+$/.test(row.symbol) && row.user_id === owner);
+            if (row.symbol !== targetSym) continue;
+          }
+          parsed.push(adlOrder(row));
+        }
+        check(new Set(parsed.map(o => o.id)).size === parsed.length);
+        return parsed;
+      };
+      let orders: AdlOrder[];
+      if (symbols?.length) {
+        const uniqueSyms = [...new Set(symbols)];
+        check(uniqueSyms.every(s => typeof s === 'string' && Boolean(parseSymbolInfo(s))));
+        const perSym = await Promise.all(uniqueSyms.map(sym => fetchRange(from, to, sym, { left: 6 })));
+        orders = mergeOrders(perSym);
+      } else {
+        orders = await fetchRange(from, to, undefined, { left: 6 });
+      }
       check(orders.every(o => o.created >= from && o.created <= to) && new Set(orders.map(o => o.id)).size === orders.length);
       return orders;
     },
@@ -1850,16 +1906,17 @@ export function createClient(credentials: Credentials, fetchImpl: typeof fetch =
       check(order.id === orderId);
       return order;
     },
-    async adlAccount() {
-      const account = await this.account();
-      const positions = adlPositions(account, uid, resolveTracked());
+    async adlAccount(opts) {
+      const account = await this.account(undefined, undefined, opts?.skipLeverage ? { skipLeverage: true } : undefined);
+      const positions = adlPositions(account, uid, resolveTracked(), Boolean(opts?.allowStaleOpen));
       return { account, positions };
     },
     readBackoff: () => Math.max(0, (limitedUntil.get(key) ?? 0) - Date.now()),
-    async account(watch, expected) {
+    async account(watch, expected, opts) {
       bound(watch);
       const at = Date.now();
       const auditMaker = !!expected && splitKoruOpen(expected.plan) && usesKoruOpenRecovery(expected.plan);
+      const skipLev = Boolean(opts?.skipLeverage && !expected);
       const leverageSyms = resolveTracked();
       const requiredLevs = resolveRequired();
       const trackedSet = new Set(isWildcardTracked() ? ['*'] : leverageSyms);
@@ -1868,7 +1925,9 @@ export function createClient(credentials: Credentials, fetchImpl: typeof fetch =
       const funds = candidate ? undefined : readBalance(auditMaker);
       const accountReads = candidate ? candidateAccount(watch, auditMaker) : collect([orders!, funds!]);
       const holdings = readPositions(auditMaker);
-      const levels = readLeverage(leverageSyms, requiredLevs, auditMaker ? expected.plan : undefined);
+      const levels = skipLev
+        ? Promise.resolve<Record<string, unknown>>({})
+        : readLeverage(leverageSyms, requiredLevs, auditMaker ? expected.plan : undefined);
       const [pair, positions, leverage] = await collect([accountReads, holdings, levels]).catch(async error => {
         if (!(error instanceof ReadFailure && error.transient) || candidate) throw error;
         // The full parser cannot run on a partial read. Preserve independent vetoes from
@@ -1968,7 +2027,7 @@ export function createClient(credentials: Credentials, fetchImpl: typeof fetch =
       const [open, balance] = pair as unknown[];
       let account: Account;
       try {
-        account = parseAccount(at, uid ?? watch?.uid, balance, positions, open, leverage, trackedSet, requiredLevs, auditMaker);
+        account = parseAccount(at, uid ?? watch?.uid, balance, positions, open, leverage, trackedSet, requiredLevs, auditMaker, skipLev);
       } catch (error) {
         if (error instanceof TerminalOpenOrdersError && watch) capturedLists.set(error.openOrders, watch);
         throw error;
@@ -2020,11 +2079,12 @@ export function createClient(credentials: Credentials, fetchImpl: typeof fetch =
       const parsed = readVenueRows(rawRows, uid, venue, parseTrade, targetSym);
       return { ...parsed, rawCount: rawRows.length, headers } as HistoryPageReply<K extends 'orders' ? Order : Trade>;
     },
-    async openAdl(symbols, onOrder, lost, signal) {
+    async openAdl(symbols, onOrder, lost, signal, onCommon) {
       const owner = id(uid), tracked = resolveTracked();
       check(symbols.length === 2 && symbols[0] !== symbols[1] && symbols.every(s => tracked.includes(s)));
       const ws = await openPrivate({ key, secret }, owner, [...symbols], (_, row) => {
         if (row.attribute === 'ADL') onOrder(row);
+        else if (row.attribute === 'COMMON') onCommon?.(row);
       }, lost, socket, 'orders-only', signal);
       return { uid: ws.uid, close: ws.close, get alive() { return ws.alive; } };
     },
@@ -2106,8 +2166,9 @@ export function createClient(credentials: Credentials, fetchImpl: typeof fetch =
     },
     async proveMissing(intent, sentAt, watch) {
       validIntent(intent);
-      const allowMissing = (intent.tif ?? 'FOK') === 'FOK' || (intent.tif === 'IOC' && isRebalanceOrderText(intent.text));
-      check(!isMarketOrder(intent) && allowMissing, 'CrossEx 仅限双 FOK 执行查无归档');
+      const allowMissing = (intent.tif ?? 'FOK') === 'FOK'
+        || (intent.tif === 'IOC' && isRebalanceOrderText(intent.text) && !isAdlRebalanceOrderText(intent.text));
+      check(!isMarketOrder(intent) && !isAdlRebalanceOrderText(intent.text) && allowMissing, 'CrossEx 仅限双 FOK 执行查无归档');
       bound(watch, intent);
       const user = id(uid);
       const clock = proofClock(sentAt);

@@ -78,14 +78,14 @@ function AdlProtection({ vm, state }: { vm: CrossExVM; state: State }) {
               : <span className="muted">排名暂无数据</span>}
             <small className="cx-adl-capacity muted">{capacity
               ? '按当前盘口首批可减约 ' + formatDecimal(capacity.qty, 8) + (capacity.batches
-                ? ' · 本腿全量约 ' + capacity.batches + ' 批' + (Number(capacity.batches) > 30 ? '（超过批数上限）' : '')
+                ? ' · 本腿全量约 ' + capacity.batches + ' 批' + (Number(capacity.batches) > 100 ? '（超过批数上限）' : '')
                 : ' · 尾量待核')
               : '当前可减量待核'}</small>
           </div>;
         })}
       </div>
       <small className="muted">排名查询{fresh(a.rankAt, 30_000) ? ' ' + clock(a.rankAt!) : '待更新'} · 上游先触发才会按 CrossEx 内部（5最高）分摊；Gate 1最高、BN 4最高、OKX/Bybit 5最高。排名仅预警。</small>
-      <small className="muted">保护规则：自适应拆批 reduce_only 市价单，不回落限价 · 单批 ≤ 25,000 USD 且不超 maxMarket / 安全深度 · 最多 30 批 · 执行窗 ≤ 180 秒（单事件 240 秒 / 同侧合并 360 秒） · 点差/偏离 ≤ 100 bp · 扫单冲击 ≤ 50 bp · 瞬时抖动/滞后/原单核清自动短退避续跑。</small>
+      <small className="muted">保护规则：三档自适应保护限价只减（LIMIT/IOC），按安全深度 85% 拆批 · 1/2/3 档冲击 12/25/50 bp、单批 ≤ 10,000/20,000/30,000 USD（不超 maxLimit） · 最多 100 批 · 执行窗 ≤ 300 秒（单事件 360 秒 / 同侧合并 50 笔 · 600 秒） · 点差/偏离 ≤ 100 bp · 订单 WS 极速重连与满成快结、L234 挂单滞留与瞬时抖动自动短退避续跑。</small>
     </>}
     {incident && (() => {
       const recovering = a.enabled && (incident.status === 'checking' || incident.status === 'pending') && Boolean(incident.phase);
@@ -102,7 +102,7 @@ function AdlProtection({ vm, state }: { vm: CrossExVM; state: State }) {
               ? <span className="cx-adl-pill cx-adl-pill-danger">已硬停需人工</span>
               : null}
           <span>
-            {stamp(incident.at)} · {incident.symbol} 减仓 {incident.qty}{incident.mergedEvents && incident.mergedEvents > 1 ? '（已合并 ' + incident.mergedEvents + ' 笔同侧）' : ''}{incident.orderType === 'MARKET' ? '（拆批市价只减）' : ''}。{incident.message}
+            {stamp(incident.at)} · {incident.symbol} 减仓 {incident.qty}{incident.mergedEvents && incident.mergedEvents > 1 ? '（已合并 ' + incident.mergedEvents + ' 笔同侧）' : ''}{incident.orderType === 'MARKET' ? '（拆批市价只减）' : incident.orderType === 'LIMIT' ? '（保护限价 IOC' + (incident.tier ? ' · ' + incident.tier + '档' : '') + (incident.limitPrice ? ' · 限价 ' + formatDecimal(incident.limitPrice, 6) : '') + '）' : ''}。{incident.message}
             {incident.target && <> · {incident.target} 已核减 {incident.reduced ?? '待核'} / {incident.requested ?? '待核'}
               {incident.batches !== undefined && incident.maxBatches !== undefined && <> · {incident.batches} / {incident.maxBatches} 批</>}
               {incident.currentBatchQty ? <>（在途 {incident.currentBatchQty}）</> : null}

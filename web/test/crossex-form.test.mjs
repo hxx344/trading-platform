@@ -1981,7 +1981,7 @@ test('adlRankView 明确展示各所上游刻度方向、次高危与两层综�
 test('adlStopReasonLabel 与禁止市价单拒绝文案映射覆盖全部熔断与停批原因', () => {
   assert.equal(adlStopReasonLabel(undefined), null);
   assert.equal(adlStopReasonLabel('unknown-code'), null);
-  assert.equal(adlStopReasonLabel('unsupported'), '不支持市价单');
+  assert.equal(adlStopReasonLabel('unsupported'), '不支持只减保护单');
   assert.equal(adlStopReasonLabel('rejected'), '拒单停批');
   assert.equal(adlStopReasonLabel('spread'), '点差熔断');
   assert.equal(adlStopReasonLabel('mark-dev'), '偏离标记价熔断');

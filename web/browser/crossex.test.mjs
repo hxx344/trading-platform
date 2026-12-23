@@ -3536,7 +3536,7 @@ test('CrossEx ADL 逐腿排名、实盘授权、停用和异常提醒，1280 / 3
   assert.equal(await panel.getByText('低风险 · 内部靠前', { exact: true }).count(), 1);
   await layout(page, 'adl-1280');
   await panel.getByText('已配平 · 0 USD').waitFor();
-  assert.equal(await panel.getByText(/按当前盘口首批可减约 .*本腿全量约 1 批/).count(), 2);
+  assert.equal(await panel.getByText(/按当前盘口首批可减约 .*本腿全量约 [12] 批/).count(), 2);
   flags.adlRankError = '排名响应的合约与请求不符';
   const failed = panel.getByText('排名查询失败：排名响应的合约与请求不符', { exact: true });
   for (let i = 0; i < 20 && !await failed.count(); i++) {
@@ -3549,12 +3549,12 @@ test('CrossEx ADL 逐腿排名、实盘授权、停用和异常提醒，1280 / 3
   await page.setViewportSize(mobile);
   await layout(page, 'adl-rank-error-390');
   await page.setViewportSize(viewport);
-  await panel.getByText(/自适应拆批 reduce_only 市价单，不回落限价/).waitFor();
+  await panel.getByText(/三档自适应保护限价只减（LIMIT\/IOC）/).waitFor();
   assert.equal(await panel.locator('[style]').count(), 0);
   await button('开启 ADL 自动只减').click();
-  await page.locator('#tp-dialog-message').getByText(/不回落限价/).waitFor();
-  await page.locator('#tp-dialog-message').getByText(/25,000 USD/).waitFor();
-  await page.locator('#tp-dialog-message').getByText(/30 批/).waitFor();
+  await page.locator('#tp-dialog-message').getByText(/保护限价只减单（LIMIT\/IOC）/).waitFor();
+  await page.locator('#tp-dialog-message').getByText(/10,000 \/ 20,000 \/ 30,000 USD/).waitFor();
+  await page.locator('#tp-dialog-message').getByText(/100 批/).waitFor();
   await page.locator('#tp-dialog-message').getByText(/空闲保护重启超过 30 秒也会复核/).waitFor();
   await page.locator('#tp-dialog-message').getByText(/重启间隔 ≤30 秒、续接 ≤2 次/).waitFor();
   const request = page.waitForRequest(r => r.method() === 'POST' && r.url().endsWith('/crossex/rebalance-config'));
@@ -3586,7 +3586,7 @@ test('CrossEx ADL 逐腿排名、实盘授权、停用和异常提醒，1280 / 3
   await panel.getByText(/自动恢复中 · 等待盘口恢复/).waitFor();
   await panel.getByText(/多余 20 · 约 200 USD/).waitFor();
   await panel.getByText(/订单 WS 离线，REST 监测中/).waitFor();
-  await panel.getByText(/恢复 \d+ \/ 40 次/).waitFor();
+  await panel.getByText(/恢复 \d+ \/ 150 次/).waitFor();
   await layout(page, 'adl-recovering-1280');
   if (process.env.TP_CROSSEX_SCREENSHOTS) await panel.screenshot({ path: 'output/playwright/adl-monitor-1280.png', caret: 'initial' });
   await page.setViewportSize(mobile);
@@ -3603,6 +3603,7 @@ test('CrossEx ADL 逐腿排名、实盘授权、停用和异常提醒，1280 / 3
   assert.equal((await service.state('BINANCE')).adl.incident?.status, 'done');
   assert.equal(orders.length, 3);
   await panel.getByText(/已核实对侧/).waitFor();
+  await panel.getByText(/保护限价 IOC · 1档 · 限价/).waitFor();
   await panel.getByText(/自首笔 ADL 起.*首单 [\d.]+ (ms|s).*核实完成 [\d.]+ (ms|s).*成交滑点/).waitFor();
   await page.setViewportSize(viewport);
   await button('停用 ADL 自动只减').click();
@@ -3617,7 +3618,7 @@ test('CrossEx ADL 逐腿排名、实盘授权、停用和异常提醒，1280 / 3
   flags.adlEvents = [...flags.adlEvents, { id: '92211', created: Date.now(), at: Date.now(), symbol: 'GATE_FUTURE_KORU_USDT', side: 'SELL', filled: '5' }];
   await service.pollAdl();
   await panel.getByText(/已硬停需人工/).waitFor();
-  await panel.getByText(/减仓 5（拆批市价只减）/).waitFor();
+  await panel.getByText(/减仓 5（保护限价 IOC）/).waitFor();
   assert.equal(await auto.isChecked(), false);
   assert.equal(await page.getByText(/已开启自动调仓/).count(), 0);
   assert.equal(orders.length, 3);

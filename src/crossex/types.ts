@@ -94,7 +94,7 @@ export interface RebalanceConfig {
 }
 export interface RebalancePending {
   adlOrderId?: string;
-  adlBatch?: { index: number; priorReduced: string; priorBatches: number; best?: string };
+  adlBatch?: { index: number; priorReduced: string; priorBatches: number; best?: string; tier?: 1 | 2 | 3; limitPrice?: string };
   intent: Intent;
   pair: PairConfig;
   targetLeg: 'legA' | 'legB';
@@ -469,7 +469,8 @@ export interface AdlView {
   incident?: {
     symbol: string; at: number; qty: string; status: 'checking' | 'pending' | 'review' | 'done';
     message: string; target?: string; requested?: string; reduced?: string;
-    orderType?: 'MARKET'; batches?: number; maxBatches?: number; currentBatchQty?: string; stopReason?: string;
+    orderType?: 'MARKET' | 'LIMIT'; tier?: 1 | 2 | 3; limitPrice?: string;
+    batches?: number; maxBatches?: number; currentBatchQty?: string; stopReason?: string;
     phase?: AdlPhase; retryCount?: number; maxRetries?: number; nextRetryAt?: number;
     mergedEvents?: number; lastRetryReason?: string; notionalCapUsd?: string;
     discoveredAt?: number; firstSentAt?: number; completedAt?: number; slippageBps?: string;
@@ -480,16 +481,16 @@ export interface CrossExClient {
   readBackoff?(): number;
   /** 上游没有该合约的排名时返回 null。 */
   adlRank?(symbol: string): Promise<AdlRank | null>;
-  adlOrders?(from: number, to: number): Promise<AdlOrder[]>;
+  adlOrders?(from: number, to: number, symbols?: readonly string[]): Promise<AdlOrder[]>;
   adlDetail?(orderId: string): Promise<AdlOrder>;
-  adlAccount?(): Promise<AdlSnapshot>;
+  adlAccount?(opts?: { skipLeverage?: boolean; allowStaleOpen?: boolean }): Promise<AdlSnapshot>;
   openAdl?(symbols: string[], onOrder: (row: Record<string, unknown>) => void, lost: () => void,
-    signal: AbortSignal): Promise<Pick<PrivateSocket, 'close' | 'alive' | 'uid'>>;
+    signal: AbortSignal, onCommon?: (row: Record<string, unknown>) => void): Promise<Pick<PrivateSocket, 'close' | 'alive' | 'uid'>>;
   account(watch?: ReadWatch, expected?: {
     owned: Record<LegacyVenue, string>;
     ownedBySymbol?: Record<string, string>;
     plan: Plan;
-  }): Promise<Account>;
+  }, opts?: { skipLeverage?: boolean }): Promise<Account>;
   history(watch?: ReadWatch): Promise<{
     orders: Order[];
     trades: Trade[];

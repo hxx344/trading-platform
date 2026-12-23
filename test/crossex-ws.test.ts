@@ -8747,7 +8747,7 @@ test('CrossEx 执行行情按所拆频道，Gate 与 OKX 张数各自转股，�
 });
 
 for (const extra of [false, true]) test('ADL 跨批推送立即暂停，签名历史和原号核查后，保护单发出前已落库且重复推送不重发，附属资产 ' + extra, async t => {
-  const f = await exchange(t, undefined, { pause: async ms => { if (ms === 300) await delay(ms); } });
+  const f = await exchange(t, undefined, { pause: async ms => { if (ms > 0 && ms <= 300) await delay(ms); } });
   await f.start({ qty: '20' });
   await f.tick();
   await f.service.pollAdl();
@@ -8836,7 +8836,7 @@ test('ADL 完成开仓后独立只读订单流断线回退、重连与停用，�
 
 test('ADL 私有推送先于历史，重复终态幂等，双侧成交或同号累计上调均撤销自动只减', async t => {
   for (const scenario of ['replay', 'opposite', 'changed', 'incomplete']) {
-    const f = await exchange(t, undefined, { pause: async ms => { if (ms === 300) await delay(ms); } });
+    const f = await exchange(t, undefined, { pause: async ms => { if (ms > 0 && ms <= 300) await delay(ms); } });
     await f.start({ qty: '20' });
     await f.tick();
     await f.service.pollAdl();
@@ -9569,3 +9569,110 @@ for (const [kind, extra] of [['price', ''], ['expire', ''], ['stop', ''], ['adve
     else assert.ok(waited >= 4000 && waited < 6000, note);
   });
 }
+
+test('ADL 独立流 WS COMMON 满成零 REST 秒结、非满成回退 REST 复核与 250ms 毫秒重连', async t => {
+  // 1) WS COMMON 精确满成推送直接秒结 ADL 保护单（0 次 REST GET orders/<id> 查单）
+  {
+    const f = await exchange(t, undefined, { pause: async ms => { if (ms > 0 && ms <= 300) await delay(ms); } });
+    await f.start({ qty: '10' });
+    await f.tick();
+    await f.service.pollAdl();
+    const st0 = await f.state();
+    await f.service.command('rebalance-config', { requestId: randomUUID(), confirm: true,
+      bindingVersion: st0.bindingVersion, revision: st0.revision,
+      config: { adl: true, pair: pairKey(st0.ownedPair!), positionVersion: st0.account!.positionVersion } }, 'session');
+    await delay(15);
+    assert.equal((await f.state()).adl?.stream, 'live');
+    assert.equal(f.adlSockets.length, 1);
+
+    const at = String(Date.now());
+    const adl = { ...f.orders[0]!, attribute: 'ADL', order_id: '8801', text: '', side: 'SELL', qty: '4',
+      executed_qty: '4', executed_avg_price: '9.99', state: 'FILLED', update_time: at, create_time: at };
+    f.orders.push(adl);
+    f.qty.GATE = '6';
+    let adlBatchId = '';
+    f.flags.onIoc = o => {
+      f.fill(o, o.qty);
+      adlBatchId = o.order_id;
+      // 模拟交易所私有独立流秒推 COMMON 满成终态
+      f.adlSockets[0]!.push({ channel: 'order', event: 'subscribe', payload: { ...o } });
+    };
+    f.push('order', adl);
+    await f.service.pollAdl();
+    const res = await f.tick();
+    assert.equal(res.adl?.incident?.status, 'done', JSON.stringify(res.adl));
+    assert.equal(res.adl?.incident?.reduced, '4');
+    assert.ok(adlBatchId.length > 0);
+    // 关键断言：WS 满成秒结后，对本批保护单未发起任何 REST lookup
+    assert.equal(f.rest.includes('GET orders/' + adlBatchId), false, f.rest.join(','));
+    assert.equal(f.rest.some(r => r.startsWith('GET orders/cx-reb-adl-')), false, f.rest.join(','));
+    assert.ok(f.rest.includes('GET orders/8801'));
+  }
+
+  // 2) WS COMMON 非满成终态（部分成交 CANCELLED）严禁仅凭 WS 结清，必须立即唤醒 REST lookup 核实后继续减仓（L212）
+  {
+    const f = await exchange(t, undefined, { pause: async ms => { if (ms > 0 && ms <= 300) await delay(ms); } });
+    await f.start({ qty: '10' });
+    await f.tick();
+    await f.service.pollAdl();
+    const st0 = await f.state();
+    await f.service.command('rebalance-config', { requestId: randomUUID(), confirm: true,
+      bindingVersion: st0.bindingVersion, revision: st0.revision,
+      config: { adl: true, pair: pairKey(st0.ownedPair!), positionVersion: st0.account!.positionVersion } }, 'session');
+    await delay(15);
+
+    const at = String(Date.now());
+    const adl = { ...f.orders[0]!, attribute: 'ADL', order_id: '8802', text: '', side: 'SELL', qty: '4',
+      executed_qty: '4', executed_avg_price: '9.99', state: 'FILLED', update_time: at, create_time: at };
+    f.orders.push(adl);
+    f.qty.GATE = '6';
+    let firstPartialId = '';
+    let batchNum = 0;
+    f.flags.onIoc = o => {
+      batchNum++;
+      if (batchNum === 1) {
+        firstPartialId = o.order_id;
+        f.fill(o, '2');
+        f.cancel(o);
+        f.adlSockets[0]!.push({ channel: 'order', event: 'subscribe', payload: { ...o } });
+      } else {
+        f.fill(o, o.qty);
+        f.adlSockets[0]!.push({ channel: 'order', event: 'subscribe', payload: { ...o } });
+      }
+    };
+    f.push('order', adl);
+    await f.service.pollAdl();
+    await f.tick();
+    for (let i = 0; i < 6 && (await f.state()).adl?.incident?.status !== 'done'; i++) {
+      await delay(60);
+      await f.tick();
+    }
+    const res = await f.state();
+    assert.equal(res.adl?.incident?.status, 'done', JSON.stringify(res.adl));
+    assert.equal(res.adl?.incident?.reduced, '4');
+    assert.ok(firstPartialId.length > 0);
+    // 第 1 批非满成终态必须回退 REST lookup 核实
+    assert.equal(f.rest.includes('GET orders/' + firstPartialId), true, f.rest.join(','));
+  }
+
+  // 3) 独立 WS 断线后 250ms 毫秒级自动重连（无需等待旧版 3000ms），并保持 read-only 订阅
+  {
+    const f = await exchange(t);
+    await f.start({ qty: '10' });
+    await f.tick();
+    await f.service.pollAdl();
+    const st0 = await f.state();
+    await f.service.command('rebalance-config', { requestId: randomUUID(), confirm: true,
+      bindingVersion: st0.bindingVersion, revision: st0.revision,
+      config: { adl: true, pair: pairKey(st0.ownedPair!), positionVersion: st0.account!.positionVersion } }, 'session');
+    await delay(15);
+    assert.equal(f.adlSockets.length, 1);
+    assert.equal((await f.state()).adl?.stream, 'live');
+    f.adlSockets[0]!.close(1006);
+    assert.equal((await f.state()).adl?.stream, 'fallback');
+    // 250ms 阶梯首跳 + 余量（远快于旧版 3000ms）
+    await delay(400);
+    assert.equal(f.adlSockets.length, 2);
+    assert.equal((await f.state()).adl?.stream, 'live');
+  }
+});

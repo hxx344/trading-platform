@@ -170,7 +170,7 @@ export interface SettledOrder {
   readonly settledAt: number;
 }
 
-const STALE_SETTLED_OPEN_WINDOW_MS = 10_000;
+export const STALE_SETTLED_OPEN_WINDOW_MS = 10_000;
 const SETTLE_OPEN_ORDER_DELAYS = [0, 150, 350, 600, 900] as const;
 const STALE_OPEN_ORDER_ERROR = '已结清委托仍滞留在 CrossEx 挂单列表，请核对挂单与持仓';
 const NON_TERMINAL_STATUSES = new Set(['NEW', 'OPEN', 'PARTIALLY_FILLED']);
@@ -397,7 +397,7 @@ export async function recoverMaker(rt: Runtime): Promise<SettledOrder[]> {
   return settled;
 }
 
-function matchesSettledOpenOrder(open: Order, record: SettledOrder, now: number): boolean {
+export function matchesSettledOpenOrder(open: Order, record: SettledOrder, now: number): boolean {
   if (!Number.isSafeInteger(now) || !Number.isSafeInteger(record.settledAt) ||
       now < record.settledAt || now - record.settledAt > STALE_SETTLED_OPEN_WINDOW_MS) {
     return false;
@@ -442,9 +442,9 @@ function matchesSettledOpenOrder(open: Order, record: SettledOrder, now: number)
   }
 }
 
-type OpenOrdersClass = 'clean' | 'stale-settled' | 'foreign';
+export type OpenOrdersClass = 'clean' | 'stale-settled' | 'foreign';
 
-function classifyOpenOrders(
+export function classifyOpenOrders(
   openOrders: readonly Order[],
   activeMaker: Intent | null,
   watchId: string | null,

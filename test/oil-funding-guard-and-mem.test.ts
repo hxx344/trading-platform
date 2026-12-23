@@ -389,9 +389,17 @@ test('perpetual-feed：辅助 poll 优先补缺失与最老过期盘口且空盘
   const burstMarkets = Array.from({ length: burstCount }, (_, i) => mk(`C${i}`));
   const batchSizes: number[] = [];
   const receivedSymbols = new Set<string>();
-  const burstSockets: FakeSocket[] = [];
+  let onBurstOpen!: (socket: FakeSocket) => void;
+  let openTimeout: ReturnType<typeof setTimeout> | undefined;
+  const burstOpen = new Promise<FakeSocket>((resolve, reject) => {
+    onBurstOpen = resolve;
+    openTimeout = setTimeout(() => reject(new Error('批量报价测试的模拟 WebSocket 未打开')), 2_000);
+  });
   class BurstSocket extends FakeSocket {
-    constructor(url: string) { super(url); burstSockets.push(this); }
+    constructor(url: string) {
+      super(url);
+      this.addEventListener('open', () => onBurstOpen(this));
+    }
   }
   const burstFeed = createPerpetualFeed({
     exchanges: [{ id: 'hyperliquid', name: 'Hyperliquid', kind: 'dex' }],
@@ -411,14 +419,15 @@ test('perpetual-feed：辅助 poll 优先补缺失与最老过期盘口且空盘
     }
   });
   try {
-    await pause(15);
-    burstSockets[0]!.emit('message', JSON.stringify(burstMarkets.map((m, i) => ({
+    const socket = await burstOpen;
+    socket.emit('message', JSON.stringify(burstMarkets.map((m, i) => ({
       exchange: 'hyperliquid', symbol: m.symbol, base: m.base, quoteCurrency: 'USDT', bid: 10 + i, ask: 11 + i, sourceTime: clock,
     }))));
     for (let i = 0; i < 40 && receivedSymbols.size < burstCount; i++) await pause(10);
     assert.equal(receivedSymbols.size, burstCount, '600 条脏报价须全部无损送达');
     assert.ok(batchSizes.length >= 3 && batchSizes.every(n => n <= 256), `每批不超过 256 条: ${batchSizes.join(',')}`);
   } finally {
+    clearTimeout(openTimeout);
     unsubBurst();
     burstFeed.close();
   }

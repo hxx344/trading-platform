@@ -89,6 +89,26 @@ test('同秒未落点的行情和单腿更新也阻止旧 REST 回填，恢复�
   }
 });
 
+test('B 规格待确认时仍记住有效 A，暂停期间不落点，恢复后不接纳较早的 A 盘', () => {
+  const start = recordSpread(initial, a, { ...b, at: 10000 }, false, false);
+  const left = displayBook({ ...a, at: 10900 }, null, 10900);
+  const right = displayBook({ ...b, at: 10900, native: 'old' },
+    { ...b, at: 10900, venue: 'OKX', bookSpec: { at: 10900, native: 'new', value: '1' } }, 10900);
+  assert.equal(right.source, '规格待确认');
+  const paused = recordSpread(start, left.book, right.book, false, false, true);
+  assert.equal(paused.seenA, 10900);
+  assert.equal(paused.rows, start.rows);
+  const fallback = displayBook(null, { ...a, at: 10100, venue: 'GATE' }, 11100);
+  const blocked = recordSpread(paused, fallback.book, { ...b, at: 11100 }, false, false, false);
+  assert.equal(blocked.gap, true);
+  assert.equal(blocked.rows, start.rows);
+  const both = recordSpread(blocked, { ...a, at: 11200 }, { ...b, at: 11200 }, false, false, true);
+  assert.equal(both.seenA, 11200);
+  assert.equal(both.seenB, 11200);
+  assert.equal(both.rows, start.rows);
+  assert.deepEqual(recordSpread(both, b, b, false, false, false).rows.map(p => p.time), [10000, 11000, 12000]);
+});
+
 test('图例跟随秒内最新报价，断流的旧 REST 不参与当前价差，单腿满 6 秒暂停', () => {
   const start = recordSpread(initial, a, { ...b, at: 10000 }, false, false);
   const left = { ...a, at: 10900 }, right = book(10900, '102', '103');

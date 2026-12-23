@@ -118,7 +118,7 @@ export function CrossExSpreadChart({ pair, a, b, now, paused, onExpired }: {
   const { reverse, history } = pair;
   const raw = !history;
   useLayoutEffect(() => {
-    setTrail(previous => recordSpread(previous, paused ? null : a, b, reverse, raw));
+    setTrail(previous => recordSpread(previous, a, b, reverse, raw, paused));
   }, [a, b, paused, reverse, raw]);
   const [first, second] = reverse ? [pair.b, pair.a] : [pair.a, pair.b];
   const unit = byPrice || raw ? first.quote : 'bp';

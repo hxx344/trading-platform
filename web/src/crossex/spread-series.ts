@@ -60,14 +60,14 @@ export type Trail = { rows: SpreadPoint[]; last?: SpreadPoint; gap: boolean; see
 
 // 调用方先经 displayBook 核对规格、撤盘和时效。以两腿中较新的源时刻落点，
 // 每秒保留首个有效样本。只重绘页面、改变委托量或收到同一盘口时不增加样本。
-export function recordSpread(previous: Trail, a: Book | null, b: Book | null, reverse: boolean, raw: boolean): Trail {
+export function recordSpread(previous: Trail, a: Book | null, b: Book | null, reverse: boolean, raw: boolean, paused = false): Trail {
   // 同秒的后续帧、单腿更新也要推进各腿时钟，防止断流时回退到较旧的 REST 报价。
   const seenA = Math.max(previous.seenA ?? 0, a?.at ?? 0);
   const seenB = Math.max(previous.seenB ?? 0, b?.at ?? 0);
   const trail = seenA === previous.seenA && seenB === previous.seenB ? previous : { ...previous, seenA, seenB };
   const { last, rows } = trail;
   const pause = () => trail.gap ? trail : { ...trail, gap: true };
-  if (!a || !b || a.at < seenA || b.at < seenB || Math.abs(a.at - b.at) > 2000) return pause();
+  if (paused || !a || !b || a.at < seenA || b.at < seenB || Math.abs(a.at - b.at) > 2000) return pause();
   const time = Math.max(a.at, b.at);
   const [first, second] = reverse ? [b, a] : [a, b];
   const bid = first.bids[0]?.[0], ask = first.asks[0]?.[0];

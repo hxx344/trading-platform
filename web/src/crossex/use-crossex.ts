@@ -464,7 +464,7 @@ export function useCrossEx(onExpired: () => void, retired: boolean, showHistory 
   const toggleAdl = () => perform(async () => {
     const pair = state?.ownedPair;
     if (!state?.adl || !pair || unavailable || marketOnly) return;
-    const enable = !state.adl.enabled;
+    const enable = !state.adl.enabled && !state.adl.restoring;
     const positionVersion = account?.positionVersion;
     const message = [
       formatPairLabel(pair),
@@ -475,7 +475,8 @@ export function useCrossEx(onExpired: () => void, retired: boolean, showHistory 
       enable ? '逐笔核实授权后的 ADL 原单和双腿实仓，同侧最多合并 10 笔，按护栏拆批对多余一腿发送 reduce_only 市价单（MARKET/IOC），不回落限价单。'
         : '停用后仍监测 ADL。在途保护单仍须按原号核对。',
       enable ? '护栏：首单 90 秒内准入，单批上限 25,000 USD 且不超合约 maxMarket 与安全深度，最多 30 批，执行窗 180 秒（单事件 240 秒，同侧合并上限 10 笔 / 360 秒）；盘口点差与最优价偏离标记价限 100 bp，可见深度扫单冲击限 50 bp。' : '',
-      enable ? '韧性策略：深度不足时按安全深度自适应缩批（不留碎余量）；瞬时盘口/行情/滞后/部分或零成交与原单 pending 核清后自动短退避续跑；短时重启（≤30 秒、≤2 次且无冲突）重核后自动续接。不支持市价单、拒单、双侧 ADL、换仓/外部挂单、急停或超恢复预算均硬停转人工，绝不回落限价、不补仓、不重启原任务。' : '',
+      enable ? '空闲保护重启超过 30 秒也会复核。账户、历史委托和双腿持仓一致后自动恢复授权。停机期间发现新 ADL 转人工。正在处理的 ADL 仅在重启间隔 ≤30 秒、续接 ≤2 次且核实无冲突时继续。' : '',
+      enable ? '深度不足时缩批，短暂异常、部分或零成交按原限制重试，回执待核只查原号。拒单、双侧 ADL、换仓、外部挂单、急停或超出恢复预算均停止，不补仓、不重启原任务。' : '',
     ].filter(Boolean).join('\n');
     if (!await dialog.confirm(message, { title: enable ? '确认开启 ADL 自动只减' : '停用 ADL 自动只减',
       confirmLabel: enable ? '确认开启实盘保护' : '确认停用', tone: 'danger' })) return;
@@ -484,7 +485,7 @@ export function useCrossEx(onExpired: () => void, retired: boolean, showHistory 
         current.state.revision !== state.revision || (enable && (!current.state.adl?.canArm || !positionVersion ||
         current.state.account?.positionVersion !== positionVersion))) throw new Error('持仓或任务已变化，请重新确认');
     await write('rebalance-config', { bindingVersion: state.bindingVersion, revision: state.revision,
-      config: { adl: enable, pair: pairKey(pair), ...(enable ? { positionVersion } : {}) } });
+      config: { adl: enable, pair: pairKey(pair), ...(enable ? { positionVersion, restoreIdle: true } : {}) } });
   });
   const reconcileRebalance = () => perform(async () => {
     if (!state || unavailable || !state.rebalance?.pending) return;

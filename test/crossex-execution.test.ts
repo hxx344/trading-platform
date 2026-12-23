@@ -169,7 +169,11 @@ async function fixture(t: TestContext, extraOpts: Partial<ServiceOptions> = {}) 
         short: { ...quote(p.legB.venue), symbol: p.legB.symbol },
       });
     },
-    restart() { service.close(); assert.equal(flags.locked, false); service = openCrossEx(opts); },
+    restart(overrides: Partial<ServiceOptions> = {}) {
+      service.close();
+      assert.equal(flags.locked, false);
+      service = openCrossEx({ ...opts, ...overrides });
+    },
   };
 }
 
@@ -4781,6 +4785,201 @@ async function adlFixture(t: TestContext, arm = true, batch = false, mode: Pick<
   };
   return { f, a, b, config, alerts, events, snapshot, checks, hit };
 }
+
+async function idleAdlFixture(t: TestContext, action?: 'pause' | 'stop') {
+  const ctx = await adlFixture(t, false, !!action);
+  const { f, config } = ctx;
+  if (action) await f.control(action);
+  const before = await f.read();
+  const enable = { ...config, config: { ...config.config, restoreIdle: true }, revision: before.revision };
+  await f.send('rebalance-config', enable);
+  f.flags.now += 95_000;
+  return { ...ctx, job: before.job };
+}
+
+test('ADL 空闲保护超 30 秒及跨日重启重新双读，重复重启和已结事件不产生新委托，后续新事件仍只减', async t => {
+  for (const action of [undefined, 'pause', 'stop'] as const) {
+    const { f, snapshot, hit, job, events } = await idleAdlFixture(t, action);
+    const day = 86_400_000;
+    f.flags.now += 2 * day;
+    let reads = 0;
+    const windows: [number, number][] = [];
+    f.flags.adl.adlOrders = async (from, to) => {
+      windows.push([from, to]);
+      return events.filter(e => e.created >= from && e.created <= to);
+    };
+    f.flags.adl.adlAccount = async () => { reads++; return snapshot(); };
+    f.restart();
+    await Promise.all([f.service.pollAdl(), f.tick()]);
+    const restored = await f.read();
+    assert.equal(reads, 2);
+    assert.ok(windows.length >= 4);
+    assert.ok(windows[0]![0] <= f.flags.now - 2 * day - 95_000);
+    for (const [i, [from, to]] of windows.entries()) {
+      assert.ok(to - from <= day);
+      if (i) assert.ok(from <= windows[i - 1]![1]);
+    }
+    assert.equal(restored.adl?.enabled, true, action);
+    assert.match(restored.adl!.restartNote!, /已恢复自动只减/);
+    assert.deepEqual(restored.job, job);
+    assert.equal(f.orders.length, 2);
+    hit(false);
+    await f.service.pollAdl();
+    await f.tick();
+    const done = await f.read();
+    assert.equal(done.adl?.incident?.status, 'done');
+    assert.equal(f.orders.length, 3);
+    assert.deepEqual([f.orders[2]!.qty, f.orders[2]!.reduceOnly], ['4', true]);
+    f.flags.now += 75_000;
+    f.restart();
+    await f.service.pollAdl();
+    await f.tick();
+    const again = await f.read();
+    assert.equal(again.adl?.enabled, true);
+    assert.deepEqual(again.adl?.incident, done.adl?.incident);
+    assert.deepEqual(again.job, done.job);
+    assert.equal(f.orders.length, 3);
+  }
+});
+
+test('ADL 空闲重启遇停机成交、迟到旧单、历史中断、锁冲突、持仓变化或停用时不恢复不追单', async t => {
+  for (const scenario of ['offline', 'second-history', 'late', 'history', 'identity', 'missing', 'backward',
+    'stale', 'cached', 'version', 'position', 'open-order', 'uid', 'lock', 'credentials', 'disabled', 'l205', 'rollback', 'manual']) {
+    const { f, hit, a, b, snapshot, events, config } = await idleAdlFixture(t);
+    let reads = 0, histories = 0;
+    if (scenario === 'offline') hit();
+    if (scenario === 'manual') {
+      const s = await f.read();
+      await f.send('rebalance-config', { bindingVersion: s.bindingVersion, revision: s.revision,
+        config: { adl: false, pair: config.config.pair } });
+    }
+    if (scenario === 'lock') f.flags.externalLock = true;
+    if (scenario === 'rollback') f.flags.now -= 96_000;
+    f.flags.adl.adlOrders = async () => {
+      histories++;
+      if (scenario === 'history' && histories === 2) throw new AccountDataError('truncated');
+      if (scenario === 'second-history' && histories === 2) {
+        const at = f.flags.now - 1;
+        events.push({ id: '999', symbol: a, side: 'SELL', created: at, at, filled: '4' });
+      }
+      return events;
+    };
+    f.flags.adl.adlAccount = async () => {
+      const s = await snapshot();
+      if (scenario === 'cached') s.account.at -= 2000;
+      if (++reads === 2) {
+        if (scenario === 'version') s.account.positionVersion = 'another';
+        if (scenario === 'identity') s.positions[b]!.identity = 'other';
+        if (scenario === 'missing') delete s.positions[a];
+        if (scenario === 'backward') s.positions[b]!.updated -= 301;
+        if (scenario === 'stale') s.account.at -= 10_000;
+        if (scenario === 'position') s.account.positions.BINANCE = '-14';
+        if (scenario === 'open-order') s.account.openOrders = f.orders.slice(1);
+        if (scenario === 'uid') s.account.uid = '43';
+        if (scenario === 'credentials') saveCredentials(f.dir, { ...credentials, key: 'changed-fixture' });
+      }
+      return s;
+    };
+    const boot = f.flags.now;
+    f.restart(scenario === 'disabled' ? { autoResume: false } : scenario === 'l205'
+      ? { checkL205() { throw new Error('blocked'); } } : {});
+    await f.tick();
+    if (scenario === 'late') {
+      assert.equal((await f.read()).adl?.enabled, true);
+      events.push({ id: '998', symbol: a, side: 'SELL', created: boot - 50, at: boot, filled: '4' });
+      f.a.positions.GATE = '11';
+    }
+    await f.service.pollAdl();
+    await f.tick();
+    const state = await f.read();
+    assert.equal(state.adl?.enabled, false, scenario);
+    if (['offline', 'second-history', 'late'].includes(scenario)) assert.equal(state.adl?.incident?.status, 'review', scenario);
+    assert.equal(f.orders.length, 2, scenario);
+    assert.equal(state.owned.GATE, '15');
+  }
+});
+
+test('ADL 空闲复核中未生效，可停用或急停，迟到的成功回包及下次重启不能复活授权', async t => {
+  for (const action of ['disable', 'kill']) {
+    const { f, config, snapshot } = await idleAdlFixture(t);
+    let entered!: () => void, release!: () => void;
+    const reading = new Promise<void>(resolve => { entered = resolve; });
+    const wait = new Promise<void>(resolve => { release = resolve; });
+    f.flags.adl.adlAccount = async () => { entered(); await wait; return snapshot(); };
+    f.restart();
+    await reading;
+    const before = await f.read();
+    assert.equal(before.adl?.enabled, false);
+    assert.equal(before.adl?.canArm, false);
+    assert.equal(before.adl?.restoring, true);
+    if (action === 'kill') f.service.preemptInFlight();
+    else await f.send('rebalance-config', { bindingVersion: before.bindingVersion, revision: before.revision,
+      config: { adl: false, pair: config.config.pair } });
+    release();
+    await f.tick();
+    assert.equal((await f.read()).adl?.enabled, false);
+    f.restart();
+    await f.tick();
+    assert.equal((await f.read()).adl?.enabled, false);
+    assert.equal(f.orders.length, 2);
+  }
+});
+
+test('ADL 空闲复核的旧版确认和异常参数不扩大权限，旧时段有漏单也须拒绝', async t => {
+  {
+    const { f, config } = await adlFixture(t, false);
+    for (const restoreIdle of [false, 'true', 1, null]) {
+      await assert.rejects(f.send('rebalance-config', { ...config, config: { ...config.config, restoreIdle } }), /状态已变化/);
+    }
+    await f.send('rebalance-config', config);
+    f.restart();
+    await f.tick();
+    const a = (await f.read()).adl!;
+    assert.equal(a.enabled, false);
+    assert.match(a.restartNote!, /旧授权/);
+  }
+  {
+    const { f, hit, events } = await idleAdlFixture(t);
+    hit();
+    f.a.positions.GATE = '15';
+    f.flags.now += 2 * 86_400_000;
+    f.flags.adl.adlOrders = async (from, to) => events.filter(e => from <= e.created && e.created <= to);
+    f.restart();
+    await f.service.pollAdl();
+    assert.equal((await f.read()).adl?.enabled, false);
+    assert.equal(f.orders.length, 2);
+  }
+});
+
+test('ADL 空闲恢复许可不能放宽进行中事件的重启间隔或次数', async t => {
+  for (const gap of [30_000, 30_001]) {
+    const { f, hit } = await idleAdlFixture(t);
+    hit();
+    await f.service.pollAdl();
+    f.flags.now += gap;
+    f.restart();
+    await f.tick();
+    const a = (await f.read()).adl!;
+    if (gap === 30_000) {
+      assert.equal(a.incident?.status, 'done');
+      assert.equal(f.orders.length, 3);
+    } else {
+      assert.equal(a.enabled, false);
+      assert.equal(a.incident?.stopReason, 'restart-limit');
+      assert.equal(f.orders.length, 2);
+    }
+  }
+  const { f, hit } = await idleAdlFixture(t);
+  hit();
+  await f.service.pollAdl();
+  for (let i = 1; i <= 3; i++) {
+    f.restart();
+    const a = (await f.read()).adl!;
+    assert.equal(a.enabled, i <= 2);
+    if (i === 3) assert.equal(a.incident?.stopReason, 'restart-limit');
+  }
+  assert.equal(f.orders.length, 2);
+});
 
 test('ADL 抢占空腿 Maker 下一批读数或零成交收尾时保留已授权的只减，短重启也不续开', async t => {
   for (const scenario of ['read', 'restart', 'zero']) {

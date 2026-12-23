@@ -3454,6 +3454,35 @@ async function adlSite(t, qty = '1000') {
   return { page, service, flags, orders, positions, panel, button };
 }
 
+test('CrossEx ADL 重启复核、停用和恢复提示，1280 / 390', { timeout: 30000 }, async t => {
+  const { page, panel, button } = await adlSite(t);
+  let restoring = true, enabled = false;
+  await page.route('**/api/crossex/state?*', async route => {
+    const body = await (await route.fetch()).json();
+    Object.assign(body.adl, { restoring, enabled, canArm: false, restartNote: restoring
+      ? '重启后正在核对历史和双腿持仓，尚未授权' : enabled
+        ? '重启复核通过，已恢复自动只减' : '重启后未恢复自动只减，请核对账户、委托、ADL 历史和双腿持仓' });
+    await route.fulfill({ json: body });
+  });
+  await panel.getByText(/重启后正在核对/).waitFor();
+  await layout(page, 'adl-restoring-1280');
+  await page.setViewportSize(mobile);
+  await layout(page, 'adl-restoring-390');
+  await button('停用 ADL 自动只减').click();
+  const stop = page.waitForRequest(r => r.method() === 'POST' && r.url().endsWith('/crossex/rebalance-config'));
+  await button('确认停用').click();
+  const config = (await stop).postDataJSON().config;
+  assert.equal(config.adl, false);
+  assert.equal(config.restoreIdle, undefined);
+  restoring = false;
+  await panel.getByText(/重启后未恢复/).waitFor();
+  await button('开启 ADL 自动只减').waitFor();
+  enabled = true;
+  await panel.getByText(/重启复核通过/).waitFor();
+  await button('停用 ADL 自动只减').waitFor();
+  await layout(page, 'adl-restored-390');
+});
+
 test('CrossEx ADL 暂停与停止开仓后可重新确认保护，有挂单时禁用，1280 / 390', { timeout: 30000 }, async t => {
   const { page, service, flags, orders, panel, button } = await adlSite(t, '2000');
   const enable = button('开启 ADL 自动只减');
@@ -3526,7 +3555,11 @@ test('CrossEx ADL 逐腿排名、实盘授权、停用和异常提醒，1280 / 3
   await page.locator('#tp-dialog-message').getByText(/不回落限价/).waitFor();
   await page.locator('#tp-dialog-message').getByText(/25,000 USD/).waitFor();
   await page.locator('#tp-dialog-message').getByText(/30 批/).waitFor();
+  await page.locator('#tp-dialog-message').getByText(/空闲保护重启超过 30 秒也会复核/).waitFor();
+  await page.locator('#tp-dialog-message').getByText(/重启间隔 ≤30 秒、续接 ≤2 次/).waitFor();
+  const request = page.waitForRequest(r => r.method() === 'POST' && r.url().endsWith('/crossex/rebalance-config'));
   await button('确认开启实盘保护').click();
+  assert.equal((await request).postDataJSON().config.restoreIdle, true);
   await button('停用 ADL 自动只减').waitFor();
   assert.equal((await service.state('BINANCE')).adl.enabled, true);
   service.preemptInFlight();

@@ -453,6 +453,8 @@ export type AdlPhase =
   | 'verifying' | 'waiting-book' | 'waiting-lag'
   | 'reconciling-pending' | 'restarting' | 'merging';
 export interface AdlView {
+  restoring?: boolean;
+  restartNote?: string;
   capacity?: { symbol: string; qty: string; batches?: string; validUntil: number }[];
   exposure?: { symbol: string; qty: string; usd?: string; validUntil: number };
   stream?: 'off' | 'connecting' | 'live' | 'fallback';

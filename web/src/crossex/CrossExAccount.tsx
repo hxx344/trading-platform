@@ -43,13 +43,14 @@ function AdlProtection({ vm, state }: { vm: CrossExVM; state: State }) {
           {vm.stale ? '连接状态待更新' : a.stream === 'live' ? '订单 WS 在线' :
             a.stream === 'connecting' ? '订单 WS 连接中' : current ? '订单 WS 离线，REST 监测中' : '订单 WS 离线'}
         </span>}
-        {inactiveOpen && current && !a.enabled && !canArm && !vm.marketOnly &&
+        {inactiveOpen && current && !a.enabled && !a.restoring && !canArm && !vm.marketOnly &&
           (state.autoRecovering ? ' · 请先点「暂停」退出自动恢复' : ' · 请先核清委托和两腿持仓')}
       </small>}
       {!vm.marketOnly && state.ownedPair && (a.enabled || a.symbols.length > 0) &&
-        <button type="button" className="button secondary" disabled={vm.busy || vm.unavailable || (!a.enabled && !canArm)}
-          onClick={() => void vm.toggleAdl()}>{a.enabled ? '停用' : '开启'} ADL 自动只减</button>}
+        <button type="button" className="button secondary" disabled={vm.busy || vm.unavailable || (!a.enabled && !a.restoring && !canArm)}
+          onClick={() => void vm.toggleAdl()}>{a.enabled || a.restoring ? '停用' : '开启'} ADL 自动只减</button>}
     </div>
+    {a.restartNote && <small role="status" className={a.enabled ? 'muted' : 'cx-warn'}>{a.restartNote}</small>}
     {a.symbols.length > 0 && <div className="cx-adl-exposure" role="status">
       <strong>剩余敞口</strong>
       {!exposure ? <span className="cx-warn">待核实</span> : exposure.qty === '0' ? <span>已配平 · 0 USD</span> :

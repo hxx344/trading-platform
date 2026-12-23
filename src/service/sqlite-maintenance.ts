@@ -3,7 +3,7 @@ import { lstatSync, realpathSync, statfsSync, unlinkSync } from 'node:fs';
 import { isAbsolute, join, resolve } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { gunzipSync, gzipSync } from 'node:zlib';
-import { convertFunding } from './funding-conversion.ts';
+import { convertFunding, validateRelations } from './funding-conversion.ts';
 
 const RECORDINGS = ['aster-wick-recording.sqlite', 'cex-wick-recording.sqlite'];
 const HISTORY = ['funding-settlements.sqlite', 'funding-arb.sqlite'];
@@ -39,6 +39,7 @@ function recording(db: DatabaseSync, cex: boolean) {
 }
 
 function compressCache(db: DatabaseSync) {
+  validateRelations(db, false);
   let count = 0;
   for (const table of ['contract_metrics_cache', 'funding_history_cache', 'price_history_cache', 'quality_samples']) {
     const key = table === 'quality_samples' ? 'bucket' : 'id';
@@ -79,22 +80,25 @@ export function maintainSqlite(directory: string, flags: string[], report: (line
     }
     if (preview) { report(`预览：${before} 字节`); continue; }
     const retired = RECORDINGS.includes(name);
-    if (!retired) {
-      const fs = statfsSync(dir);
-      if (fs.bavail * fs.bsize < 3 * before + 128 * 1024 ** 2) throw Error('可用空间不足，未开始转换');
-    }
     const db = new DatabaseSync(path);
     try {
       db.exec('PRAGMA busy_timeout=0; PRAGMA trusted_schema=OFF; PRAGMA cache_size=-65536; PRAGMA synchronous=FULL; PRAGMA locking_mode=EXCLUSIVE; BEGIN EXCLUSIVE; COMMIT');
       if (retired) recording(db, name === RECORDINGS[1]);
       verify(db);
       if (!retired) {
+        const table = name === HISTORY[0] ? 'settlements' : 'leg_funding_samples';
+        const unchanged = unpack && !db.prepare("SELECT 1 FROM pragma_table_info(?) WHERE name='block_v1'").get(table);
+        if (!unchanged) {
+          const fs = statfsSync(dir);
+          if (fs.bavail * fs.bsize < 3 * before + 128 * 1024 ** 2) throw Error('可用空间不足，未开始转换');
+        }
         db.exec('BEGIN EXCLUSIVE');
         try {
           const rows = name === CACHE ? compressCache(db)
-            : convertFunding(db, name === HISTORY[0] ? 'settlements' : 'leg_funding_samples', pack);
+            : convertFunding(db, table, pack);
           verify(db);
           db.exec('COMMIT');
+          if (unchanged) { report(`已是普通表，核对 ${rows} 行，跳过收缩`); continue; }
           report(`核对 ${rows} 行并提交，准备收缩文件`);
         } catch (error) {
           if (db.isTransaction) db.exec('ROLLBACK');

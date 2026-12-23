@@ -52,11 +52,13 @@ test('同一套利库压缩前后及解包后双腿复盘、合约代次、键�
     maintainSqlite(dir, ['--pack'], () => {});
     store = openFundingArbStore(opts);
     assert.equal(store.meta().hydrating, true);
+    assert.equal(store.meta().oldestBucketAt, null);
     assert.deepEqual(view(), before);
+    assert.equal(store.meta().oldestBucketAt, BASE + 30 * STEP);
     assert.deepEqual(read(), pairs);
     assert.equal(store.recordBuckets([sample(long, now)], now), 0);
     now += STEP;
-    assert.equal(store.recordBuckets([sample(long, now), sample(short, now)], now), 2);
+    assert.equal(store.recordBuckets([sample(long, now, { annRate: -1e-7, rate: -0 }), sample(short, now)], now), 2);
     assert.equal(store.storageError(), null);
     const after = view(), updated = read();
     assert.equal(updated.length, 703);

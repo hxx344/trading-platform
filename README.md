@@ -102,6 +102,7 @@ b=$(curl -qfsSL --proto '=https' --max-time 60 https://github.com/hxx344/trading
 
 | 回退到早于 | 回退前要做的事 | 说明 | 详见 |
 | --- | --- | --- | --- |
+| v0.367.0 | 用过历史压缩的，停服备份并用新版 `sudo -u trading-platform node /opt/trading-platform/current/src/service/sqlite-maintenance.ts /var/lib/trading-platform --unpack` 成功解包后再回退 | 旧版无法直接读取压缩的资金费历史。解包不恢复已删除的接针录制 | [docs/funding-arb.md](docs/funding-arb.md#操作与回退) |
 | v0.303.0 | 停止 CrossEx 分时计划，核对委托并结清 KORU 双腿或人工交接，移除专用连接；如有配置键 `crossExKoru` 则先移除该键 | 旧版不识别新开关，也不会管理 CrossEx 任务及仓位 | [docs/crossex.md](docs/crossex.md) |
 | v0.281.0 | `config.json` 写了 `"varLighter": "external"` 的：改为 `false`（如不再由外部原型机接管则删掉 `varLighter`）后再回退；曾屏蔽 `trading-platform-dex.service` 的机器用当前或更新的安装器执行回退 | `v0.280.0` 及更早版本只认 `boolean` 类型的 `varLighter`，不认 `"external"`，旧版安装脚本遇到 `mask` 单元会阻断或失败回滚 | [docs/dexspread.md](docs/dexspread.md) 第 88 节 |
 | v0.271.0 | 停止原生跨所金额梯度规则，核实并结清在途委托与两腿余仓 | 旧版无法继续梯度调仓，固定数量规则可沿用 | [docs/native-spread.md](docs/native-spread.md)《按金额分档开平仓》 |

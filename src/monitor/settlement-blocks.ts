@@ -56,7 +56,7 @@ export function settlementBlocks(db: DatabaseSync) {
             if (values.get(row.time) !== row.rate) conflict();
           } else if (persist) {
             if (!Number.isSafeInteger(row.time) || !Number.isFinite(row.rate) || Math.abs(row.rate) > 1) throw Error('结算记录无效');
-            values.set(row.time, row.rate);
+            values.set(row.time, row.rate === 0 ? 0 : row.rate);
             added.add(row.time);
             changed = true;
           }

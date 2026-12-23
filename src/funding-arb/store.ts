@@ -7,7 +7,7 @@ import { existsSync } from 'node:fs';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { ContractError } from '../contracts.ts';
-import { hasLegBlocks, hydrateBlocks, LEG_BLOCK_FIELDS, LEG_ROW_SCHEMA, legBlocks } from './sample-blocks.ts';
+import { hasLegBlocks, hydrateBlocks, LEG_BLOCK_FIELDS, LEG_ROW_SCHEMA, legBlocks, legFloor } from './sample-blocks.ts';
 import { FundingSeries } from '../core/compact-history.ts';
 import { midBasisBps, type FundingArbBasisHistory } from './basis.ts';
 import { createTracker, emptyTrackingReport, type TrackingTarget } from './tracking-archive.ts';
@@ -775,7 +775,7 @@ export function openFundingArbStore({
       clearStabilityCache();
 
       if (loadExisting && existingMax !== null) {
-        const cutoff = fundingArbBucketFloor(Math.max(now(), existingMax)) - FUNDING_ARB_WINDOW_RULES['7d'].ms;
+        const cutoff = Math.max(packed ? legFloor(opened) : 0, fundingArbBucketFloor(Math.max(now(), existingMax)) - FUNDING_ARB_WINDOW_RULES['7d'].ms);
         const minRow = opened.prepare(`SELECT MIN(${timeColumn}) AS min_bucket FROM leg_funding_samples WHERE ${timeColumn} >= ?`).get(cutoff) as
           | { min_bucket: number | null }
           | undefined;
@@ -1081,7 +1081,7 @@ export function openFundingArbStore({
         hydrating,
         stepMinutes: FUNDING_ARB_STEP_MINUTES,
         retentionDays: FUNDING_ARB_RETENTION_DAYS,
-        oldestBucketAt,
+        oldestBucketAt: blocks && hydrating ? null : oldestBucketAt,
         latestBucketAt,
         legSeriesCount,
         error: dbError,
@@ -1112,7 +1112,8 @@ export function openFundingArbStore({
         }
         if (bucketAt === bootMaxBucketAt) continue;
         if (existing && bucketAt <= existing.lastAt()) continue;
-        pending.push({ ...s, annRate: round6(s.annRate) });
+        const rounded = round6(s.annRate);
+        pending.push({ ...s, annRate: rounded === 0 ? 0 : rounded });
       }
       if (pending.length === 0) {
         if (identityChanged) {

@@ -2,7 +2,7 @@
 // before retiring the source table. No full-history arrays or re-creation of unrelated metadata.
 import type { DatabaseSync } from 'node:sqlite';
 import {
-  LEG_BLOCK_FIELDS, LEG_BLOCK_SCHEMA, LEG_FIELDS, LEG_ROW_SCHEMA, legBlock, legValues,
+  LEG_BLOCK_FIELDS, LEG_BLOCK_SCHEMA, LEG_FIELDS, LEG_ROW_SCHEMA, legBlock, legFloor, legValues,
   type LegBlock, type LegValues,
 } from '../funding-arb/sample-blocks.ts';
 import {
@@ -15,6 +15,7 @@ function* history(db: DatabaseSync, kind: Kind, table: string, packed: boolean):
   const settlements = kind === 'settlements';
   const fields = settlements ? packed ? 'contract,block_v1,payload' : 'contract,time,rate' : packed ? LEG_BLOCK_FIELDS : LEG_FIELDS;
   const order = settlements ? '1,2' : '1,2,3';
+  const cutoff = packed && !settlements ? legFloor(db) : 0;
   const stmt = db.prepare(`SELECT ${fields} FROM ${table} ORDER BY ${order}`);
   stmt.setReturnArrays(true);
   const iterator: Iterable<unknown> = stmt.iterate();
@@ -27,7 +28,7 @@ function* history(db: DatabaseSync, kind: Kind, table: string, packed: boolean):
       for (const r of decodeSettlements(id, start, blob)) yield [id, r.time, r.rate];
     } else {
       const block = row as LegBlock;
-      for (const data of legValues(block)) yield [block[0], block[1], ...data];
+      for (const data of legValues(block)) if (data[0] >= cutoff) yield [block[0], block[1], ...data];
     }
   }
 }
@@ -76,6 +77,21 @@ function writePacked(db: DatabaseSync, kind: Kind, source: Generator<Entry>) {
   }
 }
 
+export function validateRelations(db: DatabaseSync, settlements: boolean) {
+  // RENAME rewrites incoming references too. Never DROP a source with an unexpected dependent
+  // object: ON DELETE CASCADE can destroy rows while leaving foreign_key_check clean.
+  if (db.prepare('PRAGMA user_version').get()!.user_version !== 0) throw Error('无法识别数据库版本');
+  if (db.prepare(`SELECT 1 FROM sqlite_schema s, pragma_foreign_key_list(s.name)
+    WHERE s.type='table' LIMIT 1`).get()) throw Error('拒绝含外键的历史库');
+  for (const item of db.prepare("SELECT type,name,sql FROM sqlite_schema WHERE type IN ('trigger','view')").all()) {
+    const sql = String(item.sql).toLowerCase().replace(/\s+/g, ' ').trim();
+    if (!settlements || item.name !== 'settlement_gap_removed' || item.type !== 'trigger' ||
+        sql !== 'create trigger settlement_gap_removed after delete on settlement_holes begin delete from settlement_gap_info where contract=old.contract and start=old.start; end') {
+      throw Error('拒绝未知触发器或视图');
+    }
+  }
+}
+
 export function convertFunding(db: DatabaseSync, kind: Kind, pack: boolean) {
   if (!db.isTransaction) throw Error('迁移必须在事务内执行');
   const settlements = kind === 'settlements';
@@ -83,8 +99,8 @@ export function convertFunding(db: DatabaseSync, kind: Kind, pack: boolean) {
   const packed = columns.includes('block_v1');
   const fields = settlements ? packed ? 'contract,block_v1,payload' : 'contract,time,rate' : packed ? LEG_BLOCK_FIELDS : LEG_FIELDS;
   const expected = fields.split(',');
-  if (columns.length !== expected.length || expected.some(name => !columns.includes(name)) ||
-      db.prepare("SELECT 1 FROM sqlite_schema WHERE (type='trigger' AND tbl_name=?) OR type='view'").get(kind)) throw Error('无法识别历史表结构');
+  if (columns.length !== expected.length || expected.some(name => !columns.includes(name))) throw Error('无法识别历史表结构');
+  validateRelations(db, settlements);
   if (packed === pack) {
     let count = 0;
     for (const _ of history(db, kind, kind, packed)) count++;
@@ -104,11 +120,12 @@ export function convertFunding(db: DatabaseSync, kind: Kind, pack: boolean) {
     for (const row of source()) {
       const next = target.next();
       if (next.done || row.length !== next.value.length ||
-          row.some((v, i) => !Object.is(v, next.value[i]))) throw Error('历史逐列核对失败');
+          row.some((v, i) => v !== next.value[i])) throw Error('历史逐列核对失败');
       count++;
     }
     if (!target.next().done) throw Error('历史记录数量不符');
   } finally { target.return(undefined); }
   db.exec('DROP TABLE conversion_source');
+  if (!settlements && !pack) db.exec('DROP TABLE leg_history_floor');
   return count;
 }

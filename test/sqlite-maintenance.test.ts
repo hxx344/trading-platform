@@ -9,7 +9,8 @@ import { packNumbers, unpackNumbers } from '../src/core/numeric-block.ts';
 import { maintainSqlite } from '../src/service/sqlite-maintenance.ts';
 import { blankCheckpoint, openSettlementStore, SettlementConflict, SETTLEMENT_FILE } from '../src/monitor/settlement-store.ts';
 import { openPerpetualCache, PERPETUAL_CACHE_FILE } from '../src/monitor/perpetual-cache.ts';
-import { legBlocks, LEG_BLOCK_SCHEMA, legRange } from '../src/funding-arb/sample-blocks.ts';
+import { legBlocks, LEG_BLOCK_SCHEMA, legRange, LEG_ROW_SCHEMA } from '../src/funding-arb/sample-blocks.ts';
+import { FUNDING_ARB_DB_FILE } from '../src/funding-arb/store.ts';
 import { settlementBlocks } from '../src/monitor/settlement-blocks.ts';
 
 const BASE = Date.UTC(2026, 10, 1), HOUR = 3_600_000, DAY = HOUR * 24;
@@ -49,7 +50,7 @@ test('压缩结算跨块、前后锚点、重放冲突、断点回滚、增量�
   assert.deepEqual(blocks.neighbors(id, rows[800]!.time, false), rows.slice(801, 807));
   read.close();
   store = openSettlementStore(file);
-  const extra = { time: end, rate: -0.1234567890123456 };
+  const extra = { time: end, rate: -0 };
   try {
     assert.deepEqual(store.records(id, rows[600]!.time, rows[1800]!.time), rows.slice(600, 1801));
     assert.throws(() => store.records(id, BASE, end), /区间无效/);
@@ -67,12 +68,62 @@ test('压缩结算跨块、前后锚点、重放冲突、断点回滚、增量�
     assert.equal(store.commit(contract, state, [rows[42]!, extra], end).state.count, 2101);
   } finally { store.close(); }
   run('--unpack');
-  run('--unpack');
+  const reports: string[] = [];
+  maintainSqlite(dir, ['--unpack'], s => reports.push(s));
+  assert.ok(reports.some(s => s.includes('跳过收缩')));
   store = openSettlementStore(file);
   try {
     assert.equal(store.load(contract.identity, null)!.state.count, 2101);
-    assert.deepEqual(store.records(id, end, end), [extra]);
+    assert.deepEqual(store.records(id, end, end), [{ time: end, rate: 0 }]);
   } finally { store.close(); }
+});
+
+test('拒绝外表级联引用、未知触发器与版本，保留原历史与引用行', t => {
+  const { dir, run } = fixture(t);
+  const file = join(dir, SETTLEMENT_FILE);
+  openSettlementStore(file).close();
+  const db = new DatabaseSync(file);
+  db.exec(`INSERT INTO settlements VALUES(1,${BASE},0.125);
+    CREATE TABLE refs(contract INTEGER,time INTEGER,FOREIGN KEY(contract,time) REFERENCES settlements(contract,time) ON DELETE CASCADE);
+    INSERT INTO refs SELECT contract,time FROM settlements`);
+  db.close();
+  assert.throws(() => run('--pack'), /外键/);
+  const check = new DatabaseSync(file);
+  assert.equal(check.prepare('SELECT time FROM refs').get()!.time, BASE);
+  assert.equal(check.prepare('SELECT rate FROM settlements').get()!.rate, 0.125);
+  check.exec('DROP TABLE refs; CREATE TRIGGER extension AFTER UPDATE ON settlement_hosts BEGIN DELETE FROM settlements; END');
+  check.close();
+  assert.throws(() => run('--pack'), /触发器/);
+  const newer = new DatabaseSync(file);
+  newer.exec('DROP TRIGGER extension; PRAGMA user_version=2');
+  newer.close();
+  assert.throws(() => run('--pack'), /版本/);
+});
+
+test('裁剪水位损坏拒绝读取和解包，修复后源块仍保留两行', t => {
+  const { dir, run } = fixture(t);
+  const file = join(dir, FUNDING_ARB_DB_FILE);
+  const db = new DatabaseSync(file);
+  db.exec(LEG_ROW_SCHEMA);
+  db.exec(`INSERT INTO leg_funding_samples(asset_key,venue,bucket_at,ann_rate)
+    VALUES ('crypto:A','bybit',${BASE},0.1),('crypto:A','bybit',${BASE + 900000},0.2)`);
+  db.close();
+  run('--pack');
+  const damaged = new DatabaseSync(file);
+  const blocks = legBlocks(damaged);
+  blocks.prune(BASE);
+  damaged.exec('UPDATE leg_history_floor SET cutoff=cutoff+1');
+  assert.throws(() => blocks.prune(BASE + DAY), /水位/);
+  assert.throws(() => legRange(damaged, 'crypto:A', 'bybit', 'key', BASE, BASE + DAY, BASE + DAY), /水位/);
+  damaged.close();
+  assert.throws(() => run('--unpack'), /水位/);
+  const fix = new DatabaseSync(file);
+  fix.exec('UPDATE leg_history_floor SET cutoff=cutoff-1');
+  fix.close();
+  run('--unpack');
+  const check = new DatabaseSync(file);
+  assert.deepEqual(check.prepare('SELECT bucket_at FROM leg_funding_samples ORDER BY bucket_at').all().map(r => r.bucket_at), [BASE, BASE + 900000]);
+  check.close();
 });
 
 test('坏块不能解包，未知列不丢失，转换失败保留原表', t => {
@@ -194,6 +245,13 @@ test('独立公开缓存重压 gzip 后原 API 逐值读取', t => {
   const rows = Array.from({ length: 500 }, (_, i) => ['bybit', i % 10, null, 1.234567891]);
   cache.saveQualitySample(BASE, rows);
   cache.close();
+  const extra = new DatabaseSync(file);
+  extra.exec('CREATE TRIGGER extension AFTER UPDATE ON quality_samples BEGIN DELETE FROM quality_samples; END');
+  extra.close();
+  assert.throws(() => run('--pack'), /触发器/);
+  const fix = new DatabaseSync(file);
+  fix.exec('DROP TRIGGER extension');
+  fix.close();
   run('--pack');
   cache = openPerpetualCache(file);
   try { assert.deepEqual([...cache.loadQualitySamples(BASE)], [{ bucket: BASE, rows }]); }

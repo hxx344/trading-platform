@@ -1,17 +1,28 @@
 import type { DatabaseSync } from 'node:sqlite';
+import { crc32 } from 'node:zlib';
 import { packNumbers, unpackNumbers, type NumericRow } from '../core/numeric-block.ts';
 
 const DAY = 86_400_000;
 const LIMIT = 96;
+const floorCheck = (cutoff: number) => crc32(`funding-floor-v1/${cutoff}`);
+export function legFloor(db: DatabaseSync) {
+  const row = db.prepare('SELECT cutoff,checksum FROM leg_history_floor WHERE id=1').get();
+  if (!row || typeof row.cutoff !== 'number' || !Number.isSafeInteger(row.cutoff) || row.checksum !== floorCheck(row.cutoff)) {
+    throw Error('资金费历史裁剪水位无效');
+  }
+  return row.cutoff;
+}
 export const LEG_FIELDS = 'asset_key,venue,bucket_at,ann_rate,rate,interval_h,spread_bps,spread_1k_bps,spread_100k_bps,taker_fee_bps,contract_id,observed_at,bid,ask,book_at';
-export const LEG_BLOCK_FIELDS = 'asset_key,venue,first_at,last_at,visible_from,block_v1';
+export const LEG_BLOCK_FIELDS = 'asset_key,venue,first_at,last_at,sealed,block_v1';
 export const LEG_BLOCK_SCHEMA = `CREATE TABLE leg_funding_samples (
   asset_key TEXT NOT NULL, venue TEXT NOT NULL, first_at INTEGER NOT NULL, last_at INTEGER NOT NULL,
-  visible_from INTEGER NOT NULL, block_v1 BLOB NOT NULL,
+  sealed INTEGER NOT NULL, block_v1 BLOB NOT NULL,
   PRIMARY KEY(asset_key,venue,first_at)
 );
 CREATE INDEX leg_end ON leg_funding_samples(last_at);
-CREATE INDEX leg_pending ON leg_funding_samples(first_at) WHERE first_at=last_at AND visible_from=0;`;
+CREATE INDEX leg_pending ON leg_funding_samples(first_at) WHERE first_at=last_at AND sealed=0;
+CREATE TABLE leg_history_floor(id INTEGER PRIMARY KEY CHECK(id=1), cutoff INTEGER NOT NULL, checksum INTEGER NOT NULL);
+INSERT INTO leg_history_floor VALUES(1,0,${floorCheck(0)});`;
 // Preserve the legacy column order, including the five nullable columns added by migrate().
 export const LEG_ROW_SCHEMA = `CREATE TABLE leg_funding_samples (
   asset_key TEXT NOT NULL, venue TEXT NOT NULL, bucket_at INTEGER NOT NULL, ann_rate REAL NOT NULL,
@@ -31,35 +42,35 @@ export function hasLegBlocks(db: DatabaseSync) {
 export function legBlock(asset: string, venue: string, rows: LegValues[], sealed = true): LegBlock {
   const first = rows[0]![0], last = rows.at(-1)![0];
   if (!Number.isSafeInteger(first) || first <= 0 || last - first >= DAY) throw Error('资金费桶时间无效');
-  const key = JSON.stringify([asset, venue, first, last]);
-  return [asset, venue, first, last, sealed ? first : 0, packNumbers(key, SCALES, rows, LIMIT, first)];
+  const key = JSON.stringify([asset, venue, first, last, Number(sealed)]);
+  return [asset, venue, first, last, Number(sealed), packNumbers(key, SCALES, rows, LIMIT, first)];
 }
 
-export function legValues([asset, venue, first, last, visible, blob]: LegBlock): LegValues[] {
-  const data = unpackNumbers(JSON.stringify([asset, venue, first, last]), SCALES, blob, LIMIT, first);
+export function legValues([asset, venue, first, last, sealed, blob]: LegBlock): LegValues[] {
+  const data = unpackNumbers(JSON.stringify([asset, venue, first, last, sealed]), SCALES, blob, LIMIT, first);
   if (data[0]![0] !== first || data.at(-1)![0] !== last || last - first >= DAY ||
-      (visible === 0 ? first !== last : visible < first || visible > last)) throw Error('资金费采样块边界无效');
+      (sealed === 0 ? first !== last : sealed !== 1)) throw Error('资金费采样块边界无效');
   let prior = 0;
   for (const row of data) {
     if (!Number.isSafeInteger(row[0]) || row[0]! <= prior || row[1] === null) throw Error('资金费采样块顺序无效');
     prior = row[0]!;
   }
-  return data.filter(row => row[0]! >= visible) as LegValues[];
+  return data as LegValues[];
 }
 
 export function legBlocks(db: DatabaseSync) {
   const add = db.prepare('INSERT INTO leg_funding_samples VALUES(?,?,?,?,?,?)');
   const oldest = db.prepare(`SELECT asset_key,venue,first_at FROM leg_funding_samples
-    WHERE first_at=last_at AND visible_from=0 AND first_at<=? ORDER BY first_at LIMIT 1`);
+    WHERE first_at=last_at AND sealed=0 AND first_at<=? ORDER BY first_at LIMIT 1`);
   const group = db.prepare(`SELECT ${LEG_BLOCK_FIELDS} FROM leg_funding_samples
-    WHERE asset_key=? AND venue=? AND first_at>=? AND first_at<? AND first_at=last_at AND visible_from=0
+    WHERE asset_key=? AND venue=? AND first_at>=? AND first_at<? AND first_at=last_at AND sealed=0
     ORDER BY first_at LIMIT ${LIMIT}`);
   group.setReturnArrays(true);
   const remove = db.prepare(`DELETE FROM leg_funding_samples WHERE asset_key=? AND venue=?
-    AND first_at BETWEEN ? AND ? AND first_at=last_at AND visible_from=0`);
+    AND first_at BETWEEN ? AND ? AND first_at=last_at AND sealed=0`);
   const expire = db.prepare('DELETE FROM leg_funding_samples WHERE last_at<?');
-  const trim = db.prepare(`UPDATE leg_funding_samples SET visible_from=?
-    WHERE last_at>=? AND last_at<? AND first_at<? AND visible_from<?`);
+  legFloor(db);
+  const trim = db.prepare('UPDATE leg_history_floor SET cutoff=?,checksum=? WHERE id=1');
   const high = db.prepare('SELECT MAX(last_at) AS t FROM leg_funding_samples');
   function atomic(work: () => void) {
     db.exec('BEGIN IMMEDIATE');
@@ -68,6 +79,8 @@ export function legBlocks(db: DatabaseSync) {
   }
   return {
     insert(asset: string, venue: string, ...values: LegValues) {
+      // SQLite REAL stores -0 as 0. Keep the same value after restart and offline rollback.
+      for (let i = 0; i < values.length; i++) if (values[i] === 0) values[i] = 0;
       add.run(...legBlock(asset, venue, [values], false));
     },
     // Only seal complete historical windows. A partial index keeps idle checks independent of archive size.
@@ -91,9 +104,10 @@ export function legBlocks(db: DatabaseSync) {
     },
     prune(cutoff: number) {
       atomic(() => {
+        if (cutoff <= legFloor(db)) return;
         expire.run(cutoff);
         // Hide only the expired prefix. Reclaim the block once the last bucket expires.
-        trim.run(cutoff, cutoff, cutoff + DAY, cutoff, cutoff);
+        trim.run(cutoff, floorCheck(cutoff));
       });
     },
   };
@@ -114,6 +128,7 @@ export function* hydrateBlocks(blocks: Iterable<unknown>, cutoff: number, limit:
 }
 
 export function legRange(db: DatabaseSync, asset: string, venue: string, identity: string, from: number, to: number, observedTo: number) {
+  from = Math.max(from, legFloor(db));
   const id = db.prepare('SELECT id FROM funding_contracts WHERE identity=?').get(identity)?.id;
   const rows = new Map<number, LegValues>();
   if (id === undefined) return rows;

@@ -1032,13 +1032,15 @@ export async function resolvePendingRebalance(
     }
     return `已核清调仓委托 ${order.id}（成交 ${order.filled}）`;
   };
-  // L212: WS push may fast-settle ONLY a strictly verified, protocol-clean exact full fill
-  // for an already-bound ADL order. Any dirty/out-of-window/regressed/contradictory/overflowed
-  // or non-full push wakes REST lookup immediately instead of settling from WS.
+  // L212: WS push may fast-settle ONLY on a single pre-REST check (reads === 0) with a
+  // strictly verified, protocol-clean exact full fill for an already-bound ADL order on an
+  // unbroken WS session. Once REST lookup begins (or any check fails), WS fast-settle is
+  // permanently disabled in memory and persisted on the pending record.
   const WS_CLOCK_SKEW_MS = 1000;
-  let wsUnsafe = Boolean(initial.wsUnsafe);
+  let wsUnsafe = Boolean(initial.wsUnsafe || initial.reads > 0);
   const markWsUnsafe = (): 'lookup' => {
     wsUnsafe = true;
+    runtime.adlOrderPush?.markUnsafe(initial.intent.text);
     try {
       const live = book.state.rebalance?.pending;
       if (live && live.intent.text === initial.intent.text && !live.wsUnsafe) {
@@ -1046,7 +1048,7 @@ export async function resolvePendingRebalance(
           if (s.rebalance?.pending?.intent.text === initial.intent.text) s.rebalance.pending.wsUnsafe = true;
         });
       }
-    } catch { /* In-memory wsUnsafe still disables WS fast-settle for this run. */ }
+    } catch { /* In-memory wsUnsafe + adlOrderPush.markUnsafe still disable WS fast-settle across ticks. */ }
     return 'lookup';
   };
   const inspectWsPush = (): Order | 'lookup' | null => {
@@ -1054,8 +1056,8 @@ export async function resolvePendingRebalance(
     if (!opts?.keepArmForAdl || !push) return null;
     const cur = current();
     if (!cur.adlOrderId || cur.conflict || !cur.orderId) return null;
-    const { rows, overflow } = push.take(cur.intent.text);
-    if (wsUnsafe || cur.wsUnsafe || overflow || cur.orderRegressed) return markWsUnsafe();
+    const { rows, overflow } = push.take(cur.intent.text, cur.sentAt);
+    if (wsUnsafe || cur.wsUnsafe || cur.reads > 0 || overflow || cur.orderRegressed) return markWsUnsafe();
     if (!rows.length) return null;
     const tNow = now();
     let verifiedFull: Order | null = null;
@@ -1133,25 +1135,12 @@ export async function resolvePendingRebalance(
       wsRes = inspectWsPush();
       if (wsRes && wsRes !== 'lookup') return settleTerminal(wsRes);
     }
+    markWsUnsafe();
   }
   const ladder = opts?.keepArmForAdl ? [0, 60, 150, 300] : [0, 250, 500];
   for (let i = 0; i < ladder.length; i++) {
     const waitMs = ladder[i]!;
-    if (waitMs > 0) {
-      if (opts?.keepArmForAdl && !wsUnsafe && !current().wsUnsafe && runtime.adlOrderPush?.live()) {
-        const waitedFrom = now();
-        const gotPush = await runtime.adlOrderPush.wait(initial.intent.text, waitMs);
-        if (gotPush) {
-          const wsRes = inspectWsPush();
-          if (wsRes && wsRes !== 'lookup') return settleTerminal(wsRes);
-        } else if (!runtime.adlOrderPush.live()) {
-          const rem = waitMs - Math.max(0, now() - waitedFrom);
-          if (rem > 0) await pause(rem);
-        }
-      } else {
-        await pause(waitMs);
-      }
-    }
+    if (waitMs > 0) await pause(waitMs);
     const cur = current();
     if (cur.conflict) {
       throw conflict('调仓委托存在冲突证据，不能自动结清，请人工核对或在外部全平满 120 秒后交接');

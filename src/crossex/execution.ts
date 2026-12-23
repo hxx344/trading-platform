@@ -44,8 +44,9 @@ export interface Runtime {
   /** ADL 只读订单流的 COMMON 推送缓冲与快结唤醒（只读，不发送写入命令）。 */
   adlOrderPush?: {
     live(): boolean;
-    take(text: string): { rows: Record<string, unknown>[]; overflow: boolean };
+    take(text: string, sentAt?: number): { rows: Record<string, unknown>[]; overflow: boolean };
     wait(text: string, ms: number): Promise<boolean>;
+    markUnsafe(text: string): void;
   };
   /** 可选平台级 L205 发单前仲裁检查钩子（仅开仓批次触发，返回可选配额释放回调）。 */
   checkL205BeforeOpen?: (plan: Job['plan'], notionalUsd: number | null, reserve?: boolean) => (() => void) | void;

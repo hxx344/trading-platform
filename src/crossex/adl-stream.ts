@@ -25,6 +25,7 @@ export function adlStream(
   let bufferedRows: Record<string, unknown>[] = [];
   let bufferedOverflow = false;
   let overflowNotified = false;
+  let lastLostAt = 0;
   const unsafeTexts = new Set<string>();
   const waiters = new Map<string, Set<(gotPush: boolean) => void>>();
 
@@ -64,14 +65,18 @@ export function adlStream(
         arm.job !== s.job?.id || arm.pair !== pairKey(s.activePair)) return '';
     return JSON.stringify([s.bindingVersion, s.binding.uid, arm.job, arm.pair, arm.since]);
   }
-  function close() {
+  function disconnectSession() {
     clearRetryTimer();
     const old = session;
     session = undefined;
     old?.controller.abort();
     old?.socket?.close();
     clearBuffer();
+  }
+  function close() {
+    disconnectSession();
     unsafeTexts.clear();
+    lastLostAt = 0;
   }
   function handleCommon(row: Record<string, unknown>, uid: string, symbols: readonly string[]) {
     if (row.user_id !== uid || row.attribute !== 'COMMON' ||
@@ -132,20 +137,24 @@ export function adlStream(
     const valid = () => session === current && current.key === scope();
     function lost() {
       if (session !== current) return;
-      close();
+      lastLostAt = rt.now();
+      const liveScope = scope();
+      if (!liveScope || current.key !== liveScope) {
+        close();
+        return;
+      }
+      disconnectSession();
       let clientBackoff = 0;
       try { clientBackoff = rt.client().readBackoff?.() ?? 0; } catch { /* ignore */ }
       const base = RETRY_LADDER_MS[Math.min(RETRY_LADDER_MS.length - 1, failures++)]!;
       const waitMs = Math.max(base, clientBackoff);
       retryAt = rt.now() + waitMs;
-      if (scope()) {
-        retryTimer = setTimeout(() => {
-          retryTimer = undefined;
-          sync();
-        }, waitMs);
-        retryTimer.unref?.();
-        try { onLost?.(); } catch { /* ignore */ }
-      }
+      retryTimer = setTimeout(() => {
+        retryTimer = undefined;
+        sync();
+      }, waitMs);
+      retryTimer.unref?.();
+      try { onLost?.(); } catch { /* ignore */ }
     }
     async function connect() {
       const client = rt.client();
@@ -184,7 +193,15 @@ export function adlStream(
   }
   const orderPush: NonNullable<Runtime['adlOrderPush']> = {
     live: () => status() === 'live',
-    take(text: string) {
+    markUnsafe(text: string) {
+      markUnsafe(text);
+      if (bufferedText === text) {
+        bufferedOverflow = true;
+        overflowNotified = true;
+      }
+    },
+    take(text: string, sentAt?: number) {
+      if (sentAt !== undefined && lastLostAt > 0 && lastLostAt >= sentAt) markUnsafe(text);
       const stickyUnsafe = unsafeTexts.has(text);
       if (bufferedText !== text) {
         return { rows: [], overflow: stickyUnsafe };

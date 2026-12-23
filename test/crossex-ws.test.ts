@@ -9781,6 +9781,76 @@ test('ADL 独立流 WS COMMON 满成零 REST 秒结、非满成回退 REST 复�
     assert.equal(lookups, lagCount + 1, kind + ' 必须经由第 ' + (lagCount + 1) + ' 次 REST lookup 核清，禁止被后续干净 WS 帧直结');
   }
 
+  // 3c) 跨断线重连不安全记忆与发单后断线门禁（R3 重对齐）：
+  //     a) 未消费污点/溢出帧后 WS 立即断线重连再推干净 FILLED 帧，不得绕过 REST 直结；
+  //     b) 发单后未收任何帧即静默断线重连，重连后推干净 FILLED 帧同样必须经 REST 核清；
+  //     c) 发单前发生过断线并完成重连，随后新发单正常满成仍可零 REST 秒结（无误伤）
+  for (const mode of ['disconnect-after-dirty', 'disconnect-no-frame', 'disconnect-before-send-ok'] as const) {
+    const f = await exchange(t, undefined, { pause: async ms => { if (ms > 0 && ms <= 300) await delay(ms); } });
+    await f.start({ qty: '10' });
+    await f.tick();
+    await f.service.pollAdl();
+    const st0 = await f.state();
+    await f.service.command('rebalance-config', { requestId: randomUUID(), confirm: true,
+      bindingVersion: st0.bindingVersion, revision: st0.revision,
+      config: { adl: true, pair: pairKey(st0.ownedPair!), positionVersion: st0.account!.positionVersion } }, 'session');
+    await delay(15);
+
+    if (mode === 'disconnect-before-send-ok') {
+      f.adlSockets[0]!.close(1006);
+      await delay(400);
+      assert.equal(f.adlSockets.length >= 2, true);
+    }
+
+    const at = String(Date.now());
+    const adl = { ...f.orders[0]!, attribute: 'ADL', order_id: '8830', text: '', side: 'SELL', qty: '4',
+      executed_qty: '4', executed_avg_price: '9.99', state: 'FILLED', update_time: at, create_time: at };
+    f.orders.push(adl);
+    f.qty.GATE = '6';
+    let adlBatchId = '';
+    let lookups = 0;
+    f.flags.onIoc = o => {
+      f.fill(o, o.qty);
+      adlBatchId = o.order_id;
+      const sock = f.adlSockets.at(-1)!;
+      if (mode === 'disconnect-before-send-ok') {
+        sock.push({ channel: 'order', event: 'subscribe', payload: { ...o } });
+        return;
+      }
+      if (mode === 'disconnect-after-dirty') {
+        sock.push({ channel: 'order', event: 'subscribe', payload: { ...o, state: 'OPEN', executed_qty: '0', executed_avg_price: '0', label: 'WS_WARN' } });
+      }
+      // 在 inspectWsPush 消费前立即断线，验证 unsafeTexts 与 lastLostAt 均跨断线保留
+      sock.close(1006);
+      f.hooks.lookupReply = current => {
+        if (current.order_id !== adlBatchId) return current;
+        lookups++;
+        if (lookups <= 4) {
+          return { ...current, state: 'OPEN', executed_qty: '0', executed_avg_price: '0' };
+        }
+        return current;
+      };
+    };
+    f.push('order', adl);
+    await f.service.pollAdl();
+    let res = await f.tick();
+    if (mode === 'disconnect-before-send-ok') {
+      assert.equal(res.adl?.incident?.status, 'done', mode + ': ' + JSON.stringify(res.adl));
+      assert.equal(f.rest.includes('GET orders/' + adlBatchId), false, '发单前断线重连后新单应支持 WS 零 REST 秒结: ' + f.rest.join(','));
+      continue;
+    }
+    // 等待 250ms 重连完成后，在新 socket 上推送看似干净的 WS FILLED 帧，次 tick 仍必须经第 5 次 REST 核清
+    await delay(400);
+    assert.equal(f.adlSockets.length >= 2, true, mode + ' 应完成 250ms 自动重连');
+    const filledRow = f.orders.find(x => x.order_id === adlBatchId)!;
+    f.adlSockets.at(-1)!.push({ channel: 'order', event: 'subscribe', payload: { ...filledRow, update_time: String(Number(filledRow.update_time) + 5) } });
+    await delay(10);
+    res = await f.tick();
+    assert.equal(res.adl?.incident?.status, 'done', mode + ': ' + JSON.stringify(res.adl));
+    assert.equal(res.adl?.incident?.reduced, '4', mode);
+    assert.equal(lookups, 5, mode + ' 断线重连后干净 WS FILLED 帧绝不得绕过 REST 直结');
+  }
+
   // 4) 独立 WS 断线后 250ms 毫秒级自动重连（无需等待旧版 3000ms），并保持 read-only 订阅
   {
     const f = await exchange(t);

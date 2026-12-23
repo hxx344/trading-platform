@@ -27,3 +27,11 @@
 - `node --test test/cap-yt-cash.test.ts test/cap-yt-interest.test.ts test/asset-positions-service.test.ts test/cap-yt.test.ts test/cap-yt-alerts.test.ts test/cap-yt-dump.test.ts test/asset-positions-cycle.test.ts test/read-token.test.ts test/read-view.test.ts web/test/cap-yt-form.test.mjs web/test/cap-yt-hedge-plan.test.mjs web/test/cap-yt-alerts-form.test.mjs test/web-css.test.ts web/test/cap-yt-exit.test.mjs` 通过 266 项。更换为独立模拟数据后重跑卖出测试 14 项通过。浏览器 `node --test web/browser/cap-yt.test.mjs` 通过 7 项。
 - 修复后重跑 `pnpm check`、`pnpm lint:ts`、`pnpm build:web`、`node --test test/cap-yt-interest.test.ts test/cap-yt-alerts.test.ts test/cap-yt.test.ts web/test/cap-yt-form.test.mjs web/test/cap-yt-exit.test.mjs`（92 项）、上述浏览器验收（7 项），均通过。其他未变的测试复用首轮结果。
 - 仅在本地通过公开接口对一个用户指定地址核对新查询路径。Pendle 本市场的领息记录、独立合约事件、成功回执、SY 兑换率与实收一致，组内去重，尾段追至最终确认块。没有运行实盘服务或变更服务器，没有读取交易密钥。Linux 全量回归和发布签名由正式工作流执行。
+
+## 慢网络下核验时间的增量复核
+
+2026-12-24，R2。基线 `a214d59d..ea93d6d4`。对齐主线行情测试更新后，`git range-diff` 确认交付范围 `74e0295b..a4e40864` 补丁相同。回退到已通过主线 CI、签名核验并锁定 8 项附件的 `v0.374.0`，仍支持钱包历史和区块回退。
+
+- 对同一个公开地址复测时，发现网络延迟增加后，有时能读到交易回执却来不及核对汇率。独立限时 3 秒会放弃该段，即使整轮还剩时间。`src/cap-yt/clients.ts` 让钱包历史、回执和历史汇率共用本轮剩余时间。单请求最多 2.5 秒，整轮 6 秒上限、外部取消、同组下轮直接补扫和进度提交条件均保留。同步更新[模块说明](../cap-yt.md)。
+- `test/cap-yt-interest.test.ts` 使用模拟时钟。4.5 秒的核验原先退回区块扫描，修复后只补尾段。6.3 秒的核验中断，同组下一轮从最早未核块开始，不重复累计。修改后以公开地址实测，首轮核完历史，第二轮补齐最后 440 块，金额与前两次完整核验一致。
+- Windows 原生 `pnpm check`、`pnpm lint:ts`、`git diff --check` 和上文 5 个定向测试文件（新增一项后共 93 项）通过。未改页面，复用构建和 7 项浏览器验收。未运行实盘服务或部署。独立只读审查复核限时、取消、进度和去重，未发现 P0、P1、P2。

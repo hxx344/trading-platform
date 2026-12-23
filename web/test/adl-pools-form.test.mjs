@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { compactUsd, percent, poolGroupingText, poolSummary } from '../src/crossex/adl-pools-form.ts';
+import { compactUsd, percent, poolGroupingText, poolSummary, poolSymbols } from '../src/crossex/adl-pools-form.ts';
 
 const pool = extra => ({ symbol: 'GATE_FUTURE_KORU_USDT', supported: true, balance: null, contractNotional: null, ...extra });
 
@@ -13,6 +13,11 @@ test('池子容量按同池持仓换算占比，缺任一项时不显示比例',
   assert.equal(percent(view.share), '2.98%');
   assert.equal(percent(view.weekChange, true), '+10.00%');
   assert.deepEqual(poolSummary(pool({})), { coverage: null, share: null, weekChange: null, rating: null });
+});
+
+test('持有合约超过 4 个时当前组合优先，无持仓时用当前组合', () => {
+  assert.deepEqual(poolSymbols(['A', 'B', 'C', 'D', 'E'], ['E', 'X']), { shown: ['E', 'A', 'B', 'C'], total: 5 });
+  assert.deepEqual(poolSymbols([], ['X', 'Y']), { shown: ['X', 'Y'], total: 2 });
 });
 
 test('缺失值显示横线，接近零的变化不带正负号', () => {

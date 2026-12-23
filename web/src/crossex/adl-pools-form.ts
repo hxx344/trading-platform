@@ -13,6 +13,13 @@ export function percent(value: number | null, signed = false): string {
   return (signed && Number(text) > 0 ? '+' : '') + (Number(text) === 0 ? '0.00' : text) + '%';
 }
 
+export const POOL_LIMIT = 4;
+
+export function poolSymbols(held: readonly string[], pair: readonly string[]): { shown: string[]; total: number } {
+  const all = held.length ? [...new Set([...pair.filter(s => held.includes(s)), ...held])] : [...new Set(pair)];
+  return { shown: all.slice(0, POOL_LIMIT), total: all.length };
+}
+
 export function poolSummary(pool: AdlPool) {
   const { balance, group, contractNotional } = pool;
   return {

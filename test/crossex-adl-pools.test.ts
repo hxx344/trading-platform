@@ -62,9 +62,12 @@ test('同池判定要求至少 3 个共同日期且逐日相等，空池不算�
 });
 
 test('Gate 持仓按单边折算，坏行不影响其他合约，深度只计 1% 以内', () => {
-  const tickers = parseGateTickers([ticker('KORU_USDT', '200'), ticker('BAD_USDT', 'x')]);
-  assert.equal(tickers.get('KORU_USDT')!.notional, 5000);
-  assert.equal(tickers.has('BAD_USDT'), false);
+  const { rows, skipped } = parseGateTickers([
+    ticker('KORU_USDT', '200'), ticker('BAD_USDT', 'x'), ticker('NEW_USDT', '2', { change_percentage: 'n/a' }),
+  ]);
+  assert.equal(rows.get('KORU_USDT')!.notional, 5000);
+  assert.equal(rows.get('NEW_USDT')!.change, null);
+  assert.deepEqual(skipped, ['BAD_USDT']);
   const book = { bids: [{ p: '100', s: 1 }, { p: '99', s: 2 }, { p: '98', s: 50 }], asks: [{ p: '101', s: 1 }] };
   assert.deepEqual(parseGateDepth(book, 10), { bid: 2980, ask: 1010, capped: true });
   assert.throws(() => parseGateDepth({ bids: [], asks: [] }, 1));
@@ -117,6 +120,48 @@ test('少量合约核对失败时计入未核对数', async t => {
   assert.equal(pool.group!.unchecked, 1);
 });
 
+test('同池合约的持仓数据无效时计入未核对数，其他池的不计', async t => {
+  const f = fixture({ '/usdt/tickers': [ticker('KORU_USDT', '200'), ticker('SOXL_USDT', 'x'), ticker('BTC_USDT', 'x')] });
+  t.after(() => f.pools.stop());
+  const { group } = await settled(f.pools);
+  assert.equal(group!.count, 1);
+  assert.equal(group!.unchecked, 1);
+});
+
+test('失败超过一成判为核对失败，重新核对失败时沿用 2 天内的结果', async t => {
+  let broken = false;
+  const f = fixture({ '/insurance/BTC_USDT': () => broken ? new Response('', { status: 500 }) : days(900, 890, 880, 870, 860) });
+  t.after(() => f.pools.stop());
+  assert.equal((await settled(f.pools)).group!.checkedAt, NOW);
+  broken = true;
+  f.clock.now += DAY + 1;
+  const calls = f.calls.length;
+  await settled(f.pools);
+  await new Promise(resolve => setTimeout(resolve, 20));
+  assert.ok(f.calls.slice(calls).some(u => u.includes('/insurance/BTC_USDT')));
+  assert.equal((await settled(f.pools)).group!.checkedAt, NOW);
+  f.clock.now += DAY;
+  await settled(f.pools);
+  await new Promise(resolve => setTimeout(resolve, 20));
+  const expired = await settled(f.pools);
+  assert.equal(expired.grouping, 'failed');
+  assert.equal(expired.group, undefined);
+});
+
+test('停服后中断核对，不再发出请求', async () => {
+  const seen: string[] = [];
+  const slow = createAdlPools({ now: () => NOW, paceMs: 1000, fetchImpl: (async (input: string) => {
+    seen.push(input);
+    return Response.json(input.includes('/tickers') ? [ticker('KORU_USDT', '2'), ticker('A_USDT', '2'), ticker('B_USDT', '2')] : days(3, 2, 1));
+  }) as typeof fetch });
+  await slow.read([GATE_KORU]);
+  slow.stop();
+  const calls = seen.length;
+  await new Promise(resolve => setTimeout(resolve, 1100));
+  assert.equal(seen.length, calls);
+  assert.equal((await slow.read([GATE_KORU])).pools[0]!.grouping, 'failed');
+});
+
 test('Binance、OKX、Bybit 读取各自公布的容量与触发信息，单项失败不影响其余', async t => {
   const f = fixture({ '/symbolAdlRisk': () => new Response('', { status: 500 }), '/open-interest': { code: '1', data: [] } });
   t.after(() => f.pools.stop());
@@ -138,6 +183,14 @@ test('读取全部失败时返回空值而不是旧值或零', async t => {
   assert.equal(pool!.balance, null);
   assert.equal(pool!.contractNotional, null);
   assert.equal(pool!.sharedBy, undefined);
+});
+
+test('模块停止时一并停止池子读取', () => {
+  let stopped = 0;
+  const service = { run() {}, busy: () => false, beginStop() { stopped++; } } as unknown as CrossExService;
+  const pools: AdlPools = { async read() { return { at: NOW, pools: [] }; }, stop() { stopped++; } };
+  crossExModule(service, undefined, pools).beginStop!();
+  assert.equal(stopped, 2);
 });
 
 test('接口限页面会话，校验并去重合约代码', async () => {

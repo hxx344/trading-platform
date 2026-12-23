@@ -61,22 +61,22 @@ export function samePool(target: Day[], other: Day[]): boolean {
   return common.length >= 3 && common.every(d => byDay.get(d.at) === d.amount) && common.some(d => d.amount !== 0);
 }
 
-export function parseGateTickers(raw: unknown): Map<string, Ticker> {
-  const out = new Map<string, Ticker>();
+export function parseGateTickers(raw: unknown): { rows: Map<string, Ticker>; skipped: string[] } {
+  const rows = new Map<string, Ticker>(), skipped: string[] = [];
   for (const row of list(raw)) {
     if (typeof row.contract !== 'string') continue;
     try {
-      const change = row.change_percentage === undefined || row.change_percentage === '' ? null : finite(row.change_percentage);
       const multiplier = amount(row.quanto_multiplier);
-      out.set(row.contract, {
-        name: row.contract, multiplier, change,
+      const change = Number(row.change_percentage || NaN);
+      rows.set(row.contract, {
+        name: row.contract, multiplier, change: Number.isFinite(change) ? change : null,
         // total_size 把多空两边都计入，是合约接口 position_size 的两倍。
         notional: amount(row.total_size) / 2 * multiplier * amount(row.mark_price),
       });
-    } catch { /* 个别合约字段缺失时不影响其他合约，会计入未核对数。 */ }
+    } catch { skipped.push(row.contract); }
   }
-  if (!out.size) throw new Error('没有数据');
-  return out;
+  if (!rows.size) throw new Error('没有数据');
+  return { rows, skipped };
 }
 
 export function parseGateLiquidations(raw: unknown): { long: number; short: number } {
@@ -197,11 +197,11 @@ export function createAdlPools({ fetchImpl = fetch, now = Date.now, paceMs = 100
       orNull(gateHistory(contract)),
       orNull(load(`${GATE}/tickers`, LIVE_TTL, parseGateTickers, 4 * MB)),
     ]);
-    const own = tickers?.get(contract);
-    if (tickers) ensureScan([...tickers.keys()]);
+    const own = tickers?.rows.get(contract);
+    if (tickers) ensureScan([...tickers.rows.keys(), ...tickers.skipped]);
     const ready = scan && now() - scan.at < SCAN_EXPIRY ? scan : null;
     const members = history && tickers && ready
-      ? [...tickers.values()].filter(t => t.name === contract || samePool(history, ready.days.get(t.name) ?? []))
+      ? [...tickers.rows.values()].filter(t => t.name === contract || samePool(history, ready.days.get(t.name) ?? []))
         .sort((a, b) => b.notional - a.notional)
       : null;
     const watched = members ? members.slice(0, TOP) : [];
@@ -214,10 +214,13 @@ export function createAdlPools({ fetchImpl = fetch, now = Date.now, paceMs = 100
       } : null,
       contractNotional: own?.notional ?? null,
       grouping: ready ? 'ready' : scanning ? 'scanning' : 'failed',
-      ...(members && ready ? {
+      ...(members && history && tickers && ready ? {
         group: {
           count: members.length, notional: members.reduce((sum, t) => sum + t.notional, 0),
-          unchecked: [...tickers!.keys()].filter(name => !ready.days.has(name)).length, checkedAt: ready.at,
+          // 持仓数据无效的合约，只有确认属于其他池时才不影响本池合计。
+          unchecked: [...tickers.rows.keys()].filter(name => name !== contract && !ready.days.has(name)).length
+            + tickers.skipped.filter(name => name === contract || !ready.days.has(name) || samePool(history, ready.days.get(name)!)).length,
+          checkedAt: ready.at,
         },
       } : {}),
       contracts: await Promise.all(watched.map(contractPressure)),

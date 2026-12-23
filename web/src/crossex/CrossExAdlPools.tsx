@@ -3,7 +3,7 @@ import { parseSymbolInfo } from '../../../src/crossex/pair.ts';
 import { stamp } from '../labels.ts';
 import { useLiveResource } from '../use-live-resource.ts';
 import { VENUE } from './crossex-form.ts';
-import { compactUsd, percent, poolGroupingText, poolSummary } from './adl-pools-form.ts';
+import { compactUsd, percent, poolGroupingText, poolSummary, poolSymbols } from './adl-pools-form.ts';
 
 function PoolCard({ pool }: { pool: AdlPool }) {
   const info = parseSymbolInfo(pool.symbol);
@@ -25,7 +25,7 @@ function PoolCard({ pool }: { pool: AdlPool }) {
         <div><dt>同池持仓（{group.count} 个合约）</dt><dd>{compactUsd(group.notional)} USD</dd></div>
         <div><dt>容量 / 同池持仓</dt><dd>{percent(view.coverage)}</dd></div>
       </>}
-      <div><dt>本合约持仓</dt><dd>{compactUsd(pool.contractNotional)} USD{view.share !== null && ' · 占池 ' + percent(view.share)}</dd></div>
+      <div><dt>本合约持仓</dt><dd>{pool.contractNotional === null ? '—' : compactUsd(pool.contractNotional) + ' USD'}{view.share !== null && ' · 占池 ' + percent(view.share)}</dd></div>
       {view.weekChange !== null && <div><dt>容量近 7 日</dt><dd>{percent(view.weekChange, true)}</dd></div>}
       {pool.sharedBy !== undefined && <div><dt>共用合约</dt><dd>{pool.sharedBy} 个</dd></div>}
       {rating && <div><dt>交易所 ADL 评级</dt><dd>{view.rating}</dd></div>}
@@ -50,7 +50,8 @@ function PoolCard({ pool }: { pool: AdlPool }) {
   </div>;
 }
 
-export function CrossExAdlPools({ symbols, onExpired }: { symbols: string[]; onExpired: () => void }) {
+export function CrossExAdlPools({ held, pair, onExpired }: { held: string[]; pair: string[]; onExpired: () => void }) {
+  const { shown: symbols, total } = poolSymbols(held, pair);
   const path = '/api/crossex/adl-pools?' + new URLSearchParams({ symbols: symbols.join(',') });
   const { data, error } = useLiveResource<AdlPoolsView>(path, { onExpired, intervalMs: 60_000, timeoutMs: 25_000 });
   if (data && !data.pools.length) return null;
@@ -63,7 +64,7 @@ export function CrossExAdlPools({ symbols, onExpired }: { symbols: string[]; onE
     </div>
     {data && <>
       <div className="cx-pool-grid">{data.pools.map(pool => <PoolCard key={pool.symbol} pool={pool} />)}</div>
-      <small className="muted">保险基金难以承接强平亏损时才会触发 ADL。容量越小、同池持仓越大，缓冲越薄。交易所未公布全部触发阈值，此处只作参考，不影响下单和 ADL 自动只减。</small>
+      <small className="muted">{total > symbols.length && '共持有 ' + total + ' 个合约，此处优先当前组合，只显示 ' + symbols.length + ' 个。'}保险基金难以承接强平亏损时才会触发 ADL。容量越小、同池持仓越大，缓冲越薄。交易所未公布全部触发阈值，此处只作参考，不影响下单和 ADL 自动只减。</small>
     </>}
   </section>;
 }

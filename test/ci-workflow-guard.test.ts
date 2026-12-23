@@ -145,7 +145,14 @@ test('CI 工作流静态防退化守卫：无注入、无默认重型触发、�
   const peak = 1 /* plan then check */ + watchSlots + groups.length + testShards + browserShards + 2 /* release */;
   assert.ok(peak <= 20, '常规 push 超出 20 槽');
   assert.match(installBlock, /\$PARTS == 8 \]\]; then parts\+=\(backup\)[\s\S]*?bash deploy\/test-backup.sh .* &/);
-  assert.match(installBlock, /findmnt .* -T \/dev\/shm.*noexec[\s\S]*?install_tmp=\/dev\/shm[\s\S]*?TMPDIR="\$install_tmp" timeout .* bash deploy\/test-install\.sh/);
+  assert.ok(installBlock.includes([
+    'install_tmp="${TMPDIR:-/tmp}"',
+    'if [[ -w /dev/shm ]] && opts=$(findmnt -n -o OPTIONS -T /dev/shm) && [[ ,$opts, != *,noexec,* ]]; then',
+    '  install_tmp=/dev/shm',
+    'fi',
+  ].join('\n          ')), '内存盘须可写且允许执行，挂载信息缺失时沿用默认临时目录');
+  assert.match(installBlock, /TMPDIR="\$install_tmp" timeout .* bash deploy\/test-install\.sh/);
+  assert.equal(installBlock.match(/TMPDIR=/g)?.length, 1, '仅给分组安装设置临时目录');
   assert.match(installBlock, /matrix.part == 'all'\s+run: bash deploy\/test-backup.sh/);
 
   // 5. Matrix names stay synchronized with shell scripts & test pattern lists share one source of truth.

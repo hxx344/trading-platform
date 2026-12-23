@@ -717,7 +717,8 @@ export function buildCapYtSnapshot(input: BuildCapYtSnapshotInput): CapYtSnapsho
   const participants = wallets.filter((w, i) => w.costUsd !== null || (w.claimedYieldUsd ?? 0) > 0
     || (input.wallets[i]!.onchainYt ?? 0) > 0 || (input.wallets[i]!.eligibleYt ?? 0) > 0 || (input.wallets[i]!.accruedCap ?? 0) > 0);
   const missingCosts = participants.filter(w => w.costUsd === null).length;
-  const missingClaims = participants.filter(w => w.claimedYieldUsd === null).length;
+  // 零仓钱包在历史核清前仍可能有实收，不能仅凭本轮余额认定它从未参与。
+  const missingClaims = wallets.filter(w => w.claimedYieldUsd === null).length;
   const canSettle = balancesValid && !input.storage.degraded;
   const claimedYieldUsd = canSettle && participants.length && !missingClaims
     ? participants.reduce((sum, w) => sum + w.claimedYieldUsd!, 0) : null;

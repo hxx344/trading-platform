@@ -694,9 +694,9 @@ export function createCapYtFeed(options: CapYtFeedOptions = {}): CapYtFeed {
             error => ({ ok: false as const, error }),
           )
         : Promise.resolve(null),
-      clients.fetchInterest && bases && interestAddresses.length && !badBlock
+      clients.fetchInterest && bases && interestAddresses.length && !badBlock && rpcRes.ok && rpcRes.value.blockHash
         && currentBlock !== null && capYtFreshAt(blockAt, readAt, staleAfterMs)
-        ? clients.fetchInterest(interestAddresses, currentBlock, blockAt, pollSignal).catch(() => null)
+        ? clients.fetchInterest(interestAddresses, currentBlock, blockAt, rpcRes.value.blockHash, pollSignal).catch(() => null)
         : null,
     ]);
 

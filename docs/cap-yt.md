@@ -53,7 +53,7 @@
 - 从活动起点按以太坊区块回溯本期 YT 的 [RedeemInterest](https://github.com/pendle-finance/pendle-core-v2-public/blob/main/contracts/core/YieldContracts/PendleYieldToken.sol)。[扣费后到账 SY](https://github.com/pendle-finance/pendle-core-v2-public/blob/main/contracts/core/YieldContracts/InterestManagerYT.sol) 乘领取块 SY 兑换率，[按 1e18 缩放](https://github.com/pendle-finance/pendle-core-v2-public/blob/main/contracts/core/StandardizedYield/SYUtils.sol)，以 cUSD ≈ USD 估算。按钱包覆盖累计实收（含 0），清空恢复自动。查不全、历史汇率缺失、链头过期时不用部分合计。冷启动与钱包集合变化重新回溯。
 - 仅用官方快照已分配量 A，排除快照后外推、未来奖励和未领利息。净投入 C = 录入的原始投入 − 已领净底息。匹配量 M = min(A, 当前空单量)，E 为全部空单加权开仓均价。单位成本 C/A，配对锁定盈亏 M × (E − C/A)，全额回本差额 M × E − C，未配对 CAP 的剩余成本 (C − M × E)/(A − M)。无分母不算单价，超额空单不计锁定。未计资金费、交易费、历史平仓、卖出 YT 和基差，未按现价重估剩余 YT。缺原始投入不以市值代替，缺开仓价不以现价代替。属于持有至兑付的估算，并非已实现收益。
 
-- 扫描在既有服务端轮询中并行执行，使用以太坊主网的 `eth_getLogs`、`eth_getBlockByNumber`、`eth_call`，每轮最多 6 秒，每节点最多 6 段，每段最多 1 万块，限幅时缩小区间。逐段核对起止区块哈希，异常不推进，追平至余额区块才显示自动合计。快照只含金额与待扫块数。补录期间跳过该地址，此后新领取也须更新补录或清空恢复自动。
+- 扫描在既有服务端轮询中并行执行，使用以太坊主网的 `eth_getLogs`、`eth_getBlockByNumber`、`eth_call`，每轮最多 6 秒，每节点最多 6 段，每段最多 1 万块。限幅时缩小区间，连续成功后逐步放大。余额按指定块高读取，前后核对哈希，节点不支持时保留普通余额读取。底息逐段核对起止区块哈希，异常不推进，追平至与余额相同的区块哈希才显示自动合计。零仓钱包也要核清。快照只含金额与待扫块数。补录期间跳过该地址，此后新领取也须更新补录或清空恢复自动。
 - 实投与底息齐全时，到期情景与未对冲预期盈亏按已领息加未来预期息计算，ROI 仍以原投入作分母。资料不全保留原估算并标明未计已领息。空单过期或含随标记价折算的反向数量时不显示配对盈亏，成本价可独立显示。
 
 ### 2.4 外部接口清单

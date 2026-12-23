@@ -1169,6 +1169,8 @@ test('createCapYtClients：Multicall3 解码（含链上 IRM）、Morpho REST �
   const USDT_ADDR = '0xdac17f958d2ee523a2206206994597c13d831ec7';
   const coreIdLower = CAP_YT_MORPHO_CORE_MARKET.marketId.toLowerCase();
   const logChunks: Array<{ from: string; to: string; topic0: string }> = [];
+  let forkBalance = false;
+  let balanceTag: unknown;
 
   const clients = createCapYtClients({
     rpcUrls: ['https://rpc.example.invalid'],
@@ -1249,7 +1251,15 @@ test('createCapYtClients：Multicall3 解码（含链上 IRM）、Morpho REST �
       }
 
       const rpcBody = JSON.parse(String(init?.body ?? '{}')) as { method: string; params: unknown[] };
+      if (rpcBody.method === 'eth_getBlockByNumber' && ['latest', '0x' + (22_000_500).toString(16)].includes(String(rpcBody.params[0]))) {
+        const latest = rpcBody.params[0] === 'latest';
+        return Response.json({ id: 1, jsonrpc: '2.0', result: {
+          number: '0x' + (22_000_500).toString(16), timestamp: '0x' + (1_796_918_400).toString(16),
+          hash: txHashOf(!latest && forkBalance ? '5555' : '4444'),
+        } });
+      }
       if (rpcBody.method === 'eth_call') {
+        balanceTag = rpcBody.params[1];
         const morphoTuple = [
           abiWordUint(250_000_000_000n), // totalSupplyAssets = 250,000 USDC
           abiWordUint(250_000_000_000n), // totalSupplyShares
@@ -1345,6 +1355,8 @@ test('createCapYtClients：Multicall3 解码（含链上 IRM）、Morpho REST �
 
   // 1. Multicall3 一次解码 totalSupply + blockNumber + blockTimestamp + morphoCore + rateAtTarget + balanceOf
   const onchain = await clients.fetchOnchainYt([BUYER_A]);
+  assert.equal(balanceTag, '0x' + (22_000_500).toString(16));
+  assert.equal(onchain.blockHash, txHashOf('4444'));
   assert.equal(onchain.totalSupply, 18_860_000);
   assert.equal(onchain.blockNumber, 22_000_500);
   assert.equal(onchain.blockTimestamp, 1_796_918_400_000);
@@ -1358,7 +1370,9 @@ test('createCapYtClients：Multicall3 解码（含链上 IRM）、Morpho REST �
 
   // 1b. 若 slot[4] rateAtTarget 失败，balances 与 morphoCore 余额仍正常解码，APY 优雅退回 null
   irmOk = false;
+  forkBalance = true;
   const onchainNoIrm = await clients.fetchOnchainYt([BUYER_A]);
+  assert.equal(onchainNoIrm.blockHash, null, '读取前后同高同时间换块，底息不可用');
   assert.equal(onchainNoIrm.balances.get(BUYER_A), 500_000);
   assert.equal(onchainNoIrm.morphoCore!.supplyUsd, 250_000);
   assert.equal(onchainNoIrm.morphoCore!.borrowApy, null);

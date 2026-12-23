@@ -69,6 +69,7 @@ async function startCapYtPage(t, size, { empty = false, initialClock = Date.UTC(
             totalSupply: 18_420_000,
             balances,
             blockNumber: ++block,
+            blockHash: '0x' + block.toString(16).padStart(64, '0'),
             blockTimestamp: clock,
             dumpWallets: [
               { key: 'safe_6b00', capBalance: 62_600_000, ethBalance: 0.012 },

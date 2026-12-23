@@ -69,6 +69,7 @@ const clients: CapYtClients = {
       totalSupply: 18_420_000,
       balances,
       blockNumber: CAP_DUMP_BASELINE.anchorBlock + 12,
+      blockHash: '0x' + 'a'.repeat(64),
       blockTimestamp: now,
       dumpWallets: [
         { key: 'safe_6b00', capBalance: 62_600_000, ethBalance: 0.012 },

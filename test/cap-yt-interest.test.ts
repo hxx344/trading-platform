@@ -54,7 +54,7 @@ function mockChain() {
 test('领取净 SY 按领取块汇率折算，重放去重、同块复用，续扫与换钱包、重组不串账', async () => {
   const { state, rpc } = mockChain();
   const scan = createInterestScanner();
-  const read = (n: number, wallets = [a, b]) => scan(rpc, wallets, n, blockAt(n), new AbortController().signal);
+  const read = (n: number, wallets = [a, b]) => scan(rpc, wallets, n, blockAt(n), word(n + state.fork), new AbortController().signal);
   assert.deepEqual((await read(1003)).amounts, new Map([[a, 14.6], [b, 2.2]]));
   assert.deepEqual(state.calls, [1000, 1002]);
   assert.equal((await read(1005, [b, a])).amounts?.get(a), 14.6);
@@ -68,7 +68,7 @@ test('领取净 SY 按领取块汇率折算，重放去重、同块复用，续�
 test('无效、移除和缺汇率的日志不推进，跨度超限拆段、追平前不计部分金额', async () => {
   const { state, rpc } = mockChain();
   const scan = createInterestScanner();
-  const read = () => scan(rpc, [a], 1032, blockAt(1032), new AbortController().signal);
+  const read = () => scan(rpc, [a], 1032, blockAt(1032), word(1032), new AbortController().signal);
   state.invalid = true;
   await assert.rejects(read(), /不完整/);
   state.invalid = false;
@@ -89,13 +89,29 @@ test('扫描过程中旧游标所在块重组，拒绝接续，下一轮按新�
   const { state, rpc } = mockChain();
   const scan = createInterestScanner();
   const signal = new AbortController().signal;
-  await scan(rpc, [a], 1003, blockAt(1003), signal);
+  await scan(rpc, [a], 1003, blockAt(1003), word(1003), signal);
   await assert.rejects(scan(async (method, args) => {
     const result = await rpc(method, args);
     if (method === 'eth_getLogs') state.fork++;
     return result;
-  }, [a], 1004, blockAt(1004), signal), /区块变化/);
-  assert.equal((await scan(rpc, [a], 1004, blockAt(1004), signal)).amounts?.get(a), 9.1);
+  }, [a], 1004, blockAt(1004), word(1004), signal), /区块变化/);
+  await assert.rejects(scan(rpc, [a], 1004, blockAt(1004), word(1004), signal), /链头不一致/);
+  assert.equal((await scan(rpc, [a], 1004, blockAt(1004), word(1005), signal)).amounts?.get(a), 9.1);
+});
+
+test('临时单块限幅解除后，空闲轮询中每次新增 12 块也能追平', async () => {
+  const { rpc } = mockChain();
+  const scan = createInterestScanner();
+  const signal = new AbortController().signal;
+  await scan(async (method, args) => {
+    const range = args[0] as { fromBlock: string; toBlock: string };
+    if (method === 'eth_getLogs' && range.fromBlock !== range.toBlock) throw new Error('block range');
+    return rpc(method, args);
+  }, [a], 1003, blockAt(1003), word(1003), signal);
+  for (const head of [1015, 1027, 1039]) {
+    const result = await scan(rpc, [a], head, blockAt(head), word(head), signal);
+    if (head === 1039) assert.equal(result.amounts?.get(a), 14.6);
+  }
 });
 
 test('底息独立 RPC 失败切换节点，不把地址或上游错误带回页面', async () => {
@@ -110,7 +126,8 @@ test('底息独立 RPC 失败切换节点，不把地址或上游错误带回页
         : { jsonrpc: '2.0', id: 1, result: await rpc(body.method, body.params) });
     },
   });
-  assert.equal((await clients.fetchInterest!([a], 1004, blockAt(1004))).amounts?.get(a), 14.6);
+  await assert.rejects(clients.fetchInterest!([a], 1004, blockAt(1004), word(9999)), /未能核清/);
+  assert.equal((await clients.fetchInterest!([a], 1004, blockAt(1004), word(1004))).amounts?.get(a), 14.6);
 });
 
 function input(): BuildCapYtSnapshotInput {
@@ -158,6 +175,25 @@ test('锁价使用官方已分配量、自动与手动加权均价，底息在�
   assert.equal(over.excessShortCap, 50_000);
   assert.equal(over.lockedPnlUsd, 400);
   assert.equal(over.remainingCostPerCapUsd, null);
+});
+
+test('已补录主账户，其他零仓钱包有未核清历史时仍不能发布整组利润', () => {
+  const base = input();
+  const first = { ...base.wallets[0]!, claimedYieldOverrideUsd: 500 };
+  const empty = { ...first, walletId: 'two', costUsd: null, claimedYieldOverrideUsd: null,
+    onchainYt: 0, eligibleYt: 0, accruedCap: 0, autoClaimedYieldUsd: null };
+  const settle = (value: number | null, pending: number | null = null) => buildCapYtSnapshot({
+    ...base, wallets: [first, { ...empty, autoClaimedYieldUsd: value, interestPendingBlocks: pending }],
+  }).settlement!;
+  for (const pending of [100, null]) {
+    const waiting = settle(null, pending);
+    assert.equal(waiting.missingClaims, 1);
+    assert.equal(waiting.claimedYieldUsd, null);
+    assert.equal(waiting.lockedPnlUsd, null);
+  }
+  assert.equal(settle(0).lockedPnlUsd, 600);
+  assert.equal(settle(10).missingCosts, 1);
+  assert.equal(settle(10).lockedPnlUsd, null);
 });
 
 test('不拿市价填补实投和空单均价，不拿部分底息冒充全部，不在过期、零分母或未锁定时返回假利润', () => {

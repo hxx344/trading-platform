@@ -5,7 +5,7 @@
 // - $CAP 实时价格与多所资金费率优先复用平台 monitor.perpetual.liveQuotes()，缺失时并发回退公开接口；
 // - 遵循 L206（统一 anySignal）与 L208（BigInt 精度缩放）；全部错误文本剥离 42 位以太坊地址。
 import { anySignal } from '../any-signal.mjs';
-import { createInterestScanner, type InterestScan } from './interest.ts';
+import { createInterestScanner, interestBlock, type InterestScan } from './interest.ts';
 import {
   ABI_SELECTORS,
   borrowRatePerSecondToApy,
@@ -129,6 +129,7 @@ export interface OnchainYtReadResult {
   balances: ReadonlyMap<string, number | null>;
   blockNumber?: number | null;
   blockTimestamp?: number | null;
+  blockHash?: string | null;
   morphoCore?: CapYtMorphoMarketInput | null;
   dumpWallets?: readonly OnchainDumpWalletRead[];
 }
@@ -158,7 +159,7 @@ export interface CapPriceFundingResult {
 }
 
 export interface CapYtClients {
-  fetchInterest?(addresses: readonly string[], head: number, headAt: number, signal?: AbortSignal): Promise<InterestScan>;
+  fetchInterest?(addresses: readonly string[], head: number, headAt: number, headHash: string, signal?: AbortSignal): Promise<InterestScan>;
   fetchOnchainYt(addresses: readonly string[], signal?: AbortSignal): Promise<OnchainYtReadResult>;
   fetchCapCampaign(signal?: AbortSignal): Promise<CapYtCampaignInput>;
   fetchCapAccount(address: string, signal?: AbortSignal): Promise<CapAccountApiResult>;
@@ -390,7 +391,7 @@ export function createCapYtClients(options: CapYtClientsOptions = {}): CapYtClie
   const oiCooldownUntil = new Map<string, number>();
   const scanInterest = createInterestScanner();
   let interestProvider = 0;
-  async function fetchInterest(addresses: readonly string[], head: number, headAt: number, signal?: AbortSignal): Promise<InterestScan> {
+  async function fetchInterest(addresses: readonly string[], head: number, headAt: number, headHash: string, signal?: AbortSignal): Promise<InterestScan> {
     const budget = anySignal(signal ? [signal] : [], Math.min(6_000, rpcBudgetMs));
     for (let i = 0; i < resolvedRpc.urls.length && !budget.aborted; i++) {
       const url = resolvedRpc.urls[interestProvider]!;
@@ -406,7 +407,7 @@ export function createCapYtClients(options: CapYtClientsOptions = {}): CapYtClie
             throw new Error(isLogChunkLimitMessage(msg) ? 'block range' : '底息 RPC 异常');
           }
           return raw.result;
-        }, addresses, head, headAt, budget);
+        }, addresses, head, headAt, headHash, budget);
       } catch {
         interestProvider = (interestProvider + 1) % resolvedRpc.urls.length;
       }
@@ -642,11 +643,11 @@ export function createCapYtClients(options: CapYtClientsOptions = {}): CapYtClie
       ]),
     ];
     const callData = encodeAggregate3(calls);
-    const body = JSON.stringify({
+    const bodyAt = (height: string) => JSON.stringify({
       jsonrpc: '2.0',
       id: 1,
       method: 'eth_call',
-      params: [{ to: CAP_YT_CONTRACTS.multicall3, data: callData }, 'latest'],
+      params: [{ to: CAP_YT_CONTRACTS.multicall3, data: callData }, height],
     });
 
     const t0 = now();
@@ -659,13 +660,27 @@ export function createCapYtClients(options: CapYtClientsOptions = {}): CapYtClie
       if (budgetSignal.aborted) break;
       const label = rpcEndpointLabel(url, url === resolvedRpc.customUrl);
       try {
-        const raw = await fetchJson(fetcher, url, {
+        // 余额读取前后核实同一高度的规范哈希。旧节点不支持读块时保留原余额能力，禁用该轮底息。
+        const header = (height: number | 'latest') => interestBlock(async (method, params) => {
+          const res = await fetchJson(fetcher, url, {
+            method: 'POST', body: JSON.stringify({ jsonrpc: '2.0', id: 1, method, params }),
+            signal: budgetSignal, timeoutMs: Math.min(2_000, rpcPerUrlTimeoutMs), label: 'YT 余额区块',
+          });
+          return isRecord(res) && res.id === 1 && !res.error ? res.result : null;
+        }, height).catch(() => null);
+        let anchor = validAddrs.length ? await header('latest') : null;
+        const readBalances = (height: string) => fetchJson(fetcher, url, {
           method: 'POST',
-          body,
+          body: bodyAt(height),
           signal: budgetSignal,
           timeoutMs: rpcPerUrlTimeoutMs,
           label: `ETH RPC(${label})`,
         });
+        let raw = anchor ? await readBalances('0x' + anchor.number.toString(16)).catch(() => null) : null;
+        if (!isRecord(raw) || raw.error || typeof raw.result !== 'string') {
+          anchor = null;
+          raw = await readBalances('latest');
+        }
         if (!isRecord(raw) || typeof raw.result !== 'string' || !raw.result.startsWith('0x')) {
           const rpcMsg = isRecord(raw) && isRecord(raw.error) && typeof raw.error.message === 'string'
             ? raw.error.message
@@ -690,6 +705,8 @@ export function createCapYtClients(options: CapYtClientsOptions = {}): CapYtClie
         const blockTimestamp = rawTs !== null && rawTs > 0n && rawTs <= BigInt(Math.floor(Number.MAX_SAFE_INTEGER / 1000))
           ? Number(rawTs) * 1_000
           : null;
+        const blockHash = anchor && anchor.number === blockNumber && anchor.at === blockTimestamp
+          && (await header(anchor.number))?.hash === anchor.hash ? anchor.hash : null;
         const morphoRes = results[3]!;
         const rateAtTargetRes = results[4]!;
         let morphoCore: CapYtMorphoMarketInput | null = null;
@@ -760,7 +777,7 @@ export function createCapYtClients(options: CapYtClientsOptions = {}): CapYtClie
           return { key: w.key, capBalance, ethBalance };
         });
         rpcCooldownUntil.delete(url);
-        return { endpointLabel: label, totalSupply, balances, blockNumber, blockTimestamp, morphoCore, dumpWallets };
+        return { endpointLabel: label, totalSupply, balances, blockNumber, blockTimestamp, blockHash, morphoCore, dumpWallets };
       } catch (error) {
         if (signal?.aborted) {
           throw error;

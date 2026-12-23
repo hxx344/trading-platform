@@ -1166,36 +1166,47 @@ test('首节点只读到普通余额时继续找同块余额，次节点不可�
   let mode = 'ok';
   const clients = createCapYtClients({
     rpcUrls: ['https://first.invalid', 'https://second.invalid'],
+    now: () => (1_796_918_400 + 100 * 12 + 5) * 1000,
     fetchImpl: async (url, init) => {
       const first = url.includes('first');
       const { method, params } = JSON.parse(String(init.body));
-      const height = !first && mode === 'behind' ? 99 : 100;
+      const height = !first && mode === 'behind' ? 99 : !first && mode === 'future' ? 101 : 100;
       const time = 1_796_918_400 + height * 12;
       const hash = first ? txHashOf('1111') : txHashOf('2222');
       const reply = (result: unknown) => Response.json({ id: 1, jsonrpc: '2.0', result });
       if (method === 'eth_getBlockByNumber') {
-        return reply({ number: '0x' + height.toString(16), timestamp: '0x' + time.toString(16), hash });
+        const reorg = first && mode === 'reorg' && params[0] !== 'latest';
+        return reply({ number: '0x' + height.toString(16), timestamp: '0x' + time.toString(16), hash: reorg ? txHashOf('3333') : hash });
       }
-      if (typeof params[1] === 'object' && (first || mode === 'unsupported')) {
+      const unsupported = first ? !['partialAnchor', 'reorg'].includes(mode) : ['unsupported', 'partialPlain', 'reorg'].includes(mode);
+      if (typeof params[1] === 'object' && unsupported) {
         return Response.json({ id: 1, jsonrpc: '2.0', error: { code: -32602 } });
       }
-      assert.deepEqual(params[1], first ? 'latest' : { blockHash: hash, requireCanonical: true });
+      assert.deepEqual(params[1], unsupported ? 'latest' : { blockHash: hash, requireCanonical: true });
+      const missing = first ? mode === 'partialPlain' || mode === 'partialAnchor' : mode === 'partial';
       const data = [100n * 10n ** 18n, BigInt(height), BigInt(time), 0n, 0n, (first ? 1n : 2n) * 10n ** 18n, ...Array<bigint>(22).fill(0n)];
       return reply(encodeAggregate3Return(data.map((v, i) => ({
-        success: i !== 3 && i !== 4 && !(i === 5 && !first && mode === 'partial'), dataHex: '0x' + abiWordUint(v),
+        success: i !== 3 && i !== 4 && !(i === 5 && missing), dataHex: '0x' + abiWordUint(v),
       }))));
     },
   });
-  const found = await clients.fetchOnchainYt([BUYER_A]);
-  assert.equal(found.endpointLabel, 'second.invalid');
-  assert.equal(found.balances.get(BUYER_A), 2);
-  assert.equal(found.blockHash, txHashOf('2222'));
-  for (mode of ['unsupported', 'behind', 'partial']) {
+  for (mode of ['ok', 'partialAnchor', 'partialPlain']) {
+    const found = await clients.fetchOnchainYt([BUYER_A]);
+    assert.equal(found.endpointLabel, 'second.invalid', mode);
+    assert.equal(found.balances.get(BUYER_A), 2);
+    assert.equal(found.blockHash, mode === 'partialPlain' ? null : txHashOf('2222'));
+  }
+  for (mode of ['unsupported', 'behind', 'partial', 'future']) {
     const fallback = await clients.fetchOnchainYt([BUYER_A]);
     assert.equal(fallback.endpointLabel, 'first.invalid');
     assert.equal(fallback.balances.get(BUYER_A), 1);
     assert.equal(fallback.blockHash, null);
   }
+  mode = 'reorg';
+  const switched = await clients.fetchOnchainYt([BUYER_A]);
+  assert.equal(switched.endpointLabel, 'second.invalid');
+  assert.equal(switched.balances.get(BUYER_A), 2);
+  assert.equal(switched.blockHash, null);
 });
 
 test('createCapYtClients：Multicall3 解码（含链上 IRM）、Morpho REST 正常/429 降级与 eth_getLogs 截断/ABI 解码', async () => {
@@ -1412,14 +1423,15 @@ test('createCapYtClients：Multicall3 解码（含链上 IRM）、Morpho REST �
 
   // 1b. 若 slot[4] rateAtTarget 失败，balances 与 morphoCore 余额仍正常解码，APY 优雅退回 null
   irmOk = false;
-  forkBalance = true;
   const onchainNoIrm = await clients.fetchOnchainYt([BUYER_A]);
-  assert.equal(onchainNoIrm.blockHash, null, '读取前后同高同时间换块，底息不可用');
+  assert.equal(onchainNoIrm.blockHash, txHashOf('4444'));
   assert.equal(onchainNoIrm.balances.get(BUYER_A), 500_000);
   assert.equal(onchainNoIrm.morphoCore!.supplyUsd, 250_000);
   assert.equal(onchainNoIrm.morphoCore!.borrowApy, null);
   assert.equal(onchainNoIrm.morphoCore!.supplyApy, null);
   irmOk = true;
+  forkBalance = true;
+  await assert.rejects(clients.fetchOnchainYt([BUYER_A]), /余额区块复核失败/, '同高同时间换块时，不把已失效的余额当成普通余额');
   forkBalance = false;
   unsupportedHash = true;
   const fallback = await clients.fetchOnchainYt([BUYER_A]);

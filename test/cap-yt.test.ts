@@ -690,6 +690,10 @@ test('整点切换仅复查错期钱包，零仓也须核清，不能在持续�
       const { pathname, search } = new URL(url);
       const main = pathname.endsWith(W1_ADDR);
       reads.push((main ? 'main' : 'other') + search);
+      if (mode === 'ahead' && !main) return Response.json({
+        asOf: search ? previous : asOf, ytTotal: '16000000', ytBalance: search ? '1000000' : '0',
+        allocatedShare: search ? '0.0625' : '0', cumulativeCapAllocated: search ? '100' : '350',
+      });
       if (main) return Response.json({ asOf, ytTotal: '16000000', ytBalance: '1310000', allocatedShare: '0.081875', cumulativeCapAllocated: '107714.2' });
       if (search && mode === 'fail') return new Response('', { status: 503 });
       return Response.json({
@@ -711,7 +715,7 @@ test('整点切换仅复查错期钱包，零仓也须核清，不能在持续�
           return { head, through: 1140, finalizedBlock: 1140, finalizedAt: at - 720_000, amounts: new Map([[W1_ADDR, 300], [W2_ADDR, 0]]) };
         },
         async fetchCapCampaign() {
-          return { ...CAP_YT_CAMPAIGN, asOf, capTotal: 15_000_000, ytTotal: 16_000_000, holders: 300, cumulativeCapAllocated: 1_500_000 };
+          return { ...CAP_YT_CAMPAIGN, asOf: mode === 'ahead' ? previous : asOf, capTotal: 15_000_000, ytTotal: 16_000_000, holders: 300, cumulativeCapAllocated: 1_500_000 };
         },
         fetchCapAccount: api.fetchCapAccount,
         async fetchCapTimeseries() { return []; },
@@ -742,6 +746,15 @@ test('整点切换仅复查错期钱包，零仓也须核清，不能在持续�
       }
       mode = 'sold';
       assert.equal((await feed.pollOnce()).wallets[1]!.expectedTotalCap, 200);
+      mode = 'ahead';
+      reads.length = 0;
+      const newer = await feed.pollOnce();
+      assert.equal(newer.wallets[1]!.accruedCap, 350, '全网落后时不能用旧资格覆盖较新的账户累计');
+      assert.equal(newer.wallets[1]!.eligibleYt, 0);
+      assert.match(newer.wallets[1]!.error!, /资格快照不一致/);
+      assert.equal(newer.position.expectedTotalCap, null);
+      assert.equal(newer.settlement, null);
+      assert.deepEqual(reads, ['main', 'other']);
       for (mode of ['unanchored', 'error']) {
         const pending = await feed.pollOnce();
         assert.equal(pending.wallets[0]!.interestIssue, mode === 'error' ? '回溯节点不可用' : '余额区块待核');

@@ -489,9 +489,11 @@ export function createCapYtFeed(options: CapYtFeedOptions = {}): CapYtFeed {
             const campaign = await campaignRequest;
             if (campaign.ok && !pollSignal.aborted) {
               const epoch = Date.parse(campaign.value.asOf ?? '');
+              const accountEpoch = Date.parse(value.asOf ?? '');
               const total = campaign.value.ytTotal;
-              // 整点切换时账户缓存可能仍是上一期。即使余额为零也要核实，组内转账不能按旧资格计算。
+              // 账户落后时复查，包括零仓。全网落后时保留较新账户和错期警示，不能按旧整点回退。
               if (Number.isFinite(epoch) && epoch <= now() && total !== null
+                && (!Number.isFinite(accountEpoch) || accountEpoch <= epoch)
                 && !capAccountMatches(epoch, total, value.asOf, value.ytTotal)) {
                 const retry = await clients.fetchCapAccount(w.address, pollSignal, epoch).catch(() => null);
                 if (retry && retry.ytTotal !== null && capAccountMatches(epoch, total, retry.asOf, retry.ytTotal)) {

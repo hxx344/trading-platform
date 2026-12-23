@@ -678,6 +678,7 @@ export function createCapYtClients(options: CapYtClientsOptions = {}): CapYtClie
     const budgetSignal = anySignal(signal ? [signal] : [], rpcBudgetMs);
     let lastErr = '以太坊 RPC 不可用';
     let fallback: OnchainYtReadResult | undefined;
+    let partial: OnchainYtReadResult | undefined;
 
     for (const url of ordered) {
       if (budgetSignal.aborted) break;
@@ -730,8 +731,15 @@ export function createCapYtClients(options: CapYtClientsOptions = {}): CapYtClie
         const blockTimestamp = rawTs !== null && rawTs > 0n && rawTs <= BigInt(Math.floor(Number.MAX_SAFE_INTEGER / 1000))
           ? Number(rawTs) * 1_000
           : null;
-        const blockHash = anchor && anchor.number === blockNumber && anchor.at === blockTimestamp
-          && (await header(anchor.number))?.hash === anchor.hash ? anchor.hash : null;
+        if (anchor) {
+          const checked = await header(anchor.number);
+          if (anchor.number !== blockNumber || anchor.at !== blockTimestamp
+            || checked?.hash !== anchor.hash || checked.at !== anchor.at) {
+            // 复核失败的整份 Multicall 可能来自已失效分支，不能清空哈希后再作为普通余额使用。
+            throw new Error('余额区块复核失败');
+          }
+        }
+        const blockHash = anchor?.hash ?? null;
         const morphoRes = results[3]!;
         const rateAtTargetRes = results[4]!;
         let morphoCore: CapYtMorphoMarketInput | null = null;
@@ -804,9 +812,13 @@ export function createCapYtClients(options: CapYtClientsOptions = {}): CapYtClie
         rpcCooldownUntil.delete(url);
         const result = { endpointLabel: label, totalSupply, balances, blockNumber, blockTimestamp, blockHash, morphoCore, dumpWallets };
         if (!validAddrs.length) return result;
-        if (blockHash && (!fallback || (blockNumber !== null && blockNumber >= (fallback.blockNumber ?? 0)
-          && blockTimestamp !== null && blockTimestamp >= (fallback.blockTimestamp ?? 0) && totalSupply !== null
-          && validAddrs.every(addr => balances.get(addr) != null)))) return result;
+        // 规范块只能证明读取的分支，不能代替各子调用成功。缺项保留作最后降级，继续寻找完整快照。
+        if (blockNumber === null || blockTimestamp === null || blockTimestamp > now() || totalSupply === null
+          || validAddrs.some(addr => balances.get(addr) == null)) {
+          partial ??= result;
+          continue;
+        }
+        if (blockHash && blockNumber >= (fallback?.blockNumber ?? 0) && blockTimestamp >= (fallback?.blockTimestamp ?? 0)) return result;
         fallback ??= result;
       } catch (error) {
         if (signal?.aborted) {
@@ -816,7 +828,10 @@ export function createCapYtClients(options: CapYtClientsOptions = {}): CapYtClie
         lastErr = sanitizeCapYtError(error, `ETH RPC(${label}) 读取失败`);
       }
     }
-    if (fallback && !signal?.aborted) return fallback;
+    if (!signal?.aborted) {
+      if (fallback) return fallback;
+      if (partial) return partial;
+    }
     throw new Error(lastErr);
   }
 

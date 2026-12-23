@@ -418,13 +418,13 @@ export function createCapYtClients(options: CapYtClientsOptions = {}): CapYtClie
       const url = interestUrls[interestProvider]!;
       const maxBlocks = url === INTEREST_HISTORY_RPC ? 100 : 10_000;
       try {
-        const rpc = (limit: AbortSignal) => async (method: string, params: unknown[]) => {
-          limit.throwIfAborted();
+        const rpc = async (method: string, params: unknown[]) => {
+          budget.throwIfAborted();
           issue = method === 'eth_call' ? '历史汇率待核'
             : method === 'eth_getLogs' ? '历史日志待核'
             : method === 'eth_getBlockByNumber' ? '确认区块待核' : '回溯节点不可用';
           const raw = await fetchJson(fetcher, url, {
-            method: 'POST', label: 'YT 底息', signal: limit, maxBytes: MAX_RPC_LOG_BYTES, redirect: 'error',
+            method: 'POST', label: 'YT 底息', signal: budget, maxBytes: MAX_RPC_LOG_BYTES, redirect: 'error',
             logRangeErrors: method === 'eth_getLogs',
             timeoutMs: Math.min(2_500, rpcPerUrlTimeoutMs),
             body: JSON.stringify({ jsonrpc: '2.0', id: 1, method, params }),
@@ -435,7 +435,7 @@ export function createCapYtClients(options: CapYtClientsOptions = {}): CapYtClie
           }
           return raw.result;
         };
-        const result = await scanInterest(rpc(budget), addresses, head, headAt, headHash, budget, maxBlocks, group => {
+        const result = await scanInterest(rpc, addresses, head, headAt, headHash, budget, maxBlocks, group => {
           if (triedHistory) return null;
           triedHistory = true;
           // A slow index plus block header reads can consume the entire round. Reserve the next poll
@@ -445,13 +445,13 @@ export function createCapYtClients(options: CapYtClientsOptions = {}): CapYtClie
             return null;
           }
           directOnlyFor = group;
-          const limit = anySignal([budget], Math.min(3000, Math.floor(rpcBudgetMs / 2)));
+          // The next poll can scan directly. Let receipts and historical rates use this poll's remaining time.
           return {
-            signal: limit, rpc: rpc(limit),
+            signal: budget, rpc,
             get: (endpoint: string) => {
-              limit.throwIfAborted();
+              budget.throwIfAborted();
               return fetchJson(fetcher, endpoint, {
-                label: 'YT 交易历史', redirect: 'error', signal: limit, timeoutMs: Math.min(httpTimeoutMs, 2500),
+                label: 'YT 交易历史', redirect: 'error', signal: budget, timeoutMs: Math.min(httpTimeoutMs, 2500),
                 maxBytes: MAX_RPC_LOG_BYTES,
               });
             },

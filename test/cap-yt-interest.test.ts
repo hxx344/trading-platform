@@ -366,7 +366,7 @@ test('10 万 CAP 的实际开仓价格保留交易所精度，配对金额最后
   assert.equal(buildCapYtSnapshot({ ...base, autoHedges: hedges, manualHedges: [] }).settlement?.matchedValueUsd, 9783.55);
 });
 
-function indexedHistory(mode = 'ok') {
+function indexedHistory(mode = 'ok', advance?: () => void) {
   const { rpc, state } = mockChain();
   state.finalized = 1500;
   const history: string[] = [], ranges: number[][] = [];
@@ -401,7 +401,10 @@ function indexedHistory(mode = 'ok') {
       if (url.hostname === 'api.routescan.io') {
         assert.ok(!endpoint.includes(a.slice(2)) && !endpoint.includes(b.slice(2)));
         const action = url.searchParams.get('action');
-        if (action === 'eth_blockNumber') return Response.json({ result: hex(1496) });
+        if (action === 'eth_blockNumber') {
+          advance?.();
+          return Response.json({ result: hex(1496) });
+        }
         if (action === 'eth_getBlockByNumber') return Response.json({ result: {
           number: hex(1400), hash: word(mode === 'fork' ? 1401 : 1400), timestamp: hex(blockAt(1400) / 1000),
         } });
@@ -415,6 +418,7 @@ function indexedHistory(mode = 'ok') {
       const reply = (result: unknown) => Response.json({ jsonrpc: '2.0', id: 1, result });
       if (method === 'eth_getTransactionReceipt') {
         receipts++;
+        advance?.();
         assert.deepEqual(params, [hash]);
         return reply({ status: mode === 'revert' ? '0x0' : '0x1', transactionHash: mode === 'tx' ? word(456) : hash,
           blockNumber: hex(1000), blockHash: word(mode === 'badBlock' ? 1001 : 1000),
@@ -425,6 +429,7 @@ function indexedHistory(mode = 'ok') {
         ranges.push([lo, hi]);
         return reply(all.filter(x => Number(x.blockNumber) >= lo && Number(x.blockNumber) <= hi));
       }
+      if (method === 'eth_call' && !ranges.length) advance?.();
       if (mode === 'rate' && method === 'eth_call' && !ranges.length) return reply('0x');
       return reply(await rpc(method, params));
     },
@@ -461,6 +466,24 @@ test('Pendle 索引、回执或历史汇率异常不提交前缀，自动回到�
     assert.equal(result.amounts!.get(b), 2.2, mode);
     assert.ok(!JSON.stringify(result).includes(a));
   }
+});
+
+test('索引与回执已过 3 秒仍可核完汇率，整轮到 6 秒则保留最早缺口给下轮', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const within = indexedHistory('ok', () => t.mock.timers.tick(1500));
+  const result = await within.read();
+  assert.equal(result.source, 'pendle');
+  assert.equal(result.amounts!.get(a), 14.6);
+  assert.deepEqual(within.ranges, [[1401, 1500]]);
+
+  const slow = indexedHistory('ok', () => t.mock.timers.tick(2100));
+  await assert.rejects(slow.read(), InterestUnavailable);
+  assert.deepEqual(slow.ranges, []);
+  const next = await slow.read();
+  assert.equal(next.source, 'blocks');
+  assert.equal(next.amounts!.get(a), 14.6);
+  assert.equal(slow.receipts(), 1);
+  assert.deepEqual(slow.ranges, [[1000, 1500]]);
 });
 
 test('慢索引耗尽首轮剩余时间后，同组下一轮保留完整预算给区块扫描，换组立即再试索引', async () => {

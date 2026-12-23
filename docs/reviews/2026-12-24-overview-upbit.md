@@ -7,6 +7,10 @@ R2，Windows 原生。独立只读首审 `402819d9..bcda97e9`，修复差异 `bc
 - [总览](../global-risk.md)涉及 `src/service/{domain-assembly,cockpit-wiring,global-risk}.ts`、共用的 `src/crossex/entry-identity.ts`、合约价差与 CrossEx 页面导入路径和 `OverviewPage.tsx`。行情与账户读取限于本地快照，账户只提供价格，归属以账本为准。公共监控停用、无匹配合约或缺少新鲜换算时仍给出缺价提示。
 - [Cap YT](../cap-yt.md)涉及 `src/cap-yt/{clients,feed,model,dump-model}.ts`、`cap-yt-form.ts`、`CapYtDumpPanel.tsx`。核对盘口、成交、汇率、全球参考价和告警依赖。接口拒绝、格式异常等整体读取失败沿用原有冷却，未以请求完成时间延长有效期。
 
+## 主线同步
+
+同步 Cap YT 退出评估至 `ec13e59c` 后，交付代码区间为 `ec13e59c..07f90b3f`。原首审、修复、测试提交依次对应 `e8bbc056`、`2ceba233` 和 `07f90b3f`。`git range-diff` 确认补丁一致。共用文件仅有不重叠的改动，重跑 `pnpm check`、`pnpm build:web`、Cap YT 相关测试 77 项和 Playwright 主页面及退出评估两项，全部通过。总览与报价匹配复用原检查，保留已核实的回滚版本。
+
 ## 独立审查与处理
 
 | 等级 | 复现与处理 | 回归 |

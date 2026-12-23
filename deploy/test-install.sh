@@ -50,7 +50,7 @@ wait_install_batches() {
     unset 'batch_pids[i]' 'batch_logs[i]'
   done
 }
-if [[ $part == 6 || $part == 8 ]]; then
+if [[ $part == 5 || $part == 6 || $part == 8 ]]; then
   trap 'exit 129' HUP
   trap 'exit 130' INT
   trap 'exit 143' TERM
@@ -65,7 +65,7 @@ fast_gzip() {
 }
 # A step that a part run alone needs from an earlier part: its failure ends the run with the installer's output.
 prepare() { run "$@" || { printf '前置步骤失败：%s\n' "$*"; cat "$tmp/out"; exit 1; }; }
-# The venue account of the DEX checks in parts 4 and 5.
+# The venue account of the DEX checks in parts 4 and 9.
 dex_account=7654321
 dex_address=0x00000000000000000000000000000000000E0E0E
 copy_source_tree() {
@@ -425,6 +425,32 @@ assert_page_dirs() {
   grep -Fxq "PathExists=$TP_UPDATE_DIR/update-request.json" "$unit_dir/trading-platform-update.path"
   grep -Fq -- "--keys-file $TP_DEX_CONF_DIR/keys.env" "$unit_dir/trading-platform-dex.service"
 }
+# Keep each installation independent. The other four directories use the standard layout below the sandbox.
+test_custom_page_dir() {
+  local custom=$1 site="$tmp/site-$1"
+  mkdir -p "$site/etc" "$site/var/lib"
+  local -x TP_APP_DIR="$site/opt" TP_UNIT_FILE="$site/unit.service" TP_CONF_DIR="$site/etc/trading-platform" TP_DEX_CONF_DIR="$site/etc/trading-platform-dex"
+  local -x TP_DATA_DIR="$site/var/lib/trading-platform" TP_IMPORT_DIR="$site/var/lib/trading-platform-import" TP_UPDATE_DIR="$site/var/lib/trading-platform-update"
+  printf -v "$custom" '%s' "$site/custom"
+  prepare --package "$tmp/a"
+  page_release 'done'
+  assert_page_dirs
+  printf 'ok   单独指定 %s 时保留原安装目录和更新回执\n' "$custom"
+}
+# The five installations use only the two signed packages and the offline command
+# fixtures. Give each batch its own output, compile cache and page-update directories.
+custom_dir_batch() {
+  local source=$tmp tmp=$1 custom
+  shift
+  local -x TMPDIR="$tmp" NODE_COMPILE_CACHE="$tmp/node-compile-cache"
+  cp -R "$source/a" "$source/b" "$source/release-bin" "$tmp/"
+  for custom in "$@"; do test_custom_page_dir "$custom"; done
+}
+if [[ $part == 5 ]]; then
+  start_install_batch "$tmp/custom-a" custom_dir_batch TP_CONF_DIR TP_DATA_DIR TP_IMPORT_DIR
+  start_install_batch "$tmp/custom-b" custom_dir_batch TP_UPDATE_DIR TP_DEX_CONF_DIR
+fi
+
 read -r original_tag _ <"$first/VERSION"
 # The only pre-signature release. Use the exact published manifest and a dummy archive:
 # the trusted manifest reaches the archive check, a modified one must fail before that.
@@ -521,21 +547,13 @@ assert_page_dirs
 check '旧助手首次更新从已安装单元恢复全部自定义目录' '[[ $(readlink -f "$TP_APP_DIR/current") == "$second" ]]'
 prepare --package "$tmp/a"
 
-# Keep each installation independent. The other four directories use the standard layout below the sandbox.
-test_custom_page_dir() {
-  local custom=$1 site="$tmp/site-$1"
-  mkdir -p "$site/etc" "$site/var/lib"
-  local -x TP_APP_DIR="$site/opt" TP_UNIT_FILE="$site/unit.service" TP_CONF_DIR="$site/etc/trading-platform" TP_DEX_CONF_DIR="$site/etc/trading-platform-dex"
-  local -x TP_DATA_DIR="$site/var/lib/trading-platform" TP_IMPORT_DIR="$site/var/lib/trading-platform-import" TP_UPDATE_DIR="$site/var/lib/trading-platform-update"
-  printf -v "$custom" '%s' "$site/custom"
-  prepare --package "$tmp/a"
-  page_release 'done'
-  assert_page_dirs
-  printf 'ok   单独指定 %s 时保留原安装目录和更新回执\n' "$custom"
-}
-for custom in TP_CONF_DIR TP_DATA_DIR TP_IMPORT_DIR TP_UPDATE_DIR TP_DEX_CONF_DIR; do
-  test_custom_page_dir "$custom"
-done
+if [[ $part == all ]]; then
+  for custom in TP_CONF_DIR TP_DATA_DIR TP_IMPORT_DIR TP_UPDATE_DIR TP_DEX_CONF_DIR; do
+    test_custom_page_dir "$custom"
+  done
+else
+  wait_install_batches
+fi
 
 run --version 0.1.0 && status=0 || status=$?
 check '版本号格式校验' '[[ $status -ne 0 ]] && grep -q "须形如 v0.1.0" "$tmp/out"'

@@ -70,14 +70,14 @@ jobs:
           rm -rf "$out_dir"
           exit "$rc"
 
-  # Each part uses its own mktemp sandbox. Pair shorter parts on a runner after one setup/build.
+  # Each part uses its own mktemp sandbox. Group shorter parts on a runner after one setup/build.
   install:
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     strategy:
       fail-fast: false
       matrix:
-        part: ${{ fromJSON(inputs.install_full && '["all"]' || '["1+4","2+7","3+9","5","6","8"]') }}
+        part: ${{ fromJSON(inputs.install_full && '["all"]' || '["1+3+4","2+7+9","5","6","8"]') }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
@@ -277,14 +277,14 @@ jobs:
       - run: npm run build:web
       - &snapshot
         name: 读取本轮唯一分片快照
-        timeout-minutes: 2
+        timeout-minutes: 5
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           dest="$RUNNER_TEMP/ci-cache"
-          for i in {1..20}; do
+          for i in {1..60}; do
             if gh run download "$GITHUB_RUN_ID" -n ci-test-durations-snapshot -D "$dest"; then
-              jq -e 'type == "object" and length > 0' "$dest/test-durations-snapshot.json" >/dev/null
+              node scripts/check-test-snapshot.mjs "$dest/test-durations-snapshot.json"
               exit 0
             fi
             sleep 2
@@ -293,6 +293,8 @@ jobs:
           exit 1
       - run: npm test
         env:
+          # The disposable VM's memory-backed scratch space for temporary SQLite fixtures.
+          TMPDIR: /dev/shm
           TEST_SHARD: ${{ matrix.shard }}/5
           TP_TEST_CONCURRENCY: '6'
           NODE_COMPILE_CACHE: ${{ runner.temp }}/node-compile-cache
@@ -306,7 +308,7 @@ jobs:
           retention-days: 1
           if-no-files-found: ignore
 
-  # Headless Chrome acceptance runs in 4 balanced shards at concurrency=3 using the same immutable duration snapshot.
+  # Headless Chrome acceptance runs in 5 balanced shards at concurrency=3 using the same immutable duration snapshot.
   web-browser:
     name: web-browser (${{ matrix.shard }})
     permissions:
@@ -317,7 +319,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        shard: [1, 2, 3, 4]
+        shard: [1, 2, 3, 4, 5]
     steps:
       # Cold reads of the runner's browser binary take several seconds. Overlap the mandatory
       # version check with checkout/setup, keeping every descriptor outside the checkout.
@@ -339,7 +341,7 @@ jobs:
       - id: browser
         name: 前端组件交错、注销恢复与生产首屏预算（替身 Chrome）
         env:
-          BROWSER_SHARD: ${{ matrix.shard }}/4
+          BROWSER_SHARD: ${{ matrix.shard }}/5
           TP_BROWSER_CONCURRENCY: '3'
           NODE_COMPILE_CACHE: ${{ runner.temp }}/node-compile-cache
           TP_WEB_BASELINE_REPORT: ${{ runner.temp }}/web-loading-baseline.json

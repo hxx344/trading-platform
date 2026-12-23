@@ -108,7 +108,7 @@ test('CI 工作流静态防退化守卫：无注入、无默认重型触发、�
   const installBlock = /\n  install:[\s\S]*?(?=\n  platform-plan:)/.exec(ci)?.[0] ?? '';
   const groups: string[] = JSON.parse(/inputs\.install_full && '\["all"\]' \|\| '(\[.*?\])'/.exec(installBlock)?.[1] ?? '[]');
   assert.deepEqual(groups.flatMap(g => g.split('+')).sort(), ['1', '2', '3', '4', '5', '6', '7', '8', '9']);
-  assert.ok(groups.every(g => g.split('+').length <= 2));
+  assert.ok(groups.every(g => g.split('+').length <= 3));
   assert.ok(groups.includes('6') && groups.includes('8'), '吊销沙箱和 MEV 各占一组');
   assert.doesNotMatch(ci, /(?:install|test)-xyz-lab\.sh/, '独立原型安装由自己的仓库验收');
   assert.match(installBlock, /matrix\.part == 'all'\s+run: bash deploy\/test-install\.sh\s/);
@@ -124,7 +124,9 @@ test('CI 工作流静态防退化守卫：无注入、无默认重型触发、�
   const watchBlock = /\n  watch:[\s\S]*?(?=\n  durations:)/.exec(ci)?.[0] ?? '';
   const watchSlots = (/scenario:\s*\[([^\]]+)\]/.exec(watchBlock)?.[1] ?? '').split(',').filter(s => s.trim()).length || 1;
   assert.equal(testShards, 5);
-  assert.equal(browserShards, 4);
+  assert.equal(browserShards, 5);
+  assert.match(browserBlock, /TP_BROWSER_CONCURRENCY: '3'/);
+  assert.match(testBlock, /node scripts\/check-test-snapshot\.mjs "\$dest\/test-durations-snapshot\.json"\s+exit 0/);
   assert.equal(watchSlots, 2);
   const release = rootFile('.github/workflows/release.yml').split('\njobs:')[1];
   const releaseJobs = [...release.matchAll(/^  ([\w-]+):\s*$/gm)].map(m => m[1]);
@@ -190,9 +192,28 @@ test('CI 工作流静态防退化守卫：无注入、无默认重型触发、�
   const unitFiles = discoverFiles(rootDir, TEST_UNIT_PATTERNS);
   const browserFiles = discoverFiles(rootDir, BROWSER_PATTERNS);
   const drift = analyzeStaticDrift({ staticMap: staticDurations, liveMap: staticDurations, unitFiles, browserFiles, shardCount: testShards });
+  for (const weights of [staticDurations, {}, { ...staticDurations, [unitFiles[0]]: 0, [browserFiles[0]]: 99999 }]) {
+    const units: string[][] = Array.from({ length: testShards }, (_, i) => shardFiles(unitFiles, weights, i + 1, testShards));
+    const pages: string[][] = Array.from({ length: browserShards }, (_, i) => shardBrowserFiles(browserFiles, weights, i + 1, browserShards, 3));
+    assert.deepEqual(units.flat().sort(), unitFiles);
+    assert.deepEqual(pages.flat().sort(), browserFiles);
+  }
   assert.equal(drift.staleCount, 0, `scripts/test-durations.json 不应包含已删除文件（${drift.staleCount} 个）`);
   assert.ok(drift.missingUnitCount / unitFiles.length <= 0.15,
     `scripts/test-durations.json 缺失过多测试文件（${drift.missingUnitCount}/${unitFiles.length}），请运行 node scripts/ci-perf-audit.mjs --sync-durations`);
+});
+
+test('分片快照拒绝空表、坏权重、非对象、截断或多份 JSON', async () => {
+  using dir = mkdtempDisposableSync(join(tmpdir(), 'tp-ci-snapshot-'));
+  const file = join(dir.path, 'snapshot.json');
+  const verify = (data: string) => {
+    writeFileSync(file, data);
+    return promisify(execFile)(process.execPath, [join(rootDir, 'scripts/check-test-snapshot.mjs'), file]);
+  };
+  for (const bad of ['{}', 'null', '[1]', '{"x":-1}', '{"x":"1"}', '{"x":1e999}', '{"x":1,"y":null}', '{"x":', '{"x":1}{"x":2}']) {
+    await assert.rejects(verify(bad), { code: 1 });
+  }
+  await verify('{"x":0,"y":123.4}');
 });
 
 test('安装分组按部分限时并保留日志，CI 自动重跑只处理同仓库首次失败，发布只在主线重跑通过后补跑', () => {
@@ -374,9 +395,6 @@ test('分片合并、浏览器 3 分片最长优先排序与动态 EWMA 耗时�
   const browserShards = [1, 2, 3].map(i => shardBrowserFiles(browserAll, bWeights, i, 3));
   assert.deepEqual(browserShards.flat().sort(), browserAll);
   assert.deepEqual(browserShards.map(shard => shard[0]), orderBrowserFiles(browserAll, bWeights).slice(0, 3));
-  const browserFiles = discoverFiles(rootDir, BROWSER_PATTERNS);
-  const measured = JSON.parse(rootFile('scripts/test-durations.json'));
-  assert.deepEqual([1, 2, 3].flatMap(i => shardBrowserFiles(browserFiles, measured, i, 3)).sort(), browserFiles);
 
   const ewma = mergeTimingsEwma({
     staticMap: { 'test/a.test.ts': 1000, 'test/deleted.test.ts': 500 },

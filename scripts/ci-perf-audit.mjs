@@ -712,7 +712,7 @@ async function runMergeTimings(opts) {
   const unitFiles = discoverFiles(cwd, UNIT_PATTERNS);
   const browserFiles = discoverFiles(cwd, BROWSER_PATTERNS);
   const result = mergeTimingsEwma({ staticMap, liveMap, observations, existingFiles: [...unitFiles, ...browserFiles], alpha });
-  const drift = analyzeStaticDrift({ staticMap, liveMap: result.merged, unitFiles, browserFiles, shardCount: 5 });
+  const drift = analyzeStaticDrift({ staticMap, liveMap: result.merged, unitFiles, browserFiles });
   mkdirSync(dirname(outPath), { recursive: true });
   writeFileSync(outPath, JSON.stringify(result.merged, null, 2) + '\n');
   if (opts['drift-out']) {
@@ -757,7 +757,6 @@ async function runAudit(opts) {
       liveMap,
       unitFiles: discoverFiles(cwd, UNIT_PATTERNS),
       browserFiles: discoverFiles(cwd, BROWSER_PATTERNS),
-      shardCount: 5,
     });
   }
 

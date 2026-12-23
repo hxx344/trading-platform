@@ -47,7 +47,7 @@
 
 ## 首次打开与切页（v0.73.0，R2）
 
-离线浏览器验收使用生产页面包和临时 HTTP 服务。先运行 `pnpm build:web`，再运行 `pnpm test:web-browser`。使用本机 Chrome，或用 `CHROME_PATH` 指定可执行文件。CI 独立的 `web-browser` 任务分 4 片、每片 3 并发按最长优先运行这些用例，输出每个交互场景和名为 `web-loading-baseline` 的首屏 JSON。单独在本地保存同样的报告可设置 `TP_WEB_BASELINE_REPORT` 为输出文件路径。
+离线浏览器验收使用生产页面包和临时 HTTP 服务。先运行 `pnpm build:web`，再运行 `pnpm test:web-browser`。使用本机 Chrome，或用 `CHROME_PATH` 指定可执行文件。CI 独立的 `web-browser` 任务分 5 片、每片 3 并发按最长优先运行这些用例，输出每个交互场景和名为 `web-loading-baseline` 的首屏 JSON。单独在本地保存同样的报告可设置 `TP_WEB_BASELINE_REPORT` 为输出文件路径。
 
 **浏览器验收调度（2026-12-16，R2，回滚版本 v0.287.0）**
 

@@ -1056,7 +1056,7 @@ test('capYtHttp 告警三路由端到端：只读令牌 403、会话读写、409
         view: opts => feed.view(opts),
         history: (range, sig) => feed.history(range, sig),
         refresh: sig => feed.refreshNow(sig),
-        saveCostBasis: (walletId, costUsd) => feed.saveCostBasis(walletId, costUsd),
+        saveCostBasis: feed.saveCostBasis,
         saveManualHedge: input => feed.saveManualHedge(input),
         deleteManualHedge: id => feed.deleteManualHedge(id),
         alertsView: () => feed.alertsView(),

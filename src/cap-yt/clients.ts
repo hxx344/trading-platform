@@ -5,6 +5,7 @@
 // - $CAP 实时价格与多所资金费率优先复用平台 monitor.perpetual.liveQuotes()，缺失时并发回退公开接口；
 // - 遵循 L206（统一 anySignal）与 L208（BigInt 精度缩放）；全部错误文本剥离 42 位以太坊地址。
 import { anySignal } from '../any-signal.mjs';
+import { createInterestScanner, type InterestScan } from './interest.ts';
 import {
   ABI_SELECTORS,
   borrowRatePerSecondToApy,
@@ -157,6 +158,7 @@ export interface CapPriceFundingResult {
 }
 
 export interface CapYtClients {
+  fetchInterest?(addresses: readonly string[], head: number, headAt: number, signal?: AbortSignal): Promise<InterestScan>;
   fetchOnchainYt(addresses: readonly string[], signal?: AbortSignal): Promise<OnchainYtReadResult>;
   fetchCapCampaign(signal?: AbortSignal): Promise<CapYtCampaignInput>;
   fetchCapAccount(address: string, signal?: AbortSignal): Promise<CapAccountApiResult>;
@@ -386,6 +388,31 @@ export function createCapYtClients(options: CapYtClientsOptions = {}): CapYtClie
   const rpcCooldownUntil = new Map<string, number>();
   const logCooldownUntil = new Map<string, number>();
   const oiCooldownUntil = new Map<string, number>();
+  const scanInterest = createInterestScanner();
+  let interestProvider = 0;
+  async function fetchInterest(addresses: readonly string[], head: number, headAt: number, signal?: AbortSignal): Promise<InterestScan> {
+    const budget = anySignal(signal ? [signal] : [], Math.min(6_000, rpcBudgetMs));
+    for (let i = 0; i < resolvedRpc.urls.length && !budget.aborted; i++) {
+      const url = resolvedRpc.urls[interestProvider]!;
+      try {
+        return await scanInterest(async (method, params) => {
+          const raw = await fetchJson(fetcher, url, {
+            method: 'POST', label: 'YT 底息', signal: budget, maxBytes: MAX_RPC_LOG_BYTES,
+            timeoutMs: Math.min(2_500, rpcPerUrlTimeoutMs),
+            body: JSON.stringify({ jsonrpc: '2.0', id: 1, method, params }),
+          });
+          if (!isRecord(raw) || raw.error || raw.id !== 1 || raw.jsonrpc !== '2.0') {
+            const msg = isRecord(raw) && isRecord(raw.error) ? String(raw.error.message ?? '') : '';
+            throw new Error(isLogChunkLimitMessage(msg) ? 'block range' : '底息 RPC 异常');
+          }
+          return raw.result;
+        }, addresses, head, headAt, budget);
+      } catch {
+        interestProvider = (interestProvider + 1) % resolvedRpc.urls.length;
+      }
+    }
+    throw new Error('未能核清底息历史或领取时汇率');
+  }
   let upbitCooldownUntil = 0;
   let gateContractCache: { quantoMultiplier: number; fundingIntervalSec: number | null; fetchedAt: number } | null = null;
   const morphoRest = createMorphoRestClient({
@@ -1758,6 +1785,7 @@ export function createCapYtClients(options: CapYtClientsOptions = {}): CapYtClie
 
   return {
     fetchOnchainYt,
+    fetchInterest,
     fetchCapCampaign,
     fetchCapAccount,
     fetchCapTimeseries,

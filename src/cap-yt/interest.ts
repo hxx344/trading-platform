@@ -1,0 +1,152 @@
+import { createHash } from 'node:crypto';
+import { CAP_YT_CAMPAIGN, CAP_YT_CONTRACTS } from './contracts.ts';
+
+// IPYieldToken.RedeemInterest(address indexed user, uint256 interestOut)
+export const REDEEM_INTEREST_TOPIC = '0x83a945bd12c713615b59a6e48a3467c05d1a7442350600d6f7fce6af9f7190e9';
+const EXCHANGE_RATE = '0x3ba0b9a9';
+const ONE = 10n ** 18n;
+const WORD = /^0x[0-9a-f]{64}$/i;
+const hex = (n: number) => '0x' + n.toString(16);
+const record = (value: unknown): value is Record<string, unknown> => !!value && typeof value === 'object';
+
+export interface InterestScan {
+  through: number;
+  head: number;
+  /** Only a complete scan can report zero. Never serialize this address-keyed map. */
+  amounts: ReadonlyMap<string, number> | null;
+}
+
+type Rpc = (method: string, params: unknown[]) => Promise<unknown>;
+type Block = { number: number; hash: string; at: number };
+
+function uint(value: unknown): number {
+  if (typeof value !== 'string' || !/^0x[0-9a-f]+$/i.test(value) || !Number.isSafeInteger(Number(value))) {
+    throw new Error('底息区块或日志序号无效');
+  }
+  return Number(value);
+}
+
+async function block(rpc: Rpc, height: number): Promise<Block> {
+  const row = await rpc('eth_getBlockByNumber', [hex(height), false]);
+  if (!record(row) || uint(row.number) !== height || typeof row.hash !== 'string' || !WORD.test(row.hash)) {
+    throw new Error('底息区块不可用');
+  }
+  const at = uint(row.timestamp) * 1000;
+  if (!Number.isSafeInteger(at) || at <= 0) throw new Error('底息区块时间无效');
+  return { number: height, hash: row.hash.toLowerCase(), at };
+}
+
+class SplitRange extends Error {}
+
+async function readRange(rpc: Rpc, from: number, end: Block, owners: ReadonlyMap<string, string>) {
+  const logs = await rpc('eth_getLogs', [{
+    address: CAP_YT_CONTRACTS.yt, topics: [REDEEM_INTEREST_TOPIC],
+    fromBlock: hex(from), toBlock: hex(end.number),
+  }]);
+  if (!Array.isArray(logs)) throw new Error('底息历史响应异常');
+  if (logs.length >= 1000) throw new SplitRange();
+  const seen = new Map<string, string>();
+  const claims = new Map<number, { hash: string; totals: Map<string, bigint> }>();
+  for (const row of logs) {
+    if (!record(row) || row.removed !== false || typeof row.address !== 'string'
+      || row.address.toLowerCase() !== CAP_YT_CONTRACTS.yt || !Array.isArray(row.topics)
+      || row.topics.length !== 2 || row.topics[0] !== REDEEM_INTEREST_TOPIC
+      || typeof row.topics[1] !== 'string' || !/^0x0{24}[a-f0-9]{40}$/i.test(row.topics[1])
+      || typeof row.blockHash !== 'string' || !WORD.test(row.blockHash)
+      || typeof row.transactionHash !== 'string' || !WORD.test(row.transactionHash)
+      || typeof row.data !== 'string' || !WORD.test(row.data)) throw new Error('底息日志不完整');
+    const height = uint(row.blockNumber);
+    if (height < from || height > end.number) throw new Error('底息日志越界');
+    const key = height + '/' + uint(row.logIndex);
+    const hash = row.blockHash.toLowerCase();
+    const fingerprint = hash + row.transactionHash + row.topics[1] + row.data;
+    if (seen.get(key) === fingerprint) continue;
+    if (seen.has(key)) throw new Error('底息日志冲突');
+    seen.set(key, fingerprint);
+    const addr = owners.get(row.topics[1].toLowerCase());
+    if (!addr || BigInt(row.data) === 0n) continue;
+    const entry = claims.get(height) ?? { hash, totals: new Map<string, bigint>() };
+    if (entry.hash !== hash) throw new Error('底息区块冲突');
+    entry.totals.set(addr, (entry.totals.get(addr) ?? 0n) + BigInt(row.data));
+    claims.set(height, entry);
+  }
+  if (claims.size > 4) throw new SplitRange();
+  const amounts = new Map<string, bigint>();
+  await Promise.all([...claims].map(async ([height, claim]) => {
+    const eventBlock = height === end.number ? end : await block(rpc, height);
+    if (claim.hash !== eventBlock.hash || eventBlock.at > end.at) throw new Error('底息区块已变化');
+    if (eventBlock.at < CAP_YT_CAMPAIGN.startMs) return;
+    // interestOut is net SY. Do not deduct the Pendle fee a second time or use today's rate.
+    const rate = await rpc('eth_call', [{ to: CAP_YT_CONTRACTS.sy, data: EXCHANGE_RATE }, hex(height)]);
+    if (typeof rate !== 'string' || !WORD.test(rate) || BigInt(rate) === 0n) throw new Error('底息历史汇率不可用');
+    for (const [addr, sy] of claim.totals) {
+      amounts.set(addr, (amounts.get(addr) ?? 0n) + sy * BigInt(rate) / ONE);
+    }
+  }));
+  return amounts;
+}
+
+/** 单飞采集器私有的内存游标。只有整段日志和历史汇率都核清才提交该段。 */
+export function createInterestScanner() {
+  let group = '';
+  let cursor: Block | null = null;
+  let span = 10_000;
+  const totals = new Map<string, bigint>();
+  return async (rpc: Rpc, addresses: readonly string[], head: number, headAt: number, signal: AbortSignal): Promise<InterestScan> => {
+    if (!addresses.length || new Set(addresses).size !== addresses.length || addresses.some(a => !/^0x[a-f0-9]{40}$/.test(a))) {
+      throw new Error('底息钱包无效');
+    }
+    // 跨轮只保留集合摘要和排序后的序号，不缓存钱包明文。
+    const ordered = [...addresses].sort();
+    const key = createHash('sha256').update(ordered.join(',')).digest('hex');
+    if (key !== group) {
+      group = key;
+      totals.clear();
+      cursor = null;
+    }
+    if (await rpc('eth_chainId', []) !== '0x1' || !Number.isSafeInteger(head) || head <= 0
+      || !Number.isSafeInteger(headAt) || headAt < CAP_YT_CAMPAIGN.startMs) throw new Error('底息链头无效');
+    const tip = await block(rpc, head);
+    if (tip.at !== headAt || (cursor && cursor.number > head)) throw new Error('底息链头不一致');
+    if (cursor && (await block(rpc, cursor.number)).hash !== cursor.hash) {
+      // A reorg invalidates all later results, including previously empty ranges.
+      totals.clear();
+      cursor = null;
+    }
+    if (!cursor) {
+      // 主网每个 12 秒时隙最多 1 块。验证下界确实早于活动，遗漏时隙不会截去起点。
+      const before = head - Math.ceil((headAt - CAP_YT_CAMPAIGN.startMs) / 12_000) - 1;
+      const start = await block(rpc, Math.max(0, before));
+      if (start.at >= CAP_YT_CAMPAIGN.startMs) throw new Error('底息历史起点未核清');
+      cursor = start;
+    }
+    const owners = new Map(ordered.map((a, i) => ['0x' + a.slice(2).padStart(64, '0'), String(i)]));
+    for (let step = 0; step < 6 && cursor.number < head; step++) {
+      signal.throwIfAborted();
+      const from = cursor.number + 1;
+      const to = Math.min(head, from + span - 1);
+      const end = to === head ? tip : await block(rpc, to);
+      if (end.at <= cursor.at || end.at > tip.at) throw new Error('底息区块顺序异常');
+      let delta: Map<string, bigint>;
+      try {
+        delta = await readRange(rpc, from, end, owners);
+      } catch (error) {
+        if (from === to || !(error instanceof SplitRange || (error instanceof Error && /range|too many results|limit exceeded|413|response_limit/i.test(error.message)))) throw error;
+        span = Math.ceil((to - from + 1) / 2);
+        continue;
+      }
+      // 切换供应商或扫描期间发生重组时，不能将新分支的区间接到旧余额之后。
+      const [previous, current] = await Promise.all([block(rpc, cursor.number), block(rpc, to)]);
+      if (previous.hash !== cursor.hash || current.hash !== end.hash) throw new Error('底息回溯期间区块变化');
+      signal.throwIfAborted();
+      for (const [addr, amount] of delta) totals.set(addr, (totals.get(addr) ?? 0n) + amount);
+      cursor = end;
+    }
+    return {
+      through: cursor.number, head,
+      amounts: cursor.number === head
+        ? new Map(ordered.map((a, i) => [a, Number(totals.get(String(i)) ?? 0n) / 1e18]))
+        : null,
+    };
+  };
+}

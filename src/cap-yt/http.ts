@@ -14,7 +14,7 @@ export interface CapYtViews {
   overviewStatus?(): { stale: boolean; storage: { degraded: boolean; error: string | null }; wallets: readonly { walletId: string }[] };
   history(range: CapYtHistoryRange, signal?: AbortSignal, options?: { noFetch?: boolean }): Promise<CapYtHistoryView>;
   refresh(signal?: AbortSignal): Promise<CapYtRefreshResult>;
-  saveCostBasis(walletId: string, costUsd: number | null): CapYtSnapshotView;
+  saveCostBasis(walletId: string, costUsd: number | null | undefined, claimedYieldOverrideUsd?: number | null): CapYtSnapshotView;
   saveManualHedge(input: { id?: string; venue: string; qty: number; entryPriceUsd: number | null; note: string }): CapYtSnapshotView;
   deleteManualHedge(id: string): CapYtSnapshotView;
   alertsView?: () => CapYtAlertsView;
@@ -32,18 +32,22 @@ function requireSession(request: ModuleRequest): void {
   }
 }
 
-function parseCostBasisBody(raw: unknown): { walletId: string; costUsd: number | null } {
-  const body = exactKeys(raw, ['walletId', 'costUsd']);
+function parseCostBasisBody(raw: unknown) {
+  const body = exactKeys(raw, ['walletId'], ['costUsd', 'claimedYieldOverrideUsd']);
   if (typeof body.walletId !== 'string' || !UUID_RE.test(body.walletId)) {
     throw new ContractError(400, 'invalid_input', 'walletId 须为有效的资产钱包编号');
   }
-  if (body.costUsd === null) {
-    return { walletId: body.walletId, costUsd: null };
+  if (body.costUsd === undefined && body.claimedYieldOverrideUsd === undefined) {
+    throw new ContractError(400, 'invalid_input', '请填写投入成本或已领底息');
   }
-  if (typeof body.costUsd !== 'number' || !Number.isFinite(body.costUsd) || body.costUsd < 0 || body.costUsd > 1e9) {
-    throw new ContractError(400, 'invalid_input', '投入成本须为 0 至 10 亿之间的有限数值或 null');
+  function amount(v: unknown) {
+    if (v === null || v === undefined) return v;
+    if (typeof v !== 'number' || !Number.isFinite(v) || v < 0 || v > 1e9) {
+      throw new ContractError(400, 'invalid_input', '成本与底息须为 0 至 10 亿之间的有限数值或 null');
+    }
+    return Math.round(v * 100) / 100;
   }
-  return { walletId: body.walletId, costUsd: Math.round(body.costUsd * 100) / 100 };
+  return { walletId: body.walletId, costUsd: amount(body.costUsd), claimedYieldOverrideUsd: amount(body.claimedYieldOverrideUsd) };
 }
 
 function parseSaveHedgeBody(raw: unknown): { id?: string; venue: string; qty: number; entryPriceUsd: number | null; note: string } {
@@ -185,7 +189,7 @@ export function capYtHttp(views: CapYtViews | undefined): ModuleHttp {
           requireSession(request);
           if (!views) return missing();
           const parsed = parseCostBasisBody(await request.readJson());
-          return handleStorageWrite(() => views.saveCostBasis(parsed.walletId, parsed.costUsd));
+          return handleStorageWrite(() => views.saveCostBasis(parsed.walletId, parsed.costUsd, parsed.claimedYieldOverrideUsd));
         },
       },
       {

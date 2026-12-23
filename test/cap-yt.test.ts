@@ -479,9 +479,26 @@ test('createCapYtStore 持久化、30 条上限、5 分钟分桶与损坏路径�
     try {
       assert.equal(store.status().degraded, false);
       store.saveCostBasis(W1_ID, 38_000, 1_000);
-      assert.equal(store.listCostBasis().get(W1_ID), 38_000);
+      assert.equal(store.listCostBasis()?.get(W1_ID)?.costUsd, 38_000);
       store.saveCostBasis(W1_ID, null, 2_000);
-      assert.equal(store.listCostBasis().has(W1_ID), false);
+      assert.equal(store.listCostBasis()?.has(W1_ID), false);
+      store.saveCostBasis(W1_ID, 32_000, 3_000, 100);
+      store.saveCostBasis(W1_ID, 35_000, 4_000);
+      assert.deepEqual(store.listCostBasis()?.get(W1_ID), { costUsd: 35_000, claimedYieldOverrideUsd: 100 });
+      store.saveCostBasis(W1_ID, undefined, 5_000, 0);
+      store.saveCostBasis(W2_ID, null, 5_000, 200);
+      const second = createCapYtStore({ dir });
+      try {
+        assert.deepEqual(second.listCostBasis()?.get(W1_ID), { costUsd: 35_000, claimedYieldOverrideUsd: 0 });
+        assert.deepEqual(second.listCostBasis()?.get(W2_ID), { costUsd: null, claimedYieldOverrideUsd: 200 });
+      } finally { second.close(); }
+      const db = new DatabaseSync(join(dir, 'cap-yt.sqlite'));
+      try {
+        db.exec(`CREATE TRIGGER fail_claim BEFORE INSERT ON cap_yt_claim_overrides BEGIN SELECT RAISE(ABORT, 'mock'); END`);
+        assert.throws(() => store.saveCostBasis(W1_ID, 99, 6_000, 888), /mock/);
+        assert.equal(store.listCostBasis()?.get(W1_ID)?.costUsd, 35_000, '补录失败整笔回滚');
+        db.exec('DROP TRIGGER fail_claim');
+      } finally { db.close(); }
 
       const ids: string[] = [];
       for (let i = 0; i < CAP_YT_MAX_MANUAL_HEDGES; i++) {
@@ -738,7 +755,7 @@ test('capYtHttp 安全边界：GET 仅 portfolio 令牌脱敏可读（0 外网�
         view: opts => feed.view(opts),
         history: (range, sig, opts) => feed.history(range, sig, opts),
         refresh: sig => feed.refreshNow(sig),
-        saveCostBasis: (walletId, costUsd) => feed.saveCostBasis(walletId, costUsd),
+        saveCostBasis: feed.saveCostBasis,
         saveManualHedge: input => feed.saveManualHedge(input),
         deleteManualHedge: id => feed.deleteManualHedge(id),
         alertsView: () => feed.alertsView(),
@@ -821,6 +838,18 @@ test('capYtHttp 安全边界：GET 仅 portfolio 令牌脱敏可读（0 外网�
       const costOk = await fetch(base + '/api/cap-yt/cost-basis', { method: 'POST', headers, body: JSON.stringify({ walletId: W1_ID, costUsd: 4_500 }) });
       assert.equal(costOk.status, 200);
       assert.equal((await costOk.json() as { position: { totalCostUsd: number } }).position.totalCostUsd, 4_500);
+      const saveBasis = (body: object) => fetch(base + '/api/cap-yt/cost-basis', {
+        method: 'POST', headers, body: JSON.stringify({ walletId: W1_ID, ...body }),
+      });
+      for (const value of [-1, '5', {}, 1e9 + 1]) assert.equal((await saveBasis({ claimedYieldOverrideUsd: value })).status, 400);
+      assert.equal((await saveBasis({})).status, 400);
+      assert.equal((await saveBasis({ claimedYieldOverrideUsd: 500 })).status, 200);
+      const saved = await (await saveBasis({ costUsd: 4_800 })).json() as ReturnType<typeof feed.view>;
+      assert.equal(saved.wallets[0]!.claimedYieldUsd, 500);
+      assert.equal(saved.settlement?.netCostUsd, 4_300);
+      const cleared = await (await saveBasis({ claimedYieldOverrideUsd: null })).json() as ReturnType<typeof feed.view>;
+      assert.equal(cleared.wallets[0]!.claimedYieldUsd, null);
+      assert.equal(cleared.settlement?.netCostUsd, null);
 
       // 手动对冲含 42 位地址或四舍五入后归零的极小正数均被拒（P2-6）
       const badHedge = await fetch(base + '/api/cap-yt/hedges/save', {

@@ -24,11 +24,39 @@ import {
   parseCapYtHistory,
   parseCapYtSnapshot,
   parseCostBasisDraft,
+  parseWalletCostDraft,
   parseManualHedgeDraft,
   summarizeCapYtFundingOi,
   summarizeCapYtHealth,
   summarizeCapYtHedgePositions,
 } from '../src/cap-yt/cap-yt-form.ts';
+
+test('钱包成本与底息独立更新，0 覆盖，空白清除', () => {
+  assert.deepEqual(parseWalletCostDraft({ cost: '20' }), { ok: true, patch: { costUsd: 20 } });
+  assert.deepEqual(parseWalletCostDraft({ claimed: '0' }), { ok: true, patch: { claimedYieldOverrideUsd: 0 } });
+  assert.deepEqual(parseWalletCostDraft({ claimed: ' ' }), { ok: true, patch: { claimedYieldOverrideUsd: null } });
+  assert.equal(parseWalletCostDraft({ claimed: '-1' }).ok, false);
+  assert.equal(parseWalletCostDraft({ cost: 'NaN', claimed: '5' }).ok, false);
+});
+
+test('仅空单过期保留 CAP 成本，底息过期撤销收益与自动领取值，保留补录', () => {
+  const live = { ok: true, at: 1_000 };
+  const base = {
+    staleAfterMs: 180_000, sources: { price: live, positions: live, rpc: live, cap: live, asset: live },
+    settlement: { netCostUsd: 100, lockedPnlUsd: 10, costPerCapUsd: 0.1 },
+    market: { capPriceUsd: 1 }, position: { netPnlUsd: 55 }, scenarios: [{ hedgedNetPnlUsd: 33 }], funding: [], hedge: { positions: [] },
+    wallets: [{ claimedYieldUsd: 5 }, { claimedYieldUsd: 8, claimedYieldOverrideUsd: 8 }],
+  };
+  assert.equal(capYtDisplayAt(base, 90_999).settlement.lockedPnlUsd, 10);
+  const expired = capYtDisplayAt(base, 91_000);
+  assert.equal(expired.settlement.lockedPnlUsd, null);
+  assert.equal(expired.settlement.costPerCapUsd, 0.1);
+  const rpc = capYtDisplayAt({ ...base, sources: { ...base.sources, rpc: { ok: false } } }, 2_000);
+  assert.equal(rpc.settlement, null);
+  assert.equal(rpc.position.netPnlUsd, null);
+  assert.equal(rpc.scenarios[0].hedgedNetPnlUsd, null);
+  assert.deepEqual(rpc.wallets.map(w => w.claimedYieldUsd), [null, 8]);
+});
 
 test('parseCapYtSnapshot 与 parseCapYtHistory 拒绝畸形输入并接受合法载荷', () => {
   assert.throws(() => parseCapYtSnapshot(null), /格式无效/);

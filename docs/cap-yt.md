@@ -44,9 +44,19 @@
   - 在目标全网合格 YT 规模 `S` 与奖励池 `poolCap`（`S >= 65M` 时为 `25M`，否则 `15M`）下，按已过去时间占比推算剩余奖励池 `remainingPool = max(0, poolCap - cumulativeCapAllocated)`（扩容情景以扩容后总池减已分配），单情景预计总奖励 `expectedTotalCap = accruedCap + remainingPool * (myYt / S)`。
 - **对冲与净盈亏**：
   - 自动匹配 `asset.positions({ wait: false })` 中基础标的精确为 `CAP` 的永续空单（`CAP`、`CAPUSDT`、`CAPUSDC`、`CAP-USD`、`CAP_USDT`、`CAP-PERP`，严格排除 `CAPTAIN`、`ICAP` 等误匹配），与 `cap-yt.sqlite` 手动对冲记录合并；
-  - 对冲覆盖率分别按「已累计 `$CAP`」与「当前规模预期总 `$CAP`」给出；加权空单均价按有入场价的空单数量加权；已锁定美元价值 = `hedgedCap * avgShortEntry`（若无均价则回退当前 `$CAP` 价格展示估值）。
+  - 对冲覆盖率分别按「已累计 `$CAP`」与「当前规模预期总 `$CAP`」给出。到期情景的 `hedge.lockedCapValueUsd` 是全部空单按各自入场价的估值，缺入场价的部分按现价估值。当前配对锁定盈亏由 `settlement` 独立核算。
 
-### 2.3 外部接口清单
+### 2.3 已领底息与当前锁定盈亏（2026-12-24，R2，回滚 v0.367.0）
+
+- 在「仓位与收益」首段用一组可换行的数字显示已配对盈亏、已累计 CAP 单位成本和全额回本差额。沿用现有快照、轮询与表单，不增加页面请求、图表或导航。桌面和手机都能查看金额来源与未计风险。
+- `src/cap-yt/{interest,clients,feed,model,store,http}.ts`、`src/service/cap-yt.ts`、`web/src/cap-yt/`、替身与测试。独立监控库仅新增按钱包编号保存累计底息覆盖值的表，不迁移旧表。旧版会忽略该表。保持会话权限、资产账本、对冲建议和交易流程不变。
+- 从活动起点按以太坊区块回溯本期 YT 的 [RedeemInterest](https://github.com/pendle-finance/pendle-core-v2-public/blob/main/contracts/core/YieldContracts/PendleYieldToken.sol)。[扣费后到账 SY](https://github.com/pendle-finance/pendle-core-v2-public/blob/main/contracts/core/YieldContracts/InterestManagerYT.sol) 乘领取块 SY 兑换率，[按 1e18 缩放](https://github.com/pendle-finance/pendle-core-v2-public/blob/main/contracts/core/StandardizedYield/SYUtils.sol)，以 cUSD ≈ USD 估算。按钱包覆盖累计实收（含 0），清空恢复自动。查不全、历史汇率缺失、链头过期时不用部分合计。冷启动与钱包集合变化重新回溯。
+- 仅用官方快照已分配量 A，排除快照后外推、未来奖励和未领利息。净投入 C = 录入的原始投入 − 已领净底息。匹配量 M = min(A, 当前空单量)，E 为全部空单加权开仓均价。单位成本 C/A，配对锁定盈亏 M × (E − C/A)，全额回本差额 M × E − C，未配对 CAP 的剩余成本 (C − M × E)/(A − M)。无分母不算单价，超额空单不计锁定。未计资金费、交易费、历史平仓、卖出 YT 和基差，未按现价重估剩余 YT。缺原始投入不以市值代替，缺开仓价不以现价代替。属于持有至兑付的估算，并非已实现收益。
+
+- 扫描在既有服务端轮询中并行执行，使用以太坊主网的 `eth_getLogs`、`eth_getBlockByNumber`、`eth_call`，每轮最多 6 秒，每节点最多 6 段，每段最多 1 万块，限幅时缩小区间。逐段核对起止区块哈希，异常不推进，追平至余额区块才显示自动合计。快照只含金额与待扫块数。补录期间跳过该地址，此后新领取也须更新补录或清空恢复自动。
+- 实投与底息齐全时，到期情景与未对冲预期盈亏按已领息加未来预期息计算，ROI 仍以原投入作分母。资料不全保留原估算并标明未计已领息。空单过期或含随标记价折算的反向数量时不显示配对盈亏，成本价可独立显示。
+
+### 2.4 外部接口清单
 
 - **Cap 官方公开接口**：
   - `GET https://api.cap.app/v1/pendle-campaign/1`
@@ -90,7 +100,7 @@
   - `GET /api/cap-yt`（纳入 `ReadViewCache` 204/增量缓存，触发活跃轮询）
   - `GET /api/cap-yt/history?range=7d|30d|all`
   - `POST /api/cap-yt/refresh`
-  - `POST /api/cap-yt/cost-basis`（`{ walletId, costUsd }`，`costUsd: null` 表示清除）
+  - `POST /api/cap-yt/cost-basis`（`{ walletId, costUsd?, claimedYieldOverrideUsd? }`，至少传一个金额，省略保持原值，`null` 清除，`0` 有效，二者同次提交原子保存）
   - `POST /api/cap-yt/hedges/save`（`{ id?, venue, qty, entryPriceUsd, note }`）
   - `POST /api/cap-yt/hedges/delete`（`{ id }`）
   - `GET /api/cap-yt/alerts`（仅网页会话，返回配置、乐观锁 `revision`、链上扫描状态与近 100 条历史）

@@ -44,6 +44,7 @@ const W2_ADDR = '0x2222222222222222222222222222222222223c4d';
 
 if (!values.empty) {
   capStore.saveCostBasis(W1_ID, 42_500, now - 3_600_000);
+  capStore.saveCostBasis(W2_ID, 6_675, now - 3_600_000);
   capStore.saveManualHedge({
     venue: 'Lighter',
     qty: 120_000,
@@ -53,6 +54,9 @@ if (!values.empty) {
 }
 
 const clients: CapYtClients = {
+  async fetchInterest(addresses, head) {
+    return { head, through: head, amounts: new Map(addresses.map(a => [a, a === W1_ADDR ? 3_500 : 0])) };
+  },
   async fetchOnchainYt(addresses) {
     const balances = new Map<string, number | null>();
     for (const addr of addresses) {
@@ -377,7 +381,7 @@ const run = runExecutor({
       view: opts => feed.view(opts),
       history: (range, sig) => feed.history(range, sig),
       refresh: sig => feed.refreshNow(sig),
-      saveCostBasis: (walletId, costUsd) => feed.saveCostBasis(walletId, costUsd),
+      saveCostBasis: feed.saveCostBasis,
       saveManualHedge: input => feed.saveManualHedge(input),
       deleteManualHedge: id => feed.deleteManualHedge(id),
       alertsView: () => feed.alertsView(),

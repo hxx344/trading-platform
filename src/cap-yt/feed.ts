@@ -90,7 +90,7 @@ export interface CapYtFeed {
   history(range: CapYtHistoryRange, signal?: AbortSignal, options?: { noFetch?: boolean }): Promise<CapYtHistoryView>;
   refreshNow(signal?: AbortSignal): Promise<CapYtRefreshResult>;
   pollOnce(signal?: AbortSignal, options?: { forceMorpho?: boolean }): Promise<CapYtSnapshotView>;
-  saveCostBasis(walletId: string, costUsd: number | null): CapYtSnapshotView;
+  saveCostBasis(walletId: string, costUsd: number | null | undefined, claimedYieldOverrideUsd?: number | null): CapYtSnapshotView;
   saveManualHedge(input: { id?: string; venue: string; qty: number; entryPriceUsd: number | null; note: string }): CapYtSnapshotView;
   deleteManualHedge(id: string): CapYtSnapshotView;
   alertsView(): CapYtAlertsView;
@@ -229,7 +229,8 @@ export function createCapYtFeed(options: CapYtFeedOptions = {}): CapYtFeed {
     const manualHedges = store.listManualHedges();
     const wallets: CapYtWalletInput[] = collected.wallets.map(w => ({
       ...w,
-      costUsd: costMap.get(w.walletId) ?? null,
+      costUsd: costMap?.get(w.walletId)?.costUsd ?? null,
+      claimedYieldOverrideUsd: costMap?.get(w.walletId)?.claimedYieldOverrideUsd ?? null,
     }));
     const priceMaxAge = Math.min(staleAfterMs, CAP_YT_PRICE_MAX_AGE_MS);
     const upbitMaxAge = Math.min(staleAfterMs, CAP_DUMP_UPBIT_MAX_AGE_MS);
@@ -278,7 +279,8 @@ export function createCapYtFeed(options: CapYtFeedOptions = {}): CapYtFeed {
       alertsSummary: alerts.summary(),
       dump: dumpView,
       sources: collected.sources,
-      storage: manualHedges === null ? { degraded: true, error: '读取手动对冲失败，等待本地库恢复' } : store.status(),
+      storage: costMap === null ? { degraded: true, error: '读取成本与底息失败，等待本地库恢复' }
+        : manualHedges === null ? { degraded: true, error: '读取手动对冲失败，等待本地库恢复' } : store.status(),
     }));
   }
 
@@ -663,7 +665,11 @@ export function createCapYtFeed(options: CapYtFeedOptions = {}): CapYtFeed {
       ? alerts.nextCapDumpScanRange(currentBlock, readAt, capDumpActiveViewer)
       : null;
 
-    const [morphoRes, ptScanRes, mcScanRes, capScanRes] = await Promise.all([
+    // 补录是累计替代值。跳过已补录地址，单个钱包缺历史汇率时仍能通过补录恢复整组核算。
+    const bases = store.listCostBasis();
+    const interestAddresses = evmWallets.flatMap(w =>
+      w.address && !w.unreadable && bases?.get(w.id)?.claimedYieldOverrideUsd == null ? [w.address] : []);
+    const [morphoRes, ptScanRes, mcScanRes, capScanRes, interest] = await Promise.all([
       shouldFetchMorpho && clients.fetchMorphoMarkets
         ? clients.fetchMorphoMarkets(onchainMorphoCore, pollSignal).then(
             value => ({ ok: true as const, value }),
@@ -688,6 +694,10 @@ export function createCapYtFeed(options: CapYtFeedOptions = {}): CapYtFeed {
             error => ({ ok: false as const, error }),
           )
         : Promise.resolve(null),
+      clients.fetchInterest && bases && interestAddresses.length && !badBlock
+        && currentBlock !== null && capYtFreshAt(blockAt, readAt, staleAfterMs)
+        ? clients.fetchInterest(interestAddresses, currentBlock, blockAt, pollSignal).catch(() => null)
+        : null,
     ]);
 
     if (stopController.signal.aborted) {
@@ -749,7 +759,16 @@ export function createCapYtFeed(options: CapYtFeedOptions = {}): CapYtFeed {
       campaign: nextCampaign,
       onchainTotalSupply: nextOnchainSupply,
       market: nextMarket,
-      wallets: nextWallets,
+      wallets: nextWallets.map((wallet, i) => {
+        const address = evmWallets[i]?.address;
+        const autoClaimedYieldUsd = address && interest?.head === currentBlock && interest.through === currentBlock
+          ? interest.amounts?.get(address) ?? null : null;
+        return {
+          ...wallet, autoClaimedYieldUsd,
+          interestPendingBlocks: interest && address && interestAddresses.includes(address)
+            ? Math.max(0, interest.head - interest.through) : null,
+        };
+      }),
       autoHedges,
       funding: nextFunding,
       morphoMarkets: nextMorphoMarkets,
@@ -982,9 +1001,9 @@ export function createCapYtFeed(options: CapYtFeedOptions = {}): CapYtFeed {
       return { refreshed: true, cooldownRemainingMs: refreshCooldownMs, snapshot };
     },
     pollOnce,
-    saveCostBasis(walletId, costUsd) {
+    saveCostBasis(walletId, costUsd, claimedYieldOverrideUsd) {
       const at = now();
-      store.saveCostBasis(walletId, costUsd, at);
+      store.saveCostBasis(walletId, costUsd, at, claimedYieldOverrideUsd);
       return commitSnapshot(at);
     },
     saveManualHedge(input) {

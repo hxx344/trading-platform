@@ -58,7 +58,7 @@ import {
   fmtUtcDateShort,
   fmtWalletTag,
   parseCapYtHistory,
-  parseCostBasisDraft,
+  parseWalletCostDraft,
   parseManualHedgeDraft,
   summarizeCapYtFundingOi,
   summarizeCapYtHealth,
@@ -68,6 +68,7 @@ import {
   type CapYtPlotRow,
   type CapYtTab,
   type ManualHedgeDraft,
+  type WalletCostDraft,
 } from './cap-yt-form.ts';
 import {
   buildCapYtHedgePlan,
@@ -89,6 +90,7 @@ import { readFailure } from '../live-resource.ts';
 import { CapYtAlertsPanel, type CapYtAlertEditorState, type CapYtAlertNotice } from './CapYtAlertsPanel.tsx';
 import { CapYtDumpPanel } from './CapYtDumpPanel.tsx';
 import { CapYtHedgePlanPanel } from './CapYtHedgePlanPanel.tsx';
+import { CapYtSettlementPanel } from './CapYtSettlementPanel.tsx';
 import { SvgPlot, type PlotLayer } from '../svg-plot.tsx';
 import { useCoarseNow, useLiveResource } from '../use-live-resource.ts';
 
@@ -162,7 +164,7 @@ export function CapYtPage({ tab, onExpired }: { tab: CapYtTab; onExpired: () => 
   const refreshAbortRef = useRef<AbortController | null>(null);
 
   // 每钱包投入成本草稿与提交态
-  const [costDrafts, setCostDrafts] = useState<Record<string, string>>({});
+  const [costDrafts, setCostDrafts] = useState<Record<string, WalletCostDraft>>({});
   const [savingWalletId, setSavingWalletId] = useState<string | null>(null);
   const savingWalletRef = useRef<string | null>(null);
   const [costError, setCostError] = useState<string | null>(null);
@@ -377,10 +379,10 @@ export function CapYtPage({ tab, onExpired }: { tab: CapYtTab; onExpired: () => 
     }
   }, [publish, histRes, tab, onExpired]);
 
-  const handleSaveCost = useCallback(async (walletId: string, fallbackCost: number | null) => {
-    if (savingWalletRef.current !== null) return;
-    const raw = costDrafts[walletId] ?? (fallbackCost !== null ? String(fallbackCost) : '');
-    const parsed = parseCostBasisDraft(raw);
+  const handleSaveCost = useCallback(async (walletId: string) => {
+    const draft = costDrafts[walletId];
+    if (savingWalletRef.current !== null || !draft) return;
+    const parsed = parseWalletCostDraft(draft);
     if (!parsed.ok) {
       setCostError(parsed.error);
       return;
@@ -390,7 +392,7 @@ export function CapYtPage({ tab, onExpired }: { tab: CapYtTab; onExpired: () => 
     setCostError(null);
     try {
       const updated = await api<CapYtSnapshotView>(CAP_YT_COST_BASIS_PATH, {
-        body: { walletId, costUsd: parsed.value },
+        body: { walletId, ...parsed.patch },
       });
       if (!mounted.current) return;
       publish(updated);
@@ -802,7 +804,7 @@ export function CapYtPage({ tab, onExpired }: { tab: CapYtTab; onExpired: () => 
         <strong className="capyt-kpi-val num">{fmtCompactNum(position.totalEffectiveYt, 2)} YT</strong>
         <div className="capyt-kpi-sub">
           <span>链上 {fmtCompactNum(position.totalOnchainYt, 2)} · 官方计奖 {fmtCompactNum(position.totalEligibleYt, 2)}</span>
-          <span>到期息(扣5%费) {fmtUsd(position.expectedYieldUsd)} · {position.basisMode === 'cost' ? `投入 ${fmtUsd(position.basisUsd)}` : position.basisMode === 'mixed' ? `混合成本 ${fmtUsd(position.basisUsd)}` : `现值 ${fmtUsd(position.currentValueUsd)}`}</span>
+          <span>预计剩余息(扣5%费) {fmtUsd(position.expectedYieldUsd)} · {position.basisMode === 'cost' ? `投入 ${fmtUsd(position.basisUsd)}` : position.basisMode === 'mixed' ? `混合成本 ${fmtUsd(position.basisUsd)}` : `现值 ${fmtUsd(position.currentValueUsd)}`}</span>
         </div>
       </article>
 
@@ -833,7 +835,7 @@ export function CapYtPage({ tab, onExpired }: { tab: CapYtTab; onExpired: () => 
           {fmtSignedUsd(position.netPnlUsd)}
         </strong>
         <div className="capyt-kpi-sub">
-          <span>保本 CAP 价 {fmtPriceUsd(position.breakevenCapPriceUsd)}</span>
+          <span>未对冲保本价 {fmtPriceUsd(position.breakevenCapPriceUsd)} · {display.settlement?.netCostUsd != null ? '含已领息' : '未计已领息'}</span>
           <span>$CAP 现价 {fmtPriceUsd(market.capPriceUsd)}{market.capPriceSource ? ` (${market.capPriceSource})` : ''}</span>
         </div>
       </article>
@@ -899,6 +901,7 @@ export function CapYtPage({ tab, onExpired }: { tab: CapYtTab; onExpired: () => 
 
     {/* 页签 1：仓位与收益（#/cap-yt） */}
     {tab === 'overview' ? <>
+      {wallets.length ? <CapYtSettlementPanel data={display} ready={snapRes.status === 'ready'} /> : null}
       <section className="panel capyt-pulse-strip" aria-label="市场关键指标速览">
         <div className="capyt-pulse-cell">
           <span>$CAP 现价</span>
@@ -939,6 +942,7 @@ export function CapYtPage({ tab, onExpired }: { tab: CapYtTab; onExpired: () => 
           <h2>到期稀释与收益情景矩阵</h2>
           <span className="capyt-meta">
             基准成本：{position.basisMode === 'cost' ? `已录入投入 ${fmtUsd(position.basisUsd)}` : position.basisMode === 'mixed' ? `已录入 + 现值折算 ${fmtUsd(position.basisUsd)}` : position.basisMode === 'mark' ? `按当前市值 ${fmtUsd(position.basisUsd)}` : '未持仓'} · $CAP 现价 {fmtPriceUsd(market.capPriceUsd)}
+            {display.settlement?.netCostUsd != null ? ` · 含已领底息 ${fmtUsd(display.settlement.claimedYieldUsd)}` : ' · 未计已领底息'}
           </span>
         </div>
         <div className="capyt-table-wrap">
@@ -981,10 +985,10 @@ export function CapYtPage({ tab, onExpired }: { tab: CapYtTab; onExpired: () => 
         </div>
       </section>
 
-      <section className="panel capyt-panel" aria-label="我的钱包 YT 仓位与投入成本">
+      <section id="capyt-wallets" className="panel capyt-panel" aria-label="我的钱包 YT 仓位与投入成本">
         <div className="section-head">
           <h2>我的钱包仓位（复用资产 EVM 地址）</h2>
-          <span className="capyt-meta">仅展示钱包名称与地址末 4 位，完整地址不离开服务端；保存投入成本后上方情景矩阵即时联动</span>
+          <span className="capyt-meta">投入填扣息前原值。补录填累计实收，覆盖自动值，填 0 表示未领，清空并保存可恢复自动回溯。</span>
         </div>
         {costError ? <p className="capyt-note err">{costError}</p> : null}
         <div className="capyt-table-wrap">
@@ -999,15 +1003,18 @@ export function CapYtPage({ tab, onExpired }: { tab: CapYtTab; onExpired: () => 
                   <th className="num">官方计奖 YT</th>
                   <th className="num">已累计 CAP</th>
                   <th className="num">预期总 CAP</th>
-                  <th className="num">预期到期息</th>
-                  <th>投入成本 (USDC)</th>
+                  <th className="num">预计剩余息</th>
+                  <th className="num">已领底息</th>
+                  <th>投入 (USDC) ／ 补录底息 (USD)</th>
                   <th>状态</th>
                 </tr>
               </thead>
               <tbody>
                 {wallets.map(w => {
-                  const draftVal = costDrafts[w.walletId] ?? (w.costUsd !== null ? String(w.costUsd) : '');
-                  const dirty = costDrafts[w.walletId] !== undefined;
+                  const draft = costDrafts[w.walletId];
+                  const edit = (fields: WalletCostDraft) => setCostDrafts(prev => ({
+                    ...prev, [w.walletId]: { ...prev[w.walletId], ...fields },
+                  }));
                   return <tr key={w.walletId}>
                     <td><strong>{fmtWalletTag(w.name, w.label)}</strong></td>
                     <td className="num">{fmtCompactNum(w.onchainYt, 2)}</td>
@@ -1015,6 +1022,13 @@ export function CapYtPage({ tab, onExpired }: { tab: CapYtTab; onExpired: () => 
                     <td className="num">{fmtCapQty(w.accruedCap, 1)}</td>
                     <td className="num">{fmtCapQty(w.expectedTotalCap, 0)}</td>
                     <td className="num">{fmtUsd(w.expectedYieldUsd)}</td>
+                    <td className="num">
+                      {fmtUsd(w.claimedYieldUsd)}
+                      <span className="capyt-cell-sub">
+                        {w.claimedYieldOverrideUsd != null ? '手动覆盖' : w.claimedYieldUsd != null ? '链上折算'
+                          : w.interestPendingBlocks ? `待扫 ${fmtCapQty(w.interestPendingBlocks, 0)} 块` : '回溯未完成'}
+                      </span>
+                    </td>
                     <td>
                       <div className="capyt-inline-edit">
                         <input
@@ -1022,15 +1036,24 @@ export function CapYtPage({ tab, onExpired }: { tab: CapYtTab; onExpired: () => 
                           inputMode="decimal"
                           aria-label={`${w.name} 投入成本 USDC`}
                           placeholder="留空按现值"
-                          value={draftVal}
+                          value={draft?.cost ?? String(w.costUsd ?? '')}
                           disabled={storage.degraded || savingWalletId !== null}
-                          onChange={e => setCostDrafts(prev => ({ ...prev, [w.walletId]: e.target.value }))}
+                          onChange={e => edit({ cost: e.target.value })}
+                        />
+                        <input
+                          type="text"
+                          inputMode="decimal"
+                          aria-label={`${w.name} 补录已领底息 USD`}
+                          placeholder="自动回溯"
+                          value={draft?.claimed ?? String(w.claimedYieldOverrideUsd ?? '')}
+                          disabled={storage.degraded || savingWalletId !== null}
+                          onChange={e => edit({ claimed: e.target.value })}
                         />
                         <button
                           type="button"
                           className="button secondary xs"
-                          disabled={storage.degraded || savingWalletId !== null || (!dirty && w.costUsd === null && !draftVal)}
-                          onClick={() => void handleSaveCost(w.walletId, w.costUsd)}
+                          disabled={storage.degraded || savingWalletId !== null || !draft}
+                          onClick={() => void handleSaveCost(w.walletId)}
                         >
                           {savingWalletId === w.walletId ? '保存中' : '保存'}
                         </button>

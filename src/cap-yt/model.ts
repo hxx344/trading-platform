@@ -69,6 +69,9 @@ export interface CapYtWalletInput {
   allocatedShare: number | null;
   asOf: string | null;
   costUsd: number | null;
+  autoClaimedYieldUsd?: number | null;
+  claimedYieldOverrideUsd?: number | null;
+  interestPendingBlocks?: number | null;
   error: string | null;
 }
 
@@ -85,6 +88,9 @@ export interface CapYtWalletView {
   allocatedSharePct: number | null;
   asOf: string | null;
   costUsd: number | null;
+  claimedYieldUsd: number | null;
+  claimedYieldOverrideUsd: number | null;
+  interestPendingBlocks: number | null;
   currentValueUsd: number | null;
   expectedYieldUsd: number | null;
   expectedRemainingCap: number | null;
@@ -108,6 +114,7 @@ export interface CapYtHedgePositionView {
   accountName: string;
   symbol: string;
   qty: number;
+  markDependentQty?: boolean;
   entryPriceUsd: number | null;
   markPriceUsd: number | null;
   notionalUsd: number | null;
@@ -247,6 +254,21 @@ export interface CapYtAlertsSummary {
   lastAlertAt: number | null;
 }
 
+export interface CapYtSettlement {
+  confirmedCap: number;
+  missingCosts: number;
+  missingClaims: number;
+  claimedYieldUsd: number | null;
+  netCostUsd: number | null;
+  costPerCapUsd: number | null;
+  matchedCap: number | null;
+  excessShortCap: number | null;
+  matchedValueUsd: number | null;
+  lockedPnlUsd: number | null;
+  recoverySurplusUsd: number | null;
+  remainingCostPerCapUsd: number | null;
+}
+
 export interface CapYtSnapshotView {
   generatedAt: number;
   stale: boolean;
@@ -326,6 +348,7 @@ export interface CapYtSnapshotView {
     lockedCapValueUsd: number | null;
     positions: CapYtHedgePositionView[];
   };
+  settlement: CapYtSettlement | null;
   wallets: CapYtWalletView[];
   scenarios: CapYtScenarioRow[];
   funding: CapYtFundingVenueView[];
@@ -504,6 +527,7 @@ export function readCapHedges(positions: HubPositions, now: number) {
             accountName: account.name || account.id,
             symbol: pos.symbol || pos.instrumentId,
             qty: roundNum(qty, 4) ?? qty,
+            ...(unitUpper.includes('USD') ? { markDependentQty: true } : {}),
             entryPriceUsd: roundNum(entry, 6),
             markPriceUsd: roundNum(mark, 6),
             notionalUsd: roundNum(notional, 2),
@@ -648,6 +672,8 @@ export function buildCapYtSnapshot(input: BuildCapYtSnapshotInput): CapYtSnapsho
     const pendingEligibility = onchain !== null && onchain > 1 && (eligible === null || onchain - eligible > 1);
     const effectiveYt = onchain ?? 0;
     const costUsd = finiteNonNeg(w.costUsd);
+    const override = finiteNonNeg(w.claimedYieldOverrideUsd);
+    const claimed = override ?? (sources.rpc.ok ? finiteNonNeg(w.autoClaimedYieldUsd) : null);
     if (accrued !== null) totalAccruedCap += accrued;
     if (costUsd !== null) {
       costSum += costUsd;
@@ -674,6 +700,9 @@ export function buildCapYtSnapshot(input: BuildCapYtSnapshotInput): CapYtSnapsho
         : (ytTotal !== null && ytTotal > 0 && eligible !== null ? roundNum((eligible / ytTotal) * 100, 4) : null),
       asOf: w.asOf,
       costUsd: roundNum(costUsd, 2),
+      claimedYieldUsd: roundNum(claimed, 6),
+      claimedYieldOverrideUsd: override,
+      interestPendingBlocks: override === null ? w.interestPendingBlocks ?? null : null,
       currentValueUsd: roundNum(currentValueUsd, 2),
       expectedYieldUsd: roundNum(expectedYieldUsd, 2),
       expectedRemainingCap: roundNum(expectedRemainingCap, 2),
@@ -684,6 +713,15 @@ export function buildCapYtSnapshot(input: BuildCapYtSnapshotInput): CapYtSnapsho
 
   const currentValueUsd = ytPriceUsd !== null ? totalEffectiveYt * ytPriceUsd : null;
   const totalCostUsd = hasAnyCost ? costSum : null;
+  // 不能以当前剩余 YT 市值替代历史实投。已转出 YT 但仍有奖励或领息的钱包也要核对。
+  const participants = wallets.filter((w, i) => w.costUsd !== null || (w.claimedYieldUsd ?? 0) > 0
+    || (input.wallets[i]!.onchainYt ?? 0) > 0 || (input.wallets[i]!.eligibleYt ?? 0) > 0 || (input.wallets[i]!.accruedCap ?? 0) > 0);
+  const missingCosts = participants.filter(w => w.costUsd === null).length;
+  const missingClaims = participants.filter(w => w.claimedYieldUsd === null).length;
+  const canSettle = balancesValid && !input.storage.degraded;
+  const claimedYieldUsd = canSettle && participants.length && !missingClaims
+    ? participants.reduce((sum, w) => sum + w.claimedYieldUsd!, 0) : null;
+  const netCost = !missingCosts && totalCostUsd !== null && claimedYieldUsd !== null ? totalCostUsd - claimedYieldUsd : null;
 
   // 逐钱包核算基准成本：有录入成本取录入值，未录入但有持仓的钱包回退其当前市值，避免把未录成本钱包静默按 $0 计算。
   let basisSum = 0;
@@ -711,13 +749,15 @@ export function buildCapYtSnapshot(input: BuildCapYtSnapshotInput): CapYtSnapsho
         : 'mark';
   const basisUsd = basisMode === 'none' ? null : basisSum;
   const expectedYieldUsd = computeYtExpectedCashYieldUsd(totalEffectiveYt, underlyingApy, daysLeft);
-  const netBurnUsd = basisUsd !== null && expectedYieldUsd !== null ? basisUsd - expectedYieldUsd : null;
+  // 成本或实收不完整时保留原先的前瞻情景，显式标注未计已领底息，绝不拼接部分实收。
+  const cashReturn = expectedYieldUsd === null ? null : expectedYieldUsd + (netCost !== null ? claimedYieldUsd! : 0);
+  const netBurnUsd = basisUsd !== null && cashReturn !== null ? basisUsd - cashReturn : null;
 
   const expectedRemainingCap = projectedTotal === null ? null : projectedRemaining * (totalEffectiveYt / projectedTotal);
   const expectedTotalCap = expectedRemainingCap !== null ? totalAccruedCap + expectedRemainingCap : null;
   const expectedCapValueUsd = expectedTotalCap !== null && capPriceUsd !== null ? expectedTotalCap * capPriceUsd : null;
-  const netPnlUsd = expectedCapValueUsd !== null && expectedYieldUsd !== null && basisUsd !== null
-    ? expectedCapValueUsd + expectedYieldUsd - basisUsd
+  const netPnlUsd = expectedCapValueUsd !== null && netBurnUsd !== null
+    ? expectedCapValueUsd - netBurnUsd
     : null;
   const roiPct = netPnlUsd !== null && basisUsd !== null && basisUsd > 0 ? (netPnlUsd / basisUsd) * 100 : null;
   const breakevenCapPriceUsd = netBurnUsd !== null && expectedTotalCap !== null && expectedTotalCap > 0
@@ -786,6 +826,31 @@ export function buildCapYtSnapshot(input: BuildCapYtSnapshotInput): CapYtSnapsho
   const coverageExpectedPct = expectedTotalCap !== null && expectedTotalCap > 0 ? (totalHedgedCap / expectedTotalCap) * 100 : null;
   const netUnhedgedCap = expectedTotalCap !== null ? expectedTotalCap - totalHedgedCap : null;
 
+  // 锁价只配官方已分配量，剔除 ticking、预期底息、未对冲市值与反向合约按标记价折出的数量。
+  const confirmed = input.wallets.reduce((sum, w) => sum + (finiteNonNeg(w.accruedCap) ?? 0), 0);
+  const unitCost = netCost !== null && confirmed > 0 ? netCost / confirmed : null;
+  const fixedShorts = sources.positions.ok && input.positionsStatus !== 'unavailable'
+    && !allHedges.some(h => h.markDependentQty);
+  const matched = fixedShorts ? Math.min(confirmed, totalHedgedCap) : null;
+  const completeEntry = allHedges.every(h => h.entryPriceUsd !== null && h.entryPriceUsd > 0);
+  const matchedValue = matched === null ? null : matched === 0 ? 0
+    : completeEntry && weightedEntryPriceUsd !== null ? matched * weightedEntryPriceUsd : null;
+  const surplus = matchedValue !== null && netCost !== null ? matchedValue - netCost : null;
+  // 小于空单数量展示精度的尾差不能充当剩余单价的分母。
+  const unmatched = matched === null ? null : confirmed - matched;
+  const settlement: CapYtSettlement | null = canSettle ? {
+    confirmedCap: roundNum(confirmed, 4) ?? 0, missingCosts, missingClaims,
+    claimedYieldUsd: roundNum(claimedYieldUsd, 2), netCostUsd: roundNum(netCost, 2),
+    costPerCapUsd: roundNum(unitCost, 8), matchedCap: roundNum(matched, 4),
+    excessShortCap: fixedShorts ? roundNum(Math.max(0, totalHedgedCap - confirmed), 4) : null,
+    matchedValueUsd: roundNum(matchedValue, 2),
+    lockedPnlUsd: matched !== null && matched > 0 && matchedValue !== null && unitCost !== null
+      ? roundNum(matchedValue - matched * unitCost, 2) : null,
+    recoverySurplusUsd: roundNum(surplus, 2),
+    remainingCostPerCapUsd: surplus !== null && unmatched !== null && (roundNum(unmatched, 4) ?? 0) > 0
+      ? roundNum(-surplus / unmatched, 8) : null,
+  } : null;
+
   // 多档稀释情景矩阵
   const scenarioSpecs: Array<{ id: string; label: string; yt: number; pool: number }> = [];
   if (ytTotal !== null && ytTotal > 0) {
@@ -816,14 +881,14 @@ export function buildCapYtSnapshot(input: BuildCapYtSnapshotInput): CapYtSnapsho
     const remCap = totalEffectiveYt > 0 ? remPool * share : 0;
     const totCap = totalAccruedCap + remCap;
     const capValUsd = capPriceUsd !== null ? totCap * capPriceUsd : null;
-    const totReturnUsd = capValUsd !== null && expectedYieldUsd !== null ? capValUsd + expectedYieldUsd : null;
+    const totReturnUsd = capValUsd !== null && cashReturn !== null ? capValUsd + cashReturn : null;
     const sNetPnl = totReturnUsd !== null && basisUsd !== null ? totReturnUsd - basisUsd : null;
     const sRoi = sNetPnl !== null && basisUsd !== null && basisUsd > 0 ? (sNetPnl / basisUsd) * 100 : null;
     const sBreakeven = netBurnUsd !== null && totCap > 0 ? Math.max(0, netBurnUsd) / totCap : null;
     let hedgedNetPnlUsd: number | null = null;
-    if (basisUsd !== null && expectedYieldUsd !== null && capPriceUsd !== null && lockedCapValueUsd !== null) {
+    if (netBurnUsd !== null && capPriceUsd !== null && lockedCapValueUsd !== null) {
       const unhedgedVal = (totCap - totalHedgedCap) * capPriceUsd;
-      hedgedNetPnlUsd = lockedCapValueUsd + unhedgedVal + expectedYieldUsd - basisUsd;
+      hedgedNetPnlUsd = lockedCapValueUsd + unhedgedVal - netBurnUsd;
     }
     return {
       id: spec.id,
@@ -989,6 +1054,7 @@ export function buildCapYtSnapshot(input: BuildCapYtSnapshotInput): CapYtSnapsho
       lockedCapValueUsd: roundNum(lockedCapValueUsd, 2),
       positions: allHedges,
     },
+    settlement,
     wallets,
     scenarios,
     funding: fundingAtNow,

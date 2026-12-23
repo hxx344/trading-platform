@@ -111,6 +111,12 @@ export function capYtDisplayAt(data: CapYtSnapshotView, at: number) {
   const funding = data.funding.map(row => capYtVenueAt(row, at, data.staleAfterMs));
   const priceOk = sources.price.ok;
   const rpcOk = sources.rpc?.ok ?? false;
+  const balancesOk = rpcOk && sources.cap.ok && sources.asset.ok;
+  const settlement = !balancesOk || !data.settlement ? null : sources.positions.ok ? data.settlement : {
+    ...data.settlement, matchedCap: null, matchedValueUsd: null, excessShortCap: null,
+    lockedPnlUsd: null, recoverySurplusUsd: null, remainingCostPerCapUsd: null,
+  };
+  const expiredClaims = !balancesOk && data.settlement?.netCostUsd != null;
   const pendleExpired = data.sources.pendle !== undefined && !sources.pendle.ok;
   const upbitOk = sources.upbit?.ok ?? false;
   const bybitQuote = funding.find(
@@ -136,7 +142,7 @@ export function capYtDisplayAt(data: CapYtSnapshotView, at: number) {
     || origDumpRefPriceUsd !== dumpRefPriceUsd
     || (data.dump.upbit.ok && data.dump.upbit.refPriceSource !== dumpRefPriceSource)
   );
-  if (priceOk && !pendleExpired && !dumpNeedsExpire) return { ...data, sources, funding };
+  if (priceOk && !pendleExpired && !dumpNeedsExpire && rpcOk && !expiredClaims) return { ...data, settlement, sources, funding };
   const nextDump = data.dump !== undefined
     ? (dumpNeedsExpire
         ? expireDumpMonitorAt(data.dump, upbitOk, dumpPriceOk, dumpRefPriceUsd, dumpRefPriceSource, rpcOk)
@@ -159,6 +165,7 @@ export function capYtDisplayAt(data: CapYtSnapshotView, at: number) {
   const basisNeedsMark = pendleExpired && data.position.basisMode !== 'cost';
   return {
     ...data,
+    settlement,
     sources,
     funding,
     ...(nextDump !== undefined ? { dump: nextDump } : {}),
@@ -178,6 +185,7 @@ export function capYtDisplayAt(data: CapYtSnapshotView, at: number) {
     },
     position: {
       ...data.position,
+      ...(expiredClaims ? { netBurnUsd: null, netPnlUsd: null, roiPct: null, breakevenCapPriceUsd: null } : {}),
       ...(pendleExpired ? {
         currentValueUsd: null,
         expectedYieldUsd: null,
@@ -191,14 +199,18 @@ export function capYtDisplayAt(data: CapYtSnapshotView, at: number) {
     },
     ...(Array.isArray(data.wallets)
       ? {
-          wallets: pendleExpired
-            ? data.wallets.map(w => ({ ...w, currentValueUsd: null, expectedYieldUsd: null }))
+          wallets: pendleExpired || !rpcOk
+            ? data.wallets.map(w => ({
+              ...w,
+              ...(pendleExpired ? { currentValueUsd: null, expectedYieldUsd: null } : {}),
+              ...(!rpcOk ? { claimedYieldUsd: w.claimedYieldOverrideUsd ?? null, interestPendingBlocks: null } : {}),
+            }))
             : data.wallets,
         }
       : {}),
     scenarios: data.scenarios.map(row => ({
       ...row,
-      ...(pendleExpired ? { expectedTotalReturnUsd: null, netPnlUsd: null, roiPct: null, breakevenCapPriceUsd: null, hedgedNetPnlUsd: null } : {}),
+      ...(pendleExpired || expiredClaims ? { expectedTotalReturnUsd: null, netPnlUsd: null, roiPct: null, breakevenCapPriceUsd: null, hedgedNetPnlUsd: null } : {}),
       ...(!priceOk ? { expectedCapValueUsd: null, expectedTotalReturnUsd: null, netPnlUsd: null, roiPct: null, hedgedNetPnlUsd: null } : {}),
     })),
     hedge: priceOk
@@ -792,6 +804,27 @@ export function parseCostBasisDraft(raw: string): { ok: true; value: number | nu
     return { ok: false, error: '投入成本须为 0 至 10 亿之间的数字（留空清除）' };
   }
   return { ok: true, value: Math.round(n * 100) / 100 };
+}
+
+export interface WalletCostDraft {
+  cost?: string;
+  claimed?: string;
+}
+
+/** 未编辑字段不回传，避免成本单独保存覆盖另一端的补录。 */
+export function parseWalletCostDraft(draft: WalletCostDraft) {
+  const patch: { costUsd?: number | null; claimedYieldOverrideUsd?: number | null } = {};
+  if (draft.cost !== undefined) {
+    const cost = parseCostBasisDraft(draft.cost);
+    if (!cost.ok) return cost;
+    patch.costUsd = cost.value;
+  }
+  if (draft.claimed !== undefined) {
+    const claimed = parseCostBasisDraft(draft.claimed);
+    if (!claimed.ok) return { ok: false as const, error: '已领底息须为 0 至 10 亿之间的数字，留空恢复链上回溯' };
+    patch.claimedYieldOverrideUsd = claimed.value;
+  }
+  return { ok: true as const, patch };
 }
 
 export interface ManualHedgeDraft {

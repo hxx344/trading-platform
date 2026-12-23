@@ -1,0 +1,178 @@
+import assert from 'node:assert/strict';
+import { test } from 'node:test';
+import { createCapYtClients } from '../src/cap-yt/clients.ts';
+import { CAP_YT_CAMPAIGN as campaign, CAP_YT_CONTRACTS } from '../src/cap-yt/contracts.ts';
+import { createInterestScanner, REDEEM_INTEREST_TOPIC } from '../src/cap-yt/interest.ts';
+import { buildCapYtSnapshot, type BuildCapYtSnapshotInput } from '../src/cap-yt/model.ts';
+
+const a = '0x' + '1'.repeat(40);
+const b = '0x' + '2'.repeat(40);
+const word = (n: bigint | number) => '0x' + n.toString(16).padStart(64, '0');
+const hex = (n: number) => '0x' + n.toString(16);
+const blockAt = (n: number) => campaign.startMs + (n - 1000) * 12_000;
+const sy = 10n ** 18n;
+
+function mockChain() {
+  const state = {
+    fork: 0, ratesMissing: false, invalid: false, limit: false, removed: false,
+    calls: [] as number[], ranges: [] as number[][],
+  };
+  const hash = (n: number) => word(n + state.fork);
+  const event = (n: number, i: number, addr: string, amount: bigint) => ({
+    address: CAP_YT_CONTRACTS.yt, topics: [REDEEM_INTEREST_TOPIC, '0x' + addr.slice(2).padStart(64, '0')],
+    blockNumber: hex(n), blockHash: hash(n), logIndex: hex(i), transactionHash: word(12345),
+    data: word(amount), removed: state.removed,
+  });
+  const rpc = async (method: string, params: unknown[]) => {
+    if (method === 'eth_chainId') return '0x1';
+    if (method === 'eth_getBlockByNumber') {
+      const n = Number(params[0]);
+      return { number: hex(n), hash: hash(n), timestamp: hex(blockAt(n) / 1000) };
+    }
+    if (method === 'eth_call') {
+      assert.deepEqual(params[0], { to: CAP_YT_CONTRACTS.sy, data: '0x3ba0b9a9' });
+      const n = Number(params[1]);
+      state.calls.push(n);
+      return state.ratesMissing ? '0x' : word(n === 1000 ? sy * 11n / 10n : sy * 12n / 10n);
+    }
+    assert.equal(method, 'eth_getLogs');
+    const filter = params[0] as { fromBlock: string; toBlock: string; topics: string[]; address: string };
+    assert.equal(filter.address, CAP_YT_CONTRACTS.yt);
+    assert.deepEqual(filter.topics, [REDEEM_INTEREST_TOPIC]);
+    const lo = Number(filter.fromBlock);
+    const hi = Number(filter.toBlock);
+    state.ranges.push([lo, hi]);
+    if (state.limit && hi - lo > 5) throw new Error('block range limit exceeded');
+    if (state.invalid) return [{}];
+    const first = event(1000, 1, a, (state.fork ? 5n : 10n) * sy);
+    return [first, first, event(1000, 2, b, 2n * sy), event(1002, 0, a, 3n * sy), event(1003, 1, b, 0n)]
+      .filter(e => Number(e.blockNumber) >= lo && Number(e.blockNumber) <= hi);
+  };
+  return { state, rpc };
+}
+
+test('领取净 SY 按领取块汇率折算，重放去重、同块复用，续扫与换钱包、重组不串账', async () => {
+  const { state, rpc } = mockChain();
+  const scan = createInterestScanner();
+  const read = (n: number, wallets = [a, b]) => scan(rpc, wallets, n, blockAt(n), new AbortController().signal);
+  assert.deepEqual((await read(1003)).amounts, new Map([[a, 14.6], [b, 2.2]]));
+  assert.deepEqual(state.calls, [1000, 1002]);
+  assert.equal((await read(1005, [b, a])).amounts?.get(a), 14.6);
+  assert.deepEqual(state.ranges, [[1000, 1003], [1004, 1005]]);
+  state.fork = 1;
+  assert.equal((await read(1006)).amounts?.get(a), 9.1);
+  assert.deepEqual((await read(1007, [b])).amounts, new Map([[b, 2.2]]));
+  await assert.rejects(read(1006, [b]), /链头/);
+});
+
+test('无效、移除和缺汇率的日志不推进，跨度超限拆段、追平前不计部分金额', async () => {
+  const { state, rpc } = mockChain();
+  const scan = createInterestScanner();
+  const read = () => scan(rpc, [a], 1032, blockAt(1032), new AbortController().signal);
+  state.invalid = true;
+  await assert.rejects(read(), /不完整/);
+  state.invalid = false;
+  state.removed = true;
+  await assert.rejects(read(), /不完整/);
+  state.removed = false;
+  state.ratesMissing = true;
+  await assert.rejects(read(), /汇率/);
+  state.ratesMissing = false;
+  state.limit = true;
+  const partial = await read();
+  assert.equal(partial.amounts, null);
+  assert.ok(partial.through < 1032);
+  assert.equal((await read()).amounts?.get(a), 14.6);
+});
+
+test('扫描过程中旧游标所在块重组，拒绝接续，下一轮按新链重算', async () => {
+  const { state, rpc } = mockChain();
+  const scan = createInterestScanner();
+  const signal = new AbortController().signal;
+  await scan(rpc, [a], 1003, blockAt(1003), signal);
+  await assert.rejects(scan(async (method, args) => {
+    const result = await rpc(method, args);
+    if (method === 'eth_getLogs') state.fork++;
+    return result;
+  }, [a], 1004, blockAt(1004), signal), /区块变化/);
+  assert.equal((await scan(rpc, [a], 1004, blockAt(1004), signal)).amounts?.get(a), 9.1);
+});
+
+test('底息独立 RPC 失败切换节点，不把地址或上游错误带回页面', async () => {
+  const { rpc } = mockChain();
+  const clients = createCapYtClients({
+    rpcUrls: ['https://bad.invalid', 'https://ok.invalid'],
+    fetchImpl: async (url, init) => {
+      const body = JSON.parse(String(init?.body));
+      assert.ok(!String(init?.body).includes(a.slice(2)));
+      return Response.json(String(url).includes('bad.invalid')
+        ? { jsonrpc: '2.0', id: 1, error: { message: a } }
+        : { jsonrpc: '2.0', id: 1, result: await rpc(body.method, body.params) });
+    },
+  });
+  assert.equal((await clients.fetchInterest!([a], 1004, blockAt(1004))).amounts?.get(a), 14.6);
+});
+
+function input(): BuildCapYtSnapshotInput {
+  const now = campaign.startMs + 3_600_000;
+  const asOf = new Date(campaign.startMs).toISOString();
+  const ok = { ok: true, at: now, error: null };
+  return {
+    now, staleAfterMs: 180_000, assetEnabled: true, assetImported: true, positionsStatus: 'ok', positionsError: null,
+    campaign: { ...campaign, asOf, capTotal: 15_000_000, ytTotal: 20_000_000, holders: 60, cumulativeCapAllocated: 2_000_000 },
+    market: { ytPriceUsd: 0.03, ptPriceUsd: 0.97, syPriceUsd: 1.35, impliedApy: 0.12, underlyingApy: 0.05, liquidityUsd: 1, volume24hUsd: 1, totalTvlUsd: 1, capPriceUsd: 0.1, capPriceSource: 'test' },
+    onchainTotalSupply: 20_000_000, funding: [],
+    wallets: [{ walletId: 'one', name: '主力', label: '1111', unreadable: false, onchainYt: 1_000_000,
+      eligibleYt: 1_000_000, accruedCap: 100_000, allocatedShare: 0.05, asOf, costUsd: 4500, autoClaimedYieldUsd: 500, error: null }],
+    autoHedges: [{ id: 'a', source: 'asset', venue: 'Gate', accountName: 'Gate', symbol: 'CAP_USDT', qty: 30_000, entryPriceUsd: 0.06,
+      markPriceUsd: 0.05, notionalUsd: 1500, unrealizedPnlUsd: 300, note: '', updatedAt: now }],
+    manualHedges: [{ id: 'm', venue: 'Lighter', qty: 10_000, entryPriceUsd: 0.04, note: '', updatedAt: now }],
+    sources: { rpc: ok, positions: ok, asset: ok, cap: ok, pendle: ok, price: ok },
+    storage: { degraded: false, error: null },
+  };
+}
+
+test('锁价使用官方已分配量、自动与手动加权均价，底息在各到期情景只计一次', () => {
+  const base = input();
+  const snap = buildCapYtSnapshot(base);
+  assert.ok(snap.position.accruedCap > 100_000);
+  assert.deepEqual(snap.settlement, {
+    confirmedCap: 100_000, missingCosts: 0, missingClaims: 0, claimedYieldUsd: 500, netCostUsd: 4000, costPerCapUsd: 0.04,
+    matchedCap: 40_000, excessShortCap: 0, matchedValueUsd: 2200, lockedPnlUsd: 600, recoverySurplusUsd: -1800, remainingCostPerCapUsd: 0.03,
+  });
+  base.wallets[0]!.claimedYieldOverrideUsd = 0;
+  const zero = buildCapYtSnapshot(base);
+  assert.equal(zero.settlement?.lockedPnlUsd, 400);
+  assert.equal(snap.position.netPnlUsd, snap.scenarios[0]!.netPnlUsd);
+  for (const [i, s] of snap.scenarios.entries()) {
+    assert.ok(Math.abs(s.hedgedNetPnlUsd! - zero.scenarios[i]!.hedgedNetPnlUsd! - 500) < 0.001);
+    assert.ok(Math.abs(s.netPnlUsd! - zero.scenarios[i]!.netPnlUsd! - 500) < 0.001);
+  }
+  base.wallets[0]!.claimedYieldOverrideUsd = null;
+  base.market.capPriceUsd = null;
+  base.market.underlyingApy = null;
+  assert.deepEqual(buildCapYtSnapshot(base).settlement, snap.settlement);
+  base.wallets[0]!.onchainYt = 0;
+  base.manualHedges[0]!.qty = 120_000;
+  const over = buildCapYtSnapshot(base).settlement!;
+  assert.equal(over.excessShortCap, 50_000);
+  assert.equal(over.lockedPnlUsd, 400);
+  assert.equal(over.remainingCostPerCapUsd, null);
+});
+
+test('不拿市价填补实投和空单均价，不拿部分底息冒充全部，不在过期、零分母或未锁定时返回假利润', () => {
+  const base = input();
+  const wallet = base.wallets[0]!;
+  const view = (patch: Partial<BuildCapYtSnapshotInput>) => buildCapYtSnapshot({ ...base, ...patch }).settlement;
+  assert.equal(view({ wallets: [{ ...wallet, autoClaimedYieldUsd: null }] })?.lockedPnlUsd, null);
+  assert.equal(view({ wallets: [wallet, { ...wallet, walletId: 'two', costUsd: null, onchainYt: 0 }] })?.netCostUsd, null);
+  assert.equal(view({ wallets: [{ ...wallet, accruedCap: 0 }] })?.costPerCapUsd, null);
+  assert.equal(view({ wallets: [{ ...wallet, error: 'offline' }] }), null);
+  assert.equal(view({ storage: { degraded: true, error: 'offline' } }), null);
+  assert.equal(view({ autoHedges: [], manualHedges: [] })?.lockedPnlUsd, null);
+  assert.equal(view({ positionsStatus: 'unavailable' })?.lockedPnlUsd, null);
+  assert.equal(view({ sources: { ...base.sources, positions: { ok: true, at: base.now - 90_000, error: null } } })?.lockedPnlUsd, null);
+  assert.equal(view({ autoHedges: [{ ...base.autoHedges[0]!, markDependentQty: true }] })?.lockedPnlUsd, null);
+  assert.equal(view({ manualHedges: [{ ...base.manualHedges[0]!, entryPriceUsd: null }] })?.lockedPnlUsd, null);
+  assert.equal(view({ wallets: [{ ...wallet, costUsd: 0 }] })?.costPerCapUsd, -0.005);
+});

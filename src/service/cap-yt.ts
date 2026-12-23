@@ -38,7 +38,7 @@ export function openCapYt(dir: string, options: CapYtServiceOptions, hooks: CapY
       overviewStatus: () => feed.overviewStatus(),
       history: (range, signal, opts) => feed.history(range, signal, opts),
       refresh: signal => feed.refreshNow(signal),
-      saveCostBasis: (walletId, costUsd) => feed.saveCostBasis(walletId, costUsd),
+      saveCostBasis: feed.saveCostBasis,
       saveManualHedge: input => feed.saveManualHedge(input),
       deleteManualHedge: id => feed.deleteManualHedge(id),
       alertsView: () => feed.alertsView(),

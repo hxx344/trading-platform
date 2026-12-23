@@ -1,6 +1,6 @@
 // Cap Pendle YT 独立监控本地持久化（cap-yt.sqlite，docs/cap-yt.md）。
 // - 独立 WAL SQLite，绝不触碰 executor-live.sqlite 或 asset.sqlite；
-// - 仅保存按 wallet_id 索引的投入成本（USDC）、手动 CAP 空单对冲记录与 5 分钟桶样本，严禁写入 42 位以太坊地址；
+// - 按 wallet_id 索引投入成本与底息补录，严禁写入 42 位以太坊地址；
 // - 打开失败时优雅降级为内存空态并禁用写操作，不阻断服务启动。
 import { randomUUID } from 'node:crypto';
 import { join } from 'node:path';
@@ -27,8 +27,8 @@ const CAP_YT_SAMPLE_RETENTION_MS = 180 * 86_400_000;
 
 export interface CapYtStore extends CapYtAlertPersistence {
   status(): { degraded: boolean; error: string | null };
-  listCostBasis(): ReadonlyMap<string, number>;
-  saveCostBasis(walletId: string, costUsd: number | null, now: number): void;
+  listCostBasis(): ReadonlyMap<string, { costUsd: number | null; claimedYieldOverrideUsd: number | null }> | null;
+  saveCostBasis(walletId: string, costUsd: number | null | undefined, now: number, claimedYieldOverrideUsd?: number | null): void;
   listManualHedges(): CapYtManualHedgeRecord[] | null;
   saveManualHedge(input: { id?: string; venue: string; qty: number; entryPriceUsd: number | null; note: string }, now: number): CapYtManualHedgeRecord;
   deleteManualHedge(id: string): boolean;
@@ -55,6 +55,11 @@ export function createCapYtStore(options: { dir?: string; log?: (line: string) =
       CREATE TABLE IF NOT EXISTS cap_yt_cost_basis (
         wallet_id TEXT PRIMARY KEY,
         cost_usd REAL NOT NULL,
+        updated_at INTEGER NOT NULL
+      );
+      CREATE TABLE IF NOT EXISTS cap_yt_claim_overrides (
+        wallet_id TEXT PRIMARY KEY,
+        claimed_usd REAL NOT NULL,
         updated_at INTEGER NOT NULL
       );
       CREATE TABLE IF NOT EXISTS cap_yt_manual_hedges (
@@ -133,28 +138,44 @@ export function createCapYtStore(options: { dir?: string; log?: (line: string) =
       return { degraded: degraded || closed || !db, error: lastError };
     },
     listCostBasis() {
-      const out = new Map<string, number>();
-      if (!db || degraded || closed) return out;
+      if (!db || degraded || closed) return null;
       try {
-        const rows = db.prepare('SELECT wallet_id, cost_usd FROM cap_yt_cost_basis').all() as Array<{ wallet_id: string; cost_usd: number }>;
+        const rows = db.prepare(`SELECT wallet_id, cost_usd, claimed_usd FROM cap_yt_cost_basis
+          FULL OUTER JOIN cap_yt_claim_overrides USING (wallet_id)`).all();
+        const out = new Map<string, { costUsd: number | null; claimedYieldOverrideUsd: number | null }>();
         for (const row of rows) {
-          if (typeof row.wallet_id === 'string' && typeof row.cost_usd === 'number' && Number.isFinite(row.cost_usd) && row.cost_usd >= 0) {
-            out.set(row.wallet_id, row.cost_usd);
-          }
+          const amount = (v: unknown): v is number | null => v === null || (typeof v === 'number' && Number.isFinite(v) && v >= 0 && v <= 1e9);
+          if (typeof row.wallet_id !== 'string' || !amount(row.cost_usd) || !amount(row.claimed_usd)) throw new Error('钱包金额无效');
+          out.set(row.wallet_id, { costUsd: row.cost_usd, claimedYieldOverrideUsd: row.claimed_usd });
         }
+        return out;
       } catch (error) {
-        lastError = sanitizeCapYtError(error, '读取投入成本失败');
+        lastError = sanitizeCapYtError(error, '读取钱包成本与底息失败');
+        return null;
       }
-      return out;
     },
-    saveCostBasis(walletId, costUsd, now) {
+    saveCostBasis(walletId, costUsd, now, claimedYieldOverrideUsd) {
       const handle = requireDb();
-      if (costUsd === null) {
-        handle.prepare('DELETE FROM cap_yt_cost_basis WHERE wallet_id = ?').run(walletId);
-      } else {
-        handle.prepare(
-          'INSERT INTO cap_yt_cost_basis (wallet_id, cost_usd, updated_at) VALUES (?, ?, ?) ON CONFLICT(wallet_id) DO UPDATE SET cost_usd = excluded.cost_usd, updated_at = excluded.updated_at',
-        ).run(walletId, costUsd, now);
+      handle.exec('BEGIN IMMEDIATE');
+      try {
+        if (costUsd === null) {
+          handle.prepare('DELETE FROM cap_yt_cost_basis WHERE wallet_id = ?').run(walletId);
+        } else if (costUsd !== undefined) {
+          handle.prepare(
+            'INSERT INTO cap_yt_cost_basis (wallet_id, cost_usd, updated_at) VALUES (?, ?, ?) ON CONFLICT(wallet_id) DO UPDATE SET cost_usd = excluded.cost_usd, updated_at = excluded.updated_at',
+          ).run(walletId, costUsd, now);
+        }
+        if (claimedYieldOverrideUsd === null) {
+          handle.prepare('DELETE FROM cap_yt_claim_overrides WHERE wallet_id = ?').run(walletId);
+        } else if (claimedYieldOverrideUsd !== undefined) {
+          handle.prepare(`INSERT INTO cap_yt_claim_overrides (wallet_id, claimed_usd, updated_at) VALUES (?, ?, ?)
+            ON CONFLICT(wallet_id) DO UPDATE SET claimed_usd = excluded.claimed_usd, updated_at = excluded.updated_at`)
+            .run(walletId, claimedYieldOverrideUsd, now);
+        }
+        handle.exec('COMMIT');
+      } catch (error) {
+        handle.exec('ROLLBACK');
+        throw error;
       }
       lastError = null;
     },

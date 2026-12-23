@@ -110,6 +110,9 @@
 .aster-desk .capyt-kv-grid>div{display:flex;flex-direction:column;gap:2px;min-width:0}
 .aster-desk .capyt-kv-grid dt{font-size:.72rem;color:var(--text-tertiary)}
 .aster-desk .capyt-kv-grid dd{margin:0;font-size:.86rem;font-weight:550;color:var(--text-primary);overflow-wrap:anywhere}
+.aster-desk .capyt-settlement{grid-template-columns:repeat(4,minmax(0,1fr))}
+.aster-desk .capyt-settlement>div:nth-child(-n+4) dd{font-size:1.05rem}
+.aster-desk .capyt-settlement + .capyt-note .capyt-badge{white-space:normal;overflow-wrap:anywhere}
 
 /* 对冲方案：紧凑单行参数栏 + 顶部结论条 + 子表切换 */
 .aster-desk .capyt-param-bar{display:flex;align-items:flex-end;flex-wrap:wrap;gap:10px 12px;padding:10px 12px;border:1px solid var(--surface-4);border-radius:var(--radius-sm);background:var(--surface-1)}

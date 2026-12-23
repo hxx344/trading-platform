@@ -56,6 +56,9 @@ async function startCapYtPage(t, size, { empty = false, initialClock = Date.UTC(
       alertNotify: () => true,
       alertSendTest: async text => { sentTests.push(text); },
       clients: {
+        async fetchInterest(addresses, head) {
+          return { head, through: head, amounts: new Map(addresses.map(a => [a, a === W1_ADDR ? 500 : 0])) };
+        },
         async fetchOnchainYt(addresses) {
           const balances = new Map();
           for (const a of addresses) {
@@ -299,7 +302,7 @@ async function startCapYtPage(t, size, { empty = false, initialClock = Date.UTC(
           return feed.history(range, sig);
         },
         refresh: sig => feed.refreshNow(sig),
-        saveCostBasis: (walletId, costUsd) => feed.saveCostBasis(walletId, costUsd),
+        saveCostBasis: feed.saveCostBasis,
         saveManualHedge: input => feed.saveManualHedge(input),
         deleteManualHedge: id => feed.deleteManualHedge(id),
         alertsView: () => {
@@ -345,6 +348,53 @@ async function startCapYtPage(t, size, { empty = false, initialClock = Date.UTC(
 }
 
 describe('cap-yt browser', { concurrency: 2 }, () => {
+  test('已领底息自动回溯、累计覆盖与清空，配对锁价独立于现价，持仓过期撤下', async t => {
+    const { page, consoleErrors, refreshWith } = await startCapYtPage(t, viewport, {
+      initialClock: Date.UTC(2026, 11, 22),
+    });
+    const panel = page.getByRole('region', { name: '当前锁定盈亏与 CAP 成本' });
+    await panel.getByText('2 个钱包缺少原始投入', { exact: false }).waitFor();
+    await panel.getByRole('button', { name: '填写投入与底息' }).click();
+    const inputs = page.locator('.capyt-inline-edit');
+    const save = async i => {
+      const button = inputs.nth(i).getByRole('button');
+      await Promise.all([page.waitForResponse(r => r.url().endsWith('/api/cap-yt/cost-basis')), button.click()]);
+      await button.filter({ hasText: /^保存$/ }).waitFor();
+    };
+    await page.getByLabel('主力钱包 投入成本 USDC').fill('5000');
+    await save(0);
+    await page.getByLabel('新增仓位 投入成本 USDC').fill('1000');
+    await save(1);
+    // 148250 × 0.0428 − 6000 + 500 = 845.10，余下空单不计入。
+    await panel.getByText('+$845.10', { exact: true }).waitFor();
+    await panel.getByText(/超额空单 231,750 CAP/).waitFor();
+    await panel.getByText('$0.037099', { exact: true }).waitFor();
+    const override = page.getByLabel('主力钱包 补录已领底息 USD');
+    await override.fill('0');
+    await save(0);
+    await panel.getByText('+$345.10', { exact: true }).waitFor();
+    await override.fill('250');
+    await save(0);
+    await panel.getByText('+$595.10', { exact: true }).waitFor();
+    await override.fill('');
+    await save(0);
+    await panel.getByText('+$845.10', { exact: true }).waitFor();
+    await refreshWith('rateOnly');
+    await page.getByText('$CAP 现价 —', { exact: true }).waitFor();
+    for (const size of [viewport, mobile]) {
+      await page.setViewportSize(size);
+      await panel.getByText('+$845.10', { exact: true }).waitFor();
+      await assertCleanLayout(page, '锁定盈亏 ' + size.width);
+      if (process.env.CAP_YT_SCREENSHOT_DIR) {
+        await panel.screenshot({ caret: 'initial', path: process.env.CAP_YT_SCREENSHOT_DIR + '/lock-' + size.width + '.png' });
+      }
+    }
+    await page.setViewportSize(viewport);
+    await refreshWith('stale');
+    await panel.getByText(/等待空单持仓更新/).waitFor();
+    assert.equal(await panel.getByText('+$845.10', { exact: true }).count(), 0);
+    assert.deepEqual(consoleErrors.filter(s => !s.includes('404')), []);
+  });
   test('桌面 1280×800：4 分区路由、双进度条、健康抽屉、成本编辑、对冲方案与空单、告警 L089 与 R3 时效保护', async t => {
     const { page, site, consoleErrors, failedUrls, sentTests, getAlertsPollCount, getHistoryPollCount, bumpAlertsOnServer, refreshWith } = await startCapYtPage(t, viewport);
 

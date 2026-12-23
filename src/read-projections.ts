@@ -451,6 +451,7 @@ export function readTokenCapYtView(view: CapYtSnapshotView): unknown {
     campaign: { ...view.campaign },
     market: { ...view.market },
     position: { ...view.position },
+    settlement: view.settlement,
     hedge: {
       autoShortCap: view.hedge.autoShortCap,
       manualShortCap: view.hedge.manualShortCap,
@@ -485,6 +486,7 @@ export function readTokenCapYtView(view: CapYtSnapshotView): unknown {
       allocatedSharePct: w.allocatedSharePct,
       asOf: w.asOf,
       costUsd: w.costUsd,
+      claimedYieldUsd: w.claimedYieldUsd,
       currentValueUsd: w.currentValueUsd,
       expectedYieldUsd: w.expectedYieldUsd,
       expectedRemainingCap: w.expectedRemainingCap,

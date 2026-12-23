@@ -117,6 +117,7 @@
 .cx-spreads small b{font-weight:500}
 .cx-trend{display:grid;grid-template-columns:minmax(0,1fr);gap:var(--space-sm);padding:var(--space-md) var(--space-lg);border-top:1px solid var(--border);font-size:.8125rem}
 .cx-trend h3{font-size:.9375rem;color:var(--text-primary)}
+.cx-trend>small{text-wrap:balance;word-break:keep-all}
 .cx-trend-key,.cx-trend-key span{display:flex;align-items:center;flex-wrap:wrap;gap:var(--space-xs);color:var(--text-secondary)}
 .cx-trend-key{column-gap:var(--space-lg)}
 .cx-trend-key span::before{content:"";width:1.1rem;border-top:2px solid var(--info)}

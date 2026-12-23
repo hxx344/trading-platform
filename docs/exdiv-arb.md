@@ -34,6 +34,10 @@
   - 不开放只读令牌访问 `/api/exdiv-arb/bitget-koru/*`；
   - 不改动 `src/live/*` 全局连接器准入规则、`src/crossex/*`、`deploy/install.sh`；
   - 全程以替身与隔离临时库验收，不触碰真实账户下单、`probes/` 或服务器部署，禁止 WSL。
+- **实施与验收回填（2026-12-24，提交 `68f7f307` → `4eded469` → `d369a5f9`）**：
+  - 已完整删除旧 `src/exdiv-arb/okx-koru/*`、旧前端组件及旧测试（22 文件，净减逾 22k 行），在 `src/exdiv-arb/bitget-koru/` 内落地独立子引擎与三所薄适配器（不改 `src/live/*` 全局准入规则）；
+  - 接线同步覆盖 `src/exdiv-arb/{http,module,scheduler}.ts`、`src/service/{exdiv-arb,domain-assembly,l205-wiring,independent-trade-requests,main,native-accounts-assembly,security-wiring}.ts`、`src/security/{step-up,step-up-scope}.ts` 与 `scripts/dev-exdiv-arb.ts`；L205 provider #5 接入 `exdivBitgetKoruReserveQuotaGroup` 单组原子配额预留（按单边名义额计额）与 `claim.environment`、`engineUsesOilBinance` 独立归因；
+  - 经两轮独立只读 R3 审查 + 增量复审 + 终审闭环全部 8 项 P0 与 26 项 P1（详见 [审查记录](reviews/2026-12-24-exdiv-bitget-koru.md)）；`pnpm check`、`pnpm lint:ts`（0 违规）、`web` `tsc`、`pnpm build:web`、定向/回归单测 145/145 与无头 Chrome 1280/390 验收通过。
 
 ---
 

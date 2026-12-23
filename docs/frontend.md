@@ -124,7 +124,7 @@
 | 交易中心 | CrossEx | `#/crossex` | 服务开启 CrossEx（`modules.crossExKoru`，默认开启，可在模块开关停用） | 《CrossEx 分时等股对冲（R3，回滚 v0.302.1）》，做法见 [crossex.md](crossex.md) |
 | 交易中心 | 交易账户 | `#/native-accounts`（聚焦单所 `#/native-accounts/<venue>`） | 总是显示 | 《交易账户独立模块与原生跨所页精简（`#/native-accounts`，v0.269.0，R3，回滚版本 v0.268.0）》 |
 | 交易中心 | DEX 价差 | `#/varlighter`，子页 `#/varlighter/ready`（实盘）、`#/varlighter/settings`（设置）、`#/varlighter/arb`（自适应套利）、`#/varlighter/maker`（预测挂单）、`#/varlighter/order-bench`（下单测速）、`#/varlighter/accounts`（资产，v0.249.0）；v0.237.0 起其余旧子页地址回到总览 | 服务开启该模块（`modules.varlighter`，默认开启，`"varLighter": false` 关闭，遗留 `"external"` 折算为 `false`） | 《DEX 价差页》（以最上面三条「v0.249.0 资产」「v0.238.0 恢复」「v0.237.0 精简」为准，下面各条是历史做法），内容见 [varlighter.md](varlighter.md) 第 10 节、[dexspread.md](dexspread.md) 第 10–49 节 |
-| 交易中心 | 除息套利 | `#/exdiv-arb`，子页 `#/exdiv-arb/desk`、`#/exdiv-arb/positions`、`#/exdiv-arb/settings`、`#/exdiv-arb/okx-koru` | 启用除息套利（`modules.exdivArb`，默认开启；常驻只读监控，实盘需显式切换并录入/复用账户） | 《除息套利页（`#/exdiv-arb`，R3，回滚版本 v0.256.0）》《除息套利 OKX 原生 1:3 Maker-Taker 页签（`#/exdiv-arb/okx-koru`，R3，回滚版本 `v0.354.0`）》，内容见 [exdiv-arb.md](exdiv-arb.md) |
+| 交易中心 | 除息套利 | `#/exdiv-arb`，子页 `#/exdiv-arb/desk`、`#/exdiv-arb/positions`、`#/exdiv-arb/settings`、`#/exdiv-arb/bitget-koru` | 启用除息套利（`modules.exdivArb`，默认开启；常驻只读监控，实盘需显式切换并录入/复用账户） | 《除息套利页（`#/exdiv-arb`，R3，回滚版本 v0.256.0）》《除息套利 Bitget 50× 跨所四腿 + 海力士保证金护盾页签（`#/exdiv-arb/bitget-koru`，R3，回滚版本 `v0.367.0`）》，内容见 [exdiv-arb.md](exdiv-arb.md) |
 | 策略与风险 | 资金费组合 | `#/fundingbook`，子页 `#/fundingbook/plan`、`#/fundingbook/paper`、`#/fundingbook/settings` | 启用资金费组合（`modules.fundingbook`，默认显示入口但策略关闭，在本页设置里打开） | 《资金费组合页》，内容见 [fundingbook.md](fundingbook.md) |
 | 策略与风险 | 资金费套利 | `#/funding-arb`（单币详情 `#/funding-arb/<crypto\|equity>/<SYMBOL>`） | 命令行入口默认启用（`modules.fundingArb` 为真时显示） | 《跨所资金费套利监控页（`#/funding-arb`，R2，回滚版本 v0.287.1）》，做法见 [funding-arb.md](funding-arb.md) |
 | 期权 | 期权 | `#/options`，子页 `#/options/positions`、`#/options/orders`、`#/options/performance`、`#/options/rfq`、`#/options/ai`、`#/options/iv` | 已配置期权（`modules.options`，后台重试期间也显示）或启用 Deribit IV 监控（`modules.optionsIv`） | 《期权页》，做法见 [options.md](options.md) |
@@ -1594,7 +1594,17 @@ DEX 价差详情在采集缺口处断开价差、基线和入场带。图形限�
 
 web/src 的 eth-browser-wallet 保持异步发现前后的钱包选择，apyx-vault-shared 只在提供者变化时重新订阅，不改签名授权。svg-plot-geometry 保留 Apyx 阶梯跳点、缺口和真实时间，连续曲线保留按像素抽样。CrossEx 双入口按场所和计价币展示，全部成交按实际流列出筛选场所，非 USDT 计价说明不折算合计成本，chain-arb 在报价失效时撤下旧收益，asset 返回实际刷新任务，金额格式化保留精度。复用现有 React 与 SVG、轮询和交互，异常不替换已选钱包、不编造数值。桌面与手机用离线替身验证。无数据和路由变动，核清未决后可回退 v0.345.1。
 
-## 除息套利 OKX 原生 1:3 Maker-Taker 页签（`#/exdiv-arb/okx-koru`，R3，回滚版本 `v0.354.0`）
+## 除息套利 Bitget 50× 跨所四腿 + 海力士保证金护盾页签（`#/exdiv-arb/bitget-koru`，R3，回滚版本 `v0.367.0`）
+
+- **对照与定位**：完整替换旧单所 `#/exdiv-arb/okx-koru` 子页签（旧 `#/exdiv-arb/okx-koru` 访问回退总览，不留死路由或别名）；挂载于 `#/exdiv-arb` 下第 5 子页签 **「Bitget 50× 四腿」**。组件位于 `web/src/exdiv-arb/{ExDivBitgetKoruTab.tsx,BitgetKoruAccountsPanel.tsx,BitgetKoruPreviews.tsx,use-bitget-koru.ts,bitget-koru-form.ts}`，样式位于 `web/src/exdiv-arb/exdiv-arb.css`（`.exdiv-bg-*`），全量使用设计令牌、零内联 `style=`、零 `<script>`，兼容严格 CSP。
+- **核心交互与防误操作**：
+  - 固定禁止反向徽标（Bitget 仅允许多 `KORUUSDT` + 空海力士）。
+  - **两步派息条款强门禁**：字段与 `src/exdiv-arb/bitget-koru/types.ts` 1:1 对齐，只减窗口状态读 `risk.reduceOnlyWindowActive`；编辑任一条款字段自动清零 `confirmed` 与勾选框，须先点击「保存条款」（`confirmed: false`），无未保存改动后再携带 `expectedRevision` 与 `dividendTerms.expectedTermsHash`（纯 JS FIPS 180-4 SHA-256，与后端逐位一致）二次确认。
+  - **预览→执行防漂移**：开仓表单明示 `defaultSliceUsd`/`hynixRatio`/`hynixSplitMode` 为已保存配置只读值；执行请求原样携带 `previewId`、`requestDigest`、`expectedTermsRevision`、`expectedTermsHash` 与完整原参数；修改表单或进入 `configDirty` 即清旧预览；行内「只减」「修复」显示当前单户筛选条并支持一键清除。
+  - **安全与权限**：14 条写/凭据路由均带 `requestId` 幂等与 Step-Up 分级（`open`/`close`/`stop`/`rebalance` 归 `trade` 档），20 条 `/api/exdiv-arb/bitget-koru/*` 路由对只读令牌全部 403；明文密钥仅存组件内存并于保存、切页、卸载及 `window.pagehide` 清零；`stop` 急停使用独立 `stoppingRef` 不被 `busyRef` 锁死；`REFUSAL_HINTS` 由单测动态扫描 `src/exdiv-arb/bitget-koru/` 全部 `BitgetKoruError` 错误码确保零漏项。
+- **验收记录**：`web/test/bitget-koru-form.test.mjs`（9/9）、`web/test/api.test.mjs`（20 条路由分类）与无头 Chrome `web/browser/exdiv-bitget-koru.test.mjs`（1280×800 与 390×844 双视口零 CSP 违规、零内联 `style=`、零横向溢出，覆盖两步条款确认、OKX `source`/`Override`、409 `preview_stale`/503 降级提示、`busy` 急停、凭据清零与旧 `#/exdiv-arb/okx-koru` 回退）全部通过。
+
+## 除息套利 OKX 原生 1:3 Maker-Taker 页签（历史已替换，保留记录；`#/exdiv-arb/okx-koru`，R3，回滚版本 `v0.354.0`）
 
 - **对照与定位**：工作台无同功能页面；挂载在 `#/exdiv-arb` 既有交易中心入口下的第 5 子页签 `#/exdiv-arb/okx-koru`（「OKX 原生 1:3」），不新增顶层导航项，零改动 `workspace-nav.ts` 与 `App.tsx`。切入 `okx-koru` 页签时自动隐藏 `CrossDesk` 与原 4 个子页签，避免与 CrossEx 专户实盘混淆；沿用 `web/src/exdiv-arb/exdiv-arb.css`、`StateViews.tsx`、`use-live-resource.ts`、`domain-trade-requests.ts`、`DomainTradeRecovery.tsx` 与 `tokens.css` 语义令牌，新增 `web/src/exdiv-arb/{ExDivOkxKoruTab.tsx,use-okx-koru.ts,okx-koru-form.ts}`，零内联 `style=`、零 `<script>`、满足生产严格 CSP。
 - **交互边界与权限安全**：

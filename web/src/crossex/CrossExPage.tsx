@@ -331,7 +331,7 @@ function CrossExDesk({ onExpired, retired, initialPair }: PageProps & { initialP
     {state.configured && <Positions key={state.sessionScope + ':' + state.bindingVersion} vm={vm} state={state} onExpired={onExpired} />}
     <div className={vm.marketOnly ? 'cx-books-area cx-market-only' : 'cx-books-area cx-grid'} tabIndex={-1}>
       <Quotes mainSymbol={vm.mainSymbol} marketOnly={vm.marketOnly} emptyAmount={vm.draft.action === 'open' && vm.draft.unit === 'amount' && !vm.draft.amount.trim()} key={state.sessionScope} market={state.market} pricing={pricing} now={now} preview={vm.preview}
-        short={vm.draft.short} feeBps={vm.estimate?.plan?.feeBps} retired={retired} pair={vm.activePair} />
+        short={vm.draft.short} feeBps={vm.estimate?.plan?.feeBps} retired={retired} pair={vm.activePair} onExpired={onExpired} />
       {!vm.marketOnly && <>
         <Ticket vm={vm} state={state} />
         <Risk market={state.market} pricing={pricing} now={now} live={!!state.account} busyJob={vm.busyJob} existingQty={vm.existingQty} pair={vm.activePair} marginUnit={vm.isLegacyExec ? 'USDT' : 'USD'} />

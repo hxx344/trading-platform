@@ -1,0 +1,101 @@
+import assert from 'node:assert/strict';
+import { test } from 'node:test';
+import { PAIR_PRESETS, legacyKoruPair } from '../../src/crossex/pair.ts';
+import { PRICE_HOUR_MS as hour, perpetualPriceIdentity } from '../../src/vendor/perpetual-price-history.ts';
+import { LIVE_WINDOW, hourlySpread, readSpreadHistory, recordSpread, spreadPair, spreadUnit, topSpread } from '../src/crossex/spread-series.ts';
+
+const bn = legacyKoruPair('BINANCE');
+const book = (at, bid, ask) => ({ at, bids: [[bid, '1']], asks: [[ask, '1']] });
+const a = book(10000, '99', '100'), b = book(12000, '101', '102');
+const initial = { rows: [], gap: true };
+
+test('KORU 按完整场所与实际方向确定多空和监控目录，排除异币与同名异物', () => {
+  assert.deepEqual(spreadPair(bn).history, { base: 'EQUITY:KORU', longKey: 'gate:KORU_USDT', shortKey: 'binance:KORUUSDT' });
+  assert.equal(spreadPair(legacyKoruPair('OKX')).history.shortKey, 'okx:KORU-USDT-SWAP');
+  const reverse = spreadPair({ ...bn, legA: { ...bn.legA, side: 'SHORT' }, legB: { ...bn.legB, side: 'LONG' } });
+  assert.equal(reverse.reverse, true);
+  assert.equal(reverse.history.longKey, 'binance:KORUUSDT');
+  assert.equal(reverse.history.shortKey, 'gate:KORU_USDT');
+  assert.equal(spreadPair({ ...bn, ratio: '2' }).history, null);
+  assert.equal(spreadPair({ ...bn, legB: { ...bn.legB, side: 'LONG' } }).history, null);
+  assert.equal(spreadPair({ ...bn, legB: { ...bn.legB, symbol: 'BINANCE_FUTURE_KORU_USDC' } }), null);
+  assert.equal(spreadPair({ ...bn, legA: { ...bn.legA, venue: 'OKX' } }), null);
+  assert.equal(spreadPair({ ...bn, legB: { ...bn.legB, symbol: 'ASTER_FUTURE_KORU_USDT', venue: 'ASTER' } }).history.shortKey, 'aster:KORUUSDT');
+  assert.equal(spreadPair({ ...bn, legA: { ...bn.legA, symbol: 'GATE_FUTURE_TQQQ_USDT' },
+    legB: { ...bn.legB, symbol: 'BINANCE_FUTURE_TQQQ_USDT' } }), null);
+});
+
+test('普通一档分别按买入价计算正、负、零价差，A 空 B 多反向取价', () => {
+  assert.equal(topSpread('0.0000001001', '0.0000001'), '10.00000000');
+  assert.equal(topSpread('1', '0'), undefined);
+  assert.equal(topSpread('bad', '1'), undefined);
+  const { last } = recordSpread(initial, a, b, false, false);
+  assert.equal(last.time, 12000);
+  assert.equal(last.open, 100);
+  assert.equal(last.close, -294.11764706);
+  assert.equal(spreadUnit(last, 'USDT').open, 1);
+  assert.equal(spreadUnit(last, 'USDT').close, -3);
+  assert.equal(spreadUnit(last, 'bp').open, 100);
+  assert.equal(last.first, '100');
+  assert.equal(last.second, '101');
+  const reverse = recordSpread(initial, a, b, true, false).last;
+  assert.equal(reverse.open, last.close);
+  assert.equal(reverse.close, last.open);
+  assert.equal(recordSpread(initial, a, book(10000, '100', '101'), false, false).last.open, 0);
+  assert.equal(recordSpread(initial, a, book(10000, '104', '103'), false, false).last, undefined);
+});
+
+test('异标的只按 A、B 原序显示每单位中间价差，不使用对冲倍数', () => {
+  const pair = spreadPair(PAIR_PRESETS.find(p => p.legB.symbol === 'GATE_FUTURE_EWY_USDT'));
+  assert.equal(pair.history, null);
+  const { last } = recordSpread(initial, a, b, pair.reverse, true);
+  assert.equal(last.difference, -2);
+  assert.equal(last.first, '99.5');
+  assert.equal(last.second, '101.5');
+  assert.equal(last.open, undefined);
+});
+
+test('采样按源秒去重，缺腿、时差超限、任一腿倒序和长时间停顿留下缺口，保留窗口有界', () => {
+  const add = (trail, x, y) => recordSpread(trail, x && { ...a, at: x }, y && { ...b, at: y }, false, false);
+  const start = add(initial, 10000, 12000);
+  assert.equal(add(start, 11999, 12500), start);
+  for (const lost of [add(start, null, 12001), add(start, 10000, 12001), add(start, 13000, 11999)]) {
+    assert.ok(lost.gap);
+    assert.equal(lost.rows.length, 1);
+    const recovered = add(lost, 13000, 13000);
+    assert.deepEqual(recovered.rows[1], { time: 12500 });
+    assert.equal(recovered.gap, false);
+  }
+  assert.deepEqual(add(start, 18000, 18000).rows[1], { time: 15000 });
+  const later = 12000 + LIVE_WINDOW;
+  assert.equal(add(start, later, later).rows.length, 1);
+});
+
+test('历史拒绝过期身份、倍率、计价币、错误场所、未来记录与缺腿，只按同一已收盘小时相减', () => {
+  const now = Date.UTC(2026, 11, 23, 12);
+  const pair = spreadPair(bn).history;
+  const leg = (key, points, base = pair.base, multiplier = 1) => {
+    const [exchange, symbol] = key.split(':');
+    const identity = perpetualPriceIdentity({ base, exchange, symbol, multiplier, quoteCurrency: 'USDT' });
+    return { key, identity, exchange, symbol, currency: 'USDT', status: 'ready', fetchedAt: now,
+      from: now - 72 * hour, to: now, points, error: '', backfillComplete: false };
+  };
+  const long = leg(pair.longKey, [{ time: now - 2 * hour, close: 100 }, { time: now, close: 100 }]);
+  const short = leg(pair.shortKey, [{ time: now - 2 * hour, close: 99 }, { time: now - hour, close: 100 }, { time: now, close: 102 }]);
+  const report = { schemaVersion: 1, intervalMs: hour, generatedAt: now, legs: { [long.key]: long, [short.key]: short } };
+  assert.equal(readSpreadHistory(report, pair, 'USDT', now), report);
+  assert.equal(readSpreadHistory(report, pair, 'USDC', now), null);
+  assert.equal(readSpreadHistory(report, spreadPair(legacyKoruPair('OKX')).history, 'USDT', now), null);
+  assert.equal(readSpreadHistory(report, pair, 'USDT', now - 6000), null);
+  for (const bad of [leg(long.key, [], 'KORU'), leg(long.key, [], pair.base, 1000), undefined]) {
+    assert.equal(readSpreadHistory({ ...report, legs: { ...report.legs, [long.key]: bad } }, pair, 'USDT', now), null);
+  }
+  for (const days of [3, 7, 30]) {
+    const rows = hourlySpread(long.points, short.points, days, now + 12345);
+    assert.equal(rows.length, days * 24);
+    assert.equal(rows[0].time, now - (days * 24 - 1) * hour);
+    assert.deepEqual(rows.slice(-3).map(p => p.difference), [-100, undefined, 200]);
+    assert.deepEqual(rows.slice(-3).map(p => spreadUnit(p, 'USDT').difference), [-1, undefined, 2]);
+    assert.equal(rows.at(-1).time, now);
+  }
+});

@@ -1,0 +1,126 @@
+import Decimal from '../../../src/vendor/decimal.mjs';
+import type { Book } from '../../../src/crossex/market.ts';
+import { parseSymbolInfo } from '../../../src/crossex/pair.ts';
+import type { PairConfig } from '../../../src/crossex/types.ts';
+import { PRICE_HOUR_MS, validatePerpetualPriceHistory, type PriceHistoryDays } from '../../../src/vendor/perpetual-price-history.ts';
+import { entryIdentity } from './entry-identity.ts';
+
+export const LIVE_WINDOW = 15 * 60_000;
+
+export function spreadPair({ legA, legB, ratioMode, ratio }: PairConfig) {
+  const a = parseSymbolInfo(legA.symbol), b = parseSymbolInfo(legB.symbol);
+  if (!a || !b || a.venue !== legA.venue || b.venue !== legB.venue || a.quote !== b.quote || a.symbol === b.symbol) return null;
+  const raw = { a, b, history: null, reverse: false };
+  // 异标的或非等量多空仅对比每单位中间价，不能当作开平仓价差。
+  if (a.base !== b.base) return raw;
+  const left = entryIdentity(a.venue, a.base, a.quote), right = entryIdentity(b.venue, b.base, b.quote);
+  if (!left || !right || left.equity !== right.equity) return null;
+  if (legA.side === legB.side || ratioMode !== 'qty' || !new Decimal(ratio).eq(1)) return raw;
+  const reverse = legA.side === 'SHORT';
+  const keyA = a.venue.toLowerCase() + ':' + left.native;
+  const keyB = b.venue.toLowerCase() + ':' + right.native;
+  const history = {
+    base: left.equity ? 'EQUITY:' + left.equity : a.base,
+    longKey: reverse ? keyB : keyA, shortKey: reverse ? keyA : keyB,
+  };
+  return { a, b, history, reverse };
+}
+
+type HistoryPair = NonNullable<NonNullable<ReturnType<typeof spreadPair>>['history']>;
+
+function spread(sell?: string, buy?: string) {
+  if (!sell || !buy) return undefined;
+  try {
+    const s = new Decimal(sell);
+    const b = new Decimal(buy);
+    if (!s.isFinite() || !b.isFinite() || b.lte(0) || s.lte(0)) return undefined;
+    const delta = s.minus(b);
+    return { bp: delta.times(10000).div(b).toFixed(8), price: delta.toNumber() };
+  } catch {
+    return undefined;
+  }
+}
+
+export function topSpread(sell?: string, buy?: string) {
+  return spread(sell, buy)?.bp;
+}
+
+export type SpreadPoint = {
+  time: number;
+  open?: number; close?: number; difference?: number;
+  openPrice?: number; closePrice?: number; differencePrice?: number;
+  first?: string; second?: string; firstBid?: string; secondAsk?: string;
+};
+
+export function spreadUnit(p: SpreadPoint, unit: string): SpreadPoint {
+  if (unit === 'bp' || p.first == null) return p;
+  return p.open != null ? { ...p, open: p.openPrice, close: p.closePrice } : { ...p, difference: p.differencePrice ?? p.difference };
+}
+type Sample = SpreadPoint & { atA: number; atB: number };
+export type Trail = { rows: SpreadPoint[]; last?: Sample; gap: boolean };
+
+// 调用方先经 displayBook 核对规格、撤盘和时效。以两腿中较新的源时刻落点，
+// 每秒保留首个有效样本。只重绘页面、改变委托量或收到同一盘口时不增加样本。
+export function recordSpread(trail: Trail, a: Book | null, b: Book | null, reverse: boolean, raw: boolean): Trail {
+  const { last, rows } = trail;
+  const pause = () => trail.gap ? trail : { ...trail, gap: true };
+  if (!a || !b || Math.abs(a.at - b.at) > 2000) return pause();
+  const time = Math.max(a.at, b.at);
+  if (last) {
+    if (a.at < last.atA || b.at < last.atB) return pause();
+  }
+  const [first, second] = reverse ? [b, a] : [a, b];
+  const bid = first.bids[0]?.[0], ask = first.asks[0]?.[0];
+  const bid2 = second.bids[0]?.[0], ask2 = second.asks[0]?.[0];
+  if (!bid || !ask || !bid2 || !ask2 || new Decimal(bid).gt(ask) || new Decimal(bid2).gt(ask2)) return pause();
+  if (last && Math.floor(time / 1000) === Math.floor(last.time / 1000)) return trail;
+  const point: Sample = { time, atA: a.at, atB: b.at };
+  if (raw) {
+    const midA = new Decimal(bid).plus(ask).div(2), midB = new Decimal(bid2).plus(ask2).div(2);
+    point.difference = midA.minus(midB).toNumber();
+    point.first = midA.toFixed();
+    point.second = midB.toFixed();
+  } else {
+    const open = spread(bid2, ask), close = spread(bid, ask2);
+    if (!open || !close) return pause();
+    point.open = Number(open.bp);
+    point.close = Number(close.bp);
+    point.openPrice = open.price;
+    point.closePrice = close.price;
+    point.first = ask;
+    point.second = bid2;
+    point.firstBid = bid;
+    point.secondAsk = ask2;
+  }
+  const next = rows.filter(row => row.time > time - LIVE_WINDOW);
+  if (last && next.length && (trail.gap || time - last.time >= 6000)) next.push({ time: (time + last.time) / 2 });
+  next.push(point);
+  return { rows: next, last: point, gap: false };
+}
+
+// 完整读取由监控服务按现行目录校验。这里再次核对两腿身份，绝不把别的
+// 合约、计价币或倍率的收盘记录拼进当前组合。
+export function readSpreadHistory(value: unknown, pair: HistoryPair, quote: string, now: number) {
+  if (!validatePerpetualPriceHistory(value, now)) return null;
+  for (const key of [pair.longKey, pair.shortKey]) {
+    const leg = value.legs[key];
+    if (!leg || leg.currency !== quote) return null;
+    const identity = JSON.parse(leg.identity);
+    if (identity[2] !== pair.base || identity[5] !== 1) return null;
+  }
+  return value;
+}
+
+export function hourlySpread(long: { time: number; close: number }[], short: { time: number; close: number }[], days: PriceHistoryDays, now: number) {
+  const end = Math.floor(now / PRICE_HOUR_MS) * PRICE_HOUR_MS;
+  const buy = new Map(long.map(p => [p.time, p.close])), sell = new Map(short.map(p => [p.time, p.close]));
+  const rows: SpreadPoint[] = [];
+  for (let i = days * 24 - 1; i >= 0; i--) {
+    const time = end - i * PRICE_HOUR_MS;
+    const first = buy.get(time), second = sell.get(time);
+    const diff = first && second ? spread(String(second), String(first)) : null;
+    if (!diff) rows.push({ time });
+    else rows.push({ time, first: String(first), second: String(second), difference: Number(diff.bp), differencePrice: diff.price });
+  }
+  return rows;
+}

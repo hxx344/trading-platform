@@ -1,7 +1,6 @@
-import Decimal from '../../../src/vendor/decimal.mjs';
 import { useState, type ReactNode } from 'react';
 import type { Quote, Market } from '../../../src/crossex/market.ts';
-import { baseCoinOf, formatLegShort, isLegacyKoruPair, legacyKoruSymbol, pairKey, quoteCoinOf, READ_ONLY_MARKET, resolvePair } from '../../../src/crossex/pair.ts';
+import { baseCoinOf, formatLegShort, isLegacyKoruPair, legacyKoruPair, legacyKoruSymbol, pairKey, quoteCoinOf, READ_ONLY_MARKET, resolvePair } from '../../../src/crossex/pair.ts';
 import { compareDepth, type Pricing } from '../../../src/crossex/pricing.ts';
 import type { PairConfig, Preview, ShortVenue, Venue } from '../../../src/crossex/types.ts';
 import { entrySymbols } from './crossex-entry.ts';
@@ -10,6 +9,8 @@ import { clock, stamp } from '../labels.ts';
 import { formatDecimal, marginLegLabels, num, quoteView, VENUE } from './crossex-form.ts';
 import { Callout } from '../StateViews.tsx';
 import { VenueMark } from './VenueMark.tsx';
+import { CrossExSpreadChart } from './CrossExSpreadChart.tsx';
+import { spreadPair, topSpread } from './spread-series.ts';
 
 export function Metric({ name, value, tone }: { name: string; value: ReactNode; tone?: 'up' | 'down' | 'warn' }) {
   return <div className="cx-metric"><span>{name}</span><strong className={tone && 'cx-' + tone}>{value}</strong></div>;
@@ -44,19 +45,8 @@ function bookTime(at?: number) {
 
 const WS_LIMIT: Partial<Record<Venue, number>> = { GATE: 100, BINANCE: 20, OKX: 5, BYBIT: 50, HYPERLIQUID: 20 };
 
-function topSpread(sell?: string, buy?: string) {
-  if (!sell || !buy) return undefined;
-  try {
-    const s = new Decimal(sell);
-    const b = new Decimal(buy);
-    if (!s.isFinite() || !b.isFinite() || b.lte(0) || s.lte(0)) return undefined;
-    return s.minus(b).times(10000).div(b).toFixed(8);
-  } catch {
-    return undefined;
-  }
-}
-
-export function Quotes({ market, pricing, now, short, feeBps, retired, preview, pair, emptyAmount, marketOnly, mainSymbol }: {
+export function Quotes({ market, pricing, now, short, feeBps, retired, preview, pair, emptyAmount, marketOnly, mainSymbol, onExpired }: {
+  onExpired: () => void;
   emptyAmount: boolean; marketOnly: boolean; mainSymbol?: string;
   market: Market; pricing: Pricing | null; now: number; short: ShortVenue; feeBps?: string; retired: boolean; preview: Preview | null; pair?: PairConfig;
 }) {
@@ -132,6 +122,11 @@ export function Quotes({ market, pricing, now, short, feeBps, retired, preview, 
   const topReady = bbo && showSpreadRows && !switching && !regular.skew && gate.book && hedge.book;
   const topOpen = topReady ? topSpread(hedge.book?.bids[0]?.[0], gate.book?.asks[0]?.[0]) : undefined;
   const topClose = topReady ? topSpread(gate.book?.bids[0]?.[0], hedge.book?.asks[0]?.[0]) : undefined;
+  const selected = isLegacy || !pair ? legacyKoruPair(short) : pair;
+  // 分市场与主盘可能同名，不能用主盘小时线指代带前缀的合约。
+  const mainBooks = [market.gate, market.short].every(q => q.venue !== 'HYPERLIQUID' ||
+    (q.bookSpec?.native === baseCoinOf(q.symbol ?? '') && q.bookSpec.at <= time + 1000 && time - q.bookSpec.at < 30_000));
+  const trend = mainBooks ? spreadPair(selected) : null;
   const cards = !switching && <div className="cx-two">
     <QuoteCard quote={market.gate} now={time} long={isLegacy || pair?.legA.side === 'LONG'} label={!isLegacy ? legATitle : undefined} />
     <QuoteCard quote={market.short} now={time} long={!isLegacy && pair?.legB.side === 'LONG'} label={!isLegacy ? legBTitle : undefined} />
@@ -188,6 +183,8 @@ export function Quotes({ market, pricing, now, short, feeBps, retired, preview, 
       {expired && <small className="cx-warn">本批试算快照已过期，等待状态刷新。</small>}
       {showRpiCol && <small className="muted">含 RPI 为完整盘口，已含普通量，仅供参考。CrossEx 实盘按普通盘复核。</small>}
     </div>
+    {trend && !retired && <CrossExSpreadChart key={JSON.stringify([pairKey(selected), market.gate.bookSpec?.native, market.short.bookSpec?.native])} pair={trend} a={gate.book} b={hedge.book}
+      now={time} paused={switching || status === '已暂停'} onExpired={onExpired} />}
     {!marketOnly && cards}
     {showSpreadRows && <details className="cx-fees">
       <summary>价差口径与费用{!bbo && <span>本批往返 {value(fee)} {currency}</span>}</summary>

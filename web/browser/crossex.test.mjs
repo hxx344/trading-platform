@@ -176,6 +176,102 @@ async function tradingSite(t, leverage = { GATE: '25', BINANCE: '20', OKX: '12' 
   return { site, service, positions, orders, changes, flags, books };
 }
 
+test('CrossEx 双腿价差走势跟随 KORU 空腿，一档采样、过期断线、按需小时历史和手机布局', { timeout: 30000 }, async t => {
+  const { site, books, orders } = await tradingSite(t);
+  const browser = await launchBrowser();
+  t.after(async () => browser.close());
+  const page = await openPage(t, browser, site);
+  const chart = page.getByRole('region', { name: '双腿价差走势' });
+  const range = name => chart.getByRole('button', { name, exact: true });
+  const subscribed = short => page.waitForResponse(r => r.url().includes('/api/crossex/books?short=' + short) && r.ok());
+  const history = [];
+  let unavailable = false;
+  let simulatedNow = Date.now();
+  await page.route('**/api/monitor/perpetual/price-history', route => {
+    const request = route.request().postDataJSON();
+    history.push(request);
+    if (unavailable) return route.fulfill({ status: 404, json: { message: '本服务没有配置合约价差行情监控' } });
+    const hour = 3600000, now = simulatedNow, to = Math.floor(now / hour) * hour;
+    const { base, longKey, shortKey } = request.pair;
+    const leg = key => {
+      const [exchange, symbol] = key.split(':');
+      const identity = JSON.stringify([exchange, symbol, base, 'USDT', null, 1, '每股', 'USDT']);
+      const points = Array.from({ length: 72 }, (_, i) => ({
+        time: to - (71 - i) * hour, close: key === longKey ? 10 : 10.01 + Math.sin(i / 5) * 0.04,
+      })).filter((_, i) => key === longKey || i !== 20);
+      return { key, identity, exchange, symbol, currency: 'USDT', status: 'ready', fetchedAt: now,
+        from: to - 72 * hour, to, points, error: '', backfillComplete: false };
+    };
+    return route.fulfill({ json: { schemaVersion: 1, generatedAt: now, intervalMs: hour,
+      legs: { [longKey]: leg(longKey), [shortKey]: leg(shortKey) } } });
+  });
+  await Promise.all([subscribed('BINANCE'), page.goto(site.origin + '/#/crossex')]);
+  await chart.getByText('KORU · 多 Gate / 空 Binance', { exact: true }).waitFor();
+  const key = chart.locator('.cx-trend-key');
+  await key.getByText('+10 bp', { exact: true }).waitFor();
+  await page.getByLabel('每批上限').fill('1518');
+  const start = Date.now() + 1200;
+  const send = async (short, i, bp, skew = 0) => {
+    const at = start + i * 1000;
+    simulatedNow = at;
+    const book = (bid, ask, time = at) => ({ at: time, bids: [[String(bid), '1']], asks: [[String(ask), '1']] });
+    books.push(short, { now: at, gate: book(9.99, 10), hedge: book(10 + bp / 1000, 10.01 + bp / 1000, at - skew),
+      rpi: book(9.999, 10) });
+    if (skew > 2000) await chart.getByText(/采样暂停/).waitFor();
+    else await key.getByText((bp > 0 ? '+' : '') + bp + ' bp', { exact: true }).waitFor();
+  };
+  for (const [i, value] of [14, 12, 16, 8, -4, -12, -8, -3, 6, 9, 15, 19, 12, 7, 10, 16].entries()) await send('BINANCE', i, value);
+  assert.equal(history.length, 0);
+  const capture = async label => {
+    await layout(page, label);
+    if (process.env.TP_CROSSEX_SCREENSHOTS) await chart.screenshot({ path: 'output/playwright/' + label + '.png', caret: 'initial' });
+  };
+  await capture('spread-live-1280');
+  await range('USDT').click();
+  await key.getByText('+0.016 USDT', { exact: true }).waitFor();
+  await range('bp').click();
+  await send('BINANCE', 16, 70, 2001);
+  assert.equal(await key.locator('b').first().innerText(), '—');
+  await send('BINANCE', 17, 40);
+  const path = series => chart.locator('[data-series="' + series + '"] path').first().getAttribute('d');
+  assert.ok((await path('open')).split('M').length >= 3);
+  const plot = chart.locator('svg[role="graphics-document"]');
+  await plot.focus();
+  await plot.press('End');
+  await chart.locator('.svg-plot-tooltip').getByText(/买 10 .*卖 10.04/).waitFor();
+  await plot.press('Escape');
+  await plot.evaluate(node => node.blur());
+  await page.setViewportSize(mobile);
+  await capture('spread-live-390');
+  await range('3 天').click();
+  await chart.getByText('有效 71 / 72 小时').waitFor();
+  assert.deepEqual(history[0], { days: 3, pair: { base: 'EQUITY:KORU', longKey: 'gate:KORU_USDT', shortKey: 'binance:KORUUSDT' } });
+  assert.equal((await path('difference')).split('M').length, 3);
+  await capture('spread-hourly-390');
+  await range('USDT').click();
+  await chart.getByText(/收盘价差 .*USDT/).first().waitFor();
+  assert.equal(history.length, 1);
+  await range('bp').click();
+  unavailable = true;
+  await range('7 天').click();
+  await chart.getByText(/没有配置合约价差/).waitFor();
+  assert.equal(await plot.count(), 0);
+  unavailable = false;
+  await range('重试').click();
+  await chart.getByText('有效 71 / 168 小时').waitFor();
+  await range('实时').click();
+  assert.ok((await path('open')).split('M').length >= 3);
+  await Promise.all([subscribed('OKX'), page.getByRole('button', { name: 'OKX', exact: true }).click()]);
+  await chart.getByText('KORU · 多 Gate / 空 OKX', { exact: true }).waitFor();
+  await page.locator('.cx-quote').getByText('OKX · 空').waitFor();
+  await send('OKX', 22, 20);
+  assert.equal((await path('open')).split('M').length, 2);
+  await range('30 天').click();
+  await chart.getByText('有效 71 / 720 小时').waitFor();
+  assert.equal(history.at(-1).pair.shortKey, 'okx:KORU-USDT-SWAP');
+  assert.equal(orders.length, 0);
+});
+
 test('CrossEx 双盘口独立推送、同批深度、断源回退与切腿，实时行情不放行过期预览', { timeout: 30000 }, async t => {
   const { site, service, flags, books } = await tradingSite(t);
   await service.command('setup', {
@@ -241,6 +337,8 @@ test('CrossEx 双盘口独立推送、同批深度、断源回退与切腿，实
   flags.stale = true;
   await page.locator('.cx-header').getByRole('button', { name: '刷新' }).click();
   await page.locator('.cx-ticket').getByText(/盘口缺失或过期/).first().waitFor();
+  await panel.locator('.cx-trend').getByText(/采样暂停/).waitFor();
+  assert.equal(await panel.locator('.cx-trend-key b').first().innerText(), '—');
   books.push('BINANCE', snapshot());
   await cell('买一', 1).filter({ hasText: '9.995' }).waitFor();
   assert.ok(await button('预览实盘开仓').isDisabled());

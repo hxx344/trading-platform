@@ -92,6 +92,13 @@ jobs:
         # A part takes 25–50 s. A hung part ends at its own limit and still prints its log, instead of holding the job
         # until timeout-minutes cancels it with the log still in a temp file.
         run: |
+          # The install fixtures execute their own helper scripts. Use tmpfs only
+          # if it permits that, leaving the backup and full-order runs unchanged.
+          install_tmp="${TMPDIR:-/tmp}"
+          if [[ -w /dev/shm ]] && opts=$(findmnt -n -o OPTIONS -T /dev/shm) && [[ ,$opts, != *,noexec,* ]]; then
+            install_tmp=/dev/shm
+          fi
+          echo "Install fixture directory: $install_tmp"
           IFS=+ read -ra parts <<< "$PARTS"
           if [[ $PARTS == 8 ]]; then parts+=(backup); fi
           pids=()
@@ -99,7 +106,7 @@ jobs:
             if [[ $part == backup ]]; then
               timeout -k 10s 240s bash deploy/test-backup.sh >"$RUNNER_TEMP/install-backup.log" 2>&1 &
             else
-              timeout -k 10s 240s bash deploy/test-install.sh "$part" >"$RUNNER_TEMP/install-$part.log" 2>&1 &
+              TMPDIR="$install_tmp" timeout -k 10s 240s bash deploy/test-install.sh "$part" >"$RUNNER_TEMP/install-$part.log" 2>&1 &
             fi
             pids+=("$!")
           done

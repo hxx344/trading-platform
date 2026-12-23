@@ -5060,6 +5060,32 @@ test('ADL 单腿排名失败不影响另一腿和成交监测，原因限频记�
   assert.equal(f.orders.length, 2);
 });
 
+test('ADL 最高档排名加密观察，慢排名不阻断下一轮历史核查', async t => {
+  const { f, hit, a } = await adlFixture(t);
+  let release!: () => void;
+  const wait = new Promise<void>(resolve => { release = resolve; });
+  let calls = 0;
+  f.flags.adl.adlRank = async symbol => {
+    calls++;
+    await wait;
+    return { symbol, highest: true, exchange: symbol === a ? '1' : '4', internal: '5' };
+  };
+  f.flags.now += 6000;
+  const ranks = f.service.pollAdl();
+  await new Promise<void>(resolve => setImmediate(resolve));
+  assert.equal(calls, 2);
+  assert.equal(f.orders.length, 2);
+  hit(); f.flags.now += 2000;
+  const history = f.service.pollAdl();
+  await new Promise<void>(resolve => setImmediate(resolve));
+  assert.equal((await f.read()).adl?.incident?.status, 'checking');
+  release();
+  await Promise.all([ranks, history]);
+  assert.equal(calls, 2);
+  await f.tick();
+  assert.equal((await f.read()).adl?.incident?.status, 'done');
+});
+
 test('ADL 未授权、挂单、旧仓、换仓、零仓缺行、错原号、双侧异常、过期盘口和并发急停都不发送', async t => {
   for (const failure of ['disabled', 'open', 'stale', 'replaced', 'missing', 'detail', 'both', 'book', 'kill', 'drift', 'side', 'history']) {
     const { f, hit, events, snapshot, a, b } = await adlFixture(t, failure !== 'disabled');
@@ -5169,7 +5195,7 @@ test('ADL 名义 1:3 只减本次缺口，保持既有偏差；不同步标记�
     available: '10', initialMargin: '0', risks: {}, openBlocked: null };
   const calc = (other: string, filled = '4') => adlReduction(p, state('100', other), state(String(100 - Number(filled)), other),
     { id: '77', symbol: a, side: 'BUY', filled, created: now, at: now }, account, quotes, feed, now, false);
-  assert.deepEqual(calc('30'), { target: p.legB, side: 'SELL', qty: '1.2', price: '', worst: '100', exact: true, moreBatches: false, remainingAfter: '0', depthShrunk: false });
+  assert.deepEqual(calc('30'), { target: p.legB, side: 'SELL', qty: '1.2', price: '', best: '100', worst: '100', exact: true, moreBatches: false, remainingAfter: '0', depthShrunk: false });
   assert.equal(calc('32').qty, '1.2');
   assert.equal(calc('29.19').qty, '0.3');
   assert.throws(() => calc('28.8'));
@@ -5184,7 +5210,7 @@ test('ADL 名义 1:3 只减本次缺口，保持既有偏差；不同步标记�
   quotes.gate.markAt = now;
   // 安全深度 1 < 目标 1.2 且 >= min 0.1 -> 自适应缩批至 1（留 0.2）；低于 min -> 报深度等待回补；50 bp 以内放行
   quotes.short.bids = [['100', '1'], ['99.49', '10']];
-  assert.deepEqual(calc('30'), { target: p.legB, side: 'SELL', qty: '1', price: '', worst: '100', exact: false, moreBatches: true, remainingAfter: '0.2', depthShrunk: true });
+  assert.deepEqual(calc('30'), { target: p.legB, side: 'SELL', qty: '1', price: '', best: '100', worst: '100', exact: false, moreBatches: true, remainingAfter: '0.2', depthShrunk: true });
   quotes.short.bids = [['100', '0.05'], ['99.49', '10']];
   assert.throws(() => calc('30'), /深度/);
   quotes.short.bids = [['100', '1'], ['99.50', '10']];
@@ -6051,6 +6077,7 @@ test('ADL 高韧性改造：瞬时抖动恢复、自适应缩批防碎、全批�
   const pair = legacyKoruPair('BINANCE');
   const aSym = pair.legA.symbol, bSym = pair.legB.symbol;
   async function mkResilient(name: string, opts: { autoResume?: boolean } = {}) {
+    const notices = new Map<string, string>();
     const dir = mkdtempSync(join(tmpdir(), 'tp-crossex-adl-res-' + name + '-'));
     const acct: Account = {
       uid: '42', at: 1_700_000_000_000, equity: '100000', available: '100000', initialMargin: '0',
@@ -6076,6 +6103,8 @@ test('ADL 高韧性改造：瞬时抖动恢复、自适应缩批防碎、全批�
       lagLegBPrevTime: 0,
       lastSnapAt: 0,
       unknownOnce: false,
+      unknownBatch: 0,
+      detailHook: undefined as ((id: string) => Promise<void>) | undefined,
       unknownLeft: 0,
       lookupNotReadyLeft: 0,
       forceConflictOnLookup: false,
@@ -6110,6 +6139,7 @@ test('ADL 高韧性改造：瞬时抖动恢复、自适应缩批防碎、全批�
     };
     const svcOpts: ServiceOptions = {
       dir, now: () => nr.v, async pause(ms) { nr.v += ms; }, assertWriter() {}, autoResume: opts.autoResume,
+      notifyOnce(key, text) { if (!notices.has(key)) notices.set(key, text); },
       holdLocks: async () => ({ release() {} }),
       market: {
         async read(short) { return { gate: makeQ('GATE', aSym), short: makeQ(short, bSym) }; },
@@ -6152,6 +6182,7 @@ test('ADL 高韧性改造：瞬时抖动恢复、自适应缩批防碎、全批�
           return events;
         },
         async adlDetail(id) {
+          await hooks.detailHook?.(id);
           if (hooks.adlDetailErr && hooks.adlDetailErrLeft > 0) {
             hooks.adlDetailErrLeft--;
             throw hooks.adlDetailErr;
@@ -6198,7 +6229,7 @@ test('ADL 高韧性改造：瞬时抖动恢复、自适应缩批防碎、全批�
               order.at = nr.v;
             }
             acct.positions[lv] = String(Number(acct.positions[lv]) + Number(filled) * (intent.side === 'BUY' ? 1 : -1));
-            if (hooks.unknownOnce || hooks.unknownLeft > 0) {
+            if (hooks.unknownOnce || hooks.unknownLeft > 0 || hooks.unknownBatch === hooks.batchSent) {
               hooks.unknownOnce = false;
               if (hooks.unknownLeft > 0) hooks.unknownLeft--;
               if (hooks.batchSent === 1 && hooks.onBatch1Pending) {
@@ -6256,7 +6287,7 @@ test('ADL 高韧性改造：瞬时抖动恢复、自适应缩批防碎、全批�
       }
       return svc.state('BINANCE');
     };
-    return { dir, nr, q, hooks, acct, orders, events, pushAdl, drive,
+    return { dir, nr, q, hooks, acct, orders, events, pushAdl, drive, cmd, notices,
       read: () => svc.state('BINANCE'),
       poll: () => svc.pollAdl(),
       tick: async (ms = 0) => { nr.v += ms; await svc.tick(); },
@@ -6266,6 +6297,119 @@ test('ADL 高韧性改造：瞬时抖动恢复、自适应缩批防碎、全批�
       },
       kill: () => svc.preemptInFlight(),
     };
+  }
+
+  // REST 在同一页首次发现同侧多笔。按最早事件计时，乱序、重读不重扣。
+  {
+    const x = await mkResilient('initial-group');
+    const capacities = (await x.read()).adl?.capacity;
+    assert.deepEqual(capacities?.map(c => [c.symbol, c.qty, c.batches]), [[aSym, '10', '3'], [bSym, '10', '3']]);
+    x.q.marketAtDelta = 3000;
+    assert.deepEqual((await x.read()).adl?.capacity, []);
+    x.q.marketAtDelta = 0;
+    x.pushAdl('101', 3);
+    const at = x.nr.v;
+    x.pushAdl('102', 4);
+    x.events.reverse();
+    let active = 0, peak = 0;
+    x.hooks.detailHook = async () => {
+      peak = Math.max(peak, ++active);
+      await Promise.resolve();
+      active--;
+    };
+    await x.poll();
+    const exposure = (await x.read()).adl?.exposure;
+    assert.equal(exposure?.symbol, bSym);
+    assert.equal(exposure?.qty, '7');
+    assert.equal(exposure?.usd, '70');
+    await x.tick(); await x.poll(); await x.tick();
+    const s = await x.read();
+    assert.equal(peak, 2);
+    assert.equal(s.adl?.incident?.at, at);
+    assert.equal(s.adl?.incident?.mergedEvents, 2);
+    assert.equal(s.adl?.incident?.status, 'done');
+    assert.equal(s.adl?.incident?.discoveredAt, at + 1000);
+    assert.equal(s.adl?.incident?.firstSentAt, at + 1300);
+    assert.equal(s.adl?.incident?.completedAt, at + 1300);
+    assert.equal(s.adl?.incident?.slippageBps, '-19.9601');
+    assert.equal(s.adl?.exposure?.qty, '0');
+    assert.deepEqual(x.orders.slice(2).map(o => o.qty), ['7']);
+    assert.deepEqual(s.owned, { GATE: '18', BINANCE: '-18', OKX: '0' });
+  }
+  {
+    const x = await mkResilient('signed-sell-slippage');
+    x.q.bid = '10.01';
+    x.pushAdl('106', 15, true);
+    await x.poll();
+    assert.equal((await x.read()).adl?.exposure?.symbol, aSym);
+    x.hooks.onBatch1Placed = () => { x.q.bid = '10'; };
+    await x.tick();
+    const s = await x.read();
+    assert.equal(s.adl?.incident?.batches, 2);
+    assert.equal(s.adl?.incident?.slippageBps, '6.6622');
+    assert.equal(s.adl?.exposure?.qty, '0');
+  }
+  for (const problem of ['double', 'repeat', 'limit', 'expired', 'detail']) {
+    const x = await mkResilient('initial-group-' + problem);
+    x.pushAdl('101', 1);
+    if (problem === 'expired') x.nr.v += 90_000;
+    x.pushAdl(problem === 'repeat' ? '101' : '102', 2, problem === 'double');
+    if (problem === 'limit') for (let i = 0; i < 9; i++) x.pushAdl('extra' + i, 1);
+    if (problem === 'detail') x.hooks.detailHook = async id => {
+      if (id === '101') throw new ReadFailure('timeout', false, true);
+      throw new AccountDataError('原号冲突');
+    };
+    await x.poll(); await x.tick();
+    assert.equal((await x.read()).adl?.incident?.status, 'review', problem);
+    assert.equal(x.hooks.batchSent, 0, problem);
+  }
+  {
+    const x = await mkResilient('independent-recovery');
+    const before = await x.read();
+    await x.cmd('rebalance-config', { bindingVersion: before.bindingVersion, revision: before.revision,
+      activePair: pair, config: { enabled: true, mode: 'interval' } });
+    await x.tick();
+    x.hooks.unknownOnce = true;
+    x.pushAdl('103', 5);
+    await x.poll(); await x.tick();
+    assert.equal((await x.read()).adl?.incident?.status, 'pending');
+    const lookups = x.hooks.lookupCount;
+    await x.tick();
+    assert.equal(x.hooks.lookupCount, lookups + 1);
+    assert.equal((await x.read()).adl?.incident?.status, 'done');
+    assert.equal(x.hooks.batchSent, 1);
+    assert.ok([...x.notices.keys()].some(k => k.endsWith('-103-pending-0')));
+    assert.ok([...x.notices.keys()].some(k => k.endsWith('-103-done')));
+  }
+  {
+    const x = await mkResilient('immediate-conflict');
+    x.hooks.forceConflictOnLookup = true;
+    x.pushAdl('104', 5);
+    await x.poll(); await x.tick();
+    const s = await x.read();
+    assert.equal(s.adl?.enabled, false);
+    assert.equal(s.adl?.incident?.stopReason, 'conflict');
+    assert.equal(s.adl?.incident?.phase, undefined);
+    assert.equal(s.rebalance?.pending?.conflict, true);
+    assert.equal(s.rebalance?.pending?.clientOrderId, x.orders[2]!.text);
+    assert.ok([...x.notices.keys()].some(k => k.endsWith('-104-manual')));
+    await x.tick(300_000);
+    assert.equal(x.hooks.batchSent, 1);
+  }
+  for (const qty of [15, 16]) {
+    const x = await mkResilient('last-receipt-' + qty);
+    x.q.maxMarket = x.q.min = '0.5';
+    x.hooks.unknownBatch = ADL_MAX_BATCHES;
+    x.pushAdl('105', qty);
+    await x.poll(); await x.tick();
+    assert.equal((await x.read()).adl?.incident?.status, 'pending');
+    await x.tick(); await x.tick(1000);
+    const s = await x.read();
+    assert.equal(s.adl?.incident?.status, qty === 15 ? 'done' : 'review');
+    assert.equal(s.adl?.incident?.stopReason, qty === 15 ? undefined : 'max-batches');
+    assert.equal(s.adl?.enabled, qty === 15);
+    assert.equal(x.hooks.batchSent, 30);
+    assert.deepEqual(s.owned, x.acct.positions);
   }
 
   // 1) 瞬时点差/偏离/真空/过期标记价/两腿不同步恢复续减

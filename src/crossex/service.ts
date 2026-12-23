@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { ADL_MAX_PENDING_RECOVERIES, ADL_PENDING_BACKOFF_MS, adlHardDeadline, applyAdlRestart, armAdl, createAdlMonitor, disarmAdl, ensureAdlRecovery } from './adl.ts';
+import { adlStream } from './adl-stream.ts';
 import { autoResumeAt, autoResumeJob, grantAutoResume, HEDGE_WAIT_MS, runAutoResume } from './auto-resume.ts';
 import { ContractError, exactSecretKeys } from '../contracts.ts';
 import type { RunContext } from '../executor-module.ts';
@@ -250,7 +251,7 @@ export function openCrossEx({ dividendDesk, dir, assertWriter, now = Date.now, m
     wakeup?.();
     wakeup = undefined;
   }
-  const book = openLedger(dir, assertWriter, wake, now);
+  const book = openLedger(dir, assertWriter, wake, now, notifyOnce);
   let stopping = false, working = false, commanding: Command | undefined, context: RunContext | undefined;
   let killFence = 0;
   let commandDone: (() => void) | undefined;
@@ -540,7 +541,13 @@ export function openCrossEx({ dividendDesk, dir, assertWriter, now = Date.now, m
     checkL205?.({ action: 'close', uid: book.state.binding!.uid, venues: [pair.legA.venue, pair.legB.venue],
       symbol: symbols[0]!, symbols, notionalUsd: null, reserve: false });
   }, notifyOnce, log, softInterruptAdl);
+  const orderStream = adlStream(runtime, adl.pushed);
+  function pollAdl() {
+    orderStream.sync();
+    return adl.poll().finally(orderStream.sync);
+  }
   function retireIdleLink() {
+    orderStream.sync();
     const { job, bindingVersion } = book.state, link = runtime.link;
     if (link && !working && (stopping || job?.status !== 'running' || job.id !== link.job ||
         job.pendingHedge || bindingVersion !== link.binding || (!link.ws.alive && !usesKoruOpenRecovery(job.plan)) || blocked())) {
@@ -707,7 +714,7 @@ export function openCrossEx({ dividendDesk, dir, assertWriter, now = Date.now, m
       owned: s.owned, ownedBySymbol: ownedMap,
       ...(pnlCalibrations ? { pnlCalibrations } : {}),
       activePair: viewPair, ownedPair: s.activePair,
-      adl: adl.view(account),
+      adl: adl.view(account, orderStream.status(), quotes),
       rebalance: buildRebalanceView(rebState, rebMetrics),
       job: s.job, autoRecovering: !blocked() && Boolean(autoResumeJob(s)),
       notice: blocked() ? '执行账本暂不可写，已拦截所有新委托，恢复后须人工核对' : s.notice,
@@ -1773,7 +1780,7 @@ export function openCrossEx({ dividendDesk, dir, assertWriter, now = Date.now, m
       } else if ((autoResumeAt(book.state) ?? Infinity) <= now()) {
         await runAutoResume({ runtime, lock: acquireRecoveryLock, guardL205: guardL205Open, notify: notifyOnce });
         nextCheck = now() + 3000;
-      } else if (needsRebalanceRecovery() && now() >= nextCheck) {
+      } else if (needsRebalanceRecovery() && now() >= recoveryDueAt()) {
         const curPending = book.state.rebalance?.pending;
         const pendingText = curPending?.intent.text ?? '';
         const isAdlArmed = Boolean(curPending?.adlOrderId && book.state.adl?.arm && !curPending.conflict);
@@ -1812,20 +1819,20 @@ export function openCrossEx({ dividendDesk, dir, assertWriter, now = Date.now, m
             nextCheck = now() + (held ? 30_000 : 3000);
           } else {
             const delayMs = ADL_PENDING_BACKOFF_MS[Math.min(ADL_PENDING_BACKOFF_MS.length - 1, Math.max(0, rebalanceRecoveryAttempts - 1))]!;
-            nextCheck = now() + delayMs;
+            const nextAdlCheck = Math.min(now() + delayMs, adlHardDeadline(adlState));
             if (adlState?.arm) {
               book.update(s => {
                 if (!s.adl?.arm) return;
                 const r = ensureAdlRecovery(s.adl, now());
                 r.phase = 'reconciling-pending';
                 r.lastHeartbeatAt = now();
-                r.nextRetryAt = nextCheck;
+                r.nextRetryAt = nextAdlCheck;
                 r.lastReason = '保护单回执待核清，已发起第 ' + rebalanceRecoveryAttempts + '/' + maxAttempts + ' 次快查';
                 if (s.adl.incident) {
                   s.adl.incident.phase = r.phase;
                   s.adl.incident.retryCount = rebalanceRecoveryAttempts;
                   s.adl.incident.maxRetries = maxAttempts;
-                  s.adl.incident.nextRetryAt = nextCheck;
+                  s.adl.incident.nextRetryAt = nextAdlCheck;
                   s.adl.incident.lastRetryReason = r.lastReason;
                   s.adl.incident.message = r.lastReason;
                 }
@@ -2030,6 +2037,12 @@ export function openCrossEx({ dividendDesk, dir, assertWriter, now = Date.now, m
     const maxAttempts = p?.adlOrderId && book.state.adl?.arm ? ADL_MAX_PENDING_RECOVERIES : MAX_REBALANCE_RECOVERY_ATTEMPTS;
     return rebalanceRecoveryText !== pendingText || rebalanceRecoveryAttempts < maxAttempts;
   }
+  function recoveryDueAt() {
+    const { adl, rebalance } = book.state;
+    if (!adl?.arm || !rebalance?.pending?.adlOrderId) return nextCheck;
+    // A new intent has no retry time. Its first lookup is due immediately.
+    return Math.min(adl.recovery?.nextRetryAt ?? 0, adlHardDeadline(adl));
+  }
   function needsRebalanceRecovery() {
     const p = book.state.rebalance?.pending;
     return Boolean(p && !p.conflict && hasRebalanceRecoveryBudget());
@@ -2066,7 +2079,8 @@ export function openCrossEx({ dividendDesk, dir, assertWriter, now = Date.now, m
     }
     const resumeAt = autoResumeAt(book.state);
     if (resumeAt !== null) delay = Math.min(delay, Math.max(0, resumeAt - now()));
-    if ((leverage && !active(book.state)) || needsRecovery() ||
+    if (needsRebalanceRecovery()) delay = Math.min(delay, Math.max(0, recoveryDueAt() - now()));
+    if ((leverage && !active(book.state)) || needsLegacyRecovery() || needsGenericPendingRecovery() ||
         (book.state.rebalance?.config.enabled && held?.uid === book.state.binding?.uid && !active(book.state))) {
       delay = Math.min(delay, Math.max(0, nextCheck - now()));
     }
@@ -2716,6 +2730,7 @@ export function openCrossEx({ dividendDesk, dir, assertWriter, now = Date.now, m
   function preemptInFlight() {
     killFence += 1;
     if (book.state.adl?.arm) {
+      orderStream.close();
       try { book.update(s => disarmAdl(s, '急停已生效，请人工核查 ADL')); }
       catch { halted = true; }
     }
@@ -2770,13 +2785,13 @@ export function openCrossEx({ dividendDesk, dir, assertWriter, now = Date.now, m
     dividendQuote: (leg: PairConfig['legA']) => market.readQuoteBySymbol?.(leg.symbol, leg.side, { dividend: true }),
     previewDividend: preview,
     preview: (raw: unknown, subject: string) => preview(raw, subject),
-    balancePreview, rebalancePreview, command, status, seal, tick, preemptInFlight, pollAdl: adl.poll,
+    balancePreview, rebalancePreview, command, status, seal, tick, preemptInFlight, pollAdl,
     busy: () => blocked() || working || commanding || active(book.state) || book.state.leverage || !isFlat(book.state.owned, book.state.ownedBySymbol)
       ? ['CrossEx 有计划、未核实操作或持仓'] : [],
     async run(ctx: RunContext) {
       context = ctx;
       await ready;
-      const scan = () => { void adl.poll().catch(() => { halted = true; wake(); }); };
+      const scan = () => { void pollAdl().catch(() => { halted = true; wake(); }); };
       scan();
       const monitor = setInterval(scan, 3000);
       try {
@@ -2795,7 +2810,7 @@ export function openCrossEx({ dividendDesk, dir, assertWriter, now = Date.now, m
             }
           }
         }
-      } finally { clearInterval(monitor); await adl.drain(); }
+      } finally { clearInterval(monitor); orderStream.close(); await adl.drain(); }
       // HTTP reconciliation may own the pending order when SIGTERM wakes the scheduler.
       // Keep the writer alive for that command inside the executor's 20 s drain budget.
       if (needsRecovery() && commanding) {
@@ -2821,7 +2836,7 @@ export function openCrossEx({ dividendDesk, dir, assertWriter, now = Date.now, m
       }
     },
     beginStop() { stopping = true; killFence += 1; clearHistoryCache(); runtime.stopMaker?.(); retireIdleLink(); wake(); },
-    close() { stopping = true; clearHistoryCache(); wake(); release(); book.close(); },
+    close() { stopping = true; orderStream.close(); clearHistoryCache(); wake(); release(); book.close(); },
   };
 }
 export type CrossExService = ReturnType<typeof openCrossEx>;

@@ -41,6 +41,7 @@ class Socket {
 async function exchange(t: TestContext, commits?: number[], extraOptions?: Partial<ServiceOptions>) {
   const dir = mkdtempSync(join(tmpdir(), 'tp-crossex-ws-'));
   let privateWs: Socket, publicWs: Socket, locked = false, firstFill = 0;
+  const adlSockets: Socket[] = [];
   const tickers: Socket[] = [];
   const created = String(Date.now() - 5000);
   const qty = flat(), orders: Row[] = [], rest: string[] = [], dispatched: Row[] = [];
@@ -165,6 +166,7 @@ async function exchange(t: TestContext, commits?: number[], extraOptions?: Parti
       return ws as unknown as WebSocket;
     }
     const isPublic = url === 'wss://api.gateio.ws/ws/crossex/public';
+    const previous = privateWs;
     if (isPublic) publicWs = ws;
     else { assert.equal(url, 'wss://api.gateio.ws/ws/crossex'); privateWs = ws; }
     ws.send = data => {
@@ -185,7 +187,10 @@ async function exchange(t: TestContext, commits?: number[], extraOptions?: Parti
         return;
       }
       if (event === 'subscribe') {
-        if (JSON.stringify(payload) !== JSON.stringify(channel === 'asset' ? ['!all'] : venues.map(symbol))) errors.push(channel);
+        if (channel === 'order' && JSON.stringify(payload) === JSON.stringify([symbol('GATE'), symbol('BINANCE')])) {
+          privateWs = previous;
+          adlSockets.push(ws);
+        } else if (JSON.stringify(payload) !== JSON.stringify(channel === 'asset' ? ['!all'] : venues.map(symbol))) errors.push(channel);
         if (channel === 'asset') hooks.beforeAssetAck();
         ws.push({ event, channel, payload });
         if (channel === 'asset') hooks.onAssetsSubscribed();
@@ -332,7 +337,7 @@ async function exchange(t: TestContext, commits?: number[], extraOptions?: Parti
   await command('setup', { bindingVersion: (await state()).bindingVersion, credentials });
   return {
     flags, hooks, ids, asset, position, elapsed, writeTimes, writeCounts, reads, rest, orders, dispatched, qty, state, fill, push, cancel, publish,
-    tickers, market: options.market!, get ws() { return privateWs; }, get prices() { return publicWs; }, get service() { return service; },
+    adlSockets, tickers, market: options.market!, get ws() { return privateWs; }, get prices() { return publicWs; }, get service() { return service; },
     restart() { service.close(); flags.writer = true; service = openCrossEx(options); },
     ledger() {
       const db = new DatabaseSync(join(dir, 'crossex-koru.sqlite'), { readOnly: true });
@@ -8777,6 +8782,51 @@ for (const extra of [false, true]) test('ADL 跨批推送立即暂停，签名�
   await f.service.pollAdl();
   await f.tick();
   assert.equal(f.rest.filter(x => x === 'POST orders').length, 1);
+});
+
+test('ADL 完成开仓后独立只读订单流断线回退、重连与停用，旧推送无效', async t => {
+  let offset = 0;
+  const f = await exchange(t, undefined, { now: () => Date.now() + offset });
+  await f.start({ qty: '10' });
+  await f.tick(); await f.service.pollAdl();
+  const toggle = async (adl: boolean) => {
+    const s = await f.state();
+    assert.equal(s.job?.status, 'completed');
+    await f.service.command('rebalance-config', { requestId: randomUUID(), confirm: true,
+      bindingVersion: s.bindingVersion, revision: s.revision,
+      config: { adl, pair: pairKey(s.ownedPair!), positionVersion: s.account!.positionVersion } }, 'session');
+    await delay(10);
+  };
+  await toggle(true);
+  assert.equal((await f.state()).adl?.stream, 'live');
+  assert.equal(f.adlSockets.length, 1);
+  const ws = f.adlSockets[0]!;
+  const late = ws.onmessage!;
+  ws.close(1006);
+  await f.service.pollAdl();
+  assert.equal((await f.state()).adl?.stream, 'fallback');
+  assert.equal(f.adlSockets.length, 1);
+  offset = 3100;
+  await f.service.pollAdl();
+  assert.equal((await f.state()).adl?.stream, 'live');
+  assert.equal(f.adlSockets.length, 2);
+  await toggle(false);
+  assert.equal(f.adlSockets[1]!.readyState, 3);
+  await toggle(true);
+  const at = String(Date.now() + offset);
+  const payload = { ...f.orders[0]!, attribute: 'ADL', order_id: '912', text: '', side: 'SELL', qty: '4',
+    executed_qty: '4', executed_avg_price: '10', state: 'FILLED', update_time: at, create_time: at };
+  const frame = { channel: 'order', event: 'subscribe', payload };
+  late({ data: JSON.stringify({ ...frame, result }) });
+  assert.equal(f.ledger().adl?.incident, undefined);
+  f.adlSockets[2]!.push(frame);
+  assert.equal(f.ledger().adl?.incident?.status, 'checking');
+  assert.equal(f.orders.length, 2);
+  await f.service.pollAdl();
+  await f.tick(); // 私有推送缺少原单佐证，不能只凭推送发单。
+  assert.equal(f.ledger().adl?.incident?.status, 'review');
+  assert.equal(f.orders.length, 2);
+  assert.equal(f.adlSockets[2]!.readyState, 3);
 });
 
 test('ADL 私有推送先于历史，重复终态幂等，双侧成交或同号累计上调均撤销自动只减', async t => {

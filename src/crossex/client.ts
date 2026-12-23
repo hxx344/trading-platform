@@ -2014,6 +2014,14 @@ export function createClient(credentials: Credentials, fetchImpl: typeof fetch =
       const parsed = readVenueRows(rawRows, uid, venue, parseTrade, targetSym);
       return { ...parsed, rawCount: rawRows.length, headers } as HistoryPageReply<K extends 'orders' ? Order : Trade>;
     },
+    async openAdl(symbols, onOrder, lost, signal) {
+      const owner = id(uid), tracked = resolveTracked();
+      check(symbols.length === 2 && symbols[0] !== symbols[1] && symbols.every(s => tracked.includes(s)));
+      const ws = await openPrivate({ key, secret }, owner, [...symbols], (_, row) => {
+        if (row.attribute === 'ADL') onOrder(row);
+      }, lost, socket, 'orders-only', signal);
+      return { uid: ws.uid, close: ws.close, get alive() { return ws.alive; } };
+    },
     async openMaker(notify, lost) {
       const owner = id(uid);
       const tracked = resolveTracked();

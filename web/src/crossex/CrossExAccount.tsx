@@ -25,6 +25,13 @@ function AdlProtection({ vm, state }: { vm: CrossExVM; state: State }) {
   const fresh = (at: number | null, ttl: number) => at != null && at <= vm.now && vm.now - at < ttl && !vm.stale;
   const current = fresh(a.checkedAt, 10_000);
   const incident = a.incident;
+  const exposure = current && a.exposure && vm.now < a.exposure.validUntil ? a.exposure : undefined;
+  const excess = exposure && parseSymbolInfo(exposure.symbol);
+  const elapsed = (at?: number) => {
+    if (!incident || !at || at < incident.at || at > vm.now + 1000) return '—';
+    const ms = at - incident.at;
+    return ms < 1000 ? ms + ' ms' : formatDecimal(ms / 1000, 2) + ' s';
+  };
   const canArm = current && a.canArm && state.account?.positionVersion && a.symbols.length === 2;
   const inactiveOpen = state.job?.plan.action === 'open' && (state.job.status === 'paused' || state.job.status === 'stopped');
   return <div className="cx-adl" aria-label="ADL 监测">
@@ -32,6 +39,10 @@ function AdlProtection({ vm, state }: { vm: CrossExVM; state: State }) {
       <strong>ADL 自动减仓</strong>
       {a.symbols.length > 0 && <small className={current ? 'muted' : 'cx-warn'}>
         {current ? '成交核查 ' + clock(a.checkedAt!) : '成交监测待更新'} · 自动只减{a.enabled ? '已开启' : '未开启'}
+        {a.enabled && <span className={a.stream === 'live' && !vm.stale ? 'cx-adl-channel' : 'cx-adl-channel cx-warn'}>
+          {vm.stale ? '连接状态待更新' : a.stream === 'live' ? '订单 WS 在线' :
+            a.stream === 'connecting' ? '订单 WS 连接中' : current ? '订单 WS 离线，REST 监测中' : '订单 WS 离线'}
+        </span>}
         {inactiveOpen && current && !a.enabled && !canArm && !vm.marketOnly &&
           (state.autoRecovering ? ' · 请先点「暂停」退出自动恢复' : ' · 请先核清委托和两腿持仓')}
       </small>}
@@ -39,6 +50,12 @@ function AdlProtection({ vm, state }: { vm: CrossExVM; state: State }) {
         <button type="button" className="button secondary" disabled={vm.busy || vm.unavailable || (!a.enabled && !canArm)}
           onClick={() => void vm.toggleAdl()}>{a.enabled ? '停用' : '开启'} ADL 自动只减</button>}
     </div>
+    {a.symbols.length > 0 && <div className="cx-adl-exposure" role="status">
+      <strong>剩余敞口</strong>
+      {!exposure ? <span className="cx-warn">待核实</span> : exposure.qty === '0' ? <span>已配平 · 0 USD</span> :
+        <span className="cx-warn">{excess ? VENUE[excess.venue] + ' ' + excess.base : exposure.symbol}
+          {' 多余 '}{formatDecimal(exposure.qty, 8)} · {exposure.usd ? '约 ' + formatDecimal(exposure.usd, 2) + ' USD' : '估值待更新'}</span>}
+    </div>}
     {a.symbols.length > 0 && <>
       <div className="cx-adl-legs">
         {a.symbols.map(symbol => {
@@ -46,6 +63,7 @@ function AdlProtection({ vm, state }: { vm: CrossExVM; state: State }) {
           const failure = fresh(a.rankAt, 30_000) && a.rankErrors?.find(r => r.symbol === symbol);
           const info = parseSymbolInfo(symbol);
           const view = rank ? adlRankView(rank) : null;
+          const capacity = current && a.capacity?.find(c => c.symbol === symbol && vm.now < c.validUntil);
           const rowClass = view?.level === 'danger' ? 'cx-adl-leg-danger'
             : view?.level === 'warn' ? 'cx-adl-leg-warn' : undefined;
           const textClass = view?.detailTone === 'danger' ? 'cx-down'
@@ -57,6 +75,11 @@ function AdlProtection({ vm, state }: { vm: CrossExVM; state: State }) {
               <span className={textClass}>{view.summaryText}</span>
             </span> : failure ? <span className="cx-warn">排名查询失败：{failure.message}</span>
               : <span className="muted">排名暂无数据</span>}
+            <small className="cx-adl-capacity muted">{capacity
+              ? '按当前盘口首批可减约 ' + formatDecimal(capacity.qty, 8) + (capacity.batches
+                ? ' · 本腿全量约 ' + capacity.batches + ' 批' + (Number(capacity.batches) > 30 ? '（超过批数上限）' : '')
+                : ' · 尾量待核')
+              : '当前可减量待核'}</small>
           </div>;
         })}
       </div>
@@ -74,12 +97,12 @@ function AdlProtection({ vm, state }: { vm: CrossExVM; state: State }) {
         <div className="cx-adl-incident">
           {recovering
             ? <span className="cx-adl-pill cx-adl-pill-recover">自动恢复中{phaseText ? ' · ' + phaseText : ''}</span>
-            : incident.status === 'review'
+            : incident.status === 'review' || (incident.status === 'pending' && !a.enabled)
               ? <span className="cx-adl-pill cx-adl-pill-danger">已硬停需人工</span>
               : null}
           <span>
             {stamp(incident.at)} · {incident.symbol} 减仓 {incident.qty}{incident.mergedEvents && incident.mergedEvents > 1 ? '（已合并 ' + incident.mergedEvents + ' 笔同侧）' : ''}{incident.orderType === 'MARKET' ? '（拆批市价只减）' : ''}。{incident.message}
-            {incident.target && <> · {incident.target} 已核减 {incident.reduced ?? '待核'} / {incident.requested}
+            {incident.target && <> · {incident.target} 已核减 {incident.reduced ?? '待核'} / {incident.requested ?? '待核'}
               {incident.batches !== undefined && incident.maxBatches !== undefined && <> · {incident.batches} / {incident.maxBatches} 批</>}
               {incident.currentBatchQty ? <>（在途 {incident.currentBatchQty}）</> : null}
             </>}
@@ -87,6 +110,11 @@ function AdlProtection({ vm, state }: { vm: CrossExVM; state: State }) {
             {recovering && waitSec > 0 ? <> · {waitSec}s 后复核</> : null}
             {stopText ? <> · {stopText}</> : null}
           </span>
+          <small className="cx-adl-times muted">
+            <span>自首笔 ADL 起</span> <span>发现 {elapsed(incident.discoveredAt)}</span> <span>首单 {elapsed(incident.firstSentAt)}</span>
+            <span>核实完成 {elapsed(incident.completedAt)}</span>
+            <span>成交滑点 {incident.slippageBps == null ? '—' : formatDecimal(incident.slippageBps, 2, { signed: true }) + ' bp（相对各批对手一档，正值不利）'}</span>
+          </small>
         </div>
       </Callout>;
     })()}

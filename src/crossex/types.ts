@@ -94,7 +94,7 @@ export interface RebalanceConfig {
 }
 export interface RebalancePending {
   adlOrderId?: string;
-  adlBatch?: { index: number; priorReduced: string; priorBatches: number };
+  adlBatch?: { index: number; priorReduced: string; priorBatches: number; best?: string };
   intent: Intent;
   pair: PairConfig;
   targetLeg: 'legA' | 'legB';
@@ -453,6 +453,9 @@ export type AdlPhase =
   | 'verifying' | 'waiting-book' | 'waiting-lag'
   | 'reconciling-pending' | 'restarting' | 'merging';
 export interface AdlView {
+  capacity?: { symbol: string; qty: string; batches?: string; validUntil: number }[];
+  exposure?: { symbol: string; qty: string; usd?: string; validUntil: number };
+  stream?: 'off' | 'connecting' | 'live' | 'fallback';
   enabled: boolean;
   /** 账本和当前账户读数允许申请授权，确认时服务端重新核验。 */
   canArm: boolean;
@@ -467,6 +470,7 @@ export interface AdlView {
     orderType?: 'MARKET'; batches?: number; maxBatches?: number; currentBatchQty?: string; stopReason?: string;
     phase?: AdlPhase; retryCount?: number; maxRetries?: number; nextRetryAt?: number;
     mergedEvents?: number; lastRetryReason?: string; notionalCapUsd?: string;
+    discoveredAt?: number; firstSentAt?: number; completedAt?: number; slippageBps?: string;
   };
 }
 export interface CrossExClient {
@@ -477,6 +481,8 @@ export interface CrossExClient {
   adlOrders?(from: number, to: number): Promise<AdlOrder[]>;
   adlDetail?(orderId: string): Promise<AdlOrder>;
   adlAccount?(): Promise<AdlSnapshot>;
+  openAdl?(symbols: string[], onOrder: (row: Record<string, unknown>) => void, lost: () => void,
+    signal: AbortSignal): Promise<Pick<PrivateSocket, 'close' | 'alive' | 'uid'>>;
   account(watch?: ReadWatch, expected?: {
     owned: Record<LegacyVenue, string>;
     ownedBySymbol?: Record<string, string>;

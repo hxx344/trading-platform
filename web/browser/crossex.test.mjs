@@ -88,6 +88,10 @@ async function tradingSite(t, leverage = { GATE: '25', BINANCE: '20', OKX: '12' 
         gate.rule.supportRpi = flags.supportRpi === true;
         if (fresh && flags.previewAsk) gate.ask = gate.asks[0][0] = flags.previewAsk;
         const shortQ = applyFunding(quote(short, at - (flags.stale ? 8000 : 0)));
+        if (flags.adlSymbols) {
+          gate.symbol = 'GATE_FUTURE_KORU_USDT';
+          shortQ.symbol = short + '_FUTURE_KORU_USDT';
+        }
         if (flags.wideSpread) { shortQ.ask = '10.5'; shortQ.asks = [['10.5', '100000']]; }
         return { gate, short: shortQ };
       }, ...(flags.readPair ? {} : {}), readPair: async (pair) => {
@@ -3426,6 +3430,7 @@ test('KORU/EWY 隔离其他组合的持仓、比例预填保留止盈、切换�
 
 async function adlSite(t, qty = '1000') {
   const { site, service, orders, flags, positions } = await tradingSite(t);
+  flags.adlSymbols = true;
   const send = (op, data, id) => service.command(op, { requestId: id, confirm: true, ...data }, 'adl');
   await send('setup', {
     credentials: { key: 'fixture-key', secret: 'fixture-secret' },
@@ -3501,6 +3506,8 @@ test('CrossEx ADL 逐腿排名、实盘授权、停用和异常提醒，1280 / 3
   assert.equal(await panel.getByText('上游 1/4（4最高·偏低） · CrossEx 5/5').count(), 1);
   assert.equal(await panel.getByText('低风险 · 内部靠前', { exact: true }).count(), 1);
   await layout(page, 'adl-1280');
+  await panel.getByText('已配平 · 0 USD').waitFor();
+  assert.equal(await panel.getByText(/按当前盘口首批可减约 .*本腿全量约 1 批/).count(), 2);
   flags.adlRankError = '排名响应的合约与请求不符';
   const failed = panel.getByText('排名查询失败：排名响应的合约与请求不符', { exact: true });
   for (let i = 0; i < 20 && !await failed.count(); i++) {
@@ -3544,10 +3551,14 @@ test('CrossEx ADL 逐腿排名、实盘授权、停用和异常提醒，1280 / 3
   await service.pollAdl();
   await service.tick();
   await panel.getByText(/自动恢复中 · 等待盘口恢复/).waitFor();
+  await panel.getByText(/多余 20 · 约 200 USD/).waitFor();
+  await panel.getByText(/订单 WS 离线，REST 监测中/).waitFor();
   await panel.getByText(/恢复 \d+ \/ 40 次/).waitFor();
   await layout(page, 'adl-recovering-1280');
+  if (process.env.TP_CROSSEX_SCREENSHOTS) await panel.screenshot({ path: 'output/playwright/adl-monitor-1280.png', caret: 'initial' });
   await page.setViewportSize(mobile);
   await layout(page, 'adl-recovering-390');
+  if (process.env.TP_CROSSEX_SCREENSHOTS) await panel.screenshot({ path: 'output/playwright/adl-monitor-390.png', caret: 'initial' });
   assert.equal(orders.length, 2);
   // 恢复正常盘口后完成自动续减并核清两腿持仓，再验证硬停态（未授权冲突 / 人工接管徽标）
   flags.wideSpread = false;
@@ -3559,6 +3570,7 @@ test('CrossEx ADL 逐腿排名、实盘授权、停用和异常提醒，1280 / 3
   assert.equal((await service.state('BINANCE')).adl.incident?.status, 'done');
   assert.equal(orders.length, 3);
   await panel.getByText(/已核实对侧/).waitFor();
+  await panel.getByText(/自首笔 ADL 起.*首单 [\d.]+ (ms|s).*核实完成 [\d.]+ (ms|s).*成交滑点/).waitFor();
   await page.setViewportSize(viewport);
   await button('停用 ADL 自动只减').click();
   await button('确认停用').click();

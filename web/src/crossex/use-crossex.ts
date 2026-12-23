@@ -472,7 +472,7 @@ export function useCrossEx(onExpired: () => void, retired: boolean, showHistory 
         ? `开仓任务保持${state.job.status === 'paused' ? '暂停' : '停止'}，开启保护不会自动恢复开仓。` : '',
       enable && pair.ratioMode === 'notional' ? (koreaPair(pair) && state.rebalance?.config.indexTarget
         ? '按指数价计算目标数量。变更计价方式需重新授权。' : '按两腿标记价折算名义敞口。变更计价方式需重新授权。') : '',
-      enable ? '确认单笔新发生的 ADL 成交、原单和双腿实仓后，按护栏拆批对多余一腿发送 reduce_only 市价单（MARKET/IOC），不回落限价单。'
+      enable ? '逐笔核实授权后的 ADL 原单和双腿实仓，同侧最多合并 10 笔，按护栏拆批对多余一腿发送 reduce_only 市价单（MARKET/IOC），不回落限价单。'
         : '停用后仍监测 ADL。在途保护单仍须按原号核对。',
       enable ? '护栏：首单 90 秒内准入，单批上限 25,000 USD 且不超合约 maxMarket 与安全深度，最多 30 批，执行窗 180 秒（单事件 240 秒，同侧合并上限 10 笔 / 360 秒）；盘口点差与最优价偏离标记价限 100 bp，可见深度扫单冲击限 50 bp。' : '',
       enable ? '韧性策略：深度不足时按安全深度自适应缩批（不留碎余量）；瞬时盘口/行情/滞后/部分或零成交与原单 pending 核清后自动短退避续跑；短时重启（≤30 秒、≤2 次且无冲突）重核后自动续接。不支持市价单、拒单、双侧 ADL、换仓/外部挂单、急停或超恢复预算均硬停转人工，绝不回落限价、不补仓、不重启原任务。' : '',

@@ -41,14 +41,16 @@ export async function subscribePrivate(credentials: Credentials, uid: string, sy
 }
 
 export function openPrivate({ key, secret }: Credentials, uid: string, symbols: string[], notify: PrivatePush,
-  lost: () => void, socket: (url: string) => WebSocket = url => new WebSocket(url), trading = true): Promise<PrivateSocket> {
+  lost: () => void, socket: (url: string) => WebSocket = url => new WebSocket(url),
+  trading: boolean | 'orders-only' = true, signal?: AbortSignal): Promise<PrivateSocket> {
   return new Promise((resolve, reject) => {
     const error = new Error('CrossEx 私有委托和成交通道未就绪，请检查网络、读取权限与时间');
     let ws: WebSocket;
     try { ws = socket(ENDPOINT); } catch { reject(error); return; }
     let closed = false, loggedIn = false, ready = false, awaitingPong = false;
     let failure: PrivateFailure | undefined;
-    const channels = trading ? ['order', 'usertrades', 'position', 'asset'] : ['order', 'usertrades'];
+    const channels = trading === 'orders-only' ? ['order'] :
+      trading ? ['order', 'usertrades', 'position', 'asset'] : ['order', 'usertrades'];
     const targets = (channel: string) => channel === 'asset' ? ['!all'] : symbols;
     const pending = new Map<string, { channel: string; finish(reply?: Row): void }>();
     const subscribed = new Set<string>();
@@ -58,6 +60,7 @@ export function openPrivate({ key, secret }: Credentials, uid: string, symbols: 
     function close() {
       if (closed) return;
       closed = true;
+      signal?.removeEventListener('abort', abort);
       clearTimeout(deadline);
       clearInterval(heartbeat);
       for (const request of pending.values()) request.finish();
@@ -69,7 +72,7 @@ export function openPrivate({ key, secret }: Credentials, uid: string, symbols: 
       get alive() { return ready && !closed && ws.readyState === 1; },
       get failure() { return failure; },
       request(channel, payload, guard) {
-        if (!trading || !session.alive || ws.bufferedAmount > 0) return;
+        if (trading !== true || !session.alive || ws.bufferedAmount > 0) return;
         const request_id = randomUUID();
         const frame = JSON.stringify({ time: seconds(), event: 'api', channel, request_id, payload });
         guard();
@@ -102,6 +105,9 @@ export function openPrivate({ key, secret }: Credentials, uid: string, symbols: 
       catch { fail(); }
     }
 
+    function abort() { fail('closed'); }
+    if (signal?.aborted) return abort();
+    signal?.addEventListener('abort', abort, { once: true });
     ws.onclose = event => fail(event?.code === 1006 ? 'network' : 'closed');
     ws.onerror = event => {
       const err: unknown = event && 'error' in event ? event.error : undefined;

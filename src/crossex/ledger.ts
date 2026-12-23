@@ -5,6 +5,7 @@ import { join } from 'node:path';
 import { ContractError } from '../contracts.ts';
 import type { TradeRequestResolution } from '../trade-request.ts';
 import { isIncrementalOrder, isMakerMode, type Job, type LegacyVenue, type Observation, type Order, type PairConfig, type RebalanceState, type Receipt, type State } from './types.ts';
+import { reportAdlTransition, settleAdlStatus } from './adl-outcome.ts';
 import { ownedSymbolMap } from './pair.ts';
 
 export const venues = ['GATE', 'BINANCE', 'OKX'] as const;
@@ -67,7 +68,8 @@ interface PreparedStatements {
   pruneExecs: Stmt;
 }
 
-export function openLedger(dir: string, assertWriter: () => void, onBlock?: () => void, now = Date.now) {
+export function openLedger(dir: string, assertWriter: () => void, onBlock?: () => void, now = Date.now,
+  notify?: (key: string, message: string) => void) {
   assertWriter();
   const dbPath = join(dir, 'crossex-koru.sqlite');
   let revision = 0;
@@ -178,8 +180,10 @@ export function openLedger(dir: string, assertWriter: () => void, onBlock?: () =
     reject?: { requestId: string; rejection: string },
   ) {
     assertOpen();
+    const previous = state;
     const draft = structuredClone(state);
     change(draft);
+    if (draft.adl) settleAdlStatus(previous, draft, now());
     assertWriter();
     const { db: handle, stmts: s } = ensureDb();
     handle.exec('BEGIN IMMEDIATE');
@@ -204,6 +208,9 @@ export function openLedger(dir: string, assertWriter: () => void, onBlock?: () =
     } catch (error) {
       try { if (handle.isTransaction) handle.exec('ROLLBACK'); } catch { /* ignore */ }
       throw error;
+    }
+    if (notify && state.adl?.incident) {
+      try { reportAdlTransition(previous, state, notify); } catch { /* A committed result survives notification failure. */ }
     }
   }
   function update(change: (draft: Ledger) => void, result?: Decision, order?: Order) {

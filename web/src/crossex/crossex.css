@@ -24,6 +24,10 @@
 .cx-adl-pill-danger{background:var(--error-soft);border-color:var(--error-border);color:var(--error)}
 .cx-adl-pill-recover{background:var(--warning-soft);border-color:var(--warning-border);color:var(--warning)}
 .cx-adl-incident{display:flex;flex-wrap:wrap;align-items:center;gap:var(--space-xs) var(--space-sm)}
+.cx-adl-exposure{display:flex;flex-wrap:wrap;gap:var(--space-xs) var(--space-md);align-items:baseline;font-variant-numeric:tabular-nums}
+.cx-adl-times,.cx-adl-capacity{flex-basis:100%;line-height:1.55;font-variant-numeric:tabular-nums;overflow-wrap:anywhere}
+.cx-adl-channel{display:inline-block;margin-inline-start:var(--space-sm)}
+.cx-adl-times{display:flex;flex-wrap:wrap;gap:var(--space-xs) var(--space-md)}
 .cx-desk .button{border-radius:var(--radius-md)}
 .cx-desk .button.secondary{background:transparent;border-color:var(--surface-5)}
 .cx-desk .button.secondary:hover:not(:disabled){background:var(--surface-hover)}

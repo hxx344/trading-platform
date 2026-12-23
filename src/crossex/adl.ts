@@ -1,5 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import Decimal from '../vendor/decimal.mjs';
+import { clearIncidentRecoveryMeta, disarmAdl } from './adl-outcome.ts';
+export { disarmAdl } from './adl-outcome.ts';
 import { autoResumeJob } from './auto-resume.ts';
 import type { Runtime } from './execution.ts';
 import { isFlat, matchedPairPositions, requireOwned, requireTradingPair } from './guards.ts';
@@ -136,6 +138,7 @@ export interface AdlState {
   reducedTotal?: string;
   batchesDone?: number;
   recovery?: AdlRecoveryState;
+  slippage?: { reference: string; cost: string } | null;
 }
 
 export function ensureAdlRecovery(adl: AdlState, now: number): AdlRecoveryState {
@@ -183,30 +186,6 @@ function syncIncidentRecovery(adl: AdlState, rec: AdlRecoveryState) {
   if (mergedCount > 1) adl.incident.mergedEvents = mergedCount;
   else delete adl.incident.mergedEvents;
   adl.incident.notionalCapUsd = ADL_MAX_BATCH_NOTIONAL_USD;
-}
-
-function clearIncidentRecoveryMeta(incident: Incident) {
-  delete incident.phase;
-  delete incident.nextRetryAt;
-  delete incident.lastRetryReason;
-}
-
-export function disarmAdl(s: Ledger, message: string, stopReason?: AdlStopReason) {
-  const adl = s.adl;
-  if (!adl) return;
-  delete adl.arm;
-  if (adl.incident?.status === 'checking') {
-    delete adl.incident.currentBatchQty;
-    clearIncidentRecoveryMeta(adl.incident);
-    if (stopReason) adl.incident.stopReason = stopReason;
-    Object.assign(adl.incident, { status: 'review', message });
-  } else if (adl.incident?.status === 'pending') {
-    clearIncidentRecoveryMeta(adl.incident);
-    if (!adl.incident.stopReason) {
-      if (stopReason) adl.incident.stopReason = stopReason;
-      adl.incident.message = message;
-    }
-  }
 }
 
 function stoppedOpen(job: Job) {
@@ -342,20 +321,9 @@ export function armAdl(s: Ledger, snapshot: AdlSnapshot, now: number) {
     index: koreaPair(pair) && !!s.rebalance?.config.indexTarget };
 }
 
-export function adlReduction(pair: PairConfig, before: Ledger, after: Ledger, event: AdlOrder,
-  account: Account, quotes: Market, feed: MarketFeed, now: number, index: boolean,
-  opts?: { cumulativeReduced?: string; initialHitPrior?: string; initialTargetHeld?: string; maxBatchNotionalUsd?: string; totalAdlFilled?: string }) {
-  const aHit = event.symbol === pair.legA.symbol;
-  const hit = aHit ? pair.legA : pair.legB;
-  const target = aHit ? pair.legB : pair.legA;
-  const q = aHit ? quotes.short : quotes.gate;
+function adlQuote(target: PairConfig['legA'], q: Market['gate'], account: Account, feed: MarketFeed, now: number) {
   const rule = q.rule;
   const fresh = (at: number, age: number) => Number.isSafeInteger(at) && at > 0 && now >= at - 1000 && now < at + age;
-  if (hit.symbol !== event.symbol || closeOrderSide(hit.side) !== event.side ||
-      quotes.gate.symbol !== pair.legA.symbol || quotes.short.symbol !== pair.legB.symbol ||
-      q.venue !== target.venue) {
-    throw new AdlStopError('conflict', '对侧合约或方向与授权不符，已停批请人工核对');
-  }
   if (rule?.supportCross === false) {
     throw new AdlStopError('unsupported', '对侧合约不支持全仓模式，已停批转人工');
   }
@@ -376,10 +344,15 @@ export function adlReduction(pair: PairConfig, before: Ledger, after: Ledger, ev
   if (!targetMark || !targetFx || !fresh(q.markAt, 12_000) || feed.isMarkCurrent?.(q) === false) {
     throw new AdlRetryError('stale-mark', '对侧标记价或计价币汇率短暂缺失或过期，等待短时恢复', 'waiting-book');
   }
+  return { target, q, step, minQty, maxMarket, tick, targetMark, targetFx };
+}
+
+function adlRatio(pair: PairConfig, quotes: Market, account: Account, feed: MarketFeed, now: number, index: boolean) {
+  const fresh = (at: number, age: number) => Number.isSafeInteger(at) && at > 0 && now >= at - 1000 && now < at + age;
   // k = numerator / denominator units of B per unit of A.
   let numerator = new D(pair.navQtyRatio ?? pair.indexQtyRatio ?? pair.ratio), denominator = new D(1);
   if (index || (pair.ratioMode === 'notional' && !pair.navQtyRatio && !pair.indexQtyRatio)) {
-    const price = (leg: typeof pair.legA, quote: typeof q) => {
+    const price = (leg: typeof pair.legA, quote: Market['gate']) => {
       const fx = index ? '1' : fxRateForCoin(quoteCoinOf(leg.symbol), account.assetPrices);
       const value = index ? quote.indexPrice : quote.mark;
       if (!fx || !value || !new D(value).gt(0) || !fresh(quote.markAt, 12_000) ||
@@ -394,28 +367,11 @@ export function adlReduction(pair: PairConfig, before: Ledger, after: Ledger, ev
     numerator = numerator.mul(price(pair.legA, quotes.gate));
     denominator = price(pair.legB, quotes.short);
   }
-  const mul = aHit ? numerator : denominator, div = aHit ? denominator : numerator;
-  const held = new D(ownedQtyFor(after, target.symbol)).abs();
-  const remaining = new D(ownedQtyFor(after, hit.symbol)).abs();
-  const initialHitPrior = new D(opts?.initialHitPrior ?? ownedQtyFor(before, hit.symbol)).abs();
-  const initialTargetHeld = new D(opts?.initialTargetHeld ?? ownedQtyFor(after, target.symbol)).abs();
-  const cumulativeReduced = new D(opts?.cumulativeReduced ?? '0');
-  const totalAdlFilled = new D(opts?.totalAdlFilled ?? event.filled);
-  if (!initialHitPrior.gt(0) || cumulativeReduced.lt(0) || !totalAdlFilled.gt(0)) {
-    throw new AdlStopError('conflict', 'ADL 拆批基准无效，已停批请人工核对');
-  }
-  const gap = held.mul(div).minus(remaining.mul(mul));
-  const eventRem = D.max(0, totalAdlFilled.mul(mul).minus(cumulativeReduced.mul(div)));
-  const propRem = D.max(0, initialTargetHeld.mul(totalAdlFilled).minus(cumulativeReduced.mul(initialHitPrior)));
-  const cap = D.min(gap, eventRem, held.mul(div));
-  if (!cap.gt(0) || !propRem.gt(0)) {
-    throw new AdlStopError('zero-gap', cumulativeReduced.gt(0) ? '剩余需减敞口已归零，已停批请核对两腿实仓' : '可减数量不足');
-  }
-  const totalCount = D.min(cap.divToInt(step.mul(div)), propRem.divToInt(step.mul(initialHitPrior)));
-  const totalStep = totalCount.mul(step);
-  if (!totalStep.gt(0) || totalStep.gt(held) || totalStep.mul(div).gt(cap) || totalStep.mul(initialHitPrior).gt(propRem)) {
-    throw new AdlStopError('dust', '剩余可减数量不足最小步长，已停批请人工处理');
-  }
+  return { numerator, denominator };
+}
+
+function adlBatchSize(input: ReturnType<typeof adlQuote>, totalStep: Decimal, maxBatchNotionalUsd?: string) {
+  const { target, q, step, minQty, maxMarket, tick, targetMark, targetFx } = input;
   const side = closeOrderSide(target.side), buy = side === 'BUY';
   const levels = buy ? q.asks : q.bids;
   const bestRaw = buy ? q.ask : q.bid;
@@ -442,7 +398,7 @@ export function adlReduction(pair: PairConfig, before: Ledger, after: Ledger, ev
   if (maxMarketQty.lt(minOrder)) {
     throw new AdlStopError('unsupported', '对侧合约市价单上限低于最小下单量，已停批转人工');
   }
-  const notionalCap = new D(opts?.maxBatchNotionalUsd ?? ADL_MAX_BATCH_NOTIONAL_USD);
+  const notionalCap = new D(maxBatchNotionalUsd ?? ADL_MAX_BATCH_NOTIONAL_USD);
   const worstBest = buy ? best.mul(new D(1).plus(new D(ADL_MAX_IMPACT_BPS).div(10_000))) : best;
   const maxNotionalQty = notionalCap.div(D.max(worstBest, targetMark).mul(targetFx)).div(step).floor().mul(step);
   if (!maxNotionalQty.gt(0)) {
@@ -498,13 +454,109 @@ export function adlReduction(pair: PairConfig, before: Ledger, after: Ledger, ev
     const matched = levelWalk.find(l => l.depth.gte(qty));
     worst = matched ? matched.worst : best;
   }
+  return { side, qty, worst, best, depthShrunk, minOrder };
+}
+
+export function adlReduction(pair: PairConfig, before: Ledger, after: Ledger, event: AdlOrder,
+  account: Account, quotes: Market, feed: MarketFeed, now: number, index: boolean,
+  opts?: { cumulativeReduced?: string; initialHitPrior?: string; initialTargetHeld?: string; maxBatchNotionalUsd?: string; totalAdlFilled?: string }) {
+  const aHit = event.symbol === pair.legA.symbol;
+  const hit = aHit ? pair.legA : pair.legB;
+  const target = aHit ? pair.legB : pair.legA;
+  const q = aHit ? quotes.short : quotes.gate;
+  if (hit.symbol !== event.symbol || closeOrderSide(hit.side) !== event.side ||
+      quotes.gate.symbol !== pair.legA.symbol || quotes.short.symbol !== pair.legB.symbol ||
+      q.venue !== target.venue) {
+    throw new AdlStopError('conflict', '对侧合约或方向与授权不符，已停批请人工核对');
+  }
+  const input = adlQuote(target, q, account, feed, now);
+  const { step, minQty, maxMarket } = input;
+  const { numerator, denominator } = adlRatio(pair, quotes, account, feed, now, index);
+  const mul = aHit ? numerator : denominator, div = aHit ? denominator : numerator;
+  const held = new D(ownedQtyFor(after, target.symbol)).abs();
+  const remaining = new D(ownedQtyFor(after, hit.symbol)).abs();
+  const initialHitPrior = new D(opts?.initialHitPrior ?? ownedQtyFor(before, hit.symbol)).abs();
+  const initialTargetHeld = new D(opts?.initialTargetHeld ?? ownedQtyFor(after, target.symbol)).abs();
+  const cumulativeReduced = new D(opts?.cumulativeReduced ?? '0');
+  const totalAdlFilled = new D(opts?.totalAdlFilled ?? event.filled);
+  if (!initialHitPrior.gt(0) || cumulativeReduced.lt(0) || !totalAdlFilled.gt(0)) {
+    throw new AdlStopError('conflict', 'ADL 拆批基准无效，已停批请人工核对');
+  }
+  const gap = held.mul(div).minus(remaining.mul(mul));
+  const eventRem = D.max(0, totalAdlFilled.mul(mul).minus(cumulativeReduced.mul(div)));
+  const propRem = D.max(0, initialTargetHeld.mul(totalAdlFilled).minus(cumulativeReduced.mul(initialHitPrior)));
+  const cap = D.min(gap, eventRem, held.mul(div));
+  if (!cap.gt(0) || !propRem.gt(0)) {
+    throw new AdlStopError('zero-gap', cumulativeReduced.gt(0) ? '剩余需减敞口已归零，已停批请核对两腿实仓' : '可减数量不足');
+  }
+  const totalCount = D.min(cap.divToInt(step.mul(div)), propRem.divToInt(step.mul(initialHitPrior)));
+  const totalStep = totalCount.mul(step);
+  if (!totalStep.gt(0) || totalStep.gt(held) || totalStep.mul(div).gt(cap) || totalStep.mul(initialHitPrior).gt(propRem)) {
+    throw new AdlStopError('dust', '剩余可减数量不足最小步长，已停批请人工处理');
+  }
+  const { side, qty, worst, best, depthShrunk } = adlBatchSize(input, totalStep, opts?.maxBatchNotionalUsd);
   if (!qty.gt(0) || qty.lt(minQty) || qty.gt(maxMarket) || qty.gt(held) ||
       qty.mul(div).gt(cap) || qty.mul(initialHitPrior).gt(propRem)) {
     throw new AdlStopError('dust', '可减数量不符合合约规则或护栏上限，已停批请人工处理');
   }
-  return { target, side, qty: qty.toFixed(), price: '' as const, worst: worst.toFixed(),
+  return { target, side, qty: qty.toFixed(), price: '' as const, worst: worst.toFixed(), best: best.toFixed(),
     exact: qty.mul(div).eq(gap), moreBatches: totalStep.gt(qty), remainingAfter: totalStep.minus(qty).toFixed(),
     depthShrunk };
+}
+
+// Display only. Never turn a position difference or a depth estimate into an order.
+function adlEstimates(s: Ledger, account: Account, quotes: Market, feed: MarketFeed, now: number):
+    Pick<AdlView, 'capacity' | 'exposure'> {
+  const pair = s.activePair, adl = s.adl;
+  if (!pair || s.inBatch || s.rebalance?.pending || s.job?.pending || s.job?.pendingHedge || s.job?.ioc ||
+      quotes.gate.symbol !== pair.legA.symbol || quotes.short.symbol !== pair.legB.symbol ||
+      quotes.gate.venue !== pair.legA.venue || quotes.short.venue !== pair.legB.venue) return {};
+  let basis = s;
+  if (adl?.incident?.status === 'checking' && adl.event) {
+    const all = [...activeMergedEvents(adl), ...(adl.queuedEvents ?? [])];
+    if (account.at < Math.max(maxEventAtOf(all), adl.fillAt ?? 0)) return {};
+    const applied = new Set(adl.appliedEventIds ?? ((adl.batchesDone ?? 0) ? [adl.event.id] : []));
+    const delta = new D(totalFilledOf(all.filter(ev => !applied.has(ev.id))));
+    if (delta.gt(0)) {
+      basis = structuredClone(s);
+      const held = new D(ownedQtyFor(s, adl.event.symbol));
+      if (held.abs().lt(delta) || adl.event.side !== (held.gt(0) ? 'SELL' : 'BUY')) return {};
+      setOwnedSymbol(basis, adl.event.symbol, held.plus(held.gt(0) ? delta.neg() : delta).toFixed());
+    }
+  }
+  requireOwned(basis, account, now);
+  const capacity: NonNullable<AdlView['capacity']> = [];
+  const legs = [pair.legA, pair.legB] as const;
+  const amounts = legs.map(leg => new D(ownedQtyFor(basis, leg.symbol)));
+  if (legs.some((leg, i) => leg.side === 'LONG' ? amounts[i]!.lt(0) : amounts[i]!.gt(0))) return {};
+  for (const [i, leg] of legs.entries()) {
+    const q = i ? quotes.short : quotes.gate;
+    const held = amounts[i]!.abs();
+    if (held.isZero()) continue;
+    try {
+      const input = adlQuote(leg, q, account, feed, now);
+      const total = held.divToInt(input.step).mul(input.step);
+      const { qty, minOrder } = adlBatchSize(input, total);
+      const count = total.div(qty).ceil();
+      const batches = total.eq(held) && minOrder.mul(count).lte(total) ? count.toFixed() : undefined;
+      capacity.push({ symbol: leg.symbol, qty: qty.toFixed(), batches,
+        validUntil: Math.min(account.at + 6000, q.at + 3000, q.ruleAt + 30_000, q.markAt + 12_000) });
+    } catch { /* A stale or blocked book provides no capacity estimate. */ }
+  }
+  const index = adl?.arm?.index ?? (koreaPair(pair) && !!s.rebalance?.config.indexTarget);
+  const { numerator, denominator } = adlRatio(pair, quotes, account, feed, now, index);
+  const diff = amounts[0]!.abs().mul(numerator).minus(amounts[1]!.abs().mul(denominator));
+  const leg = diff.gt(0) ? pair.legA : pair.legB;
+  const q = diff.gt(0) ? quotes.gate : quotes.short;
+  const qty = diff.abs().div(diff.gt(0) ? numerator : denominator);
+  const mark = positiveDec(q.mark), fx = positiveDec(fxRateForCoin(quoteCoinOf(leg.symbol), account.assetPrices));
+  const markOk = mark && fx && !q.error && !q.halted && now >= q.markAt - 1000 && now < q.markAt + 12_000 &&
+    feed.isMarkCurrent?.(q) !== false;
+  const usd = markOk ? qty.mul(mark).mul(fx).toFixed() : undefined;
+  const priced = index || (pair.ratioMode === 'notional' && !pair.navQtyRatio && !pair.indexQtyRatio);
+  const validUntil = Math.min(account.at + 6000, markOk ? q.markAt + 12_000 : Infinity,
+    priced ? Math.min(quotes.gate.markAt, quotes.short.markAt) + 12_000 : Infinity);
+  return { capacity, exposure: { symbol: leg.symbol, qty: qty.toFixed(), usd, validUntil } };
 }
 
 class PositionLag extends Error {
@@ -693,14 +745,6 @@ export async function protectAdl(rt: Runtime, checkClose: (pair: PairConfig) => 
           delete cur.arm;
           return;
         }
-        if (batchesDone >= ADL_MAX_BATCHES) {
-          stopped = true;
-          clearIncidentRecoveryMeta(cur.incident!);
-          Object.assign(cur.incident!, { status: 'review', stopReason: 'max-batches',
-            message: '已达最大拆批次数（' + ADL_MAX_BATCHES + ' 批），仍有剩余敞口，请人工处理' });
-          delete cur.arm;
-          return;
-        }
         if (now() - batchStartedAt >= ADL_MAX_TOTAL_MS || now() >= adlAbsDeadline(cur)) {
           stopped = true;
           clearIncidentRecoveryMeta(cur.incident!);
@@ -735,9 +779,6 @@ export async function protectAdl(rt: Runtime, checkClose: (pair: PairConfig) => 
       if (firstBatch && !postCheckRequired && now() - event.at >= ADL_START_WINDOW_MS) {
         throw new AdlStopError('timeout', 'ADL 事件已超出 ' + (ADL_START_WINDOW_MS / 1000) + ' 秒首单准入窗口，未发保护单，请人工处理');
       }
-      if (!postCheckRequired && !firstBatch && batchesDone >= ADL_MAX_BATCHES) {
-        throw new AdlStopError('max-batches', '已达最大拆批次数（' + ADL_MAX_BATCHES + ' 批），仍有剩余敞口，请人工处理');
-      }
       if (now() - batchStartedAt >= ADL_MAX_TOTAL_MS || now() >= absDeadline) {
         throw new AdlStopError('timeout', '拆批市价只减超出总耗时上限，已停批请人工处理');
       }
@@ -757,15 +798,23 @@ export async function protectAdl(rt: Runtime, checkClose: (pair: PairConfig) => 
 
     // Verify detail for first batch, any newly queued same-side events, or after a short restart.
     if (firstBatch || queued.length > 0 || rec?.restartPendingVerify) {
-      for (const ev of firstBatch || rec?.restartPendingVerify ? allEvents : queued) {
-        let order: AdlOrder;
-        try { order = await api.adlDetail!(ev.id); }
-        catch (err) {
-          if (isTransientReadError(err)) throw new AdlRetryError('book', 'ADL 原单详情读取短暂异常，正在短退避重读', 'waiting-lag', 'lag');
-          throw err;
+      const details = firstBatch || rec?.restartPendingVerify ? allEvents : queued;
+      // A slow or failed read must not hide contradictory evidence from its siblings.
+      let retry = false;
+      for (let i = 0; i < details.length; i += 3) {
+        guard();
+        const group = details.slice(i, i + 3);
+        const results = await Promise.allSettled(group.map(async ev => api.adlDetail!(ev.id)));
+        for (const [index, result] of results.entries()) {
+          if (result.status === 'rejected') {
+            if (!isTransientReadError(result.reason)) throw result.reason;
+            retry = true;
+          } else if (!sameOrder(result.value, group[index]!)) {
+            throw new AdlStopError('conflict', 'ADL 原号不符，已停批请人工核对');
+          }
         }
-        if (!sameOrder(order, ev)) throw new AdlStopError('conflict', 'ADL 原号不符，已停批请人工核对');
       }
+      if (retry) throw new AdlRetryError('book', 'ADL 原单详情读取短暂异常，正在短退避重读', 'waiting-lag', 'lag');
     }
 
     let after: Ledger;
@@ -983,45 +1032,27 @@ export async function protectAdl(rt: Runtime, checkClose: (pair: PairConfig) => 
       plan = check();
     } catch (err) {
       if (err instanceof AdlStopError && err.stopReason === 'zero-gap' && cumulativeReduced !== '0') {
-        const aHit = event.symbol === pair.legA.symbol;
-        const hit = aHit ? pair.legA : pair.legB;
-        const target = aHit ? pair.legB : pair.legA;
-        const q = aHit ? quotes!.short : quotes!.gate;
-        let num = new D(pair.navQtyRatio ?? pair.indexQtyRatio ?? pair.ratio), den = new D(1);
-        let canVerifyAligned = true;
-        if (arm.index || (pair.ratioMode === 'notional' && !pair.navQtyRatio && !pair.indexQtyRatio)) {
-          const val = (leg: typeof pair.legA, quote: typeof q) => {
-            const fx = arm.index ? '1' : fxRateForCoin(quoteCoinOf(leg.symbol), snapshot.account.assetPrices);
-            const v = arm.index ? quote.indexPrice : quote.mark;
-            return fx && v && new D(v).gt(0) ? new D(v).mul(fx) : null;
-          };
-          const va = val(pair.legA, quotes!.gate), vb = val(pair.legB, quotes!.short);
-          if (!va || !vb) canVerifyAligned = false;
-          else { num = num.mul(va); den = den.mul(vb); }
-        }
-        if (canVerifyAligned) {
-          const mul = aHit ? num : den, div = aHit ? den : num;
-          const held = new D(ownedQtyFor(after, target.symbol)).abs();
-          const rem = new D(ownedQtyFor(after, hit.symbol)).abs();
-          if (held.mul(div).eq(rem.mul(mul))) {
-            book.update(s => {
-              const cur = s.adl!;
-              if (cur.incident) {
-                delete cur.incident.stopReason;
-                delete cur.incident.currentBatchQty;
-                clearIncidentRecoveryMeta(cur.incident);
-                Object.assign(cur.incident, { status: 'done',
-                  message: '已核实对侧 ' + batchesDone + ' 批市价只减且剩余缺口已归零配平' });
-              }
-              if (s.rebalance?.lastResult) {
-                s.rebalance.lastResult.status = 'aligned';
-                s.rebalance.lastResult.message = cur.incident?.message ?? '已配平';
-              }
-              if (isFlat(s.owned, s.ownedBySymbol)) delete cur.arm;
-              else if (cur.arm) for (const key of Object.keys(arm.positions)) cur.arm.positions[key] = { ...snapshot.positions[key]! };
-            });
-            return true;
-          }
+        const { numerator, denominator } = adlRatio(pair, quotes!, snapshot.account, rt.market, now(), arm.index);
+        const a = new D(ownedQtyFor(after, pair.legA.symbol)).abs();
+        const b = new D(ownedQtyFor(after, pair.legB.symbol)).abs();
+        if (a.mul(numerator).eq(b.mul(denominator))) {
+          book.update(s => {
+            const cur = s.adl!;
+            if (cur.incident) {
+              delete cur.incident.stopReason;
+              delete cur.incident.currentBatchQty;
+              clearIncidentRecoveryMeta(cur.incident);
+              Object.assign(cur.incident, { status: 'done',
+                message: '已核实对侧 ' + batchesDone + ' 批市价只减且剩余缺口已归零配平' });
+            }
+            if (s.rebalance?.lastResult) {
+              s.rebalance.lastResult.status = 'aligned';
+              s.rebalance.lastResult.message = cur.incident?.message ?? '已配平';
+            }
+            if (isFlat(s.owned, s.ownedBySymbol)) delete cur.arm;
+            else if (cur.arm) for (const key of Object.keys(arm.positions)) cur.arm.positions[key] = { ...snapshot.positions[key]! };
+          });
+          return true;
         }
       }
       throw err;
@@ -1035,17 +1066,21 @@ export async function protectAdl(rt: Runtime, checkClose: (pair: PairConfig) => 
       throw new AdlRetryError('conflict', '账本状态刚更新，重新读取核对', 'verifying', 'merge');
     }
 
+    if (batchesDone >= ADL_MAX_BATCHES) {
+      throw new AdlStopError('max-batches', '已达最大拆批次数（' + ADL_MAX_BATCHES + ' 批），仍有剩余敞口，请人工处理');
+    }
     const { target, qty, side } = plan;
     const batchIndex = batchesDone + 1;
     const intent: Intent = { venue: target.venue, symbol: target.symbol, side, qty, price: '', reduceOnly: true,
       orderType: 'MARKET', tif: 'IOC', text: 'cx-reb-adl-' + randomUUID() };
     let preSendStop: AdlStopError | undefined;
     let preSendRetry: AdlRetryError | undefined;
+    let dispatchedAt: number | undefined;
     const place = rt.client(() => {
       const p = book.state.rebalance?.pending;
       if (p?.intent.text !== intent.text || p.adlOrderId !== event.id || p.conflict || p.evidenceSeen ||
           book.state.adl?.incident?.status !== 'pending' || book.state.rebalance?.config.enabled) throw conflict('保护单已变化');
-      try { check(); }
+      try { check(); dispatchedAt = now(); }
       catch (err) {
         if (err instanceof AdlStopError) preSendStop = err;
         else if (err instanceof AdlRetryError) preSendRetry = err;
@@ -1081,7 +1116,7 @@ export async function protectAdl(rt: Runtime, checkClose: (pair: PairConfig) => 
         reason: 'ADL 拆批市价只减', action: 'reduce', baseOwned: ownedQtyFor(s, target.symbol),
         sentAt: now(), updatedAt: now(), orderId: null, filled: '0', positive: false, conflict: false,
         reads: 0, adlOrderId: event.id,
-        adlBatch: { index: batchIndex, priorReduced: cumulativeReduced, priorBatches: batchesDone } };
+        adlBatch: { index: batchIndex, priorReduced: cumulativeReduced, priorBatches: batchesDone, best: plan.best } };
       s.inBatch = true;
       delete cur.incident!.stopReason;
       cur.incident!.qty = totalAdlFilled;
@@ -1099,6 +1134,8 @@ export async function protectAdl(rt: Runtime, checkClose: (pair: PairConfig) => 
       watch.record([{ orderId }]);
       book.update(s => {
         if (s.adl) {
+          if (firstBatch && s.adl.incident && dispatchedAt !== undefined) s.adl.incident.firstSentAt = dispatchedAt;
+          if (!s.adl.arm) return;
           const r = ensureAdlRecovery(s.adl, now());
           r.lastHeartbeatAt = now();
           syncIncidentRecovery(s.adl, r);
@@ -1110,6 +1147,7 @@ export async function protectAdl(rt: Runtime, checkClose: (pair: PairConfig) => 
       const recordFailure = () => book.update(s => {
         const p = s.rebalance!.pending!;
         const cur = s.adl!;
+        if (firstBatch && dispatchedAt !== undefined) cur.incident!.firstSentAt = dispatchedAt;
         if (err instanceof OrderRejected && !hasRebalanceEvidence(p)) {
           delete cur.incident!.currentBatchQty;
           s.rebalance!.pending = null;
@@ -1144,6 +1182,7 @@ export async function protectAdl(rt: Runtime, checkClose: (pair: PairConfig) => 
           cur.incident!.message = '保护单回执存在冲突证据，已停批撤权，请按原号核对或满 120 秒全平交接';
           delete cur.arm;
         } else {
+          if (!cur.arm || p.conflict) return;
           // Unknown timeout / 5xx: preserve arm for fast background reconciliation by original ID (never resend).
           const r = ensureAdlRecovery(cur, now());
           r.phase = 'reconciling-pending';
@@ -1294,7 +1333,7 @@ export function createAdlMonitor(rt: Runtime, interrupt: () => void, storageFail
   let rankErrors: AdlView['rankErrors'] = [];
   const rankLogged = new Map<string, number>();
   const rankFailing = new Set<string>();
-  let flight: Promise<void> | undefined;
+  let flight: Promise<void> | undefined, rankFlight: Promise<void> | undefined;
   let nextAttempt = 0;
   const key = () => book.state.bindingVersion + ':' + book.state.job?.id;
   const symbols = () => activeOwnedSymbols(book.state);
@@ -1362,7 +1401,7 @@ export function createAdlMonitor(rt: Runtime, interrupt: () => void, storageFail
     const unseen = relevant.filter(o => !prior?.seen.some(old => sameOrder(old, o)));
     if (!unseen.length) return;
     const tNow = now();
-    const sorted = [...unseen].sort((x, y) => y.at - x.at);
+    const sorted = [...unseen].sort((x, y) => x.at - y.at || x.id.localeCompare(y.id));
     const event = sorted[0]!;
     const activeStatus = prior?.incident?.status === 'checking' || prior?.incident?.status === 'pending';
     const baseEvent = prior?.event;
@@ -1421,8 +1460,11 @@ export function createAdlMonitor(rt: Runtime, interrupt: () => void, storageFail
       return;
     }
 
-    const collision = unseen.length !== 1 || sameIdConflict || activeStatus;
+    // Anchor the entire incident to the oldest fill, independent of REST page order.
+    const collision = unseen.length > ADL_MAX_MERGED_EVENTS || sameIdConflict || isDoubleSide || activeStatus;
     const automatic = !collision && Boolean(prior?.arm) && allFreshAfterArm;
+    const initial = automatic ? sorted : [event];
+    const initialQty = totalFilledOf(initial);
     const stopReason: AdlStopReason | undefined = automatic ? undefined
       : isDoubleSide ? 'double-adl'
         : collision ? 'conflict' : undefined;
@@ -1448,7 +1490,8 @@ export function createAdlMonitor(rt: Runtime, interrupt: () => void, storageFail
         return;
       }
       adl.event = event;
-      adl.mergedEvents = [event];
+      delete adl.slippage;
+      adl.mergedEvents = initial;
       delete adl.appliedEventIds;
       delete adl.queuedEvents;
       adl.attempts = 0;
@@ -1468,7 +1511,7 @@ export function createAdlMonitor(rt: Runtime, interrupt: () => void, storageFail
         restarts: 0,
         lastHeartbeatAt: tNow,
       };
-      adl.incident = { symbol: event.symbol, qty: event.filled, at: event.at,
+      adl.incident = { symbol: event.symbol, qty: initialQty, at: event.at, discoveredAt: tNow,
         status: automatic ? 'checking' : 'review', message, orderType: 'MARKET', maxBatches: ADL_MAX_BATCHES,
         notionalCapUsd: ADL_MAX_BATCH_NOTIONAL_USD,
         ...(stopReason ? { stopReason } : {}) };
@@ -1476,7 +1519,7 @@ export function createAdlMonitor(rt: Runtime, interrupt: () => void, storageFail
     });
     nextAttempt = 0;
     interrupt();
-    alert(event.id, event.symbol + ' 减仓 ' + event.filled + '，' + message);
+    alert(event.id, event.symbol + ' 减仓 ' + initialQty + '，' + message);
   }
   async function scan() {
     const start = now(), source = key(), targets = symbols();
@@ -1500,7 +1543,8 @@ export function createAdlMonitor(rt: Runtime, interrupt: () => void, storageFail
       catch { storageFailure(); }
     }
     async function readRanks() {
-      if (rankAt && start >= rankAt && start - rankAt < 15_000) return;
+      const interval = ranks.some(r => r.highest) ? 6000 : 15_000;
+      if (rankAt && start >= rankAt && start - rankAt < interval) return;
       const data = await Promise.allSettled(targets.map(async sym => rt.client().adlRank!(sym)));
       if (!current()) return;
       rankAt = start;
@@ -1510,12 +1554,12 @@ export function createAdlMonitor(rt: Runtime, interrupt: () => void, storageFail
           rank.symbol + ' 上游排在最高档，CrossEx 内部 ' + rank.internal + '/5，尚不能据此判定成交');
       }
     }
-    await Promise.all([readOrders(), readRanks()]);
+    // A slow rank endpoint must not suppress the next 3-second history check.
+    flight ??= readOrders().finally(() => { flight = undefined; });
+    rankFlight ??= readRanks().finally(() => { rankFlight = undefined; });
+    await Promise.all([flight, rankFlight]);
   }
-  function poll() {
-    return flight ??= scan().finally(() => { flight = undefined; });
-  }
-  function view(account?: Account | null): AdlView | undefined {
+  function view(account?: Account | null, stream?: AdlView['stream'], quotes?: Market): AdlView | undefined {
     const s = book.state, current = key() === scope, owned = symbols();
     if (!s.binding || (!owned.length && !s.adl?.incident)) return;
     let canArm = false;
@@ -1523,7 +1567,12 @@ export function createAdlMonitor(rt: Runtime, interrupt: () => void, storageFail
       try { requireArmable(s, account, now()); canArm = true; }
       catch { /* 页面只预判，确认时仍须重读原账户并逐腿核实身份。 */ }
     }
-    return { enabled: !!s.adl?.arm, canArm, symbols: owned, checkedAt: current ? checkedAt : null,
+    let estimates: Pick<AdlView, 'capacity' | 'exposure'> = {};
+    if (current && account && quotes && !book.blocked && checkedAt && now() >= checkedAt && now() - checkedAt < 10_000) {
+      try { estimates = adlEstimates(s, account, quotes, rt.market, now()); }
+      catch { /* Missing ownership or valuation evidence must not break the account view. */ }
+    }
+    return { enabled: !!s.adl?.arm, canArm, stream, ...estimates, symbols: owned, checkedAt: current ? checkedAt : null,
       rankAt: current ? rankAt : null, ranks: current ? ranks.filter(r => owned.includes(r.symbol)) : [],
       rankErrors: current ? rankErrors.filter(r => owned.includes(r.symbol)) : [],
       incident: s.adl?.incident };
@@ -1635,13 +1684,14 @@ export function createAdlMonitor(rt: Runtime, interrupt: () => void, storageFail
       if (incident.status === 'review' && book.state.adl?.arm) {
         book.update(s => { delete s.adl!.arm; });
       }
+      if (incident.status !== 'pending' || !book.state.adl?.arm) return;
       const batchNote = incident.batches !== undefined && incident.maxBatches !== undefined
         ? '（' + incident.batches + '/' + incident.maxBatches + ' 批）' : '';
-      alert(event.id + '-result', incident.message + (incident.target ? ' · ' + incident.target + ' 已核减 ' +
+      alert(event.id + '-pending-' + (incident.batches ?? 0), incident.message + (incident.target ? ' · ' + incident.target + ' 已核减 ' +
         (incident.reduced ?? '待核') + ' / ' + incident.requested + batchNote : ''));
     }
   }
-  return { poll, view, delay, execute, drain: () => flight,
+  return { poll: scan, view, delay, execute, drain: () => Promise.allSettled([flight, rankFlight]),
     pushed(row: Record<string, unknown>) {
       if (typeof row.symbol !== 'string' || !monitored().includes(row.symbol)) return;
       try {
@@ -1655,7 +1705,7 @@ export function createAdlMonitor(rt: Runtime, interrupt: () => void, storageFail
         observe([event]);
       }
       catch { storageFailure(); }
-      void poll().catch(storageFailure);
+      void scan().catch(storageFailure);
     },
   };
 }

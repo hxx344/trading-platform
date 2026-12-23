@@ -834,6 +834,21 @@ function finalizePendingDraft(draft: Ledger, pending: RebalancePending, order: O
     const prevRec = adl.recovery;
     if (filled.gt(0)) {
       adl.fillAt = order.at;
+      // Signed adverse cost over the accumulated best-price notional, once per settled batch.
+      // A legacy batch without a reference makes the entire incident's metric unavailable.
+      try {
+        const best = new D(pending.adlBatch?.best ?? '0'), average = new D(order.average ?? '0');
+        if (!best.isFinite() || !average.isFinite() || !best.gt(0) || !average.gt(0) ||
+            adl.slippage === null || (!adl.slippage && new D(priorReduced).gt(0))) throw new Error();
+        const reference = new D(adl.slippage?.reference ?? '0').plus(best.mul(filled));
+        const adverse = order.side === 'BUY' ? average.minus(best) : best.minus(average);
+        const cost = new D(adl.slippage?.cost ?? '0').plus(adverse.mul(filled));
+        adl.slippage = { reference: reference.toFixed(), cost: cost.toFixed() };
+        adl.incident.slippageBps = cost.mul(10_000).div(reference).toFixed(4);
+      } catch {
+        adl.slippage = null;
+        delete adl.incident.slippageBps;
+      }
     }
     adl.reducedTotal = totalReduced;
     adl.batchesDone = batches;

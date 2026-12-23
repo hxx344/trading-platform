@@ -156,20 +156,41 @@ test('采集：断线按退避重连，消息无效重新订阅；合约列表�
 
 test('目录换代：同名同计价合约的结算币改变时撤下旧报价，等待新盘口', async t => {
   const venues = fakeVenues();
+  const exchanges = [{ id: 'alpha', name: 'Alpha', kind: 'cex' }] as const;
   let settlementCurrency = 'USDT';
-  const monitor = createPerpetualMonitor({
-    ...venues.options, exchanges: [{ id: 'alpha', name: 'Alpha', kind: 'cex' }], discoveryIntervalMs: 40, observationIntervalMs: 0,
+  const feed = createPerpetualFeed({
+    ...venues.options, exchanges, discoveryIntervalMs: 40, observationIntervalMs: 120,
     discover: async (...args) => (await venues.options.discover!(...args)).map(market => ({ ...market, settlementCurrency })),
   });
+  const unused = async (): Promise<never> => { throw new Error('unused'); };
+  const snapshots: PerpetualQuote[][] = [];
+  const monitor = createPerpetualMonitor({ exchanges, remote: {
+    epoch: () => 'fixture',
+    subscribe: receive => feed.subscribe(event => {
+      receive(event);
+      if (event.type === 'catalog' && event.markets[0]?.settlementCurrency === 'USDC') {
+        snapshots.push(monitor.snapshot().quotes);
+      }
+    }),
+    execution: () => ({ fx: unused, depth: unused, exit: unused, stop() {} }),
+    metrics: unused, funding: unused, price: unused, positioning: unused,
+    fundamentals: { refresh: unused, get: () => null, describe: base => ({ base, coinId: null, status: 'pending', reason: 'unused' }) },
+  } });
   t.after(() => monitor.stop());
   monitor.start();
   await until(() => venues.live('alpha').length === 1, '首次订阅');
   const first = venues.live('alpha')[0]!;
-  venues.book('alpha', 100, 101, { fundingRate: 0.001 });
-  await until(() => monitor.snapshot().quotes.length === 1, '原报价');
+  venues.book('alpha', 100, 101, { fundingRate: 0.001, sourceTime: Date.now() });
+  await until(() => !!monitor.fundingQuote('alpha', 'BTCUSDT'), '原报价');
+  assert.equal(monitor.book('alpha', 'BTCUSDT')?.bid, 100);
+  assert.equal(monitor.liveQuotes()[0]?.fundingRate, 0.001);
   settlementCurrency = 'USDC';
   await until(() => first.closed && venues.live('alpha').length === 1, '换代订阅');
+  assert.deepEqual(snapshots[0], [], '远端收到新目录前已同步撤下旧合约');
   assert.equal(monitor.snapshot().quotes.length, 0);
+  assert.equal(monitor.book('alpha', 'BTCUSDT'), null);
+  assert.equal(monitor.fundingQuote('alpha', 'BTCUSDT'), undefined);
+  assert.deepEqual(monitor.liveQuotes(), []);
   venues.book('alpha', 98, 99);
   await until(() => monitor.snapshot().quotes.length === 1, '新报价');
   const quote = monitor.snapshot().quotes[0]!;

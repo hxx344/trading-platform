@@ -87,6 +87,28 @@ test('Kraken 原生 XBT 和多抵押合约的目录证据保留至报价', async
   assert.equal(prepare({ short: quote }).href, '#/crossex/BINANCE_FUTURE_BTC_USDT/KRAKEN_FUTURE_BTC_USD');
 });
 
+test('同一 SSE 窗口内换约且价格相同，新合约不能继承旧盘口、标记价和资金费时间', () => {
+  const key = 'hyperliquid:INIT';
+  const market = { exchange: 'hyperliquid', symbol: 'INIT', base: 'INIT', rawBase: 'INIT', quoteCurrency: 'USDT',
+    assetClass: 'crypto', identitySource: 'fixture' };
+  const book = { ...market, bid: 99, ask: 100, mark: 100, fundingRate: 0.001, fundingIntervalHours: 1 };
+  const quote = (settlementCurrency, sourceTime, receivedAt) => withMarketMetadata(
+    mergePerpetualQuote(undefined, { ...book, sourceTime }, receivedAt), { ...market, settlementCurrency });
+  const first = quote('USDT', now, now);
+  const next = quote('USDC', now - 400_000, now + 1000);
+  const meta = { schemaVersion: 1, monitorId: 'perpetual', generatedAt: now, staleAfterMs: 10_000, streamId: 'test', exchanges: [] };
+  const consume = createPerpetualSnapshotAccumulator();
+  consume(JSON.parse(JSON.stringify({ ...meta, quotes: [first], sequence: 0 })));
+  const patch = createPerpetualChangedPatch({ ...meta, generatedAt: now + 1000, baseSequence: 0, sequence: 1 },
+    new Map([[key, next]]), new Map([[key, first]]), [key]);
+  const [received] = consume(JSON.parse(JSON.stringify(patch))).quotes;
+  const okx = leg('okx', 'INIT-USDT-SWAP', { base: 'INIT', rawBase: 'INIT' });
+  for (const priceMode of ['book', 'mark']) {
+    assert.equal(prepare({ base: 'INIT', long: okx, short: received }, { now: now + 1000, priceMode }).reason, '空腿报价无效或已过期');
+  }
+  assert.deepEqual(received, JSON.parse(JSON.stringify(next)));
+});
+
 test('结算证据随 SSE 增量撤回与恢复，目录刷新不能续鲜', () => {
   const market = { exchange: 'hyperliquid', symbol: 'BTC', base: 'BTC', rawBase: 'BTC', quoteCurrency: 'USDT',
     assetClass: 'crypto', identitySource: 'fixture', settlementCurrency: 'USDC' };

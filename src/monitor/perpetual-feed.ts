@@ -577,7 +577,7 @@ export function createPerpetualFeed({
         state.markets = identities;
         state.catalogRev++;
         venuesDirty = true;
-        publishMarkets(exchange, markets, publish);
+        const removed: string[] = [];
         for (const [key, quote] of quotes) {
           if (quote.exchange !== exchange) continue;
           const market = identities.get(quote.symbol);
@@ -586,11 +586,17 @@ export function createPerpetualFeed({
             || (market.comparable === false && quote.comparable !== false)
             || quote.historyIdentity !== perpetualPriceIdentity(market) || contractChanged(market)))) {
             evictQuote(key, exchange, quote.symbol);
+            dirty.delete(key);
+            removed.push(key);
             continue;
           }
           const current = withMarketMetadata(quote, market, now);
           if (current !== quote) changedQuote(key, current);
         }
+        // Remote readers must retire the previous book and funding before seeing
+        // the new directory, even when the next observation is still pending.
+        if (removed.length) publishQuotes(removed, publish);
+        publishMarkets(exchange, markets, publish);
         if (!newGeneration) { if (observationIntervalMs <= 0) observe(); return; }
         for (const [key, quote] of pendingQuotes) {
           if (quote.exchange !== exchange) continue;

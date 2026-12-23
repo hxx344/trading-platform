@@ -111,14 +111,18 @@ function diffPerpetualQuote(old, quote, freshnessMs) {
     changes.equityEvidence = quote.equityEvidence ?? null;
     hasChanges = true;
   }
-  const confirmed = Math.floor(quote.receivedAt / freshnessMs) > Math.floor(old.receivedAt / freshnessMs);
+  // Eviction and replacement can land in one patch. An equal price on the new
+  // contract must carry its own clock even inside the normal confirmation window.
+  const includeTimes = Math.floor(quote.receivedAt / freshnessMs) > Math.floor(old.receivedAt / freshnessMs)
+    || old.historyIdentity !== quote.historyIdentity || old.listedAt !== quote.listedAt
+    || CONTRACT_METADATA_FIELDS.some(field => old[field] !== quote[field]);
   const equity = ranksAsEquity(quote);
   // A price change includes its own original timestamp. Unchanged book/mark/rate
   // confirmations stay paced except when their timing is evidence in the equity unit check.
   for (const spec of streamTimeSpecs) {
     const field = spec.field;
     const changed = Object.hasOwn(changes, spec.valueField) || (spec.isBidAsk && (Object.hasOwn(changes, 'bid') || Object.hasOwn(changes, 'ask')));
-    if ((confirmed || changed || (equity && spec.isEquityUnit)) && old[field] !== quote[field]) {
+    if ((includeTimes || changed || (equity && spec.isEquityUnit)) && old[field] !== quote[field]) {
       changes[field] = quote[field] ?? null;
       hasChanges = true;
     }

@@ -451,13 +451,13 @@ test('行情身份或价格异常不展示错价，JSON null 标记价保留中�
         if (!String(url).includes(venue === 'bitget' ? '/market/ticker?' : '/premiumIndex?')) return raw;
         const data = await raw.json() as { data?: Record<string, string>[] };
         const item = data.data?.[0] ?? data;
-        Object.assign(item, { symbol: mode === 'foreign' ? 'ETHUSDT' : KORU_SYMBOL, markPrice: mode === 'absent' ? null : '-100' });
+        Object.assign(item, { symbol: mode === 'foreign' ? 'ETHUSDT' : KORU_SYMBOL, markPrice: mode === 'absent' ? null : mode === 'negative' ? '-100' : '100' });
         return Response.json(data);
       } });
       const q = await reader.fetchLeg(venue, KORU_SYMBOL, AbortSignal.timeout(5000));
       assert.equal(q.markPrice, null);
       if (mode === 'absent') { assert.equal(q.error, null); assert.ok(q.mid); }
-      else { assert.ok(q.error); assert.equal(q.indexPrice, null); }
+      else { assert.ok(q.error); if (mode === 'foreign') assert.match(q.error, /标的不符/); assert.equal(q.indexPrice, null); }
     }
   }
 });

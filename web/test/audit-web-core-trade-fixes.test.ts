@@ -19,6 +19,7 @@ import {
 import { num as cxNum } from '../src/crossex/crossex-form.ts';
 import { classifyStepUpFailure } from '../src/crossex/crossex-write.ts';
 import { displayBook, newestChange, validBook } from '../src/crossex/use-crossex-books.ts';
+import { topSpread } from '../src/crossex/spread-series.ts';
 import { parsePendingTradeRequests, pendingTradeRequests, submitDomainTrade } from '../src/domain-trade-requests.ts';
 import { fixed2 } from '../src/dual-leg/hynix-balance.ts';
 import { compareDecimal } from '../src/dual-leg/oil-rules-form.ts';
@@ -537,8 +538,13 @@ test('#10 CrossEx displayBook rejects malformed/zero REST fallback levels & useC
   assert.match(booksSrc, /if \(!source\) connect\(true\);/);
   assert.match(booksSrc, /function connect\(resume = false\) \{\s*close\(\);\s*if \(!resume\) setReceived\(null\);/);
   assert.match(booksSrc, /if \(!enabled \|\| !navigator\.onLine\) setReceived\(null\);/);
-  const marketSrc = readFileSync(join(SRC_DIR, 'crossex/CrossExMarket.tsx'), 'utf8');
-  assert.match(marketSrc, /if \(!s\.isFinite\(\) \|\| !b\.isFinite\(\) \|\| b\.lte\(0\) \|\| s\.lte\(0\)\) return undefined;/);
+  const spreadSrc = readFileSync(join(SRC_DIR, 'crossex/spread-series.ts'), 'utf8');
+  assert.match(spreadSrc, /if \(!s\.isFinite\(\) \|\| !b\.isFinite\(\) \|\| b\.lte\(0\) \|\| s\.lte\(0\)\) return undefined;/);
+  for (const bad of ['0', '-1', 'Infinity', 'NaN', 'bad']) {
+    assert.equal(topSpread(bad, '10'), undefined);
+    assert.equal(topSpread('10', bad), undefined);
+  }
+  assert.equal(topSpread('10.01', '10'), '10.00000000');
 });
 
 test('#11 & #12 CrossExKorea & CrossExCustomPairPanel guard invalid index/step/missing KORU key, reset stale state, and canonicalize custom ratios', () => {

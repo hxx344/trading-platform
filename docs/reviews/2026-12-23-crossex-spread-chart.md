@@ -23,3 +23,7 @@
 - `node --test --test-name-pattern='持仓区按腿显示 ADL 池子容量|双腿价差走势|双盘口独立推送|规格切换后|通用双腿预设栏|四所双向选择|从价差打开|导入 KORU|导入 Hyperliquid|KORU/EWY 隔离' web/browser/crossex.test.mjs` 通过 10 项。使用 1280×800 和 390×844 浏览器检查配对、图例、单位切换、键盘读数、未启用监控时的重试、断源和缺失小时，无 CSP 异常或页面横向溢出。
 - R1 换行调整后重跑页面构建、CSS 测试及双腿价差走势浏览器场景，复查双视口截图，其他检查复用相同代码结果。
 - 未连接真实账户或交易所，未在本地运行 Linux 全量回归，交给正式发布 CI。未部署服务器。
+
+## 发布检查补记（2026-12-24，R1）
+
+首个发布候选 `v0.365.0` 的[主线 CI](https://github.com/hxx344/trading-platform/actions/runs/51376073423) 在 test (2) 拦住了旧路径断言。价格校验移到 `spread-series.ts`，`web/test/audit-web-core-trade-fixes.test.ts` 仍从 `CrossExMarket.tsx` 查找。原标签保留。后续修订只改测试和记录。保留原校验断言，增加买卖两侧零价、负价、无穷、非数、非法文本和有效报价的行为测试。Windows 原生 `node --test web/test/audit-web-core-trade-fixes.test.ts web/test/crossex-spread.test.mjs` 25 项、`pnpm check`、`pnpm lint:ts` 均通过。页面、服务和构建输入未变，复用前述前端验收。

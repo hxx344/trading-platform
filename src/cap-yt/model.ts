@@ -96,6 +96,7 @@ export interface CapYtWalletInput {
   claimedYieldOverrideUsd?: number | null;
   interestPendingBlocks?: number | null;
   interestIssue?: InterestIssue | null;
+  interestSource?: 'pendle' | 'blocks' | null;
   interestFinalizedAt?: number | null;
   error: string | null;
 }
@@ -117,6 +118,7 @@ export interface CapYtWalletView {
   claimedYieldOverrideUsd: number | null;
   interestPendingBlocks: number | null;
   interestIssue?: InterestIssue | null;
+  interestSource?: 'pendle' | 'blocks' | null;
   interestFinalizedAt: number | null;
   currentValueUsd: number | null;
   expectedYieldUsd: number | null;
@@ -303,6 +305,8 @@ export interface CapYtSnapshotView {
   generatedAt: number;
   /** 供逐日卖出情景参考，只含本地历史桶里的公开行情。 */
   saleReference?: Pick<CapYtExitSample, 'at' | 'capPriceUsd' | 'ytTotal'> | null;
+  /** 与当前结算同轮的原始数量和金额。仅供网页按用户填写的卖出损耗重算。 */
+  saleBasis?: { qty: number; confirmed: number; adjusted: number | null; matchedValue: number | null } | null;
   /** 展示精度的单价乘大额数量会改变退出排序。只给退出测算提供同一轮的原始市场值。 */
   exitMarket?: Pick<CapYtSnapshotView['market'], 'ytPriceUsd' | 'capPriceUsd' | 'impliedApyPct' | 'underlyingApyPct'>;
   stale: boolean;
@@ -746,6 +750,7 @@ export function buildCapYtSnapshot(input: BuildCapYtSnapshotInput): CapYtSnapsho
       costUsd: roundNum(costUsd, 2),
       claimedYieldUsd: roundNum(claimed, 6),
       claimedYieldOverrideUsd: override,
+      interestSource: override === null && sources.rpc.ok ? w.interestSource ?? null : null,
       interestPendingBlocks: override === null && sources.rpc.ok ? w.interestPendingBlocks ?? null : null,
       interestIssue: claimed === null ? (sources.rpc.ok ? w.interestIssue ?? null : '余额区块待核') : null,
       interestFinalizedAt: override === null && claimed !== null ? w.interestFinalizedAt ?? null : null,
@@ -1038,6 +1043,7 @@ export function buildCapYtSnapshot(input: BuildCapYtSnapshotInput): CapYtSnapsho
 
   return {
     generatedAt: now,
+    saleBasis: canSettle ? { qty: balanceSum, confirmed, adjusted, matchedValue } : null,
     exitMarket: {
       ytPriceUsd, capPriceUsd,
       impliedApyPct: impliedApy === null ? null : impliedApy * 100,

@@ -1,5 +1,5 @@
 import type { capYtExitWindow } from '../../../src/cap-yt/exit.ts';
-import { computeYtExpectedCashYieldUsd, type CapYtSnapshotView } from '../../../src/cap-yt/model.ts';
+import { CAP_YT_CASH_MAX_AGE_MS, capYtFreshAt, capYtSourcesAt, computeYtExpectedCashYieldUsd, type CapYtSnapshotView } from '../../../src/cap-yt/model.ts';
 
 const DAY = 86_400_000;
 const positive = (n: unknown): n is number => typeof n === 'number' && Number.isFinite(n) && n > 0;
@@ -17,6 +17,37 @@ export type SaleInputs = {
 export const defaultSaleInputs: SaleInputs = {
   mode: 'recent', endPrice: '', endMillions: '', extraPct: '0', carryPct: '0', salePct: '0',
 };
+
+function saleLoss(text: string) {
+  const rate = Number(text) / 100;
+  return text.trim() && Number.isFinite(rate) && rate >= 0 && rate < 1 ? rate : null;
+}
+
+const saleProceeds = (qty: number, price: number, loss: number) => qty * price * (1 - loss);
+
+// Official allocations only. No spot revaluation of the uncovered CAP, no hourly extrapolation or APY forecast.
+export function currentSale(data: CapYtSnapshotView, now: number, salePct: string) {
+  const { campaign, settlement: s, saleBasis: basis } = data;
+  const sources = capYtSourcesAt(data.sources, now, data.staleAfterMs);
+  if (now >= campaign.maturityAt) return 'YT 已到期';
+  if (now < campaign.startAt || !s || !sources.asset.ok || !sources.rpc.ok || !sources.cap.ok || data.storage.degraded) {
+    return '等待钱包和官方分配量核对';
+  }
+  const price = (data.exitMarket ?? data.market).ytPriceUsd;
+  if (!sources.pendle.ok || !positive(price)) return '等待有效的 YT 报价';
+  if (!basis || !positive(basis.qty)) return '当前没有可卖出的 YT';
+  const loss = saleLoss(salePct);
+  if (loss === null) return '请在套保与费用假设中填写 0 至低于 100% 的卖出损耗';
+  const proceeds = saleProceeds(basis.qty, price, loss);
+  const valid = sources.positions.ok && !data.assetStatus.positionsError && data.assetStatus.positionsStatus !== 'unavailable'
+    && !s.missingClaims && !s.missingCosts && !s.cashIssue && s.cash !== null && Number.isFinite(s.netCostUsd)
+    && (!s.cash || capYtFreshAt(s.cash.at, now, CAP_YT_CASH_MAX_AGE_MS));
+  const remaining = valid && basis.adjusted !== null ? basis.adjusted - proceeds : null;
+  const cost = remaining !== null && positive(basis.confirmed) ? remaining / basis.confirmed : null;
+  const locked = remaining !== null && positive(s.matchedCap) && positive(s.matchedValueUsd) && positive(basis.matchedValue)
+    ? basis.matchedValue - remaining : null;
+  return { proceeds, remaining, cost, locked, loss, price };
+}
 
 export interface SalePoint {
   time: number;
@@ -47,9 +78,9 @@ export function salePath(data: CapYtSnapshotView, w: Window, input: SaleInputs) 
   const endPrice = manual ? Number(input.endPrice) : autoPrice;
   const endTotal = manual ? Number(input.endMillions) * 1e6 : autoTotal;
   if (!positive(endPrice) || !positive(endTotal) || endTotal < w.eligible) return '到期 CAP 价格须为正，全网合格 YT 不能低于本组合格量。';
-  const extra = Number(input.extraPct) / 100, carry = Number(input.carryPct) / 100, sale = Number(input.salePct) / 100;
-  if (![input.extraPct, input.carryPct, input.salePct].every(v => v.trim())
-    || ![extra, carry, sale].every(Number.isFinite) || extra < 0 || extra > 1 || sale < 0 || sale >= 1) {
+  const extra = Number(input.extraPct) / 100, carry = Number(input.carryPct) / 100, sale = saleLoss(input.salePct);
+  if (![input.extraPct, input.carryPct].every(v => v.trim())
+    || ![extra, carry].every(Number.isFinite) || extra < 0 || extra > 1 || sale === null) {
     return '请填写有效的成本和比例。补空比例为 0–100%，卖出损耗为 0 至低于 100%。';
   }
   return { price, total, endPrice, endTotal, recent, extra, carry, sale };
@@ -86,11 +117,11 @@ export function projectSale(data: CapYtSnapshotView, w: Window, input: SaleInput
   const qty = p.totalOnchainYt;
   const rate = Math.log1p(implied / 100) / 365;
   const ytFactor = (t: number) => -Math.expm1(-rate * t);
-  const todayProceeds = qty * m.ytPriceUsd * (1 - path.sale);
+  const todayProceeds = saleProceeds(data.saleBasis?.qty ?? qty, m.ytPriceUsd, path.sale);
   // lockedCapValueUsd 可能补入缺价空单的市值，须先核实每笔开仓价，不能用已舍入的展示均价反算。
   const todayShort = shorts === 0 ? 0 : completeEntry ? h.lockedCapValueUsd! - shorts * path.price : null;
   // 净投入已扣减已领底息及已核实的 Binance 空单净收支，不再叠加历史盈亏。
-  const todayNet = missing.length ? null : todayProceeds + accrued * path.price + todayShort! - s!.netCostUsd!;
+  const todayNet = missing.length ? null : todayProceeds + accrued * path.price + todayShort! - (data.saleBasis?.adjusted ?? s!.netCostUsd!);
   const priceAt = (t: number) => t === days ? path.endPrice : path.price + (path.endPrice - path.price) * t / days;
   const sizeAt = (t: number) => t === days ? path.endTotal : path.total + (path.endTotal - path.total) * t / days;
   const expansion = path.total < c.expansionThresholdYt && path.endTotal >= c.expansionThresholdYt

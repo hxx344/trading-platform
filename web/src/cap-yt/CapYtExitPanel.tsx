@@ -8,6 +8,8 @@ import {
   fmtCapQty, fmtDateTime, fmtPct, fmtPriceUsd, fmtSignedUsd, fmtUsd, parseCapYtHistory,
 } from './cap-yt-form.ts';
 import { buildExitPlot, type ExitRow } from './cap-yt-exit-plot.ts';
+import { CapYtSettlementPanel } from './CapYtSettlementPanel.tsx';
+import { defaultSaleInputs } from './cap-yt-sale.ts';
 import { CapYtSalePanel } from './CapYtSalePanel.tsx';
 
 const layers: readonly PlotLayer[] = [
@@ -69,6 +71,7 @@ function ExitCurve({ current, params, end, onExpired }: {
 export function CapYtExitPanel({ data, ready, now, onExpired }: {
   data: CapYtSnapshotView; ready: boolean; now: number; onExpired: () => void;
 }) {
+  const [sale, setSale] = useState(defaultSaleInputs);
   const [open, setOpen] = useState(false);
   const [extraPct, setExtraPct] = useState('100');
   const [costPct, setCostPct] = useState('0');
@@ -92,7 +95,8 @@ export function CapYtExitPanel({ data, ready, now, onExpired }: {
     : result.scenarioDelta >= 0 ? '补空情景可覆盖净衰减'
     : result.extraNeeded === null ? '全额套保仍不足，关注退出' : '当前情景未覆盖净衰减';
   return <>
-  <CapYtSalePanel data={data} assessment={assessment} />
+  <CapYtSettlementPanel data={data} now={now} ready={ready} salePct={sale.salePct} />
+  <CapYtSalePanel data={data} assessment={assessment} input={sale} setInput={setSale} />
   <section className="panel capyt-panel" aria-label="YT 退出评估">
     <div className="section-head">
       <div className="capyt-head-title-row">

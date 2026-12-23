@@ -1,4 +1,5 @@
 import { createHash } from 'node:crypto';
+import { verifiedHistory, type HistoryReader } from './interest-history.ts';
 import { CAP_YT_CAMPAIGN, CAP_YT_CONTRACTS } from './contracts.ts';
 
 // IPYieldToken.RedeemInterest(address indexed user, uint256 interestOut)
@@ -20,6 +21,7 @@ export class InterestUnavailable extends Error {
 }
 
 export interface InterestScan {
+  source?: 'pendle' | 'blocks';
   through: number;
   head: number;
   finalizedBlock: number;
@@ -76,6 +78,10 @@ async function readRange(rpc: Rpc, from: number, end: Block, owners: ReadonlyMap
     return part.value;
   });
   if (logs.length >= 1000) throw new SplitRange();
+  return valueLogs(rpc, logs, end, owners);
+}
+
+async function valueLogs(rpc: Rpc, logs: unknown[], end: Block, owners: ReadonlyMap<string, string>, indexed = false) {
   const seen = new Map<string, string>();
   const claims = new Map<number, { hash: string; totals: Map<string, bigint> }>();
   for (const row of logs) {
@@ -100,9 +106,10 @@ async function readRange(rpc: Rpc, from: number, end: Block, owners: ReadonlyMap
     entry.totals.set(addr, (entry.totals.get(addr) ?? 0n) + BigInt(row.data));
     claims.set(height, entry);
   }
-  if (claims.size > 4) throw new SplitRange();
+  if (!indexed && claims.size > 4) throw new SplitRange();
   const amounts = new Map<string, bigint>();
-  await Promise.all([...claims].map(async ([height, claim]) => {
+  const entries = [...claims];
+  for (let i = 0; i < entries.length; i += 4) await Promise.all(entries.slice(i, i + 4).map(async ([height, claim]) => {
     const eventBlock = height === end.number ? end : await interestBlock(rpc, height);
     if (claim.hash !== eventBlock.hash || eventBlock.at > end.at) throw new Error('底息区块已变化');
     if (eventBlock.at < CAP_YT_CAMPAIGN.startMs) return;
@@ -122,11 +129,12 @@ async function readRange(rpc: Rpc, from: number, end: Block, owners: ReadonlyMap
 export function createInterestScanner() {
   let group = '';
   let cursor: Block | null = null;
+  let indexed = false;
   let span = 10_000;
   let successes = 0;
   const totals = new Map<string, bigint>();
   return async (rpc: Rpc, addresses: readonly string[], balanceHeight: number, balanceAt: number, balanceHash: string,
-    signal: AbortSignal, maxBlocks = 10_000): Promise<InterestScan> => {
+    signal: AbortSignal, maxBlocks = 10_000, history?: () => HistoryReader | null): Promise<InterestScan> => {
     if (!Number.isSafeInteger(maxBlocks) || maxBlocks < 1) throw new Error('底息扫描跨度无效');
     if (!addresses.length || new Set(addresses).size !== addresses.length || addresses.some(a => !/^0x[a-f0-9]{40}$/.test(a))) {
       throw new Error('底息钱包无效');
@@ -164,9 +172,30 @@ export function createInterestScanner() {
       const start = await interestBlock(rpc, Math.max(0, before));
       if (start.at >= CAP_YT_CAMPAIGN.startMs) throw new Error('底息历史起点未核清');
       cursor = start;
+      indexed = false;
     }
     const owners = new Map(ordered.map((a, i) => ['0x' + a.slice(2).padStart(64, '0'), String(i)]));
     const initialHeight = cursor.number;
+    // Replace only the still-unread prefix. A failed lookup never advances the scanner or adds a partial credit.
+    const reader = !indexed && head - cursor.number > 96 ? history?.() : null;
+    if (reader) {
+      try {
+        const { end, logs } = await verifiedHistory(reader, owners, REDEEM_INTEREST_TOPIC, cursor, tip,
+          height => interestBlock(reader.rpc, height));
+        const delta = await valueLogs(reader.rpc, logs, end, owners, true);
+        const [previous, current] = await Promise.all([
+          interestBlock(reader.rpc, cursor.number), interestBlock(reader.rpc, end.number),
+        ]);
+        if (previous.hash !== cursor.hash || current.hash !== end.hash) throw new Error('底息区块已变化');
+        reader.signal.throwIfAborted();
+        signal.throwIfAborted();
+        for (const [addr, amount] of delta) totals.set(addr, (totals.get(addr) ?? 0n) + amount);
+        cursor = end;
+        indexed = true;
+      } catch {
+        signal.throwIfAborted();
+      }
+    }
     try {
       for (let step = 0; step < 6 && cursor.number < head; step++) {
         signal.throwIfAborted();
@@ -199,6 +228,7 @@ export function createInterestScanner() {
       if (!signal.aborted || cursor.number <= initialHeight) throw error;
     }
     return {
+      source: indexed ? 'pendle' : 'blocks',
       through: cursor.number, head: balanceHeight, finalizedBlock: head, finalizedAt: headAt,
       amounts: cursor.number === head && cursor.hash === headHash
         ? new Map(ordered.map((a, i) => [a, Number(totals.get(String(i)) ?? 0n) / 1e18]))

@@ -1,12 +1,18 @@
 import type { CapYtSnapshotView } from '../../../src/cap-yt/model.ts';
-import { fmtCapQty, fmtDateTime, fmtIsoShort, fmtPriceUsd, fmtSignedUsd, fmtUsd } from './cap-yt-form.ts';
+import { currentSale } from './cap-yt-sale.ts';
+import { fmtCapQty, fmtDateTime, fmtIsoShort, fmtPct, fmtPriceUsd, fmtSignedUsd, fmtUsd } from './cap-yt-form.ts';
 
-export function CapYtSettlementPanel({ data, ready }: { data: CapYtSnapshotView; ready: boolean }) {
+export function CapYtSettlementPanel({ data, ready, now, salePct }: {
+  data: CapYtSnapshotView; ready: boolean; now: number; salePct: string;
+}) {
   const { campaign, hedge, wallets, storage } = data;
   const s = ready ? data.settlement : null;
+  const sale = ready ? currentSale(data, now, salePct) : null;
+  const estimate = typeof sale === 'string' ? null : sale;
   const overrides = wallets.filter(w => w.claimedYieldOverrideUsd != null).length;
   const pending = Math.max(0, ...wallets.map(w => w.interestPendingBlocks ?? 0));
   const finalizedAt = wallets.find(w => w.interestFinalizedAt != null)?.interestFinalizedAt;
+  const verified = wallets.some(w => w.interestSource === 'pendle');
   const notes: string[] = [];
   if (s) {
     if (s.missingCosts) notes.push(`${s.missingCosts} 个钱包缺少原始投入`);
@@ -29,7 +35,10 @@ export function CapYtSettlementPanel({ data, ready }: { data: CapYtSnapshotView;
   const surplus = s?.recoverySurplusUsd ?? null;
   return <section className="panel capyt-panel" aria-label="当前锁定盈亏与 CAP 成本">
     <div className="section-head">
-      <h2>当前锁定盈亏与 CAP 成本</h2>
+      <div className="capyt-head-title-row">
+        <h2>现在卖出 YT</h2>
+        <span className="capyt-badge info">估算</span>
+      </div>
       <button type="button" className="button secondary xs" onClick={() => {
         const table = document.getElementById('capyt-wallets');
         table?.scrollIntoView({ block: 'center' });
@@ -37,7 +46,20 @@ export function CapYtSettlementPanel({ data, ready }: { data: CapYtSnapshotView;
       }}>填写投入与底息</button>
     </div>
     {!s ? <p className="capyt-note">{storage.degraded ? '等待本地记录恢复' : '等待钱包、链上余额和官方奖励快照核对完成'}</p> : <>
-      <dl className="capyt-kv-grid capyt-settlement num">
+      <dl className="capyt-kv-grid capyt-settlement capyt-now num" aria-label="现在卖出 YT 测算">
+        <div><dt>CAP 净成本价</dt><dd>{fmtUsd(estimate?.cost ?? null, 6)}</dd></div>
+        <div><dt>预计锁定利润</dt><dd><strong className={estimate?.locked == null ? '' : estimate.locked >= 0 ? 'capyt-pos' : 'capyt-neg'}>
+          {fmtSignedUsd(estimate?.locked ?? null)}
+        </strong></dd></div>
+        <div><dt>卖出 YT 预计净回款</dt><dd>{fmtUsd(estimate?.proceeds ?? null)}</dd></div>
+        <div><dt>卖出后剩余净投入</dt><dd>{fmtUsd(estimate?.remaining ?? null)}</dd></div>
+      </dl>
+      {estimate ? <p className="capyt-note">
+        按 {fmtPriceUsd(estimate.price, 7)} 卖出全部 YT，扣除手续费与滑点 {fmtPct(estimate.loss * 100)}。
+        预计锁定利润 = 配对金额 − 剩余净投入，不计未配对 CAP 市值、未来资金费和交割费用。
+      </p> : <p className="capyt-note err">{typeof sale === 'string' ? sale : null}</p>}
+      <h3 className="capyt-hold-title">持有 YT 至到期 · 按当前已分配量</h3>
+      <dl className="capyt-kv-grid capyt-settlement num" aria-label="持有 YT 至到期">
         <div>
           <dt>{s.matchedCap === 0 && s.lockedPnlUsd !== null ? '已清仓净收支' : '锁定净盈亏'}</dt>
           <dd><strong className={s.lockedPnlUsd === null ? '' : s.lockedPnlUsd >= 0 ? 'capyt-pos' : 'capyt-neg'}>{fmtSignedUsd(s.lockedPnlUsd)}</strong></dd>
@@ -45,7 +67,7 @@ export function CapYtSettlementPanel({ data, ready }: { data: CapYtSnapshotView;
         <div><dt>已分配 CAP 净成本价</dt><dd>{fmtUsd(s.costPerCapUsd, 6)}</dd></div>
         <div><dt>{surplus === null ? '全额回本差额' : surplus < 0 ? '距收回全部投入还差' : '覆盖全部投入后结余'}</dt><dd>{fmtUsd(surplus === null ? null : Math.abs(surplus))}</dd></div>
         <div><dt>未配对 CAP 剩余成本价</dt><dd>{fmtUsd(s.remainingCostPerCapUsd, 6)}</dd></div>
-        <div><dt>累计已领 YT 底息{overrides ? ` · ${overrides} 户补录` : ' · 链上'}</dt><dd>{fmtUsd(s.claimedYieldUsd)}</dd></div>
+        <div><dt>累计已领 YT 底息{overrides ? ` · ${overrides} 户补录` : verified ? ' · Pendle 回执' : ' · 链上'}</dt><dd>{fmtUsd(s.claimedYieldUsd)}</dd></div>
         <div><dt>扣除底息与空单净收入后投入</dt><dd>{fmtUsd(s.netCostUsd)}</dd></div>
         <div><dt>已配对 / 官方已分配 CAP</dt><dd>{fmtCapQty(s.matchedCap, 2)} / {fmtCapQty(s.confirmedCap, 2)}</dd></div>
         <div><dt>配对金额 / 空单均价</dt><dd>{fmtUsd(s.matchedValueUsd)} / {fmtPriceUsd(s.matchedValueUsd != null && s.matchedCap ? hedge.weightedEntryPriceUsd : null, 6)}</dd></div>
@@ -63,8 +85,8 @@ export function CapYtSettlementPanel({ data, ready }: { data: CapYtSnapshotView;
       {notes.length ? <p className="capyt-note"><span className="capyt-badge warn">{notes.join(' · ')}</span></p> : null}
       <p className="capyt-footnote">
         {finalizedAt != null ? `底息链上已确认至 ${fmtDateTime(finalizedAt)}，之后领取的部分待确认。` : ''}
-        净成本价按 {fmtIsoShort(campaign.asOf)} 官方分配量平摊。锁定净盈亏 = 配对金额 − 配对部分的 YT 净投入 + 全部空单历史净收支。
-        YT 净投入为原始投入减已领底息。假设持有至兑付，不含未领息、剩余 YT 市值、浮盈及未来费用。
+        两种成本价均按 {fmtIsoShort(campaign.asOf)} 官方分配量平摊。持有到期锁定净盈亏 = 配对金额 − 配对部分的 YT 净投入 + 全部空单历史净收支。
+        YT 净投入为原始投入减已领底息。到期口径不含未领息、剩余 YT 市值、浮盈及未来费用。
       </p>
     </>}
   </section>;

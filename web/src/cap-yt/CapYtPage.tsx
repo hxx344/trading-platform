@@ -90,7 +90,6 @@ import { readFailure } from '../live-resource.ts';
 import { CapYtAlertsPanel, type CapYtAlertEditorState, type CapYtAlertNotice } from './CapYtAlertsPanel.tsx';
 import { CapYtDumpPanel } from './CapYtDumpPanel.tsx';
 import { CapYtHedgePlanPanel } from './CapYtHedgePlanPanel.tsx';
-import { CapYtSettlementPanel } from './CapYtSettlementPanel.tsx';
 import { CapYtExitPanel } from './CapYtExitPanel.tsx';
 import { SvgPlot, type PlotLayer } from '../svg-plot.tsx';
 import { useCoarseNow, useLiveResource } from '../use-live-resource.ts';
@@ -902,7 +901,6 @@ export function CapYtPage({ tab, onExpired }: { tab: CapYtTab; onExpired: () => 
 
     {/* 页签 1：仓位与收益（#/cap-yt） */}
     {tab === 'overview' ? <>
-      {wallets.length ? <CapYtSettlementPanel data={display} ready={snapRes.status === 'ready'} /> : null}
       {wallets.length ? <CapYtExitPanel
         data={display.settlement === data.settlement ? data : { ...data, settlement: display.settlement }}
         now={sourceNow} ready={snapRes.status === 'ready' && !snapRes.resuming} onExpired={onExpired} /> : null}
@@ -1030,7 +1028,7 @@ export function CapYtPage({ tab, onExpired }: { tab: CapYtTab; onExpired: () => 
                     <td className="num">
                       {fmtUsd(w.claimedYieldUsd)}
                       <span className="capyt-cell-sub">
-                        {w.claimedYieldOverrideUsd != null ? '手动覆盖' : w.claimedYieldUsd != null ? '链上折算'
+                        {w.claimedYieldOverrideUsd != null ? '手动覆盖' : w.claimedYieldUsd != null ? (w.interestSource === 'pendle' ? 'Pendle · 回执核验' : '链上折算')
                           : !display.sources.rpc.ok ? '余额区块待核'
                           : w.interestPendingBlocks ? `待扫 ${fmtCapQty(w.interestPendingBlocks, 0)} 块`
                           : w.interestIssue ?? '等待回溯'}

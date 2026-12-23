@@ -365,3 +365,100 @@ test('10 万 CAP 的实际开仓价格保留交易所精度，配对金额最后
   ] }, base.now);
   assert.equal(buildCapYtSnapshot({ ...base, autoHedges: hedges, manualHedges: [] }).settlement?.matchedValueUsd, 9783.55);
 });
+
+function indexedHistory(mode = 'ok') {
+  const { rpc, state } = mockChain();
+  state.finalized = 1500;
+  const history: string[] = [], ranges: number[][] = [];
+  const hash = word(23456);
+  const event = (n: number, i: number, user: string, amount: bigint) => ({
+    address: CAP_YT_CONTRACTS.yt, topics: [REDEEM_INTEREST_TOPIC, '0x' + user.slice(2).padStart(64, '0')],
+    data: word(amount * sy), blockNumber: hex(n), blockHash: word(n), transactionHash: n === 1000 ? hash : word(n + 5000),
+    logIndex: hex(i), removed: false,
+  });
+  const old = [event(1000, 3, a, 9n), event(1000, 4, a, 1n), event(1000, 5, b, 2n)];
+  const all = [...old, event(1401, 1, a, 3n), event(1501, 1, a, 1n)];
+  const empty = '0x' + '3'.repeat(40);
+  let receipts = 0;
+  const clients = createCapYtClients({
+    rpcUrls: ['https://fixture.invalid'],
+    fetchImpl: async (endpoint, init) => {
+      const url = new URL(endpoint);
+      assert.equal(init.redirect, 'error');
+      if (url.hostname === 'api-v2.pendle.finance') {
+        assert.equal(url.pathname, '/core/v1/pnl/transactions');
+        assert.equal(url.searchParams.get('market'), CAP_YT_CONTRACTS.market);
+        assert.equal(url.searchParams.get('chainId'), '1');
+        const user = url.searchParams.get('user')!;
+        history.push(user);
+        if (mode === 'offline') return new Response('', { status: 503 });
+        if (user === empty || mode === 'empty') return Response.json({ total: 0, results: [] });
+        const claim = { chainId: 1, user: mode === 'owner' ? empty : user, timestamp: new Date(blockAt(1000)).toISOString(),
+          action: 'redeemYtYield', market: CAP_YT_CONTRACTS.market, txHash: hash, txValueAsset: 99999 };
+        const buy = { ...claim, txHash: word(155), action: 'buyYtLimitOrder' };
+        return Response.json({ total: mode === 'shortPage' ? 4 : 3, results: [claim, buy, claim] });
+      }
+      if (url.hostname === 'api.routescan.io') {
+        assert.ok(!endpoint.includes(a.slice(2)) && !endpoint.includes(b.slice(2)));
+        const action = url.searchParams.get('action');
+        if (action === 'eth_blockNumber') return Response.json({ result: hex(1496) });
+        if (action === 'eth_getBlockByNumber') return Response.json({ result: {
+          number: hex(1400), hash: word(mode === 'fork' ? 1401 : 1400), timestamp: hex(blockAt(1400) / 1000),
+        } });
+        assert.equal(action, 'getLogs');
+        assert.equal(url.searchParams.get('fromBlock'), '1000');
+        assert.equal(url.searchParams.get('toBlock'), '1400');
+        const rows = mode === 'truncated' ? old.slice(1) : mode === 'overflow' ? Array(1000).fill(old[0]) : old;
+        return Response.json({ status: '1', message: 'OK', result: rows });
+      }
+      const { method, params } = JSON.parse(String(init.body));
+      const reply = (result: unknown) => Response.json({ jsonrpc: '2.0', id: 1, result });
+      if (method === 'eth_getTransactionReceipt') {
+        receipts++;
+        assert.deepEqual(params, [hash]);
+        return reply({ status: mode === 'revert' ? '0x0' : '0x1', transactionHash: mode === 'tx' ? word(456) : hash,
+          blockNumber: hex(1000), blockHash: word(mode === 'badBlock' ? 1001 : 1000),
+          logs: mode === 'removed' ? [{ ...old[0], removed: true }] : mode === 'missing' ? old.slice(1) : old });
+      }
+      if (method === 'eth_getLogs') {
+        const lo = Number(params[0].fromBlock), hi = Number(params[0].toBlock);
+        ranges.push([lo, hi]);
+        return reply(all.filter(x => Number(x.blockNumber) >= lo && Number(x.blockNumber) <= hi));
+      }
+      if (mode === 'rate' && method === 'eth_call' && !ranges.length) return reply('0x');
+      return reply(await rpc(method, params));
+    },
+  });
+  return { history, ranges, receipts: () => receipts, state,
+    read: (users = [a, b, empty]) => clients.fetchInterest!(users, 1600, blockAt(1600), word(1600)) };
+}
+
+test('Pendle 钱包历史核验回执，按多钱包同交易的日志实收折算，索引尾部和新领取各计一次', async () => {
+  const x = indexedHistory();
+  const initial = await x.read();
+  assert.equal(initial.source, 'pendle');
+  assert.equal(initial.amounts!.get(a), 14.6);
+  assert.equal(initial.amounts!.get(b), 2.2);
+  assert.equal([...initial.amounts!.values()][2], 0);
+  assert.equal(x.receipts(), 1);
+  assert.deepEqual(x.ranges, [[1401, 1500]]);
+  assert.deepEqual(x.state.calls, [1000, 1401]);
+  x.state.finalized = 1501;
+  assert.equal((await x.read()).amounts!.get(a), 15.8);
+  assert.deepEqual(x.ranges.at(-1), [1501, 1501]);
+  assert.equal(x.history.length, 3);
+  assert.equal((await x.read([a])).amounts!.get(a), 15.8, '更换钱包组合后重建索引和累计值');
+  assert.equal(x.receipts(), 2);
+});
+
+test('Pendle 索引、回执或历史汇率异常不提交前缀，自动回到最早缺口且不重复入账', async () => {
+  for (const mode of ['offline', 'shortPage', 'empty', 'owner', 'truncated', 'overflow', 'fork', 'revert', 'tx', 'badBlock', 'missing', 'removed', 'rate']) {
+    const x = indexedHistory(mode);
+    const result = await x.read();
+    assert.equal(result.source, 'blocks', mode);
+    assert.deepEqual(x.ranges, [[1000, 1500]], mode);
+    assert.equal(result.amounts!.get(a), 14.6, mode);
+    assert.equal(result.amounts!.get(b), 2.2, mode);
+    assert.ok(!JSON.stringify(result).includes(a));
+  }
+});

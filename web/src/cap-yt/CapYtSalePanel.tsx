@@ -66,10 +66,10 @@ function SalePlot({ result: r }: { result: Projection }) {
   </>;
 }
 
-export const CapYtSalePanel = memo(function CapYtSalePanel({ data, assessment }: {
+export const CapYtSalePanel = memo(function CapYtSalePanel({ data, assessment, input, setInput }: {
+  input: SaleInputs; setInput: (input: SaleInputs) => void;
   data: CapYtSnapshotView; assessment: ReturnType<typeof capYtExitWindow> | string;
 }) {
-  const [input, setInput] = useState<SaleInputs>(defaultSaleInputs);
   const [detail, setDetail] = useState(false);
   const result = useMemo(() => typeof assessment === 'string' ? assessment : projectSale(data, assessment, input),
     [data, assessment, input]);

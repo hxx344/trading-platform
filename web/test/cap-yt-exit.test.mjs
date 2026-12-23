@@ -2,7 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { capYtExitWindow, evaluateCapYtExit, EXIT_BUCKET_MS } from '../../src/cap-yt/exit.ts';
 import { buildExitPlot } from '../src/cap-yt/cap-yt-exit-plot.ts';
-import { defaultSaleInputs, projectSale } from '../src/cap-yt/cap-yt-sale.ts';
+import { currentSale, defaultSaleInputs, projectSale } from '../src/cap-yt/cap-yt-sale.ts';
 import { buildCapYtSnapshot, CAP_YT_CASH_MAX_AGE_MS } from '../../src/cap-yt/model.ts';
 import { CAP_YT_CAMPAIGN as campaign } from '../../src/cap-yt/contracts.ts';
 import { capYtDisplayAt, parseCapYtHistory } from '../src/cap-yt/cap-yt-form.ts';
@@ -289,4 +289,53 @@ test('历史按当时空单份额重算，同桶用当前点，缺桶不连线�
   assert.equal(buildExitPlot([points[0]], high, now, 24, full).crossing, null);
   assert.equal(buildExitPlot(points, high, now, 24, none).crossing, null);
   assert.equal(buildExitPlot([prev], null, now, 24, full).hoverRows.length, 1);
+});
+
+test('现在卖出只用官方已分配量与配对入场金额，扣全额剩余净投入，复用逐日卖出的损耗', () => {
+  const amt = 1_200_050.37416439, price = 35000.25 / amt;
+  const s = buildCapYtSnapshot({
+    now, staleAfterMs: 180000, assetEnabled: true, assetImported: true, positionsStatus: 'ok', positionsError: null,
+    campaign: { ...campaign, asOf: snapshot().campaign.asOf, capTotal: 15e6, ytTotal: 22e6, holders: 500, cumulativeCapAllocated: 4e6 },
+    onchainTotalSupply: 23e6, market: { ...snapshot().market, impliedApy: .1246, underlyingApy: .0386, ytPriceUsd: price },
+    wallets: [{ walletId: 'a', asOf: snapshot().campaign.asOf, eligibleYt: amt, onchainYt: amt, accruedCap: 110000.51,
+      costUsd: 40000, autoClaimedYieldUsd: 1120.177123 }],
+    autoHedges: [{ id: 'a', source: 'asset', venue: 'Binance', symbol: 'CAPUSDT', qty: 99000, entryPriceUsd: .0982256234567,
+      markPriceUsd: .10, notionalUsd: 10000, unrealizedPnlUsd: -100, updatedAt: now }],
+    manualHedges: [], funding: [], storage: { degraded: false },
+    capCash: { cash: { at: now, from: campaign.startMs, fundingUsd: 81.246, feesUsd: -7.885, realizedUsd: 1200.734,
+      netUsd: 1274.095, trades: 20, fundingEvents: 12, bnbEstimated: false }, issue: null },
+    sources: snapshot().sources,
+  });
+  const calc = (loss = '0', at = now) => currentSale(s, at, loss);
+  const v = calc();
+  assert.equal(v.cost.toFixed(6), '0.023686');
+  assert.equal(v.locked.toFixed(2), '7118.86');
+  close(v.proceeds, 35000.25);
+  assert.equal(s.settlement.lockedPnlUsd, -23993.25);
+  assert.equal(s.settlement.costPerCapUsd, .34186867);
+  assert.ok(s.position.accruedCap > s.settlement.confirmedCap);
+  close(calc('1.5').locked, v.locked - .015 * v.proceeds);
+  close(calc('1.5').proceeds, project(s, { salePct: '1.5' }).today.proceeds);
+  for (const loss of ['', 'abc', '-1', '100', 'Infinity']) assert.equal(typeof calc(loss), 'string');
+  s.sources.price.ok = false;
+  s.exitMarket.impliedApyPct = s.exitMarket.underlyingApyPct = s.exitMarket.capPriceUsd = null;
+  assert.deepEqual(calc(), v);
+  for (const key of ['rpc', 'pendle', 'asset', 'cap']) {
+    s.sources[key].ok = false;
+    assert.equal(typeof calc(), 'string');
+    s.sources[key].ok = true;
+  }
+  assert.equal(calc('0', now + 90000).locked, null);
+  assert.equal(typeof calc('0', s.campaign.maturityAt), 'string');
+  s.settlement.cash.at = now - CAP_YT_CASH_MAX_AGE_MS - 1;
+  assert.equal(calc().cost, null);
+  s.settlement.cash.at = now;
+  s.settlement.matchedCap = 0;
+  assert.equal(calc().locked, null);
+  assert.equal(calc().cost, v.cost);
+  s.saleBasis.confirmed = 0;
+  assert.equal(calc().cost, null);
+  s.settlement.missingClaims = 1;
+  assert.equal(calc().remaining, null);
+  assert.equal(calc().proceeds, v.proceeds);
 });

@@ -60,6 +60,8 @@ export const CAP_YT_CAMPAIGN = {
 
 export const CAP_YT_URLS = {
   capApiBase: 'https://api.cap.app/v1/pendle-campaign/1',
+  pendleTransactions: 'https://api-v2.pendle.finance/core/v1/pnl/transactions',
+  ethereumEvents: 'https://api.routescan.io/v2/network/mainnet/evm/1/etherscan/api',
   pendleMarketUrl: `https://api-v2.pendle.finance/core/v1/1/markets/${CAP_YT_CONTRACTS.market}`,
   defiLlamaPriceUrl: `https://coins.llama.fi/prices/current/ethereum:${CAP_YT_CONTRACTS.capToken}`,
   binanceOpenInterestUrl: 'https://fapi.binance.com/fapi/v1/openInterest',

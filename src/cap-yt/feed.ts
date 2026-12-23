@@ -820,6 +820,7 @@ export function createCapYtFeed(options: CapYtFeedOptions = {}): CapYtFeed {
         return {
           ...wallet, autoClaimedYieldUsd,
           interestIssue,
+          interestSource: address && interestAddresses.includes(address) ? interest?.source ?? null : null,
           interestFinalizedAt: autoClaimedYieldUsd !== null ? interest?.finalizedAt ?? null : null,
           interestPendingBlocks: interest && address && interestAddresses.includes(address)
             ? Math.max(0, interest.finalizedBlock - interest.through) : null,

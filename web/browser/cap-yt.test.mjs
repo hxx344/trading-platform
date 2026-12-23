@@ -62,7 +62,8 @@ async function startCapYtPage(t, size, { empty = false, initialClock = Date.UTC(
           if (sourceMode === 'walletPending') {
             return { head, through: head - 4060, finalizedBlock: head - 60, finalizedAt: at - 720_000, amounts: null };
           }
-          return { head, through: head - 60, finalizedBlock: head - 60, finalizedAt: at - 720_000,
+          return { source: sourceMode.startsWith('wallet') ? 'blocks' : 'pendle',
+            head, through: head - 60, finalizedBlock: head - 60, finalizedAt: at - 720_000,
             amounts: new Map(addresses.map(a => [a, a === W1_ADDR ? 500 : 0])) };
         },
         async fetchOnchainYt(addresses) {
@@ -484,6 +485,10 @@ describe('cap-yt browser', { concurrency: 2 }, () => {
     });
     const panel = page.getByRole('region', { name: '当前锁定盈亏与 CAP 成本' });
     await panel.getByText(/底息链上已确认至/).waitFor();
+    await panel.getByText(/累计已领 YT 底息 · Pendle 回执/).waitFor();
+    const nowPanel = panel.locator('dl').first();
+    await nowPanel.getByText('CAP 净成本价', { exact: true }).waitFor();
+    assert.equal(await nowPanel.locator('dd').nth(1).innerText(), '—');
     await panel.getByText('2 个钱包缺少原始投入', { exact: false }).waitFor();
     await panel.getByRole('button', { name: '填写投入与底息' }).click();
     const inputs = page.locator('.capyt-inline-edit');
@@ -502,6 +507,18 @@ describe('cap-yt browser', { concurrency: 2 }, () => {
     const sale = page.getByRole('region', { name: '逐日卖出 YT' });
     await sale.getByText('净收益测算').waitFor();
     await sale.getByText(/Binance 空单历史净收支 \+\$60.00/).waitFor();
+    await nowPanel.getByText('+$32,427.54', { exact: true }).waitFor();
+    await sale.getByRole('button', { name: '套保与费用假设' }).click();
+    await sale.getByLabel('YT 卖出手续费与滑点').fill('1');
+    await nowPanel.getByText('+$32,112.32', { exact: true }).waitFor();
+    await sale.getByText(/YT 卖出损耗 1.00%/).waitFor();
+    await panel.getByText('+$905.10', { exact: true }).waitFor();
+    await sale.getByLabel('YT 卖出手续费与滑点').fill('100');
+    await panel.getByText(/请在套保与费用假设中/).waitFor();
+    assert.equal(await nowPanel.locator('dd').nth(1).innerText(), '—');
+    await sale.getByRole('button', { name: '恢复默认情景' }).click();
+    await nowPanel.getByText('+$32,427.54', { exact: true }).waitFor();
+    await sale.getByRole('button', { name: '套保与费用假设' }).click();
     await sale.getByRole('button', { name: '自定义到期值' }).click();
     await sale.getByLabel('到期 CAP 价格').fill('0.016');
     await sale.getByLabel('到期全网合格 YT').fill('32');
@@ -550,17 +567,22 @@ describe('cap-yt browser', { concurrency: 2 }, () => {
       await panel.getByText('+$905.10', { exact: true }).waitFor();
       await assertCleanLayout(page, '锁定盈亏 ' + size.width);
       if (process.env.CAP_YT_SCREENSHOT_DIR) {
+        await page.setViewportSize({ width: size.width, height: 1300 });
+        await panel.evaluate(el => el.scrollIntoView({ block: 'center' }));
         await panel.screenshot({ caret: 'initial', path: process.env.CAP_YT_SCREENSHOT_DIR + '/lock-' + size.width + '.png' });
+        await page.setViewportSize(size);
       }
     }
     await page.setViewportSize(viewport);
     await refreshWith('historyMissing');
     await panel.getByText(/历史汇率待核/).waitFor();
+    assert.equal(await nowPanel.locator('dd').nth(1).innerText(), '—');
     await sale.getByText('仅比较差额').waitFor();
     assert.equal(await panel.getByText('+$905.10', { exact: true }).count(), 0);
     await panel.getByText('+$60.00', { exact: true }).waitFor();
     await refreshWith('cashMissing');
     await panel.getByText(/等待 Binance 流水/).waitFor();
+    assert.equal(await nowPanel.locator('dd').first().innerText(), '—');
     await sale.getByText(/缺少 Binance 空单历史流水/).waitFor();
     assert.equal(await sale.getByText('最高净收益', { exact: true }).count(), 0);
     await panel.getByText('$500.00', { exact: true }).waitFor();

@@ -332,12 +332,14 @@ async function fetchJson(
     timeoutMs: number;
     maxBytes?: number;
     logRangeErrors?: boolean;
+    redirect?: 'error';
     label: string;
   },
 ): Promise<unknown> {
   const sig = anySignal(opts.signal ? [opts.signal] : [], opts.timeoutMs);
   const res = await fetcher(url, {
     method: opts.method ?? 'GET',
+    ...(opts.redirect ? { redirect: opts.redirect } : {}),
     headers: {
       accept: 'application/json',
       ...(opts.body ? { 'content-type': 'application/json' } : {}),
@@ -409,17 +411,19 @@ export function createCapYtClients(options: CapYtClientsOptions = {}): CapYtClie
   let interestProvider = options.rpcUrls?.length || resolvedRpc.customUrl ? 0 : Math.max(0, interestUrls.indexOf(INTEREST_HISTORY_RPC));
   async function fetchInterest(addresses: readonly string[], head: number, headAt: number, headHash: string, signal?: AbortSignal): Promise<InterestScan> {
     const budget = anySignal(signal ? [signal] : [], Math.min(6_000, rpcBudgetMs));
+    let triedHistory = false;
     let issue: InterestIssue = '回溯节点不可用';
     for (let i = 0; i < interestUrls.length && !budget.aborted; i++) {
       const url = interestUrls[interestProvider]!;
       const maxBlocks = url === INTEREST_HISTORY_RPC ? 100 : 10_000;
       try {
-        return await scanInterest(async (method, params) => {
+        const rpc = (limit: AbortSignal) => async (method: string, params: unknown[]) => {
+          limit.throwIfAborted();
           issue = method === 'eth_call' ? '历史汇率待核'
             : method === 'eth_getLogs' ? '历史日志待核'
             : method === 'eth_getBlockByNumber' ? '确认区块待核' : '回溯节点不可用';
           const raw = await fetchJson(fetcher, url, {
-            method: 'POST', label: 'YT 底息', signal: budget, maxBytes: MAX_RPC_LOG_BYTES,
+            method: 'POST', label: 'YT 底息', signal: limit, maxBytes: MAX_RPC_LOG_BYTES, redirect: 'error',
             logRangeErrors: method === 'eth_getLogs',
             timeoutMs: Math.min(2_500, rpcPerUrlTimeoutMs),
             body: JSON.stringify({ jsonrpc: '2.0', id: 1, method, params }),
@@ -429,7 +433,23 @@ export function createCapYtClients(options: CapYtClientsOptions = {}): CapYtClie
             throw new Error(method === 'eth_getLogs' && isInterestRangeLimit(msg) ? 'block range' : '底息 RPC 异常');
           }
           return raw.result;
-        }, addresses, head, headAt, headHash, budget, maxBlocks);
+        };
+        return await scanInterest(rpc(budget), addresses, head, headAt, headHash, budget, maxBlocks, () => {
+          if (triedHistory) return null;
+          triedHistory = true;
+          // Spend at most half the round on indexing, reserving time to resume the direct scanner.
+          const limit = anySignal([budget], Math.min(3000, Math.floor(rpcBudgetMs / 2)));
+          return {
+            signal: limit, rpc: rpc(limit),
+            get: (endpoint: string) => {
+              limit.throwIfAborted();
+              return fetchJson(fetcher, endpoint, {
+                label: 'YT 交易历史', redirect: 'error', signal: limit, timeoutMs: Math.min(httpTimeoutMs, 2500),
+                maxBytes: MAX_RPC_LOG_BYTES,
+              });
+            },
+          };
+        });
       } catch {
         interestProvider = (interestProvider + 1) % interestUrls.length;
       }

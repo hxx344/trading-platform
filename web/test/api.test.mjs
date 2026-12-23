@@ -234,16 +234,16 @@ test('F-P2-3 & #85 P2-3: 除息套利调仓/同步与状态写入型 /api/replay
   }
 });
 
-test('F-P2-7: OKX 原生 1:3 的 5 条只读/预览 POST 不走写锁，10 条写/凭据路由严格走写语义', async () => {
-  const okxQueryPaths = [
-    '/api/exdiv-arb/okx-koru/refresh',
-    '/api/exdiv-arb/okx-koru/preview/open',
-    '/api/exdiv-arb/okx-koru/preview/close',
-    '/api/exdiv-arb/okx-koru/preview/rebalance',
-    '/api/exdiv-arb/okx-koru/preview/repair',
+test('Bitget 50× 四腿 20 条路由分类：1 GET 读 + 5 只读/预览 POST 不走写锁 + 14 写/凭据路由严格走写语义', async () => {
+  const bgQueryPaths = [
+    '/api/exdiv-arb/bitget-koru/refresh',
+    '/api/exdiv-arb/bitget-koru/preview/open',
+    '/api/exdiv-arb/bitget-koru/preview/close',
+    '/api/exdiv-arb/bitget-koru/preview/rebalance',
+    '/api/exdiv-arb/bitget-koru/preview/repair',
   ];
 
-  for (const path of okxQueryPaths) {
+  for (const path of bgQueryPaths) {
     await withFetch((_input, init) => new Promise((_resolve, reject) => {
       init.signal.addEventListener('abort', () => reject(init.signal.reason), { once: true });
     }), async () => {
@@ -263,23 +263,36 @@ test('F-P2-7: OKX 原生 1:3 的 5 条只读/预览 POST 不走写锁，10 条�
     });
   }
 
-  const okxNumberedWritePaths = [
-    '/api/exdiv-arb/okx-koru/config',
-    '/api/exdiv-arb/okx-koru/open',
-    '/api/exdiv-arb/okx-koru/close',
-    '/api/exdiv-arb/okx-koru/stop',
-    '/api/exdiv-arb/okx-koru/rebalance',
-    '/api/exdiv-arb/okx-koru/reconcile',
-    '/api/exdiv-arb/okx-koru/repair',
-    '/api/exdiv-arb/okx-koru/handoff',
-  ];
-  const okxCredentialWritePaths = [
-    '/api/exdiv-arb/okx-koru/account/dedicated',
-    '/api/exdiv-arb/okx-koru/account/dedicated/reset',
-  ];
-  const allOkxWritePaths = [...okxNumberedWritePaths, ...okxCredentialWritePaths];
+  // GET state 保持只读查询语义
+  await withFetch((_input, init) => new Promise((_resolve, reject) => {
+    init.signal.addEventListener('abort', () => reject(init.signal.reason), { once: true });
+  }), async () => {
+    await assert.rejects(
+      api('/api/exdiv-arb/bitget-koru/state', { timeoutMs: 5 }),
+      error => !(error instanceof ApiError) && error.name === 'TimeoutError' && /数据读取超时/.test(error.message),
+      'GET /api/exdiv-arb/bitget-koru/state 须归类只读查询',
+    );
+  });
 
-  for (const path of allOkxWritePaths) {
+  const bgNumberedWritePaths = [
+    '/api/exdiv-arb/bitget-koru/config',
+    '/api/exdiv-arb/bitget-koru/open',
+    '/api/exdiv-arb/bitget-koru/close',
+    '/api/exdiv-arb/bitget-koru/stop',
+    '/api/exdiv-arb/bitget-koru/rebalance',
+    '/api/exdiv-arb/bitget-koru/reconcile',
+    '/api/exdiv-arb/bitget-koru/repair',
+    '/api/exdiv-arb/bitget-koru/handoff',
+    '/api/exdiv-arb/bitget-koru/accounts/bitget',
+    '/api/exdiv-arb/bitget-koru/accounts/binance',
+    '/api/exdiv-arb/bitget-koru/accounts/okx/add',
+    '/api/exdiv-arb/bitget-koru/accounts/okx/credentials',
+    '/api/exdiv-arb/bitget-koru/accounts/okx/update',
+    '/api/exdiv-arb/bitget-koru/accounts/okx/remove',
+  ];
+  assert.equal(1 + bgQueryPaths.length + bgNumberedWritePaths.length, 20, '必须覆盖全部 20 条路由');
+
+  for (const path of bgNumberedWritePaths) {
     await withFetch((_input, init) => new Promise((_resolve, reject) => {
       init.signal.addEventListener('abort', () => reject(init.signal.reason), { once: true });
     }), async () => {
@@ -297,9 +310,7 @@ test('F-P2-7: OKX 原生 1:3 的 5 条只读/预览 POST 不走写锁，10 条�
         `${path} null JSON 须按写语义报结果未知`,
       );
     });
-  }
 
-  for (const path of okxNumberedWritePaths) {
     await withFetch((_input, init) => new Promise((_resolve, reject) => {
       init.signal.addEventListener('abort', () => reject(init.signal.reason), { once: true });
     }), async () => {

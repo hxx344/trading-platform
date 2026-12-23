@@ -11,7 +11,7 @@ import { openCrossEx } from '../crossex/service.ts';
 import { createDailyReportService, type DailyReportService } from '../daily-report/service.ts';
 import { DAILY_REPORT_DATABASE, openDailyReportStore } from '../daily-report/store.ts';
 import type { Executor } from '../executor.ts';
-import type { OkxKoruNativeAccountSnapshot } from '../exdiv-arb/okx-koru/types.ts';
+import type { BitgetKoruEngineOptions } from '../exdiv-arb/bitget-koru/types.ts';
 import { createHostStatus, processLoopHistogram } from '../host-status.ts';
 import type { PasswordHash } from '../login-password.ts';
 import type { MarketClient } from '../market/ipc.ts';
@@ -89,6 +89,7 @@ export interface DomainAssemblyInput {
   readonly fetchImpl?: (url: string, init: RequestInit) => Promise<Response>;
   readonly oilFetch?: (url: string, init: RequestInit) => Promise<Response>;
   readonly okxFetch?: (url: string, init: RequestInit) => Promise<Response>;
+  readonly bitgetFetch?: (url: string, init: RequestInit) => Promise<Response>;
   readonly monitorFetch?: (url: string, init: RequestInit) => Promise<Response>;
   readonly notifyFetch?: (url: string, init: RequestInit) => Promise<Response>;
   readonly gateFetch?: (url: string, init: RequestInit) => Promise<Response>;
@@ -111,7 +112,7 @@ export function assembleDomainRuntimes(input: DomainAssemblyInput) {
     config, secrets, dir, port, socketPath, marketSocketPath, effectiveDexSocketPath, password,
     db, executor, oil, options, marketClient, logs, l205, venues, alerts, lifecycle, refs,
     varDirectory, readNewsFlash, readVarScreener,
-    fetchImpl, oilFetch, okxFetch, monitorFetch, notifyFetch, gateFetch,
+    fetchImpl, oilFetch, okxFetch, bitgetFetch, monitorFetch, notifyFetch, gateFetch,
     optionsIv: optionsIvOptions, apyx: apyxOptions, capYt: capYtOptions,
     tokenRegime: tokenRegimeOptions, fundingArb: fundingArbOptions, exdivArb: exdivArbOptions,
     mevOptions, dailyReportRunner,
@@ -386,32 +387,70 @@ export function assembleDomainRuntimes(input: DomainAssemblyInput) {
   const oilOkxBinding = oil?.config.accounts.find(a => a.venue === 'okx')
     ?? config.oil?.accounts.find(a => a.venue === 'okx');
   const oilOkxCredentials = oilOkxBinding ? secrets.exchanges?.get('okx') : undefined;
-  const nativeOkxAccount = (): OkxKoruNativeAccountSnapshot | null => {
-    const creds = venues.okxAccount?.credentials();
-    if (!creds) return null;
-    const view = venues.okxAccount?.view();
-    return {
-      credentials: {
+  const nativeBitget: NonNullable<BitgetKoruEngineOptions['nativeBitget']> = {
+    load: () => {
+      const creds = venues.bitgetAccount.credentials();
+      if (!creds) return null;
+      return {
         apiKey: creds.apiKey,
         apiSecret: creds.apiSecret,
         passphrase: creds.passphrase,
-      },
-      uid: creds.userId,
-      accountMode: creds.accountMode,
-      savedAt: view?.savedAt ?? null,
-    };
+        uid: creds.userId,
+        label: '平台原生 Bitget',
+      };
+    },
   };
+  const nativeOkx: NonNullable<BitgetKoruEngineOptions['nativeOkx']> = {
+    load: () => {
+      const creds = venues.okxAccount?.credentials();
+      if (!creds) return null;
+      return {
+        apiKey: creds.apiKey,
+        apiSecret: creds.apiSecret,
+        passphrase: creds.passphrase,
+        uid: creds.userId,
+        label: '平台原生 OKX',
+      };
+    },
+  };
+  const oilBinance: BitgetKoruEngineOptions['oilBinance'] = oilBinanceBinding && oilBinanceCredentials
+    ? {
+        load: () => ({
+          apiKey: oilBinanceCredentials.apiKey,
+          apiSecret: oilBinanceCredentials.apiSecret,
+          uid: oilBinanceBinding.accountId,
+          accountType: oilBinanceBinding.accountMode === 'portfolio-margin' ? 'portfolio-margin' : 'standard',
+          label: '主服务托管 Binance',
+        }),
+      }
+    : null;
+  const oilOkx: BitgetKoruEngineOptions['oilOkx'] = oilOkxBinding && oilOkxCredentials?.passphrase
+    ? {
+        load: () => ({
+          apiKey: oilOkxCredentials.apiKey,
+          apiSecret: oilOkxCredentials.apiSecret,
+          passphrase: oilOkxCredentials.passphrase!,
+          uid: oilOkxBinding.accountId,
+          label: '主服务托管 OKX',
+        }),
+      }
+    : null;
   const exdivFetch = exdivArbOptions?.fetchImpl ?? fetchImpl;
-  const exdivOkxFetch = exdivArbOptions?.okxFetchImpl ?? okxFetch ?? exdivFetch;
+  const exdivBitgetKoruFetch = exdivArbOptions?.bitgetKoruFetchImpl ?? bitgetFetch ?? okxFetch ?? exdivFetch;
   const exdivArb = exdivArbOptions
     ? openExDivArb({
       dataDir: dir,
       ...(oilBinanceBinding && oilBinanceCredentials ? { oilBinanceBinding, oilBinanceCredentials } : {}),
       ...(oilOkxBinding && oilOkxCredentials ? { oilOkxBinding, oilOkxCredentials } : {}),
-      nativeOkxAccount,
+      nativeBitget,
+      nativeBinance: null,
+      oilBinance,
+      nativeOkx,
+      oilOkx,
+      readAssetReadOnlyKeys: () => ({}),
       assertWriter: executor.assertWriter,
       ...(exdivFetch ? { fetchImpl: exdivFetch } : {}),
-      ...(exdivOkxFetch ? { okxFetchImpl: exdivOkxFetch } : {}),
+      ...(exdivBitgetKoruFetch ? { bitgetKoruFetchImpl: exdivBitgetKoruFetch } : {}),
       otherWallets: () => [
         ...asterWallets,
         ...venues.asterAccount.walletAddresses(),
@@ -422,8 +461,8 @@ export function assembleDomainRuntimes(input: DomainAssemblyInput) {
       ],
       externalOilConflicts: l205.exdivExternalOilConflicts,
       checkL205Quota: l205.exdivQuotaCheck,
-      checkOkxL205Conflict: l205.exdivOkxConflictCheck,
-      checkOkxL205Quota: l205.exdivOkxQuotaCheck,
+      checkBitgetKoruL205Conflict: l205.exdivBitgetKoruConflictCheck,
+      checkBitgetKoruL205Quota: l205.exdivBitgetKoruQuotaCheck,
       log,
       notify: (category, text) => notifier.notify(text, category),
       notifyOnce: (deliveryKey, category, text) => notifier.notifyOnce(deliveryKey, text, category),

@@ -317,36 +317,34 @@ export function assembleNativeVenues(input: NativeVenuesAssemblyInput) {
   if (okxManagedByOil && existsSync(join(dir, OKX_ACCOUNT_FILE))) {
     log(`原生跨所：检测到 config.oil 已托管 OKX 账户，忽略数据目录中的 ${OKX_ACCOUNT_FILE}`);
   }
+  let okxHasCreds: () => boolean = () => false;
   const okxHooks = venueAccountHooks('okx');
   const okxAccount = okxManagedByOil ? null : createOkxAccount({
     ...okxHooks,
     beforeChange: () => {
-      const okxClaims = getExdivArb()?.okxL205Claims?.();
-      if (okxClaims) {
-        const accountClaims = okxClaims.accountClaims;
-        const nativeBusy = accountClaims && accountClaims.length > 0
-          ? accountClaims.some(claim => claim.accountSource === 'native' && (claim.hasActivePositionOrJob || claim.attention))
-          : (okxClaims.usesNativeOkxAccount && okxClaims.hasActivePositionOrJob);
-        if (nativeBusy) {
-          throw new ContractError(
-            409,
-            'account_busy',
-            '该 OKX 账户正被「除息套利（OKX 原生）」占用且存在持仓或未结束任务，请先平仓/核清后再更换或移除',
-          );
-        }
-        if (okxClaims.degradedReason !== null && okxClaims.usesNativeOkxAccount) {
-          throw new ContractError(
-            409,
-            'account_busy',
-            `除息套利（OKX 原生）状态库降级（${okxClaims.degradedReason}），暂无法确认该 OKX 账户是否空闲，请先恢复或核清后再更换或移除`,
-          );
-        }
+      const exdiv = getExdivArb();
+      const claims = exdiv?.bitgetKoruL205Claims?.() ?? [];
+      const nativeBusy = claims.some(claim => claim.venue === 'okx' && claim.accountSource === 'native' && (claim.inFlight || claim.attention || claim.owning));
+      if (nativeBusy) {
+        throw new ContractError(
+          409,
+          'account_busy',
+          '该 OKX 账户正被「除息套利（Bitget 50× 四腿）」占用且存在持仓或未结束任务，请先平仓/核清后再更换或移除',
+        );
+      }
+      if (exdiv?.bitgetKoruDegradedReason && okxHasCreds()) {
+        throw new ContractError(
+          409,
+          'account_busy',
+          `除息套利（Bitget 50× 四腿）状态库降级（${exdiv.bitgetKoruDegradedReason}），暂无法确认该 OKX 账户是否空闲，请先恢复或核清后再更换或移除`,
+        );
       }
       okxHooks.beforeChange();
     },
     verify: (key, signal) => verifyOkxAccount(key, signal, okxFetch ? { fetchImpl: okxFetch } : {}),
     onChange: target => venueAccountChanged('okx', target),
   });
+  okxHasCreds = () => Boolean(okxAccount?.credentials());
   const okxConnector = okxAccount ? createDynamicOkxConnector(okxAccount.credentials, okxFetch ? { fetchImpl: okxFetch } : {}) : null;
   if (okxConnector && marketClient) useMarketBooks(okxConnector, marketClient);
   const okxAccountHandler = okxAccount
@@ -387,11 +385,34 @@ export function assembleNativeVenues(input: NativeVenuesAssemblyInput) {
 
   const bitgetMarket = createBitgetMarket(bitgetFetch ? { fetchImpl: bitgetFetch } : {});
   const bitgetSignedGet = createBitgetSignedGet({ market: bitgetMarket, ...(bitgetFetch ? { fetchImpl: bitgetFetch } : {}) });
+  let bitgetHasCreds: () => boolean = () => false;
+  const bitgetHooks = venueAccountHooks('bitget');
   const bitgetAccount = createBitgetAccount({
-    ...venueAccountHooks('bitget'),
+    ...bitgetHooks,
+    beforeChange: () => {
+      const exdiv = getExdivArb();
+      const claims = exdiv?.bitgetKoruL205Claims?.() ?? [];
+      const nativeBusy = claims.some(claim => claim.venue === 'bitget' && claim.accountSource === 'native' && (claim.inFlight || claim.attention || claim.owning));
+      if (nativeBusy) {
+        throw new ContractError(
+          409,
+          'account_busy',
+          '该 Bitget 账户正被「除息套利（Bitget 50× 四腿）」占用且存在持仓或未结束任务，请先平仓/核清后再更换或移除',
+        );
+      }
+      if (exdiv?.bitgetKoruDegradedReason && bitgetHasCreds()) {
+        throw new ContractError(
+          409,
+          'account_busy',
+          `除息套利（Bitget 50× 四腿）状态库降级（${exdiv.bitgetKoruDegradedReason}），暂无法确认该 Bitget 账户是否空闲，请先恢复或核清后再更换或移除`,
+        );
+      }
+      bitgetHooks.beforeChange();
+    },
     verify: (key, signal) => verifyBitgetAccount(bitgetSignedGet, key, signal),
     onChange: target => venueAccountChanged('bitget', target),
   });
+  bitgetHasCreds = () => Boolean(bitgetAccount.credentials());
   const bitgetConnector = createBitgetConnector({ credentials: bitgetAccount.credentials, market: bitgetMarket, ...(bitgetFetch ? { fetchImpl: bitgetFetch } : {}) });
 
   // Gate 经典 USDT 永续账户。

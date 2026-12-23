@@ -223,7 +223,7 @@ test('只读令牌：白名单外的 GET、所有 POST、页面、静态资源�
     assert.equal(readTokenAllows(new URL('/api/crossex/books', 'http://x')), false);
     assert.equal(readTokenScope(new URL('/api/exdiv-arb/state', 'http://x')), 'portfolio');
     assert.equal(readTokenAllows(new URL('/api/exdiv-arb/state?foo=1', 'http://x')), false);
-    assert.equal(readTokenAllows(new URL('/api/exdiv-arb/okx-koru/state', 'http://x')), false);
+    assert.equal(readTokenAllows(new URL('/api/exdiv-arb/bitget-koru/state', 'http://x')), false);
     assert.equal(readTokenScope(new URL('/api/cap-yt', 'http://x')), 'portfolio');
     assert.equal(readTokenScope(new URL('/api/cap-yt/history?range=30d', 'http://x')), 'portfolio');
     assert.equal(readTokenAllows(new URL('/api/cap-yt/alerts', 'http://x')), false);
@@ -2127,40 +2127,40 @@ test('P1-A3 & P2-3: 只读令牌 GET /api/mev/state 脱敏远端 worker.urlHost/
   }
 });
 
-test('只读令牌：/api/exdiv-arb/okx-koru/* 全部读写路由一律返回 403，且 /api/exdiv-arb/state 不泄露任何 OKX 字段', async () => {
+test('只读令牌：/api/exdiv-arb/bitget-koru/* 全部读写路由一律返回 403，且 /api/exdiv-arb/state 不泄露任何 Bitget 四腿字段', async () => {
   const s = await start();
   try {
-    const token = await s.generate([...READ_SCOPES], 'exdiv-okx-readonly-check');
+    const token = await s.generate([...READ_SCOPES], 'exdiv-bitget-readonly-check');
 
-    // GET /api/exdiv-arb/okx-koru/state 禁止只读令牌访问
-    assert.equal(readTokenAllows(new URL('/api/exdiv-arb/okx-koru/state', 'http://x')), false);
-    const stateRes = await s.read(token, '/api/exdiv-arb/okx-koru/state');
-    assert.equal(stateRes.status, 403, '只读令牌访问 GET /api/exdiv-arb/okx-koru/state 须返回 403');
+    // GET /api/exdiv-arb/bitget-koru/state 禁止只读令牌访问
+    assert.equal(readTokenAllows(new URL('/api/exdiv-arb/bitget-koru/state', 'http://x')), false);
+    const stateRes = await s.read(token, '/api/exdiv-arb/bitget-koru/state');
+    assert.equal(stateRes.status, 403, '只读令牌访问 GET /api/exdiv-arb/bitget-koru/state 须返回 403');
     assert.equal((await stateRes.json() as { code: string }).code, 'read_only');
 
-    // 全部 19 条 OKX POST 路由（含二期 4 条多账户池路由）一律返回 403
-    const okxPostPaths = [
-      '/api/exdiv-arb/okx-koru/refresh',
-      '/api/exdiv-arb/okx-koru/config',
-      '/api/exdiv-arb/okx-koru/account/dedicated',
-      '/api/exdiv-arb/okx-koru/account/dedicated/reset',
-      '/api/exdiv-arb/okx-koru/accounts/add',
-      '/api/exdiv-arb/okx-koru/accounts/credentials',
-      '/api/exdiv-arb/okx-koru/accounts/update',
-      '/api/exdiv-arb/okx-koru/accounts/remove',
-      '/api/exdiv-arb/okx-koru/preview/open',
-      '/api/exdiv-arb/okx-koru/open',
-      '/api/exdiv-arb/okx-koru/preview/close',
-      '/api/exdiv-arb/okx-koru/close',
-      '/api/exdiv-arb/okx-koru/stop',
-      '/api/exdiv-arb/okx-koru/preview/rebalance',
-      '/api/exdiv-arb/okx-koru/rebalance',
-      '/api/exdiv-arb/okx-koru/reconcile',
-      '/api/exdiv-arb/okx-koru/preview/repair',
-      '/api/exdiv-arb/okx-koru/repair',
-      '/api/exdiv-arb/okx-koru/handoff',
+    // 全部 19 条 Bitget 50× 四腿 POST 路由一律返回 403（加上 GET state 共 20 条）
+    const bitgetKoruPostPaths = [
+      '/api/exdiv-arb/bitget-koru/refresh',
+      '/api/exdiv-arb/bitget-koru/config',
+      '/api/exdiv-arb/bitget-koru/accounts/bitget',
+      '/api/exdiv-arb/bitget-koru/accounts/binance',
+      '/api/exdiv-arb/bitget-koru/accounts/okx/add',
+      '/api/exdiv-arb/bitget-koru/accounts/okx/credentials',
+      '/api/exdiv-arb/bitget-koru/accounts/okx/update',
+      '/api/exdiv-arb/bitget-koru/accounts/okx/remove',
+      '/api/exdiv-arb/bitget-koru/preview/open',
+      '/api/exdiv-arb/bitget-koru/open',
+      '/api/exdiv-arb/bitget-koru/preview/close',
+      '/api/exdiv-arb/bitget-koru/close',
+      '/api/exdiv-arb/bitget-koru/stop',
+      '/api/exdiv-arb/bitget-koru/preview/rebalance',
+      '/api/exdiv-arb/bitget-koru/rebalance',
+      '/api/exdiv-arb/bitget-koru/reconcile',
+      '/api/exdiv-arb/bitget-koru/preview/repair',
+      '/api/exdiv-arb/bitget-koru/repair',
+      '/api/exdiv-arb/bitget-koru/handoff',
     ];
-    for (const path of okxPostPaths) {
+    for (const path of bitgetKoruPostPaths) {
       assert.equal(readTokenAllows(new URL(path, 'http://x')), false, path);
       const res = await s.read(token, path, {
         method: 'POST',
@@ -2170,7 +2170,7 @@ test('只读令牌：/api/exdiv-arb/okx-koru/* 全部读写路由一律返回 40
       assert.equal(res.status, 403, `只读令牌访问 POST ${path} 须返回 403`);
     }
 
-    // readTokenExDivStateView 白名单投影严禁透出任何 OKX 字段或密钥
+    // readTokenExDivStateView 白名单投影严禁透出任何 Bitget/OKX 子模块字段或密钥
     const projected = readTokenExDivStateView({
       now: 1,
       settings: {
@@ -2184,6 +2184,7 @@ test('只读令牌：/api/exdiv-arb/okx-koru/* 全部读写路由一律返回 40
         dedicatedBinance: { configured: false, status: 'missing', sourceLabel: null, maskedId: null, extraMasked: null, validUntil: null, updatedAt: null, error: null },
         hyperliquidXyz: { configured: false, status: 'missing', sourceLabel: null, maskedId: null, extraMasked: null, validUntil: null, updatedAt: null, error: null },
         activeBinanceReady: false, activeHlReady: false,
+        bitgetAccount: { uidMasked: '7700…1122', apiKeyMasked: 'bg-…key', apiSecret: 'BG-LEAK-SECRET' },
         okxAccount: { uidMasked: '8800…2233', apiKeyMasked: 'okx-…key', apiSecret: 'OKX-LEAK-SECRET' },
       },
       events: [],
@@ -2193,15 +2194,22 @@ test('只读令牌：/api/exdiv-arb/okx-koru/* 全部读写路由一律返回 40
       attentionCount: 0,
       lastRefreshAt: 1,
       lastRefreshError: null,
-      okxKoru: {
-        account: { uidMasked: '8800…2233', apiKeyMasked: 'okx-…key', activeSource: 'dedicated' },
-        position: { ewyQty: '100', koruQty: '90', bindingUid: '8800112233' },
+      bitgetKoru: {
+        accounts: {
+          bitget: { uidMasked: '7700…1122', apiKeyMasked: 'bg-…key', activeSource: 'dedicated' },
+          binance: { uidMasked: '6600…3344', apiKeyMasked: 'bn-…key', activeSource: 'dedicated' },
+          okx: [{ uidMasked: '8800…2233', apiKeyMasked: 'okx-…key', activeSource: 'dedicated' }],
+        },
+        exposure: { koruBitgetLongShares: '1000', bindingUid: '7700112233' },
       },
-      okxKoruDegradedReason: 'SECRET-OKX-DEGRADED',
+      bitgetKoruDegradedReason: 'SECRET-BITGET-KORU-DEGRADED',
     } as never);
     const serialized = JSON.stringify(projected);
-    for (const forbidden of ['okxKoru', 'okxAccount', 'OKX-LEAK-SECRET', '8800112233', '8800…2233', 'SECRET-OKX-DEGRADED']) {
-      assert.equal(serialized.includes(forbidden), false, `readTokenExDivStateView 不得泄露 OKX 字段：${forbidden}`);
+    for (const forbidden of [
+      'bitgetKoru', 'bitgetKoruDegradedReason', 'bitgetAccount', 'okxAccount',
+      'BG-LEAK-SECRET', 'OKX-LEAK-SECRET', '7700112233', '7700…1122', '6600…3344', '8800…2233', 'SECRET-BITGET-KORU-DEGRADED',
+    ]) {
+      assert.equal(serialized.includes(forbidden), false, `readTokenExDivStateView 不得泄露子模块字段：${forbidden}`);
     }
   } finally {
     await s.close();

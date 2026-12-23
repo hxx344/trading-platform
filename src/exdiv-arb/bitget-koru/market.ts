@@ -1,0 +1,435 @@
+// 三所公开行情读取器（Bitget / Binance / OKX）。
+// 严格受控白名单映射（绝不走会被 EXCLUDED_NATIVE_BASES 排除的 bitgetSymbolOf）；
+// 使用 anySignal（L206）与保守判龄 effectiveBookAt = min(startedAt, receivedAt, sourceTs)（L100）。
+// 任一交易所分档接口不可用时回退保守已核验默认分档表并显式标 tierSource = 'fallback'。
+import { anySignal } from '../../any-signal.mjs';
+import { cmp, mul } from '../../decimal.ts';
+import { BITGET_HOST, BITGET_PRODUCT_TYPE, bitgetQuery } from '../../live/bitget-signing.ts';
+import { exchange, isRecord, type FetchLike } from '../../live/http.ts';
+import { ShapeError, amount, list, millis, optionalMillis, record } from '../../live/values.ts';
+import { sanitizeErrorText } from '../types.ts';
+import {
+  ALL_SYMBOLS,
+  OKX_INST_ID_BY_SYMBOL,
+  VERIFIED_FALLBACK_TIERS,
+  type BitgetKoruLegQuote,
+  type BitgetKoruSymbol,
+  type BitgetKoruVenue,
+  type BookLevel,
+  type ContractRule,
+  type LeverageTier,
+  type TierSource,
+} from './types.ts';
+
+const BINANCE_HOST = 'https://fapi.binance.com';
+const OKX_HOST = 'https://www.okx.com';
+const DEFAULT_TIMEOUT_MS = 8_000;
+
+export interface BitgetKoruMarketOptions {
+  fetchImpl?: FetchLike;
+  now?: () => number;
+  timeoutMs?: number;
+  bitgetBaseUrl?: string;
+  binanceBaseUrl?: string;
+  okxBaseUrl?: string;
+}
+
+export interface BitgetKoruMarketReader {
+  fetchAll(signal: AbortSignal): Promise<{ legs: BitgetKoruLegQuote[]; errors: string[]; refreshedAt: number }>;
+  fetchLeg(venue: BitgetKoruVenue, symbol: BitgetKoruSymbol, signal: AbortSignal): Promise<BitgetKoruLegQuote>;
+  emptyLeg(venue: BitgetKoruVenue, symbol: BitgetKoruSymbol): BitgetKoruLegQuote;
+}
+
+export function venueSymbolOf(venue: BitgetKoruVenue, symbol: BitgetKoruSymbol): string {
+  return venue === 'okx' ? OKX_INST_ID_BY_SYMBOL[symbol] : symbol;
+}
+
+export function emptyLegQuote(venue: BitgetKoruVenue, symbol: BitgetKoruSymbol): BitgetKoruLegQuote {
+  return {
+    venue,
+    symbol,
+    venueSymbol: venueSymbolOf(venue, symbol),
+    bids: [],
+    asks: [],
+    bestBid: null,
+    bestAsk: null,
+    mid: null,
+    spreadBps: null,
+    markPrice: null,
+    indexPrice: null,
+    fundingRate: null,
+    fundingIntervalHours: null,
+    nextFundingTime: null,
+    spec: null,
+    tiers: [...VERIFIED_FALLBACK_TIERS[venue][symbol]],
+    tierSource: 'fallback',
+    bookSourceTs: null,
+    bookReceivedAt: null,
+    effectiveBookAt: null,
+    error: null,
+  };
+}
+
+function parseLevels(raw: unknown, side: 'bids' | 'asks'): BookLevel[] {
+  const rows = list(raw, side, 200);
+  if (rows.length === 0) throw new ShapeError(`${side}为空`);
+  const out: BookLevel[] = [];
+  for (let i = 0; i < rows.length; i++) {
+    const entry = rows[i];
+    if (!Array.isArray(entry) || entry.length < 2) throw new ShapeError(`${side}档位格式无效`);
+    const price = amount(String(entry[0]), `${side}价格`, 'positive');
+    const size = amount(String(entry[1]), `${side}数量`, 'positive');
+    if (i > 0) {
+      const prev = out[i - 1]!.price;
+      if (side === 'bids' && cmp(price, prev) >= 0) throw new ShapeError('买盘未严格降序');
+      if (side === 'asks' && cmp(price, prev) <= 0) throw new ShapeError('卖盘未严格升序');
+    }
+    out.push({ price, size });
+  }
+  return out;
+}
+
+function midAndSpread(bestBid: string, bestAsk: string): { mid: string; spreadBps: number } {
+  if (cmp(bestBid, bestAsk) >= 0) throw new ShapeError('盘口交叉');
+  const bidN = Number(bestBid);
+  const askN = Number(bestAsk);
+  const midN = (bidN + askN) / 2;
+  const spreadBps = midN > 0 ? Math.round(((askN - bidN) / midN) * 10_000 * 100) / 100 : 0;
+  return { mid: String(midN), spreadBps };
+}
+
+function optionalNum(raw: unknown): number | null {
+  if (raw === undefined || raw === null || raw === '') return null;
+  const n = typeof raw === 'number' ? raw : typeof raw === 'string' ? Number(raw.trim()) : NaN;
+  return Number.isFinite(n) ? n : null;
+}
+
+function pow10(exp: number): string {
+  return exp >= 0 ? `1${'0'.repeat(exp)}` : `0.${'0'.repeat(-exp - 1)}1`;
+}
+
+function normalizeOkxTiers(rawRows: unknown[]): LeverageTier[] {
+  const tiers: LeverageTier[] = [];
+  for (const item of rawRows) {
+    if (!isRecord(item)) continue;
+    const maxSz = optionalNum(item.maxSz);
+    const maxLever = optionalNum(item.maxLever);
+    const imr = optionalNum(item.imr);
+    const mmr = optionalNum(item.mmr);
+    if (maxLever === null || maxLever <= 0 || mmr === null || mmr <= 0) continue;
+    tiers.push({
+      maxNotionalUsd: null,
+      maxShares: maxSz !== null && maxSz > 0 ? maxSz : null,
+      maxLeverage: maxLever,
+      imr: imr !== null && imr > 0 ? imr : 1 / maxLever,
+      mmr,
+    });
+  }
+  return tiers.sort((a, b) => (a.maxShares ?? Infinity) - (b.maxShares ?? Infinity));
+}
+
+function normalizeBitgetTiers(rawRows: unknown[]): LeverageTier[] {
+  const tiers: LeverageTier[] = [];
+  for (const item of rawRows) {
+    if (!isRecord(item)) continue;
+    const endSz = optionalNum(item.endUnit ?? item.maxPosition ?? item.maxHoldAmount);
+    const maxLever = optionalNum(item.leverage ?? item.maxLever);
+    const mmr = optionalNum(item.keepMarginRate ?? item.mmr);
+    const imr = optionalNum(item.imr) ?? (maxLever && maxLever > 0 ? 1 / maxLever : null);
+    if (maxLever === null || maxLever <= 0 || mmr === null || mmr <= 0 || imr === null) continue;
+    tiers.push({
+      maxNotionalUsd: endSz !== null && endSz > 0 ? endSz : null,
+      maxShares: null,
+      maxLeverage: maxLever,
+      imr,
+      mmr,
+    });
+  }
+  return tiers.sort((a, b) => (a.maxNotionalUsd ?? Infinity) - (b.maxNotionalUsd ?? Infinity));
+}
+
+export function createBitgetKoruMarket(options: BitgetKoruMarketOptions = {}): BitgetKoruMarketReader {
+  const fetchImpl: FetchLike = options.fetchImpl ?? ((url, init) => fetch(url, init));
+  const now = options.now ?? Date.now;
+  const timeoutMs = options.timeoutMs ?? DEFAULT_TIMEOUT_MS;
+  const bitgetBase = (options.bitgetBaseUrl ?? BITGET_HOST).replace(/\/+$/, '');
+  const binanceBase = (options.binanceBaseUrl ?? BINANCE_HOST).replace(/\/+$/, '');
+  const okxBase = (options.okxBaseUrl ?? OKX_HOST).replace(/\/+$/, '');
+
+  async function getJson(url: string, signal: AbortSignal): Promise<{ status: number; data: unknown }> {
+    const combined = anySignal([signal], timeoutMs);
+    return exchange(fetchImpl, timeoutMs, { url, method: 'GET', headers: { accept: 'application/json' }, maxBytes: 4 * 1024 * 1024 }, { signal: combined });
+  }
+
+  async function fetchBitgetLeg(symbol: BitgetKoruSymbol, signal: AbortSignal): Promise<BitgetKoruLegQuote> {
+    const leg = emptyLegQuote('bitget', symbol);
+    const startedAt = now();
+    try {
+      const qs = bitgetQuery({ symbol, productType: BITGET_PRODUCT_TYPE });
+      const depthQs = bitgetQuery({ symbol, productType: BITGET_PRODUCT_TYPE, limit: '15' });
+      const [contractsRes, depthRes, tickerRes, fundingRes, tierRes] = await Promise.all([
+        getJson(`${bitgetBase}/api/v2/mix/market/contracts?${bitgetQuery({ productType: BITGET_PRODUCT_TYPE })}`, signal),
+        getJson(`${bitgetBase}/api/v2/mix/market/merge-depth?${depthQs}`, signal),
+        getJson(`${bitgetBase}/api/v2/mix/market/ticker?${qs}`, signal),
+        getJson(`${bitgetBase}/api/v2/mix/market/current-fund-rate?${qs}`, signal),
+        getJson(`${bitgetBase}/api/v2/mix/market/query-position-lever?${qs}`, signal).catch(() => null),
+      ]);
+      const receivedAt = now();
+
+      const assertBgOk = (res: { status: number; data: unknown }, label: string): unknown => {
+        const body = isRecord(res.data) ? res.data : null;
+        if (res.status !== 200 || body?.code !== '00000') {
+          throw new Error(`Bitget ${label} 读取失败（HTTP ${res.status}）`);
+        }
+        return body.data;
+      };
+
+      const contracts = list(assertBgOk(contractsRes, '合约目录'), '合约目录', 5_000);
+      const specRow = contracts.find(item => isRecord(item) && item.symbol === symbol);
+      if (isRecord(specRow)) {
+        const pricePlace = Number(specRow.pricePlace ?? 2);
+        const endStep = String(specRow.priceEndStep ?? '1');
+        const tickSize = /^\d+$/.test(endStep) && Number.isInteger(pricePlace) && pricePlace >= 0 && pricePlace <= 18
+          ? mul(endStep, pow10(-pricePlace))
+          : '0.01';
+        leg.spec = {
+          venue: 'bitget',
+          symbol,
+          venueSymbol: symbol,
+          tickSize,
+          quantityStep: String(specRow.sizeMultiplier ?? '0.01'),
+          minQuantity: String(specRow.minTradeNum ?? '0.01'),
+          maxQuantity: String(specRow.maxOrderQty ?? '100000'),
+          contractMultiplier: '1',
+          minNotionalUsd: String(specRow.minTradeUSDT ?? '5'),
+        };
+      }
+
+      const depth = record(assertBgOk(depthRes, '盘口'), 'Bitget 盘口');
+      leg.bids = parseLevels(depth.bids, 'bids');
+      leg.asks = parseLevels(depth.asks, 'asks');
+      leg.bestBid = leg.bids[0]!.price;
+      leg.bestAsk = leg.asks[0]!.price;
+      const ms = midAndSpread(leg.bestBid, leg.bestAsk);
+      leg.mid = ms.mid;
+      leg.spreadBps = ms.spreadBps;
+      leg.bookSourceTs = optionalMillis(depth.ts, '盘口时间') ?? receivedAt;
+      leg.bookReceivedAt = receivedAt;
+      leg.effectiveBookAt = Math.min(startedAt, receivedAt, leg.bookSourceTs);
+
+      const tickerRaw = assertBgOk(tickerRes, '行情');
+      const ticker = Array.isArray(tickerRaw) ? record(tickerRaw[0], '行情') : record(tickerRaw, '行情');
+      leg.markPrice = ticker.markPrice !== undefined ? String(ticker.markPrice) : leg.mid;
+      leg.indexPrice = ticker.indexPrice !== undefined && ticker.indexPrice !== '' ? String(ticker.indexPrice) : leg.markPrice;
+
+      const fundRaw = assertBgOk(fundingRes, '资金费率');
+      const fund = Array.isArray(fundRaw) ? record(fundRaw[0], '资金费率') : record(fundRaw, '资金费率');
+      leg.fundingRate = optionalNum(fund.fundingRate ?? ticker.fundingRate);
+      leg.fundingIntervalHours = optionalNum(fund.fundingRateInterval) ?? 8;
+      leg.nextFundingTime = optionalMillis(fund.nextUpdate, '下次结算时间');
+
+      if (tierRes) {
+        const tierBody = isRecord(tierRes.data) ? tierRes.data : null;
+        if (tierRes.status === 200 && tierBody?.code === '00000' && Array.isArray(tierBody.data)) {
+          const parsed = normalizeBitgetTiers(tierBody.data);
+          if (parsed.length > 0) {
+            leg.tiers = parsed;
+            leg.tierSource = 'venue';
+          }
+        }
+      }
+      return leg;
+    } catch (err) {
+      leg.error = sanitizeErrorText(err);
+      return leg;
+    }
+  }
+
+  async function fetchBinanceLeg(symbol: BitgetKoruSymbol, signal: AbortSignal): Promise<BitgetKoruLegQuote> {
+    const leg = emptyLegQuote('binance', symbol);
+    const startedAt = now();
+    try {
+      const [infoRes, depthRes, premRes, fundInfoRes] = await Promise.all([
+        getJson(`${binanceBase}/fapi/v1/exchangeInfo`, signal),
+        getJson(`${binanceBase}/fapi/v1/depth?symbol=${encodeURIComponent(symbol)}&limit=20`, signal),
+        getJson(`${binanceBase}/fapi/v1/premiumIndex?symbol=${encodeURIComponent(symbol)}`, signal),
+        getJson(`${binanceBase}/fapi/v1/fundingInfo`, signal).catch(() => null),
+      ]);
+      const receivedAt = now();
+
+      if (infoRes.status !== 200 || !isRecord(infoRes.data) || !Array.isArray(infoRes.data.symbols)) {
+        throw new Error(`Binance exchangeInfo 读取失败（HTTP ${infoRes.status}）`);
+      }
+      const symRow = infoRes.data.symbols.find(item => isRecord(item) && item.symbol === symbol);
+      if (isRecord(symRow) && Array.isArray(symRow.filters)) {
+        const priceFilter = symRow.filters.find(f => isRecord(f) && f.filterType === 'PRICE_FILTER') as Record<string, unknown> | undefined;
+        const lotFilter = symRow.filters.find(f => isRecord(f) && f.filterType === 'LOT_SIZE') as Record<string, unknown> | undefined;
+        const minNotionalFilter = symRow.filters.find(f => isRecord(f) && (f.filterType === 'MIN_NOTIONAL' || f.filterType === 'NOTIONAL')) as Record<string, unknown> | undefined;
+        leg.spec = {
+          venue: 'binance',
+          symbol,
+          venueSymbol: symbol,
+          tickSize: String(priceFilter?.tickSize ?? '0.01'),
+          quantityStep: String(lotFilter?.stepSize ?? '0.01'),
+          minQuantity: String(lotFilter?.minQty ?? '0.01'),
+          maxQuantity: String(lotFilter?.maxQty ?? '100000'),
+          contractMultiplier: '1',
+          minNotionalUsd: String(minNotionalFilter?.notional ?? minNotionalFilter?.minNotional ?? '5'),
+        };
+      }
+
+      if (depthRes.status !== 200 || !isRecord(depthRes.data)) {
+        throw new Error(`Binance depth 读取失败（HTTP ${depthRes.status}）`);
+      }
+      leg.bids = parseLevels(depthRes.data.bids, 'bids');
+      leg.asks = parseLevels(depthRes.data.asks, 'asks');
+      leg.bestBid = leg.bids[0]!.price;
+      leg.bestAsk = leg.asks[0]!.price;
+      const ms = midAndSpread(leg.bestBid, leg.bestAsk);
+      leg.mid = ms.mid;
+      leg.spreadBps = ms.spreadBps;
+      leg.bookSourceTs = optionalMillis(depthRes.data.E ?? depthRes.data.T, '盘口时间') ?? receivedAt;
+      leg.bookReceivedAt = receivedAt;
+      leg.effectiveBookAt = Math.min(startedAt, receivedAt, leg.bookSourceTs);
+
+      if (premRes.status !== 200 || !isRecord(premRes.data)) {
+        throw new Error(`Binance premiumIndex 读取失败（HTTP ${premRes.status}）`);
+      }
+      leg.markPrice = premRes.data.markPrice !== undefined ? String(premRes.data.markPrice) : leg.mid;
+      leg.indexPrice = premRes.data.indexPrice !== undefined ? String(premRes.data.indexPrice) : leg.markPrice;
+      leg.fundingRate = optionalNum(premRes.data.lastFundingRate);
+      leg.nextFundingTime = optionalMillis(premRes.data.nextFundingTime, '下次结算时间');
+      let intervalHours = 8;
+      if (fundInfoRes && fundInfoRes.status === 200 && Array.isArray(fundInfoRes.data)) {
+        const fi = fundInfoRes.data.find(item => isRecord(item) && item.symbol === symbol);
+        const h = isRecord(fi) ? optionalNum(fi.fundingIntervalHours) : null;
+        if (h !== null && h > 0 && h <= 24) intervalHours = h;
+      }
+      leg.fundingIntervalHours = intervalHours;
+      // Binance 公开端无 leverageBracket（须私有签名读取），保留 fallback 并由引擎用私有刷新覆盖
+      leg.tiers = [...VERIFIED_FALLBACK_TIERS.binance[symbol]];
+      leg.tierSource = 'fallback';
+      return leg;
+    } catch (err) {
+      leg.error = sanitizeErrorText(err);
+      return leg;
+    }
+  }
+
+  async function fetchOkxLeg(symbol: BitgetKoruSymbol, signal: AbortSignal): Promise<BitgetKoruLegQuote> {
+    const instId = OKX_INST_ID_BY_SYMBOL[symbol];
+    const leg = emptyLegQuote('okx', symbol);
+    const startedAt = now();
+    try {
+      const [instRes, bookRes, idxRes, fundRes, tierRes] = await Promise.all([
+        getJson(`${okxBase}/api/v5/public/instruments?instType=SWAP&instId=${encodeURIComponent(instId)}`, signal),
+        getJson(`${okxBase}/api/v5/market/books?instId=${encodeURIComponent(instId)}&sz=20`, signal),
+        getJson(`${okxBase}/api/v5/market/index-tickers?instId=${encodeURIComponent(instId.replace(/-SWAP$/, ''))}`, signal),
+        getJson(`${okxBase}/api/v5/public/funding-rate?instId=${encodeURIComponent(instId)}`, signal),
+        getJson(`${okxBase}/api/v5/public/position-tiers?instType=SWAP&tdMode=cross&instId=${encodeURIComponent(instId)}`, signal).catch(() => null),
+      ]);
+      const receivedAt = now();
+
+      const assertOkxOk = (res: { status: number; data: unknown }, label: string): unknown[] => {
+        const body = isRecord(res.data) ? res.data : null;
+        if (res.status !== 200 || body?.code !== '0' || !Array.isArray(body.data)) {
+          throw new Error(`OKX ${label} 读取失败（HTTP ${res.status}）`);
+        }
+        return body.data;
+      };
+
+      const instRows = assertOkxOk(instRes, 'instruments');
+      if (instRows.length > 0 && isRecord(instRows[0])) {
+        const row = instRows[0];
+        const ctVal = String(row.ctVal ?? '1');
+        const ctMult = String(row.ctMult ?? '1');
+        const spec: ContractRule = {
+          venue: 'okx',
+          symbol,
+          venueSymbol: instId,
+          tickSize: String(row.tickSz ?? '0.01'),
+          quantityStep: String(row.lotSz ?? '0.01'),
+          minQuantity: String(row.minSz ?? '0.01'),
+          maxQuantity: String(row.maxLmtSz ?? '100000'),
+          contractMultiplier: mul(ctVal, ctMult),
+          minNotionalUsd: '5',
+        };
+        leg.spec = spec;
+      }
+
+      const bookRows = assertOkxOk(bookRes, 'books');
+      const book = record(bookRows[0], 'OKX 盘口');
+      leg.bids = parseLevels(book.bids, 'bids');
+      leg.asks = parseLevels(book.asks, 'asks');
+      leg.bestBid = leg.bids[0]!.price;
+      leg.bestAsk = leg.asks[0]!.price;
+      const ms = midAndSpread(leg.bestBid, leg.bestAsk);
+      leg.mid = ms.mid;
+      leg.spreadBps = ms.spreadBps;
+      leg.bookSourceTs = millis(book.ts, 'OKX 盘口时间');
+      leg.bookReceivedAt = receivedAt;
+      leg.effectiveBookAt = Math.min(startedAt, receivedAt, leg.bookSourceTs);
+
+      const idxRows = assertOkxOk(idxRes, 'index-tickers');
+      if (idxRows.length > 0 && isRecord(idxRows[0])) {
+        leg.indexPrice = idxRows[0].idxPx !== undefined ? String(idxRows[0].idxPx) : leg.mid;
+        leg.markPrice = leg.indexPrice;
+      }
+
+      const fundRows = assertOkxOk(fundRes, 'funding-rate');
+      if (fundRows.length > 0 && isRecord(fundRows[0])) {
+        const f = fundRows[0];
+        leg.fundingRate = optionalNum(f.fundingRate);
+        const ft = optionalMillis(f.fundingTime, '资金费时间');
+        const nft = optionalMillis(f.nextFundingTime, '下次资金费时间');
+        leg.nextFundingTime = nft ?? ft;
+        if (ft !== null && nft !== null && nft > ft) {
+          const hrs = Math.round((nft - ft) / 3_600_000);
+          leg.fundingIntervalHours = hrs >= 1 && hrs <= 24 ? hrs : 8;
+        } else {
+          leg.fundingIntervalHours = 8;
+        }
+      }
+
+      let tierSource: TierSource = 'fallback';
+      if (tierRes) {
+        const body = isRecord(tierRes.data) ? tierRes.data : null;
+        if (tierRes.status === 200 && body?.code === '0' && Array.isArray(body.data)) {
+          const parsed = normalizeOkxTiers(body.data);
+          if (parsed.length > 0) {
+            leg.tiers = parsed;
+            tierSource = 'venue';
+          }
+        }
+      }
+      leg.tierSource = tierSource;
+      return leg;
+    } catch (err) {
+      leg.error = sanitizeErrorText(err);
+      return leg;
+    }
+  }
+
+  async function fetchLeg(venue: BitgetKoruVenue, symbol: BitgetKoruSymbol, signal: AbortSignal): Promise<BitgetKoruLegQuote> {
+    if (venue === 'bitget') return fetchBitgetLeg(symbol, signal);
+    if (venue === 'binance') return fetchBinanceLeg(symbol, signal);
+    return fetchOkxLeg(symbol, signal);
+  }
+
+  async function fetchAll(signal: AbortSignal): Promise<{ legs: BitgetKoruLegQuote[]; errors: string[]; refreshedAt: number }> {
+    const venues: readonly BitgetKoruVenue[] = ['bitget', 'binance', 'okx'];
+    const tasks: Promise<BitgetKoruLegQuote>[] = [];
+    for (const venue of venues) {
+      for (const symbol of ALL_SYMBOLS) {
+        tasks.push(fetchLeg(venue, symbol, signal));
+      }
+    }
+    const legs = await Promise.all(tasks);
+    const errors = legs
+      .filter(l => l.error !== null)
+      .map(l => `${l.venue}:${l.symbol}: ${l.error}`);
+    return { legs, errors, refreshedAt: now() };
+  }
+
+  return { fetchAll, fetchLeg, emptyLeg: emptyLegQuote };
+}

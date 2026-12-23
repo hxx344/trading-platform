@@ -7,7 +7,6 @@ import type { ApyxL205QuotaCheckInput, ApyxL205QuotaCheckResult } from '../apyx/
 import { accountKey, ContractError, HYNIX_SYMBOLS, MARKET_SYMBOLS, OIL_SYMBOLS, VENUES, type AccountBinding, type Action, type Venue } from '../contracts.ts';
 import type { CrossExL205CheckInput, CrossExService } from '../crossex/service.ts';
 import type { ExDivL205QuotaCheck } from '../exdiv-arb/executor.ts';
-import type { OkxKoruL205QuotaCheck, OkxKoruSymbol } from '../exdiv-arb/okx-koru/types.ts';
 import type { FundingBookL205OrderCheck } from '../fundingbook/engine.ts';
 import { lockResources } from '../legs/acceptance.ts';
 import { jobNotional, type ExternalConflictCheck, type Job } from '../legs/executor.ts';
@@ -35,7 +34,7 @@ import type { OptionsSupervisor } from './options.ts';
 export type L205ExDivSource = Pick<
   ExDivArbManager,
   'degradedReason' | 'usesOilBinance' | 'busySymbols'
-> & Partial<Pick<ExDivArbManager, 'okxKoruDegradedReason' | 'okxL205Claims'>>;
+> & Partial<Pick<ExDivArbManager, 'bitgetKoruDegradedReason' | 'bitgetKoruL205Claims' | 'usesOilOkx'>>;
 
 export interface L205WiringSources {
   readonly executorDb: () => DatabaseSync | undefined;
@@ -67,12 +66,17 @@ export interface L205Wiring {
   readonly apyxPeerBusySymbols: () => ReadonlySet<string>;
   readonly exdivExternalOilConflicts: (symbols: readonly string[], action?: 'open' | 'close') => string[];
   readonly exdivQuotaCheck: (input: ExDivL205QuotaCheck) => (() => void) | void;
-  readonly exdivOkxConflictCheck: (
-    uid: string,
-    symbols: readonly OkxKoruSymbol[],
-    action?: 'open' | 'close' | 'rebalance' | 'repair',
-  ) => string[];
-  readonly exdivOkxQuotaCheck: (input: OkxKoruL205QuotaCheck) => (() => void) | void;
+  readonly exdivBitgetKoruConflictCheck: (params: {
+    venue: 'bitget' | 'binance' | 'okx';
+    uid: string;
+    symbols: string[];
+  }) => { blocked: boolean; reason?: string };
+  readonly exdivBitgetKoruQuotaCheck: (params: {
+    venue: 'bitget' | 'binance' | 'okx';
+    uid: string;
+    symbol: string;
+    notionalUsd: string;
+  }) => { blocked: boolean; reason?: string };
   readonly crossExCheck: (input: CrossExL205CheckInput) => (() => void) | void;
   readonly optionsCheck: (input: OptionsL205OrderCheck) => (() => void) | void;
   readonly fundingBookCheck: (orders: readonly FundingBookL205OrderCheck[]) => (() => void) | void;
@@ -575,36 +579,33 @@ export function wireL205Arbiter(sources: L205WiringSources, options: L205Arbiter
     },
   });
 
-  // 5. exdiv-arb 执行域提供方（含 Binance/HL 与 OKX 原生 1:3 Maker-Taker）
+  // 5. exdiv-arb 执行域提供方（含 Binance/HL 与 Bitget 50× 四腿 + 海力士护盾）
   arbiter.registerProvider({
     module: 'exdiv-arb',
     scopedAccounts(): L205AffectedAccount[] {
       const exdiv = sources.exdivArb();
       if (!exdiv) return [];
       const out: L205AffectedAccount[] = [];
+      const seen = new Set<string>();
+      const pushUnique = (venue: string, accKey: string): void => {
+        const dedup = `${venue}|${accKey}`;
+        if (seen.has(dedup)) return;
+        seen.add(dedup);
+        out.push({ venue, accountKey: accKey });
+      };
       const oilBin = sources.oilBinanceBinding();
       if (exdiv.usesOilBinance() && oilBin) {
-        out.push({ venue: 'binance', accountKey: accountKey(oilBin) });
+        pushUnique('binance', accountKey(oilBin));
       }
-      const okxClaims = exdiv.okxL205Claims?.();
-      if (okxClaims) {
-        if (okxClaims.degradedReason !== null) {
-          out.push({ venue: 'okx', accountKey: '*' });
-        } else if (okxClaims.accountClaims && okxClaims.accountClaims.length > 0) {
-          const seenOkxKeys = new Set<string>();
-          for (const claim of okxClaims.accountClaims) {
-            const uid = claim.uid.trim();
-            if (!uid) continue;
-            const accKey = normalizeL205AccountKey('okx', `okx:${uid}`);
-            if (seenOkxKeys.has(accKey)) continue;
-            seenOkxKeys.add(accKey);
-            out.push({ venue: 'okx', accountKey: accKey });
-          }
-          if (seenOkxKeys.size === 0 && okxClaims.uid) {
-            out.push({ venue: 'okx', accountKey: normalizeL205AccountKey('okx', `okx:${okxClaims.uid}`) });
-          }
-        } else if (okxClaims.uid) {
-          out.push({ venue: 'okx', accountKey: normalizeL205AccountKey('okx', `okx:${okxClaims.uid}`) });
+      if (exdiv.bitgetKoruDegradedReason) {
+        pushUnique('bitget', '*');
+        pushUnique('binance', '*');
+        pushUnique('okx', '*');
+      } else {
+        for (const claim of exdiv.bitgetKoruL205Claims?.() ?? []) {
+          const uid = claim.uid.trim();
+          if (!uid) continue;
+          pushUnique(claim.venue, normalizeL205AccountKey(claim.venue, `${claim.venue}:${uid}`));
         }
       }
       return out;
@@ -614,18 +615,24 @@ export function wireL205Arbiter(sources: L205WiringSources, options: L205Arbiter
       if (!exdiv) return { status: 'ok', claims: [] };
       const oilBin = sources.oilBinanceBinding();
       const oilBinKey = oilBin ? accountKey(oilBin) : '*';
-      const okxClaims = exdiv.okxL205Claims?.();
       const claims: L205Claim[] = [];
       const degradedErrors: string[] = [];
       const affectedAccounts: L205AffectedAccount[] = [];
+      const seenAffected = new Set<string>();
+      const pushAffected = (venue: string, accKey: string): void => {
+        const dedup = `${venue}|${accKey}`;
+        if (seenAffected.has(dedup)) return;
+        seenAffected.add(dedup);
+        affectedAccounts.push({ venue, accountKey: accKey });
+      };
 
       if (exdiv.degradedReason !== null) {
         degradedErrors.push(`除息套利状态库不可用（fail-closed）：${exdiv.degradedReason}`);
-        affectedAccounts.push(
-          exdiv.usesOilBinance()
-            ? { venue: 'binance', accountKey: oilBinKey }
-            : { venue: 'hl-xyz', accountKey: '*' },
-        );
+        if (exdiv.usesOilBinance()) {
+          pushAffected('binance', oilBinKey);
+        } else {
+          pushAffected('hl-xyz', '*');
+        }
       } else if (exdiv.usesOilBinance()) {
         for (const sym of exdiv.busySymbols()) {
           claims.push({
@@ -638,41 +645,33 @@ export function wireL205Arbiter(sources: L205WiringSources, options: L205Arbiter
         }
       }
 
-      if (okxClaims) {
-        if (okxClaims.degradedReason !== null) {
-          degradedErrors.push(`除息套利 OKX 原生状态库不可用（fail-closed）：${okxClaims.degradedReason}`);
-          // 状态库不可读时无法确认原配置来源，按 okx 通配保护共享 OKX 账户且不波及非 OKX 场所
-          affectedAccounts.push({ venue: 'okx', accountKey: '*' });
-        } else if (okxClaims.accountClaims && okxClaims.accountClaims.length > 0) {
-          const seenClaimKeys = new Set<string>();
-          for (const claim of okxClaims.accountClaims) {
-            const uid = claim.uid.trim();
-            if (!uid || claim.busySymbols.length === 0) continue;
-            const okxAccKey = normalizeL205AccountKey('okx', `okx:${uid}`);
-            for (const sym of claim.busySymbols) {
-              const dedupKey = `${okxAccKey}|${normalizeL205Symbol(sym, 'okx')}`;
-              if (seenClaimKeys.has(dedupKey)) continue;
-              seenClaimKeys.add(dedupKey);
-              claims.push({
-                venue: 'okx',
-                accountKey: okxAccKey,
-                symbol: sym,
-                kind: 'position',
-                reason: `${normalizeL205Symbol(sym, 'okx')} 正在「除息套利（OKX 原生）」中使用同一 OKX 账户持仓或未决任务（L205 隔离）`,
-              });
-            }
-          }
-        } else if (okxClaims.uid && okxClaims.busySymbols.length > 0) {
-          const okxAccKey = normalizeL205AccountKey('okx', `okx:${okxClaims.uid}`);
-          for (const sym of okxClaims.busySymbols) {
-            claims.push({
-              venue: 'okx',
-              accountKey: okxAccKey,
-              symbol: sym,
-              kind: 'position',
-              reason: `${normalizeL205Symbol(sym, 'okx')} 正在「除息套利（OKX 原生）」中使用同一 OKX 账户持仓或未决任务（L205 隔离）`,
-            });
-          }
+      if (exdiv.bitgetKoruDegradedReason) {
+        degradedErrors.push(`除息套利 Bitget 50× 四腿状态库不可用（fail-closed）：${exdiv.bitgetKoruDegradedReason}`);
+        // 状态库不可读时无法确认原配置来源，按 bitget/binance/okx 通配保护共享账户且不波及其他场所
+        pushAffected('bitget', '*');
+        pushAffected('binance', '*');
+        pushAffected('okx', '*');
+      }
+      const seenClaimKeys = new Set<string>();
+      for (const claim of exdiv.bitgetKoruL205Claims?.() ?? []) {
+        const uid = claim.uid.trim();
+        if (!uid) continue;
+        const accKey = normalizeL205AccountKey(claim.venue, `${claim.venue}:${uid}`);
+        const syms = claim.symbols.length > 0
+          ? claim.symbols
+          : (claim.inFlight || claim.attention || claim.owning ? ['*'] : []);
+        for (const sym of syms) {
+          const normSym = normalizeL205Symbol(sym, claim.venue);
+          const dedupKey = `${claim.venue}|${accKey}|${normSym}`;
+          if (seenClaimKeys.has(dedupKey)) continue;
+          seenClaimKeys.add(dedupKey);
+          claims.push({
+            venue: claim.venue,
+            accountKey: accKey,
+            symbol: sym,
+            kind: claim.inFlight ? 'inflight' : 'position',
+            reason: `${normSym} 正在「除息套利（Bitget 50× 四腿）」中使用同一 ${claim.venue} 账户持仓或未决任务（L205 隔离）`,
+          });
         }
       }
 
@@ -983,45 +982,42 @@ export function wireL205Arbiter(sources: L205WiringSources, options: L205Arbiter
     }
   };
 
-  const exdivOkxConflictCheck = (
-    uid: string,
-    symbols: readonly OkxKoruSymbol[],
-    action: 'open' | 'close' | 'rebalance' | 'repair' = 'open',
-  ): string[] => {
-    const okxAcc = normalizeL205AccountKey('okx', uid || '*');
-    const arbiterAction: 'open' | 'close' = action === 'close' ? 'close' : 'open';
+  const exdivBitgetKoruConflictCheck = (params: {
+    venue: 'bitget' | 'binance' | 'okx';
+    uid: string;
+    symbols: string[];
+  }): { blocked: boolean; reason?: string } => {
+    const acc = normalizeL205AccountKey(params.venue, params.uid || '*');
     const conflicts: string[] = [];
-    for (const sym of symbols) {
-      const check = arbiter.checkSymbolConflict('exdiv-arb', 'okx', okxAcc, sym, { action: arbiterAction });
+    for (const sym of params.symbols) {
+      const check = arbiter.checkSymbolConflict('exdiv-arb', params.venue, acc, sym, { action: 'open' });
       if (!check.ok && check.reason) {
         conflicts.push(check.reason);
       }
     }
-    return [...new Set(conflicts)];
+    const unique = [...new Set(conflicts)];
+    return unique.length > 0 ? { blocked: true, reason: unique.join('；') } : { blocked: false };
   };
 
-  const exdivOkxQuotaCheck = (input: OkxKoruL205QuotaCheck): (() => void) | void => {
-    if ((input.action !== 'open' && input.action !== 'rebalance_add')
-      || !Number.isFinite(input.additionalNotionalUsd)
-      || input.additionalNotionalUsd <= 0) {
-      return;
+  const exdivBitgetKoruQuotaCheck = (params: {
+    venue: 'bitget' | 'binance' | 'okx';
+    uid: string;
+    symbol: string;
+    notionalUsd: string;
+  }): { blocked: boolean; reason?: string } => {
+    const notional = Number(params.notionalUsd);
+    if (!Number.isFinite(notional) || notional <= 0) {
+      const health = arbiter.checkStoreHealth();
+      return health.ok ? { blocked: false } : { blocked: true, reason: health.reason };
     }
-    const okxAcc = normalizeL205AccountKey('okx', input.accountKey || '*');
-    const res = arbiter.reserveOrderQuota({
+    const acc = normalizeL205AccountKey(params.venue, params.uid || '*');
+    const check = arbiter.checkQuotaAvailable({
       module: 'exdiv-arb',
-      moduleNotionalUsd: input.additionalNotionalUsd,
-      legs: [{
-        venue: 'okx',
-        accountKey: okxAcc,
-        symbol: input.symbol,
-        notionalUsd: input.additionalNotionalUsd,
-      }],
-      reason: input.action === 'rebalance_add' ? '除息套利 OKX 原生收盘加仓' : '除息套利 OKX 原生实盘开仓',
+      venue: params.venue,
+      accountKey: acc,
+      notionalUsd: notional,
     });
-    if (!res.ok) {
-      throw new ContractError(res.code === 'l205_store_unavailable' ? 503 : 409, res.code, res.reason);
-    }
-    return () => { arbiter.releaseQuota(res.reservationId); };
+    return check.ok ? { blocked: false } : { blocked: true, reason: check.reason };
   };
 
   const crossExCheck = (input: CrossExL205CheckInput): (() => void) | void => {
@@ -1130,8 +1126,8 @@ export function wireL205Arbiter(sources: L205WiringSources, options: L205Arbiter
     apyxPeerBusySymbols,
     exdivExternalOilConflicts,
     exdivQuotaCheck,
-    exdivOkxConflictCheck,
-    exdivOkxQuotaCheck,
+    exdivBitgetKoruConflictCheck,
+    exdivBitgetKoruQuotaCheck,
     crossExCheck,
     optionsCheck,
     fundingBookCheck,

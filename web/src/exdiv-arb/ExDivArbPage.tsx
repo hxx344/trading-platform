@@ -7,7 +7,7 @@ import { CalendarClock, RefreshCw, ShieldAlert } from 'lucide-react';
 import { DomainTradeRecovery } from '../DomainTradeRecovery.tsx';
 import { EXDIV_TABS, type ExDivTab } from './exdiv-arb-form.ts';
 import { ExDivDeskTab } from './ExDivDeskTab.tsx';
-import { ExDivOkxKoruTab } from './ExDivOkxKoruTab.tsx';
+import { ExDivBitgetKoruTab } from './ExDivBitgetKoruTab.tsx';
 import { ExDivOpportunitiesTab } from './ExDivOpportunitiesTab.tsx';
 import { ExDivPositionsTab } from './ExDivPositionsTab.tsx';
 import { ExDivSettingsTab } from './ExDivSettingsTab.tsx';
@@ -15,7 +15,7 @@ import { modeLabel } from './shared.tsx';
 import { useExDivArb } from './use-exdiv-arb.ts';
 import { Callout, StatePanel } from '../StateViews.tsx';
 
-function ExDivLegacyWorkspace({ tab, onExpired }: { tab: Exclude<ExDivTab, 'okx-koru'>; onExpired: () => void }) {
+function ExDivLegacyWorkspace({ tab, onExpired }: { tab: Exclude<ExDivTab, 'bitget-koru'>; onExpired: () => void }) {
   const vm = useExDivArb(tab, onExpired);
   const { state, status, error, refresh, pollBlocked, banner, busyKey, busy } = vm;
 
@@ -209,7 +209,7 @@ function ExDivLegacyWorkspace({ tab, onExpired }: { tab: Exclude<ExDivTab, 'okx-
 }
 
 export function ExDivArbPage({ tab, onExpired }: { tab: ExDivTab; onExpired: () => void }) {
-  if (tab === 'okx-koru') {
+  if (tab === 'bitget-koru') {
     return (
       <div className="exdiv-page">
         <header className="exdiv-header panel">
@@ -217,11 +217,12 @@ export function ExDivArbPage({ tab, onExpired }: { tab: ExDivTab; onExpired: () 
             <div>
               <h1 className="exdiv-title"><CalendarClock size={18} aria-hidden="true" /> 除息套利</h1>
               <p className="muted">
-                OKX 原生全仓 3× EWY Maker + 1× KORU Taker 独立工作台，独立账本与 L205 风控隔离，不经 Gate CrossEx。
+                Bitget 50× 多 KORU + 空海力士保证金护盾，对手所（Binance 单号 / OKX 池）空 KORU + 多海力士等股对冲，独立账本与 L205 隔离。
               </p>
             </div>
             <div className="exdiv-header-actions">
-              <span className="exdiv-pill ok">OKX 原生全仓 1:3</span>
+              <span className="exdiv-pill ok">Bitget 50× 四腿</span>
+              <span className="exdiv-pill danger">禁止做反：Bitget 仅允许多 KORU</span>
             </div>
           </div>
           <nav className="exdiv-tabs" aria-label="除息套利子页签">
@@ -237,7 +238,7 @@ export function ExDivArbPage({ tab, onExpired }: { tab: ExDivTab; onExpired: () 
             ))}
           </nav>
         </header>
-        <ExDivOkxKoruTab onExpired={onExpired} />
+        <ExDivBitgetKoruTab onExpired={onExpired} />
       </div>
     );
   }

@@ -1,6 +1,6 @@
 // 除息套利服务生命周期管理器（docs/exdiv-arb.md）。
-// 常驻挂载，不依赖 config.json 配置；独立 SQLite（exdiv-arb.sqlite 与 exdiv-okx-koru.sqlite）与 600 权限凭据文件，
-// 暴露 L205 隔离接口（usesOilBinance / busySymbols / oilSwitchBlockers / hlSignerAddresses / okxL205Claims）供主服务双向互锁。
+// 常驻挂载，不依赖 config.json 配置；独立 SQLite（exdiv-arb.sqlite 与 exdiv-bitget-koru.sqlite）与 600 权限凭据文件，
+// 暴露 L205 隔离接口（usesOilBinance / usesOilOkx / busySymbols / oilSwitchBlockers / hlSignerAddresses / bitgetKoruL205Claims）供主服务双向互锁。
 import { ContractError, type AccountBinding } from '../contracts.ts';
 import { isZero } from '../decimal.ts';
 import type { RunContext } from '../executor-module.ts';
@@ -11,14 +11,13 @@ import { createExDivAccounts } from '../exdiv-arb/accounts.ts';
 import { createExDivEngine, type ExDivBinanceAdapter, type ExDivEngine, type ExDivL205QuotaCheck } from '../exdiv-arb/executor.ts';
 import { createHlXyzClient } from '../exdiv-arb/hl-xyz-client.ts';
 import { createExDivMarketFeed } from '../exdiv-arb/market-feed.ts';
-import { createOkxKoruEngine } from '../exdiv-arb/okx-koru/engine.ts';
-import { openOkxKoruStore, type OkxKoruStore } from '../exdiv-arb/okx-koru/store.ts';
+import { createBitgetKoruEngine } from '../exdiv-arb/bitget-koru/engine.ts';
+import { openBitgetKoruStore, type BitgetKoruStore } from '../exdiv-arb/bitget-koru/store.ts';
 import type {
-  OkxKoruEngine,
-  OkxKoruEngineOptions,
-  OkxKoruL205ClaimSnapshot,
-  OkxKoruNativeAccountSnapshot,
-} from '../exdiv-arb/okx-koru/types.ts';
+  BitgetKoruEngine,
+  BitgetKoruEngineOptions,
+  BitgetKoruL205Claim,
+} from '../exdiv-arb/bitget-koru/types.ts';
 import { createExDivScheduler } from '../exdiv-arb/scheduler.ts';
 import { openExDivStore, type ExDivStore } from '../exdiv-arb/store.ts';
 import { sanitizeErrorText } from '../exdiv-arb/types.ts';
@@ -35,24 +34,26 @@ export interface ExDivArbServiceOptions {
   binanceAdapter?: ExDivBinanceAdapter;
   now?: () => number;
   intervalMs?: number;
-  okxKoruIntervalMs?: number;
+  bitgetKoruIntervalMs?: number;
   otherWallets?: () => readonly string[];
   externalOilConflicts?: (symbols: readonly string[], action?: 'open' | 'close') => string[];
   /** 平台级 L205 跨策略名义配额仲裁（仅拦截实盘开仓，平仓豁免）。 */
   checkL205Quota?: (input: ExDivL205QuotaCheck) => (() => void) | void;
   /** 是否在复用 oil Binance 实盘开仓前执行远端 Binance 持仓与挂单 L205 检查（默认 true；离线预览可设 false）。 */
   checkRemoteBinanceL205?: boolean;
-  /** OKX 原生 1:3 Maker-Taker 子引擎接线（全部可选，旧单测零改动兼容）。 */
-  okxBaseUrl?: string;
-  okxFetchImpl?: FetchLike;
+  /** Bitget 50× 四腿 + 海力士护盾子引擎接线（全部可选，旧单测零改动兼容）。 */
+  bitgetKoruFetchImpl?: FetchLike;
   assertWriter?: () => void;
-  nativeOkxAccount?: () => OkxKoruNativeAccountSnapshot | null;
+  nativeBitget?: BitgetKoruEngineOptions['nativeBitget'];
+  nativeBinance?: BitgetKoruEngineOptions['nativeBinance'];
+  oilBinance?: BitgetKoruEngineOptions['oilBinance'];
+  nativeOkx?: BitgetKoruEngineOptions['nativeOkx'];
+  oilOkx?: BitgetKoruEngineOptions['oilOkx'];
   oilOkxBinding?: AccountBinding;
   oilOkxCredentials?: LiveCredentials;
-  checkOkxL205Conflict?: OkxKoruEngineOptions['checkOkxL205Conflict'];
-  checkOkxL205Quota?: OkxKoruEngineOptions['checkL205Quota'];
-  acquireOkxUidLock?: OkxKoruEngineOptions['acquireUidLock'];
-  acquireOkxUidLocks?: OkxKoruEngineOptions['acquireUidLocks'];
+  readAssetReadOnlyKeys?: BitgetKoruEngineOptions['readAssetReadOnlyKeys'];
+  checkBitgetKoruL205Conflict?: BitgetKoruEngineOptions['checkL205Conflict'];
+  checkBitgetKoruL205Quota?: BitgetKoruEngineOptions['checkL205Quota'];
   notify?: (category: 'exdiv-arb-fault' | 'exdiv-arb-progress', text: string) => void;
   /** 可选按稳定 deliveryKey 幂等入队（对接 Feishu notifier.notifyOnce，用于跨库两阶段可靠告警交接）。 */
   notifyOnce?: (deliveryKey: string, category: 'exdiv-arb-fault' | 'exdiv-arb-progress', text: string) => boolean | void;
@@ -62,16 +63,17 @@ export interface ExDivArbServiceOptions {
 export interface ExDivArbManager {
   readonly engine: ExDivEngine | undefined;
   readonly degradedReason: string | null;
-  readonly okxKoru: OkxKoruEngine | undefined;
-  readonly okxKoruDegradedReason: string | null;
+  readonly bitgetKoru: BitgetKoruEngine | undefined;
+  readonly bitgetKoruDegradedReason: string | null;
   loop(ctx: RunContext): Promise<void>;
   beginStop(): void;
   drain(): Promise<void>;
   usesOilBinance(): boolean;
+  usesOilOkx(): boolean;
   busySymbols(): ReadonlySet<string>;
   oilSwitchBlockers(): string[];
   hlSignerAddresses(): string[];
-  okxL205Claims(): OkxKoruL205ClaimSnapshot;
+  bitgetKoruL205Claims(): BitgetKoruL205Claim[];
 }
 
 export function openExDivArb(options: ExDivArbServiceOptions): ExDivArbManager {
@@ -197,28 +199,48 @@ export function openExDivArb(options: ExDivArbServiceOptions): ExDivArbManager {
     engineRef = engine;
   }
 
-  // 独立打开 OKX 原生 1:3 Maker-Taker 状态库与子引擎：异常时仅降级 OKX 子模块，绝不拖垮主除息套利或主服务
-  let okxKoruStore: OkxKoruStore | null = null;
-  let okxKoru: OkxKoruEngine | undefined;
-  let okxKoruDegradedReason: string | null = null;
+  // 独立打开 Bitget 50× 四腿 + 海力士保证金护盾状态库与子引擎：异常时仅降级子模块，绝不拖垮主除息套利或主服务
+  const oilBinanceLoader: BitgetKoruEngineOptions['oilBinance'] = options.oilBinance !== undefined
+    ? options.oilBinance
+    : (options.oilBinanceBinding && options.oilBinanceCredentials
+      ? {
+          load: () => ({
+            apiKey: options.oilBinanceCredentials!.apiKey,
+            apiSecret: options.oilBinanceCredentials!.apiSecret,
+            uid: options.oilBinanceBinding!.accountId,
+            accountType: options.oilBinanceBinding!.accountMode === 'portfolio-margin' ? 'portfolio-margin' : 'standard',
+            label: '主服务托管 Binance',
+          }),
+        }
+      : null);
+  const oilOkxLoader: BitgetKoruEngineOptions['oilOkx'] = options.oilOkx !== undefined
+    ? options.oilOkx
+    : (options.oilOkxBinding && options.oilOkxCredentials?.passphrase
+      ? {
+          load: () => ({
+            apiKey: options.oilOkxCredentials!.apiKey,
+            apiSecret: options.oilOkxCredentials!.apiSecret,
+            passphrase: options.oilOkxCredentials!.passphrase!,
+            uid: options.oilOkxBinding!.accountId,
+            label: '主服务托管 OKX',
+          }),
+        }
+      : null);
+
+  let bitgetKoruStore: BitgetKoruStore | null = null;
+  let bitgetKoru: BitgetKoruEngine | undefined;
+  let bitgetKoruDegradedReason: string | null = null;
   try {
-    okxKoruStore = openOkxKoruStore(options.dataDir, now, options.assertWriter);
-    const okxFetch = options.okxFetchImpl ?? options.fetchImpl;
-    okxKoru = createOkxKoruEngine({
+    bitgetKoruStore = openBitgetKoruStore(options.dataDir, now, options.assertWriter);
+    const bitgetKoruFetch = options.bitgetKoruFetchImpl ?? options.fetchImpl;
+    bitgetKoru = createBitgetKoruEngine({
       dataDir: options.dataDir,
-      store: okxKoruStore,
-      ...(options.okxBaseUrl ? { okxBaseUrl: options.okxBaseUrl } : {}),
-      ...(okxFetch ? { fetchImpl: okxFetch } : {}),
+      store: bitgetKoruStore,
       now,
+      ...(bitgetKoruFetch ? { fetch: bitgetKoruFetch as typeof fetch } : {}),
       ...(options.assertWriter ? { assertWriter: options.assertWriter } : {}),
-      ...(options.nativeOkxAccount ? { nativeOkxAccount: options.nativeOkxAccount } : {}),
-      ...(options.oilOkxBinding ? { oilOkxBinding: options.oilOkxBinding } : {}),
-      ...(options.oilOkxCredentials ? { oilOkxCredentials: options.oilOkxCredentials } : {}),
-      ...(options.acquireOkxUidLock ? { acquireUidLock: options.acquireOkxUidLock } : {}),
-      ...(options.acquireOkxUidLocks ? { acquireUidLocks: options.acquireOkxUidLocks } : {}),
-      ...(options.checkOkxL205Conflict ? { checkOkxL205Conflict: options.checkOkxL205Conflict } : {}),
-      ...(options.checkOkxL205Quota ? { checkL205Quota: options.checkOkxL205Quota } : {}),
-      getDiscountRealizedPct: () => {
+      notify: (category, text) => safeNotify(category, text),
+      readKoruDiscountPct: () => {
         try {
           const mon = engine?.stateView({ readonly: true }).koruMonitor;
           if (!mon || mon.holdingsStale || !mon.market.quoteFresh) return null;
@@ -227,28 +249,33 @@ export function openExDivArb(options: ExDivArbServiceOptions): ExDivArbManager {
           return null;
         }
       },
-      ...(options.notify ? { notify: options.notify } : {}),
-      ...(options.notifyOnce ? { notifyOnce: options.notifyOnce } : {}),
-      log,
+      nativeBitget: options.nativeBitget ?? null,
+      nativeBinance: options.nativeBinance ?? null,
+      oilBinance: oilBinanceLoader,
+      nativeOkx: options.nativeOkx ?? null,
+      oilOkx: oilOkxLoader,
+      ...(options.readAssetReadOnlyKeys ? { readAssetReadOnlyKeys: options.readAssetReadOnlyKeys } : {}),
+      ...(options.checkBitgetKoruL205Conflict ? { checkL205Conflict: options.checkBitgetKoruL205Conflict } : {}),
+      ...(options.checkBitgetKoruL205Quota ? { checkL205Quota: options.checkBitgetKoruL205Quota } : {}),
     });
   } catch (err) {
-    if (okxKoruStore) {
-      try { okxKoruStore.close(); } catch { /* already closed */ }
-      okxKoruStore = null;
+    if (bitgetKoruStore) {
+      try { bitgetKoruStore.close(); } catch { /* already closed */ }
+      bitgetKoruStore = null;
     }
     const reason = sanitizeErrorText(err);
-    okxKoruDegradedReason = reason;
-    okxKoru = undefined;
-    log(`除息套利 OKX 原生状态库打开失败，子模块以降级模式运行（不影响主除息套利与其他模块）：${reason}`);
-    safeNotify('exdiv-arb-fault', `【除息套利 OKX 原生降级】状态库 exdiv-okx-koru.sqlite 无法打开，OKX 原生子模块已停用写入：${reason}`);
+    bitgetKoruDegradedReason = reason;
+    bitgetKoru = undefined;
+    log(`除息套利 Bitget 50× 四腿状态库打开失败，子模块以降级模式运行（不影响主除息套利与其他模块）：${reason}`);
+    safeNotify('exdiv-arb-fault', `【除息套利 Bitget 四腿降级】状态库 exdiv-bitget-koru.sqlite 无法打开，子模块已停用写入：${reason}`);
   }
 
-  const scheduler = engine || okxKoru
+  const scheduler = engine || bitgetKoru
     ? createExDivScheduler({
         engine,
-        okxKoru,
+        bitgetKoru,
         ...(options.intervalMs !== undefined ? { intervalMs: options.intervalMs } : {}),
-        ...(options.okxKoruIntervalMs !== undefined ? { okxKoruIntervalMs: options.okxKoruIntervalMs } : {}),
+        ...(options.bitgetKoruIntervalMs !== undefined ? { bitgetKoruIntervalMs: options.bitgetKoruIntervalMs } : {}),
         log,
       })
     : null;
@@ -257,28 +284,30 @@ export function openExDivArb(options: ExDivArbServiceOptions): ExDivArbManager {
   let loopDone: Promise<void> | null = null;
   let closed = false;
 
-  const okxL205Claims = (): OkxKoruL205ClaimSnapshot => {
-    if (okxKoru) return okxKoru.l205Claims();
-    const nativeSnap = options.nativeOkxAccount?.() ?? null;
-    const usesNative = Boolean(nativeSnap);
-    const usesOil = Boolean(options.oilOkxBinding);
-    return {
-      degradedReason: okxKoruDegradedReason ?? '除息套利 OKX 原生子模块未就绪',
-      uid: options.oilOkxBinding?.accountId ?? nativeSnap?.uid ?? null,
-      accountSource: usesOil ? 'oil' : usesNative ? 'native' : null,
-      busySymbols: [],
-      hasActivePositionOrJob: false,
-      usesNativeOkxAccount: usesNative,
-      usesOilOkxAccount: usesOil,
-      accountClaims: [],
-    };
+  const bitgetKoruL205Claims = (): BitgetKoruL205Claim[] => {
+    if (bitgetKoru) return bitgetKoru.l205Claims();
+    if (bitgetKoruDegradedReason !== null) {
+      const degradedClaims: BitgetKoruL205Claim[] = [];
+      const oilBin = oilBinanceLoader?.load() ?? null;
+      const nativeBin = options.nativeBinance?.load() ?? null;
+      const oilOkxSnap = oilOkxLoader?.load() ?? null;
+      const nativeOkxSnap = options.nativeOkx?.load() ?? null;
+      const nativeBgSnap = options.nativeBitget?.load() ?? null;
+      if (nativeBgSnap) degradedClaims.push({ venue: 'bitget', uid: nativeBgSnap.uid ?? '*', accountSource: 'native', symbols: ['*'], inFlight: false, attention: true, owning: true, qtyBySymbol: {} });
+      if (oilBin) degradedClaims.push({ venue: 'binance', uid: oilBin.uid ?? '*', accountSource: 'oil', symbols: ['*'], inFlight: false, attention: true, owning: true, qtyBySymbol: {} });
+      if (nativeBin) degradedClaims.push({ venue: 'binance', uid: nativeBin.uid ?? '*', accountSource: 'native', symbols: ['*'], inFlight: false, attention: true, owning: true, qtyBySymbol: {} });
+      if (oilOkxSnap) degradedClaims.push({ venue: 'okx', uid: oilOkxSnap.uid ?? '*', accountSource: 'oil', symbols: ['*'], inFlight: false, attention: true, owning: true, qtyBySymbol: {} });
+      if (nativeOkxSnap) degradedClaims.push({ venue: 'okx', uid: nativeOkxSnap.uid ?? '*', accountSource: 'native', symbols: ['*'], inFlight: false, attention: true, owning: true, qtyBySymbol: {} });
+      return degradedClaims;
+    }
+    return [];
   };
 
   return {
     engine,
     degradedReason,
-    okxKoru,
-    okxKoruDegradedReason,
+    bitgetKoru,
+    bitgetKoruDegradedReason,
     loop(ctx: RunContext): Promise<void> {
       if (!scheduler) return Promise.resolve();
       const ctrl = new AbortController();
@@ -292,22 +321,21 @@ export function openExDivArb(options: ExDivArbServiceOptions): ExDivArbManager {
     },
     beginStop() {
       stopCtrl?.abort();
-      okxKoru?.beginStop();
+      bitgetKoru?.beginStop();
     },
     async drain() {
       stopCtrl?.abort();
-      okxKoru?.beginStop();
+      bitgetKoru?.beginStop();
       if (loopDone) {
         await Promise.race([
           loopDone.catch(() => {}),
           new Promise(resolve => setTimeout(resolve, 3_000).unref()),
         ]);
       }
-      // 首腿已发出的双腿执行不跟随停机信号（executor.ts / okx-koru/engine.ts 的 SETTLE_TIMEOUT_MS）：
-      // 并行等两个引擎收敛再关库，否则对冲腿的回报落不了盘。等不到就交给下次启动的恢复转人工，时限留在 systemd 的 30 秒之内。
+      // 首腿已发出的执行不跟随停机信号：并行等两个引擎收敛再关库，否则对冲腿的回报落不了盘。等不到就交给下次启动的恢复转人工，时限留在 systemd 的 30 秒之内。
       const pendingSettles: Promise<void>[] = [];
       if (engine) pendingSettles.push(engine.settled().catch(() => {}));
-      if (okxKoru) pendingSettles.push(okxKoru.settled().catch(() => {}));
+      if (bitgetKoru) pendingSettles.push(bitgetKoru.settled().catch(() => {}));
       if (pendingSettles.length > 0) {
         await Promise.race([
           Promise.all(pendingSettles),
@@ -319,15 +347,17 @@ export function openExDivArb(options: ExDivArbServiceOptions): ExDivArbManager {
         if (store) {
           try { store.close(); } catch { /* already closed */ }
         }
-        if (okxKoru) {
-          try { okxKoru.close(); } catch { /* already closed */ }
+        if (bitgetKoru) {
+          try { bitgetKoru.close(); } catch { /* already closed */ }
         }
-        if (okxKoruStore) {
-          try { okxKoruStore.close(); } catch { /* already closed */ }
+        if (bitgetKoruStore) {
+          try { bitgetKoruStore.close(); } catch { /* already closed */ }
         }
       }
     },
-    usesOilBinance: () => (engine ? engine.usesOilBinance() : Boolean(options.oilBinanceBinding)),
+    usesOilBinance: () => (engine ? engine.usesOilBinance() : Boolean(options.oilBinanceBinding))
+      || (bitgetKoru ? bitgetKoru.usesOilBinance() : (bitgetKoruDegradedReason !== null && Boolean(oilBinanceLoader?.load()))),
+    usesOilOkx: () => (bitgetKoru ? bitgetKoru.usesOilOkx() : (bitgetKoruDegradedReason !== null && Boolean(oilOkxLoader?.load()))),
     busySymbols: () => (engine ? engine.busyBinanceSymbols() : new Set<string>()),
     oilSwitchBlockers(): string[] {
       const blockers: string[] = [];
@@ -336,23 +366,27 @@ export function openExDivArb(options: ExDivArbServiceOptions): ExDivArbManager {
       } else if (degradedReason !== null && options.oilBinanceBinding) {
         blockers.push(`除息套利状态库不可用（${degradedReason}），暂无法确认是否占用主服务 Binance`);
       }
-      if (okxKoru) {
-        const claims = okxKoru.l205Claims();
-        const accountClaims = claims.accountClaims;
-        const oilBusy = accountClaims && accountClaims.length > 0
-          ? accountClaims.some(claim => claim.accountSource === 'oil' && (claim.hasActivePositionOrJob || claim.attention))
-          : (claims.usesOilOkxAccount && claims.hasActivePositionOrJob);
-        if (oilBusy) {
-          blockers.push('除息套利（OKX 原生）正在使用主服务托管 OKX 账户且存在持仓或未结束任务，请先平仓或核清');
-        } else if (claims.degradedReason !== null && claims.usesOilOkxAccount) {
-          blockers.push(`除息套利 OKX 原生状态库不可用（${claims.degradedReason}），暂无法确认是否占用主服务 OKX`);
+      if (bitgetKoru) {
+        const claims = bitgetKoru.l205Claims();
+        const oilBinanceBusy = claims.some(claim => claim.venue === 'binance' && claim.accountSource === 'oil' && (claim.inFlight || claim.attention || claim.owning));
+        const oilOkxBusy = claims.some(claim => claim.venue === 'okx' && claim.accountSource === 'oil' && (claim.inFlight || claim.attention || claim.owning));
+        if (oilBinanceBusy) {
+          blockers.push('除息套利（Bitget 50× 四腿）正在使用主服务托管 Binance 账户且存在持仓或未结束任务，请先平仓或核清');
         }
-      } else if (okxKoruDegradedReason !== null && options.oilOkxBinding) {
-        blockers.push(`除息套利 OKX 原生状态库不可用（${okxKoruDegradedReason}），暂无法确认是否占用主服务 OKX`);
+        if (oilOkxBusy) {
+          blockers.push('除息套利（Bitget 50× 四腿）正在使用主服务托管 OKX 账户且存在持仓或未结束任务，请先平仓或核清');
+        }
+      } else if (bitgetKoruDegradedReason !== null) {
+        if (oilBinanceLoader?.load()) {
+          blockers.push(`除息套利 Bitget 四腿状态库不可用（${bitgetKoruDegradedReason}），暂无法确认是否占用主服务 Binance`);
+        }
+        if (oilOkxLoader?.load()) {
+          blockers.push(`除息套利 Bitget 四腿状态库不可用（${bitgetKoruDegradedReason}），暂无法确认是否占用主服务 OKX`);
+        }
       }
       return blockers;
     },
     hlSignerAddresses: () => (accounts ? accounts.hlSignerAddresses() : []),
-    okxL205Claims,
+    bitgetKoruL205Claims,
   };
 }

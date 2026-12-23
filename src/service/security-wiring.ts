@@ -34,7 +34,7 @@ const DYNAMIC_CREDENTIAL_FILES: readonly { file: string; id: string; kind: 'api_
   { file: 'rh-lighter-account.json', id: 'file:rh-lighter-account.json', kind: 'api_key', label: 'Lighter RH 交易凭据' },
   { file: 'exdiv-binance-account.json', id: 'file:exdiv-binance-account.json', kind: 'api_key', label: '除息套利独立 Binance API Key' },
   { file: 'exdiv-hl-account.json', id: 'file:exdiv-hl-account.json', kind: 'hot_wallet', label: '除息套利 Hyperliquid XYZ Agent 签名钱包' },
-  { file: 'exdiv-okx-account.json', id: 'file:exdiv-okx-account.json', kind: 'api_key', label: '除息套利 OKX 原生凭据池 API Keys' },
+  { file: 'exdiv-bitget-koru-accounts.json', id: 'file:exdiv-bitget-koru-accounts.json', kind: 'api_key', label: '除息套利 Bitget 50× 四腿凭据池 API Keys' },
 ];
 
 function safeMtimeMs(filePath: string | undefined, fallback: number): number {

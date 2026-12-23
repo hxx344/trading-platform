@@ -1,0 +1,1582 @@
+// 三所薄私有交易适配器（Bitget / Binance / OKX）。
+// 复用 src/live/{bitget-signing,bitget-account,permissions,http,values}.ts 与 src/vendor/{binance,okx}.mjs，
+// 不修改任何共享连接器。严控白名单合约映射（避免 bitgetSymbolOf 排除 SKHY/SKHYNIX）。
+// 统一错误分类：not-sent / rejected / uncertain / read-failed；严格脱敏 API Key / Secret / Passphrase。
+import { cmp, isZero, sub } from '../../decimal.ts';
+import { BITGET_DENIED_CODES, BITGET_USER_ID } from '../../live/bitget-account.ts';
+import { BITGET_HOST, BITGET_PRODUCT_TYPE, bitgetHeaders, bitgetQuery, type BitgetCredentials } from '../../live/bitget-signing.ts';
+import { exchange, isRecord, type FetchLike, type HttpReply } from '../../live/http.ts';
+import { OKX_DENIED_CODES, OKX_USER_ID } from '../../live/okx-account.ts';
+import {
+  binanceIpProblem,
+  binancePermissionProblem,
+  bitgetIpProblem,
+  okxAccountProblem,
+  okxIpProblem,
+  okxPermissionProblem,
+} from '../../live/permissions.ts';
+import {
+  ShapeError,
+  amount,
+  cashAmount,
+  checkedOrderId,
+  createPageCursorGuard,
+  describe,
+  identifier,
+  isBitgetWriteRefusal,
+  isPlainCodeMsgRefusal,
+  list,
+  millis,
+  optionalCash,
+  optionalMillis,
+  optionalPrice,
+  record,
+  validCredentials,
+  validPassphrase,
+  type LiveCredentials,
+} from '../../live/values.ts';
+import { binanceSignedQuery } from '../../vendor/binance.mjs';
+import { okxAuthHeaders } from '../../vendor/okx.mjs';
+import { sanitizeErrorText } from '../types.ts';
+import { assertAllowedDirection } from './pricing.ts';
+import {
+  ALL_SYMBOLS,
+  BitgetKoruError,
+  OKX_INST_ID_BY_SYMBOL,
+  SYMBOL_BY_OKX_INST_ID,
+  VERIFIED_FALLBACK_TIERS,
+  type BinanceAccountMode,
+  type BitgetKoruOrderFill,
+  type BitgetKoruSymbol,
+  type BitgetKoruVenue,
+  type ClientErrorKind,
+  type LeverageTier,
+  type OkxPosMode,
+  type TierSource,
+} from './types.ts';
+
+const TARGET_SYMBOLS = new Set<string>(ALL_SYMBOLS);
+const TARGET_OKX_INST_IDS = new Set<string>(Object.values(OKX_INST_ID_BY_SYMBOL));
+const OKX_ALGO_TYPES = ['conditional', 'oco', 'trigger', 'move_order_stop', 'iceberg', 'twap', 'chase'] as const;
+const BITGET_PLAN_TYPES = ['normal_plan', 'profit_loss', 'track_plan'] as const;
+
+const BITGET_NOT_FOUND = new Set(['40109', '43001']);
+const BITGET_NOTHING_TO_CANCEL = new Set(['22001', '43004']);
+const BITGET_REJECTED = new Set(['40017', '40020', '40304', '40305', '40402', '40762', '40924', '43011', '43012', '45110']);
+const BITGET_POST_ONLY_REJECT = new Set(['40762', '43011', '40020', '40305']);
+const BITGET_TIMESTAMP = new Set(['40005', '40008', '40078']);
+
+const BINANCE_REJECTED = new Set([
+  -1002, -1003, -1008, -1013, -1015, -1020, -1022,
+  -1100, -1101, -1102, -1103, -1104, -1105, -1106, -1111, -1114, -1115, -1116, -1117, -1118, -1119, -1121, -1128, -1130,
+  -2014, -2015, -2017, -2018, -2019, -2022, -2025, -2026, -2027,
+  -4001, -4002, -4003, -4004, -4005, -4013, -4014, -4016, -4023, -4024, -4061, -4164, -5022,
+]);
+
+const OKX_REJECTED = new Set([
+  '50011',
+  '50101', '50103', '50104', '50105', '50106', '50107', '50108', '50109',
+  '50110', '50111', '50113', '50114', '50119', '50120', '50124', '50125', '50138',
+  '51000', '51001', '51004', '51005', '51006', '51007', '51008', '51010',
+  '51015', '51020', '51023', '51119', '51120', '51121', '51122', '51131',
+  '51169', '51201', '51202',
+]);
+
+const PAGE_SIZE = 100;
+const MAX_PAGES = 20;
+const DEFAULT_TIMEOUT_MS = 10_000;
+const RECV_WINDOW = '5000';
+
+export class VenueClientError extends Error {
+  readonly kind: ClientErrorKind;
+  readonly venue: BitgetKoruVenue;
+  readonly code?: string;
+  constructor(venue: BitgetKoruVenue, kind: ClientErrorKind, message: string, code?: string) {
+    super(sanitizeErrorText(message, 280));
+    this.name = 'VenueClientError';
+    this.venue = venue;
+    this.kind = kind;
+    if (code !== undefined) this.code = code;
+  }
+}
+
+export function redactSecrets(
+  text: string,
+  creds?: { apiKey?: string; apiSecret?: string; passphrase?: string },
+): string {
+  let out = sanitizeErrorText(text, 320);
+  if (creds) {
+    for (const val of [creds.apiSecret, creds.passphrase, creds.apiKey]) {
+      if (typeof val === 'string' && val.trim().length >= 4) {
+        out = out.split(val).join('[redacted]');
+      }
+    }
+  }
+  return out;
+}
+
+export interface VerifiedAccountInfo {
+  venue: BitgetKoruVenue;
+  uid: string;
+  mainUid: string | null;
+  posMode: 'one-way' | 'hedge';
+  accountMode: BinanceAccountMode | 'cross';
+  warnings: string[];
+}
+
+export interface RemoteBalanceInfo {
+  equityUsd: number;
+  availableUsd: number;
+  imUsd: number | null;
+  mmUsd: number | null;
+  fetchedAt: number;
+}
+
+export interface RemotePositionInfo {
+  venue: BitgetKoruVenue;
+  symbol: BitgetKoruSymbol;
+  side: 'long' | 'short';
+  marginMode: 'cross' | 'isolated';
+  qty: string;
+  signedQty: string;
+  avgPx: string | null;
+  markPx: string | null;
+  unrealizedPnlUsd: number | null;
+}
+
+export interface RemotePendingOrderInfo {
+  venue: BitgetKoruVenue;
+  symbol: BitgetKoruSymbol;
+  ordId: string;
+  clOrdId: string;
+  side: 'buy' | 'sell';
+  reduceOnly: boolean;
+  orderType: string;
+  tif: string;
+  qty: string;
+  filledQty: string;
+  price: string;
+  isAlgo: boolean;
+}
+
+export interface RemoteOrderDetailInfo {
+  venue: BitgetKoruVenue;
+  symbol: BitgetKoruSymbol;
+  ordId: string;
+  clOrdId: string;
+  side: 'buy' | 'sell';
+  reduceOnly: boolean;
+  orderType: string;
+  tif: string;
+  qty: string;
+  filledQty: string;
+  avgPx: string | null;
+  fee: string;
+  feeCcy: string | null;
+  status: 'working' | 'partially_filled' | 'filled' | 'canceled' | 'expired';
+  terminal: boolean;
+  updatedAt: number;
+}
+
+export interface PlaceOrderInput {
+  symbol: BitgetKoruSymbol;
+  clOrdId: string;
+  side: 'buy' | 'sell';
+  orderType: 'post_only' | 'ioc';
+  price: string;
+  qty: string;
+  reduceOnly: boolean;
+  posMode: 'one-way' | 'hedge';
+}
+
+export type PlaceOrderOutcome =
+  | { kind: 'accepted'; ordId: string; clOrdId: string; ts: number }
+  | { kind: 'rejected'; code: string; message: string; postOnlyRejected: boolean }
+  | { kind: 'not-sent'; message: string }
+  | { kind: 'uncertain'; code?: string; message: string };
+
+export type CancelOrderOutcome =
+  | { kind: 'accepted'; ordId: string; clOrdId: string }
+  | { kind: 'already_closed'; code: string; message: string }
+  | { kind: 'rejected'; code: string; message: string }
+  | { kind: 'not-sent'; message: string }
+  | { kind: 'uncertain'; code?: string; message: string };
+
+export interface VenueTierResult {
+  tiers: LeverageTier[];
+  source: TierSource;
+}
+
+export interface VenueClientOptions {
+  fetchImpl?: FetchLike;
+  now?: () => number;
+  timeoutMs?: number;
+  baseUrl?: string;
+  spotBaseUrl?: string;
+}
+
+export interface VenuePrivateClient {
+  readonly venue: BitgetKoruVenue;
+  verifyCredentials(creds: LiveCredentials, signal: AbortSignal, mode?: BinanceAccountMode): Promise<VerifiedAccountInfo>;
+  readBalance(creds: LiveCredentials, signal: AbortSignal, mode?: BinanceAccountMode): Promise<RemoteBalanceInfo>;
+  readPositions(creds: LiveCredentials, posMode: 'one-way' | 'hedge', signal: AbortSignal, mode?: BinanceAccountMode): Promise<RemotePositionInfo[]>;
+  readPendingOrders(creds: LiveCredentials, signal: AbortSignal, mode?: BinanceAccountMode): Promise<{ orders: RemotePendingOrderInfo[]; algos: RemotePendingOrderInfo[] }>;
+  readTiers(creds: LiveCredentials | null, symbol: BitgetKoruSymbol, signal: AbortSignal): Promise<VenueTierResult>;
+  placeOrder(
+    creds: LiveCredentials,
+    input: PlaceOrderInput,
+    options: { signal: AbortSignal; beforeSend?: () => void; mode?: BinanceAccountMode },
+  ): Promise<PlaceOrderOutcome>;
+  queryOrder(
+    creds: LiveCredentials,
+    params: { symbol: BitgetKoruSymbol; ordId?: string | null; clOrdId?: string | null },
+    signal: AbortSignal,
+    mode?: BinanceAccountMode,
+  ): Promise<RemoteOrderDetailInfo | null>;
+  cancelOrder(
+    creds: LiveCredentials,
+    params: { symbol: BitgetKoruSymbol; ordId?: string | null; clOrdId?: string | null },
+    options: { signal: AbortSignal; beforeSend?: () => void; mode?: BinanceAccountMode },
+  ): Promise<CancelOrderOutcome>;
+  readOrderFills(
+    creds: LiveCredentials,
+    params: { symbol: BitgetKoruSymbol; ordId: string },
+    signal: AbortSignal,
+    mode?: BinanceAccountMode,
+  ): Promise<BitgetKoruOrderFill[]>;
+}
+
+function optionalFiniteNumber(raw: unknown): number | null {
+  if (raw === undefined || raw === null || raw === '') return null;
+  const n = typeof raw === 'number' ? raw : typeof raw === 'string' ? Number(raw.trim()) : NaN;
+  return Number.isFinite(n) ? n : null;
+}
+
+function absDec(raw: string): string {
+  return cmp(raw, '0') < 0 ? sub('0', raw) : raw;
+}
+
+function parseBitgetEnvelope(reply: HttpReply): { code: string | null; msg: string; data: unknown; raw: unknown } {
+  const body = isRecord(reply.data) ? reply.data : null;
+  const code = typeof body?.code === 'string' && /^\d{1,8}$/.test(body.code) ? body.code : null;
+  const msg = typeof body?.msg === 'string' ? body.msg : '';
+  return { code, msg, data: body?.data, raw: reply.data };
+}
+
+/** Bitget 私有客户端（受控白名单 KORUUSDT / SKHYNIXUSDT / SKHYUSDT，支持 post_only 与 ioc）。 */
+export function createBitgetClient(options: VenueClientOptions = {}): VenuePrivateClient {
+  const fetchImpl: FetchLike = options.fetchImpl ?? ((url, init) => fetch(url, init));
+  const now = options.now ?? Date.now;
+  const timeoutMs = options.timeoutMs ?? DEFAULT_TIMEOUT_MS;
+  const baseUrl = (options.baseUrl ?? BITGET_HOST).replace(/\/+$/, '');
+
+  const toCreds = (creds: LiveCredentials): BitgetCredentials => {
+    if (!creds.passphrase) {
+      throw new VenueClientError('bitget', 'not-sent', 'Bitget 缺少 passphrase');
+    }
+    return { apiKey: creds.apiKey, apiSecret: creds.apiSecret, passphrase: creds.passphrase };
+  };
+
+  async function signedGet(creds: LiveCredentials, path: string, params: Record<string, string>, signal: AbortSignal, allowNotFound = false): Promise<unknown> {
+    const key = toCreds(creds);
+    const query = bitgetQuery(params);
+    const ts = String(now());
+    let headers: Record<string, string>;
+    try {
+      headers = bitgetHeaders(key, { timestamp: ts, method: 'GET', requestPath: path, query });
+    } catch (err) {
+      throw new VenueClientError('bitget', 'read-failed', redactSecrets(describe(err), creds));
+    }
+    const url = `${baseUrl}${path}${query ? `?${query}` : ''}`;
+    let reply: HttpReply;
+    try {
+      reply = await exchange(fetchImpl, timeoutMs, { url, method: 'GET', headers, allowUnparsed: true }, { signal });
+    } catch (err) {
+      throw new VenueClientError('bitget', 'read-failed', redactSecrets(describe(err), creds));
+    }
+    const env = parseBitgetEnvelope(reply);
+    if (reply.status === 200 && env.code === '00000') return env.data;
+    if (allowNotFound && env.code && BITGET_NOT_FOUND.has(env.code)) return null;
+    throw new VenueClientError('bitget', 'read-failed', redactSecrets(`Bitget GET ${path} 失败（HTTP ${reply.status}, code=${env.code ?? 'null'} ${env.msg}）`, creds), env.code ?? undefined);
+  }
+
+  async function signedPost(
+    creds: LiveCredentials,
+    path: string,
+    bodyObj: Record<string, string>,
+    callOpts: { signal: AbortSignal; beforeSend?: () => void; clientOid?: string; symbol?: string },
+  ): Promise<{ kind: 'ok'; data: unknown } | { kind: 'rejected'; code: string; message: string } | { kind: 'nothing_to_cancel'; code: string; message: string } | { kind: 'not-sent'; message: string } | { kind: 'uncertain'; code?: string; message: string }> {
+    let key: BitgetCredentials;
+    try { key = toCreds(creds); } catch (err) { return { kind: 'not-sent', message: redactSecrets(describe(err), creds) }; }
+    const body = JSON.stringify(bodyObj);
+    const ts = String(now());
+    let headers: Record<string, string>;
+    try {
+      headers = bitgetHeaders(key, { timestamp: ts, method: 'POST', requestPath: path, body });
+    } catch (err) {
+      return { kind: 'not-sent', message: redactSecrets(describe(err), creds) };
+    }
+    let reply: HttpReply;
+    try {
+      reply = await exchange(
+        fetchImpl,
+        timeoutMs,
+        { url: `${baseUrl}${path}`, method: 'POST', headers, body, allowUnparsed: true },
+        { signal: callOpts.signal, beforeSend: callOpts.beforeSend ?? (() => {}) },
+      );
+    } catch (err) {
+      const msg = redactSecrets(describe(err), creds);
+      const isNotSent = (err as { kind?: string })?.kind === 'not-sent';
+      return isNotSent ? { kind: 'not-sent', message: msg } : { kind: 'uncertain', message: msg };
+    }
+    const env = parseBitgetEnvelope(reply);
+    if (reply.status === 200 && env.code === '00000') return { kind: 'ok', data: env.data };
+    if (reply.status >= 500 || reply.status === 429 || !env.code) {
+      return { kind: 'uncertain', code: env.code ?? undefined, message: redactSecrets(`Bitget POST ${path} 未确认（HTTP ${reply.status}, code=${env.code ?? 'null'} ${env.msg}）`, creds) };
+    }
+    if (BITGET_NOTHING_TO_CANCEL.has(env.code) && isBitgetWriteRefusal(env.raw, { clientOid: callOpts.clientOid, symbol: callOpts.symbol })) {
+      return { kind: 'nothing_to_cancel', code: env.code, message: redactSecrets(env.msg || `code=${env.code}`, creds) };
+    }
+    if ((Object.hasOwn(BITGET_DENIED_CODES, env.code) || BITGET_TIMESTAMP.has(env.code) || BITGET_REJECTED.has(env.code))
+      && isBitgetWriteRefusal(env.raw, { clientOid: callOpts.clientOid, symbol: callOpts.symbol })) {
+      return { kind: 'rejected', code: env.code, message: redactSecrets(`Bitget 拒绝（${env.code}）：${env.msg}`, creds) };
+    }
+    return { kind: 'uncertain', code: env.code, message: redactSecrets(`Bitget 未知应答（${env.code}）：${env.msg}`, creds) };
+  }
+
+  return {
+    venue: 'bitget',
+    async verifyCredentials(creds, signal): Promise<VerifiedAccountInfo> {
+      const infoRaw = await signedGet(creds, '/api/v2/spot/account/info', {}, signal);
+      const info = record(infoRaw, 'Bitget API Key 信息');
+      const uid = typeof info.userId === 'number' && Number.isSafeInteger(info.userId) && info.userId > 0
+        ? String(info.userId)
+        : info.userId;
+      if (typeof uid !== 'string' || !BITGET_USER_ID.test(uid)) {
+        throw new BitgetKoruError(502, 'bitget_verify_failed', '无法核实 Bitget 用户 UID');
+      }
+      if (!Array.isArray(info.authorities)) {
+        throw new BitgetKoruError(502, 'bitget_verify_failed', 'Bitget 未返回 API Key 权限清单');
+      }
+      const auth = new Set(info.authorities.map(x => String(x).trim().toLowerCase()));
+      if (!auth.has('coow')) {
+        throw new BitgetKoruError(400, 'read_only_key_rejected', '该 Bitget API Key 缺少合约订单读写权限（只读 Key 禁止交易）');
+      }
+      if (!auth.has('cpow') && !auth.has('cpor')) {
+        throw new BitgetKoruError(400, 'bitget_permission_denied', '该 Bitget API Key 缺少合约持仓读取权限');
+      }
+      const ipProblem = bitgetIpProblem(info.ips);
+      if (ipProblem) {
+        throw new BitgetKoruError(400, 'bitget_ip_unrestricted', ipProblem);
+      }
+      const warnings: string[] = [];
+      if (auth.has('wwow')) warnings.push('该 Bitget API Key 开启了提现权限，建议关闭');
+
+      const acctRaw = await signedGet(creds, '/api/v2/mix/account/account', { symbol: 'BTCUSDT', productType: BITGET_PRODUCT_TYPE, marginCoin: 'USDT' }, signal);
+      const acct = record(acctRaw, 'Bitget 合约账户');
+      if (acct.posMode === 'hedge_mode') {
+        throw new BitgetKoruError(400, 'bitget_hedge_mode_unsupported', 'Bitget 合约账户为双向持仓，请切换为单向持仓（one_way_mode）');
+      }
+      if (acct.posMode !== 'one_way_mode') {
+        throw new BitgetKoruError(502, 'bitget_verify_failed', '无法确认 Bitget 持仓模式');
+      }
+      if (acct.marginMode === 'isolated') {
+        throw new BitgetKoruError(400, 'bitget_isolated_unsupported', 'Bitget 合约账户必须为全仓（crossed）模式');
+      }
+      return { venue: 'bitget', uid, mainUid: null, posMode: 'one-way', accountMode: 'cross', warnings };
+    },
+
+    async readBalance(creds, signal): Promise<RemoteBalanceInfo> {
+      const data = await signedGet(creds, '/api/v2/mix/account/accounts', { productType: BITGET_PRODUCT_TYPE }, signal);
+      const rows = list(data, 'Bitget 账户余额', 50);
+      const usdt = rows.find(item => isRecord(item) && item.marginCoin === 'USDT');
+      if (!isRecord(usdt)) throw new VenueClientError('bitget', 'read-failed', 'Bitget 未返回 USDT 合约账户');
+      const equityUsd = optionalFiniteNumber(usdt.accountEquity ?? usdt.equity ?? usdt.usdtEquity) ?? 0;
+      const availableUsd = optionalFiniteNumber(usdt.crossedMaxAvailable ?? usdt.available ?? usdt.maxTransferOut) ?? equityUsd;
+      const imUsd = optionalFiniteNumber(usdt.crossedMargin ?? usdt.locked);
+      const mmUsd = optionalFiniteNumber(usdt.crossedRiskRate !== undefined ? undefined : usdt.maintenanceMargin);
+      return { equityUsd, availableUsd, imUsd, mmUsd, fetchedAt: now() };
+    },
+
+    async readPositions(creds, _posMode, signal): Promise<RemotePositionInfo[]> {
+      const data = await signedGet(creds, '/api/v2/mix/position/all-position', { productType: BITGET_PRODUCT_TYPE, marginCoin: 'USDT' }, signal);
+      const rows = data === null || data === undefined ? [] : list(data, 'Bitget 持仓', 200);
+      const out: RemotePositionInfo[] = [];
+      for (const item of rows) {
+        const row = record(item, 'Bitget 持仓行');
+        if (typeof row.symbol !== 'string' || !TARGET_SYMBOLS.has(row.symbol)) continue;
+        const total = amount(String(row.total ?? '0'), '持仓量', 'nonnegative');
+        if (isZero(total)) continue;
+        const holdSide = row.holdSide === 'short' ? 'short' : 'long';
+        const marginMode = row.marginMode === 'isolated' ? 'isolated' : 'cross';
+        out.push({
+          venue: 'bitget',
+          symbol: row.symbol as BitgetKoruSymbol,
+          side: holdSide,
+          marginMode,
+          qty: total,
+          signedQty: holdSide === 'long' ? total : sub('0', total),
+          avgPx: optionalPrice(row.openPriceAvg ?? row.averageOpenPrice, '开仓均价'),
+          markPx: optionalPrice(row.markPrice, '标记价'),
+          unrealizedPnlUsd: optionalFiniteNumber(row.unrealizedPL),
+        });
+      }
+      return out;
+    },
+
+    async readPendingOrders(creds, signal): Promise<{ orders: RemotePendingOrderInfo[]; algos: RemotePendingOrderInfo[] }> {
+      const orders: RemotePendingOrderInfo[] = [];
+      const seenOrders = new Set<string>();
+      const orderCursor = createPageCursorGuard('Bitget 挂单分页游标重复');
+      let cursor: string | undefined;
+      for (let page = 0; page < MAX_PAGES; page++) {
+        const data = record(
+          await signedGet(creds, '/api/v2/mix/order/orders-pending', { productType: BITGET_PRODUCT_TYPE, limit: String(PAGE_SIZE), ...(cursor ? { idLessThan: cursor } : {}) }, signal),
+          'Bitget 挂单',
+        );
+        const rows = data.entrustedList === null || data.entrustedList === undefined ? [] : list(data.entrustedList, 'Bitget 挂单列表', PAGE_SIZE);
+        for (const item of rows) {
+          const row = record(item, 'Bitget 挂单行');
+          if (typeof row.symbol !== 'string' || !TARGET_SYMBOLS.has(row.symbol)) continue;
+          const ordId = identifier(row.orderId, 'orderId');
+          if (seenOrders.has(ordId)) throw new VenueClientError('bitget', 'read-failed', 'Bitget 挂单重复');
+          seenOrders.add(ordId);
+          orders.push({
+            venue: 'bitget',
+            symbol: row.symbol as BitgetKoruSymbol,
+            ordId,
+            clOrdId: typeof row.clientOid === 'string' ? row.clientOid : '',
+            side: row.side === 'sell' ? 'sell' : 'buy',
+            reduceOnly: row.reduceOnly === 'YES' || row.reduceOnly === true,
+            orderType: String(row.orderType ?? 'limit'),
+            tif: String(row.force ?? 'post_only').toLowerCase(),
+            qty: amount(String(row.size ?? '0'), '挂单量', 'nonnegative'),
+            filledQty: amount(String(row.baseVolume ?? '0'), '已成交量', 'nonnegative'),
+            price: row.price !== undefined && row.price !== '' ? String(row.price) : '0',
+            isAlgo: false,
+          });
+        }
+        if (rows.length < PAGE_SIZE) break;
+        const next = identifier(data.endId, 'endId');
+        try {
+          orderCursor(next, rows.length);
+        } catch (err) {
+          throw new VenueClientError('bitget', 'read-failed', redactSecrets(describe(err), creds));
+        }
+        cursor = next;
+      }
+
+      const algos: RemotePendingOrderInfo[] = [];
+      const seenPlans = new Set<string>();
+      for (const planType of BITGET_PLAN_TYPES) {
+        const data = record(
+          await signedGet(creds, '/api/v2/mix/order/orders-plan-pending', { productType: BITGET_PRODUCT_TYPE, planType, limit: String(PAGE_SIZE) }, signal),
+          'Bitget 计划委托',
+        );
+        const rows = data.entrustedList === null || data.entrustedList === undefined ? [] : list(data.entrustedList, 'Bitget 计划委托列表', PAGE_SIZE);
+        for (const item of rows) {
+          const row = record(item, 'Bitget 计划委托行');
+          if (typeof row.symbol !== 'string' || !TARGET_SYMBOLS.has(row.symbol)) continue;
+          const ordId = identifier(row.orderId, 'planOrderId');
+          if (seenPlans.has(ordId)) continue;
+          seenPlans.add(ordId);
+          algos.push({
+            venue: 'bitget',
+            symbol: row.symbol as BitgetKoruSymbol,
+            ordId,
+            clOrdId: typeof row.clientOid === 'string' ? row.clientOid : '',
+            side: row.side === 'sell' ? 'sell' : 'buy',
+            reduceOnly: row.reduceOnly === 'YES' || row.reduceOnly === true,
+            orderType: planType,
+            tif: 'plan',
+            qty: amount(String(row.size ?? '0'), '计划委托量', 'nonnegative'),
+            filledQty: '0',
+            price: row.executePrice !== undefined ? String(row.executePrice) : String(row.triggerPrice ?? '0'),
+            isAlgo: true,
+          });
+        }
+      }
+      return { orders, algos };
+    },
+
+    async readTiers(creds, symbol, signal): Promise<VenueTierResult> {
+      try {
+        if (!creds) throw new Error('no creds');
+        const data = await signedGet(creds, '/api/v2/mix/market/query-position-lever', { symbol, productType: BITGET_PRODUCT_TYPE }, signal);
+        if (Array.isArray(data) && data.length > 0) {
+          const tiers: LeverageTier[] = [];
+          for (const item of data) {
+            if (!isRecord(item)) continue;
+            const maxN = optionalFiniteNumber(item.endUnit ?? item.maxPosition ?? item.maxHoldAmount);
+            const lev = optionalFiniteNumber(item.leverage ?? item.maxLever);
+            const mmr = optionalFiniteNumber(item.keepMarginRate ?? item.mmr);
+            if (!lev || lev <= 0 || !mmr || mmr <= 0) continue;
+            tiers.push({ maxNotionalUsd: maxN && maxN > 0 ? maxN : null, maxShares: null, maxLeverage: lev, imr: 1 / lev, mmr });
+          }
+          if (tiers.length > 0) {
+            tiers.sort((a, b) => (a.maxNotionalUsd ?? Infinity) - (b.maxNotionalUsd ?? Infinity));
+            return { tiers, source: 'venue' };
+          }
+        }
+      } catch {
+        // fallback below
+      }
+      return { tiers: [...VERIFIED_FALLBACK_TIERS.bitget[symbol]], source: 'fallback' };
+    },
+
+    async placeOrder(creds, input, options): Promise<PlaceOrderOutcome> {
+      if (!TARGET_SYMBOLS.has(input.symbol)) {
+        return { kind: 'not-sent', message: `Bitget 不支持的合约：${input.symbol}` };
+      }
+      try {
+        assertAllowedDirection('bitget', input.symbol, input.side, input.reduceOnly);
+      } catch (err) {
+        return { kind: 'not-sent', message: describe(err) };
+      }
+      const body: Record<string, string> = {
+        symbol: input.symbol,
+        productType: BITGET_PRODUCT_TYPE,
+        marginMode: 'crossed',
+        marginCoin: 'USDT',
+        size: input.qty,
+        side: input.side,
+        orderType: 'limit',
+        price: input.price,
+        force: input.orderType === 'post_only' ? 'post_only' : 'ioc',
+        clientOid: input.clOrdId,
+        reduceOnly: input.reduceOnly ? 'YES' : 'NO',
+      };
+      const res = await signedPost(creds, '/api/v2/mix/order/place-order', body, {
+        signal: options.signal,
+        beforeSend: options.beforeSend,
+        clientOid: input.clOrdId,
+        symbol: input.symbol,
+      });
+      if (res.kind === 'not-sent') return res;
+      if (res.kind === 'uncertain' || res.kind === 'nothing_to_cancel') {
+        return { kind: 'uncertain', code: res.code, message: res.message };
+      }
+      if (res.kind === 'rejected') {
+        return {
+          kind: 'rejected',
+          code: res.code,
+          message: res.message,
+          postOnlyRejected: input.orderType === 'post_only' && (BITGET_POST_ONLY_REJECT.has(res.code) || res.message.toLowerCase().includes('post')),
+        };
+      }
+      try {
+        const data = record(res.data, 'Bitget 下单回执');
+        if (data.clientOid !== undefined && data.clientOid !== null && data.clientOid !== input.clOrdId) {
+          throw new ShapeError('回执 clientOid 不一致');
+        }
+        const ordId = data.orderId === undefined || data.orderId === null || data.orderId === ''
+          ? ''
+          : checkedOrderId(data.orderId);
+        return { kind: 'accepted', ordId, clOrdId: input.clOrdId, ts: now() };
+      } catch (err) {
+        return { kind: 'uncertain', message: `Bitget 下单回执无法解析：${describe(err)}` };
+      }
+    },
+
+    async queryOrder(creds, params, signal): Promise<RemoteOrderDetailInfo | null> {
+      if (!params.ordId && !params.clOrdId) {
+        throw new VenueClientError('bitget', 'read-failed', '查单缺少 ordId 与 clOrdId');
+      }
+      const query: Record<string, string> = {
+        productType: BITGET_PRODUCT_TYPE,
+        symbol: params.symbol,
+        ...(params.ordId ? { orderId: params.ordId } : { clientOid: params.clOrdId! }),
+      };
+      const data = await signedGet(creds, '/api/v2/mix/order/detail', query, signal, true);
+      if (data === null) return null;
+      if (!isRecord(data) || Object.keys(data).length === 0) {
+        throw new VenueClientError('bitget', 'read-failed', 'Bitget 查单成功但返回空数据（L093）');
+      }
+      try {
+        const ordId = checkedOrderId(data.orderId, params.ordId ?? undefined);
+        const clOrdId = typeof data.clientOid === 'string' ? data.clientOid : '';
+        if (params.clOrdId && clOrdId && clOrdId !== params.clOrdId) {
+          throw new ShapeError('Bitget 查单 clientOid 不一致');
+        }
+        const rawState = String(data.state ?? data.status ?? '');
+        let status: RemoteOrderDetailInfo['status'];
+        if (rawState === 'live' || rawState === 'init' || rawState === 'new') status = 'working';
+        else if (rawState === 'partially_filled') status = 'partially_filled';
+        else if (rawState === 'filled') status = 'filled';
+        else if (rawState === 'canceled' || rawState === 'cancelled') status = 'canceled';
+        else throw new ShapeError(`无法识别的 Bitget 订单状态：${rawState}`);
+        const filledQty = amount(String(data.baseVolume ?? '0'), 'baseVolume', 'nonnegative');
+        const qty = amount(String(data.size ?? '0'), 'size', 'positive');
+        const fee = data.totalFee !== undefined && data.totalFee !== '' ? cashAmount(String(data.totalFee), 'totalFee') : '0';
+        return {
+          venue: 'bitget',
+          symbol: params.symbol,
+          ordId,
+          clOrdId,
+          side: data.side === 'sell' ? 'sell' : 'buy',
+          reduceOnly: data.reduceOnly === 'YES' || data.reduceOnly === true,
+          orderType: String(data.orderType ?? 'limit'),
+          tif: String(data.force ?? 'post_only').toLowerCase(),
+          qty,
+          filledQty,
+          avgPx: isZero(filledQty) ? null : optionalPrice(data.priceAvg, 'priceAvg'),
+          fee,
+          feeCcy: 'USDT',
+          status,
+          terminal: status === 'filled' || status === 'canceled',
+          updatedAt: optionalMillis(data.uTime ?? data.cTime, 'uTime') ?? now(),
+        };
+      } catch (err) {
+        throw new VenueClientError('bitget', 'read-failed', redactSecrets(`Bitget 查单解析失败：${describe(err)}`, creds));
+      }
+    },
+
+    async cancelOrder(creds, params, options): Promise<CancelOrderOutcome> {
+      if (!params.ordId && !params.clOrdId) return { kind: 'not-sent', message: '撤单缺少 ordId 与 clOrdId' };
+      const body: Record<string, string> = {
+        productType: BITGET_PRODUCT_TYPE,
+        symbol: params.symbol,
+        marginCoin: 'USDT',
+        ...(params.ordId ? { orderId: params.ordId } : { clientOid: params.clOrdId! }),
+      };
+      const res = await signedPost(creds, '/api/v2/mix/order/cancel-order', body, {
+        signal: options.signal,
+        beforeSend: options.beforeSend,
+        clientOid: params.clOrdId ?? undefined,
+        symbol: params.symbol,
+      });
+      if (res.kind === 'ok') {
+        const data = isRecord(res.data) ? res.data : {};
+        return {
+          kind: 'accepted',
+          ordId: typeof data.orderId === 'string' ? data.orderId : (params.ordId ?? ''),
+          clOrdId: typeof data.clientOid === 'string' ? data.clientOid : (params.clOrdId ?? ''),
+        };
+      }
+      if (res.kind === 'nothing_to_cancel') return { kind: 'already_closed', code: res.code, message: res.message };
+      if (res.kind === 'rejected') return { kind: 'rejected', code: res.code, message: res.message };
+      if (res.kind === 'not-sent') return res;
+      return { kind: 'uncertain', code: res.code, message: res.message };
+    },
+
+    async readOrderFills(creds, params, signal): Promise<BitgetKoruOrderFill[]> {
+      const byTradeId = new Map<string, BitgetKoruOrderFill>();
+      const cursorGuard = createPageCursorGuard('Bitget 成交明细分页游标重复');
+      let cursor: string | undefined;
+      for (let page = 0; ; page++) {
+        if (page >= MAX_PAGES) throw new VenueClientError('bitget', 'read-failed', 'Bitget 成交明细超过分页上限（L093）');
+        const data = record(
+          await signedGet(creds, '/api/v2/mix/order/fills', { productType: BITGET_PRODUCT_TYPE, symbol: params.symbol, orderId: params.ordId, limit: String(PAGE_SIZE), ...(cursor ? { idLessThan: cursor } : {}) }, signal),
+          'Bitget 成交明细',
+        );
+        const rows = data.fillList === null || data.fillList === undefined ? [] : list(data.fillList, 'fillList', PAGE_SIZE);
+        for (const item of rows) {
+          const row = record(item, '成交行');
+          if (identifier(row.orderId, 'orderId') !== params.ordId || row.symbol !== params.symbol) {
+            throw new VenueClientError('bitget', 'read-failed', 'Bitget 成交明细归属不一致');
+          }
+          const tradeId = identifier(row.tradeId, 'tradeId');
+          const qty = amount(String(row.baseVolume), 'baseVolume', 'positive');
+          const price = amount(String(row.price), 'price', 'positive');
+          let fee = '0';
+          if (Array.isArray(row.feeDetail) && row.feeDetail.length > 0 && isRecord(row.feeDetail[0])) {
+            fee = cashAmount(String(row.feeDetail[0].totalFee ?? '0'), 'totalFee');
+          } else if (row.fee !== undefined && row.fee !== '') {
+            fee = cashAmount(String(row.fee), 'fee');
+          }
+          const existing = byTradeId.get(tradeId);
+          if (existing) {
+            if (cmp(existing.qty, qty) !== 0 || cmp(existing.price, price) !== 0) {
+              throw new VenueClientError('bitget', 'read-failed', `Bitget 重复 tradeId=${tradeId} 内容冲突`);
+            }
+          } else {
+            byTradeId.set(tradeId, {
+              tradeId,
+              ordId: params.ordId,
+              symbol: params.symbol,
+              side: row.side === 'sell' ? 'sell' : 'buy',
+              qty,
+              price,
+              fee,
+              feeCcy: 'USDT',
+              ts: optionalMillis(row.cTime ?? row.ts, 'ts') ?? now(),
+            });
+          }
+        }
+        if (rows.length < PAGE_SIZE) break;
+        const next = identifier(data.endId, 'endId');
+        try {
+          cursorGuard(next, rows.length);
+        } catch (err) {
+          throw new VenueClientError('bitget', 'read-failed', redactSecrets(describe(err), creds));
+        }
+        cursor = next;
+      }
+      return [...byTradeId.values()].sort((a, b) => a.ts - b.ts || a.tradeId.localeCompare(b.tradeId));
+    },
+  };
+}
+
+/** Binance 私有客户端（支持 standard 与 portfolio-margin，KORUUSDT / SKHYNIXUSDT / SKHYUSDT）。 */
+export function createBinanceClient(options: VenueClientOptions = {}): VenuePrivateClient {
+  const fetchImpl: FetchLike = options.fetchImpl ?? ((url, init) => fetch(url, init));
+  const now = options.now ?? Date.now;
+  const timeoutMs = options.timeoutMs ?? DEFAULT_TIMEOUT_MS;
+  const stdBase = (options.baseUrl ?? 'https://fapi.binance.com').replace(/\/+$/, '');
+  const papiBase = (options.baseUrl ?? 'https://papi.binance.com').replace(/\/+$/, '');
+  const spotBase = (options.spotBaseUrl ?? 'https://api.binance.com').replace(/\/+$/, '');
+
+  const ep = (mode: BinanceAccountMode) => {
+    const pm = mode === 'portfolio-margin';
+    const host = pm ? papiBase : stdBase;
+    const prefix = pm ? '/papi/v1/um' : '/fapi/v1';
+    return {
+      host,
+      prefix,
+      account: pm ? `${host}/papi/v1/account` : `${host}/fapi/v3/account`,
+      positions: pm ? `${host}${prefix}/positionRisk` : `${host}/fapi/v3/positionRisk`,
+      openOrders: `${host}${prefix}/openOrders`,
+      openAlgoOrders: pm ? `${host}${prefix}/algo/openAlgoOrders` : `${host}/fapi/v1/openAlgoOrders`,
+      order: `${host}${prefix}/order`,
+      config: `${host}${prefix}/accountConfig`,
+      userTrades: `${host}${prefix}/userTrades`,
+      leverageBracket: `${host}/fapi/v1/leverageBracket`,
+      identity: `${spotBase}/api/v3/account`,
+      permissions: `${spotBase}/sapi/v1/account/apiRestrictions`,
+    };
+  };
+
+  async function signedReq(
+    creds: LiveCredentials,
+    method: 'GET' | 'POST' | 'DELETE',
+    urlBase: string,
+    params: Record<string, string>,
+    callOpts: { signal: AbortSignal; beforeSend?: () => void; allowNotFound?: boolean },
+  ): Promise<HttpReply> {
+    if (!validCredentials(creds)) {
+      throw new VenueClientError('binance', method === 'GET' ? 'read-failed' : 'not-sent', 'Binance 凭据格式无效');
+    }
+    const signed = binanceSignedQuery(creds, params, { timestamp: String(now()), recvWindow: RECV_WINDOW });
+    const url = method === 'GET' || method === 'DELETE'
+      ? `${urlBase}?${signed.query}`
+      : urlBase;
+    const body = method === 'POST' ? signed.query : undefined;
+    const headers: Record<string, string> = {
+      ...signed.headers,
+      ...(method === 'POST' ? { 'Content-Type': 'application/x-www-form-urlencoded' } : {}),
+    };
+    return exchange(
+      fetchImpl,
+      timeoutMs,
+      { url, method, headers, ...(body !== undefined ? { body } : {}), allowUnparsed: true },
+      { signal: callOpts.signal, ...(method !== 'GET' ? { beforeSend: callOpts.beforeSend ?? (() => {}) } : {}) },
+    );
+  }
+
+  function classifyBinanceCode(reply: HttpReply): { ok: boolean; code?: number; msg: string } {
+    const data = reply.data;
+    const coded = isRecord(data) && Object.hasOwn(data, 'code');
+    if (reply.status >= 200 && reply.status < 300 && !coded) return { ok: true, msg: '' };
+    const code = coded && typeof (data as { code: unknown }).code === 'number' && Number.isSafeInteger((data as { code: number }).code)
+      ? (data as { code: number }).code
+      : undefined;
+    const msg = coded && typeof (data as { msg?: unknown }).msg === 'string' ? (data as { msg: string }).msg : '';
+    return { ok: false, code, msg };
+  }
+
+  return {
+    venue: 'binance',
+    async verifyCredentials(creds, signal, mode = 'standard'): Promise<VerifiedAccountInfo> {
+      const urls = ep(mode);
+      const [idRes, permRes, cfgRes] = await Promise.all([
+        signedReq(creds, 'GET', urls.identity, {}, { signal }),
+        signedReq(creds, 'GET', urls.permissions, {}, { signal }),
+        signedReq(creds, 'GET', urls.config, {}, { signal }).catch(() => null),
+      ]);
+      const idStatus = classifyBinanceCode(idRes);
+      if (!idStatus.ok || !isRecord(idRes.data)) {
+        throw new BitgetKoruError(502, 'binance_verify_failed', redactSecrets(`无法核实 Binance 账户身份（HTTP ${idRes.status}）`, creds));
+      }
+      const permStatus = classifyBinanceCode(permRes);
+      if (!permStatus.ok || !isRecord(permRes.data)) {
+        throw new BitgetKoruError(502, 'binance_verify_failed', redactSecrets(`无法核实 Binance API Key 权限（HTTP ${permRes.status}）`, creds));
+      }
+      const perm = permRes.data;
+      const tradingEnabled = mode === 'portfolio-margin'
+        ? perm.enablePortfolioMarginTrading === true
+        : perm.enableFutures === true;
+      if (!tradingEnabled && perm.enableReading === true && perm.enablePortfolioMarginTrading !== true && perm.enableFutures !== true) {
+        throw new BitgetKoruError(400, 'read_only_key_rejected', '该 Binance API Key 为只读密钥（未开启合约/统一账户交易），禁止交易');
+      }
+      const permProblem = binancePermissionProblem(perm, mode);
+      if (permProblem) {
+        throw new BitgetKoruError(400, 'binance_permission_denied', permProblem);
+      }
+      const ipProblem = binanceIpProblem(perm);
+      if (ipProblem) {
+        throw new BitgetKoruError(400, 'binance_ip_unrestricted', ipProblem);
+      }
+      const rawUid = idRes.data.uid ?? idRes.data.accountId;
+      const uid = typeof rawUid === 'string' && rawUid.trim()
+        ? rawUid.trim()
+        : typeof rawUid === 'number' && Number.isSafeInteger(rawUid)
+          ? String(rawUid)
+          : '';
+      if (!uid) throw new BitgetKoruError(502, 'binance_verify_failed', 'Binance 未返回账户 UID');
+
+      let posMode: 'one-way' | 'hedge' = 'one-way';
+      if (cfgRes && classifyBinanceCode(cfgRes).ok && isRecord(cfgRes.data)) {
+        posMode = cfgRes.data.dualSidePosition === true ? 'hedge' : 'one-way';
+      }
+      return { venue: 'binance', uid, mainUid: null, posMode, accountMode: mode, warnings: [] };
+    },
+
+    async readBalance(creds, signal, mode = 'standard'): Promise<RemoteBalanceInfo> {
+      const urls = ep(mode);
+      const reply = await signedReq(creds, 'GET', urls.account, {}, { signal });
+      const status = classifyBinanceCode(reply);
+      if (!status.ok || !isRecord(reply.data)) {
+        throw new VenueClientError('binance', 'read-failed', redactSecrets(`Binance 余额读取失败（HTTP ${reply.status} ${status.msg}）`, creds));
+      }
+      const d = reply.data;
+      const equityUsd = optionalFiniteNumber(d.actualEquity ?? d.accountEquity ?? d.totalMarginBalance ?? d.totalWalletBalance) ?? 0;
+      const availableUsd = optionalFiniteNumber(d.totalAvailableBalance ?? d.availableBalance ?? d.totalCrossUnPnl) ?? equityUsd;
+      const imUsd = optionalFiniteNumber(d.totalInitialMargin ?? d.accountInitialMargin);
+      const mmUsd = optionalFiniteNumber(d.totalMaintMargin ?? d.accountMaintMargin);
+      return { equityUsd, availableUsd, imUsd, mmUsd, fetchedAt: now() };
+    },
+
+    async readPositions(creds, _posMode, signal, mode = 'standard'): Promise<RemotePositionInfo[]> {
+      const urls = ep(mode);
+      const reply = await signedReq(creds, 'GET', urls.positions, {}, { signal });
+      const status = classifyBinanceCode(reply);
+      if (!status.ok || !Array.isArray(reply.data)) {
+        throw new VenueClientError('binance', 'read-failed', redactSecrets(`Binance 持仓读取失败（HTTP ${reply.status} ${status.msg}）`, creds));
+      }
+      const out: RemotePositionInfo[] = [];
+      for (const item of reply.data) {
+        if (!isRecord(item) || typeof item.symbol !== 'string' || !TARGET_SYMBOLS.has(item.symbol)) continue;
+        const signedQty = cashAmount(String(item.positionAmt ?? '0'), 'positionAmt');
+        if (isZero(signedQty)) continue;
+        const side: 'long' | 'short' = cmp(signedQty, '0') > 0 ? 'long' : 'short';
+        const marginType = String(item.marginType ?? 'cross').toLowerCase();
+        out.push({
+          venue: 'binance',
+          symbol: item.symbol as BitgetKoruSymbol,
+          side,
+          marginMode: marginType === 'isolated' ? 'isolated' : 'cross',
+          qty: absDec(signedQty),
+          signedQty,
+          avgPx: optionalPrice(item.entryPrice, 'entryPrice'),
+          markPx: optionalPrice(item.markPrice, 'markPrice'),
+          unrealizedPnlUsd: optionalFiniteNumber(item.unRealizedProfit),
+        });
+      }
+      return out;
+    },
+
+    async readPendingOrders(creds, signal, mode = 'standard'): Promise<{ orders: RemotePendingOrderInfo[]; algos: RemotePendingOrderInfo[] }> {
+      const urls = ep(mode);
+      const [ordRes, algoRes] = await Promise.all([
+        signedReq(creds, 'GET', urls.openOrders, {}, { signal }),
+        signedReq(creds, 'GET', urls.openAlgoOrders, {}, { signal }).catch(() => null),
+      ]);
+      const ordStatus = classifyBinanceCode(ordRes);
+      if (!ordStatus.ok || !Array.isArray(ordRes.data)) {
+        throw new VenueClientError('binance', 'read-failed', redactSecrets(`Binance 挂单读取失败（HTTP ${ordRes.status}）`, creds));
+      }
+      const orders: RemotePendingOrderInfo[] = [];
+      for (const item of ordRes.data) {
+        if (!isRecord(item) || typeof item.symbol !== 'string' || !TARGET_SYMBOLS.has(item.symbol)) continue;
+        orders.push({
+          venue: 'binance',
+          symbol: item.symbol as BitgetKoruSymbol,
+          ordId: identifier(item.orderId, 'orderId'),
+          clOrdId: typeof item.clientOrderId === 'string' ? item.clientOrderId : '',
+          side: item.side === 'SELL' ? 'sell' : 'buy',
+          reduceOnly: item.reduceOnly === true || item.reduceOnly === 'true',
+          orderType: String(item.type ?? 'LIMIT').toLowerCase(),
+          tif: String(item.timeInForce ?? 'GTX').toLowerCase(),
+          qty: amount(String(item.origQty ?? '0'), 'origQty', 'nonnegative'),
+          filledQty: amount(String(item.executedQty ?? '0'), 'executedQty', 'nonnegative'),
+          price: String(item.price ?? '0'),
+          isAlgo: false,
+        });
+      }
+      const algos: RemotePendingOrderInfo[] = [];
+      if (algoRes && classifyBinanceCode(algoRes).ok && Array.isArray(algoRes.data)) {
+        for (const item of algoRes.data) {
+          if (!isRecord(item) || typeof item.symbol !== 'string' || !TARGET_SYMBOLS.has(item.symbol)) continue;
+          algos.push({
+            venue: 'binance',
+            symbol: item.symbol as BitgetKoruSymbol,
+            ordId: identifier(item.algoId ?? item.orderId, 'algoId'),
+            clOrdId: typeof item.clientAlgoId === 'string' ? item.clientAlgoId : '',
+            side: item.side === 'SELL' ? 'sell' : 'buy',
+            reduceOnly: item.reduceOnly === true || item.reduceOnly === 'true',
+            orderType: String(item.orderType ?? 'ALGO').toLowerCase(),
+            tif: 'algo',
+            qty: amount(String(item.quantity ?? '0'), 'quantity', 'nonnegative'),
+            filledQty: '0',
+            price: String(item.price ?? item.triggerPrice ?? '0'),
+            isAlgo: true,
+          });
+        }
+      }
+      return { orders, algos };
+    },
+
+    async readTiers(creds, symbol, signal): Promise<VenueTierResult> {
+      try {
+        if (!creds) throw new Error('no creds');
+        const reply = await signedReq(creds, 'GET', `${stdBase}/fapi/v1/leverageBracket`, { symbol }, { signal });
+        if (classifyBinanceCode(reply).ok && Array.isArray(reply.data)) {
+          const entry = reply.data.find(r => isRecord(r) && r.symbol === symbol);
+          if (isRecord(entry) && Array.isArray(entry.brackets)) {
+            const tiers: LeverageTier[] = [];
+            for (const b of entry.brackets) {
+              if (!isRecord(b)) continue;
+              const cap = optionalFiniteNumber(b.notionalCap);
+              const lev = optionalFiniteNumber(b.initialLeverage);
+              const mmr = optionalFiniteNumber(b.maintMarginRatio);
+              if (!lev || lev <= 0 || !mmr || mmr <= 0) continue;
+              tiers.push({ maxNotionalUsd: cap && cap > 0 ? cap : null, maxShares: null, maxLeverage: lev, imr: 1 / lev, mmr });
+            }
+            if (tiers.length > 0) {
+              tiers.sort((a, b) => (a.maxNotionalUsd ?? Infinity) - (b.maxNotionalUsd ?? Infinity));
+              return { tiers, source: 'venue' };
+            }
+          }
+        }
+      } catch {
+        // fallback below
+      }
+      return { tiers: [...VERIFIED_FALLBACK_TIERS.binance[symbol]], source: 'fallback' };
+    },
+
+    async placeOrder(creds, input, options): Promise<PlaceOrderOutcome> {
+      const mode = options.mode ?? 'standard';
+      try {
+        assertAllowedDirection('binance', input.symbol, input.side, input.reduceOnly);
+      } catch (err) {
+        return { kind: 'not-sent', message: describe(err) };
+      }
+      const params: Record<string, string> = {
+        symbol: input.symbol,
+        side: input.side === 'buy' ? 'BUY' : 'SELL',
+        type: 'LIMIT',
+        timeInForce: input.orderType === 'post_only' ? 'GTX' : 'IOC',
+        quantity: input.qty,
+        price: input.price,
+        newClientOrderId: input.clOrdId,
+        newOrderRespType: 'RESULT',
+      };
+      if (input.posMode === 'hedge') {
+        const isLong = (input.side === 'buy') !== input.reduceOnly;
+        params.positionSide = isLong ? 'LONG' : 'SHORT';
+      } else {
+        params.reduceOnly = input.reduceOnly ? 'true' : 'false';
+      }
+      let reply: HttpReply;
+      try {
+        reply = await signedReq(creds, 'POST', ep(mode).order, params, { signal: options.signal, beforeSend: options.beforeSend });
+      } catch (err) {
+        const isNotSent = (err as { kind?: string })?.kind === 'not-sent';
+        const msg = redactSecrets(describe(err), creds);
+        return isNotSent ? { kind: 'not-sent', message: msg } : { kind: 'uncertain', message: msg };
+      }
+      const st = classifyBinanceCode(reply);
+      if (!st.ok) {
+        if (reply.status >= 500 || reply.status === 429 || st.code === undefined) {
+          return { kind: 'uncertain', code: st.code !== undefined ? String(st.code) : undefined, message: redactSecrets(`Binance 下单未确认（HTTP ${reply.status} ${st.msg}）`, creds) };
+        }
+        if (BINANCE_REJECTED.has(st.code) && isPlainCodeMsgRefusal(reply.data, { newClientOrderId: input.clOrdId })) {
+          return {
+            kind: 'rejected',
+            code: String(st.code),
+            message: redactSecrets(`Binance 拒绝（${st.code}）：${st.msg}`, creds),
+            postOnlyRejected: input.orderType === 'post_only' && st.code === -5022,
+          };
+        }
+        return { kind: 'uncertain', code: String(st.code), message: redactSecrets(`Binance 未知应答（${st.code}）：${st.msg}`, creds) };
+      }
+      try {
+        const data = record(reply.data, 'Binance 下单回执');
+        const ordId = checkedOrderId(data.orderId);
+        if (typeof data.clientOrderId === 'string' && data.clientOrderId !== input.clOrdId) {
+          throw new ShapeError('Binance clientOrderId 不一致');
+        }
+        return { kind: 'accepted', ordId, clOrdId: input.clOrdId, ts: optionalMillis(data.updateTime, 'updateTime') ?? now() };
+      } catch (err) {
+        return { kind: 'uncertain', message: redactSecrets(`Binance 下单回执解析失败：${describe(err)}`, creds) };
+      }
+    },
+
+    async queryOrder(creds, params, signal, mode = 'standard'): Promise<RemoteOrderDetailInfo | null> {
+      if (!params.ordId && !params.clOrdId) {
+        throw new VenueClientError('binance', 'read-failed', '查单缺少 ordId 与 clOrdId');
+      }
+      const query: Record<string, string> = {
+        symbol: params.symbol,
+        ...(params.ordId ? { orderId: params.ordId } : { origClientOrderId: params.clOrdId! }),
+      };
+      const reply = await signedReq(creds, 'GET', ep(mode).order, query, { signal, allowNotFound: true });
+      const st = classifyBinanceCode(reply);
+      if (!st.ok) {
+        if (st.code === -2013) return null;
+        throw new VenueClientError('binance', 'read-failed', redactSecrets(`Binance 查单失败（HTTP ${reply.status}, code=${st.code} ${st.msg}）`, creds), st.code !== undefined ? String(st.code) : undefined);
+      }
+      try {
+        const data = record(reply.data, 'Binance 委托详情');
+        const ordId = checkedOrderId(data.orderId, params.ordId ?? undefined);
+        const rawStatus = String(data.status ?? '');
+        let status: RemoteOrderDetailInfo['status'];
+        if (rawStatus === 'NEW') status = 'working';
+        else if (rawStatus === 'PARTIALLY_FILLED') status = 'partially_filled';
+        else if (rawStatus === 'FILLED') status = 'filled';
+        else if (rawStatus === 'CANCELED') status = 'canceled';
+        else if (rawStatus === 'EXPIRED' || rawStatus === 'EXPIRED_IN_MATCH' || rawStatus === 'REJECTED') status = 'expired';
+        else throw new ShapeError(`无法识别的 Binance 状态：${rawStatus}`);
+        const filledQty = amount(String(data.executedQty ?? '0'), 'executedQty', 'nonnegative');
+        const qty = amount(String(data.origQty ?? '0'), 'origQty', 'positive');
+        return {
+          venue: 'binance',
+          symbol: params.symbol,
+          ordId,
+          clOrdId: typeof data.clientOrderId === 'string' ? data.clientOrderId : '',
+          side: data.side === 'SELL' ? 'sell' : 'buy',
+          reduceOnly: data.reduceOnly === true || data.reduceOnly === 'true',
+          orderType: String(data.type ?? 'LIMIT').toLowerCase(),
+          tif: String(data.timeInForce ?? 'GTX').toLowerCase(),
+          qty,
+          filledQty,
+          avgPx: isZero(filledQty) ? null : optionalPrice(data.avgPrice, 'avgPrice'),
+          fee: '0',
+          feeCcy: 'USDT',
+          status,
+          terminal: status === 'filled' || status === 'canceled' || status === 'expired',
+          updatedAt: optionalMillis(data.updateTime, 'updateTime') ?? now(),
+        };
+      } catch (err) {
+        throw new VenueClientError('binance', 'read-failed', redactSecrets(`Binance 查单解析失败：${describe(err)}`, creds));
+      }
+    },
+
+    async cancelOrder(creds, params, options): Promise<CancelOrderOutcome> {
+      if (!params.ordId && !params.clOrdId) return { kind: 'not-sent', message: '撤单缺少 ordId 与 clOrdId' };
+      const mode = options.mode ?? 'standard';
+      const query: Record<string, string> = {
+        symbol: params.symbol,
+        ...(params.ordId ? { orderId: params.ordId } : { origClientOrderId: params.clOrdId! }),
+      };
+      let reply: HttpReply;
+      try {
+        reply = await signedReq(creds, 'DELETE', ep(mode).order, query, { signal: options.signal, beforeSend: options.beforeSend });
+      } catch (err) {
+        const isNotSent = (err as { kind?: string })?.kind === 'not-sent';
+        const msg = redactSecrets(describe(err), creds);
+        return isNotSent ? { kind: 'not-sent', message: msg } : { kind: 'uncertain', message: msg };
+      }
+      const st = classifyBinanceCode(reply);
+      if (st.ok && isRecord(reply.data)) {
+        return {
+          kind: 'accepted',
+          ordId: typeof reply.data.orderId === 'string' ? reply.data.orderId : (params.ordId ?? ''),
+          clOrdId: typeof reply.data.clientOrderId === 'string' ? reply.data.clientOrderId : (params.clOrdId ?? ''),
+        };
+      }
+      if (st.code === -2011) return { kind: 'already_closed', code: '-2011', message: redactSecrets(st.msg || 'Unknown order sent', creds) };
+      if (st.code !== undefined && BINANCE_REJECTED.has(st.code) && isPlainCodeMsgRefusal(reply.data)) {
+        return { kind: 'rejected', code: String(st.code), message: redactSecrets(st.msg, creds) };
+      }
+      return { kind: 'uncertain', code: st.code !== undefined ? String(st.code) : undefined, message: redactSecrets(`Binance 撤单未确认（HTTP ${reply.status} ${st.msg}）`, creds) };
+    },
+
+    async readOrderFills(creds, params, signal, mode = 'standard'): Promise<BitgetKoruOrderFill[]> {
+      const byTradeId = new Map<string, BitgetKoruOrderFill>();
+      const cursorGuard = createPageCursorGuard('Binance 成交分页游标重复（L093）');
+      let fromId: string | undefined;
+      for (let page = 0; ; page++) {
+        if (page >= MAX_PAGES) throw new VenueClientError('binance', 'read-failed', 'Binance userTrades 超过分页上限（L093）');
+        const reply = await signedReq(creds, 'GET', ep(mode).userTrades, {
+          symbol: params.symbol,
+          orderId: params.ordId,
+          limit: String(PAGE_SIZE),
+          ...(fromId ? { fromId } : {}),
+        }, { signal });
+        const st = classifyBinanceCode(reply);
+        if (!st.ok || !Array.isArray(reply.data)) {
+          throw new VenueClientError('binance', 'read-failed', redactSecrets(`Binance userTrades 读取失败（HTTP ${reply.status} ${st.msg}）`, creds));
+        }
+        const rows = reply.data;
+        let lastId: string | null = null;
+        for (const item of rows) {
+          const row = record(item, 'Binance 成交行');
+          if (identifier(row.orderId, 'orderId') !== params.ordId || row.symbol !== params.symbol) {
+            throw new VenueClientError('binance', 'read-failed', 'Binance 成交归属不一致');
+          }
+          const tradeId = identifier(row.id, 'tradeId');
+          lastId = tradeId;
+          const qty = amount(String(row.qty), 'qty', 'positive');
+          const price = amount(String(row.price), 'price', 'positive');
+          // Binance commission 为正数扣费，统一转为负数口径（与 Bitget/OKX 保持一致：净费用支出 = -fee）
+          const rawComm = row.commission !== undefined && row.commission !== '' ? cashAmount(String(row.commission), 'commission') : '0';
+          const fee = cmp(rawComm, '0') > 0 ? sub('0', rawComm) : rawComm;
+          const existing = byTradeId.get(tradeId);
+          if (existing) {
+            if (cmp(existing.qty, qty) !== 0 || cmp(existing.price, price) !== 0) {
+              throw new VenueClientError('binance', 'read-failed', `Binance 重复 tradeId=${tradeId} 内容冲突`);
+            }
+          } else {
+            byTradeId.set(tradeId, {
+              tradeId,
+              ordId: params.ordId,
+              symbol: params.symbol,
+              side: row.side === 'SELL' ? 'sell' : 'buy',
+              qty,
+              price,
+              fee,
+              feeCcy: typeof row.commissionAsset === 'string' ? row.commissionAsset : 'USDT',
+              ts: optionalMillis(row.time, 'time') ?? now(),
+            });
+          }
+        }
+        if (rows.length < PAGE_SIZE) break;
+        if (!lastId || !/^\d+$/.test(lastId)) {
+          throw new VenueClientError('binance', 'read-failed', 'Binance userTrades 缺少有效分页游标');
+        }
+        try {
+          cursorGuard(lastId, rows.length);
+        } catch (err) {
+          throw new VenueClientError('binance', 'read-failed', redactSecrets(describe(err), creds));
+        }
+        fromId = String(BigInt(lastId) + 1n);
+      }
+      return [...byTradeId.values()].sort((a, b) => a.ts - b.ts || a.tradeId.localeCompare(b.tradeId));
+    },
+  };
+}
+
+/** OKX 私有客户端（KORU-USDT-SWAP / SKHYNIX-USDT-SWAP / SKHY-USDT-SWAP，含 7 类 algo 与 billId 分页校验）。 */
+export function createOkxClient(options: VenueClientOptions = {}): VenuePrivateClient {
+  const fetchImpl: FetchLike = options.fetchImpl ?? ((url, init) => fetch(url, init));
+  const now = options.now ?? Date.now;
+  const timeoutMs = options.timeoutMs ?? DEFAULT_TIMEOUT_MS;
+  const baseUrl = (options.baseUrl ?? 'https://www.okx.com').replace(/\/+$/, '');
+
+  function parseOkxReply(reply: HttpReply): { code: string | null; msg: string; data: unknown[] } {
+    const root = isRecord(reply.data) ? reply.data : null;
+    const code = typeof root?.code === 'string' ? root.code : null;
+    const msg = typeof root?.msg === 'string' ? root.msg : '';
+    const data = Array.isArray(root?.data) ? root.data : [];
+    return { code, msg, data };
+  }
+
+  async function signedGet(creds: LiveCredentials, path: string, query: Record<string, string>, signal: AbortSignal, allowNotFound = false): Promise<unknown[] | null> {
+    if (!validCredentials(creds) || !validPassphrase(creds.passphrase)) {
+      throw new VenueClientError('okx', 'read-failed', 'OKX 凭据格式无效');
+    }
+    const qs = new URLSearchParams(query).toString();
+    const requestPath = `${path}${qs ? `?${qs}` : ''}`;
+    const headers = okxAuthHeaders(
+      { apiKey: creds.apiKey, apiSecret: creds.apiSecret, passphrase: creds.passphrase },
+      { timestamp: new Date(now()).toISOString(), method: 'GET', requestPath },
+    );
+    let reply: HttpReply;
+    try {
+      reply = await exchange(fetchImpl, timeoutMs, { url: `${baseUrl}${requestPath}`, method: 'GET', headers, allowUnparsed: true }, { signal });
+    } catch (err) {
+      throw new VenueClientError('okx', 'read-failed', redactSecrets(describe(err), creds));
+    }
+    const env = parseOkxReply(reply);
+    if (reply.status === 200 && env.code === '0') return env.data;
+    if (allowNotFound && env.code === '51603') return null;
+    throw new VenueClientError('okx', 'read-failed', redactSecrets(`OKX GET ${path} 失败（HTTP ${reply.status}, code=${env.code ?? 'null'} ${env.msg}）`, creds), env.code ?? undefined);
+  }
+
+  async function signedPost(
+    creds: LiveCredentials,
+    path: string,
+    bodyObj: Record<string, unknown>,
+    callOpts: { signal: AbortSignal; beforeSend?: () => void },
+  ): Promise<{ kind: 'ok'; data: unknown[] } | { kind: 'rejected'; code: string; message: string } | { kind: 'not-sent'; message: string } | { kind: 'uncertain'; code?: string; message: string }> {
+    if (!validCredentials(creds) || !validPassphrase(creds.passphrase)) {
+      return { kind: 'not-sent', message: 'OKX 凭据格式无效' };
+    }
+    const body = JSON.stringify(bodyObj);
+    const headers = {
+      ...okxAuthHeaders(
+        { apiKey: creds.apiKey, apiSecret: creds.apiSecret, passphrase: creds.passphrase },
+        { timestamp: new Date(now()).toISOString(), method: 'POST', requestPath: path, body },
+      ),
+      'Content-Type': 'application/json',
+    };
+    let reply: HttpReply;
+    try {
+      reply = await exchange(
+        fetchImpl,
+        timeoutMs,
+        { url: `${baseUrl}${path}`, method: 'POST', headers, body, allowUnparsed: true },
+        { signal: callOpts.signal, beforeSend: callOpts.beforeSend ?? (() => {}) },
+      );
+    } catch (err) {
+      const isNotSent = (err as { kind?: string })?.kind === 'not-sent';
+      const msg = redactSecrets(describe(err), creds);
+      return isNotSent ? { kind: 'not-sent', message: msg } : { kind: 'uncertain', message: msg };
+    }
+    const env = parseOkxReply(reply);
+    if (reply.status === 200 && env.code === '0') return { kind: 'ok', data: env.data };
+    if (reply.status >= 500 || reply.status === 429 || !env.code) {
+      return { kind: 'uncertain', code: env.code ?? undefined, message: redactSecrets(`OKX POST ${path} 未确认（HTTP ${reply.status}, code=${env.code ?? 'null'} ${env.msg}）`, creds) };
+    }
+    if ((Object.hasOwn(OKX_DENIED_CODES, env.code) || OKX_REJECTED.has(env.code)) && env.data.length === 0) {
+      return { kind: 'rejected', code: env.code, message: redactSecrets(`OKX 拒绝（${env.code}）：${env.msg}`, creds) };
+    }
+    return { kind: 'uncertain', code: env.code, message: redactSecrets(`OKX 未知应答（${env.code}）：${env.msg}`, creds) };
+  }
+
+  return {
+    venue: 'okx',
+    async verifyCredentials(creds, signal): Promise<VerifiedAccountInfo> {
+      const data = await signedGet(creds, '/api/v5/account/config', {}, signal);
+      if (!data || data.length !== 1) throw new BitgetKoruError(502, 'okx_verify_failed', 'OKX 账户配置应答无效');
+      const cfg = record(data[0], 'OKX 账户配置');
+      const uid = typeof cfg.uid === 'string' && OKX_USER_ID.test(cfg.uid) ? cfg.uid : '';
+      if (!uid) throw new BitgetKoruError(502, 'okx_verify_failed', 'OKX 未返回有效 UID');
+      const permStr = typeof cfg.perm === 'string' ? cfg.perm : '';
+      const perms = permStr.split(',').map(p => p.trim()).filter(Boolean);
+      if (perms.includes('read_only') && !perms.includes('trade')) {
+        throw new BitgetKoruError(400, 'read_only_key_rejected', '该 OKX API Key 为只读密钥（缺少 trade 权限），禁止加入交易池');
+      }
+      const permProb = okxPermissionProblem(cfg.perm);
+      if (permProb) throw new BitgetKoruError(400, 'okx_permission_denied', permProb);
+      const ipProb = okxIpProblem(cfg.ip);
+      if (ipProb) throw new BitgetKoruError(400, 'okx_ip_unrestricted', ipProb);
+      const acctProb = okxAccountProblem(cfg.acctLv, cfg.posMode);
+      if (acctProb) throw new BitgetKoruError(400, 'okx_account_mode_unsupported', acctProb);
+      const mainUid = typeof cfg.mainUid === 'string' && OKX_USER_ID.test(cfg.mainUid) ? cfg.mainUid : null;
+      const posMode: OkxPosMode = cfg.posMode === 'long_short_mode' ? 'hedge' : 'one-way';
+      return { venue: 'okx', uid, mainUid, posMode, accountMode: 'cross', warnings: [] };
+    },
+
+    async readBalance(creds, signal): Promise<RemoteBalanceInfo> {
+      const data = await signedGet(creds, '/api/v5/account/balance', { ccy: 'USDT' }, signal);
+      if (!data || data.length !== 1) throw new VenueClientError('okx', 'read-failed', 'OKX 余额应答无效');
+      const acct = record(data[0], 'OKX 余额');
+      const details = Array.isArray(acct.details) ? acct.details.map(item => record(item, 'detail')) : [];
+      const usdt = details.find(d => d.ccy === 'USDT');
+      const equityUsd = optionalFiniteNumber(acct.totalEq ?? usdt?.eq) ?? 0;
+      const availableUsd = optionalFiniteNumber(usdt?.availEq ?? usdt?.availBal) ?? equityUsd;
+      return {
+        equityUsd,
+        availableUsd,
+        imUsd: optionalFiniteNumber(acct.imr),
+        mmUsd: optionalFiniteNumber(acct.mmr),
+        fetchedAt: now(),
+      };
+    },
+
+    async readPositions(creds, posMode, signal): Promise<RemotePositionInfo[]> {
+      const data = await signedGet(creds, '/api/v5/account/positions', { instType: 'SWAP' }, signal);
+      const out: RemotePositionInfo[] = [];
+      for (const item of data ?? []) {
+        const row = record(item, 'OKX 持仓行');
+        if (typeof row.instId !== 'string' || !TARGET_OKX_INST_IDS.has(row.instId)) continue;
+        const symbol = SYMBOL_BY_OKX_INST_ID[row.instId]!;
+        const rawPos = cashAmount(String(row.pos ?? '0'), 'pos');
+        if (isZero(rawPos)) continue;
+        const posSide = row.posSide === 'long' || row.posSide === 'short' ? row.posSide : 'net';
+        const side: 'long' | 'short' = posSide === 'net' ? (cmp(rawPos, '0') > 0 ? 'long' : 'short') : posSide;
+        const qty = absDec(rawPos);
+        const signedQty = side === 'long' ? qty : sub('0', qty);
+        out.push({
+          venue: 'okx',
+          symbol,
+          side,
+          marginMode: row.mgnMode === 'isolated' ? 'isolated' : 'cross',
+          qty,
+          signedQty,
+          avgPx: optionalPrice(row.avgPx, 'avgPx'),
+          markPx: optionalPrice(row.markPx, 'markPx'),
+          unrealizedPnlUsd: optionalFiniteNumber(row.upl),
+        });
+        void posMode;
+      }
+      return out;
+    },
+
+    async readPendingOrders(creds, signal): Promise<{ orders: RemotePendingOrderInfo[]; algos: RemotePendingOrderInfo[] }> {
+      const orders: RemotePendingOrderInfo[] = [];
+      const seenOrders = new Set<string>();
+      const orderGuard = createPageCursorGuard('OKX 挂单游标重复');
+      let after = '';
+      for (let page = 0; page < MAX_PAGES; page++) {
+        const data = await signedGet(creds, '/api/v5/trade/orders-pending', { instType: 'SWAP', limit: String(PAGE_SIZE), ...(after ? { after } : {}) }, signal);
+        const rows = data ?? [];
+        let lastId = '';
+        for (const item of rows) {
+          const row = record(item, 'OKX 挂单');
+          const ordId = identifier(row.ordId, 'ordId');
+          lastId = ordId;
+          if (seenOrders.has(ordId)) throw new VenueClientError('okx', 'read-failed', 'OKX 挂单重复');
+          seenOrders.add(ordId);
+          if (typeof row.instId !== 'string' || !TARGET_OKX_INST_IDS.has(row.instId)) continue;
+          orders.push({
+            venue: 'okx',
+            symbol: SYMBOL_BY_OKX_INST_ID[row.instId]!,
+            ordId,
+            clOrdId: typeof row.clOrdId === 'string' ? row.clOrdId : '',
+            side: row.side === 'sell' ? 'sell' : 'buy',
+            reduceOnly: row.reduceOnly === true || row.reduceOnly === 'true',
+            orderType: String(row.ordType ?? 'post_only'),
+            tif: String(row.ordType ?? 'post_only'),
+            qty: amount(String(row.sz ?? '0'), 'sz', 'nonnegative'),
+            filledQty: amount(String(row.accFillSz ?? '0'), 'accFillSz', 'nonnegative'),
+            price: String(row.px ?? '0'),
+            isAlgo: false,
+          });
+        }
+        if (rows.length < PAGE_SIZE) break;
+        if (!lastId) break;
+        try {
+          orderGuard(lastId, rows.length);
+        } catch (err) {
+          throw new VenueClientError('okx', 'read-failed', redactSecrets(describe(err), creds));
+        }
+        after = lastId;
+      }
+
+      const algos: RemotePendingOrderInfo[] = [];
+      const seenAlgos = new Set<string>();
+      for (const ordType of OKX_ALGO_TYPES) {
+        const data = await signedGet(creds, '/api/v5/trade/orders-algo-pending', { instType: 'SWAP', ordType, limit: String(PAGE_SIZE) }, signal);
+        for (const item of data ?? []) {
+          const row = record(item, 'OKX 策略单');
+          if (typeof row.instId !== 'string' || !TARGET_OKX_INST_IDS.has(row.instId)) continue;
+          const algoId = identifier(row.algoId, 'algoId');
+          if (seenAlgos.has(algoId)) continue;
+          seenAlgos.add(algoId);
+          algos.push({
+            venue: 'okx',
+            symbol: SYMBOL_BY_OKX_INST_ID[row.instId]!,
+            ordId: algoId,
+            clOrdId: typeof row.algoClOrdId === 'string' ? row.algoClOrdId : '',
+            side: row.side === 'sell' ? 'sell' : 'buy',
+            reduceOnly: row.reduceOnly === true || row.reduceOnly === 'true',
+            orderType: ordType,
+            tif: 'algo',
+            qty: amount(String(row.sz ?? '0'), 'sz', 'nonnegative'),
+            filledQty: '0',
+            price: String(row.px ?? row.triggerPx ?? '0'),
+            isAlgo: true,
+          });
+        }
+      }
+      return { orders, algos };
+    },
+
+    async readTiers(_creds, symbol, signal): Promise<VenueTierResult> {
+      try {
+        const instId = OKX_INST_ID_BY_SYMBOL[symbol];
+        const url = `${baseUrl}/api/v5/public/position-tiers?instType=SWAP&tdMode=cross&instId=${encodeURIComponent(instId)}`;
+        const reply = await exchange(fetchImpl, timeoutMs, { url, method: 'GET' }, { signal });
+        const env = parseOkxReply(reply);
+        if (reply.status === 200 && env.code === '0' && env.data.length > 0) {
+          const tiers: LeverageTier[] = [];
+          for (const item of env.data) {
+            if (!isRecord(item)) continue;
+            const maxSz = optionalFiniteNumber(item.maxSz);
+            const lev = optionalFiniteNumber(item.maxLever);
+            const mmr = optionalFiniteNumber(item.mmr);
+            const imr = optionalFiniteNumber(item.imr) ?? (lev && lev > 0 ? 1 / lev : null);
+            if (!lev || lev <= 0 || !mmr || mmr <= 0 || !imr) continue;
+            tiers.push({ maxNotionalUsd: null, maxShares: maxSz && maxSz > 0 ? maxSz : null, maxLeverage: lev, imr, mmr });
+          }
+          if (tiers.length > 0) {
+            tiers.sort((a, b) => (a.maxShares ?? Infinity) - (b.maxShares ?? Infinity));
+            return { tiers, source: 'venue' };
+          }
+        }
+      } catch {
+        // fallback below
+      }
+      return { tiers: [...VERIFIED_FALLBACK_TIERS.okx[symbol]], source: 'fallback' };
+    },
+
+    async placeOrder(creds, input, options): Promise<PlaceOrderOutcome> {
+      try {
+        assertAllowedDirection('okx', input.symbol, input.side, input.reduceOnly);
+      } catch (err) {
+        return { kind: 'not-sent', message: describe(err) };
+      }
+      const instId = OKX_INST_ID_BY_SYMBOL[input.symbol];
+      const posSide = input.posMode === 'one-way'
+        ? 'net'
+        : ((input.side === 'buy') !== input.reduceOnly ? 'long' : 'short');
+      const body: Record<string, unknown> = {
+        instId,
+        tdMode: 'cross',
+        clOrdId: input.clOrdId,
+        side: input.side,
+        posSide,
+        ordType: input.orderType,
+        px: input.price,
+        sz: input.qty,
+        ...(input.posMode === 'one-way' ? { reduceOnly: input.reduceOnly } : {}),
+      };
+      const res = await signedPost(creds, '/api/v5/trade/order', body, { signal: options.signal, beforeSend: options.beforeSend });
+      if (res.kind === 'not-sent') return res;
+      if (res.kind === 'uncertain') return res;
+      if (res.kind === 'rejected') {
+        return {
+          kind: 'rejected',
+          code: res.code,
+          message: res.message,
+          postOnlyRejected: input.orderType === 'post_only' && res.code === '51006',
+        };
+      }
+      try {
+        if (res.data.length !== 1) throw new ShapeError('OKX 下单回执不是单条记录');
+        const row = record(res.data[0], 'OKX 下单回执');
+        if (row.sCode !== '0') {
+          const sCode = typeof row.sCode === 'string' ? row.sCode : '';
+          const sMsg = typeof row.sMsg === 'string' ? row.sMsg : '';
+          if (sCode && OKX_REJECTED.has(sCode) && (row.ordId === '' || row.ordId === undefined || row.ordId === null)) {
+            return {
+              kind: 'rejected',
+              code: sCode,
+              message: redactSecrets(`OKX 拒绝（${sCode}）：${sMsg}`, creds),
+              postOnlyRejected: input.orderType === 'post_only' && (sCode === '51006' || sMsg.toLowerCase().includes('post')),
+            };
+          }
+          return { kind: 'uncertain', code: sCode || undefined, message: redactSecrets(`OKX 下单回执异常（sCode=${sCode}）`, creds) };
+        }
+        const ordId = checkedOrderId(row.ordId);
+        if (row.clOrdId !== input.clOrdId) throw new ShapeError('OKX clOrdId 不一致');
+        return { kind: 'accepted', ordId, clOrdId: input.clOrdId, ts: optionalMillis(row.ts, 'ts') ?? now() };
+      } catch (err) {
+        return { kind: 'uncertain', message: redactSecrets(`OKX 下单回执无法解析：${describe(err)}`, creds) };
+      }
+    },
+
+    async queryOrder(creds, params, signal): Promise<RemoteOrderDetailInfo | null> {
+      if (!params.ordId && !params.clOrdId) throw new VenueClientError('okx', 'read-failed', '查单缺少 ordId 与 clOrdId');
+      const instId = OKX_INST_ID_BY_SYMBOL[params.symbol];
+      const data = await signedGet(creds, '/api/v5/trade/order', { instId, ...(params.ordId ? { ordId: params.ordId } : { clOrdId: params.clOrdId! }) }, signal, true);
+      if (data === null) return null;
+      if (data.length === 0) throw new VenueClientError('okx', 'read-failed', 'OKX 查单成功但返回空数据（L093）');
+      try {
+        const row = record(data[0], 'OKX 委托详情');
+        const ordId = checkedOrderId(row.ordId, params.ordId ?? undefined);
+        const rawState = String(row.state ?? '');
+        let status: RemoteOrderDetailInfo['status'];
+        if (rawState === 'live') status = 'working';
+        else if (rawState === 'partially_filled') status = 'partially_filled';
+        else if (rawState === 'filled') status = 'filled';
+        else if (rawState === 'canceled' && row.ordType === 'post_only' && row.cancelSource === '31') status = 'expired';
+        else if (rawState === 'canceled' || rawState === 'mmp_canceled') status = 'canceled';
+        else throw new ShapeError(`无法识别的 OKX 状态：${rawState}`);
+        const filledQty = amount(String(row.accFillSz || '0'), 'accFillSz', 'nonnegative');
+        const qty = amount(String(row.sz), 'sz', 'positive');
+        return {
+          venue: 'okx',
+          symbol: params.symbol,
+          ordId,
+          clOrdId: typeof row.clOrdId === 'string' ? row.clOrdId : '',
+          side: row.side === 'sell' ? 'sell' : 'buy',
+          reduceOnly: row.reduceOnly === true || row.reduceOnly === 'true',
+          orderType: String(row.ordType ?? 'post_only'),
+          tif: String(row.ordType ?? 'post_only'),
+          qty,
+          filledQty,
+          avgPx: isZero(filledQty) ? null : optionalPrice(row.avgPx, 'avgPx'),
+          fee: row.fee !== undefined && row.fee !== '' ? cashAmount(String(row.fee), 'fee') : '0',
+          feeCcy: typeof row.feeCcy === 'string' ? row.feeCcy : 'USDT',
+          status,
+          terminal: status === 'filled' || status === 'canceled' || status === 'expired',
+          updatedAt: millis(row.uTime || row.cTime, 'uTime'),
+        };
+      } catch (err) {
+        throw new VenueClientError('okx', 'read-failed', redactSecrets(`OKX 查单解析失败：${describe(err)}`, creds));
+      }
+    },
+
+    async cancelOrder(creds, params, options): Promise<CancelOrderOutcome> {
+      if (!params.ordId && !params.clOrdId) return { kind: 'not-sent', message: '撤单缺少 ordId 与 clOrdId' };
+      const instId = OKX_INST_ID_BY_SYMBOL[params.symbol];
+      const res = await signedPost(creds, '/api/v5/trade/cancel-order', { instId, ...(params.ordId ? { ordId: params.ordId } : { clOrdId: params.clOrdId }) }, { signal: options.signal, beforeSend: options.beforeSend });
+      if (res.kind !== 'ok') return res;
+      try {
+        const row = record(res.data[0], 'OKX 撤单回执');
+        if (row.sCode === '51400') return { kind: 'already_closed', code: '51400', message: String(row.sMsg ?? '订单已终态') };
+        if (row.sCode !== '0') return { kind: 'uncertain', code: String(row.sCode ?? ''), message: `OKX 撤单异常（sCode=${String(row.sCode ?? '')}）` };
+        return { kind: 'accepted', ordId: checkedOrderId(row.ordId, params.ordId ?? undefined), clOrdId: typeof row.clOrdId === 'string' ? row.clOrdId : (params.clOrdId ?? '') };
+      } catch (err) {
+        return { kind: 'uncertain', message: redactSecrets(`OKX 撤单回执解析失败：${describe(err)}`, creds) };
+      }
+    },
+
+    async readOrderFills(creds, params, signal): Promise<BitgetKoruOrderFill[]> {
+      const instId = OKX_INST_ID_BY_SYMBOL[params.symbol];
+      const byTradeId = new Map<string, BitgetKoruOrderFill>();
+      const seenBillIds = new Set<string>();
+      const cursorGuard = createPageCursorGuard('OKX 成交 billId 分页游标重复');
+      let after = '';
+      let prevBillNum: bigint | null = null;
+
+      for (let page = 0; ; page++) {
+        if (page >= MAX_PAGES) throw new VenueClientError('okx', 'read-failed', 'OKX 成交明细超过分页上限（L093）');
+        const data = await signedGet(creds, '/api/v5/trade/fills', { instType: 'SWAP', instId, ordId: params.ordId, limit: String(PAGE_SIZE), ...(after ? { after } : {}) }, signal);
+        const rows = data ?? [];
+        let lastBillId = '';
+        for (const item of rows) {
+          const row = record(item, 'OKX 成交行');
+          if (row.instId !== instId) throw new VenueClientError('okx', 'read-failed', 'OKX 成交合约不一致');
+          const ordId = checkedOrderId(row.ordId, params.ordId);
+          const tradeId = identifier(row.tradeId, 'tradeId');
+          const billId = identifier(row.billId, 'billId');
+          if (!/^\d{1,30}$/.test(billId)) throw new VenueClientError('okx', 'read-failed', `OKX billId 格式无效：${billId}`);
+          if (seenBillIds.has(billId)) throw new VenueClientError('okx', 'read-failed', `OKX billId(${billId}) 重复（L093）`);
+          const curNum = BigInt(billId);
+          if (prevBillNum !== null && curNum >= prevBillNum) {
+            throw new VenueClientError('okx', 'read-failed', `OKX billId 未严格递减（${billId} >= ${prevBillNum}）`);
+          }
+          seenBillIds.add(billId);
+          prevBillNum = curNum;
+          lastBillId = billId;
+
+          const qty = amount(String(row.fillSz), 'fillSz', 'positive');
+          const price = amount(String(row.fillPx), 'fillPx', 'positive');
+          const fee = row.fee !== undefined && row.fee !== '' ? cashAmount(String(row.fee), 'fee') : '0';
+          const existing = byTradeId.get(tradeId);
+          if (existing) {
+            if (cmp(existing.qty, qty) !== 0 || cmp(existing.price, price) !== 0) {
+              throw new VenueClientError('okx', 'read-failed', `OKX 重复 tradeId=${tradeId} 冲突`);
+            }
+          } else {
+            byTradeId.set(tradeId, {
+              tradeId,
+              ordId,
+              symbol: params.symbol,
+              side: row.side === 'sell' ? 'sell' : 'buy',
+              qty,
+              price,
+              fee,
+              feeCcy: typeof row.feeCcy === 'string' ? row.feeCcy : 'USDT',
+              ts: millis(row.ts ?? row.fillTime, 'ts'),
+            });
+          }
+        }
+        if (rows.length < PAGE_SIZE) break;
+        if (!lastBillId) throw new VenueClientError('okx', 'read-failed', 'OKX 成交分页缺少 billId');
+        try {
+          cursorGuard(lastBillId, rows.length);
+        } catch (err) {
+          throw new VenueClientError('okx', 'read-failed', redactSecrets(describe(err), creds));
+        }
+        after = lastBillId;
+      }
+      return [...byTradeId.values()].sort((a, b) => a.ts - b.ts || a.tradeId.localeCompare(b.tradeId));
+    },
+  };
+}

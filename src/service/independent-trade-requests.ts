@@ -12,7 +12,7 @@ interface IndependentTradeViews {
   options?: Parameters<typeof optionsTradeRequests>[0];
   mev?: Parameters<typeof mevTradeRequests>[0];
   exdivArb?: Parameters<typeof exdivArbTradeRequests>[0];
-  exdivArbOkxKoru?: Parameters<typeof exdivArbTradeRequests>[1];
+  exdivArbBitgetKoru?: Parameters<typeof exdivArbTradeRequests>[1];
 }
 
 export function independentTradeRequestReaders(views: IndependentTradeViews): TradeRequestStatusReaders {
@@ -21,6 +21,6 @@ export function independentTradeRequestReaders(views: IndependentTradeViews): Tr
     apyx: apyxTradeRequests(views.apyx, views.apyxFlashLoop),
     options: optionsTradeRequests(views.options),
     mev: mevTradeRequests(views.mev),
-    'exdiv-arb': exdivArbTradeRequests(views.exdivArb, views.exdivArbOkxKoru),
+    'exdiv-arb': exdivArbTradeRequests(views.exdivArb, views.exdivArbBitgetKoru),
   };
 }

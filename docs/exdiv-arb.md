@@ -1,6 +1,43 @@
-# `exdiv-arb`：美股 ETF 除息套利模块（路径 A / B / C 与 OKX 原生 1:3 Maker-Taker）
+# `exdiv-arb`：美股 ETF 除息套利模块（路径 A / B / C 与 Bitget 50× 跨所四腿 + 海力士护盾）
 
-## 2026-12-23 · OKX 原生 1:3 二期：多账户 40× 甜点档凭据池与全局单令牌轮转调度（R3，回滚版本 `v0.358.2`）
+## 2026-12-24 · 替换单所 OKX KORU 为 Bitget 50× 跨所四腿 + 海力士保证金护盾（R3，回滚版本 `v0.367.0`）
+
+- **用户可见行为**：
+  - 完整移除旧单所 OKX `KORU − 3×EWY` 专页与执行模块（`src/exdiv-arb/okx-koru/*`、`#/exdiv-arb/okx-koru`、`ExDivOkxKoruTab` / `OkxKoruPoolPanel` / `OkxKoruPreviews`、`exdiv-okx-koru.sqlite` 接线与旧测试），在 `#/exdiv-arb` 中替换为独立页签 **「Bitget 50× 四腿」**（`#/exdiv-arb/bitget-koru`）；原有 `exdiv-arb` 事件日历、`cross-desk`、`koru-monitor`（Direxion `KORU.csv` 穿透监控）与既有页签保持不变。
+  - **四腿跨所收息 + 同所全仓海力士护盾**：
+    - Bitget 端（50× 档至 $100 万，≤$20 万 75×）：腿 1 **多 `KORUUSDT`**（切价补息 +D，**严禁在 Bitget 做空 `KORUUSDT`**）；腿 3 **空海力士**（默认名义比例 `1.5× Q_KORU`，支持 `split_50_50` 拆分 `SKHYNIXUSDT` + `SKHYUSDT`、`skhynix_only` 或 `skhy_only`，双合约独立计档锁甜点档）。
+    - 对手所端（支持 **Binance 单号**（`standard`/`portfolio-margin`）或 **OKX 单号/最多 16 专户池**）：腿 2 **空 `KORUUSDT` / `KORU-USDT-SWAP`**（豁免不扣息）；腿 4 **多海力士**（按基础股数与 Bitget 同合约严格 1:1 匹配，海力士全局净敞口 = 0）。
+  - **关键风控与实盘安全边界**：
+    - **Bitget 派息队列与条款强门禁**：实盘开仓/加仓前必须显式核实并确认 `KORUUSDT` 在现金股息结算队列内、填写快照时间（如美东收盘 05:00 或盘后 09:00 UTC+8）、结算口径（`estimated` / `announced`）、预期派息率与 `reduce-only` 窗口；条款任一字段修改会递增 `termsRevision` 并清除旧确认，未确认/不匹配/处于只减窗口时阻断实盘开仓（只减平仓与减险修复按 L084 不受阻断）。
+    - **除息瞬时 -5% 滞后防爆仓护栏**：实时计算双边分档 IM / MM、可容忍跟踪偏离 %，以及 `(Bitget 权益 − MM) / Q_KORU` 与扣减 `-5%` 切价冲击后的剩余缓冲；默认硬护栏 `(Bitget 权益 − MM) / Q_KORU >= 7.5%`（页面可调，安全下限 `6.0%`，冲击跌幅下限 `5.0%`），低于阈值告警并拦截继续开仓/加仓。
+    - **甜点档硬帽与 L205 共用账户保护**：默认 Bitget 单合约 ≤$200k、BN/OKX 海力士单合约 ≤$200k、BN KORU ≤$250k、OKX KORU ≤50,000 股；实时识别外部存量仓位（如 CrossEx 的 BN KORU 空单），计入分档与可用保证金，绝不认领或误平外部仓位；注册 `l205Claims()` 覆盖 `bitget` / `binance` / `okx` 真实 UID，并在在途与 `attention` 期间持锁。
+    - **Maker 优先四腿分批与残腿语义**：优先 Post-Only 挂单（尤其占总名义 60% 的海力士腿）+ 有界追价 + 部成撤余零挂单 L234 屏障，再按新鲜双边盘口完成配套对冲（Post-Only 追价后可选 IOC 滑点保护）；发单前同步落盘意图与 23 位确定性 `bk1...` `clOrdId`；超时/查无/撤单回执绝不单独判未成交，按 L039/L093/L212 核清或转 `attention` 锁住涉及合约等待人工确认；提供 `reduceOnly` 只减分批平仓、跨所同品种净敞口监控（KORU / SKHYNIX / SKHY / 总名义偏差）、残腿一键修复预览确认与 L233 ≥3s 双读人工交接（`handoff`）。
+    - **实时行情、资金费陷阱与资金配比试算**：实时展示三所 `KORU` / `SKHYNIX` / `SKHY` 盘口深度、跨所基差、资金费率（含除息前冬令时 08:00 UTC+8 负资金费陷阱告警）、各所档位 IM/MM、输入总本金（如 `$60,000`）自动输出 Bitget / 对手所推荐配资比例、安全最大 `Q_KORU`、四腿往返费用与预计净 ROI。
+  - **安全与权限**：20 条 `/api/exdiv-arb/bitget-koru/*` 路由（1 GET + 19 POST）全部对 `read-token` 返回 403，且 `/api/exdiv-arb/state` 剥离 `bitgetKoru` 字段；14 条写/凭据路由按 Step-Up `live_start` / `force_unwind` / `emergency_stop` / `wallet_credential` 分级（`open`/`close`/`stop`/`rebalance` 归 `trade` 档）；全部写操作强制 `requestId` 幂等回执。
+- **影响面与待改文件**：
+  - **删除旧模块与旧测试（22 文件）**：`src/exdiv-arb/okx-koru/*`（9 文件）、`test/exdiv-okx-koru-{client,engine,pool,rebalance,wiring}.test.ts`、`test/helpers/fake-okx-koru.ts`、`web/src/exdiv-arb/{ExDivOkxKoruTab.tsx,OkxKoruPoolPanel.tsx,OkxKoruPreviews.tsx,okx-koru-form.ts,use-okx-koru.ts}`、`web/test/okx-koru-form.test.mjs`、`web/browser/exdiv-okx-koru.test.mjs`。
+  - **新增后端隔离子模块与测试**：`src/exdiv-arb/bitget-koru/{types,store,pricing,accounts,market,clients,order-runner,engine}.ts`（独立库 `<dataDir>/exdiv-bitget-koru.sqlite` `user_version=1` 与凭据文件 `<dataDir>/exdiv-bitget-koru-accounts.json` v1，0600 原子写 + L207 核验）、`test/helpers/fake-bitget-koru.ts`、`test/exdiv-bitget-koru-{pricing,clients,engine,pool,wiring}.test.ts`。
+  - **修改平台与服务接线**：`src/exdiv-arb/{http,module,scheduler}.ts`、`src/service/{exdiv-arb,domain-assembly,l205-wiring,independent-trade-requests,main}.ts`、`src/security/{step-up,step-up-scope}.ts`、`scripts/dev-exdiv-arb.ts`、`test/{read-token,security-audit,workspace-nav}.test.ts`。
+  - **新增与修改前端**：新增 `web/src/exdiv-arb/{bitget-koru-form.ts,use-bitget-koru.ts,BitgetKoruPreviews.tsx,BitgetKoruAccountsPanel.tsx,ExDivBitgetKoruTab.tsx}`、`web/test/bitget-koru-form.test.mjs`、`web/browser/exdiv-bitget-koru.test.mjs`；修改 `web/src/exdiv-arb/{ExDivArbPage.tsx,exdiv-arb-form.ts,exdiv-arb.css}`、`web/src/{api.ts,route-parse.ts}`、`web/src/shared/pending-trade-labels.ts`、`web/test/api.test.mjs`。
+  - **文档**：更新 `docs/{exdiv-arb,frontend,module-index}.md`，新增独立审查记录 `docs/reviews/2026-12-24-exdiv-bitget-koru.md`。
+  - **明确不改**：`src/live/{bitget,bitget-market,bitget-account,binance,okx,native-symbol-rules}.ts`（零扩散影响现有实盘模块）、`src/crossex/*`（保留 `gate-okx-koru-1x`）、`src/exdiv-arb/{calendar,cross-desk,executor,koru-monitor,store,types}.ts`、`exdiv-arb.sqlite`、`executor-live.sqlite`、`config.json`、`deploy/install.sh` 与历史审查记录 `docs/reviews/2026-12-22-exdiv-okx-koru.md`、`docs/reviews/2026-12-23-exdiv-okx-koru-pool.md`。
+- **失败路径与回滚版本（回滚版本 `v0.367.0`，基线 `9a7b8016`）**：
+  - `exdiv-bitget-koru.sqlite` 损坏或 `user_version > 1` → 仅降级 `bitget-koru` 子引擎（503 `exdiv_bitget_koru_degraded`）并向 L205 上报 fail-closed，不拖垮 `exdiv-arb` 主模块与 CrossEx。
+  - 未确认派息队列/条款变动/处于 `reduce-only` 窗口 → 硬拒绝开仓/加仓，L084 只减与减险修复不受阻断。
+  - `(Bitget 权益 − MM) / Q_KORU < minBitgetLagBufferPct` 或 `-5%` 冲击后低于 MM → 告警并硬拦截继续开仓/加仓；试图在 Bitget 开空 `KORUUSDT` → 双层硬拒单。
+  - 凭据文件 L207 篡改/非 0600/删档 → 立即清空内存密钥并拒单，有持仓/未决单的 UID 继续保留 L205 占仓声明；存在 `activeJob` 时拒改凭据文件。
+  - 远端存在外部存量仓位（L205）→ 计入档位与保证金占用，但只减与修复严格封顶于 `moduleOwnedQty` 与同侧实仓，绝不误平外部仓；对冲失败、超时未知单、成交量冲突或 L234 滞留异常 → 保留意图与锁并转 `attention`，需 `reconcile` / `repair` / L233 双读 `handoff` 人工闭环。
+  - 发单后 SQLite 写盘失败置 `ledgerBlocked=true` → 任何故障策略下锁停全模块并告警。
+  - **回滚步骤**：先停用在途任务、在 `#/exdiv-arb/bitget-koru` 只减平清全部四腿仓位并核清 `attention` 与远端零挂单；归档移走 `<dataDir>/exdiv-bitget-koru.sqlite*` 与 `<dataDir>/exdiv-bitget-koru-accounts.json` 后按标准流程回退 `v0.367.0`。主库、`exdiv-arb.sqlite` 与 `config.json` 无迁移可无损回退。
+- **范围外事项**：
+  - 不自动调整三所杠杆倍数、保证金模式或持仓模式，不执行跨所或主/子账户间自动划转；
+  - 不开放只读令牌访问 `/api/exdiv-arb/bitget-koru/*`；
+  - 不改动 `src/live/*` 全局连接器准入规则、`src/crossex/*`、`deploy/install.sh`；
+  - 全程以替身与隔离临时库验收，不触碰真实账户下单、`probes/` 或服务器部署，禁止 WSL。
+
+---
+
+## 2026-12-23 · OKX 原生 1:3 二期（历史已替换，保留记录）：多账户 40× 甜点档凭据池与全局单令牌轮转调度（R3，回滚版本 `v0.358.2`）
 
 - **用户可见行为**：
   - **多账户 40× 甜点档凭据池（无损兼容一期单户）**：扩展 `exdiv-okx-account.json`（上限 16 个专户）支持录入、命名标签、启用/停用、凭据轮换与移除多个 OKX 原生全仓（`cross`）主/子账户 API Key，并支持可选接入平台既有非只读全仓 `native`（`okx-account.json`）/`oil`（`config.oil`）OKX 账户；仅配 1 个账户时与一期行为完全兼容。保存时逐号向 `/api/v5/account/config` 核验真实 UID、`mainUid`、全仓模式（`cross`）、持仓模式（`posMode`）、仅 `read_only,trade` 权限与 IP 白名单，按真实 UID 跨来源严格去重；全池凭据 0600 原子改名落盘 + 每次签名前 L207 文件身份复核；每个启用 UID 按字典序独立持有进程锁与 Linux 抽象套接字跨进程锁并各自执行 L205 跨模块合约互斥与配额检查；严禁资产总账只读 OKX Key；前端与日志仅显示标签与打码 UID/API Key。

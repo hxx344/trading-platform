@@ -16,7 +16,7 @@ test('every address keeps its entry and gets the workspace of the plan', () => {
     // 已下线的 #/cex-wick 与 #/aster-wick 均回落到总览驾驶舱。
     ['#/cex-wick', 'overview', '总览与资产'], ['#/cex-wick/universe', 'overview', '总览与资产'], ['#/cex-wick/settings', 'overview', '总览与资产'], ['#/cex-wick/history', 'overview', '总览与资产'], ['#/cex-wick/unknown', 'overview', '总览与资产'],
     ['#/aster-wick', 'overview', '总览与资产'], ['#/aster-wick/settings', 'overview', '总览与资产'],
-    ['#/crossex', 'crossex', '交易中心'], ['#/exdiv-arb', 'exdiv-arb', '交易中心'], ['#/exdiv-arb/desk', 'exdiv-arb', '交易中心'], ['#/exdiv-arb/positions', 'exdiv-arb', '交易中心'], ['#/exdiv-arb/settings', 'exdiv-arb', '交易中心'], ['#/exdiv-arb/unknown', 'overview', '总览与资产'],
+    ['#/crossex', 'crossex', '交易中心'], ['#/exdiv-arb', 'exdiv-arb', '交易中心'], ['#/exdiv-arb/desk', 'exdiv-arb', '交易中心'], ['#/exdiv-arb/positions', 'exdiv-arb', '交易中心'], ['#/exdiv-arb/settings', 'exdiv-arb', '交易中心'], ['#/exdiv-arb/bitget-koru', 'exdiv-arb', '交易中心'], ['#/exdiv-arb/okx-koru', 'overview', '总览与资产'], ['#/exdiv-arb/unknown', 'overview', '总览与资产'],
     ['#/mev', 'mev', '链上'], ['#/mev/opportunities', 'mev', '链上'], ['#/mev/transactions', 'mev', '链上'], ['#/mev/pools', 'mev', '链上'], ['#/mev/settings', 'mev', '链上'], ['#/mev/deploy', 'mev', '链上'], ['#/mev/unknown', 'overview', '总览与资产'],
     ['#/chain-arb', 'chain-arb', '链上'],
     ['#/apyx', 'apyx', '链上'],

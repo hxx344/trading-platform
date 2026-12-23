@@ -17,8 +17,8 @@ const trades = new Set([
   '/api/apyx/flash-loop/live-test/open', '/api/mev/live/start', '/api/mev/live/stop',
   '/api/crossex/start', '/api/crossex/balance', '/api/crossex/rebalance',
   '/api/exdiv-arb/open', '/api/exdiv-arb/rebalance', '/api/exdiv-arb/close',
-  '/api/exdiv-arb/okx-koru/open', '/api/exdiv-arb/okx-koru/close', '/api/exdiv-arb/okx-koru/stop',
-  '/api/exdiv-arb/okx-koru/rebalance', '/api/options/tasks', '/api/options/rfq/execute',
+  '/api/exdiv-arb/bitget-koru/open', '/api/exdiv-arb/bitget-koru/close', '/api/exdiv-arb/bitget-koru/stop',
+  '/api/exdiv-arb/bitget-koru/rebalance', '/api/options/tasks', '/api/options/rfq/execute',
   '/api/kill-switch', '/api/risk/kill-switch',
 ]);
 

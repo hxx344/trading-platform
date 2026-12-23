@@ -1,17 +1,17 @@
-// 除息套利后台定时循环：行情刷新、自动规则触发、机会告警、独立 KORU 实物穿透刷新与 OKX 原生 1:3 轮询（遵循 L049 互不阻塞并扣除本轮耗时）。
+// 除息套利后台定时循环：行情刷新、自动规则触发、机会告警、独立 KORU 实物穿透刷新与 Bitget 50× 四腿轮询（遵循 L049 互不阻塞并扣除本轮耗时）。
 import type { RunContext } from '../executor-module.ts';
 import type { ExDivEngine } from './executor.ts';
 import { KORU_DEFAULT_FAILURE_COOLDOWN_MS, KORU_DEFAULT_SUCCESS_COOLDOWN_MS } from './koru-monitor.ts';
-import type { OkxKoruEngine } from './okx-koru/types.ts';
+import type { BitgetKoruEngine } from './bitget-koru/types.ts';
 import { sanitizeErrorText } from './types.ts';
 
 export interface ExDivSchedulerOptions {
   engine?: ExDivEngine | undefined;
-  okxKoru?: OkxKoruEngine | undefined;
+  bitgetKoru?: BitgetKoruEngine | undefined;
   intervalMs?: number;
   koruIntervalMs?: number;
   koruFailureIntervalMs?: number;
-  okxKoruIntervalMs?: number;
+  bitgetKoruIntervalMs?: number;
   log?: (line: string) => void;
 }
 
@@ -35,7 +35,7 @@ export function createExDivScheduler(options: ExDivSchedulerOptions) {
   const intervalMs = options.intervalMs ?? 15_000;
   const koruIntervalMs = options.koruIntervalMs ?? KORU_DEFAULT_SUCCESS_COOLDOWN_MS;
   const koruFailureIntervalMs = options.koruFailureIntervalMs ?? Math.min(KORU_DEFAULT_FAILURE_COOLDOWN_MS, koruIntervalMs);
-  const okxKoruIntervalMs = options.okxKoruIntervalMs ?? 4_000;
+  const bitgetKoruIntervalMs = options.bitgetKoruIntervalMs ?? 4_000;
   const log = options.log ?? (() => {});
 
   async function mainLoop(ctx: RunContext, signal: AbortSignal): Promise<void> {
@@ -100,29 +100,26 @@ export function createExDivScheduler(options: ExDivSchedulerOptions) {
     }
   }
 
-  async function okxKoruLoop(ctx: RunContext, signal: AbortSignal): Promise<void> {
-    const okx = options.okxKoru;
-    if (!okx) return;
+  async function bitgetKoruLoop(ctx: RunContext, signal: AbortSignal): Promise<void> {
+    const bg = options.bitgetKoru;
+    if (!bg) return;
     while (!ctx.stopped() && !signal.aborted) {
       const started = Date.now();
       try {
-        await okx.refreshMarket(signal);
-        if (!ctx.stopped() && !signal.aborted) {
-          await okx.evaluateAutoRebalance(signal);
-        }
+        await bg.tickAuto();
       } catch (err) {
         if (!ctx.stopped() && !signal.aborted) {
-          log(`除息套利 OKX 原生调度轮询异常：${sanitizeErrorText(err)}`);
+          log(`除息套利 Bitget 50× 四腿调度轮询异常：${sanitizeErrorText(err)}`);
         }
       }
       const elapsed = Date.now() - started;
-      await pauseOrAbort(ctx, Math.max(Math.min(1_000, okxKoruIntervalMs), okxKoruIntervalMs - elapsed), signal);
+      await pauseOrAbort(ctx, Math.max(Math.min(1_000, bitgetKoruIntervalMs), bitgetKoruIntervalMs - elapsed), signal);
     }
   }
 
   return {
     async run(ctx: RunContext, signal: AbortSignal): Promise<void> {
-      await Promise.all([mainLoop(ctx, signal), koruLoop(ctx, signal), crossLoop(ctx, signal), okxKoruLoop(ctx, signal)]);
+      await Promise.all([mainLoop(ctx, signal), koruLoop(ctx, signal), crossLoop(ctx, signal), bitgetKoruLoop(ctx, signal)]);
     },
   };
 }

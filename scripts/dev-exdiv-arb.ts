@@ -7,14 +7,7 @@ import { join } from 'node:path';
 import { parseArgs } from 'node:util';
 import { createExecutor } from '../src/executor.ts';
 import { exdivArbHttp, exdivArbTradeRequests } from '../src/exdiv-arb/http.ts';
-import {
-  OKX_EWY_INST_ID,
-  OKX_EWY_ULY,
-  OKX_KORU_INST_ID,
-  OKX_KORU_ULY,
-  OKX_KORU_VERIFIED_SPECS,
-  type OkxKoruInstId,
-} from '../src/exdiv-arb/okx-koru/types.ts';
+import type { BitgetKoruEngine } from '../src/exdiv-arb/bitget-koru/types.ts';
 import { openExDivStore } from '../src/exdiv-arb/store.ts';
 import { runExecutor } from '../src/runtime.ts';
 import { openExDivArb } from '../src/service/exdiv-arb.ts';
@@ -98,92 +91,372 @@ let mockAvailableBalance = 25_000;
 let mockOrderSeq = 10_000;
 const mockOrders = new Map<string, Record<string, unknown>>();
 
-// OKX 原生 1:3 Maker-Taker 离线替身状态（严格对齐 EWY-USDT-SWAP / KORU-USDT-SWAP 已实查合约参数）
-const OKX_QUOTES: Record<OkxKoruInstId, { mid: number; indexPrice: number; fundingRate: number; tickDecimals: number }> = {
-  [OKX_EWY_INST_ID]: { mid: 120.78, indexPrice: 120.78, fundingRate: 0.00005, tickDecimals: 2 },
-  [OKX_KORU_INST_ID]: { mid: 5.802, indexPrice: 5.84, fundingRate: 0.00003, tickDecimals: 3 },
-};
-const okxPositions = new Map<OkxKoruInstId, { qty: number; avgPx: number }>();
-interface MockOkxOrder {
-  ordId: string;
-  clOrdId: string;
-  instId: OkxKoruInstId;
-  tdMode: 'cross';
-  side: 'buy' | 'sell';
-  posSide: string;
-  ordType: string;
-  px: string;
-  sz: string;
-  accFillSz: string;
-  avgPx: string;
-  fee: string;
-  feeCcy: string;
-  state: string;
-  reduceOnly: string;
-  cancelSource: string;
-  cTime: string;
-  uTime: string;
-}
-interface MockOkxFill {
-  billId: string;
-  tradeId: string;
-  ordId: string;
-  instId: OkxKoruInstId;
-  side: 'buy' | 'sell';
-  fillSz: string;
-  fillPx: string;
-  fee: string;
-  feeCcy: string;
-  ts: string;
-}
-const okxOrdersByClOrdId = new Map<string, MockOkxOrder>();
-const okxOrdersByOrdId = new Map<string, MockOkxOrder>();
-const okxFills: MockOkxFill[] = [];
-let okxOrdSeq = 500_000;
-let okxTradeSeq = 800_000;
-
-function makeOkxBook(instId: OkxKoruInstId, levels = 20) {
-  const quote = OKX_QUOTES[instId];
-  const tick = Number(OKX_KORU_VERIFIED_SPECS[instId].tickSz);
-  const halfSpread = Math.max(tick, Math.round((quote.mid * 0.00015) / tick) * tick);
-  const bids: [string, string, string, string][] = [];
-  const asks: [string, string, string, string][] = [];
-  for (let i = 0; i < levels; i++) {
-    const bp = Math.max(tick, quote.mid - halfSpread - i * tick);
-    const ap = quote.mid + halfSpread + i * tick;
-    const sz = (30_000 / bp).toFixed(2);
-    bids.push([bp.toFixed(quote.tickDecimals), sz, '0', '1']);
-    asks.push([ap.toFixed(quote.tickDecimals), sz, '0', '1']);
-  }
-  return { bids, asks, ts: String(Date.now()) };
-}
-
-function buildOkxInstrumentRow(instId: OkxKoruInstId) {
-  const spec = OKX_KORU_VERIFIED_SPECS[instId];
-  const baseCcy = instId === OKX_EWY_INST_ID ? 'EWY' : 'KORU';
-  return {
-    instType: 'SWAP',
-    instId: spec.instId,
-    uly: spec.uly,
-    instFamily: spec.uly,
-    ctVal: spec.ctVal,
-    ctMult: spec.ctMult,
-    ctValCcy: baseCcy,
-    settleCcy: 'USDT',
-    ctType: 'linear',
-    lotSz: spec.lotSz,
-    minSz: spec.minSz,
-    tickSz: spec.tickSz,
-    lever: spec.lever,
-    maxMktSz: spec.maxMktSz,
-    maxLmtSz: '200000',
-    maxLmtAmt: spec.maxLmtAmt,
-    groupId: spec.groupId,
-    instCategory: spec.instCategory,
-    ruleType: 'normal',
-    expTime: '',
-    state: 'live',
+// Bitget 50× 四腿 + 海力士保证金护盾离线替身状态（供浏览器 1280/390 验收）
+function createDevBitgetKoruEngine(): BitgetKoruEngine {
+  let updatedAt = Date.now();
+  let config: Record<string, unknown> = {
+    counterVenue: 'binance',
+    hynixRatio: 1.5,
+    hynixSplitMode: 'split_50_50',
+    lagDropPct: 5.0,
+    minBitgetLagBufferPct: 7.5,
+    poolFaultPolicy: 'pause_all',
+    totalCapitalUsd: 60_000,
+    defaultSliceUsd: 10_000,
+    maxSlippageBps: 25,
+    maxChaseAttempts: 3,
+    chaseWaitMs: 3_000,
+    sliceIntervalSec: 5,
+    maxSpreadBps: 25,
+    maxBookAgeMs: 5_000,
+    fees: {
+      bitgetMakerBps: 2,
+      bitgetTakerBps: 6,
+      binanceMakerBps: 0,
+      binanceTakerBps: 5,
+      okxMakerBps: 2,
+      okxTakerBps: 5,
+    },
+    caps: {
+      bitgetPerContractUsd: 200_000,
+      binanceHynixPerContractUsd: 200_000,
+      binanceKoruUsd: 250_000,
+      okxHynixPerContractUsd: 200_000,
+      okxKoruMaxShares: 50_000,
+    },
+    dividendTerms: {
+      confirmed: false,
+      termsRevision: 1,
+      termsHash: 'bgk-terms-dev-r1',
+      snapshotAt: '2026-12-28 05:00 UTC+8',
+      basis: 'estimated',
+      expectedDividendPct: 9.85,
+      inQueue: true,
+      reduceOnlyWindow: false,
+      note: '请核实 Bitget 公告队列与结算时间后勾选确认',
+    },
+    fundingTrapThresholdBps: -15,
+    warnCounterDivergencePct: 3.0,
   };
+  let accounts: {
+    bitget: Record<string, unknown> | null;
+    binance: Record<string, unknown> | null;
+    okx: Record<string, unknown>[];
+  } = {
+    bitget: {
+      accountId: 'bg-main',
+      source: 'dedicated',
+      label: 'Bitget 经典主号',
+      uidMasked: '7710…4421',
+      apiKeyMasked: 'bgk_…9a2f',
+      enabled: true,
+      posMode: 'one_way_mode',
+      marginMode: 'cross',
+      equityUsd: 24_000,
+      availableUsd: 19_200,
+      status: 'ready',
+      attention: false,
+    },
+    binance: {
+      accountId: 'bn-oil',
+      source: 'oil',
+      label: '主服务托管 Binance',
+      uidMasked: '3308…8812',
+      apiKeyMasked: 'bnk_…4c10',
+      accountType: 'standard',
+      enabled: true,
+      equityUsd: 36_000,
+      availableUsd: 28_500,
+      status: 'ready',
+      attention: false,
+      externalPositions: [{ symbol: 'KORUUSDT', side: 'short', qty: '1000', source: 'CrossEx/exdiv-arb' }],
+    },
+    okx: [
+      {
+        accountId: 'okx-sub-1',
+        source: 'dedicated',
+        label: 'OKX 子号 A（甜点档）',
+        uidMasked: '9001…0201',
+        apiKeyMasked: 'okx_…7d11',
+        enabled: true,
+        posMode: 'net_mode',
+        marginMode: 'cross',
+        equityUsd: 20_000,
+        availableUsd: 17_100,
+        koruUsedShares: 0,
+        koruCapShares: 50_000,
+        hynixUsedUsd: 0,
+        hynixCapUsd: 200_000,
+        status: 'ready',
+        attention: false,
+      },
+      {
+        accountId: 'okx-sub-2',
+        source: 'dedicated',
+        label: 'OKX 子号 B（备用）',
+        uidMasked: '9001…0202',
+        apiKeyMasked: 'okx_…8e22',
+        enabled: true,
+        posMode: 'net_mode',
+        marginMode: 'cross',
+        equityUsd: 16_000,
+        availableUsd: 16_000,
+        koruUsedShares: 0,
+        koruCapShares: 50_000,
+        hynixUsedUsd: 0,
+        hynixCapUsd: 200_000,
+        status: 'ready',
+        attention: false,
+      },
+    ],
+  };
+  const recentJobs: Record<string, unknown>[] = [];
+  const receipts = new Map<string, Record<string, unknown>>();
+  const logRoute = (action: string, detail = '') => {
+    process.stdout.write(`[dev-bitget-koru] ${action}${detail ? ` ${detail}` : ''}\n`);
+  };
+
+  const buildLegs = () => [
+    { venue: 'bitget', symbol: 'KORUUSDT', bid: '5.801', ask: '5.804', markPrice: '5.803', indexPrice: '5.840', spreadBps: 5.17, fundingRateBps: -22.5, fundingIntervalHours: 8, maxLeverage: 50, imrPct: 2.0, mmrPct: 1.0, tierSource: 'fallback', bookAgeMs: 240 },
+    { venue: 'bitget', symbol: 'SKHYNIXUSDT', bid: '142.10', ask: '142.18', markPrice: '142.14', indexPrice: '142.15', spreadBps: 5.63, fundingRateBps: 1.0, fundingIntervalHours: 8, maxLeverage: 75, imrPct: 1.333, mmrPct: 0.667, tierSource: 'fallback', bookAgeMs: 260 },
+    { venue: 'bitget', symbol: 'SKHYUSDT', bid: '142.08', ask: '142.16', markPrice: '142.12', indexPrice: '142.15', spreadBps: 5.63, fundingRateBps: 1.0, fundingIntervalHours: 8, maxLeverage: 75, imrPct: 1.333, mmrPct: 0.667, tierSource: 'fallback', bookAgeMs: 280 },
+    { venue: 'binance', symbol: 'KORUUSDT', bid: '5.798', ask: '5.802', markPrice: '5.800', indexPrice: '5.840', spreadBps: 6.90, fundingRateBps: -18.0, fundingIntervalHours: 8, maxLeverage: 25, imrPct: 4.0, mmrPct: 2.0, tierSource: 'fallback', bookAgeMs: 190 },
+    { venue: 'binance', symbol: 'SKHYNIXUSDT', bid: '142.11', ask: '142.19', markPrice: '142.15', indexPrice: '142.15', spreadBps: 5.63, fundingRateBps: 1.0, fundingIntervalHours: 8, maxLeverage: 40, imrPct: 2.5, mmrPct: 1.25, tierSource: 'fallback', bookAgeMs: 210 },
+    { venue: 'binance', symbol: 'SKHYUSDT', bid: '142.09', ask: '142.17', markPrice: '142.13', indexPrice: '142.15', spreadBps: 5.63, fundingRateBps: 1.0, fundingIntervalHours: 8, maxLeverage: 40, imrPct: 2.5, mmrPct: 1.25, tierSource: 'fallback', bookAgeMs: 220 },
+    { venue: 'okx', symbol: 'KORU-USDT-SWAP', bid: '5.799', ask: '5.803', markPrice: '5.801', indexPrice: '5.840', spreadBps: 6.89, fundingRateBps: -16.5, fundingIntervalHours: 8, maxLeverage: 20, imrPct: 5.0, mmrPct: 2.5, tierSource: 'fallback', bookAgeMs: 230 },
+    { venue: 'okx', symbol: 'SKHYNIX-USDT-SWAP', bid: '142.12', ask: '142.20', markPrice: '142.16', indexPrice: '142.15', spreadBps: 5.63, fundingRateBps: 1.0, fundingIntervalHours: 8, maxLeverage: 40, imrPct: 2.5, mmrPct: 1.25, tierSource: 'fallback', bookAgeMs: 250 },
+    { venue: 'okx', symbol: 'SKHY-USDT-SWAP', bid: '142.10', ask: '142.18', markPrice: '142.14', indexPrice: '142.15', spreadBps: 5.63, fundingRateBps: 1.0, fundingIntervalHours: 8, maxLeverage: 40, imrPct: 2.5, mmrPct: 1.25, tierSource: 'fallback', bookAgeMs: 255 },
+  ];
+
+  const buildCapitalPlan = () => {
+    const total = Number(config.totalCapitalUsd) || 60_000;
+    const counterVenue = String(config.counterVenue) as 'binance' | 'okx';
+    const hynixRatio = Number(config.hynixRatio) || 1.5;
+    const recommendedBitgetPct = 40;
+    const recommendedCounterPct = 60;
+    const recommendedBitgetUsd = Number((total * 0.4).toFixed(2));
+    const recommendedCounterUsd = Number((total * 0.6).toFixed(2));
+    const safeMaxKoruUsd = Number((recommendedBitgetUsd * 5.2).toFixed(2));
+    const safeMaxKoruShares = Number((safeMaxKoruUsd / 5.802).toFixed(2));
+    return {
+      totalCapitalUsd: total,
+      counterVenue,
+      hynixRatio,
+      hynixSplitMode: config.hynixSplitMode,
+      recommendedBitgetUsd,
+      recommendedCounterUsd,
+      recommendedBitgetPct,
+      recommendedCounterPct,
+      safeMaxKoruUsd,
+      safeMaxKoruShares,
+      bindingConstraint: 'bitget_lag_buffer_7.5%',
+      legsBreakdown: [
+        { venue: 'bitget', symbol: 'KORUUSDT', side: 'long', notionalUsd: safeMaxKoruUsd, shares: safeMaxKoruShares, imUsd: Number((safeMaxKoruUsd * 0.02).toFixed(2)), mmUsd: Number((safeMaxKoruUsd * 0.01).toFixed(2)), leverage: 50 },
+        { venue: 'bitget', symbol: 'SKHYNIXUSDT', side: 'short', notionalUsd: Number((safeMaxKoruUsd * hynixRatio * 0.5).toFixed(2)), shares: Number(((safeMaxKoruUsd * hynixRatio * 0.5) / 142.14).toFixed(2)), imUsd: Number((safeMaxKoruUsd * hynixRatio * 0.5 * 0.01333).toFixed(2)), mmUsd: Number((safeMaxKoruUsd * hynixRatio * 0.5 * 0.00667).toFixed(2)), leverage: 75 },
+        { venue: 'bitget', symbol: 'SKHYUSDT', side: 'short', notionalUsd: Number((safeMaxKoruUsd * hynixRatio * 0.5).toFixed(2)), shares: Number(((safeMaxKoruUsd * hynixRatio * 0.5) / 142.12).toFixed(2)), imUsd: Number((safeMaxKoruUsd * hynixRatio * 0.5 * 0.01333).toFixed(2)), mmUsd: Number((safeMaxKoruUsd * hynixRatio * 0.5 * 0.00667).toFixed(2)), leverage: 75 },
+        { venue: counterVenue, symbol: counterVenue === 'okx' ? 'KORU-USDT-SWAP' : 'KORUUSDT', side: 'short', notionalUsd: safeMaxKoruUsd, shares: safeMaxKoruShares, imUsd: Number((safeMaxKoruUsd * (counterVenue === 'okx' ? 0.05 : 0.04)).toFixed(2)), mmUsd: Number((safeMaxKoruUsd * (counterVenue === 'okx' ? 0.025 : 0.02)).toFixed(2)), leverage: counterVenue === 'okx' ? 20 : 25 },
+      ],
+      roundTripMakerFeeUsd: Number((safeMaxKoruUsd * 0.0018).toFixed(2)),
+      roundTripMakerTakerFeeUsd: Number((safeMaxKoruUsd * 0.0036).toFixed(2)),
+      roundTripTakerFeeUsd: Number((safeMaxKoruUsd * 0.0065).toFixed(2)),
+      expectedGrossDividendUsd: Number((safeMaxKoruUsd * 0.0985).toFixed(2)),
+      expectedFundingDragUsd: Number((safeMaxKoruUsd * 0.0042).toFixed(2)),
+      expectedBasisCostUsd: Number((safeMaxKoruUsd * 0.0011).toFixed(2)),
+      expectedNetPnlUsd: Number((safeMaxKoruUsd * 0.0914).toFixed(2)),
+      expectedNetRoiPct: 9.14,
+      expectedNetRoiOnCapitalPct: Number(((safeMaxKoruUsd * 0.0914 / total) * 100).toFixed(2)),
+    };
+  };
+
+  const buildRisk = () => {
+    const terms = config.dividendTerms as { confirmed?: boolean; reduceOnlyWindow?: boolean };
+    const gateBlockers: string[] = [];
+    if (!terms.confirmed) gateBlockers.push('Bitget 派息队列与结算条款尚未确认');
+    if (terms.reduceOnlyWindow) gateBlockers.push('当前处于 reduce-only 窗口，禁止新开仓');
+    return {
+      bitgetEquityUsd: 24_000,
+      bitgetImUsd: 6_200,
+      bitgetMmUsd: 3_100,
+      bitgetKoruNotionalUsd: 124_800,
+      bitgetLagDropPct: Number(config.lagDropPct) || 5.0,
+      preShockBufferPct: 16.75,
+      postShockBufferPct: 11.75,
+      minBitgetLagBufferPct: Number(config.minBitgetLagBufferPct) || 7.5,
+      lagGuardStatus: 'ok',
+      lagGuardReason: '扣减 -5% 滞后切价冲击后剩余缓冲 11.75%，高于护栏下限',
+      counterEquityUsd: 36_000,
+      counterImUsd: 9_680,
+      counterMmUsd: 4_840,
+      counterKoruNotionalUsd: 124_800,
+      tolerableBitgetDivergencePct: 16.75,
+      tolerableCounterDivergencePct: 24.97,
+      externalPositionsDetected: [
+        { venue: 'binance', uidMasked: '3308…8812', symbol: 'KORUUSDT', side: 'short', qty: '1000', notionalUsd: 5_800, source: 'CrossEx/exdiv-arb（外部存量，计入档位但不误平）' },
+      ],
+      gateBlockers,
+    };
+  };
+
+  const stateView = () => ({
+    version: 1 as const,
+    updatedAt,
+    degradedReason: null,
+    config,
+    market: {
+      refreshedAt: updatedAt,
+      stale: false,
+      koruDiscountRealizedPct: 1.42,
+      fundingTrap: {
+        active: true,
+        severity: 'warn',
+        message: '除息前冬令时 08:00 UTC+8 检测到 KORU 负资金费（-22.5 bps/8h），请注意持仓过结算窗拖累',
+        worstFundingRateBps: -22.5,
+      },
+      legs: buildLegs(),
+      errors: [],
+    },
+    accounts,
+    risk: buildRisk(),
+    exposure: {
+      koruBitgetLongShares: '0',
+      koruCounterShortShares: '0',
+      koruNetShares: '0',
+      skhynixBitgetShortShares: '0',
+      skhynixCounterLongShares: '0',
+      skhynixNetShares: '0',
+      skhyBitgetShortShares: '0',
+      skhyCounterLongShares: '0',
+      skhyNetShares: '0',
+      totalNotionalDriftUsd: 0,
+      balanced: true,
+    },
+    capitalPlan: buildCapitalPlan(),
+    activeJob: null,
+    recentJobs,
+    ledgerBlocked: false,
+    ledgerBlockedReason: null,
+    blockedUids: [],
+    attentionAccounts: [],
+    tokenHolderUid: null,
+  });
+
+  const makePreview = (action: 'open' | 'close' | 'rebalance' | 'repair', input: Record<string, unknown>) => {
+    logRoute(`preview/${action}`, JSON.stringify(input).slice(0, 120));
+    const terms = config.dividendTerms as { confirmed?: boolean; termsHash?: string };
+    const totalKoruUsd = Number(input.koruNotionalUsd ?? input.notionalUsd ?? 10_000) || 10_000;
+    const totalKoruShares = Number((totalKoruUsd / 5.802).toFixed(2));
+    const blockers = action === 'open' && !terms.confirmed ? ['请先确认 Bitget 派息队列与结算条款'] : [];
+    return {
+      ok: blockers.length === 0,
+      action,
+      requestDigest: `dev-${action}-${Date.now().toString(16)}`,
+      legs: [
+        { venue: 'bitget', symbol: 'KORUUSDT', side: action === 'close' ? 'sell' : 'buy', orderType: 'post_only', reduceOnly: action === 'close', notionalUsd: totalKoruUsd, qty: String(totalKoruShares) },
+        { venue: String(config.counterVenue), symbol: config.counterVenue === 'okx' ? 'KORU-USDT-SWAP' : 'KORUUSDT', side: action === 'close' ? 'buy' : 'sell', orderType: 'post_only', reduceOnly: action === 'close', notionalUsd: totalKoruUsd, qty: String(totalKoruShares) },
+      ],
+      totalKoruUsd,
+      totalKoruShares,
+      totalHynixUsd: Number((totalKoruUsd * Number(config.hynixRatio || 1.5)).toFixed(2)),
+      estimatedFeeUsd: Number((totalKoruUsd * 0.0018).toFixed(2)),
+      projectedRisk: buildRisk(),
+      warnings: action === 'open' ? ['离线替身预览，未连接真实交易所'] : [],
+      blockers,
+      l084Exempt: action === 'close' || action === 'repair',
+      requiresTermsHash: terms.termsHash ?? 'bgk-terms-dev-r1',
+      generatedAt: Date.now(),
+    };
+  };
+
+  const recordMutation = (op: string, input: Record<string, unknown>, context?: { requestId?: string }) => {
+    const requestId = context?.requestId ?? String(input.requestId ?? `dev-${Date.now()}`);
+    logRoute(op, `requestId=${requestId}`);
+    updatedAt = Date.now();
+    const result = { ok: true, operation: op, requestId, state: stateView() };
+    receipts.set(`${op}:${requestId}`, {
+      operation: op,
+      state: 'accepted',
+      acceptedAt: updatedAt,
+      referenceKind: 'dev-bitget-koru',
+      referenceId: requestId,
+      responseJson: JSON.stringify({ ok: true, operation: op, requestId }),
+    });
+    return result;
+  };
+
+  return {
+    stateView: () => {
+      logRoute('state');
+      return stateView();
+    },
+    refreshMarket: async (opts?: { force?: boolean; signal?: AbortSignal }) => {
+      logRoute('refresh', `force=${Boolean(opts?.force)}`);
+      updatedAt = Date.now();
+      return stateView();
+    },
+    tickAuto: async () => undefined,
+    saveConfig: async (input: Record<string, unknown>, ctx?: { requestId?: string }) => {
+      const next = (input.config && typeof input.config === 'object' ? input.config : input) as Record<string, unknown>;
+      const prevTerms = config.dividendTerms as Record<string, unknown>;
+      const nextTerms = next.dividendTerms && typeof next.dividendTerms === 'object'
+        ? { ...prevTerms, ...(next.dividendTerms as Record<string, unknown>) }
+        : prevTerms;
+      config = { ...config, ...next, dividendTerms: nextTerms };
+      return recordMutation('bg-config', input, ctx);
+    },
+    configureBitgetAccount: async (input: Record<string, unknown>, ctx?: { requestId?: string }) => {
+      accounts = {
+        ...accounts,
+        bitget: { ...(accounts.bitget ?? {}), label: input.label ?? 'Bitget 经典主号', enabled: input.enabled ?? true },
+      };
+      return recordMutation('bg-account-bitget', input, ctx);
+    },
+    configureBinanceAccount: async (input: Record<string, unknown>, ctx?: { requestId?: string }) => {
+      accounts = {
+        ...accounts,
+        binance: { ...(accounts.binance ?? {}), label: input.label ?? 'Binance 对手号', enabled: input.enabled ?? true },
+      };
+      return recordMutation('bg-account-binance', input, ctx);
+    },
+    addOkxAccount: async (input: Record<string, unknown>, ctx?: { requestId?: string }) => {
+      const id = `okx-sub-${accounts.okx.length + 1}`;
+      accounts = {
+        ...accounts,
+        okx: [...accounts.okx, { accountId: id, source: 'dedicated', label: input.label ?? id, uidMasked: '9001…9999', apiKeyMasked: 'okx_…new1', enabled: true, posMode: 'net_mode', marginMode: 'cross', equityUsd: 10_000, availableUsd: 10_000, koruUsedShares: 0, koruCapShares: 50_000, hynixUsedUsd: 0, hynixCapUsd: 200_000, status: 'ready', attention: false }],
+      };
+      return recordMutation('bg-okx-add', input, ctx);
+    },
+    rotateOkxAccountCredentials: async (input: Record<string, unknown>, ctx?: { requestId?: string }) => recordMutation('bg-okx-cred', input, ctx),
+    updateOkxAccount: async (input: Record<string, unknown>, ctx?: { requestId?: string }) => recordMutation('bg-okx-update', input, ctx),
+    removeOkxAccount: async (input: Record<string, unknown>, ctx?: { requestId?: string }) => {
+      const id = String(input.accountId ?? '');
+      accounts = { ...accounts, okx: accounts.okx.filter(a => a.accountId !== id) };
+      return recordMutation('bg-okx-remove', input, ctx);
+    },
+    previewOpen: async (input: Record<string, unknown>) => makePreview('open', input),
+    previewClose: async (input: Record<string, unknown>) => makePreview('close', input),
+    previewRebalance: async (input: Record<string, unknown>) => makePreview('rebalance', input),
+    previewRepair: async (input: Record<string, unknown>) => makePreview('repair', input),
+    executeOpen: async (input: Record<string, unknown>, ctx?: { requestId?: string }) => {
+      recentJobs.unshift({ id: `bgj-${Date.now().toString(16)}`, action: 'open', status: 'completed', createdAt: Date.now() });
+      return recordMutation('bg-open', input, ctx);
+    },
+    executeClose: async (input: Record<string, unknown>, ctx?: { requestId?: string }) => {
+      recentJobs.unshift({ id: `bgj-${Date.now().toString(16)}`, action: 'close', status: 'completed', createdAt: Date.now() });
+      return recordMutation('bg-close', input, ctx);
+    },
+    executeRebalance: async (input: Record<string, unknown>, ctx?: { requestId?: string }) => recordMutation('bg-rebalance', input, ctx),
+    executeRepair: async (input: Record<string, unknown>, ctx?: { requestId?: string }) => recordMutation('bg-repair', input, ctx),
+    stopJob: async (input: Record<string, unknown>, ctx?: { requestId?: string }) => recordMutation('bg-stop', input, ctx),
+    reconcile: async (input: Record<string, unknown>, ctx?: { requestId?: string }) => recordMutation('bg-reconcile', input, ctx),
+    handoff: async (input: Record<string, unknown>, ctx?: { requestId?: string }) => recordMutation('bg-handoff', input, ctx),
+    tradeRequest: async (op: string, requestId: string) => receipts.get(`${op}:${requestId}`) ?? null,
+    l205Claims: () => [],
+    usesOilBinance: () => true,
+    usesOilOkx: () => false,
+    beginStop: () => undefined,
+    settled: async () => undefined,
+    close: () => undefined,
+  } as unknown as BitgetKoruEngine;
 }
 
 const fakeFetch: typeof fetch = (async (input: string | URL | Request, init?: RequestInit) => {
@@ -193,221 +466,7 @@ const fakeFetch: typeof fetch = (async (input: string | URL | Request, init?: Re
   const json = (data: unknown, status = 200) => new Response(JSON.stringify(data), { status, headers: { 'content-type': 'application/json' } });
 
   if (parsedUrl.pathname.startsWith('/api/v5/')) {
-    const okxOk = (data: unknown[]) => json({ code: '0', msg: '', data });
-    if (parsedUrl.pathname === '/api/v5/public/time') {
-      return okxOk([{ ts: String(Date.now()) }]);
-    }
-    if (parsedUrl.pathname === '/api/v5/public/instruments') {
-      const instId = parsedUrl.searchParams.get('instId');
-      if (instId === OKX_EWY_INST_ID || instId === OKX_KORU_INST_ID) {
-        return okxOk([buildOkxInstrumentRow(instId)]);
-      }
-      return okxOk([buildOkxInstrumentRow(OKX_EWY_INST_ID), buildOkxInstrumentRow(OKX_KORU_INST_ID)]);
-    }
-    if (parsedUrl.pathname === '/api/v5/market/books') {
-      const instId = parsedUrl.searchParams.get('instId');
-      const sz = Math.min(20, Math.max(1, Number(parsedUrl.searchParams.get('sz') ?? '20') || 20));
-      if (instId === OKX_EWY_INST_ID || instId === OKX_KORU_INST_ID) {
-        return okxOk([makeOkxBook(instId, sz)]);
-      }
-      return okxOk([]);
-    }
-    if (parsedUrl.pathname === '/api/v5/market/index-tickers') {
-      const instId = parsedUrl.searchParams.get('instId');
-      const nowStr = String(Date.now());
-      if (instId === OKX_EWY_ULY) {
-        return okxOk([{ instId: OKX_EWY_ULY, idxPx: OKX_QUOTES[OKX_EWY_INST_ID].indexPrice.toFixed(2), ts: nowStr }]);
-      }
-      if (instId === OKX_KORU_ULY) {
-        return okxOk([{ instId: OKX_KORU_ULY, idxPx: OKX_QUOTES[OKX_KORU_INST_ID].indexPrice.toFixed(3), ts: nowStr }]);
-      }
-      return okxOk([]);
-    }
-    if (parsedUrl.pathname === '/api/v5/public/funding-rate') {
-      const instId = parsedUrl.searchParams.get('instId');
-      if (instId === OKX_EWY_INST_ID || instId === OKX_KORU_INST_ID) {
-        const eightHours = 8 * 3_600_000;
-        const fundingTime = Math.ceil(Date.now() / eightHours) * eightHours;
-        const rate = OKX_QUOTES[instId].fundingRate;
-        return okxOk([{
-          instId,
-          instType: 'SWAP',
-          fundingRate: String(rate),
-          nextFundingRate: String(rate),
-          fundingTime: String(fundingTime),
-          nextFundingTime: String(fundingTime + eightHours),
-        }]);
-      }
-      return okxOk([]);
-    }
-    if (parsedUrl.pathname === '/api/v5/account/config') {
-      const reqHeaders = new Headers(init?.headers);
-      const accessKey = reqHeaders.get('OK-ACCESS-KEY');
-      const uid = accessKey === 'demo-okx-native-key-1' ? '900100201' : '900100200';
-      return okxOk([{
-        uid,
-        posMode: 'net_mode',
-        acctLv: '2',
-        perm: 'read_only,trade',
-        ip: '127.0.0.1',
-      }]);
-    }
-    if (parsedUrl.pathname === '/api/v5/account/balance') {
-      return okxOk([{
-        totalEq: '150000',
-        details: [{
-          ccy: 'USDT',
-          eq: '150000',
-          availBal: '120000',
-          availEq: '120000',
-          cashBal: '150000',
-        }],
-      }]);
-    }
-    if (parsedUrl.pathname === '/api/v5/account/leverage-info') {
-      const requested = (parsedUrl.searchParams.get('instId') ?? `${OKX_EWY_INST_ID},${OKX_KORU_INST_ID}`)
-        .split(',')
-        .map(s => s.trim())
-        .filter((s): s is OkxKoruInstId => s === OKX_EWY_INST_ID || s === OKX_KORU_INST_ID);
-      return okxOk(requested.map(instId => ({
-        instId,
-        mgnMode: 'cross',
-        posSide: 'net',
-        lever: '5',
-      })));
-    }
-    if (parsedUrl.pathname === '/api/v5/account/positions') {
-      const reqInstId = parsedUrl.searchParams.get('instId');
-      const rows: Record<string, unknown>[] = [];
-      for (const [instId, pos] of okxPositions) {
-        if (reqInstId && reqInstId !== instId) continue;
-        if (Math.abs(pos.qty) < 1e-9) continue;
-        rows.push({
-          instType: 'SWAP',
-          instId,
-          ccy: 'USDT',
-          mgnMode: 'cross',
-          posSide: 'net',
-          pos: String(Number(pos.qty.toFixed(4))),
-          avgPx: pos.avgPx.toFixed(OKX_QUOTES[instId].tickDecimals),
-          markPx: OKX_QUOTES[instId].mid.toFixed(OKX_QUOTES[instId].tickDecimals),
-          upl: '0',
-          lever: '5',
-          uTime: String(Date.now()),
-        });
-      }
-      return okxOk(rows);
-    }
-    if (parsedUrl.pathname === '/api/v5/trade/orders-pending' || parsedUrl.pathname === '/api/v5/trade/orders-algo-pending') {
-      return okxOk([]);
-    }
-    if (parsedUrl.pathname === '/api/v5/trade/order' && method === 'POST') {
-      const payload = JSON.parse(String(init?.body ?? '{}')) as {
-        instId?: string;
-        side?: string;
-        posSide?: string;
-        ordType?: string;
-        px?: string;
-        sz?: string;
-        clOrdId?: string;
-        reduceOnly?: boolean | string;
-      };
-      const instId = (payload.instId === OKX_EWY_INST_ID || payload.instId === OKX_KORU_INST_ID)
-        ? payload.instId
-        : OKX_EWY_INST_ID;
-      const side: 'buy' | 'sell' = payload.side === 'sell' ? 'sell' : 'buy';
-      const ordType = payload.ordType ?? 'ioc';
-      const quote = OKX_QUOTES[instId];
-      const szNum = Number(payload.sz ?? '0');
-      const fillPxNum = ordType === 'post_only' && Number.isFinite(Number(payload.px)) && Number(payload.px) > 0
-        ? Number(payload.px)
-        : quote.mid;
-      const fillPx = fillPxNum.toFixed(quote.tickDecimals);
-      const nowStr = String(Date.now());
-      const ordId = String(++okxOrdSeq);
-      const clOrdId = payload.clOrdId ?? `devokx${ordId}`;
-      const feeRate = ordType === 'post_only' ? 0.0002 : 0.0005;
-      const fee = (-szNum * fillPxNum * feeRate).toFixed(6);
-
-      const prev = okxPositions.get(instId) ?? { qty: 0, avgPx: fillPxNum };
-      const signedDelta = side === 'buy' ? szNum : -szNum;
-      const nextQty = Number((prev.qty + signedDelta).toFixed(4));
-      if (Math.abs(nextQty) < 1e-9) {
-        okxPositions.delete(instId);
-      } else {
-        const sameDir = prev.qty === 0 || Math.sign(prev.qty) === Math.sign(signedDelta);
-        const nextAvg = sameDir
-          ? (Math.abs(prev.qty) * prev.avgPx + szNum * fillPxNum) / Math.abs(nextQty)
-          : (Math.sign(nextQty) === Math.sign(prev.qty) ? prev.avgPx : fillPxNum);
-        okxPositions.set(instId, { qty: nextQty, avgPx: nextAvg });
-      }
-
-      const order: MockOkxOrder = {
-        ordId,
-        clOrdId,
-        instId,
-        tdMode: 'cross',
-        side,
-        posSide: payload.posSide ?? 'net',
-        ordType,
-        px: payload.px ?? fillPx,
-        sz: String(payload.sz ?? '0'),
-        accFillSz: String(payload.sz ?? '0'),
-        avgPx: fillPx,
-        fee,
-        feeCcy: 'USDT',
-        state: 'filled',
-        reduceOnly: String(Boolean(payload.reduceOnly)),
-        cancelSource: '',
-        cTime: nowStr,
-        uTime: nowStr,
-      };
-      okxOrdersByClOrdId.set(clOrdId, order);
-      okxOrdersByOrdId.set(ordId, order);
-      const tradeId = String(++okxTradeSeq);
-      okxFills.unshift({
-        billId: tradeId,
-        tradeId,
-        ordId,
-        instId,
-        side,
-        fillSz: order.accFillSz,
-        fillPx,
-        fee,
-        feeCcy: 'USDT',
-        ts: nowStr,
-      });
-      return okxOk([{ ordId, clOrdId, sCode: '0', sMsg: '', ts: nowStr }]);
-    }
-    if (parsedUrl.pathname === '/api/v5/trade/order' && method === 'GET') {
-      const clOrdId = parsedUrl.searchParams.get('clOrdId');
-      const ordId = parsedUrl.searchParams.get('ordId');
-      const found = (clOrdId ? okxOrdersByClOrdId.get(clOrdId) : undefined)
-        ?? (ordId ? okxOrdersByOrdId.get(ordId) : undefined);
-      return found ? okxOk([found]) : json({ code: '51603', msg: 'Order does not exist', data: [] });
-    }
-    if (parsedUrl.pathname === '/api/v5/trade/cancel-order' && method === 'POST') {
-      const payload = JSON.parse(String(init?.body ?? '{}')) as { ordId?: string; clOrdId?: string };
-      const found = (payload.clOrdId ? okxOrdersByClOrdId.get(payload.clOrdId) : undefined)
-        ?? (payload.ordId ? okxOrdersByOrdId.get(payload.ordId) : undefined);
-      if (found?.state === 'filled') {
-        return okxOk([{ ordId: found.ordId, clOrdId: found.clOrdId, sCode: '51400', sMsg: 'Cancellation failed as the order has already been filled' }]);
-      }
-      return okxOk([{ ordId: found?.ordId ?? payload.ordId ?? String(++okxOrdSeq), clOrdId: found?.clOrdId ?? payload.clOrdId ?? '', sCode: '0', sMsg: '' }]);
-    }
-    if (parsedUrl.pathname === '/api/v5/trade/fills') {
-      const instId = parsedUrl.searchParams.get('instId');
-      const ordId = parsedUrl.searchParams.get('ordId');
-      const after = parsedUrl.searchParams.get('after');
-      const limit = Math.min(100, Math.max(1, Number(parsedUrl.searchParams.get('limit') ?? '100') || 100));
-      const matched = okxFills.filter(f =>
-        (!instId || f.instId === instId)
-        && (!ordId || f.ordId === ordId)
-        && (!after || BigInt(f.billId) < BigInt(after)),
-      );
-      return okxOk(matched.slice(0, limit));
-    }
-    return json({ code: '50000', msg: `Unhandled OKX stub route: ${parsedUrl.pathname}`, data: [] }, 404);
+    return json({ code: '50000', msg: `Offline stub does not proxy OKX path: ${parsedUrl.pathname}`, data: [] }, 404);
   }
 
   if (parsedUrl.pathname === '/api/v3/account') {
@@ -616,30 +675,21 @@ const exdivArb = openExDivArb({
   dataDir: dir,
   oilBinanceBinding: { venue: 'binance', environment: 'mainnet', accountId: 'demo-oil-bn', accountMode: 'standard', credentialVersion: 1 },
   oilBinanceCredentials: { apiKey: 'demo-oil-api-key-123456', apiSecret: 'demo-oil-api-secret-123456' },
-  oilOkxBinding: { venue: 'okx', environment: 'mainnet', accountId: '900100200', accountMode: 'cross', credentialVersion: 1 },
-  oilOkxCredentials: { apiKey: 'demo-okx-oil-key-1234', apiSecret: 'demo-okx-oil-secret-1234', passphrase: 'demo-okx-passphrase-1' },
-  nativeOkxAccount: () => ({
-    credentials: { apiKey: 'demo-okx-native-key-1', apiSecret: 'demo-okx-native-sec-1', passphrase: 'demo-okx-passphrase-2' },
-    uid: '900100201',
-    accountMode: 'cross',
-    savedAt: new Date().toISOString(),
-  }),
-  okxBaseUrl: 'https://www.okx.com',
-  okxFetchImpl: fakeFetch,
   assertWriter: executor.assertWriter,
   fetchImpl: fakeFetch,
   checkRemoteBinanceL205: false,
   intervalMs: 60_000,
-  okxKoruIntervalMs: 15_000,
+  bitgetKoruIntervalMs: 15_000,
 });
 if (!exdivArb.engine) throw new Error(`除息套利本地预览初始化失败：${exdivArb.degradedReason ?? 'unknown'}`);
 const engine = exdivArb.engine;
+const devBitgetKoru = createDevBitgetKoruEngine();
 
-// 初始化切换到 live 模式并预拉一次离线替身行情与 KORU.csv 快照，方便浏览器直接验收 EWY 实盘调仓与 OKX 原生 1:3 面板
+// 初始化切换到 live 模式并预拉一次离线替身行情与 KORU.csv 快照，方便浏览器直接验收 EWY 实盘调仓与 Bitget 50× 四腿面板
 const initCtrl = new AbortController();
 await engine.refreshQuotes(initCtrl.signal);
 await engine.refreshKoruHoldings(initCtrl.signal);
-await exdivArb.okxKoru?.refreshMarket(initCtrl.signal);
+await devBitgetKoru.refreshMarket({ force: true, signal: initCtrl.signal });
 engine.saveSettings({
   expectedRevision: 1,
   settings: { mode: 'live' },
@@ -652,9 +702,9 @@ const runtime = runExecutor({
   port,
   app,
   passes: [],
-  tradeRequests: { 'exdiv-arb': exdivArbTradeRequests(engine, exdivArb.okxKoru) },
+  tradeRequests: { 'exdiv-arb': exdivArbTradeRequests(engine, devBitgetKoru) },
   ...demoHttp(executor, {
-    modules: [exdivArbHttp(engine, exdivArb.degradedReason, exdivArb.okxKoru, exdivArb.okxKoruDegradedReason)],
+    modules: [exdivArbHttp(engine, exdivArb.degradedReason, devBitgetKoru, null)],
     flags: { exdivArb: true },
   }),
   startedMessage: `除息套利本地预览（替身后端）已启动，数据目录 ${dir}`,
@@ -666,7 +716,7 @@ for (let i = 0; i < 100 && !loginUrl; i++) {
   try { loginUrl = readFileSync(join(dir, 'access-url'), 'utf8').trim().split(/\r?\n/).at(-1)!; }
   catch { await new Promise(resolve => setTimeout(resolve, 50)); }
 }
-process.stdout.write(`除息套利本地预览已启动：\n  登录链接：${loginUrl}\n  页面地址：http://127.0.0.1:${port}/#/exdiv-arb\n  OKX 原生 1:3：http://127.0.0.1:${port}/#/exdiv-arb/okx-koru\n`);
+process.stdout.write(`除息套利本地预览已启动：\n  登录链接：${loginUrl}\n  页面地址：http://127.0.0.1:${port}/#/exdiv-arb\n  Bitget 50× 四腿：http://127.0.0.1:${port}/#/exdiv-arb/bitget-koru\n`);
 
 const stop = async () => {
   await exdivArb.drain().catch(() => undefined);

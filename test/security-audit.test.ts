@@ -1981,25 +1981,25 @@ test('P2-4: POST /login 携带正确密码 + 错误 TOTP 复用单挑战尝试�
   }
 });
 
-test('除息套利 OKX 原生 1:3：14 条写与多账户池路由（含版本化路径）Step-Up 分类与 file:exdiv-okx-account.json 凭据轮换发现', () => {
-  const okxStepUpCases: readonly [string, string][] = [
-    ['/api/exdiv-arb/okx-koru/config', 'live_start'],
-    ['/api/exdiv-arb/okx-koru/open', 'live_start'],
-    ['/api/exdiv-arb/okx-koru/rebalance', 'live_start'],
-    ['/api/exdiv-arb/okx-koru/close', 'force_unwind'],
-    ['/api/exdiv-arb/okx-koru/reconcile', 'force_unwind'],
-    ['/api/exdiv-arb/okx-koru/repair', 'force_unwind'],
-    ['/api/exdiv-arb/okx-koru/handoff', 'force_unwind'],
-    ['/api/exdiv-arb/okx-koru/stop', 'emergency_stop'],
-    ['/api/exdiv-arb/okx-koru/account/dedicated', 'wallet_credential'],
-    ['/api/exdiv-arb/okx-koru/account/dedicated/reset', 'wallet_credential'],
-    ['/api/exdiv-arb/okx-koru/accounts/add', 'wallet_credential'],
-    ['/api/exdiv-arb/okx-koru/accounts/credentials', 'wallet_credential'],
-    ['/api/exdiv-arb/okx-koru/accounts/update', 'wallet_credential'],
-    ['/api/exdiv-arb/okx-koru/accounts/remove', 'wallet_credential'],
+test('除息套利 Bitget 50× 四腿：14 条写与凭据池路由（含版本化路径）Step-Up 分类与 file:exdiv-bitget-koru-accounts.json 凭据轮换发现', () => {
+  const bitgetKoruStepUpCases: readonly [string, string][] = [
+    ['/api/exdiv-arb/bitget-koru/config', 'live_start'],
+    ['/api/exdiv-arb/bitget-koru/open', 'live_start'],
+    ['/api/exdiv-arb/bitget-koru/rebalance', 'live_start'],
+    ['/api/exdiv-arb/bitget-koru/close', 'force_unwind'],
+    ['/api/exdiv-arb/bitget-koru/reconcile', 'force_unwind'],
+    ['/api/exdiv-arb/bitget-koru/repair', 'force_unwind'],
+    ['/api/exdiv-arb/bitget-koru/handoff', 'force_unwind'],
+    ['/api/exdiv-arb/bitget-koru/stop', 'emergency_stop'],
+    ['/api/exdiv-arb/bitget-koru/accounts/bitget', 'wallet_credential'],
+    ['/api/exdiv-arb/bitget-koru/accounts/binance', 'wallet_credential'],
+    ['/api/exdiv-arb/bitget-koru/accounts/okx/add', 'wallet_credential'],
+    ['/api/exdiv-arb/bitget-koru/accounts/okx/credentials', 'wallet_credential'],
+    ['/api/exdiv-arb/bitget-koru/accounts/okx/update', 'wallet_credential'],
+    ['/api/exdiv-arb/bitget-koru/accounts/okx/remove', 'wallet_credential'],
   ];
 
-  for (const [directPath, expectedCategory] of okxStepUpCases) {
+  for (const [directPath, expectedCategory] of bitgetKoruStepUpCases) {
     const versionedPath = `/api/trade-requests/v1/write${directPath.slice('/api'.length)}`;
     for (const path of [directPath, versionedPath]) {
       const rule = classifyHighRiskWrite('POST', path);
@@ -2011,27 +2011,27 @@ test('除息套利 OKX 原生 1:3：14 条写与多账户池路由（含版本�
 
   // 只读与预览路径不得误触发 Step-Up
   for (const readonlyPath of [
-    '/api/exdiv-arb/okx-koru/state',
-    '/api/exdiv-arb/okx-koru/refresh',
-    '/api/exdiv-arb/okx-koru/preview/open',
-    '/api/exdiv-arb/okx-koru/preview/close',
-    '/api/exdiv-arb/okx-koru/preview/rebalance',
-    '/api/exdiv-arb/okx-koru/preview/repair',
+    '/api/exdiv-arb/bitget-koru/state',
+    '/api/exdiv-arb/bitget-koru/refresh',
+    '/api/exdiv-arb/bitget-koru/preview/open',
+    '/api/exdiv-arb/bitget-koru/preview/close',
+    '/api/exdiv-arb/bitget-koru/preview/rebalance',
+    '/api/exdiv-arb/bitget-koru/preview/repair',
   ]) {
     assert.equal(classifyHighRiskWrite('POST', readonlyPath), null, `只读/预览路径 POST ${readonlyPath} 不应触发 Step-Up`);
     assert.equal(classifyHighRiskWrite('GET', readonlyPath), null, `GET ${readonlyPath} 不应触发 Step-Up`);
   }
 
-  // 动态凭据自动发现须包含 file:exdiv-okx-account.json
-  const dir = makeDir('tp-sec-okx-koru-');
+  // 动态凭据自动发现须包含 file:exdiv-bitget-koru-accounts.json
+  const dir = makeDir('tp-sec-bitget-koru-');
   let runtime: ReturnType<typeof createSecurityRuntime> | undefined;
   try {
-    writeFileSync(join(dir, 'exdiv-okx-account.json'), '{"encrypted":"x"}', { mode: 0o600 });
+    writeFileSync(join(dir, 'exdiv-bitget-koru-accounts.json'), '{"encrypted":"x"}', { mode: 0o600 });
     runtime = createSecurityRuntime({ dir, log() {} });
     const items = runtime.keyRotation.view().items;
     assert.ok(
-      items.some(i => i.id === 'file:exdiv-okx-account.json' && i.kind === 'api_key'),
-      '应自动发现除息套利 OKX 原生专户凭据 file:exdiv-okx-account.json',
+      items.some(i => i.id === 'file:exdiv-bitget-koru-accounts.json' && i.kind === 'api_key'),
+      '应自动发现除息套利 Bitget 50× 四腿凭据池 file:exdiv-bitget-koru-accounts.json',
     );
   } finally {
     runtime?.close();

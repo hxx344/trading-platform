@@ -441,3 +441,23 @@ test('OKX 乘数暖缓存切换后按最新规格发单，拒绝余股与显式�
   assert.equal((await place('odd', '11')).kind, 'not-sent');
   assert.equal(h.placedRequests.length, 2);
 });
+
+test('行情身份或价格异常不展示错价，JSON null 标记价保留中价回退', async () => {
+  const h = createFakeBitgetKoruHarness();
+  for (const venue of ['bitget', 'binance'] as const) {
+    for (const mode of ['foreign', 'negative', 'absent']) {
+      const reader = createBitgetKoruMarket({ now: h.now, fetchImpl: async (url, init) => {
+        const raw = await h.fetch(url, init);
+        if (!String(url).includes(venue === 'bitget' ? '/market/ticker?' : '/premiumIndex?')) return raw;
+        const data = await raw.json() as { data?: Record<string, string>[] };
+        const item = data.data?.[0] ?? data;
+        Object.assign(item, { symbol: mode === 'foreign' ? 'ETHUSDT' : KORU_SYMBOL, markPrice: mode === 'absent' ? null : '-100' });
+        return Response.json(data);
+      } });
+      const q = await reader.fetchLeg(venue, KORU_SYMBOL, AbortSignal.timeout(5000));
+      assert.equal(q.markPrice, null);
+      if (mode === 'absent') { assert.equal(q.error, null); assert.ok(q.mid); }
+      else { assert.ok(q.error); assert.equal(q.indexPrice, null); }
+    }
+  }
+});

@@ -245,6 +245,8 @@ test('parseUtc8TimestampStrict 与配置校验严守下限、滚月防护与负 
   assert.match(validateConfigPayload({ ...cfg, minBitgetLagBufferPct: 6.0, lagDropPct: 6.0 }) ?? '', /必须大于冲击跌幅/);
 
   const draft = configToDraft(cfg);
+  assert.ok('error' in parseConfigDraft({ ...draft, sliceIntervalSec: '0.01' }));
+  assert.ok('payload' in parseConfigDraft({ ...draft, sliceIntervalSec: '3600' }));
   const negMaker = parseConfigDraft({ ...draft, binanceMakerBps: '-1.5' });
   assert.ok('payload' in negMaker);
   assert.equal(negMaker.payload.fees.binanceMakerBps, -1.5);

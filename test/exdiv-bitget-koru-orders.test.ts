@@ -181,6 +181,12 @@ test('reconcile cancels a still-working original order and settles only the fina
   assert.equal((await f.execute()).status, 'uncertain');
   assert.equal(cancels, 1);
   assert.equal(f.h.orders[0]!.status, 'partially_filled');
+  // 查单仍然 500，但撤单通道已恢复。撤余回执本身不结算任何仓位。
+  assert.equal((await f.reconcile()).status, 'error');
+  assert.equal(f.h.orders[0]!.status, 'canceled');
+  assert.equal(cancels, 2);
+  assert.equal(f.read().status, 'uncertain');
+  assert.equal(f.owned(), '0');
   f.h.behavior.queryMode = undefined;
   assert.equal((await f.reconcile()).status, 'settled');
   assert.equal(f.h.orders[0]!.status, 'canceled');
@@ -204,6 +210,7 @@ test('reconcile never discards accepted evidence without a venue ID or with a co
     if (noId) assert.equal(f.read().remoteOrdId, null);
     f.h.advance(125_000);
     for (let i = 0; i < 3; i++) await f.reconcile();
+    assert.equal(f.requests.filter(r => r.endsWith('/cancel-order')).length, 4);
     assert.equal(f.read().status, 'uncertain');
     assert.equal(f.read().consecutiveMisses, 0);
     assert.equal(f.owned(), '0');

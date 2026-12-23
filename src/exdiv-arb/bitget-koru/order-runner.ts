@@ -653,7 +653,8 @@ async function settleOriginal(
     const readFills = (ordId: string) => phase(sig => client.readOrderFills(account.credentials, { symbol, ordId }, sig, mode));
 
     let detail: RemoteOrderDetailInfo | null;
-    const acceptedMaker = knownExternalQty === null && order.orderType === 'post_only' && order.acceptedAt != null;
+    // 人工重核同样可按受理原号撤一次余量。外仓基数只用于查无时的证据核对。
+    const acceptedMaker = order.orderType === 'post_only' && order.acceptedAt != null;
     let canceled = false;
     const cancelOnce = async () => {
       if (canceled) return;
@@ -737,7 +738,10 @@ async function settleOriginal(
         validateOriginal(order, detail, account);
       } catch (err) {
         // 冲突详情不能替换受理时的原号。
-        if (acceptedMaker && !canceled) {
+        // 同一原号已报终态但累计量倒退，只保留冲突待核，不重复撤已终止单。
+        const sameTerminal = detail.terminal && detail.venue === order.venue && detail.symbol === symbol
+          && detail.clOrdId === clOrdId && !!order.remoteOrdId && detail.ordId === order.remoteOrdId;
+        if (acceptedMaker && !canceled && !sameTerminal) {
           try { await cancelOnce(); } catch (cancelError) { return unresolved(sanitizeErrorText(cancelError)); }
         }
         return unresolved(sanitizeErrorText(err));

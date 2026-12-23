@@ -418,7 +418,7 @@ test('实盘口步长上限使用对齐名义，超深度撤下压力值，结�
   for (const leg of market.legs) {
     leg.spec!.quantityStep = '1';
     leg.asks[0].size = leg.bids[0].size = '20';
-    leg.nextFundingTime = now + 1000;
+    leg.nextFundingTime = now + 500;
   }
   const a = { at: now, label: 'mock', equity: 20000, available: 20000, mm: 100,
     qty: { KORUUSDT: 0, SKHYNIXUSDT: 0, SKHYUSDT: 0 }, cap: { KORUUSDT: 1e6, SKHYNIXUSDT: 1e6, SKHYUSDT: 1e6 } };
@@ -426,7 +426,21 @@ test('实盘口步长上限使用对齐名义，超深度撤下压力值，结�
   assert.equal(plan(3000).maximum, 2000);
   assert.equal(plan(3000).worst, null);
   assert.equal(plan(3000).stress.length, 0);
-  assert.equal(plan(1500).expiresAt, now + 1000);
+  assert.equal(plan(1500).expiresAt, now + 500);
   for (const leg of market.legs) leg.nextFundingTime = now + 60000;
   assert.equal(plan(1500).expiresAt, Date.parse('2026-12-24T00:00:00Z'));
+  const { portfolio } = await import('../src/exdiv-arb/bitget-koru/portfolio.ts');
+  const { defaultAccountPositionRecord } = await import('../src/exdiv-arb/bitget-koru/store.ts');
+  const old = defaultAccountPositionRecord('okx', '1', 'old', 'dedicated', now);
+  old.ownedQtyBySymbol.KORUUSDT = '5';
+  old.avgPxBySymbol.KORUUSDT = '101';
+  const oldQuote = market.legs.find(l => l.venue === 'okx' && l.symbol === KORU_SYMBOL)!;
+  const value = (ttl: number) => portfolio(cfg, market, [old], now, false, now + ttl);
+  assert.equal(value(700).expiresAt, now + 700);
+  assert.equal(value(2000).expiresAt, now + 1000);
+  oldQuote.nextFundingTime = now + 600;
+  assert.equal(value(700).expiresAt, now + 600);
+  oldQuote.effectiveBookAt = now - cfg.maxBookAgeMs + 250;
+  assert.equal(value(700).expiresAt, now + 250);
+  assert.equal(plan(1500).expiresAt, now + 1000);
 });

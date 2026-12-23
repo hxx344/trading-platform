@@ -240,13 +240,11 @@ export function createBitgetKoruMarket(options: BitgetKoruMarketOptions = {}): B
 
       const tickerRaw = assertBgOk(tickerRes, '行情');
       const ticker = Array.isArray(tickerRaw) ? record(tickerRaw[0], '行情') : record(tickerRaw, '行情');
-      leg.markPrice = ticker.markPrice !== undefined ? String(ticker.markPrice) : null;
-      leg.indexPrice = ticker.indexPrice !== undefined && ticker.indexPrice !== '' ? String(ticker.indexPrice) : leg.markPrice;
-
       const fundRaw = assertBgOk(fundingRes, '资金费率');
       const fund = Array.isArray(fundRaw) ? record(fundRaw[0], '资金费率') : record(fundRaw, '资金费率');
       if ([ticker, fund].some(row => row.symbol !== undefined && row.symbol !== symbol)) throw new ShapeError('Bitget 行情或费率标的不符');
-      if (leg.markPrice) requiredPositiveDecimal(leg.markPrice, 'markPrice');
+      leg.markPrice = ticker.markPrice == null || ticker.markPrice === '' ? null : requiredPositiveDecimal(ticker.markPrice, 'markPrice');
+      leg.indexPrice = ticker.indexPrice == null || ticker.indexPrice === '' ? leg.markPrice : requiredPositiveDecimal(ticker.indexPrice, 'indexPrice');
       leg.fundingRate = optionalNum(fund.fundingRate ?? ticker.fundingRate);
       leg.fundingIntervalHours = parseOptionalIntervalHours(fund.fundingRateInterval);
       leg.nextFundingTime = optionalMillis(fund.nextUpdate, '下次结算时间');
@@ -320,10 +318,10 @@ export function createBitgetKoruMarket(options: BitgetKoruMarketOptions = {}): B
       if (premRes.status !== 200 || !isRecord(premRes.data)) {
         throw new Error(`Binance premiumIndex 读取失败（HTTP ${premRes.status}）`);
       }
-      leg.markPrice = premRes.data.markPrice !== undefined ? String(premRes.data.markPrice) : null;
       if (premRes.data.symbol !== undefined && premRes.data.symbol !== symbol) throw new ShapeError('Binance 资金费率标的不符');
-      if (leg.markPrice) requiredPositiveDecimal(leg.markPrice, 'markPrice');
-      leg.indexPrice = premRes.data.indexPrice !== undefined ? String(premRes.data.indexPrice) : leg.markPrice;
+      const { markPrice, indexPrice } = premRes.data;
+      leg.markPrice = markPrice == null || markPrice === '' ? null : requiredPositiveDecimal(markPrice, 'markPrice');
+      leg.indexPrice = indexPrice == null || indexPrice === '' ? leg.markPrice : requiredPositiveDecimal(indexPrice, 'indexPrice');
       leg.fundingRate = optionalNum(premRes.data.lastFundingRate);
       leg.nextFundingTime = optionalMillis(premRes.data.nextFundingTime, '下次结算时间');
       let intervalHours: number | null = null;

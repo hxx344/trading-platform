@@ -11,6 +11,7 @@ import { sanitizeErrorText } from '../types.ts';
 import {
   ALL_SYMBOLS,
   OKX_INST_ID_BY_SYMBOL,
+  OKX_ULY_BY_SYMBOL,
   VERIFIED_FALLBACK_TIERS,
   type BitgetKoruLegQuote,
   type BitgetKoruSymbol,
@@ -108,20 +109,20 @@ function pow10(exp: number): string {
   return exp >= 0 ? `1${'0'.repeat(exp)}` : `0.${'0'.repeat(-exp - 1)}1`;
 }
 
-function normalizeOkxTiers(rawRows: unknown[], contractMultiplier = '1'): LeverageTier[] {
+export function normalizeOkxTiers(rawRows: unknown[], symbol: BitgetKoruSymbol, contractMultiplier: string): LeverageTier[] {
   const multNum = Number(contractMultiplier);
   if (!Number.isFinite(multNum) || multNum <= 0) return [];
   const tiers: LeverageTier[] = [];
   for (const item of rawRows) {
-    if (!isRecord(item)) continue;
+    if (!isRecord(item) || item.instFamily !== OKX_ULY_BY_SYMBOL[symbol]) return [];
     const maxSz = optionalNum(item.maxSz);
     const maxLever = optionalNum(item.maxLever);
     const imr = optionalNum(item.imr);
     const mmr = optionalNum(item.mmr);
-    if (maxLever === null || maxLever <= 0 || mmr === null || mmr <= 0) continue;
+    if (maxLever === null || maxLever <= 0 || mmr === null || mmr <= 0 || maxSz === null || maxSz <= 0) return [];
     tiers.push({
       maxNotionalUsd: null,
-      maxShares: maxSz !== null && maxSz > 0 ? maxSz * multNum : null,
+      maxShares: maxSz * multNum,
       maxLeverage: maxLever,
       imr: imr !== null && imr > 0 ? imr : 1 / maxLever,
       mmr,
@@ -343,7 +344,7 @@ export function createBitgetKoruMarket(options: BitgetKoruMarketOptions = {}): B
         getJson(`${okxBase}/api/v5/market/books?instId=${encodeURIComponent(instId)}&sz=20`, signal),
         getJson(`${okxBase}/api/v5/market/index-tickers?instId=${encodeURIComponent(instId.replace(/-SWAP$/, ''))}`, signal),
         getJson(`${okxBase}/api/v5/public/funding-rate?instId=${encodeURIComponent(instId)}`, signal),
-        getJson(`${okxBase}/api/v5/public/position-tiers?instType=SWAP&tdMode=cross&instId=${encodeURIComponent(instId)}`, signal).catch(() => null),
+        getJson(`${okxBase}/api/v5/public/position-tiers?instType=SWAP&tdMode=cross&instFamily=${OKX_ULY_BY_SYMBOL[symbol]}`, signal).catch(() => null),
       ]);
       const receivedAt = now();
 
@@ -360,6 +361,7 @@ export function createBitgetKoruMarket(options: BitgetKoruMarketOptions = {}): B
         throw new Error(`OKX instruments 缺少 ${instId} 规格`);
       }
       const row = instRows[0];
+      if (row.instId !== instId) throw new ShapeError('OKX 合约规格与请求标的不符');
       const ctVal = requiredPositiveDecimal(row.ctVal, 'OKX ctVal');
       const ctMult = requiredPositiveDecimal(row.ctMult, 'OKX ctMult');
       const contractMultiplier = amount(mul(ctVal, ctMult), 'OKX 合约乘数', 'positive');
@@ -401,10 +403,12 @@ export function createBitgetKoruMarket(options: BitgetKoruMarketOptions = {}): B
       const fundRows = assertOkxOk(fundRes, 'funding-rate');
       if (fundRows.length > 0 && isRecord(fundRows[0])) {
         const f = fundRows[0];
+        if (f.instId !== instId) throw new ShapeError('OKX 资金费率与请求标的不符');
         leg.fundingRate = optionalNum(f.fundingRate);
         const ft = optionalMillis(f.fundingTime, '资金费时间');
         const nft = optionalMillis(f.nextFundingTime, '下次资金费时间');
-        leg.nextFundingTime = nft ?? ft;
+        // 本期 fundingRate 在 fundingTime 结算，nextFundingTime 是再下一期的预测时间。
+        leg.nextFundingTime = ft;
         if (ft !== null && nft !== null && nft > ft) {
           const hrs = Math.round((nft - ft) / 3_600_000);
           leg.fundingIntervalHours = hrs >= 1 && hrs <= 24 ? hrs : null;
@@ -417,7 +421,7 @@ export function createBitgetKoruMarket(options: BitgetKoruMarketOptions = {}): B
       if (tierRes) {
         const body = isRecord(tierRes.data) ? tierRes.data : null;
         if (tierRes.status === 200 && body?.code === '0' && Array.isArray(body.data)) {
-          const parsed = normalizeOkxTiers(body.data, contractMultiplier);
+          const parsed = normalizeOkxTiers(body.data, symbol, contractMultiplier);
           if (parsed.length > 0) {
             leg.tiers = parsed;
             tierSource = 'venue';

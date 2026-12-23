@@ -383,6 +383,8 @@ export interface BitgetKoruPreview {
   expectedTermsRevision: number;
   expiresAt: number;
   legs: BitgetKoruPreviewLeg[];
+  sliceUsd?: number;
+  sliceCount?: number;
   totalKoruUsd: number;
   totalKoruShares: string;
   totalHynixUsd: number;
@@ -444,7 +446,7 @@ export const LAG_GUARD_LABELS: Record<LagGuardStatus, string> = {
 export const ACTION_LABELS: Record<string, string> = {
   open: '四腿分批开仓',
   close: '四腿只减平仓',
-  rebalance: '跨所净敞口调仓',
+  rebalance: '跨所净敞口只减调仓',
   repair: '残腿修复',
   reconcile: '原号核单',
   handoff: 'L233 人工交接',
@@ -464,8 +466,8 @@ export const REPAIR_MODE_LABELS: Record<RepairMode, string> = {
 };
 
 export const HANDOFF_MODE_LABELS: Record<HandoffMode, string> = {
-  flat_confirm: '确认双边零仓零挂单后解除锁定',
-  sync_remote: '按远端双读实仓同步账本归属',
+  flat_confirm: '确认零仓零挂单后解除锁定',
+  sync_remote: '按实仓下修单户归属',
 };
 
 export const DIRECTION_GUARD_BANNER =
@@ -776,17 +778,9 @@ export function parseUtc8TimestampStrict(raw: string): number | null {
   const text = raw.trim();
   if (!text) return null;
   if (/(?:Z|[+-]\d{2}:?\d{2})$/i.test(text)) {
-    const mDate = /^(\d{4})-(\d{2})-(\d{2})/.exec(text);
-    if (mDate) {
-      const y = Number(mDate[1]);
-      const mo = Number(mDate[2]);
-      const d = Number(mDate[3]);
-      const check = new Date(Date.UTC(y, mo - 1, d));
-      if (check.getUTCFullYear() !== y || check.getUTCMonth() !== mo - 1 || check.getUTCDate() !== d) {
-        return null;
-      }
-    }
-    const parsed = Date.parse(text);
+    const iso = /^(\d{4}-\d{2}-\d{2}[ T]\d{2}:\d{2}(?::\d{2})?)(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2})$/i.exec(text);
+    if (!iso || parseUtc8TimestampStrict(iso[1]!) === null) return null;
+    const parsed = Date.parse(text.replace(' ', 'T'));
     return Number.isFinite(parsed) ? parsed : null;
   }
   const match = /^(\d{4})-(\d{2})-(\d{2})[ T](\d{2}):(\d{2})(?::(\d{2}))?$/.exec(text);
@@ -926,8 +920,9 @@ export function dividendTermsGateStatus(
   terms: BitgetKoruDividendTerms | null | undefined,
   draft?: DividendTermsDraft | null,
   reduceOnlyWindowActive = false,
+  nowMs = Date.now(),
 ): {
-  code: 'confirmed' | 'pending' | 'reconfirm_needed' | 'reduce_only_window';
+  code: 'confirmed' | 'pending' | 'reconfirm_needed' | 'reduce_only_window' | 'expired';
   label: string;
   tone: 'ok' | 'warn' | 'danger';
   canOpen: boolean;
@@ -960,7 +955,17 @@ export function dividendTermsGateStatus(
       detail: '条款内容已编辑，已清除确认状态。请先点击「保存条款」（提交 confirmed: false），保存后再点击「核实并确认派息条款」。',
     };
   }
-  if (!terms.inSettlementQueue || !terms.confirmed || !terms.snapshotTimeUtc8.trim() || !terms.confirmedTermsHash) {
+  if (terms.snapshotTimeUtc8.trim() && (parseUtc8TimestampStrict(terms.snapshotTimeUtc8) ?? 0) <= nowMs) {
+    return {
+      code: 'expired',
+      label: '快照已失效',
+      tone: 'danger',
+      canOpen: false,
+      detail: '请填写下一次有效派息快照时间，保存并重新核实条款。只减平仓、只减调仓和减险修复仍可用。',
+    };
+  }
+  if (!terms.inSettlementQueue || !terms.confirmed || !terms.snapshotTimeUtc8.trim()
+    || terms.confirmedTermsHash !== computeDividendTermsHash(terms)) {
     return {
       code: 'pending',
       label: '待确认',
@@ -1008,6 +1013,9 @@ export function validateDividendTermsDraft(
 } | { error: string } {
   const pct = parseFinite(terms.expectedDividendPct, '预期派息率（%）', 0, 100);
   if ('error' in pct) return pct;
+  if (terms.snapshotTimeUtc8.trim() && parseUtc8TimestampStrict(terms.snapshotTimeUtc8) === null) {
+    return { error: '派息快照时间格式无效，请填写有效的 UTC+8 日期和时间' };
+  }
   const startStr = terms.reduceOnlyWindowStartUtc8.trim();
   const endStr = terms.reduceOnlyWindowEndUtc8.trim();
   let startMs: number | null = null;
@@ -1111,11 +1119,11 @@ export function parseConfigDraft(
     ['maxSpreadBps', parseFinite(draft.maxSpreadBps, '最大盘口价差（bp）', 1, 500)],
     ['maxBookAgeMs', parseFinite(draft.maxBookAgeMs, '最大盘口时效（ms）', 500, 60_000)],
     ['bitgetMakerBps', parseFinite(draft.bitgetMakerBps, 'Bitget Maker 费率（bp）', -10, 50)],
-    ['bitgetTakerBps', parseFinite(draft.bitgetTakerBps, 'Bitget Taker 费率（bp）', 0, 100)],
+    ['bitgetTakerBps', parseFinite(draft.bitgetTakerBps, 'Bitget Taker 费率（bp）', 0, 50)],
     ['binanceMakerBps', parseFinite(draft.binanceMakerBps, 'Binance Maker 费率（bp）', -10, 50)],
-    ['binanceTakerBps', parseFinite(draft.binanceTakerBps, 'Binance Taker 费率（bp）', 0, 100)],
+    ['binanceTakerBps', parseFinite(draft.binanceTakerBps, 'Binance Taker 费率（bp）', 0, 50)],
     ['okxMakerBps', parseFinite(draft.okxMakerBps, 'OKX Maker 费率（bp）', -10, 50)],
-    ['okxTakerBps', parseFinite(draft.okxTakerBps, 'OKX Taker 费率（bp）', 0, 100)],
+    ['okxTakerBps', parseFinite(draft.okxTakerBps, 'OKX Taker 费率（bp）', 0, 50)],
     ['bitgetPerContractUsd', parseFinite(draft.bitgetPerContractUsd, 'Bitget 单合约硬帽（USD）', 1_000, 5_000_000)],
     ['binanceHynixPerContractUsd', parseFinite(draft.binanceHynixPerContractUsd, 'Binance 海力士单合约硬帽（USD）', 1_000, 5_000_000)],
     ['binanceKoruUsd', parseFinite(draft.binanceKoruUsd, 'Binance KORU 硬帽（USD）', 1_000, 5_000_000)],
@@ -1203,12 +1211,16 @@ export function buildConfirmTermsPayload(
   requestId: string,
   expectedRevision: number,
   serverTerms: BitgetKoruDividendTerms,
+  nowMs = Date.now(),
 ): { payload: Record<string, unknown> & { requestId: string }; expectedTermsHash: string } | { error: string } {
   if (!serverTerms.inSettlementQueue) {
     return { error: '请先勾选「KORUUSDT 处于现金股息结算队列内」并点击「保存条款」' };
   }
   if (!serverTerms.snapshotTimeUtc8.trim()) {
     return { error: '请先填写派息快照时间（UTC+8）并点击「保存条款」' };
+  }
+  if ((parseUtc8TimestampStrict(serverTerms.snapshotTimeUtc8) ?? 0) <= nowMs) {
+    return { error: '快照已失效，请填写下一次派息快照时间，保存后重新确认' };
   }
   const expectedTermsHash = computeDividendTermsHash(serverTerms);
   return {
@@ -1228,6 +1240,42 @@ export function buildConfirmTermsPayload(
       },
     },
   };
+}
+
+/** 同一行情轮询可保留预览。账户、持仓、任务或配置变化时需要重新预览。 */
+export function previewContextKey(state: BitgetKoruStateView | null): string {
+  if (!state) return '';
+  const { accounts, config, activeJob, recentJobs } = state;
+  const rows = [accounts.bitget, accounts.binance, ...accounts.okx];
+  return JSON.stringify([
+    config.revision, config.dividendTerms.termsRevision, state.ledgerBlocked,
+    activeJob?.id, recentJobs[0]?.id, recentJobs[0]?.status,
+    rows.map(a => [a.accountId, a.uidMasked, a.source, a.enabled, a.configured, a.status,
+      a.maxKoruSharesOverride, a.maxHynixUsdOverride, a.ownedQtyBySymbol, a.externalQtyBySymbol]),
+  ]);
+}
+
+export function previewMismatch(
+  action: BitgetKoruAction,
+  params: Record<string, unknown>,
+  preview: BitgetKoruPreview,
+): string | null {
+  if (preview.action !== action) return '预览动作与请求不一致，请重新预览';
+  if (!preview.ok || preview.blockers.length > 0) return null;
+  if (!preview.legs.length) return '当前没有可执行的委托';
+  const reduce = action === 'close' || action === 'rebalance' || (action === 'repair' && params.mode === 'reduce_residual');
+  if (preview.legs.some(leg => leg.reduceOnly !== reduce)) return '预览与所选只减或增仓方式不一致';
+  if (action === 'open' && preview.legs.some(leg => leg.venue !== 'bitget' && leg.venue !== params.counterVenue)) {
+    return '预览对手所已变化，请刷新配置后重新预览';
+  }
+  if (params.accountId && preview.legs.some(leg =>
+    (action !== 'open' || leg.venue === 'okx') && leg.accountId !== params.accountId)) {
+    return '预览包含所选范围以外的账户，请重新选择';
+  }
+  if (preview.sliceUsd !== undefined && params.sliceUsd !== undefined && preview.sliceUsd > Number(params.sliceUsd)) {
+    return '预览单批金额超过本次设置，请重新预览';
+  }
+  return null;
 }
 
 /** 构造预览→执行提交体，严格绑定原参数与预览快照元信息。 */
@@ -1489,6 +1537,10 @@ export function validateHandoffInput(input: {
   note: string;
   confirmed: boolean;
 }): { payload: Record<string, unknown> } | { error: string } {
+  const accountId = input.targetAccountId.trim();
+  if (input.mode === 'sync_remote' && !accountId) {
+    return { error: '按实仓下修归属时必须选择一个交接账户' };
+  }
   if (!input.confirmed) {
     return { error: '必须勾选确认已完成交易所委托/成交与实仓核对后再提交人工交接' };
   }
@@ -1497,7 +1549,7 @@ export function validateHandoffInput(input: {
       mode: input.mode,
       note: input.note.trim().slice(0, 200),
       confirmed: true,
-      ...(input.targetAccountId ? { accountId: input.targetAccountId } : {}),
+      ...(accountId ? { accountId } : {}),
     },
   };
 }
@@ -1706,7 +1758,7 @@ export const REFUSAL_HINTS: Readonly<Record<string, string>> = {
   positions_changed_during_handoff:
     'L233 双读期间远端持仓发生变化，拒绝交接，请确认无成交/人工操作后重试。',
   remote_not_flat:
-    'L233 人工交接被拒：远端仍有未平持仓（flat_confirm 模式要求零仓），请平清或改选 sync_remote 同步归属。',
+    '远端仍有持仓，无法确认零仓。请先核实外仓和本模块归属。单户下修只允许减少本模块已记数量。',
   // 账户池与凭据管理
   account_not_found:
     '未找到指定的账户记录，请刷新账户池列表后重试。',

@@ -6,7 +6,6 @@ import { useCoarseNow } from '../use-live-resource.ts';
 import {
   ACTION_LABELS,
   formatPct,
-  formatShares,
   formatUsdAbs,
   formatUsdPrice,
   LAG_GUARD_LABELS,
@@ -40,7 +39,7 @@ export function BitgetKoruPreviewCard({
   const nowMs = useCoarseNow(1_000);
   const remainSec = Math.max(0, Math.ceil((preview.localExpiresAt - nowMs) / 1_000));
   const expired = remainSec <= 0;
-  const blocked = !preview.ok || preview.blockers.length > 0;
+  const blocked = !preview.ok || !preview.legs.length || preview.blockers.length > 0;
   const projected = preview.projectedRisk;
   const lagStatus = projected.lagGuardStatus;
 
@@ -73,7 +72,10 @@ export function BitgetKoruPreviewCard({
 
       <div className="exdiv-summary-strip">
         <span>预览编号：{preview.previewId}</span>
-        <span>KORU 总名义：{formatUsdAbs(preview.totalKoruUsd)}（{formatShares(preview.totalKoruShares)} 股）</span>
+        <span>KORU 单边名义：{formatUsdAbs(preview.totalKoruUsd)}（{preview.totalKoruShares} 股）</span>
+        {preview.sliceUsd !== undefined && preview.sliceCount !== undefined ? (
+          <span data-testid="bg-preview-slices">预计 {preview.sliceCount} 批 · KORU 单边每批上限 {formatUsdAbs(preview.sliceUsd)}</span>
+        ) : null}
         <span>海力士总名义：{formatUsdAbs(preview.totalHynixUsd)}</span>
         <span>预估手续费：{formatUsdAbs(preview.estimatedFeeUsd)}</span>
         <span>请求摘要：{preview.requestDigest.slice(0, 14)}</span>
@@ -94,7 +96,7 @@ export function BitgetKoruPreviewCard({
               <th>交易所</th>
               <th>合约</th>
               <th>方向 / 委托方式</th>
-              <th className="exdiv-bg-num">数量（股）</th>
+              <th className="exdiv-bg-num">计划合计（股）</th>
               <th className="exdiv-bg-num">名义（USD）</th>
               <th className="exdiv-bg-num">参考限价</th>
               <th className="exdiv-bg-num">估算费用</th>
@@ -112,7 +114,7 @@ export function BitgetKoruPreviewCard({
                   </span>{' '}
                   <span className="muted">{orderTypeText(leg.orderType, leg.reduceOnly)}</span>
                 </td>
-                <td className="exdiv-bg-num">{formatShares(leg.shares)}</td>
+                <td className="exdiv-bg-num">{leg.shares}</td>
                 <td className="exdiv-bg-num">{formatUsdAbs(leg.notionalUsd)}</td>
                 <td className="exdiv-bg-num">{formatUsdPrice(leg.limitPrice)}</td>
                 <td className="exdiv-bg-num">{formatUsdAbs(leg.estimatedFeeUsd)}</td>

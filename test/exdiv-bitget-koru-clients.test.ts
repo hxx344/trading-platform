@@ -9,6 +9,8 @@ import {
 } from '../src/exdiv-arb/bitget-koru/clients.ts';
 import { BitgetKoruError, KORU_SYMBOL, SKHYNIX_SYMBOL, SKHY_SYMBOL } from '../src/exdiv-arb/bitget-koru/types.ts';
 import { createFakeBitgetKoruHarness } from './helpers/fake-bitget-koru.ts';
+import { createBitgetKoruMarket } from '../src/exdiv-arb/bitget-koru/market.ts';
+import { detectFundingTrap } from '../src/exdiv-arb/bitget-koru/pricing.ts';
 
 test('Bitget client supports KORU/SKHYNIX/SKHY Post-Only/IOC, rejects read-only key and short KORU', async () => {
   const harness = createFakeBitgetKoruHarness();
@@ -177,7 +179,6 @@ test('OKX client validates billId pagination (L093), rejects read-only key, and 
 });
 
 test('R3 fixes: OKX ctVal*ctMult conversion & fail-closed parsing, market books scaling', async () => {
-  const { createBitgetKoruMarket } = await import('../src/exdiv-arb/bitget-koru/market.ts');
   const harness = createFakeBitgetKoruHarness();
   harness.behavior.okxContractSpec = {
     'KORU-USDT-SWAP': { ctVal: '10', ctMult: '1', lotSz: '1', minSz: '1' },
@@ -341,4 +342,80 @@ test('R3 fixes: Binance openAlgoOrders/accountConfig fail-closed, hedge mode, re
   harness.behavior.okxOrdersPendingFullPage = false;
   harness.behavior.okxAlgoPendingFullPage = true;
   await assert.rejects(() => okx.readPendingOrders(okxCreds, AbortSignal.timeout(5000)), VenueClientError);
+});
+
+test('Bitget MM uses cross equity excluding isolated margin and PnL, union uses aggregate fields only', async () => {
+  const h = createFakeBitgetKoruHarness();
+  const bg = createBitgetClient({ fetchImpl: h.fetch, now: h.now });
+  const creds = { apiKey: 'bg-key-1', apiSecret: 'bg-sec-1', passphrase: 'bg-p' };
+  const read = () => bg.readBalance(creds, AbortSignal.timeout(5000));
+  h.behavior.bitgetBalanceOverride = {
+    accountEquity: '11000', crossedRiskRate: '0.3', isolatedMargin: '900', isolatedUnrealizedPL: '100',
+  };
+  const single = await read();
+  assert.equal(single.equityUsd, 10_000);
+  assert.equal(single.mmUsd, 3_000);
+  h.behavior.bitgetBalanceOverride = { crossedRiskRate: '' };
+  assert.equal((await read()).mmUsd, null);
+  h.behavior.bitgetBalanceOverride = { isolatedMargin: '20', isolatedUnrealizedPL: null };
+  assert.equal((await read()).mmUsd, null);
+  h.behavior.bitgetBalanceOverride = {
+    assetMode: 'union', unionTotalMargin: '10000', unionAvailable: '4000', unionMm: '3000',
+    accountEquity: '99999', crossedMaxAvailable: '90000', maintenanceMargin: '123',
+  };
+  const union = await read();
+  assert.deepEqual([union.equityUsd, union.availableUsd, union.mmUsd], [10000, 4000, 3000]);
+  h.behavior.bitgetBalanceOverride.unionMm = undefined;
+  assert.equal((await read()).mmUsd, null);
+  h.behavior.bitgetBalanceOverride.unionAvailable = undefined;
+  await assert.rejects(read, VenueClientError);
+});
+
+test('OKX matches instFamily for SWAP tiers and assigns fundingRate to this settlement', async () => {
+  const h = createFakeBitgetKoruHarness();
+  const settle = Date.parse('2026-12-29T00:00:00Z');
+  h.setNow(settle - 60_000);
+  h.behavior.fundingRateOverride = { 'okx:KORUUSDT': { rate: -0.0015, intervalHours: 8, nextFundingTime: settle } };
+  h.behavior.okxContractSpec = { 'KORU-USDT-SWAP': { ctVal: '2' } };
+  const opts = { fetchImpl: h.fetch, now: h.now };
+  const leg = await createBitgetKoruMarket(opts).fetchLeg('okx', KORU_SYMBOL, AbortSignal.timeout(5000));
+  assert.equal(leg.error, null);
+  assert.equal(leg.tierSource, 'venue');
+  assert.equal(leg.tiers[0]?.maxShares, 100_000);
+  const privateTiers = await createOkxClient(opts).readTiers(null, KORU_SYMBOL, AbortSignal.timeout(5000));
+  assert.deepEqual(privateTiers, { source: 'venue', tiers: leg.tiers });
+  assert.equal(leg.nextFundingTime, settle);
+  assert.equal(leg.fundingIntervalHours, 8);
+  assert.equal(detectFundingTrap([leg], 'okx', 1.5, 'split_50_50', 25, h.now()).severity, 'critical');
+  const wrong = createBitgetKoruMarket({
+    now: h.now,
+    fetchImpl: (url, init) => h.fetch(url.replace('instFamily=KORU-USDT', 'instFamily=SKHY-USDT'), init),
+  });
+  assert.equal((await wrong.fetchLeg('okx', KORU_SYMBOL, AbortSignal.timeout(5000))).tierSource, 'fallback');
+});
+
+test('Binance PM uses adjusted equity and filters multi-order account trades by the original ID', async () => {
+  const h = createFakeBitgetKoruHarness();
+  const bn = createBinanceClient({
+    now: h.now,
+    fetchImpl: async (url, init) => {
+      if (new URL(url).pathname === '/papi/v1/account') {
+        return Response.json({ actualEquity: '12345', accountEquity: '5000', totalAvailableBalance: '900', accountMaintMargin: '125' });
+      }
+      return h.fetch(url, init);
+    },
+  });
+  const creds = { apiKey: 'bn-key-1', apiSecret: 'bn-sec-1' };
+  const signal = AbortSignal.timeout(5000);
+  const mode = 'portfolio-margin';
+  assert.equal((await bn.readBalance(creds, signal, mode)).equityUsd, 5000);
+  for (const qty of ['1', '2']) {
+    const res = await bn.placeOrder(creds, {
+      symbol: KORU_SYMBOL, clOrdId: `bk1000000000001ok00010${qty}`, side: 'sell',
+      orderType: 'ioc', price: '100', qty, reduceOnly: false, posMode: 'one-way',
+    }, { signal, mode });
+    assert.equal(res.kind, 'accepted');
+  }
+  const fills = await bn.readOrderFills(creds, { symbol: KORU_SYMBOL, ordId: h.orders[1]!.ordId }, signal, mode);
+  assert.deepEqual(fills.map(f => [f.ordId, f.qty]), [[h.orders[1]!.ordId, '2']]);
 });

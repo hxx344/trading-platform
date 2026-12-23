@@ -69,6 +69,12 @@ export function ExDivBitgetKoruTab({ onExpired }: { onExpired: () => void }) {
   const extPositions = risk.externalPositionsDetected;
   const allOrders = recentJobs.flatMap(j => j.orders.map(o => ({ jobId: j.id, order: o })));
   const activeVenue = config.counterVenue;
+  const accountOptions = vm.configuredAccounts.map(a => (
+    <option key={a.accountId} value={a.accountId}>{a.venue.toUpperCase()} · {a.label} · {a.uidMasked ?? a.accountId}</option>
+  ));
+  const handoffAccountMissing = vm.handoffAccountId
+    ? !vm.configuredAccounts.some(a => a.accountId === vm.handoffAccountId)
+    : vm.handoffMode === 'sync_remote';
   const gateClass = vm.termsGate.tone === 'ok'
     ? 'is-confirmed'
     : vm.termsGate.tone === 'danger'
@@ -77,9 +83,9 @@ export function ExDivBitgetKoruTab({ onExpired }: { onExpired: () => void }) {
   const serverTerms = config.dividendTerms;
   const canConfirmTerms = !vm.busy
     && !pollBlocked
-    && !vm.termsContentDirty
+    && !vm.configDirty
     && serverTerms.inSettlementQueue
-    && serverTerms.snapshotTimeUtc8.trim() !== ''
+    && vm.snapshotValid
     && vm.termsAckChecked
     && !serverTerms.confirmed;
 
@@ -95,7 +101,7 @@ export function ExDivBitgetKoruTab({ onExpired }: { onExpired: () => void }) {
           台账保护锁已激活（ledgerBlocked）：{state.ledgerBlockedReason ?? '发单后写盘异常，已锁停全部新单与续批'}。请立即执行原号核单并排查服务器 SQLite。
         </Callout>
       ) : null}
-      {pollBlocked ? (
+      {error || status === 'offline' ? (
         <Callout tone="error">
           状态轮询异常，当前数据可能陈旧（写入已暂停）：{error?.message ?? '连接中断'}{' '}
           <button type="button" className="button secondary exdiv-btn-sm" onClick={() => void vm.refresh()}>重试</button>
@@ -223,7 +229,7 @@ export function ExDivBitgetKoruTab({ onExpired }: { onExpired: () => void }) {
               </Callout>
               <div className="exdiv-summary-strip">
                 <span>条款修订：v{serverTerms.termsRevision}</span>
-                <span>确认状态：{serverTerms.confirmed ? '已确认' : '未确认'}</span>
+                <span>确认状态：{serverTerms.confirmed ? (vm.snapshotValid ? '已确认' : '快照已失效') : '未确认'}</span>
                 <span>确认时间：{formatTimeUtc8(serverTerms.confirmedAt)}</span>
                 <span>摘要：{serverTerms.confirmedTermsHash ?? '—'}</span>
                 <span>只减窗口（risk.reduceOnlyWindowActive）：{risk.reduceOnlyWindowActive ? '生效中（禁开仓）' : '未生效'}</span>
@@ -297,8 +303,8 @@ export function ExDivBitgetKoruTab({ onExpired }: { onExpired: () => void }) {
                 <input
                   type="checkbox"
                   data-testid="bg-terms-confirm"
-                  disabled={vm.termsContentDirty || serverTerms.confirmed}
-                  checked={!vm.termsContentDirty && (serverTerms.confirmed || vm.termsAckChecked)}
+                  disabled={vm.termsContentDirty || serverTerms.confirmed || !vm.snapshotValid || vm.busy}
+                  checked={!vm.termsContentDirty && vm.snapshotValid && (serverTerms.confirmed || vm.termsAckChecked)}
                   onChange={e => vm.setTermsAckChecked(e.target.checked)}
                 />
                 <strong>我已逐项核实 Bitget 派息队列、快照时间与只减窗口条款，同意绑定当前条款摘要</strong>
@@ -318,6 +324,20 @@ export function ExDivBitgetKoruTab({ onExpired }: { onExpired: () => void }) {
               <details>
                 <summary className="muted">高级参数配置（-5% 护栏阈值 / 手续费 / 甜点档硬帽 / 执行保护）</summary>
                 <div className="exdiv-grid">
+                  <label className="exdiv-field">
+                    <span>KORU 单边默认单批上限（USD）</span>
+                    <input value={draft.defaultSliceUsd} onChange={e => vm.updateConfigDraft(p => ({ ...p, defaultSliceUsd: e.target.value }))} />
+                  </label>
+                  <label className="exdiv-field">
+                    <span>海力士护盾比例（倍）</span>
+                    <input value={draft.hynixRatio} onChange={e => vm.updateConfigDraft(p => ({ ...p, hynixRatio: e.target.value }))} />
+                  </label>
+                  <label className="exdiv-field">
+                    <span>海力士拆分方式</span>
+                    <select value={draft.hynixSplitMode} onChange={e => vm.updateConfigDraft(p => ({ ...p, hynixSplitMode: e.target.value as HynixSplitMode }))}>
+                      {Object.entries(HYNIX_SPLIT_LABELS).map(([mode, label]) => <option key={mode} value={mode}>{label}</option>)}
+                    </select>
+                  </label>
                   <label className="exdiv-field">
                     <span>滞后冲击跌幅（%，下限 5.0）</span>
                     <input value={draft.lagDropPct} onChange={e => vm.updateConfigDraft(p => ({ ...p, lagDropPct: e.target.value }))} />
@@ -757,40 +777,13 @@ export function ExDivBitgetKoruTab({ onExpired }: { onExpired: () => void }) {
           <h2>四腿执行、调仓、残腿修复与 L233 人工交接控制台</h2>
         </div>
         <div className="exdiv-card-body">
-          {vm.openPreview ? (
+          {vm.preview ? (
             <BitgetKoruPreviewCard
-              preview={vm.openPreview}
-              busy={vm.busy}
-              pollBlocked={pollBlocked}
-              onConfirm={() => void vm.onExecuteAction('open', vm.openPreview!)}
-              onCancel={() => vm.setOpenPreview(null)}
-            />
-          ) : null}
-          {vm.closePreview ? (
-            <BitgetKoruPreviewCard
-              preview={vm.closePreview}
-              busy={vm.busy}
-              pollBlocked={pollBlocked}
-              onConfirm={() => void vm.onExecuteAction('close', vm.closePreview!)}
-              onCancel={() => vm.setClosePreview(null)}
-            />
-          ) : null}
-          {vm.rebalancePreview ? (
-            <BitgetKoruPreviewCard
-              preview={vm.rebalancePreview}
-              busy={vm.busy}
-              pollBlocked={pollBlocked}
-              onConfirm={() => void vm.onExecuteAction('rebalance', vm.rebalancePreview!)}
-              onCancel={() => vm.setRebalancePreview(null)}
-            />
-          ) : null}
-          {vm.repairPreview ? (
-            <BitgetKoruPreviewCard
-              preview={vm.repairPreview}
-              busy={vm.busy}
-              pollBlocked={pollBlocked}
-              onConfirm={() => void vm.onExecuteAction('repair', vm.repairPreview!)}
-              onCancel={() => vm.setRepairPreview(null)}
+              preview={vm.preview}
+              busy={vm.busy || vm.stopping}
+              pollBlocked={pollBlocked || Boolean(activeJob) || (!vm.preview.l084Exempt && (!vm.termsGate.canOpen || vm.configDirty))}
+              onConfirm={() => void vm.onExecuteAction()}
+              onCancel={vm.clearPreviews}
             />
           ) : null}
 
@@ -804,9 +797,20 @@ export function ExDivBitgetKoruTab({ onExpired }: { onExpired: () => void }) {
                   <input value={vm.openForm.targetKoruUsd} onChange={e => vm.setOpenForm(p => ({ ...p, targetKoruUsd: e.target.value }))} />
                 </label>
                 <label className="exdiv-field">
-                  <span>单批金额（USD，来自已保存配置）</span>
+                  <span>KORU 单边单批上限（USD）</span>
                   <input value={String(state.config.defaultSliceUsd)} readOnly />
                 </label>
+                {activeVenue === 'okx' ? (
+                  <label className="exdiv-field">
+                    <span>开仓 OKX 对手账户</span>
+                    <select value={vm.openForm.targetOkxAccountId} onChange={e => vm.setOpenForm(p => ({ ...p, targetOkxAccountId: e.target.value }))}>
+                      <option value="">按池选择可用账户</option>
+                      {state.accounts.okx.map(a => (
+                        <option key={a.accountId} value={a.accountId} disabled={!a.enabled || !a.configured}>{a.label} · {a.uidMasked}</option>
+                      ))}
+                    </select>
+                  </label>
+                ) : null}
                 <label className="exdiv-field">
                   <span>海力士护盾比例（已保存配置）</span>
                   <input value={String(state.config.hynixRatio)} readOnly />
@@ -819,18 +823,19 @@ export function ExDivBitgetKoruTab({ onExpired }: { onExpired: () => void }) {
                   />
                 </label>
               </div>
-              <p className="muted">单批金额、海力士比例与拆分模式按已保存策略配置执行；如需修改请在上方策略配置卡片保存。</p>
+              <p className="muted">使用已保存的 {activeVenue.toUpperCase()} 策略。单批额度和海力士比例可在上方高级参数中修改。护盾数量按已核清的实际成交调整。</p>
               <div className="exdiv-form-actions">
                 <button
                   type="button"
                   className="button primary"
-                  disabled={vm.busy || pollBlocked}
+                  disabled={vm.busy || pollBlocked || vm.configDirty}
                   onClick={() => void vm.onPreviewAction('open')}
                   data-testid="bg-preview-open-btn"
                 >
                   生成开仓预览
                 </button>
-                {!vm.termsGate.canOpen ? <span className="exdiv-tag warn">条款未就绪（预演将展示阻断）</span> : null}
+                {vm.configDirty ? <span className="exdiv-tag warn">请先保存或载入最新配置</span>
+                  : !vm.termsGate.canOpen ? <span className="exdiv-tag warn">条款未就绪（预演将展示阻断）</span> : null}
               </div>
             </div>
 
@@ -843,7 +848,7 @@ export function ExDivBitgetKoruTab({ onExpired }: { onExpired: () => void }) {
                   <select value={vm.closeForm.mode} onChange={e => vm.setCloseForm(p => ({ ...p, mode: e.target.value as 'full' | 'ratio' | 'usd' }))}>
                     <option value="full">全平（仅本模块归属）</option>
                     <option value="ratio">按比例（%）</option>
-                    <option value="usd">按 KORU 名义额（USD）</option>
+                    <option value="usd">按 KORU 单边名义额（USD）</option>
                   </select>
                 </label>
                 {vm.closeForm.mode === 'ratio' ? (
@@ -853,12 +858,12 @@ export function ExDivBitgetKoruTab({ onExpired }: { onExpired: () => void }) {
                   </label>
                 ) : vm.closeForm.mode === 'usd' ? (
                   <label className="exdiv-field">
-                    <span>平仓名义额（USD）</span>
+                    <span>KORU 单边平仓名义额（USD）</span>
                     <input value={vm.closeForm.closeKoruUsd} onChange={e => vm.setCloseForm(p => ({ ...p, closeKoruUsd: e.target.value }))} />
                   </label>
                 ) : null}
                 <label className="exdiv-field">
-                  <span>单批只减金额（USD）</span>
+                  <span>KORU 单边单批只减上限（USD）</span>
                   <input value={vm.closeForm.sliceUsd} onChange={e => vm.setCloseForm(p => ({ ...p, sliceUsd: e.target.value }))} />
                 </label>
               </div>
@@ -886,17 +891,21 @@ export function ExDivBitgetKoruTab({ onExpired }: { onExpired: () => void }) {
 
             {/* 调仓与原号核单 */}
             <div className="exdiv-bg-subbox">
-              <h3>敞口调仓与原号核单</h3>
+              <h3>跨所净敞口只减调仓</h3>
+              <p className="muted">逐合约只减多余股数。空仓或已配平时不下单，补齐缺失腿需另做修复预览。</p>
               <label className="exdiv-field">
-                <span>目标 OKX 账户（可选，空为全部）</span>
-                <input value={vm.rebalanceAccountId} onChange={e => vm.setRebalanceAccountId(e.target.value)} placeholder="留空默认当前活跃账户" />
+                <span>调仓允许减仓的账户</span>
+                <select value={vm.rebalanceAccountId} onChange={e => vm.setRebalanceAccountId(e.target.value)}>
+                  <option value="">全部账户</option>
+                  {accountOptions}
+                </select>
               </label>
               <div className="exdiv-form-actions">
                 <button type="button" className="button secondary" disabled={vm.busy || pollBlocked} onClick={() => void vm.onPreviewAction('rebalance')}>
                   生成调仓预览
                 </button>
-                <button type="button" className="button secondary" disabled={vm.busy || pollBlocked} onClick={() => void vm.onReconcile(vm.rebalanceAccountId || undefined)}>
-                  原号核单（bk1）
+                <button type="button" className="button secondary" disabled={vm.busy || pollBlocked} onClick={() => void vm.onReconcile()}>
+                  全部账户原号核单（bk1）
                 </button>
               </div>
             </div>
@@ -920,19 +929,29 @@ export function ExDivBitgetKoruTab({ onExpired }: { onExpired: () => void }) {
                   </select>
                 </label>
                 <label className="exdiv-field">
+                  <span>交接账户</span>
+                  <select value={vm.handoffAccountId} onChange={e => vm.setHandoffAccountId(e.target.value)}>
+                    <option value="">{vm.handoffMode === 'sync_remote' ? '请选择单个账户' : '全部账户'}</option>
+                    {accountOptions}
+                  </select>
+                </label>
+                <label className="exdiv-field">
                   <span>交接备注</span>
                   <input value={vm.handoffNote} onChange={e => vm.setHandoffNote(e.target.value)} placeholder="记录核对结果" />
                 </label>
               </div>
+              {vm.handoffMode === 'sync_remote' ? (
+                <p className="muted">仅下修所选账户在本模块的账本数量。保留已有外仓，不认领新增外仓。其他账户不受影响。</p>
+              ) : null}
               <label className="exdiv-bg-check-row">
-                <input type="checkbox" checked={vm.handoffConfirmed} onChange={e => vm.setHandoffConfirmed(e.target.checked)} />
+                <input type="checkbox" disabled={handoffAccountMissing || vm.busy} checked={vm.handoffConfirmed} onChange={e => vm.setHandoffConfirmed(e.target.checked)} />
                 <span>我已核对远端成交与持仓，理解交接须通过间隔 ≥3s 双读零挂单验证</span>
               </label>
               <div className="exdiv-form-actions">
                 <button type="button" className="button secondary" disabled={vm.busy || pollBlocked} onClick={() => void vm.onPreviewAction('repair')}>
                   生成修复预览
                 </button>
-                <button type="button" className="button danger" disabled={vm.busy || pollBlocked} onClick={() => void vm.onHandoff()}>
+                <button type="button" className="button danger" disabled={vm.busy || pollBlocked || handoffAccountMissing || !vm.handoffConfirmed} onClick={() => void vm.onHandoff()}>
                   提交 L233 人工交接
                 </button>
               </div>

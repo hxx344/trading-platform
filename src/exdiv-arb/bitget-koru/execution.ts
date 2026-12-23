@@ -1,0 +1,128 @@
+// 执行计划只接收已确认的总量。分批按累计进度取整，尾批吸收步长误差。
+import { add, cmp, fromUnits, isMultiple, isZero, min, mul, sub, units } from '../../decimal.ts';
+import { alignPriceToTick, commonCoarserStep, computeTieredMargin, divFloorToStep, findLegQuote, getTiersFor, numberToDecimal, referencePriceOfLeg, validateOrderAgainstSpec } from './pricing.ts';
+import { ALL_SYMBOLS, KORU_SYMBOL, type BitgetKoruLegQuote, type BitgetKoruMarketView, type BitgetKoruPreviewLeg, type BitgetKoruSymbol, type BitgetKoruVenue } from './types.ts';
+
+type Leg = BitgetKoruPreviewLeg;
+type Market = Pick<BitgetKoruMarketView, 'legs'>;
+
+export function orderPrice(q: BitgetKoruLegQuote | null, side: Leg['side'], type: Leg['orderType']): string | null {
+  const aggressive = type === 'ioc';
+  const price = (side === 'buy') !== aggressive ? q?.bestBid : q?.bestAsk;
+  if (!price || !q?.spec?.tickSize || cmp(price, '0') <= 0) return null;
+  return alignPriceToTick(price, q.spec.tickSize, side, aggressive ? 'aggressive' : 'passive');
+}
+
+export function proportionalShares(total: string, done: string, goal: string, step: string): string {
+  const count = units(total) * units(done) / units(goal) / units(step);
+  return fromUnits(count * units(step));
+}
+
+export function sharedStep(market: Market, legs: readonly Leg[]): string {
+  return legs.map(l => {
+    const step = findLegQuote(market, l.venue, l.symbol)?.spec?.quantityStep;
+    if (!step) throw new Error(`缺少 ${l.venue}:${l.symbol} 步长`);
+    return step;
+  }).reduce(commonCoarserStep);
+}
+
+export function planSlices(legs: readonly Leg[], sliceUsd: number, market: Market): Leg[][] {
+  if (!legs.length) return [];
+  const koru = legs.filter(l => l.symbol === KORU_SYMBOL);
+  // 有 Bitget 时用其单边 KORU 限价计算。仅对手所或仅护盾时也要切分。
+  const basis = koru.length ? koru : legs;
+  const base = basis.filter(l => l.venue === 'bitget');
+  const refs = base.length ? base : basis;
+  const budget = numberToDecimal(sliceUsd);
+  const amount = add(...refs.map(l => mul(l.shares, l.limitPrice)));
+  if (isZero(budget)) throw new Error('单批名义额须为正数');
+  let count = Math.max(1, Number((units(amount) + units(budget) - 1n) / units(budget)));
+  if (koru.length && refs.length === 1) {
+    const step = sharedStep(market, koru);
+    const cap = divFloorToStep(budget, refs[0].limitPrice, step);
+    if (isZero(cap)) throw new Error('单批金额不足以容纳共同最小步长');
+    count = Number((units(refs[0].shares) + units(cap) - 1n) / units(cap));
+  }
+  if (count * legs.length > 0xffff) throw new Error('批次数超出委托编号范围，请提高单批金额');
+  const batches: Leg[][] = Array.from({ length: count }, () => []);
+  for (const symbol of ALL_SYMBOLS) {
+    const group = legs.filter(l => l.symbol === symbol);
+    if (!group.length) continue;
+    const bg = group.filter(l => l.venue === 'bitget');
+    const ct = group.filter(l => l.venue !== 'bitget');
+    const total = (ls: Leg[]) => add(...ls.map(l => l.shares));
+    const paired = bg.length && ct.length && cmp(total(bg), total(ct)) === 0;
+    for (const side of [bg, ct]) {
+      if (!side.length) continue;
+      const step = sharedStep(market, paired ? group : side);
+      const goal = total(side);
+      if (!isMultiple(goal, step)) throw new Error(`${symbol} 总量不符合共同步长，请先核对残腿`);
+      let allocated = '0';
+      let cursor = 0;
+      let used = '0';
+      for (let i = 0; i < count; i++) {
+        const end = proportionalShares(goal, String(i + 1), String(count), step);
+        let left = sub(end, allocated);
+        if (isZero(left) && paired && !group[0].reduceOnly) throw new Error(`${symbol} 单批股数不足，请提高单批金额`);
+        while (!isZero(left)) {
+          const leg = side[cursor];
+          const shares = min(left, sub(leg.shares, used));
+          const spec = findLegQuote(market, leg.venue, leg.symbol)?.spec ?? null;
+          const err = validateOrderAgainstSpec(shares, leg.limitPrice, spec);
+          if (err || !spec || !isMultiple(shares, spec.quantityStep)) throw new Error(err ?? `${symbol} 分批数量未对齐步长`);
+          batches[i].push({ ...leg, shares });
+          left = sub(left, shares);
+          used = add(used, shares);
+          if (cmp(used, leg.shares) === 0) { cursor++; used = '0'; }
+        }
+        allocated = end;
+      }
+    }
+  }
+  for (const batch of batches) {
+    const cost = add(...batch.filter(l => refs.some(r => r.accountId === l.accountId && r.symbol === l.symbol))
+      .map(l => mul(l.shares, l.limitPrice)));
+    if (cmp(cost, budget) > 0) throw new Error('按共同步长拆分后单批金额超限，请调整单批金额');
+  }
+  return batches;
+}
+
+export function checkSendQuote(leg: Leg, qty: string, price: string, q: BitgetKoruLegQuote | null, now: number, maxAge: number, maxSpread: number, maxSlip: number): void {
+  if (!q || q.error || !q.spec || q.effectiveBookAt === null || now - q.effectiveBookAt > maxAge) {
+    throw new Error(`${leg.venue}:${leg.symbol} 下单前盘口缺失或过期`);
+  }
+  const err = validateOrderAgainstSpec(qty, price, q.spec);
+  if (err || !isMultiple(qty, q.spec.quantityStep) || !isMultiple(price, q.spec.tickSize)) throw new Error(err ?? '委托步长或价格档位已变化');
+  if (!leg.reduceOnly && (q.spreadBps ?? Infinity) > maxSpread) throw new Error('盘口价差已超限');
+  if (Math.abs(Number(price) / Number(leg.limitPrice) - 1) * 10_000 > maxSlip + 1e-8) throw new Error('当前价格偏离预览超过滑点上限');
+  const depth = leg.side === 'buy' ? q.asks : q.bids;
+  const available = depth.filter(level => leg.side === 'buy'
+    ? Number(level.price) <= Number(q.bestAsk) * (1 + maxSlip / 10_000)
+    : Number(level.price) >= Number(q.bestBid) * (1 - maxSlip / 10_000));
+  if (cmp(add(...available.map(l => l.size)), qty) < 0) throw new Error(`${leg.venue}:${leg.symbol} 滑点范围内深度不足`);
+}
+
+// 每一户单独计算全档 IM/MM 变化，不能借用池中其他账户的可用额。
+export function marginDelta(market: Market, venue: BitgetKoruVenue, existing: Record<BitgetKoruSymbol, string>, legs: readonly Leg[]) {
+  let im = 0;
+  let mm = 0;
+  const notional: Partial<Record<BitgetKoruSymbol, number>> = {};
+  const shares: Partial<Record<BitgetKoruSymbol, number>> = {};
+  for (const sym of ALL_SYMBOLS) {
+    const additions = legs.filter(l => l.symbol === sym && !l.reduceOnly);
+    const qty = Number(existing[sym]);
+    if (!qty && !additions.length) continue;
+    const px = referencePriceOfLeg(findLegQuote(market, venue, sym));
+    if (px === null) throw new Error(`${venue}:${sym} 缺少风险参考价`);
+    const tiers = getTiersFor(market, venue, sym).tiers;
+    const before = computeTieredMargin(qty * px, qty, tiers);
+    const projectedQty = qty + additions.reduce((n, l) => n + Number(l.shares), 0);
+    const projected = qty * px + additions.reduce((n, l) => n + Number(l.shares) * Math.max(px, Number(l.limitPrice)), 0);
+    const after = computeTieredMargin(projected, projectedQty, tiers);
+    im += Math.max(0, after.imUsd - before.imUsd);
+    mm += Math.max(0, after.mmUsd - before.mmUsd);
+    notional[sym] = projected;
+    shares[sym] = projectedQty;
+  }
+  return { im, mm, notional, shares };
+}

@@ -7,7 +7,7 @@ import { test } from 'node:test';
 import { TRADE_REQUEST_STATUS_PATH, tradeRequestWritePath } from '../../src/trade-request.ts';
 import { computeDividendTermsHash } from '../../web/src/exdiv-arb/bitget-koru-form.ts';
 import { defaultExDivSettings } from '../../src/exdiv-arb/store.ts';
-import { hash, json, launchBrowser, mobile, openPage, serve, viewport } from './fixture.mjs';
+import { hash, json, launchBrowser, mobile, nextRequest, openPage, serve, viewport } from './fixture.mjs';
 
 function makeLegacyExDivState(now) {
   return {
@@ -37,7 +37,7 @@ function makeBitgetKoruState(now, overrides = {}) {
   const dividendTerms = {
     confirmed: true,
     inSettlementQueue: true,
-    snapshotTimeUtc8: '2026-12-29 05:00',
+    snapshotTimeUtc8: new Date(now + 86_400_000).toISOString(),
     basis: 'announced',
     expectedDividendPct: 2.8,
     reduceOnlyWindowStartUtc8: '',
@@ -426,9 +426,13 @@ test('Bitget 50× 四腿专页：真实 types.ts 契约、双视口、两步确�
     shell: () => ({ modules: { exdivArb: true }, monitor: null }),
   }));
   const now = Date.now();
+  const nextSnapshot = new Date(now + 2 * 86_400_000).toISOString();
   let currentState = makeBitgetKoruState(now);
   const configPosts = [];
   const executePosts = [];
+  const handoffPosts = [];
+  const closePosts = [];
+  const rebalancePosts = [];
   const okxUpdatePosts = [];
   let stopCalled = 0;
   let releaseRefresh = null;
@@ -507,7 +511,9 @@ test('Bitget 50× 四腿专页：真实 types.ts 契约、双视口、两步确�
       await json(route, currentState);
     });
     await page.route('**' + tradeRequestWritePath('/api/exdiv-arb/bitget-koru/accounts/okx/update'), async route => {
-      okxUpdatePosts.push(route.request().postDataJSON());
+      const body = route.request().postDataJSON();
+      okxUpdatePosts.push(body);
+      currentState.accounts.okx[0].enabled = body.enabled;
       await json(route, currentState);
     });
     await page.route('**/api/exdiv-arb/bitget-koru/refresh', async route => {
@@ -518,6 +524,20 @@ test('Bitget 50× 四腿专页：真实 types.ts 契约、双视口、两步确�
       stopCalled += 1;
       await json(route, { job: null, state: currentState });
     });
+    await page.route('**' + tradeRequestWritePath('/api/exdiv-arb/bitget-koru/handoff'), async route => {
+      handoffPosts.push(route.request().postDataJSON());
+      await json(route, { job: { status: 'completed', message: '单户下修完成' }, state: currentState });
+    });
+    await page.route('**/api/exdiv-arb/bitget-koru/preview/rebalance', async route => {
+      rebalancePosts.push(route.request().postDataJSON());
+      await json(route, {
+        ok: false, action: 'rebalance', previewId: 'prv-rebalance', requestDigest: 'digest-rebalance',
+        expectedTermsRevision: currentState.config.dividendTerms.termsRevision, expiresAt: now + 120_000,
+        legs: [], totalKoruUsd: 0, totalKoruShares: '0', totalHynixUsd: 0, estimatedFeeUsd: 0,
+        projectedRisk: currentState.risk, warnings: [], blockers: ['跨所净敞口已配平'],
+        l084Exempt: true, requiresTermsHash: null, generatedAt: now,
+      });
+    });
     await page.route('**/api/exdiv-arb/bitget-koru/preview/open', route => json(route, {
       ok: true,
       action: 'open',
@@ -527,8 +547,10 @@ test('Bitget 50× 四腿专页：真实 types.ts 契约、双视口、两步确�
       expiresAt: now + 120_000,
       legs: [
         { venue: 'bitget', accountId: 'bitget-dedicated', uidMasked: 'bg***8821', symbol: 'KORUUSDT', side: 'buy', reduceOnly: false, orderType: 'post_only', shares: '400', limitPrice: '49.800', notionalUsd: 20_000, estimatedFeeUsd: 4.0, role: 'bk' },
-        { venue: 'binance', accountId: 'binance-dedicated', uidMasked: 'bn***4410', symbol: 'KORUUSDT', side: 'sell', reduceOnly: false, orderType: 'post_only', shares: '400', limitPrice: '49.790', notionalUsd: 20_000, estimatedFeeUsd: 0.0, role: 'ck' },
+        { venue: 'okx', accountId: 'okx-sub-1', uidMasked: 'ox***1001', symbol: 'KORUUSDT', side: 'sell', reduceOnly: false, orderType: 'post_only', shares: '400', limitPrice: '49.790', notionalUsd: 20_000, estimatedFeeUsd: 0.0, role: 'ck' },
       ],
+      sliceCount: 4,
+      sliceUsd: 5_000,
       totalKoruUsd: 20_000,
       totalKoruShares: '400',
       totalHynixUsd: 30_000,
@@ -540,7 +562,10 @@ test('Bitget 50× 四腿专页：真实 types.ts 契约、双视口、两步确�
       requiresTermsHash: currentState.config.dividendTerms.confirmedTermsHash,
       generatedAt: now,
     }));
-    await page.route('**/api/exdiv-arb/bitget-koru/preview/close', route => json(route, {
+    await page.route('**/api/exdiv-arb/bitget-koru/preview/close', route => {
+      const body = route.request().postDataJSON();
+      closePosts.push(body);
+      return json(route, {
       ok: true,
       action: 'close',
       previewId: 'prv-close-001',
@@ -551,6 +576,8 @@ test('Bitget 50× 四腿专页：真实 types.ts 契约、双视口、两步确�
         { venue: 'bitget', accountId: 'bitget-dedicated', uidMasked: 'bg***8821', symbol: 'KORUUSDT', side: 'sell', reduceOnly: true, orderType: 'post_only', shares: '2400', limitPrice: '49.820', notionalUsd: 120_000, estimatedFeeUsd: 24.0, role: 'bk' },
       ],
       totalKoruUsd: 120_000,
+      sliceCount: Math.ceil(120_000 / body.sliceUsd),
+      sliceUsd: body.sliceUsd,
       totalKoruShares: '2400',
       totalHynixUsd: 180_000,
       estimatedFeeUsd: 24.0,
@@ -560,7 +587,8 @@ test('Bitget 50× 四腿专页：真实 types.ts 契约、双视口、两步确�
       l084Exempt: true,
       requiresTermsHash: null,
       generatedAt: now,
-    }));
+      });
+    });
     await page.route('**' + tradeRequestWritePath('/api/exdiv-arb/bitget-koru/open'), async route => {
       const body = route.request().postDataJSON();
       executePosts.push({ action: 'open', body });
@@ -587,7 +615,7 @@ test('Bitget 50× 四腿专页：真实 types.ts 契约、双视口、两步确�
 
   // 1) 两步派息条款确认
   assert.equal(await desktop.locator('[data-testid="bg-terms-badge"]').textContent(), '已确认');
-  await desktop.locator('[data-testid="bg-terms-snapshot"]').fill('2026-12-29 09:00');
+  await desktop.locator('[data-testid="bg-terms-snapshot"]').fill(nextSnapshot);
   assert.equal(await desktop.locator('[data-testid="bg-terms-badge"]').textContent(), '条款已改需先保存');
   assert.equal(await desktop.locator('[data-testid="bg-terms-confirm"]').isChecked(), false);
 
@@ -595,7 +623,7 @@ test('Bitget 50× 四腿专页：真实 types.ts 契约、双视口、两步确�
   await desktop.locator('[data-testid="bg-terms-badge"]').filter({ hasText: '待确认' }).waitFor();
   assert.equal(configPosts.at(-1).expectedRevision, 3);
   assert.equal(configPosts.at(-1).dividendTerms.confirmed, false);
-  assert.equal(configPosts.at(-1).dividendTerms.snapshotTimeUtc8, '2026-12-29 09:00');
+  assert.equal(configPosts.at(-1).dividendTerms.snapshotTimeUtc8, nextSnapshot);
 
   await desktop.locator('[data-testid="bg-terms-confirm"]').check();
   await desktop.locator('[data-testid="bg-confirm-terms-btn"]').click();
@@ -612,6 +640,18 @@ test('Bitget 50× 四腿专页：真实 types.ts 契约、双视口、两步确�
   assert.equal(okxUpdatePosts[0].maxKoruSharesOverride, 50_000);
   assert.equal(okxUpdatePosts[0].maxHynixUsdOverride, 200_000);
   assert.equal('maxKoruShares' in okxUpdatePosts[0], false);
+  await desktop.locator('[data-testid="bg-okx-pool-table"]').getByRole('button', { name: '启用' }).click();
+  await desktop.getByLabel('开仓 OKX 对手账户').selectOption('okx-sub-1');
+
+  // 修改在途预览的金额，迟到响应不能恢复旧的提交入口。
+  const pendingOpen = await nextRequest(desktop, '**/api/exdiv-arb/bitget-koru/preview/open');
+  await desktop.locator('[data-testid="bg-preview-open-btn"]').click();
+  const openRoute = await pendingOpen.taken;
+  await desktop.getByLabel('目标 KORU 名义额（USD）').fill('10000');
+  await openRoute.fallback();
+  await desktop.getByText('参数或持仓已变化，请重新预览。').waitFor();
+  assert.equal(await desktop.locator('[data-testid="bg-preview-open"]').count(), 0);
+  await desktop.getByLabel('目标 KORU 名义额（USD）').fill('20000');
 
   // 3) 预览→执行全参数绑定 + 409 preview_stale 提示渲染
   allowExpectedHttpErrors = true;
@@ -619,6 +659,7 @@ test('Bitget 50× 四腿专页：真实 types.ts 契约、双视口、两步确�
   await desktop.locator('[data-testid="bg-preview-open"]').waitFor();
   await desktop.locator('[data-testid="bg-preview-terms-open"]').waitFor();
   await desktop.locator('[data-testid="bg-preview-risk-open"]').waitFor();
+  assert.match(await desktop.getByTestId('bg-preview-slices').textContent(), /预计 4 批/);
 
   nextExecuteError = { status: 409, body: { code: 'preview_stale', error: 'preview_stale', message: 'preview expired' } };
   await desktop.locator('[data-testid="bg-preview-open"]').getByRole('button', { name: /确认提交/ }).click();
@@ -627,15 +668,48 @@ test('Bitget 50× 四腿专页：真实 types.ts 契约、双视口、两步确�
   allowExpectedHttpErrors = false;
   assert.equal(executePosts.length, 1);
   assert.equal(executePosts[0].body.targetKoruUsd, 20_000);
+  assert.equal(executePosts[0].body.accountId, 'okx-sub-1');
+  assert.equal(executePosts[0].body.counterVenue, 'okx');
+  assert.equal(executePosts[0].body.sliceUsd, 5_000);
   assert.equal(executePosts[0].body.previewId, 'prv-open-001');
   assert.equal(executePosts[0].body.requestDigest, 'digest0123456789abcdef');
   assert.equal(executePosts[0].body.expectedTermsRevision, currentState.config.dividendTerms.termsRevision);
   assert.equal(executePosts[0].body.expectedTermsHash, currentState.config.dividendTerms.confirmedTermsHash);
 
   // 4) 一键全平只减预览（L084 豁免）
+  await desktop.getByLabel('退出方式').selectOption('ratio');
+  await desktop.getByLabel('KORU 单边单批只减上限').fill('4000');
   await desktop.getByRole('button', { name: '一键全平预览' }).click();
   await desktop.locator('[data-testid="bg-preview-close"]').waitFor();
   await desktop.locator('[data-testid="bg-preview-l084-close"]').waitFor();
+  assert.equal(await desktop.getByLabel('退出方式').inputValue(), 'full');
+  assert.deepEqual(closePosts[0], { fullClose: true, ratio: 1, sliceUsd: 4_000 });
+  assert.match(await desktop.getByTestId('bg-preview-slices').textContent(), /预计 30 批/);
+  await desktop.getByLabel('调仓允许减仓的账户').selectOption('okx-sub-1');
+  assert.equal(await desktop.getByTestId('bg-preview-close').count(), 0);
+  await desktop.getByRole('button', { name: '生成调仓预览' }).click();
+  const rebalance = desktop.getByTestId('bg-preview-rebalance');
+  await rebalance.getByText('跨所净敞口已配平').waitFor();
+  assert.equal(await rebalance.getByRole('button', { name: /确认提交/ }).isDisabled(), true);
+  assert.deepEqual(rebalancePosts[0], { accountId: 'okx-sub-1' });
+
+  // 单户交接必须重新勾选，弹窗与请求都绑定实际账户。
+  await desktop.getByLabel('交接模式（L233）').selectOption('sync_remote');
+  const handoff = desktop.getByRole('button', { name: '提交 L233 人工交接' });
+  assert.equal(await handoff.isDisabled(), true);
+  const handoffAck = desktop.getByLabel(/我已核对远端成交与持仓/);
+  await desktop.getByLabel('交接账户').selectOption('binance-dedicated');
+  await handoffAck.check();
+  await desktop.getByLabel('交接账户').selectOption('okx-sub-1');
+  assert.equal(await handoffAck.isChecked(), false);
+  await handoffAck.check();
+  await handoff.click();
+  assert.match(await desktop.getByRole('dialog').textContent(), /OKX-子户A/);
+  await desktop.getByRole('dialog').getByRole('button', { name: '执行交接' }).click();
+  await desktop.getByText('单户下修完成').waitFor();
+  assert.equal(handoffPosts[0].accountId, 'okx-sub-1');
+  assert.equal(handoffPosts[0].mode, 'sync_remote');
+  assert.equal(handoffPosts[0].confirmed, true);
 
   // 5) 凭据保存后清零
   await desktop.locator('[data-testid="bg-account-bitget"] summary').click();
@@ -653,7 +727,7 @@ test('Bitget 50× 四腿专页：真实 types.ts 契约、双视口、两步确�
   await desktop.locator('[data-testid="bg-refresh-btn"][disabled]').waitFor();
   assert.equal(await desktop.locator('[data-testid="bg-stop-btn"]').isDisabled(), false, 'busy 期间急停按钮必须可点');
   await desktop.locator('[data-testid="bg-stop-btn"]').click();
-  await desktop.getByText(/已发出停止续批指令/).waitFor();
+  await desktop.getByText(/当前没有可停止的任务/).waitFor();
   assert.equal(stopCalled, 1);
   if (releaseRefresh) releaseRefresh();
   await desktop.locator('[data-testid="bg-refresh-btn"]:not([disabled])').waitFor();

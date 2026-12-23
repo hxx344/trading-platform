@@ -92,6 +92,7 @@ export interface L205Wiring {
     moduleNotionalUsd: string;
     legs: { venue: 'bitget' | 'binance' | 'okx'; uid: string; symbol: string; notionalUsd: string; environment?: string }[];
   }) => { blocked: boolean; reason?: string };
+  readonly exdivBitgetKoruRenewQuota: (params: { key: string }) => boolean;
   readonly exdivBitgetKoruReleaseQuota: (params: { key: string }) => void;
   readonly crossExCheck: (input: CrossExL205CheckInput) => (() => void) | void;
   readonly optionsCheck: (input: OptionsL205OrderCheck) => (() => void) | void;
@@ -695,7 +696,7 @@ export function wireL205Arbiter(sources: L205WiringSources, options: L205Arbiter
             accountKey: accKey,
             symbol: sym,
             kind: claim.inFlight ? 'inflight' : 'position',
-            reason: `${normSym} 正在「除息套利（Bitget 50× 四腿）」中使用同一 ${claim.venue} 账户持仓或未决任务（L205 隔离）`,
+            reason: claim.legacyOkxBlocker ?? `${normSym} 正在「除息套利（Bitget 50× 四腿）」中使用同一 ${claim.venue} 账户持仓或未决任务（L205 隔离）`,
           });
         }
       }
@@ -1128,6 +1129,12 @@ export function wireL205Arbiter(sources: L205WiringSources, options: L205Arbiter
     return { blocked: false };
   };
 
+  const exdivBitgetKoruRenewQuota = ({ key }: { key: string }): boolean => {
+    const id = bitgetKoruQuotaReservations.get(key.trim());
+    // 仅延长仍有效的原预留，过期、已释放或仲裁库异常均禁止以续租名义重抢配额。
+    return id !== undefined && arbiter.extendQuota(id);
+  };
+
   const exdivBitgetKoruReleaseQuota = (params: { key: string }): void => {
     const key = params.key.trim();
     if (!key) return;
@@ -1247,6 +1254,7 @@ export function wireL205Arbiter(sources: L205WiringSources, options: L205Arbiter
     exdivBitgetKoruQuotaCheck,
     exdivBitgetKoruReserveQuota,
     exdivBitgetKoruReserveQuotaGroup,
+    exdivBitgetKoruRenewQuota,
     exdivBitgetKoruReleaseQuota,
     crossExCheck,
     optionsCheck,

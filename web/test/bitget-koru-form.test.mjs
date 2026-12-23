@@ -31,6 +31,8 @@ import {
   normalizeFundingTrap,
   parseConfigDraft,
   parseUtc8TimestampStrict,
+  previewContextKey,
+  previewMismatch,
   REFUSAL_HINTS,
   validateBinanceAccountInput,
   validateBitgetAccountInput,
@@ -139,7 +141,7 @@ test('computeDividendTermsHash 与后端 node:crypto SHA-256 逐位一致', () =
 
 test('两步派息条款门禁：字段 1:1 对齐、risk.reduceOnlyWindowActive、先保存 confirmed:false 再携带 expectedTermsHash 确认', () => {
   const cfg = makeConfig();
-  const confirmed = dividendTermsGateStatus(cfg.dividendTerms, null, false);
+  const confirmed = dividendTermsGateStatus(cfg.dividendTerms, null, false, cfg.updatedAt);
   assert.equal(confirmed.code, 'confirmed');
   assert.equal(confirmed.canOpen, true);
 
@@ -171,7 +173,7 @@ test('两步派息条款门禁：字段 1:1 对齐、risk.reduceOnlyWindowActive
 
   // 第 2 步确认 payload 携带 expectedRevision、不变条款、confirmed: true 与 expectedTermsHash
   const savedUnconfirmed = makeTerms({ snapshotTimeUtc8: '2026-12-29 09:00', confirmed: false, confirmedAt: null, confirmedTermsHash: null, termsRevision: 2 });
-  const step2 = buildConfirmTermsPayload('req-step-2', 4, savedUnconfirmed);
+  const step2 = buildConfirmTermsPayload('req-step-2', 4, savedUnconfirmed, cfg.updatedAt);
   assert.ok('payload' in step2);
   assert.equal(step2.payload.expectedRevision, 4);
   assert.equal(step2.payload.dividendTerms.confirmed, true);
@@ -183,6 +185,53 @@ test('两步派息条款门禁：字段 1:1 对齐、risk.reduceOnlyWindowActive
   assert.equal(reduceOnly.code, 'reduce_only_window');
   assert.equal(reduceOnly.canOpen, false);
   assert.equal(reduceOnly.tone, 'danger');
+});
+
+test('派息快照到期需重新填写并确认，不允许沿用过期或已变化的条款', () => {
+  const terms = makeTerms();
+  const expiry = Date.parse('2026-12-29T05:00:00+08:00');
+  assert.equal(dividendTermsGateStatus(terms, null, false, expiry - 1).canOpen, true);
+  assert.equal(dividendTermsGateStatus(terms, null, false, expiry).code, 'expired');
+  assert.equal(dividendTermsGateStatus(terms, null, false, expiry + 1).canOpen, false);
+  assert.equal(dividendTermsGateStatus({ ...terms, expectedDividendPct: 3 }, null, false, expiry - 1).canOpen, false);
+  assert.match(buildConfirmTermsPayload('req-expired', 1, terms, expiry).error, /快照已失效/);
+  assert.equal(parseUtc8TimestampStrict('2026-12-29T24:00:00+08:00'), null);
+  assert.equal(parseUtc8TimestampStrict('2026-12-29T05:00:00+08:00'), expiry);
+  const bad = { ...configToDraft(makeConfig()).dividendTerms, snapshotTimeUtc8: '2026-02-31 05:00' };
+  assert.match(buildSaveTermsPayload('req-invalid', 1, bad).error, /快照时间格式无效/);
+});
+
+test('单户下修归属须选定账户和确认，不向引擎传递额外认领数量', () => {
+  const form = { mode: 'sync_remote', targetAccountId: 'bn-1', confirmed: true, note: '已核对' };
+  assert.match(validateHandoffInput({ ...form, targetAccountId: ' ' }).error, /选择一个/);
+  assert.match(validateHandoffInput({ ...form, confirmed: false }).error, /勾选/);
+  assert.deepEqual(validateHandoffInput(form).payload, {
+    mode: 'sync_remote', accountId: 'bn-1', confirmed: true, note: '已核对',
+  });
+});
+
+test('拒绝预览错户、错误增仓、单批超额或空计划，绑定配置、持仓和任务', () => {
+  const leg = { venue: 'okx', accountId: 'okx-a', reduceOnly: true };
+  const preview = { action: 'rebalance', ok: true, blockers: [], legs: [leg] };
+  const params = { accountId: 'okx-a' };
+  assert.equal(previewMismatch('rebalance', params, preview), null);
+  assert.match(previewMismatch('rebalance', params, { ...preview, legs: [] }), /没有可执行/);
+  assert.match(previewMismatch('rebalance', params, { ...preview, legs: [{ ...leg, reduceOnly: false }] }), /只减/);
+  assert.match(previewMismatch('rebalance', { accountId: 'okx-b' }, preview), /账户/);
+  const open = { ...preview, action: 'open', sliceUsd: 5000, legs: [{ ...leg, reduceOnly: false }] };
+  assert.match(previewMismatch('open', { counterVenue: 'binance' }, open), /对手所/);
+  assert.match(previewMismatch('open', { counterVenue: 'okx', sliceUsd: 2000 }, open), /单批/);
+  const state = {
+    config: makeConfig(), accounts: { bitget: {}, binance: {}, okx: [{ accountId: 'okx-a' }] },
+    activeJob: null, recentJobs: [], updatedAt: 1,
+  };
+  const key = previewContextKey(state);
+  assert.equal(previewContextKey({ ...state, updatedAt: 2 }), key);
+  assert.notEqual(previewContextKey({ ...state, config: makeConfig({ revision: 4 }) }), key);
+  assert.notEqual(previewContextKey({ ...state, activeJob: { id: 'job-1' } }), key);
+  assert.notEqual(previewContextKey({ ...state, accounts: {
+    ...state.accounts, bitget: { ownedQtyBySymbol: { KORUUSDT: '99' } },
+  } }), key);
 });
 
 test('parseUtc8TimestampStrict 与配置校验严守下限、滚月防护与负 Maker 返佣', () => {

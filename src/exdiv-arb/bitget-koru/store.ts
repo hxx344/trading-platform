@@ -148,6 +148,8 @@ export interface BitgetKoruStore {
   listAccountPositions(venue?: BitgetKoruVenue): BitgetKoruAccountPositionRecord[];
   getAccountPosition(venue: BitgetKoruVenue, uid: string): BitgetKoruAccountPositionRecord | null;
   saveAccountPosition(record: BitgetKoruAccountPositionRecord): BitgetKoruAccountPositionRecord;
+  saveHandoff(positions: BitgetKoruAccountPositionRecord[], job: BitgetKoruJob): void;
+  acceptJob(job: BitgetKoruJob, receipt: BitgetKoruTradeRequestRecord, positions: BitgetKoruAccountPositionRecord[]): void;
   upsertJob(job: BitgetKoruJob): void;
   getJob(id: string): BitgetKoruJob | null;
   listJobs(limit?: number): BitgetKoruJob[];
@@ -605,8 +607,7 @@ export function openBitgetKoruStore(
       return rows.map(parseOrderRow);
     };
 
-    const saveTradeRequest = (record: BitgetKoruTradeRequestRecord): void => {
-      tx(() => {
+    const saveTradeRequestRow = (record: BitgetKoruTradeRequestRecord): void => {
         const existing = db.prepare('SELECT payload_hash, operation, subject FROM trade_requests WHERE request_id = ?').get(record.requestId) as
           | { payload_hash: string; operation: string; subject: string }
           | undefined;
@@ -624,7 +625,6 @@ export function openBitgetKoruStore(
           record.state, record.rejectionCode, record.responseJson,
           record.referenceKind, record.referenceId, record.acceptedAt,
         );
-      });
     };
 
     const updateTradeRequestResponse = (requestId: string, responseJson: string): void => {
@@ -699,6 +699,15 @@ export function openBitgetKoruStore(
       listAccountPositions,
       getAccountPosition,
       saveAccountPosition,
+      saveHandoff: (positions, job) => tx(() => {
+        for (const pos of positions) saveAccountPositionRow(pos);
+        saveJobRow(job);
+      }),
+      acceptJob: (job, receipt, positions) => tx(() => {
+        for (const pos of positions) saveAccountPositionRow(pos);
+        saveJobRow(job);
+        saveTradeRequestRow(receipt);
+      }),
       upsertJob,
       getJob,
       listJobs,
@@ -709,7 +718,7 @@ export function openBitgetKoruStore(
       listOrdersForJob,
       listUnresolvedOrders,
       listUnresolvedOrdersByVenueUid,
-      saveTradeRequest,
+      saveTradeRequest: record => tx(() => saveTradeRequestRow(record)),
       updateTradeRequestResponse,
       getTradeRequest,
       wasAlertSentRecently,

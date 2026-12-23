@@ -1,0 +1,249 @@
+import assert from 'node:assert/strict';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import test, { type TestContext } from 'node:test';
+import type { ResolvedAccountCredentials } from '../src/exdiv-arb/bitget-koru/accounts.ts';
+import { createBinanceClient, createBitgetClient, createOkxClient } from '../src/exdiv-arb/bitget-koru/clients.ts';
+import { executeSingleOrder, reconcileUncertainOrder, type OrderRunnerDeps } from '../src/exdiv-arb/bitget-koru/order-runner.ts';
+import { openBitgetKoruStore } from '../src/exdiv-arb/bitget-koru/store.ts';
+import { KORU_SYMBOL, type BitgetKoruJob, type BitgetKoruVenue } from '../src/exdiv-arb/bitget-koru/types.ts';
+import type { FetchLike } from '../src/live/http.ts';
+import { createFakeBitgetKoruHarness } from './helpers/fake-bitget-koru.ts';
+
+function fixture(t: TestContext, venue: BitgetKoruVenue = 'bitget') {
+  const h = createFakeBitgetKoruHarness();
+  const dir = mkdtempSync(join(tmpdir(), 'exdiv-orders-'));
+  const store = openBitgetKoruStore(dir, h.now);
+  t.after(() => {
+    store.close();
+    rmSync(dir, { recursive: true, force: true });
+  });
+  const requests: string[] = [];
+  const stop = new AbortController();
+  const mock = { fetch: h.fetch };
+  const fetchImpl: FetchLike = async (url, init) => {
+    requests.push(`${init.method} ${new URL(url).pathname}`);
+    return mock.fetch(url, init);
+  };
+  const client = { bitget: createBitgetClient, binance: createBinanceClient, okx: createOkxClient }[venue]({ fetchImpl, now: h.now });
+  const account: ResolvedAccountCredentials = {
+    venue, uid: '100001', uidMasked: '***001', accountId: 'a', mainUid: null, label: 'test',
+    source: 'dedicated', posMode: 'one-way', accountMode: venue === 'binance' ? 'standard' : 'cross',
+    credentials: { apiKey: 'okx-key-1', apiSecret: 'fake-api-secret', passphrase: 'fake-passphrase' },
+    apiKeyMasked: '***',
+  };
+  const deps: OrderRunnerDeps = {
+    store, now: h.now, getClient: () => client, onLedgerBlocked: (_, reason) => assert.fail(reason),
+    settleTimeoutMs: 500, l039MissWindowMs: 120_000, l234WindowMs: 500, chaseWaitMs: 0, maxChaseAttempts: 1,
+  };
+  const job: BitgetKoruJob = {
+    id: 'job', requestId: 'request', action: 'open', status: 'running', stopRequested: false, message: null,
+    targetKoruShares: '10', targetKoruUsd: 1000, counterVenue: venue === 'okx' ? 'okx' : 'binance',
+    l084Exempt: false, orders: [], createdAt: h.now(), updatedAt: h.now(),
+  };
+  const execute = () => executeSingleOrder(deps, {
+    job, jobHex12: '123456789abc', role: venue === 'bitget' ? 'bk' : 'ok', account, seq: 1, attempt: 0,
+    symbol: KORU_SYMBOL, side: venue === 'bitget' ? 'buy' : 'sell', orderType: 'post_only', reduceOnly: false,
+    price: '100', qty: '10', signal: stop.signal, checkLedgerBlocked: () => false,
+  });
+  const read = () => store.getOrder(job.orders[0]!.clOrdId)!;
+  const reconcile = () => reconcileUncertainOrder(deps, store.getJob(job.id)!, read(), account, AbortSignal.timeout(5000));
+  const owned = () => store.getAccountPosition(venue, account.uid)?.ownedQtyBySymbol[KORU_SYMBOL] ?? '0';
+  return { h, store, mock, stop, requests, execute, read, reconcile, owned };
+}
+
+for (const [venue, path, cumulative] of [
+  ['bitget', '/api/v2/mix/order/detail', 'baseVolume'],
+  ['binance', '/fapi/v1/order', 'executedQty'],
+  ['okx', '/api/v5/trade/order', 'accFillSz'],
+] as const) {
+  test(`${venue} refuses a terminal order with missing cumulative quantity, then books only verified fills`, async t => {
+    const f = fixture(t, venue);
+    f.mock.fetch = async (url, init) => {
+      const reply = await f.h.fetch(url, init);
+      if (new URL(url).pathname !== path || init.method !== 'GET') return reply;
+      type Detail = Record<string, unknown>;
+      const body = await reply.json() as Detail & { data: Detail & { 0: Detail } };
+      const detail = venue === 'okx' ? body.data[0] : venue === 'bitget' ? body.data : body;
+      delete detail[cumulative];
+      return Response.json(body);
+    };
+    assert.equal((await f.execute()).status, 'uncertain');
+    assert.equal(f.owned(), '0');
+    assert.equal(f.store.listUnresolvedOrders().length, 1);
+    f.mock.fetch = f.h.fetch;
+    assert.equal((await f.reconcile()).status, 'settled');
+    assert.equal(f.owned(), '10');
+    assert.equal(f.read().bookedFilledQty, '10');
+    assert.equal(f.h.placedRequests.length, 1);
+  });
+
+  test(`${venue} rejects a terminal overfill even when fill rows would agree`, async t => {
+    const f = fixture(t, venue);
+    f.h.behavior.placeMode = () => ({ fillQty: '11' });
+    assert.equal((await f.execute()).status, 'uncertain');
+    assert.equal(f.owned(), '0');
+    assert.equal((await f.reconcile()).status, 'error');
+    assert.equal(f.h.placedRequests.length, 1);
+  });
+}
+
+test('stop after send preserves the response, cancels by original ID and persists the partial fill before cancellation', async t => {
+  const f = fixture(t);
+  f.h.behavior.placeMode = () => ({ fillQty: '2', stayLive: true });
+  let firstFill: string | undefined;
+  let signalAborted: boolean | undefined;
+  f.mock.fetch = async (url, init) => {
+    if (url.includes('/place-order')) {
+      f.stop.abort();
+      signalAborted = init.signal?.aborted;
+    }
+    if (url.includes('/cancel-order')) {
+      firstFill = f.read().filledQty;
+      f.h.behavior.fillsRegressQty = { bitget: '0' };
+    }
+    return f.h.fetch(url, init);
+  };
+  assert.equal((await f.execute()).status, 'uncertain');
+  assert.equal(signalAborted, false);
+  assert.equal(firstFill, '2');
+  assert.equal(f.read().filledQty, '2');
+  assert.equal(f.read().remoteOrdId, f.h.orders[0]!.ordId);
+  assert.equal(f.read().bookedFilledQty, '0');
+  assert.equal(f.h.orders[0]!.status, 'canceled');
+  assert.equal((await f.reconcile()).status, 'error');
+  f.h.behavior.fillsRegressQty = undefined;
+  assert.equal((await f.reconcile()).status, 'settled');
+  assert.equal(f.owned(), '2');
+  assert.equal(f.requests.filter(r => r.endsWith('/cancel-order')).length, 1);
+  assert.equal(f.h.placedRequests.length, 1);
+});
+
+test('stop refuses unsent work, but a lost post-send response is still checked by clOrdId and canceled', async t => {
+  const a = fixture(t);
+  a.stop.abort();
+  assert.equal((await a.execute()).status, 'not_sent');
+  assert.equal(a.h.placedRequests.length, 0);
+
+  const f = fixture(t);
+  f.h.behavior.placeMode = () => ({ fillQty: '0', stayLive: true });
+  f.mock.fetch = async (url, init) => {
+    const result = await f.h.fetch(url, init);
+    if (url.includes('/place-order')) {
+      f.stop.abort();
+      throw new Error('lost reply');
+    }
+    return result;
+  };
+  assert.equal((await f.execute()).status, 'settled');
+  assert.equal(f.h.orders[0]!.status, 'canceled');
+  assert.equal(f.read().bookedFilledQty, '0');
+  assert.equal(f.h.placedRequests.length, 1);
+});
+
+test('stop cancels an acknowledged order even if the first detail lookup fails, without booking on the cancel receipt', async t => {
+  const f = fixture(t);
+  f.h.behavior.onPlaceHook = () => f.stop.abort();
+  f.h.behavior.placeMode = () => ({ fillQty: '3', stayLive: true });
+  f.h.behavior.queryMode = () => 'error_500';
+  assert.equal((await f.execute()).status, 'uncertain');
+  assert.equal(f.h.orders[0]!.status, 'canceled');
+  assert.equal(f.owned(), '0');
+  f.h.behavior.queryMode = undefined;
+  assert.equal((await f.reconcile()).status, 'settled');
+  assert.equal(f.owned(), '3');
+  assert.equal(f.h.placedRequests.length, 1);
+});
+
+test('a success envelope with an empty detail cannot advance the clean-miss counter', async t => {
+  const f = fixture(t);
+  f.h.behavior.placeMode = () => 'timeout_5xx';
+  assert.equal((await f.execute()).status, 'uncertain');
+  f.h.advance(125_000);
+  await f.reconcile();
+  await f.reconcile();
+  assert.equal(f.read().consecutiveMisses, 2);
+  f.mock.fetch = async (url, init) => url.includes('/detail') ? Response.json({ code: '00000', data: null }) : f.h.fetch(url, init);
+  assert.equal((await f.reconcile()).status, 'error');
+  assert.equal(f.read().consecutiveMisses, 0);
+  assert.equal(f.read().status, 'uncertain');
+});
+
+test('reconcile cancels a still-working original order and settles only the final verified fill', async t => {
+  const f = fixture(t);
+  f.h.behavior.placeMode = () => ({ fillQty: '3', stayLive: true });
+  f.h.behavior.queryMode = () => 'error_500';
+  assert.equal((await f.execute()).status, 'uncertain');
+  assert.equal(f.h.orders[0]!.status, 'partially_filled');
+  f.h.behavior.queryMode = undefined;
+  assert.equal((await f.reconcile()).status, 'settled');
+  assert.equal(f.h.orders[0]!.status, 'canceled');
+  assert.equal(f.owned(), '3');
+  assert.equal(f.h.placedRequests.length, 1);
+});
+
+test('reconcile never discards accepted evidence without a venue ID or with a conflicting fill', async t => {
+  for (const noId of [true, false]) {
+    const f = fixture(t);
+    f.mock.fetch = async (url, init) => {
+      const response = await f.h.fetch(url, init);
+      if (!noId || !url.includes('/place-order')) return response;
+      return Response.json({ code: '00000', data: { clientOid: f.h.orders[0]!.clOrdId } });
+    };
+    f.h.behavior.queryMode = () => 'not_found';
+    assert.equal((await f.execute()).status, 'uncertain');
+    assert.ok(f.read().acceptedAt);
+    if (noId) assert.equal(f.read().remoteOrdId, null);
+    f.h.advance(125_000);
+    for (let i = 0; i < 3; i++) await f.reconcile();
+    assert.equal(f.read().status, 'uncertain');
+    assert.equal(f.read().consecutiveMisses, 0);
+    assert.equal(f.owned(), '0');
+    assert.equal(f.h.placedRequests.length, 1);
+    if (!noId) assert.equal(Object.keys(f.read().fillsByTradeId).length, 1);
+  }
+});
+
+test('L039 cannot clear a miss against a mismatched position or an active pending order', async t => {
+  const f = fixture(t);
+  f.h.behavior.placeMode = () => 'timeout_5xx';
+  assert.equal((await f.execute()).status, 'uncertain');
+  f.h.advance(125_000);
+  f.h.venues.bitget.positions = [{ symbol: KORU_SYMBOL, signedQty: '-1' }];
+  for (let i = 0; i < 3; i++) await f.reconcile();
+  assert.equal(f.read().status, 'uncertain');
+  assert.equal(f.read().consecutiveMisses, 0);
+  f.h.venues.bitget.positions = [];
+  f.h.venues.bitget.pendingOrders = [{ symbol: KORU_SYMBOL, ordId: '888', clOrdId: f.read().clOrdId, side: 'buy', price: '100', qty: '10', reduceOnly: false }];
+  for (let i = 0; i < 3; i++) await f.reconcile();
+  assert.equal(f.read().remoteOrdId, '888');
+  f.h.venues.bitget.pendingOrders = [];
+  for (let i = 0; i < 3; i++) await f.reconcile();
+  assert.equal(f.read().status, 'uncertain');
+});
+
+test('detail and per-trade identity, side and size must agree with the submitted intention', async t => {
+  for (const mutation of ['side', 'size', 'reduceOnly', 'fillSide', 'fillPrice', 'duplicateFee'] as const) {
+    const f = fixture(t);
+    f.mock.fetch = async (url, init) => {
+      const response = await f.h.fetch(url, init);
+      if (!url.includes('/detail') && !url.includes('/fills')) return response;
+      const body = await response.json() as { data: Record<string, unknown> & { fillList: Record<string, unknown>[] } };
+      if (url.includes('/detail')) {
+        if (mutation === 'side') body.data.side = 'sell';
+        if (mutation === 'size') Object.assign(body.data, { size: '11', state: 'canceled' });
+        if (mutation === 'reduceOnly') body.data.reduceOnly = 'YES';
+      } else {
+        const fill = body.data.fillList[0];
+        if (mutation === 'fillSide') fill.side = 'sell';
+        if (mutation === 'fillPrice') fill.price = '101';
+        if (mutation === 'duplicateFee') body.data.fillList.push({ ...fill, feeDetail: [{ feeCoin: 'USDT', totalFee: '-8' }] });
+      }
+      return Response.json(body);
+    };
+    assert.equal((await f.execute()).status, 'uncertain', mutation);
+    assert.equal(f.owned(), '0');
+    assert.equal(f.read().bookedFilledQty, '0');
+  }
+});

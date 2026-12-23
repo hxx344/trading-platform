@@ -530,6 +530,7 @@ export interface BitgetKoruOrderRecord {
   bookedFilledQty: string;
   bookedFee: string;
   fillsByTradeId: Record<string, BitgetKoruOrderFill>;
+  acceptedAt?: number;
   lastPossibleSendAt: number | null;
   consecutiveMisses: number;
   lastError: string | null;
@@ -592,6 +593,8 @@ export interface BitgetKoruPreview {
   action: 'open' | 'close' | 'rebalance' | 'repair';
   requestDigest: string;
   legs: BitgetKoruPreviewLeg[];
+  sliceUsd?: number;
+  sliceCount?: number;
   totalKoruUsd: number;
   totalKoruShares: string;
   totalHynixUsd: number;
@@ -723,6 +726,8 @@ export interface BitgetKoruEngineOptions {
   oilBinance?: BitgetKoruAccountLoader<BinanceAccountLoadValue> | null;
   nativeOkx?: BitgetKoruAccountLoader<OkxAccountLoadValue> | null;
   oilOkx?: BitgetKoruAccountLoader<OkxAccountLoadValue> | null;
+  legacyOkxBlocker?: string | null;
+  renewL205Quota?: (params: { key: string }) => boolean;
   checkL205Conflict?: (params: BitgetKoruL205ConflictCheckParams) => BitgetKoruL205CheckResult | Promise<BitgetKoruL205CheckResult>;
   checkL205Quota?: (params: BitgetKoruL205QuotaCheckParams) => BitgetKoruL205CheckResult | Promise<BitgetKoruL205CheckResult>;
   reserveL205Quota?: (params: { venue: BitgetKoruVenue; uid: string; symbol: string; notionalUsd: string; key: string }) => BitgetKoruL205CheckResult | Promise<BitgetKoruL205CheckResult>;

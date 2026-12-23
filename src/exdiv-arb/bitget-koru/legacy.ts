@@ -1,0 +1,77 @@
+// v0.367.0 及更早版本的 OKX EWY/KORU 账本只用于升级隔离。不得初始化、迁移或清理旧库。
+import { lstatSync } from 'node:fs';
+import { join } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
+import { pathToFileURL } from 'node:url';
+import { isZero } from '../../decimal.ts';
+
+const OLD_DB = 'exdiv-okx-koru.sqlite';
+
+function blocked(reason: string): string {
+  return `旧版 OKX 1:3（${OLD_DB}）${reason}，暂停四腿 OKX 增险。请先核清新模块持仓与在途任务，停服备份后用 v0.367.0 按原号核单、核清 EWY/KORU 持仓和挂单，必要时人工交接后再升级。`;
+}
+
+function positionClear(record: {
+  position?: { status: string; ewyQty: string; koruQty: string; attentionReason?: unknown };
+  settledOrderBarriers?: unknown;
+}): boolean {
+  const { position, settledOrderBarriers } = record;
+  return position?.status === 'flat' && isZero(position.ewyQty) && isZero(position.koruQty)
+    && !position.attentionReason
+    && settledOrderBarriers !== null && typeof settledOrderBarriers === 'object'
+    && !Array.isArray(settledOrderBarriers) && Object.keys(settledOrderBarriers).length === 0;
+}
+
+function inspect(db: DatabaseSync): string | null {
+  const version = db.prepare('PRAGMA user_version').get()?.user_version;
+  if (version !== 1 && version !== 2) return blocked('版本无法识别');
+  if (db.prepare('PRAGMA quick_check(1)').get()?.quick_check !== 'ok') return blocked('完整性检查失败');
+  const raw = db.prepare('SELECT json FROM ledger_state WHERE id = 1').get()?.json;
+  if (typeof raw !== 'string') return blocked('缺少总账');
+  const ledger = JSON.parse(raw);
+  if (ledger.ledgerBlocked !== false || ledger.ledgerBlockReason
+    || (ledger.ledgerBlockedUids !== undefined
+      && (!Array.isArray(ledger.ledgerBlockedUids) || ledger.ledgerBlockedUids.length > 0))) {
+    return blocked('账本锁停或锁状态不明');
+  }
+  if (!positionClear(ledger)) return blocked('总账有持仓、待核或未清的订单屏障');
+  // 版本字段与分户表不一致时不能按 v1 跳过已经存在的分户证据。
+  if (version === 2 || db.prepare("SELECT 1 FROM sqlite_schema WHERE name='account_positions'").get()) {
+    for (const row of db.prepare('SELECT status, json FROM account_positions').iterate()) {
+      if (row.status !== 'flat' || typeof row.json !== 'string' || !positionClear(JSON.parse(row.json))) {
+        return blocked('分账户有持仓、待核或未清的订单屏障');
+      }
+    }
+  }
+  // v0.367.0 的人工交接只结清原委托与账户账本，已终结的 attention 作业保留为历史记录。
+  if (db.prepare(`SELECT 1 FROM jobs WHERE status IS NULL OR status IS NOT json_extract(json, '$.status')
+    OR status NOT IN ('completed','stopped','failed','attention') LIMIT 1`).get()) return blocked('存在在途或状态不明的任务');
+  if (db.prepare(`SELECT 1 FROM orders WHERE status IS NULL OR status IS NOT json_extract(json, '$.status')
+    OR status NOT IN ('filled','canceled','expired','rejected','not_sent','not_created') LIMIT 1`).get()) {
+    return blocked('存在未决或状态不明的委托');
+  }
+  return null;
+}
+
+/** 仅在唯一写者启动时读一次。L063：有遗留日志时不能忽略 WAL，也不能在旧目录创建或重建 SHM。 */
+export function legacyOkxBlocker(dataDir: string): string | null {
+  const file = join(dataDir, OLD_DB);
+  try {
+    const main = lstatSync(file, { throwIfNoEntry: false });
+    for (const suffix of ['-journal', '-wal', '-shm']) {
+      const sidecar = lstatSync(file + suffix, { throwIfNoEntry: false });
+      if (sidecar && (!sidecar.isFile() || sidecar.size > 0 || !main)) return blocked('有未核清的数据库日志');
+    }
+    if (!main) return null;
+    if (!main.isFile()) return blocked('不是普通文件');
+    const db = new DatabaseSync(pathToFileURL(file).href + '?immutable=1', { readOnly: true });
+    try {
+      return inspect(db);
+    } finally {
+      db.close();
+    }
+  } catch {
+    // 文件路径、旧委托原文、UID 和底层异常均不得透传。
+    return blocked('无法读取或账本结构损坏');
+  }
+}

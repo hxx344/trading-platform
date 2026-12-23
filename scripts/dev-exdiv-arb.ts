@@ -7,6 +7,7 @@ import { join } from 'node:path';
 import { parseArgs } from 'node:util';
 import { createExecutor } from '../src/executor.ts';
 import { exdivArbHttp, exdivArbTradeRequests } from '../src/exdiv-arb/http.ts';
+import { evaluateDividendTermsGate, parseUtc8TimestampMs } from '../src/exdiv-arb/bitget-koru/pricing.ts';
 import {
   BitgetKoruError,
   OKX_INST_ID_BY_SYMBOL,
@@ -158,7 +159,7 @@ function createDevBitgetKoruEngine(): BitgetKoruEngine {
     dividendTerms: {
       confirmed: false,
       inSettlementQueue: true,
-      snapshotTimeUtc8: '2026-12-28 05:00',
+      snapshotTimeUtc8: new Date(updatedAt + 86_400_000).toISOString(),
       basis: 'estimated',
       expectedDividendPct: 9.85,
       reduceOnlyWindowStartUtc8: '',
@@ -447,10 +448,7 @@ function createDevBitgetKoruEngine(): BitgetKoruEngine {
 
   const buildRisk = (): DevBitgetKoruRiskView => {
     const terms = config.dividendTerms;
-    const reduceOnlyWindowActive = Boolean(terms.reduceOnlyWindowStartUtc8 && terms.reduceOnlyWindowEndUtc8);
-    const gateBlockers: string[] = [];
-    if (!terms.confirmed) gateBlockers.push('Bitget 派息队列与结算条款尚未确认');
-    if (reduceOnlyWindowActive) gateBlockers.push('当前处于 reduce-only 窗口，禁止新开仓');
+    const { inReduceOnlyWindow: reduceOnlyWindowActive, blockers: gateBlockers } = evaluateDividendTermsGate(terms, Date.now());
     return {
       bitgetEquityUsd: 24_000,
       bitgetImUsd: 6_200,
@@ -488,7 +486,7 @@ function createDevBitgetKoruEngine(): BitgetKoruEngine {
 
   const stateView = (): DevBitgetKoruStateView => ({
     version: 1,
-    updatedAt,
+    updatedAt: Date.now(),
     degradedReason: null,
     config,
     market: {
@@ -546,17 +544,23 @@ function createDevBitgetKoruEngine(): BitgetKoruEngine {
       }
     }
     const terms = config.dividendTerms;
-    const totalKoruUsd = Number(input.targetKoruUsd ?? input.closeKoruUsd ?? input.koruNotionalUsd ?? input.notionalUsd ?? 10_000) || 10_000;
+    const totalKoruUsd = action === 'open' ? Number(input.targetKoruUsd ?? 10_000) : 0;
+    const sliceUsd = Number(input.sliceUsd ?? config.defaultSliceUsd);
     const totalKoruShares = (totalKoruUsd / 5.802).toFixed(2);
-    const totalHynixUsd = Number((totalKoruUsd * Number(config.hynixRatio || 1.5)).toFixed(2));
-    const halfHynixUsd = Number((totalHynixUsd * 0.5).toFixed(2));
+    const totalHynixUsd = Number((totalKoruUsd * config.hynixRatio).toFixed(2));
+    const halfHynixUsd = Number((totalHynixUsd * (config.hynixSplitMode === 'split_50_50' ? 0.5 : 1)).toFixed(2));
     const counterVenue: CounterVenue = config.counterVenue;
-    const counterAcc = counterVenue === 'okx' ? accounts.okx[0] : accounts.binance;
+    const counterAcc = counterVenue === 'okx'
+      ? accounts.okx.find(a => a.enabled && (!input.accountId || input.accountId === a.accountId))
+      : accounts.binance;
     const counterAccountId = counterAcc?.accountId ?? (counterVenue === 'okx' ? 'okx-sub-1' : 'bn-oil');
     const counterUidMasked = counterAcc?.uidMasked ?? null;
     const projectedRisk = buildRisk();
-    const blockers = action === 'open' && !terms.confirmed ? ['请先确认 Bitget 派息队列与结算条款'] : [];
-    if (action === 'open' && projectedRisk.reduceOnlyWindowActive) blockers.push('当前处于 reduce-only 窗口，禁止新开仓');
+    // 此替身没有模块归属仓位，不能把空仓的调仓、修复或平仓请求显示成新开仓。
+    const blockers = action === 'open' ? [...projectedRisk.gateBlockers]
+      : [action === 'close' ? '没有本模块可平持仓' : '当前四腿净敞口已平衡，无需调仓或修复'];
+    if (action === 'open' && !counterAcc) blockers.push('没有可用的对手账户');
+    const l084Exempt = action === 'close' || action === 'rebalance' || (action === 'repair' && input.mode === 'reduce_residual');
     const isClose = action === 'close';
     const legs: BitgetKoruPreviewLeg[] = [
       {
@@ -616,11 +620,26 @@ function createDevBitgetKoruEngine(): BitgetKoruEngine {
         role: isClose ? 'xk' : 'ck',
       },
     ];
+    if (action !== 'open') legs.length = 0;
+    else {
+      for (const leg of legs.slice(1, 3)) {
+        if (!totalHynixUsd || (config.hynixSplitMode === 'skhy_only' && leg.symbol === 'SKHYNIXUSDT')
+          || (config.hynixSplitMode === 'skhynix_only' && leg.symbol === 'SKHYUSDT')) {
+          legs.splice(legs.indexOf(leg), 1);
+          continue;
+        }
+        legs.push({
+          ...leg, accountId: counterAccountId, uidMasked: counterUidMasked, venue: counterVenue,
+          side: 'buy', role: leg.symbol === 'SKHYNIXUSDT' ? 'cs' : 'ca',
+          estimatedFeeUsd: Number((leg.notionalUsd * (counterVenue === 'okx' ? config.fees.okxMakerBps : config.fees.binanceMakerBps) / 10_000).toFixed(2)),
+        });
+      }
+    }
     const nowMs = Date.now();
     const previewId = `bgp-${(++previewSeq).toString(16).padStart(8, '0')}`;
     const termsHash = terms.confirmedTermsHash ?? computeDevTermsHash(terms);
     const requestDigest = createHash('sha256')
-      .update(JSON.stringify({ action, counterVenue, legs, totalKoruUsd, termsRevision: terms.termsRevision }))
+      .update(JSON.stringify({ action, counterVenue, legs, totalKoruUsd, sliceUsd, termsRevision: terms.termsRevision }))
       .digest('hex')
       .slice(0, 24);
     const preview: DevBitgetKoruPreview = {
@@ -631,6 +650,7 @@ function createDevBitgetKoruEngine(): BitgetKoruEngine {
       action,
       requestDigest,
       legs,
+      ...(action === 'open' || action === 'close' ? { sliceUsd, sliceCount: Math.ceil(totalKoruUsd / sliceUsd) } : {}),
       totalKoruUsd,
       totalKoruShares,
       totalHynixUsd,
@@ -638,8 +658,8 @@ function createDevBitgetKoruEngine(): BitgetKoruEngine {
       projectedRisk,
       warnings: action === 'open' ? ['离线替身预览，未连接真实交易所'] : [],
       blockers,
-      l084Exempt: action === 'close' || (action === 'repair' && input && typeof input === 'object' && (input as Record<string, unknown>).mode === 'reduce_residual'),
-      requiresTermsHash: termsHash,
+      l084Exempt,
+      requiresTermsHash: l084Exempt ? null : termsHash,
       generatedAt: nowMs,
     };
     previewCache.set(previewId, preview);
@@ -737,7 +757,10 @@ function createDevBitgetKoruEngine(): BitgetKoruEngine {
     if (typeof input.requestDigest !== 'string' || input.requestDigest !== cached.requestDigest) {
       throw new BitgetKoruError(409, 'preview_stale', '执行参数与预览摘要不一致，请重新预览');
     }
+    if (!cached.ok || !cached.legs.length) throw new BitgetKoruError(409, 'gate_blocked', cached.blockers.join('；'));
     if (!cached.l084Exempt) {
+      const gate = evaluateDividendTermsGate(config.dividendTerms, Date.now());
+      if (!gate.ok) throw new BitgetKoruError(409, 'gate_blocked', gate.blockers.join('；'));
       if (typeof input.expectedTermsRevision === 'number' && input.expectedTermsRevision !== config.dividendTerms.termsRevision) {
         throw new BitgetKoruError(409, 'dividend_terms_changed', '派息条款已变更，请重新预览');
       }
@@ -791,6 +814,9 @@ function createDevBitgetKoruEngine(): BitgetKoruEngine {
             confirmedTermsHash: null,
           };
         } else if (incomingTerms.confirmed === true) {
+          if ((parseUtc8TimestampMs(mergedContent.snapshotTimeUtc8) ?? 0) <= Date.now()) {
+            throw new BitgetKoruError(409, 'dividend_terms_incomplete', '快照已失效，请更新后确认');
+          }
           const nextHash = computeDevTermsHash(mergedContent);
           const expHash = 'expectedTermsHash' in incomingTerms ? incomingTerms.expectedTermsHash : undefined;
           if (typeof expHash === 'string' && expHash !== nextHash) {
@@ -973,6 +999,10 @@ function createDevBitgetKoruEngine(): BitgetKoruEngine {
       return out;
     },
     handoff: async (input: Record<string, unknown>, ctx?: BitgetKoruWriteContext) => {
+      if (input.mode === 'sync_remote' && (input.confirmed !== true
+        || ![accounts.bitget, accounts.binance, ...accounts.okx].some(a => a.accountId === input.accountId))) {
+        throw new BitgetKoruError(400, 'invalid_config', '下修归属时须选择并确认单个账户');
+      }
       const job = makeCompletedJob('handoff', input, ctx);
       const out = { job, state: stateView() };
       recordReceipt('bg-handoff', input, ctx, 'bitget-koru-job', job.id, out);

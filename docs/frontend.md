@@ -1596,6 +1596,15 @@ web/src 的 eth-browser-wallet 保持异步发现前后的钱包选择，apyx-va
 
 ## 除息套利 Bitget 50× 跨所四腿 + 海力士保证金护盾页签（`#/exdiv-arb/bitget-koru`，R3，回滚版本 `v0.367.0`）
 
+### 分批、只减调仓与单户交接修复（R3，回退版本 `v0.369.1`）
+
+- 开仓使用已保存的对手所、KORU 单边单批上限、海力士比例和拆分方式。OKX 可指定一个对手账户或让池选择。平仓的金额与单批上限按 KORU 单边名义填写。一键全平会同步切换退出方式，保留单户筛选。预览列出各腿计划合计、预计批数与每批上限，确认弹窗重列账户和批次。执行时按已核清成交调整护盾，停止续批后继续核对原单。空闲停止明确提示当前没有可停止的任务。
+- 调仓只减各合约跨所净敞口的多余量，可限制允许减仓的账户。空仓或已配平时不能提交。需要加仓补腿时另做修复预览。原号核单覆盖全部账户。交接选择 `sync_remote` 时须选择单户并勾选核实，切换账户和模式后重新勾选。仅下修本模块账本数量，保留已有外仓，不认领新增仓位。
+- 每次保留一份预览。交易参数、账户、归属仓位、任务或配置版本改变时撤下旧预览，并丢弃变更前发出的迟到响应。确认后再次检查有效期和当前状态。快照到期后须重填、保存并核实下一期条款，仍可只减。轮询中断或标签恢复核对期间暂停确认。
+- 复用现有页面样式。表单和浏览器用例见 `web/test/bitget-koru-form.test.mjs`、`web/browser/exdiv-bitget-koru.test.mjs`。回退前先核清在途、挂单和残腿，按[四腿复核修复](exdiv-arb.md)保留独立账本及配置，旧版禁止恢复四腿实盘。
+
+### 首版记录
+
 - **对照与定位**：完整替换旧单所 `#/exdiv-arb/okx-koru` 子页签（旧 `#/exdiv-arb/okx-koru` 访问回退总览，不留死路由或别名）；挂载于 `#/exdiv-arb` 下第 5 子页签 **「Bitget 50× 四腿」**。组件位于 `web/src/exdiv-arb/{ExDivBitgetKoruTab.tsx,BitgetKoruAccountsPanel.tsx,BitgetKoruPreviews.tsx,use-bitget-koru.ts,bitget-koru-form.ts}`，样式位于 `web/src/exdiv-arb/exdiv-arb.css`（`.exdiv-bg-*`），全量使用设计令牌、零内联 `style=`、零 `<script>`，兼容严格 CSP。
 - **核心交互与防误操作**：
   - 固定禁止反向徽标（Bitget 仅允许多 `KORUUSDT` + 空海力士）。

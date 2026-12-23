@@ -11,6 +11,7 @@ export interface FakeOrderState {
   side: 'buy' | 'sell';
   orderType: 'post_only' | 'ioc';
   reduceOnly: boolean;
+  positionSide: 'long' | 'short' | 'net';
   price: string;
   qty: string;
   filledQty: string;
@@ -59,6 +60,7 @@ export interface FakeBehavior {
   binanceCommissionOverride?: string;
   binanceCancelMalformed2011?: boolean;
   bitgetCrossedRiskRateWithMm?: string;
+  bitgetBalanceOverride?: Record<string, unknown>;
   bitgetFeeDetailOverride?: unknown[];
   bitgetOrdersPendingFullPage?: boolean;
   bitgetPlanPendingFullPage?: boolean;
@@ -262,6 +264,8 @@ export function createFakeBitgetKoruHarness(initialNow = Date.parse('2026-12-24T
     const state: FakeOrderState = {
       venue,
       symbol,
+      positionSide: body.posSide === 'long' || body.positionSide === 'LONG' ? 'long'
+        : body.posSide === 'short' || body.positionSide === 'SHORT' ? 'short' : 'net',
       ordId,
       clOrdId,
       side,
@@ -354,9 +358,12 @@ export function createFakeBitgetKoruHarness(initialNow = Date.parse('2026-12-24T
         const mmVal = behavior.bitgetCrossedRiskRateWithMm ?? behavior.balanceMmOverride?.bitget;
         return jsonResp(200, { code: '00000', data: [{
           marginCoin: 'USDT',
+          assetMode: 'single', isolatedMargin: '0', isolatedUnrealizedPL: '0',
+          crossedRiskRate: behavior.bitgetCrossedRiskRateWithMm !== undefined ? '0.15' : '0',
           accountEquity: String(cfg.equityUsd),
           crossedMaxAvailable: String(cfg.availableUsd),
-          ...(behavior.bitgetCrossedRiskRateWithMm !== undefined ? { crossedRiskRate: '0.15', maintenanceMargin: mmVal } : mmVal !== undefined ? { maintenanceMargin: mmVal } : {}),
+          ...(mmVal !== undefined ? { maintenanceMargin: mmVal } : {}),
+          ...behavior.bitgetBalanceOverride,
         }] });
       }
       if (p === '/api/v2/mix/position/all-position') {
@@ -496,6 +503,7 @@ export function createFakeBitgetKoruHarness(initialNow = Date.parse('2026-12-24T
           totalMarginBalance: String(venues.binance.equityUsd),
           availableBalance: String(venues.binance.availableUsd),
           actualEquity: String(venues.binance.equityUsd),
+          accountEquity: String(venues.binance.equityUsd),
           totalAvailableBalance: String(venues.binance.availableUsd),
           ...(mmVal !== undefined ? { totalMaintMargin: mmVal, accountMaintMargin: mmVal } : {}),
         });
@@ -539,7 +547,7 @@ export function createFakeBitgetKoruHarness(initialNow = Date.parse('2026-12-24T
         const id = url.searchParams.get('orderId') ?? url.searchParams.get('origClientOrderId') ?? '';
         const found = orders.find(o => o.venue === 'binance' && (o.ordId === id || o.clOrdId === id));
         if (found) found.status = 'canceled';
-        return jsonResp(200, { orderId: found?.ordId ?? id, clientOrderId: found?.clOrdId ?? '' });
+        return jsonResp(200, { orderId: found?.ordId ?? id, clientOrderId: found?.clOrdId ?? '', symbol: found?.symbol, executedQty: found?.filledQty });
       }
       if (p.endsWith('/order') && method === 'GET') {
         const id = url.searchParams.get('orderId') ?? url.searchParams.get('origClientOrderId') ?? '';
@@ -553,9 +561,14 @@ export function createFakeBitgetKoruHarness(initialNow = Date.parse('2026-12-24T
         const retSym = behavior.queryMismatchSymbol?.binance ? 'BTCUSDT' : o.symbol;
         const retCl = behavior.queryMismatchClOrdId?.binance ? 'wrong-cl' : o.clOrdId;
         const retFill = behavior.fillsRegressQty?.binance ?? o.filledQty;
-        return jsonResp(200, { orderId: o.ordId, clientOrderId: retCl, symbol: retSym, side: o.side.toUpperCase(), reduceOnly: o.reduceOnly, type: 'LIMIT', timeInForce: o.orderType === 'post_only' ? 'GTX' : 'IOC', origQty: o.qty, executedQty: retFill, avgPrice: o.avgPx, status: o.status.toUpperCase(), updateTime: currentNow });
+        return jsonResp(200, { orderId: o.ordId, clientOrderId: retCl, symbol: retSym, side: o.side.toUpperCase(), positionSide: o.positionSide === 'net' ? 'BOTH' : o.positionSide.toUpperCase(), reduceOnly: o.reduceOnly, type: 'LIMIT', timeInForce: o.orderType === 'post_only' ? 'GTX' : 'IOC', origQty: o.qty, executedQty: retFill, avgPrice: o.avgPx, status: o.status === 'live' ? 'NEW' : o.status.toUpperCase(), updateTime: currentNow });
       }
       if (p.endsWith('/userTrades')) {
+        if (p === '/papi/v1/um/userTrades') {
+          if (url.searchParams.has('orderId')) return jsonResp(400, { code: -1104, msg: 'Not all sent parameters were read' });
+          const rows = orders.filter(o => o.venue === 'binance' && o.symbol === url.searchParams.get('symbol') && Number(o.filledQty) > 0);
+          return jsonResp(200, rows.map(o => ({ id: `900${o.ordId}`, orderId: o.ordId, symbol: o.symbol, side: o.side.toUpperCase(), qty: o.filledQty, price: o.avgPx, commission: behavior.binanceCommissionOverride ?? String(Math.abs(Number(o.fee))), commissionAsset: 'USDT', time: currentNow })));
+        }
         const ordId = url.searchParams.get('orderId') ?? '';
         const o = orders.find(x => x.venue === 'binance' && x.ordId === ordId);
         if (!o || Number(o.filledQty) <= 0 || behavior.fillsEmptyWhenFilled?.binance) return jsonResp(200, []);
@@ -601,15 +614,16 @@ export function createFakeBitgetKoruHarness(initialNow = Date.parse('2026-12-24T
         const instId = url.searchParams.get('instId') ?? 'KORU-USDT-SWAP';
         const sym = SYMBOL_BY_OKX_INST_ID[instId] ?? 'KORUUSDT';
         const f = fundingFor('okx', sym);
-        return jsonResp(200, { code: '0', data: [{ instId, fundingRate: String(f.rate), ...(f.intervalHours !== null && f.nextFundingTime !== null ? { fundingTime: String(f.nextFundingTime - f.intervalHours * 3_600_000), nextFundingTime: String(f.nextFundingTime) } : {}) }] });
+        return jsonResp(200, { code: '0', data: [{ instId, fundingRate: String(f.rate), ...(f.intervalHours !== null && f.nextFundingTime !== null ? { fundingTime: String(f.nextFundingTime), nextFundingTime: String(f.nextFundingTime + f.intervalHours * 3_600_000) } : {}) }] });
       }
       if (p === '/api/v5/public/position-tiers') {
         if (behavior.tiersUnavailable?.okx) return jsonResp(500, { code: '50001', msg: 'unavailable', data: [] });
-        const instId = url.searchParams.get('instId') ?? 'KORU-USDT-SWAP';
-        const data = instId === 'KORU-USDT-SWAP'
+        const instFamily = url.searchParams.get('instFamily');
+        if (!instFamily || !SYMBOL_BY_OKX_INST_ID[`${instFamily}-SWAP`]) return jsonResp(400, { code: '51000', msg: 'instFamily', data: [] });
+        const data = instFamily === 'KORU-USDT'
           ? [{ maxSz: '50000', maxLever: '20', imr: '0.05', mmr: '0.025' }]
           : [{ maxSz: '2000', maxLever: '40', imr: '0.025', mmr: '0.0125' }];
-        return jsonResp(200, { code: '0', data });
+        return jsonResp(200, { code: '0', data: data.map(row => ({ ...row, instFamily })) });
       }
       if (p === '/api/v5/account/config') {
         const cfg = resolveOkxConfig(headers);
@@ -695,7 +709,7 @@ export function createFakeBitgetKoruHarness(initialNow = Date.parse('2026-12-24T
         const retInst = behavior.queryMismatchSymbol?.okx ? 'BTC-USDT-SWAP' : OKX_INST_ID_BY_SYMBOL[o.symbol];
         const retCl = behavior.queryMismatchClOrdId?.okx ? 'wrong-cl' : o.clOrdId;
         const retFill = behavior.fillsRegressQty?.okx ?? o.filledQty;
-        return jsonResp(200, { code: '0', data: [{ ordId: o.ordId, clOrdId: retCl, instId: retInst, side: o.side, reduceOnly: String(o.reduceOnly), ordType: o.orderType, sz: o.qty, accFillSz: retFill, avgPx: o.avgPx, fee: o.fee, feeCcy: 'USDT', state: o.status, uTime: String(currentNow), cTime: String(o.createdAt) }] });
+        return jsonResp(200, { code: '0', data: [{ ordId: o.ordId, clOrdId: retCl, instId: retInst, side: o.side, posSide: o.positionSide, reduceOnly: String(o.reduceOnly), ordType: o.orderType, sz: o.qty, accFillSz: retFill, avgPx: o.avgPx, fee: o.fee, feeCcy: 'USDT', state: o.status, uTime: String(currentNow), cTime: String(o.createdAt) }] });
       }
       if (p === '/api/v5/trade/fills') {
         const ordId = url.searchParams.get('ordId') ?? '';

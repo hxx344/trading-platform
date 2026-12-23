@@ -1,6 +1,6 @@
 // 除息套利 Bitget 50× 四腿 + 海力士护盾接线与安全测试（HTTP 20 路由、read-token 403、Step-Up、幂等 requestId、L205、降级隔离、调度与 drain）。
 import assert from 'node:assert/strict';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
@@ -8,11 +8,13 @@ import test from 'node:test';
 import { ContractError } from '../src/contracts.ts';
 import { exdivArbHttp, exdivArbTradeRequests } from '../src/exdiv-arb/http.ts';
 import { createExDivScheduler } from '../src/exdiv-arb/scheduler.ts';
+import { legacyOkxBlocker } from '../src/exdiv-arb/bitget-koru/legacy.ts';
 import { BitgetKoruError, type BitgetKoruEngine, type BitgetKoruL205Claim } from '../src/exdiv-arb/bitget-koru/types.ts';
 import type { ModuleJsonReply, ModuleReply, ModuleRequest, ModuleRoute } from '../src/module-routes.ts';
 import { classifyHighRiskWrite } from '../src/security/step-up.ts';
 import { stepUpScope } from '../src/security/step-up-scope.ts';
 import { openExDivArb } from '../src/service/exdiv-arb.ts';
+import { DEFAULT_QUOTA_TTL_MS } from '../src/service/l205-arbiter.ts';
 import { wireL205Arbiter } from '../src/service/l205-wiring.ts';
 
 function makeTempDir(prefix: string): string {
@@ -330,6 +332,123 @@ test('exdiv-bitget-koru.sqlite 高版本损坏隔离降级：不拖垮主模块�
   }
 });
 
+const legacyName = 'exdiv-okx-koru.sqlite';
+
+function seedLegacy(dir: string, version: 1 | 2, mutate = ''): void {
+  const db = new DatabaseSync(join(dir, legacyName));
+  try {
+    db.exec(`
+      PRAGMA journal_mode = WAL;
+      PRAGMA user_version = ${version};
+      CREATE TABLE ledger_state(id INTEGER PRIMARY KEY, json TEXT NOT NULL);
+      CREATE TABLE jobs(status TEXT NOT NULL, json TEXT NOT NULL);
+      CREATE TABLE orders(status TEXT NOT NULL, json TEXT NOT NULL);
+      INSERT INTO jobs VALUES ('attention', '{"status":"attention"}'), ('completed', '{"status":"completed","action":"handoff"}');
+      INSERT INTO orders VALUES ('canceled', '{"status":"canceled"}');
+    `);
+    const flat = { position: { status: 'flat', ewyQty: '0.00', koruQty: '0' }, settledOrderBarriers: {} };
+    db.prepare('INSERT INTO ledger_state VALUES (1, ?)').run(JSON.stringify({ ...flat, ledgerBlocked: false }));
+    if (version === 2) {
+      db.exec('CREATE TABLE account_positions(uid TEXT PRIMARY KEY, status TEXT NOT NULL, json TEXT NOT NULL)');
+      db.prepare("INSERT INTO account_positions VALUES ('90120088', 'flat', ?)").run(JSON.stringify(flat));
+    }
+    if (mutate) db.exec(mutate);
+  } finally {
+    db.close();
+  }
+}
+
+test('旧 OKX 总账、分户账、锁停、委托和作业分别检查，核清后的历史 attention 不永久拦截', () => {
+  for (const [version, mutate, expected] of [
+    [1, '', null],
+    [2, '', null],
+    [1, `UPDATE ledger_state SET json = json_set(json, '$.position.ewyQty', '0.00000001')`, /总账/],
+    [2, `UPDATE ledger_state SET json = json_set(json, '$.position.status', 'attention')`, /总账/],
+    [2, `UPDATE account_positions SET json = json_set(json, '$.position.koruQty', '1')`, /分账户/],
+    [2, `UPDATE account_positions SET status = 'attention'`, /分账户/],
+    [2, `PRAGMA user_version = 1; UPDATE account_positions SET status = 'open'`, /分账户/],
+    [2, `UPDATE account_positions SET json = json_set(json, '$.settledOrderBarriers.order1', 1)`, /屏障/],
+    [2, `UPDATE ledger_state SET json = json_set(json, '$.ledgerBlocked', json('true'))`, /锁停/],
+    [2, `UPDATE ledger_state SET json = json_set(json, '$.ledgerBlockedUids', json_array('90120088'))`, /锁停/],
+    [2, `UPDATE jobs SET status = 'stopping', json = '{"status":"stopping"}'`, /在途/],
+    [2, `UPDATE orders SET status = 'uncertain', json = '{"status":"uncertain"}'`, /未决/],
+    [2, `UPDATE orders SET json = '{"status":"sending"}'`, /未决/],
+    [2, `UPDATE ledger_state SET json = 'bad-json-90120088'`, /损坏/],
+    [2, 'DROP TABLE orders', /损坏/],
+    [2, 'PRAGMA user_version = 99', /版本/],
+  ] as const) {
+    const dir = makeTempDir('tp-bg-legacy-');
+    try {
+      seedLegacy(dir, version, mutate);
+      const before = readFileSync(join(dir, legacyName));
+      const reason = legacyOkxBlocker(dir);
+      if (expected) assert.match(reason ?? '', expected, mutate);
+      else assert.equal(reason, null, `空仓 v${version} 不应被拦截`);
+      assert.doesNotMatch(reason ?? '', /90120088/);
+      assert.deepEqual(readFileSync(join(dir, legacyName)), before);
+      assert.deepEqual(readdirSync(dir), [legacyName], '不得生成 WAL/SHM');
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }
+});
+
+test('旧 OKX 账本缺失时不建库，损坏或 WAL 未合并时不得依据空主库放行', () => {
+  const dir = makeTempDir('tp-bg-legacy-wal-');
+  try {
+    assert.equal(legacyOkxBlocker(dir), null);
+    assert.deepEqual(readdirSync(dir), []);
+    seedLegacy(dir, 2);
+    const file = join(dir, legacyName);
+    const db = new DatabaseSync(file);
+    try {
+      db.exec(`UPDATE ledger_state SET json = json_set(json, '$.position.ewyQty', '3')`);
+      const wal = readFileSync(file + '-wal');
+      assert.match(legacyOkxBlocker(dir) ?? '', /日志/);
+      assert.deepEqual(readFileSync(file + '-wal'), wal);
+    } finally {
+      db.close();
+    }
+    assert.match(legacyOkxBlocker(dir) ?? '', /总账/);
+    writeFileSync(file, 'corrupt');
+    assert.ok(legacyOkxBlocker(dir));
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('旧 OKX 未决单跨模块保留 EWY/KORU 占用，新四腿引擎独立可用', async () => {
+  const dir = makeTempDir('tp-bg-legacy-wiring-');
+  seedLegacy(dir, 2, `UPDATE orders SET status = 'working', json = '{"status":"working"}'`);
+  const mgr = openExDivArb({
+    dataDir: dir, checkRemoteBinanceL205: false,
+    oilOkxBinding: { venue: 'okx', environment: 'mainnet', accountId: '90120088', accountMode: 'cross', credentialVersion: 1 },
+  });
+  const l205 = wireL205Arbiter({
+    executorDb: () => undefined, oil: () => undefined, oilRules: () => undefined, oilBinanceBinding: () => undefined,
+    apyx: () => undefined, exdivArb: () => mgr, crossEx: () => undefined, options: () => undefined, fundingbook: () => undefined,
+  });
+  try {
+    assert.ok(mgr.bitgetKoru && mgr.engine);
+    assert.equal(mgr.bitgetKoruDegradedReason, null);
+    assert.equal(mgr.usesOilOkx(), true);
+    assert.ok(mgr.oilSwitchBlockers().some(reason => reason.includes('v0.367.0')));
+    assert.ok(mgr.bitgetKoruL205Claims().some(c => c.venue === 'okx' && c.accountSource === 'native' && c.attention));
+    for (const symbol of ['EWY-USDT-SWAP', 'KORUUSDT']) {
+      const result = l205.arbiter.checkSymbolConflict('native-spread', 'okx', 'okx:mainnet:90120088', symbol);
+      assert.equal(result.blockerModule, 'exdiv-arb');
+      assert.match(result.reason ?? '', /旧版 OKX/);
+      assert.equal(l205.arbiter.checkSymbolConflict('exdiv-arb', 'okx', 'okx:mainnet:90120088', symbol, { action: 'close' }).ok, true);
+      assert.equal(l205.arbiter.checkSymbolConflict('native-spread', 'binance', '*', symbol).ok, true);
+    }
+    assert.equal(l205.arbiter.checkSymbolConflict('native-spread', 'okx', '*', 'BTCUSDT').ok, true);
+  } finally {
+    l205.close();
+    await mgr.drain();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test('wireL205Arbiter provider #5：真实 UID 声明、空 symbols 通配、冲突/配额检查与降级作用域隔离', () => {
   const dir = makeTempDir('tp-bg-l205-');
   let degraded: string | null = null;
@@ -447,6 +566,7 @@ test('drain() 收敛契约：beginStop() 后并行等待 settled() 再关闭资�
 
 test('wireL205Arbiter：配额预留/替换/释放闭环、environment 账户键隔离与 engineUsesOilBinance 降级归因', () => {
   const dir = makeTempDir('tp-bg-l205-r3-');
+  let now = Date.now();
   let mainDegraded: string | null = null;
   let mainUsesOilBinance = false;
   let combinedUsesOilBinance = true;
@@ -493,7 +613,7 @@ test('wireL205Arbiter：配额预留/替换/释放闭环、environment 账户键
     crossEx: () => undefined,
     options: () => undefined,
     fundingbook: () => undefined,
-  }, { dir, log() {} });
+  }, { dir, now: () => now, log() {} });
 
   try {
     // 1. non-mainnet environment 账户键严格隔离：simulated 声明不得误拦 mainnet
@@ -594,6 +714,7 @@ test('wireL205Arbiter：配额预留/替换/释放闭环、environment 账户键
 
     // 释放后额度恢复；重复释放与未知 key 幂等
     l205.exdivBitgetKoruReleaseQuota({ key: 'job-1:bitget:77104421' });
+    assert.equal(l205.exdivBitgetKoruRenewQuota({ key: 'job-1:bitget:77104421' }), false);
     l205.exdivBitgetKoruReleaseQuota({ key: 'job-1:bitget:77104421' });
     l205.exdivBitgetKoruReleaseQuota({ key: 'job-unknown' });
     assert.equal(
@@ -637,6 +758,7 @@ test('wireL205Arbiter：配额预留/替换/释放闭环、environment 账户键
 
     // 单组原子配额预留：双户腿共享同一 group_id，module:exdiv-arb 按单边计额而非双倍累加
     l205.arbiter.setQuota({ module: 'exdiv-arb', maxNotionalUsd: 15_000 });
+    l205.arbiter.setQuota({ venue: 'binance', accountKey: 'binance:mainnet:33088812', maxNotionalUsd: 13_000 });
     assert.equal(
       l205.exdivBitgetKoruReserveQuotaGroup({
         key: 'grp-1',
@@ -648,6 +770,14 @@ test('wireL205Arbiter：配额预留/替换/释放闭环、environment 账户键
       }).blocked,
       false,
     );
+    now += DEFAULT_QUOTA_TTL_MS - 1;
+    assert.equal(l205.exdivBitgetKoruRenewQuota({ key: 'missing' }), false);
+    assert.equal(l205.exdivBitgetKoruRenewQuota({ key: 'grp-1' }), true);
+    now += 2;
+    const checkBinance = () => l205.exdivBitgetKoruQuotaCheck({
+      venue: 'binance', uid: '33088812', symbol: 'KORUUSDT', notionalUsd: '700',
+    });
+    assert.equal(checkBinance().blocked, true, '原 TTL 已过，第二腿的账户配额也应随组续租');
     assert.equal(
       l205.exdivBitgetKoruReserveQuotaGroup({
         key: 'grp-2',
@@ -656,6 +786,9 @@ test('wireL205Arbiter：配额预留/替换/释放闭环、environment 账户键
       }).blocked,
       true,
     );
+    now += DEFAULT_QUOTA_TTL_MS - 2;
+    assert.equal(l205.exdivBitgetKoruRenewQuota({ key: 'grp-1' }), false, '恰好到期时不能复活旧配额');
+    assert.equal(checkBinance().blocked, false);
     l205.exdivBitgetKoruReleaseQuota({ key: 'grp-1' });
   } finally {
     l205.close();

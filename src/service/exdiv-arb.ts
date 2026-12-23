@@ -12,6 +12,7 @@ import { createExDivEngine, type ExDivBinanceAdapter, type ExDivEngine, type ExD
 import { createHlXyzClient } from '../exdiv-arb/hl-xyz-client.ts';
 import { createExDivMarketFeed } from '../exdiv-arb/market-feed.ts';
 import { createBitgetKoruEngine } from '../exdiv-arb/bitget-koru/engine.ts';
+import { legacyOkxBlocker } from '../exdiv-arb/bitget-koru/legacy.ts';
 import { openBitgetKoruStore, type BitgetKoruStore } from '../exdiv-arb/bitget-koru/store.ts';
 import type {
   BitgetKoruEngine,
@@ -56,6 +57,7 @@ export interface ExDivArbServiceOptions {
   checkBitgetKoruL205Quota?: BitgetKoruEngineOptions['checkL205Quota'];
   reserveBitgetKoruL205Quota?: BitgetKoruEngineOptions['reserveL205Quota'];
   reserveBitgetKoruL205QuotaGroup?: BitgetKoruEngineOptions['reserveL205QuotaGroup'];
+  renewBitgetKoruL205Quota?: BitgetKoruEngineOptions['renewL205Quota'];
   releaseBitgetKoruL205Quota?: BitgetKoruEngineOptions['releaseL205Quota'];
   notify?: (category: 'exdiv-arb-fault' | 'exdiv-arb-progress', text: string) => void;
   /** 可选按稳定 deliveryKey 幂等入队（对接 Feishu notifier.notifyOnce，用于跨库两阶段可靠告警交接）。 */
@@ -77,7 +79,7 @@ export interface ExDivArbManager {
   busySymbols(): ReadonlySet<string>;
   oilSwitchBlockers(): string[];
   hlSignerAddresses(): string[];
-  bitgetKoruL205Claims(): BitgetKoruL205Claim[];
+  bitgetKoruL205Claims(): (BitgetKoruL205Claim & { legacyOkxBlocker?: string })[];
 }
 
 export function openExDivArb(options: ExDivArbServiceOptions): ExDivArbManager {
@@ -231,6 +233,11 @@ export function openExDivArb(options: ExDivArbServiceOptions): ExDivArbManager {
         }
       : null);
 
+  const legacyBlocker = legacyOkxBlocker(options.dataDir);
+  if (legacyBlocker) {
+    log(legacyBlocker);
+    safeNotify('exdiv-arb-fault', legacyBlocker);
+  }
   let bitgetKoruStore: BitgetKoruStore | null = null;
   let bitgetKoru: BitgetKoruEngine | undefined;
   let bitgetKoruDegradedReason: string | null = null;
@@ -258,11 +265,13 @@ export function openExDivArb(options: ExDivArbServiceOptions): ExDivArbManager {
       oilBinance: oilBinanceLoader,
       nativeOkx: options.nativeOkx ?? null,
       oilOkx: oilOkxLoader,
+      legacyOkxBlocker: legacyBlocker,
       ...(options.readAssetReadOnlyKeys ? { readAssetReadOnlyKeys: options.readAssetReadOnlyKeys } : {}),
       ...(options.checkBitgetKoruL205Conflict ? { checkL205Conflict: options.checkBitgetKoruL205Conflict } : {}),
       ...(options.checkBitgetKoruL205Quota ? { checkL205Quota: options.checkBitgetKoruL205Quota } : {}),
       ...(options.reserveBitgetKoruL205Quota ? { reserveL205Quota: options.reserveBitgetKoruL205Quota } : {}),
       ...(options.reserveBitgetKoruL205QuotaGroup ? { reserveL205QuotaGroup: options.reserveBitgetKoruL205QuotaGroup } : {}),
+      ...(options.renewBitgetKoruL205Quota ? { renewL205Quota: options.renewBitgetKoruL205Quota } : {}),
       ...(options.releaseBitgetKoruL205Quota ? { releaseL205Quota: options.releaseBitgetKoruL205Quota } : {}),
     });
   } catch (err) {
@@ -291,7 +300,7 @@ export function openExDivArb(options: ExDivArbServiceOptions): ExDivArbManager {
   let loopDone: Promise<void> | null = null;
   let closed = false;
 
-  const bitgetKoruL205Claims = (): BitgetKoruL205Claim[] => {
+  const currentClaims = (): BitgetKoruL205Claim[] => {
     if (bitgetKoru) return bitgetKoru.l205Claims();
     if (bitgetKoruDegradedReason !== null) {
       const degradedClaims: BitgetKoruL205Claim[] = [];
@@ -365,10 +374,12 @@ export function openExDivArb(options: ExDivArbServiceOptions): ExDivArbManager {
     engineUsesOilBinance: () => (engine ? engine.usesOilBinance() : Boolean(options.oilBinanceBinding)),
     usesOilBinance: () => (engine ? engine.usesOilBinance() : Boolean(options.oilBinanceBinding))
       || (bitgetKoru ? bitgetKoru.usesOilBinance() : (bitgetKoruDegradedReason !== null && Boolean(oilBinanceLoader?.load()))),
-    usesOilOkx: () => (bitgetKoru ? bitgetKoru.usesOilOkx() : (bitgetKoruDegradedReason !== null && Boolean(oilOkxLoader?.load()))),
+    usesOilOkx: () => (legacyBlocker !== null && Boolean(oilOkxLoader || options.oilOkxBinding))
+      || (bitgetKoru ? bitgetKoru.usesOilOkx() : (bitgetKoruDegradedReason !== null && Boolean(oilOkxLoader?.load()))),
     busySymbols: () => (engine ? engine.busyBinanceSymbols() : new Set<string>()),
     oilSwitchBlockers(): string[] {
       const blockers: string[] = [];
+      if (legacyBlocker && (oilOkxLoader || options.oilOkxBinding)) blockers.push(legacyBlocker);
       if (engine) {
         blockers.push(...engine.oilSwitchBlockers());
       } else if (degradedReason !== null && options.oilBinanceBinding) {
@@ -395,6 +406,14 @@ export function openExDivArb(options: ExDivArbServiceOptions): ExDivArbManager {
       return blockers;
     },
     hlSignerAddresses: () => (accounts ? accounts.hlSignerAddresses() : []),
-    bitgetKoruL205Claims,
+    bitgetKoruL205Claims() {
+      const claims = currentClaims();
+      if (!legacyBlocker) return claims;
+      // 旧库可能涉及多个已移除的 UID，不能按当前凭据猜测归属。只隔离旧模块的两个 OKX 合约。
+      return [{
+        venue: 'okx', uid: '*', accountSource: 'native', symbols: ['EWYUSDT', 'KORUUSDT'],
+        inFlight: false, attention: true, owning: true, qtyBySymbol: {}, legacyOkxBlocker: legacyBlocker,
+      }, ...claims];
+    },
   };
 }

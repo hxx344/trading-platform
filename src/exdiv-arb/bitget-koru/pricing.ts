@@ -319,8 +319,12 @@ export function evaluateDividendTermsGate(
   if (!terms.inSettlementQueue) {
     blockers.push('未确认 Bitget KORUUSDT 位于现金股息结算队列内');
   }
-  if (!terms.snapshotTimeUtc8.trim()) {
+  const snapshotAt = parseUtc8TimestampMs(terms.snapshotTimeUtc8);
+  if (snapshotAt === null) {
     blockers.push('缺少派息快照时间（UTC+8，如美东收盘 05:00 或盘后 09:00）');
+  }
+  if (snapshotAt !== null && nowMs >= snapshotAt) {
+    blockers.push('派息快照已到期，请更新下一期条款并重新确认');
   }
   if (!terms.confirmedTermsHash || terms.confirmedTermsHash !== expectedHash) {
     blockers.push('派息条款确认哈希不匹配（条款已变更，请重新核实并确认）');
@@ -523,7 +527,7 @@ export function detectFundingTrap(
 ): FundingTrapInfo {
   const bgKoru = legs.find(l => l.venue === 'bitget' && l.symbol === KORU_SYMBOL) ?? null;
   const ctKoru = legs.find(l => l.venue === counterVenue && l.symbol === KORU_SYMBOL) ?? null;
-  const hynixWeights = getActiveHynixSymbols(hynixSplitMode);
+  const hynixWeights = hynixRatio > 0 ? getActiveHynixSymbols(hynixSplitMode) : [];
 
   let netDailyBps = 0;
   let hasUnknownInterval = false;
@@ -654,7 +658,7 @@ export function planAlignedFourLegShares(params: {
   if (isZero(koruShares)) return null;
   const koruNotionalUsd = round2(Number(koruShares) * koruAvgPx);
 
-  const weights = getActiveHynixSymbols(params.hynixSplitMode);
+  const weights = params.hynixRatio > 0 ? getActiveHynixSymbols(params.hynixSplitMode) : [];
   const totalTargetHynixUsd = koruNotionalUsd * params.hynixRatio;
   const hynixLegs: { symbol: BitgetKoruSymbol; shares: string; notionalUsd: number; bitgetPrice: number; counterPrice: number }[] = [];
   let actualTotalHynixUsd = 0;
@@ -706,7 +710,7 @@ export function computeCapitalPlan(params: {
   const bgKoruLeg = findLegQuote(market, 'bitget', KORU_SYMBOL);
   const ctKoruLeg = findLegQuote(market, counter, KORU_SYMBOL);
   const koruPx = referencePriceOfLeg(bgKoruLeg) ?? referencePriceOfLeg(ctKoruLeg);
-  const hynixWeights = getActiveHynixSymbols(splitMode);
+  const hynixWeights = hynixRatio > 0 ? getActiveHynixSymbols(splitMode) : [];
   const hynixPxMap = new Map<BitgetKoruSymbol, number>();
   let missingPrice = koruPx === null;
   for (const hw of hynixWeights) {
@@ -981,6 +985,8 @@ export function computeRiskView(params: {
   market: BitgetKoruMarketView;
   bitgetEquityUsd: number;
   counterEquityUsd: number;
+  bitgetIncrementalMmUsd?: number;
+  counterIncrementalMmUsd?: number;
   bitgetRemoteMmUsd?: number | null;
   counterRemoteMmUsd?: number | null;
   bitgetTotalNotionalBySymbol: Partial<Record<BitgetKoruSymbol, number>>;
@@ -1013,19 +1019,9 @@ export function computeRiskView(params: {
     }
   }
 
-  // 取 max(计算MM, 远端总MM)，确保同全仓其他品种保证金占用计入 -5% 护栏
-  const bgMm = Math.max(
-    bgMmComputed,
-    params.bitgetRemoteMmUsd !== null && params.bitgetRemoteMmUsd !== undefined && Number.isFinite(params.bitgetRemoteMmUsd) && params.bitgetRemoteMmUsd > 0
-      ? params.bitgetRemoteMmUsd
-      : 0,
-  );
-  const ctMm = Math.max(
-    ctMmComputed,
-    params.counterRemoteMmUsd !== null && params.counterRemoteMmUsd !== undefined && Number.isFinite(params.counterRemoteMmUsd) && params.counterRemoteMmUsd > 0
-      ? params.counterRemoteMmUsd
-      : 0,
-  );
+  // 全户现有 MM 包含其他品种，投影时只叠加目标品种分档后的增量。
+  const bgMm = Math.max(bgMmComputed, (params.bitgetRemoteMmUsd ?? 0) + (params.bitgetIncrementalMmUsd ?? 0));
+  const ctMm = Math.max(ctMmComputed, (params.counterRemoteMmUsd ?? 0) + (params.counterIncrementalMmUsd ?? 0));
 
   const bgKoruNotional = round2(Math.abs(params.bitgetTotalNotionalBySymbol[KORU_SYMBOL] ?? 0));
   const ctKoruNotional = round2(Math.abs(params.counterTotalNotionalBySymbol[KORU_SYMBOL] ?? 0));

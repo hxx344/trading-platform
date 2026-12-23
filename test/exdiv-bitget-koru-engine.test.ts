@@ -41,6 +41,11 @@ async function execWithPreview(
 }
 
 async function setupConfiguredEngine(dir: string, harness: ReturnType<typeof createFakeBitgetKoruHarness>, extraOpts: Record<string, unknown> = {}) {
+  // 引擎与凭据池用例会在同一 Linux runner 并行，真实 UID 锁不按临时数据目录隔离。
+  // 同一用例重启复用 harness，继续使用原 UID，保留跨进程锁的生产行为。
+  harness.venues.bitget.uid = `engine-bg-${process.pid}`;
+  harness.venues.binance.uid = `engine-bn-${process.pid}`;
+  harness.venues.okxByApiKey.get('okx-key-1')!.uid = `71${process.pid}01`;
   const engine = createBitgetKoruEngine({
     dataDir: dir,
     now: harness.now,
@@ -1002,7 +1007,7 @@ async function addOkx(e: ReturnType<typeof createBitgetKoruEngine>, n: number, a
 test('多户只减先按两侧共同步长取整，再分配持仓账户，IOC 按 Taker 计费', async () => {
   await withEngine(async (e, h) => {
     h.behavior.okxContractSpec = { 'KORU-USDT-SWAP': { lotSz: '1', minSz: '1' } };
-    h.venues.okxByApiKey.set('okx-key-2', { ...h.venues.okxByApiKey.get('okx-key-1')!, uid: '100002', positions: [] });
+    h.venues.okxByApiKey.set('okx-key-2', { ...h.venues.okxByApiKey.get('okx-key-1')!, uid: `71${process.pid}02`, positions: [] });
     await addOkx(e, 1);
     await addOkx(e, 2);
     await e.saveConfig({ counterVenue: 'okx', hynixRatio: 0 }, { requestId: 'okx-mode' });

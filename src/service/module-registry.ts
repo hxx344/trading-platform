@@ -5,6 +5,7 @@ import type { DatabaseSync } from 'node:sqlite';
 import { apyxModule } from '../apyx/module.ts';
 import type { assetModule as assetModuleFactory } from '../asset/module.ts';
 import { capYtModule } from '../cap-yt/module.ts';
+import { createAdlPools } from '../crossex/adl-pools.ts';
 import { crossExModule } from '../crossex/module.ts';
 import { dailyReportModule } from '../daily-report/module.ts';
 import type { DailyReportService } from '../daily-report/service.ts';
@@ -423,7 +424,7 @@ export function buildServiceModuleManifest(input: ModuleManifestInput): ServiceM
     crossExKoru: declareExecutorModule('executor', {
       http: 'crossExKoru', configKey: 'crossExKoru', switchKey: 'crossExKoru', shell: 'crossExKoru',
       run: crossExLifecycle, beginStop: crossExLifecycle, busy: crossExLifecycle,
-    }, crossExModule(crossEx)),
+    }, crossExModule(crossEx, undefined, createAdlPools())),
     exdivArb: declareExecutorModule('executor', {
       http: 'exdivArb', shell: 'exdivArb', run: exdivArbLifecycle, beginStop: exdivArbLifecycle,
     }, exdivArbModule(exdivArb)),

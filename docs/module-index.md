@@ -10,6 +10,7 @@
 | 交易模式、分级二次校验、2FA、登录保护与操作审计 | [docs/security-audit.md](security-audit.md) |
 | 新模块接入、范围与决策 | [docs/plan.md](plan.md) |
 | 执行器语义 | [docs/executor.md](executor.md) |
+| CrossEx 持仓区各腿保险基金池容量、Gate 同池推断与同池压力（只读） | [docs/crossex.md](crossex.md#adl-池子容量展示2026-12-23r2) |
 | CrossEx ADL 极速触发、连续减仓、三档保护限价与高韧性提效降本 | [docs/crossex.md](crossex.md#crossex-adl-极速触发连续减仓与保护限价提效降本2026-12-23r3) |
 | CrossEx KORU 分批开仓暂停与停止收尾的多币种保证金审计 | [docs/crossex.md](crossex.md#koru-分批开仓暂停与停止收尾的多币种保证金审计2026-12-23r3) |
 | CrossEx 全部成交、近期成交和开仓成本中的对侧补齐 | [docs/crossex.md](crossex.md#koru-对侧补齐的历史配对2026-12-22r2) |

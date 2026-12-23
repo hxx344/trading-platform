@@ -166,7 +166,10 @@ async function tradingSite(t, leverage = { GATE: '25', BINANCE: '20', OKX: '12' 
     t.after(() => service.close());
     return {
       shell: () => ({ modules: { crossExKoru: true }, monitor: null }),
-      moduleHttp: registerModuleHttp([crossExModule(service, books).http]),
+      moduleHttp: registerModuleHttp([crossExModule(service, books, {
+        async read(symbols) { return { at: Date.now(), pools: flags.adlPools?.(symbols) ?? [] }; },
+        stop() {},
+      }).http]),
       tradeRequests: { crossex: crossExTradeRequests(service) },
     };
   });
@@ -3626,6 +3629,41 @@ test('CrossEx ADL 逐腿排名、实盘授权、停用和异常提醒，1280 / 3
   if (process.env.TP_CROSSEX_SCREENSHOTS) await panel.screenshot({ path: 'output/playwright/adl-panel-390.png' });
 });
 
+test('CrossEx 持仓区按腿显示 ADL 池子容量，核对中、完成与读取失败，1280 / 390', { timeout: 30000 }, async t => {
+  const { page, flags, orders } = await adlSite(t);
+  const section = page.getByRole('region', { name: 'ADL 池子容量' });
+  assert.equal(await section.count(), 0);
+  const at = Date.now();
+  const gate = {
+    symbol: 'GATE_FUTURE_KORU_USDT', supported: true, contractNotional: 3_550_000, grouping: 'scanning',
+    balance: { amount: 1_433_047, currency: 'USDT', at, stale: false, past: { at: at - 7 * 86_400_000, amount: 1_413_152 } },
+    contracts: [{ contract: 'KORU_USDT', notional: 3_550_000, change24h: 2.1, liquidated24h: { long: 15_124, short: 4_089 }, depth1pct: null }],
+  };
+  const binance = { symbol: 'BINANCE_FUTURE_KORU_USDT', supported: true, contractNotional: 51_112_255, sharedBy: 281,
+    balance: { amount: 315_631_776, currency: 'USDT', at, stale: false }, rating: { level: 'LOW', at } };
+  flags.adlPools = symbols => symbols.map(s => s.startsWith('GATE') ? gate : binance);
+  await page.reload();
+  await section.getByText('143.3万 USDT').waitFor();
+  await section.getByText(/正在核对同池合约/).waitFor();
+  await section.getByText('281 个').waitFor();
+  assert.equal(await section.getByText('容量 / 同池持仓').count(), 0);
+  gate.grouping = 'ready';
+  gate.group = { count: 54, notional: 119_000_000, unchecked: 0, checkedAt: at };
+  gate.contracts.unshift({ contract: 'SOXL_USDT', notional: 88_180_000, change24h: -0.8, liquidated24h: null, depth1pct: { bid: 12_579_384, ask: 13_664_118, capped: true } });
+  await page.reload();
+  await section.getByText('同池持仓（54 个合约）').waitFor();
+  await section.getByText('1.20%', { exact: true }).waitFor();
+  await section.getByRole('cell', { name: 'SOXL' }).waitFor();
+  for (const size of [viewport, mobile]) {
+    await page.setViewportSize(size);
+    await layout(page, 'adl-pools-' + size.width);
+  }
+  await page.route('**/api/crossex/adl-pools?*', route => route.abort());
+  await page.reload();
+  await section.getByText('读取失败，将自动重试').waitFor();
+  await page.locator('.cx-adl').waitFor();
+  assert.equal(orders.length, 2);
+});
 test('CrossEx 单腿后一键平衡未实现盈亏精准校准、原值对照与降级提示，1280 / 390', { timeout: 30000 }, async t => {
   const positions = { GATE: '0', BINANCE: '0', OKX: '0' };
   const flags = { positionDetails: {}, openOrders: [] };

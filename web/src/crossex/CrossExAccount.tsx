@@ -17,6 +17,7 @@ import { VenueMark } from './VenueMark.tsx';
 import { clock, stamp } from '../labels.ts';
 import { LazyBoundary } from '../LazyBoundary.tsx';
 import { HistoryMetric } from './CrossExOrderRows.tsx';
+import { CrossExAdlPools } from './CrossExAdlPools.tsx';
 import type { CrossExVM } from './use-crossex.ts';
 
 function AdlProtection({ vm, state }: { vm: CrossExVM; state: State }) {
@@ -314,7 +315,7 @@ function RiskThermometer({
   </div>;
 }
 
-export function Positions({ vm, state }: { vm: CrossExVM; state: State }) {
+export function Positions({ vm, state, onExpired }: { vm: CrossExVM; state: State; onExpired: () => void }) {
   const { account } = state;
   const [expanded, setExpanded] = useState(false);
   const [rebalanceDraft, setRebalanceDraft] = useState<RebalanceDraftEnvelope | null>(null);
@@ -462,6 +463,7 @@ export function Positions({ vm, state }: { vm: CrossExVM; state: State }) {
       </div>
     </div>
     <AdlProtection vm={vm} state={state} />
+    <CrossExAdlPools symbols={state.adl?.symbols.length ? state.adl.symbols : [pair.legA.symbol, pair.legB.symbol]} onExpired={onExpired} />
     <div className="panel-body">
       {vm.marketOnly && <p className="muted">持仓仅列已跟踪合约，{vm.mainSymbol ? '不根据只读行情推断仓位。' : '未查询只读腿仓位。'}配对、残腿和盈亏摘要仅统计 KORU 三腿。</p>}
       {account ? <>

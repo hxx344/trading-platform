@@ -5,6 +5,7 @@ import { readTokenCrossExStateView } from '../read-token.ts';
 import type { TradeRequestStatusReader } from '../trade-request.ts';
 import { parseShort } from './guards.ts';
 import { createBookStream } from './books.ts';
+import type { AdlPools } from './adl-pools.ts';
 import { isValidCrossExSymbol, isVenue, PAIR_PRESETS, parsePairConfig } from './pair.ts';
 import type { CrossExService, Operation } from './service.ts';
 import type { HistoryVenueFilter, HistoryView, PairConfig } from './types.ts';
@@ -30,7 +31,7 @@ export function crossExTradeRequests(service?: CrossExService): TradeRequestStat
   };
 }
 
-export function crossExModule(service?: CrossExService, books = createBookStream()): ExecutorModule {
+export function crossExModule(service?: CrossExService, books = createBookStream(), pools?: AdlPools): ExecutorModule {
   function session(request: ModuleRequest) {
     if (request.access !== 'session') throw new ContractError(403, 'read_only', '仅限已登录的页面会话');
     if (!service) throw new ContractError(404, 'not_configured', 'CrossEx 已关闭');
@@ -56,6 +57,17 @@ export function crossExModule(service?: CrossExService, books = createBookStream
           const limit = rawLimit !== null ? Number(rawLimit) : 80;
           const refresh = params.get('refresh') === '1';
           return { status: 200, body: await active.catalog({ q, venue, limit, refresh }) };
+        },
+      },
+      {
+        method: 'GET', path: '/api/crossex/adl-pools', timeoutMs: 20_000,
+        async handle(request) {
+          session(request);
+          const symbols = [...new Set((request.url.searchParams.get('symbols') ?? '').split(','))];
+          if (symbols.length > 4 || !symbols.every(isValidCrossExSymbol)) {
+            throw new ContractError(400, 'invalid_param', 'symbols 须为 1 至 4 个有效 CrossEx 合约代码');
+          }
+          return { status: 200, body: pools ? await pools.read(symbols) : { at: Date.now(), pools: [] } };
         },
       },
       {
@@ -206,6 +218,6 @@ export function crossExModule(service?: CrossExService, books = createBookStream
   return {
     http, shell: { key: 'crossExKoru', enabled: () => Boolean(service) || undefined },
     configKey: 'crossExKoru', switchKey: 'crossExKoru',
-    ...(service && { run: service.run, beginStop() { service.beginStop(); books.stop(); }, busy: service.busy }),
+    ...(service && { run: service.run, beginStop() { service.beginStop(); books.stop(); pools?.stop(); }, busy: service.busy }),
   };
 }

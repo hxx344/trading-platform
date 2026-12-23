@@ -450,6 +450,31 @@ export interface AdlOrder {
 export interface AdlRank {
   symbol: string; exchange: string; internal: string; highest: boolean;
 }
+/** 金额均为 USD 口径的展示值，持仓按单边计。 */
+export interface AdlPoolContract {
+  contract: string;
+  notional: number;
+  change24h: number | null;
+  liquidated24h: { long: number; short: number } | null;
+  /** 距最优价 1% 内的挂单，capped 表示返回档位不足以覆盖 1%，实际只多不少。 */
+  depth1pct: { bid: number; ask: number; capped: boolean } | null;
+}
+export interface AdlPool {
+  symbol: string;
+  supported: boolean;
+  balance: { amount: number; currency: string; at: number | null; stale: boolean; past?: { at: number; amount: number } } | null;
+  contractNotional: number | null;
+  /** 仅 Gate：分组由余额历史推断。 */
+  grouping?: 'ready' | 'scanning' | 'failed';
+  group?: { count: number; notional: number; unchecked: number; checkedAt: number };
+  contracts?: AdlPoolContract[];
+  /** 仅 Binance：交易所公布的共用合约数与 ADL 评级。 */
+  sharedBy?: number;
+  rating?: { level: string; at: number };
+  /** 仅 Bybit：8 小时盈亏回撤与触发线。 */
+  drawdown?: { ratio: number; trigger: number; at: number };
+}
+export interface AdlPoolsView { at: number; pools: AdlPool[] }
 export interface AdlSnapshot {
   account: Account;
   positions: Record<string, { identity: string; updated: number }>;

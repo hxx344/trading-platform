@@ -31,7 +31,8 @@ function mockChain() {
     }
     if (method === 'eth_call') {
       assert.deepEqual(params[0], { to: CAP_YT_CONTRACTS.sy, data: '0x3ba0b9a9' });
-      const n = Number(params[1]);
+      const n = Number((params[1] as { blockHash: string }).blockHash) - state.fork;
+      assert.deepEqual(params[1], { blockHash: hash(n), requireCanonical: true });
       state.calls.push(n);
       return state.ratesMissing ? '0x' : word(n === 1000 ? sy * 11n / 10n : sy * 12n / 10n);
     }
@@ -97,6 +98,26 @@ test('扫描过程中旧游标所在块重组，拒绝接续，下一轮按新�
   }, [a], 1004, blockAt(1004), word(1004), signal), /区块变化/);
   await assert.rejects(scan(rpc, [a], 1004, blockAt(1004), word(1004), signal), /链头不一致/);
   assert.equal((await scan(rpc, [a], 1004, blockAt(1004), word(1005), signal)).amounts?.get(a), 9.1);
+});
+
+test('同高度缓存只匹配本轮余额的哈希，不让第二次读块切回旧分支复用旧额', async () => {
+  const { rpc, state } = mockChain();
+  const scan = createInterestScanner();
+  const signal = new AbortController().signal;
+  state.fork = 1;
+  const bResult = await scan(rpc, [a], 1003, blockAt(1003), word(1004), signal);
+  assert.equal(bResult.amounts?.get(a), 9.1);
+  state.fork = 0;
+  let readTip = false;
+  await assert.rejects(scan(async (method, args) => {
+    if (method === 'eth_getBlockByNumber' && args[0] === hex(1003)) {
+      if (readTip) return { number: hex(1003), hash: word(1004), timestamp: hex(blockAt(1003) / 1000) };
+      readTip = true;
+    }
+    return rpc(method, args);
+  }, [a], 1003, blockAt(1003), word(1003), signal), /区块变化/);
+  const aResult = await scan(rpc, [a], 1003, blockAt(1003), word(1003), signal);
+  assert.equal(aResult.amounts?.get(a), 14.6);
 });
 
 test('临时单块限幅解除后，空闲轮询中每次新增 12 块也能追平', async () => {

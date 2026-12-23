@@ -643,11 +643,11 @@ export function createCapYtClients(options: CapYtClientsOptions = {}): CapYtClie
       ]),
     ];
     const callData = encodeAggregate3(calls);
-    const bodyAt = (height: string) => JSON.stringify({
+    const bodyAt = (blockHash: string | null) => JSON.stringify({
       jsonrpc: '2.0',
       id: 1,
       method: 'eth_call',
-      params: [{ to: CAP_YT_CONTRACTS.multicall3, data: callData }, height],
+      params: [{ to: CAP_YT_CONTRACTS.multicall3, data: callData }, blockHash ? { blockHash, requireCanonical: true } : 'latest'],
     });
 
     const t0 = now();
@@ -660,7 +660,7 @@ export function createCapYtClients(options: CapYtClientsOptions = {}): CapYtClie
       if (budgetSignal.aborted) break;
       const label = rpcEndpointLabel(url, url === resolvedRpc.customUrl);
       try {
-        // 余额读取前后核实同一高度的规范哈希。旧节点不支持读块时保留原余额能力，禁用该轮底息。
+        // EIP-1898 将余额调用本身限定在规范块。旧节点不支持时保留余额读取，禁用该轮底息。
         const header = (height: number | 'latest') => interestBlock(async (method, params) => {
           const res = await fetchJson(fetcher, url, {
             method: 'POST', body: JSON.stringify({ jsonrpc: '2.0', id: 1, method, params }),
@@ -669,17 +669,17 @@ export function createCapYtClients(options: CapYtClientsOptions = {}): CapYtClie
           return isRecord(res) && res.id === 1 && !res.error ? res.result : null;
         }, height).catch(() => null);
         let anchor = validAddrs.length ? await header('latest') : null;
-        const readBalances = (height: string) => fetchJson(fetcher, url, {
+        const readBalances = (hash: string | null) => fetchJson(fetcher, url, {
           method: 'POST',
-          body: bodyAt(height),
+          body: bodyAt(hash),
           signal: budgetSignal,
           timeoutMs: rpcPerUrlTimeoutMs,
           label: `ETH RPC(${label})`,
         });
-        let raw = anchor ? await readBalances('0x' + anchor.number.toString(16)).catch(() => null) : null;
-        if (!isRecord(raw) || raw.error || typeof raw.result !== 'string') {
+        let raw = anchor ? await readBalances(anchor.hash).catch(() => null) : null;
+        if (!isRecord(raw) || raw.error || raw.id !== 1 || typeof raw.result !== 'string' || raw.result.length < 66) {
           anchor = null;
-          raw = await readBalances('latest');
+          raw = await readBalances(null);
         }
         if (!isRecord(raw) || typeof raw.result !== 'string' || !raw.result.startsWith('0x')) {
           const rpcMsg = isRecord(raw) && isRecord(raw.error) && typeof raw.error.message === 'string'

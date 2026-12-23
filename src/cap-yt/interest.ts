@@ -79,7 +79,9 @@ async function readRange(rpc: Rpc, from: number, end: Block, owners: ReadonlyMap
     if (claim.hash !== eventBlock.hash || eventBlock.at > end.at) throw new Error('底息区块已变化');
     if (eventBlock.at < CAP_YT_CAMPAIGN.startMs) return;
     // interestOut is net SY. Do not deduct the Pendle fee a second time or use today's rate.
-    const rate = await rpc('eth_call', [{ to: CAP_YT_CONTRACTS.sy, data: EXCHANGE_RATE }, hex(height)]);
+    const rate = await rpc('eth_call', [
+      { to: CAP_YT_CONTRACTS.sy, data: EXCHANGE_RATE }, { blockHash: claim.hash, requireCanonical: true },
+    ]);
     if (typeof rate !== 'string' || !WORD.test(rate) || BigInt(rate) === 0n) throw new Error('底息历史汇率不可用');
     for (const [addr, sy] of claim.totals) {
       amounts.set(addr, (amounts.get(addr) ?? 0n) + sy * BigInt(rate) / ONE);
@@ -113,7 +115,8 @@ export function createInterestScanner() {
       || !Number.isSafeInteger(headAt) || headAt < CAP_YT_CAMPAIGN.startMs) throw new Error('底息链头无效');
     const tip = await interestBlock(rpc, head);
     if (tip.at !== headAt || tip.hash !== headHash || (cursor && cursor.number > head)) throw new Error('底息链头不一致');
-    if (cursor && (await interestBlock(rpc, cursor.number)).hash !== cursor.hash) {
+    // 同高复用本轮已和余额核对的 tip，避免再次读取时切到另一分叉。
+    if (cursor && (cursor.number === head ? tip : await interestBlock(rpc, cursor.number)).hash !== cursor.hash) {
       // A reorg invalidates all later results, including previously empty ranges.
       totals.clear();
       cursor = null;
@@ -154,7 +157,7 @@ export function createInterestScanner() {
     }
     return {
       through: cursor.number, head,
-      amounts: cursor.number === head
+      amounts: cursor.number === head && cursor.hash === headHash
         ? new Map(ordered.map((a, i) => [a, Number(totals.get(String(i)) ?? 0n) / 1e18]))
         : null,
     };

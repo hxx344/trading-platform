@@ -1170,6 +1170,7 @@ test('createCapYtClients：Multicall3 解码（含链上 IRM）、Morpho REST �
   const coreIdLower = CAP_YT_MORPHO_CORE_MARKET.marketId.toLowerCase();
   const logChunks: Array<{ from: string; to: string; topic0: string }> = [];
   let forkBalance = false;
+  let unsupportedHash = false;
   let balanceTag: unknown;
 
   const clients = createCapYtClients({
@@ -1260,6 +1261,11 @@ test('createCapYtClients：Multicall3 解码（含链上 IRM）、Morpho REST �
       }
       if (rpcBody.method === 'eth_call') {
         balanceTag = rpcBody.params[1];
+        if (unsupportedHash && typeof balanceTag === 'object') {
+          return Response.json({ id: 1, jsonrpc: '2.0', error: { code: -32602, message: 'unsupported block tag' } });
+        }
+        // 负载均衡切至同高同时间的另一分支，只有按哈希的调用能取到 A 的余额。
+        const balance = typeof balanceTag === 'object' ? 500_000n : 0n;
         const morphoTuple = [
           abiWordUint(250_000_000_000n), // totalSupplyAssets = 250,000 USDC
           abiWordUint(250_000_000_000n), // totalSupplyShares
@@ -1276,7 +1282,7 @@ test('createCapYtClients：Multicall3 解码（含链上 IRM）、Morpho REST �
           irmOk
             ? { success: true, dataHex: '0x' + abiWordUint(2_536_783_358n) } // AdaptiveCurveIrm.rateAtTarget(coreId)
             : { success: false, dataHex: '0x' },
-          { success: true, dataHex: '0x' + abiWordUint(500_000n * 10n ** 18n) }, // balanceOf(BUYER_A)
+          { success: true, dataHex: '0x' + abiWordUint(balance * 10n ** 18n) }, // balanceOf(BUYER_A)
           ...Array.from({ length: 22 }, () => ({ success: true, dataHex: '0x' + abiWordUint(0n) })), // 11 dump wallets × (CAP + ETH)
         ]);
         return new Response(JSON.stringify({ jsonrpc: '2.0', id: 1, result: encoded }), {
@@ -1355,7 +1361,7 @@ test('createCapYtClients：Multicall3 解码（含链上 IRM）、Morpho REST �
 
   // 1. Multicall3 一次解码 totalSupply + blockNumber + blockTimestamp + morphoCore + rateAtTarget + balanceOf
   const onchain = await clients.fetchOnchainYt([BUYER_A]);
-  assert.equal(balanceTag, '0x' + (22_000_500).toString(16));
+  assert.deepEqual(balanceTag, { blockHash: txHashOf('4444'), requireCanonical: true });
   assert.equal(onchain.blockHash, txHashOf('4444'));
   assert.equal(onchain.totalSupply, 18_860_000);
   assert.equal(onchain.blockNumber, 22_000_500);
@@ -1378,6 +1384,12 @@ test('createCapYtClients：Multicall3 解码（含链上 IRM）、Morpho REST �
   assert.equal(onchainNoIrm.morphoCore!.borrowApy, null);
   assert.equal(onchainNoIrm.morphoCore!.supplyApy, null);
   irmOk = true;
+  forkBalance = false;
+  unsupportedHash = true;
+  const fallback = await clients.fetchOnchainYt([BUYER_A]);
+  assert.equal(balanceTag, 'latest');
+  assert.equal(fallback.balances.get(BUYER_A), 0);
+  assert.equal(fallback.blockHash, null, '不支持 EIP-1898 的回退余额不能挂上已核实的哈希');
 
   // 2. Morpho REST 正常合并链上核心池实时数据 + 发现额外市场（链上 IRM 优先，缺失时由 REST 回填）
   const morphoOk = await clients.fetchMorphoMarkets!(onchain.morphoCore!);

@@ -14,6 +14,14 @@ function currentHint(): string | null {
   try { return localStorage.getItem(hint); } catch { return inPage; }
 }
 
+/** 退出响应可能晚于别的标签再次开启交易模式，只清理发起退出时那一轮。 */
+export function captureTradingExit(): () => void {
+  const generation = currentHint();
+  return () => {
+    if (generation && currentHint() === generation) trackTradingActivity(false);
+  };
+}
+
 export function watchTradingActivity(): () => void {
   let last = -Infinity;
   const events = ['pointerdown', 'keydown', 'wheel'] as const;

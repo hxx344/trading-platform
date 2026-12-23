@@ -134,8 +134,17 @@ for (const size of [viewport, mobile]) {
     assert.equal(await page.evaluate(() => document.documentElement.scrollWidth - innerWidth), 0);
     assert.equal(await page.evaluate(value =>
       [document.cookie, ...Object.values(localStorage), ...Object.values(sessionStorage)].some(v => v.includes(value)), proof.value), false);
+    if (size.width === mobile.width) {
+      await page.route('**/api/security/trading-mode/exit', async route => {
+        const response = await route.fetch();
+        // 退出已在服务端完成，但本页尚未处理响应。另一标签已开启并写下新标记。
+        await page.evaluate(() => localStorage.setItem('tp.trading-activity', 'other-tab'));
+        await route.fulfill({ response });
+      }, { times: 1 });
+    }
     await secPanel.locator('[data-trading-exit]').click();
     await optIn.waitFor();
+    assert.equal(await page.evaluate(() => localStorage.getItem('tp.trading-activity')), size.width === mobile.width ? 'other-tab' : null);
     assert.equal((await page.context().cookies()).some(cookie => cookie.name.endsWith('_trade')), false);
 
     // Optional screenshot of settings security panel (when TP_SECURITY_SHOT_DIR is set).

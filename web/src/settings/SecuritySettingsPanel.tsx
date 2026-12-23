@@ -9,7 +9,7 @@ import type {
   TotpSetupPayload,
 } from '../../../src/security/types.ts';
 import { api, ApiError } from '../api.ts';
-import { trackTradingActivity } from '../shared/trading-activity.ts';
+import { captureTradingExit, trackTradingActivity } from '../shared/trading-activity.ts';
 import { useDialogGuard } from '../AppDialog.tsx';
 import { stamp } from '../labels.ts';
 import { Callout } from '../StateViews.tsx';
@@ -164,8 +164,9 @@ export const SecuritySettingsPanel = memo(function SecuritySettingsPanel({ onExp
   });
 
   const exitTradingMode = () => void runAction(async () => {
+    const finishExit = captureTradingExit();
     await api('/api/security/trading-mode/exit', { body: {} });
-    trackTradingActivity(false);
+    finishExit();
     if (dialog.isAlive()) setMessage({ tone: 'ok', text: '已退出交易模式，并清除本会话的二次校验授权。' });
   });
 

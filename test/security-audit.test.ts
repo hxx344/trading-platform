@@ -1578,7 +1578,7 @@ test('CrossEx 任务控制按动作分级，人工结清不沿用交易模式，
     assert.equal((await post(numbered, body)).status, 200);
     assert.deepEqual(commands.at(-1), body);
   }
-  for (const action of ['archive-missing', 'handoff', 'resolve-conflict', 'handoff-conflict', 'edit-plan', 'unknown', null]) {
+  for (const action of ['archive-missing', 'handoff', 'resolve-conflict', 'handoff-conflict', 'edit-plan', 'reconcile', 'reconcile-rebalance', 'unknown', null]) {
     for (const path of [control, numbered]) {
       const result = await post(path, { requestId: 'review', action });
       assert.equal(result.status, 403);

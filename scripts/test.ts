@@ -55,16 +55,22 @@ export function orderUnitFiles(all: readonly string[], durations: Record<string,
 
 export function shardFiles(all: readonly string[], durations: Record<string, number>, index: number, total: number): string[] {
   const weight = makeWeight(all, durations);
-  const order = [...all].sort((a, b) => weight(b) - weight(a) || (a < b ? -1 : a > b ? 1 : 0));
+  // CPU benchmarks compete for cores, unlike tests that mostly wait for I/O.
+  // Balance their load first, then fill the same buckets with the rest.
+  const benchmark = (file: string) => /-(?:bench(?:mark)?|100x)\.test\./.test(file);
+  const longestFirst = (a: string, b: string) => weight(b) - weight(a) || (a < b ? -1 : a > b ? 1 : 0);
+  const ordered = [...all].sort(longestFirst);
+  const order = [...ordered.filter(benchmark), ...ordered.filter(file => !benchmark(file))];
   const load = new Array<number>(total).fill(0);
   const picked: string[] = [];
   for (const file of order) {
     let target = 0;
     for (let i = 1; i < total; i++) if (load[i] < load[target]) target = i;
-    load[target] += weight(file);
+    load[target] += Math.max(1, weight(file));
     if (target === index - 1) picked.push(file);
   }
-  return picked;
+  // Use the whole suite's median for missing files even after partitioning.
+  return picked.sort(longestFirst);
 }
 
 function parseDurationMap(filePath: string, quietMissing = false): Record<string, number> {

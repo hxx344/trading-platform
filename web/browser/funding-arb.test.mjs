@@ -709,20 +709,28 @@ describe('funding-arb browser acceptance', { concurrency: 2 }, () => {
     await slowGetSeen;
 
     let savePosts = 0;
-    let releaseSave;
-    const saveGate = new Promise(resolve => { releaseSave = resolve; });
+    // React can disable the form before Playwright dispatches the request to the route.
+    const saveSeen = Promise.withResolvers();
+    const saveGate = Promise.withResolvers();
     await page.route('**/api/funding-arb/alerts/config', async route => {
       savePosts += 1;
-      await saveGate;
+      saveSeen.resolve(route.request());
+      await saveGate.promise;
       await route.continue();
     });
-    const saveClick = saveAlertBtn.click();
-    await page.waitForFunction(() => document.querySelector('#fa-opp-min-gap')?.disabled === true);
-    assert.equal(savePosts, 1, '保存期间仅发出 1 笔配置写入');
-    releaseSave();
-    await saveClick;
-    await page.unroute('**/api/funding-arb/alerts/config');
+    const timeout = setTimeout(() => saveSeen.reject(new Error('未收到保存告警配置请求')), 6000);
+    try {
+      const [, request] = await Promise.all([saveAlertBtn.click(), saveSeen.promise]);
+      assert.equal(request.method(), 'POST');
+      await page.waitForFunction(() => document.querySelector('#fa-opp-min-gap')?.disabled === true);
+      assert.equal(savePosts, 1, '保存期间仅发出 1 笔配置写入');
+    } finally {
+      clearTimeout(timeout);
+      saveGate.resolve();
+    }
     await page.getByText('告警配置已保存（修订号 #2）').waitFor();
+    await page.unroute('**/api/funding-arb/alerts/config');
+    assert.equal(savePosts, 1, '收到保存回执之前不得重复写入');
     assert.equal(await minGapInput.inputValue(), '44');
 
     // 放行更早发起的旧 GET（rev #1, 77%），等待响应到达浏览器后验证不得回滚刚保存的 rev #2 (44%)

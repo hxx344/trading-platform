@@ -6,9 +6,11 @@
 
 ## 分片与耗时
 
+准备环境时用一次缓存恢复固定 Node、依赖目录和 Lighter 签名器。组合键核对系统、架构、Node 版本、去掉发布版本号的包清单、锁文件、签名器构建脚本和校验清单。未命中时仍按各项原有的精确键恢复或安装。每次运行都选定安装器使用的 Node 版本、核对签名器文件。只有主线推送的 `check` 在校验后、测试前写入组合缓存。
+
 测试文件列表在 `scripts/test.ts`，新增测试目录改那里。常规主线 CI 同时启动 `platform-plan`、2 组 `watch`、5 组 `install`、5 片单测和 5 片浏览器。计划结束后由 `check` 接替，ShellCheck 与巡检 Python 测试共用全新巡检的机器。峰值 18 槽，给同步发布的 `ci` 和 `build` 留出 2 槽。安装的 9 个部分按 `1+3+4`、`2+7+9`、`5`、`6`、`8` 分配，同组共享准备和构建，各自使用独立临时目录。第 5 部分的五种自定义安装目录在两个独立沙箱内与常规升级并行。第 8 部分与灾备演练并行，两者都必须成功。
 
-`platform-plan` 在首次尝试从主线缓存 `ci-test-durations-v1-*` 读取权重，缺失时用 `scripts/test-durations.json`。分片先检出、准备依赖和构建，再按运行编号取同一份不可变产物 `ci-test-durations-snapshot`。只重跑失败作业仍用原快照。快照缺失或损坏会阻断分片，需要发起新运行。单测用 Ubuntu 临时机的 `/dev/shm` 存放临时数据，每片最多 6 个进程，浏览器每片 3 个进程，按耗时从长到短启动。CrossEx WS、CrossEx 页面及行情加载的用例分别按场景拆在 `test/crossex-ws-*.test.ts`、`web/browser/crossex-*.test.mjs` 和 `web/browser/monitor-loading-*.test.mjs`。
+`platform-plan` 在首次尝试从主线缓存 `ci-test-durations-v1-*` 读取权重，缺失时用 `scripts/test-durations.json`。分片先检出、准备依赖和构建，再按运行编号取同一份不可变产物 `ci-test-durations-snapshot`。只重跑失败作业仍用原快照。快照缺失或损坏会阻断分片，需要发起新运行。单测用 Ubuntu 临时机的 `/dev/shm` 存放临时数据，每片最多 6 个进程。先把 CPU 密集的基准测试按耗时分摊，再按剩余负载分配其他单测。浏览器每片 3 个进程，按耗时从长到短启动。CrossEx WS、CrossEx 页面及行情加载的用例分别按场景拆在 `test/crossex-ws-*.test.ts`、`web/browser/crossex-*.test.mjs` 和 `web/browser/monitor-loading-*.test.mjs`。
 
 每次主线 CI 完成后由异步工作流 `ci-perf-guard.yml` 汇总分片内真实耗时并 EWMA 平滑写回缓存，同时按预算与近 10 次中位数基线自动审计、维护固定 `ci-perf` 追踪 Issue。静态表滞后时可在本地运行 `node scripts/ci-perf-audit.mjs --sync-durations` 一键同步，或手动运行 `gh workflow run ci.yml --ref <分支> -f measure_durations=true` 逐文件重测；本机负载高时测出的比例不可靠。
 

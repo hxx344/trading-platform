@@ -5,7 +5,7 @@ import { appendFileSync, existsSync, globSync, mkdirSync, mkdtempSync, readdirSy
 import { tmpdir } from 'node:os';
 import { dirname, join, sep } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
-import { UNIT_PATTERNS } from './test.ts';
+import { shardFiles, UNIT_PATTERNS } from './test.ts';
 
 export { UNIT_PATTERNS };
 
@@ -96,23 +96,12 @@ export function mergeTimingsEwma({ staticMap = {}, liveMap = {}, observations = 
 
 function simulateShardSkew(unitFiles, assignWeights, trueWeights, shardCount) {
   if (!unitFiles.length || shardCount < 2) return 1;
-  const assignKnown = unitFiles.map(f => assignWeights[f]).filter(v => typeof v === 'number' && Number.isFinite(v) && v >= 0).sort((a, b) => a - b);
-  const assignFallback = assignKnown.length ? assignKnown[Math.floor(assignKnown.length / 2)] : 1;
-  const weightOf = f => (typeof assignWeights[f] === 'number' && Number.isFinite(assignWeights[f]) && assignWeights[f] >= 0 ? assignWeights[f] : assignFallback);
-
   const trueKnown = unitFiles.map(f => trueWeights[f]).filter(v => typeof v === 'number' && Number.isFinite(v) && v >= 0).sort((a, b) => a - b);
   const trueFallback = trueKnown.length ? trueKnown[Math.floor(trueKnown.length / 2)] : assignFallback;
   const trueWeightOf = f => (typeof trueWeights[f] === 'number' && Number.isFinite(trueWeights[f]) && trueWeights[f] >= 0 ? trueWeights[f] : trueFallback);
 
-  const order = [...unitFiles].sort((a, b) => weightOf(b) - weightOf(a) || (a < b ? -1 : a > b ? 1 : 0));
-  const planned = new Array(shardCount).fill(0);
-  const actual = new Array(shardCount).fill(0);
-  for (const file of order) {
-    let target = 0;
-    for (let i = 1; i < shardCount; i++) if (planned[i] < planned[target]) target = i;
-    planned[target] += weightOf(file);
-    actual[target] += trueWeightOf(file);
-  }
+  const actual = Array.from({ length: shardCount }, (_, i) => shardFiles(unitFiles, assignWeights, i + 1, shardCount)
+    .reduce((sum, file) => sum + trueWeightOf(file), 0));
   const min = Math.min(...actual);
   const max = Math.max(...actual);
   return min > 0 ? Number((max / min).toFixed(2)) : 1;

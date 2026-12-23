@@ -203,6 +203,20 @@ test('CI 工作流静态防退化守卫：无注入、无默认重型触发、�
     `scripts/test-durations.json 缺失过多测试文件（${drift.missingUnitCount}/${unitFiles.length}），请运行 node scripts/ci-perf-audit.mjs --sync-durations`);
 });
 
+test('组合缓存绑定全部输入，命中也要选择固定 Node 并核验签名器，主线单点写回', () => {
+  const setup = rootFile('.github/actions/setup/action.yml');
+  const key = setup.split('\n').find(line => line.includes('key: ci-setup-v1-'))!;
+  for (const input of ['runner.os', 'runner.arch', 'steps.keys.outputs.node', 'steps.keys.outputs.manifest',
+    'pnpm-lock.yaml', 'scripts/build-lighter-signer.sh', 'src/core/lighter-signer/SHA256SUMS']) assert.ok(key.includes(input), input);
+  const paths = [...setup.matchAll(/path: \|\n((?: {10}\S.*\n)+)        key: (?:ci-setup-v1-|\$\{\{ steps\.bundle)/g)];
+  assert.equal(paths.length, 2);
+  assert.equal(paths[0][1], paths[1][1]);
+  assert.doesNotMatch(setup, /restore-keys:/);
+  assert.match(setup, /- id: node\s+uses: actions\/setup-node@.*\s+with:\s+node-version: .*steps\.keys\.outputs\.node/);
+  assert.match(setup, /- shell: bash\s+run: bash scripts\/build-lighter-signer\.sh\n[^]*?github\.job == 'check'.*github\.event_name == 'push'.*refs\/heads\/main'\s+uses: actions\/cache\/save@/);
+  assert.match(setup, /steps\.bundle\.outputs\.cache-hit != 'true' && steps\.modules\.outputs\.cache-hit != 'true'\s+shell: bash\s+run: pnpm install --frozen-lockfile/);
+});
+
 test('分片快照拒绝空表、坏权重、非对象、截断或多份 JSON', async () => {
   using dir = mkdtempDisposableSync(join(tmpdir(), 'tp-ci-snapshot-'));
   const file = join(dir.path, 'snapshot.json');
@@ -373,6 +387,18 @@ test('浏览器运行器实际按耗时顺序启动独立进程，保留计时�
     cwd: dir.path, env: { ...process.env, NODE_TEST_CONTEXT: undefined },
   });
   assert.ok(JSON.parse(cli.stdout)[first] > 0);
+});
+
+test('长等待用例不会把 CPU 基准挤在同一分片，分片内仍然最长优先', () => {
+  const benchmarks = ['a-bench.test.ts', 'b-benchmark.test.ts', 'c-100x.test.ts'];
+  const suite = [...benchmarks, 'heavy', 'slow'];
+  const weights = { heavy: 100, slow: 99, ...Object.fromEntries(benchmarks.map(file => [file, 5])) };
+  const groups = [1, 2, 3].map(i => shardFiles(suite, weights, i, 3));
+  assert.deepEqual(groups.flat().sort(), suite.toSorted());
+  for (const files of groups) {
+    assert.equal(files.filter(f => benchmarks.includes(f)).length, 1);
+    assert.deepEqual(files, orderUnitFiles(files, weights));
+  }
 });
 
 test('分片合并、浏览器 3 分片最长优先排序与动态 EWMA 耗时融合保持全覆盖无漏测', () => {

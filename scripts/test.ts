@@ -13,7 +13,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 
 const root = fileURLToPath(new URL('..', import.meta.url));
 const durationsFile = fileURLToPath(new URL('test-durations.json', import.meta.url));
-const timingReporterUrl = pathToFileURL(fileURLToPath(new URL('test-timing-reporter.mjs', import.meta.url))).href;
+const orderedRunner = fileURLToPath(new URL('test-ordered.mjs', import.meta.url));
 export const UNIT_PATTERNS = ['test/*.test.ts', 'web/test/*.test.ts', 'web/test/*.test.mjs', 'test/perpetual/*.test.mjs', 'web/test/perpetual/*.test.mjs'] as const;
 const discovered = UNIT_PATTERNS.flatMap(pattern => globSync(pattern, { cwd: root }));
 const files = [...new Set(discovered.map(file => file.split(sep).join('/')))].sort();
@@ -23,12 +23,12 @@ const stdoutGuardUrl = pathToFileURL(fileURLToPath(new URL('test-stdout-guard.mj
 
 function testArgs(testFiles: readonly string[], extra: readonly string[] = [], timingsOut?: string, concurrency?: number): string[] {
   // Keeps plain text off each test file's result pipe (test-stdout-guard.mjs, nodejs/node#64061).
-  const args = [`--import=${stdoutGuardUrl}`, '--test', '--test-reporter=dot'];
+  const guard = `--import=${stdoutGuardUrl}`;
+  // CLI globs sort even explicit paths. Pass the actual CI queue to run({ files }) unchanged.
+  if (!extra.length && timingsOut) return [guard, orderedRunner, timingsOut, String(concurrency ?? 0), ...testFiles];
+  const args = [guard, '--test', '--test-reporter=dot'];
   if (concurrency && !extra.some(arg => arg.startsWith('--test-concurrency'))) {
     args.push(`--test-concurrency=${concurrency}`);
-  }
-  if (timingsOut) {
-    args.push('--test-reporter-destination=stdout', `--test-reporter=${timingReporterUrl}`, `--test-reporter-destination=${timingsOut}`);
   }
   // Run this file alone without Node 24.15's result pipe, which can fail when service logs share its stdout.
   // It still has its own OS process. See https://github.com/nodejs/node/issues/64061.

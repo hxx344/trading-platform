@@ -28,6 +28,7 @@ concurrency:
 jobs:
   # Each job below runs in parallel; the slowest decides the run's wall time, so the long suites are split into shards.
   check:
+    needs: platform-plan
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:
@@ -69,17 +70,6 @@ jobs:
           rm -rf "$out_dir"
           exit "$rc"
 
-  # Needs no Node, so it skips the setup the other jobs share.
-  lint:
-    runs-on: ubuntu-24.04
-    timeout-minutes: 10
-    steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-        with:
-          persist-credentials: false
-      - run: shellcheck deploy/*.sh
-      - run: python3 -I -B deploy/main-watch/test_main_watch.py
-
   # Each part uses its own mktemp sandbox. Pair shorter parts on a runner after one setup/build.
   install:
     runs-on: ubuntu-24.04
@@ -87,7 +77,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        part: ${{ fromJSON(inputs.install_full && '["all"]' || '["1+4","2+7","3+5","6","8"]') }}
+        part: ${{ fromJSON(inputs.install_full && '["all"]' || '["1+4","2+7","3+9","5","6","8"]') }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
@@ -103,9 +93,14 @@ jobs:
         # until timeout-minutes cancels it with the log still in a temp file.
         run: |
           IFS=+ read -ra parts <<< "$PARTS"
+          if [[ $PARTS == 8 ]]; then parts+=(backup); fi
           pids=()
           for part in "${parts[@]}"; do
-            timeout -k 10s 240s bash deploy/test-install.sh "$part" >"$RUNNER_TEMP/install-$part.log" 2>&1 &
+            if [[ $part == backup ]]; then
+              timeout -k 10s 240s bash deploy/test-backup.sh >"$RUNNER_TEMP/install-backup.log" 2>&1 &
+            else
+              timeout -k 10s 240s bash deploy/test-install.sh "$part" >"$RUNNER_TEMP/install-$part.log" 2>&1 &
+            fi
             pids+=("$!")
           done
           rc=0
@@ -123,7 +118,7 @@ jobs:
       - if: matrix.part == 'all'
         run: bash deploy/test-install.sh
       - name: 灾备备份与恢复演练验收
-        if: matrix.part == '8' || matrix.part == 'all'
+        if: matrix.part == 'all'
         run: bash deploy/test-backup.sh
 
   platform-plan:
@@ -136,7 +131,6 @@ jobs:
       run: ${{ steps.plan.outputs.run }}
       scenarios: ${{ steps.plan.outputs.scenarios }}
       signal_nodes: ${{ steps.runtime.outputs.nodes }}
-      snapshot_artifact: ${{ steps.durations-snapshot.outputs.artifact }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
@@ -145,8 +139,9 @@ jobs:
           key: ci-test-durations-v1-${{ github.sha }}
           restore-keys: |
             ci-test-durations-v1-
+      # Artifact names are unique per run. Never re-partition on a partial retry.
       - name: 冻结本轮分片耗时快照
-        id: durations-snapshot
+        if: github.run_attempt == 1
         run: |
           mkdir -p "$RUNNER_TEMP/ci-cache"
           if [[ -s "$RUNNER_TEMP/ci-cache/test-durations-live.json" ]]; then
@@ -154,12 +149,12 @@ jobs:
           else
             cp scripts/test-durations.json "$RUNNER_TEMP/ci-cache/test-durations-snapshot.json"
           fi
-          echo "artifact=ci-test-durations-snapshot-attempt-${GITHUB_RUN_ATTEMPT}" >>"$GITHUB_OUTPUT"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        if: github.run_attempt == 1
         with:
-          name: ${{ steps.durations-snapshot.outputs.artifact }}
+          name: ci-test-durations-snapshot
           path: ${{ runner.temp }}/ci-cache/test-durations-snapshot.json
-          retention-days: 1
+          retention-days: 30
           if-no-files-found: error
       - name: 检查安装、单元及进程边界是否变化
         id: affected
@@ -262,33 +257,44 @@ jobs:
           SCENARIO: ${{ matrix.scenario }}
         run: sudo env PATH="$PATH" TP_PLATFORM_DISPOSABLE_CI=1 TP_CI_RELEASE_CACHE="$RUNNER_TEMP/ci-releases" GITHUB_ACTIONS=true bash deploy/test-platform-systemd.sh "$SCENARIO"
 
-  # All shards download the single immutable duration snapshot frozen by platform-plan, so concurrent cache updates or
-  # `--failed` reruns never split a test file across different shard tables.
-  # Allow two slots for the simultaneous tag workflow (ci + build). Regular main starts with 10 jobs
-  # (check, lint, platform-plan, 2 watch, 5 install). After platform-plan: 9 + 3 web-browser + 6 test = 18.
+  # Prepare while platform-plan freezes the weights. The 18th slot passes from plan to check.
   test:
-    needs: platform-plan
+    permissions:
+      contents: read
+      actions: read
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     strategy:
       fail-fast: false
       matrix:
-        shard: [1, 2, 3, 4, 5, 6]
+        shard: [1, 2, 3, 4, 5]
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           persist-credentials: false
       - uses: ./.github/actions/setup
-      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
-        with:
-          name: ${{ needs.platform-plan.outputs.snapshot_artifact }}
-          path: ${{ runner.temp }}/ci-cache
       # Some tests start the service, whose config check requires the built page.
       - run: npm run build:web
+      - &snapshot
+        name: 读取本轮唯一分片快照
+        timeout-minutes: 2
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          dest="$RUNNER_TEMP/ci-cache"
+          for i in {1..20}; do
+            if gh run download "$GITHUB_RUN_ID" -n ci-test-durations-snapshot -D "$dest"; then
+              jq -e 'type == "object" and length > 0' "$dest/test-durations-snapshot.json" >/dev/null
+              exit 0
+            fi
+            sleep 2
+          done
+          echo "::error::本轮分片快照不可用，请重新触发完整 CI"
+          exit 1
       - run: npm test
         env:
-          TEST_SHARD: ${{ matrix.shard }}/6
-          TP_TEST_CONCURRENCY: '4'
+          TEST_SHARD: ${{ matrix.shard }}/5
+          TP_TEST_CONCURRENCY: '6'
           NODE_COMPILE_CACHE: ${{ runner.temp }}/node-compile-cache
           TEST_DURATIONS_FILE: ${{ runner.temp }}/ci-cache/test-durations-snapshot.json
           TEST_TIMINGS_OUT: ${{ runner.temp }}/timings-test-${{ matrix.shard }}.json
@@ -300,16 +306,18 @@ jobs:
           retention-days: 1
           if-no-files-found: ignore
 
-  # Headless Chrome acceptance runs in 3 balanced shards at concurrency=2 using the same immutable duration snapshot.
+  # Headless Chrome acceptance runs in 4 balanced shards at concurrency=3 using the same immutable duration snapshot.
   web-browser:
     name: web-browser (${{ matrix.shard }})
-    needs: platform-plan
+    permissions:
+      contents: read
+      actions: read
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     strategy:
       fail-fast: false
       matrix:
-        shard: [1, 2, 3]
+        shard: [1, 2, 3, 4]
     steps:
       # Cold reads of the runner's browser binary take several seconds. Overlap the mandatory
       # version check with checkout/setup, keeping every descriptor outside the checkout.
@@ -326,16 +334,13 @@ jobs:
         with:
           persist-credentials: false
       - uses: ./.github/actions/setup
-      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
-        with:
-          name: ${{ needs.platform-plan.outputs.snapshot_artifact }}
-          path: ${{ runner.temp }}/ci-cache
       - run: npm run build:web
+      - *snapshot
       - id: browser
         name: 前端组件交错、注销恢复与生产首屏预算（替身 Chrome）
         env:
-          BROWSER_SHARD: ${{ matrix.shard }}/3
-          TP_BROWSER_CONCURRENCY: '2'
+          BROWSER_SHARD: ${{ matrix.shard }}/4
+          TP_BROWSER_CONCURRENCY: '3'
           NODE_COMPILE_CACHE: ${{ runner.temp }}/node-compile-cache
           TP_WEB_BASELINE_REPORT: ${{ runner.temp }}/web-loading-baseline.json
           TEST_DURATIONS_FILE: ${{ runner.temp }}/ci-cache/test-durations-snapshot.json
@@ -400,6 +405,17 @@ jobs:
             sudo chmod go-w "$path"
           done
       - run: sudo env PATH=/usr/sbin:/usr/bin:/sbin:/bin TP_WATCH_DISPOSABLE_CI=1 GITHUB_ACTIONS=true bash deploy/test-watch-systemd.sh ${{ matrix.scenario }}
+
+      # Reuse the shorter fresh VM. Neither failure may mask the other.
+      - name: ShellCheck 与巡检 Python 测试
+        if: ${{ !cancelled() && matrix.scenario == 'fresh' }}
+        run: |
+          shellcheck deploy/*.sh &
+          lint=$!
+          rc=0
+          python3 -I -B deploy/main-watch/test_main_watch.py || rc=1
+          wait "$lint" || rc=1
+          exit "$rc"
 
   durations:
     if: github.event_name == 'workflow_dispatch' && inputs.measure_durations

@@ -47,7 +47,7 @@
 
 ## 首次打开与切页（v0.73.0，R2）
 
-离线浏览器验收使用生产页面包和临时 HTTP 服务。先运行 `pnpm build:web`，再运行 `pnpm test:web-browser`。使用本机 Chrome，或用 `CHROME_PATH` 指定可执行文件。CI 独立的 `web-browser` 任务分 3 片、每片 2 并发按最长优先运行这些用例，输出每个交互场景和名为 `web-loading-baseline` 的首屏 JSON。单独在本地保存同样的报告可设置 `TP_WEB_BASELINE_REPORT` 为输出文件路径。
+离线浏览器验收使用生产页面包和临时 HTTP 服务。先运行 `pnpm build:web`，再运行 `pnpm test:web-browser`。使用本机 Chrome，或用 `CHROME_PATH` 指定可执行文件。CI 独立的 `web-browser` 任务分 4 片、每片 3 并发按最长优先运行这些用例，输出每个交互场景和名为 `web-loading-baseline` 的首屏 JSON。单独在本地保存同样的报告可设置 `TP_WEB_BASELINE_REPORT` 为输出文件路径。
 
 **浏览器验收调度（2026-12-16，R2，回滚版本 v0.287.0）**
 
@@ -1562,7 +1562,7 @@ DEX 价差详情在采集缺口处断开价差、基线和入场带。图形限�
 
 双盘口增补（回滚 v0.304.1）沿用原页面表格与主题。桌面与手机都按普通 Gate、含 RPI Gate、所选空腿三列同时显示本批对照。仅盘口组件接收同源 SSE，后端按需订阅交易所公共 WS，页面隐藏、切腿、切页断开旧流。状态与账户保留两秒轮询，实盘参数、预览与确认均不读推送。来源、回退和时效见 [CrossEx 双盘口](crossex.md)。
 
-对照工作台 project_aggregation@7745181 的 modules/crossex/src/TradingTerminal.tsx 和 PositionsPanel.tsx。工作台没有 KORU 分时页面，未复制旧执行面或样式。交易中心的 #/crossex 使用平台的交易面板与主题令牌，独立懒加载 CrossExPage.tsx 和 crossex.css。桌面并排展示双腿报价、保证金、分时委托与任务，手机按单列阅读。按批量比较开平深度均价，按总量估算 IM/MM，旧行情有时间提示并禁用预览。use-live-resource 负责两秒轮询，表单转换在 crossex-form.ts，确认编号和断线回执走平台交易请求。构建后用 node --test web/browser/crossex.test.mjs 验收 1280 与 390。配置、单写者边界与回滚详见 [CrossEx](crossex.md)。
+对照工作台 project_aggregation@7745181 的 modules/crossex/src/TradingTerminal.tsx 和 PositionsPanel.tsx。工作台没有 KORU 分时页面，未复制旧执行面或样式。交易中心的 #/crossex 使用平台的交易面板与主题令牌，独立懒加载 CrossExPage.tsx 和 crossex.css。桌面并排展示双腿报价、保证金、分时委托与任务，手机按单列阅读。按批量比较开平深度均价，按总量估算 IM/MM，旧行情有时间提示并禁用预览。use-live-resource 负责两秒轮询，表单转换在 crossex-form.ts，确认编号和断线回执走平台交易请求。构建后用 node --test "web/browser/crossex-*.test.mjs" 验收 1280 与 390。配置、单写者边界与回滚详见 [CrossEx](crossex.md)。
 
 ## 策略级绩效归因与执行质量页（`#/analytics`，R2，回滚版本 `v0.311.0`）
 

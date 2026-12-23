@@ -1,0 +1,416 @@
+import assert from 'node:assert/strict';
+import { test } from 'node:test';
+import { launchBrowser, mobile, openPage, viewport } from './fixture.mjs';
+import { quote, layout, tradingSite } from './crossex-fixture.mjs';
+
+test('CrossEx 持仓风险温度计（安全/注意/高危/禁开仓）与资费明细（同窗/错窗/负费率/未选中腿），1280 / 390', { timeout: 30000 }, async t => {
+  const { site, service, positions, flags } = await tradingSite(t);
+  await service.command('setup', {
+    confirm: true, requestId: 'thermo-setup', bindingVersion: (await service.state('BINANCE')).bindingVersion,
+    credentials: { key: 'fixture-key', secret: 'fixture-secret' },
+  }, 'fixture');
+  const nextSame = Math.floor((Date.now() + 3_600_000) / 1000) * 1000;
+  positions.GATE = '615.8';
+  positions.BINANCE = '-615.8';
+  flags.equity = '901.61';
+  flags.available = '530.78';
+  flags.initialMargin = '370.84';
+  flags.maintenanceMargin = '127.96';
+  flags.initialMarginRate = '2.431';
+  flags.maintenanceMarginRate = '7.046';
+  flags.positionDetails = {
+    GATE: { qty: '615.8', entryPrice: '6.454713', markPrice: '6.547', notional: '4031.64', unrealizedPnl: '56.8302' },
+    BINANCE: { qty: '-615.8', entryPrice: '6.451644', markPrice: '6.548303', notional: '4032.44', unrealizedPnl: '-59.5226' },
+  };
+  flags.funding = {
+    GATE: { mark: '6.547', funding: '0.0001', nextFunding: nextSame },
+    BINANCE: { mark: '6.548303', funding: '0.0002', nextFunding: nextSame },
+  };
+
+  const browser = await launchBrowser();
+  t.after(async () => browser.close());
+  const page = await openPage(t, browser, site, viewport);
+  await page.goto(site.origin + '/#/crossex');
+  const posPanel = page.locator('.cx-positions-panel');
+  const thermo = posPanel.locator('.cx-risk-thermo');
+  const refresh = async () => {
+    const next = page.waitForResponse(r => r.url().includes('/api/crossex/state?') && r.ok());
+    await page.locator('.cx-header').getByRole('button', { name: '刷新' }).click();
+    await next;
+  };
+
+  // 1. 安全态（截图真实数值：MMR 14.19%、IM 41.14%，保留原生倒数口径，同窗净资费 +0.4033 USDT）
+  await thermo.getByText('统一账户风险温度计').waitFor();
+  await thermo.getByText('整体安全').waitFor();
+  await thermo.getByText('14.19%').waitFor();
+  await thermo.getByText('41.14%').waitFor();
+  assert.equal(await thermo.getByRole('meter', { name: /维持保证金率/ }).getAttribute('aria-valuenow'), '14.19');
+  assert.equal(await thermo.getByRole('meter', { name: /维持保证金率/ }).getAttribute('aria-valuetext'), '14.19%，安全');
+  assert.equal(await thermo.getByRole('meter', { name: /初始保证金占用率/ }).getAttribute('aria-valuenow'), '41.14');
+  await posPanel.getByText('IMR 243.1% · MMR 704.6%').waitFor();
+  await thermo.getByText('+0.4033 USDT').waitFor();
+  await posPanel.locator('.cx-pos-table tbody tr').nth(0).getByText('-0.4032 USDT').waitFor();
+  await posPanel.locator('.cx-pos-table tbody tr').nth(1).getByText('+0.8065 USDT').waitFor();
+  await posPanel.locator('.cx-pos-table tbody tr').nth(2).getByText('切至 OKX 查看').first().waitFor();
+  assert.equal(await posPanel.locator('.cx-pos-table tbody tr').nth(2).getByText('切至 OKX 查看').count(), 1);
+  assert.equal(await posPanel.locator('.cx-scroll-hint').isVisible(), false);
+  await layout(page, '1280-positions-thermo-normal');
+
+  await page.setViewportSize(mobile);
+  assert.equal(await posPanel.locator('.cx-scroll-hint').isVisible(), true);
+  await layout(page, '390-positions-thermo-normal');
+
+  // 2. 注意态 + 错窗结算 + 负费率方向翻转（Gate 多负费率收钱，Binance 空负费率付钱）
+  flags.equity = '1000';
+  flags.available = '280';
+  flags.initialMargin = '720';
+  flags.maintenanceMargin = '600';
+  flags.initialMarginRate = '1.38';
+  flags.maintenanceMarginRate = '1.66';
+  flags.funding = {
+    GATE: { mark: '6.547', funding: '-0.0001', nextFunding: nextSame },
+    BINANCE: { mark: '6.548303', funding: '-0.0002', nextFunding: nextSame + 3_600_000 },
+  };
+  await page.setViewportSize(viewport);
+  await refresh();
+  await thermo.getByText('风险注意').waitFor();
+  await thermo.getByText('60.24%').waitFor();
+  await thermo.getByText('72.46%').waitFor();
+  await thermo.getByText(/两腿结算时间不同/).waitFor();
+  assert.equal(await thermo.locator('.cx-funding-net').count(), 0);
+  await posPanel.locator('.cx-pos-table tbody tr').nth(0).locator('td.cx-up').filter({ hasText: '+0.4032 USDT' }).waitFor();
+  await posPanel.locator('.cx-pos-table tbody tr').nth(1).locator('td.cx-down').filter({ hasText: '-0.8065 USDT' }).waitFor();
+  await layout(page, '1280-positions-thermo-warn');
+
+  // 3. 高危 / 超过 100% + openBlocked 告警 + 未选中持仓空腿提示
+  flags.initialMargin = '900';
+  flags.maintenanceMargin = '1050';
+  flags.initialMarginRate = '1.11';
+  flags.maintenanceMarginRate = '0.95';
+  flags.openBlocked = '维持保证金率不高于 100%，禁止开仓';
+  positions.BINANCE = '0';
+  positions.OKX = '-10';
+  await refresh();
+  await thermo.getByText('风险高危').waitFor();
+  await thermo.getByText('强平线').waitFor();
+  await thermo.getByText('105.26%').waitFor();
+  assert.equal(await thermo.getByRole('meter', { name: /维持保证金率/ }).getAttribute('aria-valuenow'), '100');
+  assert.equal(await thermo.getByRole('meter', { name: /维持保证金率/ }).getAttribute('aria-valuetext'), '105.26%，强平线（已超过 100%）');
+  await thermo.getByText('已超过 100%').waitFor();
+  await thermo.getByText(/禁开仓保护：维持保证金率不高于 100%，禁止开仓（此处指 Gate 原生倒数口径）/).waitFor();
+  await thermo.getByText(/OKX 资费未加载，切至该空腿查看/).waitFor();
+  await layout(page, '1280-positions-thermo-danger');
+  await page.setViewportSize(mobile);
+  await layout(page, '390-positions-thermo-danger');
+
+  // 4. 结算中降级态（双腿均已选中，Gate 到达结算点不渲染净预估且提示仅出现一次）
+  positions.BINANCE = '-615.8';
+  positions.OKX = '0';
+  flags.funding = {
+    GATE: { mark: '6.547', funding: '0.0001', nextFunding: Date.now() - 1000 },
+    BINANCE: { mark: '6.548303', funding: '0.0002', nextFunding: nextSame },
+  };
+  await page.setViewportSize(viewport);
+  await refresh();
+  await posPanel.locator('.cx-pos-table tbody tr').nth(0).getByText('结算中').waitFor();
+  assert.equal(await posPanel.locator('.cx-pos-table tbody tr').nth(0).getByText('结算中').count(), 1);
+  assert.equal(await thermo.locator('.cx-funding-net').count(), 0);
+});
+
+test('CrossEx 通用双腿预设栏、自定义目录（含仅逐仓提示）与自动调仓卡片，1280 / 390', { timeout: 30000 }, async t => {
+  const { site, service, books } = await tradingSite(t);
+  await service.command('setup', {
+    confirm: true, requestId: 'multi-pair-setup', bindingVersion: (await service.state('BINANCE')).bindingVersion,
+    credentials: { key: 'fixture-key', secret: 'fixture-secret' },
+  }, 'fixture');
+  const browser = await launchBrowser();
+  t.after(async () => browser.close());
+  const page = await openPage(t, browser, site, viewport);
+  await page.route('**/api/crossex/catalog*', async route => {
+    await route.fulfill({
+      status: 200,
+      contentType: 'application/json',
+      body: JSON.stringify({
+        updatedAt: Date.now(),
+        stale: false,
+        error: null,
+        totalCrossPerps: 2,
+        totalMatches: 2,
+        items: [
+          { symbol: 'GATE_FUTURE_EWY_USDT', venue: 'GATE', base: 'EWY', quote: 'USDT', step: '0.1', tick: '0.01', min: '0.1', minNotional: '5', maxLimit: '50000', maxMarket: '10000', defaultLeverage: '25', supportRpi: true, supportCross: true },
+          { symbol: 'HYPERLIQUID_FUTURE_EWY_USDC', venue: 'HYPERLIQUID', base: 'EWY', quote: 'USDC', step: '0.001', tick: '0.01', min: '0.001', minNotional: '10', maxLimit: null, maxMarket: null, defaultLeverage: '20', supportRpi: false, supportCross: false },
+        ],
+      }),
+    });
+  });
+  await page.goto(site.origin + '/#/crossex');
+
+  await page.getByLabel('双腿组合切换').waitFor();
+  await page.getByRole('button', { name: '切换组合' }).click();
+  assert.equal(await page.getByRole('button', { name: 'BN KORU 空 + Gate EWY 多 (1:3)' }).count(), 1);
+  assert.equal(await page.getByRole('button', { name: 'BN KORU 空 + Deribit EWY 多 (1:3)' }).count(), 0);
+  assert.equal(await page.getByRole('button', { name: /HL EWY/ }).count(), 0);
+  // 空仓静默态默认收敛为单行紧凑状态条，点击「展开详情」再懒加载自动调仓卡片
+  await page.locator('.cx-positions-panel[data-positions-compact="true"]').waitFor();
+  await page.getByRole('button', { name: '展开详情' }).click();
+  await page.locator('.cx-rebalance').waitFor();
+  await page.getByRole('button', { name: '一键立即对齐' }).waitFor();
+  await page.getByText('调仓规则设置（收盘窗口 / 偏离阈值 / 超档保护）').waitFor();
+
+  // 切换到 BN KORU 空 + Gate EWY 多 (1:3)，验证真实档数(20/100)、右列 Gate 含 RPI、折算股数均价、实时杠杆与 Maker 文案
+  const ewyBooksSub = page.waitForResponse(r => r.url().includes('/api/crossex/books?') && r.url().includes('GATE_FUTURE_EWY_USDT') && r.ok());
+  await page.getByRole('button', { name: 'BN KORU 空 + Gate EWY 多 (1:3)' }).click();
+  await ewyBooksSub;
+  const now = Date.now();
+  books.push('BINANCE', {
+    gate: { at: now, bids: [['6.5', '1000']], asks: [['6.51', '1000']] },
+    hedge: { at: now, bids: [['129.9', '200'], ['120', '2000']], asks: [['130', '200'], ['140', '2000']] },
+    rpi: { at: now, bids: [['129.95', '200']], asks: [['129.98', '200']] },
+    withdrawn: { gate: 0, rpi: 0, hedge: 0 },
+  }, { legASymbol: 'BINANCE_FUTURE_KORU_USDT', legBSymbol: 'GATE_FUTURE_EWY_USDT' });
+  const quotePanel = page.locator('.cx-quotes');
+  const headCols = quotePanel.locator('.cx-depth thead th');
+  await headCols.nth(1).getByText('WS · 20 档').waitFor();
+  await headCols.nth(2).getByText('WS · 100 档').waitFor();
+  await headCols.nth(3).getByText('Gate 含 RPI').waitFor();
+  await headCols.nth(3).getByText('WS · 100 档').waitFor();
+  // 右列按折算后股数算均价（未按主腿股数吃进 140 第二档）
+  const buyRow = quotePanel.locator('.cx-depth tbody tr').filter({ hasText: '买入均价' }).locator('td');
+  await buyRow.nth(1).getByText('130').waitFor();
+  await buyRow.nth(2).getByText('129.98').waitFor();
+  await page.locator('.cx-ticket').getByText('20× / 25×').waitFor();
+  // 切换 Maker + IOC，明确显示 BN KORU 空挂单、Gate EWY 多 IOC 对冲
+  await page.getByRole('button', { name: /普通 Maker 挂单 \+ IOC 对冲/ }).click();
+  await page.locator('.cx-ticket').getByText(/在 BN KORU 空 挂普通限价单（POC）.*立即在 Gate EWY 多 限价 IOC 对冲/).waitFor();
+  await page.locator('.cx-korea').getByText('KORU / EWY · 组合风险').waitFor();
+  await page.locator('.cx-korea-conditions summary').click();
+  await page.getByLabel('KORU 最大贴水 bp').fill('120');
+  await page.getByLabel('未对冲时限 秒').fill('4');
+  await layout(page, '1280-multi-pair-ewy');
+  await page.setViewportSize(mobile);
+  await layout(page, '390-multi-pair-ewy');
+  await page.setViewportSize(viewport);
+  await page.locator('.cx-korea-conditions summary').click();
+
+  // 打开自定义选择器并选择仅逐仓 Hyperliquid 合约，验证清晰提示
+  await page.getByRole('button', { name: /自定义/ }).click();
+  await page.getByLabel('对冲腿 B（自动配平腿） 交易所').selectOption('HYPERLIQUID');
+  const legBSelect = page.getByLabel('对冲腿 B（自动配平腿） 合约');
+  await legBSelect.locator('option[value="HYPERLIQUID_FUTURE_EWY_USDC"]').waitFor({ state: 'attached' });
+  await legBSelect.selectOption('HYPERLIQUID_FUTURE_EWY_USDC');
+  assert.match(await legBSelect.locator('option:checked').innerText(), /缺少单笔上限，仅供查看行情/);
+  await page.getByText('仅逐仓，不与全仓互抵保证金').waitFor();
+  await layout(page, '1280-multi-pair-custom');
+
+  await page.setViewportSize(mobile);
+  await layout(page, '390-multi-pair-custom');
+});
+
+test('CrossEx 新增四所双向选择、精确深度、资金费与撤盘恢复，只读组合无交易入口，1280 / 390', { timeout: 30000 }, async t => {
+  const { site, service, flags, orders, changes, books } = await tradingSite(t);
+  await service.command('setup', {
+    confirm: true, requestId: 'market-only-setup', bindingVersion: (await service.state('BINANCE')).bindingVersion,
+    credentials: { key: 'fixture-key', secret: 'fixture-secret' },
+  }, 'fixture');
+  const browser = await launchBrowser();
+  t.after(async () => browser.close());
+  const page = await openPage(t, browser, site, viewport);
+  const items = [
+    ['DERIBIT', 'BTC', 'USDC', 'BTC_USDC-PERPETUAL'],
+    ['LIGHTER', 'BTC', 'USDC', 'BTC:1'],
+    ['ASTER', '牛来', 'USDT', '牛来USDT'],
+    ['KRAKEN', 'BTC', 'USD', 'PF_XBTUSD'],
+    ['GATE', 'BTC', 'USDT', 'BTC_USDT'],
+  ].map(([venue, base, quote, native]) => ({
+    venue, symbol: venue + '_FUTURE_' + base + '_' + quote, base, quote, native,
+    maxLimit: '100', maxMarket: '100', supportCross: true,
+  }));
+  await page.route('**/api/crossex/catalog*', async route => {
+    const params = new URL(route.request().url()).searchParams;
+    const result = items.filter(it => it.venue === params.get('venue') && it.base.includes(params.get('q') ?? ''));
+    await route.fulfill({ json: { updatedAt: Date.now(), stale: false, error: null, items: result } });
+  });
+  const spec = (item, at) => ({ native: item.native, value: '1', at });
+  const data = (item, at) => ({
+    ...quote(item.venue, at),
+    symbol: item.symbol,
+    bookSpec: spec(item, at), mark: item.venue === 'ASTER' ? '0.00000003' : '123', markAt: flags.stale ? at - 15000 : at,
+    bookTimeSource: item.venue === 'LIGHTER' ? 'request' : undefined,
+    nextFunding: item.venue === 'DERIBIT' ? null : at + 600_000,
+    rule: null, error: (flags.stale ? '标记价不可用、' : '') + '仅供查看行情，未开放交易',
+  });
+  flags.readPair = pair => {
+    const at = Date.now() - 2000;
+    const get = leg => data(items.find(it => it.symbol === leg.symbol), at);
+    return { gate: get(pair.legA), short: get(pair.legB) };
+  };
+  const panel = page.locator('.cx-quotes');
+  const row = (label, col) => panel.locator('.cx-depth tbody tr').filter({ hasText: label }).locator('td').nth(col);
+  async function select(title, item) {
+    await page.getByLabel(title + ' 交易所').selectOption(item.venue);
+    await page.getByLabel(title + ' 搜索合约').fill(item.base);
+    const legs = page.getByLabel(title + ' 合约');
+    await legs.selectOption(item.symbol);
+    if (item.venue !== 'GATE') assert.match(await legs.locator('option:checked').innerText(), /仅供查看行情/);
+  }
+  const btn = name => page.getByRole('button', { name, exact: true });
+  await page.goto(site.origin + '/#/crossex');
+  await page.locator('.cx-ticket').waitFor();
+  const posts = [];
+  page.on('request', request => {
+    if (request.method() === 'POST' && request.url().includes('/api/crossex/')) posts.push(request.url());
+  });
+  for (const [i, j] of [[0, 1], [1, 0], [2, 3], [3, 2], [0, 4]]) {
+    const a = items[i], b = items[j];
+    await btn('自定义').click();
+    if (i % 2) await btn('互换两条腿').click();
+    else {
+      await select('主腿 A（先发/挂单腿）', a);
+      await select('对冲腿 B（自动配平腿）', b);
+    }
+    if (i === 2) await layout(page, '390-market-picker');
+    const nextBooks = page.waitForResponse(r => {
+      const u = new URL(r.url());
+      return u.pathname === '/api/crossex/books' && u.searchParams.get('legA') === a.symbol && u.searchParams.get('legB') === b.symbol && r.ok();
+    });
+    await Promise.all([nextBooks, btn('应用组合').click()]);
+    await page.getByText(/当前组合仅供查看行情，未开放下单/).waitFor();
+    await panel.getByText('REST 回退').first().waitFor();
+    assert.equal(await page.locator('.cx-ticket, .cx-risk, .cx-dividend, .cx-summary').count(), 0);
+    if (i === 0 && j === 1) {
+      await panel.getByText('连续结算').waitFor();
+      await panel.getByText(/8 小时 资金费率 0\.02%/).waitFor();
+      await panel.getByText(/请求 \d\d:/).waitFor();
+      await btn('展开详情').click();
+      await page.getByText(/未查询只读腿仓位/).waitFor();
+      await page.locator('.cx-rebalance').getByText(/当前组合只读/).waitFor();
+      assert.equal(await btn('一键立即对齐').count(), 0);
+      assert.equal(await page.locator('.cx-pos-table').getByText(/DERIBIT_FUTURE|LIGHTER_FUTURE/).count(), 0);
+      await btn('收起详情').click();
+      await btn('账户与杠杆').click();
+      await page.locator('.cx-setup').waitFor();
+      assert.equal(await btn('修改杠杆').count(), 0);
+      await btn('账户与杠杆').click();
+    }
+    if (i === 2) {
+      await panel.getByText(/两腿计价币不同/).waitFor();
+      await panel.getByText(/标记价 0\.00000003/).waitFor();
+      assert.doesNotMatch(await panel.innerText(), /开仓价差|即开即平净额/);
+    }
+    const pair = { legASymbol: a.symbol, legBSymbol: b.symbol };
+    const at = Date.now() + 300;
+    const mk = it => ({
+      at, native: it.native,
+      bids: [['10', '0.00000001'], ['9', '2'], ['8', '3'], ['7', '4'], ['6', '5']],
+      asks: [['11', '1'], ['12', '2'], ['13', '3'], ['14', '4'], ['15', '5']],
+    });
+    const snapshot = { gate: mk(a), hedge: mk(b), rpi: j === 4 ? mk(b) : null, specs: { gate: spec(a, at), hedge: spec(b, at) } };
+    books.push('BINANCE', snapshot, pair);
+    await row('买一', 0).getByText('0.00000001 ' + a.base).waitFor();
+    await row('卖五', 1).getByText('5 ' + b.base).waitFor();
+    if (j === 4) {
+      await btn('展开详情').click();
+      await page.locator('.cx-pos-table').getByText('实仓 / 本模块（标的数量）').waitFor();
+      await page.locator('.cx-pos-table tr').filter({ hasText: b.symbol }).getByText('0 / 0 BTC').waitFor();
+      await btn('收起详情').click();
+      await row('卖五', 2).getByText('5 BTC').waitFor();
+      books.push('BINANCE', { ...snapshot, rpi: null, withdrawn: { gate: 0, hedge: 0, rpi: at } }, pair);
+      await row('卖五', 2).filter({ hasText: '—' }).waitFor();
+      await row('卖五', 1).getByText('5 BTC').waitFor();
+      flags.accountOffline = true;
+      await btn('刷新').click();
+      await page.locator('.cx-positions-panel').getByText('GATE_FUTURE_BTC_USDT 本模块 0 BTC').waitFor();
+      flags.accountOffline = false;
+      await btn('刷新').click();
+      await btn('展开详情').waitFor();
+    }
+    if (i === 0 || i === 2) await layout(page, i === 0 ? '1280-market-usdc' : '390-market-mixed');
+    books.push('BINANCE', { ...snapshot, gate: null, withdrawn: { gate: at, hedge: 0, rpi: 0 } }, pair);
+    await row('买一', 0).filter({ hasText: '—' }).waitFor();
+    books.push('BINANCE', { ...snapshot, gate: { ...mk(a), at: at + 1 } }, pair);
+    await row('买一', 0).getByText('0.00000001 ' + a.base).waitFor();
+    if (i === 1) {
+      flags.stale = true;
+      await btn('刷新').click();
+      await panel.getByText(/标记价 — · 已过期/).first().waitFor();
+      assert.match(await panel.innerText(), /状态快照 · 标记价不可用/);
+      assert.doesNotMatch(await panel.innerText(), /0\.02%/);
+      flags.stale = false;
+      await page.setViewportSize(mobile);
+    }
+  }
+  assert.deepEqual(posts, []);
+  assert.deepEqual(orders, []);
+  assert.deepEqual(changes, []);
+  await btn('切换组合').click();
+  await btn('Gate KORU 多 + BN KORU 空 (1:1)').click();
+  await panel.getByText('Binance · 空').waitFor();
+  await btn('预览实盘开仓').waitFor();
+});
+
+test('CrossEx 委托面板双边选 Maker 与 RPI 智能默认（含 Gate KORU 切 BN Maker），1280 / 390', { timeout: 30000 }, async t => {
+  const { site, service, books } = await tradingSite(t);
+  await service.command('setup', {
+    confirm: true, requestId: 'maker-leg-setup', bindingVersion: (await service.state('BINANCE')).bindingVersion,
+    credentials: { key: 'fixture-key', secret: 'fixture-secret' },
+  }, 'fixture');
+  const browser = await launchBrowser();
+  t.after(async () => browser.close());
+  const page = await openPage(t, browser, site, viewport);
+  await page.goto(site.origin + '/#/crossex');
+  await page.getByLabel('双腿组合切换').waitFor();
+
+  // 1. 传统 KORU 组合：默认 Gate Maker + 市价，切到 BN KORU 空做 Maker 后角标变为 + IOC 且确认文案反映反向挂单
+  const ticket = page.locator('.cx-ticket');
+  await ticket.getByRole('button', { name: /普通 Maker 挂单 \+ 市价 对冲/ }).click();
+  await ticket.getByText('普通 Maker + 市价').waitFor();
+  const makerLegGroup = ticket.getByRole('group', { name: '挂单腿' });
+  await makerLegGroup.getByRole('button', { name: 'BN KORU 空' }).click();
+  await ticket.getByText('普通 Maker + IOC').waitFor();
+  await ticket.getByText(/在 BN KORU 空 挂普通限价单（POC）.*立即在 Gate KORU 多 限价 IOC 对冲/).waitFor();
+  await layout(page, '1280-legacy-maker-leg-b');
+
+  // 2. 预设 BN KORU 空 + Gate EWY 多 (1:3)：点击 RPI + IOC 自动选用支持 RPI 的 Gate EWY 多，禁用 BN KORU 空
+  const ewyBooksSub = page.waitForResponse(r => r.url().includes('/api/crossex/books?') && r.url().includes('GATE_FUTURE_EWY_USDT') && r.ok());
+  await page.getByRole('button', { name: '切换组合' }).click();
+  await page.getByRole('button', { name: 'BN KORU 空 + Gate EWY 多 (1:3)' }).click();
+  await ewyBooksSub;
+  const now = Date.now();
+  books.push('BINANCE', {
+    gate: { at: now, bids: [['6.5', '1000']], asks: [['6.51', '1000']] },
+    hedge: { at: now, bids: [['129.9', '200']], asks: [['130', '200']] },
+    rpi: { at: now, bids: [['129.95', '200']], asks: [['129.98', '200']] },
+    withdrawn: { gate: 0, rpi: 0, hedge: 0 },
+  }, { legASymbol: 'BINANCE_FUTURE_KORU_USDT', legBSymbol: 'GATE_FUTURE_EWY_USDT' });
+  await ticket.getByRole('button', { name: /RPI 挂单 \+ IOC 对冲/ }).click();
+  const btnLegA = makerLegGroup.getByRole('button', { name: 'BN KORU 空' });
+  const btnLegB = makerLegGroup.getByRole('button', { name: 'Gate EWY 多' });
+  await btnLegB.waitFor();
+  assert.equal(await btnLegB.getAttribute('aria-pressed'), 'true');
+  assert.equal(await btnLegA.isDisabled(), true);
+  await ticket.getByText(/在 Gate EWY 多 挂 RPI 单.*立即在 BN KORU 空 限价 IOC 对冲/).waitFor();
+
+  // 切回 Maker + IOC 后两腿均可点，切回 BN KORU 空立即同步文案
+  await ticket.getByRole('button', { name: /普通 Maker 挂单 \+ IOC 对冲/ }).click();
+  assert.equal(await btnLegA.isDisabled(), false);
+  await btnLegA.click();
+  assert.equal(await btnLegA.getAttribute('aria-pressed'), 'true');
+  await ticket.getByText(/在 BN KORU 空 挂普通限价单（POC）.*立即在 Gate EWY 多 限价 IOC 对冲/).waitFor();
+  await btnLegB.click();
+  assert.equal(await btnLegB.getAttribute('aria-pressed'), 'true');
+  await ticket.getByText(/在 Gate EWY 多 挂普通限价单（POC）.*立即在 BN KORU 空 限价 IOC 对冲/).waitFor();
+  // 真实点击预览，核实请求载荷携带 makerLeg: 'B' 且确认卡片反映反向挂单
+  await ticket.getByRole('button', { name: '按股数' }).click();
+  await ticket.getByLabel('主腿总股数').fill('10');
+  await ticket.getByRole('button', { name: '单次' }).click();
+  const previewReqPromise = page.waitForRequest(r => r.url().includes('/api/crossex/preview') && r.method() === 'POST');
+  await ticket.getByRole('button', { name: '预览实盘开仓' }).click();
+  const previewReq = await previewReqPromise;
+  const previewBody = JSON.parse(previewReq.postData() ?? '{}');
+  assert.equal(previewBody.plan?.makerLeg, 'B');
+  await page.locator('.cx-preview').getByText(/Gate EWY 多.*挂单价.*BN KORU 空 IOC 保护价/).waitFor();
+  await layout(page, '1280-ewy-maker-leg-b');
+
+  await page.setViewportSize(mobile);
+  await layout(page, '390-ewy-maker-leg-b');
+});

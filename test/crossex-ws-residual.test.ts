@@ -1,0 +1,304 @@
+import assert from 'node:assert/strict';
+import { test } from 'node:test';
+import { setTimeout as delay } from 'node:timers/promises';
+import { D } from '../src/crossex/guards.ts';
+import { LIVE_REREAD_MAX } from '../src/crossex/types.ts';
+import { type Row, exchange, usdcCash, usdcDebt, poolRows } from './crossex-ws-fixture.ts';
+
+// 只看批次结束时两腿是否配平，便于用同一份用例对比不同版本的残腿数。
+for (const [fault, count] of [
+  ...[1, 2, 3, 4, 5, 6, 7, 8].map(n => ['asset', n] as const),
+  ...[1, 2, 3, 4, 5, 6, 7, 8].map(n => ['read', n] as const),
+  ...[1, 2, 3, 4, 5, 6, 7, 8].map(n => ['field', n] as const),
+  ...(['partial-asset', 'partial-read', 'partial-field'] as const).flatMap(k => [1, 2, 3, 4, 5, 6, 7, 8].map(n => [k, n] as const)),
+  ...[2500, 5000, 10_000, 20_000].map(n => ['dust', n] as const),
+] as const) {
+  test('残腿故障回放 ' + fault + ' ' + count, { timeout: 15_000 }, async t => {
+    t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
+    const f = await exchange(t, undefined, { pause: async ms => {
+      t.mock.timers.tick(ms);
+      await delay(1);
+      f.publish('GATE'); f.publish('BINANCE');
+    } });
+    await f.start({ qty: '20' });
+    f.flags.initial = '20';
+    f.hooks.restAssets = poolRows;
+    let reads = 0, clock: ReturnType<typeof setInterval> | undefined;
+    t.after(() => clearInterval(clock));
+    f.flags.onMaker = o => {
+      if (fault === 'dust') {
+        const from = Date.now();
+        f.fill(o, '0.4');
+        clock = setInterval(() => {
+          t.mock.timers.tick(100);
+          f.publish('GATE'); f.publish('BINANCE');
+          if (o.state === 'PARTIALLY_FILLED' && Date.now() - from >= count) f.fill(o, o.qty);
+        }, 10);
+        return;
+      }
+      const partial = fault.startsWith('partial-');
+      f.fill(o, partial ? '6' : o.qty);
+      if (partial) clock = setInterval(() => {
+        t.mock.timers.tick(20);
+        f.publish('GATE'); f.publish('BINANCE');
+        if (reads > count && o.state === 'PARTIALLY_FILLED') f.fill(o, o.qty);
+      }, 20);
+      f.hooks.beforeAccount = async () => {
+        if (++reads > count) return;
+        if (fault.endsWith('asset')) f.push('asset', usdcCash);
+        if (fault.endsWith('read')) throw new Error('offline');
+      };
+      if (fault.endsWith('field')) f.hooks.restAssets = row => {
+        const rows = poolRows(row);
+        if (reads <= count) delete (rows[2] as Partial<Row>).liability;
+        return rows;
+      };
+    };
+    await f.service.tick();
+    clearInterval(clock);
+    const s = f.ledger();
+    const note = JSON.stringify([s.job!.message, s.job!.pushChecks]);
+    const partial = fault.startsWith('partial-');
+    if (!partial) assert.equal(s.owned.GATE, '10', note);
+    assert.ok(new D(s.owned.GATE).gte('6') && new D(s.owned.GATE).plus(s.owned.BINANCE).isZero(), note);
+    assert.equal(s.job!.status, 'running', note);
+    const hedges = f.dispatched.filter(o => o.type === 'MARKET');
+    assert.equal(hedges.reduce((sum, o) => sum.plus(o.qty), new D(0)).toFixed(), s.owned.GATE, note);
+    if (!partial) assert.equal(f.dispatched.length, 2, note);
+  });
+}
+
+test('残腿落账后立即补齐，本地从发现到发单不超过 0.1 秒', { timeout: 20_000 }, async t => {
+  const samples: number[] = [];
+  for (let i = 0; i < 20; i++) {
+    const f = await exchange(t);
+    await f.start({ qty: '20' });
+    f.flags.denied = 'IOC';
+    await f.service.tick();
+    assert.equal(f.ledger().job!.status, 'review');
+    assert.deepEqual([f.qty.GATE, f.qty.BINANCE], ['10', '0']);
+    const found = performance.now();
+    let sent = 0;
+    f.flags.onMaker = o => { sent = performance.now(); f.fill(o, o.qty); };
+    await f.service.tick();
+    assert.ok(sent, f.ledger().job!.message);
+    samples.push(sent - found);
+    assert.deepEqual([f.qty.GATE, f.qty.BINANCE], ['10', '-10']);
+    assert.equal(f.orders.filter(o => o.text.startsWith('koru-bh-')).length, 1);
+  }
+  const sorted = samples.toSorted((a, b) => a - b);
+  // 个别样本会受测试机负载影响，中位数按要求设门槛，高分位只防明显变慢。
+  t.diagnostic('本地发现到发单 ms：中位 ' + sorted[10].toFixed(1) + '，最大 ' + sorted[19].toFixed(1));
+  assert.ok(sorted[10] <= 100 && sorted[18] <= 250, JSON.stringify(sorted));
+});
+
+for (const list of ['own', 'foreign', 'two', 'other-id', 'truncated'] as const) {
+  test('余额读取失败时只认本任务原号活单 ' + list, { timeout: 8000 }, async t => {
+    t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
+    const f = await exchange(t, undefined, { autoResume: false });
+    await f.start({ qty: '20' });
+    f.flags.initial = '20';
+    f.hooks.restAssets = poolRows;
+    let reads = 0;
+    f.flags.onMaker = o => {
+      f.fill(o, '6');
+      f.hooks.beforeAccount = async () => { if (!reads++) throw new Error('offline'); };
+      if (list === 'truncated') f.hooks.openHeaders = { 'x-pagination-total': '2' };
+      if (list !== 'own' && list !== 'truncated') f.hooks.openOrders = rows => {
+        const other = { ...o, order_id: '998', text: list === 'other-id' ? o.text : 'external' };
+        return list === 'two' ? [...rows, other] : [other];
+      };
+    };
+    await f.service.tick();
+    const markets = f.dispatched.filter(o => o.type === 'MARKET').map(o => o.qty);
+    const { job } = f.ledger();
+    if (list === 'own') {
+      assert.deepEqual(markets, ['6'], job!.message);
+      assert.equal(job!.status, 'running', job!.message);
+    } else {
+      assert.deepEqual(markets, [], job!.message);
+      assert.notEqual(job!.status, 'running');
+    }
+  });
+}
+
+// 线上形态：成交会推动本户资产更新，恰好与核仓读取重叠。快照作废，但不代表账户恶化。
+for (const [filled, races] of (['0.4', '6'] as const).flatMap(q => [1, 2, 3].map(n => [q, n] as const))) {
+  test('成交伴随自身资产推送不撤单也不留残腿 ' + filled + ' ' + races, { timeout: 15_000 }, async t => {
+    t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
+    const f = await exchange(t, undefined, { autoResume: false, pause: async ms => {
+      t.mock.timers.tick(ms);
+      await delay(1);
+      f.publish('GATE'); f.publish('BINANCE');
+    } });
+    await f.start({ qty: '20' });
+    f.flags.initial = '20';
+    let used = 0, pushed = 0, clock: ReturnType<typeof setInterval> | undefined;
+    t.after(() => clearInterval(clock));
+    const row = () => ({ ...poolRows(f.asset())[1], futures_initial_margin: String(18 + pushed) });
+    f.hooks.restAssets = r => poolRows(r).map(x => x.coin === 'USDT' ? row() : x);
+    f.flags.onMaker = o => {
+      const from = Date.now();
+      f.fill(o, filled);
+      f.hooks.beforeAccount = async () => {
+        if (used++ < races) { pushed++; f.push('asset', row()); }
+      };
+      clock = setInterval(() => {
+        t.mock.timers.tick(100);
+        f.publish('GATE'); f.publish('BINANCE');
+        if (o.state === 'PARTIALLY_FILLED' && Date.now() - from >= 6000) f.fill(o, o.qty);
+      }, 10);
+    };
+    await f.service.tick();
+    clearInterval(clock);
+    const s = f.ledger();
+    const note = JSON.stringify([f.flags.cancels, s.owned, s.job!.message, s.job!.pushChecks]);
+    t.diagnostic(note);
+    assert.equal(s.job!.status, 'running', note);
+    assert.deepEqual([s.owned.GATE, s.owned.BINANCE], ['10', '-10'], note);
+    assert.equal(f.flags.cancels, 0, note);
+    assert.equal(s.job!.pushChecks?.length ?? 0, 0, note);
+    assert.equal(f.dispatched.filter(o => o.type === 'MARKET').reduce((n, o) => n.plus(o.qty), new D(0)).toFixed(), '10', note);
+  });
+}
+
+// 同一次核仓里，账户已读完、行情仍在途时到达的推送也只作废本次结果。
+for (const [kind, filled] of (['pooled', 'position', 'single', 'pooled-low', 'pooled-margin', 'pooled-enough', 'leverage', 'single-low', 'single-churn'] as const).flatMap(k => (['0.4', '6'] as const).map(q => [k, q] as const))) {
+  test('跟踪核仓途中账户读完后到达的推送 ' + kind + ' ' + filled, { timeout: 15_000 }, async t => {
+    t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
+    const f = await exchange(t, undefined, { autoResume: false, pause: async ms => {
+      t.mock.timers.tick(ms);
+      await delay(1);
+      f.publish('GATE'); f.publish('BINANCE');
+    } });
+    // 推送后估算可用额约 16：10 股的委托和对冲够用，40 股不够。
+    await f.start(kind === 'pooled-margin' ? { qty: '80', slice: '40' } : { qty: '20' });
+    const pooled = kind.startsWith('pooled');
+    if (pooled) { f.flags.initial = '20'; f.hooks.restAssets = poolRows; }
+    if (kind === 'position' || kind === 'leverage') f.flags.skipPosition = true;
+    const hostile = !['pooled', 'pooled-enough', 'position', 'single'].includes(kind);
+    let sent = 0, clock: ReturnType<typeof setInterval> | undefined;
+    t.after(() => clearInterval(clock));
+    f.flags.onMaker = o => {
+      if (clock) return f.fill(o, o.qty); // 撤单并核清后，剩余数量可以正常重挂。
+      const from = Date.now();
+      f.fill(o, filled);
+      const update = () => {
+        if (o.state !== 'PARTIALLY_FILLED') return;
+        sent++;
+        if (kind === 'position') f.push('position', f.position('GATE'));
+        else if (kind === 'leverage') f.push('position', { ...f.position('GATE'), max_leverage: '5' });
+        else if (pooled) f.push('asset', { ...poolRows(f.asset())[1], futures_initial_margin: kind === 'pooled-margin' || kind === 'pooled-enough' ? '99980' : String(18 + sent),
+          ...(kind === 'pooled-low' ? { available_balance: '1' } : {}) });
+        else f.push('asset', { ...f.asset(), futures_initial_margin: String(sent),
+          ...(kind === 'single-low' ? { available_balance: '1' } : {}) });
+      };
+      if (kind === 'single-churn') f.hooks.afterAccount = update;
+      else f.hooks.beforeCapacity = async () => { await delay(5); update(); };
+      clock = setInterval(() => {
+        t.mock.timers.tick(100);
+        f.publish('GATE'); f.publish('BINANCE');
+        if (o.state === 'PARTIALLY_FILLED' && Date.now() - from >= 6000) f.fill(o, o.qty);
+      }, 10);
+    };
+    await f.service.tick();
+    clearInterval(clock);
+    const s = f.ledger();
+    const note = JSON.stringify([kind, sent, f.flags.cancels, s.owned, s.job!.message, s.job!.pushChecks]);
+    t.diagnostic(note);
+    assert.ok(sent, note);
+    if (hostile) {
+      assert.equal(f.flags.cancels, 1, note);
+      assert.ok(sent <= (kind === 'single-churn' ? 2 * LIVE_REREAD_MAX : 1), note);
+      if (kind === 'single-churn' && filled === '6') assert.deepEqual([s.job!.status, s.owned.GATE, s.owned.BINANCE], ['running', '10', '-10'], note);
+      else assert.deepEqual([s.owned.GATE, s.owned.BINANCE], [filled, filled === '6' ? '-6' : '0'], note);
+      return;
+    }
+    assert.equal(f.flags.cancels, 0, note);
+    assert.equal(s.job!.status, kind === 'pooled-enough' ? 'paused' : 'running', note);
+    if (kind === 'pooled-enough') assert.match(s.job!.message, /可用保证金不足（含剩余计划.*双腿已配平/, note);
+    assert.deepEqual([s.owned.GATE, s.owned.BINANCE], ['10', '-10'], note);
+  });
+}
+
+for (const [kind, filled] of (['persistent', 'debt', 'negative', 'empty', 'blocked'] as const).flatMap(k => (['0.4', '6'] as const).map(q => [k, q] as const))) {
+  test('活单期间资产持续变化或变差仍撤单 ' + kind + ' ' + filled, { timeout: 15_000 }, async t => {
+    t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
+    const f = await exchange(t, undefined, { autoResume: false, pause: async ms => {
+      t.mock.timers.tick(ms);
+      await delay(1);
+      f.publish('GATE'); f.publish('BINANCE');
+    } });
+    await f.start({ qty: '20' });
+    f.flags.initial = '20';
+    f.hooks.restAssets = poolRows;
+    let live = 0, clock: ReturnType<typeof setInterval> | undefined;
+    t.after(() => clearInterval(clock));
+    f.flags.onMaker = o => {
+      f.fill(o, filled);
+      f.hooks.beforeAccount = async () => {
+        if (f.flags.cancels) return;
+        live++;
+        if (kind === 'persistent') f.push('asset', { ...usdcCash, price: String(1 + live / 1e6) });
+        if (kind === 'debt') f.push('asset', { ...usdcDebt, liability: '11', balance: '-11', available_balance: '-11', equity: '-11' });
+        if (kind === 'negative') f.push('asset', { ...usdcCash, coin: 'BTC', balance: '-1', available_balance: '-1', equity: '-1' });
+        if (kind === 'empty') f.push('asset', { ...usdcCash, available_balance: '0' });
+        if (kind === 'blocked') { f.flags.margin = '0'; f.push('asset', usdcCash); }
+      };
+      clock = setInterval(() => { t.mock.timers.tick(20); f.publish('GATE'); f.publish('BINANCE'); }, 10);
+    };
+    await f.service.tick();
+    clearInterval(clock);
+    const note = JSON.stringify([kind, live, f.flags.cancels, f.ledger().job!.message, f.ledger().job!.pushChecks]);
+    assert.equal(f.flags.cancels, 1, note);
+    assert.ok(live <= (kind === 'persistent' ? LIVE_REREAD_MAX + 1 : 1), note);
+    assert.equal(f.dispatched.filter(o => o.type !== 'MARKET').length, 1, note);
+    assert.ok(f.dispatched.filter(o => o.type === 'MARKET').reduce((n, o) => n.plus(o.qty), new D(0)).lte(filled), note);
+  });
+}
+
+for (const [kind, extra] of [['price', ''], ['expire', ''], ['stop', ''], ['adverse', '']] as const) {
+  test('零头等待期间价格、到期、停止和逆价 ' + kind + extra, { timeout: 15_000 }, async t => {
+    t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
+    const f = await exchange(t, undefined, { autoResume: false, pause: async ms => {
+      t.mock.timers.tick(ms);
+      await delay(1);
+      f.publish('GATE'); f.publish('BINANCE');
+    } });
+    const id = await f.start({ qty: '20', slippageBps: '100' });
+    let clock: ReturnType<typeof setInterval> | undefined, from = 0, cancelledAt = 0, acted: Promise<unknown> | undefined;
+    t.after(() => clearInterval(clock));
+    // 最低名义额 5，成交 0.5 股在买一 9.99 时不足，买一 10.01 时足够。
+    if (kind === 'price') { f.flags.gateAsk = '9.97'; f.flags.shortBid = '9.98'; }
+    f.flags.onCancel = o => { cancelledAt ||= Date.now(); f.cancel(o); };
+    f.flags.onMaker = o => {
+      from = Date.now();
+      f.fill(o, kind === 'price' ? '0.5' : '0.4');
+      clock = setInterval(() => {
+        t.mock.timers.tick(100);
+        const waited = Date.now() - from;
+        if (kind === 'price' && waited >= 4000) f.flags.shortBid = '10.02';
+        if (kind === 'adverse' && waited >= 4000) f.flags.shortBid = '9.5';
+        if (kind === 'stop' && waited >= 4000) acted ??= f.stop(id);
+        f.publish('GATE'); f.publish('BINANCE');
+        if (kind === 'price' && f.dispatched.length > 1 && o.state === 'PARTIALLY_FILLED') f.fill(o, o.qty);
+      }, 10);
+    };
+    await f.service.tick();
+    clearInterval(clock);
+    await acted;
+    const s = f.ledger(), markets = f.dispatched.filter(o => o.type === 'MARKET').map(o => o.qty);
+    const note = JSON.stringify([kind, cancelledAt - from, markets, s.owned, s.job!.message, s.job!.pushChecks]);
+    if (kind === 'price') {
+      assert.equal(markets[0], '0.5', note);
+      assert.ok(new D(s.owned.GATE).plus(s.owned.BINANCE).isZero(), note);
+      return;
+    }
+    assert.equal(f.flags.cancels, 1, note);
+    assert.deepEqual(markets, [], note);
+    assert.deepEqual([s.owned.GATE, s.owned.BINANCE], ['0.4', '0'], note);
+    const waited = cancelledAt - from;
+    if (kind === 'expire') assert.ok(waited >= 29_000 && waited < 35_000, note);
+    else assert.ok(waited >= 4000 && waited < 6000, note);
+  });
+}

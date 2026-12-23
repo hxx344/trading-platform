@@ -1,0 +1,198 @@
+import assert from 'node:assert/strict';
+import { OrderRejected, ReadFailure } from '../../src/crossex/client.ts';
+import { crossExModule, crossExTradeRequests } from '../../src/crossex/module.ts';
+import { openCrossEx } from '../../src/crossex/service.ts';
+import { registerModuleHttp } from '../../src/module-routes.ts';
+import { launchBrowser, openPage, serve, viewport } from './fixture.mjs';
+
+function quote(venue, at) {
+  const gate = venue === 'GATE', bid = gate ? '9.99' : '10.01', ask = gate ? '10' : '10.02';
+  return {
+    venue, at, bid, ask, mark: '10', markAt: at, funding: gate ? '0.0001' : '0.0002', nextFunding: at + 600000,
+    bids: [[bid, '100000']], asks: [[ask, '100000']], ruleAt: at, capacity: null, capacityAt: at,
+    error: null, capacityError: null, rule: {
+      min: '0.1', step: '0.1', minNotional: '5', tick: '0.001', maxLimit: '100000', maxMarket: '40000',
+      defaultLeverage: '5', tiers: [{ min: '0', max: '1000000', maintenance: '0.01', deduction: '0', leverage: gate ? '25' : '20' }],
+    },
+  };
+}
+
+// Exercise the real authenticated SSE transport without opening any exchange connection.
+function mockBooks() {
+  const streams = new Map();
+  const closed = new Map();
+  return {
+    start(short, stream, pair) {
+      const done = Promise.withResolvers();
+      closed.set(short, done.promise);
+      streams.set(stream, { short, pair });
+      stream.signal.addEventListener('abort', () => { streams.delete(stream); done.resolve(); }, { once: true });
+      stream.write(': ready\n\n');
+    },
+    closed(short) { return closed.get(short); },
+    push(short, snapshot, pair) {
+      const listeners = [...streams].filter(([, meta]) => pair
+        ? meta.pair?.legASymbol === pair.legASymbol && meta.pair?.legBSymbol === pair.legBSymbol
+        : meta.short === short && !meta.pair);
+      assert.ok(listeners.length, 'expected active ' + short + ' book subscription');
+      for (const [stream] of listeners) {
+        stream.write('data: ' + JSON.stringify({
+          now: Date.now(), short,
+          ...(pair ? { legASymbol: pair.legASymbol, legBSymbol: pair.legBSymbol } : {}),
+          ...snapshot,
+        }) + '\n\n');
+      }
+    },
+    stop() { for (const stream of streams.keys()) stream.end(); },
+  };
+}
+
+async function layout(page, label) {
+  assert.equal(await page.evaluate(() => document.documentElement.scrollWidth - innerWidth), 0, label);
+  assert.equal(await page.locator('.cx-desk [style]').count(), 0);
+  if (process.env.TP_CROSSEX_SCREENSHOTS) {
+    await page.screenshot({ path: 'output/playwright/crossex-' + label + '.png', fullPage: true, caret: 'initial' });
+  }
+}
+
+async function tradingSite(t, leverage = { GATE: '25', BINANCE: '20', OKX: '12' }) {
+  const books = mockBooks();
+  const positions = { GATE: '0', BINANCE: '0', OKX: '0' };
+  const orders = [], changes = [];
+  const flags = { stale: false, skipHedge: false, accountOffline: false, available: '100000', initialMargin: '0', historyReads: 0 };
+  let service;
+  const site = await serve(t, h => {
+    service = openCrossEx({
+      dir: h.dir, assertWriter() {}, holdLocks: async () => ({ release() {} }),
+      market: { read: async (short, fresh) => {
+        const at = Date.now();
+        const applyFunding = q => {
+          const override = flags.funding?.[q.venue];
+          if (!override) return q;
+          return {
+            ...q,
+            ...(override.mark !== undefined ? { mark: override.mark } : {}),
+            ...(override.markAt !== undefined ? { markAt: override.markAt } : {}),
+            ...(override.funding !== undefined ? { funding: override.funding } : {}),
+            ...(override.nextFunding !== undefined ? { nextFunding: override.nextFunding } : {}),
+          };
+        };
+        const gate = applyFunding(quote('GATE', at));
+        gate.rule.supportRpi = flags.supportRpi === true;
+        if (fresh && flags.previewAsk) gate.ask = gate.asks[0][0] = flags.previewAsk;
+        const shortQ = applyFunding(quote(short, at - (flags.stale ? 8000 : 0)));
+        if (flags.adlSymbols) {
+          gate.symbol = 'GATE_FUTURE_KORU_USDT';
+          shortQ.symbol = short + '_FUTURE_KORU_USDT';
+        }
+        if (flags.wideSpread) { shortQ.ask = '10.5'; shortQ.asks = [['10.5', '100000']]; }
+        return { gate, short: shortQ };
+      }, ...(flags.readPair ? {} : {}), readPair: async (pair) => {
+        if (flags.readPair) return flags.readPair(pair);
+        const at = Date.now();
+        const mk = (leg, px) => ({
+          ...quote(leg.venue, at),
+          symbol: leg.symbol,
+          bid: px, ask: flags.wideSpread ? '10.5' : flags.wideSpread === false ? (Number(px) + 0.01).toFixed(2) : px, mark: px,
+          bids: [[px, '100000']], asks: [[flags.wideSpread ? '10.5' : flags.wideSpread === false ? (Number(px) + 0.01).toFixed(2) : px, '100000']],
+          rule: {
+            min: '0.1', step: '0.1', minNotional: '5', tick: '0.01', maxLimit: '100000', maxMarket: '40000',
+            defaultLeverage: '5', supportRpi: leg.venue === 'GATE', supportCross: leg.venue !== 'HYPERLIQUID',
+            tiers: [{ min: '0', max: '1000000', maintenance: '0.01', deduction: '0', leverage: leg.venue === 'GATE' ? '25' : '20' }],
+          },
+        });
+        return {
+          gate: mk(pair.legA, pair.legA.symbol.includes('EWY') ? '130' : '6.5'),
+          short: mk(pair.legB, pair.legB.symbol.includes('EWY') ? '130' : '6.5'),
+        };
+      } },
+      clientFactory: (_credentials, _fetch, guard, _uid, _sock, trackedSymbols) => ({
+        async adlRank(symbol) {
+          if (flags.adlRankError && symbol.startsWith('BINANCE')) throw new ReadFailure(flags.adlRankError);
+          if (flags.adlRankError) return null;
+          return { symbol, highest: symbol.startsWith('GATE'), exchange: '1', internal: '5' };
+        },
+        async adlOrders() { return flags.adlEvents ?? []; },
+        async adlDetail(id) { return (flags.adlEvents ?? []).find(e => e.id === id) ?? null; },
+        async adlAccount() {
+          return { account: await this.account(), positions: Object.fromEntries(['GATE', 'BINANCE'].map(v =>
+            [v + '_FUTURE_KORU_USDT', { identity: v, updated: Date.now() }])) };
+        },
+        async account() {
+          if (flags.accountOffline) throw new Error('offline');
+          const syms = trackedSymbols ? [...trackedSymbols()] : [];
+          const leverageBySymbol = Object.fromEntries(syms.map(s => [s, s.includes('GATE') ? leverage.GATE : s.includes('OKX') ? leverage.OKX : leverage.BINANCE]));
+          return { at: Date.now(), uid: '31415', available: flags.available, initialMargin: flags.initialMargin,
+            maintenanceMargin: flags.maintenanceMargin ?? '0', initialMarginRate: flags.initialMarginRate ?? '0',
+            maintenanceMarginRate: flags.maintenanceMarginRate ?? '0', equity: flags.equity ?? '100000',
+            positionVersion: flags.positionVersion, positionDetails: flags.positionDetails, positionsBySymbol: flags.positionsBySymbol,
+            leverage: { ...leverage }, leverageBySymbol, positions: { ...positions }, risks: {}, openOrders: flags.openOrders ?? [], openBlocked: flags.openBlocked ?? null };
+        },
+        async history() {
+          flags.historyReads++;
+          return { orders, trades: orders.filter(o => o.filled !== '0').map(o => ({ ...o, qty: o.filled, price: o.average ?? o.price })) };
+        },
+        ...(flags.historyPage ? { historyPage: flags.historyPage } : {}),
+        async setLeverage(venue, next) {
+          guard();
+          changes.push([venue, next]);
+          leverage[venue] = next;
+          flags.afterChange?.();
+        },
+        async place(intent) {
+          guard();
+          if (flags.rejectHedge && intent.venue !== 'GATE') throw new OrderRejected('交易所拒绝');
+          const id = String(orders.length + 1);
+          const filled = flags.skipHedge && intent.venue !== 'GATE' ? '0' :
+            intent.tif === 'IOC' && flags.iocFill ? flags.iocFill : intent.qty;
+          const execPrice = intent.price || (intent.side === 'SELL' ? '10.01' : '10.02');
+          positions[intent.venue] = String(Number(positions[intent.venue]) + Number(filled) * (intent.side === 'BUY' ? 1 : -1));
+          orders.push({ ...intent, id, filled, average: filled === '0' ? null : execPrice, at: Date.now(),
+            status: filled !== intent.qty ? 'CANCELLED' : 'FILLED', terminal: true });
+          return id;
+        },
+        async lookup(intent) { return orders.find(o => o.text === intent.text); },
+        async subscribe() { return () => {}; },
+        async cancel() { throw new Error('fixture orders immediately terminal'); },
+      }),
+    });
+    t.after(() => service.close());
+    return {
+      shell: () => ({ modules: { crossExKoru: true }, monitor: null }),
+      moduleHttp: registerModuleHttp([crossExModule(service, books, {
+        async read(symbols) { return { at: Date.now(), pools: flags.adlPools?.(symbols) ?? [] }; },
+        stop() {},
+      }).http]),
+      tradeRequests: { crossex: crossExTradeRequests(service) },
+    };
+  });
+  return { site, service, positions, orders, changes, flags, books };
+}
+
+async function adlSite(t, qty = '1000') {
+  const { site, service, orders, flags, positions } = await tradingSite(t);
+  flags.adlSymbols = true;
+  const send = (op, data, id) => service.command(op, { requestId: id, confirm: true, ...data }, 'adl');
+  await send('setup', {
+    credentials: { key: 'fixture-key', secret: 'fixture-secret' },
+    bindingVersion: (await service.state('BINANCE')).bindingVersion,
+  }, 'adl-setup');
+  const { previewId } = await service.preview({
+    action: 'open', short: 'BINANCE', qty, slice: '1000', intervalSec: 60,
+    spreadBps: '-30', slippageBps: '10', capital: '100000', gateLeverage: '25', shortLeverage: '20', feeBps: '7.5', dividend: '0',
+  }, 'adl');
+  await send('start', { previewId }, 'adl-start');
+  await service.tick();
+  flags.positionVersion = 'test-identity';
+  await service.pollAdl();
+  const browser = await launchBrowser();
+  t.after(async () => browser.close());
+  const page = await openPage(t, browser, site, viewport);
+  page.setDefaultTimeout(6500);
+  await page.goto(site.origin + '/#/crossex');
+  const panel = page.locator('.cx-adl');
+  const button = name => page.getByRole('button', { name, exact: true });
+  return { page, service, flags, orders, positions, panel, button };
+}
+
+export { quote, mockBooks, layout, tradingSite, adlSite };

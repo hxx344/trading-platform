@@ -3,14 +3,14 @@
 # Runs install.sh as an ordinary user in test mode (temporary directories, no system account, no systemctl):
 # first install without config, unchanged rerun, permission repair, a config the new program rejects, an upgrade,
 # the watchdog heartbeat's switches, and a deterministic package. The systemd start, health check and rollback run separately in test-platform-systemd.sh.
-# An optional part (1 to 8) runs only that group after the shared setup and first install, so CI can run the groups in
+# An optional part (1 to 9) runs only that group after the shared setup and first install, so CI can run the groups in
 # parallel: 1 packaging and arming the page helpers; 2 importing the oil and options accounts from the workbench and its
-# failure paths; 3 the watchdog heartbeat; 4 directories, environment projection and DEX venue accounts; 5 upgrade, key file
-# takeover, repair and DEX account rollback; 6 login password, read-token revocation and listen address; 7 importing
-# the monitor and the asset ledger; 8 MEV. With no argument all of them run in file order.
+# failure paths; 3 the watchdog heartbeat; 4 directories, environment projection and DEX venue accounts; 5 upgrade and key
+# file takeover; 6 login password, read-token revocation and listen address; 7 importing
+# the monitor and the asset ledger; 8 MEV; 9 repair and DEX account rollback. With no argument all of them run in file order.
 set -euo pipefail
 part=${1:-all}
-[[ $part =~ ^(all|[1-8])$ ]] || { printf '用法：%s [1-8]\n' "$0" >&2; exit 2; }
+[[ $part =~ ^(all|[1-9])$ ]] || { printf '用法：%s [1-9]\n' "$0" >&2; exit 2; }
 part_is() { [[ $part == all || $part == "$1" ]]; }
 root=$(cd "$(dirname "$0")/.." && pwd)
 tmp=$(mktemp -d)
@@ -114,7 +114,7 @@ check '发布文件含巡检与 MEV Worker 安装脚本，且与源码、校验�
 fi
 ci_sign_release "$tmp/a" "$base_tag"
 
-if part_is 1 || part_is 5 || part_is 6; then
+if part_is 1 || part_is 5 || part_is 6 || part_is 9; then
 # A second package with different contents, for the upgrade; part 1 derives the release without the update helper from it.
 copy_source_tree "$tmp/src-b" v9999.0.2
 printf '\n升级测试\n' >>"$tmp/src-b/README.md"
@@ -906,7 +906,7 @@ else
 fi
 fi
 
-if part_is 5; then
+if part_is 9; then
 # Run alone, this part makes the venue account file that part 4 saves for the rollback faults below.
 if [[ ! -f "$tmp/keys.set" ]]; then
   printf '%s\n\n%s\n' "$dex_account" "$dex_address" | prepare --package "$tmp/a" --set-dex-keys --dex-keys-stdin

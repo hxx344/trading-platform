@@ -74,7 +74,8 @@ test('CI 工作流静态防退化守卫：无注入、无默认重型触发、�
   assert.ok(planBlock, 'ci.yml 应包含 platform-plan 任务');
   assert.doesNotMatch(planBlock, /fetch-depth:\s*['"]?0['"]?/, 'platform-plan 不得无条件全历史检出');
   assert.match(planBlock, /scripts\/ci-signal-plan\.mjs/, 'platform-plan 应使用 scripts/ci-signal-plan.mjs');
-  assert.match(planBlock, /snapshot_artifact:/, 'platform-plan 须导出不可变分片耗时快照产物名');
+  assert.match(planBlock, /if: github\.run_attempt == 1\s+with:\s+name: ci-test-durations-snapshot\s/);
+  assert.doesNotMatch(planBlock, /overwrite: true/);
   // Cache path for ci-test-durations-v1- must match verbatim between ci.yml restore and ci-perf-guard.yml save.
   const ciDurPath = /path:\s*([^\r\n]+)\r?\n\s*key:\s*ci-test-durations-v1-/.exec(planBlock)?.[1]?.trim();
   const guardDurPaths = [...perfGuard.matchAll(/path:\s*([^\r\n]+)\r?\n\s*key:\s*ci-test-durations-v1-/g)].map(m => m[1].trim());
@@ -86,8 +87,12 @@ test('CI 工作流静态防退化守卫：无注入、无默认重型触发、�
   const browserBlock = /\n  web-browser:[\s\S]*?(?=\n  watch:)/.exec(ci)?.[0] ?? '';
   assert.ok(testBlock && browserBlock, 'ci.yml 应独立划分 test 与 web-browser 任务');
   assert.doesNotMatch(testBlock, /test:web-browser/, 'test 分片内不得串行运行浏览器测试');
-  assert.match(testBlock, /needs:\s*platform-plan/, 'test 须依赖 platform-plan 不可变耗时快照');
-  assert.match(browserBlock, /needs:\s*platform-plan/, 'web-browser 须依赖 platform-plan 不可变耗时快照');
+  assert.doesNotMatch(testBlock + browserBlock, /needs:/);
+  assert.match(testBlock, /build:web\s+- &snapshot[\s\S]*?gh run download "\$GITHUB_RUN_ID" -n ci-test-durations-snapshot[\s\S]*?exit 1\s+- run: npm test/);
+  assert.match(browserBlock, /build:web\s+- \*snapshot\s+- id: browser/);
+  for (const block of [testBlock, browserBlock]) {
+    assert.match(block, /TEST_DURATIONS_FILE: .*\/ci-cache\/test-durations-snapshot\.json/);
+  }
   assert.match(browserBlock, /--version \|\| rc=\$\?[\s\S]*?chrome-version\.status[\s\S]*?actions\/checkout[\s\S]*?test "\$\(cat "\$RUNNER_TEMP\/chrome-version\.status"\)" = 0[\s\S]*?npm run test:web-browser/,
     '预读异常必须在运行浏览器测试前阻断分片');
   assert.match(browserBlock, /NODE_COMPILE_CACHE: \$\{\{ runner\.temp \}\}\/node-compile-cache/);
@@ -102,7 +107,7 @@ test('CI 工作流静态防退化守卫：无注入、无默认重型触发、�
   // 4. Every install part and shard runs once. Count the simultaneous tag workflow too.
   const installBlock = /\n  install:[\s\S]*?(?=\n  platform-plan:)/.exec(ci)?.[0] ?? '';
   const groups: string[] = JSON.parse(/inputs\.install_full && '\["all"\]' \|\| '(\[.*?\])'/.exec(installBlock)?.[1] ?? '[]');
-  assert.deepEqual(groups.flatMap(g => g.split('+')).sort(), ['1', '2', '3', '4', '5', '6', '7', '8']);
+  assert.deepEqual(groups.flatMap(g => g.split('+')).sort(), ['1', '2', '3', '4', '5', '6', '7', '8', '9']);
   assert.ok(groups.every(g => g.split('+').length <= 2));
   assert.ok(groups.includes('6') && groups.includes('8'), '吊销沙箱和 MEV 各占一组');
   assert.doesNotMatch(ci, /(?:install|test)-xyz-lab\.sh/, '独立原型安装由自己的仓库验收');
@@ -118,20 +123,24 @@ test('CI 工作流静态防退化守卫：无注入、无默认重型触发、�
   const browserShards = shardCount(browserBlock);
   const watchBlock = /\n  watch:[\s\S]*?(?=\n  durations:)/.exec(ci)?.[0] ?? '';
   const watchSlots = (/scenario:\s*\[([^\]]+)\]/.exec(watchBlock)?.[1] ?? '').split(',').filter(s => s.trim()).length || 1;
-  assert.equal(testShards, 6);
-  assert.equal(browserShards, 3);
+  assert.equal(testShards, 5);
+  assert.equal(browserShards, 4);
   assert.equal(watchSlots, 2);
   const release = rootFile('.github/workflows/release.yml').split('\njobs:')[1];
   const releaseJobs = [...release.matchAll(/^  ([\w-]+):\s*$/gm)].map(m => m[1]);
   assert.deepEqual(releaseJobs, ['ci', 'build', 'sign', 'publish']);
   assert.match(release, /sign:\s+needs: \[ci, build\]/);
   assert.match(release, /publish:\s+needs: \[ci, build, sign\]/);
-  const wave1 = 1 /* check */ + 1 /* lint */ + 1 /* platform-plan */ + watchSlots + groups.length + 2 /* release */;
-  const wave2 = (wave1 - 1 /* platform-plan finished */) + testShards + browserShards;
-  assert.ok(wave1 <= 20 && wave2 <= 20, `常规 push 峰值并发超 20 槽：wave1=${wave1}, wave2=${wave2}`);
+  assert.match(ci, /  check:\s+needs: platform-plan/);
+  assert.doesNotMatch(ci, /\n  lint:/);
+  assert.match(watchBlock, /matrix\.scenario == 'fresh'[\s\S]*?shellcheck deploy\/\*\.sh &[\s\S]*?python3 -I -B deploy\/main-watch\/test_main_watch\.py \|\| rc=1\s+wait "\$lint" \|\| rc=1\s+exit "\$rc"/);
+  const peak = 1 /* plan then check */ + watchSlots + groups.length + testShards + browserShards + 2 /* release */;
+  assert.ok(peak <= 20, '常规 push 超出 20 槽');
+  assert.match(installBlock, /\$PARTS == 8 \]\]; then parts\+=\(backup\)[\s\S]*?bash deploy\/test-backup.sh .* &/);
+  assert.match(installBlock, /matrix.part == 'all'\s+run: bash deploy\/test-backup.sh/);
 
   // 5. Matrix names stay synchronized with shell scripts & test pattern lists share one source of truth.
-  assert.match(installScript, /\^\(all\|\[1-8\]\)\$/);
+  assert.match(installScript, /\^\(all\|\[1-9\]\)\$/);
   assert.match(watchScript, /\^\(all\|fresh\|upgrade\)\$/);
   const scenarios = (/const scenarios = \[([^\]]+)\];/.exec(ciSystemd)?.[1] ?? '').replace(/['"\s]/g, '').split(',');
   assert.equal(scenarios.length, 9);
@@ -265,6 +274,42 @@ test('本地源码检查要求五项真实通过，空理由跳过、待办、�
   });
 });
 
+test('CI 单测按快照长项先跑，隔离进程和独立执行器，失败退出并仅记录成功文件', async () => {
+  using dir = mkdtempDisposableSync(join(tmpdir(), 'tp-unit-order-'));
+  mkdirSync(join(dir.path, 'scripts'));
+  mkdirSync(join(dir.path, 'test'));
+  for (const name of ['test.ts', 'test-ordered.mjs', 'test-timing-reporter.mjs', 'test-stdout-guard.mjs']) {
+    copyFileSync(join(rootDir, 'scripts', name), join(dir.path, 'scripts', name));
+  }
+  const files = ['test/z.test.ts', 'test/a.test.ts', 'test/executor-modules.test.ts'];
+  writeFileSync(join(dir.path, 'scripts/test-durations.json'), JSON.stringify({ [files[0]]: 100, [files[1]]: 10 }));
+  for (const file of files) {
+    writeFileSync(join(dir.path, file), `
+      import test from 'node:test';
+      import { appendFileSync } from 'node:fs';
+      appendFileSync('order', '${file} ' + process.pid + '\\n');
+      test('${file}', () => {
+        if (!process.execArgv.some(a => a.includes('test-stdout-guard'))) throw new Error('no stdout guard');
+        if (process.env.TEST_EXPECT_FAILURE === '${file}') throw new Error('fixture failure');
+      });
+    `);
+  }
+  const timings = join(dir.path, 'times.json');
+  const execute = (fail: string, concurrency: string) => promisify(execFile)(process.execPath, ['scripts/test.ts'], {
+    cwd: dir.path,
+    env: { ...process.env, NODE_TEST_CONTEXT: undefined, TEST_SHARD: '1/1', TP_TEST_CONCURRENCY: concurrency,
+      TEST_DURATIONS_FILE: '', TEST_TIMINGS_OUT: timings, TEST_EXPECT_FAILURE: fail },
+  });
+  await execute('', '1');
+  const rows = readFileSync(join(dir.path, 'order'), 'utf8').trim().split('\n').map(s => s.split(' '));
+  assert.deepEqual(rows.map(r => r[0]), files);
+  assert.equal(new Set(rows.map(r => r[1])).size, 3);
+  for (const fail of files.slice(1)) {
+    await assert.rejects(execute(fail, '2'), { code: 1 });
+    assert.deepEqual(Object.keys(JSON.parse(readFileSync(timings, 'utf8'))), files.filter(f => f !== fail).sort());
+  }
+});
+
 test('浏览器运行器实际按耗时顺序启动独立进程，保留计时和失败退出码', async () => {
   using dir = mkdtempDisposableSync(join(tmpdir(), 'tp-browser-order-'));
   mkdirSync(join(dir.path, 'scripts'));
@@ -301,7 +346,7 @@ test('浏览器运行器实际按耗时顺序启动独立进程，保留计时�
   assert.ok(times[first] > 0 && times[second] > 0);
   await assert.rejects(execute(first), { code: 1, stdout: /fixture failure/ });
   assert.deepEqual(Object.keys(JSON.parse(readFileSync(timings, 'utf8'))), [second]);
-  // scripts/test.ts still loads the default export through Node's CLI.
+  // The default reporter also accepts Node's raw CLI event stream.
   const reporter = pathToFileURL(join(dir.path, 'scripts/test-timing-reporter.mjs')).href;
   const cli = await promisify(execFile)(process.execPath, ['--test', `--test-reporter=${reporter}`, first], {
     cwd: dir.path, env: { ...process.env, NODE_TEST_CONTEXT: undefined },
@@ -389,6 +434,7 @@ test('ci-perf-audit：预算判定、分片浏览器识别、连续恢复不刷�
   assert.equal(healthy.status, 'ok');
   assert.equal(healthy.findings.length, 0);
 
+  assert.equal(DEFAULT_BUDGETS.normalWallAlertSec, 70);
   const regressed = evaluateRunPerformance({
     run: { id: 101, event: 'push', head_branch: 'main', head_sha: 'b'.repeat(40), run_started_at: iso(0), updated_at: iso(95) },
     jobs: [
@@ -428,7 +474,7 @@ test('ci-perf-audit：预算判定、分片浏览器识别、连续恢复不刷�
   assert.equal(rerun.runAttempt, 2);
   assert.deepEqual(rerun.findings.map(f => f.code), []);
   assert.equal(rerun.topJobs.find(j => j.name === 'test (2)')?.queueSec, 6);
-  assert.equal(rerun.topJobs.find(j => j.name === 'test (1)')?.queueSec, 1);
+  assert.equal(rerun.topJobs.find(j => j.name === 'test (1)')?.queueSec, 11);
   assert.match(renderAuditMarkdown({ audit: rerun, runUrl: 'https://example/runs/102', staticDrift: null, streak: null }), /只重跑了部分任务/);
   // The same timestamps as a single attempt are a genuinely slow run and stay reported.
   const naive = evaluateRunPerformance({

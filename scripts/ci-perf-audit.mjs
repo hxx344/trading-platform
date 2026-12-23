@@ -11,7 +11,7 @@ export { UNIT_PATTERNS };
 
 export const DEFAULT_BUDGETS = Object.freeze({
   normalWallWarnSec: 60,
-  normalWallAlertSec: 75,
+  normalWallAlertSec: 70,
   baselineWarnPct: 25,
   baselineWarnMinDeltaSec: 12,
   baselineAlertPct: 40,
@@ -118,7 +118,7 @@ function simulateShardSkew(unitFiles, assignWeights, trueWeights, shardCount) {
   return min > 0 ? Number((max / min).toFixed(2)) : 1;
 }
 
-export function analyzeStaticDrift({ staticMap = {}, liveMap = {}, unitFiles = [], browserFiles = [], shardCount = 6, budgets = DEFAULT_BUDGETS }) {
+export function analyzeStaticDrift({ staticMap = {}, liveMap = {}, unitFiles = [], browserFiles = [], shardCount = 5, budgets = DEFAULT_BUDGETS }) {
   const staticClean = cleanDurationMap(staticMap);
   const liveClean = cleanDurationMap(liveMap);
   const allCurrent = new Set([...unitFiles, ...browserFiles]);
@@ -195,7 +195,7 @@ export function evaluateRunPerformance({ run, jobs, recentNormalWallSecs = [], s
 
   const jobStats = activeJobs.map(j => {
     const isDependent = j.name.startsWith('platform-systemd') || j.name.startsWith('signal-runtime')
-      || /^test \(\d+\)$/.test(j.name) || j.name === 'web-browser' || j.name.startsWith('web-browser (');
+      || j.name === 'check';
     const isHeavyDependent = j.name.startsWith('platform-systemd') || j.name.startsWith('signal-runtime');
     const carried = carriedOver(j);
     const attemptStartMs = carried ? firstAttemptStartMs : runStartMs;
@@ -225,7 +225,7 @@ export function evaluateRunPerformance({ run, jobs, recentNormalWallSecs = [], s
     } else if (wallSec > budgets.normalWallWarnSec) {
       pushFinding('warn', 'normal_wall', '常规 CI 总耗时', `${wallSec}s`, `<=${budgets.normalWallWarnSec}s`,
         `最慢任务：${jobStats[0]?.name ?? '-'}（${jobStats[0]?.durSec ?? 0}s）`,
-        '关注最慢任务是否持续逼近 75s 告警线');
+        '关注最慢任务是否持续逼近 70s 告警线');
     }
     if (baselineMedianSec !== null && baselineMedianSec > 0) {
       const deltaSec = wallSec - baselineMedianSec;
@@ -712,7 +712,7 @@ async function runMergeTimings(opts) {
   const unitFiles = discoverFiles(cwd, UNIT_PATTERNS);
   const browserFiles = discoverFiles(cwd, BROWSER_PATTERNS);
   const result = mergeTimingsEwma({ staticMap, liveMap, observations, existingFiles: [...unitFiles, ...browserFiles], alpha });
-  const drift = analyzeStaticDrift({ staticMap, liveMap: result.merged, unitFiles, browserFiles, shardCount: 6 });
+  const drift = analyzeStaticDrift({ staticMap, liveMap: result.merged, unitFiles, browserFiles, shardCount: 5 });
   mkdirSync(dirname(outPath), { recursive: true });
   writeFileSync(outPath, JSON.stringify(result.merged, null, 2) + '\n');
   if (opts['drift-out']) {
@@ -757,7 +757,7 @@ async function runAudit(opts) {
       liveMap,
       unitFiles: discoverFiles(cwd, UNIT_PATTERNS),
       browserFiles: discoverFiles(cwd, BROWSER_PATTERNS),
-      shardCount: 6,
+      shardCount: 5,
     });
   }
 

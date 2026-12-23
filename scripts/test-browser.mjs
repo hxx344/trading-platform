@@ -13,7 +13,6 @@ const defaultConcurrency = 2;
 
 // Fallback weights when browser test files are not yet recorded in test-durations.json or live CI snapshot.
 const DEFAULT_WEIGHTS = {
-  'web/browser/monitor-loading.test.mjs': 31_000,
   'web/browser/loading.test.mjs': 23_500,
   'web/browser/asset.test.mjs': 17_500,
   'web/browser/m50.test.mjs': 11_500,

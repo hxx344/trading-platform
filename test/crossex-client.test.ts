@@ -4,7 +4,7 @@ import { chmodSync, linkSync, mkdtempSync, rmSync, statSync, unlinkSync, writeFi
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
-import { AccountDataError, alreadyCaptured, CancelReplyError, classify, createClient, evidenceRows, isFatalOrderRejection, makerBase, OrderEvidence, OrderRejected, POST_ONLY_REJECTION, pushedOrder, ReadFailure, readVeto, TerminalOpenOrdersError } from '../src/crossex/client.ts';
+import { AccountDataError, adlTerminalSnapshot, alreadyCaptured, CancelReplyError, classify, createClient, evidenceRows, isFatalOrderRejection, makerBase, OrderEvidence, OrderRejected, POST_ONLY_REJECTION, pushedOrder, ReadFailure, readVeto, TerminalOpenOrdersError } from '../src/crossex/client.ts';
 import { executionReason } from '../src/crossex/open-retry.ts';
 import { readCredentials, saveCredentials, validateCredentials } from '../src/crossex/credentials.ts';
 import { capturePush, FULL_FILL_TIME_SKEW_MS, privateReads, rememberEvidence, validateReport, watchEvidence } from '../src/crossex/evidence.ts';
@@ -2922,28 +2922,89 @@ test('CrossEx ADL 极速客户端：adlOrders 按合约并发与二分分页、�
     assert.equal(calls.some(c => c.path === 'positions/leverage'), false);
     assert.equal(snap.account.openOrders.length, 1);
     assert.equal(snap.account.openOrders[0]!.id, '555');
-    // 终态挂单仍抛 TerminalOpenOrdersError 携带 openOrders 供上层 classifyOpenOrders 识别
+    // 终态挂单仍抛 TerminalOpenOrdersError，携带完整 openOrders 与同轮持仓快照供上层 L234 核验
     await assert.rejects(
       fixture({ open_orders: [terminalOpen], positions: [row] }, undefined, '19')
         .client.adlAccount!({ skipLeverage: true, allowStaleOpen: true }),
-      (e: unknown) => e instanceof TerminalOpenOrdersError && e.openOrders[0]?.id === '555',
+      (e: unknown) => e instanceof TerminalOpenOrdersError && e.openOrders[0]?.id === '555'
+        && Boolean(adlTerminalSnapshot(e)?.positions[gate]),
     );
-    // 截断挂单列表即使 allowStaleOpen=true 也必须 fail-closed
+    // 截断挂单列表（无论非终态还是终态滞留单）即使 allowStaleOpen=true 也必须 fail-closed
     await assert.rejects(
       fixture({ open_orders: Response.json([staleOpen], { headers: { 'x-pagination-total': '2' } }), positions: [row] }, undefined, '19')
         .client.adlAccount!({ skipLeverage: true, allowStaleOpen: true }),
       AccountDataError,
     );
+    await assert.rejects(
+      fixture({ open_orders: Response.json([terminalOpen], { headers: { 'x-pagination-total': '2' } }), positions: [row] }, undefined, '19')
+        .client.adlAccount!({ skipLeverage: true, allowStaleOpen: true }),
+      AccountDataError,
+    );
+    // 终态滞留单伴随非追踪合约外部挂单、截断持仓或外部非零仓位，必须立即 fail-closed（P0-1 / L234）
+    const foreignUntracked = { ...staleOpen, symbol: 'BYBIT_FUTURE_ETH_USDT', exchange_type: 'BYBIT', order_id: '556', text: 'ext-1', client_order_id: 'ext-1' };
+    await assert.rejects(
+      fixture({ open_orders: [terminalOpen, foreignUntracked], positions: [row] }, undefined, '19')
+        .client.adlAccount!({ skipLeverage: true, allowStaleOpen: true }),
+      AccountDataError,
+    );
+    await assert.rejects(
+      fixture({ open_orders: [terminalOpen], positions: Response.json([row], { headers: { 'x-pagination-total': '2' } }) }, undefined, '19')
+        .client.adlAccount!({ skipLeverage: true, allowStaleOpen: true }),
+      AccountDataError,
+    );
+    const foreignPos = { ...row, symbol: 'BYBIT_FUTURE_ETH_USDT', position_id: '999', position_qty: '3' };
+    await assert.rejects(
+      fixture({ open_orders: [terminalOpen], positions: [row, foreignPos] }, undefined, '19')
+        .client.adlAccount!({ skipLeverage: true, allowStaleOpen: true }),
+      AccountDataError,
+    );
   }
 
-  // 4) readAdlPair(pair, targetLeg, needBothMarks): 跳过 open_capacity/funding/非目标腿盘口，按需决定是否读对侧标记价
+  // 3b) adlOrders 半开区间 [from, to) 中点不漏单 & 24h 窗口末段 150 笔突发连环 ADL 数据引导拆分（P1-2 / L093）
+  {
+    const day = 86_400_000;
+    const wFrom = 1_797_500_000_000;
+    const wTo = wFrom + day;
+    const mid = Math.floor((wFrom + wTo) / 2);
+    // 150 条订单：1 条正好落在中点 mid，其余 149 条集中在末段 60 秒；服务端按半开区间 [from, to) 过滤
+    const burst = [
+      mkAdlRow('5000', gate, mid, 'SELL', { create_time: String(mid) }),
+      ...Array.from({ length: 149 }, (_, i) => {
+        const ts = wTo - 60_000 + i * 350;
+        return mkAdlRow(String(5001 + i), gate, ts, 'SELL', { create_time: String(ts) });
+      }),
+    ];
+    let requests = 0;
+    const halfOpenClient = createClient(creds, async input => {
+      const u = new URL(String(input));
+      requests++;
+      const f = Number(u.searchParams.get('from'));
+      const t = Number(u.searchParams.get('to'));
+      // 模拟半开区间 [f, t) 并按最新在前截断 100 条
+      const slice = burst
+        .filter(o => Number(o.create_time) >= f && Number(o.create_time) < t)
+        .sort((a, b) => Number(b.create_time) - Number(a.create_time));
+      return Response.json(slice.slice(0, 100));
+    }, undefined, '19');
+    const got = await halfOpenClient.adlOrders!(wFrom, wTo, [gate]);
+    assert.equal(got.length, 150);
+    assert.ok(got.some(o => o.id === '5000'), '半开区间下精确落在切点的订单不得丢失');
+    assert.ok(requests <= 7, `数据引导重叠拆分应在有限预算内完成，实际请求 ${requests} 次`);
+  }
+
+  // 4) readAdlPair(pair, targetLeg, needBothMarks): 跳过 open_capacity/funding/非目标腿盘口、与 readPair 共享 15s 规则缓存且不缓存失败（P2-5）
   {
     const seenUrls: string[] = [];
     const now = Date.now();
+    let failSymbolsOnce = true;
     const feed = createMarket(async input => {
       const url = String(input);
       seenUrls.push(url);
       if (url.includes('/crossex/rule/symbols')) {
+        if (failSymbolsOnce) {
+          failSymbolsOnce = false;
+          return new Response('bad gateway', { status: 502 });
+        }
         return Response.json([
           { symbol: gate, qty_step: '0.1', min_qty: '1', min_notional: '5', tick_size: '0.01', max_limit_size: '50000', max_market_size: '1000', default_leverage: '10' },
           { symbol: binance, qty_step: '0.1', min_qty: '1', min_notional: '5', tick_size: '0.01', max_limit_size: '50000', max_market_size: '1000', default_leverage: '10' },
@@ -2967,6 +3028,10 @@ test('CrossEx ADL 极速客户端：adlOrders 按合约并发与二分分页、�
       throw new Error('unexpected url: ' + url);
     });
     const pair = legacyKoruPair('BINANCE');
+    // 首次 symbols 502 失败不被缓存 500ms，立即重读直接成功
+    const failedFirst = await feed.readAdlPair!(pair, 'legB', false);
+    assert.ok(failedFirst.short.error);
+    seenUrls.length = 0;
     const single = await feed.readAdlPair!(pair, 'legB', false);
     assert.equal(single.short.bid, '10');
     assert.equal(single.short.ask, '10.01');
@@ -2980,6 +3045,8 @@ test('CrossEx ADL 极速客户端：adlOrders 按合约并发与二分分页、�
     assert.equal(both.gate.mark, '10');
     assert.equal(both.gate.bids.length, 0);
     assert.equal(seenUrls.some(u => u.includes('/contracts/KORU_USDT')), true);
+    // 第二次调用直接命中 15 秒规则缓存（与双腿 key 一致），不再重拉 symbols 与 risk_limits
+    assert.equal(seenUrls.some(u => u.includes('/crossex/rule/symbols') || u.includes('/crossex/rule/risk_limits')), false, seenUrls.join(','));
     assert.equal(seenUrls.some(u => u.includes('open_capacity') || u.includes('fundingInfo') || u.includes('order_book')), false);
   }
 });

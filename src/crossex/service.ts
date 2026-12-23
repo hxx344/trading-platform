@@ -2860,7 +2860,8 @@ export function openCrossEx({ dividendDesk, dir, assertWriter, now = Date.now, m
       let monitorTimer: ReturnType<typeof setTimeout> | undefined;
       let monitorActive = true;
       let polling = false;
-      const adlPollInterval = () => {
+      let wakePending = false;
+      const adlPollDelays = () => {
         const st = orderStream.status();
         const inc = book.state.adl?.incident;
         const hot = st === 'fallback'
@@ -2871,22 +2872,32 @@ export function openCrossEx({ dividendDesk, dir, assertWriter, now = Date.now, m
         if (book.state.binding && held?.uid === book.state.binding.uid) {
           try { backoff = client().readBackoff?.() ?? 0; } catch { /* ignore */ }
         }
-        return Math.max(base, backoff);
+        return { base, backoff };
       };
       const runMonitorCycle = () => {
         if (!monitorActive || ctx.stopped() || stopping || polling) return;
         polling = true;
+        wakePending = false;
+        const cycleStart = now();
         void pollAdl()
           .catch(() => { halted = true; wake(); })
           .finally(() => {
             polling = false;
-            scheduleMonitor();
+            const elapsed = Math.max(0, now() - cycleStart);
+            const { base, backoff } = adlPollDelays();
+            const delay = wakePending ? backoff : Math.max(100, Math.max(base - elapsed, backoff));
+            wakePending = false;
+            scheduleMonitor(delay);
           });
       };
       const scheduleMonitor = (delayOverride?: number) => {
         if (!monitorActive || ctx.stopped() || stopping) return;
         if (monitorTimer) { clearTimeout(monitorTimer); monitorTimer = undefined; }
-        const wait = delayOverride !== undefined ? Math.max(0, delayOverride) : adlPollInterval();
+        const fallbackWait = () => {
+          const { base, backoff } = adlPollDelays();
+          return Math.max(base, backoff);
+        };
+        const wait = delayOverride !== undefined ? Math.max(0, delayOverride) : fallbackWait();
         monitorTimer = setTimeout(() => {
           monitorTimer = undefined;
           runMonitorCycle();
@@ -2894,6 +2905,7 @@ export function openCrossEx({ dividendDesk, dir, assertWriter, now = Date.now, m
         monitorTimer.unref?.();
       };
       wakeAdlMonitor = () => {
+        if (polling) { wakePending = true; return; }
         let backoff = 0;
         if (book.state.binding && held?.uid === book.state.binding.uid) {
           try { backoff = client().readBackoff?.() ?? 0; } catch { /* ignore */ }

@@ -23,20 +23,22 @@ export function adlStream(
   let retryTimer: ReturnType<typeof setTimeout> | undefined;
   let bufferedText = '';
   let bufferedRows: Record<string, unknown>[] = [];
-  const waiters = new Map<string, Set<() => void>>();
+  let bufferedOverflow = false;
+  const waiters = new Map<string, Set<(gotPush: boolean) => void>>();
 
-  function wakeWaiters(text: string) {
+  function wakeWaiters(text: string, gotPush: boolean) {
     const set = waiters.get(text);
     if (!set) return;
     waiters.delete(text);
-    for (const fn of set) fn();
+    for (const fn of set) fn(gotPush);
   }
   function clearBuffer() {
     const oldText = bufferedText;
     bufferedText = '';
     bufferedRows = [];
-    if (oldText) wakeWaiters(oldText);
-    for (const key of [...waiters.keys()]) wakeWaiters(key);
+    bufferedOverflow = false;
+    if (oldText) wakeWaiters(oldText, false);
+    for (const key of [...waiters.keys()]) wakeWaiters(key, false);
   }
   function clearRetryTimer() {
     if (retryTimer) {
@@ -63,19 +65,25 @@ export function adlStream(
         typeof row.symbol !== 'string' || !symbols.includes(row.symbol)) return;
     const pending = rt.book.state.rebalance?.pending;
     if (!pending?.adlOrderId) return;
-    try { capturePush(rt.book, row, false); } catch { /* Evidence capture errors never break ADL monitoring. */ }
+    let captureFailed = false;
+    try { capturePush(rt.book, row, false); } catch { captureFailed = true; }
     const text = pending.intent.text;
     const rowMatches = row.text === text
-      || (row.text == null && row.client_order_id === text)
+      || ((row.text == null || row.text === '') && row.client_order_id === text)
       || (pending.orderId != null && row.order_id === pending.orderId);
     if (!rowMatches) return;
     if (bufferedText !== text) {
       bufferedText = text;
       bufferedRows = [];
+      bufferedOverflow = false;
     }
-    if (bufferedRows.length >= MAX_BUFFERED_PUSHES) bufferedRows.shift();
+    if (captureFailed) bufferedOverflow = true;
+    if (bufferedRows.length >= MAX_BUFFERED_PUSHES) {
+      bufferedRows.shift();
+      bufferedOverflow = true;
+    }
     bufferedRows.push(row);
-    wakeWaiters(text);
+    wakeWaiters(text, true);
   }
   function sync() {
     const key = scope();
@@ -84,7 +92,18 @@ export function adlStream(
       generation = key;
       retryAt = failures = 0;
     }
-    if (!key || session || rt.now() < retryAt) return;
+    if (!key || session) return;
+    const remaining = retryAt - rt.now();
+    if (remaining > 0) {
+      if (!retryTimer) {
+        retryTimer = setTimeout(() => {
+          retryTimer = undefined;
+          sync();
+        }, remaining);
+        retryTimer.unref?.();
+      }
+      return;
+    }
     clearRetryTimer();
     const current: Session = { key, controller: new AbortController() };
     session = current;
@@ -146,13 +165,15 @@ export function adlStream(
   const orderPush: NonNullable<Runtime['adlOrderPush']> = {
     live: () => status() === 'live',
     take(text: string) {
-      if (bufferedText !== text || !bufferedRows.length) return [];
+      if (bufferedText !== text || (!bufferedRows.length && !bufferedOverflow)) return { rows: [], overflow: false };
       const rows = bufferedRows;
+      const overflow = bufferedOverflow;
       bufferedRows = [];
-      return rows;
+      bufferedOverflow = false;
+      return { rows, overflow };
     },
     wait(text: string, ms: number) {
-      if (bufferedText === text && bufferedRows.length > 0) return Promise.resolve(true);
+      if (bufferedText === text && (bufferedRows.length > 0 || bufferedOverflow)) return Promise.resolve(true);
       if (ms <= 0 || status() !== 'live') return Promise.resolve(false);
       return new Promise<boolean>(resolve => {
         let settled = false;
@@ -167,7 +188,7 @@ export function adlStream(
           }
           resolve(gotPush);
         };
-        const onPush = () => done(true);
+        const onPush = (gotPush: boolean) => done(gotPush);
         let set = waiters.get(text);
         if (!set) { set = new Set(); waiters.set(text, set); }
         set.add(onPush);

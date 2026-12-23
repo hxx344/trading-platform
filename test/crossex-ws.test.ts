@@ -9655,7 +9655,68 @@ test('ADL 独立流 WS COMMON 满成零 REST 秒结、非满成回退 REST 复�
     assert.equal(f.rest.includes('GET orders/' + firstPartialId), true, f.rest.join(','));
   }
 
-  // 3) 独立 WS 断线后 250ms 毫秒级自动重连（无需等待旧版 3000ms），并保持 read-only 订阅
+  // 3) WS COMMON 对抗帧全部禁止直结，必须回退 REST lookup 核实（P0-2 / L212）：
+  //    a) 含 error/label 或 position_mode 污点帧；b) 未来时间戳帧；c) 先 FILLED 后 PARTIALLY_FILLED 倒退帧；
+  //    d) 双 FILLED 均价矛盾帧；e) 缓冲溢出 (>8 帧)；f) text='' 回落 client_order_id 正常满成秒结（P2-3）
+  for (const kind of ['dirty-label', 'future-time', 'regress-after-fill', 'avg-conflict', 'overflow', 'empty-text-ok'] as const) {
+    const f = await exchange(t, undefined, { pause: async ms => { if (ms > 0 && ms <= 300) await delay(ms); } });
+    await f.start({ qty: '10' });
+    await f.tick();
+    await f.service.pollAdl();
+    const st0 = await f.state();
+    await f.service.command('rebalance-config', { requestId: randomUUID(), confirm: true,
+      bindingVersion: st0.bindingVersion, revision: st0.revision,
+      config: { adl: true, pair: pairKey(st0.ownedPair!), positionVersion: st0.account!.positionVersion } }, 'session');
+    await delay(15);
+
+    const at = String(Date.now());
+    const adl = { ...f.orders[0]!, attribute: 'ADL', order_id: '8810', text: '', side: 'SELL', qty: '4',
+      executed_qty: '4', executed_avg_price: '9.99', state: 'FILLED', update_time: at, create_time: at };
+    f.orders.push(adl);
+    f.qty.GATE = '6';
+    let adlBatchId = '';
+    f.flags.onIoc = o => {
+      f.fill(o, o.qty);
+      adlBatchId = o.order_id;
+      const sock = f.adlSockets[0]!;
+      const pushRow = (payload: Record<string, unknown>) =>
+        sock.push({ channel: 'order', event: 'subscribe', payload });
+      if (kind === 'dirty-label') {
+        pushRow({ ...o, label: 'WS_WARN' });
+      } else if (kind === 'future-time') {
+        pushRow({ ...o, update_time: String(Date.now() + 5000) });
+      } else if (kind === 'regress-after-fill') {
+        const t0 = Number(o.update_time);
+        pushRow({ ...o, update_time: String(t0) });
+        pushRow({ ...o, state: 'PARTIALLY_FILLED', executed_qty: '2', update_time: String(t0 + 50) });
+      } else if (kind === 'avg-conflict') {
+        pushRow({ ...o, executed_avg_price: '10.00' });
+        pushRow({ ...o, executed_avg_price: '10.02' });
+      } else if (kind === 'overflow') {
+        for (let i = 0; i < 9; i++) {
+          pushRow({ ...o, state: 'OPEN', executed_qty: '0', executed_avg_price: '0', update_time: String(Number(o.update_time) - 10 + i) });
+        }
+        pushRow({ ...o });
+      } else {
+        // text='' 时通过 client_order_id 匹配并正常 WS 秒结
+        pushRow({ ...o, text: '', client_order_id: o.text });
+      }
+    };
+    f.push('order', adl);
+    await f.service.pollAdl();
+    const res = await f.tick();
+    assert.equal(res.adl?.incident?.status, 'done', kind + ': ' + JSON.stringify(res.adl));
+    assert.equal(res.adl?.incident?.reduced, '4', kind);
+    assert.ok(adlBatchId.length > 0, kind);
+    const usedRestLookup = f.rest.includes('GET orders/' + adlBatchId);
+    if (kind === 'empty-text-ok') {
+      assert.equal(usedRestLookup, false, 'text="" 回落 client_order_id 应支持 WS 满成秒结: ' + f.rest.join(','));
+    } else {
+      assert.equal(usedRestLookup, true, kind + ' 必须拒绝 WS 直结并回退 REST lookup: ' + f.rest.join(','));
+    }
+  }
+
+  // 4) 独立 WS 断线后 250ms 毫秒级自动重连（无需等待旧版 3000ms），并保持 read-only 订阅
   {
     const f = await exchange(t);
     await f.start({ qty: '10' });

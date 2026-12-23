@@ -104,6 +104,10 @@ export interface RebalancePending {
   filled: string;
   updatedAt: number;
   orderUpdateAt?: number;
+  orderRowAt?: number;
+  orderFill?: string;
+  orderAvg?: string | null;
+  orderRegressed?: boolean;
   evidenceSeen?: boolean;
   aliases?: Observation[];
   trades?: Record<string, Observation>;
@@ -490,7 +494,7 @@ export interface CrossExClient {
     owned: Record<LegacyVenue, string>;
     ownedBySymbol?: Record<string, string>;
     plan: Plan;
-  }, opts?: { skipLeverage?: boolean }): Promise<Account>;
+  }, opts?: { skipLeverage?: boolean; allowTerminalRisk?: boolean }): Promise<Account>;
   history(watch?: ReadWatch): Promise<{
     orders: Order[];
     trades: Trade[];

@@ -565,6 +565,8 @@ const makerBases = new WeakMap<Account, {
 }>();
 // Private source rows are keyed by the exact account object and never enter the public view.
 const positionRows = new WeakMap<Account, unknown[]>();
+const adlTerminalSnapshots = new WeakMap<TerminalOpenOrdersError, AdlSnapshot>();
+export const adlTerminalSnapshot = (error: TerminalOpenOrdersError) => adlTerminalSnapshots.get(error);
 export function adlPositions(account: Account, uid: string | undefined, tracked: readonly string[], allowStaleOpen = false) {
   const raw = positionRows.get(account);
   check(raw && !truncatedPositions.has(raw) && completeOpenOrderList(account.openOrders) && (allowStaleOpen || !account.openOrders.length));
@@ -626,7 +628,8 @@ function parseBalance(account: Row, uid?: string) {
 }
 
 function parseAccount(at: number, uid: string | undefined, account: unknown, positions: unknown,
-  open: unknown, leverage: unknown, trackedSet?: ReadonlySet<string>, requiredLevs?: ReadonlySet<string>, auditMaker = false, skipLeverage = false): Account {
+  open: unknown, leverage: unknown, trackedSet?: ReadonlySet<string>, requiredLevs?: ReadonlySet<string>,
+  auditMaker = false, skipLeverage = false, allowTerminalRisk = false): Account {
   checkAccount(isRecord(account), 'CrossEx accounts 响应格式无效');
   checkAccount(isRecord(leverage), 'CrossEx positions/leverage 响应格式无效');
   const { user, initial, maintenance, imRate, mmRate, openBlocked, equity, available } = parseBalance(account, uid);
@@ -671,7 +674,7 @@ function parseAccount(at: number, uid: string | undefined, account: unknown, pos
   // A split maker must retain vetoes even alongside a stale terminal.
   // Other paths only keep a snapshot for a lone zero-fill cancellation,
   // with uniqueness checked before readList filters unrelated contracts.
-  if (terminal && !auditMaker && (!Array.isArray(open) || open.length !== 1 || terminal.venue !== 'GATE' || terminal.tif !== 'POC' ||
+  if (terminal && !auditMaker && !allowTerminalRisk && (!Array.isArray(open) || open.length !== 1 || terminal.venue !== 'GATE' || terminal.tif !== 'POC' ||
       terminal.side !== 'BUY' || terminal.reduceOnly || terminal.status !== 'CANCELLED' || terminal.filled !== '0')) {
     throw new TerminalOpenOrdersError(user, result.openOrders);
   }
@@ -1867,10 +1870,22 @@ export function createClient(credentials: Credentials, fetchImpl: typeof fetch =
         if (isTruncated(list.length, reply.headers, HISTORY_LIMIT)) {
           if (wTo - wFrom >= 2 && budget.left >= 2) {
             budget.left -= 2;
-            const mid = Math.floor((wFrom + wTo) / 2);
+            const innerTs: number[] = [];
+            for (const row of list) {
+              if (!isRecord(row)) continue;
+              const ts = usable(() => timestamp(row.create_time));
+              if (ts !== undefined && ts > wFrom && ts < wTo) innerTs.push(ts);
+            }
+            let pivot = Math.floor((wFrom + wTo) / 2);
+            if (innerTs.length > 0) {
+              innerTs.sort((a, b) => a - b);
+              const candidate = innerTs[Math.floor(innerTs.length / 2)]!;
+              if (candidate > wFrom && candidate < wTo) pivot = candidate;
+            }
+            // Overlap at pivot so half-open [from, to) or second-rounded APIs never drop boundary orders (L093).
             const [left, right] = await Promise.all([
-              fetchRange(wFrom, mid, targetSym, budget),
-              fetchRange(mid + 1, wTo, targetSym, budget),
+              fetchRange(wFrom, pivot, targetSym, budget),
+              fetchRange(pivot, wTo, targetSym, budget),
             ]);
             return mergeOrders([left, right]);
           }
@@ -1907,9 +1922,25 @@ export function createClient(credentials: Credentials, fetchImpl: typeof fetch =
       return order;
     },
     async adlAccount(opts) {
-      const account = await this.account(undefined, undefined, opts?.skipLeverage ? { skipLeverage: true } : undefined);
-      const positions = adlPositions(account, uid, resolveTracked(), Boolean(opts?.allowStaleOpen));
-      return { account, positions };
+      const allowStale = Boolean(opts?.allowStaleOpen);
+      try {
+        const account = await this.account(undefined, undefined, {
+          ...(opts?.skipLeverage ? { skipLeverage: true } : {}),
+          ...(allowStale ? { allowTerminalRisk: true } : {}),
+        });
+        const positions = adlPositions(account, uid, resolveTracked(), allowStale);
+        return { account, positions };
+      } catch (error) {
+        if (allowStale && error instanceof TerminalOpenOrdersError) {
+          if (!completeOpenOrderList(error.openOrders) || !error.riskSnapshot) {
+            throw new AccountDataError('CrossEx 挂单列表不完整或含非追踪合约，无法核实滞留终态单');
+          }
+          // L234: Validate sibling positions from the exact same read before allowing stale-open retry.
+          const positions = adlPositions(error.riskSnapshot, uid ?? error.uid, resolveTracked(), true);
+          adlTerminalSnapshots.set(error, { account: error.riskSnapshot, positions });
+        }
+        throw error;
+      }
     },
     readBackoff: () => Math.max(0, (limitedUntil.get(key) ?? 0) - Date.now()),
     async account(watch, expected, opts) {
@@ -1917,6 +1948,7 @@ export function createClient(credentials: Credentials, fetchImpl: typeof fetch =
       const at = Date.now();
       const auditMaker = !!expected && splitKoruOpen(expected.plan) && usesKoruOpenRecovery(expected.plan);
       const skipLev = Boolean(opts?.skipLeverage && !expected);
+      const allowTerminalRisk = Boolean(opts?.allowTerminalRisk && !expected);
       const leverageSyms = resolveTracked();
       const requiredLevs = resolveRequired();
       const trackedSet = new Set(isWildcardTracked() ? ['*'] : leverageSyms);
@@ -2027,9 +2059,12 @@ export function createClient(credentials: Credentials, fetchImpl: typeof fetch =
       const [open, balance] = pair as unknown[];
       let account: Account;
       try {
-        account = parseAccount(at, uid ?? watch?.uid, balance, positions, open, leverage, trackedSet, requiredLevs, auditMaker, skipLev);
+        account = parseAccount(at, uid ?? watch?.uid, balance, positions, open, leverage, trackedSet, requiredLevs, auditMaker, skipLev, allowTerminalRisk);
       } catch (error) {
-        if (error instanceof TerminalOpenOrdersError && watch) capturedLists.set(error.openOrders, watch);
+        if (error instanceof TerminalOpenOrdersError) {
+          if (watch) capturedLists.set(error.openOrders, watch);
+          if (error.riskSnapshot && Array.isArray(positions)) positionRows.set(error.riskSnapshot, positions);
+        }
         throw error;
       }
       if (watch) capturedLists.set(account.openOrders, watch);

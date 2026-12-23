@@ -90,7 +90,7 @@ function merge(book: Book, slot: Slot, rows: readonly Observation[], readDelta =
     }
     if (!row.tradeId) {
       if (row.filled) floor = D.max(floor, row.filled);
-      if (slot !== 'rebalance' && row.at && Number.isSafeInteger(row.at) && row.filled !== undefined) {
+      if (row.at && Number.isSafeInteger(row.at) && row.filled !== undefined) {
         const fill = new D(row.filled);
         const avgs = (row.orderId ? activeRowAvgs?.get(row.orderId + '|' + row.at) : undefined)
           ?? (pendingId ? activeRowAvgs?.get(pendingId + '|' + row.at) : undefined)

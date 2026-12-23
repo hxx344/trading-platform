@@ -240,6 +240,8 @@ export function openLedger(dir: string, assertWriter: () => void, onBlock?: () =
     if (!p) return;
     return {
       pendingId: p.orderId, pendingFill: p.filled, pendingUpdate: p.orderUpdateAt ?? 0,
+      pendingOrderUpdate: p.orderRowAt ?? 0, pendingOrderFill: p.orderFill ?? '0',
+      pendingOrderAvg: p.orderAvg ?? null, pendingOrderRegressed: Boolean(p.orderRegressed),
       pendingPositive: p.positive, pendingConflict: p.conflict, pendingIdentityConflict: p.conflict,
       orderEvidence: !!p.evidenceSeen,
       pendingReads: p.reads, pendingTrades: p.trades ?? {}, pendingAliases: p.aliases,
@@ -254,6 +256,10 @@ export function openLedger(dir: string, assertWriter: () => void, onBlock?: () =
     p.orderId = next.pendingId;
     p.filled = next.pendingFill;
     p.orderUpdateAt = next.pendingUpdate;
+    p.orderRowAt = next.pendingOrderUpdate ?? 0;
+    p.orderFill = next.pendingOrderFill ?? '0';
+    p.orderAvg = next.pendingOrderAvg ?? null;
+    p.orderRegressed = Boolean(next.pendingOrderRegressed);
     p.positive = next.pendingPositive;
     p.conflict = next.pendingConflict;
     p.evidenceSeen = next.orderEvidence;

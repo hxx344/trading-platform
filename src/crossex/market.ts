@@ -426,22 +426,30 @@ function parseRule(targetSymbol: string, catalog: Result | null, tiers: Result |
 }
 
 export function marketLoader(fetchImpl: typeof fetch) {
-  const cache = new Map<string, { until: number; result: Promise<Result | null> }>();
+  const cache = new Map<string, { until: number; result: Promise<Result | null>; failed?: boolean }>();
 
-  function load(url: string, ttl: number, body?: unknown): Promise<Result | null> {
+  function load(url: string, ttl: number, body?: unknown, cacheFailure = true): Promise<Result | null> {
     if (ttl <= 0) return get(fetchImpl, url, body);
     const key = body ? url + JSON.stringify(body) : url;
     // 大型原生目录和整盘响应及时释放。并发请求保留在途合并。
     const now = Date.now();
     for (const [id, entry] of cache) if (entry.until <= now) cache.delete(id);
     const hit = cache.get(key);
-    if (hit) return hit.result;
-    const entry = { until: Infinity, result: get(fetchImpl, url, body) };
+    if (hit && (cacheFailure || !hit.failed)) return hit.result;
+    const entry: { until: number; result: Promise<Result | null>; failed?: boolean } = {
+      until: Infinity, result: get(fetchImpl, url, body),
+    };
     cache.set(key, entry);
     void entry.result.then(res => {
       const now = Date.now();
       const floor = Math.min(ttl, 500);
-      entry.until = res ? Math.max(now + floor, Math.min(now + ttl, res.at + ttl)) : now + floor;
+      if (res) {
+        entry.until = Math.max(now + floor, Math.min(now + ttl, res.at + ttl));
+      } else {
+        entry.failed = true;
+        entry.until = cacheFailure ? now + floor : 0;
+        if (!cacheFailure && cache.get(key) === entry) cache.delete(key);
+      }
     });
     return entry.result;
   }
@@ -707,10 +715,11 @@ export function createMarket(fetchImpl: typeof fetch = fetch): MarketFeed {
       const ruleTtl = 15_000;
       const target = targetLeg === 'legA' ? pair.legA : pair.legB;
       const other = targetLeg === 'legA' ? pair.legB : pair.legA;
-      const syms = ruleQuery(needBothMarks ? [pair.legA.symbol, pair.legB.symbol] : [target.symbol]);
-      const contracts = load(`${GATE}/crossex/rule/symbols?symbols=${syms}`, ruleTtl);
+      // 与 readPair 共用双腿排序 key，提高 15 秒规则缓存命中率，且对失败响应不缓存 500ms。
+      const syms = ruleQuery([pair.legA.symbol, pair.legB.symbol]);
+      const contracts = load(`${GATE}/crossex/rule/symbols?symbols=${syms}`, ruleTtl, undefined, false);
       const trading = isTradingVenue(target.venue) || (needBothMarks && isTradingVenue(other.venue));
-      const risks = trading ? load(`${GATE}/crossex/rule/risk_limits?symbols=${syms}`, ruleTtl) : Promise.resolve(null);
+      const risks = trading ? load(`${GATE}/crossex/rule/risk_limits?symbols=${syms}`, ruleTtl, undefined, false) : Promise.resolve(null);
       const isKorea = koreaPair(pair) || pair.id === 'exdiv';
       const emptyOther = (): Quote => ({
         venue: other.venue, symbol: other.symbol, quoteCoin: parseSymbolInfo(other.symbol)?.quote ?? 'USDT',

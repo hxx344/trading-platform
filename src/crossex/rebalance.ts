@@ -4,7 +4,7 @@ import { randomUUID } from 'node:crypto';
 import type Decimal from '../vendor/decimal.mjs';
 import { ContractError } from '../contracts.ts';
 import { nyseMarketCloseInfo } from '../market/nyse-calendar.ts';
-import { beforeRebalanceWindow, isFatalOrderRejection, makerBase, OrderEvidence, OrderRejected, pushedOrder } from './client.ts';
+import { beforeRebalanceWindow, cleanMakerReport, isFatalOrderRejection, makerBase, OrderEvidence, OrderRejected, pushedOrder } from './client.ts';
 import { FULL_FILL_TIME_SKEW_MS, rememberEvidence, watchEvidence } from './evidence.ts';
 import type { Runtime } from './execution.ts';
 import { currentMarks, fundingDeadline, koreaSession, koreaView } from './korea.ts';
@@ -861,7 +861,7 @@ function finalizePendingDraft(draft: Ledger, pending: RebalancePending, order: O
       adl.incident.status = 'review';
       adl.incident.stopReason = forbidden ? 'unsupported' : 'rejected';
       adl.incident.message = forbidden
-        ? '当前合约或账户禁止市价只减委托，已停批请人工核对'
+        ? '当前合约或账户禁止该只减委托，已停批请人工核对'
         : `第 ${batches} 批${orderLabel}被拒绝（${order.rejection ?? order.status}），已停批请人工核对`;
       delete adl.incident.phase;
       delete adl.incident.nextRetryAt;
@@ -872,6 +872,8 @@ function finalizePendingDraft(draft: Ledger, pending: RebalancePending, order: O
       delete adl.incident.stopReason;
       delete adl.incident.nextRetryAt;
       delete adl.incident.lastRetryReason;
+      const usedTier = pending.adlBatch?.tier ?? prevRec?.currentTier ?? 1;
+      const nextTier: 1 | 2 | 3 = full ? (usedTier === 3 ? 2 : 1) : usedTier;
       const rec = adl.recovery = {
         phase: 'waiting-lag' as const,
         totalRecoveries: prevRec?.totalRecoveries ?? 0,
@@ -881,6 +883,7 @@ function finalizePendingDraft(draft: Ledger, pending: RebalancePending, order: O
         staleOpenStreak: prevRec?.staleOpenStreak ?? 0,
         zeroFillStreak: prevRec?.zeroFillStreak ?? 0,
         partialStreak: prevRec?.partialStreak ?? 0,
+        currentTier: nextTier,
         restarts: prevRec?.restarts ?? 0,
         lastHeartbeatAt: now,
         postCheckRequired: true,
@@ -1029,33 +1032,84 @@ export async function resolvePendingRebalance(
     }
     return `已核清调仓委托 ${order.id}（成交 ${order.filled}）`;
   };
-  // L212: WS push may fast-settle ONLY a strictly verified exact full fill for an
-  // already-bound ADL order. Any partial, zero, cancel, reject or unbound push
-  // wakes REST lookup immediately instead of settling from WS.
+  // L212: WS push may fast-settle ONLY a strictly verified, protocol-clean exact full fill
+  // for an already-bound ADL order. Any dirty/out-of-window/regressed/contradictory/overflowed
+  // or non-full push wakes REST lookup immediately instead of settling from WS.
+  const WS_CLOCK_SKEW_MS = 1000;
   const inspectWsPush = (): Order | 'lookup' | null => {
     const push = runtime.adlOrderPush;
     if (!opts?.keepArmForAdl || !push) return null;
     const cur = current();
     if (!cur.adlOrderId || cur.conflict || !cur.orderId) return null;
-    const rows = push.take(cur.intent.text);
+    const { rows, overflow } = push.take(cur.intent.text);
+    if (overflow || cur.orderRegressed) return 'lookup';
     if (!rows.length) return null;
+    const tNow = now();
     let verifiedFull: Order | null = null;
-    let sawNonFullTerminal = false;
+    let sawUnsafe = false;
+    let maxNonTermAt = -Infinity;
+    let maxNonTermFilled = new D(0);
     for (const row of rows) {
       try {
         const parsed = pushedOrder(row, watch);
+        if (!cleanMakerReport(parsed) || parsed.id !== cur.orderId ||
+            parsed.at < cur.sentAt - WS_CLOCK_SKEW_MS || parsed.at > tNow + WS_CLOCK_SKEW_MS) {
+          sawUnsafe = true;
+          break;
+        }
         if (parsed.terminal) {
           if (parsed.status === 'FILLED' && new D(parsed.filled).eq(cur.intent.qty)) {
-            verifiedFull = parsed;
+            if (verifiedFull) {
+              const sameFull = verifiedFull.id === parsed.id && verifiedFull.at === parsed.at &&
+                verifiedFull.price === parsed.price && new D(verifiedFull.filled).eq(parsed.filled) &&
+                ((verifiedFull.average === null && parsed.average === null) ||
+                  (verifiedFull.average !== null && parsed.average !== null && new D(verifiedFull.average).eq(parsed.average)));
+              if (!sameFull) {
+                sawUnsafe = true;
+                break;
+              }
+            } else {
+              verifiedFull = parsed;
+            }
           } else {
-            sawNonFullTerminal = true;
+            sawUnsafe = true;
+            break;
+          }
+        } else {
+          if (verifiedFull) {
+            sawUnsafe = true;
+            break;
+          }
+          const fill = new D(parsed.filled);
+          if (maxNonTermAt > -Infinity && (
+            (parsed.at > maxNonTermAt && fill.lt(maxNonTermFilled)) ||
+            (parsed.at < maxNonTermAt && fill.gt(maxNonTermFilled))
+          )) {
+            sawUnsafe = true;
+            break;
+          }
+          if (parsed.at > maxNonTermAt || (parsed.at === maxNonTermAt && fill.gt(maxNonTermFilled))) {
+            maxNonTermAt = parsed.at;
+            maxNonTermFilled = fill;
           }
         }
       } catch {
-        sawNonFullTerminal = true;
+        sawUnsafe = true;
+        break;
       }
     }
-    if (sawNonFullTerminal) return 'lookup';
+    if (sawUnsafe) return 'lookup';
+    if (!verifiedFull) return null;
+    const latest = current();
+    if (latest.conflict || latest.orderRegressed || verifiedFull.at < maxNonTermAt ||
+        verifiedFull.at < (latest.orderUpdateAt ?? 0)) {
+      return 'lookup';
+    }
+    if (latest.orderRowAt === verifiedFull.at && latest.orderFill !== undefined &&
+        new D(latest.orderFill).eq(verifiedFull.filled) && latest.orderAvg != null &&
+        verifiedFull.average !== null && !new D(verifiedFull.average).eq(latest.orderAvg)) {
+      return 'lookup';
+    }
     return verifiedFull;
   };
   if (opts?.keepArmForAdl && runtime.adlOrderPush) {
@@ -1072,9 +1126,15 @@ export async function resolvePendingRebalance(
     const waitMs = ladder[i]!;
     if (waitMs > 0) {
       if (opts?.keepArmForAdl && runtime.adlOrderPush?.live()) {
-        await runtime.adlOrderPush.wait(initial.intent.text, waitMs);
-        const wsRes = inspectWsPush();
-        if (wsRes && wsRes !== 'lookup') return settleTerminal(wsRes);
+        const waitedFrom = now();
+        const gotPush = await runtime.adlOrderPush.wait(initial.intent.text, waitMs);
+        if (gotPush) {
+          const wsRes = inspectWsPush();
+          if (wsRes && wsRes !== 'lookup') return settleTerminal(wsRes);
+        } else if (!runtime.adlOrderPush.live()) {
+          const rem = waitMs - Math.max(0, now() - waitedFrom);
+          if (rem > 0) await pause(rem);
+        }
       } else {
         await pause(waitMs);
       }

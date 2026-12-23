@@ -798,7 +798,8 @@ export async function protectAdl(rt: Runtime, checkClose: (pair: PairConfig) => 
           !book.state.activePair || pairKey(book.state.activePair) !== arm.pair ||
           (koreaPair(book.state.activePair) && !!book.state.rebalance?.config.indexTarget !== arm.index) ||
           before.bindingVersion !== book.state.bindingVersion) throw conflict('ADL 授权已变化');
-      if (firstBatch && !postCheckRequired && now() - earliestAdlAt(book.state.adl) >= ADL_START_WINDOW_MS) {
+      if ((book.state.adl.batchesDone ?? 0) === 0 && !postCheckRequired &&
+          now() - earliestAdlAt(book.state.adl) >= ADL_START_WINDOW_MS) {
         throw new AdlStopError('timeout', 'ADL 事件已超出 ' + (ADL_START_WINDOW_MS / 1000) + ' 秒首单准入窗口，未发保护单，请人工处理');
       }
       if (now() - batchStartedAt >= ADL_MAX_TOTAL_MS || now() >= Math.min(absDeadline, adlAbsDeadline(book.state.adl))) {
@@ -908,13 +909,25 @@ export async function protectAdl(rt: Runtime, checkClose: (pair: PairConfig) => 
       if (held.abs().lt(extra) || added.some(o => o.symbol !== event.symbol || o.side !== event.side)) {
         throw new AdlStopError('conflict', '同侧新增 ADL 与归属不符，请人工核对');
       }
-      if (held.eq(accountPosFor(observed.account, event.symbol))) {
-        validatePositions(lower, observed, expected, checks, now(), fallback);
-      } else {
-        const next = structuredClone(expected);
-        setOwnedSymbol(next, event.symbol, held.plus(held.gt(0) ? extra.neg() : extra).toFixed());
-        validatePositions(lower, observed, next, [...checks, { symbol: event.symbol, at: maxEventAtOf(added) }], now());
+      // Each leg can lag independently. Only its exact pre-fill amount with
+      // an older update may wait. The other leg must still pass every check.
+      const next = structuredClone(expected);
+      const lagging = new Set<string>();
+      if (fallback) for (const { symbol, at } of checks) {
+        const pos = observed.positions[symbol];
+        const prior = ownedQtyFor(fallback, symbol);
+        if (pos && pos.updated < at && !new D(prior).eq(ownedQtyFor(expected, symbol))) {
+          setOwnedSymbol(next, symbol, prior);
+          lagging.add(symbol);
+        }
       }
+      const required = checks.filter(c => !lagging.has(c.symbol));
+      if (!lagging.has(event.symbol) && !held.eq(accountPosFor(observed.account, event.symbol))) {
+        setOwnedSymbol(next, event.symbol, held.plus(held.gt(0) ? extra.neg() : extra).toFixed());
+        required.push({ symbol: event.symbol, at: maxEventAtOf(added) });
+      }
+      validatePositions(lower, observed, next, required, now());
+      if (lagging.size) throw new PositionLag(observed.positions);
       book.update(s => {
         for (const key of Object.keys(arm.positions)) s.adl!.arm!.positions[key] = { ...observed.positions[key]! };
       });

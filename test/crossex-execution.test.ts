@@ -6097,11 +6097,13 @@ test('ADL 高韧性改造：瞬时抖动恢复、自适应缩批防碎、全批�
       adlAccountErrLeft: 0,
       staleLegA: false,
       staleLegALeft: 0,
+      hitUpdated: 0,
       lagLegBAt: 0,
       lagLegBLeft: 0,
       lagLegBPrevQty: null as string | null,
       lagLegBPrevTime: 0,
       lastSnapAt: 0,
+      delayBeforeGuard: 0,
       unknownOnce: false,
       unknownBatch: 0,
       detailHook: undefined as ((id: string) => Promise<void>) | undefined,
@@ -6162,7 +6164,7 @@ test('ADL 高韧性改造：瞬时抖动恢复、自适应缩批防碎、全批�
             };
           }
           const clone = structuredClone({ ...acct, at: nr.v });
-          let legAUpd = nr.v, legBUpd = nr.v;
+          let legAUpd = hooks.hitUpdated || nr.v, legBUpd = nr.v;
           if (hooks.staleLegA && hooks.staleLegALeft > 0) {
             hooks.staleLegALeft--;
             const priorEv = events[0];
@@ -6206,7 +6208,12 @@ test('ADL 高韧性改造：瞬时抖动恢复、自适应缩批防碎、全批�
           };
         },
         async place(intent) {
-          guard!();
+          if (hooks.delayBeforeGuard && intent.text.startsWith('cx-reb-adl-')) {
+            nr.v += hooks.delayBeforeGuard;
+            hooks.delayBeforeGuard = 0;
+            try { guard!(); }
+            catch { throw new OrderRejected('CrossEx 发送前检查未通过，请求未发出'); }
+          } else guard!();
           if (intent.text.startsWith('cx-reb-adl-')) {
             hooks.batchSent++;
             assert.equal(intent.orderType, 'MARKET');
@@ -6312,12 +6319,48 @@ test('ADL 高韧性改造：瞬时抖动恢复、自适应缩批防碎、全批�
     x.events.push(older);
     await x.poll();
     assert.equal((await x.read()).adl?.incident?.at, older.at);
-    if (restart) { x.nr.v += 101; x.restart(); }
+    if (restart) {
+      x.nr.v += 101;
+      x.restart();
+      const boot = (await x.read()).adl!;
+      assert.equal(boot.enabled, false);
+      assert.equal(boot.incident?.stopReason, 'timeout');
+      assert.match(boot.incident!.message, /重启后已超出 ADL 首单/);
+    }
     await x.tick();
     const s = await x.read();
     assert.equal(s.adl?.enabled, false);
     assert.equal(s.adl?.incident?.stopReason, 'timeout');
     assert.equal(x.hooks.batchSent, 0);
+  }
+  for (const maxMarket of ['10', '4', 'delayed']) {
+    const x = await mkResilient('post-over-window-' + maxMarket);
+    if (maxMarket === 'delayed') x.hooks.delayBeforeGuard = 100;
+    else x.q.maxMarket = maxMarket;
+    x.pushAdl('older', 3);
+    const older = x.events.pop()!;
+    x.nr.v += 88_300;
+    x.pushAdl('newer', 4);
+    await x.poll();
+    x.events.push(older);
+    await x.poll();
+    x.hooks.onBatch1Placed = () => { x.nr.v += 200; };
+    await x.tick();
+    const s = await x.drive();
+    if (maxMarket === 'delayed') {
+      assert.equal(x.hooks.delayBeforeGuard, 0);
+      assert.equal(x.nr.v - older.at, 90_000);
+      assert.equal(x.hooks.batchSent, 0);
+      assert.equal(s.rebalance?.pending, null);
+      assert.equal(s.adl?.incident?.stopReason, 'timeout');
+      assert.equal(s.adl?.enabled, false);
+      continue;
+    }
+    assert.equal(x.orders[2]!.at - older.at, 89_900);
+    assert.ok(x.nr.v - older.at >= 90_100);
+    assert.equal(s.adl?.incident?.status, 'done');
+    assert.deepEqual(x.orders.slice(2).map(o => o.qty), maxMarket === '10' ? ['7'] : ['4', '3']);
+    assert.deepEqual(s.owned, { GATE: '18', BINANCE: '-18', OKX: '0' });
   }
   {
     const x = await mkResilient('manual-stale');
@@ -6361,6 +6404,64 @@ test('ADL 高韧性改造：瞬时抖动恢复、自适应缩批防碎、全批�
       assert.equal(s.adl?.incident?.reduced, '7');
       assert.deepEqual(x.orders.slice(2).map(o => o.qty), phase === 'post' ? ['3', '4'] : ['7']);
       assert.deepEqual(s.owned, { GATE: '18', BINANCE: '-18', OKX: '0' });
+    }
+  }
+  for (const phase of ['stale', 'backward']) {
+    const x = await mkResilient('overlap-first-' + phase);
+    const beforeArm = x.nr.v - 1;
+    x.pushAdl('406', 3);
+    await x.poll();
+    x.hooks.snapshotHook = async () => {
+      x.hooks.snapshotHook = undefined;
+      x.pushAdl('407', 4);
+      await x.poll();
+      if (phase === 'stale') {
+        x.hooks.staleLegA = true;
+        x.hooks.staleLegALeft = 1;
+      } else {
+        x.hooks.hitUpdated = beforeArm;
+        x.acct.positions.GATE = '25';
+      }
+    };
+    await x.tick(500);
+    assert.equal(x.hooks.batchSent, 0);
+    const first = (await x.read()).adl!;
+    if (phase === 'stale') {
+      assert.equal(first.incident?.phase, 'waiting-lag');
+      assert.equal((await x.drive()).adl?.incident?.status, 'done');
+      assert.deepEqual(x.orders.slice(2).map(o => o.qty), ['7']);
+    } else {
+      assert.equal(first.incident?.status, 'review');
+      assert.equal(first.enabled, false);
+    }
+  }
+  for (const phase of ['lag', 'wrong-qty', 'fresh-old', 'stale-hit']) {
+    const x = await mkResilient('overlap-post-' + phase);
+    x.hooks.lagLegBAt = 1;
+    x.hooks.lagLegBLeft = 1;
+    x.pushAdl('411', 3);
+    await x.poll();
+    x.hooks.snapshotHook = async () => {
+      if (x.hooks.batchSent !== 1) return;
+      x.hooks.snapshotHook = undefined;
+      x.pushAdl('412', 4);
+      await x.poll();
+      if (phase === 'wrong-qty') x.hooks.lagLegBPrevQty = '-24';
+      if (phase === 'fresh-old') x.hooks.lagLegBPrevTime = x.nr.v;
+      if (phase === 'stale-hit') x.hooks.hitUpdated = x.nr.v - 1;
+    };
+    await x.tick(500);
+    const first = (await x.read()).adl!;
+    assert.deepEqual(x.orders.slice(2).map(o => o.qty), ['3']);
+    if (phase === 'lag') {
+      assert.equal(first.incident?.phase, 'waiting-lag');
+      const s = await x.drive();
+      assert.equal(s.adl?.incident?.status, 'done');
+      assert.deepEqual(x.orders.slice(2).map(o => o.qty), ['3', '4']);
+      assert.deepEqual(s.owned, { GATE: '18', BINANCE: '-18', OKX: '0' });
+    } else {
+      assert.equal(first.incident?.status, 'review', phase);
+      assert.equal(first.enabled, false);
     }
   }
   {

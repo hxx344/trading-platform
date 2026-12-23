@@ -1181,6 +1181,19 @@ test('同 UID 完整开平后导入，保留费用和历史，再开仓展示新
     assert.equal(reopened.job.status, 'completed');
     const rows = reopened.state.desk!.portfolio.rows.filter(r => r.venue === 'bitget');
     assert.ok(rows.length && rows.every(r => r.account === 'bitget-native'));
+    const closed = await execWithPreview(e, 'close', { fullClose: true }, { requestId: 'close-after' });
+    assert.equal(closed.job.status, 'completed');
+    const flat = store.getAccountPosition('bitget', uid)!;
+    await e.configureBitgetAccount({ source: 'dedicated', apiKey: 'bg-key-1', apiSecret: 'bg-secret-1',
+      passphrase: 'bg-passphrase-1' }, { requestId: 'back-to-dedicated' });
+    const restored = store.getAccountPosition('bitget', uid)!;
+    assert.deepEqual(restored, { ...flat, accountId: 'bitget-dedicated', accountSource: 'dedicated',
+      revision: flat.revision + 1, updatedAt: restored.updatedAt });
+    await e.refreshMarket({ force: true });
+    const again = await execWithPreview(e, 'open', { targetKoruUsd: 5000 }, { requestId: 'open-dedicated' });
+    assert.equal(again.job.status, 'completed');
+    const dedicatedRows = again.state.desk!.portfolio.rows.filter(r => r.venue === 'bitget');
+    assert.ok(dedicatedRows.length && dedicatedRows.every(r => r.account === 'bitget-dedicated'));
   } finally {
     e.close();
     store.close();

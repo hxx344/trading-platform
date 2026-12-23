@@ -517,6 +517,16 @@ export function openBitgetKoruStore(
         record.createdAt,
         record.updatedAt,
       );
+      // 单号从专户导入或切回专户时，只更新已核清空仓的展示归属，保留历次成交和费用。
+      if (record.venue === 'bitget' || record.venue === 'binance') {
+        const pos = getAccountPosition(record.venue, record.uid);
+        if (pos && (pos.accountId !== record.accountId || pos.accountSource !== record.kind)
+          && pos.status === 'flat' && !pos.reductionPending && !hasAnyOwnedQty(pos)
+          && !listUnresolvedOrdersByVenueUid(record.venue, record.uid).length) {
+          saveAccountPositionRow({ ...pos, accountId: record.accountId, accountSource: record.kind,
+            revision: pos.revision + 1, updatedAt: record.updatedAt });
+        }
+      }
       return record;
     };
 
@@ -703,11 +713,6 @@ export function openBitgetKoruStore(
           db.prepare('DELETE FROM pool_accounts WHERE account_id = ? AND venue = ?').run(replaceId, record.venue);
         }
         savePoolAccountRow(record);
-        const pos = getAccountPosition(record.venue, record.uid);
-        if (pos && (pos.accountId !== record.accountId || pos.accountSource !== record.kind)) {
-          saveAccountPositionRow({ ...pos, accountId: record.accountId, accountSource: record.kind,
-            revision: pos.revision + 1, updatedAt: record.updatedAt });
-        }
         saveTradeRequestRow(receipt);
       }),
       deletePoolAccount,

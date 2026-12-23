@@ -145,7 +145,8 @@ export interface BitgetKoruStore {
   listPoolAccounts(venue?: BitgetKoruVenue): BitgetKoruPoolAccountRecord[];
   getPoolAccount(accountId: string): BitgetKoruPoolAccountRecord | null;
   getPoolAccountByVenueUid(venue: BitgetKoruVenue, uid: string): BitgetKoruPoolAccountRecord | null;
-  upsertPoolAccount(record: BitgetKoruPoolAccountRecord, replaceId?: string): BitgetKoruPoolAccountRecord;
+  upsertPoolAccount(record: BitgetKoruPoolAccountRecord): BitgetKoruPoolAccountRecord;
+  acceptAccountImport(record: BitgetKoruPoolAccountRecord, replaceId: string | undefined, receipt: BitgetKoruTradeRequestRecord): void;
   deletePoolAccount(accountId: string): boolean;
   listAccountPositions(venue?: BitgetKoruVenue): BitgetKoruAccountPositionRecord[];
   getAccountPosition(venue: BitgetKoruVenue, uid: string): BitgetKoruAccountPositionRecord | null;
@@ -485,10 +486,7 @@ export function openBitgetKoruStore(
       return row ? (JSON.parse(row.json) as BitgetKoruPoolAccountRecord) : null;
     };
 
-    const upsertPoolAccount = (record: BitgetKoruPoolAccountRecord, replaceId?: string): BitgetKoruPoolAccountRecord => tx(() => {
-      if (replaceId && replaceId !== record.accountId) {
-        db.prepare('DELETE FROM pool_accounts WHERE account_id = ? AND venue = ?').run(replaceId, record.venue);
-      }
+    const savePoolAccountRow = (record: BitgetKoruPoolAccountRecord): BitgetKoruPoolAccountRecord => {
       db.prepare(`
         INSERT INTO pool_accounts(account_id, venue, kind, uid, main_uid, label, enabled, max_koru_shares, max_hynix_usd, pos_mode, json, created_at, updated_at)
         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
@@ -520,7 +518,7 @@ export function openBitgetKoruStore(
         record.updatedAt,
       );
       return record;
-    });
+    };
 
     const deletePoolAccount = (accountId: string): boolean => tx(() => {
       const res = db.prepare('DELETE FROM pool_accounts WHERE account_id = ?').run(accountId);
@@ -699,7 +697,19 @@ export function openBitgetKoruStore(
       listPoolAccounts,
       getPoolAccount,
       getPoolAccountByVenueUid,
-      upsertPoolAccount,
+      upsertPoolAccount: record => tx(() => savePoolAccountRow(record)),
+      acceptAccountImport: (record, replaceId, receipt) => tx(() => {
+        if (replaceId && replaceId !== record.accountId) {
+          db.prepare('DELETE FROM pool_accounts WHERE account_id = ? AND venue = ?').run(replaceId, record.venue);
+        }
+        savePoolAccountRow(record);
+        const pos = getAccountPosition(record.venue, record.uid);
+        if (pos && (pos.accountId !== record.accountId || pos.accountSource !== record.kind)) {
+          saveAccountPositionRow({ ...pos, accountId: record.accountId, accountSource: record.kind,
+            revision: pos.revision + 1, updatedAt: record.updatedAt });
+        }
+        saveTradeRequestRow(receipt);
+      }),
       deletePoolAccount,
       listAccountPositions,
       getAccountPosition,

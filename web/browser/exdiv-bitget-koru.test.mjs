@@ -7,7 +7,7 @@ import { test } from 'node:test';
 import { TRADE_REQUEST_STATUS_PATH, tradeRequestWritePath } from '../../src/trade-request.ts';
 import { computeDividendTermsHash } from '../../web/src/exdiv-arb/bitget-koru-form.ts';
 import { defaultExDivSettings } from '../../src/exdiv-arb/store.ts';
-import { hash, json, launchBrowser, mobile, nextRequest, openPage, serve, viewport } from './fixture.mjs';
+import { hash, hidden, json, launchBrowser, mobile, nextRequest, openPage, serve, viewport } from './fixture.mjs';
 
 function makeLegacyExDivState(now) {
   return {
@@ -559,6 +559,10 @@ test('Bitget 50× 四腿专页：真实 types.ts 契约、双视口、两步确�
         const body = route.request().postDataJSON();
         if (body.source !== 'dedicated') {
           imports.push(body);
+          if (Object.values(currentState.accounts[venue].ownedQtyBySymbol).some(q => Number(q) !== 0)) {
+            await json(route, { code: 'account_has_position_or_unresolved', message: '账户仍有持仓' }, 409);
+            return;
+          }
           const option = currentState.accounts.trading.find(a => a.venue === venue);
           option.bound = true;
           Object.assign(currentState.accounts[venue], { source: option.source, accountId: venue + '-' + option.source,
@@ -904,6 +908,29 @@ test('Bitget 50× 四腿专页：真实 types.ts 契约、双视口、两步确�
   await desktop.keyboard.press('Escape');
   await dialog.waitFor({ state: 'hidden' });
   assert.equal(imports.length, 0);
+  // 确认框仍指向旧 UID 时，恢复轮询已发现换号，不能按新账户提交。
+  await bg.getByRole('button', importButton).click();
+  await dialog.waitFor();
+  await hidden(desktop, true);
+  Object.assign(currentState.accounts.trading[0], { importId: 'new-bg', uidMasked: '7720…4455' });
+  await hidden(desktop, false);
+  await bg.getByText(/7720…4455/).waitFor();
+  await dialog.getByRole('button', { name: '确认替换' }).click();
+  await desktop.getByText(/账户信息已变化或过期/).waitFor();
+  assert.equal(imports.length, 0);
+  allowExpectedHttpErrors = true;
+  await bg.getByRole('button', importButton).click();
+  await dialog.getByRole('button', { name: '确认替换' }).click();
+  await desktop.getByText(/仍存在本模块持仓或未决单/).waitFor();
+  allowExpectedHttpErrors = false;
+  assert.equal(imports.length, 1);
+  assert.match(await bg.textContent(), /bg\*\*\*8821/);
+  for (const account of [currentState.accounts.bitget, currentState.accounts.binance]) {
+    account.ownedQtyBySymbol = { KORUUSDT: '0', SKHYNIXUSDT: '0', SKHYUSDT: '0' };
+  }
+  await refreshBtn.click();
+  await refreshReady.waitFor();
+  await desktop.getByTestId('bg-cred-bitget-secret').fill('draft-not-for-import');
   for (const card of [bg, bn]) {
     await card.getByRole('button', importButton).click();
     await dialog.getByRole('button', { name: '确认替换' }).click();
@@ -911,9 +938,11 @@ test('Bitget 50× 四腿专页：真实 types.ts 契约、双视口、两步确�
   }
   assert.equal(await desktop.getByTestId('bg-cred-bitget-secret').inputValue(), '');
   assert.deepEqual(imports.map(({ requestId, ...body }) => { assert.ok(requestId); return body; }), [
-    { source: 'native', importId: 'choose-bg' }, { source: 'oil', importId: 'choose-bn' },
+    { source: 'native', importId: 'new-bg' },
+    { source: 'native', importId: 'new-bg' }, { source: 'oil', importId: 'choose-bn' },
   ]);
-  assert.equal(await desktop.evaluate(() => JSON.stringify(sessionStorage).includes('choose-bg')), false);
+  assert.notEqual(imports[0].requestId, imports[1].requestId);
+  assert.equal(await desktop.evaluate(() => /choose-bg|new-bg|choose-bn/.test(JSON.stringify(sessionStorage))), false);
   currentState.accounts.trading = [];
 
   // === 390×844 手机端验收 ===

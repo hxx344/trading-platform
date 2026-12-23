@@ -1,5 +1,7 @@
 import assert from 'node:assert/strict';
 import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import fsPromises from 'node:fs/promises';
+import { syncBuiltinESMExports } from 'node:module';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
@@ -1103,6 +1105,114 @@ test('导入写入新绑定失败时原专户记录和凭据一并保留', async
       db.close();
     }
   }, { nativeBitget: { load: () => ({ uid: `engine-bg-${process.pid}`, apiKey: 'native-key', apiSecret: 'native-secret', passphrase: 'native-pass' }) } });
+});
+
+function nativeLoader(uid: string) {
+  return { load: () => ({ uid, apiKey: 'native-key', apiSecret: 'native-secret', passphrase: 'native-pass' }) };
+}
+
+test('账本锁停时禁止导入其他 UID，保留空仓专户的 L205 待核占用', async () => {
+  const dir = makeTempDir();
+  const h = createFakeBitgetKoruHarness();
+  const store = openBitgetKoruStore(dir, h.now);
+  const seed = await setupConfiguredEngine(dir, h, { store });
+  seed.close();
+  store.saveLedgerState({ ...store.getLedgerState(), ledgerBlocked: true, ledgerBlockedReason: '收尾写盘失败' });
+  const e = createBitgetKoruEngine({ dataDir: dir, store, fetch: h.fetch, now: h.now, nativeBitget: nativeLoader('bg-uid-20002') });
+  try {
+    const original = readFileSync(join(dir, EXDIV_BITGET_KORU_ACCOUNTS_FILE), 'utf8');
+    const claims = e.l205Claims();
+    assert.ok(claims.some(c => c.uid === h.venues.bitget.uid && !c.owning && c.attention));
+    h.venues.bitget.uid = 'bg-uid-20002';
+    const { importId, source } = e.stateView().accounts.trading[0];
+    await assert.rejects(e.configureBitgetAccount({ source, importId }, { requestId: 'blocked' }), { code: 'ledger_blocked' });
+    assert.deepEqual(e.l205Claims(), claims);
+    assert.equal(e.stateView().accounts.bitget.accountId, 'bitget-dedicated');
+    assert.equal(readFileSync(join(dir, EXDIV_BITGET_KORU_ACCOUNTS_FILE), 'utf8'), original);
+  } finally {
+    e.close();
+    store.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('导入回执插入失败时整笔回滚，补写快照失败仍按原号回读已受理绑定', async () => {
+  await withEngine(async (e, h, dir) => {
+    const db = new DatabaseSync(join(dir, 'exdiv-bitget-koru.sqlite'));
+    const ctx = { requestId: 'atomic-import', sessionId: 'session' };
+    const { importId, source } = e.stateView().accounts.trading[0];
+    const run = () => e.configureBitgetAccount({ importId, source }, ctx);
+    try {
+      db.exec(`CREATE TRIGGER fail_receipt BEFORE INSERT ON trade_requests WHEN new.state = 'accepted'
+        BEGIN SELECT RAISE(ABORT, 'reject receipt'); END;`);
+      await assert.rejects(run(), /reject receipt/);
+      assert.equal(e.stateView().accounts.bitget.accountId, 'bitget-dedicated');
+      assert.equal(e.stateView().accounts.bitget.configured, true);
+      assert.equal(await e.tradeRequest('bg-account-bitget', ctx.requestId, ctx.sessionId), null);
+      db.exec(`DROP TRIGGER fail_receipt;
+        CREATE TRIGGER fail_snapshot BEFORE UPDATE ON trade_requests BEGIN SELECT RAISE(ABORT, 'reject snapshot'); END;`);
+      await assert.rejects(run(), /reject snapshot/);
+      assert.equal((await e.tradeRequest('bg-account-bitget', ctx.requestId, ctx.sessionId))?.state, 'accepted');
+      assert.equal((await run()).accounts.bitget.accountId, 'bitget-native');
+      assert.equal(h.orders.length, 0);
+    } finally { db.close(); }
+  }, { nativeBitget: nativeLoader(`engine-bg-${process.pid}`) });
+});
+
+test('同 UID 完整开平后导入，保留费用和历史，再开仓展示新账户来源', async () => {
+  const dir = makeTempDir();
+  const h = createFakeBitgetKoruHarness();
+  const store = openBitgetKoruStore(dir, h.now);
+  const uid = h.venues.bitget.uid;
+  const e = await setupConfiguredEngine(dir, h, { store, nativeBitget: nativeLoader(uid) });
+  try {
+    await execWithPreview(e, 'open', { targetKoruUsd: 5000 }, { requestId: 'open-before' });
+    const close = await execWithPreview(e, 'close', { fullClose: true }, { requestId: 'close-before' });
+    assert.equal(close.job.status, 'completed');
+    const before = store.getAccountPosition('bitget', uid)!;
+    assert.equal(before.accountId, 'bitget-dedicated');
+    const { importId, source } = e.stateView().accounts.trading[0];
+    await e.configureBitgetAccount({ importId, source }, { requestId: 'switch-source' });
+    const after = store.getAccountPosition('bitget', uid)!;
+    assert.deepEqual(after, { ...before, accountId: 'bitget-native', accountSource: 'native',
+      revision: before.revision + 1, updatedAt: after.updatedAt });
+    await e.refreshMarket({ force: true });
+    const reopened = await execWithPreview(e, 'open', { targetKoruUsd: 5000 }, { requestId: 'open-after' });
+    assert.equal(reopened.job.status, 'completed');
+    const rows = reopened.state.desk!.portfolio.rows.filter(r => r.venue === 'bitget');
+    assert.ok(rows.length && rows.every(r => r.account === 'bitget-native'));
+  } finally {
+    e.close();
+    store.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('专户清理失败时保留已受理的导入，重启提示并可重新核验清理', async t => {
+  const dir = makeTempDir();
+  const h = createFakeBitgetKoruHarness();
+  const opts = { nativeBitget: nativeLoader(h.venues.bitget.uid) };
+  let e = await setupConfiguredEngine(dir, h, opts);
+  try {
+    const { importId, source } = e.stateView().accounts.trading[0];
+    const mock = t.mock.method(fsPromises, 'rename', async () => { throw new Error('模拟改名失败'); });
+    syncBuiltinESMExports();
+    try {
+      const result = await e.configureBitgetAccount({ importId, source }, { requestId: 'cleanup' });
+      assert.equal(result.accounts.trading[0].cleanupPending, true);
+    } finally { mock.mock.restore(); syncBuiltinESMExports(); }
+    e.close();
+    e = createBitgetKoruEngine({ dataDir: dir, fetch: h.fetch, now: h.now, ...opts });
+    assert.equal(e.stateView().accounts.bitget.accountId, 'bitget-native');
+    const option = e.stateView().accounts.trading[0];
+    assert.equal(option.cleanupPending, true);
+    const cleaned = await e.configureBitgetAccount({ source, importId: option.importId }, { requestId: 'retry-cleanup' });
+    assert.equal(cleaned.accounts.trading[0].cleanupPending, false);
+    assert.equal(JSON.parse(readFileSync(join(dir, EXDIV_BITGET_KORU_ACCOUNTS_FILE), 'utf8')).bitget, null);
+  } finally {
+    e.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
 });
 
 test('首次导入交易账户无需凭据文件，重启仍按来源解析，换 UID 不跟随', async () => {

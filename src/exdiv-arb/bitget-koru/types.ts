@@ -627,6 +627,7 @@ export interface TradingAccountOption {
   accountMode: BinanceAccountMode | 'cross';
   importId: string;
   bound: boolean;
+  cleanupPending?: boolean;
 }
 
 export interface BitgetKoruStateView {

@@ -632,9 +632,10 @@ export function createBitgetKoruEngine(options: BitgetKoruEngineOptions): Bitget
     const { accountId, uid, uidMasked, credentials, accountMode } = account;
     const slot = records.find(r => r.venue === venue && r.enabled) ?? records.find(r => r.venue === venue);
     const bound = slot?.accountId === accountId && slot.uid === uid && slot.accountMode === accountMode;
+    const cleanupPending = bound && !!accounts.getDedicated(venue);
     const importId = createHmac('sha256', importKey)
       .update(JSON.stringify([accountId, uid, credentials, accountMode, slot])).digest('base64url');
-    return { option: { venue, source, uidMasked, accountMode, importId, bound }, account };
+    return { option: { venue, source, uidMasked, accountMode, importId, bound, cleanupPending }, account };
   }
 
   function tradingOptions(records: BitgetKoruPoolAccountRecord[]): TradingAccountOption[] {
@@ -1230,6 +1231,8 @@ export function createBitgetKoruEngine(options: BitgetKoruEngineOptions): Bitget
           throw new BitgetKoruError(existing.rejectionCode === 'invalid_request' ? 400 : 409, 'request_id_rejected', '该请求编号已被权威拒单');
         }
       }
+      // 导入已提交，清理专户或补写视图前中断。按原号只回读，不得再按旧选择换号。
+      if (existing.referenceKind === 'account' && !existing.responseJson) return stateView() as T;
       if (existing.responseJson) {
         const result = JSON.parse(existing.responseJson);
         if (existing.referenceKind === 'job' && (result?.job?.status === 'running' || (result?.job && !result.state))) {
@@ -1475,25 +1478,34 @@ export function createBitgetKoruEngine(options: BitgetKoruEngineOptions): Bitget
     }
   }
 
-  function assertAccountReplaceable(rec: BitgetKoruPoolAccountRecord | null, newUid: string, newId: string, requireFlat = false): void {
+  function assertAccountFlat(venue: BitgetKoruVenue, uid: string): void {
+    const pos = store.getAccountPosition(venue, uid);
+    if ((pos && (pos.reductionPending || pos.status !== 'flat' || hasAnyOwnedQty(pos))) || store.listUnresolvedOrdersByVenueUid(venue, uid).length) {
+      throw new BitgetKoruError(409, 'account_has_position_or_unresolved', '账户仍有持仓、待核或未决委托，禁止替换');
+    }
+  }
+
+  function assertAccountReplaceable(rec: BitgetKoruPoolAccountRecord | null, newUid: string, newId: string): void {
     const other = store.getPoolAccount(newId);
     if (other && (other.accountId !== rec?.accountId || other.venue !== rec.venue
       || (newId.startsWith('okx-') && other.kind === 'dedicated'))) {
       throw new BitgetKoruError(409, 'duplicate_account_id', '账户编号已被其他账户占用');
     }
-    if (!rec || (!requireFlat && rec.uid === newUid && rec.accountId === newId)) return;
-    const pos = store.getAccountPosition(rec.venue, rec.uid);
-    if ((pos && (pos.reductionPending || pos.status !== 'flat' || hasAnyOwnedQty(pos))) || store.listUnresolvedOrdersByVenueUid(rec.venue, rec.uid).length) {
-      throw new BitgetKoruError(409, 'account_has_position_or_unresolved', '原账户仍有持仓、待核或未决委托，禁止替换');
-    }
+    if (!rec || (rec.uid === newUid && rec.accountId === newId)) return;
+    if (memoryLedgerBlocked) throw new BitgetKoruError(409, 'ledger_blocked', '账本已锁停，禁止替换账户');
+    assertAccountFlat(rec.venue, rec.uid);
   }
 
   async function importTradingAccount(
     venue: TradingAccountOption['venue'],
     source: TradingAccountOption['source'],
     input: Record<string, unknown>,
-    signal: AbortSignal,
+    context: BitgetKoruWriteContext | undefined,
+    requestId: string,
+    markDispatched: () => void,
   ): Promise<BitgetKoruStateView> {
+    if (memoryLedgerBlocked) throw new BitgetKoruError(409, 'ledger_blocked', '账本已锁停，禁止导入账户');
+    const signal = context?.signal ?? stopController.signal;
     const candidate = tradingAccount(venue, source, store.listPoolAccounts());
     if (!candidate) throw new BitgetKoruError(400, 'platform_account_missing', '交易账户不可用，请检查配置和账户模式');
     const changed = () => new BitgetKoruError(409, 'trading_account_changed', '交易账户或四腿绑定已变化，请刷新后重新选择');
@@ -1504,24 +1516,29 @@ export function createBitgetKoruEngine(options: BitgetKoruEngineOptions): Bitget
     if (verified.uid !== uid || verified.accountMode !== accountMode
       || tradingAccount(venue, source, store.listPoolAccounts())?.option.importId !== input.importId) throw changed();
     const existing = venue === 'bitget' ? getBitgetPoolRecord() : getBinancePoolRecord();
-    assertAccountReplaceable(existing, uid, accountId, true);
+    assertAccountReplaceable(existing, uid, accountId);
+    assertAccountFlat(venue, uid);
     const t = now();
+    const operation = venue === 'bitget' ? 'bg-account-bitget' : 'bg-account-binance';
     const label = typeof input.label === 'string' && input.label.trim() ? input.label.trim().slice(0, 60) : candidate.account.label;
-    store.upsertPoolAccount({
+    store.acceptAccountImport({
       venue, accountId, kind: source, uid, mainUid: verified.mainUid, label, enabled: true,
       accountMode, posMode: verified.posMode, maxKoruSharesOverride: null, maxHynixUsdOverride: null,
       warnings: verified.warnings, createdAt: t, updatedAt: t,
-    }, existing?.accountId);
-    if (existing?.kind === 'dedicated' && accounts.getDedicated(venue)) {
+    }, existing?.accountId, {
+      requestId, operation, subject: context?.sessionId?.trim() ?? '', payloadHash: hashPayload(operation, input),
+      state: 'accepted', rejectionCode: null, responseJson: '', referenceKind: 'account', referenceId: requestId, acceptedAt: t,
+    });
+    markDispatched();
+    remoteCache.delete(cacheKey(venue, uid));
+    if (accounts.getDedicated(venue)) {
       try {
         await accounts.saveDedicatedSingle(venue, null);
-      } catch (error) {
-        // 凭据文件未完成原子改名，恢复原绑定，避免失败后悄悄换号。
-        store.upsertPoolAccount(existing, accountId);
-        throw error;
+      } catch {
+        // 换绑和回执已经提交。旧密钥不再参与签名，页面根据文件实际内容提示重新清理。
+        notify('exdiv-arb-fault', `${venue} 交易账户已导入，原专用凭据清理失败，请检查文件权限后重新导入`);
       }
     }
-    remoteCache.delete(cacheKey(venue, uid));
     return stateView();
   }
 
@@ -1529,11 +1546,11 @@ export function createBitgetKoruEngine(options: BitgetKoruEngineOptions): Bitget
     input: Record<string, unknown>,
     context?: BitgetKoruWriteContext,
   ): Promise<BitgetKoruStateView> {
-    return runIdempotent('bg-account-bitget', input, context, async () => {
+    return runIdempotent('bg-account-bitget', input, context, async (requestId, markDispatched) => {
       assertNoActiveJob();
       const signal = context?.signal ?? stopController.signal;
       if (input.source === 'native') {
-        return importTradingAccount('bitget', input.source, input, signal);
+        return importTradingAccount('bitget', input.source, input, context, requestId, markDispatched);
       }
       const label = typeof input.label === 'string' && input.label.trim() ? input.label.trim().slice(0, 60) : 'Bitget 专用全仓账户';
       const existing = getBitgetPoolRecord();
@@ -1587,11 +1604,11 @@ export function createBitgetKoruEngine(options: BitgetKoruEngineOptions): Bitget
     input: Record<string, unknown>,
     context?: BitgetKoruWriteContext,
   ): Promise<BitgetKoruStateView> {
-    return runIdempotent('bg-account-binance', input, context, async () => {
+    return runIdempotent('bg-account-binance', input, context, async (requestId, markDispatched) => {
       assertNoActiveJob();
       const signal = context?.signal ?? stopController.signal;
       if (input.source === 'native' || input.source === 'oil') {
-        return importTradingAccount('binance', input.source, input, signal);
+        return importTradingAccount('binance', input.source, input, context, requestId, markDispatched);
       }
       const accountMode: BinanceAccountMode = input.accountMode === 'portfolio-margin' ? 'portfolio-margin' : 'standard';
       const label = typeof input.label === 'string' && input.label.trim() ? input.label.trim().slice(0, 60) : 'Binance 专用账户';

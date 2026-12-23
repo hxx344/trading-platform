@@ -911,11 +911,11 @@ export function useBitgetKoru(onExpired: () => void, enabled = true) {
   // 8. 账户凭据配置（内存 RequestIds，绝不将密钥写入 sessionStorage）
   const onImportAccount = async (option: TradingAccountOption) => {
     const { venue, importId } = option;
-    if (busyRef.current || pollBlocked || !state || option.bound || !importId) return;
+    if (busyRef.current || pollBlocked || !state || state.ledgerBlocked || state.activeJob || (option.bound && !option.cleanupPending) || !importId) return;
     const name = venue === 'bitget' ? 'Bitget' : 'Binance';
     const current = state.accounts[venue];
     const replacing = current.status !== 'missing';
-    const warning = replacing
+    const warning = option.cleanupPending ? '将重新核验当前绑定并清除上次未清除的原专用凭据。' : replacing
       ? `将替换四腿当前的 ${current.label}（UID ${current.uidMasked ?? '未知'}）${current.source === 'dedicated' ? '，并清除原专用凭据' : ''}。`
       : '';
     setBusySync(`import-${venue}`);
@@ -925,17 +925,21 @@ export function useBitgetKoru(onExpired: () => void, enabled = true) {
         { title: `从交易账户导入 ${name}`, confirmLabel: replacing ? '确认替换' : '确认导入', tone: replacing ? 'danger' : 'default' },
       );
       if (!ok || !isAlive()) return;
-      if (pollBlockedRef.current || !stateRef.current?.accounts.trading?.some(a => a.importId === importId && !a.bound)) {
+      const latest = stateRef.current;
+      if (pollBlockedRef.current || latest?.ledgerBlocked || latest?.activeJob
+        || !latest?.accounts.trading?.some(a => a.importId === importId && (!a.bound || a.cleanupPending))) {
         setBanner({ tone: 'warning', text: '账户信息已变化或过期，请核对后重新选择。' });
         return;
       }
       if (venue === 'bitget') clearBitgetSecrets();
       else clearBinanceSecrets();
       const payload = tradingImportPayload(option);
-      await credIdsRef.current.run(`bg-account-${venue}`, importId, requestId =>
-        writeTradeRequest(`${BASE}/accounts/${venue}`, { requestId, ...payload }, { timeoutMs: 25_000 }));
+      const result = await credIdsRef.current.run(`bg-account-${venue}`, importId, requestId =>
+        writeTradeRequest<BitgetKoruStateView>(`${BASE}/accounts/${venue}`, { requestId, ...payload }, { timeoutMs: 25_000 }));
       await refresh();
-      if (isAlive()) setBanner({ tone: 'success', text: `已核验并导入 ${name} 交易账户（UID ${option.uidMasked}）` });
+      if (isAlive()) setBanner(result.accounts.trading?.some(a => a.venue === venue && a.cleanupPending)
+        ? { tone: 'warning', text: `${name} 交易账户已导入，原专用凭据未清除。请检查文件权限后重新导入。` }
+        : { tone: 'success', text: `已核验并导入 ${name} 交易账户（UID ${option.uidMasked}）` });
     } catch (err) {
       handleError(err, `导入 ${name} 交易账户失败`);
     } finally {

@@ -55,14 +55,15 @@ function TradingAccountImport({ venue, state, vm }: {
       {options?.length ? options.map(option => (
         <div className="exdiv-form-actions" key={option.importId}>
           <span className="muted">{tradingAccountText(option)}</span>
-          {option.bound ? <span className="exdiv-pill ok">已导入</span> : (
+          {option.cleanupPending ? <span className="exdiv-pill warn">已导入，原专用凭据未清除</span> : null}
+          {option.bound && !option.cleanupPending ? <span className="exdiv-pill ok">已导入</span> : (
             <button
               type="button"
               className="button secondary exdiv-btn-sm"
-              disabled={vm.busy || vm.pollBlocked || !!state.activeJob}
+              disabled={vm.busy || vm.pollBlocked || !!state.activeJob || state.ledgerBlocked}
               onClick={() => void vm.onImportAccount(option)}
             >
-              从交易账户导入
+              {option.cleanupPending ? '重新导入并清除旧凭据' : '从交易账户导入'}
             </button>
           )}
         </div>

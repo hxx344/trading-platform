@@ -1161,3 +1161,63 @@ test('交接只读核验 503 明确拒绝原号，账户恢复后可以新号交
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('追价前锁内见外仓 30 股，首单被拒后即使立即 ADL 也只允许平 70 股', async () => {
+  await withEngine(async (e, h) => {
+    const params = { targetKoruUsd: 10_005, sliceUsd: 15_000 };
+    await execWithPreview(e, 'open', params, { requestId: 'seed' });
+    const short = h.venues.binance.positions!.find(p => p.symbol === KORU_SYMBOL)!;
+    const count = h.placedRequests.length;
+    h.behavior.placeMode = () => {
+      short.signedQty = '-130';
+      return 'post_only_reject';
+    };
+    const attempt = await execWithPreview(e, 'open', params, { requestId: 'chase' });
+    assert.match(attempt.job.message ?? '', /实仓与归属不一致/);
+    assert.equal(h.placedRequests.length, count + 1);
+    short.signedQty = '-100';
+    await e.refreshMarket({ force: true });
+    const close = await e.previewClose({ fullClose: true, accountId: 'binance-dedicated' });
+    assert.equal(close.ok, true, close.blockers.join(' '));
+    assert.equal(close.totalKoruShares, '70');
+  });
+});
+
+test('只减后暂时返回旧仓位须待核，重启双读收敛后不永久误扣外仓', async () => {
+  const dir = makeTempDir();
+  const h = createFakeBitgetKoruHarness();
+  const fetch = h.fetch;
+  let injectOld = false;
+  h.fetch = async (url, init) => {
+    const res = await fetch(url, init);
+    if (!injectOld || !String(url).includes('/positionRisk')) return res;
+    injectOld = false;
+    const rows = await res.json() as Array<Record<string, unknown>>;
+    rows.find(p => p.symbol === KORU_SYMBOL)!.positionAmt = '-100';
+    return Response.json(rows);
+  };
+  let e = await setupConfiguredEngine(dir, h);
+  try {
+    await execWithPreview(e, 'open', { targetKoruUsd: 10_005, sliceUsd: 15_000 }, { requestId: 'seed' });
+    h.behavior.onPlaceHook = (v, body) => {
+      if (v === 'binance' && body.symbol === KORU_SYMBOL) injectOld = true;
+    };
+    const attempt = await execWithPreview(e, 'close', { ratio: 0.3, sliceUsd: 5000 }, { requestId: 'partial-close' });
+    assert.equal(attempt.job.status, 'attention');
+    assert.equal(injectOld, false);
+    const params = { fullClose: true, accountId: 'binance-dedicated' };
+    assert.match((await e.previewClose(params)).blockers.join(' '), /实仓未收敛/);
+    e.close();
+    e = createBitgetKoruEngine({ dataDir: dir, fetch: h.fetch, now: h.now, handoffMinGapMs: 5 });
+    await e.refreshMarket({ force: true });
+    assert.equal((await e.previewClose(params)).ok, false);
+    const rec = await e.reconcile({}, { requestId: 'verify' });
+    assert.equal(rec.job.status, 'completed', rec.job.message ?? '');
+    const close = await e.previewClose(params);
+    assert.equal(close.ok, true, close.blockers.join(' '));
+    assert.equal(close.totalKoruShares, '70');
+  } finally {
+    e.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

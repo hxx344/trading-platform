@@ -315,18 +315,31 @@ export function createBitgetKoruEngine(options: BitgetKoruEngineOptions): Bitget
   }
 
   // 锁内只允许提高已知外仓下限。即便本次随后拒单，也不能丢失 ADL 前观察到的超额。
-  function preserveObservedExcess(rec: BitgetKoruPoolAccountRecord, positions: readonly RemotePositionInfo[]): boolean {
+  type LockedEvidence = { reductions: Map<string, string> };
+  function recordLockedPositions(
+    rec: BitgetKoruPoolAccountRecord,
+    positions: readonly RemotePositionInfo[],
+    evidence: LockedEvidence,
+  ): boolean {
     const pos = store.getAccountPosition(rec.venue, rec.uid);
     if (!pos || store.listUnresolvedOrdersByVenueUid(rec.venue, rec.uid).length) return false;
+    if (pos.reductionPending) return true;
     const key = cacheKey(rec.venue, rec.uid);
     const next = { ...emptyQtyBySymbol(), ...pos.knownPeerOwnedBySymbol, ...knownPeerOwned.get(key) };
     let changed = false;
     for (const sym of ALL_SYMBOLS) {
       const own = pos.ownedQtyBySymbol[sym];
-      if (isZero(own)) continue;
       const actual = sameSideRemoteQty(positions, rec.venue, sym);
       if (cmp(actual, add(own, next[sym])) <= 0) continue;
-      next[sym] = sub(actual, own);
+      const reduced = evidence.reductions.get(`${key}:${sym}`) ?? '0';
+      if (!isZero(reduced)) {
+        // 减前读数能解释的部分不能归为外仓。暂停本户，等待独立双读收敛。
+        pos.reductionPending = true;
+        pos.status = 'attention';
+        pos.attentionReason = '只减后实仓未收敛，请先按原号核对';
+      }
+      const maxOwn = add(own, reduced);
+      if (cmp(actual, add(maxOwn, next[sym])) > 0) next[sym] = sub(actual, maxOwn);
       changed = true;
     }
     if (changed) {
@@ -935,7 +948,11 @@ export function createBitgetKoruEngine(options: BitgetKoruEngineOptions): Bitget
     };
   }
 
-  async function refreshAccountRemote(rec: BitgetKoruPoolAccountRecord, signal: AbortSignal): Promise<boolean> {
+  async function refreshAccountRemote(
+    rec: BitgetKoruPoolAccountRecord,
+    signal: AbortSignal,
+    purpose: 'idle' | 'display' | LockedEvidence,
+  ): Promise<'ok' | 'unavailable' | 'changed'> {
     const epoch = refreshEpoch;
     const started = now();
     const resolved = resolvePoolRecord(rec);
@@ -950,19 +967,26 @@ export function createBitgetKoruEngine(options: BitgetKoruEngineOptions): Bitget
         error: accounts.revokedReason() ?? '凭据不可用',
         updatedAt: 0,
       });
-      return false;
+      return 'unavailable';
     }
     const client = clientOf(rec.venue);
     const mode: BinanceAccountMode | undefined = rec.venue === 'binance'
       ? (rec.accountMode === 'portfolio-margin' ? 'portfolio-margin' : 'standard')
       : undefined;
     try {
-      const [balance, positions, pending] = await Promise.all([
+      const [balanceRead, positionRead, pendingRead] = await Promise.allSettled([
         withPhaseSignal(settleTimeoutMs, s => client.readBalance(resolved.credentials, s, mode), [signal]),
         withPhaseSignal(settleTimeoutMs, s => client.readPositions(resolved.credentials, resolved.posMode, s, mode), [signal]),
         withPhaseSignal(settleTimeoutMs, s => client.readPendingOrders(resolved.credentials, s, mode), [signal]),
       ]);
-      if (epoch !== refreshEpoch) return false;
+      if (epoch !== refreshEpoch) return 'unavailable';
+      if (positionRead.status === 'rejected') throw positionRead.reason;
+      const positions = positionRead.value;
+      const changed = typeof purpose === 'object' && recordLockedPositions(rec, positions, purpose);
+      if (balanceRead.status === 'rejected') throw balanceRead.reason;
+      if (pendingRead.status === 'rejected') throw pendingRead.reason;
+      const balance = balanceRead.value;
+      const pending = pendingRead.value;
       remoteCache.set(key, {
         balance,
         positions,
@@ -971,12 +995,12 @@ export function createBitgetKoruEngine(options: BitgetKoruEngineOptions): Bitget
         error: null,
         updatedAt: started,
       });
-      if (activeJobId === null && !mutationPending) {
+      if (purpose === 'idle' && activeJobId === null && !mutationPending) {
         updateKnownPeerOwnedFromSnapshot(rec, positions);
       }
-      return true;
+      return changed ? 'changed' : 'ok';
     } catch (err) {
-      if (epoch !== refreshEpoch) return false;
+      if (epoch !== refreshEpoch) return 'unavailable';
       const prev = remoteCache.get(key);
       remoteCache.set(key, {
         balance: prev?.balance ?? null,
@@ -987,7 +1011,7 @@ export function createBitgetKoruEngine(options: BitgetKoruEngineOptions): Bitget
         // 报错严禁覆写 updatedAt，避免陈旧缓存伪装新鲜
         updatedAt: prev?.updatedAt ?? 0,
       });
-      return false;
+      return 'unavailable';
     }
   }
 
@@ -1016,7 +1040,7 @@ export function createBitgetKoruEngine(options: BitgetKoruEngineOptions): Bitget
     };
 
     const recs = store.listPoolAccounts().filter(r => r.enabled);
-    await Promise.all(recs.map(r => refreshAccountRemote(r, signal)));
+    await Promise.all(recs.map(r => refreshAccountRemote(r, signal, 'idle')));
     if (epoch !== refreshEpoch) return;
 
     // 若已配置 Bitget/Binance 凭据，尝试补拉私有杠杆档位
@@ -2128,6 +2152,7 @@ export function createBitgetKoruEngine(options: BitgetKoruEngineOptions): Bitget
     for (const rec of allRecs) {
       const pos = store.getAccountPosition(rec.venue, rec.uid);
       if (!pos || !hasAnyOwnedQty(pos)) continue;
+      if (pos.reductionPending) blockers.push(`${rec.accountId} 只减后实仓未收敛，须先核对`);
       const cache = remoteCache.get(cacheKey(rec.venue, rec.uid));
       // L205 fail-closed：缺失或读取失败时禁止生成只减发单计划，绝不跳过实仓封顶
       if (!cache || cache.error !== null) {
@@ -2269,6 +2294,7 @@ export function createBitgetKoruEngine(options: BitgetKoruEngineOptions): Bitget
           if (isZero(remaining)) break;
           const pos = store.getAccountPosition(rec.venue, rec.uid);
           if (!pos) continue;
+          if (pos.reductionPending) blockers.push(`${rec.accountId} 只减后实仓未收敛，须先核对`);
           const cache = remoteCache.get(cacheKey(rec.venue, rec.uid));
           if (!cache || cache.error !== null) {
             blockers.push(`${rec.venue}:${rec.accountId} 远端实仓缺失或报错，已 fail-closed 拒发减险修复（L205）`);
@@ -2532,16 +2558,13 @@ export function createBitgetKoruEngine(options: BitgetKoruEngineOptions): Bitget
         throw err;
       }
 
+      const evidence: LockedEvidence = { reductions: new Map() };
       // 等待 UID 锁期间可能发生停机、账户/仓位变化，锁内重新核验计划。
       try {
         if (stopped || stopController.signal.aborted) throw new BitgetKoruError(503, 'engine_stopping', '引擎已停止');
-        await Promise.all(lockedRecs.map(r => refreshAccountRemote(r, stopController.signal)));
-        let excess = false;
-        for (const rec of lockedRecs) {
-          const snapshot = remoteCache.get(cacheKey(rec.venue, rec.uid));
-          if (snapshot && !snapshot.error && preserveObservedExcess(rec, snapshot.positions)) excess = true;
-        }
-        if (excess) throw new BitgetKoruError(409, 'preview_stale', '远端实仓增加，已保留外仓下限，请重新预览');
+        const snapshots = await Promise.all(lockedRecs.map(r => refreshAccountRemote(r, stopController.signal, evidence)));
+        if (snapshots.includes('changed')) throw new BitgetKoruError(409, 'preview_stale', '远端实仓增加或减仓待核，已保留外仓下限，请核对');
+        if (snapshots.includes('unavailable')) throw new BitgetKoruError(409, 'precondition_failed', '锁内账户快照读取失败');
         if (admissionEpoch !== stopEpoch || stopped) throw new BitgetKoruError(409, 'precondition_failed', '任务在受理前已停止');
         assertPreviewMatchesExecution(action, input, paramsDigest);
         const latest = revalidatePreview(matched);
@@ -2716,7 +2739,7 @@ export function createBitgetKoruEngine(options: BitgetKoruEngineOptions): Bitget
               const positions = await withPhaseSignal(settleTimeoutMs, s =>
                 clientOf(rec.venue).readPositions(account.credentials, account.posMode, s, mode), [execSignal]);
               const pos = ensureAccountPosition(store, account, now());
-              if (preserveObservedExcess(rec, positions)) throw new Error('只减前发现新外仓，已保护其数量，请重新预览');
+              if (recordLockedPositions(rec, positions, evidence)) throw new Error('只减前发现新外仓，已保护其数量，请重新预览');
               const cap = computeL205SafeReduceCap(rec, pos, leg.symbol, positions);
               if (cmp(qty, cap) > 0) throw new Error(`${leg.symbol} 可减量已降至 ${cap}，请重新核对`);
             }
@@ -2740,6 +2763,10 @@ export function createBitgetKoruEngine(options: BitgetKoruEngineOptions): Bitget
             });
             if (!isZero(result.filledQty)) anyLegFilled = true;
             if (result.status === 'settled') {
+              if (leg.reduceOnly && !isZero(result.filledQty)) {
+                const key = `${cacheKey(rec.venue, rec.uid)}:${leg.symbol}`;
+                evidence.reductions.set(key, add(evidence.reductions.get(key) ?? '0', result.filledQty));
+              }
               remainingLegs = remainingLegs.filter(l => l !== leg);
               return result.filledQty;
             }
@@ -2758,7 +2785,9 @@ export function createBitgetKoruEngine(options: BitgetKoruEngineOptions): Bitget
 
         const verifyRemote = async (): Promise<void> => {
           const checks = await Promise.allSettled(lockedRecs.map(async rec => {
-            if (!await refreshAccountRemote(rec, execSignal)) throw new Error(`${rec.venue} 成交后未能核对实仓`);
+            const read = await refreshAccountRemote(rec, execSignal, evidence);
+            if (read === 'changed') throw new Error(`${rec.venue} 实仓与归属不一致，已停止续发并保留核验记录`);
+            if (read !== 'ok') throw new Error(`${rec.venue} 成交后未能核对实仓`);
             const key = cacheKey(rec.venue, rec.uid);
             const cache = remoteCache.get(key)!;
             const pos = store.getAccountPosition(rec.venue, rec.uid)!;
@@ -2772,6 +2801,7 @@ export function createBitgetKoruEngine(options: BitgetKoruEngineOptions): Bitget
             }
           }));
           for (const check of checks) if (check.status === 'rejected') throw check.reason;
+          evidence.reductions.clear();
         };
 
         try {
@@ -2873,7 +2903,7 @@ export function createBitgetKoruEngine(options: BitgetKoruEngineOptions): Bitget
           lockHandle.release();
           await releaseReservedQuotas();
           if (!stopped && !memoryLedgerBlocked) {
-            await Promise.all(targetRecs.map(r => refreshAccountRemote(r, stopController.signal).catch(() => undefined)));
+            await Promise.all(targetRecs.map(r => refreshAccountRemote(r, stopController.signal, 'display').catch(() => undefined)));
           }
         }
       };
@@ -3043,6 +3073,7 @@ export function createBitgetKoruEngine(options: BitgetKoruEngineOptions): Bitget
               }
             }
             pos.status = hasAnyOwnedQty(pos) ? 'open' : 'flat';
+            delete pos.reductionPending;
             pos.attentionReason = null;
             pos.revision += 1;
             pos.updatedAt = now();
@@ -3200,6 +3231,7 @@ export function createBitgetKoruEngine(options: BitgetKoruEngineOptions): Bitget
           }
           pos.revision += 1;
           pos.updatedAt = now();
+          delete pos.reductionPending;
           updates.push(pos);
         }
 
@@ -3217,7 +3249,7 @@ export function createBitgetKoruEngine(options: BitgetKoruEngineOptions): Bitget
           knownPeerOwned.set(key, pos.knownPeerOwnedBySymbol!);
           isolatedOkxUids.delete(key);
         }
-        await Promise.all(targets.map(r => refreshAccountRemote(r, signal)));
+        await Promise.all(targets.map(r => refreshAccountRemote(r, signal, 'display')));
         return { job: maskJobForView(job), state: stateView() };
       } catch (err) {
         job.status = 'failed';

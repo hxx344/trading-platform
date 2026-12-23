@@ -60,6 +60,8 @@ export interface BitgetKoruAccountPositionRecord {
   attentionReason: string | null;
   ownedQtyBySymbol: Record<BitgetKoruSymbol, string>;
   knownPeerOwnedBySymbol?: Record<BitgetKoruSymbol, string>;
+  /** 只减后实仓仍可能是减前读数，须经 L233 双读复核后才可再次减仓。 */
+  reductionPending?: boolean;
   avgPxBySymbol: Record<BitgetKoruSymbol, string | null>;
   realizedPnlUsd: number;
   feesUsd: number;

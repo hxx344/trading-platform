@@ -52,7 +52,7 @@ async function exchange(t: TestContext, commits?: number[], extraOptions?: Parti
   const flags = {
     login: 0, cancels: 0, writer: true, closing: false, lag: 0, missing: '', slow: false, trackRisk: '', gateTier: false, dropPong: false,
     badAck: '', noAck: '', throwAfter: '', restIoc: false, denied: '', delayedAck: 0,
-    onMaker: (o: Row) => fill(o, o.qty), onIoc: (o: Row) => fill(o, o.qty), onCancel: (o: Row) => cancel(o),
+    onMaker: (o: Row) => fill(o, o.qty), onIoc: ((o: Row) => fill(o, o.qty)) as (o: Row) => void | Promise<void>, onCancel: (o: Row) => cancel(o),
     asset: '100000', margin: '100000', equity: '100000', initial: '0', skipAsset: false, skipPosition: false, depth: '10000', skipPush: '', blocked: false, capacity: '', capacityFail: false, maxMarket: '1000',
     gateBid: '', gateAsk: '', shortBid: '', shortAsk: '', depthOffline: false,
   };
@@ -311,7 +311,7 @@ async function exchange(t: TestContext, commits?: number[], extraOptions?: Parti
     }
     if (path === 'orders' && method === 'POST') {
       const o = place(JSON.parse(String(init!.body)), false, performance.now());
-      if (o.time_in_force === 'IOC') flags.onIoc(o);
+      if (o.time_in_force === 'IOC') await flags.onIoc(o);
       else flags.onMaker(o);
       return json({ text: o.text, order_id: o.order_id });
     }
@@ -9781,11 +9781,13 @@ test('ADL 独立流 WS COMMON 满成零 REST 秒结、非满成回退 REST 复�
     assert.equal(lookups, lagCount + 1, kind + ' 必须经由第 ' + (lagCount + 1) + ' 次 REST lookup 核清，禁止被后续干净 WS 帧直结');
   }
 
-  // 3c) 跨断线重连不安全记忆与发单后断线门禁（R3 重对齐）：
-  //     a) 未消费污点/溢出帧后 WS 立即断线重连再推干净 FILLED 帧，不得绕过 REST 直结；
-  //     b) 发单后未收任何帧即静默断线重连，重连后推干净 FILLED 帧同样必须经 REST 核清；
-  //     c) 发单前发生过断线并完成重连，随后新发单正常满成仍可零 REST 秒结（无误伤）
-  for (const mode of ['disconnect-after-dirty', 'disconnect-no-frame', 'disconnect-before-send-ok'] as const) {
+  // 3c) 跨断线重连不安全记忆、发单后断线与建连时间 connectedAt 门禁（延迟 ACK 真实覆盖首 tick 首次 inspectWsPush）：
+  //     a) disconnect-after-dirty：未消费污点帧后立即断线，ACK 返回前完成重连并推干净 FILLED，首 tick 必走 REST；
+  //     b) disconnect-no-frame：发单后无帧静默断线，ACK 返回前重连并推干净 FILLED，首 tick 必走 REST；
+  //     c) backoff-send-then-reconnect：断线退避期内发单（lastLostAt < sentAt 且 unsafeTexts 为空），ACK 前完成重连并推干净 FILLED，
+  //        仅凭 connectedAt >= sentAt 门禁在首 tick 拒绝 WS 秒结并走 REST；
+  //     d) disconnect-before-send-ok：发单前完成断线重连后新发单正常满成仍可零 REST 秒结（无误伤）
+  for (const mode of ['disconnect-after-dirty', 'disconnect-no-frame', 'backoff-send-then-reconnect', 'disconnect-before-send-ok'] as const) {
     const f = await exchange(t, undefined, { pause: async ms => { if (ms > 0 && ms <= 300) await delay(ms); } });
     await f.start({ qty: '10' });
     await f.tick();
@@ -9808,8 +9810,7 @@ test('ADL 独立流 WS COMMON 满成零 REST 秒结、非满成回退 REST 复�
     f.orders.push(adl);
     f.qty.GATE = '6';
     let adlBatchId = '';
-    let lookups = 0;
-    f.flags.onIoc = o => {
+    f.flags.onIoc = async o => {
       f.fill(o, o.qty);
       adlBatchId = o.order_id;
       const sock = f.adlSockets.at(-1)!;
@@ -9817,38 +9818,40 @@ test('ADL 独立流 WS COMMON 满成零 REST 秒结、非满成回退 REST 复�
         sock.push({ channel: 'order', event: 'subscribe', payload: { ...o } });
         return;
       }
+      if (mode === 'backoff-send-then-reconnect') {
+        // 确认发单落盘 sentAt 时 WS 仍在断线退避期内（尚未建连），等待 250ms 重连完成后推干净 FILLED 帧再返回 ACK
+        assert.equal(f.adlSockets.length, 1, '发单时尚应在断线退避期内');
+        await delay(250);
+        assert.equal(f.adlSockets.length >= 2, true, 'ACK 返回前应已完成重连');
+        f.adlSockets.at(-1)!.push({ channel: 'order', event: 'subscribe', payload: { ...o, update_time: String(Number(o.update_time) + 5) } });
+        return;
+      }
       if (mode === 'disconnect-after-dirty') {
         sock.push({ channel: 'order', event: 'subscribe', payload: { ...o, state: 'OPEN', executed_qty: '0', executed_avg_price: '0', label: 'WS_WARN' } });
       }
-      // 在 inspectWsPush 消费前立即断线，验证 unsafeTexts 与 lastLostAt 均跨断线保留
+      // 在 POST orders 返回 ACK（首次进入 resolvePendingRebalance）前完成断线与 250ms 重连并推干净 FILLED 帧，
+      // 此时 initial.wsUnsafe === undefined 且 live() === true，直接命中 adl-stream 的 unsafeTexts/lastLostAt/connectedAt 门禁
       sock.close(1006);
-      f.hooks.lookupReply = current => {
-        if (current.order_id !== adlBatchId) return current;
-        lookups++;
-        if (lookups <= 4) {
-          return { ...current, state: 'OPEN', executed_qty: '0', executed_avg_price: '0' };
-        }
-        return current;
-      };
+      await delay(380);
+      assert.equal(f.adlSockets.length >= 2, true, mode + ' 在 ACK 返回前应完成 250ms 自动重连');
+      f.adlSockets.at(-1)!.push({ channel: 'order', event: 'subscribe', payload: { ...o, update_time: String(Number(o.update_time) + 5) } });
     };
     f.push('order', adl);
     await f.service.pollAdl();
-    let res = await f.tick();
-    if (mode === 'disconnect-before-send-ok') {
-      assert.equal(res.adl?.incident?.status, 'done', mode + ': ' + JSON.stringify(res.adl));
-      assert.equal(f.rest.includes('GET orders/' + adlBatchId), false, '发单前断线重连后新单应支持 WS 零 REST 秒结: ' + f.rest.join(','));
-      continue;
+    if (mode === 'backoff-send-then-reconnect') {
+      // 在首 tick 双读（约 160ms）前断线，确保 lastLostAt < sentAt < connectedAt
+      f.adlSockets[0]!.close(1006);
     }
-    // 等待 250ms 重连完成后，在新 socket 上推送看似干净的 WS FILLED 帧，次 tick 仍必须经第 5 次 REST 核清
-    await delay(400);
-    assert.equal(f.adlSockets.length >= 2, true, mode + ' 应完成 250ms 自动重连');
-    const filledRow = f.orders.find(x => x.order_id === adlBatchId)!;
-    f.adlSockets.at(-1)!.push({ channel: 'order', event: 'subscribe', payload: { ...filledRow, update_time: String(Number(filledRow.update_time) + 5) } });
-    await delay(10);
-    res = await f.tick();
+    const res = await f.tick();
     assert.equal(res.adl?.incident?.status, 'done', mode + ': ' + JSON.stringify(res.adl));
     assert.equal(res.adl?.incident?.reduced, '4', mode);
-    assert.equal(lookups, 5, mode + ' 断线重连后干净 WS FILLED 帧绝不得绕过 REST 直结');
+    assert.ok(adlBatchId.length > 0, mode);
+    const usedRestLookup = f.rest.includes('GET orders/' + adlBatchId);
+    if (mode === 'disconnect-before-send-ok') {
+      assert.equal(usedRestLookup, false, '发单前断线重连后新单应支持 WS 零 REST 秒结: ' + f.rest.join(','));
+    } else {
+      assert.equal(usedRestLookup, true, mode + ' 首 tick 必须拒绝重连后的干净 WS FILLED 帧并走 REST lookup: ' + f.rest.join(','));
+    }
   }
 
   // 4) 独立 WS 断线后 250ms 毫秒级自动重连（无需等待旧版 3000ms），并保持 read-only 订阅

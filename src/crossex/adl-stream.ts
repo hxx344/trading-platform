@@ -26,6 +26,7 @@ export function adlStream(
   let bufferedOverflow = false;
   let overflowNotified = false;
   let lastLostAt = 0;
+  let connectedAt = 0;
   const unsafeTexts = new Set<string>();
   const waiters = new Map<string, Set<(gotPush: boolean) => void>>();
 
@@ -69,6 +70,7 @@ export function adlStream(
     clearRetryTimer();
     const old = session;
     session = undefined;
+    connectedAt = 0;
     old?.controller.abort();
     old?.socket?.close();
     clearBuffer();
@@ -180,6 +182,7 @@ export function adlStream(
         return;
       }
       current.socket = socket;
+      connectedAt = rt.now();
       failures = 0;
     }
     void connect().catch(lost);
@@ -201,7 +204,9 @@ export function adlStream(
       }
     },
     take(text: string, sentAt?: number) {
-      if (sentAt !== undefined && lastLostAt > 0 && lastLostAt >= sentAt) markUnsafe(text);
+      if (sentAt !== undefined && ((lastLostAt > 0 && lastLostAt >= sentAt) || connectedAt === 0 || connectedAt >= sentAt)) {
+        markUnsafe(text);
+      }
       const stickyUnsafe = unsafeTexts.has(text);
       if (bufferedText !== text) {
         return { rows: [], overflow: stickyUnsafe };

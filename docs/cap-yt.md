@@ -271,6 +271,14 @@
   - 市场来源枚举与字段切换为 `'onchain' | 'rest' | 'onchain_rest'` 与 `discoveryComplete`，告警来源标签统一为 `Morpho REST`。
 - **回滚版本**：**`v0.328.2`**（基线提交 `5a4372a7`），无 SQLite schema、配置或实盘执行路径变更，可无损回滚。
 
+## Upbit 盘口与成交时间（2026-12-24，R2）
+
+健康卡用 KRW-CAP 盘口自身的 `timestamp` 和请求开始时间中较早者，最长有效 180 秒。采样失败后须有更新的盘口与采样时间才恢复。盘口时间缺失、异常、回退、过期或接口失败分别提示，保留原有限流和冷却。采集不依赖浏览器发起外网请求。
+
+KRW-CAP 与 KRW-USDT 两份行情按各自时间判定，取请求开始、行情时间与可用的最近成交时间（`trade_timestamp`）中较早者。成交行情陈旧时撤下相关价格、成交量及溢价，保留新鲜盘口。汇率陈旧时仍可查看韩元报价和 CAP 深度，不使用失效的美元折算和相关告警。参考价独立切换，服务端缓存和页面在相同的时效边界撤下旧值。字段口径见 Upbit [行情](https://docs.upbit.com/kr/reference/list-tickers)和[盘口](https://docs.upbit.com/kr/reference/list-orderbooks)。
+
+无配置与数据库迁移。回滚至 v0.370.0 后成交清淡时可能再次提示等待盘口采样。[验收与审查](reviews/2026-12-24-overview-upbit.md)
+
 ## CAP 主力充币进度、待充库存与 Upbit 盘面监控（2026-12-22，R2，回滚版本 `v0.352.5`）
 
 - **范围与入口**：在 `#/cap-yt` 新增第 5 个 URL 子路由 **`#/cap-yt/dump`**（「主力与盘面」），实时监控 `$CAP`（`0x99991c6AAbba5a096f24f250b73580F5179b9999`）主力集群向 Upbit 充币进度、链上待充库存、Bybit 滞留估算、Upbit 现货盘面微观结构（折溢价、买卖深度、24h 成交量）及 8 类（9 项阈值字段）飞书 Card 2.0 异动告警。纯只读监控与告警增量，零下单、零凭据改动、零 `cap-yt.sqlite` 表结构迁移、零 `install.sh` / systemd 改动。

@@ -743,13 +743,13 @@ test('R3 recheck: configRevision 失效旧预览、reserveL205QuotaGroup 单组�
 });
 
 async function withEngine(
-  run: (engine: Awaited<ReturnType<typeof setupConfiguredEngine>>, h: ReturnType<typeof createFakeBitgetKoruHarness>) => Promise<void>,
+  run: (engine: Awaited<ReturnType<typeof setupConfiguredEngine>>, h: ReturnType<typeof createFakeBitgetKoruHarness>, dir: string) => Promise<void>,
   opts: Record<string, unknown> = {},
 ) {
   const dir = makeTempDir();
   const h = createFakeBitgetKoruHarness();
   const engine = await setupConfiguredEngine(dir, h, opts);
-  try { await run(engine, h); } finally {
+  try { await run(engine, h, dir); } finally {
     engine.close();
     rmSync(dir, { recursive: true, force: true });
   }
@@ -1045,7 +1045,7 @@ test('追价重读费率、余额和合约规则，任一恶化都不发第二�
 });
 
 test('锁内观察到新增同向仓位时拒绝旧平仓，刷新后 ADL 仍保留新增外仓', async () => {
-  await withEngine(async (e, h) => {
+  await withEngine(async (e, h, dir) => {
     await execWithPreview(e, 'open', { targetKoruUsd: 10_005, sliceUsd: 15_000 }, { requestId: 'open' });
     const params = { fullClose: true, accountId: 'binance-dedicated' };
     const pre = await e.previewClose(params);
@@ -1055,7 +1055,12 @@ test('锁内观察到新增同向仓位时拒绝旧平仓，刷新后 ADL 仍保
     await assert.rejects(() => e.executeClose({ ...params, previewId: pre.previewId, requestDigest: pre.requestDigest },
       { requestId: 'stale-reduce' }), /远端实仓/);
     assert.equal(h.placedRequests.length, count);
-    await e.refreshMarket({ force: true });
+    const db = new DatabaseSync(join(dir, 'exdiv-bitget-koru.sqlite'), { readOnly: true });
+    try {
+      const saved = db.prepare("SELECT json FROM account_positions WHERE venue = 'binance'").get();
+      assert.equal(JSON.parse(String(saved?.json)).knownPeerOwnedBySymbol[KORU_SYMBOL], '30');
+    } finally { db.close(); }
+    // 拒单后、任何额外刷新之前发生 ADL。锁内看到的 30 股外仓必须已保存。
     row.signedQty = '-100';
     await e.refreshMarket({ force: true });
     assert.equal((await e.previewClose(params)).totalKoruShares, '70');
@@ -1108,4 +1113,51 @@ test('切换对手所后按实际持仓户只减，旧版 OKX 占用仅禁止新
     assert.equal(done.state.exposure.balanced, true);
     assert.equal(h.orders.filter(o => o.venue === 'okx').length, 0);
   }, { legacyOkxBlocker: '旧版隔离' });
+});
+
+test('首腿部成 20 股后对手追价只按实际配套量复核余额和护盾', async () => {
+  for (const ratio of [0, 1.5]) {
+    await withEngine(async (e, h) => {
+      await e.saveConfig({ hynixRatio: ratio }, { requestId: 'set-ratio' });
+      h.behavior.placeMode = (_v, _b, n) => {
+        if (n === 1) return { fillQty: '20' };
+        if (n === 2) {
+          h.venues.binance.availableUsd = ratio === 0 ? 100 : 180;
+          return 'post_only_reject';
+        }
+        return 'fill';
+      };
+      const res = await execWithPreview(e, 'open', { targetKoruUsd: 5000 }, { requestId: 'partial-retry' });
+      assert.equal(res.job.status, 'completed', res.job.message ?? '');
+      assert.equal(res.state.exposure.koruCounterShortShares, '20');
+      assert.equal(res.state.exposure.balanced, true);
+      assert.equal(h.placedRequests.length, ratio === 0 ? 3 : 7);
+      assert.ok(h.orders.filter(o => o.symbol !== KORU_SYMBOL).every(o => Math.abs(Number(o.qty) * Number(o.price) - 1500) < 3));
+    });
+  }
+});
+
+test('交接只读核验 503 明确拒绝原号，账户恢复后可以新号交接', async () => {
+  const dir = makeTempDir();
+  const h = createFakeBitgetKoruHarness();
+  const fetch = h.fetch;
+  let outage = false;
+  h.fetch = (url, init) => outage && String(url).includes('/positionRisk')
+    ? Promise.resolve(new Response('unavailable', { status: 503 })) : fetch(url, init);
+  const e = await setupConfiguredEngine(dir, h);
+  try {
+    const sessionId = 'owner';
+    const params = { mode: 'flat_confirm', accountId: 'binance-dedicated' };
+    outage = true;
+    await assert.rejects(() => e.handoff(params, { requestId: 'failed-read', sessionId }), /未变更归属/);
+    assert.equal((await e.tradeRequest('bg-handoff', 'failed-read', sessionId))?.state, 'rejected');
+    outage = false;
+    const accepted = await e.handoff(params, { requestId: 'recovered', sessionId });
+    assert.equal(accepted.job.status, 'completed');
+    assert.equal((await e.tradeRequest('bg-handoff', 'recovered', sessionId))?.state, 'accepted');
+    assert.equal(h.orders.length, 0);
+  } finally {
+    e.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
 });

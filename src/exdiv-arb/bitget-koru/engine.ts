@@ -314,6 +314,33 @@ export function createBitgetKoruEngine(options: BitgetKoruEngineOptions): Bitget
     knownPeerOwned.set(key, next);
   }
 
+  // 锁内只允许提高已知外仓下限。即便本次随后拒单，也不能丢失 ADL 前观察到的超额。
+  function preserveObservedExcess(rec: BitgetKoruPoolAccountRecord, positions: readonly RemotePositionInfo[]): boolean {
+    const pos = store.getAccountPosition(rec.venue, rec.uid);
+    if (!pos || store.listUnresolvedOrdersByVenueUid(rec.venue, rec.uid).length) return false;
+    const key = cacheKey(rec.venue, rec.uid);
+    const next = { ...emptyQtyBySymbol(), ...pos.knownPeerOwnedBySymbol, ...knownPeerOwned.get(key) };
+    let changed = false;
+    for (const sym of ALL_SYMBOLS) {
+      const own = pos.ownedQtyBySymbol[sym];
+      if (isZero(own)) continue;
+      const actual = sameSideRemoteQty(positions, rec.venue, sym);
+      if (cmp(actual, add(own, next[sym])) <= 0) continue;
+      next[sym] = sub(actual, own);
+      changed = true;
+    }
+    if (changed) {
+      try {
+        store.saveAccountPosition({ ...pos, knownPeerOwnedBySymbol: next, revision: pos.revision + 1, updatedAt: now() });
+        knownPeerOwned.set(key, next);
+      } catch (err) {
+        markLedgerBlocked(key, '锁内外仓下限写盘失败，禁止继续交易');
+        throw err;
+      }
+    }
+    return changed;
+  }
+
   function computeL205SafeReduceCap(
     rec: BitgetKoruPoolAccountRecord,
     pos: BitgetKoruAccountPositionRecord,
@@ -2509,6 +2536,12 @@ export function createBitgetKoruEngine(options: BitgetKoruEngineOptions): Bitget
       try {
         if (stopped || stopController.signal.aborted) throw new BitgetKoruError(503, 'engine_stopping', '引擎已停止');
         await Promise.all(lockedRecs.map(r => refreshAccountRemote(r, stopController.signal)));
+        let excess = false;
+        for (const rec of lockedRecs) {
+          const snapshot = remoteCache.get(cacheKey(rec.venue, rec.uid));
+          if (snapshot && !snapshot.error && preserveObservedExcess(rec, snapshot.positions)) excess = true;
+        }
+        if (excess) throw new BitgetKoruError(409, 'preview_stale', '远端实仓增加，已保留外仓下限，请重新预览');
         if (admissionEpoch !== stopEpoch || stopped) throw new BitgetKoruError(409, 'precondition_failed', '任务在受理前已停止');
         assertPreviewMatchesExecution(action, input, paramsDigest);
         const latest = revalidatePreview(matched);
@@ -2611,6 +2644,7 @@ export function createBitgetKoruEngine(options: BitgetKoruEngineOptions): Bitget
 
         let remainingLegs: BitgetKoruPreviewLeg[] = [];
         let batchQuotes: BitgetKoruPreviewLeg[] = [];
+        const remainingQty = new Map<BitgetKoruPreviewLeg, string>();
         let quoteCheckedAt = 0;
         const refreshBatch = async (): Promise<void> => {
           quoteCheckedAt = now();
@@ -2633,13 +2667,15 @@ export function createBitgetKoruEngine(options: BitgetKoruEngineOptions): Bitget
           }
           assertContinue();
           const at = now();
-          const repriced = remainingLegs.map(leg => {
+          const repriced = remainingLegs.filter(l => !isZero(remainingQty.get(l) ?? l.shares)).map(leg => {
+            const shares = remainingQty.get(leg) ?? leg.shares;
             const q = findLegQuote(marketState, leg.venue, leg.symbol);
             const px = orderPrice(q, leg.side, leg.orderType);
             if (!px) throw new Error('缺少可执行报价');
-            checkSendQuote(leg, leg.shares, px, q, at, cfg.maxBookAgeMs, cfg.maxSpreadBps, cfg.maxSlippageBps);
+            checkSendQuote(leg, shares, px, q, at, cfg.maxBookAgeMs, cfg.maxSpreadBps, cfg.maxSlippageBps);
             const limitPrice = decMax(px, leg.limitPrice);
-            return { ...leg, limitPrice, estimatedFeeUsd: leg.estimatedFeeUsd * Number(limitPrice) / Number(leg.limitPrice) };
+            const scale = Number(mul(shares, limitPrice)) / Number(mul(leg.shares, leg.limitPrice));
+            return { ...leg, shares, limitPrice, estimatedFeeUsd: leg.estimatedFeeUsd * scale };
           });
           if (!preview.l084Exempt) {
             const blockers: string[] = [];
@@ -2680,10 +2716,7 @@ export function createBitgetKoruEngine(options: BitgetKoruEngineOptions): Bitget
               const positions = await withPhaseSignal(settleTimeoutMs, s =>
                 clientOf(rec.venue).readPositions(account.credentials, account.posMode, s, mode), [execSignal]);
               const pos = ensureAccountPosition(store, account, now());
-              const known = knownPeerOwned.get(cacheKey(rec.venue, rec.uid))?.[leg.symbol] ?? '0';
-              if (cmp(sameSideRemoteQty(positions, rec.venue, leg.symbol), add(pos.ownedQtyBySymbol[leg.symbol], known)) > 0) {
-                throw new Error('只减前发现新外仓，请刷新复核后重新预览');
-              }
+              if (preserveObservedExcess(rec, positions)) throw new Error('只减前发现新外仓，已保护其数量，请重新预览');
               const cap = computeL205SafeReduceCap(rec, pos, leg.symbol, positions);
               if (cmp(qty, cap) > 0) throw new Error(`${leg.symbol} 可减量已降至 ${cap}，请重新核对`);
             }
@@ -2750,19 +2783,14 @@ export function createBitgetKoruEngine(options: BitgetKoruEngineOptions): Bitget
             if (index) await verifyRemote();
             batchQuotes = batch;
             remainingLegs = [...batch];
+            remainingQty.clear();
             await refreshBatch();
             for (const sym of ALL_SYMBOLS) {
               const group = batch.filter(l => l.symbol === sym);
               if (!group.length) continue;
               const first = group[0];
-              let requested = first.shares;
-              if (action === 'open' && partial && sym !== KORU_SYMBOL) {
-                // 双合约分别按已核清的累计 KORU 成交配比，不能继续沿用预览全量。
-                const goal = preview.legs.find(l => l.symbol === sym && l.venue === 'bitget')!;
-                const cumulative = proportionalShares(goal.shares, filled[KORU_SYMBOL], preview.totalKoruShares, sharedStep(marketState, group));
-                requested = sub(cumulative, filled[sym]);
-                if (isZero(requested)) throw new Error('首腿部成不足以建立护盾，停止并核对残腿');
-              }
+              const requested = remainingQty.get(first) ?? first.shares;
+              if (isZero(requested)) throw new Error('首腿部成不足以建立护盾，停止并核对残腿');
               const firstQty = await send(first, requested, true);
               const shortFill = cmp(firstQty, requested) !== 0;
               if (shortFill) partial = true;
@@ -2775,12 +2803,29 @@ export function createBitgetKoruEngine(options: BitgetKoruEngineOptions): Bitget
                 throw new Error(`${sym} 零成交，未完成配套委托`);
               }
               filled[sym] = add(filled[sym], firstQty);
+              if (action === 'open' && sym === KORU_SYMBOL && shortFill) {
+                // 在对手腿首次发送前同步护盾余量，追价与实发共享同一组股数。
+                for (const goal of preview.legs.filter(l => l.venue === 'bitget' && l.symbol !== KORU_SYMBOL)) {
+                  const shields = batch.filter(l => l.symbol === goal.symbol);
+                  const cumulative = proportionalShares(goal.shares, filled[KORU_SYMBOL], preview.totalKoruShares, sharedStep(marketState, shields));
+                  const due = sub(cumulative, filled[goal.symbol]);
+                  for (const shield of shields) remainingQty.set(shield, due);
+                }
+              }
               const peers = group.slice(1);
               const paired = first.venue === 'bitget' && peers.length && cmp(add(...peers.map(l => l.shares)), first.shares) === 0;
               if (!paired && shortFill && peers.length) throw new Error(`${sym} 非配平首腿部成，已暂停后续委托`);
               let remaining = firstQty;
+              if (paired) {
+                let budget = firstQty;
+                for (const leg of peers) {
+                  const due = decMin(budget, leg.shares);
+                  remainingQty.set(leg, due);
+                  budget = sub(budget, due);
+                }
+              }
               for (const leg of peers) {
-                const qty = paired ? decMin(remaining, leg.shares) : leg.shares;
+                const qty = remainingQty.get(leg) ?? leg.shares;
                 if (isZero(qty)) continue;
                 const actual = await send(leg, qty);
                 if (cmp(actual, qty) !== 0) throw new Error(`${sym} 对冲成交不一致，已成交 ${actual}/${qty}`);
@@ -3097,7 +3142,11 @@ export function createBitgetKoruEngine(options: BitgetKoruEngineOptions): Bitget
           const resolved = resolvePoolRecord(rec);
           if (!resolved) throw new BitgetKoruError(409, 'account_credentials_revoked', `${rec.venue} 凭据不可用，无法执行 L233 双读核验`);
 
-          const { p1, p2 } = await runL233DualReadZeroPending(rec, resolved, signal);
+          const { p1, p2 } = await runL233DualReadZeroPending(rec, resolved, signal).catch(err => {
+            if (err instanceof BitgetKoruError) throw err;
+            // 到此仅做远端只读核验，尚未进入本地交接事务，可明确拒绝原号。
+            throw new BitgetKoruError(409, 'precondition_failed', `${rec.venue} 交接核验未能完成，未变更归属，请恢复后重试`);
+          });
 
           // 核对两次实仓一致
           const posSig = (list: RemotePositionInfo[]): string =>

@@ -284,3 +284,21 @@ test('Bitget 逐笔手续费缺失、币种不明或与详情冲突不能结清'
     assert.equal(f.read().filledQty, '10');
   }
 });
+
+test('Bitget 空 fee 不能掩盖有效 totalFee，两项明确但相互冲突须待核', async t => {
+  for (const fee of ['', '-9', '-0.2']) {
+    const f = fixture(t);
+    f.mock.fetch = async (url, init) => {
+      const res = await f.h.fetch(url, init);
+      if (!url.includes('/order/detail')) return res;
+      const body = await res.json() as { data: Record<string, unknown> };
+      body.data.fee = fee;
+      body.data.totalFee = '-0.2';
+      return Response.json(body);
+    };
+    if (fee !== '-0.2') f.h.behavior.bitgetFeeDetailOverride = [{ feeCoin: 'USDT', totalFee: '-9' }];
+    const result = await f.execute();
+    assert.equal(result.status, fee === '-0.2' ? 'settled' : 'uncertain');
+    assert.equal(f.read().bookedFee, fee === '-0.2' ? '-0.2' : '0');
+  }
+});

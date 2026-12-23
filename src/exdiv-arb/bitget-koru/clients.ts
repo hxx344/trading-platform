@@ -709,7 +709,10 @@ export function createBitgetClient(options: VenueClientOptions = {}): VenuePriva
         else throw new ShapeError(`无法识别的 Bitget 订单状态：${rawState}`);
         const qty = amount(data.size, 'size', 'positive');
         const filledQty = cumulativeFill(data.baseVolume, qty, status);
-        const reportedFee = optionalCash(data.fee ?? data.totalFee, 'fee');
+        const fee = optionalCash(data.fee, 'fee');
+        const totalFee = optionalCash(data.totalFee, 'totalFee');
+        if (fee != null && totalFee != null && cmp(fee, totalFee) !== 0) throw new ShapeError('Bitget 手续费汇总字段不一致');
+        const reportedFee = fee ?? totalFee;
         if (data.feeCoin && data.feeCoin !== 'USDT') throw new ShapeError('Bitget 详情手续费币种不可比');
         return {
           venue: 'bitget',

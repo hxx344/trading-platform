@@ -409,6 +409,7 @@ export function createCapYtClients(options: CapYtClientsOptions = {}): CapYtClie
   // 仅调整底息的初始读取顺序。公开节点里优先使用可查历史状态的节点，保留自定义节点优先。
   const interestUrls = resolvedRpc.urls;
   let interestProvider = options.rpcUrls?.length || resolvedRpc.customUrl ? 0 : Math.max(0, interestUrls.indexOf(INTEREST_HISTORY_RPC));
+  let directOnlyFor = '';
   async function fetchInterest(addresses: readonly string[], head: number, headAt: number, headHash: string, signal?: AbortSignal): Promise<InterestScan> {
     const budget = anySignal(signal ? [signal] : [], Math.min(6_000, rpcBudgetMs));
     let triedHistory = false;
@@ -434,10 +435,16 @@ export function createCapYtClients(options: CapYtClientsOptions = {}): CapYtClie
           }
           return raw.result;
         };
-        return await scanInterest(rpc(budget), addresses, head, headAt, headHash, budget, maxBlocks, () => {
+        const result = await scanInterest(rpc(budget), addresses, head, headAt, headHash, budget, maxBlocks, group => {
           if (triedHistory) return null;
           triedHistory = true;
-          // Spend at most half the round on indexing, reserving time to resume the direct scanner.
+          // A slow index plus block header reads can consume the entire round. Reserve the next poll
+          // for the direct scanner if this wallet group fails to bootstrap, including after RPC failover.
+          if (directOnlyFor === group) {
+            directOnlyFor = '';
+            return null;
+          }
+          directOnlyFor = group;
           const limit = anySignal([budget], Math.min(3000, Math.floor(rpcBudgetMs / 2)));
           return {
             signal: limit, rpc: rpc(limit),
@@ -450,6 +457,8 @@ export function createCapYtClients(options: CapYtClientsOptions = {}): CapYtClie
             },
           };
         });
+        if (result.source === 'pendle' || result.amounts) directOnlyFor = '';
+        return result;
       } catch {
         interestProvider = (interestProvider + 1) % interestUrls.length;
       }

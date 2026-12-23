@@ -320,6 +320,13 @@ test('现在卖出只用官方已分配量与配对入场金额，扣全额剩�
   s.sources.price.ok = false;
   s.exitMarket.impliedApyPct = s.exitMarket.underlyingApyPct = s.exitMarket.capPriceUsd = null;
   assert.deepEqual(calc(), v);
+  const asOf = s.campaign.asOf;
+  s.campaign.asOf = new Date(now - 3_600_000 - s.staleAfterMs).toISOString();
+  assert.deepEqual(calc(), v, '官方整点快照仍在有效期边界');
+  assert.equal(calc('0', now + 1), '等待最新一小时的活动快照');
+  s.campaign.asOf = new Date(now - 7_200_000).toISOString();
+  assert.equal(calc(), '等待最新一小时的活动快照', '本轮请求成功不代表官方分配仍有效');
+  s.campaign.asOf = asOf;
   for (const key of ['rpc', 'pendle', 'asset', 'cap']) {
     s.sources[key].ok = false;
     assert.equal(typeof calc(), 'string');
@@ -330,6 +337,10 @@ test('现在卖出只用官方已分配量与配对入场金额，扣全额剩�
   s.settlement.cash.at = now - CAP_YT_CASH_MAX_AGE_MS - 1;
   assert.equal(calc().cost, null);
   s.settlement.cash.at = now;
+  s.settlement.matchedCap = .01;
+  s.settlement.matchedValueUsd = 0;
+  s.saleBasis.matchedValue = .00097;
+  close(calc().locked, .00097 - v.remaining);
   s.settlement.matchedCap = 0;
   assert.equal(calc().locked, null);
   assert.equal(calc().cost, v.cost);

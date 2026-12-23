@@ -462,3 +462,41 @@ test('Pendle 索引、回执或历史汇率异常不提交前缀，自动回到�
     assert.ok(!JSON.stringify(result).includes(a));
   }
 });
+
+test('慢索引耗尽首轮剩余时间后，同组下一轮保留完整预算给区块扫描，换组立即再试索引', async () => {
+  const { rpc, state } = mockChain();
+  state.finalized = 1500;
+  let reads = 0;
+  let indexTimedOut = false;
+  const clients = createCapYtClients({
+    rpcUrls: ['https://fixture.invalid'], httpTimeoutMs: 30,
+    fetchImpl: async (url, init) => {
+      if (url.startsWith('https://api-v2.pendle.finance/')) {
+        reads++;
+        await new Promise<void>(resolve => {
+          const timer = setTimeout(resolve, 500);
+          init.signal!.addEventListener('abort', () => { clearTimeout(timer); resolve(); }, { once: true });
+        });
+        indexTimedOut = init.signal!.aborted;
+        throw new Error('timeout');
+      }
+      const { method, params } = JSON.parse(String(init.body));
+      if (method === 'eth_getLogs' && indexTimedOut) throw new Error('no time left for logs');
+      return Response.json({ jsonrpc: '2.0', id: 1, result: await rpc(method, params) });
+    },
+  });
+  const read = (owner: string) => {
+    indexTimedOut = false;
+    return clients.fetchInterest!([owner], 1600, blockAt(1600), word(1600));
+  };
+  await assert.rejects(read(a), InterestUnavailable);
+  assert.equal(indexTimedOut, true);
+  const next = await read(a);
+  assert.equal(next.source, 'blocks');
+  assert.equal(next.amounts!.get(a), 14.6);
+  assert.equal(reads, 1);
+  assert.deepEqual(state.ranges, [[1000, 1500]]);
+  await assert.rejects(read(b), InterestUnavailable);
+  await assert.rejects(read(a), InterestUnavailable);
+  assert.equal(reads, 3);
+});

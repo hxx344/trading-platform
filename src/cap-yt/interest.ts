@@ -134,7 +134,7 @@ export function createInterestScanner() {
   let successes = 0;
   const totals = new Map<string, bigint>();
   return async (rpc: Rpc, addresses: readonly string[], balanceHeight: number, balanceAt: number, balanceHash: string,
-    signal: AbortSignal, maxBlocks = 10_000, history?: () => HistoryReader | null): Promise<InterestScan> => {
+    signal: AbortSignal, maxBlocks = 10_000, history?: (walletGroup: string) => HistoryReader | null): Promise<InterestScan> => {
     if (!Number.isSafeInteger(maxBlocks) || maxBlocks < 1) throw new Error('底息扫描跨度无效');
     if (!addresses.length || new Set(addresses).size !== addresses.length || addresses.some(a => !/^0x[a-f0-9]{40}$/.test(a))) {
       throw new Error('底息钱包无效');
@@ -177,7 +177,7 @@ export function createInterestScanner() {
     const owners = new Map(ordered.map((a, i) => ['0x' + a.slice(2).padStart(64, '0'), String(i)]));
     const initialHeight = cursor.number;
     // Replace only the still-unread prefix. A failed lookup never advances the scanner or adds a partial credit.
-    const reader = !indexed && head - cursor.number > 96 ? history?.() : null;
+    const reader = !indexed && head - cursor.number > 96 ? history?.(group) : null;
     if (reader) {
       try {
         const { end, logs } = await verifiedHistory(reader, owners, REDEEM_INTEREST_TOPIC, cursor, tip,

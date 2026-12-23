@@ -3,6 +3,12 @@ import { capYtFreshAt, capYtSourcesAt, computeYtExpectedCashYieldUsd, type CapYt
 const DAY = 86_400_000;
 export const EXIT_BUCKET_MS = 300_000;
 
+// A fresh HTTP response can still contain an old hourly allocation.
+export function exitAllocationFresh(data: CapYtSnapshotView, now: number) {
+  return data.generatedAt >= data.campaign.startAt
+    && capYtFreshAt(Date.parse(data.campaign.asOf ?? ''), now, 3_600_000 + data.staleAfterMs);
+}
+
 /** 只看从这一刻起持有带来的变化。两条路径相同的已分配奖励、旧空单浮盈不重复入账。 */
 export function capYtExitWindow(data: CapYtSnapshotView, now = data.generatedAt) {
   const { campaign: c, position: p, hedge, settlement } = data;
@@ -10,7 +16,7 @@ export function capYtExitWindow(data: CapYtSnapshotView, now = data.generatedAt)
   const at = data.generatedAt;
   const sources = capYtSourcesAt(data.sources, now, data.staleAfterMs);
   if (now >= c.maturityAt) return 'YT 已到期，停止计算新增收益';
-  if (at < c.startAt || !sources.cap.ok || !capYtFreshAt(Date.parse(c.asOf ?? ''), now, 3_600_000 + data.staleAfterMs)) {
+  if (!sources.cap.ok || !exitAllocationFresh(data, now)) {
     return '等待最新一小时的活动快照';
   }
   if (data.storage.degraded || !sources.positions.ok || data.assetStatus.positionsError

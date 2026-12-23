@@ -8799,6 +8799,11 @@ test('ADL 完成开仓后独立只读订单流断线回退、重连与停用，�
   };
   await toggle(true);
   assert.equal((await f.state()).adl?.stream, 'live');
+  assert.equal((await f.state()).adl?.exposure?.qty, '0');
+  const previousId = f.ids.GATE;
+  f.ids.GATE = '987';
+  assert.equal((await f.state()).adl?.exposure, undefined);
+  f.ids.GATE = previousId;
   assert.equal(f.adlSockets.length, 1);
   const ws = f.adlSockets[0]!;
   const late = ws.onmessage!;

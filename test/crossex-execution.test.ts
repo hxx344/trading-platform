@@ -6105,6 +6105,8 @@ test('ADL 高韧性改造：瞬时抖动恢复、自适应缩批防碎、全批�
       unknownOnce: false,
       unknownBatch: 0,
       detailHook: undefined as ((id: string) => Promise<void>) | undefined,
+      snapshotHook: undefined as (() => Promise<void>) | undefined,
+      replaced: false,
       unknownLeft: 0,
       lookupNotReadyLeft: 0,
       forceConflictOnLookup: false,
@@ -6147,6 +6149,7 @@ test('ADL 高韧性改造：瞬时抖动恢复、自适应缩批防碎、全批�
       },
       clientFactory: (_c, _f, guard) => ({
         async adlAccount(): Promise<AdlSnapshot> {
+          await hooks.snapshotHook?.();
           if (hooks.adlAccountErr && hooks.adlAccountErrLeft > 0) {
             hooks.adlAccountErrLeft--;
             throw hooks.adlAccountErr;
@@ -6172,7 +6175,7 @@ test('ADL 高韧性改造：瞬时抖动恢复、自适应缩批防碎、全批�
             if (hooks.lagLegBPrevQty !== null) clone.positions.BINANCE = hooks.lagLegBPrevQty;
           }
           hooks.lastSnapAt = nr.v;
-          return { account: clone, positions: { [aSym]: { identity: '1', updated: legAUpd }, [bSym]: { identity: '2', updated: legBUpd } } };
+          return { account: clone, positions: { [aSym]: { identity: hooks.replaced ? '3' : '1', updated: legAUpd }, [bSym]: { identity: '2', updated: legBUpd } } };
         },
         async adlOrders() {
           if (hooks.adlOrdersErr && hooks.adlOrdersErrLeft > 0) {
@@ -6299,6 +6302,86 @@ test('ADL 高韧性改造：瞬时抖动恢复、自适应缩批防碎、全批�
     };
   }
 
+  for (const restart of [false, true]) {
+    const x = await mkResilient('reverse-age-' + restart);
+    x.pushAdl('older', 3);
+    const older = x.events.pop()!;
+    x.nr.v += 88_900;
+    x.pushAdl('newer', 4);
+    await x.poll();
+    x.events.push(older);
+    await x.poll();
+    assert.equal((await x.read()).adl?.incident?.at, older.at);
+    if (restart) { x.nr.v += 101; x.restart(); }
+    await x.tick();
+    const s = await x.read();
+    assert.equal(s.adl?.enabled, false);
+    assert.equal(s.adl?.incident?.stopReason, 'timeout');
+    assert.equal(x.hooks.batchSent, 0);
+  }
+  {
+    const x = await mkResilient('manual-stale');
+    const s = await x.read();
+    await x.cmd('rebalance-config', { bindingVersion: s.bindingVersion, revision: s.revision,
+      config: { adl: false, pair: pairKey(pair) } });
+    x.pushAdl('711', 7); x.pushAdl('712', 4);
+    x.acct.positions.GATE = '25';
+    await x.poll(); await x.poll();
+    const a = (await x.read()).adl!;
+    assert.equal(a.incident?.status, 'review');
+    assert.equal(a.incident?.qty, '11');
+    assert.match(a.incident!.message, /同侧共 2 笔/);
+    assert.equal(a.exposure, undefined);
+    assert.equal(a.capacity, undefined);
+    assert.equal([...x.notices.values()].filter(v => v.includes('减仓 11，同侧共 2 笔')).length, 1);
+    assert.equal(x.hooks.batchSent, 0);
+  }
+  for (const phase of ['detail', 'first', 'second', 'post', 'identity', 'unexpected']) {
+    const x = await mkResilient('overlap-' + phase);
+    x.pushAdl('401', 3);
+    await x.poll();
+    let reads = 0;
+    const add = async () => {
+      x.hooks.detailHook = x.hooks.snapshotHook = undefined;
+      x.pushAdl('402', 4);
+      await x.poll();
+      if (phase === 'identity') x.hooks.replaced = true;
+      if (phase === 'unexpected') x.acct.positions.GATE = '17';
+    };
+    if (phase === 'detail') x.hooks.detailHook = add;
+    else x.hooks.snapshotHook = async () => {
+      if (++reads === (phase === 'first' ? 1 : phase === 'post' ? 3 : 2)) await add();
+    };
+    const s = await x.drive();
+    if (phase === 'identity' || phase === 'unexpected') {
+      assert.equal(s.adl?.incident?.status, 'review', phase);
+      assert.equal(x.hooks.batchSent, 0);
+    } else {
+      assert.equal(s.adl?.incident?.status, 'done', phase);
+      assert.equal(s.adl?.incident?.reduced, '7');
+      assert.deepEqual(x.orders.slice(2).map(o => o.qty), phase === 'post' ? ['3', '4'] : ['7']);
+      assert.deepEqual(s.owned, { GATE: '18', BINANCE: '-18', OKX: '0' });
+    }
+  }
+  {
+    const x = await mkResilient('detail-bounds');
+    for (let i = 1; i <= 5; i++) x.pushAdl('5' + i, 1);
+    let active = 0, peak = 0;
+    const ids: string[] = [];
+    x.hooks.detailHook = async id => {
+      ids.push(id);
+      peak = Math.max(peak, ++active);
+      await Promise.resolve();
+      active--;
+      if (id === '51') throw new ReadFailure('timeout', false, true);
+      if (id === '55') throw new AccountDataError('原号冲突');
+    };
+    await x.poll(); await x.tick();
+    assert.equal(peak, 3);
+    assert.deepEqual(ids, ['51', '52', '53', '54', '55']);
+    assert.equal((await x.read()).adl?.incident?.status, 'review');
+    assert.equal(x.hooks.batchSent, 0);
+  }
   // REST 在同一页首次发现同侧多笔。按最早事件计时，乱序、重读不重扣。
   {
     const x = await mkResilient('initial-group');
@@ -6360,7 +6443,9 @@ test('ADL 高韧性改造：瞬时抖动恢复、自适应缩批防碎、全批�
       throw new AccountDataError('原号冲突');
     };
     await x.poll(); await x.tick();
-    assert.equal((await x.read()).adl?.incident?.status, 'review', problem);
+    const incident = (await x.read()).adl?.incident;
+    assert.equal(incident?.status, 'review', problem);
+    if (problem === 'double' || problem === 'repeat') assert.match(incident!.message, /仅展示首笔，另有 1 笔待核/);
     assert.equal(x.hooks.batchSent, 0, problem);
   }
   {

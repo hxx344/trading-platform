@@ -563,6 +563,27 @@ const makerBases = new WeakMap<Account, {
   positionUpdates: Partial<Record<LegacyVenue, number>>;
   positionsBySymbol: Record<string, [string, string]>;
 }>();
+// Private source rows are keyed by the exact account object and never enter the public view.
+const positionRows = new WeakMap<Account, unknown[]>();
+export function adlPositions(account: Account, uid: string | undefined, tracked: readonly string[]) {
+  const raw = positionRows.get(account);
+  check(raw && !truncatedPositions.has(raw) && completeOpenOrderList(account.openOrders) && !account.openOrders.length);
+  const positions: AdlSnapshot['positions'] = {};
+  for (const row of rows(raw, 9999)) {
+    const info = contractInfo(row, id(uid), new Set(['*']));
+    if (amount(row.position_qty) === '0' && (!info || !tracked.includes(info.symbol))) continue;
+    check(info && row.user_id === uid && row.position_side === 'NONE' && cleanMakerFields(row) &&
+      (absent(row.margin_mode) || row.margin_mode === 'CROSS') &&
+      (absent(row.isolated_margin) || amount(row.isolated_margin) === '0') &&
+      account.positionsBySymbol?.[info.symbol] === amount(row.position_qty) && !positions[info.symbol]);
+    const updated = timestamp(row.update_time), created = timestamp(row.create_time);
+    check(updated >= created);
+    const identity = createHash('sha256').update(JSON.stringify([info.symbol, id(row.position_id), created])).digest('hex');
+    positions[info.symbol] = { identity, updated };
+  }
+  return positions;
+}
+
 export const makerBase = (account: Account) => makerBases.get(account);
 export const verifiedAssets = (account: Account) => {
   const meta = makerBase(account);
@@ -1673,7 +1694,6 @@ export function createClient(credentials: Credentials, fetchImpl: typeof fetch =
       if ('capture' in watch) watch.openOrdersDone();
     }
   }
-  const positionRows = new WeakMap<Account, unknown[]>();
   async function readPositions(auditMaker: boolean) {
     const reply = await request('GET', 'positions');
     const data = accountData(reply, auditMaker);
@@ -1832,21 +1852,7 @@ export function createClient(credentials: Credentials, fetchImpl: typeof fetch =
     },
     async adlAccount() {
       const account = await this.account();
-      const raw = positionRows.get(account);
-      check(raw && !truncatedPositions.has(raw) && completeOpenOrderList(account.openOrders) && !account.openOrders.length);
-      const positions: AdlSnapshot['positions'] = {};
-      for (const row of rows(raw, 9999)) {
-        const info = contractInfo(row, id(uid), new Set(['*']));
-        if (amount(row.position_qty) === '0' && (!info || !resolveTracked().includes(info.symbol))) continue;
-        check(info && row.user_id === uid && row.position_side === 'NONE' && cleanMakerFields(row) &&
-          (absent(row.margin_mode) || row.margin_mode === 'CROSS') &&
-          (absent(row.isolated_margin) || amount(row.isolated_margin) === '0') &&
-          account.positionsBySymbol?.[info.symbol] === amount(row.position_qty) && !positions[info.symbol]);
-        const updated = timestamp(row.update_time), created = timestamp(row.create_time);
-        check(updated >= created);
-        const identity = createHash('sha256').update(JSON.stringify([info.symbol, id(row.position_id), created])).digest('hex');
-        positions[info.symbol] = { identity, updated };
-      }
+      const positions = adlPositions(account, uid, resolveTracked());
       return { account, positions };
     },
     readBackoff: () => Math.max(0, (limitedUntil.get(key) ?? 0) - Date.now()),

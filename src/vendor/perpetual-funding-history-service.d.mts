@@ -10,6 +10,8 @@ export interface PerpetualFundingHistoryStore {
   saveFundingHistory?(entry: PerpetualContractCacheEntry): void;
 }
 export interface PerpetualFundingHistoryServiceOptions {
+  /** Live read-only index, used synchronously. The caller owns resets and removals. */
+  quoteIndex?: ReadonlyMap<string, PerpetualQuote>;
   getSnapshot: () => { quotes: PerpetualQuote[] };
   getMarket?: (exchange: string, symbol: string) => PerpetualMarket | undefined | null;
   getQuote?: (exchange: string, symbol: string) => PerpetualQuote | undefined;

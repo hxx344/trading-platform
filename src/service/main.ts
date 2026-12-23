@@ -461,6 +461,7 @@ async function startWired(
         ...(logs ? { logs: (filter: 'all' | 'problems', before: number | null, limit: number) => logs.page({ filter, before, limit }) } : {}),
         ...(domains.obs.logsQuery ? { logsQuery: domains.obs.logsQuery } : {}),
         metricsHistory: domains.obs.metricsHistory,
+        observeControl: domains.obs.observeControl,
         dependencyHistory: domains.dependencyHistoryView,
         rollbackPreview: createRollbackPreviewView({
           configPath, dataDir: dir, nativeConfigured: () => executor.nativeConfigured(),

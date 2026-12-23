@@ -39,13 +39,13 @@ export function validateFundingPairs(input, quotes, getMarket) {
 
 /** One durable history per contract. HTTP reads return caches; the scheduler owns
  * incremental refresh and resumable, contiguous backfill independently of tabs. */
-export function createPerpetualFundingHistoryService({ getSnapshot, getMarket = () => null, getQuote, store, clock = Date.now, reader, cacheLimit = 500, maxConcurrent = 3, hostSpacingMs = 350 } = {}) {
+export function createPerpetualFundingHistoryService({ quoteIndex, getSnapshot, getMarket = () => null, getQuote, store, clock = Date.now, reader, cacheLimit = 500, maxConcurrent = 3, hostSpacingMs = 350 } = {}) {
   reader ??= createPerpetualFundingReader({ clock, requestSpacingMs: hostSpacingMs });
   const cache = new Map(), hostUntil = new Map(), busyHosts = new Set(), jobs = new Set(), hostStreaks = new Map();
   const hostCooldown = new Map(), advances = new Map();
   let pendingSince = new Map();
   let running = false, timer, order = 0, storageError = '', storageRetryAt = 0;
-  const snapshotQuotes = () => new Map(getSnapshot().quotes.map(quote => [keyOf(quote), quote]));
+  const snapshotQuotes = () => quoteIndex ?? new Map(getSnapshot().quotes.map(quote => [keyOf(quote), quote]));
   function deferHost(host, until) {
     // Keep actual 429/418 cooldowns separate from normal inter-request spacing.
     hostUntil.set(host, Math.max(hostUntil.get(host) ?? 0, until));

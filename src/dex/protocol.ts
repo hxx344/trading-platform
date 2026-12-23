@@ -33,7 +33,7 @@ export interface DexProcessStatus { rss: number; heapUsed: number; loopDelayMs: 
 export interface DexCrashView { at: number; key: string; text: string }
 /** 实盘告警：执行服务按 key 只发一次飞书。 */
 export interface DexAlertView { key: string; text: string }
-export interface DexStatus { build: string; instance: string; protocol: number; process: DexProcessStatus; crash: DexCrashView | null; token: string | null; /** 旧版本的 DEX 服务没有这个字段。 */ alerts?: DexAlertView[] }
+export interface DexStatus { runtime?: import('../core/runtime-metrics.ts').RuntimeCounters | null; build: string; instance: string; protocol: number; process: DexProcessStatus; crash: DexCrashView | null; token: string | null; /** 旧版本的 DEX 服务没有这个字段。 */ alerts?: DexAlertView[] }
 
 export class DexError extends Error {
   readonly status: number;

@@ -42,8 +42,8 @@ interface Entry {
   loaded: boolean;
   broken: boolean;
   ambiguous: boolean;
-  termsQuote?: PerpetualQuote;
-  termsMarket?: PerpetualMarket;
+  termsHours?: number | null;
+  termsNext?: number;
   covered: boolean;
   missing: boolean;
   late: number | null;
@@ -148,16 +148,24 @@ export function createSettlementCollector({ clock, store, cache, reader, quotes,
     hydrate();
   }
 
-  function terms(e: Entry, records: SettledFundingRecord[]) {
+  function terms(e: Entry, records: SettledFundingRecord[], skipUnchanged = false) {
     const q = quotes.get(e.key), m = e.market;
     if (m.exchange === 'kraken') return { interval: 3_600_000, anchor: 0 };
     const valid = q && q.historyIdentity === e.identity && (q.listedAt ?? null) === e.listedAt;
     const hours = valid && q.fundingIntervalHours && q.fundingIntervalHours > 0 && q.fundingIntervalHours <= 24
       ? q.fundingIntervalHours : m.fundingIntervalHours;
-    return settlementSchedule(records, hours, (valid && q.nextFundingAt) || Number(m.nextFundingAt));
+    const next = (valid && q.nextFundingAt) || Number(m.nextFundingAt);
+    // A new bid/ask alone does not change the schedule. Never retain a superseded quote.
+    if (skipUnchanged) {
+      if (e.termsHours === hours && Object.is(e.termsNext, next)) return e.data.schedule ?? null;
+      e.termsHours = hours;
+      e.termsNext = next;
+    }
+    return settlementSchedule(records, hours, next);
   }
   function publish(e: Entry, records: SettledFundingRecord[]) {
     const s = e.state, to = s.to, from = Math.max(s.from, to - MONTH);
+    e.termsNext = undefined; // The fallback cadence depends on the new records.
     const schedule = terms(e, records);
     const last = records.at(-1)?.time;
     const slot = schedule && to ? settlementSlot(to, schedule) : 0;
@@ -188,11 +196,8 @@ export function createSettlementCollector({ clock, store, cache, reader, quotes,
   }
   function syncTerms(e: Entry) {
     if (!e.state.to) return;
-    const quote = quotes.get(e.key);
-    if (quote === e.termsQuote && e.market === e.termsMarket) return;
-    e.termsQuote = quote;
-    e.termsMarket = e.market;
-    const schedule = terms(e, e.data.records), old = e.data.schedule;
+    if (e.market.exchange === 'kraken') return; // Fixed hourly terms, also used by publish().
+    const schedule = terms(e, e.data.records, true), old = e.data.schedule;
     if (schedule?.interval === old?.interval && (!schedule || (schedule.anchor - old!.anchor) % schedule.interval === 0)) return;
     publish(e, month(e));
   }

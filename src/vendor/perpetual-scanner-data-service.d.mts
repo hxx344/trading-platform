@@ -5,6 +5,8 @@ import type { PerpetualScannerDataReport } from './perpetual-scanner-data.ts';
 import type { PerpetualMarket, PerpetualQuote } from './perpetual-stream.mjs';
 
 export interface PerpetualScannerDataServiceOptions {
+  /** Live read-only index, used synchronously. The caller owns resets and removals. */
+  quoteIndex?: ReadonlyMap<string, PerpetualQuote>;
   getSnapshot: () => { quotes: PerpetualQuote[] } | null | undefined;
   getMarket: (exchange: string, symbol: string) => PerpetualMarket | undefined | null;
   marketMetrics: Pick<PerpetualMarketMetricsService, 'read'>;

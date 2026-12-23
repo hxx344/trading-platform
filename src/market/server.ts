@@ -1,3 +1,4 @@
+import { createRuntimeCounters } from '../core/runtime-metrics.ts';
 import { randomUUID } from 'node:crypto';
 import { once } from 'node:events';
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
@@ -36,6 +37,7 @@ export function createMarketServer(groups: Readonly<Record<string, MarketOperati
   const stopped = new AbortController();
   const loop = monitorEventLoopDelay({ resolution: 20 });
   loop.enable();
+  const runtime = createRuntimeCounters();
   let loopReset = Date.now(), lastLoopMs: number | null = null;
   const processStatus = () => {
     if (Date.now() - loopReset >= 60_000) { lastLoopMs = loop.count ? loop.percentile(99) / 1e6 : null; loop.reset(); loopReset = Date.now(); }
@@ -45,7 +47,7 @@ export function createMarketServer(groups: Readonly<Record<string, MarketOperati
   let calls = 0, streams = 0;
   async function handle(req: IncomingMessage, res: ServerResponse) {
     res.setHeader(INSTANCE_HEADER, instance);
-    if (req.method === 'GET' && req.url === MARKET_PATH + 'status') return json(res, 200, { build, instance, protocol: 1, process: processStatus() });
+    if (req.method === 'GET' && req.url === MARKET_PATH + 'status') return json(res, 200, { build, instance, protocol: 1, process: processStatus(), runtime: runtime.read() });
     if (req.method === 'GET' && (req.url === MARKET_PATH + 'logs' || req.url?.startsWith(MARKET_PATH + 'logs?'))) {
       const parsed = URL.parse(req.url, 'http://market.local');
       const rawLimit = Number(parsed?.searchParams.get('limit') ?? 200);
@@ -123,6 +125,7 @@ export function createMarketServer(groups: Readonly<Record<string, MarketOperati
     server,
     close() {
       if (closing) return closing;
+      runtime.close();
       loop.disable();
       const serverClosed = server.listening ? once(server, 'close').then(() => undefined) : Promise.resolve();
       stopped.abort(); server.close(); server.closeAllConnections();

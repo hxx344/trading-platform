@@ -1,5 +1,6 @@
 import type { SettledFundingRecord } from './exchange-funding-history.mjs';
 
+const minute = (time: number) => Math.floor(time / 60_000) * 60_000;
 const HOUR = 3_600_000;
 export const FUNDING_PUBLICATION_GRACE_MS = 60_000;
 export type SettlementSchedule = { interval: number; anchor: number };
@@ -7,12 +8,15 @@ export type SettlementSchedule = { interval: number; anchor: number };
 /** Work from published terms, or a repeated cadence of actual settlements. Raw milliseconds stay in the ledger. */
 export function settlementSchedule(records: readonly SettledFundingRecord[], hours?: number | null, next?: number | null): SettlementSchedule | null {
   let interval = typeof hours === 'number' && hours > 0 && hours <= 24 ? Math.round(hours * HOUR) : 0;
-  const tail = records.slice(-4).map(row => Math.floor(row.time / 60_000) * 60_000);
-  if (!interval && tail.length === 4) {
-    const step = tail[1]! - tail[0]!;
-    if (step >= 60_000 && step <= 24 * HOUR && tail.slice(1).every((time, i) => time - tail[i]! === step)) interval = step;
+  const last = records.length - 1;
+  if (!interval && last >= 3) {
+    const first = minute(records[last - 3]!.time), second = minute(records[last - 2]!.time);
+    const step = second - first;
+    if (step >= 60_000 && step <= 24 * HOUR && minute(records[last - 1]!.time) === second + step
+      && minute(records[last]!.time) === second + step * 2) interval = step;
   }
-  const anchor = typeof next === 'number' && Number.isSafeInteger(next) && next > 0 ? next : tail.at(-1);
+  const anchor = typeof next === 'number' && Number.isSafeInteger(next) && next > 0 ? next
+    : last >= 0 ? minute(records[last]!.time) : undefined;
   return interval > 0 && anchor !== undefined ? { interval, anchor } : null;
 }
 

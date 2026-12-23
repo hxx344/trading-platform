@@ -46,7 +46,7 @@ function abortable(promise, signal) {
 /** Selected contracts register short leases; reads never await network history.
  * Recent 3d loads first, then bounded 7d pages complete one reusable 30d cache.
  * Only a new closed hour is refreshed. Cache identity is catalog-derived. */
-export function createPerpetualPriceHistoryService({ getSnapshot, getMarket, store, clock = Date.now, reader, cacheLimit = 100, maxConcurrent = 2, hostSpacingMs = 350, activeLeaseMs = 10 * 60_000 } = {}) {
+export function createPerpetualPriceHistoryService({ quoteIndex, getSnapshot, getMarket, store, clock = Date.now, reader, cacheLimit = 100, maxConcurrent = 2, hostSpacingMs = 350, activeLeaseMs = 10 * 60_000 } = {}) {
   reader ??= createPerpetualPriceReader({ clock, requestSpacingMs: hostSpacingMs });
   maxConcurrent = Math.max(1, Math.min(2, Math.trunc(maxConcurrent) || 2));
   const cache = new Map(), jobs = new Set(), busyHosts = new Set(), hostUntil = new Map();
@@ -169,7 +169,7 @@ export function createPerpetualPriceHistoryService({ getSnapshot, getMarket, sto
       const pair = input?.pair, known = input?.knownBlocks;
       if (!pair || ![3, 7, 30].includes(input.days) || typeof pair.base !== 'string' || !/^[A-Za-z0-9][A-Za-z0-9._:-]{0,99}$/.test(pair.base) || typeof pair.longKey !== 'string' || typeof pair.shortKey !== 'string' || pair.longKey.length > 160 || pair.shortKey.length > 160 || pair.longKey === pair.shortKey) throw invalid();
       if (known !== undefined && (!known || typeof known !== 'object' || Array.isArray(known))) throw invalid();
-      const quotes = new Map(getSnapshot().quotes.map(quote => [keyOf(quote), quote])), requested = new Map();
+      const quotes = quoteIndex ?? new Map(getSnapshot().quotes.map(quote => [keyOf(quote), quote])), requested = new Map();
       // Both current quotes and the current directory must agree. A persisted
       // quote alone is never permission to fetch an arbitrary contract.
       for (const key of [pair.longKey, pair.shortKey]) {

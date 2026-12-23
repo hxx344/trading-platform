@@ -10,12 +10,12 @@ const invalid = () => Object.assign(Error('筛选数据请求必须包含至多 
 
 /** This endpoint reads and registers bounded batches in the existing durable
  * collectors. Complete validation precedes either collector's registration. */
-export function createPerpetualScannerDataService({ getSnapshot, getMarket, marketMetrics, fundingHistory, clock = Date.now }) {
+export function createPerpetualScannerDataService({ quoteIndex, getSnapshot, getMarket, marketMetrics, fundingHistory, clock = Date.now }) {
   return {
     read(input) {
       if (!input || !Array.isArray(input.pairs) || input.pairs.length > 30 || typeof input.metrics !== 'boolean'
         || !Array.isArray(input.historyHours) || input.historyHours.length > 4 || input.historyHours.some(hours => !HOURS.has(hours))) throw invalid();
-      const now = clock(), quotes = new Map((getSnapshot()?.quotes ?? []).map(quote => [keyOf(quote), quote])), requested = new Map();
+      const now = clock(), quotes = quoteIndex ?? new Map((getSnapshot()?.quotes ?? []).map(quote => [keyOf(quote), quote])), requested = new Map();
       for (const pair of input.pairs) {
         if (!pair || typeof pair.base !== 'string' || !pair.base || pair.base.length > 100
           || typeof pair.longKey !== 'string' || pair.longKey.length > 160 || typeof pair.shortKey !== 'string' || pair.shortKey.length > 160

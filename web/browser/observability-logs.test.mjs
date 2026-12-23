@@ -40,6 +40,9 @@ function buildMetricsView(range) {
     return {
       ts: from + Math.round(span * index / (count - 1)),
       cpuPct: 18 + i * 2.1,
+      runtime: Object.fromEntries(['executor', 'market', 'dex', 'control'].map((name, j) => [name, {
+        cpuPct: j ? 2 * j + i : 190 + i, spanMs: 60000, gcCount: j + 12, majorCount: j || 7, gcMs: 600 * (j + i), gcPct: j + i,
+      }])),
       memUsedPct: 42 + i * 0.8,
       diskUsedPct: 39,
       execRssBytes: (range === '1h' ? 581.2 : 210 + i * 14) * MiB,
@@ -246,7 +249,23 @@ for (const size of [viewport, mobile]) {
     await page.goto(site.origin + '/#/status');
     const trend = page.locator('[data-metrics-trend]');
     await trend.locator('[data-metrics-alerts]').waitFor();
-    assert.equal(await trend.locator('[data-metrics-chart]').count(), 4);
+    assert.equal(await trend.locator('[data-metrics-chart]').count(), 6);
+    const cpu = trend.locator('[data-metrics-chart="cpu"]'), gc = trend.locator('[data-metrics-chart="gc"]');
+    assert.equal(await cpu.locator('path.metrics-line').count(), 4);
+    await cpu.getByText('201.0%', { exact: true }).waitFor();
+    await cpu.locator('svg').press('Home');
+    await cpu.getByText('190.0%', { exact: true }).waitFor();
+    await gc.getByRole('button', { name: '大回收' }).click();
+    await gc.getByText('7 次', { exact: true }).waitFor();
+    await gc.getByRole('button', { name: '耗时' }).click();
+    await gc.locator('path[data-series="executor-gcMs"]').waitFor();
+    await gc.getByRole('button', { name: '次数' }).click();
+    await gc.getByText('12 次', { exact: true }).waitFor();
+    await gc.getByRole('button', { name: '占比' }).click();
+    await gc.getByText('11.0%', { exact: true }).waitFor();
+    if (process.env.TP_METRICS_SCREENSHOTS) {
+      await trend.locator('.metrics-charts-grid').screenshot({ path: process.env.TP_METRICS_SCREENSHOTS + '/metrics-' + size.width + '.png' });
+    }
     assert.ok((await trend.locator('[data-metrics-chart] svg path.metrics-line').count()) >= 6);
     assert.equal(await page.evaluate(() => document.documentElement.scrollWidth - innerWidth), 0, '状态页不得横向溢出');
     assert.equal(await trend.locator('[style]').count(), 0, '趋势面板严禁出现任何内联 style 属性');

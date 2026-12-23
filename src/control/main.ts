@@ -1,3 +1,4 @@
+import { CONTROL_COUNTERS_HEADER, createRuntimeCounters } from '../core/runtime-metrics.ts';
 // Public TCP listener. Only the execution process can authenticate a browser or accept a trading command.
 import { request as httpRequest, type IncomingMessage, type OutgoingHttpHeaders, type ServerResponse } from 'node:http';
 import { readFileSync, realpathSync } from 'node:fs';
@@ -136,6 +137,7 @@ export function createControl(options: {
     sendJson(response, 200, request.headers.authorization !== undefined && route === 'update' ? readTokenUpdateView(view) : view);
   }
 
+  const runtime = createRuntimeCounters();
   let upstreamCount = 0;
   async function handle(request: IncomingMessage, response: ServerResponse): Promise<void> {
     if (!request.headers.host) { request.resume(); sendJson(response, 421, { code: 'host', message: '访问地址不在允许范围内' }); return; }
@@ -153,6 +155,10 @@ export function createControl(options: {
     if (route || probe) reload();
     const release = active;
     const headers = engineHeaders(request, release.executionBuild, route === null);
+    // The control process supplies its own sample on the private hop. No client header is relayed.
+    if (readiness && request.socket.remoteAddress === '127.0.0.1') {
+      headers[CONTROL_COUNTERS_HEADER] = JSON.stringify(runtime.read());
+    }
     // During the first online migration the v0.63 helper still finishes in the executor-owned hand-off directory.
     const legacy = (route === 'update' || route === 'check' || route === 'apply') && options.importDir;
     if (legacy) {
@@ -240,7 +246,7 @@ export function createControl(options: {
     server,
     reload,
     logs: (opts?: { since?: number; limit?: number }) => logRing.list(opts),
-    close() { clearInterval(poll); if (previousAssetsTimer) { clearTimeout(previousAssetsTimer); previousAssetsTimer = undefined; } previousAssets = undefined; updates.abort(); server.closeAllConnections(); },
+    close() { runtime.close(); clearInterval(poll); if (previousAssetsTimer) { clearTimeout(previousAssetsTimer); previousAssetsTimer = undefined; } previousAssets = undefined; updates.abort(); server.closeAllConnections(); },
   };
 }
 

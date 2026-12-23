@@ -55,3 +55,23 @@ test('a busy or failed funding registration becomes an explicit terminal error s
   const value = service.read({ pairs: [pair], metrics: false, historyHours: [720] }).history[scannerDataPairKey(pair)][720];
   assert.equal(value.status, 'error'); assert.match(value.reason, /繁忙/); assert.equal(value.netPercent, null);
 });
+
+test('live quote index never snapshots the full market and respects removals, resets and relisting', () => {
+  const quoteIndex = new Map(markets.map(q => [q.exchange + ':' + q.symbol, q]));
+  const catalog = new Map(quoteIndex);
+  const service = createPerpetualScannerDataService({
+    clock: () => NOW, quoteIndex, getSnapshot: () => assert.fail('unexpected full-market snapshot'),
+    getMarket: (exchange, symbol) => catalog.get(exchange + ':' + symbol),
+  });
+  const input = { pairs: [pair], metrics: false, historyHours: [] };
+  assert.deepEqual(service.read(input), fixture().service.read(input));
+  quoteIndex.delete(pair.shortKey);
+  assert.throws(() => service.read(input), { status: 400 });
+  quoteIndex.set(pair.shortKey, { ...markets[1], multiplier: 10 });
+  catalog.set(pair.shortKey, { ...markets[1], multiplier: 1 });
+  assert.throws(() => service.read(input), { status: 400 });
+  catalog.set(pair.shortKey, quoteIndex.get(pair.shortKey));
+  assert.deepEqual(service.read(input), fixture().service.read(input));
+  quoteIndex.clear();
+  assert.throws(() => service.read(input), { status: 400 });
+});

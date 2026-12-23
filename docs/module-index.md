@@ -57,7 +57,7 @@
 | 只读 MCP 接入、只读接口令牌、增量历史与持仓风险、资金费机会、执行质量和策略诊断 | [docs/mcp.md](mcp.md) |
 | AI 每日汇报（复用无头 `agy`、独立飞书日报机器人、资产净值日变动与飞书卡片） | [docs/daily-report.md](daily-report.md) |
 | 副服务器巡检（main-watch）、心跳推送、`install-watch.sh` | [docs/watch.md](watch.md) |
-| 崩溃兜底、依赖巡检与运维告警、服务器状态 `/api/host`、读索引 | [docs/observability.md](observability.md) |
+| 崩溃兜底、依赖巡检与运维告警、服务器状态 `/api/host`、四进程 CPU 与 GC 历史、读索引 | [docs/observability.md](observability.md) |
 | CrowdSec 拦截统计、只读采集单元与 `GET /api/crowdsec` | [docs/crowdsec.md](crowdsec.md) |
 | 真实账户上已核实与待实测的事项 | [docs/live-results.md](live-results.md)、[docs/plan.md](plan.md) 第 6 节 |
 | 新模块的启用与数据迁移（一律做进设置页「从工作台导入」面板及其命令行，不要求用户手改 `config.json`） | [docs/module-import.md](module-import.md) |

@@ -1,3 +1,5 @@
+import { CONTROL_COUNTERS_HEADER, createRuntimeCounters, createRuntimeDeltas, countersFrom } from '../src/core/runtime-metrics.ts';
+import { createHealthWatch } from '../src/service/health-watch.ts';
 // Tests for Wave 2 observability & logging (docs/observability.md):
 // 1. 60s time-series metrics persistence (metrics-history.sqlite), 7-day & bounded pruning, downsampling, trend warnings, corrupt DB degradation.
 // 2. Cross-process log aggregation (executor/market/dex/control/mev-worker), backward-compatible logs.sqlite upgrade & rollback,
@@ -616,6 +618,11 @@ test('跨进程日志聚合：market 与 dex 环形缓冲拉取、去重、旧�
     once(slowServer, 'listening'),
   ]);
 
+  const watch = createHealthWatch({ marketSocketPath: marketSock, dexSocketPath: dexSock, notify() {} });
+  await watch.tick();
+  assert.ok(watch.counters().market?.instance);
+  assert.ok(watch.counters().dex?.instance);
+  assert.ok(!JSON.stringify(watch.view()).includes(watch.counters().market!.instance));
   const serviceLog = createServiceLog({ file: join(dir, 'logs.sqlite'), now: () => START + 3_000 });
   serviceLog.append(`执行器开始下单 traceId=${trace}`);
 
@@ -939,13 +946,16 @@ test('P1-1 真实拆分控制面集成：createControl + createExecutorServer �
   const controlPort = (control.server.address() as AddressInfo).port;
   const base = `http://127.0.0.1:${controlPort}`;
 
+  let observed = '';
   const execServer = createExecutorServer({
     executor: h.ex,
     accessToken: 'split-ctrl-access-token',
+    ready: () => true,
     readTokens: tokens,
     browserPort: controlPort,
     executionBuild: 'development',
     views: {
+      observeControl: raw => { observed = raw; },
       metricsHistory: obs.metricsHistory,
       logs: (filter, before, limit) => serviceLog.page({ filter, before, limit }),
       logsQuery: obs.logsQuery,
@@ -970,6 +980,10 @@ test('P1-1 真实拆分控制面集成：createControl + createExecutorServer �
   await once(mismatchExec.listen(mismatchSock), 'listening');
 
   try {
+    const ready = await fetch(base + '/api/ready', { headers: { [CONTROL_COUNTERS_HEADER]: 'forged' } });
+    assert.deepEqual(await ready.json(), { ready: true });
+    assert.equal(ready.headers.get(CONTROL_COUNTERS_HEADER), null);
+    assert.ok(countersFrom(JSON.parse(observed)), '控制面仅透传本机计数，不信任客户端头');
     // 1. 未登录一律 401，绝不泄露控制面日志
     const anon = await fetch(`${base}/api/logs/control`);
     assert.equal(anon.status, 401);
@@ -1308,4 +1322,75 @@ test('P2-2 JSON 导出 2 MiB 字节上限与前端控制面日志合并（表格
   )) as { count: number; items: { source: string }[] };
   assert.equal(mergedJson.count, 2);
   assert.deepEqual(mergedJson.items.map(i => i.source), ['executor', 'control']);
+});
+
+test('进程计数按单调时间差分，兼容重启、过期、缺失、GC 不可用与复位', () => {
+  const real = createRuntimeCounters();
+  try {
+    const sample = real.read()!;
+    assert.ok(sample.cpuUs >= 0 && sample.gcCount !== null && sample.gcCount >= 0);
+    assert.equal(countersFrom({ ...sample, gcCount: -1 }), null);
+    assert.equal(countersFrom({ ...sample, cpuUs: Infinity }), null);
+  } finally { real.close(); }
+  const delta = createRuntimeDeltas(60000);
+  const at = (i: number) => START + i * 60000;
+  const frame = (i: number) => ({ at: at(i), mono: i * 60000, cpuUs: i * 150000000, instance: 'a',
+    gcCount: i * 7, majorCount: i * 2, gcMs: i * 600 });
+  const read = (i: number, data: unknown) => delta('executor', data, at(i));
+  assert.equal(read(0, frame(0)), null);
+  assert.deepEqual(read(1, frame(1)), { cpuPct: 250, spanMs: 60000, gcCount: 7, majorCount: 2, gcMs: 600, gcPct: 1 });
+  assert.equal(read(2, { ...frame(2), instance: 'b' }), null);
+  assert.equal(read(3, frame(2)), null);
+  assert.equal(read(4, frame(5)), null);
+  assert.equal(read(5, frame(5)), null);
+  assert.equal(read(6, { ...frame(6), cpuUs: 0 }), null);
+  assert.equal(read(8, frame(8)), null);
+  assert.equal(read(9, { ...frame(9), gcCount: 0, majorCount: 0, gcMs: 0 })?.gcCount, null);
+  assert.equal(read(10, { ...frame(10), gcCount: null, majorCount: null, gcMs: null })?.gcPct, null);
+  assert.equal(read(11, null), null);
+});
+
+test('四进程 CPU 保峰，GC 次数和耗时累加，缺测与同点覆盖、写失败回滚、裁剪兼容', async t => {
+  const dataDir = mkdtempSync(join(tmpdir(), 'tp-runtime-'));
+  const file = join(dataDir, METRICS_HISTORY_FILE);
+  let i = 0;
+  const now = () => START + 60000 * i;
+  const history = openMetricsHistory({ file, now, log() {} });
+  const db = new DatabaseSync(file);
+  t.after(() => { db.close(); history.close(); rmSync(dataDir, { recursive: true, force: true }); });
+  const sampler = createMetricsSampler(history, {
+    dataDir, now, readHost: async () => makeHostStatus(now()), restTracker: createRestTelemetryTracker(),
+    readCounters: () => {
+      const v = { instance: 'private-counter', at: now(), mono: i * 60000, cpuUs: (i + (i >= 100 ? 2 : 0)) * 60000000,
+        gcCount: i * 3, majorCount: i, gcMs: 300 * i };
+      return { executor: v, market: v, dex: i < 2 ? undefined : v, control: { ...v, gcCount: 0, majorCount: 0, gcMs: 0 } };
+    },
+  });
+  const initial = await sampler.sampleOnce();
+  assert.equal(history.query({ range: '1h' }).points[0]!.runtime, undefined);
+  i++;
+  const first = await sampler.sampleOnce();
+  const live = history.query({ range: '1h' });
+  assert.equal(live.points[1]!.runtime?.control?.gcMs, 0);
+  assert.equal(live.points[1]!.runtime?.dex, undefined);
+  assert.ok(!JSON.stringify(live).includes('private-counter'));
+  for (i = 2; i <= 360; i++) await sampler.sampleOnce();
+  const day = history.query({ range: '24h' });
+  assert.ok(day.points.length <= 240);
+  assert.equal(day.summary.sampleCount, 361);
+  assert.equal(Math.max(...day.points.map(pt => pt.runtime?.executor?.cpuPct ?? 0)), 300);
+  assert.equal(day.points.reduce((sum, pt) => sum + (pt.runtime?.executor?.gcCount ?? 0), 0), 1080);
+  assert.equal(day.points.reduce((sum, pt) => sum + (pt.runtime?.dex?.gcMs ?? 0), 0), 358 * 300);
+  assert.equal(day.points.at(-1)!.runtime?.market?.gcPct, 0.5);
+  assert.equal(day.points.at(-1)!.runtime?.control?.gcPct, 0);
+  db.exec("CREATE TRIGGER fail_runtime BEFORE INSERT ON metrics_runtime BEGIN SELECT RAISE(ABORT, 'full'); END");
+  assert.equal(history.record({ ...first, cpuPct: 98 }), false);
+  assert.equal(db.prepare('SELECT cpu_pct FROM metrics_samples WHERE ts=?').get(first.ts!)!.cpu_pct, 22.4);
+  const count = () => db.prepare('SELECT count(*) n FROM metrics_runtime WHERE ts=?').get(first.ts!)!.n;
+  assert.equal(count(), 3);
+  db.exec('DROP TRIGGER fail_runtime');
+  assert.ok(history.record({ ...initial, ts: first.ts }));
+  assert.equal(count(), 0);
+  history.prune(now() + METRICS_RETENTION_MS + 1);
+  assert.equal(db.prepare('SELECT count(*) n FROM metrics_runtime').get()!.n, 0);
 });

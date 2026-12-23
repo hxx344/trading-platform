@@ -1,3 +1,4 @@
+import { countersFrom, type RuntimeCounters } from '../core/runtime-metrics.ts';
 // The parts the trading service depends on but does not run itself: the public market process, the control process in
 // front of the page, the DEX process and the perpetual collector's venues. A problem that lasts is posted to
 // Feishu once (some repeat while they last) and its end is posted too. Nothing here decides readiness: /api/ready and
@@ -152,6 +153,8 @@ export function createHealthWatch({ marketSocketPath, dexSocketPath, controlPort
   let restartPending: boolean | 'failing' = false;
   const blank = (): ProcessHealth => ({ ok: null, checkedAt: null, lastOkAt: null, error: null, restarts: 0 });
   const market = marketSocketPath ? blank() : null, control = controlPort !== undefined ? blank() : null;
+  // Keep private counters out of the public runtime/status projection.
+  let marketRuntime: RuntimeCounters | null = null, dexRuntime: RuntimeCounters | null = null;
   let marketInstance: string | null = null, marketBuild: string | null = null;
   const dex = dexSocketPath ? blank() : null;
   let dexInstance: string | null = null, dexBuild: string | null = null, dexRestartPending: boolean | 'failing' = false;
@@ -164,11 +167,12 @@ export function createHealthWatch({ marketSocketPath, dexSocketPath, controlPort
   async function checkMarket(): Promise<void> {
     if (!market || !marketSocketPath) return;
     try {
-      const status = await probeMarket(marketSocketPath) as { instance?: unknown; build?: unknown; process?: unknown } | null;
+      const status = await probeMarket(marketSocketPath) as { instance?: unknown; build?: unknown; process?: unknown; runtime?: unknown } | null;
       const instance = typeof status?.instance === 'string' ? status.instance : null;
       const build = typeof status?.build === 'string' && status.build ? status.build : null;
       const proc = status?.process && typeof status.process === 'object' ? status.process as Record<string, unknown> : null;
       record(market, null);
+      marketRuntime = countersFrom(status?.runtime);
       if (proc && typeof proc.rss === 'number' && typeof proc.heapUsed === 'number' && (typeof proc.loopDelayMs === 'number' || proc.loopDelayMs === null)) {
         market.process = { rss: proc.rss, heapUsed: proc.heapUsed, loopDelayMs: proc.loopDelayMs };
       } else {
@@ -199,6 +203,7 @@ export function createHealthWatch({ marketSocketPath, dexSocketPath, controlPort
       const status = await probeDex(dexSocketPath);
       const build = typeof status.build === 'string' && status.build ? status.build : null;
       record(dex, null);
+      dexRuntime = countersFrom(status.runtime);
       dex.process = status.process;
       if (dexInstance && status.instance !== dexInstance) {
         if (build && dexBuild && build !== dexBuild && !status.crash) {
@@ -242,6 +247,7 @@ export function createHealthWatch({ marketSocketPath, dexSocketPath, controlPort
       checkFeeds();
       incidents.flush();
     },
+    counters: () => ({ market: market?.ok ? marketRuntime : null, dex: dex?.ok ? dexRuntime : null }),
     view: () => ({ market, ...(dex ? { dex } : {}), control, incidents: incidents.view() }),
     /** What the service is connected to, one line each, for the page's top bar; parts that are not set up are left out. */
     connections(heartbeat: WatchStatus | null): ConnectionView[] {

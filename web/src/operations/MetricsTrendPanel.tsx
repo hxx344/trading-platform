@@ -4,6 +4,7 @@ import { StatePanel, TableEmpty } from '../StateViews.tsx';
 import { stamp } from '../labels.ts';
 import { useCoarseNow, useLiveResource, type LiveResource } from '../use-live-resource.ts';
 import {
+  GC_VIEWS, runtimeSeries, type GcView,
   MEMORY_VIEWS,
   METRICS_RANGE_OPTIONS,
   buildChartGeometry,
@@ -25,6 +26,7 @@ import './metrics-trend.css';
 const REFRESH_MS = 60_000;
 const MiB = 1024 * 1024;
 
+const CPU_SERIES = runtimeSeries('cpuPct');
 const LOOP_SERIES: readonly SeriesDescriptor[] = [
   { id: 'exec', label: '执行器', toneClass: 'series-1', valueOf: p => p.execLoopP99Ms, format: v => `${v.toFixed(1)} ms` },
   { id: 'market', label: '行情', toneClass: 'series-2', valueOf: p => p.marketLoopP99Ms, format: v => `${v.toFixed(1)} ms` },
@@ -260,6 +262,8 @@ export function MetricsTrendPanel({ onExpired }: { onExpired: () => void }) {
   const [range, setRange] = useState<MetricsRange>('24h');
   const [memory, setMemory] = useState<MemoryView>('exec');
   const series = useMemo(() => memorySeries(memory), [memory]);
+  const [gc, setGc] = useState<GcView>('gcPct');
+  const gcSeries = useMemo(() => runtimeSeries(gc), [gc]);
   const path = metricsHistoryPath(range);
   const live = useLiveResource<MetricsHistoryPayload>(path, { intervalMs: REFRESH_MS, onExpired });
   const data = live.data;
@@ -348,6 +352,19 @@ export function MetricsTrendPanel({ onExpired }: { onExpired: () => void }) {
               </div>
 
               <div className="metrics-charts-grid" key={data.range}>
+                <TrendCard title="进程 CPU" unit="单核 100%" {...chart} series={CPU_SERIES} minFloor={100} testId="cpu"
+                  note="一个核心满载为 100%，多线程可超过 100%。每分钟取区间均值，合并时保留峰值。" />
+                <TrendCard title="垃圾回收 GC" unit={gc === 'gcPct' ? '%' : gc === 'gcMs' ? 'ms' : '次'}
+                  {...chart} series={gcSeries} minFloor={1} testId="gc"
+                  controls={<div className="account-controls" role="group" aria-label="垃圾回收指标">
+                    {GC_VIEWS.map(([key, label]) => (
+                      <button className="button secondary" key={key} type="button" aria-pressed={gc === key} onClick={() => setGc(key)}>{label}</button>
+                    ))}
+                  </div>}
+                  note={gc === 'gcPct' ? '主线程 GC 耗时占采样时长的比例，合并时取峰值。后台线程 CPU 另计。'
+                    : gc === 'majorCount' ? '每个时间窗内主线程记录的大回收次数。'
+                    : gc === 'gcMs' ? '每个时间窗内主线程记录的大小回收总耗时。' : '每个时间窗内主线程记录的大小回收总次数。'}
+                />
                 <TrendCard title="进程内存" unit="MiB" {...chart} series={series} minFloor={64} testId="rss"
                   controls={<div className="account-controls" role="group" aria-label="内存对照进程">
                     {MEMORY_VIEWS.map(([key, label]) => (

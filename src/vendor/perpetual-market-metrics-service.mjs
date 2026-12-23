@@ -44,7 +44,7 @@ function abortable(promise, signal) {
 
 /** Registrations survive browser departure and process restart. Reads validate a
  * whole pair batch before mutating anything and never await the upstream API. */
-export function createPerpetualMarketMetricsService({ getSnapshot, getMarket = () => null, store, clock = Date.now, reader = createPerpetualMetricsReader({ clock }), cacheLimit = 500, maxConcurrent = 3, hostSpacingMs = 350, intervalMs = 1000 } = {}) {
+export function createPerpetualMarketMetricsService({ quoteIndex, getSnapshot, getMarket = () => null, store, clock = Date.now, reader = createPerpetualMetricsReader({ clock }), cacheLimit = 500, maxConcurrent = 3, hostSpacingMs = 350, intervalMs = 1000 } = {}) {
   cacheLimit = Math.max(1, Math.min(500, Number.isInteger(cacheLimit) ? cacheLimit : 500));
   maxConcurrent = Math.max(1, Math.min(8, Number.isInteger(maxConcurrent) ? maxConcurrent : 3));
   const cache = new Map(), dirtyEntries = new Set(), jobs = new Set(), busyHosts = new Set(), hostUntil = new Map(), hostBackoffUntil = new Map();
@@ -178,7 +178,7 @@ export function createPerpetualMarketMetricsService({ getSnapshot, getMarket = (
   }
   function warm(quotes) {
     if (!running) return;
-    if (quotes.length !== 0) observeUniverse(getSnapshot()?.quotes ?? [], clock());
+    if (quotes.length !== 0) observeUniverse(quoteIndex?.values() ?? getSnapshot()?.quotes ?? [], clock());
     const next = new Map();
     for (const quote of quotes) {
       if (next.size >= 4096) break;
@@ -236,7 +236,7 @@ export function createPerpetualMarketMetricsService({ getSnapshot, getMarket = (
     }
     if ((!cache.size && !standby.size) || jobs.size >= maxConcurrent) return;
     const now0 = clock();
-    if (!universe && cache.size) observeUniverse(getSnapshot()?.quotes ?? [], now0);
+    if (!universe && cache.size) observeUniverse(quoteIndex?.values() ?? getSnapshot()?.quotes ?? [], now0);
     const scheduled = [];
     for (const entry of cache.values()) {
       if (!entry.controller && now0 >= entry.retryAt) scheduled.push(entry);
@@ -330,7 +330,7 @@ export function createPerpetualMarketMetricsService({ getSnapshot, getMarket = (
       const hasPairs = Object.hasOwn(input, 'pairs') && input.pairs !== undefined;
       const hasLegs = Object.hasOwn(input, 'legs') && input.legs !== undefined;
       if (hasPairs === hasLegs) throw invalid();
-      const quotes = new Map((getSnapshot()?.quotes ?? []).map(quote => [keyOf(quote), quote])), requested = new Map();
+      const quotes = quoteIndex ?? new Map((getSnapshot()?.quotes ?? []).map(quote => [keyOf(quote), quote])), requested = new Map();
       const registerQuote = quote => {
         const catalog = checkedMarket(quote);
         if (!catalog) throw invalid();

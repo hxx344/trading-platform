@@ -9,7 +9,17 @@ export const METRICS_RANGE_OPTIONS: readonly [MetricsRange, string][] = [
   ['7d', '7 天'],
 ];
 
+type ServiceKey = 'executor' | 'market' | 'dex' | 'control';
+interface RuntimeSample {
+  cpuPct: number;
+  gcPct: number | null;
+  gcMs: number | null;
+  gcCount: number | null;
+  majorCount: number | null;
+  spanMs: number;
+}
 export interface MetricsPointView {
+  runtime?: Partial<Record<ServiceKey, RuntimeSample>>;
   ts: number;
   cpuPct: number | null;
   memUsedPct: number | null;
@@ -140,6 +150,20 @@ export interface SeriesDescriptor {
   toneClass: string;
   valueOf: (pt: MetricsPointView) => number | null;
   format: (value: number) => string;
+}
+
+export const GC_VIEWS = [
+  ['gcPct', '占比'], ['gcMs', '耗时'], ['gcCount', '次数'], ['majorCount', '大回收'],
+] as const;
+export type GcView = typeof GC_VIEWS[number][0];
+export function runtimeSeries(field: GcView | 'cpuPct'): SeriesDescriptor[] {
+  const services = [['executor', '执行器'], ['market', '行情'], ['dex', 'DEX'], ['control', '控制面']] as const;
+  return services.map(([key, label], index) => ({
+    id: key + '-' + field, label, toneClass: 'series-' + (index + 1),
+    valueOf: point => point.runtime?.[key]?.[field] ?? null,
+    format: value => field === 'gcMs' ? formatMs(value) : field === 'gcCount' || field === 'majorCount'
+      ? value + ' 次' : value.toFixed(1) + '%',
+  }));
 }
 
 export const MEMORY_VIEWS = [

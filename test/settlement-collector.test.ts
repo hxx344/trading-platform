@@ -10,7 +10,7 @@ import { openSettlementStore, SETTLEMENT_FILE } from '../src/monitor/settlement-
 import type { FundingHistoryRange, SettledFundingRecord } from '../src/vendor/exchange-funding-history.mjs';
 import type { PerpetualFundingReader } from '../src/vendor/perpetual-funding-reader.mjs';
 import { perpetualPriceIdentity } from '../src/vendor/perpetual-price-history.ts';
-import type { PerpetualMarket } from '../src/vendor/perpetual-stream.mjs';
+import type { PerpetualMarket, PerpetualQuote } from '../src/vendor/perpetual-stream.mjs';
 import { makeTempDir, removeTempDir } from './helpers/temp-dir.ts';
 
 const NOW = Date.UTC(2026, 11, 15), HOUR = 3_600_000, DAY = 24 * HOUR;
@@ -35,12 +35,13 @@ function rows(range: FundingHistoryRange, rate = 0.0001): SettledFundingRecord[]
 function fixture(t: TestContext, reader: PerpetualFundingReader) {
   t.mock.timers.enable({ apis: ['setInterval'] });
   const dir = makeTempDir('tp-settlements-'), file = join(dir, SETTLEMENT_FILE);
+  const quotes = new Map<string, PerpetualQuote>();
   const markets = new Map<string, Map<string, PerpetualMarket>>();
   let now = NOW;
   const open = () => {
     const store = openSettlementStore(file);
     const service = createSettlementCollector({
-      store, clock: () => now, reader, cacheLimit: 2, quotes: new Map(),
+      store, clock: () => now, reader, cacheLimit: 2, quotes,
       getMarket: (exchange, symbol) => markets.get(exchange)?.get(symbol),
     });
     service.start();
@@ -54,7 +55,7 @@ function fixture(t: TestContext, reader: PerpetualFundingReader) {
   }
   t.after(async () => { await close(); removeTempDir(dir); });
   return {
-    file,
+    file, quotes,
     get service() { return active.service; },
     get store() { return active.store; },
     catalog(exchange: string, contracts: PerpetualMarket[]) {
@@ -841,4 +842,28 @@ test('非空应答缺末笔时使用实际刷新时间，首笔未到的其他�
   assert.ok(f.service.progress()?.venues.get('binance')?.speed);
   assert.partialDeepStrictEqual(f.summary(), { scanned: 3, failed: 0, etaCount: 0, etaMs: null, recentBlocked: 1 });
   assert.equal(f.service.fundingIssues({ ...failures, filter: 'new' }).breakdown?.shortReasons?.new, 3);
+});
+
+test('行情重报价不重读归档，周期、上市身份与移除仍即时更新结算表', async t => {
+  const f = fixture(t, async (_market, range) => rows(range));
+  const m = market();
+  f.catalog(m.exchange, [m]);
+  await f.tick();
+  const read = () => f.service.fundingArchive(m.id)!;
+  const first = read();
+  assert.equal(first.schedule?.interval, 8 * HOUR);
+  const quote: PerpetualQuote = { ...m, historyIdentity: perpetualPriceIdentity(m), bid: 90, ask: 92, last: null, mark: null,
+    fundingRate: 0, fundingIntervalHours: 8, nextFundingAt: NOW + 8 * HOUR, sourceTime: NOW, receivedAt: NOW, transport: 'ws' };
+  f.quotes.set(m.id, quote);
+  assert.equal(read(), first);
+  f.quotes.set(m.id, { ...quote, bid: 91 });
+  assert.equal(read(), first);
+  f.quotes.set(m.id, { ...quote, fundingIntervalHours: 4 });
+  assert.equal(read().schedule?.interval, 4 * HOUR);
+  f.quotes.set(m.id, { ...quote, fundingIntervalHours: 4, listedAt: NOW - DAY });
+  assert.equal(read().schedule?.interval, 8 * HOUR);
+  f.quotes.set(m.id, { ...quote, fundingIntervalHours: 1 });
+  assert.equal(read().schedule?.interval, HOUR);
+  f.quotes.clear();
+  assert.equal(read().schedule?.interval, 8 * HOUR);
 });

@@ -1,3 +1,4 @@
+import { SERVICES, createRuntimeDeltas, type MetricService, type RuntimeCounters, type RuntimeSeries } from '../core/runtime-metrics.ts';
 // Persistent 60s time-series operational metrics and trend warnings (docs/observability.md).
 // Stored in an independent database `metrics-history.sqlite` (`CREATE TABLE IF NOT EXISTS`, WAL, bounded size/retention)
 // so rolling back to v0.307.1 is completely lossless. Never returns absolute paths, hostnames, PIDs, or credentials.
@@ -45,6 +46,7 @@ export interface VenueRestCounts {
 }
 
 export interface MetricsSampleInput {
+  runtime?: RuntimeSeries;
   ts?: number;
   cpuPct: number | null;
   memUsedPct: number | null;
@@ -73,6 +75,7 @@ export interface MetricsSampleInput {
 }
 
 export interface MetricsPoint {
+  runtime?: RuntimeSeries;
   ts: number;
   cpuPct: number | null;
   memUsedPct: number | null;
@@ -585,20 +588,18 @@ function toPoint(row: StoredRow): MetricsPoint {
   };
 }
 
-function downsamplePoints(rows: readonly StoredRow[], from: number, to: number): { points: MetricsPoint[]; bucketMs: number } {
-  if (rows.length <= METRICS_MAX_POINTS) {
-    return { points: rows.map(toPoint), bucketMs: METRICS_SAMPLE_MS };
-  }
+function createBuckets(from: number, to: number, reduce: boolean) {
   const span = Math.max(METRICS_SAMPLE_MS, to - from);
-  const bucketMs = Math.max(METRICS_SAMPLE_MS, Math.ceil(span / METRICS_MAX_POINTS));
-  const buckets = new Map<number, MetricsPoint>();
-  for (const row of rows) {
+  const bucketMs = reduce ? Math.max(METRICS_SAMPLE_MS, Math.ceil(span / METRICS_MAX_POINTS)) : METRICS_SAMPLE_MS;
+  const points: MetricsPoint[] = [];
+  let previousIndex = -1;
+  function append(row: StoredRow) {
     const idx = Math.min(METRICS_MAX_POINTS - 1, Math.floor(Math.max(0, row.ts - from) / bucketMs));
-    const slot = from + idx * bucketMs;
-    const prev = buckets.get(slot);
-    if (!prev) {
-      buckets.set(slot, toPoint(row));
-      continue;
+    const prev = points.at(-1);
+    if (!reduce || !prev || previousIndex !== idx) {
+      points.push(toPoint(row));
+      previousIndex = idx;
+      return;
     }
     prev.ts = Math.max(prev.ts, row.ts);
     prev.cpuPct = round1(maxNullable(prev.cpuPct, row.cpuPct));
@@ -622,19 +623,16 @@ function downsamplePoints(rows: readonly StoredRow[], from: number, to: number):
     prev.wsTotalVenues = row.wsTotalVenues ?? prev.wsTotalVenues;
     prev.sqliteTotalBytes = maxNullable(prev.sqliteTotalBytes, row.sqliteTotalBytes);
   }
-  return {
-    points: [...buckets.entries()].sort((a, b) => a[0] - b[0]).map(([, pt]) => pt),
-    bucketMs,
-  };
+  return { points, bucketMs, append };
 }
 
-function aggregateRestByVenue(rows: readonly StoredRow[]): { venue: string; r429: number; r403: number; errors: number }[] {
+function createRestTotals() {
   const totals = new Map<string, VenueRestCounts>();
-  for (const row of rows) {
-    if (!row.restByVenueJson) continue;
+  function add(row: StoredRow) {
+    if (!row.restByVenueJson) return;
     try {
       const parsed: unknown = JSON.parse(row.restByVenueJson);
-      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) continue;
+      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return;
       for (const [key, val] of Object.entries(parsed)) {
         if (!val || typeof val !== 'object' || Array.isArray(val)) continue;
         const venue = cleanVenue(key);
@@ -649,10 +647,11 @@ function aggregateRestByVenue(rows: readonly StoredRow[]): { venue: string; r429
       /* ignore malformed legacy json */
     }
   }
-  return [...totals.entries()]
+  const list = () => [...totals.entries()]
     .map(([venue, counts]) => ({ venue, ...counts }))
     .sort((a, b) => (b.r429 + b.r403 * 2 + b.errors) - (a.r429 + a.r403 * 2 + a.errors) || (a.venue < b.venue ? -1 : 1))
     .slice(0, MAX_REST_VENUES);
+  return { add, list };
 }
 
 /** Redacts an open/read error so no directory path, hostname, or credential reaches the UI or logs. */
@@ -744,6 +743,16 @@ export function openMetricsHistory({
         sqlite_total_bytes INTEGER NOT NULL DEFAULT 0,
         sqlite_top_json TEXT
       );
+      CREATE TABLE IF NOT EXISTS metrics_runtime (
+        ts INTEGER NOT NULL REFERENCES metrics_samples(ts) ON DELETE CASCADE,
+        service TEXT NOT NULL, cpu_pct REAL NOT NULL, span_ms REAL NOT NULL,
+        gc_count INTEGER, major_count INTEGER, gc_ms REAL, gc_pct REAL,
+        PRIMARY KEY(ts, service)
+      ) WITHOUT ROWID;
+      CREATE TRIGGER IF NOT EXISTS metrics_replace_runtime AFTER UPDATE ON metrics_samples
+      BEGIN
+        DELETE FROM metrics_runtime WHERE ts = OLD.ts;
+      END;
       CREATE TABLE IF NOT EXISTS metrics_sqlite_extra (
         ts INTEGER PRIMARY KEY REFERENCES metrics_samples(ts) ON DELETE CASCADE,
         files_json TEXT NOT NULL
@@ -775,6 +784,7 @@ export function openMetricsHistory({
       sqlite_total_bytes = excluded.sqlite_total_bytes, sqlite_top_json = excluded.sqlite_top_json`);
   // Keep large inventories out of the seven-day read. Zero with no inventory is a failed scan
   // (including older samplers). A successful empty directory is encoded as [] instead.
+  const shouldReduce = db.prepare('SELECT 1 FROM metrics_samples WHERE ts BETWEEN ? AND ? LIMIT 1 OFFSET ?');
   const selectRangeStmt = db.prepare(`SELECT
       ts, cpu_pct, mem_used_pct, mem_avail_bytes, disk_used_pct,
       exec_rss_bytes, exec_heap_bytes, exec_loop_p99_ms,
@@ -784,6 +794,26 @@ export function openMetricsHistory({
       ws_reconnect_delta, ws_reconnect_total, ws_live_venues, ws_total_venues,
       CASE WHEN sqlite_total_bytes = 0 AND sqlite_top_json IS NULL THEN NULL ELSE sqlite_total_bytes END AS sqlite_total_bytes
     FROM metrics_samples WHERE ts >= ? AND ts <= ? ORDER BY ts ASC LIMIT ?`);
+  const insertRuntime = db.prepare('INSERT INTO metrics_runtime (ts,service,cpu_pct,span_ms,gc_count,major_count,gc_ms,gc_pct) VALUES (?,?,?,?,?,?,?,?)');
+  // Aggregate in SQLite, never bring four times a week's worth of raw counters into V8.
+  const runtimeRange = db.prepare(`SELECT CASE WHEN $width=0 THEN ts ELSE min($last, CAST((ts-$start)/$width AS INTEGER)) END AS slot,
+    service, max(cpu_pct) cpu, sum(span_ms) span, sum(gc_count) collections, sum(major_count) majors,
+    sum(gc_ms) duration, max(gc_pct) pct FROM metrics_runtime
+    WHERE ts BETWEEN $start AND $end GROUP BY slot,service`);
+  function addRuntime(points: MetricsPoint[], from: number, to: number, width: number) {
+    if (!points.length) return;
+    const last = METRICS_MAX_POINTS - 1;
+    const bySlot = new Map(points.map(p => [width ? Math.min(last, Math.floor((p.ts - from) / width)) : p.ts, p]));
+    for (const row of runtimeRange.iterate({ $width: width, $last: last, $start: from, $end: to })) {
+      const point = bySlot.get(Number(row.slot));
+      const service = row.service as MetricService;
+      if (!point || !SERVICES.includes(service)) continue;
+      (point.runtime ??= {})[service] = {
+        cpuPct: Number(row.cpu), spanMs: Number(row.span), gcCount: numOrNull(row.collections),
+        majorCount: numOrNull(row.majors), gcMs: numOrNull(row.duration), gcPct: numOrNull(row.pct),
+      };
+    }
+  }
   const insertExtra = db.prepare('INSERT INTO metrics_sqlite_extra (ts, files_json) VALUES (?, ?)');
   const selectFiles = db.prepare(`SELECT sqlite_top_json, files_json
     FROM metrics_samples LEFT JOIN metrics_sqlite_extra USING (ts) WHERE ts = ?`);
@@ -859,6 +889,10 @@ export function openMetricsHistory({
           intOrZero(sample.sqliteTotalBytes),
           inventory?.top ?? null,
         );
+        for (const service of SERVICES) {
+          const value = sample.runtime?.[service];
+          if (value) insertRuntime.run(ts, service, value.cpuPct, value.spanMs, value.gcCount, value.majorCount, value.gcMs, value.gcPct);
+        }
         if (inventory?.extra) insertExtra.run(ts, inventory.extra);
         if (ts < prunedAt || ts - prunedAt >= PRUNE_EVERY_MS) prune(ts);
       });
@@ -887,12 +921,12 @@ export function openMetricsHistory({
     const from = at - span;
     const to = at;
     try {
-      const rawRows = selectRangeStmt.all(from, to, METRICS_MAX_ROWS);
-      const stored = rawRows.map(row => toStoredRow(row));
-      const { points, bucketMs } = downsamplePoints(stored, from, to);
-      const lastRow = stored.at(-1) ?? null;
-      const firstRow = stored[0] ?? null;
-
+      const reduce = !!shouldReduce.get(from, to, METRICS_MAX_POINTS);
+      const { points, bucketMs, append } = createBuckets(from, to, reduce);
+      const rest = createRestTotals();
+      // Only the two endpoints and the last 12 raw rows can affect fixed-window alerts.
+      let firstRow: StoredRow | null = null, lastRow: StoredRow | null = null, sampleCount = 0;
+      const recent: StoredRow[] = [];
       let maxExecRss: number | null = null;
       let maxMarketRss: number | null = null;
       let maxDexRss: number | null = null;
@@ -903,7 +937,17 @@ export function openMetricsHistory({
       let totalRest403 = 0;
       let totalRestErrors = 0;
       let totalWsReconnects = 0;
-      for (const row of stored) {
+      for (const raw of selectRangeStmt.iterate(from, to, METRICS_MAX_ROWS)) {
+        const row = toStoredRow(raw);
+        sampleCount++;
+        firstRow ??= row;
+        lastRow = row;
+        if (row.ts >= to - RECENT_WS_WINDOW_MS) {
+          if (recent.length === 12) recent.shift();
+          recent.push(row);
+        }
+        append(row);
+        rest.add(row);
         maxExecRss = maxNullable(maxExecRss, row.execRssBytes);
         maxMarketRss = maxNullable(maxMarketRss, row.marketRssBytes);
         maxDexRss = maxNullable(maxDexRss, row.dexRssBytes);
@@ -916,6 +960,9 @@ export function openMetricsHistory({
         totalWsReconnects += row.wsReconnectDelta;
       }
 
+      if (firstRow && firstRow !== recent[0]) recent.unshift(firstRow);
+      if (lastRow && lastRow !== recent.at(-1)) recent.push(lastRow);
+      if (lastRow) addRuntime(points, from, lastRow.ts, reduce ? bucketMs : 0);
       const first = firstRow && readFiles(firstRow);
       const last = lastRow === firstRow ? first : lastRow && readFiles(lastRow);
       const sqliteGrowthBytes = first && last && first.ts !== last.ts && first.total !== null && last.total !== null
@@ -939,10 +986,10 @@ export function openMetricsHistory({
           sqliteTotalBytes: lastRow.sqliteTotalBytes,
           sqliteTop: last.files.slice(0, SQLITE_TOP_LIMIT),
           sqliteByFile: compareSqliteFiles(first, last),
-          restByVenue: aggregateRestByVenue(stored),
+          restByVenue: rest.list(),
         } : null,
         summary: {
-          sampleCount: stored.length,
+          sampleCount,
           maxExecRssBytes: maxExecRss,
           maxMarketRssBytes: maxMarketRss,
           maxDexRssBytes: maxDexRss,
@@ -955,7 +1002,7 @@ export function openMetricsHistory({
           totalWsReconnects,
           sqliteGrowthBytes,
         },
-        alerts: computeMetricsAlerts(buildAlertPoints(stored, to), { recentAnchorTs: to }),
+        alerts: computeMetricsAlerts(buildAlertPoints(recent, to), { recentAnchorTs: to }),
         writes: { failing: failingSince !== null, since: failingSince, lastError },
       };
     } catch (error) {
@@ -988,6 +1035,7 @@ export type MetricsHistory = ReturnType<typeof openMetricsHistory>;
 export interface MetricsCollectorSources {
   dataDir: string;
   readHost: () => Promise<HostStatus>;
+  readCounters?: () => Partial<Record<MetricService, RuntimeCounters | null | undefined>>;
   readMarketProcess?: () => ProcessMetricsSlice | null | undefined;
   readDexProcess?: () => ProcessMetricsSlice | null | undefined;
   readPerpetual?: () => PerpetualStatusView | null | undefined;
@@ -998,6 +1046,7 @@ export interface MetricsCollectorSources {
 /** Collects one 60s snapshot across host, executor/market/dex processes, REST 429/403, WS reconnects, and SQLite disk usage. */
 export function createMetricsSampler(history: MetricsHistory, sources: MetricsCollectorSources) {
   let prevWsTotal: number | null = null;
+  const delta = createRuntimeDeltas(METRICS_SAMPLE_MS);
   const now = sources.now ?? Date.now;
 
   async function sampleOnce(): Promise<MetricsSampleInput> {
@@ -1032,7 +1081,15 @@ export function createMetricsSampler(history: MetricsHistory, sources: MetricsCo
       ? host.disks.reduce<number | null>((acc, d) => typeof d.usedPercent === 'number' ? maxNullable(acc, d.usedPercent) : acc, null)
       : null;
 
+    const runtime: RuntimeSeries = {};
+    const counters = sources.readCounters?.();
+    const readAt = now();
+    for (const service of SERVICES) {
+      const point = delta(service, counters?.[service], readAt);
+      if (point) runtime[service] = point;
+    }
     const snapshot: MetricsSampleInput = {
+      runtime,
       ts,
       cpuPct: host?.cpu.usagePercent ?? null,
       memUsedPct: host?.memory.usedPercent ?? null,

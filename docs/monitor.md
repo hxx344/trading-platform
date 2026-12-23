@@ -1411,3 +1411,7 @@ Bitget 只有 BTC、ETH、SOL 三个合约走 WebSocket，其余合约靠每 5 �
    - **盘口补查与清理**：Hyperliquid / Entropy 共享 `poll()` 改为按「缺失盘口 → 过期盘口（最老优先）→ 老化盘口」分级调度并对刚查过的空盘口设短冷却，避免空盘口饿死过期盘口并消除 `maxPerMinute` 双定时器唤醒；`observe()` 定期清理已过 `delistingAt` 的下架合约、在线场所超过 10 分钟完全无盘口/标记价/资金费更新的死报价与超期 `sides` 证明（保留仍有新鲜标记价或资金费的合约，兼容资金费套利口径）；`connection.dispose()` 同步清理 `state.funding` 避免旧连接费率观测复活；`refresh()` 无论是否换代均剔除不在目录或已过下架时间的旧报价。
    - **事件循环 p99 减负**：`observe()` 大批量脏报价（>256 条）在常规周期按每批 256 条经 `setImmediate` 分片发布，避免单回合同步 diff + `JSON.stringify` 数千条报价拉高 p99；`venues` 仅在状态变更或 5 秒健康采样更新时推送；合约目录签名改用无 replacer 浅过滤 + SHA-256（64 字节摘要替代数 MB 字符串），5 分钟多所发现错峰 2 秒启动；热路径消除 `sides` 无效对象创建及 `[...connections]` 中间数组分配。
 - **影响面与回滚**：改动范围限于只读行情监控、资金费归档调度与本地缓存，无配置项与数据库迁移，可随时直接回滚至 `v0.306.0`（`sudo bash install.sh --version v0.306.0`）。回归测试见 [oil-funding-guard-and-mem.test.ts](../test/oil-funding-guard-and-mem.test.ts)。
+
+## 合约报价索引和结算检查减负（2026-12-24）
+
+`src/monitor/perpetual.ts` 将随订阅更新的报价索引提供给 `src/vendor/perpetual-{scanner-data,price-history,funding-history,market-metrics}-service.mjs` 的同步校验。保留快照来源兼容，仍逐次校验目录、合约身份、下架时间和输入上限。停止、重置、移除沿用原索引清理，不保留第二份快照。`src/monitor/settlement-collector.ts` 仅记结算条款，`src/vendor/funding-schedule.ts` 和 `perpetual-funding-history.ts` 减少临时数组。保留上市代次、结算窗口、缺口、报价时效和过期语义。错误与缺档仍显示缺失，禁止推断费率为零。不改调度、数据库、交易和告警。随[运行指标更新](observability.md)回滚到 v0.365.1。

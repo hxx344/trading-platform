@@ -1,3 +1,4 @@
+import { CONTROL_COUNTERS_HEADER } from './core/runtime-metrics.ts';
 // Local HTTP surface for the minimal page. It binds to loopback, or to one address the operator chose (a Tailscale IP),
 // checks the Host header against DNS rebinding, hands the session cookie out only in exchange for the access token
 // written to the data directory or for the login password, and requires that cookie plus a custom header on every
@@ -92,6 +93,7 @@ export interface ImportChannel { submit(body: unknown): { id: string; at: number
 
 /** Process status, operator settings and projections supplied by the service composition. */
 export interface ExecutorViews extends OperationsViews {
+  observeControl?(sample: string): void;
   status?(): Record<string, unknown>;
   host?(): Promise<unknown>;
   update?: { status(): unknown; check(): Promise<unknown>; apply(body: unknown): unknown };
@@ -698,6 +700,10 @@ export function createExecutorServer({ executor, accessToken, sessions: given, s
       if (privateSocket) {
         headers[EXECUTION_HEADER] = executionBuild;
         headers[LISTEN_HEADER] = JSON.stringify([browserPort, host ?? null]);
+        const sample = request.headers[CONTROL_COUNTERS_HEADER];
+        if (typeof sample === 'string' && sample.length <= 512) {
+          try { views?.observeControl?.(sample); } catch { /* telemetry cannot affect readiness */ }
+        }
         const check = request.headers[CONFIG_CHECK_HEADER];
         if (configBuild && typeof check === 'string' && /^[a-f0-9]{64}$/.test(check)) headers[CONFIG_MATCH_HEADER] = sameSecret(check, configBuild) ? '1' : '0';
       }

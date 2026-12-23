@@ -10,6 +10,8 @@ export interface PerpetualPriceHistoryStore {
   savePriceHistory?(entry: PerpetualContractCacheEntry): void;
 }
 export interface PerpetualPriceHistoryServiceOptions {
+  /** Live read-only index, used synchronously. The caller owns resets and removals. */
+  quoteIndex?: ReadonlyMap<string, PerpetualQuote>;
   getSnapshot: () => { quotes: PerpetualQuote[] };
   getMarket?: (exchange: string, symbol: string) => PerpetualMarket | undefined | null;
   store?: PerpetualPriceHistoryStore | null;

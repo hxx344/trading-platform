@@ -194,7 +194,8 @@ export function createPerpetualMonitor(options: PerpetualOptions = {}) {
         break;
       }
       case 'quotes':
-        for (const [index, quote] of event.quotes.entries()) {
+        for (let index = 0; index < event.quotes.length; index++) {
+          const quote = event.quotes[index]!;
           const key = `${quote.exchange}:${quote.symbol}`;
           const source = event.fundingTimes?.[index];
           if (source && Number.isSafeInteger(source)) fundingTimes.set(key, source); else fundingTimes.delete(key);
@@ -267,7 +268,7 @@ export function createPerpetualMonitor(options: PerpetualOptions = {}) {
   // settle, then the dirty entries are written back), awaited by settled() before the cache file closes.
   const metricsFetch = metricsOptions?.fetchImpl ?? fetchImpl;
   const marketMetrics = createPerpetualMarketMetricsService({
-    getSnapshot: () => ({ quotes: [...quotes.values()] }), getMarket,
+    quoteIndex: quotes, getSnapshot: () => ({ quotes: [...quotes.values()] }), getMarket,
     store: cache, clock, reader: remote?.metrics ?? createPerpetualMetricsReader({ clock, ...(metricsFetch ? { fetchImpl: metricsFetch } : {}) }),
     ...(metricsOptions?.intervalMs ? { intervalMs: metricsOptions.intervalMs } : {}),
   });
@@ -280,7 +281,7 @@ export function createPerpetualMonitor(options: PerpetualOptions = {}) {
     store: options.settlements, cache, reader: fundingReader, clock, quotes, getMarket,
   }) : undefined;
   const fundingHistory = archive ?? createPerpetualFundingHistoryService({
-    getSnapshot: () => ({ quotes: [...quotes.values()] }), getMarket,
+    quoteIndex: quotes, getSnapshot: () => ({ quotes: [...quotes.values()] }), getMarket,
     getQuote: (exchange, symbol) => quotes.get(`${exchange}:${symbol}`),
     store: cache, clock, reader: fundingReader,
   });
@@ -302,11 +303,11 @@ export function createPerpetualMonitor(options: PerpetualOptions = {}) {
     });
   }
   const priceHistory = createPerpetualPriceHistoryService({
-    getSnapshot: () => ({ quotes: [...quotes.values()] }), getMarket,
+    quoteIndex: quotes, getSnapshot: () => ({ quotes: [...quotes.values()] }), getMarket,
     store: cache, clock, reader: priceReader,
   });
   const scannerData = createPerpetualScannerDataService({
-    getSnapshot: () => ({ quotes: [...quotes.values()] }), getMarket,
+    quoteIndex: quotes, getSnapshot: () => ({ quotes: [...quotes.values()] }), getMarket,
     marketMetrics, fundingHistory, clock,
   });
   // Defer fundamentals and ratio reads while the collector's fresh feedHealth reports eventLoopP99Ms > 80 or cpuPercent > 160.

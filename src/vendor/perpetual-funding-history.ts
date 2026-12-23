@@ -166,23 +166,39 @@ export function fundingWindowTotal(long: PerpetualFundingLeg | undefined, short:
   const asOf = Math.min(long.coverage.to, short.coverage.to), from = asOf - hours * 3_600_000;
   result.asOf = asOf;
   result.freshUntil = fundingFreshUntil(long, short);
-  const totals = [long, short].map(leg => {
-    const rows = leg.records.filter(row => row.time > from && row.time <= asOf);
-    const covered = leg.coverage!.from <= from && leg.coverage!.to >= asOf && leg.records.some(row => row.time <= from) && rows.length > 0;
+  function measure(leg: PerpetualFundingLeg) {
+    let count = 0, sum = 0, preceding = false;
+    // Four or more regular settlements form one complete run. Check this in the same
+    // pass as carry. Keep the full grid logic for jitter, gaps, changes and Kraken.
+    const rows = leg.records;
+    const step = rows.length >= 4 ? rows[1]!.time - rows[0]!.time : 0;
+    let regular = step > 0 && step <= 86_400_000 && step % 60_000 === 0 && leg.exchange !== 'kraken';
+    let previous = 0;
+    for (let i = 0; i < rows.length; i++) {
+      const row = rows[i]!, time = row.time;
+      if (regular && i > 0 && time - previous !== step) regular = false;
+      previous = time;
+      if (time <= from) preceding = true;
+      else if (time > from && time <= asOf) { sum += row.rate; count++; }
+    }
+    const covered = leg.coverage!.from <= from && leg.coverage!.to >= asOf && preceding && count > 0;
     let gaps = gapCache?.get(leg);
     if (!gaps) {
-      gaps = settlementGaps(leg.records, leg.schedule, leg.exchange);
+      gaps = regular ? [] : settlementGaps(rows, leg.schedule, leg.exchange);
       gapCache?.set(leg, gaps);
     }
     const gap = hasSettlementGap(gaps, from, asOf);
     const late = missingKrakenTail(leg, asOf);
-    return { gap, late, count: rows.length, percent: covered && !gap && !late ? rows.reduce((sum, row) => sum + row.rate, 0) * 100 : null };
-  });
-  [result.longCount, result.shortCount] = totals.map(total => total.count);
-  [result.longPercent, result.shortPercent] = totals.map(total => total.percent);
-  if (totals.some(total => total.gap)) return { ...result, status: 'partial', reason: SETTLEMENT_GAP_REASON };
-  if (totals.some(total => total.late)) return { ...result, status: 'partial', reason: KRAKEN_TAIL_REASON };
-  if (totals.some(total => total.percent === null)) return { ...result, status: long.backfillComplete === false || short.backfillComplete === false ? 'pending' : 'partial', reason: long.backfillComplete === false || short.backfillComplete === false ? '正在回补历史结算' : '历史不足或窗口内无结算记录' };
+    return { gap, late, count, percent: covered && !gap && !late ? sum * 100 : null };
+  }
+  const left = measure(long), right = long === short ? left : measure(short);
+  result.longCount = left.count;
+  result.shortCount = right.count;
+  result.longPercent = left.percent;
+  result.shortPercent = right.percent;
+  if (left.gap || right.gap) return { ...result, status: 'partial', reason: SETTLEMENT_GAP_REASON };
+  if (left.late || right.late) return { ...result, status: 'partial', reason: KRAKEN_TAIL_REASON };
+  if (left.percent === null || right.percent === null) return { ...result, status: long.backfillComplete === false || short.backfillComplete === false ? 'pending' : 'partial', reason: long.backfillComplete === false || short.backfillComplete === false ? '正在回补历史结算' : '历史不足或窗口内无结算记录' };
   result.netPercent = result.shortPercent! - result.longPercent!;
   if (!fundingTotalIsFresh(result, now)) return { ...result, status: 'stale', reason: '历史已过期，保留上次累计' };
   if (long.error || short.error) return { ...result, status: 'error', reason: '更新失败，保留上次累计' };

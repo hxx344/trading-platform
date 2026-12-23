@@ -10,6 +10,8 @@ export interface PerpetualContractMetricsStore {
   saveContractMetrics(entry: PerpetualContractCacheEntry): void;
 }
 export interface PerpetualMarketMetricsServiceOptions {
+  /** Live read-only index, used synchronously. The caller owns resets and removals. */
+  quoteIndex?: ReadonlyMap<string, PerpetualQuote>;
   getSnapshot: () => { quotes: PerpetualQuote[] } | null | undefined;
   getMarket?: (exchange: string, symbol: string) => PerpetualMarket | undefined | null;
   store?: PerpetualContractMetricsStore | null;

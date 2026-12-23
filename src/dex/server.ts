@@ -1,3 +1,4 @@
+import { createRuntimeCounters } from '../core/runtime-metrics.ts';
 // DEX 价差服务的本机套接字（docs/dexspread.md 第 11.2 节）：status、page（页面接口转发）、var-token（执行面推送 token）。
 // 读完整个请求体才处理、才应答；不认识会话与只读令牌，鉴权都在执行面。
 import { randomUUID } from 'node:crypto';
@@ -82,6 +83,7 @@ export function createDexServer(handlers: DexHandlers, build: string) {
   const inflight = new Set<Promise<void>>();
   const loop = monitorEventLoopDelay({ resolution: 20 });
   loop.enable();
+  const runtime = createRuntimeCounters();
   let loopReset = performance.now(), lastLoopMs: number | null = null;
   const processStatus = () => {
     // 一分钟一个窗口；读的是上一个完整窗口的 p99（刚启动时是当前窗口）。
@@ -94,7 +96,7 @@ export function createDexServer(handlers: DexHandlers, build: string) {
     if (closed) { res.destroy(); return; }
     res.setHeader(DEX_INSTANCE_HEADER, instance);
     if (req.method === 'GET' && req.url === DEX_PATH + 'status') {
-      const status: DexStatus = { build, instance, protocol: DEX_PROTOCOL, process: processStatus(), crash: handlers.crash(), token: handlers.tokenDigest(), alerts: handlers.alerts?.() ?? [] };
+      const status: DexStatus = { build, instance, protocol: DEX_PROTOCOL, process: processStatus(), runtime: runtime.read(), crash: handlers.crash(), token: handlers.tokenDigest(), alerts: handlers.alerts?.() ?? [] };
       return json(res, 200, status);
     }
     if (req.method === 'GET' && req.url === DEX_PATH + 'accounts') {
@@ -163,6 +165,7 @@ export function createDexServer(handlers: DexHandlers, build: string) {
     close(drainMs = DEX_SHUTDOWN_DRAIN_MS): Promise<void> {
       if (closePromise) return closePromise;
       closed = true;
+      runtime.close();
       loop.disable();
       if (server.listening) server.close();
       server.closeIdleConnections();

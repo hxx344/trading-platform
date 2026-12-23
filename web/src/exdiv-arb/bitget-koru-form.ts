@@ -1,6 +1,8 @@
 // Bitget 50× 跨所四腿 + 海力士保证金护盾纯函数工具（无 DOM 依赖，供页面与 Node 单测共用）。
 // 与唯一契约真相源 src/exdiv-arb/bitget-koru/types.ts（含 previewId / expectedTermsRevision / expiresAt / risk.reduceOnlyWindowActive）1:1 对齐。
 
+import type { TradingAccountOption } from '../../../src/exdiv-arb/bitget-koru/types.ts';
+export type { TradingAccountOption };
 export type BitgetKoruVenue = 'bitget' | 'binance' | 'okx';
 export type BitgetKoruSymbol = 'KORUUSDT' | 'SKHYNIXUSDT' | 'SKHYUSDT';
 export type CounterVenue = 'binance' | 'okx';
@@ -225,6 +227,7 @@ export interface BitgetKoruAccountView {
 }
 
 export interface BitgetKoruAccountsView {
+  trading?: TradingAccountOption[];
   bitget: BitgetKoruAccountView;
   binance: BitgetKoruAccountView;
   okx: BitgetKoruAccountView[];
@@ -1452,6 +1455,16 @@ export function validateBinanceAccountInput(input: {
   return null;
 }
 
+export function tradingAccountText(option: TradingAccountOption): string {
+  const source = option.source === 'oil' ? '托管' : '原生';
+  const mode = option.accountMode === 'portfolio-margin' ? '统一账户' : option.accountMode === 'standard' ? '标准 U 本位' : '全仓';
+  return `${source} · UID ${option.uidMasked} · ${mode}`;
+}
+
+export function tradingImportPayload(option: TradingAccountOption) {
+  return { source: option.source, importId: option.importId };
+}
+
 export function validateOkxAddInput(input: {
   source: BitgetKoruAccountSource;
   label: string;
@@ -1639,7 +1652,11 @@ export const REFUSAL_HINTS: Readonly<Record<string, string>> = {
   account_credentials_revoked:
     '账户凭据已不可用或被 L207 吊销，无法执行远端核验或交易，请重新配置或轮换凭据。',
   platform_account_missing:
-    '平台尚未配置对应的复用账户（native / oil），请先在「交易账户」页面完成配置或改选独立专户。',
+    '没有可用的交易账户，请检查「交易账户」中的配置、启用状态和账户模式。',
+  trading_account_changed:
+    '交易账户或四腿绑定已变化，或交易所返回的 UID 与绑定不符。请核对后重新选择。',
+  account_import_cancelled:
+    '账户导入已取消，请刷新并核对当前绑定。',
   native_account_missing:
     '平台尚未配置 native Bitget 账户，请先在「交易账户」页面配置或改用独立专户。',
   duplicate_account_id:

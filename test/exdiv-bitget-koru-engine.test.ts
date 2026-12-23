@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
@@ -992,12 +992,147 @@ test('占用配额期间停止，锁内不得受理任务或发送订单', async
   }, { reserveL205Quota: async () => { entered(); await wait; return { blocked: false }; } });
 });
 
+test('交易账户导入按两所来源绑定，单号清除原专户，不复制密钥，不发单，按原号重放', async () => {
+  const bg = { uid: `engine-bg-${process.pid}`, apiKey: 'native-bg-key', apiSecret: 'native-bg-secret', passphrase: 'native-bg-pass' };
+  const bn = { uid: `engine-bn-${process.pid}`, apiKey: 'oil-bn-key', apiSecret: 'oil-bn-secret', accountType: 'standard' };
+  let available = true;
+  const loaders = {
+    nativeBitget: { load: () => available ? bg : null },
+    oilBinance: { load: () => bn },
+  };
+  await withEngine(async (e, h, dir) => {
+    const { trading } = e.stateView().accounts;
+    assert.deepEqual(trading.map(a => [a.venue, a.source, a.accountMode, a.bound]), [
+      ['bitget', 'native', 'cross', false], ['binance', 'oil', 'standard', false],
+    ]);
+    const request = (index: number) => ({ source: trading[index].source, importId: trading[index].importId });
+    const first = await e.configureBitgetAccount(request(0), { requestId: 'bg-import' });
+    assert.equal(first.accounts.bitget.accountId, 'bitget-native');
+    assert.equal(first.accounts.bitget.configured, true);
+    assert.deepEqual(await e.configureBitgetAccount(request(0), { requestId: 'bg-import' }), first);
+    const second = await e.configureBinanceAccount({ ...request(1), accountMode: 'portfolio-margin' }, { requestId: 'bn-import' });
+    assert.equal(second.accounts.binance.accountMode, 'standard');
+    assert.equal(second.accounts.binance.source, 'oil');
+    assert.equal(second.accounts.binance.configured, true);
+    assert.ok(second.accounts.trading.every(a => a.bound));
+    const file = readFileSync(join(dir, EXDIV_BITGET_KORU_ACCOUNTS_FILE), 'utf8');
+    assert.equal(JSON.parse(file).bitget, null);
+    assert.equal(JSON.parse(file).binance, null);
+    for (const a of [bg, bn]) {
+      for (const value of [a.apiKey, a.apiSecret, a.uid]) assert.ok(!(JSON.stringify(second) + file).includes(value));
+    }
+    available = false;
+    assert.equal(e.stateView().accounts.bitget.status, 'unavailable');
+    assert.equal(e.stateView().accounts.trading.some(a => a.venue === 'bitget'), false);
+    assert.equal(h.orders.length, 0);
+  }, loaders);
+});
+
+test('导入前或核验中换密钥、远端 UID 失配、只读及来源撤销均不替换原专户', async () => {
+  const bg = { uid: `engine-bg-${process.pid}`, apiKey: 'bg-trading-key', apiSecret: 'bg-secret', passphrase: 'bg-pass' };
+  let readOnly = false;
+  await withEngine(async (e, h, dir) => {
+    const file = join(dir, EXDIV_BITGET_KORU_ACCOUNTS_FILE);
+    const original = readFileSync(file, 'utf8');
+    const selection = () => ({ source: 'native', importId: e.stateView().accounts.trading[0].importId });
+    const stale = selection();
+    bg.apiSecret = 'new-secret';
+    await assert.rejects(e.configureBitgetAccount(stale, { requestId: 'stale' }), { code: 'trading_account_changed' });
+    const running = e.configureBitgetAccount(selection(), { requestId: 'changed' });
+    bg.passphrase = 'new-pass';
+    await assert.rejects(running, { code: 'trading_account_changed' });
+    h.venues.bitget.uid = 'another-uid';
+    await assert.rejects(e.configureBitgetAccount(selection(), { requestId: 'uid' }), { code: 'trading_account_changed' });
+    h.venues.bitget.uid = bg.uid;
+    h.venues.bitget.readOnly = true;
+    await assert.rejects(e.configureBitgetAccount(selection(), { requestId: 'readonly' }), { code: 'read_only_key_rejected' });
+    const previous = selection();
+    readOnly = true;
+    assert.deepEqual(e.stateView().accounts.trading, []);
+    await assert.rejects(e.configureBitgetAccount(previous, { requestId: 'revoked' }), { code: 'platform_account_missing' });
+    assert.equal(e.stateView().accounts.bitget.accountId, 'bitget-dedicated');
+    assert.equal(readFileSync(file, 'utf8'), original);
+    assert.equal(h.orders.length, 0);
+  }, { nativeBitget: { load: () => bg }, readAssetReadOnlyKeys: () => ({ bitgetApiKeys: readOnly ? [bg.apiKey] : [] }) });
+});
+
+test('托管 Binance 统一账户按来源核验，模式更改后不复用原绑定', async () => {
+  const dir = makeTempDir();
+  const h = createFakeBitgetKoruHarness();
+  let accountType: 'portfolio-margin' | 'standard' = 'portfolio-margin';
+  const paths: string[] = [];
+  const engine = createBitgetKoruEngine({
+    dataDir: dir, now: h.now,
+    oilBinance: { load: () => ({ uid: h.venues.binance.uid, apiKey: 'oil-key', apiSecret: 'oil-secret', accountType }) },
+    fetch: async (url, init) => {
+      const path = new URL(url).pathname;
+      paths.push(path);
+      const response = await h.fetch(url, init);
+      if (path !== '/sapi/v1/account/apiRestrictions') return response;
+      return Response.json({ ...await response.json(), enableFutures: false, enablePortfolioMarginTrading: true });
+    },
+  });
+  try {
+    const { importId, source } = engine.stateView().accounts.trading[0];
+    const result = await engine.configureBinanceAccount({ importId, source }, { requestId: 'pm-import' });
+    assert.equal(result.accounts.binance.accountMode, 'portfolio-margin');
+    assert.equal(result.accounts.binance.configured, true);
+    assert.ok(paths.includes('/papi/v1/um/accountConfig'));
+    accountType = 'standard';
+    assert.equal(engine.stateView().accounts.binance.status, 'unavailable');
+    assert.equal(engine.stateView().accounts.trading[0].bound, false);
+  } finally {
+    engine.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('导入写入新绑定失败时原专户记录和凭据一并保留', async () => {
+  await withEngine(async (e, h, dir) => {
+    const db = new DatabaseSync(join(dir, 'exdiv-bitget-koru.sqlite'));
+    try {
+      db.exec(`CREATE TRIGGER reject_import BEFORE INSERT ON pool_accounts WHEN new.kind = 'native'
+        BEGIN SELECT RAISE(ABORT, 'reject import'); END;`);
+      const { importId, source } = e.stateView().accounts.trading[0];
+      await assert.rejects(e.configureBitgetAccount({ source, importId }, { requestId: 'db-failure' }), /reject import/);
+      assert.equal(e.stateView().accounts.bitget.accountId, 'bitget-dedicated');
+      assert.equal(e.stateView().accounts.bitget.configured, true);
+      assert.equal(h.orders.length, 0);
+    } finally {
+      db.close();
+    }
+  }, { nativeBitget: { load: () => ({ uid: `engine-bg-${process.pid}`, apiKey: 'native-key', apiSecret: 'native-secret', passphrase: 'native-pass' }) } });
+});
+
+test('首次导入交易账户无需凭据文件，重启仍按来源解析，换 UID 不跟随', async () => {
+  const dir = makeTempDir();
+  const h = createFakeBitgetKoruHarness();
+  const bg = { uid: h.venues.bitget.uid, apiKey: 'native-key', apiSecret: 'native-secret', passphrase: 'native-pass' };
+  const options = { dataDir: dir, now: h.now, fetch: h.fetch, nativeBitget: { load: () => bg } };
+  let engine = createBitgetKoruEngine(options);
+  try {
+    const { importId, source } = engine.stateView().accounts.trading[0];
+    await engine.configureBitgetAccount({ importId, source }, { requestId: 'first' });
+    assert.equal(existsSync(join(dir, EXDIV_BITGET_KORU_ACCOUNTS_FILE)), false);
+    engine.close();
+    engine = createBitgetKoruEngine(options);
+    assert.equal(engine.stateView().accounts.bitget.configured, true);
+    bg.uid = 'replacement-uid';
+    assert.equal(engine.stateView().accounts.bitget.status, 'unavailable');
+    assert.equal(h.orders.length, 0);
+  } finally {
+    engine.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test('有仓时切换为其他 UID 的 native 账户拒绝且保留持仓与占用', async () => {
   await withEngine(async (e, h) => {
     const opened = await execWithPreview(e, 'open', { targetKoruUsd: 5000 }, { requestId: 'seed' });
     const uid = h.venues.bitget.uid;
     h.venues.bitget.uid = 'bg-uid-20002';
-    await assert.rejects(() => e.configureBitgetAccount({ source: 'native' }, { requestId: 'replace' }),
+    const importId = e.stateView().accounts.trading[0].importId;
+    await assert.rejects(() => e.configureBitgetAccount({ source: 'native', importId }, { requestId: 'replace' }),
       (err: unknown) => err instanceof BitgetKoruError && err.code === 'account_has_position_or_unresolved');
     assert.equal(e.stateView().exposure.koruBitgetLongShares, opened.state.exposure.koruBitgetLongShares);
     assert.ok(e.l205Claims().some(c => c.venue === 'bitget' && c.uid === uid));

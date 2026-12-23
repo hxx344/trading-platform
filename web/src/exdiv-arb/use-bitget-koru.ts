@@ -28,6 +28,9 @@ import {
   parseUtc8TimestampStrict,
   previewContextKey,
   previewMismatch,
+  tradingAccountText,
+  tradingImportPayload,
+  type TradingAccountOption,
   validateBinanceAccountInput,
   validateBitgetAccountInput,
   validateCloseInput,
@@ -906,6 +909,40 @@ export function useBitgetKoru(onExpired: () => void, enabled = true) {
   };
 
   // 8. 账户凭据配置（内存 RequestIds，绝不将密钥写入 sessionStorage）
+  const onImportAccount = async (option: TradingAccountOption) => {
+    const { venue, importId } = option;
+    if (busyRef.current || pollBlocked || !state || option.bound || !importId) return;
+    const name = venue === 'bitget' ? 'Bitget' : 'Binance';
+    const current = state.accounts[venue];
+    const replacing = current.status !== 'missing';
+    const warning = replacing
+      ? `将替换四腿当前的 ${current.label}（UID ${current.uidMasked ?? '未知'}）${current.source === 'dedicated' ? '，并清除原专用凭据' : ''}。`
+      : '';
+    setBusySync(`import-${venue}`);
+    try {
+      const ok = await confirm(
+        `${name} ${tradingAccountText(option)}。${warning}四腿将使用此交易账户，移除来源后无法继续使用。导入不会下单。`,
+        { title: `从交易账户导入 ${name}`, confirmLabel: replacing ? '确认替换' : '确认导入', tone: replacing ? 'danger' : 'default' },
+      );
+      if (!ok || !isAlive()) return;
+      if (pollBlockedRef.current || !stateRef.current?.accounts.trading?.some(a => a.importId === importId && !a.bound)) {
+        setBanner({ tone: 'warning', text: '账户信息已变化或过期，请核对后重新选择。' });
+        return;
+      }
+      if (venue === 'bitget') clearBitgetSecrets();
+      else clearBinanceSecrets();
+      const payload = tradingImportPayload(option);
+      await credIdsRef.current.run(`bg-account-${venue}`, importId, requestId =>
+        writeTradeRequest(`${BASE}/accounts/${venue}`, { requestId, ...payload }, { timeoutMs: 25_000 }));
+      await refresh();
+      if (isAlive()) setBanner({ tone: 'success', text: `已核验并导入 ${name} 交易账户（UID ${option.uidMasked}）` });
+    } catch (err) {
+      handleError(err, `导入 ${name} 交易账户失败`);
+    } finally {
+      setBusySync(null);
+    }
+  };
+
   const onSaveBitgetAccount = async () => {
     if (busyRef.current) return;
     const errMsg = validateBitgetAccountInput({
@@ -1170,6 +1207,7 @@ export function useBitgetKoru(onExpired: () => void, enabled = true) {
     bitgetPassphrase,
     setBitgetPassphrase,
     clearBitgetSecrets,
+    onImportAccount,
     onSaveBitgetAccount,
     binanceLabel,
     setBinanceLabel,

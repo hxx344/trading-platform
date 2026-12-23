@@ -282,9 +282,9 @@ export function createBitgetKoruAccounts(options: AccountsManagerOptions) {
     checkIdentity();
     if (source === 'native') {
       const loaded = options.nativeBitget?.load?.();
-      if (!loaded) return null;
+      if (!loaded?.uid) return null;
       if (isReadOnlyAssetKey('bitget', loaded.apiKey)) return null;
-      const uid = loaded.uid ?? 'native-bitget';
+      const uid = loaded.uid;
       return {
         accountId: 'bitget-native',
         venue: 'bitget',
@@ -321,9 +321,9 @@ export function createBitgetKoruAccounts(options: AccountsManagerOptions) {
     if (source === 'native' || source === 'oil') {
       const loader = source === 'native' ? options.nativeBinance : options.oilBinance;
       const loaded = loader?.load?.();
-      if (!loaded) return null;
+      if (!loaded?.uid) return null;
       if (isReadOnlyAssetKey('binance', loaded.apiKey)) return null;
-      const uid = loaded.uid ?? `${source}-binance`;
+      const uid = loaded.uid;
       return {
         accountId: `binance-${source}`,
         venue: 'binance',

@@ -16,6 +16,7 @@ import {
   MAX_OKX_POOL_DEDICATED_ACCOUNTS,
   POOL_FAULT_POLICY_LABELS,
   type BinanceAccountMode,
+  tradingAccountText,
   type BitgetKoruAccountSource,
   type BitgetKoruAccountView,
   type BitgetKoruStateView,
@@ -40,6 +41,35 @@ function statusLabel(status: BitgetKoruAccountView['status'], configured: boolea
   if (status === 'unavailable') return '凭据不可用';
   if (status === 'disabled') return '已停用';
   return '未配置';
+}
+
+function TradingAccountImport({ venue, state, vm }: {
+  venue: 'bitget' | 'binance';
+  state: BitgetKoruStateView;
+  vm: BitgetKoruVm;
+}) {
+  const options = state.accounts.trading?.filter(a => a.venue === venue);
+  const name = venue === 'bitget' ? 'Bitget' : 'Binance';
+  return (
+    <div className="exdiv-form-actions">
+      {options?.length ? options.map(option => (
+        <div className="exdiv-form-actions" key={option.importId}>
+          <span className="muted">{tradingAccountText(option)}</span>
+          {option.bound ? <span className="exdiv-pill ok">已导入</span> : (
+            <button
+              type="button"
+              className="button secondary exdiv-btn-sm"
+              disabled={vm.busy || vm.pollBlocked || !!state.activeJob}
+              onClick={() => void vm.onImportAccount(option)}
+            >
+              从交易账户导入
+            </button>
+          )}
+        </div>
+      )) : <span className="muted">暂无可导入的 {name} 交易账户</span>}
+      <a href={`#/native-accounts/${venue}`}>管理交易账户</a>
+    </div>
+  );
 }
 
 export function BitgetKoruAccountsPanel({
@@ -95,7 +125,7 @@ export function BitgetKoruAccountsPanel({
           <div>
             <h2>账户与凭据池管理</h2>
             <p className="muted">
-              凭据仅落盘 0600 隔离文件并在签名前复核 L207 身份；资产账本只读 Key 严禁接入。所有密钥提交、取消或切页即内存清零。
+              可直接使用「交易账户」中已启用的账户，无需重填密钥。导入后依赖原账户，移除来源将停用该绑定。资产账本只读密钥不可用。
             </p>
           </div>
           <div className="exdiv-bg-venue-toggle" role="group" aria-label="切换对手所">
@@ -165,6 +195,7 @@ export function BitgetKoruAccountsPanel({
             ) : (
               <div className="exdiv-bg-l205-box is-owned">本模块归属清晰：未检测到 Bitget 外部存量仓位。</div>
             )}
+            <TradingAccountImport venue="bitget" state={state} vm={vm} />
             <details>
               <summary className="muted"><KeyRound size={13} aria-hidden="true" /> 配置 / 轮换 Bitget 主账户凭据</summary>
               <div className="exdiv-stack">
@@ -246,6 +277,7 @@ export function BitgetKoruAccountsPanel({
             ) : (
               <div className="exdiv-bg-l205-box is-owned">本模块归属清晰：未检测到 Binance 外部存量仓位。</div>
             )}
+            <TradingAccountImport venue="binance" state={state} vm={vm} />
             <details>
               <summary className="muted"><KeyRound size={13} aria-hidden="true" /> 配置 / 轮换 Binance 对手账户凭据</summary>
               <div className="exdiv-stack">

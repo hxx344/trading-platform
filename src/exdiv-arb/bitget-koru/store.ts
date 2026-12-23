@@ -145,7 +145,7 @@ export interface BitgetKoruStore {
   listPoolAccounts(venue?: BitgetKoruVenue): BitgetKoruPoolAccountRecord[];
   getPoolAccount(accountId: string): BitgetKoruPoolAccountRecord | null;
   getPoolAccountByVenueUid(venue: BitgetKoruVenue, uid: string): BitgetKoruPoolAccountRecord | null;
-  upsertPoolAccount(record: BitgetKoruPoolAccountRecord): BitgetKoruPoolAccountRecord;
+  upsertPoolAccount(record: BitgetKoruPoolAccountRecord, replaceId?: string): BitgetKoruPoolAccountRecord;
   deletePoolAccount(accountId: string): boolean;
   listAccountPositions(venue?: BitgetKoruVenue): BitgetKoruAccountPositionRecord[];
   getAccountPosition(venue: BitgetKoruVenue, uid: string): BitgetKoruAccountPositionRecord | null;
@@ -485,7 +485,10 @@ export function openBitgetKoruStore(
       return row ? (JSON.parse(row.json) as BitgetKoruPoolAccountRecord) : null;
     };
 
-    const upsertPoolAccount = (record: BitgetKoruPoolAccountRecord): BitgetKoruPoolAccountRecord => tx(() => {
+    const upsertPoolAccount = (record: BitgetKoruPoolAccountRecord, replaceId?: string): BitgetKoruPoolAccountRecord => tx(() => {
+      if (replaceId && replaceId !== record.accountId) {
+        db.prepare('DELETE FROM pool_accounts WHERE account_id = ? AND venue = ?').run(replaceId, record.venue);
+      }
       db.prepare(`
         INSERT INTO pool_accounts(account_id, venue, kind, uid, main_uid, label, enabled, max_koru_shares, max_hynix_usd, pos_mode, json, created_at, updated_at)
         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)

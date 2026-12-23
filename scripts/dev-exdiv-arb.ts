@@ -503,7 +503,13 @@ function createDevBitgetKoruEngine(): BitgetKoruEngine {
       legs: buildLegs(),
       errors: [],
     },
-    accounts,
+    accounts: {
+      ...accounts,
+      trading: [
+        { venue: 'bitget', source: 'native', uidMasked: '7710…4421', accountMode: 'cross', importId: 'dev-bitget', bound: accounts.bitget.source === 'native' },
+        { venue: 'binance', source: 'oil', uidMasked: '3308…8812', accountMode: 'standard', importId: 'dev-binance', bound: accounts.binance.source === 'oil' },
+      ],
+    },
     risk: buildRisk(),
     exposure: {
       koruBitgetLongShares: '0',
@@ -873,6 +879,7 @@ function createDevBitgetKoruEngine(): BitgetKoruEngine {
         ...accounts,
         bitget: {
           ...accounts.bitget,
+          source: input.source === 'native' ? 'native' : 'dedicated',
           label: typeof input.label === 'string' && input.label.trim() ? input.label.trim() : accounts.bitget.label,
           enabled: typeof input.enabled === 'boolean' ? input.enabled : accounts.bitget.enabled,
           updatedAt: Date.now(),
@@ -887,6 +894,7 @@ function createDevBitgetKoruEngine(): BitgetKoruEngine {
         ...accounts,
         binance: {
           ...accounts.binance,
+          source: input.source === 'oil' ? 'oil' : 'dedicated',
           label: typeof input.label === 'string' && input.label.trim() ? input.label.trim() : accounts.binance.label,
           enabled: typeof input.enabled === 'boolean' ? input.enabled : accounts.binance.enabled,
           updatedAt: Date.now(),

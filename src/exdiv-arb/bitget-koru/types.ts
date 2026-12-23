@@ -620,6 +620,15 @@ export interface BitgetKoruL205Claim {
   qtyBySymbol: Record<string, string>;
 }
 
+export interface TradingAccountOption {
+  venue: 'bitget' | 'binance';
+  source: Exclude<BitgetKoruAccountSource, 'dedicated'>;
+  uidMasked: string;
+  accountMode: BinanceAccountMode | 'cross';
+  importId: string;
+  bound: boolean;
+}
+
 export interface BitgetKoruStateView {
   version: 1;
   updatedAt: number;
@@ -630,6 +639,7 @@ export interface BitgetKoruStateView {
     bitget: BitgetKoruAccountView;
     binance: BitgetKoruAccountView;
     okx: BitgetKoruAccountView[];
+    trading: TradingAccountOption[];
   };
   risk: BitgetKoruRiskView;
   exposure: BitgetKoruExposureView;

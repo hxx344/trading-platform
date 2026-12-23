@@ -221,6 +221,10 @@ function makeBitgetKoruState(now, overrides = {}) {
       errors: [],
     },
     accounts: {
+      trading: [
+        { venue: 'bitget', source: 'native', uidMasked: '7710…4421', accountMode: 'cross', importId: 'choose-bg', bound: false },
+        { venue: 'binance', source: 'oil', uidMasked: '3308…8812', accountMode: 'portfolio-margin', importId: 'choose-bn', bound: false },
+      ],
       bitget: {
         accountId: 'bitget-dedicated',
         venue: 'bitget',
@@ -473,6 +477,7 @@ test('Bitget 50× 四腿专页：真实 types.ts 契约、双视口、两步确�
   const closePosts = [];
   const rebalancePosts = [];
   const okxUpdatePosts = [];
+  const imports = [];
   const stopPosts = [];
   const stopPath = tradeRequestWritePath('/api/exdiv-arb/bitget-koru/stop');
   let dropNextStop = false;
@@ -549,9 +554,19 @@ test('Bitget 50× 四腿专页：真实 types.ts 契约、双视口、两步确�
       };
       await json(route, currentState);
     });
-    await page.route('**' + tradeRequestWritePath('/api/exdiv-arb/bitget-koru/accounts/bitget'), async route => {
-      await json(route, currentState);
-    });
+    for (const venue of ['bitget', 'binance']) {
+      await page.route('**' + tradeRequestWritePath('/api/exdiv-arb/bitget-koru/accounts/' + venue), async route => {
+        const body = route.request().postDataJSON();
+        if (body.source !== 'dedicated') {
+          imports.push(body);
+          const option = currentState.accounts.trading.find(a => a.venue === venue);
+          option.bound = true;
+          Object.assign(currentState.accounts[venue], { source: option.source, accountId: venue + '-' + option.source,
+            uidMasked: option.uidMasked, accountMode: option.accountMode });
+        }
+        await json(route, currentState);
+      });
+    }
     await page.route('**' + tradeRequestWritePath('/api/exdiv-arb/bitget-koru/accounts/okx/update'), async route => {
       const body = route.request().postDataJSON();
       okxUpdatePosts.push(body);
@@ -874,6 +889,33 @@ test('Bitget 50× 四腿专页：真实 types.ts 契约、双视口、两步确�
   assert.equal(await desktop.locator('[data-testid="bg-cred-bitget-key"]').inputValue(), '');
   assert.equal(await desktop.locator('[data-testid="bg-cred-bitget-secret"]').inputValue(), '');
 
+  // 8) 导入按当前交易账户确认，取消不提交，手填密钥不进入导入请求。
+  const bg = desktop.getByTestId('bg-account-bitget');
+  const bn = desktop.getByTestId('bg-account-binance');
+  const importButton = { name: '从交易账户导入', exact: true };
+  await bg.locator('summary').click();
+  await bg.scrollIntoViewIfNeeded();
+  if (process.env.TP_KORU_SCREEN) await desktop.getByTestId('bg-accounts-panel').screenshot({ path: process.env.TP_KORU_SCREEN + '-accounts.png' });
+  await bg.locator('summary').click();
+  await desktop.getByTestId('bg-cred-bitget-secret').fill('draft-not-for-import');
+  await bg.getByRole('button', importButton).click();
+  const dialog = desktop.getByRole('dialog');
+  assert.match(await dialog.textContent(), /7710…4421.*清除原专用凭据/);
+  await desktop.keyboard.press('Escape');
+  await dialog.waitFor({ state: 'hidden' });
+  assert.equal(imports.length, 0);
+  for (const card of [bg, bn]) {
+    await card.getByRole('button', importButton).click();
+    await dialog.getByRole('button', { name: '确认替换' }).click();
+    await card.getByText('已导入', { exact: true }).waitFor();
+  }
+  assert.equal(await desktop.getByTestId('bg-cred-bitget-secret').inputValue(), '');
+  assert.deepEqual(imports.map(({ requestId, ...body }) => { assert.ok(requestId); return body; }), [
+    { source: 'native', importId: 'choose-bg' }, { source: 'oil', importId: 'choose-bn' },
+  ]);
+  assert.equal(await desktop.evaluate(() => JSON.stringify(sessionStorage).includes('choose-bg')), false);
+  currentState.accounts.trading = [];
+
   // === 390×844 手机端验收 ===
   const phone = await openPage(t, browser, site, mobile);
   await setupCommonRoutes(phone);
@@ -881,6 +923,11 @@ test('Bitget 50× 四腿专页：真实 types.ts 契约、双视口、两步确�
   await phone.locator('[data-testid="bitget-koru-tab"]').waitFor();
   await phone.locator('[data-testid="bg-market-table"]').waitFor();
   await phone.locator('[data-testid="bg-okx-pool-table"]').waitFor();
+  const mobileCard = phone.getByTestId('bg-account-bitget');
+  await mobileCard.getByText('暂无可导入的 Bitget 交易账户').waitFor();
+  assert.equal(await mobileCard.getByRole('link', { name: '管理交易账户' }).getAttribute('href'), '#/native-accounts/bitget');
+  await mobileCard.scrollIntoViewIfNeeded();
+  if (process.env.TP_KORU_SCREEN) await mobileCard.screenshot({ path: process.env.TP_KORU_SCREEN + '-account-mobile.png' });
   await assertCleanLayout(phone, 'mobile-390');
   if (process.env.TP_KORU_SCREEN) await phone.screenshot({ path: process.env.TP_KORU_SCREEN + '-390.png' });
 

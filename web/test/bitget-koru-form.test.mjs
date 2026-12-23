@@ -33,6 +33,8 @@ import {
   previewContextKey,
   previewMismatch,
   REFUSAL_HINTS,
+  tradingAccountText,
+  tradingImportPayload,
   validateBinanceAccountInput,
   validateBitgetAccountInput,
   validateCloseInput,
@@ -452,6 +454,15 @@ test('动作与账户池表单校验：close 使用 ratio，OKX 使用 source / 
   assert.equal(okxUpd.payload.maxKoruSharesOverride, null);
   assert.equal(okxUpd.payload.maxHynixUsdOverride, 150_000);
   assert.equal('maxKoruShares' in okxUpd.payload, false);
+});
+
+test('导入只提交来源和所选标识，不携带模式、UID 或手填凭据', () => {
+  const option = {
+    venue: 'binance', accountMode: 'portfolio-margin', source: 'oil', importId: 'selected', uidMasked: '1234…5678',
+    apiKey: 'draft', apiSecret: 'draft', passphrase: 'draft',
+  };
+  assert.deepEqual(tradingImportPayload(option), { source: 'oil', importId: 'selected' });
+  assert.equal(tradingAccountText(option), '托管 · UID 1234…5678 · 统一账户');
 });
 
 test('REFUSAL_HINTS 动态扫描 src/exdiv-arb/bitget-koru/ 覆盖全部 BitgetKoruError 错误码', () => {

@@ -1,6 +1,45 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { api, ApiError, writeTradeRequest } from '../src/api.ts';
+import { attachStepUpHost, completeStepUp, invalidateStepUpSession } from '../src/shared/step-up-client.ts';
+
+test('交易模式验证后迟到的同档挑战按原编号复核一次，人工交接仍单独验证', async t => {
+  const prompts = [], writes = [];
+  const late = Promise.withResolvers();
+  const detach = attachStepUpHost(prompt => {
+    if (!prompt) return;
+    prompts.push(prompt.scope);
+    queueMicrotask(async () => {
+      const verified = await api('/api/security/step-up', { body: { scope: prompt.scope } });
+      completeStepUp(verified, prompt.id);
+    });
+  });
+  t.after(() => { detach(); invalidateStepUpSession(); });
+  const path = '/api/trade-requests/v1/write/crossex/control';
+  const challenge = scope => Response.json({ code: 'step_up_required', scope, methods: ['password'] }, { status: 403 });
+  await withFetch(async (url, init) => {
+    const { scope, requestId, action } = JSON.parse(init.body);
+    if (url === '/api/security/step-up') return Response.json({
+      method: 'password', expiresAt: Date.now() + 300_000, tradingMode: scope === 'trade', token: scope === 'trade' ? '' : 'short',
+    });
+    writes.push(init.body);
+    if (action === 'handoff') return init.headers['x-pa-stepup-token'] === 'short' ? Response.json({ ok: true }) : challenge('standard');
+    if (writes.length === 1) return late.promise;
+    if (writes.length === 2) return challenge('trade');
+    return Response.json({ requestId });
+  }, async () => {
+    const pending = api(path, { body: { action: 'pause', requestId: 'first' } });
+    await api(path, { body: { action: 'stop', requestId: 'second' } });
+    late.resolve(challenge('trade'));
+    assert.equal((await pending).requestId, 'first');
+    assert.equal(writes[0], writes[3]);
+    assert.equal(writes[1], writes[2]);
+    await api(path, { body: { action: 'handoff', requestId: 'third' } });
+    await api(path, { body: { action: 'handoff', requestId: 'fourth' } });
+    assert.deepEqual(prompts, ['trade', 'standard']);
+    assert.equal(writes.length, 7);
+  });
+});
 
 function withFetch(handler, fn) {
   const original = globalThis.fetch;

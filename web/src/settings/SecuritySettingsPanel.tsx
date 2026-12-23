@@ -92,7 +92,9 @@ export const SecuritySettingsPanel = memo(function SecuritySettingsPanel({ onExp
     try {
       await work();
     } catch (error) {
-      if (error instanceof ApiError && error.status === 401) {
+      if (error instanceof ApiError && error.code === 'step_up_failed') {
+        if (dialog.isAlive()) setStepUpInput('');
+      } else if (error instanceof ApiError && error.status === 401) {
         onExpired();
         return;
       }

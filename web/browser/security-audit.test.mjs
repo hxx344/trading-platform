@@ -105,10 +105,25 @@ for (const size of [viewport, mobile]) {
     // 模式须显式启用，短时凭据不被写入浏览器。刷新后服务端仍可校验当前设备。
     const optIn = secPanel.locator('[data-trading-mode]');
     assert.equal(await optIn.isChecked(), false);
+    const oldActivity = Promise.withResolvers();
+    await page.evaluate(() => localStorage.setItem('tp.trading-activity', 'previous'));
+    await page.route('**/api/security/trading-mode/activity', route => oldActivity.resolve(route), { times: 1 });
     await optIn.check();
+    await secPanel.locator('[data-stepup-input]').fill('wrong-password');
+    await secPanel.locator('[data-stepup-submit]').click();
+    await secPanel.getByText(/登录密码错误/).waitFor();
+    assert.equal(await secPanel.locator('[data-stepup-input]').inputValue(), '');
+    assert.equal(await page.getByText(/会话已失效，请刷新页面重新登录/).count(), 0);
     await secPanel.locator('[data-stepup-input]').fill(PASSWORD);
     await secPanel.locator('[data-stepup-submit]').click();
     await secPanel.locator('[data-trading-active]').waitFor();
+    const generation = await page.evaluate(() => localStorage.getItem('tp.trading-activity'));
+    assert.ok(generation && generation !== 'previous');
+    const oldDone = page.waitForResponse(res => res.url().endsWith('/trading-mode/activity'));
+    await (await oldActivity.promise).fulfill({ json: { active: false } });
+    await (await oldDone).finished();
+    await page.waitForTimeout(50);
+    assert.equal(await page.evaluate(() => localStorage.getItem('tp.trading-activity')), generation);
     const proof = (await page.context().cookies()).find(cookie => cookie.name.endsWith('_trade'));
     assert.equal(proof?.httpOnly, true);
     assert.equal(proof?.sameSite, 'Strict');

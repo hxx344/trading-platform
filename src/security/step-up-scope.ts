@@ -15,14 +15,18 @@ const trades = new Set([
   '/api/apyx/exec/start', '/api/apyx/exec/emergency-cancel', '/api/apyx/exec/cancel-kyber-orders',
   '/api/apyx/flash-loop/start', '/api/apyx/flash-loop/trigger', '/api/apyx/flash-loop/deloop',
   '/api/apyx/flash-loop/live-test/open', '/api/mev/live/start', '/api/mev/live/stop',
-  '/api/crossex/start', '/api/crossex/control', '/api/crossex/balance', '/api/crossex/rebalance',
+  '/api/crossex/start', '/api/crossex/balance', '/api/crossex/rebalance',
   '/api/exdiv-arb/open', '/api/exdiv-arb/rebalance', '/api/exdiv-arb/close',
   '/api/exdiv-arb/okx-koru/open', '/api/exdiv-arb/okx-koru/close', '/api/exdiv-arb/okx-koru/stop',
   '/api/exdiv-arb/okx-koru/rebalance', '/api/options/tasks', '/api/options/rfq/execute',
   '/api/kill-switch', '/api/risk/kill-switch',
 ]);
 
-export function stepUpScope(path: string): StepUpScope {
+export function stepUpScope(path: string, controlAction?: unknown): StepUpScope {
+  if (path === '/api/crossex/control') {
+    return controlAction === 'pause' || controlAction === 'stop' || controlAction === 'resume' || controlAction === 'resume-hedge'
+      ? 'trade' : 'standard';
+  }
   if (path === '/api/security/totp/disable') return 'disable';
   if (path === '/api/security/totp/regenerate-recovery') return 'regenerate';
   if (path === '/api/crossex/settle-leverage' || /\/leverage(?:\/|$)/.test(path) ||

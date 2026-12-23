@@ -12,6 +12,8 @@ import { DatabaseSync } from 'node:sqlite';
 import { test } from 'node:test';
 import { ContractError } from '../src/contracts.ts';
 import { createExecutorServer } from './executor-http-fixture.ts';
+import { registerModuleHttp } from '../src/module-routes.ts';
+import { crossExTradeRequests } from '../src/crossex/module.ts';
 import { closeServer, listenServer, loginCookie } from './helpers/http-server.ts';
 import { makeTempDir, removeTempDir } from './helpers/temp-dir.ts';
 import { bindAccounts, createHarness } from './harness.ts';
@@ -1418,12 +1420,13 @@ test('R3-P1-1 & P2-1: 补齐 7 个高危写接口 Step-Up 白名单与密钥轮�
 test('交易模式按会话、浏览器和用途隔离，30 分钟空闲、6 小时绝对到期与在途撤销', async t => {
   const dir = makeDir();
   let at = 1_700_000_000_000;
+  let steady = 0;
   const now = () => at;
   const db = openSecurityDatabase(dir);
   t.after(() => { db.close(); removeTempDir(dir); });
   const totp = openTotpManager({ dir, now, log() {} });
   const step = createStepUpManager({
-    db: db.db, totp, throttle: createPersistentLoginThrottle(db.db, { now }), now,
+    db: db.db, totp, throttle: createPersistentLoginThrottle(db.db, { now }), now, monotonicNow: () => steady,
     verifyLoginPassword: async input => input === PASSWORD,
   });
   step.setRequireWithout2fa(true);
@@ -1449,7 +1452,7 @@ test('交易模式按会话、浏览器和用途隔离，30 分钟空闲、6 小
   assert.equal(started.token, '');
   assert.equal(started.ttlMs, 360 * min);
   assert.equal(allowed(trade, undefined, browser, 'b'), false);
-  for (const path of [trade, '/api/crossex/balance', '/api/crossex/control', '/api/risk/kill-switch', '/api/exdiv-arb/close',
+  for (const path of [trade, '/api/crossex/balance', '/api/risk/kill-switch', '/api/exdiv-arb/close',
     '/api/trade-requests/v1/write/crossex/start']) {
     assert.ok(classifyHighRiskWrite('POST', path), path);
     assert.equal(allowed(path), true, path);
@@ -1497,12 +1500,96 @@ test('交易模式按会话、浏览器和用途隔离，30 分钟空闲、6 小
     assert.equal(allowed(trade), false);
   }
   await assert.rejects(step.issue({ ...auth, scope: 'risk', tradingMode: true }), { code: 'trading_mode_unavailable' });
+  await mode();
+  const beforeRollback = await step.issue({ ...auth, scope: 'risk' });
+  at += 21 * min;
+  steady += 31 * min;
+  assert.equal(step.recordActivity('a', browser), false, '墙钟回拨不能延长 30 分钟空闲期');
+  assert.equal(allowed(risk, beforeRollback.token), false);
+  await mode();
+  for (let i = 0; i < 14; i++) {
+    steady += 25 * min;
+    at += 24 * min;
+    assert.equal(step.recordActivity('a', browser), true);
+  }
+  steady += 10 * min;
+  assert.equal(allowed(trade), false, '实际已满 6 小时，墙钟仍在有效期也须重验');
   const setup = totp.beginSetup('a');
   await totp.confirmSetup('a', generateTotp(setup.secretBase32, at));
   await mode();
   assert.equal(allowed(trade), true);
   rmSync(join(dir, TOTP_FILE));
   assert.equal(allowed(trade), false, '外部移除 2FA 后不能沿用旧授权，即使仍有密码校验策略');
+});
+
+test('开始读取验证表单后退出模式或全局撤销，迟到的请求不能重新授权', async t => {
+  const dir = makeDir();
+  const rt = createSecurityRuntime({ dir, password: PASSWORD_HASH, log() {} });
+  t.after(() => { rt.close(); removeTempDir(dir); });
+  rt.stepUp.setRequireWithout2fa(true);
+  const route = rt.bridge.routes!.match('POST', '/api/security/step-up')!;
+  for (const revoke of [() => rt.stepUp.revokeSession('a'), () => rt.stepUp.setRequireWithout2fa(true)]) {
+    let resolve!: (value: unknown) => void;
+    const body = new Promise<unknown>(done => { resolve = done; });
+    const result = Promise.resolve(route.handle({
+      url: new URL('http://localhost/api/security/step-up'), method: 'POST', access: 'session', sessionId: 'a',
+      signal: new AbortController().signal, params: [], guardReply() {}, readJson: () => body,
+      stepUpBrowser: { userAgent: 'fixture', isCurrent: () => true, setProof() { assert.fail('撤销后不应写入 Cookie'); } },
+    }));
+    revoke();
+    resolve({ scope: 'trade', tradingMode: true, password: PASSWORD });
+    await assert.rejects(result, { code: 'step_up_revoked' });
+  }
+});
+
+test('CrossEx 任务控制按动作分级，人工结清不沿用交易模式，编号与正文只解析一次', async t => {
+  const dir = makeDir(), h = createHarness();
+  const rt = createSecurityRuntime({ dir, password: PASSWORD_HASH, log() {} });
+  rt.stepUp.setRequireWithout2fa(true);
+  const control = '/api/crossex/control', numbered = '/api/trade-requests/v1/write/crossex/control';
+  const commands: unknown[] = [];
+  const server = createExecutorServer({
+    executor: h.ex, accessToken: ACCESS_TOKEN, security: rt.bridge, log() {},
+    tradeRequests: { crossex: crossExTradeRequests() },
+    moduleHttp: registerModuleHttp([{ key: 'fixture', enabled: () => true, routes: [{
+      method: 'POST', path: control, async handle(request) {
+        if (!request.numberedTradeWrite) return { status: 400, body: { code: 'request_id' } };
+        const body = await request.readJson();
+        assert.equal(await request.readJson(), body);
+        commands.push(body);
+        return { status: 200, body: { accepted: true } };
+      },
+    }] }]),
+  });
+  const { base } = await listenServer(server);
+  t.after(async () => { await closeServer(server); h.dispose(); rt.close(); removeTempDir(dir); });
+  let cookie = await loginCookie(base, ACCESS_TOKEN);
+  const post = (path: string, body: unknown, token?: string) => fetch(base + path, {
+    method: 'POST', body: JSON.stringify(body),
+    headers: { cookie, 'content-type': 'application/json', 'x-pa-executor': '1', ...(token ? { [STEP_UP_HEADER]: token } : {}) },
+  });
+  const stepPath = '/api/security/step-up';
+  const mode = await post(stepPath, { password: PASSWORD, scope: 'trade', tradingMode: true });
+  assert.equal(mode.status, 200);
+  cookie += '; ' + mode.headers.get('set-cookie')!.split(';')[0];
+  for (const action of ['stop', 'pause', 'resume', 'resume-hedge']) {
+    const body = { requestId: 'sample-' + action, action, jobId: 'test' };
+    assert.equal((await post(control, body)).status, 400);
+    assert.equal((await post(numbered, body)).status, 200);
+    assert.deepEqual(commands.at(-1), body);
+  }
+  for (const action of ['archive-missing', 'handoff', 'resolve-conflict', 'handoff-conflict', 'edit-plan', 'unknown', null]) {
+    for (const path of [control, numbered]) {
+      const result = await post(path, { requestId: 'review', action });
+      assert.equal(result.status, 403);
+      assert.equal((await result.json() as { scope: string }).scope, 'standard');
+    }
+  }
+  assert.equal((await post(numbered, { action: 'stop' })).status, 400);
+  assert.equal(commands.length, 4);
+  const short = await (await post(stepPath, { password: PASSWORD })).json() as { token: string };
+  assert.equal((await post(numbered, { requestId: 'review', action: 'handoff' }, short.token)).status, 200);
+  assert.equal(commands.length, 5);
 });
 
 test('关闭 2FA 与重置恢复码逐次验证、限定用途、同步消费且不能合并弹窗', async t => {

@@ -186,6 +186,7 @@ export function createExecutorServer({ executor, accessToken, sessions: given, s
   const tradeWritePrefix = TRADE_REQUEST_WRITE_PREFIX + '/';
   // The executor records which session asked for each command; it gets a digest, so the stored rows never hold the cookie.
   const requestSessions = new WeakMap<IncomingMessage, { value: string; session: SessionInfo }>();
+  const controlBodies = new WeakMap<IncomingMessage, Promise<unknown>>();
   const sessionId = (request: IncomingMessage): string => {
     const found = requestSessions.get(request);
     if (!found) throw new ContractError(401, 'session', '需要登录');
@@ -754,6 +755,14 @@ export function createExecutorServer({ executor, accessToken, sessions: given, s
     }
     if (isWriteRequest && (request.headers['x-pa-executor'] !== '1' || !String(request.headers['content-type'] ?? '').startsWith('application/json'))) return send(response, 403, { code: 'csrf', message: '缺少本页面请求标记' });
     if (isWriteRequest && security?.stepUp) {
+      // CrossEx 的任务控制与人工交接共用路径。与模块共享同一次默认上限的 JSON 解析，保留原编号校验。
+      let controlAction: unknown;
+      if ((tradeRequestOriginalWritePath(url.pathname) ?? url.pathname) === '/api/crossex/control') {
+        const body = readJson(request);
+        controlBodies.set(request, body);
+        controlAction = (await body as { action?: unknown } | null)?.action;
+        if (activeCookie(request)?.session.id !== activeSession.id) return send(response, 401, { code: 'session', message: '会话已失效' });
+      }
       const rawStepUp = request.headers['x-pa-stepup-token'];
       const stepUpToken = typeof rawStepUp === 'string' ? rawStepUp.trim() : undefined;
       const stepUpResult = security.stepUp.checkWrite({
@@ -761,6 +770,7 @@ export function createExecutorServer({ executor, accessToken, sessions: given, s
         path: url.pathname,
         sessionId: activeSession.id,
         token: stepUpToken,
+        controlAction,
         ...browserProof(request),
       });
       if (!stepUpResult.ok) {
@@ -861,7 +871,7 @@ export function createExecutorServer({ executor, accessToken, sessions: given, s
             },
           },
         } : {}),
-        readJson: options => parsed ??= readJson(request, options?.maxBytes, options?.tooLarge).then(body => {
+        readJson: options => parsed ??= (controlBodies.get(request) ?? readJson(request, options?.maxBytes, options?.tooLarge)).then(body => {
           const requestId = (body as { requestId?: unknown } | null)?.requestId;
           if (numberedDomain) {
             const validId = usesExecutionRequestIds(numberedDomain) ? isVersionedExecutionRequestId : validTradeRequestId;

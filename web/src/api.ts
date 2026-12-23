@@ -27,6 +27,8 @@ export class ApiError extends Error {
 }
 
 const hasId = (value: unknown): value is string => typeof value === 'string' && value.trim() !== '';
+// 仅标记本页已成功开启过新一轮交易模式，不能用来授权。迟到的旧挑战仍须由服务端复核。
+let tradingVerification: object | null = null;
 
 export function isJobConfirmation(value: unknown): boolean {
   const reply = value as { accepted?: unknown; job?: { id?: unknown } } | null;
@@ -73,6 +75,7 @@ export async function api<T>(path: string, { body, signal, timeoutMs = 15_000, m
     if (known) headers[READ_CACHE] = known;
     const response = await fetch(path, { method: verb === 'GET' ? undefined : verb, credentials: 'same-origin', signal: controller.signal, headers, body: payload });
     if (response.ok) {
+      if (isLogoutEndpoint || revokesStepUp) tradingVerification = null;
       if (isLogoutEndpoint) invalidateStepUpSession();
       else if (revokesStepUp) clearStepUpToken();
       return response;
@@ -85,11 +88,13 @@ export async function api<T>(path: string, { body, signal, timeoutMs = 15_000, m
     if (response.status === 401) {
       // POST /api/security/step-up 验证码/密码输入错误返回 401 step_up_failed，会话仍有效，不得误判会话过期。
       if (!(isStepUpEndpoint && errorCode === 'step_up_failed')) {
+        tradingVerification = null;
         invalidateReadViews();
         notifyReadSessionExpired();
         invalidateStepUpSession(apiError);
       }
     } else if (isLogoutEndpoint && errorCode === 'session_not_persisted') {
+      tradingVerification = null;
       invalidateStepUpSession();
     } else if (key && [403, 404, 409, 423].includes(response.status)) {
       invalidateReadViews(key);
@@ -120,6 +125,7 @@ export async function api<T>(path: string, { body, signal, timeoutMs = 15_000, m
         if (writing) throw new Error('响应无法解析，结果未知；请刷新核对后再操作');
         throw new Error(importPreview ? '未收到预览结果，请重新选择文件' : '响应无法解析，稍后自动重试');
       }
+      if (isStepUpEndpoint && (data as { tradingMode?: unknown }).tradingMode === true) tradingVerification = {};
       return data as T;
     } catch (error) {
       if (controller.signal.aborted && controller.signal.reason instanceof Error) throw controller.signal.reason;
@@ -149,7 +155,8 @@ export async function api<T>(path: string, { body, signal, timeoutMs = 15_000, m
       }
     }
 
-    const scope = stepUpScope(pathname);
+    const scope = stepUpScope(pathname, pathname === '/api/crossex/control' && payload ? JSON.parse(payload)?.action : undefined);
+    const modeAtStart = tradingVerification;
     const cachedAtStart = isApiWrite && !isStepUpEndpoint ? getStepUpToken(undefined, scope) : null;
     const initialToken = isApiWrite && !isStepUpEndpoint ? (stepUpToken ?? cachedAtStart?.token) : undefined;
     try {
@@ -176,7 +183,9 @@ export async function api<T>(path: string, { body, signal, timeoutMs = 15_000, m
       // 若其他并发请求刚完成二次校验并写入有效新令牌，直接复用而不重复弹窗。
       const freshCached = getStepUpToken(undefined, parsed.challenge.scope ?? scope);
       let replayToken: string;
-      if (freshCached && freshCached.token !== initialToken && methodSatisfies(freshCached.method, parsed.challenge.methods)) {
+      if (scope === 'trade' && parsed.challenge.scope === 'trade' && tradingVerification && tradingVerification !== modeAtStart) {
+        replayToken = '';
+      } else if (freshCached && freshCached.token !== initialToken && methodSatisfies(freshCached.method, parsed.challenge.methods)) {
         replayToken = freshCached.token;
       } else {
         try {

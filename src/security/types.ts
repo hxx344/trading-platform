@@ -160,7 +160,7 @@ export interface SecurityHttpBridge {
   };
   /** 高危写接口二次校验守卫。 */
   stepUp?: {
-    checkWrite(input: { method: string; path: string; sessionId: string; token: string | undefined; userAgent?: string; proof?: string }):
+    checkWrite(input: { method: string; path: string; sessionId: string; token: string | undefined; userAgent?: string; proof?: string; controlAction?: unknown }):
       | { ok: true }
       | { ok: false; category: string; label: string; scope: StepUpScope; methods: readonly ('totp' | 'password')[]; message: string };
     revokeSession(sessionId: string): void;

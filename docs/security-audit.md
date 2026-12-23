@@ -6,6 +6,7 @@
 - 影响范围为 `src/security/` 的权限分类、签发和吊销、`src/http.ts`、`src/module-routes.ts` 与控制面请求转发，以及 `web/src/` 的请求层、全局校验弹窗、人工活动与设置面板。短时令牌仅驻留页面内存。交易模式单独使用 HttpOnly、SameSite=Strict 的浏览器会话 Cookie，服务端只在内存保留摘要、登录会话和浏览器特征，浏览器特征不能单独授权。
 - 授权缺失、超时、设备不符或撤销时重新验证，安全配置异常拒绝高危写入。退出模式、登出、更换登录会话、修改验证策略或服务重启均不保留交易模式。失败时不自动派单，验证成功仍沿用原请求编号。无数据库迁移，核清在途操作后可回滚至已发布的 v0.362.0，回滚后按旧策略重新验证。
 - 范围外包括登录有效期、未启用二次校验时的兼容策略、交易业务确认、实盘风控、自动任务授权、服务器部署和只读令牌权限。本次只对已纳入二次校验的写入口分级。
+- 复核分级时同步检查共享控制入口、系统校时和多标签活动。CrossEx 控制中仅暂停、停止、继续和继续补对冲属于日常控制，计划编辑、冲突交接、人工结清等保留短时校验。服务端按系统时间与单调时钟中较早的截止时间锁定。每次开启交易模式更新上报标记，避免旧响应停止新一轮活动上报。
 
 ## 初版安全加固（历史基线）
 
@@ -32,7 +33,7 @@
      - **凭据、更新与安全策略（`wallet_credential` / `security_policy`）**：钱包/私钥/RPC 与交易所凭据导入及移除含 `/api/varlighter/live/keys*`、`/api/apyx/{flash-loop,exec}/wallet/rpc`、`/api/mev/setup/rpc`，Variational 会话录入与刷新（`POST /api/monitor/oil/exchanges/variational/session`、`POST /api/monitor/oil/exchanges/variational/session/refresh`、`POST /api/native-spread/var-session/refresh`、`POST /api/asset/variational/session/refresh`），在线更新应用 `POST /api/update/apply`，授权/部署金库，关闭 2FA/重置恢复码，已激活二次校验时的 `/api/security/totp/{setup,confirm}` 与 `/api/security/settings`，以及修改备用告警通道。
    - `POST /api/security/step-up` 接受验证器动态码、恢复码或当前登录密码。`scope` 由前端根据挑战传入，服务端对每个写入路径重新判定。`trade` 与 `standard` 分别用于交易和敏感管理操作，普通令牌各自有效 5 分钟。`risk` 仅用于杠杆及配额，授权 30 分钟。`disable` 和 `regenerate` 仅接受动态码或恢复码，按目标操作分别签发、60 秒到期，放行前同步消费一次，业务失败也须重验。
    - 仅 `trade` 可选 `tradingMode: true`。验证成功时返回独立的会话 Cookie，响应体不提供可复用的交易令牌。`src/security/step-up-scope.ts` 列出可使用交易模式的指令，金库急停和策略配置等操作保持短时校验。`GET /api/security/status` 返回交易模式剩余时间和空闲锁定倒计时。当前浏览器可见且有焦点时，真实按键、点击、触控和滚轮事件每 10 秒最多上报一次。浏览器只在本地存储上报开关，凭证不写入浏览器存储 API。服务端按收到活动的时间计时，延迟、离线或禁止存储可能使锁定提前。
-   - `web/src/api.ts` 仅复用对应范围的内存令牌。同范围的非逐次校验共用弹窗，冲突请求明确拒绝并保留原编号，需用户重新操作。全局弹窗随急停打入主包，验证通过后按原方法、请求体和 `requestId` 最多重放一次。取消、空 `methods`、安全配置异常均不派发业务请求。
+   - `web/src/api.ts` 仅复用对应范围的内存令牌。同范围的非逐次校验共用弹窗，冲突请求在业务派发前明确拒绝，重新操作时沿用各模块原有的请求编号规则。全局弹窗随急停打入主包，验证通过后按原方法、请求体和 `requestId` 最多重放一次。取消、空 `methods`、安全配置异常均不派发业务请求。
    - 只读令牌对 `GET /api/mev/state` 同步脱敏远端 MEV Worker 的 `urlHost` 与 `workerId`（`src/read-redact.ts`），诊断脱敏（`src/redact-diagnostic.ts`）与 `statusNote` 一并清洗平台令牌。
    - 未开启 2FA 时默认平滑放行；可在设置页勾选「未开启 2FA 时也要求登录密码二次校验」（需已配置登录密码，防止无密码环境自锁）。
 4. **不可篡改操作审计流水与「操作审计」页（`#/audit`）**：

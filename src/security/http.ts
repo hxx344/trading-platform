@@ -164,7 +164,10 @@ export function securityHttp({ totp, throttle, audit, stepUp, keyRotation, clien
         path: '/api/security/step-up',
         async handle(request) {
           const sid = requireSession(request);
-          const body = exactKeys(await request.readJson(), [], ['code', 'password', 'scope', 'tradingMode']);
+          const finishRead = stepUp.beginIssueRead(sid);
+          let raw: unknown;
+          try { raw = await request.readJson(); } finally { finishRead(); }
+          const body = exactKeys(raw, [], ['code', 'password', 'scope', 'tradingMode']);
           const scope = body.scope === undefined ? 'standard' : body.scope;
           if (!isStepUpScope(scope) || (body.tradingMode !== undefined && typeof body.tradingMode !== 'boolean')) {
             return bad('invalid_input', '不支持的二次校验范围');

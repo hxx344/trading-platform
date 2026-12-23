@@ -9716,6 +9716,71 @@ test('ADL 独立流 WS COMMON 满成零 REST 秒结、非满成回退 REST 复�
     }
   }
 
+  // 3b) 跨查单轮次与跨 tick 粘性禁用 WS 直结（R2 P1-1）：首轮遇到污点/溢出/非满成 CANCELLED 帧，
+  //     即使首查（或首 tick 全部 4 次）REST 返回 OPEN 且随后到达干净 WS FILLED 帧，也绝不得绕过 REST 直结
+  for (const kind of ['dirty-label', 'overflow', 'cancelled', 'cross-tick-dirty'] as const) {
+    const f = await exchange(t, undefined, { pause: async ms => { if (ms > 0 && ms <= 300) await delay(ms); } });
+    await f.start({ qty: '10' });
+    await f.tick();
+    await f.service.pollAdl();
+    const st0 = await f.state();
+    await f.service.command('rebalance-config', { requestId: randomUUID(), confirm: true,
+      bindingVersion: st0.bindingVersion, revision: st0.revision,
+      config: { adl: true, pair: pairKey(st0.ownedPair!), positionVersion: st0.account!.positionVersion } }, 'session');
+    await delay(15);
+
+    const at = String(Date.now());
+    const adl = { ...f.orders[0]!, attribute: 'ADL', order_id: '8820', text: '', side: 'SELL', qty: '4',
+      executed_qty: '4', executed_avg_price: '9.99', state: 'FILLED', update_time: at, create_time: at };
+    f.orders.push(adl);
+    f.qty.GATE = '6';
+    const lagCount = kind === 'cross-tick-dirty' ? 4 : 1;
+    let adlBatchId = '';
+    let lookups = 0;
+    let cleanPushed = false;
+    f.flags.onIoc = o => {
+      f.fill(o, o.qty);
+      adlBatchId = o.order_id;
+      const sock = f.adlSockets[0]!;
+      const pushRow = (payload: Record<string, unknown>) =>
+        sock.push({ channel: 'order', event: 'subscribe', payload });
+      if (kind === 'dirty-label' || kind === 'cross-tick-dirty') {
+        pushRow({ ...o, state: 'OPEN', executed_qty: '0', executed_avg_price: '0', label: 'WS_WARN' });
+      } else if (kind === 'overflow') {
+        for (let i = 0; i < 9; i++) {
+          pushRow({ ...o, state: 'OPEN', executed_qty: '0', executed_avg_price: '0', update_time: String(Number(o.update_time) - 10 + i) });
+        }
+      } else {
+        pushRow({ ...o, state: 'CANCELLED', executed_qty: '0', executed_avg_price: '0' });
+      }
+      f.hooks.lookupReply = current => {
+        if (current.order_id !== adlBatchId) return current;
+        lookups++;
+        if (lookups <= lagCount) {
+          if (lookups === lagCount && !cleanPushed) {
+            cleanPushed = true;
+            // 首查（或首 tick 末查）返回 OPEN 后再推一条干净 WS FILLED 帧，验证不会绕过下次 REST 核清
+            const cleanFilled = { ...current, update_time: String(Number(current.update_time) + 5) };
+            setImmediate(() => pushRow(cleanFilled));
+          }
+          return { ...current, state: 'OPEN', executed_qty: '0', executed_avg_price: '0' };
+        }
+        return current;
+      };
+    };
+    f.push('order', adl);
+    await f.service.pollAdl();
+    let res = await f.tick();
+    if (kind === 'cross-tick-dirty') {
+      assert.equal(f.ledger().rebalance?.pending?.wsUnsafe, true, '首 tick 未结清时 wsUnsafe 必须持久化落盘');
+      assert.equal(lookups, 4);
+      res = await f.tick();
+    }
+    assert.equal(res.adl?.incident?.status, 'done', kind + ': ' + JSON.stringify(res.adl));
+    assert.equal(res.adl?.incident?.reduced, '4', kind);
+    assert.equal(lookups, lagCount + 1, kind + ' 必须经由第 ' + (lagCount + 1) + ' 次 REST lookup 核清，禁止被后续干净 WS 帧直结');
+  }
+
   // 4) 独立 WS 断线后 250ms 毫秒级自动重连（无需等待旧版 3000ms），并保持 read-only 订阅
   {
     const f = await exchange(t);

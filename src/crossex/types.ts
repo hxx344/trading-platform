@@ -108,6 +108,7 @@ export interface RebalancePending {
   orderFill?: string;
   orderAvg?: string | null;
   orderRegressed?: boolean;
+  wsUnsafe?: boolean;
   evidenceSeen?: boolean;
   aliases?: Observation[];
   trades?: Record<string, Observation>;

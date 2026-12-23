@@ -1036,13 +1036,26 @@ export async function resolvePendingRebalance(
   // for an already-bound ADL order. Any dirty/out-of-window/regressed/contradictory/overflowed
   // or non-full push wakes REST lookup immediately instead of settling from WS.
   const WS_CLOCK_SKEW_MS = 1000;
+  let wsUnsafe = Boolean(initial.wsUnsafe);
+  const markWsUnsafe = (): 'lookup' => {
+    wsUnsafe = true;
+    try {
+      const live = book.state.rebalance?.pending;
+      if (live && live.intent.text === initial.intent.text && !live.wsUnsafe) {
+        book.update(s => {
+          if (s.rebalance?.pending?.intent.text === initial.intent.text) s.rebalance.pending.wsUnsafe = true;
+        });
+      }
+    } catch { /* In-memory wsUnsafe still disables WS fast-settle for this run. */ }
+    return 'lookup';
+  };
   const inspectWsPush = (): Order | 'lookup' | null => {
     const push = runtime.adlOrderPush;
     if (!opts?.keepArmForAdl || !push) return null;
     const cur = current();
     if (!cur.adlOrderId || cur.conflict || !cur.orderId) return null;
     const { rows, overflow } = push.take(cur.intent.text);
-    if (overflow || cur.orderRegressed) return 'lookup';
+    if (wsUnsafe || cur.wsUnsafe || overflow || cur.orderRegressed) return markWsUnsafe();
     if (!rows.length) return null;
     const tNow = now();
     let verifiedFull: Order | null = null;
@@ -1098,24 +1111,24 @@ export async function resolvePendingRebalance(
         break;
       }
     }
-    if (sawUnsafe) return 'lookup';
+    if (sawUnsafe) return markWsUnsafe();
     if (!verifiedFull) return null;
     const latest = current();
-    if (latest.conflict || latest.orderRegressed || verifiedFull.at < maxNonTermAt ||
+    if (latest.conflict || latest.orderRegressed || latest.wsUnsafe || verifiedFull.at < maxNonTermAt ||
         verifiedFull.at < (latest.orderUpdateAt ?? 0)) {
-      return 'lookup';
+      return markWsUnsafe();
     }
     if (latest.orderRowAt === verifiedFull.at && latest.orderFill !== undefined &&
         new D(latest.orderFill).eq(verifiedFull.filled) && latest.orderAvg != null &&
         verifiedFull.average !== null && !new D(verifiedFull.average).eq(latest.orderAvg)) {
-      return 'lookup';
+      return markWsUnsafe();
     }
     return verifiedFull;
   };
   if (opts?.keepArmForAdl && runtime.adlOrderPush) {
     let wsRes = inspectWsPush();
     if (wsRes && wsRes !== 'lookup') return settleTerminal(wsRes);
-    if (wsRes !== 'lookup' && runtime.adlOrderPush.live() && current().orderId) {
+    if (!wsUnsafe && wsRes !== 'lookup' && runtime.adlOrderPush.live() && current().orderId) {
       await runtime.adlOrderPush.wait(initial.intent.text, 40);
       wsRes = inspectWsPush();
       if (wsRes && wsRes !== 'lookup') return settleTerminal(wsRes);
@@ -1125,7 +1138,7 @@ export async function resolvePendingRebalance(
   for (let i = 0; i < ladder.length; i++) {
     const waitMs = ladder[i]!;
     if (waitMs > 0) {
-      if (opts?.keepArmForAdl && runtime.adlOrderPush?.live()) {
+      if (opts?.keepArmForAdl && !wsUnsafe && !current().wsUnsafe && runtime.adlOrderPush?.live()) {
         const waitedFrom = now();
         const gotPush = await runtime.adlOrderPush.wait(initial.intent.text, waitMs);
         if (gotPush) {

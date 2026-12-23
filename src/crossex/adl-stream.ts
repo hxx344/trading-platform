@@ -24,8 +24,18 @@ export function adlStream(
   let bufferedText = '';
   let bufferedRows: Record<string, unknown>[] = [];
   let bufferedOverflow = false;
+  let overflowNotified = false;
+  const unsafeTexts = new Set<string>();
   const waiters = new Map<string, Set<(gotPush: boolean) => void>>();
 
+  function markUnsafe(text: string) {
+    if (!text) return;
+    if (unsafeTexts.size >= 32 && !unsafeTexts.has(text)) {
+      const oldest = unsafeTexts.values().next().value;
+      if (oldest) unsafeTexts.delete(oldest);
+    }
+    unsafeTexts.add(text);
+  }
   function wakeWaiters(text: string, gotPush: boolean) {
     const set = waiters.get(text);
     if (!set) return;
@@ -34,9 +44,11 @@ export function adlStream(
   }
   function clearBuffer() {
     const oldText = bufferedText;
+    if (oldText && (bufferedRows.length > 0 || bufferedOverflow)) markUnsafe(oldText);
     bufferedText = '';
     bufferedRows = [];
     bufferedOverflow = false;
+    overflowNotified = false;
     if (oldText) wakeWaiters(oldText, false);
     for (const key of [...waiters.keys()]) wakeWaiters(key, false);
   }
@@ -59,6 +71,7 @@ export function adlStream(
     old?.controller.abort();
     old?.socket?.close();
     clearBuffer();
+    unsafeTexts.clear();
   }
   function handleCommon(row: Record<string, unknown>, uid: string, symbols: readonly string[]) {
     if (row.user_id !== uid || row.attribute !== 'COMMON' ||
@@ -75,12 +88,19 @@ export function adlStream(
     if (bufferedText !== text) {
       bufferedText = text;
       bufferedRows = [];
-      bufferedOverflow = false;
+      bufferedOverflow = unsafeTexts.has(text);
+      overflowNotified = false;
     }
-    if (captureFailed) bufferedOverflow = true;
+    if (captureFailed) {
+      bufferedOverflow = true;
+      overflowNotified = false;
+      markUnsafe(text);
+    }
     if (bufferedRows.length >= MAX_BUFFERED_PUSHES) {
       bufferedRows.shift();
       bufferedOverflow = true;
+      overflowNotified = false;
+      markUnsafe(text);
     }
     bufferedRows.push(row);
     wakeWaiters(text, true);
@@ -165,15 +185,19 @@ export function adlStream(
   const orderPush: NonNullable<Runtime['adlOrderPush']> = {
     live: () => status() === 'live',
     take(text: string) {
-      if (bufferedText !== text || (!bufferedRows.length && !bufferedOverflow)) return { rows: [], overflow: false };
+      const stickyUnsafe = unsafeTexts.has(text);
+      if (bufferedText !== text) {
+        return { rows: [], overflow: stickyUnsafe };
+      }
+      if (!bufferedRows.length && !bufferedOverflow && !stickyUnsafe) return { rows: [], overflow: false };
       const rows = bufferedRows;
-      const overflow = bufferedOverflow;
+      const overflow = bufferedOverflow || stickyUnsafe;
       bufferedRows = [];
-      bufferedOverflow = false;
+      if (overflow) overflowNotified = true;
       return { rows, overflow };
     },
     wait(text: string, ms: number) {
-      if (bufferedText === text && (bufferedRows.length > 0 || bufferedOverflow)) return Promise.resolve(true);
+      if (bufferedText === text && (bufferedRows.length > 0 || (bufferedOverflow && !overflowNotified))) return Promise.resolve(true);
       if (ms <= 0 || status() !== 'live') return Promise.resolve(false);
       return new Promise<boolean>(resolve => {
         let settled = false;

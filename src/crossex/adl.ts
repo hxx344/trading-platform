@@ -1038,13 +1038,15 @@ export async function protectAdl(
       const live = snap.positions[sym];
       const liveQty = new D(accountPosFor(snap.account, sym));
       if (prior.closed) {
-        if (!liveQty.isZero() || (live && live.identity !== prior.identity)) {
+        if (!liveQty.isZero() || (live && (live.identity !== prior.identity ||
+            !Number.isSafeInteger(live.updated) || live.updated < prior.updated || live.updated > tNow + ADL_CLOCK_SKEW_MS))) {
           throw new AdlStopError('conflict', '挂单滞留同轮检测到已平仓腿重开或身份变化，已停批请人工核对');
         }
         continue;
       }
       if (live) {
-        if (live.identity !== prior.identity || live.updated < prior.updated || live.updated > tNow + ADL_CLOCK_SKEW_MS) {
+        if (live.identity !== prior.identity || !Number.isSafeInteger(live.updated) ||
+            live.updated < prior.updated || live.updated > tNow + ADL_CLOCK_SKEW_MS) {
           throw new AdlStopError('conflict', '挂单滞留同轮检测到持仓换号或时间异常，已停批请人工核对');
         }
       } else if (!liveQty.isZero()) {

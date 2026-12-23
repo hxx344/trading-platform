@@ -7621,6 +7621,7 @@ test('ADL 极速减仓与保护限价 R3 专项：3 档保护限价与零等待�
       staleTruncateOpen: false,
       staleForeignUntracked: false,
       staleSwapLegA: false,
+      staleBackdateLegA: false,
       foreignOpenOrder: false,
       rejectLeft: 0,
       rejectFatal: false,
@@ -7657,7 +7658,7 @@ test('ADL 极速减仓与保护限价 R3 专项：3 档保护限价与零等待�
             rowsOut.push({
               user_id: '42', symbol: aSym, position_id: hooks.staleSwapLegA ? '999' : '1',
               position_qty: acct.positions.GATE, position_side: 'NONE', margin_mode: 'CROSS', leverage: '25',
-              isolated_margin: '0', create_time: created, update_time: upd,
+              isolated_margin: '0', create_time: created, update_time: hooks.staleBackdateLegA ? String(baseNow - 5000) : upd,
             });
           }
           if (!hooks.omitNonZeroLegB && (!hooks.omitZeroRows || Number(acct.positions.BINANCE) !== 0)) {
@@ -7941,7 +7942,7 @@ test('ADL 极速减仓与保护限价 R3 专项：3 档保护限价与零等待�
       assert.equal(s.adl?.incident?.stopReason, 'lag-timeout');
       assert.equal(s.adl?.enabled, false);
     }
-    for (const bad of ['truncate', 'untracked', 'swap-pos'] as const) {
+    for (const bad of ['truncate', 'untracked', 'swap-pos', 'closed-time'] as const) {
       const x = await mkOpt('stale-term-' + bad, '20', { useRealClient: true, onTimeTick: tickDate });
       x.hooks.maxLimit = '10';
       x.hooks.staleOpenMode = 'throw';
@@ -7949,6 +7950,10 @@ test('ADL 极速减仓与保护限价 R3 专项：3 档保护限价与零等待�
       if (bad === 'truncate') x.hooks.staleTruncateOpen = true;
       if (bad === 'untracked') x.hooks.staleForeignUntracked = true;
       if (bad === 'swap-pos') x.hooks.onAdlBatchFilled = () => { x.hooks.staleSwapLegA = true; };
+      if (bad === 'closed-time') {
+        x.hooks.omitZeroRows = true;
+        x.hooks.onAdlBatchFilled = () => { x.hooks.omitZeroRows = false; x.hooks.staleBackdateLegA = true; };
+      }
       x.pushAdl('stb-' + bad, 20);
       await x.poll();
       await x.tick();

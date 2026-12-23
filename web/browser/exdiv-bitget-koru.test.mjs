@@ -602,7 +602,7 @@ test('Bitget 50× 四腿专页：真实 types.ts 契约、双视口、两步确�
   await desktop.locator('[data-testid="bg-terms-badge"]').filter({ hasText: '已确认' }).waitFor();
   assert.equal(configPosts.at(-1).expectedRevision, 4);
   assert.equal(configPosts.at(-1).dividendTerms.confirmed, true);
-  assert.equal(configPosts.at(-1).expectedTermsHash, computeDividendTermsHash(currentState.config.dividendTerms));
+  assert.equal(configPosts.at(-1).dividendTerms.expectedTermsHash, computeDividendTermsHash(currentState.config.dividendTerms));
 
   // 2) 切换对手所与 OKX override 字段
   await desktop.locator('[data-testid="bg-switch-okx"]').click();

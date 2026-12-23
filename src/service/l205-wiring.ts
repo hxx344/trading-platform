@@ -87,6 +87,11 @@ export interface L205Wiring {
     key: string;
     environment?: string;
   }) => { blocked: boolean; reason?: string };
+  readonly exdivBitgetKoruReserveQuotaGroup: (params: {
+    key: string;
+    moduleNotionalUsd: string;
+    legs: { venue: 'bitget' | 'binance' | 'okx'; uid: string; symbol: string; notionalUsd: string; environment?: string }[];
+  }) => { blocked: boolean; reason?: string };
   readonly exdivBitgetKoruReleaseQuota: (params: { key: string }) => void;
   readonly crossExCheck: (input: CrossExL205CheckInput) => (() => void) | void;
   readonly optionsCheck: (input: OptionsL205OrderCheck) => (() => void) | void;
@@ -1081,6 +1086,48 @@ export function wireL205Arbiter(sources: L205WiringSources, options: L205Arbiter
     return { blocked: false };
   };
 
+  const exdivBitgetKoruReserveQuotaGroup = (params: {
+    key: string;
+    moduleNotionalUsd: string;
+    legs: { venue: 'bitget' | 'binance' | 'okx'; uid: string; symbol: string; notionalUsd: string; environment?: string }[];
+  }): { blocked: boolean; reason?: string } => {
+    const key = params.key.trim();
+    if (!key) {
+      return { blocked: true, reason: 'L205 配额预留缺少 key' };
+    }
+    const moduleNotional = Number(params.moduleNotionalUsd);
+    if (!Number.isFinite(moduleNotional) || moduleNotional < 0) {
+      return { blocked: true, reason: 'L205 配额预留单边名义金额非法' };
+    }
+    const legs = params.legs.map(leg => {
+      const n = Number(leg.notionalUsd);
+      if (!Number.isFinite(n) || n < 0) {
+        throw new Error('invalid_leg_notional');
+      }
+      return {
+        venue: leg.venue,
+        accountKey: bitgetKoruAccountKey(leg.venue, leg.uid || '*', leg.environment),
+        symbol: leg.symbol,
+        notionalUsd: n,
+      };
+    });
+    if (moduleNotional === 0 || legs.every(l => l.notionalUsd === 0)) {
+      const health = arbiter.checkStoreHealth();
+      return health.ok ? { blocked: false } : { blocked: true, reason: health.reason };
+    }
+    const prevId = bitgetKoruQuotaReservations.get(key);
+    const res = arbiter.reserveOrderQuota({
+      module: 'exdiv-arb',
+      moduleNotionalUsd: moduleNotional,
+      legs,
+      ...(prevId ? { replaceReservationId: prevId } : {}),
+      reason: '除息套利（Bitget 50× 四腿）实盘开仓',
+    });
+    if (!res.ok) return { blocked: true, reason: res.reason };
+    bitgetKoruQuotaReservations.set(key, res.reservationId);
+    return { blocked: false };
+  };
+
   const exdivBitgetKoruReleaseQuota = (params: { key: string }): void => {
     const key = params.key.trim();
     if (!key) return;
@@ -1199,6 +1246,7 @@ export function wireL205Arbiter(sources: L205WiringSources, options: L205Arbiter
     exdivBitgetKoruConflictCheck,
     exdivBitgetKoruQuotaCheck,
     exdivBitgetKoruReserveQuota,
+    exdivBitgetKoruReserveQuotaGroup,
     exdivBitgetKoruReleaseQuota,
     crossExCheck,
     optionsCheck,

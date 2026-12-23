@@ -634,6 +634,29 @@ test('wireL205Arbiter：配额预留/替换/释放闭环、environment 账户键
       false,
     );
     l205.exdivBitgetKoruReleaseQuota({ key: 'env-main' });
+
+    // 单组原子配额预留：双户腿共享同一 group_id，module:exdiv-arb 按单边计额而非双倍累加
+    l205.arbiter.setQuota({ module: 'exdiv-arb', maxNotionalUsd: 15_000 });
+    assert.equal(
+      l205.exdivBitgetKoruReserveQuotaGroup({
+        key: 'grp-1',
+        moduleNotionalUsd: '12500',
+        legs: [
+          { venue: 'bitget', uid: '77104421', symbol: 'KORUUSDT', notionalUsd: '12500', environment: 'mainnet' },
+          { venue: 'binance', uid: '33088812', symbol: 'KORUUSDT', notionalUsd: '12500', environment: 'mainnet' },
+        ],
+      }).blocked,
+      false,
+    );
+    assert.equal(
+      l205.exdivBitgetKoruReserveQuotaGroup({
+        key: 'grp-2',
+        moduleNotionalUsd: '3000',
+        legs: [{ venue: 'bitget', uid: '77104421', symbol: 'KORUUSDT', notionalUsd: '3000', environment: 'mainnet' }],
+      }).blocked,
+      true,
+    );
+    l205.exdivBitgetKoruReleaseQuota({ key: 'grp-1' });
   } finally {
     l205.close();
     execDb.close();

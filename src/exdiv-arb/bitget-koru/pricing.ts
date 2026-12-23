@@ -250,13 +250,13 @@ export function parseUtc8TimestampMs(raw: string): number | null {
       && probe.getUTCSeconds() === ss;
   };
   if (/(?:Z|[+-]\d{2}:?\d{2})$/i.test(text)) {
-    const isoMatch = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2})(?::(\d{2}))?(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2})$/i.exec(text);
-    if (isoMatch) {
-      const y = Number(isoMatch[1]), m = Number(isoMatch[2]), d = Number(isoMatch[3]);
-      const hh = Number(isoMatch[4]), mm = Number(isoMatch[5]), ss = Number(isoMatch[6] ?? '0');
-      if (!checkCalendar(y, m, d, hh, mm, ss)) return null;
-    }
-    const parsed = Date.parse(text);
+    const isoMatch = /^(\d{4})-(\d{2})-(\d{2})[T ](\d{2}):(\d{2})(?::(\d{2}))?(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2})$/i.exec(text);
+    if (!isoMatch) return null;
+    const y = Number(isoMatch[1]), m = Number(isoMatch[2]), d = Number(isoMatch[3]);
+    const hh = Number(isoMatch[4]), mm = Number(isoMatch[5]), ss = Number(isoMatch[6] ?? '0');
+    if (!checkCalendar(y, m, d, hh, mm, ss)) return null;
+    const normalizedIso = text.replace(/^(\d{4}-\d{2}-\d{2}) (\d{2}:\d{2})/, '$1T$2');
+    const parsed = Date.parse(normalizedIso);
     return Number.isFinite(parsed) ? parsed : null;
   }
   const match = /^(\d{4})-(\d{2})-(\d{2})[ T](\d{2}):(\d{2})(?::(\d{2}))?$/.exec(text);

@@ -464,6 +464,7 @@ export function assembleDomainRuntimes(input: DomainAssemblyInput) {
       checkBitgetKoruL205Conflict: l205.exdivBitgetKoruConflictCheck,
       checkBitgetKoruL205Quota: l205.exdivBitgetKoruQuotaCheck,
       reserveBitgetKoruL205Quota: l205.exdivBitgetKoruReserveQuota,
+      reserveBitgetKoruL205QuotaGroup: l205.exdivBitgetKoruReserveQuotaGroup,
       releaseBitgetKoruL205Quota: l205.exdivBitgetKoruReleaseQuota,
       log,
       notify: (category, text) => notifier.notify(text, category),

@@ -804,22 +804,22 @@ export function ExDivBitgetKoruTab({ onExpired }: { onExpired: () => void }) {
                   <input value={vm.openForm.targetKoruUsd} onChange={e => vm.setOpenForm(p => ({ ...p, targetKoruUsd: e.target.value }))} />
                 </label>
                 <label className="exdiv-field">
-                  <span>单批金额（USD）</span>
-                  <input value={vm.openForm.sliceUsd} onChange={e => vm.setOpenForm(p => ({ ...p, sliceUsd: e.target.value }))} />
+                  <span>单批金额（USD，来自已保存配置）</span>
+                  <input value={String(state.config.defaultSliceUsd)} readOnly />
                 </label>
                 <label className="exdiv-field">
-                  <span>海力士护盾比例</span>
-                  <input value={vm.openForm.hynixRatio} onChange={e => vm.setOpenForm(p => ({ ...p, hynixRatio: e.target.value }))} />
+                  <span>海力士护盾比例（已保存配置）</span>
+                  <input value={String(state.config.hynixRatio)} readOnly />
                 </label>
                 <label className="exdiv-field">
-                  <span>海力士拆分</span>
-                  <select value={vm.openForm.hynixSplitMode} onChange={e => vm.setOpenForm(p => ({ ...p, hynixSplitMode: e.target.value as HynixSplitMode }))}>
-                    <option value="split_50_50">50/50 拆分</option>
-                    <option value="skhynix_only">仅 SKHYNIX</option>
-                    <option value="skhy_only">仅 SKHY</option>
-                  </select>
+                  <span>海力士拆分（已保存配置）</span>
+                  <input
+                    value={state.config.hynixSplitMode === 'split_50_50' ? '50/50 拆分' : state.config.hynixSplitMode === 'skhynix_only' ? '仅 SKHYNIX' : '仅 SKHY'}
+                    readOnly
+                  />
                 </label>
               </div>
+              <p className="muted">单批金额、海力士比例与拆分模式按已保存策略配置执行；如需修改请在上方策略配置卡片保存。</p>
               <div className="exdiv-form-actions">
                 <button
                   type="button"
@@ -870,6 +870,18 @@ export function ExDivBitgetKoruTab({ onExpired }: { onExpired: () => void }) {
                   一键全平预览
                 </button>
               </div>
+              {vm.closeForm.targetAccountId ? (
+                <div className="exdiv-form-actions">
+                  <span className="exdiv-tag warn">当前仅平单户：{vm.closeForm.targetAccountId}</span>
+                  <button
+                    type="button"
+                    className="button secondary"
+                    onClick={() => vm.setCloseForm(p => ({ ...p, targetAccountId: '' }))}
+                  >
+                    清除单户筛选
+                  </button>
+                </div>
+              ) : null}
             </div>
 
             {/* 调仓与原号核单 */}
@@ -924,6 +936,18 @@ export function ExDivBitgetKoruTab({ onExpired }: { onExpired: () => void }) {
                   提交 L233 人工交接
                 </button>
               </div>
+              {vm.repairAccountId ? (
+                <div className="exdiv-form-actions">
+                  <span className="exdiv-tag warn">当前仅修复单户：{vm.repairAccountId}</span>
+                  <button
+                    type="button"
+                    className="button secondary"
+                    onClick={() => vm.setRepairAccountId('')}
+                  >
+                    清除单户筛选
+                  </button>
+                </div>
+              ) : null}
             </div>
           </div>
         </div>

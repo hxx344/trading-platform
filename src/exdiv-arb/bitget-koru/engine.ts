@@ -214,10 +214,16 @@ export function createBitgetKoruEngine(options: BitgetKoruEngineOptions): Bitget
   const activeJobUids = new Set<string>();
   const isolatedOkxUids = new Set<string>();
   const knownPeerOwned = new Map<string, Record<BitgetKoruSymbol, string>>();
+  for (const pos of store.listAccountPositions()) {
+    if (pos.knownPeerOwnedBySymbol) {
+      knownPeerOwned.set(`${pos.venue}:${pos.uid}`, { ...emptyQtyBySymbol(), ...pos.knownPeerOwnedBySymbol });
+    }
+  }
   const inFlightRequests = new Map<string, { subject: string; op: BitgetKoruOpName; digest: string; promise: Promise<unknown> }>();
   const previewSnapshots = new Map<string, {
     preview: BitgetKoruPreview;
     paramsDigest: string;
+    configRevision: number;
     termsRevision: number;
     termsHash: string | null;
     accountId: string | null;
@@ -278,6 +284,14 @@ export function createBitgetKoruEngine(options: BitgetKoruEngineOptions): Bitget
       next[sym] = isZero(owned) ? observedPeer : decMax(prev[sym] ?? '0', observedPeer);
     }
     knownPeerOwned.set(key, next);
+    if (pos) {
+      const changed = ALL_SYMBOLS.some(sym => (pos.knownPeerOwnedBySymbol?.[sym] ?? '0') !== next[sym]);
+      if (changed) {
+        pos.knownPeerOwnedBySymbol = { ...next };
+        pos.updatedAt = now();
+        try { store.saveAccountPosition(pos); } catch { /* best-effort persistence outside send path */ }
+      }
+    }
   }
 
   function computeL205SafeReduceCap(
@@ -310,7 +324,15 @@ export function createBitgetKoruEngine(options: BitgetKoruEngineOptions): Bitget
       if (oldest === undefined) break;
       previewSnapshots.delete(oldest);
     }
-    previewSnapshots.set(preview.previewId, { preview, paramsDigest, termsRevision, termsHash, accountId, mode });
+    previewSnapshots.set(preview.previewId, {
+      preview,
+      paramsDigest,
+      configRevision: store.getConfig().revision,
+      termsRevision,
+      termsHash,
+      accountId,
+      mode,
+    });
     return preview;
   }
 
@@ -345,6 +367,9 @@ export function createBitgetKoruEngine(options: BitgetKoruEngineOptions): Bitget
         || (input.expectedTermsHash !== undefined && input.expectedTermsHash !== curHash)
       ) {
         throw new BitgetKoruError(409, 'dividend_terms_changed', '派息条款已变更，预览已失效，请重新核实并预览');
+      }
+      if (cfg.revision !== snap.configRevision) {
+        throw new BitgetKoruError(409, 'preview_stale', '配置已变更（revision 不匹配），旧预览已失效，请重新预览确认');
       }
     }
     return { preview: snap.preview, accountId: snap.accountId, mode: snap.mode };
@@ -1613,21 +1638,22 @@ export function createBitgetKoruEngine(options: BitgetKoruEngineOptions): Bitget
     }
   }
 
-  function normalizeOpenParams(raw: Record<string, unknown>, cfg: BitgetKoruConfig): { targetKoruUsd: number | null } {
+  function normalizeOpenParams(raw: Record<string, unknown>, cfg: BitgetKoruConfig): { targetKoruUsd: number | null; accountId: string | null } {
+    let targetKoruUsd: number | null = null;
     if (raw.targetKoruUsd !== undefined) {
       if (typeof raw.targetKoruUsd !== 'number' || !Number.isFinite(raw.targetKoruUsd) || raw.targetKoruUsd <= 0) {
         throw new BitgetKoruError(400, 'invalid_config', 'targetKoruUsd 须为正数');
       }
-      return { targetKoruUsd: raw.targetKoruUsd };
-    }
-    if (raw.koruNotionalUsd !== undefined) {
+      targetKoruUsd = raw.targetKoruUsd;
+    } else if (raw.koruNotionalUsd !== undefined) {
       if (typeof raw.koruNotionalUsd !== 'number' || !Number.isFinite(raw.koruNotionalUsd) || raw.koruNotionalUsd <= 0) {
         throw new BitgetKoruError(400, 'invalid_config', 'koruNotionalUsd 须为正数');
       }
-      return { targetKoruUsd: raw.koruNotionalUsd };
+      targetKoruUsd = raw.koruNotionalUsd;
     }
+    const accountId = typeof raw.accountId === 'string' && raw.accountId.trim() ? raw.accountId.trim() : null;
     void cfg;
-    return { targetKoruUsd: null };
+    return { targetKoruUsd, accountId };
   }
 
   function normalizeCloseParams(raw: Record<string, unknown>): {
@@ -1708,7 +1734,7 @@ export function createBitgetKoruEngine(options: BitgetKoruEngineOptions): Bitget
   function buildOpenOrRebalancePreview(
     action: 'open' | 'rebalance',
     input: unknown,
-    opts?: { storeSnapshot?: boolean; fixedCounterAccountId?: string | null },
+    opts?: { storeSnapshot?: boolean; fixedCounterAccountId?: string | null; fixedTargetKoruUsd?: number | null },
   ): BitgetKoruPreview {
     validateDirectionOverride(input);
     const raw = (input && typeof input === 'object' ? input : {}) as Record<string, unknown>;
@@ -1748,7 +1774,8 @@ export function createBitgetKoruEngine(options: BitgetKoruEngineOptions): Bitget
       blockers.push(`对手所 ${counterVenue.toUpperCase()}:${ctRec.accountId} 远端余额/持仓缓存陈旧或读取失败，请先刷新`);
     }
 
-    const targetKoruUsd = normParams.targetKoruUsd
+    const targetKoruUsd = opts?.fixedTargetKoruUsd
+      ?? normParams.targetKoruUsd
       ?? computeCapitalPlan({ config: cfg, market: marketState, okxPoolAccountsCount: Math.max(1, listOkxPoolRecords().filter(r => r.enabled).length) }).safeMaxKoruUsd;
 
     const aligned = planAlignedFourLegShares({
@@ -2349,7 +2376,7 @@ export function createBitgetKoruEngine(options: BitgetKoruEngineOptions): Bitget
         reservedQuotaKeys.length = 0;
       };
 
-      // L205 跨模块冲突与配额预留（按同账户聚合全腿总名义额，任务 finally 必释放；L084 只减豁免）
+      // L205 跨模块冲突与配额预留（优先单组原子预留避免 strategy 级双倍计额，任务 finally 必释放；L084 只减豁免）
       try {
         if (!preview.l084Exempt) {
           for (const rec of targetRecs) {
@@ -2361,30 +2388,53 @@ export function createBitgetKoruEngine(options: BitgetKoruEngineOptions): Bitget
                 throw new BitgetKoruError(409, 'l205_conflict', conflict.reason ?? `账户 ${rec.venue} 存在 L205 跨模块冲突`);
               }
             }
-            const totalNotionalUsd = sumDecimals(acctLegs.map(l => numberToDecimal(l.notionalUsd, 4)));
-            const quotaSymbol = symbols.includes(KORU_SYMBOL) ? KORU_SYMBOL : symbols[0]!;
-            if (options.reserveL205Quota) {
-              const key = `bk:${jobId}:${rec.venue}:${rec.uid}`;
-              const quota = await options.reserveL205Quota({
-                venue: rec.venue,
-                uid: rec.uid,
-                symbol: quotaSymbol,
-                notionalUsd: totalNotionalUsd,
-                key,
-              });
-              if (quota.blocked) {
-                throw new BitgetKoruError(409, 'l205_quota_exceeded', quota.reason ?? `账户 ${rec.venue} 总名义 $${totalNotionalUsd} 超出 L205 配额`);
-              }
-              reservedQuotaKeys.push(key);
-            } else if (options.checkL205Quota) {
-              const quota = await options.checkL205Quota({
-                venue: rec.venue,
-                uid: rec.uid,
-                symbol: quotaSymbol,
-                notionalUsd: totalNotionalUsd,
-              });
-              if (quota.blocked) {
-                throw new BitgetKoruError(409, 'l205_quota_exceeded', quota.reason ?? `账户 ${rec.venue} 总名义 $${totalNotionalUsd} 超出 L205 配额`);
+          }
+          if (options.reserveL205QuotaGroup) {
+            const key = `bk:${jobId}:group`;
+            const groupLegs = targetRecs.map(rec => {
+              const acctLegs = preview.legs.filter(l => l.accountId === rec.accountId);
+              const symbols = [...new Set(acctLegs.map(l => l.symbol))];
+              const quotaSymbol = symbols.includes(KORU_SYMBOL) ? KORU_SYMBOL : symbols[0]!;
+              const totalNotionalUsd = sumDecimals(acctLegs.map(l => numberToDecimal(l.notionalUsd, 4)));
+              return { venue: rec.venue, uid: rec.uid, symbol: quotaSymbol, notionalUsd: totalNotionalUsd };
+            });
+            const bitgetSide = groupLegs.filter(l => l.venue === 'bitget').reduce((acc, l) => add(acc, l.notionalUsd), '0');
+            const counterSide = groupLegs.filter(l => l.venue !== 'bitget').reduce((acc, l) => add(acc, l.notionalUsd), '0');
+            const moduleNotionalUsd = decMax(bitgetSide, counterSide);
+            const quota = await options.reserveL205QuotaGroup({ key, moduleNotionalUsd, legs: groupLegs });
+            if (quota.blocked) {
+              throw new BitgetKoruError(409, 'l205_quota_exceeded', quota.reason ?? `总单边名义 $${moduleNotionalUsd} 超出 L205 配额`);
+            }
+            reservedQuotaKeys.push(key);
+          } else {
+            for (const rec of targetRecs) {
+              const acctLegs = preview.legs.filter(l => l.accountId === rec.accountId);
+              const symbols = [...new Set(acctLegs.map(l => l.symbol))];
+              const totalNotionalUsd = sumDecimals(acctLegs.map(l => numberToDecimal(l.notionalUsd, 4)));
+              const quotaSymbol = symbols.includes(KORU_SYMBOL) ? KORU_SYMBOL : symbols[0]!;
+              if (options.reserveL205Quota) {
+                const key = `bk:${jobId}:${rec.venue}:${rec.uid}`;
+                const quota = await options.reserveL205Quota({
+                  venue: rec.venue,
+                  uid: rec.uid,
+                  symbol: quotaSymbol,
+                  notionalUsd: totalNotionalUsd,
+                  key,
+                });
+                if (quota.blocked) {
+                  throw new BitgetKoruError(409, 'l205_quota_exceeded', quota.reason ?? `账户 ${rec.venue} 总名义 $${totalNotionalUsd} 超出 L205 配额`);
+                }
+                reservedQuotaKeys.push(key);
+              } else if (options.checkL205Quota) {
+                const quota = await options.checkL205Quota({
+                  venue: rec.venue,
+                  uid: rec.uid,
+                  symbol: quotaSymbol,
+                  notionalUsd: totalNotionalUsd,
+                });
+                if (quota.blocked) {
+                  throw new BitgetKoruError(409, 'l205_quota_exceeded', quota.reason ?? `账户 ${rec.venue} 总名义 $${totalNotionalUsd} 超出 L205 配额`);
+                }
               }
             }
           }
@@ -2437,6 +2487,22 @@ export function createBitgetKoruEngine(options: BitgetKoruEngineOptions): Bitget
       let seq = 0;
 
       const runTask = async (): Promise<void> => {
+        let anyLegFilled = false;
+        const markInvolvedAttention = (reason: string): void => {
+          for (const tr of targetRecs) {
+            const tp = store.getAccountPosition(tr.venue, tr.uid)
+              ?? defaultAccountPositionRecord(tr.venue, tr.uid, tr.accountId, tr.kind, now());
+            tp.status = 'attention';
+            tp.attentionReason = reason;
+            tp.revision += 1;
+            tp.updatedAt = now();
+            try {
+              store.saveAccountPosition(tp);
+            } catch (err) {
+              markLedgerBlocked(`${tr.venue}:${tr.uid}`, `发单后标 attention 写盘失败：${sanitizeErrorText(err)}`);
+            }
+          }
+        };
         try {
           // close / reduce_residual 发单前必现读新鲜实仓（L205 fail-closed）
           const freshPositionsByKey = new Map<string, RemotePositionInfo[]>();
@@ -2469,20 +2535,7 @@ export function createBitgetKoruEngine(options: BitgetKoruEngineOptions): Bitget
             : preview.legs;
 
           const firstLegFilledBySymbol = new Map<BitgetKoruSymbol, string>();
-          let anyLegFilled = false;
           let hadPartialNote: string[] = [];
-
-          const markInvolvedAttention = (reason: string): void => {
-            for (const tr of targetRecs) {
-              const tp = store.getAccountPosition(tr.venue, tr.uid)
-                ?? defaultAccountPositionRecord(tr.venue, tr.uid, tr.accountId, tr.kind, now());
-              tp.status = 'attention';
-              tp.attentionReason = reason;
-              tp.revision += 1;
-              tp.updatedAt = now();
-              try { store.saveAccountPosition(tp); } catch { /* ignore if ledgerBlocked */ }
-            }
-          };
 
           for (let i = 0; i < orderedLegs.length; i++) {
             const leg = orderedLegs[i]!;
@@ -2560,13 +2613,22 @@ export function createBitgetKoruEngine(options: BitgetKoruEngineOptions): Bitget
 
             if (rec.venue === 'okx') {
               activeTokenUid = rec.uid;
-              const ledger = store.getLedgerState();
-              ledger.tokenHolderUid = rec.uid;
-              ledger.updatedAt = now();
-              store.saveLedgerState(ledger);
-              const p = ensureAccountPosition(store, resolved, now());
-              p.lastTokenAt = now();
-              store.saveAccountPosition(p);
+              try {
+                const ledger = store.getLedgerState();
+                ledger.tokenHolderUid = rec.uid;
+                ledger.updatedAt = now();
+                store.saveLedgerState(ledger);
+                const p = ensureAccountPosition(store, resolved, now());
+                p.lastTokenAt = now();
+                store.saveAccountPosition(p);
+              } catch (err) {
+                const msg = `OKX 令牌持有人写盘失败：${sanitizeErrorText(err)}`;
+                markLedgerBlocked(`${rec.venue}:${rec.uid}`, msg);
+                job.status = 'attention';
+                job.message = msg;
+                if (anyLegFilled) markInvolvedAttention(msg);
+                break;
+              }
             }
 
             // Post-Only 有界追价（每轮重查 L207 / ledgerBlocked / stopRequested，传 beforeSendGuard，重试刷新盘口价）
@@ -2674,7 +2736,11 @@ export function createBitgetKoruEngine(options: BitgetKoruEngineOptions): Bitget
                 pos.attentionReason = res.message ?? `委托 ${res.order.clOrdId} 状态为 ${res.status}`;
                 pos.revision += 1;
                 pos.updatedAt = now();
-                store.saveAccountPosition(pos);
+                try {
+                  store.saveAccountPosition(pos);
+                } catch (err) {
+                  markLedgerBlocked(`${rec.venue}:${rec.uid}`, `发单转 attention 写盘失败：${sanitizeErrorText(err)}`);
+                }
                 if (rec.venue === 'okx' && cfg.poolFaultPolicy === 'isolate_faulty') {
                   isolatedOkxUids.add(`okx:${rec.uid}`);
                   job.status = 'attention';
@@ -2748,11 +2814,20 @@ export function createBitgetKoruEngine(options: BitgetKoruEngineOptions): Bitget
             job.message = `${action} 全部 ${job.orders.length} 笔委托核清完成${suffix}`;
           }
         } catch (err) {
-          job.status = memoryLedgerBlocked ? 'attention' : 'failed';
-          job.message = sanitizeErrorText(err);
+          const msg = sanitizeErrorText(err);
+          job.status = anyLegFilled || memoryLedgerBlocked ? 'attention' : 'failed';
+          job.message = msg;
+          if (anyLegFilled || memoryLedgerBlocked) {
+            markInvolvedAttention(msg);
+            notify('exdiv-arb-fault', `【Bitget 50× 四腿】任务异常转 attention：${msg}`);
+          }
         } finally {
           job.updatedAt = now();
-          try { store.upsertJob(job); } catch { /* if ledger blocked, memory state already latched */ }
+          try {
+            store.upsertJob(job);
+          } catch (err) {
+            markLedgerBlocked('global', `任务收尾写盘失败：${sanitizeErrorText(err)}`);
+          }
           activeTokenUid = null;
           try {
             const ledger = store.getLedgerState();
@@ -2784,7 +2859,11 @@ export function createBitgetKoruEngine(options: BitgetKoruEngineOptions): Bitget
       input,
       context,
       () => hashPayload('params-open', normalizeOpenParams(input, store.getConfig())),
-      snap => buildOpenOrRebalancePreview('open', input, { storeSnapshot: false, fixedCounterAccountId: snap.accountId }),
+      snap => buildOpenOrRebalancePreview('open', input, {
+        storeSnapshot: false,
+        fixedCounterAccountId: snap.accountId,
+        fixedTargetKoruUsd: snap.preview.totalKoruUsd,
+      }),
     );
   }
   async function executeClose(input: Record<string, unknown>, context?: BitgetKoruWriteContext) {
@@ -2804,7 +2883,11 @@ export function createBitgetKoruEngine(options: BitgetKoruEngineOptions): Bitget
       input,
       context,
       () => hashPayload('params-rebalance', normalizeOpenParams(input, store.getConfig())),
-      snap => buildOpenOrRebalancePreview('rebalance', input, { storeSnapshot: false, fixedCounterAccountId: snap.accountId }),
+      snap => buildOpenOrRebalancePreview('rebalance', input, {
+        storeSnapshot: false,
+        fixedCounterAccountId: snap.accountId,
+        fixedTargetKoruUsd: snap.preview.totalKoruUsd,
+      }),
     );
   }
   async function executeRepair(input: Record<string, unknown>, context?: BitgetKoruWriteContext) {
@@ -2970,6 +3053,22 @@ export function createBitgetKoruEngine(options: BitgetKoruEngineOptions): Bitget
       if (targets.length === 0) {
         throw new BitgetKoruError(404, 'account_not_found', '未找到待交接账户');
       }
+      const parsedExternalBySym = emptyQtyBySymbol();
+      if (mode === 'sync_remote' && input.externalQtyBySymbol !== undefined) {
+        if (!input.externalQtyBySymbol || typeof input.externalQtyBySymbol !== 'object') {
+          throw new BitgetKoruError(400, 'invalid_config', 'externalQtyBySymbol 须为对象');
+        }
+        const rawMap = input.externalQtyBySymbol as Record<string, unknown>;
+        for (const sym of ALL_SYMBOLS) {
+          const rawExt = rawMap[sym];
+          if (rawExt !== undefined && rawExt !== null && rawExt !== '') {
+            if (typeof rawExt !== 'string' || !/^\d+(?:\.\d+)?$/.test(rawExt.trim())) {
+              throw new BitgetKoruError(400, 'invalid_config', `externalQtyBySymbol.${sym} 须为非负十进制字符串`);
+            }
+            parsedExternalBySym[sym] = rawExt.trim();
+          }
+        }
+      }
 
       const lockHandle = await accounts.acquireUidLocks(targets.map(r => ({ venue: r.venue, uid: r.uid })));
       const t = now();
@@ -3027,6 +3126,7 @@ export function createBitgetKoruEngine(options: BitgetKoruEngineOptions): Bitget
               peerNext[sym] = sameSideRemoteQty(p2, rec.venue, sym);
             }
             knownPeerOwned.set(cacheKey(rec.venue, rec.uid), peerNext);
+            pos.knownPeerOwnedBySymbol = { ...peerNext };
           } else {
             // sync_remote：严校远端持仓方向与策略预期一致（反向拒收），支持排除已知外部仓位
             for (const rp of p2) {
@@ -3039,25 +3139,16 @@ export function createBitgetKoruEngine(options: BitgetKoruEngineOptions): Bitget
                 );
               }
             }
-            const keepExternal = (input.externalQtyBySymbol && typeof input.externalQtyBySymbol === 'object'
-              ? input.externalQtyBySymbol
-              : {}) as Record<string, unknown>;
             const nextOwned = emptyQtyBySymbol();
             const nextPeer = emptyQtyBySymbol();
             for (const sym of ALL_SYMBOLS) {
               const remoteAbs = sameSideRemoteQty(p2, rec.venue, sym);
-              const rawExt = keepExternal[sym];
-              let extAbs = '0';
-              if (rawExt !== undefined && rawExt !== null && rawExt !== '') {
-                if (typeof rawExt !== 'string' || cmp(rawExt, '0') < 0) {
-                  throw new BitgetKoruError(400, 'invalid_config', `externalQtyBySymbol.${sym} 须为非负十进制字符串`);
-                }
-                extAbs = rawExt;
-              }
+              const extAbs = parsedExternalBySym[sym];
               nextPeer[sym] = extAbs;
               nextOwned[sym] = cmp(remoteAbs, extAbs) > 0 ? sub(remoteAbs, extAbs) : '0';
             }
             knownPeerOwned.set(cacheKey(rec.venue, rec.uid), nextPeer);
+            pos.knownPeerOwnedBySymbol = { ...nextPeer };
             pos.ownedQtyBySymbol = nextOwned;
             pos.status = hasAnyOwnedQty(pos) ? 'open' : 'flat';
             pos.attentionReason = null;

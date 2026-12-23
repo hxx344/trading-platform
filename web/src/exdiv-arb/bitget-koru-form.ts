@@ -1216,7 +1216,6 @@ export function buildConfirmTermsPayload(
     payload: {
       requestId,
       expectedRevision,
-      expectedTermsHash,
       dividendTerms: {
         inSettlementQueue: serverTerms.inSettlementQueue,
         snapshotTimeUtc8: serverTerms.snapshotTimeUtc8.trim(),
@@ -1225,6 +1224,7 @@ export function buildConfirmTermsPayload(
         reduceOnlyWindowStartUtc8: serverTerms.reduceOnlyWindowStartUtc8.trim(),
         reduceOnlyWindowEndUtc8: serverTerms.reduceOnlyWindowEndUtc8.trim(),
         confirmed: true,
+        expectedTermsHash,
       },
     },
   };

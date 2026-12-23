@@ -55,6 +55,7 @@ export interface ExDivArbServiceOptions {
   checkBitgetKoruL205Conflict?: BitgetKoruEngineOptions['checkL205Conflict'];
   checkBitgetKoruL205Quota?: BitgetKoruEngineOptions['checkL205Quota'];
   reserveBitgetKoruL205Quota?: BitgetKoruEngineOptions['reserveL205Quota'];
+  reserveBitgetKoruL205QuotaGroup?: BitgetKoruEngineOptions['reserveL205QuotaGroup'];
   releaseBitgetKoruL205Quota?: BitgetKoruEngineOptions['releaseL205Quota'];
   notify?: (category: 'exdiv-arb-fault' | 'exdiv-arb-progress', text: string) => void;
   /** 可选按稳定 deliveryKey 幂等入队（对接 Feishu notifier.notifyOnce，用于跨库两阶段可靠告警交接）。 */
@@ -261,6 +262,7 @@ export function openExDivArb(options: ExDivArbServiceOptions): ExDivArbManager {
       ...(options.checkBitgetKoruL205Conflict ? { checkL205Conflict: options.checkBitgetKoruL205Conflict } : {}),
       ...(options.checkBitgetKoruL205Quota ? { checkL205Quota: options.checkBitgetKoruL205Quota } : {}),
       ...(options.reserveBitgetKoruL205Quota ? { reserveL205Quota: options.reserveBitgetKoruL205Quota } : {}),
+      ...(options.reserveBitgetKoruL205QuotaGroup ? { reserveL205QuotaGroup: options.reserveBitgetKoruL205QuotaGroup } : {}),
       ...(options.releaseBitgetKoruL205Quota ? { releaseL205Quota: options.releaseBitgetKoruL205Quota } : {}),
     });
   } catch (err) {

@@ -133,17 +133,15 @@ const DEV_QTY_ZERO = (): Record<BitgetKoruSymbol, string> => ({
 });
 
 function computeDevTermsHash(terms: DividendTermsConfig): string {
-  return createHash('sha256')
-    .update(JSON.stringify([
-      terms.inSettlementQueue,
-      terms.snapshotTimeUtc8,
-      terms.basis,
-      terms.expectedDividendPct,
-      terms.reduceOnlyWindowStartUtc8,
-      terms.reduceOnlyWindowEndUtc8,
-    ]))
-    .digest('hex')
-    .slice(0, 16);
+  const payload = JSON.stringify({
+    inSettlementQueue: Boolean(terms.inSettlementQueue),
+    snapshotTimeUtc8: terms.snapshotTimeUtc8.trim(),
+    basis: terms.basis,
+    expectedDividendPct: Math.round((Number(terms.expectedDividendPct) || 0) * 10_000) / 10_000,
+    reduceOnlyWindowStartUtc8: terms.reduceOnlyWindowStartUtc8.trim(),
+    reduceOnlyWindowEndUtc8: terms.reduceOnlyWindowEndUtc8.trim(),
+  });
+  return createHash('sha256').update(payload).digest('hex').slice(0, 16);
 }
 
 function createDevBitgetKoruEngine(): BitgetKoruEngine {
@@ -640,7 +638,7 @@ function createDevBitgetKoruEngine(): BitgetKoruEngine {
       projectedRisk,
       warnings: action === 'open' ? ['离线替身预览，未连接真实交易所'] : [],
       blockers,
-      l084Exempt: action === 'close' || action === 'repair',
+      l084Exempt: action === 'close' || (action === 'repair' && input && typeof input === 'object' && (input as Record<string, unknown>).mode === 'reduce_residual'),
       requiresTermsHash: termsHash,
       generatedAt: nowMs,
     };
@@ -720,7 +718,7 @@ function createDevBitgetKoruEngine(): BitgetKoruEngine {
       targetKoruUsd: preview?.totalKoruUsd ?? null,
       targetKoruShares: preview?.totalKoruShares ?? null,
       counterVenue: config.counterVenue,
-      l084Exempt: action === 'close' || action === 'repair',
+      l084Exempt: preview?.l084Exempt ?? (action === 'close'),
       stopRequested: false,
       orders,
       createdAt: nowMs,
@@ -731,18 +729,24 @@ function createDevBitgetKoruEngine(): BitgetKoruEngine {
   };
 
   const resolvePreviewForExecute = (action: 'open' | 'close' | 'rebalance' | 'repair', input: Record<string, unknown>): DevBitgetKoruPreview => {
-    const previewId = typeof input.previewId === 'string' ? input.previewId : '';
+    const previewId = typeof input.previewId === 'string' ? input.previewId.trim() : '';
     const cached = previewId ? previewCache.get(previewId) : undefined;
-    if (previewId && (!cached || cached.action !== action || cached.expiresAt < Date.now())) {
-      throw new BitgetKoruError(409, 'preview_stale', '预览已过期或不存在，请重新生成预览');
+    if (!cached || cached.action !== action || cached.expiresAt < Date.now()) {
+      throw new BitgetKoruError(409, 'preview_stale', '预览已过期、已使用或不存在，请重新生成预览');
     }
-    if (cached && typeof input.requestDigest === 'string' && input.requestDigest !== cached.requestDigest) {
+    if (typeof input.requestDigest !== 'string' || input.requestDigest !== cached.requestDigest) {
       throw new BitgetKoruError(409, 'preview_stale', '执行参数与预览摘要不一致，请重新预览');
     }
-    if (cached && typeof input.expectedTermsRevision === 'number' && input.expectedTermsRevision !== config.dividendTerms.termsRevision) {
-      throw new BitgetKoruError(409, 'dividend_terms_changed', '派息条款已变更，请重新预览');
+    if (!cached.l084Exempt) {
+      if (typeof input.expectedTermsRevision === 'number' && input.expectedTermsRevision !== config.dividendTerms.termsRevision) {
+        throw new BitgetKoruError(409, 'dividend_terms_changed', '派息条款已变更，请重新预览');
+      }
+      const curHash = computeDevTermsHash(config.dividendTerms);
+      if (typeof input.expectedTermsHash === 'string' && input.expectedTermsHash !== curHash) {
+        throw new BitgetKoruError(409, 'dividend_terms_changed', '派息条款确认哈希不匹配，请重新预览');
+      }
     }
-    return cached ?? makePreview(action, input);
+    return cached;
   };
 
   return {
@@ -775,6 +779,9 @@ function createDevBitgetKoruEngine(): BitgetKoruEngine {
           ...(incomingTerms.reduceOnlyWindowEndUtc8 !== undefined ? { reduceOnlyWindowEndUtc8: String(incomingTerms.reduceOnlyWindowEndUtc8) } : {}),
         };
         const contentChanged = computeDevTermsHash(mergedContent) !== computeDevTermsHash(prevTerms);
+        if (contentChanged && incomingTerms.confirmed === true) {
+          throw new BitgetKoruError(400, 'invalid_config', '编辑派息条款字段时禁止同笔确认，请先保存后再二次确认');
+        }
         if (contentChanged) {
           nextTerms = {
             ...mergedContent,
@@ -784,11 +791,16 @@ function createDevBitgetKoruEngine(): BitgetKoruEngine {
             confirmedTermsHash: null,
           };
         } else if (incomingTerms.confirmed === true) {
+          const nextHash = computeDevTermsHash(mergedContent);
+          const expHash = 'expectedTermsHash' in incomingTerms ? incomingTerms.expectedTermsHash : undefined;
+          if (typeof expHash === 'string' && expHash !== nextHash) {
+            throw new BitgetKoruError(409, 'dividend_terms_changed', '派息条款确认哈希不匹配，请刷新后重新确认');
+          }
           nextTerms = {
             ...mergedContent,
             confirmed: true,
             confirmedAt: Date.now(),
-            confirmedTermsHash: computeDevTermsHash(mergedContent),
+            confirmedTermsHash: nextHash,
           };
         } else if (incomingTerms.confirmed === false) {
           nextTerms = {
@@ -799,9 +811,11 @@ function createDevBitgetKoruEngine(): BitgetKoruEngine {
           };
         }
       }
+      const { requestId: _rid, expectedRevision: _er, config: _cfg, ...cleanNext } = next as Record<string, unknown>;
+      void _rid; void _er; void _cfg;
       config = {
         ...config,
-        ...next,
+        ...(cleanNext as Partial<BitgetKoruConfig>),
         revision: config.revision + 1,
         fees: next.fees ? { ...config.fees, ...next.fees } : config.fees,
         caps: next.caps ? { ...config.caps, ...next.caps } : config.caps,

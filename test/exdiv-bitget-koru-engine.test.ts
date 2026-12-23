@@ -683,3 +683,50 @@ test('R3 fixes: preview_stale, dividend_terms_changed, reserve/release L205 quot
     rmSync(dirWriter, { recursive: true, force: true });
   }
 });
+
+test('R3 recheck: configRevision 失效旧预览、reserveL205QuotaGroup 单组计额与 knownPeerOwned 持久化', async () => {
+  const dir = makeTempDir();
+  const harness = createFakeBitgetKoruHarness();
+  const groupCalls: { key: string; moduleNotionalUsd: string; legs: { venue: string; notionalUsd: string }[] }[] = [];
+  const releasedGroups: string[] = [];
+
+  const engine = await setupConfiguredEngine(dir, harness, {
+    reserveL205QuotaGroup: (p: { key: string; moduleNotionalUsd: string; legs: { venue: string; uid: string; symbol: string; notionalUsd: string }[] }) => {
+      groupCalls.push({ key: p.key, moduleNotionalUsd: p.moduleNotionalUsd, legs: p.legs.map(l => ({ venue: l.venue, notionalUsd: l.notionalUsd })) });
+      return { blocked: false };
+    },
+    releaseL205Quota: (p: { key: string }) => { releasedGroups.push(p.key); },
+  });
+  try {
+    // 1) 自动定容预览后变更配置（未改 dividendTerms）须触发 409 preview_stale
+    const preAuto = await engine.previewOpen({});
+    await engine.saveConfig({ totalCapitalUsd: 20_000 }, { requestId: 'r-cfg-shrink' });
+    await assert.rejects(
+      () => engine.executeOpen({ previewId: preAuto.previewId, requestDigest: preAuto.requestDigest }, { requestId: 'r-exec-stale-cfg' }),
+      (err: unknown) => err instanceof BitgetKoruError && err.code === 'preview_stale',
+    );
+
+    // 2) 单组原子预留：moduleNotionalUsd 仅计单边（~2.5Q 而非 5Q）且结束后释放
+    const res = await execWithPreview(engine, 'open', { targetKoruUsd: 5_000 }, { requestId: 'r-open-group' });
+    assert.equal(res.job.status, 'completed', res.job.message ?? '');
+    assert.equal(groupCalls.length, 1);
+    assert.equal(groupCalls[0]!.legs.length, 2);
+    assert.ok(Number(groupCalls[0]!.moduleNotionalUsd) < 16_000, `Expected single-side notional < $16k, got ${groupCalls[0]!.moduleNotionalUsd}`);
+    assert.deepEqual(releasedGroups, [groupCalls[0]!.key]);
+
+    // 3) 写入 knownPeerOwnedBySymbol 并验证重启后 SQLite 持久化不丢失
+    const store1 = openBitgetKoruStore(dir);
+    const binPos = store1.listAccountPositions('binance')[0];
+    assert.ok(binPos);
+    binPos.knownPeerOwnedBySymbol = { KORUUSDT: '30', SKHYNIXUSDT: '0', SKHYUSDT: '0' };
+    store1.saveAccountPosition(binPos);
+    store1.close();
+    const store2 = openBitgetKoruStore(dir);
+    const reloaded = store2.getAccountPosition('binance', binPos.uid);
+    assert.equal(reloaded?.knownPeerOwnedBySymbol?.KORUUSDT, '30');
+    store2.close();
+  } finally {
+    engine.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

@@ -1520,6 +1520,7 @@ export function createOkxClient(options: VenueClientOptions = {}): VenuePrivateC
 
     async readTiers(_creds, symbol, signal): Promise<VenueTierResult> {
       try {
+        const spec = await getOkxContractSpec(symbol, signal);
         const instId = OKX_INST_ID_BY_SYMBOL[symbol];
         const url = `${baseUrl}/api/v5/public/position-tiers?instType=SWAP&tdMode=cross&instId=${encodeURIComponent(instId)}`;
         const reply = await exchange(fetchImpl, timeoutMs, { url, method: 'GET' }, { signal });
@@ -1528,7 +1529,8 @@ export function createOkxClient(options: VenueClientOptions = {}): VenuePrivateC
           const tiers: LeverageTier[] = [];
           for (const item of env.data) {
             if (!isRecord(item)) continue;
-            const maxSz = optionalFiniteNumber(item.maxSz);
+            const maxSzContracts = optionalFiniteNumber(item.maxSz);
+            const maxSz = maxSzContracts && maxSzContracts > 0 ? Number(mul(String(maxSzContracts), spec.mult)) : null;
             const lev = optionalFiniteNumber(item.maxLever);
             const mmr = optionalFiniteNumber(item.mmr);
             const imr = optionalFiniteNumber(item.imr) ?? (lev && lev > 0 ? 1 / lev : null);

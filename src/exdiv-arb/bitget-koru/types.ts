@@ -726,6 +726,11 @@ export interface BitgetKoruEngineOptions {
   checkL205Conflict?: (params: BitgetKoruL205ConflictCheckParams) => BitgetKoruL205CheckResult | Promise<BitgetKoruL205CheckResult>;
   checkL205Quota?: (params: BitgetKoruL205QuotaCheckParams) => BitgetKoruL205CheckResult | Promise<BitgetKoruL205CheckResult>;
   reserveL205Quota?: (params: { venue: BitgetKoruVenue; uid: string; symbol: string; notionalUsd: string; key: string }) => BitgetKoruL205CheckResult | Promise<BitgetKoruL205CheckResult>;
+  reserveL205QuotaGroup?: (params: {
+    key: string;
+    moduleNotionalUsd: string;
+    legs: { venue: BitgetKoruVenue; uid: string; symbol: string; notionalUsd: string }[];
+  }) => BitgetKoruL205CheckResult | Promise<BitgetKoruL205CheckResult>;
   releaseL205Quota?: (params: { key: string }) => void | Promise<void>;
   readAssetReadOnlyKeys?: () => { bitgetApiKeys?: string[]; binanceApiKeys?: string[]; okxApiKeys?: string[] };
   settleTimeoutMs?: number;

@@ -772,18 +772,31 @@ export async function reconcileUncertainOrder(
             return { status: 'error', message: order.lastError };
           }
         }
+        const posRec = ensureAccountPosition(deps.store, account, deps.now());
+        const expectedSide: 'long' | 'short' = order.reduceOnly
+          ? (order.side === 'buy' ? 'short' : 'long')
+          : (order.side === 'buy' ? 'long' : 'short');
+        const sameSideRemote = positions
+          .filter(p => p.symbol === order.symbol && p.side === expectedSide)
+          .reduce((acc, p) => add(acc, p.qty), '0');
+        const ownedQty = posRec.ownedQtyBySymbol[order.symbol] ?? '0';
+        const extQty = knownExternalQty || '0';
         if (!order.reduceOnly) {
-          const posRec = ensureAccountPosition(deps.store, account, deps.now());
-          const expectedSide: 'long' | 'short' = order.side === 'buy' ? 'long' : 'short';
-          const sameSideRemote = positions
-            .filter(p => p.symbol === order.symbol && p.side === expectedSide)
-            .reduce((acc, p) => add(acc, p.qty), '0');
-          const expectedMax = add(posRec.ownedQtyBySymbol[order.symbol] ?? '0', knownExternalQty || '0');
+          const expectedMax = add(ownedQty, extQty);
           if (cmp(sameSideRemote, expectedMax) > 0) {
             order.consecutiveMisses = 0;
             order.lastError = `L039 归档被阻：远端 ${order.symbol} 同侧实仓（${sameSideRemote}）超出账本与已知外部仓之和（${expectedMax}）`;
             order.updatedAt = deps.now();
             persistPostSend(deps, account, order, job, undefined, 'L039 持仓反证写盘');
+            return { status: 'error', message: order.lastError };
+          }
+        } else {
+          const expectedMin = add(ownedQty, extQty);
+          if (cmp(sameSideRemote, expectedMin) < 0) {
+            order.consecutiveMisses = 0;
+            order.lastError = `L039 归档被阻：只减单查无原单但远端 ${order.symbol} 同侧实仓（${sameSideRemote}）低于账本与已知外部仓之和（${expectedMin}）`;
+            order.updatedAt = deps.now();
+            persistPostSend(deps, account, order, job, undefined, 'L039 只减持仓反证写盘');
             return { status: 'error', message: order.lastError };
           }
         }

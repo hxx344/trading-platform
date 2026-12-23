@@ -175,8 +175,8 @@ test('两步派息条款门禁：字段 1:1 对齐、risk.reduceOnlyWindowActive
   assert.ok('payload' in step2);
   assert.equal(step2.payload.expectedRevision, 4);
   assert.equal(step2.payload.dividendTerms.confirmed, true);
-  assert.equal(step2.payload.expectedTermsHash, computeDividendTermsHash(savedUnconfirmed));
-  assert.equal(step2.payload.expectedTermsHash, step2.expectedTermsHash);
+  assert.equal(step2.payload.dividendTerms.expectedTermsHash, computeDividendTermsHash(savedUnconfirmed));
+  assert.equal(step2.payload.dividendTerms.expectedTermsHash, step2.expectedTermsHash);
 
   // 只减窗口来自 risk.reduceOnlyWindowActive
   const reduceOnly = dividendTermsGateStatus(cfg.dividendTerms, draft.dividendTerms, true);

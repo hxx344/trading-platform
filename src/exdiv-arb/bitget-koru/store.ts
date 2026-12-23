@@ -59,6 +59,7 @@ export interface BitgetKoruAccountPositionRecord {
   revision: number;
   attentionReason: string | null;
   ownedQtyBySymbol: Record<BitgetKoruSymbol, string>;
+  knownPeerOwnedBySymbol?: Record<BitgetKoruSymbol, string>;
   avgPxBySymbol: Record<BitgetKoruSymbol, string | null>;
   realizedPnlUsd: number;
   feesUsd: number;
@@ -102,6 +103,7 @@ export function defaultAccountPositionRecord(
     revision: 0,
     attentionReason: null,
     ownedQtyBySymbol: emptyQtyBySymbol(),
+    knownPeerOwnedBySymbol: emptyQtyBySymbol(),
     avgPxBySymbol: emptyAvgPxBySymbol(),
     realizedPnlUsd: 0,
     feesUsd: 0,
@@ -522,12 +524,17 @@ export function openBitgetKoruStore(
       const rows = venue
         ? (db.prepare('SELECT json FROM account_positions WHERE venue = ? ORDER BY uid ASC').all(venue) as { json: string }[])
         : (db.prepare('SELECT json FROM account_positions ORDER BY venue ASC, uid ASC').all() as { json: string }[]);
-      return rows.map(r => JSON.parse(r.json) as BitgetKoruAccountPositionRecord);
+      return rows.map(r => {
+        const parsed = JSON.parse(r.json) as BitgetKoruAccountPositionRecord;
+        return { ...parsed, knownPeerOwnedBySymbol: { ...emptyQtyBySymbol(), ...(parsed.knownPeerOwnedBySymbol ?? {}) } };
+      });
     };
 
     const getAccountPosition = (venue: BitgetKoruVenue, uid: string): BitgetKoruAccountPositionRecord | null => {
       const row = db.prepare('SELECT json FROM account_positions WHERE venue = ? AND uid = ?').get(venue, uid) as { json: string } | undefined;
-      return row ? (JSON.parse(row.json) as BitgetKoruAccountPositionRecord) : null;
+      if (!row) return null;
+      const parsed = JSON.parse(row.json) as BitgetKoruAccountPositionRecord;
+      return { ...parsed, knownPeerOwnedBySymbol: { ...emptyQtyBySymbol(), ...(parsed.knownPeerOwnedBySymbol ?? {}) } };
     };
 
     const saveAccountPosition = (record: BitgetKoruAccountPositionRecord): BitgetKoruAccountPositionRecord => tx(() => {

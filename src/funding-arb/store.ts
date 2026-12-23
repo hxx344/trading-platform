@@ -7,6 +7,7 @@ import { existsSync } from 'node:fs';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { ContractError } from '../contracts.ts';
+import { hasLegBlocks, hydrateBlocks, LEG_BLOCK_FIELDS, LEG_ROW_SCHEMA, legBlocks } from './sample-blocks.ts';
 import { FundingSeries } from '../core/compact-history.ts';
 import { midBasisBps, type FundingArbBasisHistory } from './basis.ts';
 import { createTracker, emptyTrackingReport, type TrackingTarget } from './tracking-archive.ts';
@@ -127,20 +128,6 @@ PRAGMA cache_size=-2048;
 PRAGMA journal_size_limit=8388608;
 PRAGMA temp_store=FILE;
 
-CREATE TABLE IF NOT EXISTS leg_funding_samples (
-  asset_key TEXT NOT NULL,
-  venue TEXT NOT NULL,
-  bucket_at INTEGER NOT NULL,
-  ann_rate REAL NOT NULL,
-  rate REAL,
-  interval_h REAL,
-  spread_bps REAL,
-  spread_1k_bps REAL,
-  spread_100k_bps REAL,
-  taker_fee_bps REAL,
-  PRIMARY KEY (asset_key, venue, bucket_at)
-) WITHOUT ROWID;
-CREATE INDEX IF NOT EXISTS idx_leg_funding_bucket ON leg_funding_samples(bucket_at);
 CREATE TABLE IF NOT EXISTS funding_contracts (
   id INTEGER PRIMARY KEY,
   identity TEXT NOT NULL UNIQUE
@@ -197,14 +184,14 @@ CREATE INDEX IF NOT EXISTS idx_funding_arb_alert_history_at ON alert_history(at 
 const optFinite = (v: unknown): number | null => (typeof v === 'number' && Number.isFinite(v) ? v : null);
 
 // 旧表只增可空列，旧版本仍可读写。旧桶无合约身份，只在未指定身份的旧读取中可见。
-function migrate(opened: DatabaseSync): void {
+function migrate(opened: DatabaseSync, packed: boolean): void {
   const add = (table: string, columns: Record<string, string>) => {
     const names = new Set(opened.prepare(`PRAGMA table_info(${table})`).all().map(row => row.name));
     for (const [column, type] of Object.entries(columns)) {
       if (!names.has(column)) opened.exec(`ALTER TABLE ${table} ADD COLUMN ${column} ${type}`);
     }
   };
-  add('leg_funding_samples', {
+  if (!packed) add('leg_funding_samples', {
     contract_id: 'INTEGER', observed_at: 'INTEGER', bid: 'REAL', ask: 'REAL', book_at: 'INTEGER',
   });
   add('watchlist_pairs', { long_identity: 'TEXT', short_identity: 'TEXT', alert_epoch: 'INTEGER' });
@@ -367,6 +354,8 @@ export function openFundingArbStore({
   const currentIdentities = new Map<string, string | null>();
   const contracts = new Map<string, number>();
   const identities = new Map<number, string>();
+  let blocks: ReturnType<typeof legBlocks> | null = null;
+  let sealTimer: ReturnType<typeof setInterval> | undefined;
   let insertSampleStmt: ReturnType<DatabaseSync['prepare']> | null = null;
   let pruneSamplesStmt: ReturnType<DatabaseSync['prepare']> | null = null;
   let hydrateFirstStmt: ReturnType<DatabaseSync['prepare']> | null = null;
@@ -533,6 +522,8 @@ export function openFundingArbStore({
 
   function dropDb(reason: string, error?: unknown): void {
     const droppedMidHydrate = hydrating;
+    stopCheckpointTimer();
+    blocks = null;
     stopHydrate();
     if (droppedMidHydrate) {
       // L214：异步恢复中途失败清空半截索引，防止后续统计与新桶建立在截断序列上。
@@ -564,11 +555,11 @@ export function openFundingArbStore({
       return false;
     }
     try {
-      const iter: Iterable<unknown> = hydrateCursor
+      const source: Iterable<unknown> = hydrateCursor
         ? hydrateNextStmt.iterate(hydrateCursor[0], hydrateCursor[1], hydrateCursor[2], hydrateCutoff, chunkRows)
         : hydrateFirstStmt.iterate(hydrateCutoff, chunkRows);
       let count = 0;
-      for (const raw of iter) {
+      for (const raw of blocks ? hydrateBlocks(source, hydrateCutoff, chunkRows) : source) {
         count++;
         hydrateCursor = raw as HydrateRow;
         const [assetKey, venue, at, annRate, contractId, observedAt, bid, ask, bookAt] = hydrateCursor;
@@ -693,6 +684,7 @@ export function openFundingArbStore({
 
   let checkpointTimer: ReturnType<typeof setInterval> | undefined;
   const stopCheckpointTimer = () => {
+    if (sealTimer !== undefined) { clearInterval(sealTimer); sealTimer = undefined; }
     if (checkpointTimer !== undefined) {
       clearInterval(checkpointTimer);
       checkpointTimer = undefined;
@@ -720,13 +712,28 @@ export function openFundingArbStore({
         }, 10 * 60_000);
         checkpointTimer.unref?.();
       }
-      migrate(opened);
+      const packed = hasLegBlocks(opened);
+      if (!packed) opened.exec(LEG_ROW_SCHEMA.replace('CREATE TABLE ', 'CREATE TABLE IF NOT EXISTS ')
+        .replace('CREATE INDEX ', 'CREATE INDEX IF NOT EXISTS '));
+      migrate(opened, packed);
+      if (packed) {
+        blocks = legBlocks(opened);
+        sealTimer = setInterval(() => {
+          if (closed || hydrating || !blocks) return;
+          try { blocks.seal(); }
+          catch (error) { dropDb('跨所资金费历史封存失败', error); }
+        }, 2000);
+        sealTimer.unref();
+      }
+      const timeColumn = packed ? 'last_at' : 'bucket_at';
+      const cursorColumn = packed ? 'first_at' : 'bucket_at';
+      const fields = packed ? LEG_BLOCK_FIELDS : HYDRATE_COLUMNS;
       for (const row of opened.prepare('SELECT id, identity FROM funding_contracts').iterate()) {
         contracts.set(String(row.identity), Number(row.id));
         identities.set(Number(row.id), String(row.identity));
       }
       tracker = createTracker(opened, now, () => closed || openFailed);
-      const maxRow = opened.prepare('SELECT MAX(bucket_at) AS max_bucket FROM leg_funding_samples').get() as
+      const maxRow = opened.prepare(`SELECT MAX(${timeColumn}) AS max_bucket FROM leg_funding_samples`).get() as
         | { max_bucket: number | null }
         | undefined;
       const existingMax = optFinite(maxRow?.max_bucket);
@@ -734,26 +741,26 @@ export function openFundingArbStore({
         bootMaxBucketAt = bootMaxBucketAt === null ? existingMax : Math.max(bootMaxBucketAt, existingMax);
       }
 
-      insertSampleStmt = opened.prepare(`
+      insertSampleStmt = packed ? null : opened.prepare(`
         INSERT OR IGNORE INTO leg_funding_samples (
           asset_key, venue, bucket_at, ann_rate, rate, interval_h,
           spread_bps, spread_1k_bps, spread_100k_bps, taker_fee_bps,
           contract_id, observed_at, bid, ask, book_at
         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       `);
-      pruneSamplesStmt = opened.prepare('DELETE FROM leg_funding_samples WHERE bucket_at < ?');
+      pruneSamplesStmt = packed ? null : opened.prepare('DELETE FROM leg_funding_samples WHERE bucket_at < ?');
       hydrateFirstStmt = opened.prepare(`
-        SELECT ${HYDRATE_COLUMNS}
+        SELECT ${fields}
         FROM leg_funding_samples
-        WHERE +bucket_at >= ?
-        ORDER BY asset_key ASC, venue ASC, bucket_at ASC
+        WHERE +${timeColumn} >= ?
+        ORDER BY asset_key ASC, venue ASC, ${cursorColumn} ASC
         LIMIT ?
       `);
       hydrateNextStmt = opened.prepare(`
-        SELECT ${HYDRATE_COLUMNS}
+        SELECT ${fields}
         FROM leg_funding_samples
-        WHERE (asset_key, venue, bucket_at) > (?, ?, ?) AND +bucket_at >= ?
-        ORDER BY asset_key ASC, venue ASC, bucket_at ASC
+        WHERE (asset_key, venue, ${cursorColumn}) > (?, ?, ?) AND +${timeColumn} >= ?
+        ORDER BY asset_key ASC, venue ASC, ${cursorColumn} ASC
         LIMIT ?
       `);
 
@@ -769,7 +776,7 @@ export function openFundingArbStore({
 
       if (loadExisting && existingMax !== null) {
         const cutoff = fundingArbBucketFloor(Math.max(now(), existingMax)) - FUNDING_ARB_WINDOW_RULES['7d'].ms;
-        const minRow = opened.prepare('SELECT MIN(bucket_at) AS min_bucket FROM leg_funding_samples WHERE bucket_at >= ?').get(cutoff) as
+        const minRow = opened.prepare(`SELECT MIN(${timeColumn}) AS min_bucket FROM leg_funding_samples WHERE ${timeColumn} >= ?`).get(cutoff) as
           | { min_bucket: number | null }
           | undefined;
         const existingMin = optFinite(minRow?.min_bucket);
@@ -1116,18 +1123,19 @@ export function openFundingArbStore({
       }
 
       if (dbPath && !db && !openFailed) ensureDb(false);
-      if (db && insertSampleStmt) {
+      if (db && (blocks || insertSampleStmt)) {
         try {
           db.exec('BEGIN IMMEDIATE');
           try {
             const insertContract = db.prepare('INSERT INTO funding_contracts (identity) VALUES (?)');
+            const insert = blocks ? blocks.insert : insertSampleStmt!.run.bind(insertSampleStmt!);
             for (const s of pending) {
               if (s.identity && !contracts.has(s.identity)) {
                 const id = Number(insertContract.run(s.identity).lastInsertRowid);
                 contracts.set(s.identity, id);
                 identities.set(id, s.identity);
               }
-              insertSampleStmt.run(
+              insert(
                 s.assetKey,
                 s.venue,
                 bucketAt,
@@ -1175,9 +1183,11 @@ export function openFundingArbStore({
         lastPruneAt = curNow;
         const memCutoff = bucketAt - FUNDING_ARB_WINDOW_RULES['7d'].ms;
         pruneMemory(memCutoff);
-        if (db && pruneSamplesStmt) {
+        if (db && (blocks || pruneSamplesStmt)) {
           try {
-            pruneSamplesStmt.run(bucketAt - FUNDING_ARB_RETENTION_MS);
+            const cutoff = bucketAt - FUNDING_ARB_RETENTION_MS;
+            if (blocks) blocks.prune(cutoff);
+            else pruneSamplesStmt!.run(cutoff);
             db.exec('PRAGMA wal_checkpoint(PASSIVE)');
           } catch (error) {
             dropDb('跨所资金费历史清理失败，已降级为内存模式', error);
@@ -1789,6 +1799,7 @@ export function openFundingArbStore({
       if (closed) return;
       closed = true;
       stopCheckpointTimer();
+      blocks = null;
       tracker = null;
       stopHydrate();
       if (db) {

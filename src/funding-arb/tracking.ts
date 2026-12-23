@@ -1,6 +1,7 @@
 // 公开盘口和实际结算事件的只读模拟。固定观察时点，不读取或写入交易账户。
 import type { DatabaseSync } from 'node:sqlite';
 import { expectSqliteNullableNumber, expectSqliteNumber, queryRows, type SqliteRow } from '../core/sqlite-base.ts';
+import { hasLegBlocks, legRange } from './sample-blocks.ts';
 import { settlementSlot } from '../vendor/funding-schedule.ts';
 import { hasSettlementGap, settlementGaps, type PerpetualFundingLeg } from '../vendor/perpetual-funding-history.ts';
 import { matchesSettledLeg } from './settled.ts';
@@ -213,11 +214,26 @@ const decodeSampleRow = (row: SqliteRow): SampleRow => ({
   sf: expectSqliteNullableNumber(row, 'sf'),
 });
 
+// Same inner join and identity filters as the legacy SQL. Missing times do not become zero-rate samples.
+function joinedBlocks(db: DatabaseSync, long: FundingArbVenueLeg, short: FundingArbVenueLeg, from: number, to: number) {
+  const read = (leg: FundingArbVenueLeg) => legRange(db, long.assetKey, leg.venue, legIdentity(leg),
+    fundingArbBucketFloor(from), fundingArbBucketFloor(to), to);
+  const a = read(long), b = read(short);
+  const rows: SampleRow[] = [];
+  for (const [bucket, l] of a) {
+    const s = b.get(bucket);
+    if (!s) continue;
+    rows.push({ bucket, observed: l[9]!, diff: s[1] - l[1], same: Number(l[9] === s[9]),
+      lb: l[10]!, la: l[11]!, lt: l[12]!, lf: l[7]!, sb: s[10]!, sa: s[11]!, st: s[12]!, sf: s[7]! });
+  }
+  return rows;
+}
+
 // 只按两条合约和时间范围走主键。不允许 A→B→A 时跨过中间的 B 继续统计连续时长。
 export function samples(db: DatabaseSync, long: FundingArbVenueLeg, short: FundingArbVenueLeg, from: number, to: number) {
   const list: PairSample[] = [];
   const valued = comparable(long, short);
-  const rows = queryRows(
+  const rows = hasLegBlocks(db) ? joinedBlocks(db, long, short, from, to) : queryRows(
     db.prepare(`
       SELECT l.bucket_at AS bucket, l.observed_at AS observed, s.ann_rate - l.ann_rate AS diff,
         l.observed_at = s.observed_at AS same,

@@ -1,4 +1,5 @@
 // 执行器内的永续历史采集器是唯一写者。热缓存、合约目录和归档的寿命彼此独立。
+import { settlementBlocks } from './settlement-blocks.ts';
 import { expectSqliteNumber, openManagedSqlite, queryRows, type SqliteRow } from '../core/sqlite-base.ts';
 import type { FundingHistoryRange, SettledFundingRecord } from '../vendor/exchange-funding-history.mjs';
 import { FUNDING_HISTORY_START, type BitgetCursor } from '../vendor/perpetual-funding-pages.ts';
@@ -111,11 +112,16 @@ export function openSettlementStore(file: string) {
     const save = db.prepare('UPDATE settlement_contracts SET checkpoint=? WHERE id=?');
     const cooldown = db.prepare('INSERT INTO settlement_hosts VALUES(?,?) ON CONFLICT(host) DO UPDATE SET retry=MAX(retry,excluded.retry)');
     const selectHosts = db.prepare('SELECT host,retry FROM settlement_hosts');
-    const one = db.prepare('SELECT rate FROM settlements WHERE contract=? AND time=?');
-    const insert = db.prepare('INSERT INTO settlements VALUES(?,?,?) ON CONFLICT(contract,time) DO NOTHING');
-    const bounds = db.prepare('SELECT time,rate FROM settlements WHERE contract=? AND time BETWEEN ? AND ? ORDER BY time LIMIT 2001');
-    const before = db.prepare('SELECT time,rate FROM settlements WHERE contract=? AND time<? ORDER BY time DESC LIMIT 6');
-    const after = db.prepare('SELECT time,rate FROM settlements WHERE contract=? AND time>? ORDER BY time LIMIT 6');
+    const packed = db.prepare("SELECT 1 FROM pragma_table_info('settlements') WHERE name='block_v1'").get()
+      ? settlementBlocks(db) : null;
+    const one = packed ? null : db.prepare('SELECT rate FROM settlements WHERE contract=? AND time=?');
+    const insert = packed ? null : db.prepare('INSERT INTO settlements VALUES(?,?,?) ON CONFLICT(contract,time) DO NOTHING');
+    const bounds = packed ? null : db.prepare('SELECT time,rate FROM settlements WHERE contract=? AND time BETWEEN ? AND ? ORDER BY time LIMIT 2001');
+    const earlier = packed ? null : db.prepare('SELECT time,rate FROM settlements WHERE contract=? AND time<? ORDER BY time DESC LIMIT 6');
+    const later = packed ? null : db.prepare('SELECT time,rate FROM settlements WHERE contract=? AND time>? ORDER BY time LIMIT 6');
+    const before = (id: number, t: number) => packed?.neighbors(id, t, true) ?? queryRows(earlier!, decodeSettledRecord, id, t);
+    const after = (id: number, t: number) => packed?.neighbors(id, t, false) ?? queryRows(later!, decodeSettledRecord, id, t);
+    const conflict = (): never => { throw new SettlementConflict(); };
     const holeQuery = `SELECT start,end,due,first,last,step,checks,resume FROM settlement_holes
       LEFT JOIN settlement_gap_info USING(contract,start) WHERE contract=?`;
     const nextHole = db.prepare(holeQuery + ' AND start>=? ORDER BY due,start LIMIT 1');
@@ -136,9 +142,9 @@ export function openSettlementStore(file: string) {
       const offGrid = (time: number) => time >= Number(target.start) && time <= Number(target.end)
         && (Math.floor(time / 60_000) * 60_000 - Number(target.start)) % Number(target.step) !== 0;
       const adjacent: SettledFundingRecord[] = [
-        ...queryRows(before, decodeSettledRecord, id, checked.from).slice(0, 3).reverse(),
+        ...before(id, checked.from).slice(0, 3).reverse(),
         ...records(id, checked.from, checked.to),
-        ...queryRows(after, decodeSettledRecord, id, checked.to).slice(0, 3),
+        ...after(id, checked.to).slice(0, 3),
       ];
       const local = adjacent.filter(r => r.time >= state.from && r.time <= state.to);
       for (let i = 3; i < local.length; i++) {
@@ -149,7 +155,7 @@ export function openSettlementStore(file: string) {
     }
     function records(id: number, from: number, to: number) {
       if (!to) return [];
-      return verifiedRecords(queryRows(bounds, decodeSettledRecord, id, from, to), { from, to });
+      return verifiedRecords(packed?.records(id, from, to) ?? queryRows(bounds!, decodeSettledRecord, id, from, to), { from, to });
     }
     function repair(id: number, from = 0): Repair | null {
       // 旧档尚未接回时先选有连续锚点的缺口。只有旧缺口时仍返回给面板，调度会等接回再修。
@@ -162,8 +168,8 @@ export function openSettlementStore(file: string) {
       if (row.step) return { from: Number(row.first), to: Number(row.last), interval: Number(row.step) };
       // 旧库只有查询窗口。只用缺口两侧的实际节奏重建，不拿今日的周期外推。
       const anchors: SettledFundingRecord[] = [
-        ...queryRows(before, decodeSettledRecord, id, start).reverse(),
-        ...queryRows(after, decodeSettledRecord, id, start - 1),
+        ...before(id, start).reverse(),
+        ...after(id, start - 1),
       ];
       return settlementGaps(anchors).find(gap => Math.floor(gap.from / 60_000) * 60_000 === start
         && gap.to <= end && gap.to + gap.interval > end) ?? null;
@@ -197,8 +203,9 @@ export function openSettlementStore(file: string) {
       },
       hasListing: (identity: string) => !!listed.get(identity),
       checkOverlap(id: number, rows: SettledFundingRecord[]) {
+        if (packed) { packed.merge(id, rows, conflict, false); return; }
         for (const row of rows) {
-          const saved = one.get(id, row.time);
+          const saved = one!.get(id, row.time);
           if (saved && saved.rate !== row.rate) throw new SettlementConflict();
         }
       },
@@ -218,11 +225,13 @@ export function openSettlementStore(file: string) {
         checked?: FundingHistoryRange, fixing?: Repair | null, schedule?: SettlementSchedule | null) {
         return managed.withImmediateTransaction(() => {
           const id = contract.id || Number(start.run(contract.identity, contract.listedAt ?? 0, '{}').lastInsertRowid);
-          const added = new Set<number>();
           for (const row of rows) {
             if (row.time < (contract.listedAt ?? EARLIEST) || row.time > now) throw Error('结算时间越界');
-            if (insert.run(id, row.time, row.rate).changes) added.add(row.time);
-            else if (one.get(id, row.time)?.rate !== row.rate) throw new SettlementConflict();
+          }
+          const added = packed?.merge(id, rows, conflict, true) ?? new Set<number>();
+          if (!packed) for (const row of rows) {
+            if (insert!.run(id, row.time, row.rate).changes) added.add(row.time);
+            else if (one!.get(id, row.time)?.rate !== row.rate) conflict();
           }
           const kraken = contract.host === 'kraken';
           let changedTarget = false;
@@ -265,9 +274,9 @@ export function openSettlementStore(file: string) {
             // 只有最近一页允许使用今日的结算条款。长缺口单次最多修复四天。
             const { from, to } = checked;
             const slice: SettledFundingRecord[] = [
-              ...queryRows(before, decodeSettledRecord, id, from).reverse(),
+              ...before(id, from).reverse(),
               ...records(id, from, to),
-              ...queryRows(after, decodeSettledRecord, id, to),
+              ...after(id, to),
             ];
             const joined = slice.filter(r => r.time >= state.from && r.time <= state.to);
             const inferred = settlementGaps(joined, schedule, contract.host);

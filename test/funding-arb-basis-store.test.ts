@@ -5,7 +5,8 @@ import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { test } from 'node:test';
 import { FUNDING_ARB_DB_FILE, openFundingArbStore, type LegBucketSample } from '../src/funding-arb/store.ts';
-import { legIdentity } from '../src/funding-arb/tracking.ts';
+import { legIdentity, samples } from '../src/funding-arb/tracking.ts';
+import { maintainSqlite } from '../src/service/sqlite-maintenance.ts';
 import { FUNDING_ARB_STEP_MS as STEP, type FundingArbVenueLeg } from '../src/funding-arb/types.ts';
 
 const BASE = Date.UTC(2026, 11, 1);
@@ -26,6 +27,46 @@ function sample(leg: FundingArbVenueLeg, ts: number, patch?: Partial<LegBucketSa
     bid: leg.bid, ask: leg.ask, bidAskAt: ts, spreadBps: null, spread1kBps: null, spread100kBps: null, ...patch,
   };
 }
+
+test('同一套利库压缩前后及解包后双腿复盘、合约代次、键集恢复、水位与新增样本一致', t => {
+  const dir = mkdtempSync(join(tmpdir(), 'tp-arb-migration-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  let now = BASE;
+  const opts = { dir, now: () => now, asyncHydrate: true, hydrateChunkRows: 7 };
+  const file = join(dir, FUNDING_ARB_DB_FILE);
+  const read = () => {
+    const db = new DatabaseSync(file);
+    try { return samples(db, long, short, BASE, now); } finally { db.close(); }
+  };
+  let store = openFundingArbStore(opts);
+  const view = () => [store.pairBasis(long, short, '7d', now), store.pairHistory(long.assetKey, long.venue, short.venue, 168, now)];
+  try {
+    for (let i = 0; i < 703; i++) {
+      now = BASE + i * STEP + 123;
+      store.recordBuckets([sample(long, now, { rate: Math.PI / 1e7, spread100kBps: i % 3 === 0 ? null : 0.123456789 }),
+        sample(short, now, i === 200 ? { identity: 'other' } : { bid: 100 + i / 1000 })], now);
+    }
+    const before = view(), pairs = read();
+    assert.equal(pairs.length, 702);
+    store.close();
+    maintainSqlite(dir, ['--pack'], () => {});
+    store = openFundingArbStore(opts);
+    assert.equal(store.meta().hydrating, true);
+    assert.deepEqual(view(), before);
+    assert.deepEqual(read(), pairs);
+    assert.equal(store.recordBuckets([sample(long, now)], now), 0);
+    now += STEP;
+    assert.equal(store.recordBuckets([sample(long, now), sample(short, now)], now), 2);
+    assert.equal(store.storageError(), null);
+    const after = view(), updated = read();
+    assert.equal(updated.length, 703);
+    store.close();
+    maintainSqlite(dir, ['--unpack'], () => {});
+    store = openFundingArbStore(opts);
+    assert.deepEqual(read(), updated);
+    assert.deepEqual(view(), after);
+  } finally { store.close(); }
+});
 
 test('按观测时间滚动三个窗口，反向只变符号，扩容和裁剪保留中价和时间', t => {
   let ts = BASE;

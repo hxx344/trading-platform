@@ -260,6 +260,8 @@ export function applyAdlRestart(s: Ledger, now: number, autoResume: boolean) {
     const previous = s.adl;
     if (previous?.arm && !previous.arm.idle && (!previous.incident || previous.incident.status === 'done')) {
       previous.restartNote = '旧授权未包含空闲重启恢复，请重新确认开启自动只减';
+    } else if (previous?.arm?.idle && previous.incident?.status === 'review') {
+      previous.restartNote = '上次 ADL 仍需人工核对，重启后未恢复自动只减';
     }
     disarmAdl(s, decision.message ?? '服务已重启，请核查 ADL 和对侧持仓', decision.stopReason);
     return;
@@ -322,7 +324,7 @@ function requireArmable(s: Ledger, account: Account, now: number) {
   return pair;
 }
 
-export function armAdl(s: Ledger, snapshot: AdlSnapshot, now: number, restoreIdle = false) {
+export function armAdl(s: Ledger, snapshot: AdlSnapshot, now: number, idleHistoryAt?: number) {
   const pair = requireArmable(s, snapshot.account, now);
   const job = s.job!;
   const positions: AdlSnapshot['positions'] = {};
@@ -334,7 +336,7 @@ export function armAdl(s: Ledger, snapshot: AdlSnapshot, now: number, restoreIdl
   if (job.status !== 'running') delete job.autoResume;
   (s.adl ??= { seen: [] }).arm = { since: now, job: job.id, pair: pairKey(pair), positions,
     ...(stoppedOpen(job) ? { afterStop: true } : {}),
-    ...(restoreIdle ? { idle: { uid: s.binding!.uid, binding: s.bindingVersion, checkedAt: now } } : {}),
+    ...(idleHistoryAt !== undefined ? { idle: { uid: s.binding!.uid, binding: s.bindingVersion, checkedAt: idleHistoryAt } } : {}),
     index: koreaPair(pair) && !!s.rebalance?.config.indexTarget };
   delete s.adl.restartNote;
 }
@@ -633,6 +635,13 @@ function validatePositions(arm: NonNullable<AdlState['arm']>, snapshot: AdlSnaps
 
 type AdlArm = NonNullable<AdlState['arm']>;
 
+export class IdleAdlHistoryError extends Error {
+  constructor(missing: boolean) {
+    super(missing ? '重启复核发现 ADL 原号缺失或不符，未恢复自动只减，请人工核对原号和双腿持仓'
+      : '停机期间发现新的 ADL 成交，未恢复自动只减，请人工核对原号和双腿持仓');
+  }
+}
+
 // Called before markRestart can turn a running job into a paused one.
 // The returned value is only a candidate. applyAdlRestart removes the live
 // grant from the ledger before the UID lock or any network reads are awaited.
@@ -658,7 +667,8 @@ export async function verifyIdleAdl(rt: Runtime, arm: AdlArm, guard: () => void,
       idle.uid !== s.binding!.uid || idle.binding !== s.bindingVersion || arm.job !== job.id ||
       arm.pair !== pairKey(pair) || arm.index !== (koreaPair(pair) && !!s.rebalance?.config.indexTarget) ||
       !Number.isSafeInteger(arm.since) || arm.since <= 0 || !Number.isSafeInteger(idle.checkedAt) ||
-      idle.checkedAt < arm.since || idle.checkedAt > started || (s.adl.incident?.completedAt ?? 0) > started ||
+      idle.checkedAt <= 0 || arm.since - idle.checkedAt >= 10_000 || Math.max(arm.since, idle.checkedAt) > started ||
+      (s.adl.incident?.completedAt ?? 0) > started || !Number.isSafeInteger(job.createdAt) || job.createdAt > arm.since ||
       Object.keys(arm.positions).length !== 2 || symbols.some(sym => {
         const p = arm.positions[sym];
         return !p?.identity || !Number.isSafeInteger(p.updated) || p.updated <= 0 || p.updated > started;
@@ -674,11 +684,17 @@ export async function verifyIdleAdl(rt: Runtime, arm: AdlArm, guard: () => void,
     last = t;
     return t;
   };
+  const relevant = (o: AdlOrder) => symbols.includes(o.symbol) && o.created >= job.createdAt;
+  const seen = s.adl.seen.filter(relevant);
+  const expected = [...seen, ...activeMergedEvents(s.adl).filter(relevant)];
   const history = async (from: number, to: number) => {
     const orders = await api.adlOrders!(from, to);
     current();
-    if (orders.some(o => symbols.includes(o.symbol) && !s.adl!.seen.some(old => sameOrder(o, old)))) {
-      throw conflict('ADL 重启复核发现新成交');
+    if (expected.some(old => old.created >= from && old.created <= to && !orders.some(o => sameOrder(o, old)))) {
+      throw new IdleAdlHistoryError(true);
+    }
+    if (orders.some(o => relevant(o) && !seen.some(old => sameOrder(o, old)))) {
+      throw new IdleAdlHistoryError(false);
     }
   };
   // The signed endpoint accepts at most one day per request. Overlap the
@@ -708,8 +724,9 @@ export async function verifyIdleAdl(rt: Runtime, arm: AdlArm, guard: () => void,
   checkClose(pair);
   const positions: AdlSnapshot['positions'] = {};
   for (const sym of symbols) positions[sym] = { ...second.positions[sym]! };
-  // A late fill from the outage must be reported, never traded retroactively.
-  return { ...arm, positions, since: verified, idle: { ...idle, checkedAt: verified, restoredAt: verified } };
+  // The account response cannot advance history coverage. Keep that gap
+  // queryable even if we restart again before the next normal scan.
+  return { ...arm, positions, since: verified, idle: { ...idle, checkedAt: checked, restoredAt: verified } };
 }
 
 function applyRetryBudget(s: Ledger, err: AdlRetryError, now: number): { exhausted: false; delayMs: number } | { exhausted: true; stopReason: AdlStopReason; message: string } {
@@ -1741,6 +1758,7 @@ export function createAdlMonitor(rt: Runtime, interrupt: () => void, storageFail
       catch { /* Missing ownership or valuation evidence must not break the account view. */ }
     }
     const restartNote = restoring ? '重启后正在核对历史和双腿持仓，尚未授权'
+      : s.adl?.arm?.idle && s.adl.incident?.status === 'review' ? '上次 ADL 仍需人工核对，本次授权不跨重启'
       : s.adl?.arm?.idle?.restoredAt ? '重启复核通过，已恢复自动只减' : s.adl?.restartNote;
     return { enabled: !!s.adl?.arm, canArm, stream, ...estimates, symbols: owned, checkedAt: current ? checkedAt : null,
       ...(restoring ? { restoring } : {}), ...(restartNote ? { restartNote } : {}),

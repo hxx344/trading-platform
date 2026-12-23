@@ -5,7 +5,7 @@ import { join } from 'node:path';
 import { ContractError } from '../contracts.ts';
 import type { TradeRequestResolution } from '../trade-request.ts';
 import { isIncrementalOrder, isMakerMode, type Job, type LegacyVenue, type Observation, type Order, type PairConfig, type RebalanceState, type Receipt, type State } from './types.ts';
-import { reportAdlTransition, settleAdlStatus } from './adl-outcome.ts';
+import { disarmAdl, reportAdlTransition, settleAdlStatus } from './adl-outcome.ts';
 import { ownedSymbolMap } from './pair.ts';
 
 export const venues = ['GATE', 'BINANCE', 'OKX'] as const;
@@ -86,6 +86,16 @@ export function openLedger(dir: string, assertWriter: () => void, onBlock?: () =
   let db: DatabaseSync | null = null;
   let stmts: PreparedStatements | null = null;
   const marker = (text: string) => join(dir, 'crossex-koru-' + digest(text) + '.hold');
+  const adlMarker = () => state.adl?.arm?.idle
+    ? marker(JSON.stringify(['adl-stop', state.bindingVersion, state.adl.arm.job, state.adl.arm.since])) : undefined;
+  function holdAdlRestart() {
+    const path = adlMarker();
+    if (!path) return;
+    try {
+      assertWriter();
+      writeFileSync(path, '', { flag: 'wx', mode: 0o600, flush: true });
+    } catch { /* The writer stays halted even if both persistence paths fail. */ }
+  }
 
   function assertOpen() {
     if (closed) throw new Error('执行账本已关闭');
@@ -275,6 +285,7 @@ export function openLedger(dir: string, assertWriter: () => void, onBlock?: () =
     }
   }
   function recover(change: (draft: Ledger) => void) {
+    const adlStop = adlMarker();
     const texts = [unsaved && state.job?.pending?.text, unsavedIoc && state.job?.ioc?.text,
       unsavedRebalance && state.rebalance?.pending?.intent.text];
     commit(draft => {
@@ -286,6 +297,9 @@ export function openLedger(dir: string, assertWriter: () => void, onBlock?: () =
     for (const text of texts) if (text) {
       try { unlinkSync(marker(text)); } catch { /* Surviving markers fail closed on restart. */ }
     }
+    if (adlStop && !state.adl?.arm) {
+      try { unlinkSync(adlStop); } catch { /* Only this grant is fenced. */ }
+    }
     unsaved = undefined;
     unsavedIoc = undefined;
     unsavedRebalance = undefined;
@@ -296,6 +310,15 @@ export function openLedger(dir: string, assertWriter: () => void, onBlock?: () =
       const row = handle.prepare('SELECT revision,payload FROM ledger WHERE id=1').get()!;
       revision = Number(row.revision);
       state = JSON.parse(String(row.payload)) as Ledger;
+      const adlStop = adlMarker();
+      if (adlStop && lstatSync(adlStop, { throwIfNoEntry: false })) {
+        update(draft => {
+          const reason = '上次停止保护时账本写入失败，已撤销自动只减，请人工核对';
+          disarmAdl(draft, reason);
+          draft.adl!.restartNote = reason;
+        });
+        try { unlinkSync(adlStop); } catch { /* The matching grant is already disarmed. */ }
+      }
       for (const slot of ['pending', 'ioc'] as const) {
         const text = state.job?.[slot]?.text;
         if (!text) continue;
@@ -373,7 +396,7 @@ export function openLedger(dir: string, assertWriter: () => void, onBlock?: () =
     get evidence() { return unsaved ?? state; }, get iocEvidence() { return unsavedIoc ?? state.iocEvidence; },
     get rebalanceEvidence() { return rebalanceEvidence(); },
     get blocked() { return blocked(); },
-    saveEvidence, recover, rejectAccepted,
+    saveEvidence, recover, rejectAccepted, holdAdlRestart,
     replay, status, decision, refuse, update, close,
   };
 }

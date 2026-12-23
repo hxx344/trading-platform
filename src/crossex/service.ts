@@ -1,5 +1,8 @@
 import { randomUUID } from 'node:crypto';
-import { ADL_MAX_PENDING_RECOVERIES, ADL_PENDING_BACKOFF_MS, adlHardDeadline, applyAdlRestart, armAdl, createAdlMonitor, disarmAdl, ensureAdlRecovery, idleAdlCandidate, verifyIdleAdl } from './adl.ts';
+import {
+  ADL_MAX_PENDING_RECOVERIES, ADL_PENDING_BACKOFF_MS, adlHardDeadline, applyAdlRestart, armAdl,
+  createAdlMonitor, disarmAdl, ensureAdlRecovery, idleAdlCandidate, IdleAdlHistoryError, verifyIdleAdl,
+} from './adl.ts';
 import { adlStream } from './adl-stream.ts';
 import { autoResumeAt, autoResumeJob, grantAutoResume, HEDGE_WAIT_MS, runAutoResume } from './auto-resume.ts';
 import { ContractError, exactSecretKeys } from '../contracts.ts';
@@ -564,10 +567,16 @@ export function openCrossEx({ dividendDesk, dir, assertWriter, now = Date.now, m
         s.adl!.arm = verified;
         delete s.adl!.restartNote;
       });
-    } catch {
+    } catch (error) {
       if (idleGrant === grant && !runtime.stopping() && killFence === fence) {
+        const message = error instanceof IdleAdlHistoryError ? error.message
+          : '重启后未恢复自动只减，请核对账户、委托、ADL 历史和双腿持仓';
+        if (error instanceof IdleAdlHistoryError && book.revision === revision) {
+          try { book.update(s => { s.adl!.restartNote = message; }); }
+          catch { halted = true; }
+        }
         try { notifyOnce?.('cx-adl-restore-' + book.state.bindingVersion + '-' + grant.since,
-          '【CrossEx ADL】重启后未恢复自动只减，请核对账户、委托、ADL 历史和双腿持仓'); }
+          '【CrossEx ADL】' + message); }
         catch { /* The disabled state and reason were persisted before verification. */ }
       }
     } finally {
@@ -1107,25 +1116,31 @@ export function openCrossEx({ dividendDesk, dir, assertWriter, now = Date.now, m
           throw conflict('调仓账户或状态已变化，请重新确认组合与规则');
         }
         if (!enable) {
-          const receipt = accept({ message: '已停用 ADL 自动只减，仍监测成交' }, draft => {
-            disarmAdl(draft, '已取消自动只减，请人工核查 ADL');
-            if (draft.adl) delete draft.adl.restartNote;
-          });
           idleGrant = undefined;
-          return receipt;
+          try {
+            return accept({ message: '已停用 ADL 自动只减，仍监测成交' }, draft => {
+              disarmAdl(draft, '已取消自动只减，请人工核查 ADL');
+              if (draft.adl) delete draft.adl.restartNote;
+            });
+          } catch (error) {
+            if (s.adl?.arm?.idle) { halted = true; book.holdAdlRestart(); }
+            throw error;
+          }
         }
         if (working || idleGrant || s.adl?.arm) throw conflict('请先等待当前批次完成');
         const requireMonitoring = () => {
           const checked = adl.view()?.checkedAt;
           if (!checked || now() < checked || now() - checked >= 10_000) throw conflict('ADL 成交监测尚未就绪');
+          return checked;
         };
         requireMonitoring();
         const snapshot = await client().adlAccount!();
-        requireMonitoring();
+        const checkedAt = requireMonitoring();
         if (!positionVersion || positionVersion !== snapshot.account.positionVersion || body.revision !== book.revision) {
           throw conflict('调仓账户或状态已变化，请重新确认组合与规则');
         }
-        return accept({ message: '已开启当前持仓的 ADL 自动只减' }, draft => armAdl(draft, snapshot, now(), restoreIdle === true));
+        return accept({ message: '已开启当前持仓的 ADL 自动只减' }, draft =>
+          armAdl(draft, snapshot, now(), restoreIdle === true ? checkedAt : undefined));
       }
       if (idleGrant && isRiskWrite) throw conflict('请先等待当前批次完成');
       if (s.adl?.incident?.status === 'checking' && (isRiskWrite || operation === 'rebalance-config')) {
@@ -2776,7 +2791,7 @@ export function openCrossEx({ dividendDesk, dir, assertWriter, now = Date.now, m
     if (book.state.adl?.arm) {
       orderStream.close();
       try { book.update(s => disarmAdl(s, '急停已生效，请人工核查 ADL')); }
-      catch { halted = true; }
+      catch { halted = true; book.holdAdlRestart(); }
     }
     if (book.state.job?.autoResume) {
       try { book.update(s => { delete s.job!.autoResume; }); }

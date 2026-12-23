@@ -293,7 +293,7 @@ export function createBitgetKoruEngine(options: BitgetKoruEngineOptions): Bitget
     const prev = knownPeerOwned.get(key) ?? emptyQtyBySymbol();
     const pos = store.getAccountPosition(rec.venue, rec.uid);
     // 未核清的自身成交不可随刷新变成外仓。跨重启沿用发单前冻结的值。
-    if (pos?.status === 'attention' || store.listUnresolvedOrdersByVenueUid(rec.venue, rec.uid).length) return;
+    if (pos?.status === 'attention' || pos?.reductionPending || store.listUnresolvedOrdersByVenueUid(rec.venue, rec.uid).length) return;
     const next = { ...prev };
     for (const sym of ALL_SYMBOLS) {
       const owned = pos?.ownedQtyBySymbol[sym] ?? '0';
@@ -323,8 +323,8 @@ export function createBitgetKoruEngine(options: BitgetKoruEngineOptions): Bitget
   ): boolean {
     const pos = store.getAccountPosition(rec.venue, rec.uid);
     if (!pos || store.listUnresolvedOrdersByVenueUid(rec.venue, rec.uid).length) return false;
-    if (pos.reductionPending) return true;
     const key = cacheKey(rec.venue, rec.uid);
+    if (pos.reductionPending && !ALL_SYMBOLS.some(sym => evidence.reductions.has(`${key}:${sym}`))) return true;
     const next = { ...emptyQtyBySymbol(), ...pos.knownPeerOwnedBySymbol, ...knownPeerOwned.get(key) };
     let changed = false;
     for (const sym of ALL_SYMBOLS) {
@@ -705,7 +705,7 @@ export function createBitgetKoruEngine(options: BitgetKoruEngineOptions): Bitget
     let status: BitgetKoruAccountView['status'] = 'ready';
     if (!rec.enabled) status = 'disabled';
     else if (!resolved) status = 'unavailable';
-    else if (pos.status === 'attention' || isolatedOkxUids.has(`${rec.venue}:${rec.uid}`)) status = 'attention';
+    else if (pos.status === 'attention' || (pos.reductionPending && !activeJob) || isolatedOkxUids.has(`${rec.venue}:${rec.uid}`)) status = 'attention';
     else if (activeTokenUid === rec.uid && venue === 'okx') status = 'active_token';
     else if (Number.isFinite(maxKoruCap) && totalKoru >= maxKoruCap) status = 'capped';
 
@@ -885,7 +885,7 @@ export function createBitgetKoruEngine(options: BitgetKoruEngineOptions): Bitget
 
     const attentionAccounts: string[] = [];
     for (const pos of store.listAccountPositions()) {
-      if (pos.status === 'attention') {
+      if (pos.status === 'attention' || (pos.reductionPending && !activeJob)) {
         attentionAccounts.push(`${pos.venue}:${maskUid(pos.venue, pos.uid) ?? '***'}`);
       }
     }
@@ -1365,7 +1365,7 @@ export function createBitgetKoruEngine(options: BitgetKoruEngineOptions): Bitget
     }
     if (!rec || (rec.uid === newUid && rec.accountId === newId)) return;
     const pos = store.getAccountPosition(rec.venue, rec.uid);
-    if ((pos && (pos.status !== 'flat' || hasAnyOwnedQty(pos))) || store.listUnresolvedOrdersByVenueUid(rec.venue, rec.uid).length) {
+    if ((pos && (pos.reductionPending || pos.status !== 'flat' || hasAnyOwnedQty(pos))) || store.listUnresolvedOrdersByVenueUid(rec.venue, rec.uid).length) {
       throw new BitgetKoruError(409, 'account_has_position_or_unresolved', '原账户仍有持仓、待核或未决委托，禁止替换');
     }
   }
@@ -1722,7 +1722,7 @@ export function createBitgetKoruEngine(options: BitgetKoruEngineOptions): Bitget
       const rec = store.getPoolAccount(accountId);
       if (!rec || rec.venue !== 'okx') throw new BitgetKoruError(404, 'account_not_found', '未找到 OKX 账户');
       const pos = store.getAccountPosition('okx', rec.uid);
-      if ((pos && (hasAnyOwnedQty(pos) || pos.status === 'attention')) || store.listUnresolvedOrdersByVenueUid('okx', rec.uid).length > 0) {
+      if ((pos && (pos.reductionPending || hasAnyOwnedQty(pos) || pos.status === 'attention')) || store.listUnresolvedOrdersByVenueUid('okx', rec.uid).length > 0) {
         throw new BitgetKoruError(409, 'account_has_position_or_unresolved', '该 OKX 账户仍有本模块持仓或未决单，禁止移除');
       }
       if (rec.kind === 'dedicated') {
@@ -1869,7 +1869,7 @@ export function createBitgetKoruEngine(options: BitgetKoruEngineOptions): Bitget
   }
 
   function checkEntryState(blockers: string[], allowResidual: boolean): void {
-    if (store.listUnresolvedOrders().length || store.listAccountPositions().some(p => p.status === 'attention') || isolatedOkxUids.size) {
+    if (store.listUnresolvedOrders().length || store.listAccountPositions().some(p => p.status === 'attention' || p.reductionPending) || isolatedOkxUids.size) {
       blockers.push('存在待核账户或未决委托，须先按原号核清');
     }
     if (!allowResidual && !computeAggregateState().exposure.balanced) blockers.push('存在未配平持仓，请先修复残腿');
@@ -2801,7 +2801,18 @@ export function createBitgetKoruEngine(options: BitgetKoruEngineOptions): Bitget
             }
           }));
           for (const check of checks) if (check.status === 'rejected') throw check.reason;
-          evidence.reductions.clear();
+          if (evidence.reductions.size > 0) {
+            // 同批全部实仓、挂单通过后才解除。失败或重启由 L233 双读接管。
+            try {
+              const verified = lockedRecs.map(r => store.getAccountPosition(r.venue, r.uid)!)
+                .filter(pos => pos.reductionPending);
+              store.confirmReductions(verified);
+              evidence.reductions.clear();
+            } catch (err) {
+              markLedgerBlocked('global', '只减实仓核验结果落盘失败，禁止继续交易');
+              throw err;
+            }
+          }
         };
 
         try {
@@ -2993,7 +3004,7 @@ export function createBitgetKoruEngine(options: BitgetKoruEngineOptions): Bitget
         targetKeyMap.set(`${ord.venue}:${uid}`, { venue: ord.venue, uid });
       }
       for (const pos of store.listAccountPositions()) {
-        if (pos.status === 'attention') targetKeyMap.set(`${pos.venue}:${pos.uid}`, { venue: pos.venue, uid: pos.uid });
+        if (pos.status === 'attention' || pos.reductionPending) targetKeyMap.set(`${pos.venue}:${pos.uid}`, { venue: pos.venue, uid: pos.uid });
       }
       for (const k of isolatedOkxUids) {
         const sep = k.indexOf(':');
@@ -3046,7 +3057,7 @@ export function createBitgetKoruEngine(options: BitgetKoruEngineOptions): Bitget
         const signal = context?.signal ?? stopController.signal;
         for (const pos of store.listAccountPositions()) {
           const key = cacheKey(pos.venue, pos.uid);
-          if (pos.status !== 'attention' && !isolatedOkxUids.has(key)) continue;
+          if (pos.status !== 'attention' && !pos.reductionPending && !isolatedOkxUids.has(key)) continue;
           const left = store.listUnresolvedOrdersByVenueUid(pos.venue, pos.uid);
           if (left.length > 0) {
             stillPending += 1;
@@ -3306,7 +3317,7 @@ export function createBitgetKoruEngine(options: BitgetKoruEngineOptions): Bitget
       const qtyBySymbol = pos ? { ...pos.ownedQtyBySymbol } : emptyQtyBySymbol();
       const owning = pos ? hasAnyOwnedQty(pos) : false;
       const inFlight = activeJobUids.has(key) || activeOrderKeys.has(key);
-      const attention = pos?.status === 'attention' || isolatedOkxUids.has(key) || memoryLedgerBlocked;
+      const attention = pos?.status === 'attention' || !!pos?.reductionPending || isolatedOkxUids.has(key) || memoryLedgerBlocked;
       const symbols = ALL_SYMBOLS.filter(s => !isZero(qtyBySymbol[s]) || inFlight || attention);
       claims.push({
         venue: rec.venue,
@@ -3326,7 +3337,7 @@ export function createBitgetKoruEngine(options: BitgetKoruEngineOptions): Bitget
       const key = `${pos.venue}:${pos.uid}`;
       if (seen.has(key)) continue;
       const owning = hasAnyOwnedQty(pos);
-      const attention = pos.status === 'attention';
+      const attention = pos.status === 'attention' || !!pos.reductionPending;
       const inFlight = activeJobUids.has(key) || activeOrderKeys.has(key);
       if (!owning && !attention && !inFlight) continue;
       claims.push({

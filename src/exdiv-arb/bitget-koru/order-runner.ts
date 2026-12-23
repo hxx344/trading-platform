@@ -339,6 +339,8 @@ function commitOrderFillProgress(
       feeDelta,
       nowMs: t,
     });
+    // 同一事务留下待核标记，覆盖部成抛错、后腿失败、进程中断和原号恢复至零。
+    if (order.reduceOnly && !isZero(qtyDelta)) pos.reductionPending = true;
     order.bookedFilledQty = order.filledQty;
     order.bookedFee = order.fee;
   }

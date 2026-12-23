@@ -1221,3 +1221,64 @@ test('只减后暂时返回旧仓位须待核，重启双读收敛后不永久�
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('部成只减后对手拒单，未走到批末验仓也须跨重启保护减仓量', async () => {
+  const dir = makeTempDir();
+  const h = createFakeBitgetKoruHarness();
+  let e = await setupConfiguredEngine(dir, h);
+  try {
+    await e.saveConfig({ hynixRatio: 0 }, { requestId: 'ratio' });
+    await execWithPreview(e, 'open', { targetKoruUsd: 10_005, sliceUsd: 15_000 }, { requestId: 'seed' });
+    h.behavior.placeMode = v => v === 'bitget' ? { fillQty: '30' } : 'custom_reject';
+    const partial = await execWithPreview(e, 'close', { fullClose: true, sliceUsd: 15_000 }, { requestId: 'partial' });
+    assert.equal(partial.job.status, 'attention');
+    assert.equal(partial.state.exposure.koruBitgetLongShares, '70');
+    const params = { fullClose: true, accountId: 'bitget-dedicated' };
+    assert.match((await e.previewClose(params)).blockers.join(' '), /实仓未收敛/);
+    e.close();
+    const row = h.venues.bitget.positions!.find(p => p.symbol === KORU_SYMBOL)!;
+    row.signedQty = '100';
+    e = createBitgetKoruEngine({ dataDir: dir, fetch: h.fetch, now: h.now, handoffMinGapMs: 5 });
+    await e.refreshMarket({ force: true });
+    assert.equal((await e.previewClose(params)).ok, false);
+    assert.equal((await e.reconcile({}, { requestId: 'still-old' })).job.status, 'attention');
+    row.signedQty = '70';
+    await e.refreshMarket({ force: true });
+    assert.equal((await e.reconcile({}, { requestId: 'now-fresh' })).job.status, 'completed');
+    const after = await e.previewClose(params);
+    assert.equal(after.ok, true, after.blockers.join(' '));
+    assert.equal(after.totalKoruShares, '70');
+  } finally {
+    e.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('未决只减核清后归属为零，双读不符仍跨重启保留占用，核清后释放', async () => {
+  const dir = makeTempDir();
+  const h = createFakeBitgetKoruHarness();
+  let e = await setupConfiguredEngine(dir, h);
+  try {
+    await e.saveConfig({ hynixRatio: 0 }, { requestId: 'ratio' });
+    await execWithPreview(e, 'open', { targetKoruUsd: 5000 }, { requestId: 'seed' });
+    h.behavior.fillsEmptyWhenFilled = { bitget: true };
+    const closing = await execWithPreview(e, 'close', { fullClose: true, sliceUsd: 10_000 }, { requestId: 'close' });
+    assert.equal(closing.job.status, 'attention');
+    h.behavior.fillsEmptyWhenFilled = undefined;
+    h.venues.bitget.positions = [{ symbol: KORU_SYMBOL, signedQty: '49.97' }];
+    const old = await e.reconcile({}, { requestId: 'late' });
+    assert.equal(old.job.status, 'attention');
+    assert.equal(old.state.exposure.koruBitgetLongShares, '0');
+    e.close();
+    e = createBitgetKoruEngine({ dataDir: dir, fetch: h.fetch, now: h.now, handoffMinGapMs: 5 });
+    await e.refreshMarket({ force: true });
+    assert.ok(e.l205Claims().some(c => c.venue === 'bitget' && c.attention && c.symbols.includes(KORU_SYMBOL)));
+    h.venues.bitget.positions = [];
+    assert.equal((await e.reconcile({}, { requestId: 'fresh' })).job.status, 'completed');
+    const claim = e.l205Claims().find(c => c.venue === 'bitget')!;
+    assert.equal(claim.attention || claim.inFlight || claim.owning, false);
+  } finally {
+    e.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

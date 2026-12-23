@@ -448,13 +448,15 @@ test('Upbit 盘口、成交与换汇时钟独立过期，失败后只接受更�
     let bookAt: number | null = now - 500;
     let tickerAt = now - 181_000;
     let fxAt = now;
+    let tradeAt: number | undefined;
+    let fxTradeAt: number | undefined;
     let failed = false;
     const client = createCapYtClients({
       now: () => now,
       fetchImpl: async url => {
         if (String(url) === CAP_YT_URLS.upbitTickerUrl) return Response.json([
-          { market: 'KRW-CAP', trade_price: 135, timestamp: tickerAt, acc_trade_volume_24h: 500_000 },
-          { market: 'KRW-USDT', trade_price: 1475, timestamp: fxAt },
+          { market: 'KRW-CAP', trade_price: 135, timestamp: tickerAt, trade_timestamp: tradeAt, acc_trade_volume_24h: 500_000 },
+          { market: 'KRW-USDT', trade_price: 1475, timestamp: fxAt, trade_timestamp: fxTradeAt },
         ]);
         assert.equal(String(url), CAP_YT_URLS.upbitOrderbookUrl);
         return Response.json([{ market: 'KRW-CAP', timestamp: bookAt, orderbook_units: [
@@ -514,6 +516,17 @@ test('Upbit 盘口、成交与换汇时钟独立过期，失败后只接受更�
       assert.equal(recovered.sources.upbit?.ok, true);
       assert.ok(recovered.dump!.upbit.premiumPct! > 0);
       assert.ok(recovered.dump!.upbit.bid2Usd! > 0);
+      tradeAt = now - 181_000;
+      const oldTrade = await refresh();
+      assert.equal(oldTrade.dump!.upbit.ok, true);
+      assert.equal(oldTrade.dump!.upbit.premiumPct, null);
+      assert.ok(oldTrade.dump!.upbit.bid2Usd! > 0);
+      tradeAt = now;
+      fxTradeAt = now - 181_000;
+      const oldFx = await refresh();
+      assert.equal(oldFx.dump!.upbit.priceKrw, 135);
+      assert.equal(oldFx.dump!.upbit.bid2Usd, null);
+      assert.equal(oldFx.dump!.upbit.premiumPct, null);
       bookAt -= 1000;
       assert.equal((await refresh()).sources.upbit?.ok, false, '健康时也不接受回退的盘口');
     } finally { feed.close(); }

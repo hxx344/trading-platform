@@ -310,7 +310,8 @@ export function CapYtDumpPanel({ dump, funding, rawFunding, upbitHealth, rpcHeal
             <div>
               <dt>Upbit 现价 / 24h 涨跌</dt>
               <dd className="num">
-                {fmtKrw(upbit.priceKrw)}（{fmtPriceUsd(upbit.priceUsd, 5)}）
+                {upbit.priceKrw === null ? '—' : fmtKrw(upbit.priceKrw)}
+                {upbit.priceUsd !== null ? `（${fmtPriceUsd(upbit.priceUsd, 5)}）` : null}
                 {upbit.change24hPct !== null ? (
                   <span className={`capyt-tag ${upbit.change24hPct >= 0 ? 'info' : 'err'}`}>
                     {fmtSignedPct(upbit.change24hPct, 2)}
@@ -330,8 +331,8 @@ export function CapYtDumpPanel({ dump, funding, rawFunding, upbitHealth, rpcHeal
             <div>
               <dt>24h 成交量</dt>
               <dd className="num">
-                {fmtCompactNum(upbit.volume24hCap, 2)} CAP
-                <span className="capyt-cell-sub">约 {fmtCompactUsd(upbit.volume24hUsd)}</span>
+                {upbit.volume24hCap === null ? '—' : `${fmtCompactNum(upbit.volume24hCap, 2)} CAP`}
+                {upbit.volume24hUsd !== null ? <span className="capyt-cell-sub">约 {fmtCompactUsd(upbit.volume24hUsd)}</span> : null}
               </dd>
             </div>
             <div>

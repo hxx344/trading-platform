@@ -347,8 +347,8 @@ describe('overview cockpit and global kill-switch', { concurrency: 1 }, () => {
             overview: async () => {
               const snapshot = buildCockpitOverview(now, ks.snapshot(10), { embeddedL205: true });
               snapshot.risk.dataQuality = { partial: true, missingSources: ['CrossEx 持仓参考价'],
-                note: '仅计入已估价金额，缺价合约为 BINANCE_FUTURE_KORU_USDT（无有效报价）' };
-              snapshot.risk.symbolExposures[0].partial = true;
+                note: '仅计入已估价金额，缺价合约为 BINANCE_FUTURE_ETH_USDT（无有效报价）' };
+              Object.assign(snapshot.risk.symbolExposures[0], { partial: true, hedgeRatioPct: null, sources: ['crossex:gate'], level: 'warn' });
               return snapshot;
             },
             killSwitch: async (input, sessionId) => {
@@ -388,7 +388,7 @@ describe('overview cockpit and global kill-switch', { concurrency: 1 }, () => {
       const cockpit = page.locator('[data-overview-cockpit]');
       await cockpit.waitFor();
       await cockpit.getByText('$412,850').waitFor();
-      await cockpit.getByText(/缺价合约为 BINANCE_FUTURE_KORU_USDT/).waitFor();
+      await cockpit.getByText(/缺价合约为 BINANCE_FUTURE_ETH_USDT/).waitFor();
       await cockpit.getByText('缺价，净额待核').waitFor();
       await cockpit.getByText('Binance 保证金守卫已触发').waitFor();
       await cockpit.getByText('Apyx Morpho').waitFor();
@@ -399,7 +399,7 @@ describe('overview cockpit and global kill-switch', { concurrency: 1 }, () => {
       await assertCleanLayout(page, `${label}:overview`);
 
       if (process.env.TP_RISK_SCREENSHOT_DIR) {
-        await page.screenshot({ path: process.env.TP_RISK_SCREENSHOT_DIR + '/overview-' + size.width + '.png' });
+        await page.screenshot({ caret: 'initial', path: process.env.TP_RISK_SCREENSHOT_DIR + '/overview-' + size.width + '.png' });
       }
       // 保存 1280 全窗总览驾驶舱截图
       if (label === 'desktop-1280' && process.env.TP_OVERVIEW_SHOT) {

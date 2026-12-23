@@ -6,7 +6,7 @@ import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { test } from 'node:test';
 import { createPositionsService } from '../src/asset/positions-service.ts';
-import type { PerpetualQuote } from '../src/vendor/perpetual-stream.mjs';
+import { equitySourceWindow, mergePerpetualQuote, withMarketMetadata, type PerpetualQuote } from '../src/vendor/perpetual-stream.mjs';
 import type { Quote } from '../src/crossex/market.ts';
 import { PAIR_PRESETS } from '../src/crossex/pair.ts';
 import type { Order, PairConfig } from '../src/crossex/types.ts';
@@ -1648,6 +1648,69 @@ test('驾驶舱独立打开时从后台行情补价，订单过期后也可复�
   assert.doesNotMatch(JSON.stringify(cached), /positionDetails|bindingFingerprint|accountUid/);
   ctx.advance(90_001);
   assert.equal((await ctx.overview()).risk.totalGrossNotionalUsd, 0);
+});
+
+test('CrossEx 股票标记价冲突时回退到无歧义盘口，两侧任一冲突则等新报价', async () => {
+  const at = riskNow - 1000;
+  const market = { id: 'gate:KORU_USDT', exchange: 'gate', symbol: 'KORU_USDT', base: 'EQUITY:KORU', rawBase: 'KORU',
+    quoteCurrency: 'USDT', multiplier: 1, assetClass: 'equity', identitySource: 'fixture', comparable: true };
+  let quote: PerpetualQuote | undefined;
+  const update = (time: number, fields: Partial<PerpetualQuote>) => {
+    quote = withMarketMetadata(mergePerpetualQuote(quote, {
+      ...market, ...fields, sourceTime: time, equitySourceUs: equitySourceWindow(time), transport: 'ws',
+    }, riskNow)!, market);
+    return quote;
+  };
+  const bn = riskQuote('binance', 'KORUUSDT', at, { base: market.base, rawBase: 'KORU', assetClass: 'equity', mark: 50 });
+  const overview = () => collectGlobalRiskOverview({
+    now: () => riskNow, crossExState: () => ({ owned: { GATE: '2500', BINANCE: '-2500' } }),
+    perpetualQuotes: () => [quote!, bn],
+  });
+  update(at, { mark: 100, bid: 49, ask: 51 });
+  assert.equal(update(at, { mark: 50 }).equityEvidence?.mark?.ambiguous, true);
+  const mid = await overview();
+  assert.equal(mid.overallLevel, 'normal');
+  assert.equal(mid.risk.totalGrossNotionalUsd, 250_000);
+  for (const side of ['bid', 'ask']) {
+    update(at, { [side]: 50 });
+    const missing = await overview();
+    assert.equal(missing.overallLevel, 'warn');
+    assert.match(missing.risk.dataQuality.note!, /GATE_FUTURE_KORU_USDT/);
+  }
+  update(at + 1, { mark: 50 });
+  assert.equal((await overview()).overallLevel, 'normal');
+});
+
+test('总览资产 OKX USDC 永续不为 CrossEx X-Perps 补价，也不覆盖同账户有效价格', async () => {
+  const symbol = 'OKX_FUTURE_BTC_USDC';
+  const overview = (uid: string) => collectGlobalRiskOverview({
+    now: () => riskNow,
+    crossExState: () => ({
+      configured: true, accountUid: 'example', ownedBySymbol: { [symbol]: '2' },
+      quoteRates: { at: riskNow, assetPrices: { USDC: '1' } },
+    }),
+    crossExAccount: () => ({
+      uid, at: riskNow - 2000, equity: '1', available: '1', initialMargin: '0', openOrders: [], risks: {},
+      leverage: { GATE: '1', BINANCE: '1', OKX: '1' }, positions: { GATE: '0', BINANCE: '0', OKX: '0' },
+      positionDetailsBySymbol: { [symbol]: { qty: '2', markPrice: '74000' } }, openBlocked: null,
+    }),
+    asset: {
+      ledger: async () => ({ imported: false }), dailyChanges: async () => null,
+      cachedPositions: async () => ({ exchanges: [{ id: 'okx', accounts: [{ configured: true, scopes: [{
+        status: 'live', fetchedAt: new Date(riskNow).toISOString(), positions: [
+          { symbol: 'BTC-USDC-SWAP', side: 'short', notional: 45000, markPrice: 70000, priceCurrency: 'USDC' },
+        ],
+      }] }] }] }),
+    },
+  });
+  const ok = (await overview('example')).risk.symbolExposures[0]!;
+  assert.equal(ok.longNotionalUsd, 148_000);
+  assert.equal(ok.netDeltaUsd, 103_000);
+  assert.equal(ok.level, 'danger');
+  const missing = (await overview('other')).risk;
+  assert.match(missing.dataQuality.note!, /OKX_FUTURE_BTC_USDC/);
+  assert.equal(missing.symbolExposures[0]!.longNotionalUsd, 0);
+  assert.equal(missing.symbolExposures[0]!.shortNotionalUsd, 45_000);
 });
 
 test('同标的等量配平缺价只预警，独立策略风险和真实残腿仍高危', async () => {

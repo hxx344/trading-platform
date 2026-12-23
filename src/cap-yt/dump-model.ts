@@ -545,8 +545,9 @@ export function expireDumpMonitorAt(
     nextUpbit = emptyUpbitMarketView();
   } else if (!priceOk || refPriceUsd === null || !Number.isFinite(refPriceUsd) || refPriceUsd <= 0) {
     nextUpbit = { ...dump.upbit, refPriceUsd: null, refPriceSource: null, premiumPct: null };
-  } else if (dump.upbit.priceUsd !== null) {
-    const prem = ((dump.upbit.priceUsd - refPriceUsd) / refPriceUsd) * 100;
+  } else if (dump.upbit.ok) {
+    // The global reference may switch venues even while Upbit's ticker or FX is unavailable.
+    const prem = dump.upbit.priceUsd === null ? null : ((dump.upbit.priceUsd - refPriceUsd) / refPriceUsd) * 100;
     nextUpbit = { ...dump.upbit, refPriceUsd: roundD(refPriceUsd, 5), refPriceSource, premiumPct: roundD(prem, 2) };
   }
   const usdPrice = priceOk && refPriceUsd !== null && refPriceUsd > 0 ? refPriceUsd : null;

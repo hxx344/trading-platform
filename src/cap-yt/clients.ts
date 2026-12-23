@@ -1766,8 +1766,11 @@ export function createCapYtClients(options: CapYtClientsOptions = {}): CapYtClie
         return ts !== null && Number.isSafeInteger(ts) && ts <= receivedAt + 5_000 ? ts : null;
       };
       const exchangeTimestamp = isRecord(capBook) ? sourceTime(capBook.timestamp) : null;
-      const tickerAt = sourceTime(capTicker.timestamp);
-      const fxAt = sourceTime(usdtTicker.timestamp);
+      const tickerTime = (ticker: Record<string, unknown>) => {
+        const at = sourceTime(ticker.timestamp);
+        const tradeAt = ticker.trade_timestamp === undefined ? at : sourceTime(ticker.trade_timestamp);
+        return at === null || tradeAt === null ? null : Math.min(fetchedAt, at, tradeAt);
+      };
       const changeRate = toFinite(capTicker.signed_change_rate);
       const change24hPct = changeRate !== null ? changeRate * 100 : null;
       const volume24hCap = toNonNeg(capTicker.acc_trade_volume_24h);
@@ -1777,8 +1780,8 @@ export function createCapYtClients(options: CapYtClientsOptions = {}): CapYtClie
       return {
         fetchedAt,
         exchangeTimestamp,
-        tickerAt: tickerAt === null ? null : Math.min(tickerAt, fetchedAt),
-        fxAt: fxAt === null ? null : Math.min(fxAt, fetchedAt),
+        tickerAt: tickerTime(capTicker),
+        fxAt: tickerTime(usdtTicker),
         krwUsdt,
         priceKrw,
         change24hPct,

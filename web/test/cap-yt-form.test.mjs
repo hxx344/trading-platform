@@ -684,6 +684,22 @@ test('capYtDisplayAt 与 summarizeCapYtFundingOi 按独立 openInterestAt 淘汰
     funding: [{ venue: 'Bybit', symbol: 'CAPUSDT', markPriceUsd: 0.04, fundingRatePeriod: 0, intervalHours: 4, fundingAnnualizedPct: 0, openInterestUsd: null, source: 'platform', updatedAt: t0, openInterestAt: null }],
     dump: { ...dumpSnap.dump, upbit: { ...dumpSnap.dump.upbit, ok: false, priceKrw: null, priceUsd: null, refPriceUsd: null, refPriceSource: null, premiumPct: null } },
   };
+  for (const expired of ['tickerAt', 'fxAt']) {
+    const recent = t0 + 100_000;
+    const fallback = capYtDisplayAt({
+      ...offlineUpbitSnap,
+      sources: { ...offlineUpbitSnap.sources, upbit: { ok: true, at: recent, error: null } },
+      dump: { ...dumpSnap.dump, upbit: {
+        ...dumpSnap.dump.upbit, fetchedAt: recent, exchangeTimestamp: recent,
+        tickerAt: recent, fxAt: recent, [expired]: t0,
+      } },
+    }, t0 + 185_000);
+    assert.equal(fallback.dump.upbit.ok, true);
+    assert.equal(fallback.dump.upbit.priceUsd, null);
+    assert.equal(fallback.dump.upbit.premiumPct, null);
+    assert.equal(fallback.dump.upbit.refPriceUsd, 0.035);
+    assert.equal(fallback.dump.upbit.refPriceSource, 'Gate');
+  }
   const switched = capYtDisplayAt(offlineUpbitSnap, t0 + 185_000);
   assert.equal(switched.sources.price.ok, true);
   assert.equal(switched.dump.progress.depositedUsd, Math.round(9_840_000 * 0.035 * 100) / 100);

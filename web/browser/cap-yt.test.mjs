@@ -721,7 +721,7 @@ describe('cap-yt browser', { concurrency: 2 }, () => {
     await upbitPanel.getByText('-2% 买盘承接').waitFor();
     await upbitPanel.getByText(/成交行情已过期或缺失/).waitFor();
     if (process.env.TP_RISK_SCREENSHOT_DIR) {
-      await upbitPanel.screenshot({ path: process.env.TP_RISK_SCREENSHOT_DIR + '/upbit-1280.png' });
+      await upbitPanel.screenshot({ caret: 'initial', path: process.env.TP_RISK_SCREENSHOT_DIR + '/upbit-1280.png' });
     }
     const walletPanel = page.getByRole('region', { name: '追踪钱包实时库存' });
     await walletPanel.getByText('主力 Safe 多签').waitFor();
@@ -926,7 +926,7 @@ describe('cap-yt browser', { concurrency: 2 }, () => {
       await page.getByRole('heading', { name: 'Cap Pendle YT-stcUSD' }).waitFor();
       await ready();
       if (hash === '#/cap-yt/dump' && process.env.TP_RISK_SCREENSHOT_DIR) {
-        await upbitPanel.screenshot({ path: process.env.TP_RISK_SCREENSHOT_DIR + '/upbit-390.png' });
+        await upbitPanel.screenshot({ caret: 'initial', path: process.env.TP_RISK_SCREENSHOT_DIR + '/upbit-390.png' });
       }
       await assertCleanLayout(page, label);
     }

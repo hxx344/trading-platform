@@ -5,7 +5,7 @@
 import { redactClientAddresses, redactDiagnostic } from '../redact-diagnostic.ts';
 import { computeGateRiskPct, type GateMarginCacheItem } from './gate-margin-cache.ts';
 import { fxRateForCoin, isLegacyVenue, legacyKoruPair, legacyKoruSymbol, parsePairConfig, parseSymbolInfo } from '../crossex/pair.ts';
-import { crossExContract } from '../crossex/entry-identity.ts';
+import { crossExContract, entryIdentity } from '../crossex/entry-identity.ts';
 import type { Account } from '../crossex/types.ts';
 import { PERPETUAL_STALE_MS, type PerpetualQuote } from '../vendor/perpetual-stream.mjs';
 import { matchedPairPositions } from '../crossex/guards.ts';
@@ -465,9 +465,11 @@ function resolveCrossExPrices(
       if (q.exchange !== exchange || (q.base !== leg.base && q.base !== 'EQUITY:' + leg.base)
         || q.multiplier !== 1 || q.contractKind === 'quanto' || q.comparable === false || !q.identitySource?.trim()
         || q.delisting || (q.delistingAt ?? 0) > 0 || crossExContract(q, leg.base, leg.venue) !== leg.symbol) continue;
-      if (q.mark !== null && Number.isFinite(q.mark) && q.mark > 0 && isFreshTimestamp(q.markAt ?? null, now, PERPETUAL_STALE_MS)) {
+      const evidence = q.equityEvidence;
+      if (!evidence?.mark?.ambiguous && q.mark !== null && Number.isFinite(q.mark) && q.mark > 0 && isFreshTimestamp(q.markAt ?? null, now, PERPETUAL_STALE_MS)) {
         record(leg.venue, leg.symbol, q.mark, q.markAt);
-      } else if (q.bid !== null && q.ask !== null && q.bid > 0 && q.ask >= q.bid
+      } else if (!evidence?.bid?.ambiguous && !evidence?.ask?.ambiguous
+        && q.bid !== null && q.ask !== null && q.bid > 0 && q.ask >= q.bid
         && isFreshTimestamp(q.bidAskAt ?? null, now, PERPETUAL_STALE_MS)) {
         record(leg.venue, leg.symbol, (q.bid + q.ask) / 2, q.bidAskAt);
       }
@@ -494,10 +496,11 @@ function resolveCrossExPrices(
   // An external account may supply a matching live contract's price, never a different venue or quote.
   for (const { exchange, position: p, liveAt } of assets) {
     if (liveAt === null) continue;
-    const contract = (strOrNull(p.instrumentId) ?? strOrNull(p.symbol))?.toUpperCase().replace(/[-_/]/g, '');
+    const contract = strOrNull(p.instrumentId) ?? strOrNull(p.symbol);
     for (const leg of legs) {
-      const name = leg.base + leg.quote;
-      if (leg.venue !== exchange.toUpperCase() || (contract !== name && contract !== name + 'SWAP')) continue;
+      // A normalized base/quote loses the product (e.g. OKX USDC SWAP vs X-Perps).
+      if (leg.venue !== exchange.toUpperCase() || leg.venue === 'HYPERLIQUID'
+        || entryIdentity(leg.venue, leg.base, leg.quote)?.native !== contract) continue;
       if (p.priceCurrency && p.priceCurrency !== leg.quote) continue;
       const size = numOrNull(p.contractSize);
       if ((numOrNull(p.markPrice) ?? 0) <= 0 && (p.notionalCurrency && p.notionalCurrency !== leg.quote

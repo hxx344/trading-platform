@@ -258,8 +258,15 @@ export function createSecurityRuntime({
       },
       stepUp: {
         checkWrite: input => stepUp.checkWrite(input),
-        revokeSession: sid => stepUp.revokeSession(sid),
-        revokeAll: () => stepUp.revokeAll(),
+        // HTTP 宿主随即移除登录会话。安全库不可写时也必须继续退出，内存授权已先撤销。
+        revokeSession(sid) {
+          try { stepUp.revokeSession(sid); }
+          catch { log('退出时未能从安全库移除本会话的系统更新授权'); }
+        },
+        revokeAll() {
+          try { stepUp.revokeAll(); }
+          catch { log('全部注销时未能从安全库移除系统更新授权'); }
+        },
       },
       audit: {
         record: entry => {
@@ -283,7 +290,8 @@ export function createSecurityRuntime({
       keyRotation,
       bridge,
       close() {
-        stepUp.revokeAll();
+        // 正常升级重启只清理进程内授权。登出和安全设置变化仍显式撤销更新授权。
+        stepUp.clearVolatile();
         sessionIps.clear();
         database.close();
       },

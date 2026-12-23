@@ -5,6 +5,7 @@ import type { StepUpScope } from './step-up-scope.ts';
 
 export const STEP_UP_HEADER = 'x-pa-stepup-token';
 export const STEP_UP_TTL_MS = 5 * 60_000;
+export const UPDATE_TTL_MS = 24 * 3_600_000;
 export const TRADING_MODE_MS = 6 * 3_600_000;
 export const TRADING_IDLE_MS = 30 * 60_000;
 export const RISK_TTL_MS = 30 * 60_000;
@@ -160,7 +161,7 @@ export interface SecurityHttpBridge {
   };
   /** 高危写接口二次校验守卫。 */
   stepUp?: {
-    checkWrite(input: { method: string; path: string; sessionId: string; token: string | undefined; userAgent?: string; proof?: string; controlAction?: unknown }):
+    checkWrite(input: { method: string; path: string; sessionId: string; token: string | undefined; userAgent?: string; proof?: string; updateProof?: string; controlAction?: unknown }):
       | { ok: true }
       | { ok: false; category: string; label: string; scope: StepUpScope; methods: readonly ('totp' | 'password')[]; message: string };
     revokeSession(sessionId: string): void;

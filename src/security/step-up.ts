@@ -1,6 +1,6 @@
 // 高危写操作后端分级二次校验（Step-Up Auth，docs/security-audit.md）：
-// - 开启 2FA 后对九大类高危写接口强制二次校验（同时覆盖 /api/trade-requests/v1/write/* 规范路径）；
-// - 各档令牌严格绑定会话和用途，只有主动开启的交易模式使用独立浏览器证明；
+// - 开启 2FA 后对高危写接口强制二次校验（同时覆盖 /api/trade-requests/v1/write/* 规范路径）；
+// - 各档令牌严格绑定会话和用途，交易模式与系统更新使用各自独立的浏览器证明；
 // - 未开启 2FA 时默认平滑兼容，可在设置页显式开启「未开 2FA 时要求密码二次校验」（需已设置登录密码防自锁）。
 import { createHash, randomBytes } from 'node:crypto';
 import type { DatabaseSync } from 'node:sqlite';
@@ -9,8 +9,9 @@ import { tradeRequestOriginalWritePath } from '../trade-request.ts';
 import type { PersistentLoginThrottle } from './login-throttle.ts';
 import type { TotpManager } from './totp.ts';
 import type { StepUpBrowser } from '../module-routes.ts';
-import { singleUse, stepUpScope, type StepUpScope } from './step-up-scope.ts';
-import { RISK_TTL_MS, STEP_UP_TTL_MS, TRADING_IDLE_MS, TRADING_MODE_MS, type SecurityHttpBridge, type StepUpMethod, type StepUpStatusView } from './types.ts';
+import { singleUse, stepUpScope, UPDATE_LABEL, UPDATE_PATH, type StepUpScope } from './step-up-scope.ts';
+import { RISK_TTL_MS, STEP_UP_TTL_MS, TRADING_IDLE_MS, TRADING_MODE_MS, UPDATE_TTL_MS, type SecurityHttpBridge, type StepUpMethod, type StepUpStatusView } from './types.ts';
+import { createUpdateGrants } from './update-grants.ts';
 
 const SETTING_REQUIRE_WITHOUT_2FA = 'step_up_require_without_2fa';
 const MAX_ACTIVE_TOKENS = 128;
@@ -24,7 +25,9 @@ export interface HighRiskRule {
   match(pathname: string): boolean;
 }
 
+const SYSTEM_UPDATE = { id: 'system_update', label: UPDATE_LABEL };
 export const HIGH_RISK_CATEGORIES: readonly { id: string; label: string }[] = [
+  SYSTEM_UPDATE,
   { id: 'live_start', label: '开实盘 / 确认实盘下单' },
   { id: 'leverage', label: '调整杠杆' },
   { id: 'force_unwind', label: '人工强平 / 平仓减险' },
@@ -168,7 +171,6 @@ const EXACT_WALLET_CREDENTIAL = new Set<string>([
   '/api/analytics/external-arb/wallets/update',
   '/api/analytics/external-arb/wallets/delete',
   '/api/import',
-  '/api/update/apply',
   '/api/read-token/generate',
   '/api/credential-reuse',
 ]);
@@ -199,6 +201,7 @@ const EXACT_ALERT_FALLBACK = new Set<string>([
 ]);
 
 const HIGH_RISK_RULES: readonly HighRiskRule[] = [
+  { ...SYSTEM_UPDATE, match: p => p === UPDATE_PATH },
   {
     id: 'security_policy',
     label: '关闭 2FA 或重置恢复码',
@@ -326,6 +329,7 @@ export interface StepUpManagerOptions {
 }
 
 export interface StepUpManager extends NonNullable<SecurityHttpBridge['stepUp']> {
+  clearVolatile(): void;
   beginIssueRead(sessionId: string): () => void;
   status(sessionId: string, browser?: BrowserProof): StepUpStatusView;
   recordActivity(sessionId: string, browser?: BrowserProof): boolean;
@@ -358,7 +362,7 @@ export function createStepUpManager({
     );
   `);
 
-  const selectSetting = db.prepare('SELECT value FROM security_settings WHERE key = ?');
+  const selectSetting = db.prepare('SELECT value, updated_at FROM security_settings WHERE key = ?');
   const upsertSetting = db.prepare(`
     INSERT INTO security_settings (key, value, updated_at)
     VALUES (?, ?, ?)
@@ -367,17 +371,31 @@ export function createStepUpManager({
 
   const tokens = new Map<string, ActiveStepUpToken>();
   const grants = new Map<string, TradingGrant>();
+  const updates = createUpdateGrants(db, { wall: now(), steady: monotonicNow() }, () => {
+    const factor = totp.authorizationEpoch();
+    const setting = selectSetting.get(SETTING_REQUIRE_WITHOUT_2FA);
+    if (factor === null || (factor === 'disabled' && setting?.value !== '1')) return null;
+    return digestToken(JSON.stringify([factor, setting?.value, setting?.updated_at]));
+  });
   // 撤销同时使尚在异步核验中的请求失效，迟到结果不得重建授权。
   const pending = new Set<{ sessionId: string }>();
-  function revokeSession(sessionId: string): void {
+  function clearSessionVolatile(sessionId: string): void {
     for (const attempt of pending) if (attempt.sessionId === sessionId) pending.delete(attempt);
     for (const [key, entry] of tokens) if (entry.sessionId === sessionId) tokens.delete(key);
     grants.delete(sessionId);
   }
-  function revokeAll(): void {
+  function revokeSession(sessionId: string): void {
+    clearSessionVolatile(sessionId);
+    updates.revoke(sessionId);
+  }
+  function clearVolatile(): void {
     pending.clear();
     tokens.clear();
     grants.clear();
+  }
+  function revokeAll(): void {
+    clearVolatile();
+    updates.revokeAll();
   }
 
   let factorRevision = totp.authorizationRevision();
@@ -412,7 +430,8 @@ export function createStepUpManager({
     if (!grant || !browser) return { at };
     if (!browser.proof || !browser.userAgent || grant.proofHash !== digestToken(browser.proof) ||
         grant.agentHash !== digestToken(browser.userAgent) || totp.loadError() !== null || !isActive()) {
-      revokeSession(sessionId);
+      // 交易模式使用会话 Cookie。关闭浏览器后丢失该 Cookie 不影响独立的更新证明。
+      clearSessionVolatile(sessionId);
       return { at };
     }
     return { at, grant };
@@ -462,6 +481,7 @@ export function createStepUpManager({
   return {
     status,
     isActive,
+    clearVolatile,
     beginIssueRead(sessionId) {
       syncFactor();
       const reading = { sessionId };
@@ -507,6 +527,9 @@ export function createStepUpManager({
       const hasPass = typeof password === 'string' && password.length > 0;
       if (tradingMode && (scope !== 'trade' || !browser?.userAgent || !isActive())) {
         throw new ContractError(400, 'trading_mode_unavailable', '请先启用二次校验并在当前浏览器验证交易模式');
+      }
+      if (scope === 'update' && (!browser?.userAgent || !browser.setUpdateProof || !isActive())) {
+        throw new ContractError(400, 'update_auth_unavailable', '当前会话无法保存系统更新验证');
       }
       if (singleUse(scope) && (!hasCode || !totp.isEnabled())) {
         throw new ContractError(400, 'step_up_totp_required', '本次操作须使用动态验证码或一次性恢复码');
@@ -571,6 +594,12 @@ export function createStepUpManager({
 
       throttle.stepUpSucceeded(ipKey);
       const at = pruneExpired();
+      if (scope === 'update') {
+        if (!browser?.setUpdateProof) throw new ContractError(403, 'update_auth_unavailable', '无法保存系统更新验证');
+        const proof = updates.issue(sessionId, browser.userAgent, at);
+        browser.setUpdateProof(proof, UPDATE_TTL_MS / 1000);
+        return { token: '', expiresAt: at.wall + UPDATE_TTL_MS, ttlMs: UPDATE_TTL_MS, method: verifiedMethod };
+      }
       if (tradingMode && browser) {
         const proof = randomBytes(32).toString('base64url');
         const absolute = deadline(at, TRADING_MODE_MS);
@@ -592,7 +621,7 @@ export function createStepUpManager({
       return { token, expiresAt: end.expiresAt, ttlMs: duration, method: verifiedMethod };
     },
 
-    checkWrite({ method, path, sessionId, token, userAgent, proof, controlAction }) {
+    checkWrite({ method, path, sessionId, token, userAgent, proof, updateProof, controlAction }) {
       const matched = classifyHighRiskWrite(method, path);
       if (!matched) return { ok: true as const };
       const scope = stepUpScope(matched.canonicalPath, controlAction);
@@ -614,11 +643,12 @@ export function createStepUpManager({
       }
       if (!isActive()) return { ok: true as const };
 
-      const { grant } = currentGrant(sessionId, { userAgent, proof });
+      const { grant, at } = currentGrant(sessionId, { userAgent, proof });
+      if (scope === 'update' && method === 'POST' && updates.valid(sessionId, userAgent, updateProof, at)) return { ok: true as const };
       if (scope === 'trade' && grant) return { ok: true as const };
       const requireTotpOnly = matched.requireTotpWhen2fa && totp.isEnabled();
       const methods = availableMethods(requireTotpOnly);
-      if (typeof token === 'string' && TOKEN_PATTERN.test(token)) {
+      if (scope !== 'update' && typeof token === 'string' && TOKEN_PATTERN.test(token)) {
         const entry = tokens.get(digestToken(token));
         if (entry && entry.scope === scope && entry.sessionId === sessionId) {
           if (!requireTotpOnly || entry.method === 'totp' || entry.method === 'recovery') {

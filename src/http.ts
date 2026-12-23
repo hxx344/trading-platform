@@ -197,9 +197,12 @@ export function createExecutorServer({ executor, accessToken, sessions: given, s
   const privateSocket = browserPort !== undefined;
   const cookieName = (request: IncomingMessage) => sessionCookieName(browserPort ?? request.socket.localPort ?? 0);
   const browserProof = (request: IncomingMessage) => {
-    const prefix = cookieName(request) + '_trade=';
-    const cookie = request.headers.cookie?.split(';').map(v => v.trim()).find(v => v.startsWith(prefix));
-    return { userAgent: request.headers['user-agent'] ?? '', proof: cookie?.slice(prefix.length) };
+    const cookies = request.headers.cookie?.split(';').map(v => v.trim());
+    const read = (suffix: string) => {
+      const prefix = cookieName(request) + suffix + '=';
+      return cookies?.find(v => v.startsWith(prefix))?.slice(prefix.length);
+    };
+    return { userAgent: request.headers['user-agent'] ?? '', proof: read('_trade'), updateProof: read('_update') };
   };
   const clientAddress = (request: IncomingMessage): string => {
     const address = privateSocket ? request.headers[CLIENT_ADDRESS_HEADER] : request.socket.remoteAddress;
@@ -874,6 +877,11 @@ export function createExecutorServer({ executor, accessToken, sessions: given, s
               const secure = request.headers.origin?.startsWith('https://') ? '; Secure' : '';
               response.setHeader('set-cookie', cookieName(request) + '_trade=' + value +
                 '; Path=/api/; HttpOnly; SameSite=Strict' + secure + (value ? '' : '; Max-Age=0'));
+            },
+            setUpdateProof(value: string, maxAgeSeconds: number) {
+              const secure = request.headers.origin?.startsWith('https://') ? '; Secure' : '';
+              response.setHeader('set-cookie', cookieName(request) + '_update=' + value +
+                '; Path=/api/update/apply; HttpOnly; SameSite=Strict' + secure + '; Max-Age=' + maxAgeSeconds);
             },
           },
         } : {}),

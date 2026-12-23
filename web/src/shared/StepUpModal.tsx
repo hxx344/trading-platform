@@ -276,10 +276,11 @@ export function StepUpModal({ prompt }: StepUpModalProps) {
             ) : null}
             <p className="stepup-note">
               {singleUse(prompt.scope) ? '仅授权本次操作。'
+                : prompt.scope === 'update' ? '本次验证仅用于系统更新，在同一浏览器和登录会话中有效 24 小时。刷新页面或重启服务后仍有效。'
                 : prompt.scope === 'risk' ? '本页调整杠杆和配额的验证有效期为 30 分钟。'
                 : tradingMode ? '交易模式仅适用于日常交易。'
                 : '本页同类操作的验证有效期为 5 分钟，刷新后需重新验证。'}
-              验证通过后将保留原请求编号并继续提交。
+              {prompt.scope === 'update' ? '验证通过后将继续提交本次更新。' : '验证通过后将保留原请求编号并继续提交。'}
             </p>
           </div>
 

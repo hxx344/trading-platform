@@ -1,5 +1,12 @@
 # 安全加固：TOTP 2FA、持久化防爆破、高危二次校验、不可篡改审计与密钥轮换
 
+## 系统版本更新与服务重启（2026-12-24，R3）
+
+- 用户确认版本时显示「系统版本更新与服务重启」。启用二次校验后，应用更新单独验证一次，同一浏览器和登录会话自验证起 24 小时内有效。刷新、正常升级重启仍有效，使用不续期。每次都需手动确认目标版本。
+- 范围覆盖 `src/security/` 的分类、签发、因子状态与吊销，`src/http.ts`、`src/module-routes.ts` 的专属 Cookie 和 `src/service/security-wiring.ts` 的关闭流程，以及更新确认区、二次校验弹窗、安全设置和相关测试。安全库新增独立表，仅保留授权摘要及时间。更新证明只通过 HttpOnly、SameSite=Strict Cookie 发送至更新申请路径。
+- 无有效证明、到期、登录会话变化、主动撤销或验证策略与因子变化时重新校验。配置异常、授权保存失败或用户取消时不派发更新。核清在途更新后可回滚到已核实正式版 v0.369.0，旧版忽略新增表，恢复凭据类 5 分钟校验。
+- 检查更新、登录期限、未启用二次验证的行为、交易模式、凭据和其他操作的验证范围与时长不变。不改安装器、签名核验、组件重启规则和交易逻辑。
+
 ## 分级二次校验与交易模式（2026-12-23，R3）
 
 [独立审查与验证记录](reviews/2026-12-23-trading-mode.md)
@@ -32,7 +39,8 @@
    - 开启 2FA 后，后端按规范路径核验对应范围的授权，直连和 `/api/trade-requests/v1/write/*` 入口一致。以下为受保护的操作。
      - **实盘开平与配置（`live_start`）**：开实盘/确认实盘下单含 `/api/exdiv-arb/auto-rules`、`/api/exdiv-arb/koru-rebalance/config` 与 `/api/exdiv-arb/settings`，实盘配置含 `POST /api/apyx/exec/config`、`POST /api/apyx/flash-loop/config`、`POST /api/mev/settings`、`POST /api/mev/tokens`、`POST /api/varlighter/settings`、`POST /api/varlighter/commands/settings`、`POST /api/varlighter/commands/v1/settings`，调杠杆，以及任务接管 `POST /api/jobs/:id/adopt-strategy`；
      - **强平与急停/释放（`force_unwind`）**：人工强平、急停、修改跨策略 L205 保证金配额 `POST /api/risk/l205/quotas`，以及 `POST /api/jobs/:id/release-strategy`、`POST /api/jobs/:id/confirm-not-created`；
-     - **凭据、更新与安全策略（`wallet_credential` / `security_policy`）**：钱包/私钥/RPC 与交易所凭据导入及移除含 `/api/varlighter/live/keys*`、`/api/apyx/{flash-loop,exec}/wallet/rpc`、`/api/mev/setup/rpc`，Variational 会话录入与刷新（`POST /api/monitor/oil/exchanges/variational/session`、`POST /api/monitor/oil/exchanges/variational/session/refresh`、`POST /api/native-spread/var-session/refresh`、`POST /api/asset/variational/session/refresh`），在线更新应用 `POST /api/update/apply`，授权/部署金库，关闭 2FA/重置恢复码，已激活二次校验时的 `/api/security/totp/{setup,confirm}` 与 `/api/security/settings`，以及修改备用告警通道。
+     - **凭据与安全策略（`wallet_credential` / `security_policy`）**：钱包/私钥/RPC 与交易所凭据导入及移除含 `/api/varlighter/live/keys*`、`/api/apyx/{flash-loop,exec}/wallet/rpc`、`/api/mev/setup/rpc`，Variational 会话录入与刷新（`POST /api/monitor/oil/exchanges/variational/session`、`POST /api/monitor/oil/exchanges/variational/session/refresh`、`POST /api/native-spread/var-session/refresh`、`POST /api/asset/variational/session/refresh`），授权/部署金库，关闭 2FA/重置恢复码，已激活二次校验时的 `/api/security/totp/{setup,confirm}` 与 `/api/security/settings`，以及修改备用告警通道。
+     - **系统版本更新与服务重启（`system_update`）** 仅用于 `POST /api/update/apply`。使用 `update` 范围，通过验证后签发专属 Cookie，服务端核对登录会话、浏览器证明、User-Agent、验证策略和因子标记。常规动态码与恢复码的使用不重置授权，重置恢复码或更换验证因子会撤销授权。
    - `POST /api/security/step-up` 接受验证器动态码、恢复码或当前登录密码。`scope` 由前端根据挑战传入，服务端对每个写入路径重新判定。`trade` 与 `standard` 分别用于交易和敏感管理操作，普通令牌各自有效 5 分钟。`risk` 仅用于杠杆及配额，授权 30 分钟。`disable` 和 `regenerate` 仅接受动态码或恢复码，按目标操作分别签发、60 秒到期，放行前同步消费一次，业务失败也须重验。
    - 仅 `trade` 可选 `tradingMode: true`。验证成功时返回独立的会话 Cookie，响应体不提供可复用的交易令牌。`src/security/step-up-scope.ts` 列出可使用交易模式的指令，金库急停和策略配置等操作保持短时校验。`GET /api/security/status` 返回交易模式剩余时间和空闲锁定倒计时。当前浏览器可见且有焦点时，真实按键、点击、触控和滚轮事件每 10 秒最多上报一次。浏览器只在本地存储上报开关，凭证不写入浏览器存储 API。服务端按收到活动的时间计时，延迟、离线或禁止存储可能使锁定提前。
    - `web/src/api.ts` 仅复用对应范围的内存令牌。同范围的非逐次校验共用弹窗，冲突请求在业务派发前明确拒绝，重新操作时沿用各模块原有的请求编号规则。全局弹窗随急停打入主包，验证通过后按原方法、请求体和 `requestId` 最多重放一次。取消、空 `methods`、安全配置异常均不派发业务请求。
@@ -107,6 +115,7 @@
   - `login_throttle(bucket, failures, locked_until, last_failure, updated_at)`
   - `audit_log(seq, ts, session_id_hash, ip, method, path, action, target, summary_redacted, outcome, status_code, prev_hash, entry_hash)`
   - `security_settings(key, value, updated_at)`
+  - `update_grants(session_hash, proof_hash, epoch, issued_at)` 保存更新授权摘要、验证策略与因子标记及签发时间。每个会话一条，最长 24 小时，最多 128 条。
   - `key_rotation_records(id, kind, label, source, created_at, last_rotated_at, cycle_days, last_reminded_at, last_reminded_cycle, note, updated_at)`
 
 ### 2.2 哈希链算法

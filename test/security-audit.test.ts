@@ -1522,6 +1522,110 @@ test('交易模式按会话、浏览器和用途隔离，30 分钟空闲、6 小
   assert.equal(allowed(trade), false, '外部移除 2FA 后不能沿用旧授权，即使仍有密码校验策略');
 });
 
+test('系统更新授权跨正常重启、固定 24 小时、绑定会话和验证因子', async t => {
+  const dir = makeDir();
+  let at = 1_704_000_000_000;
+  const open = () => createSecurityRuntime({ dir, password: PASSWORD_HASH, now: () => at, log() {} });
+  let rt = open();
+  t.after(() => { rt.close(); removeTempDir(dir); });
+  const restart = () => { rt.close(); rt = open(); };
+  const browser = {
+    userAgent: 'fixture-A', updateProof: '', isCurrent: () => true,
+    setProof() { assert.fail('不能签发交易模式'); },
+    setUpdateProof(value: string) { this.updateProof = value; },
+  };
+  const issue = () => rt.stepUp.issue({ sessionId: 'a', ipKey: 'client', password: PASSWORD, scope: 'update', browser });
+  const allowed = (sessionId = 'a', updateProof = browser.updateProof, path = '/api/update/apply') =>
+    rt.stepUp.checkWrite({ method: 'POST', path, sessionId, token: undefined, userAgent: browser.userAgent, updateProof }).ok;
+  rt.stepUp.setRequireWithout2fa(true);
+  const setup = rt.totp.beginSetup('a');
+  await rt.totp.confirmSetup('a', generateTotp(setup.secretBase32, at));
+  const first = await issue();
+  assert.equal(first.expiresAt, at + 86_400_000);
+  assert.equal(rt.stepUp.status('a').sessionStepUpExpiresAt, null);
+  assert.equal(allowed(), true);
+  assert.equal(allowed('b'), false);
+  assert.equal(allowed('a', ''), false);
+  for (const path of ['/api/import', '/api/confirm', '/api/risk/l205/quotas', '/api/security/settings']) {
+    assert.equal(allowed('a', browser.updateProof, path), false, path);
+  }
+  const record = rt.database.db.prepare('SELECT * FROM update_grants').get()!;
+  assert.equal(JSON.stringify(record).includes(browser.updateProof), false);
+  at += 3_600_000;
+  assert.ok((await rt.totp.verify(generateTotp(setup.secretBase32, at))).ok);
+  restart();
+  assert.equal(allowed(), true, '正常使用动态码和重启不应撤销更新验证');
+  at = first.expiresAt - 1;
+  assert.equal(allowed(), true);
+  at++;
+  assert.equal(allowed(), false);
+  await issue();
+  rt.stepUp.revokeSession('a');
+  restart();
+  assert.equal(allowed(), false);
+  await issue();
+  rt.stepUp.setRequireWithout2fa(true);
+  restart();
+  assert.equal(allowed(), false);
+  await issue();
+  await rt.totp.regenerateRecoveryCodes();
+  restart();
+  assert.equal(allowed(), false, '重启时也必须识别恢复码组变化');
+  await issue();
+  rmSync(join(dir, TOTP_FILE));
+  restart();
+  assert.equal(allowed(), false, '恢复时因子缺失，不能在密码校验下继承更新授权');
+  await issue();
+  rt.database.db.exec("CREATE TRIGGER deny_delete BEFORE DELETE ON update_grants BEGIN SELECT RAISE(ABORT, 'fixture'); END");
+  rt.bridge.stepUp!.revokeSession('a');
+  assert.equal(allowed(), false, '撤销落盘失败也须停止使用已有授权');
+});
+
+test('系统更新验证不会因校时、在途撤销或存储失败继续放行', async t => {
+  const dir = makeDir();
+  let at = 1_700_000_000_000, steady = 0;
+  const now = () => at;
+  const db = openSecurityDatabase(dir);
+  t.after(() => { db.close(); removeTempDir(dir); });
+  const step = createStepUpManager({
+    db: db.db, totp: openTotpManager({ dir, now, log() {} }),
+    throttle: createPersistentLoginThrottle(db.db, { now }), now, monotonicNow: () => steady,
+    verifyLoginPassword: async input => input === PASSWORD,
+  });
+  step.setRequireWithout2fa(true);
+  let updateProof = '';
+  const browser = {
+    userAgent: 'fixture', isCurrent: () => true, setProof() { assert.fail(); },
+    setUpdateProof(value: string) { updateProof = value; },
+  };
+  const auth = { sessionId: 'a', ipKey: 'client', scope: 'update' as const, password: PASSWORD, browser };
+  const allowed = () => step.checkWrite({
+    method: 'POST', path: '/api/update/apply', token: undefined, sessionId: 'a', userAgent: browser.userAgent, updateProof,
+  }).ok;
+  await assert.rejects(step.issue({ ...auth, tradingMode: true }), { code: 'trading_mode_unavailable' });
+  for (const revoke of [() => step.revokeSession('a'), () => step.revokeAll()]) {
+    const issuing = step.issue(auth);
+    revoke();
+    await assert.rejects(issuing, { code: 'step_up_revoked' });
+    assert.equal(updateProof, '');
+  }
+  await step.issue(auth);
+  assert.equal(allowed(), true);
+  steady += 86_400_000;
+  at += 86_399_000;
+  assert.equal(allowed(), false);
+  await step.issue(auth);
+  at--;
+  assert.equal(allowed(), false);
+  at++;
+  assert.equal(allowed(), false);
+  updateProof = '';
+  db.db.exec("CREATE TRIGGER reject_grant BEFORE INSERT ON update_grants BEGIN SELECT RAISE(ABORT, 'fixture'); END");
+  await assert.rejects(step.issue(auth), { code: 'update_grant_failed' });
+  assert.equal(updateProof, '');
+  assert.equal(allowed(), false);
+});
+
 test('开始读取验证表单后退出模式或全局撤销，迟到的请求不能重新授权', async t => {
   const dir = makeDir();
   const rt = createSecurityRuntime({ dir, password: PASSWORD_HASH, log() {} });
@@ -1738,7 +1842,7 @@ test('P1-A1 & P1-A2: 新增 Variational 会话/刷新、在线更新、实盘配
     ['/api/monitor/oil/exchanges/variational/session/refresh', 'wallet_credential'],
     ['/api/native-spread/var-session/refresh', 'wallet_credential'],
     ['/api/asset/variational/session/refresh', 'wallet_credential'],
-    ['/api/update/apply', 'wallet_credential'],
+    ['/api/update/apply', 'system_update'],
     ['/api/apyx/flash-loop/config', 'live_start'],
     ['/api/apyx/exec/config', 'live_start'],
     ['/api/trade-requests/v1/write/apyx/exec/config', 'live_start'],
@@ -1823,14 +1927,36 @@ test('P1-A1 & P1-A2: 新增 Variational 会话/刷新、在线更新、实盘配
     }
     assert.equal(updateApplied, 0, '未通过 Step-Up 时不得执行 update.apply');
 
-    // With valid step-up token, POST /api/update/apply reaches handler and succeeds.
+    // 普通凭据授权不能应用更新。更新授权只通过专属 Cookie 回送，不能用于凭据写入。
     now += 30_000;
     const stepUpRes = await postJson('/api/security/step-up', { code: generateTotp(setup.secretBase32, now) });
     assert.equal(stepUpRes.status, 200);
     const { token } = await stepUpRes.json() as { token: string };
-    const applied = await postJson('/api/update/apply', { version: 'v0.330.0' }, { [STEP_UP_HEADER]: token });
+    const challenge = await postJson('/api/update/apply', {}, { [STEP_UP_HEADER]: token });
+    assert.equal(challenge.status, 403);
+    const body = await challenge.json() as { scope: string; category: string; label: string };
+    assert.equal(body.scope, 'update');
+    assert.equal(body.category, 'system_update');
+    assert.equal(body.label, '系统版本更新与服务重启');
+    assert.equal((await postJson('/api/update/check')).status, 200);
+    now += 30_000;
+    const verified = await postJson('/api/security/step-up', { scope: 'update', code: generateTotp(setup.secretBase32, now) });
+    assert.equal(verified.status, 200);
+    const reply = await verified.json() as { token: string; ttlMs: number };
+    assert.equal(reply.token, '');
+    assert.equal(reply.ttlMs, 86_400_000);
+    const proof = verified.headers.get('set-cookie')!;
+    assert.match(proof, /_update=[\w-]{43}; Path=\/api\/update\/apply; HttpOnly; SameSite=Strict; Max-Age=86400$/);
+    const headers = { cookie: cookie + '; ' + proof.split(';')[0] };
+    assert.equal((await postJson('/api/import', {}, headers)).status, 403);
+    assert.equal((await postJson('/api/update/apply', {}, { ...headers, 'user-agent': 'another' })).status, 403);
+    assert.equal(updateApplied, 0);
+    const applied = await postJson('/api/update/apply', { version: 'v0.330.0' }, headers);
     assert.equal(applied.status, 200);
     assert.equal(updateApplied, 1);
+    assert.equal((await postJson('/api/session/logout')).status, 200);
+    assert.equal((await postJson('/api/update/apply', {}, headers)).status, 401);
+    assert.equal(security.database.db.prepare('SELECT COUNT(*) AS n FROM update_grants').get()!.n, 0);
   } finally {
     await closeServer(server);
     security.close();

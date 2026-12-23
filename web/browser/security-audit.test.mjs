@@ -21,6 +21,65 @@ before(async () => { browser = await launchBrowser(); });
 after(() => browser?.close());
 
 for (const size of [viewport, mobile]) {
+  test(`系统更新单独验证、取消、刷新后复用与到期 ${size.width}`, async t => {
+    const dir = mkdtempSync(join(tmpdir(), 'tp-update-auth-'));
+    let at = Date.now();
+    const runtime = createSecurityRuntime({ dir, password: PASSWORD_HASH, now: () => at, log() {} });
+    t.after(() => {
+      runtime.close();
+      rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+    });
+    runtime.stepUp.setRequireWithout2fa(true);
+    const applied = [];
+    const status = () => ({
+      current: { version: 'v1.0.0', packaged: true }, enabled: true, checking: false, available: true,
+      latest: { version: 'v1.1.0' }, job: null, pending: null,
+    });
+    const site = await serve(t, () => ({
+      password: PASSWORD_HASH, security: runtime.bridge,
+      views: { update: { status, check: async () => status(), apply(body) { applied.push(body); return status(); } } },
+    }));
+    const page = await openPage(t, browser, site, size);
+    await page.goto(site.origin + '/#/settings');
+    const dialog = page.locator('.update-dialog');
+    const modal = page.locator('[data-stepup-modal]');
+    const confirm = dialog.getByRole('button', { name: '确认更新到 v1.1.0' });
+    const review = async () => {
+      if (size === mobile) await page.locator('.mobile-menu').click();
+      await page.locator('.update-nav').click();
+      await dialog.getByRole('button', { name: '查看更新' }).click();
+      await dialog.getByRole('heading', { name: '系统版本更新与服务重启' }).waitFor();
+    };
+    await review();
+    await confirm.click();
+    await modal.getByText('系统版本更新与服务重启', { exact: true }).waitFor();
+    await modal.getByText(/有效 24 小时/).waitFor();
+    assert.doesNotMatch(await modal.innerText(), /钱包|5 分钟|交易模式/);
+    assert.equal(await modal.evaluate(el => el.scrollWidth > el.clientWidth + 1 || document.documentElement.scrollWidth > innerWidth), false);
+    if (process.env.TP_STEPUP_SHOT_DIR) {
+      await page.screenshot({ path: join(process.env.TP_STEPUP_SHOT_DIR, 'update-' + size.width + '.png') });
+    }
+    await modal.locator('[data-stepup-modal-cancel]').click();
+    await dialog.getByText(/已取消高危操作二次校验/).waitFor();
+    assert.deepEqual(applied, []);
+    await confirm.click();
+    await modal.locator('[data-stepup-modal-input]').fill(PASSWORD);
+    await modal.locator('[data-stepup-modal-submit]').click();
+    await dialog.getByRole('button', { name: '查看更新' }).waitFor();
+    assert.deepEqual(applied, [{ version: 'v1.1.0' }]);
+    at += 86_400_000 - 1;
+    await page.reload();
+    await review();
+    await confirm.click();
+    await dialog.getByRole('button', { name: '查看更新' }).waitFor();
+    assert.deepEqual(applied, [{ version: 'v1.1.0' }, { version: 'v1.1.0' }]);
+    at++;
+    await dialog.getByRole('button', { name: '查看更新' }).click();
+    await confirm.click();
+    await modal.waitFor();
+    assert.equal(applied.length, 2);
+  });
+
   test(`安全加固 2FA 设置、密钥轮换与操作审计流水双视口验收 ${size.width}`, async t => {
     const now = Date.now();
     const DAY = 86_400_000;

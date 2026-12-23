@@ -341,6 +341,7 @@ export const SecuritySettingsPanel = memo(function SecuritySettingsPanel({ onExp
                 : '凭据、钱包和金库等操作验证后 5 分钟内有效。杠杆和配额单独验证，有效期 30 分钟。关闭两步验证、重置恢复码每次都需验证。'}
             </p>
             {sec.stepUp.active ? <>
+              <p className="muted">系统版本更新与服务重启单独验证，同一浏览器和登录会话内有效 24 小时。</p>
               <p className="muted">交易模式仅限日常交易，最长 6 小时。同一浏览器刷新后仍有效，30 分钟无操作自动锁定。</p>
               {tradeLeft && idleLeft ? <div data-trading-active>
                 <p>交易模式已开启，剩余 {tradeLeft}。继续空闲 {idleLeft} 后锁定。</p>

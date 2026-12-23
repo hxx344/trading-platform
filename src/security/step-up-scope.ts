@@ -1,8 +1,11 @@
 // 仅供已命中高危规则的规范路径分级。浏览器用同一映射选择页内令牌，授权由服务端独立判定。
-export type StepUpScope = 'trade' | 'risk' | 'standard' | 'disable' | 'regenerate';
+export type StepUpScope = 'trade' | 'risk' | 'standard' | 'update' | 'disable' | 'regenerate';
+
+export const UPDATE_LABEL = '系统版本更新与服务重启';
+export const UPDATE_PATH = '/api/update/apply';
 
 export function isStepUpScope(value: unknown): value is StepUpScope {
-  return value === 'trade' || value === 'risk' || value === 'standard' || value === 'disable' || value === 'regenerate';
+  return value === 'trade' || value === 'risk' || value === 'standard' || value === 'update' || value === 'disable' || value === 'regenerate';
 }
 
 export function singleUse(scope: StepUpScope): boolean {
@@ -23,6 +26,7 @@ const trades = new Set([
 ]);
 
 export function stepUpScope(path: string, controlAction?: unknown): StepUpScope {
+  if (path === UPDATE_PATH) return 'update';
   if (path === '/api/crossex/control') {
     return controlAction === 'pause' || controlAction === 'stop' || controlAction === 'resume' || controlAction === 'resume-hedge'
       ? 'trade' : 'standard';

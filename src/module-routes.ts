@@ -10,6 +10,7 @@ export interface StepUpBrowser {
   readonly proof?: string;
   isCurrent(): boolean;
   setProof(value: string): void;
+  setUpdateProof?(value: string, maxAgeSeconds: number): void;
 }
 
 export type ModuleRequest = {

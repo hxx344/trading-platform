@@ -1,5 +1,5 @@
 // 独立安全与审计库（<dataDir>/security-audit.sqlite）：
-// 仅承载持久化登录限速、不可篡改审计哈希链、安全策略开关与脱敏密钥轮换元数据；
+// 仅承载持久化登录限速、不可篡改审计哈希链、安全策略开关、更新授权摘要与脱敏密钥轮换元数据；
 // 绝不存放密码明文、TOTP 密钥、API 密钥或私钥（docs/security-audit.md）。
 import { join } from 'node:path';
 import type { DatabaseSync } from 'node:sqlite';

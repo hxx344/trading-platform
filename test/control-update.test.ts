@@ -9,6 +9,8 @@ import { join } from 'node:path';
 import { test } from 'node:test';
 import { createControl } from '../src/control/main.ts';
 import { createExecutorServer } from '../src/http.ts';
+import { hashPassword, parsePasswordHash } from '../src/login-password.ts';
+import { createSecurityRuntime } from '../src/service/security-wiring.ts';
 import { createReadTokens } from '../src/read-token.ts';
 import { submitImportRequest } from '../src/service/import-channel.ts';
 import { readImportResult } from '../src/service/import-handoff.ts';
@@ -19,7 +21,6 @@ import { createHarness } from './harness.ts';
 
 test('在线更新经执行面授权，控制面校验原请求并沿用 root 助手的交接文件', async t => {
   const h = createHarness();
-  t.after(() => h.dispose());
   const root = join(h.dir, 'releases', 'installed'), handoff = join(h.dir, 'handoff');
   mkdirSync(join(root, 'web', 'dist'), { recursive: true });
   mkdirSync(handoff);
@@ -40,9 +41,11 @@ test('在线更新经执行面授权，控制面校验原请求并沿用 root �
   const readTokens = createReadTokens({ dir: h.dir });
   const system = readTokens.generate({ name: '系统只读测试', scopes: ['system'] });
   const other = readTokens.generate({ name: '范围错误测试', scopes: ['public'] });
+  const password = 'update-control-fixture';
+  const security = createSecurityRuntime({ dir: h.dir, password: parsePasswordHash(await hashPassword(password)), log() {} });
   let submissions = 0;
   const engine = createExecutorServer({ executor: h.ex, browserPort: port, accessToken: 'update-test-login',
-    readTokens,
+    readTokens, security: security.bridge,
     imports: {
       submit: body => { submissions++; return submitImportRequest(legacyDir, body); },
       latest: () => readImportResult(legacyDir),
@@ -54,6 +57,8 @@ test('在线更新经执行面授权，控制面校验原请求并沿用 root �
   t.after(async () => {
     control.close();
     await Promise.all([control.server, engine].map(server => new Promise<void>(resolve => server.close(() => resolve()))));
+    security.close();
+    h.dispose();
   });
   const login = await fetch(base + '/login?token=update-test-login', { redirect: 'manual' });
   const cookie = login.headers.getSetCookie()[0].split(';')[0];
@@ -115,6 +120,14 @@ test('在线更新经执行面授权，控制面校验原请求并沿用 root �
   assert.equal((await post(apply, headers, '{"version":"v0.64.1"}')).status, 409);
   assert.equal(existsSync(file), false);
   const body = '{"version":"v0.65.0"}';
+  security.stepUp.setRequireWithout2fa(true);
+  assert.equal((await post(apply, headers, body)).status, 403);
+  assert.equal(existsSync(file), false, '验证前不能交接更新');
+  const verified = await post('/api/security/step-up', headers, JSON.stringify({ scope: 'update', password }));
+  assert.equal(verified.status, 200);
+  const proof = verified.headers.getSetCookie()[0]!;
+  assert.match(proof, /_update=.*Path=\/api\/update\/apply; HttpOnly; SameSite=Strict/);
+  headers.cookie += '; ' + proof.split(';')[0];
   const accepted = await post(apply, headers, body);
   assert.equal(accepted.status, 200);
   const { pending } = await accepted.json() as { pending: { id: string } };

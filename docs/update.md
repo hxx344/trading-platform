@@ -171,7 +171,9 @@ EQN 与 Var 采集迁移后的回退同样用当前或更新的安装器，例�
 - 助手先删请求文件、再写第一份“进行中”结果。服务记住自己最后写出的请求，请求文件不在、结果还没回答它（结果的 `id` 相同，或写在它之后的 `id` 为空的失败）时，2 分钟内仍按“等待处理”报告，页面不会在这段空档里丢掉盯住的任务（审查第 2 轮 P3）。服务重启后不再记得，只影响这段空档。
 - 就绪标记 `<程序目录>/.update-helper`（`/opt/trading-platform/.update-helper`，root 所有、服务只读）由 `install.sh` 在更新 `.path` 启用并运行后写入，启用失败或所装版本没有更新助手时删掉；服务用 `updateReadyFile()` 从自己所在的 `releases/<包>/` 往上找到它，页面据此显示“待启用”。标记不放交接目录：那里服务账户可写，root 按路径写入会跟随服务放的符号链接（审查 P0）。
 
-**HTTP（`src/http.ts`）**：`GET /api/update` 读状态，`POST /api/update/check`（空对象）手动检查，`POST /api/update/apply`（`{ version }`）确认更新；与其他接口一样要登录会话，POST 要 `x-pa-executor` 头；服务没接更新时三者 404。
+**HTTP（`src/http.ts`）**：`GET /api/update` 读状态，`POST /api/update/check`（空对象）手动检查，`POST /api/update/apply`（`{ version }`）确认更新。与其他接口一样要登录会话，POST 要 `x-pa-executor` 头。服务没接更新时三者 404。
+
+启用二次校验时，仅确认更新需要「系统版本更新与服务重启」验证。同一浏览器的同一登录会话内有效期为 24 小时，刷新、正常重启后仍有效。每次更新仍需确认目标版本。校验失败或取消不交接给更新助手。详见[授权范围、失效条件与回滚](security-audit.md#系统版本更新与服务重启2026-12-24r3)。
 
 **root 助手（`src/service/update-helper.ts`，`trading-platform-update.service` 启动）**
 

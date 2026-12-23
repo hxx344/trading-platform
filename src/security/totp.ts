@@ -2,7 +2,7 @@
 // - 零外部依赖，纯 node:crypto（HMAC-SHA1，30 秒步长，±1 步容差，单调时间步防同码重放）；
 // - 8 个一次性恢复码以 scrypt 哈希存储，消费即持久化核销；
 // - 独立 0o600 文件 <dataDir>/totp.json，严格遵守 L207：每次读写/校验前核对磁盘身份、权限与符号链接，外部删档立即失效。
-import { createHmac, randomBytes, scrypt, timingSafeEqual } from 'node:crypto';
+import { createHash, createHmac, randomBytes, scrypt, timingSafeEqual } from 'node:crypto';
 import { closeSync, constants, fstatSync, fsyncSync, lstatSync, openSync, readSync, renameSync, rmSync, writeSync } from 'node:fs';
 import { join } from 'node:path';
 import { ContractError } from '../contracts.ts';
@@ -324,6 +324,8 @@ export interface TotpManagerOptions {
 export interface TotpManager {
   /** 只随验证因子、恢复码集或外部文件变化，正常消费动态码不影响既有会话。 */
   authorizationRevision(): number;
+  /** 仅供服务端跨重启核对绑定，正常使用验证码不改变标记。 */
+  authorizationEpoch(): string | null;
   status(sessionId?: string): TotpStatusView;
   isEnabled(): boolean;
   loadError(): string | null;
@@ -531,6 +533,14 @@ export function openTotpManager({
     authorizationRevision() {
       syncFromDisk();
       return revision;
+    },
+    authorizationEpoch() {
+      syncFromDisk();
+      if (loadError) return null;
+      if (!stored?.enabled) return 'disabled';
+      return createHash('sha256').update(JSON.stringify([
+        stored.enabledAt, stored.secretBase32, stored.recoveryCodes.map(({ id, hash }) => [id, hash]),
+      ])).digest('hex');
     },
     status(sessionId?: string): TotpStatusView {
       syncFromDisk();

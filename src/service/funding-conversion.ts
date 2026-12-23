@@ -2,7 +2,7 @@
 // before retiring the source table. No full-history arrays or re-creation of unrelated metadata.
 import type { DatabaseSync } from 'node:sqlite';
 import {
-  LEG_BLOCK_FIELDS, LEG_BLOCK_SCHEMA, LEG_FIELDS, LEG_ROW_SCHEMA, legBlock, legFloor, legValues,
+  LEG_BLOCK_FIELDS, LEG_BLOCK_SCHEMA, LEG_FIELDS, LEG_ROW_SCHEMA, legBlock, legFloor, legValues, validateLegFloor,
   type LegBlock, type LegValues,
 } from '../funding-arb/sample-blocks.ts';
 import {
@@ -101,6 +101,7 @@ export function convertFunding(db: DatabaseSync, kind: Kind, pack: boolean) {
   const expected = fields.split(',');
   if (columns.length !== expected.length || expected.some(name => !columns.includes(name))) throw Error('无法识别历史表结构');
   validateRelations(db, settlements);
+  if (packed && !settlements) validateLegFloor(db);
   if (packed === pack) {
     let count = 0;
     for (const _ of history(db, kind, kind, packed)) count++;

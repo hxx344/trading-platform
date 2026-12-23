@@ -118,12 +118,40 @@ test('裁剪水位损坏拒绝读取和解包，修复后源块仍保留两行',
   damaged.close();
   assert.throws(() => run('--unpack'), /水位/);
   const fix = new DatabaseSync(file);
-  fix.exec('UPDATE leg_history_floor SET cutoff=cutoff-1');
+  fix.exec("UPDATE leg_history_floor SET cutoff=cutoff-1; ALTER TABLE leg_history_floor ADD COLUMN state TEXT; UPDATE leg_history_floor SET state='keep'");
   fix.close();
+  assert.throws(() => run('--unpack'), /水位表结构/);
+  const extension = new DatabaseSync(file);
+  assert.equal(extension.prepare('SELECT state FROM leg_history_floor').get()!.state, 'keep');
+  extension.exec('ALTER TABLE leg_history_floor DROP COLUMN state');
+  extension.close();
   run('--unpack');
   const check = new DatabaseSync(file);
   assert.deepEqual(check.prepare('SELECT bucket_at FROM leg_funding_samples ORDER BY bucket_at').all().map(r => r.bucket_at), [BASE, BASE + 900000]);
   check.close();
+});
+
+test('块尾时间损坏时拒绝裁剪并保留水位，清理积压分批验证回收', () => {
+  const db = new DatabaseSync(':memory:');
+  try {
+    db.exec(LEG_BLOCK_SCHEMA);
+    const blocks = legBlocks(db);
+    for (const at of [BASE, BASE + 900000, BASE + DAY]) {
+      blocks.insert('A', 'bybit', at, 0.01, 0, 1, null, null, null, 5, 1, at, 2, 3, at);
+    }
+    blocks.seal();
+    db.exec('UPDATE leg_funding_samples SET last_at=first_at WHERE sealed=1');
+    assert.throws(() => blocks.prune(BASE + 900000), /压缩块/);
+    const count = () => db.prepare('SELECT count(*) AS n FROM leg_funding_samples').get()!.n;
+    assert.equal(count(), 2);
+    assert.equal(db.prepare('SELECT cutoff FROM leg_history_floor').get()!.cutoff, 0);
+    db.exec('UPDATE leg_funding_samples SET last_at=first_at+900000 WHERE sealed=1');
+    for (let i = 0; i < 40; i++) blocks.insert('B'+i, 'bybit', BASE, 0, 0, 1, null, null, null, 5, 1, BASE, 2, 3, BASE);
+    blocks.prune(BASE + 900000);
+    assert.equal(count(), 10);
+    blocks.seal();
+    assert.equal(count(), 2);
+  } finally { db.close(); }
 });
 
 test('坏块不能解包，未知列不丢失，转换失败保留原表', t => {

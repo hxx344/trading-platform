@@ -6,11 +6,18 @@ const DAY = 86_400_000;
 const LIMIT = 96;
 const floorCheck = (cutoff: number) => crc32(`funding-floor-v1/${cutoff}`);
 export function legFloor(db: DatabaseSync) {
-  const row = db.prepare('SELECT cutoff,checksum FROM leg_history_floor WHERE id=1').get();
-  if (!row || typeof row.cutoff !== 'number' || !Number.isSafeInteger(row.cutoff) || row.checksum !== floorCheck(row.cutoff)) {
+  const [row, extra] = db.prepare('SELECT id,cutoff,checksum FROM leg_history_floor LIMIT 2').all();
+  if (!row || extra || row.id !== 1 || typeof row.cutoff !== 'number' || !Number.isSafeInteger(row.cutoff)
+      || row.cutoff < 0 || row.checksum !== floorCheck(row.cutoff)) {
     throw Error('资金费历史裁剪水位无效');
   }
   return row.cutoff;
+}
+export function validateLegFloor(db: DatabaseSync) {
+  const columns = db.prepare('PRAGMA table_xinfo(leg_history_floor)').all();
+  if (columns.map(r => r.name).join(',') !== 'id,cutoff,checksum' || columns.some(r => r.type !== 'INTEGER' || r.hidden !== 0)
+      || columns[0]!.pk !== 1 || columns[1]!.pk !== 0 || columns[2]!.pk !== 0) throw Error('裁剪水位表结构无效');
+  return legFloor(db);
 }
 export const LEG_FIELDS = 'asset_key,venue,bucket_at,ann_rate,rate,interval_h,spread_bps,spread_1k_bps,spread_100k_bps,taker_fee_bps,contract_id,observed_at,bid,ask,book_at';
 export const LEG_BLOCK_FIELDS = 'asset_key,venue,first_at,last_at,sealed,block_v1';
@@ -68,8 +75,20 @@ export function legBlocks(db: DatabaseSync) {
   group.setReturnArrays(true);
   const remove = db.prepare(`DELETE FROM leg_funding_samples WHERE asset_key=? AND venue=?
     AND first_at BETWEEN ? AND ? AND first_at=last_at AND sealed=0`);
-  const expire = db.prepare('DELETE FROM leg_funding_samples WHERE last_at<?');
-  legFloor(db);
+  validateLegFloor(db);
+  const pending = db.prepare('SELECT 1 FROM leg_funding_samples WHERE last_at<? LIMIT 1');
+  const expired = db.prepare(`SELECT ${LEG_BLOCK_FIELDS} FROM leg_funding_samples WHERE last_at<? ORDER BY last_at LIMIT 32`);
+  expired.setReturnArrays(true);
+  const expire = db.prepare('DELETE FROM leg_funding_samples WHERE asset_key=? AND venue=? AND first_at=?');
+  function reclaim(cutoff: number) {
+    const candidates: unknown[] = expired.all(cutoff);
+    for (const candidate of candidates) {
+      const block = candidate as LegBlock;
+      // last_at is an index hint, never sufficient evidence to discard an entire block.
+      const rows = legValues(block);
+      if (rows.at(-1)![0] >= cutoff || expire.run(block[0], block[1], block[2]).changes !== 1) throw Error('历史块裁剪冲突');
+    }
+  }
   const trim = db.prepare('UPDATE leg_history_floor SET cutoff=?,checksum=? WHERE id=1');
   const high = db.prepare('SELECT MAX(last_at) AS t FROM leg_funding_samples');
   function atomic(work: () => void) {
@@ -85,6 +104,10 @@ export function legBlocks(db: DatabaseSync) {
     },
     // Only seal complete historical windows. A partial index keeps idle checks independent of archive size.
     seal() {
+      if (pending.get(legFloor(db))) {
+        atomic(() => reclaim(legFloor(db)));
+        return;
+      }
       const max = Number(high.get()!.t);
       if (!max || !oldest.get(max - DAY)) return;
       atomic(() => {
@@ -105,7 +128,7 @@ export function legBlocks(db: DatabaseSync) {
     prune(cutoff: number) {
       atomic(() => {
         if (cutoff <= legFloor(db)) return;
-        expire.run(cutoff);
+        reclaim(cutoff);
         // Hide only the expired prefix. Reclaim the block once the last bucket expires.
         trim.run(cutoff, floorCheck(cutoff));
       });

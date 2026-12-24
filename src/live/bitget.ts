@@ -102,13 +102,14 @@ export interface BitgetRestOptions {
 
 /** 已签名的 REST 调用，带服务器时钟校对。写请求才传 beforeSend：它在 fetch 前同步执行，抛错即证明没有发出。 */
 function createBitgetRest({ market, fetchImpl, now, monotonic, timeoutMs }: BitgetRestOptions) {
-  let offset = 0, synced: { at: number; mono: number } | null = null;
+  let offset = 0, synced: { at: number; mono: number; minOffset: number; maxOffset: number } | null = null;
   async function syncClock(signal: AbortSignal): Promise<void> {
     const before = now(), server = await market.serverTime(signal), after = now(), afterMono = monotonic();
     if (after < before || after - before > CLOCK_ROUND_TRIP_MS) throw new ShapeError('时钟校对的读取耗时过长');
     const next = Math.round(server - (before + after) / 2);
     if (!Number.isSafeInteger(next) || Math.abs(next) > MAX_CLOCK_OFFSET_MS) throw new ShapeError(`本机时钟与 Bitget 相差约 ${Math.round(next / 1000)} 秒，超过上限`);
-    offset = next; synced = { at: after, mono: afterMono };
+    offset = next;
+    synced = { at: after, mono: afterMono, minOffset: server - after, maxOffset: server - before };
   }
   /** 从未校对、超过 10 分钟，或本机时钟相对单调时钟被拨动过，都要重新校对。 */
   const stale = (): boolean => {
@@ -143,7 +144,13 @@ function createBitgetRest({ market, fetchImpl, now, monotonic, timeoutMs }: Bitg
     if (classify(reply) === 'timestamp') synced = null;
     return reply;
   }
-  return { signed, serverNow: () => stale() ? null : now() + offset };
+  // 校时的服务端采样发生在本地发出和收到之间。按实际往返约束每次读取的交易所时间。
+  function serverWindow(start: number) {
+    const end = now();
+    if (!synced || stale() || end < start) return null;
+    return { earliest: Math.max(start, synced.at) + synced.minOffset, latest: end + synced.maxOffset };
+  }
+  return { signed, serverWindow };
 }
 
 export interface BitgetSignedGetOptions { market?: BitgetMarket; fetchImpl?: FetchLike; now?: () => number; monotonic?: () => number; timeoutMs?: number }
@@ -309,13 +316,26 @@ export function createBitgetConnector(options: BitgetConnectorOptions): VenueCon
     }
   }
 
+  // 同一连接器只服务当前绑定。校时误差内的旧空回报也不能覆盖刚看到的持仓。
+  let lastNonEmpty: { userId: string; version: number; through: number } | undefined;
   async function utaPositionRows(key: BitgetKey, signal: AbortSignal, portfolioBinding?: AccountBinding) {
+    const positionStart = now();
     const { data, requestTime } = await readReply(key, UTA.positions, { category: BITGET_PRODUCT_TYPE }, signal);
     // 空对象本身不能证明空仓。仅原生全账户视图允许用后读的同户资产独立核实。
     if (!portfolioBinding || !isRecord(data)) return utaPositions(data);
     const keys = Object.keys(data);
     const emptyShape = keys.length === 0 || (keys.length === 1 && keys[0] === 'list' && data.list === null);
-    if (!emptyShape) return utaPositions(data);
+    const positionWindow = rest.serverWindow(positionStart);
+    if (!emptyShape) {
+      const rows = utaPositions(data);
+      if (rows.length > 0 && positionWindow) {
+        lastNonEmpty = { userId: key.userId, version: key.credentialVersion, through: positionWindow.latest };
+      }
+      return rows;
+    }
+    if (!positionWindow || requestTime === null || requestTime < positionWindow.earliest || requestTime > positionWindow.latest) {
+      throw new ShapeError('持仓列表缺失，持仓回报时间无法确认');
+    }
     const checkBinding = () => {
       const current = credentialsOf(portfolioBinding, false);
       if (!current.uta || current.apiKey !== key.apiKey || current.apiSecret !== key.apiSecret
@@ -324,14 +344,16 @@ export function createBitgetConnector(options: BitgetConnectorOptions): VenueCon
       }
     };
     checkBinding();
-    const start = rest.serverNow();
+    const start = now();
     const reply = await readReply(key, UTA.assets, {}, signal);
     checkBinding();
-    const end = rest.serverNow();
-    // 校时误差最多为一次校时往返的一半。不能用缓存或过期资产覆盖已见持仓。
-    if (start === null || end === null || end < start || requestTime === null || reply.requestTime === null || reply.requestTime < requestTime
-      || reply.requestTime < start - CLOCK_ROUND_TRIP_MS / 2 || reply.requestTime > end + CLOCK_ROUND_TRIP_MS / 2) {
+    const assetWindow = rest.serverWindow(start);
+    if (!assetWindow || reply.requestTime === null || reply.requestTime < requestTime
+      || reply.requestTime < assetWindow.earliest || reply.requestTime > assetWindow.latest) {
       throw new ShapeError('持仓列表缺失，空仓复核的资产时间无法确认');
+    }
+    if (lastNonEmpty?.userId === key.userId && lastNonEmpty.version === key.credentialVersion && requestTime <= lastNonEmpty.through) {
+      throw new ShapeError('空仓回报时间未晚于已见持仓，等待重新读取');
     }
     const assets = record(reply.data, '统一账户资产');
     // 只核实零值，不将 USD 保证金与 USDT 权益混算，也不截断极小非零值。

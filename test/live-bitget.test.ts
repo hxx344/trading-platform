@@ -754,6 +754,33 @@ test('Bitget UTA 空仓补读前后换绑都拒绝采信，不向已换绑账户
   }
 });
 
+test('Bitget UTA 空仓复核拒绝两份同时过期的回报，也不能在校时误差内覆盖较新的实仓', async () => {
+  for (const roundTrip of [0, 200]) {
+    const { venue, connector } = utaSetup();
+    // 模拟对称延迟，使交易所时钟位于校时区间中心。
+    venue.queue('/api/v2/public/time', () => {
+      venue.clock += roundTrip;
+      return venue.ok({ serverTime: String(venue.clock - roundTrip / 2) });
+    });
+    venue.queue(utaPositionPath, () => venue.ok({ list: [{ ...utaContract, marginCoin: 'USDT', holdMode: 'one_way_mode',
+      marginMode: 'crossed', posSide: 'short', total: '0.2', markPrice: '3020' }] }));
+    const positions = () => connector.nativePositions!(binding(), send());
+    assert.equal((await positions()).positions.length, 1);
+    const seenAt = venue.clock;
+    venue.clock += roundTrip ? 10 : 500;
+    const at = (data: Row, requestTime: number) => json({ code: '00000', data, requestTime });
+    venue.queue(utaPositionPath, () => at({}, seenAt - (roundTrip ? 20 : 1500)));
+    venue.queue(utaAssetPath, () => at(flatAssets, seenAt - (roundTrip ? 10 : 500)));
+    await assert.rejects(positions(), kind('read-failed', /时间|早于/));
+    assert.equal(venue.count(utaAssetPath), roundTrip ? 1 : 0);
+    venue.clock += 15_000;
+    venue.queue(utaPositionPath, () => venue.ok({ list: null }));
+    venue.replies.delete(utaAssetPath);
+    venue.queue(utaAssetPath, () => venue.ok(flatAssets));
+    assert.deepEqual((await positions()).positions, []);
+  }
+});
+
 test('Bitget UTA 执行快照、指定标的和 V2 经典账户仍拒绝缺失持仓列表', async () => {
   const { venue, connector } = utaSetup();
   venue.queue('/api/v3/account/settings', () => venue.ok(utaSettings));
@@ -784,6 +811,17 @@ test('Bitget UTA 原生持仓异常保留实仓与时间，复核空仓后总览
     const original = portfolio.accountsSnapshot().accounts[0]!.positions;
     assert.equal(original.data?.[0]?.quantity, '0.2');
     assert.equal(venue.count(utaAssetPath), 1);
+    venue.clock += 500;
+    venue.queue(utaAssetPath, () => venue.ok(flatAssets));
+    venue.queue(utaPositionPath, () => json({ code: '00000', data: {}, requestTime: venue.clock - 2000 }));
+    venue.queue(utaAssetPath, () => json({ code: '00000', data: flatAssets, requestTime: venue.clock - 1000 }));
+    await portfolio.refresh();
+    const stale = portfolio.accountsSnapshot().accounts[0]!.positions;
+    assert.match(stale.error ?? '', /时间/);
+    assert.equal(stale.receivedAt, original.receivedAt);
+    assert.deepEqual(stale.data, original.data);
+    assert.equal(venue.count(utaAssetPath), 2, '持仓回报本身已过期，无需补读资产');
+    venue.replies.delete(utaAssetPath);
     venue.clock += 15_000;
     venue.queue(utaAssetPath, () => venue.ok(flatAssets));
     venue.queue(utaPositionPath, () => venue.ok({ list: null }));

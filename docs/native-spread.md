@@ -239,6 +239,12 @@ Var 仅在备用规格的询价回显、数量、价格和数量限制均通过�
 - 测试：`test/live-hyperliquid.test.ts`（替身 `/info` 与 `/exchange`，覆盖下单各应答分类、未送达、查单核对、撤单、授权核对与账户文件；账户文件 3 项依赖 POSIX 权限位，Windows 跳过，只在 CI 执行）、`test/native-spread-hyperliquid.test.ts`（合约映射、详情、资金费、账户接口鉴权）、`web/test/native-hyperliquid.test.mjs`、`web/test/native-spread-form.test.mjs`。
 - 浏览器（`node scripts/dev-var-screener.ts --port 4735` 替身，1280 与 390 宽度）：账户卡片展开、格式不合提示、授权被拒提示、保存成功后场所由「未绑定」变为可选且已绑定账户数加一、到期前提醒、移除确认框与移除后恢复未配置；`#/native-spread/BTCUSDT/binance/hyperliquid` 与 `#/native-spread/ETHUSDT/hyperliquid/variational` 直开能带入两腿；两个宽度下整页无横向溢出，控制台只有替身未提供的 `/api/update`、`/api/host`、`/api/read-token` 404。替身筛选数据里没有 Hyperliquid 外所费率行，筛选页到 Hyperliquid 的跳转方向由 `web/test/native-spread-form.test.mjs` 覆盖。
 
+## Bitget 统一账户空仓复核（R3，回滚 v0.379.1）
+
+- 原生跨所与总览遇到 Bitget UTA [当前仓位](https://www.bitget.com/zh-CN/docs/catalog/trading/position-management) 成功返回空对象或仅含 `list: null` 的对象时，向同一账户补查一次[账户资产](https://www.bitget.com/legacy-docs/uta/account/Get-Account)。只有新回报明确给出零持仓价值、零初始和维持保证金，且浮动盈亏无反证时才显示空仓。正常列表不增加请求，权益仍按 USDT 展示，缺失的保证金比例不补零。
+- 改动限于 `src/live/bitget.ts` 原生全账户查询和 `test/live-bitget.test.ts`。复核沿用同一次读取的取消信号和起始时间。此快照还供手动标记清理、海力士关联持仓和风险汇总使用，故缺少证据、出现矛盾、绑定变化或请求失败时继续报错，保留旧持仓及原时间。
+- 经典账户、指定标的查询、交易前核仓、四腿策略与委托恢复仍按原格式严格读取。未更改交易权限、锁、下单、存储或配置。需回滚时停新增并核清在途任务后退回 v0.379.1，空对象将恢复报错。
+
 ## Bitget 统一账户支持（R3，回滚 v0.376.0）
 
 - 交易账户页核实并保存时自动识别经典或统一账户（UTA），显示核实的账户类型。保持 USDT 合约单向、全仓和现有可交易合约范围。

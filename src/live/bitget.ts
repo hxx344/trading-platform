@@ -12,7 +12,7 @@ import { UTA, UTA_CLIENT_ID, UTA_REJECTED, checkUtaSettings, utaActiveOrders, ut
 import { BITGET_HOST, BITGET_PRODUCT_TYPE, bitgetHeaders, bitgetQuery, type BitgetCredentials } from './bitget-signing.ts';
 import { isDedicatedCommodityBase, isNativeSymbol, verifiedEquityBase, verifiedEquityUnderlyingOf } from './native-symbols.ts';
 import { PreflightError } from './permissions.ts';
-import { ShapeError, checkedOrderId, createPageCursorGuard, describe, firstTimestamp, identifier, isBitgetWriteRefusal, list, millis, optionalCash, optionalMillis, optionalPositiveCash, record } from './values.ts';
+import { ShapeError, cashAmount, checkedOrderId, createPageCursorGuard, describe, firstTimestamp, identifier, isBitgetWriteRefusal, list, millis, optionalCash, optionalMillis, optionalPositiveCash, record } from './values.ts';
 
 /** Bitget 只受理 ACCESS-TIMESTAMP 在服务器时间 30 秒内的请求（官方签名说明；过期答 40008）。 */
 const TIMESTAMP_WINDOW_MS = 30_000;
@@ -143,7 +143,7 @@ function createBitgetRest({ market, fetchImpl, now, monotonic, timeoutMs }: Bitg
     if (classify(reply) === 'timestamp') synced = null;
     return reply;
   }
-  return { signed };
+  return { signed, serverNow: () => stale() ? null : now() + offset };
 }
 
 export interface BitgetSignedGetOptions { market?: BitgetMarket; fetchImpl?: FetchLike; now?: () => number; monotonic?: () => number; timeoutMs?: number }
@@ -199,15 +199,17 @@ export function createBitgetConnector(options: BitgetConnectorOptions): VenueCon
     if (outcome === 'denied') denial = { apiKey: key.apiKey, credentialVersion: key.credentialVersion, at: now() };
     return { reply, outcome };
   }
-  /**
-   * 已签名读取：成功给 data；allowNotFound 时明确查无错误码给 NOT_FOUND；其余都是读取失败。成功应答里 data 为空不是查无，
-   * 由调用方按应答无法使用处理（L039）。
-   */
-  async function read(key: BitgetKey, path: string, params: Record<string, string>, signal: AbortSignal, allowNotFound = false): Promise<unknown> {
+  // 仅查单允许明确的查无错误码，成功应答里 data 为空不是查无（L039）。
+  async function readReply(key: BitgetKey, path: string, params: Record<string, string>, signal: AbortSignal, allowNotFound = false): Promise<BitgetReply> {
     const { reply, outcome } = await call(key, 'GET', path, params, signal);
-    if (outcome === 'ok') return reply.data;
-    if (outcome === 'not-found' && allowNotFound && (!key.uta || (reply.code === '25204' && isBitgetWriteRefusal(reply.raw)))) return NOT_FOUND;
+    if (outcome === 'ok') return reply;
+    if (outcome === 'not-found' && allowNotFound && (!key.uta || (reply.code === '25204' && isBitgetWriteRefusal(reply.raw)))) {
+      return { ...reply, data: NOT_FOUND };
+    }
     throw new VenueError('read-failed', `Bitget 读取失败（${failureText(reply)}）`);
+  }
+  async function read(key: BitgetKey, path: string, params: Record<string, string>, signal: AbortSignal, allowNotFound = false): Promise<unknown> {
+    return (await readReply(key, path, params, signal, allowNotFound)).data;
   }
   /** 发送前最后一刻再核对一次凭据文件（L207），再交给执行器的守卫。 */
   const guard = (binding: AccountBinding, key: BitgetKey, beforeSend: () => void) => (): void => {
@@ -307,9 +309,44 @@ export function createBitgetConnector(options: BitgetConnectorOptions): VenueCon
     }
   }
 
+  async function utaPositionRows(key: BitgetKey, signal: AbortSignal, portfolioBinding?: AccountBinding) {
+    const { data, requestTime } = await readReply(key, UTA.positions, { category: BITGET_PRODUCT_TYPE }, signal);
+    // 空对象本身不能证明空仓。仅原生全账户视图允许用后读的同户资产独立核实。
+    if (!portfolioBinding || !isRecord(data)) return utaPositions(data);
+    const keys = Object.keys(data);
+    const emptyShape = keys.length === 0 || (keys.length === 1 && keys[0] === 'list' && data.list === null);
+    if (!emptyShape) return utaPositions(data);
+    const checkBinding = () => {
+      const current = credentialsOf(portfolioBinding, false);
+      if (!current.uta || current.apiKey !== key.apiKey || current.apiSecret !== key.apiSecret
+        || current.passphrase !== key.passphrase || deniedFor(key) || signal.aborted) {
+        throw new VenueError('read-failed', 'Bitget 空仓复核中止，账户已更换、不可用或请求已取消');
+      }
+    };
+    checkBinding();
+    const start = rest.serverNow();
+    const reply = await readReply(key, UTA.assets, {}, signal);
+    checkBinding();
+    const end = rest.serverNow();
+    // 校时误差最多为一次校时往返的一半。不能用缓存或过期资产覆盖已见持仓。
+    if (start === null || end === null || end < start || requestTime === null || reply.requestTime === null || reply.requestTime < requestTime
+      || reply.requestTime < start - CLOCK_ROUND_TRIP_MS / 2 || reply.requestTime > end + CLOCK_ROUND_TRIP_MS / 2) {
+      throw new ShapeError('持仓列表缺失，空仓复核的资产时间无法确认');
+    }
+    const assets = record(reply.data, '统一账户资产');
+    // 只核实零值，不将 USD 保证金与 USDT 权益混算，也不截断极小非零值。
+    const extra = ['usdtUnrealisedPnl', 'btcUnrealizedPnl', 'positionMgnRatio'].filter(field => Object.hasOwn(assets, field));
+    for (const field of ['positionValue', 'imr', 'mmr', 'unrealisedPnl', ...extra]) {
+      if (!isZero(cashAmount(assets[field], `空仓复核 ${field}`))) {
+        throw new ShapeError(`持仓列表缺失，统一账户 ${field} 非零，无法确认空仓`);
+      }
+    }
+    return [];
+  }
+
   /** 全部 USDT 保证金持仓（该接口不分页，一次给全）。 */
-  async function allPositions(key: BitgetKey, signal: AbortSignal): Promise<PositionLine[]> {
-    const rows = key.uta ? utaPositions(await read(key, UTA.positions, { category: BITGET_PRODUCT_TYPE }, signal))
+  async function allPositions(key: BitgetKey, signal: AbortSignal, portfolioBinding?: AccountBinding): Promise<PositionLine[]> {
+    const rows = key.uta ? await utaPositionRows(key, signal, portfolioBinding)
       : list(await read(key, '/api/v2/mix/position/all-position', { productType: BITGET_PRODUCT_TYPE, marginCoin: 'USDT' }, signal), '持仓列表', 2_000);
     return rows.map(item => {
       const row = record(item, '持仓');
@@ -551,7 +588,7 @@ export function createBitgetConnector(options: BitgetConnectorOptions): VenueCon
         if (symbols.length === 0 || symbols.some(symbol => !isNativeSymbol(symbol))) throw new VenueError('read-failed', '原生持仓的合约无效');
         wanted = new Set(symbols);
       }
-      const [lines, catalog] = await Promise.all([allPositions(key, signal), market.catalog(signal)]);
+      const [lines, catalog] = await Promise.all([allPositions(key, signal, symbols === undefined ? binding : undefined), market.catalog(signal)]);
       const positions: NativePositionRow[] = [], seen = new Set<string>();
       for (const line of lines) {
         if (isZero(line.quantity)) continue;

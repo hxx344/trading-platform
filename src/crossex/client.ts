@@ -6,6 +6,7 @@ import { exchange, isRecord, type HttpReply } from '../live/http.ts';
 import Decimal from '../vendor/decimal.mjs';
 import { gateAuthHeaders } from '../vendor/gate.mjs';
 import { validateCredentials } from './credentials.ts';
+import { historyRowKey } from './history.ts';
 import { parseTiers } from './market.ts';
 import { openPrivate, subscribePrivate, type PrivateSocket } from './private-stream.ts';
 import { executionPrices } from './maker-market.ts';
@@ -489,15 +490,17 @@ function parseTrade(row: Row, venue: Venue, sym?: string): Trade {
 }
 
 function readRows<T extends Order | Trade>(rawRows: readonly Row[], uid: string | undefined,
-  parse: (row: Row, venue: Venue, sym?: string) => T, allowed?: ReadonlySet<string>): T[] {
+  parse: (row: Row, venue: Venue, sym?: string) => T, allowed?: ReadonlySet<string>,
+  keyOf: (row: T) => string = row => row.id): T[] {
   const records: T[] = [];
   const seen = new Set<string>();
   for (const row of rawRows) {
     const info = contractInfo(row, uid, allowed);
     if (!info) continue;
     const record = parse(row, info.venue, info.symbol);
-    check(!seen.has(record.id));
-    seen.add(record.id);
+    const key = keyOf(record);
+    check(!seen.has(key));
+    seen.add(key);
     records.push(record);
   }
   return records.sort((a, b) => b.at - a.at);
@@ -578,7 +581,7 @@ const truncatedOpenOrders = new WeakSet<readonly unknown[]>();
 const truncatedPositions = new WeakSet<readonly unknown[]>();
 export const completeOpenOrderList = (orders: readonly Order[]) => completeOpenOrderLists.has(orders);
 const makerBases = new WeakMap<Account, {
-  singleUsdt: boolean; assetIssue?: AssetIssue; positions: PositionIds;
+  auditMaker: boolean; singleUsdt: boolean; assetIssue?: AssetIssue; positions: PositionIds;
   assets: Map<string, AssetEvidence>;
   equityLimit: string; maintenanceFloor: string;
   positionUpdates: Partial<Record<LegacyVenue, number>>;
@@ -1175,7 +1178,7 @@ function completeAccount(result: Account, account: Row, user: string, initial: s
     }
   }
   const assets = inspectAccountAssets(account, user, result.equity, initial, maintenance, auditMaker ? result : undefined);
-  makerBases.set(result, { ...assets, positions: identities, positionUpdates, positionsBySymbol: identitiesBySymbol });
+  makerBases.set(result, { ...assets, auditMaker, positions: identities, positionUpdates, positionsBySymbol: identitiesBySymbol });
   if (terminal) throw new TerminalOpenOrdersError(user, result.openOrders, result);
   return result;
 }
@@ -2114,9 +2117,12 @@ export function createClient(credentials: Credentials, fetchImpl: typeof fetch =
       ]) as [{ data: unknown; headers: Headers }, { data: unknown; headers: Headers }];
       const rawOrders = rows(orderReply.data, HISTORY_LIMIT);
       const rawTrades = rows(tradeReply.data, HISTORY_LIMIT);
+      // Only a display read may accept independently numbered contracts.
+      // Preserve the stricter checks for pending-order evidence and open lists.
+      const displayKey = watch ? undefined : historyRowKey;
       const result = {
-        orders: readRows(rawOrders, uid, parseOrder, trackedSet),
-        trades: readRows(rawTrades, uid, parseTrade, trackedSet),
+        orders: readRows(rawOrders, uid, parseOrder, trackedSet, displayKey),
+        trades: readRows(rawTrades, uid, parseTrade, trackedSet, displayKey),
         ordersTruncated: isTruncated(rawOrders.length, orderReply.headers, HISTORY_LIMIT),
         tradesTruncated: isTruncated(rawTrades.length, tradeReply.headers, HISTORY_LIMIT),
       };

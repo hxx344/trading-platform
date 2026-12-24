@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { analyzeCrossExHistory, combineFeeSummaries } from '../src/crossex/history.ts';
+import { analyzeCrossExHistory, combineFeeSummaries, historyRowKey } from '../src/crossex/history.ts';
 import { historyRepairBatches } from '../src/crossex/history-repairs.ts';
 import type { Order, Trade, Venue } from '../src/crossex/types.ts';
 
@@ -126,8 +126,8 @@ test('无订单号的同名逐笔按合约归属，其他合约的多单回退�
       assert.equal(result.summary.allFees.complete, true);
     }
     const scoped = analyzeCrossExHistory([{ ...a, fee: undefined }, { ...b, symbol: ewy.symbol, fee: undefined }], fills);
-    assert.equal(scoped.orderFees.get(a.id)?.byCoin.USDT, '0.01');
-    assert.equal(scoped.orderFees.get(b.id)?.byCoin.USDT, '0.03');
+    assert.equal(scoped.orderFees.get(historyRowKey(a))?.byCoin.USDT, '0.01');
+    assert.equal(scoped.orderFees.get(historyRowKey({ ...b, symbol: ewy.symbol }))?.byCoin.USDT, '0.03');
     assert.equal(scoped.summary.allFees.complete, true);
   }
 });
@@ -148,6 +148,46 @@ test('同场所不同合约的同号匿名成交不互相覆盖，挂单只影�
     assert.notEqual(result.unmatched[0].reason, 'non-terminal');
     assert.equal(result.summary.allFees.complete, true);
     assert.equal(analyzeCrossExHistory([], [{ ...koru, ...patch }], { openOrders: [open] }).unmatched[0].reason, 'non-terminal');
+  }
+});
+
+test('委托缺页、只到一张及两张到齐时，跨合约同号逐笔各自聚合，换序或重读不影响归属', () => {
+  const gate = makeOrder({ id: '42', venue: 'GATE', side: 'BUY', qty: '5', price: '11.2' });
+  const a = makeTrade({ id: '90', orderId: '42', venue: 'GATE', side: 'BUY', qty: '2', price: '10', fee: '0.01', feeCoin: 'USDT' });
+  const b = { ...a, id: '91', qty: '3', price: '12', fee: '-0.003' };
+  for (const venue of ['GATE', 'BINANCE'] as const) {
+    const symbol = venue === 'GATE' ? 'GATE_FUTURE_EWY_USDT' : 'BINANCE_FUTURE_KORU_USDT';
+    const other = makeOrder({ id: '42', venue, symbol, side: 'SELL', qty: '7', price: '30' });
+    const c = makeTrade({ id: '90', orderId: '42', venue, symbol, side: 'SELL', qty: '7', price: '30', fee: '0.2', feeCoin: 'GT' });
+    for (const orders of [[], [gate], [other], [other, gate], [gate, other, gate]]) {
+      for (const trades of [[a, c, b, c], [c, b, a, a]]) {
+        const result = analyzeCrossExHistory(orders, trades, { ordersTruncated: orders.length < 2 });
+        assert.equal(result.pairs.length, 0);
+        assert.equal(result.unmatched.length, 2);
+        assert.equal(new Set(result.unmatched.map(row => row.key)).size, 2);
+        const legs = result.unmatched.toSorted((l, r) => Number(l.qty) - Number(r.qty));
+        assert.deepEqual(legs.map(l => [l.orderId, l.venue, l.symbol, l.side, l.qty, l.vwap, l.fillCount, l.fee.byCoin]), [
+          ['42', 'GATE', undefined, 'BUY', '5', '11.2', 2, { USDT: '0.007' }],
+          ['42', venue, symbol, 'SELL', '7', '30', 1, { GT: '0.2' }],
+        ]);
+        assert.deepEqual(result.summary.unmatchedFees.byCoin, { USDT: '0.007', GT: '0.2' });
+        for (const order of orders) assert.deepEqual(result.orderFees.get(historyRowKey(order))?.byCoin,
+          order === gate ? { USDT: '0.007' } : { GT: '0.2' });
+      }
+    }
+  }
+});
+
+test('同合约同号的任务原号冲突禁止配对，另一场所相同订单号仍独立', () => {
+  const gate = makeOrder({ id: '42', venue: 'GATE', side: 'BUY', text: 'koru-11111111-2222-4333-8444-555555555555' });
+  const short = makeOrder({ id: '42', venue: 'BINANCE', side: 'SELL', text: 'koru-11111111-2222-4333-8444-555555555556' });
+  const fill = makeTrade({ id: '90', orderId: '42', venue: 'GATE', side: 'BUY', text: gate.text });
+  assert.equal(analyzeCrossExHistory([gate, short], [fill]).pairs.length, 1);
+  for (const orders of [[gate, short], [short, gate]]) {
+    const result = analyzeCrossExHistory(orders, [{ ...fill, text: short.text }]);
+    assert.equal(result.pairs.length, 0);
+    assert.equal(result.unmatched.find(l => l.venue === 'GATE')?.reason, 'inconsistent');
+    assert.equal(result.unmatched.find(l => l.venue === 'BINANCE')?.reason, 'unpaired');
   }
 });
 
@@ -256,7 +296,7 @@ test('RPI 撤余后按已成数量汇总同批多张 IOC，逐笔去重、缺行
   assert.deepEqual([pair.gatePrice, pair.shortPrice, pair.buyNotional, pair.sellNotional], ['10', '10.08', '100', '100.8']);
   assert.deepEqual([pair.gate.fillCount, pair.short.fillCount], [2, 3]);
   assert.deepEqual([pair.spreadLoss, pair.spreadBps, pair.totalCostUsdt], ['-0.8', '80', '-0.76']);
-  assert.deepEqual(orderFees.get(second.id)?.byCoin, { USDT: '0.03' });
+  assert.deepEqual(orderFees.get(historyRowKey(second))?.byCoin, { USDT: '0.03' });
   assert.deepEqual(summary.allFees.byCoin, { USDT: '0.04' });
   assert.deepEqual([summary.pairedQty, summary.weightedSpreadBps, summary.totalCostUsdt], ['10', '80', '-0.76']);
 });
@@ -373,8 +413,8 @@ test('单单多笔拆分成交按委托聚合 VWAP 与精确净手续费（含 M
   assert.equal(openPair.totalCostUsdt, '0.26505');
 
   // Order fee lookup falls back to complete trades when order.fee is absent
-  assert.deepEqual(res.orderFees.get('1')?.byCoin, { USDT: '0.015' });
-  assert.equal(res.orderFees.get('1')?.complete, true);
+  assert.deepEqual(res.orderFees.get(historyRowKey(orders[0]))?.byCoin, { USDT: '0.015' });
+  assert.equal(res.orderFees.get(historyRowKey(orders[0]))?.complete, true);
 
   // Summary totals: buy = 100.3 + 100.4 = 200.7, sell = 100.1 + 101.0 = 201.1
   // totalSpreadLoss = -0.4, weightedSpreadBps = 0.4 / 200.7 * 10000 = 19.93024415
@@ -601,7 +641,7 @@ test('无 orderId 的匿名/重名 text 逐笔绝不双倍计数，零成交 tex
   ]);
   assert.equal(zeroTextConflict.pairs.length, 0);
   assert.equal(zeroTextConflict.unmatched.find(u => u.orderId === 'z1')?.reason, 'inconsistent');
-  assert.equal(zeroTextConflict.orderFees.get('z1')?.complete, false);
+  assert.equal(zeroTextConflict.orderFees.get(historyRowKey({ venue: 'GATE', id: 'z1' }))?.complete, false);
 
   // 4. Unique no-orderId text matching a filled > 0 order aggregates split fills cleanly
   const uniqueTextMatch = analyzeCrossExHistory([
@@ -615,15 +655,15 @@ test('无 orderId 的匿名/重名 text 逐笔绝不双倍计数，零成交 tex
   assert.equal(uniqueTextMatch.pairs[0].gate.source, 'trades');
   assert.deepEqual(uniqueTextMatch.pairs[0].fee.byCoin, { USDT: '0.1' });
 
-  // 5. Cross-venue orphan trades sharing the same orderId are flagged inconsistent
+  // 5. Cross-venue orphans with the same orderId stay independent even at equal sizes.
   const crossVenueOid = analyzeCrossExHistory([], [
     makeTrade({ id: 'co1', orderId: 'same-oid', venue: 'GATE', side: 'BUY', qty: '5', price: '10', fee: '0.02', feeCoin: 'USDT', at: T0 }),
     makeTrade({ id: 'co2', orderId: 'same-oid', venue: 'BINANCE', side: 'SELL', qty: '5', price: '10.1', fee: '0.02', feeCoin: 'USDT', at: T0 + 50 }),
   ]);
   assert.equal(crossVenueOid.pairs.length, 0);
-  assert.equal(crossVenueOid.unmatched.length, 1);
-  assert.equal(crossVenueOid.unmatched[0].reason, 'inconsistent');
-  assert.equal(crossVenueOid.unmatched[0].fee.complete, false);
+  assert.deepEqual(crossVenueOid.unmatched.map(l => [l.venue, l.qty, l.vwap, l.reason, l.fee.complete]), [
+    ['BINANCE', '5', '10.1', 'unpaired', true], ['GATE', '5', '10', 'unpaired', true],
+  ]);
 
   // 6. Orphan text trades with different sides or >60s apart do NOT falsely merge into one leg
   const splitTxtOrphans = analyzeCrossExHistory([], [
@@ -695,15 +735,15 @@ test('同币种非 USDT 正负抵消归零、活动挂单禁配对、跨所交�
   assert.equal(pBn.gate.source, 'order');
   assert.deepEqual(pBn.gate.fee.byCoin, { USDT: '0.05' });
 
-  // 4. Order with mismatched trade venue/side marks orderInconsistent and propagates complete:false to orderFees
+  // 4. A side conflict on the same venue and contract still blocks pairing.
   const mismatch = analyzeCrossExHistory([
     makeOrder({ id: 'mm1', venue: 'GATE', side: 'BUY', qty: '10', average: '10', fee: '0.05', feeCoin: 'USDT', at: T0 }),
   ], [
-    makeTrade({ id: 'mmt1', orderId: 'mm1', venue: 'BINANCE', side: 'SELL', qty: '10', price: '10', fee: '0.05', feeCoin: 'USDT', at: T0 }),
+    makeTrade({ id: 'mmt1', orderId: 'mm1', venue: 'GATE', side: 'SELL', qty: '10', price: '10', fee: '0.05', feeCoin: 'USDT', at: T0 }),
   ]);
   assert.equal(mismatch.pairs.length, 0);
   assert.equal(mismatch.unmatched[0].reason, 'inconsistent');
-  assert.equal(mismatch.orderFees.get('mm1')?.complete, false);
+  assert.equal(mismatch.orderFees.get(historyRowKey({ venue: 'GATE', id: 'mm1' }))?.complete, false);
 });
 
 test('双 FOK 延迟/分片补对冲（koru-f-/koru-h-）跨分钟按批次精确配对，一键平衡腿（koru-br-/koru-bh-）不参与时间猜测误配', () => {
@@ -864,14 +904,14 @@ test('P2-9: 非终态订单即便当前 100 条逐笔恰凑齐已成交量，手
   assert.equal(nonTerminal.unmatched[0].incomplete, true);
   assert.equal(nonTerminal.unmatched[0].fee.complete, false);
   assert.deepEqual(nonTerminal.unmatched[0].fee.byCoin, { USDT: '0.02' });
-  assert.equal(nonTerminal.orderFees.get('nt-1')?.complete, false);
-  assert.deepEqual(nonTerminal.orderFees.get('nt-1')?.byCoin, { USDT: '0.02' });
+  assert.equal(nonTerminal.orderFees.get(historyRowKey(partial))?.complete, false);
+  assert.deepEqual(nonTerminal.orderFees.get(historyRowKey(partial))?.byCoin, { USDT: '0.02' });
   assert.equal(nonTerminal.summary.unmatchedFees.complete, false);
   assert.equal(nonTerminal.summary.allFees.complete, false);
 
   // 对照：完全相同的逐笔若订单已终态，则 complete 为 true
   const terminal = analyzeCrossExHistory([{ ...partial, status: 'CANCELLED', terminal: true }], fills);
-  assert.equal(terminal.orderFees.get('nt-1')?.complete, true);
+  assert.equal(terminal.orderFees.get(historyRowKey(partial))?.complete, true);
   assert.equal(terminal.unmatched[0].fee.complete, true);
   assert.equal(terminal.summary.allFees.complete, true);
 });

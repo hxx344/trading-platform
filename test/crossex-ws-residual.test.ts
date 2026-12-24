@@ -3,7 +3,7 @@ import { test } from 'node:test';
 import { setTimeout as delay } from 'node:timers/promises';
 import { D } from '../src/crossex/guards.ts';
 import { LIVE_REREAD_MAX } from '../src/crossex/types.ts';
-import { type Row, exchange, usdcCash, usdcDebt, poolRows } from './crossex-ws-fixture.ts';
+import { type Row, type Sim, exchange, usdcCash, usdcDebt, poolRows } from './crossex-ws-fixture.ts';
 
 // 只看批次结束时两腿是否配平，便于用同一份用例对比不同版本的残腿数。
 for (const [fault, count] of [
@@ -90,6 +90,145 @@ test('残腿落账后立即补齐，本地从发现到发单不超过 0.1 秒', 
   // 个别样本会受测试机负载影响，中位数按要求设门槛，高分位只防明显变慢。
   t.diagnostic('本地发现到发单 ms：中位 ' + sorted[10].toFixed(1) + '，最大 ' + sorted[19].toFixed(1));
   assert.ok(sorted[10] <= 100 && sorted[18] <= 250, JSON.stringify(sorted));
+});
+
+async function enterAutoRepair(f: Sim) {
+  const id = await f.start({ qty: '20' });
+  f.flags.denied = 'IOC';
+  await f.service.tick();
+  const { job, owned } = f.ledger();
+  assert.equal(job!.status, 'review', job!.message);
+  assert.ok(job!.autoResume);
+  assert.deepEqual(owned, { GATE: '10', BINANCE: '0', OKX: '0' });
+  f.flags.denied = '';
+  return id;
+}
+
+function assertNoRepair(f: Sim) {
+  const { job, owned } = f.ledger();
+  assert.equal(f.rest.filter(r => r === 'POST orders').length, 0, job!.message);
+  assert.equal(f.dispatched.length, 2);
+  assert.equal(job!.pending, null);
+  assert.equal(job!.status, 'review');
+  assert.deepEqual(owned, { GATE: '10', BINANCE: '0', OKX: '0' });
+  return job!;
+}
+
+for (const [kind, reason] of [
+  ['available', /可用保证金不足/], ['balance', /可用保证金不足/], ['debt', /liability|负债|借款/],
+  ['error', /错误或拒绝/], ['uid', /user_id/], ['missing', /缺少资产/], ['partial', /positions.*错误或拒绝/],
+  ['identity', /持仓编号/], ['stale', /早于已确认成交/], ['idle', /available_balance/], ['overlap', /推送已变化/], ['disconnect', /连接/],
+] as const) {
+  test('普通 Maker 自动补齐逐币核仓拦截 ' + kind, async t => {
+    const f = await exchange(t);
+    await enterAutoRepair(f);
+    assert.equal(f.flags.margin, '100000');
+    if (kind === 'available') f.flags.asset = '1';
+    if (kind === 'balance') f.hooks.restAssets = row => {
+      const { available_balance, ...rest } = row;
+      return [{ ...rest, balance: '1', upnl: '99999' }];
+    };
+    if (kind === 'debt') f.hooks.restAssets = row => [{ ...row, liability: '10' }];
+    if (kind === 'error' || kind === 'partial') f.hooks.restAssets = row => [{ ...row, error: 'private-test-code' }];
+    if (kind === 'uid') f.hooks.restAssets = row => [{ ...row, user_id: '43' }];
+    if (kind === 'missing') f.hooks.restAssets = () => [];
+    if (kind === 'partial') f.hooks.beforePositions = async () => { throw new Error('offline'); };
+    if (kind === 'identity') f.ids.GATE = '500';
+    if (kind === 'stale') f.hooks.restPosition = row => ({ ...row, update_time: row.create_time });
+    if (kind === 'idle') f.push('asset', { ...f.asset(), available_balance: '1' });
+    if (kind === 'overlap') f.hooks.beforeAccount = async () => f.push('asset', usdcDebt);
+    if (kind === 'disconnect') f.hooks.beforeAccount = async () => f.ws.close(1006);
+    await f.service.tick();
+    const job = assertNoRepair(f);
+    assert.match(job.message, reason);
+    assert.doesNotMatch(JSON.stringify(job), /private-test-code/);
+  });
+}
+
+for (const kind of ['low', 'conflict'] as const) {
+  test('普通 Maker 原批次结束时仍未核实的资产推送阻止下一轮补齐 ' + kind, async t => {
+    const f = await exchange(t);
+    f.hooks.onPlaceSend = o => {
+      if (o.time_in_force === 'IOC') {
+        const change = kind === 'low' ? { available_balance: '1' } : { error: 'private-test-code' };
+        f.push('asset', { ...f.asset(), ...change });
+      }
+    };
+    await enterAutoRepair(f);
+    await f.service.tick();
+    const job = assertNoRepair(f);
+    assert.match(job.message, kind === 'low' ? /可用保证金不足|available_balance/ : /错误或拒绝/);
+  });
+}
+
+test('普通 Maker 自动补齐核仓时暂停，原连接关闭且授权失效', async t => {
+  const f = await exchange(t);
+  const id = await enterAutoRepair(f);
+  f.hooks.beforeAccount = async () => {
+    f.hooks.beforeAccount = async () => {};
+    await f.pause(id);
+  };
+  await f.service.tick();
+  assert.equal(f.ws.readyState, 3);
+  assert.equal(f.ledger().job!.autoResume, undefined);
+  assert.equal(f.orders.length, 1);
+});
+
+test('逐币核仓通过后、自动补齐临发前收到更低余额，未发单且释放本次预留', async t => {
+  let inject: (() => void) | undefined, reserved = 0, released = 0;
+  const f = await exchange(t, undefined, { checkL205(input) {
+    if (input.reserve && inject) {
+      reserved++;
+      inject();
+      return () => { released++; };
+    }
+  } });
+  await enterAutoRepair(f);
+  inject = () => f.push('asset', { ...f.asset(), available_balance: '1' });
+  await f.service.tick();
+  const job = assertNoRepair(f);
+  assert.deepEqual([reserved, released], [1, 1]);
+  assert.match(job.message, /发送前检查未通过/);
+});
+
+test('普通 Maker 补齐额度不足时保留原退避与只减仓出口', async t => {
+  t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
+  const f = await exchange(t);
+  await enterAutoRepair(f);
+  f.flags.asset = '1';
+  for (let i = 0; i < 4; i++) {
+    await f.service.tick();
+    assertNoRepair(f);
+    t.mock.timers.tick(1000);
+  }
+  await f.service.tick();
+  assert.deepEqual(f.orders.slice(1).map(o => [o.side, o.reduce_only, o.exchange_type, o.qty]), [['SELL', 'true', 'GATE', '10']]);
+  assert.deepEqual(f.ledger().owned, { GATE: '0', BINANCE: '0', OKX: '0' });
+});
+
+test('普通 Maker 分批开仓补齐后继续原计划，第二批完成不重复补齐', async t => {
+  t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
+  const f = await exchange(t);
+  await enterAutoRepair(f);
+  for (let i = 0; i < 10 && f.ledger().job!.status !== 'completed'; i++) {
+    t.mock.timers.tick(1000);
+    await f.service.tick();
+  }
+  assert.equal(f.ledger().job!.status, 'completed', f.ledger().job!.message);
+  assert.equal(f.orders.filter(o => o.text.startsWith('koru-bh-')).length, 1);
+  assert.deepEqual(f.ledger().owned, { GATE: '20', BINANCE: '-20', OKX: '0' });
+});
+
+test('普通 Maker 重启恢复重新订阅，完整多币账户按原授权仅补齐一次', async t => {
+  const f = await exchange(t);
+  await enterAutoRepair(f);
+  f.restart();
+  f.flags.initial = '20';
+  f.hooks.restAssets = poolRows;
+  await f.service.tick();
+  assert.equal(f.flags.login, 2, f.ledger().job!.message);
+  assert.deepEqual(f.orders.slice(1).map(o => [o.side, o.reduce_only, o.exchange_type, o.qty]), [['SELL', 'false', 'BINANCE', '10']]);
+  assert.deepEqual(f.ledger().owned, { GATE: '10', BINANCE: '-10', OKX: '0' });
 });
 
 for (const list of ['own', 'foreign', 'two', 'other-id', 'truncated'] as const) {

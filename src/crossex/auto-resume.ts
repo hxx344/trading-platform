@@ -1,13 +1,15 @@
 import { randomUUID } from 'node:crypto';
 import { canCheckMakerConflict, checkMakerConflict } from './auto-conflict.ts';
+import { completeOpenOrderList, makerBase, tightenAccountAvailable } from './client.ts';
 import { executeAcceptedBalance, transition, verifyReconcile, type Runtime } from './execution.ts';
 import { isPairCleanlyMatched, reconcileGenericPending } from './generic-exec.ts';
 import { D, matched, requireBalanceReady, requireJobWindow, requireOwned, requirePlan, residualInfo } from './guards.ts';
-import { conflict, emptyEvidence, type Ledger } from './ledger.ts';
+import { conflict, emptyEvidence, venues, type Ledger } from './ledger.ts';
+import { checkAssetFeed, validIdentity } from './maker-state.ts';
 import { executionReason, logCheck } from './open-retry.ts';
-import { canAutoResume, isLegacyExecution, resolvePair } from './pair.ts';
+import { canAutoResume, isLegacyExecution, resolvePair, splitKoruOpen } from './pair.ts';
 import { belowHedgeMinimum, priceBalance } from './pricing.ts';
-import type { BalancePreview, BalanceStrategy, Intent, Job, PairConfig, ShortVenue } from './types.ts';
+import { usesKoruOpenRecovery, type Account, type BalancePreview, type BalanceStrategy, type Intent, type Job, type PairConfig, type ShortVenue } from './types.ts';
 
 const DELAYS = [2, 5, 10, 20, 30, 60, 60, 120, 120, 300] as const;
 // 单腿和未核清的原单每多等一刻都是敞口。首次立即处理，随后快速重试，再逐步退避。
@@ -74,6 +76,57 @@ interface Deps {
   checkLock: () => void;
   guardL205: (short: ShortVenue, notionalUsd: number | null, reserve: boolean, pair?: PairConfig) => (() => void) | void;
   notify?: (key: string, text: string) => void;
+}
+
+// Recovery runs in review/paused, outside the running batch's openReadCheck.
+// Capture the exact account read and private stream before starting either GET.
+function hedgeAudit({ runtime, checkLock }: Pick<Deps, 'runtime' | 'checkLock'>) {
+  const { book, now, link } = runtime;
+  const { job, bindingVersion, binding, owned, ownedBySymbol } = book.state;
+  if (!job || !binding) throw conflict('自动补齐时任务或专户已变化');
+  const { plan, id, lastOrders } = job, revision = book.revision;
+  const feed = link?.assetFeed, version = feed?.version;
+  function current(a: Account) {
+    checkLock();
+    if (!link || !feed || runtime.link !== link || link.assetFeed !== feed || !link.ws.alive ||
+        link.job !== id || link.binding !== bindingVersion || link.ws.uid !== binding?.uid || a.uid !== binding?.uid ||
+        book.state.bindingVersion !== bindingVersion || book.state.job?.id !== id) {
+      throw conflict('自动补齐时任务、连接或专户身份已变化');
+    }
+    if (link.idleAssetIssue) throw conflict(link.idleAssetIssue.reason);
+    if (link.version !== (link.verified?.version ?? 0) || feed.version !== version) throw conflict('自动补齐时专户推送已变化，请重新核实');
+    const meta = makerBase(a);
+    if (!meta?.auditMaker || !completeOpenOrderList(a.openOrders)) throw conflict('自动补齐时缺少完整的逐币审计或挂单列表');
+    if (meta.assetIssue) throw conflict(meta.assetIssue.reason);
+    return { meta, link, feed };
+  }
+  return {
+    expected: { owned, ownedBySymbol, plan },
+    verify(a: Account) {
+      if (book.revision !== revision) throw conflict('自动补齐核仓期间账本已变化');
+      const { meta, link } = current(a);
+      for (const v of venues) {
+        if (new D(a.positions[v]).isZero()) continue;
+        const prior = link.verified?.positions[v];
+        if (!validIdentity(a, v) || prior?.some((id, i) => id !== meta.positions[v]?.[i])) {
+          throw conflict(v + ' 持仓编号或创建时间缺失或变化');
+        }
+        const filledAt = link.recent?.fillTimes?.[v] ?? lastOrders.find(o => o.venue === v && o.status === 'FILLED')?.at;
+        if (filledAt && meta.positionUpdates[v]! < filledAt) throw conflict(v + ' 持仓更新时间早于已确认成交');
+      }
+      if (!new D(a.leverage.GATE).eq(plan.gateLeverage)) throw conflict('挂单腿实际杠杆已变化');
+      const limit = link.idleAvailable;
+      if (limit && now() >= limit.at - 1000 && now() - limit.at < 6000) a = tightenAccountAvailable(a, limit.value);
+      const issue = checkAssetFeed(link, a, version, book);
+      if (issue) throw conflict(issue);
+      return a;
+    },
+    beforeSend(a: Account) {
+      const { feed } = current(a);
+      // checkAssetFeed consumes covered pushes and applies retained limits once.
+      if (feed.pending.size || feed.zeros.size || feed.gap) throw conflict('自动补齐临发前资产推送尚未核实');
+    },
+  };
 }
 
 export async function runAutoResume({ runtime, lock, checkLock, guardL205, notify }: Deps) {
@@ -164,9 +217,20 @@ export async function runAutoResume({ runtime, lock, checkLock, guardL205, notif
       const snap = await market.read(local.shortVenue, true);
       return target.venue === 'GATE' ? snap.gate : snap.short;
     };
+    const auditOpen = strategy === 'hedge' && usesKoruOpenRecovery(plan) && splitKoruOpen(plan);
+    if (auditOpen && !runtime.link) {
+      // A restarted process must subscribe before reading the recovery snapshot.
+      try { await runtime.prepareMaker?.(); }
+      catch (error) {
+        if (alive()) countTry();
+        throw error;
+      }
+      if (!alive()) return;
+    }
+    const audit = auditOpen ? hedgeAudit({ runtime, checkLock }) : undefined;
     // 与账户并行预取减仓腿盘口。零头改为减仓时无需再等一轮行情。
     const reduceQuote = strategy === 'hedge' ? readTarget(local.reduceOrder).catch(() => undefined) : undefined;
-    let [quote, account] = await Promise.all([readTarget(target), api.account()]);
+    let [quote, account] = await Promise.all([readTarget(target), api.account(undefined, audit?.expected)]);
     if (!alive()) return;
     if (strategy === 'hedge' && belowHedgeMinimum(quote, plan, local.residualQty, plan.slippageBps)) {
       const reducing = await reduceQuote;
@@ -185,6 +249,7 @@ export async function runAutoResume({ runtime, lock, checkLock, guardL205, notif
     }, now(), account);
     let view: BalancePreview, intent: Intent;
     try {
+      if (strategy === 'hedge' && audit) account = audit.verify(account);
       const info = requireBalanceReady(book.state, account, now(), strategy, plan.short);
       if (info.residualQty !== local.residualQty || info.excessVenue !== local.excessVenue || info.shortVenue !== plan.short) {
         throw conflict('残腿方向或场所与任务不符');
@@ -235,6 +300,7 @@ export async function runAutoResume({ runtime, lock, checkLock, guardL205, notif
         requireJobWindow(book.state.job, now());
         checkCloseBackoff();
         requireOwned(book.state, account, now());
+        if (strategy === 'hedge') audit?.beforeSend(account);
         const current = price();
         if (market.isBookCurrent?.(quote) === false || current.errors.length || current.qty !== intent.qty ||
             current.limitPrice !== intent.price) throw conflict('单腿处理条件已变化');

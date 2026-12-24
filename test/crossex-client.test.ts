@@ -152,6 +152,20 @@ test('CrossEx reads all three actual leverages, signed positions, specific tiers
   assert.equal(history.tradesTruncated, false);
 });
 
+test('近期成交只读展示允许跨所同号，单合约重复号和有歧义的未结挂单仍拦截', async () => {
+  const trade = { ...fixtures.history_trades[0], order_id: order.order_id };
+  const rows = {
+    history_orders: [order, { ...order, symbol: binance, side: 'SELL' }],
+    history_trades: [trade, { ...trade, symbol: binance, side: 'SELL' }],
+  };
+  const history = await fixture(rows).client.history();
+  assert.deepEqual(history.orders.map(o => [o.venue, o.id]), [['GATE', order.order_id], ['BINANCE', order.order_id]]);
+  assert.deepEqual(history.trades.map(o => [o.venue, o.id]), [['GATE', trade.transaction_id], ['BINANCE', trade.transaction_id]]);
+  await assert.rejects(fixture({ history_orders: [order, order] }).client.history());
+  await assert.rejects(fixture({ history_trades: [trade, trade] }).client.history());
+  await assert.rejects(fixture({ open_orders: [open, { ...open, symbol: binance }] }).client.account());
+});
+
 const singleAsset = {
   coin: 'USDT', user_id: account.user_id, exchange_type: 'CROSSEX', price: '1.0', equity: '100000.00',
   futures_initial_margin: account.initial_margin, futures_maintenance_margin: account.maintenance_margin,

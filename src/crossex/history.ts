@@ -626,6 +626,7 @@ function matchAction(
 // opposite-leg repair can complete its original batch.
 const linkedPrefix = /^(?:koru|cx)-[mrifh]-/;
 export const balancePrefix = /^(?:koru|cx)-b[rh]-|^cx-reb-/;
+const jobReference = (text: string) => linkedPrefix.test(text) || balancePrefix.test(text) || fokReference.test(text);
 function linkedPair(group: InternalLeg[], lookup: (leg: InternalLeg) => Order | undefined, live: Set<string>): PairedExecution | undefined {
   const makers = group.filter(l => l.orderId && makerBatch(l.text ?? '', lookup(l)?.tif) !== undefined);
   const makerLeg = makers.length === 1
@@ -707,7 +708,7 @@ function linkedPair(group: InternalLeg[], lookup: (leg: InternalLeg) => Order | 
 }
 
 function referenceKey(row: Pick<Order, 'venue' | 'symbol'>, id: string): string {
-  return (safeRecordSymbol(row) ?? row.venue) + ':' + id;
+  return row.venue + ':' + (safeRecordSymbol(row) ?? '') + ':' + id;
 }
 
 export function historyRowKey(row: Pick<Order, 'venue' | 'symbol' | 'id'>): string {
@@ -728,25 +729,17 @@ export function analyzeCrossExHistory(
   const ordersTruncated = Boolean(opts.ordersTruncated);
   const tradesTruncated = Boolean(opts.tradesTruncated);
 
-  // The paged endpoint combines independently numbered contracts. Retain
-  // legacy raw-ID conflict checks when there is only one candidate.
-  const orderById = new Map<string, Order>();
+  // Each contract is paged independently. A missing page must never change
+  // which order owns a fill or which contract receives its fees.
   const byContract = new Map<string, Order>();
-  const sharedIds = new Set<string>();
   for (const order of orders) {
     const key = historyRowKey(order);
     if (byContract.has(key)) continue;
     byContract.set(key, order);
-    if (orderById.has(order.id)) sharedIds.add(order.id);
-    else orderById.set(order.id, order);
   }
   const uniqueOrders = [...byContract.values()];
-  const lookup = (row: Pick<Trade, 'orderId' | 'venue' | 'symbol'>) => {
-    if (!row.orderId) return undefined;
-    return sharedIds.has(row.orderId)
-      ? byContract.get(referenceKey(row, row.orderId))
-      : orderById.get(row.orderId);
-  };
+  const lookup = (row: Pick<Trade, 'orderId' | 'venue' | 'symbol'>) =>
+    row.orderId ? byContract.get(referenceKey(row, row.orderId)) : undefined;
 
   const uniqueTrades: Trade[] = [];
   const seenTradeIds = new Set<string>();
@@ -825,13 +818,13 @@ export function analyzeCrossExHistory(
       const filled = safeDec(order.filled);
       if (order.venue !== trade.venue || order.side !== trade.side || !filled || filled.lte(0) ||
           safeRecordSymbol(order) !== safeRecordSymbol(trade) ||
-          (trade.text && trade.text !== order.text && (linkedPrefix.test(trade.text) || linkedPrefix.test(order.text) || balancePrefix.test(trade.text) || balancePrefix.test(order.text)))) {
+          (trade.text && trade.text !== order.text && (jobReference(trade.text) || jobReference(order.text)))) {
         orderInconsistent.add(order);
       }
       continue;
     }
     if (trade.orderId) {
-      const key = `oid:${trade.orderId}`;
+      const key = 'oid:' + referenceKey(trade, trade.orderId);
       const list = orphanOidGroups.get(key) ?? [];
       list.push(trade);
       orphanOidGroups.set(key, list);
@@ -909,7 +902,14 @@ export function analyzeCrossExHistory(
   }
 
   const orphanGroups = new Map<string, Trade[]>();
+  // A reused number alone never links contracts. Until an order is loaded
+  // for its own group, also exclude such orphans from time/quantity guesses.
+  const seenOrderIds = new Set(uniqueOrders.map(o => o.id));
+  const unconfirmedIds = new Set<string>();
   for (const [key, fills] of orphanOidGroups) {
+    const id = fills[0].orderId!;
+    if (seenOrderIds.has(id)) unconfirmedIds.add(id);
+    seenOrderIds.add(id);
     orphanGroups.set(key, fills);
   }
   for (const [baseKey, fills] of orphanTxtGroups) {
@@ -953,7 +953,7 @@ export function analyzeCrossExHistory(
     };
     const filled = safeDec(order.filled);
     const fills = orderFills.get(order) ?? [];
-    const key = sharedIds.has(order.id) ? historyRowKey(order) : order.id;
+    const key = historyRowKey(order);
     if (!filled || filled.lte(0)) {
       if (fills.length > 0) {
         const summed = sumFills(fills);
@@ -1197,9 +1197,9 @@ export function analyzeCrossExHistory(
     const first = fills[0];
     const firstSym = safeRecordSymbol(first);
     const conflictingText = !first.orderId && !!first.text && !!loneReferences.get(venueTextKey(first));
+    const hasReference = fills.some(f => jobReference(f.text ?? ''));
     const uniform = !conflictingText && fills.every(f => f.venue === first.venue && f.side === first.side &&
-      safeRecordSymbol(f) === firstSym &&
-      (!(linkedPrefix.test(f.text ?? '') || balancePrefix.test(f.text ?? '')) || f.text === first.text));
+      safeRecordSymbol(f) === firstSym && (!hasReference || f.text === first.text));
     const summed = sumFills(fills);
     if (!summed) continue;
     const rawFee = summarizeEntries(fills);
@@ -1221,7 +1221,8 @@ export function analyzeCrossExHistory(
           : tradesTruncated && minKoruTradeAt !== null && summed.earliestAt <= minKoruTradeAt + TRUNCATED_TAIL_GUARD_MS
       ),
     );
-    const ambiguous = fills.some(f => !f.text && (ordersTruncated || hasMaker || f.role === 'MAKER'));
+    const ambiguous = (first.orderId && unconfirmedIds.has(first.orderId)) ||
+      fills.some(f => !f.text && (ordersTruncated || hasMaker || f.role === 'MAKER'));
     const incomplete = !uniform || fromOpenOrder || truncatedBoundary || ambiguous;
     const reason: UnmatchedReason | undefined = !uniform
       ? 'inconsistent'

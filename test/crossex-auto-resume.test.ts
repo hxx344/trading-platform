@@ -585,16 +585,24 @@ test('等价差补对冲满 60 秒改按滑点上限补齐；用户选择继续�
   assert.equal(texts(m, 'koru-b').length, 0);
 });
 
-test('普通 Maker 与 RPI 分批任务对冲失败后同样自动补齐并续跑', async t => {
-  for (const mode of ['maker', 'rpi'] as const) {
-    const f = await fixture(t);
-    let refused = 0;
-    f.flags.place = i => i.tif === 'IOC' && !refused++ ? '0' : undefined;
-    await f.start({ mode, qty: '20', slice: '10' });
-    await f.run(200, status(f, 'completed'));
-    assert.equal(texts(f, 'koru-bh-').length, 1, mode);
-    assert.deepEqual(f.a.positions, { GATE: '20', BINANCE: '-20', OKX: '0' }, mode);
-  }
+test('RPI 分批任务对冲失败后同样自动补齐并续跑', async t => {
+  const f = await fixture(t);
+  let refused = 0;
+  f.flags.place = i => i.tif === 'IOC' && !refused++ ? '0' : undefined;
+  await f.start({ mode: 'rpi', qty: '20', slice: '10' });
+  await f.run(200, status(f, 'completed'));
+  assert.equal(texts(f, 'koru-bh-').length, 1);
+  assert.deepEqual(f.a.positions, { GATE: '20', BINANCE: '-20', OKX: '0' });
+});
+
+test('普通 Maker 恢复只有汇总账户、无逐币审计和推送时不能自动补齐', async t => {
+  const f = await fixture(t);
+  f.flags.place = i => i.tif === 'IOC' ? '0' : undefined;
+  await f.start({ mode: 'maker', qty: '20', slice: '10' });
+  await f.run(2);
+  assert.equal(texts(f, 'koru-bh-').length, 0);
+  assert.equal((await f.job()).status, 'review');
+  assert.deepEqual(f.a.positions, { GATE: '10', BINANCE: '0', OKX: '0' });
 });
 
 test('降级期间用户重新继续又暂停的任务，再次升级后不唤醒；授权未变时照常续跑', async t => {

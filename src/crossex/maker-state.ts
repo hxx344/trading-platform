@@ -2,7 +2,7 @@ import type Decimal from '../vendor/decimal.mjs';
 import { AssetDecimal, assetEvidence, assetLabel, classify, cleanMakerFields, cleanMakerReport, completeOpenOrderList, inspectAuxiliary, inspectPoolRow,
   makerBase, pooledRow, POST_ONLY_REJECTION, primaryAssetLimits, pushedOrder, verifiedAssets, type AssetEvidence } from './client.ts';
 import { capturePush, FULL_FILL_TIME_SKEW_MS, validateReport, watchEvidence } from './evidence.ts';
-import { D } from './guards.ts';
+import { D, matched } from './guards.ts';
 import { logCheck } from './open-retry.ts';
 import { conflict, venues, type Book, type FillSample, type PendingEvidence } from './ledger.ts';
 import type { Market, Quote } from './market.ts';
@@ -1858,6 +1858,12 @@ export function makerState(link: MakerLink, book: Book, initialBase: Account, si
       const currentBase = restrict(base);
       if (link.idleAvailable && currentBase.at > link.idleAvailable.at && Date.now() - link.idleAvailable.at >= 6000) {
         link.idleAvailable = undefined;
+      }
+      if (checkLate && book.state.job?.autoResume && !matched(book.state.owned, plan.short)) {
+        // The active push consumer is about to detach. Carry its vetoes and
+        // short-lived USDT ceiling into the next automatic repair read.
+        if (assetNotice) link.idleAssetIssue ??= assetNotice;
+        if (new D(currentBase.available).lt(base.available)) limitIdleBalance(link, currentBase.available, Date.now());
       }
       const cleanIdle = !streamDisabled && !fault && !protocolVeto && !external &&
         !changedPosition && !terminalDispute && !blockedByRead && !uncertainOrigin;

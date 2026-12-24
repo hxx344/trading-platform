@@ -597,8 +597,13 @@ export function openCrossEx({ dividendDesk, dir, assertWriter, now = Date.now, m
   function retireIdleLink() {
     orderStream.sync();
     const { job, bindingVersion } = book.state, link = runtime.link;
-    if (link && !working && (stopping || job?.status !== 'running' || job.id !== link.job ||
-        job.pendingHedge || bindingVersion !== link.binding || (!link.ws.alive && !usesKoruOpenRecovery(job.plan)) || blocked())) {
+    if (!link || working) return;
+    // Keep the same asset stream and its unverified updates across the
+    // transition from a failed batch to an authorised single-leg repair.
+    const recovering = job && link.assetFeed && autoResumeJob(book.state) && usesKoruOpenRecovery(job.plan) &&
+      splitKoruOpen(job.plan) && !matched(book.state.owned, job.plan.short);
+    if (stopping || !job || job.id !== link.job || bindingVersion !== link.binding || blocked() ||
+        (!recovering && (job.status !== 'running' || job.pendingHedge || (!link.ws.alive && !usesKoruOpenRecovery(job.plan))))) {
       link.close();
       runtime.link = undefined;
     }
@@ -2583,7 +2588,7 @@ export function openCrossEx({ dividendDesk, dir, assertWriter, now = Date.now, m
             const insertUpToCap = (items: readonly (Order | Trade)[]) => {
               let hitCap = false;
               for (const item of items) {
-                const key = `${stream.venue}:${item.id}`;
+                const key = historyRowKey(item);
                 if (rowsMap.has(key)) continue;
                 if (countKindRows(stream.kind) >= HISTORY_MAX_ROWS_PER_KIND) {
                   hitCap = true;
@@ -2634,7 +2639,7 @@ export function openCrossEx({ dividendDesk, dir, assertWriter, now = Date.now, m
             const newItems: (Order | Trade)[] = [];
             let overlapped = 0;
             for (const item of reply.rows) {
-              if (rowsMap.has(`${stream.venue}:${item.id}`)) overlapped++;
+              if (rowsMap.has(historyRowKey(item))) overlapped++;
               else newItems.push(item);
             }
             if (newItems.length === 0) {
@@ -2654,7 +2659,7 @@ export function openCrossEx({ dividendDesk, dir, assertWriter, now = Date.now, m
               return;
             }
             for (const item of newItems) {
-              rowsMap.set(`${stream.venue}:${item.id}`, item);
+              rowsMap.set(historyRowKey(item), item);
             }
             stream.loadedPages = Math.max(stream.loadedPages, pageNum);
             stream.nextPage = pageNum + 1;

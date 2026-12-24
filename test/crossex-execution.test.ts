@@ -3642,6 +3642,36 @@ test('CrossEx GET /api/crossex/history 参数校验、未配置、连接版本�
   await assert.rejects(unconfigured.history({}, subject), (err: unknown) => err instanceof ContractError && err.status === 409);
 });
 
+test('CrossEx history 同号逐笔先到，缺失的两所委托依次补齐时未配对行与原始逐笔保持独立', async t => {
+  const f = await fixture(t);
+  const at = f.flags.now;
+  const loaded = new Set<Venue>();
+  f.flags.reads.historyPage = (async (kind, venue, _page, symbol) => {
+    const rows: (Trade | Order)[] = [];
+    if (venue === 'GATE' || venue === 'BINANCE') {
+      if (kind === 'orders' && !loaded.has(venue)) throw new Error('offline');
+      const gate = venue === 'GATE', side = gate ? 'BUY' : 'SELL';
+      const data = { symbol, qty: gate ? '2' : '4', price: gate ? '10' : '11', fee: gate ? '0.1' : '0.2', feeCoin: gate ? 'USDT' : 'GT' };
+      rows.push(kind === 'trades' ? tradeRow(venue, '9001', at, side, { ...data, orderId: '42' })
+        : orderRow(venue, '42', at, side, { ...data, filled: data.qty, average: data.price }));
+    }
+    return { rows, rawCount: rows.length, foreignVenueCount: 0, nonKoruCount: 0, headers: emptyHeaders() };
+  }) as CrossExClient['historyPage'];
+  for (const venue of [null, 'GATE', 'BINANCE'] as const) {
+    if (venue) loaded.add(venue);
+    const page = await f.service.history({ view: 'unmatched', loadMore: !!venue }, subject);
+    assert.equal(page.complete, loaded.size === 2);
+    assert.equal(page.counts.unmatched, 2);
+    const rows = page.unmatched.toSorted((a, b) => a.venue.localeCompare(b.venue));
+    assert.deepEqual(rows.map(r => [r.orderId, r.venue, r.symbol, r.side, r.qty, r.vwap, r.fee.byCoin]), [
+      ['42', 'BINANCE', 'BINANCE_FUTURE_KORU_USDT', 'SELL', '4', '11', { GT: '0.2' }],
+      ['42', 'GATE', 'GATE_FUTURE_KORU_USDT', 'BUY', '2', '10', { USDT: '0.1' }],
+    ]);
+    const raw = await f.service.history({ view: 'trades' }, subject);
+    assert.deepEqual(raw.trades.map(r => [r.venue, r.id, r.orderId]).sort(), [['BINANCE', '9001', '42'], ['GATE', '9001', '42']]);
+  }
+});
+
 test('CrossEx history 多页编排：批次上限续拉、跨页重叠去重、异常停止顺序、单流容错、刷新保旧与缓存隔离', async t => {
   const f = await fixture(t);
   const baseAt = f.flags.now;

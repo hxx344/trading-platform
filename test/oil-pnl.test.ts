@@ -351,8 +351,10 @@ test('绩效账户流水按两合约共同的排除上界汇总，下一轮才�
       const funding = () => pnl.analytics('7d', T0 - MINUTE, s.clock.now).body.accounts[0]!.symbols.map(l => l.funding);
       assert.deepEqual(funding(), ['0', '0']);
       s.clock.now += MINUTE;
-      let checked = 0;
-      await pnl.syncLedgers(() => ++checked > 1);
+      s.a.windows = [];
+      await pnl.syncLedgers(() => s.a.windows.length > 0);
+      assert.deepEqual(s.a.windows.map(w => w.symbol), ['CLUSDT']);
+      assert.equal(s.a.windows[0]!.to, T0 + MINUTE);
       assert.deepEqual(funding(), ['0', '0']);
       await pnl.syncLedgers();
       assert.deepEqual(funding(), ['-3.13', '2']);

@@ -1,9 +1,10 @@
+import { anySignal } from '../../any-signal.mjs';
 import { add, cmp, floorToStep, isZero, mul, sub } from '../../decimal.ts';
 import type { ResolvedAccountCredentials } from './accounts.ts';
-import { checkSendQuote, legRule, orderPrice } from './execution.ts';
+import { checkSendQuote, depthBudget, legRule, orderPrice } from './execution.ts';
 import { executeSingleOrder, sleepAbortable, withPhaseSignal, type OrderRunnerDeps } from './order-runner.ts';
 import { runGroups, scaleLeg, type Pair, type Risk } from './parallel.ts';
-import { findLegQuote, numberToDecimal, validateOrderAgainstSpec } from './pricing.ts';
+import { findLegQuote, minimumPrice, numberToDecimal, validateOrderAgainstSpec } from './pricing.ts';
 import { KORU_SYMBOL, type BitgetKoruConfig, type BitgetKoruJob, type BitgetKoruMarketView,
   type BitgetKoruOrderRecord as Order, type BitgetKoruPreviewLeg as Leg } from './types.ts';
 
@@ -37,6 +38,10 @@ export async function executePairs(run: Runtime) {
     const price = orderPrice(q, leg.side, leg.orderType);
     if (!price) throw new Error(`${leg.venue}:${leg.symbol} 缺少可执行报价`);
     checkSendQuote(leg, qty, price, q, deps.now(), cfg.maxBookAgeMs, cfg.maxSpreadBps, cfg.maxSlippageBps, true);
+    if (leg.symbol === KORU_SYMBOL && (leg.venue === 'bitget' || leg.orderType === 'market')) {
+      const cost = leg.orderType === 'market' ? depthBudget(q, leg.side, qty, leg.limitPrice, cfg.maxSlippageBps).amount : mul(qty, price);
+      if (cmp(cost, numberToDecimal(run.sliceUsd)) > 0) throw new Error('挂单或市价深度成本超过单批上限');
+    }
     return price;
   };
   const guard = (pair: Pair, qty: string, intent: boolean) => {
@@ -46,28 +51,22 @@ export async function executePairs(run: Runtime) {
       throw new Error('发送前动态偏离额度不足');
     }
     for (const leg of [pair.maker, pair.hedge]) {
-      const price = quote(leg, qty);
+      quote(leg, qty);
       run.account(leg, qty);
-      if (leg.venue === 'bitget' && leg.symbol === KORU_SYMBOL && cmp(mul(qty, price), numberToDecimal(run.sliceUsd)) > 0) {
-        throw new Error('挂单或市价参考额超过单批上限');
-      }
     }
     if (!pair.maker.reduceOnly) projectRemaining();
   };
   const projectRemaining = () => {
-      const projected: Leg[] = [];
-      for (const [active, reservation] of reserved) {
-        for (const l of [active.maker, active.hedge]) {
-          const booked = add(...job.orders.slice(reservation.start)
-            .filter(o => o.symbol === l.symbol && o.venue === l.venue).map(o => o.bookedFilledQty));
-          const left = sub(reservation.qty, booked);
-          if (isZero(left)) continue;
-          const current = orderPrice(findLegQuote(run.market(), l.venue, l.symbol), l.side, l.orderType);
-          const px = current && cmp(current, l.limitPrice) > 0 ? current : l.limitPrice;
-          projected.push(scaleLeg(l, left, px));
-        }
+    const projected: Leg[] = [];
+    for (const [active, reservation] of reserved) {
+      for (const l of [active.maker, active.hedge]) {
+        const booked = add(...job.orders.slice(reservation.start)
+          .filter(o => o.symbol === l.symbol && o.venue === l.venue).map(o => o.bookedFilledQty));
+        const left = sub(reservation.qty, booked);
+        if (!isZero(left)) projected.push(scaleLeg(l, left));
       }
-      run.project(projected);
+    }
+    run.project(projected);
   };
 
   const hedgeDelta = async (pair: Pair, maker: Order, terminal: boolean, signal: AbortSignal) => {
@@ -79,19 +78,22 @@ export async function executePairs(run: Runtime) {
     const due = sub(maker.bookedFilledQty, add(...linked.map(o => o.bookedFilledQty)));
     if (isZero(due)) return;
     if (cmp(due, '0') < 0) throw new Error('已对冲量超过挂单实成');
+    // 增量不足最小金额时继续合并同张挂单的实成。实际发单前仍以最新行情再校验一次。
+    await run.read([leg], signal);
     const spec = legRule(run.market(), leg);
     const qty = floorToStep(due, spec.quantityStep);
-    if (isZero(qty) || validateOrderAgainstSpec(qty, leg.limitPrice, spec)) {
+    const q = findLegQuote(run.market(), leg.venue, leg.symbol);
+    const minimum = minimumPrice(q, leg.orderType, orderPrice(q, leg.side, leg.orderType) ?? '0');
+    if (isZero(qty) || validateOrderAgainstSpec(qty, minimum, spec)) {
       if (!terminal) return; // 等待同单下一笔实成，永不超额取整。
       throw new Error(`${leg.symbol} 市价尾差 ${due} 不足最小成交量，须人工核对`);
     }
-    await run.read([leg], signal);
     const check = () => {
       signal.throwIfAborted();
       run.checkContinue();
       run.account(leg, qty);
       const price = quote(leg, qty);
-      if (!leg.reduceOnly) run.project([scaleLeg(leg, qty, price)]);
+      if (!leg.reduceOnly) run.project([scaleLeg(leg, qty)]);
       return price;
     };
     const price = check();
@@ -143,10 +145,11 @@ export async function executePairs(run: Runtime) {
             guard(pair, qty, true);
             if (cmp(quote(leg, qty), price) !== 0) throw new Error('发送前挂单报价已变化');
           },
-          onMakerUpdate: async (maker, terminal) => {
-            await hedgeDelta(pair, maker, terminal, hardStop);
+          onMakerUpdate: async (maker, terminal, budget) => {
+            const allowed = anySignal([hardStop, budget]);
+            await hedgeDelta(pair, maker, terminal, allowed);
             if (terminal || signal.aborted) return 'cancel';
-            await prepare(pair, hardStop);
+            await prepare(pair, allowed);
             if (signal.aborted) return 'cancel';
             run.checkContinue();
             if (run.risk().room(leg) < -1e-8) { clipped = true; return 'cancel'; }

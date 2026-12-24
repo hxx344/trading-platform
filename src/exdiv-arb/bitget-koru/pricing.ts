@@ -66,6 +66,30 @@ export function alignPriceToTick(
   return fromUnits(roundUp ? p + (tick - rem) : p - rem);
 }
 
+export function orderPrice(q: BitgetKoruLegQuote | null, side: 'buy' | 'sell', type: 'ioc' | 'post_only' | 'market'): string | null {
+  const aggressive = type !== 'post_only';
+  const price = (side === 'buy') !== aggressive ? q?.bestBid : q?.bestAsk;
+  if (!price || !q?.spec?.tickSize || cmp(price, '0') <= 0) return null;
+  return alignPriceToTick(price, q.spec.tickSize, side, aggressive ? 'aggressive' : 'passive');
+}
+
+// 预留上沿以内最高合法价，给已成挂单的增量对冲及后续追价留出空间。
+// 滑点门槛仍独立按确认时的一档校验，单批和风险预算从不向上突破授权金额。
+export function openingBudgetPrice(anchor: string, tick: string, slipBps: number): string {
+  const price = units(anchor);
+  const upper = price + price * units(numberToDecimal(slipBps)) / (10_000n * SCALE);
+  return alignPriceToTick(fromUnits(upper), tick, 'buy');
+}
+
+export function openingRiskPrice(cfg: BitgetKoruConfig, q: BitgetKoruLegQuote): number | null {
+  const type = pairOrderType(cfg, q.venue);
+  const ref = referencePriceOfLeg(q);
+  if (!type || !ref) return ref;
+  const side = (q.venue === 'bitget') === (q.symbol === KORU_SYMBOL) ? 'buy' : 'sell';
+  const anchor = orderPrice(q, side, type);
+  return anchor ? Math.max(ref, Number(openingBudgetPrice(anchor, q.spec!.tickSize, cfg.maxSlippageBps))) : null;
+}
+
 type PairConfig = { counterVenue: CounterVenue; makerVenue?: BitgetKoruConfig['makerVenue'] };
 
 /** 仅适用于 Binance 与 Bitget 的配对开平。旧 OKX 和单腿修复各自沿用原流程。 */
@@ -88,6 +112,21 @@ export function hasMarketRule(rule: ContractRule | null): boolean {
   if (!rule?.marketQuantityStep || !rule.marketMinQuantity || !rule.marketMaxQuantity) return false;
   return cmp(rule.marketQuantityStep, '0') > 0 && cmp(rule.marketMinQuantity, '0') > 0
     && cmp(rule.marketMaxQuantity, rule.marketMinQuantity) >= 0 && cmp(rule.marketMaxQuantity, rule.marketQuantityStep) >= 0;
+}
+
+/** Binance USDⓈ-M 市价单的 MIN_NOTIONAL 单独取标记价，不能用成交成本或一档替代。 */
+export function minimumPrice(q: BitgetKoruLegQuote | null, type: 'market' | 'post_only' | 'ioc', price: string): string {
+  if (type !== 'market' || q?.venue !== 'binance') return price;
+  if (!q.markPrice || cmp(q.markPrice, '0') <= 0) throw new Error(`binance:${q.symbol} 缺少市价最小名义校验所需的标记价`);
+  return q.markPrice;
+}
+
+export function positionRestriction(rule: ContractRule, side: 'buy' | 'sell'): string | null {
+  if (rule.venue !== 'binance') return null;
+  const blocked = rule.positionControlSide;
+  const direction = side === 'buy' ? 'LONG' : 'SHORT';
+  return blocked === 'BOTH' || blocked === direction
+    ? `binance:${rule.symbol} POSITION_RISK_CONTROL 限制 ${direction} 方向增仓` : null;
 }
 
 /** 校验委托数量与名义额是否满足合约 spec 的步长/上下限/最小名义额。 */
@@ -669,7 +708,7 @@ type PairSize = { symbol: BitgetKoruSymbol; shares: string };
 type SizeIssue = { reason: string; small: boolean; lower?: PairSize };
 
 /** 用共同步长计算满足两所数量与最小名义要求的可拆批数范围。 */
-function batchRange(cfg: PairConfig, market: Pick<BitgetKoruMarketView, 'legs'>, { symbol, shares }: PairSize) {
+function batchRange(cfg: PairConfig, market: Pick<BitgetKoruMarketView, 'legs'>, { symbol, shares }: PairSize, reduceOnly: boolean) {
   const issue = (reason: string, small = false) => ({ reason: symbol + ' ' + reason, small });
   const bg = findLegQuote(market, 'bitget', symbol);
   const bn = findLegQuote(market, 'binance', symbol);
@@ -688,7 +727,10 @@ function batchRange(cfg: PairConfig, market: Pick<BitgetKoruMarketView, 'legs'>,
     if (!leg.bestBid) return issue('缺少参考价');
     // 开、平取较低一侧的参考价约束最小名义额，实际批次仍须复核。
     const bid = type === 'market' ? leg.bestBid : alignPriceToTick(leg.bestBid, rule.tickSize, 'buy');
-    const notional = units(mul(step, bid));
+    const restricted = positionRestriction(rule, symbol === KORU_SYMBOL ? 'sell' : 'buy');
+    if (!reduceOnly && restricted) return issue(restricted);
+    if (leg.venue === 'binance' && type === 'market' && !leg.markPrice) return issue('缺少 Binance 标记价');
+    const notional = units(mul(step, minimumPrice(leg, type, bid)));
     if (notional <= 0n) return issue('参考价无效');
     const minQty = ceil(units(rule.minQuantity), unit);
     const minValue = ceil(units(rule.minNotionalUsd), notional);
@@ -703,12 +745,12 @@ function batchRange(cfg: PairConfig, market: Pick<BitgetKoruMarketView, 'legs'>,
 }
 
 /** 沿用预览的总批次清单。组间无需同步成交，但批数须能覆盖每个品种的单笔上限及最小量。 */
-export function pairSizeIssue(cfg: PairConfig, market: Pick<BitgetKoruMarketView, 'legs'>, legs: PairSize[]): SizeIssue | null {
+export function pairSizeIssue(cfg: PairConfig, market: Pick<BitgetKoruMarketView, 'legs'>, legs: PairSize[], reduceOnly = false): SizeIssue | null {
   if (cfg.counterVenue !== 'binance') return null;
   let binding: { symbol: BitgetKoruSymbol; least: bigint; maxUnits: bigint } | null = null;
   let most: bigint | null = null;
   for (const leg of legs) {
-    const range = batchRange(cfg, market, leg);
+    const range = batchRange(cfg, market, leg, reduceOnly);
     if ('reason' in range) return range;
     if (!binding || range.least > binding.least) binding = range;
     if (!most || range.most < most) most = range.most;
@@ -848,11 +890,14 @@ export function computeCapitalPlan(params: {
     if (px === null) missingPrice = true;
     else hynixPxMap.set(hw.symbol, px);
   }
+  const riskPrices = new Map<string, number>();
   const missingRules = counter === 'binance' && [KORU_SYMBOL, ...hynixWeights.map(h => h.symbol)].some(symbol =>
     (['bitget', 'binance'] as const).some(venue => {
       const leg = findLegQuote(market, venue, symbol);
-      return !leg?.spec || !referencePriceOfLeg(leg)
-        || (pairOrderType(config, venue) === 'market' && !hasMarketRule(leg.spec));
+      const price = leg && openingRiskPrice(config, leg);
+      if (!leg?.spec || !price) return true;
+      riskPrices.set(venue + symbol, price);
+      return pairOrderType(config, venue) === 'market' && !hasMarketRule(leg.spec);
     }));
   if (missingRules || missingPrice || koruPx === null) {
     const half = round2(totalCapital * 0.5);
@@ -889,12 +934,12 @@ export function computeCapitalPlan(params: {
     legs: CapitalPlanLegBreakdown[];
     capHit: string | null;
   } => {
-    // Binance 组合按与预览相同的共同步长、同股数及各自中价计入硬帽和档位。
+    // 股数以中价对齐，新增名义和保证金按与预览一致的两腿滑点预算封顶。
     const aligned = counter === 'binance' ? planAlignedFourLegShares({ ...config, market, targetKoruUsd: qKoruUsd }) : null;
     const koruSharesNum = counter === 'binance' ? Number(aligned?.koruShares ?? 0) : qKoruUsd / koruPx;
     const koruShares = aligned?.koruShares ?? numberToDecimal(koruSharesNum, 4);
-    const bgKoruUsd = counter === 'binance' ? koruSharesNum * koruPx : qKoruUsd;
-    const ctKoruUsd = counter === 'binance' ? koruSharesNum * ctKoruPx! : qKoruUsd;
+    const bgKoruUsd = counter === 'binance' ? koruSharesNum * riskPrices.get('bitget' + KORU_SYMBOL)! : qKoruUsd;
+    const ctKoruUsd = counter === 'binance' ? koruSharesNum * riskPrices.get(counter + KORU_SYMBOL)! : qKoruUsd;
     const bgKoruTotalUsd = bgKoruUsd + (extBg[KORU_SYMBOL] ?? 0);
     const ctKoruTotalUsd = ctKoruUsd + (extCt[KORU_SYMBOL] ?? 0);
     const ctKoruTotalShares = koruSharesNum + extCtKoruShares;
@@ -957,8 +1002,8 @@ export function computeCapitalPlan(params: {
       const pair = aligned?.hynixLegs.find(h => h.symbol === hw.symbol);
       const hShares = counter === 'binance' ? Number(pair?.shares ?? 0) : hUsd / hPx;
       const shares = pair?.shares ?? numberToDecimal(hShares, 4);
-      const bgHUsd = counter === 'binance' ? hShares * (pair?.bitgetPrice ?? 0) : hUsd;
-      const ctHUsd = counter === 'binance' ? hShares * (pair?.counterPrice ?? 0) : hUsd;
+      const bgHUsd = counter === 'binance' ? hShares * riskPrices.get('bitget' + hw.symbol)! : hUsd;
+      const ctHUsd = counter === 'binance' ? hShares * riskPrices.get(counter + hw.symbol)! : hUsd;
       const bgT = getTiersFor(market, 'bitget', hw.symbol);
       const ctT = getTiersFor(market, counter, hw.symbol);
       const bgHUsdTotal = bgHUsd + (extBg[hw.symbol] ?? 0);

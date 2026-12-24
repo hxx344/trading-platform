@@ -29,10 +29,10 @@ export function portfolio(cfg: Config, market: Market, positions: Position[], no
       }
       if (isZero(bgQty)) continue;
       if (sym !== KORU_SYMBOL && !cfg.hynixRatio) {
-        exitIssue = '存量护盾须恢复目标倍数后配对平仓';
+        exitIssue = '有存量护盾，请恢复原目标倍数（大于 0）并保存，再重新预览配对只减平仓';
         break;
       }
-      const issue = pairSizeIssue(cfg, market, [{ symbol: sym, shares: bgQty }]);
+      const issue = pairSizeIssue(cfg, market, [{ symbol: sym, shares: bgQty }], true);
       if (issue) { exitIssue = issue.reason; break; }
     }
   } else if (bg && cfg.counterVenue === 'binance' && !held.some(p => p.venue === 'okx')) {

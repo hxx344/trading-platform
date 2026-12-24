@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { copyFileSync, existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import fsPromises from 'node:fs/promises';
 import { syncBuiltinESMExports } from 'node:module';
 import { tmpdir } from 'node:os';
@@ -7,7 +7,7 @@ import { join } from 'node:path';
 import test from 'node:test';
 import { createBitgetKoruEngine } from '../src/exdiv-arb/bitget-koru/engine.ts';
 import { openBitgetKoruStore } from '../src/exdiv-arb/bitget-koru/store.ts';
-import { BitgetKoruError, EXDIV_BITGET_KORU_ACCOUNTS_FILE, KORU_SYMBOL } from '../src/exdiv-arb/bitget-koru/types.ts';
+import { BITGET_KORU_DB_FILE, BitgetKoruError, EXDIV_BITGET_KORU_ACCOUNTS_FILE, KORU_SYMBOL } from '../src/exdiv-arb/bitget-koru/types.ts';
 import { DatabaseSync } from 'node:sqlite';
 import { writeFileSync } from 'node:fs';
 import { createFakeBitgetKoruHarness as createBaseHarness } from './helpers/fake-bitget-koru.ts';
@@ -554,6 +554,99 @@ test('L205 external position conflict blocks open, ADL caps reduceOnly close lea
   }
 });
 
+for (const makerVenue of ['binance', 'bitget'] as const) {
+  for (const first of ['not_found', 'error_500', 'always_missing'] as const) {
+    test(`重启仅落盘 intent，${makerVenue} 首查 ${first} 仍按客户号撤余复查，不续发`, async t => {
+      const dir = makeTempDir();
+      const file = join(dir, BITGET_KORU_DB_FILE);
+      const snapshot = join(dir, 'before-ack.sqlite');
+      const keep = setInterval(() => {}, 1000);
+      t.after(() => { clearInterval(keep); rmSync(dir, { recursive: true, force: true }); });
+      const h = createFakeBitgetKoruHarness();
+      const fetch = h.fetch;
+      h.behavior.placeMode = () => ({ fillQty: '0', stayLive: true });
+      let crashed = false;
+      h.fetch = async (url, init) => {
+        if (crashed) throw new Error('模拟进程已退出');
+        const response = await fetch(url, init);
+        // 交易所已收到 Maker，进程尚未见 ACK。完整快照保留当时的任务、持仓与全部原号证据。
+        if (h.orders.length) {
+          const db = new DatabaseSync(file);
+          try { db.prepare('VACUUM INTO ?').run(snapshot); } finally { db.close(); }
+          crashed = true;
+          throw new Error('挂单已到交易所，回执前中断');
+        }
+        return response;
+      };
+      const original = await setupConfiguredEngine(dir, h, { maxChaseAttempts: 1 });
+      try {
+        await original.saveConfig({ makerVenue, hynixRatio: 0 }, { requestId: 'intent-config' });
+        await execWithPreview(original, 'open', { targetKoruUsd: 1001 }, { requestId: 'intent-open' });
+      } finally { original.close(); }
+      assert.equal(crashed, true);
+      assert.equal(h.orders.length, 1);
+      const maker = h.orders[0];
+      assert.equal(maker.venue, makerVenue);
+      assert.equal(maker.status, 'live');
+      copyFileSync(snapshot, file);
+      const store = openBitgetKoruStore(dir, h.now);
+      const calls: { op: string; id: string | null }[] = [];
+      let canceled = false;
+      h.behavior.queryMode = () => first === 'always_missing' ? 'not_found' : canceled ? 'normal' : first;
+      h.fetch = async (url, init) => {
+        const { pathname, searchParams } = new URL(url);
+        const bn = pathname === '/fapi/v1/order';
+        const cancel = (bn && init.method === 'DELETE') || pathname.endsWith('/mix/order/cancel-order');
+        const query = (bn && init.method === 'GET') || pathname.endsWith('/mix/order/detail');
+        if (cancel || query) {
+          const body = !bn && cancel ? JSON.parse(String(init.body)) : null;
+          const id = body ? body.clientOid ?? body.orderId : searchParams.get('origClientOrderId')
+            ?? searchParams.get('clientOid') ?? searchParams.get('orderId');
+          calls.push({ op: cancel ? 'cancel' : 'query', id });
+          if (cancel && !canceled) {
+            if (first !== 'always_missing') h.appendFill(maker, '3', maker.price);
+            canceled = true;
+          }
+        }
+        return fetch(url, init);
+      };
+      const engine = createBitgetKoruEngine({ dataDir: dir, store, fetch: h.fetch, now: h.now, handoffMinGapMs: 5 });
+      try {
+        const intent = store.getOrder(maker.clOrdId)!;
+        assert.equal(intent.status, 'intent');
+        assert.equal(intent.remoteOrdId, null);
+        assert.equal(intent.acceptedAt, undefined);
+        assert.ok(intent.lastPossibleSendAt);
+        await engine.tickAuto();
+        assert.deepEqual(calls.slice(0, 2), [{ op: 'query', id: maker.clOrdId }, { op: 'cancel', id: maker.clOrdId }]);
+        assert.equal(calls[2]?.op, 'query');
+        assert.ok(calls[2].id === maker.clOrdId || calls[2].id === maker.ordId);
+        assert.equal(maker.status, 'canceled');
+        assert.equal(store.getJob(intent.jobId)?.status, 'attention');
+        if (first === 'always_missing') {
+          // 撤单成功本身不是未成交证明。即使随后连续查无、真实仓位为零，也须保留受理证据。
+          h.advance(130_000);
+          for (let n = 0; n < 3; n++) {
+            const rec = await engine.reconcile({}, { requestId: 'intent-missing-' + n });
+            assert.equal(rec.job.status, 'attention');
+            assert.deepEqual(store.listUnresolvedOrders().map(o => o.clOrdId), [maker.clOrdId]);
+            assert.ok(engine.l205Claims().some(c => c.venue === makerVenue && c.attention && c.inFlight));
+          }
+        } else {
+          assert.equal(store.getOrder(maker.clOrdId)?.bookedFilledQty, '3');
+          assert.equal(store.listUnresolvedOrders().length, 0);
+          assert.equal(store.getAccountPosition(makerVenue, h.venues[makerVenue].uid)?.ownedQtyBySymbol[KORU_SYMBOL], '3');
+        }
+        await engine.tickAuto();
+        assert.equal(h.placedRequests.length, 1);
+      } finally {
+        engine.close();
+        store.close();
+      }
+    });
+  }
+}
+
 test('restart recovery marks unresolved orders AND running jobs with 0 unresolved orders attention, L233 handoff works', async () => {
   const dir = makeTempDir();
   const harness = createFakeBitgetKoruHarness();
@@ -949,13 +1042,15 @@ test('开平按单边限额分批，Maker 只减不跨价，调仓不能从空�
     await assert.rejects(() => execWithPreview(e, 'rebalance', {}, { requestId: 'no-open' }));
     const params = { targetKoruUsd: 20_000, sliceUsd: 5000 };
     const pre = await e.previewOpen(params);
-    assert.equal(pre.sliceCount, 4);
+    // 25 bp 两腿上沿预留也不能超过单批上限，199.9 股须拆 5 批。
+    assert.equal(pre.sliceCount, 5);
+    assert.ok(pre.legs.filter(l => l.symbol === KORU_SYMBOL).every(l => Number(l.budgetPrice) * 39.98 <= 5000));
     assert.equal(pre.totalHynixUsd, Math.round(pre.legs.filter(l => l.symbol !== KORU_SYMBOL).reduce((n, l) => n + l.notionalUsd, 0) * 100) / 100);
     assert.ok(pre.totalHynixUsd > 59_000);
     const opened = await execWithPreview(e, 'open', params, { requestId: 'sliced' });
     assert.equal(opened.job.status, 'completed', opened.job.message ?? '');
     assert.equal(opened.state.exposure.koruBitgetLongShares, '199.9');
-    assert.equal(h.orders.length, 24);
+    assert.equal(h.orders.length, 30);
     assert.equal((await e.previewRebalance({})).ok, false);
     await assert.rejects(() => execWithPreview(e, 'rebalance', { targetKoruUsd: 20_000 }, { requestId: 'no-add' }));
     const half = await e.previewClose({ closeKoruUsd: 10_000 });
@@ -967,8 +1062,8 @@ test('开平按单边限额分批，Maker 只减不跨价，调仓不能从空�
     assert.equal(closed.job.status, 'completed', closed.job.message ?? '');
     assert.equal(closed.state.exposure.koruBitgetLongShares, '0');
     assert.equal(closed.state.exposure.koruCounterShortShares, '0');
-    assert.equal(h.orders.length, 54);
-    assert.equal(new Set(h.orders.map(o => o.clOrdId)).size, 54);
+    assert.equal(h.orders.length, 60);
+    assert.equal(new Set(h.orders.map(o => o.clOrdId)).size, 60);
     for (const o of h.orders.filter(o => o.symbol === KORU_SYMBOL)) {
       if (o.venue === 'bitget') assert.ok(Number(o.qty) * Number(o.price) <= 5000);
       if (o.reduceOnly) {
@@ -1733,7 +1828,7 @@ test('分时计划固化等待，跨快照拒绝，已受理可在 90 秒间隔�
     const input = { targetKoruUsd: 10000, sliceUsd: 5000 };
     const pre = await e.previewOpen(input);
     assert.equal(pre.intervalSec, 90);
-    assert.equal(pre.sliceCount, 2);
+    assert.equal(pre.sliceCount, 3);
     await assert.rejects(e.executeOpen({ ...input, intervalSec: 0, previewId: pre.previewId, requestDigest: pre.requestDigest },
       { requestId: 'bad-gap' }), /参数/);
     const body = { ...input, previewId: pre.previewId, requestDigest: pre.requestDigest,
@@ -2036,7 +2131,11 @@ test('Maker 首查仍在挂单，后续核实满成抢先对冲，部分成交�
       assert.equal(cancels, partial ? 1 : 0);
       assert.equal(result.state.exposure.balanced, true);
       if (partial) assert.equal(result.state.exposure.koruCounterShortShares, '20');
-      else assert.equal(reads, 4);
+      else {
+        // 上沿预留后分两批，每批 3 张挂单各查一次，首单第一次返回 live 再多查一次。
+        assert.equal(result.job.schedule?.total, 2);
+        assert.equal(reads, 7);
+      }
     } finally { clearInterval(keep); e.close(); rmSync(dir, { recursive: true, force: true }); }
   }
 });

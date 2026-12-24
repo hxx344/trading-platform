@@ -1,8 +1,8 @@
 import { anySignal } from '../../any-signal.mjs';
 import { cmp, floorToStep, fromUnits, isZero, min, mul, sub, units } from '../../decimal.ts';
-import { legRule, sharedStep } from './execution.ts';
+import { budgetOf, legRule, sharedStep } from './execution.ts';
 import { sleepAbortable } from './order-runner.ts';
-import { divFloorToStep, findLegQuote, numberToDecimal, referencePriceOfLeg } from './pricing.ts';
+import { divFloorToStep, findLegQuote, minimumPrice, numberToDecimal, referencePriceOfLeg } from './pricing.ts';
 import {
   ALL_SYMBOLS, KORU_SYMBOL, type BitgetKoruConfig, type BitgetKoruJob, type BitgetKoruMarketView,
   type BitgetKoruPreviewLeg as Leg, type BitgetKoruSymbol, type ParallelProgress,
@@ -35,17 +35,21 @@ export function pairsFor(legs: Leg[]): Pair[] {
 // 每个品种最多一张 Maker。市价量严格包含在已记 Maker 的差额内，不再重复加一次。
 export function deviationRisk(
   cfg: BitgetKoruConfig, market: Market, owned: { bitget: Shares; binance: Shares },
-  available: number, orders: BitgetKoruJob['orders'], symbols: Set<BitgetKoruSymbol>,
+  available: number, orders: BitgetKoruJob['orders'], symbols: Set<BitgetKoruSymbol>, reduceOnly = false,
 ) {
   const r = cfg.hynixRatio;
   const prices = new Map<BitgetKoruSymbol, number>();
   let current = 0, low = 0, high = 0;
-  const limit = Math.min(cfg.maxDeviationUsd, Math.max(0, available) /
+  // L084 只减需遵守用户偏离上限，但不占用新增保证金。
+  const limit = reduceOnly ? cfg.maxDeviationUsd : Math.min(cfg.maxDeviationUsd, Math.max(0, available) /
     (Math.max(1, r) * Math.max(0.05, cfg.lagDropPct / 100)));
   if (!Number.isFinite(limit)) throw new Error('缺少双方可用保证金');
   for (const sym of ALL_SYMBOLS) {
     const bg = Number(owned.bitget[sym]), bn = Number(owned.binance[sym]);
     if (!symbols.has(sym) && !bg && !bn) continue;
+    if (!r && sym !== KORU_SYMBOL && (bg || bn)) {
+      throw new Error('存在存量海力士护盾，请在配置中恢复原目标倍数（大于 0）并保存，再重新预览配对只减平仓');
+    }
     const a = referencePriceOfLeg(findLegQuote(market, 'bitget', sym));
     const b = referencePriceOfLeg(findLegQuote(market, 'binance', sym));
     if (!a || !b) throw new Error(`${sym} 缺少偏离参考价`);
@@ -92,7 +96,8 @@ export function pairMinimum(market: Market, pair: Pair): string {
   let minimum = step;
   for (const leg of legs) {
     const spec = legRule(market, leg);
-    const px = units(leg.limitPrice);
+    const q = findLegQuote(market, leg.venue, leg.symbol);
+    const px = units(minimumPrice(q, leg.orderType, leg.limitPrice));
     const notional = units(spec.minNotionalUsd) * units('1');
     for (const qty of [units(spec.minQuantity), (notional + px - 1n) / px]) {
       if (qty > minimum) minimum = (qty + step - 1n) / step * step;
@@ -116,10 +121,9 @@ export function fitRisk(market: Market, pair: Pair, requested: string, risk: Ris
   return cmp(qty, minimum) >= 0 ? qty : '0';
 }
 
-export function scaleLeg(leg: Leg, shares: string, price = leg.limitPrice): Leg {
-  const notionalUsd = Number(mul(shares, price));
-  return { ...leg, shares, limitPrice: price, notionalUsd,
-    estimatedFeeUsd: leg.estimatedFeeUsd * notionalUsd / Number(mul(leg.shares, leg.limitPrice)) };
+export function scaleLeg(leg: Leg, shares: string): Leg {
+  return { ...leg, shares, notionalUsd: Number(mul(shares, budgetOf(leg))),
+    estimatedFeeUsd: leg.estimatedFeeUsd * Number(shares) / Number(leg.shares) };
 }
 
 type Runner = {

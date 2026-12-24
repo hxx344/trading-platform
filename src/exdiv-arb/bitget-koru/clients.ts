@@ -338,7 +338,8 @@ function orderDirection(venue: 'bitget' | 'binance', row: Record<string, unknown
   const pos = positionSide(venue === 'bitget' ? row.posSide : row.positionSide);
   const flag = reduceFlag(row.reduceOnly);
   if (venue === 'bitget' && (pos !== 'net' || (row.posMode != null && row.posMode !== 'one_way_mode')
-    || (row.marginMode != null && row.marginMode !== 'crossed') || (row.marginCoin != null && row.marginCoin !== 'USDT'))) {
+    || (row.marginMode != null && row.marginMode !== 'crossed')
+    || (row.marginCoin != null && (typeof row.marginCoin !== 'string' || row.marginCoin.toLowerCase() !== 'usdt')))) {
     throw new ShapeError('Bitget 委托与 USDT 全仓单向模式冲突');
   }
   // Binance 双向持仓下请求不能发 reduceOnly，交易所即使回显 false 也要按实际持仓方向判断开平。

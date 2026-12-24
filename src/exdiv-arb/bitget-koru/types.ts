@@ -327,6 +327,7 @@ export interface ContractRule {
   venue: BitgetKoruVenue;
   symbol: BitgetKoruSymbol;
   venueSymbol: string;
+  positionControlSide?: 'NONE' | 'SHORT' | 'LONG' | 'BOTH';
   tickSize: string;
   quantityStep: string;
   marketQuantityStep?: string;
@@ -543,6 +544,7 @@ export interface BitgetKoruOrderRecord {
   acceptedAt?: number;
   /** 同号异主后只有重新核实原单才能撤余，不随重启或失败查询清除。 */
   ownerConflict?: true;
+  receiptConflict?: string;
   lastPossibleSendAt: number | null;
   consecutiveMisses: number;
   lastError: string | null;
@@ -562,6 +564,7 @@ export interface BitgetKoruSettledBarrier {
   tif: 'post_only' | 'ioc' | 'market';
   qty: string;
   price: string;
+  filledQty?: string;
   settledAt: number;
 }
 
@@ -613,6 +616,8 @@ export interface BitgetKoruPreviewLeg {
   orderType: 'post_only' | 'ioc' | 'market';
   shares: string;
   limitPrice: string;
+  /** 开仓按允许滑点预留，平仓市价按已知最贵档估算。limitPrice 仍是确认时的一档锚点。 */
+  budgetPrice?: string;
   notionalUsd: number;
   estimatedFeeUsd: number;
   role: BitgetKoruOrderRole;

@@ -198,14 +198,19 @@ test('市价步长、两所各自名义与所选费率进入本金上限，按�
   market.legs[3].spec!.marketQuantityStep = '0.5';
   const plan = () => computeCapitalPlan({ config: cfg, market });
   const normal = plan();
-  assert.deepEqual(normal.legsBreakdown.map(l => [l.shares, l.notionalUsd]), [['19.8', 1980], ['19.8', 2376]]);
+  // 两腿分别按 100.05、120.05 确认，一档上方 25bp 以内预留至 100.30、120.35。
+  assert.deepEqual(normal.legsBreakdown.map(l => [l.shares, l.notionalUsd]), [['19.8', 1985.94], ['19.8', 2382.93]]);
   assert.equal(normal.safeMaxKoruUsd, 2178);
   assert.equal(normal.expectedGrossDividendUsd, 39.6);
   assert.equal(normal.roundTripMakerTakerFeeUsd, 2.38);
   cfg.makerVenue = 'bitget';
   const reverse = plan();
-  assert.equal(reverse.safeMaxKoruShares, '20');
-  assert.equal(reverse.roundTripMakerTakerFeeUsd, 3.2);
+  // 反向的共同步长为 0.5。20 股按 120.30 预留会超过 2400 硬帽。
+  assert.equal(reverse.safeMaxKoruShares, '19.5');
+  assert.equal(reverse.roundTripMakerTakerFeeUsd, 3.13);
+  cfg.maxSlippageBps = 0;
+  assert.equal(plan().safeMaxKoruShares, '20');
+  assert.equal(plan().roundTripMakerTakerFeeUsd, 3.2);
   delete market.legs[3].spec!.marketMaxQuantity;
   assert.equal(plan().safeMaxKoruUsd, 0);
 });

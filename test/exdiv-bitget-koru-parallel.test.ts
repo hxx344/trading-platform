@@ -8,7 +8,8 @@ import { createBinanceClient } from '../src/exdiv-arb/bitget-koru/clients.ts';
 import { createBitgetKoruEngine } from '../src/exdiv-arb/bitget-koru/engine.ts';
 import { executeSingleOrder, type OrderRunnerDeps } from '../src/exdiv-arb/bitget-koru/order-runner.ts';
 import { openBitgetKoruStore } from '../src/exdiv-arb/bitget-koru/store.ts';
-import { ALL_SYMBOLS, KORU_SYMBOL, SKHYNIX_SYMBOL, type BinanceAccountMode, type BitgetKoruJob } from '../src/exdiv-arb/bitget-koru/types.ts';
+import { ALL_SYMBOLS, KORU_SYMBOL, SKHY_SYMBOL, SKHYNIX_SYMBOL, type BinanceAccountMode, type BitgetKoruJob,
+  type BitgetKoruSymbol, type ContractRule } from '../src/exdiv-arb/bitget-koru/types.ts';
 import type { FetchLike } from '../src/live/http.ts';
 import { createFakeBitgetKoruHarness } from './helpers/fake-bitget-koru.ts';
 
@@ -16,7 +17,7 @@ type Maker = 'binance' | 'bitget';
 const opposite = (venue: Maker): Maker => venue === 'bitget' ? 'binance' : 'bitget';
 let id = 0;
 
-async function fixture(t: TestContext, maker: Maker, mode: BinanceAccountMode, ratio: number, wait = 0) {
+async function fixture(t: TestContext, maker: Maker, mode: BinanceAccountMode, ratio: number, wait = 0, attempts = 1) {
   const dir = mkdtempSync(join(tmpdir(), 'bk-paired-'));
   const h = createFakeBitgetKoruHarness();
   const key = `${process.pid}-${++id}`;
@@ -33,7 +34,7 @@ async function fixture(t: TestContext, maker: Maker, mode: BinanceAccountMode, r
   const create = () => {
     const store = openBitgetKoruStore(dir, h.now);
     const engine = createBitgetKoruEngine({
-      dataDir: dir, store, now: h.now, fetch, chaseWaitMs: wait, maxChaseAttempts: 1, handoffMinGapMs: 2,
+      dataDir: dir, store, now: h.now, fetch, chaseWaitMs: wait, maxChaseAttempts: attempts, handoffMinGapMs: 2,
     });
     return { store, engine };
   };
@@ -384,24 +385,45 @@ test('重启持锁查撤两组未决 Maker，及时入账原单末笔，保留�
   assert.ok(f.engine.l205Claims().some(c => c.venue === 'binance' && c.attention));
 });
 
-test('挂单列表先于 KORU 回执时按同任务完整身份识别，海力士可以先完成第二批', async t => {
-  const { engine, h, net, store } = await fixture(t, 'binance', 'standard', 1.5, 200);
+async function delayedKoruAck(t: TestContext, reply: 'normal' | 'different-id' | 'rejected') {
+  const { engine, h, net, store } = await fixture(t, 'binance', 'standard', 1.5, 200, 3);
   const params = { targetKoruUsd: 2400, sliceUsd: 1300, intervalSec: 0 };
   const pre = await engine.previewOpen(params);
+  assert.equal(pre.ok, true, pre.blockers.join('，'));
   assert.equal(pre.sliceCount, 2);
   let release!: () => void;
   const proceed = new Promise<void>(resolve => { release = resolve; });
   const timeout = setTimeout(release, 6000);
   t.after(() => clearTimeout(timeout));
   let second = false, earlyId: string | null | undefined;
-  h.behavior.placeMode = (venue, body, n) => venue === 'binance' && body.symbol === KORU_SYMBOL && n === 1
+  const cancels: string[] = [], details: string[] = [], trades: string[] = [];
+  h.behavior.placeMode = (venue, body) => venue === 'binance' && body.symbol === KORU_SYMBOL
+    && !h.orders.some(o => o.symbol === KORU_SYMBOL)
     ? { fillQty: '0', stayLive: true } : 'fill';
   net.fetch = async (url, init) => {
+    const { pathname, searchParams } = new URL(url);
+    if (searchParams.get('symbol') === KORU_SYMBOL && pathname.startsWith('/fapi/v1/')) {
+      const id = searchParams.get('orderId') ?? '';
+      if (init.method === 'DELETE') {
+        cancels.push(id);
+        // 交易所已经开始撮合原单。撤单到达前的末笔只能通过原号重新核对。
+        if (cancels.length === 1 && reply !== 'normal') h.appendFill(h.orders[0], '3', '100.10');
+      } else if (cancels.length && pathname.endsWith('/order')) details.push(id);
+      else if (cancels.length && pathname.endsWith('/userTrades')) trades.push(id);
+    }
     const res = await h.fetch(url, init);
     if (init.method !== 'POST' || !url.includes('/fapi/v1/order')) return res;
     const maker = h.orders[0];
     if (String(init.body).includes('KORUUSDT') && maker.status === 'live') {
       await proceed;
+      if (reply === 'different-id') {
+        const ack = await res.json() as Record<string, unknown>;
+        return Response.json({ ...ack, orderId: '987654321' });
+      }
+      if (reply === 'rejected') {
+        // 单独的 -5022 是允许追价的 Post-Only 拒绝，此处与已核实的活单矛盾。
+        return Response.json({ code: -5022, msg: 'Due to the order could not be executed as maker' }, { status: 400 });
+      }
       h.appendFill(maker, maker.qty, maker.price);
     } else if (!second && h.orders.filter(o => o.symbol === SKHYNIX_SYMBOL && o.venue === 'binance').length === 2) {
       second = maker.status === 'live';
@@ -414,9 +436,86 @@ test('挂单列表先于 KORU 回执时按同任务完整身份识别，海力�
     { requestId: 'independent' });
   assert.equal(second, true, result.job.message ?? '');
   assert.equal(earlyId, h.orders[0].ordId);
+  return { result, h, store, cancels, details, trades };
+}
+
+test('挂单列表先于 KORU 回执时按同任务完整身份识别，海力士可以先完成第二批', async t => {
+  const { result, h } = await delayedKoruAck(t, 'normal');
   assert.equal(result.job.status, 'completed', result.job.message ?? '');
   assert.equal(h.orders.length, 12);
   assert.equal(result.state.exposure.balanced, true);
+});
+
+for (const reply of ['different-id', 'rejected'] as const) {
+  test(`挂单列表先于 KORU 回执，${reply === 'different-id' ? '异号受理' : '迟到拒绝'}时按已证原号撤余，保留末笔与冲突待核`, async t => {
+    const { result, h, store, cancels, details, trades } = await delayedKoruAck(t, reply);
+    const original = h.orders[0];
+    assert.equal(original.symbol, KORU_SYMBOL);
+    assert.deepEqual(cancels, [original.ordId]);
+    assert.ok(details.length && details.every(id => id === original.ordId));
+    assert.ok(trades.length && trades.every(id => id === original.ordId));
+    assert.equal(original.status, 'canceled');
+    assert.equal(original.filledQty, '3');
+    assert.equal(result.job.status, 'attention', result.job.message ?? '');
+    const pending = store.listUnresolvedOrders().filter(o => o.symbol === KORU_SYMBOL);
+    assert.equal(pending.length, 1);
+    const order = pending[0];
+    assert.equal(order.clOrdId, original.clOrdId);
+    assert.equal(order.remoteOrdId, original.ordId);
+    assert.equal(order.status, 'uncertain');
+    assert.equal(order.filledQty, '3');
+    assert.match(order.lastError ?? '', /冲突|矛盾|不一致/);
+    assert.equal(h.placedRequests.filter(r => r.body.symbol === KORU_SYMBOL).length, 1);
+    assert.deepEqual(result.job.orders.filter(o => o.symbol === KORU_SYMBOL).map(o => o.clOrdId), [original.clOrdId]);
+  });
+}
+
+test('受理后挂单列表已见部成 3 股，撤单不带量且详情回退至零，重启仍保留原号及未核成交下界', async t => {
+  const f = await fixture(t, 'binance', 'standard', 0);
+  const { h, net } = f;
+  let afterAck = false, canceled = false, lateZero = false;
+  h.behavior.placeMode = () => ({ fillQty: '0', stayLive: true });
+  h.behavior.fillsEmptyWhenFilled = { binance: true };
+  net.fetch = async (url, init) => {
+    const res = await h.fetch(url, init);
+    const maker = h.orders[0];
+    if (!maker) return res;
+    const path = new URL(url).pathname;
+    if (path.endsWith('/openOrders') && maker.status === 'live') {
+      const known = f.store.getOrder(maker.clOrdId);
+      if (known?.remoteOrdId === maker.ordId && known.acceptedAt != null) {
+        afterAck = true;
+        const rows = await res.json() as Record<string, unknown>[];
+        return Response.json(rows.map(o => o.clientOrderId === maker.clOrdId
+          ? { ...o, status: 'PARTIALLY_FILLED', executedQty: '3', avgPrice: maker.price } : o));
+      }
+    }
+    if (path === '/fapi/v1/order' && init.method === 'DELETE') {
+      canceled = true;
+      return Response.json({ symbol: maker.symbol, orderId: maker.ordId, clientOrderId: maker.clOrdId });
+    }
+    if (canceled && path === '/fapi/v1/order' && init.method === 'GET') {
+      lateZero = maker.status === 'canceled' && maker.filledQty === '0';
+    }
+    return res;
+  };
+  const { job } = await (await f.prepare('open')).execute();
+  assert.ok(afterAck && canceled && lateZero, job.message ?? '');
+  assert.equal(job.status, 'attention', job.message ?? '');
+  const evidence = () => {
+    const [o] = f.store.listUnresolvedOrders();
+    assert.equal(o.clOrdId, h.orders[0].clOrdId);
+    assert.equal(o.remoteOrdId, h.orders[0].ordId);
+    assert.equal(o.status, 'uncertain');
+    assert.equal(o.filledQty, '3');
+    assert.equal(o.bookedFilledQty, '0');
+    assert.equal(f.engine.stateView().exposure.koruCounterShortShares, '0');
+    assert.equal(h.placedRequests.length, 1);
+  };
+  evidence();
+  await f.restart();
+  await f.engine.tickAuto();
+  evidence();
 });
 
 test('两侧较低可用保证金收紧偏离上限，不足共同最小量拒绝开仓，零倍数仅执行 KORU', async t => {
@@ -441,6 +540,241 @@ test('两侧较低可用保证金收紧偏离上限，不足共同最小量拒�
     { requestId: 'pure-open' });
   assert.equal(result.job.status, 'completed', result.job.message ?? '');
   assert.deepEqual(h.orders.map(o => o.symbol), [KORU_SYMBOL, KORU_SYMBOL]);
+});
+
+function binanceControls({ net, h }: Awaited<ReturnType<typeof fixture>>) {
+  const controls: Partial<Record<BitgetKoruSymbol, ContractRule['positionControlSide']>> = {};
+  net.fetch = async (url, init) => {
+    const response = await h.fetch(url, init);
+    if (new URL(url).pathname !== '/fapi/v1/exchangeInfo') return response;
+    const info = await response.json() as { symbols: { symbol: BitgetKoruSymbol; filters: Record<string, unknown>[] }[] };
+    for (const row of info.symbols) {
+      const positionControlSide = controls[row.symbol];
+      if (positionControlSide) row.filters.push({ filterType: 'POSITION_RISK_CONTROL', positionControlSide });
+    }
+    return Response.json(info);
+  };
+  return controls;
+}
+
+for (const [maker, mode] of [['binance', 'standard'], ['bitget', 'portfolio-margin']] as const) {
+  test(`POSITION_RISK_CONTROL 在 ${maker} 挂单时逐合约拦截币安新增方向，NONE 和反向限制不误拦`, async t => {
+    const f = await fixture(t, maker, mode, 1.5);
+    const sides = binanceControls(f);
+    for (const sym of ALL_SYMBOLS) {
+      const restricted = sym === KORU_SYMBOL ? 'SHORT' : 'LONG';
+      for (const side of [restricted, 'BOTH', 'NONE', restricted === 'LONG' ? 'SHORT' : 'LONG'] as const) {
+        sides[sym] = side;
+        await f.engine.refreshMarket({ force: true });
+        const pre = await f.engine.previewOpen({ targetKoruUsd: 1001 });
+        const blocked = side === restricted || side === 'BOTH';
+        assert.equal(pre.ok, !blocked, `${sym} ${side} ${pre.blockers.join('，')}`);
+        if (blocked) assert.ok(pre.blockers.some(b => b.includes(sym)), pre.blockers.join('，'));
+      }
+      sides[sym] = 'NONE';
+    }
+    assert.equal(f.h.placedRequests.length, 0);
+  });
+
+  test(`POSITION_RISK_CONTROL 从 NONE 转为 BOTH，${mode} 三个合约仍可配对只减`, async t => {
+    const f = await fixture(t, maker, mode, 1.5);
+    const sides = binanceControls(f);
+    for (const sym of ALL_SYMBOLS) sides[sym] = 'NONE';
+    await f.engine.refreshMarket({ force: true });
+    const opened = await (await f.prepare('open')).execute();
+    assert.equal(opened.job.status, 'completed', opened.job.message ?? '');
+    for (const sym of ALL_SYMBOLS) sides[sym] = 'BOTH';
+    await f.engine.refreshMarket({ force: true });
+    const closed = await (await f.prepare('close')).execute();
+    assert.equal(closed.job.status, 'completed', closed.job.message ?? '');
+    assert.equal(closed.job.orders.length, 6);
+    assert.ok(closed.job.orders.every(o => o.reduceOnly && o.status === 'filled'));
+    assert.deepEqual(f.h.venues.bitget.positions, []);
+    assert.deepEqual(f.h.venues.binance.positions, []);
+  });
+
+  test(`POSITION_RISK_CONTROL 在 ${maker} 挂单存续时转为 SHORT，立即撤余并禁止追价`, async t => {
+    const f = await fixture(t, maker, mode, 0, 3000, 3);
+    const sides = binanceControls(f);
+    sides[KORU_SYMBOL] = 'NONE';
+    await f.engine.refreshMarket({ force: true });
+    f.h.behavior.placeMode = () => ({ fillQty: '0', stayLive: true });
+    f.h.behavior.onPlaceHook = () => { sides[KORU_SYMBOL] = 'SHORT'; };
+    const events: string[] = [];
+    const fetch = f.net.fetch;
+    f.net.fetch = async (url, init) => {
+      const path = new URL(url);
+      if (f.h.orders[0]?.status === 'live' && path.pathname.endsWith('/exchangeInfo')) events.push('refresh');
+      if (init.method === 'DELETE' || path.pathname.endsWith('/cancel-order')) {
+        const id = init.method === 'DELETE' ? path.searchParams.get('orderId') : JSON.parse(String(init.body)).orderId;
+        events.push(`cancel-${id}`);
+      }
+      return fetch(url, init);
+    };
+    const { job } = await (await f.prepare('open')).execute();
+    assert.match(job.message ?? '', /规格|限制|SHORT/);
+    assert.notEqual(job.status, 'completed');
+    assert.equal(f.h.placedRequests.length, 1);
+    const original = f.h.orders[0];
+    assert.equal(events[0], 'refresh');
+    assert.deepEqual(events.filter(e => e.startsWith('cancel-')), [`cancel-${original.ordId}`]);
+    assert.equal(original.status, 'canceled');
+    assert.equal(f.store.listUnresolvedOrders().length, 0);
+  });
+}
+
+test('Binance MARKET 最低名义按标记价逐批校验，买一达标不能替代标记价', async t => {
+  const { h, engine, net } = await fixture(t, 'bitget', 'standard', 0);
+  // 0.11 股拆成 0.05 和 0.06 股，首批买一折算为 5 USD，标记价仅为 4.95 USD。
+  const params = { targetKoruUsd: 11.1, sliceUsd: 6.1 };
+  const book = { bid: '100.00', ask: '100.10', mark: '100' };
+  h.behavior.bookPrices = { [KORU_SYMBOL]: book };
+  await engine.refreshMarket({ force: true });
+  const allowed = await engine.previewOpen(params);
+  assert.equal(allowed.ok, true, allowed.blockers.join('，'));
+  assert.equal(allowed.totalKoruShares, '0.11');
+  assert.equal(allowed.sliceCount, 2);
+  book.mark = '99';
+  await engine.refreshMarket({ force: true });
+  const blocked = await engine.previewOpen(params);
+  assert.equal(blocked.ok, false);
+  assert.match(blocked.blockers.join('，'), /标记价|名义|最小/);
+  net.fetch = async (url, init) => {
+    const response = await h.fetch(url, init);
+    const path = new URL(url);
+    if (path.pathname !== '/fapi/v1/premiumIndex' || path.searchParams.get('symbol') !== KORU_SYMBOL) return response;
+    const premium = await response.json() as Record<string, unknown>;
+    delete premium.markPrice;
+    return Response.json(premium);
+  };
+  await engine.refreshMarket({ force: true });
+  const missing = await engine.previewOpen({ targetKoruUsd: 1001 });
+  assert.equal(missing.ok, false);
+  assert.match(missing.blockers.join('，'), /标记价/);
+  assert.equal(h.placedRequests.length, 0);
+});
+
+test('Binance MARKET 最低名义在挂单后因标记价下跌不再满足，保持 Bitget 原单累计后只发增量', async t => {
+  const { h, prepare, net, store, engine } = await fixture(t, 'bitget', 'standard', 0, 3000);
+  const book = { bid: '100.00', ask: '100.10', mark: '100' };
+  h.behavior.bookPrices = { [KORU_SYMBOL]: book };
+  await engine.refreshMarket({ force: true });
+  const hedges: [string, string, unknown, unknown][] = [];
+  h.behavior.placeMode = venue => venue === 'bitget' ? { fillQty: '0.05', stayLive: true } : 'fill';
+  h.behavior.onPlaceHook = (venue, body) => {
+    if (venue === 'bitget') book.mark = '99';
+    if (venue === 'binance') hedges.push([h.orders[0].status, h.orders[0].filledQty, body.type, body.quantity]);
+  };
+  net.fetch = async (url, init) => {
+    const maker = h.orders[0];
+    if (maker?.status === 'partially_filled' && new URL(url).pathname.endsWith('/mix/order/detail')) {
+      const booked = store.getOrder(maker.clOrdId)?.bookedFilledQty;
+      if (booked === '0.05') h.appendFill(maker, '0.01', '100');
+      if (booked === '0.06') h.appendFill(maker, '9.94', '100');
+    }
+    return h.fetch(url, init);
+  };
+  const { job, state } = await (await prepare('open')).execute();
+  assert.equal(job.status, 'completed', job.message ?? '');
+  assert.deepEqual(hedges, [['partially_filled', '0.06', 'MARKET', '0.06'], ['filled', '10', 'MARKET', '9.94']]);
+  assert.equal(h.placedRequests.length, 3);
+  assert.equal(state.exposure.balanced, true);
+});
+
+test('Binance MARKET 最低名义在 Bitget 部成后仍不足，撤余核清 0.05 股残腿待核，不上取整', async t => {
+  const { h, prepare, engine, store } = await fixture(t, 'bitget', 'portfolio-margin', 0);
+  h.behavior.bookPrices = { [KORU_SYMBOL]: { bid: '100.00', ask: '100.10', mark: '99' } };
+  await engine.refreshMarket({ force: true });
+  h.behavior.placeMode = venue => venue === 'bitget' ? { fillQty: '0.05', stayLive: true } : 'fill';
+  const { execute } = await prepare('open');
+  const { job, state } = await execute();
+  assert.equal(job.status, 'attention', job.message ?? '');
+  assert.equal(h.orders[0].status, 'canceled');
+  assert.equal(store.getOrder(h.orders[0].clOrdId)?.bookedFilledQty, '0.05');
+  assert.equal(state.exposure.koruBitgetLongShares, '0.05');
+  assert.equal(state.exposure.koruCounterShortShares, '0');
+  assert.match(job.message ?? '', /市价尾差|最小|最低|名义|标记价/);
+  assert.equal((await execute()).job.id, job.id);
+  assert.equal(h.placedRequests.length, 1);
+});
+
+async function pairedPosition(t: TestContext) {
+  const f = await fixture(t, 'binance', 'standard', 1.5);
+  const { engine, h } = f;
+  await engine.saveConfig({ maxDeviationUsd: 2500, resumeDeviationUsd: 500 }, { requestId: 'set-limit' });
+  const params = { targetKoruUsd: 2250 };
+  const pre = await engine.previewOpen(params);
+  assert.equal(pre.ok, true, pre.blockers.join('，'));
+  const opened = await engine.executeOpen({ ...params, previewId: pre.previewId, requestDigest: pre.requestDigest },
+    { requestId: 'seed-paired' });
+  assert.equal(opened.job.status, 'completed', opened.job.message ?? '');
+  assert.equal(opened.state.exposure.balanced, true);
+  assert.equal(h.orders.length, 6);
+  assert.ok(ALL_SYMBOLS.every(sym => h.orders.some(o => o.symbol === sym && o.venue === 'binance' && o.status === 'filled')));
+  return f;
+}
+
+test('2250 USD 配平后任一侧或双侧可用保证金为零，禁止新增，配对只减沿用配置偏离上限', async t => {
+  const { h, engine } = await pairedPosition(t);
+  for (const [bg, bn] of [[0, 35000], [25000, 0], [0, 0]]) {
+    h.venues.bitget.availableUsd = bg;
+    h.venues.binance.availableUsd = bn;
+    await engine.refreshMarket({ force: true });
+    const add = await engine.previewOpen({ targetKoruUsd: 2250 });
+    assert.equal(add.ok, false);
+    assert.match(add.blockers.join('，'), /保证金|偏离上限|共同最小/);
+    const close = await engine.previewClose({ fullClose: true });
+    assert.equal(close.ok, true, close.blockers.join('，'));
+    assert.equal(close.parallel?.effectiveLimitUsd, 2500);
+    assert.equal(close.legs.length, 6);
+    assert.ok(close.legs.every(l => l.reduceOnly));
+    assert.equal(h.placedRequests.length, 6);
+    if (bg || bn) continue;
+    const result = await engine.executeClose({ fullClose: true, previewId: close.previewId, requestDigest: close.requestDigest },
+      { requestId: 'reduce-without-margin' });
+    assert.equal(result.job.status, 'completed', result.job.message ?? '');
+    assert.equal(result.job.parallel?.effectiveLimitUsd, 2500);
+    assert.ok(result.job.orders.every(o => o.reduceOnly && o.status === 'filled'));
+    assert.deepEqual(h.venues.bitget.positions, []);
+    assert.deepEqual(h.venues.binance.positions, []);
+  }
+});
+
+test('零倍数不忽略已有护盾，明确要求恢复正倍数，恢复后按偏离上限分量只减', async t => {
+  const { h, engine } = await pairedPosition(t);
+  const limit = 1200;
+  await engine.saveConfig({ hynixRatio: 0, maxDeviationUsd: limit, resumeDeviationUsd: 500 }, { requestId: 'zero-with-shield' });
+  const blocked = await engine.previewClose({ fullClose: true });
+  assert.equal(blocked.ok, false);
+  const message = blocked.blockers.join('，');
+  assert.match(message, /护盾|海力士/);
+  assert.match(message, /恢复|设置|设为|调整|调回|改为/);
+  assert.match(message, /倍数/);
+  assert.match(message, /正数|正.{0,4}倍数|大于\s*0|非零|>\s*0/);
+  assert.equal(h.placedRequests.length, 6);
+
+  await engine.saveConfig({ hynixRatio: 1.5 }, { requestId: 'restore-ratio' });
+  const pre = await engine.previewClose({ fullClose: true });
+  assert.equal(pre.ok, true, pre.blockers.join('，'));
+  assert.equal(pre.parallel?.effectiveLimitUsd, limit);
+  // 替身逐单即时实成，按每笔 Binance 挂单发送前的实际剩余仓推算该笔满成后的偏离。
+  const worst: number[] = [];
+  h.behavior.onPlaceHook = (venue, body) => {
+    if (venue !== 'binance') return;
+    const positions = h.venues.binance.positions!;
+    const value = positions.reduce((d, p) => d - Number(p.signedQty) * Number(p.markPx) / (p.symbol === KORU_SYMBOL ? 1 : 1.5), 0);
+    const mark = positions.find(p => p.symbol === body.symbol)?.markPx;
+    const change = Number(body.quantity) * Number(mark) * (body.symbol === KORU_SYMBOL ? -1 : 1 / 1.5);
+    worst.push(Math.abs(value + change));
+  };
+  const result = await engine.executeClose({ fullClose: true, previewId: pre.previewId, requestDigest: pre.requestDigest },
+    { requestId: 'close-with-restored-ratio' });
+  assert.equal(result.job.status, 'completed', result.job.message ?? '');
+  assert.equal(result.job.parallel?.effectiveLimitUsd, limit);
+  assert.ok(worst.length > 3 && worst.every(d => d <= limit + 1e-8), JSON.stringify(worst));
+  assert.ok(result.job.orders.every(o => o.reduceOnly));
+  assert.deepEqual(h.venues.bitget.positions, []);
+  assert.deepEqual(h.venues.binance.positions, []);
 });
 
 test('挂单已受理但首次写盘失败时按客户号撤余，保留意图与全局锁停', async t => {

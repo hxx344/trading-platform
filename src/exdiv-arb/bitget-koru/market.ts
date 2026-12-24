@@ -321,11 +321,22 @@ export function createBitgetKoruMarket(options: BitgetKoruMarketOptions = {}): B
       const lotFilter = symRow.filters.find(f => isRecord(f) && f.filterType === 'LOT_SIZE') as Record<string, unknown> | undefined;
       const marketFilters = symRow.filters.filter(f => isRecord(f) && f.filterType === 'MARKET_LOT_SIZE');
       const marketFilter = marketFilters.length === 1 && isRecord(marketFilters[0]) ? marketFilters[0] : undefined;
+      let positionControlSide: ContractRule['positionControlSide'];
+      for (const filter of symRow.filters) {
+        if (!isRecord(filter) || filter.filterType !== 'POSITION_RISK_CONTROL') continue;
+        if (positionControlSide !== undefined) throw new ShapeError('Binance POSITION_RISK_CONTROL 重复');
+        const side = filter.positionControlSide;
+        if (side !== 'NONE' && side !== 'SHORT' && side !== 'LONG' && side !== 'BOTH') {
+          throw new ShapeError('Binance POSITION_RISK_CONTROL 的 positionControlSide 无效');
+        }
+        positionControlSide = side;
+      }
       const minNotionalFilter = symRow.filters.find(f => isRecord(f) && (f.filterType === 'MIN_NOTIONAL' || f.filterType === 'NOTIONAL')) as Record<string, unknown> | undefined;
       leg.spec = {
         venue: 'binance',
         symbol,
         venueSymbol: symbol,
+        ...(positionControlSide !== undefined && { positionControlSide }),
         tickSize: requiredPositiveDecimal(priceFilter?.tickSize, 'tickSize'),
         quantityStep: requiredPositiveDecimal(lotFilter?.stepSize, 'stepSize'),
         minQuantity: requiredPositiveDecimal(lotFilter?.minQty, 'minQty'),

@@ -1,7 +1,7 @@
 import { ALL_SYMBOLS, KORU_SYMBOL, type BitgetKoruConfig as Config, type BitgetKoruMarketView as Market,
   type BitgetKoruSymbol as Symbol, type BitgetKoruVenue as Venue } from './types.ts';
 import { available, bookValue, entryQuote, feeRate, money, sideSign } from './economics.ts';
-import { computeTieredMargin, findLegQuote, getTiersFor, pairSizeIssue, parseUtc8TimestampMs, planAlignedFourLegShares,
+import { computeTieredMargin, findLegQuote, getTiersFor, openingRiskPrice, pairOrderType, pairSizeIssue, parseUtc8TimestampMs, planAlignedFourLegShares,
   referencePriceOfLeg, shockPct, splittableInput } from './pricing.ts';
 import type { DeskPlan } from './desk-model.ts';
 
@@ -65,13 +65,16 @@ export function stressPlan(cfg: Config, market: Market, now: number, target: num
           const book = bookValue(cfg, leg, sign * added);
           if (book === null || bookValue(cfg, leg, -sign * added) === null) fit = false;
           if (cfg.counterVenue === 'binance' && (leg.spreadBps ?? Infinity) > cfg.maxSpreadBps) fit = false;
-          if ((cfg.counterVenue === 'okx' && added < Number(leg.spec!.minQuantity)) || (book ?? Infinity) < Number(leg.spec!.minNotionalUsd)) small = true;
-          const capValue = Math.max(usd, existing * px + (book ?? 0));
+          const bnMarket = leg.venue === 'binance' && pairOrderType(cfg, leg.venue) === 'market';
+          if ((cfg.counterVenue === 'okx' && added < Number(leg.spec!.minQuantity))
+            || (!bnMarket && (book ?? Infinity) < Number(leg.spec!.minNotionalUsd))) small = true;
+          const reserved = cfg.counterVenue === 'binance' ? added * (openingRiskPrice(cfg, leg) ?? Infinity) : book ?? 0;
+          const capValue = Math.max(usd, existing * px + reserved);
           if ((a.venue === 'okx' && sym === KORU_SYMBOL ? qty : capValue) > a.cap[sym]) fit = false;
           if (cfg.counterVenue === 'binance') projected = capValue;
           // 不将未成交的挂单价差与返佣当成可用保证金。
           const impact = (book ?? added * px) - added * px;
-          cost += Math.max(0, feeRate(cfg, leg)) * (book ?? 0)
+          cost += Math.max(0, feeRate(cfg, leg)) * reserved
             + (cfg.counterVenue === 'binance' ? Math.max(0, sign * impact) : Math.abs(impact));
         }
         const tiers = getTiersFor(market, a.venue, sym).tiers;

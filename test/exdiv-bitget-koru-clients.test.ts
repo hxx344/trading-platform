@@ -182,6 +182,36 @@ for (const venue of ['bitget', 'binance'] as const) {
   });
 }
 
+test('Bitget 详情和挂单接受 USDT 不同大小写，拒绝错币、非字符串与持仓模式冲突', async () => {
+  const signal = AbortSignal.timeout(5000);
+  const original = {
+    orderId: '123', clientOid: 'original', symbol: KORU_SYMBOL, state: 'live', side: 'buy',
+    posSide: 'net', posMode: 'one_way_mode', marginMode: 'crossed', marginCoin: 'usdt', reduceOnly: 'NO',
+    orderType: 'limit', force: 'post_only', size: '2', baseVolume: '0', price: '100',
+  };
+  let fields: Record<string, unknown> = {};
+  const client = createBitgetClient({ fetchImpl: async url => {
+    const { pathname, searchParams } = new URL(url);
+    const order = { ...original, ...fields };
+    const data = pathname.endsWith('/order/detail') ? order
+      : { entrustedList: searchParams.get('status') === 'live' ? [order] : [] };
+    return Response.json({ code: '00000', data });
+  } });
+  const detail = () => client.queryOrder(credentials, { symbol: KORU_SYMBOL, clOrdId: original.clientOid }, signal);
+  const pending = () => client.readPendingOrders(credentials, signal);
+  for (const marginCoin of ['usdt', 'USDT', 'UsDt']) {
+    fields = { marginCoin };
+    assert.equal((await detail())?.ordId, original.orderId);
+    assert.deepEqual((await pending()).orders.map(o => o.ordId), [original.orderId]);
+  }
+  for (const bad of [{ marginCoin: 'usdc' }, { marginCoin: ['usdt'] }, { marginCoin: ' usdt' },
+    { posSide: 'long' }, { posMode: 'hedge_mode' }, { marginMode: 'isolated' }]) {
+    fields = bad;
+    await assert.rejects(detail, /USDT 全仓单向模式冲突/);
+    await assert.rejects(pending, /USDT 全仓单向模式冲突/);
+  }
+});
+
 test('Bitget client supports KORU/SKHYNIX/SKHY Post-Only/IOC, rejects read-only key and short KORU', async () => {
   const harness = createFakeBitgetKoruHarness();
   const client = createBitgetClient({ fetchImpl: harness.fetch, now: harness.now });

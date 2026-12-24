@@ -9,7 +9,7 @@ import { createExecutor } from '../src/executor.ts';
 import { exdivArbHttp, exdivArbTradeRequests } from '../src/exdiv-arb/http.ts';
 import { stressPlan } from '../src/exdiv-arb/bitget-koru/stress.ts';
 import { portfolio } from '../src/exdiv-arb/bitget-koru/portfolio.ts';
-import { orderPrice, planSlices } from '../src/exdiv-arb/bitget-koru/execution.ts';
+import { depthBudget, openingBudgetPrice, orderPrice, planSlices } from '../src/exdiv-arb/bitget-koru/execution.ts';
 import { deviationRisk, progressFor } from '../src/exdiv-arb/bitget-koru/parallel.ts';
 import { computeCapitalPlan, evaluateDividendTermsGate, findLegQuote, pairOrderType, parseUtc8TimestampMs, planAlignedFourLegShares } from '../src/exdiv-arb/bitget-koru/pricing.ts';
 import {
@@ -518,15 +518,18 @@ function createDevBitgetKoruEngine(): BitgetKoruEngine {
           const bg = venue === 'bitget';
           const side = (symbol === 'KORUUSDT') === bg ? 'buy' : 'sell';
           const orderType = pairOrderType(config, venue) ?? 'post_only';
-          const price = orderPrice(findLegQuote(market, venue, symbol), side, orderType);
+          const q = findLegQuote(market, venue, symbol);
+          const price = orderPrice(q, side, orderType);
           if (!price) {
             blockers.push(`${venue} ${symbol} 缺少报价`);
             continue;
           }
-          const notionalUsd = Math.round(Number(shares) * Number(price) * 100) / 100;
+          const depth = orderType === 'market' ? depthBudget(q, side, shares, price, config.maxSlippageBps) : null;
+          const notionalUsd = Math.round((depth ? Number(depth.amount) : Number(shares) * Number(price)) * 100) / 100;
           const feeBps = config.fees[`${venue}${orderType === 'market' ? 'Taker' : 'Maker'}Bps`];
           const role = symbol === 'KORUUSDT' ? (bg ? 'bk' : 'ok') : symbol === 'SKHYNIXUSDT' ? (bg ? 'bs' : 'os') : (bg ? 'ba' : 'oa');
           legs.push({ venue, accountId: account.accountId, uidMasked: account.uidMasked, symbol, side, reduceOnly: false,
+            ...(counterVenue === 'binance' && q?.spec && { budgetPrice: openingBudgetPrice(price, q.spec.tickSize, config.maxSlippageBps) }),
             orderType, shares, limitPrice: price, notionalUsd, estimatedFeeUsd: Math.round(notionalUsd * feeBps / 100) / 100, role });
         }
       }

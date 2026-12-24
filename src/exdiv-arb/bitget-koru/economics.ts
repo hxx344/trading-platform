@@ -95,7 +95,8 @@ export function entryQuote(cfg: Config, market: Market, target: number, now: num
       if (!qty || (cfg.counterVenue === 'okx' && qty < Number(leg.spec!.minQuantity))) return empty(name + ' 未达最小委托量');
       const open = bookValue(cfg, leg, signed), close = bookValue(cfg, leg, -signed);
       if (open === null || close === null) return empty(name + ' 开仓或退出深度不足，请缩小试算金额');
-      if (open < Number(leg.spec!.minNotionalUsd)) return empty(name + ' 未达最小委托金额');
+      // Binance 市价最低名义已由 pairSizeIssue 按 markPrice 校验。
+      if (!(leg.venue === 'binance' && pairOrderType(cfg, leg.venue) === 'market') && open < Number(leg.spec!.minNotionalUsd)) return empty(name + ' 未达最小委托金额');
       // 退出假设跨所中价收敛，保留各自相对中价的挂单价差或吃单冲击。
       const sign = Math.sign(signed);
       const mid = (Number(leg.bestBid) + Number(leg.bestAsk)) / 2;

@@ -5,7 +5,7 @@ import { join } from 'node:path';
 import test, { type TestContext } from 'node:test';
 import type { ResolvedAccountCredentials } from '../src/exdiv-arb/bitget-koru/accounts.ts';
 import { createBinanceClient, createBitgetClient, createOkxClient } from '../src/exdiv-arb/bitget-koru/clients.ts';
-import { executeSingleOrder, reconcileUncertainOrder, type OrderRunnerDeps } from '../src/exdiv-arb/bitget-koru/order-runner.ts';
+import { executeSingleOrder, observeTaskPending, reconcileUncertainOrder, type OrderRunnerDeps } from '../src/exdiv-arb/bitget-koru/order-runner.ts';
 import { openBitgetKoruStore } from '../src/exdiv-arb/bitget-koru/store.ts';
 import { KORU_SYMBOL, type BitgetKoruJob, type BitgetKoruVenue } from '../src/exdiv-arb/bitget-koru/types.ts';
 import type { FetchLike } from '../src/live/http.ts';
@@ -42,7 +42,8 @@ function fixture(t: TestContext, venue: BitgetKoruVenue = 'bitget') {
     targetKoruShares: '10', targetKoruUsd: 1000, counterVenue: venue === 'okx' ? 'okx' : 'binance',
     l084Exempt: false, orders: [], createdAt: h.now(), updatedAt: h.now(),
   };
-  const execute = () => executeSingleOrder(deps, {
+  const execute = (onMakerUpdate?: Parameters<typeof executeSingleOrder>[1]['onMakerUpdate']) => executeSingleOrder(deps, {
+    onMakerUpdate,
     job, jobHex12: '123456789abc', role: venue === 'bitget' ? 'bk' : 'ok', account, seq: 1, attempt: 0,
     symbol: KORU_SYMBOL, side: venue === 'bitget' ? 'buy' : 'sell', orderType: 'post_only', reduceOnly: false,
     price: '100', qty: '10', signal: stop.signal, checkLedgerBlocked: () => false,
@@ -50,7 +51,7 @@ function fixture(t: TestContext, venue: BitgetKoruVenue = 'bitget') {
   const read = () => store.getOrder(job.orders[0]!.clOrdId)!;
   const reconcile = () => reconcileUncertainOrder(deps, store.getJob(job.id)!, read(), account, AbortSignal.timeout(5000));
   const owned = () => store.getAccountPosition(venue, account.uid)?.ownedQtyBySymbol[KORU_SYMBOL] ?? '0';
-  return { h, store, mock, stop, requests, execute, read, reconcile, owned };
+  return { h, store, mock, stop, requests, execute, read, reconcile, owned, job, deps, account };
 }
 
 for (const [venue, path, cumulative] of [
@@ -316,3 +317,92 @@ test('Bitget 空 fee 不能掩盖有效 totalFee，两项明确但相互冲突�
     assert.equal(f.read().bookedFee, fee === '-0.2' ? '-0.2' : '0');
   }
 });
+
+test('L234 挂单首次读到同号累计 3，不能被 canceled 0、空逐笔及后续空列表释放', async t => {
+  const f = fixture(t, 'binance');
+  f.h.behavior.placeMode = () => ({ fillQty: '0', linger: 1 });
+  let lists = 0;
+  f.mock.fetch = async (url, init) => {
+    const res = await f.h.fetch(url, init);
+    if (!new URL(url).pathname.endsWith('/openOrders')) return res;
+    lists++;
+    const orders = await res.json() as Record<string, unknown>[];
+    return Response.json(orders.map(o => ({ ...o, executedQty: '3', status: 'PARTIALLY_FILLED' })));
+  };
+  const result = await f.execute();
+  assert.equal(result.status, 'attention');
+  assert.equal(lists, 1);
+  assert.equal(f.read().status, 'uncertain');
+  assert.equal(f.read().filledQty, '3');
+  assert.equal(f.read().bookedFilledQty, '0');
+  assert.equal(f.owned(), '0');
+  assert.equal((await f.reconcile()).status, 'error');
+  assert.equal(f.store.listUnresolvedOrders().length, 1);
+  assert.equal(f.h.placedRequests.length, 1);
+});
+
+for (const terminal of [false, true]) {
+  test(`并发挂单证据在${terminal ? '终态' : '部成'}逐笔读取中从 2 升至 3，拒绝按过时证据入账或对冲`, async t => {
+    const f = fixture(t, 'binance');
+    f.h.behavior.placeMode = () => ({ fillQty: '2', stayLive: !terminal });
+    f.mock.fetch = async (url, init) => {
+      const res = await f.h.fetch(url, init);
+      if (new URL(url).pathname.endsWith('/userTrades')) {
+        const o = f.read();
+        observeTaskPending(f.deps, f.account, f.job, [{
+          ...o, ordId: o.remoteOrdId!, orderType: 'limit', tif: 'post_only', filledQty: '3', isAlgo: false,
+        }]);
+        assert.equal(f.read().filledQty, '3');
+      }
+      return res;
+    };
+    let updates = 0;
+    const result = await f.execute(async () => { updates++; return 'keep'; });
+    assert.equal(updates, 0);
+    assert.equal(result.status, 'uncertain');
+    assert.equal(f.read().filledQty, '3');
+    assert.equal(f.read().bookedFilledQty, '0');
+    assert.equal(f.owned(), '0');
+    assert.equal(f.h.orders[0].status, 'canceled');
+    assert.equal(f.h.placedRequests.length, 1);
+  });
+}
+
+for (const missing of [false, true]) {
+  test(`Maker 增量回调耗尽总期限仍在独立预算内按原号撤余，${missing ? '撤后查无待核' : '核实末笔'}，不续发`, async t => {
+    const f = fixture(t, 'binance');
+    f.deps.settleTimeoutMs = 30;
+    f.deps.l234WindowMs = 50;
+    f.h.behavior.placeMode = () => ({ fillQty: '2', stayLive: true });
+    const events: string[] = [];
+    f.deps.onHedgeFailure = () => { events.push('stop'); };
+    f.mock.fetch = async (url, init) => {
+      const u = new URL(url);
+      if (init.method === 'DELETE') {
+        const o = f.h.orders[0];
+        events.push('cancel-' + u.searchParams.get('orderId'));
+        assert.equal(init.signal?.aborted, false);
+        f.h.appendFill(o, '1', o.price);
+        if (missing) f.h.behavior.queryMode = () => 'not_found';
+      } else if (init.method === 'GET' && u.pathname.endsWith('/order')) events.push('query');
+      else if (u.pathname.endsWith('/userTrades')) events.push('fills');
+      return f.h.fetch(url, init);
+    };
+    const result = await f.execute(async (o, terminal, budget) => {
+      events.push('update-' + terminal + '-' + o.bookedFilledQty);
+      await new Promise<void>(resolve => {
+        const timer = setTimeout(resolve, 1500);
+        budget.addEventListener('abort', () => { clearTimeout(timer); resolve(); }, { once: true });
+      });
+      return 'keep';
+    });
+    const maker = f.h.orders[0];
+    assert.deepEqual(events, ['query', 'fills', 'update-false-2', 'stop', 'cancel-' + maker.ordId, 'query', ...missing ? [] : ['fills']]);
+    assert.equal(maker.status, 'canceled');
+    assert.equal(result.status, missing ? 'uncertain' : 'attention');
+    assert.equal(f.read().filledQty, '3');
+    assert.equal(f.read().bookedFilledQty, missing ? '2' : '3');
+    assert.equal(f.owned(), missing ? '2' : '3');
+    assert.equal(f.h.placedRequests.length, 1);
+  });
+}

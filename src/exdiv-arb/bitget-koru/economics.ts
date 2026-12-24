@@ -1,4 +1,5 @@
-import { findLegQuote, parseUtc8TimestampMs, planAlignedFourLegShares, referencePriceOfLeg } from './pricing.ts';
+import { alignPriceToTick, findLegQuote, pairOrderType, pairSizeIssue, parseUtc8TimestampMs,
+  planAlignedFourLegShares, referencePriceOfLeg } from './pricing.ts';
 import { KORU_SYMBOL, type BitgetKoruConfig as Config, type BitgetKoruMarketView as Market,
   type BitgetKoruLegQuote as Leg, type BitgetKoruSymbol as Symbol, type BitgetKoruVenue as Venue } from './types.ts';
 import type { CarryPeriod, EntryQuote } from './desk-model.ts';
@@ -6,6 +7,8 @@ import type { CarryPeriod, EntryQuote } from './desk-model.ts';
 export const money = (n: number) => Math.round(n * 100) / 100;
 export const sideSign = (venue: Venue, sym: Symbol) => (venue === 'bitget') === (sym === KORU_SYMBOL) ? 1 : -1;
 export const taker = (cfg: Config, venue: Venue) => cfg.fees[`${venue}TakerBps`] / 10_000;
+export const feeRate = (cfg: Config, leg: Leg) => pairOrderType(cfg, leg.venue) === 'post_only'
+  ? cfg.fees[`${leg.venue}MakerBps`] / 10_000 : taker(cfg, leg.venue);
 
 export const tradable = (venue: Venue, state?: string | null) =>
   state === ({ bitget: 'normal', binance: 'TRADING', okx: 'live' })[venue];
@@ -17,14 +20,16 @@ export function available(leg: Leg | null, cfg: Config, now: number): leg is Leg
 }
 
 /** 各场所深度已换算成基础股数。不用最后一档外推剩余量。 */
-export function sweep(leg: Leg, signedQty: number): number | null {
+export function sweep(leg: Leg, signedQty: number, maxSlipBps?: number): number | null {
   let left = Math.abs(signedQty);
   let value = 0;
   let prev = signedQty > 0 ? 0 : Infinity;
+  const best = Number(signedQty > 0 ? leg.bestAsk : leg.bestBid);
   for (const level of signedQty > 0 ? leg.asks : leg.bids) {
     const px = Number(level.price);
     const qty = Number(level.size);
     if (!(px > 0 && qty > 0 && Number.isFinite(px * qty)) || (signedQty > 0 ? px < prev : px > prev)) return null;
+    if (maxSlipBps != null && Math.abs(px / best - 1) * 10_000 > maxSlipBps + 1e-8) return null;
     prev = px;
     const take = Math.min(left, qty);
     value += take * px;
@@ -32,6 +37,18 @@ export function sweep(leg: Leg, signedQty: number): number | null {
     if (left <= Math.abs(signedQty) * 1e-12) return value;
   }
   return null;
+}
+
+/** Maker 仅按同向一档假设成交，市价腿一次消耗全量的滑点内深度。旧 OKX 组合沿用逐档估算。 */
+export function bookValue(cfg: Config, leg: Leg, signedQty: number): number | null {
+  const type = pairOrderType(cfg, leg.venue);
+  if (!type) return sweep(leg, signedQty);
+  if (!leg.spec || !leg.bestAsk || !leg.bestBid || Number(leg.bestBid) >= Number(leg.bestAsk)
+    || !(Number(leg.bids[0]?.size) > 0 && Number(leg.asks[0]?.size) > 0)) return null;
+  if (type === 'market') return sweep(leg, signedQty, cfg.maxSlippageBps);
+  const buy = signedQty > 0;
+  const px = Number(alignPriceToTick(buy ? leg.bestBid : leg.bestAsk, leg.spec.tickSize, buy ? 'buy' : 'sell'));
+  return px > 0 ? px * Math.abs(signedQty) : null;
 }
 
 export function carry(positions: { leg: Leg; signed: number }[], now: number, until: number): CarryPeriod[] | null {
@@ -62,27 +79,41 @@ export function entryQuote(cfg: Config, market: Market, target: number, now: num
   const shares = Number(aligned.koruShares);
   const positions: { leg: Leg; signed: number }[] = [];
   const prices: EntryQuote['prices'] = [];
-  let entry = 0, exit = 0, fees = 0, takerFees = 0, grossBase = 0;
-  for (const item of [{ symbol: KORU_SYMBOL, shares: aligned.koruShares }, ...aligned.hynixLegs]) {
+  let entry = 0, exit = 0, fees = 0, grossBase = 0;
+  let takerCost = 0, takerFees = 0, takerAvailable = true;
+  const legs = [{ symbol: KORU_SYMBOL, shares: aligned.koruShares }, ...aligned.hynixLegs];
+  const sizeIssue = pairSizeIssue(cfg, market, legs);
+  if (sizeIssue) return empty(sizeIssue.reason);
+  for (const item of legs) {
     const qty = Number(item.shares);
     for (const venue of ['bitget', cfg.counterVenue] as const) {
       const leg = findLegQuote(market, venue, item.symbol);
       const name = venue + '/' + item.symbol;
       if (!available(leg, cfg, now)) return empty(name + ' 盘口缺失或过期');
       const signed = sideSign(venue, item.symbol) * qty;
-      if (!qty || qty < Number(leg.spec!.minQuantity)) return empty(name + ' 未达最小委托量');
-      const open = sweep(leg, signed), close = sweep(leg, -signed);
+      if (cfg.counterVenue === 'binance' && (leg.spreadBps ?? Infinity) > cfg.maxSpreadBps) return empty(name + ' 价差超限');
+      if (!qty || (cfg.counterVenue === 'okx' && qty < Number(leg.spec!.minQuantity))) return empty(name + ' 未达最小委托量');
+      const open = bookValue(cfg, leg, signed), close = bookValue(cfg, leg, -signed);
       if (open === null || close === null) return empty(name + ' 开仓或退出深度不足，请缩小试算金额');
       if (open < Number(leg.spec!.minNotionalUsd)) return empty(name + ' 未达最小委托金额');
-      // 开仓使用真实吃单成本，退出假设跨所中价收敛，但仍需支付当前反向深度成本。
+      // 退出假设跨所中价收敛，保留各自相对中价的挂单价差或吃单冲击。
       const sign = Math.sign(signed);
       const mid = (Number(leg.bestBid) + Number(leg.bestAsk)) / 2;
       entry += sign * open;
       exit += sign * (mid * qty - close);
       if (venue === 'bitget' && item.symbol === KORU_SYMBOL) grossBase = mid * qty;
-      const fee = item.symbol === KORU_SYMBOL ? taker(cfg, venue) : cfg.fees[`${venue}MakerBps`] / 10_000;
+      const fee = cfg.counterVenue === 'okx' && item.symbol !== KORU_SYMBOL
+        ? cfg.fees[`${venue}MakerBps`] / 10_000 : feeRate(cfg, leg);
       fees += (open + close) * fee;
-      takerFees += (open + close) * taker(cfg, venue);
+      // 全吃单对照必须重新消耗挂单所深度。对照缺失不影响主方案。
+      const maker = pairOrderType(cfg, venue) === 'post_only';
+      const aggressiveOpen = maker ? sweep(leg, signed) : open;
+      const aggressiveClose = maker ? sweep(leg, -signed) : close;
+      if (aggressiveOpen === null || aggressiveClose === null) takerAvailable = false;
+      else {
+        takerFees += (aggressiveOpen + aggressiveClose) * taker(cfg, venue);
+        takerCost += sign * (aggressiveOpen + mid * qty - aggressiveClose);
+      }
       positions.push({ leg, signed });
       prices.push({ leg: name, qty, buy: signed > 0, open: open / qty, close: close / qty });
     }
@@ -95,9 +126,10 @@ export function entryQuote(cfg: Config, market: Market, target: number, now: num
   const net = funding !== null && gross !== null ? gross - entry - exit - fees - funding : null;
   const quote: EntryQuote = {
     targetUsd: aligned.koruNotionalUsd, shares, until, gross, prices,
-    entry: money(entry), entryBp: entry / grossBase * 10_000, exit: money(exit), funding, periods: periods ?? [], fees: money(fees), takerFees: money(takerFees),
+    entry: money(entry), entryBp: entry / grossBase * 10_000, exit: money(exit), funding, periods: periods ?? [],
+    fees: money(fees), takerFees: takerAvailable ? money(takerFees) : null,
     net: net === null ? null : money(net),
-    conservative: net === null ? null : money(net + fees - takerFees),
+    conservative: !takerAvailable || funding === null || gross === null ? null : money(gross - funding - takerCost - takerFees),
     maxEntryBp: net === null ? null : (net + entry) / grossBase * 10_000,
     breakEvenPct: funding === null ? null : (entry + exit + fees + funding) / grossBase * 100,
     roi: net === null || !cfg.totalCapitalUsd ? null : net / cfg.totalCapitalUsd * 100,

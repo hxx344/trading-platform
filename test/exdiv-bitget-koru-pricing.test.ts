@@ -10,9 +10,12 @@ import {
   computeLagGuard,
   computeTieredMargin,
   detectFundingTrap,
+  executionRule,
   evaluateDividendTermsGate,
+  pairOrderType,
   planAlignedFourLegShares,
   planRepairOrders,
+  validateOrderAgainstSpec,
 } from '../src/exdiv-arb/bitget-koru/pricing.ts';
 import {
   BITGET_KORU_CL_ORD_ID_RE,
@@ -58,6 +61,7 @@ function mockLeg(
       quantityStep: step,
       minQuantity: step,
       maxQuantity: '100000',
+      ...(venue === 'okx' ? {} : { marketQuantityStep: step, marketMinQuantity: step, marketMaxQuantity: '100000' }),
       contractMultiplier: '1',
       minNotionalUsd: '5',
     },
@@ -122,6 +126,102 @@ test('commonCoarserStep and 50/50 split maintain strict 1:1 base share matching'
   assert.equal(aligned.hynixLegs[0]!.shares, '50');
   assert.equal(aligned.hynixLegs[1]!.symbol, SKHY_SYMBOL);
   assert.equal(aligned.hynixLegs[1]!.shares, '150');
+});
+
+test('开平共同步长仅替换市价一侧，限价、旧规格与 OKX 保持隔离', () => {
+  const cfg = defaultBitgetKoruConfig(), market = mockMarket();
+  const bg = market.legs[0].spec!, bn = market.legs[3].spec!;
+  Object.assign(bg, { quantityStep: '0.1', marketQuantityStep: '0.3', marketMinQuantity: '0.6', marketMaxQuantity: '9' });
+  Object.assign(bn, { quantityStep: '0.2', marketQuantityStep: '0.5' });
+  const rule = executionRule(bg, 'market');
+  assert.equal(validateOrderAgainstSpec('0.6', '100', rule), null);
+  assert.match(validateOrderAgainstSpec('0.3', '100', rule)!, /最小/);
+  assert.match(validateOrderAgainstSpec('0.7', '100', rule)!, /步长/);
+  assert.match(validateOrderAgainstSpec('9.3', '100', rule)!, /最大/);
+  for (const type of ['post_only', 'ioc'] as const) assert.equal(executionRule(bg, type).quantityStep, '0.1');
+  const old = market.legs[6].spec!;
+  assert.deepEqual(executionRule(old, 'market'), old);
+  const plan = () => planAlignedFourLegShares({ ...cfg, market, targetKoruUsd: 1199 });
+  assert.equal(pairOrderType({ counterVenue: 'binance' }, 'binance'), 'post_only');
+  assert.equal(pairOrderType(cfg, 'binance'), 'post_only');
+  assert.equal(plan()?.koruShares, '11.4');
+  cfg.makerVenue = 'bitget';
+  assert.equal(pairOrderType(cfg, 'binance'), 'market');
+  assert.equal(plan()?.koruShares, '11.5');
+  cfg.counterVenue = 'okx';
+  assert.equal(pairOrderType(cfg, 'bitget'), null);
+  assert.equal(plan()?.koruShares, '11.9');
+});
+
+test('两种挂单方向按开平实际盘口及费率测算，切换不改变方向、派息及全吃单对照', async () => {
+  const { entryQuote } = await import('../src/exdiv-arb/bitget-koru/economics.ts');
+  const market = mockMarket(), now = market.refreshedAt!, cfg = defaultBitgetKoruConfig(now);
+  Object.assign(cfg.dividendTerms, { inSettlementQueue: true, confirmed: true, perShareUsd: 2, snapshotTimeUtc8: '2026-12-24 08:10' });
+  market.legs[0].asks = [{ price: '100.05', size: '10' }, { price: '100.15', size: '90' }];
+  const quote = () => entryQuote(cfg, market, 5000, now, now + 3_600_000).quote!;
+  const bnMaker = quote();
+  assert.deepEqual(bnMaker.prices.map(row => [row.buy, row.open, row.close]), [
+    [true, 100.13, 100], [false, 100.05, 100],
+    [false, 150, 150.05], [true, 150, 150.05],
+    [false, 50, 50.05], [true, 50, 50.05],
+  ]);
+  assert.equal(bnMaker.entry, 4);
+  assert.equal(bnMaker.fees, 15.01);
+  assert.equal(bnMaker.net, 80.99);
+  assert.equal(bnMaker.conservative, 53.49);
+  cfg.makerVenue = 'bitget';
+  const bgMaker = quote();
+  assert.deepEqual(bgMaker.prices.map(row => [row.buy, row.open, row.close]), [
+    [true, 100, 100.05], [false, 100, 100.05],
+    [false, 150.05, 150], [true, 150.05, 150],
+    [false, 50.05, 50], [true, 50.05, 50],
+  ]);
+  assert.equal(bgMaker.gross, bnMaker.gross);
+  assert.equal(bgMaker.fees, 17.51);
+  assert.equal(bgMaker.net, 82.49);
+  assert.equal(bgMaker.conservative, bnMaker.conservative);
+  assert.equal(bgMaker.takerFees, bnMaker.takerFees);
+  cfg.counterVenue = 'okx';
+  const okx = quote();
+  cfg.makerVenue = 'binance';
+  assert.deepEqual(quote(), okx);
+  assert.equal(okx.prices[0].open, 100.13);
+});
+
+test('市价步长、两所各自名义与所选费率进入本金上限，按实际 Bitget 股数估算派息', () => {
+  const market = mockMarket(), cfg = defaultBitgetKoruConfig();
+  cfg.hynixRatio = 0;
+  cfg.dividendTerms.perShareUsd = 2;
+  cfg.caps.binanceKoruUsd = 2400;
+  market.legs[0].spec!.marketQuantityStep = '0.3';
+  market.legs[3] = mockLeg('binance', KORU_SYMBOL, '120', '0.2');
+  market.legs[3].spec!.marketQuantityStep = '0.5';
+  const plan = () => computeCapitalPlan({ config: cfg, market });
+  const normal = plan();
+  assert.deepEqual(normal.legsBreakdown.map(l => [l.shares, l.notionalUsd]), [['19.8', 1980], ['19.8', 2376]]);
+  assert.equal(normal.safeMaxKoruUsd, 2178);
+  assert.equal(normal.expectedGrossDividendUsd, 39.6);
+  assert.equal(normal.roundTripMakerTakerFeeUsd, 2.38);
+  cfg.makerVenue = 'bitget';
+  const reverse = plan();
+  assert.equal(reverse.safeMaxKoruShares, '20');
+  assert.equal(reverse.roundTripMakerTakerFeeUsd, 3.2);
+  delete market.legs[3].spec!.marketMaxQuantity;
+  assert.equal(plan().safeMaxKoruUsd, 0);
+});
+
+test('KORU 最大单笔量和两种护盾最小量共用批数，理论上限回退到可拆数量', async () => {
+  const { entryQuote } = await import('../src/exdiv-arb/bitget-koru/economics.ts');
+  const market = mockMarket(), now = market.refreshedAt!, cfg = defaultBitgetKoruConfig(now);
+  cfg.caps.bitgetPerContractUsd = 1000;
+  market.legs[0].spec!.marketMaxQuantity = '6';
+  market.legs[1].spec!.marketMinQuantity = '3';
+  const trial = (amount: number) => entryQuote(cfg, market, amount, now, now + 3_600_000);
+  assert.match(trial(1000).issue!, /拆分/);
+  assert.equal(trial(1200).quote?.shares, 12);
+  const capital = computeCapitalPlan({ config: cfg, market });
+  assert.equal(capital.safeMaxKoruShares, '6');
+  assert.equal(trial(capital.safeMaxKoruUsd).quote?.shares, 6);
 });
 
 test('direction guard strictly forbids shorting KORU on Bitget and longing KORU on counter venue', () => {
@@ -443,4 +543,76 @@ test('实盘口步长上限使用对齐名义，超深度撤下压力值，结�
   oldQuote.effectiveBookAt = now - cfg.maxBookAgeMs + 250;
   assert.equal(value(700).expiresAt, now + 250);
   assert.equal(plan(1500).expiresAt, now + 1000);
+});
+
+test('市价双向滑点深度、最小数量和可拆尾批约束联合上限，挂单侧缺吃单深度仅撤下对照', async () => {
+  const { stressPlan } = await import('../src/exdiv-arb/bitget-koru/stress.ts');
+  const market = mockMarket(), now = market.refreshedAt!, cfg = defaultBitgetKoruConfig(now);
+  cfg.hynixRatio = 0;
+  Object.assign(cfg.dividendTerms, { inSettlementQueue: true, confirmed: true, perShareUsd: 2, snapshotTimeUtc8: '2026-12-24 08:10' });
+  const a = { at: now, label: 'mock', equity: 20000, available: 20000, mm: 100,
+    qty: { KORUUSDT: 0, SKHYNIXUSDT: 0, SKHYUSDT: 0 }, cap: { KORUUSDT: 1e6, SKHYNIXUSDT: 1e6, SKHYUSDT: 1e6 } };
+  const plan = (q: number, limit = 3000) => stressPlan(cfg, market, now, q, null, limit, { ...a, venue: 'bitget' }, { ...a, venue: 'binance' });
+  const bn = market.legs[3];
+  bn.asks = [{ price: '100.05', size: '1' }];
+  const normal = plan(2000);
+  assert.equal(normal.makerVenue, 'binance');
+  assert.equal(normal.quote?.conservative, null);
+  assert.equal(normal.quote?.takerFees, null);
+  assert.ok(normal.quote?.net);
+  assert.equal(normal.maximum, 3000);
+  cfg.makerVenue = 'bitget';
+  bn.asks.push({ price: '100.31', size: '100' });
+  assert.equal(plan(2000).maximum, 100);
+  assert.equal(plan(2000).quote, null);
+  bn.asks[1].price = '100.15';
+  Object.assign(bn.spec!, { marketMinQuantity: '3', marketMaxQuantity: '4', marketQuantityStep: '1' });
+  assert.match(plan(200).issue!, /最小/);
+  assert.match(plan(500).issue!, /拆分/);
+  assert.equal(plan(500, 500).maximum, 400);
+  cfg.caps.binanceKoruUsd = 500;
+  assert.equal(computeCapitalPlan({ config: cfg, market }).safeMaxKoruShares, '4');
+  assert.equal(plan(600, 600).maximum, 600);
+  assert.equal(plan(600).quote?.shares, 6);
+  delete bn.spec!.marketMaxQuantity;
+  assert.match(plan(600).issue!, /缺少市价/);
+  assert.equal(plan(600).maximum, 0);
+  cfg.makerVenue = 'binance';
+  bn.spreadBps = cfg.maxSpreadBps + 1;
+  assert.equal(plan(600).quote, null);
+  assert.equal(plan(600).maximum, 0);
+});
+
+test('退出依模块归属和角色消耗反向深度，未配平或对手所切换不套用 Binance 估值', async () => {
+  const { portfolio } = await import('../src/exdiv-arb/bitget-koru/portfolio.ts');
+  const { defaultAccountPositionRecord } = await import('../src/exdiv-arb/bitget-koru/store.ts');
+  const market = mockMarket(), now = market.refreshedAt!, cfg = defaultBitgetKoruConfig(now);
+  const bg = defaultAccountPositionRecord('bitget', '1', 'bg', 'dedicated', now);
+  const bn = defaultAccountPositionRecord('binance', '2', 'bn', 'dedicated', now);
+  bg.ownedQtyBySymbol.KORUUSDT = bn.ownedQtyBySymbol.KORUUSDT = '50';
+  bg.avgPxBySymbol.KORUUSDT = bn.avgPxBySymbol.KORUUSDT = '100';
+  market.legs[0].bids = [{ price: '100', size: '20' }, { price: '99.90', size: '30' }];
+  const value = () => portfolio(cfg, market, [bg, bn], now, false);
+  assert.equal(value().makerVenue, 'binance');
+  assert.equal(value().exit, -6);
+  assert.equal(value().exitFees, 3);
+  cfg.makerVenue = 'bitget';
+  assert.equal(value().exit, -3.5);
+  market.legs[3].asks[0].size = '10';
+  assert.equal(value().exit, null);
+  assert.match(value().issue!, /深度/);
+  bn.ownedQtyBySymbol.KORUUSDT = '49.99';
+  assert.match(value().issue!, /未配平/);
+  assert.equal(value().floating, 0);
+  assert.equal(value().exit, null);
+  bn.ownedQtyBySymbol.KORUUSDT = '50';
+  assert.match(portfolio(cfg, market, [bg], now, false).issue!, /未配平/);
+  assert.match(portfolio(cfg, market, [bg, bn, bn], now, false).issue!, /未配平/);
+  cfg.hynixRatio = 0;
+  bg.ownedQtyBySymbol.SKHYUSDT = bn.ownedQtyBySymbol.SKHYUSDT = '1';
+  bg.avgPxBySymbol.SKHYUSDT = bn.avgPxBySymbol.SKHYUSDT = '50';
+  assert.match(value().issue!, /倍数/);
+  cfg.counterVenue = 'okx';
+  assert.equal(value().exit, null);
+  assert.match(value().issue!, /对手所/);
 });

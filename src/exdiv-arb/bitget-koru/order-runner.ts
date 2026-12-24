@@ -101,7 +101,7 @@ export function mergeFills(order: BitgetKoruOrderRecord, fills: readonly BitgetK
       throw new Error(`成交归属或方向冲突：tradeId=${fill.tradeId}`);
     }
     if (cmp(fill.qty, '0') <= 0 || cmp(fill.qty, order.qty) > 0 || cmp(fill.price, '0') <= 0
-      || (order.side === 'buy' ? cmp(fill.price, order.price) > 0 : cmp(fill.price, order.price) < 0)) {
+      || (order.orderType !== 'market' && (order.side === 'buy' ? cmp(fill.price, order.price) > 0 : cmp(fill.price, order.price) < 0))) {
       throw new Error(`成交数量或价格超出原单限制：tradeId=${fill.tradeId}`);
     }
     if (!isZero(fill.fee) && fill.feeCcy !== 'USDT') throw new Error('成交含非 USDT 手续费，须人工折算');
@@ -230,21 +230,6 @@ function persistPostSend(
   }
 }
 
-function savePositionPostSend(
-  deps: OrderRunnerDeps,
-  account: ResolvedAccountCredentials,
-  pos: BitgetKoruAccountPositionRecord,
-  label = '持仓屏障写盘',
-): void {
-  try {
-    deps.store.saveAccountPosition(pos);
-  } catch (err) {
-    const reason = `${label}失败（已锁停全模块）：${sanitizeErrorText(err)}`;
-    deps.onLedgerBlocked(`${account.venue}:${account.uid}`, reason);
-    throw err;
-  }
-}
-
 /** L234 全字段严格核验：判断挂单列表里滞留的条目是否严格等于刚结清的本单。 */
 export function matchesSettledBarrier(
   pending: RemotePendingOrderInfo,
@@ -274,14 +259,35 @@ export function matchesSettledBarrier(
   if (normTif(pending.tif) !== normTif(barrier.tif)) return false;
   try {
     if (cmp(pending.qty, barrier.qty) !== 0) return false;
-    if (cmp(pending.price, barrier.price) !== 0) return false;
+    if (barrier.orderType === 'market' ? cmp(pending.price || '0', '0') < 0 : cmp(pending.price, barrier.price) !== 0) return false;
+    if (cmp(pending.filledQty, '0') < 0 || cmp(pending.filledQty, barrier.qty) > 0) return false;
   } catch {
     return false;
   }
   return true;
 }
 
+// 同一 Maker 的回调串行执行。只有逐笔、原号和账本一致时才允许据此发出增量对冲。
+type MakerUpdate = (order: BitgetKoruOrderRecord, terminal: boolean) => Promise<'keep' | 'cancel'>;
+
+/** 仅对读取期间仍有可能在挂的本任务意图放行，终态历史和其它任务不能借此豁免。 */
+export function matchesTaskOrder(p: RemotePendingOrderInfo, o: BitgetKoruOrderRecord, mode: string): boolean {
+  if (!o.remoteOrdId || !o.uid || !p.ordId || !p.clOrdId) return false;
+  const side = (o.side === 'buy') !== o.reduceOnly ? 'long' : 'short';
+  if (mode === 'hedge' ? p.positionSide !== side : p.positionSide && p.positionSide !== 'net') return false;
+  if (p.orderType !== (o.orderType === 'market' ? 'market' : 'limit')) return false;
+  return matchesSettledBarrier(p, {
+    venue: o.venue, uid: o.uid, symbol: o.symbol, clOrdId: o.clOrdId, remoteOrdId: o.remoteOrdId,
+    side: o.side, reduceOnly: o.reduceOnly, orderType: o.orderType, tif: o.orderType, qty: o.qty, price: o.price,
+    settledAt: 0,
+  }, 0, 0);
+}
+
 export interface OrderRunnerDeps {
+  assertWriter?: () => void;
+  beforeCancel?: (account: ResolvedAccountCredentials) => void;
+  onHedgeFailure?: (error: unknown) => void;
+  onBooked?: (order: BitgetKoruOrderRecord, qty: string) => void;
   store: BitgetKoruStore;
   now: () => number;
   getClient: (venue: BitgetKoruVenue) => VenuePrivateClient;
@@ -331,12 +337,15 @@ function commitOrderFillProgress(
     : '0';
   const feeDelta = sub(order.fee, order.bookedFee);
   if (!isZero(qtyDelta) || !isZero(feeDelta)) {
+    const quote = Object.values(order.fillsByTradeId).reduce((n, f) => n + units(f.qty) * units(f.price), 0n);
+    const previous = BigInt(order.bookedQuoteUnits ?? '0');
+    if (order.reduceOnly && cmp(qtyDelta, pos.ownedQtyBySymbol[order.symbol]) > 0) throw new Error('只减成交超过剩余模块归属');
     applyFillDeltaToOwnedPosition(pos, {
       symbol: order.symbol,
       side: order.side,
       reduceOnly: order.reduceOnly,
       deltaQty: qtyDelta,
-      avgPx: order.avgPx ?? order.price,
+      avgPx: isZero(qtyDelta) ? '0' : fromUnits((quote - previous) / units(qtyDelta)),
       feeDelta,
       nowMs: t,
     });
@@ -344,6 +353,7 @@ function commitOrderFillProgress(
     if (order.reduceOnly && !isZero(qtyDelta)) pos.reductionPending = true;
     order.bookedFilledQty = order.filledQty;
     order.bookedFee = order.fee;
+    order.bookedQuoteUnits = String(quote);
   }
   if (barrier) {
     pos.settledOrderBarriers[barrier.clOrdId] = barrier;
@@ -351,6 +361,7 @@ function commitOrderFillProgress(
   order.updatedAt = t;
   job.updatedAt = t;
   persistPostSend(deps, account, order, job, pos, '成交流水增量入账');
+  if (!isZero(qtyDelta)) deps.onBooked?.(order, qtyDelta);
 }
 
 /**
@@ -369,8 +380,6 @@ export async function verifyL234ZeroPendingBarrier(
   const mode: BinanceAccountMode | undefined = account.venue === 'binance'
     ? (account.accountMode === 'portfolio-margin' ? 'portfolio-margin' : 'standard')
     : undefined;
-  const pos = ensureAccountPosition(deps.store, account, deps.now());
-
   for (let attempt = 0; attempt < L234_MAX_CHECKS; attempt++) {
     let pending: { orders: RemotePendingOrderInfo[]; algos: RemotePendingOrderInfo[] };
     try {
@@ -388,20 +397,17 @@ export async function verifyL234ZeroPendingBarrier(
     }
     const targetOrders = pending.orders.filter(o => o.symbol === symbol);
     if (targetOrders.length === 0) {
-      const tNow = deps.now();
-      const pruned = pruneExpiredBarriers(pos, tNow, deps.l234WindowMs);
-      const removedJust = Boolean(justSettled && pos.settledOrderBarriers[justSettled.clOrdId]);
-      if (justSettled && pos.settledOrderBarriers[justSettled.clOrdId]) {
-        delete pos.settledOrderBarriers[justSettled.clOrdId];
-      }
-      if (pruned || removedJust) {
-        pos.updatedAt = tNow;
-        savePositionPostSend(deps, account, pos, 'L234 屏障清理');
+      try {
+        deps.store.clearSettledBarrier(account.venue, account.uid, justSettled?.clOrdId ?? null, deps.now(), deps.l234WindowMs);
+      } catch (err) {
+        deps.onLedgerBlocked(`${account.venue}:${account.uid}`, 'L234 屏障清理写盘失败');
+        throw err;
       }
       return { ok: true, reason: null };
     }
 
     const t = deps.now();
+    const pos = ensureAccountPosition(deps.store, account, t);
     const allMatchSettled = targetOrders.every(o =>
       (justSettled && matchesSettledBarrier(o, justSettled, t, deps.l234WindowMs))
       || Object.values(pos.settledOrderBarriers).some(b => matchesSettledBarrier(o, b, t, deps.l234WindowMs)),
@@ -430,7 +436,10 @@ export async function executeSingleOrder(
     account: ResolvedAccountCredentials;
     symbol: BitgetKoruSymbol;
     side: 'buy' | 'sell';
-    orderType: 'post_only' | 'ioc';
+    orderType: BitgetKoruOrderRecord['orderType'];
+    makerClOrdId?: string;
+    onMakerUpdate?: MakerUpdate;
+    hedgeSignal?: AbortSignal;
     price: string;
     qty: string;
     reduceOnly: boolean;
@@ -457,6 +466,7 @@ export async function executeSingleOrder(
   const order: BitgetKoruOrderRecord = {
     clOrdId,
     jobId: params.job.id,
+    ...(params.makerClOrdId ? { makerClOrdId: params.makerClOrdId } : {}),
     venue: params.account.venue,
     accountId: params.account.accountId,
     uid: params.account.uid,
@@ -517,6 +527,14 @@ export async function executeSingleOrder(
     message: sanitizeErrorText(err),
   }));
 
+  // 另一组核仓可能先从挂单列表核实本单，迟到的 ACK 不得冲掉已见原号和成交下界。
+  if (order.remoteOrdId && (outcome.kind === 'rejected' || outcome.kind === 'not-sent'
+    || (outcome.kind === 'accepted' && outcome.ordId && outcome.ordId !== order.remoteOrdId))) {
+    order.status = 'uncertain';
+    order.lastError = '发单回执与已核实的挂单原号冲突，保留待核';
+    persistPostSend(deps, params.account, order, params.job);
+    return { status: 'uncertain', order, filledQty: order.filledQty, avgPx: null, postOnlyRejected: false, message: order.lastError };
+  }
   if (outcome.kind === 'not-sent') {
     order.status = 'not_sent';
     order.lastError = outcome.message;
@@ -545,22 +563,22 @@ export async function executeSingleOrder(
     order.lastError = outcome.message;
     order.updatedAt = deps.now();
     persistPostSend(deps, params.account, order, params.job, undefined, '发单未知后写盘');
-    if (!params.signal.aborted) {
+    if (!params.signal.aborted && !params.job.parallel) {
       return { status: 'uncertain', order, filledQty: '0', avgPx: null, postOnlyRejected: false, message: outcome.message };
     }
     // 急停时响应也可能丢失，继续按原客户端编号查单。查无仍须保留待核。
   } else {
-    order.remoteOrdId = outcome.ordId || null;
+    order.remoteOrdId ??= outcome.ordId || null;
     order.acceptedAt = deps.now();
     order.status = 'working';
-    order.filledQty = outcome.filledQty ?? '0';
+    if (outcome.filledQty && cmp(outcome.filledQty, order.filledQty) > 0) order.filledQty = outcome.filledQty;
     order.updatedAt = deps.now();
     persistPostSend(deps, params.account, order, params.job, undefined, '受理回执写盘');
 
   }
 
   const result = await settleOriginal(deps, params.job, order, params.account, null, params.signal,
-    params.orderType === 'post_only' && outcome.kind === 'accepted' ? params.waitMsBeforeCancel : 0);
+    params.orderType === 'post_only' && outcome.kind === 'accepted' ? params.waitMsBeforeCancel : 0, params.onMakerUpdate, params.hedgeSignal);
   return {
     status: result.status === 'settled' || result.status === 'attention' ? result.status : 'uncertain',
     order,
@@ -586,8 +604,10 @@ function validateOriginal(
     throw new Error('核单交易所、合约或原号冲突');
   }
   const tif = detail.tif === 'gtx' ? 'post_only' : detail.tif;
+  const expectedType = order.venue === 'okx' || order.orderType === 'market' ? order.orderType : 'limit';
   if (detail.side !== order.side || cmp(detail.qty, order.qty) !== 0 || tif !== order.orderType
-    || detail.orderType !== (order.venue === 'okx' ? order.orderType : 'limit')) {
+    || detail.orderType !== expectedType || (detail.price !== undefined &&
+      (order.orderType === 'market' ? cmp(detail.price || '0', '0') < 0 : cmp(detail.price, order.price) !== 0))) {
     throw new Error('核单方向、委托数量或委托类型冲突');
   }
   if (account.posMode === 'hedge') {
@@ -613,6 +633,8 @@ async function settleOriginal(
   knownExternalQty: string | null,
   stopSignal?: AbortSignal,
   makerWaitMs = 0,
+  onMakerUpdate?: MakerUpdate,
+  hedgeSignal = stopSignal,
 ): Promise<Settlement> {
   if (account.venue !== order.venue || account.accountId !== order.accountId || account.uid !== order.uid || job.id !== order.jobId) {
     return { status: 'error', message: '核单账户、UID 或任务归属不符' };
@@ -647,7 +669,12 @@ async function settleOriginal(
       }
     };
     const cancel = async (): Promise<void> => {
-      const result = await phase(sig => client.cancelOrder(account.credentials, ref(), { signal: sig, mode })).catch(() => null);
+      const beforeSend = () => {
+        deps.assertWriter?.();
+        deps.beforeCancel?.(account);
+      };
+      beforeSend();
+      const result = await phase(sig => client.cancelOrder(account.credentials, ref(), { signal: sig, mode, beforeSend })).catch(() => null);
       // 撤单超时、查无、被拒都不证明原单终态，以原号重查为准。
       if (result?.kind !== 'accepted') return;
       if ((result.ordId && order.remoteOrdId && result.ordId !== order.remoteOrdId) || (result.clOrdId && result.clOrdId !== clOrdId)) {
@@ -660,9 +687,25 @@ async function settleOriginal(
     };
     const readFills = (ordId: string) => phase(sig => client.readOrderFills(account.credentials, { symbol, ordId, ...(account.credentials.bitgetUtaUid ? { clOrdId } : {}) }, sig, mode));
 
+    const verifyFills = async (report: RemoteOrderDetailInfo) => {
+      const fills = await readFills(report.ordId);
+      const fresh = { ...order, fillsByTradeId: {} };
+      mergeFills(fresh, fills);
+      mergeFills(order, fills);
+      const sum = summarizeFills(order.fillsByTradeId);
+      if (cmp(sum.totalQty, report.filledQty) !== 0 || cmp(summarizeFills(fresh.fillsByTradeId).totalQty, report.filledQty) !== 0) {
+        throw new Error(`成交明细与委托详情不一致（${sum.totalQty}/${report.filledQty}）`);
+      }
+      if (report.reportedFeeUsd !== undefined && cmp(sum.totalFee, report.reportedFeeUsd) !== 0) {
+        throw new Error('逐笔 USDT 手续费与原单详情不一致');
+      }
+      order.avgPx = sum.avgPx;
+      order.fee = sum.totalFee;
+    };
     let detail: RemoteOrderDetailInfo | null;
+    let updateError: string | null = null;
     // 人工重核同样可按受理原号撤一次余量。外仓基数只用于查无时的证据核对。
-    const acceptedMaker = order.orderType === 'post_only' && order.acceptedAt != null;
+    const acceptedMaker = order.orderType === 'post_only' && (order.acceptedAt != null || !!onMakerUpdate);
     let canceled = false;
     const cancelOnce = async () => {
       if (order.ownerConflict) throw new Error('原单归属冲突未核清，禁止自动撤余');
@@ -679,7 +722,7 @@ async function settleOriginal(
         detail = null;
         await cancelOnce();
       }
-      if (!detail && makerWaitMs && !canceled && !stopSignal?.aborted) {
+      if (!detail && !onMakerUpdate && makerWaitMs && !canceled && !stopSignal?.aborted) {
         await sleepAbortable(Math.max(0, deadline - performance.now()), stopSignal);
       }
       if (!detail && (acceptedMaker || stopSignal?.aborted)) {
@@ -764,12 +807,42 @@ async function settleOriginal(
       order.lastError = null;
       persist('原单成交下界写盘');
       if (detail.terminal) break;
+      if (onMakerUpdate && !updateError && !stopSignal?.aborted && !signal.aborted) {
+        let keep = false;
+        try {
+          if (cmp(order.filledQty, order.bookedFilledQty) > 0) {
+            try {
+              await verifyFills(detail);
+            } catch {
+              // 逐笔可领先刚取得的原单累计量。尚未提交对冲，撤余后再核最后一笔。
+              await cancelOnce();
+              detail = await query();
+              if (!detail) return unresolved('增量成交核验后查无原单，保留待核');
+              attempt++;
+              if (attempt > 4) return unresolved('增量成交与原单始终不一致，待核');
+              continue;
+            }
+            commitOrderFillProgress(deps, job, order, account);
+          }
+          keep = await onMakerUpdate(order, false) === 'keep';
+        } catch (err) {
+          updateError = sanitizeErrorText(err);
+          deps.onHedgeFailure?.(err);
+        }
+        if (keep && !canceled && !stopSignal?.aborted && deadline > performance.now()) {
+          await sleepAbortable(Math.min(250, deadline - performance.now()), stopSignal);
+          if (!stopSignal?.aborted && performance.now() < deadline) {
+            const next = await query().catch(() => null);
+            if (next) { detail = next; continue; }
+          }
+        }
+      }
       if (attempt === 4 || signal.aborted) return unresolved('原单撤余后仍未核清终态', 'still_working');
       try {
         if (!canceled) {
           // 仅对零成交挂单增加两次有界复查。成交后立即核余，撤后查单次数独立计数。
           const pause = early === 0 ? 150 : 400;
-          if (acceptedMaker && early < 2 && isZero(order.filledQty)
+          if (!onMakerUpdate && acceptedMaker && early < 2 && isZero(order.filledQty)
             && deadline - performance.now() > pause + 200 && !stopSignal?.aborted) {
             early++;
             await sleepAbortable(pause, stopSignal);
@@ -780,7 +853,7 @@ async function settleOriginal(
               });
               if (next) { detail = next; continue; }
             }
-          } else if (isZero(order.filledQty)) {
+          } else if (!onMakerUpdate && isZero(order.filledQty)) {
             await sleepAbortable(Math.max(0, deadline - performance.now()), stopSignal);
           }
           await cancelOnce();
@@ -795,19 +868,7 @@ async function settleOriginal(
 
     // 即使撤后报零也查逐笔。要求本次完整读数及历史并集均与终态一致。
     try {
-      const fills = await readFills(detail.ordId);
-      const fresh = { ...order, fillsByTradeId: {} };
-      mergeFills(fresh, fills);
-      mergeFills(order, fills);
-      const sum = summarizeFills(order.fillsByTradeId);
-      if (cmp(sum.totalQty, detail.filledQty) !== 0 || cmp(summarizeFills(fresh.fillsByTradeId).totalQty, detail.filledQty) !== 0) {
-        throw new Error(`成交明细与委托详情不一致（${sum.totalQty}/${detail.filledQty}）`);
-      }
-      if (detail.reportedFeeUsd !== undefined && cmp(sum.totalFee, detail.reportedFeeUsd) !== 0) {
-        throw new Error('逐笔 USDT 手续费与原单详情不一致');
-      }
-      order.avgPx = sum.avgPx;
-      order.fee = sum.totalFee;
+      await verifyFills(detail);
     } catch (err) {
       return unresolved(`L212 成交核验失败：${sanitizeErrorText(err)}`);
     }
@@ -818,7 +879,15 @@ async function settleOriginal(
       tif: order.orderType, qty: order.qty, price: order.price, settledAt: deps.now(),
     };
     commitOrderFillProgress(deps, job, order, account, barrier);
+    if (onMakerUpdate && !updateError && !hedgeSignal?.aborted) {
+      try { await onMakerUpdate(order, true); }
+      catch (err) {
+        updateError = sanitizeErrorText(err);
+        deps.onHedgeFailure?.(err);
+      }
+    }
     const checked = await verifyL234ZeroPendingBarrier(deps, account, symbol, barrier, signal);
+    if (updateError) return { status: 'attention', message: updateError };
     if (!checked.ok) return { status: 'attention', message: checked.reason ?? 'L234 零挂单未核清' };
     return { status: 'settled', message: `原单核清终态：${detail.status}，成交 ${order.filledQty}` };
   });
@@ -830,7 +899,7 @@ export async function reconcileUncertainOrder(
   order: BitgetKoruOrderRecord,
   account: ResolvedAccountCredentials,
   signal: AbortSignal,
-  knownExternalQty = '0',
+  knownExternalQty: string | null = '0',
 ): Promise<{ status: 'cleared' | 'settled' | 'still_working' | 'error'; message: string }> {
   if (signal.aborted) return { status: 'error', message: '核单已取消' };
   const result = await settleOriginal(deps, job, order, account, knownExternalQty);

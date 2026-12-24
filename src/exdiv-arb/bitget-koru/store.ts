@@ -152,6 +152,7 @@ export interface BitgetKoruStore {
   listAccountPositions(venue?: BitgetKoruVenue): BitgetKoruAccountPositionRecord[];
   getAccountPosition(venue: BitgetKoruVenue, uid: string): BitgetKoruAccountPositionRecord | null;
   saveAccountPosition(record: BitgetKoruAccountPositionRecord): BitgetKoruAccountPositionRecord;
+  clearSettledBarrier(venue: BitgetKoruVenue, uid: string, clOrdId: string | null, nowMs: number, windowMs: number): void;
   confirmReductions(positions: BitgetKoruAccountPositionRecord[]): void;
   acceptJob(job: BitgetKoruJob, receipt: BitgetKoruTradeRequestRecord, positions: BitgetKoruAccountPositionRecord[]): void;
   upsertJob(job: BitgetKoruJob): void;
@@ -410,7 +411,7 @@ export function openBitgetKoruStore(
       JSON.parse(row.json) as BitgetKoruOrderRecord;
 
     const listOrdersForJob = (jobId: string): BitgetKoruOrderRecord[] => {
-      const rows = db.prepare('SELECT json FROM orders WHERE job_id = ? ORDER BY created_at ASC, cl_ord_id ASC').all(jobId) as { json: string }[];
+      const rows = db.prepare('SELECT json FROM orders WHERE job_id = ? ORDER BY rowid ASC').all(jobId) as { json: string }[];
       return rows.map(parseOrderRow);
     };
 
@@ -720,6 +721,18 @@ export function openBitgetKoruStore(
       listAccountPositions,
       getAccountPosition,
       saveAccountPosition,
+      clearSettledBarrier: (venue, uid, clOrdId, nowMs, windowMs) => tx(() => {
+        // 等待挂单列表期间另一组合约可能已成交。只在当前事务内修改最新屏障。
+        const pos = getAccountPosition(venue, uid);
+        if (!pos) return;
+        let changed = false;
+        for (const [key, barrier] of Object.entries(pos.settledOrderBarriers)) {
+          if (key !== clOrdId && nowMs - barrier.settledAt <= windowMs) continue;
+          delete pos.settledOrderBarriers[key];
+          changed = true;
+        }
+        if (changed) saveAccountPositionRow({ ...pos, updatedAt: nowMs });
+      }),
       confirmReductions: positions => tx(() => {
         for (const pos of positions) {
           delete pos.reductionPending;

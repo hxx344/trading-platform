@@ -16,7 +16,7 @@ export interface EntryQuote {
   funding: number | null;
   periods: CarryPeriod[];
   fees: number;
-  takerFees: number;
+  takerFees: number | null;
   net: number | null;
   conservative: number | null;
   maxEntryBp: number | null;
@@ -25,6 +25,7 @@ export interface EntryQuote {
   prices: { leg: string; qty: number; buy: boolean; open: number; close: number }[];
 }
 export interface DeskPlan {
+  makerVenue: 'binance' | 'bitget' | null;
   asOf: number;
   expiresAt: number;
   revision: number;
@@ -47,6 +48,7 @@ export interface VenueEvent {
   warning: boolean;
 }
 export interface Portfolio {
+  makerVenue: 'binance' | 'bitget' | null;
   expiresAt: number;
   rows: { venue: string; account: string; symbol: string; qty: number; avg: number | null;
     mid: number | null; pnl: number | null; exitPnl: number | null }[];

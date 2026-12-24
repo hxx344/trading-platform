@@ -1,13 +1,13 @@
 // 执行计划只接收已确认的总量。分批按累计进度取整，尾批吸收步长误差。
 import { add, cmp, fromUnits, isMultiple, isZero, min, mul, sub, units } from '../../decimal.ts';
-import { alignPriceToTick, commonCoarserStep, computeTieredMargin, divFloorToStep, findLegQuote, getTiersFor, numberToDecimal, referencePriceOfLeg, validateOrderAgainstSpec } from './pricing.ts';
+import { alignPriceToTick, executionRule, hasMarketRule, commonCoarserStep, computeTieredMargin, divFloorToStep, findLegQuote, getTiersFor, numberToDecimal, referencePriceOfLeg, validateOrderAgainstSpec } from './pricing.ts';
 import { ALL_SYMBOLS, KORU_SYMBOL, type BitgetKoruLegQuote, type BitgetKoruMarketView, type BitgetKoruPreviewLeg, type BitgetKoruSymbol, type BitgetKoruVenue } from './types.ts';
 
 type Leg = BitgetKoruPreviewLeg;
 type Market = Pick<BitgetKoruMarketView, 'legs'>;
 
 export function orderPrice(q: BitgetKoruLegQuote | null, side: Leg['side'], type: Leg['orderType']): string | null {
-  const aggressive = type === 'ioc';
+  const aggressive = type !== 'post_only';
   const price = (side === 'buy') !== aggressive ? q?.bestBid : q?.bestAsk;
   if (!price || !q?.spec?.tickSize || cmp(price, '0') <= 0) return null;
   return alignPriceToTick(price, q.spec.tickSize, side, aggressive ? 'aggressive' : 'passive');
@@ -18,9 +18,17 @@ export function proportionalShares(total: string, done: string, goal: string, st
   return fromUnits(count * units(step));
 }
 
+export function legRule(market: Market, leg: Leg) {
+  const spec = findLegQuote(market, leg.venue, leg.symbol)?.spec ?? null;
+  if (!spec || (leg.orderType === 'market' && !hasMarketRule(spec))) {
+    throw new Error(`${leg.venue}:${leg.symbol} 缺少${leg.orderType === 'market' ? '市价' : ''}合约规格`);
+  }
+  return executionRule(spec, leg.orderType);
+}
+
 export function sharedStep(market: Market, legs: readonly Leg[]): string {
   return legs.map(l => {
-    const step = findLegQuote(market, l.venue, l.symbol)?.spec?.quantityStep;
+    const step = legRule(market, l).quantityStep;
     if (!step) throw new Error(`缺少 ${l.venue}:${l.symbol} 步长`);
     return step;
   }).reduce(commonCoarserStep);
@@ -42,6 +50,14 @@ export function planSlices(legs: readonly Leg[], sliceUsd: number, market: Marke
     const cap = divFloorToStep(budget, refs[0].limitPrice, step);
     if (isZero(cap)) throw new Error('单批金额不足以容纳共同最小步长');
     count = Number((units(refs[0].shares) + units(cap) - 1n) / units(cap));
+  }
+  if (legs.some(l => l.orderType === 'market')) {
+    for (const leg of legs) {
+      const step = sharedStep(market, legs.filter(l => l.symbol === leg.symbol));
+      const max = units(legRule(market, leg).maxQuantity) / units(step) * units(step);
+      if (max <= 0n) throw new Error(`${leg.symbol} 最大下单量不足一个共同步长`);
+      count = Math.max(count, Number((units(leg.shares) + max - 1n) / max));
+    }
   }
   if (count * legs.length > 0xffff) throw new Error('批次数超出委托编号范围，请提高单批金额');
   const batches: Leg[][] = Array.from({ length: count }, () => []);
@@ -67,10 +83,12 @@ export function planSlices(legs: readonly Leg[], sliceUsd: number, market: Marke
         while (!isZero(left)) {
           const leg = side[cursor];
           const shares = min(left, sub(leg.shares, used));
-          const spec = findLegQuote(market, leg.venue, leg.symbol)?.spec ?? null;
+          const spec = legRule(market, leg);
           const err = validateOrderAgainstSpec(shares, leg.limitPrice, spec);
           if (err || !spec || !isMultiple(shares, spec.quantityStep)) throw new Error(err ?? `${symbol} 分批数量未对齐步长`);
-          batches[i].push({ ...leg, shares });
+          const price = Number(leg.limitPrice);
+          const scale = Number(shares) / Number(leg.shares);
+          batches[i].push({ ...leg, shares, notionalUsd: Number(shares) * price, estimatedFeeUsd: leg.estimatedFeeUsd * scale });
           left = sub(left, shares);
           used = add(used, shares);
           if (cmp(used, leg.shares) === 0) { cursor++; used = '0'; }
@@ -87,18 +105,24 @@ export function planSlices(legs: readonly Leg[], sliceUsd: number, market: Marke
   return batches;
 }
 
-export function checkSendQuote(leg: Leg, qty: string, price: string, q: BitgetKoruLegQuote | null, now: number, maxAge: number, maxSpread: number, maxSlip: number): void {
-  if (!q || q.error || !q.spec || q.effectiveBookAt === null || now - q.effectiveBookAt > maxAge) {
+export function checkSendQuote(leg: Leg, qty: string, price: string, q: BitgetKoruLegQuote | null, now: number, maxAge: number, maxSpread: number, maxSlip: number, passive = false): void {
+  if (!q || q.error || !q.spec || q.effectiveBookAt === null || q.effectiveBookAt > now || now - q.effectiveBookAt > maxAge) {
     throw new Error(`${leg.venue}:${leg.symbol} 下单前盘口缺失或过期`);
   }
-  const err = validateOrderAgainstSpec(qty, price, q.spec);
-  if (err || !isMultiple(qty, q.spec.quantityStep) || !isMultiple(price, q.spec.tickSize)) throw new Error(err ?? '委托步长或价格档位已变化');
+  const spec = legRule({ legs: [q] }, leg);
+  const err = validateOrderAgainstSpec(qty, price, spec);
+  if (err || !isMultiple(qty, spec.quantityStep) || !isMultiple(price, q.spec.tickSize)) throw new Error(err ?? '委托步长或价格档位已变化');
   if (!leg.reduceOnly && (q.spreadBps ?? Infinity) > maxSpread) throw new Error('盘口价差已超限');
   if (Math.abs(Number(price) / Number(leg.limitPrice) - 1) * 10_000 > maxSlip + 1e-8) throw new Error('当前价格偏离预览超过滑点上限');
+  if (passive && leg.orderType === 'post_only') {
+    if (!q.bestAsk || !q.bestBid || q.spreadBps == null || cmp(q.bestAsk, q.bestBid) <= 0) throw new Error('挂单盘口无效');
+    return;
+  }
   const depth = leg.side === 'buy' ? q.asks : q.bids;
+  const bound = leg.orderType === 'market' ? Number(leg.limitPrice) : null;
   const available = depth.filter(level => leg.side === 'buy'
-    ? Number(level.price) <= Number(q.bestAsk) * (1 + maxSlip / 10_000)
-    : Number(level.price) >= Number(q.bestBid) * (1 - maxSlip / 10_000));
+    ? Number(level.price) <= Math.min(Number(q.bestAsk), bound ?? Infinity) * (1 + maxSlip / 10_000)
+    : Number(level.price) >= Math.max(Number(q.bestBid), bound ?? 0) * (1 - maxSlip / 10_000));
   if (cmp(add(...available.map(l => l.size)), qty) < 0) throw new Error(`${leg.venue}:${leg.symbol} 滑点范围内深度不足`);
 }
 

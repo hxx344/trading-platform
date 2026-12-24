@@ -9,7 +9,9 @@ import { createExecutor } from '../src/executor.ts';
 import { exdivArbHttp, exdivArbTradeRequests } from '../src/exdiv-arb/http.ts';
 import { stressPlan } from '../src/exdiv-arb/bitget-koru/stress.ts';
 import { portfolio } from '../src/exdiv-arb/bitget-koru/portfolio.ts';
-import { evaluateDividendTermsGate, parseUtc8TimestampMs } from '../src/exdiv-arb/bitget-koru/pricing.ts';
+import { orderPrice, planSlices } from '../src/exdiv-arb/bitget-koru/execution.ts';
+import { deviationRisk, progressFor } from '../src/exdiv-arb/bitget-koru/parallel.ts';
+import { computeCapitalPlan, evaluateDividendTermsGate, findLegQuote, pairOrderType, parseUtc8TimestampMs, planAlignedFourLegShares } from '../src/exdiv-arb/bitget-koru/pricing.ts';
 import {
   BitgetKoruError,
   OKX_INST_ID_BY_SYMBOL,
@@ -18,7 +20,6 @@ import {
   formatBitgetKoruClOrdId,
   type BitgetKoruAccountSource,
   type BitgetKoruAccountView,
-  type BitgetKoruCapitalPlan,
   type BitgetKoruConfig,
   type BitgetKoruEngine,
   type BitgetKoruJob,
@@ -333,6 +334,9 @@ function createDevBitgetKoruEngine(): BitgetKoruEngine {
         quantityStep: qtyStep,
         minQuantity: qtyStep,
         maxQuantity: '1000000',
+        marketQuantityStep: qtyStep,
+        marketMinQuantity: qtyStep,
+        marketMaxQuantity: '500000',
         contractMultiplier: '1',
         minNotionalUsd: '5',
       },
@@ -358,91 +362,6 @@ function createDevBitgetKoruEngine(): BitgetKoruEngine {
     makeLegQuote('okx', 'SKHYUSDT', '142.10', '142.18', '142.14', '142.15', 0.0001, 255),
   ];
 
-  const buildCapitalPlan = (): BitgetKoruCapitalPlan => {
-    const total = Number(config.totalCapitalUsd) || 60_000;
-    const counterVenue: CounterVenue = config.counterVenue;
-    const hynixRatio = Number(config.hynixRatio) || 1.5;
-    const recommendedBitgetPct = 40;
-    const recommendedCounterPct = 60;
-    const recommendedBitgetUsd = Number((total * 0.4).toFixed(2));
-    const recommendedCounterUsd = Number((total * 0.6).toFixed(2));
-    const safeMaxKoruUsd = Number((recommendedBitgetUsd * 5.2).toFixed(2));
-    const safeMaxKoruShares = (safeMaxKoruUsd / 5.802).toFixed(2);
-    const halfHynixUsd = Number((safeMaxKoruUsd * hynixRatio * 0.5).toFixed(2));
-    const counterMaker = counterVenue === 'okx' ? config.fees.okxMakerBps : config.fees.binanceMakerBps;
-    const counterTaker = counterVenue === 'okx' ? config.fees.okxTakerBps : config.fees.binanceTakerBps;
-    return {
-      totalCapitalUsd: total,
-      counterVenue,
-      hynixRatio,
-      hynixSplitMode: config.hynixSplitMode,
-      recommendedBitgetUsd,
-      recommendedCounterUsd,
-      recommendedBitgetPct,
-      recommendedCounterPct,
-      safeMaxKoruUsd,
-      safeMaxKoruShares,
-      bindingConstraint: 'bitget_lag_buffer_7.5%',
-      legsBreakdown: [
-        {
-          venue: 'bitget',
-          symbol: 'KORUUSDT',
-          side: 'buy',
-          notionalUsd: safeMaxKoruUsd,
-          shares: safeMaxKoruShares,
-          imUsd: Number((safeMaxKoruUsd * 0.02).toFixed(2)),
-          mmUsd: Number((safeMaxKoruUsd * 0.01).toFixed(2)),
-          maxLeverage: 50,
-          tierSource: 'fallback',
-          makerFeeBps: config.fees.bitgetMakerBps,
-          takerFeeBps: config.fees.bitgetTakerBps,
-        },
-        {
-          venue: 'bitget',
-          symbol: 'SKHYNIXUSDT',
-          side: 'sell',
-          notionalUsd: halfHynixUsd,
-          shares: (halfHynixUsd / 142.14).toFixed(2),
-          imUsd: Number((halfHynixUsd * (1 / 75)).toFixed(2)),
-          mmUsd: Number((halfHynixUsd * 0.00667).toFixed(2)),
-          maxLeverage: 75,
-          tierSource: 'fallback',
-          makerFeeBps: config.fees.bitgetMakerBps,
-          takerFeeBps: config.fees.bitgetTakerBps,
-        },
-        {
-          venue: 'bitget',
-          symbol: 'SKHYUSDT',
-          side: 'sell',
-          notionalUsd: halfHynixUsd,
-          shares: (halfHynixUsd / 142.12).toFixed(2),
-          imUsd: Number((halfHynixUsd * (1 / 75)).toFixed(2)),
-          mmUsd: Number((halfHynixUsd * 0.00667).toFixed(2)),
-          maxLeverage: 75,
-          tierSource: 'fallback',
-          makerFeeBps: config.fees.bitgetMakerBps,
-          takerFeeBps: config.fees.bitgetTakerBps,
-        },
-        {
-          venue: counterVenue,
-          symbol: 'KORUUSDT',
-          side: 'sell',
-          notionalUsd: safeMaxKoruUsd,
-          shares: safeMaxKoruShares,
-          imUsd: Number((safeMaxKoruUsd * (counterVenue === 'okx' ? 0.05 : 0.04)).toFixed(2)),
-          mmUsd: Number((safeMaxKoruUsd * (counterVenue === 'okx' ? 0.025 : 0.02)).toFixed(2)),
-          maxLeverage: counterVenue === 'okx' ? 20 : 25,
-          tierSource: 'fallback',
-          makerFeeBps: counterMaker,
-          takerFeeBps: counterTaker,
-        },
-      ],
-      roundTripMakerFeeUsd: Number((safeMaxKoruUsd * 0.0018).toFixed(2)),
-      roundTripMakerTakerFeeUsd: Number((safeMaxKoruUsd * 0.0036).toFixed(2)),
-      roundTripTakerFeeUsd: Number((safeMaxKoruUsd * 0.0065).toFixed(2)),
-      expectedGrossDividendUsd: Number((safeMaxKoruUsd * (config.dividendTerms.expectedDividendPct / 100)).toFixed(2)),
-    };
-  };
 
   const buildRisk = (): DevBitgetKoruRiskView => {
     const terms = config.dividendTerms;
@@ -482,27 +401,29 @@ function createDevBitgetKoruEngine(): BitgetKoruEngine {
     };
   };
 
-  const baseView = (): DevBitgetKoruStateView => ({
+  const buildMarket = (): BitgetKoruStateView['market'] => ({
+    refreshedAt: updatedAt,
+    stale: false,
+    koruDiscountRealizedPct: 1.42,
+    fundingTrap: {
+      active: true,
+      severity: 'warn',
+      reason: '除息前冬令时 08:00 UTC+8 检测到 KORU 负资金费（-22.5 bps/8h），请注意持仓过结算窗拖累',
+      nextSettlementUtc8: '2026-12-28 08:00 UTC+8',
+      netCycleBps: -22.5,
+      netDailyBps: -67.5,
+      trappedSymbols: ['KORUUSDT'],
+    },
+    legs: buildLegs(),
+    errors: [],
+  });
+
+  const baseView = (market: BitgetKoruStateView['market'], capitalPlan: BitgetKoruStateView['capitalPlan']): DevBitgetKoruStateView => ({
     version: 1,
     updatedAt: Date.now(),
     degradedReason: null,
     config,
-    market: {
-      refreshedAt: updatedAt,
-      stale: false,
-      koruDiscountRealizedPct: 1.42,
-      fundingTrap: {
-        active: true,
-        severity: 'warn',
-        reason: '除息前冬令时 08:00 UTC+8 检测到 KORU 负资金费（-22.5 bps/8h），请注意持仓过结算窗拖累',
-        nextSettlementUtc8: '2026-12-28 08:00 UTC+8',
-        netCycleBps: -22.5,
-        netDailyBps: -67.5,
-        trappedSymbols: ['KORUUSDT'],
-      },
-      legs: buildLegs(),
-      errors: [],
-    },
+    market,
     accounts: {
       ...accounts,
       trading: [
@@ -524,7 +445,7 @@ function createDevBitgetKoruEngine(): BitgetKoruEngine {
       totalNotionalDriftUsd: 0,
       balanced: true,
     },
-    capitalPlan: buildCapitalPlan(),
+    capitalPlan,
     activeJob: null,
     recentJobs,
     ledgerBlocked: false,
@@ -534,12 +455,13 @@ function createDevBitgetKoruEngine(): BitgetKoruEngine {
     tokenHolderUid: null,
   });
 
-  const previewPlan = (input: Record<string, unknown>) => {
-    const { market, capitalPlan } = baseView();
+  const previewPlan = (input: Record<string, unknown>, market = buildMarket()) => {
     const cfg = { ...config,
       ...(input.counterVenue === 'binance' || input.counterVenue === 'okx' ? { counterVenue: input.counterVenue } : {}),
       ...(typeof input.totalCapitalUsd === 'number' ? { totalCapitalUsd: input.totalCapitalUsd } : {}),
+      ...(input.hynixSplitMode ? { hynixSplitMode: input.hynixSplitMode } : {}),
       ...(typeof input.hynixRatio === 'number' ? { hynixRatio: input.hynixRatio } : {}) } as BitgetKoruConfig;
+    const capitalPlan = computeCapitalPlan({ config: cfg, market });
     const sample = { label: '离线演示', at: Date.now(), equity: 30000, available: 28000, mm: 500,
       cap: { KORUUSDT: 150000, SKHYNIXUSDT: 100000, SKHYUSDT: 100000 } };
     const account = { ...sample, qty: { KORUUSDT: 0, SKHYNIXUSDT: 0, SKHYUSDT: 0 } };
@@ -547,8 +469,10 @@ function createDevBitgetKoruEngine(): BitgetKoruEngine {
       Number(input.hours) || null, capitalPlan.safeMaxKoruUsd, { ...account, venue: 'bitget' }, { ...account, venue: cfg.counterVenue }) };
   };
   const stateView = (): DevBitgetKoruStateView => {
-    const state = baseView();
-    return { ...state, desk: { plan: previewPlan({}).plan, events: [], statement: null, history: [],
+    const market = buildMarket();
+    const { plan, capitalPlan } = previewPlan({}, market);
+    const state = baseView(market, capitalPlan);
+    return { ...state, desk: { plan, events: [], statement: null, history: [],
       portfolio: portfolio(config, state.market, [], Date.now(), false) } };
   };
 
@@ -566,102 +490,64 @@ function createDevBitgetKoruEngine(): BitgetKoruEngine {
       }
     }
     const terms = config.dividendTerms;
-    const totalKoruUsd = action === 'open' ? Number(input.targetKoruUsd ?? 10_000) : 0;
+    const targetKoruUsd = action === 'open' ? Number(input.targetKoruUsd ?? 10_000) : 0;
     const sliceUsd = Number(input.sliceUsd ?? config.defaultSliceUsd);
-    const totalKoruShares = (totalKoruUsd / 5.802).toFixed(2);
-    const oneSideHynixUsd = Number((totalKoruUsd * config.hynixRatio).toFixed(2));
-    const halfHynixUsd = Number((oneSideHynixUsd * (config.hynixSplitMode === 'split_50_50' ? 0.5 : 1)).toFixed(2));
+    const intervalSec = Number(input.intervalSec ?? config.sliceIntervalSec);
+    const market = buildMarket();
+    const aligned = planAlignedFourLegShares({ ...config, market, targetKoruUsd });
+    const totalKoruShares = aligned?.koruShares ?? '0';
     const counterVenue: CounterVenue = config.counterVenue;
     const counterAcc = counterVenue === 'okx'
       ? accounts.okx.find(a => a.enabled && (!input.accountId || input.accountId === a.accountId))
       : accounts.binance;
-    const counterAccountId = counterAcc?.accountId ?? (counterVenue === 'okx' ? 'okx-sub-1' : 'bn-oil');
-    const counterUidMasked = counterAcc?.uidMasked ?? null;
     const projectedRisk = buildRisk();
     // 此替身没有模块归属仓位，不能把空仓的调仓、修复或平仓请求显示成新开仓。
     const blockers = action === 'open' ? [...projectedRisk.gateBlockers]
       : [action === 'close' ? '没有本模块可平持仓' : '当前四腿净敞口已平衡，无需调仓或修复'];
     if (action === 'open' && !counterAcc) blockers.push('没有可用的对手账户');
     const l084Exempt = action === 'close' || action === 'rebalance' || (action === 'repair' && input.mode === 'reduce_residual');
-    const isClose = action === 'close';
-    const legs: BitgetKoruPreviewLeg[] = [
-      {
-        venue: 'bitget',
-        accountId: accounts.bitget.accountId,
-        uidMasked: accounts.bitget.uidMasked,
-        symbol: 'KORUUSDT',
-        side: isClose ? 'sell' : 'buy',
-        reduceOnly: isClose,
-        orderType: 'post_only',
-        shares: totalKoruShares,
-        limitPrice: isClose ? '5.804' : '5.801',
-        notionalUsd: totalKoruUsd,
-        estimatedFeeUsd: Number((totalKoruUsd * (config.fees.bitgetMakerBps / 10_000)).toFixed(2)),
-        role: isClose ? 'ok' : 'bk',
-      },
-      {
-        venue: 'bitget',
-        accountId: accounts.bitget.accountId,
-        uidMasked: accounts.bitget.uidMasked,
-        symbol: 'SKHYNIXUSDT',
-        side: isClose ? 'buy' : 'sell',
-        reduceOnly: isClose,
-        orderType: 'post_only',
-        shares: (halfHynixUsd / 142.14).toFixed(2),
-        limitPrice: isClose ? '142.10' : '142.18',
-        notionalUsd: halfHynixUsd,
-        estimatedFeeUsd: Number((halfHynixUsd * (config.fees.bitgetMakerBps / 10_000)).toFixed(2)),
-        role: isClose ? 'os' : 'bs',
-      },
-      {
-        venue: 'bitget',
-        accountId: accounts.bitget.accountId,
-        uidMasked: accounts.bitget.uidMasked,
-        symbol: 'SKHYUSDT',
-        side: isClose ? 'buy' : 'sell',
-        reduceOnly: isClose,
-        orderType: 'post_only',
-        shares: (halfHynixUsd / 142.12).toFixed(2),
-        limitPrice: isClose ? '142.08' : '142.16',
-        notionalUsd: halfHynixUsd,
-        estimatedFeeUsd: Number((halfHynixUsd * (config.fees.bitgetMakerBps / 10_000)).toFixed(2)),
-        role: isClose ? 'oa' : 'ba',
-      },
-      {
-        venue: counterVenue,
-        accountId: counterAccountId,
-        uidMasked: counterUidMasked,
-        symbol: 'KORUUSDT',
-        side: isClose ? 'buy' : 'sell',
-        reduceOnly: isClose,
-        orderType: 'post_only',
-        shares: totalKoruShares,
-        limitPrice: isClose ? '5.798' : '5.802',
-        notionalUsd: totalKoruUsd,
-        estimatedFeeUsd: Number((totalKoruUsd * ((counterVenue === 'okx' ? config.fees.okxMakerBps : config.fees.binanceMakerBps) / 10_000)).toFixed(2)),
-        role: isClose ? 'xk' : 'ck',
-      },
-    ];
-    if (action !== 'open') legs.length = 0;
-    else {
-      for (const leg of legs.slice(1, 3)) {
-        if (!oneSideHynixUsd || (config.hynixSplitMode === 'skhy_only' && leg.symbol === 'SKHYNIXUSDT')
-          || (config.hynixSplitMode === 'skhynix_only' && leg.symbol === 'SKHYUSDT')) {
-          legs.splice(legs.indexOf(leg), 1);
-          continue;
+    const legs: BitgetKoruPreviewLeg[] = [];
+    if (action === 'open' && !aligned) blockers.push('盘口或合约规格不完整');
+    if (aligned && counterAcc) {
+      const pair = counterVenue === 'binance' && config.makerVenue === 'binance'
+        ? [counterAcc, accounts.bitget] : [accounts.bitget, counterAcc];
+      const targets = [{ symbol: 'KORUUSDT' as const, shares: totalKoruShares }, ...aligned.hynixLegs];
+      for (const { symbol, shares } of targets) {
+        for (const account of pair) {
+          const venue = account.venue;
+          const bg = venue === 'bitget';
+          const side = (symbol === 'KORUUSDT') === bg ? 'buy' : 'sell';
+          const orderType = pairOrderType(config, venue) ?? 'post_only';
+          const price = orderPrice(findLegQuote(market, venue, symbol), side, orderType);
+          if (!price) {
+            blockers.push(`${venue} ${symbol} 缺少报价`);
+            continue;
+          }
+          const notionalUsd = Math.round(Number(shares) * Number(price) * 100) / 100;
+          const feeBps = config.fees[`${venue}${orderType === 'market' ? 'Taker' : 'Maker'}Bps`];
+          const role = symbol === 'KORUUSDT' ? (bg ? 'bk' : 'ok') : symbol === 'SKHYNIXUSDT' ? (bg ? 'bs' : 'os') : (bg ? 'ba' : 'oa');
+          legs.push({ venue, accountId: account.accountId, uidMasked: account.uidMasked, symbol, side, reduceOnly: false,
+            orderType, shares, limitPrice: price, notionalUsd, estimatedFeeUsd: Math.round(notionalUsd * feeBps / 100) / 100, role });
         }
-        legs.push({
-          ...leg, accountId: counterAccountId, uidMasked: counterUidMasked, venue: counterVenue,
-          side: 'buy', role: leg.symbol === 'SKHYNIXUSDT' ? 'cs' : 'ca',
-          estimatedFeeUsd: Number((leg.notionalUsd * (counterVenue === 'okx' ? config.fees.okxMakerBps : config.fees.binanceMakerBps) / 10_000).toFixed(2)),
-        });
       }
+    }
+    const totalKoruUsd = legs.find(l => l.symbol === 'KORUUSDT' && l.venue === 'bitget')?.notionalUsd ?? 0;
+    let batches: BitgetKoruPreviewLeg[][] = [];
+    let parallel: BitgetKoruPreview['parallel'];
+    try {
+      batches = planSlices(legs, sliceUsd, market);
+      if (counterVenue === 'binance' && batches.length) {
+        const owned = { bitget: DEV_QTY_ZERO(), binance: DEV_QTY_ZERO() };
+        parallel = progressFor(config, batches, deviationRisk(config, market, owned, 28_000, [], new Set(legs.map(l => l.symbol))));
+      }
+    } catch (err) {
+      blockers.push(err instanceof Error ? err.message : '分批试算失败');
     }
     const nowMs = Date.now();
     const previewId = `bgp-${(++previewSeq).toString(16).padStart(8, '0')}`;
     const termsHash = terms.confirmedTermsHash ?? computeDevTermsHash(terms);
     const requestDigest = createHash('sha256')
-      .update(JSON.stringify({ action, counterVenue, legs, totalKoruUsd, sliceUsd, termsRevision: terms.termsRevision }))
+      .update(JSON.stringify({ action, counterVenue, legs, totalKoruUsd, sliceUsd, parallel, intervalSec, termsRevision: terms.termsRevision }))
       .digest('hex')
       .slice(0, 24);
     const preview: DevBitgetKoruPreview = {
@@ -672,7 +558,7 @@ function createDevBitgetKoruEngine(): BitgetKoruEngine {
       action,
       requestDigest,
       legs,
-      ...(action === 'open' || action === 'close' ? { sliceUsd, sliceCount: Math.ceil(totalKoruUsd / sliceUsd) } : {}),
+      ...(action === 'open' || action === 'close' ? { sliceUsd, sliceCount: batches.length, intervalSec, parallel } : {}),
       totalKoruUsd,
       totalKoruShares,
       totalHynixUsd: Number(legs.filter(l => l.symbol !== 'KORUUSDT').reduce((sum, leg) => sum + leg.notionalUsd, 0).toFixed(2)),
@@ -757,6 +643,11 @@ function createDevBitgetKoruEngine(): BitgetKoruEngine {
       action,
       status: 'completed',
       message: '离线替身已完成模拟执行',
+      parallel: preview?.parallel && {
+        ...preview.parallel,
+        koru: { ...preview.parallel.koru, completed: preview.parallel.koru.total },
+        hynix: { ...preview.parallel.hynix, completed: preview.parallel.hynix.total },
+      },
       targetKoruUsd: preview?.totalKoruUsd ?? null,
       targetKoruShares: preview?.totalKoruShares ?? null,
       counterVenue: config.counterVenue,
@@ -791,6 +682,7 @@ function createDevBitgetKoruEngine(): BitgetKoruEngine {
         throw new BitgetKoruError(409, 'dividend_terms_changed', '派息条款确认哈希不匹配，请重新预览');
       }
     }
+    previewCache.delete(previewId);
     return cached;
   };
 
@@ -810,6 +702,11 @@ function createDevBitgetKoruEngine(): BitgetKoruEngine {
         throw new BitgetKoruError(409, 'config_revision_conflict', `配置版本冲突：期望 ${input.expectedRevision}，当前 ${config.revision}`);
       }
       const next = (input.config && typeof input.config === 'object' ? input.config : input) as Partial<BitgetKoruConfig>;
+      const { makerVenue, maxDeviationUsd, resumeDeviationUsd } = { ...config, ...next };
+      if ((makerVenue !== 'binance' && makerVenue !== 'bitget') || !Number.isFinite(maxDeviationUsd)
+        || !Number.isFinite(resumeDeviationUsd) || resumeDeviationUsd < 0 || resumeDeviationUsd >= maxDeviationUsd) {
+        throw new BitgetKoruError(400, 'invalid_config', '请核对挂单方、偏离上限和恢复阈值');
+      }
       const prevTerms = config.dividendTerms;
       const incomingTerms = next.dividendTerms;
       let nextTerms: DividendTermsConfig = prevTerms;
@@ -871,6 +768,7 @@ function createDevBitgetKoruEngine(): BitgetKoruEngine {
         updatedAt: Date.now(),
       };
       const state = stateView();
+      previewCache.clear();
       recordReceipt('bg-config', input, ctx, 'bitget-koru-config', String(config.revision), state);
       return state;
     },

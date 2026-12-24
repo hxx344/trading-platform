@@ -1,8 +1,29 @@
 // Bitget 50× 跨所四腿 + 海力士保证金护盾纯函数工具（无 DOM 依赖，供页面与 Node 单测共用）。
 // 与唯一契约真相源 src/exdiv-arb/bitget-koru/types.ts（含 previewId / expectedTermsRevision / expiresAt / risk.reduceOnlyWindowActive）1:1 对齐。
 
-import type { TradingAccountOption } from '../../../src/exdiv-arb/bitget-koru/types.ts';
-export type { TradingAccountOption };
+import type { ParallelProgress, TradingAccountOption } from '../../../src/exdiv-arb/bitget-koru/types.ts';
+export type { ParallelProgress, TradingAccountOption };
+export type MakerVenue = 'binance' | 'bitget';
+export type OrderType = 'post_only' | 'ioc' | 'market';
+
+export function orderTypeText(type: OrderType): string {
+  return { post_only: 'Post-Only Maker', ioc: 'IOC 限价', market: 'MARKET 市价' }[type];
+}
+
+export function executionRoute(maker: MakerVenue): string {
+  return maker === 'binance' ? 'Binance 挂单 → Bitget 市价对冲' : 'Bitget 挂单 → Binance 市价对冲';
+}
+
+export function executionPolicy(config: BitgetKoruConfig) {
+  if (config.counterVenue !== 'binance') return {};
+  return {
+    counterVenue: config.counterVenue,
+    makerVenue: config.makerVenue ?? 'binance',
+    maxDeviationUsd: config.maxDeviationUsd ?? 5_000,
+    resumeDeviationUsd: config.resumeDeviationUsd ?? 2_000,
+  };
+}
+
 export type BitgetKoruVenue = 'bitget' | 'binance' | 'okx';
 export type BitgetKoruSymbol = 'KORUUSDT' | 'SKHYNIXUSDT' | 'SKHYUSDT';
 export type CounterVenue = 'binance' | 'okx';
@@ -98,6 +119,9 @@ export interface BitgetKoruDividendTerms {
 export interface BitgetKoruConfig {
   revision: number;
   counterVenue: CounterVenue;
+  makerVenue: MakerVenue;
+  maxDeviationUsd: number;
+  resumeDeviationUsd: number;
   hynixRatio: number;
   hynixSplitMode: HynixSplitMode;
   lagDropPct: number;
@@ -324,7 +348,7 @@ export interface BitgetKoruOrderRecord {
   role: BitgetKoruOrderRole;
   symbol: BitgetKoruSymbol;
   side: 'buy' | 'sell';
-  orderType: 'post_only' | 'ioc';
+  orderType: OrderType;
   reduceOnly: boolean;
   price: string;
   qty: string;
@@ -355,6 +379,7 @@ export interface BitgetKoruJob {
   l084Exempt: boolean;
   stopRequested: boolean;
   schedule?: { total: number; completed: number; intervalSec: number; nextAt: number | null };
+  parallel?: ParallelProgress;
   orders: BitgetKoruOrderRecord[];
   createdAt: number;
   updatedAt: number;
@@ -367,7 +392,7 @@ export interface BitgetKoruPreviewLeg {
   symbol: BitgetKoruSymbol;
   side: 'buy' | 'sell';
   reduceOnly: boolean;
-  orderType: 'post_only' | 'ioc';
+  orderType: OrderType;
   shares: string;
   limitPrice: string;
   notionalUsd: number;
@@ -385,6 +410,7 @@ export interface BitgetKoruPreview {
   legs: BitgetKoruPreviewLeg[];
   sliceUsd?: number;
   sliceCount?: number;
+  parallel?: ParallelProgress;
   intervalSec?: number;
   totalKoruUsd: number;
   totalKoruShares: string;
@@ -819,6 +845,9 @@ export interface DividendTermsDraft {
 export interface BitgetKoruConfigDraft {
   revision: number;
   counterVenue: CounterVenue;
+  makerVenue: MakerVenue;
+  maxDeviationUsd: string;
+  resumeDeviationUsd: string;
   hynixRatio: string;
   hynixSplitMode: HynixSplitMode;
   lagDropPct: string;
@@ -853,6 +882,9 @@ export function configToDraft(config: BitgetKoruConfig): BitgetKoruConfigDraft {
   return {
     revision: config.revision ?? 0,
     counterVenue: config.counterVenue ?? 'binance',
+    makerVenue: config.makerVenue ?? 'binance',
+    maxDeviationUsd: String(config.maxDeviationUsd ?? 5_000),
+    resumeDeviationUsd: String(config.resumeDeviationUsd ?? 2_000),
     hynixRatio: String(config.hynixRatio ?? DEFAULT_HYNIX_RATIO),
     hynixSplitMode: config.hynixSplitMode ?? 'split_50_50',
     lagDropPct: String(config.lagDropPct ?? DEFAULT_LAG_DROP_PCT),
@@ -912,7 +944,8 @@ export function isConfigDraftDirty(draft: BitgetKoruConfigDraft, config: BitgetK
   if (draft.dividendTerms.confirmed !== base.dividendTerms.confirmed) return true;
   if (isDividendTermsContentChanged(draft.dividendTerms, config.dividendTerms)) return true;
   const keys: readonly (Exclude<keyof BitgetKoruConfigDraft, 'revision' | 'dividendTerms'>)[] = [
-    'counterVenue', 'hynixRatio', 'hynixSplitMode', 'lagDropPct', 'minBitgetLagBufferPct',
+    'counterVenue', 'makerVenue', 'maxDeviationUsd', 'resumeDeviationUsd',
+    'hynixRatio', 'hynixSplitMode', 'lagDropPct', 'minBitgetLagBufferPct',
     'poolFaultPolicy', 'totalCapitalUsd', 'defaultSliceUsd', 'maxSlippageBps', 'maxChaseAttempts',
     'chaseWaitMs', 'sliceIntervalSec', 'maxSpreadBps', 'maxBookAgeMs',
     'bitgetMakerBps', 'bitgetTakerBps', 'binanceMakerBps', 'binanceTakerBps',
@@ -921,6 +954,14 @@ export function isConfigDraftDirty(draft: BitgetKoruConfigDraft, config: BitgetK
     'fundingTrapThresholdBps', 'warnCounterDivergencePct',
   ];
   return keys.some(k => String(draft[k]).trim() !== String(base[k]).trim());
+}
+
+/** 只减仍可在条款未确认时预览，但不能把未保存的新执行方式误作已生效。 */
+export function routeDirty(draft: BitgetKoruConfigDraft, config: BitgetKoruConfig): boolean {
+  const base = configToDraft(config);
+  return draft.counterVenue !== base.counterVenue || (base.counterVenue === 'binance'
+    && (draft.makerVenue !== base.makerVenue || draft.maxDeviationUsd.trim() !== base.maxDeviationUsd
+      || draft.resumeDeviationUsd.trim() !== base.resumeDeviationUsd));
 }
 
 export function dividendTermsGateStatus(
@@ -1059,10 +1100,24 @@ export function validateDividendTermsDraft(
   };
 }
 
+export function deviationError(max: unknown, resume: unknown): string | null {
+  const limit = finiteNum(max);
+  const threshold = finiteNum(resume);
+  if (limit == null || threshold == null) return '请填写有效的偏离上限和恢复阈值';
+  return threshold >= 0 && threshold < limit ? null : '恢复阈值须大于或等于 0 且小于偏离上限';
+}
+
 export function validateConfigPayload(payload: Partial<BitgetKoruConfig>): string | null {
   if (payload.counterVenue !== 'binance' && payload.counterVenue !== 'okx') {
     return '对手所仅支持 binance 或 okx';
   }
+  if (payload.makerVenue !== undefined && payload.makerVenue !== 'bitget' && payload.makerVenue !== 'binance') {
+    return '只挂单交易所仅支持 Binance 或 Bitget';
+  }
+  const { maxDeviationUsd = 5_000, resumeDeviationUsd = 2_000 } = payload;
+  if (!Number.isFinite(maxDeviationUsd) || !Number.isFinite(resumeDeviationUsd)) return '偏离上限与恢复阈值须为有效数字';
+  const error = deviationError(maxDeviationUsd, resumeDeviationUsd);
+  if (error) return error;
   if (payload.hynixSplitMode !== 'split_50_50' && payload.hynixSplitMode !== 'skhynix_only' && payload.hynixSplitMode !== 'skhy_only') {
     return '海力士拆分模式无效';
   }
@@ -1118,6 +1173,8 @@ export function parseConfigDraft(
   draft: BitgetKoruConfigDraft,
   opts: { includeDividendTerms?: boolean; forceTermsUnconfirmed?: boolean } = {},
 ): { payload: ConfigSavePayload } | { error: string } {
+  const thresholdError = deviationError(draft.maxDeviationUsd, draft.resumeDeviationUsd);
+  if (thresholdError) return { error: thresholdError };
   const numChecks = [
     ['hynixRatio', parseFinite(draft.hynixRatio, '海力士护盾比例', 0, 4)],
     ['lagDropPct', parseFinite(draft.lagDropPct, '滞后冲击跌幅（%）', MIN_LAG_DROP_PCT_FLOOR, 30)],
@@ -1164,6 +1221,9 @@ export function parseConfigDraft(
 
   const payload: ConfigSavePayload = {
     counterVenue: draft.counterVenue,
+    makerVenue: draft.makerVenue,
+    maxDeviationUsd: Number(draft.maxDeviationUsd),
+    resumeDeviationUsd: Number(draft.resumeDeviationUsd),
     hynixRatio: values.hynixRatio!,
     hynixSplitMode: draft.hynixSplitMode,
     lagDropPct: values.lagDropPct!,
@@ -1263,6 +1323,7 @@ export function previewContextKey(state: BitgetKoruStateView | null): string {
   const rows = [accounts.bitget, accounts.binance, ...accounts.okx];
   return JSON.stringify([
     config.revision, config.dividendTerms.termsRevision, state.ledgerBlocked,
+    config.counterVenue, config.makerVenue, config.maxDeviationUsd, config.resumeDeviationUsd,
     activeJob?.id, recentJobs[0]?.id, recentJobs[0]?.status,
     rows.map(a => [a.accountId, a.uidMasked, a.source, a.enabled, a.configured, a.status,
       a.maxKoruSharesOverride, a.maxHynixUsdOverride, a.ownedQtyBySymbol, a.externalQtyBySymbol]),
@@ -1273,6 +1334,7 @@ export function previewMismatch(
   action: BitgetKoruAction,
   params: Record<string, unknown>,
   preview: BitgetKoruPreview,
+  config?: BitgetKoruConfig,
 ): string | null {
   if (preview.action !== action) return '预览动作与请求不一致，请重新预览';
   if (!preview.ok || preview.blockers.length > 0) return null;
@@ -1289,7 +1351,42 @@ export function previewMismatch(
   if (preview.sliceUsd !== undefined && params.sliceUsd !== undefined && preview.sliceUsd > Number(params.sliceUsd)) {
     return '预览单批金额超过本次设置，请重新预览';
   }
+  const p = preview.parallel;
+  if (!p) {
+    if ((action === 'open' && params.counterVenue === 'binance') || preview.legs.some(l => l.orderType === 'market')) {
+      return '预览缺少挂单与市价对冲设置，请刷新后重新预览';
+    }
+    return null;
+  }
+  if (!config || config.counterVenue !== 'binance' || params.accountId || (action !== 'open' && action !== 'close')
+    || p.makerVenue !== (config.makerVenue ?? 'binance') || p.maxDeviationUsd !== (config.maxDeviationUsd ?? 5_000)
+    || p.resumeDeviationUsd !== (config.resumeDeviationUsd ?? 2_000)) {
+    return '预览的挂单方、偏离阈值或账户范围与已保存设置不一致';
+  }
+  for (const leg of preview.legs) {
+    const buyOpen = (leg.symbol === KORU_SYMBOL) === (leg.venue === 'bitget');
+    const pair = preview.legs.filter(other => other.symbol === leg.symbol);
+    if (!ALL_SYMBOLS.includes(leg.symbol) || (leg.venue !== 'binance' && leg.venue !== 'bitget')
+      || leg.orderType !== (leg.venue === p.makerVenue ? 'post_only' : 'market')
+      || leg.side !== (buyOpen !== reduce ? 'buy' : 'sell')
+      || pair.length !== 2 || pair[0].venue === pair[1].venue || !(Number(leg.shares) > 0)
+      || pair[0].shares !== pair[1].shares) {
+      return '预览未按同合约等股数反向挂单和市价对冲，请重新预览';
+    }
+  }
   return null;
+}
+
+export function executionSummary(preview: BitgetKoruPreview): string {
+  if (preview.action !== 'open' && preview.action !== 'close') return '';
+  const p = preview.parallel;
+  if (!p) return preview.legs?.some(l => l.orderType === 'market') ? '市价对冲计划待核，不能提交。'
+    : '沿用原分批流程，按预览逐腿委托，不启用并行市价对冲。';
+  const groups = [p.koru.total ? `KORU ${p.koru.total} 批` : '', p.hynix.total ? `海力士 ${p.hynix.total} 批` : ''].filter(Boolean);
+  const limit = p.hynix.total || p.effectiveLimitUsd != null || p.deviationUsd != null
+    ? `偏离上限 $${p.maxDeviationUsd}，恢复阈值 $${p.resumeDeviationUsd}，当前有效上限 ${formatUsdAbs(p.effectiveLimitUsd)}（KORU 等值）。` : '';
+  const plan = groups.length ? `预计 ${groups.join('、')}${groups.length > 1 ? '，两组并行' : ''}。` : '';
+  return `${executionRoute(p.makerVenue)}。按同合约新增成交等股数对冲，市价无成交限价。${plan}${limit}`;
 }
 
 /** 构造预览→执行提交体，严格绑定原参数与预览快照元信息。 */

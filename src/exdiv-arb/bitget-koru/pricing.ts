@@ -1,7 +1,7 @@
 // Bitget 50× 跨所四腿 + 海力士保证金护盾 定价、风控、分档 IM/MM、资金配比与敞口纯计算模块。
 // 所有数量/步长/外部仓差值均使用 src/decimal.ts 精确十进制 bigint，杜绝浮点漂移。
 import { createHash } from 'node:crypto';
-import { add, cmp, floorToStep, fromUnits, isZero, mul, sub, units } from '../../decimal.ts';
+import { add, cmp, floorToStep, fromUnits, isMultiple, isZero, mul, sub, units } from '../../decimal.ts';
 import {
   ALL_SYMBOLS,
   BitgetKoruError,
@@ -66,6 +66,30 @@ export function alignPriceToTick(
   return fromUnits(roundUp ? p + (tick - rem) : p - rem);
 }
 
+type PairConfig = { counterVenue: CounterVenue; makerVenue?: BitgetKoruConfig['makerVenue'] };
+
+/** 仅适用于 Binance 与 Bitget 的配对开平。旧 OKX 和单腿修复各自沿用原流程。 */
+export function pairOrderType(cfg: PairConfig, venue: BitgetKoruVenue): 'post_only' | 'market' | null {
+  if (cfg.counterVenue !== 'binance' || venue === 'okx') return null;
+  return venue === (cfg.makerVenue ?? 'binance') ? 'post_only' : 'market';
+}
+
+export function executionRule(rule: ContractRule, type: 'post_only' | 'ioc' | 'market'): ContractRule {
+  if (type !== 'market') return rule;
+  return {
+    ...rule,
+    quantityStep: rule.marketQuantityStep ?? rule.quantityStep,
+    minQuantity: rule.marketMinQuantity ?? rule.minQuantity,
+    maxQuantity: rule.marketMaxQuantity ?? rule.maxQuantity,
+  };
+}
+
+export function hasMarketRule(rule: ContractRule | null): boolean {
+  if (!rule?.marketQuantityStep || !rule.marketMinQuantity || !rule.marketMaxQuantity) return false;
+  return cmp(rule.marketQuantityStep, '0') > 0 && cmp(rule.marketMinQuantity, '0') > 0
+    && cmp(rule.marketMaxQuantity, rule.marketMinQuantity) >= 0 && cmp(rule.marketMaxQuantity, rule.marketQuantityStep) >= 0;
+}
+
 /** 校验委托数量与名义额是否满足合约 spec 的步长/上下限/最小名义额。 */
 export function validateOrderAgainstSpec(
   qty: string,
@@ -81,6 +105,7 @@ export function validateOrderAgainstSpec(
   const minNotional = units(spec.minNotionalUsd);
   if (q < minQ) return `${spec.venue}:${spec.symbol} 数量 ${qty} 低于最小下单量 ${spec.minQuantity}`;
   if (q > maxQ) return `${spec.venue}:${spec.symbol} 数量 ${qty} 超过最大下单量 ${spec.maxQuantity}`;
+  if (!isMultiple(qty, spec.quantityStep)) return `${spec.venue}:${spec.symbol} 数量 ${qty} 不符合下单步长 ${spec.quantityStep}`;
   if (units(mul(qty, price)) < minNotional) {
     return `${spec.venue}:${spec.symbol} 名义额低于最小下单额 $${spec.minNotionalUsd}`;
   }
@@ -634,10 +659,70 @@ export function detectFundingTrap(
   };
 }
 
-/** 计算给定四腿目标在 Bitget / 对手所的 1:1 对齐数量（使用较粗步长向下取整）。 */
-export function planAlignedFourLegShares(params: {
+/** 同一合约的两种实际订单各用自己的步长。 */
+export function pairStep(cfg: PairConfig, bg: ContractRule, ct: ContractRule): string {
+  const step = (r: ContractRule) => executionRule(r, pairOrderType(cfg, r.venue) ?? 'post_only').quantityStep;
+  return commonCoarserStep(step(bg), step(ct));
+}
+
+type PairSize = { symbol: BitgetKoruSymbol; shares: string };
+type SizeIssue = { reason: string; small: boolean; lower?: PairSize };
+
+/** 用共同步长计算满足两所数量与最小名义要求的可拆批数范围。 */
+function batchRange(cfg: PairConfig, market: Pick<BitgetKoruMarketView, 'legs'>, { symbol, shares }: PairSize) {
+  const issue = (reason: string, small = false) => ({ reason: symbol + ' ' + reason, small });
+  const bg = findLegQuote(market, 'bitget', symbol);
+  const bn = findLegQuote(market, 'binance', symbol);
+  if (!bg?.spec || !bn?.spec) return issue('缺少合约规格');
+  const step = pairStep(cfg, bg.spec, bn.spec);
+  const unit = units(step);
+  const total = units(shares);
+  if (total % unit) return issue('数量未对齐共同步长');
+  const count = total / unit;
+  const ceil = (n: bigint, d: bigint) => (n + d - 1n) / d;
+  let min = 1n, max = count;
+  for (const leg of [bg, bn]) {
+    const type = pairOrderType(cfg, leg.venue)!;
+    if (type === 'market' && !hasMarketRule(leg.spec)) return issue(`${leg.venue} 缺少市价委托规格`);
+    const rule = executionRule(leg.spec!, type);
+    if (!leg.bestBid) return issue('缺少参考价');
+    // 开、平取较低一侧的参考价约束最小名义额，实际批次仍须复核。
+    const bid = type === 'market' ? leg.bestBid : alignPriceToTick(leg.bestBid, rule.tickSize, 'buy');
+    const notional = units(mul(step, bid));
+    if (notional <= 0n) return issue('参考价无效');
+    const minQty = ceil(units(rule.minQuantity), unit);
+    const minValue = ceil(units(rule.minNotionalUsd), notional);
+    const maxQty = units(rule.maxQuantity) / unit;
+    if (minQty > min) min = minQty;
+    if (minValue > min) min = minValue;
+    if (maxQty < max) max = maxQty;
+  }
+  if (count < min) return issue('未达最小委托量或名义额', true);
+  if (max < min) return issue('两所单笔上下限没有共同可用数量');
+  return { symbol, least: ceil(count, max), most: count / min, maxUnits: max * unit };
+}
+
+/** 沿用预览的总批次清单。组间无需同步成交，但批数须能覆盖每个品种的单笔上限及最小量。 */
+export function pairSizeIssue(cfg: PairConfig, market: Pick<BitgetKoruMarketView, 'legs'>, legs: PairSize[]): SizeIssue | null {
+  if (cfg.counterVenue !== 'binance') return null;
+  let binding: { symbol: BitgetKoruSymbol; least: bigint; maxUnits: bigint } | null = null;
+  let most: bigint | null = null;
+  for (const leg of legs) {
+    const range = batchRange(cfg, market, leg);
+    if ('reason' in range) return range;
+    if (!binding || range.least > binding.least) binding = range;
+    if (!most || range.most < most) most = range.most;
+  }
+  if (binding && most && binding.least > most) return {
+    reason: binding.symbol + ' 无法按两所单笔上下限拆分', small: false,
+    lower: { symbol: binding.symbol, shares: fromUnits(most * binding.maxUnits) },
+  };
+  return null;
+}
+
+/** 计算给定四腿目标在 Bitget / 对手所的 1:1 对齐数量（使用共同步长向下取整）。 */
+export function planAlignedFourLegShares(params: PairConfig & {
   targetKoruUsd: number;
-  counterVenue: CounterVenue;
   hynixRatio: number;
   hynixSplitMode: HynixSplitMode;
   market: Pick<BitgetKoruMarketView, 'legs'>;
@@ -656,7 +741,7 @@ export function planAlignedFourLegShares(params: {
 
   const koruAvgPx = (bgKoruPx + ctKoruPx) / 2;
   if (!bgKoru?.spec?.quantityStep || !ctKoru?.spec?.quantityStep) return null;
-  const koruStep = commonCoarserStep(bgKoru.spec.quantityStep, ctKoru.spec.quantityStep);
+  const koruStep = pairStep(params, bgKoru.spec, ctKoru.spec);
   const koruShares = divFloorToStep(
     numberToDecimal(params.targetKoruUsd),
     numberToDecimal(koruAvgPx),
@@ -677,7 +762,7 @@ export function planAlignedFourLegShares(params: {
     const ctPx = referencePriceOfLeg(ctH);
     if (!bgPx || !ctPx || !bgH?.spec?.quantityStep || !ctH?.spec?.quantityStep) return null;
     const avgPx = (bgPx + ctPx) / 2;
-    const step = commonCoarserStep(bgH.spec.quantityStep, ctH.spec.quantityStep);
+    const step = pairStep(params, bgH.spec, ctH.spec);
     const shares = divFloorToStep(
       numberToDecimal(totalTargetHynixUsd * hw.weight),
       numberToDecimal(avgPx),
@@ -694,6 +779,35 @@ export function planAlignedFourLegShares(params: {
     hynixLegs,
     totalHynixUsd: round2(actualTotalHynixUsd),
   };
+}
+
+/** 单笔最小量较大时拆分可行性不单调，如每批 3～4 股，5 股不能下、6 股能下。
+ * 先求资金和深度上限，再按触发腿的可拆量回退。指定试算及预览数量不会自动缩小。 */
+export function splittableInput(cfg: BitgetKoruConfig, market: BitgetKoruMarketView, input: number): number {
+  if (cfg.counterVenue !== 'binance' || !input) return input;
+  const quantities = (targetKoruUsd: number) => {
+    const a = planAlignedFourLegShares({ ...cfg, market, targetKoruUsd });
+    return a ? [{ symbol: KORU_SYMBOL, shares: a.koruShares }, ...a.hynixLegs] : [];
+  };
+  let cap = input;
+  for (let attempt = 0; attempt < 8; attempt++) {
+    const legs = quantities(cap);
+    if (!legs.length) return 0;
+    const issue = pairSizeIssue(cfg, market, legs);
+    if (!issue) return cap;
+    const lower = issue.lower;
+    if (!lower) return 0;
+    // 护盾由 KORU 实际股数再取整。按同一函数反查，避免用未对齐的倍数反推。
+    let lo = 0, hi = cap;
+    for (let i = 0; i < 48; i++) {
+      const mid = (lo + hi) / 2;
+      const qty = quantities(mid).find(l => l.symbol === lower.symbol)?.shares ?? '0';
+      if (cmp(qty, lower.shares) <= 0) lo = mid;
+      else hi = mid;
+    }
+    cap = Math.floor(lo * 100) / 100;
+  }
+  return 0;
 }
 
 /** 资金配比与成本/ROI 自动测算器。 */
@@ -724,6 +838,7 @@ export function computeCapitalPlan(params: {
   const bgKoruLeg = findLegQuote(market, 'bitget', KORU_SYMBOL);
   const ctKoruLeg = findLegQuote(market, counter, KORU_SYMBOL);
   const koruPx = referencePriceOfLeg(bgKoruLeg) ?? referencePriceOfLeg(ctKoruLeg);
+  const ctKoruPx = referencePriceOfLeg(ctKoruLeg);
   const hynixWeights = hynixRatio > 0 ? getActiveHynixSymbols(splitMode) : [];
   const hynixPxMap = new Map<BitgetKoruSymbol, number>();
   let missingPrice = koruPx === null;
@@ -733,7 +848,13 @@ export function computeCapitalPlan(params: {
     if (px === null) missingPrice = true;
     else hynixPxMap.set(hw.symbol, px);
   }
-  if (missingPrice || koruPx === null) {
+  const missingRules = counter === 'binance' && [KORU_SYMBOL, ...hynixWeights.map(h => h.symbol)].some(symbol =>
+    (['bitget', 'binance'] as const).some(venue => {
+      const leg = findLegQuote(market, venue, symbol);
+      return !leg?.spec || !referencePriceOfLeg(leg)
+        || (pairOrderType(config, venue) === 'market' && !hasMarketRule(leg.spec));
+    }));
+  if (missingRules || missingPrice || koruPx === null) {
     const half = round2(totalCapital * 0.5);
     return {
       totalCapitalUsd: round2(totalCapital),
@@ -768,9 +889,14 @@ export function computeCapitalPlan(params: {
     legs: CapitalPlanLegBreakdown[];
     capHit: string | null;
   } => {
-    const koruSharesNum = koruPx > 0 ? qKoruUsd / koruPx : 0;
-    const bgKoruTotalUsd = qKoruUsd + (extBg[KORU_SYMBOL] ?? 0);
-    const ctKoruTotalUsd = qKoruUsd + (extCt[KORU_SYMBOL] ?? 0);
+    // Binance 组合按与预览相同的共同步长、同股数及各自中价计入硬帽和档位。
+    const aligned = counter === 'binance' ? planAlignedFourLegShares({ ...config, market, targetKoruUsd: qKoruUsd }) : null;
+    const koruSharesNum = counter === 'binance' ? Number(aligned?.koruShares ?? 0) : qKoruUsd / koruPx;
+    const koruShares = aligned?.koruShares ?? numberToDecimal(koruSharesNum, 4);
+    const bgKoruUsd = counter === 'binance' ? koruSharesNum * koruPx : qKoruUsd;
+    const ctKoruUsd = counter === 'binance' ? koruSharesNum * ctKoruPx! : qKoruUsd;
+    const bgKoruTotalUsd = bgKoruUsd + (extBg[KORU_SYMBOL] ?? 0);
+    const ctKoruTotalUsd = ctKoruUsd + (extCt[KORU_SYMBOL] ?? 0);
     const ctKoruTotalShares = koruSharesNum + extCtKoruShares;
 
     const bgKoruMargin = computeTieredMargin(bgKoruTotalUsd, koruSharesNum, bgKoruTiers.tiers);
@@ -801,10 +927,10 @@ export function computeCapitalPlan(params: {
         venue: 'bitget',
         symbol: KORU_SYMBOL,
         side: 'buy',
-        notionalUsd: round2(qKoruUsd),
-        shares: numberToDecimal(koruSharesNum, 4),
-        imUsd: round2(qKoruUsd * bgKoruMargin.imr),
-        mmUsd: round2(qKoruUsd * bgKoruMargin.mmr),
+        notionalUsd: round2(bgKoruUsd),
+        shares: koruShares,
+        imUsd: round2(bgKoruUsd * bgKoruMargin.imr),
+        mmUsd: round2(bgKoruUsd * bgKoruMargin.mmr),
         maxLeverage: bgKoruMargin.maxLeverage,
         tierSource: bgKoruTiers.source,
         makerFeeBps: bgMakerBps,
@@ -814,10 +940,10 @@ export function computeCapitalPlan(params: {
         venue: counter,
         symbol: KORU_SYMBOL,
         side: 'sell',
-        notionalUsd: round2(qKoruUsd),
-        shares: numberToDecimal(koruSharesNum, 4),
-        imUsd: round2(qKoruUsd * ctKoruMargin.imr),
-        mmUsd: round2(qKoruUsd * ctKoruMargin.mmr),
+        notionalUsd: round2(ctKoruUsd),
+        shares: koruShares,
+        imUsd: round2(ctKoruUsd * ctKoruMargin.imr),
+        mmUsd: round2(ctKoruUsd * ctKoruMargin.mmr),
         maxLeverage: ctKoruMargin.maxLeverage,
         tierSource: ctKoruTiers.source,
         makerFeeBps: ctMakerBps,
@@ -828,11 +954,15 @@ export function computeCapitalPlan(params: {
     for (const hw of hynixWeights) {
       const hUsd = qKoruUsd * hynixRatio * hw.weight;
       const hPx = hynixPxMap.get(hw.symbol)!;
-      const hShares = hPx > 0 ? hUsd / hPx : 0;
+      const pair = aligned?.hynixLegs.find(h => h.symbol === hw.symbol);
+      const hShares = counter === 'binance' ? Number(pair?.shares ?? 0) : hUsd / hPx;
+      const shares = pair?.shares ?? numberToDecimal(hShares, 4);
+      const bgHUsd = counter === 'binance' ? hShares * (pair?.bitgetPrice ?? 0) : hUsd;
+      const ctHUsd = counter === 'binance' ? hShares * (pair?.counterPrice ?? 0) : hUsd;
       const bgT = getTiersFor(market, 'bitget', hw.symbol);
       const ctT = getTiersFor(market, counter, hw.symbol);
-      const bgHUsdTotal = hUsd + (extBg[hw.symbol] ?? 0);
-      const ctHUsdTotal = hUsd + (extCt[hw.symbol] ?? 0);
+      const bgHUsdTotal = bgHUsd + (extBg[hw.symbol] ?? 0);
+      const ctHUsdTotal = ctHUsd + (extCt[hw.symbol] ?? 0);
       const bgHM = computeTieredMargin(bgHUsdTotal, hShares, bgT.tiers);
       const ctHM = computeTieredMargin(ctHUsdTotal, hShares, ctT.tiers);
       bgIm += bgHM.imUsd;
@@ -851,10 +981,10 @@ export function computeCapitalPlan(params: {
           venue: 'bitget',
           symbol: hw.symbol,
           side: 'sell',
-          notionalUsd: round2(hUsd),
-          shares: numberToDecimal(hShares, 4),
-          imUsd: round2(hUsd * bgHM.imr),
-          mmUsd: round2(hUsd * bgHM.mmr),
+          notionalUsd: round2(bgHUsd),
+          shares,
+          imUsd: round2(bgHUsd * bgHM.imr),
+          mmUsd: round2(bgHUsd * bgHM.mmr),
           maxLeverage: bgHM.maxLeverage,
           tierSource: bgT.source,
           makerFeeBps: bgMakerBps,
@@ -864,10 +994,10 @@ export function computeCapitalPlan(params: {
           venue: counter,
           symbol: hw.symbol,
           side: 'buy',
-          notionalUsd: round2(hUsd),
-          shares: numberToDecimal(hShares, 4),
-          imUsd: round2(hUsd * ctHM.imr),
-          mmUsd: round2(hUsd * ctHM.mmr),
+          notionalUsd: round2(ctHUsd),
+          shares,
+          imUsd: round2(ctHUsd * ctHM.imr),
+          mmUsd: round2(ctHUsd * ctHM.mmr),
           maxLeverage: ctHM.maxLeverage,
           tierSource: ctT.source,
           makerFeeBps: ctMakerBps,
@@ -879,13 +1009,18 @@ export function computeCapitalPlan(params: {
     // Bitget 所需最低权益：计入存量 extBg KORU 名义，同时满足 IM 留 5% 余量、(权益-MM)/Q_KORU >= minLagBufPct%、且扣 -lagDropPct% 仍 > MM
     const bgLagReq = bgMm + (Math.max(minLagBufPct, lagDropPct + 1.5) / 100) * bgKoruTotalUsd;
     const bgImReq = bgIm * 1.05;
-    const bgReqUsd = Math.max(bgLagReq, bgImReq);
+    // 预留开仓费用，不提前使用挂单返佣。
+    const openingCost = (venue: BitgetKoruVenue) => counter === 'binance' ? legs.reduce((sum, leg) => {
+      const bps = pairOrderType(config, venue) === 'post_only' ? leg.makerFeeBps : leg.takerFeeBps;
+      return leg.venue === venue ? sum + leg.notionalUsd * Math.max(0, bps) / 10_000 : sum;
+    }, 0) : 0;
+    const bgReqUsd = Math.max(bgLagReq, bgImReq) + openingCost('bitget');
 
     // 对手所所需最低权益：计入存量 extCt KORU 名义，IM 留 10% 余量，且能承受 warnCounterDivergencePct%（或至少 5%）KORU 反向偏离
     const divPct = Math.max(5, config.warnCounterDivergencePct || 10);
     const ctDivReq = ctMm + (divPct / 100) * ctKoruTotalUsd;
     const ctImReq = ctIm * 1.1;
-    const ctReqUsd = Math.max(ctDivReq, ctImReq);
+    const ctReqUsd = Math.max(ctDivReq, ctImReq) + openingCost(counter);
 
     return { bgReqUsd, ctReqUsd, legs, capHit };
   };
@@ -910,8 +1045,13 @@ export function computeCapitalPlan(params: {
     }
   }
 
-  const safeMaxKoruUsd = Math.floor(lo * 100) / 100;
-  const finalEval = requiredForQ(safeMaxKoruUsd);
+  let safeMaxKoruUsd = Math.floor(lo * 100) / 100;
+  const splittable = splittableInput(config, market, safeMaxKoruUsd);
+  if (splittable < safeMaxKoruUsd) bindingConstraint = 'quantity_limit';
+  const finalEval = requiredForQ(splittable);
+  if (counter === 'binance') {
+    safeMaxKoruUsd = Number(mul(finalEval.legs[0].shares, numberToDecimal((koruPx + ctKoruPx!) / 2)));
+  }
   const totalReq = finalEval.bgReqUsd + finalEval.ctReqUsd;
   let recommendedBitgetUsd = 0;
   let recommendedCounterUsd = 0;
@@ -938,15 +1078,18 @@ export function computeCapitalPlan(params: {
     const taker = leg.notionalUsd * (leg.takerFeeBps / 10_000) * 2;
     roundTripMakerFeeUsd += maker;
     roundTripTakerFeeUsd += taker;
-    // Maker-Taker：海力士腿（占总名义约 60%）走 Maker，KORU 对冲腿走 Taker
-    roundTripMakerTakerFeeUsd += leg.symbol === KORU_SYMBOL ? taker : maker;
+    // 旧 OKX 仍按 KORU 吃单、海力士挂单估算。
+    const type = pairOrderType(config, leg.venue);
+    roundTripMakerTakerFeeUsd += (type ? type === 'market' : leg.symbol === KORU_SYMBOL) ? taker : maker;
   }
   roundTripMakerFeeUsd = round2(roundTripMakerFeeUsd);
   roundTripMakerTakerFeeUsd = round2(roundTripMakerTakerFeeUsd);
   roundTripTakerFeeUsd = round2(roundTripTakerFeeUsd);
 
   const expectedDivPct = Math.max(0, Number(config.dividendTerms.expectedDividendPct) || 0);
-  const expectedGrossDividendUsd = round2(safeMaxKoruUsd * (config.dividendTerms.perShareUsd ? config.dividendTerms.perShareUsd / koruPx : expectedDivPct / 100));
+  const safeMaxKoruShares = finalEval.legs[0].shares;
+  const expectedGrossDividendUsd = round2((counter === 'binance' ? Number(safeMaxKoruShares) : safeMaxKoruUsd / koruPx)
+    * (config.dividendTerms.perShareUsd || koruPx * expectedDivPct / 100));
 
   return {
     totalCapitalUsd: round2(totalCapital),
@@ -958,7 +1101,7 @@ export function computeCapitalPlan(params: {
     recommendedBitgetPct,
     recommendedCounterPct,
     safeMaxKoruUsd,
-    safeMaxKoruShares: koruPx > 0 ? numberToDecimal(safeMaxKoruUsd / koruPx, 4) : '0',
+    safeMaxKoruShares,
     bindingConstraint,
     legsBreakdown: finalEval.legs,
     roundTripMakerFeeUsd,

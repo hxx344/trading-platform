@@ -18,6 +18,8 @@ import {
   configToDraft,
   DEFAULT_HYNIX_RATIO,
   dividendTermsGateStatus,
+  executionPolicy,
+  executionSummary,
   formatBitgetKoruErrorHint,
   formatUsdAbs,
   HANDOFF_MODE_LABELS,
@@ -28,6 +30,7 @@ import {
   parseUtc8TimestampStrict,
   previewContextKey,
   previewMismatch,
+  routeDirty,
   tradingAccountText,
   tradingImportPayload,
   type TradingAccountOption,
@@ -353,6 +356,7 @@ export function useBitgetKoru(onExpired: () => void, enabled = true) {
   const [scenario, setScenario] = useState<{ key: string; plan: DeskPlan; capitalPlan: BitgetKoruCapitalPlan } | null>(null);
   const [calcError, setCalcError] = useState('');
   const cfg = state?.config;
+  const executionDirty = !!(cfg && configDraft && routeDirty(configDraft, cfg));
   const planInput = JSON.stringify({ totalCapitalUsd: Number(calcCapitalUsd), counterVenue: calcVenue,
     hynixRatio: calcHynixRatio.trim() ? Number(calcHynixRatio) : null, hynixSplitMode: calcSplitMode,
     targetUsd: calcTarget.trim() ? Number(calcTarget) : cfg?.defaultSliceUsd,
@@ -610,6 +614,10 @@ export function useBitgetKoru(onExpired: () => void, enabled = true) {
       setBanner({ tone: 'warning', text: '请保存配置或载入最新配置后再预览增仓。' });
       return;
     }
+    if (action === 'close' && executionDirty) {
+      setBanner({ tone: 'warning', text: '开平仓方式有未保存的修改，请保存或载入最新配置后再预览。' });
+      return;
+    }
     let body: Record<string, unknown> = {};
     if (action === 'open') {
       const cfg = state.config;
@@ -648,6 +656,7 @@ export function useBitgetKoru(onExpired: () => void, enabled = true) {
       ).payload;
     }
 
+    if (action === 'open' || action === 'close') body = { ...body, ...executionPolicy(state.config) };
     if (body.accountId && !configuredAccounts.some(a => a.accountId === body.accountId)) {
       setBanner({ tone: 'warning', text: '所选账户已不可用，请重新选择账户。' });
       return;
@@ -665,7 +674,7 @@ export function useBitgetKoru(onExpired: () => void, enabled = true) {
         setBanner({ tone: 'warning', text: '参数或持仓已变化，请重新预览。' });
         return;
       }
-      const mismatch = previewMismatch(action, body, preview);
+      const mismatch = previewMismatch(action, body, preview, state.config);
       if (mismatch) {
         setBanner({ tone: 'warning', text: mismatch });
         return;
@@ -721,12 +730,13 @@ export function useBitgetKoru(onExpired: () => void, enabled = true) {
     setBusySync(`exec-${action}`);
     setBanner(null);
     try {
-      const batch = preview.sliceCount && preview.sliceUsd
-        ? `预计 ${preview.sliceCount} 批，KORU 单边每批上限 $${preview.sliceUsd}，上批核清后等待 ${preview.intervalSec ?? stateRef.current?.config.sliceIntervalSec ?? 0} 秒。`
+      const cadence = preview.parallel ? '各组独立' : `预计 ${preview.sliceCount} 批`;
+      const batch = preview.sliceUsd && (preview.parallel || preview.sliceCount)
+        ? `${cadence}，KORU 单边每批上限 $${preview.sliceUsd}，上批核清后等待 ${preview.intervalSec ?? stateRef.current?.config.sliceIntervalSec ?? 0} 秒。`
         : '';
       const scope = [...new Set(preview.legs.map(leg => `${leg.venue.toUpperCase()} ${leg.uidMasked ?? leg.accountId}`))].join('、');
       const ok = await confirm(
-        `确认提交「${ACTION_LABELS[action]}」？账户为 ${scope}。${batch}共 ${preview.legs.length} 条腿，KORU 总量 ${preview.totalKoruShares} 股（$${preview.totalKoruUsd.toFixed(2)}），海力士全部护盾委托名义合计 ${formatUsdAbs(preview.totalHynixUsd)}，预估手续费 $${preview.estimatedFeeUsd.toFixed(2)}。`,
+        `确认提交「${ACTION_LABELS[action]}」？账户为 ${scope}。${executionSummary(preview)}${batch}共 ${preview.legs.length} 条腿，KORU 总量 ${preview.totalKoruShares} 股（$${preview.totalKoruUsd.toFixed(2)}），海力士全部护盾委托名义合计 ${formatUsdAbs(preview.totalHynixUsd)}，预估手续费 ${formatUsdAbs(preview.estimatedFeeUsd)}。`,
         { title: `确认${ACTION_LABELS[action]}`, confirmLabel: '确认实盘提交', tone: action === 'close' ? 'default' : 'danger' },
       );
       if (!ok || !isAlive() || !stillValid()) return;
@@ -1153,6 +1163,7 @@ export function useBitgetKoru(onExpired: () => void, enabled = true) {
     stopping,
     configDraft,
     configDirty,
+    executionDirty,
     termsContentDirty,
     termsAckChecked,
     setTermsAckChecked,

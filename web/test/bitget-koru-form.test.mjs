@@ -20,6 +20,8 @@ import {
   DEFAULT_SWEET_SPOT_CAPS,
   DIRECTION_GUARD_BANNER,
   dividendTermsGateStatus,
+  executionPolicy,
+  executionSummary,
   externalPositionsForVenue,
   formatBitgetKoruErrorHint,
   isConfigDraftDirty,
@@ -33,6 +35,7 @@ import {
   previewContextKey,
   previewMismatch,
   REFUSAL_HINTS,
+  routeDirty,
   tradingAccountText,
   tradingImportPayload,
   validateBinanceAccountInput,
@@ -233,6 +236,54 @@ test('拒绝预览错户、错误增仓、单批超额或空计划，绑定配�
   assert.notEqual(previewContextKey({ ...state, accounts: {
     ...state.accounts, bitget: { ownedQtyBySymbol: { KORUUSDT: '99' } },
   } }), key);
+});
+
+test('旧配置默认 Binance 挂单，角色及偏离参数须保存并撤下旧预览，OKX 不改道', () => {
+  const config = makeConfig();
+  const draft = configToDraft(config);
+  assert.equal(draft.makerVenue, 'binance');
+  assert.equal(draft.maxDeviationUsd, '5000');
+  assert.equal(draft.resumeDeviationUsd, '2000');
+  assert.deepEqual(executionPolicy(config), { counterVenue: 'binance', makerVenue: 'binance', maxDeviationUsd: 5000, resumeDeviationUsd: 2000 });
+  assert.deepEqual(executionPolicy(makeConfig({ counterVenue: 'okx' })), {});
+  const state = { config, accounts: { bitget: {}, binance: {}, okx: [] }, recentJobs: [] };
+  for (const [key, value] of [['makerVenue', 'bitget'], ['maxDeviationUsd', '6000'], ['resumeDeviationUsd', '0']]) {
+    const change = { ...draft, [key]: value };
+    assert.equal(isConfigDraftDirty(change, config), true);
+    assert.equal(routeDirty(change, config), true);
+    const { payload } = parseConfigDraft(change, { includeDividendTerms: false });
+    assert.equal(payload[key], key === 'makerVenue' ? value : Number(value));
+    assert.notEqual(previewContextKey(state), previewContextKey({ ...state, config: { ...config, ...payload } }));
+  }
+  for (const bad of [{ makerVenue: 'okx' }, { maxDeviationUsd: '2000' }, { maxDeviationUsd: '0' },
+    { resumeDeviationUsd: '5001' }, { resumeDeviationUsd: '-1' }, { resumeDeviationUsd: '' }, { maxDeviationUsd: 'Infinity' }]) {
+    assert.ok('error' in parseConfigDraft({ ...draft, ...bad }));
+  }
+  assert.equal(parseConfigDraft({ ...draft, counterVenue: 'okx' }).payload.counterVenue, 'okx');
+  assert.equal(routeDirty({ ...draft, dividendTerms: { ...draft.dividendTerms, confirmed: false } }, config), false);
+});
+
+test('双向开平只接受同合约等股数反向 MARKET 配对，单户与原路径单独提示', () => {
+  for (const makerVenue of ['binance', 'bitget']) for (const action of ['open', 'close']) {
+    const config = makeConfig({ makerVenue, maxDeviationUsd: 4000, resumeDeviationUsd: 0 });
+    const close = action === 'close';
+    const params = close ? { fullClose: true } : { counterVenue: 'binance' };
+    const parallel = { makerVenue, maxDeviationUsd: 4000, resumeDeviationUsd: 0, effectiveLimitUsd: 3000, koru: { total: 4 }, hynix: { total: 3 } };
+    const legs = ['KORUUSDT', 'SKHYNIXUSDT', 'SKHYUSDT'].flatMap(symbol => ['binance', 'bitget'].map(venue => ({
+      venue, symbol, shares: '3', reduceOnly: close, orderType: venue === makerVenue ? 'post_only' : 'market',
+      side: ((symbol === 'KORUUSDT') === (venue === 'bitget')) !== close ? 'buy' : 'sell',
+    })));
+    const preview = { action, legs, parallel, ok: true, blockers: [] };
+    assert.equal(previewMismatch(action, params, preview, config), null);
+    assert.match(executionSummary(preview), /市价无成交限价.*KORU 4 批.*海力士 3 批.*恢复阈值 \$0/);
+    assert.match(previewMismatch(action, params, { ...preview, parallel: undefined }, config), /缺少/);
+    assert.match(previewMismatch(action, params, preview, { ...config, resumeDeviationUsd: 20 }), /阈值/);
+    for (const bad of [{ orderType: 'ioc' }, { shares: '4' }, { side: legs[1].side }]) {
+      assert.match(previewMismatch(action, params, { ...preview, legs: [{ ...legs[0], ...bad }, ...legs.slice(1)] }, config), /等股数/);
+    }
+  }
+  assert.match(executionSummary({ action: 'close', legs: [{ orderType: 'post_only' }] }), /沿用原分批流程/);
+  assert.equal(executionSummary({ action: 'repair' }), '');
 });
 
 test('parseUtc8TimestampStrict 与配置校验严守下限、滚月防护与负 Maker 返佣', () => {

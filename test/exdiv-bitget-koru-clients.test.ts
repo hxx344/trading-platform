@@ -6,11 +6,181 @@ import {
   createBitgetClient,
   createOkxClient,
   redactSecrets,
+  type PlaceOrderInput,
 } from '../src/exdiv-arb/bitget-koru/clients.ts';
-import { BitgetKoruError, KORU_SYMBOL, SKHYNIX_SYMBOL, SKHY_SYMBOL } from '../src/exdiv-arb/bitget-koru/types.ts';
+import { BitgetKoruError, KORU_SYMBOL, SKHYNIX_SYMBOL, SKHY_SYMBOL, type ContractRule } from '../src/exdiv-arb/bitget-koru/types.ts';
 import { createFakeBitgetKoruHarness } from './helpers/fake-bitget-koru.ts';
 import { createBitgetKoruMarket, normalizeUtaTiers } from '../src/exdiv-arb/bitget-koru/market.ts';
 import { detectFundingTrap } from '../src/exdiv-arb/bitget-koru/pricing.ts';
+
+const credentials = { apiKey: 'fake-key', apiSecret: 'fake-secret', passphrase: 'fake-pass' };
+
+for (const venue of ['bitget', 'binance'] as const) {
+  const createClient = venue === 'bitget' ? createBitgetClient : createBinanceClient;
+  const input: PlaceOrderInput = {
+    symbol: KORU_SYMBOL, clOrdId: 'original', orderType: 'market', price: '99', qty: '2',
+    side: venue === 'bitget' ? 'buy' : 'sell', reduceOnly: false, posMode: 'one-way',
+  };
+
+  test(`${venue} 市价按原号开平三合约，不传限价或时效，标准和统一账户双向按仓位方向只减`, async () => {
+    const signal = AbortSignal.timeout(5000);
+    const modes = venue === 'binance' ? ['standard', 'portfolio-margin'] as const : ['standard'] as const;
+    for (const mode of modes) for (const posMode of ['one-way', 'hedge'] as const) {
+      if (venue === 'bitget' && posMode === 'hedge') continue;
+      const h = createFakeBitgetKoruHarness();
+      h.venues[venue].posMode = posMode;
+      h.venues.binance.uta = mode === 'portfolio-margin';
+      const requests: string[] = [];
+      const market = createBitgetKoruMarket({ fetchImpl: h.fetch, now: h.now });
+      let spec: ContractRule | null = null;
+      const client = createClient({ now: h.now, currentMarketRule: () => spec, fetchImpl: (url, init) => {
+        requests.push(new URL(url).pathname);
+        return h.fetch(url, init);
+      } });
+      assert.equal((await client.verifyCredentials(credentials, signal, mode)).posMode, posMode);
+      if (venue === 'binance') {
+        assert.equal((await client.readTiers(credentials, KORU_SYMBOL, signal, mode)).source, 'venue');
+        assert.equal(requests.at(-1), mode === 'standard' ? '/fapi/v1/leverageBracket' : '/papi/v1/um/leverageBracket');
+      }
+      for (const symbol of [KORU_SYMBOL, SKHYNIX_SYMBOL, SKHY_SYMBOL]) {
+        const leg = await market.fetchLeg(venue, symbol, signal);
+        spec = leg.spec;
+        assert.equal(spec?.maxQuantity, '100000');
+        assert.equal(spec?.marketMaxQuantity, venue === 'bitget' ? '50000' : '25000');
+        const long = (symbol === KORU_SYMBOL) === (venue === 'bitget');
+        for (const reduceOnly of [false, true]) {
+          const side = long !== reduceOnly ? 'buy' : 'sell';
+          const clOrdId = `client${h.orders.length}`;
+          const placed = await client.placeOrder(credentials, { ...input, symbol, clOrdId, side, reduceOnly, posMode }, { signal, mode });
+          assert.equal(placed.kind, 'accepted');
+          const body = h.placedRequests.at(-1)!.body;
+          assert.equal('price' in body || 'force' in body || 'timeInForce' in body, false);
+          if (venue === 'bitget') {
+            assert.equal(body.orderType, 'market');
+            assert.equal(body.side, side);
+            assert.equal(body.reduceOnly, reduceOnly ? 'YES' : 'NO');
+            assert.equal('tradeSide' in body, false);
+          } else {
+            assert.equal(requests.at(-1), mode === 'standard' ? '/fapi/v1/order' : '/papi/v1/um/order');
+            assert.equal(body.type, 'MARKET');
+            assert.equal(body.side, side.toUpperCase());
+            assert.equal(body.reduceOnly, posMode === 'hedge' ? undefined : String(reduceOnly));
+            assert.equal(body.positionSide, posMode === 'hedge' ? (long ? 'LONG' : 'SHORT') : undefined);
+          }
+          const detail = await client.queryOrder(credentials, { symbol, clOrdId }, signal, mode);
+          assert.deepEqual([detail?.ordId, detail?.orderType, detail?.tif, detail?.price, detail?.filledQty, detail?.reduceOnly],
+            [placed.ordId, 'market', 'market', '0', '2', reduceOnly]);
+          const fills = await client.readOrderFills(credentials, { symbol, ordId: placed.ordId }, signal, mode);
+          assert.deepEqual(fills.map(f => [f.side, f.qty, f.price]), [[side, '2', side === 'buy' ? leg.bestAsk : leg.bestBid]]);
+          const positions = await client.readPositions(credentials, posMode, signal, mode);
+          assert.deepEqual(positions.map(p => p.signedQty), reduceOnly ? [] : [long ? '2' : '-2']);
+        }
+      }
+    }
+  });
+
+  test(`${venue} 市价缺规格、限额异常、步长不符或方向错配均不送单，限价单独保留`, async () => {
+    const signal = AbortSignal.timeout(5000);
+    const h = createFakeBitgetKoruHarness();
+    let spec: ContractRule | null = null;
+    const client = createClient({ fetchImpl: h.fetch, now: h.now, currentMarketRule: () => spec });
+    const place = (changes: Partial<PlaceOrderInput> = {}) => client.placeOrder(credentials, { ...input, ...changes }, { signal });
+    assert.equal((await place()).kind, 'not-sent');
+    for (const variant of ['missing', 'zero', 'ok']) {
+      const market = createBitgetKoruMarket({ now: h.now, fetchImpl: async (url, init) => {
+        const res = await h.fetch(url, init);
+        if (!url.includes(venue === 'bitget' ? '/market/contracts?' : '/exchangeInfo')) return res;
+        const data = await res.json() as { data: Record<string, unknown>[]; symbols: { filters: Record<string, unknown>[] }[] };
+        const max = variant === 'missing' ? undefined : variant === 'zero' ? '0' : '2';
+        if (venue === 'bitget') Object.assign(data.data[0], { maxMarketOrderQty: max });
+        else Object.assign(data.symbols[0].filters.find(f => f.filterType === 'MARKET_LOT_SIZE')!, { minQty: '0.5', stepSize: '0.25', maxQty: max });
+        return Response.json(data);
+      } });
+      spec = (await market.fetchLeg(venue, KORU_SYMBOL, signal)).spec;
+      assert.equal(spec?.maxQuantity, '100000');
+      if (variant !== 'ok') {
+        assert.deepEqual([spec?.marketQuantityStep, spec?.marketMinQuantity, spec?.marketMaxQuantity], [undefined, undefined, undefined]);
+        assert.equal((await place()).kind, 'not-sent');
+      }
+    }
+    for (const qty of ['0', '0.001', '1.999', '2.01', ...(venue === 'binance' ? ['0.25', '1.1'] : [])]) {
+      assert.equal((await place({ qty })).kind, 'not-sent');
+    }
+    assert.equal((await place({ reduceOnly: true })).kind, 'not-sent');
+    if (venue === 'bitget') assert.equal((await place({ posMode: 'hedge' })).kind, 'not-sent');
+    assert.equal(h.placedRequests.length, 0);
+    assert.equal((await place()).kind, 'accepted');
+    spec = null;
+    assert.equal((await place({ clOrdId: 'maker', orderType: 'post_only', qty: '5' })).kind, 'accepted');
+  });
+
+  test(`${venue} 市价参考价与逐笔分离，负数、畸形、冒充限价及只挂单回显一律拦截`, async () => {
+    const signal = AbortSignal.timeout(5000);
+    const h = createFakeBitgetKoruHarness();
+    const spec = (await createBitgetKoruMarket({ fetchImpl: h.fetch, now: h.now }).fetchLeg(venue, KORU_SYMBOL, signal)).spec;
+    const client = createClient({ fetchImpl: h.fetch, now: h.now, currentMarketRule: () => spec });
+    const placed = await client.placeOrder(credentials, input, { signal });
+    assert.equal(placed.kind, 'accepted');
+    const query = () => client.queryOrder(credentials, { symbol: KORU_SYMBOL, ordId: placed.ordId, clOrdId: input.clOrdId }, signal);
+    const o = h.orders[0];
+    for (const price of ['', '0', '99.992']) {
+      o.price = price;
+      const detail = await query();
+      assert.equal(detail?.price, '0');
+      assert.equal(Number(detail?.avgPx), Number(o.avgPx));
+    }
+    for (const price of ['-1', 'garbled']) {
+      o.price = price;
+      await assert.rejects(query, VenueClientError);
+    }
+    o.price = '0';
+    o.orderType = 'ioc';
+    await assert.rejects(query, VenueClientError);
+    o.orderType = 'market';
+    const malformed = createClient({ now: h.now, fetchImpl: async (url, init) => {
+      const data = await (await h.fetch(url, init)).json() as { data: Record<string, unknown> };
+      if (venue === 'bitget') data.data.force = 'post_only';
+      else Object.assign(data, { timeInForce: 'GTX' });
+      return Response.json(data);
+    } });
+    await assert.rejects(() => malformed.queryOrder(credentials, { symbol: KORU_SYMBOL, ordId: placed.ordId }, signal), VenueClientError);
+  });
+
+  test(`${venue} 只减挂单跨查询发生部成，原号保留两笔成交与均价`, async () => {
+    const h = createFakeBitgetKoruHarness();
+    const signal = AbortSignal.timeout(5000);
+    const posMode = venue === 'binance' ? 'hedge' : 'one-way';
+    h.venues[venue].posMode = posMode;
+    h.venues[venue].positions = [{ symbol: KORU_SYMBOL, signedQty: venue === 'bitget' ? '2' : '-2' }];
+    h.behavior.placeMode = () => ({ fillQty: '0', stayLive: true });
+    const client = createClient({ now: h.now, fetchImpl: async (url, init) => {
+      const res = await h.fetch(url, init);
+      if (venue === 'bitget' && url.includes('/orders-pending?') && new URL(url).searchParams.get('status') === 'live'
+        && h.orders[0]?.status === 'live') h.appendFill(h.orders[0], '1', '100');
+      return res;
+    } });
+    const side = venue === 'bitget' ? 'sell' : 'buy';
+    const placed = await client.placeOrder(credentials,
+      { ...input, price: '100', orderType: 'post_only', side, posMode, reduceOnly: true }, { signal });
+    assert.equal(placed.kind, 'accepted');
+    if (venue === 'binance') h.appendFill(h.orders[0], '1', '100');
+    const { orders } = await client.readPendingOrders(credentials, signal);
+    assert.deepEqual(orders.map(o => [o.ordId, o.clOrdId, o.filledQty, o.price, o.reduceOnly, o.positionSide]),
+      [[placed.ordId, input.clOrdId, '1', '100', true, posMode === 'hedge' ? 'short' : 'net']]);
+    const params = { symbol: KORU_SYMBOL, ordId: placed.ordId };
+    const first = await client.readOrderFills(credentials, params, signal);
+    h.advance(1);
+    h.appendFill(h.orders[0], '1', venue === 'bitget' ? '101' : '99');
+    const detail = await client.queryOrder(credentials, params, signal);
+    assert.deepEqual([detail?.status, detail?.filledQty, detail?.avgPx], ['filled', '2', venue === 'bitget' ? '100.5' : '99.5']);
+    const latest = await client.readOrderFills(credentials, params, signal);
+    assert.equal(latest.length, 2);
+    assert.deepEqual(first, latest.slice(0, 1));
+    assert.notEqual(latest[0].tradeId, latest[1].tradeId);
+    assert.deepEqual((await client.readPendingOrders(credentials, signal)).orders, []);
+    assert.deepEqual(await client.readPositions(credentials, posMode, signal), []);
+  });
+}
 
 test('Bitget client supports KORU/SKHYNIX/SKHY Post-Only/IOC, rejects read-only key and short KORU', async () => {
   const harness = createFakeBitgetKoruHarness();

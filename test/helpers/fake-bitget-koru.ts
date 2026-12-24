@@ -1,6 +1,7 @@
 // 三所离线模拟 HTTP fetch（Bitget / Binance / OKX），供单元测试与失败路径验收复用。
 // 绝不触网、绝不使用真实密钥。
 import type { FetchLike } from '../../src/live/http.ts';
+import { add, cmp, fromUnits, mul, sub, units } from '../../src/decimal.ts';
 import { OKX_INST_ID_BY_SYMBOL, SYMBOL_BY_OKX_INST_ID, type BitgetKoruSymbol, type BitgetKoruVenue } from '../../src/exdiv-arb/bitget-koru/types.ts';
 
 export interface FakeOrderState {
@@ -9,7 +10,7 @@ export interface FakeOrderState {
   ordId: string;
   clOrdId: string;
   side: 'buy' | 'sell';
-  orderType: 'post_only' | 'ioc';
+  orderType: 'post_only' | 'ioc' | 'market';
   reduceOnly: boolean;
   positionSide: 'long' | 'short' | 'net';
   price: string;
@@ -92,6 +93,7 @@ export interface FakeBitgetKoruHarness {
   };
   behavior: FakeBehavior;
   orders: FakeOrderState[];
+  appendFill: (order: FakeOrderState, qty: string, price: string) => void;
   placedRequests: { venue: BitgetKoruVenue; body: Record<string, unknown> }[];
   clearPending: (venue: BitgetKoruVenue, uid?: string) => void;
 }
@@ -169,18 +171,36 @@ export function createFakeBitgetKoruHarness(initialNow = Date.parse('2026-12-24T
     };
   }
 
-  function applyOrderToVenuePosition(cfg: FakeVenueConfig, sym: BitgetKoruSymbol, side: 'buy' | 'sell', filledQty: string): void {
-    const delta = side === 'buy' ? Number(filledQty) : -Number(filledQty);
-    if (!Number.isFinite(delta) || delta === 0) return;
+  function applyOrderToVenuePosition(cfg: FakeVenueConfig, o: FakeOrderState, qty: string): void {
+    const delta = o.side === 'buy' ? qty : sub('0', qty);
     cfg.positions = cfg.positions ?? [];
-    const idx = cfg.positions.findIndex(p => p.symbol === sym);
+    const idx = cfg.positions.findIndex(p => p.symbol === o.symbol
+      && (o.positionSide === 'net' || (Number(p.signedQty) > 0) === (o.positionSide === 'long')));
     if (idx < 0) {
-      cfg.positions.push({ symbol: sym, signedQty: String(Math.round(delta * 1e6) / 1e6), markPx: priceOf(sym).mark });
+      cfg.positions.push({ symbol: o.symbol, signedQty: delta, markPx: priceOf(o.symbol).mark });
     } else {
-      const next = Math.round((Number(cfg.positions[idx]!.signedQty) + delta) * 1e6) / 1e6;
-      if (Math.abs(next) < 1e-9) cfg.positions.splice(idx, 1);
-      else cfg.positions[idx]!.signedQty = String(next);
+      const next = add(cfg.positions[idx]!.signedQty, delta);
+      if (next === '0') cfg.positions.splice(idx, 1);
+      else cfg.positions[idx]!.signedQty = next;
     }
+  }
+
+  type Trade = { qty: string; price: string; fee: string; ts: number };
+  const trades = new WeakMap<FakeOrderState, Trade[]>();
+  function appendFill(order: FakeOrderState, qty: string, price: string) {
+    const rows = trades.get(order);
+    if (!rows || order.venue === 'okx' || (order.status !== 'live' && order.status !== 'partially_filled')) {
+      throw new Error('模拟追加成交仅限本次 Bitget 或 Binance 活单');
+    }
+    const total = add(order.filledQty, qty);
+    if (cmp(qty, '0') <= 0 || cmp(price, '0') <= 0 || cmp(total, order.qty) > 0) throw new Error('模拟追加成交数量或价格异常');
+    const fee = mul(mul(qty, price), '-0.0002');
+    rows.push({ qty, price, fee, ts: currentNow });
+    order.filledQty = total;
+    order.fee = add(order.fee, fee);
+    order.avgPx = fromUnits(rows.reduce((n, t) => n + units(t.qty) * units(t.price), 0n) / units(total));
+    order.status = cmp(total, order.qty) === 0 ? 'filled' : 'partially_filled';
+    applyOrderToVenuePosition(venues[order.venue], order, qty);
   }
 
   function resolveOkxConfig(headers: Headers): FakeVenueConfig {
@@ -204,13 +224,41 @@ export function createFakeBitgetKoruHarness(initialNow = Date.parse('2026-12-24T
     return currentNow + (behavior.legBookTsOffsetMs?.[`${venue}:${sym}`] ?? behavior.bookTsOffsetMs ?? 0);
   }
 
+  function bitgetFields(o: FakeOrderState) {
+    return {
+      orderId: o.ordId, clientOid: o.clOrdId, symbol: o.symbol, side: o.side, posSide: o.positionSide,
+      posMode: 'one_way_mode', marginMode: 'crossed', marginCoin: 'USDT', reduceOnly: o.reduceOnly ? 'YES' : 'NO',
+      orderType: o.orderType === 'market' ? 'market' : 'limit', force: o.orderType === 'market' ? 'ioc' : o.orderType,
+      size: o.qty, baseVolume: o.filledQty, price: o.price, priceAvg: o.avgPx, totalFee: o.fee, uTime: String(currentNow),
+    };
+  }
+
+  function binanceFields(o: FakeOrderState) {
+    return {
+      orderId: o.ordId, clientOrderId: o.clOrdId, symbol: o.symbol, side: o.side.toUpperCase(),
+      positionSide: o.positionSide === 'net' ? 'BOTH' : o.positionSide.toUpperCase(), reduceOnly: o.reduceOnly,
+      type: o.orderType === 'market' ? 'MARKET' : 'LIMIT',
+      timeInForce: o.orderType === 'market' ? 'GTC' : o.orderType === 'post_only' ? 'GTX' : 'IOC',
+      origQty: o.qty, executedQty: o.filledQty, price: o.price, avgPrice: o.avgPx,
+      status: o.status === 'live' ? 'NEW' : o.status.toUpperCase(), updateTime: currentNow,
+    };
+  }
+
+  function binanceTrades(o: FakeOrderState) {
+    return trades.get(o)!.map((t, index) => ({
+      id: `900${o.ordId}${String(index).padStart(4, '0')}`, orderId: o.ordId, symbol: o.symbol,
+      side: o.side.toUpperCase(), positionSide: binanceFields(o).positionSide, qty: t.qty, price: t.price,
+      commission: behavior.binanceCommissionOverride ?? sub('0', t.fee), commissionAsset: 'USDT', time: t.ts,
+    }));
+  }
+
   function makeOrder(
     venue: BitgetKoruVenue,
     cfg: FakeVenueConfig,
     symbol: BitgetKoruSymbol,
     clOrdId: string,
     side: 'buy' | 'sell',
-    orderType: 'post_only' | 'ioc',
+    orderType: FakeOrderState['orderType'],
     reduceOnly: boolean,
     price: string,
     qty: string,
@@ -264,7 +312,8 @@ export function createFakeBitgetKoruHarness(initialNow = Date.parse('2026-12-24T
       linger = mode.linger ?? 0;
     }
 
-    const fee = String(-Math.round(Number(filledQty) * Number(price) * 0.0002 * 1e6) / 1e6);
+    const avgPx = orderType === 'market' ? priceOf(symbol)[side === 'buy' ? 'ask' : 'bid'] : price;
+    const fee = mul(mul(filledQty, avgPx), '-0.0002');
     const state: FakeOrderState = {
       venue,
       symbol,
@@ -278,17 +327,18 @@ export function createFakeBitgetKoruHarness(initialNow = Date.parse('2026-12-24T
       price,
       qty,
       filledQty,
-      avgPx: price,
+      avgPx,
       fee,
       status,
       lingerInPendingChecks: linger,
       createdAt: currentNow,
     };
     orders.push(state);
-    if (Number(filledQty) > 0) applyOrderToVenuePosition(cfg, symbol, side, filledQty);
+    trades.set(state, Number(filledQty) > 0 ? [{ qty: filledQty, price: avgPx, fee, ts: currentNow }] : []);
+    if (Number(filledQty) > 0) applyOrderToVenuePosition(cfg, state, filledQty);
 
     if (venue === 'bitget') return { resp: jsonResp(200, { code: '00000', msg: 'success', data: { orderId: ordId, clientOid: clOrdId } }) };
-    if (venue === 'binance') return { resp: jsonResp(200, { orderId: Number(ordId), clientOrderId: clOrdId, status: status.toUpperCase(), executedQty: filledQty, origQty: qty, avgPrice: price, updateTime: currentNow }) };
+    if (venue === 'binance') return { resp: jsonResp(200, { ...binanceFields(state), orderId: Number(ordId) }) };
     return { resp: jsonResp(200, { code: '0', msg: '', data: [{ ordId, clOrdId, sCode: '0', sMsg: '', ts: String(currentNow) }] }) };
   }
 
@@ -313,6 +363,7 @@ export function createFakeBitgetKoruHarness(initialNow = Date.parse('2026-12-24T
           sizeMultiplier: '0.01',
           minTradeNum: '0.01',
           maxOrderQty: '100000',
+          maxMarketOrderQty: '50000',
           minTradeUSDT: '5',
         }));
         return jsonResp(200, { code: '00000', msg: 'success', data: list });
@@ -430,18 +481,24 @@ export function createFakeBitgetKoruHarness(initialNow = Date.parse('2026-12-24T
         return jsonResp(200, { code: '00000', data: list });
       }
       if (p === '/api/v2/mix/order/orders-pending') {
+        const wanted = url.searchParams.get('status') ?? 'live';
         if (behavior.bitgetOrdersPendingFullPage) {
-          const fake = Array.from({ length: 100 }, (_, i) => ({ orderId: `bg-${1000 - i}`, clientOid: '', symbol: 'KORUUSDT', side: 'buy', reduceOnly: 'NO', orderType: 'limit', force: 'gtc', size: '1', baseVolume: '0', price: '100' }));
+          const fake = Array.from({ length: 100 }, (_, i) => ({ orderId: `bg-${1000 - i}`, clientOid: '', symbol: 'KORUUSDT', side: 'buy', posSide: 'net', reduceOnly: 'NO', orderType: 'limit', force: 'gtc', size: '1', baseVolume: '0', price: '100' }));
           return jsonResp(200, { code: '00000', data: { entrustedList: fake, endId: 'bg-901' } });
         }
         const list: unknown[] = [];
         for (const ext of venues.bitget.pendingOrders ?? []) {
-          if (ext.isAlgo) continue;
-          list.push({ orderId: ext.ordId, clientOid: ext.clOrdId, symbol: ext.symbol, side: ext.side, reduceOnly: ext.reduceOnly ? 'YES' : 'NO', orderType: ext.orderType ?? 'limit', force: ext.tif ?? 'gtc', size: ext.qty, baseVolume: '0', price: ext.price });
+          if (ext.isAlgo || wanted !== 'live') continue;
+          list.push({ orderId: ext.ordId, clientOid: ext.clOrdId, symbol: ext.symbol, side: ext.side, posSide: 'net', reduceOnly: ext.reduceOnly ? 'YES' : 'NO', orderType: ext.orderType ?? 'limit', force: ext.tif ?? 'gtc', size: ext.qty, baseVolume: '0', price: ext.price });
         }
-        for (const o of orders.filter(x => x.venue === 'bitget' && x.lingerInPendingChecks > 0)) {
-          o.lingerInPendingChecks -= 1;
-          list.push({ orderId: o.ordId, clientOid: o.clOrdId, symbol: o.symbol, side: o.side, reduceOnly: o.reduceOnly ? 'YES' : 'NO', orderType: 'limit', force: o.orderType, size: o.qty, baseVolume: o.filledQty, price: o.price });
+        for (const o of orders.filter(x => x.venue === 'bitget')) {
+          if (o.status === 'live' || o.status === 'partially_filled') {
+            if (o.status !== wanted) continue;
+          } else {
+            if (o.lingerInPendingChecks <= 0 || wanted !== 'live') continue;
+            o.lingerInPendingChecks -= 1;
+          }
+          list.push({ ...bitgetFields(o), status: o.status });
         }
         return jsonResp(200, { code: '00000', data: { entrustedList: list, endId: '' } });
       }
@@ -455,13 +512,15 @@ export function createFakeBitgetKoruHarness(initialNow = Date.parse('2026-12-24T
       }
       if (p === '/api/v2/mix/order/place-order' && method === 'POST') {
         const body = JSON.parse(bodyText) as Record<string, unknown>;
-        return makeOrder('bitget', venues.bitget, body.symbol as BitgetKoruSymbol, String(body.clientOid), body.side as 'buy' | 'sell', body.force === 'ioc' ? 'ioc' : 'post_only', body.reduceOnly === 'YES', String(body.price), String(body.size), body).resp;
+        const orderType = body.orderType === 'market' ? 'market' : body.force === 'ioc' ? 'ioc' : 'post_only';
+        return makeOrder('bitget', venues.bitget, body.symbol as BitgetKoruSymbol, String(body.clientOid), body.side as 'buy' | 'sell', orderType, body.reduceOnly === 'YES', String(body.price ?? '0'), String(body.size), body).resp;
       }
       if (p === '/api/v2/mix/order/cancel-order' && method === 'POST') {
         const body = JSON.parse(bodyText) as Record<string, unknown>;
         const found = orders.find(o => o.venue === 'bitget' && (o.ordId === String(body.orderId ?? '') || o.clOrdId === String(body.clientOid ?? '')));
-        if (found) found.status = 'canceled';
-        return jsonResp(200, { code: '00000', data: { orderId: found?.ordId ?? String(body.orderId ?? ''), clientOid: found?.clOrdId ?? String(body.clientOid ?? '') } });
+        if (!found) return jsonResp(400, { code: '43004', msg: 'Order not found', data: null });
+        if (found.status !== 'filled') found.status = 'canceled';
+        return jsonResp(200, { code: '00000', data: { orderId: found.ordId, clientOid: found.clOrdId } });
       }
       if (p === '/api/v2/mix/order/detail') {
         const id = url.searchParams.get('orderId') ?? url.searchParams.get('clientOid') ?? '';
@@ -475,16 +534,19 @@ export function createFakeBitgetKoruHarness(initialNow = Date.parse('2026-12-24T
         const retSym = behavior.queryMismatchSymbol?.bitget ? 'BTCUSDT' : o.symbol;
         const retCl = behavior.queryMismatchClOrdId?.bitget ? 'wrong-cl' : o.clOrdId;
         const retFill = behavior.fillsRegressQty?.bitget ?? o.filledQty;
-        return jsonResp(200, { code: '00000', data: { orderId: o.ordId, clientOid: retCl, symbol: retSym, side: o.side, reduceOnly: o.reduceOnly ? 'YES' : 'NO', orderType: 'limit', force: o.orderType, size: o.qty, baseVolume: retFill, priceAvg: o.avgPx, totalFee: o.fee, state: o.status, uTime: String(currentNow) } });
+        return jsonResp(200, { code: '00000', data: { ...bitgetFields(o), clientOid: retCl, symbol: retSym, baseVolume: retFill, state: o.status } });
       }
       if (p === '/api/v2/mix/order/fills') {
         const ordId = url.searchParams.get('orderId') ?? '';
         const o = orders.find(x => x.venue === 'bitget' && x.ordId === ordId);
         if (!o || Number(o.filledQty) <= 0 || behavior.fillsEmptyWhenFilled?.bitget) return jsonResp(200, { code: '00000', data: { fillList: [], endId: '' } });
         const qm = behavior.queryMode?.('bitget', ordId, 1);
-        const fillVol = qm === 'mismatch_fills' ? '0.01' : o.filledQty;
-        const feeDetail = behavior.bitgetFeeDetailOverride ?? [{ feeCoin: 'USDT', totalFee: o.fee }];
-        return jsonResp(200, { code: '00000', data: { fillList: [{ orderId: o.ordId, tradeId: `t-${o.ordId}`, symbol: o.symbol, side: o.side, baseVolume: fillVol, price: o.avgPx, feeDetail, cTime: String(currentNow) }], endId: '' } });
+        const fillList = trades.get(o)!.map((t, index) => ({
+          orderId: o.ordId, tradeId: `t-${o.ordId}-${index}`, symbol: o.symbol, side: o.side,
+          baseVolume: qm === 'mismatch_fills' ? '0.01' : t.qty, price: t.price,
+          feeDetail: behavior.bitgetFeeDetailOverride ?? [{ feeCoin: 'USDT', totalFee: t.fee }], cTime: String(t.ts),
+        }));
+        return jsonResp(200, { code: '00000', data: { fillList, endId: '' } });
       }
     }
 
@@ -498,6 +560,7 @@ export function createFakeBitgetKoruHarness(initialNow = Date.parse('2026-12-24T
           filters: [
             { filterType: 'PRICE_FILTER', tickSize: '0.01' },
             { filterType: 'LOT_SIZE', stepSize: '0.01', minQty: '0.01', maxQty: '100000' },
+            { filterType: 'MARKET_LOT_SIZE', stepSize: '0.01', minQty: '0.01', maxQty: '25000' },
             { filterType: 'MIN_NOTIONAL', notional: '5' },
           ],
         }));
@@ -517,7 +580,7 @@ export function createFakeBitgetKoruHarness(initialNow = Date.parse('2026-12-24T
       if (p === '/fapi/v1/fundingInfo') {
         return jsonResp(200, (['KORUUSDT', 'SKHYNIXUSDT', 'SKHYUSDT'] as const).map(symbol => ({ symbol, fundingIntervalHours: fundingFor('binance', symbol).intervalHours })));
       }
-      if (p === '/fapi/v1/leverageBracket') {
+      if (p === '/fapi/v1/leverageBracket' || p === '/papi/v1/um/leverageBracket') {
         if (behavior.tiersUnavailable?.binance) return jsonResp(500, { code: -1001, msg: 'unavailable' });
         const sym = url.searchParams.get('symbol') ?? 'KORUUSDT';
         const cap = sym === 'KORUUSDT' ? 250000 : 200000;
@@ -527,13 +590,11 @@ export function createFakeBitgetKoruHarness(initialNow = Date.parse('2026-12-24T
       if (p === '/api/v3/account') return jsonResp(200, { uid: venues.binance.uid });
       if (p === '/sapi/v1/account/apiRestrictions') {
         const cfg = venues.binance;
-        const pm = url.searchParams.get('pm') === '1' || false;
-        void pm;
         return jsonResp(200, {
           ipRestrict: cfg.ipRestricted !== false,
           enableReading: true,
-          enableFutures: cfg.readOnly ? false : true,
-          enablePortfolioMarginTrading: false,
+          enableFutures: !cfg.readOnly && !cfg.uta,
+          enablePortfolioMarginTrading: !cfg.readOnly && !!cfg.uta,
           enableWithdrawals: false,
           enableInternalTransfer: false,
           permitsUniversalTransfer: false,
@@ -564,6 +625,7 @@ export function createFakeBitgetKoruHarness(initialNow = Date.parse('2026-12-24T
         const list = (venues.binance.positions ?? []).map(pos => ({
           symbol: pos.symbol,
           positionAmt: pos.signedQty,
+          positionSide: venues.binance.posMode === 'hedge' ? (Number(pos.signedQty) < 0 ? 'SHORT' : 'LONG') : 'BOTH',
           marginType: pos.marginMode ?? 'cross',
           entryPrice: pos.markPx ?? priceOf(pos.symbol).mark,
           markPrice: pos.markPx ?? priceOf(pos.symbol).mark,
@@ -575,11 +637,14 @@ export function createFakeBitgetKoruHarness(initialNow = Date.parse('2026-12-24T
         const list: unknown[] = [];
         for (const ext of venues.binance.pendingOrders ?? []) {
           if (ext.isAlgo) continue;
-          list.push({ orderId: ext.ordId, clientOrderId: ext.clOrdId, symbol: ext.symbol, side: ext.side.toUpperCase(), reduceOnly: ext.reduceOnly, type: ext.orderType ?? 'LIMIT', timeInForce: ext.tif ?? 'GTC', origQty: ext.qty, executedQty: '0', price: ext.price });
+          list.push({ orderId: ext.ordId, clientOrderId: ext.clOrdId, symbol: ext.symbol, side: ext.side.toUpperCase(), positionSide: 'BOTH', reduceOnly: ext.reduceOnly, type: ext.orderType ?? 'LIMIT', timeInForce: ext.tif ?? 'GTC', origQty: ext.qty, executedQty: '0', price: ext.price });
         }
-        for (const o of orders.filter(x => x.venue === 'binance' && x.lingerInPendingChecks > 0)) {
-          o.lingerInPendingChecks -= 1;
-          list.push({ orderId: o.ordId, clientOrderId: o.clOrdId, symbol: o.symbol, side: o.side.toUpperCase(), reduceOnly: o.reduceOnly, type: 'LIMIT', timeInForce: o.orderType === 'post_only' ? 'GTX' : 'IOC', origQty: o.qty, executedQty: o.filledQty, price: o.price });
+        for (const o of orders.filter(x => x.venue === 'binance')) {
+          if (o.status !== 'live' && o.status !== 'partially_filled') {
+            if (o.lingerInPendingChecks <= 0) continue;
+            o.lingerInPendingChecks -= 1;
+          }
+          list.push(binanceFields(o));
         }
         return jsonResp(200, list);
       }
@@ -590,7 +655,8 @@ export function createFakeBitgetKoruHarness(initialNow = Date.parse('2026-12-24T
       if (p.endsWith('/order') && method === 'POST') {
         const params = new URLSearchParams(bodyText);
         const body = Object.fromEntries(params.entries());
-        return makeOrder('binance', venues.binance, body.symbol as BitgetKoruSymbol, body.newClientOrderId ?? '', body.side === 'SELL' ? 'sell' : 'buy', body.timeInForce === 'GTX' ? 'post_only' : 'ioc', body.reduceOnly === 'true', body.price ?? '0', body.quantity ?? '0', body).resp;
+        const orderType = body.type === 'MARKET' ? 'market' : body.timeInForce === 'GTX' ? 'post_only' : 'ioc';
+        return makeOrder('binance', venues.binance, body.symbol as BitgetKoruSymbol, body.newClientOrderId ?? '', body.side === 'SELL' ? 'sell' : 'buy', orderType, body.reduceOnly === 'true', body.price ?? '0', body.quantity ?? '0', body).resp;
       }
       if (p.endsWith('/order') && method === 'DELETE') {
         if (behavior.binanceCancelMalformed2011) {
@@ -598,7 +664,7 @@ export function createFakeBitgetKoruHarness(initialNow = Date.parse('2026-12-24T
         }
         const id = url.searchParams.get('orderId') ?? url.searchParams.get('origClientOrderId') ?? '';
         const found = orders.find(o => o.venue === 'binance' && (o.ordId === id || o.clOrdId === id));
-        if (found) found.status = 'canceled';
+        if (found && found.status !== 'filled') found.status = 'canceled';
         return jsonResp(200, { orderId: found?.ordId ?? id, clientOrderId: found?.clOrdId ?? '', symbol: found?.symbol, executedQty: found?.filledQty });
       }
       if (p.endsWith('/order') && method === 'GET') {
@@ -613,24 +679,24 @@ export function createFakeBitgetKoruHarness(initialNow = Date.parse('2026-12-24T
         const retSym = behavior.queryMismatchSymbol?.binance ? 'BTCUSDT' : o.symbol;
         const retCl = behavior.queryMismatchClOrdId?.binance ? 'wrong-cl' : o.clOrdId;
         const retFill = behavior.fillsRegressQty?.binance ?? o.filledQty;
-        return jsonResp(200, { orderId: o.ordId, clientOrderId: retCl, symbol: retSym, side: o.side.toUpperCase(), positionSide: o.positionSide === 'net' ? 'BOTH' : o.positionSide.toUpperCase(), reduceOnly: o.reduceOnly, type: 'LIMIT', timeInForce: o.orderType === 'post_only' ? 'GTX' : 'IOC', origQty: o.qty, executedQty: retFill, avgPrice: o.avgPx, status: o.status === 'live' ? 'NEW' : o.status.toUpperCase(), updateTime: currentNow });
+        return jsonResp(200, { ...binanceFields(o), clientOrderId: retCl, symbol: retSym, executedQty: retFill });
       }
       if (p.endsWith('/userTrades')) {
+        if (behavior.fillsEmptyWhenFilled?.binance) return jsonResp(200, []);
         if (p === '/papi/v1/um/userTrades') {
           if (url.searchParams.has('orderId')) return jsonResp(400, { code: -1104, msg: 'Not all sent parameters were read' });
           const rows = orders.filter(o => o.venue === 'binance' && o.symbol === url.searchParams.get('symbol') && Number(o.filledQty) > 0);
-          return jsonResp(200, rows.map(o => ({ id: `900${o.ordId}`, orderId: o.ordId, symbol: o.symbol, side: o.side.toUpperCase(), qty: o.filledQty, price: o.avgPx, commission: behavior.binanceCommissionOverride ?? String(Math.abs(Number(o.fee))), commissionAsset: 'USDT', time: currentNow })));
+          return jsonResp(200, rows.flatMap(binanceTrades));
         }
         const ordId = url.searchParams.get('orderId') ?? '';
         const o = orders.find(x => x.venue === 'binance' && x.ordId === ordId);
-        if (!o || Number(o.filledQty) <= 0 || behavior.fillsEmptyWhenFilled?.binance) return jsonResp(200, []);
+        if (!o || Number(o.filledQty) <= 0) return jsonResp(200, []);
         if (behavior.fillsPageBreak) {
           // 返回满页 100 条且无前进游标测试 L093
           const fakeRows = Array.from({ length: 100 }, (_, i) => ({ id: '100', orderId: o.ordId, symbol: o.symbol, side: o.side.toUpperCase(), qty: '0.01', price: o.avgPx, commission: '0.001', commissionAsset: 'USDT', time: currentNow + i }));
           return jsonResp(200, fakeRows);
         }
-        const comm = behavior.binanceCommissionOverride ?? String(Math.abs(Number(o.fee)));
-        return jsonResp(200, [{ id: `900${o.ordId}`, orderId: o.ordId, symbol: o.symbol, side: o.side.toUpperCase(), qty: o.filledQty, price: o.avgPx, commission: comm, commissionAsset: 'USDT', time: currentNow }]);
+        return jsonResp(200, binanceTrades(o));
       }
     }
 
@@ -789,6 +855,7 @@ export function createFakeBitgetKoruHarness(initialNow = Date.parse('2026-12-24T
     venues,
     behavior,
     orders,
+    appendFill,
     placedRequests,
     clearPending(venue) {
       if (venue === 'bitget') venues.bitget.pendingOrders = [];

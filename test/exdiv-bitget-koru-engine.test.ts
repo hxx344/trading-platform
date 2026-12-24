@@ -395,17 +395,20 @@ test('partial fill + cancel remainder clips hedge leg, zero fill skips hedge leg
   const harness = createFakeBitgetKoruHarness();
   const engine = await setupConfiguredEngine(dir, harness);
   try {
+    await engine.saveConfig({ makerVenue: 'bitget' }, { requestId: 'maker-partial' });
     // Bitget KORU fills 20 of ~49.95, Binance KORU must be clipped to 20!
     harness.behavior.placeMode = (venue, body) => {
       if (venue === 'bitget' && body.symbol === KORU_SYMBOL) return { fillQty: '20', stayLive: false };
       return 'fill';
     };
     const res = await execWithPreview(engine, 'open', { targetKoruUsd: 5_000 }, { requestId: 'req-partial-clip' });
-    assert.equal(res.job.status, 'completed', res.job.message ?? '');
+    assert.equal(res.job.status, 'attention', res.job.message ?? '');
+    assert.match(res.job.message!, /部分成交/);
     assert.equal(res.state.exposure.koruBitgetLongShares, '20');
     assert.equal(res.state.exposure.koruCounterShortShares, '20');
     assert.equal(res.state.exposure.balanced, true);
 
+    await engine.reconcile({}, { requestId: 'partial-clear' });
     // Zero fill on Bitget SKHYNIX skips Binance SKHYNIX leg
     harness.behavior.placeMode = (venue, body) => {
       if (venue === 'bitget' && body.symbol === 'SKHYNIXUSDT') return { fillQty: '0', stayLive: false };
@@ -436,6 +439,7 @@ test('L234 lingering pending order triggers attention and reconcile refuses clea
   const harness = createFakeBitgetKoruHarness();
   const engine = await setupConfiguredEngine(dir, harness);
   try {
+    await engine.saveConfig({ makerVenue: 'bitget', hynixRatio: 0 }, { requestId: 'l234-role' });
     harness.behavior.placeMode = () => 'linger_l234';
     const res = await execWithPreview(engine, 'open', { targetKoruUsd: 5_000 }, { requestId: 'req-l234' });
     assert.equal(res.job.status, 'attention');
@@ -554,6 +558,7 @@ test('restart recovery marks unresolved orders AND running jobs with 0 unresolve
   const dir = makeTempDir();
   const harness = createFakeBitgetKoruHarness();
   const engine1 = await setupConfiguredEngine(dir, harness);
+  await engine1.saveConfig({ makerVenue: 'bitget' }, { requestId: 'original-role' });
   harness.behavior.placeMode = () => 'timeout_5xx';
   await execWithPreview(engine1, 'open', { targetKoruUsd: 5_000 }, { requestId: 'req-pre-restart' });
   engine1.close();
@@ -643,7 +648,7 @@ test('SQLite write failure after send latches ledgerBlocked globally', async () 
       return origRecord(...args);
     };
 
-    const res = await execWithPreview(engine, 'open', { targetKoruUsd: 5_000 }, { requestId: 'req-io-fail' });
+    const res = await execWithPreview(engine, 'open', { targetKoruUsd: 5_000, intervalSec: 0 }, { requestId: 'req-io-fail' });
     assert.equal(res.state.ledgerBlocked, true);
     assert.equal(res.job.status, 'attention');
 
@@ -676,6 +681,7 @@ test('R3 fixes: preview_stale, dividend_terms_changed, reserve/release L205 quot
     },
   });
   try {
+    await engine.saveConfig({ makerVenue: 'bitget' }, { requestId: 'guard-role' });
     // 1) Stale preview & dividend_terms_changed
     const pre = await engine.previewOpen({ targetKoruUsd: 5_000 });
     await assert.rejects(
@@ -755,6 +761,7 @@ test('R3 fixes: preview_stale, dividend_terms_changed, reserve/release L205 quot
   const h2 = createFakeBitgetKoruHarness();
   const eng2 = await setupConfiguredEngine(dir2, h2);
   try {
+    await eng2.saveConfig({ makerVenue: 'bitget', hynixRatio: 0 }, { requestId: 'r2-role' });
     h2.behavior.placeMode = v => v === 'binance' ? 'custom_reject' : 'fill';
     const seed = await execWithPreview(eng2, 'open', { targetKoruUsd: 10_005, sliceUsd: 12_000 }, { requestId: 'r2-seed' });
     assert.equal(seed.job.status, 'attention');
@@ -904,6 +911,7 @@ test('L039 实成后丢回执，重启和三次查无不能把自己的成交变
   h.behavior.queryMode = () => 'not_found';
   let e = await setupConfiguredEngine(dir, h);
   try {
+    await e.saveConfig({ makerVenue: 'bitget', hynixRatio: 0 }, { requestId: 'lost-role' });
     const lost = await execWithPreview(e, 'open', { targetKoruUsd: 20_000, sliceUsd: 25_000 }, { requestId: 'lost' });
     assert.equal(lost.job.status, 'attention', lost.job.message ?? '');
     assert.equal(h.orders[0]?.filledQty, '199.9');
@@ -937,6 +945,7 @@ test('L039 实成后丢回执，重启和三次查无不能把自己的成交变
 
 test('开平按单边限额分批，Maker 只减不跨价，调仓不能从空仓或平衡仓开新单', async () => {
   await withEngine(async (e, h) => {
+    await e.saveConfig({ makerVenue: 'bitget', maxDeviationUsd: 25_000 }, { requestId: 'sliced-role' });
     await assert.rejects(() => execWithPreview(e, 'rebalance', {}, { requestId: 'no-open' }));
     const params = { targetKoruUsd: 20_000, sliceUsd: 5000 };
     const pre = await e.previewOpen(params);
@@ -962,25 +971,29 @@ test('开平按单边限额分批，Maker 只减不跨价，调仓不能从空�
     assert.equal(new Set(h.orders.map(o => o.clOrdId)).size, 54);
     for (const o of h.orders.filter(o => o.symbol === KORU_SYMBOL)) {
       if (o.venue === 'bitget') assert.ok(Number(o.qty) * Number(o.price) <= 5000);
-      if (o.reduceOnly) assert.equal(Number(o.price), o.venue === 'bitget' ? 100.1 : 100);
+      if (o.reduceOnly) {
+        assert.equal(Number(o.price), o.venue === 'bitget' ? 100.1 : 0);
+        assert.equal(o.orderType, o.venue === 'bitget' ? 'post_only' : 'market');
+      }
     }
   });
 });
 
-test('KORU 首腿零成交停批，部分成交后两种护盾均按实成缩量', async () => {
+test('两组同步在挂时零成交不发市价，KORU 部成按实成对冲，海力士不套用首腿比例', async () => {
   await withEngine(async (e, h) => {
     const params = { targetKoruUsd: 20_000, sliceUsd: 5000 };
     h.behavior.placeMode = () => ({ fillQty: '0' });
     const zero = await execWithPreview(e, 'open', params, { requestId: 'zero' });
     assert.equal(zero.job.status, 'stopped');
-    assert.equal(h.orders.length, 1);
-    h.behavior.placeMode = (v, b) => v === 'bitget' && b.symbol === KORU_SYMBOL ? { fillQty: '20' } : 'fill';
+    assert.deepEqual(h.orders.map(o => o.orderType), ['post_only', 'post_only']);
+    h.behavior.placeMode = (v, b) => v === 'binance' && b.symbol === KORU_SYMBOL ? { fillQty: '20' } : 'fill';
     const partial = await execWithPreview(e, 'open', params, { requestId: 'clip' });
-    assert.equal(partial.job.status, 'completed', partial.job.message ?? '');
-    assert.equal(h.orders.length, 7);
-    const shields = h.orders.filter(o => o.venue === 'bitget' && o.symbol !== KORU_SYMBOL);
-    assert.equal(shields.length, 2);
-    for (const o of shields) assert.ok(Math.abs(Number(o.qty) * Number(o.price) - 1500) < 3);
+    assert.equal(partial.job.status, 'attention');
+    assert.equal(partial.state.exposure.koruCounterShortShares, '20');
+    assert.equal(partial.state.exposure.koruBitgetLongShares, '20');
+    const shield = h.orders.slice(2).find(o => o.venue === 'binance' && o.symbol !== KORU_SYMBOL)!;
+    assert.ok(Number(shield.qty) * Number(shield.price) > 2900);
+    assert.ok(h.orders.slice(2).filter(o => o.venue === 'bitget').every(o => o.orderType === 'market'));
     assert.equal(partial.state.exposure.balanced, true);
   });
 });
@@ -988,18 +1001,19 @@ test('KORU 首腿零成交停批，部分成交后两种护盾均按实成缩量
 test('平仓对手腿零成交保留待核，禁止续批与新开仓', async () => {
   await withEngine(async (e, h) => {
     await execWithPreview(e, 'open', { targetKoruUsd: 10_000 }, { requestId: 'seed' });
-    h.behavior.placeMode = v => v === 'binance' ? { fillQty: '0' } : 'fill';
+    h.behavior.placeMode = v => v === 'bitget' ? { fillQty: '0' } : 'fill';
     const before = h.orders.length;
     const close = await execWithPreview(e, 'close', { fullClose: true, sliceUsd: 5000 }, { requestId: 'broken' });
     assert.equal(close.job.status, 'attention');
     assert.equal(close.state.exposure.balanced, false);
     assert.equal((await e.previewOpen({ targetKoruUsd: 5000 })).ok, false);
-    assert.equal(h.orders.length, before + 2);
+    assert.equal(h.orders.length, before + 4);
   });
 });
 
 test('缺口缩小后拒绝旧补腿预览，调仓仅按剩余差额只减', async () => {
   await withEngine(async (e, h) => {
+    await e.saveConfig({ makerVenue: 'bitget', hynixRatio: 0 }, { requestId: 'repair-role' });
     h.behavior.placeMode = v => v === 'binance' ? 'custom_reject' : 'fill';
     await execWithPreview(e, 'open', { targetKoruUsd: 20_000, sliceUsd: 25_000 }, { requestId: 'seed' });
     h.behavior.placeMode = undefined;
@@ -1090,13 +1104,15 @@ test('急停在途 Maker 仍撤余，无后续新单或活动挂单', async () =
   await withEngine(async (e, h) => {
     let stopping: ReturnType<typeof e.stopJob> | undefined;
     h.behavior.placeMode = () => ({ fillQty: '0', stayLive: true });
-    h.behavior.onPlaceHook = () => { setTimeout(() => { stopping = e.stopJob({}, { requestId: 'stop-live' }); }, 1); };
+    h.behavior.onPlaceHook = () => {
+      if (h.placedRequests.length === 2) setTimeout(() => { stopping = e.stopJob({}, { requestId: 'stop-live' }); }, 1);
+    };
     const result = await execWithPreview(e, 'open', { targetKoruUsd: 10_000 }, { requestId: 'live' });
     assert.ok(stopping);
     const stop = await stopping;
     assert.equal(stop.job?.id, result.job.id);
-    assert.equal(h.orders.length, 1);
-    assert.equal(h.orders[0]!.status, 'canceled');
+    assert.equal(h.orders.length, 2);
+    assert.ok(h.orders.every(o => o.status === 'canceled' && o.orderType === 'post_only'));
     assert.notEqual(result.job.status, 'completed');
   }, { chaseWaitMs: 250 });
 });
@@ -1430,6 +1446,7 @@ test('追价重读费率、余额和合约规则，任一恶化都不发第二�
         else h.venues.binance.availableUsd = 0;
         return 'post_only_reject';
       };
+      await e.saveConfig({ hynixRatio: 0 }, { requestId: 'chase-only' });
       const result = await execWithPreview(e, 'open', { targetKoruUsd: 5000 }, { requestId: mismatch });
       assert.equal(result.job.status, 'failed');
       assert.match(result.job.message ?? '', mismatch === 'funding' ? /资金费/ : /可用保证金不足/);
@@ -1469,7 +1486,8 @@ test('OKX 专户拒绝占用有仓账户或预留平台编号，拒绝与交接�
       await assert.rejects(() => addOkx(e, 1, id), (err: unknown) => err instanceof BitgetKoruError && err.code === 'duplicate_account_id');
     }
     assert.equal(e.stateView().accounts.okx.length, 0);
-    assert.equal(e.stateView().exposure.koruBitgetLongShares, h.orders[0]!.filledQty);
+    assert.equal(Number(e.stateView().exposure.koruBitgetLongShares),
+      h.orders.filter(o => o.symbol === KORU_SYMBOL && o.venue === 'bitget').reduce((s, o) => s + Number(o.filledQty), 0));
     const sessionId = 'owner';
     for (const accountId of ['bitget-dedicated', 'missing']) {
       const requestId = 'fail-' + accountId;
@@ -1509,24 +1527,22 @@ test('切换对手所后按实际持仓户只减，旧版 OKX 占用仅禁止新
   }, { legacyOkxBlocker: '旧版隔离' });
 });
 
-test('首腿部成 20 股后对手追价只按实际配套量复核余额和护盾', async () => {
+test('首腿部成 20 股按实际量发市价，对手拒绝后保留残腿且不按挂单方式重试', async () => {
   for (const ratio of [0, 1.5]) {
     await withEngine(async (e, h) => {
       await e.saveConfig({ hynixRatio: ratio }, { requestId: 'set-ratio' });
-      h.behavior.placeMode = (_v, _b, n) => {
-        if (n === 1) return { fillQty: '20' };
-        if (n === 2) {
-          h.venues.binance.availableUsd = ratio === 0 ? 100 : 180;
-          return 'post_only_reject';
-        }
-        return 'fill';
+      h.behavior.placeMode = (v, b) => {
+        if (b.symbol !== KORU_SYMBOL) return 'fill';
+        if (v === 'binance') return { fillQty: '20' };
+        return 'post_only_reject';
       };
       const res = await execWithPreview(e, 'open', { targetKoruUsd: 5000 }, { requestId: 'partial-retry' });
-      assert.equal(res.job.status, 'completed', res.job.message ?? '');
+      assert.equal(res.job.status, 'attention');
       assert.equal(res.state.exposure.koruCounterShortShares, '20');
-      assert.equal(res.state.exposure.balanced, true);
-      assert.equal(h.placedRequests.length, ratio === 0 ? 3 : 7);
-      assert.ok(h.orders.filter(o => o.symbol !== KORU_SYMBOL).every(o => Math.abs(Number(o.qty) * Number(o.price) - 1500) < 3));
+      assert.equal(res.state.exposure.balanced, false);
+      const hedge = res.job.orders.filter(o => o.symbol === KORU_SYMBOL && o.venue === 'bitget');
+      assert.deepEqual(hedge.map(o => [o.qty, o.orderType, o.status]), [['20', 'market', 'rejected']]);
+      assert.equal(h.placedRequests.filter(r => r.body.symbol === KORU_SYMBOL).length, 2);
     });
   }
 });
@@ -1568,7 +1584,8 @@ test('追价前锁内见外仓 30 股，首单被拒后即使立即 ADL 也只�
     };
     const attempt = await execWithPreview(e, 'open', params, { requestId: 'chase' });
     assert.match(attempt.job.message ?? '', /实仓与归属不一致/);
-    assert.equal(h.placedRequests.length, count + 1);
+    assert.equal(h.placedRequests.length, count + 2);
+    assert.equal(new Set(h.placedRequests.slice(count).map(r => r.body.symbol)).size, 2);
     short.signedQty = '-100';
     await e.refreshMarket({ force: true });
     const close = await e.previewClose({ fullClose: true, accountId: 'binance-dedicated' });
@@ -1623,6 +1640,7 @@ test('部成只减后对手拒单，未走到批末验仓也须跨重启保护�
   try {
     await e.saveConfig({ hynixRatio: 0 }, { requestId: 'ratio' });
     await execWithPreview(e, 'open', { targetKoruUsd: 10_005, sliceUsd: 15_000 }, { requestId: 'seed' });
+    await e.saveConfig({ makerVenue: 'bitget' }, { requestId: 'close-role' });
     h.behavior.placeMode = v => v === 'bitget' ? { fillQty: '30' } : 'custom_reject';
     const partial = await execWithPreview(e, 'close', { fullClose: true, sliceUsd: 15_000 }, { requestId: 'partial' });
     assert.equal(partial.job.status, 'attention');
@@ -1711,7 +1729,7 @@ test('分时计划固化等待，跨快照拒绝，已受理可在 90 秒间隔�
   const dir = makeTempDir(), h = createFakeBitgetKoruHarness();
   const e = await setupConfiguredEngine(dir, h);
   try {
-    await e.saveConfig({ sliceIntervalSec: 90 }, { requestId: 'set-default' });
+    await e.saveConfig({ makerVenue: 'bitget', sliceIntervalSec: 90 }, { requestId: 'set-default' });
     const input = { targetKoruUsd: 10000, sliceUsd: 5000 };
     const pre = await e.previewOpen(input);
     assert.equal(pre.intervalSec, 90);
@@ -1745,7 +1763,8 @@ test('分时开平实际按 2 批推进，失租停止，盈亏和共享深度�
       reserveL205QuotaGroup: () => ({ blocked: false }), renewL205Quota: () => valid,
     });
     try {
-      const input = { targetKoruUsd: 10000, sliceUsd: 5000, intervalSec: 0.25 };
+      await e.saveConfig({ maxDeviationUsd: 12_000 }, { requestId: 'two-full-batches' });
+      const input = { targetKoruUsd: 10000, sliceUsd: 5100, intervalSec: 0.25 };
       const accepted = await execWithPreview(e, 'open', input, { requestId: 't1' });
       assert.equal(accepted.job.status, 'running');
       for (let n = 0; n < 120 && !e.stateView().activeJob?.schedule?.nextAt; n++) await new Promise(resolve => setTimeout(resolve, 10));
@@ -1837,8 +1856,8 @@ test('早查 500 或持续查无都按受理原号撤余，急停不盲发，缺
       try {
         const result = await execWithPreview(e, 'open', { targetKoruUsd: 5000 }, { requestId: 'early-' + mode });
         await stopping;
-        assert.equal(h.orders.length, 1);
-        assert.equal(h.orders[0].status, 'canceled');
+        assert.equal(h.orders.length, 2);
+        assert.ok(h.orders.every(o => o.status === 'canceled'));
         if (mode === 'missing') {
           assert.equal(result.job.status, 'attention');
           assert.equal(result.job.orders[0].status, 'uncertain');
@@ -1944,6 +1963,7 @@ test('派息估计需跨快照复读，空实仓与已冻结外仓不得确认�
 test('分时跨过整分钟持续按 15 秒续租，第五次失租停止并归还配额', async t => {
   let tracking = false, renews = 0, released = 0;
   await withEngine(async (e, h) => {
+    await e.saveConfig({ makerVenue: 'bitget' }, { requestId: 'wait-role' });
     t.mock.timers.enable({ apis: ['setTimeout'] });
     try {
       const job = await execWithPreview(e, 'open', { targetKoruUsd: 10000, sliceUsd: 5000, intervalSec: 90 }, { requestId: 'long-gap' });
@@ -1992,7 +2012,7 @@ test('停用户仍有归属仓时资金费合计保留待核', async () => {
   } finally { e.close(); rmSync(dir, { recursive: true, force: true }); }
 });
 
-test('Maker 首查仍在挂单，后续核实满成抢先对冲，首次部分成交立即撤余', async () => {
+test('Maker 首查仍在挂单，后续核实满成抢先对冲，部分成交不等撤余即对冲', async () => {
   for (const partial of [false, true]) {
     const dir = makeTempDir(), h = createFakeBitgetKoruHarness(), orig = h.fetch;
     let reads = 0, cancels = 0;
@@ -2007,15 +2027,101 @@ test('Maker 首查仍在挂单，后续核实满成抢先对冲，首次部分�
       return res;
     };
     if (partial) h.behavior.placeMode = (v, body) => v === 'bitget' && body.symbol === KORU_SYMBOL ? { fillQty: '20', stayLive: true } : 'fill';
-    const e = await setupConfiguredEngine(dir, h, { chaseWaitMs: 10000 });
+    const e = await setupConfiguredEngine(dir, h, { chaseWaitMs: partial ? 150 : 10000 });
+    await e.saveConfig({ makerVenue: 'bitget' }, { requestId: 'late-role' });
     const keep = setInterval(() => {}, 1000);
     try {
       const result = await execWithPreview(e, 'open', { targetKoruUsd: 5000 }, { requestId: 'late-fill' });
-      assert.equal(result.job.status, 'completed', result.job.message ?? '');
+      assert.equal(result.job.status, partial ? 'attention' : 'completed', result.job.message ?? '');
       assert.equal(cancels, partial ? 1 : 0);
       assert.equal(result.state.exposure.balanced, true);
       if (partial) assert.equal(result.state.exposure.koruCounterShortShares, '20');
       else assert.equal(reads, 4);
     } finally { clearInterval(keep); e.close(); rmSync(dir, { recursive: true, force: true }); }
+  }
+});
+
+test('保存角色和偏离限制同时绑定开平预览，非法数字及跨账户指定均拒绝', async () => {
+  await withEngine(async (e, h) => {
+    const input = { targetKoruUsd: 2700 };
+    const saved = e.stateView().config;
+    assert.deepEqual([saved.makerVenue, saved.maxDeviationUsd, saved.resumeDeviationUsd], ['binance', 5000, 2000]);
+    for (const [i, update] of [{ makerVenue: 'okx' }, { maxDeviationUsd: 2000 }, { resumeDeviationUsd: -1 },
+      { maxDeviationUsd: Infinity }, { maxDeviationUsd: '3000' }, { resumeDeviationUsd: NaN }].entries()) {
+      await assert.rejects(e.saveConfig(update, { requestId: 'bad-risk-' + i }), (error: unknown) => error instanceof BitgetKoruError && error.code === 'invalid_config');
+    }
+    assert.equal((await e.previewOpen({ ...input, accountId: 'okx-account-1' })).ok, false);
+    const pre = await e.previewOpen(input);
+    await e.saveConfig({ makerVenue: 'bitget' }, { requestId: 'reverse' });
+    await assert.rejects(e.executeOpen({ ...input, previewId: pre.previewId, requestDigest: pre.requestDigest }, { requestId: 'stale-maker' }), /预览/);
+    const reversed = await e.previewOpen(input);
+    assert.notEqual(pre.requestDigest, reversed.requestDigest);
+    assert.equal(h.placedRequests.length, 0);
+    await execWithPreview(e, 'open', input, { requestId: 'risk-open' });
+    const close = await e.previewClose({ fullClose: true });
+    await e.saveConfig({ maxDeviationUsd: 1350, resumeDeviationUsd: 0 }, { requestId: 'change-limit' });
+    const current = await e.previewClose({ fullClose: true });
+    assert.notEqual(close.requestDigest, current.requestDigest);
+    assert.equal(current.parallel?.resumeDeviationUsd, 0);
+    await assert.rejects(e.executeClose({ fullClose: true, previewId: close.previewId, requestDigest: close.requestDigest },
+      { requestId: 'stale-limit' }), /预览/);
+    assert.equal(h.orders.length, 6);
+  });
+});
+
+test('偏离小于单批时允许落后组越过中线唤醒另一组，开平按存量反向计量，两个护盾共享额度', async () => {
+  const keep = setInterval(() => {}, 1000);
+  try {
+    await withEngine(async (e, h) => {
+      await e.saveConfig({ maxDeviationUsd: 1350, resumeDeviationUsd: 340 }, { requestId: 'small-limit' });
+      const input = { targetKoruUsd: 5800, sliceUsd: 3000, intervalSec: 0 };
+      const open = await execWithPreview(e, 'open', input, { requestId: 'narrow-open' });
+      assert.equal(open.job.status, 'completed', open.job.message ?? '');
+      assert.equal(open.job.parallel?.koru.completed, 2);
+      assert.equal(open.job.parallel?.hynix.completed, 2);
+      assert.ok(h.orders.length > 12);
+      const close = await execWithPreview(e, 'close', { ...input, fullClose: true }, { requestId: 'narrow-close' });
+      assert.equal(close.job.status, 'completed', close.job.message ?? '');
+      assert.equal(close.state.exposure.koruBitgetLongShares, '0');
+      const mid = { KORUUSDT: 100.05, SKHYNIXUSDT: 150.05, SKHYUSDT: 50.025 };
+      let exposure = 0;
+      for (const order of h.orders.filter(o => o.orderType === 'post_only')) {
+        exposure += (order.reduceOnly ? -1 : 1) * Number(order.filledQty) * mid[order.symbol] * (order.symbol === KORU_SYMBOL ? 1 : -1 / 1.5);
+        assert.ok(Math.abs(exposure) <= 1350.00001, '超偏离上限 ' + exposure);
+      }
+      assert.ok(Math.abs(exposure) < 0.00001);
+      assert.equal(new Set(h.orders.map(o => o.clOrdId)).size, h.orders.length);
+    });
+  } finally { clearInterval(keep); }
+});
+
+test('KORU 零成交先停仅撤余，已受理海力士迟到成交照常对冲，用户急停则禁止新单', async () => {
+  for (const stop of [false, true]) {
+    const dir = makeTempDir(), h = createFakeBitgetKoruHarness(), fake = h.fetch;
+    let stopping: Promise<unknown> | undefined;
+    h.behavior.placeMode = (v, b) => v === 'binance' && b.symbol === KORU_SYMBOL ? { fillQty: '0', stayLive: true } : 'fill';
+    h.fetch = async (url, init) => {
+      const result = await fake(url, init);
+      if (String(url).includes('/fapi/v1/order') && init?.method === 'POST' && String(init.body).includes('SKHYNIX')) {
+        if (stop) stopping = e.stopJob({}, { requestId: 'manual' });
+        await new Promise(resolve => setTimeout(resolve, 380));
+      }
+      return result;
+    };
+    const e = await setupConfiguredEngine(dir, h, { chaseWaitMs: 40 });
+    try {
+      const done = await execWithPreview(e, 'open', { targetKoruUsd: 2750, sliceUsd: 3000, intervalSec: 0 }, { requestId: 'delayed' });
+      await stopping;
+      assert.equal(done.job.status, 'attention', done.job.message ?? '');
+      assert.equal(h.orders.filter(o => o.orderType === 'post_only').length, 2);
+      assert.equal(h.orders.find(o => o.symbol === KORU_SYMBOL)?.status, 'canceled');
+      assert.equal(h.orders.filter(o => o.orderType === 'market').length, stop ? 0 : 1);
+      assert.equal(done.state.exposure.balanced, !stop);
+      if (!stop) {
+        const [maker, hedge] = h.orders.filter(o => o.symbol === 'SKHYNIXUSDT');
+        assert.equal(hedge.qty, maker.filledQty);
+        assert.equal(hedge.venue, 'bitget');
+      }
+    } finally { e.beginStop(); await e.settled(); e.close(); rmSync(dir, { recursive: true, force: true }); }
   }
 });

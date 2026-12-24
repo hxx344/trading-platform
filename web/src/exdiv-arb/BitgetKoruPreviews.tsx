@@ -5,10 +5,13 @@ import { Callout } from '../StateViews.tsx';
 import { useCoarseNow } from '../use-live-resource.ts';
 import {
   ACTION_LABELS,
+  executionSummary,
   formatPct,
   formatUsdAbs,
   formatUsdPrice,
+  formatUsdSigned,
   LAG_GUARD_LABELS,
+  orderTypeText,
 } from './bitget-koru-form.ts';
 import type { LocalBitgetPreview } from './use-bitget-koru.ts';
 
@@ -16,11 +19,6 @@ function legSideText(side: string): string {
   if (side === 'buy') return '买入';
   if (side === 'sell') return '卖出';
   return side;
-}
-
-function orderTypeText(orderType: 'post_only' | 'ioc', reduceOnly: boolean): string {
-  const base = orderType === 'post_only' ? 'Post-Only Maker' : 'IOC 限价';
-  return reduceOnly ? `${base} · 只减` : base;
 }
 
 export function BitgetKoruPreviewCard({
@@ -42,6 +40,7 @@ export function BitgetKoruPreviewCard({
   const blocked = !preview.ok || !preview.legs.length || preview.blockers.length > 0;
   const projected = preview.projectedRisk;
   const lagStatus = projected.lagGuardStatus;
+  const summary = executionSummary(preview);
 
   return (
     <section
@@ -70,10 +69,21 @@ export function BitgetKoruPreviewCard({
         </div>
       </div>
 
+      {summary && preview.legs.length > 0 && <div data-testid="bg-preview-route">
+        <strong>{summary}</strong>
+        {preview.parallel && <>
+          {preview.parallel.deviationUsd != null && <div>预览时偏离 {formatUsdSigned(preview.parallel.deviationUsd)}（KORU 等值）</div>}
+          {preview.parallel.koru.pauseReason && <div>KORU 暂停 · {preview.parallel.koru.pauseReason}</div>}
+          {preview.parallel.hynix.pauseReason && <div>海力士暂停 · {preview.parallel.hynix.pauseReason}</div>}
+        </>}
+      </div>}
       <div className="exdiv-summary-strip">
         <span>预览编号：{preview.previewId}</span>
         <span>KORU 单边名义：{formatUsdAbs(preview.totalKoruUsd)}（{preview.totalKoruShares} 股）</span>
-        {preview.sliceUsd !== undefined && preview.sliceCount !== undefined ? (
+        {preview.parallel && preview.sliceUsd !== undefined ? (
+          <span data-testid="bg-preview-slices">KORU 单边每批上限 {formatUsdAbs(preview.sliceUsd)}
+            {preview.intervalSec !== undefined ? ` · 各组核清后独立等待 ${preview.intervalSec}s` : ''}</span>
+        ) : preview.sliceUsd !== undefined && preview.sliceCount !== undefined ? (
           <span data-testid="bg-preview-slices">预计 {preview.sliceCount} 批 · KORU 单边每批上限 {formatUsdAbs(preview.sliceUsd)}
             {preview.intervalSec !== undefined ? ` · 核清后等待 ${preview.intervalSec}s · 总等待至少 ${(Math.max(0, preview.sliceCount - 1) * preview.intervalSec).toFixed(1)}s` : ''}</span>
         ) : null}
@@ -99,7 +109,7 @@ export function BitgetKoruPreviewCard({
               <th>方向 / 委托方式</th>
               <th className="exdiv-bg-num">计划合计（股）</th>
               <th className="exdiv-bg-num">名义（USD）</th>
-              <th className="exdiv-bg-num">参考限价</th>
+              <th className="exdiv-bg-num">限价 / 市价参考</th>
               <th className="exdiv-bg-num">估算费用</th>
               <th>角色 / 账户 UID</th>
             </tr>
@@ -113,11 +123,11 @@ export function BitgetKoruPreviewCard({
                   <span className={`exdiv-tag ${leg.side === 'buy' ? 'ok' : 'warn'}`}>
                     {legSideText(leg.side)}
                   </span>{' '}
-                  <span className="muted">{orderTypeText(leg.orderType, leg.reduceOnly)}</span>
+                  <span className="muted">{orderTypeText(leg.orderType)}{leg.reduceOnly ? ' · 只减' : ''}</span>
                 </td>
                 <td className="exdiv-bg-num">{leg.shares}</td>
                 <td className="exdiv-bg-num">{formatUsdAbs(leg.notionalUsd)}</td>
-                <td className="exdiv-bg-num">{formatUsdPrice(leg.limitPrice)}</td>
+                <td className="exdiv-bg-num">{leg.orderType === 'market' ? '深度参考 ' : ''}{formatUsdPrice(leg.limitPrice)}</td>
                 <td className="exdiv-bg-num">{formatUsdAbs(leg.estimatedFeeUsd)}</td>
                 <td className="exdiv-mono-sub">
                   {leg.role} · {leg.uidMasked ?? leg.accountId}

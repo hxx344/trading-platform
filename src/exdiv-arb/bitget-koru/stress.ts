@@ -1,8 +1,8 @@
 import { ALL_SYMBOLS, KORU_SYMBOL, type BitgetKoruConfig as Config, type BitgetKoruMarketView as Market,
   type BitgetKoruSymbol as Symbol, type BitgetKoruVenue as Venue } from './types.ts';
-import { available, entryQuote, money, sideSign, sweep, taker } from './economics.ts';
-import { computeTieredMargin, findLegQuote, getTiersFor, parseUtc8TimestampMs, planAlignedFourLegShares,
-  referencePriceOfLeg, shockPct } from './pricing.ts';
+import { available, bookValue, entryQuote, feeRate, money, sideSign } from './economics.ts';
+import { computeTieredMargin, findLegQuote, getTiersFor, pairSizeIssue, parseUtc8TimestampMs, planAlignedFourLegShares,
+  referencePriceOfLeg, shockPct, splittableInput } from './pricing.ts';
 import type { DeskPlan } from './desk-model.ts';
 
 export interface StressAccount {
@@ -27,6 +27,7 @@ export function stressPlan(cfg: Config, market: Market, now: number, target: num
   const plan: DeskPlan = {
     asOf: now, expiresAt: Math.min(now, bg?.at ?? now, ct?.at ?? now, ...relevant.map(l => l.effectiveBookAt ?? 0)) + cfg.maxBookAgeMs,
     revision: cfg.revision, venue: cfg.counterVenue, account: ct?.label ?? null,
+    makerVenue: cfg.counterVenue === 'binance' ? cfg.makerVenue : null,
     ...entryQuote(cfg, market, target, now, until),
     drop, maximum: null, maximumInput: null, worst: null, stress: [], stressIssue: null,
   };
@@ -37,11 +38,13 @@ export function stressPlan(cfg: Config, market: Market, now: number, target: num
     return plan;
   }
   // 在切价到账前不计任何派息。反向外仓按同等绝对名义保守占用，不抵消本模块风险。
-  const evaluate = (q: number, show: boolean) => {
+  const evaluate = (q: number, show: boolean, search = false) => {
     const aligned = planAlignedFourLegShares({ ...cfg, market, targetKoruUsd: q });
     if (!aligned || aligned.hynixLegs.some(l => !Number(l.shares))) return { fit: false, small: true, amount: 0 };
-    const size = new Map<Symbol, number>([[KORU_SYMBOL, Number(aligned.koruShares)]]);
-    for (const h of aligned.hynixLegs) size.set(h.symbol, Number(h.shares));
+    const legs = [{ symbol: KORU_SYMBOL, shares: aligned.koruShares }, ...aligned.hynixLegs];
+    const issue = pairSizeIssue(cfg, market, legs);
+    if (issue && !(search && issue.lower)) return { fit: false, small: issue.small, amount: 0 };
+    const size = new Map<Symbol, number>(legs.map(l => [l.symbol, Number(l.shares)]));
     let fit = true, small = false;
     const account = (a: StressAccount) => {
       let margin = 0, cost = 0, kNotional = 0;
@@ -57,16 +60,23 @@ export function stressPlan(cfg: Config, market: Market, now: number, target: num
         const qty = existing + added;
         const usd = qty * px;
         if (sym === KORU_SYMBOL) kNotional = usd;
-        const book = sweep(leg, sign * added);
+        let projected = usd;
         if (added) {
-          if (book === null || sweep(leg, -sign * added) === null) fit = false;
-          if (added < Number(leg.spec!.minQuantity) || (book ?? Infinity) < Number(leg.spec!.minNotionalUsd)) small = true;
-          if ((a.venue === 'okx' && sym === KORU_SYMBOL ? qty : Math.max(usd, existing * px + (book ?? 0))) > a.cap[sym]) fit = false;
-          cost += Math.max(0, taker(cfg, a.venue)) * (book ?? 0) + Math.abs((book ?? added * px) - added * px);
+          const book = bookValue(cfg, leg, sign * added);
+          if (book === null || bookValue(cfg, leg, -sign * added) === null) fit = false;
+          if (cfg.counterVenue === 'binance' && (leg.spreadBps ?? Infinity) > cfg.maxSpreadBps) fit = false;
+          if ((cfg.counterVenue === 'okx' && added < Number(leg.spec!.minQuantity)) || (book ?? Infinity) < Number(leg.spec!.minNotionalUsd)) small = true;
+          const capValue = Math.max(usd, existing * px + (book ?? 0));
+          if ((a.venue === 'okx' && sym === KORU_SYMBOL ? qty : capValue) > a.cap[sym]) fit = false;
+          if (cfg.counterVenue === 'binance') projected = capValue;
+          // 不将未成交的挂单价差与返佣当成可用保证金。
+          const impact = (book ?? added * px) - added * px;
+          cost += Math.max(0, feeRate(cfg, leg)) * (book ?? 0)
+            + (cfg.counterVenue === 'binance' ? Math.max(0, sign * impact) : Math.abs(impact));
         }
         const tiers = getTiersFor(market, a.venue, sym).tiers;
         const before = computeTieredMargin(existing * px, existing, tiers);
-        const after = computeTieredMargin(usd, qty, tiers);
+        const after = computeTieredMargin(projected, qty, tiers);
         margin += Math.max(0, after.imUsd - before.imUsd);
         lines.push({ qty, usd, sym, base: before.mmUsd, sign, existing: existing * px });
       }
@@ -106,16 +116,20 @@ export function stressPlan(cfg: Config, market: Market, now: number, target: num
     return { fit, small, amount: aligned.koruNotionalUsd };
   };
   const current = evaluate(target, !!plan.quote);
-  if (!current.fit || current.small || target > capitalLimit) plan.stressIssue = '试算量超出资金、深度、步长或压力约束';
+  const overLimit = cfg.counterVenue === 'binance' ? current.amount > money(capitalLimit) : target > capitalLimit;
+  if (!current.fit || current.small || overLimit) plan.stressIssue = '试算量超出资金、深度、步长或压力约束';
   let lo = 0, hi = capitalLimit;
-  let maximum = 0;
-  for (let i = 0; i < 30 && hi - lo >= 0.005; i++) {
+  // 理论上限可能恰好是可开的一整步，单纯二分会少算一步。
+  const limit = cfg.counterVenue === 'binance' ? evaluate(capitalLimit, false, true) : null;
+  let maximum = limit?.fit && !limit.small ? capitalLimit : 0;
+  for (let i = 0; !limit?.fit && i < 30 && hi - lo >= 0.005; i++) {
     const mid = (lo + hi) / 2;
-    const v = evaluate(mid, false);
+    const v = evaluate(mid, false, true);
     if (v.fit || v.small) lo = mid;
     else hi = mid;
     if (v.fit && !v.small) maximum = Math.max(maximum, Math.floor(mid * 100) / 100);
   }
+  maximum = splittableInput(cfg, market, maximum);
   const verify = maximum > 0 ? evaluate(maximum, false) : null;
   plan.maximum = verify?.fit && !verify.small ? verify.amount : 0;
   plan.maximumInput = plan.maximum ? maximum : 0;

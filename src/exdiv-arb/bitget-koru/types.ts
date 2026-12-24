@@ -249,6 +249,9 @@ export interface DividendTermsConfig {
 
 export interface BitgetKoruConfig {
   revision: number;
+  makerVenue: 'binance' | 'bitget';
+  maxDeviationUsd: number;
+  resumeDeviationUsd: number;
   counterVenue: CounterVenue;
   hynixRatio: number;
   hynixSplitMode: HynixSplitMode;
@@ -290,6 +293,9 @@ export function defaultBitgetKoruConfig(nowMs: number = Date.now()): BitgetKoruC
   return {
     revision: 0,
     counterVenue: 'binance',
+    makerVenue: 'binance',
+    maxDeviationUsd: 5000,
+    resumeDeviationUsd: 2000,
     hynixRatio: DEFAULT_HYNIX_RATIO,
     hynixSplitMode: 'split_50_50',
     lagDropPct: DEFAULT_LAG_DROP_PCT,
@@ -323,6 +329,9 @@ export interface ContractRule {
   venueSymbol: string;
   tickSize: string;
   quantityStep: string;
+  marketQuantityStep?: string;
+  marketMinQuantity?: string;
+  marketMaxQuantity?: string;
   minQuantity: string;
   maxQuantity: string;
   contractMultiplier: string;
@@ -516,7 +525,7 @@ export interface BitgetKoruOrderRecord {
   role: BitgetKoruOrderRole;
   symbol: BitgetKoruSymbol;
   side: 'buy' | 'sell';
-  orderType: 'post_only' | 'ioc';
+  orderType: 'post_only' | 'ioc' | 'market';
   reduceOnly: boolean;
   price: string;
   qty: string;
@@ -527,6 +536,9 @@ export interface BitgetKoruOrderRecord {
   fee: string;
   bookedFilledQty: string;
   bookedFee: string;
+  /** 已记成交的精确 Σ(units(qty) × units(price))，按差额入账。 */
+  bookedQuoteUnits?: string;
+  makerClOrdId?: string;
   fillsByTradeId: Record<string, BitgetKoruOrderFill>;
   acceptedAt?: number;
   /** 同号异主后只有重新核实原单才能撤余，不随重启或失败查询清除。 */
@@ -546,8 +558,8 @@ export interface BitgetKoruSettledBarrier {
   symbol: BitgetKoruSymbol;
   side: 'buy' | 'sell';
   reduceOnly: boolean;
-  orderType: 'post_only' | 'ioc';
-  tif: 'post_only' | 'ioc';
+  orderType: 'post_only' | 'ioc' | 'market';
+  tif: 'post_only' | 'ioc' | 'market';
   qty: string;
   price: string;
   settledAt: number;
@@ -556,7 +568,25 @@ export interface BitgetKoruSettledBarrier {
 export type BitgetKoruJobAction = 'open' | 'close' | 'rebalance' | 'repair' | 'reconcile' | 'handoff';
 export type BitgetKoruJobStatus = 'running' | 'completed' | 'stopped' | 'failed' | 'attention';
 
+export interface GroupProgress {
+  completed: number;
+  total: number;
+  nextAt: number | null;
+  pauseReason: string | null;
+}
+
+export interface ParallelProgress {
+  makerVenue: 'binance' | 'bitget';
+  maxDeviationUsd: number;
+  resumeDeviationUsd: number;
+  effectiveLimitUsd: number | null;
+  deviationUsd: number | null;
+  koru: GroupProgress;
+  hynix: GroupProgress;
+}
+
 export interface BitgetKoruJob {
+  parallel?: ParallelProgress;
   id: string;
   requestId: string;
   action: BitgetKoruJobAction;
@@ -580,7 +610,7 @@ export interface BitgetKoruPreviewLeg {
   symbol: BitgetKoruSymbol;
   side: 'buy' | 'sell';
   reduceOnly: boolean;
-  orderType: 'post_only' | 'ioc';
+  orderType: 'post_only' | 'ioc' | 'market';
   shares: string;
   limitPrice: string;
   notionalUsd: number;
@@ -589,6 +619,7 @@ export interface BitgetKoruPreviewLeg {
 }
 
 export interface BitgetKoruPreview {
+  parallel?: ParallelProgress;
   previewId: string;
   ok: boolean;
   action: 'open' | 'close' | 'rebalance' | 'repair';

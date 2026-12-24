@@ -6,10 +6,12 @@ import { RefreshCw, ShieldAlert, Square, Wrench } from 'lucide-react';
 import { DomainTradeRecovery } from '../DomainTradeRecovery.tsx';
 import { Callout, StatePanel } from '../StateViews.tsx';
 import { BitgetKoruAccountsPanel } from './BitgetKoruAccountsPanel.tsx';
+import { ExecutionSettings, ParallelStatus } from './BitgetParallel.tsx';
 import {
   ACTION_LABELS,
   COUNTER_VENUE_LABELS,
   DIRECTION_GUARD_BANNER,
+  executionRoute,
   finiteNum,
   formatBps,
   formatLeverage,
@@ -27,6 +29,7 @@ import {
   legTierSummary,
   legTopTier,
   normalizeFundingTrap,
+  orderTypeText,
   REPAIR_MODE_LABELS,
   type CounterVenue,
   type DividendBasis,
@@ -203,7 +206,7 @@ export function ExDivBitgetKoruTab({ onExpired }: { onExpired: () => void }) {
                   委托 {activeJob.orders.length} 笔 · ID {activeJob.id}
                 </span>
               </div>
-              {activeJob.schedule && <>
+              {activeJob.parallel ? <ParallelStatus progress={activeJob.parallel} now={vm.clock} updatedAt={activeJob.updatedAt} blocked={pollBlocked} /> : activeJob.schedule && <>
                 <progress className="exdiv-bg-progress" value={activeJob.schedule.completed} max={activeJob.schedule.total} />
                 <span>已核清 {activeJob.schedule.completed} / {activeJob.schedule.total} 批 · {activeJob.schedule.nextAt ? '下一批等待 ' + remaining(activeJob.schedule.nextAt, vm.clock) : '核仓与执行中'}</span>
               </>}
@@ -425,11 +428,13 @@ export function ExDivBitgetKoruTab({ onExpired }: { onExpired: () => void }) {
           <h2>四腿执行、调仓、残腿修复与 L233 人工交接控制台</h2>
         </div>
         <div className="exdiv-card-body">
+          {draft && <ExecutionSettings config={config} draft={draft} vm={vm} />}
           {vm.preview ? (
             <BitgetKoruPreviewCard
               preview={vm.preview}
               busy={vm.busy || vm.stopping}
-              pollBlocked={pollBlocked || Boolean(activeJob) || (!vm.preview.l084Exempt && (!vm.termsGate.canOpen || vm.configDirty))}
+              pollBlocked={pollBlocked || Boolean(activeJob) || (vm.preview.action === 'close' && vm.executionDirty)
+                || (!vm.preview.l084Exempt && (!vm.termsGate.canOpen || vm.configDirty))}
               onConfirm={() => void vm.onExecuteAction()}
               onCancel={vm.clearPreviews}
             />
@@ -475,7 +480,10 @@ export function ExDivBitgetKoruTab({ onExpired }: { onExpired: () => void }) {
                   />
                 </label>
               </div>
-              <p className="muted">使用已保存的 {activeVenue.toUpperCase()} 策略。确认后立即开始，上一批核清后等待 0 或 0.1–3600 秒，留空沿用配置。部成按实成配套后停止。</p>
+              <p className="muted">{activeVenue === 'binance'
+                ? 'Bitget 多 KORU、空海力士，Binance 反向。目标按两所参考价折股，实际名义随成交价变化。挂单部分成交即按增量对冲。'
+                : '使用已保存的 OKX 策略。部成按实成配套后停止。'}
+                批间等待可填 0 或 0.1–3600 秒，留空沿用配置。</p>
               <div className="exdiv-form-actions">
                 <button
                   type="button"
@@ -524,13 +532,14 @@ export function ExDivBitgetKoruTab({ onExpired }: { onExpired: () => void }) {
                 </label>
               </div>
               <div className="exdiv-form-actions">
-                <button type="button" className="button primary" disabled={vm.busy || pollBlocked} onClick={() => void vm.onPreviewAction('close')}>
+                <button type="button" className="button primary" disabled={vm.busy || pollBlocked || vm.executionDirty} onClick={() => void vm.onPreviewAction('close')}>
                   生成只减预览
                 </button>
-                <button type="button" className="button secondary" disabled={vm.busy || pollBlocked} onClick={() => void vm.onPreviewAction('close', { forceFullClose: true })}>
+                <button type="button" className="button secondary" disabled={vm.busy || pollBlocked || vm.executionDirty} onClick={() => void vm.onPreviewAction('close', { forceFullClose: true })}>
                   一键全平预览
                 </button>
               </div>
+              <p className="muted">只减本模块归属。已配平的 Binance 双所仓位沿用开仓挂单方，买卖方向相反。单户、未配平或 OKX 仓位按原流程分批减仓，以预览为准。</p>
               {vm.closeForm.targetAccountId ? (
                 <div className="exdiv-form-actions">
                   <span className="exdiv-tag warn">当前仅平单户：{vm.closeForm.targetAccountId}</span>
@@ -786,7 +795,7 @@ export function ExDivBitgetKoruTab({ onExpired }: { onExpired: () => void }) {
                     <input value={draft.warnCounterDivergencePct} onChange={e => vm.updateConfigDraft(p => ({ ...p, warnCounterDivergencePct: e.target.value }))} />
                   </label>
                   <label className="exdiv-field">
-                    <span>最大滑点（bp）</span>
+                    <span>最大滑点（bp，市价无成交限价）</span>
                     <input value={draft.maxSlippageBps} onChange={e => vm.updateConfigDraft(p => ({ ...p, maxSlippageBps: e.target.value }))} />
                   </label>
                   <label className="exdiv-field">
@@ -1009,7 +1018,13 @@ export function ExDivBitgetKoruTab({ onExpired }: { onExpired: () => void }) {
                 ) : recentJobs.map(j => (
                   <tr key={j.id}>
                     <td className="exdiv-mono-sub">{j.id}</td>
-                    <td>{ACTION_LABELS[j.action] ?? j.action}</td>
+                    <td>{ACTION_LABELS[j.action] ?? j.action}
+                      {j.parallel && <div className="exdiv-mono-sub">
+                        {executionRoute(j.parallel.makerVenue)}
+                        <div>KORU {j.parallel.koru.completed}/{j.parallel.koru.total} {j.parallel.koru.pauseReason}</div>
+                        <div>海力士 {j.parallel.hynix.completed}/{j.parallel.hynix.total} {j.parallel.hynix.pauseReason}</div>
+                      </div>}
+                    </td>
                     <td>
                       <span className={`exdiv-pill ${j.status === 'completed' ? 'ok' : j.status === 'attention' || j.status === 'failed' ? 'danger' : 'muted-pill'}`}>
                         {JOB_STATUS_LABELS[j.status] ?? j.status}
@@ -1032,9 +1047,9 @@ export function ExDivBitgetKoruTab({ onExpired }: { onExpired: () => void }) {
                     <th>clOrdId（bk1）</th>
                     <th>交易所</th>
                     <th>合约</th>
-                    <th>方向</th>
+                    <th>方向 / 委托方式</th>
                     <th className="exdiv-bg-num">委托 / 成交</th>
-                    <th className="exdiv-bg-num">限价 / 均价</th>
+                    <th className="exdiv-bg-num">限价或深度参考 / 均价</th>
                     <th className="exdiv-bg-num">手续费</th>
                     <th>状态 / 错误</th>
                   </tr>
@@ -1045,7 +1060,7 @@ export function ExDivBitgetKoruTab({ onExpired }: { onExpired: () => void }) {
                       <td className="exdiv-bg-muted-code">{order.clOrdId}</td>
                       <td>{order.venue.toUpperCase()}</td>
                       <td className="exdiv-mono-strong">{order.symbol}</td>
-                      <td>{order.side}{order.reduceOnly ? ' · 只减' : ''}</td>
+                      <td>{order.side} · {orderTypeText(order.orderType)}{order.reduceOnly ? ' · 只减' : ''}</td>
                       <td className="exdiv-bg-num">{formatShares(order.qty)} / {formatShares(order.filledQty)}</td>
                       <td className="exdiv-bg-num">{formatUsdPrice(order.price)} / {formatUsdPrice(order.avgPx)}</td>
                       <td className="exdiv-bg-num">{formatUsdAbs(order.fee)}</td>

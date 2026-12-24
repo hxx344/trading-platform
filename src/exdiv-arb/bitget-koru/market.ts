@@ -141,6 +141,20 @@ function requiredPositiveDecimal(raw: unknown, label: string): string {
   return amount(text, label, 'positive');
 }
 
+// 市价单独取规格。缺项、禁用或相互冲突时三项都不返回，限价与旧 OKX 路径仍可独立使用。
+function marketLot(step: unknown, min: unknown, max: unknown): Partial<ContractRule> {
+  try {
+    const marketQuantityStep = amount(step, '市价步长', 'positive');
+    const marketMinQuantity = amount(min, '市价最小量', 'positive');
+    const marketMaxQuantity = amount(max, '市价最大量', 'positive');
+    if (cmp(marketMinQuantity, marketMaxQuantity) > 0 || cmp(marketQuantityStep, marketMaxQuantity) > 0) return {};
+    return { marketQuantityStep, marketMinQuantity, marketMaxQuantity };
+  } catch (err) {
+    if (err instanceof ShapeError) return {};
+    throw err;
+  }
+}
+
 function parseOptionalIntervalHours(raw: unknown): number | null {
   const h = optionalNum(raw);
   return h !== null && h >= 1 && h <= 24 ? h : null;
@@ -237,6 +251,7 @@ export function createBitgetKoruMarket(options: BitgetKoruMarketOptions = {}): B
         quantityStep: requiredPositiveDecimal(specRow.sizeMultiplier, 'sizeMultiplier'),
         minQuantity: requiredPositiveDecimal(specRow.minTradeNum, 'minTradeNum'),
         maxQuantity: requiredPositiveDecimal(specRow.maxOrderQty, 'maxOrderQty'),
+        ...marketLot(specRow.sizeMultiplier, specRow.minTradeNum, specRow.maxMarketOrderQty),
         contractMultiplier: '1',
         minNotionalUsd: requiredPositiveDecimal(specRow.minTradeUSDT, 'minTradeUSDT'),
       };
@@ -304,6 +319,8 @@ export function createBitgetKoruMarket(options: BitgetKoruMarketOptions = {}): B
       if (typeof symRow.status === 'string') leg.tradingState = symRow.status;
       const priceFilter = symRow.filters.find(f => isRecord(f) && f.filterType === 'PRICE_FILTER') as Record<string, unknown> | undefined;
       const lotFilter = symRow.filters.find(f => isRecord(f) && f.filterType === 'LOT_SIZE') as Record<string, unknown> | undefined;
+      const marketFilters = symRow.filters.filter(f => isRecord(f) && f.filterType === 'MARKET_LOT_SIZE');
+      const marketFilter = marketFilters.length === 1 && isRecord(marketFilters[0]) ? marketFilters[0] : undefined;
       const minNotionalFilter = symRow.filters.find(f => isRecord(f) && (f.filterType === 'MIN_NOTIONAL' || f.filterType === 'NOTIONAL')) as Record<string, unknown> | undefined;
       leg.spec = {
         venue: 'binance',
@@ -313,6 +330,7 @@ export function createBitgetKoruMarket(options: BitgetKoruMarketOptions = {}): B
         quantityStep: requiredPositiveDecimal(lotFilter?.stepSize, 'stepSize'),
         minQuantity: requiredPositiveDecimal(lotFilter?.minQty, 'minQty'),
         maxQuantity: requiredPositiveDecimal(lotFilter?.maxQty, 'maxQty'),
+        ...marketLot(marketFilter?.stepSize, marketFilter?.minQty, marketFilter?.maxQty),
         contractMultiplier: '1',
         minNotionalUsd: requiredPositiveDecimal(minNotionalFilter?.notional ?? minNotionalFilter?.minNotional, 'minNotional'),
       };

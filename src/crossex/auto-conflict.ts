@@ -22,7 +22,8 @@ export function fullMakerConflict(s: Ledger) {
 }
 
 export function canCheckMakerConflict(s: Ledger) {
-  return fullMakerConflict(s) && !!s.pendingId && s.pendingIdentityConflict === false && !!s.pendingMakerRecheck?.positions &&
+  return fullMakerConflict(s) && !!s.pendingId && s.pendingIdentityConflict === false &&
+    !!s.pendingMakerRecheck?.positions && Array.isArray(s.pendingMakerRecheck.samples) &&
     s.pendingOrderRegressed === false && s.pendingReads === 0 && !s.pendingAliases?.length && s.pendingPositive &&
     new D(s.pendingFill).eq(s.job!.pending!.qty) && !s.iocEvidence && !s.leverage;
 }
@@ -44,17 +45,23 @@ export async function checkMakerConflict(rt: Runtime, guard: () => void, checkOp
   rememberEvidence(watch, [order]);
   guard();
   const current = book.state;
+  const samples = new Map(current.pendingMakerRecheck!.samples!);
   validateReport(book, order, 'pending', { allowConflict: true });
   if (!cleanMakerReport(order) || !order.terminal || order.status !== 'FILLED' || order.id !== s.pendingId ||
       !new D(order.filled).eq(intent.qty) || order.at + FULL_FILL_TIME_SKEW_MS < current.pendingUpdate ||
       (s.pendingOrderAvg != null && new D(s.pendingOrderFill ?? '0').eq(order.filled) &&
         (!order.average || !new D(order.average).eq(s.pendingOrderAvg))) ||
-      !coveredByOrder(order, current.pendingTrades, sentAt, undefined)) {
+      !coveredByOrder(order, current.pendingTrades, sentAt, samples)) {
     throw conflict('Gate 原单未确认满成或与已入账成交不符');
   }
 
   // Use the durable job history. lastOrders is a truncated display list.
   const revision = book.revision, gateAt = order.at;
+  let firstGateFill = gateAt;
+  for (const [filled, sample] of samples) {
+    if (new D(filled).gt(0)) firstGateFill = Math.min(firstGateFill, sample.first);
+  }
+  for (const trade of Object.values(current.pendingTrades)) firstGateFill = Math.min(firstGateFill, trade.at!);
   const history = book.currentExecutions(OPENING_ORDER_LIMIT + 1);
   if (history.length > OPENING_ORDER_LIMIT || history.some(o => o.text === intent.text ||
       (o.venue === 'GATE' && o.id === order.id))) throw conflict('原单已入账或本次开仓委托超过自动核对上限');
@@ -85,7 +92,7 @@ export async function checkMakerConflict(rt: Runtime, guard: () => void, checkOp
         (!original || (original[0] === current[0] && original[1] === current[1]));
     };
     if (!completeOpenOrderList(account.openOrders) || !verifiedAssets(account) ||
-        !account.positionVersion || !samePosition('GATE', gateAt) || !samePosition('BINANCE', Math.min(...hedges.map(o => o.at))) ||
+        !account.positionVersion || !samePosition('GATE', firstGateFill) || !samePosition('BINANCE', Math.min(...hedges.map(o => o.at))) ||
         (updates?.GATE ?? 0) < gateAt || hedges.some(o => (updates?.BINANCE ?? 0) < o.at)) {
       throw conflict('未能完整核实挂单、资金及两腿持仓身份');
     }

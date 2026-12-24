@@ -12,6 +12,8 @@ export const venues = ['GATE', 'BINANCE', 'OKX'] as const;
 export const flat = (): Record<LegacyVenue, string> => ({ GATE: '0', BINANCE: '0', OKX: '0' });
 export const digest = (text: string) => createHash('sha256').update(text).digest('hex');
 
+export type FillSample = { first: number; last: number; average: string | null };
+
 export interface PendingEvidence {
   pendingId: string | null;
   pendingFill: string;
@@ -23,7 +25,10 @@ export interface PendingEvidence {
   pendingPositive: boolean;
   pendingConflict: boolean;
   /** Only an isolated maker report conflict can carry a completed batch's position evidence. */
-  pendingMakerRecheck?: { positions?: Partial<Record<LegacyVenue, [string, string]>> };
+  pendingMakerRecheck?: {
+    positions?: Partial<Record<LegacyVenue, [string, string]>>;
+    samples?: [string, FillSample][];
+  };
   pendingIdentityConflict?: boolean;
   pendingAliases?: Observation[];
   pendingReads: number;

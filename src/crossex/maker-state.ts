@@ -4,7 +4,7 @@ import { AssetDecimal, assetEvidence, assetLabel, classify, cleanMakerFields, cl
 import { capturePush, FULL_FILL_TIME_SKEW_MS, validateReport, watchEvidence } from './evidence.ts';
 import { D } from './guards.ts';
 import { logCheck } from './open-retry.ts';
-import { conflict, venues, type Book, type PendingEvidence } from './ledger.ts';
+import { conflict, venues, type Book, type FillSample, type PendingEvidence } from './ledger.ts';
 import type { Market, Quote } from './market.ts';
 import { intentSymbol, isLegacyKoruPair, isLegacyVenue, legacyKoruSymbol, resolvePair, splitKoruOpen, splitOpenPlan } from './pair.ts';
 import { makerFilledGateCost, makerOrderIM, makerReservation, marketHedgeDebit, reserveChange, type MarketHedgeRisk } from './pricing.ts';
@@ -12,7 +12,6 @@ import { canReconnect, type PrivatePush } from './private-stream.ts';
 import { iocBatch, makerBatch, usesKoruOpenRecovery, usesMarketHedge, type Account, type CrossExClient, type Intent, type Job, type LegacyVenue, type Order } from './types.ts';
 
 type Open = NonNullable<CrossExClient['openMaker']>;
-type FillSample = { first: number; last: number; average: string | null };
 export type MakerLink = Awaited<ReturnType<Open>> & {
   job: string; binding: string; version: number;
   reconnects: number;
@@ -1447,9 +1446,12 @@ export function makerState(link: MakerLink, book: Book, initialBase: Account, si
   }
   function endOrder(settled?: Order) {
     // A crash before the batch finishes gathering evidence leaves no recovery grant.
-    if (book.evidence.pendingMakerRecheck && !book.blocked && !changedPosition && !external &&
-        !executionVeto && !invalidIdentity && !uncertainOrigin && book.state.job?.pending?.text === currentMaker?.text) {
-      book.update(s => { s.pendingMakerRecheck!.positions = structuredClone(identities); });
+    if (currentMaker && book.evidence.pendingMakerRecheck && !book.blocked && !changedPosition && !external &&
+        !executionVeto && !invalidIdentity && !uncertainOrigin && book.state.job?.pending?.text === currentMaker.text) {
+      // A private history read may finish after this batch. Its trades must still
+      // fit every cumulative fill observed while the maker was live.
+      const samples = [...samplesByMaker.get(currentMaker.text) ?? []];
+      book.update(s => { s.pendingMakerRecheck = structuredClone({ positions: identities, samples }); });
     }
     if (settled) {
       settledOrders.set(settled.id, settled);

@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { test, type TestContext } from 'node:test';
 import { exchange, type Sim } from './crossex-ws-fixture.ts';
 
-async function paired(t: TestContext, variant: 'first' | 'last' | 'split' | 'hedge' | 'partial' = 'first') {
+async function paired(t: TestContext, variant: 'first' | 'last' | 'split' | 'hedge' | 'partial' | 'trade' = 'first') {
   const last = variant === 'last';
   const split = !last && variant !== 'first';
   const waits: number[] = [];
@@ -35,6 +35,10 @@ async function paired(t: TestContext, variant: 'first' | 'last' | 'split' | 'hed
     if (variant === 'hedge') f.push('order', { ...f.orders[1], text: 'foreign' });
     else f.push('order', { ...gate, executed_avg_price: '9.98', update_time: String(Number(gate.update_time) - 10),
       ...(variant === 'partial' ? { state: 'PARTIALLY_FILLED', executed_qty: '100' } : {}) });
+    if (variant === 'trade') f.push('usertrades', {
+      user_id: gate.user_id, order_id: gate.order_id, text: gate.text, symbol: gate.symbol, side: gate.side,
+      transaction_id: '999', price: gate.price, qty: gate.qty, create_time: gate.update_time,
+    });
     f.fill(o, o.qty);
   };
   await f.service.tick();
@@ -119,7 +123,23 @@ test('两笔增量对冲都须按原号复查，页面历史被截断也不会�
   assert.deepEqual(f.rest.filter(r => r.startsWith('GET orders/')).sort(), ['GET orders/100', 'GET orders/101', 'GET orders/102']);
 });
 
-for (const variant of ['hedge', 'partial', 'legacy', 'interrupted'] as const) {
+test('分两次各成交 100 股，冲突后补到一笔 200 股的逐笔不能按总量解除', async t => {
+  t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
+  const { f } = await paired(t, 'split');
+  const gate = f.orders[0];
+  f.mutateLedger(s => {
+    s.pendingTrades['trade-999'] = { tradeId: '999', orderId: gate.order_id, tradePrice: gate.price,
+      filled: '200', at: Number(gate.update_time) };
+  });
+  f.restart();
+  await f.service.tick();
+  const s = f.ledger();
+  assert.equal(s.job?.status, 'review', s.job?.message);
+  assert.equal(s.pendingConflict, true);
+  assert.equal(s.job?.autoResume, undefined);
+});
+
+for (const variant of ['hedge', 'partial', 'legacy', 'interrupted', 'trade'] as const) {
   test('旧冲突、同批已结清对冲身份冲突、分段成交均价矛盾均保留人工核验：' + variant, async t => {
     t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
     const { f } = await paired(t, variant === 'legacy' || variant === 'interrupted' ? 'first' : variant);

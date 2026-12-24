@@ -10,14 +10,48 @@
 // before A-5 never reads it and leaves it alone. The service answers its reads from a second, read-only connection
 // (mode `snapshot`), each answer in one short read transaction (snapshot() below), so an import committed between two of
 // its statements cannot mix two ledgers in one answer (issue #11).
-import { lstatSync } from 'node:fs';
-import { join } from 'node:path';
+import { randomUUID } from 'node:crypto';
+import { accessSync, constants, lstatSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
+import { dirname, join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import type { QueryDatabase, QueryStatement, QueryValue } from './query.ts';
 import { HISTORY_TABLE } from './history-cache.ts';
 import { POSITION_SNAPSHOT_TABLE } from './position-snapshots.ts';
 
 export const ASSET_DB_FILE = 'asset.sqlite';
+// 仅在拒权清理事务失败时使用。独立于 SQLite 写锁，文件只含作废时间，不能授予权限。
+const pendingStrcInvalidations = new Map<string, number>();
+export function strcInvalidatedAt(file: string): number {
+  const path = file + '.strc-invalidated-at';
+  try { accessSync(dirname(file), constants.W_OK); } catch { return Number.MAX_SAFE_INTEGER; }
+  try {
+    const stat = lstatSync(path), uid = process.getuid?.();
+    if (!stat.isFile() || stat.size > 16 || (uid !== undefined && stat.uid !== uid)) return Number.MAX_SAFE_INTEGER;
+    const value = readFileSync(path, 'utf8'), at = Number(value);
+    if (!/^[1-9]\d*$/.test(value) || !Number.isSafeInteger(at)) return Number.MAX_SAFE_INTEGER;
+    return Math.max(pendingStrcInvalidations.get(file) ?? 0, at);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return pendingStrcInvalidations.get(file) ?? 0;
+    return Number.MAX_SAFE_INTEGER;
+  }
+}
+
+function invalidateStrc(file: string, at: number) {
+  if (file === ':memory:') return;
+  const path = file + '.strc-invalidated-at', temporary = path + '.' + randomUUID();
+  const until = Math.max(at, pendingStrcInvalidations.get(file) ?? 0);
+  pendingStrcInvalidations.set(file, until);
+  try {
+    const prior = strcInvalidatedAt(file);
+    if (prior === Number.MAX_SAFE_INTEGER) return;
+    writeFileSync(temporary, String(Math.max(until, prior)), { flag: 'wx', mode: 0o600, flush: true });
+    renameSync(temporary, path);
+    pendingStrcInvalidations.delete(file);
+  } catch {
+    try { unlinkSync(temporary); } catch { /* 文件未写入。保留进程内的作废时间，待下次可写打开时重试。 */ }
+  }
+}
+
 const LOCK_TABLE = 'CREATE TABLE IF NOT EXISTS sync_locks (id INTEGER PRIMARY KEY CHECK (id = 1), expires INTEGER NOT NULL, token TEXT NOT NULL);';
 const CONNECTIONS_TABLE = 'CREATE TABLE IF NOT EXISTS connections (exchange TEXT PRIMARY KEY NOT NULL, encrypted TEXT NOT NULL, updated_at TEXT NOT NULL);';
 const FILL_CACHE_TABLE = 'CREATE TABLE IF NOT EXISTS fill_cache (account TEXT NOT NULL, scope TEXT NOT NULL, revision TEXT NOT NULL, data TEXT NOT NULL, updated_at INTEGER NOT NULL, PRIMARY KEY (account, scope));';
@@ -89,6 +123,8 @@ export interface AssetDb extends QueryDatabase {
   replace(write: () => void): void;
   /** Non-blocking best-effort WAL checkpoint (writable modes only). */
   checkpointPassive(): void;
+  /** 资产库无法清理时，仅记录 STRC 旧证据的作废时间，不修改只读 SQLite 连接。 */
+  invalidateStrc?: (at: number) => void;
   close(): void;
 }
 
@@ -160,6 +196,8 @@ export function openAssetDb(file: string, { readOnly = false, mode = readOnly ? 
     }
   };
   const isWritableMode = mode === 'import' || mode === 'service';
+  const pending = pendingStrcInvalidations.get(file);
+  if (isWritableMode && pending !== undefined) invalidateStrc(file, pending);
   const origTimeoutMs = mode === 'import' ? 5000 : 1000;
   let closed = false;
   const checkpointPassive = (): void => {
@@ -181,6 +219,7 @@ export function openAssetDb(file: string, { readOnly = false, mode = readOnly ? 
     transaction,
     replace: write => transaction(write),
     checkpointPassive,
+    invalidateStrc: at => invalidateStrc(file, at),
     close: () => { if (!closed) { closed = true; statements.clear(); connection.close(); } },
   };
 }

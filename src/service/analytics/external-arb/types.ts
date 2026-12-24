@@ -129,6 +129,7 @@ export interface SyncCursorRecord {
 
 export interface VenueFillRow {
   fillKey: string;
+  strcVerified?: boolean;
   strategy: ExternalArbStrategy;
   venue: 'hyperliquid' | 'binance' | 'rh-lighter';
   accountRef: string;
@@ -218,6 +219,7 @@ export interface AssetExternalArbSources {
     deniedAt?: () => number;
     deny?: (error?: unknown) => void;
     readStrcAuthorization?: () => Partial<Record<'um' | 'pm-um', number>>;
+    onStrcDenied?: (listener: (at: number) => void) => () => void;
     readStrcZeroSnapshots?: () => ReadonlyArray<{
       scope: 'um' | 'pm-um'; revision: string; startedAt: number; completedAt: number;
     }>;

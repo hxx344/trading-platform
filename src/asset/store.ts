@@ -14,7 +14,7 @@ import { dirname, join } from 'node:path';
 import { anySignal } from '../any-signal.mjs';
 import type { AssetDb, SnapshotDb } from './db.ts';
 import type { DexAccountsState } from '../dex/keys.ts';
-import { assertOwnFiles, openAssetDb } from './db.ts';
+import { assertOwnFiles, openAssetDb, strcInvalidatedAt } from './db.ts';
 import { markImmutableView } from '../read-view-server.ts';
 import type { QueryDatabase } from './query.ts';
 import type { Asset } from './types.ts';
@@ -43,7 +43,7 @@ import { createBitgetDepositSource } from './bitget-deposit-proof.ts';
 import type { BitgetDepositSource } from '../chain-arb/bitget-deposit-proof.ts';
 import { createBinanceDepositSource } from './binance-deposit-proof.ts';
 import type { BinanceDepositSource } from '../chain-arb/binance-deposit-proof.ts';
-import { historyGeneration } from './history-cache.ts';
+import { historyGeneration, onHistoryPermissionDenied } from './history-cache.ts';
 import { readStrcAuthorization, readStrcZeroSnapshots, type BinanceStrcZeroSnapshot } from './position-snapshots.ts';
 import { PositionsPermissionError } from './positions-values.ts';
 import type { GateDepositSource } from '../chain-arb/gate-deposit-proof.ts';
@@ -127,6 +127,7 @@ interface ExternalArbBinanceSource {
   deny?: (error?: unknown) => void;
   readStrcZeroSnapshots?: () => readonly BinanceStrcZeroSnapshot[];
   readStrcAuthorization?: () => Partial<Record<'um' | 'pm-um', number>>;
+  onStrcDenied?: (listener: (at: number) => void) => () => void;
 }
 export interface AssetStore extends OkxDirectorySource, GateDepositSource, BinanceDepositSource, BitgetDepositSource {
   state(): Promise<AssetState>;
@@ -835,16 +836,22 @@ export function createAssetStore(file: string, { now = Date.now, fetch: fetcher 
             deniedAt: () => (isCurrentRevision()
               ? historyGeneration(liveDb, 'binance', revision, now).deniedAt
               : Number.MAX_SAFE_INTEGER),
+            onStrcDenied: listener => onHistoryPermissionDenied(dbRef, (account, rev, at) => {
+              if (account === 'binance' && rev === revision) listener(at);
+            }),
             readStrcAuthorization: () => {
-              if (!isCurrentRevision()) return {};
+              if (!isCurrentRevision() || !writable) return {};
               const generation = historyGeneration(liveDb, 'binance', revision, now);
-              const starts = readStrcAuthorization(dbRef, revision, generation.deniedAt, now());
+              const denied = Math.max(generation.deniedAt, strcInvalidatedAt(file));
+              const starts = readStrcAuthorization(dbRef, revision, denied, now());
               return generation.current() ? starts : {};
             },
             readStrcZeroSnapshots: () => {
-              if (!isCurrentRevision()) return [];
+              if (!isCurrentRevision() || !writable) return [];
               try {
-                return readStrcZeroSnapshots(dbRef, revision, historyGeneration(liveDb, 'binance', revision, now), now());
+                const denied = strcInvalidatedAt(file);
+                return readStrcZeroSnapshots(dbRef, revision, historyGeneration(liveDb, 'binance', revision, now), now())
+                  .filter(sample => sample.startedAt > denied);
               } catch { return []; } // 资产侧尚未重新核准只读权限时，历史流水仍可独立同步。
             },
             deny: (error?: unknown) => {

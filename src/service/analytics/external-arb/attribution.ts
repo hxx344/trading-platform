@@ -140,7 +140,7 @@ function strcFundingOwners(fills: VenueFillRow[], fundings: Array<VenueFundingRo
     while (account.cursor < account.trades.length && account.trades[account.cursor]!.tsMs <= funding.tsMs) {
       const fill = account.trades[account.cursor++]!;
       if (fill.tsMs < start) continue;
-      if (!fill.orderId || !fill.positionSide || !/^\d+(?:\.\d+)?$/.test(fill.qty) || new TokenAmount(fill.qty).isZero()) {
+      if (!fill.strcVerified || !fill.orderId || !fill.positionSide || !/^\d+(?:\.\d+)?$/.test(fill.qty) || new TokenAmount(fill.qty).isZero()) {
         held.incomplete = true;
         continue;
       }
@@ -221,7 +221,7 @@ function aggregateVenueLegs(
   let excludedTotal = 0;
 
   for (const fill of fills) {
-    if (fill.venue === 'binance' && fill.orderId && dedupKeys?.binanceOrderIds.has(fill.orderId)) {
+    if (fill.venue === 'binance' && fill.strcVerified && fill.orderId && dedupKeys?.binanceOrderIds.has(fill.orderId)) {
       const b = getBucket(fill.venue, fill.symbol);
       b.excludedAutomatedFillCount += 1;
       excludedTotal += 1;
@@ -229,7 +229,7 @@ function aggregateVenueLegs(
     }
     const b = getBucket(fill.venue, fill.symbol);
     b.hasFills = true;
-    if (fill.venue === 'binance' && dedupKeys && (!fill.orderId || dedupKeys.missingOrderEvidence)) {
+    if (fill.venue === 'binance' && dedupKeys && (!fill.strcVerified || !fill.orderId || dedupKeys.missingOrderEvidence)) {
       b.disputedFills = true;
       continue;
     }
@@ -318,7 +318,7 @@ function aggregateVenueLegs(
     const notes: string[] = [];
     if (b.twapFillCount > 0) notes.push(`含 ${b.twapFillCount} 笔 TWAP 切片`);
     if (b.excludedAutomatedFillCount > 0) notes.push(`已剔除 ${b.excludedAutomatedFillCount} 笔平台自动化对冲单`);
-    if (disputedFills) notes.push('缺少成交订单号或执行库订单记录，成交归属与净额待核');
+    if (disputedFills) notes.push('成交未核实或缺少订单证据，成交归属与净额待核');
     if (b.excludedAutomatedFundingCount > 0) {
       notes.push(`共用账户仅有自动化对冲单，已跳过 ${b.excludedAutomatedFundingCount} 笔资金费`);
     }
@@ -1441,9 +1441,17 @@ export function buildExternalArbReport(input: BuildExternalArbReportInput): {
   const allOnchainUpToEnd = input.store.queryOnchainTxsUpTo(windowEndMs)
     .filter(tx => isVenueWalletActive('ethereum', tx.walletHash));
 
+  const strcProduct = (account: string) => account === 'asset:binance(um)' ? 'um' : account === 'asset:binance(pm-um)' ? 'pm-um' : null;
+  // 逐笔证据与连续覆盖都须核实。升级后重读为空或未覆盖的旧行仍保留待核，不能算手动或自动。
+  for (const fill of strcHistory) {
+    if (fill.venue !== 'binance' || !fill.strcVerified) continue;
+    const product = strcProduct(fill.accountRef);
+    fill.strcVerified = !!product && coversStrc(streams.get(`bn:${product}:trades:${fill.symbol}`),
+      fill.accountRef, fill.credentialRev, fill.tsMs, fill.tsMs);
+  }
   const strcFills = strcHistory.filter(f => windowStartMs === null || f.tsMs >= windowStartMs);
   const owners = strcFundingOwners(strcHistory, strcFundings, input.dedupKeys, (row, start) => {
-    const product = row.accountRef === 'asset:binance(um)' ? 'um' : row.accountRef === 'asset:binance(pm-um)' ? 'pm-um' : null;
+    const product = strcProduct(row.accountRef);
     if (!product || (input.strcAuthorization && (input.strcAuthorization[product] ?? Infinity) > start)) return false;
     return coversStrc(streams.get(`bn:${product}:trades:${row.symbol}`), row.accountRef, row.credentialRev, start, row.tsMs)
       && coversStrc(streams.get(`bn:${product}:funding:${row.symbol}`), row.accountRef, row.credentialRev, row.tsMs, row.tsMs);
@@ -1468,7 +1476,7 @@ export function buildExternalArbReport(input: BuildExternalArbReportInput): {
   else if (disputedFunding) warn('apyx-onchain-arb', 'Binance STRC 存在混合持仓，或缺少可信零仓起点及连续成交证据，资金费与净额待核。');
   const strcAgg = aggregateVenueLegs(strcFills, strcFundings, input.dedupKeys, undefined, owners, strcFundingGap);
   const disputedFills = strcAgg.venues.some(v => v.venue === 'binance' && v.regularFillCount === null);
-  if (disputedFills) warn('apyx-onchain-arb', 'Binance STRC 缺少成交订单号或执行库订单记录，成交归属与净额待核。');
+  if (disputedFills) warn('apyx-onchain-arb', 'Binance STRC 成交未核实或缺少订单证据，成交归属与净额待核。');
   const onchainAgg = aggregateOnchainLegs(allOnchainUpToEnd, windowStartMs, input.dedupKeys.txHashes);
 
   const ccip = onchainAgg.ccipIsolation;

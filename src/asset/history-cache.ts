@@ -9,7 +9,7 @@ export const HISTORY_OVERLAP = 10 * 60_000;
 export type HistoryRow = Record<string, unknown>;
 type Range = { start: number; end: number };
 type Segment = Range & { data: string };
-type Database = Pick<AssetDb, 'prepare' | 'transaction'>;
+type Database = Pick<AssetDb, 'prepare' | 'transaction' | 'invalidateStrc'>;
 type DatabaseSource = () => Database | null;
 type Stream = { instrument: string; source: string };
 
@@ -30,7 +30,7 @@ export function historyPermission(database: Pick<Database, 'prepare'> | null, ac
   const entry = database && generations.get(database)?.get(account);
   return entry?.revision === revision ? entry.permission : 'unknown';
 }
-type Denied = (account: string, revision: string) => void;
+type Denied = (account: string, revision: string, at: number) => void;
 const permissionListeners = new WeakMap<Database, Set<Denied>>();
 
 /** A display can remain live while another service verifies the same saved credential. */
@@ -107,7 +107,7 @@ export function invalidateHistory(database: Database | null, account: string, re
     accounts.set(account, newAccess(revision, dispute ? 'unknown' : 'denied', dispute ? 0 : Math.max(at, entry?.deniedAt ?? 0)));
     entry?.authorization.abort(); entry?.data.abort();
   }
-  if (!dispute) for (const listener of permissionListeners.get(database) ?? []) listener(account, revision);
+  if (!dispute) for (const listener of permissionListeners.get(database) ?? []) listener(account, revision, at);
   try {
     database.transaction(() => {
       if (!dispute) {
@@ -124,7 +124,10 @@ export function invalidateHistory(database: Database | null, account: string, re
       }
     });
   }
-  catch { /* A read-only or older database can still serve the live read. */ }
+  catch {
+    // 只读、锁冲突等导致整笔清理回滚时，不能让进程重启恢复共享账户的旧空仓证据。
+    if (!dispute && account === 'binance') database.invalidateStrc?.(at);
+  }
 }
 
 export function accountHistory(database: DatabaseSource, account: string, revision: string, scope: string, valid: () => boolean,

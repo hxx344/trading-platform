@@ -129,7 +129,11 @@ export function createExternalArbCoordinator(opts: ExternalArbCoordinatorOptions
     firstAddress.set(source, index + 1);
     return [...addresses.slice(index), ...addresses.slice(0, index)];
   };
-  const beginStop = () => shutdownAbort.abort(new Error('analytics_closed'));
+  let stopStrcWatch: (() => void) | undefined;
+  const beginStop = () => {
+    stopStrcWatch?.();
+    shutdownAbort.abort(new Error('analytics_closed'));
+  };
 
   const readDedupKeys = (): ExternalArbDedupKeys => {
     try {
@@ -142,7 +146,14 @@ export function createExternalArbCoordinator(opts: ExternalArbCoordinatorOptions
   const readAssetSourcesSafe = async (): Promise<{ sources: AssetExternalArbSources; ok: boolean }> => {
     if (!opts.readAssetSources) return { sources: EMPTY_ASSET_SOURCES, ok: true };
     try {
-      return { sources: await opts.readAssetSources(), ok: true };
+      const sources = await opts.readAssetSources();
+      if (!closed && store) {
+        stopStrcWatch?.();
+        stopStrcWatch = sources.binance?.onStrcDenied?.(at => {
+          try { store?.invalidateStrc(at); } catch { /* 不能让分析库故障阻断资产侧的拒权清理。 */ }
+        });
+      }
+      return { sources, ok: true };
     } catch {
       return { sources: EMPTY_ASSET_SOURCES, ok: false };
     }

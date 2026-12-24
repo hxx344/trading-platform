@@ -237,7 +237,7 @@ export class ExternalArbStore {
       // v1 仅追加列。旧程序仍可按原列写入，但不能凭旧游标复用未按新规范核验的 STRC 流水。
       for (const [table, columns] of [
         ['sync_cursors', ['strc_checked_from_ms INTEGER', 'strc_checked_until_ms INTEGER']],
-        ['venue_fills', ['position_side TEXT']],
+        ['venue_fills', ['position_side TEXT', 'strc_verified INTEGER']],
         ['venue_funding', ['strc_verified INTEGER']],
       ] as const) {
         const existing = new Set(db.prepare(`PRAGMA table_info(${table})`).all().map(c => c.name));
@@ -252,6 +252,9 @@ export class ExternalArbStore {
         completed_at INTEGER NOT NULL CHECK(completed_at >= started_at),
         PRIMARY KEY(credential_rev, account_ref, completed_at)
       ) WITHOUT ROWID`);
+      db.exec(`CREATE TABLE IF NOT EXISTS binance_strc_invalidation (
+        id INTEGER PRIMARY KEY CHECK(id=1), invalidated_at INTEGER NOT NULL CHECK(invalidated_at>0)
+      )`);
       this.db = db;
     } catch (error) {
       try { db.close(); } catch { /* ignore */ }
@@ -513,8 +516,8 @@ export class ExternalArbStore {
     const stmt = this.db.prepare(`
       INSERT INTO venue_fills(
         fill_key, strategy, venue, account_ref, wallet_hash, symbol, side, qty, price,
-        realized_pnl_usd, fee_usd, fee_asset, order_id, tx_hash, source_kind, ts_ms, credential_rev, position_side
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        realized_pnl_usd, fee_usd, fee_asset, order_id, tx_hash, source_kind, ts_ms, credential_rev, position_side, strc_verified
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       ON CONFLICT(fill_key) DO UPDATE SET
         realized_pnl_usd = COALESCE(excluded.realized_pnl_usd, venue_fills.realized_pnl_usd),
         fee_usd = COALESCE(excluded.fee_usd, venue_fills.fee_usd),
@@ -522,19 +525,30 @@ export class ExternalArbStore {
         order_id = CASE WHEN excluded.venue = 'binance' AND excluded.symbol = 'STRCUSDT' THEN excluded.order_id
           ELSE COALESCE(excluded.order_id, venue_fills.order_id) END,
         position_side = excluded.position_side,
+        strc_verified = excluded.strc_verified,
         tx_hash = COALESCE(excluded.tx_hash, venue_fills.tx_hash),
         source_kind = CASE
           WHEN venue_fills.source_kind = excluded.source_kind THEN venue_fills.source_kind
           ELSE 'both'
         END,
         credential_rev = COALESCE(excluded.credential_rev, venue_fills.credential_rev)
-      WHERE excluded.venue != 'rh-lighter' OR (
+      WHERE (excluded.strc_verified IS NOT 1 OR (
+        venue_fills.strategy = excluded.strategy AND venue_fills.venue = excluded.venue
+        AND venue_fills.account_ref = excluded.account_ref AND venue_fills.credential_rev = excluded.credential_rev
+        AND venue_fills.symbol = excluded.symbol AND venue_fills.side = excluded.side AND venue_fills.ts_ms = excluded.ts_ms
+        AND venue_fills.qty = excluded.qty AND venue_fills.price = excluded.price
+        AND (venue_fills.position_side IS NULL OR venue_fills.position_side = excluded.position_side)
+        AND (venue_fills.order_id IS NULL OR venue_fills.order_id = excluded.order_id)
+        AND (venue_fills.realized_pnl_usd IS NULL OR venue_fills.realized_pnl_usd = excluded.realized_pnl_usd)
+        AND (venue_fills.fee_usd IS NULL OR venue_fills.fee_usd = excluded.fee_usd)
+        AND (venue_fills.fee_asset IS NULL OR venue_fills.fee_asset = excluded.fee_asset)
+      )) AND (excluded.venue != 'rh-lighter' OR (
         venue_fills.venue = excluded.venue AND venue_fills.wallet_hash = excluded.wallet_hash
         AND venue_fills.symbol = excluded.symbol AND venue_fills.side = excluded.side
         AND venue_fills.qty = excluded.qty AND venue_fills.price = excluded.price AND venue_fills.ts_ms = excluded.ts_ms
         AND (venue_fills.realized_pnl_usd IS NULL OR excluded.realized_pnl_usd IS NULL OR venue_fills.realized_pnl_usd = excluded.realized_pnl_usd)
         AND (venue_fills.fee_usd IS NULL OR excluded.fee_usd IS NULL OR venue_fills.fee_usd = excluded.fee_usd)
-      )
+      ))
     `);
     this.db.exec('BEGIN IMMEDIATE');
     try {
@@ -558,8 +572,9 @@ export class ExternalArbStore {
           r.tsMs,
           r.credentialRev,
           r.positionSide ?? null,
+          r.strcVerified ? 1 : null,
         );
-        if (!result.changes) throw new Error('rh_fill_conflict');
+        if (!result.changes) throw new Error(r.strcVerified ? 'Binance STRC 同号成交与原记录冲突，待核' : 'rh_fill_conflict');
       }
       this.db.exec('COMMIT');
       return rows.length;
@@ -579,11 +594,16 @@ export class ExternalArbStore {
         amount_usd = COALESCE(excluded.amount_usd, venue_funding.amount_usd),
         strc_verified = excluded.strc_verified,
         credential_rev = COALESCE(excluded.credential_rev, venue_funding.credential_rev)
-      WHERE excluded.venue != 'rh-lighter' OR (
+      WHERE (excluded.strc_verified IS NOT 1 OR (
+        venue_funding.strategy = excluded.strategy AND venue_funding.venue = excluded.venue
+        AND venue_funding.account_ref = excluded.account_ref AND venue_funding.credential_rev = excluded.credential_rev
+        AND venue_funding.symbol = excluded.symbol AND venue_funding.ts_ms = excluded.ts_ms
+        AND venue_funding.asset = excluded.asset AND venue_funding.amount_usd = excluded.amount_usd
+      )) AND (excluded.venue != 'rh-lighter' OR (
         venue_funding.venue = excluded.venue AND venue_funding.wallet_hash = excluded.wallet_hash
         AND venue_funding.symbol = excluded.symbol AND venue_funding.ts_ms = excluded.ts_ms
         AND venue_funding.amount_usd IS excluded.amount_usd
-      )
+      ))
     `);
     this.db.exec('BEGIN IMMEDIATE');
     try {
@@ -601,7 +621,7 @@ export class ExternalArbStore {
           r.credentialRev,
           r.strcVerified ? 1 : null,
         );
-        if (!result.changes) throw new Error('rh_funding_conflict');
+        if (!result.changes) throw new Error(r.strcVerified ? 'Binance STRC 同号资金费与原记录冲突，待核' : 'rh_funding_conflict');
       }
       this.db.exec('COMMIT');
       return rows.length;
@@ -795,6 +815,12 @@ export class ExternalArbStore {
     return Number(row?.has_any ?? 0) !== 0;
   }
 
+  // 独立库收到资产拒权通知就作废该时点之前的全部 STRC 证明，不保存账户或权限信息。
+  invalidateStrc(at: number): void {
+    this.db.prepare(`INSERT INTO binance_strc_invalidation VALUES (1, ?)
+      ON CONFLICT(id) DO UPDATE SET invalidated_at = MAX(invalidated_at, excluded.invalidated_at)`).run(at);
+  }
+
   saveStrcZeroAnchor(sample: BinanceStrcZeroSnapshot): void {
     this.db.prepare(`INSERT OR IGNORE INTO binance_strc_zero_anchors
       (credential_rev, account_ref, started_at, completed_at) VALUES (?, ?, ?, ?)`)
@@ -848,6 +874,7 @@ export class ExternalArbStore {
       : this.db.prepare(sql).all(strategy, windowStartMs, windowEndMs)) as Array<Record<string, unknown>>;
     return rows.map(r => ({
       fillKey: String(r.fill_key),
+      strcVerified: r.strc_verified === 1,
       strategy: String(r.strategy) as ExternalArbStrategy,
       venue: String(r.venue) as VenueFillRow['venue'],
       accountRef: String(r.account_ref),
@@ -875,6 +902,7 @@ export class ExternalArbStore {
     const sql = `SELECT f.*, CASE WHEN f.venue = 'binance' AND f.symbol = 'STRCUSDT' THEN (
       SELECT a.started_at FROM binance_strc_zero_anchors a
       WHERE a.credential_rev = f.credential_rev AND a.account_ref = f.account_ref AND a.completed_at < f.ts_ms
+        AND a.started_at > COALESCE((SELECT invalidated_at FROM binance_strc_invalidation WHERE id=1), 0)
         AND NOT EXISTS (
           SELECT 1 FROM venue_fills t WHERE t.strategy = f.strategy AND t.venue = f.venue
             AND t.credential_rev = f.credential_rev AND t.account_ref = f.account_ref AND t.symbol = f.symbol

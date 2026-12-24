@@ -623,6 +623,35 @@ test('#270 旧持仓表升级保留原列读写，缺少授权起点的旧快照
   assert.deepEqual(binance.readStrcAuthorization!(), { 'pm-um': NOW, um: NOW });
 });
 
+test('#270 只读句柄拒权清理失败，重开后旧空仓与授权起点不可用，重新采样可恢复', async t => {
+  const w = world(t, { positions: { cycle: null, read: async () => [] } });
+  await w.store.connect({ exchange: 'binance', apiKey: KEY, apiSecret: SECRET });
+  await w.store.positions({ exchange: 'binance', wait: true });
+  const before = (await w.store.readExternalArbSources!()).binance!;
+  assert.equal(before.readStrcZeroSnapshots!().length, 2);
+  w.store.close();
+  const readOnly = openAssetDb(w.file, { readOnly: true });
+  try { historyGeneration(() => readOnly, 'binance', before.revision, () => NOW + 1).deny(); }
+  finally { readOnly.close(); }
+  assert.ok(w.positionRows().some(row => row.scope === 'um'), '只读连接未改动资产库');
+  const reopened = createAssetStore(w.file, {
+    sources, now: () => w.clock.at, fetch: async () => { throw new Error('no network'); },
+    positions: { cycle: null, permission: async () => {}, read: async () => [] },
+  });
+  try {
+    w.clock.at = NOW + 2;
+    const active = (await reopened.readExternalArbSources!()).binance!;
+    assert.deepEqual(active.readStrcAuthorization!(), {});
+    await reopened.positions({ exchange: 'binance', wait: true });
+    assert.deepEqual(active.readStrcZeroSnapshots!(), [], '即使只读权限已重新验证，也不能复用拒权以前的零仓');
+    w.clock.at += 65_000;
+    await reopened.positions({ exchange: 'binance', wait: true });
+    assert.ok(active.readStrcZeroSnapshots!().every(row => row.startedAt > NOW + 1));
+    assert.equal(active.readStrcZeroSnapshots!().length, 2);
+    assert.ok(active.readStrcAuthorization!().um! > NOW + 1);
+  } finally { reopened.close(); }
+});
+
 test('A-5 之前导入的库没有 fill_cache：服务打开时补表，成交照常读取；重新导入时清空', async t => {
   const w = world(t, { positions: { read: async () => [] }, fills: { read: async () => [], fills: async () => [oilFill('a', NOW - 60_000)] } });
   const raw = new DatabaseSync(w.file);

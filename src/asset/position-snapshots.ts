@@ -68,10 +68,12 @@ export interface BinanceStrcZeroSnapshot {
 export function readStrcAuthorization(file: Pick<AssetDb, 'prepare'>, revision: string, deniedAt: number, tick: number) {
   const result: Partial<Record<'um' | 'pm-um', number>> = {};
   const rows = file.prepare(`SELECT scope,authorization_started_at FROM asset_position_snapshots
-    WHERE account='binance' AND scope IN ('um','pm-um') AND revision=? AND authorization_started_at>?
-      AND authorization_started_at<=started_at AND started_at<=completed_at AND completed_at<=?`)
+    WHERE account='binance' AND scope IN ('um','pm-um') AND revision=? AND started_at>?
+      AND authorization_started_at>0 AND authorization_started_at<=started_at AND started_at<=completed_at AND completed_at<=?`)
     .bind(revision, deniedAt, tick).rows<{ scope: 'um' | 'pm-um'; authorization_started_at: number }>();
-  for (const row of rows) if (Number.isSafeInteger(row.authorization_started_at)) result[row.scope] = row.authorization_started_at;
+  for (const row of rows) {
+    if (Number.isSafeInteger(row.authorization_started_at)) result[row.scope] = Math.max(deniedAt + 1, row.authorization_started_at);
+  }
   return result;
 }
 

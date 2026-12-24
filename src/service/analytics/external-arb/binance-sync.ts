@@ -164,6 +164,22 @@ async function binanceSignedGet(
   });
 }
 
+// 满页只是拆窗线索，拆分后的完整子窗必须覆盖父页已见的每一个流水编号和时刻。
+function strcPageKeys(rows: unknown[], funding: boolean, start: number, end: number) {
+  const keys = new Map<string, number>();
+  for (const raw of rows) {
+    if (!isObj(raw) || raw.symbol !== 'STRCUSDT') throw new Error('Binance STRC 流水标的与请求不符，无法确认连续覆盖');
+    const time = finiteNum(raw.time);
+    const id = funding ? raw.tranId : raw.id;
+    const key = typeof id === 'number' && Number.isSafeInteger(id) ? String(id) : strOrNull(id);
+    if (!key || keys.has(key) || time === null || !Number.isSafeInteger(time) || time <= 0 || time < start || time > end) {
+      throw new Error('Binance STRC 流水编号或时间异常，无法确认连续覆盖');
+    }
+    keys.set(key, time);
+  }
+  return keys;
+}
+
 async function fetchBinanceRange(
   credential: BinanceCredential,
   endpoint: EndpointDef,
@@ -198,22 +214,23 @@ async function fetchBinanceRange(
     deniedAt,
     signal,
   );
-  if (list.length < 1000) {
-    // 对最终每个子窗分别验明账户请求的标的和整数毫秒，不接受父窗内其他分片返回的流水。
-    if (baseParams.symbol === 'STRCUSDT' && list.some(raw => {
-      if (!isObj(raw) || raw.symbol !== baseParams.symbol) return true;
-      const time = finiteNum(raw.time);
-      return time === null || !Number.isSafeInteger(time) || time <= 0 || time < startMs || time > endMs;
-    })) throw new Error('Binance STRC 流水标的或时间与请求不符，无法确认连续覆盖');
-    return list;
-  }
+  const funding = baseParams.incomeType === 'FUNDING_FEE';
+  const parent = baseParams.symbol === 'STRCUSDT' ? strcPageKeys(list, funding, startMs, endMs) : undefined;
+  if (list.length < 1000) return list;
   if (depth >= MAX_SPLITS || endMs - startMs < 2) {
     throw new BudgetTruncatedError();
   }
   const mid = Math.floor((startMs + endMs) / 2);
   const older = await fetchBinanceRange(credential, endpoint, baseParams, startMs, mid, budget, fetcher, now, pacingMs, deniedAt, signal, depth + 1);
   const newer = await fetchBinanceRange(credential, endpoint, baseParams, mid + 1, endMs, budget, fetcher, now, pacingMs, deniedAt, signal, depth + 1);
-  return [...older, ...newer];
+  const children = [...older, ...newer];
+  if (parent) {
+    const keys = strcPageKeys(children, funding, startMs, endMs);
+    for (const [id, time] of parent) {
+      if (keys.get(id) !== time) throw new Error('Binance STRC 拆窗后缺少父页流水，无法确认连续覆盖');
+    }
+  }
+  return children;
 }
 
 function parseBinanceTrade(
@@ -243,6 +260,7 @@ function parseBinanceTrade(
 
   return {
     fillKey: `bn:${scope}:${symbol}:${String(id)}`,
+    strcVerified: symbol === 'STRCUSDT',
     strategy,
     venue: 'binance',
     accountRef: `asset:binance(${scope})`,

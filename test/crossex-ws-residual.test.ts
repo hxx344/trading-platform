@@ -176,6 +176,26 @@ for (const kind of ['low', 'conflict'] as const) {
   });
 }
 
+for (const kind of ['partial', 'overlap', 'debt'] as const) {
+  test('自动补齐失败的账户读取仍约束紧随其后的高额度 ' + kind, async t => {
+    t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
+    const f = await exchange(t);
+    await enterAutoRepair(f);
+    if (kind === 'debt') f.hooks.restAssets = row => [{ ...row, liability: '10' }];
+    else f.flags.asset = '1';
+    if (kind === 'overlap') f.hooks.beforeAccount = async () => f.push('asset', { ...f.asset(), available_balance: '100000' });
+    else f.hooks.beforePositions = async () => { throw new Error('offline'); };
+    await f.service.tick();
+    assertNoRepair(f);
+    f.flags.asset = '100000';
+    f.hooks.beforePositions = f.hooks.beforeAccount = async () => {};
+    f.hooks.restAssets = row => [row];
+    t.mock.timers.tick(200);
+    await f.service.tick();
+    assert.match(assertNoRepair(f).message, kind === 'debt' ? /liability|负债|借款/ : /可用保证金不足|available_balance/);
+  });
+}
+
 test('普通 Maker 自动补齐核仓时暂停，原连接关闭且授权失效', async t => {
   const f = await exchange(t);
   const id = await enterAutoRepair(f);
@@ -232,6 +252,24 @@ test('普通 Maker 分批开仓补齐后继续原计划，第二批完成不重�
   assert.equal(f.ledger().job!.status, 'completed', f.ledger().job!.message);
   assert.equal(f.orders.filter(o => o.text.startsWith('koru-bh-')).length, 1);
   assert.deepEqual(f.ledger().owned, { GATE: '20', BINANCE: '-20', OKX: '0' });
+});
+
+test('重启核对部分成交撤余单时拒绝更早的持仓', async t => {
+  const f = await exchange(t);
+  await f.start({ qty: '20' });
+  f.flags.onMaker = o => f.fill(o, '6');
+  f.flags.denied = 'IOC';
+  await f.service.tick();
+  assert.equal(f.ledger().owned.GATE, '6');
+  assert.ok(f.ledger().job!.lastOrders.some(o => o.status === 'CANCELLED' && o.filled === '6'));
+  f.flags.denied = '';
+  f.flags.onMaker = o => f.fill(o, o.qty);
+  f.restart();
+  f.hooks.restPosition = row => ({ ...row, update_time: row.create_time });
+  await f.service.tick();
+  assert.equal(f.rest.filter(r => r === 'POST orders').length, 0, f.ledger().job!.message);
+  assert.match(f.ledger().job!.message, /早于已确认成交/);
+  assert.equal(f.ledger().owned.BINANCE, '0');
 });
 
 test('普通 Maker 重启恢复重新订阅，完整多币账户按原授权仅补齐一次', async t => {

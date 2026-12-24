@@ -22,6 +22,7 @@ export type MakerLink = Awaited<ReturnType<Open>> & {
     tradeRechecks: Map<string, number>;
     cancelStarts: Map<string, number>;
     fillTimes?: Partial<Record<LegacyVenue, number>>;
+    increments?: Map<string, Pick<Order, 'id' | 'filled' | 'at'>>;
     repairedAtDone?: string;
   };
   idleAssetIssue?: AssetNotice;
@@ -402,7 +403,7 @@ function margin(row: Row, at: number, base: Account): Margin | null {
   }
 }
 
-function limitIdleBalance(link: MakerLink, value: string, at: number, now = Date.now()) {
+export function limitIdleBalance(link: MakerLink, value: string, at: number, now = Date.now()) {
   const prev = link.idleAvailable && now - link.idleAvailable.at < 6000 ? link.idleAvailable.value : value;
   link.idleAvailable = { at: Math.max(at, link.idleAvailable?.at ?? 0), value: D.min(prev, value).toFixed() };
 }
@@ -587,6 +588,7 @@ export function makerState(link: MakerLink, book: Book, initialBase: Account, si
   const samplesByMaker = new Map(link.recent?.samples);
   const tradeRechecks = new Map(link.recent?.tradeRechecks);
   const fillTimes = { ...link.recent?.fillTimes };
+  const increments = new Map(link.recent?.increments);
   const afterRepair = checkLate && link.recent?.repairedAtDone === book.state.job!.done;
   let repairedAtDone = afterRepair ? book.state.job!.done : undefined;
   let leadingPartial: string | undefined;
@@ -1835,7 +1837,10 @@ export function makerState(link: MakerLink, book: Book, initialBase: Account, si
           }
           // Compare only timestamps on the same venue. An unchanged cancel
           // report cannot advance the time of a previously credited fill.
-          if (checkLate) fillTimes[order.venue] = Math.max(fillTimes[order.venue] ?? 0, order.at);
+          if (checkLate) {
+            fillTimes[order.venue] = Math.max(fillTimes[order.venue] ?? 0, order.at);
+            increments.set(order.text, { id: order.id, filled: order.filled, at: order.at });
+          }
           if (order.terminal && order.status === 'FILLED' && order.filled === order.qty) {
             const owned = new D(book.state.owned[order.venue]);
             fullIncrements.set(order.venue, { at: order.at, delta, target: order.venue === 'GATE' ? owned.plus(delta) : owned });
@@ -1895,6 +1900,7 @@ export function makerState(link: MakerLink, book: Book, initialBase: Account, si
           tradeRechecks: new Map([...tradeRechecks].filter(([text]) => keep.has(text))),
           cancelStarts: new Map([...cancelStarts].filter(([text]) => keep.has(text))),
           fillTimes,
+          increments: new Map([...increments].filter(([text]) => keep.has(text))),
           repairedAtDone,
         };
       }

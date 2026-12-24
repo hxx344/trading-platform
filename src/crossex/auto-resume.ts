@@ -1,11 +1,11 @@
 import { randomUUID } from 'node:crypto';
 import { canCheckMakerConflict, checkMakerConflict } from './auto-conflict.ts';
-import { completeOpenOrderList, makerBase, tightenAccountAvailable } from './client.ts';
+import { completeOpenOrderList, makerBase, ReadFailure, readVeto, tightenAccountAvailable } from './client.ts';
 import { executeAcceptedBalance, transition, verifyReconcile, type Runtime } from './execution.ts';
 import { isPairCleanlyMatched, reconcileGenericPending } from './generic-exec.ts';
 import { D, matched, requireBalanceReady, requireJobWindow, requireOwned, requirePlan, residualInfo } from './guards.ts';
 import { conflict, emptyEvidence, venues, type Ledger } from './ledger.ts';
-import { checkAssetFeed, validIdentity } from './maker-state.ts';
+import { checkAssetFeed, limitIdleBalance, validIdentity } from './maker-state.ts';
 import { executionReason, logCheck } from './open-retry.ts';
 import { canAutoResume, isLegacyExecution, resolvePair, splitKoruOpen } from './pair.ts';
 import { belowHedgeMinimum, priceBalance } from './pricing.ts';
@@ -102,6 +102,17 @@ function hedgeAudit({ runtime, checkLock }: Pick<Deps, 'runtime' | 'checkLock'>)
   }
   return {
     expected: { owned, ownedBySymbol, plan },
+    // 读取期间的反证先交给同一授权。盘口失败、并发推送或持仓 GET 失败都不能丢失额度。
+    remember(value: { available?: string; assetIssue?: { reason: string; retryable: boolean } }) {
+      if (!link || runtime.link !== link || link.job !== id || link.binding !== bindingVersion ||
+          book.state.job?.id !== id || book.state.bindingVersion !== bindingVersion) return;
+      const at = now();
+      const prior = link.idleAvailable;
+      if (value.available !== undefined && (!prior || at - prior.at >= 6000 || new D(value.available).lte(prior.value))) {
+        limitIdleBalance(link, value.available, at, at);
+      }
+      if (value.assetIssue && !value.assetIssue.retryable) link.idleAssetIssue ??= { ...value.assetIssue, at };
+    },
     verify(a: Account) {
       if (book.revision !== revision) throw conflict('自动补齐核仓期间账本已变化');
       const { meta, link } = current(a);
@@ -111,7 +122,12 @@ function hedgeAudit({ runtime, checkLock }: Pick<Deps, 'runtime' | 'checkLock'>)
         if (!validIdentity(a, v) || prior?.some((id, i) => id !== meta.positions[v]?.[i])) {
           throw conflict(v + ' 持仓编号或创建时间缺失或变化');
         }
-        const filledAt = link.recent?.fillTimes?.[v] ?? lastOrders.find(o => o.venue === v && o.status === 'FILLED')?.at;
+        // 重启可能只剩部分成交后的撤余回执。取同场所正成交的最晚证据，旧批缓存不能替代它。
+        const filledAt = Math.max(link.recent?.fillTimes?.[v] ?? 0, ...lastOrders
+          .filter(o => o.venue === v && new D(o.filled).gt(0)).map(o => {
+            const credit = link.recent?.increments?.get(o.text);
+            return credit?.id === o.id && new D(credit.filled).eq(o.filled) ? credit.at : o.at;
+          }));
         if (filledAt && meta.positionUpdates[v]! < filledAt) throw conflict(v + ' 持仓更新时间早于已确认成交');
       }
       if (!new D(a.leverage.GATE).eq(plan.gateLeverage)) throw conflict('挂单腿实际杠杆已变化');
@@ -230,7 +246,21 @@ export async function runAutoResume({ runtime, lock, checkLock, guardL205, notif
     const audit = auditOpen ? hedgeAudit({ runtime, checkLock }) : undefined;
     // 与账户并行预取减仓腿盘口。零头改为减仓时无需再等一轮行情。
     const reduceQuote = strategy === 'hedge' ? readTarget(local.reduceOrder).catch(() => undefined) : undefined;
-    let [quote, account] = await Promise.all([readTarget(target), api.account(undefined, audit?.expected)]);
+    const readAccount = async () => {
+      try {
+        const a = await api.account(undefined, audit?.expected);
+        if (audit && a.uid === book.state.binding?.uid) audit.remember({ available: a.available, assetIssue: makerBase(a)?.assetIssue });
+        return a;
+      } catch (error) {
+        const partial = error instanceof ReadFailure && readVeto(error);
+        if (partial) audit?.remember(partial);
+        throw error;
+      }
+    };
+    const [quoteRead, accountRead] = await Promise.allSettled([readTarget(target), readAccount()]);
+    if (accountRead.status === 'rejected') throw accountRead.reason;
+    if (quoteRead.status === 'rejected') throw quoteRead.reason;
+    let quote = quoteRead.value, account = accountRead.value;
     if (!alive()) return;
     if (strategy === 'hedge' && belowHedgeMinimum(quote, plan, local.residualQty, plan.slippageBps)) {
       const reducing = await reduceQuote;

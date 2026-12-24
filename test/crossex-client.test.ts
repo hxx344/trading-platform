@@ -161,6 +161,14 @@ test('近期成交只读展示允许跨所同号，单合约重复号和有歧�
   const history = await fixture(rows).client.history();
   assert.deepEqual(history.orders.map(o => [o.venue, o.id]), [['GATE', order.order_id], ['BINANCE', order.order_id]]);
   assert.deepEqual(history.trades.map(o => [o.venue, o.id]), [['GATE', trade.transaction_id], ['BINANCE', trade.transaction_id]]);
+  for (const sameId of [{ history_orders: rows.history_orders }, { history_trades: rows.history_trades }]) {
+    const captured: boolean[] = [];
+    await assert.rejects(fixture(sameId).client.history({
+      uid: account.user_id, capture(_data, isTrade) { captured.push(isTrade); },
+      record() {}, openOrdersDone() {},
+    }));
+    assert.ok(captured.includes('history_trades' in sameId));
+  }
   await assert.rejects(fixture({ history_orders: [order, order] }).client.history());
   await assert.rejects(fixture({ history_trades: [trade, trade] }).client.history());
   await assert.rejects(fixture({ open_orders: [open, { ...open, symbol: binance }] }).client.account());

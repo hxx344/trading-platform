@@ -1,4 +1,4 @@
-import { exitAllocationFresh, type capYtExitWindow } from '../../../src/cap-yt/exit.ts';
+import { exitAllocationTiming, type capYtExitWindow } from '../../../src/cap-yt/exit.ts';
 import { CAP_YT_CASH_MAX_AGE_MS, capYtFreshAt, capYtSourcesAt, computeYtExpectedCashYieldUsd, type CapYtSnapshotView } from '../../../src/cap-yt/model.ts';
 
 const DAY = 86_400_000;
@@ -30,7 +30,7 @@ export function currentSale(data: CapYtSnapshotView, now: number, salePct: strin
   const { campaign, settlement: s, saleBasis: basis } = data;
   const sources = capYtSourcesAt(data.sources, now, data.staleAfterMs);
   if (now >= campaign.maturityAt) return 'YT 已到期';
-  if (!sources.cap.ok || !exitAllocationFresh(data, now)) return '等待最新一小时的活动快照';
+  if (!sources.cap.ok || !exitAllocationTiming(data, now)) return 'Cap 活动快照暂不可用';
   if (!s || !sources.asset.ok || !sources.rpc.ok || data.storage.degraded) {
     return '等待钱包和官方分配量核对';
   }

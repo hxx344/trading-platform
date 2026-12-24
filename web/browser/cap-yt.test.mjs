@@ -40,9 +40,10 @@ async function assertCleanLayout(page, label) {
   }
 }
 
-async function startCapYtPage(t, size, { empty = false, initialClock = Date.UTC(2026, 10, 21, 8, 0, 0), installClock = false, seedExit = false, useImpliedQuote = false } = {}) {
+async function startCapYtPage(t, size, { empty = false, initialClock = Date.UTC(2026, 10, 21, 8, 0, 0), installClock = false, seedExit = false, seedCosts = false, useImpliedQuote = false } = {}) {
   let clock = initialClock;
   let sourceMode = 'live';
+  const allocationAt = () => (sourceMode === 'delayed' ? initialClock : clock) - 600_000;
   let binanceOiUsd = 18_500_000;
   let block = 22_000_100;
   let alertsPollCount = 0;
@@ -115,7 +116,7 @@ async function startCapYtPage(t, size, { empty = false, initialClock = Date.UTC(
         },
         async fetchCapCampaign() {
           return {
-            asOf: new Date(clock - 600_000).toISOString(),
+            asOf: new Date(allocationAt()).toISOString(),
             startMs: CAP_YT_CAMPAIGN.startMs,
             maturityMs: CAP_YT_CAMPAIGN.maturityMs,
             capTotal: 15_000_000,
@@ -127,16 +128,16 @@ async function startCapYtPage(t, size, { empty = false, initialClock = Date.UTC(
         async fetchCapAccount(addr, _signal, snapshotMs) {
           if (addr === W1_ADDR) {
             return {
-              asOf: new Date(clock - 600_000).toISOString(),
+              asOf: new Date(allocationAt()).toISOString(),
               ytBalance: 1_000_000,
               ytTotal: 15_970_000,
               allocatedShare: 1_000_000 / 15_970_000,
               cumulativeCapAllocated: 148_250,
             };
           }
-          const cached = sourceMode.startsWith('wallet') && snapshotMs !== clock - 600_000;
+          const cached = sourceMode.startsWith('wallet') && snapshotMs !== allocationAt();
           return {
-            asOf: new Date(clock - 600_000 - (cached ? 3_600_000 : 0)).toISOString(),
+            asOf: new Date(allocationAt() - (cached ? 3_600_000 : 0)).toISOString(),
             ytBalance: 0,
             ytTotal: 15_970_000,
             allocatedShare: 0,
@@ -307,6 +308,10 @@ async function startCapYtPage(t, size, { empty = false, initialClock = Date.UTC(
         }],
       }),
     });
+    if (seedCosts) {
+      feed.saveCostBasis(W1_ID, 5000);
+      feed.saveCostBasis(W2_ID, 1000);
+    }
     if (seedExit) {
       sourceMode = 'partial';
       clock = initialClock - 2 * 86_400_000;
@@ -366,15 +371,58 @@ async function startCapYtPage(t, size, { empty = false, initialClock = Date.UTC(
         config: { ...current.config, impliedApyHighPct },
       });
     },
-    async refreshWith(mode) {
+    async refreshWith(mode, elapsed = 30_000) {
       sourceMode = mode;
-      clock += 30_000;
+      clock += elapsed;
       await page.getByRole('button', { name: '立即刷新' }).click();
     },
   };
 }
 
 describe('cap-yt browser', { concurrency: 2 }, () => {
+  test('官方整点延迟时标注快照时间，保留卖出与覆盖率测算，恢复后自动撤下提示', async t => {
+    const initialClock = Date.UTC(2026, 11, 24, 16, 10);
+    const { page, consoleErrors, refreshWith } = await startCapYtPage(t, viewport, { initialClock, seedCosts: true });
+    const immediate = page.getByRole('region', { name: '当前锁定盈亏与 CAP 成本' });
+    const sale = page.getByRole('region', { name: '逐日卖出 YT' });
+    const coverage = page.getByRole('region', { name: 'YT 退出评估' });
+    await sale.locator('svg').waitFor();
+    assert.equal(await page.getByText(/更新延迟/).count(), 0);
+    await refreshWith('delayed', 76 * 60_000);
+    const stamp = await page.evaluate(() => {
+      const d = new Date('2026-12-24T16:00:00Z');
+      return d.toLocaleDateString('sv-SE') + ' ' + d.toTimeString().slice(0, 5);
+    });
+    for (const panel of [immediate, sale, coverage]) {
+      await panel.getByText(`沿用 ${stamp} 官方快照 · 更新延迟 26 分钟`, { exact: true }).waitFor();
+    }
+    await immediate.getByText('$51,175.00', { exact: true }).waitFor();
+    await immediate.getByText('+$52,080.10', { exact: true }).waitFor();
+    await sale.getByText('净收益测算').waitFor();
+    await sale.locator('svg').waitFor();
+    await coverage.locator('dl').waitFor();
+    await coverage.getByRole('button', { name: '展开动态曲线与假设' }).click();
+    await coverage.getByText(/曲线仅显示历史采样/).waitFor();
+    for (const size of [viewport, mobile]) {
+      await page.setViewportSize(size);
+      await assertCleanLayout(page, '官方延迟 ' + size.width);
+      if (process.env.CAP_YT_SCREENSHOT_DIR) {
+        await page.setViewportSize({ width: size.width, height: 1400 });
+        for (const [name, panel] of [['now', immediate], ['sale', sale], ['coverage', coverage]]) {
+          await panel.evaluate(el => el.scrollIntoView({ block: 'center' }));
+          await panel.screenshot({ caret: 'initial', path: `${process.env.CAP_YT_SCREENSHOT_DIR}/lag-${name}-${size.width}.png` });
+        }
+        await page.setViewportSize(size);
+      }
+    }
+    await refreshWith('live');
+    await immediate.getByText(/更新延迟/).waitFor({ state: 'detached' });
+    await sale.locator('svg').waitFor();
+    await coverage.locator('dl').waitFor();
+    assert.equal(await page.getByText(/更新延迟|曲线仅显示历史采样/).count(), 0);
+    assert.deepEqual(consoleErrors.filter(s => !s.includes('404')), []);
+  });
+
   test('退出评估按空单刷新，展开后才加载曲线，缺价与旧持仓撤下判断', async t => {
     const initialClock = Date.UTC(2026, 11, 22, 6);
     const { page, consoleErrors, getHistoryPollCount, refreshWith, advanceServerAndPoll } =

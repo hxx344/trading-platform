@@ -2,8 +2,8 @@ import type { CapYtSnapshotView } from '../../../src/cap-yt/model.ts';
 import { currentSale } from './cap-yt-sale.ts';
 import { fmtCapQty, fmtDateTime, fmtIsoShort, fmtPct, fmtPriceUsd, fmtSignedUsd, fmtUsd } from './cap-yt-form.ts';
 
-export function CapYtSettlementPanel({ data, ready, now, salePct }: {
-  data: CapYtSnapshotView; ready: boolean; now: number; salePct: string;
+export function CapYtSettlementPanel({ data, ready, now, salePct, delayNote }: {
+  data: CapYtSnapshotView; ready: boolean; now: number; salePct: string; delayNote: string | null;
 }) {
   const { campaign, hedge, wallets, storage } = data;
   const s = ready ? data.settlement : null;
@@ -39,6 +39,7 @@ export function CapYtSettlementPanel({ data, ready, now, salePct }: {
       <div className="capyt-head-title-row">
         <h2>现在卖出 YT</h2>
         <span className="capyt-badge info">估算</span>
+        {estimate && delayNote ? <span className="capyt-meta capyt-warn-text">{delayNote}</span> : null}
       </div>
       <button type="button" className="button secondary xs" onClick={() => {
         const table = document.getElementById('capyt-wallets');

@@ -685,9 +685,9 @@ test('createCapYtFeed：L089 并发写不被在途轮询覆盖、10 秒刷新冷
 
 test('整点切换仅复查错期钱包，零仓也须核清，不能在持续错期、总量冲突或复查失败时拼接预测', async () => {
   await withTempDir('tp-cap-yt-hour-', async dir => {
-    const clock = CAP_YT_CAMPAIGN.startMs + 3_660_000;
+    let clock = CAP_YT_CAMPAIGN.startMs + 3_660_000;
     const epoch = clock - 60_000;
-    const asOf = new Date(epoch).toISOString();
+    let asOf = new Date(epoch).toISOString();
     const previous = new Date(epoch - 3_600_000).toISOString();
     let mode = 'recover';
     const reads: string[] = [];
@@ -731,6 +731,7 @@ test('整点切换仅复查错期钱包，零仓也须核清，不能在持续�
         { id: W1_ID, name: '主力钱包', label: '1a2b', address: W1_ADDR, unreadable: false },
         { id: W2_ID, name: '空钱包', label: '3c4d', address: W2_ADDR, unreadable: false },
       ] }),
+      readAssetPositions: async () => ({ schemaVersion: 1, generatedAt: new Date(clock).toISOString(), exchanges: [] }),
     });
     try {
       feed.saveCostBasis(W1_ID, 40_000);
@@ -767,6 +768,23 @@ test('整点切换仅复查错期钱包，零仓也须核清，不能在持续�
         assert.equal(pending.settlement?.netCostUsd, null);
         assert.equal(JSON.stringify(pending).includes(W1_ADDR), false);
       }
+      // 全网与账户同一整点，但迟了 26 分钟。保留测算，不污染退出历史和未来的变幅参考。
+      mode = 'recover';
+      const history = async () => (await feed.history('7d')).exitSamples?.map(p => p.at);
+      const original = await history();
+      assert.deepEqual(original, [clock]);
+      clock = epoch + 86 * 60_000;
+      const delayed = await feed.pollOnce();
+      assert.notEqual(typeof capYtExitWindow(delayed), 'string');
+      assert.equal(delayed.settlement?.confirmedCap, first.settlement?.confirmedCap);
+      assert.ok(delayed.position.accruedCap > first.position.accruedCap);
+      assert.deepEqual(await history(), original);
+      mode = 'old';
+      assert.equal((await feed.pollOnce()).settlement, null, '延迟时仍拒绝零仓钱包错期');
+      mode = 'recover';
+      asOf = new Date(epoch + 3_600_000).toISOString();
+      await feed.pollOnce();
+      assert.deepEqual(await history(), [first.generatedAt, clock]);
     } finally { feed.close(); }
   });
 });

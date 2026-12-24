@@ -20,7 +20,7 @@ import {
   type CapDumpUpbitMarketInput,
 } from './dump-model.ts';
 import { sanitizeCapTransferLogs } from './dump-registry.ts';
-import { capYtExitWindow } from './exit.ts';
+import { capYtExitWindow, exitAllocationTiming } from './exit.ts';
 import {
   buildCapYtSnapshot,
   CAP_YT_FUNDING_MAX_AGE_MS,
@@ -912,7 +912,10 @@ export function createCapYtFeed(options: CapYtFeedOptions = {}): CapYtFeed {
         myAccruedCap: walletAccrualOk ? cachedSnapshot.position.accruedCap : null,
       });
       const exit = capYtExitWindow(cachedSnapshot);
-      if (typeof exit !== 'string') store.recordExitSample(exit.sample);
+      // 退出历史也用于逐日卖出的近期变幅，超过宽限的估算不能成为后续参考点。
+      if (typeof exit !== 'string' && exitAllocationTiming(cachedSnapshot)?.canSample) {
+        store.recordExitSample(exit.sample);
+      }
     }
 
     return cachedSnapshot;

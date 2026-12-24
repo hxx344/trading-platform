@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { capYtExitWindow, evaluateCapYtExit, EXIT_BUCKET_MS } from '../../src/cap-yt/exit.ts';
+import { capYtExitWindow, evaluateCapYtExit, exitAllocationTiming, EXIT_BUCKET_MS } from '../../src/cap-yt/exit.ts';
 import { buildExitPlot } from '../src/cap-yt/cap-yt-exit-plot.ts';
 import { currentSale, defaultSaleInputs, projectSale } from '../src/cap-yt/cap-yt-sale.ts';
 import { buildCapYtSnapshot, CAP_YT_CASH_MAX_AGE_MS } from '../../src/cap-yt/model.ts';
@@ -246,10 +246,33 @@ test('K 跟随价格、全网规模和释放速率；临到期截断，负净衰
   assert.match(capYtExitWindow(s, s.campaign.maturityAt), /到期/);
 });
 
-test('退出条件失效撤下评估，含过期小时、持仓 TTL、折算量和不完整钱包', () => {
+test('官方晚发只从应更新的整点算延迟，逐日卖出与覆盖率继续按现价测算', () => {
+  const s = portfolio();
+  const minute = 60_000;
+  const reference = project(s);
+  s.campaign.asOf = new Date(now - 60 * minute).toISOString();
+  assert.equal(exitAllocationTiming(s).delayMs, 0);
+  assert.equal(exitAllocationTiming(s, now + minute).delayMs, minute);
+  assert.equal(exitAllocationTiming(s, now + s.staleAfterMs).canSample, true);
+  assert.equal(exitAllocationTiming(s, now + s.staleAfterMs + 1).canSample, false);
+  for (const age of [86 * minute, day + 86 * minute]) {
+    s.campaign.asOf = new Date(now - age).toISOString();
+    assert.deepEqual(exitAllocationTiming(s), { asOf: now - age, delayMs: age - 60 * minute, canSample: false });
+    assert.deepEqual(project(s).today, reference.today);
+    assert.equal(capYtExitWindow(s).rewards, 60);
+  }
+  s.market.ytPriceUsd *= 2;
+  close(project(s).today.proceeds, reference.today.proceeds * 2);
+  s.sources.cap.at = now - s.staleAfterMs - 1;
+  assert.match(capYtExitWindow(s), /快照暂不可用/);
+});
+
+test('退出条件失效撤下评估，含无效快照、持仓 TTL、折算量和不完整钱包', () => {
   assert.equal(typeof capYtExitWindow(snapshot(), now + 90_000), 'string');
   for (const mutate of [
-    s => { s.campaign.asOf = new Date(now - 4_000_000).toISOString(); },
+    s => { s.campaign.asOf = null; },
+    s => { s.campaign.asOf = new Date(now + 1).toISOString(); },
+    s => { s.campaign.asOf = new Date(s.campaign.startAt - 1).toISOString(); },
     s => { s.hedge.positions = [{ markDependentQty: true }]; },
     s => { s.storage.degraded = true; },
     s => { s.market.underlyingApyPct = null; },
@@ -320,13 +343,12 @@ test('现在卖出只用官方已分配量与配对入场金额，扣全额剩�
   s.sources.price.ok = false;
   s.exitMarket.impliedApyPct = s.exitMarket.underlyingApyPct = s.exitMarket.capPriceUsd = null;
   assert.deepEqual(calc(), v);
-  const asOf = s.campaign.asOf;
-  s.campaign.asOf = new Date(now - 3_600_000 - s.staleAfterMs).toISOString();
-  assert.deepEqual(calc(), v, '官方整点快照仍在有效期边界');
-  assert.equal(calc('0', now + 1), '等待最新一小时的活动快照');
+  for (const invalid of [null, 'bad', new Date(now + 1).toISOString(), new Date(s.campaign.startAt - 1).toISOString()]) {
+    s.campaign.asOf = invalid;
+    assert.match(calc('0', now + 2), /快照暂不可用/);
+  }
   s.campaign.asOf = new Date(now - 7_200_000).toISOString();
-  assert.equal(calc(), '等待最新一小时的活动快照', '本轮请求成功不代表官方分配仍有效');
-  s.campaign.asOf = asOf;
+  assert.deepEqual(calc(), v, '晚发时沿用已确认分配量，不把外推奖励计入现在卖出');
   for (const key of ['rpc', 'pendle', 'asset', 'cap']) {
     s.sources[key].ok = false;
     assert.equal(typeof calc(), 'string');

@@ -1,5 +1,5 @@
 import { useMemo, useState } from 'react';
-import { capYtExitWindow, evaluateCapYtExit, type ExitAssumptions } from '../../../src/cap-yt/exit.ts';
+import { capYtExitWindow, evaluateCapYtExit, exitAllocationTiming, type ExitAssumptions } from '../../../src/cap-yt/exit.ts';
 import type { CapYtExitSample, CapYtHistoryView, CapYtSnapshotView } from '../../../src/cap-yt/model.ts';
 import { SvgPlot, type PlotLayer } from '../svg-plot.tsx';
 import { useLiveResource } from '../use-live-resource.ts';
@@ -17,6 +17,14 @@ const layers: readonly PlotLayer[] = [
   { kind: 'line', key: 'existingK', color: 'var(--warning)', width: 1.7, active: true, dash: '5 4', dots: 0.5 },
 ];
 const multiple = (v: number | null) => v === null ? '—' : fmtCapQty(v, 3) + '×';
+
+function allocationNote(timing: ReturnType<typeof exitAllocationTiming>) {
+  if (!timing?.delayMs) return null;
+  const minutes = Math.floor(timing.delayMs / 60_000);
+  const delay = minutes < 1 ? '不足 1 分钟' : minutes < 60 ? `${minutes} 分钟`
+    : `${Math.floor(minutes / 60)} 小时 ${minutes % 60} 分钟`;
+  return `沿用 ${fmtDateTime(timing.asOf)} 官方快照 · 更新延迟 ${delay}`;
+}
 
 function ExitCurve({ current, params, end, onExpired }: {
   current: CapYtExitSample | null; params: ExitAssumptions; end: number; onExpired: () => void;
@@ -63,7 +71,7 @@ function ExitCurve({ current, params, end, onExpired }: {
     /></div> : <p className="capyt-note">{hist.status === 'loading' ? '正在加载覆盖率…' : '暂无有效覆盖率采样'}</p>}
     <p className="capyt-note">
       {crossing ? `补空情景最近于 ${fmtDateTime(crossing.at)} ${crossing.above ? '回到 1× 及以上' : '跌破 1×'}。` : ''}
-      {current ? '' : '当前评估暂停，仅显示历史。'}升级后每 5 分钟保留一次有效快照，按当时的仓位、价格、规模与 APY 结合下方假设重算。缺失时断线。
+      {current ? '' : '曲线仅显示历史采样。'}每 5 分钟保留一次有效快照，按当时的仓位、价格、规模与 APY 结合下方假设重算。缺失时断线。
     </p>
   </>;
 }
@@ -85,7 +93,9 @@ export function CapYtExitPanel({ data, ready, now, onExpired }: {
   // 同一份快照的数值固定，只有来源有效性会随逐秒时钟改变。
   const assessment = useMemo(() => checked, [data, reason]);
   const w = typeof assessment === 'string' ? null : assessment;
-  const current = w?.sample ?? null;
+  const allocation = exitAllocationTiming(data, now);
+  const delayNote = allocationNote(allocation);
+  const current = allocation?.canSample && w ? w.sample : null;
   const result = w && params ? evaluateCapYtExit(w, params) : null;
   const end = data.generatedAt;
   const timing = w && w.days < 1 ? '持有至到期' : '再持有 24 小时';
@@ -95,13 +105,14 @@ export function CapYtExitPanel({ data, ready, now, onExpired }: {
     : result.scenarioDelta >= 0 ? '补空情景可覆盖净衰减'
     : result.extraNeeded === null ? '全额套保仍不足，关注退出' : '当前情景未覆盖净衰减';
   return <>
-  <CapYtSettlementPanel data={data} now={now} ready={ready} salePct={sale.salePct} />
-  <CapYtSalePanel data={data} assessment={assessment} input={sale} setInput={setSale} />
+  <CapYtSettlementPanel data={data} now={now} ready={ready} salePct={sale.salePct} delayNote={delayNote} />
+  <CapYtSalePanel data={data} assessment={assessment} input={sale} setInput={setSale} delayNote={delayNote} />
   <section className="panel capyt-panel" aria-label="YT 退出评估">
     <div className="section-head">
       <div className="capyt-head-title-row">
         <h2>24 小时套保覆盖率</h2>
         <span className={'capyt-badge ' + (!result ? 'info' : result.scenarioDelta >= 0 ? 'ok' : 'warn')}>{title}</span>
+        {result && delayNote ? <span className="capyt-meta capyt-warn-text">{delayNote}</span> : null}
       </div>
       <button className="button secondary xs" type="button" aria-expanded={open} onClick={() => setOpen(v => !v)}>
         {open ? '收起曲线与假设' : '展开动态曲线与假设'}

@@ -66,9 +66,9 @@ function SalePlot({ result: r }: { result: Projection }) {
   </>;
 }
 
-export const CapYtSalePanel = memo(function CapYtSalePanel({ data, assessment, input, setInput }: {
+export const CapYtSalePanel = memo(function CapYtSalePanel({ data, assessment, input, setInput, delayNote }: {
   input: SaleInputs; setInput: (input: SaleInputs) => void;
-  data: CapYtSnapshotView; assessment: ReturnType<typeof capYtExitWindow> | string;
+  data: CapYtSnapshotView; assessment: ReturnType<typeof capYtExitWindow> | string; delayNote: string | null;
 }) {
   const [detail, setDetail] = useState(false);
   const result = useMemo(() => typeof assessment === 'string' ? assessment : projectSale(data, assessment, input),
@@ -89,6 +89,7 @@ export const CapYtSalePanel = memo(function CapYtSalePanel({ data, assessment, i
       <div className="capyt-head-title-row">
         <h2>逐日卖出 YT</h2>
         <span className="capyt-badge info">{!r ? '暂停测算' : r.missing.length ? '仅比较差额' : '净收益测算'}</span>
+        {r && delayNote ? <span className="capyt-meta capyt-warn-text">{delayNote}</span> : null}
       </div>
       <div className="capyt-seg" role="group" aria-label="CAP 与全网 YT 路径">
         {modes.map(([id, name]) => <button className={'capyt-seg-btn' + (input.mode === id ? ' active' : '')}

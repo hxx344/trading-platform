@@ -1,12 +1,14 @@
-import { capYtFreshAt, capYtSourcesAt, computeYtExpectedCashYieldUsd, type CapYtExitSample, type CapYtSnapshotView } from './model.ts';
+import { capYtSourcesAt, computeYtExpectedCashYieldUsd, type CapYtExitSample, type CapYtSnapshotView } from './model.ts';
 
 const DAY = 86_400_000;
 export const EXIT_BUCKET_MS = 300_000;
 
-// A fresh HTTP response can still contain an old hourly allocation.
-export function exitAllocationFresh(data: CapYtSnapshotView, now: number) {
-  return data.generatedAt >= data.campaign.startAt
-    && capYtFreshAt(Date.parse(data.campaign.asOf ?? ''), now, 3_600_000 + data.staleAfterMs);
+// 本轮仍须成功核对全网与钱包。官方晚发只影响估算标注和历史采样，不延长任何来源的有效期。
+export function exitAllocationTiming(data: CapYtSnapshotView, now = data.generatedAt) {
+  const asOf = Date.parse(data.campaign.asOf ?? '');
+  if (!(asOf >= data.campaign.startAt && asOf <= data.generatedAt && data.generatedAt <= now)) return null;
+  const delayMs = Math.max(0, now - asOf - 3_600_000);
+  return { asOf, delayMs, canSample: delayMs <= data.staleAfterMs };
 }
 
 /** 只看从这一刻起持有带来的变化。两条路径相同的已分配奖励、旧空单浮盈不重复入账。 */
@@ -16,9 +18,7 @@ export function capYtExitWindow(data: CapYtSnapshotView, now = data.generatedAt)
   const at = data.generatedAt;
   const sources = capYtSourcesAt(data.sources, now, data.staleAfterMs);
   if (now >= c.maturityAt) return 'YT 已到期，停止计算新增收益';
-  if (!sources.cap.ok || !exitAllocationFresh(data, now)) {
-    return '等待最新一小时的活动快照';
-  }
+  if (!sources.cap.ok || !exitAllocationTiming(data, now)) return 'Cap 活动快照暂不可用';
   if (data.storage.degraded || !sources.positions.ok || data.assetStatus.positionsError
     || !['ok', 'unconfigured'].includes(data.assetStatus.positionsStatus)
     || hedge.positions.some(h => h.markDependentQty) || settlement?.matchedCap === null) {

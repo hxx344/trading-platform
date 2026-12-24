@@ -103,8 +103,8 @@ export const CapYtSalePanel = memo(function CapYtSalePanel({ data, assessment, i
       {field('salePct', 'YT 卖出手续费与滑点（%）')}
       <div className="capyt-form-actions"><button type="button" className="button secondary xs" onClick={() => setInput(defaultSaleInputs)}>恢复默认情景</button></div>
     </div> : null}
-    {typeof stress === 'string' ? <p className="capyt-note err">{stress}</p> : <>
-      <CapYtSaleStress result={stress}/>
+    <CapYtSaleStress result={stress}/>
+    {typeof stress !== 'string' &&
       <p className="capyt-note">
         {data.assetStatus.positionsStatus === 'unconfigured' ? '仅计手动记录。' : ''}
         现有空单 {fmtCapQty(data.hedge.totalHedgedCap)} CAP
@@ -113,7 +113,7 @@ export const CapYtSalePanel = memo(function CapYtSalePanel({ data, assessment, i
         空单年净成本 {fmtPct(stress.path.carry * 100)}，YT 卖出损耗 {fmtPct(stress.path.sale * 100)}。
         假设已累计奖励保留至活动结束领取，退出时按当日价格估值并模拟平空，未计基差及领取前价格变动。
       </p>
-    </>}
+    }
     <div className="capyt-chart-head">
       <span className="capyt-note">隐含 APY {fmtPct(data.market.impliedApyPct)} · 底层 APY {fmtPct(data.market.underlyingApyPct)} · 本次测算固定</span>
       <button className="button secondary xs" type="button" aria-expanded={curve} onClick={() => setCurve(!curve)}>

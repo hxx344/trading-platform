@@ -423,6 +423,15 @@ describe('cap-yt browser', { concurrency: 2 }, () => {
         await sale.getByRole('button', { name: '跌 60%' }).click();
         await grid.getByRole('columnheader', { name: /CAP 跌 60%/ }).waitFor();
         assert.notEqual(await selected.innerText(), previous);
+        const fees = sale.getByRole('button', { name: '套保与费用假设' });
+        await fees.click();
+        const carry = sale.getByLabel('空单年净成本');
+        await carry.fill('');
+        assert.equal(await grid.count(), 0);
+        await carry.fill('0');
+        await grid.waitFor();
+        assert.equal(await sale.getByRole('button', { name: '跌 60%' }).getAttribute('aria-pressed'), 'true');
+        await fees.click();
       }
       if (process.env.CAP_YT_SCREENSHOT_DIR) {
         await page.setViewportSize({ width: size.width, height: 1400 });
@@ -436,6 +445,7 @@ describe('cap-yt browser', { concurrency: 2 }, () => {
     await refreshWith('live');
     await immediate.getByText(/更新延迟/).waitFor({ state: 'detached' });
     await grid.waitFor();
+    await grid.getByRole('columnheader', { name: /CAP 跌 60%/ }).waitFor();
     await sale.getByRole('button', { name: '展开逐日卖出情景' }).click();
     await sale.locator('svg').waitFor();
     await coverage.locator('dl').waitFor();

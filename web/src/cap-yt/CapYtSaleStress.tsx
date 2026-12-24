@@ -16,9 +16,10 @@ function boundaryText({ boundary, values }: Row) {
   return values[0]! > 0 ? '持有占优' : '现卖占优';
 }
 
-export function CapYtSaleStress({ result }: { result: Stress }) {
-  const { rows, price, total, crossings, base, limit, expansion } = result;
+export function CapYtSaleStress({ result }: { result: Stress | string }) {
   const [selected, select] = useState<number>(20);
+  if (typeof result === 'string') return <p className="capyt-note err">{result}</p>;
+  const { rows, price, total, crossings, base, limit, expansion } = result;
   const current = rows[0]!, { boundary } = current;
   const first = crossings[0];
   return <>

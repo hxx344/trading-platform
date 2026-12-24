@@ -145,6 +145,21 @@ for (const [kind, reason] of [
   });
 }
 
+test('原批次中另一币种待核不能覆盖较低的 USDT 额度', async t => {
+  const f = await exchange(t);
+  f.hooks.onPlaceSend = o => {
+    if (o.time_in_force === 'IOC') {
+      f.push('asset', { ...f.asset(), available_balance: '1' });
+      f.push('asset', usdcCash);
+    }
+  };
+  await enterAutoRepair(f);
+  f.flags.initial = '20';
+  f.hooks.restAssets = poolRows;
+  await f.service.tick();
+  assert.match(assertNoRepair(f).message, /可用保证金不足|available_balance/);
+});
+
 for (const kind of ['low', 'conflict'] as const) {
   test('普通 Maker 原批次结束时仍未核实的资产推送阻止下一轮补齐 ' + kind, async t => {
     const f = await exchange(t);

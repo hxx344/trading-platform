@@ -1863,7 +1863,12 @@ export function makerState(link: MakerLink, book: Book, initialBase: Account, si
         // The active push consumer is about to detach. Carry its vetoes and
         // short-lived USDT ceiling into the next automatic repair read.
         if (assetNotice) link.idleAssetIssue ??= assetNotice;
-        if (new D(currentBase.available).lt(base.available)) limitIdleBalance(link, currentBase.available, Date.now());
+        // restrict 在其他币种待核或杠杆受限时会提前返回，不能据此丢弃同批更低的余额。
+        let ceiling = D.min(currentBase.available, readLimit ?? currentBase.available);
+        for (const [at, entry] of limits.get('available')?.values ?? []) {
+          if (recent(at)) ceiling = D.min(ceiling, entry.value);
+        }
+        if (ceiling.lt(base.available)) limitIdleBalance(link, ceiling.toFixed(), Date.now());
       }
       const cleanIdle = !streamDisabled && !fault && !protocolVeto && !external &&
         !changedPosition && !terminalDispute && !blockedByRead && !uncertainOrigin;

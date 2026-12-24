@@ -4048,6 +4048,22 @@ export function createBitgetKoruEngine(options: BitgetKoruEngineOptions): Bitget
     return receipt;
   }
 
+  function overview() {
+    const positions = store.listAccountPositions();
+    const attention = new Set(isolatedOkxUids);
+    for (const p of positions) {
+      if (p.status === 'attention' || (p.reductionPending && !activeJob)) attention.add(cacheKey(p.venue, p.uid));
+    }
+    return {
+      // 包括持锁复核、受理前等待、执行以及人工核单中的任务。历史 attention 以仍未解除的账户状态为准。
+      busy: Boolean(mutationPending || activeJobId || activeRunPromise || store.hasRunningJob()),
+      pendingOrders: store.listUnresolvedOrders().length,
+      attention: attention.size,
+      ownedAccounts: positions.filter(hasAnyOwnedQty).length,
+      blocked: memoryLedgerBlocked,
+    };
+  }
+
   function l205Claims(): BitgetKoruL205Claim[] {
     const claims: BitgetKoruL205Claim[] = [];
     const recs = store.listPoolAccounts();
@@ -4134,6 +4150,7 @@ export function createBitgetKoruEngine(options: BitgetKoruEngineOptions): Bitget
 
   return {
     stateView,
+    overview,
     refreshMarket,
     tickAuto,
     saveConfig,

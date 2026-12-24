@@ -150,7 +150,7 @@ export function KillSwitchDialog({ open, onClose, onCompleted, onExpired }: Kill
           <div className="ks-warning-box" id="ks-dialog-desc">
             <strong>高危资金控制操作：将并发向全平台全部已启用策略下发急停指令</strong>
             <ul>
-              <li>立即暂停原油/海力士/原生跨所自动规则、除息套利、期权自动开仓、Apyx 循环贷、MEV 与 DEX 价差策略。</li>
+              <li>立即暂停原油/海力士/原生跨所自动规则、除息套利和 Bitget 四腿续批、期权自动开仓、Apyx 循环贷、MEV 与 DEX 价差策略。</li>
               <li>立即撤销双腿在途任务、Apyx CoW 买单、CrossEx RPI 挂单与期权活动任务/RFQ。</li>
               <li>不会自动市价强平既有对冲持仓；如任一模块失败或超时将如实标红，绝不谎报全部停止，并立即发送 P0 告警。</li>
             </ul>

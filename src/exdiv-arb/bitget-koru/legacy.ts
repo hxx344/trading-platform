@@ -8,7 +8,7 @@ import { isZero } from '../../decimal.ts';
 const OLD_DB = 'exdiv-okx-koru.sqlite';
 
 function blocked(reason: string): string {
-  return `旧版 OKX 1:3（${OLD_DB}）${reason}，暂停四腿 OKX 增险。请先核清新模块持仓与在途任务，停服备份后用 v0.367.0 按原号核单、核清 EWY/KORU 持仓和挂单，必要时人工交接后再升级。`;
+  return `旧版 OKX 1:3（${OLD_DB}）${reason}，暂停四腿 OKX 增险。保留旧库与占用，按原号核实接受窗口、权威终态、累计成交及成交后实仓。禁止用旧版交接、空挂单或滞后实仓解除隔离。`;
 }
 
 function positionClear(record: {
@@ -43,12 +43,21 @@ function inspect(db: DatabaseSync): string | null {
       }
     }
   }
-  // v0.367.0 的人工交接只结清原委托与账户账本，已终结的 attention 作业保留为历史记录。
+  // 历史 attention 的账户现场与原单分开核对。旧版交接可能改写终态，修复可能下修已记成交。
   if (db.prepare(`SELECT 1 FROM jobs WHERE status IS NULL OR status IS NOT json_extract(json, '$.status')
     OR status NOT IN ('completed','stopped','failed','attention') LIMIT 1`).get()) return blocked('存在在途或状态不明的任务');
   if (db.prepare(`SELECT 1 FROM orders WHERE status IS NULL OR status IS NOT json_extract(json, '$.status')
     OR status NOT IN ('filled','canceled','expired','rejected','not_sent','not_created') LIMIT 1`).get()) {
     return blocked('存在未决或状态不明的委托');
+  }
+  // 旧库无法证明双读时已过接受窗口，或平仓数量包含修复的全部成交。即使后来回到 flat 也不自动放行。
+  if (db.prepare(`SELECT 1 FROM orders WHERE json_extract(json, '$.errorMessage') LIKE '%人工双读交接结清%'
+    OR json_extract(json,'$.role') IN ('rh','rr')
+    OR (json_extract(json,'$.status') IN ('not_sent','not_created') AND
+        (CAST(json_extract(json,'$.filledSz') AS REAL) <> 0 OR CAST(json_extract(json,'$.bookedFilledSz') AS REAL) <> 0))
+    LIMIT 1`).get() || db.prepare(`SELECT 1 FROM jobs WHERE json_extract(json,'$.action') IS NULL
+      OR json_extract(json,'$.action') NOT IN ('open','close','rebalance','reconcile') LIMIT 1`).get()) {
+    return blocked('存在历史交接、修复或归属不明的订单，须人工核清');
   }
   return null;
 }

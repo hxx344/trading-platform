@@ -599,6 +599,9 @@ export function assembleDomainRuntimes(input: DomainAssemblyInput) {
     crossEx: () => crossEx,
     perpetualQuotes: () => monitor?.perpetual?.liveQuotes() ?? [],
     exdivArb: exdivArb ? { degradedReason: () => exdivArb.degradedReason, engine: exdivArb.engine } : null,
+    fourLeg: exdivArb ? {
+      engine: exdivArb.bitgetKoru, degraded: () => exdivArb.bitgetKoruDegradedReason !== null,
+    } : null,
     options: options ? { running: () => Boolean(options.running()), views: options.views } : null,
     mev: {
       state: () => mev.views.state(),

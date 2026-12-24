@@ -159,6 +159,7 @@ export interface BitgetKoruStore {
   getJob(id: string): BitgetKoruJob | null;
   listJobs(limit?: number): BitgetKoruJob[];
   listActiveJobs(): BitgetKoruJob[];
+  hasRunningJob(): boolean;
   persistOrderIntent(
     job: BitgetKoruJob,
     order: BitgetKoruOrderRecord,
@@ -750,6 +751,7 @@ export function openBitgetKoruStore(
       getJob,
       listJobs,
       listActiveJobs,
+      hasRunningJob: () => Boolean(db.prepare("SELECT 1 FROM jobs WHERE status = 'running' LIMIT 1").get()),
       persistOrderIntent,
       recordOrderProgress,
       getOrder,

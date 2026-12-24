@@ -206,6 +206,7 @@ export interface GlobalRiskCollectors {
   crossExState?: () => unknown;
   crossExAccount?: () => Account | null;
   perpetualQuotes?: () => readonly PerpetualQuote[];
+  fourLeg?: () => import('../exdiv-arb/bitget-koru/types.ts').FourLegOverview | null;
   exdivArb?: {
     state(): unknown;
     degradedReason?: () => string | null;
@@ -1531,6 +1532,23 @@ export async function collectGlobalRiskOverview(
       pendingCount: pendingJobs,
       summary: err ? `降级：${cleanText(err, 100)}` : `自动规则 ${enabledAuto}${rebEnabled ? ' + KORU调仓' : ''} · 持仓 ${activePos.length} · 待核 ${attentionCount}`,
       canKillSwitch: true,
+    });
+  }
+
+  if (collectors.fourLeg) {
+    const status = safeSync(collectors.fourLeg);
+    const unavailable = !status || status.blocked;
+    const attentionCount = status?.attention ?? 0;
+    const pendingCount = (status?.busy ? 1 : 0) + (status?.pendingOrders ?? 0);
+    const activeCount = status?.ownedAccounts ?? 0;
+    const state: StrategyRunState = unavailable ? 'error' : attentionCount || (!status.busy && pendingCount)
+      ? 'attention' : pendingCount || activeCount ? 'running' : 'idle';
+    strategies.push({
+      key: 'exdiv-bitget-koru', label: 'Bitget 除息四腿', href: '#/exdiv-arb/bitget-koru', enabled: true,
+      activeCount, attentionCount, pendingCount, state, canKillSwitch: true,
+      level: unavailable || state === 'attention' ? 'danger' : pendingCount ? 'warn' : 'normal',
+      summary: unavailable ? '四腿账本不可用或已锁停，请核对原单'
+        : `持仓账户 ${activeCount} · 在途任务 ${status.busy ? 1 : 0} · 未决单 ${status.pendingOrders} · 待核账户 ${attentionCount}`,
     });
   }
 

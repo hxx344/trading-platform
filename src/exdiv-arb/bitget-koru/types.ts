@@ -809,7 +809,17 @@ export interface BitgetKoruEngineOptions {
   l234WindowMs?: number;
 }
 
+/** 本地账本摘要，不读取凭据、计算预览或查询远端。 */
+export interface FourLegOverview {
+  busy: boolean;
+  pendingOrders: number;
+  attention: number;
+  ownedAccounts: number;
+  blocked: boolean;
+}
+
 export interface BitgetKoruEngine {
+  overview(): FourLegOverview;
   stateView(): BitgetKoruStateView;
   refreshMarket(opts?: { force?: boolean; signal?: AbortSignal }): Promise<BitgetKoruStateView>;
   tickAuto(): Promise<void>;

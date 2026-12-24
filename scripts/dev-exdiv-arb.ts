@@ -690,6 +690,10 @@ function createDevBitgetKoruEngine(): BitgetKoruEngine {
   };
 
   return {
+    overview: () => {
+      const view = stateView();
+      return { busy: !!view.activeJob, pendingOrders: 0, attention: view.attentionAccounts.length, ownedAccounts: 0, blocked: view.ledgerBlocked };
+    },
     stateView: () => {
       logRoute('state');
       return stateView();

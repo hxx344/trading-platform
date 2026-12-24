@@ -118,6 +118,10 @@ export interface CockpitWiringInput {
       working: boolean;
     };
   } | undefined;
+  fourLeg?: {
+    engine: Pick<import('../exdiv-arb/bitget-koru/types.ts').BitgetKoruEngine, 'overview' | 'stopJob'> | undefined;
+    degraded(): boolean;
+  } | null;
   exdivArb?: {
     degradedReason(): string | null;
     engine?: {
@@ -635,6 +639,30 @@ function buildKillSwitchTargets(input: CockpitWiringInput): KillSwitchTarget[] {
     },
   });
 
+  // 独立任务与主除息规则使用不同的账本。即使尚无 activeJobId，也要推进 stopEpoch 拦下受理中的请求。
+  if (input.fourLeg) targets.push({
+    module: 'exdiv-bitget-koru',
+    label: 'Bitget 除息四腿',
+    enabled: () => true,
+    async execute(ctx): Promise<KillSwitchModuleOutcome> {
+      const { engine, degraded } = input.fourLeg!;
+      if (!engine) return { status: 'failed', message: '四腿引擎不可用，无法确认停止' };
+      const requestId = ctx.deriveUuid('stop');
+      const { job } = await engine.stopJob({ requestId }, { sessionId: ctx.sessionId, requestId });
+      const clean = await confirmStopCount(ctx.signal, () => {
+        if (degraded()) return 0;
+        const state = engine.overview();
+        if (state.busy) return null;
+        return state.busy === false && state.blocked === false && state.pendingOrders === 0 && state.attention === 0 ? 1 : 0;
+      });
+      if (clean !== 1 || (job && !['completed', 'stopped', 'failed'].includes(job.status))) {
+        return { status: 'unknown', message: '四腿已请求停止续批，任务、原单或账户仍待核，请到四腿页核对' };
+      }
+      return job ? { status: 'paused', pausedCount: 1, message: '四腿已停止续批，原单已结清，持仓请单独核对' }
+        : { status: 'idle', message: '四腿没有在途任务或待核委托' };
+    },
+  });
+
   // 9. Bybit 期权（关闭定时自动开仓 + 停止活动任务 + 撤销活动 RFQ）
   targets.push({
     module: 'options',
@@ -1070,6 +1098,7 @@ export function openCockpit(input: CockpitWiringInput): CockpitRuntime {
     crossExState: input.crossEx ? () => input.crossEx!()?.readonlyState() ?? null : undefined,
     crossExAccount: () => input.crossEx?.()?.latestAccount?.()?.account ?? null,
     perpetualQuotes: input.perpetualQuotes,
+    fourLeg: input.fourLeg ? () => input.fourLeg!.degraded() ? null : input.fourLeg!.engine?.overview() ?? null : undefined,
     exdivArb: input.exdivArb ? {
       state: () => (input.exdivArb!.engine?.overviewState ? input.exdivArb!.engine.overviewState() : input.exdivArb!.engine?.stateView({ readonly: true }) ?? null),
       degradedReason: () => input.exdivArb!.degradedReason(),

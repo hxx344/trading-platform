@@ -345,7 +345,7 @@ function seedLegacy(dir: string, version: 1 | 2, mutate = ''): void {
       CREATE TABLE ledger_state(id INTEGER PRIMARY KEY, json TEXT NOT NULL);
       CREATE TABLE jobs(status TEXT NOT NULL, json TEXT NOT NULL);
       CREATE TABLE orders(status TEXT NOT NULL, json TEXT NOT NULL);
-      INSERT INTO jobs VALUES ('attention', '{"status":"attention"}'), ('completed', '{"status":"completed","action":"handoff"}');
+      INSERT INTO jobs VALUES ('attention', '{"status":"attention","action":"open"}'), ('completed', '{"status":"completed","action":"reconcile"}');
       INSERT INTO orders VALUES ('canceled', '{"status":"canceled"}');
     `);
     const flat = { position: { status: 'flat', ewyQty: '0.00', koruQty: '0' }, settledOrderBarriers: {} };
@@ -376,6 +376,12 @@ test('旧 OKX 总账、分户账、锁停、委托和作业分别检查，核清
     [2, `UPDATE orders SET status = 'uncertain', json = '{"status":"uncertain"}'`, /未决/],
     [2, `UPDATE orders SET json = '{"status":"sending"}'`, /未决/],
     [2, `UPDATE ledger_state SET json = 'bad-json-90120088'`, /损坏/],
+    [2, `UPDATE jobs SET json = json_set(json, '$.action', 'handoff')`, /历史交接/],
+    [2, `UPDATE jobs SET json = json_set(json, '$.action', 'repair_reduce')`, /修复/],
+    [1, `UPDATE jobs SET json = json_set(json, '$.action', 'repair_hedge')`, /修复/],
+    [2, `UPDATE orders SET json = json_set(json, '$.errorMessage', 'L233 人工双读交接结清（flat_confirm）')`, /历史交接/],
+    [2, `UPDATE orders SET json = json_set(json, '$.role', 'rh', '$.bookedFilledSz', '3')`, /修复/],
+    [2, `UPDATE orders SET status='not_sent', json='{"status":"not_sent","filledSz":"0.1"}'`, /归属不明/],
     [2, 'DROP TABLE orders', /损坏/],
     [2, 'PRAGMA user_version = 99', /版本/],
   ] as const) {
@@ -434,7 +440,8 @@ test('旧 OKX 未决单跨模块保留 EWY/KORU 占用，新四腿引擎独立�
     assert.ok(mgr.bitgetKoru && mgr.engine);
     assert.equal(mgr.bitgetKoruDegradedReason, null);
     assert.equal(mgr.usesOilOkx(), true);
-    assert.ok(mgr.oilSwitchBlockers().some(reason => reason.includes('v0.367.0')));
+    assert.ok(mgr.oilSwitchBlockers().some(reason => reason.includes('原号核实接受窗口')));
+    assert.ok(mgr.oilSwitchBlockers().every(reason => !reason.includes('用 v0.367.0')));
     assert.ok(mgr.bitgetKoruL205Claims().some(c => c.venue === 'okx' && c.accountSource === 'native' && c.attention));
     for (const symbol of ['EWY-USDT-SWAP', 'KORUUSDT']) {
       const result = l205.arbiter.checkSymbolConflict('native-spread', 'okx', 'okx:mainnet:90120088', symbol);

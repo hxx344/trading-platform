@@ -5,6 +5,9 @@ import { syncBuiltinESMExports } from 'node:module';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
+import { randomUUID } from 'node:crypto';
+import { openCockpit } from '../src/service/cockpit-wiring.ts';
+import { KILL_SWITCH_CONFIRM_PHRASE } from '../src/service/kill-switch.ts';
 import { createBitgetKoruEngine } from '../src/exdiv-arb/bitget-koru/engine.ts';
 import { openBitgetKoruStore } from '../src/exdiv-arb/bitget-koru/store.ts';
 import { BITGET_KORU_DB_FILE, BitgetKoruError, EXDIV_BITGET_KORU_ACCOUNTS_FILE, KORU_SYMBOL } from '../src/exdiv-arb/bitget-koru/types.ts';
@@ -2329,4 +2332,75 @@ test('L039 持仓先失败，迟到的 UTA 第二页出现邻单异主时须收�
     store.close();
     rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test('全局急停覆盖四腿受理等待，主除息故障不影响停止，重放不重复请求', async () => {
+  let release!: () => void;
+  let enter!: () => void;
+  const waiting = new Promise<void>(resolve => { release = resolve; });
+  const entered = new Promise<void>(resolve => { enter = resolve; });
+  await withEngine(async (e, h, dir) => {
+    let stops = 0;
+    const cockpit = openCockpit({
+      dir, log() {}, exdivArb: { degradedReason: () => 'unavailable' },
+      fourLeg: { degraded: () => false, engine: {
+        overview: e.overview, stopJob: async (...args) => { stops++; return e.stopJob(...args); },
+      } },
+    });
+    try {
+      const opening = execWithPreview(e, 'open', { targetKoruUsd: 5000 }, { requestId: 'wait-all' });
+      await entered;
+      const summary = await cockpit.views.overview(new AbortController().signal);
+      assert.equal(summary.strategies.find(s => s.key === 'exdiv-bitget-koru')?.pendingCount, 1);
+      const request = { confirmPhrase: KILL_SWITCH_CONFIRM_PHRASE, requestId: randomUUID() };
+      const first = cockpit.views.killSwitch(request, 'offline');
+      await new Promise(resolve => setImmediate(resolve));
+      assert.equal(stops, 1);
+      release();
+      await assert.rejects(opening, /受理前已停止/);
+      const event = await first;
+      assert.equal(event.allConfirmedStopped, false);
+      assert.equal(event.modules.find(m => m.module === 'exdiv-bitget-koru')?.status, 'idle');
+      assert.equal((await cockpit.views.killSwitch(request, 'offline')).replayed, true);
+      assert.equal(stops, 1);
+      assert.equal(h.orders.length, 0);
+    } finally { release(); cockpit.close(); }
+  }, { reserveL205Quota: async () => { enter(); await waiting; return { blocked: false }; } });
+});
+
+test('只有四腿运行时总览显示在途，全局急停查撤 Maker，未决、待核、降级或超时不报成功', async () => {
+  await withEngine(async (e, h, dir) => {
+    let mode = 'normal';
+    const cockpit = openCockpit({
+      dir, log() {}, moduleTimeoutMs: 1500,
+      fourLeg: { degraded: () => mode === 'degraded', engine: {
+        stopJob: e.stopJob,
+        overview: () => ({
+          ...e.overview(), pendingOrders: mode === 'unresolved' ? 1 : 0, attention: mode === 'attention' ? 1 : 0,
+          blocked: mode === 'blocked', busy: mode === 'timeout' || e.overview().busy,
+        }),
+      } },
+    });
+    const stop = () => cockpit.views.killSwitch({ confirmPhrase: KILL_SWITCH_CONFIRM_PHRASE, requestId: randomUUID() }, 'offline');
+    try {
+      h.behavior.placeMode = () => ({ fillQty: '0', stayLive: true });
+      let stopping: ReturnType<typeof stop> | undefined;
+      h.behavior.onPlaceHook = () => {
+        if (h.placedRequests.length === 2) setTimeout(() => { stopping = stop(); }, 1);
+      };
+      const result = await execWithPreview(e, 'open', { targetKoruUsd: 10000 }, { requestId: 'active-four' });
+      assert.ok(stopping);
+      const event = await stopping;
+      assert.notEqual(result.job.status, 'completed');
+      assert.equal(h.orders.length, 2);
+      assert.ok(h.orders.every(o => o.status === 'canceled'));
+      assert.equal(event.allConfirmedStopped, true, JSON.stringify(event.modules));
+      assert.equal(event.modules.find(m => m.module === 'exdiv-bitget-koru')?.status, 'paused');
+      for (mode of ['unresolved', 'attention', 'blocked', 'degraded', 'timeout']) {
+        const failed = await stop();
+        assert.equal(failed.allConfirmedStopped, false, mode);
+        assert.equal(failed.modules.find(m => m.module === 'exdiv-bitget-koru')?.status, 'unknown', mode);
+      }
+    } finally { cockpit.close(); }
+  }, { chaseWaitMs: 250 });
 });

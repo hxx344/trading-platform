@@ -802,6 +802,37 @@ test('Bitget UTA 空仓复核须晚于已见实仓，异常时间重新校时后
   }
 });
 
+test('Bitget UTA 实仓请求中墙钟跳变，按单调经过时间隔离，等待资产不能提前解除', async () => {
+  for (const jump of [-60_000, 60_000]) {
+    const venue = new FakeBitget();
+    let elapsed = 0;
+    const connector = createBitgetConnector({ credentials: () => key({ uta: true }), fetchImpl: venue.fetch,
+      now: () => venue.clock, monotonic: () => elapsed });
+    const positions = () => connector.nativePositions!(binding(), send());
+    const advance = (ms: number) => { elapsed += ms; venue.clock += ms; };
+    venue.queue(utaPositionPath, () => {
+      venue.clock += jump;
+      venue.skew = -jump;
+      return json({ code: '00000', requestTime: START + 50, data: { list: [
+        { ...utaContract, marginCoin: 'USDT', holdMode: 'one_way_mode', marginMode: 'crossed', posSide: 'short', total: '0.2', markPrice: '3020' },
+      ] } });
+    });
+    assert.equal((await positions()).positions.length, 1);
+    const empty = (delay: number) => {
+      venue.queue(utaPositionPath, () => venue.ok({}));
+      venue.queue(utaAssetPath, () => { advance(delay); return venue.ok(flatAssets); });
+      return positions();
+    };
+    advance(10);
+    await assert.rejects(empty(0), kind('read-failed', /时间/));
+    assert.equal(venue.count('/api/v2/public/time'), 2);
+    advance(29_989);
+    await assert.rejects(empty(2), kind('read-failed', /时间/));
+    assert.equal(elapsed, 30_001);
+    assert.deepEqual((await empty(0)).positions, []);
+  }
+});
+
 test('Bitget UTA 执行快照、指定标的和 V2 经典账户仍拒绝缺失持仓列表', async () => {
   const { venue, connector } = utaSetup();
   venue.queue('/api/v3/account/settings', () => venue.ok(utaSettings));

@@ -357,7 +357,8 @@ export interface Account {
 }
 export interface Observation {
   identityConflict?: boolean;
-  autoVeto?: boolean;
+  /** Only set locally for a clean, same-ID Gate order report contradicting a full fill. */
+  makerReportConflict?: boolean;
   orderId?: string; at?: number; filled?: string; positive?: boolean; tradeId?: string; tradePrice?: string; conflict?: boolean;
 }
 export interface EvidenceWatch {

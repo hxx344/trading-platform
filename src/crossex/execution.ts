@@ -68,7 +68,8 @@ export function markRestart(book: Book, now: number, autoResume = true) {
   if (jobInFlight) {
     const valid = Number.isSafeInteger(job!.validUntil) && now < job!.validUntil && now >= job!.validUntil - 86_400_000;
     const interrupted = job!.autoResume?.checkingConflict;
-    const auto = autoResume && valid && !interrupted && !job!.stopRequested && canAutoResume(job!.plan) && (job!.status === 'running' || job!.autoResume?.until === job!.validUntil);
+    const auto = autoResume && valid && !interrupted && !job!.stopRequested && canAutoResume(job!.plan) &&
+      (job!.status === 'running' || job!.autoResume?.until === job!.validUntil);
     book.update(s => {
       if (auto) s.job!.autoResume = { attempts: 0, ...s.job!.autoResume, until: s.job!.validUntil, nextAt: now };
       else delete s.job!.autoResume;

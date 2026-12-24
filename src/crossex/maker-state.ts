@@ -759,6 +759,12 @@ export function makerState(link: MakerLink, book: Book, initialBase: Account, si
   // and hedge pushes are discarded on credit. Keep the veto across both.
   const terminals: Partial<Record<Slot, Order>> = {};
   let terminalDispute: Slot | undefined;
+  function reportConflict(slot: Slot, prior: Order, order: Order) {
+    const makerReportConflict = checkLate && slot === 'pending' && prior.status === 'FILLED' &&
+      prior.id === order.id && prior.text === order.text && prior.id === book.evidence.pendingId &&
+      cleanMakerReport(prior) && cleanMakerReport(order) && !['FAIL', 'REJECT'].includes(order.status);
+    watchEvidence(book, slot)?.record([{ conflict: true, makerReportConflict }]);
+  }
   link.checkTerminal = (slot, order) => {
     observeReport(order);
     if (!order.terminal) return;
@@ -775,7 +781,7 @@ export function makerState(link: MakerLink, book: Book, initialBase: Account, si
     terminals[slot] = order;
     if (prior?.terminal && (prior.status === 'FILLED' ||
         ['FAIL', 'REJECT'].includes(prior.status) || ['FAIL', 'REJECT'].includes(order.status)) && !sameTerminal(prior, order)) {
-      watchEvidence(book, slot)?.record([{ conflict: true }]);
+      reportConflict(slot, prior, order);
       throw conflict(order.venue + (prior.status === 'FILLED' ? ' 原单核对与已见满成回报冲突' : ' 原单核对与已见拒单回报冲突'));
     }
   };
@@ -1058,12 +1064,7 @@ export function makerState(link: MakerLink, book: Book, initialBase: Account, si
       // A contradiction to a settled hedge disputes the remaining batch,
       // including after process restart. Preserve the live maker's identity
       // so that a verified cancellation is still possible.
-      if (known) {
-        const watch = watchEvidence(book) ?? watchEvidence(book, 'ioc');
-        const group = watch && makerBatch(watch.intent.text, watch.intent.tif);
-        // Rechecking this maker cannot resolve contradictory trades or a different batch.
-        watch?.record([{ conflict: true, autoVeto: trade || !group || iocBatch(known.text) !== group.id }]);
-      }
+      if (known) (watchEvidence(book) ?? watchEvidence(book, 'ioc'))?.record([{ conflict: true }]);
       external ||= known ? known.venue + ' 已结清委托与后续' + (trade ? '成交' : '委托') + '推送冲突'
         : '专户收到无法归属的' + (trade ? '成交' : '委托') + '推送';
       throw new Error();
@@ -1081,7 +1082,7 @@ export function makerState(link: MakerLink, book: Book, initialBase: Account, si
     // Freshness gates positive evidence only. An authenticated contradiction
     // must survive fallback even when this push is too old to settle the order.
     if (prior?.terminal && order.terminal && !sameTerminal(prior, order)) {
-      watch.record([{ conflict: true }]);
+      reportConflict(slot, prior, order);
       throw new PushProblem(order.venue + ' 委托终态、累计成交量或均价冲突');
     }
     if (checkLate && slot === 'pending' && prior && order.id === prior.id && order.at < prior.at &&
@@ -1098,7 +1099,7 @@ export function makerState(link: MakerLink, book: Book, initialBase: Account, si
       if (!order.terminal) {
         if (order.at > prior.at || new D(order.filled).gt(prior.filled) ||
             (new D(order.filled).eq(prior.filled) && prior.average !== null && !sameDecimal(order.average, prior.average))) {
-          watch.record([{ conflict: true }]);
+          reportConflict(slot, prior, order);
           throw new PushProblem(order.venue + ' 终态后收到时间更新或成交不符的活单');
         }
         const ev = slot === 'pending' ? book.evidence : book.iocEvidence;
@@ -1445,6 +1446,11 @@ export function makerState(link: MakerLink, book: Book, initialBase: Account, si
     reports.clear();
   }
   function endOrder(settled?: Order) {
+    // A crash before the batch finishes gathering evidence leaves no recovery grant.
+    if (book.evidence.pendingMakerRecheck && !book.blocked && !changedPosition && !external &&
+        !executionVeto && !invalidIdentity && !uncertainOrigin && book.state.job?.pending?.text === currentMaker?.text) {
+      book.update(s => { s.pendingMakerRecheck!.positions = structuredClone(identities); });
+    }
     if (settled) {
       settledOrders.set(settled.id, settled);
       lastSettledAt = Math.max(lastSettledAt, settled.at);

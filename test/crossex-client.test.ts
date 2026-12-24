@@ -1488,17 +1488,21 @@ function rpiBook(evidence = emptyEvidence(), iocEvidence?: PendingEvidence) {
 test('已置冲突时再次收到反证，即使成交下限未变也必须阻断自动结清', () => {
   const book = rpiBook();
   const watch = watchEvidence(book)!;
-  watch.record([{ conflict: true }]);
+  watch.record([{ conflict: true, makerReportConflict: true }]);
   assert.equal(book.evidence.pendingConflict, true);
-  assert.equal(book.evidence.pendingAutoVeto, false);
+  assert.deepEqual(book.evidence.pendingMakerRecheck, {});
   book.state.job!.autoResume = { checkingConflict: true, attempts: 1, until: Date.now() + 10000 };
-  watch.record([{ conflict: true }]);
-  assert.equal(book.evidence.pendingAutoVeto, true);
+  watch.record([{ conflict: true, makerReportConflict: true }]);
+  assert.equal(book.evidence.pendingMakerRecheck, undefined);
+  const legacy = rpiBook({ ...emptyEvidence(), pendingConflict: true });
+  watchEvidence(legacy)!.record([{ orderId: '40', filled: '0.01' }, { conflict: true, makerReportConflict: true }]);
+  assert.equal(legacy.evidence.pendingMakerRecheck, undefined);
   const other = rpiBook();
   const seen = watchEvidence(other)!;
   seen.record([{ tradeId: '1', filled: '0.01', tradePrice: '10' }]);
   seen.record([{ tradeId: '1', filled: '0.01', tradePrice: '11' }]);
-  assert.equal(other.evidence.pendingAutoVeto, true);
+  assert.equal(other.evidence.pendingConflict, true);
+  assert.equal(other.evidence.pendingMakerRecheck, undefined);
 });
 
 test('RPI 页面先后于 ACK 或在 ACK 前结束，同号异原号、同原号异号都阻断', () => {

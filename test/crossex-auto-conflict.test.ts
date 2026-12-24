@@ -2,8 +2,9 @@ import assert from 'node:assert/strict';
 import { test, type TestContext } from 'node:test';
 import { exchange, type Sim } from './crossex-ws-fixture.ts';
 
-async function paired(t: TestContext, variant: 'first' | 'last' | 'split' = 'first') {
+async function paired(t: TestContext, variant: 'first' | 'last' | 'split' | 'hedge' | 'partial' = 'first') {
   const last = variant === 'last';
+  const split = !last && variant !== 'first';
   const waits: number[] = [];
   const hooks = { during: async () => {}, denyOpen: false };
   const f = await exchange(t, undefined, {
@@ -20,10 +21,10 @@ async function paired(t: TestContext, variant: 'first' | 'last' | 'split' = 'fir
     await f.service.tick();
     t.mock.timers.tick(1000);
   }
-  if (variant === 'split') f.flags.onMaker = o => f.fill(o, '100');
+  if (split) f.flags.onMaker = o => f.fill(o, '100');
   f.flags.onIoc = o => {
     const gate = f.orders[last ? 2 : 0];
-    if (variant === 'split' && f.orders.length === 2) {
+    if (split && f.orders.length === 2) {
       f.fill(o, o.qty);
       t.mock.timers.tick(1);
       f.fill(gate, gate.qty);
@@ -31,7 +32,9 @@ async function paired(t: TestContext, variant: 'first' | 'last' | 'split' = 'fir
       return;
     }
     // An earlier conflicting push arrives while the full Gate fill is retained.
-    f.push('order', { ...gate, executed_avg_price: '9.98', update_time: String(Number(gate.update_time) - 10) });
+    if (variant === 'hedge') f.push('order', { ...f.orders[1], text: 'foreign' });
+    else f.push('order', { ...gate, executed_avg_price: '9.98', update_time: String(Number(gate.update_time) - 10),
+      ...(variant === 'partial' ? { state: 'PARTIALLY_FILLED', executed_qty: '100' } : {}) });
     f.fill(o, o.qty);
   };
   await f.service.tick();
@@ -116,7 +119,27 @@ test('两笔增量对冲都须按原号复查，页面历史被截断也不会�
   assert.deepEqual(f.rest.filter(r => r.startsWith('GET orders/')).sort(), ['GET orders/100', 'GET orders/101', 'GET orders/102']);
 });
 
+for (const variant of ['hedge', 'partial', 'legacy', 'interrupted'] as const) {
+  test('旧冲突、同批已结清对冲身份冲突、分段成交均价矛盾均保留人工核验：' + variant, async t => {
+    t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
+    const { f } = await paired(t, variant === 'legacy' || variant === 'interrupted' ? 'first' : variant);
+    if (variant === 'legacy' || variant === 'interrupted') f.mutateLedger(s => {
+      delete s.pendingMakerRecheck;
+      if (variant === 'interrupted') s.job!.status = 'running';
+    });
+    f.restart();
+    await f.service.tick();
+    const state = await f.state();
+    assert.equal(state.autoRecovering, false);
+    assert.equal(state.pendingConflict, true);
+    assert.equal(state.job?.status, 'review');
+    assert.doesNotMatch(state.job!.message, /正在自动核对/);
+    assert.equal(f.rest.filter(path => path.includes('orders/')).length, 0);
+  });
+}
+
 for (const failure of ['查无', '原单非终态', '原单均价变化', '对冲回报不符', '挂单列表截断', '第二次读到挂单',
+  '首次读取前同量换仓', '成交时持仓编号不同',
   '实仓不符', '同量换仓', '缺持仓身份', '持仓早于成交', '杠杆变化', 'L205 拒绝', '主动暂停', '急停', '授权到期', '核验中断重启'] as const) {
   test('满成冲突复核转人工且重启不重试：' + failure, async t => {
     t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
@@ -128,6 +151,16 @@ for (const failure of ['查无', '原单非终态', '原单均价变化', '对�
     if (failure === '对冲回报不符') f.hooks.lookupReply = o => o === f.orders[1] ? { ...o, executed_avg_price: '9.97' } : o;
     if (failure === '挂单列表截断') f.hooks.openHeaders = { 'X-Pagination-Total': '2' };
     if (failure === '缺持仓身份') f.hooks.omitId = true;
+    if (failure === '首次读取前同量换仓') {
+      t.mock.timers.tick(5000);
+      const created = String(Date.now());
+      f.ids.BINANCE = '123';
+      f.hooks.restPosition = r => r.symbol.startsWith('BINANCE_') ? { ...r, create_time: created } : r;
+    }
+    if (failure === '成交时持仓编号不同') {
+      assert.equal(f.ledger().pendingMakerRecheck?.positions?.GATE?.[0], f.ids.GATE);
+      f.ids.GATE = '123';
+    }
     if (failure === '持仓早于成交') f.hooks.restPosition = r => ({ ...r, update_time: String(Date.now() - 1000) });
     if (failure === 'L205 拒绝') hooks.denyOpen = true;
     if (failure === '核验中断重启') {
@@ -163,7 +196,7 @@ test('身份冲突、未决对冲、非分批、证据回退或已撤销授权�
   for (const edit of [
     (s: typeof base) => { s.pendingIdentityConflict = true; },
     (s: typeof base) => { s.pendingOrderRegressed = true; },
-    (s: typeof base) => { s.pendingAutoVeto = true; },
+    (s: typeof base) => { s.pendingMakerRecheck = {}; },
     (s: typeof base) => { s.pendingReads = 1; },
     (s: typeof base) => { s.job!.plan.slice = '400'; },
     (s: typeof base) => { s.job!.ioc = s.job!.lastOrders[0]; },

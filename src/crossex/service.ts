@@ -5,7 +5,7 @@ import {
 } from './adl.ts';
 import { adlStream } from './adl-stream.ts';
 import { autoResumeAt, autoResumeJob, grantAutoResume, HEDGE_WAIT_MS, runAutoResume } from './auto-resume.ts';
-import { fullMakerConflict } from './auto-conflict.ts';
+import { canCheckMakerConflict, fullMakerConflict } from './auto-conflict.ts';
 import { ContractError, exactSecretKeys } from '../contracts.ts';
 import type { RunContext } from '../executor-module.ts';
 import { holdAccountLocks } from '../live/setup.ts';
@@ -318,7 +318,7 @@ export function openCrossEx({ dividendDesk, dir, assertWriter, now = Date.now, m
       applyAdlRestart(s, now(), autoResume);
       if (idleGrant) s.adl!.restartNote = '重启后未恢复自动只减，请核对账户、委托、ADL 历史和双腿持仓';
     });
-    markRestart(book, now(), autoResume);
+    markRestart(book, now(), autoResume && (!fullMakerConflict(book.state) || canCheckMakerConflict(book.state)));
   } catch (error) { book.close(); throw error; }
   automaticCheck = Boolean(book.state.inBatch && book.state.job?.status === 'review' && !book.state.job.autoResume &&
     !book.state.rebalance?.pending && !fullMakerConflict(book.state));

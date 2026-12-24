@@ -68,29 +68,32 @@ function merge(book: Book, slot: Slot, rows: readonly Observation[], readDelta =
   let latestOrder = old.pendingOrderUpdate ?? 0, latestOrderFill = old.pendingOrderFill ?? '0';
   let latestOrderAvg = old.pendingOrderAvg ?? null, orderRegressed = Boolean(old.pendingOrderRegressed);
   let positive = old.pendingPositive, disputed = old.pendingConflict, changed = false;
-  let autoVeto = Boolean(old.pendingAutoVeto);
+  // Never infer the cause of an existing conflict from later clean rows. Older
+  // ledgers have no provenance and may have discarded an incompatible trade.
+  let recheck = old.pendingMakerRecheck;
+  function dispute(makerReport = false) {
+    if (!makerReport || book.state.job?.autoResume?.checkingConflict) recheck = undefined;
+    else if (!disputed) recheck = {};
+    disputed = true;
+  }
   // Two plausible exchange IDs in the first window cannot be resolved by picking
   // whichever one later returns a cancellation. Neither can supply a trusted size.
   const ambiguous = !old.pendingId && ids.size > 1;
   const identityConflict = Boolean(old.pendingIdentityConflict || overflow || ambiguous ||
     rows.some(row => row.identityConflict || (old.pendingId && row.orderId && row.orderId !== old.pendingId)));
-  if (identityConflict) disputed = true;
+  if (identityConflict) dispute();
   for (const row of rows) {
     if (old.pendingId && row.orderId && row.orderId !== old.pendingId) {
-      disputed = true;
+      dispute();
       if (row.positive || (row.filled && new D(row.filled).gt(0))) positive = true;
       continue;
     }
-    if (row.conflict) {
-      disputed = true;
-      // A repeated conflict during the double read must invalidate it even if no bound changed.
-      if (row.autoVeto || row.positive || row.tradeId || book.state.job?.autoResume?.checkingConflict) autoVeto = true;
-    }
+    if (row.conflict) dispute(slot === 'pending' && row.makerReportConflict === true);
     if (row.positive || (row.filled && new D(row.filled).gt(0))) positive = true;
     if (ambiguous) continue;
     if (row.at && Number.isSafeInteger(row.at)) latest = Math.max(latest, row.at);
     if (row.filled && new D(row.filled).gt(limit)) {
-      autoVeto = disputed = true;
+      dispute();
       continue;
     }
     if (!row.tradeId) {
@@ -124,7 +127,7 @@ function merge(book: Book, slot: Slot, rows: readonly Observation[], readDelta =
     const prior = trades[key];
     if (prior && (['orderId', 'at', 'filled', 'tradePrice'] as const).some(field =>
       prior[field] !== undefined && row[field] !== undefined && prior[field] !== row[field])) {
-      autoVeto = disputed = true;
+      dispute();
       continue;
     }
     const next = { ...prior, ...row };
@@ -135,7 +138,7 @@ function merge(book: Book, slot: Slot, rows: readonly Observation[], readDelta =
   }
   if (changed) {
     const total = Object.values(trades).reduce((sum, trade) => sum.plus(trade.filled ?? '0'), new D(0));
-    if (total.gt(limit)) autoVeto = disputed = true;
+    if (total.gt(limit)) dispute();
     else floor = D.max(floor, total);
   }
   const next: PendingEvidence = {
@@ -143,7 +146,7 @@ function merge(book: Book, slot: Slot, rows: readonly Observation[], readDelta =
     pendingOrderUpdate: latestOrder, pendingOrderFill: latestOrderFill, pendingOrderAvg: latestOrderAvg,
     pendingOrderRegressed: orderRegressed,
     pendingPositive: positive,
-    pendingConflict: disputed, pendingAutoVeto: autoVeto, pendingIdentityConflict: identityConflict, pendingTrades: trades,
+    pendingConflict: disputed, pendingMakerRecheck: recheck, pendingIdentityConflict: identityConflict, pendingTrades: trades,
     pendingAliases: pendingId ? [] : buffered,
     orderEvidence: old.orderEvidence || rows.length > 0 || disputed,
     pendingReads: (old.pendingReads ?? 0) + readDelta,
@@ -153,7 +156,7 @@ function merge(book: Book, slot: Slot, rows: readonly Observation[], readDelta =
       pendingId !== old.pendingId || latest !== old.pendingUpdate ||
       latestOrder !== (old.pendingOrderUpdate ?? 0) || latestOrderFill !== (old.pendingOrderFill ?? '0') ||
       latestOrderAvg !== (old.pendingOrderAvg ?? null) || orderRegressed !== Boolean(old.pendingOrderRegressed) ||
-      positive !== old.pendingPositive || disputed !== old.pendingConflict || (autoVeto && !old.pendingAutoVeto) || !floor.eq(old.pendingFill)) {
+      positive !== old.pendingPositive || disputed !== old.pendingConflict || recheck !== old.pendingMakerRecheck || !floor.eq(old.pendingFill)) {
     book.saveEvidence(next, slot);
   }
 }

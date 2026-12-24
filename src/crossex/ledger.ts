@@ -22,8 +22,8 @@ export interface PendingEvidence {
   pendingOrderRegressed?: boolean;
   pendingPositive: boolean;
   pendingConflict: boolean;
-  /** Contradictory fills or interrupted evidence must never be cleared by automatic verification. */
-  pendingAutoVeto?: boolean;
+  /** Only an isolated maker report conflict can carry a completed batch's position evidence. */
+  pendingMakerRecheck?: { positions?: Partial<Record<LegacyVenue, [string, string]>> };
   pendingIdentityConflict?: boolean;
   pendingAliases?: Observation[];
   pendingReads: number;
@@ -33,7 +33,7 @@ export interface PendingEvidence {
 export type EvidenceSlot = 'pending' | 'ioc' | 'rebalance';
 export const emptyEvidence = (): PendingEvidence => ({
   pendingId: null, pendingFill: '0', pendingUpdate: 0, pendingOrderUpdate: 0, pendingOrderFill: '0', pendingOrderAvg: null,
-  pendingOrderRegressed: false, pendingPositive: false, pendingAutoVeto: false,
+  pendingOrderRegressed: false, pendingPositive: false, pendingMakerRecheck: undefined,
   pendingConflict: false, pendingIdentityConflict: false, pendingAliases: [], pendingReads: 0, pendingTrades: {}, orderEvidence: false,
 });
 export interface Ledger extends PendingEvidence {
@@ -343,7 +343,7 @@ export function openLedger(dir: string, assertWriter: () => void, onBlock?: () =
             }
             e.pendingTrades ??= {};
             e.pendingReads = 0;
-            e.pendingAutoVeto = true;
+            delete e.pendingMakerRecheck;
             e.pendingConflict = e.orderEvidence = true;
           });
           if (interrupted) {

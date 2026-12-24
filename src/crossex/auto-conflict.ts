@@ -14,14 +14,15 @@ import { iocBatch, makerBatch, usesKoruOpenRecovery } from './types.ts';
 // maker recovery issue a DELETE for it while checking or after a failed check.
 export function fullMakerConflict(s: Ledger) {
   const j = s.job, p = j?.pending;
-  return Boolean(s.pendingConflict && j?.status === 'review' && s.inBatch && p && !j.ioc && !j.pendingHedge &&
+  // At startup the prior writer may have stopped just before transitioning to review.
+  return Boolean(s.pendingConflict && j && (j.status === 'review' || j.status === 'running') && s.inBatch && p && !j.ioc && !j.pendingHedge &&
     usesKoruOpenRecovery(j.plan) && splitKoruOpen(j.plan) && p.venue === 'GATE' && p.tif === 'POC' &&
     p.side === 'BUY' && !p.reduceOnly && new D(p.qty).gt(0) && new D(p.qty).eq(j.makerFilled ?? '0') &&
     matched(s.owned, 'BINANCE'));
 }
 
 export function canCheckMakerConflict(s: Ledger) {
-  return fullMakerConflict(s) && !!s.pendingId && s.pendingIdentityConflict === false && !s.pendingAutoVeto &&
+  return fullMakerConflict(s) && !!s.pendingId && s.pendingIdentityConflict === false && !!s.pendingMakerRecheck?.positions &&
     s.pendingOrderRegressed === false && s.pendingReads === 0 && !s.pendingAliases?.length && s.pendingPositive &&
     new D(s.pendingFill).eq(s.job!.pending!.qty) && !s.iocEvidence && !s.leverage;
 }
@@ -77,9 +78,14 @@ export async function checkMakerConflict(rt: Runtime, guard: () => void, checkOp
     if (account.uid === s.binding?.uid) rememberEvidence(watch, account.openOrders);
     revalidate();
     requirePlan(book.state, account, plan, now(), job.done, job.startOwned ?? '0');
-    const updates = makerBase(account)?.positionUpdates;
+    const base = makerBase(account), updates = base?.positionUpdates;
+    const samePosition = (venue: 'GATE' | 'BINANCE', firstFill: number) => {
+      const original = s.pendingMakerRecheck!.positions![venue], current = base?.positions[venue];
+      return validIdentity(account, venue) && !!current && Number(current[1]) <= firstFill &&
+        (!original || (original[0] === current[0] && original[1] === current[1]));
+    };
     if (!completeOpenOrderList(account.openOrders) || !verifiedAssets(account) ||
-        !account.positionVersion || !validIdentity(account, 'GATE') || !validIdentity(account, 'BINANCE') ||
+        !account.positionVersion || !samePosition('GATE', gateAt) || !samePosition('BINANCE', Math.min(...hedges.map(o => o.at))) ||
         (updates?.GATE ?? 0) < gateAt || hedges.some(o => (updates?.BINANCE ?? 0) < o.at)) {
       throw conflict('未能完整核实挂单、资金及两腿持仓身份');
     }

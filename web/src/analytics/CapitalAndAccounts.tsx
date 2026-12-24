@@ -84,7 +84,7 @@ export function CapitalAndAccounts({ report }: { report: AnalyticsOverviewReport
       <div className="an-book-copy">{principal
         ? '按窗口内已平实盘的净额 ÷ 全持有期本金日 × 10,000 排序。平均占用按首开至末平计算，同时持有的本金相加。简单年化按 365 天折算，短期样本波动较大。'
         : '已平毛额 ÷ 窗口内开平成交额 × 10,000。分母包含尚未平仓的交易，不能用作本金回报。扣交易费后仍未计入资金费和股息。'}
-        {principal && <p>目前可核对 Apyx CoW 的入场 USDC 和循环贷的自有资金。沿用本地结算净额，不含另行占用的对冲保证金。已实现回撤只计平仓时点。</p>}
+        {principal && <p>目前可核对 Apyx CoW 的入场 USDC 和循环贷的自有资金。对冲手续费按执行库费率估算，投入不含对冲保证金。已实现回撤只计平仓时点。</p>}
         {unranked.length > 0 && <p>缺少{principal ? '本金、时长或完整结算' : '可核成交额或毛额'}，未排名的策略有 {unranked.map(r => r.label).join('、')}。</p>}
       </div>
     </section>

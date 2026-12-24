@@ -95,6 +95,7 @@ export function applyLegBalances(rows: StrategyAttributionRow[], history: LegsWi
     start: number | null, end: number): SharedHolding[] {
   const ledgers = new Map<LegsMarketModule, ReturnType<typeof positionLedger>>();
   const aliases = new Map<string, string>();
+  const lastFill = new Map<string, number>();
   const alias = (id: string, venue: string) => {
     if (!aliases.has(id)) aliases.set(id, venue + ' · ' + (aliases.size + 1));
     return aliases.get(id)!;
@@ -117,6 +118,7 @@ export function applyLegBalances(rows: StrategyAttributionRow[], history: LegsWi
       const first = !seen.has(job.id + '/' + leg.index);
       seen.add(job.id + '/' + leg.index);
       const shared = leg.symbol === 'CLUSDT' || leg.symbol === 'BZUSDT';
+      if (shared) lastFill.set(leg.account, Math.max(lastFill.get(leg.account) ?? 0, op.lastCheckedAt ?? Infinity));
       ledger.add({
         account: leg.account, venue: leg.venue, symbol: leg.symbol, side: leg.side, close,
         qty: op.quantityText ?? '0', price: op.priceText ?? null, time: op.lastCheckedAt,
@@ -148,7 +150,7 @@ export function applyLegBalances(rows: StrategyAttributionRow[], history: LegsWi
     if (!account || !isObj(raw) || !isObj(raw.positions) || typeof raw.venue !== 'string') continue;
     const at = finiteNum(raw.positions.receivedAt);
     const positions = raw.positions.rows;
-    if (!at || at > end || end - at > 120000 || raw.positions.error || !Array.isArray(positions)) continue;
+    if (!at || at < (lastFill.get(account) ?? 0) || at > end || end - at > 120000 || raw.positions.error || !Array.isArray(positions)) continue;
     const quantities = new Map<string, bigint>();
     try {
       for (const p of positions) {
@@ -166,10 +168,8 @@ export function applyLegBalances(rows: StrategyAttributionRow[], history: LegsWi
     if (line.symbol === 'CLUSDT' || line.symbol === 'BZUSDT') observed.set(id, line);
   }
   const result: SharedHolding[] = [];
-  let mixed = !!oil && (a.invalid || b.invalid || [...a.lots.values()].some(e => e.uncertain));
-  // 账户账单没有策略编号。未能证明独占时，仅展示独立委托毛额。
-  if (oil && (!accounts.length || actual.size !== accounts.length || !a.count)) mixed = true;
-  if (oil && isObj(oil.body) && start !== null && (finiteNum(oil.body.start) ?? Infinity) > start) mixed = true;
+  let mixed = !!oil;
+  // 期末仓位相符也不能排除期间外部往返。生产账户账单无策略编号，只列独立委托毛额。
   for (const [id, line] of observed) {
     const oilLeg = a.lots.get(id), goldLeg = b.lots.get(id);
     const oilQty = oilLeg?.qty ?? 0n, goldQty = goldLeg?.qty ?? 0n;
@@ -189,9 +189,10 @@ export function applyLegBalances(rows: StrategyAttributionRow[], history: LegsWi
   }
   const oilRow = rows.find(r => r.module === 'oil')!;
   if (mixed && (oilRow.enabled || a.count)) {
-    oilRow.notes.push('CL / BZ 存在共仓、区间或归属缺口，策略只列可核毛额，账户合计见原油页');
+    oilRow.notes = ['账户账单无法逐笔区分策略，按原单列示已平毛额。账户资金费及净额见原油页'];
     oilRow.grossPnlUsd = oilRow.netPnlUsd = oilRow.fundingUsd = oilRow.feesUsd = null;
     oilRow.dataQuality = 'partial';
+    oilRow.enabled = true;
     oilRow.tradeCount = a.count || null;
     a.apply(oilRow, alias);
   } else {

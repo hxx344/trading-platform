@@ -210,23 +210,25 @@ async function buildAnalyticsFixture() {
     status: 'completed',
     createdAt: NOW_MS - 2 * DAY_MS,
     legs: [
-      { index: 0, venue: 'binance', symbol: 'CLUSDT', accountKey: 'binance:mainnet:demo-a', side: 'long',
+      { index: 0, venue: 'binance', symbol: 'CLUSDT', accountKey: 'binance:mainnet:demo-a', side: 'long', reduceOnly: false,
         instrument: { contractSize: '1', settleAsset: 'USDT' }, orderSide: 'buy', quantity: '10', quote: { bid: '69.95', ask: '70.00' } },
-      { index: 1, venue: 'bybit', symbol: 'BZUSDT', accountKey: 'bybit:mainnet:demo-b', side: 'short',
+      { index: 1, venue: 'bybit', symbol: 'BZUSDT', accountKey: 'bybit:mainnet:demo-b', side: 'short', reduceOnly: false,
         instrument: { contractSize: '1', settleAsset: 'USDT' }, orderSide: 'sell', quantity: '10', quote: { bid: '74.00', ask: '74.05' } },
     ],
   };
   store.db.prepare('INSERT INTO jobs(id, status, final, version, created_at, updated_at, json) VALUES (?, ?, 1, 1, ?, ?, ?)')
     .run('web-oil-1', 'completed', oilJob.createdAt, oilJob.createdAt, JSON.stringify(oilJob));
   store.db.prepare('INSERT INTO operations(id, job_id, leg, venue, client_order_id, state, settled, version, json) VALUES (?, ?, ?, ?, ?, ?, 1, 1, ?)')
-    .run('web-op-0', 'web-oil-1', 0, 'binance', 'coid-web-0', 'filled', JSON.stringify({
+    .run('web-op-0', 'web-oil-1', 0, 'binance', 'pa1-weboil1-0', 'filled', JSON.stringify({
       id: 'web-op-0', jobId: 'web-oil-1', leg: 0, state: 'filled',
-      lastCheckedAt: oilJob.createdAt, request: { quantity: '10' }, filledQuantity: '10', averagePrice: '70.01',
+      venue: 'binance', clientOrderId: 'pa1-weboil1-0', lastCheckedAt: oilJob.createdAt,
+      request: { quantity: '10', symbol: 'CLUSDT', clientOrderId: 'pa1-weboil1-0', side: 'buy', positionSide: 'long', reduceOnly: false }, filledQuantity: '10', averagePrice: '70.01',
     }));
   store.db.prepare('INSERT INTO operations(id, job_id, leg, venue, client_order_id, state, settled, version, json) VALUES (?, ?, ?, ?, ?, ?, 1, 1, ?)')
-    .run('web-op-1', 'web-oil-1', 1, 'bybit', 'coid-web-1', 'filled', JSON.stringify({
+    .run('web-op-1', 'web-oil-1', 1, 'bybit', 'pa1-weboil1-1', 'filled', JSON.stringify({
       id: 'web-op-1', jobId: 'web-oil-1', leg: 1, state: 'filled',
-      lastCheckedAt: oilJob.createdAt, request: { quantity: '10' }, filledQuantity: '10', averagePrice: '74.00',
+      venue: 'bybit', clientOrderId: 'pa1-weboil1-1', lastCheckedAt: oilJob.createdAt,
+      request: { quantity: '10', symbol: 'BZUSDT', clientOrderId: 'pa1-weboil1-1', side: 'sell', positionSide: 'short', reduceOnly: false }, filledQuantity: '10', averagePrice: '74.00',
     }));
 
   const equityValues = [
@@ -301,7 +303,7 @@ async function buildAnalyticsFixture() {
         return { keys: ['binance:mainnet:demo-a','bybit:mainnet:demo-b'], body: {
           range, totals: range === '7d' ? { realized: '640.00', funding: '95.50', fee: '-72.00' }
             : { realized: '2480.00', funding: '310.20', fee: '-245.50' }, start: since, accounts: oilJob.legs.map(l => ({
-            venue: l.venue, positions: { receivedAt: at, rows: [{ symbol: l.symbol, side: l.side, quantity: '10' }] },
+            venue: l.venue, positions: { receivedAt: l.index === 0 ? at : at - 180_000, rows: [{ symbol: l.symbol, side: l.side, quantity: '10' }] },
           })),
         } };
       },
@@ -328,7 +330,7 @@ async function buildAnalyticsFixture() {
           }),
           historyView: () => ({
             items: [
-              { id: 'apx-1', mode: 'live', status: 'closed', entryUsdcRaw: '20000000000', openedAt: NOW_MS - 6 * DAY_MS, closedAt: NOW_MS - 3 * DAY_MS, hedgeFeeUsd: 18.5, realizedPnlUsd: 420.0 },
+              { id: 'apx-1', mode: 'live', status: 'closed', apxQtyRaw: '100', apxSoldRaw: '100', hedgedStrcQty: '2', unwoundStrcQty: '2', entryUsdcRaw: '20000000000', openedAt: NOW_MS - 6 * DAY_MS, closedAt: NOW_MS - 3 * DAY_MS, hedgeFeeUsd: 18.5, realizedPnlUsd: 420.0 },
               { id: 'apx-obs', mode: 'observe', status: 'closed', openedAt: NOW_MS - 6 * DAY_MS, closedAt: NOW_MS - 3 * DAY_MS, hedgeFeeUsd: 16.0, realizedPnlUsd: 455.0 },
             ],
             next: null,
@@ -345,7 +347,8 @@ async function buildAnalyticsFixture() {
           }),
           historyView: () => ({
             items: [
-              { id: 'fl-1', mode: 'live', status: 'closed', equityUsdc: 10000, createdAt: NOW_MS - 4 * DAY_MS, closedAt: NOW_MS - DAY_MS, hedgeFeeUsdc: 12.0, realizedPnlUsdc: 295.0 },
+              { id: 'fl-1', mode: 'live', status: 'closed', equityUsdc: 10000, borrowSharesRaw: '0',
+                collateralApyRaw: '200', closedCollateralApyRaw: '200', hedgeQty: '1', unwoundHedgeQty: '1', createdAt: NOW_MS - 4 * DAY_MS, closedAt: NOW_MS - DAY_MS, hedgeFeeUsdc: 12.0, realizedPnlUsdc: 295.0 },
             ],
             next: null,
           }),
@@ -465,15 +468,23 @@ describe('analytics page', { concurrency: 2 }, () => {
     assert.match(await ranks.first().innerText(), /98.33/);
     assert.match(await ranks.last().innerText(), /70.00/);
     await page.getByRole('button', { name: '名义成交额' }).click();
-    assert.match(await page.locator('[data-analytics-efficiency]').innerText(), /成交额/);
+    assert.match(await page.locator('[data-analytics-efficiency] .an-book-empty').innerText(), /没有同时核清成交额和已平毛额/);
     await page.getByRole('button', { name: '已平本金' }).click();
-    assert.equal(await page.locator('[data-shared-holdings] tbody tr').count(), 2);
+    const contracts = page.locator('[data-shared-holdings] tbody tr');
+    assert.equal(await contracts.count(), 2);
+    assert.match(await contracts.filter({ hasText: 'CLUSDT' }).innerText(), /相符/);
+    assert.match(await contracts.filter({ hasText: 'BZUSDT' }).innerText(), /待核/);
     await page.locator('.an-book-legs summary').click();
     assert.match(await page.locator('.an-book-legs').innerText(), /70.01/);
     assert.doesNotMatch(await page.locator('[data-analytics-holdings]').innerText(), /mainnet:demo/);
     const positions = page.waitForEvent('download');
     await page.locator('[data-export-link="positions-csv"]').click();
-    assert.equal((await positions).suggestedFilename(), 'analytics-positions-30d.csv');
+    const file = await positions;
+    assert.equal(file.suggestedFilename(), 'analytics-positions-30d.csv');
+    const csv = readFileSync(await file.path(), 'utf8');
+    assert.match(csv, /oil-shared.*CLUSDT/);
+    assert.match(csv, /70\.01/);
+    assert.doesNotMatch(csv, /mainnet:demo|demo-[ab]/);
 
     // 验证 KPI、SVG 曲线与表格渲染
     assert.match(await page.locator('[data-kpi-cum-return]').innerText(), /\+\$11,600\.00/);
@@ -649,7 +660,11 @@ describe('analytics page', { concurrency: 2 }, () => {
     await captureRhPanel(page, 'apyx-mobile.png');
     await page.locator('.an-book-legs summary').click();
     assert.equal(await page.locator('[data-efficiency-table] tbody tr').count(), 2);
-    assert.ok(await page.locator('[data-shared-holdings]').evaluate(el => el.scrollWidth > 360));
+    assert.ok(await page.locator('[data-shared-holdings]').evaluate(el => {
+      const area = el.closest('.table-wrap');
+      area.scrollLeft = 80;
+      return area.scrollWidth > area.clientWidth && area.scrollLeft > 0;
+    }));
     const mobileCheck = await page.evaluate(() => ({
       overflowX: document.documentElement.scrollWidth - window.innerWidth,
       inlineStyles: document.querySelectorAll('[style]').length,

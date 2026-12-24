@@ -1,7 +1,7 @@
 import { finiteNum, isObj, parseDecimalNum, round2, strOrNull, type JsonObj } from './types.ts';
 
 // 状态视图最多返回最近 100 个仓位和 40 个任务，另含活跃记录。按当前可见的已平仓样本核算。
-export function exDivClosedPnl(raw: JsonObj, windowStartMs: number | null) {
+export function exDivClosedPnl(raw: JsonObj, windowStartMs: number | null, until = Infinity) {
   const positions = Array.isArray(raw.positions) ? raw.positions.filter(isObj) : [];
   const jobs = Array.isArray(raw.recentJobs) ? raw.recentJobs.filter(isObj) : [];
 
@@ -40,7 +40,7 @@ export function exDivClosedPnl(raw: JsonObj, windowStartMs: number | null) {
   for (const pos of positions) {
     if (pos.status !== 'closed') continue;
     const ts = finiteNum(pos.closedAt) ?? finiteNum(pos.updatedAt) ?? finiteNum(pos.openedAt);
-    if (windowStartMs !== null && (ts === null || ts < windowStartMs)) continue;
+    if ((ts !== null && ts > until) || (windowStartMs !== null && (ts === null || ts < windowStartMs))) continue;
     const mode = strOrNull(pos.mode);
     const realized = finiteNum(pos.realizedPnlUsd);
     if (mode === 'shadow') {

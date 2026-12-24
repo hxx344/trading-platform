@@ -142,7 +142,8 @@ function buildPaperVsLive(input: {
   };
 }
 
-function inWindow(ts: number | null, windowStartMs: number | null): boolean {
+function inWindow(ts: number | null, windowStartMs: number | null, until: number): boolean {
+  if (ts !== null && ts > until) return false;
   if (windowStartMs === null) return true;
   if (ts === null) return false;
   return ts >= windowStartMs;
@@ -197,7 +198,7 @@ async function paginateHistory(
         crossedBoundary = true;
         continue;
       }
-      if (inWindow(ts, windowStartMs)) items.push(item);
+      if (inWindow(ts, windowStartMs, until)) items.push(item);
     }
     const nextCursor = extractNextCursor(raw);
     if (!nextCursor && (raw.nextCursor ?? raw.nextBefore ?? raw.next) != null) truncated = true;
@@ -361,12 +362,12 @@ function collectCrossExAttribution(
 
   if (job) {
     const jobAt = finiteNum(job.updatedAt) ?? finiteNum(job.createdAt);
-    if (inWindow(jobAt, windowStartMs)) {
+    if (inWindow(jobAt, windowStartMs, collectors.now!())) {
       // src/crossex/types.ts: Job.done 为已完成股数字符串，Job.batches 为已执行批次数
       const batches = finiteNum(job.batches);
       tradeCount = batches !== null ? batches : null;
       const lastOrders = Array.isArray(job.lastOrders) ? job.lastOrders.filter(isObj) : [];
-      const filledOrders = lastOrders.filter(o => (parseDecimalNum(o.filled) ?? 0) > 0 && inWindow(finiteNum(o.at) ?? jobAt, windowStartMs));
+      const filledOrders = lastOrders.filter(o => (parseDecimalNum(o.filled) ?? 0) > 0 && inWindow(finiteNum(o.at) ?? jobAt, windowStartMs, collectors.now!()));
       if (filledOrders.length > 0) {
         let sumFee = 0;
         let allUsd = true;
@@ -441,7 +442,7 @@ function collectExDivAttribution(
   }
 
   const { liveCount, livePriced, liveFeesComplete, hasLivePnl, grossPnlUsd, feesUsd, netPnlUsd, liveWins,
-    shadowCount, shadowPriced, shadowGross } = exDivClosedPnl(raw, windowStartMs);
+    shadowCount, shadowPriced, shadowGross } = exDivClosedPnl(raw, windowStartMs, collectors.now!());
   const notes: string[] = [
     'pos.realizedPnlUsd 为两腿未扣手续费毛价差盈亏；净盈亏按逐腿实测 feeUsd 扣减得出，资金费与美元滑点未单独拆分',
   ];
@@ -580,7 +581,8 @@ async function collectApyxExecAttribution(
 
   const efficiency = !paged.truncated && liveAllFeesKnown && livePriced === liveCount
     ? closedCapital(paged.items, false, (collectors.now ?? Date.now)()) : undefined;
-  if (liveCount && !efficiency) notes.push('缺完整本金、费用或持有期记录，未参与本金效率排名');
+  if (liveCount && !efficiency) notes.push('缺完整本金、持有期或全额结清记录，未参与本金效率排名');
+  if (liveCount) notes.push('对冲手续费按执行库费率估算');
   return markPricedCount({
     efficiency,
     module: 'apyx-exec',
@@ -700,7 +702,8 @@ async function collectApyxFlashLoopAttribution(
 
   const efficiency = !paged.truncated && liveAllFeesKnown && livePriced === liveCount
     ? closedCapital(paged.items, true, (collectors.now ?? Date.now)()) : undefined;
-  if (liveCount && !efficiency) notes.push('缺完整本金、费用或持有期记录，未参与本金效率排名');
+  if (liveCount && !efficiency) notes.push('缺完整本金、持有期或全额结清记录，未参与本金效率排名');
+  if (liveCount) notes.push('对冲手续费按执行库费率估算');
   return markPricedCount({
     efficiency,
     module: 'apyx-flash-loop',
@@ -764,7 +767,7 @@ function collectOptionsAttribution(
   for (const grp of raw.groups) {
     if (!isObj(grp) || grp.status !== 'closed') continue;
     const ts = finiteNum(grp.closedAt) ?? finiteNum(grp.openedAt);
-    if (!inWindow(ts, windowStartMs)) continue;
+    if (!inWindow(ts, windowStartMs, collectors.now!())) continue;
     closedCount += 1;
     const net = finiteNum(grp.netPnl);
     if (net === null) continue;
@@ -946,7 +949,7 @@ function collectMevAttribution(
     // src/mev/store.ts: TxStatus 终态回执为 'success' | 'reverted'
     if (status !== 'success' && status !== 'reverted') continue;
     const ts = finiteNum(tx.settledAt) ?? finiteNum(tx.createdAt);
-    if (!inWindow(ts, windowStartMs)) continue;
+    if (!inWindow(ts, windowStartMs, collectors.now!())) continue;
     liveCount += 1;
 
     const feeEth = Math.abs(parseDecimalNum(tx.feeEth) ?? 0);
@@ -1003,7 +1006,7 @@ function collectMevAttribution(
   let obsPriced = 0;
   for (const opp of opps) {
     const ts = finiteNum(opp.at);
-    if (!inWindow(ts, windowStartMs)) continue;
+    if (!inWindow(ts, windowStartMs, collectors.now!())) continue;
     obsCount += 1;
     const net = finiteNum(opp.netUsd);
     if (net !== null) {
@@ -1131,7 +1134,7 @@ async function collectDexAttributionRows(
 
     for (const tr of allTraded) {
       const ts = finiteNum(tr.closedAt) ?? finiteNum(tr.openedAt);
-      if (!inWindow(ts, windowStartMs)) continue;
+      if (!inWindow(ts, windowStartMs, collectors.now!())) continue;
       count += 1;
       const net = finiteNum(tr.netUsd);
       if (net === null) continue;
@@ -1256,7 +1259,7 @@ async function collectDexAttributionRows(
 
     for (const tr of trades) {
       const ts = finiteNum(tr.closedAt) ?? finiteNum(tr.openedAt);
-      if (!inWindow(ts, windowStartMs)) continue;
+      if (!inWindow(ts, windowStartMs, collectors.now!())) continue;
       const mode = strOrNull(tr.mode) ?? strOrNull(raw.mode) ?? 'observe';
       const gross = finiteNum(tr.grossUsd);
       const fee = finiteNum(tr.feesUsd);

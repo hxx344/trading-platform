@@ -1,3 +1,4 @@
+import { units } from '../../decimal.ts';
 import { DAY_MS, finiteNum, round2, round4, type CapitalEfficiency, type JsonObj } from './types.ts';
 
 // 同一批平仓的全生命周期本金日。开仓在左界以前时不截短分母，未平仓的占用不混入已实现收益。
@@ -13,6 +14,14 @@ export function closedCapital(items: JsonObj[], loop: boolean, until: number): C
   const ids = new Set<string>();
   for (const position of items) {
     if (position.mode !== 'live' || position.status !== 'closed') continue;
+    // 仅平空、容差结仓和仍有抵押的记录不能用全额本金作分母。
+    const bought = loop ? position.collateralApyRaw : position.apxQtyRaw;
+    const sold = loop ? position.closedCollateralApyRaw : position.apxSoldRaw;
+    const hedged = loop ? position.hedgeQty : position.hedgedStrcQty;
+    const unwound = loop ? position.unwoundHedgeQty : position.unwoundStrcQty;
+    if (typeof bought !== 'string' || !/^[1-9]\d*$/.test(bought) || bought !== sold ||
+        typeof hedged !== 'string' || typeof unwound !== 'string' || (loop && position.borrowSharesRaw !== '0')) return;
+    try { if (units(hedged) < 0n || units(hedged) !== units(unwound)) return; } catch { return; }
     const start = finiteNum(loop ? position.createdAt : position.openedAt);
     const end = finiteNum(position.closedAt);
     const net = finiteNum(loop ? position.realizedPnlUsdc : position.realizedPnlUsd);

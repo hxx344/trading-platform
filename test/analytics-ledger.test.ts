@@ -9,6 +9,7 @@ import type { Account, Job, Order } from '../src/crossex/types.ts';
 import { units } from '../src/decimal.ts';
 import type { BitgetKoruOrderRecord } from '../src/exdiv-arb/bitget-koru/types.ts';
 import { closedCapital } from '../src/service/analytics/capital.ts';
+import { collectExecutionQuality } from '../src/service/analytics/execution-quality.ts';
 import { formatAnalyticsExport } from '../src/service/analytics/export.ts';
 import { collectPnlAttribution } from '../src/service/analytics/pnl-attribution.ts';
 import { computePortfolioMetrics } from '../src/service/analytics/portfolio-metrics.ts';
@@ -49,13 +50,20 @@ test('北京日界与同一次截止点传入组合、短线、外部套利和�
 });
 
 test('已平本金按重叠持有期加权，排除模拟、未平与重复，不把短持仓整年化成实际收益', async () => {
-  const trade = { id: 'a', mode: 'live', status: 'closed', entryUsdcRaw: '100000000', openedAt: start - D,
+  const trade = { id: 'a', mode: 'live', status: 'closed', apxQtyRaw: '100', apxSoldRaw: '100', hedgedStrcQty: '2', unwoundStrcQty: '2', entryUsdcRaw: '100000000', openedAt: start - D,
     closedAt: start + D, realizedPnlUsd: 8, hedgeFeeUsd: 1 };
   const items = [trade, { ...trade, id: 'b', openedAt: start, closedAt: start + 2 * D, realizedPnlUsd: -4 },
     { ...trade, mode: 'observe' }, { ...trade, status: 'open' }];
   const calc = closedCapital(items, false, end)!;
   assert.deepEqual(calc, { trades: 2, principalUsd: 200, capitalDays: 400, averageUsd: 133.33,
     peakUsd: 200, dailyPer10k: 100, returnPct: 2, simpleAnnualPct: 365, netUsd: 4, realizedDrawdownUsd: 4 });
+  assert.equal(closedCapital([{ ...trade, apxSoldRaw: '20' }], false, end), undefined);
+  assert.equal(closedCapital([{ ...trade, unwoundStrcQty: '0' }], false, end), undefined);
+  const loop = { ...trade, createdAt: start, equityUsdc: 20, realizedPnlUsdc: 2,
+    collateralApyRaw: '1000', closedCollateralApyRaw: '1000', hedgeQty: '2', unwoundHedgeQty: '2', borrowSharesRaw: '0' };
+  assert.equal(closedCapital([loop], true, end)?.netUsd, 2);
+  assert.equal(closedCapital([{ ...loop, borrowSharesRaw: '1' }], true, end), undefined);
+  assert.equal(closedCapital([{ ...loop, closedCollateralApyRaw: '990' }], true, end), undefined);
   assert.equal(closedCapital([...items, trade], false, end), undefined);
   assert.equal(closedCapital([{ ...trade, closedAt: end + 1 }], false, end), undefined);
   assert.equal(closedCapital([{ ...trade, entryUsdcRaw: '0' }], false, end), undefined);
@@ -68,17 +76,20 @@ test('已平本金按重叠持有期加权，排除模拟、未平与重复，�
 
 function dbFixture() {
   const db = new DatabaseSync(':memory:');
-  db.exec('CREATE TABLE jobs(id TEXT, status TEXT, created_at INTEGER, json TEXT); CREATE TABLE operations(id TEXT, job_id TEXT, leg INTEGER, state TEXT, json TEXT)');
+  db.exec('CREATE TABLE jobs(id TEXT, status TEXT, created_at INTEGER, json TEXT); CREATE TABLE operations(id TEXT, job_id TEXT, leg INTEGER, venue TEXT, client_order_id TEXT, state TEXT, settled INTEGER, json TEXT)');
   function book(id: string, contract: string, qty: string, px: string, close = false, at = end - 100,
     baseline = '0', gold = false, owner = account, extra = {}) {
     const side = contract === 'SKHYUSDT' ? 'short' : 'long';
     const action = close ? 'close' : 'open';
-    const leg = { index: 0, venue: 'binance', symbol: contract, side, baseline, accountKey: owner,
+    const leg = { index: 0, reduceOnly: close, venue: 'binance', symbol: contract, side, baseline, accountKey: owner,
       orderSide: (side === 'long') !== close ? 'buy' : 'sell', instrument: { contractSize: '2', settleAsset: 'USDT' } };
     const legs = gold ? [leg, { ...leg, index: 1, symbol: 'XAUUSDT' }] : [leg];
-    db.prepare("INSERT INTO jobs VALUES(?, 'completed', ?, ?)").run(id, at, JSON.stringify({ action, legs }));
-    db.prepare("INSERT INTO operations VALUES(?, ?, 0, 'filled', ?)").run(id, id,
-      JSON.stringify({ state: 'filled', filledQuantity: qty, averagePrice: px, lastCheckedAt: at, ...extra }));
+    db.prepare("INSERT INTO jobs VALUES(?, 'completed', ?, ?)").run(id, at, JSON.stringify({ id, status: 'completed', action, legs }));
+    const clientOrderId = 'pa1-' + id.replace(/-/g, '') + '-0';
+    db.prepare("INSERT INTO operations VALUES(?, ?, 0, 'binance', ?, 'filled', 1, ?)").run(id, id, clientOrderId,
+      JSON.stringify({ id, jobId: id, leg: 0, venue: 'binance', clientOrderId, request: { clientOrderId, symbol: contract,
+        side: leg.orderSide, positionSide: side, quantity: qty, type: 'market', reduceOnly: close },
+        state: 'filled', filledQuantity: qty, averagePrice: px, lastCheckedAt: at, ...extra }));
   }
   return { db, book };
 }
@@ -117,6 +128,7 @@ test('CL 同账户按原油、金油、外部三份核对，缺仓与过期不�
   const line = report.sharedHoldings![0]!;
   assert.deepEqual([line.actual, line.oil, line.goldoil, line.external], ['10', '5', '2', '3']);
   assert.equal(report.modules.find(m => m.module === 'oil')!.netPnlUsd, null);
+  assert.equal((await read('10', end - 1000)).sharedHoldings![0]!.external, null);
   assert.equal((await read('6')).sharedHoldings![0]!.external, null);
   assert.equal((await read('10', end - 120001)).sharedHoldings![0]!.actual, null);
   const overview = { attribution: report, generatedAt: end, range: '7d', windowStartMs: start, windowEndMs: end } as AnalyticsOverviewReport;
@@ -181,4 +193,65 @@ test('Bitget 四腿按独立库逐笔核对成交量、成交额和费用，累�
   assert.doesNotMatch(JSON.stringify(row), /private-uid/);
   orders[0]!.bookedFilledQty = '0.9';
   assert.equal((await read()).grossPnlUsd, null);
+});
+
+test('旧账户往返与同步失败的原油账单均不能因期末相符归给策略', async t => {
+  const { db, book } = dbFixture();
+  t.after(() => db.close());
+  book('open', 'CLUSDT', '5', '60');
+  for (const error of ['offline', null]) {
+    const report = await collectPnlAttribution({ now, storeDb: db, oilEnabled: true, oilSnapshot: () => ({
+      keys: [account], body: { start, totals: { realized: '50', fee: '-1', funding: '1' },
+        accounts: [{ venue: 'binance', ledger: { error, coveredUntil: end, syncedAt: end },
+          positions: { receivedAt: end, rows: [{ symbol: 'CLUSDT', side: 'long', quantity: '5' }] } }] },
+    }) }, '7d');
+    const oil = report.modules.find(m => m.module === 'oil')!;
+    assert.equal(report.sharedHoldings![0]!.external, '0');
+    assert.equal(oil.netPnlUsd, null);
+    assert.equal(oil.grossPnlUsd, null);
+    assert.equal(report.totals.netPnlUsd, null);
+  }
+});
+
+test('原单不符、成交超量及拒单带成交均拒绝定价', async t => {
+  const { db, book } = dbFixture();
+  t.after(() => db.close());
+  book('one', 'SKHYUSDT', '2', '12');
+  const run = async () => (await collectPnlAttribution({ now, storeDb: db, hynixEnabled: true }, '7d'))
+    .modules.find(m => m.module === 'hynix')!.turnoverUsd;
+  assert.equal(await run(), 48);
+  for (const json of ["'$.request.symbol','OTHER'", "'$.request.quantity','1'", "'$.request.side','buy'",
+    "'$.venue','bybit'", "'$.request.clientOrderId','other'", "'$.request.reduceOnly',true"]) {
+    db.exec('SAVEPOINT before_change');
+    db.exec('UPDATE operations SET json=json_set(json,' + json + ')');
+    assert.equal(await run(), undefined);
+    db.exec('ROLLBACK TO before_change; RELEASE before_change');
+  }
+  db.exec("UPDATE operations SET state='rejected', json=json_set(json,'$.state','rejected')");
+  assert.equal(await run(), undefined);
+});
+
+test('跨零点的 DEX 回包按总览截止时间筛选，遥测晚开始或尾页都提示不完整', async () => {
+  const at = Date.parse('2026-12-24T23:59:59.990+08:00');
+  const trades = [at, at + 20].map(closedAt => ({ mode: 'live', id: String(closedAt), closedAt, netUsd: 1, grossUsd: 2,
+    feesUsd: 1, orders: [{ sentAt: closedAt, filledQty: 1, qty: 1 }] }));
+  const dex = {
+    readLive: async () => ({ trades }),
+    readMaker: async () => ({ trades, recentOrders: trades.map(t => ({ createdAt: t.closedAt, mode: 'live', status: 'filled' })) }),
+    readScalpProfit: async () => ({ summary: { trades: 0 } }),
+    readScalpTelemetry: async () => ({ summary: { sent: 300, filled: 300, totalMs: { p50: 105 } },
+      ordersShown: 1, ordersTotal: 300, telemetrySince: at - D, orders: [{ totalMs: 900 }] }),
+  };
+  for (const range of ['7d','all'] as const) {
+    const pnl = await collectPnlAttribution({ now: () => at, dex }, range);
+    const exec = await collectExecutionQuality({ now: () => at, dex }, range);
+    for (const key of ['dex-live','dex-maker']) {
+      assert.equal(pnl.modules.find(m => m.module === key)!.netPnlUsd, 1);
+      assert.equal(exec.modules.find(m => m.module === key)!.orderCount, 1);
+    }
+    const scalp = exec.modules.find(m => m.module === 'dex-scalp')!;
+    assert.equal(scalp.dataQuality, 'partial');
+    assert.equal(scalp.latencyP50Ms, 105);
+    assert.match(scalp.notes.join(' '), /仅有最近/);
+  }
 });

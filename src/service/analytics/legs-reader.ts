@@ -2,6 +2,7 @@
 // - 仅做 SELECT 只读查询，严禁写入或修改任何表结构
 // - 复用 src/contracts.ts 的 marketOfSymbols 归类 oil / hynix / goldoil / native-spread
 import type { DatabaseSync } from 'node:sqlite';
+import { units } from '../../decimal.ts';
 import { marketOfSymbols } from '../../contracts.ts';
 import { isObj, parseDecimalNum, strOrNull, type AnalyticsModuleKey } from './types.ts';
 
@@ -73,6 +74,7 @@ export function readLegsWindow(db: DatabaseSync, windowStartMs: number | null): 
   const jobsByModule = emptyMap<LegJobSummary>();
   const opsByModule = emptyMap<LegOperationSummary>();
   const jobToModule = new Map<string, LegsMarketModule>();
+  const originals = new Map<string, Record<string, unknown>[]>();
 
   const rows = windowStartMs === null
     ? db.prepare('SELECT id, status, created_at, json FROM jobs ORDER BY created_at DESC, rowid DESC LIMIT ?').all(MAX_JOBS_SCAN + 1)
@@ -120,6 +122,7 @@ export function readLegsWindow(db: DatabaseSync, windowStartMs: number | null): 
     });
 
     jobsByModule[mod].push({ id, module: mod, status, createdAt, legs, action: strOrNull(parsed.action), manual: status === 'attention' || parsed.acknowledgedAt != null || !!parsed.fourLegQuantityIssue });
+    if (parsed.id === id && parsed.status === status) originals.set(id, rawLegs);
     jobToModule.set(id, mod);
     jobIds.push(id);
   }
@@ -129,7 +132,7 @@ export function readLegsWindow(db: DatabaseSync, windowStartMs: number | null): 
   }
 
   const opRows = db.prepare(
-    'SELECT id, job_id, leg, state, json FROM operations WHERE job_id IN (SELECT value FROM json_each(?)) ORDER BY rowid ASC',
+    'SELECT id, job_id, leg, venue, client_order_id, state, settled, json FROM operations WHERE job_id IN (SELECT value FROM json_each(?)) ORDER BY rowid ASC',
   ).all(JSON.stringify(jobIds));
 
   for (const rawOp of opRows) {
@@ -149,6 +152,22 @@ export function readLegsWindow(db: DatabaseSync, windowStartMs: number | null): 
     if (!isObj(parsed)) { malformed = true; continue; }
 
     const request = isObj(parsed.request) ? parsed.request : null;
+    const original = originals.get(jobId)?.[leg];
+    const attempt = parsed.attempt ?? 0;
+    const expectedId = 'pa1-' + jobId.replace(/-/g, '').slice(0, 24) + '-' + leg + (attempt ? 'r' + String(attempt) : '');
+    let verified = false;
+    try {
+      const qty = units(String(parsed.filledQuantity));
+      const requested = units(String(request?.quantity));
+      verified = !!original && original.index === leg && parsed.id === id && parsed.jobId === jobId && parsed.leg === leg &&
+        rawOp.settled === 1 && Number.isSafeInteger(attempt) && Number(attempt) >= 0 &&
+        parsed.venue === original.venue && rawOp.venue === original.venue &&
+        parsed.clientOrderId === expectedId && rawOp.client_order_id === expectedId && request?.clientOrderId === expectedId &&
+        request.symbol === original.symbol && request.side === original.orderSide && request.positionSide === original.side &&
+        typeof request.reduceOnly === 'boolean' && request.reduceOnly === original.reduceOnly &&
+        (parsed.kind === 'strategy') === (request.type === 'chase') &&
+        requested > 0n && qty >= 0n && qty <= requested && (!qty || state === 'filled' || state === 'canceled');
+    } catch { /* 原始十进制缺失，金额不能归属 */ }
     const requestedQty = request ? parseDecimalNum(request.quantity) : null;
     const filledQty = parseDecimalNum(parsed.filledQuantity) ?? 0;
     const averagePrice = parseDecimalNum(parsed.averagePrice);
@@ -161,8 +180,7 @@ export function readLegsWindow(db: DatabaseSync, windowStartMs: number | null): 
       leg,
       state,
       quantityText: strOrNull(parsed.filledQuantity), priceText: strOrNull(parsed.averagePrice),
-      uncertain: (parsed.id != null && parsed.id !== id) || (parsed.jobId != null && parsed.jobId !== jobId) ||
-        (parsed.leg != null && parsed.leg !== leg) || parsed.releasedAt != null || !!parsed.varDisputedFill || parsed.state !== state ||
+      uncertain: !verified || parsed.releasedAt != null || !!parsed.varDisputedFill || parsed.state !== state ||
         !['filled','canceled','rejected','not-sent','not-created'].includes(state),
       requestedQty,
       filledQty,

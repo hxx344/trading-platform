@@ -119,7 +119,8 @@ function emptyExec(
   };
 }
 
-function inWindow(ts: number | null, windowStartMs: number | null): boolean {
+function inWindow(ts: number | null, windowStartMs: number | null, until: number): boolean {
+  if (ts !== null && ts > until) return false;
   if (windowStartMs === null) return true;
   if (ts === null) return false;
   return ts >= windowStartMs;
@@ -257,7 +258,7 @@ function collectCrossExExec(
     ]);
   }
   const jobAt = job ? (finiteNum(job.updatedAt) ?? finiteNum(job.createdAt)) : null;
-  const jobInWindow = job !== null && inWindow(jobAt, windowStartMs);
+  const jobInWindow = job !== null && inWindow(jobAt, windowStartMs, collectors.now!());
   if (job && !jobInWindow && !hasResidual && pendingOrderCount === 0) {
     return emptyExec('crossex', 'CrossEx 全仓', '#/crossex', true, 'complete', [
       '所选窗口内无 CrossEx 任务记录',
@@ -266,7 +267,7 @@ function collectCrossExExec(
 
   const rawOrders = job && Array.isArray(job.lastOrders) ? job.lastOrders.filter(isObj) : [];
   // 严格按 windowStartMs 过滤 lastOrders，避免将窗口外旧单混入统计（D1）
-  const orders = rawOrders.filter(ord => inWindow(finiteNum(ord.at) ?? jobAt, windowStartMs));
+  const orders = rawOrders.filter(ord => inWindow(finiteNum(ord.at) ?? jobAt, windowStartMs, collectors.now!()));
   let filled = 0;
   let partial = 0;
   let stuck = pendingOrderCount;
@@ -341,7 +342,7 @@ function collectExDivExec(
   }
 
   const jobs = (Array.isArray(raw.recentJobs) ? raw.recentJobs.filter(isObj) : [])
-    .filter(j => inWindow(finiteNum(j.createdAt) ?? finiteNum(j.updatedAt), windowStartMs));
+    .filter(j => inWindow(finiteNum(j.createdAt) ?? finiteNum(j.updatedAt), windowStartMs, collectors.now!()));
 
   let totalLegs = 0;
   let filledLegs = 0;
@@ -424,7 +425,7 @@ function collectApyxExecQuality(
   }
 
   const hedges = (Array.isArray(raw.recentHedges) ? raw.recentHedges.filter(isObj) : [])
-    .filter(h => inWindow(finiteNum(h.sentAt) ?? finiteNum(h.ackAt), windowStartMs));
+    .filter(h => inWindow(finiteNum(h.sentAt) ?? finiteNum(h.ackAt), windowStartMs, collectors.now!()));
   const activePositions = Array.isArray(raw.activePositions) ? raw.activePositions.filter(isObj) : [];
 
   const latencySamples: number[] = [];
@@ -510,7 +511,7 @@ function collectApyxFlashLoopQuality(
   }
 
   const txs = (Array.isArray(raw.recentTxs) ? raw.recentTxs.filter(isObj) : [])
-    .filter(tx => inWindow(finiteNum(tx.createdAt) ?? finiteNum(tx.updatedAt), windowStartMs));
+    .filter(tx => inWindow(finiteNum(tx.createdAt) ?? finiteNum(tx.updatedAt), windowStartMs, collectors.now!()));
   const activePositions = Array.isArray(raw.activePositions) ? raw.activePositions.filter(isObj) : [];
 
   let confirmed = 0;
@@ -580,7 +581,7 @@ function collectOptionsExec(
   const tasks: JsonObj[] = Array.isArray(raw.tasks)
     ? raw.tasks.filter(isObj)
     : (isObj(raw.tasks) ? Object.values(raw.tasks).filter(isObj) : []);
-  const scoped = tasks.filter(t => inWindow(finiteNum(t.acceptedAt) ?? finiteNum(t.updatedAt), windowStartMs));
+  const scoped = tasks.filter(t => inWindow(finiteNum(t.acceptedAt) ?? finiteNum(t.updatedAt), windowStartMs, collectors.now!()));
 
   let completed = 0;
   let stuck = 0;
@@ -642,7 +643,7 @@ function collectMevExec(
   }
 
   const txs = (Array.isArray(raw.transactions) ? raw.transactions.filter(isObj) : [])
-    .filter(tx => inWindow(finiteNum(tx.settledAt) ?? finiteNum(tx.createdAt), windowStartMs));
+    .filter(tx => inWindow(finiteNum(tx.settledAt) ?? finiteNum(tx.createdAt), windowStartMs, collectors.now!()));
   let succeeded = 0;
   let openCount = 0;
   for (const tx of txs) {
@@ -736,7 +737,7 @@ async function collectDexExecRows(
         if (seenIds.has(id)) continue;
         seenIds.add(id);
       }
-      if (inWindow(finiteNum(item.closedAt) ?? finiteNum(item.openedAt), windowStartMs)) {
+      if (inWindow(finiteNum(item.closedAt) ?? finiteNum(item.openedAt), windowStartMs, collectors.now!())) {
         mergedHistory.push(item);
       }
     }
@@ -754,7 +755,7 @@ async function collectDexExecRows(
       const orders = Array.isArray(item.orders) ? item.orders.filter(isObj) : [];
       for (const ord of orders) {
         const ordTs = finiteNum(ord.sentAt) ?? finiteNum(ord.createdAt) ?? itemTs;
-        if (!inWindow(ordTs, windowStartMs)) continue;
+        if (!inWindow(ordTs, windowStartMs, collectors.now!())) continue;
         orderCount += 1;
         const qty = finiteNum(ord.qty) ?? 0;
         const filled = finiteNum(ord.filledQty) ?? 0;
@@ -866,15 +867,19 @@ async function collectDexExecRows(
     const totalMsSummary = summary && isObj(summary.totalMs) ? summary.totalMs : null;
     const slipSummary = summary && isObj(summary.slippageBps) ? summary.slippageBps : null;
 
-    const p50 = latencySamples.length > 0
-      ? percentile(latencySamples, 0.5)
-      : (totalMsSummary ? finiteNum(totalMsSummary.p50) : null);
+    const limited = (finiteNum(raw.ordersTotal) ?? sent) > Math.min(finiteNum(raw.ordersShown) ?? orders.length, orders.length);
+    const late = windowStartMs !== null && ((finiteNum(raw.telemetrySince) ?? 0) > windowStartMs ||
+      (finiteNum(raw.from) ?? 0) > windowStartMs);
+    const p50 = (limited && totalMsSummary ? finiteNum(totalMsSummary.p50) : null) ??
+      (latencySamples.length ? percentile(latencySamples, 0.5) : (totalMsSummary ? finiteNum(totalMsSummary.p50) : null));
     const p95 = latencySamples.length > 0 ? percentile(latencySamples, 0.95) : null;
     const avgSlip = slipSummary && finiteNum(slipSummary.mean) !== null
       ? round2(finiteNum(slipSummary.mean)!)
       : meanFinite(slippageSamples);
 
     const notes = ['经本地 DEX IPC 读取 scalp/telemetry；单腿策略无残腿占比'];
+    if (limited) notes.push('仅有最近 ' + orders.length + ' 笔明细，P95 和部分成交率按可见样本估算');
+    if (late) notes.push('遥测起点晚于所选窗口，未覆盖全期');
     if (range !== '7d') {
       notes.push('scalp/telemetry 本地最多保留 14 天（336h）');
     }
@@ -896,7 +901,7 @@ async function collectDexExecRows(
         partialFillRate: orders.length > 0 ? round4(partialOrders / orders.length) : null,
         residualLegRate: null,
         stuckOrderRate: sent > 0 ? round4(otherZero / sent) : null,
-        dataQuality: range === '7d' && summary?.truncated !== true ? 'complete' : 'partial',
+        dataQuality: range === '7d' && !limited && !late && summary && summary.truncated !== true ? 'complete' : 'partial',
         notes,
       },
       latencySamplesMs: latencySamples,
@@ -926,7 +931,7 @@ async function collectDexExecRows(
     // 严格排除 observe 模拟盘挂单，并按 windowStartMs 统一行/汇总口径（D1/D2）
     const liveOrders = (Array.isArray(raw.recentOrders) ? raw.recentOrders.filter(isObj) : [])
       .filter(o => (strOrNull(o.mode) ?? topMode) === 'live')
-      .filter(o => inWindow(finiteNum(o.createdAt) ?? finiteNum(o.doneAt), windowStartMs));
+      .filter(o => inWindow(finiteNum(o.createdAt) ?? finiteNum(o.doneAt), windowStartMs, collectors.now!()));
 
     const hedgeLatencies: number[] = [];
     const slipSamples: number[] = [];
@@ -1067,6 +1072,7 @@ export async function collectExecutionQuality(
   signal?: AbortSignal,
 ): Promise<ExecutionQualityReport> {
   const nowMs = (collectors.now ?? Date.now)();
+  collectors = { ...collectors, now: () => nowMs };
   const timeoutMs = collectors.ipcTimeoutMs ?? DEFAULT_IPC_TIMEOUT_MS;
   const { windowStartMs, windowEndMs } = windowBounds(range, nowMs);
   const missingSources: string[] = [];

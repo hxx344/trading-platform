@@ -89,10 +89,11 @@ export function applyCrossOrders(row: StrategyAttributionRow, source: CrossOrder
 
 export function applyFourOrders(row: StrategyAttributionRow, source: FourOrders, start: number | null, end: number) {
   const ledger = positionLedger(start, end, source.gap);
-  row.notes = ['四腿独立库按账户和逐笔成交时间重放，笔数为逐笔数'];
+  row.notes = ['按四腿独立库逐笔重放。历史回执缺成交时间时可能沿用采集时间，旧 OKX 缺费记录可能为零'];
   const events: { account: string; venue: string; fill: BitgetKoruOrderFill; close: boolean }[] = [];
   const seen = new Set<string>();
   let fees = 0n;
+  let unknownFee = false;
   for (const o of source.orders) {
     if (!['filled','canceled','expired','not_sent','rejected'].includes(o.status) ||
         o.ownerConflict || typeof o.reduceOnly !== 'boolean') ledger.invalidate();
@@ -115,7 +116,10 @@ export function applyFourOrders(row: StrategyAttributionRow, source: FourOrders,
   for (const { account, venue, fill: f, close } of events.sort((a, b) => a.fill.ts - b.fill.ts)) {
     ledger.add({ account, venue, symbol: f.symbol, qty: f.qty, price: f.price, time: f.ts, close,
       side: (f.side === 'buy') !== close ? 'long' : 'short' });
-    if (inRange(f.ts, start, end)) fees -= units(f.fee);
+    if (inRange(f.ts, start, end)) {
+      fees -= units(f.fee);
+      if (venue === 'okx' && !units(f.fee)) unknownFee = true;
+    }
   }
-  project(row, ledger, fees);
+  project(row, ledger, unknownFee ? null : fees);
 }

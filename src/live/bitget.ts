@@ -1,5 +1,5 @@
-// Bitget 实盘连接器（docs/native-spread.md《Aster 与 Bitget 场所》）：经典合约账户 v2 的 USDT-FUTURES，单向持仓、全仓，加密 1:1 合约与
-// 已核对的股票 / ETF 合约。只发 IOC 限价单与市价单（可只减仓），按客户订单号（clientOid）查单与撤单；不做统一账户、双向持仓、挂单和 WS。
+// Bitget 实盘连接器（docs/native-spread.md《Aster 与 Bitget 场所》）：经典账户 V2 与统一账户 V3 的 USDT-FUTURES，单向持仓、全仓，加密 1:1 合约与
+// 已核对的股票 / ETF 合约。只发 IOC 限价单与市价单（可只减仓），按客户订单号（clientOid）查单与撤单；不做双向持仓、挂单和 WS。
 // 应答分类：发送前的任何失败是 not-sent；凭据被拒、时间戳过期与参数类错误码是明确拒绝；限流、超时、断线、5xx、读不懂的应答与
 // 其余错误码一律 uncertain，不重发（L039）。查单只有明确的查无错误码才算查无；成交量由委托详情与成交明细两头核对（L093、L212）。
 import { OrderOwnerConflict, VenueError, checkOrderOwner, type AccountBalanceSnapshot, type CallOptions, type ConnectorCapabilities, type NativePositionRow, type NativePositionsOptions, type NativePositionsSnapshot, type OrderLookupOptions, type OrderReport, type OrderRequest, type OrderStatus, type PlaceOptions, type SendOptions, type VenueConnector } from '../connector.ts';
@@ -8,6 +8,7 @@ import { cmp, fromUnits, isMultiple, isZero, mul, sub, units } from '../decimal.
 import { exchange, isRecord, type FetchLike, type HttpReply } from './http.ts';
 import { BITGET_DENIED_CODES, BitgetAccountDenied, maskBitget, verifyBitgetAccount, type BitgetKey, type BitgetReply, type BitgetSignedGet } from './bitget-account.ts';
 import { bitgetDecimal, bitgetInstrument, bitgetSpecOf, bitgetSymbolOf, createBitgetMarket, type BitgetMarket, type BitgetSpec } from './bitget-market.ts';
+import { UTA, UTA_REJECTED, checkUtaSettings, utaActiveOrders, utaOrder, utaOrderId, utaPage, utaPageParams, utaPlace, utaPositions } from './bitget-uta.ts';
 import { BITGET_HOST, BITGET_PRODUCT_TYPE, bitgetHeaders, bitgetQuery, type BitgetCredentials } from './bitget-signing.ts';
 import { isDedicatedCommodityBase, isNativeSymbol, verifiedEquityBase, verifiedEquityUnderlyingOf } from './native-symbols.ts';
 import { PreflightError } from './permissions.ts';
@@ -193,7 +194,8 @@ export function createBitgetConnector(options: BitgetConnectorOptions): VenueCon
 
   async function call(key: BitgetKey, method: 'GET' | 'POST', path: string, params: Record<string, string>, signal: AbortSignal, beforeSend?: () => void): Promise<{ reply: BitgetReply; outcome: Outcome }> {
     const reply = await rest.signed(key, method, path, params, { signal, ...(beforeSend ? { beforeSend } : {}) });
-    const outcome = classify(reply);
+    const outcome = key.uta && reply.code === '25204' && [200, 400, 404].includes(reply.status) ? 'not-found'
+      : key.uta && reply.code && UTA_REJECTED.has(reply.code) && [200, 400].includes(reply.status) ? 'rejected' : classify(reply);
     if (outcome === 'denied') denial = { apiKey: key.apiKey, credentialVersion: key.credentialVersion, at: now() };
     return { reply, outcome };
   }
@@ -204,13 +206,13 @@ export function createBitgetConnector(options: BitgetConnectorOptions): VenueCon
   async function read(key: BitgetKey, path: string, params: Record<string, string>, signal: AbortSignal, allowNotFound = false): Promise<unknown> {
     const { reply, outcome } = await call(key, 'GET', path, params, signal);
     if (outcome === 'ok') return reply.data;
-    if (outcome === 'not-found' && allowNotFound) return NOT_FOUND;
+    if (outcome === 'not-found' && allowNotFound && (!key.uta || (reply.code === '25204' && isBitgetWriteRefusal(reply.raw)))) return NOT_FOUND;
     throw new VenueError('read-failed', `Bitget 读取失败（${failureText(reply)}）`);
   }
   /** 发送前最后一刻再核对一次凭据文件（L207），再交给执行器的守卫。 */
   const guard = (binding: AccountBinding, key: BitgetKey, beforeSend: () => void) => (): void => {
     const current = credentialsOf(binding, true);
-    if (current.apiKey !== key.apiKey || current.apiSecret !== key.apiSecret || current.passphrase !== key.passphrase) throw new Error('Bitget 凭据已更换');
+    if (current.uta !== key.uta || current.apiKey !== key.apiKey || current.apiSecret !== key.apiSecret || current.passphrase !== key.passphrase) throw new Error('Bitget 凭据已更换');
     beforeSend();
   };
 
@@ -223,16 +225,18 @@ export function createBitgetConnector(options: BitgetConnectorOptions): VenueCon
   }
 
   /** 一笔委托的全部成交：按 endId 翻页，合计数量与按最小单位加权的均价；游标不前进或超过页数上限都按读取失败。 */
-  async function fillsOf(key: BitgetKey, venueSymbol: string, orderId: string, side: 'buy' | 'sell', signal: AbortSignal): Promise<{ quantity: string; averagePrice: string | null }> {
+  async function fillsOf(key: BitgetKey, venueSymbol: string, orderId: string, clientOid: string, side: 'buy' | 'sell', signal: AbortSignal): Promise<{ quantity: string; averagePrice: string | null }> {
     let size = 0n, value = 0n, cursor: string | undefined;
     const seen = new Set<string>();
     const checkCursor = createPageCursorGuard('成交明细翻页不前进');
     for (let page = 0; page < MAX_FILL_PAGES; page++) {
-      const data = record(await read(key, '/api/v2/mix/order/fills', { productType: BITGET_PRODUCT_TYPE, symbol: venueSymbol, orderId, limit: String(PAGE_SIZE), ...(cursor ? { idLessThan: cursor } : {}) }, signal), '成交明细');
+      const uta = key.uta ? utaPage(await read(key, UTA.fills, { ...utaPageParams(cursor), orderId }, signal), 'fills') : null;
+      const data = uta ? { fillList: uta.rows, endId: uta.next } : record(await read(key, '/api/v2/mix/order/fills', { productType: BITGET_PRODUCT_TYPE, symbol: venueSymbol, orderId, limit: String(PAGE_SIZE), ...(cursor ? { idLessThan: cursor } : {}) }, signal), '成交明细');
       const rows = data.fillList === null || data.fillList === undefined ? [] : list(data.fillList, '成交明细', PAGE_SIZE);
       for (const item of rows) {
         const row = record(item, '成交明细');
         if (identifier(row.orderId, '成交的委托编号') !== orderId || row.symbol !== venueSymbol) throw new ShapeError('成交明细的委托或合约与请求不一致');
+        if (uta && row.clientOid !== undefined && row.clientOid !== clientOid) throw new ShapeError('成交明细的客户订单号与请求不一致');
         if (row.side !== undefined && row.side !== side) throw new ShapeError('成交明细的方向与委托不一致');
         const tradeId = identifier(row.tradeId, '成交编号');
         if (seen.has(tradeId)) throw new ShapeError('成交编号重复');
@@ -240,7 +244,7 @@ export function createBitgetConnector(options: BitgetConnectorOptions): VenueCon
         const quantity = units(bitgetDecimal(row.baseVolume, '成交数量'));
         size += quantity; value += quantity * units(bitgetDecimal(row.price, '成交价格'));
       }
-      if (rows.length < PAGE_SIZE) return { quantity: fromUnits(size), averagePrice: size === 0n ? null : fromUnits(value / size) };
+      if (uta ? !uta.next : rows.length < PAGE_SIZE) return { quantity: fromUnits(size), averagePrice: size === 0n ? null : fromUnits(value / size) };
       const next = identifier(data.endId, '分页游标');
       checkCursor(next);
       cursor = next;
@@ -259,9 +263,11 @@ export function createBitgetConnector(options: BitgetConnectorOptions): VenueCon
     const byId = remoteId != null && /^\d{1,30}$/.test(remoteId);
     try {
       const spec = await market.spec(request.symbol, signal);
-      const data = await read(key, '/api/v2/mix/order/detail', { symbol: spec.venueSymbol, productType: BITGET_PRODUCT_TYPE, ...(byId ? { orderId: remoteId! } : { clientOid }) }, signal, true);
+      const lookup: Record<string, string> = byId ? { orderId: remoteId! } : { clientOid };
+      const data = key.uta ? await read(key, UTA.detail, lookup, signal, true)
+        : await read(key, '/api/v2/mix/order/detail', { symbol: spec.venueSymbol, productType: BITGET_PRODUCT_TYPE, ...lookup }, signal, true);
       if (data === NOT_FOUND) return null;
-      const row = record(data, '委托详情');
+      const row = key.uta ? utaOrder(data) : record(data, '委托详情');
       if (row.symbol !== spec.venueSymbol) throw new ShapeError('委托的合约与请求不一致');
       const id = checkedOrderId(row.orderId, byId ? remoteId : null);
       checkOrderOwner(id, row.clientOid, byId ? remoteId : null, clientOid, kind, CLIENT_ID);
@@ -281,7 +287,7 @@ export function createBitgetConnector(options: BitgetConnectorOptions): VenueCon
       if (!Object.hasOwn(ORDER_STATES, state)) throw new ShapeError(`委托状态 ${state.slice(0, 32) || '缺失'} 无法识别`);
       const terminal = TERMINAL_STATES.has(state);
       if (state === 'filled' && cmp(filled, quantity) !== 0) throw new ShapeError('全部成交的委托成交数量不足');
-      const fills = await fillsOf(key, spec.venueSymbol, id, request.side, signal);
+      const fills = await fillsOf(key, spec.venueSymbol, id, clientOid, request.side, signal);
       if (cmp(fills.quantity, filled) !== 0) throw new ShapeError('委托的成交量与成交明细合计不一致，稍后重读');
       const listed = row.priceAvg === undefined || row.priceAvg === null || row.priceAvg === '' ? null : bitgetDecimal(row.priceAvg, '成交均价', 'nonnegative');
       const averagePrice = fills.averagePrice;
@@ -301,7 +307,8 @@ export function createBitgetConnector(options: BitgetConnectorOptions): VenueCon
 
   /** 全部 USDT 保证金持仓（该接口不分页，一次给全）。 */
   async function allPositions(key: BitgetKey, signal: AbortSignal): Promise<PositionLine[]> {
-    const rows = list(await read(key, '/api/v2/mix/position/all-position', { productType: BITGET_PRODUCT_TYPE, marginCoin: 'USDT' }, signal), '持仓列表', 2_000);
+    const rows = key.uta ? utaPositions(await read(key, UTA.positions, { category: BITGET_PRODUCT_TYPE }, signal))
+      : list(await read(key, '/api/v2/mix/position/all-position', { productType: BITGET_PRODUCT_TYPE, marginCoin: 'USDT' }, signal), '持仓列表', 2_000);
     return rows.map(item => {
       const row = record(item, '持仓');
       if (typeof row.symbol !== 'string' || !/^[A-Z0-9]{1,40}$/.test(row.symbol)) throw new ShapeError('持仓合约名无效');
@@ -330,7 +337,7 @@ export function createBitgetConnector(options: BitgetConnectorOptions): VenueCon
     preflight: async (binding: AccountBinding, { signal }: CallOptions) => {
       const key = credentialsOf(binding, false), startedAt = now();
       let verified: { userId: string };
-      try { verified = await verifyBitgetAccount(async (_credentials, path, params, inner) => (await call(key, 'GET', path, params, inner)).reply, key, signal); }
+      try { verified = await verifyBitgetAccount(async (_credentials, path, params, inner) => (await call(key, 'GET', path, params, inner)).reply, key, signal, key.uta ? 'uta' : 'classic'); }
       catch (error) {
         if (error instanceof BitgetAccountDenied) throw new PreflightError(error.message);
         throw new VenueError('read-failed', describe(error));
@@ -352,7 +359,23 @@ export function createBitgetConnector(options: BitgetConnectorOptions): VenueCon
       if (symbols.length === 0 || symbols.some(symbol => !bitgetSymbolOf(symbol))) throw new VenueError('read-failed', '账户快照的合约无效');
       const wanted = new Map(symbols.map(symbol => [bitgetSymbolOf(symbol)!.venueSymbol, symbol]));
       const positions: Position[] = [], openOrders: OpenOrder[] = [], positionModes: Record<string, 'one-way'> = {};
-      for (const [venueSymbol, symbol] of wanted) {
+      if (key.uta) {
+        checkUtaSettings(await read(key, UTA.settings, {}, signal), key.userId, [...wanted.keys()]);
+        for (const symbol of wanted.values()) positionModes[symbol] = 'one-way';
+        const { orders, plans } = await utaActiveOrders((path, params) => read(key, path, params, signal));
+        const seen = new Set<string>();
+        for (const [rows, plan] of [[orders, false], [plans, true]] as const) {
+          for (const row of rows) {
+            const symbol = wanted.get(String(row.symbol));
+            if (!symbol) continue;
+            const id = (plan ? 'plan-' : '') + identifier(row.orderId, '委托编号');
+            if (seen.has(id)) throw new ShapeError('Bitget 统一账户挂单重复');
+            seen.add(id);
+            const oid = !plan && typeof row.clientOid === 'string' && CLIENT_ID.test(row.clientOid) ? row.clientOid : null;
+            openOrders.push({ symbol, remoteId: id, clientOrderId: oid ? fromClientOid(oid) ?? oid : null });
+          }
+        }
+      } else for (const [venueSymbol, symbol] of wanted) {
         const settings = record(await read(key, '/api/v2/mix/account/account', { symbol: venueSymbol, productType: BITGET_PRODUCT_TYPE, marginCoin: 'USDT' }, signal), '合约账户');
         if (settings.posMode !== 'one_way_mode') throw new VenueError('read-failed', settings.posMode === 'hedge_mode' ? 'Bitget 合约账户是双向持仓，只支持单向持仓' : 'Bitget 持仓模式无法确认');
         if (settings.marginMode !== 'crossed') throw new VenueError('read-failed', settings.marginMode === 'isolated' ? `Bitget ${venueSymbol} 是逐仓模式，只支持全仓` : `Bitget ${venueSymbol} 的保证金模式无法确认`);
@@ -447,7 +470,7 @@ export function createBitgetConnector(options: BitgetConnectorOptions): VenueCon
         symbol: spec.venueSymbol, productType: BITGET_PRODUCT_TYPE, marginMode: 'crossed', marginCoin: 'USDT', size: request.quantity, side: request.side,
         orderType: request.type, ...(request.type === 'limit' ? { price: request.limitPrice!, force: 'ioc' } : {}), clientOid, reduceOnly: request.reduceOnly ? 'YES' : 'NO',
       };
-      const { reply, outcome } = await call(key, 'POST', '/api/v2/mix/order/place-order', body, signal, guard(binding, key, beforeSend));
+      const { reply, outcome } = await call(key, 'POST', key.uta ? UTA.place : '/api/v2/mix/order/place-order', key.uta ? utaPlace(body) : body, signal, guard(binding, key, beforeSend));
       if (outcome !== 'ok') throw writeFailure(reply, outcome, '委托', { clientOid, symbol: spec.venueSymbol });
       let orderId: string | null;
       try {
@@ -487,7 +510,7 @@ export function createBitgetConnector(options: BitgetConnectorOptions): VenueCon
       const key = credentialsOf(binding, true);
       const byId = remoteId != null && /^\d{1,30}$/.test(remoteId);
       const body = { symbol: resolved.venueSymbol, productType: BITGET_PRODUCT_TYPE, marginCoin: 'USDT', ...(byId ? { orderId: remoteId! } : { clientOid }) };
-      const { reply, outcome } = await call(key, 'POST', '/api/v2/mix/order/cancel-order', body, signal, guard(binding, key, beforeSend));
+      const { reply, outcome } = await call(key, 'POST', key.uta ? UTA.cancel : '/api/v2/mix/order/cancel-order', key.uta ? { category: BITGET_PRODUCT_TYPE, ...utaOrderId(body) } : body, signal, guard(binding, key, beforeSend));
       // 撤单应答只说明是否受理（已成交或已撤的单答「无单可撤」）；委托的结局一律以查单为准。
       let refused: string | null = null;
       if (outcome === 'nothing-to-cancel' || outcome === 'not-found') {
@@ -561,6 +584,19 @@ export function createBitgetConnector(options: BitgetConnectorOptions): VenueCon
 
     accountBalance: (binding: AccountBinding, { signal }: CallOptions) => reading(async (): Promise<AccountBalanceSnapshot> => {
       const startedAt = now(), key = credentialsOf(binding, false);
+      if (key.uta) {
+        const data = record(await read(key, UTA.assets, {}, signal), '统一账户资产');
+        const usdt = list(data.assets, '统一账户币种').map(row => record(row, '账户资产')).filter(row => row.coin === 'USDT');
+        if (usdt.length > 1) throw new ShapeError('Bitget 统一账户 USDT 资产重复');
+        const coin = usdt[0], available = optionalCash(coin?.available, 'USDT 可用余额');
+        // 顶层权益包含其他抵押品。imr、mmr 为 USD 金额，不能混入 USDT 快照。
+        return {
+          venue: 'bitget', accountId: key.userId, currency: 'USDT', equity: bitgetDecimal(data.usdtEquity, 'USDT 折算权益', 'any'),
+          unrealizedPnl: optionalCash(data.usdtUnrealisedPnl, 'USDT 折算未实现盈亏'), available, walletBalance: null,
+          initialMargin: null, maintMargin: null, receivedAt: startedAt,
+          usdt: coin ? { equity: optionalCash(coin.equity, 'USDT 权益'), walletBalance: optionalCash(coin.balance, 'USDT 余额'), available, unrealizedPnl: null } : null,
+        };
+      }
       const rows = list(await read(key, '/api/v2/mix/account/accounts', { productType: BITGET_PRODUCT_TYPE }, signal), '合约账户', 50).map(item => record(item, '合约账户'));
       const usdt = rows.filter(row => typeof row.marginCoin === 'string' && row.marginCoin.toUpperCase() === 'USDT');
       if (usdt.length !== 1) throw new ShapeError('没有唯一的 USDT 保证金账户');

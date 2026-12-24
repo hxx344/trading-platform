@@ -171,7 +171,7 @@ export const VENUE_ACCOUNT_SPECS: Record<NativeAccountVenue, VenueAccountSpec> =
       { key: 'apiSecret', label: 'Secret Key', secret: true, maxLength: 256, placeholder: '创建 API Key 时显示一次的密钥' },
       { key: 'passphrase', label: '口令（Passphrase）', secret: true, maxLength: 128, placeholder: '创建 API Key 时自己设置的口令' },
     ],
-    help: '在 Bitget「API 管理」创建一个只开「合约交易」读写权限、不开提币与划转权限的 API Key，建议绑定服务器出口 IP。账户须是经典合约账户（非统一交易账户），USDT 合约保持单向持仓、全仓。密钥只存在服务器数据目录的 0600 文件里，仅执行进程读取。保存时会向 Bitget 核实。',
+    help: '保存时自动识别 Bitget 经典账户或统一账户（UTA）。统一账户请开启「统一账户交易」读写和「统一账户管理」权限，经典账户请开启合约订单读写和持仓读取权限。请绑定服务器出口 IP，关闭提币和划转权限，USDT 合约保持单向持仓、全仓。密钥仅保存在服务器 0600 文件中。',
     saved: '已保存 Bitget 账户，API 权限与账户模式已核实。',
     removeConfirm: '移除后立即删除服务器上的 Bitget API 密钥并停用 Bitget 场所；账户有未结束任务时会被拒绝，须先完成核对。确认移除？',
     build: buildBitget,
@@ -282,6 +282,9 @@ export function parseVenueAccountView(venue: NativeAccountVenue): (raw: unknown)
       masked.push({ label: '密钥编号', value: `#${row.apiKeyIndex}` });
     }
     const accountMode = typeof row.accountMode === 'string' && row.accountMode.trim() ? row.accountMode.trim().slice(0, 32) : null;
+    if (venue === 'bitget' && row.configured && (accountMode === 'classic' || accountMode === 'uta')) {
+      masked.push({ label: '账户类型', value: accountMode === 'uta' ? '统一账户（UTA）' : '经典账户' });
+    }
     if (venue === 'okx' && accountMode) {
       masked.push({ label: '保证金模式', value: OKX_ACCOUNT_MODE_LABELS[accountMode] ?? accountMode });
     }

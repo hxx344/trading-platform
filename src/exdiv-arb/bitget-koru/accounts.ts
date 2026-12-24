@@ -52,6 +52,7 @@ interface SavedDedicatedAccount {
   apiKey: string;
   apiSecret: string;
   passphrase?: string;
+  uta?: true;
   accountMode: BinanceAccountMode | 'cross';
   posMode: 'one-way' | 'hedge';
   credentialVersion: number;
@@ -77,7 +78,7 @@ export interface ResolvedAccountCredentials {
   mainUid: string | null;
   accountMode: BinanceAccountMode | 'cross';
   posMode: 'one-way' | 'hedge';
-  credentials: LiveCredentials;
+  credentials: LiveCredentials & { bitgetUtaUid?: string };
   apiKeyMasked: string;
   uidMasked: string;
 }
@@ -112,6 +113,7 @@ function emptyFile(nowMs: number): SavedAccountsFile {
 function isValidSavedEntry(raw: unknown, expectedVenue: BitgetKoruVenue): raw is SavedDedicatedAccount {
   if (!isRecord(raw)) return false;
   if (raw.venue !== expectedVenue) return false;
+  if (raw.uta !== undefined && (expectedVenue !== 'bitget' || raw.uta !== true)) return false;
   if (typeof raw.accountId !== 'string' || !raw.accountId.trim()) return false;
   if (typeof raw.uid !== 'string' || !raw.uid.trim()) return false;
   if (typeof raw.apiKey !== 'string' || !raw.apiKey.trim()) return false;
@@ -294,7 +296,7 @@ export function createBitgetKoruAccounts(options: AccountsManagerOptions) {
         mainUid: null,
         accountMode: 'cross',
         posMode: 'one-way',
-        credentials: { apiKey: loaded.apiKey, apiSecret: loaded.apiSecret, passphrase: loaded.passphrase },
+        credentials: { apiKey: loaded.apiKey, apiSecret: loaded.apiSecret, passphrase: loaded.passphrase, ...(loaded.uta ? { bitgetUtaUid: uid } : {}) },
         apiKeyMasked: maskApiKey(loaded.apiKey) ?? '***',
         uidMasked: maskUid('bitget', uid) ?? '***',
       };
@@ -310,7 +312,7 @@ export function createBitgetKoruAccounts(options: AccountsManagerOptions) {
       mainUid: saved.mainUid,
       accountMode: 'cross',
       posMode: saved.posMode,
-      credentials: { apiKey: saved.apiKey, apiSecret: saved.apiSecret, passphrase: saved.passphrase },
+      credentials: { apiKey: saved.apiKey, apiSecret: saved.apiSecret, passphrase: saved.passphrase, ...(saved.uta ? { bitgetUtaUid: saved.uid } : {}) },
       apiKeyMasked: maskApiKey(saved.apiKey) ?? '***',
       uidMasked: maskUid('bitget', saved.uid) ?? '***',
     };

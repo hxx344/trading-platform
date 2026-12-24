@@ -1514,6 +1514,7 @@ export function createBitgetKoruEngine(options: BitgetKoruEngineOptions): Bitget
     const verified = await clientOf(venue).verifyCredentials(credentials, signal, accountMode === 'cross' ? undefined : accountMode);
     if (stopped || signal.aborted) throw new BitgetKoruError(409, 'account_import_cancelled', '账户导入已取消');
     if (verified.uid !== uid || verified.accountMode !== accountMode
+      || (venue === 'bitget' && !!verified.uta !== !!credentials.bitgetUtaUid)
       || tradingAccount(venue, source, store.listPoolAccounts())?.option.importId !== input.importId) throw changed();
     const existing = venue === 'bitget' ? getBitgetPoolRecord() : getBinancePoolRecord();
     assertAccountReplaceable(existing, uid, accountId);
@@ -1563,7 +1564,12 @@ export function createBitgetKoruEngine(options: BitgetKoruEngineOptions): Bitget
       accounts.assertNotReadOnlyAssetKey('bitget', apiKey);
       const verified = await bitgetClient.verifyCredentials({ apiKey, apiSecret, passphrase }, signal);
       const t = now();
+      assertNoActiveJob();
       assertAccountReplaceable(existing, verified.uid, 'bitget-dedicated');
+      if (existing?.kind === 'dedicated' && !!accounts.getDedicated('bitget')?.uta !== !!verified.uta) {
+        if (memoryLedgerBlocked) throw new BitgetKoruError(409, 'ledger_blocked', '账本已锁停，禁止切换 Bitget 账户类型');
+        assertAccountFlat('bitget', existing.uid);
+      }
       if (existing && (existing.uid !== verified.uid || existing.accountId !== 'bitget-dedicated')) store.deletePoolAccount(existing.accountId);
       await accounts.saveDedicatedSingle('bitget', {
         accountId: 'bitget-dedicated',
@@ -1574,6 +1580,7 @@ export function createBitgetKoruEngine(options: BitgetKoruEngineOptions): Bitget
         apiKey,
         apiSecret,
         passphrase,
+        ...(verified.uta ? { uta: true } : {}),
         accountMode: 'cross',
         posMode: 'one-way',
         credentialVersion: 1,
@@ -1596,6 +1603,7 @@ export function createBitgetKoruEngine(options: BitgetKoruEngineOptions): Bitget
         createdAt: t,
         updatedAt: t,
       });
+      remoteCache.delete(cacheKey('bitget', verified.uid));
       return stateView();
     });
   }
@@ -2886,7 +2894,10 @@ export function createBitgetKoruEngine(options: BitgetKoruEngineOptions): Bitget
             if (!price) throw new Error('下单前无有效限价');
             const beforeSendGuard = (): void => {
               assertContinue();
-              if (!resolvePoolRecord(rec)) throw new Error('L207 凭据已吊销或账户变化');
+              const current = resolvePoolRecord(rec);
+              if (!current || (rec.venue === 'bitget' && (current.credentials.bitgetUtaUid !== account.credentials.bitgetUtaUid
+                || current.credentials.apiKey !== account.credentials.apiKey || current.credentials.apiSecret !== account.credentials.apiSecret
+                || current.credentials.passphrase !== account.credentials.passphrase))) throw new Error('L207 凭据已吊销或账户变化');
               checkSendQuote(leg, qty, price, q, now(), cfg.maxBookAgeMs, cfg.maxSpreadBps, cfg.maxSlippageBps);
               if (preview.sliceUsd && leg.symbol === KORU_SYMBOL && (leg.venue === 'bitget' || !preview.legs.some(l => l.venue === 'bitget' && l.symbol === KORU_SYMBOL))
                 && cmp(mul(qty, price), numberToDecimal(preview.sliceUsd)) > 0) throw new Error('追价后单批金额超限');

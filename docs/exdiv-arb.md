@@ -1,5 +1,11 @@
 # `exdiv-arb`：美股 ETF 除息套利模块（路径 A / B / C 与 Bitget 50× 跨所四腿 + 海力士护盾）
 
+## Bitget 统一账户（R3，回滚 v0.376.0）
+
+- 四腿导入交易账户和独立录入均支持 UTA。通过 `src/service/domain-assembly.ts`、`src/exdiv-arb/bitget-koru/{accounts,types,engine,clients,order-runner}.ts` 传递已核实的账户类型，复用原生跨所的 V3 适配，覆盖核实、余额、持仓、挂单、下撤查单、逐笔和流水。
+- 账户归属、可用保证金、持仓或委托信息无法核清时不增仓，未知订单保留原号。UTA 全仓按 USD 有效权益 `effEquity` 扣 `imr` 估计可用量，以 `mmr` 为维持保证金。按 [Bitget 的流水枚举](https://www.bitget.com/docs/uta/enum) 区分合约资金费与 RWA 用户现金股息。模式变化不绕过持仓、未决与 UID 锁。回退前核清并解除 UTA 绑定。旧专用凭据无 UTA 标记仍使用经典接口。
+- 不变更策略、标的、对手所、授权、存储表或交易所账户设置。
+
 ## 四腿从交易账户导入（R3，回滚 v0.375.0）
 
 - 「账户与凭据池管理」按交易所显示当前可用的交易账户和打码 UID。Bitget 主号和 Binance 对手号可确认替换，保留独立录入。导入只引用原交易账户，单号替换后清除四腿原专用凭据，导入不会发单。

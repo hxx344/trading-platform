@@ -1,0 +1,133 @@
+// Bitget UTA V3 私有接口。只规范化有官方字段对应关系的值，保留上层的归属、状态及逐笔一致性核对。
+import { cmp } from '../decimal.ts';
+import { BITGET_PRODUCT_TYPE as category } from './bitget-signing.ts';
+import { ShapeError, amount, createPageCursorGuard, identifier, list, record } from './values.ts';
+
+type Row = Record<string, unknown>;
+type Params = Record<string, string>;
+// 仅把明确的余额、保证金、价格或数量拒绝归为未受理。重复 clientOid (25212) 仍须核单。
+export const UTA_REJECTED = new Set(['25202', '25203', '25205', '25206', '25207', '25208', '25225', '25226', '25227']);
+export const UTA = {
+  assets: '/api/v3/account/assets', settings: '/api/v3/account/settings', positions: '/api/v3/position/current-position',
+  orders: '/api/v3/trade/unfilled-orders', plans: '/api/v3/trade/unfilled-strategy-orders',
+  place: '/api/v3/trade/place-order', cancel: '/api/v3/trade/cancel-order', detail: '/api/v3/trade/order-info',
+  fills: '/api/v3/trade/fills', bills: '/api/v3/account/financial-records', tiers: '/api/v3/market/position-tier',
+} as const;
+
+export function checkUtaSettings(raw: unknown, uid: string, symbols: readonly string[]): void {
+  const settings = record(raw, 'Bitget 统一账户设置');
+  if (settings.uid !== uid) throw new ShapeError('Bitget 统一账户 UID 与凭据不一致');
+  if (settings.accountMode !== 'unified' && settings.accountMode !== 'hybrid') throw new ShapeError('Bitget 统一账户模式无法核实，请确认升级或切换已完成');
+  if (settings.holdMode !== 'one_way_mode') throw new ShapeError('Bitget 统一账户须为单向持仓');
+  if (settings.accountLevel === 'isolated') throw new ShapeError('Bitget 统一账户须支持全仓');
+  if (!symbols.length) return;
+  // V3 下单显式指定 crossed。未单独配置的合约使用全仓，已配置的逐仓合约不能参与。
+  const seen = new Set<string>();
+  for (const item of list(settings.symbolConfigList, 'Bitget 统一账户合约配置')) {
+    const row = record(item, '合约配置');
+    if (row.category !== category) {
+      if (row.category !== 'COIN-FUTURES' && row.category !== 'USDC-FUTURES') throw new ShapeError('Bitget 合约配置缺少有效类别');
+      continue;
+    }
+    const symbol = identifier(row.symbol, '配置合约');
+    if (!symbols.includes(symbol)) continue;
+    if (seen.has(symbol) || row.marginMode !== 'crossed') throw new ShapeError(`Bitget ${symbol} 必须为全仓，不能使用逐仓或重复配置`);
+    seen.add(symbol);
+  }
+}
+
+function futuresRow(item: unknown): Row {
+  const row = record(item, 'Bitget 统一账户合约记录');
+  if (row.category !== category) throw new ShapeError('Bitget 统一账户合约类别不一致');
+  if (typeof row.symbol !== 'string' || !/^[A-Z0-9.]{1,40}$/.test(row.symbol)) throw new ShapeError('Bitget 统一账户合约无效');
+  return row;
+}
+
+export function utaPositions(data: unknown): Row[] {
+  const seen = new Set<string>();
+  return list(record(data, '统一账户持仓').list, '持仓列表', 2000).map(item => {
+    const row = futuresRow(item);
+    if (row.marginCoin !== 'USDT' || row.holdMode !== 'one_way_mode' || (row.posSide !== 'long' && row.posSide !== 'short')
+      || (row.marginMode !== 'crossed' && row.marginMode !== 'isolated')) throw new ShapeError('Bitget 统一账户持仓模式、方向或币种不符');
+    const symbol = String(row.symbol);
+    if (seen.has(symbol)) throw new ShapeError('Bitget 统一账户持仓重复');
+    seen.add(symbol);
+    return { ...row, holdSide: row.posSide, posMode: row.holdMode, openPriceAvg: row.avgPrice, unrealizedPL: row.unrealisedPnl, uTime: row.updatedTime };
+  });
+}
+
+export function utaPlace(body: Params): Params {
+  return {
+    category, symbol: body.symbol!, marginMode: 'crossed', qty: body.size!, side: body.side!, orderType: body.orderType!,
+    ...(body.orderType === 'limit' ? { price: body.price!, timeInForce: body.force! } : {}),
+    clientOid: body.clientOid!, reduceOnly: body.reduceOnly === 'YES' ? 'yes' : 'no',
+  };
+}
+
+export function utaOrderId(body: Params): Params {
+  return body.orderId ? { orderId: body.orderId } : { clientOid: body.clientOid! };
+}
+
+export function utaOrder(raw: unknown, pending = false): Row {
+  const row = futuresRow(raw);
+  const state = row.orderStatus === 'cancelled' ? 'canceled' : row.orderStatus === 'new' ? 'live' : row.orderStatus;
+  if (state !== 'live' && state !== 'partially_filled' && (pending || (state !== 'filled' && state !== 'canceled'))) {
+    throw new ShapeError('Bitget 统一账户委托状态无法识别');
+  }
+  const size = amount(row.qty, '委托数量'), filled = amount(row.cumExecQty, '累计成交量', 'nonnegative');
+  const compared = cmp(filled, size);
+  if (compared > 0 || (state === 'filled' && compared !== 0) || (state === 'live' && filled !== '0')
+    || (state === 'partially_filled' && (filled === '0' || compared === 0))) throw new ShapeError('Bitget 统一账户成交量与状态冲突');
+  const reduceOnly = row.reduceOnly === 'yes' ? 'YES' : row.reduceOnly === 'no' ? 'NO' : row.reduceOnly;
+  if (reduceOnly !== 'YES' && reduceOnly !== 'NO') throw new ShapeError('Bitget 统一账户只减仓标记缺失');
+  if (!pending) {
+    if (row.marginMode !== 'crossed' || row.holdMode !== 'one_way_mode') throw new ShapeError('Bitget 统一账户委托不是单向全仓');
+    const expectedSide = (row.side === 'buy') !== (reduceOnly === 'YES') ? 'long' : 'short';
+    if (row.posSide && row.posSide !== 'net' && row.posSide !== expectedSide) throw new ShapeError('Bitget 统一账户委托持仓方向不符');
+  }
+  return { ...row, state, size, baseVolume: filled, priceAvg: row.avgPrice, reduceOnly, force: row.timeInForce,
+    posMode: row.holdMode, posSide: 'net', uTime: row.updatedTime, cTime: row.createdTime };
+}
+
+export function utaPlans(data: unknown): Row[] {
+  return list(data, '统一账户策略委托').map(item => {
+    const row = futuresRow(item);
+    return { ...row, size: row.qty };
+  });
+}
+
+export function utaPageParams(cursor?: string): Params {
+  return { category, limit: '100', ...(cursor ? { cursor } : {}) };
+}
+
+/** 短页有游标也要续读，满页无游标不能证明读全。 */
+export function utaPage(data: unknown, kind: 'orders' | 'fills' | 'bills') {
+  const page = record(data, '统一账户分页');
+  const rows: Row[] = list(page.list, '统一账户分页', 100).map(item => {
+    if (kind === 'orders') return utaOrder(item, true);
+    const row = futuresRow(item);
+    if (kind === 'fills') {
+      if (row.side !== 'buy' && row.side !== 'sell') throw new ShapeError('Bitget 统一账户成交方向无法确认');
+      return { ...row, tradeId: row.execId, baseVolume: row.execQty, price: row.execPrice, cTime: row.createdTime };
+    }
+    return { ...row, billId: row.id, cTime: row.ts, businessType: row.type };
+  });
+  const next = page.cursor == null || page.cursor === '' ? undefined : identifier(page.cursor, '统一账户分页游标');
+  if (!next && rows.length === 100) throw new ShapeError('Bitget 统一账户满页缺少游标');
+  if (next && !rows.length) throw new ShapeError('Bitget 统一账户空页仍有游标');
+  return { rows, next };
+}
+
+export async function utaActiveOrders(get: (path: string, params: Params) => Promise<unknown>) {
+  const orders: Row[] = [];
+  const guard = createPageCursorGuard('Bitget 统一账户挂单分页重复');
+  let cursor: string | undefined;
+  for (let page = 0; page < 20; page++) {
+    const { rows, next } = utaPage(await get(UTA.orders, utaPageParams(cursor)), 'orders');
+    orders.push(...rows);
+    if (!next) return { orders, plans: utaPlans(await get(UTA.plans, { category })) };
+    guard(next, rows.length);
+    cursor = next;
+  }
+  throw new ShapeError('Bitget 统一账户挂单超过分页上限');
+}

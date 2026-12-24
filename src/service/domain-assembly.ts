@@ -396,6 +396,7 @@ export function assembleDomainRuntimes(input: DomainAssemblyInput) {
         apiSecret: creds.apiSecret,
         passphrase: creds.passphrase,
         uid: creds.userId,
+        uta: creds.uta,
         label: '平台原生 Bitget',
       };
     },

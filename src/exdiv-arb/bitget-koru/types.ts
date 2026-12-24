@@ -669,6 +669,7 @@ export interface BitgetKoruTradeRequestRecord {
 }
 
 export interface BitgetAccountLoadValue {
+  uta?: true;
   apiKey: string;
   apiSecret: string;
   passphrase: string;

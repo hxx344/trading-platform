@@ -336,6 +336,45 @@ export function createFakeBitgetKoruHarness(initialNow = Date.parse('2026-12-24T
           { endUnit: '1000000', leverage: '50', keepMarginRate: '0.01' },
         ] });
       }
+      if (venues.bitget.uta && p.startsWith('/api/v3/')) {
+        const cfg = venues.bitget;
+        const ok = (data: unknown) => jsonResp(200, { code: '00000', data });
+        const category = 'USDT-FUTURES';
+        if (p === '/api/v3/account/info') return ok({ userId: cfg.uid, ips: '1.2.3.4', permissions: ['uta_mgt', 'uta_trade'],
+          permType: cfg.readOnly ? 'readonly' : 'read-and-write' });
+        if (p === '/api/v3/account/settings') return ok({ uid: cfg.uid, holdMode: 'one_way_mode', accountMode: 'unified',
+          symbolConfigList: [{ category, symbol: 'KORUUSDT', marginMode: cfg.marginMode === 'isolated' ? 'isolated' : 'crossed' }] });
+        if (p === '/api/v3/account/assets') return ok({ effEquity: String(cfg.equityUsd), imr: '1', mmr: '0', ...behavior.bitgetBalanceOverride });
+        if (p === '/api/v3/position/current-position') return ok({ list: (cfg.positions ?? []).map(pos => ({
+          category, symbol: pos.symbol, total: String(Math.abs(Number(pos.signedQty))), holdMode: 'one_way_mode', marginCoin: 'USDT',
+          posSide: Number(pos.signedQty) >= 0 ? 'long' : 'short', marginMode: 'crossed', avgPrice: priceOf(pos.symbol).mark,
+          markPrice: priceOf(pos.symbol).mark, unrealisedPnl: '0',
+        })) });
+        if (p === '/api/v3/market/position-tier') return ok([{ tier: '1', maxTierValue: '200000', leverage: '75', mmr: '0.005' }]);
+        if (p === '/api/v3/trade/unfilled-orders') return ok({ list: [] });
+        if (p === '/api/v3/trade/unfilled-strategy-orders') return ok([]);
+        if (p === '/api/v3/trade/place-order' && method === 'POST') {
+          const body = JSON.parse(bodyText);
+          if (body.category !== category || body.marginMode !== 'crossed' || !['yes', 'no'].includes(body.reduceOnly)
+            || !['post_only', 'ioc'].includes(body.timeInForce) || !body.qty || body.productType || body.size) return jsonResp(400, { code: '25200' });
+          return makeOrder('bitget', cfg, body.symbol, body.clientOid, body.side, body.timeInForce, body.reduceOnly === 'yes', body.price, body.qty, body).resp;
+        }
+        if ([ '/api/v3/trade/order-info', '/api/v3/trade/fills', '/api/v3/trade/cancel-order' ].includes(p)) {
+          const params = bodyText ? JSON.parse(bodyText) : Object.fromEntries(url.searchParams);
+          const o = orders.find(x => x.venue === 'bitget' && (x.ordId === params.orderId || x.clOrdId === params.clientOid));
+          if (!o) return jsonResp(400, { code: '25204', msg: 'no order' });
+          const ref = { orderId: o.ordId, clientOid: o.clOrdId };
+          if (p.endsWith('/cancel-order')) { o.status = 'canceled'; return ok(ref); }
+          const pair = { ...ref, side: o.side, category, symbol: o.symbol };
+          if (p.endsWith('/fills')) return ok({ list: Number(o.filledQty) && !behavior.fillsEmptyWhenFilled?.bitget
+            ? [{ ...pair, execId: 't-' + o.ordId, execQty: o.filledQty, execPrice: o.avgPx, createdTime: String(currentNow),
+              feeDetail: [{ fee: String(-Number(o.fee)), feeCoin: 'USDT' }] }] : [] });
+          return ok({ ...pair, orderStatus: o.status === 'canceled' ? 'cancelled' : o.status, holdMode: 'one_way_mode', marginMode: 'crossed',
+            qty: o.qty, timeInForce: o.orderType, reduceOnly: o.reduceOnly ? 'yes' : 'no', orderType: 'limit',
+            cumExecQty: o.filledQty, avgPrice: o.avgPx, updatedTime: String(currentNow) });
+        }
+      }
+      if (venues.bitget.uta && p.startsWith('/api/v2/mix/') && !p.includes('/market/')) return jsonResp(400, { code: '40085' });
       if (p === '/api/v2/spot/account/info') {
         const cfg = venues.bitget;
         if (cfg.uta) return jsonResp(400, { code: '40085', msg: 'UTA account' });

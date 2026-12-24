@@ -594,7 +594,7 @@ test('Bitget 原生持仓与资产：全量持仓按合约归类，已核对股�
   await assert.rejects(connector.accountBalance!(binding(), { signal: signal() }), kind('read-failed', /USDT/));
 });
 
-test('Bitget 凭据核对：取得用户编号；只读 Key、UTA、双向持仓、密钥错误明确拒绝；限流、5xx、断线与时间戳问题只是暂时无法核实', async () => {
+test('Bitget 凭据核对：取得用户编号；只读 Key、双向持仓、密钥错误明确拒绝；限流、5xx、断线与时间戳问题只是暂时无法核实', async () => {
   const credentials = { apiKey: API_KEY, apiSecret: SECRET, passphrase: PASSPHRASE };
   const make = () => { const venue = new FakeBitget(); return { venue, request: createBitgetSignedGet({ fetchImpl: venue.fetch, now: () => venue.clock }) }; };
   const ok = make();
@@ -607,8 +607,6 @@ test('Bitget 凭据核对：取得用户编号；只读 Key、UTA、双向持仓
   const denied: [string, (venue: FakeBitget) => void, RegExp][] = [
     ['只读 Key', venue => { venue.info = { ...venue.info, authorities: ['coor', 'cpor'] }; }, /只读/],
     ['没有持仓权限', venue => { venue.info = { ...venue.info, authorities: ['coow'] }; }, /持仓/],
-    ['UTA', venue => { venue.queue('/api/v2/spot/account/info', () => venue.fail('40085', 'The account is already a unified account')); }, /统一账户/],
-    ['UTA（合约账户接口）', venue => { venue.queue('/api/v2/mix/account/account', () => venue.fail('40085', 'unified account')); }, /经典合约账户/],
     ['密钥错误', venue => { venue.queue('/api/v2/spot/account/info', () => venue.fail('40012', 'apikey/password is incorrect')); }, /Passphrase 不正确/],
     ['IP 白名单', venue => { venue.queue('/api/v2/spot/account/info', () => venue.fail('40038', 'not in the ip white list', 403)); }, /白名单/],
     ['双向持仓', venue => { venue.settings = { ...venue.settings, posMode: 'hedge_mode' }; }, /单向持仓/],
@@ -632,6 +630,137 @@ test('Bitget 凭据核对：取得用户编号；只读 Key、UTA、双向持仓
     arrange(ctx.venue);
     await assert.rejects(verifyBitgetAccount(ctx.request, credentials, signal()), (error: unknown) => error instanceof Error && !(error instanceof BitgetAccountDenied) && /^暂时无法/.test(error.message) && !error.message.includes(SECRET), name);
   }
+});
+
+const utaInfo = { userId: USER_ID, ips: '203.0.113.7', permType: 'read-and-write', permissions: ['uta_mgt', 'uta_trade'] };
+const utaSettings = { uid: USER_ID, accountMode: 'unified', holdMode: 'one_way_mode', symbolConfigList: [] };
+const utaContract = { category: 'USDT-FUTURES', symbol: 'ETHUSDT' };
+const utaDetail = { ...utaContract, qty: '0.5', orderId: '1001', clientOid: CLIENT_OID, cumExecQty: '0.5', avgPrice: '3000.5',
+  price: '3000.5', orderStatus: 'filled', side: 'buy', timeInForce: 'ioc', posSide: 'long', orderType: 'limit',
+  marginMode: 'crossed', reduceOnly: 'NO', holdMode: 'one_way_mode', updatedTime: String(START) };
+const utaFill = { ...utaContract, orderId: '1001', clientOid: CLIENT_OID, execId: '22', execQty: '0.5', execPrice: '3000.5', side: 'buy' };
+const utaSetup = () => setup(() => key({ uta: true }));
+function mockUta(venue: FakeBitget, info: Row = {}, settings: Row = {}): void {
+  venue.queue('/api/v3/account/info', () => venue.ok({ ...utaInfo, ...info }));
+  venue.queue('/api/v3/account/settings', () => venue.ok({ ...utaSettings, ...settings }));
+}
+
+test('Bitget 经典两处 40085 转统一账户，核对权限、IP、双 UID 和持仓模式，预检直接查 V3', async () => {
+  for (const path of ['/api/v2/spot/account/info', '/api/v2/mix/account/account']) {
+    const { venue, connector } = utaSetup();
+    const req = createBitgetSignedGet({ fetchImpl: venue.fetch, now: () => venue.clock });
+    venue.queue(path, () => venue.fail('40085', 'unified account'));
+    mockUta(venue, { permType: 'read_and_write', permissions: [...utaInfo.permissions, 'withdraw'] });
+    const verified = await verifyBitgetAccount(req, key(), signal());
+    assert.equal(verified.userId, USER_ID);
+    assert.equal(verified.uta, true);
+    assert.match(verified.warnings.join(), /提现/);
+    mockUta(venue);
+    await connector.preflight!(binding(), send());
+    assert.equal(venue.count('/api/v2/spot/account/info'), 1);
+    assert.equal(connector.available!(), true);
+  }
+  for (const [info, settings, pattern] of [
+    [{ permType: 'readonly' }, {}, /只读/], [{ permissions: ['uta_mgt'] }, {}, /uta_trade/],
+    [{ permissions: ['uta_trade'] }, {}, /uta_mgt/], [{ ips: '*' }, {}, /IP/], [{}, { uid: 'other' }, /UID/],
+    [{}, { accountMode: 'switching' }, /切换/], [{}, { holdMode: 'hedge_mode' }, /单向/],
+    [{ userId: '123' }, { uid: '123' }, /编号不一致/], [{}, { accountLevel: 'isolated' }, /全仓/],
+  ] as const) {
+    const venue = new FakeBitget();
+    venue.queue('/api/v2/mix/account/account', () => venue.fail('40085', 'UTA'));
+    mockUta(venue, info, settings);
+    await assert.rejects(verifyBitgetAccount(createBitgetSignedGet({ fetchImpl: venue.fetch, now: () => venue.clock }), key(), signal()),
+      err => err instanceof BitgetAccountDenied && pattern.test(err.message));
+  }
+  for (const status of [429, 500]) {
+    const venue = new FakeBitget();
+    venue.queue('/api/v2/spot/account/info', () => venue.fail('40085', SECRET, status));
+    await assert.rejects(verifyBitgetAccount(createBitgetSignedGet({ fetchImpl: venue.fetch, now: () => venue.clock }), key(), signal()), /暂时无法/);
+    assert.equal(venue.count('/api/v3/account/info'), 0);
+  }
+  const classic = setup();
+  classic.venue.queue('/api/v2/spot/account/info', () => classic.venue.fail('40085', 'upgraded'));
+  await assert.rejects(classic.connector.preflight!(binding(), send()), /重新核实/);
+  assert.equal(classic.venue.count('/api/v3/account/info'), 0);
+  assert.equal(classic.connector.available!(), false);
+});
+
+test('Bitget UTA 全仓快照含策略挂单、分页挂单、持仓与 USDT 资产，逐仓、缺页与持仓错配不放行', async () => {
+  const { venue, connector } = utaSetup();
+  const pending = { ...utaDetail, orderStatus: 'new', cumExecQty: '0' };
+  const position = { ...utaContract, marginCoin: 'USDT', holdMode: 'one_way_mode', marginMode: 'crossed', posSide: 'short',
+    total: '0.2', markPrice: '3020', avgPrice: '3000', unrealisedPnl: '-4', updatedTime: String(START) };
+  const settings = (overrides: Row = {}) => venue.queue('/api/v3/account/settings', () => venue.ok({ ...utaSettings, ...overrides }));
+  const orders = (data: unknown) => venue.queue('/api/v3/trade/unfilled-orders', () => venue.ok(data));
+  settings();
+  orders({ list: [pending], cursor: 'next' });
+  orders({ list: [] });
+  venue.queue('/api/v3/trade/unfilled-strategy-orders', () => venue.ok([{ ...utaContract, orderId: '2001' }]));
+  const positions = (row: Row) => venue.queue('/api/v3/position/current-position', () => venue.ok({ list: [row] }));
+  positions(position);
+  const snap = await connector.account(binding(), ['ETHUSDT'], send());
+  assert.equal(venue.last('/api/v3/trade/unfilled-orders').query.get('cursor'), 'next');
+  assert.deepEqual(snap.positions, [{ symbol: 'ETHUSDT', side: 'short', quantity: '0.2' }]);
+  assert.deepEqual(snap.openOrders.map(o => [o.remoteId, o.clientOrderId]), [['1001', CLIENT_ID], ['plan-2001', null]]);
+  positions(position);
+  const native = await connector.nativePositions!(binding(), send());
+  assert.equal(native.positions[0]!.entryPrice, '3000');
+  assert.equal(native.positions[0]!.unrealizedPnl, '-4');
+  positions({ ...position, holdMode: 'hedge_mode' });
+  await assert.rejects(connector.nativePositions!(binding(), send()), kind('read-failed'));
+  venue.queue('/api/v3/account/assets', () => venue.ok({ usdtEquity: '300', usdtUnrealisedPnl: '-4', imr: '55', mmr: '23',
+    assets: [{ coin: 'USDT', balance: '98', available: '80', equity: '94' }] }));
+  const balance = await connector.accountBalance!(binding(), send());
+  assert.deepEqual([balance.equity, balance.usdt?.equity, balance.available, balance.initialMargin], ['300', '94', '80', null]);
+  settings({ symbolConfigList: [{ ...utaContract, marginMode: 'isolated' }] });
+  await assert.rejects(connector.account(binding(), ['ETHUSDT'], send()), kind('read-failed', /逐仓/));
+  settings();
+  orders({ list: Array(100).fill(pending) });
+  await assert.rejects(connector.account(binding(), ['ETHUSDT'], send()), kind('read-failed', /游标/));
+});
+
+test('Bitget UTA 限价 IOC、只减市价、原号撤查与逐笔成交核对，冲突和重复号不重发', async () => {
+  const { venue, connector } = utaSetup();
+  const post = '/api/v3/trade/place-order', detail = '/api/v3/trade/order-info', fills = '/api/v3/trade/fills';
+  const ack = { orderId: '1001', clientOid: CLIENT_OID };
+  venue.queue(post, () => venue.ok(ack));
+  venue.queue(detail, () => venue.ok(utaDetail));
+  venue.queue(fills, () => venue.ok({ list: [utaFill] }));
+  assert.equal((await connector.place(binding(), order(), send())).status, 'filled');
+  assert.deepEqual(venue.last(post).body, { ...utaContract, clientOid: CLIENT_OID, orderType: 'limit', price: '3000.5',
+    qty: '0.5', marginMode: 'crossed', side: 'buy', timeInForce: 'ioc', reduceOnly: 'no' });
+  assert.equal(venue.last(detail).query.toString(), 'orderId=1001');
+  assert.equal(venue.last(fills).query.get('orderId'), '1001');
+  venue.queue(post, () => venue.ok(ack));
+  await connector.place(binding(), order({ type: 'market', side: 'sell', limitPrice: null, reduceOnly: true }), { ...send(), ackOnly: true });
+  assert.deepEqual(venue.last(post).body, { ...utaContract, clientOid: CLIENT_OID, orderType: 'market',
+    qty: '0.5', marginMode: 'crossed', side: 'sell', reduceOnly: 'yes' });
+  venue.queue('/api/v3/trade/cancel-order', () => venue.ok(ack));
+  venue.queue(detail, () => venue.ok({ ...utaDetail, orderStatus: 'cancelled', cumExecQty: '0.2' }));
+  venue.queue(fills, () => venue.ok({ list: [{ ...utaFill, execQty: '0.2' }] }));
+  const canceled = await connector.cancel(binding(), order(), send());
+  assert.deepEqual([canceled.status, canceled.filledQuantity], ['canceled', '0.2']);
+  assert.deepEqual(venue.last('/api/v3/trade/cancel-order').body, { category: 'USDT-FUTURES', clientOid: CLIENT_OID });
+  assert.equal(venue.last(detail).query.toString(), 'clientOid=' + CLIENT_OID);
+  venue.queue(detail, () => venue.fail('25204', 'absent'));
+  assert.equal(await connector.query(binding(), order(), send()), null);
+  venue.queue(detail, () => json({ code: '25204', data: ack }, 400));
+  await assert.rejects(connector.query(binding(), order(), send()), kind('read-failed'));
+  for (const item of [{ ...utaFill, execQty: '0.1' }, { ...utaFill, category: 'SPOT' }, { ...utaFill, clientOid: 'other' }]) {
+    venue.queue(detail, () => venue.ok(utaDetail));
+    venue.queue(fills, () => venue.ok({ list: [item] }));
+    await assert.rejects(connector.query(binding(), order(), send()), kind('read-failed'));
+  }
+  for (const code of ['25212', '429']) {
+    venue.queue(post, () => venue.fail(code, 'uncertain'));
+    await assert.rejects(connector.place(binding(), order(), send()), kind('uncertain'));
+  }
+  venue.queue(post, () => venue.fail('25203', 'margin'));
+  await assert.rejects(connector.place(binding(), order(), send()), kind('rejected'));
+  venue.queue(post, () => json({ code: '25203', data: ack }, 400));
+  await assert.rejects(connector.place(binding(), order(), send()), kind('uncertain'));
+  assert.equal(venue.count(post), 6);
+  assert.equal(venue.count('/api/v2/mix/order/place-order'), 0);
 });
 
 test('Bitget 启动核对与拒权恢复：用户编号不符或权限不足拒绝启动；被拒后停止下单，晚于拒绝开始的核对通过才恢复（L209）', async () => {
@@ -691,9 +820,10 @@ const credentialsBody = (overrides: Row = {}): Row => ({ apiKey: API_KEY, apiSec
 test('Bitget 账户文件：请求体只收三项且格式受限；核对被拒与暂时失败分开，都不写文件、不回显密钥；移除只收空对象', async () => {
   const ctx = accountSetup(), account = ctx.create();
   try {
-    assert.deepEqual(account.view(), { available: true, configured: false, status: 'missing', apiKeyMasked: null, userIdMasked: null, savedAt: null, credentialVersion: 0, warnings: [], versionUnsaved: false, error: '' });
+    assert.deepEqual(account.view(), { available: true, configured: false, status: 'missing', accountMode: null, apiKeyMasked: null, userIdMasked: null, savedAt: null, credentialVersion: 0, warnings: [], versionUnsaved: false, error: '' });
     assert.equal(account.credentials(), null);
     await assert.rejects(account.update({ apiKey: API_KEY, apiSecret: SECRET }), contract(400, 'missing_field'));
+    await assert.rejects(account.update(credentialsBody({ uta: true })), contract(400, 'unknown_field'));
     await assert.rejects(account.update(credentialsBody({ userId: USER_ID })), contract(400, 'unknown_field'));
     await assert.rejects(account.update(credentialsBody({ apiKey: 'has space' })), contract(400, 'bitget_account'));
     await assert.rejects(account.update(credentialsBody({ apiSecret: '' })), contract(400, 'bitget_account'));
@@ -715,6 +845,28 @@ test('Bitget 账户文件：请求体只收三项且格式受限；核对被拒�
 // 账户文件按 600 权限核对；Windows 没有这套权限位，只在 CI（Linux）上跑。
 const posix = { skip: process.platform === 'win32' ? '需要 POSIX 文件权限' : false };
 
+test('Bitget UTA 保存、重启、切回经典账户保持 UID 并升级版本', posix, async () => {
+  const ctx = accountSetup();
+  const venue = new FakeBitget();
+  const req = createBitgetSignedGet({ fetchImpl: venue.fetch, now: () => venue.clock });
+  const account = createBitgetAccount({ dir: ctx.dir, now: () => ctx.state.clock, log() {},
+    verify: (credentials, sig) => verifyBitgetAccount(req, credentials, sig) });
+  try {
+    venue.queue('/api/v2/spot/account/info', () => venue.fail('40085', 'UTA'));
+    mockUta(venue);
+    await account.update(credentialsBody());
+    assert.deepEqual(account.credentials(), key({ uta: true }));
+    const reopened = ctx.create();
+    try {
+      assert.equal(reopened.view().accountMode, 'uta');
+      assert.deepEqual(reopened.credentials(), key({ uta: true }));
+      await reopened.update(credentialsBody());
+      assert.equal(reopened.view().accountMode, 'classic');
+      assert.deepEqual(reopened.credentials(), key({ credentialVersion: 2 }));
+    } finally { reopened.stop(); }
+  } finally { account.stop(); ctx.cleanup(); }
+});
+
 test('Bitget 账户文件：保存后 600 权限、视图只给打码 Key 与用户编号，Secret 与 Passphrase 不进视图与日志', posix, async () => {
   const ctx = accountSetup(), account = ctx.create();
   try {
@@ -723,7 +875,7 @@ test('Bitget 账户文件：保存后 600 权限、视图只给打码 Key 与用
     assert.equal(statSync(ctx.file).mode & 0o777, 0o600);
     const view = account.view();
     assert.deepEqual(view, {
-      available: true, configured: true, status: 'ready', apiKeyMasked: 'bg_0…cdef', userIdMasked: '1234…7890', savedAt: new Date(START).toISOString(), credentialVersion: 1,
+      available: true, configured: true, status: 'ready', accountMode: 'classic', apiKeyMasked: 'bg_0…cdef', userIdMasked: '1234…7890', savedAt: new Date(START).toISOString(), credentialVersion: 1,
       warnings: ctx.state.warnings, versionUnsaved: false, error: '',
     });
     assert.deepEqual(account.credentials(), key());

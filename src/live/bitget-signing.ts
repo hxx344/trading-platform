@@ -1,4 +1,4 @@
-// Bitget 经典合约账户 v2 的请求签名（docs/native-spread.md《Aster 与 Bitget 场所》）。纯函数，可与官方示例对拍；
+// Bitget 经典账户 V2 与统一账户 V3 共用的请求签名（docs/native-spread.md《Aster 与 Bitget 场所》）。纯函数，可与官方示例对拍；
 // 只拼签名原文与请求头，不发请求、不读时钟。
 import { createHmac } from 'node:crypto';
 

@@ -100,6 +100,47 @@ async function setupConfiguredEngine(dir: string, harness: ReturnType<typeof cre
   return engine;
 }
 
+test('Bitget UTA 专户和交易账户导入均能核仓、按原号开平并阻断只读和跨模式替换', async () => {
+  const dir = makeTempDir();
+  const h = createFakeBitgetKoruHarness();
+  h.venues.bitget.uta = true;
+  const bg = { uid: h.venues.bitget.uid, apiKey: 'native-bg-key', apiSecret: 'native-bg-secret', passphrase: 'native-bg-pass', uta: true };
+  const e = await setupConfiguredEngine(dir, h, { nativeBitget: { load: () => bg } });
+  try {
+    assert.equal(JSON.parse(readFileSync(join(dir, EXDIV_BITGET_KORU_ACCOUNTS_FILE), 'utf8')).bitget.uta, true);
+    const opened = await execWithPreview(e, 'open', { targetKoruUsd: 5000 }, { requestId: 'uta-open' });
+    assert.equal(opened.job.status, 'completed', opened.job.message ?? '');
+    assert.ok(h.placedRequests.some(r => r.body.timeInForce === 'post_only' && r.body.reduceOnly === 'no'));
+    h.venues.bitget.uta = false;
+    await assert.rejects(e.configureBitgetAccount({ apiKey: 'k', apiSecret: 's', passphrase: 'p' }, { requestId: 'classic-busy' }),
+      { code: 'account_has_position_or_unresolved' });
+    h.venues.bitget.uta = true;
+    const close = await execWithPreview(e, 'close', { fullClose: true }, { requestId: 'uta-close' });
+    assert.equal(close.job.status, 'completed', close.job.message ?? '');
+    assert.ok(h.placedRequests.some(r => r.body.category === 'USDT-FUTURES' && r.body.reduceOnly === 'yes'));
+    const { source, importId } = e.stateView().accounts.trading.find(a => a.venue === 'bitget')!;
+    h.venues.bitget.readOnly = true;
+    await assert.rejects(e.configureBitgetAccount({ source, importId }, { requestId: 'uta-denied' }), { code: 'read_only_key_rejected' });
+    h.venues.bitget.readOnly = false;
+    const imported = await e.configureBitgetAccount({ source, importId }, { requestId: 'uta-import' });
+    assert.equal(imported.accounts.bitget.accountId, 'bitget-native');
+    const count = h.orders.length;
+    h.venues.bitget.marginMode = 'isolated';
+    await e.refreshMarket({ force: true });
+    assert.equal((await e.previewOpen({ targetKoruUsd: 5000 })).ok, false);
+    assert.equal(h.orders.length, count);
+    h.venues.bitget.marginMode = 'cross';
+    await e.refreshMarket({ force: true });
+    h.behavior.fillsEmptyWhenFilled = { bitget: true };
+    const missing = await execWithPreview(e, 'open', { targetKoruUsd: 5000 }, { requestId: 'uta-conflict' });
+    assert.equal(missing.job.status, 'attention');
+    assert.equal(h.orders.length, count + 1);
+  } finally {
+    e.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test('normal 4-leg Maker open & reduceOnly close settle cleanly and stay idempotent', async () => {
   const dir = makeTempDir();
   const harness = createFakeBitgetKoruHarness();

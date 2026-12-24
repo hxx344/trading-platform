@@ -63,6 +63,36 @@ test('Bitget client supports KORU/SKHYNIX/SKHY Post-Only/IOC, rejects read-only 
   assert.equal(tierRes.tiers[0]!.maxLeverage, 75);
 });
 
+test('Bitget UTA 核对全仓保证金、逐笔费用符号、原号、流水方向与游标，拒绝冲突或未读全', async () => {
+  const creds = { apiKey: 'test-key', apiSecret: 'test-secret', passphrase: 'test-pass', bitgetUtaUid: '123' };
+  const signal = AbortSignal.timeout(5000);
+  const responses: unknown[] = [];
+  const calls: URL[] = [];
+  const client = createBitgetClient({ now: () => 1800000000000, fetchImpl: async url => {
+    calls.push(new URL(url));
+    return Response.json({ code: '00000', data: responses.shift() });
+  } });
+  responses.push({ effEquity: '500', accountEquity: '1200', imr: '200', mmr: '10' });
+  assert.deepEqual(await client.readBalance(creds, signal), { equityUsd: 500, availableUsd: 300, imUsd: 200, mmUsd: 10, fetchedAt: 1800000000000 });
+  responses.push({ effEquity: '500', imr: '200' });
+  await assert.rejects(client.readBalance(creds, signal), /维持保证金/);
+  const pair = { category: 'USDT-FUTURES', symbol: KORU_SYMBOL };
+  const ref = { symbol: KORU_SYMBOL, ordId: '999', clOrdId: 'bk123' };
+  const fill = { ...pair, orderId: '999', clientOid: 'bk123', side: 'buy', execId: '100', execQty: '1', execPrice: '95',
+    feeDetail: [{ feeCoin: 'USDT', fee: '0.01' }] };
+  responses.push({ list: [fill] }, { list: [{ ...fill, clientOid: 'other' }] });
+  assert.equal((await client.readOrderFills(creds, ref, signal))[0]!.fee, '-0.01');
+  await assert.rejects(client.readOrderFills(creds, ref, signal), /委托号/);
+  const bill = { ...pair, coin: 'USDT', ts: '1800000000000', amount: '12', type: 'RWA_CONTRACT_MAIN_SETTLE_FEE_USER_IN', id: '1' };
+  responses.push({ list: [bill], cursor: 'next' }, { list: [{ ...bill, type: 'CONTRACT_MAIN_SETTLE_FEE_USER_OUT', id: '2' }] });
+  const cash = () => client.readCash!(creds, 1799999999000, 1800000000001, signal);
+  assert.deepEqual((await cash()).map(b => [b.kind, b.amount]), [['dividend', 12], ['funding', -12]]);
+  assert.equal(calls.at(-1)?.searchParams.get('cursor'), 'next');
+  responses.push({ list: [bill], cursor: 'same' }, { list: [bill], cursor: 'same' });
+  await assert.rejects(cash(), /重复/);
+  assert.ok(calls.every(call => call.pathname.startsWith('/api/v3/')));
+});
+
 test('Bitget client classifies timeout/5xx as uncertain and Post-Only rejection cleanly', async () => {
   const harness = createFakeBitgetKoruHarness();
   const client = createBitgetClient({ fetchImpl: harness.fetch, now: harness.now });

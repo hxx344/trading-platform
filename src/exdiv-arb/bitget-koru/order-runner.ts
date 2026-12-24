@@ -650,7 +650,7 @@ async function settleOriginal(
       if (result.filledQty !== undefined && cmp(result.filledQty, order.filledQty) > 0) order.filledQty = result.filledQty;
       persist('撤余回执与成交下界写盘');
     };
-    const readFills = (ordId: string) => phase(sig => client.readOrderFills(account.credentials, { symbol, ordId }, sig, mode));
+    const readFills = (ordId: string) => phase(sig => client.readOrderFills(account.credentials, { symbol, ordId, ...(account.credentials.bitgetUtaUid ? { clOrdId } : {}) }, sig, mode));
 
     let detail: RemoteOrderDetailInfo | null;
     // 人工重核同样可按受理原号撤一次余量。外仓基数只用于查无时的证据核对。

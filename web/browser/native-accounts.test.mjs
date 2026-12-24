@@ -107,6 +107,35 @@ async function mountMockApi(page, { okxManaged = false, unmatched = [], rules = 
 }
 
 describe('standalone native accounts module & streamlined native spread page', { concurrency: 2 }, () => {
+  for (const size of [viewport, mobile]) {
+    test(`Bitget 统一账户核实保存和刷新 ${size.width}`, async t => {
+      const site = await serve(t);
+      const page = await openPage(t, browser, site, size);
+      await mountMockApi(page);
+      let view = emptyVenueView(), sent;
+      await page.route('**/api/native-spread/bitget-account', route => {
+        if (route.request().method() === 'POST') {
+          sent = route.request().postDataJSON();
+          view = { ...view, configured: true, status: 'ready', userIdMasked: '1234…5678', apiKeyMasked: 'bg_a…test', accountMode: 'uta' };
+        }
+        return json(route, view);
+      });
+      await page.goto(site.origin + '/#/native-accounts/bitget');
+      await page.getByText(/保存时自动识别 Bitget/).waitFor();
+      await page.getByLabel('API Key', { exact: true }).fill('bg_a_key_test');
+      await page.getByLabel('Secret Key', { exact: true }).fill('test-secret-bitget');
+      await page.getByLabel('口令（Passphrase）').fill('test-passphrase');
+      await page.getByRole('button', { name: '核实并保存' }).click();
+      await page.getByText('已保存 Bitget 账户', { exact: false }).waitFor();
+      assert.deepEqual(sent, { apiKey: 'bg_a_key_test', apiSecret: 'test-secret-bitget', passphrase: 'test-passphrase' });
+      assert.equal(await page.getByLabel('Secret Key', { exact: true }).inputValue(), '');
+      await page.getByRole('button', { name: '刷新状态', exact: true }).click();
+      await page.getByText('统一账户（UTA）', { exact: true }).waitFor();
+      assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth), true);
+      await page.screenshot({ fullPage: true });
+    });
+  }
+
   test('桌面 1280×800：交易账户页 11 所展示、OKX 逐仓保存与移除、以及原生跨所页精简跳转', async t => {
     const site = await serve(t);
     const page = await openPage(t, browser, site, viewport);

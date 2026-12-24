@@ -33,7 +33,7 @@
 | 原油双腿 | [docs/oil.md](oil.md) |
 | 海力士双腿交易 | [docs/hynix.md](hynix.md) |
 | 金油双腿交易（XAU 对 CL / BZ） | [docs/goldoil.md](goldoil.md) |
-| 合约价差原生跨所套利（双腿工作区、动态限价、深度与步长保护、快速推进、手动、自动规则与持仓归属） | [docs/native-spread.md](native-spread.md) |
+| 合约价差原生跨所套利（交易账户 Bitget 经典与统一账户 UTA、双腿工作区、动态限价、深度与步长保护、快速推进、手动、自动规则与持仓归属） | [docs/native-spread.md](native-spread.md) |
 | 期权 Greeks | [docs/options.md](options.md) |
 | Var / Lighter 价差回归（Lighter RH 与主网，采集、基线、回测、模拟盘、实盘准备） | [docs/varlighter.md](varlighter.md) |
 | 通用 DEX 价差（Var/Lighter 推广为任意两腿、Entropy 等新场所、自定义配对与乘数） | [docs/dexspread.md](dexspread.md)、[docs/varlighter.md](varlighter.md) |

@@ -796,6 +796,9 @@ export function makerState(link: MakerLink, book: Book, initialBase: Account, si
   let funds: Margin | undefined, assetDisabled = checkLate && !meta?.singleUsdt, streamDisabled = false, orderDisabled = false, external = '', revision = 0;
   let orderStartRevision = 0;
   let gateAt = 0, shortAt = 0;
+  // Preserve the original positive increment across reconnects and repeated
+  // terminal reports. A later lookup cannot date the position's creation.
+  let firstGateFillAt: number | undefined;
   const fullIncrements = new Map<LegacyVenue, { at: number; delta: Decimal; target: Decimal }>();
   // Positive proof must agree with the latest REST baseline. Restrictions have
   // their own source clock: a poll must neither erase them nor renew their TTL.
@@ -1432,6 +1435,7 @@ export function makerState(link: MakerLink, book: Book, initialBase: Account, si
     if (freshBase) resetBase(freshBase, false, before);
     else if (!baseHasOpenOrder) baseMakerFilled = '0';
     currentMaker = maker;
+    firstGateFillAt = undefined;
     orderStartRevision = revision;
     initial = base;
     startDone = book.state.job!.done;
@@ -1451,7 +1455,7 @@ export function makerState(link: MakerLink, book: Book, initialBase: Account, si
       // A private history read may finish after this batch. Its trades must still
       // fit every cumulative fill observed while the maker was live.
       const samples = [...samplesByMaker.get(currentMaker.text) ?? []];
-      book.update(s => { s.pendingMakerRecheck = structuredClone({ positions: identities, samples }); });
+      book.update(s => { s.pendingMakerRecheck = structuredClone({ firstGateFillAt, positions: identities, samples }); });
     }
     if (settled) {
       settledOrders.set(settled.id, settled);
@@ -1826,6 +1830,9 @@ export function makerState(link: MakerLink, book: Book, initialBase: Account, si
       if (direct && !closing && isLegacyVenue(order.venue)) {
         const delta = new D(order.filled).minus(order.venue === 'GATE' ? book.state.job!.makerFilled! : '0');
         if (delta.gt(0)) {
+          if (checkLate && order.venue === 'GATE' && order.text === currentMaker?.text) {
+            firstGateFillAt = Math.min(firstGateFillAt ?? order.at, order.at);
+          }
           // Compare only timestamps on the same venue. An unchanged cancel
           // report cannot advance the time of a previously credited fill.
           if (checkLate) fillTimes[order.venue] = Math.max(fillTimes[order.venue] ?? 0, order.at);

@@ -26,6 +26,7 @@ export interface PendingEvidence {
   pendingConflict: boolean;
   /** Only an isolated maker report conflict can carry a completed batch's position evidence. */
   pendingMakerRecheck?: {
+    firstGateFillAt?: number;
     positions?: Partial<Record<LegacyVenue, [string, string]>>;
     samples?: [string, FillSample][];
   };

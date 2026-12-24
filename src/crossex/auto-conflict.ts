@@ -24,6 +24,7 @@ export function fullMakerConflict(s: Ledger) {
 export function canCheckMakerConflict(s: Ledger) {
   return fullMakerConflict(s) && !!s.pendingId && s.pendingIdentityConflict === false &&
     !!s.pendingMakerRecheck?.positions && Array.isArray(s.pendingMakerRecheck.samples) &&
+    Number.isSafeInteger(s.pendingMakerRecheck.firstGateFillAt) &&
     s.pendingOrderRegressed === false && s.pendingReads === 0 && !s.pendingAliases?.length && s.pendingPositive &&
     new D(s.pendingFill).eq(s.job!.pending!.qty) && !s.iocEvidence && !s.leverage;
 }
@@ -57,7 +58,7 @@ export async function checkMakerConflict(rt: Runtime, guard: () => void, checkOp
 
   // Use the durable job history. lastOrders is a truncated display list.
   const revision = book.revision, gateAt = order.at;
-  let firstGateFill = gateAt;
+  let firstGateFill = Math.min(gateAt, s.pendingMakerRecheck!.firstGateFillAt!);
   for (const [filled, sample] of samples) {
     if (new D(filled).gt(0)) firstGateFill = Math.min(firstGateFill, sample.first);
   }

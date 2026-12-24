@@ -158,8 +158,20 @@ for (const variant of ['hedge', 'partial', 'legacy', 'interrupted', 'trade'] as 
   });
 }
 
+test('缺原持仓编号时，首次入账时间仍能证明现仓创建不晚于满成，允许原号回读时间变晚', async t => {
+  t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
+  const { f } = await paired(t);
+  assert.equal(f.ledger().pendingMakerRecheck?.firstGateFillAt, Number(f.orders[0].update_time));
+  f.mutateLedger(s => { delete s.pendingMakerRecheck!.positions!.GATE; });
+  f.restart();
+  t.mock.timers.tick(6000);
+  f.hooks.lookupReply = o => o === f.orders[0] ? { ...o, update_time: String(Date.now()) } : o;
+  await f.service.tick();
+  assert.equal(f.ledger().job?.status, 'running', f.ledger().job?.message);
+});
+
 for (const failure of ['查无', '原单非终态', '原单均价变化', '对冲回报不符', '挂单列表截断', '第二次读到挂单',
-  '首次读取前同量换仓', '成交时持仓编号不同',
+  '首次读取前同量换仓', '成交时持仓编号不同', '满成回读时间晚于换仓', '同身份创建晚于首次满成',
   '实仓不符', '同量换仓', '缺持仓身份', '持仓早于成交', '杠杆变化', 'L205 拒绝', '主动暂停', '急停', '授权到期', '核验中断重启'] as const) {
   test('满成冲突复核转人工且重启不重试：' + failure, async t => {
     t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
@@ -180,6 +192,18 @@ for (const failure of ['查无', '原单非终态', '原单均价变化', '对�
     if (failure === '成交时持仓编号不同') {
       assert.equal(f.ledger().pendingMakerRecheck?.positions?.GATE?.[0], f.ids.GATE);
       f.ids.GATE = '123';
+    }
+    if (failure === '满成回读时间晚于换仓' || failure === '同身份创建晚于首次满成') {
+      t.mock.timers.tick(5000);
+      const created = String(Date.now());
+      f.mutateLedger(s => {
+        if (failure === '满成回读时间晚于换仓') delete s.pendingMakerRecheck!.positions!.GATE;
+        else s.pendingMakerRecheck!.positions!.GATE = ['123', created];
+      });
+      f.restart();
+      t.mock.timers.tick(1000);
+      f.hooks.restPosition = r => r.symbol.startsWith('GATE_') ? { ...r, create_time: created, position_id: '123' } : r;
+      f.hooks.lookupReply = o => o === f.orders[0] ? { ...o, update_time: String(Date.now()) } : o;
     }
     if (failure === '持仓早于成交') f.hooks.restPosition = r => ({ ...r, update_time: String(Date.now() - 1000) });
     if (failure === 'L205 拒绝') hooks.denyOpen = true;
@@ -217,6 +241,7 @@ test('身份冲突、未决对冲、非分批、证据回退或已撤销授权�
     (s: typeof base) => { s.pendingIdentityConflict = true; },
     (s: typeof base) => { s.pendingOrderRegressed = true; },
     (s: typeof base) => { s.pendingMakerRecheck = {}; },
+    (s: typeof base) => { delete s.pendingMakerRecheck!.firstGateFillAt; },
     (s: typeof base) => { s.pendingReads = 1; },
     (s: typeof base) => { s.job!.plan.slice = '400'; },
     (s: typeof base) => { s.job!.ioc = s.job!.lastOrders[0]; },

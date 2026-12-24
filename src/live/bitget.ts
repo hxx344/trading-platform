@@ -150,7 +150,17 @@ function createBitgetRest({ market, fetchImpl, now, monotonic, timeoutMs }: Bitg
     if (!synced || stale() || end < start) return null;
     return { earliest: Math.max(start, synced.at) + synced.minOffset, latest: end + synced.maxOffset };
   }
-  return { signed, serverWindow };
+  function nonEmptyThrough(start: number, reportedAt: number | null): number {
+    const window = serverWindow(start);
+    const latest = window?.latest ?? now() + offset + CLOCK_ROUND_TRIP_MS / 2;
+    if (window && reportedAt !== null && reportedAt <= latest) return latest;
+    // 实仓仍展示。时间超前时下次先重新校时，保留交易所时间作为下界。
+    // 远超签名有效期的时间无法采信，按完整有效期隔离，防止错误日期永久挡住复核。
+    synced = null;
+    const limit = latest + TIMESTAMP_WINDOW_MS;
+    return window && reportedAt !== null ? Math.min(reportedAt, limit) : limit;
+  }
+  return { signed, serverWindow, nonEmptyThrough };
 }
 
 export interface BitgetSignedGetOptions { market?: BitgetMarket; fetchImpl?: FetchLike; now?: () => number; monotonic?: () => number; timeoutMs?: number }
@@ -325,14 +335,16 @@ export function createBitgetConnector(options: BitgetConnectorOptions): VenueCon
     if (!portfolioBinding || !isRecord(data)) return utaPositions(data);
     const keys = Object.keys(data);
     const emptyShape = keys.length === 0 || (keys.length === 1 && keys[0] === 'list' && data.list === null);
-    const positionWindow = rest.serverWindow(positionStart);
     if (!emptyShape) {
       const rows = utaPositions(data);
-      if (rows.length > 0 && positionWindow) {
-        lastNonEmpty = { userId: key.userId, version: key.credentialVersion, through: positionWindow.latest };
+      if (rows.length > 0) {
+        const previous = lastNonEmpty?.userId === key.userId && lastNonEmpty.version === key.credentialVersion ? lastNonEmpty.through : 0;
+        const through = Math.max(previous, rest.nonEmptyThrough(positionStart, requestTime));
+        lastNonEmpty = { userId: key.userId, version: key.credentialVersion, through };
       }
       return rows;
     }
+    const positionWindow = rest.serverWindow(positionStart);
     if (!positionWindow || requestTime === null || requestTime < positionWindow.earliest || requestTime > positionWindow.latest) {
       throw new ShapeError('持仓列表缺失，持仓回报时间无法确认');
     }

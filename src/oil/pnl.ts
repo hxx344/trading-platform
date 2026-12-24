@@ -414,7 +414,9 @@ export function createOilPnl({ file, connectors, accounts, now = Date.now, pnlTi
       const prefix = allPrefixes[index]!;
       const loIdx = below(prefix.times, start);
       // 同一账户的 CL / BZ 可能不同步。绩效对账只能用两个合约都覆盖的时点。
-      const hiIdx = atMost(prefix.times, reconcile ? Math.min(current, sync[index]!.coveredUntil ?? 0) : current);
+      const hiIdx = reconcile
+        ? below(prefix.times, Math.min(current + 1, sync[index]!.coveredUntil ?? 0))
+        : atMost(prefix.times, current);
       const symMap: Record<string, Record<LedgerKind, bigint>> = {};
       for (const kind of KINDS) {
         const diff = hiIdx > loIdx ? prefix.cum[kind][hiIdx]! - prefix.cum[kind][loIdx]! : 0n;

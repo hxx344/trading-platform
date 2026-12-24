@@ -340,3 +340,22 @@ test('原油盈亏库：晚到的账单早于已有账单时重建累计和，�
     pnl.close();
   } finally { s.done(); }
 });
+
+test('绩效账户流水按两合约共同的排除上界汇总，下一轮才确认边界成交', async () => {
+  const s = storeSetup();
+  try {
+    const pnl = s.open();
+    try {
+      s.a.ledger = [entry('cl-edge', T0, 'funding', '-3.13'), entry('bz-edge', T0, 'funding', '2', 'BZUSDT')];
+      await pnl.syncLedgers();
+      const funding = () => pnl.analytics('7d', T0 - MINUTE, s.clock.now).body.accounts[0]!.symbols.map(l => l.funding);
+      assert.deepEqual(funding(), ['0', '0']);
+      s.clock.now += MINUTE;
+      let checked = 0;
+      await pnl.syncLedgers(() => ++checked > 1);
+      assert.deepEqual(funding(), ['0', '0']);
+      await pnl.syncLedgers();
+      assert.deepEqual(funding(), ['-3.13', '2']);
+    } finally { pnl.close(); }
+  } finally { s.done(); }
+});

@@ -319,7 +319,13 @@ export function serializeAnalyticsCsv(
   const limit = Math.min(rows.length, maxRows);
   for (let i = 0; i < limit; i++) {
     const row = rows[i]!;
-    const line = headers.map(h => sanitizeAnalyticsCsvCell(row[h])).join(',');
+    const line = headers.map(h => {
+      const value = row[h];
+      // 仅对账单金额列接受规范十进制字面量，保留负号和原始精度。
+      if (row.module === 'oil-account' && ['account_realized_usdt','account_fee_cost_usdt','account_funding_usdt','unassigned_usdt'].includes(h) &&
+          typeof value === 'string' && /^-?(?:0|[1-9]\d{0,59})(?:\.\d{1,18})?$/.test(value)) return value;
+      return sanitizeAnalyticsCsvCell(value);
+    }).join(',');
     const lineBytes = Buffer.byteLength(line, 'utf8') + 1;
     if (bytes + lineBytes > maxBytes) {
       truncated = true;

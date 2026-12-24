@@ -199,10 +199,10 @@ test('旧账户往返与同步失败的原油账单均不能因期末相符归�
   const { db, book } = dbFixture();
   t.after(() => db.close());
   book('1245aabb-380c-46ee-893a-710203040506', 'CLUSDT', '5', '60');
-  for (const error of ['offline', null]) {
+  for (const [error, through] of [['offline', end], [null, end - 100], [null, end]] as const) {
     const report = await collectPnlAttribution({ now, storeDb: db, oilEnabled: true, oilSnapshot: () => ({
       keys: [account], body: { start, totals: { realized: '50', fee: '-1', funding: '1' },
-        accounts: [{ venue: 'binance', ledger: { error, start, coveredUntil: end, syncedAt: end },
+        accounts: [{ venue: 'binance', ledger: { error, start, coveredUntil: through, syncedAt: end },
           symbols: [{ symbol: 'CLUSDT', realized: '50', fee: '-1', funding: '1.25' }],
           positions: { receivedAt: end, rows: [{ symbol: 'CLUSDT', side: 'long', quantity: '5' }] } }] },
     }) }, '7d');
@@ -210,8 +210,15 @@ test('旧账户往返与同步失败的原油账单均不能因期末相符归�
     assert.equal(report.sharedHoldings![0]!.external, '0');
     assert.deepEqual(oil.balances![0]!.references, ['1245aabb / 1']);
     const stmt = report.oilSettlements![0]!;
-    assert.equal(stmt.unassigned, error ? null : '50.25');
-    assert.equal(stmt.feeCost, error ? null : '1');
+    assert.equal(stmt.through, through - 1);
+    assert.equal(stmt.unassigned, error || through === end - 100 ? null : '50.25');
+    assert.equal(stmt.feeCost, error || through === end - 100 ? null : '1');
+    if (stmt.unassigned) {
+      Object.assign(stmt, { realized: '-2.123456789', feeCost: '-0.01', funding: '-1', unassigned: '-3.113456789' });
+      const csv = formatAnalyticsExport({ attribution: report, generatedAt: end, range: '7d' } as AnalyticsOverviewReport,
+        'positions', 'csv').body;
+      assert.match(csv, /,-2\.123456789,-0\.01,-1,-3\.113456789,/);
+    }
     assert.equal(oil.netPnlUsd, null);
     assert.equal(oil.grossPnlUsd, null);
     assert.equal(report.totals.netPnlUsd, null);

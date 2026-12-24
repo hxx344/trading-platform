@@ -157,13 +157,14 @@ export function applyLegBalances(rows: StrategyAttributionRow[], history: LegsWi
       const from = finiteNum(oil.body.start);
       const sync = isObj(raw.ledger) ? raw.ledger : null;
       const through = finiteNum(sync?.coveredUntil), updated = finiteNum(sync?.syncedAt), since = finiteNum(sync?.start);
-      const ready = from !== null && since !== null && since <= from && through !== null && through >= from &&
-        through >= (lastFill.get(account) ?? 0) && through <= end && end - through <= 600_000 &&
+      // 连接器只保证 [from, coveredUntil)，显示和导出最后已证实的毫秒。
+      const ready = from !== null && since !== null && since <= from && through !== null && through > from &&
+        through > (lastFill.get(account) ?? 0) && through <= end && end - through <= 600_000 &&
         updated !== null && updated >= through && updated <= end && !sync?.error && !sync?.failedAt;
       for (const item of raw.symbols) {
         if (!isObj(item) || (item.symbol !== 'CLUSDT' && item.symbol !== 'BZUSDT')) continue;
         const line: OilAccountSettlement = { account: alias(account, raw.venue), contract: item.symbol, start: from,
-          through, realized: null, feeCost: null, funding: null, unassigned: null, note: '账单缺失、过期或尚未覆盖成交' };
+          through: through !== null && through > 0 ? through - 1 : null, realized: null, feeCost: null, funding: null, unassigned: null, note: '账单缺失、过期或尚未覆盖成交' };
         if (ready && typeof item.realized === 'string' && typeof item.fee === 'string' && typeof item.funding === 'string') {
           try {
             const realized = units(item.realized), fee = units(item.fee), funding = units(item.funding);

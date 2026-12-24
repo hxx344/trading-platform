@@ -50,8 +50,8 @@ export interface VarLighterViews {
   liveDismiss(body: unknown, command?: DexCommandWrite): unknown;
   liveResume(body?: unknown, command?: DexCommandWrite): unknown;
   scalp(options?: { touch?: boolean }): unknown;
-  scalpTelemetry(hours: string | null, limit: string | null, symbol: string | null): unknown;
-  scalpProfit(hours: string | null, points: string | null, symbol: string | null): unknown;
+  scalpTelemetry(hours: string | null, limit: string | null, symbol: string | null, reportAt?: number): unknown;
+  scalpProfit(hours: string | null, points: string | null, symbol: string | null, reportAt?: number): unknown;
   scalpConfig(body: unknown, command?: DexCommandWrite): Promise<unknown> | unknown;
   scalpClose(body: unknown, command?: DexCommandWrite): unknown;
   scalpDismiss(body: unknown, command?: DexCommandWrite): unknown;
@@ -136,8 +136,8 @@ export function varLighterViews(holder: VarLighterHolder): VarLighterViews {
     liveDismiss: (body, command) => engine().views.liveDismiss(body, command),
     liveResume: (body, command) => engine().views.liveResume(body, command),
     scalp: options => engine().views.scalp(options),
-    scalpTelemetry: (hours, limit, symbol) => engine().views.scalpTelemetry(hours, limit, symbol),
-    scalpProfit: (hours, points, symbol) => engine().views.scalpProfit(hours, points, symbol),
+    scalpTelemetry: (hours, limit, symbol, reportAt) => engine().views.scalpTelemetry(hours, limit, symbol, reportAt),
+    scalpProfit: (hours, points, symbol, reportAt) => engine().views.scalpProfit(hours, points, symbol, reportAt),
     scalpConfig: (body, command) => engine().views.scalpConfig(body, command),
     scalpClose: (body, command) => engine().views.scalpClose(body, command),
     scalpDismiss: (body, command) => engine().views.scalpDismiss(body, command),
@@ -319,11 +319,11 @@ export async function routePage(views: VarLighterViews, request: DexPageRequest,
     if (method === 'GET' && path === 'scalp') return { status: 200, body: views.scalp({ touch: request.noFetch !== true }) };
     if (method === 'GET' && path === 'scalp/telemetry') {
       const q = parseScalpTelemetryQuery(query);
-      return { status: 200, body: views.scalpTelemetry(q.hours, q.limit, q.symbol) };
+      return { status: 200, body: views.scalpTelemetry(q.hours, q.limit, q.symbol, ...(request.reportAt ? [request.reportAt] : [])) };
     }
     if (method === 'GET' && path === 'scalp/profit') {
       const q = parseScalpProfitQuery(query);
-      return { status: 200, body: views.scalpProfit(q.hours, q.points, q.symbol) };
+      return { status: 200, body: views.scalpProfit(q.hours, q.points, q.symbol, ...(request.reportAt ? [request.reportAt] : [])) };
     }
     if (method === 'POST' && path === 'scalp/config') return { status: 200, body: await views.scalpConfig(body, command) };
     if (method === 'POST' && path === 'scalp/close') return { status: 200, body: views.scalpClose(body, command) };

@@ -4150,6 +4150,7 @@ export function createBitgetKoruEngine(options: BitgetKoruEngineOptions): Bitget
 
   return {
     stateView,
+    performanceOrders: () => store.performanceOrders(),
     overview,
     refreshMarket,
     tickAuto,

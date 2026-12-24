@@ -28,7 +28,7 @@ import {
 
 export interface DexExecutionReader {
   readLive(signal: AbortSignal): Promise<unknown>;
-  readScalpTelemetry(hours: number, signal: AbortSignal): Promise<unknown>;
+  readScalpTelemetry(hours: number, signal: AbortSignal, asOf: number): Promise<unknown>;
   readMaker(signal: AbortSignal): Promise<unknown>;
 }
 
@@ -695,6 +695,7 @@ async function collectDexExecRows(
   collectors: ExecutionQualityCollectors,
   range: AnalyticsRange,
   windowStartMs: number | null,
+  nowMs: number,
   timeoutMs: number,
   missingSources: string[],
   signal?: AbortSignal,
@@ -711,7 +712,7 @@ async function collectDexExecRows(
   const scalpTelemetryHours = Math.min(336, rangeHours(range));
   const [liveRes, scalpRes, makerRes] = await Promise.allSettled([
     boundedLocalRead(s => collectors.dex!.readLive(s), timeoutMs, signal),
-    boundedLocalRead(s => collectors.dex!.readScalpTelemetry(scalpTelemetryHours, s), timeoutMs, signal),
+    boundedLocalRead(s => collectors.dex!.readScalpTelemetry(scalpTelemetryHours, s, nowMs), timeoutMs, signal),
     boundedLocalRead(s => collectors.dex!.readMaker(s), timeoutMs, signal),
   ]);
 
@@ -895,7 +896,7 @@ async function collectDexExecRows(
         partialFillRate: orders.length > 0 ? round4(partialOrders / orders.length) : null,
         residualLegRate: null,
         stuckOrderRate: sent > 0 ? round4(otherZero / sent) : null,
-        dataQuality: 'complete',
+        dataQuality: range === '7d' && summary?.truncated !== true ? 'complete' : 'partial',
         notes,
       },
       latencySamplesMs: latencySamples,
@@ -1090,7 +1091,7 @@ export async function collectExecutionQuality(
 
   const nativeEnabled = Boolean(collectors.nativeEnabled?.());
 
-  const dexItems = await collectDexExecRows(collectors, range, windowStartMs, timeoutMs, missingSources, signal);
+  const dexItems = await collectDexExecRows(collectors, range, windowStartMs, nowMs, timeoutMs, missingSources, signal);
 
   const items: ModuleExecutionInternal[] = [
     collectLegsExec('oil', '原油双腿', '#/oil', Boolean(collectors.oilEnabled), legsSnapshot),

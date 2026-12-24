@@ -78,7 +78,6 @@ import {
 import {
   SCALP_PROFIT_DEFAULT_HOURS,
   SCALP_PROFIT_DEFAULT_POINTS,
-  SCALP_PROFIT_HOUR_MS,
   SCALP_PROFIT_MAX_HOURS,
   SCALP_PROFIT_MAX_POINTS,
   SCALP_PROFIT_MAX_SCAN,
@@ -1965,16 +1964,21 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
     if (parseScalpPairKey(symbolRaw) === null) return reject('invalid_params', 'symbol 须为剥头皮配对键（如 binance:NVDAUSDT|entropy:NVDA）', 400);
     return symbolRaw;
   }
-  function scalpTelemetryView(hoursRaw?: string | null, limitRaw?: string | null, symbolRaw?: string | null): ScalpTelemetryView {
+  // 既有页面继续使用滚动小时。仅分析进程指定截止点时与资产日净值同取北京时间日界。
+  function scalpWindow(time: number, hours: number, max: number, align: boolean) {
+    const midnight = time - (time + 28_800_000) % 86_400_000;
+    return Math.max(0, time - max * 3_600_000, (align ? midnight : time) - hours * 3_600_000);
+  }
+  function scalpTelemetryView(hoursRaw?: string | null, limitRaw?: string | null, symbolRaw?: string | null, reportAt?: number): ScalpTelemetryView {
     scalpOf();
     const hours = parseTelemetryInt(hoursRaw, 1, SCALP_TELEMETRY_MAX_HOURS, SCALP_TELEMETRY_DEFAULT_HOURS, 'hours');
     const limit = parseTelemetryInt(limitRaw, 0, SCALP_TELEMETRY_MAX_LIMIT, SCALP_TELEMETRY_DEFAULT_LIMIT, 'limit');
     const symbol = parseOptionalScalpSymbol(symbolRaw);
-    const time = now();
-    const cacheKey = `${hours}:${limit}:${symbol ?? ''}`;
+    const time = reportAt ?? now();
+    const cacheKey = `${hours}:${limit}:${symbol ?? ''}:${reportAt ?? ''}`;
     const hit = scalpTelemetryCache.get(cacheKey, time);
     if (hit) return hit;
-    const from = Math.max(0, time - hours * SCALP_TELEMETRY_HOUR_MS);
+    const from = scalpWindow(time, hours, SCALP_TELEMETRY_MAX_HOURS, reportAt !== undefined);
     const rawSummaryRows = store.scalpOrderSummaryRows(from, time, symbol, SCALP_TELEMETRY_MAX_SCAN + 1);
     const truncated = rawSummaryRows.length > SCALP_TELEMETRY_MAX_SCAN;
     const summaryRows = truncated ? rawSummaryRows.slice(0, SCALP_TELEMETRY_MAX_SCAN) : rawSummaryRows;
@@ -2031,16 +2035,16 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
     };
     return scalpTelemetryCache.set(cacheKey, time, view);
   }
-  function scalpProfitView(hoursRaw?: string | null, pointsRaw?: string | null, symbolRaw?: string | null): ScalpProfitView {
+  function scalpProfitView(hoursRaw?: string | null, pointsRaw?: string | null, symbolRaw?: string | null, reportAt?: number): ScalpProfitView {
     scalpOf();
     const hours = parseTelemetryInt(hoursRaw, 0, SCALP_PROFIT_MAX_HOURS, SCALP_PROFIT_DEFAULT_HOURS, 'hours');
     const points = parseTelemetryInt(pointsRaw, 0, SCALP_PROFIT_MAX_POINTS, SCALP_PROFIT_DEFAULT_POINTS, 'points');
     const symbol = parseOptionalScalpSymbol(symbolRaw);
-    const time = now();
-    const cacheKey = `${hours}:${points}:${symbol ?? ''}`;
+    const time = reportAt ?? now();
+    const cacheKey = `${hours}:${points}:${symbol ?? ''}:${reportAt ?? ''}`;
     const hit = scalpProfitCache.get(cacheKey, time);
     if (hit) return hit;
-    const queryFrom = hours === 0 ? 0 : Math.max(0, time - hours * SCALP_PROFIT_HOUR_MS);
+    const queryFrom = hours === 0 ? 0 : scalpWindow(time, hours, SCALP_PROFIT_MAX_HOURS, reportAt !== undefined);
     const dbTotal = store.scalpTradesCount(queryFrom, time, symbol);
     const dbTruncated = dbTotal > SCALP_PROFIT_MAX_SCAN;
     const dbRows = dbTotal === 0

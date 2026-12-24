@@ -61,6 +61,13 @@ export interface Ledger extends PendingEvidence {
   pendingAt: number | null;
 }
 export interface Command { requestId: string; operation: string; subject: string; hash: string }
+type StoredExecution = Order & { _performanceBinding?: string };
+function readExecution(payload: string) {
+  const parsed = JSON.parse(payload) as StoredExecution;
+  const binding = parsed._performanceBinding;
+  delete parsed._performanceBinding;
+  return { order: parsed as Order, binding };
+}
 export interface ExecutionRecord { rowid: number; jobId: string | null; order: Order }
 interface Decision extends Command { at: number; receipt: Receipt | null; rejection: string | null }
 export const conflict = (message: string) => new ContractError(409, 'precondition_failed', message);
@@ -214,7 +221,7 @@ export function openLedger(dir: string, assertWriter: () => void, onBlock?: () =
       if (reject && s.updateCmdReject.run(reject.rejection, reject.requestId).changes !== 1) {
         throw conflict('未找到待更新的命令记录');
       }
-      if (order) s.insertExec.run(order.text, draft.job!.id, JSON.stringify(order));
+      if (order) s.insertExec.run(order.text, draft.job!.id, JSON.stringify({ ...order, _performanceBinding: draft.bindingVersion }));
       if ((commits + 1) % 64 === 0) {
         s.pruneCmds.run(draft.leverage?.requestId ?? null, result?.requestId ?? reject?.requestId ?? null);
         s.pruneExecs.run(draft.job?.id ?? null);
@@ -384,12 +391,30 @@ export function openLedger(dir: string, assertWriter: () => void, onBlock?: () =
   }
   return {
     get state() { return state; }, get revision() { return revision; },
+    performanceOrders() {
+      assertOpen();
+      const owned = ownedSymbolMap(state.owned, state.ownedBySymbol);
+      const pending = !!(state.job?.pending || state.job?.ioc || state.rebalance?.pending || state.inBatch || blocked());
+      const raw = db?.prepare('SELECT rowid, jobId, payload FROM executions ORDER BY rowid DESC LIMIT 5001').all() ?? [];
+      const orders: Order[] = [];
+      let gap = raw.length > 5000;
+      let previous = 0;
+      for (const row of raw.slice(0, 5000).reverse()) {
+        const rowid = Number(row.rowid);
+        if (rowid !== previous + 1) gap = true;
+        previous = rowid;
+        const { order, binding } = readExecution(String(row.payload));
+        if (binding === state.bindingVersion || (binding === undefined && state.job && row.jobId === state.job.id)) orders.push(order);
+        else if (!binding) gap = true;
+      }
+      return { orders, owned, pending, gap };
+    },
     // The executions index retains this job across pruning. Never use the 20-row display tail as a ledger.
     currentExecutions(limit: number): Order[] {
       assertOpen();
       if (!db || !state.job) return [];
       return db.prepare('SELECT payload FROM executions WHERE jobId=? ORDER BY rowid LIMIT ?')
-        .all(state.job.id, limit).map(row => JSON.parse(String(row.payload)) as Order);
+        .all(state.job.id, limit).map(row => readExecution(String(row.payload)).order);
     },
     recentExecutions(limit: number): { rows: ExecutionRecord[]; truncated: boolean } {
       assertOpen();
@@ -403,7 +428,7 @@ export function openLedger(dir: string, assertWriter: () => void, onBlock?: () =
         rows: sliced.map(row => ({
           rowid: Number(row.rowid),
           jobId: row.jobId === null ? null : String(row.jobId),
-          order: JSON.parse(String(row.payload)) as Order,
+          order: readExecution(String(row.payload)).order,
         })),
         truncated,
       };

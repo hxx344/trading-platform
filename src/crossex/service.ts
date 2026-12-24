@@ -2840,6 +2840,10 @@ export function openCrossEx({ dividendDesk, dir, assertWriter, now = Date.now, m
 
   return {
     state, history, openingHistory, readonlyState, latestAccount, readCredentialsForReuse, l205Claims,
+    performanceOrders() {
+      const account = latestAccount()?.account;
+      return { ...book.performanceOrders(), account: account?.uid === book.state.binding?.uid ? account : undefined };
+    },
     catalog: (q: CatalogQuery) => catalogSvc.search(q),
     async dividendFx() {
       const binding = book.state.binding;

@@ -48,12 +48,15 @@ export interface AnalyticsWiringInput {
     nativeConfigured(): boolean;
   } | null;
   oilPnl?: {
+    analytics?(range: '7d' | '30d' | '90d', since: number | null, at: number): { body: unknown; keys: string[] };
     read(options: { range?: '7d' | '30d' | '90d'; page?: number }): unknown;
   } | null;
   oilEnabled?: boolean;
   hynixEnabled?: boolean;
   goldoilEnabled?: boolean;
   exdivArb?: {
+    bitgetKoru?: Pick<import('../../exdiv-arb/bitget-koru/types.ts').BitgetKoruEngine, 'performanceOrders'> | null;
+    bitgetKoruDegradedReason?: string | null;
     degradedReason: string | null;
     engine?: {
       stateView(options?: { readonly?: boolean }): unknown;
@@ -76,6 +79,7 @@ export interface AnalyticsWiringInput {
   } | null;
   crossEx?: () => {
     readonlyState(): unknown;
+    performanceOrders?: import('../../crossex/service.ts').CrossExService['performanceOrders'];
   } | undefined;
   options?: {
     running(): unknown;
@@ -139,8 +143,9 @@ function buildDexReaders(dexForward: DexForward, shared = false): {
     path: string,
     query: [string, string][],
     signal: AbortSignal,
+    reportAt?: number,
   ): Promise<unknown> => {
-    const reply = await dexForward.page({ method: 'GET', path, query, noFetch: true }, signal);
+    const reply = await dexForward.page({ method: 'GET', path, query, noFetch: true, ...(reportAt ? { reportAt } : {}) }, signal);
     return reply.status === 200 ? reply.body : null;
   };
 
@@ -148,10 +153,10 @@ function buildDexReaders(dexForward: DexForward, shared = false): {
   const baseMaker = (signal: AbortSignal) => getJson('maker', [], signal);
   const readLive = shared ? memoAsync(baseLive) : baseLive;
   const readMaker = shared ? memoAsync(baseMaker) : baseMaker;
-  const readScalpProfit = (hours: number, signal: AbortSignal) =>
-    getJson('scalp/profit', [['hours', String(hours)], ['points', '0']], signal);
-  const readScalpTelemetry = (hours: number, signal: AbortSignal) =>
-    getJson('scalp/telemetry', [['hours', String(hours)], ['limit', '200']], signal);
+  const readScalpProfit = (hours: number, signal: AbortSignal, asOf: number) =>
+    getJson('scalp/profit', [['hours', String(hours)], ['points', '0']], signal, asOf);
+  const readScalpTelemetry = (hours: number, signal: AbortSignal, asOf: number) =>
+    getJson('scalp/telemetry', [['hours', String(hours)], ['limit', '200']], signal, asOf);
 
   return {
     attribution: { readLive, readScalpProfit, readMaker },
@@ -163,7 +168,7 @@ function buildCollectorPair(
   input: AnalyticsWiringInput,
   fixedNow: () => number,
   dedupe: boolean,
-  readExternalArb?: ((range: AnalyticsRange) => ReturnType<ExternalArbCoordinator['readReport']>) | null,
+  readExternalArb?: ((range: AnalyticsRange, asOf: number) => ReturnType<ExternalArbCoordinator['readReport']>) | null,
 ): { attribution: PnlAttributionCollectors; execution: ExecutionQualityCollectors } {
   const dexReaders = input.dexForward ? buildDexReaders(input.dexForward, dedupe) : null;
 
@@ -204,12 +209,17 @@ function buildCollectorPair(
     ipcTimeoutMs: input.ipcTimeoutMs,
     storeDb: input.storeDb ?? null,
     readLegs,
+    oilSnapshot: input.oilPnl?.analytics,
+    fullLegs: input.storeDb ? () => readLegs!(null) : undefined,
     oilEnabled: Boolean(input.oilEnabled),
     oilPnl: input.oilPnl ? range => input.oilPnl!.read({ range, page: 0 }) : null,
     hynixEnabled: Boolean(input.hynixEnabled),
     goldoilEnabled: Boolean(input.goldoilEnabled),
     nativeEnabled: () => Boolean(input.executor?.nativeConfigured()),
     crossExState,
+    crossOrders: () => input.crossEx?.()?.performanceOrders?.(),
+    bitgetOrders: input.exdivArb?.bitgetKoru?.performanceOrders,
+    bitgetUnavailable: !!input.exdivArb?.bitgetKoruDegradedReason,
     exdivArb: input.exdivArb && exdivState ? {
       degradedReason: () => input.exdivArb!.degradedReason,
       state: exdivState,
@@ -232,8 +242,8 @@ function buildCollectorPair(
     mevState,
     dex: dexReaders?.attribution ?? null,
     externalArb: readExternalArb
-      ? async range => {
-        const res = await readExternalArb(range);
+      ? async (range, asOf) => {
+        const res = await readExternalArb(range, asOf);
         return { antRow: res.antRow, apyxOnchainRow: res.apyxOnchainRow };
       }
       : null,
@@ -296,7 +306,7 @@ export function openAnalytics(input: AnalyticsWiringInput): AnalyticsRuntime {
     })
     : undefined;
 
-  const standaloneReadExt = externalArb ? (range: AnalyticsRange) => externalArb.readReport(range) : null;
+  const standaloneReadExt = externalArb ? (range: AnalyticsRange, asOf: number) => externalArb.readReport(range, asOf) : null;
   const standalone = buildCollectorPair(input, now, false, standaloneReadExt);
 
   const views: AnalyticsHttpViews = {
@@ -326,7 +336,7 @@ export function openAnalytics(input: AnalyticsWiringInput): AnalyticsRuntime {
       const extSlot: { pending: ReturnType<ExternalArbCoordinator['readReport']> | null } = { pending: null };
       const sharedReadExt = externalArb
         ? (r: AnalyticsRange) => {
-          if (!extSlot.pending) extSlot.pending = externalArb.readReport(r);
+          if (!extSlot.pending) extSlot.pending = externalArb.readReport(r, generatedAt);
           return extSlot.pending;
         }
         : null;

@@ -12,8 +12,17 @@ export interface LegJobSummary {
   module: LegsMarketModule;
   status: string;
   createdAt: number;
+  action?: string | null;
+  manual?: boolean;
   legs: ReadonlyArray<{
     index: number;
+    account?: string | null;
+    venue?: string | null;
+    symbol?: string | null;
+    side?: string | null;
+    factor?: string | null;
+    baseline?: string | null;
+    settle?: string | null;
     orderSide: string | null;
     quantity: number | null;
     bid: number | null;
@@ -31,12 +40,16 @@ export interface LegOperationSummary {
   averagePrice: number | null;
   sentAt: number | null;
   lastCheckedAt: number | null;
+  quantityText?: string | null;
+  priceText?: string | null;
+  uncertain?: boolean;
 }
 
 export interface LegsWindowSnapshot {
   jobsByModule: Record<LegsMarketModule, LegJobSummary[]>;
   opsByModule: Record<LegsMarketModule, LegOperationSummary[]>;
   truncated: boolean;
+  malformed?: boolean;
 }
 
 const MAX_JOBS_SCAN = 5_000;
@@ -62,9 +75,10 @@ export function readLegsWindow(db: DatabaseSync, windowStartMs: number | null): 
   const jobToModule = new Map<string, LegsMarketModule>();
 
   const rows = windowStartMs === null
-    ? db.prepare('SELECT id, status, created_at, json FROM jobs ORDER BY created_at DESC LIMIT ?').all(MAX_JOBS_SCAN + 1)
-    : db.prepare('SELECT id, status, created_at, json FROM jobs WHERE created_at >= ? ORDER BY created_at DESC LIMIT ?').all(windowStartMs, MAX_JOBS_SCAN + 1);
+    ? db.prepare('SELECT id, status, created_at, json FROM jobs ORDER BY created_at DESC, rowid DESC LIMIT ?').all(MAX_JOBS_SCAN + 1)
+    : db.prepare('SELECT id, status, created_at, json FROM jobs WHERE created_at >= ? ORDER BY created_at DESC, rowid DESC LIMIT ?').all(windowStartMs, MAX_JOBS_SCAN + 1);
 
+  let malformed = false;
   const truncated = rows.length > MAX_JOBS_SCAN;
   const keptRows = truncated ? rows.slice(0, MAX_JOBS_SCAN) : rows;
   const jobIds: string[] = [];
@@ -75,22 +89,29 @@ export function readLegsWindow(db: DatabaseSync, windowStartMs: number | null): 
     const status = strOrNull(rawRow.status);
     const createdAt = typeof rawRow.created_at === 'number' && Number.isFinite(rawRow.created_at) ? rawRow.created_at : null;
     const jsonText = typeof rawRow.json === 'string' ? rawRow.json : null;
-    if (!id || !status || createdAt === null || !jsonText) continue;
+    if (!id || !status || createdAt === null || !jsonText) { malformed = true; continue; }
 
     let parsed: unknown;
-    try { parsed = JSON.parse(jsonText); } catch { continue; }
-    if (!isObj(parsed)) continue;
+    try { parsed = JSON.parse(jsonText); } catch { malformed = true; continue; }
+    if (!isObj(parsed)) { malformed = true; continue; }
 
     const rawLegs = Array.isArray(parsed.legs) ? parsed.legs.filter(isObj) : [];
+    // 执行器的离线/模拟账户不进入实盘统计，旧的无身份行只供执行质量统计。
+    if (rawLegs.some(l => typeof l.accountKey === 'string' && l.accountKey.split(':')[1] === 'simulated')) continue;
     const symbols = rawLegs
       .map(leg => strOrNull(leg.symbol))
       .filter((sym): sym is string => sym !== null);
     const mod = classifyJobModule(parsed, symbols);
 
     const legs = rawLegs.map((leg, idx) => {
+      const instrument = isObj(leg.instrument) ? leg.instrument : null;
       const quote = isObj(leg.quote) ? leg.quote : null;
       return {
         index: typeof leg.index === 'number' ? leg.index : idx,
+        account: strOrNull(leg.accountKey), venue: strOrNull(leg.venue),
+        symbol: strOrNull(leg.symbol), side: strOrNull(leg.side),
+        baseline: strOrNull(leg.baseline),
+        factor: strOrNull(instrument?.contractSize), settle: strOrNull(instrument?.settleAsset),
         orderSide: strOrNull(leg.orderSide),
         quantity: parseDecimalNum(leg.quantity),
         bid: quote ? parseDecimalNum(quote.bid) : null,
@@ -98,17 +119,17 @@ export function readLegsWindow(db: DatabaseSync, windowStartMs: number | null): 
       };
     });
 
-    jobsByModule[mod].push({ id, module: mod, status, createdAt, legs });
+    jobsByModule[mod].push({ id, module: mod, status, createdAt, legs, action: strOrNull(parsed.action), manual: status === 'attention' || parsed.acknowledgedAt != null || !!parsed.fourLegQuantityIssue });
     jobToModule.set(id, mod);
     jobIds.push(id);
   }
 
   if (jobIds.length === 0) {
-    return { jobsByModule, opsByModule, truncated };
+    return { jobsByModule, opsByModule, truncated, ...(malformed ? { malformed } : {}) };
   }
 
   const opRows = db.prepare(
-    'SELECT id, job_id, leg, state, json FROM operations WHERE job_id IN (SELECT value FROM json_each(?))',
+    'SELECT id, job_id, leg, state, json FROM operations WHERE job_id IN (SELECT value FROM json_each(?)) ORDER BY rowid ASC',
   ).all(JSON.stringify(jobIds));
 
   for (const rawOp of opRows) {
@@ -118,14 +139,14 @@ export function readLegsWindow(db: DatabaseSync, windowStartMs: number | null): 
     const leg = typeof rawOp.leg === 'number' && Number.isFinite(rawOp.leg) ? rawOp.leg : null;
     const state = strOrNull(rawOp.state);
     const jsonText = typeof rawOp.json === 'string' ? rawOp.json : null;
-    if (!id || !jobId || leg === null || !state || !jsonText) continue;
+    if (!id || !jobId || leg === null || !state || !jsonText) { malformed = true; continue; }
 
     const mod = jobToModule.get(jobId);
     if (!mod) continue;
 
     let parsed: unknown;
-    try { parsed = JSON.parse(jsonText); } catch { continue; }
-    if (!isObj(parsed)) continue;
+    try { parsed = JSON.parse(jsonText); } catch { malformed = true; continue; }
+    if (!isObj(parsed)) { malformed = true; continue; }
 
     const request = isObj(parsed.request) ? parsed.request : null;
     const requestedQty = request ? parseDecimalNum(request.quantity) : null;
@@ -139,6 +160,10 @@ export function readLegsWindow(db: DatabaseSync, windowStartMs: number | null): 
       jobId,
       leg,
       state,
+      quantityText: strOrNull(parsed.filledQuantity), priceText: strOrNull(parsed.averagePrice),
+      uncertain: (parsed.id != null && parsed.id !== id) || (parsed.jobId != null && parsed.jobId !== jobId) ||
+        (parsed.leg != null && parsed.leg !== leg) || parsed.releasedAt != null || !!parsed.varDisputedFill || parsed.state !== state ||
+        !['filled','canceled','rejected','not-sent','not-created'].includes(state),
       requestedQty,
       filledQty,
       averagePrice,
@@ -147,5 +172,5 @@ export function readLegsWindow(db: DatabaseSync, windowStartMs: number | null): 
     });
   }
 
-  return { jobsByModule, opsByModule, truncated };
+  return { jobsByModule, opsByModule, truncated, ...(malformed ? { malformed } : {}) };
 }

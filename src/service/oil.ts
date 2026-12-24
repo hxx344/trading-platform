@@ -147,6 +147,7 @@ export function openOilRules(oil: OilRuntime, dir: string, { now = Date.now, log
 
 /** The PnL and ledger reads (docs/oil.md section 9) as the page and the loops use them. */
 export interface OilPnlRuntime {
+  analytics?: ReturnType<typeof createOilPnl>['analytics'];
   read(query: { range?: PnlRange; page?: number }): unknown;
   sample(): Promise<void>;
   syncLedgers(stopped?: () => boolean): Promise<void>;

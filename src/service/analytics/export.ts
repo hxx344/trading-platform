@@ -179,12 +179,30 @@ function buildTable(
   }
 
   if (!('attribution' in overview)) throw new Error('缺少绩效总览报表');
+  if (kind === 'positions') {
+    const headers = ['window_start_ms','window_end_ms','module','account','contract','side','held','cost',
+      'turnover_usd','realized_gross_usd','oil','goldoil','actual','external','sampled_at','uncertain'] as const;
+    const bounds = { window_start_ms: overview.windowStartMs, window_end_ms: overview.windowEndMs };
+    const rows: Record<string, unknown>[] = overview.attribution.modules.flatMap(row =>
+      (row.balances ?? []).map(b => ({
+        ...bounds, module: row.module, account: b.account, contract: b.contract, side: b.side, held: b.held, cost: b.cost,
+        turnover_usd: b.turnoverUsd, realized_gross_usd: b.grossUsd, uncertain: b.uncertain,
+      })));
+    for (const b of overview.attribution.sharedHoldings ?? []) rows.push({
+      ...bounds, module: 'oil-shared', account: b.account, contract: b.contract, side: b.side, oil: b.oil,
+      goldoil: b.goldoil, actual: b.actual, external: b.external, sampled_at: b.sampledAt, uncertain: b.uncertain,
+    });
+    return { headers, rows };
+  }
   if (kind === 'attribution') {
     const headers = [
       'module', 'label', 'enabled', 'paper_only', 'data_quality',
       'gross_pnl_usd', 'fees_usd', 'funding_usd', 'slippage_usd', 'net_pnl_usd',
       'trade_count', 'win_count', 'win_rate',
       'paper_net_pnl_usd', 'live_net_pnl_usd', 'paper_vs_live_delta_usd',
+      'window_start_ms', 'window_end_ms', 'turnover_usd', 'after_fees_usd', 'unrealized_usd', 'margin_usd', 'sampled_at',
+      'principal_usd', 'capital_days', 'avg_principal_usd', 'peak_principal_usd', 'return_pct', 'daily_per_10k',
+      'simple_annual_pct', 'realized_drawdown_usd',
       'notes',
     ] as const;
     const rows = overview.attribution.modules.map(row => ({
@@ -204,6 +222,14 @@ function buildTable(
       paper_net_pnl_usd: row.paperVsLive?.paperNetPnlUsd ?? null,
       live_net_pnl_usd: row.paperVsLive?.liveNetPnlUsd ?? null,
       paper_vs_live_delta_usd: row.paperVsLive?.deltaUsd ?? null,
+      window_start_ms: overview.windowStartMs, window_end_ms: overview.windowEndMs,
+      turnover_usd: row.turnoverUsd ?? null, after_fees_usd: row.afterFeesUsd ?? null,
+      unrealized_usd: row.unrealizedUsd ?? null, margin_usd: row.marginUsd ?? null, sampled_at: row.sampledAt ?? null,
+      principal_usd: row.efficiency?.principalUsd ?? null, capital_days: row.efficiency?.capitalDays ?? null,
+      avg_principal_usd: row.efficiency?.averageUsd ?? null, peak_principal_usd: row.efficiency?.peakUsd ?? null,
+      return_pct: row.efficiency?.returnPct ?? null, daily_per_10k: row.efficiency?.dailyPer10k ?? null,
+      simple_annual_pct: row.efficiency?.simpleAnnualPct ?? null,
+      realized_drawdown_usd: row.efficiency?.realizedDrawdownUsd ?? null,
       notes: row.notes.join('；'),
     }));
     return { headers, rows };

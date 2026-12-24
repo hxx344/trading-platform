@@ -1,0 +1,184 @@
+import assert from 'node:assert/strict';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
+import test from 'node:test';
+import { openLedger } from '../src/crossex/ledger.ts';
+import type { Account, Job, Order } from '../src/crossex/types.ts';
+import { units } from '../src/decimal.ts';
+import type { BitgetKoruOrderRecord } from '../src/exdiv-arb/bitget-koru/types.ts';
+import { closedCapital } from '../src/service/analytics/capital.ts';
+import { formatAnalyticsExport } from '../src/service/analytics/export.ts';
+import { collectPnlAttribution } from '../src/service/analytics/pnl-attribution.ts';
+import { computePortfolioMetrics } from '../src/service/analytics/portfolio-metrics.ts';
+import { DAY_MS as D, windowBounds, type AnalyticsOverviewReport } from '../src/service/analytics/types.ts';
+import { openAnalytics } from '../src/service/analytics/wiring.ts';
+
+const end = Date.parse('2026-12-24T12:00:00+08:00');
+const start = Date.parse('2026-12-17T00:00:00+08:00');
+const now = () => end;
+const account = 'binance:mainnet:personal-key';
+const symbol = 'GATE_FUTURE_KORU_USDT';
+
+test('北京日界与同一次截止点传入组合、短线、外部套利和原油', async () => {
+  assert.deepEqual(windowBounds('7d', end), { windowStartMs: start, windowEndMs: end });
+  assert.equal(computePortfolioMetrics({ range: '7d', nowMs: end, history: null, strategyRealizedNetPnlUsd: null, strategyRealizedPartial: true }).windowStartMs, start);
+  const seen: number[] = [];
+  const views = openAnalytics({ now, dexForward: { page: async request => {
+    if (request.path.startsWith('scalp/')) seen.push(request.reportAt!);
+    return { status: 200, body: { summary: {}, from: start, to: end } };
+  } } as NonNullable<Parameters<typeof openAnalytics>[0]['dexForward']>,
+    oilPnl: { read: () => assert.fail(), analytics: (_r, since, at) => {
+      assert.equal(since, start);
+      seen.push(at);
+      return { keys: [], body: null };
+    } },
+  });
+  try {
+    const report = await views.views.overview('7d', new AbortController().signal);
+    assert.equal(report.windowStartMs, start);
+    assert.deepEqual(seen, [end, end, end]);
+  } finally { views.close(); }
+  let at = 0;
+  const result = await collectPnlAttribution({ now, externalArb: async (_range, asOf) => { at = asOf; throw new Error('offline'); },
+    dex: { readLive: async () => null, readMaker: async () => null,
+      readScalpProfit: async () => ({ summary: { trades: 1 }, from: start + 1 }) } }, '7d');
+  assert.equal(at, end);
+  assert.equal(result.modules.find(m => m.module === 'dex-scalp')!.dataQuality, 'partial');
+});
+
+test('已平本金按重叠持有期加权，排除模拟、未平与重复，不把短持仓整年化成实际收益', async () => {
+  const trade = { id: 'a', mode: 'live', status: 'closed', entryUsdcRaw: '100000000', openedAt: start - D,
+    closedAt: start + D, realizedPnlUsd: 8, hedgeFeeUsd: 1 };
+  const items = [trade, { ...trade, id: 'b', openedAt: start, closedAt: start + 2 * D, realizedPnlUsd: -4 },
+    { ...trade, mode: 'observe' }, { ...trade, status: 'open' }];
+  const calc = closedCapital(items, false, end)!;
+  assert.deepEqual(calc, { trades: 2, principalUsd: 200, capitalDays: 400, averageUsd: 133.33,
+    peakUsd: 200, dailyPer10k: 100, returnPct: 2, simpleAnnualPct: 365, netUsd: 4, realizedDrawdownUsd: 4 });
+  assert.equal(closedCapital([...items, trade], false, end), undefined);
+  assert.equal(closedCapital([{ ...trade, closedAt: end + 1 }], false, end), undefined);
+  assert.equal(closedCapital([{ ...trade, entryUsdcRaw: '0' }], false, end), undefined);
+  const apyx = (extra: object) => collectPnlAttribution({ now, apyxExec: {
+    state: () => ({}), history: () => ({ items: [{ ...trade, ...extra }] }),
+  } }, '7d').then(r => r.modules.find(m => m.module === 'apyx-exec')!);
+  assert.equal((await apyx({})).efficiency?.dailyPer10k, 400);
+  assert.equal((await apyx({ hedgeFeeUsd: null })).efficiency, undefined);
+});
+
+function dbFixture() {
+  const db = new DatabaseSync(':memory:');
+  db.exec('CREATE TABLE jobs(id TEXT, status TEXT, created_at INTEGER, json TEXT); CREATE TABLE operations(id TEXT, job_id TEXT, leg INTEGER, state TEXT, json TEXT)');
+  function book(id: string, contract: string, qty: string, px: string, close = false, at = end - 100,
+    baseline = '0', gold = false, owner = account, extra = {}) {
+    const side = contract === 'SKHYUSDT' ? 'short' : 'long';
+    const action = close ? 'close' : 'open';
+    const leg = { index: 0, venue: 'binance', symbol: contract, side, baseline, accountKey: owner,
+      orderSide: (side === 'long') !== close ? 'buy' : 'sell', instrument: { contractSize: '2', settleAsset: 'USDT' } };
+    const legs = gold ? [leg, { ...leg, index: 1, symbol: 'XAUUSDT' }] : [leg];
+    db.prepare("INSERT INTO jobs VALUES(?, 'completed', ?, ?)").run(id, at, JSON.stringify({ action, legs }));
+    db.prepare("INSERT INTO operations VALUES(?, ?, 0, 'filled', ?)").run(id, id,
+      JSON.stringify({ state: 'filled', filledQuantity: qty, averagePrice: px, lastCheckedAt: at, ...extra }));
+  }
+  return { db, book };
+}
+
+test('跨日开仓重放成本、合约乘数、部分平空与外部调平，不泄漏账户或重复计入净额', async t => {
+  const { db, book } = dbFixture();
+  t.after(() => db.close());
+  book('one', 'SKHYUSDT', '2', '12', false, start - D);
+  book('two', 'SKHYUSDT', '2', '16', false, start, '2');
+  book('three', 'SKHYUSDT', '3', '11', true, end - 200, '4');
+  book('sim', 'SKHYUSDT', '100', '9', false, end - 120, '0', false, 'binance:simulated:test');
+  const read = () => collectPnlAttribution({ now, storeDb: db, hynixEnabled: true }, '7d');
+  const report = await read(), row = report.modules.find(m => m.module === 'hynix')!;
+  assert.equal(row.grossPnlUsd, 18);
+  assert.equal(row.turnoverUsd, 130);
+  assert.equal(row.balances?.[0]?.held, '1');
+  assert.equal(row.balances?.[0]?.cost, 14);
+  assert.equal(row.netPnlUsd, null);
+  assert.equal(report.totals.netPnlUsd, null);
+  assert.doesNotMatch(JSON.stringify(report), /personal-key/);
+  book('external', 'SKHYUSDT', '1', '10', true, end - 1, '3');
+  assert.equal((await read()).modules.find(m => m.module === 'hynix')!.grossPnlUsd, null);
+});
+
+test('CL 同账户按原油、金油、外部三份核对，缺仓与过期不推断外部，导出仅含别名', async t => {
+  const { db, book } = dbFixture();
+  t.after(() => db.close());
+  book('oil', 'CLUSDT', '5', '60');
+  book('gold', 'CLUSDT', '2', '63', false, end - 50, '5', true);
+  const read = (quantity: string, receivedAt = end) => collectPnlAttribution({ now, storeDb: db, oilEnabled: true,
+    goldoilEnabled: true, oilSnapshot: () => ({ keys: [account], body: {
+      start, totals: { realized: '50', fee: '-1', funding: '1' },
+      accounts: [{ venue: 'binance', positions: { receivedAt, rows: [{ symbol: 'CLUSDT', side: 'long', quantity }] } }],
+    } }) }, '7d');
+  const report = await read('10');
+  const line = report.sharedHoldings![0]!;
+  assert.deepEqual([line.actual, line.oil, line.goldoil, line.external], ['10', '5', '2', '3']);
+  assert.equal(report.modules.find(m => m.module === 'oil')!.netPnlUsd, null);
+  assert.equal((await read('6')).sharedHoldings![0]!.external, null);
+  assert.equal((await read('10', end - 120001)).sharedHoldings![0]!.actual, null);
+  const overview = { attribution: report, generatedAt: end, range: '7d', windowStartMs: start, windowEndMs: end } as AnalyticsOverviewReport;
+  const csv = formatAnalyticsExport(overview, 'positions', 'csv');
+  assert.match(csv.body, /oil-shared/);
+  assert.doesNotMatch(csv.body, /personal-key/);
+  assert.match(formatAnalyticsExport(overview, 'attribution', 'json').body, /capital_days/);
+});
+
+function order(id: string, close: boolean, at: number, price: string): Order {
+  return { id, text: 'local-' + id, venue: 'GATE', side: close ? 'SELL' : 'BUY', reduceOnly: close,
+    price, average: price, at, status: 'FILLED', terminal: true, filled: '1', qty: '1', fee: '0.1', feeCoin: 'USDT' };
+}
+
+test('CrossEx 跨任务回放隔离绑定，执行读模型不暴露新增字段，返佣保留符号', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'tp-cross-book-'));
+  const db = openLedger(dir, () => {}, undefined, now);
+  t.after(() => { db.close(); rmSync(dir, { recursive: true, force: true }); });
+  const first = order('1', false, start - 1, '50');
+  const second = { ...order('2', true, end, '55'), fee: '-0.2' };
+  db.update(s => { s.job = { id: 'first' } as Job; s.owned.GATE = '1'; }, undefined, first);
+  db.update(s => { s.job = { id: 'second' } as Job; s.owned.GATE = '0'; }, undefined, second);
+  assert.deepEqual(db.currentExecutions(10), [second]);
+  assert.deepEqual(db.recentExecutions(10).rows.map(r => r.order), [first, second]);
+  const read = () => collectPnlAttribution({ now, crossExState: () => ({ configured: true }),
+    crossOrders: () => ({ ...db.performanceOrders(), account: undefined }) }, '7d');
+  const cx = (await read()).modules.find(m => m.module === 'crossex')!;
+  assert.deepEqual([cx.grossPnlUsd, cx.afterFeesUsd, cx.feesUsd, cx.netPnlUsd], [5, 5.2, -0.2, null]);
+  db.update(s => { s.bindingVersion = 'another-binding'; });
+  assert.equal(db.performanceOrders().orders.length, 0);
+});
+
+test('CrossEx 最新仓位和保证金须逐合约一致，缺手续费、未决、缺期初都不计算扣费额', async () => {
+  const account = { at: end, positionsBySymbol: { [symbol]: '1' },
+    positionDetailsBySymbol: { [symbol]: { qty: '1', unrealizedPnl: '2.5', initialMargin: '7' } } } as unknown as Account;
+  const read = async (pending: boolean, gap: boolean, qty: string) => (await collectPnlAttribution({
+    now, crossExState: () => ({ configured: true }),
+    crossOrders: () => ({ account, owned: { [symbol]: qty }, orders: [{ ...order('1', false, end, '50'), fee: undefined }], gap, pending }),
+  }, '7d')).modules.find(m => m.module === 'crossex')!;
+  const cx = await read(false, false, '1');
+  assert.deepEqual([cx.feesUsd, cx.unrealizedUsd, cx.marginUsd], [null, 2.5, 7]);
+  assert.equal((await read(true, false, '1')).marginUsd, undefined);
+  assert.equal((await read(false, true, '1')).turnoverUsd, undefined);
+  assert.equal((await read(false, false, '2')).marginUsd, undefined);
+  account.at -= 90_001;
+  assert.equal((await read(false, false, '1')).unrealizedUsd, undefined);
+});
+
+test('Bitget 四腿按独立库逐笔核对成交量、成交额和费用，累计对不上拒绝出数', async () => {
+  const orders = [false, true].map((close, i) => {
+    const price = close ? '55' : '50', side = close ? 'sell' : 'buy', id = String(i + 1);
+    return { uid: 'private-uid', venue: 'bitget', remoteOrdId: id, status: 'filled', side, reduceOnly: close,
+      qty: '1', filledQty: '1', bookedFilledQty: '1', symbol: 'KORUUSDT', fee: '-0.2', bookedFee: '-0.2',
+      bookedQuoteUnits: String(units(price) * units('1')), fillsByTradeId: {
+        [id]: { tradeId: id, ordId: id, symbol: 'KORUUSDT', side, qty: '1', price, fee: '-0.2', feeCcy: 'USDT', ts: end - 100 + i },
+      } } as BitgetKoruOrderRecord;
+  });
+  const read = async () => (await collectPnlAttribution({ now, bitgetOrders: () => ({ orders, gap: false }) }, '7d'))
+    .modules.find(m => m.module === 'exdiv-bitget-koru')!;
+  const row = await read();
+  assert.deepEqual([row.grossPnlUsd, row.turnoverUsd, row.feesUsd, row.afterFeesUsd], [5, 105, 0.4, 4.6]);
+  assert.doesNotMatch(JSON.stringify(row), /private-uid/);
+  orders[0]!.bookedFilledQty = '0.9';
+  assert.equal((await read()).grossPnlUsd, null);
+});

@@ -821,6 +821,7 @@ export interface FourLegOverview {
 export interface BitgetKoruEngine {
   overview(): FourLegOverview;
   stateView(): BitgetKoruStateView;
+  performanceOrders?(): { orders: BitgetKoruOrderRecord[]; gap: boolean };
   refreshMarket(opts?: { force?: boolean; signal?: AbortSignal }): Promise<BitgetKoruStateView>;
   tickAuto(): Promise<void>;
   saveConfig(input: Record<string, unknown>, context?: BitgetKoruWriteContext): Promise<BitgetKoruStateView>;

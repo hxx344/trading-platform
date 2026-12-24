@@ -401,10 +401,10 @@ export function createOilPnl({ file, connectors, accounts, now = Date.now, pnlTi
   }
 
   /** One range's curve, totals and account states (all but the ledger page). */
-  function rangeView(range: PnlRange, current: number) {
+  function rangeView(range: PnlRange, current: number, since?: number) {
     const sync = keys.map(syncState);
     const ledgerStart = sync.every(state => state.ready) ? Math.max(...sync.map(state => state.start as number)) : null;
-    const requestedStart = current - PNL_RANGES[range], start = ledgerStart === null ? requestedStart : Math.max(requestedStart, ledgerStart);
+    const requestedStart = since ?? current - PNL_RANGES[range], start = ledgerStart === null ? requestedStart : Math.max(requestedStart, ledgerStart);
     const { count, points, latest } = curve(start, current, sync);
     // Range totals via O(log N) binary search over in-memory prefix sums (zero SQLite range scans or per-row units() parsing).
     const allPrefixes = ledgerPrefixes();
@@ -524,6 +524,10 @@ export function createOilPnl({ file, connectors, accounts, now = Date.now, pnlTi
 
   // Loaded once while the service starts, not on the first page read or sample; a store that cannot be loaded is closed.
   try { loadSeries(); } catch (error) { db.close(); throw error; }
-  return { sample, syncLedgers, read, close: () => db.close() };
+  // 与绩效页截止时刻、日界一致，不覆盖原油滚动窗口缓存。账户键只用于服务内对账。
+  function analytics(range: Exclude<PnlRange, '1d'>, since: number | null, at: number) {
+    return { body: rangeView(range, at, since ?? undefined).body, keys: [...keys] };
+  }
+  return { sample, syncLedgers, read, analytics, close: () => db.close() };
 }
 export type OilPnl = ReturnType<typeof createOilPnl>;

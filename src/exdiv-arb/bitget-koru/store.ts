@@ -174,6 +174,7 @@ export interface BitgetKoruStore {
   ): void;
   getOrder(clOrdId: string): BitgetKoruOrderRecord | null;
   listOrdersForJob(jobId: string): BitgetKoruOrderRecord[];
+  performanceOrders(): { orders: BitgetKoruOrderRecord[]; gap: boolean };
   listUnresolvedOrders(): BitgetKoruOrderRecord[];
   listUnresolvedOrdersByVenueUid(venue: BitgetKoruVenue, uid: string): BitgetKoruOrderRecord[];
   saveTradeRequest(record: BitgetKoruTradeRequestRecord): void;
@@ -756,6 +757,11 @@ export function openBitgetKoruStore(
       recordOrderProgress,
       getOrder,
       listOrdersForJob,
+      performanceOrders() {
+        const rows = db.prepare('SELECT json FROM orders ORDER BY rowid DESC LIMIT 5001').all();
+        const orders = rows.slice(0, 5000).reverse().map(r => JSON.parse(String(r.json)) as BitgetKoruOrderRecord);
+        return { orders, gap: rows.length > 5000 };
+      },
       listUnresolvedOrders,
       listUnresolvedOrdersByVenueUid,
       saveTradeRequest: record => tx(() => saveTradeRequestRow(record)),

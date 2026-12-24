@@ -8,7 +8,7 @@ import type { ExternalArbOverviewBadge, ExternalArbRange } from './external-arb/
 export const ANALYTICS_RANGES = ['7d', '30d', '90d', 'all'] as const;
 export type AnalyticsRange = (typeof ANALYTICS_RANGES)[number];
 
-export const ANALYTICS_EXPORT_KINDS = ['attribution', 'daily', 'execution', 'external-arb'] as const;
+export const ANALYTICS_EXPORT_KINDS = ['attribution', 'daily', 'execution', 'external-arb', 'positions'] as const;
 export type AnalyticsExportKind = (typeof ANALYTICS_EXPORT_KINDS)[number];
 
 export const ANALYTICS_EXPORT_FORMATS = ['csv', 'json'] as const;
@@ -21,6 +21,7 @@ export const ANALYTICS_MODULE_KEYS = [
   'native-spread',
   'crossex',
   'exdiv-arb',
+  'exdiv-bitget-koru',
   'apyx-exec',
   'apyx-flash-loop',
   'options',
@@ -52,14 +53,6 @@ export interface PaperVsLiveComparison {
   note: string;
 }
 
-/**
- * 策略级 PnL 归因口径：
- * - grossPnlUsd：扣手续费与资金费前的已实现交易毛盈亏（正盈利、负亏损）
- * - feesUsd：手续费/燃气/贿赂成本（正数表示支出成本，负数表示净返佣）
- * - fundingUsd：资金费净收支（正数表示收取，负数表示支付）
- * - slippageUsd：已实现美元滑点成本（仅当账本单独记录美元滑点时输出；仅记录 bps 的模块输出 null）
- * - netPnlUsd：已实现净盈亏（满足 gross + funding - fees 口径或直接取模块权威净值）
- */
 export interface CapitalEfficiency {
   trades: number;
   principalUsd: number;
@@ -96,6 +89,14 @@ export interface SharedHolding {
   sampledAt: number | null;
 }
 
+/**
+ * 策略级 PnL 归因口径：
+ * - grossPnlUsd：扣手续费与资金费前的已实现交易毛盈亏（正盈利、负亏损）
+ * - feesUsd：手续费/燃气/贿赂成本（正数表示支出成本，负数表示净返佣）
+ * - fundingUsd：资金费净收支（正数表示收取，负数表示支付）
+ * - slippageUsd：已实现美元滑点成本（仅当账本单独记录美元滑点时输出；仅记录 bps 的模块输出 null）
+ * - netPnlUsd：已实现净盈亏（满足 gross + funding - fees 口径或直接取模块权威净值）
+ */
 export interface StrategyAttributionRow {
   balances?: StrategyLegBalance[];
   efficiency?: CapitalEfficiency;
@@ -103,6 +104,7 @@ export interface StrategyAttributionRow {
   afterFeesUsd?: number | null;
   unrealizedUsd?: number | null;
   marginUsd?: number | null;
+  sampledAt?: number;
   module: AnalyticsModuleKey;
   label: string;
   href: string;

@@ -3,6 +3,9 @@
 // - 任一模块未记录的分项诚实输出 null，并在 dataQuality / notes 注明口径，绝不静默填 0 冒充实测
 // - 遵守四进程隔离：DEX 价差数据仅经注入的本地 IPC 回调读取，严禁导入 src/varlighter/**
 import type { DatabaseSync } from 'node:sqlite';
+import { applyCrossOrders, applyFourOrders } from './order-ledger.ts';
+import { applyLegBalances, type OilSnapshot } from './position-ledger.ts';
+import { closedCapital } from './capital.ts';
 import { exDivClosedPnl } from './exdiv-pnl.ts';
 import { parsePage, type PageCursor } from '../../contracts.ts';
 import { readLegsWindow, type LegsMarketModule, type LegsWindowSnapshot } from './legs-reader.ts';
@@ -31,7 +34,7 @@ export type HistoryPageCursor = PageCursor;
 
 export interface DexAttributionReader {
   readLive(signal: AbortSignal): Promise<unknown>;
-  readScalpProfit(hours: number, signal: AbortSignal): Promise<unknown>;
+  readScalpProfit(hours: number, signal: AbortSignal, asOf: number): Promise<unknown>;
   readMaker(signal: AbortSignal): Promise<unknown>;
 }
 
@@ -40,11 +43,16 @@ export interface PnlAttributionCollectors {
   ipcTimeoutMs?: number;
   storeDb?: DatabaseSync | null;
   readLegs?: ((windowStartMs: number | null) => LegsWindowSnapshot) | null;
+  fullLegs?: () => LegsWindowSnapshot;
+  oilSnapshot?: (range: '7d' | '30d' | '90d', since: number | null, at: number) => { body: unknown; keys: string[] };
   oilEnabled?: boolean;
   oilPnl?: ((range: '7d' | '30d' | '90d') => unknown) | null;
   hynixEnabled?: boolean;
   goldoilEnabled?: boolean;
   nativeEnabled?: () => boolean;
+  crossOrders?: () => ReturnType<import('../../crossex/service.ts').CrossExService['performanceOrders']> | undefined;
+  bitgetOrders?: import('../../exdiv-arb/bitget-koru/types.ts').BitgetKoruEngine['performanceOrders'];
+  bitgetUnavailable?: boolean;
   crossExState?: (() => unknown) | null;
   exdivArb?: {
     degradedReason?(): string | null;
@@ -67,7 +75,7 @@ export interface PnlAttributionCollectors {
   fundingbookState?: (() => unknown) | null;
   mevState?: (() => unknown) | null;
   dex?: DexAttributionReader | null;
-  externalArb?: ((range: AnalyticsRange) => Promise<{
+  externalArb?: ((range: AnalyticsRange, asOf: number) => Promise<{
     antRow: StrategyAttributionRow;
     apyxOnchainRow: StrategyAttributionRow;
   }>) | null;
@@ -166,6 +174,7 @@ async function paginateHistory(
   windowStartMs: number | null,
   timeoutMs: number,
   signal?: AbortSignal,
+  until = Date.now(),
 ): Promise<{ items: JsonObj[]; truncated: boolean }> {
   const items: JsonObj[] = [];
   let cursor: PageCursor | null = null;
@@ -177,11 +186,13 @@ async function paginateHistory(
       timeoutMs,
       signal,
     );
-    if (!isObj(raw) || !Array.isArray(raw.items)) break;
+    if (!isObj(raw) || !Array.isArray(raw.items)) { truncated = true; break; }
     const batch = raw.items.filter(isObj);
+    if (batch.length !== raw.items.length) truncated = true;
     let crossedBoundary = false;
     for (const item of batch) {
       const ts = timestampOf(item);
+      if (ts === null || ts > until) { truncated = true; continue; }
       if (windowStartMs !== null && ts !== null && ts < windowStartMs) {
         crossedBoundary = true;
         continue;
@@ -189,6 +200,8 @@ async function paginateHistory(
       if (inWindow(ts, windowStartMs)) items.push(item);
     }
     const nextCursor = extractNextCursor(raw);
+    if (!nextCursor && (raw.nextCursor ?? raw.nextBefore ?? raw.next) != null) truncated = true;
+    if (nextCursor && !batch.length) truncated = true;
     if (crossedBoundary || !nextCursor || batch.length === 0) {
       break;
     }
@@ -497,6 +510,7 @@ async function collectApyxExecAttribution(
       windowStartMs,
       timeoutMs,
       signal,
+      (collectors.now ?? Date.now)(),
     );
   } catch (error) {
     missingSources.push('apyx-exec');
@@ -564,7 +578,11 @@ async function collectApyxExecAttribution(
     })
     : null;
 
+  const efficiency = !paged.truncated && liveAllFeesKnown && livePriced === liveCount
+    ? closedCapital(paged.items, false, (collectors.now ?? Date.now)()) : undefined;
+  if (liveCount && !efficiency) notes.push('缺完整本金、费用或持有期记录，未参与本金效率排名');
   return markPricedCount({
+    efficiency,
     module: 'apyx-exec',
     label: 'Apyx CoW/Kyber',
     href: '#/apyx',
@@ -612,6 +630,7 @@ async function collectApyxFlashLoopAttribution(
       windowStartMs,
       timeoutMs,
       signal,
+      (collectors.now ?? Date.now)(),
     );
   } catch (error) {
     missingSources.push('apyx-flash-loop');
@@ -679,7 +698,11 @@ async function collectApyxFlashLoopAttribution(
     })
     : null;
 
+  const efficiency = !paged.truncated && liveAllFeesKnown && livePriced === liveCount
+    ? closedCapital(paged.items, true, (collectors.now ?? Date.now)()) : undefined;
+  if (liveCount && !efficiency) notes.push('缺完整本金、费用或持有期记录，未参与本金效率排名');
   return markPricedCount({
+    efficiency,
     module: 'apyx-flash-loop',
     label: 'Apyx 循环贷',
     href: '#/apyx',
@@ -1038,6 +1061,7 @@ async function collectDexAttributionRows(
   collectors: PnlAttributionCollectors,
   range: AnalyticsRange,
   windowStartMs: number | null,
+  nowMs: number,
   timeoutMs: number,
   missingSources: string[],
   signal?: AbortSignal,
@@ -1054,7 +1078,7 @@ async function collectDexAttributionRows(
   const scalpProfitHours = range === 'all' ? 0 : Math.min(2160, rangeHours(range));
   const [liveRes, scalpRes, makerRes] = await Promise.allSettled([
     boundedLocalRead(s => collectors.dex!.readLive(s), timeoutMs, signal),
-    boundedLocalRead(s => collectors.dex!.readScalpProfit(scalpProfitHours, s), timeoutMs, signal),
+    boundedLocalRead(s => collectors.dex!.readScalpProfit(scalpProfitHours, s, nowMs), timeoutMs, signal),
     boundedLocalRead(s => collectors.dex!.readMaker(s), timeoutMs, signal),
   ]);
 
@@ -1179,6 +1203,10 @@ async function collectDexAttributionRows(
     if (range === 'all') {
       notes.push('scalp/profit 本地最多保留 90 天流水（hours=0 全量窗口）');
     }
+    const from = finiteNum(scalpRes.value.from), since = finiteNum(scalpRes.value.tradesSince);
+    const partial = windowStartMs === null || scalpRes.value.truncated === true || summary.truncated === true ||
+      (from !== null && from > windowStartMs) || (since !== null && since > windowStartMs);
+    if (partial) notes.push('短线流水最多保留 90 天，当前区间覆盖不全或样本已截断');
     rows.push(markPricedCount({
       module: 'dex-scalp',
       label: 'DEX 顺势短线',
@@ -1194,7 +1222,7 @@ async function collectDexAttributionRows(
       winCount: hasTrades && wins !== null ? wins : null,
       winRate: hasTrades && winRate !== null ? round4(winRate) : null,
       paperVsLive: null,
-      dataQuality: range === 'all' ? 'partial' : 'complete',
+      dataQuality: partial ? 'partial' : 'complete',
       notes,
     }, hasTrades && wins !== null ? trades : 0));
   }
@@ -1392,6 +1420,7 @@ export async function collectPnlAttribution(
   signal?: AbortSignal,
 ): Promise<AttributionReport> {
   const nowMs = (collectors.now ?? Date.now)();
+  collectors = { ...collectors, now: () => nowMs };
   const timeoutMs = collectors.ipcTimeoutMs ?? DEFAULT_IPC_TIMEOUT_MS;
   const { windowStartMs, windowEndMs } = windowBounds(range, nowMs);
   const missingSources: string[] = [];
@@ -1414,12 +1443,34 @@ export async function collectPnlAttribution(
     }
   }
 
+  let full = legsSnapshot;
+  if (legsSnapshot && windowStartMs !== null) {
+    try {
+      full = collectors.fullLegs ? collectors.fullLegs() :
+        collectors.storeDb ? readLegsWindow(collectors.storeDb, null) : collectors.readLegs!(null);
+    } catch {
+      full = null;
+      missingSources.push('executor-history');
+      topNotes.push('缺执行库期初历史，暂不确认策略成本');
+    }
+  }
+  let oil: OilSnapshot | null = null;
+  if (collectors.oilSnapshot) {
+    try { oil = collectors.oilSnapshot(range === 'all' ? '90d' : range, windowStartMs, nowMs); }
+    catch { missingSources.push('oil'); }
+  }
+  const oilRow = collectOilAttribution(collectors.oilSnapshot ? { ...collectors, oilPnl: () => oil?.body } : collectors,
+    range, missingSources);
+  if (!full && collectors.oilSnapshot && oilRow.enabled) {
+    oilRow.grossPnlUsd = oilRow.feesUsd = oilRow.fundingUsd = oilRow.netPnlUsd = null;
+    oilRow.notes.push('缺执行库归属证据，账户流水暂不计入策略');
+  }
   const nativeEnabled = Boolean(collectors.nativeEnabled?.());
 
   const [apyxExecRow, apyxFlRow, dexRows, extArbRes] = await Promise.all([
     collectApyxExecAttribution(collectors, windowStartMs, timeoutMs, missingSources, signal),
     collectApyxFlashLoopAttribution(collectors, windowStartMs, timeoutMs, missingSources, signal),
-    collectDexAttributionRows(collectors, range, windowStartMs, timeoutMs, missingSources, signal),
+    collectDexAttributionRows(collectors, range, windowStartMs, nowMs, timeoutMs, missingSources, signal),
     (async (): Promise<{ antRow: StrategyAttributionRow; apyxOnchainRow: StrategyAttributionRow }> => {
       if (!collectors.externalArb) {
         return {
@@ -1428,7 +1479,7 @@ export async function collectPnlAttribution(
         };
       }
       try {
-        return await boundedLocalRead(() => collectors.externalArb!(range), timeoutMs, signal);
+        return await boundedLocalRead(() => collectors.externalArb!(range, nowMs), timeoutMs, signal);
       } catch (error) {
         missingSources.push('external-arb');
         const msg = `外部套利隔离库读取失败：${errorSummary(error)}`;
@@ -1441,7 +1492,7 @@ export async function collectPnlAttribution(
   ]);
 
   const modules: StrategyAttributionRow[] = [
-    collectOilAttribution(collectors, range, missingSources),
+    oilRow,
     collectLedgerlessLegsModule('hynix', '海力士双腿', '#/hynix', Boolean(collectors.hynixEnabled), legsSnapshot),
     collectLedgerlessLegsModule('goldoil', '金油双腿', '#/goldoil', Boolean(collectors.goldoilEnabled), legsSnapshot),
     collectLedgerlessLegsModule('native-spread', '原生跨所', '#/native-spread', nativeEnabled, legsSnapshot),
@@ -1457,10 +1508,42 @@ export async function collectPnlAttribution(
     extArbRes.apyxOnchainRow,
   ];
 
+  const crossIndex = modules.findIndex(m => m.module === 'crossex');
+  const cross = modules[crossIndex]!;
+  if (cross.enabled && collectors.crossOrders) {
+    try {
+      const source = collectors.crossOrders();
+      if (source) {
+        const row = { ...cross };
+        applyCrossOrders(row, source, windowStartMs, nowMs);
+        modules[crossIndex] = row;
+      }
+    } catch {
+      missingSources.push('crossex-orders');
+      cross.feesUsd = cross.tradeCount = null;
+      cross.notes = ['跨期账本未能核实，暂不计入成交与费用'];
+    }
+  }
+  if (collectors.bitgetOrders || collectors.bitgetUnavailable) {
+    const row = emptyRow('exdiv-bitget-koru', 'Bitget 四腿', '#/exdiv-arb/bitget-koru', true, false, 'partial', []);
+    try {
+      const source = collectors.bitgetOrders?.();
+      if (!source || collectors.bitgetUnavailable) throw new Error();
+      applyFourOrders(row, source, windowStartMs, nowMs);
+      modules.splice(crossIndex + 2, 0, row);
+    } catch {
+      missingSources.push('bitget-koru-orders');
+      modules.splice(crossIndex + 2, 0, emptyRow('exdiv-bitget-koru', 'Bitget 四腿', '#/exdiv-arb/bitget-koru', true,
+        false, 'unavailable', ['四腿独立账本不可用或逐笔记录无效']));
+    }
+  }
+  const sharedHoldings = full ? applyLegBalances(modules, full, oil, windowStartMs, nowMs) : [];
+  if (sharedHoldings.length > 250) topNotes.push('共仓明细限前 250 行，超出部分请分账户核对');
   const totals = summarizeTotals(modules, missingSources);
   const dataQualityNotes = [...topNotes, ...totals.notes];
 
   return {
+    sharedHoldings: sharedHoldings.slice(0, 250),
     generatedAt: nowMs,
     range,
     windowStartMs,

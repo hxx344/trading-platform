@@ -80,7 +80,7 @@ function parseModuleParam(searchParams: URLSearchParams): AnalyticsModuleKey | n
 function parseExportKind(searchParams: URLSearchParams): AnalyticsExportKind {
   const raw = searchParams.get('kind');
   if (!raw || !isAnalyticsExportKind(raw)) {
-    throw new ContractError(400, 'invalid_kind', 'kind 须为 attribution、daily、execution 或 external-arb');
+    throw new ContractError(400, 'invalid_kind', 'kind 须为 attribution、daily、execution、positions 或 external-arb');
   }
   return raw;
 }

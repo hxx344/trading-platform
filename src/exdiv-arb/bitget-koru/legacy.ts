@@ -3,7 +3,7 @@ import { lstatSync } from 'node:fs';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { pathToFileURL } from 'node:url';
-import { isZero } from '../../decimal.ts';
+import { decimal, isZero } from '../../decimal.ts';
 
 const OLD_DB = 'exdiv-okx-koru.sqlite';
 
@@ -53,11 +53,22 @@ function inspect(db: DatabaseSync): string | null {
   // 旧库无法证明双读时已过接受窗口，或平仓数量包含修复的全部成交。即使后来回到 flat 也不自动放行。
   if (db.prepare(`SELECT 1 FROM orders WHERE json_extract(json, '$.errorMessage') LIKE '%人工双读交接结清%'
     OR json_extract(json,'$.role') IN ('rh','rr')
-    OR (json_extract(json,'$.status') IN ('not_sent','not_created') AND
-        (CAST(json_extract(json,'$.filledSz') AS REAL) <> 0 OR CAST(json_extract(json,'$.bookedFilledSz') AS REAL) <> 0))
     LIMIT 1`).get() || db.prepare(`SELECT 1 FROM jobs WHERE json_extract(json,'$.action') IS NULL
       OR json_extract(json,'$.action') NOT IN ('open','close','rebalance','reconcile') LIMIT 1`).get()) {
     return blocked('存在历史交接、修复或归属不明的订单，须人工核清');
+  }
+  for (const row of db.prepare('SELECT json FROM orders').iterate()) {
+    const order = JSON.parse(String(row.json));
+    try {
+      const filled = decimal(order.filledSz, 'nonnegative');
+      const booked = decimal(order.bookedFilledSz === undefined ? '0' : order.bookedFilledSz, 'nonnegative');
+      if (filled !== booked || (order.status === 'filled' && isZero(filled)) ||
+          (!['filled', 'canceled', 'expired'].includes(order.status) && !isZero(filled))) {
+        return blocked('订单累计成交与已记数量或终态存在冲突，归属不明');
+      }
+    } catch {
+      return blocked('订单累计成交或已记数量无法核实');
+    }
   }
   return null;
 }

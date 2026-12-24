@@ -2375,10 +2375,14 @@ test('只有四腿运行时总览显示在途，全局急停查撤 Maker，未�
       dir, log() {}, moduleTimeoutMs: 1500,
       fourLeg: { degraded: () => mode === 'degraded', engine: {
         stopJob: e.stopJob,
-        overview: () => ({
-          ...e.overview(), pendingOrders: mode === 'unresolved' ? 1 : 0, attention: mode === 'attention' ? 1 : 0,
-          blocked: mode === 'blocked', busy: mode === 'timeout' || e.overview().busy,
-        }),
+        overview: () => {
+          const state = e.overview();
+          if (mode === 'unresolved') state.pendingOrders++;
+          if (mode === 'attention') state.attention++;
+          if (mode === 'blocked') state.blocked = true;
+          if (mode === 'timeout') state.busy = true;
+          return state;
+        },
       } },
     });
     const stop = () => cockpit.views.killSwitch({ confirmPhrase: KILL_SWITCH_CONFIRM_PHRASE, requestId: randomUUID() }, 'offline');

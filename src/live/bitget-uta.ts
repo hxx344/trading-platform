@@ -4,6 +4,12 @@ import { BITGET_PRODUCT_TYPE as category } from './bitget-signing.ts';
 import { ShapeError, amount, createPageCursorGuard, identifier, list, record } from './values.ts';
 
 type Row = Record<string, unknown>;
+export const UTA_CLIENT_ID = /^[.A-Za-z0-9:/_-]{1,32}$/;
+// 账户级接口可能同时返回中文合约。按原名隔离，不扩展交易白名单。
+export function utaSymbol(value: unknown): string {
+  if (typeof value !== 'string' || !/^[A-Z0-9.\p{Script=Han}]{1,40}$/u.test(value)) throw new ShapeError('Bitget 统一账户合约无效');
+  return value;
+}
 type Params = Record<string, string>;
 // 仅把明确的余额、保证金、价格或数量拒绝归为未受理。重复 clientOid (25212) 仍须核单。
 export const UTA_REJECTED = new Set(['25202', '25203', '25205', '25206', '25207', '25208', '25225', '25226', '25227']);
@@ -14,13 +20,14 @@ export const UTA = {
   fills: '/api/v3/trade/fills', bills: '/api/v3/account/financial-records', tiers: '/api/v3/market/position-tier',
 } as const;
 
-export function checkUtaSettings(raw: unknown, uid: string, symbols: readonly string[]): void {
+export function checkUtaSettings(raw: unknown, uid: string, symbols: readonly string[]): Record<string, number> {
   const settings = record(raw, 'Bitget 统一账户设置');
   if (settings.uid !== uid) throw new ShapeError('Bitget 统一账户 UID 与凭据不一致');
   if (settings.accountMode !== 'unified' && settings.accountMode !== 'hybrid') throw new ShapeError('Bitget 统一账户模式无法核实，请确认升级或切换已完成');
   if (settings.holdMode !== 'one_way_mode') throw new ShapeError('Bitget 统一账户须为单向持仓');
   if (settings.accountLevel === 'isolated') throw new ShapeError('Bitget 统一账户须支持全仓');
-  if (!symbols.length) return;
+  const leverage: Record<string, number> = {};
+  if (!symbols.length) return leverage;
   // V3 下单显式指定 crossed。未单独配置的合约使用全仓，已配置的逐仓合约不能参与。
   const seen = new Set<string>();
   for (const item of list(settings.symbolConfigList, 'Bitget 统一账户合约配置')) {
@@ -29,17 +36,21 @@ export function checkUtaSettings(raw: unknown, uid: string, symbols: readonly st
       if (row.category !== 'COIN-FUTURES' && row.category !== 'USDC-FUTURES') throw new ShapeError('Bitget 合约配置缺少有效类别');
       continue;
     }
-    const symbol = identifier(row.symbol, '配置合约');
+    const symbol = utaSymbol(row.symbol);
     if (!symbols.includes(symbol)) continue;
     if (seen.has(symbol) || row.marginMode !== 'crossed') throw new ShapeError(`Bitget ${symbol} 必须为全仓，不能使用逐仓或重复配置`);
     seen.add(symbol);
+    if (typeof row.leverage === 'string' && /^\d{1,3}(?:\.\d+)?$/.test(row.leverage) && Number(row.leverage) > 0) {
+      leverage[symbol] = Number(row.leverage);
+    }
   }
+  return leverage;
 }
 
 function futuresRow(item: unknown): Row {
   const row = record(item, 'Bitget 统一账户合约记录');
   if (row.category !== category) throw new ShapeError('Bitget 统一账户合约类别不一致');
-  if (typeof row.symbol !== 'string' || !/^[A-Z0-9.]{1,40}$/.test(row.symbol)) throw new ShapeError('Bitget 统一账户合约无效');
+  utaSymbol(row.symbol);
   return row;
 }
 

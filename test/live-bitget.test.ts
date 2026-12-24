@@ -692,14 +692,17 @@ test('Bitget UTA 全仓快照含策略挂单、分页挂单、持仓与 USDT 资
     total: '0.2', markPrice: '3020', avgPrice: '3000', unrealisedPnl: '-4', updatedTime: String(START) };
   const settings = (overrides: Row = {}) => venue.queue('/api/v3/account/settings', () => venue.ok({ ...utaSettings, ...overrides }));
   const orders = (data: unknown) => venue.queue('/api/v3/trade/unfilled-orders', () => venue.ok(data));
-  settings();
-  orders({ list: [pending], cursor: 'next' });
+  const other = '龙虾USDT';
+  settings({ symbolConfigList: [{ category: 'USDT-FUTURES', symbol: other, marginMode: 'isolated' }] });
+  orders({ list: [pending, { ...pending, symbol: other, orderId: '1002' }], cursor: 'next' });
   orders({ list: [] });
-  venue.queue('/api/v3/trade/unfilled-strategy-orders', () => venue.ok([{ ...utaContract, orderId: '2001' }]));
+  venue.queue('/api/v3/trade/unfilled-strategy-orders', () => venue.ok([{ ...utaContract, orderId: '2001' }, { ...utaContract, symbol: other, orderId: '2002' }]));
   const positions = (row: Row) => venue.queue('/api/v3/position/current-position', () => venue.ok({ list: [row] }));
-  positions(position);
+  venue.queue('/api/v3/position/current-position', () => venue.ok({ list: [position, { ...position, symbol: other }] }));
   const snap = await connector.account(binding(), ['ETHUSDT'], send());
-  assert.equal(venue.last('/api/v3/trade/unfilled-orders').query.get('cursor'), 'next');
+  const page = venue.last('/api/v3/trade/unfilled-orders');
+  assert.equal(page.query.toString(), 'category=USDT-FUTURES&cursor=next&limit=100');
+  assert.equal(page.headers['ACCESS-SIGN'], bitgetSign(SECRET, page.headers['ACCESS-TIMESTAMP']!, 'GET', page.path, page.query.toString(), ''));
   assert.deepEqual(snap.positions, [{ symbol: 'ETHUSDT', side: 'short', quantity: '0.2' }]);
   assert.deepEqual(snap.openOrders.map(o => [o.remoteId, o.clientOrderId]), [['1001', CLIENT_ID], ['plan-2001', null]]);
   positions(position);
@@ -711,12 +714,43 @@ test('Bitget UTA 全仓快照含策略挂单、分页挂单、持仓与 USDT 资
   venue.queue('/api/v3/account/assets', () => venue.ok({ usdtEquity: '300', usdtUnrealisedPnl: '-4', imr: '55', mmr: '23',
     assets: [{ coin: 'USDT', balance: '98', available: '80', equity: '94' }] }));
   const balance = await connector.accountBalance!(binding(), send());
-  assert.deepEqual([balance.equity, balance.usdt?.equity, balance.available, balance.initialMargin], ['300', '94', '80', null]);
+  assert.deepEqual([balance.equity, balance.usdt?.equity, balance.available, balance.usdt?.available, balance.initialMargin], ['300', '94', null, '80', null]);
+  venue.queue('/api/v3/account/assets', () => venue.ok({ usdtEquity: '100', assets: [{ coin: 'BTC' }] }));
+  assert.deepEqual((await connector.accountBalance!(binding(), send())).usdt, { equity: null, walletBalance: null, available: null, unrealizedPnl: null });
   settings({ symbolConfigList: [{ ...utaContract, marginMode: 'isolated' }] });
   await assert.rejects(connector.account(binding(), ['ETHUSDT'], send()), kind('read-failed', /逐仓/));
   settings();
   orders({ list: Array(100).fill(pending) });
   await assert.rejects(connector.account(binding(), ['ETHUSDT'], send()), kind('read-failed', /游标/));
+});
+
+test('Bitget UTA 异单先于模式、品种和状态核对，逐笔续页不可信时不结算', async () => {
+  const { venue, connector } = utaSetup();
+  const detail = '/api/v3/trade/order-info', fills = '/api/v3/trade/fills';
+  const lookup = { ...send(), remoteId: '1001' };
+  for (const conflict of [{ clientOid: 'manual-1' }, { clientOid: 'other', marginMode: 'isolated' },
+    { clientOid: 'other_:/.2', category: 'SPOT' }, { clientOid: 'other', orderStatus: 'bad' }]) {
+    venue.queue(detail, () => venue.ok({ ...utaDetail, ...conflict }));
+    await assert.rejects(connector.query(binding(), order(), lookup), OrderOwnerConflict);
+  }
+  venue.queue('/api/v3/trade/cancel-order', () => venue.ok({ orderId: '1001', clientOid: 'manual-1' }));
+  await assert.rejects(connector.cancel(binding(), order(), lookup), OrderOwnerConflict);
+  const query = () => {
+    venue.queue(detail, () => venue.ok(utaDetail));
+    venue.queue(fills, () => venue.ok({ list: [{ ...utaFill, execQty: '0.2' }], cursor: 'next' }));
+  };
+  query();
+  const rest = { ...utaFill, execId: '23', execQty: '0.3' };
+  venue.queue(fills, () => venue.ok({ list: [rest] }));
+  assert.equal((await connector.query(binding(), order(), lookup))?.filledQuantity, '0.5');
+  assert.equal(venue.last(fills).query.toString(), 'category=USDT-FUTURES&cursor=next&limit=100&orderId=1001');
+  for (const response of [() => venue.ok({ list: [{ ...rest, execId: utaFill.execId }] }),
+    () => venue.ok({ list: [rest], cursor: 'next' }), () => venue.fail('50000', 'down', 500)]) {
+    query();
+    venue.queue(fills, response);
+    await assert.rejects(connector.query(binding(), order(), lookup), kind('read-failed'));
+  }
+  assert.equal(venue.calls.filter(c => c.method === 'POST').length, 1);
 });
 
 test('Bitget UTA 限价 IOC、只减市价、原号撤查与逐笔成交核对，冲突和重复号不重发', async () => {

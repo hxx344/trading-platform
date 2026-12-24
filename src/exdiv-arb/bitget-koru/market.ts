@@ -5,6 +5,7 @@
 import type { VenueEvent } from './desk-model.ts';
 import { anySignal } from '../../any-signal.mjs';
 import { cmp, mul } from '../../decimal.ts';
+import { UTA } from '../../live/bitget-uta.ts';
 import { BITGET_HOST, BITGET_PRODUCT_TYPE, bitgetQuery } from '../../live/bitget-signing.ts';
 import { exchange, isRecord, type FetchLike } from '../../live/http.ts';
 import { ShapeError, amount, list, millis, optionalMillis, record } from '../../live/values.ts';
@@ -38,8 +39,8 @@ export interface BitgetKoruMarketOptions {
 
 export interface BitgetKoruMarketReader {
   announcements(signal: AbortSignal): Promise<VenueEvent[]>;
-  fetchAll(signal: AbortSignal): Promise<{ legs: BitgetKoruLegQuote[]; errors: string[]; refreshedAt: number }>;
-  fetchLeg(venue: BitgetKoruVenue, symbol: BitgetKoruSymbol, signal: AbortSignal): Promise<BitgetKoruLegQuote>;
+  fetchAll(signal: AbortSignal, uta?: boolean): Promise<{ legs: BitgetKoruLegQuote[]; errors: string[]; refreshedAt: number }>;
+  fetchLeg(venue: BitgetKoruVenue, symbol: BitgetKoruSymbol, signal: AbortSignal, uta?: boolean): Promise<BitgetKoruLegQuote>;
   emptyLeg(venue: BitgetKoruVenue, symbol: BitgetKoruSymbol): BitgetKoruLegQuote;
 }
 
@@ -145,6 +146,19 @@ function parseOptionalIntervalHours(raw: unknown): number | null {
   return h !== null && h >= 1 && h <= 24 ? h : null;
 }
 
+export function normalizeUtaTiers(rawRows: unknown[]): LeverageTier[] {
+  const tiers: LeverageTier[] = [];
+  for (const item of rawRows) {
+    if (!isRecord(item) || optionalNum(item.tier) !== tiers.length + 1) return [];
+    const max = optionalNum(item.maxTierValue), leverage = optionalNum(item.leverage), mmr = optionalNum(item.mmr);
+    const previous = tiers.at(-1)?.maxNotionalUsd ?? 0;
+    if (max === null || max <= previous || leverage === null || leverage <= 0 || mmr === null || mmr <= 0
+      || (item.minTierValue !== undefined && optionalNum(item.minTierValue) !== previous)) return [];
+    tiers.push({ maxNotionalUsd: max, maxShares: null, maxLeverage: leverage, imr: 1 / leverage, mmr });
+  }
+  return tiers;
+}
+
 function normalizeBitgetTiers(rawRows: unknown[]): LeverageTier[] {
   const tiers: LeverageTier[] = [];
   for (const item of rawRows) {
@@ -178,7 +192,7 @@ export function createBitgetKoruMarket(options: BitgetKoruMarketOptions = {}): B
     return exchange(fetchImpl, timeoutMs, { url, method: 'GET', headers: { accept: 'application/json' }, maxBytes: 4 * 1024 * 1024 }, { signal: combined });
   }
 
-  async function fetchBitgetLeg(symbol: BitgetKoruSymbol, signal: AbortSignal): Promise<BitgetKoruLegQuote> {
+  async function fetchBitgetLeg(symbol: BitgetKoruSymbol, signal: AbortSignal, uta: boolean): Promise<BitgetKoruLegQuote> {
     const leg = emptyLegQuote('bitget', symbol);
     const startedAt = now();
     try {
@@ -189,7 +203,8 @@ export function createBitgetKoruMarket(options: BitgetKoruMarketOptions = {}): B
         getJson(`${bitgetBase}/api/v2/mix/market/merge-depth?${depthQs}`, signal),
         getJson(`${bitgetBase}/api/v2/mix/market/ticker?${qs}`, signal),
         getJson(`${bitgetBase}/api/v2/mix/market/current-fund-rate?${qs}`, signal),
-        getJson(`${bitgetBase}/api/v2/mix/market/query-position-lever?${qs}`, signal).catch(() => null),
+        getJson(uta ? `${bitgetBase}${UTA.tiers}?category=${BITGET_PRODUCT_TYPE}&symbol=${symbol}`
+          : `${bitgetBase}/api/v2/mix/market/query-position-lever?${qs}`, signal).catch(() => null),
       ]);
       const receivedAt = now();
 
@@ -252,8 +267,9 @@ export function createBitgetKoruMarket(options: BitgetKoruMarketOptions = {}): B
       if (tierRes) {
         const tierBody = isRecord(tierRes.data) ? tierRes.data : null;
         if (tierRes.status === 200 && tierBody?.code === '00000' && Array.isArray(tierBody.data)) {
-          const parsed = normalizeBitgetTiers(tierBody.data);
+          const parsed = uta ? normalizeUtaTiers(tierBody.data) : normalizeBitgetTiers(tierBody.data);
           if (parsed.length > 0) {
+            if (uta) leg.utaTiers = true;
             leg.tiers = parsed;
             leg.tierSource = 'venue';
           }
@@ -444,18 +460,18 @@ export function createBitgetKoruMarket(options: BitgetKoruMarketOptions = {}): B
     }
   }
 
-  async function fetchLeg(venue: BitgetKoruVenue, symbol: BitgetKoruSymbol, signal: AbortSignal): Promise<BitgetKoruLegQuote> {
-    if (venue === 'bitget') return fetchBitgetLeg(symbol, signal);
+  async function fetchLeg(venue: BitgetKoruVenue, symbol: BitgetKoruSymbol, signal: AbortSignal, uta = false): Promise<BitgetKoruLegQuote> {
+    if (venue === 'bitget') return fetchBitgetLeg(symbol, signal, uta);
     if (venue === 'binance') return fetchBinanceLeg(symbol, signal);
     return fetchOkxLeg(symbol, signal);
   }
 
-  async function fetchAll(signal: AbortSignal): Promise<{ legs: BitgetKoruLegQuote[]; errors: string[]; refreshedAt: number }> {
+  async function fetchAll(signal: AbortSignal, uta = false): Promise<{ legs: BitgetKoruLegQuote[]; errors: string[]; refreshedAt: number }> {
     const venues: readonly BitgetKoruVenue[] = ['bitget', 'binance', 'okx'];
     const tasks: Promise<BitgetKoruLegQuote>[] = [];
     for (const venue of venues) {
       for (const symbol of ALL_SYMBOLS) {
-        tasks.push(fetchLeg(venue, symbol, signal));
+        tasks.push(fetchLeg(venue, symbol, signal, uta));
       }
     }
     const legs = await Promise.all(tasks);

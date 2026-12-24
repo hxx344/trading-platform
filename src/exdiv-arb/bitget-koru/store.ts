@@ -34,6 +34,7 @@ const REQUIRED_TABLES = [
 ] as const;
 
 export interface BitgetKoruPoolAccountRecord {
+  /** Bitget 已核实的接口类型，旧记录缺省为经典。 */ uta?: true;
   accountId: string;
   venue: BitgetKoruVenue;
   kind: BitgetKoruAccountSource;

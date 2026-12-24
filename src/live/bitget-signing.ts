@@ -17,10 +17,11 @@ export function bitgetSign(secret: string, timestamp: string, method: string, re
   return createHmac('sha256', secret).update(`${timestamp}${method.toUpperCase()}${requestPath}${query ? `?${query}` : ''}${body}`).digest('base64');
 }
 
-/** 查询串按给定顺序拼接、跳过未给的参数；签名与实际请求用同一个串。 */
-export function bitgetQuery(params: Record<string, string | undefined>): string {
+/** V3 查询串按键名升序，经典接口保持给定顺序。跳过未给的参数；签名与实际请求用同一个串。 */
+export function bitgetQuery(params: Record<string, string | undefined>, path = ''): string {
   const search = new URLSearchParams();
   for (const [name, value] of Object.entries(params)) if (value !== undefined) search.append(name, value);
+  if (path.startsWith('/api/v3/')) search.sort();
   return search.toString();
 }
 

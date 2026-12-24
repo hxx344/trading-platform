@@ -67,7 +67,7 @@ function userIdOf(info: unknown): string {
 /** 只在保存时依据明确的升级错误转查 V3。已绑定账户的启动核对固定版本，绝不探测或重发交易请求。 */
 export async function verifyBitgetAccount(
   request: BitgetSignedGet, key: BitgetCredentials, signal: AbortSignal,
-  mode: 'detect' | 'classic' | 'uta' = 'detect', requireCross = false,
+  mode: 'detect' | 'classic' | 'uta' = 'detect', crossSymbols: readonly string[] = [],
 ): Promise<BitgetVerified> {
   const upgraded = Symbol('upgraded');
   const read = async (path: string, params: Record<string, string>, what: string): Promise<unknown> => {
@@ -109,11 +109,11 @@ export async function verifyBitgetAccount(
   if (posMode === 'hedge_mode') throw new BitgetAccountDenied('Bitget 合约账户是双向持仓，请在 Bitget 合约设置里切换为单向持仓后重新保存', 'bitget_hedge_mode_unsupported');
   if (posMode !== 'one_way_mode') throw new Error('暂时无法向 Bitget 核实持仓模式');
   if (uta) {
-    try { checkUtaSettings(settings, userId, []); }
+    try { checkUtaSettings(settings, userId, crossSymbols); }
     catch (err) { throw new BitgetAccountDenied(err instanceof Error ? err.message : 'Bitget 统一账户设置无法核实'); }
     return { userId, warnings, uta: true };
   }
-  if (requireCross && settings.marginMode !== 'crossed') throw new BitgetAccountDenied('Bitget 合约账户必须为全仓模式', 'bitget_isolated_unsupported');
+  if (crossSymbols.length && settings.marginMode !== 'crossed') throw new BitgetAccountDenied('Bitget 合约账户必须为全仓模式', 'bitget_isolated_unsupported');
   return { userId, warnings };
 }
 

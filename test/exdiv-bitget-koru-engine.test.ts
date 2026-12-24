@@ -122,6 +122,10 @@ test('Bitget UTA 专户和交易账户导入均能核仓、按原号开平并阻
     h.venues.bitget.readOnly = true;
     await assert.rejects(e.configureBitgetAccount({ source, importId }, { requestId: 'uta-denied' }), { code: 'read_only_key_rejected' });
     h.venues.bitget.readOnly = false;
+    h.venues.bitget.marginMode = 'isolated';
+    await assert.rejects(e.configureBitgetAccount({ source, importId }, { requestId: 'uta-isolated' }), /逐仓/);
+    assert.equal(e.stateView().accounts.bitget.accountId, 'bitget-dedicated');
+    h.venues.bitget.marginMode = 'cross';
     const imported = await e.configureBitgetAccount({ source, importId }, { requestId: 'uta-import' });
     assert.equal(imported.accounts.bitget.accountId, 'bitget-native');
     const count = h.orders.length;
@@ -135,10 +139,68 @@ test('Bitget UTA 专户和交易账户导入均能核仓、按原号开平并阻
     const missing = await execWithPreview(e, 'open', { targetKoruUsd: 5000 }, { requestId: 'uta-conflict' });
     assert.equal(missing.job.status, 'attention');
     assert.equal(h.orders.length, count + 1);
+    bg.uta = false;
+    assert.equal(e.stateView().accounts.trading.find(a => a.venue === 'bitget')!.bound, false);
+    assert.equal(e.stateView().accounts.bitget.status, 'unavailable');
+    bg.uta = true;
+    h.behavior.fillsEmptyWhenFilled = {};
+    h.behavior.queryMode = () => 'not_found';
+    const absent = await e.reconcile({}, { requestId: 'uta-absent' });
+    assert.equal(absent.job.status, 'attention');
+    h.behavior.queryMode = () => 'normal';
+    await e.reconcile({}, { requestId: 'uta-recover' });
+    assert.equal(h.orders.length, count + 1);
+    assert.ok(Number(e.stateView().exposure.koruBitgetLongShares) > 0);
   } finally {
     e.close();
     rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test('Bitget UTA 预览与每批核实真实杠杆、V3 分档，逐仓和挂单不能越过全仓保护', async () => {
+  const dir = makeTempDir(), h = createFakeBitgetKoruHarness(), bg = h.venues.bitget;
+  bg.uta = true;
+  const e = await setupConfiguredEngine(dir, h);
+  const params = { targetKoruUsd: 5000 };
+  const preview = async () => { await e.refreshMarket({ force: true }); return e.previewOpen(params); };
+  try {
+    h.behavior.bitgetBalanceOverride = { imr: '24000' };
+    bg.utaLeverage = '10';
+    assert.match((await preview()).blockers.join(), /保证金不足/);
+    bg.utaLeverage = '50';
+    bg.utaNoConfigs = true;
+    assert.match((await preview()).blockers.join(), /杠杆或分档/);
+    bg.utaNoConfigs = false;
+    h.behavior.tiersUnavailable = { bitget: true };
+    assert.match((await preview()).blockers.join(), /杠杆或分档/);
+    h.behavior.tiersUnavailable = {};
+    for (const isAlgo of [false, true]) {
+      bg.pendingOrders = [{ symbol: KORU_SYMBOL, side: 'buy', ordId: '555', clOrdId: 'manual-1', price: '95', qty: '1', reduceOnly: false, isAlgo }];
+      assert.match((await preview()).blockers.join(), /冲突委托/);
+    }
+    bg.pendingOrders = [];
+    const pre = await preview();
+    assert.equal(pre.ok, true, pre.blockers.join());
+    bg.utaTierLeverage = '5';
+    const result = await e.executeOpen({ ...params, previewId: pre.previewId, requestDigest: pre.requestDigest,
+      expectedTermsRevision: pre.expectedTermsRevision, expectedTermsHash: pre.requiresTermsHash }, { requestId: 'uta-tight-tier' });
+    assert.match(result.job.message ?? '', /保证金不足/);
+    assert.equal(h.orders.length, 0);
+  } finally { e.close(); rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('Bitget UTA 挂单同号异主时不自动撤余，不签发后续委托', async () => {
+  const dir = makeTempDir(), h = createFakeBitgetKoruHarness();
+  h.venues.bitget.uta = true;
+  h.behavior.placeMode = () => ({ fillQty: '0', stayLive: true });
+  h.behavior.queryMismatchClOrdId = { bitget: true };
+  const e = await setupConfiguredEngine(dir, h);
+  try {
+    const result = await execWithPreview(e, 'open', { targetKoruUsd: 5000 }, { requestId: 'uta-other' });
+    assert.equal(result.job.status, 'attention');
+    assert.equal(h.orders.length, 1);
+    assert.equal(h.orders[0]!.status, 'live');
+  } finally { e.close(); rmSync(dir, { recursive: true, force: true }); }
 });
 
 test('normal 4-leg Maker open & reduceOnly close settle cleanly and stay idempotent', async () => {

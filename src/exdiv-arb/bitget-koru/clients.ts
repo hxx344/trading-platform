@@ -2,6 +2,7 @@
 // 复用 src/live/{bitget-signing,bitget-account,permissions,http,values}.ts 与 src/vendor/{binance,okx}.mjs，
 // 不修改任何共享连接器。严控白名单合约映射（避免 bitgetSymbolOf 排除 SKHY/SKHYNIX）。
 // 统一错误分类：not-sent / rejected / uncertain / read-failed；严格脱敏 API Key / Secret / Passphrase。
+import { OrderOwnerConflict } from '../../connector.ts';
 import { add, cmp, isZero, mul, sub } from '../../decimal.ts';
 import { BITGET_DENIED_CODES, BitgetAccountDenied, verifyBitgetAccount } from '../../live/bitget-account.ts';
 import { UTA, UTA_REJECTED, checkUtaSettings, utaActiveOrders, utaOrder, utaOrderId, utaPage, utaPageParams, utaPlace, utaPositions } from '../../live/bitget-uta.ts';
@@ -38,7 +39,7 @@ import {
 import { binanceSignedQuery } from '../../vendor/binance.mjs';
 import { okxAuthHeaders } from '../../vendor/okx.mjs';
 import { sanitizeErrorText } from '../types.ts';
-import { normalizeOkxTiers } from './market.ts';
+import { normalizeOkxTiers, normalizeUtaTiers } from './market.ts';
 import { assertAllowedDirection, divFloorToStep } from './pricing.ts';
 import {
   ALL_SYMBOLS,
@@ -228,7 +229,7 @@ export interface VenuePrivateClient {
   verifyCredentials(creds: LiveCredentials, signal: AbortSignal, mode?: BinanceAccountMode): Promise<VerifiedAccountInfo>;
   readBalance(creds: LiveCredentials, signal: AbortSignal, mode?: BinanceAccountMode): Promise<RemoteBalanceInfo>;
   readPositions(creds: LiveCredentials, posMode: 'one-way' | 'hedge', signal: AbortSignal, mode?: BinanceAccountMode): Promise<RemotePositionInfo[]>;
-  readPendingOrders(creds: LiveCredentials, signal: AbortSignal, mode?: BinanceAccountMode): Promise<{ orders: RemotePendingOrderInfo[]; algos: RemotePendingOrderInfo[] }>;
+  readPendingOrders(creds: LiveCredentials, signal: AbortSignal, mode?: BinanceAccountMode): Promise<{ orders: RemotePendingOrderInfo[]; algos: RemotePendingOrderInfo[]; utaLeverage?: Record<string, number> }>;
   readTiers(creds: LiveCredentials | null, symbol: BitgetKoruSymbol, signal: AbortSignal): Promise<VenueTierResult>;
   placeOrder(
     creds: LiveCredentials,
@@ -331,7 +332,7 @@ export function createBitgetClient(options: VenueClientOptions = {}): VenuePriva
 
   async function signedReply(creds: LiveCredentials, path: string, params: Record<string, string>, signal: AbortSignal): Promise<HttpReply> {
     const key = toCreds(creds);
-    const query = bitgetQuery(params);
+    const query = bitgetQuery(params, path);
     const ts = String(now());
     let headers: Record<string, string>;
     try {
@@ -414,7 +415,7 @@ export function createBitgetClient(options: VenueClientOptions = {}): VenuePriva
         const verified = await verifyBitgetAccount(async (_, path, params, sig) => {
           const reply = await signedReply(creds, path, params, sig);
           return { ...parseBitgetEnvelope(reply), status: reply.status, requestTime: null };
-        }, toCreds(creds), signal, creds.bitgetUtaUid ? 'uta' : 'detect', true);
+        }, toCreds(creds), signal, creds.bitgetUtaUid ? 'uta' : 'detect', ALL_SYMBOLS);
         return { venue: 'bitget', uid: verified.userId, mainUid: null, posMode: 'one-way', accountMode: 'cross',
           ...(verified.uta ? { uta: true } : {}), warnings: verified.warnings };
       } catch (err) {
@@ -483,10 +484,12 @@ export function createBitgetClient(options: VenueClientOptions = {}): VenuePriva
       const out: RemotePositionInfo[] = [];
       for (const item of rows) {
         const row = record(item, 'Bitget 持仓行');
+        if (creds.bitgetUtaUid && !TARGET_SYMBOLS.has(String(row.symbol))) continue;
         const symbol = bitgetSymbol(row.symbol);
         if (!TARGET_SYMBOLS.has(symbol)) continue;
         const total = amount(row.total, '持仓量', 'nonnegative');
         if (isZero(total)) continue;
+        if (creds.bitgetUtaUid && row.marginMode !== 'crossed') throw new ShapeError('Bitget 统一账户目标合约有逐仓持仓，无法按全仓核对');
         const holdSide = positionSide(row.holdSide);
         if (holdSide === 'net') throw new ShapeError('Bitget 持仓方向未知');
         const marginMode = row.marginMode === 'isolated' ? 'isolated' : 'cross';
@@ -505,14 +508,14 @@ export function createBitgetClient(options: VenueClientOptions = {}): VenuePriva
       return out;
     },
 
-    async readPendingOrders(creds, signal): Promise<{ orders: RemotePendingOrderInfo[]; algos: RemotePendingOrderInfo[] }> {
+    async readPendingOrders(creds, signal): Promise<{ orders: RemotePendingOrderInfo[]; algos: RemotePendingOrderInfo[]; utaLeverage?: Record<string, number> }> {
       if (creds.bitgetUtaUid) {
         const get = (path: string, params: Record<string, string>) => signedGet(creds, path, params, signal);
-        checkUtaSettings(await get(UTA.settings, {}), creds.bitgetUtaUid, ALL_SYMBOLS);
+        const utaLeverage = checkUtaSettings(await get(UTA.settings, {}), creds.bitgetUtaUid, ALL_SYMBOLS);
         const { orders, plans } = await utaActiveOrders(get);
         const parse = (rows: Record<string, unknown>[], isAlgo: boolean): RemotePendingOrderInfo[] => {
           const seen = new Set<string>();
-          return rows.filter(row => TARGET_SYMBOLS.has(bitgetSymbol(row.symbol))).map(row => {
+          return rows.filter(row => TARGET_SYMBOLS.has(String(row.symbol))).map(row => {
             const ordId = identifier(row.orderId, '委托编号');
             if (seen.has(ordId)) throw new ShapeError('Bitget 统一账户挂单重复');
             seen.add(ordId);
@@ -525,7 +528,7 @@ export function createBitgetClient(options: VenueClientOptions = {}): VenuePriva
             };
           });
         };
-        return { orders: parse(orders, false), algos: parse(plans, true) };
+        return { orders: parse(orders, false), algos: parse(plans, true), utaLeverage };
       }
       const orders: RemotePendingOrderInfo[] = [];
       const seenOrders = new Set<string>();
@@ -635,10 +638,15 @@ export function createBitgetClient(options: VenueClientOptions = {}): VenuePriva
           ? await signedGet(creds, UTA.tiers, { category: BITGET_PRODUCT_TYPE, symbol }, signal)
           : await signedGet(creds, '/api/v2/mix/market/query-position-lever', { symbol, productType: BITGET_PRODUCT_TYPE }, signal);
         if (Array.isArray(data) && data.length > 0) {
+          if (creds.bitgetUtaUid) {
+            const tiers = normalizeUtaTiers(data);
+            if (!tiers.length) throw new ShapeError('统一账户分档不完整');
+            return { tiers, source: 'venue' };
+          }
           const tiers: LeverageTier[] = [];
           for (const item of data) {
             if (!isRecord(item)) continue;
-            const maxN = optionalFiniteNumber(creds.bitgetUtaUid ? item.maxTierValue : item.endUnit ?? item.maxPosition ?? item.maxHoldAmount);
+            const maxN = optionalFiniteNumber(item.endUnit ?? item.maxPosition ?? item.maxHoldAmount);
             const lev = optionalFiniteNumber(item.leverage ?? item.maxLever);
             const mmr = optionalFiniteNumber(item.keepMarginRate ?? item.mmr);
             if (!lev || lev <= 0 || !mmr || mmr <= 0) continue;
@@ -720,6 +728,9 @@ export function createBitgetClient(options: VenueClientOptions = {}): VenuePriva
       };
       const raw = creds.bitgetUtaUid ? await signedGet(creds, UTA.detail, utaOrderId(query), signal, true)
         : await signedGet(creds, '/api/v2/mix/order/detail', query, signal, true);
+      if (creds.bitgetUtaUid && isRecord(raw) && params.clOrdId && typeof raw.clientOid === 'string' && raw.clientOid && raw.clientOid !== params.clOrdId) {
+        throw new OrderOwnerConflict('read-failed', 'Bitget 统一账户原号返回另一客户订单号，禁止自动撤余');
+      }
       const data = creds.bitgetUtaUid && raw !== null ? utaOrder(raw) : raw;
       if (data === null) return null;
       if (!isRecord(data) || Object.keys(data).length === 0) {

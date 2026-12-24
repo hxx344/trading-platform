@@ -330,6 +330,7 @@ export interface ContractRule {
 }
 
 export interface BitgetKoruLegQuote {
+  utaTiers?: true;
   venue: BitgetKoruVenue;
   symbol: BitgetKoruSymbol;
   venueSymbol: string;

@@ -63,6 +63,17 @@ test('Bitget client supports KORU/SKHYNIX/SKHY Post-Only/IOC, rejects read-only 
   assert.equal(tierRes.tiers[0]!.maxLeverage, 75);
 });
 
+test('Bitget UTA 即使设置未列出目标合约，逐仓实仓也禁止记为全仓可减量', async () => {
+  const h = createFakeBitgetKoruHarness();
+  h.venues.bitget.uta = true;
+  h.venues.bitget.utaNoConfigs = true;
+  h.venues.bitget.positions = [{ symbol: KORU_SYMBOL, signedQty: '10', marginMode: 'isolated' }];
+  const client = createBitgetClient({ fetchImpl: h.fetch, now: h.now });
+  const creds = { apiKey: 'test-key', apiSecret: 'test-secret', passphrase: 'test-pass', bitgetUtaUid: h.venues.bitget.uid };
+  await client.readPendingOrders(creds, AbortSignal.timeout(5000));
+  await assert.rejects(client.readPositions(creds, 'one-way', AbortSignal.timeout(5000)), /逐仓/);
+});
+
 test('Bitget UTA 核对全仓保证金、逐笔费用符号、原号、流水方向与游标，拒绝冲突或未读全', async () => {
   const creds = { apiKey: 'test-key', apiSecret: 'test-secret', passphrase: 'test-pass', bitgetUtaUid: '123' };
   const signal = AbortSignal.timeout(5000);
@@ -87,7 +98,7 @@ test('Bitget UTA 核对全仓保证金、逐笔费用符号、原号、流水方
   responses.push({ list: [bill], cursor: 'next' }, { list: [{ ...bill, type: 'CONTRACT_MAIN_SETTLE_FEE_USER_OUT', id: '2' }] });
   const cash = () => client.readCash!(creds, 1799999999000, 1800000000001, signal);
   assert.deepEqual((await cash()).map(b => [b.kind, b.amount]), [['dividend', 12], ['funding', -12]]);
-  assert.equal(calls.at(-1)?.searchParams.get('cursor'), 'next');
+  assert.equal(calls.at(-1)?.search, '?category=USDT-FUTURES&coin=USDT&cursor=next&endTime=1800000000001&limit=100&startTime=1799999999000');
   responses.push({ list: [bill], cursor: 'same' }, { list: [bill], cursor: 'same' });
   await assert.rejects(cash(), /重复/);
   assert.ok(calls.every(call => call.pathname.startsWith('/api/v3/')));

@@ -6,6 +6,7 @@
 // - Post-Only 有界追价 + 撤余 + L234 零挂单屏障（<=5 次 / l234WindowMs，全字段核验）；
 // - L093 查单报错重置连续查无计数；L039 3 次干净查无且满 l039MissWindowMs 才结清；
 // - OKX 多号池单令牌轮转（水位最低优先）与同主号 SMP「先减后加」排程。
+import { OrderOwnerConflict } from '../../connector.ts';
 import { anySignal } from '../../any-signal.mjs';
 import { add, cmp, fromUnits, isZero, mul, sub, units } from '../../decimal.ts';
 import { sanitizeErrorText } from '../types.ts';
@@ -666,7 +667,7 @@ async function settleOriginal(
       try {
         detail = await query();
       } catch (err) {
-        if (!acceptedMaker && !stopSignal?.aborted) throw err;
+        if (err instanceof OrderOwnerConflict || (!acceptedMaker && !stopSignal?.aborted)) throw err;
         detail = null;
         await cancelOnce();
       }
@@ -763,7 +764,10 @@ async function settleOriginal(
             early++;
             await sleepAbortable(pause, stopSignal);
             if (!stopSignal?.aborted) {
-              const next = await query().catch(() => null);
+              const next = await query().catch(err => {
+                if (err instanceof OrderOwnerConflict) throw err;
+                return null;
+              });
               if (next) { detail = next; continue; }
             }
           } else if (isZero(order.filledQty)) {

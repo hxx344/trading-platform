@@ -167,6 +167,7 @@ function roleForLeg(venue: BitgetKoruVenue, symbol: BitgetKoruSymbol, kind: 'ope
 }
 
 interface RemoteAccountCache {
+  utaLeverage?: Record<string, number>;
   balance: RemoteBalanceInfo | null;
   positions: RemotePositionInfo[];
   pendingOrders: RemotePendingOrderInfo[];
@@ -377,7 +378,7 @@ export function createBitgetKoruEngine(options: BitgetKoruEngineOptions): Bitget
 
   function positionStamp(): string {
     return hashPayload('positions', {
-      accounts: store.listPoolAccounts().map(r => [r.venue, r.uid, r.accountId, r.enabled, r.updatedAt, r.accountMode, r.posMode]),
+      accounts: store.listPoolAccounts().map(r => [r.venue, r.uid, r.accountId, r.enabled, r.updatedAt, r.accountMode, r.posMode, r.uta]),
       positions: store.listAccountPositions().map(p => [p.venue, p.uid, p.status, p.revision, p.ownedQtyBySymbol, p.knownPeerOwnedBySymbol]),
       unresolved: store.listUnresolvedOrders().map(o => o.clOrdId),
     });
@@ -631,7 +632,8 @@ export function createBitgetKoruEngine(options: BitgetKoruEngineOptions): Bitget
     if (!account) return null;
     const { accountId, uid, uidMasked, credentials, accountMode } = account;
     const slot = records.find(r => r.venue === venue && r.enabled) ?? records.find(r => r.venue === venue);
-    const bound = slot?.accountId === accountId && slot.uid === uid && slot.accountMode === accountMode;
+    const bound = slot?.accountId === accountId && slot.uid === uid && slot.accountMode === accountMode
+      && (venue !== 'bitget' || !!slot.uta === !!credentials.bitgetUtaUid);
     const cleanupPending = bound && !!accounts.getDedicated(venue);
     const importId = createHmac('sha256', importKey)
       .update(JSON.stringify([accountId, uid, credentials, accountMode, slot])).digest('base64url');
@@ -656,6 +658,7 @@ export function createBitgetKoruEngine(options: BitgetKoruEngineOptions): Bitget
     const resolved = rec.venue === 'bitget' ? accounts.resolveBitget(rec.kind)
       : rec.venue === 'binance' ? accounts.resolveBinance(rec.kind) : accounts.resolveOkxByAccountId(rec.accountId, rec.kind);
     if (!resolved || resolved.accountId !== rec.accountId || resolved.uid !== rec.uid || resolved.venue !== rec.venue) return null;
+    if (rec.venue === 'bitget' && !!rec.uta !== !!resolved.credentials.bitgetUtaUid) return null;
     if (rec.venue === 'binance' && rec.kind !== 'dedicated' && rec.accountMode !== resolved.accountMode) return null;
     return { ...resolved, posMode: rec.posMode ?? resolved.posMode };
   }
@@ -1099,6 +1102,7 @@ export function createBitgetKoruEngine(options: BitgetKoruEngineOptions): Bitget
         positions,
         pendingOrders: pending.orders,
         pendingAlgos: pending.algos,
+        utaLeverage: pending.utaLeverage,
         error: null,
         updatedAt: started,
       });
@@ -1126,7 +1130,7 @@ export function createBitgetKoruEngine(options: BitgetKoruEngineOptions): Bitget
     const t = now();
     const signal = stopController.signal;
     const epoch = refreshEpoch;
-    const fetched = await marketReader.fetchAll(signal);
+    const fetched = await marketReader.fetchAll(signal, !!getBitgetPoolRecord()?.uta);
     if (epoch !== refreshEpoch) return;
     const cfg = store.getConfig();
     const fundingTrap = detectFundingTrap(
@@ -1162,7 +1166,7 @@ export function createBitgetKoruEngine(options: BitgetKoruEngineOptions): Bitget
     const bnRes = resolvePoolRecord(bnRec);
     const tierUpdates: Promise<void>[] = [];
     for (const sym of ALL_SYMBOLS) {
-      if (bgRes) {
+      if (bgRes && !bgRes.credentials.bitgetUtaUid) {
         tierUpdates.push(
           bitgetClient.readTiers(bgRes.credentials, sym, signal).then(res => {
             if (epoch !== refreshEpoch) return;
@@ -1524,6 +1528,7 @@ export function createBitgetKoruEngine(options: BitgetKoruEngineOptions): Bitget
     const label = typeof input.label === 'string' && input.label.trim() ? input.label.trim().slice(0, 60) : candidate.account.label;
     store.acceptAccountImport({
       venue, accountId, kind: source, uid, mainUid: verified.mainUid, label, enabled: true,
+      ...(venue === 'bitget' && verified.uta ? { uta: true } : {}),
       accountMode, posMode: verified.posMode, maxKoruSharesOverride: null, maxHynixUsdOverride: null,
       warnings: verified.warnings, createdAt: t, updatedAt: t,
     }, existing?.accountId, {
@@ -1566,7 +1571,7 @@ export function createBitgetKoruEngine(options: BitgetKoruEngineOptions): Bitget
       const t = now();
       assertNoActiveJob();
       assertAccountReplaceable(existing, verified.uid, 'bitget-dedicated');
-      if (existing?.kind === 'dedicated' && !!accounts.getDedicated('bitget')?.uta !== !!verified.uta) {
+      if (existing?.kind === 'dedicated' && !!existing.uta !== !!verified.uta) {
         if (memoryLedgerBlocked) throw new BitgetKoruError(409, 'ledger_blocked', '账本已锁停，禁止切换 Bitget 账户类型');
         assertAccountFlat('bitget', existing.uid);
       }
@@ -1591,6 +1596,7 @@ export function createBitgetKoruEngine(options: BitgetKoruEngineOptions): Bitget
         accountId: 'bitget-dedicated',
         venue: 'bitget',
         kind: 'dedicated',
+        ...(verified.uta ? { uta: true } : {}),
         uid: verified.uid,
         mainUid: null,
         label,
@@ -2038,7 +2044,7 @@ export function createBitgetKoruEngine(options: BitgetKoruEngineOptions): Bitget
         }
         qty[sym] = add(decMax(owned, same), ...opposite.map(p => p.qty));
       }
-      const delta = marginDelta(marketState, rec.venue, qty, additions);
+      const delta = marginDelta(marketState, rec.venue, qty, additions, rec.uta ? cache?.utaLeverage ?? {} : undefined);
       if (additions.length && (!cache?.balance || cache.balance.availableUsd < delta.im + additions.reduce((n, l) => n + Math.max(0, l.estimatedFeeUsd), 0))) {
         blockers.push(`${rec.accountId} 可用保证金不足，新增 IM 约 $${delta.im.toFixed(2)}`);
       }
@@ -2817,7 +2823,8 @@ export function createBitgetKoruEngine(options: BitgetKoruEngineOptions): Bitget
           quoteCheckedAt = now();
           const batch = batchQuotes;
           const unique = new Map(batch.map(l => [`${l.venue}:${l.symbol}`, l]));
-          const fresh = await Promise.all([...unique.values()].map(l => marketReader.fetchLeg(l.venue, l.symbol, execSignal)));
+          const uta = targetRecs.some(r => r.venue === 'bitget' && r.uta);
+          const fresh = await Promise.all([...unique.values()].map(l => marketReader.fetchLeg(l.venue, l.symbol, execSignal, uta)));
           for (const q of fresh) {
             const i = marketState.legs.findIndex(l => l.venue === q.venue && l.symbol === q.symbol);
             if (i < 0 || q.error) throw new Error(q.error ?? '缺少所选盘口');

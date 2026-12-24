@@ -30,6 +30,9 @@ export interface FakeVenueConfig {
   readOnly?: boolean;
   posMode?: 'one-way' | 'hedge';
   marginMode?: 'cross' | 'isolated';
+  utaLeverage?: string;
+  utaTierLeverage?: string;
+  utaNoConfigs?: boolean;
   uta?: boolean;
   ipRestricted?: boolean;
   positions?: { symbol: BitgetKoruSymbol; signedQty: string; markPx?: string; marginMode?: 'cross' | 'isolated' }[];
@@ -343,16 +346,20 @@ export function createFakeBitgetKoruHarness(initialNow = Date.parse('2026-12-24T
         if (p === '/api/v3/account/info') return ok({ userId: cfg.uid, ips: '1.2.3.4', permissions: ['uta_mgt', 'uta_trade'],
           permType: cfg.readOnly ? 'readonly' : 'read-and-write' });
         if (p === '/api/v3/account/settings') return ok({ uid: cfg.uid, holdMode: 'one_way_mode', accountMode: 'unified',
-          symbolConfigList: [{ category, symbol: 'KORUUSDT', marginMode: cfg.marginMode === 'isolated' ? 'isolated' : 'crossed' }] });
+          symbolConfigList: cfg.utaNoConfigs ? [] : ['KORUUSDT', 'SKHYNIXUSDT', 'SKHYUSDT'].map(symbol => ({ category, symbol,
+            marginMode: cfg.marginMode === 'isolated' ? 'isolated' : 'crossed', leverage: cfg.utaLeverage ?? '50' })) });
         if (p === '/api/v3/account/assets') return ok({ effEquity: String(cfg.equityUsd), imr: '1', mmr: '0', ...behavior.bitgetBalanceOverride });
         if (p === '/api/v3/position/current-position') return ok({ list: (cfg.positions ?? []).map(pos => ({
           category, symbol: pos.symbol, total: String(Math.abs(Number(pos.signedQty))), holdMode: 'one_way_mode', marginCoin: 'USDT',
-          posSide: Number(pos.signedQty) >= 0 ? 'long' : 'short', marginMode: 'crossed', avgPrice: priceOf(pos.symbol).mark,
+          posSide: Number(pos.signedQty) >= 0 ? 'long' : 'short', marginMode: pos.marginMode === 'isolated' ? 'isolated' : 'crossed', avgPrice: priceOf(pos.symbol).mark,
           markPrice: priceOf(pos.symbol).mark, unrealisedPnl: '0',
         })) });
-        if (p === '/api/v3/market/position-tier') return ok([{ tier: '1', maxTierValue: '200000', leverage: '75', mmr: '0.005' }]);
-        if (p === '/api/v3/trade/unfilled-orders') return ok({ list: [] });
-        if (p === '/api/v3/trade/unfilled-strategy-orders') return ok([]);
+        if (p === '/api/v3/market/position-tier') return ok(behavior.tiersUnavailable?.bitget ? [] :
+          [{ tier: '1', maxTierValue: '200000', leverage: cfg.utaTierLeverage ?? '75', mmr: '0.005' }]);
+        if (p === '/api/v3/trade/unfilled-orders') return ok({ list: (cfg.pendingOrders ?? []).filter(x => !x.isAlgo).map(x => ({
+          ...x, category, orderId: x.ordId, clientOid: x.clOrdId, reduceOnly: x.reduceOnly ? 'yes' : 'no', orderStatus: 'live', cumExecQty: '0',
+        })) });
+        if (p === '/api/v3/trade/unfilled-strategy-orders') return ok((cfg.pendingOrders ?? []).filter(x => x.isAlgo).map(x => ({ ...x, category, orderId: x.ordId })));
         if (p === '/api/v3/trade/place-order' && method === 'POST') {
           const body = JSON.parse(bodyText);
           if (body.category !== category || body.marginMode !== 'crossed' || !['yes', 'no'].includes(body.reduceOnly)
@@ -369,7 +376,9 @@ export function createFakeBitgetKoruHarness(initialNow = Date.parse('2026-12-24T
           if (p.endsWith('/fills')) return ok({ list: Number(o.filledQty) && !behavior.fillsEmptyWhenFilled?.bitget
             ? [{ ...pair, execId: 't-' + o.ordId, execQty: o.filledQty, execPrice: o.avgPx, createdTime: String(currentNow),
               feeDetail: [{ fee: String(-Number(o.fee)), feeCoin: 'USDT' }] }] : [] });
-          return ok({ ...pair, orderStatus: o.status === 'canceled' ? 'cancelled' : o.status, holdMode: 'one_way_mode', marginMode: 'crossed',
+          if (behavior.queryMode?.('bitget', o.ordId, 1) === 'not_found') return jsonResp(400, { code: '25204' });
+          return ok({ ...pair, clientOid: behavior.queryMismatchClOrdId?.bitget ? 'manual-1' : o.clOrdId,
+            feeDetail: [{ fee: String(-Number(o.fee)), feeCoin: 'USDT' }], orderStatus: o.status === 'canceled' ? 'cancelled' : o.status, holdMode: 'one_way_mode', marginMode: 'crossed',
             qty: o.qty, timeInForce: o.orderType, reduceOnly: o.reduceOnly ? 'yes' : 'no', orderType: 'limit',
             cumExecQty: o.filledQty, avgPrice: o.avgPx, updatedTime: String(currentNow) });
         }

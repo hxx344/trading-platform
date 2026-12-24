@@ -255,3 +255,25 @@ test('跨零点的 DEX 回包按总览截止时间筛选，遥测晚开始或尾
     assert.match(scalp.notes.join(' '), /仅有最近/);
   }
 });
+
+test('DEX 仅有截止后的记录时禁用累计回填，跨界保留已发送委托但不提前计算结果', async () => {
+  const read = (sentAt: number) => collectExecutionQuality({ now, dex: {
+    readLive: async () => ({ trades: [{ id: 'late', closedAt: end + 1, netUsd: 10,
+      orders: [{ sentAt, filledQty: 1, confirmAt: end + 1 }] }],
+      outcomes: { total: { traded: 1, singleLeg: 1 } } }),
+    readMaker: async () => ({ mode: 'live', recentOrders: [{ createdAt: sentAt, doneAt: end + 1, hedgeAt: end + 2,
+      status: 'filled', filledQty: 1, hedgeSlipBps: 22 }], funnel: { placed: 1, submitted: 1, filledNormal: 1 }, hedgeSlipDist: { avgBps: 22 } }),
+    readScalpTelemetry: async () => ({}),
+  } }, 'all');
+  for (const before of [true, false]) {
+    const report = await read(before ? end - 10 : end + 1);
+    for (const key of ['dex-live', 'dex-maker']) {
+      const row = report.modules.find(m => m.module === key)!;
+      assert.equal(row.orderCount, before ? 1 : 0);
+      assert.notEqual(row.fillRate, 1);
+      assert.equal(row.latencyP50Ms, null);
+      assert.equal(row.avgSlippageBps, null);
+      assert.equal(row.residualLegRate, null);
+    }
+  }
+});

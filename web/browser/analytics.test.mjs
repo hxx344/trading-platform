@@ -481,7 +481,11 @@ describe('analytics page', { concurrency: 2 }, () => {
     await page.locator('[data-export-link="positions-csv"]').click();
     const file = await positions;
     assert.equal(file.suggestedFilename(), 'analytics-positions-30d.csv');
-    const csv = readFileSync(await file.path(), 'utf8');
+    const dlDir = mkdtempSync(join(tmpdir(), 'tp-analytics-dl-'));
+    t.after(() => rmSync(dlDir, { recursive: true, force: true }));
+    const saved = join(dlDir, file.suggestedFilename());
+    await file.saveAs(saved);
+    const csv = readFileSync(saved, 'utf8');
     assert.match(csv, /oil-shared.*CLUSDT/);
     assert.match(csv, /70\.01/);
     assert.doesNotMatch(csv, /mainnet:demo|demo-[ab]/);
@@ -611,8 +615,7 @@ describe('analytics page', { concurrency: 2 }, () => {
     assert.equal(await windowSelect.inputValue(), '7');
 
     // 验证 CSV 与 JSON 导出下载（严禁调用 download.path()，统一使用 download.saveAs 兼容远端 Playwright）
-    const dlDir = mkdtempSync(join(tmpdir(), 'tp-analytics-dl-'));
-    t.after(() => rmSync(dlDir, { recursive: true, force: true }));
+
 
     const [csvDownload] = await Promise.all([
       page.waitForEvent('download'),

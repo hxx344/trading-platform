@@ -731,13 +731,17 @@ async function collectDexExecRows(
     const rawMore = Array.isArray(raw.tradedMore) ? raw.tradedMore.filter(isObj) : [];
     const seenIds = new Set<string>();
     const mergedHistory: JsonObj[] = [];
+    const orderParents: JsonObj[] = [];
+    let hasLaterEvent = false;
     for (const item of [...rawTrades, ...rawMore]) {
       const id = strOrNull(item.id);
       if (id) {
         if (seenIds.has(id)) continue;
         seenIds.add(id);
       }
-      if (inWindow(finiteNum(item.closedAt) ?? finiteNum(item.openedAt), windowStartMs, collectors.now!())) {
+      orderParents.push(item);
+      if ((finiteNum(item.closedAt) ?? finiteNum(item.openedAt) ?? 0) > nowMs) hasLaterEvent = true;
+      if (inWindow(finiteNum(item.closedAt) ?? finiteNum(item.openedAt), windowStartMs, nowMs)) {
         mergedHistory.push(item);
       }
     }
@@ -750,13 +754,18 @@ async function collectDexExecRows(
     let stuckOrders = 0;
 
     // 历史与活动仓逐笔委托统一受 windowStartMs 过滤，避免窗口外旧单混入短窗（D1/D2）
-    for (const item of [...mergedHistory, ...active]) {
+    for (const item of [...orderParents, ...active]) {
       const itemTs = finiteNum(item.closedAt) ?? finiteNum(item.updatedAt) ?? finiteNum(item.openedAt);
       const orders = Array.isArray(item.orders) ? item.orders.filter(isObj) : [];
       for (const ord of orders) {
         const ordTs = finiteNum(ord.sentAt) ?? finiteNum(ord.createdAt) ?? itemTs;
-        if (!inWindow(ordTs, windowStartMs, collectors.now!())) continue;
+        if (ordTs !== null && ordTs > nowMs) hasLaterEvent = true;
+        if (!inWindow(ordTs, windowStartMs, nowMs)) continue;
         orderCount += 1;
+        if ([ord.doneAt, ord.filledAt, ord.confirmAt, ord.updatedAt].some(v => (finiteNum(v) ?? 0) > nowMs)) {
+          hasLaterEvent = true;
+          continue;
+        }
         const qty = finiteNum(ord.qty) ?? 0;
         const filled = finiteNum(ord.filledQty) ?? 0;
         if (filled > 0) filledOrders += 1;
@@ -778,7 +787,7 @@ async function collectDexExecRows(
       return qtyA > 0 || qtyB > 0 || finiteNum(t.netUsd) !== null;
     });
     const singleLegTrades = tradedHistory.filter(t => t.singleLeg === true).length;
-    const outcomes = isObj(raw.outcomes) && isObj(raw.outcomes.total) ? raw.outcomes.total : null;
+    const outcomes = !hasLaterEvent && isObj(raw.outcomes) && isObj(raw.outcomes.total) ? raw.outcomes.total : null;
     const outTraded = outcomes ? (finiteNum(outcomes.traded) ?? 0) : 0;
     const outNotFilled = outcomes ? (finiteNum(outcomes.notFilled) ?? 0) : 0;
     const outOther = outcomes ? (finiteNum(outcomes.other) ?? 0) : 0;
@@ -811,7 +820,7 @@ async function collectDexExecRows(
         partialFillRate: useOrderStats ? round4(partialOrders / orderCount) : null,
         residualLegRate: residDenom > 0 ? round4(residNum / residDenom) : null,
         stuckOrderRate: stuckDenom > 0 ? round4(stuckNum / stuckDenom) : null,
-        dataQuality: useAllTimeOutcomes ? 'partial' : 'complete',
+        dataQuality: useAllTimeOutcomes || hasLaterEvent ? 'partial' : 'complete',
         notes: [
           useOrderStats
             ? '基于 DEX 实盘逐笔委托遥测（totalMs / slippageBps）与残腿标记'
@@ -929,9 +938,9 @@ async function collectDexExecRows(
     const funnel = isObj(raw.funnel) ? raw.funnel : null;
     const slipDist = isObj(raw.hedgeSlipDist) ? raw.hedgeSlipDist : null;
     // 严格排除 observe 模拟盘挂单，并按 windowStartMs 统一行/汇总口径（D1/D2）
-    const liveOrders = (Array.isArray(raw.recentOrders) ? raw.recentOrders.filter(isObj) : [])
-      .filter(o => (strOrNull(o.mode) ?? topMode) === 'live')
-      .filter(o => inWindow(finiteNum(o.createdAt) ?? finiteNum(o.doneAt), windowStartMs, collectors.now!()));
+    const candidates = (Array.isArray(raw.recentOrders) ? raw.recentOrders.filter(isObj) : [])
+      .filter(o => (strOrNull(o.mode) ?? topMode) === 'live');
+    const liveOrders = candidates.filter(o => inWindow(finiteNum(o.createdAt) ?? finiteNum(o.doneAt), windowStartMs, nowMs));
 
     const hedgeLatencies: number[] = [];
     const slipSamples: number[] = [];
@@ -943,10 +952,11 @@ async function collectDexExecRows(
     for (const ord of liveOrders) {
       const doneAt = finiteNum(ord.doneAt);
       const hedgeAt = finiteNum(ord.hedgeAt);
-      if (doneAt !== null && hedgeAt !== null && hedgeAt >= doneAt) {
+      if ((doneAt ?? 0) > nowMs || (finiteNum(ord.restingAt) ?? 0) > nowMs) continue;
+      if (doneAt !== null && hedgeAt !== null && hedgeAt <= nowMs && hedgeAt >= doneAt) {
         hedgeLatencies.push(hedgeAt - doneAt);
       }
-      const slip = finiteNum(ord.hedgeSlipBps);
+      const slip = (hedgeAt ?? 0) > nowMs ? null : finiteNum(ord.hedgeSlipBps);
       if (slip !== null) slipSamples.push(slip);
       const qty = finiteNum(ord.qty) ?? 0;
       const filled = finiteNum(ord.filledQty) ?? 0;
@@ -962,7 +972,7 @@ async function collectDexExecRows(
     }
 
     // 非 all 窗口或 observe 模式下禁止回退全历史 funnel / hedgeSlipDist
-    const useAllTimeFunnel = range === 'all' && topMode === 'live' && funnel !== null && liveOrders.length === 0;
+    const useAllTimeFunnel = range === 'all' && topMode === 'live' && funnel !== null && candidates.length === 0;
     const submitted = useAllTimeFunnel ? (finiteNum(funnel!.submitted) ?? 0) : liveOrders.length;
     const placed = useAllTimeFunnel ? (finiteNum(funnel!.placed) ?? 0) : placedFromOrders;
     const filledNormal = useAllTimeFunnel ? (finiteNum(funnel!.filledNormal) ?? 0) : 0;

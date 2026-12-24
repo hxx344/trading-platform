@@ -46,16 +46,37 @@ function decode(data: string): Position[] {
   return uniquePositions(positions);
 }
 
-function load(file: Pick<AssetDb, 'prepare'>, ctx: Context, tick: number, maxAge: number): Snapshot | null {
+function load(file: Pick<AssetDb, 'prepare'>, account: string, scope: string, revision: string, after: number, tick: number): Snapshot | null {
   // Revocation also fences disk reads when clearing the old snapshots could not acquire the writer lock.
-  const after = Math.max(tick - maxAge, ctx.generation.deniedAt);
   try {
     const row = file.prepare(`SELECT started_at,completed_at,data FROM asset_position_snapshots
       WHERE account=? AND scope=? AND revision=? AND started_at>? AND completed_at<=? AND length(CAST(data AS BLOB))<=?`)
-      .bind(ctx.account.key, ctx.scope, ctx.revision, after, tick, MAX_BYTES).get<Stored>();
+      .bind(account, scope, revision, after, tick, MAX_BYTES).get<Stored>();
     if (!row || !Number.isSafeInteger(row.started_at) || !Number.isSafeInteger(row.completed_at) || row.started_at < 0 || row.started_at > row.completed_at) return null;
     return { startedAt: row.started_at, completedAt: row.completed_at, positions: decode(row.data) };
   } catch { return null; } // Missing on older read-only files; an incomplete or malformed row is a cache miss.
+}
+
+export interface BinanceStrcZeroSnapshot {
+  scope: 'um' | 'pm-um';
+  revision: string;
+  startedAt: number;
+  completedAt: number;
+}
+
+// 保存的是整条产品线全部非零持仓。仅在完成解码且当前授权仍有效时，才可把 STRC 的缺席作为历史零仓证据。
+// 只返回采样区间，不把资产账户的持仓明细带到分析库。
+export function readStrcZeroSnapshots(file: Pick<AssetDb, 'prepare'>, revision: string, generation: HistoryGeneration,
+  tick: number): BinanceStrcZeroSnapshot[] {
+  generation.assertVerified();
+  const result: BinanceStrcZeroSnapshot[] = [];
+  for (const scope of ['um', 'pm-um'] as const) {
+    const snapshot = load(file, 'binance', scope, revision, generation.deniedAt, tick);
+    if (!snapshot || snapshot.positions.some(p => p.symbol !== p.instrumentId || p.symbol.trim().toUpperCase() === 'STRCUSDT')) continue;
+    result.push({ scope, revision, startedAt: snapshot.startedAt, completedAt: snapshot.completedAt });
+  }
+  generation.assertVerified();
+  return result;
 }
 
 function save(file: Pick<AssetDb, 'prepare'>, ctx: Context, snapshot: Snapshot, cache: ScopeCache) {
@@ -115,7 +136,8 @@ export async function verifiedPositionSnapshot(ctx: Context, read: (signal: Abor
   const memFresh = cache.fresh && tick - cache.fresh.startedAt < (stale ? POSITION_DISPLAY_AGE : ttl)
     ? { positions: cache.fresh.positions, startedAt: cache.fresh.startedAt, completedAt: cache.fresh.completedAt }
     : null;
-  const saved = cache.unwritten ?? memFresh ?? load(file!, ctx, tick, stale ? POSITION_DISPLAY_AGE : ttl);
+  const after = Math.max(tick - (stale ? POSITION_DISPLAY_AGE : ttl), deniedAt);
+  const saved = cache.unwritten ?? memFresh ?? load(file!, ctx.account.key, ctx.scope, ctx.revision, after, tick);
   if (saved) {
     if (tick - saved.startedAt < ttl) return { ...saved, restored: true };
     stale?.(saved);

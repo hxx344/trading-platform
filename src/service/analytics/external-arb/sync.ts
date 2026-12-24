@@ -6,7 +6,7 @@ import { join } from 'node:path';
 import { anySignal } from '../../../any-signal.mjs';
 import { ContractError } from '../../../contracts.ts';
 import type { RunContext } from '../../../executor-module.ts';
-import { boundedLocalRead, DAY_MS, errorSummary, sanitizeNote, type StrategyAttributionRow } from '../types.ts';
+import { boundedLocalRead, errorSummary, sanitizeNote, windowBounds, type StrategyAttributionRow } from '../types.ts';
 import { buildExternalArbReport } from './attribution.ts';
 import { syncBinanceExternalArb } from './binance-sync.ts';
 import { syncEthereumAddress } from './ethereum-sync.ts';
@@ -274,7 +274,8 @@ export function createExternalArbCoordinator(opts: ExternalArbCoordinatorOptions
     const dedupKeys = opts.readAutomatedDedupKeys?.() ?? EMPTY_DEDUP;
 
     const targets = collectTargetAddresses(assetSources, dedupKeys.walletAddresses);
-    const lookbackStartMs = Math.max(0, now() - lookbackDays * DAY_MS);
+    // 手动回补与同一时段的报表共用左界，避免当天早于同步时刻的首日流水始终缺失。
+    const lookbackStartMs = Math.max(0, windowBounds(`${lookbackDays}d`, now()).windowStartMs ?? 0);
     const strategies = new Set<ExternalArbStrategy>(
       scope === 'all' ? ['ant-arb', 'apyx-onchain-arb'] : [scope],
     );
@@ -358,6 +359,7 @@ export function createExternalArbCoordinator(opts: ExternalArbCoordinatorOptions
         spacingMs: opts.spacingMs,
         signal,
         deniedAt: bn.deniedAt,
+        readStrcZeroSnapshots: bn.readStrcZeroSnapshots,
         onPermissionDenied: (rev, err) => {
           bn.deny?.(err);
           opts.onBinancePermissionDenied?.(rev, err);

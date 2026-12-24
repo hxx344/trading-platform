@@ -60,7 +60,49 @@ export interface PaperVsLiveComparison {
  * - slippageUsd：已实现美元滑点成本（仅当账本单独记录美元滑点时输出；仅记录 bps 的模块输出 null）
  * - netPnlUsd：已实现净盈亏（满足 gross + funding - fees 口径或直接取模块权威净值）
  */
+export interface CapitalEfficiency {
+  trades: number;
+  principalUsd: number;
+  averageUsd: number;
+  peakUsd: number;
+  capitalDays: number;
+  dailyPer10k: number;
+  simpleAnnualPct: number;
+  returnPct: number;
+  realizedDrawdownUsd: number;
+  netUsd: number;
+}
+
+export interface StrategyLegBalance {
+  account: string;
+  contract: string;
+  side: 'long' | 'short';
+  held: string;
+  cost: number | null;
+  grossUsd: number | null;
+  turnoverUsd: number | null;
+  uncertain: boolean;
+}
+
+export interface SharedHolding {
+  account: string;
+  contract: string;
+  side: 'long' | 'short';
+  oil: string;
+  goldoil: string;
+  actual: string | null;
+  external: string | null;
+  uncertain: boolean;
+  sampledAt: number | null;
+}
+
 export interface StrategyAttributionRow {
+  balances?: StrategyLegBalance[];
+  efficiency?: CapitalEfficiency;
+  turnoverUsd?: number | null;
+  afterFeesUsd?: number | null;
+  unrealizedUsd?: number | null;
+  marginUsd?: number | null;
   module: AnalyticsModuleKey;
   label: string;
   href: string;
@@ -97,6 +139,7 @@ export interface AttributionTotals {
 }
 
 export interface AttributionReport {
+  sharedHoldings?: SharedHolding[];
   generatedAt: number;
   range: AnalyticsRange;
   windowStartMs: number | null;
@@ -236,7 +279,8 @@ export function rangeHours(range: AnalyticsRange): number {
 export function windowBounds(range: ExternalArbRange, nowMs: number): { windowStartMs: number | null; windowEndMs: number } {
   const days = rangeDays(range);
   return {
-    windowStartMs: days === null ? null : nowMs - days * DAY_MS,
+    // 标准窗口与资产日净值同取北京时间日界，外部专项长窗口保留滚动口径。
+    windowStartMs: days === null ? null : (days > 90 ? nowMs : Math.floor((nowMs + 28_800_000) / DAY_MS) * DAY_MS - 28_800_000) - days * DAY_MS,
     windowEndMs: nowMs,
   };
 }

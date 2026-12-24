@@ -9,7 +9,7 @@ import test from 'node:test';
 import { CREDENTIAL_KEY_FILE } from '../src/asset/credentials.ts';
 import { ASSET_DB_FILE } from '../src/asset/db.ts';
 import { importLedger } from '../src/asset/import.ts';
-import { PositionsPermissionError } from '../src/asset/positions-values.ts';
+import { position, PositionsPermissionError } from '../src/asset/positions-values.ts';
 import { createAssetStore } from '../src/asset/store.ts';
 import { classifyHighRiskWrite } from '../src/security/step-up.ts';
 import { OWNER, writeWorkbenchLedger } from './asset-fixture.ts';
@@ -548,7 +548,7 @@ test('Binance 只读同步（L209）：orderId 去重、-1121 跳过与权限拒
             price: '91', qty: '50', realizedPnl: '-50.0', commission: '1.5',
             commissionAsset: 'USDT', time: NOW_MS - DAY_MS,
           },
-        ]);
+        ].filter(row => row.time >= Number(u.searchParams.get('startTime')) && row.time <= Number(u.searchParams.get('endTime'))));
       }
       return jsonResp({ code: -1121, msg: 'Invalid symbol.' }, 400);
     }
@@ -874,7 +874,7 @@ test('R3 回归：Binance 凭据轮换/解绑清理、Date/Age 拒绝回放防�
           id: 1002, orderId: 99999, symbol: 'STRCUSDT', side: 'SELL',
           price: '90', qty: '10', realizedPnl: '50', commission: '1',
           commissionAsset: 'USDT', time: NOW_MS - 2 * DAY_MS,
-        }]);
+        }].filter(row => row.time >= start && row.time <= end));
       }
       return jsonResp({ code: -1121, msg: 'Invalid symbol.' }, 400);
     }
@@ -2090,6 +2090,10 @@ test('R3 二轮回归：真实 AssetStore 错误传播与凭据轮换保护（P1
   // 导入账本并写入主密钥，使用真实 createAssetStore 绑定 Binance 凭据 R1
   writeWorkbenchLedger(from, { now: clock });
   importLedger({ from, owner: OWNER, dataDir, now: () => clock });
+  // 工作台导入替身的 Aster 账号标识不是本地持仓接口支持的格式。
+  const fixture = new DatabaseSync(assetFile);
+  try { fixture.prepare("UPDATE settings SET value = '[]' WHERE key = 'aster-accounts'").run(); }
+  finally { fixture.close(); }
   const keyPath = join(dataDir, CREDENTIAL_KEY_FILE);
   const validKeyHex = '1'.repeat(64);
   writeFileSync(keyPath, validKeyHex, { flag: 'wx', mode: 0o600 });
@@ -2102,7 +2106,8 @@ test('R3 二轮回归：真实 AssetStore 错误传播与凭据轮换保护（P1
       quotes: async () => ({ VIRTUAL: { at: new Date(clock).toISOString(), price: 1, source: 'fixture' } }),
       yuanQuote: async () => ({ rate: 7, status: { source: 'Frankfurter', fetchedAt: new Date(clock).toISOString(), rateDate: null, error: null } }),
     },
-    positions: { cycle: null, read: async () => [], permission: async () => {} },
+    positions: { cycle: null, permission: async () => {},
+      read: async (_, scope) => scope === 'pm-um' ? [position('STRCUSDT', 'short', '3', 'STRC')] : [] },
   });
   const readAssetSourcesReal = () => assetStore.readExternalArbSources!();
 
@@ -2149,6 +2154,16 @@ test('R3 二轮回归：真实 AssetStore 错误传播与凭据轮换保护（P1
   await assetStore.connect({ exchange: 'binance', apiKey: 'synth-bn-k1', apiSecret: 'synth-bn-s1' });
   const srcR1 = await readAssetSourcesReal();
   assert.ok(srcR1.binance, '绑定 Binance R1 后应能读取只读凭据');
+  const sampleR1 = srcR1.binance.readStrcZeroSnapshots!;
+  assert.deepEqual(sampleR1(), [], '资产侧尚未核准权限和完成采样时无零仓证据');
+  await assetStore.positions({ exchange: 'binance', wait: true });
+  assert.deepEqual(sampleR1(), [{ revision: srcR1.binance.revision, scope: 'um', startedAt: clock, completedAt: clock }],
+    '只提取已核实的完整空仓样本，不得借用 PM-UM 的仓位或输出持仓明细');
+  const sampleDb = new DatabaseSync(assetFile);
+  try {
+    sampleDb.prepare("UPDATE asset_position_snapshots SET data = '[{}]' WHERE account = 'binance' AND scope = 'um'").run();
+    assert.deepEqual(sampleR1(), [], '损坏的账户样本不能证明零仓');
+  } finally { sampleDb.close(); }
   const wRow = coord.addWatchWallet({ address: SYNTH_WALLET_A, label: '故障测试', scopes: ['evm'] });
 
   // 2. P1-2: 密钥文件缺失/无法解密时 readExternalArbSources 必须抛错，deleteWatchWallet 返回 503 且同步不误清既有 Binance 缓存
@@ -2199,11 +2214,15 @@ test('R3 二轮回归：真实 AssetStore 错误传播与凭据轮换保护（P1
   await assetStore.connect({ exchange: 'binance', apiKey: 'synth-bn-k2', apiSecret: 'synth-bn-s2' });
   const srcR2 = await readAssetSourcesReal();
   assert.ok(srcR2.binance && srcR2.binance.revision !== srcR1.binance.revision, '轮换后 R2 修订号必须不同于 R1');
+  await assetStore.positions({ exchange: 'binance', wait: true });
+  assert.deepEqual(sampleR1(), [], '旧句柄不能使用新账户样本');
+  assert.equal(srcR2.binance.readStrcZeroSnapshots!()[0]?.revision, srcR2.binance.revision);
 
   clock += 60_000;
   const r2DeniedTs = clock;
   srcR2.binance.deny?.(new PositionsPermissionError('r2 permission denied'));
   assert.equal(srcR2.binance.deniedAt?.(), r2DeniedTs, 'R2 拒权后 deniedAt 应记录当前时间');
+  assert.deepEqual(srcR2.binance.readStrcZeroSnapshots!(), [], '拒权后同一修订下的样本也作废');
 
   // 旧 R1 句柄尝试探测与拒权
   assert.equal(srcR1.binance.deniedAt?.(), Number.MAX_SAFE_INTEGER, '过期的 R1 句柄 deniedAt 应返回 MAX_SAFE_INTEGER');
@@ -2293,6 +2312,8 @@ test('#270 STRC 资金费以发生时的账户持仓判定，跨窗口、部分�
     cursorBlock: 0, lastAttemptAt: NOW_MS, lastSuccessAt: NOW_MS, cooldownUntil: 0, status: 'ok' as const,
     truncated: false, recordCount: 4, errorSummary: null };
   store.upsertCursor(stream);
+  store.saveStrcZeroAnchor({ revision: 'rev1', scope: 'um', startedAt: NOW_MS - 60 * DAY_MS,
+    completedAt: NOW_MS - 60 * DAY_MS + 200 });
   const sameTime = { ...funding, fundingKey: 'simultaneous', tsMs: NOW_MS - 45 * DAY_MS };
   store.upsertVenueFunding([sameTime]);
   const simultaneous = report('90d').hedgeVenues[0]!;
@@ -2323,6 +2344,78 @@ test('#270 STRC 资金费以发生时的账户持仓判定，跨窗口、部分�
   store.upsertVenueFunding([{ ...funding, accountRef: 'asset:binance(pm-um)', fundingKey: 'missing' }]);
   assert.equal(report('90d').summary.netPnlUsd, null);
 });
+
+for (const newer of ['auto', 'manual'] as const) {
+  test(`#270 采集左界后仅有${newer === 'auto' ? '自动' : '手动'}部分平仓，扩窗、补锚与混合持仓均须核实`, t => {
+    const store = new ExternalArbStore(':memory:');
+    t.after(() => store.close());
+    const base = { strategy: 'apyx-onchain-arb', venue: 'binance', symbol: 'STRCUSDT', accountRef: 'asset:binance(um)',
+      credentialRev: 'active', walletHash: null } as const;
+    const fill = (id: string, days: number, side: 'buy' | 'sell', qty: string) => ({
+      ...base, orderId: id, tsMs: NOW_MS - days * DAY_MS, fillKey: id, qty, side, price: '100', realizedPnlUsd: 0,
+      feeUsd: 0, feeAsset: 'USDT', txHash: null, sourceKind: 'fill' as const,
+    });
+    const opening = fill('new', 5, 'sell', '3');
+    const funding = { ...base, tsMs: NOW_MS - DAY_MS, fundingKey: 'fund', asset: 'USDT', amountUsd: 4 };
+    const stream = { ...base, streamKey: 'bn:um:trades:STRCUSDT', cursorMs: NOW_MS, coveredFromMs: NOW_MS - 30 * DAY_MS,
+      cursorBlock: 0, lastAttemptAt: NOW_MS, lastSuccessAt: NOW_MS, cooldownUntil: 0, status: 'ok' as const,
+      truncated: false, recordCount: 2, errorSummary: null };
+    const report = (range: '7d' | '30d' | '90d' | '365d') => buildExternalArbReport({
+      store, storeError: null, range, nowMs: NOW_MS, inProgress: false, lastRunAt: NOW_MS, globalCooldownUntil: 0,
+      discoveredSources: [], activeBinanceRev: 'active',
+      dedupKeys: { ...EMPTY_DEDUP, binanceOrderIds: new Set(newer === 'auto' ? ['new', 'partial'] : ['prior', 'exit']) },
+    }).report.apyxOnchainArb;
+    const pending = () => {
+      for (const range of ['7d', '30d', '90d', '365d'] as const) {
+        const result = report(range);
+        assert.equal(result.summary.netPnlUsd, null);
+        assert.equal(result.summary.fundingUsd, null);
+        assert.equal(result.hedgeVenues[0]!.fundingCount, null);
+        assert.match(result.hedgeVenues[0]!.note ?? '', /待核/);
+        assert.doesNotMatch(result.hedgeVenues[0]!.note ?? '', /跳过/);
+      }
+    };
+    store.upsertVenueFunding([funding]);
+    store.upsertVenueFills([opening]);
+    store.upsertCursor(stream);
+    pending(); // 仅见后来的单一来源，另一来源的期初余额未知。
+    store.upsertVenueFills([fill('partial', 4, 'buy', '1')]);
+    const sample = { scope: 'um' as const, revision: 'active', startedAt: NOW_MS - 100 * DAY_MS,
+      completedAt: NOW_MS - 100 * DAY_MS + 200 };
+    const recent = { ...sample, startedAt: NOW_MS - 6 * DAY_MS, completedAt: NOW_MS - 6 * DAY_MS + 100 };
+    for (const invalid of [
+      { ...recent, revision: 'previous' }, { ...recent, scope: 'pm-um' as const },
+      { ...recent, completedAt: opening.tsMs }, { ...recent, startedAt: opening.tsMs, completedAt: opening.tsMs + 1 },
+      { ...recent, startedAt: funding.tsMs, completedAt: funding.tsMs + 1 },
+    ]) store.saveStrcZeroAnchor(invalid);
+    pending();
+    const expanded = { ...stream, coveredFromMs: NOW_MS - 180 * DAY_MS };
+    store.upsertCursor(expanded);
+    pending(); // 扩窗完成不能替代真零仓。
+    store.upsertCursor(stream);
+    store.saveStrcZeroAnchor(sample);
+    pending(); // 有锚但到采集左界之间仍有缺口。
+    store.upsertVenueFills([fill('prior', 60, 'sell', '2')]);
+    store.upsertCursor(expanded);
+    pending(); // 两种来源都还在，不能归给任何一方。
+    store.upsertVenueFills([fill('exit', 50, 'buy', '2')]);
+    for (const range of ['7d', '30d', '90d', '365d'] as const) {
+      const leg = report(range).hedgeVenues[0]!;
+      if (newer === 'auto') assert.match(leg.note ?? '', /跳过 1 笔资金费/);
+      else assert.equal(leg.fundingUsd, 4);
+    }
+    for (const change of [{ status: 'partial' as const }, { lastSuccessAt: null }, { coveredFromMs: 0 },
+      { cursorMs: funding.tsMs - 1 }, { credentialRev: 'old' }, { accountRef: 'asset:binance(pm-um)' }]) {
+      store.upsertCursor({ ...expanded, ...change });
+      pending();
+    }
+    store.upsertCursor(expanded);
+    store.upsertVenueFills([fill('late', 100, 'sell', '1')]);
+    pending(); // 迟到成交命中采样起点，先前样本自动失效。
+    store.saveStrcZeroAnchor(recent);
+    assert.equal(report('7d').hedgeVenues[0]!.fundingCount, newer === 'auto' ? 0 : 1);
+  });
+}
 
 test('#271 首次整批同步保留 NFT 持有期间的无仓号变动，过滤无关转账', async t => {
   const { uniV4PosManager: v4, uniV3PosManager: v3, pancakeV3PosManager: pancake, uniV4PoolManager: pool,

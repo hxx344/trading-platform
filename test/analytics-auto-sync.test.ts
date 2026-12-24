@@ -562,6 +562,13 @@ test('短回看不伪称覆盖 90 天和全部，扩窗后恢复，资产发现�
   const coord = runtime.externalArb!;
   await coord.triggerSync({ lookbackDays: 30 });
   await coord.waitForIdle!();
+  const first = await coord.readReport('30d');
+  assert.equal(first.apyxOnchainRow.dataQuality, 'complete');
+  assert.equal(first.report.windowStartMs, Date.parse('2026-11-20T00:00:00+08:00'));
+  for (const kind of ['fills', 'twap', 'funding']) {
+    const stream = first.report.syncState.streams.find(s => s.streamKey === `hl:${kind}:${addressHash(wallet)}`);
+    assert.equal(stream?.coveredFromMs, first.report.windowStartMs);
+  }
   assert.equal((await coord.readReport('90d')).apyxOnchainRow.dataQuality, 'partial');
   now += 60_000;
   await coord.triggerSync({ lookbackDays: 180 });
@@ -612,6 +619,82 @@ test('Binance 只推进完整的 7 天切片，失败从断点重试，换凭据
   assert.equal(store.historyResume(key), undefined);
 });
 
+test('#270 STRC 同步复用资产零仓快照，补齐成交后恢复，重启、缺页和撤权均不串用证据', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'tp-strc-anchors-'));
+  let now = NOW, revision = 'account-v1', deniedAt = 0, mode = 'no-snapshot';
+  const sample = { scope: 'um' as const, revision, startedAt: NOW - 45 * DAY, completedAt: NOW - 45 * DAY + 10 };
+  const trade = { id: 1, orderId: 123, symbol: 'STRCUSDT', side: 'SELL', price: '90', qty: '3',
+    realizedPnl: '0', commission: '1', commissionAsset: 'USDT', time: NOW - 3 * DAY };
+  const funding = { tranId: 2, symbol: 'STRCUSDT', incomeType: 'FUNDING_FEE', income: '8', asset: 'USDT', time: NOW - DAY };
+  const open = () => openAnalytics({
+    dataDir: dir, now: () => now, externalArbSpacingMs: 0,
+    asset: {
+      history: () => ({}),
+      readExternalArbSources: async () => ({
+        evmWallets: [], lighterAddresses: [], hyperliquidAddresses: [],
+        binance: {
+          credential: { apiKey: 'synthetic', apiSecret: 'synthetic' }, revision, deniedAt: () => deniedAt,
+          readStrcZeroSnapshots() {
+            if (mode === 'no-snapshot') throw new Error('snapshot unavailable');
+            if (mode === 'revoked') deniedAt = now;
+            return mode === 'empty' ? [] : [sample];
+          },
+        },
+      }),
+    },
+    apyx: { views: {}, automatedArbDedupKeys: () => ({
+      walletAddresses: new Set(), txHashes: new Set(), binanceOrderIds: new Set(),
+    }) },
+    externalArbFetcher: async url => {
+      const u = new URL(String(url));
+      if (u.pathname.endsWith('/apiRestrictions')) return Response.json({
+        enableReading: true, enableSpotAndMarginTrading: false, enableFutures: false,
+        enableWithdrawals: false, enableInternalTransfer: false, enableVanillaOptions: false,
+        enableMargin: false, permitsUniversalTransfer: false, enablePortfolioMarginTrading: false,
+      }, { headers: { date: new Date(now).toUTCString() } });
+      if (u.hostname === 'papi.binance.com') return Response.json([]);
+      const trades = u.pathname.endsWith('/userTrades');
+      if (trades && mode === 'wrong-symbol') return Response.json([{ ...trade, symbol: 'OTHER', time: now }]);
+      if (trades && mode === 'invalid-symbol') return Response.json({ code: -1121 }, { status: 400 });
+      if (trades && mode === 'gap') return new Response('', { status: 503 });
+      const row = trades ? trade : funding;
+      return Response.json(row.time >= Number(u.searchParams.get('startTime'))
+        && row.time <= Number(u.searchParams.get('endTime')) ? [row] : []);
+    },
+  });
+  let runtime = open();
+  t.after(async () => { await runtime.drainClose(); rmSync(dir, { recursive: true, force: true }); });
+  const sync = async (phase: string, days: 30 | 90 = 90) => {
+    mode = phase;
+    now += 60_000;
+    const coord = runtime.externalArb!;
+    await coord.triggerSync({ scope: 'apyx-onchain-arb', lookbackDays: days });
+    await coord.waitForIdle!();
+    const { report } = await coord.readReport('7d');
+    assert.doesNotMatch(JSON.stringify(report), /account-v[12]|zeroStartMs|readStrcZeroSnapshots/);
+    return report.apyxOnchainArb.summary;
+  };
+  const missing = await sync('no-snapshot', 30);
+  assert.equal(missing.tradeCount, 1, '缺少资产侧快照仍须保留可用成交');
+  assert.equal(missing.netPnlUsd, null);
+  assert.equal((await sync('zero', 30)).netPnlUsd, null, '快照在覆盖左界之前');
+  assert.equal((await sync('empty')).netPnlUsd, 7, '原样本仍有效，补齐缺口后重新计算');
+  await runtime.drainClose();
+  runtime = open();
+  assert.equal((await runtime.externalArb!.readReport('7d')).apyxOnchainRow.netPnlUsd, 7);
+  for (const phase of ['gap', 'wrong-symbol', 'invalid-symbol']) {
+    assert.equal((await sync(phase)).netPnlUsd, null, phase);
+    assert.equal((await sync('empty')).netPnlUsd, 7);
+  }
+  revision = 'account-v2';
+  assert.equal((await sync('zero')).netPnlUsd, null, '拒用其他修订的样本');
+  revision = 'account-v1';
+  assert.equal((await sync('empty')).netPnlUsd, null, '换回原修订时也不残留先前样本');
+  assert.equal((await sync('zero')).netPnlUsd, 7);
+  assert.equal((await sync('revoked')).enabled, false, '在途撤权后整代失效');
+  assert.equal((await sync('zero')).netPnlUsd, null, '重新核准后不得恢复撤权前的样本');
+});
+
 test('Binance 在途失效立即停止，拒权后的同修订恢复重读全窗，资产停用或撤权立即隐藏缓存', async t => {
   const dir = mkdtempSync(join(tmpdir(), 'tp-arb-revoke-'));
   let now = NOW, deniedAt = 0, mode = 'ok';
@@ -639,7 +722,8 @@ test('Binance 在途失效立即停止，拒权后的同修订恢复重读全窗
       if (mode === 'changed') deniedAt = Number.MAX_SAFE_INTEGER;
       if (mode === 'revoked') deniedAt = now;
       if (u.pathname.endsWith('/' + mode)) return Response.json({ code: -2014 }, { status: 401 });
-      return Response.json(u.pathname.endsWith('/userTrades') ? [{
+      const inWindow = Number(u.searchParams.get('startTime')) <= NOW - DAY && Number(u.searchParams.get('endTime')) >= NOW - DAY;
+      return Response.json(u.pathname.endsWith('/userTrades') && inWindow ? [{
         id: 123, orderId: 123, symbol: 'STRCUSDT', side: 'SELL', price: '10', qty: '1',
         realizedPnl: '2', commission: '1', commissionAsset: 'USDT', time: NOW - DAY,
       }] : []);
@@ -673,7 +757,7 @@ test('Binance 在途失效立即停止，拒权后的同修订恢复重读全窗
   deniedAt = now + 1;
   assert.equal((await coord.readReport('30d')).apyxOnchainRow.enabled, false);
   await sync('ok');
-  assert.equal(Number(history[0]!.searchParams.get('startTime')), now - 30 * DAY);
+  assert.equal(Number(history[0]!.searchParams.get('startTime')), Date.parse('2026-11-20T00:00:00+08:00'));
   for (const reason of ['userTrades', 'income', 'revoked', 'changed']) {
     const previous = db.getCursor('bn:pm-um:trades:STRCUSDT')!;
     await sync(reason, 365);
@@ -685,7 +769,7 @@ test('Binance 在途失效立即停止，拒权后的同修订恢复重读全窗
     db.upsertCursor({ ...previous, status: 'permission_denied' });
     if (reason === 'changed') deniedAt = 0;
     await sync('ok');
-    assert.equal(Number(history[0]!.searchParams.get('startTime')), now - 30 * DAY);
+    assert.equal(Number(history[0]!.searchParams.get('startTime')), Date.parse('2026-11-20T00:00:00+08:00'));
     assert.ok((await coord.readReport('30d')).apyxOnchainRow.enabled);
   }
 });
@@ -773,7 +857,8 @@ test('PM-UM 由未开通恢复，旧 ANT 空闲记录不能遮住 STRC 的短窗
       if (u.hostname === 'papi.binance.com') {
         if (unavailable) return Response.json({ code: -2015 }, { status: 401 });
         if (u.searchParams.get('symbol') === 'ANTUSDT') starts.push(Number(u.searchParams.get('startTime')));
-        if (u.pathname.endsWith('/userTrades') && u.searchParams.get('symbol') === 'STRCUSDT') {
+        if (u.pathname.endsWith('/userTrades') && u.searchParams.get('symbol') === 'STRCUSDT'
+            && Number(u.searchParams.get('startTime')) <= NOW - DAY && Number(u.searchParams.get('endTime')) >= NOW - DAY) {
           return Response.json([{
             id: 123, orderId: 123, symbol: 'STRCUSDT', side: 'SELL', price: '10', qty: '1',
             realizedPnl: '2', commission: '1', commissionAsset: 'USDT', time: NOW - DAY,

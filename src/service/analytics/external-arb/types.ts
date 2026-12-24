@@ -213,6 +213,9 @@ export interface AssetExternalArbSources {
     revision: string;
     deniedAt?: () => number;
     deny?: (error?: unknown) => void;
+    readStrcZeroSnapshots?: () => ReadonlyArray<{
+      scope: 'um' | 'pm-um'; revision: string; startedAt: number; completedAt: number;
+    }>;
   } | null;
 }
 

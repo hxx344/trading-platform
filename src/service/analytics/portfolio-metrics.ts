@@ -6,7 +6,7 @@ import {
   DAY_MS,
   finiteNum,
   isObj,
-  rangeDays,
+  windowBounds,
   round2,
   round4,
   sanitizeNote,
@@ -37,14 +37,6 @@ interface RawTrendPoint {
   partial: boolean;
 }
 
-function beijingToday(nowMs: number): string {
-  const shifted = new Date(nowMs + 8 * 3_600_000);
-  const y = shifted.getUTCFullYear();
-  const m = String(shifted.getUTCMonth() + 1).padStart(2, '0');
-  const d = String(shifted.getUTCDate()).padStart(2, '0');
-  return `${y}-${m}-${d}`;
-}
-
 function parseTrendPoints(raw: unknown): RawTrendPoint[] {
   if (!Array.isArray(raw)) return [];
   const byDate = new Map<string, RawTrendPoint>();
@@ -67,7 +59,7 @@ function parseTrendPoints(raw: unknown): RawTrendPoint[] {
 
 export function computePortfolioMetrics(input: PortfolioMetricsInput): PortfolioMetricsReport {
   const { range, nowMs, strategyRealizedNetPnlUsd, strategyRealizedPartial } = input;
-  const days = rangeDays(range);
+  const { windowStartMs } = windowBounds(range, nowMs);
   const missingSources: string[] = [];
   const notes: string[] = [];
 
@@ -88,12 +80,6 @@ export function computePortfolioMetrics(input: PortfolioMetricsInput): Portfolio
   const dataKind = rawHistory?.dataKind === 'personal' || rawHistory?.dataKind === 'example'
     ? rawHistory.dataKind
     : null;
-  const today = (rawHistory && strOrNull(rawHistory.today)) ?? beijingToday(nowMs);
-  const todayStartMs = Date.parse(`${today}T00:00:00+08:00`);
-  const windowStartMs = days === null
-    ? null
-    : (Number.isFinite(todayStartMs) ? todayStartMs : nowMs) - days * DAY_MS;
-
   if (!available) {
     if (!missingSources.includes('asset')) missingSources.push('asset');
     notes.push('未配置资产账本模块，净值绩效与回撤指标不可用。');
@@ -159,7 +145,7 @@ export function computePortfolioMetrics(input: PortfolioMetricsInput): Portfolio
     };
   }
 
-  const allPoints = parseTrendPoints(rawHistory.trend);
+  const allPoints = parseTrendPoints(rawHistory.trend).filter(p => p.time <= nowMs);
   const points = windowStartMs === null
     ? allPoints
     : allPoints.filter(point => point.time >= windowStartMs);

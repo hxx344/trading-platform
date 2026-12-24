@@ -3,6 +3,7 @@
 // - 同时兼容标准 U 本位（/fapi/v1/*）与统一账户 PM-UM（/papi/v1/um/*），保留 orderId 供与 apyx-exec / apyx-flash-loop 精确排重（L205）
 // - 严守 L093（7 天切片 + 满 1,000 条二分拆窗 + 请求预算上限显式标 truncated）与 L206（anySignal）
 import { anySignal } from '../../../any-signal.mjs';
+import type { BinanceStrcZeroSnapshot } from '../../../asset/position-snapshots.ts';
 import { PositionsPermissionError } from '../../../asset/positions-values.ts';
 import { BinanceReadThrottle, readBinanceSignedResponse, readBinanceWallet } from '../../../asset/sources/binance-wallet.ts';
 import type { BinanceCredential } from '../../../asset/sources/exchanges.ts';
@@ -325,6 +326,7 @@ export interface BinanceSyncOptions {
   signal?: AbortSignal;
   deniedAt?: () => number;
   onPermissionDenied?: (rev: string, error: unknown) => void;
+  readStrcZeroSnapshots?: () => readonly BinanceStrcZeroSnapshot[];
 }
 
 export async function syncBinanceExternalArb(opts: BinanceSyncOptions): Promise<void> {
@@ -416,6 +418,21 @@ export async function syncBinanceExternalArb(opts: BinanceSyncOptions): Promise<
     return;
   }
 
+  // 只读权限和来源重新核准后，保留资产侧已完成的全仓采样。读取不到快照不阻断原成交与资金费同步。
+  if (strategies.has('apyx-onchain-arb') && opts.readStrcZeroSnapshots) {
+    let snapshots: readonly BinanceStrcZeroSnapshot[] = [];
+    try { snapshots = opts.readStrcZeroSnapshots(); } catch { /* 缺少期初证据时保持待核 */ }
+    if (signal?.aborted || rejectSource(null)) return;
+    const tick = now();
+    for (const sample of snapshots) {
+      if (sample.revision !== credentialRev || (sample.scope !== 'um' && sample.scope !== 'pm-um')
+          || !Number.isSafeInteger(sample.startedAt) || sample.startedAt <= initialDenial
+          || !Number.isSafeInteger(sample.completedAt) || sample.completedAt < sample.startedAt
+          || sample.completedAt > tick) continue;
+      store.saveStrcZeroAnchor(sample);
+    }
+  }
+
   // 逐标的同步 PM-UM 与标准 UM（若某一产品线未开通且只读权限已复核通过，记录跳过并节省 90s 请求预算）
   const endpointPairs: ReadonlyArray<{ trades: EndpointDef; income: EndpointDef }> = [
     { trades: ALLOWED_PATHS.pmTrades, income: ALLOWED_PATHS.pmIncome },
@@ -462,6 +479,10 @@ export async function syncBinanceExternalArb(opts: BinanceSyncOptions): Promise<
               const parsed: VenueFillRow[] = [];
               for (const raw of rawRows) {
                 const row = parseBinanceTrade(raw, target.strategy, scope, target.symbol, credentialRev);
+                if (target.symbol === 'STRCUSDT' && (!row || !isObj(raw) || raw.symbol !== target.symbol
+                    || !Number.isSafeInteger(raw.time) || row.tsMs < winStart || row.tsMs > winEnd)) {
+                  throw new Error('Binance STRC 成交记录不完整或超出区间，无法确认连续覆盖');
+                }
                 if (row) {
                   parsed.push(row);
                 }
@@ -493,7 +514,7 @@ export async function syncBinanceExternalArb(opts: BinanceSyncOptions): Promise<
         } catch (error) {
           if (signal?.aborted && signal.reason?.name !== 'TimeoutError') return;
           if (rejectSource(error)) return;
-          if (error instanceof InvalidSymbolSkip) {
+          if (error instanceof InvalidSymbolSkip && target.symbol !== 'STRCUSDT') {
             symbolInvalidForScope = true;
             store.upsertCursor({
               streamKey: tradeKey,

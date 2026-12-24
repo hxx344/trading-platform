@@ -44,6 +44,7 @@ import type { BitgetDepositSource } from '../chain-arb/bitget-deposit-proof.ts';
 import { createBinanceDepositSource } from './binance-deposit-proof.ts';
 import type { BinanceDepositSource } from '../chain-arb/binance-deposit-proof.ts';
 import { historyGeneration } from './history-cache.ts';
+import { readStrcZeroSnapshots, type BinanceStrcZeroSnapshot } from './position-snapshots.ts';
 import { PositionsPermissionError } from './positions-values.ts';
 import type { GateDepositSource } from '../chain-arb/gate-deposit-proof.ts';
 import { createFillsService, type FillsServiceOptions } from './fills-service.ts';
@@ -118,6 +119,13 @@ export interface CachedHeldPositionRef {
 export interface CachedHeldPositionsSnapshot {
   ready: boolean;
   positions: CachedHeldPositionRef[];
+}
+interface ExternalArbBinanceSource {
+  credential: { apiKey: string; apiSecret: string };
+  revision: string;
+  deniedAt?: () => number;
+  deny?: (error?: unknown) => void;
+  readStrcZeroSnapshots?: () => readonly BinanceStrcZeroSnapshot[];
 }
 export interface AssetStore extends OkxDirectorySource, GateDepositSource, BinanceDepositSource, BitgetDepositSource {
   state(): Promise<AssetState>;
@@ -197,12 +205,7 @@ export interface AssetStore extends OkxDirectorySource, GateDepositSource, Binan
     evmWallets: Array<{ label: string; address: string }>;
     hyperliquidAddresses: Array<{ label: string; address: string }>;
     lighterAddresses: Array<{ label: string; address: string }>;
-    binance: {
-      credential: { apiKey: string; apiSecret: string };
-      revision: string;
-      deniedAt?: () => number;
-      deny?: (error?: unknown) => void;
-    } | null;
+    binance: ExternalArbBinanceSource | null;
   }>;
   /** 仅查询 asset.sqlite 自身 connections 表是否已配置独立连接（不含复用态）。 */
   ownConnectionFlags?(): { gate: boolean; hyperliquid: boolean };
@@ -798,12 +801,7 @@ export function createAssetStore(file: string, { now = Date.now, fetch: fetcher 
       }
       const hyperliquidAddresses: Array<{ label: string; address: string }> = [];
       const lighterAddresses: Array<{ label: string; address: string }> = [];
-      let binance: {
-        credential: { apiKey: string; apiSecret: string };
-        revision: string;
-        deniedAt?: () => number;
-        deny?: (error?: unknown) => void;
-      } | null = null;
+      let binance: ExternalArbBinanceSource | null = null;
       const unsealSafe = (encrypted: string, name: string) => {
         try {
           return vault.unseal(encrypted, name);
@@ -836,6 +834,12 @@ export function createAssetStore(file: string, { now = Date.now, fetch: fetcher 
             deniedAt: () => (isCurrentRevision()
               ? historyGeneration(liveDb, 'binance', revision, now).deniedAt
               : Number.MAX_SAFE_INTEGER),
+            readStrcZeroSnapshots: () => {
+              if (!isCurrentRevision()) return [];
+              try {
+                return readStrcZeroSnapshots(dbRef, revision, historyGeneration(liveDb, 'binance', revision, now), now());
+              } catch { return []; } // 资产侧尚未重新核准只读权限时，历史流水仍可独立同步。
+            },
             deny: (error?: unknown) => {
               if (!isCurrentRevision()) return;
               historyGeneration(liveDb, 'binance', revision, now).deny(

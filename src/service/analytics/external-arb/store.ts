@@ -5,6 +5,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { mkdirSync } from 'node:fs';
 import { dirname } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
+import type { BinanceStrcZeroSnapshot } from '../../../asset/position-snapshots.ts';
 import { sanitizeNote } from '../types.ts';
 import {
   EXTERNAL_ARB_MAX_WATCH_WALLETS,
@@ -233,6 +234,13 @@ export class ExternalArbStore {
         from_ms INTEGER NOT NULL, until_ms INTEGER NOT NULL, frontier INTEGER NOT NULL, page TEXT NOT NULL,
         boundary_keys TEXT NOT NULL
       )`);
+      // 只追加历史证据，不改已有表。完整的同账户 STRC 空仓样本才有记录，旧库不得凭覆盖时间补造。
+      db.exec(`CREATE TABLE IF NOT EXISTS binance_strc_zero_anchors (
+        credential_rev TEXT NOT NULL, account_ref TEXT NOT NULL,
+        started_at INTEGER NOT NULL CHECK(started_at > 0),
+        completed_at INTEGER NOT NULL CHECK(completed_at >= started_at),
+        PRIMARY KEY(credential_rev, account_ref, completed_at)
+      ) WITHOUT ROWID`);
       this.db = db;
     } catch (error) {
       try { db.close(); } catch { /* ignore */ }
@@ -762,10 +770,17 @@ export class ExternalArbStore {
     return Number(row?.has_any ?? 0) !== 0;
   }
 
+  saveStrcZeroAnchor(sample: BinanceStrcZeroSnapshot): void {
+    this.db.prepare(`INSERT OR IGNORE INTO binance_strc_zero_anchors
+      (credential_rev, account_ref, started_at, completed_at) VALUES (?, ?, ?, ?)`)
+      .run(sample.revision, `asset:binance(${sample.scope})`, sample.startedAt, sample.completedAt);
+  }
+
   /** L209：Binance 凭据被权限拒绝后，立即清理该修订的历史成交、资金费及游标，避免失效缓存残留。 */
   purgeBinanceByCredentialRev(rev: string): void {
     this.db.exec('BEGIN IMMEDIATE');
     try {
+      this.db.prepare('DELETE FROM binance_strc_zero_anchors WHERE credential_rev = ?').run(rev);
       this.db.prepare("DELETE FROM venue_fills WHERE venue = 'binance' AND (credential_rev = ? OR credential_rev IS NULL)").run(rev);
       this.db.prepare("DELETE FROM venue_funding WHERE venue = 'binance' AND (credential_rev = ? OR credential_rev IS NULL)").run(rev);
       this.db.prepare("DELETE FROM sync_cursors WHERE venue = 'binance' AND stream_key != 'bn:permissions:asset' AND (credential_rev = ? OR credential_rev IS NULL)").run(rev);
@@ -780,6 +795,7 @@ export class ExternalArbStore {
   purgeBinanceOtherCredentialRevs(activeRev: string | null): void {
     this.db.exec('BEGIN IMMEDIATE');
     try {
+      this.db.prepare('DELETE FROM binance_strc_zero_anchors WHERE credential_rev IS NOT ?').run(activeRev);
       if (activeRev === null) {
         this.db.prepare("DELETE FROM venue_fills WHERE venue = 'binance'").run();
         this.db.prepare("DELETE FROM venue_funding WHERE venue = 'binance'").run();
@@ -826,15 +842,27 @@ export class ExternalArbStore {
     }));
   }
 
-  queryVenueFunding(strategy: ExternalArbStrategy, windowStartMs: number | null, windowEndMs: number): VenueFundingRow[] {
-    const sql = windowStartMs === null
-      ? 'SELECT * FROM venue_funding WHERE strategy = ? AND ts_ms <= ? ORDER BY ts_ms ASC, funding_key ASC'
-      : 'SELECT * FROM venue_funding WHERE strategy = ? AND ts_ms >= ? AND ts_ms <= ? ORDER BY ts_ms ASC, funding_key ASC';
+  queryVenueFunding(strategy: ExternalArbStrategy, windowStartMs: number | null, windowEndMs: number): Array<VenueFundingRow & { zeroStartMs: number | null }> {
+    // 资金费逐笔取之前最近的可靠零仓，任一成交落在采样闭区间内都不能确定先后。
+    // 每次重算都核对，包括后续回补才发现的成交。按样本主键倒序查找，避免全量读取历次快照。
+    const sql = `SELECT f.*, CASE WHEN f.venue = 'binance' AND f.symbol = 'STRCUSDT' THEN (
+      SELECT a.started_at FROM binance_strc_zero_anchors a
+      WHERE a.credential_rev = f.credential_rev AND a.account_ref = f.account_ref AND a.completed_at < f.ts_ms
+        AND NOT EXISTS (
+          SELECT 1 FROM venue_fills t WHERE t.strategy = f.strategy AND t.venue = f.venue
+            AND t.credential_rev = f.credential_rev AND t.account_ref = f.account_ref AND t.symbol = f.symbol
+            AND t.ts_ms BETWEEN a.started_at AND a.completed_at
+        )
+      ORDER BY a.completed_at DESC LIMIT 1
+    ) END AS zero_start FROM venue_funding f
+      WHERE f.strategy = ? ${windowStartMs === null ? '' : 'AND f.ts_ms >= ?'} AND f.ts_ms <= ?
+      ORDER BY f.ts_ms ASC, f.funding_key ASC`;
     const rows = (windowStartMs === null
       ? this.db.prepare(sql).all(strategy, windowEndMs)
       : this.db.prepare(sql).all(strategy, windowStartMs, windowEndMs)) as Array<Record<string, unknown>>;
     return rows.map(r => ({
       fundingKey: String(r.funding_key),
+      zeroStartMs: r.zero_start === null ? null : Number(r.zero_start),
       strategy: String(r.strategy) as ExternalArbStrategy,
       venue: String(r.venue) as VenueFundingRow['venue'],
       accountRef: String(r.account_ref),

@@ -2,7 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { capYtExitWindow, evaluateCapYtExit, exitAllocationTiming, EXIT_BUCKET_MS } from '../../src/cap-yt/exit.ts';
 import { buildExitPlot } from '../src/cap-yt/cap-yt-exit-plot.ts';
-import { currentSale, defaultSaleInputs, projectSale } from '../src/cap-yt/cap-yt-sale.ts';
+import { currentSale, defaultSaleInputs, projectSale, saleStress } from '../src/cap-yt/cap-yt-sale.ts';
 import { buildCapYtSnapshot, CAP_YT_CASH_MAX_AGE_MS } from '../../src/cap-yt/model.ts';
 import { CAP_YT_CAMPAIGN as campaign } from '../../src/cap-yt/contracts.ts';
 import { capYtDisplayAt, parseCapYtHistory } from '../src/cap-yt/cap-yt-form.ts';
@@ -44,6 +44,77 @@ function project(s, options = {}) {
 }
 const targets = (p, yt) => ({ mode: 'custom', endPrice: String(p), endMillions: String(yt) });
 const close = (actual, expected) => assert.ok(Math.abs(actual - expected) < 1e-7, actual + ' vs ' + expected);
+
+function stress(s, options = {}) {
+  return saleStress(s, capYtExitWindow(s), { ...defaultSaleInputs, ...options });
+}
+
+test('临界条件逐格对照原逐日模型的未舍入到期差额，含末段、补空、负成本和卖出损耗', () => {
+  const s = portfolio();
+  s.campaign.maturityAt -= day / 3;
+  s.saleReference = { at: now - 4 * day, capPriceUsd: .1, ytTotal: 20e6 };
+  const fees = { extraPct: '43', carryPct: '-9', salePct: '1.5' };
+  const r = stress(s, { ...targets(.13, 80), ...fees });
+  assert.equal(r.price, .08);
+  assert.equal(r.total, 22e6);
+  assert.equal(r.limit, 220e6);
+  assert.equal(r.rows.length, 7);
+  assert.ok(r.rows.some(row => row.size === 65e6));
+  assert.notEqual(r.base, stress(s).base);
+  const at = (price, size) => project(s, { ...targets(price, size / 1e6), ...fees }).last.delta;
+  close(r.base, at(.08, 22e6));
+  for (const { size, values, boundary } of r.rows) {
+    assert.equal(values.length, 4);
+    for (const [i, p] of [.08, .064, .048, .032].entries()) close(values[i], at(p, size));
+    assert.equal(boundary.direction, 1);
+    assert.ok(at(boundary.price - .00001, size) < 0);
+    close(at(boundary.price, size), 0);
+    assert.ok(at(boundary.price + .00001, size) > 0);
+  }
+  s.settlement.cash = null;
+  s.hedge.positions[0].entryPriceUsd = null;
+  assert.deepEqual(stress(s, fees).rows, r.rows);
+  assert.equal(typeof stress(s, { salePct: '100' }), 'string');
+  assert.equal(typeof stress(s, { carryPct: '' }), 'string');
+  s.campaign.remainingCapPool = null;
+  assert.equal(typeof stress(s), 'string');
+});
+
+test('全网 YT 扩容前后出现三次反转，分段求交并核对各临界点两侧', () => {
+  const s = portfolio();
+  s.market.capPriceUsd = .06578;
+  const r = stress(s);
+  assert.deepEqual(r.crossings.map(c => c.ahead), [false, true, false]);
+  assert.ok(r.crossings[0].size < 65e6 && r.crossings[1].size > 65e6);
+  const at = size => project(s, targets(.06578, size / 1e6)).last.delta;
+  for (const { size, ahead } of r.crossings) {
+    close(at(size), 0);
+    assert.equal(at(size - 100) > 0, !ahead);
+    assert.equal(at(size + 100) > 0, ahead);
+  }
+  s.campaign.currentPoolCap = 25e6;
+  assert.equal(stress(s).expansion, null);
+  assert.equal(stress(s).crossings.length, 1);
+});
+
+test('池耗尽与反向敞口不虚报下跌损失，采样无交点与零敞口各自保留', () => {
+  const s = portfolio();
+  s.campaign.currentPoolCap = 25e6;
+  s.campaign.remainingCapPool = 0;
+  s.hedge.totalHedgedCap = s.position.accruedCap;
+  const flat = stress(s);
+  assert.deepEqual(flat.rows[0].boundary, { price: null, direction: 0 });
+  assert.ok(flat.base < 0 && flat.crossings.length === 0);
+  s.hedge.totalHedgedCap = 5000;
+  const reversed = stress(s).rows[0];
+  assert.equal(reversed.boundary.direction, -1);
+  close(project(s, targets(reversed.boundary.price, 22)).last.delta, 0);
+  assert.ok(reversed.values[0] < 0 && reversed.values[3] > 0);
+  s.market.ytPriceUsd = .001;
+  assert.ok(stress(s).base > 0 && stress(s).crossings.length === 0);
+  s.hedge.totalHedgedCap = 0;
+  assert.deepEqual(stress(s).rows[0].boundary, { price: null, direction: 1 });
+});
 
 test('真实快照到卖出曲线不以五位展示报价、六位空单均价反算，临到期舍零仍可评估', () => {
   function build(remaining, capPriceUsd, count) {

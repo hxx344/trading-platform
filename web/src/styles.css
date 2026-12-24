@@ -176,3 +176,26 @@ table.data.module-switch-table td.module-switch-name>small{display:block;margin-
 @media(max-width:760px){
   .tp-receipt-copy,.tp-receipt-actions .button{min-height:36px}
 }
+
+/* Cap YT 持有临界条件 */
+.aster-desk .capyt-kv-grid.capyt-stress-stats{grid-template-columns:repeat(3,minmax(0,1fr))}
+.aster-desk .capyt-stress-stats dd{font-size:1.15rem;line-height:1.6}
+.aster-desk .capyt-stress-stats dd .capyt-note{display:block;font-weight:400}
+.aster-desk .capyt-stress-stats small{color:var(--text-secondary);font-size:.8rem}
+.aster-desk .capyt-seg.capyt-drop-select{display:none}
+.aster-desk .capyt-table-wrap table.capyt-stress tbody th.num{position:static;text-align:left;background:var(--surface-2);color:var(--text-primary)}
+.aster-desk .capyt-stress span{display:block;margin-top:var(--space-xs);font:normal .7rem var(--font-sans);color:var(--text-tertiary)}
+.aster-desk table.capyt-stress td{vertical-align:middle;white-space:nowrap}
+.aster-desk .capyt-stress td.capyt-pos{background:var(--emerald-soft)}
+.aster-desk .capyt-stress td.capyt-neg{background:var(--error-soft)}
+@media(max-width:760px){
+  .aster-desk .capyt-kv-grid.capyt-stress-stats{grid-template-columns:repeat(2,minmax(0,1fr))}
+  .aster-desk .capyt-stress-stats>div:first-child{grid-column:1 / -1}
+  .aster-desk .capyt-stress-stats dd{font-size:1rem}
+  .aster-desk .capyt-stress-stats small{display:block}
+  .aster-desk .capyt-seg.capyt-drop-select{display:flex;width:100%}
+  .aster-desk .capyt-drop-select button{flex:1;min-height:2.25rem;padding:var(--space-xs)}
+  .aster-desk .capyt-stress .capyt-other-drop{display:none}
+  .aster-desk table.data.capyt-stress{min-width:0}
+  .aster-desk table.capyt-stress :is(th,td){font-size:.72rem;padding:var(--space-sm) var(--space-xs)}
+}

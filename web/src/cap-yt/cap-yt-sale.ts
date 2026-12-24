@@ -95,6 +95,17 @@ function averageShare(q: number, a: number, b: number) {
 export function projectSale(data: CapYtSnapshotView, w: Window, input: SaleInputs) {
   const path = salePath(data, w, input);
   if (typeof path === 'string') return path;
+  const projection = saleRows(data, w, path, false);
+  if (typeof projection === 'string') return projection;
+  const { rows } = projection;
+  const best = rows.reduce((a, b) => b.value > a.value ? b : a);
+  return { ...projection, path, best, today: rows[0]!, last: rows[rows.length - 1]! };
+}
+
+type SalePath = Exclude<ReturnType<typeof salePath>, string>;
+
+// 临界条件只需要到期差额。逐日推进奖励和空单，不为每次试算生成整条曲线。
+function saleRows(data: CapYtSnapshotView, w: Window, path: SalePath, onlyMaturity: boolean) {
   const { campaign: c, position: p, hedge: h, settlement: s, generatedAt: start } = data;
   const m = data.exitMarket ?? data.market;
   const days = (c.maturityAt - start) / DAY;
@@ -131,7 +142,6 @@ export function projectSale(data: CapYtSnapshotView, w: Window, input: SaleInput
   const rows: SalePoint[] = [];
   let remaining = c.remainingCapPool, emission = c.dailyEmissionCap;
   let rewards = 0, extraQty = 0, extraNotional = 0, carry = 0;
-  let bestIndex = 0;
   function distribute(from: number, to: number) {
     if (to <= from || remaining <= 0) return;
     const distributed = Math.min(remaining, emission * (to - from));
@@ -155,6 +165,7 @@ export function projectSale(data: CapYtSnapshotView, w: Window, input: SaleInput
       extraNotional += (target - extraQty) * price;
       extraQty = target;
     }
+    if (onlyMaturity && t < days) continue;
     const proceeds = todayProceeds * (ytFactor(days - t) / ytFactor(days));
     const interest = computeYtExpectedCashYieldUsd(qty, underlying / 100, t);
     if (interest === null) return '底息暂不可用。';
@@ -169,7 +180,80 @@ export function projectSale(data: CapYtSnapshotView, w: Window, input: SaleInput
       || !positive(price) || !positive(total) || Math.abs(value) > Number.MAX_SAFE_INTEGER / 100) return '输入超出测算范围，请调整情景。';
     const time = t === days ? c.maturityAt : start + i * DAY;
     rows.push({ time, price, total, proceeds, interest, rewards, extraQty, capValue, hedgePnl, carry, net, delta, value });
-    if (value > rows[bestIndex]!.value) bestIndex = i;
   }
-  return { path, rows, best: rows[bestIndex]!, today: rows[0]!, last: rows[rows.length - 1]!, missing, expansion };
+  return { rows, missing, expansion };
+}
+
+export const capDrops = [0, 20, 40, 60] as const;
+const maxScale = 10;
+
+// 固定规模路径时，奖励及补空数量与价格无关。补空名义额、持仓估值及空单成本
+// 对到期价均为一次函数。用两个正价点求交，允许超额空单使方向反转。
+function priceBoundary(price: number, current: number, half: number) {
+  const change = 2 * (current - half);
+  if (Math.abs(change) <= Number.EPSILON * 16 * Math.max(1, Math.abs(current), Math.abs(half))) {
+    return { price: null, direction: 0 };
+  }
+  const root = price * ((current - 2 * half) / change);
+  return { price: positive(root) ? root : null, direction: Math.sign(change) };
+}
+
+export function saleStress(data: CapYtSnapshotView, w: Window | string, input: SaleInputs) {
+  if (typeof w === 'string') return w;
+  const flat = salePath(data, w, { ...input, mode: 'flat' });
+  if (typeof flat === 'string') return flat;
+  const { price, total } = flat;
+  const reference = saleRows(data, w, flat, true);
+  if (typeof reference === 'string') return reference;
+  const baseline = reference.rows[0]!;
+  const at = (endTotal: number, endPrice: number) => {
+    if (endTotal === total && endPrice === price) return baseline.delta;
+    const trial = saleRows(data, w, { ...flat, endPrice, endTotal }, true);
+    return typeof trial === 'string' ? trial : trial.rows[0]!.delta;
+  };
+  const limit = total * maxScale;
+  const { expansionThresholdYt: threshold, currentPoolCap, expandedPoolCap } = data.campaign;
+  const expansion = expandedPoolCap > currentPoolCap && threshold > total && threshold <= limit ? threshold : null;
+  const scales = new Set([total, total * 1.5, total * 2, total * 3, total * 4, limit]);
+  if (expansion !== null) scales.add(expansion);
+  const rows = [];
+  for (const size of [...scales].sort((a, b) => a - b)) {
+    const values: number[] = [];
+    for (const drop of capDrops) {
+      const amount = at(size, price * (1 - drop / 100));
+      if (typeof amount === 'string') return amount;
+      values.push(amount);
+    }
+    const half = at(size, price / 2);
+    if (typeof half === 'string') return half;
+    const boundary = priceBoundary(price, values[0]!, half);
+    rows.push({ size, values, boundary });
+  }
+
+  // 扩容可能先恢复持有优势，再因稀释失去优势。加入门槛本身，按现有规模的
+  // 5% 步长找出变号区间，各自求交。未命中只能说明采样范围内未观察到。
+  const samples = new Set(scales);
+  for (let i = 21; i < maxScale * 20; i++) samples.add(total * (i / 20));
+  const base = baseline.delta;
+  const crossings: { size: number; ahead: boolean }[] = [];
+  let prevSize = total, ahead = base > 0;
+  for (const size of [...samples].sort((a, b) => a - b)) {
+    if (size === total) continue;
+    const value = at(size, price);
+    if (typeof value === 'string') return value;
+    if ((value > 0) !== ahead) {
+      let low = prevSize, high = size;
+      for (let i = 0; i < 32; i++) {
+        const mid = (low + high) / 2;
+        const delta = at(mid, price);
+        if (typeof delta === 'string') return delta;
+        if ((delta > 0) === ahead) low = mid;
+        else high = mid;
+      }
+      ahead = !ahead;
+      crossings.push({ size: (low + high) / 2, ahead });
+    }
+    prevSize = size;
+  }
+  return { price, total, expansion, rows, base, crossings, limit, path: flat, knownEntry: baseline.hedgePnl !== null };
 }

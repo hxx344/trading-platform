@@ -44,7 +44,7 @@
 | 跨所资金费套利监控（全市场 12 所任意两腿稳定度、回本天数、开平仓基差、自选跟踪与飞书告警） | [docs/funding-arb.md](funding-arb.md) |
 | 行情监控（含合约价差双腿视图与优先核对、海力士溢价监控与告警） | [docs/monitor.md](monitor.md) |
 | Apyx 监控与 CoW Swap 实盘执行（`apxUSD`/`apyUSD` 监控、24/7 理论 CR、以太坊主网 CoW 限价单与 Binance `STRCUSDT` 对冲） | [docs/apyx.md](apyx.md) |
-| Cap Pendle `YT-stcUSD` 监控（复用资产 EVM 地址、官方累计 `$CAP`、Pendle 钱包历史与底息回执核验、Binance 空单历史净收支、现在卖出与持有到期的锁定盈亏和 CAP 成本、逐日卖出净收益与最高点、24 小时套保覆盖率、到期稀释测算、资金费率与 `#/cap-yt/dump` 主力充币 Upbit 进度/盘面监控） | [docs/cap-yt.md](cap-yt.md) |
+| Cap Pendle `YT-stcUSD` 监控（复用资产 EVM 地址、官方累计 `$CAP`、Pendle 钱包历史与底息回执核验、Binance 空单历史净收支、现在卖出与持有到期的锁定盈亏和 CAP 成本、持有到期的 CAP 持平价与全网 YT 临界规模、逐日卖出净收益与最高点、24 小时套保覆盖率、到期稀释测算、资金费率与 `#/cap-yt/dump` 主力充币 Upbit 进度/盘面监控） | [docs/cap-yt.md](cap-yt.md) |
 | 链上折价套利（链上买入对 Gate 现货或永续） | [docs/chain-arb.md](chain-arb.md) |
 | EQN 快讯、行情监控「异动行情」页签 | [docs/news.md](news.md) |
 | Var 标的筛选（OI 与点差双低扫描、WS 实时状态与标记价） | [docs/var-screener.md](var-screener.md) |

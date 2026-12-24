@@ -384,9 +384,14 @@ describe('cap-yt browser', { concurrency: 2 }, () => {
     const initialClock = Date.UTC(2026, 11, 24, 16, 10);
     const { page, consoleErrors, refreshWith } = await startCapYtPage(t, viewport, { initialClock, seedCosts: true });
     const immediate = page.getByRole('region', { name: '当前锁定盈亏与 CAP 成本' });
-    const sale = page.getByRole('region', { name: '逐日卖出 YT' });
+    const sale = page.getByRole('region', { name: 'YT 持有临界条件' });
     const coverage = page.getByRole('region', { name: 'YT 退出评估' });
-    await sale.locator('svg').waitFor();
+    const grid = sale.getByRole('table');
+    await grid.waitFor();
+    assert.equal(await sale.locator('svg').count(), 0);
+    await sale.getByText('CAP 持平价 · 全网 YT 不变').waitFor();
+    await sale.getByText('全网 YT 临界规模 · CAP 现价').waitFor();
+    assert.equal(await grid.locator('tbody tr').count(), 7);
     assert.equal(await page.getByText(/更新延迟/).count(), 0);
     await refreshWith('delayed', 76 * 60_000);
     const stamp = await page.evaluate(() => {
@@ -398,14 +403,27 @@ describe('cap-yt browser', { concurrency: 2 }, () => {
     }
     await immediate.getByText('$51,175.00', { exact: true }).waitFor();
     await immediate.getByText('+$52,080.10', { exact: true }).waitFor();
+    await grid.waitFor();
+    await sale.getByRole('button', { name: '展开逐日卖出情景' }).click();
     await sale.getByText('净收益测算').waitFor();
     await sale.locator('svg').waitFor();
+    await sale.getByRole('button', { name: '收起逐日卖出情景' }).click();
     await coverage.locator('dl').waitFor();
     await coverage.getByRole('button', { name: '展开动态曲线与假设' }).click();
     await coverage.getByText(/曲线仅显示历史采样/).waitFor();
     for (const size of [viewport, mobile]) {
       await page.setViewportSize(size);
       await assertCleanLayout(page, '官方延迟 ' + size.width);
+      const mobileView = size.width === mobile.width;
+      assert.equal(await grid.getByRole('columnheader').count(), mobileView ? 3 : 6);
+      if (mobileView) {
+        assert.ok(await grid.evaluate(el => el.offsetWidth <= el.parentElement.clientWidth + 1), '手机一屏显示三列');
+        const selected = grid.locator('tbody tr').first().locator('td:visible').last();
+        const previous = await selected.innerText();
+        await sale.getByRole('button', { name: '跌 60%' }).click();
+        await grid.getByRole('columnheader', { name: /CAP 跌 60%/ }).waitFor();
+        assert.notEqual(await selected.innerText(), previous);
+      }
       if (process.env.CAP_YT_SCREENSHOT_DIR) {
         await page.setViewportSize({ width: size.width, height: 1400 });
         for (const [name, panel] of [['now', immediate], ['sale', sale], ['coverage', coverage]]) {
@@ -417,6 +435,8 @@ describe('cap-yt browser', { concurrency: 2 }, () => {
     }
     await refreshWith('live');
     await immediate.getByText(/更新延迟/).waitFor({ state: 'detached' });
+    await grid.waitFor();
+    await sale.getByRole('button', { name: '展开逐日卖出情景' }).click();
     await sale.locator('svg').waitFor();
     await coverage.locator('dl').waitFor();
     assert.equal(await page.getByText(/更新延迟|曲线仅显示历史采样/).count(), 0);
@@ -428,9 +448,12 @@ describe('cap-yt browser', { concurrency: 2 }, () => {
     const { page, consoleErrors, getHistoryPollCount, refreshWith, advanceServerAndPoll } =
       await startCapYtPage(t, viewport, { initialClock, seedExit: true });
     const panel = page.getByRole('region', { name: 'YT 退出评估' });
-    const sale = page.getByRole('region', { name: '逐日卖出 YT' });
+    const sale = page.getByRole('region', { name: 'YT 持有临界条件' });
     await panel.getByText('不加空可覆盖净衰减').waitFor();
+    await sale.getByRole('button', { name: '展开逐日卖出情景' }).click();
     await sale.getByText('仅比较差额').waitFor();
+    const grid = sale.getByRole('table');
+    const before = await grid.innerText();
     await sale.getByText(/至今的涨跌幅线性变化一次/).waitFor();
     await sale.getByText(/现有空单 380,000 CAP/).waitFor();
     assert.equal(getHistoryPollCount(), 0);
@@ -438,19 +461,23 @@ describe('cap-yt browser', { concurrency: 2 }, () => {
     await refreshWith('partial');
     await panel.getByText('补空情景可覆盖净衰减').waitFor();
     await sale.getByText(/现有空单 150,000 CAP/).waitFor();
+    assert.notEqual(await grid.innerText(), before);
+    const current = await grid.innerText();
     await sale.getByRole('button', { name: '维持现值' }).click();
     await sale.getByText(/价格与规模保持不变/).waitFor();
     await sale.getByRole('button', { name: '自定义到期值' }).click();
-    const endPrice = sale.getByLabel('到期 CAP 价格');
+    const endPrice = sale.getByRole('spinbutton', { name: '到期 CAP 价格（USD）' });
     await endPrice.fill('0');
     await sale.getByText(/价格须为正/).waitFor();
     assert.equal(await sale.locator('svg').count(), 0);
     await endPrice.fill('0.02');
     await sale.getByLabel('到期全网合格 YT').fill('70');
     await sale.getByText(/达到扩容门槛/).waitFor();
+    assert.equal(await grid.innerText(), current, '逐日情景的终点不改变临界点基准');
     await sale.getByRole('button', { name: '套保与费用假设' }).click();
     await sale.getByLabel('逐日补空比例').fill('50');
     await sale.getByText(/每日补空未覆盖新增的 50/).waitFor();
+    assert.notEqual(await grid.innerText(), current);
     await sale.getByRole('button', { name: '恢复默认情景' }).click();
     await sale.getByRole('button', { name: '套保与费用假设' }).click();
     assert.equal(getHistoryPollCount(), 0, '前瞻不订阅历史');
@@ -488,10 +515,12 @@ describe('cap-yt browser', { concurrency: 2 }, () => {
     await refreshWith('rateOnly');
     await panel.getByText('等待有效的 CAP 价格').waitFor();
     assert.equal(await sale.locator('svg').count(), 0);
+    assert.equal(await grid.count(), 0);
     assert.equal(await panel.locator('dl').count(), 0);
     await refreshWith('stale');
     await panel.getByText('等待完整的固定数量空单记录').waitFor();
     assert.equal(await sale.locator('svg').count(), 0);
+    assert.equal(await grid.count(), 0);
     await refreshWith('live');
     await panel.getByText('不加空可覆盖净衰减').waitFor();
     await panel.getByRole('button', { name: '收起曲线与假设' }).click();
@@ -552,7 +581,16 @@ describe('cap-yt browser', { concurrency: 2 }, () => {
     // 148250 × 0.0428 − 6000 + 500 + 60 = 905.10，余下空单不计入。
     await panel.getByText('+$905.10', { exact: true }).waitFor();
     for (const text of ['+$17.00', '-$5.00', '+$48.00', '+$60.00']) await panel.getByText(text, { exact: true }).waitFor();
-    const sale = page.getByRole('region', { name: '逐日卖出 YT' });
+    const sale = page.getByRole('region', { name: 'YT 持有临界条件' });
+    await sale.getByRole('table').waitFor();
+    if (process.env.CAP_YT_SCREENSHOT_DIR) {
+      for (const size of [viewport, mobile]) {
+        await page.setViewportSize({ width: size.width, height: 1350 });
+        await sale.screenshot({ caret: 'initial', path: process.env.CAP_YT_SCREENSHOT_DIR + '/thresholds-' + size.width + '.png' });
+      }
+      await page.setViewportSize(viewport);
+    }
+    await sale.getByRole('button', { name: '展开逐日卖出情景' }).click();
     await sale.getByText('净收益测算').waitFor();
     await sale.getByText(/Binance 空单历史净收支 \+\$60.00/).waitFor();
     await nowPanel.getByText('+$32,427.54', { exact: true }).waitFor();
@@ -563,12 +601,13 @@ describe('cap-yt browser', { concurrency: 2 }, () => {
     await panel.getByText('+$905.10', { exact: true }).waitFor();
     await sale.getByLabel('YT 卖出手续费与滑点').fill('100');
     await panel.getByText(/请在套保与费用假设中/).waitFor();
+    assert.equal(await sale.getByRole('table').count(), 0);
     assert.equal(await nowPanel.locator('dd').nth(1).innerText(), '—');
     await sale.getByRole('button', { name: '恢复默认情景' }).click();
     await nowPanel.getByText('+$32,427.54', { exact: true }).waitFor();
     await sale.getByRole('button', { name: '套保与费用假设' }).click();
     await sale.getByRole('button', { name: '自定义到期值' }).click();
-    await sale.getByLabel('到期 CAP 价格').fill('0.016');
+    await sale.getByRole('spinbutton', { name: '到期 CAP 价格（USD）' }).fill('0.016');
     await sale.getByLabel('到期全网合格 YT').fill('32');
     await sale.getByText(/情景最高点 · 持有 \d+ 天/).waitFor();
     const chart = sale.locator('svg');
@@ -632,6 +671,7 @@ describe('cap-yt browser', { concurrency: 2 }, () => {
     await panel.getByText(/等待 Binance 流水/).waitFor();
     assert.equal(await nowPanel.locator('dd').first().innerText(), '—');
     await sale.getByText(/缺少 Binance 空单历史流水/).waitFor();
+    await sale.getByRole('table').waitFor();
     assert.equal(await sale.getByText('最高净收益', { exact: true }).count(), 0);
     await panel.getByText('$500.00', { exact: true }).waitFor();
     assert.equal(await panel.getByText('+$905.10', { exact: true }).count(), 0);

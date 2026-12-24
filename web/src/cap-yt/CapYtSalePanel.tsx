@@ -4,7 +4,8 @@ import type { CapYtSnapshotView } from '../../../src/cap-yt/model.ts';
 import { SvgPlot, type PlotLayer } from '../svg-plot.tsx';
 import { niceAxis } from '../svg-plot-geometry.ts';
 import { fmtCapQty, fmtCompactNum, fmtCompactUsd, fmtDateTime, fmtPct, fmtPriceUsd, fmtSignedUsd, fmtUsd } from './cap-yt-form.ts';
-import { defaultSaleInputs, projectSale, type SaleInputs, type SalePoint } from './cap-yt-sale.ts';
+import { defaultSaleInputs, projectSale, saleStress, type SaleInputs, type SalePoint } from './cap-yt-sale.ts';
+import { CapYtSaleStress } from './CapYtSaleStress.tsx';
 
 type Projection = Exclude<ReturnType<typeof projectSale>, string>;
 const modes = [['recent', '近期变幅'], ['flat', '维持现值'], ['custom', '自定义到期值']] as const;
@@ -71,8 +72,12 @@ export const CapYtSalePanel = memo(function CapYtSalePanel({ data, assessment, i
   data: CapYtSnapshotView; assessment: ReturnType<typeof capYtExitWindow> | string; delayNote: string | null;
 }) {
   const [detail, setDetail] = useState(false);
-  const result = useMemo(() => typeof assessment === 'string' ? assessment : projectSale(data, assessment, input),
-    [data, assessment, input]);
+  const [curve, setCurve] = useState(false);
+  const { extraPct, carryPct, salePct } = input;
+  const stress = useMemo(() => saleStress(data, assessment, { ...defaultSaleInputs, extraPct, carryPct, salePct }),
+    [data, assessment, extraPct, carryPct, salePct]);
+  const result = useMemo(() => !curve ? null : typeof assessment === 'string' ? assessment : projectSale(data, assessment, input),
+    [curve, data, assessment, input]);
   const r = typeof result === 'string' ? null : result;
   const field = (key: Exclude<keyof SaleInputs, 'mode'>, text: string) => <label className="capyt-field">
     <span>{text}</span><input type="number" step="any" value={input[key]} onChange={e => setInput({ ...input, [key]: e.target.value })} />
@@ -84,41 +89,13 @@ export const CapYtSalePanel = memo(function CapYtSalePanel({ data, assessment, i
       endPrice: price ? String(+price.toFixed(8)) : '', endMillions: total ? String(Math.ceil(total * 1e4) / 1e10) : '',
     } : {}) });
   };
-  return <section className="panel capyt-panel" aria-label="逐日卖出 YT">
+  return <section className="panel capyt-panel" aria-label="YT 持有临界条件">
     <div className="section-head">
       <div className="capyt-head-title-row">
-        <h2>逐日卖出 YT</h2>
-        <span className="capyt-badge info">{!r ? '暂停测算' : r.missing.length ? '仅比较差额' : '净收益测算'}</span>
-        {r && delayNote ? <span className="capyt-meta capyt-warn-text">{delayNote}</span> : null}
+        <h2>YT 持有临界条件</h2>
+        <span className="capyt-badge info">{typeof stress === 'string' ? '暂停测算' : '到期 ' + fmtDateTime(data.campaign.maturityAt).slice(0, 10)}</span>
+        {typeof stress !== 'string' && delayNote ? <span className="capyt-meta capyt-warn-text">{delayNote}</span> : null}
       </div>
-      <div className="capyt-seg" role="group" aria-label="CAP 与全网 YT 路径">
-        {modes.map(([id, name]) => <button className={'capyt-seg-btn' + (input.mode === id ? ' active' : '')}
-          key={id} type="button" aria-pressed={input.mode === id} onClick={() => choose(id)}>{name}</button>)}
-      </div>
-    </div>
-    {input.mode === 'custom' ? <div className="capyt-form-grid">
-      {field('endPrice', '到期 CAP 价格（USD）')}{field('endMillions', '到期全网合格 YT（百万）')}
-    </div> : null}
-    {r ? <>
-      {r.missing.length ? <p className="capyt-note">缺少 {r.missing.join('、')}，仅展示比现在卖出多得或少得的金额。固定成本不影响日期排序。</p> : null}
-      <SalePlot result={r}/>
-      <p className="capyt-note-text">
-        CAP {fmtPriceUsd(r.path.price)} → {fmtPriceUsd(r.path.endPrice)}，全网合格 YT {fmtCompactNum(r.path.total)} → {fmtCompactNum(r.path.endTotal)}。
-        {r.path.recent ? '按 ' + shortDate(r.path.recent.at) + ' 至今的涨跌幅线性变化一次，期限不足时按比例缩短。'
-          : input.mode === 'recent' ? '缺少 24 小时至 7 天前的参考行情，暂按现值不变。'
-            : input.mode === 'custom' ? '从现值线性过渡至到期值。' : '价格与规模保持不变。'}
-        {r.expansion !== null ? '情景于 ' + shortDate(r.today.time + r.expansion * 86_400_000) + ' 达到扩容门槛。' : ''}
-      </p>
-      <p className="capyt-note">
-        {data.assetStatus.positionsStatus === 'unconfigured' ? '仅计手动记录。' : ''}
-        现有空单 {fmtCapQty(data.hedge.totalHedgedCap)} CAP
-        {r.today.hedgePnl !== null && data.hedge.totalHedgedCap > 0 ? '，均价 ' + fmtPriceUsd(data.hedge.weightedEntryPriceUsd, 6) : ''}。
-        {r.path.extra ? '每日补空未覆盖新增的 ' + fmtPct(r.path.extra * 100) + '。' : '不追加空单。'}
-        空单年净成本 {fmtPct(r.path.carry * 100)}，YT 卖出损耗 {fmtPct(r.path.sale * 100)}。
-      </p>
-    </> : <p className="capyt-note err">{typeof result === 'string' ? result : null}</p>}
-    <div className="capyt-chart-head">
-      <span className="capyt-note">隐含 APY {fmtPct(data.market.impliedApyPct)} · 底层 APY {fmtPct(data.market.underlyingApyPct)} · 本次测算固定</span>
       <button className="button secondary xs" type="button" aria-expanded={detail} onClick={() => setDetail(!detail)}>套保与费用假设</button>
     </div>
     {detail ? <div className="capyt-form-grid">
@@ -126,11 +103,53 @@ export const CapYtSalePanel = memo(function CapYtSalePanel({ data, assessment, i
       {field('salePct', 'YT 卖出手续费与滑点（%）')}
       <div className="capyt-form-actions"><button type="button" className="button secondary xs" onClick={() => setInput(defaultSaleInputs)}>恢复默认情景</button></div>
     </div> : null}
-    <p className="capyt-footnote">
-      净收益 = YT 卖出净额 + 新增净底息 + 累计 CAP 估值 + 空单盈亏 − 未来空单成本 − 净投入。
-      净投入已扣实收底息{data.settlement?.cash ? '和 Binance 空单历史净收支 ' + fmtSignedUsd(data.settlement.cash.netUsd) : ''}，其他平台历史收支未计。
-      假设保留已累计奖励，CAP 到活动结束领取，按退出日价格估值并模拟平空。未计此前未领底息、基差及领取前价格变动。
-      最高点仅对当前情景有效。日期为本地时间，同分取最早。
-    </p>
+    {typeof stress === 'string' ? <p className="capyt-note err">{stress}</p> : <>
+      <CapYtSaleStress result={stress}/>
+      <p className="capyt-note">
+        {data.assetStatus.positionsStatus === 'unconfigured' ? '仅计手动记录。' : ''}
+        现有空单 {fmtCapQty(data.hedge.totalHedgedCap)} CAP
+        {stress.knownEntry && data.hedge.totalHedgedCap > 0 ? '，均价 ' + fmtPriceUsd(data.hedge.weightedEntryPriceUsd, 6) : ''}。
+        {stress.path.extra ? '每日补空未覆盖新增的 ' + fmtPct(stress.path.extra * 100) + '。' : '不追加空单。'}
+        空单年净成本 {fmtPct(stress.path.carry * 100)}，YT 卖出损耗 {fmtPct(stress.path.sale * 100)}。
+        假设已累计奖励保留至活动结束领取，退出时按当日价格估值并模拟平空，未计基差及领取前价格变动。
+      </p>
+    </>}
+    <div className="capyt-chart-head">
+      <span className="capyt-note">隐含 APY {fmtPct(data.market.impliedApyPct)} · 底层 APY {fmtPct(data.market.underlyingApyPct)} · 本次测算固定</span>
+      <button className="button secondary xs" type="button" aria-expanded={curve} onClick={() => setCurve(!curve)}>
+        {curve ? '收起逐日卖出情景' : '展开逐日卖出情景'}
+      </button>
+    </div>
+    {curve && <>
+      <div className="section-head">
+        <div className="capyt-head-title-row">
+          <h2>逐日卖出 YT</h2>
+          <span className="capyt-badge info">{!r ? '暂停测算' : r.missing.length ? '仅比较差额' : '净收益测算'}</span>
+        </div>
+        <div className="capyt-seg" role="group" aria-label="CAP 与全网 YT 路径">
+          {modes.map(([id, name]) => <button className={'capyt-seg-btn' + (input.mode === id ? ' active' : '')}
+            key={id} type="button" aria-pressed={input.mode === id} onClick={() => choose(id)}>{name}</button>)}
+        </div>
+      </div>
+      {input.mode === 'custom' ? <div className="capyt-form-grid">
+        {field('endPrice', '到期 CAP 价格（USD）')}{field('endMillions', '到期全网合格 YT（百万）')}
+      </div> : null}
+      {r ? <>
+        {r.missing.length ? <p className="capyt-note">缺少 {r.missing.join('、')}，仅展示比现在卖出多得或少得的金额。固定成本不影响日期排序。</p> : null}
+        <SalePlot result={r}/>
+        <p className="capyt-note-text">
+          CAP {fmtPriceUsd(r.path.price)} → {fmtPriceUsd(r.path.endPrice)}，全网合格 YT {fmtCompactNum(r.path.total)} → {fmtCompactNum(r.path.endTotal)}。
+          {r.path.recent ? '按 ' + shortDate(r.path.recent.at) + ' 至今的涨跌幅线性变化一次，期限不足时按比例缩短。'
+            : input.mode === 'recent' ? '缺少 24 小时至 7 天前的参考行情，暂按现值不变。'
+              : input.mode === 'custom' ? '从现值线性过渡至到期值。' : '价格与规模保持不变。'}
+          {r.expansion !== null ? '情景于 ' + shortDate(r.today.time + r.expansion * 86_400_000) + ' 达到扩容门槛。' : ''}
+        </p>
+      </> : typeof result === 'string' && result !== stress && <p className="capyt-note err">{result}</p>}
+      <p className="capyt-footnote">
+        净收益 = YT 卖出净额 + 新增净底息 + 累计 CAP 估值 + 空单盈亏 − 未来空单成本 − 净投入。
+        净投入已扣实收底息{data.settlement?.cash ? '和 Binance 空单历史净收支 ' + fmtSignedUsd(data.settlement.cash.netUsd) : ''}，其他平台历史收支未计。
+        未计此前未领底息。路径选择只影响逐日情景，最高点仅对当前情景有效。日期为本地时间，同分取最早。
+      </p>
+    </>}
   </section>;
 });

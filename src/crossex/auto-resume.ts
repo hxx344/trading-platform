@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { canCheckMakerConflict, checkMakerConflict } from './auto-conflict.ts';
-import { completeOpenOrderList, makerBase, ReadFailure, readVeto, tightenAccountAvailable } from './client.ts';
+import { completeOpenOrderList, makerBase, ReadFailure, readVeto, TerminalOpenOrdersError, tightenAccountAvailable } from './client.ts';
 import { executeAcceptedBalance, transition, verifyReconcile, type Runtime } from './execution.ts';
 import { isPairCleanlyMatched, reconcileGenericPending } from './generic-exec.ts';
 import { D, matched, requireBalanceReady, requireJobWindow, requireOwned, requirePlan, residualInfo } from './guards.ts';
@@ -107,10 +107,14 @@ function hedgeAudit({ runtime, checkLock }: Pick<Deps, 'runtime' | 'checkLock'>)
       if (!link || runtime.link !== link || link.job !== id || link.binding !== bindingVersion ||
           book.state.job?.id !== id || book.state.bindingVersion !== bindingVersion) return;
       const at = now();
-      const prior = link.idleAvailable;
-      if (value.available !== undefined && (!prior || at - prior.at >= 6000 || new D(value.available).lte(prior.value))) {
-        limitIdleBalance(link, value.available, at, at);
-      }
+      // 保留仍在六秒内且未被更新的更低读数覆盖的样本，旧低额过期时不能丢掉次低额。
+      const available = value.available;
+      const samples = (link.repairLimits ?? []).filter(s => at - s.at < 6000 &&
+        (available === undefined || new D(s.value).lt(available)));
+      if (available !== undefined) samples.push({ value: available, at });
+      link.repairLimits = samples;
+      const lowest = samples[0];
+      if (lowest) limitIdleBalance(link, lowest.value, lowest.at, at);
       if (value.assetIssue && !value.assetIssue.retryable) link.idleAssetIssue ??= { ...value.assetIssue, at };
     },
     verify(a: Account) {
@@ -254,6 +258,11 @@ export async function runAutoResume({ runtime, lock, checkLock, guardL205, notif
       } catch (error) {
         const partial = error instanceof ReadFailure && readVeto(error);
         if (partial) audit?.remember(partial);
+        if (error instanceof TerminalOpenOrdersError && error.riskSnapshot &&
+            error.uid === book.state.binding?.uid && error.riskSnapshot.uid === error.uid) {
+          const snapshot = error.riskSnapshot;
+          audit?.remember({ available: snapshot.available, assetIssue: makerBase(snapshot)?.assetIssue });
+        }
         throw error;
       }
     };

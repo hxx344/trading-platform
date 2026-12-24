@@ -28,6 +28,7 @@ export type MakerLink = Awaited<ReturnType<Open>> & {
   idleAssetIssue?: AssetNotice;
   assetFeed?: AssetFeed;
   idleAvailable?: { at: number; value: string };
+  repairLimits?: { at: number; value: string }[];
   verified?: {
     version: number;
     positions: Partial<Record<LegacyVenue, [string, string]>>;
@@ -306,7 +307,9 @@ export async function connectMaker(open: Open, job: string, binding: string, aud
       (earlyAsset ? '，' + new Date(earlyAsset.at).toISOString() + ' ' + earlyAsset.reason : ''));
   });
   const recent = prior?.job === job && prior.binding === binding && prior.ws.uid === ws.uid ? prior.recent : undefined;
-  link = { ws, prices, job, binding, version: earlyUpdates, idleAssetIssue: earlyAsset, assetFeed, recent,
+  link = { ws, prices, job, binding,
+    repairLimits: prior?.job === job && prior.binding === binding && prior.ws.uid === ws.uid ? prior.repairLimits : undefined,
+    version: earlyUpdates, idleAssetIssue: earlyAsset, assetFeed, recent,
     reconnects: 0, lastGroup: [], close() { ws.close(); prices.close(); } };
   return link;
 }

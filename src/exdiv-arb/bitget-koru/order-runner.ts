@@ -638,7 +638,14 @@ async function settleOriginal(
   return withPhaseSignal(makerWaitMs + 5 * deps.settleTimeoutMs + deps.l234WindowMs, async signal => {
     const phase = <T>(fn: (sig: AbortSignal) => Promise<T>): Promise<T> =>
       withPhaseSignal(deps.settleTimeoutMs, fn, [signal]);
-    const query = () => phase(sig => client.queryOrder(account.credentials, ref(), sig, mode));
+    const query = async () => {
+      try { return await phase(sig => client.queryOrder(account.credentials, ref(), sig, mode)); }
+      catch (err) {
+        // 首查、等待和撤后复查共用同一标记，由 unresolved 与原单一起落盘。
+        if (err instanceof OrderOwnerConflict) order.ownerConflict = true;
+        throw err;
+      }
+    };
     const cancel = async (): Promise<void> => {
       const result = await phase(sig => client.cancelOrder(account.credentials, ref(), { signal: sig, mode })).catch(() => null);
       // 撤单超时、查无、被拒都不证明原单终态，以原号重查为准。
@@ -658,6 +665,7 @@ async function settleOriginal(
     const acceptedMaker = order.orderType === 'post_only' && order.acceptedAt != null;
     let canceled = false;
     const cancelOnce = async () => {
+      if (order.ownerConflict) throw new Error('原单归属冲突未核清，禁止自动撤余');
       if (canceled) return;
       canceled = true;
       await cancel();
@@ -683,6 +691,7 @@ async function settleOriginal(
     }
 
     if (detail === null) {
+      if (order.ownerConflict) return unresolved('原单归属冲突未核清，不能按查无归档');
       if (knownExternalQty === null) return unresolved('发单后查无原单，保留待核');
       const misses = ++order.consecutiveMisses;
       const elapsed = deps.now() - (order.lastPossibleSendAt ?? order.createdAt);
@@ -737,6 +746,7 @@ async function settleOriginal(
       order.acceptedAt ??= deps.now();
       try {
         validateOriginal(order, detail, account);
+        delete order.ownerConflict;
       } catch (err) {
         // 冲突详情不能替换受理时的原号。
         // 同一原号已报终态但累计量倒退，只保留冲突待核，不重复撤已终止单。

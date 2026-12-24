@@ -529,6 +529,8 @@ export interface BitgetKoruOrderRecord {
   bookedFee: string;
   fillsByTradeId: Record<string, BitgetKoruOrderFill>;
   acceptedAt?: number;
+  /** 同号异主后只有重新核实原单才能撤余，不随重启或失败查询清除。 */
+  ownerConflict?: true;
   lastPossibleSendAt: number | null;
   consecutiveMisses: number;
   lastError: string | null;

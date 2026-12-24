@@ -173,6 +173,21 @@ test('有限预算选择两组更高净收益，约束同一标的、名义上�
   assert.ok(multi.allocations.every(a => !a.canDraft));
 });
 
+test('Bitget UTA 预算只采用新鲜 USDT 可用余额，不以折算权益补缺', () => {
+  const slot = data => ({ data, receivedAt: now, error: null });
+  const data = { currency: 'USDT', equity: '300', available: null, usdt: { equity: '94', available: '80' } };
+  const account = { venue: 'bitget', accountId: '***1234', balance: slot(data), positions: slot([]) };
+  const desk = { venues: ['bitget'], rules: [], jobs: [], portfolio: { accounts: [account], pairs: [], unmatched: [], readEveryMs: 15_000, timeoutMs: 10_000 } };
+  assert.equal(nativeFundingView(desk, now).budgets[0].budget, '80');
+  account.balance.receivedAt -= 41_000;
+  assert.equal(nativeFundingView(desk, now).budgets.length, 0);
+  account.balance.receivedAt = now;
+  data.usdt.available = null;
+  assert.equal(nativeFundingView(desk, now).budgets.length, 0);
+  data.available = '70';
+  assert.equal(nativeFundingView(desk, now).budgets[0].budget, '70');
+});
+
 test('原生账户按币种与时效限制预算，不把 USD 联合估值当成可用 USDT', () => {
   const slot = data => ({ data, receivedAt: now, error: null });
   const account = { venue: 'binance', accountId: '***1234', balance: slot({ currency: 'USD', available: '999' }),

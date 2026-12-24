@@ -3,7 +3,7 @@
 ## Bitget 统一账户（R3，回滚 v0.376.0）
 
 - 四腿导入交易账户和独立录入均支持 UTA。通过 `src/service/domain-assembly.ts`、`src/exdiv-arb/bitget-koru/{accounts,types,engine,clients,order-runner,store,execution,market}.ts` 传递已核实的账户类型，复用原生跨所的 V3 适配，覆盖核实、余额、持仓、挂单、下撤查单、逐笔和流水。
-- 账户归属、可用保证金、持仓或委托信息无法核清时不增仓，未知订单保留原号。UTA 全仓按 USD 有效权益 `effEquity` 扣 `imr` 估计可用量，以 `mmr` 为维持保证金。按 [Bitget 的流水枚举](https://www.bitget.com/docs/uta/enum) 区分合约资金费与 RWA 用户现金股息。账户池 JSON 固定类型，持锁核仓拒绝目标逐仓实仓，预览与批前均按 V3 分档、实际杠杆中较低者计算初始保证金，缺数据时拦增仓。模式变化不绕过持仓、未决与 UID 锁。回退前核清并解除 UTA 绑定。旧专用凭据无 UTA 标记仍使用经典接口。
+- 账户归属、可用保证金、持仓或委托信息无法核清时不增仓，未知订单保留原号。四腿原单 JSON 持久化同号异主标记，重启、查询异常或查无均不得解除，完整核实原单后才能撤余。UTA 全仓按 USD 有效权益 `effEquity` 扣 `imr` 估计可用量，以 `mmr` 为维持保证金。按 [Bitget 的流水枚举](https://www.bitget.com/docs/uta/enum) 区分合约资金费与 RWA 用户现金股息。账户池 JSON 固定类型，持锁核仓拒绝目标逐仓实仓，预览与批前均按 V3 分档、实际杠杆中较低者计算初始保证金，缺数据时拦增仓。模式变化不绕过持仓、未决与 UID 锁。回退前核清并解除 UTA 绑定。旧专用凭据无 UTA 标记仍使用经典接口。
 - 不变更策略、标的、对手所、授权、存储表或交易所账户设置。
 
 ## 四腿从交易账户导入（R3，回滚 v0.375.0）

@@ -174,6 +174,9 @@ test('Bitget UTA 预览与每批核实真实杠杆、V3 分档，逐仓和挂单
     h.behavior.tiersUnavailable = { bitget: true };
     assert.match((await preview()).blockers.join(), /杠杆或分档/);
     h.behavior.tiersUnavailable = {};
+    bg.utaTierMax = '1000';
+    assert.match((await preview()).blockers.join(), /超出统一账户已核实档位/);
+    delete bg.utaTierMax;
     for (const isAlgo of [false, true]) {
       bg.pendingOrders = [{ symbol: KORU_SYMBOL, side: 'buy', ordId: '555', clOrdId: 'manual-1', price: '95', qty: '1', reduceOnly: false, isAlgo }];
       assert.match((await preview()).blockers.join(), /冲突委托/);
@@ -194,12 +197,30 @@ test('Bitget UTA 挂单同号异主时不自动撤余，不签发后续委托', 
   h.venues.bitget.uta = true;
   h.behavior.placeMode = () => ({ fillQty: '0', stayLive: true });
   h.behavior.queryMismatchClOrdId = { bitget: true };
-  const e = await setupConfiguredEngine(dir, h);
+  let e = await setupConfiguredEngine(dir, h);
   try {
     const result = await execWithPreview(e, 'open', { targetKoruUsd: 5000 }, { requestId: 'uta-other' });
     assert.equal(result.job.status, 'attention');
     assert.equal(h.orders.length, 1);
     assert.equal(h.orders[0]!.status, 'live');
+    h.behavior.queryMode = () => 'not_found';
+    await e.reconcile({}, { requestId: 'uta-other-again' });
+    assert.equal(h.orders[0]!.status, 'live');
+    e.close();
+    e = createBitgetKoruEngine({ dataDir: dir, fetch: h.fetch, now: h.now });
+    await e.refreshMarket({ force: true });
+    h.advance(130_000);
+    for (const mode of ['error_500', 'not_found'] as const) {
+      h.behavior.queryMode = () => mode;
+      const check = await e.reconcile({}, { requestId: 'uta-restart-' + mode });
+      assert.equal(check.job.status, 'attention');
+      assert.equal(h.orders[0]!.status, 'live');
+    }
+    h.behavior.queryMode = () => 'normal';
+    h.behavior.queryMismatchClOrdId = {};
+    await e.reconcile({}, { requestId: 'uta-owner-confirmed' });
+    assert.equal(h.orders[0]!.status, 'canceled');
+    assert.equal(h.orders.length, 1);
   } finally { e.close(); rmSync(dir, { recursive: true, force: true }); }
 });
 

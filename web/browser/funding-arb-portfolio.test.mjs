@@ -58,7 +58,10 @@ test('持仓收益、预算和原生资金费规则草稿分开读取，预览�
     venue, accountId: '***1234', accountMode: 'standard', positions: slot([]),
     balance: slot({ currency: 'USDT', available: '1200', equity: '1400', usdt: null }),
   }));
-  const portfolio = summarizeNativePortfolio(accounts, [], venues, now);
+  const nativeVenues = [...venues, 'bitget'];
+  accounts.push({ venue: 'bitget', accountId: '***5678', accountMode: 'one-way', positions: slot([]),
+    balance: slot({ currency: 'USDT', available: null, equity: '300', usdt: { equity: '94', available: '80' } }) });
+  const portfolio = summarizeNativePortfolio(accounts, [], nativeVenues, now);
   const writes = [];
   let reads = 0;
   await page.route('**/api/funding-arb/state*', route => json(route, state));
@@ -71,7 +74,7 @@ test('持仓收益、预算和原生资金费规则草稿分开读取，预览�
   await page.route('**/api/native-spread/**', route => {
     const path = new URL(route.request().url()).pathname;
     if (route.request().method() === 'POST') writes.push(path);
-    if (path.endsWith('/state')) return json(route, { venues, transport: 'simulated', portfolio, rules: [], jobs: [] });
+    if (path.endsWith('/state')) return json(route, { venues: nativeVenues, transport: 'simulated', portfolio, rules: [], jobs: [] });
     if (path.endsWith('/symbols')) return json(route, { symbols: ['BTCUSDT'] });
     if (!path.endsWith('/preview')) return json(route, { message: '测试未提供此数据' }, 404);
     const native = route.request().postDataJSON();
@@ -107,6 +110,7 @@ test('持仓收益、预算和原生资金费规则草稿分开读取，预览�
   await panel.getByRole('button', { name: '账户分配' }).click();
   const draft = panel.getByRole('button', { name: '自动草稿', exact: true });
   await draft.waitFor();
+  assert.equal(await panel.getByLabel(/Bitget .*资金预算/).inputValue(), '80');
   const budget = panel.getByLabel(/Binance .*资金预算/);
   await budget.fill('1199');
   await draft.waitFor({ state: 'hidden' });

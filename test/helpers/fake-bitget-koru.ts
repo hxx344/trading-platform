@@ -32,6 +32,7 @@ export interface FakeVenueConfig {
   marginMode?: 'cross' | 'isolated';
   utaLeverage?: string;
   utaTierLeverage?: string;
+  utaTierMax?: string;
   utaNoConfigs?: boolean;
   uta?: boolean;
   ipRestricted?: boolean;
@@ -355,7 +356,7 @@ export function createFakeBitgetKoruHarness(initialNow = Date.parse('2026-12-24T
           markPrice: priceOf(pos.symbol).mark, unrealisedPnl: '0',
         })) });
         if (p === '/api/v3/market/position-tier') return ok(behavior.tiersUnavailable?.bitget ? [] :
-          [{ tier: '1', maxTierValue: '200000', leverage: cfg.utaTierLeverage ?? '75', mmr: '0.005' }]);
+          [{ tier: '1', maxTierValue: cfg.utaTierMax ?? '200000', leverage: cfg.utaTierLeverage ?? '75', mmr: '0.005' }]);
         if (p === '/api/v3/trade/unfilled-orders') return ok({ list: (cfg.pendingOrders ?? []).filter(x => !x.isAlgo).map(x => ({
           ...x, category, orderId: x.ordId, clientOid: x.clOrdId, reduceOnly: x.reduceOnly ? 'yes' : 'no', orderStatus: 'live', cumExecQty: '0',
         })) });
@@ -376,7 +377,9 @@ export function createFakeBitgetKoruHarness(initialNow = Date.parse('2026-12-24T
           if (p.endsWith('/fills')) return ok({ list: Number(o.filledQty) && !behavior.fillsEmptyWhenFilled?.bitget
             ? [{ ...pair, execId: 't-' + o.ordId, execQty: o.filledQty, execPrice: o.avgPx, createdTime: String(currentNow),
               feeDetail: [{ fee: String(-Number(o.fee)), feeCoin: 'USDT' }] }] : [] });
-          if (behavior.queryMode?.('bitget', o.ordId, 1) === 'not_found') return jsonResp(400, { code: '25204' });
+          const mode = behavior.queryMode?.('bitget', o.ordId, 1);
+          if (mode === 'error_500') return jsonResp(500, { code: '50000' });
+          if (mode === 'not_found') return jsonResp(400, { code: '25204' });
           return ok({ ...pair, clientOid: behavior.queryMismatchClOrdId?.bitget ? 'manual-1' : o.clOrdId,
             feeDetail: [{ fee: String(-Number(o.fee)), feeCoin: 'USDT' }], orderStatus: o.status === 'canceled' ? 'cancelled' : o.status, holdMode: 'one_way_mode', marginMode: 'crossed',
             qty: o.qty, timeInForce: o.orderType, reduceOnly: o.reduceOnly ? 'yes' : 'no', orderType: 'limit',

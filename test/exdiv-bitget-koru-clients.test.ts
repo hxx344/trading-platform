@@ -9,7 +9,7 @@ import {
 } from '../src/exdiv-arb/bitget-koru/clients.ts';
 import { BitgetKoruError, KORU_SYMBOL, SKHYNIX_SYMBOL, SKHY_SYMBOL } from '../src/exdiv-arb/bitget-koru/types.ts';
 import { createFakeBitgetKoruHarness } from './helpers/fake-bitget-koru.ts';
-import { createBitgetKoruMarket } from '../src/exdiv-arb/bitget-koru/market.ts';
+import { createBitgetKoruMarket, normalizeUtaTiers } from '../src/exdiv-arb/bitget-koru/market.ts';
 import { detectFundingTrap } from '../src/exdiv-arb/bitget-koru/pricing.ts';
 
 test('Bitget client supports KORU/SKHYNIX/SKHY Post-Only/IOC, rejects read-only key and short KORU', async () => {
@@ -61,6 +61,14 @@ test('Bitget client supports KORU/SKHYNIX/SKHY Post-Only/IOC, rejects read-only 
   const tierRes = await client.readTiers(creds, SKHY_SYMBOL, AbortSignal.timeout(5000));
   assert.equal(tierRes.source, 'fallback');
   assert.equal(tierRes.tiers[0]!.maxLeverage, 75);
+});
+
+test('Bitget UTA 拒绝档号或分档边界不连续的限额', () => {
+  const first = { tier: '1', leverage: '75', mmr: '0.005', minTierValue: '0', maxTierValue: '200000' };
+  const second = { tier: '2', leverage: '50', mmr: '0.01', minTierValue: '200000', maxTierValue: '1000000' };
+  assert.equal(normalizeUtaTiers([first, second]).length, 2);
+  assert.deepEqual(normalizeUtaTiers([first, { ...second, tier: '3' }]), []);
+  assert.deepEqual(normalizeUtaTiers([first, { ...second, minTierValue: '300000' }]), []);
 });
 
 test('Bitget UTA 即使设置未列出目标合约，逐仓实仓也禁止记为全仓可减量', async () => {

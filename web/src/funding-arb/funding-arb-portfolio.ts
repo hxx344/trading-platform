@@ -119,8 +119,10 @@ export function nativeFundingView(desk: FundingDesk | null, now: number) {
     }
     liveVenues.add(venue);
     const currency = settlementOf(venue);
-    const available = balance.data?.currency === currency ? balance.data.available
-      : balance.data?.currency === 'USD' && currency === 'USDT' ? balance.data.usdt?.available : null;
+    const data = balance.data;
+    const available = data?.currency === currency
+      ? data.available ?? (venue === 'bitget' && currency === 'USDT' ? data.usdt?.available : null)
+      : data?.currency === 'USD' && currency === 'USDT' ? data.usdt?.available : null;
     if (!fresh(balance.receivedAt, now, maxAge) || balance.error || !available || numeric(available) === null) {
       issues.push(`${venue} 可用 ${currency} 未核实`);
       continue;

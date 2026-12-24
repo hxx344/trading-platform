@@ -5,6 +5,7 @@ import {
 } from './adl.ts';
 import { adlStream } from './adl-stream.ts';
 import { autoResumeAt, autoResumeJob, grantAutoResume, HEDGE_WAIT_MS, runAutoResume } from './auto-resume.ts';
+import { fullMakerConflict } from './auto-conflict.ts';
 import { ContractError, exactSecretKeys } from '../contracts.ts';
 import type { RunContext } from '../executor-module.ts';
 import { holdAccountLocks } from '../live/setup.ts';
@@ -319,7 +320,8 @@ export function openCrossEx({ dividendDesk, dir, assertWriter, now = Date.now, m
     });
     markRestart(book, now(), autoResume);
   } catch (error) { book.close(); throw error; }
-  automaticCheck = Boolean(book.state.inBatch && book.state.job?.status === 'review' && !book.state.job.autoResume && !book.state.rebalance?.pending);
+  automaticCheck = Boolean(book.state.inBatch && book.state.job?.status === 'review' && !book.state.job.autoResume &&
+    !book.state.rebalance?.pending && !fullMakerConflict(book.state));
 
   let held: { uid: string; release(): void } | undefined;
   function release() {
@@ -1838,7 +1840,13 @@ export function openCrossEx({ dividendDesk, dir, assertWriter, now = Date.now, m
           book.update(s => transition(s, 'review', '重启后未能结清，请核对委托和残腿', now()));
         }
       } else if ((autoResumeAt(book.state) ?? Infinity) <= now()) {
-        await runAutoResume({ runtime, lock: acquireRecoveryLock, guardL205: guardL205Open, notify: notifyOnce });
+        await runAutoResume({ runtime, lock: acquireRecoveryLock, guardL205: guardL205Open, notify: notifyOnce,
+          checkLock() {
+            assertActive();
+            connected();
+            if (blocked() || batchAdlFence !== adlFence) throw conflict('连接或执行授权已变化');
+          },
+        });
         nextCheck = now() + 3000;
       } else if (needsRebalanceRecovery() && now() >= recoveryDueAt()) {
         const curPending = book.state.rebalance?.pending;
@@ -2080,7 +2088,8 @@ export function openCrossEx({ dividendDesk, dir, assertWriter, now = Date.now, m
   }
   function needsLegacyRecovery() {
     const job = book.state.job;
-    return job?.status === 'review' && isLegacyExecution(job.plan) && isMakerMode(job.plan.mode) && (isMakerTif(job.pending?.tif) || Boolean(job.ioc));
+    return job?.status === 'review' && isLegacyExecution(job.plan) && isMakerMode(job.plan.mode) &&
+      (isMakerTif(job.pending?.tif) || Boolean(job.ioc)) && !fullMakerConflict(book.state);
   }
   function hasGenericRecoveryBudget() {
     const pendingText = book.state.job?.pending?.text ?? '';

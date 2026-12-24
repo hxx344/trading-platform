@@ -68,6 +68,7 @@ function merge(book: Book, slot: Slot, rows: readonly Observation[], readDelta =
   let latestOrder = old.pendingOrderUpdate ?? 0, latestOrderFill = old.pendingOrderFill ?? '0';
   let latestOrderAvg = old.pendingOrderAvg ?? null, orderRegressed = Boolean(old.pendingOrderRegressed);
   let positive = old.pendingPositive, disputed = old.pendingConflict, changed = false;
+  let autoVeto = Boolean(old.pendingAutoVeto);
   // Two plausible exchange IDs in the first window cannot be resolved by picking
   // whichever one later returns a cancellation. Neither can supply a trusted size.
   const ambiguous = !old.pendingId && ids.size > 1;
@@ -80,12 +81,16 @@ function merge(book: Book, slot: Slot, rows: readonly Observation[], readDelta =
       if (row.positive || (row.filled && new D(row.filled).gt(0))) positive = true;
       continue;
     }
-    if (row.conflict) disputed = true;
+    if (row.conflict) {
+      disputed = true;
+      // A repeated conflict during the double read must invalidate it even if no bound changed.
+      if (row.autoVeto || row.positive || row.tradeId || book.state.job?.autoResume?.checkingConflict) autoVeto = true;
+    }
     if (row.positive || (row.filled && new D(row.filled).gt(0))) positive = true;
     if (ambiguous) continue;
     if (row.at && Number.isSafeInteger(row.at)) latest = Math.max(latest, row.at);
     if (row.filled && new D(row.filled).gt(limit)) {
-      disputed = true;
+      autoVeto = disputed = true;
       continue;
     }
     if (!row.tradeId) {
@@ -119,7 +124,7 @@ function merge(book: Book, slot: Slot, rows: readonly Observation[], readDelta =
     const prior = trades[key];
     if (prior && (['orderId', 'at', 'filled', 'tradePrice'] as const).some(field =>
       prior[field] !== undefined && row[field] !== undefined && prior[field] !== row[field])) {
-      disputed = true;
+      autoVeto = disputed = true;
       continue;
     }
     const next = { ...prior, ...row };
@@ -130,7 +135,7 @@ function merge(book: Book, slot: Slot, rows: readonly Observation[], readDelta =
   }
   if (changed) {
     const total = Object.values(trades).reduce((sum, trade) => sum.plus(trade.filled ?? '0'), new D(0));
-    if (total.gt(limit)) disputed = true;
+    if (total.gt(limit)) autoVeto = disputed = true;
     else floor = D.max(floor, total);
   }
   const next: PendingEvidence = {
@@ -138,7 +143,7 @@ function merge(book: Book, slot: Slot, rows: readonly Observation[], readDelta =
     pendingOrderUpdate: latestOrder, pendingOrderFill: latestOrderFill, pendingOrderAvg: latestOrderAvg,
     pendingOrderRegressed: orderRegressed,
     pendingPositive: positive,
-    pendingConflict: disputed, pendingIdentityConflict: identityConflict, pendingTrades: trades,
+    pendingConflict: disputed, pendingAutoVeto: autoVeto, pendingIdentityConflict: identityConflict, pendingTrades: trades,
     pendingAliases: pendingId ? [] : buffered,
     orderEvidence: old.orderEvidence || rows.length > 0 || disputed,
     pendingReads: (old.pendingReads ?? 0) + readDelta,
@@ -148,7 +153,7 @@ function merge(book: Book, slot: Slot, rows: readonly Observation[], readDelta =
       pendingId !== old.pendingId || latest !== old.pendingUpdate ||
       latestOrder !== (old.pendingOrderUpdate ?? 0) || latestOrderFill !== (old.pendingOrderFill ?? '0') ||
       latestOrderAvg !== (old.pendingOrderAvg ?? null) || orderRegressed !== Boolean(old.pendingOrderRegressed) ||
-      positive !== old.pendingPositive || disputed !== old.pendingConflict || !floor.eq(old.pendingFill)) {
+      positive !== old.pendingPositive || disputed !== old.pendingConflict || (autoVeto && !old.pendingAutoVeto) || !floor.eq(old.pendingFill)) {
     book.saveEvidence(next, slot);
   }
 }

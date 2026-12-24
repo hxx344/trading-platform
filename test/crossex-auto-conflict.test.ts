@@ -1,0 +1,178 @@
+import assert from 'node:assert/strict';
+import { test, type TestContext } from 'node:test';
+import { exchange, type Sim } from './crossex-ws-fixture.ts';
+
+async function paired(t: TestContext, variant: 'first' | 'last' | 'split' = 'first') {
+  const last = variant === 'last';
+  const waits: number[] = [];
+  const hooks = { during: async () => {}, denyOpen: false };
+  const f = await exchange(t, undefined, {
+    checkL205() { if (hooks.denyOpen) throw new Error('blocked'); },
+    async pause(ms) {
+      if (ms !== 3000) return;
+      waits.push(ms);
+      await hooks.during();
+      t.mock.timers.tick(ms);
+    },
+  });
+  const id = await f.start({ qty: '400', slice: '200' });
+  if (last) {
+    await f.service.tick();
+    t.mock.timers.tick(1000);
+  }
+  if (variant === 'split') f.flags.onMaker = o => f.fill(o, '100');
+  f.flags.onIoc = o => {
+    const gate = f.orders[last ? 2 : 0];
+    if (variant === 'split' && f.orders.length === 2) {
+      f.fill(o, o.qty);
+      t.mock.timers.tick(1);
+      f.fill(gate, gate.qty);
+      f.publish('BINANCE');
+      return;
+    }
+    // An earlier conflicting push arrives while the full Gate fill is retained.
+    f.push('order', { ...gate, executed_avg_price: '9.98', update_time: String(Number(gate.update_time) - 10) });
+    f.fill(o, o.qty);
+  };
+  await f.service.tick();
+  const s = f.ledger();
+  assert.equal(s.job?.status, 'review', s.job?.message);
+  assert.equal(s.pendingConflict, true, s.job?.message);
+  assert.equal(s.job?.makerFilled, '200');
+  const done = last ? '400' : '200';
+  assert.equal(s.job?.done, done);
+  assert.deepEqual(s.owned, { GATE: done, BINANCE: '-' + done, OKX: '0' });
+  assert.equal(s.job?.ioc, null);
+  f.flags.onIoc = o => f.fill(o, o.qty);
+  f.rest.length = 0;
+  return { f, waits, hooks, id };
+}
+
+test('KORU 满成挂单冲突按原号核实两腿，双读后零增量结清并按原间隔续批', async t => {
+  t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
+  const { f, waits } = await paired(t);
+  assert.equal((await f.state()).autoRecovering, true);
+  await f.service.tick();
+  const s = f.ledger();
+  assert.equal(s.job?.status, 'running', s.job?.message);
+  assert.deepEqual(waits, [3000]);
+  assert.equal(s.pendingConflict, false);
+  assert.equal(s.job?.pending, null);
+  assert.equal(s.job?.done, '200');
+  assert.equal(s.job?.batches, 1);
+  assert.equal(s.job?.nextAt, Date.now() + 1000);
+  assert.deepEqual(s.owned, { GATE: '200', BINANCE: '-200', OKX: '0' });
+  assert.equal(f.orders.length, 2);
+  assert.equal(f.flags.cancels, 0);
+  assert.deepEqual(f.rest.filter(r => r.startsWith('GET orders/')), ['GET orders/100', 'GET orders/101']);
+  assert.match(s.job!.pushChecks![0].result, /已自动核清挂单冲突/);
+  await f.service.tick();
+  assert.equal(f.orders.length, 2);
+  t.mock.timers.tick(1000);
+  await f.service.tick();
+  assert.equal(f.ledger().job?.status, 'completed', f.ledger().job?.message);
+  assert.equal(f.ledger().job?.done, '400');
+  assert.equal(f.orders.length, 4);
+});
+
+function manual(f: Sim) {
+  const s = f.ledger();
+  assert.equal(s.job?.status, 'review', s.job?.message);
+  assert.equal(s.pendingConflict, true);
+  assert.equal(s.job?.pending?.text, f.orders[0].text);
+  assert.equal(s.job?.done, '200');
+  assert.equal(s.job?.batches, 0);
+  assert.equal(s.job?.autoResume, undefined);
+  assert.equal(f.orders.length, 2);
+  assert.equal(f.flags.cancels, 0);
+  assert.deepEqual(s.owned, { GATE: '200', BINANCE: '-200', OKX: '0' });
+}
+
+test('满成冲突在重启后仍能核实。已达目标只结束，不多发一批', async t => {
+  t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
+  const { f } = await paired(t, 'last');
+  f.restart();
+  await f.service.tick();
+  const s = f.ledger();
+  assert.equal(s.job?.status, 'completed', s.job?.message);
+  assert.equal(s.job?.batches, 2);
+  assert.equal(s.job?.done, '400');
+  assert.equal(s.job?.pending, null);
+  assert.equal(s.pendingConflict, false);
+  assert.equal(f.orders.length, 4);
+});
+
+test('两笔增量对冲都须按原号复查，页面历史被截断也不会少算或重复入账', async t => {
+  t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
+  const { f } = await paired(t, 'split');
+  f.mutateLedger(s => { s.job!.lastOrders.length = 0; });
+  f.restart();
+  await f.service.tick();
+  const s = f.ledger();
+  assert.equal(s.job?.status, 'running', s.job?.message);
+  assert.equal(s.job?.done, '200');
+  assert.equal(s.job?.batches, 1);
+  assert.equal(f.orders.length, 3);
+  assert.deepEqual(f.rest.filter(r => r.startsWith('GET orders/')).sort(), ['GET orders/100', 'GET orders/101', 'GET orders/102']);
+});
+
+for (const failure of ['查无', '原单非终态', '原单均价变化', '对冲回报不符', '挂单列表截断', '第二次读到挂单',
+  '实仓不符', '同量换仓', '缺持仓身份', '持仓早于成交', '杠杆变化', 'L205 拒绝', '主动暂停', '急停', '授权到期', '核验中断重启'] as const) {
+  test('满成冲突复核转人工且重启不重试：' + failure, async t => {
+    t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
+    const { f, id, hooks } = await paired(t);
+    if (failure === '查无') f.flags.missing = 'POC';
+    if (failure === '原单非终态') f.hooks.lookupReply = o => o === f.orders[0]
+      ? { ...o, state: 'PARTIALLY_FILLED', executed_qty: '100' } : o;
+    if (failure === '原单均价变化') f.hooks.lookupReply = o => o === f.orders[0] ? { ...o, executed_avg_price: '9.97' } : o;
+    if (failure === '对冲回报不符') f.hooks.lookupReply = o => o === f.orders[1] ? { ...o, executed_avg_price: '9.97' } : o;
+    if (failure === '挂单列表截断') f.hooks.openHeaders = { 'X-Pagination-Total': '2' };
+    if (failure === '缺持仓身份') f.hooks.omitId = true;
+    if (failure === '持仓早于成交') f.hooks.restPosition = r => ({ ...r, update_time: String(Date.now() - 1000) });
+    if (failure === 'L205 拒绝') hooks.denyOpen = true;
+    if (failure === '核验中断重启') {
+      f.mutateLedger(s => { s.job!.autoResume!.checkingConflict = true; });
+      f.restart();
+    }
+    hooks.during = async () => {
+      if (failure === '第二次读到挂单') f.hooks.openOrders = () => [{ ...f.orders[0], state: 'OPEN', executed_qty: '0', executed_avg_price: '0' }];
+      if (failure === '实仓不符') f.qty.GATE = '201';
+      if (failure === '同量换仓') f.ids.BINANCE = '123';
+      if (failure === '杠杆变化') f.flags.trackRisk = 'leverage';
+      if (failure === '主动暂停') await f.pause(id);
+      if (failure === '急停') f.service.preemptInFlight();
+      if (failure === '授权到期') t.mock.timers.tick(86_400_000);
+    };
+    await f.service.tick();
+    manual(f);
+    if (failure === '主动暂停') assert.match(f.ledger().job!.message, /已停止自动恢复/);
+    f.rest.length = 0;
+    t.mock.timers.tick(60000);
+    await f.service.tick();
+    f.restart();
+    await f.service.tick();
+    manual(f);
+    assert.equal(f.rest.filter(path => path.includes('orders/')).length, 0);
+  });
+}
+
+test('身份冲突、未决对冲、非分批、证据回退或已撤销授权时不能启动满成冲突自动复核', async t => {
+  t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
+  const { f } = await paired(t);
+  const base = f.ledger();
+  for (const edit of [
+    (s: typeof base) => { s.pendingIdentityConflict = true; },
+    (s: typeof base) => { s.pendingOrderRegressed = true; },
+    (s: typeof base) => { s.pendingAutoVeto = true; },
+    (s: typeof base) => { s.pendingReads = 1; },
+    (s: typeof base) => { s.job!.plan.slice = '400'; },
+    (s: typeof base) => { s.job!.ioc = s.job!.lastOrders[0]; },
+    (s: typeof base) => { s.job!.makerFilled = '199'; },
+    (s: typeof base) => { s.owned.BINANCE = '-199'; },
+    (s: typeof base) => { delete s.job!.autoResume; },
+  ]) {
+    f.mutateLedger(s => { Object.assign(s, structuredClone(base)); edit(s); });
+    f.restart();
+    assert.equal((await f.state()).autoRecovering, false, String(edit));
+  }
+});

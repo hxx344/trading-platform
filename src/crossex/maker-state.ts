@@ -47,6 +47,12 @@ export type MakerLink = Awaited<ReturnType<Open>> & {
 };
 export const MAX_MAKER_RECONNECTS = 2;
 
+export function validIdentity(a: Account, v: LegacyVenue) {
+  const source = makerBase(a), pair = source?.positions[v], updated = source?.positionUpdates[v];
+  return !!pair && /^[1-9]\d{0,39}$/.test(pair[0]) && /^\d{13}$/.test(pair[1]) &&
+    !!updated && Number(pair[1]) <= updated && updated <= Date.now();
+}
+
 export function verifyReconnectedPositions(link: MakerLink, account: Account) {
   if (!link.reconnects) return;
   const current = makerBase(account)?.positions;
@@ -490,7 +496,7 @@ function isHarmlessIdlePush(link: MakerLink, channel: string, row: Row, at: numb
 
 // A trade cannot straddle an earlier cumulative fill. Equal exchange
 // timestamps do not establish trade order. Market hedges have no price cap.
-function coveredByOrder(order: Order, trades: PendingEvidence['pendingTrades'], sentAt: number,
+export function coveredByOrder(order: Order, trades: PendingEvidence['pendingTrades'], sentAt: number,
   samples: Map<string, FillSample> | undefined, liveIncrement = false) {
   const maker = order.venue === 'GATE' && order.side === 'BUY' && order.tif === 'POC' && order.orderType !== 'MARKET';
   const market = order.venue === 'BINANCE' && order.side === 'SELL' && order.tif === 'IOC' && order.orderType === 'MARKET';
@@ -665,11 +671,6 @@ export function makerState(link: MakerLink, book: Book, initialBase: Account, si
   let meta = batchMeta;
   const identities = { ...meta?.positions };
   const uncertainOrigin = venues.some(v => !new D(initialBase.positions[v]).isZero() && !identities[v]);
-  function validIdentity(a: Account, v: LegacyVenue) {
-    const source = makerBase(a), pair = source?.positions[v], updated = source?.positionUpdates[v];
-    return !!pair && /^[1-9]\d{0,39}$/.test(pair[0]) && /^\d{13}$/.test(pair[1]) &&
-      !!updated && Number(pair[1]) <= updated && updated <= Date.now();
-  }
   function positionLag(a: Account) {
     const updated = makerBase(a)?.positionUpdates;
     return venues.some(v => (updated?.[v] ?? 0) < (fillTimes[v] ?? 0));
@@ -1057,7 +1058,12 @@ export function makerState(link: MakerLink, book: Book, initialBase: Account, si
       // A contradiction to a settled hedge disputes the remaining batch,
       // including after process restart. Preserve the live maker's identity
       // so that a verified cancellation is still possible.
-      if (known) (watchEvidence(book) ?? watchEvidence(book, 'ioc'))?.record([{ conflict: true }]);
+      if (known) {
+        const watch = watchEvidence(book) ?? watchEvidence(book, 'ioc');
+        const group = watch && makerBatch(watch.intent.text, watch.intent.tif);
+        // Rechecking this maker cannot resolve contradictory trades or a different batch.
+        watch?.record([{ conflict: true, autoVeto: trade || !group || iocBatch(known.text) !== group.id }]);
+      }
       external ||= known ? known.venue + ' 已结清委托与后续' + (trade ? '成交' : '委托') + '推送冲突'
         : '专户收到无法归属的' + (trade ? '成交' : '委托') + '推送';
       throw new Error();

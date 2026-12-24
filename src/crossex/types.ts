@@ -357,6 +357,7 @@ export interface Account {
 }
 export interface Observation {
   identityConflict?: boolean;
+  autoVeto?: boolean;
   orderId?: string; at?: number; filled?: string; positive?: boolean; tradeId?: string; tradePrice?: string; conflict?: boolean;
 }
 export interface EvidenceWatch {
@@ -632,7 +633,7 @@ export interface Job {
   openRetry?: { done: string; attempts: number; version?: number; accountCheck?: { positionVersion?: string }; checkAt?: number };
   hedgeCheck?: { beforeA: string; beforeB: string; maxA: string; targetB: string; capped?: boolean; firstAt?: number };
   /** 分批任务的自动续跑授权。人工暂停、停止、急停、改参数、换连接、ADL 或账本故障时删除。 */
-  autoResume?: { attempts: number; until: number; done?: string; at?: number; nextAt?: number; tries?: number; reduces?: number; residual?: string; residualAt?: number };
+  autoResume?: { attempts: number; until: number; done?: string; at?: number; nextAt?: number; tries?: number; reduces?: number; residual?: string; residualAt?: number; checkingConflict?: true };
   chaseCount?: number;
   exitTriggered?: boolean;
   id: string;

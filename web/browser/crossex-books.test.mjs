@@ -341,7 +341,17 @@ test('CrossEx 开仓挂单在途时，任务和草稿独立显示整笔双腿预
     if (mode !== 'pending') body.pendingId = 'confirmed-id';
     if (mode === 'almost') body.job.done = '999.999999999999999999999999';
     if (mode === 'cancel') { body.job.status = 'paused'; delete body.job.autoResume; }
-    if (mode === 'conflict') body.pendingConflict = true;
+    if (mode === 'conflict' || mode === 'checking') {
+      body.job.status = 'review';
+      body.pendingConflict = true;
+      body.job.makerFilled = '200';
+      body.job.done = '200';
+      body.job.message = mode === 'checking' ? '正在按原号核对满成挂单、同批对冲和两腿实仓' : '请人工核对';
+      body.owned.GATE = '200';
+      body.owned.BINANCE = '-200';
+      body.autoRecovering = mode === 'checking';
+      body.conflictHandoffAfter = Date.now() + 120000;
+    }
     if (mode === 'blocked') body.notice = '执行账本暂不可写，已拦截所有新委托，恢复后须人工核对';
     if (mode === 'reverse') {
       body.job.plan.makerLeg = 'B';
@@ -427,9 +437,20 @@ test('CrossEx 开仓挂单在途时，任务和草稿独立显示整笔双腿预
   await refresh();
   await progress.locator('.callout.warning').getByText('挂单撤销结果待核实').waitFor();
   await progress.getByText(/原号 pending-maker，订单号 confirmed-id/).waitFor();
+  mode = 'checking';
+  await refresh();
+  await progress.getByText('自动恢复中').waitFor();
+  await progress.locator('.callout.warning').getByText(/正在核对挂单和同批对冲/).waitFor();
+  assert.doesNotMatch(await progress.innerText(), /核实并结清冲突委托|冲突已在外部全平交接|系统不会自动解除/);
+  assert.ok(await progress.getByRole('button', { name: '暂停', exact: true }).isEnabled());
+  await page.setViewportSize({ width: 1280, height: 900 });
+  await layout(page, '1280-maker-conflict');
+  await page.setViewportSize(mobile);
+  await layout(page, '390-maker-conflict');
   mode = 'conflict';
   await refresh();
   await progress.locator('.callout.error').getByText(/挂单回报冲突/).waitFor();
+  await progress.getByRole('button', { name: '核实并结清冲突委托' }).waitFor();
   assert.doesNotMatch(await progress.innerText(), /挂单已知成交下限/);
   mode = 'blocked';
   await refresh();

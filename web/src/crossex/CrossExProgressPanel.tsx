@@ -51,7 +51,8 @@ function MakerProgress({ job, state }: { job: Job; state: State }) {
     <p>{net !== null
       ? `已入账净敞口 ${formatDecimal(net.toFixed(), 8, { signed: true })} 股`
       : `已入账 ${formatLegShort(pair.legA)} ${ownedMap[pair.legA.symbol] ?? '0'} / ${formatLegShort(pair.legB)} ${ownedMap[pair.legB.symbol] ?? '0'}`}，实际敞口待核。{conflict
-      ? '系统不会自动解除冲突或撤单；请先在 CrossEx 核实原委托终态、撤清余单并对照实仓，再使用下方「核实并结清冲突委托」或外部全平满 120 秒后交接。'
+      ? state.autoRecovering ? '正在核对挂单和同批对冲，间隔至少 3 秒复核两次实仓。持仓一致且无挂单时自动结清并按计划继续，否则转人工。点「暂停」可退出自动核对。'
+        : '系统不会自动解除冲突或撤单；请先在 CrossEx 核实原委托终态、撤清余单并对照实仓，再使用下方「核实并结清冲突委托」或外部全平满 120 秒后交接。'
       : state.autoRecovering ? '系统正在按原号自动核对。' : status === 'review'
         ? '请在 CrossEx 按原号核查挂单、末笔成交和持仓，若仍有余单请撤销，再核对订单与持仓。'
         : '撤单期间仍可能成交，请勿重复发送。'}</p>
@@ -80,7 +81,7 @@ export function CrossExProgressPanel({ vm, job, state, onExpired }: { vm: CrossE
   const pendingUnit = pending?.symbol ? sizeLabel(baseCoinOf(pending.symbol) ?? '标的单位') : unit;
   const base = baseCoinOf(pair.legA.symbol);
   const otherBase = baseCoinOf(pair.legB.symbol);
-  const tone = conflict || review ? 'error' : recovering || waitingHedge || (unsettled && !routine) || vm.stale
+  const tone = (conflict && !recovering) || review ? 'error' : recovering || waitingHedge || (unsettled && !routine) || vm.stale
     ? 'warning' : status === 'completed' ? 'success' : status === 'running' ? 'running' : 'quiet';
   const residual = isLegacyPair ? new Decimal(state.owned.GATE).plus(state.owned[plan.short]) : new Decimal(0);
   const ownedRes = isLegacyPair ? residualSummary(state.owned, plan.short) : { kind: 'matched' as const, pairedQty: '0', shortVenue: null };
@@ -180,7 +181,7 @@ export function CrossExProgressPanel({ vm, job, state, onExpired }: { vm: CrossE
           </div>
         </div>
       </form>}
-      {recovering && <Callout tone="warning">
+      {recovering && !conflict && <Callout tone="warning">
         <p>系统正在按原号核清委托和两腿持仓，通过后自动继续。{!isLegacy || unsettled || residual.isZero() ? ''
           : `当前有${residual.gt(0) ? '多' : '空'}头单腿 ${residual.abs().toFixed()} 股，${job.pendingHedge?.manual ? '核清后继续等价差补对冲。'
             : plan.action === 'open' ? '先按任务滑点上限补齐，连续 3 次补不上再只减仓平掉。' : '将只减仓平掉。'}`}</p>
@@ -194,7 +195,7 @@ export function CrossExProgressPanel({ vm, job, state, onExpired }: { vm: CrossE
       {paused && canResumeHedge && <Callout tone="warning">已暂停自动补对冲，当前仍有未对冲残腿 {canResumeHedge.residualQty} 股。可点击「继续等价差补对冲」，或在下方「当前持仓情况」使用一键平衡。</Callout>}
       {review && !unsettled && !isLegacyPair && <Callout tone="error">本任务处于待核对状态（无未决委托），请核对两腿持仓是否符合目标比例；可点击「核对订单与持仓」，确认无未决后「核实归属并停止」再修复持仓，或在 CrossEx 人工平仓全部归属合约后选择「已在外部全平」。</Callout>}
       {review && !unsettled && !residual.isZero() && <Callout tone="error">本模块有{residual.gt(0) ? '多' : '空'}头残腿 {residual.abs().toFixed()} 股。{showResumeHedge ? '可点击「继续等价差补对冲」等待价差恢复，或' : '可'}在下方「当前持仓情况」使用「双腿一键平衡」立即拉平；如已在 CrossEx 人工全平{isLegacyPair ? '三腿' : '全部归属合约'}，确认后选择「已在外部全平」。</Callout>}
-      {!routine && (maker && (isMakerTif(pending?.tif) || !!job.ioc) ? <Callout tone={conflict || review ? 'error' : 'warning'}>
+      {!routine && (maker && (isMakerTif(pending?.tif) || !!job.ioc) ? <Callout tone={(conflict && !recovering) || review ? 'error' : 'warning'}>
         {pending && !conflict && !review && !recovering && (job.stopRequested || status === 'paused' || status === 'stopped') && <strong>挂单撤销结果待核实</strong>}
         <MakerProgress job={job} state={state} />
       </Callout> : pending && <Callout tone={conflict || review ? 'error' : 'warning'}>
@@ -216,7 +217,7 @@ export function CrossExProgressPanel({ vm, job, state, onExpired }: { vm: CrossE
           </span>;
         })}
       </div>}
-      {allConflicted && state.conflictHandoffAfter != null && <div className="cx-line">
+      {!recovering && allConflicted && state.conflictHandoffAfter != null && <div className="cx-line">
         <span>{stamp(state.conflictHandoffAfter)} 起，若原单无法按终态结清且{isLegacyPair ? '三腿' : '全部归属合约'}已外部全平至 0 股无挂单，可执行冲突交接。</span>
         <button type="button" className="button danger" disabled={locked || !canHandoffConflict(state, vm.now)}
           onClick={() => void vm.handoffConflict()}>冲突已在外部全平交接</button>

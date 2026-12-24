@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto';
+import { canCheckMakerConflict, checkMakerConflict } from './auto-conflict.ts';
 import { executeAcceptedBalance, transition, verifyReconcile, type Runtime } from './execution.ts';
 import { isPairCleanlyMatched, reconcileGenericPending } from './generic-exec.ts';
 import { D, matched, requireBalanceReady, requireJobWindow, requireOwned, requirePlan, residualInfo } from './guards.ts';
@@ -32,14 +33,14 @@ export function grantAutoResume(job: Job) {
 }
 
 /**
- * 系统停下且仍持有自动续跑授权的任务。冲突证据、ADL 和待核调仓只能人工处理。
+ * 系统停下且仍持有自动续跑授权的任务。冲突仅允许全量入账且配平的分批开仓挂单复核。
  * 旧版会原样保留授权字段。有效期对不上，说明用户在旧版里重新继续过，其后的暂停不得被唤醒。
  */
 export function autoResumeJob(s: Ledger): Job | undefined {
   const job = s.job, io = s.iocEvidence, adl = s.adl?.incident?.status;
   if (!job?.autoResume || job.autoResume.until !== job.validUntil ||
       !['paused', 'review'].includes(job.status) || job.stopRequested ||
-      s.pendingConflict || s.pendingIdentityConflict || io?.pendingConflict || io?.pendingIdentityConflict ||
+      (s.pendingConflict && !canCheckMakerConflict(s)) || s.pendingIdentityConflict || io?.pendingConflict || io?.pendingIdentityConflict ||
       s.rebalance?.pending || adl === 'checking' || adl === 'pending') return;
   return job;
 }
@@ -70,11 +71,12 @@ export function autoResumeAt(s: Ledger) {
 interface Deps {
   runtime: Runtime;
   lock: () => Promise<void>;
+  checkLock: () => void;
   guardL205: (short: ShortVenue, notionalUsd: number | null, reserve: boolean, pair?: PairConfig) => (() => void) | void;
   notify?: (key: string, text: string) => void;
 }
 
-export async function runAutoResume({ runtime, lock, guardL205, notify }: Deps) {
+export async function runAutoResume({ runtime, lock, checkLock, guardL205, notify }: Deps) {
   const { book, now, market, client } = runtime;
   const job = book.state.job!, { plan } = job;
   const fence = runtime.killFence?.(), binding = book.state.bindingVersion;
@@ -268,8 +270,13 @@ export async function runAutoResume({ runtime, lock, guardL205, notify }: Deps) 
     }
   }
 
+  const checkingConflict = book.state.pendingConflict;
   book.update(s => {
     const j = s.job!, a = j.autoResume!, at = now(), key = residualKey(s);
+    if (checkingConflict) {
+      a.checkingConflict = true;
+      j.message = '正在按原号核对满成挂单、同批对冲和两腿实仓';
+    }
     if (a.done !== j.done) Object.assign(a, { done: j.done, attempts: 0, tries: 0, reduces: 0 });
     else if (key !== undefined && a.residual !== key) Object.assign(a, { attempts: 0, tries: 0 });
     else if (a.at !== undefined && at - a.at > STABLE_MS + plan.intervalSec * 1000) a.attempts = 0;
@@ -291,6 +298,19 @@ export async function runAutoResume({ runtime, lock, guardL205, notify }: Deps) 
   if (attempts > MAX_ATTEMPTS) return giveUp('同一进度自动恢复 ' + MAX_ATTEMPTS + ' 次仍未通过');
   try {
     await lock();
+    if (checkingConflict) {
+      const guard = () => {
+        checkLock();
+        if (!alive() || !book.state.job?.autoResume?.checkingConflict || !canCheckMakerConflict(book.state)) {
+          throw conflict('自动核对期间委托证据或授权已变化');
+        }
+      };
+      guard();
+      return await checkMakerConflict(runtime, guard, () => {
+        if ((book.state.job!.autoResume!.reduces ?? 0) >= MAX_REDUCES) throw conflict('已达到自动减仓次数上限');
+        guardL205(plan.short, null, false, resolvePair(plan));
+      });
+    }
     if (!alive()) return;
     if (isLegacyExecution(plan)) {
       let change: ((s: Ledger) => void) | undefined;
@@ -329,7 +349,7 @@ export async function runAutoResume({ runtime, lock, guardL205, notify }: Deps) 
     const residual = hasResidual(book.state);
     const reason = closeBackoff > 0 && residual ? '接口限频'
       : closeRuleIssue ? closeRuleIssue + '，只减仓委托已拒绝' : executionReason(error, '账户、盘口或委托暂时无法核实');
-    if (!autoResumeJob(book.state)) {
+    if (checkingConflict || !autoResumeJob(book.state)) {
       if (['paused', 'review'].includes(book.state.job!.status)) giveUp(reason);
       return;
     }

@@ -416,6 +416,7 @@ describe('overview cockpit and global kill-switch', { concurrency: 1 }, () => {
 
       const dialog = page.locator('[data-kill-switch-dialog]');
       await dialog.waitFor({ state: 'visible' });
+      assert.match(await dialog.innerText(), /Bitget 四腿续批/);
       const submitBtn = dialog.locator('[data-ks-submit]');
       const confirmInput = dialog.locator('[data-ks-confirm-input]');
 

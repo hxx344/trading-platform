@@ -206,12 +206,14 @@ async function buildAnalyticsFixture() {
   seedExternalArbDb(dir);
   const store = openStore(join(dir, 'executor-live.sqlite'));
   const oilJob = {
-    id: 'web-oil-1',
+    id: 'web-oil-1', action: 'open',
     status: 'completed',
     createdAt: NOW_MS - 2 * DAY_MS,
     legs: [
-      { index: 0, venue: 'binance', symbol: 'CLUSDT', orderSide: 'buy', quantity: '10', quote: { bid: '69.95', ask: '70.00' } },
-      { index: 1, venue: 'bybit', symbol: 'BZUSDT', orderSide: 'sell', quantity: '10', quote: { bid: '74.00', ask: '74.05' } },
+      { index: 0, venue: 'binance', symbol: 'CLUSDT', accountKey: 'binance:mainnet:demo-a', side: 'long',
+        instrument: { contractSize: '1', settleAsset: 'USDT' }, orderSide: 'buy', quantity: '10', quote: { bid: '69.95', ask: '70.00' } },
+      { index: 1, venue: 'bybit', symbol: 'BZUSDT', accountKey: 'bybit:mainnet:demo-b', side: 'short',
+        instrument: { contractSize: '1', settleAsset: 'USDT' }, orderSide: 'sell', quantity: '10', quote: { bid: '74.00', ask: '74.05' } },
     ],
   };
   store.db.prepare('INSERT INTO jobs(id, status, final, version, created_at, updated_at, json) VALUES (?, ?, 1, 1, ?, ?, ?)')
@@ -219,12 +221,12 @@ async function buildAnalyticsFixture() {
   store.db.prepare('INSERT INTO operations(id, job_id, leg, venue, client_order_id, state, settled, version, json) VALUES (?, ?, ?, ?, ?, ?, 1, 1, ?)')
     .run('web-op-0', 'web-oil-1', 0, 'binance', 'coid-web-0', 'filled', JSON.stringify({
       id: 'web-op-0', jobId: 'web-oil-1', leg: 0, state: 'filled',
-      request: { quantity: '10' }, filledQuantity: '10', averagePrice: '70.01',
+      lastCheckedAt: oilJob.createdAt, request: { quantity: '10' }, filledQuantity: '10', averagePrice: '70.01',
     }));
   store.db.prepare('INSERT INTO operations(id, job_id, leg, venue, client_order_id, state, settled, version, json) VALUES (?, ?, ?, ?, ?, ?, 1, 1, ?)')
     .run('web-op-1', 'web-oil-1', 1, 'bybit', 'coid-web-1', 'filled', JSON.stringify({
       id: 'web-op-1', jobId: 'web-oil-1', leg: 1, state: 'filled',
-      request: { quantity: '10' }, filledQuantity: '10', averagePrice: '74.00',
+      lastCheckedAt: oilJob.createdAt, request: { quantity: '10' }, filledQuantity: '10', averagePrice: '74.00',
     }));
 
   const equityValues = [
@@ -295,6 +297,14 @@ async function buildAnalyticsFixture() {
     },
     oilEnabled: true,
     oilPnl: {
+      analytics: (range, since, at) => {
+        return { keys: ['binance:mainnet:demo-a','bybit:mainnet:demo-b'], body: {
+          range, totals: range === '7d' ? { realized: '640.00', funding: '95.50', fee: '-72.00' }
+            : { realized: '2480.00', funding: '310.20', fee: '-245.50' }, start: since, accounts: oilJob.legs.map(l => ({
+            venue: l.venue, positions: { receivedAt: at, rows: [{ symbol: l.symbol, side: l.side, quantity: '10' }] },
+          })),
+        } };
+      },
       read: ({ range }) => ({
         currency: 'USDT',
         range,
@@ -318,7 +328,7 @@ async function buildAnalyticsFixture() {
           }),
           historyView: () => ({
             items: [
-              { id: 'apx-1', mode: 'live', status: 'closed', openedAt: NOW_MS - 6 * DAY_MS, closedAt: NOW_MS - 3 * DAY_MS, hedgeFeeUsd: 18.5, realizedPnlUsd: 420.0 },
+              { id: 'apx-1', mode: 'live', status: 'closed', entryUsdcRaw: '20000000000', openedAt: NOW_MS - 6 * DAY_MS, closedAt: NOW_MS - 3 * DAY_MS, hedgeFeeUsd: 18.5, realizedPnlUsd: 420.0 },
               { id: 'apx-obs', mode: 'observe', status: 'closed', openedAt: NOW_MS - 6 * DAY_MS, closedAt: NOW_MS - 3 * DAY_MS, hedgeFeeUsd: 16.0, realizedPnlUsd: 455.0 },
             ],
             next: null,
@@ -335,7 +345,7 @@ async function buildAnalyticsFixture() {
           }),
           historyView: () => ({
             items: [
-              { id: 'fl-1', mode: 'live', status: 'closed', createdAt: NOW_MS - 4 * DAY_MS, closedAt: NOW_MS - DAY_MS, hedgeFeeUsdc: 12.0, realizedPnlUsdc: 295.0 },
+              { id: 'fl-1', mode: 'live', status: 'closed', equityUsdc: 10000, createdAt: NOW_MS - 4 * DAY_MS, closedAt: NOW_MS - DAY_MS, hedgeFeeUsdc: 12.0, realizedPnlUsdc: 295.0 },
             ],
             next: null,
           }),
@@ -450,6 +460,21 @@ describe('analytics page', { concurrency: 2 }, () => {
   test('桌面 1280×800：展示 KPI、净值与回撤双 SVG 曲线、策略归因/执行表、切换窗口及 CSV/JSON 导出下载（0 溢出 / 0 内联 style）', async t => {
     const { page, cspViolations } = await openAnalyticsSite(t, viewport);
 
+    const ranks = page.locator('[data-efficiency-table] tbody tr');
+    assert.equal(await ranks.count(), 2);
+    assert.match(await ranks.first().innerText(), /98.33/);
+    assert.match(await ranks.last().innerText(), /70.00/);
+    await page.getByRole('button', { name: '名义成交额' }).click();
+    assert.match(await page.locator('[data-analytics-efficiency]').innerText(), /成交额/);
+    await page.getByRole('button', { name: '已平本金' }).click();
+    assert.equal(await page.locator('[data-shared-holdings] tbody tr').count(), 2);
+    await page.locator('.an-book-legs summary').click();
+    assert.match(await page.locator('.an-book-legs').innerText(), /70.01/);
+    assert.doesNotMatch(await page.locator('[data-analytics-holdings]').innerText(), /mainnet:demo/);
+    const positions = page.waitForEvent('download');
+    await page.locator('[data-export-link="positions-csv"]').click();
+    assert.equal((await positions).suggestedFilename(), 'analytics-positions-30d.csv');
+
     // 验证 KPI、SVG 曲线与表格渲染
     assert.match(await page.locator('[data-kpi-cum-return]').innerText(), /\+\$11,600\.00/);
     assert.match(await page.locator('[data-kpi-max-dd]').innerText(), /-3\.33%/);
@@ -516,7 +541,8 @@ describe('analytics page', { concurrency: 2 }, () => {
     assert.match(await summary.innerText(), /期内借入 \$0\.00/);
     await windowSelect.selectOption('365');
     await oldHedge.waitFor();
-    assert.match(await oldHedge.innerText(), /\+\$16\.00/);
+    assert.match(await oldHedge.innerText(), /待核|未完整核验/);
+    assert.doesNotMatch(await oldHedge.innerText(), /\+\$16\.00/);
     assert.match(await summary.innerText(), /期内借入 \$80,000\.00/);
     assert.equal(await page.locator('[data-analytics-range="30d"]').getAttribute('aria-pressed'), 'true');
     await captureRhPanel(page, 'apyx-365.png');
@@ -531,7 +557,7 @@ describe('analytics page', { concurrency: 2 }, () => {
     await wideDownload.saveAs(target);
     const wide = JSON.parse(readFileSync(target, 'utf8'));
     assert.equal(wide.range, '365d');
-    assert.ok(wide.rows.some(r => r.category === 'hedge_venue' && r.net_pnl_usd === 16));
+    assert.ok(wide.rows.some(r => r.category === 'hedge_venue' && r.symbol_or_label.includes('STRCUSDT') && r.net_pnl_usd === null));
     assert.ok(wide.rows.some(r => r.venue_or_protocol === 'morpho_blue' && r.usdc_or_buy === 80000));
     const syncResp = page.waitForResponse(r => r.url().includes('/api/analytics/external-arb/sync') && r.request().method() === 'POST');
     await page.locator('[data-ext-sync-btn]').click();
@@ -621,6 +647,9 @@ describe('analytics page', { concurrency: 2 }, () => {
     await page.locator('[data-ext-auto-sync]').filter({ hasText: '后台每 10 分钟自动同步' }).waitFor();
     await checkWarnings(page, /CCIP.*Morpho/, /Lighter RH/);
     await captureRhPanel(page, 'apyx-mobile.png');
+    await page.locator('.an-book-legs summary').click();
+    assert.equal(await page.locator('[data-efficiency-table] tbody tr').count(), 2);
+    assert.ok(await page.locator('[data-shared-holdings]').evaluate(el => el.scrollWidth > 360));
     const mobileCheck = await page.evaluate(() => ({
       overflowX: document.documentElement.scrollWidth - window.innerWidth,
       inlineStyles: document.querySelectorAll('[style]').length,

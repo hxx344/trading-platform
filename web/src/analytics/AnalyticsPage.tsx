@@ -46,6 +46,7 @@ import { clock } from '../labels.ts';
 import { Callout, StatePanel, TableEmpty } from '../StateViews.tsx';
 import { SvgPlot, createHoverStore, nearestTimeIndex, type HoverStore, type PlotLayer } from '../svg-plot.tsx';
 import { useLiveResource } from '../use-live-resource.ts';
+import { CapitalAndAccounts } from './CapitalAndAccounts.tsx';
 import { ExternalArbPanel, type ExternalArbTab } from './ExternalArbPanel.tsx';
 import './analytics.css';
 
@@ -396,6 +397,8 @@ export function AnalyticsPage({ onExpired }: AnalyticsPageProps) {
           </div>
         </section>
       </div>
+
+      <CapitalAndAccounts report={data} />
 
       {/* 策略级 PnL 归因拆解表 */}
       <section className="panel" data-analytics-attribution="">

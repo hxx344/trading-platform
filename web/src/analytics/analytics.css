@@ -131,3 +131,18 @@ table.data.an-ext-stream-table{min-width:660px}
   .an-ext-summary-grid{grid-template-columns:1fr}
   .an-ext-form-grid{grid-template-columns:1fr}
 }
+
+/* 绩效账本的宽表只在面板内滚动。 */
+.an-book{min-width:0}
+.an-book .panel-heading{display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap}
+.an-book-period,.an-book-copy,.an-book-empty{color:var(--text-secondary);font-size:.78rem;line-height:1.7;margin:0;padding:12px 16px;overflow-wrap:anywhere}
+.an-book-period{display:flex;flex-wrap:wrap;gap:3px 22px;font-variant-numeric:tabular-nums}
+.an-book-copy p{margin:4px 0 0}
+.an-book-empty{border-block:1px solid var(--surface-4);background:var(--surface-2);color:var(--text-primary)}
+.an-book-table{width:100%;white-space:nowrap;font-variant-numeric:tabular-nums}
+.an-book-table th[scope=row]{font-weight:500;text-align:left}
+.an-book h3,.an-book summary{font-size:.84rem;font-weight:600;line-height:1.6;margin:0;padding:12px 16px;border-top:1px solid var(--surface-4)}
+.an-book summary{cursor:pointer;color:var(--text-primary)}
+.an-book summary:hover,.an-book a:not(.an-export-btn){color:var(--accent)}
+.an-book-legs{min-width:0;max-width:100%}
+@media(max-width:600px){.an-book .panel-heading{align-items:flex-start}.an-book-period,.an-book-copy,.an-book-empty{padding:10px 12px}}

@@ -54,7 +54,7 @@
 | 离线录制、回放、延迟撮合与残仓估值 | [docs/replay-sim.md](replay-sim.md) |
 | 灾备备份、快照发布和恢复演练 | [docs/backup.md](backup.md) |
 | SQLite 离线瘦身、解包与退役接针录制清理 | [docs/funding-arb.md](funding-arb.md#操作与回退)、[docs/monitor.md](monitor.md#结算归档无损压缩r32026-12-24) |
-| 策略级绩效归因、外部与链上套利自动同步（ANT 跨场所 / Apyx 链上+STRC 对冲）及执行质量（`#/analytics`） | [docs/analytics.md](analytics.md) |
+| 策略级绩效归因、已平本金效率、逐腿成交与原油共仓核对、外部与链上套利自动同步（ANT 跨场所 / Apyx 链上+STRC 对冲）及执行质量（`#/analytics`） | [docs/analytics.md](analytics.md) |
 | 全平台总览驾驶舱、Gate 双池保证金（统一/经典 + CrossEx）与跨模块兼容 API 互通复用（`credential-reuse.json`、`#/settings`） | [docs/global-risk.md](global-risk.md) |
 | 页面在线更新（系统更新）、`trading-platform-update.*` 单元、`update-helper.ts` | [docs/update.md](update.md) |
 | 只读 MCP 接入、只读接口令牌、增量历史与持仓风险、资金费机会、执行质量和策略诊断 | [docs/mcp.md](mcp.md) |

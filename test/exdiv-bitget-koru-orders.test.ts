@@ -406,3 +406,82 @@ for (const missing of [false, true]) {
     assert.equal(f.h.placedRequests.length, 1);
   });
 }
+
+test('L039 挂单先返回就保存经典同号反证和邻单成交下界，持仓失败不清空也不入账', async t => {
+  const f = fixture(t);
+  f.h.behavior.placeMode = () => 'timeout_5xx';
+  assert.equal((await f.execute()).status, 'uncertain');
+  const a = f.read();
+  const b = { ...a, clOrdId: 'neighbor-order', symbol: 'SKHYNIXUSDT' as const, side: 'sell' as const,
+    remoteOrdId: '889', filledQty: '1' };
+  f.store.recordOrderProgress(b, f.job);
+  f.h.advance(125_000);
+  await f.reconcile();
+  await f.reconcile();
+  const client = f.deps.getClient('bitget');
+  let started!: () => void, finish!: () => void;
+  const pending = new Promise<void>(resolve => { started = resolve; });
+  const release = new Promise<void>(resolve => { finish = resolve; });
+  client.readPendingOrders = async () => {
+    started();
+    return { orders: [
+      { ...a, ordId: '888', orderType: 'limit', tif: 'gtc', filledQty: '2', isAlgo: false },
+      { ...b, ordId: b.remoteOrdId, orderType: 'limit', tif: 'post_only', filledQty: '3', isAlgo: false },
+    ], algos: [] };
+  };
+  client.readPositions = async () => {
+    await release;
+    throw new Error('模拟持仓读取失败');
+  };
+  const third = f.reconcile();
+  await Promise.race([pending, third]);
+  await new Promise(resolve => setImmediate(resolve));
+  const before = [f.read(), f.store.getOrder(b.clOrdId)!];
+  finish();
+  assert.equal((await third).status, 'error');
+  for (const [first, second] of [before, [f.read(), f.store.getOrder(b.clOrdId)!]]) {
+    assert.equal(first.remoteOrdId, '888');
+    assert.equal(first.filledQty, '2');
+    assert.equal(second.filledQty, '3');
+    assert.equal(first.bookedFilledQty, '0');
+    assert.equal(second.bookedFilledQty, '0');
+  }
+  assert.equal(f.read().consecutiveMisses, 0);
+  assert.equal(f.owned(), '0');
+  assert.equal(f.h.placedRequests.length, 1);
+});
+
+test('L039 挂单读取结束后旧分页回调失效，即使持仓请求尚未结束也不能冻结或改写邻单', async t => {
+  const f = fixture(t);
+  f.account.credentials.bitgetUtaUid = f.account.uid;
+  f.h.venues.bitget.uta = true;
+  f.h.venues.bitget.uid = f.account.uid;
+  f.h.behavior.placeMode = () => 'timeout_5xx';
+  assert.equal((await f.execute()).status, 'uncertain');
+  const b = { ...f.read(), clOrdId: 'neighbor-order', remoteOrdId: '987' };
+  f.store.recordOrderProgress(b, f.job);
+  f.h.advance(125_000);
+  await f.reconcile();
+  await f.reconcile();
+  const client = f.deps.getClient('bitget');
+  let started!: () => void, finish!: () => void, fire!: () => void;
+  const pending = new Promise<void>(resolve => { started = resolve; });
+  const release = new Promise<void>(resolve => { finish = resolve; });
+  client.readPendingOrders = async (_credentials, _sig, _mode, onRow) => {
+    fire = () => onRow!({ category: 'USDT-FUTURES', symbol: b.symbol, ordId: b.remoteOrdId, clOrdId: 'different' });
+    started();
+    return { orders: [], algos: [] };
+  };
+  client.readPositions = async () => { await release; return []; };
+  const third = f.reconcile();
+  await Promise.race([pending, third]);
+  await new Promise(resolve => setImmediate(resolve));
+  finish();
+  fire();
+  assert.equal((await third).status, 'cleared');
+  assert.deepEqual(f.store.getOrder(b.clOrdId), b);
+  const updated = { ...b, filledQty: '3', bookedFilledQty: '3' };
+  f.store.recordOrderProgress(updated);
+  fire();
+  assert.deepEqual(f.store.getOrder(b.clOrdId), updated);
+});

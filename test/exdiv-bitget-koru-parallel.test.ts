@@ -32,6 +32,7 @@ async function fixture(t: TestContext, maker: Maker, mode: BinanceAccountMode, r
   if (nativeUta) h.venues.bitget.uta = true;
   const net = { fetch: h.fetch };
   const paths: string[] = [];
+  const alerts: string[] = [];
   const fetch: FetchLike = (url, init) => {
     paths.push(`${init.method} ${new URL(url).pathname}`);
     return net.fetch(url, init);
@@ -41,6 +42,7 @@ async function fixture(t: TestContext, maker: Maker, mode: BinanceAccountMode, r
     const engine = createBitgetKoruEngine({
       dataDir: dir, store, now: h.now, fetch, chaseWaitMs: wait, maxChaseAttempts: attempts, handoffMinGapMs: 2,
       assertWriter: () => { if (!access.writer) throw new Error('writer lost'); },
+      notify: nativeUta ? (_category, body) => { alerts.push(body); } : undefined,
       nativeBitget: nativeUta ? { load: () => access.available ? access.account : null } : null,
     });
     return { store, engine };
@@ -100,7 +102,7 @@ async function fixture(t: TestContext, maker: Maker, mode: BinanceAccountMode, r
       execute: () => open ? context.engine.executeOpen(payload, request) : context.engine.executeClose(payload, request),
     };
   };
-  return { h, paths, prepare, net, restart, access, get engine() { return context.engine; }, get store() { return context.store; } };
+  return { h, paths, prepare, net, restart, access, alerts, get engine() { return context.engine; }, get store() { return context.store; } };
 }
 
 for (const maker of ['binance', 'bitget'] as const) {
@@ -942,6 +944,9 @@ test('UTA 挂单后凭据版本不符禁撤，重启无凭据或失租保留接�
   const f = await fixture(t, 'bitget', 'standard', 0, 0, 1, true);
   f.h.behavior.placeMode = () => ({ fillQty: '0', stayLive: true });
   f.net.fetch = async (url, init) => {
+    if (new URL(url).pathname === '/api/v3/account/financial-records') {
+      return Response.json({ code: '00000', data: { list: [] } });
+    }
     const res = await f.h.fetch(url, init);
     if (new URL(url).pathname === '/api/v3/trade/place-order') f.access.account.credentialVersion = 2;
     return res;
@@ -950,22 +955,64 @@ test('UTA 挂单后凭据版本不符禁撤，重启无凭据或失租保留接�
   const [original] = f.h.orders;
   const assertPending = () => {
     assert.equal(f.h.orders.length, 1);
+    assert.equal(f.h.placedRequests.length, 1);
     assert.equal(original.status, 'live');
     assert.equal(f.paths.includes('POST /api/v3/trade/cancel-order'), false);
     assert.equal(f.store.listUnresolvedOrders()[0]?.clOrdId, original.clOrdId);
+    assert.ok(f.engine.l205Claims().some(c => c.uid === f.access.account.uid && c.inFlight && c.attention));
   };
   assert.equal(job.status, 'attention', job.message ?? '');
   assertPending();
   f.access.available = false;
   await f.restart();
-  await f.engine.tickAuto();
-  assertPending();
+  f.paths.length = 0;
+  const monitor = async () => {
+    await f.engine.tickAuto();
+    assertPending();
+    const view = f.engine.stateView();
+    assert.equal(view.market.refreshedAt, f.h.now());
+    assert.equal(view.market.stale, false);
+    assert.equal(view.accounts.binance.updatedAt, f.h.now());
+    assert.equal(view.desk?.history.at(-1)?.t, f.h.now());
+    assert.equal(f.paths.includes('GET /api/v3/trade/order-info'), false);
+    return view.desk?.statement;
+  };
+  const snap = Date.parse('2026-12-29T05:00:00+08:00');
+  f.h.setNow(snap - 3_610_000);
+  assert.equal(await monitor(), null);
+  // 另一版本同 UID 可读流水但不授权接管原单，连续两轮保持行情、可用账户和风险监测。
   f.access.available = true;
+  for (let i = 0; i < 2; i++) {
+    f.h.advance(65_000);
+    const bill = await monitor();
+    assert.equal(bill?.checked, f.h.now());
+    assert.equal(bill?.funding, 0);
+  }
+  assert.ok(f.alerts.some(msg => msg.includes('距离快照不足 60 分钟')));
+  // 尚未到下一次流水刷新时失去原户，旧账单立即失效，不能跳过同轮独立告警。
+  f.access.available = false;
+  f.h.behavior.fundingRateOverride = { 'bitget:KORUUSDT': { rate: 0.0001, intervalHours: 4 } };
+  f.h.advance(10_000);
+  assert.equal(await monitor(), null);
+  assert.ok(f.alerts.some(msg => msg.includes('周期变更')));
+  f.h.setNow(snap - 290_000);
+  assert.equal(await monitor(), null);
+  assert.ok(f.alerts.some(msg => msg.includes('距离快照不足 5 分钟')));
+  // 即使离开流水窗口再重启，也不能从磁盘复活已失效的旧账单。
+  f.h.setNow(snap + 86_410_000);
+  await f.restart();
   await f.engine.tickAuto();
   assertPending();
+  assert.equal(f.engine.stateView().desk?.statement, null);
+  f.access.available = true;
+  f.h.advance(10_000);
+  await monitor();
   f.access.account.credentialVersion = 1;
   f.access.writer = false;
+  const prior = f.engine.stateView().market.refreshedAt;
+  f.h.advance(10_000);
   await assert.rejects(() => f.engine.tickAuto(), /writer lost/);
+  assert.equal(f.engine.stateView().market.refreshedAt, prior);
   assertPending();
   f.access.writer = true;
   await f.engine.tickAuto();

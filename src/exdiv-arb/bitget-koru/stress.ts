@@ -2,7 +2,7 @@ import { ALL_SYMBOLS, KORU_SYMBOL, type BitgetKoruConfig as Config, type BitgetK
   type BitgetKoruSymbol as Symbol, type BitgetKoruVenue as Venue } from './types.ts';
 import { available, bookValue, entryQuote, feeRate, money, sideSign } from './economics.ts';
 import { computeTieredMargin, findLegQuote, getActiveHynixSymbols, getTiersFor, openingRiskPrice, openingTiers, pairOrderType, pairSizeIssue, parseUtc8TimestampMs, planAlignedFourLegShares,
-  referencePriceOfLeg, shockPct, splittableInput } from './pricing.ts';
+  referencePriceOfLeg, shockPct, splittableInput, utaTierIssue } from './pricing.ts';
 import type { DeskPlan } from './desk-model.ts';
 
 export interface StressAccount {
@@ -87,7 +87,7 @@ export function stressPlan(cfg: Config, market: Market, now: number, target: num
         const rules = a.venue === 'bitget' ? bgTiers.get(sym) : null;
         if (added && rules && projected > rules.maxUsd) {
           fit = false;
-          if (show) plan.stressIssue = `Bitget ${sym} 超出统一账户已核实档位`;
+          if (show) plan.stressIssue = utaTierIssue(sym, rules.maxUsd);
         }
         const tiers = rules?.tiers ?? getTiersFor(market, a.venue, sym).tiers;
         const before = computeTieredMargin(existing * px, existing, tiers);

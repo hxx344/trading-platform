@@ -878,22 +878,41 @@ async function settleOriginal(
           || !isZero(order.bookedFilledQty) || Object.keys(order.fillsByTradeId).length) {
           throw new Error('原单已有受理或成交证据，禁止按查无归档');
         }
-        const [pending, positions] = await Promise.all([
-          phase(sig => client.readPendingOrders(account.credentials, sig, mode, row => observeUtaIdentity(deps, account, job, row, order))),
+        // 每笔人工核查独占本轮原单快照。持仓先报错也须等挂单分页读完，防止上一轮
+        // 仍持有邻单旧副本的回调在下一笔已经入账或释放 UID 锁后再写回。
+        const [pendingRead, positionRead] = await Promise.allSettled([
+          phase(async sig => {
+            let observing = true;
+            let pending: Awaited<ReturnType<typeof client.readPendingOrders>>;
+            try {
+              pending = await client.readPendingOrders(account.credentials, sig, mode, row => {
+                if (observing) observeUtaIdentity(deps, account, job, row, order);
+              });
+            } finally {
+              observing = false;
+            }
+            const conflict = observeTaskPending(deps, account, job, pending.orders, order);
+            const rows = [...pending.orders, ...pending.algos];
+            const related = rows.find(p => p.clOrdId === clOrdId) ?? rows.find(p => p.symbol === symbol);
+            if (!account.credentials.bitgetUtaUid && related?.clOrdId === clOrdId && related.symbol === symbol && !related.isAlgo) {
+              // 经典接口即使缺少完整回显，同客户号证据也必须先落盘。列表不能直接入账。
+              order.acceptedAt ??= deps.now();
+              order.remoteOrdId ??= related.ordId;
+              if (related.ordId === order.remoteOrdId && related.side === order.side && cmp(related.filledQty, order.filledQty) > 0) {
+                order.filledQty = related.filledQty;
+              }
+              persist('L039 同号挂单反证写盘');
+            }
+            return { conflict, related };
+          }),
           phase(sig => client.readPositions(account.credentials, account.posMode, sig, mode)),
         ]);
+        if (pendingRead.status === 'rejected') throw pendingRead.reason;
         if (order.ownerConflict) throw new Error('原单归属冲突，不能按查无归档');
-        observeTaskPending(deps, account, job, pending.orders, order);
-        const rowsPending = [...pending.orders, ...pending.algos];
-        const related = rowsPending.find(p => p.clOrdId === clOrdId) ?? rowsPending.find(p => p.symbol === symbol);
-        if (related) {
-          if (!account.credentials.bitgetUtaUid && related.clOrdId === clOrdId && related.symbol === symbol && !related.isAlgo) {
-            order.acceptedAt ??= deps.now();
-            order.remoteOrdId = related.ordId;
-            if (related.side === order.side && cmp(related.filledQty, order.filledQty) > 0) order.filledQty = related.filledQty;
-          }
-          throw new Error('远端仍有原单或同合约委托');
-        }
+        if (pendingRead.value.conflict) throw new Error(pendingRead.value.conflict);
+        if (positionRead.status === 'rejected') throw positionRead.reason;
+        if (pendingRead.value.related) throw new Error('远端仍有原单或同合约委托');
+        const positions = positionRead.value;
         const expectedSide = (order.side === 'buy') !== order.reduceOnly ? 'long' : 'short';
         const rows = positions.filter(p => p.symbol === symbol);
         if (rows.some(p => p.side !== expectedSide || p.marginMode !== 'cross')) throw new Error('持仓方向或保证金模式冲突');

@@ -144,8 +144,75 @@ for (const maker of ['binance', 'bitget'] as const) {
   });
 }
 
+async function tierFixture(t: TestContext) {
+  const f = await fixture(t, 'binance');
+  f.h.behavior.bookPrices = { KORUUSDT: { bid: '99.95', ask: '100.05', index: '100', mark: '100' } };
+  f.bg.positions = [{ symbol: KORU_SYMBOL, signedQty: '4' }];
+  f.bg.utaLeverage = '25';
+  f.net.fetch = async (url, init) => {
+    const path = new URL(url);
+    if (path.pathname === '/api/v3/market/position-tier' && path.searchParams.get('symbol') === KORU_SYMBOL) {
+      return Response.json({ code: '00000', data: [
+        { tier: '1', minTierValue: '0', maxTierValue: '500', leverage: '50', mmr: '0.005' },
+        { tier: '2', minTierValue: '500', maxTierValue: '1200', leverage: '5', mmr: '0.04' },
+      ] });
+    }
+    return f.h.fetch(url, init);
+  };
+  await f.engine.refreshMarket({ force: true });
+  return f;
+}
+
+test('Bitget UTA 预览按外仓和实际杠杆拒绝跨档，5× 可开，升至 25× 后仍可只减模块归属', async t => {
+  const f = await tierFixture(t);
+  const blocked = await f.engine.previewOpen({ targetKoruUsd: 700 });
+  assert.equal(blocked.ok, false);
+  assert.match(blocked.blockers.join(), /KORUUSDT 超出统一账户已核实档位（当前杠杆可开上限 500 USD）/);
+  assert.equal(f.h.placedRequests.length, 0);
+  f.bg.utaLeverage = '5';
+  await f.engine.refreshMarket({ force: true });
+  const open = await f.prepare(false, 5000, 700);
+  const leg = open.pre.legs.find(l => l.venue === 'bitget' && l.symbol === KORU_SYMBOL)!;
+  assert.equal(leg.shares, '7');
+  assert.equal(Number(leg.budgetPrice), 100.30);
+  const { job } = await open.execute();
+  assert.equal(job.status, 'completed', job.message ?? '');
+  assert.equal(f.bg.positions!.find(p => p.symbol === KORU_SYMBOL)?.signedQty, '11');
+  f.bg.utaLeverage = '25';
+  await f.engine.refreshMarket({ force: true });
+  const close = await (await f.prepare(true)).execute();
+  assert.equal(close.job.status, 'completed', close.job.message ?? '');
+  assert.ok(close.job.orders.every(o => o.reduceOnly));
+  assert.deepEqual(f.bg.positions, [{ symbol: KORU_SYMBOL, signedQty: '4' }]);
+  assert.deepEqual(f.h.venues.binance.positions, []);
+  assert.ok(!f.calls.includes('/api/v3/account/set-leverage'));
+});
+
+for (const target of [700, 400]) {
+  test(`Bitget UTA 已有 400 USD，新增 ${target} USD，首批复核实际杠杆从 5× 变成 25× 时两组零发单`, async t => {
+    const f = await tierFixture(t);
+    f.bg.utaLeverage = '5';
+    await f.engine.refreshMarket({ force: true });
+    const { execute } = await f.prepare(false, 5000, target);
+    let settings = 0;
+    const fetch = f.net.fetch;
+    f.net.fetch = (url, init) => {
+      // 首次在锁内核对预览时仍为 5×。第二次在首批整组复核时才收紧。
+      if (new URL(url).pathname === '/api/v3/account/settings' && ++settings === 2) f.bg.utaLeverage = '25';
+      return fetch(url, init);
+    };
+    const { job } = await execute();
+    assert.ok(settings >= 2);
+    assert.match(job.message ?? '', /KORUUSDT 超出统一账户已核实档位（当前杠杆可开上限 500 USD）/);
+    assert.notEqual(job.status, 'completed');
+    assert.equal(f.h.placedRequests.length, 0);
+    assert.equal(f.h.orders.length, 0);
+  });
+}
+
 for (const reason of ['settings', 'tier', 'margin'] as const) {
-  test(`Bitget UTA 首批 ${reason} 变化后每组单独可开、两组总额不足，两所零发单`, async t => {
+  const issue = reason === 'tier' ? '首档不支持当前杠杆' : '每组单独可开、两组总额不足';
+  test(`Bitget UTA 首批 ${reason} 变化后${issue}，两所零发单`, async t => {
     const f = await fixture(t, 'binance');
     // KORU ≈ 1001 USD、海力士 ≈ 1500 USD。10× 时两组分别需要约 100 和 150，合计 250。
     // 可用额 180 时两组独立检查都会通过，同时不会触发偏离额度缩量。
@@ -168,7 +235,7 @@ for (const reason of ['settings', 'tier', 'margin'] as const) {
     const result = await execute();
     assert.equal(f.h.placedRequests.length, 0, result.job.message ?? '');
     assert.notEqual(result.job.status, 'completed');
-    assert.match(result.job.message ?? '', /保证金不足/);
+    assert.match(result.job.message ?? '', reason === 'tier' ? /当前杠杆可开上限 0 USD/ : /保证金不足/);
     assert.ok(reads >= 2);
     assert.ok(f.calls.filter(p => p === '/api/v3/market/position-tier').length >= ALL_SYMBOLS.length);
   });

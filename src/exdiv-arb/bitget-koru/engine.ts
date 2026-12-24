@@ -3952,26 +3952,33 @@ export function createBitgetKoruEngine(options: BitgetKoruEngineOptions): Bitget
       notices = next;
     }
     if (!snap) return;
-    if (bg && t >= snap - 86_400_000 && t < snap + 86_400_000
-      && (t - lastBills >= 60_000 || (t >= snap && lastBills < snap) || (!frozen && postRead))) {
+    if (bg && t >= snap - 86_400_000 && t < snap + 86_400_000) {
       const involved = store.listPoolAccounts().filter(r => {
         const holding = store.getAccountPosition(r.venue, r.uid);
         return r.venue === 'bitget' || (holding && (hasAnyOwnedQty(holding) || holding.openedAt != null));
       });
-      const reads = await Promise.allSettled(involved.map(async rec => {
+      // 凭据可在两次流水轮询之间失效。缺户时撤销旧账单，保留独立行情、快照和风险告警。
+      const billsReady = () => involved.every(r => !r.enabled || !!resolvePoolRecord(r));
+      const due = t - lastBills >= 60_000 || (t >= snap && lastBills < snap) || (!frozen && postRead);
+      const reads = due && billsReady() ? await Promise.allSettled(involved.map(async rec => {
         const account = resolvePoolRecord(rec);
         const client = clientOf(rec.venue);
         if (!rec.enabled || !account || !client.readCash) throw new Error('流水账户未就绪');
         const rows = await withPhaseSignal(settleTimeoutMs, s => client.readCash!(account.credentials, snap - 86_400_000, t, s,
           rec.accountMode === 'portfolio-margin' ? 'portfolio-margin' : 'standard'), [signal]);
         return rows.map(r => ({ ...r, account: maskUid(rec.venue, rec.uid) ?? '***' }));
-      }));
+      })) : null;
       if (!valid()) return;
       accounts.checkIdentity();
-      if (!involved.every(r => !r.enabled || !!resolvePoolRecord(r))) { latestStatement = null; return; }
-      latestStatement = statement(snap, t, qty, cfg.dividendTerms.perShareUsd ?? null, reads);
-      store.setMeta(billKey, JSON.stringify(latestStatement));
-      lastBills = t;
+      if (!billsReady()) {
+        if (latestStatement) store.setMeta(billKey, 'null');
+        latestStatement = null;
+        lastBills = -Infinity;
+      } else if (reads) {
+        latestStatement = statement(snap, t, qty, cfg.dividendTerms.perShareUsd ?? null, reads);
+        store.setMeta(billKey, JSON.stringify(latestStatement));
+        lastBills = t;
+      }
     }
     if (valid()) dispatchAlerts(store, options, cfg, marketState, risk, [...notices, ...tradingEvents(marketState, now(), cfg)], latestStatement, now());
   });
@@ -4004,12 +4011,16 @@ export function createBitgetKoruEngine(options: BitgetKoruEngineOptions): Bitget
 
   async function tickAuto(): Promise<void> {
     const waiting = () => !!checkWaitingAccounts && !!activeJob?.schedule?.nextAt && !activeJob.stopRequested;
-    if (stopped || mutationPending || ((activeJobId !== null || activeRunPromise) && !waiting()) || memoryLedgerBlocked) return;
+    const canMonitor = (allowWaiting: boolean) => !stopped && !mutationPending && !memoryLedgerBlocked
+      && ((!activeJobId && !activeRunPromise) || (allowWaiting && waiting()));
+    if (!canMonitor(true)) return;
     if (startupPairs.length && !activeJobId && !activeRunPromise) {
       refreshEpoch++;
       activeRunPromise = drainStartupPairs().finally(() => { activeRunPromise = null; });
       await activeRunPromise;
-      return;
+      // 缺原凭据的委托仍留队重试。释放 UID 锁后重新核验权限和空闲状态，再继续本轮监测。
+      if (!canMonitor(false)) return;
+      options.assertWriter?.();
     }
     // 定期轻量刷新公开行情与活跃账户快照（不在自动循环里未经确认盲目下单）
     const cfg = store.getConfig();
@@ -4017,7 +4028,7 @@ export function createBitgetKoruEngine(options: BitgetKoruEngineOptions): Bitget
     if (age >= Math.max(4_000, cfg.maxBookAgeMs / 2)) {
       await doRefresh().catch(() => undefined);
     }
-    if (!stopped && !mutationPending && (!activeJobId || waiting())) await observe();
+    if (canMonitor(true)) await observe();
   }
 
   async function tradeRequest(

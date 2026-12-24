@@ -12,6 +12,7 @@ import {
   detectFundingTrap,
   executionRule,
   evaluateDividendTermsGate,
+  openingTiers,
   pairOrderType,
   planAlignedFourLegShares,
   planRepairOrders,
@@ -268,7 +269,7 @@ test('KORU 最大单笔量和两种护盾最小量共用批数，理论上限回
   assert.equal(trial(capital.safeMaxKoruUsd).quote?.shares, 6);
 });
 
-test('UTA 资本、压力和发单按实际杠杆与分档较低者计 IM，外仓跨档按预留价计入新增占用', async () => {
+test('UTA 外仓 400 加新增预算 702.10，实际 25× 不能跨入 5× 档，实际 5× 时资本、压力与增仓复核一致', async () => {
   const { stressPlan } = await import('../src/exdiv-arb/bitget-koru/stress.ts');
   const market = mockMarket(), now = market.refreshedAt!, cfg = defaultBitgetKoruConfig(now);
   cfg.hynixRatio = 0;
@@ -284,23 +285,38 @@ test('UTA 资本、压力和发单按实际杠杆与分档较低者计 IM，外�
   const utaLeverage = { KORUUSDT: 25 };
   const held = { KORUUSDT: '4', SKHYNIXUSDT: '0', SKHYUSDT: '0' };
   const capital = () => computeCapitalPlan({ config: cfg, market, utaLeverage, existingBitgetNotionalBySymbol: { KORUUSDT: 400 } });
-  const plan = capital();
-  assert.equal(plan.safeMaxKoruShares, '7');
-  assert.equal(plan.bindingConstraint, 'bitget_uta_tier');
   const order = { ...bgLeg('buy', '7'), limitPrice: '100.05', budgetPrice: '100.30' };
-  const change = marginDelta(market, 'bitget', held, [order], utaLeverage);
-  assert.equal(change.notional.KORUUSDT, 1102.1);
-  assert.equal(plan.legsBreakdown[0].maxLeverage, 5);
-  assert.equal(plan.legsBreakdown[0].imUsd, 204.42);
-  assert.equal(plan.legsBreakdown[0].imUsd, change.im);
-  assert.equal(plan.legsBreakdown[0].mmUsd, change.mm);
-  assert.throws(() => marginDelta(market, 'bitget', held, [{ ...order, shares: '8' }], utaLeverage), /超出统一账户已核实档位/);
   const a = { at: now, label: 'mock', equity: 20000, available: 20000, mm: 100,
     qty: { KORUUSDT: 0, SKHYNIXUSDT: 0, SKHYUSDT: 0 }, cap: { KORUUSDT: 1e6, SKHYNIXUSDT: 1e6, SKHYUSDT: 1e6 } };
   const stress = (q: number, available = 20000) => stressPlan(cfg, market, now, q, null, 30000,
     { ...a, venue: 'bitget', qty: { ...a.qty, KORUUSDT: 4 }, utaLeverage, available }, { ...a, venue: 'binance' });
+  const blocked = capital();
+  assert.equal(blocked.safeMaxKoruShares, '0');
+  assert.equal(blocked.bindingConstraint, 'bitget_uta_tier');
+  assert.equal(computeCapitalPlan({ config: cfg, market, utaLeverage }).safeMaxKoruShares, '4');
+  const blockedStress = stress(700);
+  assert.equal(blockedStress.maximum, 0);
+  assert.equal(blockedStress.stress.length, 0);
+  assert.match(blockedStress.stressIssue!, /当前杠杆可开上限 500 USD/);
+  assert.throws(() => marginDelta(market, 'bitget', held, [order], utaLeverage), /当前杠杆可开上限 500 USD/);
+  // 首档边界可开，多计入一档滑点预算就应禁止增仓。
+  const one = { ...order, shares: '1', limitPrice: '100', budgetPrice: '100' };
+  assert.equal(marginDelta(market, 'bitget', held, [one], utaLeverage).im, 4);
+  assert.throws(() => marginDelta(market, 'bitget', held, [{ ...one, budgetPrice: '100.01' }], utaLeverage), /当前杠杆可开上限 500 USD/);
+  utaLeverage.KORUUSDT = 5;
+  const plan = capital();
+  assert.equal(plan.safeMaxKoruShares, '7');
+  assert.equal(plan.bindingConstraint, 'bitget_uta_tier');
+  const change = marginDelta(market, 'bitget', held, [order], utaLeverage);
+  assert.equal(change.notional.KORUUSDT, 1102.1);
+  assert.equal(plan.legsBreakdown[0].maxLeverage, 5);
+  assert.equal(plan.legsBreakdown[0].imUsd, 140.42);
+  assert.equal(plan.legsBreakdown[0].mmUsd, 42.08);
+  assert.equal(plan.legsBreakdown[0].imUsd, change.im);
+  assert.equal(plan.legsBreakdown[0].mmUsd, change.mm);
+  assert.throws(() => marginDelta(market, 'bitget', held, [{ ...order, shares: '8' }], utaLeverage), /超出统一账户已核实档位/);
   assert.equal(stress(700).maximum, 700);
-  assert.equal(stress(700, 200).maximum, 600);
+  assert.equal(stress(700, 130).maximum, 600);
   assert.match(stress(800).stressIssue!, /超出统一账户已核实档位/);
   assert.equal(stress(800).stress.length, 0);
   utaLeverage.KORUUSDT = 2;
@@ -309,8 +325,24 @@ test('UTA 资本、压力和发单按实际杠杆与分档较低者计 IM，外�
   assert.equal(stress(700, 200).maximum, 300);
   cfg.totalCapitalUsd = 450;
   const low = capital().safeMaxKoruUsd;
-  utaLeverage.KORUUSDT = 25;
+  utaLeverage.KORUUSDT = 5;
   assert.ok(capital().safeMaxKoruUsd > low);
+});
+
+test('UTA 只认从首档开始支持当前杠杆的连续档位，后续同杠杆档不能跳过断点', () => {
+  const market = mockMarket(), bg = market.legs[0];
+  bg.utaTiers = true;
+  bg.tierSource = 'venue';
+  bg.tiers = [50, 5, 50].map((maxLeverage, i) => ({
+    maxNotionalUsd: 500 * (i + 1), maxShares: null, maxLeverage, imr: 1 / maxLeverage, mmr: 0.005,
+  }));
+  const limit = (leverage: number) => openingTiers(market, 'bitget', KORU_SYMBOL, { KORUUSDT: leverage })?.maxUsd;
+  assert.equal(limit(51), 0);
+  assert.equal(limit(50), 500);
+  assert.equal(limit(5), 1500);
+  const held = { KORUUSDT: '12', SKHYNIXUSDT: '0', SKHYUSDT: '0' };
+  assert.throws(() => marginDelta(market, 'bitget', held, [bgLeg('buy')], { KORUUSDT: 50 }), /当前杠杆可开上限 500 USD/);
+  assert.equal(marginDelta(market, 'bitget', held, [bgLeg('sell')], { KORUUSDT: 51 }).im, 0);
 });
 
 test('UTA 增仓缺合约杠杆、报价档位或 V3 证据时不沿用经典上限，纯只减不受该门禁限制', async () => {

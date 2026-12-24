@@ -606,16 +606,28 @@ export function openingTiers(
   }
   const leg = findLegQuote(market, venue, symbol);
   const leverage = utaLeverage[symbol];
-  const maxUsd = leg?.tiers.at(-1)?.maxNotionalUsd;
   if (!leg?.utaTiers || leg.tierSource !== 'venue' || !Number.isFinite(leverage) || leverage <= 0
-    || !maxUsd || !Number.isFinite(maxUsd) || maxUsd <= 0) return null;
+    || !leg.tiers.length) return null;
+  // 只允许按当前杠杆从首档连续开仓。跨档不能假设交易所会主动降低账户杠杆。
+  let maxUsd = 0;
+  for (const tier of leg.tiers) {
+    const cap = tier.maxNotionalUsd;
+    if (cap === null || !Number.isFinite(cap) || cap <= maxUsd || !Number.isFinite(tier.maxLeverage)) return null;
+    if (leverage > tier.maxLeverage) break;
+    maxUsd = cap;
+  }
   return {
     source: leg.tierSource,
     maxUsd,
+    // 保留完整分档供存量风险只读估算，超过 maxUsd 的存量仍可只减。
     tiers: leg.tiers.map(t => ({
       ...t, maxLeverage: Math.min(t.maxLeverage, leverage), imr: Math.max(t.imr, 1 / leverage),
     })),
   };
+}
+
+export function utaTierIssue(symbol: BitgetKoruSymbol, maxUsd: number): string {
+  return `Bitget ${symbol} 超出统一账户已核实档位（当前杠杆可开上限 ${maxUsd} USD）`;
 }
 
 export function referencePriceOfLeg(leg: BitgetKoruLegQuote | null): number | null {
@@ -1150,7 +1162,8 @@ export function computeCapitalPlan(params: {
 
   let safeMaxKoruUsd = Math.floor(lo * 100) / 100;
   const splittable = splittableInput(config, market, safeMaxKoruUsd);
-  if (splittable < safeMaxKoruUsd) bindingConstraint = 'quantity_limit';
+  // 当前杠杆下连一步都开不了时，保留档位受限的原因。
+  if (splittable < safeMaxKoruUsd && (splittable > 0 || bindingConstraint !== 'bitget_uta_tier')) bindingConstraint = 'quantity_limit';
   const finalEval = requiredForQ(splittable);
   if (counter === 'binance') {
     safeMaxKoruUsd = Number(mul(finalEval.legs[0].shares, numberToDecimal((koruPx + ctKoruPx!) / 2)));

@@ -190,7 +190,7 @@ test('Bitget UTA 预览与每批核实真实杠杆、V3 分档，逐仓和挂单
     bg.utaTierLeverage = '5';
     const result = await e.executeOpen({ ...params, previewId: pre.previewId, requestDigest: pre.requestDigest,
       expectedTermsRevision: pre.expectedTermsRevision, expectedTermsHash: pre.requiresTermsHash }, { requestId: 'uta-tight-tier' });
-    assert.match(result.job.message ?? '', /保证金不足/);
+    assert.match(result.job.message ?? '', /超出统一账户已核实档位/);
     assert.equal(h.orders.length, 0);
   } finally { e.close(); rmSync(dir, { recursive: true, force: true }); }
 });
@@ -2226,5 +2226,107 @@ test('KORU 零成交先停仅撤余，已受理海力士迟到成交照常对冲
         assert.equal(hedge.venue, 'bitget');
       }
     } finally { e.beginStop(); await e.settled(); e.close(); rmSync(dir, { recursive: true, force: true }); }
+  }
+});
+
+test('L039 持仓先失败，迟到的 UTA 第二页出现邻单异主时须收齐才核下一笔，重启后只入账一次', async () => {
+  const dir = makeTempDir(), h = createFakeBitgetKoruHarness();
+  const store = openBitgetKoruStore(dir, h.now);
+  h.venues.bitget.uta = true;
+  h.behavior.placeMode = (_venue, body) => body.symbol === KORU_SYMBOL ? 'timeout_5xx' : 'fill';
+  h.behavior.fillsEmptyWhenFilled = { bitget: true };
+  const transport = h.fetch;
+  const cancels: string[] = [];
+  const events: string[] = [];
+  let inWindow = false;
+  let markPending!: () => void, resumePage!: () => void;
+  const pending = new Promise<void>(resolve => { markPending = resolve; });
+  const release = new Promise<void>(resolve => { resumePage = resolve; });
+  h.fetch = async (url, init) => {
+    const { pathname, searchParams } = new URL(url);
+    if (pathname.endsWith('/cancel-order')) {
+      const ref = JSON.parse(String(init.body));
+      cancels.push(ref.clientOid ?? ref.orderId);
+    }
+    if (inWindow) {
+      if (pathname.endsWith('/current-position')) {
+        events.push('position-error');
+        return Response.json({ code: '50000' }, { status: 500 });
+      }
+      if (pathname.endsWith('/unfilled-orders')) {
+        const b = h.orders[0];
+        const common = { category: 'USDT-FUTURES', symbol: b.symbol, side: b.side, qty: b.qty, price: b.price,
+          orderType: 'limit', timeInForce: 'post_only', holdMode: 'one_way_mode', marginMode: 'crossed',
+          orderStatus: 'live', reduceOnly: 'no', cumExecQty: '0' };
+        if (!searchParams.has('cursor')) return Response.json({ code: '00000', data: {
+          list: [{ ...common, clientOid: 'unrelated', orderId: '98765' }], cursor: '98765',
+        } });
+        events.push('second-page-start');
+        markPending();
+        await release;
+        events.push('second-page-end');
+        return Response.json({ code: '00000', data: {
+          list: [{ ...common, clientOid: 'other-owner', orderId: b.ordId, holdMode: 'unknown' }],
+        } });
+      }
+      if (pathname.endsWith('/order-info') && searchParams.get('orderId') === h.orders[0]?.ordId) events.push('query-B');
+    }
+    return transport(url, init);
+  };
+  let e = await setupConfiguredEngine(dir, h, { store, maxChaseAttempts: 1 });
+  try {
+    await e.saveConfig({ makerVenue: 'bitget' }, { requestId: 'miss-uta' });
+    const initial = await execWithPreview(e, 'open', { targetKoruUsd: 1001 }, { requestId: 'miss-open' });
+    assert.equal(initial.job.status, 'attention', initial.job.message ?? '');
+    const [a, b] = store.listUnresolvedOrders();
+    assert.equal(a.symbol, KORU_SYMBOL);
+    assert.equal(a.remoteOrdId, null);
+    assert.equal(b.remoteOrdId, h.orders[0].ordId);
+    assert.equal(b.bookedFilledQty, '0');
+    for (let i = 1; i <= 2; ++i) {
+      await e.reconcile({}, { requestId: 'miss-' + i });
+      assert.equal(store.getOrder(a.clOrdId)?.consecutiveMisses, i);
+    }
+    h.advance(121_000);
+    h.behavior.fillsEmptyWhenFilled = {};
+    inWindow = true;
+    let returned = false;
+    const third = e.reconcile({}, { requestId: 'miss-3' }).finally(() => { returned = true; });
+    await Promise.race([pending, third]);
+    await new Promise(resolve => setImmediate(resolve));
+    const premature = returned || events.includes('query-B');
+    resumePage();
+    const result = await third;
+    inWindow = false;
+    assert.equal(premature, false, events.join(','));
+    assert.deepEqual(events, ['position-error', 'second-page-start', 'second-page-end']);
+    assert.equal(result.job.status, 'attention');
+    assert.equal(store.getOrder(a.clOrdId)?.consecutiveMisses, 0);
+    assert.equal(store.getOrder(a.clOrdId)?.status, 'uncertain');
+    assert.equal(store.getOrder(b.clOrdId)?.ownerConflict, true);
+    assert.equal(store.getOrder(b.clOrdId)?.bookedFilledQty, '0');
+    assert.deepEqual(cancels, Array(4).fill(a.clOrdId));
+    const checkBookedOnce = (expectedChecks: number) => {
+      const settled = store.getOrder(b.clOrdId)!;
+      assert.equal(settled.status, 'filled');
+      assert.equal(settled.bookedFilledQty, b.qty);
+      assert.equal(Object.keys(settled.fillsByTradeId).length, 1);
+      assert.equal(store.getAccountPosition('bitget', h.venues.bitget.uid)?.ownedQtyBySymbol[b.symbol], b.qty);
+      assert.equal(h.placedRequests.length, 2);
+      // 每次核查仅对查无的 A 按原客户号查撤一次，不得对 B 追加撤单。
+      assert.deepEqual(cancels, Array(expectedChecks).fill(a.clOrdId));
+    };
+    await e.reconcile({}, { requestId: 'miss-owner-check' });
+    checkBookedOnce(5);
+    e.close();
+    e = createBitgetKoruEngine({ dataDir: dir, now: h.now, store, fetch: h.fetch });
+    await e.tickAuto();
+    await e.reconcile({}, { requestId: 'miss-post-restart' });
+    checkBookedOnce(7);
+  } finally {
+    resumePage();
+    e.close();
+    store.close();
+    rmSync(dir, { recursive: true, force: true });
   }
 });

@@ -1,6 +1,6 @@
 // 执行计划只接收已确认的总量。分批按累计进度取整，尾批吸收步长误差。
 import { add, cmp, fromUnits, isMultiple, isZero, min, mul, sub, units } from '../../decimal.ts';
-import { executionRule, hasMarketRule, commonCoarserStep, computeTieredMargin, decMax, divFloorToStep, findLegQuote, minimumPrice, numberToDecimal, openingTiers, positionRestriction, referencePriceOfLeg, validateOrderAgainstSpec, withinSlippage } from './pricing.ts';
+import { executionRule, hasMarketRule, commonCoarserStep, computeTieredMargin, decMax, divFloorToStep, findLegQuote, minimumPrice, numberToDecimal, openingTiers, positionRestriction, referencePriceOfLeg, utaTierIssue, validateOrderAgainstSpec, withinSlippage } from './pricing.ts';
 import { ALL_SYMBOLS, KORU_SYMBOL, type BitgetKoruLegQuote, type BitgetKoruMarketView, type BitgetKoruPreviewLeg, type BitgetKoruSymbol, type BitgetKoruVenue } from './types.ts';
 
 type Leg = BitgetKoruPreviewLeg;
@@ -174,7 +174,7 @@ export function marginDelta(market: Market, venue: BitgetKoruVenue, existing: Re
     const before = computeTieredMargin(qty * px, qty, tiers);
     const projectedQty = qty + additions.reduce((n, l) => n + Number(l.shares), 0);
     const projected = qty * px + additions.reduce((n, l) => n + Number(l.shares) * Math.max(px, Number(budgetOf(l))), 0);
-    if (projected > rules.maxUsd) throw new Error(`Bitget ${sym} 超出统一账户已核实档位`);
+    if (projected > rules.maxUsd) throw new Error(utaTierIssue(sym, rules.maxUsd));
     const after = computeTieredMargin(projected, projectedQty, tiers);
     im += Math.max(0, after.imUsd - before.imUsd);
     mm += Math.max(0, after.mmUsd - before.mmUsd);

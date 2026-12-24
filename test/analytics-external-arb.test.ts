@@ -570,7 +570,7 @@ test('Binance 只读同步（L209）：orderId 去重、-1121 跳过与权限拒
     credential: { apiKey: 'test-key-ro', apiSecret: 'test-secret-ro' },
     credentialRev: 'rev-1',
     strategies: new Set(['ant-arb', 'apyx-onchain-arb']),
-    lookbackStartMs: NOW_MS - 30 * DAY_MS,
+    lookbackStartMs: Date.parse('2026-11-20T00:00:00+08:00'),
     now: () => NOW_MS,
     fetcher,
     spacingMs: 0,
@@ -609,7 +609,7 @@ test('Binance 只读同步（L209）：orderId 去重、-1121 跳过与权限拒
     credential: { apiKey: 'test-key-ro', apiSecret: 'test-secret-ro' },
     credentialRev: 'rev-1',
     strategies: new Set(['ant-arb', 'apyx-onchain-arb']),
-    lookbackStartMs: NOW_MS - 30 * DAY_MS,
+    lookbackStartMs: Date.parse('2026-11-20T00:00:00+08:00'),
     now: () => NOW_MS + 60_000,
     fetcher,
     spacingMs: 0,
@@ -884,7 +884,7 @@ test('R3 回归：Binance 凭据轮换/解绑清理、Date/Age 拒绝回放防�
         return jsonResp([{
           tranId: 5001, symbol: 'STRCUSDT', incomeType: 'FUNDING_FEE',
           income: '12.5', asset: 'USDT', time: NOW_MS - 2 * DAY_MS,
-        }]);
+        }].filter(row => row.time >= Number(u.searchParams.get('startTime')) && row.time <= Number(u.searchParams.get('endTime'))));
       }
       return jsonResp([]);
     }
@@ -900,7 +900,7 @@ test('R3 回归：Binance 凭据轮换/解绑清理、Date/Age 拒绝回放防�
     credential: { apiKey: 'k1', apiSecret: 's1' },
     credentialRev: 'rev-1',
     strategies: new Set(['ant-arb', 'apyx-onchain-arb']),
-    lookbackStartMs: NOW_MS - 30 * DAY_MS,
+    lookbackStartMs: Date.parse('2026-11-20T00:00:00+08:00'),
     now: () => NOW_MS,
     fetcher,
     spacingMs: 0,
@@ -2294,7 +2294,7 @@ test('#270 STRC 资金费以发生时的账户持仓判定，跨窗口、部分�
   const dir = makeTmpDir(), store = new ExternalArbStore(join(dir, EXTERNAL_ARB_DB_FILE));
   t.after(() => { store.close(); rmSync(dir, { recursive: true, force: true }); });
   const base = { strategy: 'apyx-onchain-arb', venue: 'binance', symbol: 'STRCUSDT', accountRef: 'asset:binance(um)',
-    credentialRev: 'rev1', walletHash: null } as const;
+    credentialRev: 'rev1', walletHash: null, strcVerified: true, positionSide: 'BOTH' } as const;
   const fill = (orderId: string, days: number, side: 'buy' | 'sell', qty: string) => ({
     ...base, orderId, tsMs: NOW_MS - days * DAY_MS, fillKey: orderId, qty, side, price: '100', realizedPnlUsd: 0,
     feeUsd: 0, feeAsset: 'USDT', txHash: null, sourceKind: 'fill' as const,
@@ -2312,6 +2312,7 @@ test('#270 STRC 资金费以发生时的账户持仓判定，跨窗口、部分�
     cursorBlock: 0, lastAttemptAt: NOW_MS, lastSuccessAt: NOW_MS, cooldownUntil: 0, status: 'ok' as const,
     truncated: false, recordCount: 4, errorSummary: null };
   store.upsertCursor(stream);
+  store.upsertCursor({ ...stream, streamKey: 'bn:um:funding:STRCUSDT', coveredFromMs: NOW_MS - 100 * DAY_MS });
   store.saveStrcZeroAnchor({ revision: 'rev1', scope: 'um', startedAt: NOW_MS - 60 * DAY_MS,
     completedAt: NOW_MS - 60 * DAY_MS + 200 });
   const sameTime = { ...funding, fundingKey: 'simultaneous', tsMs: NOW_MS - 45 * DAY_MS };
@@ -2350,7 +2351,7 @@ for (const newer of ['auto', 'manual'] as const) {
     const store = new ExternalArbStore(':memory:');
     t.after(() => store.close());
     const base = { strategy: 'apyx-onchain-arb', venue: 'binance', symbol: 'STRCUSDT', accountRef: 'asset:binance(um)',
-      credentialRev: 'active', walletHash: null } as const;
+      credentialRev: 'active', walletHash: null, strcVerified: true, positionSide: 'BOTH' } as const;
     const fill = (id: string, days: number, side: 'buy' | 'sell', qty: string) => ({
       ...base, orderId: id, tsMs: NOW_MS - days * DAY_MS, fillKey: id, qty, side, price: '100', realizedPnlUsd: 0,
       feeUsd: 0, feeAsset: 'USDT', txHash: null, sourceKind: 'fill' as const,
@@ -2378,6 +2379,7 @@ for (const newer of ['auto', 'manual'] as const) {
     store.upsertVenueFunding([funding]);
     store.upsertVenueFills([opening]);
     store.upsertCursor(stream);
+    store.upsertCursor({ ...stream, streamKey: 'bn:um:funding:STRCUSDT', coveredFromMs: NOW_MS - 365 * DAY_MS });
     pending(); // 仅见后来的单一来源，另一来源的期初余额未知。
     store.upsertVenueFills([fill('partial', 4, 'buy', '1')]);
     const sample = { scope: 'um' as const, revision: 'active', startedAt: NOW_MS - 100 * DAY_MS,
@@ -2416,6 +2418,232 @@ for (const newer of ['auto', 'manual'] as const) {
     assert.equal(report('7d').hedgeVenues[0]!.fundingCount, newer === 'auto' ? 0 : 1);
   });
 }
+
+const strcOpening = { id: 1, orderId: 1, symbol: 'STRCUSDT', side: 'SELL', positionSide: 'SHORT', qty: '3',
+  price: '90', realizedPnl: '0', commission: '1', commissionAsset: 'USDT', time: NOW_MS - 3 * DAY_MS };
+const strcCharge = { tranId: 2, symbol: 'STRCUSDT', incomeType: 'FUNDING_FEE', income: '8', asset: 'USDT', time: NOW_MS - DAY_MS };
+const strcStart = NOW_MS - 8 * DAY_MS;
+const strcTradeKey = 'bn:um:trades:STRCUSDT', strcFundingKey = 'bn:um:funding:STRCUSDT';
+
+function strcFixture(store: ExternalArbStore, revision = 'current') {
+  const calls: number[] = [];
+  const report = (...automated: string[]) => buildExternalArbReport({
+    store, storeError: null, range: '7d', nowMs: NOW_MS, inProgress: false, lastRunAt: NOW_MS, globalCooldownUntil: 0,
+    discoveredSources: [], activeBinanceRev: revision, dedupKeys: { ...EMPTY_DEDUP, binanceOrderIds: new Set(automated) },
+  }).report.apyxOnchainArb;
+  const sync = (fills: Array<Record<string, unknown>> = [strcOpening], charge: unknown = strcCharge,
+    snapshots = [{ revision, scope: 'um' as const, startedAt: NOW_MS - 6 * DAY_MS, completedAt: NOW_MS - 6 * DAY_MS + 1 }]) =>
+    syncBinanceExternalArb({
+      store, credential: { apiKey: 'synthetic', apiSecret: 'synthetic' }, credentialRev: revision, spacingMs: 0,
+      lookbackStartMs: strcStart, strategies: new Set(['apyx-onchain-arb']), now: () => NOW_MS,
+      readStrcZeroSnapshots: () => snapshots,
+      fetcher: async url => {
+        const u = new URL(String(url));
+        if (u.pathname.endsWith('/apiRestrictions')) return jsonResp({
+          enableReading: true, enableSpotAndMarginTrading: false, enableFutures: false,
+          enableWithdrawals: false, enableInternalTransfer: false, enableVanillaOptions: false,
+          enableMargin: false, permitsUniversalTransfer: false, enablePortfolioMarginTrading: false,
+        });
+        if (u.hostname === 'papi.binance.com') return jsonResp([]);
+        const from = Number(u.searchParams.get('startTime')), through = Number(u.searchParams.get('endTime'));
+        const inRange = (ms: number) => ms >= from && ms <= through;
+        if (u.pathname.endsWith('/userTrades')) {
+          calls.push(from);
+          return jsonResp(fills.filter(f => inRange(Number(f.time))));
+        }
+        if (!inRange(strcCharge.time) || charge === null) return jsonResp([]);
+        return charge instanceof Response ? charge : jsonResp([charge]);
+      },
+    });
+  return { report, sync, calls };
+}
+
+test('#270 资金费错标的、坏金额、非整数毫秒、跨窗、无效标的或缺页均不得按零结算', async () => {
+  for (const charge of [{ ...strcCharge, symbol: 'OTHER' }, { ...strcCharge, income: 'bad' },
+    { ...strcCharge, income: '0x8' }, { ...strcCharge, asset: 'BNB' }, { ...strcCharge, time: strcCharge.time + 0.5 },
+    { ...strcCharge, time: strcCharge.time - 1 }, jsonResp({ code: -1121 }, 400), jsonResp({}, 503)]) {
+    const store = new ExternalArbStore(':memory:');
+    try {
+      const { sync, report } = strcFixture(store);
+      await sync([strcOpening], charge);
+      assert.equal(store.getCursor(strcTradeKey)?.status, 'ok');
+      assert.equal(store.getCursor(strcFundingKey)?.status, 'error');
+      assert.equal(store.queryVenueFunding('apyx-onchain-arb', null, NOW_MS).length, 0);
+      const view = report(), leg = view.hedgeVenues[0]!;
+      assert.equal(leg.feesUsd, 1);
+      assert.equal(leg.fundingCount, null);
+      assert.equal(leg.fundingUsd, null);
+      assert.equal(leg.netPnlUsd, null);
+      assert.equal(view.summary.fundingUsd, null);
+      assert.equal(view.summary.netPnlUsd, null);
+      assert.match(leg.note ?? '', /待核/);
+      await sync();
+      assert.equal(report().summary.netPnlUsd, 7);
+    } finally { store.close(); }
+  }
+});
+
+test('#270 缺失资金费流水与已完整核验的空流水分别处理', async t => {
+  const source = new ExternalArbStore(':memory:'), store = new ExternalArbStore(':memory:');
+  t.after(() => { source.close(); store.close(); });
+  await strcFixture(source).sync([strcOpening], null);
+  const { report } = strcFixture(store);
+  store.upsertVenueFills(source.queryVenueFills('apyx-onchain-arb', null, NOW_MS));
+  store.upsertCursor(source.getCursor(strcTradeKey)!);
+  assert.equal(report().summary.fundingUsd, null);
+  assert.equal(report().summary.netPnlUsd, null);
+  const income = source.getCursor(strcFundingKey)!;
+  store.upsertCursor({ ...income, cursorMs: NOW_MS - 1 });
+  assert.equal(report().summary.netPnlUsd, null);
+  store.upsertCursor(income);
+  assert.equal(report().summary.fundingUsd, 0);
+  assert.equal(report().summary.netPnlUsd, -1);
+  store.upsertCursor({ ...source.getCursor(strcTradeKey)!, strcVerified: undefined });
+  assert.equal(report().summary.netPnlUsd, null, '旧成交游标仍待重新核验');
+});
+
+test('#270 双向仓按 LONG、SHORT 分开归属，同量手动多空不得互抵后归给自动仓', async t => {
+  const store = new ExternalArbStore(':memory:');
+  t.after(() => store.close());
+  const { report, sync } = strcFixture(store);
+  const long = { ...strcOpening, id: 2, orderId: 2, qty: '2', positionSide: 'LONG', side: 'BUY', time: NOW_MS - 2 * DAY_MS };
+  const short = { ...long, id: 3, orderId: 3, positionSide: 'SHORT', side: 'SELL', time: long.time + 1 };
+  await sync([strcOpening, long, short]);
+  assert.deepEqual(store.queryVenueFills('apyx-onchain-arb', null, NOW_MS).map(f => f.positionSide), ['SHORT', 'LONG', 'SHORT']);
+  const mixed = report('1'), leg = mixed.hedgeVenues[0]!;
+  assert.equal(leg.regularFillCount, 2);
+  assert.equal(leg.fundingCount, null);
+  assert.equal(mixed.summary.netPnlUsd, null);
+  assert.match(leg.note ?? '', /待核/);
+  assert.doesNotMatch(leg.note ?? '', /跳过/);
+  assert.equal(report('2', '3').summary.netPnlUsd, null, '两笔自动仓同样不得轧差后归给手动仓');
+  assert.equal(report().summary.netPnlUsd, 5, '全部手动时可以归属');
+});
+
+test('#270 无持仓方向或订单号的成交不能证明资金费归属，无号成交本身也不能归给手动仓', async () => {
+  for (const missing of [{ positionSide: null }, { orderId: null }]) {
+    const store = new ExternalArbStore(':memory:');
+    try {
+      const { report, sync } = strcFixture(store);
+      await sync([{ ...strcOpening, ...missing }]);
+      const view = report();
+      assert.equal(view.summary.netPnlUsd, null);
+      assert.equal(view.hedgeVenues[0]!.fundingUsd, null);
+      if ('orderId' in missing) {
+        assert.equal(view.hedgeVenues[0]!.regularFillCount, null);
+        assert.equal(view.hedgeVenues[0]!.feesUsd, null);
+      }
+    } finally { store.close(); }
+  }
+});
+
+test('#270 旧 ok 游标和续页不能替代严格复核，升级重读曾被跳过的手动开仓', async t => {
+  const store = new ExternalArbStore(':memory:');
+  t.after(() => store.close());
+  const { report, calls, sync } = strcFixture(store);
+  await sync();
+  const legacyTrade = { ...store.getCursor(strcTradeKey)!, strcVerified: undefined };
+  const legacyFunding = { ...store.getCursor(strcFundingKey)!, strcVerified: undefined };
+  for (const old of [legacyTrade, legacyFunding]) {
+    store.upsertCursor(old);
+    assert.equal(store.getCursor(old.streamKey)?.status, 'partial');
+    assert.equal(store.getCursor(old.streamKey)?.coveredFromMs, 0);
+  }
+  assert.equal(report().summary.netPnlUsd, null);
+  const manual = { ...strcOpening, id: 4, orderId: 4, qty: '1', time: NOW_MS - 4 * DAY_MS };
+  calls.length = 0;
+  store.saveHistoryResume(strcTradeKey, { fromMs: strcStart, untilMs: NOW_MS, frontier: manual.time + 1, page: 'old' });
+  await sync([{ ...manual, side: undefined }, strcOpening]);
+  assert.equal(store.historyResume(strcTradeKey), undefined);
+  assert.equal(calls[0], strcStart);
+  assert.equal(store.getCursor(strcTradeKey)?.status, 'error');
+  assert.equal(report('1').hedgeVenues[0]!.fundingCount, null);
+  await sync([manual, strcOpening]);
+  assert.equal(store.getCursor(strcTradeKey)?.status, 'ok');
+  assert.equal(report('1').summary.netPnlUsd, null, '复核后两者均有仓');
+  assert.equal(report().summary.netPnlUsd, 6);
+  const cached = store.queryVenueFunding('apyx-onchain-arb', null, NOW_MS)[0]!;
+  store.upsertVenueFunding([{ ...cached, strcVerified: undefined }]);
+  assert.equal(report().summary.netPnlUsd, null, '不能让新游标担保旧版曾误贴标的的资金费');
+});
+
+test('#270 保存零仓锚失败时保留失败状态且继续同步成交和资金费，补锚后恢复', async t => {
+  const store = new ExternalArbStore(':memory:');
+  t.after(() => store.close());
+  const { sync, report } = strcFixture(store);
+  const save = store.saveStrcZeroAnchor;
+  store.saveStrcZeroAnchor = () => { throw new Error('fixture disk failure'); };
+  await sync();
+  const anchor = store.getCursor('bn:strc:zero-anchors');
+  assert.equal(anchor?.status, 'error');
+  assert.doesNotMatch(anchor?.errorSummary ?? '', /fixture/);
+  assert.equal(store.getCursor(strcTradeKey)?.status, 'ok');
+  assert.equal(store.getCursor(strcFundingKey)?.status, 'ok');
+  assert.equal(store.queryVenueFunding('apyx-onchain-arb', null, NOW_MS).length, 1);
+  assert.equal(report().summary.netPnlUsd, null);
+  store.saveStrcZeroAnchor = save;
+  await sync();
+  assert.equal(store.getCursor('bn:strc:zero-anchors')?.status, 'ok');
+  assert.equal(report().summary.netPnlUsd, 7);
+});
+
+test('#270 重启保留同修订连续授权内的空仓锚，拒权后未同步和重新采样均不得复用', async t => {
+  const root = makeTmpDir(), from = join(root, 'ledger.sqlite'), dataDir = join(root, 'data');
+  const file = join(dataDir, ASSET_DB_FILE), path = join(dataDir, EXTERNAL_ARB_DB_FILE);
+  let clock = NOW_MS - 6 * DAY_MS;
+  writeWorkbenchLedger(from, { now: clock });
+  importLedger({ from, owner: OWNER, dataDir, now: () => clock });
+  writeFileSync(join(dataDir, CREDENTIAL_KEY_FILE), '1'.repeat(64), { mode: 0o600, flag: 'wx' });
+  const db = new DatabaseSync(file);
+  try { db.prepare("UPDATE settings SET value = '[]' WHERE key = 'aster-accounts'").run(); }
+  finally { db.close(); }
+  const open = () => createAssetStore(file, {
+    now: () => clock, fetch: async () => { throw new Error('no network'); },
+    sources: {
+      syncBinance: async () => ({ total: 0, details: [], updatedAt: new Date(clock).toISOString() }),
+      quotes: async () => ({}),
+      yuanQuote: async () => ({ rate: 7, status: { source: 'Frankfurter', fetchedAt: new Date(clock).toISOString(), rateDate: null, error: null } }),
+    },
+    positions: { cycle: null, permission: async () => {},
+      read: async (_, scope) => scope === 'um' && clock >= NOW_MS ? [position('STRCUSDT', 'short', '3', 'STRC')] : [] },
+  });
+  let asset = open();
+  t.after(() => { asset.close(); rmSync(root, { recursive: true, force: true }); });
+  const source = async () => (await asset.readExternalArbSources!()).binance!;
+  const sample = () => asset.positions({ exchange: 'binance', wait: true });
+  const read = async () => {
+    const coord = createExternalArbCoordinator({
+      dataDir, readAssetSources: () => asset.readExternalArbSources!(), readAutomatedDedupKeys: () => EMPTY_DEDUP,
+      now: () => clock, fetcher: async () => { throw new Error('no network'); },
+    });
+    try { return (await coord.readReport('7d')).report.apyxOnchainArb.summary; }
+    finally { await coord.drainClose(); }
+  };
+  await asset.connect({ exchange: 'binance', apiKey: 'synthetic', apiSecret: 'synthetic' });
+  await sample();
+  const bn = await source(), anchor = bn.readStrcZeroSnapshots!().find(s => s.scope === 'um')!;
+  assert.equal(anchor.startedAt, clock);
+  const seed = new ExternalArbStore(path);
+  try {
+    seed.saveStrcZeroAnchor(anchor);
+    await strcFixture(seed, bn.revision).sync([strcOpening], strcCharge, []);
+  } finally { seed.close(); }
+  clock = NOW_MS;
+  await sample();
+  assert.equal(bn.readStrcZeroSnapshots!().some(s => s.scope === 'um'), false, '最新持仓非零');
+  assert.equal((await read()).netPnlUsd, 7);
+  asset.close(); asset = open();
+  assert.equal((await read()).netPnlUsd, 7, '未拒权重开，新快照不能抹去历史空仓');
+  (await source()).deny!(new PositionsPermissionError('fixture denial'));
+  asset.close(); asset = open();
+  const denied = await read();
+  assert.equal(denied.netPnlUsd, null);
+  assert.equal(denied.fundingUsd, null);
+  clock += 60_000;
+  await sample();
+  assert.equal((await source()).readStrcAuthorization!().um, clock);
+  assert.equal((await read()).netPnlUsd, null, '新授权下的带仓采样不证明上代的空仓');
+});
 
 test('#271 首次整批同步保留 NFT 持有期间的无仓号变动，过滤无关转账', async t => {
   const { uniV4PosManager: v4, uniV3PosManager: v3, pancakeV3PosManager: pancake, uniV4PoolManager: pool,

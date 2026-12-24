@@ -44,7 +44,7 @@ import type { BitgetDepositSource } from '../chain-arb/bitget-deposit-proof.ts';
 import { createBinanceDepositSource } from './binance-deposit-proof.ts';
 import type { BinanceDepositSource } from '../chain-arb/binance-deposit-proof.ts';
 import { historyGeneration } from './history-cache.ts';
-import { readStrcZeroSnapshots, type BinanceStrcZeroSnapshot } from './position-snapshots.ts';
+import { readStrcAuthorization, readStrcZeroSnapshots, type BinanceStrcZeroSnapshot } from './position-snapshots.ts';
 import { PositionsPermissionError } from './positions-values.ts';
 import type { GateDepositSource } from '../chain-arb/gate-deposit-proof.ts';
 import { createFillsService, type FillsServiceOptions } from './fills-service.ts';
@@ -126,6 +126,7 @@ interface ExternalArbBinanceSource {
   deniedAt?: () => number;
   deny?: (error?: unknown) => void;
   readStrcZeroSnapshots?: () => readonly BinanceStrcZeroSnapshot[];
+  readStrcAuthorization?: () => Partial<Record<'um' | 'pm-um', number>>;
 }
 export interface AssetStore extends OkxDirectorySource, GateDepositSource, BinanceDepositSource, BitgetDepositSource {
   state(): Promise<AssetState>;
@@ -834,6 +835,12 @@ export function createAssetStore(file: string, { now = Date.now, fetch: fetcher 
             deniedAt: () => (isCurrentRevision()
               ? historyGeneration(liveDb, 'binance', revision, now).deniedAt
               : Number.MAX_SAFE_INTEGER),
+            readStrcAuthorization: () => {
+              if (!isCurrentRevision()) return {};
+              const generation = historyGeneration(liveDb, 'binance', revision, now);
+              const starts = readStrcAuthorization(dbRef, revision, generation.deniedAt, now());
+              return generation.current() ? starts : {};
+            },
             readStrcZeroSnapshots: () => {
               if (!isCurrentRevision()) return [];
               try {

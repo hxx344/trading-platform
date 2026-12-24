@@ -2,7 +2,7 @@
 
 ## 策略账本与资金效率（2026-12-24，R3）
 
-近 7/30/90 天统一按北京时间日界，分离实盘、模拟及待核数据。STRC 归属要求有可信期初及连续成交。复用成交、资金费、账户归属与本金证据展示策略损益、资金占用及收益效率，缺费、缺价、期初不明或共享仓无法区分时标明缺口，禁止把未知补零排名。复用 src/asset/{position-snapshots,store}.ts 的同修订完整账户快照，隔离库仅追加 binance_strc_zero_anchors，采样期间有成交或撤权时不采用。不增加外部请求，旧程序忽略新表。涉及 src/service/analytics、src/service/domain-assembly.ts、src/crossex、src/exdiv-arb/bitget-koru、src/legs、src/oil、web/src/analytics、web/src/dual-leg 及导出与离线测试。报表不发单。CrossEx 原成交 JSON 在同一次写入附加绑定代次，读执行记录时剥离该字段。旧记录只接收能核对当前任务的成交，保留既有裁剪，已裁剪、代次不明和缺期初必须标缺口。四腿逐笔只读复用独立库。
+近 7/30/90 天统一按北京时间日界，分离实盘、模拟及待核数据。STRC 归属要求有可信期初及连续成交。复用成交、资金费、账户归属与本金证据展示策略损益、资金占用及收益效率，缺费、缺价、期初不明或共享仓无法区分时标明缺口，禁止把未知补零排名。复用 src/asset/{position-snapshots,store}.ts 的同修订完整账户快照，资产仓位表以可空时间列记录权限连续起点。隔离库追加 binance_strc_zero_anchors、sync_cursors 的独立核验区间、venue_fills 的 position_side 及 venue_funding 的 strc_verified，采样期间有成交或撤权时不采用。不增加外部请求，旧程序忽略新表。涉及 src/service/analytics、src/service/domain-assembly.ts、src/crossex、src/exdiv-arb/bitget-koru、src/legs、src/oil、web/src/analytics、web/src/dual-leg 及导出与离线测试。报表不发单。CrossEx 原成交 JSON 在同一次写入附加绑定代次，读执行记录时剥离该字段。旧记录只接收能核对当前任务的成交，保留既有裁剪，已裁剪、代次不明和缺期初必须标缺口。四腿逐笔只读复用独立库。DEX 短线绩效与执行质量通过现有进程间只读接口传递起止时间，超出本地留存时标出实际覆盖，不改变策略执行。
 
 基线与回退为 v0.379.1。先停增仓、按原号核清在途与残腿并备份再回退。旧版不具备本节保护，须独立核对四腿与旧账。无服务器部署、实盘验收或账户迁移。
 

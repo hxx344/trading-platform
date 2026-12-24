@@ -234,7 +234,18 @@ export class ExternalArbStore {
         from_ms INTEGER NOT NULL, until_ms INTEGER NOT NULL, frontier INTEGER NOT NULL, page TEXT NOT NULL,
         boundary_keys TEXT NOT NULL
       )`);
-      // 只追加历史证据，不改已有表。完整的同账户 STRC 空仓样本才有记录，旧库不得凭覆盖时间补造。
+      // v1 仅追加列。旧程序仍可按原列写入，但不能凭旧游标复用未按新规范核验的 STRC 流水。
+      for (const [table, columns] of [
+        ['sync_cursors', ['strc_checked_from_ms INTEGER', 'strc_checked_until_ms INTEGER']],
+        ['venue_fills', ['position_side TEXT']],
+        ['venue_funding', ['strc_verified INTEGER']],
+      ] as const) {
+        const existing = new Set(db.prepare(`PRAGMA table_info(${table})`).all().map(c => c.name));
+        for (const column of columns) {
+          if (!existing.has(column.split(' ')[0])) db.exec(`ALTER TABLE ${table} ADD COLUMN ${column}`);
+        }
+      }
+      // 完整的同账户 STRC 空仓样本才有记录，旧库不得凭覆盖时间补造。
       db.exec(`CREATE TABLE IF NOT EXISTS binance_strc_zero_anchors (
         credential_rev TEXT NOT NULL, account_ref TEXT NOT NULL,
         started_at INTEGER NOT NULL CHECK(started_at > 0),
@@ -425,22 +436,27 @@ export class ExternalArbStore {
   }
 
   private mapCursor(row: Record<string, unknown>): SyncCursorRecord {
+    const strc = /^bn:(um|pm-um):(trades|funding):STRCUSDT$/.test(String(row.stream_key));
+    const verified = strc && Number(row.covered_from_ms) > 0 && Number(row.cursor_ms) >= Number(row.covered_from_ms)
+      && row.strc_checked_from_ms === row.covered_from_ms && row.strc_checked_until_ms === row.cursor_ms;
+    const legacy = strc && !verified && row.status === 'ok';
     return {
       streamKey: String(row.stream_key),
       strategy: String(row.strategy) as ExternalArbStrategy | 'shared',
       venue: String(row.venue),
       accountRef: String(row.account_ref),
       walletHash: row.wallet_hash === null || row.wallet_hash === undefined ? null : String(row.wallet_hash),
-      cursorMs: Number(row.cursor_ms ?? 0),
-      coveredFromMs: Number(row.covered_from_ms ?? 0),
+      cursorMs: legacy ? 0 : Number(row.cursor_ms ?? 0),
+      coveredFromMs: legacy ? 0 : Number(row.covered_from_ms ?? 0),
+      ...(strc ? { strcVerified: verified } : {}),
       cursorBlock: Number(row.cursor_block ?? 0),
       lastAttemptAt: Number(row.last_attempt_at ?? 0),
-      lastSuccessAt: row.last_success_at === null || row.last_success_at === undefined ? null : Number(row.last_success_at),
+      lastSuccessAt: legacy || row.last_success_at === null || row.last_success_at === undefined ? null : Number(row.last_success_at),
       cooldownUntil: Number(row.cooldown_until ?? 0),
-      status: String(row.status ?? 'idle') as SyncStreamStatus,
+      status: legacy ? 'partial' : String(row.status ?? 'idle') as SyncStreamStatus,
       truncated: Number(row.truncated ?? 0) !== 0,
       recordCount: Number(row.record_count ?? 0),
-      errorSummary: row.error_summary === null || row.error_summary === undefined ? null : String(row.error_summary),
+      errorSummary: legacy ? 'STRC 历史流水待重新核验' : row.error_summary === null || row.error_summary === undefined ? null : String(row.error_summary),
       credentialRev: row.credential_rev === null || row.credential_rev === undefined ? null : String(row.credential_rev),
     };
   }
@@ -450,8 +466,8 @@ export class ExternalArbStore {
       INSERT INTO sync_cursors(
         stream_key, strategy, venue, account_ref, wallet_hash, cursor_ms, covered_from_ms, cursor_block,
         last_attempt_at, last_success_at, cooldown_until, status, truncated, record_count,
-        error_summary, credential_rev
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        error_summary, credential_rev, strc_checked_from_ms, strc_checked_until_ms
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       ON CONFLICT(stream_key) DO UPDATE SET
         strategy = excluded.strategy,
         venue = excluded.venue,
@@ -467,7 +483,9 @@ export class ExternalArbStore {
         truncated = excluded.truncated,
         record_count = excluded.record_count,
         error_summary = excluded.error_summary,
-        credential_rev = excluded.credential_rev
+        credential_rev = excluded.credential_rev,
+        strc_checked_from_ms = excluded.strc_checked_from_ms,
+        strc_checked_until_ms = excluded.strc_checked_until_ms
     `).run(
       cursor.streamKey,
       cursor.strategy,
@@ -485,6 +503,8 @@ export class ExternalArbStore {
       cursor.recordCount,
       cursor.errorSummary ? sanitizeNote(cursor.errorSummary, 160) : null,
       cursor.credentialRev ?? null,
+      cursor.strcVerified ? cursor.coveredFromMs ?? null : null,
+      cursor.strcVerified ? cursor.cursorMs : null,
     );
   }
 
@@ -493,13 +513,15 @@ export class ExternalArbStore {
     const stmt = this.db.prepare(`
       INSERT INTO venue_fills(
         fill_key, strategy, venue, account_ref, wallet_hash, symbol, side, qty, price,
-        realized_pnl_usd, fee_usd, fee_asset, order_id, tx_hash, source_kind, ts_ms, credential_rev
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        realized_pnl_usd, fee_usd, fee_asset, order_id, tx_hash, source_kind, ts_ms, credential_rev, position_side
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       ON CONFLICT(fill_key) DO UPDATE SET
         realized_pnl_usd = COALESCE(excluded.realized_pnl_usd, venue_fills.realized_pnl_usd),
         fee_usd = COALESCE(excluded.fee_usd, venue_fills.fee_usd),
         fee_asset = COALESCE(excluded.fee_asset, venue_fills.fee_asset),
-        order_id = COALESCE(excluded.order_id, venue_fills.order_id),
+        order_id = CASE WHEN excluded.venue = 'binance' AND excluded.symbol = 'STRCUSDT' THEN excluded.order_id
+          ELSE COALESCE(excluded.order_id, venue_fills.order_id) END,
+        position_side = excluded.position_side,
         tx_hash = COALESCE(excluded.tx_hash, venue_fills.tx_hash),
         source_kind = CASE
           WHEN venue_fills.source_kind = excluded.source_kind THEN venue_fills.source_kind
@@ -535,6 +557,7 @@ export class ExternalArbStore {
           r.sourceKind,
           r.tsMs,
           r.credentialRev,
+          r.positionSide ?? null,
         );
         if (!result.changes) throw new Error('rh_fill_conflict');
       }
@@ -550,10 +573,11 @@ export class ExternalArbStore {
     if (rows.length === 0) return 0;
     const stmt = this.db.prepare(`
       INSERT INTO venue_funding(
-        funding_key, strategy, venue, account_ref, wallet_hash, symbol, amount_usd, asset, ts_ms, credential_rev
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        funding_key, strategy, venue, account_ref, wallet_hash, symbol, amount_usd, asset, ts_ms, credential_rev, strc_verified
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       ON CONFLICT(funding_key) DO UPDATE SET
         amount_usd = COALESCE(excluded.amount_usd, venue_funding.amount_usd),
+        strc_verified = excluded.strc_verified,
         credential_rev = COALESCE(excluded.credential_rev, venue_funding.credential_rev)
       WHERE excluded.venue != 'rh-lighter' OR (
         venue_funding.venue = excluded.venue AND venue_funding.wallet_hash = excluded.wallet_hash
@@ -575,6 +599,7 @@ export class ExternalArbStore {
           r.asset,
           r.tsMs,
           r.credentialRev,
+          r.strcVerified ? 1 : null,
         );
         if (!result.changes) throw new Error('rh_funding_conflict');
       }
@@ -829,6 +854,8 @@ export class ExternalArbStore {
       walletHash: r.wallet_hash === null ? null : String(r.wallet_hash),
       symbol: String(r.symbol),
       side: String(r.side) === 'buy' ? 'buy' : 'sell',
+      positionSide: r.position_side === 'LONG' || r.position_side === 'SHORT' || r.position_side === 'BOTH'
+        ? r.position_side : null,
       qty: String(r.qty),
       price: String(r.price),
       realizedPnlUsd: r.realized_pnl_usd === null ? null : Number(r.realized_pnl_usd),
@@ -862,6 +889,7 @@ export class ExternalArbStore {
       : this.db.prepare(sql).all(strategy, windowStartMs, windowEndMs)) as Array<Record<string, unknown>>;
     return rows.map(r => ({
       fundingKey: String(r.funding_key),
+      strcVerified: r.strc_verified === 1,
       zeroStartMs: r.zero_start === null ? null : Number(r.zero_start),
       strategy: String(r.strategy) as ExternalArbStrategy,
       venue: String(r.venue) as VenueFundingRow['venue'],

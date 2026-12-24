@@ -541,7 +541,7 @@ test('拒权清理失败后重开账本，币安期权须重新采样才能用�
   let revision: string;
   try {
     revision = revisionOf(seed.prepare("SELECT encrypted FROM connections WHERE exchange='binance'").get<{ encrypted: string }>()!.encrypted);
-    seed.prepare('INSERT INTO asset_position_snapshots VALUES (?,?,?,?,?,?)').bind('binance', 'options', revision, NOW, NOW, JSON.stringify([old])).run();
+    seed.prepare('INSERT INTO asset_position_snapshots(account,scope,revision,started_at,completed_at,data) VALUES (?,?,?,?,?,?)').bind('binance', 'options', revision, NOW, NOW, JSON.stringify([old])).run();
   } finally { seed.close(); }
 
   const revoked = openAssetDb(w.file, { readOnly: true });
@@ -599,6 +599,28 @@ test('成交：读取写入 fill_cache；换密钥后旧成交作废，断开连
   assert.deepEqual(w.fillRows().filter(row => row.account === 'binance'), [], '断开连接在同一事务里清掉缓存');
   const gone = fillScope(await w.store.fills('oil'));
   assert.equal(gone.status, 'unconfigured');
+});
+
+test('#270 旧持仓表升级保留原列读写，缺少授权起点的旧快照不得直接补证', async t => {
+  const w = world(t, { positions: { cycle: null, read: async () => [] } });
+  const raw = new DatabaseSync(w.file);
+  try {
+    raw.exec('ALTER TABLE asset_position_snapshots DROP COLUMN authorization_started_at');
+    raw.prepare('INSERT INTO asset_position_snapshots VALUES (?,?,?,?,?,?)').run('binance', 'um', 'old', NOW, NOW, '[]');
+  } finally { raw.close(); }
+  assert.equal(w.positionRows()[0]?.started_at, NOW);
+  const upgraded = openAssetDb(w.file, { mode: 'service' });
+  try {
+    assert.equal(upgraded.prepare('SELECT authorization_started_at AS at FROM asset_position_snapshots')
+      .get<{ at: number | null }>()!.at, null);
+    upgraded.prepare(`INSERT INTO asset_position_snapshots(account,scope,revision,started_at,completed_at,data)
+      VALUES (?,?,?,?,?,?)`).bind('binance', 'pm-um', 'old', NOW, NOW, '[]').run();
+  } finally { upgraded.close(); }
+  assert.equal(w.positionRows().length, 2);
+  await w.store.connect({ exchange: 'binance', apiKey: KEY, apiSecret: SECRET });
+  await w.store.positions({ exchange: 'binance', wait: true });
+  const binance = (await w.store.readExternalArbSources!()).binance!;
+  assert.deepEqual(binance.readStrcAuthorization!(), { 'pm-um': NOW, um: NOW });
 });
 
 test('A-5 之前导入的库没有 fill_cache：服务打开时补表，成交照常读取；重新导入时清空', async t => {

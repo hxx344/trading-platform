@@ -61,7 +61,7 @@ export interface ExternalArbCoordinator {
   beginStop(): void;
   isAvailable(): boolean;
   isRunning(): boolean;
-  readReport(range: ExternalArbRange): Promise<{
+  readReport(range: ExternalArbRange, asOf?: number): Promise<{
     report: ExternalArbReport;
     antRow: StrategyAttributionRow;
     apyxOnchainRow: StrategyAttributionRow;
@@ -444,7 +444,7 @@ export function createExternalArbCoordinator(opts: ExternalArbCoordinatorOptions
     isAvailable: () => !closed && store !== null,
     isRunning: () => inFlight !== null,
 
-    async readReport(range: ExternalArbRange) {
+    async readReport(range: ExternalArbRange, asOf = now()) {
       const dedupKeys = readDedupKeys();
       const { sources: assetSources, ok } = await readAssetSourcesSafe();
       const discoveredSources = buildDiscoveredViews(assetSources, dedupKeys.walletAddresses);
@@ -464,11 +464,16 @@ export function createExternalArbCoordinator(opts: ExternalArbCoordinatorOptions
       const denied = bn?.deniedAt?.() ?? 0;
       const binanceDenied = denied > 0 && (permission?.credentialRev !== bn?.revision
         || (permission?.cursorMs ?? 0) <= denied);
+      let strcAuthorization: Partial<Record<'um' | 'pm-um', number>> | undefined;
+      if (bn?.readStrcAuthorization) {
+        try { strcAuthorization = bn.readStrcAuthorization(); } catch { strcAuthorization = {}; }
+      }
       const result = buildExternalArbReport({
         store: closed ? null : store,
         storeError,
         range,
-        nowMs: now(),
+        nowMs: asOf,
+        strcAuthorization,
         inProgress: inFlight !== null,
         lastRunAt,
         globalCooldownUntil,

@@ -28,6 +28,7 @@ import type {
   OnchainProtocol,
   OnchainProtocolBreakdown,
   OnchainTxRow,
+  SyncCursorRecord,
   VenueFillRow,
   VenueFundingRow,
   WatchWalletView,
@@ -96,6 +97,15 @@ interface VenueAgg {
 }
 
 type FundingOwner = 'automatic' | 'manual' | 'unknown';
+type StrcBalances = Map<NonNullable<VenueFillRow['positionSide']>, InstanceType<typeof TokenAmount>>;
+
+function coversStrc(stream: SyncCursorRecord | undefined, account: string, revision: string | null | undefined,
+  from: number, through: number): boolean {
+  return Boolean(revision && stream?.strcVerified && stream.venue === 'binance' && stream.accountRef === account
+    && stream.strategy === 'apyx-onchain-arb' && stream.credentialRev === revision && stream.status === 'ok'
+    && !stream.truncated && stream.lastSuccessAt !== null && stream.cursorMs >= through
+    && stream.coveredFromMs && stream.coveredFromMs > 0 && stream.coveredFromMs <= from);
+}
 
 // 同一凭据、账户与标的的两组流水均按时间升序。切换展示窗口不改变零仓起点，也不反推较早的持仓。
 function strcFundingOwners(fills: VenueFillRow[], fundings: Array<VenueFundingRow & { zeroStartMs: number | null }>,
@@ -104,7 +114,7 @@ function strcFundingOwners(fills: VenueFillRow[], fundings: Array<VenueFundingRo
   const scope = (row: VenueFillRow | VenueFundingRow) => JSON.stringify([row.credentialRev, row.accountRef, row.symbol]);
   const accounts = new Map<string, {
     trades: VenueFillRow[]; cursor: number;
-    balance?: { start: number; incomplete: boolean; automatic: InstanceType<typeof TokenAmount>; manual: InstanceType<typeof TokenAmount> };
+    balance?: { start: number; incomplete: boolean; automatic: StrcBalances; manual: StrcBalances };
   }>();
   for (const fill of fills) {
     if (fill.venue !== 'binance') continue;
@@ -121,25 +131,30 @@ function strcFundingOwners(fills: VenueFillRow[], fundings: Array<VenueFundingRo
     const start = funding.zeroStartMs;
     const account = accounts.get(scope(funding));
     owners.set(funding.fundingKey, 'unknown');
-    if (!account || !funding.credentialRev || !start || keys.missingOrderEvidence || !historyComplete(funding, start)) continue;
+    if (!account || !funding.strcVerified || !funding.credentialRev || !start || funding.amountUsd === null
+        || keys.missingOrderEvidence || !historyComplete(funding, start)) continue;
     if (account.balance?.start !== start) {
-      account.balance = { start, incomplete: false, automatic: new TokenAmount(0), manual: new TokenAmount(0) };
+      account.balance = { start, incomplete: false, automatic: new Map(), manual: new Map() };
     }
     const held = account.balance;
     while (account.cursor < account.trades.length && account.trades[account.cursor]!.tsMs <= funding.tsMs) {
       const fill = account.trades[account.cursor++]!;
       if (fill.tsMs < start) continue;
-      if (!fill.orderId || !/^\d+(?:\.\d+)?$/.test(fill.qty) || new TokenAmount(fill.qty).isZero()) {
+      if (!fill.orderId || !fill.positionSide || !/^\d+(?:\.\d+)?$/.test(fill.qty) || new TokenAmount(fill.qty).isZero()) {
         held.incomplete = true;
         continue;
       }
-      const owner = keys.binanceOrderIds.has(fill.orderId) ? 'automatic' : 'manual';
-      held[owner] = fill.side === 'sell' ? held[owner].minus(fill.qty) : held[owner].plus(fill.qty);
+      // 双向持仓的 LONG 与 SHORT 各自开平，等量不能互抵；单向 BOTH 独立处理。
+      const positions = keys.binanceOrderIds.has(fill.orderId) ? held.automatic : held.manual;
+      const amount = positions.get(fill.positionSide) ?? new TokenAmount(0);
+      const next = fill.side === 'sell' ? amount.minus(fill.qty) : amount.plus(fill.qty);
+      if (next.isZero()) positions.delete(fill.positionSide);
+      else positions.set(fill.positionSide, next);
     }
     // 同一毫秒内的成交与扣费无法排序，自动与手动两种归属都须待核。
     if (held.incomplete || account.trades[account.cursor - 1]?.tsMs === funding.tsMs) continue;
-    if (!held.automatic.isZero() && held.manual.isZero()) owners.set(funding.fundingKey, 'automatic');
-    else if (held.automatic.isZero() && !held.manual.isZero()) owners.set(funding.fundingKey, 'manual');
+    if (held.automatic.size && !held.manual.size) owners.set(funding.fundingKey, 'automatic');
+    else if (!held.automatic.size && held.manual.size) owners.set(funding.fundingKey, 'manual');
   }
   return owners;
 }
@@ -150,6 +165,7 @@ function aggregateVenueLegs(
   dedupKeys: ExternalArbDedupKeys | undefined,
   rhGaps = new Map<string, Set<typeof RH_HISTORY[number]>>(),
   fundingOwners?: ReadonlyMap<string, FundingOwner>,
+  strcFundingGap = false,
 ): VenueAgg {
   interface Bucket {
     venue: string;
@@ -164,6 +180,7 @@ function aggregateVenueLegs(
     grossSum: number;
     grossKnown: boolean;
     hasFills: boolean;
+    disputedFills: boolean;
     feeSum: number;
     feeKnown: boolean;
     fundingSum: number;
@@ -189,6 +206,7 @@ function aggregateVenueLegs(
         grossSum: 0,
         grossKnown: true,
         hasFills: false,
+        disputedFills: false,
         feeSum: 0,
         feeKnown: true,
         fundingSum: 0,
@@ -211,7 +229,10 @@ function aggregateVenueLegs(
     }
     const b = getBucket(fill.venue, fill.symbol);
     b.hasFills = true;
-    if (fill.venue === 'binance' && dedupKeys?.missingOrderEvidence) continue;
+    if (fill.venue === 'binance' && dedupKeys && (!fill.orderId || dedupKeys.missingOrderEvidence)) {
+      b.disputedFills = true;
+      continue;
+    }
     if (fill.sourceKind === 'twap_slice') {
       b.twapFillCount += 1;
     } else {
@@ -254,6 +275,7 @@ function aggregateVenueLegs(
     }
   }
 
+  if (strcFundingGap) getBucket('binance', 'STRCUSDT').fundingKnown = false;
   // 快照只能证明有这条腿。缺少逐笔历史时保留明细行，不能据此生成零成交或零盈亏。
   for (const symbol of rhGaps.keys()) getBucket('rh-lighter', symbol);
   const venues: ExternalArbVenueBreakdown[] = [];
@@ -271,7 +293,7 @@ function aggregateVenueLegs(
   for (const b of buckets.values()) {
     const active = b.hasFills || b.hasFunding;
     const gaps = b.venue === 'rh-lighter' ? rhGaps.get(b.symbol) : undefined;
-    const disputedFills = b.venue === 'binance' && b.hasFills && dedupKeys?.missingOrderEvidence;
+    const disputedFills = b.disputedFills;
     const missingFills = disputedFills || (!b.hasFills && gaps?.has('trades'));
     const uncertainOwner = b.venue === 'binance' && fundingOwners && !b.fundingKnown;
     const missingFunding = uncertainOwner || (!b.hasFunding && gaps?.has('positionFunding') === true);
@@ -296,11 +318,11 @@ function aggregateVenueLegs(
     const notes: string[] = [];
     if (b.twapFillCount > 0) notes.push(`含 ${b.twapFillCount} 笔 TWAP 切片`);
     if (b.excludedAutomatedFillCount > 0) notes.push(`已剔除 ${b.excludedAutomatedFillCount} 笔平台自动化对冲单`);
-    if (disputedFills) notes.push('执行库订单记录不完整，成交归属与净额待核');
+    if (disputedFills) notes.push('缺少成交订单号或执行库订单记录，成交归属与净额待核');
     if (b.excludedAutomatedFundingCount > 0) {
       notes.push(`共用账户仅有自动化对冲单，已跳过 ${b.excludedAutomatedFundingCount} 笔资金费`);
     }
-    if (uncertainOwner) notes.push('资金费时点的持仓归属或金额无法核实，净额待核');
+    if (uncertainOwner) notes.push(strcFundingGap ? '资金费流水未完整核验，净额待核' : '资金费时点的持仓归属或金额无法核实，净额待核');
     if (b.venue === 'rh-lighter') {
       if (gaps?.size) {
         const fields = [gaps.has('trades') && '成交', gaps.has('positionFunding') && '资金费'].filter(Boolean);
@@ -1076,6 +1098,7 @@ export interface BuildExternalArbReportInput {
     lighter: ReadonlySet<string>;
   };
   activeBinanceRev?: string | null;
+  strcAuthorization?: Partial<Record<'um' | 'pm-um', number>>;
   binanceDenied?: boolean;
   discoveryFailed?: boolean;
 }
@@ -1223,7 +1246,7 @@ export function buildExternalArbReport(input: BuildExternalArbReportInput): {
     }
     return isVenueWalletActive(s.venue, s.walletHash);
   });
-  const publicStreams = activeStreams.map(({ credentialRev: _rev, ...rest }) => {
+  const publicStreams = activeStreams.map(({ credentialRev: _rev, strcVerified: _verified, ...rest }) => {
     if (rest.venue === 'rh-lighter' && rest.strategy === 'ant-arb' && rest.status !== 'ok') {
       const resume = input.store?.historyResume(rest.streamKey);
       if (resume?.page) return { ...rest, rhBackfillFrontierMs: resume.frontier };
@@ -1420,20 +1443,32 @@ export function buildExternalArbReport(input: BuildExternalArbReportInput): {
 
   const strcFills = strcHistory.filter(f => windowStartMs === null || f.tsMs >= windowStartMs);
   const owners = strcFundingOwners(strcHistory, strcFundings, input.dedupKeys, (row, start) => {
-    const product = /^asset:binance\((um|pm-um)\)$/.exec(row.accountRef)?.[1];
-    const stream = product && streams.get(`bn:${product}:trades:${row.symbol}`);
-    // 已记录的截断、缺页或凭据切换不能用其他产品的流水补齐。
-    if (!stream || !stream.coveredFromMs) return false;
-    return stream.venue === 'binance' && stream.accountRef === row.accountRef && stream.strategy === row.strategy
-      && stream.credentialRev === row.credentialRev && stream.status === 'ok' && !stream.truncated
-      && stream.lastSuccessAt !== null && stream.cursorMs >= row.tsMs
-      && stream.coveredFromMs > 0 && stream.coveredFromMs <= start;
+    const product = row.accountRef === 'asset:binance(um)' ? 'um' : row.accountRef === 'asset:binance(pm-um)' ? 'pm-um' : null;
+    if (!product || (input.strcAuthorization && (input.strcAuthorization[product] ?? Infinity) > start)) return false;
+    return coversStrc(streams.get(`bn:${product}:trades:${row.symbol}`), row.accountRef, row.credentialRev, start, row.tsMs)
+      && coversStrc(streams.get(`bn:${product}:funding:${row.symbol}`), row.accountRef, row.credentialRev, row.tsMs, row.tsMs);
   });
-  const disputedFunding = [...owners.values()].includes('unknown');
-  if (disputedFunding) warn('apyx-onchain-arb', 'Binance STRC 存在混合持仓，或缺少可信零仓起点及连续成交证据，资金费与净额待核。');
-  const strcAgg = aggregateVenueLegs(strcFills, strcFundings, input.dedupKeys, undefined, owners);
+  // 无资金费记录只有在整段收入流核实后才表示零。不能借另一产品线的成功覆盖，也不能以旧游标补证。
+  const strcFundingGap = ['um', 'pm-um'].some(product => {
+    const account = `asset:binance(${product})`;
+    const trades = streams.get(`bn:${product}:trades:STRCUSDT`);
+    const income = streams.get(`bn:${product}:funding:STRCUSDT`);
+    const row = strcHistory.find(f => f.venue === 'binance' && f.accountRef === account)
+      ?? strcFundings.find(f => f.venue === 'binance' && f.accountRef === account);
+    if (!row && (!trades || trades.status === 'idle') && (!income || income.status === 'idle')) return false;
+    if (!trades || !income) return true;
+    const revision = row?.credentialRev ?? trades.credentialRev;
+    const from = windowStartMs ?? row?.tsMs ?? trades.coveredFromMs ?? 0;
+    return !coversStrc(trades, account, revision, trades.cursorMs, trades.cursorMs)
+      || !coversStrc(income, account, revision, from, Math.max(from, Math.min(windowEndMs, trades.cursorMs)))
+      || strcFills.some(f => f.venue === 'binance' && f.accountRef === account && f.tsMs > income.cursorMs);
+  });
+  const disputedFunding = strcFundingGap || [...owners.values()].includes('unknown');
+  if (strcFundingGap) warn('apyx-onchain-arb', 'Binance STRC 资金费流水未完整核验，资金费与净额待核。');
+  else if (disputedFunding) warn('apyx-onchain-arb', 'Binance STRC 存在混合持仓，或缺少可信零仓起点及连续成交证据，资金费与净额待核。');
+  const strcAgg = aggregateVenueLegs(strcFills, strcFundings, input.dedupKeys, undefined, owners, strcFundingGap);
   const disputedFills = strcAgg.venues.some(v => v.venue === 'binance' && v.regularFillCount === null);
-  if (disputedFills) warn('apyx-onchain-arb', 'Binance STRC 执行库订单记录不完整，成交归属与净额待核。');
+  if (disputedFills) warn('apyx-onchain-arb', 'Binance STRC 缺少成交订单号或执行库订单记录，成交归属与净额待核。');
   const onchainAgg = aggregateOnchainLegs(allOnchainUpToEnd, windowStartMs, input.dedupKeys.txHashes);
 
   const ccip = onchainAgg.ccipIsolation;

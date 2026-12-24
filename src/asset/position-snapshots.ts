@@ -13,7 +13,7 @@ const POSITION_PERSIST_HEARTBEAT_MS = 10 * 60_000;
 const MAX_BYTES = 2 * 1024 * 1024;
 export const POSITION_SNAPSHOT_TABLE = `CREATE TABLE IF NOT EXISTS asset_position_snapshots (
   account TEXT NOT NULL, scope TEXT NOT NULL, revision TEXT NOT NULL,
-  started_at INTEGER NOT NULL, completed_at INTEGER NOT NULL, data TEXT NOT NULL,
+  started_at INTEGER NOT NULL, completed_at INTEGER NOT NULL, data TEXT NOT NULL, authorization_started_at INTEGER,
   PRIMARY KEY(account,scope)
 ) WITHOUT ROWID;`;
 
@@ -64,6 +64,17 @@ export interface BinanceStrcZeroSnapshot {
   completedAt: number;
 }
 
+// 只读最近一次连续授权的起点，持仓变动时保留。清理、换修订或旧库没有此证据时，不能沿用旧授权的零仓锚。
+export function readStrcAuthorization(file: Pick<AssetDb, 'prepare'>, revision: string, deniedAt: number, tick: number) {
+  const result: Partial<Record<'um' | 'pm-um', number>> = {};
+  const rows = file.prepare(`SELECT scope,authorization_started_at FROM asset_position_snapshots
+    WHERE account='binance' AND scope IN ('um','pm-um') AND revision=? AND authorization_started_at>?
+      AND authorization_started_at<=started_at AND started_at<=completed_at AND completed_at<=?`)
+    .bind(revision, deniedAt, tick).rows<{ scope: 'um' | 'pm-um'; authorization_started_at: number }>();
+  for (const row of rows) if (Number.isSafeInteger(row.authorization_started_at)) result[row.scope] = row.authorization_started_at;
+  return result;
+}
+
 // 保存的是整条产品线全部非零持仓。仅在完成解码且当前授权仍有效时，才可把 STRC 的缺席作为历史零仓证据。
 // 只返回采样区间，不把资产账户的持仓明细带到分析库。
 export function readStrcZeroSnapshots(file: Pick<AssetDb, 'prepare'>, revision: string, generation: HistoryGeneration,
@@ -101,12 +112,15 @@ function save(file: Pick<AssetDb, 'prepare'>, ctx: Context, snapshot: Snapshot, 
   if (failedAt === undefined || completedAt < failedAt || completedAt - failedAt >= POSITION_TTL) {
     try {
       // The connection can also be replaced by an external importer. Check it inside the write.
-      file.prepare(`INSERT INTO asset_position_snapshots(account,scope,revision,started_at,completed_at,data)
-        SELECT ?,?,?,?,?,? WHERE EXISTS(SELECT 1 FROM connections WHERE exchange=? AND encrypted=?)
+      file.prepare(`INSERT INTO asset_position_snapshots(account,scope,revision,started_at,completed_at,data,authorization_started_at)
+        SELECT ?,?,?,?,?,?,? WHERE EXISTS(SELECT 1 FROM connections WHERE exchange=? AND encrypted=?)
         ON CONFLICT(account,scope) DO UPDATE SET revision=excluded.revision, started_at=excluded.started_at,
-        completed_at=excluded.completed_at,data=excluded.data
+        completed_at=excluded.completed_at,data=excluded.data,
+        authorization_started_at=CASE WHEN revision=excluded.revision AND authorization_started_at>?
+          THEN authorization_started_at ELSE excluded.authorization_started_at END
         WHERE revision<>excluded.revision OR (started_at,completed_at)<=(excluded.started_at,excluded.completed_at)`)
-        .bind(ctx.account.key, ctx.scope, ctx.revision, startedAt, completedAt, data, ctx.account.key, ctx.account.row!.encrypted).run();
+        .bind(ctx.account.key, ctx.scope, ctx.revision, startedAt, completedAt, data, startedAt,
+          ctx.account.key, ctx.account.row!.encrypted, ctx.generation.deniedAt).run();
       writeFailure.delete(file);
       delete cache.unwritten;
       cache.persisted = { revision: ctx.revision, data, startedAt, completedAt };

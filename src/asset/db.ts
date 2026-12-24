@@ -112,7 +112,13 @@ const SETUP: Record<AssetDbMode, string> = {
 
 export function openAssetDb(file: string, { readOnly = false, mode = readOnly ? 'read' : 'import' }: { readOnly?: boolean; mode?: AssetDbMode } = {}): AssetDb {
   const connection = mode === 'read' || mode === 'snapshot' ? new DatabaseSync(file, { readOnly: true }) : new DatabaseSync(file);
-  try { connection.exec(SETUP[mode]); } catch (error) { connection.close(); throw error; }
+  try {
+    connection.exec(SETUP[mode]);
+    if ((mode === 'import' || mode === 'service')
+        && !connection.prepare('PRAGMA table_info(asset_position_snapshots)').all().some(c => c.name === 'authorization_started_at')) {
+      connection.exec('ALTER TABLE asset_position_snapshots ADD COLUMN authorization_started_at INTEGER');
+    }
+  } catch (error) { connection.close(); throw error; }
   const statements = new Map<string, PreparedSync>();
   const prepareCached = (sql: string): PreparedSync => {
     const hit = statements.get(sql);

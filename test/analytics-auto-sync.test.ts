@@ -623,7 +623,7 @@ test('#270 STRC 同步复用资产零仓快照，补齐成交后恢复，重启�
   const dir = mkdtempSync(join(tmpdir(), 'tp-strc-anchors-'));
   let now = NOW, revision = 'account-v1', deniedAt = 0, mode = 'no-snapshot';
   const sample = { scope: 'um' as const, revision, startedAt: NOW - 45 * DAY, completedAt: NOW - 45 * DAY + 10 };
-  const trade = { id: 1, orderId: 123, symbol: 'STRCUSDT', side: 'SELL', price: '90', qty: '3',
+  const trade = { id: 1, orderId: 123, symbol: 'STRCUSDT', side: 'SELL', positionSide: 'SHORT', price: '90', qty: '3',
     realizedPnl: '0', commission: '1', commissionAsset: 'USDT', time: NOW - 3 * DAY };
   const funding = { tranId: 2, symbol: 'STRCUSDT', incomeType: 'FUNDING_FEE', income: '8', asset: 'USDT', time: NOW - DAY };
   const open = () => openAnalytics({
@@ -682,6 +682,9 @@ test('#270 STRC 同步复用资产零仓快照，补齐成交后恢复，重启�
   await runtime.drainClose();
   runtime = open();
   assert.equal((await runtime.externalArb!.readReport('7d')).apyxOnchainRow.netPnlUsd, 7);
+  const beforeFunding = await runtime.externalArb!.readReport('7d', NOW - 2 * DAY);
+  assert.equal(beforeFunding.report.windowEndMs, NOW - 2 * DAY);
+  assert.equal(beforeFunding.apyxOnchainRow.netPnlUsd, -1, '按调用方传入的同一截止时间读取');
   for (const phase of ['gap', 'wrong-symbol', 'invalid-symbol']) {
     assert.equal((await sync(phase)).netPnlUsd, null, phase);
     assert.equal((await sync('empty')).netPnlUsd, 7);

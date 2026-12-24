@@ -198,7 +198,15 @@ async function fetchBinanceRange(
     deniedAt,
     signal,
   );
-  if (list.length < 1000) return list;
+  if (list.length < 1000) {
+    // 对最终每个子窗分别验明账户请求的标的和整数毫秒，不接受父窗内其他分片返回的流水。
+    if (baseParams.symbol === 'STRCUSDT' && list.some(raw => {
+      if (!isObj(raw) || raw.symbol !== baseParams.symbol) return true;
+      const time = finiteNum(raw.time);
+      return time === null || !Number.isSafeInteger(time) || time <= 0 || time < startMs || time > endMs;
+    })) throw new Error('Binance STRC 流水标的或时间与请求不符，无法确认连续覆盖');
+    return list;
+  }
   if (depth >= MAX_SPLITS || endMs - startMs < 2) {
     throw new BudgetTruncatedError();
   }
@@ -241,12 +249,14 @@ function parseBinanceTrade(
     walletHash: null,
     symbol,
     side: sideRaw === 'BUY' ? 'buy' : 'sell',
+    positionSide: raw.positionSide === 'LONG' || raw.positionSide === 'SHORT' || raw.positionSide === 'BOTH'
+      ? raw.positionSide : null,
     qty,
     price,
     realizedPnlUsd: realized,
     feeUsd,
     feeAsset: commAsset || null,
-    orderId: orderId !== null ? String(orderId) : null,
+    orderId: orderId === null || (typeof orderId === 'number' && !Number.isSafeInteger(orderId)) ? null : String(orderId),
     txHash: null,
     sourceKind: 'fill',
     tsMs: Math.trunc(time),
@@ -267,6 +277,8 @@ function parseBinanceFunding(
   const income = parseDecimalNum(raw.income);
   const asset = (strOrNull(raw.asset) ?? '').toUpperCase();
   if (time === null || income === null || !asset) return null;
+  if (symbol === 'STRCUSDT' && (!USD_ASSETS.has(asset)
+      || (typeof raw.income === 'string' && !/^-?\d+(?:\.\d+)?$/.test(raw.income)))) return null;
   const tranId = finiteNum(raw.tranId) ?? strOrNull(raw.tranId) ?? `${Math.trunc(time)}:${income}`;
   return {
     fundingKey: `bn:${scope}:${symbol}:${String(tranId)}:${Math.trunc(time)}`,
@@ -276,6 +288,7 @@ function parseBinanceFunding(
     walletHash: null,
     symbol,
     amountUsd: USD_ASSETS.has(asset) ? income : null,
+    strcVerified: symbol === 'STRCUSDT',
     asset,
     tsMs: Math.trunc(time),
     credentialRev,
@@ -289,8 +302,10 @@ function historyProgress(
   revision: string,
   requested: number,
   end: number,
+  strictStrc: boolean,
 ) {
-  const prev = previous?.credentialRev === revision && previous.status !== 'permission_denied'
+  const prev = previous?.credentialRev === revision && (!strictStrc || previous.strcVerified)
+    && previous.status !== 'permission_denied'
     && previous.status !== 'idle' && previous.cursorMs > 0 ? previous : null;
   if (previous && !prev) store.saveHistoryResume(previous.streamKey, null);
   const { from, windows } = timeWindows(store, prev, requested, end);
@@ -310,7 +325,7 @@ function historyProgress(
         cursorMs = Math.max(cursorMs, winEnd);
       }
     },
-    checkpoint: () => ({ cursorMs, coveredFromMs }),
+    checkpoint: () => ({ cursorMs, coveredFromMs, strcVerified: strictStrc }),
   };
 }
 
@@ -420,16 +435,30 @@ export async function syncBinanceExternalArb(opts: BinanceSyncOptions): Promise<
 
   // 只读权限和来源重新核准后，保留资产侧已完成的全仓采样。读取不到快照不阻断原成交与资金费同步。
   if (strategies.has('apyx-onchain-arb') && opts.readStrcZeroSnapshots) {
-    let snapshots: readonly BinanceStrcZeroSnapshot[] = [];
-    try { snapshots = opts.readStrcZeroSnapshots(); } catch { /* 缺少期初证据时保持待核 */ }
-    if (signal?.aborted || rejectSource(null)) return;
+    const streamKey = 'bn:strc:zero-anchors';
     const tick = now();
-    for (const sample of snapshots) {
-      if (sample.revision !== credentialRev || (sample.scope !== 'um' && sample.scope !== 'pm-um')
-          || !Number.isSafeInteger(sample.startedAt) || sample.startedAt <= initialDenial
-          || !Number.isSafeInteger(sample.completedAt) || sample.completedAt < sample.startedAt
-          || sample.completedAt > tick) continue;
-      store.saveStrcZeroAnchor(sample);
+    const previous = store.getCursor(streamKey);
+    try {
+      const snapshots = opts.readStrcZeroSnapshots();
+      if (signal?.aborted || rejectSource(null)) return;
+      for (const sample of snapshots) {
+        if (sample.revision !== credentialRev || (sample.scope !== 'um' && sample.scope !== 'pm-um')
+            || !Number.isSafeInteger(sample.startedAt) || sample.startedAt <= initialDenial
+            || !Number.isSafeInteger(sample.completedAt) || sample.completedAt < sample.startedAt
+            || sample.completedAt > now()) continue;
+        store.saveStrcZeroAnchor(sample);
+      }
+      if (previous?.status === 'error') store.upsertCursor({
+        ...previous, status: 'ok', lastAttemptAt: tick, lastSuccessAt: now(), errorSummary: null,
+      });
+    } catch (error) {
+      if (rejectSource(error) || signal?.aborted) return;
+      store.upsertCursor({
+        streamKey, strategy: 'apyx-onchain-arb', venue: 'binance', accountRef: 'asset:binance',
+        walletHash: null, cursorMs: 0, coveredFromMs: 0, cursorBlock: 0, lastAttemptAt: tick,
+        lastSuccessAt: previous?.lastSuccessAt ?? null, cooldownUntil: 0, status: 'error', truncated: false,
+        recordCount: 0, errorSummary: 'STRC 零仓样本读取或保存失败，缺少期初证据的资金费待核', credentialRev,
+      });
     }
   }
 
@@ -453,7 +482,7 @@ export async function syncBinanceExternalArb(opts: BinanceSyncOptions): Promise<
       // 1. Trades
       const prevTrade = store.getCursor(tradeKey);
       if (!prevTrade || prevTrade.cooldownUntil <= nowMs) {
-        const progress = historyProgress(store, prevTrade, credentialRev, lookbackStartMs, nowMs);
+        const progress = historyProgress(store, prevTrade, credentialRev, lookbackStartMs, nowMs, target.symbol === 'STRCUSDT');
         const budget = { used: 0 };
         let savedCount = 0;
 
@@ -479,10 +508,7 @@ export async function syncBinanceExternalArb(opts: BinanceSyncOptions): Promise<
               const parsed: VenueFillRow[] = [];
               for (const raw of rawRows) {
                 const row = parseBinanceTrade(raw, target.strategy, scope, target.symbol, credentialRev);
-                if (target.symbol === 'STRCUSDT' && (!row || !isObj(raw) || raw.symbol !== target.symbol
-                    || !Number.isSafeInteger(raw.time) || row.tsMs < winStart || row.tsMs > winEnd)) {
-                  throw new Error('Binance STRC 成交记录不完整或超出区间，无法确认连续覆盖');
-                }
+                if (target.symbol === 'STRCUSDT' && !row) throw new Error('Binance STRC 成交记录不完整，无法确认连续覆盖');
                 if (row) {
                   parsed.push(row);
                 }
@@ -624,7 +650,7 @@ export async function syncBinanceExternalArb(opts: BinanceSyncOptions): Promise<
       const prevFund = store.getCursor(fundKey);
       if (!prevFund || prevFund.cooldownUntil <= now()) {
         const fundAttemptAt = now();
-        const progress = historyProgress(store, prevFund, credentialRev, lookbackStartMs, fundAttemptAt);
+        const progress = historyProgress(store, prevFund, credentialRev, lookbackStartMs, fundAttemptAt, target.symbol === 'STRCUSDT');
         const budget = { used: 0 };
         let savedCount = 0;
 
@@ -650,6 +676,7 @@ export async function syncBinanceExternalArb(opts: BinanceSyncOptions): Promise<
               const parsed: VenueFundingRow[] = [];
               for (const raw of rawRows) {
                 const row = parseBinanceFunding(raw, target.strategy, scope, target.symbol, credentialRev);
+                if (target.symbol === 'STRCUSDT' && !row) throw new Error('Binance STRC 资金费记录不完整，无法确认连续覆盖');
                 if (row) {
                   parsed.push(row);
                 }
@@ -681,7 +708,7 @@ export async function syncBinanceExternalArb(opts: BinanceSyncOptions): Promise<
         } catch (error) {
           if (signal?.aborted && signal.reason?.name !== 'TimeoutError') return;
           if (rejectSource(error)) return;
-          if (error instanceof InvalidSymbolSkip) {
+          if (error instanceof InvalidSymbolSkip && target.symbol !== 'STRCUSDT') {
             store.upsertCursor({
               streamKey: fundKey,
               strategy: target.strategy,

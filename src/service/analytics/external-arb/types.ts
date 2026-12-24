@@ -123,6 +123,8 @@ export interface SyncCursorRecord {
   recordCount: number;
   errorSummary: string | null;
   credentialRev?: string | null;
+  /** 仅新校验流程逐片核实的 STRC 流可续用历史覆盖。 */
+  strcVerified?: boolean;
 }
 
 export interface VenueFillRow {
@@ -133,6 +135,7 @@ export interface VenueFillRow {
   walletHash: string | null;
   symbol: string;
   side: 'buy' | 'sell';
+  positionSide?: 'BOTH' | 'LONG' | 'SHORT' | null;
   qty: string;
   price: string;
   realizedPnlUsd: number | null;
@@ -147,6 +150,7 @@ export interface VenueFillRow {
 
 export interface VenueFundingRow {
   fundingKey: string;
+  strcVerified?: boolean;
   strategy: ExternalArbStrategy;
   venue: VenueFillRow['venue'];
   accountRef: string;
@@ -213,6 +217,7 @@ export interface AssetExternalArbSources {
     revision: string;
     deniedAt?: () => number;
     deny?: (error?: unknown) => void;
+    readStrcAuthorization?: () => Partial<Record<'um' | 'pm-um', number>>;
     readStrcZeroSnapshots?: () => ReadonlyArray<{
       scope: 'um' | 'pm-um'; revision: string; startedAt: number; completedAt: number;
     }>;

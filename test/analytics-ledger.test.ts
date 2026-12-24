@@ -277,3 +277,28 @@ test('DEX 仅有截止后的记录时禁用累计回填，跨界保留已发送�
     }
   }
 });
+
+test('Maker 按挂单、成交和对冲各自时间统计，已挂未成交仍在分母', async () => {
+  const maker = { mode: 'live', createdAt: end - 10, restingAt: end - 9, doneAt: end - 2, hedgeAt: end,
+    status: 'filled', filledQty: 2, qty: 2, hedgeSlipBps: 4 };
+  for (const range of ['7d', 'all'] as const) {
+    const report = await collectExecutionQuality({ now, dex: {
+      readLive: async () => ({}), readScalpTelemetry: async () => ({}),
+      readMaker: async () => ({ mode: 'live', recentOrders: [
+        maker, { ...maker, doneAt: end + 1, hedgeAt: end + 2, hedgeSlipBps: 90 },
+        { ...maker, restingAt: end + 1, doneAt: end + 2, hedgeAt: end + 3 },
+      ] }),
+    } }, range);
+    const row = report.modules.find(m => m.module === 'dex-maker')!;
+    assert.deepEqual([row.orderCount, row.fillRate, report.summary.fillRate], [3, 0.5, 0.5]);
+    assert.equal(row.avgSlippageBps, 4);
+    assert.equal(row.latencyP50Ms, 2);
+    const lateHedge = await collectExecutionQuality({ now, dex: {
+      readLive: async () => ({}), readScalpTelemetry: async () => ({}),
+      readMaker: async () => ({ mode: 'live', recentOrders: [{ ...maker, doneAt: end, hedgeAt: end + 1 }] }),
+    } }, range);
+    assert.equal(lateHedge.summary.fillRate, 1);
+    assert.equal(lateHedge.summary.avgSlippageBps, null);
+    assert.equal(lateHedge.summary.latencyP50Ms, null);
+  }
+});

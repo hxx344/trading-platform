@@ -949,26 +949,32 @@ async function collectDexExecRows(
     let placedFromOrders = 0;
     let filledFromOrders = 0;
 
+    let timingGap = false;
     for (const ord of liveOrders) {
+      const st = strOrNull(ord.status);
+      if (st === 'pending_place' || st === 'pending_cancel') stuckCount++;
+      if (st === 'alo_rejected') continue;
+      const restingAt = finiteNum(ord.restingAt);
       const doneAt = finiteNum(ord.doneAt);
       const hedgeAt = finiteNum(ord.hedgeAt);
-      if ((doneAt ?? 0) > nowMs || (finiteNum(ord.restingAt) ?? 0) > nowMs) continue;
-      if (doneAt !== null && hedgeAt !== null && hedgeAt <= nowMs && hedgeAt >= doneAt) {
-        hedgeLatencies.push(hedgeAt - doneAt);
-      }
-      const slip = (hedgeAt ?? 0) > nowMs ? null : finiteNum(ord.hedgeSlipBps);
-      if (slip !== null) slipSamples.push(slip);
+      // 旧快照未提供分段时间，仅保留明确的终态样本，并标注覆盖不完整。
+      const legacy = ord.restingAt === undefined && ord.doneAt === undefined && ord.hedgeAt === undefined &&
+        ['filled', 'filled_during_cancel', 'cancelled'].includes(st ?? '');
+      if (restingAt === null) timingGap = true;
+      if (!legacy && (restingAt === null || restingAt > nowMs)) continue;
+      placedFromOrders++;
+      if (!legacy && (doneAt === null || doneAt > nowMs)) continue;
       const qty = finiteNum(ord.qty) ?? 0;
       const filled = finiteNum(ord.filledQty) ?? 0;
-      if (filled > 0 && qty > 0 && filled + 1e-12 < qty) partialCount += 1;
-      const st = strOrNull(ord.status);
-      if (st === 'pending_place' || st === 'pending_cancel') stuckCount += 1;
-      if (st !== 'alo_rejected' && (ord.restingAt !== undefined ? ord.restingAt !== null : true)) {
-        placedFromOrders += 1;
+      if (st !== 'filled' && st !== 'filled_during_cancel' && filled <= 0) continue;
+      filledFromOrders++;
+      if (filled > 0 && qty > 0 && filled + 1e-12 < qty) partialCount++;
+      if (!legacy) {
+        if (doneAt === null || hedgeAt === null || hedgeAt < doneAt || hedgeAt > nowMs) continue;
+        hedgeLatencies.push(hedgeAt - doneAt);
       }
-      if (st === 'filled' || st === 'filled_during_cancel' || filled > 0) {
-        filledFromOrders += 1;
-      }
+      const slip = finiteNum(ord.hedgeSlipBps);
+      if (slip !== null) slipSamples.push(slip);
     }
 
     // 非 all 窗口或 observe 模式下禁止回退全历史 funnel / hedgeSlipDist
@@ -1005,8 +1011,8 @@ async function collectDexExecRows(
         partialFillRate: liveOrders.length > 0 ? round4(partialCount / liveOrders.length) : null,
         residualLegRate: null,
         stuckOrderRate: liveOrders.length > 0 ? round4(stuckCount / liveOrders.length) : null,
-        dataQuality: observeOnly || useAllTimeFunnel ? 'partial' : 'complete',
-        notes,
+        dataQuality: observeOnly || useAllTimeFunnel || timingGap ? 'partial' : 'complete',
+        notes: timingGap ? [...notes, '部分记录缺少挂单或分段时间，旧终态按可见样本计入'] : notes,
       },
       excludeFromSummary: observeOnly,
       latencySamplesMs: hedgeLatencies,

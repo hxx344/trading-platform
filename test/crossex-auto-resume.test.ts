@@ -4,7 +4,7 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test, type TestContext } from 'node:test';
-import { OrderRejected } from '../src/crossex/client.ts';
+import { createClient, OrderRejected } from '../src/crossex/client.ts';
 import { D } from '../src/crossex/guards.ts';
 import { flat, openLedger, type Ledger } from '../src/crossex/ledger.ts';
 import type { Quote } from '../src/crossex/market.ts';
@@ -29,7 +29,8 @@ async function fixture(t: TestContext, extra: Partial<ServiceOptions> = {}) {
   let sent = 0, locked = false;
   const flags = {
     now: Date.now(), shortBid: '10.01', hidden: false, lost: false, limited: 0,
-    place: (_: Intent): string | Error | undefined => undefined,
+    place: (_: Intent): string | Error | Promise<string> | undefined => undefined,
+    lookup: async (order: Order): Promise<Order | null> => order,
     onPlaced: (_: Order) => {},
     beforePlace: async (_: Intent) => {},
   };
@@ -60,7 +61,7 @@ async function fixture(t: TestContext, extra: Partial<ServiceOptions> = {}) {
         catch { throw new OrderRejected('CrossEx 发送前检查未通过，请求未发出'); }
         assert.ok(locked);
         sent++;
-        const outcome = flags.place(intent);
+        const outcome = await flags.place(intent);
         if (outcome instanceof Error) throw outcome;
         const filled = outcome ?? intent.qty;
         const order: Order = { ...intent, id: String(sent), at: flags.now, terminal: true, filled,
@@ -72,7 +73,10 @@ async function fixture(t: TestContext, extra: Partial<ServiceOptions> = {}) {
         if (flags.lost) throw new Error('connection lost');
         return order.id;
       },
-      async lookup(intent) { return flags.hidden ? null : orders.find(o => o.text === intent.text) ?? null; },
+      async lookup(intent) {
+        const order = orders.find(o => o.text === intent.text);
+        return flags.hidden || !order ? null : flags.lookup(order);
+      },
       async cancel() { assert.fail('不应撤单'); },
       async proveMissing() { assert.fail('不应归档'); },
       async setLeverage() { assert.fail('不应调杠杆'); },
@@ -188,7 +192,15 @@ test('平仓出现单腿只发只减仓委托，不反向补仓', async t => {
 });
 
 const ruleMessage = '委托价格或数量不符合合约规则，委托已拒绝';
-const ruleRefusal = new OrderRejected(ruleMessage, true, false, 'TRADE_ORDER_LOT_SIZE_ERROR');
+const lotCode = 'TRADE_ORDER_LOT_SIZE_ERROR';
+const replyClient = (body: object, status = 200) => createClient({ key: 'test-key', secret: 'test-secret' },
+  async () => Response.json(body, { status }), undefined, '42');
+const ruleRefusal = (intent: Intent) => replyClient({ label: lotCode }, 422).place(intent);
+const ruleLookup = (reason: unknown, state = 'REJECT') => (o: Order) => replyClient({
+  user_id: '42', order_id: o.id, text: o.text, symbol: 'BINANCE_FUTURE_KORU_USDT',
+  type: 'LIMIT', time_in_force: 'FOK', reduce_only: 'true', position_side: 'NONE', side: o.side,
+  qty: o.qty, price: o.price, executed_qty: '0', executed_avg_price: '0', state, reason, update_time: String(o.at),
+}).lookup(o, o.id);
 
 async function closeResidual(t: TestContext) {
   const f = await fixture(t);
@@ -199,7 +211,7 @@ async function closeResidual(t: TestContext) {
   await f.service.tick();
   assert.equal(net(f), '-0.2');
   assert.equal((await f.job()).status, 'review');
-  f.flags.place = () => ruleRefusal;
+  f.flags.place = ruleRefusal;
   return f;
 }
 
@@ -251,7 +263,7 @@ test('平仓单腿原号查到零成交拒绝才按规则快查，只有相同�
   ];
   f.flags.place = () => '0';
   for (const [index, [code, detail]] of rules.entries()) {
-    f.flags.onPlaced = o => Object.assign(o, { status: index % 2 ? 'FAIL' : 'REJECT', rejection: ruleMessage, rejectionCode: code });
+    f.flags.lookup = ruleLookup(index % 2 ? JSON.stringify({ label: code }) : code, index % 2 ? 'FAIL' : 'REJECT');
     if (!index) await f.service.tick();
     else await retryAtDeadline(f);
     const job = await f.job();
@@ -262,6 +274,20 @@ test('平仓单腿原号查到零成交拒绝才按规则快查，只有相同�
   f.flags.place = () => new OrderRejected(ruleMessage);
   await retryAtDeadline(f);
   assert.match((await f.job()).message, /8 秒后自动恢复（7\/40）/);
+  f.flags.place = () => '0';
+  f.flags.lookup = ruleLookup(lotCode + ': other');
+  await retryAtDeadline(f);
+  assert.match((await f.job()).message, /15 秒后自动恢复（8\/40）/);
+  f.flags.lookup = ruleLookup({ label: lotCode, error: 'other' });
+  await retryAtDeadline(f);
+  assert.match((await f.job()).message, /30 秒后自动恢复（9\/40）/);
+  for (const status of [401, 403, 400]) {
+    f.flags.place = i => replyClient({ label: lotCode, message: 'private' }, status).place(i);
+    await retryAtDeadline(f);
+    const message = (await f.job()).message;
+    assert.doesNotMatch(message, /private/);
+    assert.ok(message.includes(status === 400 ? '0.6 秒后自动恢复' : '30 秒后自动恢复'), message);
+  }
   assert.equal(net(f), '-0.2');
 });
 
@@ -270,7 +296,7 @@ test('平仓规则快查服从限频，重新核仓不符时不发单且恢复�
   await f.service.tick();
   await retryAtDeadline(f);
   await retryAtDeadline(f);
-  f.flags.place = () => { f.flags.limited = 5000; return ruleRefusal; };
+  f.flags.place = i => { f.flags.limited = 5000; return ruleRefusal(i); };
   await retryAtDeadline(f);
   assert.match((await f.job()).message, /5 秒后自动恢复（4\/40）/);
   const { sent } = f;
@@ -280,7 +306,7 @@ test('平仓规则快查服从限频，重新核仓不符时不发单且恢复�
   assert.equal(f.sent, sent);
   assert.match((await f.job()).message, /2 秒后自动恢复（5\/40）/);
   f.a.positions.BINANCE = '-10.2';
-  f.flags.place = () => ruleRefusal;
+  f.flags.place = ruleRefusal;
   await retryAtDeadline(f);
   assert.equal(f.sent, sent + 1);
   assert.match((await f.job()).message, /0\.6 秒后自动恢复（6\/40）/);
@@ -289,6 +315,26 @@ test('平仓规则快查服从限频，重新核仓不符时不发单且恢复�
   await f.run(10);
   assert.equal(f.sent, sent + 1);
   assert.equal((await f.job()).autoResume, undefined);
+});
+
+test('平仓规则快查等候中或临发前新增限频，按剩余时长等待并计入 40 次上限', async t => {
+  const f = await closeResidual(t);
+  await f.service.tick();
+  for (let i = 1; i < 4; i++) await retryAtDeadline(f);
+  const { sent } = f;
+  f.flags.limited = 4500;
+  await retryAtDeadline(f);
+  assert.equal(f.sent, sent);
+  assert.match((await f.job()).message, /接口限频。4\.5 秒后自动恢复（5\/40）/);
+  f.flags.limited = 0;
+  f.flags.beforePlace = async () => { f.flags.limited = 3000; };
+  await retryAtDeadline(f);
+  assert.equal(f.sent, sent);
+  assert.equal((await f.job()).pending, null);
+  assert.match((await f.job()).message, /接口限频。3 秒后自动恢复（6\/40）/);
+  for (let i = 6; i <= 40; i++) await retryAtDeadline(f);
+  assert.equal((await f.job()).autoResume, undefined);
+  assert.equal(f.sent, sent);
 });
 
 test('规则快查后只减仓回执丢失，改按未决间隔查原号，重启也不重复减仓', async t => {
@@ -333,7 +379,7 @@ test('开仓任务补齐失败后的只减仓遇到相同规则拒绝仍按原�
   f.flags.place = i => {
     if (i.venue === 'GATE' && !i.reduceOnly) return undefined;
     attempts.push(i);
-    return ruleRefusal;
+    return ruleRefusal(i);
   };
   await f.start();
   await f.service.tick();

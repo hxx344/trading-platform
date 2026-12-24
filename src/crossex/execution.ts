@@ -1,6 +1,6 @@
 import { randomBytes, randomUUID } from 'node:crypto';
 import { ContractError } from '../contracts.ts';
-import { completeOpenOrderList, isFatalOrderRejection, makerBase, OrderEvidence, OrderRejected, ReadFailure, readVeto, tightenAccountAvailable } from './client.ts';
+import { completeOpenOrderList, confirmedRuleIssue, isFatalOrderRejection, makerBase, OrderEvidence, OrderRejected, ReadFailure, readVeto, tightenAccountAvailable } from './client.ts';
 import { D, isFlat, matched, requireCurrent, requireJobWindow, requireLeverageReady, requireOwned, requirePlan, residualInfo } from './guards.ts';
 import { rememberEvidence, validateReport, watchEvidence, type privateReads } from './evidence.ts';
 import { executePairBatch, reconcileGenericPending } from './generic-exec.ts';
@@ -951,9 +951,9 @@ export async function executeAcceptedBalance(
   guardDispatch: () => void,
   onRejected?: (message: string) => void,
 ): Promise<
-  | { status: 'rejected'; message: string; rejectionCode?: string }
+  | { status: 'rejected'; message: string; ruleIssue?: string }
   | { status: 'pending'; message: string }
-  | { status: 'done'; matched: boolean; message: string; rejectionCode?: string }
+  | { status: 'done'; matched: boolean; message: string; ruleIssue?: string }
 > {
   const { book, now } = runtime;
   const watch = watchEvidence(book)!;
@@ -977,7 +977,7 @@ export async function executeAcceptedBalance(
         book.update(s => transition(s, 'review', '一键平衡拒绝与已见证据不符，保留原号，请核对订单与持仓', now()));
         return { status: 'pending', message: '一键平衡拒绝与已见证据不符，保留原号' };
       }
-      if (rejected) return { status: 'rejected', message: error.message, rejectionCode: error.code };
+      if (rejected) return { status: 'rejected', message: error.message, ruleIssue: confirmedRuleIssue(error) };
     }
     if (error instanceof OrderEvidence) {
       if (!error.unrelated) watch.record([{}]);
@@ -1006,7 +1006,7 @@ export async function executeAcceptedBalance(
   if (new D(order.filled).isZero()) {
     const msg = '一键平衡 FOK 未成交（' + (order.rejection ?? order.status) + '），仓位无变化，可刷新后重试或调高滑点';
     book.update(s => transition(s, 'review', msg, now()));
-    return { status: 'done', matched: false, message: msg, rejectionCode: order.rejectionCode };
+    return { status: 'done', matched: false, message: msg, ruleIssue: confirmedRuleIssue(order) };
   }
   try {
     const post = await waitOwned(runtime, beforeBalance, await runtime.client().account(), [250, 500, 750], now() + 3000);

@@ -290,8 +290,22 @@ const RULE_LABELS = new Map([
   ['TRADE_INVALID_ORDER_QTY', '委托数量无效'],
   ['TRADE_INVALID_LIMIT_PRICE', '委托限价无效'],
 ]);
-export function orderRuleIssue(code?: string) {
-  return code ? RULE_LABELS.get(code) : undefined;
+// 诊断码允许前缀匹配。快速复查只认本次请求的精确回报，不从展示字段或持久记录推断。
+const confirmedRuleIssues = new WeakMap<Order | OrderRejected, string>();
+export function confirmedRuleIssue(reply: Order | OrderRejected) {
+  return confirmedRuleIssues.get(reply);
+}
+function rememberRuleIssue(reply: Order | OrderRejected, reason: unknown) {
+  if (typeof reason === 'string' && reason.length <= 4096 && reason.trimStart().startsWith('{')) {
+    try { reason = JSON.parse(reason); } catch { return; }
+  }
+  if (isRecord(reason)) {
+    if ((reason.message !== undefined && typeof reason.message !== 'string') ||
+        Object.keys(reason).some(k => k !== 'label' && k !== 'message')) return;
+    reason = reason.label;
+  }
+  const issue = typeof reason === 'string' && RULE_LABELS.get(reason);
+  if (issue) confirmedRuleIssues.set(reply, issue);
 }
 const REDUCE_ONLY_LABELS = new Set([
   'TRADE_REDUCE_ONLY_POSITION_QTY_ERROR', 'TRADE_REDUCE_ONLY_SIDE_ERROR',
@@ -1239,6 +1253,11 @@ function matchOrder(raw: unknown, intent: Intent, uid?: string, orderId?: string
         (['CANCELLED', 'REJECT', 'FAIL'].includes(order.status) && exactMissReason(raw.reason, 'FOK')))) {
     order.confirmedFokMiss = true;
   }
+  if (raw.time_in_force === 'FOK' && order.reduceOnly && order.filled === '0' && order.terminal &&
+      (order.status === 'REJECT' || order.status === 'FAIL') && (raw.attribute == null || raw.attribute === 'COMMON') &&
+      absent(raw.label) && absent(raw.error)) {
+    rememberRuleIssue(order, raw.reason);
+  }
   if (isMakerTif(order.tif) && order.filled === '0' && order.terminal && absent(raw.label) && absent(raw.error)) {
     if (order.status === 'REJECT' && exactMissReason(raw.reason, order.tif)) order.makerZero = 'touch';
     if (order.status === 'CANCELLED' && absent(raw.reason)) order.makerZero = 'cancel';
@@ -1622,8 +1641,13 @@ export function createClient(credentials: Credentials, fetchImpl: typeof fetch =
       if (DENIED.has(error.label)) throw new OrderRejected('CrossEx 拒绝授权，请检查密钥、交易权限与时间');
       if (path === 'orders') {
         const refusal = orderRefusal(error, payload.type === 'MARKET' ? undefined : payload.time_in_force);
-        if (refusal) throw new OrderRejected(refusal.message, refusal.fatal,
-          (reply.status === 400 || reply.status === 422) && plainMiss(error, payload.time_in_force), refusal.code);
+        if (refusal) {
+          const validation = reply.status === 400 || reply.status === 422;
+          const rejected = new OrderRejected(refusal.message, refusal.fatal,
+            validation && plainMiss(error, payload.time_in_force), refusal.code);
+          if (validation && payload.time_in_force === 'FOK' && payload.reduce_only === 'true') rememberRuleIssue(rejected, error);
+          throw rejected;
+        }
       }
       if (REFUSED.has(error.label)) throw new OrderRejected(path === 'orders'
         ? 'CrossEx 拒绝委托，请核对合约限制、持仓和可用保证金'

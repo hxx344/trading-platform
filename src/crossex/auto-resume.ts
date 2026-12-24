@@ -1,5 +1,4 @@
 import { randomUUID } from 'node:crypto';
-import { orderRuleIssue } from './client.ts';
 import { executeAcceptedBalance, transition, verifyReconcile, type Runtime } from './execution.ts';
 import { isPairCleanlyMatched, reconcileGenericPending } from './generic-exec.ts';
 import { D, matched, requireBalanceReady, requireJobWindow, requireOwned, requirePlan, residualInfo } from './guards.ts';
@@ -89,7 +88,7 @@ export async function runAutoResume({ runtime, lock, guardL205, notify }: Deps) 
     try { return client().readBackoff?.() ?? 0; }
     catch { return 0; } // 没有可用连接时按常规间隔重试
   };
-  // 只推迟首次恢复。之后的间隔已包含限频等待，不会因持续限频无限推迟。
+  // 只有首次限频等待不计次。之后平仓单腿遇到新增限频时照常消耗一次复查预算。
   const first = limitedMs();
   if (job.autoResume!.nextAt === undefined && first > 0) {
     book.update(s => {
@@ -139,9 +138,18 @@ export async function runAutoResume({ runtime, lock, guardL205, notify }: Deps) 
 
   // 只看本轮已结清的减仓单。下一轮若读账户失败或原单未决，不能沿用上次的短间隔。
   let closeRuleIssue: string | undefined;
+  let closeBackoff = 0;
   async function settleResidual() {
     const auto = book.state.job!.autoResume!;
     const opening = plan.action === 'open';
+    const api = client();
+    // 同账户的其他读取可能在等待或取价期间触发限频。读取和临发共用同一连接的截止时间。
+    function checkCloseBackoff() {
+      if (opening) return;
+      closeBackoff = api.readBackoff?.() ?? 0;
+      if (closeBackoff > 0) throw conflict('接口限频');
+    }
+    checkCloseBackoff();
     // 平仓时补齐缺失腿等于重新开仓，只允许减掉多出的一腿。
     let strategy: BalanceStrategy = opening && Math.floor((auto.tries ?? 0) / TRIES_PER_STRATEGY) % 2 === 0 ? 'hedge' : 'reduce';
     const local = residualInfo(book.state.owned, plan.short);
@@ -156,7 +164,7 @@ export async function runAutoResume({ runtime, lock, guardL205, notify }: Deps) 
     };
     // 与账户并行预取减仓腿盘口。零头改为减仓时无需再等一轮行情。
     const reduceQuote = strategy === 'hedge' ? readTarget(local.reduceOrder).catch(() => undefined) : undefined;
-    let [quote, account] = await Promise.all([readTarget(target), client().account()]);
+    let [quote, account] = await Promise.all([readTarget(target), api.account()]);
     if (!alive()) return;
     if (strategy === 'hedge' && belowHedgeMinimum(quote, plan, local.residualQty, plan.slippageBps)) {
       const reducing = await reduceQuote;
@@ -223,6 +231,7 @@ export async function runAutoResume({ runtime, lock, guardL205, notify }: Deps) 
           throw conflict('任务或委托状态已变化，不再处理单腿');
         }
         requireJobWindow(book.state.job, now());
+        checkCloseBackoff();
         requireOwned(book.state, account, now());
         const current = price();
         if (market.isBookCurrent?.(quote) === false || current.errors.length || current.qty !== intent.qty ||
@@ -241,7 +250,7 @@ export async function runAutoResume({ runtime, lock, guardL205, notify }: Deps) 
       if (!filled) {
         if (opening && strategy === 'reduce' && authorized()) book.update(s => { s.job!.autoResume!.reduces!--; });
         countTry();
-        if (plan.action === 'close' && intent.reduceOnly) closeRuleIssue = orderRuleIssue(outcome.rejectionCode);
+        if (plan.action === 'close' && intent.reduceOnly) closeRuleIssue = outcome.ruleIssue;
         throw conflict(outcome.message);
       }
       if (!authorized()) return;
@@ -317,13 +326,17 @@ export async function runAutoResume({ runtime, lock, guardL205, notify }: Deps) 
     });
   } catch (error) {
     if (!authorized()) return;
-    const reason = closeRuleIssue ? closeRuleIssue + '，只减仓委托已拒绝' : executionReason(error, '账户、盘口或委托暂时无法核实');
+    const residual = hasResidual(book.state);
+    const reason = closeBackoff > 0 && residual ? '接口限频'
+      : closeRuleIssue ? closeRuleIssue + '，只减仓委托已拒绝' : executionReason(error, '账户、盘口或委托暂时无法核实');
     if (!autoResumeJob(book.state)) {
       if (['paused', 'review'].includes(book.state.job!.status)) giveUp(reason);
       return;
     }
     const hurried = urgent(book.state), delay = delayMs(book.state, attempts);
-    const wait = Math.max(limitedMs(), closeRuleIssue && hasResidual(book.state) ? Math.min(delay, CLOSE_RULE_RETRY_MAX_MS) : delay);
+    const retry = closeBackoff > 0 && residual ? closeBackoff
+      : closeRuleIssue && residual ? Math.min(delay, CLOSE_RULE_RETRY_MAX_MS) : delay;
+    const wait = Math.max(limitedMs(), retry);
     book.update(s => {
       const j = s.job!;
       j.autoResume!.nextAt = now() + wait;

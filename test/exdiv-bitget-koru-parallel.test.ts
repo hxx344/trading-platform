@@ -17,7 +17,7 @@ type Maker = 'binance' | 'bitget';
 const opposite = (venue: Maker): Maker => venue === 'bitget' ? 'binance' : 'bitget';
 let id = 0;
 
-async function fixture(t: TestContext, maker: Maker, mode: BinanceAccountMode, ratio: number, wait = 0, attempts = 1) {
+async function fixture(t: TestContext, maker: Maker, mode: BinanceAccountMode, ratio: number, wait = 0, attempts = 1, nativeUta = false) {
   const dir = mkdtempSync(join(tmpdir(), 'bk-paired-'));
   const h = createFakeBitgetKoruHarness();
   const key = `${process.pid}-${++id}`;
@@ -25,6 +25,11 @@ async function fixture(t: TestContext, maker: Maker, mode: BinanceAccountMode, r
   h.venues.binance.uid = `paired-bn-${key}`;
   h.venues.binance.uta = mode === 'portfolio-margin';
   h.venues.binance.posMode = mode === 'portfolio-margin' ? 'hedge' : 'one-way';
+  const access = { available: true, writer: true, account: {
+    uid: h.venues.bitget.uid, apiKey: 'offline-native', apiSecret: 'offline-secret', passphrase: 'offline-pass',
+    uta: true as const, credentialVersion: 1,
+  } };
+  if (nativeUta) h.venues.bitget.uta = true;
   const net = { fetch: h.fetch };
   const paths: string[] = [];
   const fetch: FetchLike = (url, init) => {
@@ -35,6 +40,8 @@ async function fixture(t: TestContext, maker: Maker, mode: BinanceAccountMode, r
     const store = openBitgetKoruStore(dir, h.now);
     const engine = createBitgetKoruEngine({
       dataDir: dir, store, now: h.now, fetch, chaseWaitMs: wait, maxChaseAttempts: attempts, handoffMinGapMs: 2,
+      assertWriter: () => { if (!access.writer) throw new Error('writer lost'); },
+      nativeBitget: nativeUta ? { load: () => access.available ? access.account : null } : null,
     });
     return { store, engine };
   };
@@ -56,9 +63,14 @@ async function fixture(t: TestContext, maker: Maker, mode: BinanceAccountMode, r
     await context.engine.refreshMarket({ force: true });
   };
   const { engine } = context;
-  await engine.configureBitgetAccount({
-    source: 'dedicated', apiKey: 'fake-bg-key', apiSecret: 'fake-bg-secret', passphrase: 'fake-bg-pass',
-  }, { requestId: 'setup-bg' });
+  if (nativeUta) {
+    const { source, importId } = engine.stateView().accounts.trading.find(a => a.venue === 'bitget')!;
+    await engine.configureBitgetAccount({ source, importId }, { requestId: 'setup-native' });
+  } else {
+    await engine.configureBitgetAccount({
+      source: 'dedicated', apiKey: 'fake-bg-key', apiSecret: 'fake-bg-secret', passphrase: 'fake-bg-pass',
+    }, { requestId: 'setup-bg' });
+  }
   await engine.configureBinanceAccount({
     source: 'dedicated', accountMode: mode, apiKey: 'fake-bn-key', apiSecret: 'fake-bn-secret',
   }, { requestId: 'setup-bn' });
@@ -82,13 +94,13 @@ async function fixture(t: TestContext, maker: Maker, mode: BinanceAccountMode, r
     assert.equal(pre.totalKoruShares, '10');
     const payload = { ...params, previewId: pre.previewId, requestDigest: pre.requestDigest,
       expectedTermsRevision: pre.expectedTermsRevision, expectedTermsHash: pre.requiresTermsHash ?? undefined };
-    const request = { requestId: `paired-${action}`, sessionId: 'offline' };
+    const request = { requestId: `paired-${action}-${pre.previewId}`, sessionId: 'offline' };
     return {
       pre,
       execute: () => open ? context.engine.executeOpen(payload, request) : context.engine.executeClose(payload, request),
     };
   };
-  return { h, paths, prepare, net, restart, get engine() { return context.engine; }, get store() { return context.store; } };
+  return { h, paths, prepare, net, restart, access, get engine() { return context.engine; }, get store() { return context.store; } };
 }
 
 for (const maker of ['binance', 'bitget'] as const) {
@@ -792,4 +804,260 @@ test('挂单已受理但首次写盘失败时按客户号撤余，保留意图�
   assert.equal(h.orders.length, 1);
   assert.equal(h.orders[0].status, 'canceled');
   assert.equal(store.listUnresolvedOrders()[0].clOrdId, h.orders[0].clOrdId);
+});
+
+test('拒单先到、追价核仓才看见同一张真实挂单时，按原号查撤核余并保留冲突，不挂第二张', async t => {
+  const f = await fixture(t, 'binance', 'standard', 0, 20, 3);
+  const { h, engine, net, store } = f;
+  h.behavior.placeMode = () => ({ fillQty: '0', stayLive: true });
+  let rejects = 0;
+  const cancels: string[] = [];
+  net.fetch = async (url, init) => {
+    const { pathname, searchParams } = new URL(url);
+    const response = await h.fetch(url, init);
+    if (pathname === '/fapi/v1/order') {
+      if (init.method === 'POST' && rejects++ === 0) return Response.json({ code: -5022, msg: 'post only rejected' }, { status: 400 });
+      if (init.method === 'DELETE') cancels.push(searchParams.get('orderId') ?? '');
+    }
+    return response;
+  };
+  const input = { targetKoruUsd: 2500, sliceUsd: 5000 };
+  const pre = await engine.previewOpen(input);
+  assert.equal(pre.ok, true, pre.blockers.join());
+  const { job } = await engine.executeOpen({ ...input, previewId: pre.previewId, requestDigest: pre.requestDigest },
+    { requestId: 'reject-before-live' });
+  assert.equal(h.orders.length, 1, job.message ?? '');
+  assert.equal(rejects, 1);
+  const original = h.orders[0];
+  assert.equal(original.status, 'canceled', job.message ?? '');
+  assert.deepEqual(cancels, [original.ordId]);
+  assert.equal(job.status, 'attention');
+  const [pending] = store.listUnresolvedOrders();
+  assert.equal(pending.remoteOrdId, original.ordId);
+  assert.equal(pending.clOrdId, original.clOrdId);
+  assert.equal(pending.status, 'uncertain');
+  assert.match(pending.lastError ?? '', /冲突/);
+  await f.restart();
+  await f.engine.tickAuto();
+  assert.equal(f.store.listUnresolvedOrders().length, 1);
+  assert.equal(h.placedRequests.length, 1);
+  assert.equal(cancels.length, 1);
+});
+
+test('海力士 L234 才出现已拒 KORU 原单，仅查撤一次且入账最后 3 股，冲突仍待核', async t => {
+  const f = await fixture(t, 'binance', 'standard', 1.5, 500, 3);
+  const { h, net, store } = f;
+  h.behavior.placeMode = (venue, b) => venue === 'binance' && b.symbol === KORU_SYMBOL ? { fillQty: '0', stayLive: true } : 'fill';
+  let exposed = false;
+  const cancels: string[] = [];
+  net.fetch = async (url, init) => {
+    const { pathname, searchParams } = new URL(url);
+    const original = h.orders.find(o => o.symbol === KORU_SYMBOL);
+    if (original && pathname === '/fapi/v1/order' && init.method === 'DELETE') {
+      cancels.push(searchParams.get('orderId') ?? '');
+      h.appendFill(original, '3', original.price);
+    }
+    const res = await h.fetch(url, init);
+    if (pathname === '/fapi/v1/order' && init.method === 'POST' && new URLSearchParams(String(init.body)).get('symbol') === KORU_SYMBOL) {
+      return Response.json({ code: -5022, msg: 'post only rejected' }, { status: 400 });
+    }
+    if (original && pathname.endsWith('/openOrders')) {
+      // 海力士对冲已经完成，BN 原单终态已入账且 L234 屏障仍在。
+      const hedge = h.orders.find(o => o.venue === 'bitget' && o.symbol !== KORU_SYMBOL);
+      const lead = h.orders.find(o => o.venue === 'binance' && o.symbol !== KORU_SYMBOL);
+      if (!exposed && hedge && lead && store.getOrder(hedge.clOrdId)?.status === 'filled'
+        && store.getOrder(original.clOrdId)?.status === 'rejected'
+        && store.getAccountPosition('binance', h.venues.binance.uid)?.settledOrderBarriers[lead.clOrdId]) {
+        exposed = true;
+        return res;
+      }
+      return Response.json([]);
+    }
+    return res;
+  };
+  const { job, state } = await (await f.prepare('open')).execute();
+  const [maker, extra] = h.orders.filter(o => o.symbol === KORU_SYMBOL);
+  assert.equal(exposed, true, job.message ?? '');
+  assert.equal(extra, undefined);
+  assert.deepEqual(cancels, [maker.ordId]);
+  assert.equal(maker.status, 'canceled');
+  assert.equal(job.status, 'attention');
+  const o = store.getOrder(maker.clOrdId)!;
+  assert.equal(o.status, 'uncertain');
+  assert.equal(o.bookedFilledQty, '3');
+  assert.equal(state.exposure.koruCounterShortShares, '3');
+  assert.match(o.receiptConflict ?? '', /冲突/);
+});
+
+test('拒单后挂单列表仅客户号相同而数量不符，不按客户号撤余或继续追价', async t => {
+  const { h, net, prepare, paths } = await fixture(t, 'binance', 'standard', 0, 0, 3);
+  h.behavior.placeMode = () => ({ fillQty: '0', stayLive: true });
+  net.fetch = async (url, init) => {
+    const { pathname } = new URL(url);
+    const res = await h.fetch(url, init);
+    if (pathname === '/fapi/v1/order' && init.method === 'POST') {
+      return Response.json({ code: -5022, msg: 'post only rejected' }, { status: 400 });
+    }
+    if (pathname.endsWith('/openOrders') && h.orders.length) {
+      const rows = await res.json() as Record<string, unknown>[];
+      return Response.json(rows.map(o => ({ ...o, origQty: '20' })));
+    }
+    return res;
+  };
+  const { job } = await (await prepare('open')).execute();
+  assert.notEqual(job.status, 'completed');
+  assert.equal(h.orders.length, 1);
+  assert.equal(h.orders[0].status, 'live');
+  assert.equal(paths.includes('DELETE /fapi/v1/order'), false);
+});
+
+test('导入 UTA 的凭据版本或密钥在预览后变化，旧预览零发单', async t => {
+  const f = await fixture(t, 'bitget', 'standard', 0, 0, 1, true);
+  for (const change of [
+    () => { f.access.account.credentialVersion++; },
+    () => { f.access.account.passphrase += '-changed'; },
+  ]) {
+    const { execute } = await f.prepare('open');
+    change();
+    await assert.rejects(execute, { code: 'preview_stale' });
+    assert.equal(f.h.orders.length, 0);
+  }
+});
+
+test('BN 成交后 UTA 同 UID 凭据版本变化，停增且不以新凭据发出对冲', async t => {
+  const f = await fixture(t, 'binance', 'standard', 0, 0, 1, true);
+  f.net.fetch = async (url, init) => {
+    const res = await f.h.fetch(url, init);
+    if (new URL(url).pathname === '/fapi/v1/order' && init.method === 'POST') f.access.account.credentialVersion++;
+    return res;
+  };
+  const { job, state } = await (await f.prepare('open')).execute();
+  assert.equal(job.status, 'attention', job.message ?? '');
+  assert.match(job.message ?? '', /L207/);
+  assert.deepEqual(f.h.orders.map(o => o.venue), ['binance']);
+  assert.equal(state.exposure.koruCounterShortShares, '10');
+});
+
+test('UTA 挂单后凭据版本不符禁撤，重启无凭据或失租保留接管，恢复原身份才查撤一次', async t => {
+  const f = await fixture(t, 'bitget', 'standard', 0, 0, 1, true);
+  f.h.behavior.placeMode = () => ({ fillQty: '0', stayLive: true });
+  f.net.fetch = async (url, init) => {
+    const res = await f.h.fetch(url, init);
+    if (new URL(url).pathname === '/api/v3/trade/place-order') f.access.account.credentialVersion = 2;
+    return res;
+  };
+  const { job } = await (await f.prepare('open')).execute();
+  const [original] = f.h.orders;
+  const assertPending = () => {
+    assert.equal(f.h.orders.length, 1);
+    assert.equal(original.status, 'live');
+    assert.equal(f.paths.includes('POST /api/v3/trade/cancel-order'), false);
+    assert.equal(f.store.listUnresolvedOrders()[0]?.clOrdId, original.clOrdId);
+  };
+  assert.equal(job.status, 'attention', job.message ?? '');
+  assertPending();
+  f.access.available = false;
+  await f.restart();
+  await f.engine.tickAuto();
+  assertPending();
+  f.access.available = true;
+  await f.engine.tickAuto();
+  assertPending();
+  f.access.account.credentialVersion = 1;
+  f.access.writer = false;
+  await assert.rejects(() => f.engine.tickAuto(), /writer lost/);
+  assertPending();
+  f.access.writer = true;
+  await f.engine.tickAuto();
+  await f.engine.tickAuto();
+  assert.equal(f.h.orders.length, 1);
+  assert.equal(original.status, 'canceled');
+  assert.equal(f.paths.filter(p => p === 'POST /api/v3/trade/cancel-order').length, 1);
+  assert.equal(f.store.getOrder(original.clOrdId)?.bookedFilledQty, '0');
+});
+
+test('UTA 发单后首次写盘失败，兜底按客户号查到异主时记冲突且不撤', async t => {
+  const f = await fixture(t, 'bitget', 'standard', 0, 0, 1, true);
+  f.h.behavior.placeMode = () => ({ fillQty: '0', stayLive: true });
+  f.h.behavior.queryMismatchClOrdId = { bitget: true };
+  const persist = f.store.recordOrderProgress;
+  f.store.recordOrderProgress = () => {
+    f.store.recordOrderProgress = persist;
+    throw new Error('模拟写盘失败');
+  };
+  const { job, state } = await (await f.prepare('open')).execute();
+  assert.equal(state.ledgerBlocked, true);
+  assert.equal(job.status, 'attention');
+  assert.equal(f.h.orders.length, 1);
+  assert.equal(f.h.orders[0].status, 'live');
+  assert.equal(f.store.getOrder(f.h.orders[0].clOrdId)?.ownerConflict, true);
+  assert.ok(f.paths.includes('GET /api/v3/trade/order-info'));
+  assert.equal(f.paths.includes('POST /api/v3/trade/cancel-order'), false);
+});
+
+test('人工核单时首笔 L234 看见另一未决原单部成，下笔详情报零不能覆盖刚保存的下界', async t => {
+  const f = await fixture(t, 'binance', 'standard', 1.5);
+  const { h, net, store } = f;
+  h.behavior.placeMode = () => ({ fillQty: '0', stayLive: true });
+  h.behavior.queryMode = () => 'error_500';
+  net.fetch = async (url, init) => {
+    if (init.method === 'DELETE') throw new Error('模拟撤单请求中断');
+    return h.fetch(url, init);
+  };
+  await (await f.prepare('open')).execute();
+  const orders = store.listUnresolvedOrders();
+  assert.equal(orders.length, 2);
+  const second = orders[1]!;
+  h.behavior.queryMode = undefined;
+  let exposed = false;
+  net.fetch = async (url, init) => {
+    const res = await h.fetch(url, init);
+    if (new URL(url).pathname.endsWith('/openOrders') && !exposed) {
+      const rows = await res.json() as Record<string, unknown>[];
+      exposed = rows.some(o => o.clientOrderId === second.clOrdId);
+      return Response.json(rows.map(o => o.clientOrderId === second.clOrdId
+        ? { ...o, status: 'PARTIALLY_FILLED', executedQty: '3', avgPrice: second.price } : o));
+    }
+    return res;
+  };
+  const result = await f.engine.reconcile({}, { requestId: 'manual-review-two' });
+  assert.ok(exposed);
+  const persisted = store.getOrder(second.clOrdId)!;
+  assert.equal(persisted.filledQty, '3');
+  assert.equal(persisted.bookedFilledQty, '0');
+  assert.equal(persisted.status, 'uncertain');
+  assert.equal(result.job.status, 'attention');
+});
+
+test('重启接管时首笔 L234 才收到另一合约已拒挂单，持锁查撤同任务原单且不补发', async t => {
+  const f = await fixture(t, 'binance', 'standard', 1.5);
+  const { h, net } = f;
+  h.behavior.placeMode = () => ({ fillQty: '0', stayLive: true });
+  h.behavior.queryMode = () => 'error_500';
+  net.fetch = async (url, init) => {
+    if (init.method === 'DELETE') throw new Error('模拟撤单请求中断');
+    const res = await h.fetch(url, init);
+    const { pathname } = new URL(url);
+    if (pathname.endsWith('/openOrders')) return Response.json([]);
+    if (pathname === '/fapi/v1/order' && init.method === 'POST' && new URLSearchParams(String(init.body)).get('symbol') === KORU_SYMBOL) {
+      await new Promise(resolve => setTimeout(resolve, 20));
+      return Response.json({ code: -5022, msg: 'post only rejected' }, { status: 400 });
+    }
+    return res;
+  };
+  const result = await (await f.prepare('open')).execute();
+  const lead = h.orders.find(o => o.symbol === KORU_SYMBOL)!;
+  assert.equal(result.job.status, 'attention');
+  assert.equal(f.store.listUnresolvedOrders().length, 1);
+  assert.equal(f.store.getOrder(lead.clOrdId)?.status, 'rejected');
+  await f.restart();
+  h.behavior.queryMode = undefined;
+  net.fetch = h.fetch;
+  await f.engine.tickAuto();
+  assert.equal(h.orders.length, 2);
+  assert.ok(h.orders.every(o => o.status === 'canceled'));
+  const pending = f.store.listUnresolvedOrders();
+  assert.equal(pending.length, 1);
+  assert.equal(pending[0].clOrdId, lead.clOrdId);
+  assert.match(pending[0].receiptConflict ?? '', /冲突/);
 });

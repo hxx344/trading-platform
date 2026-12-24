@@ -1,12 +1,13 @@
 import { ALL_SYMBOLS, KORU_SYMBOL, type BitgetKoruConfig as Config, type BitgetKoruMarketView as Market,
   type BitgetKoruSymbol as Symbol, type BitgetKoruVenue as Venue } from './types.ts';
 import { available, bookValue, entryQuote, feeRate, money, sideSign } from './economics.ts';
-import { computeTieredMargin, findLegQuote, getTiersFor, openingRiskPrice, pairOrderType, pairSizeIssue, parseUtc8TimestampMs, planAlignedFourLegShares,
+import { computeTieredMargin, findLegQuote, getActiveHynixSymbols, getTiersFor, openingRiskPrice, openingTiers, pairOrderType, pairSizeIssue, parseUtc8TimestampMs, planAlignedFourLegShares,
   referencePriceOfLeg, shockPct, splittableInput } from './pricing.ts';
 import type { DeskPlan } from './desk-model.ts';
 
 export interface StressAccount {
   venue: Venue;
+  utaLeverage?: Record<string, number>;
   label: string;
   equity: number;
   available: number;
@@ -21,9 +22,9 @@ export function stressPlan(cfg: Config, market: Market, now: number, target: num
   const cutoff = parseUtc8TimestampMs(cfg.dividendTerms.snapshotTimeUtc8);
   const until = hours ? now + hours * 3_600_000 : Math.max(now, cutoff ?? now) + 3_600_000;
   const drop = shockPct(cfg, market);
+  const active = [KORU_SYMBOL, ...(cfg.hynixRatio ? getActiveHynixSymbols(cfg.hynixSplitMode).map(h => h.symbol) : [])];
   const relevant = market.legs.filter(l => (l.venue === 'bitget' || l.venue === cfg.counterVenue)
-    && (l.symbol === KORU_SYMBOL || (cfg.hynixRatio && (cfg.hynixSplitMode === 'split_50_50'
-      || l.symbol === (cfg.hynixSplitMode === 'skhy_only' ? 'SKHYUSDT' : 'SKHYNIXUSDT'))) || bg?.qty[l.symbol] || ct?.qty[l.symbol]));
+    && (active.includes(l.symbol) || bg?.qty[l.symbol] || ct?.qty[l.symbol]));
   const plan: DeskPlan = {
     asOf: now, expiresAt: Math.min(now, bg?.at ?? now, ct?.at ?? now, ...relevant.map(l => l.effectiveBookAt ?? 0)) + cfg.maxBookAgeMs,
     revision: cfg.revision, venue: cfg.counterVenue, account: ct?.label ?? null,
@@ -37,6 +38,12 @@ export function stressPlan(cfg: Config, market: Market, now: number, target: num
     plan.stressIssue = '缺少可核实的双边账户、维持保证金或新鲜盘口';
     return plan;
   }
+  const bgTiers = new Map(active.map(sym => [sym, openingTiers(market, 'bitget', sym, bg.utaLeverage)]));
+  const missing = active.find(sym => !bgTiers.get(sym));
+  if (missing) {
+    plan.stressIssue = `Bitget ${missing} 统一账户杠杆或分档未核实`;
+    return plan;
+  }
   // 在切价到账前不计任何派息。反向外仓按同等绝对名义保守占用，不抵消本模块风险。
   const evaluate = (q: number, show: boolean, search = false) => {
     const aligned = planAlignedFourLegShares({ ...cfg, market, targetKoruUsd: q });
@@ -48,7 +55,7 @@ export function stressPlan(cfg: Config, market: Market, now: number, target: num
     let fit = true, small = false;
     const account = (a: StressAccount) => {
       let margin = 0, cost = 0, kNotional = 0;
-      const lines: { qty: number; usd: number; sym: Symbol; base: number; sign: number; existing: number }[] = [];
+      const lines: { qty: number; usd: number; projected: number; sym: Symbol; base: number; sign: number; existing: number }[] = [];
       for (const sym of ALL_SYMBOLS) {
         const added = size.get(sym) ?? 0;
         const existing = a.qty[sym];
@@ -59,7 +66,6 @@ export function stressPlan(cfg: Config, market: Market, now: number, target: num
         const sign = sideSign(a.venue, sym);
         const qty = existing + added;
         const usd = qty * px;
-        if (sym === KORU_SYMBOL) kNotional = usd;
         let projected = usd;
         if (added) {
           const book = bookValue(cfg, leg, sign * added);
@@ -77,11 +83,17 @@ export function stressPlan(cfg: Config, market: Market, now: number, target: num
           cost += Math.max(0, feeRate(cfg, leg)) * reserved
             + (cfg.counterVenue === 'binance' ? Math.max(0, sign * impact) : Math.abs(impact));
         }
-        const tiers = getTiersFor(market, a.venue, sym).tiers;
+        if (sym === KORU_SYMBOL) kNotional = projected;
+        const rules = a.venue === 'bitget' ? bgTiers.get(sym) : null;
+        if (added && rules && projected > rules.maxUsd) {
+          fit = false;
+          if (show) plan.stressIssue = `Bitget ${sym} 超出统一账户已核实档位`;
+        }
+        const tiers = rules?.tiers ?? getTiersFor(market, a.venue, sym).tiers;
         const before = computeTieredMargin(existing * px, existing, tiers);
         const after = computeTieredMargin(projected, qty, tiers);
         margin += Math.max(0, after.imUsd - before.imUsd);
-        lines.push({ qty, usd, sym, base: before.mmUsd, sign, existing: existing * px });
+        lines.push({ qty, usd, projected, sym, base: before.mmUsd, sign, existing: existing * px });
       }
       if (margin + cost > a.available) fit = false;
       const buffer = (k: number, h: number) => {
@@ -89,7 +101,7 @@ export function stressPlan(cfg: Config, market: Market, now: number, target: num
         for (const l of lines) {
           const shock = (l.sym === KORU_SYMBOL ? k : h) / 100;
           equity += (l.usd - l.existing) * l.sign * shock - l.existing * Math.abs(shock);
-          const shocked = computeTieredMargin(l.usd * Math.max(0, 1 + shock), l.qty, getTiersFor(market, a.venue, l.sym).tiers).mmUsd;
+          const shocked = computeTieredMargin(l.projected * Math.max(0, 1 + shock), l.qty, getTiersFor(market, a.venue, l.sym).tiers).mmUsd;
           mm += shocked;
           incremental += Math.max(0, shocked - l.base);
         }
@@ -102,7 +114,7 @@ export function stressPlan(cfg: Config, market: Market, now: number, target: num
     const b = account(bg), c = account(ct);
     const downside = b(-drop, 2), upside = c(Math.max(drop, cfg.warnCounterDivergencePct), -2);
     if (downside <= 0 || upside <= 0) fit = false;
-    if (show) {
+    if (show && !plan.stressIssue) {
       for (const k of [-drop, 0, Math.max(drop, cfg.warnCounterDivergencePct)]) {
         for (const h of [-2, 0, 2]) {
           const left = money(b(k, h)), right = money(c(k, h));
@@ -120,7 +132,7 @@ export function stressPlan(cfg: Config, market: Market, now: number, target: num
   };
   const current = evaluate(target, !!plan.quote);
   const overLimit = cfg.counterVenue === 'binance' ? current.amount > money(capitalLimit) : target > capitalLimit;
-  if (!current.fit || current.small || overLimit) plan.stressIssue = '试算量超出资金、深度、步长或压力约束';
+  if (!current.fit || current.small || overLimit) plan.stressIssue ??= '试算量超出资金、深度、步长或压力约束';
   let lo = 0, hi = capitalLimit;
   // 理论上限可能恰好是可开的一整步，单纯二分会少算一步。
   const limit = cfg.counterVenue === 'binance' ? evaluate(capitalLimit, false, true) : null;

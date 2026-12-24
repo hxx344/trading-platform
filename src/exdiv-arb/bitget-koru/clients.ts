@@ -5,7 +5,7 @@
 import { OrderOwnerConflict } from '../../connector.ts';
 import { add, cmp, isMultiple, isZero, mul, sub } from '../../decimal.ts';
 import { BITGET_DENIED_CODES, BitgetAccountDenied, verifyBitgetAccount } from '../../live/bitget-account.ts';
-import { UTA, UTA_REJECTED, checkUtaSettings, utaActiveOrders, utaOrder, utaOrderId, utaPage, utaPageParams, utaPlace, utaPositions } from '../../live/bitget-uta.ts';
+import { UTA, UTA_CLIENT_ID, UTA_REJECTED, checkUtaSettings, utaActiveOrders, utaOrder, utaOrderId, utaPage, utaPageParams, utaPlace, utaPositions } from '../../live/bitget-uta.ts';
 import { BITGET_HOST, BITGET_PRODUCT_TYPE, bitgetHeaders, bitgetQuery, type BitgetCredentials } from '../../live/bitget-signing.ts';
 import { exchange, isRecord, type FetchLike, type HttpReply } from '../../live/http.ts';
 import { OKX_DENIED_CODES, OKX_USER_ID } from '../../live/okx-account.ts';
@@ -69,6 +69,11 @@ const BITGET_NOT_FOUND = new Set(['40109', '43001']);
 const BITGET_NOTHING_TO_CANCEL = new Set(['22001', '43004']);
 const BITGET_REJECTED = new Set(['40017', '40020', '40304', '40305', '40402', '40762', '40924', '43011', '43012', '45110']);
 const BITGET_TIMESTAMP = new Set(['40005', '40008', '40078']);
+// V3 明确的参数、可开/可平数量及订单额度拒绝。25212 重号、25209 流动性不足都须按原号核实。
+const UTA_ORDER_REJECTED = new Set([
+  ...UTA_REJECTED, '25200', '25211', '25229', '25230', '25231', '25232', '25233', '25234',
+  '25235', '25236', '25237', '25238', '25242', '25244',
+]);
 
 const BINANCE_REJECTED = new Set([
   -1002, -1003, -1008, -1013, -1015, -1020, -1022,
@@ -165,6 +170,13 @@ export interface RemotePendingOrderInfo {
   isAlgo: boolean;
 }
 
+export interface UtaOrderIdentity {
+  category: string;
+  symbol: string;
+  ordId: string;
+  clOrdId: string;
+}
+
 export interface RemoteOrderDetailInfo {
   positionSide?: 'long' | 'short' | 'net';
   /** 市价单的交易所参考价统一为 0，成交价仅取已核实的逐笔。 */
@@ -235,7 +247,8 @@ export interface VenuePrivateClient {
   verifyCredentials(creds: LiveCredentials, signal: AbortSignal, mode?: BinanceAccountMode): Promise<VerifiedAccountInfo>;
   readBalance(creds: LiveCredentials, signal: AbortSignal, mode?: BinanceAccountMode): Promise<RemoteBalanceInfo>;
   readPositions(creds: LiveCredentials, posMode: 'one-way' | 'hedge', signal: AbortSignal, mode?: BinanceAccountMode): Promise<RemotePositionInfo[]>;
-  readPendingOrders(creds: LiveCredentials, signal: AbortSignal, mode?: BinanceAccountMode): Promise<{ orders: RemotePendingOrderInfo[]; algos: RemotePendingOrderInfo[]; utaLeverage?: Record<string, number> }>;
+  readPendingOrders(creds: LiveCredentials, signal: AbortSignal, mode?: BinanceAccountMode,
+    onUtaIdentity?: (row: UtaOrderIdentity) => void): Promise<{ orders: RemotePendingOrderInfo[]; algos: RemotePendingOrderInfo[]; utaLeverage?: Record<string, number> }>;
   readTiers(creds: LiveCredentials | null, symbol: BitgetKoruSymbol, signal: AbortSignal, mode?: BinanceAccountMode): Promise<VenueTierResult>;
   placeOrder(
     creds: LiveCredentials,
@@ -374,6 +387,26 @@ function bitgetSymbol(raw: unknown): string {
   return identifier(raw, 'Bitget 合约').toUpperCase();
 }
 
+function utaIdentity(row: Record<string, unknown>): UtaOrderIdentity {
+  return {
+    category: typeof row.category === 'string' ? row.category : '',
+    symbol: typeof row.symbol === 'string' ? row.symbol : '',
+    ordId: typeof row.orderId === 'string' || Number.isSafeInteger(row.orderId) ? String(row.orderId) : '',
+    clOrdId: typeof row.clientOid === 'string' ? row.clientOid : '',
+  };
+}
+
+// 只把有明确反证的原号归属标成冲突。缺字段和普通解析错误仍走读失败，不可当成零成交。
+type UtaOrderRef = { symbol?: string; ordId?: string | null; clOrdId?: string | null };
+function assertUtaOwner(raw: unknown, ref: UtaOrderRef, kind: 'read-failed' | 'uncertain') {
+  if (!isRecord(raw)) return;
+  const { category, symbol, ordId, clOrdId } = utaIdentity(raw);
+  if ((clOrdId && ref.clOrdId && clOrdId !== ref.clOrdId) || (ordId && ref.ordId && ordId !== ref.ordId)
+    || (symbol && ref.symbol && symbol !== ref.symbol) || (category && category !== BITGET_PRODUCT_TYPE)) {
+    throw new OrderOwnerConflict(kind, 'Bitget 统一账户委托号、客户号或合约归属冲突，禁止自动撤余');
+  }
+}
+
 function collectFill(byTradeId: Map<string, BitgetKoruOrderFill>, fill: BitgetKoruOrderFill, venue: BitgetKoruVenue): void {
   const prev = byTradeId.get(fill.tradeId);
   if (prev && (prev.ordId !== fill.ordId || prev.symbol !== fill.symbol || prev.side !== fill.side
@@ -426,9 +459,17 @@ export function createBitgetClient(options: VenueClientOptions = {}): VenuePriva
     return reply;
   }
 
-  async function signedGet(creds: LiveCredentials, path: string, params: Record<string, string>, signal: AbortSignal, allowNotFound = false): Promise<unknown> {
+  async function signedGet(creds: LiveCredentials, path: string, params: Record<string, string>, signal: AbortSignal,
+    allowNotFound = false, utaRef?: UtaOrderRef): Promise<unknown> {
     const reply = await signedReply(creds, path, params, signal);
     const env = parseBitgetEnvelope(reply);
+    if (utaRef) {
+      assertUtaOwner(env.data, utaRef, 'read-failed');
+      // 同一页前一笔格式坏或费用缺失，也不能吞掉后一笔的明确异主证据。
+      if (path === UTA.fills && isRecord(env.data) && Array.isArray(env.data.list)) {
+        for (const row of env.data.list) assertUtaOwner(row, utaRef, 'read-failed');
+      }
+    }
     if (reply.status === 200 && env.code === '00000') {
       if (allowNotFound && env.data == null) throw new VenueClientError('bitget', 'read-failed', 'Bitget 查单成功但返回空数据（L093）');
       return env.data;
@@ -469,6 +510,9 @@ export function createBitgetClient(options: VenueClientOptions = {}): VenuePriva
       return isNotSent ? { kind: 'not-sent', message: msg } : { kind: 'uncertain', message: msg };
     }
     const env = parseBitgetEnvelope(reply);
+    if (path === UTA.place || path === UTA.cancel) {
+      assertUtaOwner(env.data, { symbol: callOpts.symbol, clOrdId: callOpts.clientOid, ordId: bodyObj.orderId }, 'uncertain');
+    }
     if (reply.status === 200 && env.code === '00000') return { kind: 'ok', data: env.data };
     if (reply.status >= 500 || reply.status === 429 || !env.code) {
       return { kind: 'uncertain', code: env.code ?? undefined, message: redactSecrets(`Bitget POST ${path} 未确认（HTTP ${reply.status}, code=${env.code ?? 'null'} ${env.msg}）`, creds) };
@@ -477,7 +521,7 @@ export function createBitgetClient(options: VenueClientOptions = {}): VenuePriva
       return { kind: 'nothing_to_cancel', code: env.code, message: redactSecrets(env.msg || `code=${env.code}`, creds) };
     }
     if ((Object.hasOwn(BITGET_DENIED_CODES, env.code) || BITGET_TIMESTAMP.has(env.code) || BITGET_REJECTED.has(env.code)
-      || (path === UTA.place && [200, 400].includes(reply.status) && UTA_REJECTED.has(env.code)))
+      || (path === UTA.place && [200, 400].includes(reply.status) && UTA_ORDER_REJECTED.has(env.code)))
       && isBitgetWriteRefusal(env.raw, { clientOid: callOpts.clientOid, symbol: callOpts.symbol })) {
       return { kind: 'rejected', code: env.code, message: redactSecrets(`Bitget 拒绝（${env.code}）：${env.msg}`, creds) };
     }
@@ -586,9 +630,27 @@ export function createBitgetClient(options: VenueClientOptions = {}): VenuePriva
       return out;
     },
 
-    async readPendingOrders(creds, signal): Promise<{ orders: RemotePendingOrderInfo[]; algos: RemotePendingOrderInfo[]; utaLeverage?: Record<string, number> }> {
+    async readPendingOrders(creds, signal, _mode, onUtaIdentity): Promise<{ orders: RemotePendingOrderInfo[]; algos: RemotePendingOrderInfo[]; utaLeverage?: Record<string, number> }> {
       if (creds.bitgetUtaUid) {
-        const get = (path: string, params: Record<string, string>) => signedGet(creds, path, params, signal);
+        const get = async (path: string, params: Record<string, string>) => {
+          const data = await signedGet(creds, path, params, signal);
+          if (path === UTA.orders && isRecord(data) && Array.isArray(data.list)) {
+            // 逐页先交给本账户的执行器比对原号。后续字段、游标和策略单读取失败不能掩盖已知异主。
+            if (onUtaIdentity) {
+              for (const row of data.list) if (isRecord(row)) onUtaIdentity(utaIdentity(row));
+            }
+            // 共享挂单读取器会把 posSide 归一为 net，归一前只校验模块合约的单向全仓回显。
+            for (const row of data.list) {
+              if (!isRecord(row) || !TARGET_SYMBOLS.has(String(row.symbol))) continue;
+              const expected = (tradeSide(row.side) === 'buy') !== reduceFlag(row.reduceOnly) ? 'long' : 'short';
+              if (row.holdMode !== 'one_way_mode' || row.marginMode !== 'crossed'
+                || (row.posSide && row.posSide !== 'net' && row.posSide !== expected)) {
+                throw new ShapeError('Bitget 统一账户挂单与单向全仓持仓方向不符');
+              }
+            }
+          }
+          return data;
+        };
         const utaLeverage = checkUtaSettings(await get(UTA.settings, {}), creds.bitgetUtaUid, ALL_SYMBOLS);
         const { orders, plans } = await utaActiveOrders(get);
         const parse = (rows: Record<string, unknown>[], isAlgo: boolean): RemotePendingOrderInfo[] => {
@@ -597,12 +659,13 @@ export function createBitgetClient(options: VenueClientOptions = {}): VenuePriva
             const ordId = identifier(row.orderId, '委托编号');
             if (seen.has(ordId)) throw new ShapeError('Bitget 统一账户挂单重复');
             seen.add(ordId);
+            const symbol = bitgetSymbol(row.symbol) as BitgetKoruSymbol;
+            if (!isAlgo) return pendingOrder('bitget', row, symbol);
             return {
-              venue: 'bitget', symbol: bitgetSymbol(row.symbol) as BitgetKoruSymbol, ordId, isAlgo,
+              venue: 'bitget', symbol, ordId, isAlgo,
               clOrdId: typeof row.clientOid === 'string' ? row.clientOid : '', side: tradeSide(row.side),
-              reduceOnly: isAlgo ? false : reduceFlag(row.reduceOnly), orderType: isAlgo ? 'strategy' : String(row.orderType),
-              tif: isAlgo ? 'plan' : String(row.force), qty: amount(row.size ?? '0', '委托量', 'nonnegative'),
-              filledQty: isAlgo ? '0' : amount(row.baseVolume, '累计成交量', 'nonnegative'), price: String(row.price || row.triggerPrice || '0'),
+              reduceOnly: false, orderType: 'strategy', tif: 'plan', qty: amount(row.size ?? '0', '委托量', 'nonnegative'),
+              filledQty: '0', price: String(row.price || row.triggerPrice || '0'),
             };
           });
         };
@@ -735,6 +798,9 @@ export function createBitgetClient(options: VenueClientOptions = {}): VenuePriva
 
     async placeOrder(creds, input, options): Promise<PlaceOrderOutcome> {
       try {
+        if (creds.bitgetUtaUid && (typeof input.clOrdId !== 'string' || !UTA_CLIENT_ID.test(input.clOrdId))) {
+          throw new ShapeError('Bitget 统一账户客户订单号无效');
+        }
         validateOrderInput('bitget', input, currentRule);
       } catch (err) {
         return { kind: 'not-sent', message: describe(err) };
@@ -767,11 +833,13 @@ export function createBitgetClient(options: VenueClientOptions = {}): VenuePriva
           kind: 'rejected',
           code: res.code,
           message: res.message,
-          postOnlyRejected: input.orderType === 'post_only' && /post[ _-]?only/i.test(res.message),
+          // V3 的 25234 也会提到 post-only，但表示订单额度不足，不可据此追价。
+          postOnlyRejected: !creds.bitgetUtaUid && input.orderType === 'post_only' && /post[ _-]?only/i.test(res.message),
         };
       }
       try {
         const data = record(res.data, 'Bitget 下单回执');
+        if (creds.bitgetUtaUid && data.clientOid !== input.clOrdId) throw new ShapeError('统一账户下单回执缺少原客户号');
         if (data.clientOid !== undefined && data.clientOid !== null && data.clientOid !== input.clOrdId) {
           throw new ShapeError('回执 clientOid 不一致');
         }
@@ -793,17 +861,14 @@ export function createBitgetClient(options: VenueClientOptions = {}): VenuePriva
         symbol: params.symbol,
         ...(params.ordId ? { orderId: params.ordId } : { clientOid: params.clOrdId! }),
       };
-      const raw = creds.bitgetUtaUid ? await signedGet(creds, UTA.detail, utaOrderId(query), signal, true)
+      const raw = creds.bitgetUtaUid ? await signedGet(creds, UTA.detail, utaOrderId(query), signal, true, params)
         : await signedGet(creds, '/api/v2/mix/order/detail', query, signal, true);
-      if (creds.bitgetUtaUid && isRecord(raw) && params.clOrdId && typeof raw.clientOid === 'string' && raw.clientOid && raw.clientOid !== params.clOrdId) {
-        throw new OrderOwnerConflict('read-failed', 'Bitget 统一账户原号返回另一客户订单号，禁止自动撤余');
-      }
-      const data = creds.bitgetUtaUid && raw !== null ? utaOrder(raw) : raw;
-      if (data === null) return null;
-      if (!isRecord(data) || Object.keys(data).length === 0) {
+      if (raw === null) return null;
+      if (!isRecord(raw) || Object.keys(raw).length === 0) {
         throw new VenueClientError('bitget', 'read-failed', 'Bitget 查单成功但返回空数据（L093）');
       }
       try {
+        const data = creds.bitgetUtaUid ? utaOrder(raw) : raw;
         if (bitgetSymbol(data.symbol) !== params.symbol) {
           throw new ShapeError(`Bitget 查单合约不一致：期望 ${params.symbol}，返回 ${String(data.symbol ?? '')}`);
         }
@@ -827,7 +892,8 @@ export function createBitgetClient(options: VenueClientOptions = {}): VenuePriva
         let reportedFee = fee ?? totalFee;
         if (creds.bitgetUtaUid && data.feeDetail != null) {
           const entries = list(data.feeDetail, 'Bitget 统一账户委托手续费', 100);
-          if (entries.length) {
+          // 仅在 V3 零成交时跳过双空的手续费占位。实成不得拿占位值当作零费用。
+          if (entries.length && !(isZero(filledQty) && entries.every(e => isRecord(e) && e.fee === null && e.feeCoin === null))) {
             let total = '0';
             for (const item of entries) {
               const entry = record(item, 'Bitget 统一账户手续费');
@@ -857,6 +923,7 @@ export function createBitgetClient(options: VenueClientOptions = {}): VenuePriva
           updatedAt: optionalMillis(data.uTime ?? data.cTime, 'uTime') ?? now(),
         };
       } catch (err) {
+        if (err instanceof OrderOwnerConflict) throw err;
         throw new VenueClientError('bitget', 'read-failed', redactSecrets(`Bitget 查单解析失败：${describe(err)}`, creds));
       }
     },
@@ -902,7 +969,8 @@ export function createBitgetClient(options: VenueClientOptions = {}): VenuePriva
       let cursor: string | undefined;
       for (let page = 0; ; page++) {
         if (page >= MAX_PAGES) throw new VenueClientError('bitget', 'read-failed', 'Bitget 成交明细超过分页上限（L093）');
-        const uta = creds.bitgetUtaUid ? utaPage(await signedGet(creds, UTA.fills, { ...utaPageParams(cursor), orderId: params.ordId }, signal), 'fills') : null;
+        const uta = creds.bitgetUtaUid ? utaPage(await signedGet(creds, UTA.fills,
+          { ...utaPageParams(cursor), orderId: params.ordId }, signal, false, params), 'fills') : null;
         const data = uta ? { fillList: uta.rows, endId: uta.next } : record(
           await signedGet(creds, '/api/v2/mix/order/fills', { productType: BITGET_PRODUCT_TYPE, symbol: params.symbol, orderId: params.ordId, limit: String(PAGE_SIZE), ...(cursor ? { idLessThan: cursor } : {}) }, signal),
           'Bitget 成交明细',
@@ -913,7 +981,7 @@ export function createBitgetClient(options: VenueClientOptions = {}): VenuePriva
           if (identifier(row.orderId, 'orderId') !== params.ordId || bitgetSymbol(row.symbol) !== params.symbol) {
             throw new VenueClientError('bitget', 'read-failed', 'Bitget 成交明细归属不一致');
           }
-          if (uta && params.clOrdId && row.clientOid !== undefined && row.clientOid !== params.clOrdId) throw new ShapeError('Bitget 统一账户逐笔委托号不符');
+          if (uta && params.clOrdId && row.clientOid !== params.clOrdId) throw new ShapeError('Bitget 统一账户逐笔缺少原客户号');
           const tradeId = identifier(row.tradeId, 'tradeId');
           const qty = amount(String(row.baseVolume), 'baseVolume', 'positive');
           const price = amount(String(row.price), 'price', 'positive');
@@ -929,7 +997,7 @@ export function createBitgetClient(options: VenueClientOptions = {}): VenuePriva
               }
               fee = add(fee, partFee);
             }
-          } else if (row.feeDetail === undefined && row.feeCoin === 'USDT') {
+          } else if (!uta && row.feeDetail === undefined && row.feeCoin === 'USDT') {
             fee = cashAmount(row.fee, 'fee');
           } else {
             throw new ShapeError('Bitget 逐笔手续费明细缺失或无效');

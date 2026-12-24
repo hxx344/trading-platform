@@ -4,7 +4,7 @@
 // 任一交易所分档接口不可用时回退保守已核验默认分档表并显式标 tierSource = 'fallback'。
 import type { VenueEvent } from './desk-model.ts';
 import { anySignal } from '../../any-signal.mjs';
-import { cmp, mul } from '../../decimal.ts';
+import { cmp, isMultiple, mul } from '../../decimal.ts';
 import { UTA } from '../../live/bitget-uta.ts';
 import { BITGET_HOST, BITGET_PRODUCT_TYPE, bitgetQuery } from '../../live/bitget-signing.ts';
 import { exchange, isRecord, type FetchLike } from '../../live/http.ts';
@@ -160,6 +160,33 @@ function parseOptionalIntervalHours(raw: unknown): number | null {
   return h !== null && h >= 1 && h <= 24 ? h : null;
 }
 
+// V3 的 multiplier 已经是实际价格或股数的倍数，不再沿用经典合约 priceEndStep 的位移。
+function utaStep(multiplier: unknown, precision: unknown, label: string): string {
+  const step = amount(multiplier, label);
+  if (typeof precision !== 'string' || !/^\d{1,2}$/.test(precision) || Number(precision) > 18
+    || !isMultiple(step, pow10(-Number(precision)))) throw new ShapeError(`Bitget V3 ${label} 与精度不符`);
+  return step;
+}
+
+function utaInstrument(row: Record<string, unknown>, symbol: BitgetKoruSymbol): ContractRule {
+  if (row.category !== BITGET_PRODUCT_TYPE || row.type !== 'perpetual' || row.quoteCoin !== 'USDT'
+    || row.baseCoin !== symbol.slice(0, -4)) throw new ShapeError(`Bitget V3 ${symbol} 合约身份不符`);
+  const tickSize = utaStep(row.priceMultiplier, row.pricePrecision, 'priceMultiplier');
+  const quantityStep = utaStep(row.quantityMultiplier, row.quantityPrecision, 'quantityMultiplier');
+  const minQuantity = amount(row.minOrderQty, 'minOrderQty');
+  const limit = amount(row.maxOrderQty, 'maxOrderQty', 'nonnegative');
+  // 仅 V3 限价上限的 0 表示不限量，按本地 decimal 可表示的最大整数归一，绝不借给市价单。
+  const maxQuantity = limit === '0' ? '9'.repeat(60) : limit;
+  if (cmp(minQuantity, maxQuantity) > 0 || cmp(quantityStep, maxQuantity) > 0) {
+    throw new ShapeError(`Bitget V3 ${symbol} 委托数量规则冲突`);
+  }
+  return {
+    venue: 'bitget', symbol, venueSymbol: symbol, tickSize, quantityStep, minQuantity, maxQuantity,
+    ...marketLot(quantityStep, minQuantity, row.maxMarketOrderQty),
+    contractMultiplier: '1', minNotionalUsd: amount(row.minOrderAmount, 'minOrderAmount', 'nonnegative'),
+  };
+}
+
 export function normalizeUtaTiers(rawRows: unknown[]): LeverageTier[] {
   const tiers: LeverageTier[] = [];
   for (const item of rawRows) {
@@ -213,7 +240,8 @@ export function createBitgetKoruMarket(options: BitgetKoruMarketOptions = {}): B
       const qs = bitgetQuery({ symbol, productType: BITGET_PRODUCT_TYPE });
       const depthQs = bitgetQuery({ symbol, productType: BITGET_PRODUCT_TYPE, limit: '15' });
       const [contractsRes, depthRes, tickerRes, fundingRes, tierRes] = await Promise.all([
-        getJson(`${bitgetBase}/api/v2/mix/market/contracts?${bitgetQuery({ productType: BITGET_PRODUCT_TYPE })}`, signal),
+        getJson(uta ? `${bitgetBase}/api/v3/market/instruments?category=${BITGET_PRODUCT_TYPE}&symbol=${symbol}`
+          : `${bitgetBase}/api/v2/mix/market/contracts?${bitgetQuery({ productType: BITGET_PRODUCT_TYPE })}`, signal),
         getJson(`${bitgetBase}/api/v2/mix/market/merge-depth?${depthQs}`, signal),
         getJson(`${bitgetBase}/api/v2/mix/market/ticker?${qs}`, signal),
         getJson(`${bitgetBase}/api/v2/mix/market/current-fund-rate?${qs}`, signal),
@@ -231,30 +259,37 @@ export function createBitgetKoruMarket(options: BitgetKoruMarketOptions = {}): B
       };
 
       const contracts = list(assertBgOk(contractsRes, '合约目录'), '合约目录', 5_000);
-      const specRow = contracts.find(item => isRecord(item) && item.symbol === symbol);
-      if (!isRecord(specRow)) {
-        throw new Error(`Bitget 合约目录缺少 ${symbol} 规格`);
+      const matches = contracts.filter(item => isRecord(item) && item.symbol === symbol);
+      const specRow = matches[0];
+      if (!isRecord(specRow) || matches.length !== 1) throw new Error(`Bitget 合约目录缺少或重复 ${symbol} 规格`);
+      if (uta) {
+        if (specRow.status !== 'online' && specRow.status !== 'limit_open') {
+          throw new ShapeError(`Bitget V3 ${symbol} 交易状态异常`);
+        }
+        leg.tradingState = specRow.status === 'online' ? 'normal' : 'limit_open';
+        leg.spec = utaInstrument(specRow, symbol);
+      } else {
+        if (typeof specRow.symbolStatus === 'string') leg.tradingState = specRow.symbolStatus;
+        const pricePlace = Number(specRow.pricePlace);
+        const endStep = String(specRow.priceEndStep ?? '').trim();
+        if (!/^\d+$/.test(endStep) || !Number.isInteger(pricePlace) || pricePlace < 0 || pricePlace > 18) {
+          throw new Error(`Bitget ${symbol} tickSize 规格无效`);
+        }
+        const tickSize = mul(endStep, pow10(-pricePlace));
+        amount(tickSize, 'tickSize', 'positive');
+        leg.spec = {
+          venue: 'bitget',
+          symbol,
+          venueSymbol: symbol,
+          tickSize,
+          quantityStep: requiredPositiveDecimal(specRow.sizeMultiplier, 'sizeMultiplier'),
+          minQuantity: requiredPositiveDecimal(specRow.minTradeNum, 'minTradeNum'),
+          maxQuantity: requiredPositiveDecimal(specRow.maxOrderQty, 'maxOrderQty'),
+          ...marketLot(specRow.sizeMultiplier, specRow.minTradeNum, specRow.maxMarketOrderQty),
+          contractMultiplier: '1',
+          minNotionalUsd: requiredPositiveDecimal(specRow.minTradeUSDT, 'minTradeUSDT'),
+        };
       }
-      if (typeof specRow.symbolStatus === 'string') leg.tradingState = specRow.symbolStatus;
-      const pricePlace = Number(specRow.pricePlace);
-      const endStep = String(specRow.priceEndStep ?? '').trim();
-      if (!/^\d+$/.test(endStep) || !Number.isInteger(pricePlace) || pricePlace < 0 || pricePlace > 18) {
-        throw new Error(`Bitget ${symbol} tickSize 规格无效`);
-      }
-      const tickSize = mul(endStep, pow10(-pricePlace));
-      amount(tickSize, 'tickSize', 'positive');
-      leg.spec = {
-        venue: 'bitget',
-        symbol,
-        venueSymbol: symbol,
-        tickSize,
-        quantityStep: requiredPositiveDecimal(specRow.sizeMultiplier, 'sizeMultiplier'),
-        minQuantity: requiredPositiveDecimal(specRow.minTradeNum, 'minTradeNum'),
-        maxQuantity: requiredPositiveDecimal(specRow.maxOrderQty, 'maxOrderQty'),
-        ...marketLot(specRow.sizeMultiplier, specRow.minTradeNum, specRow.maxMarketOrderQty),
-        contractMultiplier: '1',
-        minNotionalUsd: requiredPositiveDecimal(specRow.minTradeUSDT, 'minTradeUSDT'),
-      };
 
       const depth = record(assertBgOk(depthRes, '盘口'), 'Bitget 盘口');
       leg.bids = parseLevels(depth.bids, 'bids');

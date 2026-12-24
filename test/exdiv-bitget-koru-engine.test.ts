@@ -108,6 +108,7 @@ test('Bitget UTA 专户和交易账户导入均能核仓、按原号开平并阻
   const e = await setupConfiguredEngine(dir, h, { nativeBitget: { load: () => bg } });
   try {
     assert.equal(JSON.parse(readFileSync(join(dir, EXDIV_BITGET_KORU_ACCOUNTS_FILE), 'utf8')).bitget.uta, true);
+    await e.saveConfig({ makerVenue: 'bitget' }, { requestId: 'uta-maker' });
     const opened = await execWithPreview(e, 'open', { targetKoruUsd: 5000 }, { requestId: 'uta-open' });
     assert.equal(opened.job.status, 'completed', opened.job.message ?? '');
     assert.ok(h.placedRequests.some(r => r.body.timeInForce === 'post_only' && r.body.reduceOnly === 'no'));
@@ -135,6 +136,8 @@ test('Bitget UTA 专户和交易账户导入均能核仓、按原号开平并阻
     assert.equal(h.orders.length, count);
     h.venues.bitget.marginMode = 'cross';
     await e.refreshMarket({ force: true });
+    // 只触发一张 Bitget 原单，确认缺少成交明细时该组不能对冲或自动续发。
+    await e.saveConfig({ hynixRatio: 0 }, { requestId: 'uta-single-symbol' });
     h.behavior.fillsEmptyWhenFilled = { bitget: true };
     const missing = await execWithPreview(e, 'open', { targetKoruUsd: 5000 }, { requestId: 'uta-conflict' });
     assert.equal(missing.job.status, 'attention');
@@ -199,6 +202,7 @@ test('Bitget UTA 挂单同号异主时不自动撤余，不签发后续委托', 
   h.behavior.queryMismatchClOrdId = { bitget: true };
   let e = await setupConfiguredEngine(dir, h);
   try {
+    await e.saveConfig({ makerVenue: 'bitget', hynixRatio: 0 }, { requestId: 'uta-other-role' });
     const result = await execWithPreview(e, 'open', { targetKoruUsd: 5000 }, { requestId: 'uta-other' });
     assert.equal(result.job.status, 'attention');
     assert.equal(h.orders.length, 1);

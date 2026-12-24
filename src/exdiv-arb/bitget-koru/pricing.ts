@@ -73,11 +73,34 @@ export function orderPrice(q: BitgetKoruLegQuote | null, side: 'buy' | 'sell', t
   return alignPriceToTick(price, q.spec.tickSize, side, aggressive ? 'aggressive' : 'passive');
 }
 
+// 按配置本身的十进制值交叉相乘，保留小数基点，避免边界一档被浮点误差排除。
+function slippageRatio(bps: number) {
+  if (!Number.isFinite(bps) || bps < 0) throw new Error('滑点基点无效');
+  const [value, exponent = '0'] = String(bps).split('e');
+  const [whole, fraction = ''] = value.split('.');
+  const power = Number(exponent) - fraction.length;
+  return {
+    numerator: BigInt(whole + fraction) * 10n ** BigInt(Math.max(0, power)),
+    denominator: 10_000n * 10n ** BigInt(Math.max(0, -power)),
+  };
+}
+
+/** 预览和追价限制双向偏离，逐档深度只限制不利方向。 */
+export function withinSlippage(price: string, anchor: string, slipBps: number, side?: 'buy' | 'sell'): boolean {
+  const px = units(price), base = units(anchor);
+  if (px <= 0n || base <= 0n) return false;
+  const diff = px - base;
+  const adverse = side === 'sell' || (!side && diff < 0n) ? -diff : diff;
+  const { numerator, denominator } = slippageRatio(slipBps);
+  return adverse * denominator <= base * numerator;
+}
+
 // 预留上沿以内最高合法价，给已成挂单的增量对冲及后续追价留出空间。
 // 滑点门槛仍独立按确认时的一档校验，单批和风险预算从不向上突破授权金额。
 export function openingBudgetPrice(anchor: string, tick: string, slipBps: number): string {
   const price = units(anchor);
-  const upper = price + price * units(numberToDecimal(slipBps)) / (10_000n * SCALE);
+  const { numerator, denominator } = slippageRatio(slipBps);
+  const upper = price + price * numerator / denominator;
   return alignPriceToTick(fromUnits(upper), tick, 'buy');
 }
 
@@ -571,6 +594,30 @@ export function getTiersFor(
   return { tiers: VERIFIED_FALLBACK_TIERS[venue][symbol], source: 'fallback' };
 }
 
+/** 统一账户增仓必须同时有同合约的 V3 分档和已核实账户杠杆。空对象表示 UTA 缺设置。 */
+export function openingTiers(
+  market: Pick<BitgetKoruMarketView, 'legs'>,
+  venue: BitgetKoruVenue,
+  symbol: BitgetKoruSymbol,
+  utaLeverage?: Record<string, number>,
+) {
+  if (venue !== 'bitget' || utaLeverage === undefined) {
+    return { ...getTiersFor(market, venue, symbol), maxUsd: Infinity };
+  }
+  const leg = findLegQuote(market, venue, symbol);
+  const leverage = utaLeverage[symbol];
+  const maxUsd = leg?.tiers.at(-1)?.maxNotionalUsd;
+  if (!leg?.utaTiers || leg.tierSource !== 'venue' || !Number.isFinite(leverage) || leverage <= 0
+    || !maxUsd || !Number.isFinite(maxUsd) || maxUsd <= 0) return null;
+  return {
+    source: leg.tierSource,
+    maxUsd,
+    tiers: leg.tiers.map(t => ({
+      ...t, maxLeverage: Math.min(t.maxLeverage, leverage), imr: Math.max(t.imr, 1 / leverage),
+    })),
+  };
+}
+
 export function referencePriceOfLeg(leg: BitgetKoruLegQuote | null): number | null {
   if (!leg) return null;
   for (const raw of [leg.mid, leg.indexPrice, leg.markPrice, leg.bestBid, leg.bestAsk]) {
@@ -863,6 +910,7 @@ export function shockPct(cfg: BitgetKoruConfig, market: BitgetKoruMarketView): n
 export function computeCapitalPlan(params: {
   config: BitgetKoruConfig;
   market: BitgetKoruMarketView;
+  utaLeverage?: Record<string, number>;
   okxPoolAccountsCount?: number;
   existingBitgetNotionalBySymbol?: Partial<Record<BitgetKoruSymbol, number>>;
   existingCounterNotionalBySymbol?: Partial<Record<BitgetKoruSymbol, number>>;
@@ -890,8 +938,11 @@ export function computeCapitalPlan(params: {
     if (px === null) missingPrice = true;
     else hynixPxMap.set(hw.symbol, px);
   }
+  const active = [KORU_SYMBOL, ...hynixWeights.map(h => h.symbol)];
+  const bgTiers = new Map(active.map(sym => [sym, openingTiers(market, 'bitget', sym, params.utaLeverage)]));
+  const missingUta = active.some(sym => !bgTiers.get(sym));
   const riskPrices = new Map<string, number>();
-  const missingRules = counter === 'binance' && [KORU_SYMBOL, ...hynixWeights.map(h => h.symbol)].some(symbol =>
+  const missingRules = counter === 'binance' && active.some(symbol =>
     (['bitget', 'binance'] as const).some(venue => {
       const leg = findLegQuote(market, venue, symbol);
       const price = leg && openingRiskPrice(config, leg);
@@ -899,7 +950,7 @@ export function computeCapitalPlan(params: {
       riskPrices.set(venue + symbol, price);
       return pairOrderType(config, venue) === 'market' && !hasMarketRule(leg.spec);
     }));
-  if (missingRules || missingPrice || koruPx === null) {
+  if (missingUta || missingRules || missingPrice || koruPx === null) {
     const half = round2(totalCapital * 0.5);
     return {
       totalCapitalUsd: round2(totalCapital),
@@ -912,7 +963,7 @@ export function computeCapitalPlan(params: {
       recommendedCounterPct: totalCapital > 0 ? 50 : 0,
       safeMaxKoruUsd: 0,
       safeMaxKoruShares: '0',
-      bindingConstraint: 'market_unavailable',
+      bindingConstraint: missingUta ? 'bitget_uta_unavailable' : 'market_unavailable',
       legsBreakdown: [],
       roundTripMakerFeeUsd: 0,
       roundTripMakerTakerFeeUsd: 0,
@@ -921,12 +972,19 @@ export function computeCapitalPlan(params: {
     };
   }
 
-  const bgKoruTiers = getTiersFor(market, 'bitget', KORU_SYMBOL);
+  const bgKoruTiers = bgTiers.get(KORU_SYMBOL)!;
   const ctKoruTiers = getTiersFor(market, counter, KORU_SYMBOL);
 
   const extBg = params.existingBitgetNotionalBySymbol ?? {};
   const extCt = params.existingCounterNotionalBySymbol ?? {};
   const extCtKoruShares = params.existingCounterKoruShares ?? 0;
+
+  // 与 marginDelta 同口径，UTA 跨档会让既有仓位一并重算，不能只乘本次新增名义。
+  const bgIncrement = (sym: BitgetKoruSymbol, addedUsd: number, after: TieredMarginResult) => {
+    if (!params.utaLeverage) return { imUsd: round2(addedUsd * after.imr), mmUsd: round2(addedUsd * after.mmr) };
+    const before = computeTieredMargin(extBg[sym] ?? 0, 0, bgTiers.get(sym)!.tiers);
+    return { imUsd: round2(Math.max(0, after.imUsd - before.imUsd)), mmUsd: round2(Math.max(0, after.mmUsd - before.mmUsd)) };
+  };
 
   const requiredForQ = (qKoruUsd: number): {
     bgReqUsd: number;
@@ -958,7 +1016,8 @@ export function computeCapitalPlan(params: {
     const ctTakerBps = counter === 'binance' ? config.fees.binanceTakerBps : config.fees.okxTakerBps;
 
     let capHit: string | null = null;
-    if (bgKoruTotalUsd > config.caps.bitgetPerContractUsd) capHit = 'bitget_koru_cap';
+    if (bgKoruTotalUsd > bgKoruTiers.maxUsd) capHit = 'bitget_uta_tier';
+    else if (bgKoruTotalUsd > config.caps.bitgetPerContractUsd) capHit = 'bitget_koru_cap';
     if (!capHit) {
       if (counter === 'binance' && ctKoruTotalUsd > config.caps.binanceKoruUsd) {
         capHit = 'counter_koru_cap';
@@ -974,8 +1033,7 @@ export function computeCapitalPlan(params: {
         side: 'buy',
         notionalUsd: round2(bgKoruUsd),
         shares: koruShares,
-        imUsd: round2(bgKoruUsd * bgKoruMargin.imr),
-        mmUsd: round2(bgKoruUsd * bgKoruMargin.mmr),
+        ...bgIncrement(KORU_SYMBOL, bgKoruUsd, bgKoruMargin),
         maxLeverage: bgKoruMargin.maxLeverage,
         tierSource: bgKoruTiers.source,
         makerFeeBps: bgMakerBps,
@@ -1004,7 +1062,7 @@ export function computeCapitalPlan(params: {
       const shares = pair?.shares ?? numberToDecimal(hShares, 4);
       const bgHUsd = counter === 'binance' ? hShares * riskPrices.get('bitget' + hw.symbol)! : hUsd;
       const ctHUsd = counter === 'binance' ? hShares * riskPrices.get(counter + hw.symbol)! : hUsd;
-      const bgT = getTiersFor(market, 'bitget', hw.symbol);
+      const bgT = bgTiers.get(hw.symbol)!;
       const ctT = getTiersFor(market, counter, hw.symbol);
       const bgHUsdTotal = bgHUsd + (extBg[hw.symbol] ?? 0);
       const ctHUsdTotal = ctHUsd + (extCt[hw.symbol] ?? 0);
@@ -1015,6 +1073,7 @@ export function computeCapitalPlan(params: {
       ctIm += ctHM.imUsd;
       ctMm += ctHM.mmUsd;
 
+      if (!capHit && bgHUsdTotal > bgT.maxUsd) capHit = 'bitget_uta_tier';
       if (!capHit && bgHUsdTotal > config.caps.bitgetPerContractUsd) capHit = 'bitget_hynix_cap';
       const ctHynixCap = counter === 'binance'
         ? config.caps.binanceHynixPerContractUsd
@@ -1028,8 +1087,7 @@ export function computeCapitalPlan(params: {
           side: 'sell',
           notionalUsd: round2(bgHUsd),
           shares,
-          imUsd: round2(bgHUsd * bgHM.imr),
-          mmUsd: round2(bgHUsd * bgHM.mmr),
+          ...bgIncrement(hw.symbol, bgHUsd, bgHM),
           maxLeverage: bgHM.maxLeverage,
           tierSource: bgT.source,
           makerFeeBps: bgMakerBps,
@@ -1160,6 +1218,7 @@ export function computeCapitalPlan(params: {
 export function computeRiskView(params: {
   config: BitgetKoruConfig;
   market: BitgetKoruMarketView;
+  utaLeverage?: Record<string, number>;
   bitgetEquityUsd: number;
   counterEquityUsd: number;
   bitgetIncrementalMmUsd?: number;
@@ -1183,7 +1242,9 @@ export function computeRiskView(params: {
     const bgNotional = Math.abs(params.bitgetTotalNotionalBySymbol[sym] ?? 0);
     const bgShares = Math.abs(params.bitgetTotalSharesBySymbol[sym] ?? 0);
     if (bgNotional > 0) {
-      const m = computeTieredMargin(bgNotional, bgShares, getTiersFor(params.market, 'bitget', sym).tiers);
+      // 持仓只读估算不阻断只减。增仓使用 openingTiers，在缺杠杆或缺分档时拒绝。
+      const tiers = openingTiers(params.market, 'bitget', sym, params.utaLeverage) ?? getTiersFor(params.market, 'bitget', sym);
+      const m = computeTieredMargin(bgNotional, bgShares, tiers.tiers);
       bgIm += m.imUsd;
       bgMmComputed += m.mmUsd;
     }

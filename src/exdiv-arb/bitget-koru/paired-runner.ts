@@ -1,8 +1,9 @@
 import { anySignal } from '../../any-signal.mjs';
+import { OrderOwnerConflict } from '../../connector.ts';
 import { add, cmp, floorToStep, isZero, mul, sub } from '../../decimal.ts';
 import type { ResolvedAccountCredentials } from './accounts.ts';
-import { checkSendQuote, depthBudget, legRule, orderPrice } from './execution.ts';
-import { executeSingleOrder, sleepAbortable, withPhaseSignal, type OrderRunnerDeps } from './order-runner.ts';
+import { checkSendQuote, depthBudget, legRule, orderPrice, withinSlippage } from './execution.ts';
+import { executeSingleOrder, freezeOwner, sleepAbortable, validateOriginal, withPhaseSignal, type OrderRunnerDeps } from './order-runner.ts';
 import { runGroups, scaleLeg, type Pair, type Risk } from './parallel.ts';
 import { findLegQuote, minimumPrice, numberToDecimal, validateOrderAgainstSpec } from './pricing.ts';
 import { KORU_SYMBOL, type BitgetKoruConfig, type BitgetKoruJob, type BitgetKoruMarketView,
@@ -164,7 +165,7 @@ export async function executePairs(run: Runtime) {
             run.account(pair.hedge, unhedged);
             if (!leg.reduceOnly) projectRemaining();
             const current = quote(leg, remaining);
-            if (Math.abs(Number(current) / Number(price) - 1) * 10_000 > cfg.maxSlippageBps) return 'cancel';
+            if (!withinSlippage(current, price, cfg.maxSlippageBps)) return 'cancel';
             return 'keep';
           },
         }).catch(async err => {
@@ -172,19 +173,39 @@ export async function executePairs(run: Runtime) {
           // 不在账本锁停下采用结果、解除占用或补发。写权或身份已失效时交给接管者。
           const original = job.orders.slice(reserved.get(pair)!.start).findLast(o =>
             o.symbol === leg.symbol && o.accountId === account.accountId && o.orderType === 'post_only');
-          if (run.blocked() && original && ['working', 'partially_filled', 'uncertain'].includes(original.status)) {
+          if (run.blocked() && original && !original.ownerConflict && ['working', 'partially_filled', 'uncertain'].includes(original.status)) {
             const client = deps.getClient(account.venue);
             const ref = { symbol: leg.symbol, clOrdId: original.clOrdId, ordId: null };
             const mode = account.accountMode === 'portfolio-margin' ? 'portfolio-margin' : 'standard';
-            const beforeSend = () => { deps.assertWriter?.(); deps.beforeCancel?.(account); };
-            await withPhaseSignal(deps.settleTimeoutMs, sig =>
-              client.cancelOrder(account.credentials, ref, { signal: sig, mode, beforeSend })).catch(() => undefined);
-            await withPhaseSignal(deps.settleTimeoutMs, sig =>
-              client.queryOrder(account.credentials, ref, sig, mode)).catch(() => undefined);
+            const beforeSend = () => {
+              if (original.ownerConflict) throw new Error('原单归属冲突，禁止撤单');
+              deps.assertWriter?.();
+              deps.beforeCancel?.(account);
+            };
+            beforeSend();
+            const query = () => withPhaseSignal(deps.settleTimeoutMs, sig =>
+              client.queryOrder(account.credentials, ref, sig, mode));
+            try {
+              const known = await query();
+              if (known && !known.terminal) {
+                validateOriginal(original, known, account);
+                beforeSend();
+                await withPhaseSignal(deps.settleTimeoutMs, sig =>
+                  client.cancelOrder(account.credentials, ref, { signal: sig, mode, beforeSend })).catch(cancelError => {
+                    if (cancelError instanceof OrderOwnerConflict) throw cancelError;
+                  });
+                await query();
+              }
+            } catch (fallbackError) {
+              if (fallbackError instanceof OrderOwnerConflict) freezeOwner(deps, account, job, original);
+            }
           }
           throw err;
         });
-        if (result.status === 'rejected' && result.postOnlyRejected && attempt + 1 < maxAttempts) continue;
+        if (result.status === 'rejected') {
+          if (result.postOnlyRejected && attempt + 1 < maxAttempts) continue;
+          if (!hardStop.aborted) await run.verify();
+        }
         if (result.status !== 'settled') {
           if (result.status === 'attention' || result.status === 'uncertain') job.status = 'attention';
           throw new Error(result.message ?? '挂单未核清');

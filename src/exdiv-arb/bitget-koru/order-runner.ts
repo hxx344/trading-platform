@@ -11,7 +11,7 @@ import { anySignal } from '../../any-signal.mjs';
 import { add, cmp, fromUnits, isZero, mul, sub, units } from '../../decimal.ts';
 import { sanitizeErrorText } from '../types.ts';
 import { maskUid, type ResolvedAccountCredentials } from './accounts.ts';
-import type { RemoteOrderDetailInfo, RemotePendingOrderInfo, VenuePrivateClient } from './clients.ts';
+import type { RemoteOrderDetailInfo, RemotePendingOrderInfo, UtaOrderIdentity, VenuePrivateClient } from './clients.ts';
 import { assertAllowedDirection, signedNumberToDecimal } from './pricing.ts';
 import {
   defaultAccountPositionRecord,
@@ -42,7 +42,7 @@ export const L039_DEFAULT_MISS_WINDOW_MS = 120_000;
 const round6 = (v: number): number => Math.round(v * 1_000_000) / 1_000_000;
 
 export function maskOrderForView(order: BitgetKoruOrderRecord): BitgetKoruOrderRecord {
-  const { uid, ...rest } = order;
+  const { uid, binding: _binding, ...rest } = order;
   const uidMasked = order.uidMasked ?? (uid ? (maskUid(order.venue, uid) ?? '***') : undefined);
   return {
     ...rest,
@@ -284,6 +284,48 @@ export function matchesTaskOrder(p: RemotePendingOrderInfo, o: BitgetKoruOrderRe
   }, 0, 0);
 }
 
+export function matchesBinding(order: BitgetKoruOrderRecord, account: ResolvedAccountCredentials) {
+  const b = order.binding;
+  return !b || (b.source === account.source && b.mode === account.accountMode && b.posMode === account.posMode
+    && b.uta === !!account.credentials.bitgetUtaUid && b.version === account.credentialVersion);
+}
+
+function authorizedMaker(job: BitgetKoruJob, order: BitgetKoruOrderRecord) {
+  const id = order.clOrdId;
+  return job.parallel?.makerVenue === order.venue && order.orderType === 'post_only' && isBitgetKoruClOrdId(id)
+    && job.id === order.jobId && job.id === 'bgj-' + id.slice(3, 15) && id.slice(15, 17) === order.role
+    && order.lastPossibleSendAt != null;
+}
+
+export function freezeOwner(deps: OrderRunnerDeps, account: ResolvedAccountCredentials, job: BitgetKoruJob, order: BitgetKoruOrderRecord) {
+  const error = new Error(`${order.venue}:${order.symbol} 原单归属冲突，禁止自动撤余，须人工核对`);
+  order.ownerConflict = true;
+  order.status = 'uncertain';
+  order.lastError = error.message;
+  order.updatedAt = deps.now();
+  deps.onHedgeFailure?.(error);
+  persistPostSend(deps, account, order, job, undefined, '原单归属冲突写盘');
+}
+
+// V3 必须在解析保证金模式等其它字段之前核对原号。不同合约的无关委托不触碰本任务。
+export function observeUtaIdentity(
+  deps: OrderRunnerDeps, account: ResolvedAccountCredentials, job: BitgetKoruJob, p: UtaOrderIdentity,
+  current?: BitgetKoruOrderRecord,
+): void {
+  if (!account.credentials.bitgetUtaUid) return;
+  for (const record of job.orders) {
+    const o = current?.clOrdId === record.clOrdId ? current : record;
+    if (o.jobId !== job.id || o.venue !== account.venue || o.uid !== account.uid || o.accountId !== account.accountId) continue;
+    const sameId = !!o.remoteOrdId && p.ordId === o.remoteOrdId;
+    const sameClient = p.clOrdId === o.clOrdId;
+    if (!sameId && !sameClient) continue;
+    if ((sameId && !!p.clOrdId && !sameClient) || (sameClient && o.remoteOrdId && !!p.ordId && !sameId)
+      || (p.symbol && p.symbol !== o.symbol) || (p.category && p.category !== 'USDT-FUTURES')) {
+      if (!o.ownerConflict) freezeOwner(deps, account, job, o);
+    }
+  }
+}
+
 // 跨组合并读、逐笔核对与 L234 可能交错。列表只提供已成交下界，绝不能触发入账。
 export function observeTaskPending(
   deps: OrderRunnerDeps,
@@ -296,15 +338,26 @@ export function observeTaskPending(
   for (const p of rows) {
     const o = current?.clOrdId === p.clOrdId ? current : job.orders.find(v => v.clOrdId === p.clOrdId);
     if (!o || o.jobId !== job.id || o.venue !== account.venue || o.uid !== account.uid || o.accountId !== account.accountId) continue;
+    if (o.ownerConflict || !matchesBinding(o, account)) continue;
     const live = ['intent', 'working', 'partially_filled', 'uncertain'].includes(o.status);
-    const early = !o.remoteOrdId && live;
-    if (!matchesTaskOrder(p, early ? { ...o, remoteOrdId: p.ordId } : o, account.posMode)) continue;
+    const rejected = o.status === 'rejected' && authorizedMaker(job, o);
+    const early = !o.remoteOrdId && (live || rejected);
+    if (!matchesTaskOrder(p, early ? { ...o, remoteOrdId: p.ordId } : o, account.posMode)) {
+      // 仅客户号命中并不足以授权认领或撤余。已知的冲突须随原单保存。
+      if (account.credentials.bitgetUtaUid && !p.isAlgo) freezeOwner(deps, account, job, o);
+      continue;
+    }
     if (!early && cmp(p.filledQty, o.filledQty) <= 0) continue;
     o.remoteOrdId ??= p.ordId;
     o.acceptedAt ??= deps.now();
     o.updatedAt = deps.now();
     if (cmp(p.filledQty, o.filledQty) > 0) o.filledQty = p.filledQty;
-    if (!live) {
+    if (rejected) {
+      conflict = o.receiptConflict = '拒单回执与后到的同号活单冲突，按原号查撤并保留待核';
+      o.status = 'uncertain';
+      o.lastError = conflict;
+      deps.onLateOrder?.(o);
+    } else if (!live) {
       conflict = `${o.venue}:${o.symbol} 挂单列表累计成交 ${o.filledQty} 高于原单终态，停止续发并保留待核`;
       o.status = 'uncertain';
       o.lastError = conflict;
@@ -318,6 +371,8 @@ export function observeTaskPending(
 export interface OrderRunnerDeps {
   assertWriter?: () => void;
   beforeCancel?: (account: ResolvedAccountCredentials) => void;
+  beforePlace?: (account: ResolvedAccountCredentials) => void;
+  onLateOrder?: (order: BitgetKoruOrderRecord) => void;
   onHedgeFailure?: (error: unknown) => void;
   onBooked?: (order: BitgetKoruOrderRecord, qty: string) => void;
   store: BitgetKoruStore;
@@ -418,7 +473,8 @@ export async function verifyL234ZeroPendingBarrier(
     try {
       pending = await withPhaseSignal(
         deps.settleTimeoutMs,
-        sig => client.readPendingOrders(account.credentials, sig, mode),
+        sig => client.readPendingOrders(account.credentials, sig, mode, context
+          ? row => observeUtaIdentity(deps, account, context.job, row, context.order) : undefined),
         [signal],
       );
     } catch (err) {
@@ -507,6 +563,10 @@ export async function executeSingleOrder(
     venue: params.account.venue,
     accountId: params.account.accountId,
     uid: params.account.uid,
+    binding: {
+      source: params.account.source, mode: params.account.accountMode, posMode: params.account.posMode,
+      uta: !!params.account.credentials.bitgetUtaUid, version: params.account.credentialVersion,
+    },
     uidMasked: params.account.uidMasked,
     role: params.role,
     symbol: params.symbol,
@@ -556,13 +616,17 @@ export async function executeSingleOrder(
         beforeSend: () => {
           params.signal.throwIfAborted();
           params.beforeSendGuard?.();
+          deps.beforePlace?.(params.account);
         },
       },
     ),
-  ).catch((err): { kind: 'uncertain'; message: string } => ({
-    kind: 'uncertain',
-    message: sanitizeErrorText(err),
-  }));
+  ).catch((err): { kind: 'uncertain'; message: string } => {
+    if (err instanceof OrderOwnerConflict) freezeOwner(deps, params.account, params.job, order);
+    return { kind: 'uncertain', message: sanitizeErrorText(err) };
+  });
+  if (order.ownerConflict) {
+    return { status: 'uncertain', order, filledQty: order.filledQty, avgPx: null, postOnlyRejected: false, message: order.lastError };
+  }
 
   // 另一组核仓可能先从挂单列表核实本单，迟到的 ACK 不得冲掉已见原号和成交下界。
   if (order.remoteOrdId && (outcome.kind === 'rejected' || outcome.kind === 'not-sent'
@@ -634,7 +698,7 @@ type Settlement = {
   message: string;
 };
 
-function validateOriginal(
+export function validateOriginal(
   order: BitgetKoruOrderRecord,
   detail: RemoteOrderDetailInfo,
   account: ResolvedAccountCredentials,
@@ -679,6 +743,9 @@ async function settleOriginal(
   if (account.venue !== order.venue || account.accountId !== order.accountId || account.uid !== order.uid || job.id !== order.jobId) {
     return { status: 'error', message: '核单账户、UID 或任务归属不符' };
   }
+  if (!matchesBinding(order, account)) return { status: 'error', message: '原单账户类型或凭据版本已变化，保留待核' };
+  if (order.ownerConflict && knownExternalQty === null) return { status: 'error', message: '原单归属冲突，须人工按原号核实' };
+  const manualOwnerCheck = order.ownerConflict && knownExternalQty !== null;
   const client = deps.getClient(account.venue);
   const mode = account.venue === 'binance' && account.accountMode === 'portfolio-margin' ? 'portfolio-margin' : undefined;
   const { symbol, clOrdId } = order;
@@ -704,22 +771,22 @@ async function settleOriginal(
     let cleanup: AbortSignal | undefined;
     const beginCleanup = () => cleanup ??= anySignal([], 7 * deps.settleTimeoutMs + deps.l234WindowMs);
     const phase = <T>(fn: (sig: AbortSignal) => Promise<T>): Promise<T> =>
-      withPhaseSignal(deps.settleTimeoutMs, fn, [cleanup ?? signal]);
-    const query = async () => {
-      try { return await phase(sig => client.queryOrder(account.credentials, ref(), sig, mode)); }
-      catch (err) {
-        // 首查、等待和撤后复查共用同一标记，由 unresolved 与原单一起落盘。
-        if (err instanceof OrderOwnerConflict) order.ownerConflict = true;
+      withPhaseSignal(deps.settleTimeoutMs, fn, [cleanup ?? signal]).catch(err => {
+        if (err instanceof OrderOwnerConflict) freezeOwner(deps, account, job, order);
         throw err;
-      }
-    };
+      });
+    const query = () => phase(sig => client.queryOrder(account.credentials, ref(), sig, mode));
     const cancel = async (): Promise<void> => {
       const beforeSend = () => {
+        if (order.ownerConflict) throw new Error('原单归属冲突，禁止自动撤余');
         deps.assertWriter?.();
         deps.beforeCancel?.(account);
       };
       beforeSend();
-      const result = await phase(sig => client.cancelOrder(account.credentials, ref(), { signal: sig, mode, beforeSend })).catch(() => null);
+      const result = await phase(sig => client.cancelOrder(account.credentials, ref(), { signal: sig, mode, beforeSend })).catch(err => {
+        if (order.ownerConflict || err instanceof OrderOwnerConflict) throw err;
+        return null;
+      });
       // 撤单超时、查无、被拒都不证明原单终态，以原号重查为准。
       if (result?.kind !== 'accepted') return;
       if ((result.ordId && order.remoteOrdId && result.ordId !== order.remoteOrdId) || (result.clOrdId && result.clOrdId !== clOrdId)) {
@@ -734,6 +801,7 @@ async function settleOriginal(
 
     const verifyFills = async (report: RemoteOrderDetailInfo) => {
       const fills = await readFills(report.ordId);
+      if (order.ownerConflict) throw new Error('逐笔核查时原单发生归属冲突');
       const fresh = { ...order, fillsByTradeId: {} };
       mergeFills(fresh, fills);
       mergeFills(order, fills);
@@ -750,9 +818,7 @@ async function settleOriginal(
     let detail: RemoteOrderDetailInfo | null;
     let updateError: string | null = null;
     // 人工重核同样可按受理原号撤一次余量。外仓基数只用于查无时的证据核对。
-    const authorizedIntent = job.parallel?.makerVenue === order.venue && isBitgetKoruClOrdId(clOrdId)
-      && job.id === 'bgj-' + clOrdId.slice(3, 15) && clOrdId.slice(15, 17) === order.role && order.lastPossibleSendAt != null;
-    const acceptedMaker = order.orderType === 'post_only' && (order.acceptedAt != null || !!onMakerUpdate || authorizedIntent);
+    const acceptedMaker = order.orderType === 'post_only' && (order.acceptedAt != null || !!onMakerUpdate || authorizedMaker(job, order));
     const checkExpiry = () => {
       if (onMakerUpdate && signal.aborted && !updateError) {
         updateError = '挂单核查总期限已到，停止新增并按原号核查末笔';
@@ -813,13 +879,15 @@ async function settleOriginal(
           throw new Error('原单已有受理或成交证据，禁止按查无归档');
         }
         const [pending, positions] = await Promise.all([
-          phase(sig => client.readPendingOrders(account.credentials, sig, mode)),
+          phase(sig => client.readPendingOrders(account.credentials, sig, mode, row => observeUtaIdentity(deps, account, job, row, order))),
           phase(sig => client.readPositions(account.credentials, account.posMode, sig, mode)),
         ]);
+        if (order.ownerConflict) throw new Error('原单归属冲突，不能按查无归档');
+        observeTaskPending(deps, account, job, pending.orders, order);
         const rowsPending = [...pending.orders, ...pending.algos];
         const related = rowsPending.find(p => p.clOrdId === clOrdId) ?? rowsPending.find(p => p.symbol === symbol);
         if (related) {
-          if (related.clOrdId === clOrdId && related.symbol === symbol && !related.isAlgo) {
+          if (!account.credentials.bitgetUtaUid && related.clOrdId === clOrdId && related.symbol === symbol && !related.isAlgo) {
             order.acceptedAt ??= deps.now();
             order.remoteOrdId = related.ordId;
             if (related.side === order.side && cmp(related.filledQty, order.filledQty) > 0) order.filledQty = related.filledQty;
@@ -846,6 +914,7 @@ async function settleOriginal(
       order.consecutiveMisses = 0;
       order.acceptedAt ??= deps.now();
       try {
+        if (order.ownerConflict && !manualOwnerCheck) return unresolved('原单归属冲突，禁止自动撤余');
         validateOriginal(order, detail, account);
         delete order.ownerConflict;
       } catch (err) {
@@ -871,6 +940,7 @@ async function settleOriginal(
           if (cmp(order.filledQty, order.bookedFilledQty) > 0) {
             try {
               await verifyFills(detail);
+              if (order.ownerConflict) return unresolved('增量核查时原单发生归属冲突');
               validateOriginal(order, detail, account);
             } catch {
               // 逐笔可领先刚取得的原单累计量。尚未提交对冲，撤余后再核最后一笔。
@@ -933,6 +1003,7 @@ async function settleOriginal(
     beginCleanup();
     try {
       await verifyFills(detail);
+      if (order.ownerConflict) return unresolved('末笔核查时原单发生归属冲突');
       // 逐笔读取期间另一组可能刚刚持久化更高下界。核对到入账之间不再 await。
       validateOriginal(order, detail, account);
     } catch (err) {

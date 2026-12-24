@@ -39,7 +39,9 @@ import {
   executeSingleOrder,
   maskJobForView,
   matchesTaskOrder,
+  matchesBinding,
   observeTaskPending,
+  observeUtaIdentity,
   orderReduceBeforeAdd,
   reconcileUncertainOrder,
   selectNextOkxPoolCandidate,
@@ -395,7 +397,8 @@ export function createBitgetKoruEngine(options: BitgetKoruEngineOptions): Bitget
 
   function positionStamp(): string {
     return hashPayload('positions', {
-      accounts: store.listPoolAccounts().map(r => [r.venue, r.uid, r.accountId, r.enabled, r.updatedAt, r.accountMode, r.posMode, r.uta]),
+      accounts: store.listPoolAccounts().map(r => [r.venue, r.uid, r.accountId, r.enabled, r.updatedAt, r.accountMode, r.posMode, r.uta,
+        bindingStamp(resolvePoolRecord(r))]),
       positions: store.listAccountPositions().map(p => [p.venue, p.uid, p.status, p.revision, p.ownedQtyBySymbol, p.knownPeerOwnedBySymbol]),
       unresolved: store.listUnresolvedOrders().map(o => o.clOrdId),
     });
@@ -546,12 +549,8 @@ export function createBitgetKoruEngine(options: BitgetKoruEngineOptions): Bitget
       now,
       getClient: clientOf,
       assertWriter: () => options.assertWriter?.(),
-      beforeCancel: account => {
-        const current = resolvePoolRecord(store.getPoolAccount(account.accountId));
-        if (!current || current.uid !== account.uid || current.venue !== account.venue
-          || current.accountMode !== account.accountMode || current.posMode !== account.posMode
-          || current.credentials.apiKey !== account.credentials.apiKey) throw new Error('L207 原账户已变化，禁止撤单');
-      },
+      beforeCancel: assertOriginalAccount,
+      beforePlace: assertOriginalAccount,
       onLedgerBlocked: markLedgerBlocked,
       settleTimeoutMs,
       l234WindowMs,
@@ -647,6 +646,20 @@ export function createBitgetKoruEngine(options: BitgetKoruEngineOptions): Bitget
 
   // 导入标识绑定来源和将要被替换的槽位。只有本进程能生成，切换账户或重启后须重新选择。
   const importKey = randomUUID();
+  // 绑定摘要只存于本进程。原生账户即便 UID 不变，凭据版本、模式或任一密钥字段变化也须重新预览。
+  function bindingStamp(account: ResolvedAccountCredentials | null): string | null {
+    if (!account) return null;
+    return createHmac('sha256', importKey).update(JSON.stringify([
+      account.venue, account.accountId, account.uid, account.source, account.accountMode, account.posMode,
+      account.credentialVersion, account.credentials,
+    ])).digest('base64url');
+  }
+  function assertOriginalAccount(account: ResolvedAccountCredentials) {
+    const current = resolvePoolRecord(store.getPoolAccount(account.accountId));
+    if (!current || bindingStamp(current) !== bindingStamp(account)) {
+      throw new Error('L207 原账户身份或凭据版本已变化，禁止发单或撤单');
+    }
+  }
   function tradingAccount(
     venue: TradingAccountOption['venue'],
     source: TradingAccountOption['source'],
@@ -661,7 +674,7 @@ export function createBitgetKoruEngine(options: BitgetKoruEngineOptions): Bitget
       && (venue !== 'bitget' || !!slot.uta === !!credentials.bitgetUtaUid);
     const cleanupPending = bound && !!accounts.getDedicated(venue);
     const importId = createHmac('sha256', importKey)
-      .update(JSON.stringify([accountId, uid, credentials, accountMode, slot])).digest('base64url');
+      .update(JSON.stringify([accountId, uid, credentials, account.credentialVersion, accountMode, slot])).digest('base64url');
     return { option: { venue, source, uidMasked, accountMode, importId, bound, cleanupPending }, account };
   }
 
@@ -684,7 +697,7 @@ export function createBitgetKoruEngine(options: BitgetKoruEngineOptions): Bitget
       : rec.venue === 'binance' ? accounts.resolveBinance(rec.kind) : accounts.resolveOkxByAccountId(rec.accountId, rec.kind);
     if (!resolved || resolved.accountId !== rec.accountId || resolved.uid !== rec.uid || resolved.venue !== rec.venue) return null;
     if (rec.venue === 'bitget' && !!rec.uta !== !!resolved.credentials.bitgetUtaUid) return null;
-    if (rec.venue === 'binance' && rec.kind !== 'dedicated' && rec.accountMode !== resolved.accountMode) return null;
+    if (rec.accountMode !== resolved.accountMode || (rec.kind === 'dedicated' && rec.posMode && rec.posMode !== resolved.posMode)) return null;
     return { ...resolved, posMode: rec.posMode ?? resolved.posMode };
   }
 
@@ -930,6 +943,7 @@ export function createBitgetKoruEngine(options: BitgetKoruEngineOptions): Bitget
     const risk = computeRiskView({
       config: cfg,
       market: marketState,
+      utaLeverage: bgRec?.uta ? remoteCache.get(cacheKey(bgRec.venue, bgRec.uid))?.utaLeverage ?? {} : undefined,
       bitgetEquityUsd: bgEquity,
       counterEquityUsd: ctEquity,
       bitgetRemoteMmUsd: bgRec ? (remoteCache.get(cacheKey(bgRec.venue, bgRec.uid))?.balance?.mmUsd ?? null) : null,
@@ -999,14 +1013,17 @@ export function createBitgetKoruEngine(options: BitgetKoruEngineOptions): Bitget
       const k = rec.venue === 'bitget' ? cfg.caps.bitgetPerContractUsd : rec.venue === 'okx'
         ? rec.maxKoruSharesOverride ?? cfg.caps.okxKoruMaxShares : cfg.caps.binanceKoruUsd;
       return { venue: rec.venue, label: rec.label, equity: cache.balance.equityUsd, available: cache.balance.availableUsd,
+        utaLeverage: rec.uta ? cache.utaLeverage ?? {} : undefined,
         mm: cache.balance.mmUsd, at: cache.updatedAt, qty, cap: { KORUUSDT: k, SKHYNIXUSDT: h, SKHYUSDT: h } };
     };
-    const bg = snapshot(getBitgetPoolRecord());
+    const bgRecord = getBitgetPoolRecord();
+    const bg = snapshot(bgRecord);
     const ct = snapshot(cfg.counterVenue === 'binance' ? getBinancePoolRecord()
       : selectOkxPreviewAccount(cfg, typeof input.accountId === 'string' ? input.accountId : null));
     const existing = (a: StressAccount | null) => a ? Object.fromEntries(ALL_SYMBOLS.map(sym =>
       [sym, a.qty[sym] * (referencePriceOfLeg(findLegQuote(marketState, a.venue, sym)) ?? 0)])) : {};
     const capitalPlan = computeCapitalPlan({ config: cfg, market: marketState,
+      utaLeverage: bgRecord?.uta ? bg?.utaLeverage ?? {} : undefined,
       existingBitgetNotionalBySymbol: existing(bg), existingCounterNotionalBySymbol: existing(ct),
       existingCounterKoruShares: ct?.qty.KORUUSDT ?? 0 });
     const plan = stressPlan(cfg, marketState, t, typeof targetUsd === 'number' ? targetUsd : cfg.defaultSliceUsd,
@@ -1091,7 +1108,7 @@ export function createBitgetKoruEngine(options: BitgetKoruEngineOptions): Bitget
     rec: BitgetKoruPoolAccountRecord,
     signal: AbortSignal,
     purpose: 'idle' | 'display' | LockedEvidence,
-    observe?: (account: ResolvedAccountCredentials, pending: RemotePendingOrderInfo[]) => void,
+    observe?: { deps: OrderRunnerDeps; job: BitgetKoruJob },
   ): Promise<'ok' | 'unavailable' | 'changed'> {
     const epoch = refreshEpoch;
     const started = now();
@@ -1118,9 +1135,13 @@ export function createBitgetKoruEngine(options: BitgetKoruEngineOptions): Bitget
         withPhaseSignal(settleTimeoutMs, s => client.readBalance(resolved.credentials, s, mode), [signal]),
         withPhaseSignal(settleTimeoutMs, s => client.readPositions(resolved.credentials, resolved.posMode, s, mode), [signal]),
         withPhaseSignal(settleTimeoutMs, async s => {
-          const pending = await client.readPendingOrders(resolved.credentials, s, mode);
+          const pending = await client.readPendingOrders(resolved.credentials, s, mode, observe
+            ? row => observeUtaIdentity(observe.deps, resolved, observe.job, row) : undefined);
           // 挂单一返回就固化反证，不等待余额、仓位或另一组的核查。
-          observe?.(resolved, pending.orders);
+          if (observe) {
+            const conflict = observeTaskPending(observe.deps, resolved, observe.job, pending.orders);
+            if (conflict) throw new Error(conflict);
+          }
           return pending;
         }, [signal]),
       ]);
@@ -2179,6 +2200,7 @@ export function createBitgetKoruEngine(options: BitgetKoruEngineOptions): Bitget
       const c = ct ? assess(ct) : null;
       const risk = computeRiskView({
         config: cfg, market: marketState,
+        utaLeverage: bg.uta ? remoteCache.get(cacheKey(bg.venue, bg.uid))?.utaLeverage ?? {} : undefined,
         bitgetEquityUsd: b.balance?.equityUsd ?? 0, counterEquityUsd: c?.balance?.equityUsd ?? 0,
         bitgetRemoteMmUsd: b.balance?.mmUsd, counterRemoteMmUsd: c?.balance?.mmUsd,
         bitgetIncrementalMmUsd: b.mm, counterIncrementalMmUsd: c?.mm,
@@ -2764,6 +2786,12 @@ export function createBitgetKoruEngine(options: BitgetKoruEngineOptions): Bitget
         const pos = store.getAccountPosition(r.venue, r.uid);
         if (!seenAcc.has(r.accountId) && pos && hasAnyOwnedQty(pos) && action !== 'close') lockedRecs.push(r);
       }
+      const uta = targetRecs.some(r => r.venue === 'bitget' && r.uta);
+      const approved = new Map(targetRecs.map(r => [r.accountId, bindingStamp(resolvePoolRecord(r))]));
+      const pinnedAccount = (rec: BitgetKoruPoolAccountRecord) => {
+        const current = resolvePoolRecord(store.getPoolAccount(rec.accountId));
+        return current && approved.get(rec.accountId) === bindingStamp(current) ? current : null;
+      };
       const trimmingResidual = action === 'close' && !computeAggregateState().exposure.balanced;
       const confirmedSpecs = new Map(marketState.legs.map(l => [l.venue + ':' + l.symbol, l.spec]));
       const batches = preview.sliceUsd ? planSlices(preview.legs, preview.sliceUsd, marketState) : [preview.legs];
@@ -2952,6 +2980,10 @@ export function createBitgetKoruEngine(options: BitgetKoruEngineOptions): Bitget
         const assertContinue = (): void => {
           options.assertWriter?.();
           if (memoryLedgerBlocked) throw new Error('账本已锁停');
+          if (targetRecs.some(r => !pinnedAccount(r))) {
+            job.status = 'attention';
+            throw new Error('L207 原账户身份或凭据版本已变化，停止续发');
+          }
           if (job.stopRequested || execSignal.aborted || stopped) throw new Error('已停止续批，已受理委托按原号核清');
           if (!preview.l084Exempt) {
             const gate = evaluateDividendTermsGate(cfg.dividendTerms, now());
@@ -2973,7 +3005,6 @@ export function createBitgetKoruEngine(options: BitgetKoruEngineOptions): Bitget
           quoteCheckedAt = now();
           const batch = batchQuotes;
           const unique = new Map(batch.map(l => [`${l.venue}:${l.symbol}`, l]));
-          const uta = targetRecs.some(r => r.venue === 'bitget' && r.uta);
           const fresh = await Promise.all([...unique.values()].map(l => marketReader.fetchLeg(l.venue, l.symbol, execSignal, uta)));
           for (const q of fresh) {
             const i = marketState.legs.findIndex(l => l.venue === q.venue && l.symbol === q.symbol);
@@ -3027,7 +3058,7 @@ export function createBitgetKoruEngine(options: BitgetKoruEngineOptions): Bitget
           for (let attempt = 0; attempt < attempts; attempt++) {
             if (job.stopRequested || execSignal.aborted || stopped) throw new Error('已停止续批');
             accounts.checkIdentity();
-            const account = resolvePoolRecord(rec);
+            const account = pinnedAccount(rec);
             if (!account) {
               job.status = 'attention';
               throw new Error('L207 账户身份已变化，停止发单');
@@ -3051,10 +3082,7 @@ export function createBitgetKoruEngine(options: BitgetKoruEngineOptions): Bitget
             if (!price) throw new Error('下单前无有效限价');
             const beforeSendGuard = (): void => {
               assertContinue();
-              const current = resolvePoolRecord(rec);
-              if (!current || (rec.venue === 'bitget' && (current.credentials.bitgetUtaUid !== account.credentials.bitgetUtaUid
-                || current.credentials.apiKey !== account.credentials.apiKey || current.credentials.apiSecret !== account.credentials.apiSecret
-                || current.credentials.passphrase !== account.credentials.passphrase))) throw new Error('L207 凭据已吊销或账户变化');
+              assertOriginalAccount(account);
               checkSendQuote(leg, qty, price, q, now(), cfg.maxBookAgeMs, cfg.maxSpreadBps, cfg.maxSlippageBps);
               if (preview.sliceUsd && leg.symbol === KORU_SYMBOL && (leg.venue === 'bitget' || !preview.legs.some(l => l.venue === 'bitget' && l.symbol === KORU_SYMBOL))
                 && cmp(mul(qty, price), numberToDecimal(preview.sliceUsd)) > 0) throw new Error('追价后单批金额超限');
@@ -3089,12 +3117,10 @@ export function createBitgetKoruEngine(options: BitgetKoruEngineOptions): Bitget
           throw new Error('超过追价上限');
         };
 
+        const deps = runnerDeps();
         const verifyRemote = async (): Promise<void> => {
           const checks = await Promise.allSettled(lockedRecs.map(async rec => {
-            const read = await refreshAccountRemote(rec, execSignal, evidence, (account, pending) => {
-              const conflict = observeTaskPending(runnerDeps(), account, job, pending);
-              if (conflict) throw new Error(conflict);
-            });
+            const read = await refreshAccountRemote(rec, execSignal, evidence, { deps, job });
             if (read === 'changed') throw new Error(`${rec.venue} 实仓与归属不一致，已停止续发并保留核验记录`);
             if (read !== 'ok') throw new Error(`${rec.venue} 成交后未能核对实仓`);
             const key = cacheKey(rec.venue, rec.uid);
@@ -3128,7 +3154,8 @@ export function createBitgetKoruEngine(options: BitgetKoruEngineOptions): Bitget
           const failure = new AbortController();
           const signal = anySignal([execSignal, failure.signal]);
           const progress = job.parallel!;
-          const deps = runnerDeps();
+          const late = new Set<BitgetKoruOrderRecord>();
+          deps.onLateOrder = order => late.add(order);
           const reads = new Map<string, { revision: number; promise: Promise<void> }>();
           let monitoringError: unknown;
           deps.onHedgeFailure = err => {
@@ -3138,7 +3165,7 @@ export function createBitgetKoruEngine(options: BitgetKoruEngineOptions): Bitget
             }
           };
           const readAccount = async (rec: BitgetKoruPoolAccountRecord) => {
-            if (!resolvePoolRecord(rec)) {
+            if (!pinnedAccount(rec)) {
               job.status = 'attention';
               throw new Error('L207 账户身份已变化，停止发单');
             }
@@ -3156,10 +3183,7 @@ export function createBitgetKoruEngine(options: BitgetKoruEngineOptions): Bitget
             const check = async () => {
               const state = await refreshAccountRemote(rec, signal, {
                 reductions: evidence.reductions, concurrent: { before: origin.ownedQtyBySymbol, orders: job.orders },
-              }, (account, pending) => {
-                const conflict = observeTaskPending(deps, account, job, pending);
-                if (conflict) throw new Error(conflict);
-              });
+              }, { deps, job });
               if (state === 'changed') throw new Error(`${rec.venue} 实仓与归属不一致，已停止续发并保留核验记录`);
               if (state !== 'ok') throw new Error(`${rec.venue} 未能核对实仓或挂单`);
               const key = cacheKey(rec.venue, rec.uid);
@@ -3227,7 +3251,7 @@ export function createBitgetKoruEngine(options: BitgetKoruEngineOptions): Bitget
               return !old?.effectiveBookAt || now() - old.effectiveBookAt >= cfg.maxBookAgeMs / 2;
             });
             const tasks = needed.map(async leg => {
-              const q = await marketReader.fetchLeg(leg.venue, leg.symbol, stop);
+              const q = await marketReader.fetchLeg(leg.venue, leg.symbol, stop, uta);
               const i = marketState.legs.findIndex(l => l.venue === q.venue && l.symbol === q.symbol);
               const spec = confirmedSpecs.get(q.venue + ':' + q.symbol);
               const restriction = q.spec && positionRestriction(q.spec, leg.side);
@@ -3253,7 +3277,7 @@ export function createBitgetKoruEngine(options: BitgetKoruEngineOptions): Bitget
           };
           const account = (leg: BitgetKoruPreviewLeg, qty: string) => {
             const rec = targetRecs.find(r => r.accountId === leg.accountId)!;
-            const resolved = resolvePoolRecord(rec);
+            const resolved = pinnedAccount(rec);
             if (!resolved || resolved.uid !== rec.uid || resolved.venue !== leg.venue) {
               job.status = 'attention';
               throw new Error('L207 账户身份已变化，停止发单');
@@ -3276,6 +3300,12 @@ export function createBitgetKoruEngine(options: BitgetKoruEngineOptions): Bitget
           };
           try {
             await refresh(preview.legs, signal);
+            // 用刚核实的账户杠杆和分档重新检查整组，不能先让单个资金需求较小的组通过。
+            if (!preview.l084Exempt) {
+              const blockers: string[] = [];
+              projectAdditions(preview.legs, blockers, [], true);
+              if (blockers.length) throw new Error(blockers.join('；'));
+            }
             // 首轮在两组共同通过后才允许并发，不让任一组抢在另一组的首笔门禁之前发出。
             for (const leg of batches[0]!) {
               const q = findLegQuote(marketState, leg.venue, leg.symbol);
@@ -3296,14 +3326,21 @@ export function createBitgetKoruEngine(options: BitgetKoruEngineOptions): Bitget
                 if (blockers.length) throw new Error(blockers.join('；'));
               },
             });
+            if (monitoringError) throw monitoringError;
+            await verifyRemote();
           } catch (err) {
             throw monitoringError ?? err;
           } finally {
             checkWaitingAccounts = null;
             await Promise.allSettled([...reads.values()].map(r => r.promise));
+            // 拒单先返回、同号活单后到时，原执行栈可能已退出。两组停增后仍持有 UID 锁，
+            // 只接管已严格认领的原单，核查撤余与末笔。保留冲突，不授权补单或追价。
+            await drainLateOrders(deps, job, late, order => {
+              const rec = targetRecs.find(r => r.accountId === order.accountId);
+              return rec && pinnedAccount(rec);
+            });
           }
           if (monitoringError) throw monitoringError;
-          await verifyRemote();
           risk();
           if (!computeAggregateState().exposure.balanced) throw new Error('存在未配平残腿，请核对后修复');
           job.status = 'completed';
@@ -3536,6 +3573,34 @@ export function createBitgetKoruEngine(options: BitgetKoruEngineOptions): Bitget
     });
   }
 
+  // 持原 UID 锁时收尾。收尾自身的 L234 也可能发现同任务另一合约的迟到原单。
+  async function drainLateOrders(
+    deps: OrderRunnerDeps, job: BitgetKoruJob, late: Set<BitgetKoruOrderRecord>,
+    resolve: (order: BitgetKoruOrderRecord) => ResolvedAccountCredentials | null | undefined,
+  ) {
+    for (const order of late) {
+      if (memoryLedgerBlocked || order.ownerConflict || order.status !== 'uncertain') continue;
+      options.assertWriter?.();
+      const account = resolve(order);
+      if (account) await reconcileUncertainOrder(deps, job, order, account, new AbortController().signal, null);
+    }
+  }
+
+  async function recoverOrder(
+    job: BitgetKoruJob, order: BitgetKoruOrderRecord, account: ResolvedAccountCredentials,
+    signal: AbortSignal, peerQty: string | null,
+  ) {
+    const deps = runnerDeps();
+    // 同一轮收尾可能再次扫描原单。用同一个对象共享最新原号、成交下界和归属标记。
+    const index = job.orders.findIndex(o => o.clOrdId === order.clOrdId);
+    if (index >= 0) job.orders[index] = order;
+    const late = new Set<BitgetKoruOrderRecord>();
+    deps.onLateOrder = other => late.add(other);
+    const result = await reconcileUncertainOrder(deps, job, order, account, signal, peerQty);
+    await drainLateOrders(deps, job, late, other => other.accountId === account.accountId ? account : null);
+    return result;
+  }
+
   async function reconcile(input: Record<string, unknown>, context?: BitgetKoruWriteContext): Promise<{ job: BitgetKoruJob; state: BitgetKoruStateView }> {
     return runIdempotent('bg-reconcile', input, context, async (requestId, markDispatched) => {
       if (activeJobId !== null) {
@@ -3580,7 +3645,14 @@ export function createBitgetKoruEngine(options: BitgetKoruEngineOptions): Bitget
       try {
         let stillPending = 0;
         const messages: string[] = [];
-        for (const ord of unresolved) {
+        for (const queued of unresolved) {
+          // 前一笔核单的 L234 可能刚为本单记入更高成交下界或异主证据。旧快照不能覆盖。
+          const ord = store.getOrder(queued.clOrdId);
+          if (!ord || (ord.ownerConflict && !queued.ownerConflict)) {
+            stillPending++;
+            messages.push(`${queued.clOrdId} 原单记录或归属变化，须重新核对`);
+            continue;
+          }
           const rec = store.getPoolAccount(ord.accountId);
           const resolved = resolvePoolRecord(rec);
           if (!rec || !resolved || rec.uid !== ord.uid || rec.venue !== ord.venue) {
@@ -3590,7 +3662,7 @@ export function createBitgetKoruEngine(options: BitgetKoruEngineOptions): Bitget
           }
           const origJob = store.getJob(ord.jobId) ?? job;
           const peerQty = knownPeerOwned.get(cacheKey(rec.venue, rec.uid))?.[ord.symbol] ?? '0';
-          const res = await reconcileUncertainOrder(runnerDeps(), origJob, ord, resolved, context?.signal ?? stopController.signal, peerQty);
+          const res = await recoverOrder(origJob, ord, resolved, context?.signal ?? stopController.signal, peerQty);
           messages.push(`${ord.clOrdId}: ${res.message}`);
           if (res.status === 'still_working' || res.status === 'error') {
             stillPending += 1;
@@ -3912,17 +3984,20 @@ export function createBitgetKoruEngine(options: BitgetKoruEngineOptions): Bitget
       o.accountId === r.accountId && o.venue === r.venue && o.uid === r.uid));
     const handle = await accounts.acquireUidLocks(recs.map(r => ({ venue: r.venue, uid: r.uid })));
     try {
-      const orders = startupPairs.splice(0);
-      for (const order of orders) {
+      for (const order of [...startupPairs]) {
         if (stopped || memoryLedgerBlocked) return;
         options.assertWriter?.();
-        const rec = recs.find(r => r.accountId === order.accountId);
+        const rec = recs.find(r => r.accountId === order.accountId && r.uid === order.uid && r.venue === order.venue);
         const account = rec && resolvePoolRecord(rec);
         const original = store.getJob(order.jobId);
         const current = store.getOrder(order.clOrdId);
-        if (!original?.parallel || !current || !account || account.uid !== current.uid || account.venue !== current.venue
-          || !['intent', 'working', 'partially_filled', 'uncertain'].includes(current.status)) continue;
-        await reconcileUncertainOrder(runnerDeps(), original, current, account, stopController.signal, null);
+        if (original?.parallel && current && !current.ownerConflict
+          && ['intent', 'working', 'partially_filled', 'uncertain'].includes(current.status)) {
+          if (!account || account.uid !== current.uid || account.venue !== current.venue || !matchesBinding(current, account)) continue;
+          await recoverOrder(original, current, account, stopController.signal, null);
+          options.assertWriter?.();
+        }
+        startupPairs.splice(startupPairs.indexOf(order), 1);
       }
     } finally { handle.release(); }
   };

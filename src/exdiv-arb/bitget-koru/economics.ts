@@ -1,5 +1,5 @@
 import { alignPriceToTick, findLegQuote, pairOrderType, pairSizeIssue, parseUtc8TimestampMs,
-  planAlignedFourLegShares, referencePriceOfLeg } from './pricing.ts';
+  planAlignedFourLegShares, referencePriceOfLeg, withinSlippage } from './pricing.ts';
 import { KORU_SYMBOL, type BitgetKoruConfig as Config, type BitgetKoruMarketView as Market,
   type BitgetKoruLegQuote as Leg, type BitgetKoruSymbol as Symbol, type BitgetKoruVenue as Venue } from './types.ts';
 import type { CarryPeriod, EntryQuote } from './desk-model.ts';
@@ -24,12 +24,12 @@ export function sweep(leg: Leg, signedQty: number, maxSlipBps?: number): number 
   let left = Math.abs(signedQty);
   let value = 0;
   let prev = signedQty > 0 ? 0 : Infinity;
-  const best = Number(signedQty > 0 ? leg.bestAsk : leg.bestBid);
+  const best = signedQty > 0 ? leg.bestAsk : leg.bestBid;
   for (const level of signedQty > 0 ? leg.asks : leg.bids) {
     const px = Number(level.price);
     const qty = Number(level.size);
     if (!(px > 0 && qty > 0 && Number.isFinite(px * qty)) || (signedQty > 0 ? px < prev : px > prev)) return null;
-    if (maxSlipBps != null && Math.abs(px / best - 1) * 10_000 > maxSlipBps + 1e-8) return null;
+    if (maxSlipBps != null && (!best || !withinSlippage(level.price, best, maxSlipBps, signedQty > 0 ? 'buy' : 'sell'))) return null;
     prev = px;
     const take = Math.min(left, qty);
     value += take * px;

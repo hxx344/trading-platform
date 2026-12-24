@@ -78,6 +78,7 @@ export interface ResolvedAccountCredentials {
   mainUid: string | null;
   accountMode: BinanceAccountMode | 'cross';
   posMode: 'one-way' | 'hedge';
+  credentialVersion?: number;
   credentials: LiveCredentials & { bitgetUtaUid?: string };
   apiKeyMasked: string;
   uidMasked: string;
@@ -297,6 +298,7 @@ export function createBitgetKoruAccounts(options: AccountsManagerOptions) {
         accountMode: 'cross',
         posMode: 'one-way',
         credentials: { apiKey: loaded.apiKey, apiSecret: loaded.apiSecret, passphrase: loaded.passphrase, ...(loaded.uta ? { bitgetUtaUid: uid } : {}) },
+        credentialVersion: loaded.credentialVersion,
         apiKeyMasked: maskApiKey(loaded.apiKey) ?? '***',
         uidMasked: maskUid('bitget', uid) ?? '***',
       };
@@ -313,6 +315,7 @@ export function createBitgetKoruAccounts(options: AccountsManagerOptions) {
       accountMode: 'cross',
       posMode: saved.posMode,
       credentials: { apiKey: saved.apiKey, apiSecret: saved.apiSecret, passphrase: saved.passphrase, ...(saved.uta ? { bitgetUtaUid: saved.uid } : {}) },
+      credentialVersion: saved.credentialVersion,
       apiKeyMasked: maskApiKey(saved.apiKey) ?? '***',
       uidMasked: maskUid('bitget', saved.uid) ?? '***',
     };
@@ -336,6 +339,7 @@ export function createBitgetKoruAccounts(options: AccountsManagerOptions) {
         accountMode: loaded.accountType ?? 'standard',
         posMode: 'one-way',
         credentials: { apiKey: loaded.apiKey, apiSecret: loaded.apiSecret },
+        credentialVersion: loaded.credentialVersion,
         apiKeyMasked: maskApiKey(loaded.apiKey) ?? '***',
         uidMasked: maskUid('binance', uid) ?? '***',
       };
@@ -352,6 +356,7 @@ export function createBitgetKoruAccounts(options: AccountsManagerOptions) {
       accountMode: saved.accountMode === 'portfolio-margin' ? 'portfolio-margin' : 'standard',
       posMode: saved.posMode,
       credentials: { apiKey: saved.apiKey, apiSecret: saved.apiSecret },
+      credentialVersion: saved.credentialVersion,
       apiKeyMasked: maskApiKey(saved.apiKey) ?? '***',
       uidMasked: maskUid('binance', saved.uid) ?? '***',
     };
@@ -374,6 +379,7 @@ export function createBitgetKoruAccounts(options: AccountsManagerOptions) {
         accountMode: 'cross',
         posMode: 'one-way',
         credentials: { apiKey: loaded.apiKey, apiSecret: loaded.apiSecret, passphrase: loaded.passphrase },
+        credentialVersion: loaded.credentialVersion,
         apiKeyMasked: maskApiKey(loaded.apiKey) ?? '***',
         uidMasked: maskUid('okx', uid) ?? '***',
       };
@@ -390,6 +396,7 @@ export function createBitgetKoruAccounts(options: AccountsManagerOptions) {
       accountMode: 'cross',
       posMode: saved.posMode,
       credentials: { apiKey: saved.apiKey, apiSecret: saved.apiSecret, passphrase: saved.passphrase },
+      credentialVersion: saved.credentialVersion,
       apiKeyMasked: maskApiKey(saved.apiKey) ?? '***',
       uidMasked: maskUid('okx', saved.uid) ?? '***',
     };
@@ -401,7 +408,7 @@ export function createBitgetKoruAccounts(options: AccountsManagerOptions) {
   ): Promise<void> {
     checkIdentity();
     const base = state ? { ...state, okx: [...state.okx] } : emptyFile(now());
-    base[venue] = entry;
+    base[venue] = entry && { ...entry, credentialVersion: (base[venue]?.credentialVersion ?? 0) + 1 };
     base.fileRevision += 1;
     base.updatedAt = new Date(now()).toISOString();
     await writeAtomically(base);

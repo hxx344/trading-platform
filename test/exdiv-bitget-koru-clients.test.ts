@@ -1,5 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import { OrderOwnerConflict } from '../src/connector.ts';
+import { ShapeError } from '../src/live/values.ts';
 import {
   VenueClientError,
   createBinanceClient,
@@ -7,6 +9,7 @@ import {
   createOkxClient,
   redactSecrets,
   type PlaceOrderInput,
+  type UtaOrderIdentity,
 } from '../src/exdiv-arb/bitget-koru/clients.ts';
 import { BitgetKoruError, KORU_SYMBOL, SKHYNIX_SYMBOL, SKHY_SYMBOL, type ContractRule } from '../src/exdiv-arb/bitget-koru/types.ts';
 import { createFakeBitgetKoruHarness } from './helpers/fake-bitget-koru.ts';
@@ -261,6 +264,194 @@ test('Bitget client supports KORU/SKHYNIX/SKHY Post-Only/IOC, rejects read-only 
   const tierRes = await client.readTiers(creds, SKHY_SYMBOL, AbortSignal.timeout(5000));
   assert.equal(tierRes.source, 'fallback');
   assert.equal(tierRes.tiers[0]!.maxLeverage, 75);
+});
+
+const utaInput: PlaceOrderInput = {
+  symbol: KORU_SYMBOL, clOrdId: 'bk-original', side: 'buy', orderType: 'post_only', price: '100', qty: '2',
+  reduceOnly: false, posMode: 'one-way',
+};
+
+for (const orderType of ['post_only', 'market'] as const) {
+  test(`Bitget UTA ${orderType} 开平三合约按 V3 原生参数下单，原客户号反查并读取完整成交`, async () => {
+    const h = createFakeBitgetKoruHarness();
+    h.venues.bitget.uta = true;
+    const creds = { ...credentials, bitgetUtaUid: h.venues.bitget.uid };
+    const signal = AbortSignal.timeout(5000);
+    const market = createBitgetKoruMarket({ fetchImpl: h.fetch, now: h.now });
+    let spec: ContractRule | null = null;
+    const calls: URL[] = [];
+    const client = createBitgetClient({ now: h.now, currentMarketRule: () => spec, fetchImpl: (url, init) => {
+      calls.push(new URL(url));
+      return h.fetch(url, init);
+    } });
+    for (const symbol of [KORU_SYMBOL, SKHYNIX_SYMBOL, SKHY_SYMBOL]) {
+      const q = await market.fetchLeg('bitget', symbol, signal, true);
+      assert.ok(q.spec?.marketQuantityStep, q.error ?? '');
+      spec = q.spec;
+      for (const reduceOnly of [false, true]) {
+        const side = (symbol === KORU_SYMBOL) !== reduceOnly ? 'buy' : 'sell';
+        const price = side === 'buy' ? q.bestBid! : q.bestAsk!;
+        const clOrdId = `bk/${h.orders.length}`;
+        const placed = await client.placeOrder(creds, { ...utaInput, clOrdId, symbol, price, side, orderType, reduceOnly }, { signal });
+        assert.equal(placed.kind, 'accepted');
+        assert.equal(calls.at(-1)?.pathname, '/api/v3/trade/place-order');
+        assert.deepEqual(h.placedRequests.at(-1)?.body, {
+          symbol, side, category: 'USDT-FUTURES', marginMode: 'crossed', clientOid: clOrdId, qty: '2',
+          reduceOnly: reduceOnly ? 'yes' : 'no',
+          ...(orderType === 'market' ? { orderType } : { orderType: 'limit', price, timeInForce: 'post_only' }),
+        });
+        const detail = await client.queryOrder(creds, { symbol, clOrdId }, signal);
+        assert.deepEqual(Object.fromEntries(calls.at(-1)!.searchParams), { clientOid: clOrdId });
+        assert.equal(calls.at(-1)?.pathname, '/api/v3/trade/order-info');
+        assert.ok(detail);
+        assert.deepEqual([detail.ordId, detail.clOrdId, detail.orderType, detail.tif, detail.side, detail.reduceOnly, detail.positionSide],
+          [placed.ordId, clOrdId, orderType === 'market' ? 'market' : 'limit', orderType, side, reduceOnly, 'net']);
+        assert.equal(Number(detail.price), orderType === 'market' ? 0 : Number(price));
+        const fills = await client.readOrderFills(creds, { symbol, clOrdId, ordId: placed.ordId }, signal);
+        assert.equal(calls.at(-1)?.pathname, '/api/v3/trade/fills');
+        assert.deepEqual(Object.fromEntries(calls.at(-1)!.searchParams), { category: 'USDT-FUTURES', orderId: placed.ordId, limit: '100' });
+        assert.deepEqual(fills.map(f => [f.symbol, f.ordId, f.side, f.qty, f.fee]), [[symbol, placed.ordId, side, '2', detail.reportedFeeUsd]]);
+        assert.ok(Number(fills[0].fee) < 0);
+      }
+    }
+    assert.deepEqual(h.venues.bitget.positions, []);
+  });
+}
+
+test('Bitget UTA 部成后挂单与详情同口径，按原号撤余，逐笔保留不同成交价', async () => {
+  const h = createFakeBitgetKoruHarness();
+  h.venues.bitget.uta = true;
+  h.venues.bitget.positions = [{ symbol: KORU_SYMBOL, signedQty: '2' }];
+  h.behavior.placeMode = () => ({ fillQty: '0.5', stayLive: true });
+  const creds = { ...credentials, bitgetUtaUid: h.venues.bitget.uid };
+  const signal = AbortSignal.timeout(5000);
+  let cancel: unknown;
+  const client = createBitgetClient({ now: h.now, fetchImpl: (url, init) => {
+    if (url.endsWith('/trade/cancel-order')) cancel = JSON.parse(String(init.body));
+    return h.fetch(url, init);
+  } });
+  const placed = await client.placeOrder(creds, { ...utaInput, side: 'sell', reduceOnly: true }, { signal });
+  assert.equal(placed.kind, 'accepted');
+  const ref = { symbol: KORU_SYMBOL, clOrdId: placed.clOrdId, ordId: placed.ordId };
+  const identities: UtaOrderIdentity[] = [];
+  const { orders } = await client.readPendingOrders(creds, signal, undefined, row => identities.push(row));
+  assert.deepEqual(identities, [{ ...ref, category: 'USDT-FUTURES' }]);
+  assert.deepEqual(orders, [{ ...ref, venue: 'bitget', side: 'sell', reduceOnly: true, orderType: 'limit', tif: 'post_only',
+    qty: '2', filledQty: '0.5', price: '100', positionSide: 'net', isAlgo: false }]);
+  h.advance(1);
+  h.appendFill(h.orders[0], '0.5', '101');
+  assert.equal((await client.cancelOrder(creds, ref, { signal })).kind, 'accepted');
+  assert.deepEqual(cancel, { category: 'USDT-FUTURES', orderId: ref.ordId });
+  const detail = await client.queryOrder(creds, ref, signal);
+  assert.deepEqual([detail?.status, detail?.filledQty, detail?.avgPx, detail?.reduceOnly], ['canceled', '1', '100.5', true]);
+  const fills = await client.readOrderFills(creds, ref, signal);
+  assert.deepEqual(fills.map(f => [f.qty, f.price]), [['0.5', '100'], ['0.5', '101']]);
+  assert.notEqual(fills[0].tradeId, fills[1].tradeId);
+  assert.deepEqual((await client.readPendingOrders(creds, signal)).orders, []);
+});
+
+test('Bitget UTA 市价挂单与详情忽略参考价，零成交允许双空手续费，持仓方向和时效冲突拒绝', async () => {
+  const h = createFakeBitgetKoruHarness();
+  h.venues.bitget.uta = true;
+  const creds = { ...credentials, bitgetUtaUid: h.venues.bitget.uid };
+  const signal = AbortSignal.timeout(5000);
+  const ref = { symbol: SKHY_SYMBOL, clOrdId: 'close-short', ordId: '999' };
+  const base = {
+    category: 'USDT-FUTURES', symbol: ref.symbol, orderId: ref.ordId, clientOid: ref.clOrdId,
+    orderType: 'market', side: 'buy', timeInForce: 'gtc', qty: '1', cumExecQty: '0', orderStatus: 'new',
+    holdMode: 'one_way_mode', marginMode: 'crossed', posSide: 'short', reduceOnly: 'YES',
+    feeDetail: [{ feeCoin: null, fee: null }],
+  };
+  let fields: Record<string, unknown> = {};
+  const client = createBitgetClient({ now: h.now, fetchImpl: async (url, init) => {
+    const path = new URL(url).pathname;
+    const row = { ...base, ...fields };
+    if (path.endsWith('/order-info')) return Response.json({ code: '00000', data: row });
+    if (path.endsWith('/unfilled-orders')) return Response.json({ code: '00000', data: { list: [row] } });
+    return h.fetch(url, init);
+  } });
+  const pending = () => client.readPendingOrders(creds, signal);
+  const detail = () => client.queryOrder(creds, ref, signal);
+  for (const echo of [{}, { price: '', timeInForce: 'ioc' }, { price: '100.001' }]) {
+    fields = echo;
+    for (const order of [(await pending()).orders[0], await detail()]) {
+      assert.ok(order);
+      assert.deepEqual([order.price, order.orderType, order.tif, order.reduceOnly, order.positionSide], ['0', 'market', 'market', true, 'net']);
+    }
+  }
+  for (const bad of [{ posSide: 'long' }, { reduceOnly: 'NO' }, { marginMode: 'isolated' },
+    { holdMode: 'hedge_mode' }, { timeInForce: 'post_only' }, { price: '-1' }]) {
+    fields = bad;
+    await assert.rejects(pending, ShapeError);
+    await assert.rejects(detail, VenueClientError);
+  }
+  fields = { cumExecQty: '1', orderStatus: 'filled', avgPrice: '100' };
+  await assert.rejects(detail, VenueClientError);
+});
+
+test('Bitget UTA 下撤、详情、逐笔和普通挂单先核原号归属，格式错误不覆盖异主证据', async () => {
+  const h = createFakeBitgetKoruHarness();
+  h.venues.bitget.uta = true;
+  const creds = { ...credentials, bitgetUtaUid: h.venues.bitget.uid };
+  const signal = AbortSignal.timeout(5000);
+  const ref = { symbol: KORU_SYMBOL, clOrdId: utaInput.clOrdId, ordId: '999' };
+  const row = { category: 'USDT-FUTURES', symbol: ref.symbol, orderId: ref.ordId, clientOid: ref.clOrdId };
+  let data: unknown;
+  const client = createBitgetClient({ now: h.now, fetchImpl: (url, init) => url.endsWith('/account/settings')
+    ? h.fetch(url, init) : Promise.resolve(Response.json({ code: '00000', data })) });
+  const readConflict = (err: unknown) => err instanceof OrderOwnerConflict && err.kind === 'read-failed';
+  const writeConflict = (err: unknown) => err instanceof OrderOwnerConflict && err.kind === 'uncertain';
+  for (const mismatch of [{ clientOid: 'another' }, { orderId: '998' }, { symbol: SKHY_SYMBOL }, { category: 'SPOT' }]) {
+    data = { ...row, ...mismatch, orderStatus: 'unknown' };
+    await assert.rejects(client.queryOrder(creds, ref, signal), readConflict);
+    await assert.rejects(client.cancelOrder(creds, ref, { signal }), writeConflict);
+    data = { list: [{ ...row, side: 'invalid' }, { ...row, ...mismatch }] };
+    await assert.rejects(client.readOrderFills(creds, ref, signal), readConflict);
+    const observed: UtaOrderIdentity[] = [];
+    await assert.rejects(client.readPendingOrders(creds, signal, undefined, r => {
+      observed.push(r);
+      if (r.clOrdId !== ref.clOrdId || r.ordId !== ref.ordId || r.symbol !== ref.symbol || r.category !== row.category) {
+        throw new OrderOwnerConflict('read-failed', '模拟执行器识别挂单异主');
+      }
+    }), readConflict);
+    assert.equal(observed.length, 2);
+  }
+  data = { orderId: 'not valid', clientOid: 'other' };
+  await assert.rejects(client.placeOrder(creds, utaInput, { signal }), writeConflict);
+  data = { list: [{ ...row, clientOid: undefined, side: 'buy' }] };
+  await assert.rejects(client.readOrderFills(creds, ref, signal), /缺少原客户号/);
+});
+
+test('Bitget UTA 重号、超时或回执含受理证据保留未知，额度拒绝不触发追价', async () => {
+  const signal = AbortSignal.timeout(5000);
+  const creds = { ...credentials, bitgetUtaUid: '1234' };
+  let code = '25234', data: unknown = null, sent = 0;
+  const client = createBitgetClient({ fetchImpl: async () => {
+    sent++;
+    return Response.json({ code, msg: 'post-only order quota', data }, { status: code === '00000' ? 200 : 400 });
+  } });
+  const place = () => client.placeOrder(creds, utaInput, { signal });
+  for (const clOrdId of ['', 'bad id', 'x'.repeat(33)]) {
+    assert.equal((await client.placeOrder(creds, { ...utaInput, clOrdId }, { signal })).kind, 'not-sent');
+  }
+  assert.equal(sent, 0);
+  for (code of ['25203', '25231', '25232', '25234', '25242', '25244']) {
+    const rejected = await place();
+    assert.equal(rejected.kind, 'rejected');
+    assert.equal(rejected.postOnlyRejected, false);
+  }
+  for (code of ['25212', '40010', '40725', '45001', '25209']) assert.equal((await place()).kind, 'uncertain');
+  code = '25203';
+  data = { orderId: '99', clientOid: utaInput.clOrdId };
+  assert.equal((await place()).kind, 'uncertain');
+  code = '00000';
+  data = { orderId: '99' };
+  assert.equal((await place()).kind, 'uncertain');
+  data = { clientOid: utaInput.clOrdId };
+  const original = await client.placeOrder(creds, { ...utaInput, side: 'sell', reduceOnly: true }, { signal });
+  assert.equal(original.kind, 'accepted');
+  assert.equal(original.ordId, '');
+  assert.equal(original.clOrdId, utaInput.clOrdId);
 });
 
 test('Bitget UTA 拒绝档号或分档边界不连续的限额', () => {

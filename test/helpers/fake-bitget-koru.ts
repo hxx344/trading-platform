@@ -34,6 +34,7 @@ export interface FakeVenueConfig {
   utaLeverage?: string;
   utaTierLeverage?: string;
   utaTierMax?: string;
+  utaMarketMaxQty?: string;
   utaNoConfigs?: boolean;
   uta?: boolean;
   ipRestricted?: boolean;
@@ -352,6 +353,17 @@ export function createFakeBitgetKoruHarness(initialNow = Date.parse('2026-12-24T
     // ─── Bitget ───
     if (url.hostname === 'api.bitget.com') {
       const p = url.pathname;
+      if (p === '/api/v3/market/instruments') {
+        const category = url.searchParams.get('category');
+        if (category !== 'USDT-FUTURES') return jsonResp(400, { code: '25200' });
+        const selected = url.searchParams.get('symbol');
+        const data = ['KORUUSDT', 'SKHYNIXUSDT', 'SKHYUSDT'].filter(s => !selected || selected === s).map(symbol => ({
+          symbol, category, quoteCoin: 'USDT', baseCoin: symbol.slice(0, -4), type: 'perpetual', status: 'online',
+          pricePrecision: '2', priceMultiplier: '0.01', quantityPrecision: '2', quantityMultiplier: '0.01',
+          minOrderQty: '0.01', maxOrderQty: '100000', maxMarketOrderQty: venues.bitget.utaMarketMaxQty ?? '50000', minOrderAmount: '5',
+        }));
+        return jsonResp(200, { code: '00000', data });
+      }
       if (p === '/api/v2/mix/market/contracts') {
         const list = (['KORUUSDT', 'SKHYNIXUSDT', 'SKHYUSDT'] as const).map(symbol => ({
           symbol,
@@ -397,7 +409,7 @@ export function createFakeBitgetKoruHarness(initialNow = Date.parse('2026-12-24T
         const category = 'USDT-FUTURES';
         if (p === '/api/v3/account/info') return ok({ userId: cfg.uid, ips: '1.2.3.4', permissions: ['uta_mgt', 'uta_trade'],
           permType: cfg.readOnly ? 'readonly' : 'read-and-write' });
-        if (p === '/api/v3/account/settings') return ok({ uid: cfg.uid, holdMode: 'one_way_mode', accountMode: 'unified',
+        if (p === '/api/v3/account/settings') return ok({ uid: cfg.uid, holdMode: cfg.posMode === 'hedge' ? 'hedge_mode' : 'one_way_mode', accountMode: 'unified',
           symbolConfigList: cfg.utaNoConfigs ? [] : ['KORUUSDT', 'SKHYNIXUSDT', 'SKHYUSDT'].map(symbol => ({ category, symbol,
             marginMode: cfg.marginMode === 'isolated' ? 'isolated' : 'crossed', leverage: cfg.utaLeverage ?? '50' })) });
         if (p === '/api/v3/account/assets') return ok({ effEquity: String(cfg.equityUsd), imr: '1', mmr: '0', ...behavior.bitgetBalanceOverride });
@@ -408,33 +420,59 @@ export function createFakeBitgetKoruHarness(initialNow = Date.parse('2026-12-24T
         })) });
         if (p === '/api/v3/market/position-tier') return ok(behavior.tiersUnavailable?.bitget ? [] :
           [{ tier: '1', maxTierValue: cfg.utaTierMax ?? '200000', leverage: cfg.utaTierLeverage ?? '75', mmr: '0.005' }]);
-        if (p === '/api/v3/trade/unfilled-orders') return ok({ list: (cfg.pendingOrders ?? []).filter(x => !x.isAlgo).map(x => ({
-          ...x, category, orderId: x.ordId, clientOid: x.clOrdId, reduceOnly: x.reduceOnly ? 'yes' : 'no', orderStatus: 'live', cumExecQty: '0',
-        })) });
+        const utaFields = (o: FakeOrderState) => ({
+          category, orderId: o.ordId, clientOid: o.clOrdId, symbol: o.symbol, side: o.side, qty: o.qty,
+          orderType: o.orderType === 'market' ? 'market' : 'limit', timeInForce: o.orderType === 'market' ? 'gtc' : o.orderType,
+          price: o.orderType === 'market' ? '0' : o.price, avgPrice: o.avgPx, cumExecQty: o.filledQty,
+          holdMode: 'one_way_mode', posSide: 'net', marginMode: 'crossed', reduceOnly: o.reduceOnly ? 'yes' : 'no',
+          orderStatus: o.status === 'canceled' ? 'cancelled' : o.status, createdTime: String(o.createdAt), updatedTime: String(currentNow),
+          feeDetail: [{ fee: sub('0', o.fee), feeCoin: 'USDT' }],
+        });
+        if (p === '/api/v3/trade/unfilled-orders') {
+          const foreign = (cfg.pendingOrders ?? []).filter(x => !x.isAlgo).map(x => ({
+            category, orderId: x.ordId, clientOid: x.clOrdId, symbol: x.symbol, side: x.side, qty: x.qty, price: x.price,
+            orderType: x.orderType ?? 'limit', timeInForce: x.tif ?? 'gtc', holdMode: 'one_way_mode', marginMode: 'crossed',
+            reduceOnly: x.reduceOnly ? 'yes' : 'no', orderStatus: 'live', cumExecQty: '0',
+          }));
+          const active = orders.filter(x => x.venue === 'bitget' && (x.status === 'live' || x.status === 'partially_filled'));
+          return ok({ list: [...foreign, ...active.map(utaFields)] });
+        }
         if (p === '/api/v3/trade/unfilled-strategy-orders') return ok((cfg.pendingOrders ?? []).filter(x => x.isAlgo).map(x => ({ ...x, category, orderId: x.ordId })));
         if (p === '/api/v3/trade/place-order' && method === 'POST') {
           const body = JSON.parse(bodyText);
+          const market = body.orderType === 'market';
+          const validTerms = market ? !('price' in body) && !('timeInForce' in body)
+            : body.orderType === 'limit' && Number(body.price) > 0 && ['post_only', 'ioc'].includes(body.timeInForce);
           if (body.category !== category || body.marginMode !== 'crossed' || !['yes', 'no'].includes(body.reduceOnly)
-            || !['post_only', 'ioc'].includes(body.timeInForce) || !body.qty || body.productType || body.size) return jsonResp(400, { code: '25200' });
-          return makeOrder('bitget', cfg, body.symbol, body.clientOid, body.side, body.timeInForce, body.reduceOnly === 'yes', body.price, body.qty, body).resp;
+            || !validTerms || !['buy', 'sell'].includes(body.side) || !body.clientOid || !(Number(body.qty) > 0)
+            || ['productType', 'size', 'force', 'marginCoin'].some(k => k in body)) return jsonResp(400, { code: '25200' });
+          return makeOrder('bitget', cfg, body.symbol, body.clientOid, body.side, market ? 'market' : body.timeInForce,
+            body.reduceOnly === 'yes', body.price ?? '0', body.qty, body).resp;
         }
         if ([ '/api/v3/trade/order-info', '/api/v3/trade/fills', '/api/v3/trade/cancel-order' ].includes(p)) {
           const params = bodyText ? JSON.parse(bodyText) : Object.fromEntries(url.searchParams);
           const o = orders.find(x => x.venue === 'bitget' && (x.ordId === params.orderId || x.clOrdId === params.clientOid));
           if (!o) return jsonResp(400, { code: '25204', msg: 'no order' });
           const ref = { orderId: o.ordId, clientOid: o.clOrdId };
-          if (p.endsWith('/cancel-order')) { o.status = 'canceled'; return ok(ref); }
-          const pair = { ...ref, side: o.side, category, symbol: o.symbol };
-          if (p.endsWith('/fills')) return ok({ list: Number(o.filledQty) && !behavior.fillsEmptyWhenFilled?.bitget
-            ? [{ ...pair, execId: 't-' + o.ordId, execQty: o.filledQty, execPrice: o.avgPx, createdTime: String(currentNow),
-              feeDetail: [{ fee: String(-Number(o.fee)), feeCoin: 'USDT' }] }] : [] });
-          const mode = behavior.queryMode?.('bitget', o.ordId, 1);
+          if (p.endsWith('/cancel-order')) {
+            if (method !== 'POST' || params.category !== category) return jsonResp(400, { code: '25200' });
+            if (o.status !== 'filled') o.status = 'canceled';
+            return ok(ref);
+          }
+          if (p.endsWith('/fills')) return ok({ list: behavior.fillsEmptyWhenFilled?.bitget ? [] : trades.get(o)!.map((t, i) => ({
+            ...ref, side: o.side, category, symbol: o.symbol, orderType: o.orderType === 'market' ? 'market' : 'limit',
+            tradeSide: o.reduceOnly ? 'close' : 'open', execId: `t-${o.ordId}-${i}`, execQty: t.qty,
+            execPrice: t.price, createdTime: String(t.ts), feeDetail: [{ fee: sub('0', t.fee), feeCoin: 'USDT' }],
+          })) });
+          const id = params.orderId ?? params.clientOid;
+          const count = (queryCounts.get(id) ?? 0) + 1;
+          queryCounts.set(id, count);
+          const mode = behavior.queryMode?.('bitget', id, count);
           if (mode === 'error_500') return jsonResp(500, { code: '50000' });
           if (mode === 'not_found') return jsonResp(400, { code: '25204' });
-          return ok({ ...pair, clientOid: behavior.queryMismatchClOrdId?.bitget ? 'manual-1' : o.clOrdId,
-            feeDetail: [{ fee: String(-Number(o.fee)), feeCoin: 'USDT' }], orderStatus: o.status === 'canceled' ? 'cancelled' : o.status, holdMode: 'one_way_mode', marginMode: 'crossed',
-            qty: o.qty, timeInForce: o.orderType, reduceOnly: o.reduceOnly ? 'yes' : 'no', orderType: 'limit',
-            cumExecQty: o.filledQty, avgPrice: o.avgPx, updatedTime: String(currentNow) });
+          return ok({ ...utaFields(o), clientOid: behavior.queryMismatchClOrdId?.bitget ? 'manual-1' : o.clOrdId,
+            symbol: behavior.queryMismatchSymbol?.bitget ? 'BTCUSDT' : o.symbol,
+            cumExecQty: behavior.fillsRegressQty?.bitget ?? o.filledQty });
         }
       }
       if (venues.bitget.uta && p.startsWith('/api/v2/mix/') && !p.includes('/market/')) return jsonResp(400, { code: '40085' });

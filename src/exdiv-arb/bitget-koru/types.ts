@@ -544,6 +544,14 @@ export interface BitgetKoruOrderRecord {
   acceptedAt?: number;
   /** 同号异主后只有重新核实原单才能撤余，不随重启或失败查询清除。 */
   ownerConflict?: true;
+  /** 仅保留非敏感绑定字段，供跨重启查撤核对。 */
+  binding?: {
+    source: BitgetKoruAccountSource;
+    mode: BinanceAccountMode | 'cross';
+    posMode: 'one-way' | 'hedge';
+    uta: boolean;
+    version?: number;
+  };
   receiptConflict?: string;
   lastPossibleSendAt: number | null;
   consecutiveMisses: number;
@@ -708,6 +716,7 @@ export interface BitgetKoruTradeRequestRecord {
 }
 
 export interface BitgetAccountLoadValue {
+  credentialVersion?: number;
   uta?: true;
   apiKey: string;
   apiSecret: string;
@@ -717,6 +726,7 @@ export interface BitgetAccountLoadValue {
 }
 
 export interface BinanceAccountLoadValue {
+  credentialVersion?: number;
   apiKey: string;
   apiSecret: string;
   uid?: string;
@@ -725,6 +735,7 @@ export interface BinanceAccountLoadValue {
 }
 
 export interface OkxAccountLoadValue {
+  credentialVersion?: number;
   apiKey: string;
   apiSecret: string;
   passphrase: string;

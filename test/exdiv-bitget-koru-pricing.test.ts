@@ -28,7 +28,9 @@ import {
   formatBitgetKoruClOrdId,
   type BitgetKoruLegQuote,
   type BitgetKoruMarketView,
+  type BitgetKoruPreviewLeg,
 } from '../src/exdiv-arb/bitget-koru/types.ts';
+import { checkSendQuote, depthBudget, marginDelta, openingBudgetPrice, withinSlippage } from '../src/exdiv-arb/bitget-koru/execution.ts';
 
 function mockLeg(
   venue: 'bitget' | 'binance' | 'okx',
@@ -104,6 +106,43 @@ test('clOrdId format matches strict 23-char regex', () => {
   assert.match(id, BITGET_KORU_CL_ORD_ID_RE);
   assert.equal(id, 'bk1a1b2c3d4e5f6bk002a03');
   assert.throws(() => formatBitgetKoruClOrdId('short', 'bk', 0, 0));
+});
+
+function bgLeg(side: 'buy' | 'sell', shares = '2'): BitgetKoruPreviewLeg {
+  return {
+    venue: 'bitget', accountId: 'bg', symbol: KORU_SYMBOL, side, reduceOnly: side === 'sell',
+    orderType: 'market', limitPrice: '104', budgetPrice: '104.26', shares,
+    notionalUsd: 104 * Number(shares), estimatedFeeUsd: 0, uidMasked: null, role: 'bk',
+  };
+}
+
+test('市价深度与预览偏离按十进制核对，两向恰好 25bp 可用，越界一档即拦截', async () => {
+  const { sweep } = await import('../src/exdiv-arb/bitget-koru/economics.ts');
+  assert.equal(openingBudgetPrice('104', '0.01', 25), '104.26');
+  assert.equal(withinSlippage('104.260000000000000001', '104', 25), false);
+  assert.equal(withinSlippage('103.739999999999999999', '104', 25), false);
+  assert.equal(withinSlippage('104.0013', '104', 0.125), true);
+  assert.equal(withinSlippage('104.0013001', '104', 0.125), false);
+  for (const side of ['buy', 'sell'] as const) {
+    const leg = bgLeg(side);
+    const buy = side === 'buy';
+    const q = mockLeg('bitget', KORU_SYMBOL, buy ? '103.95' : '104');
+    const edge = buy ? '104.26' : '103.74';
+    const beyond = buy ? '104.27' : '103.73';
+    const depth = buy ? q.asks : q.bids;
+    depth[0].size = '1';
+    depth.push({ price: edge, size: '1' });
+    const send = (px: string) => checkSendQuote(leg, '2', px, q, q.effectiveBookAt!, 1000, 80, 25);
+    const budget = () => depthBudget(q, side, '2', '104', 25);
+    assert.equal(budget().complete, true);
+    assert.equal(sweep(q, buy ? 2 : -2, 25), 104 + Number(edge));
+    assert.doesNotThrow(() => send(edge));
+    assert.throws(() => send(beyond), /偏离预览/);
+    depth[1].price = beyond;
+    assert.equal(budget().complete, false);
+    assert.equal(sweep(q, buy ? 2 : -2, 25), null);
+    assert.throws(() => send('104'), /深度不足/);
+  }
 });
 
 test('commonCoarserStep and 50/50 split maintain strict 1:1 base share matching', () => {
@@ -227,6 +266,81 @@ test('KORU 最大单笔量和两种护盾最小量共用批数，理论上限回
   const capital = computeCapitalPlan({ config: cfg, market });
   assert.equal(capital.safeMaxKoruShares, '6');
   assert.equal(trial(capital.safeMaxKoruUsd).quote?.shares, 6);
+});
+
+test('UTA 资本、压力和发单按实际杠杆与分档较低者计 IM，外仓跨档按预留价计入新增占用', async () => {
+  const { stressPlan } = await import('../src/exdiv-arb/bitget-koru/stress.ts');
+  const market = mockMarket(), now = market.refreshedAt!, cfg = defaultBitgetKoruConfig(now);
+  cfg.hynixRatio = 0;
+  const bg = market.legs[0];
+  bg.utaTiers = true;
+  bg.tierSource = 'venue';
+  bg.tiers = [
+    { maxNotionalUsd: 500, maxShares: null, maxLeverage: 50, imr: 0.02, mmr: 0.005 },
+    { maxNotionalUsd: 1200, maxShares: null, maxLeverage: 5, imr: 0.2, mmr: 0.04 },
+  ];
+  bg.spec!.marketQuantityStep = '1';
+  market.legs[3].spec!.quantityStep = '1';
+  const utaLeverage = { KORUUSDT: 25 };
+  const held = { KORUUSDT: '4', SKHYNIXUSDT: '0', SKHYUSDT: '0' };
+  const capital = () => computeCapitalPlan({ config: cfg, market, utaLeverage, existingBitgetNotionalBySymbol: { KORUUSDT: 400 } });
+  const plan = capital();
+  assert.equal(plan.safeMaxKoruShares, '7');
+  assert.equal(plan.bindingConstraint, 'bitget_uta_tier');
+  const order = { ...bgLeg('buy', '7'), limitPrice: '100.05', budgetPrice: '100.30' };
+  const change = marginDelta(market, 'bitget', held, [order], utaLeverage);
+  assert.equal(change.notional.KORUUSDT, 1102.1);
+  assert.equal(plan.legsBreakdown[0].maxLeverage, 5);
+  assert.equal(plan.legsBreakdown[0].imUsd, 204.42);
+  assert.equal(plan.legsBreakdown[0].imUsd, change.im);
+  assert.equal(plan.legsBreakdown[0].mmUsd, change.mm);
+  assert.throws(() => marginDelta(market, 'bitget', held, [{ ...order, shares: '8' }], utaLeverage), /超出统一账户已核实档位/);
+  const a = { at: now, label: 'mock', equity: 20000, available: 20000, mm: 100,
+    qty: { KORUUSDT: 0, SKHYNIXUSDT: 0, SKHYUSDT: 0 }, cap: { KORUUSDT: 1e6, SKHYNIXUSDT: 1e6, SKHYUSDT: 1e6 } };
+  const stress = (q: number, available = 20000) => stressPlan(cfg, market, now, q, null, 30000,
+    { ...a, venue: 'bitget', qty: { ...a.qty, KORUUSDT: 4 }, utaLeverage, available }, { ...a, venue: 'binance' });
+  assert.equal(stress(700).maximum, 700);
+  assert.equal(stress(700, 200).maximum, 600);
+  assert.match(stress(800).stressIssue!, /超出统一账户已核实档位/);
+  assert.equal(stress(800).stress.length, 0);
+  utaLeverage.KORUUSDT = 2;
+  assert.equal(capital().legsBreakdown[0].maxLeverage, 2);
+  assert.equal(capital().legsBreakdown[0].imUsd, 351.05);
+  assert.equal(stress(700, 200).maximum, 300);
+  cfg.totalCapitalUsd = 450;
+  const low = capital().safeMaxKoruUsd;
+  utaLeverage.KORUUSDT = 25;
+  assert.ok(capital().safeMaxKoruUsd > low);
+});
+
+test('UTA 增仓缺合约杠杆、报价档位或 V3 证据时不沿用经典上限，纯只减不受该门禁限制', async () => {
+  const { stressPlan } = await import('../src/exdiv-arb/bitget-koru/stress.ts');
+  const market = mockMarket(), now = market.refreshedAt!, cfg = defaultBitgetKoruConfig(now);
+  cfg.hynixRatio = 0;
+  const bg = market.legs[0];
+  const utaLeverage: Record<string, number> = { KORUUSDT: 10 };
+  const held = { KORUUSDT: '2', SKHYNIXUSDT: '0', SKHYUSDT: '0' };
+  const a = { at: now, label: 'mock', equity: 20000, available: 20000, mm: 100,
+    qty: { KORUUSDT: 0, SKHYNIXUSDT: 0, SKHYUSDT: 0 }, cap: { KORUUSDT: 1e6, SKHYNIXUSDT: 1e6, SKHYUSDT: 1e6 } };
+  const unavailable = () => {
+    const capital = computeCapitalPlan({ config: cfg, market, utaLeverage });
+    assert.equal(capital.safeMaxKoruUsd, 0);
+    assert.equal(capital.bindingConstraint, 'bitget_uta_unavailable');
+    const stress = stressPlan(cfg, market, now, 200, null, 3000, { ...a, venue: 'bitget', utaLeverage }, { ...a, venue: 'binance' });
+    assert.equal(stress.maximum, null);
+    assert.match(stress.stressIssue!, /统一账户杠杆或分档未核实/);
+    assert.throws(() => marginDelta(market, 'bitget', held, [bgLeg('buy')], utaLeverage), /统一账户杠杆或分档未核实/);
+    const close = marginDelta(market, 'bitget', held, [bgLeg('sell')], utaLeverage);
+    assert.deepEqual([close.im, close.mm], [0, 0]);
+  };
+  unavailable();
+  bg.utaTiers = true;
+  unavailable();
+  bg.tierSource = 'venue';
+  bg.tiers = [{ maxNotionalUsd: 200000, maxShares: null, maxLeverage: 50, imr: 0.02, mmr: 0.005 }];
+  delete utaLeverage.KORUUSDT;
+  unavailable();
+  assert.ok(computeCapitalPlan({ config: cfg, market }).safeMaxKoruUsd > 0);
 });
 
 test('direction guard strictly forbids shorting KORU on Bitget and longing KORU on counter venue', () => {

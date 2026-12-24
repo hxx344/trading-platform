@@ -1,22 +1,21 @@
 // 执行计划只接收已确认的总量。分批按累计进度取整，尾批吸收步长误差。
 import { add, cmp, fromUnits, isMultiple, isZero, min, mul, sub, units } from '../../decimal.ts';
-import { executionRule, hasMarketRule, commonCoarserStep, computeTieredMargin, divFloorToStep, findLegQuote, getTiersFor, minimumPrice, numberToDecimal, positionRestriction, referencePriceOfLeg, validateOrderAgainstSpec } from './pricing.ts';
+import { executionRule, hasMarketRule, commonCoarserStep, computeTieredMargin, decMax, divFloorToStep, findLegQuote, minimumPrice, numberToDecimal, openingTiers, positionRestriction, referencePriceOfLeg, validateOrderAgainstSpec, withinSlippage } from './pricing.ts';
 import { ALL_SYMBOLS, KORU_SYMBOL, type BitgetKoruLegQuote, type BitgetKoruMarketView, type BitgetKoruPreviewLeg, type BitgetKoruSymbol, type BitgetKoruVenue } from './types.ts';
 
 type Leg = BitgetKoruPreviewLeg;
 type Market = Pick<BitgetKoruMarketView, 'legs'>;
 
-export { openingBudgetPrice, orderPrice } from './pricing.ts';
+export { openingBudgetPrice, orderPrice, withinSlippage } from './pricing.ts';
 
 // 逐档预计成交额用于预览，最贵可扫档用于确认每笔都在所预留的单价以内。
 export function depthBudget(q: BitgetKoruLegQuote | null, side: Leg['side'], qty: string, anchor: string, slip: number) {
   const depth = (side === 'buy' ? q?.asks : q?.bids) ?? [];
-  const bound = side === 'buy'
-    ? Math.min(Number(q?.bestAsk), Number(anchor)) * (1 + slip / 10_000)
-    : Math.max(Number(q?.bestBid), Number(anchor)) * (1 - slip / 10_000);
+  const best = side === 'buy' ? q?.bestAsk : q?.bestBid;
+  const bound = best && (side === 'buy' ? min(best, anchor) : decMax(best, anchor));
   let left = qty, amount = '0', price = anchor;
   for (const level of depth) {
-    if (side === 'buy' ? Number(level.price) > bound : Number(level.price) < bound) break;
+    if (!bound || !withinSlippage(level.price, bound, slip, side)) break;
     const take = min(left, level.size);
     if (isZero(take)) continue;
     if (cmp(level.price, price) > 0) price = level.price;
@@ -137,7 +136,7 @@ export function checkSendQuote(leg: Leg, qty: string, price: string, q: BitgetKo
   const err = validateOrderAgainstSpec(qty, minimumPrice(q, leg.orderType, price), spec);
   if (err || !isMultiple(qty, spec.quantityStep) || !isMultiple(price, q.spec.tickSize)) throw new Error(err ?? '委托步长或价格档位已变化');
   if (!leg.reduceOnly && (q.spreadBps ?? Infinity) > maxSpread) throw new Error('盘口价差已超限');
-  if (Math.abs(Number(price) / Number(leg.limitPrice) - 1) * 10_000 > maxSlip + 1e-8) throw new Error('当前价格偏离预览超过滑点上限');
+  if (!withinSlippage(price, leg.limitPrice, maxSlip)) throw new Error('当前价格偏离预览超过滑点上限');
   if (leg.orderType === 'market') {
     const sweep = depthBudget(q, leg.side, qty, leg.limitPrice, maxSlip);
     if (!sweep.complete) throw new Error(`${leg.venue}:${leg.symbol} 滑点范围内深度不足`);
@@ -152,9 +151,8 @@ export function checkSendQuote(leg: Leg, qty: string, price: string, q: BitgetKo
     return;
   }
   const depth = leg.side === 'buy' ? q.asks : q.bids;
-  const available = depth.filter(level => leg.side === 'buy'
-    ? Number(level.price) <= Number(q.bestAsk) * (1 + maxSlip / 10_000)
-    : Number(level.price) >= Number(q.bestBid) * (1 - maxSlip / 10_000));
+  const best = leg.side === 'buy' ? q.bestAsk : q.bestBid;
+  const available = depth.filter(level => best && withinSlippage(level.price, best, maxSlip, leg.side));
   if (cmp(add(...available.map(l => l.size)), qty) < 0) throw new Error(`${leg.venue}:${leg.symbol} 滑点范围内深度不足`);
 }
 
@@ -170,16 +168,13 @@ export function marginDelta(market: Market, venue: BitgetKoruVenue, existing: Re
     if (!qty && !additions.length) continue;
     const px = referencePriceOfLeg(findLegQuote(market, venue, sym));
     if (px === null) throw new Error(`${venue}:${sym} 缺少风险参考价`);
-    let tiers = getTiersFor(market, venue, sym).tiers;
-    if (utaLeverage && additions.length) {
-      const leverage = utaLeverage[sym];
-      if (!leverage || !findLegQuote(market, venue, sym)?.utaTiers) throw new Error(`Bitget ${sym} 统一账户杠杆或分档未核实，禁止增仓`);
-      tiers = tiers.map(t => ({ ...t, imr: Math.max(t.imr, 1 / leverage) }));
-    }
+    const rules = openingTiers(market, venue, sym, additions.length ? utaLeverage : undefined);
+    if (!rules) throw new Error(`Bitget ${sym} 统一账户杠杆或分档未核实，禁止增仓`);
+    const { tiers } = rules;
     const before = computeTieredMargin(qty * px, qty, tiers);
     const projectedQty = qty + additions.reduce((n, l) => n + Number(l.shares), 0);
     const projected = qty * px + additions.reduce((n, l) => n + Number(l.shares) * Math.max(px, Number(budgetOf(l))), 0);
-    if (utaLeverage && additions.length && projected > (tiers.at(-1)?.maxNotionalUsd ?? 0)) throw new Error(`Bitget ${sym} 超出统一账户已核实档位`);
+    if (projected > rules.maxUsd) throw new Error(`Bitget ${sym} 超出统一账户已核实档位`);
     const after = computeTieredMargin(projected, projectedQty, tiers);
     im += Math.max(0, after.imUsd - before.imUsd);
     mm += Math.max(0, after.mmUsd - before.mmUsd);

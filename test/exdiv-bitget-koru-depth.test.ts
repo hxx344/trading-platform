@@ -219,30 +219,35 @@ test('确认并预留后卖一缩量，挂单前须覆盖最新对冲成本，�
   assert.ok(f.atSend.every(amount => amount >= cost), '确认后对冲变贵，挂单和对冲均须有足够预留');
 });
 
-for (const nextAsk of ['100.11', '100.35', '100.36']) {
-  const inside = nextAsk !== '100.36';
-  test(`BN 挂空成交后 BG 卖一从 100.10 到 ${nextAsk}，${inside ? '已预留两腿滑点且完成对冲' : '超过 25bp 停发并留残腿'}`, async t => {
+for (const [bid, ask, budget, qty, nextAsk, inside] of [
+  ['100.00', '100.10', '100.35', '24.98', '100.11', true],
+  ['100.00', '100.10', '100.35', '24.98', '100.35', true],
+  ['100.00', '100.10', '100.35', '24.98', '100.36', false],
+  ['103.90', '104.00', '104.26', '24.05', '104.26', true],
+  ['103.90', '104.00', '104.26', '24.05', '104.27', false],
+] as const) {
+  test(`BN 挂空成交后 BG 卖一从 ${ask} 到 ${nextAsk}，${inside ? '已预留两腿滑点且完成对冲' : '超过 25bp 停发并留残腿'}`, async t => {
     const f = await fixture(t);
     f.book.thin = false;
     f.book.nextAsk = nextAsk;
     f.h.behavior.placeMode = () => 'fill';
-    f.h.behavior.bookPrices = { KORUUSDT: { bid: '100.00', ask: '100.10' } };
+    f.h.behavior.bookPrices = { KORUUSDT: { bid, ask } };
     await f.refresh();
     const { pre, execute } = await f.prepare(5000, false, 2500);
     assert.equal(pre.ok, true, pre.blockers.join('；'));
-    assert.equal(pre.totalKoruShares, '24.98');
-    assert.ok(pre.legs.every(l => Number(l.limitPrice) === 100.10 && Number(l.budgetPrice) === 100.35));
+    assert.equal(pre.totalKoruShares, qty);
+    assert.ok(pre.legs.every(l => Number(l.limitPrice) === Number(ask) && Number(l.budgetPrice) === Number(budget)));
     const { job, state } = await execute();
     assert.equal(f.quotas.length, 1);
     for (const amount of [f.quotas[0].bg, f.quotas[0].bn]) {
-      assert.ok(amount >= 24.98 * 100.35 - 1e-8 && amount <= 5000);
+      assert.ok(amount >= Number(qty) * Number(budget) - 1e-8 && amount <= 5000);
     }
     assert.equal(job.status, inside ? 'completed' : 'attention', job.message ?? '');
     assert.equal(state.exposure.balanced, inside);
     assert.equal(f.h.placedRequests.length, inside ? 2 : 1);
     if (inside) {
       assert.equal(job.orders[1].orderType, 'market');
-      assert.equal(job.orders[1].bookedFilledQty, '24.98');
+      assert.equal(job.orders[1].bookedFilledQty, qty);
       assert.equal(Number(job.orders[1].avgPx), Number(nextAsk));
     } else assert.match(job.message ?? '', /滑点|预留/);
   });

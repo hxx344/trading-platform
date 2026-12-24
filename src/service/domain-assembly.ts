@@ -397,6 +397,7 @@ export function assembleDomainRuntimes(input: DomainAssemblyInput) {
         passphrase: creds.passphrase,
         uid: creds.userId,
         uta: creds.uta,
+        credentialVersion: creds.credentialVersion,
         label: '平台原生 Bitget',
       };
     },
@@ -410,6 +411,7 @@ export function assembleDomainRuntimes(input: DomainAssemblyInput) {
         apiSecret: creds.apiSecret,
         passphrase: creds.passphrase,
         uid: creds.userId,
+        credentialVersion: creds.credentialVersion,
         label: '平台原生 OKX',
       };
     },
@@ -420,6 +422,7 @@ export function assembleDomainRuntimes(input: DomainAssemblyInput) {
           apiKey: oilBinanceCredentials.apiKey,
           apiSecret: oilBinanceCredentials.apiSecret,
           uid: oilBinanceBinding.accountId,
+          credentialVersion: oilBinanceBinding.credentialVersion,
           accountType: oilBinanceBinding.accountMode === 'portfolio-margin' ? 'portfolio-margin' : 'standard',
           label: '主服务托管 Binance',
         }),
@@ -432,6 +435,7 @@ export function assembleDomainRuntimes(input: DomainAssemblyInput) {
           apiSecret: oilOkxCredentials.apiSecret,
           passphrase: oilOkxCredentials.passphrase!,
           uid: oilOkxBinding.accountId,
+          credentialVersion: oilOkxBinding.credentialVersion,
           label: '主服务托管 OKX',
         }),
       }

@@ -135,8 +135,11 @@ function hedgeAudit({ runtime, checkLock }: Pick<Deps, 'runtime' | 'checkLock'>)
         if (filledAt && meta.positionUpdates[v]! < filledAt) throw conflict(v + ' 持仓更新时间早于已确认成交');
       }
       if (!new D(a.leverage.GATE).eq(plan.gateLeverage)) throw conflict('挂单腿实际杠杆已变化');
-      const limit = link.idleAvailable;
-      if (limit && now() >= limit.at - 1000 && now() - limit.at < 6000) a = tightenAccountAvailable(a, limit.value);
+      // 读取完成后统一按一个时点裁决。第一条限制在等盘口期间过期时，次低额仍独立有效。
+      const at = now();
+      for (const limit of [link.idleAvailable, ...link.repairLimits ?? []]) {
+        if (limit && at >= limit.at - 1000 && at - limit.at < 6000) a = tightenAccountAvailable(a, limit.value);
+      }
       const issue = checkAssetFeed(link, a, version, book);
       if (issue) throw conflict(issue);
       return a;

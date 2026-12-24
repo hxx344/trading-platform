@@ -176,7 +176,7 @@ for (const kind of ['low', 'conflict'] as const) {
   });
 }
 
-for (const kind of ['partial', 'overlap', 'debt', 'terminal', 'expiry'] as const) {
+for (const kind of ['partial', 'overlap', 'debt', 'terminal', 'expiry', 'duringQuote'] as const) {
   test('自动补齐失败的账户读取仍约束紧随其后的高额度 ' + kind, async t => {
     t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
     const f = await exchange(t);
@@ -188,9 +188,9 @@ for (const kind of ['partial', 'overlap', 'debt', 'terminal', 'expiry'] as const
     else f.hooks.beforePositions = async () => { throw new Error('offline'); };
     await f.service.tick();
     assertNoRepair(f);
-    if (kind === 'expiry') {
+    if (kind === 'expiry' || kind === 'duringQuote') {
       f.flags.asset = '2';
-      t.mock.timers.tick(5900);
+      t.mock.timers.tick(kind === 'duringQuote' ? 5500 : 5900);
       await f.service.tick();
       assertNoRepair(f);
     }
@@ -198,7 +198,15 @@ for (const kind of ['partial', 'overlap', 'debt', 'terminal', 'expiry'] as const
     f.hooks.openOrders = active => active;
     f.hooks.beforePositions = f.hooks.beforeAccount = async () => {};
     f.hooks.restAssets = row => [row];
-    t.mock.timers.tick(kind === 'expiry' ? 300 : 200);
+    if (kind === 'duringQuote') {
+      const read = f.market.readQuote!;
+      f.market.readQuote = async (...args) => {
+        const quote = await read(...args);
+        if (args[0] === 'BINANCE') { await delay(5); t.mock.timers.tick(300); }
+        return quote;
+      };
+    }
+    t.mock.timers.tick(kind === 'expiry' || kind === 'duringQuote' ? 300 : 200);
     await f.service.tick();
     assert.match(assertNoRepair(f).message, kind === 'debt' ? /liability|负债|借款/ : /可用保证金不足|available_balance/);
   });

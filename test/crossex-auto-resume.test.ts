@@ -187,6 +187,163 @@ test('平仓出现单腿只发只减仓委托，不反向补仓', async t => {
   assert.deepEqual(f.a.positions, { GATE: '15', BINANCE: '-15', OKX: '0' });
 });
 
+const ruleMessage = '委托价格或数量不符合合约规则，委托已拒绝';
+const ruleRefusal = new OrderRejected(ruleMessage, true, false, 'TRADE_ORDER_LOT_SIZE_ERROR');
+
+async function closeResidual(t: TestContext) {
+  const f = await fixture(t);
+  await f.start({ qty: '20', slice: '10' });
+  await f.run(60, status(f, 'completed'));
+  f.flags.place = i => i.tif === 'IOC' ? '9.8' : undefined;
+  await f.start({ action: 'close', mode: 'maker', qty: '20', slice: '10', spreadBps: '-100' });
+  await f.service.tick();
+  assert.equal(net(f), '-0.2');
+  assert.equal((await f.job()).status, 'review');
+  f.flags.place = () => ruleRefusal;
+  return f;
+}
+
+async function retryAtDeadline(f: Fixture) {
+  const { sent } = f;
+  const due = (await f.job()).autoResume!.nextAt!;
+  assert.ok(due > f.flags.now);
+  f.flags.now = due - 1;
+  await f.service.tick();
+  assert.equal(f.sent, sent);
+  f.flags.now = due;
+  await f.service.tick();
+}
+
+test('普通 Maker 平仓剩余 0.2 股，规则拒绝第 12 次后等待 600 毫秒再只减仓，核清后续跑', async t => {
+  const f = await closeResidual(t);
+  const attempts: Intent[] = [];
+  f.flags.beforePlace = async i => { attempts.push(i); };
+  const start = f.flags.now;
+  for (let n = 1; n <= 12; n++) {
+    if (n === 1) await f.service.tick();
+    else await retryAtDeadline(f);
+    const job = await f.job();
+    assert.equal(job.autoResume!.attempts, n);
+    assert.equal(job.pending, null);
+    assert.equal(job.autoResume!.nextAt! - f.flags.now, [0, 100, 250, 500][n] ?? 600);
+  }
+  assert.match((await f.job()).message, /数量步长.*0\.6 秒后自动恢复（12\/40）/);
+  f.flags.place = () => undefined;
+  await retryAtDeadline(f);
+  assert.equal(f.flags.now - start, 6250);
+  assert.equal(attempts.length, 13);
+  assert.equal(new Set(attempts.map(i => i.text)).size, 13);
+  for (const i of attempts) {
+    assert.deepEqual([i.venue, i.side, i.qty, i.tif, i.reduceOnly], ['BINANCE', 'BUY', '0.2', 'FOK', true]);
+  }
+  assert.equal(net(f), '0');
+  assert.equal((await f.job()).done, '10');
+  await f.run(60, status(f, 'completed'));
+  assert.deepEqual(f.a.positions, flat());
+});
+
+test('平仓单腿原号查到零成交拒绝才按规则快查，只有相同文案不加速', async t => {
+  const f = await closeResidual(t);
+  const rules = [
+    ['TRADE_ORDER_AMOUNT_MIN_ERROR', '金额低于'], ['TRADE_ORDER_QUANTITY_MIN_ERROR', '数量低于'],
+    ['TRADE_ORDER_QUANTITY_MAX_ERROR', '数量超过'], ['TRADE_ORDER_TICK_SIZE_ERROR', '最小变动单位'],
+    ['TRADE_INVALID_ORDER_QTY', '数量无效'], ['TRADE_INVALID_LIMIT_PRICE', '限价无效'],
+  ];
+  f.flags.place = () => '0';
+  for (const [index, [code, detail]] of rules.entries()) {
+    f.flags.onPlaced = o => Object.assign(o, { status: index % 2 ? 'FAIL' : 'REJECT', rejection: ruleMessage, rejectionCode: code });
+    if (!index) await f.service.tick();
+    else await retryAtDeadline(f);
+    const job = await f.job();
+    assert.equal(job.pending, null);
+    assert.ok(job.message.includes(detail), job.message);
+    assert.equal(job.autoResume!.nextAt! - f.flags.now, [100, 250, 500][index] ?? 600);
+  }
+  f.flags.place = () => new OrderRejected(ruleMessage);
+  await retryAtDeadline(f);
+  assert.match((await f.job()).message, /8 秒后自动恢复（7\/40）/);
+  assert.equal(net(f), '-0.2');
+});
+
+test('平仓规则快查服从限频，重新核仓不符时不发单且恢复常规退避，暂停后重启不唤醒', async t => {
+  const f = await closeResidual(t);
+  await f.service.tick();
+  await retryAtDeadline(f);
+  await retryAtDeadline(f);
+  f.flags.place = () => { f.flags.limited = 5000; return ruleRefusal; };
+  await retryAtDeadline(f);
+  assert.match((await f.job()).message, /5 秒后自动恢复（4\/40）/);
+  const { sent } = f;
+  f.flags.limited = 0;
+  f.a.positions.BINANCE = '-10';
+  await retryAtDeadline(f);
+  assert.equal(f.sent, sent);
+  assert.match((await f.job()).message, /2 秒后自动恢复（5\/40）/);
+  f.a.positions.BINANCE = '-10.2';
+  f.flags.place = () => ruleRefusal;
+  await retryAtDeadline(f);
+  assert.equal(f.sent, sent + 1);
+  assert.match((await f.job()).message, /0\.6 秒后自动恢复（6\/40）/);
+  await f.control('pause');
+  f.restart();
+  await f.run(10);
+  assert.equal(f.sent, sent + 1);
+  assert.equal((await f.job()).autoResume, undefined);
+});
+
+test('规则快查后只减仓回执丢失，改按未决间隔查原号，重启也不重复减仓', async t => {
+  const f = await closeResidual(t);
+  await f.service.tick();
+  for (let i = 0; i < 3; i++) await retryAtDeadline(f);
+  f.flags.lost = f.flags.hidden = true;
+  f.flags.place = () => undefined;
+  await retryAtDeadline(f);
+  const { sent } = f, pending = (await f.job()).pending!;
+  assert.equal(pending.text, texts(f, 'koru-br-')[0].text);
+  assert.match((await f.job()).message, /2 秒后自动恢复（5\/40）/);
+  await retryAtDeadline(f);
+  assert.equal((await f.job()).pending!.text, pending.text);
+  assert.equal(f.sent, sent);
+  f.restart();
+  f.flags.lost = f.flags.hidden = false;
+  await f.run(60, status(f, 'completed'));
+  assert.equal(texts(f, 'koru-br-').length, 1);
+  assert.deepEqual(f.a.positions, flat());
+});
+
+test('持续平仓规则拒绝在同一进度最多尝试 40 次，保留残腿并通知人工', async t => {
+  const f = await closeResidual(t);
+  const { sent } = f, start = f.flags.now;
+  await f.service.tick();
+  for (let i = 1; i <= 40; i++) await retryAtDeadline(f);
+  assert.equal(f.flags.now - start, 23050);
+  assert.equal(f.sent - sent, 40);
+  assert.equal((await f.job()).autoResume, undefined);
+  assert.match((await f.job()).message, /40 次仍未通过，已停止自动恢复/);
+  assert.equal(f.notices.filter(n => n.includes('数量步长')).length, 1);
+  assert.equal(f.notices.filter(n => n.includes('已停止自动恢复')).length, 1);
+  await f.run(10);
+  assert.equal(f.sent - sent, 40);
+  assert.equal(net(f), '-0.2');
+});
+
+test('开仓任务补齐失败后的只减仓遇到相同规则拒绝仍按原间隔退避', async t => {
+  const f = await fixture(t);
+  const attempts: Intent[] = [];
+  f.flags.place = i => {
+    if (i.venue === 'GATE' && !i.reduceOnly) return undefined;
+    attempts.push(i);
+    return ruleRefusal;
+  };
+  await f.start();
+  await f.service.tick();
+  await f.service.tick();
+  for (let i = 1; i < 7; i++) await retryAtDeadline(f);
+  assert.equal(attempts.at(-1)!.reduceOnly, true);
+  assert.match((await f.job()).message, /8 秒后自动恢复（7\/40）/);
+  assert.equal(net(f), '15');
+});
+
 test('重启前运行中的分批任务按原号核清后自动续跑，未决委托不重发', async t => {
   for (const when of ['between', 'pending'] as const) {
     const f = await fixture(t);

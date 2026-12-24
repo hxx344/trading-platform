@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto';
+import { orderRuleIssue } from './client.ts';
 import { executeAcceptedBalance, transition, verifyReconcile, type Runtime } from './execution.ts';
 import { isPairCleanlyMatched, reconcileGenericPending } from './generic-exec.ts';
 import { D, matched, requireBalanceReady, requireJobWindow, requireOwned, requirePlan, residualInfo } from './guards.ts';
@@ -11,6 +12,7 @@ import type { BalancePreview, BalanceStrategy, Intent, Job, PairConfig, ShortVen
 const DELAYS = [2, 5, 10, 20, 30, 60, 60, 120, 120, 300] as const;
 // 单腿和未核清的原单每多等一刻都是敞口。首次立即处理，随后快速重试，再逐步退避。
 const URGENT_DELAYS = [0, 0.1, 0.25, 0.5, 1, 2, 4, 8, 15, 30, 30, 30, 60] as const;
+const CLOSE_RULE_RETRY_MAX_MS = 600;
 // 原单未核清时前几次同样快查，随后退到长间隔，保持数小时的核对时长。
 const PENDING_DELAYS = [0, 0.1, 0.25, 0.5, 1, 2, 5, 10, 20, 30, 60, 60, 120, 120, 300] as const;
 const MAX_ATTEMPTS = 40;
@@ -135,6 +137,8 @@ export async function runAutoResume({ runtime, lock, guardL205, notify }: Deps) 
     });
   }
 
+  // 只看本轮已结清的减仓单。下一轮若读账户失败或原单未决，不能沿用上次的短间隔。
+  let closeRuleIssue: string | undefined;
   async function settleResidual() {
     const auto = book.state.job!.autoResume!;
     const opening = plan.action === 'open';
@@ -237,6 +241,7 @@ export async function runAutoResume({ runtime, lock, guardL205, notify }: Deps) 
       if (!filled) {
         if (opening && strategy === 'reduce' && authorized()) book.update(s => { s.job!.autoResume!.reduces!--; });
         countTry();
+        if (plan.action === 'close' && intent.reduceOnly) closeRuleIssue = orderRuleIssue(outcome.rejectionCode);
         throw conflict(outcome.message);
       }
       if (!authorized()) return;
@@ -312,12 +317,13 @@ export async function runAutoResume({ runtime, lock, guardL205, notify }: Deps) 
     });
   } catch (error) {
     if (!authorized()) return;
-    const reason = executionReason(error, '账户、盘口或委托暂时无法核实');
+    const reason = closeRuleIssue ? closeRuleIssue + '，只减仓委托已拒绝' : executionReason(error, '账户、盘口或委托暂时无法核实');
     if (!autoResumeJob(book.state)) {
       if (['paused', 'review'].includes(book.state.job!.status)) giveUp(reason);
       return;
     }
-    const hurried = urgent(book.state), wait = Math.max(delayMs(book.state, attempts), limitedMs());
+    const hurried = urgent(book.state), delay = delayMs(book.state, attempts);
+    const wait = Math.max(limitedMs(), closeRuleIssue && hasResidual(book.state) ? Math.min(delay, CLOSE_RULE_RETRY_MAX_MS) : delay);
     book.update(s => {
       const j = s.job!;
       j.autoResume!.nextAt = now() + wait;

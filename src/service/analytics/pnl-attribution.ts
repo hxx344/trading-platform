@@ -26,6 +26,7 @@ import {
   type AttributionTotals,
   type DataQualityLevel,
   type JsonObj,
+  type OilAccountSettlement,
   type PaperVsLiveComparison,
   type StrategyAttributionRow,
 } from './types.ts';
@@ -1540,13 +1541,15 @@ export async function collectPnlAttribution(
         false, 'unavailable', ['四腿独立账本不可用或逐笔记录无效']));
     }
   }
-  const sharedHoldings = full ? applyLegBalances(modules, full, oil, windowStartMs, nowMs) : [];
+  const oilSettlements: OilAccountSettlement[] = [];
+  const sharedHoldings = full ? applyLegBalances(modules, full, oil, windowStartMs, nowMs, oilSettlements) : [];
   if (sharedHoldings.length > 250) topNotes.push('共仓明细限前 250 行，超出部分请分账户核对');
   const totals = summarizeTotals(modules, missingSources);
   const dataQualityNotes = [...topNotes, ...totals.notes];
 
   return {
     sharedHoldings: sharedHoldings.slice(0, 250),
+    oilSettlements,
     generatedAt: nowMs,
     range,
     windowStartMs,

@@ -62,6 +62,7 @@ export function CapitalAndAccounts({ report }: { report: AnalyticsOverviewReport
   const { portfolio, attribution, range } = report;
   const rows = attribution.modules.filter(r => r.enabled && !r.paperOnly);
   const holdings = attribution.sharedHoldings ?? [];
+  const statements = attribution.oilSettlements ?? [];
   const legs = attribution.modules.flatMap(r => (r.balances ?? []).map(b => ({ r, b })));
   const source = rows.filter(r => r.balances?.length || r.sampledAt || r.turnoverUsd != null);
   const pending = holdings.filter(h => h.uncertain).length;
@@ -88,7 +89,7 @@ export function CapitalAndAccounts({ report }: { report: AnalyticsOverviewReport
         {unranked.length > 0 && <p>缺少{principal ? '本金、时长或完整结算' : '可核成交额或毛额'}，未排名的策略有 {unranked.map(r => r.label).join('、')}。</p>}
       </div>
     </section>
-    {(legs.length > 0 || holdings.length > 0 || source.length > 0) && <section className="panel an-book" data-analytics-holdings="">
+    {(legs.length > 0 || holdings.length > 0 || statements.length > 0 || source.length > 0) && <section className="panel an-book" data-analytics-holdings="">
       <header className="panel-heading">
         <h2><Layers size={15} aria-hidden="true" />成交与持仓核对</h2>
         <div className="an-panel-actions">
@@ -118,15 +119,27 @@ export function CapitalAndAccounts({ report }: { report: AnalyticsOverviewReport
         </table></div>
         <p className="an-book-copy">未归属量为同账户、合约与方向的实仓减两项策略账面量。采样超过 120 秒、实仓偏少或缺少成交证据时留空。共仓账户的流水合计见 <a href="#/oil">原油页</a>。</p>
       </>}
-      {!!legs.length && <details className="an-book-legs">
+      {!!statements.length && <details className="an-book-legs" data-oil-statements="">
+        <summary>原油账户流水（USDT，未分配给策略）</summary>
+        <p className="an-book-copy">按账户和合约核对。待分配净额等于已实现加资金费减手续费，包含手工交易等可能的外部流水。缺少策略标识时整笔留在账户，不与上方的策略毛额相加。</p>
+        <div className="table-wrap"><table className="data an-book-table"><thead><tr>
+          <th>账户别名</th><th>合约</th><th className="num">已实现</th><th className="num">资金费</th>
+          <th className="num">手续费</th><th className="num">待分配净额</th><th>账单区间（北京）</th><th>说明</th>
+        </tr></thead><tbody>{statements.map((s, i) => <tr key={i}>
+          <td>{s.account}</td><td>{s.contract}</td><td className="num">{s.realized ?? '—'}</td>
+          <td className="num">{s.funding ?? '—'}</td><td className="num">{s.feeCost ?? '—'}</td>
+          <td className="num">{s.unassigned ?? '—'}</td><td>{when(s.start)} 至 {when(s.through)}</td><td>{s.note}</td>
+        </tr>)}</tbody></table></div>
+      </details>}
+      {!!legs.length && <details className="an-book-legs" data-leg-details="">
         <summary>逐腿持仓与移动平均成本（{legs.length} 项）</summary>
         <div className="table-wrap"><table className="data an-book-table"><thead><tr>
           <th>策略</th><th>账户别名</th><th>合约</th><th>方向</th><th className="num">账面余量</th><th className="num">平均成本</th>
-          <th className="num">成交额</th><th className="num">已平毛额</th><th>成交证据</th>
+          <th className="num">成交额</th><th className="num">已平毛额</th><th>成交证据</th><th>最近任务前缀 / 腿序</th>
         </tr></thead><tbody>{legs.map(({ r, b }, i) => <tr key={i}><td>{r.label}</td><td>{b.account}</td><td>{b.contract}</td>
           <td>{b.side === 'long' ? '多' : '空'}</td><td className="num">{b.held}</td><td className="num">{b.cost ?? '—'}</td>
           <td className="num">{formatUsd(b.turnoverUsd)}</td><td className="num">{formatSignedUsd(b.grossUsd)}</td>
-          <td>{b.uncertain ? '待核' : '已核'}</td></tr>)}</tbody></table></div>
+          <td>{b.uncertain ? '待核' : '已核'}</td><td>{b.references?.join('、') || '—'}</td></tr>)}</tbody></table></div>
         <p className="an-book-copy">数量沿用原合约单位，金额以美元计。账户别名只在本次报表和对应账本内有效。缺失值以「—」表示。</p>
       </details>}
     </section>}

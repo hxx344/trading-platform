@@ -85,7 +85,7 @@ function dbFixture() {
       orderSide: (side === 'long') !== close ? 'buy' : 'sell', instrument: { contractSize: '2', settleAsset: 'USDT' } };
     const legs = gold ? [leg, { ...leg, index: 1, symbol: 'XAUUSDT' }] : [leg];
     db.prepare("INSERT INTO jobs VALUES(?, 'completed', ?, ?)").run(id, at, JSON.stringify({ id, status: 'completed', action, legs }));
-    const clientOrderId = 'pa1-' + id.replace(/-/g, '') + '-0';
+    const clientOrderId = 'pa1-' + id.replace(/-/g, '').slice(0, 24) + '-0';
     db.prepare("INSERT INTO operations VALUES(?, ?, 0, 'binance', ?, 'filled', 1, ?)").run(id, id, clientOrderId,
       JSON.stringify({ id, jobId: id, leg: 0, venue: 'binance', clientOrderId, request: { clientOrderId, symbol: contract,
         side: leg.orderSide, positionSide: side, quantity: qty, type: 'market', reduceOnly: close },
@@ -198,15 +198,20 @@ test('Bitget 四腿按独立库逐笔核对成交量、成交额和费用，累�
 test('旧账户往返与同步失败的原油账单均不能因期末相符归给策略', async t => {
   const { db, book } = dbFixture();
   t.after(() => db.close());
-  book('open', 'CLUSDT', '5', '60');
+  book('1245aabb-380c-46ee-893a-710203040506', 'CLUSDT', '5', '60');
   for (const error of ['offline', null]) {
     const report = await collectPnlAttribution({ now, storeDb: db, oilEnabled: true, oilSnapshot: () => ({
       keys: [account], body: { start, totals: { realized: '50', fee: '-1', funding: '1' },
-        accounts: [{ venue: 'binance', ledger: { error, coveredUntil: end, syncedAt: end },
+        accounts: [{ venue: 'binance', ledger: { error, start, coveredUntil: end, syncedAt: end },
+          symbols: [{ symbol: 'CLUSDT', realized: '50', fee: '-1', funding: '1.25' }],
           positions: { receivedAt: end, rows: [{ symbol: 'CLUSDT', side: 'long', quantity: '5' }] } }] },
     }) }, '7d');
     const oil = report.modules.find(m => m.module === 'oil')!;
     assert.equal(report.sharedHoldings![0]!.external, '0');
+    assert.deepEqual(oil.balances![0]!.references, ['1245aabb / 1']);
+    const stmt = report.oilSettlements![0]!;
+    assert.equal(stmt.unassigned, error ? null : '50.25');
+    assert.equal(stmt.feeCost, error ? null : '1');
     assert.equal(oil.netPnlUsd, null);
     assert.equal(oil.grossPnlUsd, null);
     assert.equal(report.totals.netPnlUsd, null);

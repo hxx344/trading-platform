@@ -66,7 +66,20 @@ export interface CapitalEfficiency {
   netUsd: number;
 }
 
+export interface OilAccountSettlement {
+  account: string;
+  contract: string;
+  start: number | null;
+  through: number | null;
+  realized: string | null;
+  feeCost: string | null;
+  funding: string | null;
+  unassigned: string | null;
+  note: string;
+}
+
 export interface StrategyLegBalance {
+  references?: string[];
   account: string;
   contract: string;
   side: 'long' | 'short';
@@ -142,6 +155,7 @@ export interface AttributionTotals {
 
 export interface AttributionReport {
   sharedHoldings?: SharedHolding[];
+  oilSettlements?: OilAccountSettlement[];
   generatedAt: number;
   range: AnalyticsRange;
   windowStartMs: number | null;

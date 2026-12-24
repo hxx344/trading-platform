@@ -181,13 +181,21 @@ function buildTable(
   if (!('attribution' in overview)) throw new Error('缺少绩效总览报表');
   if (kind === 'positions') {
     const headers = ['window_start_ms','window_end_ms','module','account','contract','side','held','cost',
-      'turnover_usd','realized_gross_usd','oil','goldoil','actual','external','sampled_at','uncertain'] as const;
+      'turnover_usd','realized_gross_usd','oil','goldoil','actual','external','sampled_at','uncertain','recent_job_legs','covered_from_ms','covered_until_ms',
+      'account_realized_usdt','account_fee_cost_usdt','account_funding_usdt','unassigned_usdt','note'] as const;
     const bounds = { window_start_ms: overview.windowStartMs, window_end_ms: overview.windowEndMs };
     const rows: Record<string, unknown>[] = overview.attribution.modules.flatMap(row =>
       (row.balances ?? []).map(b => ({
         ...bounds, module: row.module, account: b.account, contract: b.contract, side: b.side, held: b.held, cost: b.cost,
         turnover_usd: b.turnoverUsd, realized_gross_usd: b.grossUsd, uncertain: b.uncertain,
+        recent_job_legs: b.references?.join(' | ') ?? '',
       })));
+    for (const item of overview.attribution.oilSettlements ?? []) rows.push({
+      ...bounds, module: 'oil-account', account: item.account, contract: item.contract,
+      covered_from_ms: item.start, covered_until_ms: item.through, note: item.note,
+      account_realized_usdt: item.realized, account_fee_cost_usdt: item.feeCost, account_funding_usdt: item.funding,
+      unassigned_usdt: item.unassigned,
+    });
     for (const b of overview.attribution.sharedHoldings ?? []) rows.push({
       ...bounds, module: 'oil-shared', account: b.account, contract: b.contract, side: b.side, oil: b.oil,
       goldoil: b.goldoil, actual: b.actual, external: b.external, sampled_at: b.sampledAt, uncertain: b.uncertain,

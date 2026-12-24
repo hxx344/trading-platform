@@ -2,10 +2,15 @@
 
 ## 策略账本与资金效率（2026-12-24，R3）
 
-近 7/30/90 天统一按北京时间日界，分离实盘、模拟及待核数据。STRC 归属要求有可信期初及连续成交。复用成交、资金费、账户归属与本金证据展示策略损益、资金占用及收益效率，缺费、缺价、期初不明或共享仓无法区分时标明缺口，禁止把未知补零排名。复用 src/asset/{position-snapshots,store}.ts 的同修订完整账户快照，资产仓位表以可空时间列记录权限连续起点。隔离库追加 binance_strc_zero_anchors、sync_cursors 的独立核验区间、venue_fills 的 position_side 及 venue_funding 的 strc_verified，采样期间有成交或撤权时不采用。不增加外部请求，旧程序忽略新表。涉及 src/service/analytics、src/service/domain-assembly.ts、src/crossex、src/exdiv-arb/bitget-koru、src/legs、src/oil、web/src/analytics、web/src/dual-leg 及导出与离线测试。报表不发单。CrossEx 原成交 JSON 在同一次写入附加绑定代次，读执行记录时剥离该字段。旧记录只接收能核对当前任务的成交，保留既有裁剪，已裁剪、代次不明和缺期初必须标缺口。四腿逐笔只读复用独立库。DEX 短线绩效与执行质量通过现有进程间只读接口传递起止时间，超出本地留存时标出实际覆盖，不改变策略执行。
+近 7、30、90 天从当前北京时间零点往前推对应天数，截止于报表生成时间，资产净值另列有快照的实际日期。外部套利的 180、365 天仍为滚动窗口。DEX 短线 IPC 在只读请求中传递同一截止时间，盈利保留 90 天、执行遥测保留 14 天，实际覆盖不全会标记。单次查看不增加交易所请求。
 
-基线与回退为 v0.379.1。先停增仓、按原号核清在途与残腿并备份再回退。旧版不具备本节保护，须独立核对四腿与旧账。无服务器部署、实盘验收或账户迁移。
+STRC 复用同修订且连续授权的资产零仓样本。资产仓位表增加可空授权起点，拒权后作废旧证据。正常清理失败时另存仅含作废时间的 `asset.sqlite.strc-invalidated-at`。归因隔离库增加空仓锚与作废下限、严格覆盖区间、逐笔校验标记和多空方向。旧版成功游标无法证明严格覆盖，**升级后首轮同步可能重读历史窗口并增加请求**。旧账重读不全、撤权、缺期初、混仓或缺资金费流水时净额待核。若所有可写介质都故障且恢复前发生重启，应在恢复后先重新核实授权和同步范围。
 
+绩效页在归因表前展示两种排序。已平本金只纳入窗口内全额结清的 Apyx CoW、循环贷实盘回合。逐笔本金乘从开到平的实际时长得到本金日，平均占用按最早开仓至最晚平仓计算，累计投入允许资金重复使用，峰值按同时在仓本金计算。每万美元日收益等于净额乘 10,000 除以本金日，简单年化以 365 天折算。最大回撤按平仓时点累计净额相对历史峰值的最大跌幅计美元。对冲手续费按执行库费率估算，分母不含另行占用的对冲保证金。名义成交额排序用已平毛额除以窗口内开平成交额再乘 10,000。两榜均不纳入模拟、缺口或无法核实的金额。
+
+双腿复用最近 5,000 个任务的原单号、确认时间、累计成交、合约乘数、均价与初始仓位，按策略、账户、原生合约和方向重放移动平均成本。跨期从窗口前的开仓重建成本。截断、释放、未核、身份错误及无法证明的期初不出具确定金额。共仓按同账户、同方向和合约核对 CL/BZ 实仓、原油和金油账面量，取不早于成交且距报表不超过 120 秒的仓位快照。账单不含策略编号，期末相符也不能推断全期独占。账户已实现、费用和资金费按实际覆盖区间单列为待分配流水，不在策略净额中重复累加。可从逐腿明细追溯最近的本地任务，导出仅用报表内账户别名。旧的原油账户报表和交易填入逻辑保持原状。
+
+涉及 `src/asset`、`src/service/analytics`、`src/crossex`、`src/oil`、`src/exdiv-arb/bitget-koru`、DEX 只读 IPC 与 `web/src/analytics`。无交易行为变更。CrossEx 成交 JSON 在原事务内附加绑定代次，执行读模型剥离该字段。无绑定的历史仅接受同一当前任务。旧库不回填猜测数据，旧程序忽略新增字段。回退 v0.380.0 前先停增仓、核清原单与残腿、备份数据并保留作废时间标记。回退后不可使用旧版的自动补齐或旧四腿交接绕过复核。
 
 ## 外部套利历史重算（R2，#270、#271、#272）
 
@@ -121,7 +126,7 @@
 | `POST /api/analytics/external-arb/wallets` | JSON `{ address, label, scopes }`（**需 Step-Up**） | 添加只读观察地址（仅公开 0x 地址，上限 20 个，拒绝零地址与平台自动化热钱包/金库地址 `400 automated_wallet_conflict`） |
 | `POST /api/analytics/external-arb/wallets/update` | JSON `{ id, label?, scopes?, enabled? }`（**需 Step-Up**） | 修改只读观察地址备注、同步范围或启停状态 |
 | `POST /api/analytics/external-arb/wallets/delete` | JSON `{ id }`（**需 Step-Up**） | 删除只读观察地址并级联清理其专属缓存（保留仍被自动发现源共享的数据） |
-| `GET /api/analytics/export` | `kind=attribution\|daily\|execution\|external-arb`、`range=...`、`format=csv\|json`（默认 `csv`） | 仅 `external-arb` 额外支持 `180d` 和 `365d`。下载 CSV 或 JSON 报表，带 `Content-Disposition: attachment`、`X-Analytics-Rows`、`X-Analytics-Truncated` 响应头 |
+| `GET /api/analytics/export` | `kind=attribution\|daily\|execution\|positions\|external-arb`、`range=...`、`format=csv\|json`（默认 `csv`） | 仅 `external-arb` 额外支持 `180d` 和 `365d`。下载 CSV 或 JSON 报表，带 `Content-Disposition: attachment`、`X-Analytics-Rows`、`X-Analytics-Truncated` 响应头 |
 
 ### 导出安全与上限
 
@@ -137,9 +142,9 @@
 
 | 模块键 | 数据来源（真实本地结构） | 已覆盖分项 | 诚实留空（`null`）与口径说明 |
 | --- | --- | --- | --- |
-| `oil` | `oilPnl.read({ range })` (`oil-pnl.sqlite`) | `grossPnlUsd` (`realized`), `feesUsd` (`-fee`), `fundingUsd` (`funding`), `netPnlUsd` | `slippageUsd`、`tradeCount`、`winRate` 为 `null`（交易所分笔流水不含回合胜率）；`all` 窗口受本地 90 天保留期限制按 `90d` 统计 |
-| `hynix` / `goldoil` / `native-spread` | `executor-live.sqlite` (`jobs` 表，经 `marketOfSymbols` 归类) | `tradeCount`（已完成任务数） | 全部 PnL / 手续费 / 资金费 / 滑点 / 胜率为 `null`（执行库未独立归集已实现盈亏账本） |
-| `crossex` | `crossEx.readonlyState()` (`job.batches`, `job.lastOrders`) | `tradeCount`（当前任务批次数 `job.batches`）, `feesUsd`（当前任务全部已成交回执均为 USD/USDT/USDC 计价时） | 全部 PnL / 资金费 / 滑点 / 胜率为 `null`（本地仅保留当前任务摘要；`job.done` 为股数字符串非笔数） |
+| `oil` / `hynix` / `goldoil` / `native-spread` | `executor-live.sqlite` 任务与原单 | 可核已平毛额、成交额、各腿账面数量和成本 | 手续费、资金费、净额待核。原油账户合计另列 |
+| `crossex` | 同绑定 `executions` 和本地持仓快照 | 已平毛额、成交额、稳定币费用和扣费额，逐腿数量一致且 90 秒内可列浮盈与初始保证金 | 裁剪或缺期初时不确认成本。资金费和股息未独立归属 |
+| `exdiv-bitget-koru` | 四腿独立库，最多 5,000 笔委托 | 逐笔确认数量、成交额与费用后重放 | 扣交易费后仍不等于含股息及资金费的净额 |
 | `exdiv-arb` | `exdivArb.engine.stateView({ readonly: true })` (`positions` + `recentJobs`) | 实盘 `grossPnlUsd`（`pos.realizedPnlUsd` 为两腿未扣手续费毛价差）, 关联任务逐腿 `feeUsd` 齐全时的 `feesUsd` 与 `netPnlUsd = gross - fees`, `tradeCount`, 扣费净 `winRate` + `paperVsLive` (`shadow` vs `live`) | `fundingUsd`、`slippageUsd` 为 `null`；`ExDivJobLeg.filledQty` 为十进制字符串；任一实盘平仓缺少逐腿 `feeUsd` 时 `feesUsd`/`netPnlUsd`/净 `winRate` 如实留空（仅输出毛盈亏） |
 | `apyx-exec` | `apyx.views.exec.stateView({ touch: false })` + `historyView()` | 实盘 `netPnlUsd` (`realizedPnlUsd`), `feesUsd` (`hedgeFeeUsd`), `grossPnlUsd`, `tradeCount`, `winRate` + `paperVsLive` (`observe` vs `live`) | `feesUsd` 仅计 Binance STRC 对冲手续费（CoW/Kyber 盈余/燃气内嵌成交价）；`fundingUsd`、`slippageUsd` 为 `null` |
 | `apyx-flash-loop` | `apyx.views.flashLoop.stateView()` + `historyView()` | 实盘 `netPnlUsd` (`realizedPnlUsdc`), `feesUsd` (`hedgeFeeUsdc`), `grossPnlUsd`, `tradeCount`, `winRate` + `paperVsLive` (`observe` vs `live`) | USDC 按 1:1 折算 USD；链上 ETH Gas 未折算并入 `feesUsd`；`fundingUsd`、`slippageUsd` 为 `null` |

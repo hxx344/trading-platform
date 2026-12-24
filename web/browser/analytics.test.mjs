@@ -303,7 +303,9 @@ async function buildAnalyticsFixture() {
         return { keys: ['binance:mainnet:demo-a','bybit:mainnet:demo-b'], body: {
           range, totals: range === '7d' ? { realized: '640.00', funding: '95.50', fee: '-72.00' }
             : { realized: '2480.00', funding: '310.20', fee: '-245.50' }, start: since, accounts: oilJob.legs.map(l => ({
-            venue: l.venue, positions: { receivedAt: l.index === 0 ? at : at - 180_000, rows: [{ symbol: l.symbol, side: l.side, quantity: '10' }] },
+            venue: l.venue, ledger: { start: since, coveredUntil: at, syncedAt: at },
+            symbols: [{ symbol: l.symbol, realized: '10', fee: '-1', funding: '2.5' }],
+            positions: { receivedAt: l.index === 0 ? at : at - 180_000, rows: [{ symbol: l.symbol, side: l.side, quantity: '10' }] },
           })),
         } };
       },
@@ -474,8 +476,10 @@ describe('analytics page', { concurrency: 2 }, () => {
     assert.equal(await contracts.count(), 2);
     assert.match(await contracts.filter({ hasText: 'CLUSDT' }).innerText(), /相符/);
     assert.match(await contracts.filter({ hasText: 'BZUSDT' }).innerText(), /待核/);
-    await page.locator('.an-book-legs summary').click();
-    assert.match(await page.locator('.an-book-legs').innerText(), /70.01/);
+    await page.locator('[data-leg-details] summary').click();
+    assert.match(await page.locator('[data-leg-details]').innerText(), /70.01/);
+    await page.locator('[data-oil-statements] summary').click();
+    assert.match(await page.locator('[data-oil-statements]').innerText(), /11\.5/);
     assert.doesNotMatch(await page.locator('[data-analytics-holdings]').innerText(), /mainnet:demo/);
     const positions = page.waitForEvent('download');
     await page.locator('[data-export-link="positions-csv"]').click();
@@ -487,6 +491,7 @@ describe('analytics page', { concurrency: 2 }, () => {
     await file.saveAs(saved);
     const csv = readFileSync(saved, 'utf8');
     assert.match(csv, /oil-shared.*CLUSDT/);
+    assert.match(csv, /oil-account.*CLUSDT.*11\.5/);
     assert.match(csv, /70\.01/);
     assert.doesNotMatch(csv, /mainnet:demo|demo-[ab]/);
 
@@ -661,7 +666,7 @@ describe('analytics page', { concurrency: 2 }, () => {
     await page.locator('[data-ext-auto-sync]').filter({ hasText: '后台每 10 分钟自动同步' }).waitFor();
     await checkWarnings(page, /CCIP.*Morpho/, /Lighter RH/);
     await captureRhPanel(page, 'apyx-mobile.png');
-    await page.locator('.an-book-legs summary').click();
+    await page.locator('[data-leg-details] summary').click();
     assert.equal(await page.locator('[data-efficiency-table] tbody tr').count(), 2);
     assert.ok(await page.locator('[data-shared-holdings]').evaluate(el => {
       const area = el.closest('.table-wrap');

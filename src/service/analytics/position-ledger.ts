@@ -3,7 +3,7 @@ import { fromUnits, units } from '../../decimal.ts';
 import type { LegsMarketModule, LegsWindowSnapshot } from './legs-reader.ts';
 import {
   finiteNum, isObj, round2,
-  type SharedHolding, type StrategyAttributionRow, type StrategyLegBalance,
+  type OilAccountSettlement, type SharedHolding, type StrategyAttributionRow, type StrategyLegBalance,
 } from './types.ts';
 
 const ONE = units('1');
@@ -11,12 +11,12 @@ type Side = 'long' | 'short';
 type Entry = {
   account: string; venue: string; symbol: string; side: Side;
   qty: bigint; cost: bigint; factor: bigint; gross: bigint; traded: bigint;
-  closed: boolean; uncertain: boolean; seen: boolean;
+  closed: boolean; uncertain: boolean; seen: boolean; references: string[];
 };
 export type Booking = {
   account: string; venue: string; symbol: string; side: Side;
   qty: string; price: string | null; close: boolean; time: number | null;
-  factor?: string; uncertain?: boolean; prior?: string;
+  factor?: string; uncertain?: boolean; prior?: string; reference?: string;
 };
 const key = (a: string, symbol: string, side: Side) => JSON.stringify([a, symbol, side]);
 const usd = (n: bigint) => round2(Number(fromUnits(n)));
@@ -29,9 +29,13 @@ export function positionLedger(start: number | null, end: number, truncated: boo
     const entry: Entry = lots.get(id) ?? {
       account: b.account, venue: b.venue, side: b.side, symbol: b.symbol,
       qty: 0n, cost: 0n, factor: 0n, traded: 0n, gross: 0n,
-      closed: false, uncertain: truncated, seen: false,
+      closed: false, uncertain: truncated, seen: false, references: [],
     };
     lots.set(id, entry);
+    if (b.reference && !entry.references.includes(b.reference)) {
+      entry.references.push(b.reference);
+      if (entry.references.length > 5) entry.references.shift();
+    }
     try {
       const qty = units(b.qty);
       const factor = units(b.factor ?? '1');
@@ -71,7 +75,7 @@ export function positionLedger(start: number | null, end: number, truncated: boo
     const incomplete = invalid || entries.some(e => e.uncertain);
     const balances: StrategyLegBalance[] = entries.slice(0, 250).map(e => ({
       account: alias(e.account, e.venue), contract: e.symbol, side: e.side,
-      held: fromUnits(e.qty), uncertain: e.uncertain || invalid,
+      references: e.references, held: fromUnits(e.qty), uncertain: e.uncertain || invalid,
       cost: invalid || e.uncertain || !e.qty ? null : Number(fromUnits(e.cost / (e.qty * e.factor))),
       grossUsd: invalid || e.uncertain || !e.closed ? null : usd(e.gross / (ONE * ONE)),
       turnoverUsd: invalid || e.uncertain || !e.seen ? null : usd(e.traded / (ONE * ONE)),
@@ -92,7 +96,7 @@ export function positionLedger(start: number | null, end: number, truncated: boo
 
 export interface OilSnapshot { body: unknown; keys: string[] }
 export function applyLegBalances(rows: StrategyAttributionRow[], history: LegsWindowSnapshot, oil: OilSnapshot | null,
-    start: number | null, end: number): SharedHolding[] {
+    start: number | null, end: number, statements: OilAccountSettlement[]): SharedHolding[] {
   const ledgers = new Map<LegsMarketModule, ReturnType<typeof positionLedger>>();
   const aliases = new Map<string, string>();
   const lastFill = new Map<string, number>();
@@ -121,6 +125,7 @@ export function applyLegBalances(rows: StrategyAttributionRow[], history: LegsWi
       if (shared) lastFill.set(leg.account, Math.max(lastFill.get(leg.account) ?? 0, op.lastCheckedAt ?? Infinity));
       ledger.add({
         account: leg.account, venue: leg.venue, symbol: leg.symbol, side: leg.side, close,
+        reference: /^[a-f0-9]{8}-[a-f0-9-]{27}$/i.test(job.id) ? job.id.slice(0, 8) + ' / ' + (leg.index + 1) : undefined,
         qty: op.quantityText ?? '0', price: op.priceText ?? null, time: op.lastCheckedAt,
         factor: leg.factor ?? '0',
         prior: first && !shared ? leg.baseline ?? 'unknown' : undefined,
@@ -147,7 +152,32 @@ export function applyLegBalances(rows: StrategyAttributionRow[], history: LegsWi
   const accounts = oil && isObj(oil.body) && Array.isArray(oil.body.accounts) ? oil.body.accounts : [];
   for (const [i, raw] of accounts.entries()) {
     const account = oil?.keys[i];
-    if (!account || !isObj(raw) || !isObj(raw.positions) || typeof raw.venue !== 'string') continue;
+    if (!account || !isObj(raw) || typeof raw.venue !== 'string' || !account.startsWith(raw.venue + ':mainnet:')) continue;
+    if (oil && isObj(oil.body) && Array.isArray(raw.symbols)) {
+      const from = finiteNum(oil.body.start);
+      const sync = isObj(raw.ledger) ? raw.ledger : null;
+      const through = finiteNum(sync?.coveredUntil), updated = finiteNum(sync?.syncedAt), since = finiteNum(sync?.start);
+      const ready = from !== null && since !== null && since <= from && through !== null && through >= from &&
+        through >= (lastFill.get(account) ?? 0) && through <= end && end - through <= 600_000 &&
+        updated !== null && updated >= through && updated <= end && !sync?.error && !sync?.failedAt;
+      for (const item of raw.symbols) {
+        if (!isObj(item) || (item.symbol !== 'CLUSDT' && item.symbol !== 'BZUSDT')) continue;
+        const line: OilAccountSettlement = { account: alias(account, raw.venue), contract: item.symbol, start: from,
+          through, realized: null, feeCost: null, funding: null, unassigned: null, note: '账单缺失、过期或尚未覆盖成交' };
+        if (ready && typeof item.realized === 'string' && typeof item.fee === 'string' && typeof item.funding === 'string') {
+          try {
+            const realized = units(item.realized), fee = units(item.fee), funding = units(item.funding);
+            line.unassigned = fromUnits(realized + fee + funding);
+            line.realized = fromUnits(realized);
+            line.feeCost = fromUnits(-fee);
+            line.funding = fromUnits(funding);
+            line.note = start === null || from > start ? '部分区间，待分配' : '待分配';
+          } catch { line.note = '账单金额无效'; }
+        }
+        statements.push(line);
+      }
+    }
+    if (!isObj(raw.positions)) continue;
     const at = finiteNum(raw.positions.receivedAt);
     const positions = raw.positions.rows;
     if (!at || at < (lastFill.get(account) ?? 0) || at > end || end - at > 120000 || raw.positions.error || !Array.isArray(positions)) continue;

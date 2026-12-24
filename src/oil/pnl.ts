@@ -401,7 +401,7 @@ export function createOilPnl({ file, connectors, accounts, now = Date.now, pnlTi
   }
 
   /** One range's curve, totals and account states (all but the ledger page). */
-  function rangeView(range: PnlRange, current: number, since?: number) {
+  function rangeView(range: PnlRange, current: number, since?: number, reconcile = false) {
     const sync = keys.map(syncState);
     const ledgerStart = sync.every(state => state.ready) ? Math.max(...sync.map(state => state.start as number)) : null;
     const requestedStart = since ?? current - PNL_RANGES[range], start = ledgerStart === null ? requestedStart : Math.max(requestedStart, ledgerStart);
@@ -413,7 +413,8 @@ export function createOilPnl({ file, connectors, accounts, now = Date.now, pnlTi
     for (let index = 0; index < keys.length; index++) {
       const prefix = allPrefixes[index]!;
       const loIdx = below(prefix.times, start);
-      const hiIdx = atMost(prefix.times, current);
+      // 同一账户的 CL / BZ 可能不同步。绩效对账只能用两个合约都覆盖的时点。
+      const hiIdx = atMost(prefix.times, reconcile ? Math.min(current, sync[index]!.coveredUntil ?? 0) : current);
       const symMap: Record<string, Record<LedgerKind, bigint>> = {};
       for (const kind of KINDS) {
         const diff = hiIdx > loIdx ? prefix.cum[kind][hiIdx]! - prefix.cum[kind][loIdx]! : 0n;
@@ -526,7 +527,7 @@ export function createOilPnl({ file, connectors, accounts, now = Date.now, pnlTi
   try { loadSeries(); } catch (error) { db.close(); throw error; }
   // 与绩效页截止时刻、日界一致，不覆盖原油滚动窗口缓存。账户键只用于服务内对账。
   function analytics(range: Exclude<PnlRange, '1d'>, since: number | null, at: number) {
-    return { body: rangeView(range, at, since ?? undefined).body, keys: [...keys] };
+    return { body: rangeView(range, at, since ?? undefined, true).body, keys: [...keys] };
   }
   return { sample, syncLedgers, read, analytics, close: () => db.close() };
 }

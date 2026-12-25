@@ -216,10 +216,10 @@ test('静态结构：新增与修改的 deploy 脚本严格 LF 换行、开启�
   assert.match(restoreSh, /drill_status_path_safe/);
   assert.match(restoreSh, /record_drill_status/);
 
-  // R3 documentation completeness & rollback baselines v0.306.0 / v0.381.1
+  // R3 documentation completeness & rollback baselines v0.306.0 / v0.382.0
   assert.match(doc, /R3/);
   assert.match(doc, /v0\.306\.0/);
-  assert.match(doc, /v0\.381\.1/);
+  assert.match(doc, /v0\.382\.0/);
   assert.match(doc, /#258/);
   assert.match(doc, /backup-status\/status\.json/);
   assert.match(installSh, /chmod 00755 -- "\$dir"/);

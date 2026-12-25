@@ -118,7 +118,7 @@ lighthouse bn --network mainnet \
 3. **节点机一键安装并启动 `trading-platform-mev-worker`**：
 
 ```bash
-b=$(curl -qfsSL --proto '=https' --max-time 60 https://github.com/hxx344/trading-platform/releases/download/v0.382.0/bootstrap.sh) && [ "$(printf '%s\n' "$b" | sha256sum)" = '7d5c4c398e18a20acb97dbff457dc23ebedfdd3d9d225289e48ac08b6c2f19ac  -' ] && bash -c "$b" -- install-mev-worker.sh \
+b=$(curl -qfsSL --proto '=https' --max-time 60 https://github.com/hxx344/trading-platform/releases/download/v0.383.0/bootstrap.sh) && [ "$(printf '%s\n' "$b" | sha256sum)" = '7d5c4c398e18a20acb97dbff457dc23ebedfdd3d9d225289e48ac08b6c2f19ac  -' ] && bash -c "$b" -- install-mev-worker.sh \
   --listen 100.x.y.z:4735 \
   --owner 0x<冷钱包收款地址> \
   --worker-id eth-node-01 \
@@ -134,7 +134,7 @@ b=$(curl -qfsSL --proto '=https' --max-time 60 https://github.com/hxx344/trading
 4. **主平台绑定远端节点（主平台零私钥）**：
 
 ```bash
-b=$(curl -qfsSL --proto '=https' --max-time 60 https://github.com/hxx344/trading-platform/releases/download/v0.382.0/bootstrap.sh) && [ "$(printf '%s\n' "$b" | sha256sum)" = '7d5c4c398e18a20acb97dbff457dc23ebedfdd3d9d225289e48ac08b6c2f19ac  -' ] && bash -c "$b" -- install.sh --set-mev-remote \
+b=$(curl -qfsSL --proto '=https' --max-time 60 https://github.com/hxx344/trading-platform/releases/download/v0.383.0/bootstrap.sh) && [ "$(printf '%s\n' "$b" | sha256sum)" = '7d5c4c398e18a20acb97dbff457dc23ebedfdd3d9d225289e48ac08b6c2f19ac  -' ] && bash -c "$b" -- install.sh --set-mev-remote \
   --mev-worker-url http://100.x.y.z:4735 \
   --mev-worker-id eth-node-01
 ```
@@ -155,7 +155,7 @@ b=$(curl -qfsSL --proto '=https' --max-time 60 https://github.com/hxx344/trading
 
 ```bash
 # 1) 节点机增量幂等升级（代码/配置未变化时自动跳过不重启，失败自动原子回滚）
-b=$(curl -qfsSL --proto '=https' --max-time 60 https://github.com/hxx344/trading-platform/releases/download/v0.382.0/bootstrap.sh) && [ "$(printf '%s\n' "$b" | sha256sum)" = '7d5c4c398e18a20acb97dbff457dc23ebedfdd3d9d225289e48ac08b6c2f19ac  -' ] && bash -c "$b" -- install-mev-worker.sh
+b=$(curl -qfsSL --proto '=https' --max-time 60 https://github.com/hxx344/trading-platform/releases/download/v0.383.0/bootstrap.sh) && [ "$(printf '%s\n' "$b" | sha256sum)" = '7d5c4c398e18a20acb97dbff457dc23ebedfdd3d9d225289e48ac08b6c2f19ac  -' ] && bash -c "$b" -- install-mev-worker.sh
 
 # 2) 仅轮换控制令牌（不动节点机热钱包私钥），再在主平台重跑 --set-mev-remote 粘贴新令牌
 NEW_TOKEN=$(openssl rand -hex 32)

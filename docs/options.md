@@ -568,7 +568,7 @@
   - **回滚版本**：**`v0.332.0`**（基线提交 `7c3d7418`，`sudo bash install.sh --version v0.332.0`）。停新单并核清在途/待核对任务后可直接回退，无需改配置或迁移数据库；旧版兼容读取已结束任务的 `execution`、`kind: 'ioc'`、`reduceOnly: true` 与 `journal.message`，新前端遇旧版平仓计划（无 `plan.taker`）自动隐藏对手价勾选框。
 - **范围外事项**：不开放定时开仓对手价、不做跨档深度吃单、不做 IOC 未满成自动补单/自动回退、不新增平仓 `marketFallback`、不自动平开仓附带的 BTC 永续、不连接真实 Bybit 账户或部署服务器。
 
-## 开仓确认框对手价风险预估与历史 AI 提案只读详情（2026-12-25，#160 R2 / #154 R1，回滚版本 `v0.381.1`）
+## 开仓确认框对手价风险预估与历史 AI 提案只读详情（2026-12-25，#160 R2 / #154 R1，回滚版本 `v0.382.0`）
 
 ### #160 开仓确认框对手价口径保证金与最大亏损预估（R2）
 
@@ -576,7 +576,7 @@
   1. `POST /api/options/plans` 对所有手动开仓方案（`iron_condor`、`short_strangle`、`trend_m50`、`ai_custom`、`manual_custom`）在 `plan.taker` 同步附带对手价口径的风险预估字段：`estimatedMarginUsd`、`maxLossUsd`、`unboundedLoss` 与可选 `riskRefusal`；被动 `plan` 同步补全各开仓模式的 `maxLossUsd`（无界模式为 `null`）。平仓计划不附带开仓风险字段。
   2. 服务端 `evaluateProposedRisk` 统一服务于 `proposedRisk`（含 `takerPreflight` 与下单前风险预留）与 `takerEstimate`（开仓方案预估），使用同一 `snapshot`、`marginContext()` 与既有 `reserveCustomRisk` / `reserveShortMargin` / `maximumLoss` 算子，确保预览数字与 `riskRefusal` 和提交时 `takerPreflight` 口径严格一致；`iron_condor` 另按同口径计算常规/组合保证金预估。服务端 `takerPreflight` 最终拦截语义与 `plan.hedge`（M50 / 自定义组合 BTC 永续）独立口径均保持不变。
   3. `OptionsPlanDialog` 在勾选「对手价立即成交」时按对手价口径切换展示「预估保证金（对手价）」与「最大亏损 / 保守最大亏损（对手价）」（移除旧「按被动价」退让文案，仅对旧版未返回对手价风险字段的计划保留降级标注），并绑定 `planId` 防止跨方案残留勾选态；当 `riskRefusal` 非空时内联标红提示具体超限原因，同时在含 `plan.hedge` 时明确注明期权保证金与最大亏损估算不含同时下单的 BTC 永续。
-- **影响面与回滚**：涉及 `src/options/engine.ts`、`web/src/options/{options-types.ts,options-form.ts,OptionsPlanDialog.tsx,options.css}`、`test/options-taker-boundary.test.ts`、`test/options-form.test.ts`、`web/browser/options-taker.test.mjs`。无数据库或配置迁移，回滚至 `v0.381.1`（或本分支基线 `v0.381.0`）无需停仓或改配置。
+- **影响面与回滚**：涉及 `src/options/engine.ts`、`web/src/options/{options-types.ts,options-form.ts,OptionsPlanDialog.tsx,options.css}`、`test/options-taker-boundary.test.ts`、`test/options-form.test.ts`、`web/browser/options-taker.test.mjs`。无数据库或配置迁移，回滚至 `v0.382.0`（或此前 `v0.381.1`）无需停仓或改配置。
 
 ### #154 期权 AI 近期提案表纯前端只读展开完整详情（R1）
 

@@ -2,7 +2,7 @@
 
 ## 脱敏状态文件与执行面只读告警通知（R3，#258）
 
-2026-12-25，R3（高风险权限边界、root 只读交接与部署单元变更）。回滚基线版本为 `v0.381.1`。
+2026-12-25，R3（高风险权限边界、root 只读交接与部署单元变更）。回滚基线版本为 `v0.382.0`。
 
 ### R3 变更前对齐（四项）
 
@@ -39,15 +39,15 @@
   - 严禁把状态文件写入服务账户可写的 `DATA_DIR`、`DEX_STATE`、`MARKET_STATE`、`IMPORT_DIR` 或 `UPDATE_DIR`；脚本写入前强制校验目标目录归属、非符号链接、非组/他人可写及目录不重叠。
   - 绝不经环境变量或命令行传递任何凭据或远端密钥，状态文件仅使用固定白名单枚举错误码。
 
-#### 3. 失败路径与回滚（基线 `v0.381.1`）
+#### 3. 失败路径与回滚（基线 `v0.382.0`）
 
 - **状态文件写入失败**：目录缺失、权限不符、遇符号链接或磁盘满时，仅向标准错误打印脱敏警告，**绝不改变 `backup.sh` / `restore.sh` 原有成功/失败判定、退出码（如异地失败仍返回 `3`）或删除任何已有备份归档**。
 - **本地/远端/演练失败**：失败绝不覆盖或刷新对应阶段的 `lastSuccessAt` 与 `lastSuccessBackupId`，且不覆盖其他阶段状态。
 - **状态文件缺失或损坏**：`backup-health.ts` 拒绝符号链接、超限文件、畸形 JSON 或非法字段值；解析异常永不抛出到 `health-watch` 主循环，也不影响交易执行、`/api/ready` 或其他依赖巡检。
 - **通知队列暂不可用**：`notify.sqlite` 写入失败时，`createIncidents` 保留未发送状态并在下一轮自动重试，恢复通知只针对已入队告警发出。
-- **回滚至 `v0.381.1`**：
-  - 执行 `sudo bash /opt/trading-platform/current/deploy/install.sh --version v0.381.1` 即可无损回滚。
-  - `v0.381.1` 的安装器会按旧模板重新渲染 `trading-platform-backup.service`（不依赖 `backup-status`），旧版执行服务忽略 `@APP_DIR@/backup-status/` 目录与 `notify.sqlite` 中既有 `once` 记录，无需修改配置或数据库结构，已有备份归档与 `backup.conf` 完整保留。
+- **回滚至 `v0.382.0`**：
+  - 执行 `sudo bash /opt/trading-platform/current/deploy/install.sh --version v0.382.0` 即可无损回滚。
+  - `v0.382.0` 的安装器会按旧模板重新渲染 `trading-platform-backup.service`（不依赖 `backup-status`），旧版执行服务忽略 `@APP_DIR@/backup-status/` 目录与 `notify.sqlite` 中既有 `once` 记录，无需修改配置或数据库结构，已有备份归档与 `backup.conf` 完整保留。
 
 #### 4. 范围外事项（单独登记）
 

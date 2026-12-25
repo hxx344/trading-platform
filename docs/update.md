@@ -11,13 +11,13 @@
 
 ### 五入口验签解析对齐与统一离线语料（#242，R3）
 
-- **用户可见行为**：五个安装与更新入口（`deploy/bootstrap.sh`、`deploy/install.sh`、`deploy/install-watch.sh`、`deploy/install-mev-worker.sh`、`src/service/update-helper.ts`）对同一份发布清单与签名保持一致的接受/拒绝语义。合法签名清单（含 `*` 二进制前缀、无尾换行、附加合法发布文件）放行；缺签、错公钥、损坏/过长（>72 字节）或带尾字节签名、错仓库/版本/提交、头行空白、缺目标文件、跨清单重名、畸形行/路径穿越/CRLF/尾空行、含 NUL 字节或截断清单，以及扩大 `v0.296.1` 历史固定摘要例外的尝试，均在下载脚本/程序包、解包、切换或执行之前中止并保留既有部署。更新引导脚本后同步将一键安装命令中的引导器地址与固定 SHA-256 更新为 `v0.382.0` 与 `7d5c4c398e18a20acb97dbff457dc23ebedfdd3d9d225289e48ac08b6c2f19ac`。
+- **用户可见行为**：五个安装与更新入口（`deploy/bootstrap.sh`、`deploy/install.sh`、`deploy/install-watch.sh`、`deploy/install-mev-worker.sh`、`src/service/update-helper.ts`）对同一份发布清单与签名保持一致的接受/拒绝语义。合法签名清单（含 `*` 二进制前缀、无尾换行、附加合法发布文件）放行；缺签、错公钥、损坏/过长（>72 字节）或带尾字节签名、错仓库/版本/提交、头行空白、缺目标文件、跨清单重名、畸形行/路径穿越/CRLF/尾空行、含 NUL 字节或截断清单，以及扩大 `v0.296.1` 历史固定摘要例外的尝试，均在下载脚本/程序包、解包、切换或执行之前中止并保留既有部署。更新引导脚本后同步将一键安装命令中的引导器地址与固定 SHA-256 更新为 `v0.383.0` 与 `7d5c4c398e18a20acb97dbff457dc23ebedfdd3d9d225289e48ac08b6c2f19ac`。
 - **实际做法与影响面**：
   - `deploy/bootstrap.sh` 引入与三安装器一致的 `verify_release_manifest`：在 `LC_ALL=C`、`IFS=` 下校对 72 字节 DER 签名上限、OpenSSL P-256 验签、NUL 字节拒绝、严格头行与全清单逐行/防重名/`[ *]` 前缀校验，并验证目标安装器摘要后再保存副本与调用 `sudo`。
   - `src/service/update-helper.ts` 新增显式 `RELEASE_SIGNATURE_MAX_BYTES = 72` 守卫、NUL 字节拒绝（`verifyRelease` 与 `checksumOf`）及头行换行校验，与 shell 入口统一尾行与异常边界。
   - `deploy/install-watch.sh` 仅新增非 root 专用沙箱测试模式（`TP_TEST_MODE=1` 拒绝 `EUID=0` 并强制显式指定四个沙箱目录），root 生产逻辑零变化；`deploy/install.sh` 核对确认 `verify_release_manifest` 无漂移，未改动。
   - 新增共享离线语料生成器 `test/manifest-parity-corpus.ts`（42 条带来源与依据的语料）与独立 Linux 验收脚本 `deploy/test-manifest-parity.sh`（经 `deploy/ci-sign-fixture.sh` 离线测试密钥与 stub `curl`/`sudo`/`tar` 并行驱动全部五入口直达验签边界并打印接受/拒绝矩阵），接入 `.github/workflows/ci.yml` 的分组安装（`PARTS == 5` 并行）与完整顺序安装作业，并由 `test/update.test.ts` 与 `test/ci-workflow-guard.test.ts` 持续守卫。
-- **失败路径与回滚**：验签失败在任何载荷下载、解压、写文件或 `exec`/`sudo` 之前退出，已装版本与本地脚本副本保持原样。回滚版本为已签名的 `v0.381.1`（无数据或配置迁移；历史 `v0.297.0` 引导器继续按其固定摘要工作）。
+- **失败路径与回滚**：验签失败在任何载荷下载、解压、写文件或 `exec`/`sudo` 之前退出，已装版本与本地脚本副本保持原样。回滚版本为已签名的 `v0.382.0`（无数据或配置迁移；历史 `v0.297.0` 引导器继续按其固定摘要工作）。
 - **范围外事项**：不引入外置共享脚本破坏各安装器独立分发能力，不改动线上签名公钥、历史发布产物、交易逻辑或配置格式，不连接真实服务器或线上 GitHub 发布。
 
 本文其余各节中的旧版回退命令仅供对应历史版本参考。当前安装器只接受签名版本和显式在线回退到 v0.296.1。回退预览检查配置与数据兼容性，不能据此判断某个版本是否具备可验证的安装包。

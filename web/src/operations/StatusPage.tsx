@@ -15,7 +15,7 @@ const duration = (ms: number): string => {
   return minutes < 60 ? `${minutes} 分钟` : minutes < 2880 ? `${Math.floor(minutes / 60)} 小时 ${minutes % 60} 分钟` : `${Math.floor(minutes / 1440)} 天 ${Math.floor(minutes % 1440 / 60)} 小时`;
 };
 
-function Health({ health, inFlightJobs }: Pick<ServiceStatus, 'health' | 'inFlightJobs'>) {
+function Health({ health, inFlightJobs, current }: Pick<ServiceStatus, 'health' | 'inFlightJobs'> & { current: boolean }) {
   const { writes } = health;
   const buckets = writes.waitBuckets.map((count, index) => `${index < writes.waitBucketsMs.length ? `<${writes.waitBucketsMs[index]}ms` : `≥${writes.waitBucketsMs.at(-1)}ms`} ${count}`).join(' · ');
   return <div className="panel-body">
@@ -32,8 +32,8 @@ function Health({ health, inFlightJobs }: Pick<ServiceStatus, 'health' | 'inFlig
       <thead><tr><th>任务</th><th>最近循环成功</th><th>连续失败</th><th>最近错误</th></tr></thead>
       <tbody>{health.loops.map(loop => <tr key={loop.name}>
         <td>{loop.name}{loop.name === '两腿任务循环' && <>
-          <br /><span className="muted">{inFlightJobs == null ? '在途任务数未知' : `在途任务 ${inFlightJobs} 个`}</span>
-        </>}</td><td>{loop.lastOkAt ? `${stamp(loop.lastOkAt)}（${ago(loop.lastOkAt, health.now)}）` : <span className="muted">尚未成功</span>}</td>
+          <br /><span className="muted">{!current ? '在途任务数待核实' : inFlightJobs == null ? '在途任务数未知' : `在途任务 ${inFlightJobs} 个`}</span>
+        </>}</td><td>{loop.lastOkAt ? <>{stamp(loop.lastOkAt)}{current && `（${ago(loop.lastOkAt, health.now)}）`}</> : <span className="muted">尚未成功</span>}</td>
         <td className={loop.failures ? 'err num' : 'num'}>{loop.failures}</td>
         <td>{loop.lastError ? <><span className={loop.failures ? 'err' : 'muted'}>{loop.lastError}</span><br /><span className="muted">{stamp(loop.lastErrorAt)}</span></> : '—'}</td>
       </tr>)}</tbody>
@@ -131,6 +131,7 @@ export function StatusPage({ onExpired }: { onExpired: () => void }) {
   const hostFailed = host.status === 'error' || host.status === 'offline' || (host.data !== null && host.status !== 'ready');
   const connections = host.data?.connections ?? [];
   const impaired = connections.filter(link => link.state === 'warn' || link.state === 'down');
+  const current = status === 'ready';
   const failedLoops = data.health.loops.filter(loop => loop.failures > 0).length;
   return <div className="status-desk">
     {heading}
@@ -146,9 +147,9 @@ export function StatusPage({ onExpired }: { onExpired: () => void }) {
         <section className="panel status-loops" data-status-health>
           <div className="section-head">
             <h2><Activity size={17} />后台循环</h2>
-            <span className={failedLoops ? 'err' : 'status-line'}>{failedLoops ? failedLoops + ' 项连续失败' : '服务健康检查'}　{clock(now)}</span>
+            <span className={failedLoops ? 'err' : 'status-line'}>{current ? <>{failedLoops ? failedLoops + ' 项连续失败' : '服务健康检查'}　{clock(now)}</> : <>上次检查　{stamp(now)}</>}</span>
           </div>
-          <Health health={data.health} inFlightJobs={data.inFlightJobs} />
+          <Health health={data.health} inFlightJobs={data.inFlightJobs} current={current} />
         </section>
       </div>
       <div className="status-feed">

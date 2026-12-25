@@ -60,10 +60,12 @@ test('执行器恢复单腿历史时让出事件循环，首采等待，读写�
   feed.close();
 
   const closing = createFundingArbFeed(opts);
-  const pending = closing.sampleOnce();
-  closing.shutdown();
-  closing.close();
-  await assert.rejects(pending, { name: 'AbortError' });
+  try {
+    const pending = closing.sampleOnce();
+    closing.shutdown();
+    await assert.rejects(Promise.race([pending, new Promise<void>(resolve => setImmediate(resolve))]), { name: 'AbortError' });
+    assert.equal(closing.historyUsage().hydrating, true, '仅发停机通知就应打断首采，不依赖关闭库或等完恢复');
+  } finally { closing.close(); }
 });
 
 test('跨币轮转密集矩阵时已算结果复用，未算组合只读取当前标的', t => {

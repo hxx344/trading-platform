@@ -22,14 +22,34 @@ if ! command -v openssl >/dev/null; then
 fi
 fetch latest/download SHA256SUMS
 fetch latest/download SHA256SUMS.sig
-[[ $(stat -c %s "$work/SHA256SUMS.sig") -le 72 ]] || { echo '发布签名长度异常。' >&2; exit 1; }
-printf '%s' "$RELEASE_PUBLIC_KEY" | base64 -d >"$work/public.der"
-openssl dgst -sha256 -keyform DER -verify "$work/public.der" -signature "$work/SHA256SUMS.sig" "$work/SHA256SUMS"
-read -r header <"$work/SHA256SUMS"
-[[ $header =~ ^#\ hxx344/trading-platform\ (v[0-9]+\.[0-9]+\.[0-9]+)\ [a-f0-9]{40}$ ]] || { echo '签名清单来源或版本无效。' >&2; exit 1; }
-tag=${BASH_REMATCH[1]}
-expected=$(awk -v file="$name" '$2 == file {print $1}' "$work/SHA256SUMS")
-[[ $expected =~ ^[0-9a-f]{64}$ ]] || { echo '签名清单缺少唯一的安装器摘要。' >&2; exit 1; }
+declare -A release_hashes=()
+tag=''
+verify_release_manifest() {
+  local dir=$1 LC_ALL=C line entry
+  local header='^# hxx344/trading-platform (v[0-9]+\.[0-9]+\.[0-9]+) [0-9a-f]{40}$'
+  local row='^([0-9a-f]{64}) [ *]([A-Za-z0-9][A-Za-z0-9._-]*)$'
+  # P-256 的 DER 签名不超过 72 字节，拒绝验证器可能忽略的尾部数据。
+  [[ $(stat -c %s -- "$dir/SHA256SUMS.sig") -le 72 ]] || { echo '发布签名长度异常。' >&2; exit 1; }
+  printf '%s\n' '-----BEGIN PUBLIC KEY-----' "$RELEASE_PUBLIC_KEY" '-----END PUBLIC KEY-----' >"$dir/release.pem"
+  openssl dgst -sha256 -verify "$dir/release.pem" -signature "$dir/SHA256SUMS.sig" "$dir/SHA256SUMS" >/dev/null ||
+    { echo 'SHA256SUMS 发布签名校验失败。' >&2; exit 1; }
+  # Bash 的 read 会跳过 NUL，拒绝可被不同读取器解析成不同内容的清单。
+  if IFS= read -r -d '' _ <"$dir/SHA256SUMS"; then echo '发布清单含非法字符。' >&2; exit 1; fi
+  {
+    IFS= read -r line || { echo '发布清单缺少版本。' >&2; exit 1; }
+    [[ $line =~ $header ]] || { echo '发布清单的仓库、版本或提交格式不正确。' >&2; exit 1; }
+    tag=${BASH_REMATCH[1]}
+    while IFS= read -r line || [[ -n $line ]]; do
+      [[ $line =~ $row ]] || { echo '发布清单的摘要格式不正确。' >&2; exit 1; }
+      entry=${BASH_REMATCH[2]}
+      [[ -z ${release_hashes[$entry]:-} ]] || { echo "发布清单的文件名重复：$entry" >&2; exit 1; }
+      release_hashes[$entry]=${BASH_REMATCH[1]}
+    done
+  } <"$dir/SHA256SUMS"
+}
+verify_release_manifest "$work"
+expected=${release_hashes[$name]:-}
+[[ -n $expected ]] || { echo '签名清单缺少唯一的安装器摘要。' >&2; exit 1; }
 fetch "download/$tag" "$name"
 (cd "$work" && printf '%s  %s\n' "$expected" "$name" | sha256sum --check -)
 # Preserve the verified installer for later configuration commands. Do not follow a local symlink.

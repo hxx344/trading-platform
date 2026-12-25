@@ -48,6 +48,14 @@ test('发布权限隔离，所有安装入口与签名作业共用同一公钥�
   for (const file of ['deploy/bootstrap.sh', 'deploy/install.sh', 'deploy/install-watch.sh', 'deploy/install-mev-worker.sh', 'src/service/update-helper.ts']) {
     assert.equal(/RELEASE_PUBLIC_KEY\s*=\s*'([^']+)'/.exec(rootFile(file))?.[1], key, file);
   }
+  const bootstrapRaw = readFileSync(fileURLToPath(new URL('../deploy/bootstrap.sh', import.meta.url)));
+  assert.equal(bootstrapRaw.includes(13), false, 'deploy/bootstrap.sh 必须保持 LF 换行');
+  assert.ok(bootstrapRaw.at(-1) === 10 && bootstrapRaw.at(-2) !== 10, 'deploy/bootstrap.sh 末尾必须恰好保留单个 LF 换行以匹配 printf 校验');
+  const bootstrapText = rootFile('deploy/bootstrap.sh');
+  assert.match(bootstrapText, /IFS= read -r -d '' _ <"\$dir\/SHA256SUMS"/, 'bootstrap.sh 须拒绝含 NUL 字节的清单');
+  assert.match(bootstrapText, /local dir=\$1 LC_ALL=C /, 'bootstrap.sh 须在 LC_ALL=C 下严格解析清单');
+  assert.match(bootstrapText, /while IFS= read -r line \|\| \[\[ -n \$line \]\]; do/, 'bootstrap.sh 须逐行校验整份清单并防重名');
+  assert.match(rootFile('src/service/update-helper.ts'), /RELEASE_SIGNATURE_MAX_BYTES\s*=\s*72[\s\S]*?signature\.length\s*>\s*RELEASE_SIGNATURE_MAX_BYTES/, 'update-helper.ts 须显式限制 P-256 DER 签名长度 <= 72 字节');
   const hash = createHash('sha256').update(rootFile('deploy/bootstrap.sh')).digest('hex');
   for (const file of ['README.md', 'docs/watch.md', 'docs/mev.md', 'web/src/mev/mev-deploy-guide.ts']) {
     const commands = rootFile(file).split('\n').filter(line => line.includes('/bootstrap.sh)'));
@@ -144,6 +152,7 @@ test('CI 工作流静态防退化守卫：无注入、无默认重型触发、�
   assert.match(watchBlock, /matrix\.scenario == 'fresh'[\s\S]*?shellcheck deploy\/\*\.sh &[\s\S]*?python3 -I -B deploy\/main-watch\/test_main_watch\.py \|\| rc=1\s+wait "\$lint" \|\| rc=1\s+exit "\$rc"/);
   const peak = 1 /* plan then check */ + watchSlots + groups.length + testShards + browserShards + 2 /* release */;
   assert.ok(peak <= 20, '常规 push 超出 20 槽');
+  assert.match(installBlock, /\$PARTS == 5 \]\]; then parts\+=\(manifest-parity\)[\s\S]*?bash deploy\/test-manifest-parity\.sh .* &/, '分组安装 CI 须并行运行五入口验签一致性验收');
   assert.match(installBlock, /\$PARTS == 8 \]\]; then parts\+=\(backup\)[\s\S]*?bash deploy\/test-backup.sh .* &/);
   assert.ok(installBlock.includes([
     'install_tmp="${TMPDIR:-/tmp}"',
@@ -154,6 +163,13 @@ test('CI 工作流静态防退化守卫：无注入、无默认重型触发、�
   assert.match(installBlock, /TMPDIR="\$install_tmp" timeout .* bash deploy\/test-install\.sh/);
   assert.equal(installBlock.match(/TMPDIR=/g)?.length, 1, '仅给分组安装设置临时目录');
   assert.match(installBlock, /matrix.part == 'all'\s+run: bash deploy\/test-backup.sh/);
+  assert.match(installBlock, /matrix\.part == 'all'\s+run: bash deploy\/test-manifest-parity\.sh/, '完整顺序安装 CI 须运行五入口验签一致性验收');
+  const parityRaw = readFileSync(fileURLToPath(new URL('../deploy/test-manifest-parity.sh', import.meta.url)));
+  assert.equal(parityRaw.includes(13), false, 'deploy/test-manifest-parity.sh 必须保持 LF 换行');
+  const parityScript = rootFile('deploy/test-manifest-parity.sh');
+  for (const entry of ['bootstrap.sh', 'install.sh', 'install-watch.sh', 'install-mev-worker.sh', 'manifest-parity-corpus.ts']) {
+    assert.ok(parityScript.includes(entry), `deploy/test-manifest-parity.sh 缺少入口或语料引用：${entry}`);
+  }
 
   // 5. Matrix names stay synchronized with shell scripts & test pattern lists share one source of truth.
   assert.match(installScript, /\^\(all\|\[1-9\]\)\$/);

@@ -11,7 +11,12 @@ import {
   UPDATE_READY_FILE, UPDATE_REQUEST_FILE, UPDATE_RESULT_FILE, compareVersions, createUpdates, parseRelease, parseUpdateRequest, readInstalledVersion, readUpdateResult,
   releaseNotes, updateReadyFile, type InstalledVersion, type UpdateFetch, type UpdateResult,
 } from '../src/service/update.ts';
-import { assertNonRootOwner, checksumOf, recoverUpdate, runUpdateHelper, takeUpdateRequest } from '../src/service/update-helper.ts';
+import {
+  RELEASE_SIGNATURE_MAX_BYTES, assertNonRootOwner, checksumOf, recoverUpdate, runUpdateHelper, takeUpdateRequest,
+} from '../src/service/update-helper.ts';
+import {
+  LEGACY_PRE_V02961_VERSION, PARITY_ENTRYPOINTS, PARITY_INSTALLED_VERSION, buildManifestParityCorpus, defaultParityAssets,
+} from './manifest-parity-corpus.ts';
 import { createExecutorServer } from '../src/http.ts';
 import { bindAccounts, createHarness } from './harness.ts';
 
@@ -445,6 +450,109 @@ test('在线更新助手：缺签、错误签名、篡改脚本和清单、重�
       assert.match(result?.message ?? '', reason);
     }
   } finally { rmSync(l.root, { recursive: true, force: true }); }
+});
+
+test('在线更新助手：共享离线清单语料矩阵与其余四入口验签边界完全一致（#242）', async () => {
+  const { publicKey, privateKey } = generateKeyPairSync('ec', { namedCurve: 'prime256v1' });
+  const releasePublicKey = publicKey.export({ type: 'spki', format: 'der' }).toString('base64');
+  const assets = defaultParityAssets();
+  const corpus = buildManifestParityCorpus(privateKey, assets);
+  assert.ok(corpus.length >= 30, '共享语料应覆盖正常、签名异常、头行异常、缺项、重名、畸形、NUL、截断与 v0.296.1 边界');
+  assert.equal(RELEASE_SIGNATURE_MAX_BYTES, 72);
+
+  // Guard corpus metadata integrity: every case carries origin, rationale, and explicit expectations for all 5 entrypoints.
+  const seenIds = new Set<string>();
+  for (const item of corpus) {
+    assert.ok(!seenIds.has(item.id), `重复语料编号：${item.id}`);
+    seenIds.add(item.id);
+    assert.ok(item.rationale.length > 0, item.id);
+    for (const entry of PARITY_ENTRYPOINTS) {
+      assert.ok(item.expect[entry] === 'accept' || item.expect[entry] === 'reject' || item.expect[entry] === 'n/a', `${item.id}:${entry}`);
+    }
+  }
+  assert.ok(corpus.some(c => c.id === 'sig_oversize_over_72' && (c.sig?.length ?? 0) > RELEASE_SIGNATURE_MAX_BYTES));
+  assert.ok(corpus.some(c => c.id === 'sig_trailing_byte_within_72' && (c.sig?.length ?? 0) <= RELEASE_SIGNATURE_MAX_BYTES));
+
+  for (const item of corpus) {
+    const expected = item.expect['update-helper'];
+    if (expected === 'n/a') continue;
+    const root = tempDir();
+    try {
+      const app = join(root, 'opt');
+      const dir = join(root, 'update');
+      const data = join(root, 'var');
+      const fromVersion = item.mode.startsWith('legacy-') ? LEGACY_PRE_V02961_VERSION : PARITY_INSTALLED_VERSION;
+      for (const path of [join(app, 'releases', 'old'), join(app, 'releases', 'new'), dir, data]) {
+        mkdirSync(path, { recursive: true });
+      }
+      writeFileSync(join(app, 'releases', 'old', 'VERSION'), `${fromVersion} abcdef123456\n`);
+      writeFileSync(join(app, 'releases', 'new', 'VERSION'), `${item.requestedVersion} 0123456789ab\n`);
+      symlinkSync(join(app, 'releases', 'old'), join(app, 'current'), 'junction');
+      const id = randomUUID();
+      writeFileSync(join(dir, UPDATE_REQUEST_FILE), JSON.stringify({ id, version: item.requestedVersion, at: Date.now() }), { mode: 0o600 });
+
+      const downloaded: string[] = [];
+      let installs = 0;
+      await runUpdateHelper({
+        dir,
+        appDir: app,
+        dataDir: data,
+        confDir: join(root, 'etc'),
+        importDir: join(root, 'import'),
+        dexConfDir: join(root, 'etc-dex'),
+        releasePublicKey,
+        checkHandoffDir: () => undefined,
+        log: () => undefined,
+        download(url, target) {
+          const name = url.split('/').at(-1)!;
+          downloaded.push(name);
+          if (name === 'SHA256SUMS') { writeFileSync(target, item.sums); return; }
+          if (name === 'SHA256SUMS.sig') {
+            if (item.sig === null) throw new Error(`下载失败：${url}`);
+            writeFileSync(target, item.sig);
+            return;
+          }
+          if (name === 'install.sh') { writeFileSync(target, assets['install.sh']); return; }
+          throw new Error(`下载失败：${url}`);
+        },
+        async runInstaller(_script, args, _onLine, env) {
+          installs++;
+          assert.deepEqual(args, ['--version', item.requestedVersion, '--upgrade-from', fromVersion], item.id);
+          assert.equal(env.TP_VERIFIED_SUMS_SHA256, createHash('sha256').update(item.sums).digest('hex'), item.id);
+          rmSync(join(app, 'current'));
+          symlinkSync(join(app, 'releases', 'new'), join(app, 'current'), 'junction');
+          return 0;
+        },
+      });
+
+      const receipt = readUpdateResult(dir);
+      assert.equal(receipt?.id, id, item.id);
+      if (expected === 'accept') {
+        assert.equal(installs, 1, `${item.id}: 应执行安装脚本`);
+        assert.deepEqual(downloaded, ['SHA256SUMS', 'SHA256SUMS.sig', 'install.sh'], item.id);
+        assert.equal(receipt?.phase, 'done', `${item.id}: ${receipt?.message}`);
+        assert.equal(receipt?.installed, item.requestedVersion, item.id);
+      } else {
+        assert.equal(installs, 0, `${item.id}: 拒绝时严禁执行 install.sh`);
+        assert.equal(downloaded.includes('install.sh'), false, `${item.id}: 拒绝清单后严禁下载 install.sh`);
+        assert.equal(receipt?.phase, 'failed', item.id);
+        assert.equal(receipt?.installed, fromVersion, `${item.id}: 失败必须保留原已装版本`);
+        assert.equal(readInstalledVersion(join(app, 'current')).version, fromVersion, item.id);
+        if (item.rejectReasonPattern) {
+          assert.match(receipt?.message ?? '', new RegExp(item.rejectReasonPattern), `${item.id}: 拒绝原因不符`);
+        }
+      }
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  }
+
+  // Direct checksumOf edge parity: NUL byte, binary prefix, missing trailing LF, trailing blank line, duplicate with mixed prefix.
+  const digest = 'a'.repeat(64);
+  assert.equal(checksumOf(`# hxx344/trading-platform v1.0.0 ${'0'.repeat(40)}\n${digest} *install.sh`, 'install.sh'), digest);
+  assert.throws(() => checksumOf(`# header\0hidden\n${digest}  install.sh\n`, 'install.sh'), /非法字符/);
+  assert.throws(() => checksumOf(`# header\n${digest}  install.sh\n\n`, 'install.sh'), /格式无效/);
+  assert.throws(() => checksumOf(`# header\n${digest}  install.sh\n${'b'.repeat(64)} *install.sh\n`, 'install.sh'), /重复/);
 });
 
 test('在线更新助手：旧单元缺少路径或路径无效时在原目录回执，拒绝请求指定目录', async () => {

@@ -40,8 +40,14 @@ usage() {
   sudo bash install.sh --watch-url http://<副服务器IP>:<端口>/heartbeat --watch-token-stdin < /path/to/heartbeat-token
 USAGE
 }
-[[ $(uname -s) == Linux && $EUID -eq 0 ]] || die '请在 Linux 上以 root 或 sudo 运行。'
-[[ -d /run/systemd/system ]] || die '需要正在运行的 systemd。'
+test_mode=${TP_TEST_MODE:-0}
+if [[ $test_mode == 1 ]]; then
+  [[ $(uname -s) == Linux ]] || die '请在 Linux 上运行。'
+  [[ $EUID -ne 0 ]] || die '测试模式不能以 root 运行。'
+else
+  [[ $(uname -s) == Linux && $EUID -eq 0 ]] || die '请在 Linux 上以 root 或 sudo 运行。'
+  [[ -d /run/systemd/system ]] || die '需要正在运行的 systemd。'
+fi
 
 root=/opt/main-watch
 etc=/etc/main-watch
@@ -52,6 +58,15 @@ repository=hxx344/trading-platform
 release_base=${MAIN_WATCH_RELEASE_BASE:-https://github.com/$repository/releases}
 config=$etc/config
 command_path=/usr/local/bin/main-watch
+if [[ $test_mode == 1 ]]; then
+  [[ -n ${MAIN_WATCH_ROOT:-} && -n ${MAIN_WATCH_ETC:-} && -n ${MAIN_WATCH_SYSTEMD_DIR:-} && -n ${MAIN_WATCH_BIN:-} ]] ||
+    die '测试模式需要显式指定 MAIN_WATCH_ROOT、MAIN_WATCH_ETC、MAIN_WATCH_SYSTEMD_DIR 与 MAIN_WATCH_BIN。'
+  root=$MAIN_WATCH_ROOT
+  etc=$MAIN_WATCH_ETC
+  systemd_dir=$MAIN_WATCH_SYSTEMD_DIR
+  config=$etc/config
+  command_path=$MAIN_WATCH_BIN
+fi
 units=(main-watch.service main-watch.timer main-watch-heartbeat.service)
 
 args=("$@") source_dir='' source_revision='' version='' explicit_version=0 send_test=0 uninstall=0
@@ -101,7 +116,9 @@ fi
 pick_python() { if [[ -x /usr/bin/python3 ]]; then python_bin=/usr/bin/python3; else python_bin=$(command -v python3 || true); fi; }
 system_ready() {
   local tool
-  for tool in curl openssl flock systemctl useradd runuser install cmp sha256sum stat; do command -v "$tool" >/dev/null || return 1; done
+  local -a tools=(curl openssl flock install cmp sha256sum stat)
+  if [[ $test_mode != 1 ]]; then tools+=(systemctl useradd runuser); fi
+  for tool in "${tools[@]}"; do command -v "$tool" >/dev/null || return 1; done
   pick_python
   [[ -n $python_bin ]] && "$python_bin" -I -c 'import sys, ssl; ssl.create_default_context(); sys.exit(sys.version_info < (3, 8))' 2>/dev/null
 }
@@ -115,6 +132,7 @@ fi
 system_ready || die '需要 python3 3.8+、curl、openssl 与 systemd。'
 
 trusted() {
+  [[ $test_mode != 1 ]] || return 0
   python3 -I - "$@" <<'PY'
 import os, stat, sys
 from pathlib import Path

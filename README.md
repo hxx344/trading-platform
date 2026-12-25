@@ -42,7 +42,7 @@ pnpm test        # 全部离线测试，不连任何交易所
 首次安装或从 v0.296.1 及更早版本迁移，建议在自己的目录执行下方整条命令。命令固定的是引导器及其摘要，安装目标仍是最新正式版。引导器先验签再调用 sudo，并在当前目录保存已核验的安装脚本供后续配置使用。升级到 v0.297.0 后，页面确认更新也会先验签。
 
 ```bash
-b=$(curl -qfsSL --proto '=https' --max-time 60 https://github.com/hxx344/trading-platform/releases/download/v0.297.0/bootstrap.sh) && [ "$(printf '%s\n' "$b" | sha256sum)" = 'af14a5304eba0634d3029c81b655d8f721d3fd964282e07b6f7210218dd29d71  -' ] && bash -c "$b" -- install.sh
+b=$(curl -qfsSL --proto '=https' --max-time 60 https://github.com/hxx344/trading-platform/releases/download/v0.382.0/bootstrap.sh) && [ "$(printf '%s\n' "$b" | sha256sum)" = '7d5c4c398e18a20acb97dbff457dc23ebedfdd3d9d225289e48ac08b6c2f19ac  -' ] && bash -c "$b" -- install.sh
 ```
 
 - **首次执行即启动服务**（空配置，还没有任何模块），然后在页面上导入：打开本机页面（见下），在「设置」页的「从工作台导入」里点「读取工作台」，页面列出原油执行账户、期权账户、行情监控与资产账本能否导入及原因；勾选后点「导入所选并重启服务」。导入由安装脚本装好的 root 导入助手（`trading-platform-import.path` / `.service`）完成：只读工作台数据，写好 `config.json`、`secrets.json`，以服务账户校验后重启服务，启动失败时恢复导入前的配置。
@@ -89,7 +89,7 @@ b=$(curl -qfsSL --proto '=https' --max-time 60 https://github.com/hxx344/trading
   - 副服务器能直连本机（例如同在一个 Tailscale 网络）时，可以让副服务器的巡检直接探测 `http://<本机 Tailscale IP>:4720/api/ready`（`install-watch.sh --main <本机 Tailscale IP>:4720`）。连不到时用下一条的心跳。
 - EQN 快讯与异动行情（v0.72.0 起，见 [docs/news.md](docs/news.md)）：侧栏「快讯」页与行情监控「异动行情」页签，只读展示 eqn.news 的公开快讯。默认开启，服务器需能出站访问 `api.eqn.news:443`；不需要时在 `config.json` 写 `"news": false` 再执行一次 `sudo bash install.sh`。
 - 副服务器巡检心跳（v0.47.0 起，见 [docs/watch.md](docs/watch.md)）：本服务每 30 秒向副服务器推送一次签名心跳，带上是否就绪；副服务器 90 秒收不到或收到“未就绪”算一次失败，连续 3 次（约 3～5 分钟）发飞书告警。主服务器只有出站连接，不用开端口，也不用另装程序。
-  - 副服务器：`b=$(curl -qfsSL --proto '=https' --max-time 60 https://github.com/hxx344/trading-platform/releases/download/v0.297.0/bootstrap.sh) && [ "$(printf '%s\n' "$b" | sha256sum)" = 'af14a5304eba0634d3029c81b655d8f721d3fd964282e07b6f7210218dd29d71  -' ] && bash -c "$b" -- install-watch.sh --heartbeat-listen 0.0.0.0:8792 --webhook-stdin --name 统一交易平台 < /path/to/webhook`，安全组放行 TCP 8792、来源只填本机公网 IP。已部署过（含工作台版本的 main-watch）时不带参数执行即升级，配置保留。
+  - 副服务器：`b=$(curl -qfsSL --proto '=https' --max-time 60 https://github.com/hxx344/trading-platform/releases/download/v0.382.0/bootstrap.sh) && [ "$(printf '%s\n' "$b" | sha256sum)" = '7d5c4c398e18a20acb97dbff457dc23ebedfdd3d9d225289e48ac08b6c2f19ac  -' ] && bash -c "$b" -- install-watch.sh --heartbeat-listen 0.0.0.0:8792 --webhook-stdin --name 统一交易平台 < /path/to/webhook`，安全组放行 TCP 8792、来源只填本机公网 IP。已部署过（含工作台版本的 main-watch）时不带参数执行即升级，配置保留。
   - 本机：执行副服务器脚本结束时打印的命令 `sudo bash install.sh --watch-url http://<副服务器 IP>:8792/heartbeat --watch-token-stdin < /path/to/heartbeat-token`。本机装过工作台推送端的，用 `sudo bash install.sh --watch-import` 直接沿用它的地址与令牌，并停用它（之后副服务器只收到本服务的就绪情况，工作台不再上报）。关闭用 `sudo bash install.sh --watch-off`。这几个开关沿用当前已装版本，不联网升级。
   - 核对：页面「运行状态」→「副服务器巡检心跳」；副服务器上 `sudo main-watch probe`。
 - 飞书定时运行摘要（照工作台的「ASTER 运行摘要」卡片）：默认每 60 分钟一张，服务首次启动约 2 分钟后发第一张；重启沿用下次发送时间，停机错过的周期只补发一张（启动约 2 分钟后，等各模块读到状态再发），不逐期补发。发往 `secrets.json` 的 `feishuScheduled` 机器人（格式同 `feishu`：`{"webhook": "…", "secret": "…"}`，手写在 `secrets.json`），没有时发往告警机器人 `feishu`。间隔在页面「设置」→「飞书定时运行摘要」修改（1–1440 分钟，0 关闭，保存后以页面为准、重启保留），那里也能「立即发送一张」；没在页面改过时用 `config.json` 的 `"summary": {"intervalMinutes": 30}`（改完执行一次 `sudo bash install.sh`）。换了机器人（例如补上 `feishuScheduled`）后，重启约 2 分钟会先发一张到新机器人。已配置且未关闭的原油、期权各在卡片里加一段（模块状态、最后成功读取时间、未结束与待人工核对任务数，过期或读取失败会写明）；原油、期权都没有时不发。

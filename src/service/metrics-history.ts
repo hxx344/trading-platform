@@ -369,7 +369,7 @@ function memoryAlerts(tail: readonly MetricsPoint[]): MetricsTrendAlert[] {
     alerts.push({
       id: `rss-${key}`, metric: 'rss', severity: critical ? 'critical' : 'warn',
       title: `${label} RSS ${critical ? '持续高水位' : '偏高'}`,
-      detail: `近 5 分钟有 ${hits.length} 次达到 ${threshold / MiB} MiB，中位 ${(med / MiB).toFixed(1)} MiB，${evidence.join('，')}`,
+      detail: `近 5 分钟有 ${hits.length} 次达到 ${threshold / MiB} MiB，命中样本中位数 ${(med / MiB).toFixed(1)} MiB，${evidence.join('，')}`,
       value: Math.round(med), threshold,
     });
   };
@@ -410,27 +410,22 @@ export function computeMetricsAlerts(
     const critCount = vals.filter(v => v >= LOOP_CRIT_MS).length;
     const isCrit = vals.length >= 3 ? critCount >= 2 || med >= LOOP_CRIT_MS : med >= LOOP_CRIT_MS;
     const isWarn = vals.length >= 3 ? highCount >= 3 || med >= LOOP_WARN_MS : med >= LOOP_WARN_MS;
-    if (isCrit) {
-      alerts.push({
-        id: `loop-${key}`,
-        metric: 'loop_delay',
-        severity: 'critical',
-        title: `${label} 事件循环 p99 持续卡顿`,
-        detail: `近 5 分钟中位 ${med.toFixed(1)} ms，高于 ${LOOP_CRIT_MS} ms 严重阈值`,
-        value: Math.round(med * 10) / 10,
-        threshold: LOOP_CRIT_MS,
-      });
-    } else if (isWarn) {
-      alerts.push({
-        id: `loop-${key}`,
-        metric: 'loop_delay',
-        severity: 'warn',
-        title: `${label} 事件循环 p99 偏高`,
-        detail: `近 5 分钟中位 ${med.toFixed(1)} ms，高于 ${LOOP_WARN_MS} ms 警戒线`,
-        value: Math.round(med * 10) / 10,
-        threshold: LOOP_WARN_MS,
-      });
-    }
+    if (!isCrit && !isWarn) return;
+    const threshold = isCrit ? LOOP_CRIT_MS : LOOP_WARN_MS;
+    const hits = isCrit ? critCount : highCount;
+    const countTriggered = vals.length >= 3 && hits >= (isCrit ? 2 : 3);
+    const evidence = countTriggered
+      ? `${hits} 次达到 ${threshold} ms，中位数 ${med.toFixed(1)} ms`
+      : `中位数 ${med.toFixed(1)} ms 达到 ${threshold} ms 阈值`;
+    alerts.push({
+      id: `loop-${key}`,
+      metric: 'loop_delay',
+      severity: isCrit ? 'critical' : 'warn',
+      title: `${label} 事件循环 p99 ${isCrit ? '严重告警' : '偏高'}`,
+      detail: `近 5 分钟 ${vals.length} 次有效采样中，${evidence}`,
+      value: Math.round(med * 10) / 10,
+      threshold,
+    });
   };
   checkLoop('executor', '执行器', p => p.execLoopP99Ms);
   checkLoop('market', '行情服务', p => p.marketLoopP99Ms);

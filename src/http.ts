@@ -95,6 +95,7 @@ export interface ImportChannel { submit(body: unknown): { id: string; at: number
 export interface ExecutorViews extends OperationsViews {
   observeControl?(sample: string, id: string | null): void;
   status?(): Record<string, unknown>;
+  inFlightJobs?(): number | null;
   host?(): Promise<unknown>;
   update?: { status(): unknown; check(): Promise<unknown>; apply(body: unknown): unknown };
   stateFields?(): Readonly<Record<string, unknown>>;
@@ -980,7 +981,8 @@ export function createExecutorServer({ executor, accessToken, sessions: given, s
       if (!views?.status) return send(response, 404, { code: 'not_found', message: '本服务没有运行状态' });
       const view = views.status();
       const token = tokenAnswers.get(response);
-      return send(response, 200, token && !token.scopes.includes('portfolio') ? readTokenSystemStatus(view) : view);
+      if (token) return send(response, 200, token.scopes.includes('portfolio') ? view : readTokenSystemStatus(view));
+      return send(response, 200, views.inFlightJobs ? { ...view, inFlightJobs: views.inFlightJobs() } : view);
     }
     if (isSettingsPath(url.pathname) && await serveSettingsRoute({
       path: url.pathname, kind, request, response, imports, update: views?.update, privateSocket,

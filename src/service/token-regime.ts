@@ -18,6 +18,7 @@ export interface TokenRegimeServiceHooks {
 }
 
 export interface TokenRegimeManager {
+  radarUsage(): { symbols: number; points: number; bytes: number };
   views: TokenRegimeViews;
   loop(context: TokenRegimeLoopContext): Promise<void>;
   shutdown(): void;
@@ -40,6 +41,7 @@ export function openTokenRegime(
   });
 
   return {
+    radarUsage: feed.radarUsage,
     views: {
       state: opts => feed.stateView(opts),
       overviewStatus: () => feed.overviewStatus(),

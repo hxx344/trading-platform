@@ -62,10 +62,10 @@
 | 策略级绩效归因、已平本金效率、逐腿成交与原油共仓核对、外部与链上套利自动同步（ANT 跨场所 / Apyx 链上+STRC 对冲）及执行质量（`#/analytics`） | [docs/analytics.md](analytics.md) |
 | 全平台总览驾驶舱、Gate 双池保证金（统一/经典 + CrossEx）与跨模块兼容 API 互通复用（`credential-reuse.json`、`#/settings`） | [docs/global-risk.md](global-risk.md) |
 | 页面在线更新（系统更新）、`trading-platform-update.*` 单元、`update-helper.ts` | [docs/update.md](update.md) |
-| 只读 MCP 接入、只读接口令牌、增量历史与持仓风险、资金费机会、执行质量和策略诊断 | [docs/mcp.md](mcp.md) |
+| 只读 MCP 接入、执行器分钟采样 `runtime_metrics`、只读接口令牌、增量历史与持仓风险、资金费机会、执行质量和策略诊断 | [docs/mcp.md](mcp.md) |
 | AI 每日汇报（复用无头 `agy`、独立飞书日报机器人、资产净值日变动与飞书卡片） | [docs/daily-report.md](daily-report.md) |
 | 副服务器巡检（main-watch）、心跳推送、`install-watch.sh` | [docs/watch.md](watch.md) |
-| 崩溃兜底、依赖巡检与运维告警、服务器状态 `/api/host`、四进程 CPU 与 GC 历史、读索引 | [docs/observability.md](observability.md) |
+| 崩溃兜底、依赖巡检与运维告警、服务器状态 `/api/host`、四进程 CPU 与 GC 历史、后台巡检与在途任务数、读索引 | [docs/observability.md](observability.md) |
 | CrowdSec 拦截统计、只读采集单元与 `GET /api/crowdsec` | [docs/crowdsec.md](crowdsec.md) |
 | 真实账户上已核实与待实测的事项 | [docs/live-results.md](live-results.md)、[docs/plan.md](plan.md) 第 6 节 |
 | 新模块的启用与数据迁移（一律做进设置页「从工作台导入」面板及其命令行，不要求用户手改 `config.json`） | [docs/module-import.md](module-import.md) |
@@ -85,7 +85,7 @@
 | 按金额或数量阈值分档取价（报价档、深度档） | L210 |
 | 外部接口的历史读取与分页、“查无”判定 | L039 L093 L212 |
 | CrossEx 补齐后的历史配对、同腿回退与跨合约同号成交 | L212 |
-| 行情录制重启续写、来源时间与增量读取游标 | L214 |
+| 行情录制重启续写、历史分批恢复与首采、来源时间与增量读取游标 | L214 |
 | 从工作台导入、读别的进程的 SQLite、备份 | L063 |
 | root 运行的安装脚本与助手、服务可写的交接目录 | L201 |
 | 跨进程转发交易写入、更新后核对在途请求 | L204 |

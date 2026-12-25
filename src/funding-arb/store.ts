@@ -116,7 +116,7 @@ export interface FundingArbStoreOptions {
   dir?: string;
   now?: () => number;
   log?: (line: string) => void;
-  asyncHydrate?: boolean;
+  asyncHydrate?: boolean | 'cooperative';
   hydrateChunkRows?: number;
 }
 
@@ -266,6 +266,8 @@ export interface FundingArbStore {
   revision(): number;
   hasAsset(assetKey: string): boolean;
   meta(): FundingArbHistoryMeta;
+  whenHydrated(): Promise<void>;
+  requireHydrated(): void;
   recordBuckets(samples: readonly LegBucketSample[], at: number): number;
   pairBasis(long: FundingArbVenueLeg, short: FundingArbVenueLeg, window: FundingArbWindow, now: number): FundingArbBasisHistory;
   pairStability(
@@ -346,7 +348,7 @@ export function openFundingArbStore({
   hydrateChunkRows,
 }: FundingArbStoreOptions = {}): FundingArbStore {
   const dbPath = dir ? join(dir, FUNDING_ARB_DB_FILE) : null;
-  const chunkRows = Math.max(1, Math.floor(hydrateChunkRows ?? DEFAULT_HYDRATE_CHUNK_ROWS));
+  const chunkRows = Math.max(1, Math.floor(hydrateChunkRows ?? (asyncHydrate === 'cooperative' ? 2048 : DEFAULT_HYDRATE_CHUNK_ROWS)));
 
   let db: DatabaseSync | null = null;
   let tracker: ReturnType<typeof createTracker> | null = null;
@@ -372,7 +374,7 @@ export function openFundingArbStore({
   let hydrateLastAsset = '';
   let hydrateLastVenue = '';
   let hydrateLastSeries: CompactLegSeries | null = null;
-  let hydrateTimer: ReturnType<typeof setTimeout> | undefined;
+  let hydration = Promise.resolve();
 
   // 内存 7 天单腿索引：assetKey -> venue -> CompactLegSeries
   const legsByAsset = new Map<string, Map<FundingArbVenueId, CompactLegSeries>>();
@@ -398,8 +400,6 @@ export function openFundingArbStore({
 
   interface AssetWindowEntry {
     pairTable: Array<FundingArbPairStability | null | undefined>;
-    matrixBuilt: boolean;
-    matrix: AssetWindowMatrix | null;
   }
 
   interface WindowStabilityCache {
@@ -412,9 +412,10 @@ export function openFundingArbStore({
     byAsset: Map<string, AssetWindowEntry>;
     mruAssetKey: string;
     mruEntry: AssetWindowEntry | null;
+    mruMatrix: AssetWindowMatrix | null;
   }
 
-  // 窗口级每资产 12x12 直接索引表 + 预分桶位图矩阵缓存（3 槽位零 Map 哈希）
+  // 每个窗口保存各资产的双向统计结果。逐币扫描只复用当前资产的密集矩阵。
   let winCache24h: WindowStabilityCache | null = null;
   let winCache3d: WindowStabilityCache | null = null;
   let winCache7d: WindowStabilityCache | null = null;
@@ -509,10 +510,6 @@ export function openFundingArbStore({
   }
 
   function stopHydrate(): void {
-    if (hydrateTimer !== undefined) {
-      clearTimeout(hydrateTimer);
-      hydrateTimer = undefined;
-    }
     hydrating = false;
     hydrateCursor = null;
     hydrateLastAsset = '';
@@ -596,25 +593,21 @@ export function openFundingArbStore({
     }
   }
 
-  function finishHydrateSync(): void {
-    if (hydrateTimer !== undefined) {
-      clearTimeout(hydrateTimer);
-      hydrateTimer = undefined;
+  function requireHydrated(): void {
+    if (hydrating && asyncHydrate === 'cooperative') {
+      throw new ContractError(503, 'history_warming', '资金费历史正在恢复，请稍后重试');
     }
+    // 只有显式使用同步或兼容模式的独立存储调用方才会同步读完。
     while (hydrating && !closed) {
       if (!hydrateOneChunk()) break;
     }
   }
 
-  function scheduleHydrate(): void {
-    if (closed || !hydrating || hydrateTimer !== undefined) return;
-    hydrateTimer = setTimeout(() => {
-      hydrateTimer = undefined;
-      if (closed || !hydrating) return;
-      const hasMore = hydrateOneChunk();
-      if (hasMore && !closed) scheduleHydrate();
-    }, 0);
-    hydrateTimer.unref?.();
+  async function hydrateInBatches(): Promise<void> {
+    while (hydrating && !closed) {
+      await new Promise<void>(resolve => setImmediate(resolve));
+      if (!hydrating || closed || !hydrateOneChunk()) break;
+    }
   }
 
   function loadMetadataFromDb(opened: DatabaseSync): void {
@@ -789,8 +782,8 @@ export function openFundingArbStore({
           hydrateLastVenue = '';
           hydrateLastSeries = null;
           hydrating = true;
-          if (asyncHydrate) scheduleHydrate();
-          else finishHydrateSync();
+          if (asyncHydrate) hydration = hydrateInBatches();
+          else requireHydrated();
         }
       }
       return db !== null;
@@ -945,7 +938,7 @@ export function openFundingArbStore({
     currentNow: number,
   ): FundingArbPairStability | null {
     if (longVenue === shortVenue) return null;
-    if (hydrating) finishHydrateSync();
+    if (hydrating) requireHydrated();
     const vLong = venueIndexOf(longVenue);
     const vShort = venueIndexOf(shortVenue);
     if (vLong < 0 || vShort < 0) return null;
@@ -968,6 +961,7 @@ export function openFundingArbStore({
           byAsset: new Map(),
           mruAssetKey: '',
           mruEntry: null,
+          mruMatrix: null,
         };
         if (window === '7d') winCache7d = winCache;
         else if (window === '3d') winCache3d = winCache;
@@ -986,37 +980,23 @@ export function openFundingArbStore({
       if (!entry) {
         entry = {
           pairTable: new Array(FUNDING_ARB_VENUE_COUNT * FUNDING_ARB_VENUE_COUNT),
-          matrixBuilt: false,
-          matrix: null,
         };
         winCache.byAsset.set(assetKey, entry);
       }
       winCache.mruAssetKey = assetKey;
       winCache.mruEntry = entry;
+      winCache.mruMatrix = null;
     }
 
     const directSlot = vLong * FUNDING_ARB_VENUE_COUNT + vShort;
     const cached = entry.pairTable[directSlot];
     if (cached !== undefined) return cached;
 
-    if (!entry.matrixBuilt) {
-      entry.matrixBuilt = true;
-      entry.matrix = buildAssetWindowMatrix(
-        assetKey,
-        winCache.cutoff,
-        refBucketAt,
-        winCache.gridLen,
-        winCache.wordCount,
-      );
-      if (!entry.matrix) {
-        entry.pairTable.fill(null);
-        return null;
-      }
-    }
-
-    const matrix = entry.matrix;
+    const matrix = winCache.mruMatrix ??= buildAssetWindowMatrix(
+      assetKey, winCache.cutoff, refBucketAt, winCache.gridLen, winCache.wordCount,
+    );
     if (!matrix) {
-      entry.pairTable[directSlot] = null;
+      entry.pairTable.fill(null);
       return null;
     }
 
@@ -1070,8 +1050,10 @@ export function openFundingArbStore({
     isAvailable: () => !closed && (dbPath === null ? true : !openFailed),
     storageError: () => dbError,
     revision: () => cacheVersion + trackVersion,
+    whenHydrated: () => hydration,
+    requireHydrated,
     hasAsset(assetKey: string): boolean {
-      if (hydrating) finishHydrateSync();
+      if (hydrating) requireHydrated();
       return legsByAsset.has(assetKey);
     },
 
@@ -1094,7 +1076,7 @@ export function openFundingArbStore({
       // L214 严格单调守卫：绝不覆写启动前已落盘的最大桶，也不向过去倒灌。
       if (bootMaxBucketAt !== null && bucketAt < bootMaxBucketAt) return 0;
       if (runMaxBucketAt !== null && bucketAt < runMaxBucketAt) return 0;
-      if (hydrating) finishHydrateSync();
+      if (hydrating) requireHydrated();
 
       const seen = new Set<string>();
       const pending: LegBucketSample[] = [];
@@ -1213,7 +1195,7 @@ export function openFundingArbStore({
       }
       if (!long.quoteCurrency || long.quoteCurrency !== short.quoteCurrency) return unavailable('双腿计价币不同或缺失');
       if (long.scaled || short.scaled) return unavailable('合约倍率未对齐');
-      if (hydrating) finishHydrateSync();
+      if (hydrating) requireHydrated();
       // activeSeries 排除同桶已换约的旧腿，changeContract 只保留连续同身份的落盘桶。
       const a = activeSeries(long.assetKey, long.venue);
       const b = activeSeries(short.assetKey, short.venue);
@@ -1272,7 +1254,7 @@ export function openFundingArbStore({
       currentNow: number,
     ): { points: FundingArbHistoryPoint[]; stability: FundingArbPairStability | null } {
       if (longVenue === shortVenue) return { points: [], stability: null };
-      if (hydrating) finishHydrateSync();
+      if (hydrating) requireHydrated();
       const sLong = activeSeries(assetKey, longVenue);
       const sShort = activeSeries(assetKey, shortVenue);
       if (!sLong || !sShort || sLong.length === 0 || sShort.length === 0) return { points: [], stability: null };

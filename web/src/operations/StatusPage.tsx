@@ -15,7 +15,7 @@ const duration = (ms: number): string => {
   return minutes < 60 ? `${minutes} 分钟` : minutes < 2880 ? `${Math.floor(minutes / 60)} 小时 ${minutes % 60} 分钟` : `${Math.floor(minutes / 1440)} 天 ${Math.floor(minutes % 1440 / 60)} 小时`;
 };
 
-function Health({ health }: { health: ServiceStatus['health'] }) {
+function Health({ health, inFlightJobs }: Pick<ServiceStatus, 'health' | 'inFlightJobs'>) {
   const { writes } = health;
   const buckets = writes.waitBuckets.map((count, index) => `${index < writes.waitBucketsMs.length ? `<${writes.waitBucketsMs[index]}ms` : `≥${writes.waitBucketsMs.at(-1)}ms`} ${count}`).join(' · ');
   return <div className="panel-body">
@@ -29,9 +29,11 @@ function Health({ health }: { health: ServiceStatus['health'] }) {
       </dl>
     </details>
     {health.loops.length ? <div className="table-wrap"><table className="data">
-      <thead><tr><th>任务</th><th>最近成功</th><th>连续失败</th><th>最近错误</th></tr></thead>
+      <thead><tr><th>任务</th><th>最近循环成功</th><th>连续失败</th><th>最近错误</th></tr></thead>
       <tbody>{health.loops.map(loop => <tr key={loop.name}>
-        <td>{loop.name}</td><td>{loop.lastOkAt ? `${stamp(loop.lastOkAt)}（${ago(loop.lastOkAt, health.now)}）` : <span className="muted">尚未成功</span>}</td>
+        <td>{loop.name}{loop.name === '两腿任务循环' && <>
+          <br /><span className="muted">{inFlightJobs == null ? '在途任务数未知' : `在途任务 ${inFlightJobs} 个`}</span>
+        </>}</td><td>{loop.lastOkAt ? `${stamp(loop.lastOkAt)}（${ago(loop.lastOkAt, health.now)}）` : <span className="muted">尚未成功</span>}</td>
         <td className={loop.failures ? 'err num' : 'num'}>{loop.failures}</td>
         <td>{loop.lastError ? <><span className={loop.failures ? 'err' : 'muted'}>{loop.lastError}</span><br /><span className="muted">{stamp(loop.lastErrorAt)}</span></> : '—'}</td>
       </tr>)}</tbody>
@@ -146,7 +148,7 @@ export function StatusPage({ onExpired }: { onExpired: () => void }) {
             <h2><Activity size={17} />后台循环</h2>
             <span className={failedLoops ? 'err' : 'status-line'}>{failedLoops ? failedLoops + ' 项连续失败' : '服务健康检查'}　{clock(now)}</span>
           </div>
-          <Health health={data.health} />
+          <Health health={data.health} inFlightJobs={data.inFlightJobs} />
         </section>
       </div>
       <div className="status-feed">

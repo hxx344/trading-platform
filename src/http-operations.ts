@@ -33,6 +33,7 @@ export interface OperationsViews {
   logsQuery?(params: LogsQueryViewParams, signal: AbortSignal): unknown | Promise<unknown>;
   /** Persistent time-series metrics & trend warnings (src/service/metrics-history.ts); page sessions only. */
   metricsHistory?(range: '1h' | '6h' | '24h' | '7d'): unknown;
+  runtimeMetrics?(before: number | null): unknown;
   summary?: { setInterval(minutes: number): unknown; sendNow(): unknown };
   feishuAlerts?: {
     view(): unknown;
@@ -296,6 +297,15 @@ export function operationsHttp(views: OperationsViews | undefined): ModuleHttp {
       { method: 'GET', path: '/api/logs/problems', timeoutMs: 8_000, handle: logs('problems') },
       { method: 'GET', path: '/api/logs/control', handle: controlLogs },
       { method: 'GET', path: '/api/metrics/history', handle: metricsHistory },
+      { method: 'GET', path: '/api/metrics/runtime', handle({ url }) {
+        if (!views?.runtimeMetrics) return missing('本服务没有执行器运行采样');
+        const params = url.searchParams, before = params.get('before');
+        if (params.size !== (before === null ? 0 : 1)
+          || (before !== null && (!/^[1-9]\d{0,15}$/.test(before) || !Number.isSafeInteger(Number(before))))) {
+          return bad('invalid_cursor', '仅支持 before 毫秒时间戳');
+        }
+        return ok(views.runtimeMetrics(before === null ? null : Number(before)));
+      } },
       { method: 'GET', path: '/api/crowdsec', async handle({ access }) {
         if (!views?.crowdsec) return missing('本服务没有拦截统计');
         const view = await views.crowdsec();

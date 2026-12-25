@@ -10,6 +10,18 @@ import { createSnapshot, SNAPSHOT_GROUP_IDS } from '../tools/mcp/snapshot.ts';
 import { requestBudget } from '../tools/mcp/budget.ts';
 
 const cfg = { base: new URL('https://mock.invalid'), token: 'test' };
+
+test('runtime_metrics 只向 system 请求隔离指标，游标严格向前', async () => {
+  const paths: string[] = [];
+  const get = async (path: string) => { paths.push(path); return { stale: true, points: [], nextBefore: null }; };
+  assert.equal((await call(get, 'runtime_metrics', {}, async () => ['public', 'portfolio'])).error, true);
+  for (const args of [{ before: 0 }, { before: 1.5 }, { before: '1&x=2' }, { range: '1h' }]) {
+    assert.equal((await call(get, 'runtime_metrics', args)).error, true);
+  }
+  assert.ok((await call(get, 'runtime_metrics', {}, async () => ['system'])).data.stale);
+  assert.ok(!(await call(get, 'runtime_metrics', { before: 123 })).error);
+  assert.deepEqual(paths, ['/api/metrics/runtime', '/api/metrics/runtime?before=123']);
+});
 async function call(get: Get, name: string, args: object, scopes?: () => Promise<readonly Scope[] | null>) {
   const res = await handle({ id: 1, method: 'tools/call', params: { name, arguments: args } }, get, scopes);
   const result = res?.result as { isError?: boolean; content: { text: string }[] };

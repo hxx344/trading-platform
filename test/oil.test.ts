@@ -299,7 +299,9 @@ test('服务进程：配置 oil 时启动检查失败则拒绝启动并释放账
       assert.equal((await get('/api/oil/pnl?range=2d')).status, 400);
       assert.equal((await get('/api/oil/pnl?range=toString')).status, 400);
       assert.equal((await get('/api/oil/pnl?page=-1')).status, 400);
-      const health = (await get('/api/status')).body.health as { loops: { name: string }[] };
+      const status = (await get('/api/status')).body;
+      assert.equal(status.inFlightJobs, 0, '空闲巡检不是在途任务');
+      const health = status.health as { loops: { name: string }[] };
       assert.ok(health.loops.some(loop => loop.name === '两腿任务循环'), JSON.stringify(health.loops));
       assert.ok(!health.loops.some(loop => loop.name === '历史清理'), '两腿任务循环自带历史清理');
       // A second process on the same account is refused at the lock.

@@ -183,9 +183,16 @@ export function runExecutor({ executor, store, dir, port, socketPath, executionB
     };
   };
   onStatusSource?.(status);
+  // 只在页面读取状态时统计未终结的任务，空轮巡检不会创建或累计任务。
+  const inFlightJobs = (): number | null => {
+    try {
+      const row = store.db.prepare('SELECT COUNT(*) AS n FROM jobs INDEXED BY jobs_unfinished WHERE final = 0').get();
+      return typeof row?.n === 'number' ? row.n : null;
+    } catch { return null; }
+  };
   const ready = (): boolean => notReady() === null;
   const server = createExecutorServer({ executor, accessToken, log, ready, moduleHttp, tradeRequests, shell, ...(listen ? { host: listen.urlHost } : {}), ...(password ? { password } : {}),
-    ...(socketPath !== undefined ? { browserPort: port, executionBuild, configBuild } : { page: page || undefined, app }), ...(sessions ? { sessions } : {}), ...(imports ? { imports } : {}), ...(readTokens ? { readTokens } : {}), ...(security ? { security } : {}), views: { ...views, status } });
+    ...(socketPath !== undefined ? { browserPort: port, executionBuild, configBuild } : { page: page || undefined, app }), ...(sessions ? { sessions } : {}), ...(imports ? { imports } : {}), ...(readTokens ? { readTokens } : {}), ...(security ? { security } : {}), views: { ...views, status, ...(passes.includes('jobs') ? { inFlightJobs } : {}) } });
   const publishAccess = (bound: number) => {
     try { process.stdout.write(`${startedMessage}，登录链接已写入 ${writeAccessUrl(dir, bound, accessToken, listen?.urlHost)}\n`); }
     catch (error) { log(`写入登录链接失败：${message(error)}`); process.exitCode = 1; void shutdown('listen-failed', message(error)); }

@@ -177,6 +177,11 @@ async function serveSplitControl(t, traceId) {
     executionBuild: 'development',
     views: {
       ...home,
+      status: () => {
+        const status = home.status();
+        return { ...status, health: { ...status.health, loops: status.health.loops.map(loop => ({ ...loop, name: '两腿任务循环' })) } };
+      },
+      inFlightJobs: () => 0,
       host: async () => host,
       metricsHistory: range => buildMetricsView(range),
       logs: (filter, before, limit) => serviceLog.page({ filter, before, limit }),
@@ -249,6 +254,8 @@ for (const size of [viewport, mobile]) {
     await page.goto(site.origin + '/#/status');
     const trend = page.locator('[data-metrics-trend]');
     await trend.locator('[data-metrics-alerts]').waitFor();
+    await page.getByText('在途任务 0 个', { exact: true }).waitFor();
+    await page.getByRole('columnheader', { name: '最近循环成功' }).waitFor();
     assert.equal(await trend.locator('[data-metrics-chart]').count(), 6);
     const cpu = trend.locator('[data-metrics-chart="cpu"]'), gc = trend.locator('[data-metrics-chart="gc"]');
     assert.equal(await cpu.locator('path.metrics-line').count(), 4);

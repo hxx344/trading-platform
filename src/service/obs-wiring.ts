@@ -1,4 +1,5 @@
 import { createRuntimeCounters } from '../core/runtime-metrics.ts';
+import { createRuntimeSamples, type RuntimeCacheUsage } from './runtime-samples.ts';
 // Minimal wiring module for observability Wave 2:
 // 1. 60s persistent time-series metrics (metrics-history.sqlite) + REST 429/403 log telemetry + trend warnings
 // 2. Cross-service log aggregation (executor + market + dex + control + mev-worker) + trace correlation + CSV/JSON export
@@ -35,6 +36,7 @@ const INITIAL_METRICS_WARMUP_MS = 2_000;
 export interface ObservabilityWiringOptions {
   dataDir: string;
   readHost: () => Promise<HostStatus>;
+  readCacheUsage?: () => RuntimeCacheUsage;
   health: Pick<HealthWatch, 'view'> & Partial<Pick<HealthWatch, 'counters' | 'observeControl'>>;
   perpetual?: () => PerpetualStatusView | null;
   serviceLog?: ServiceLog | null;
@@ -62,6 +64,7 @@ export interface ObservabilityLogQueryParams {
 export function createObservabilityWiring({
   dataDir,
   readHost,
+  readCacheUsage,
   health,
   perpetual,
   serviceLog = null,
@@ -95,7 +98,8 @@ export function createObservabilityWiring({
   }
 
   const runtime = metricsHistory ? createRuntimeCounters() : null;
-  const sampler = metricsHistory
+  const samples = createRuntimeSamples(now);
+  const collector = metricsHistory
     ? createMetricsSampler(metricsHistory, {
         dataDir,
         readHost,
@@ -111,6 +115,14 @@ export function createObservabilityWiring({
         now,
       })
     : null;
+
+  const sampler = collector ? {
+    async sampleOnce() {
+      const sample = await collector.sampleOnce();
+      try { samples.append(sample, readCacheUsage?.()); } catch { /* Missing diagnostics never stop collection. */ }
+      return sample;
+    },
+  } : null;
 
   const remotes: Partial<Record<Exclude<LogSource, 'executor'>, RemoteLogReader>> = {};
   if (marketSocketPath) {
@@ -188,6 +200,7 @@ export function createObservabilityWiring({
   return {
     observeControl: health.observeControl,
     metricsHistory: metricsHistoryView,
+    runtimeMetrics: samples.page,
     ...(logAggregator ? { logsQuery: logsQueryView } : {}),
     restTracker,
     sampler,

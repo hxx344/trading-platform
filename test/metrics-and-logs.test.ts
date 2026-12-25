@@ -45,6 +45,7 @@ import {
   scanSqliteFootprint,
   type MetricsPoint,
 } from '../src/service/metrics-history.ts';
+import { createRuntimeSamples } from '../src/service/runtime-samples.ts';
 import { createObservabilityWiring } from '../src/service/obs-wiring.ts';
 import { createServiceLog } from '../src/service/service-log.ts';
 import { buildChartGeometry, formatSignedMib, memorySeries, metricsHistoryPath, runtimeSeries } from '../web/src/operations/metrics-trend-model.ts';
@@ -211,6 +212,49 @@ test('时序指标：采样落盘、SQLite PRAGMA 护栏、7 天裁剪与降采�
     history.close();
     rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test('事件循环告警说明实际命中次数，区分中位数触发、等于阈值和缺样', () => {
+  const alert = (...values: (number | null)[]) => computeMetricsAlerts(
+    healthyPoints().slice(0, values.length).map((p, i) => ({ ...p, execLoopP99Ms: values[i]! })),
+  ).find(a => a.id === 'loop-executor');
+  const spike = alert(51.4, 59, 52.8, 337.9, 210);
+  assert.equal(spike?.severity, 'critical');
+  assert.equal(spike?.value, 59);
+  assert.equal(spike?.detail, '近 5 分钟 5 次有效采样中，2 次达到 120 ms，中位数 59.0 ms');
+  assert.doesNotMatch(spike!.title, /持续/);
+  assert.match(alert(null, 100, 140)?.detail ?? '', /2 次有效采样中，中位数 120.0 ms 达到 120 ms 阈值/);
+  assert.match(alert(50, 50, 50, null)?.detail ?? '', /3 次达到 50 ms/);
+  assert.match(alert(40, 60, 40, 60)?.detail ?? '', /中位数 50.0 ms 达到 50 ms/);
+  assert.equal(alert(null, null, null), undefined);
+  assert.equal(alert(10, 10, 10, 130, 10), undefined);
+});
+
+test('MCP 运行采样有限容量，按时间向前翻页，同毫秒替换，时钟回拨与过期明确标记', () => {
+  let now = START;
+  const samples = createRuntimeSamples(() => now);
+  assert.equal(samples.page(null).stale, true);
+  const sample = { ...healthyPoints()[0]!, rest429Delta: 0, rest403Delta: 0, restErrorDelta: 0,
+    wsReconnectDelta: 0, wsReconnectTotal: 0, sqliteTop: [{ name: 'sensitive.sqlite', bytes: 123 }] };
+  for (let i = 0; i <= 1440; i++) samples.append({ ...sample, ts: now = START + i * 60_000 });
+  samples.append({ ...sample, ts: now, execLoopP99Ms: 100 }, {
+    radar: { symbols: 4, points: 10, bytes: 1024 }, funding: { hydrating: true, series: 28 },
+  });
+  const page = samples.page(null);
+  assert.equal(page.stale, false);
+  assert.equal(page.points.length, 90);
+  const last = page.points.at(-1)!;
+  assert.deepEqual([last.radarSymbols, last.radarPoints, last.radarArrayBytes, last.fundingHydrating, last.fundingSeries, last.p99Ms],
+    [4, 10, 1024, 1, 28, 100]);
+  assert.doesNotMatch(JSON.stringify(page), /sqlite|sensitive/i);
+  assert.equal(samples.page(page.nextBefore).points.at(-1)!.ts, page.nextBefore! - 60_000);
+  assert.equal(samples.page(START + 60_000).points.length, 0);
+  now += 121_000;
+  assert.equal(samples.page(null).stale, true);
+  now = START;
+  assert.equal(samples.page(null).stale, true);
+  samples.append({ ...sample, ts: now });
+  assert.deepEqual(samples.page(null).points.map(p => p.ts), [START]);
 });
 
 function healthyPoints(): MetricsPoint[] {
@@ -736,6 +780,7 @@ test('HTTP 接口与权限隔离：/api/metrics/history 与扩展 /api/logs 对�
     readTokens: tokens,
     views: {
       metricsHistory: obs.metricsHistory,
+      runtimeMetrics: obs.runtimeMetrics,
       logs: (filter, before, limit) => serviceLog.page({ filter, before, limit }),
       logsQuery: obs.logsQuery,
     },
@@ -751,6 +796,22 @@ test('HTTP 接口与权限隔离：/api/metrics/history 与扩展 /api/logs 对�
       assert.equal((await fetch(base + p)).status, 401, p);
     }
 
+    const readRuntime = (token: string, query = '') => fetch(base + '/api/metrics/runtime' + query, { headers: { authorization: 'Bearer ' + token } });
+    assert.equal((await fetch(base + '/api/metrics/runtime')).status, 401);
+    const sys = tokens.generate({ name: '运行采样', scopes: ['system'] }).token;
+    const other = tokens.generate({ name: '无系统', scopes: ['public', 'portfolio'] }).token;
+    assert.equal((await readRuntime(other)).status, 403);
+    for (const invalid of ['?before=0', '?before=-1', '?before=1&before=2', '?before=1.5', '?before=9007199254740992', '?q=raw']) {
+      assert.ok([400, 403].includes((await readRuntime(sys, invalid)).status));
+    }
+    const response = await readRuntime(sys);
+    assert.equal(response.status, 200);
+    const page = await response.json() as ReturnType<typeof obs.runtimeMetrics>;
+    assert.equal(page.points.length, 1);
+    assert.equal(page.points[0]?.p99Ms, 16.5);
+    assert.ok(page.points[0]!.heapTotalBytes >= page.points[0]!.heapUsedBytes);
+    assert.doesNotMatch(JSON.stringify(page), /sqlite|trace|byvenue|token|account|hostName|instance|lastError/i);
+    assert.equal((await readRuntime(sys, '?before=' + START).then(r => r.json()) as typeof page).points.length, 0);
     // 2. 只读令牌：/api/metrics/history、/api/logs/control 与扩展日志查询参数一律 403
     assert.equal(readTokenAllows(new URL('http://localhost/api/metrics/history')), false);
     assert.equal(readTokenAllows(new URL('http://localhost/api/logs/control')), false);

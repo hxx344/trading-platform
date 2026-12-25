@@ -125,7 +125,7 @@ type HlFill = { row: Record<string, unknown>; tid: string | null; size: bigint; 
 // 仅在原单身份已核对后汇总。无 tid 的成交不能与其他页相加，保留可证实的最大单页下界。
 function fillTotals(matched: HlFill[]) {
   const trades = new Map<string, HlFill>();
-  const candidates = new Map<string, Set<string>>();
+  const candidates = new Set<string>();
   const idsByPage = new Map<number, Set<string>>();
   const anonymous = new Map<number, Map<string, HlFill>>();
   const fingerprint = (fill: HlFill) => `${fill.size}|${fill.price}`;
@@ -136,9 +136,7 @@ function fillTotals(matched: HlFill[]) {
       ids.add(fill.tid);
       idsByPage.set(fill.page, ids);
       // 同号异量可能另有缺号的副本。任一候选与无号行相符，都不能把后者再算一次。
-      const variants = candidates.get(fill.tid) ?? new Set<string>();
-      variants.add(fingerprint(fill));
-      candidates.set(fill.tid, variants);
+      candidates.add(fingerprint(fill));
       const previous = trades.get(fill.tid);
       // 同号异量只能保留较小下界。分页层已标记证据冲突，禁止据此终结。
       if (!previous || fill.size < previous.size) trades.set(fill.tid, fill);
@@ -160,11 +158,12 @@ function fillTotals(matched: HlFill[]) {
   };
   let total = sum(trades.values());
   for (const [page, unnumbered] of anonymous) {
-    const numbered: HlFill[] = [];
-    for (const id of idsByPage.get(page) ?? []) {
-      numbered.push(trades.get(id)!);
-      for (const key of candidates.get(id)!) if (unnumbered.delete(key)) ambiguous = true;
+    // 缺号副本可能落在任何子窗。先排除所有已见编号的候选，再核算这一页独立可证的下界。
+    for (const key of unnumbered.keys()) if (candidates.has(key)) {
+      unnumbered.delete(key);
+      ambiguous = true;
     }
+    const numbered = Array.from(idsByPage.get(page) ?? [], id => trades.get(id)!);
     const single = sum([...numbered, ...unnumbered.values()]);
     if (single.qty > total.qty) total = single;
   }
@@ -429,15 +428,17 @@ export function createHlXyzClient(options: HlXyzClientOptions = {}): HlXyzClient
     endTime: number,
     signal: AbortSignal,
   ): Promise<{ complete: boolean; fills: HlFill[] }> {
-    const queue: Array<[number, number]> = [[startTime, Math.max(startTime, endTime)]];
+    // 只有当前满页自己的后代短页才能证实它未截漏，不能借用兄弟窗的回报。
+    type Window = [number, number, Set<string>[]];
+    const queue: Window[] = [[startTime, Math.max(startTime, endTime), []]];
     const seen = new Map<string, string>();
-    const unconfirmed = new Set<string>();
+    const unconfirmed: Set<string>[] = [];
     const fills: HlFill[] = [];
     let requests = 0;
     let complete = true;
 
     while (queue.length > 0) {
-      const [s, e] = queue.shift()!;
+      const [s, e, ancestors] = queue.shift()!;
       if (requests >= HL_FILLS_MAX_REQUESTS) {
         complete = false;
         break;
@@ -454,6 +455,7 @@ export function createHlXyzClient(options: HlXyzClientOptions = {}): HlXyzClient
       }
       // 先读满页再拆窗。子窗可能漏掉父页可见的记录，不能用它的空结果覆盖原证据。
       const full = raw.length >= HL_FILLS_PAGE_LIMIT;
+      const pending = new Set<string>();
       for (const item of raw) {
         if (!item || typeof item !== 'object' || Array.isArray(item)) { complete = false; continue; }
         const row = item as Record<string, unknown>;
@@ -471,8 +473,8 @@ export function createHlXyzClient(options: HlXyzClientOptions = {}): HlXyzClient
         if (tid) {
           const key = JSON.stringify([oid, cloid, row.coin, String(size), String(price), row.time, row.hash, row.side]);
           const previous = seen.get(tid);
-          if (full) unconfirmed.add(tid);
-          else unconfirmed.delete(tid);
+          if (full) pending.add(tid);
+          else for (const ancestor of ancestors) ancestor.delete(tid);
           // 保留每一页出现过的编号，跨页只在核对归属后汇总去重。
           if (previous === undefined) seen.set(tid, key);
           else if (previous !== key) complete = false;
@@ -482,14 +484,16 @@ export function createHlXyzClient(options: HlXyzClientOptions = {}): HlXyzClient
       if (full) {
         if (e > s && requests + queue.length + 2 <= HL_FILLS_MAX_REQUESTS) {
           const mid = Math.floor((s + e) / 2);
-          queue.push([s, mid], [mid + 1, e]);
+          unconfirmed.push(pending);
+          const parents = [...ancestors, pending];
+          queue.push([s, mid, parents], [mid + 1, e, parents]);
           continue;
         }
         complete = false;
       }
     }
 
-    return { complete: complete && !unconfirmed.size, fills };
+    return { complete: complete && unconfirmed.every(ids => !ids.size), fills };
   }
 
   async function reconcileOrder(params: {

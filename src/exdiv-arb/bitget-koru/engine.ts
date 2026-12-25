@@ -2186,7 +2186,14 @@ export function createBitgetKoruEngine(options: BitgetKoruEngineOptions): Bitget
     if (!allowResidual && !computeAggregateState().exposure.balanced) blockers.push('存在未配平持仓，请先修复残腿');
   }
 
-  type PairedBudget = { plan: readonly BitgetKoruPreviewLeg[]; initial: Map<string, RemoteAccountCache> };
+  type PairedBudget = {
+    plan: readonly BitgetKoruPreviewLeg[];
+    accounts: Map<string, {
+      initial: RemoteAccountCache;
+      ceiling: number;
+      costPerShare: Map<BitgetKoruSymbol, number>;
+    }>;
+  };
 
   function projectAdditions(legs: BitgetKoruPreviewLeg[], blockers: string[], warnings: string[], pairedRun?: PairedBudget): BitgetKoruStateView['risk'] {
     const cfg = store.getConfig();
@@ -2223,6 +2230,14 @@ export function createBitgetKoruEngine(options: BitgetKoruEngineOptions): Bitget
         }
         qty[sym] = add(pairedRun ? add(owned, peer) : decMax(owned, same), ...opposite.map(p => p.qty));
       }
+      const account = pairedRun?.accounts.get(rec.accountId);
+      const fee = (leg: BitgetKoruPreviewLeg) => {
+        if (!leg.budgetPrice) return Math.max(0, leg.estimatedFeeUsd);
+        const bps = leg.orderType === 'market'
+          ? leg.venue === 'bitget' ? cfg.fees.bitgetTakerBps : cfg.fees.binanceTakerBps
+          : leg.venue === 'bitget' ? cfg.fees.bitgetMakerBps : cfg.fees.binanceMakerBps;
+        return Math.max(0, Number(mul(leg.shares, budgetOf(leg))) * bps / 10_000);
+      };
       const checkBudget = (snapshot: RemoteAccountCache | undefined, cumulative: boolean) => {
         const base = { ...qty }, pending = [...additions];
         if (pairedRun && additions.length && snapshot?.ownedBeforeRead) {
@@ -2238,21 +2253,39 @@ export function createBitgetKoruEngine(options: BitgetKoruEngineOptions): Bitget
         }
         const delta = marginDelta(marketState, rec.venue, base, pending, rec.uta ? cache?.utaLeverage ?? {} : undefined,
           classicLimitsFor(rec));
-        const fees = pending.reduce((n, leg) => {
-          if (!leg.budgetPrice) return n + Math.max(0, leg.estimatedFeeUsd);
-          const bps = leg.orderType === 'market'
-            ? leg.venue === 'bitget' ? cfg.fees.bitgetTakerBps : cfg.fees.binanceTakerBps
-            : leg.venue === 'bitget' ? cfg.fees.bitgetMakerBps : cfg.fees.binanceMakerBps;
-          return n + Math.max(0, Number(mul(leg.shares, budgetOf(leg))) * bps / 10_000);
-        }, 0);
-        if (pending.length && (!snapshot?.balance || snapshot.balance.availableUsd < delta.im + fees)) {
+        const fees = pending.reduce((n, leg) => n + fee(leg), 0);
+        let available = snapshot?.balance?.availableUsd ?? -Infinity;
+        if (account && pairedRun && !cumulative && pending.length) {
+          // 将每次可用额都换算到本任务起点。只加回读前已入账的占用，读中成交和在途余量仍在 pending。
+          // 总额只降不升，已用成本按每个标的已授权的保守单价计，杠杆改善也不据此释放旧占用。
+          const before = snapshot?.ownedBeforeRead, start = account.initial.ownedBeforeRead;
+          if (!before || !start) throw new Error('缺少经典账户额度对应的归属记录');
+          let spent = 0;
+          for (const leg of pairedRun.plan) {
+            if (leg.accountId !== rec.accountId || leg.reduceOnly) continue;
+            const sym = leg.symbol;
+            const booked = sub(before[sym], start[sym]);
+            if (cmp(booked, '0') < 0) throw new Error('本任务增仓归属回退，请核对原单');
+            if (isZero(booked) && !pending.some(l => l.symbol === sym)) continue;
+            const leverage = cache?.classicLimits?.[sym]?.leverage;
+            const px = referencePriceOfLeg(findLegQuote(marketState, rec.venue, sym));
+            if (!leverage || !px) throw new Error('经典账户累计增仓成本无法核实');
+            const unit = Math.max(px, Number(budgetOf(leg))) / leverage + fee(leg) / Number(leg.shares);
+            const price = Math.max(account.costPerShare.get(sym) ?? 0, unit);
+            account.costPerShare.set(sym, price);
+            spent += Number(booked) * price;
+          }
+          account.ceiling = Math.min(account.ceiling, available + spent);
+          available = Math.min(available, account.ceiling - spent);
+        }
+        if (pending.length && !(available >= delta.im + fees)) {
           blockers.push(`${rec.accountId} ${cumulative ? '任务起始' : ''}可用保证金不足，新增 IM 约 $${delta.im.toFixed(2)}`);
         }
         return delta;
       };
       // 最新余额覆盖本次读取后新增及在途量。实仓和余额可能不同步，另按首轮余额约束本任务累计成本。
       const delta = checkBudget(cache, false);
-      const initial = pairedRun?.initial.get(rec.accountId);
+      const initial = account?.initial;
       if (initial && initial !== cache && additions.length) checkBudget(initial, true);
       for (const sym of ALL_SYMBOLS) {
         if (!additions.some(l => l.symbol === sym)) continue;
@@ -3375,12 +3408,12 @@ export function createBitgetKoruEngine(options: BitgetKoruEngineOptions): Bitget
           try {
             await refresh(preview.legs, signal);
             // 用刚核实的账户杠杆和分档重新检查整组，不能先让单个资金需求较小的组通过。
-            const budget: PairedBudget = { plan: preview.legs, initial: new Map() };
+            const budget: PairedBudget = { plan: preview.legs, accounts: new Map() };
             if (!preview.l084Exempt) {
               for (const rec of targetRecs.filter(needsClassicLimits)) {
                 const first = remoteCache.get(cacheKey(rec.venue, rec.uid));
                 if (!first?.balance || !first.ownedBeforeRead) throw new Error('无法确认经典账户起始额度');
-                budget.initial.set(rec.accountId, first);
+                budget.accounts.set(rec.accountId, { initial: first, ceiling: first.balance.availableUsd, costPerShare: new Map() });
               }
               const blockers: string[] = [];
               projectAdditions(preview.legs, blockers, [], budget);

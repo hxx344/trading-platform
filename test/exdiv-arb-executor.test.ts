@@ -558,6 +558,9 @@ test('#280 Hyperliquid 满页先采证，父子窗只计一次，坏页、缺号
       [[[fill, larger, { ...anonymous, sz: '6' }]], '3.5'],
       [[[larger, { ...anonymous, sz: '6' }, fill]], '3.5'],
       [[full(larger), [fill, { ...anonymous, sz: '6' }], []], '3.5'],
+      [[full(fill, larger), [{ ...anonymous, sz: '6' }], []], '3.5'],
+      [[full(fill), [larger], [{ ...anonymous, sz: '6' }]], '3.5'],
+      [[full(fill), [{ ...anonymous, sz: '6' }], [larger]], '3.5'],
     ] as [unknown[], string][]) {
       const result = await check(pages, known);
       assert.deepEqual([result.outcome, result.notFound, result.filledQty, result.remoteOrderId],
@@ -565,6 +568,12 @@ test('#280 Hyperliquid 满页先采证，父子窗只计一次，坏页、缺号
     }
   }
   const rows = full(fill);
+  const distinct = await check([[fill, { ...fill, tid: 20 }]]);
+  assert.deepEqual([distinct.outcome, distinct.filledQty], ['uncertain', '7']);
+  const missing = await check([rows, rows, [fill], rows.slice(1), []], true);
+  assert.deepEqual([missing.outcome, missing.filledQty, missing.notFound], ['uncertain', '3.5', undefined]);
+  const nested = await check([rows, rows, [], rows.slice(0, 1000), rows.slice(1000)], true);
+  assert.deepEqual([nested.outcome, nested.filledQty], ['partial', '3.5']);
   const repeated = await check([rows, rows.slice(0, 1000), [{ ...fill, oid: '777', sz: '3.50' }, ...rows.slice(1000)]], true);
   assert.deepEqual([repeated.outcome, repeated.filledQty], ['partial', '3.5']);
 });

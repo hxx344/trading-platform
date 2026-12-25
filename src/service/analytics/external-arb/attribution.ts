@@ -11,11 +11,14 @@ import {
 } from '../types.ts';
 import { addressHash, type ExternalArbStore } from './store.ts';
 import { RH_HISTORY, rhStreamKey } from './rh-history.ts';
+import { isCalibrationStreamKey } from './schedule.ts';
 import { SYMBOL_TARGETS } from './binance-sync.ts';
 import { isMorphoNonDebtCall, TokenAmount } from './ethereum-sync.ts';
-import { formatBridgeQty } from './types.ts';
+import { formatBridgeQty, maskEvmAddress } from './types.ts';
 import type {
+  CalibrationCompleteness,
   DiscoveredSourceView,
+  ExternalArbCalibrationSummary,
   ExternalArbDedupKeys,
   ExternalArbOverviewBadge,
   ExternalArbRange,
@@ -25,10 +28,13 @@ import type {
   ExternalArbStrategySummary,
   ExternalArbSyncState,
   ExternalArbVenueBreakdown,
+  HyperliquidWalletCalibrationView,
+  LighterWalletCalibrationView,
   OnchainProtocol,
   OnchainProtocolBreakdown,
   OnchainTxRow,
   SyncCursorRecord,
+  VariationalSettlementPoolView,
   VenueFillRow,
   VenueFundingRow,
   WatchWalletView,
@@ -56,7 +62,30 @@ const VENUE_LABELS: Record<string, string> = {
   lighter: 'Lighter 主网',
   'rh-lighter': 'Lighter RH',
   ethereum: '以太坊主网',
+  variational: 'Variational (Arbitrum)',
 };
+
+const EMPTY_CALIBRATION: ExternalArbCalibrationSummary = {
+  hyperliquid: [],
+  lighter: [],
+  variationalPools: [],
+  hasIncompleteTrees: false,
+  hasMartingaleCritical: false,
+  hasMartingaleWatch: false,
+  hasSpotPerpIllusion: false,
+  hasSubaccountConcealment: false,
+};
+
+function fmtSignedUsdInline(val: number | null): string {
+  if (val === null || !Number.isFinite(val)) return '—';
+  const sign = val > 0 ? '+' : val < 0 ? '-' : '';
+  return `${sign}$${Math.abs(val).toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
+}
+
+function fmtMultipleInline(val: number | null): string {
+  if (val === null || !Number.isFinite(val)) return '—';
+  return `${val.toFixed(2)}x`;
+}
 
 function readOnchainDeltas(tx: OnchainTxRow) {
   let susdat = 0;
@@ -1147,6 +1176,7 @@ export function buildExternalArbReport(input: BuildExternalArbReportInput): {
       excludedAutomatedWalletCount,
       warnings: [errMsg],
       warningsByStrategy: { 'ant-arb': [errMsg], 'apyx-onchain-arb': [errMsg] },
+      calibration: EMPTY_CALIBRATION,
       antArb: { summary: emptySummary, venues: [], snapshots: [] },
       apyxOnchainArb: {
         summary: emptySummary,
@@ -1229,7 +1259,7 @@ export function buildExternalArbReport(input: BuildExternalArbReportInput): {
     if (!activeScopes) return true;
     if (venue === 'hyperliquid') return activeScopes.hyperliquid.has(walletHash);
     if (venue === 'lighter' || venue === 'rh-lighter') return activeScopes.lighter.has(walletHash);
-    if (venue === 'ethereum') return activeScopes.evm.has(walletHash);
+    if (venue === 'ethereum' || venue === 'variational') return activeScopes.evm.has(walletHash);
     return true;
   };
 
@@ -1268,6 +1298,8 @@ export function buildExternalArbReport(input: BuildExternalArbReportInput): {
     if (s.lastSuccessAt !== null && (lastSuccessAt === null || s.lastSuccessAt > lastSuccessAt)) {
       lastSuccessAt = s.lastSuccessAt;
     }
+    // 反赌狗校准流只影响校准区块的完整度，不降级 ANT / Apyx 已实现归因的口径。
+    if (isCalibrationStreamKey(s.streamKey)) continue;
     if (s.truncated) {
       hasTruncatedStreams = true;
       if (s.strategy === 'ant-arb' || s.strategy === 'shared') antTruncated = true;
@@ -1286,10 +1318,13 @@ export function buildExternalArbReport(input: BuildExternalArbReportInput): {
     if (scope !== 'apyx-onchain-arb') antWarnings.add(message);
     if (scope !== 'ant-arb') apyxWarnings.add(message);
   };
-  const failedStreams = activeStreams.filter(s => s.status === 'error' || s.status === 'rate_limited');
+  const failedStreams = activeStreams.filter(s => !isCalibrationStreamKey(s.streamKey)
+    && (s.status === 'error' || s.status === 'rate_limited'));
   for (const s of activeStreams) {
     // RH 的逐笔流按合约和具体缺项合并提示，避免同一缺口重复报分页、失败和未覆盖。
     if (s.venue === 'rh-lighter' && s.strategy === 'ant-arb') continue;
+    // 校准流的缺口由校准区块单独提示。
+    if (isCalibrationStreamKey(s.streamKey)) continue;
     const venue = VENUE_LABELS[s.venue] ?? s.venue;
     if (s.status === 'error') warn(s.strategy, `${venue} 上次同步失败，请在「观察地址与同步」查看详情。`);
     else if (s.status === 'rate_limited') warn(s.strategy, `${venue} 上次同步受限流影响，冷却后可重试。`);
@@ -1595,6 +1630,143 @@ export function buildExternalArbReport(input: BuildExternalArbReportInput): {
     notes: apyxNotes,
   };
 
+  // 3. 反赌狗校准汇总（HL 期现 MTM 校准 & openOrders 马丁风险、Lighter 2^48-k 全树 & trade/staking 剥离、Variational EIP-1167 结算池跨所闭环）
+  const activeHlCalRows = input.store.listHlCalibrations()
+    .filter(r => isVenueWalletActive('hyperliquid', r.walletHash));
+  const hlByWallet = new Map(activeHlCalRows.map(r => [r.walletHash, r]));
+  const hlCalibrationViews: HyperliquidWalletCalibrationView[] = activeHlCalRows.map(
+    ({ walletHash: _wh, ...rest }) => rest,
+  );
+
+  const activeLtCalRows = input.store.listLighterCalibrations()
+    .filter(r => isVenueWalletActive('lighter', r.walletHash));
+  const ltByWallet = new Map(activeLtCalRows.map(r => [r.walletHash, r]));
+  const lighterCalibrationViews: LighterWalletCalibrationView[] = activeLtCalRows.map(
+    ({ walletHash: _wh, ...rest }) => rest,
+  );
+
+  const activeVarPools = input.store.listVariationalPools()
+    .filter(p => isVenueWalletActive('variational', p.walletHash));
+  const allVarFlows = activeVarPools.length > 0
+    ? input.store.queryVariationalPoolFlows().filter(f => isVenueWalletActive('variational', f.walletHash))
+    : [];
+  const flowsByPoolKey = new Map<string, typeof allVarFlows>();
+  for (const flow of allVarFlows) {
+    const key = `${flow.walletHash}:${flow.poolAddress}`;
+    const arr = flowsByPoolKey.get(key) ?? [];
+    arr.push(flow);
+    flowsByPoolKey.set(key, arr);
+  }
+
+  const variationalPoolViews: VariationalSettlementPoolView[] = activeVarPools.map(pool => {
+    const flows = flowsByPoolKey.get(`${pool.walletHash}:${pool.poolAddress}`) ?? [];
+    let userDep = new TokenAmount(0);
+    let userWdr = new TokenAmount(0);
+    let olpIn = new TokenAmount(0);
+    let olpOut = new TokenAmount(0);
+
+    for (const fl of flows) {
+      const units = /^\d+$/.test(fl.amountRaw)
+        ? new TokenAmount(fl.amountRaw).div(1_000_000)
+        : new TokenAmount(fl.amountUsdc);
+      if (fl.direction === 'user_deposit') userDep = userDep.plus(units);
+      else if (fl.direction === 'user_withdraw') userWdr = userWdr.plus(units);
+      else if (fl.direction === 'olp_settle_in') olpIn = olpIn.plus(units);
+      else if (fl.direction === 'olp_settle_out') olpOut = olpOut.plus(units);
+    }
+
+    const olpNet = olpIn.minus(olpOut);
+    const estBal = userDep.minus(userWdr).plus(olpNet);
+    const olpNetSettlementUsdc = round2(olpNet.toNumber());
+
+    const hlLeg = hlByWallet.get(pool.walletHash);
+    const ltLeg = ltByWallet.get(pool.walletHash);
+    const hasCounterVenuePnl = (hlLeg?.calibratedNetPnlUsd !== null && hlLeg?.calibratedNetPnlUsd !== undefined)
+      || (ltLeg?.mergedTradePnlUsd !== null && ltLeg?.mergedTradePnlUsd !== undefined);
+    const crossVenueClosedLoopNetUsd = hasCounterVenuePnl
+      ? round2((hlLeg?.calibratedNetPnlUsd ?? 0) + (ltLeg?.mergedTradePnlUsd ?? 0) + olpNetSettlementUsdc)
+      : null;
+    const crossVenueCompleteness: CalibrationCompleteness = (
+      pool.completeness === 'complete'
+      && (!hlLeg || hlLeg.completeness === 'complete')
+      && (!ltLeg || ltLeg.completeness === 'complete')
+    ) ? 'complete' : 'incomplete';
+
+    return {
+      traderRef: pool.traderRef,
+      maskedPoolAddress: maskEvmAddress(pool.poolAddress),
+      completeness: pool.completeness,
+      incompleteReason: pool.incompleteReason,
+      createdBlock: pool.createdBlock,
+      txCount: flows.length,
+      userDepositUsdc: round2(userDep.toNumber()),
+      userWithdrawUsdc: round2(userWdr.toNumber()),
+      olpSettleInUsdc: round2(olpIn.toNumber()),
+      olpSettleOutUsdc: round2(olpOut.toNumber()),
+      olpNetSettlementUsdc,
+      estimatedPoolBalanceUsdc: round2(estBal.toNumber()),
+      crossVenueClosedLoopNetUsd,
+      crossVenueCompleteness,
+      observedAt: pool.observedAt,
+    };
+  });
+
+  for (const hl of hlCalibrationViews) {
+    if (hl.completeness === 'incomplete') {
+      warn('shared',
+        `Hyperliquid 观察账户 ${hl.accountRef} 全子账户树或持仓校准未完整读取（已合并 ${hl.mergedAccountCount}/${1 + hl.subaccountCount} 户，失败 ${hl.failedSubaccountCount} 项，L093），禁止将残缺子树当作完整净值。`,
+      );
+    }
+    if (hl.spotPerpIllusion) {
+      warn('shared',
+        `Hyperliquid 观察账户 ${hl.accountRef} 检出期现单腿 MTM 幻觉：单边永续 perpAllTime ${fmtSignedUsdInline(hl.perpAllTimePnlUsd)}，期现合并真实净利 portfolio.allTime ${fmtSignedUsdInline(hl.calibratedNetPnlUsd)}。`,
+      );
+    }
+    if (hl.martingaleRisk === 'critical') {
+      warn('shared',
+        `Hyperliquid 观察账户 ${hl.accountRef} 检出高危马丁格尔挂单炸弹：未成交挂单 ${hl.openOrderCount} 张（挂单/净值 ${fmtMultipleInline(hl.restingOrderMultiple)}，潜在总杠杆 ${fmtMultipleInline(hl.potentialLeverage)} > 3.0x）！`,
+      );
+    } else if (hl.martingaleRisk === 'watch') {
+      warn('shared',
+        `Hyperliquid 观察账户 ${hl.accountRef} 挂单潜在总杠杆 ${fmtMultipleInline(hl.potentialLeverage)}（> 1.25x 观察提示，未成交挂单 ${hl.openOrderCount} 张）。`,
+      );
+    }
+  }
+
+  for (const lt of lighterCalibrationViews) {
+    if (lt.completeness === 'incomplete') {
+      warn('shared',
+        `Lighter 观察账户 ${lt.accountRef} 全子账户树或 /pnl 序列未完整读取（失败 ${lt.failedPnlAccountCount} 户，L093），汇总已标记 incomplete。`,
+      );
+    }
+    if (lt.subaccountLossConcealment) {
+      warn('shared',
+        `Lighter 观察账户 ${lt.accountRef} 检出子账户分片藏亏陷阱：主号交易 ${fmtSignedUsdInline(lt.mainTradePnlUsd)}，${lt.subaccountCount} 个 2^48-k 子号交易 ${fmtSignedUsdInline(lt.subaccountTradePnlUsd)}，全树合并纯交易 ${fmtSignedUsdInline(lt.mergedTradePnlUsd)}！`,
+      );
+    }
+  }
+
+  for (const vp of variationalPoolViews) {
+    if (vp.completeness === 'incomplete') {
+      warn('shared',
+        `Variational 专属结算池 ${vp.maskedPoolAddress}（${vp.traderRef}）Arbitrum 日志尚未读完（L093），结算净额仅供参考。`,
+      );
+    }
+  }
+
+  const calibration: ExternalArbCalibrationSummary = {
+    hyperliquid: hlCalibrationViews,
+    lighter: lighterCalibrationViews,
+    variationalPools: variationalPoolViews,
+    hasIncompleteTrees: hlCalibrationViews.some(r => r.completeness === 'incomplete')
+      || lighterCalibrationViews.some(r => r.completeness === 'incomplete')
+      || variationalPoolViews.some(r => r.completeness === 'incomplete'),
+    hasMartingaleCritical: hlCalibrationViews.some(r => r.martingaleRisk === 'critical'),
+    hasMartingaleWatch: hlCalibrationViews.some(r => r.martingaleRisk === 'watch'),
+    hasSpotPerpIllusion: hlCalibrationViews.some(r => r.spotPerpIllusion),
+    hasSubaccountConcealment: lighterCalibrationViews.some(r => r.subaccountLossConcealment),
+  };
+
   const syncState: ExternalArbSyncState = {
     available: true,
     error: null,
@@ -1621,6 +1793,7 @@ export function buildExternalArbReport(input: BuildExternalArbReportInput): {
     excludedAutomatedWalletCount,
     warnings,
     warningsByStrategy,
+    calibration,
     antArb: {
       summary: antSummary,
       venues: antAgg.venues,

@@ -779,6 +779,24 @@ export function classifyAndBuildOnchainTxs(input: {
   return results;
 }
 
+export {
+  ARBITRUM_PUBLIC_RPC_URL,
+  ARBITRUM_USDC_ADDRESS,
+  ERC20_TRANSFER_TOPIC0,
+  VARIATIONAL_CORE_OLP_VAULT,
+  VARIATIONAL_DISTRIBUTOR,
+  VARIATIONAL_FACTORY_ADDRESS,
+  VARIATIONAL_IMPL_ADDRESS,
+  VARIATIONAL_POOL_CREATED_TOPIC0,
+  decodeStrictAbiEvmAddress,
+  decodeVariationalPoolCreatedLog,
+  decodeVariationalUsdcTransferLog,
+  padEvmAddressTopic,
+  syncVariationalSettlementPool,
+  type DecodedVariationalPoolCreated,
+  type VariationalPoolSyncOptions,
+} from './variational-pool-sync.ts';
+
 export interface EthereumSyncOptions {
   store: ExternalArbStore;
   address: string;

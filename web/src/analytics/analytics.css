@@ -94,8 +94,10 @@ table.data.an-exec-table{min-width:920px}
 .an-ext-feedback.ok{border-color:var(--emerald-border);background:var(--emerald-soft);color:var(--emerald)}
 table.data.an-ext-venue-table{min-width:860px}
 table.data.an-ext-proto-table{min-width:920px}
+table.data.an-ext-calib-table{min-width:920px}
 table.data.an-ext-wallet-table{min-width:680px}
 table.data.an-ext-stream-table{min-width:660px}
+.an-ext-calib-block{display:flex;flex-direction:column;gap:var(--space-sm);min-width:0}
 .an-ext-row-isolated td{background:var(--warning-soft)}
 .an-ext-form{display:flex;flex-direction:column;gap:var(--space-sm);padding:12px;border:1px solid var(--surface-4);border-radius:var(--radius-sm);background:var(--surface-1)}
 .an-ext-form-grid{display:grid;grid-template-columns:minmax(0,2fr) minmax(0,1fr);gap:var(--space-sm)}

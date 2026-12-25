@@ -12,6 +12,7 @@ import { syncBinanceExternalArb } from './binance-sync.ts';
 import { syncEthereumAddress } from './ethereum-sync.ts';
 import { syncHyperliquidAddress } from './hyperliquid-sync.ts';
 import { syncLighterAddress } from './lighter-sync.ts';
+import { syncVariationalSettlementPool } from './variational-pool-sync.ts';
 import { ALL_SOURCES, AutoSyncSchedule, recordStreamFailures, type SyncSource } from './schedule.ts';
 import { addressHash, ExternalArbStore } from './store.ts';
 import { queueHistoryStart } from './time-windows.ts';
@@ -397,7 +398,7 @@ export function createExternalArbCoordinator(opts: ExternalArbCoordinatorOptions
       }
     });
 
-    // 4. Ethereum 主网链上流水（仅当包含 apyx-onchain-arb 时）
+    // 4. Ethereum 主网链上流水 + Arbitrum Variational EIP-1167 SettlementPool 自动发现（包含 apyx-onchain-arb 时）
     if (strategies.has('apyx-onchain-arb')) {
       collect('ethereum', async () => {
         const blockCache = new Map<number, number>();
@@ -411,6 +412,15 @@ export function createExternalArbCoordinator(opts: ExternalArbCoordinatorOptions
             blockCache,
             getEthPriceUsd: opts.getEthPriceUsd ?? undefined,
             etherscanApiKey,
+            now,
+            fetcher,
+            spacingMs: opts.spacingMs,
+            signal,
+          });
+          if (signal.aborted || closed) return;
+          await syncVariationalSettlementPool({
+            store: db,
+            address: addr,
             now,
             fetcher,
             spacingMs: opts.spacingMs,

@@ -11,7 +11,9 @@ import type {
   StrategyAttributionRow,
 } from '../../../src/service/analytics/types.ts';
 import type {
+  CalibrationCompleteness,
   DiscoveredSourceView,
+  ExternalArbCalibrationSummary,
   ExternalArbLookbackDays,
   ExternalArbRange,
   ExternalArbReport,
@@ -19,9 +21,14 @@ import type {
   ExternalArbSnapshotNote,
   ExternalArbStrategy,
   ExternalArbVenueBreakdown,
+  HyperliquidWalletCalibrationView,
+  LighterWalletCalibrationView,
+  MartingaleRiskLevel,
   OnchainProtocolBreakdown,
+  SpotPerpMatchedPair,
   SyncCursorRecord,
   SyncStreamStatus,
+  VariationalSettlementPoolView,
   WatchWalletView,
 } from '../../../src/service/analytics/external-arb/types.ts';
 import { fixedAxis, niceAxis } from '../svg-plot-geometry.ts';
@@ -31,8 +38,10 @@ export type {
   AnalyticsExportKind,
   AnalyticsOverviewReport,
   AnalyticsRange,
+  CalibrationCompleteness,
   DataQualityLevel,
   DiscoveredSourceView,
+  ExternalArbCalibrationSummary,
   ExternalArbLookbackDays,
   ExternalArbRange,
   ExternalArbReport,
@@ -40,12 +49,17 @@ export type {
   ExternalArbSnapshotNote,
   ExternalArbStrategy,
   ExternalArbVenueBreakdown,
+  HyperliquidWalletCalibrationView,
+  LighterWalletCalibrationView,
+  MartingaleRiskLevel,
   ModuleExecutionQualityRow,
   OnchainProtocolBreakdown,
   PortfolioDailyPoint,
+  SpotPerpMatchedPair,
   StrategyAttributionRow,
   SyncCursorRecord,
   SyncStreamStatus,
+  VariationalSettlementPoolView,
   WatchWalletView,
 };
 
@@ -64,6 +78,83 @@ export const QUALITY_LABELS: Record<DataQualityLevel, string> = {
   partial: '部分口径',
   unavailable: '无数据',
 };
+
+export const COMPLETENESS_LABELS: Record<CalibrationCompleteness, string> = {
+  complete: '全树完整',
+  incomplete: '部分残缺 (L093)',
+};
+
+export const COMPLETENESS_TONES: Record<CalibrationCompleteness, 'complete' | 'partial'> = {
+  complete: 'complete',
+  incomplete: 'partial',
+};
+
+export const MARTINGALE_RISK_LABELS: Record<MartingaleRiskLevel, string> = {
+  none: '有界正常',
+  watch: '观察提示 (>1.25x)',
+  critical: '高危马丁警告 (>3.0x)',
+};
+
+export const MARTINGALE_RISK_TONES: Record<MartingaleRiskLevel, 'complete' | 'partial' | 'danger'> = {
+  none: 'complete',
+  watch: 'partial',
+  critical: 'danger',
+};
+
+export function classifyMartingaleRisk(
+  potentialLeverage: number | null | undefined,
+  restingOpenOrdersUsd = 0,
+  equityUsd: number | null | undefined = null,
+): MartingaleRiskLevel {
+  if (restingOpenOrdersUsd > 0 && (equityUsd === null || equityUsd === undefined || equityUsd <= 0)) {
+    return 'critical';
+  }
+  if (potentialLeverage === null || potentialLeverage === undefined) return 'none';
+  if (!Number.isFinite(potentialLeverage) || potentialLeverage > 3.0) return 'critical';
+  if (potentialLeverage > 1.25) return 'watch';
+  return 'none';
+}
+
+export function formatLeverageMultiple(value: number | null | undefined, digits = 2): string {
+  if (value === null || value === undefined) return '—';
+  if (!Number.isFinite(value)) return '∞x';
+  return `${formatEnUsNonNegative(Math.abs(value), digits)}x`;
+}
+
+export function summarizeCalibrationCounts(calibration?: ExternalArbCalibrationSummary | null): {
+  totalItems: number;
+  hlCount: number;
+  lighterCount: number;
+  variationalPoolCount: number;
+  riskAlertCount: number;
+} {
+  if (!calibration) {
+    return { totalItems: 0, hlCount: 0, lighterCount: 0, variationalPoolCount: 0, riskAlertCount: 0 };
+  }
+  const hlCount = calibration.hyperliquid.length;
+  const lighterCount = calibration.lighter.length;
+  const variationalPoolCount = calibration.variationalPools.length;
+  let riskAlertCount = 0;
+  for (const h of calibration.hyperliquid) {
+    if (h.completeness === 'incomplete') riskAlertCount += 1;
+    if (h.martingaleRisk === 'critical' || h.martingaleRisk === 'watch') riskAlertCount += 1;
+    if (h.spotPerpIllusion) riskAlertCount += 1;
+  }
+  for (const l of calibration.lighter) {
+    if (l.completeness === 'incomplete') riskAlertCount += 1;
+    if (l.subaccountLossConcealment) riskAlertCount += 1;
+  }
+  for (const v of calibration.variationalPools) {
+    if (v.completeness === 'incomplete') riskAlertCount += 1;
+  }
+  return {
+    totalItems: hlCount + lighterCount + variationalPoolCount,
+    hlCount,
+    lighterCount,
+    variationalPoolCount,
+    riskAlertCount,
+  };
+}
 
 export function analyticsOverviewPath(range: AnalyticsRange): string {
   return `/api/analytics/overview?range=${encodeURIComponent(range)}`;

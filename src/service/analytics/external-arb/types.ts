@@ -295,6 +295,138 @@ export interface ExternalArbStrategySummary {
   notes: string[];
 }
 
+export type CalibrationCompleteness = 'complete' | 'incomplete';
+export type MartingaleRiskLevel = 'none' | 'watch' | 'critical';
+
+export interface SpotPerpMatchedPair {
+  underlying: string;
+  spotCoin: string;
+  perpCoin: string;
+  spotQty: number;
+  spotUsd: number;
+  perpShortUsd: number;
+  hedgeRatio: number;
+}
+
+export interface HyperliquidWalletCalibrationRow {
+  walletHash: string;
+  accountRef: string;
+  completeness: CalibrationCompleteness;
+  incompleteReason: string | null;
+  subaccountCount: number;
+  mergedAccountCount: number;
+  failedSubaccountCount: number;
+  combinedAllTimePnlUsd: number | null;
+  perpAllTimePnlUsd: number | null;
+  calibratedNetPnlUsd: number | null;
+  mtmIllusionDeltaUsd: number | null;
+  spotPerpIllusion: boolean;
+  matchedSpotPerpPairs: SpotPerpMatchedPair[];
+  equityUsd: number | null;
+  spotStableUsd: number;
+  spotNonStableUsd: number;
+  mainPerpEquityUsd: number;
+  hip3EquityUsd: number;
+  liveLongUsd: number;
+  liveShortUsd: number;
+  liveGrossPositionUsd: number;
+  openOrderCount: number;
+  restingOpenOrdersUsd: number;
+  restingOrderMultiple: number | null;
+  potentialLeverage: number | null;
+  martingaleRisk: MartingaleRiskLevel;
+  observedAt: number;
+}
+
+export type HyperliquidWalletCalibrationView = Omit<HyperliquidWalletCalibrationRow, 'walletHash'>;
+
+export interface LighterWalletCalibrationRow {
+  walletHash: string;
+  accountRef: string;
+  completeness: CalibrationCompleteness;
+  incompleteReason: string | null;
+  mainAccountCount: number;
+  subaccountCount: number;
+  publicPoolCount: number;
+  excludedZeroAddressCount: number;
+  failedPnlAccountCount: number;
+  totalEquityUsd: number | null;
+  publicPoolTvlUsd: number;
+  liveLongUsd: number;
+  liveShortUsd: number;
+  liveGrossPositionUsd: number;
+  mainTradePnlUsd: number | null;
+  subaccountTradePnlUsd: number | null;
+  mergedTradePnlUsd: number | null;
+  mergedStakingPnlUsd: number | null;
+  restoredPublicPoolNetPnlUsd: number | null;
+  rawPublicPoolEndTvlUsd: number | null;
+  subaccountLossConcealment: boolean;
+  observedAt: number;
+}
+
+export type LighterWalletCalibrationView = Omit<LighterWalletCalibrationRow, 'walletHash'>;
+
+export type VariationalFlowDirection =
+  | 'user_deposit'
+  | 'user_withdraw'
+  | 'olp_settle_in'
+  | 'olp_settle_out';
+
+export interface VariationalPoolRecord {
+  walletHash: string;
+  poolAddress: string;
+  traderRef: string;
+  createdBlock: number;
+  createdTxHash: string | null;
+  flowCursorBlock: number;
+  flowTruncated: boolean;
+  completeness: CalibrationCompleteness;
+  incompleteReason: string | null;
+  observedAt: number;
+}
+
+export interface VariationalPoolFlowRow {
+  walletHash: string;
+  poolAddress: string;
+  flowKey: string;
+  txHash: string;
+  blockNumber: number;
+  direction: VariationalFlowDirection;
+  counterparty: string;
+  amountUsdc: number;
+  amountRaw: string;
+}
+
+export interface VariationalSettlementPoolView {
+  traderRef: string;
+  maskedPoolAddress: string;
+  completeness: CalibrationCompleteness;
+  incompleteReason: string | null;
+  createdBlock: number;
+  txCount: number;
+  userDepositUsdc: number;
+  userWithdrawUsdc: number;
+  olpSettleInUsdc: number;
+  olpSettleOutUsdc: number;
+  olpNetSettlementUsdc: number;
+  estimatedPoolBalanceUsdc: number;
+  crossVenueClosedLoopNetUsd: number | null;
+  crossVenueCompleteness: CalibrationCompleteness;
+  observedAt: number;
+}
+
+export interface ExternalArbCalibrationSummary {
+  hyperliquid: HyperliquidWalletCalibrationView[];
+  lighter: LighterWalletCalibrationView[];
+  variationalPools: VariationalSettlementPoolView[];
+  hasIncompleteTrees: boolean;
+  hasMartingaleCritical: boolean;
+  hasMartingaleWatch: boolean;
+  hasSpotPerpIllusion: boolean;
+  hasSubaccountConcealment: boolean;
+}
+
 export interface ExternalArbReport {
   generatedAt: number;
   range: ExternalArbRange;
@@ -306,6 +438,7 @@ export interface ExternalArbReport {
   excludedAutomatedWalletCount: number;
   warnings: string[];
   warningsByStrategy: Record<ExternalArbStrategy, string[]>;
+  calibration: ExternalArbCalibrationSummary;
   antArb: {
     summary: ExternalArbStrategySummary;
     venues: ExternalArbVenueBreakdown[];

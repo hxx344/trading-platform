@@ -16,16 +16,23 @@ import { useLiveResource } from '../use-live-resource.ts';
 import {
   ANALYTICS_REFRESH_MS,
   ANALYTICS_TIMEOUT_MS,
+  COMPLETENESS_LABELS,
+  COMPLETENESS_TONES,
+  MARTINGALE_RISK_LABELS,
+  MARTINGALE_RISK_TONES,
   QUALITY_LABELS,
   analyticsExportFilename,
   analyticsExportUrl,
   analyticsExternalArbPath,
   formatInt,
+  formatLeverageMultiple,
   formatQty,
   formatSignedQty,
   formatSignedUsd,
   formatUsd,
+  summarizeCalibrationCounts,
   valueTone,
+  type ExternalArbCalibrationSummary,
   type ExternalArbRange,
   type ExternalArbReport,
   type ExternalArbScope,
@@ -50,7 +57,7 @@ import {
   validateWatchWalletDraft,
 } from './external-arb-form.ts';
 
-export type ExternalArbTab = 'ant-arb' | 'apyx-onchain-arb' | 'wallets';
+export type ExternalArbTab = 'ant-arb' | 'apyx-onchain-arb' | 'calibration' | 'wallets';
 
 export interface ExternalArbPanelProps {
   range: ExternalArbRange;
@@ -149,6 +156,263 @@ function VenueTable({
           )}
         </tbody>
       </table>
+    </div>
+  );
+}
+
+function CalibrationTablesSection({
+  calibration,
+  showWhenEmpty,
+}: {
+  calibration: ExternalArbCalibrationSummary | undefined;
+  showWhenEmpty: boolean;
+}) {
+  const counts = summarizeCalibrationCounts(calibration);
+  if (!showWhenEmpty && counts.totalItems === 0) return null;
+  const hlRows = calibration?.hyperliquid ?? [];
+  const ltRows = calibration?.lighter ?? [];
+  const varRows = calibration?.variationalPools ?? [];
+
+  return (
+    <div className="an-ext-calib-block" data-ext-calibration-section="">
+      {/* 1. Hyperliquid 期现合并净利 vs 单腿 MTM、全子账户树状态与 openOrders 马丁风险标注 */}
+      <div className="an-ext-subhead">
+        <h3>Hyperliquid 期现合并净利校准、全子账户树（80+ 子号 + HIP-3）与 openOrders 马丁风险</h3>
+      </div>
+      <div className="table-wrap">
+        <table className="data an-ext-calib-table" data-ext-hl-calib-table="">
+          <thead>
+            <tr>
+              <th>观察账户 / 子树状态</th>
+              <th className="num">合并净值（含现货/HIP-3）</th>
+              <th className="num">期现合并真实净利 (allTime)</th>
+              <th className="num">单边永续 MTM (perpAllTime)</th>
+              <th>期现幻觉校准</th>
+              <th className="num">挂单张数 / 挂单净值比</th>
+              <th className="num">潜在总杠杆</th>
+              <th>openOrders 马丁风险</th>
+            </tr>
+          </thead>
+          <tbody>
+            {hlRows.length === 0 ? (
+              <tr><td colSpan={8}><TableEmpty>暂无 Hyperliquid 全子账户树校准与挂单马丁扫描记录</TableEmpty></td></tr>
+            ) : (
+              hlRows.map(row => {
+                const combTone = valueTone(row.combinedAllTimePnlUsd);
+                const perpTone = valueTone(row.perpAllTimePnlUsd);
+                return (
+                  <tr key={row.accountRef} data-ext-hl-calib-row={row.accountRef}>
+                    <td>
+                      <div className="an-mod-cell">
+                        <div className="an-mod-head">
+                          <strong className="an-mono">{row.accountRef}</strong>
+                          <span className={`an-pill ${COMPLETENESS_TONES[row.completeness]}`} data-ext-hl-tree-badge="">
+                            {COMPLETENESS_LABELS[row.completeness]}
+                          </span>
+                        </div>
+                        <span className="an-mod-sub">
+                          合并 {row.mergedAccountCount} / {1 + row.subaccountCount} 户（子号 {row.subaccountCount}）
+                          {row.failedSubaccountCount > 0 ? ` · 失败 ${row.failedSubaccountCount} 户` : ''}
+                          {row.hip3EquityUsd > 0 ? ` · HIP-3 ${formatUsd(row.hip3EquityUsd)}` : ''}
+                        </span>
+                        {row.incompleteReason ? <span className="an-mod-sub an-down">{row.incompleteReason}</span> : null}
+                      </div>
+                    </td>
+                    <td className="num an-mono">
+                      {formatUsd(row.equityUsd)}
+                      {row.spotNonStableUsd > 0 ? (
+                        <div className="an-mod-sub">现货底仓 {formatUsd(row.spotNonStableUsd)}</div>
+                      ) : null}
+                    </td>
+                    <td className={`num an-mono ${combTone === 'up' ? 'an-up' : combTone === 'down' ? 'an-down' : ''}`}>
+                      {formatSignedUsd(row.calibratedNetPnlUsd)}
+                    </td>
+                    <td className={`num an-mono ${perpTone === 'up' ? 'an-up' : perpTone === 'down' ? 'an-down' : ''}`}>
+                      {formatSignedUsd(row.perpAllTimePnlUsd)}
+                    </td>
+                    <td className="an-note-cell">
+                      {row.spotPerpIllusion ? (
+                        <div className="an-mod-cell">
+                          <span className="an-pill partial" data-ext-illusion-badge="">Spot-Perp MTM 幻觉已校准</span>
+                          <span className="an-mod-sub">
+                            消除单腿虚差 {formatSignedUsd(row.mtmIllusionDeltaUsd)}
+                            {row.matchedSpotPerpPairs.length > 0
+                              ? `（${row.matchedSpotPerpPairs.map(p => `${p.spotCoin}↔${p.perpCoin}`).join('、')}）`
+                              : ''}
+                          </span>
+                        </div>
+                      ) : (
+                        <span className="an-muted">无期现单腿幻觉</span>
+                      )}
+                    </td>
+                    <td className="num an-mono">
+                      {formatInt(row.openOrderCount)} 张 / {formatLeverageMultiple(row.restingOrderMultiple)}
+                    </td>
+                    <td className="num an-mono">{formatLeverageMultiple(row.potentialLeverage)}</td>
+                    <td>
+                      <span
+                        className={`an-pill ${MARTINGALE_RISK_TONES[row.martingaleRisk]}`}
+                        data-ext-martingale-badge={row.martingaleRisk}
+                      >
+                        {MARTINGALE_RISK_LABELS[row.martingaleRisk]}
+                      </span>
+                    </td>
+                  </tr>
+                );
+              })
+            )}
+          </tbody>
+        </table>
+      </div>
+
+      {/* 2. Lighter 全子账户树 (2^48 - k) 合并与 trade_pnl / staking_pnl 剥离及公开池还原 */}
+      <div className="an-ext-subhead">
+        <h3>Lighter 全子账户树（2^48 - k）合并、纯交易 vs LIT 质押 PnL 剥离与公开池净利还原</h3>
+      </div>
+      <div className="table-wrap">
+        <table className="data an-ext-calib-table" data-ext-lt-calib-table="">
+          <thead>
+            <tr>
+              <th>观察账户 / 子树状态</th>
+              <th className="num">全树净值</th>
+              <th className="num">主号纯交易 PnL</th>
+              <th className="num">2^48-k 子号交易 PnL</th>
+              <th className="num">全树纯交易 (trade_pnl)</th>
+              <th className="num">LIT 质押波动 (staking_pnl)</th>
+              <th className="num">公开池还原净利 (type=2/3)</th>
+              <th>反赌狗诊断</th>
+            </tr>
+          </thead>
+          <tbody>
+            {ltRows.length === 0 ? (
+              <tr><td colSpan={8}><TableEmpty>暂无 Lighter 全子账户树与 /api/v1/pnl 剥离校准记录</TableEmpty></td></tr>
+            ) : (
+              ltRows.map(row => {
+                const mainTone = valueTone(row.mainTradePnlUsd);
+                const subTone = valueTone(row.subaccountTradePnlUsd);
+                const mergedTone = valueTone(row.mergedTradePnlUsd);
+                const stakeTone = valueTone(row.mergedStakingPnlUsd);
+                const poolTone = valueTone(row.restoredPublicPoolNetPnlUsd);
+                return (
+                  <tr key={row.accountRef} data-ext-lt-calib-row={row.accountRef}>
+                    <td>
+                      <div className="an-mod-cell">
+                        <div className="an-mod-head">
+                          <strong className="an-mono">{row.accountRef}</strong>
+                          <span className={`an-pill ${COMPLETENESS_TONES[row.completeness]}`} data-ext-lt-tree-badge="">
+                            {COMPLETENESS_LABELS[row.completeness]}
+                          </span>
+                        </div>
+                        <span className="an-mod-sub">
+                          主号 {row.mainAccountCount} · 2^48-k 子号 {row.subaccountCount}
+                          {row.publicPoolCount > 0 ? ` · 公开池 ${row.publicPoolCount}` : ''}
+                          {row.excludedZeroAddressCount > 0 ? ` · 已剔除零地址 ${row.excludedZeroAddressCount}` : ''}
+                        </span>
+                        {row.incompleteReason ? <span className="an-mod-sub an-down">{row.incompleteReason}</span> : null}
+                      </div>
+                    </td>
+                    <td className="num an-mono">{formatUsd(row.totalEquityUsd)}</td>
+                    <td className={`num an-mono ${mainTone === 'up' ? 'an-up' : mainTone === 'down' ? 'an-down' : ''}`}>
+                      {formatSignedUsd(row.mainTradePnlUsd)}
+                    </td>
+                    <td className={`num an-mono ${subTone === 'up' ? 'an-up' : subTone === 'down' ? 'an-down' : ''}`}>
+                      {formatSignedUsd(row.subaccountTradePnlUsd)}
+                    </td>
+                    <td className={`num an-mono ${mergedTone === 'up' ? 'an-up' : mergedTone === 'down' ? 'an-down' : ''}`}>
+                      {formatSignedUsd(row.mergedTradePnlUsd)}
+                    </td>
+                    <td className={`num an-mono ${stakeTone === 'up' ? 'an-up' : stakeTone === 'down' ? 'an-down' : ''}`}>
+                      {formatSignedUsd(row.mergedStakingPnlUsd)}
+                    </td>
+                    <td className={`num an-mono ${poolTone === 'up' ? 'an-up' : poolTone === 'down' ? 'an-down' : ''}`}>
+                      {formatSignedUsd(row.restoredPublicPoolNetPnlUsd)}
+                      {row.rawPublicPoolEndTvlUsd !== null ? (
+                        <div className="an-mod-sub">日末 TVL {formatUsd(row.rawPublicPoolEndTvlUsd)}</div>
+                      ) : null}
+                    </td>
+                    <td className="an-note-cell">
+                      {row.subaccountLossConcealment ? (
+                        <span className="an-pill danger" data-ext-lt-conceal-badge="">拦截子号藏巨亏陷阱</span>
+                      ) : (row.mergedTradePnlUsd ?? 0) > 0 && (row.mergedStakingPnlUsd ?? 0) < 0 ? (
+                        <span className="an-pill partial">纯交易盈利 · 质押币浮亏已剥离</span>
+                      ) : (
+                        <span className="an-muted">全树一致</span>
+                      )}
+                    </td>
+                  </tr>
+                );
+              })
+            )}
+          </tbody>
+        </table>
+      </div>
+
+      {/* 3. Variational (Omni) EIP-1167 SettlementPool 自动发现与 Core OLP Vault 跨所结算闭环 */}
+      <div className="an-ext-subhead">
+        <h3>Variational (Omni) EIP-1167 专属 SettlementPool 自动发现与跨所资金流闭环</h3>
+      </div>
+      <div className="table-wrap">
+        <table className="data an-ext-calib-table" data-ext-var-pool-table="">
+          <thead>
+            <tr>
+              <th>交易员 / 专属 SettlementPool</th>
+              <th>同步完整度</th>
+              <th className="num">USDC 充值 / 提现</th>
+              <th className="num">OLP 结算流入 / 流出</th>
+              <th className="num">OLP 结算净额</th>
+              <th className="num">池内估算留存</th>
+              <th className="num">HL+LT↔Var 跨所闭环净额</th>
+            </tr>
+          </thead>
+          <tbody>
+            {varRows.length === 0 ? (
+              <tr><td colSpan={7}><TableEmpty>尚未在 Arbitrum Settlement Pool Factory 发现关联观察地址的专属 EIP-1167 结算池</TableEmpty></td></tr>
+            ) : (
+              varRows.map(pool => {
+                const olpTone = valueTone(pool.olpNetSettlementUsdc);
+                const loopTone = valueTone(pool.crossVenueClosedLoopNetUsd);
+                return (
+                  <tr key={`${pool.traderRef}:${pool.maskedPoolAddress}`} data-ext-var-pool-row={pool.maskedPoolAddress}>
+                    <td>
+                      <div className="an-mod-cell">
+                        <div className="an-mod-head">
+                          <strong className="an-mono" data-ext-var-pool-addr="">{pool.maskedPoolAddress}</strong>
+                          <span className="an-pill paper">EIP-1167 克隆池</span>
+                        </div>
+                        <span className="an-mod-sub an-mono">
+                          交易员 {pool.traderRef} · 创建块 #{formatInt(pool.createdBlock)} · {formatInt(pool.txCount)} 笔流水
+                        </span>
+                        {pool.incompleteReason ? <span className="an-mod-sub an-down">{pool.incompleteReason}</span> : null}
+                      </div>
+                    </td>
+                    <td>
+                      <span className={`an-pill ${COMPLETENESS_TONES[pool.completeness]}`}>
+                        {COMPLETENESS_LABELS[pool.completeness]}
+                      </span>
+                    </td>
+                    <td className="num an-mono">
+                      {formatUsd(pool.userDepositUsdc)} / {formatUsd(pool.userWithdrawUsdc)}
+                    </td>
+                    <td className="num an-mono">
+                      {formatUsd(pool.olpSettleInUsdc)} / {formatUsd(pool.olpSettleOutUsdc)}
+                    </td>
+                    <td className={`num an-mono ${olpTone === 'up' ? 'an-up' : olpTone === 'down' ? 'an-down' : ''}`}>
+                      {formatSignedUsd(pool.olpNetSettlementUsdc)}
+                    </td>
+                    <td className="num an-mono">{formatUsd(pool.estimatedPoolBalanceUsdc)}</td>
+                    <td className={`num an-mono ${loopTone === 'up' ? 'an-up' : loopTone === 'down' ? 'an-down' : ''}`}>
+                      {formatSignedUsd(pool.crossVenueClosedLoopNetUsd)}
+                      {pool.crossVenueClosedLoopNetUsd !== null && pool.crossVenueCompleteness === 'incomplete' ? (
+                        <div className="an-mod-sub">跨所含未完子树</div>
+                      ) : null}
+                    </td>
+                  </tr>
+                );
+              })
+            )}
+          </tbody>
+        </table>
+      </div>
     </div>
   );
 }
@@ -394,7 +658,12 @@ export const ExternalArbPanel = memo(function ExternalArbPanel({
 
   const syncState = data?.syncState;
   const auto = syncState?.auto;
-  const warnings = (activeTab === 'wallets' ? data?.warnings : data?.warningsByStrategy?.[activeTab] ?? data?.warnings) ?? [];
+  const calibCounts = summarizeCalibrationCounts(data?.calibration);
+  const warnings = (
+    activeTab === 'wallets' || activeTab === 'calibration'
+      ? data?.warnings
+      : data?.warningsByStrategy?.[activeTab] ?? data?.warnings
+  ) ?? [];
   const statusPill = !data
     ? { cls: 'unavailable', text: '加载中' }
     : !syncState?.available
@@ -492,6 +761,16 @@ export const ExternalArbPanel = memo(function ExternalArbPanel({
                   onClick={() => onTabChange('apyx-onchain-arb')}
                 >
                   Apyx 链上 + STRC 对冲
+                </button>
+                <button
+                  type="button"
+                  role="tab"
+                  className={`an-ext-tab${activeTab === 'calibration' ? ' active' : ''}`}
+                  aria-selected={activeTab === 'calibration'}
+                  data-ext-tab="calibration"
+                  onClick={() => onTabChange('calibration')}
+                >
+                  反赌狗校准与跨所池{calibCounts.totalItems > 0 ? `（${calibCounts.totalItems}）` : ''}
                 </button>
                 <button
                   type="button"
@@ -686,6 +965,46 @@ export const ExternalArbPanel = memo(function ExternalArbPanel({
               </div>
             ) : null}
 
+            {activeTab === 'calibration' ? (
+              <div data-ext-panel="calibration">
+                <div className="an-ext-summary-grid">
+                  <article className="an-ext-stat">
+                    <span className="an-ext-stat-label">HL 全子树期现校准</span>
+                    <span className="an-ext-stat-val">{formatInt(calibCounts.hlCount)} 户</span>
+                    <span className="an-ext-stat-sub">
+                      {data.calibration?.hasSpotPerpIllusion ? '已检出并校准期现单腿 MTM 幻觉' : '并列核验 allTime 与 perpAllTime'}
+                    </span>
+                  </article>
+                  <article className="an-ext-stat">
+                    <span className="an-ext-stat-label">openOrders 马丁风险扫描</span>
+                    <span className={`an-ext-stat-val ${data.calibration?.hasMartingaleCritical ? 'down' : ''}`}>
+                      {data.calibration?.hasMartingaleCritical
+                        ? '高危马丁警告'
+                        : data.calibration?.hasMartingaleWatch
+                          ? '观察提示'
+                          : '有界正常'}
+                    </span>
+                    <span className="an-ext-stat-sub">口径：(实仓 + 挂单名义) / 合并净值</span>
+                  </article>
+                  <article className="an-ext-stat">
+                    <span className="an-ext-stat-label">Lighter 2^48-k 全树与质押剥离</span>
+                    <span className={`an-ext-stat-val ${data.calibration?.hasSubaccountConcealment ? 'down' : ''}`}>
+                      {formatInt(calibCounts.lighterCount)} 户
+                    </span>
+                    <span className="an-ext-stat-sub">
+                      {data.calibration?.hasSubaccountConcealment ? '已拦截主号刷胜、子号藏亏陷阱' : '独立拆列 trade_pnl 与 staking_pnl'}
+                    </span>
+                  </article>
+                  <article className="an-ext-stat">
+                    <span className="an-ext-stat-label">Variational EIP-1167 结算池</span>
+                    <span className="an-ext-stat-val">{formatInt(calibCounts.variationalPoolCount)} 池</span>
+                    <span className="an-ext-stat-sub">Arbitrum Factory 自动穿透关联 Core OLP</span>
+                  </article>
+                </div>
+                <CalibrationTablesSection calibration={data.calibration} showWhenEmpty={true} />
+              </div>
+            ) : null}
+
             {activeTab === 'wallets' ? (
               <div data-ext-panel="wallets">
                 <div className="an-ext-subhead">
@@ -831,6 +1150,8 @@ export const ExternalArbPanel = memo(function ExternalArbPanel({
                     </tbody>
                   </table>
                 </div>
+
+                <CalibrationTablesSection calibration={data.calibration} showWhenEmpty={false} />
 
                 <div className="an-ext-subhead">
                   <h3>各数据源同步状态（{data.syncState.streams.length} 条流）</h3>

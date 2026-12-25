@@ -553,6 +553,7 @@ test('依赖时间线色带：24 小时内末格重启 3 秒，保留此前 59 �
   const to = START + 86_400_000;
   blip(first.recorder, 'feed:lighter', to - 4_619_000);
   env.clock.now = to - 1_351_000; // 17:52:29, with the window ending at 18:15
+  first.recorder.flush(env.clock.now);
   first.close();
   env.clock.now += 3_000;
   const second = env.open();
@@ -579,6 +580,7 @@ test('依赖时间线色带：24 小时内末格重启 3 秒，保留此前 59 �
 test('依赖时间线色带：多次重启不会填平没有采样的运行，末端故障仍显示', () => {
   const env = setup(), first = env.open();
   env.clock.now = START + 20_000;
+  first.recorder.flush(env.clock.now);
   first.close();
   env.clock.now += 3000;
   const unsampled = env.open();
@@ -594,6 +596,112 @@ test('依赖时间线色带：多次重启不会填平没有采样的运行，�
     assert.deepEqual(afterTick.bands!.sampled, [...Array(20).fill(true), ...Array(10).fill(false), ...Array(30).fill(true)]);
     assert.equal(incidentCells(afterTick.bands!, 'control').at(-1), 'incident');
   } finally { current.close(); unsampled.close(); env.done(); }
+});
+
+test('依赖时间线色带：写库失败丢弃的记录在恢复和重启后仍标未知，不改变真实停机区段', () => {
+  const env = setup(), first = env.open();
+  const lock = new DatabaseSync(env.file);
+  let second: typeof first | undefined;
+  try {
+    first.recorder.flush(START + 60_000);
+    lock.exec('BEGIN EXCLUSIVE');
+    blip(first.recorder, 'market', START + 75_000);
+    first.recorder.flush(START + 90_000);
+    for (let i = 0; i < 1000; i++) blip(first.recorder, 'feed:lighter', START + 125_000 + i);
+    env.clock.now = START + 3_000_000;
+    first.recorder.flush(env.clock.now);
+    const failed = first.query({ from: START });
+    assert.equal(failed.writes.dropped, 1);
+    assert.equal(failed.writes.failing, true);
+    assert.equal(failed.bands, undefined, '丢弃标记与本轮记录在同一事务中重试');
+    lock.exec('ROLLBACK');
+    first.recorder.flush(env.clock.now);
+    const saved = first.query({ from: START, key: 'market' });
+    assert.equal(saved.writes.failing, false);
+    assert.deepEqual(incidentCells(historyBands(saved, saved.items, false), 'market').slice(0, 3), ['clear', 'unknown', 'clear']);
+    first.close();
+    env.clock.now += 3000;
+    second = env.open();
+    env.clock.now = START + 3_600_000;
+    second.recorder.flush(env.clock.now);
+    const page = second.query({ range: '1h', key: 'market' });
+    assert.equal(page.writes.dropped, 0);
+    assert.equal(page.items.length, 0);
+    assert.deepEqual(incidentCells(page.bands!, 'market').slice(0, 3), ['clear', 'unknown', 'clear']);
+    assert.deepEqual(page.gaps, [{ from: START + 3_000_000, to: START + 3_003_000, stoppedCleanly: true }]);
+    env.clock.now += HISTORY_RETENTION_MS + 1;
+    second.recorder.flush(env.clock.now);
+    assert.equal(lock.prepare('SELECT COUNT(*) AS n FROM dependency_record_losses').get()!.n, 0);
+  } finally { lock.close(); second?.close(); first.close(); env.done(); }
+});
+
+test('依赖时间线色带：通知积压丢弃只标记相关区间，重复写入维持每次运行一条缺失记录', () => {
+  const env = setup(), history = env.open();
+  const db = new DatabaseSync(env.file, { readOnly: true });
+  try {
+    const r = history.recorder;
+    r.problem('market', '行情服务', 'market', '超时', START, START);
+    for (const offset of [60_000, 180_000]) {
+      for (let i = 0; i <= 2000; i++) r.notice('market', 'repeat', START + offset + i, null);
+      r.flush(START + offset + 3000);
+    }
+    env.clock.now += 3_600_000;
+    r.flush(env.clock.now);
+    const page = history.query({ range: '1h' });
+    assert.equal(page.writes.dropped, 2);
+    assert.deepEqual(page.bands!.sampled.slice(0, 5), [true, false, false, false, true]);
+    assert.equal(db.prepare('SELECT COUNT(*) AS n FROM dependency_record_losses').get()!.n, 1);
+  } finally { db.close(); history.close(); env.done(); }
+});
+
+test('依赖时间线色带：未落盘的复发、恢复与新故障按同一证据汇总，分页和筛选不改变结论', () => {
+  const env = setup(), history = env.open();
+  try {
+    const r = history.recorder;
+    for (let i = 0; i < 50; i++) blip(r, 'feed:lighter', START + i * 60_000);
+    r.problem('market', '行情服务', 'market', '超时', START + 51 * 60_000, START + 51 * 60_000);
+    r.healthy('market', START + 52 * 60_000);
+    env.clock.now += 3_600_000;
+    r.flush(env.clock.now - 10_000);
+    r.problem('market', '行情服务', 'market', '复发', START + 51 * 60_000, env.clock.now);
+    r.problem('control', '页面控制面', 'control', '超时', env.clock.now, env.clock.now);
+    const paged = history.query({ range: '1h', limit: 50 });
+    const whole = history.query({ range: '1h', limit: 100 });
+    assert.ok(paged.next && !whole.next);
+    assert.equal(paged.items[0]!.state, 'open');
+    assert.deepEqual(paged.bands, whole.bands);
+    assert.deepEqual(incidentCells(paged.bands!, 'market').slice(-4), Array(4).fill('incident'));
+    assert.equal(incidentCells(paged.bands!, 'control').at(-1), 'incident');
+    assert.equal(incidentCells(history.query({ range: '1h', key: 'market' }).bands!, 'control').at(-1), 'clear');
+    r.flush(env.clock.now);
+    env.clock.now += 60_000;
+    r.healthy('market', env.clock.now);
+    const recovered = history.query({ range: '1h', limit: 1 });
+    assert.deepEqual(recovered.bands, history.query({ range: '1h', limit: 100 }).bands);
+    assert.equal(incidentCells(recovered.bands!, 'market').at(-1), 'mixed', '恢复落盘前，末格有故障证据但没有完整采样');
+  } finally { history.close(); env.done(); }
+});
+
+test('依赖时间线色带：关闭时补写积压不延长采样，未巡检就停机不产生覆盖', () => {
+  const env = setup(), first = env.open();
+  first.recorder.flush(START + 119_000);
+  first.recorder.problem('market', '行情服务', 'market', '超时', START + 122_000, START + 122_000);
+  env.clock.now = START + 126_000;
+  first.close();
+  env.clock.now = START + 129_000;
+  const empty = env.open();
+  env.clock.now += 120_000;
+  empty.close();
+  env.clock.now += 3000;
+  const current = env.open();
+  try {
+    env.clock.now = START + 3_600_000;
+    current.recorder.flush(env.clock.now);
+    const page = current.query({ range: '1h' });
+    assert.equal(page.gaps.at(-1)!.from, START + 119_000);
+    assert.equal(page.items[0]!.restart!.unknownFrom, START + 119_000);
+    assert.deepEqual(incidentCells(page.bands!, 'market').slice(0, 6), ['clear', 'unknown', 'mixed', 'unknown', 'unknown', 'clear']);
+  } finally { current.close(); env.done(); }
 });
 
 test('依赖时间线色带：末页起始的长故障、场所筛选和新快照均独立于明细翻页', () => {

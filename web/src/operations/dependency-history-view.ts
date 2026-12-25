@@ -129,9 +129,10 @@ export function timelineRows(events: readonly DependencyEvent[], gaps: readonly 
 
 /** The newest snapshot stands alone. Older servers only prove coverage for the current run and complete pages. */
 export function historyBands(page: DependencyHistoryPage, events: readonly DependencyEvent[], partial: boolean) {
-  const reliable = page.available && !page.writes.failing && page.writes.dropped === 0;
-  if (reliable && page.bands) return page.bands;
-  return dependencyBands(page, page.run, [], page.gaps, events, reliable && !partial ? page.from : Infinity);
+  const readable = page.available && !page.writes.failing;
+  if (readable && page.bands) return page.bands; // The snapshot includes any persisted loss intervals.
+  const complete = readable && !partial && page.writes.dropped === 0;
+  return dependencyBands(page, page.run, [], page.gaps, events, complete ? page.from : Infinity);
 }
 
 export function incidentCells(bands: DependencyBands, key: BandKey) {

@@ -145,13 +145,14 @@ export function DependencyHistory({ onExpired, connections, hostFailed }: Links 
     {page?.writes.failing ? <p className="panel-note err">历史写入失败（自 {stamp(page.writes.since)}）：{page.writes.lastError ?? '未知原因'}；待写 {page.writes.unwritten} 条，巡检与告警照常</p> : null}
     {page && page.writes.dropped > 0 ? <p className="panel-note err">本次运行有 {page.writes.dropped} 条记录未能保存，巡检历史不完整。</p> : null}
     {live.error && page ? <p className="panel-note err">刷新失败：{live.error.message}（显示的是上次结果）</p> : null}
+    {page?.next && older && older.asOf !== page.now ? <p className="panel-note dep-history-unknown" role="status">较早的明细尚未更新，仍显示 {stamp(older.asOf)} 的结果。</p> : null}
     {!page
       ? live.status === 'error' || live.status === 'offline' ? <StatePanel kind="error" title="读取依赖故障时间线失败" detail={live.error?.message ?? '网络离线'} /> : <StatePanel kind="loading" title="加载中…" />
       : rows.length ? <div className="table-wrap"><table className="data dep-history-table">
         <thead><tr><th>依赖</th><th>检测起点</th><th>最近证据</th><th>状态</th><th>持续时长</th><th>通知（入队 / 投递）</th></tr></thead>
         <tbody>{rows.map(row => row.kind === 'event' ? <EventRow key={row.event.id} event={row.event} />
           : <tr key={`gap-${row.gap.from}`} className="dep-history-gap" data-dep-gap>
-            <td colSpan={6}><span className="dep-history-unknown">未知区段：{stamp(row.gap.from)} — {stamp(row.gap.to)}，服务{row.gap.stoppedCleanly ? '正常停止' : '未正常停止'}后到再次启动之间没有采样，依赖状态未知</span></td>
+            <td colSpan={6}><span className="dep-history-unknown">未知区段：{stamp(row.gap.from)} — {stamp(row.gap.to)}，上次运行{row.gap.stoppedCleanly ? '正常停止' : '未正常停止'}，此区间没有采样，依赖状态未知</span></td>
           </tr>)}</tbody>
       </table></div> : <TableEmpty>{key ? '该依赖在此时间范围内没有故障记录' : '此时间范围内没有依赖故障记录'}</TableEmpty>}
     <More more={next !== null} loading={loading} error={error} onMore={() => void loadMore()} />

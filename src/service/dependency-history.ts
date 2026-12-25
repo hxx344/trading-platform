@@ -151,6 +151,7 @@ export function openDependencyHistory({ file, now = Date.now, log = line => proc
     initSql: `
       CREATE TABLE IF NOT EXISTS dependency_runs (run_id TEXT PRIMARY KEY, started_at INTEGER NOT NULL, last_seen_at INTEGER, stopped_at INTEGER);
       CREATE INDEX IF NOT EXISTS dependency_runs_started ON dependency_runs(started_at);
+      CREATE TABLE IF NOT EXISTS dependency_record_losses (run_id TEXT PRIMARY KEY, from_at INTEGER NOT NULL, to_at INTEGER NOT NULL);
       CREATE TABLE IF NOT EXISTS dependency_events (id TEXT PRIMARY KEY, run_id TEXT NOT NULL, dep_key TEXT NOT NULL, title TEXT NOT NULL, subject TEXT NOT NULL,
         detected_at INTEGER NOT NULL, last_evidence_at INTEGER NOT NULL, evidence TEXT NOT NULL, observations INTEGER NOT NULL,
         recovered_at INTEGER, first_recovered_at INTEGER, relapses INTEGER NOT NULL DEFAULT 0, alerted INTEGER NOT NULL DEFAULT 0,
@@ -201,6 +202,13 @@ export function openDependencyHistory({ file, now = Date.now, log = line => proc
   let notices: NoticeRow[] = [];
   const restartUpdates = new Map<string, { healthySeenAt?: number; continuedBy?: string }>();
   let failingSince: number | null = null, lastError: string | null = null, dropped = 0, pruneAt = 0, lastSeenAt: number | null = null, closed = false;
+  let savedDrops = 0, lossStart = Infinity, lossEnd = -Infinity;
+  // A single conservative interval per run survives a restart without changing the actual last sample.
+  function recordLoss(from: number, to: number): void {
+    dropped++;
+    lossStart = Math.min(lossStart, from, to);
+    lossEnd = Math.max(lossEnd, from + 1, to + 1);
+  }
 
   const upsert = db.prepare(`INSERT INTO dependency_events(id, run_id, dep_key, title, subject, detected_at, last_evidence_at, evidence, observations, recovered_at,
       first_recovered_at, relapses, alerted, closed_at, end_reason, prior_id, last_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
@@ -225,7 +233,11 @@ export function openDependencyHistory({ file, now = Date.now, log = line => proc
   const markDirty = (episode: Episode) => {
     dirty.set(episode.id, episode);
     const closedWaiting = [...dirty.values()].filter(item => item.endReason !== null);
-    if (closedWaiting.length > MAX_UNWRITTEN_CLOSED) { dirty.delete(closedWaiting[0]!.id); dropped++; }
+    if (closedWaiting.length > MAX_UNWRITTEN_CLOSED) {
+      const lost = closedWaiting[0]!;
+      dirty.delete(lost.id);
+      recordLoss(lost.detectedAt, Math.max(lost.lastEvidenceAt, lost.recoveredAt ?? 0, lost.closedAt ?? 0));
+    }
   };
 
   function prune(at: number): void {
@@ -249,6 +261,7 @@ export function openDependencyHistory({ file, now = Date.now, log = line => proc
     if (runs > HISTORY_MAX_RUNS) {
       stmt('DELETE FROM dependency_runs WHERE run_id IN (SELECT run_id FROM dependency_runs WHERE run_id != ? ORDER BY rowid LIMIT ?)').run(runId, runs - HISTORY_MAX_RUNS);
     }
+    stmt('DELETE FROM dependency_record_losses WHERE run_id NOT IN (SELECT run_id FROM dependency_runs)').run();
   }
 
   const recorder: IncidentRecorder = {
@@ -286,7 +299,10 @@ export function openDependencyHistory({ file, now = Date.now, log = line => proc
       if (!episode) return;
       if (kind === 'alert' || kind === 'late-recovery') { episode.alerted = true; markDirty(episode); }
       notices.push({ eventId: episode.id, kind, queuedAt: at, outboxId });
-      if (notices.length > MAX_UNWRITTEN_NOTICES) { notices.shift(); dropped++; }
+      if (notices.length > MAX_UNWRITTEN_NOTICES) {
+        const lost = notices.shift()!;
+        recordLoss(lost.queuedAt, lost.queuedAt);
+      }
     },
     closed(key, at, why) {
       const episode = open.get(key);
@@ -295,38 +311,45 @@ export function openDependencyHistory({ file, now = Date.now, log = line => proc
       open.delete(key);
       markDirty(episode);
     },
-    flush(at) {
-      if (closed) return;
-      const episodes = [...dirty.values()], batch = notices, updates = [...restartUpdates];
-      let didPrune = false;
-      try {
-        managed.withImmediateTransaction(() => {
-          touchRun.run(at, runId);
-          for (const e of episodes) {
-            upsert.run(e.id, runId, e.key, e.title, e.subject, e.detectedAt, e.lastEvidenceAt, e.evidence, e.observations, e.recoveredAt, e.firstRecoveredAt,
-              e.relapses, e.alerted ? 1 : 0, e.closedAt, e.endReason, e.priorId, Math.max(e.lastEvidenceAt, e.recoveredAt ?? 0, e.closedAt ?? 0));
-          }
-          for (const n of batch) insertNotice.run(n.eventId, n.kind, n.queuedAt, n.outboxId);
-          for (const [id, update] of updates) {
-            if (update.healthySeenAt !== undefined) setHealthy.run(update.healthySeenAt, id);
-            if (update.continuedBy !== undefined) setContinued.run(update.continuedBy, id);
-          }
-          if (at >= pruneAt || at < pruneAt - PRUNE_EVERY_MS) { prune(at); pruneAt = at + PRUNE_EVERY_MS; didPrune = true; }
-        });
-      } catch (error) {
-        lastError = reason(error);
-        if (failingSince === null) { failingSince = at; log(`依赖故障历史写入失败，之后每轮重试（巡检与告警照常）：${lastError}`); }
-        return;
-      }
-      if (didPrune) managed.checkpointPassive();
-      lastSeenAt = at;
-      if (failingSince !== null) log(`依赖故障历史已恢复写入，期间待写 ${unwritten()} 条${dropped ? `，丢弃 ${dropped} 条` : ''}`);
-      failingSince = null; lastError = null;
-      for (const e of episodes) dirty.delete(e.id);
-      notices = notices.slice(batch.length);
-      for (const [id] of updates) restartUpdates.delete(id);
-    },
+    flush(at) { persist(at, at); },
   };
+
+  // Flushing on shutdown drains pending writes but does not count as another probe.
+  function persist(at: number, sampleAt: number | null): void {
+    if (closed) return;
+    const episodes = [...dirty.values()], batch = notices, updates = [...restartUpdates];
+    let didPrune = false;
+    try {
+      managed.withImmediateTransaction(() => {
+        touchRun.run(sampleAt, runId);
+        if (dropped > savedDrops) {
+          stmt('INSERT OR REPLACE INTO dependency_record_losses(run_id, from_at, to_at) VALUES (?, ?, ?)').run(runId, lossStart, lossEnd);
+        }
+        for (const e of episodes) {
+          upsert.run(e.id, runId, e.key, e.title, e.subject, e.detectedAt, e.lastEvidenceAt, e.evidence, e.observations, e.recoveredAt, e.firstRecoveredAt,
+            e.relapses, e.alerted ? 1 : 0, e.closedAt, e.endReason, e.priorId, Math.max(e.lastEvidenceAt, e.recoveredAt ?? 0, e.closedAt ?? 0));
+        }
+        for (const n of batch) insertNotice.run(n.eventId, n.kind, n.queuedAt, n.outboxId);
+        for (const [id, update] of updates) {
+          if (update.healthySeenAt !== undefined) setHealthy.run(update.healthySeenAt, id);
+          if (update.continuedBy !== undefined) setContinued.run(update.continuedBy, id);
+        }
+        if (at >= pruneAt || at < pruneAt - PRUNE_EVERY_MS) { prune(at); pruneAt = at + PRUNE_EVERY_MS; didPrune = true; }
+      });
+    } catch (error) {
+      lastError = reason(error);
+      if (failingSince === null) { failingSince = at; log(`依赖故障历史写入失败，之后每轮重试（巡检与告警照常）：${lastError}`); }
+      return;
+    }
+    if (didPrune) managed.checkpointPassive();
+    lastSeenAt = sampleAt;
+    savedDrops = dropped;
+    if (failingSince !== null) log(`依赖故障历史已恢复写入，期间待写 ${unwritten()} 条${dropped ? `，丢弃 ${dropped} 条` : ''}`);
+    failingSince = null; lastError = null;
+    for (const e of episodes) dirty.delete(e.id);
+    notices = notices.slice(batch.length);
+    for (const [id] of updates) restartUpdates.delete(id);
+  }
 
   function deliveries(ids: number[]): Map<number, Delivery> | null {
     if (!ids.length || !delivery) return new Map();
@@ -370,12 +393,12 @@ export function openDependencyHistory({ file, now = Date.now, log = line => proc
     }
     const run = { startedAt, lastSeenAt };
     let bands: DependencyBands | undefined;
-    if (!cursor && to > from && failingSince === null && dropped === 0) {
+    if (!cursor && to > from && failingSince === null && dropped === savedDrops) {
       // A long incident starting on an older page can still reach the newest cell. Read only its
       // time bounds, with exactly the same range and dependency filter as the first page.
-      const overview = rows.length <= limit ? null : queryRows(stmt(`SELECT dep_key, detected_at, recovered_at, last_evidence_at, last_at
+      const overview = rows.length <= limit ? null : queryRows(stmt(`SELECT id, dep_key, detected_at, recovered_at, last_evidence_at, last_at
         FROM dependency_events WHERE ${where.join(' AND ')} ORDER BY last_at DESC LIMIT ?`), row => ({
-        key: expectSqliteString(row, 'dep_key'), detectedAt: expectSqliteNumber(row, 'detected_at'),
+        id: expectSqliteString(row, 'id'), key: expectSqliteString(row, 'dep_key'), detectedAt: expectSqliteNumber(row, 'detected_at'),
         recoveredAt: expectSqliteNullableNumber(row, 'recovered_at'), lastEvidenceAt: expectSqliteNumber(row, 'last_evidence_at'),
         lastAt: expectSqliteNumber(row, 'last_at'),
       }), ...params, HISTORY_MAX_EVENTS + 1);
@@ -390,7 +413,16 @@ export function openDependencyHistory({ file, now = Date.now, log = line => proc
       if (overview && overview.length > HISTORY_MAX_EVENTS) completeFrom = Math.max(completeFrom, overview[HISTORY_MAX_EVENTS]!.lastAt + 1);
       const previous = runs.filter(r => r.run_id !== runId && r.started_at < to && r.last_seen_at !== null && r.last_seen_at > from)
         .map(r => ({ startedAt: r.started_at, lastSeenAt: Math.min(r.last_seen_at!, nextStart.get(r.run_id) ?? at) }));
-      bands = dependencyBands({ from, to, now: at }, run, previous, gaps, overview ?? items, completeFrom);
+      const losses = queryRows(stmt('SELECT from_at, to_at FROM dependency_record_losses WHERE from_at <= ? AND to_at > ?'),
+        row => ({ from: expectSqliteNumber(row, 'from_at'), to: expectSqliteNumber(row, 'to_at') }), to, from);
+      // A probe can finish while another is still in flight. Prefer its latest observation just
+      // like view(), including episodes that have only just entered this window.
+      const stored = overview ?? items;
+      const events = dirty.size ? [
+        ...stored.filter(event => !dirty.has(event.id)),
+        ...[...dirty.values()].filter(event => !input.key || event.key === input.key),
+      ] : stored;
+      bands = dependencyBands({ from, to, now: at }, run, previous, [...gaps, ...losses], events, completeFrom);
     }
     const last = page.at(-1);
     return {
@@ -436,7 +468,7 @@ export function openDependencyHistory({ file, now = Date.now, log = line => proc
     close(): void {
       if (closed) return;
       const at = now();
-      recorder.flush(at);
+      persist(at, lastSeenAt);
       try { stmt('UPDATE dependency_runs SET stopped_at = ? WHERE run_id = ?').run(at, runId); } catch { /* the next start still marks the gap */ }
       closed = true;
       stmtCache.clear();

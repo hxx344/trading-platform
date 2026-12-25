@@ -290,6 +290,7 @@ describe('sidebar two-column layout', { concurrency: 2 }, () => {
     blip('binance', now + 60_000);
     for (let i = 0; i < 49; i++) blip('lighter', end - (17 - Math.floor(i / 3)) * 3_600_000 - (i % 3) * 30_000);
     now = end - 1_351_000;
+    history.recorder.flush(now);
     history.close();
     now += 3000;
     history = open();
@@ -337,6 +338,54 @@ describe('sidebar two-column layout', { concurrency: 2 }, () => {
     assert.deepEqual(await series.first().locator('i').evaluateAll(cells => cells.flatMap((cell, i) => cell.className === 'incident' ? [i] : [])),
       [0, 42], '保留 17:15:00 窗口起点和 17:57:35 的两次断流');
     assert.equal(await series.first().locator('i:last-child.clear').count(), 1);
+  });
+
+  test('依赖巡检首页已更新但较早明细刷新失败时标明旧结果，再次刷新后清除', async t => {
+    let now = Date.now() - 86_400_000;
+    const history = openDependencyHistory({ file: ':memory:', now: () => now });
+    t.after(() => history.close());
+    const r = history.recorder;
+    r.problem('market', '行情服务断开', 'market', '超时', now, now);
+    for (let i = 1; i <= 50; i++) {
+      const at = now + 3_600_000 + i * 60_000;
+      r.problem('feed:lighter', '永续行情断流', 'lighter', '断流', at, at);
+      r.healthy('feed:lighter', at + 1000);
+      r.closed('feed:lighter', at + 1000, 'handoff');
+    }
+    now += 86_400_000;
+    r.problem('market', '行情服务断开', 'market', '超时', now, now);
+    r.flush(now);
+    const page = await openSidebarPage(t, viewport, { views: { dependencyHistory: query => history.query(query) } });
+    await page.clock.install({ time: new Date(now) });
+    await page.clock.pauseAt(new Date(now + 5000));
+    await page.route('**/api/host', route => json(route, {
+      generatedAt: now, cpu: { usagePercent: 21, cores: 8, loadAverage: [] }, memory: { usedPercent: 40 }, disks: [],
+      uptimeSeconds: 40_000, process: { rssBytes: 1024, uptimeSeconds: 3600 },
+      connections: [{ id: 'market', label: '行情服务', state: 'ok', detail: '正常' }],
+    }));
+    await openStatusWithPausedClock(page, page.url().split('#')[0] + '?older=1#/status');
+    const panel = page.locator('[data-dep-history]');
+    await panel.getByRole('button', { name: '加载更早的记录' }).click();
+    const market = panel.locator('[data-dep-event]').filter({ hasText: '行情服务断开' });
+    await market.getByText('未恢复（持续中）').waitFor();
+    r.healthy('market', now + 1000);
+    r.closed('market', now + 1000, 'handoff');
+    now += 30 * 60_000;
+    r.flush(now);
+    const olderUrl = '**/api/dependencies/history?*before=*';
+    await page.route(olderUrl, route => json(route, { error: '暂不可用' }, 503), { times: 1 });
+    const failure = page.waitForResponse(olderUrl);
+    await page.clock.fastForward(10_500);
+    assert.equal((await failure).status(), 503);
+    const stale = panel.getByText(/较早的明细尚未更新/);
+    await stale.waitFor();
+    assert.match(await market.innerText(), /未恢复/);
+    assert.equal(await panel.locator('.incident-series i:last-child.clear').count(), 1);
+    now += 10_000;
+    r.flush(now);
+    await page.clock.fastForward(10_500);
+    await market.getByText('已恢复', { exact: true }).waitFor();
+    await stale.waitFor({ state: 'detached' });
   });
 
   test('移动端 390×844 与窄桌面 800×600：抽屉两列展示无溢出且 Esc 可关闭', async t => {

@@ -27,6 +27,8 @@ import { COST_BLOCK, openEconomics, openEconomicsBlock, THIN_BLOCK, type Directi
 
 export const LIVE_SETTINGS_KEY = 'liveSettings', LIVE_RUNTIME_KEY = 'liveRuntime';
 export const LIVE_EXEC_KEY = 'liveExec', LIVE_SKIP_STATS_KEY = 'liveSkipStats';
+/** 双腿实盘独占 clientId 号段 [1, 2^45 - 1]，与 scalp-live / order-bench / maker-engine / double-maker 物理隔离。 */
+export const LIVE_CLIENT_ID_MAX = 2 ** 45 - 1;
 /** v0.118.0 起新增的执行参数另存一个键：liveExec 保持原字段集合，回滚后旧版本仍读得懂它。 */
 export const LIVE_EXEC_MORE_KEY = 'liveExecMore';
 /** v0.119.0 起新增的开仓刹车另存一个键，前两个键的字段集合保持不变。 */
@@ -104,6 +106,7 @@ type LegName = 'a' | 'b';
 type Side = 'buy' | 'sell';
 export interface LiveLeg {
   /** 旧持仓可能没有归属证据。 */ accountHash?: string;
+  /** Lighter 多分片模式下该腿实际落仓绑定的子账户编号（平仓/回补/强平减险定向路由同一分片）。 */ accountIndex?: number;
   venue: LiveVenue; /** 账户持仓里的代码（Hyperliquid 带 io:/xyz: 前缀）。 */ symbol: string; /** 开仓方向。 */ side: Side;
   /** 开仓成交量与成交额（数量 × 价格之和）。 */ qty: number; entryQuote: number;
   /** 已平掉的数量与成交额。 */ exitQty: number; exitQuote: number;
@@ -172,6 +175,7 @@ export interface LiveSignal {
 }
 export interface PendingOrder {
   accountHash?: string;
+  accountIndex?: number;
   leg: LegName; purpose: 'open' | 'hedge' | 'flatten' | 'close'; side: Side; qty: number; limit: number; reduceOnly: boolean; clientId: number; sentAt: number;
   expectedPrice?: number; signalAt?: number;
 }
@@ -181,6 +185,7 @@ export interface LiveOrderTelemetry {
   role: LiveOrderRole;
   leg: LegName;
   venue: LiveVenue;
+  accountIndex?: number;
   side: Side;
   clientId: number;
   qty: number;
@@ -449,7 +454,8 @@ export function createLiveTrader(deps: LiveDeps) {
     }
   }
   const alerts: LiveAlert[] = [];
-  let lastClientId = Math.max(0, Number(runtime.lastClientId) || 0, ...[...active.values()].flatMap(position => [position.pending?.clientId ?? 0, position.pendingB?.clientId ?? 0]));
+  const safeRuntimeLastId = typeof runtime.lastClientId === 'number' && Number.isSafeInteger(runtime.lastClientId) && runtime.lastClientId > 0 && runtime.lastClientId <= LIVE_CLIENT_ID_MAX ? runtime.lastClientId : 0;
+  let lastClientId = Math.max(0, safeRuntimeLastId, ...[...active.values()].flatMap(position => [position.pending?.clientId ?? 0, position.pendingB?.clientId ?? 0]).filter(id => id <= LIVE_CLIENT_ID_MAX));
   let sequence = 0, busy = false, dirty = false, reschedulePending = false, lastSkip: { at: number; symbol: string; reason: string } | null = null;
   const unsavedDrafts = new WeakSet<LivePosition>();
   const parallelDepthTier = new WeakMap<LivePosition, 'both' | 'partial' | 'unverified'>();
@@ -1590,6 +1596,9 @@ export function createLiveTrader(deps: LiveDeps) {
   function apply(position: LivePosition, slot: 'pending' | 'pendingB', pending: PendingOrder, outcome: Extract<OrderOutcome, { kind: 'done' }>, info: LegInfo, confirmSourceFallback: OrderConfirmSource | 'account', prePlaceMs = 0): void {
     // 成交量超过委托量的回报在进来之前已被拦下，这里把容差内的零头收齐。
     const leg = position[pending.leg], filled = Math.max(0, Math.min(outcome.filledQty, pending.qty));
+    if (pending.accountIndex !== undefined && leg.accountIndex === undefined) {
+      leg.accountIndex = pending.accountIndex;
+    }
     const price = outcome.avgPrice ?? pending.limit;
     if (filled > 0) {
       if (outcome.avgPrice === null) leg.estimated = true;
@@ -1609,6 +1618,7 @@ export function createLiveTrader(deps: LiveDeps) {
       role: orderRoleOf(pending),
       leg: pending.leg,
       venue: leg.venue,
+      ...(pending.accountIndex !== undefined ? { accountIndex: pending.accountIndex } : {}),
       side: pending.side,
       clientId: pending.clientId,
       qty: pending.qty,
@@ -1668,8 +1678,22 @@ export function createLiveTrader(deps: LiveDeps) {
     // 服务正在停止：不落意图、不发（信号已经中止，发出去也只会被记成结果未知）。
     if (deps.stopped?.()) throw new NotSentError('服务正在停止');
     const at = now();
+    const prevLastClientId = lastClientId;
     const committed = specs.map(spec => {
-      const pend: PendingOrder = { ...spec.order, accountHash: position[spec.order.leg].accountHash, clientId: lastClientId = Math.max(lastClientId + 1, at), sentAt: at };
+      const nextId = Math.max(lastClientId + 1, at);
+      if (nextId > LIVE_CLIENT_ID_MAX) {
+        lastClientId = prevLastClientId;
+        throw new NotSentError('双腿实盘委托自编号已超出安全号段上限');
+      }
+      lastClientId = nextId;
+      const inheritedAccountIndex = spec.order.accountIndex ?? position[spec.order.leg].accountIndex;
+      const pend: PendingOrder = {
+        ...spec.order,
+        accountHash: position[spec.order.leg].accountHash,
+        ...(inheritedAccountIndex !== undefined ? { accountIndex: inheritedAccountIndex } : {}),
+        clientId: nextId,
+        sentAt: at,
+      };
       return { ...spec, venue: position[spec.order.leg].venue, pend };
     });
     runtime.lastClientId = lastClientId;
@@ -1823,6 +1847,11 @@ export function createLiveTrader(deps: LiveDeps) {
       }
     }
     if (anyUnknown) {
+      for (const entry of committed) {
+        if (entry.pend.accountIndex !== undefined && position[entry.pend.leg].accountIndex === undefined) {
+          position[entry.pend.leg].accountIndex = entry.pend.accountIndex;
+        }
+      }
       position.retryAt = now() + 2_000;
       try { save(position); } catch { /* pending 槽位已先落库 */ }
       return false;
@@ -1863,8 +1892,16 @@ export function createLiveTrader(deps: LiveDeps) {
     const keys = deps.keys.read().keys, leg = position[pending.leg], venue = leg.venue, age = now() - pending.sentAt;
     const binding = bindingProblem(position, keys);
     if (binding) return binding;
+    const trader = deps.trader(venue, keys);
+    if (pending.accountIndex === undefined) {
+      const bound = (trader as { boundAccountOf?: (clientId: number) => number | null }).boundAccountOf?.(pending.clientId);
+      if (typeof bound === 'number' && Number.isSafeInteger(bound)) {
+        pending.accountIndex = bound;
+        if (leg.accountIndex === undefined) leg.accountIndex = bound;
+      }
+    }
     let queried: ResolveOutcome;
-    try { queried = validateOrderOutcome(await deps.trader(venue, keys).resolve(pendingVenueOrder(pending, info), pending.sentAt, deps.signalFor), pending, info); }
+    try { queried = validateOrderOutcome(await trader.resolve(pendingVenueOrder(pending, info), pending.sentAt, deps.signalFor), pending, info); }
     catch (error) { queried = { kind: 'unknown', reason: `查单失败：${scrub(message(error))}` }; }
     let outcome: OrderOutcome = queried.kind === 'done' ? queried : { kind: 'unknown', reason: queried.reason };
     if (queried.kind !== 'done' && !isAccountRecoveryBlocked(queried) && age >= Math.max(POSITION_CHECK_MS[venue], ORDER_EXPIRY_MS[venue])) {
@@ -3869,13 +3906,40 @@ export function createLiveTrader(deps: LiveDeps) {
         }
         const keys = deps.keys.read().keys;
         if (!accountHashOf(pair.a.venue as LiveVenue, keys) || !accountHashOf(pair.b.venue as LiveVenue, keys)) { skip(pair.key, '交易凭据已变化'); return; }
-        const leg = (info: LegInfo, side: Side): LiveLeg => ({ venue: info.venue as LiveVenue, accountHash: accountHashOf(info.venue as LiveVenue, keys)!, symbol: positionSymbol(info), side, qty: 0, entryQuote: 0, exitQty: 0, exitQuote: 0, feesUsd: 0, estimated: false, market: info.market, code: info.symbol });
+        let inheritedShardA: number | undefined;
+        let inheritedShardB: number | undefined;
+        if (netMeta?.targets.length) {
+          const targetItems = netMeta.targets.map(t => active.get(t.id)).filter((p): p is LivePosition => Boolean(p));
+          const shardsA = new Set(targetItems.map(p => p.a.accountIndex));
+          const shardsB = new Set(targetItems.map(p => p.b.accountIndex));
+          if (shardsA.size > 1 || shardsB.size > 1) {
+            skip(pair.key, '跨子账户分片持仓不支持单笔汇总跨片减仓，改走按分片独立减仓');
+            return;
+          }
+          inheritedShardA = targetItems[0]?.a.accountIndex;
+          inheritedShardB = targetItems[0]?.b.accountIndex;
+        }
+        const leg = (info: LegInfo, side: Side, accountIndex?: number): LiveLeg => ({
+          venue: info.venue as LiveVenue,
+          accountHash: accountHashOf(info.venue as LiveVenue, keys)!,
+          ...(accountIndex !== undefined ? { accountIndex } : {}),
+          symbol: positionSymbol(info),
+          side,
+          qty: 0,
+          entryQuote: 0,
+          exitQty: 0,
+          exitQuote: 0,
+          feesUsd: 0,
+          estimated: false,
+          market: info.market,
+          code: info.symbol,
+        });
         const id = `l${time.toString(36)}-${(++sequence).toString(36)}`;
         const position: LivePosition = {
           // paperId 取自己的编号：本版本不读它；回滚到 v0.111.2 时旧版本找不到这个编号的模拟持仓，会立即只减仓平掉（docs/dexspread.md 18.3）。
           id, paperId: id, symbol: pair.key, direction: signal.direction, ratio: pair.ratio, state: 'opening', step: 'a',
           ...(parallel && { openMode: 'parallel_ioc' }),
-          openedAt: time, updatedAt: time, closedAt: null, a: leg(pair.a, legA.side), b: leg(pair.b, legB.side),
+          openedAt: time, updatedAt: time, closedAt: null, a: leg(pair.a, legA.side, inheritedShardA), b: leg(pair.b, legB.side, inheritedShardB),
           ...(!parallel && first === 'b' && { first }),
           plan: { qty: Number(legA.qty), limit: Number(legA.limit), bLimit: Number(legB.limit), expected: legA.expected, ...((parallel || first === 'b' || l2Band || Boolean(netMeta)) && { bQty: Number(legB.qty), bExpected: legB.expected }) },
           pending: null, tries: 0, retryAt: 0, closeReason: null, singleLeg: false, netUsd: null, note: '',
@@ -4115,7 +4179,7 @@ export function createLiveTrader(deps: LiveDeps) {
         && qB >= stepB - 1e-12
         && Math.abs(oldTotalA - qA) < stepA * 0.99
         && Math.abs(oldTotalB - qB) < stepB * 0.99;
-      if (!balanced) {
+      if (!balanced || targets.some(item => item.a.accountIndex !== firstTarget.a.accountIndex || item.b.accountIndex !== firstTarget.b.accountIndex)) {
         return fallbackBatchClosing();
       }
 
@@ -4146,6 +4210,7 @@ export function createLiveTrader(deps: LiveDeps) {
         a: {
           venue: firstTarget.a.venue,
           ...(firstTarget.a.accountHash && { accountHash: firstTarget.a.accountHash }),
+          ...(firstTarget.a.accountIndex !== undefined && { accountIndex: firstTarget.a.accountIndex }),
           symbol: firstTarget.a.symbol,
           side: sideA,
           qty: 0,
@@ -4160,6 +4225,7 @@ export function createLiveTrader(deps: LiveDeps) {
         b: {
           venue: firstTarget.b.venue,
           ...(firstTarget.b.accountHash && { accountHash: firstTarget.b.accountHash }),
+          ...(firstTarget.b.accountIndex !== undefined && { accountIndex: firstTarget.b.accountIndex }),
           symbol: firstTarget.b.symbol,
           side: sideB,
           qty: 0,

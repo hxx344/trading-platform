@@ -218,6 +218,38 @@ export function VarLighterMaker({
     done: () => '观察模式模拟盘统计已重置',
   });
 
+  const handleCloseLivePosition = (pairKey: string) => opWrite.confirmAndRun({
+    key: `maker-close:${pairKey}`,
+    confirm: {
+      title: '实盘双腿只减仓急平',
+      message: `将先撤清 ${pairKey} 在途慢腿挂单，再向双腿按保护限价发送 reduceOnly IOC 平仓单。确认执行？`,
+      confirmLabel: '确认实盘平仓',
+      tone: 'danger',
+    },
+    send: async () => {
+      const res = await dexCommand('maker-close', { pairKey, reason: 'manual' });
+      await Promise.all([live.refresh().catch(() => {}), telemetry.refresh().catch(() => {}), onStateChanged().catch(() => {})]);
+      return res;
+    },
+    done: () => `已提交 ${pairKey} 实盘双腿平仓`,
+  });
+
+  const handleClearLiveAttention = (pairKey: string) => opWrite.confirmAndRun({
+    key: `maker-clear-attention:${pairKey}`,
+    confirm: {
+      title: '确认已在交易所核对并解除实盘锁定',
+      message: `请确认已在 Hyperliquid 与 Lighter 核对并人工处理 ${pairKey} 的残余敞口或 ADL 待核记录。解除后该配对将恢复正常状态。`,
+      confirmLabel: '已核对，解除锁定',
+      tone: 'danger',
+    },
+    send: async () => {
+      const res = await dexCommand('maker-clear-attention', { pairKey });
+      await Promise.all([live.refresh().catch(() => {}), telemetry.refresh().catch(() => {}), onStateChanged().catch(() => {})]);
+      return res;
+    },
+    done: () => `已解除 ${pairKey} 实盘人工确认锁定`,
+  });
+
   const filteredCandidates = data.candidates.filter(c => {
     if (venueFilter) {
       const ext = c as MakerView['candidates'][number] & MakerCandidateM2Ext;
@@ -274,6 +306,27 @@ export function VarLighterMaker({
         {liveStatus.pendingReconcilePairs.length > 0 ? `原号待核挂起（阻塞同对新单）：${liveStatus.pendingReconcilePairs.join('、')}；` : ''}
         {liveStatus.attentionPairs.length > 0 ? `残腿/对冲待人工确认：${liveStatus.attentionPairs.join('、')}；` : ''}
         {liveStatus.adlIncidents.filter(a => a.status !== 'done').map(a => `ADL 同步减仓 ${a.pairKey}（${a.status}，已减 ${a.reducedQty}/${a.adlQty}）`).join('；')}
+        {[...new Set([
+          ...liveStatus.attentionPairs,
+          ...liveStatus.adlIncidents.filter(a => a.status === 'manual_review').map(a => a.pairKey),
+        ])].length > 0 ? (
+          <div className="vl-actions">
+            {[...new Set([
+              ...liveStatus.attentionPairs,
+              ...liveStatus.adlIncidents.filter(a => a.status === 'manual_review').map(a => a.pairKey),
+            ])].map(pk => (
+              <button
+                key={pk}
+                type="button"
+                className="button secondary"
+                disabled={opWrite.busy !== null}
+                onClick={() => void handleClearLiveAttention(pk)}
+              >
+                核对后解除 {pk} 锁定
+              </button>
+            ))}
+          </div>
+        ) : null}
       </Callout>
     ) : null}
 
@@ -862,6 +915,16 @@ export function VarLighterMaker({
                       <small className="vl-dim">
                         +1s {formatSignedBps(pos.markout1sBps, 1)} · +10s {formatSignedBps(pos.markout10sBps, 1)}
                       </small>
+                      {pos.mode === 'live' && pos.qty > 0 ? (
+                        <button
+                          type="button"
+                          className="button ghost"
+                          disabled={opWrite.busy !== null || pos.closingPending}
+                          onClick={() => void handleCloseLivePosition(pos.pairKey)}
+                        >
+                          {pos.closingPending ? '平仓中…' : '实盘平仓'}
+                        </button>
+                      ) : null}
                     </div>
                   </td>
                 </tr>

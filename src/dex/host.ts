@@ -2,6 +2,7 @@
 // 模块只读公开行情与（有 Var token 时）登录后的询价、只写自己的 varlighter.sqlite，打不开库或采集出错都不影响别的服务。
 import { join } from 'node:path';
 import { createVarLighterEngine, VarLighterError, type VarLighterEngine } from '../varlighter/engine.ts';
+import { DoubleMakerConfigError } from '../varlighter/double-maker.ts';
 import type { Connect, FetchLike } from '../varlighter/feeds.ts';
 import { LeadError } from '../varlighter/lead.ts';
 import { OrderBenchError } from '../varlighter/order-bench.ts';
@@ -61,6 +62,11 @@ export interface VarLighterViews {
   makerConfig(body: unknown, command?: DexCommandWrite): unknown;
   makerStop(body: unknown, command?: DexCommandWrite): unknown;
   makerResetPaper(command?: DexCommandWrite): unknown;
+  makerClose(body: unknown, command?: DexCommandWrite): Promise<unknown> | unknown;
+  makerClearAttention(body: unknown, command?: DexCommandWrite): unknown;
+  doubleMaker(): unknown;
+  doubleMakerConfig(body: unknown, command?: DexCommandWrite): unknown;
+  doubleMakerAcknowledge(body: unknown, command?: DexCommandWrite): unknown;
   arb(): unknown;
   arbHistory(symbol: string | null, hours: string | null, points?: string | null): Promise<unknown> | unknown;
   arbConfig(body: unknown, command?: DexCommandWrite): Promise<unknown> | unknown;
@@ -147,6 +153,11 @@ export function varLighterViews(holder: VarLighterHolder): VarLighterViews {
     makerConfig: (body, command) => engine().views.makerConfig(body, command),
     makerStop: (body, command) => engine().views.makerStop(body, command),
     makerResetPaper: command => engine().views.makerResetPaper(command),
+    makerClose: (body, command) => engine().views.makerClose(body, command),
+    makerClearAttention: (body, command) => engine().views.makerClearAttention(body, command),
+    doubleMaker: () => engine().views.doubleMaker(),
+    doubleMakerConfig: (body, command) => engine().views.doubleMakerConfig(body, command),
+    doubleMakerAcknowledge: (body, command) => engine().views.doubleMakerAcknowledge(body, command),
     arb: () => engine().views.arb(),
     arbHistory: (symbol, hours, points) => engine().views.arbHistory(symbol, hours === null ? undefined : hours, points === null || points === undefined ? undefined : points),
     arbConfig: (body, command) => engine().views.arbConfig(body, command),
@@ -178,7 +189,7 @@ export function varLighterViews(holder: VarLighterHolder): VarLighterViews {
       if (error instanceof VarLighterError || error instanceof LeadError || error instanceof OrderBenchError) {
         return { status: error.status, body: { code: error.code, message: error.message }, internal: false };
       }
-      if (error instanceof ParamsError) return { status: 400, body: { code: 'invalid_params', message: error.message }, internal: false };
+      if (error instanceof ParamsError || error instanceof DoubleMakerConfigError) return { status: 400, body: { code: 'invalid_params', message: error.message }, internal: false };
       return { status: 500, body: { code: 'internal', message: 'Var/Lighter 模块内部错误' }, internal: true };
     },
   };
@@ -314,6 +325,10 @@ export const DEX_PAGE_WRITE_PATHS = [
   'maker/config',
   'maker/stop',
   'maker/reset-paper',
+  'maker/close',
+  'maker/clear-attention',
+  'double-maker/config',
+  'double-maker/acknowledge',
   'arb/config',
   'arb/backtest',
   'entropy-cost/sync',
@@ -381,6 +396,11 @@ export async function routePage(views: VarLighterViews, request: DexPageRequest,
     if (method === 'POST' && path === 'maker/config') return { status: 200, body: views.makerConfig(body, command) };
     if (method === 'POST' && path === 'maker/stop') return { status: 200, body: views.makerStop(body, command) };
     if (method === 'POST' && path === 'maker/reset-paper') return { status: 200, body: views.makerResetPaper(command) };
+    if (method === 'POST' && path === 'maker/close') return { status: 200, body: await views.makerClose(body, command) };
+    if (method === 'POST' && path === 'maker/clear-attention') return { status: 200, body: views.makerClearAttention(body, command) };
+    if (method === 'GET' && path === 'double-maker') return { status: 200, body: views.doubleMaker() };
+    if (method === 'POST' && path === 'double-maker/config') return { status: 200, body: views.doubleMakerConfig(body, command) };
+    if (method === 'POST' && path === 'double-maker/acknowledge') return { status: 200, body: views.doubleMakerAcknowledge(body, command) };
     if (method === 'GET' && path === 'arb') return { status: 200, body: views.arb() };
     if (method === 'GET' && path === 'arb/history') {
       const q = parseArbHistoryQuery(query);

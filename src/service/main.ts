@@ -21,7 +21,7 @@ import { createExecutor, type Executor, type ExternalConflictCheck } from '../ex
 import { PASSWORD_FILE, hashPassword, loadPasswordHash } from '../login-password.ts';
 import { createMarketClient, type MarketClient } from '../market/ipc.ts';
 import type { PerpetualMonitor } from '../monitor/perpetual.ts';
-import { fundingSignal, type FundingQuoteReader } from '../native-spread/funding-guard.ts';
+import { detectFundingLegSwitch, fundingSignal, type FundingQuoteReader } from '../native-spread/funding-guard.ts';
 import { createNativeDepth, type NativeDepth } from '../native-spread/execution-depth.ts';
 import { createNativeRules } from '../native-spread/rules.ts';
 import type { FlashView } from '../news/feed.ts';
@@ -134,6 +134,19 @@ export async function wireService(
       nativeRules: (db, hooks) => createNativeRules(db, {
         ...hooks,
         funding: pair => fundingQuote ? fundingSignal(pair, fundingQuote, now()) : null,
+        fundingSwitch: (pair, currentGapPct) => {
+          if (!fundingQuote) return null;
+          const activeVenues = [...new Set<Venue>([
+            ...executor.accounts().map(a => a.venue),
+            ...(configuredExternalVenues?.() ?? []),
+          ])];
+          const openAnnPct = 'automation' in pair && pair.automation && typeof pair.automation === 'object'
+            && 'funding' in (pair.automation as Record<string, unknown>)
+            && (pair.automation as { funding?: { openAnnPct?: number } }).funding?.openAnnPct !== undefined
+            ? (pair.automation as { funding: { openAnnPct: number } }).funding.openAnnPct
+            : currentGapPct;
+          return detectFundingLegSwitch(pair, currentGapPct, { openAnnPct }, fundingQuote, now(), activeVenues);
+        },
       }),
     } : {}),
     ...(checkExternalNativeConflict ? { checkExternalNativeConflict } : {}),

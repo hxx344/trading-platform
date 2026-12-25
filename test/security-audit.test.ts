@@ -2642,7 +2642,7 @@ test('Issue #268: 生产写路由与高危二次校验全覆盖门禁（真实�
       // GET 路径
       'state', 'report-summary', 'overview-summary', 'symbol', 'samples', 'ticks', 'signals',
       'readiness', 'accounts', 'live', 'scalp', 'scalp/telemetry', 'scalp/profit',
-      'maker', 'maker/telemetry', 'arb', 'arb/history', 'entropy-cost',
+      'maker', 'maker/telemetry', 'double-maker', 'arb', 'arb/history', 'entropy-cost',
       'rebate-ledger', 'rebate-ledger/', 'lead', 'lead/analyze',
       'order-bench', 'order-bench/request-status',
       // 查询参数名与错误码
@@ -2865,6 +2865,15 @@ test('Issue #268: 独立期望分类矩阵、方法/规范化路径一致性与�
     // 人工核清 / 强放 / 规则与事件变更 / 熔断基线重置 / 告警策略与日报机器人凭据（standard scope，须短时校验，不放宽到交易模式）
     { path: `/api/jobs/${SAMPLE_UUID}/acknowledge`, category: 'force_unwind', scope: 'standard', versioned: true },
     { path: '/api/native-spread/manual-position', category: 'force_unwind', scope: 'standard' },
+    { path: '/api/native-spread/adl/acknowledge', category: 'force_unwind', scope: 'standard' },
+    { path: '/api/varlighter/maker/close', category: 'force_unwind', scope: 'trade' },
+    { path: '/api/varlighter/commands/v1/maker-close', category: 'force_unwind', scope: 'trade' },
+    { path: '/api/varlighter/maker/clear-attention', category: 'force_unwind', scope: 'standard' },
+    { path: '/api/varlighter/commands/v1/maker-clear-attention', category: 'force_unwind', scope: 'standard' },
+    { path: '/api/varlighter/double-maker/config', category: 'live_start', scope: 'standard' },
+    { path: '/api/varlighter/commands/v1/double-maker-config', category: 'live_start', scope: 'standard' },
+    { path: '/api/varlighter/double-maker/acknowledge', category: 'force_unwind', scope: 'standard' },
+    { path: '/api/varlighter/commands/v1/double-maker-acknowledge', category: 'force_unwind', scope: 'standard' },
     { path: `/api/oil/rules/${SAMPLE_UUID}/update`, category: 'live_start', scope: 'standard' },
     { path: `/api/oil/rules/${SAMPLE_UUID}/reset`, category: 'force_unwind', scope: 'standard', versioned: true },
     { path: `/api/oil/rules/${SAMPLE_UUID}/delete`, category: 'live_start', scope: 'standard', versioned: true },

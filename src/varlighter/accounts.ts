@@ -61,6 +61,8 @@ export interface AccountSnapshot {
   lighterTier?: LighterAccountTierStatus | null;
   /** 同 L1 已配置的 Lighter 子账户分片数量（1..4）。 */
   lighterShardCount?: number;
+  /** 多分片模式下按子账户编号索引的原始分片持仓（供平仓/减险定向路由原持仓所在子账户）。 */
+  lighterShardPositions?: Record<number, AccountPosition[]>;
 }
 export interface AccountTrade {
   id: string;
@@ -594,9 +596,12 @@ export async function fetchShardedLighterAccount(
   const base = fulfilled.length === 1
     ? fulfilled[0]!.value.parsed
     : mergeLighterShardSnapshots(fulfilled.map(item => item.value.parsed));
+  const lighterShardPositions: Record<number, AccountPosition[]> | undefined = indices.length > 1
+    ? Object.fromEntries(indices.map((idx, i) => [idx, fulfilled[i]!.value.parsed.positions]))
+    : undefined;
 
   if (!options?.includeLighterTier) {
-    return indices.length > 1 ? { ...base, lighterShardCount: indices.length } : base;
+    return indices.length > 1 ? { ...base, lighterShardCount: indices.length, lighterShardPositions } : base;
   }
 
   const mergedRaw = synthesizeMergedRawAccountForTier(fulfilled.map(item => item.value.raw), indices[0]!);
@@ -615,6 +620,7 @@ export async function fetchShardedLighterAccount(
     ...base,
     lighterTier,
     lighterShardCount: lighterAccountIndicesOf(account).length,
+    ...(lighterShardPositions ? { lighterShardPositions } : {}),
   };
 }
 

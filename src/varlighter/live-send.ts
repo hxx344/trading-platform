@@ -41,10 +41,17 @@ export function startCommittedOrders<T extends CommittedOrder>(
     return { mode: 'batch', response: trader.placeBatch(batch, options.signalFor, options.batchGuard()) };
   }
   const responses = orders.map(async entry => {
-    const outcome = await options.traderFor(entry.venue).place({
+    const trader = options.traderFor(entry.venue);
+    const outcome = await trader.place({
       ...pendingVenueOrder(entry.pend, entry.info),
       beforeSend: () => options.beforeSend(entry),
     }, options.signalFor);
+    if (entry.pend.accountIndex === undefined) {
+      const bound = (trader as { boundAccountOf?: (clientId: number) => number | null }).boundAccountOf?.(entry.pend.clientId);
+      if (typeof bound === 'number' && Number.isSafeInteger(bound)) {
+        entry.pend.accountIndex = bound;
+      }
+    }
     return validateOrderOutcome(outcome, entry.pend, entry.info);
   });
   return { mode: 'individual', responses };

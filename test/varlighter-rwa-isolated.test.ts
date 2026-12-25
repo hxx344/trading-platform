@@ -48,6 +48,11 @@ import {
   type VenueId,
 } from '../src/varlighter/model.ts';
 import { openVarLighterStore } from '../src/varlighter/store.ts';
+import { createDoubleMakerEngine, DoubleMakerConfigError } from '../src/varlighter/double-maker.ts';
+import { createMakerEngine } from '../src/varlighter/maker-engine.ts';
+import { DEFAULT_MAKER_CONFIG, DEFAULT_MAKER_PAIR, parseMakerConfig, parseMakerPairKey } from '../src/varlighter/maker-types.ts';
+import { createVarLighterEngine, readCustomPair } from '../src/varlighter/engine.ts';
+import type { VenueTrader } from '../src/varlighter/orders.ts';
 
 const T0 = Date.parse('2026-12-25T15:00:00Z');
 const MAIN_ADDR = '0x1111111111111111111111111111111111111111';
@@ -647,4 +652,144 @@ test('MarginGuardian 端到端逐仓强平巡检：<15% 告警、<10% 精确双�
   await guardian.runCycle(cfg, new AbortController().signal);
   assert.equal(closeCalls.length, 5);
   assert.equal(closeCalls[4]!.id, 'pos-tsla-risk');
+});
+
+test('R3 Track-B [P0-1]：double-maker、maker 与手动配对三处入口全链路拦截 SP500↔SPX 与市值/每股 1:1 裸配', async t => {
+  const dir = makeTempDir('rwa-unit-guard-');
+  const store = openVarLighterStore(path.join(dir, 'vl.sqlite'));
+  let engineRef: ReturnType<typeof createVarLighterEngine> | null = null;
+  t.after(() => {
+    engineRef?.close();
+    try { store.close(); } catch { /* engineRef.close() 已关库 */ }
+    removeTempDir(dir);
+  });
+
+  // 1) double-maker 入口硬拦截 SP500↔SPX、io:ANTH↔ANT (ratio=1)，并拦截非 closeOnly 下 >5% 跨资产实时价差
+  let sentCount = 0;
+  const dummyTrader: VenueTrader = {
+    async placeAlo() { sentCount++; return { kind: 'resting', oid: 1, note: 'ok' }; },
+    async cancelByCloid() { return { kind: 'canceled', note: 'ok' }; },
+    async queryOrderStatus(o) {
+      return { kind: 'order', status: 'open', working: true, terminalCanceled: false, filledQty: 0, origQty: o.qty, oid: 1, placeChainAt: T0, statusChainAt: T0, note: 'open' };
+    },
+    async place(o) { sentCount++; return { kind: 'done', filledQty: o.qty, avgPrice: o.limit, note: 'ok' }; },
+    async resolve(o) { return { kind: 'done', filledQty: 0, avgPrice: o.limit, note: 'ok' }; },
+  };
+  const dm = createDoubleMakerEngine({ hlTrader: dummyTrader, lighterTrader: dummyTrader, now: () => T0 });
+  await assert.rejects(
+    () => dm.stepPair(
+      {
+        pairKey: 'xyz:SP500|lighter:SPX',
+        symbol: 'SP500',
+        hlVenue: 'xyz',
+        lighterVenue: 'lighter',
+        hlMarket: mkSpec('xyz', 'SP500', 6050, { coin: 'xyz:SP500' }),
+        lighterMarket: mkSpec('lighter', 'SPX', 0.30),
+      },
+      { equityUsd: 20_000, quotes: { 'xyz:SP500|lighter:SPX': { hl: { bid: 6049, ask: 6051, at: T0 }, lighter: { bid: 0.30, ask: 0.31, at: T0 } } } },
+    ),
+    DoubleMakerConfigError,
+  );
+  await assert.rejects(
+    () => dm.stepPair(
+      {
+        pairKey: 'entropy:ANTH|lighter:ANT',
+        symbol: 'ANTH',
+        hlVenue: 'entropy',
+        lighterVenue: 'lighter',
+        hlMarket: mkSpec('entropy', 'ANTH', 2770, { coin: 'io:ANTH' }),
+        lighterMarket: mkSpec('lighter', 'ANT', 157),
+        ratio: 1,
+      },
+      { equityUsd: 20_000, quotes: { 'entropy:ANTH|lighter:ANT': { hl: { bid: 2769, ask: 2771, at: T0 }, lighter: { bid: 156, ask: 158, at: T0 } } } },
+    ),
+    DoubleMakerConfigError,
+  );
+  // 同名合约但实时中间价偏离 > 5%（IDENTITY_MAX_GAP_BPS = 500 bps）时非 closeOnly 必须 0 发单
+  const wideGapState = await dm.stepPair(
+    {
+      pairKey: 'xyz:NVDA|lighter:NVDA',
+      symbol: 'NVDA',
+      hlVenue: 'xyz',
+      lighterVenue: 'lighter',
+      hlMarket: mkSpec('xyz', 'NVDA', 140, { coin: 'xyz:NVDA' }),
+      lighterMarket: mkSpec('lighter', 'NVDA', 140),
+    },
+    { equityUsd: 20_000, quotes: { 'xyz:NVDA|lighter:NVDA': { hl: { bid: 200, ask: 201, at: T0 }, lighter: { bid: 130, ask: 131, at: T0 } } } },
+  );
+  assert.equal(wideGapState.phase, 'idle');
+  assert.equal(sentCount, 0, '超过 IDENTITY_MAX_GAP_BPS 的异构报价严禁发双挂单');
+
+  // 2) maker-types 与 maker-engine 入口硬拦截 SP500↔SPX 与市值/每股 1:1 裸配（即使数值价格偶然落入 5% 内）
+  assert.equal(parseMakerPairKey('lighter:SPX|xyz:SP500'), null);
+  assert.equal(parseMakerPairKey('lighter:ANT|entropy:ANTH'), null);
+  assert.equal(parseMakerPairKey('rh:OPENAI|entropy:OAI'), null);
+  assert.throws(() => parseMakerConfig({
+    ...DEFAULT_MAKER_CONFIG,
+    pairs: { 'lighter:SPX|xyz:SP500': { ...DEFAULT_MAKER_PAIR, enabled: true } },
+  }), /配对键无效/);
+
+  const maker = createMakerEngine({
+    store,
+    now: () => T0,
+    monoNow: () => T0,
+    log: () => {},
+    getVenueMarkets: v => v === 'rh'
+      ? [mkSpec('rh', 'OPENAI', 300)]
+      : v === 'entropy'
+        ? [mkSpec('entropy', 'OAI', 302, { coin: 'io:OAI' })]
+        : [],
+    getVenueMarket: (v, s) => v === 'rh' && s === 'OPENAI'
+      ? mkSpec('rh', 'OPENAI', 300)
+      : v === 'entropy' && s === 'OAI'
+        ? mkSpec('entropy', 'OAI', 302, { coin: 'io:OAI' })
+        : undefined,
+    getStream: () => null,
+    isDepthSubscribed: () => false,
+    isDepthSlotFull: () => false,
+    streamsRunning: () => false,
+    // 即使外部快照含价格偶然接近 300 vs 302 (<1%) 的 io:OAI ↔ rh:OPENAI，也必须被口径护栏剔除
+    pairsSnapshot: () => [
+      customPairInfo({ a: { venue: 'rh', symbol: 'OPENAI' }, b: { venue: 'entropy', symbol: 'OAI' }, ratio: 1, kind: 'private', note: '' }, mkSpec('rh', 'OPENAI', 300), mkSpec('entropy', 'OAI', 302, { coin: 'io:OAI' })),
+    ],
+    feeSnapshot: () => null,
+    fallbackEntropyFeeBps: () => 0,
+    hedgeVenueFeeBps: () => 0,
+    binanceFeed: { top: () => null, isSubscribed: () => false, matchMakerSymbol: () => null, status: () => ({ catalogAt: null, catalogOkAt: null, catalogError: null, connected: false, lastMessageAt: null, reconnects: 0, lastError: null, targetCount: 0, subscribedCount: 0 }) as never },
+    onConfigOrStateChanged: () => {},
+  });
+  try {
+    maker.rebuildCandidates();
+    assert.deepEqual(maker.view({ touch: false }).candidates.map(c => c.pairKey), [], '市值口径与每股口径即使价格接近也绝不进入 Maker 候选池');
+  } finally {
+    maker.close();
+  }
+
+  // 3) readCustomPair 与 engine.views.settings / pairMode / arbConfig 硬拦截 SP500↔SPX 及 1:1 裸配启用
+  assert.throws(() => readCustomPair({ a: { venue: 'xyz', symbol: 'SP500' }, b: { venue: 'lighter', symbol: 'SPX' }, ratio: 1 }), /SP500.*SPX/);
+  assert.throws(() => readCustomPair({ a: { venue: 'xyz', symbol: 'SP500' }, b: { venue: 'lighter', symbol: 'SPX' }, ratio: 0.00005 }), /SP500.*SPX/);
+  engineRef = createVarLighterEngine({
+    store,
+    now: () => T0,
+    monoNow: () => T0,
+    log: () => {},
+    quoter: { quote: async () => ({ bid: 1, ask: 1, t: T0 }) } as never,
+    fetchImpl: async () => Response.json({ listings: [] }),
+  });
+  assert.throws(
+    () => engineRef!.views.settings({ revision: 0, pairs: [{ a: { venue: 'xyz', symbol: 'SP500' }, b: { venue: 'lighter', symbol: 'SPX' } }] }),
+    /SP500.*SPX/,
+  );
+  assert.throws(
+    () => engineRef!.views.settings({ revision: 0, symbols: { 'entropy:ANTH|lighter:ANT': { enabled: true } } }),
+    /两边规格不同/,
+  );
+  assert.throws(
+    () => engineRef!.views.pairMode({ symbol: 'entropy:ANTH|lighter:ANT', mode: 'normal' }),
+    /十亿美元市值口径/,
+  );
+  assert.throws(
+    () => engineRef!.views.arbConfig({ enabled: true, pairs: ['entropy:ANTH|lighter:ANT'] }),
+    /十亿美元市值口径/,
+  );
 });

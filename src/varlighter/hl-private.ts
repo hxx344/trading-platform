@@ -66,7 +66,7 @@ const normalizeCloid = (raw: unknown): string | null => {
   return CLOID_RE.test(trimmed) ? trimmed : null;
 };
 
-/** 解析 maker 专属区间 [2^46, 2^47 - 1] 的 cloid 还原出 clientId；非本模块 cloid 返回 null。 */
+/** 解析 maker 专属区间 [MAKER_CLIENT_ID_MIN, MAKER_CLIENT_ID_MAX] 的 cloid 还原出 clientId；非本模块 cloid 返回 null。 */
 export function parseMakerCloid(cloid: string | null | undefined): number | null {
   const norm = normalizeCloid(cloid);
   if (!norm) return null;
@@ -76,6 +76,18 @@ export function parseMakerCloid(cloid: string | null | undefined): number | null
     return Number(big);
   } catch {
     return null;
+  }
+}
+
+/** 识别本平台任一执行器（live / scalp / order-bench / maker / double-maker，clientId ∈ [1, 2^48 - 1]）生成的自编号 cloid（L205）。 */
+function isLocalPlatformCloid(cloid: string | null | undefined): boolean {
+  const norm = normalizeCloid(cloid);
+  if (!norm) return false;
+  try {
+    const big = BigInt(norm);
+    return big >= 1n && big <= 0xffff_ffff_ffffn;
+  } catch {
+    return false;
   }
 }
 
@@ -168,7 +180,7 @@ export function classifyHyperliquidAdlFill(
   const sz = opts?.sz ?? (numberOf(raw.sz) ?? 0);
   if (!(sz > 0)) return { isAdl: false, reducedQty: 0, reason: null };
   const cloid = opts?.cloid !== undefined ? opts.cloid : normalizeCloid(raw.cloid);
-  if (cloid && (opts?.knownOwnCloids?.has(cloid) || parseMakerCloid(cloid) !== null)) {
+  if (cloid && (opts?.knownOwnCloids?.has(cloid) || parseMakerCloid(cloid) !== null || isLocalPlatformCloid(cloid))) {
     return { isAdl: false, reducedQty: 0, reason: null };
   }
   const dir = typeof raw.dir === 'string' ? raw.dir.trim() : '';

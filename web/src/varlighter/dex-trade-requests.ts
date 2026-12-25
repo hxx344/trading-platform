@@ -44,6 +44,10 @@ function targetOf(operation: DexOperation, input: Input): string {
   if (operation === 'maker-config' && input.on === false) return '关闭预测挂单';
   if (operation === 'maker-stop') return `停机撤单 ${String(input.sessionId ?? '')}`;
   if (operation === 'maker-reset-paper') return '清空观察盘';
+  if (operation === 'maker-close') return `实盘平仓 ${String(input.pairKey ?? '')}`;
+  if (operation === 'maker-clear-attention') return `解除锁定 ${String(input.pairKey ?? '')}`;
+  if (operation === 'double-maker-config' && input.enabled === false) return '关闭双边被动挂单';
+  if (operation === 'double-maker-acknowledge') return `解除双挂单锁定 ${String(input.pairKey ?? '')}`;
   if (operation === 'arb-config' && input.enabled === false) return '关闭策略';
   return String(input.id ?? input.runId ?? input.clientId ?? input.firstClientId ?? '');
 }

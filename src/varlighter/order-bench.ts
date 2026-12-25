@@ -68,7 +68,8 @@ const CHAIN_TS_BACK_SKEW_MS = 5_000;
 const CHAIN_TS_FORWARD_MAX_MS = 60_000;
 const SYMBOL_RE = /^[A-Za-z0-9._-]{1,24}$/;
 const receiptKey = (requestId: string) => `orderBenchReceipt:${requestId}`;
-const MAX_CLIENT_ID = 2 ** 48 - 1;
+export const BENCH_CLIENT_ID_MAX = 2 ** 47 - 1;
+const MAX_CLIENT_ID = BENCH_CLIENT_ID_MAX;
 const benchId = (value: unknown): value is number => typeof value === 'number' && Number.isSafeInteger(value) && value > BENCH_CLIENT_ID_BASE && value <= MAX_CLIENT_ID;
 const highWater = (value: unknown): value is number => value === BENCH_CLIENT_ID_BASE || benchId(value);
 

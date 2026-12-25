@@ -1065,13 +1065,16 @@ export function createLighterTrader({
     }
     const existingBound = boundAccounts.get(order.clientId) ?? resolveOrderAccount?.(order.clientId) ?? null;
     const nowMono = mono();
+    // L084：reduceOnly 紧急减仓/平仓单豁免本地开仓分片令牌桶拦截，桶有余量时正常记账，桶满时放行不拒发。
+    const acquireBucketOrReduceExempt = (shard: ShardRuntime): (() => void) | null =>
+      shard.bucket.tryAcquire(nowMono) ?? (order.reduceOnly ? () => {} : null);
     if (order.accountIndex !== undefined) {
       if (existingBound !== null && existingBound !== order.accountIndex) {
         return { kind: 'error', error: new Error('委托指定的子账户与已绑定的原子账户冲突') };
       }
       const shard = shardByAccount.get(order.accountIndex);
       if (!shard) return { kind: 'error', error: new Error('指定的 Lighter 子账户不在已配置分片内') };
-      const release = shard.bucket.tryAcquire(nowMono);
+      const release = acquireBucketOrReduceExempt(shard);
       if (!release) return { kind: 'error', error: new Error('指定 Lighter 子账户分片本分钟发单限额已满'), rateLimited: true };
       try {
         recordBinding(order.clientId, shard.accountIndex, existingBound === null);
@@ -1084,7 +1087,7 @@ export function createLighterTrader({
     if (existingBound !== null) {
       const shard = shardByAccount.get(existingBound);
       if (!shard) return { kind: 'error', error: new Error('委托已绑定的 Lighter 子账户不在已配置分片内') };
-      const release = shard.bucket.tryAcquire(nowMono);
+      const release = acquireBucketOrReduceExempt(shard);
       if (!release) return { kind: 'error', error: new Error('绑定 Lighter 子账户分片本分钟发单限额已满'), rateLimited: true };
       return { kind: 'acquired', shard, releaseToken: release, newlyBound: false };
     }
@@ -1107,11 +1110,21 @@ export function createLighterTrader({
         }
       }
     }
+    if (!chosen && order.reduceOnly) {
+      let minInFlight = Infinity;
+      for (let offset = 0; offset < shards.length; offset++) {
+        const candidate = shards[(rrCursor + offset) % shards.length]!;
+        if (candidate.inFlight < minInFlight) {
+          chosen = candidate;
+          minInFlight = candidate.inFlight;
+        }
+      }
+    }
     if (!chosen) {
       for (const s of shards) s.bucket.noteRateLimited();
       return { kind: 'error', error: new Error('所有 Lighter 子账户分片本分钟发单配额已满'), rateLimited: true };
     }
-    const release = chosen.bucket.tryAcquire(nowMono);
+    const release = acquireBucketOrReduceExempt(chosen);
     if (!release) return { kind: 'error', error: new Error('所有 Lighter 子账户分片本分钟发单配额已满'), rateLimited: true };
     try {
       recordBinding(order.clientId, chosen.accountIndex, true);

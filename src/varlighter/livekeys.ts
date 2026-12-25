@@ -45,17 +45,17 @@ export interface LiveKeys {
   /** 可选 Hyperliquid 主盘交易凭据（供策略 3 主盘实盘读取，向后兼容）。 */
   hl?: EntropyKey;
 }
-/** 解析 Hyperliquid 系场所（entropy / xyz / hl）生效的实盘凭据；未单独配置 xyz 时回退复用主 entropy。 */
+/** 解析 Hyperliquid 系场所（entropy / xyz / hl）生效的实盘凭据；未单独配置 xyz 或 hl 时回退复用主 entropy。 */
 export const effectiveEntropyKey = (venue: 'entropy' | 'xyz' | 'hl', keys: LiveKeys): EntropyKey | undefined =>
-  venue === 'xyz' ? (keys.xyz ?? keys.entropy) : venue === 'hl' ? keys.hl : keys.entropy;
+  venue === 'xyz' ? (keys.xyz ?? keys.entropy) : venue === 'hl' ? (keys.hl ?? keys.entropy) : keys.entropy;
 /** 提取 Lighter 凭据生效的子账户分片数组（1..4 个）：未配置 accountIndices 时回退为 [accountIndex]。 */
 export const lighterKeyAccountIndices = (key: Pick<LighterKey, 'accountIndex' | 'accountIndices'>): readonly number[] =>
   lighterAccountIndicesOf(key);
-/** 指纹只跟随实际账户和场所，同账户更换 API 密钥或密钥编号不改变它。未配独立 XYZ 时复用主 Entropy 地址并带独立前缀。 */
+/** 指纹只跟随实际账户和场所，同账户更换 API 密钥或密钥编号不改变它。未配独立 XYZ 或 HL 时复用主 Entropy 地址并带独立前缀。 */
 export function accountHashOf(venue: LiveVenue | 'entropy_scalp' | 'hl', accounts: DexAccounts): string | null {
   let raw: string | number | undefined;
   if (venue === 'entropy_scalp') raw = accounts.entropy_scalp?.address.toLowerCase();
-  else if (venue === 'hl') raw = accounts.hl?.address.toLowerCase();
+  else if (venue === 'hl') raw = (accounts.hl?.address ?? accounts.entropy?.address)?.toLowerCase();
   else if (venue === 'xyz') raw = (accounts.xyz?.address ?? accounts.entropy?.address)?.toLowerCase();
   else if (venue === 'entropy') raw = accounts.entropy?.address.toLowerCase();
   else {

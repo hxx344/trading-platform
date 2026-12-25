@@ -1360,6 +1360,28 @@ export function checkHedgeEdgeCancelForOrder(input: MakerHedgeEdgeCheckInput): M
   return { cancel: false, liveEdgeBps, floorBps: closeFloorBps, reason: null };
 }
 
+function applyRoleToSideShield(
+  sideShield: SettlementClockShieldSideDecision,
+  maxAbsFundingBps: number,
+  role: 'open' | 'close' = 'open',
+  holdRatio = 0,
+): SettlementClockShieldSideDecision {
+  if (role !== 'close' || !sideShield.exposed) return sideShield;
+  // L084：reduceOnly 被动平仓单（role === 'close'）100% 豁免 pullQuote 闪撤与禁挂；
+  // 达 maxHoldSec 软超时后完全不拉宽偏移防饥饿，未达软超时前将 pull 降级为半幅温和拉宽。
+  if (holdRatio >= 1.0) {
+    return { exposed: false, pullQuote: false, extraSkewBps: 0, reason: null };
+  }
+  const baseWiden = sideShield.extraSkewBps > 0 ? sideShield.extraSkewBps : Math.max(4.0, 1.5 * maxAbsFundingBps);
+  const closeSkewBps = Math.round(baseWiden * 0.5 * 100) / 100;
+  return {
+    exposed: true,
+    pullQuote: false,
+    extraSkewBps: closeSkewBps,
+    reason: `整点护盾减仓豁免降级拉宽 +${closeSkewBps.toFixed(2)} bps（L084）`,
+  };
+}
+
 export function checkToxicCancelForOrder(
   side: MakerSide,
   quotePrice: number,
@@ -1378,6 +1400,8 @@ export function checkToxicCancelForOrder(
     fundingShieldThresholdBps?: number;
   },
 ): MakerToxicCheck {
+  const isClose = opts?.role === 'close';
+  const holdRatio = isClose && typeof opts?.holdRatio === 'number' && Number.isFinite(opts.holdRatio) ? Math.max(0, opts.holdRatio) : 0;
   if (typeof opts?.now === 'number' && Number.isFinite(opts.now)) {
     const shield = evaluateSettlementClockShield({
       now: opts.now,
@@ -1386,7 +1410,8 @@ export function checkToxicCancelForOrder(
       policy: opts.fundingShieldPolicy ?? 'pull',
       thresholdBps: opts.fundingShieldThresholdBps ?? 1.5,
     });
-    const sideShield = side === 'buy' ? shield.buy : shield.sell;
+    const rawSideShield = side === 'buy' ? shield.buy : shield.sell;
+    const sideShield = applyRoleToSideShield(rawSideShield, shield.maxAbsFundingBps, opts?.role ?? 'open', holdRatio);
     if (sideShield.pullQuote) {
       return { toxic: true, reason: sideShield.reason };
     }
@@ -1401,8 +1426,6 @@ export function checkToxicCancelForOrder(
     }
   }
   const baseBuf = Math.max(0, Math.min(5.0, fairBufferBps !== undefined && Number.isFinite(fairBufferBps) ? fairBufferBps : computeToxicFairBufferBps(params)));
-  const isClose = opts?.role === 'close';
-  const holdRatio = isClose && typeof opts?.holdRatio === 'number' && Number.isFinite(opts.holdRatio) ? Math.max(0, opts.holdRatio) : 0;
   const tickBps = typeof opts?.tickBps === 'number' && Number.isFinite(opts.tickBps) && opts.tickBps > 0 ? opts.tickBps : 0;
   const buf = isClose
     ? Math.min(10.0, holdRatio >= 0.75 ? Math.max(baseBuf * 2, 2.0) : Math.max(baseBuf, params.safetySkewBps + 0.5 * tickBps))
@@ -1660,13 +1683,14 @@ export function evaluateMakerSignal(input: MakerSignalInput): MakerSignalEvaluat
   );
 
   const evalSide = (side: MakerSide): { quote: MakerQuoteCandidate | null; reject: string | null } => {
-    const sideShield = side === 'buy' ? settlementShield.buy : settlementShield.sell;
-    if (sideShield.pullQuote) {
-      return { quote: null, reject: sideShield.reason };
-    }
     const resolved = resolveSideRoleAndQty(side);
     if (!resolved.ok) return { quote: null, reject: resolved.reason };
     const { role, qty } = resolved;
+    const rawSideShield = side === 'buy' ? settlementShield.buy : settlementShield.sell;
+    const sideShield = applyRoleToSideShield(rawSideShield, settlementShield.maxAbsFundingBps, role, holdRatio);
+    if (sideShield.pullQuote) {
+      return { quote: null, reject: sideShield.reason };
+    }
     const edgeBps = role === 'close' ? params.exitEdgeBps : params.minEdgeBps;
     const baseSkewBps = role === 'close'
       ? params.safetySkewBps * (holdRatio >= 1.0 ? 0 : holdRatio >= 0.75 ? 0.35 : 0.7)

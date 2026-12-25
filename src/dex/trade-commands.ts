@@ -19,6 +19,10 @@ export const DEX_COMMANDS = {
   'maker-config': { path: 'maker/config', reference: 'maker-config' },
   'maker-stop': { path: 'maker/stop', reference: 'maker-runtime' },
   'maker-reset-paper': { path: 'maker/reset-paper', reference: 'maker-runtime' },
+  'maker-close': { path: 'maker/close', reference: 'maker-runtime' },
+  'maker-clear-attention': { path: 'maker/clear-attention', reference: 'maker-runtime' },
+  'double-maker-config': { path: 'double-maker/config', reference: 'double-maker-config' },
+  'double-maker-acknowledge': { path: 'double-maker/acknowledge', reference: 'double-maker-config' },
   'arb-config': { path: 'arb/config', reference: 'arb-config' },
   'order-bench-start': { path: 'order-bench/start', reference: 'bench-run' },
   'order-bench-stop': { path: 'order-bench/stop', reference: 'bench-run' },
@@ -114,6 +118,7 @@ export function dexReductionInput(operation: DexOperation, input: Record<string,
       return { symbol: input.symbol, mode: 'off' };
     }
     case 'arb-config':
+    case 'double-maker-config':
       return input.enabled === false ? { enabled: false } : undefined;
     case 'order-bench-stop':
       return typeof input.runId === 'string' && input.runId.trim() ? { runId: input.runId } : undefined;

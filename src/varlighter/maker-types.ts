@@ -1,6 +1,6 @@
 // 预测型 Hyperliquid（Entropy io / XYZ / HL 主盘）ALO 挂单 + Lighter 快腿对冲策略类型、配置校验与观察/实盘参数定义（docs/dexspread.md 第 66 节 M1/M2）。
 // 纯数据结构与严格参数校验，不读写磁盘、不涉及实盘私钥或下单接口。
-import { LEG_SYMBOL } from './model.ts';
+import { LEG_SYMBOL, pairUnitProblem } from './model.ts';
 import { ParamsError } from './strategy.ts';
 
 export type MakerMode = 'observe' | 'live';
@@ -47,9 +47,9 @@ export const MAKER_SHIELD_POST_SEC = 90;
 /** 整点结算后顺资费持仓禁止主动 Taker 平仓防踩踏窗口（UTC）：[00m00s..04m00s]。 */
 export const MAKER_POST_UNWIND_FREEZE_SEC = 240;
 
-/** M2 实盘独立 clientId 区间 [2^46, 2^47 - 1]，与 live.ts (< 2^41) 及 scalp-live.ts (2^45..2^46-1) 物理隔离且 < 2^48。 */
-export const MAKER_CLIENT_ID_MIN = 0x4000_0000_0000;
-export const MAKER_CLIENT_ID_MAX = 0x7fff_ffff_ffff;
+/** M2 实盘独立 clientId 区间 [2^47, 2^47 + 2^46 - 1]，与 live.ts (< 2^45)、scalp-live (2^45..2^46-1)、order-bench (2^46+1..2^47-1) 及 double-maker (2^47+2^46..2^48-2) 严格无重叠。 */
+export const MAKER_CLIENT_ID_MIN = 0x8000_0000_0000;
+export const MAKER_CLIENT_ID_MAX = 0xbfff_ffff_ffff;
 
 export const MAKER_CONFIG_KEY = 'maker_config';
 export const MAKER_RUNTIME_KEY = 'maker_runtime';
@@ -341,6 +341,9 @@ export function parseMakerPairKey(key: string): ParsedMakerPairKey | null {
   const slowSymbol = match[4]!;
   if (!LEG_SYMBOL.test(hedgeSymbol) || !LEG_SYMBOL.test(slowSymbol)) return null;
   const slowVenue = normalizeMakerSlowVenue(rawSlowVenue);
+  if (pairUnitProblem({ venue: hedgeVenue, symbol: hedgeSymbol }, { venue: slowVenue, symbol: slowSymbol }, 1) !== null) {
+    return null;
+  }
   return {
     hedgeVenue,
     hedgeSymbol,
@@ -674,6 +677,8 @@ export interface MakerPosition {
   qty: number;
   /** 已在 Lighter 端完成对冲的基础数量（用于部分成交分批对冲与重启精准补差）。 */
   hedgedQty?: number;
+  /** 多分片 Lighter 对冲仓位按子账户编号归属的剩余数量映射（用于 reduceOnly 平仓/减险/ADL 定向拆单路由）。 */
+  hedgeShardQtys?: Record<string, number>;
   /** 待人工确认的未平齐残余数量（如 ADL 或对冲超上限后保留锁定）。 */
   attentionReason?: string | null;
   notionalUsd: number;

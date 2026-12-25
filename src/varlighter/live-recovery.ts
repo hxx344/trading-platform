@@ -31,6 +31,7 @@ export function pendingVenueOrder(pending: PendingOrder, info: LegInfo): VenueOr
   return {
     market: info.market, side: pending.side, qty: pending.qty, limit: pending.limit,
     reduceOnly: pending.reduceOnly, clientId: pending.clientId, verifyIdentity: true,
+    ...(pending.accountIndex !== undefined ? { accountIndex: pending.accountIndex } : {}),
   };
 }
 

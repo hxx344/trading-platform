@@ -47,6 +47,8 @@ import { fetchLighterAccountWithTier } from '../src/varlighter/accounts.ts';
 import {
   computeInventorySkewBps,
   createDoubleMakerEngine,
+  DOUBLE_MAKER_CLIENT_ID_MAX,
+  DOUBLE_MAKER_CLIENT_ID_MIN,
   DoubleMakerConfigError,
   evaluateDoubleMakerRiskCaps,
   parseDoubleMakerConfig,
@@ -54,6 +56,12 @@ import {
   type DoubleMakerPairSpec,
   type DoubleMakerPersistedState,
 } from '../src/varlighter/double-maker.ts';
+import { LIVE_CLIENT_ID_MAX, createLiveTrader } from '../src/varlighter/live.ts';
+import { SCALP_CLIENT_ID_BASE, SCALP_CLIENT_ID_MAX } from '../src/varlighter/scalp-live.ts';
+import { BENCH_CLIENT_ID_BASE, BENCH_CLIENT_ID_MAX } from '../src/varlighter/order-bench.ts';
+import { MAKER_CLIENT_ID_MAX, MAKER_CLIENT_ID_MIN } from '../src/varlighter/maker-types.ts';
+import { openVarLighterStore } from '../src/varlighter/store.ts';
+import { createVarLighterEngine } from '../src/varlighter/engine.ts';
 import type { FetchLike, SocketLike } from '../src/varlighter/feeds.ts';
 import type { MarketSpec } from '../src/varlighter/model.ts';
 
@@ -1102,4 +1110,302 @@ test('策略 4B (3)：单币净值硬帽（2%..5%）与「实仓 + 未成交挂�
   assert.equal(ltSent.length, 1);
   assert.deepEqual([hlSent[0]!.side, hlSent[0]!.reduceOnly], ['buy', true]);
   assert.deepEqual([ltSent[0]!.side, ltSent[0]!.reduceOnly], ['sell', true]);
+});
+
+test('R3 Track-A [P0-1] & [P0-2] & [P1-2]：五执行器 clientId 号段严格无重叠、多分片开平仓同子号归属、本地限频桶豁免 reduceOnly 与 doubleMaker 互斥/休市守卫', async t => {
+  // 1) [P0-2] 验证全仓五大执行器 48-bit clientId 区间严格单调不重叠且 <= 2^48 - 2
+  assert.ok(LIVE_CLIENT_ID_MAX < SCALP_CLIENT_ID_BASE, 'live < scalp-live');
+  assert.ok(SCALP_CLIENT_ID_MAX < BENCH_CLIENT_ID_BASE + 1, 'scalp-live < order-bench');
+  assert.ok(BENCH_CLIENT_ID_MAX < MAKER_CLIENT_ID_MIN, 'order-bench < maker-engine');
+  assert.ok(MAKER_CLIENT_ID_MAX < DOUBLE_MAKER_CLIENT_ID_MIN, 'maker-engine < double-maker');
+  assert.equal(DOUBLE_MAKER_CLIENT_ID_MAX, 2 ** 48 - 2);
+
+  // 2) [P0-1] Lighter 双分片 [101, 102]：令牌桶打满后开仓单被拒，但 reduceOnly: true 紧急减险单 100% 豁免放行（L084）！
+  let clock = 1_800_000_000_000;
+  const sentAccounts: Array<{ clientId: number; accountIndex: number; reduceOnly: boolean; side: string; qty: number }> = [];
+  const sharedBindings = new Map<number, number>();
+  const shardedTrader = createShardedLighterTrader({
+    venue: 'lighter',
+    key: { accountIndex: 101, accountIndices: [101, 102], apiKeyIndex: 4, privateKey: FAKE_LT_PRIV },
+    txPerMinutePerShard: 1, // 每分片每分钟仅 1 枚开仓令牌，方便立即打满
+    now: () => clock,
+    monoNow: () => clock,
+    onBindOrderAccount: (cid, acc) => {
+      const prev = sharedBindings.get(cid);
+      if (prev !== undefined && prev !== acc) throw new Error('clientId 串号冲突');
+      sharedBindings.set(cid, acc);
+    },
+    resolveOrderAccount: cid => sharedBindings.get(cid) ?? null,
+    signerForAccount: async accountIndex => ({
+      signCreateOrder: input => {
+        sentAccounts.push({
+          clientId: input.clientOrderIndex,
+          accountIndex,
+          reduceOnly: input.reduceOnly,
+          side: input.isAsk ? 'sell' : 'buy',
+          qty: input.baseAmount,
+        });
+        return {
+          txType: 14,
+          txInfo: JSON.stringify({ AccountIndex: accountIndex, ClientOrderIndex: input.clientOrderIndex }),
+          txHash: '0x' + 'aa'.repeat(40),
+        };
+      },
+      createAuthToken: () => `tok-${accountIndex}`,
+    }),
+    fetchImpl: async (url) => {
+      const u = new URL(String(url));
+      if (u.pathname.endsWith('/nextNonce')) return Response.json({ code: 200, nonce: 1 });
+      if (u.pathname.endsWith('/sendTx')) return Response.json({ code: 200, tx_hash: '0xabc' });
+      if (u.pathname.endsWith('/accountOrders')) {
+        const cid = Number(u.searchParams.get('client_order_indexes'));
+        const rec = sentAccounts.find(r => r.clientId === cid);
+        return Response.json({
+          code: 200,
+          orders: rec ? [{
+            order_index: cid,
+            client_order_index: cid,
+            market_index: LT_MARKET.id,
+            is_ask: rec.side === 'sell',
+            initial_base_amount: String(rec.qty / 10 ** (LT_MARKET.sizeDecimals ?? 2)),
+            filled_base_amount: String(rec.qty / 10 ** (LT_MARKET.sizeDecimals ?? 2)),
+            remaining_base_amount: '0',
+            executed_quote_amount: String((rec.qty / 10 ** (LT_MARKET.sizeDecimals ?? 2)) * 5),
+            status: 'filled',
+            timestamp: Math.floor(clock / 1000),
+          }] : [],
+        });
+      }
+      return Response.json({ code: 200 });
+    },
+    wsWaitMs: 0,
+    pause: async () => {},
+  });
+
+  // 先发 2 笔开仓单打满 101 与 102 两个分片的本地 1 tx/min 限额桶
+  const open1 = await shardedTrader.place({ market: LT_MARKET, side: 'buy', qty: 10, limit: 5.05, reduceOnly: false, clientId: 1001 }, () => new AbortController().signal);
+  const open2 = await shardedTrader.place({ market: LT_MARKET, side: 'buy', qty: 10, limit: 5.05, reduceOnly: false, clientId: 1002 }, () => new AbortController().signal);
+  assert.equal(open1.kind === 'done' && open1.filledQty === 10, true);
+  assert.equal(open2.kind === 'done' && open2.filledQty === 10, true);
+  assert.deepEqual(sentAccounts.map(s => s.accountIndex), [101, 102]);
+
+  // 第 3 笔非 reduceOnly 开仓单：桶满被本地拦截 notSent: true
+  const openBlocked = await shardedTrader.place({ market: LT_MARKET, side: 'buy', qty: 10, limit: 5.05, reduceOnly: false, clientId: 1003 }, () => new AbortController().signal);
+  assert.equal(openBlocked.kind === 'done' && openBlocked.notSent === true, true, '桶满必须拦截普通开仓单');
+
+  // 同一毫秒在满桶分片 101 上发送 reduceOnly: true 紧急减险单 -> 必须豁免令牌桶成功发出！
+  const urgentReduce = await shardedTrader.place({ market: LT_MARKET, side: 'sell', qty: 10, limit: 4.95, reduceOnly: true, clientId: 1004, accountIndex: 101 }, () => new AbortController().signal);
+  assert.equal(urgentReduce.kind === 'done' && !urgentReduce.notSent && urgentReduce.filledQty === 10, true, 'L084：reduceOnly 紧急减险必须豁免本地分片限频桶');
+  assert.equal(sentAccounts.at(-1)?.accountIndex, 101);
+
+  // 3) [P0-1] & [P0-2] Double-Maker 与 live.ts 共享同一绑定表：
+  //    Double-Maker 在分片 101 建多仓（rrCursor 已指向空仓分片 102），随后反向挂单与 closeOnly reduceOnly 必须 100% 定向路由回分片 101！
+  clock += 65_000;
+  const dmLtOrders: Array<{ clientId: number; accountIndex: number; side: string; reduceOnly: boolean; qty: number }> = [];
+  let rrSim = 0;
+  const dmShards = [101, 102];
+  const dmLtBound = new Map<number, number>();
+  const mockShardedLtForDm: VenueTrader & { boundAccountOf(cid: number): number | null } = {
+    boundAccountOf: cid => dmLtBound.get(cid) ?? null,
+    async placeAlo(o) {
+      if (sharedBindings.has(o.clientId) && o.accountIndex !== undefined && sharedBindings.get(o.clientId) !== o.accountIndex) {
+        throw new Error('跨模块 clientId 撞车');
+      }
+      const chosen = o.accountIndex ?? dmShards[rrSim++ % dmShards.length]!;
+      dmLtBound.set(o.clientId, chosen);
+      sharedBindings.set(o.clientId, chosen);
+      dmLtOrders.push({ clientId: o.clientId, accountIndex: chosen, side: o.side, reduceOnly: o.reduceOnly, qty: o.qty });
+      return { kind: 'filled', filledQty: o.qty, avgPrice: o.limit, oid: o.clientId, note: 'filled' };
+    },
+    async cancelByCloid() { return { kind: 'canceled', note: 'ok' }; },
+    async queryOrderStatus(o) {
+      return { kind: 'order', status: 'filled', working: false, terminalCanceled: false, filledQty: o.qty, origQty: o.qty, oid: o.clientId, placeChainAt: clock, statusChainAt: clock, note: 'filled' };
+    },
+    async place(o) {
+      const chosen = o.accountIndex ?? dmShards[rrSim++ % dmShards.length]!;
+      dmLtBound.set(o.clientId, chosen);
+      sharedBindings.set(o.clientId, chosen);
+      dmLtOrders.push({ clientId: o.clientId, accountIndex: chosen, side: o.side, reduceOnly: o.reduceOnly, qty: o.qty });
+      return { kind: 'done', filledQty: o.qty, avgPrice: o.limit, note: 'done' };
+    },
+    async resolve(o) { return { kind: 'done', filledQty: o.qty, avgPrice: o.limit, note: 'done' }; },
+  };
+  const mockHlForDm: VenueTrader = {
+    async placeAlo(o) { return { kind: 'filled', filledQty: o.qty, avgPrice: o.limit, oid: o.clientId, note: 'filled' }; },
+    async cancelByCloid() { return { kind: 'canceled', note: 'ok' }; },
+    async queryOrderStatus(o) {
+      return { kind: 'order', status: 'filled', working: false, terminalCanceled: false, filledQty: o.qty, origQty: o.qty, oid: o.clientId, placeChainAt: clock, statusChainAt: clock, note: 'filled' };
+    },
+    async place(o) { return { kind: 'done', filledQty: o.qty, avgPrice: o.limit, note: 'done' }; },
+    async resolve(o) { return { kind: 'done', filledQty: o.qty, avgPrice: o.limit, note: 'done' }; },
+  };
+  const dmEngine = createDoubleMakerEngine({
+    config: { clipNotionalUsd: 100, minEdgeBps: 1.0 },
+    hlTrader: mockHlForDm,
+    lighterTrader: mockShardedLtForDm,
+    now: () => clock,
+  });
+  const dmPair: DoubleMakerPairSpec = {
+    pairKey: 'xyz:NEAR|lighter:NEAR',
+    symbol: 'NEAR',
+    hlVenue: 'xyz',
+    lighterVenue: 'lighter',
+    hlMarket: HL_MARKET,
+    lighterMarket: LT_MARKET,
+  };
+  // 第一轮开仓：HL 卖 + Lighter 买 -> Lighter 落入分片 101（rrSim 现已移到分片 102！）
+  const r1 = await dmEngine.stepPair(dmPair, {
+    equityUsd: 20_000,
+    quotes: { [dmPair.pairKey]: { hl: { bid: 5.01, ask: 5.015, at: clock }, lighter: { bid: 4.985, ask: 4.995, at: clock } } },
+  });
+  assert.equal(r1.completedCycles, 1);
+  assert.equal(dmLtOrders[0]!.accountIndex, 101);
+  assert.ok(dmLtOrders[0]!.clientId >= DOUBLE_MAKER_CLIENT_ID_MIN, 'Double-Maker clientId 必须在专属高号段');
+  assert.deepEqual(r1.settledLtByShard, { '101': dmLtOrders[0]!.qty });
+
+  // 第二轮行情反转（HL 便宜、Lighter 贵 -> Lighter 需卖出）：即使非 reduceOnly 也必须路由回持有多仓的分片 101 平旧仓，严禁在 102 开空！
+  clock += 1_000;
+  const r2 = await dmEngine.stepPair(dmPair, {
+    equityUsd: 20_000,
+    quotes: { [dmPair.pairKey]: { hl: { bid: 4.985, ask: 4.995, at: clock }, lighter: { bid: 5.01, ask: 5.015, at: clock } } },
+  });
+  assert.equal(r2.completedCycles, 2);
+  assert.equal(dmLtOrders[1]!.side, 'sell');
+  assert.equal(dmLtOrders[1]!.accountIndex, 101, '反向配平必须定向路由回原持仓分片 101，零跨子号双边虚胖');
+
+  // 4) [P0-1] live.ts 在分片 101 建仓后（游标已到 102），触发 close 平仓必须携带 accountIndex=101 发 reduceOnly 平仓单！
+  const dir = mkdtempSync(path.join(tmpdir(), 'tp-live-shard-'));
+  const store = openVarLighterStore(path.join(dir, 'vl.sqlite'));
+  t.after(() => { store.close(); rmSync(dir, { recursive: true, force: true }); });
+  const keysStore = createLiveKeysStore(dir);
+  keysStore.set('lighter', { accountIndex: 101, accountIndices: [101, 102], apiKeyIndex: 4, privateKey: FAKE_LT_PRIV });
+  keysStore.set('entropy', { address: FAKE_HL_ADDR, privateKey: `0x${FAKE_HL_PRIV}` });
+
+  const liveLtPlaces: VenueOrder[] = [];
+  let liveRr = 0;
+  const liveBound = new Map<number, number>();
+  const pairInfo = {
+    key: 'lighter:NEAR|entropy:NEAR',
+    symbol: 'NEAR',
+    name: 'NEAR',
+    kind: 'crypto' as const,
+    ratio: 1,
+    identity: 'verified' as const,
+    gapBps: 0,
+    custom: false,
+    note: '',
+    a: { venue: 'lighter' as const, symbol: 'NEAR', market: { ...LT_MARKET, venue: 'lighter' as const } },
+    b: { venue: 'entropy' as const, symbol: 'NEAR', market: { ...HL_MARKET, venue: 'entropy' as const, coin: 'io:NEAR', growthMode: 'enabled' as const } },
+  };
+  const emptySnap = { collateral: 5000, available: 5000, equity: 5000, marginUsed: 0, positions: [] };
+  const liveTrader = createLiveTrader({
+    store,
+    keys: keysStore,
+    now: () => clock,
+    monoNow: () => clock,
+    log: () => {},
+    signalFor: () => new AbortController().signal,
+    pairOf: k => (k === pairInfo.key ? pairInfo : undefined),
+    venueProblem: () => null,
+    takerFeeBps: () => 0,
+    quote: leg => leg.venue === 'lighter'
+      ? { bid: 4.98, ask: 4.99, at: clock, changedAt: clock - 1_000 }
+      : { bid: 5.02, ask: 5.03, at: clock, changedAt: clock - 1_000 },
+    account: () => ({ at: clock, snapshot: emptySnap, error: null }),
+    readPositions: async () => emptySnap,
+    readAccount: async () => emptySnap,
+    trader: venue => venue === 'lighter'
+      ? ({
+          boundAccountOf: (cid: number) => liveBound.get(cid) ?? null,
+          async place(o: VenueOrder) {
+            const acc = o.accountIndex ?? dmShards[liveRr++ % dmShards.length]!;
+            liveBound.set(o.clientId, acc);
+            liveLtPlaces.push({ ...o, accountIndex: acc });
+            return { kind: 'done', filledQty: o.qty, avgPrice: o.limit, note: 'ok' };
+          },
+          async resolve(o: VenueOrder) { return { kind: 'done', filledQty: o.qty, avgPrice: o.limit, note: 'ok' }; },
+        } as VenueTrader)
+      : ({
+          async place(o: VenueOrder) { return { kind: 'done', filledQty: o.qty, avgPrice: o.limit, note: 'ok' }; },
+          async resolve(o: VenueOrder) { return { kind: 'done', filledQty: o.qty, avgPrice: o.limit, note: 'ok' }; },
+        } as VenueTrader),
+  });
+  const staged = liveTrader.prepareUpdate({ on: true, pairs: [pairInfo.key], limits: { perTradeUsd: 50, maxOpen: 2, dailyLossUsd: 20, slippageBps: 30 } }, () => true);
+  staged.write();
+  staged.apply();
+  const sample = {
+    symbol: pairInfo.key, t: clock, receivedAt: clock, regime: 'rth' as const, ratio: 1, captureKind: 'decision' as const, decisionAt: clock,
+    aRxAt: clock, bRxAt: clock, aTkQty: null, bTkQty: null, aTkReceivedAt: null, bTkReceivedAt: null,
+    aAt: clock, aMark: 4.985, aIndex: null, aFunding: 0, aBid0: 4.98, aAsk0: 4.99, aBid1k: 4.98, aAsk1k: 4.99, aBid100k: null, aAsk100k: null, aBidRx: 4.98, aAskRx: 4.99, aBidTk: null, aAskTk: null, aTkAt: null,
+    bAt: clock - 100, bMark: 5.025, bIndex: 5.025, bFunding: 0, bBid0: 5.02, bAsk0: 5.03, bBid1k: 5.02, bAsk1k: 5.03, bBid100k: null, bAsk100k: null, bBidRx: 5.02, bAskRx: 5.03, bBidTk: null, bAskTk: null, bTkAt: null,
+  };
+  const commitOpen = liveTrader.prepare(pairInfo, {
+    direction: 'a_cheap',
+    notionalUsd: 50,
+    signalAt: clock,
+    strategy: { entrySpread: -80, entryBaseline: 0, entryRegime: 'rth', aFeeBps: 0, bFeeBps: 0, estimated: false },
+  }, sample);
+  assert.equal(typeof commitOpen, 'function');
+  if (typeof commitOpen === 'function') commitOpen();
+  await liveTrader.idle();
+  assert.equal(liveTrader.active().length, 1);
+  assert.equal(liveLtPlaces.length, 1);
+  assert.equal(liveLtPlaces[0]!.accountIndex, 101);
+  assert.equal(liveTrader.active()[0]!.a.accountIndex, 101, 'LiveLeg 必须落盘绑定开仓所在分片 101');
+
+  // 触发平仓：此时 liveRr 已轮转到 102，但平仓单必须显式携带 accountIndex: 101！
+  liveTrader.close({ id: liveTrader.active()[0]!.id });
+  await liveTrader.idle();
+  assert.equal(liveLtPlaces.length, 2);
+  assert.equal(liveLtPlaces[1]!.reduceOnly, true);
+  assert.equal(liveLtPlaces[1]!.accountIndex, 101, 'live.ts 平仓 reduceOnly 必须路由回原持仓分片 101');
+
+  // 5) [P1-2] ③ engine.doubleMaker.stepPair 校验休市 onlyIsolated <= 3.0x（closeOnly 豁免 L084）
+  const dir2 = mkdtempSync(path.join(tmpdir(), 'tp-dm-guard-'));
+  const store2 = openVarLighterStore(path.join(dir2, 'vl.sqlite'));
+  const keys2 = createLiveKeysStore(dir2);
+  keys2.set('lighter', { accountIndex: 101, apiKeyIndex: 4, privateKey: FAKE_LT_PRIV });
+  keys2.set('entropy', { address: FAKE_HL_ADDR, privateKey: `0x${FAKE_HL_PRIV}` });
+  const sundayClosedTs = Date.parse('2026-12-27T15:00:00Z'); // 周日美股全休市
+  const vlEngine = createVarLighterEngine({
+    store: store2,
+    liveKeys: keys2,
+    now: () => sundayClosedTs,
+    monoNow: () => sundayClosedTs,
+    log: () => {},
+    quoter: { quote: async () => ({ bid: 1, ask: 1, t: sundayClosedTs }) } as never,
+    traders: () => mockShardedLtForDm,
+    fetchImpl: async () => Response.json({ listings: [] }),
+  });
+  t.after(() => {
+    vlEngine.close();
+    try { store2.close(); } catch { /* vlEngine.close() 已关库 */ }
+    rmSync(dir2, { recursive: true, force: true });
+  });
+  vlEngine.doubleMaker.updateConfig({ clipNotionalUsd: 4_000 });
+  const isoMarket: MarketSpec = { ...HL_MARKET, symbol: 'NVDA', coin: 'xyz:NVDA', onlyIsolated: true };
+  // 净值 $1,000 下开 $4,000 (4.0x > 3.0x) 在周日休市被 checkOffHoursIsolatedLeverage 拦截！
+  await assert.rejects(
+    () => vlEngine.doubleMaker.stepPair(
+      { pairKey: 'xyz:NVDA|lighter:NVDA', symbol: 'NVDA', hlVenue: 'xyz', lighterVenue: 'lighter', hlMarket: isoMarket, lighterMarket: { ...LT_MARKET, symbol: 'NVDA' } },
+      { equityUsd: 1_000, quotes: { 'xyz:NVDA|lighter:NVDA': { hl: { bid: 140.5, ask: 140.6, at: sundayClosedTs }, lighter: { bid: 139.9, ask: 140.0, at: sundayClosedTs } } } },
+    ),
+    /逐仓|3/,
+  );
+  // 同一休市时刻 closeOnly: true 必须豁免休市杠杆拦截（L084）
+  const closeIsoRes = await vlEngine.doubleMaker.stepPair(
+    {
+      pairKey: 'xyz:NVDA|lighter:NVDA',
+      symbol: 'NVDA',
+      hlVenue: 'xyz',
+      lighterVenue: 'lighter',
+      hlMarket: isoMarket,
+      lighterMarket: { ...LT_MARKET, symbol: 'NVDA' },
+      closeOnly: true,
+      existingHlPositionSize: -2,
+      existingLighterPositionSize: 2,
+    },
+    { equityUsd: 1_000, quotes: { 'xyz:NVDA|lighter:NVDA': { hl: { bid: 140.5, ask: 140.6, at: sundayClosedTs }, lighter: { bid: 139.9, ask: 140.0, at: sundayClosedTs } } } },
+  );
+  assert.ok(closeIsoRes.orders.length === 0 || closeIsoRes.completedCycles >= 1);
 });

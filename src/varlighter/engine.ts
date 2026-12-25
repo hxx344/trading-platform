@@ -24,6 +24,7 @@ import { EntropyExecStream, createHyperliquidAloTrader, type HyperliquidAloTrade
 import { HyperliquidPrivateStream, fetchHyperliquidClearinghousePositions, fetchHyperliquidUserFillsWindow } from './hl-private.ts';
 import {
   DEFAULT_DOUBLE_MAKER_CONFIG,
+  DOUBLE_MAKER_CLIENT_ID_MIN,
   createDoubleMakerEngine,
   normalizeRiskSymbol,
   parseDoubleMakerConfig,
@@ -52,11 +53,11 @@ import { sampleExtrema } from './account-curves.ts';
 import { ACCOUNT_HISTORY_LIMIT, ACCOUNT_HISTORY_WINDOW_MS, ACCOUNT_VENUES, COLLATERAL_ASSET, fetchAccount, fetchAccountHistory, fetchPositions, type AccountFunding, type AccountHistorySnapshot, type AccountSnapshot, type AccountTrade, type AccountVenue } from './accounts.ts';
 import { writeDexChange, type DexCommandWrite } from '../dex/command-write.ts';
 import { createDexCommandStore } from '../dex/command-store.ts';
-import { KEY_VENUES, configuredVenues, lighterAccountIndicesOf, type DexAccounts, type DexAccountsSource, type KeyVenue, type LighterAccountConfig } from '../dex/keys.ts';
+import { KEY_VENUES, configuredVenues, lighterAccountIndicesOf, type DexAccounts, type DexAccountsSource, type ExtendedKeyVenue, type KeyVenue, type LighterAccountConfig } from '../dex/keys.ts';
 import { fetchLighterAccountTierStatus, type LighterAccountTierStatus } from './lighter-tier.ts';
 import { DEX_COMMANDS, type DexOperation } from '../dex/trade-commands.ts';
 import { ASSET_KINDS, COMBOS, DEFAULT_COMBOS, KIND_NAMES, LEG_SYMBOL, LIVE_VENUES, RATIO_MAX, RATIO_MIN, REGIMES, REGIME_NAMES, SAMPLE_FIELDS, SAMPLE_FORMAT, VENUE_IDS, VENUE_NAMES,
-  bothLive, bucketOf, checkOffHoursIsolatedLeverage, comboName, comboPairs, comboVenues, customPairInfo, formatRatio, hyperliquidCoinOf, hyperliquidDexOf, isHyperliquidVenue, isLive, legKey, lighterMarket, midBasis, pairKey, pairTitle, parsePairKey,
+  bothLive, bucketOf, checkOffHoursIsolatedLeverage, comboName, comboPairs, comboVenues, customPairInfo, formatRatio, hyperliquidCoinOf, hyperliquidDexOf, isHyperliquidVenue, isLive, legKey, lighterMarket, midBasis, pairKey, pairTitle, pairUnitProblem, parsePairKey,
   regimeOf, regimesOf, sameSymbol, sortPairs, spreadOf, targetSpread, upgradeKey, varHourly, varMarket, varQuoteQty,
   type AssetKind, type Combo, type CustomPair, type HyperliquidVenue, type Leg, type LegInfo, type LiveVenue, type MarketSpec, type PairInfo, type Regime, type Sample, type SizeBucket, type Spread, type VarListing, type VenueId } from './model.ts';
 const ALL_REGIMES: Regime[] = [...REGIMES];
@@ -266,7 +267,11 @@ export function readCustomPair(value: unknown): CustomPair {
   if (typeof kind !== 'string' || !ASSET_KINDS.includes(kind as AssetKind)) fail('类别无效');
   const note = value.note === undefined ? '' : value.note;
   if (typeof note !== 'string' || note.length > 80) fail('备注须为 80 字以内');
-  return { a, b, ratio: Number(formatRatio(ratio as number)), kind: kind as AssetKind, note: (note as string).trim() };
+  const normRatio = Number(formatRatio(ratio as number));
+  // 任何乘数下均不可配对的跨资产错配（如 SP500/US500/SPY ↔ SPX Meme 币）在解析入口即硬拦截。
+  const anyRatioProblem = pairUnitProblem(a, b, 0.137);
+  if (anyRatioProblem) fail(anyRatioProblem);
+  return { a, b, ratio: normRatio, kind: kind as AssetKind, note: (note as string).trim() };
 }
 export const customKey = (pair: CustomPair) => pairKey(pair.a, pair.b, pair.ratio);
 /** 这个键是否是某个组合的自动配对（同代码或同一别名组、乘数 1、A 在前）。 */
@@ -977,7 +982,8 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
     const hit = hlAloTraderCache.get(cacheKey);
     if (hit && hit.id === id) return hit.trader;
     const useXyzSlot = slowVenue === 'xyz' && Boolean(keys.xyz);
-    const slotCheck = useXyzSlot ? xyzSlot.check : checkEntropy;
+    const useHlSlot = slowVenue === 'hl' && Boolean(keys.hl);
+    const slotCheck = useXyzSlot ? xyzSlot.check : useHlSlot ? hlSlot.check : checkEntropy;
     const trader = createHyperliquidAloTrader({
       key: hlKey,
       venue: slowVenue,
@@ -1205,10 +1211,12 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
     if (token !== null) lighterTokenCache.set(venue, { id, token, monoAt: monoNow() });
     return token;
   }
-  function dropVenueCaches(venue: KeyVenue): void {
-    const targets: AccountVenue[] = venue === 'entropy' && !liveKeys?.read().keys.xyz && !accountSource().accounts.xyz
-      ? ['entropy', 'xyz']
-      : [venue];
+  function dropVenueCaches(venue: ExtendedKeyVenue): void {
+    const targets: AccountVenue[] = venue === 'hl'
+      ? []
+      : venue === 'entropy' && !liveKeys?.read().keys.xyz && !accountSource().accounts.xyz
+        ? ['entropy', 'xyz']
+        : [venue];
     for (const target of targets) {
       readSeq.set(target, (readSeq.get(target) ?? 0) + 1);
       histSeq.set(target, (histSeq.get(target) ?? 0) + 1);
@@ -1231,7 +1239,7 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
       for (const [sKey, sEntry] of [...lighterShardStreams.entries()]) {
         if (sKey.startsWith(`${venue}:`)) { sEntry.stream.close(); lighterShardStreams.delete(sKey); }
       }
-    } else if (venue === 'entropy' || venue === 'xyz') {
+    } else if (venue === 'entropy' || venue === 'xyz' || venue === 'hl') {
       hlAloTraderCache.clear();
       for (const entry of hlPrivateStreams.values()) entry.stream.close();
       hlPrivateStreams.clear();
@@ -1244,10 +1252,11 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
       scalpExecStream = null;
     }
   }
-  const keyRevision = new Map<KeyVenue, number>();
+  const keyVenueLabel = (v: ExtendedKeyVenue): string => v === 'hl' ? 'HL 主盘' : ACCOUNT_VENUE_NAMES[v];
+  const keyRevision = new Map<ExtendedKeyVenue, number>();
   const sameAgent = (left: EntropyKey | undefined, right: EntropyKey) => left?.address === right.address && left.privateKey === right.privateKey && left.master === right.master;
-  function createHlAgentSlot(slot: 'entropy' | 'xyz' | 'entropy_scalp') {
-    const slotLabel = ACCOUNT_VENUE_NAMES[slot];
+  function createHlAgentSlot(slot: 'entropy' | 'xyz' | 'entropy_scalp' | 'hl') {
+    const slotLabel = keyVenueLabel(slot);
     let agentAttempt = 0, retryingAgent = false;
     let agentFailure: { key: EntropyKey; reason: string; attempts: number; retryAt: number } | null = null;
     let agentTimer: ReturnType<typeof setTimeout> | undefined;
@@ -1326,8 +1335,9 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
   const entropySlot = createHlAgentSlot('entropy');
   const xyzSlot = createHlAgentSlot('xyz');
   const scalpSlot = createHlAgentSlot('entropy_scalp');
-  liveStop.signal.addEventListener('abort', () => { entropySlot.stop(); xyzSlot.stop(); scalpSlot.stop(); clearInterval(agentRefreshTimer); }, { once: true });
-  const retryAgent = () => { entropySlot.retry(); xyzSlot.retry(); scalpSlot.retry(); };
+  const hlSlot = createHlAgentSlot('hl');
+  liveStop.signal.addEventListener('abort', () => { entropySlot.stop(); xyzSlot.stop(); scalpSlot.stop(); hlSlot.stop(); clearInterval(agentRefreshTimer); }, { once: true });
+  const retryAgent = () => { entropySlot.retry(); xyzSlot.retry(); scalpSlot.retry(); hlSlot.retry(); };
   /** 下单与对冲资格检查用：先用记住的结果（必要时后台补核），否则等在途的那次，再否则当场核对。 */
   const checkEntropy = entropySlot.check;
   /** 配对键是否含 Hyperliquid（Entropy / XYZ）腿。 */
@@ -1358,8 +1368,9 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
   function agentRefreshTick(): void {
     if (traders || !running) return;
     const keys = liveKeys?.read().keys;
-    if (keys?.entropy && entropyOrdersExpected(keys)) entropySlot.refreshProof(keys.entropy);
-    if (keys?.xyz && xyzOrdersExpected(keys)) xyzSlot.refreshProof(keys.xyz);
+    if (keys?.entropy && (entropyOrdersExpected(keys) || (makerEngine?.config().mode === 'live' && makerEngine.config().on))) entropySlot.refreshProof(keys.entropy);
+    if (keys?.xyz && (xyzOrdersExpected(keys) || (makerEngine?.config().mode === 'live' && makerEngine.config().on))) xyzSlot.refreshProof(keys.xyz);
+    if (keys?.hl && makerEngine?.config().mode === 'live' && makerEngine.config().on) hlSlot.refreshProof(keys.hl);
     if (keys?.entropy_scalp && scalpTrader?.ordersExpected()) scalpSlot.refreshProof(keys.entropy_scalp);
   }
   const agentRefreshTimer = setInterval(agentRefreshTick, AGENT_TICK_MS);
@@ -1994,11 +2005,12 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
     return {
       now: now(),
       config: { ...doubleMakerCfg },
-      state: doubleMakerPersisted ?? { nextClientId: 1, pairs: {} },
+      state: doubleMakerPersisted ?? { nextClientId: DOUBLE_MAKER_CLIENT_ID_MIN, pairs: {} },
     };
   }
-  function updateDoubleMakerConfig(patch: Partial<DoubleMakerConfig>, command?: DexCommandWrite): DoubleMakerConfig {
-    const next = parseDoubleMakerConfig({ ...doubleMakerCfg, ...patch });
+  function updateDoubleMakerConfig(patch: Partial<DoubleMakerConfig> | unknown, command?: DexCommandWrite): DoubleMakerConfig {
+    if (!isObject(patch)) return reject('invalid_params', '双边被动挂单设置须为对象');
+    const next = parseDoubleMakerConfig({ ...doubleMakerCfg, ...(patch as Partial<DoubleMakerConfig>) });
     writeDexChange(command, command?.requestId ?? 'double-maker/config', () => {
       (store.saveLiveState ?? store.setState)(DOUBLE_MAKER_CONFIG_KEY, next, now());
     }, next);
@@ -2009,40 +2021,94 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
   async function stepDoubleMakerPair(pair: DoubleMakerPairSpec, ctx: DoubleMakerStepContext) {
     const hlVenue = pair.hlVenue ?? 'entropy';
     const lighterVenue = pair.lighterVenue ?? 'lighter';
+    const ratio = pair.ratio ?? 1;
+    const unitProblem = pairUnitProblem(
+      { venue: hlVenue, symbol: pair.hlMarket.symbol, coin: pair.hlMarket.coin },
+      { venue: lighterVenue, symbol: pair.lighterMarket.symbol, coin: pair.lighterMarket.coin },
+      ratio,
+    );
+    if (unitProblem) return reject('invalid_params', unitProblem, 400);
     const norm = normalizeRiskSymbol(pair.symbol);
-    if (!pair.closeOnly) {
-      for (const v of [hlVenue, lighterVenue] as const) {
-        const g = marginGuardian.canSendOrder(arbConfig, v, { reduceOnly: false });
-        if (!g.allowed) return reject('blocked', g.reason ?? '保证金守卫已拦截新开挂单', 409);
-        if ((makerEngine?.liveOccupancy() ?? []).some(occ => occ.venue === v && normalizeRiskSymbol(occ.symbol) === norm)) {
-          return reject('busy', `预测挂单实盘正在占用 ${VENUE_NAMES[v]} ${norm}`, 409);
+    const isCloseOnly = Boolean(pair.closeOnly);
+    for (const v of [hlVenue, lighterVenue] as const) {
+      const g = marginGuardian.canSendOrder(arbConfig, v, { reduceOnly: isCloseOnly });
+      if (!g.allowed) return reject('blocked', g.reason ?? '保证金守卫已拦截新开挂单', 409);
+      const benchTarget = v === 'xyz' ? (liveKeys?.read().keys.xyz ? null : 'entropy') : v;
+      const bBlock = benchTarget ? orderBencher?.liveBlock(benchTarget, v === hlVenue ? pair.hlMarket.symbol : pair.lighterMarket.symbol) : null;
+      if (bBlock) return reject('busy', bBlock.reason, 409);
+      if ((makerEngine?.liveOccupancy() ?? []).some(occ => occ.venue === v && normalizeRiskSymbol(occ.symbol) === norm)) {
+        return reject('busy', `预测挂单实盘正在占用 ${VENUE_NAMES[v]} ${norm}`, 409);
+      }
+      if ((liveTrader?.active() ?? []).some(pos => (pos.a.venue === v && normalizeRiskSymbol(pos.a.symbol) === norm) || (pos.b.venue === v && normalizeRiskSymbol(pos.b.symbol) === norm))) {
+        return reject('busy', `双腿实盘正在占用 ${VENUE_NAMES[v]} ${norm}`, 409);
+      }
+    }
+    if ((scalpTrader?.active() ?? []).some(sp => normalizeRiskSymbol(sp.symbol) === norm)) {
+      return reject('busy', `剥头皮实盘正在占用 Entropy ${norm}`, 409);
+    }
+    if (!isCloseOnly) {
+      const pairKind: AssetKind = pairsByKey.get(pair.pairKey)?.kind ?? 'equity';
+      const maxLev = Math.max(liveTrader?.exec().maxLeverage ?? 1, ctx.equityUsd > 0 ? (doubleMakerCfg.clipNotionalUsd / ctx.equityUsd) : 1);
+      for (const spec of [pair.hlMarket, pair.lighterMarket]) {
+        if (spec.onlyIsolated) {
+          const iso = checkOffHoursIsolatedLeverage({
+            onlyIsolated: true,
+            kind: pairKind,
+            ts: now(),
+            leverage: maxLev,
+            reduceOnly: false,
+          });
+          if (!iso.allowed) return reject('blocked', `${spec.symbol}：${iso.reason ?? '休市逐仓杠杆超限'}`, 409);
         }
-        if ((liveTrader?.active() ?? []).some(pos => (pos.a.venue === v && normalizeRiskSymbol(pos.a.symbol) === norm) || (pos.b.venue === v && normalizeRiskSymbol(pos.b.symbol) === norm))) {
-          return reject('busy', `双腿实盘正在占用 ${VENUE_NAMES[v]} ${norm}`, 409);
+      }
+    }
+    let effectivePair = pair;
+    if (!pair.existingLighterShardPositions) {
+      const shardMap = accountReads.get(lighterVenue)?.snapshot?.lighterShardPositions;
+      if (shardMap) {
+        const byShard: Record<number, number> = {};
+        for (const [accStr, positions] of Object.entries(shardMap)) {
+          const accIdx = Number(accStr);
+          const signed = positions.filter(p => normalizeRiskSymbol(p.symbol) === norm).reduce((s, p) => s + p.size, 0);
+          if (Number.isSafeInteger(accIdx) && Math.abs(signed) > 1e-12) byShard[accIdx] = signed;
+        }
+        if (Object.keys(byShard).length > 0) {
+          effectivePair = { ...pair, existingLighterShardPositions: byShard };
         }
       }
     }
     const dm = doubleMakerEngineFor(hlVenue, lighterVenue);
-    const res = await dm.stepPair(pair, ctx);
+    const res = await dm.stepPair(effectivePair, ctx);
     syncPrivateStreams();
     return res;
   }
-  function acknowledgeDoubleMaker(pairKeyStr: string): void {
-    const venues = parseDoubleMakerVenues(pairKeyStr);
-    if (venues && liveKeys && !liveKeys.read().problem) {
-      try {
-        doubleMakerEngineFor(venues.hlVenue, venues.lighterVenue).acknowledgeAttention(pairKeyStr);
-        return;
-      } catch { /* 回退直接持久化清理 */ }
-    }
-    if (doubleMakerPersisted?.pairs[pairKeyStr]?.phase === 'attention') {
-      const p = doubleMakerPersisted.pairs[pairKeyStr]!;
-      p.attentionReason = null;
-      p.reduceLocalRejects = 0;
-      p.iocAttempts = 0;
-      p.phase = p.orders.some(o => o.status === 'unknown' || o.status === 'sending') ? 'pending_reconcile' : 'idle';
-      doubleMakerPersistence.save(doubleMakerPersisted);
-    }
+  function acknowledgeDoubleMaker(input: string | unknown, command?: DexCommandWrite): { ok: true; pairKey: string } {
+    const pairKeyStr = typeof input === 'string'
+      ? input.trim()
+      : isObject(input) && typeof input.pairKey === 'string'
+        ? input.pairKey.trim()
+        : '';
+    if (!pairKeyStr) return reject('invalid_params', '缺少待解除锁定的双边被动挂单配对键 pairKey');
+    const applyAck = () => {
+      const venues = parseDoubleMakerVenues(pairKeyStr);
+      if (venues && liveKeys && !liveKeys.read().problem) {
+        try {
+          doubleMakerEngineFor(venues.hlVenue, venues.lighterVenue).acknowledgeAttention(pairKeyStr);
+          return;
+        } catch { /* 回退直接持久化清理 */ }
+      }
+      if (doubleMakerPersisted?.pairs[pairKeyStr]?.phase === 'attention') {
+        const p = doubleMakerPersisted.pairs[pairKeyStr]!;
+        p.attentionReason = null;
+        p.reduceLocalRejects = 0;
+        p.iocAttempts = 0;
+        p.phase = p.orders.some(o => o.status === 'unknown' || o.status === 'sending') ? 'pending_reconcile' : 'idle';
+        doubleMakerPersistence.save(doubleMakerPersisted);
+      }
+    };
+    const result = { ok: true as const, pairKey: pairKeyStr };
+    writeDexChange(command, command?.requestId ?? `double-maker/acknowledge:${pairKeyStr}`, applyAck, result);
+    return result;
   }
 
   function makerAccountIdOf(venue: CanonicalMakerSlowVenue | MakerHedgeVenue): string | null {
@@ -2080,7 +2146,11 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
         getSlowTrader: slowVenue => {
           const read = liveKeys.read();
           if (read.problem || !effectiveEntropyKey(slowVenue, read.keys)) return null;
-          const slotProblem = slowVenue === 'xyz' && read.keys.xyz ? xyzSlot.problem() : entropySlot.problem();
+          const slotProblem = slowVenue === 'xyz' && read.keys.xyz
+            ? xyzSlot.problem()
+            : slowVenue === 'hl' && read.keys.hl
+              ? hlSlot.problem()
+              : entropySlot.problem();
           if (slotProblem) return null;
           if (!traders) return hlAloTraderFor(slowVenue, read.keys);
           const resolveSlow = (): HyperliquidAloTrader => {
@@ -2122,6 +2192,10 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
           return {
             place: (order, sig) => traders(hedgeVenue, liveKeys.read().keys).place(order, sig),
             resolve: (order, sentAt, sig) => traders(hedgeVenue, liveKeys.read().keys).resolve(order, sentAt, sig),
+            boundAccountOf: clientId => {
+              const impl = traders(hedgeVenue, liveKeys.read().keys) as VenueTrader & { boundAccountOf?: (id: number) => number | null };
+              return impl.boundAccountOf?.(clientId) ?? resolveLighterOrderShard(hedgeVenue, clientId);
+            },
           };
         },
         accountIdOf: makerAccountIdOf,
@@ -2214,6 +2288,26 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
             return null;
           }
         },
+        readHedgeShardPositions: async (venue, symbol, signal) => {
+          const { accounts, problem } = accountSource();
+          if (problem || !accounts[venue]) return null;
+          const indices = lighterAccountIndicesOf(accounts[venue]!);
+          if (indices.length <= 1) return null;
+          try {
+            const snap = await fetchPositions(fetchImpl, signal, venue, accounts, { aggregateLighterShards: true, now });
+            if (!snap.lighterShardPositions) return null;
+            const norm = normalizeRiskSymbol(symbol);
+            const out: Record<number, number> = {};
+            for (const [k, list] of Object.entries(snap.lighterShardPositions)) {
+              const accIdx = Number(k);
+              const signed = list.filter(p => normalizeRiskSymbol(p.symbol) === norm).reduce((s, p) => s + p.size, 0);
+              if (Number.isSafeInteger(accIdx) && Math.abs(signed) > 1e-12) out[accIdx] = signed;
+            }
+            return out;
+          } catch {
+            return null;
+          }
+        },
         privateStreamsConnected: () => {
           let count = 0;
           for (const e of privateStreams.values()) if (e.stream.isSubscribed()) count++;
@@ -2258,7 +2352,8 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
     if (error instanceof LiveKeysError) return reject('invalid_keys', error.message);
     throw error;
   };
-  const venueOf = (body: unknown): KeyVenue => isObject(body) && typeof body.venue === 'string' && (KEY_VENUES as readonly string[]).includes(body.venue) ? body.venue as KeyVenue : reject('invalid_body', '场所无效');
+  const EXTENDED_KEY_VENUES: readonly ExtendedKeyVenue[] = [...KEY_VENUES, 'hl'];
+  const venueOf = (body: unknown): ExtendedKeyVenue => isObject(body) && typeof body.venue === 'string' && (EXTENDED_KEY_VENUES as readonly string[]).includes(body.venue) ? body.venue as ExtendedKeyVenue : reject('invalid_body', '场所无效');
   function liveView(): LiveView {
     const trader = liveOf(), read = liveKeys!.read(), base = trader.view();
     return {
@@ -2308,12 +2403,13 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
     let candidate: LiveKeys;
     try { candidate = parseLiveKeys({ version: 1, [venue]: fields }); } catch (error) { return liveFailure(error); }
     function checkBinding() {
-      if (orderBencher?.activeVenue() === venue) return reject('busy', `${ACCOUNT_VENUE_NAMES[venue]} 正在执行下单测速，请先停止测速后再更换凭据`, 409);
+      if (venue !== 'hl' && orderBencher?.activeVenue() === venue) return reject('busy', `${keyVenueLabel(venue)} 正在执行下单测速，请先停止测速后再更换凭据`, 409);
       const existingAccounts = accountSource().accounts;
       const currentKeys = liveKeys!.read().keys;
       const mainEntAddr = currentKeys.entropy?.address ?? existingAccounts.entropy?.address;
       const xyzAddr = currentKeys.xyz?.address ?? existingAccounts.xyz?.address;
       const scalpAddr = currentKeys.entropy_scalp?.address ?? existingAccounts.entropy_scalp?.address;
+      const hlAddr = currentKeys.hl?.address ?? existingAccounts.hl?.address;
       if (venue === 'entropy_scalp' && candidate.entropy_scalp && mainEntAddr && candidate.entropy_scalp.address.toLowerCase() === mainEntAddr.toLowerCase()) {
         return reject('invalid_keys', '剥头皮专用账户地址不能与主 Entropy 账户相同，请使用独立主钱包或子账户', 400);
       }
@@ -2332,6 +2428,24 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
       if (venue === 'entropy_scalp' && candidate.entropy_scalp && xyzAddr && candidate.entropy_scalp.address.toLowerCase() === xyzAddr.toLowerCase()) {
         return reject('invalid_keys', '剥头皮专用账户地址不能与 XYZ 独立账户相同，请使用独立主钱包或子账户', 400);
       }
+      if (venue === 'hl' && candidate.hl) {
+        const nextHl = candidate.hl.address.toLowerCase();
+        if (mainEntAddr && nextHl === mainEntAddr.toLowerCase()) return reject('invalid_keys', 'HL 主盘独立账户地址不能与主 Entropy 账户相同（留空即可自动复用主 Entropy）', 400);
+        if (xyzAddr && nextHl === xyzAddr.toLowerCase()) return reject('invalid_keys', 'HL 主盘独立账户地址不能与 XYZ 独立账户相同', 400);
+        if (scalpAddr && nextHl === scalpAddr.toLowerCase()) return reject('invalid_keys', 'HL 主盘独立账户地址不能与剥头皮专用账户相同', 400);
+      }
+      if (hlAddr) {
+        const existingHl = hlAddr.toLowerCase();
+        if (venue === 'entropy' && candidate.entropy && candidate.entropy.address.toLowerCase() === existingHl) {
+          return reject('invalid_keys', '主 Entropy 账户地址不能与已配置的 HL 主盘独立账户相同', 400);
+        }
+        if (venue === 'xyz' && candidate.xyz && candidate.xyz.address.toLowerCase() === existingHl) {
+          return reject('invalid_keys', 'XYZ 独立账户地址不能与已配置的 HL 主盘独立账户相同', 400);
+        }
+        if (venue === 'entropy_scalp' && candidate.entropy_scalp && candidate.entropy_scalp.address.toLowerCase() === existingHl) {
+          return reject('invalid_keys', '剥头皮专用账户地址不能与已配置的 HL 主盘独立账户相同', 400);
+        }
+      }
       if (venue === 'entropy_scalp') {
         for (const pos of scalpTrader?.active() ?? []) {
           if (pos.leadVenue === 'binance' && pos.accountHash !== accountHashOf('entropy_scalp', candidate)) {
@@ -2339,10 +2453,12 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
           }
         }
       } else {
-        for (const position of liveOf().active()) for (const leg of [position.a, position.b]) {
-          const matchesVenue = leg.venue === venue || (venue === 'entropy' && keyVenueOf(leg.venue, currentKeys) === 'entropy');
-          if (matchesVenue && leg.accountHash !== accountHashOf(leg.venue, candidate)) {
-            return reject('busy', `${VENUE_NAMES[leg.venue]} 还有实盘持仓，只能给原账户换密钥；旧持仓归属不明时请先核对并人工结清`, 409);
+        if (venue !== 'hl') {
+          for (const position of liveOf().active()) for (const leg of [position.a, position.b]) {
+            const matchesVenue = leg.venue === venue || (venue === 'entropy' && keyVenueOf(leg.venue, currentKeys) === 'entropy');
+            if (matchesVenue && leg.accountHash !== accountHashOf(leg.venue, candidate)) {
+              return reject('busy', `${VENUE_NAMES[leg.venue]} 还有实盘持仓，只能给原账户换密钥；旧持仓归属不明时请先核对并人工结清`, 409);
+            }
           }
         }
         for (const occ of makerEngine?.liveOccupancy() ?? []) {
@@ -2353,12 +2469,12 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
               ? (effectiveEntropyKey('hl', { ...currentKeys, ...candidate }) ? entropyAccountHashOf(effectiveEntropyKey('hl', { ...currentKeys, ...candidate })!.address) : null)
               : accountHashOf(occ.venue, { ...currentKeys, ...candidate });
             if (occ.accountId !== nextId) {
-              return reject('busy', `预测挂单实盘正在使用 ${ACCOUNT_VENUE_NAMES[venue]}（${occ.pairKey}），请先平清或停止后再更换账户`, 409);
+              return reject('busy', `预测挂单实盘正在使用 ${keyVenueLabel(venue)}（${occ.pairKey}），请先平清或停止后再更换账户`, 409);
             }
           }
         }
-        if (doubleMakerActiveOccupancies().some(dm => dm.venue === venue || (venue === 'entropy' && dm.venue === 'xyz' && !currentKeys.xyz))) {
-          return reject('busy', `双边被动挂单正在使用 ${ACCOUNT_VENUE_NAMES[venue]}，请先结清挂单与库存后再更换凭据`, 409);
+        if (venue !== 'hl' && doubleMakerActiveOccupancies().some(dm => dm.venue === venue || (venue === 'entropy' && dm.venue === 'xyz' && !currentKeys.xyz))) {
+          return reject('busy', `双边被动挂单正在使用 ${keyVenueLabel(venue)}，请先结清挂单与库存后再更换凭据`, 409);
         }
       }
     }
@@ -2368,47 +2484,65 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
     function commit() {
       if (keyRevision.get(venue) !== revision || liveStop.signal.aborted) return reject('busy', '实盘凭据请求已过期，请刷新', 409);
       checkBinding();
-      try { liveKeys!.set(venue, fields); } catch (error) { return liveFailure(error); }
+      try {
+        if (venue === 'hl') {
+          if (!liveKeys!.setHl) return reject('unavailable', '当前凭据存储不支持独立 HL 主盘凭据', 503);
+          liveKeys!.setHl(fields);
+        } else {
+          liveKeys!.set(venue, fields);
+        }
+      } catch (error) { return liveFailure(error); }
       if (venue === 'entropy') { entropySlot.clearFailure(); entropySlot.clearProofs(); }
       else if (venue === 'xyz') { xyzSlot.clearFailure(); xyzSlot.clearProofs(); }
       else if (venue === 'entropy_scalp') { scalpSlot.clearFailure(); scalpSlot.clearProofs(); }
+      else if (venue === 'hl') { hlSlot.clearFailure(); hlSlot.clearProofs(); }
       dropVenueCaches(venue);
       syncStreams();
+      syncPrivateStreams();
       scheduleImmediateAccountsRefresh();
       if (venue === 'entropy' || venue === 'entropy_scalp') nextEntropyCost = monoNow();
-      store.event(now(), 'live', null, `已录入 ${ACCOUNT_VENUE_NAMES[venue]} 的实盘凭据`);
+      store.event(now(), 'live', null, `已录入 ${keyVenueLabel(venue)} 的实盘凭据`);
       return { keys: liveKeys!.view() };
     }
-    const hlKey = candidate.entropy ?? candidate.xyz ?? candidate.entropy_scalp;
+    const hlKey = candidate.entropy ?? candidate.xyz ?? candidate.entropy_scalp ?? candidate.hl;
     if (!hlKey) return commit();
-    const slot = candidate.entropy ? entropySlot : candidate.xyz ? xyzSlot : scalpSlot;
+    const slot = candidate.entropy ? entropySlot : candidate.xyz ? xyzSlot : candidate.hl ? hlSlot : scalpSlot;
     const check = slot.startCheck(hlKey, anySignal([liveStop.signal], REQUEST_TIMEOUT_MS));
     return check.verified.then(() => check.current() ? commit() : check.superseded(), error => {
       if (!check.current()) return check.superseded();
-      return reject('invalid_keys', error instanceof Error ? error.message : `未能核实 ${ACCOUNT_VENUE_NAMES[venue]} 授权`);
+      return reject('invalid_keys', error instanceof Error ? error.message : `未能核实 ${keyVenueLabel(venue)} 授权`);
     });
   }
   function removeLiveKeys(body: unknown) {
     const trader = liveOf(), venue = venueOf(body);
-    if (orderBencher?.activeVenue() === venue) return reject('busy', `${ACCOUNT_VENUE_NAMES[venue]} 正在执行下单测速，请先停止测速后再移除凭据`, 409);
+    if (venue !== 'hl' && orderBencher?.activeVenue() === venue) return reject('busy', `${keyVenueLabel(venue)} 正在执行下单测速，请先停止测速后再移除凭据`, 409);
     const currentKeys = liveKeys!.read().keys;
     const makerInUse = (makerEngine?.liveOccupancy() ?? []).some(occ =>
       occ.venue === venue || (venue === 'entropy' && ((occ.venue === 'xyz' && !currentKeys.xyz) || (occ.venue === 'hl' && !currentKeys.hl))),
     );
-    const dmInUse = doubleMakerActiveOccupancies().some(dm =>
+    const dmInUse = venue !== 'hl' && doubleMakerActiveOccupancies().some(dm =>
       dm.venue === venue || (venue === 'entropy' && dm.venue === 'xyz' && !currentKeys.xyz),
     );
-    const inUse = venue === 'entropy_scalp' ? Boolean(scalpTrader?.venueInUse('entropy_scalp')) : (trader.venueInUse(venue) || makerInUse || dmInUse);
-    if (inUse) return reject('busy', `${ACCOUNT_VENUE_NAMES[venue]} 还有实盘持仓，平掉后才能移除凭据`, 409);
-    try { liveKeys!.remove(venue); } catch (error) { return liveFailure(error); }
+    const inUse = venue === 'entropy_scalp'
+      ? Boolean(scalpTrader?.venueInUse('entropy_scalp'))
+      : venue === 'hl'
+        ? makerInUse
+        : (trader.venueInUse(venue) || makerInUse || dmInUse);
+    if (inUse) return reject('busy', `${keyVenueLabel(venue)} 还有实盘持仓，平掉后才能移除凭据`, 409);
+    try {
+      if (venue === 'hl') liveKeys!.removeHl?.();
+      else liveKeys!.remove(venue);
+    } catch (error) { return liveFailure(error); }
     if (venue === 'entropy') { entropySlot.clearFailure(); entropySlot.clearProofs(); }
     else if (venue === 'xyz') { xyzSlot.clearFailure(); xyzSlot.clearProofs(); }
     else if (venue === 'entropy_scalp') { scalpSlot.clearFailure(); scalpSlot.clearProofs(); }
+    else if (venue === 'hl') { hlSlot.clearFailure(); hlSlot.clearProofs(); }
     keyRevision.set(venue, (keyRevision.get(venue) ?? 0) + 1);
     dropVenueCaches(venue);
     syncStreams();
+    syncPrivateStreams();
     scheduleImmediateAccountsRefresh();
-    store.event(now(), 'live', null, `已移除 ${ACCOUNT_VENUE_NAMES[venue]} 的实盘凭据`);
+    store.event(now(), 'live', null, `已移除 ${keyVenueLabel(venue)} 的实盘凭据`);
     return { keys: liveKeys!.view() };
   }
   const liveCall = <T>(work: (trader: LiveTrader) => T): T => { const trader = liveOf(); try { return work(trader); } catch (error) { return liveFailure(error); } };
@@ -4232,7 +4366,11 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
           const netNotional = signedNetNotionalOf(clips);
           const absNet = Math.abs(netNotional);
           const existingDir = healthyOpenClips[0]?.direction ?? null;
-          const unwindClips = existingDir ? healthyOpenClips.filter(c => c.direction === existingDir) : [];
+          const rawUnwindClips = existingDir ? healthyOpenClips.filter(c => c.direction === existingDir) : [];
+          const firstShardAnchor = rawUnwindClips[0];
+          const unwindClips = firstShardAnchor
+            ? rawUnwindClips.filter(c => c.a.accountIndex === firstShardAnchor.a.accountIndex && c.b.accountIndex === firstShardAnchor.b.accountIndex)
+            : [];
           const oppDir: Direction | null = existingDir ? (existingDir === 'a_rich' ? 'a_cheap' : 'a_rich') : null;
           const feeOneWay = fees.aFeeBps + fees.bFeeBps;
           const bandFor = (dir: Direction): number => dir === 'a_rich'
@@ -6101,6 +6239,12 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
       }
       for (const key of enabled) {
         const pair = pairOf(key), wasEnabled = settings.symbols[key]?.enabled === true;
+        if (!wasEnabled) {
+          const parsedEnabled = parsePairKey(key);
+          if (parsedEnabled && pairUnitProblem(parsedEnabled.a, parsedEnabled.b, parsedEnabled.ratio) !== null) {
+            reject('mismatch', `${pairTitle(key)} 两边规格不同，不能启用`);
+          }
+        }
         if (!pair && !wasEnabled) reject('unknown_symbol', `${pairTitle(key)}（${key}）不在当前配对里（组合未开启、手动配对未添加或目录尚未加载）`);
         // 只挡“这次新启用”的配对：已启用的配对规格降回待确认或不同时，开仓已由 eligible 挡住，
         // 若在这里也拒绝，任何无关的保存（加手动配对、改全局参数）都会被它卡住。
@@ -6899,6 +7043,8 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
       if (!parsed || parsed.a.venue === 'var' || parsed.b.venue === 'var') {
         return reject('invalid_params', `自适应套利仅支持双实时行情流配对：${key}`);
       }
+      const unitErr = pairUnitProblem(parsed.a, parsed.b, parsed.ratio);
+      if (unitErr) return reject('invalid_params', unitErr, 400);
     }
     assertArbDepthLimit(next);
     if (syncLivePairs === true && liveTrader) {
@@ -6957,6 +7103,10 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
     }
 
     const parsedKey = parsePairKey(key)!;
+    if (mode !== 'off') {
+      const unitErr = pairUnitProblem(parsedKey.a, parsedKey.b, parsedKey.ratio);
+      if (unitErr) return reject('mismatch', unitErr, 400);
+    }
     const isDualLive = isLive(parsedKey.a.venue) && isLive(parsedKey.b.venue);
 
     const planPairMode = () => {
@@ -7175,6 +7325,7 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
           const rt = makerEngine.runtime();
           return { on: makerEngine.config().on, mode: makerEngine.config().mode, sessionId: rt.sessionId };
         }
+        case 'double-maker-config': return { config: { ...doubleMakerCfg } };
         default: return undefined;
       }
     },
@@ -7187,8 +7338,43 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
       makerConfig: (body: unknown, command?: DexCommandWrite): MakerConfig => makerEngine.updateConfig(body, command),
       makerStop: (body: unknown, command?: DexCommandWrite): MakerConfig => makerEngine.stop(body, command),
       makerResetPaper: (command?: DexCommandWrite) => makerEngine.resetPaper(command),
-      makerClose: (pairKeyStr: string, reason: 'stop' | 'stop_loss' | 'margin_guardian' | 'adl' | 'manual' = 'manual') => makerEngine.closeLivePosition(pairKeyStr, reason),
-      makerClearAttention: (pairKeyStr: string) => makerEngine.clearLiveAttention(pairKeyStr),
+      makerClose: async (
+        input: unknown,
+        reasonOrCommand?: 'stop' | 'stop_loss' | 'margin_guardian' | 'adl' | 'manual' | DexCommandWrite,
+        maybeCommand?: DexCommandWrite,
+      ) => {
+        const pairKeyStr = typeof input === 'string'
+          ? input.trim()
+          : isObject(input) && typeof input.pairKey === 'string'
+            ? input.pairKey.trim()
+            : '';
+        if (!pairKeyStr) return reject('invalid_params', '缺少待平仓的预测挂单实盘配对键 pairKey');
+        const validReasons = ['stop', 'stop_loss', 'margin_guardian', 'adl', 'manual'] as const;
+        type CloseReason = typeof validReasons[number];
+        const isReason = (v: unknown): v is CloseReason => typeof v === 'string' && (validReasons as readonly string[]).includes(v);
+        const reason: CloseReason = isReason(reasonOrCommand)
+          ? reasonOrCommand
+          : isObject(input) && isReason(input.reason)
+            ? input.reason
+            : 'manual';
+        const command = isReason(reasonOrCommand) ? maybeCommand : reasonOrCommand;
+        const res = await makerEngine.closeLivePosition(pairKeyStr, reason);
+        writeDexChange(command, command?.requestId ?? `maker/close:${pairKeyStr}`, () => {}, res);
+        return res;
+      },
+      makerClearAttention: (input: unknown, command?: DexCommandWrite) => {
+        const pairKeyStr = typeof input === 'string'
+          ? input.trim()
+          : isObject(input) && typeof input.pairKey === 'string'
+            ? input.pairKey.trim()
+            : '';
+        if (!pairKeyStr) return reject('invalid_params', '缺少待解除锁定的预测挂单实盘配对键 pairKey');
+        const out = { ok: true as const, pairKey: pairKeyStr };
+        writeDexChange(command, command?.requestId ?? `maker/clear-attention:${pairKeyStr}`, () => {
+          makerEngine.clearLiveAttention(pairKeyStr);
+        }, out);
+        return out;
+      },
       doubleMaker: doubleMakerView,
       doubleMakerConfig: updateDoubleMakerConfig,
       doubleMakerStep: stepDoubleMakerPair,
@@ -7323,6 +7509,48 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
           liveTrader?.tick();
           scalpTrader?.tick();
           makerEngine.tick(time);
+          if (doubleMakerCfg.enabled && doubleMakerPersisted?.pairs && !busy.has('double-maker')) {
+            const dmKeys = Object.keys(doubleMakerPersisted.pairs);
+            if (dmKeys.length > 0) {
+              background('double-maker', async () => {
+                let equityUsd = 0;
+                for (const r of accountReads.values()) {
+                  if (r.snapshot) equityUsd += r.snapshot.equity ?? r.snapshot.collateral;
+                }
+                if (!(equityUsd > 0)) return;
+                for (const pk of dmKeys) {
+                  if (context.stopped()) break;
+                  const pairInfo = pairsByKey.get(pk);
+                  const venues = parseDoubleMakerVenues(pk);
+                  if (!pairInfo || !venues) continue;
+                  const hlLeg = pairInfo.a.venue === venues.hlVenue ? pairInfo.a : pairInfo.b;
+                  const ltLeg = pairInfo.a.venue === venues.lighterVenue ? pairInfo.a : pairInfo.b;
+                  const hlDepth = live.get(venues.hlVenue)?.stream?.depth(hlLeg.market.id, 0) ?? null;
+                  const ltDepth = live.get(venues.lighterVenue)?.stream?.depth(ltLeg.market.id, 0) ?? null;
+                  await stepDoubleMakerPair(
+                    {
+                      pairKey: pk,
+                      symbol: hlLeg.symbol,
+                      hlVenue: venues.hlVenue,
+                      lighterVenue: venues.lighterVenue,
+                      hlMarket: hlLeg.market,
+                      lighterMarket: ltLeg.market,
+                      ratio: pairInfo.ratio,
+                    },
+                    {
+                      equityUsd,
+                      quotes: {
+                        [pk]: {
+                          hl: hlDepth ? { bid: hlDepth.bid, ask: hlDepth.ask, at: hlDepth.at } : null,
+                          lighter: ltDepth ? { bid: ltDepth.bid, ask: ltDepth.ask, at: ltDepth.at } : null,
+                        },
+                      },
+                    },
+                  ).catch(() => undefined);
+                }
+              });
+            }
+          }
           queueActiveArbSnapshots(time);
           if ((warmQueue.size || arbWarmQueue.size) && !busy.has('warm')) background('warm', () => warmBackground(() => context.stopped()));
           if (mono >= nextLive) { nextLive = mono + LIVE_TICK_MS; try { sampleLive(); } catch (error) { log(`varlighter: 行情流配对采样失败：${message(error)}`); } }

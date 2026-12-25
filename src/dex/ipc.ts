@@ -17,7 +17,7 @@ export function pageTimeoutMs(input: Pick<DexPageRequest, 'method' | 'path'>): n
   if (input.path === 'backtest' || input.path === 'arb/backtest') return DEX_BACKTEST_TIMEOUT_MS;
   const operation = dexCommandOperation(input.path);
   const target = operation ? DEX_COMMANDS[operation].path : input.path;
-  if (target === 'order-bench/reconcile') return DEX_RECONCILE_TIMEOUT_MS;
+  if (target === 'order-bench/reconcile' || target === 'maker/close') return DEX_RECONCILE_TIMEOUT_MS;
   return DEX_AGENT_CHECK_PATHS.has(target) ? DEX_AGENT_CHECK_TIMEOUT_MS : DEX_READ_TIMEOUT_MS;
 }
 

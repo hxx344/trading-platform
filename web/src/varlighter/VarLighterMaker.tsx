@@ -227,7 +227,7 @@ export function VarLighterMaker({
       tone: 'danger',
     },
     send: async () => {
-      const res = await dexCommand('maker-close', { pairKey, reason: 'manual' });
+      const res = await dexCommand('maker-close', { pairKey, reason: 'manual' }, 40_000);
       await Promise.all([live.refresh().catch(() => {}), telemetry.refresh().catch(() => {}), onStateChanged().catch(() => {})]);
       return res;
     },

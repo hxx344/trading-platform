@@ -47,6 +47,7 @@ import {
   type MakerLiveHedgeTrader,
 } from '../src/varlighter/maker-engine.ts';
 import {
+  checkToxicCancelForOrder,
   computeBboMicroClipUsd,
   computeBookTopDepthUsd,
   evaluateMakerPostSettlementTakerFreeze,
@@ -1737,6 +1738,56 @@ describe('R3 Track-A 修复回归：减仓单豁免整点 pull 护盾、M2 多�
     });
     assert.ok(closeEval.sellQuote !== null, 'L084：role=close 减仓挂单必须豁免整点 pull 禁挂防饥饿');
     assert.equal(closeEval.sellQuote?.role, 'close');
+
+    // [#49 P1-1] 验证 0 <= holdRatio < 1.0（holdRatio = 0.5 与 0.8，含默认 safetySkewBps=1.0 与高偏移 2.5）下：
+    // evaluateMakerSignal 生成的 role='close' 被动减仓单在下一拍调用 checkToxicCancelForOrder 必须 100% 通过（toxic=false），根除每拍「挂单 -> 秒撤 -> 重挂」死循环！
+    for (const [ratioCase, skewCase] of [[0.5, 2.5], [0.8, 1.0], [0.8, 2.5]] as const) {
+      const openedAtCase = postWindowTs - Math.round(ratioCase * 60_000);
+      const pairParams = { ...DEFAULT_MAKER_PAIR, enabled: true, safetySkewBps: skewCase, minEdgeBps: 0.5, exitEdgeBps: -8, maxHoldSec: 60 };
+      const evalCase = evaluateMakerSignal({
+        now: postWindowTs,
+        params: pairParams,
+        binance: bFeat,
+        entropyDepth: eBook,
+        lighterDepth: lBook,
+        entropySrcMs: postWindowTs - 5,
+        maxQuoteAgeMs: 5_000,
+        maxEntropyLagMs: 1_000,
+        basisEbBps: 0,
+        entropySpec: eSpec,
+        lighterSpec: lSpec,
+        entropyMakerNetFeeBps: -0.1,
+        lighterTakerFeeBps: 0,
+        slowFundingHourly: 0.0004,
+        hedgeFundingHourly: 0,
+        fundingShieldPolicy: 'pull',
+        fundingShieldThresholdBps: 1.5,
+        openPosition: { side: 'buy', qty: 1.5, entryPriceE: 199.8, entryPriceL: 200.2, openedAt: openedAtCase },
+      });
+      assert.ok(evalCase.sellQuote !== null, `holdRatio=${ratioCase}, safetySkewBps=${skewCase} 下应正常产出 role=close 卖挂单`);
+      const nextTickToxic = checkToxicCancelForOrder(
+        'sell',
+        evalCase.sellQuote!.quotePrice,
+        evalCase.predFairE!,
+        bFeat,
+        pairParams,
+        undefined,
+        {
+          role: 'close',
+          holdRatio: ratioCase,
+          now: postWindowTs,
+          slowFundingHourly: 0.0004,
+          hedgeFundingHourly: 0,
+          fundingShieldPolicy: 'pull',
+          fundingShieldThresholdBps: 1.5,
+        },
+      );
+      assert.equal(
+        nextTickToxic.toxic,
+        false,
+        `[#49 P1-1] holdRatio=${ratioCase}, safetySkewBps=${skewCase} 在簿减仓单不得被误判毒流秒撤：${nextTickToxic.reason ?? ''}`,
+      );
+    }
   });
 
   test('[P0-1] & [P1-2] M2 实盘跨双分片 [101, 102] BBO 微切片建仓后按各分片实仓精确拆单 reduceOnly 平仓，且经 host routePage 驱动 maker/close、maker/clear-attention 与 HL 凭据回退', async () => {

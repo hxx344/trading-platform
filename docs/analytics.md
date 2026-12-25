@@ -6,7 +6,7 @@
 
 - **用户可见行为与实际落地做法**：
   1. **Hyperliquid 期现合并净利校准、全子账户树合并与 `frontendOpenOrders` 马丁风险标注（`hyperliquid-sync.ts`、`attribution.ts`）**：
-     - 对观察 `0x` 地址自动遍历 `subAccounts` 全树（上限 128 子账户）+ 主/子账户 `clearinghouseState`（主盘 + `xyz`/`io`/`para`/`km` 全 HIP-3 子盘）、`spotClearinghouseState` 与 `frontendOpenOrders`（精确剔除 `reduceOnly === true` 止盈止损单，30 分钟节流，后续轮次遇 HTTP 429 或超时严格置 `calibrationIncomplete` L093 告警，与 ANT/Apyx 主归因流故障隔离）。
+     - 对观察 `0x` 地址自动遍历 `subAccounts` 全树（上限 128 子账户）+ 主/子账户 `clearinghouseState`（主盘 + `xyz`/`io`/`para` 全 HIP-3 子盘）、`spotClearinghouseState` 与 `frontendOpenOrders`（精确剔除 `reduceOnly === true` 止盈止损单，30 分钟节流，后续轮次遇 HTTP 429 或超时严格置 `calibrationIncomplete` L093 告警，与 ANT/Apyx 主归因流故障隔离）。
      - `ExternalArbReport.calibration.hyperliquid[]` 并列输出 `portfolio.allTime`（现货 + 永续合并真实净收益）与 `perpAllTime`（单边永续 MTM），自动识别 `Spot-Perp MTM Illusion`；按 `potentialLeverage = (实仓 USD + 非 reduceOnly 挂单 USD) / 净值` 分级标注马丁挂单风险（`> 1.25x` `watch`、`> 3.0x` `critical`，展示挂单张数与倍数，对外仅输出脱敏地址）。
   2. **Lighter 全子账户树（`2^48 - k`）合并与 `trade_pnl` / `staking_pnl` 剥离（`lighter-sync.ts`）**：
      - 通过 `/api/v1/account?by=l1_address&active_only=false` 展开主号与全部 `2^48 - k` 子号合并净值与持仓，识别「主号盈利、子号藏亏」；将 `/api/v1/pnl` 拆分为 `trade_pnl` 与 `staking_pnl`；公开池（`account_type = 2/3`）按 `(trade_pnl + trade_spot_pnl) - (inflow - outflow)` 还原累计净利；硬编码剔除零地址 `0x0000000000000000000000000000000000000000`。

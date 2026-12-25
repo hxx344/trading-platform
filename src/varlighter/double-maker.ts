@@ -163,6 +163,8 @@ export interface RiskExposureItem {
   symbol: string;
   notionalUsd: number;
   reduceOnly?: boolean;
+  /** 可选场所标记（如 entropy / xyz / lighter / rh），用于本引擎已结算实仓下限与外部账户快照按场所+标的精确去重合并。 */
+  venue?: string;
 }
 
 export type DoubleMakerRiskRejectCode =
@@ -420,6 +422,12 @@ export interface DoubleMakerPairRuntimeState {
   settledLtBase: number;
   /** Lighter 多分片模式下按子账户编号归属的已结算带符号持仓底数（防止反向挂单/reduceOnly 跨子号串号）。 */
   settledLtByShard?: Record<string, number>;
+  /** closeOnly 首次接管外部仓位时一次性锁定的 Lighter 分片外部基线（防止与 60s 滞后快照或 settledLtByShard 重复叠加）。 */
+  closeAnchorLtByShard?: Record<string, number>;
+  hlVenue?: 'entropy' | 'xyz';
+  lighterVenue?: 'lighter' | 'rh';
+  lastHlMidPx?: number;
+  lastLtMidPx?: number;
   orders: DoubleMakerOrderIntent[];
 }
 
@@ -548,6 +556,7 @@ function cloneState(state: DoubleMakerPersistedState): DoubleMakerPersistedState
     pairs[k] = {
       ...v,
       ...(v.settledLtByShard ? { settledLtByShard: { ...v.settledLtByShard } } : {}),
+      ...(v.closeAnchorLtByShard ? { closeAnchorLtByShard: { ...v.closeAnchorLtByShard } } : {}),
       lastRiskBlock: v.lastRiskBlock ? { ...v.lastRiskBlock } : null,
       orders: v.orders.map(o => ({ ...o })),
     };
@@ -672,6 +681,13 @@ export function createDoubleMakerEngine(options: DoubleMakerEngineOptions): Doub
     st.settledHlBase = Number(((st.settledHlBase ?? 0) + hlDelta).toFixed(Math.max(0, Math.min(10, hlDec + 2))));
     st.settledLtBase = Number(((st.settledLtBase ?? 0) + ltDelta).toFixed(ltPrec));
     st.settledLtByShard = cleanedShards;
+    if (pair.closeOnly) {
+      const remHl = (pair.existingHlPositionSize ?? 0) + st.settledHlBase;
+      const remLt = (pair.existingLighterPositionSize ?? 0) + st.settledLtBase;
+      if (Math.abs(remHl) <= 1e-9 || Math.abs(remLt) <= 1e-9) {
+        delete st.closeAnchorLtByShard;
+      }
+    }
     if (anyFill) st.completedCycles++;
     st.orders = [];
     st.phase = 'idle';
@@ -754,10 +770,121 @@ export function createDoubleMakerEngine(options: DoubleMakerEngineOptions): Doub
           symbol: ord.symbol,
           notionalUsd: remaining * ord.limit,
           reduceOnly: ord.reduceOnly,
+          venue: ord.venue,
         });
       }
     }
     return items;
+  }
+
+  /**
+   * 将本引擎自身已结算与在途已成交实仓作为单币 / 全户潜在杠杆硬帽的权威下限，并与外部传入的账户实仓按 (venue, symbol) 及 symbol 去重合并：
+   * - 即使外部未传 externalLivePositions 或 60s 账户轮询尚未刷新最新成交，本引擎已建实仓也绝不退化为 $0；
+   * - 当外部已传入新鲜账户实仓时，同一场所同一标的取 max(外部实仓, 本引擎已知实仓)，绝不双倍累加。
+   */
+  function mergeLivePositionsWithSelfFloor(currentPair: DoubleMakerPairSpec, ctx: DoubleMakerStepContext): RiskExposureItem[] {
+    const external = [...(ctx.externalLivePositions ?? [])];
+    // 保留非有限值条目交由 evaluateDoubleMakerRiskCaps fail-closed 拦截。
+    if (external.some(item => !Number.isFinite(item.notionalUsd))) {
+      return external;
+    }
+
+    const selfByVenueSym = new Map<string, { venue: string; symbol: string; usd: number }>();
+    const addSelf = (venue: string, symbol: string, usd: number) => {
+      if (!(Number.isFinite(usd) && usd > 1e-9)) return;
+      const norm = normalizeRiskSymbol(symbol);
+      const key = `${venue}:${norm}`;
+      const prev = selfByVenueSym.get(key);
+      if (prev) prev.usd += usd;
+      else selfByVenueSym.set(key, { venue, symbol: norm, usd });
+    };
+
+    for (const [pKey, pSt] of Object.entries(runtime.pairs)) {
+      const isCurrent = pKey === currentPair.pairKey;
+      const hlV = pSt.hlVenue ?? (isCurrent ? (currentPair.hlVenue ?? 'xyz') : 'xyz');
+      const ltV = pSt.lighterVenue ?? (isCurrent ? (currentPair.lighterVenue ?? 'lighter') : 'lighter');
+      const pQuotes = ctx.quotes[pKey];
+      const hlQ = pQuotes?.hl;
+      const ltQ = pQuotes?.lighter;
+      const lastHlOrdPx = [...pSt.orders].reverse().find(o => o.leg === 'hl' && (o.avgPrice ?? o.limit) > 0);
+      const lastLtOrdPx = [...pSt.orders].reverse().find(o => o.leg === 'lighter' && (o.avgPrice ?? o.limit) > 0);
+      const hlPx = hlQ && hlQ.bid > 0 && hlQ.ask >= hlQ.bid
+        ? 0.5 * (hlQ.bid + hlQ.ask)
+        : (pSt.lastHlMidPx ?? (lastHlOrdPx ? (lastHlOrdPx.avgPrice ?? lastHlOrdPx.limit) : 0));
+      const ltPx = ltQ && ltQ.bid > 0 && ltQ.ask >= ltQ.bid
+        ? 0.5 * (ltQ.bid + ltQ.ask)
+        : (pSt.lastLtMidPx ?? (lastLtOrdPx ? (lastLtOrdPx.avgPrice ?? lastLtOrdPx.limit) : 0));
+
+      let hlInFlight = 0;
+      let ltInFlight = 0;
+      for (const o of pSt.orders) {
+        if (o.filledQty <= 0) continue;
+        const signed = o.side === 'buy' ? o.filledQty : -o.filledQty;
+        if (o.leg === 'hl') hlInFlight += signed;
+        else ltInFlight += signed;
+      }
+      const hlInit = isCurrent && currentPair.closeOnly ? (currentPair.existingHlPositionSize ?? 0) : 0;
+      const hlAbsBase = Math.abs(hlInit + (pSt.settledHlBase ?? 0) + hlInFlight);
+      if (hlAbsBase > 1e-9 && hlPx > 0) {
+        addSelf(hlV, pSt.symbol, hlAbsBase * hlPx);
+      }
+
+      const shardView = isCurrent
+        ? lighterShardPositionsOf(currentPair, pSt)
+        : lighterShardPositionsOf({
+            pairKey: pKey,
+            symbol: pSt.symbol,
+            hlVenue: hlV,
+            lighterVenue: ltV,
+            hlMarket: currentPair.hlMarket,
+            lighterMarket: currentPair.lighterMarket,
+            closeOnly: false,
+          }, pSt);
+      let ltAbsBase = 0;
+      if (shardView.size > 0) {
+        for (const v of shardView.values()) ltAbsBase += Math.abs(v);
+      } else {
+        const ltInit = isCurrent && currentPair.closeOnly ? (currentPair.existingLighterPositionSize ?? 0) : 0;
+        ltAbsBase = Math.abs(ltInit + (pSt.settledLtBase ?? 0) + ltInFlight);
+      }
+      if (ltAbsBase > 1e-9 && ltPx > 0) {
+        addSelf(ltV, pSt.symbol, ltAbsBase * ltPx);
+      }
+    }
+
+    if (selfByVenueSym.size === 0) return external;
+
+    const taggedExtByVenueSym = new Map<string, number>();
+    const untaggedExtBySym = new Map<string, number>();
+    for (const item of external) {
+      const norm = normalizeRiskSymbol(item.symbol);
+      const absUsd = Math.abs(item.notionalUsd);
+      if (item.venue) {
+        const vKey = `${item.venue}:${norm}`;
+        taggedExtByVenueSym.set(vKey, (taggedExtByVenueSym.get(vKey) ?? 0) + absUsd);
+      } else {
+        untaggedExtBySym.set(norm, (untaggedExtBySym.get(norm) ?? 0) + absUsd);
+      }
+    }
+
+    const shortfallBySym = new Map<string, number>();
+    for (const [vKey, entry] of selfByVenueSym.entries()) {
+      const extVenueUsd = taggedExtByVenueSym.get(vKey) ?? 0;
+      const diff = Math.max(0, entry.usd - extVenueUsd);
+      if (diff > 1e-9) {
+        shortfallBySym.set(entry.symbol, (shortfallBySym.get(entry.symbol) ?? 0) + diff);
+      }
+    }
+
+    const merged = [...external];
+    for (const [sym, rawShortfall] of shortfallBySym.entries()) {
+      const untaggedSlack = untaggedExtBySym.get(sym) ?? 0;
+      const netShortfall = Math.max(0, rawShortfall - untaggedSlack);
+      if (netShortfall > 1e-9) {
+        merged.push({ symbol: sym, notionalUsd: netShortfall });
+      }
+    }
+    return merged;
   }
 
   async function inspectOrderOnVenue(pair: DoubleMakerPairSpec, ord: DoubleMakerOrderIntent): Promise<
@@ -935,11 +1062,27 @@ export function createDoubleMakerEngine(options: DoubleMakerEngineOptions): Doub
 
   function lighterShardPositionsOf(pair: DoubleMakerPairSpec, st: DoubleMakerPairRuntimeState): Map<number, number> {
     const map = new Map<number, number>();
-    if (pair.existingLighterShardPositions) {
-      for (const [k, v] of Object.entries(pair.existingLighterShardPositions)) {
-        const idx = Number(k);
-        if (Number.isSafeInteger(idx) && Number.isFinite(v) && Math.abs(v) > 1e-12) {
-          map.set(idx, (map.get(idx) ?? 0) + v);
+    // 非 closeOnly 自建仓仅以本地 settledLtByShard + 在途 st.orders 为准，严禁叠加 60s 滞后账户快照导致重复翻倍或路由空仓分片；
+    // closeOnly 模式下仅在首次尚未锚定时一次性锁定外部待平分片基线 closeAnchorLtByShard。
+    if (pair.closeOnly) {
+      if (!st.closeAnchorLtByShard) {
+        const anchored: Record<string, number> = {};
+        if (pair.existingLighterShardPositions) {
+          for (const [k, v] of Object.entries(pair.existingLighterShardPositions)) {
+            const idx = Number(k);
+            if (Number.isSafeInteger(idx) && Number.isFinite(v) && Math.abs(v) > 1e-12) {
+              anchored[String(idx)] = v;
+            }
+          }
+        }
+        st.closeAnchorLtByShard = anchored;
+      }
+      if (st.closeAnchorLtByShard) {
+        for (const [k, v] of Object.entries(st.closeAnchorLtByShard)) {
+          const idx = Number(k);
+          if (Number.isSafeInteger(idx) && Number.isFinite(v) && Math.abs(v) > 1e-12) {
+            map.set(idx, (map.get(idx) ?? 0) + v);
+          }
         }
       }
     }
@@ -1203,6 +1346,18 @@ export function createDoubleMakerEngine(options: DoubleMakerEngineOptions): Doub
       throw new DoubleMakerConfigError(unitProblem);
     }
     const st = ensurePairState(pair);
+    st.hlVenue = pair.hlVenue ?? 'xyz';
+    st.lighterVenue = pair.lighterVenue ?? 'lighter';
+    if (!pair.closeOnly && st.closeAnchorLtByShard) {
+      delete st.closeAnchorLtByShard;
+    }
+    const preQuotes = ctx.quotes[pair.pairKey];
+    if (preQuotes?.hl && preQuotes.hl.bid > 0 && preQuotes.hl.ask >= preQuotes.hl.bid) {
+      st.lastHlMidPx = 0.5 * (preQuotes.hl.bid + preQuotes.hl.ask);
+    }
+    if (preQuotes?.lighter && preQuotes.lighter.bid > 0 && preQuotes.lighter.ask >= preQuotes.lighter.bid) {
+      st.lastLtMidPx = 0.5 * (preQuotes.lighter.bid + preQuotes.lighter.ask);
+    }
     if (st.phase === 'attention') return cloneState(runtime).pairs[pair.pairKey]!;
 
     // 1. 先核对全部在途/在簿/未知委托。
@@ -1328,7 +1483,7 @@ export function createDoubleMakerEngine(options: DoubleMakerEngineOptions): Doub
           symbol: pair.symbol,
           proposedNotionalUsd: iocQty * (needSide === 'buy' ? deficitQuote.ask : deficitQuote.bid),
           reduceOnly: true,
-          livePositions: ctx.externalLivePositions ?? [],
+          livePositions: mergeLivePositionsWithSelfFloor(pair, ctx),
           restingOpenOrders: [...(ctx.externalRestingOrders ?? []), ...collectAllEngineRestingOrders()],
           config: cfg,
         });
@@ -1482,6 +1637,7 @@ export function createDoubleMakerEngine(options: DoubleMakerEngineOptions): Doub
       const existingHl = (pair.existingHlPositionSize ?? 0) + (st.settledHlBase ?? 0);
       const existingLt = (pair.existingLighterPositionSize ?? 0) + (st.settledLtBase ?? 0);
       if (Math.abs(existingHl) <= 1e-9 || Math.abs(existingLt) <= 1e-9 || Math.sign(existingHl) === Math.sign(existingLt)) {
+        delete st.closeAnchorLtByShard;
         st.phase = 'idle';
         flush();
         return cloneState(runtime).pairs[pair.pairKey]!;
@@ -1546,7 +1702,7 @@ export function createDoubleMakerEngine(options: DoubleMakerEngineOptions): Doub
       symbol: pair.symbol,
       proposedNotionalUsd: proposedCombinedUsd,
       reduceOnly: isCloseOnly,
-      livePositions: ctx.externalLivePositions ?? [],
+      livePositions: mergeLivePositionsWithSelfFloor(pair, ctx),
       restingOpenOrders: [...(ctx.externalRestingOrders ?? []), ...collectAllEngineRestingOrders()],
       config: cfg,
     });

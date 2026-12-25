@@ -2617,7 +2617,7 @@ test('v0.176.0 130% 返佣拆账（T3 自返 80% + 推荐全返 50%）：负净�
       return Response.json({
         symbols: [
           { symbol: 'NVDAUSDT', baseAsset: 'NVDA', quoteAsset: 'USDT', marginAsset: 'USDT', contractType: 'TRADIFI_PERPETUAL', underlyingType: 'EQUITY', status: 'TRADING' },
-          { symbol: 'GOLDUSDT', baseAsset: 'GOLD', quoteAsset: 'USDT', marginAsset: 'USDT', contractType: 'TRADIFI_PERPETUAL', underlyingType: 'EQUITY', status: 'TRADING' },
+          { symbol: 'AAPLUSDT', baseAsset: 'AAPL', quoteAsset: 'USDT', marginAsset: 'USDT', contractType: 'TRADIFI_PERPETUAL', underlyingType: 'EQUITY', status: 'TRADING' },
         ],
       });
     }
@@ -2626,12 +2626,12 @@ test('v0.176.0 130% 返佣拆账（T3 自返 80% + 推荐全返 50%）：负净�
         {
           universe: [
             { name: 'io:NVDA', szDecimals: 2, deployerFeeScale: '1', growthMode: 'enabled' },
-            { name: 'io:GOLD', szDecimals: 2, deployerFeeScale: '1', growthMode: 'disabled' },
+            { name: 'io:AAPL', szDecimals: 2, deployerFeeScale: '1', growthMode: 'disabled' },
             { name: 'io:BTC', szDecimals: 3, deployerFeeScale: '1', growthMode: 'enabled' },
           ],
           collateralToken: 0,
         },
-        [{ markPx: '145' }, { markPx: '3000' }, { markPx: '95000' }],
+        [{ markPx: '145' }, { markPx: '230' }, { markPx: '95000' }],
       ]);
     }
     if (String(url).includes('orderBookDetails')) {
@@ -2639,7 +2639,7 @@ test('v0.176.0 130% 返佣拆账（T3 自返 80% + 推荐全返 50%）：负净�
         code: 200,
         order_book_details: [
           { symbol: 'NVDA', market_id: 112, market_type: 'perp', supported_size_decimals: 2, supported_price_decimals: 2, min_base_amount: '0.01', min_quote_amount: '10', last_trade_price: 145, status: 'active' },
-          { symbol: 'GOLD', market_id: 113, market_type: 'perp', supported_size_decimals: 2, supported_price_decimals: 2, min_base_amount: '0.01', min_quote_amount: '10', last_trade_price: 3000, status: 'active' },
+          { symbol: 'AAPL', market_id: 113, market_type: 'perp', supported_size_decimals: 2, supported_price_decimals: 2, min_base_amount: '0.01', min_quote_amount: '10', last_trade_price: 230, status: 'active' },
           { symbol: 'BTC', market_id: 114, market_type: 'perp', supported_size_decimals: 3, supported_price_decimals: 1, min_base_amount: '0.001', min_quote_amount: '10', last_trade_price: 95000, status: 'active' },
         ],
       });
@@ -2714,18 +2714,18 @@ test('v0.176.0 130% 返佣拆账（T3 自返 80% + 推荐全返 50%）：负净�
   assert.ok(Math.abs((snapView.feeModel?.netFeeBps ?? 0) - (-0.2592)) < 1e-12);
   assert.ok(Math.abs((snapView.feeModel?.roundTripNetFeeBps ?? 0) - (-0.5184)) < 1e-12);
   const nvdaCand = snapView.candidates.find(c => c.symbol === 'NVDA');
-  const goldCand = snapView.candidates.find(c => c.symbol === 'GOLD');
+  const aaplCand = snapView.candidates.find(c => c.symbol === 'AAPL');
   assert.ok(nvdaCand && Math.abs((nvdaCand.feeBps ?? 0) - (-0.2592)) < 1e-12);
-  assert.ok(goldCand && Math.abs((goldCand.feeBps ?? 0) - (-2.592)) < 1e-12, '非 growthMode 候选按 10× 算（-2.592 bps）');
+  assert.ok(aaplCand && Math.abs((aaplCand.feeBps ?? 0) - (-2.592)) < 1e-12, '非 growthMode 候选按 10× 算（-2.592 bps）');
   assert.ok(!JSON.stringify(snapView.feeModel).includes(entropyAccountHashOf(SCALP_ADDRESS)));
 
   // 4) SymbolView.scalpFeeBps 多场景（快照 Growth -0.2592、非 Growth -2.592、无剥头皮关联省略）与默认负费率回测
   const nvdaSymbol = engine.views.symbol('lighter:NVDA|entropy:NVDA', 24, 0);
   assert.equal(nvdaSymbol.scalpBacktestKey, 'binance:NVDAUSDT|entropy:NVDA');
   assert.ok(Math.abs((nvdaSymbol.scalpFeeBps ?? 0) - (-0.2592)) < 1e-12, 'Growth 快照 SymbolView.scalpFeeBps 为 -0.2592');
-  const goldSymbol = engine.views.symbol('lighter:GOLD|entropy:GOLD', 24, 0);
-  assert.equal(goldSymbol.scalpBacktestKey, 'binance:GOLDUSDT|entropy:GOLD');
-  assert.ok(Math.abs((goldSymbol.scalpFeeBps ?? 0) - (-2.592)) < 1e-12, '非 Growth 快照 SymbolView.scalpFeeBps 为 -2.592');
+  const aaplSymbol = engine.views.symbol('lighter:AAPL|entropy:AAPL', 24, 0);
+  assert.equal(aaplSymbol.scalpBacktestKey, 'binance:AAPLUSDT|entropy:AAPL');
+  assert.ok(Math.abs((aaplSymbol.scalpFeeBps ?? 0) - (-2.592)) < 1e-12, '非 Growth 快照 SymbolView.scalpFeeBps 为 -2.592');
   const btcSymbol = engine.views.symbol('lighter:BTC|entropy:BTC', 24, 0);
   assert.equal(btcSymbol.scalpBacktestKey, null);
   assert.equal('scalpFeeBps' in btcSymbol, false, '无剥头皮关联配对不输出 scalpFeeBps');

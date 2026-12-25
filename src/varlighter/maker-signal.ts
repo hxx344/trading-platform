@@ -1360,6 +1360,12 @@ export function checkHedgeEdgeCancelForOrder(input: MakerHedgeEdgeCheckInput): M
   return { cancel: false, liveEdgeBps, floorBps: closeFloorBps, reason: null };
 }
 
+function computeRoleBaseSkewBps(safetySkewBps: number, role: MakerOrderRole, holdRatio: number): number {
+  return role === 'close'
+    ? safetySkewBps * (holdRatio >= 1.0 ? 0 : holdRatio >= 0.75 ? 0.35 : 0.7)
+    : safetySkewBps;
+}
+
 function applyRoleToSideShield(
   sideShield: SettlementClockShieldSideDecision,
   maxAbsFundingBps: number,
@@ -1416,7 +1422,8 @@ export function checkToxicCancelForOrder(
       return { toxic: true, reason: sideShield.reason };
     }
     if (sideShield.extraSkewBps > 0 && predFairE > 0 && quotePrice > 0) {
-      const reqSkewBps = Math.max(0, params.safetySkewBps + sideShield.extraSkewBps - 0.5);
+      const baseSkewBps = computeRoleBaseSkewBps(params.safetySkewBps, opts?.role ?? 'open', holdRatio);
+      const reqSkewBps = Math.max(0, baseSkewBps + sideShield.extraSkewBps - 0.5);
       if (side === 'buy' && quotePrice > predFairE * (1 - reqSkewBps / 10_000)) {
         return { toxic: true, reason: `${sideShield.reason}（买挂 ${quotePrice} 需退避重挂）` };
       }
@@ -1692,9 +1699,7 @@ export function evaluateMakerSignal(input: MakerSignalInput): MakerSignalEvaluat
       return { quote: null, reject: sideShield.reason };
     }
     const edgeBps = role === 'close' ? params.exitEdgeBps : params.minEdgeBps;
-    const baseSkewBps = role === 'close'
-      ? params.safetySkewBps * (holdRatio >= 1.0 ? 0 : holdRatio >= 0.75 ? 0.35 : 0.7)
-      : params.safetySkewBps;
+    const baseSkewBps = computeRoleBaseSkewBps(params.safetySkewBps, role, holdRatio);
     const effectiveSkewBps = baseSkewBps + sideShield.extraSkewBps;
     const effectiveMinOffsetBps = role === 'close' ? 0 : params.minQuoteOffsetBps;
     const sideVwapSellL = qty === refQtyForDefaultVwap ? vwapSellL : vwapByQty(lighterDepth.bids, qty);
@@ -1741,7 +1746,16 @@ export function evaluateMakerSignal(input: MakerSignalInput): MakerSignalEvaluat
       if (offsetFromSameBps > params.maxQuoteOffsetBps) {
         return { quote: null, reject: `买挂距买一 ${offsetFromSameBps.toFixed(2)} bps > 最大偏移 ${params.maxQuoteOffsetBps}` };
       }
-      const toxic = checkToxicCancelForOrder('buy', quotePrice, predFairE, binance, params, fairBufferBps, { role, holdRatio, tickBps });
+      const toxic = checkToxicCancelForOrder('buy', quotePrice, predFairE, binance, params, fairBufferBps, {
+        role,
+        holdRatio,
+        tickBps,
+        now: input.now,
+        slowFundingHourly: input.slowFundingHourly,
+        hedgeFundingHourly: input.hedgeFundingHourly,
+        fundingShieldPolicy: input.fundingShieldPolicy,
+        fundingShieldThresholdBps: input.fundingShieldThresholdBps,
+      });
       if (toxic.toxic) return { quote: null, reject: toxic.reason };
 
       const expectedEdgeBps = costAnchorBreakeven !== null
@@ -1793,7 +1807,16 @@ export function evaluateMakerSignal(input: MakerSignalInput): MakerSignalEvaluat
     if (offsetFromSameBps > params.maxQuoteOffsetBps) {
       return { quote: null, reject: `卖挂距卖一 ${offsetFromSameBps.toFixed(2)} bps > 最大偏移 ${params.maxQuoteOffsetBps}` };
     }
-    const toxic = checkToxicCancelForOrder('sell', quotePrice, predFairE, binance, params, fairBufferBps, { role, holdRatio, tickBps });
+    const toxic = checkToxicCancelForOrder('sell', quotePrice, predFairE, binance, params, fairBufferBps, {
+      role,
+      holdRatio,
+      tickBps,
+      now: input.now,
+      slowFundingHourly: input.slowFundingHourly,
+      hedgeFundingHourly: input.hedgeFundingHourly,
+      fundingShieldPolicy: input.fundingShieldPolicy,
+      fundingShieldThresholdBps: input.fundingShieldThresholdBps,
+    });
     if (toxic.toxic) return { quote: null, reject: toxic.reason };
 
     const expectedEdgeBps = costAnchorBreakeven !== null

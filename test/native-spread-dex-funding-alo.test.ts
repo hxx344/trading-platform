@@ -1704,4 +1704,56 @@ test('R3 P0-3 / P2 回归：双向持仓 hedge + OKX 张数折算 ADL 减仓、j
   } finally {
     h3.dispose();
   }
+
+  // 4. [#49 P1-2] 共用账户 native_manual_positions 已标记手动多头底仓保护（L205）：
+  // 账户初始持有 1.5 ETH 多头（1.0 配对 + 0.5 已登记在 native_manual_positions 的手动多头）与 1.0 ETH 空头；
+  // 空头遭外部 ADL 从 1.0 -> 0，且在现场重读窗口用户已在交易所手动平掉 0.6 ETH 配对多头（现场 liveLong = 0.9 ETH，其中 0.5 为手动保护底仓）：
+  // evaluateNativeAdl 与 driveReduction 必须先扣除 0.5 ETH 手动多头底仓，仅对可减敞口 0.9 - 0.5 = 0.4 ETH 发 reduceOnly IOC，100% 保留 0.5 ETH 手动多头！
+  const h4 = makeDexExecutorHarness(['lighter', 'hyperliquid'], Date.UTC(2026, 11, 25, 9, 10, 0));
+  try {
+    const lt4 = h4.venues.get('lighter')!;
+    const hl4 = h4.venues.get('hyperliquid')!;
+    lt4.longQty = '1.5';
+    hl4.shortQty = '1';
+    hl4.shortUnrealizedPnl = '420';
+
+    // 同步完整组合视图并通过正式接口 markNativeManual 登记 0.5 ETH 未配平手动多头底仓（写入 native_manual_positions，venue_symbol='ETH'）
+    const initState = await h4.ex.refreshNativePortfolio();
+    const unmatchedEth = initState.portfolio.unmatched.find(u => u.venue === 'lighter' && u.side === 'long')!;
+    assert.ok(unmatchedEth, '应识别出 0.5 ETH 未配平多头余量');
+    assert.equal(unmatchedEth.quantity, '0.5');
+    const markedView = h4.ex.markNativeManual(
+      {
+        venue: 'lighter',
+        accountId: unmatchedEth.accountId,
+        venueSymbol: unmatchedEth.venueSymbol,
+        side: 'long',
+        marginMode: unmatchedEth.marginMode,
+        manual: true,
+      },
+      SESSION,
+    );
+    assert.equal(markedView.portfolio.summary.manualCount, 1);
+
+    // 空头遭外部 ADL 清零（1.0 -> 0），同时用户在现场重读前已手动平掉 0.6 ETH 配对多头（现场总多头剩 0.9 ETH = 0.4 配对残余 + 0.5 手动底仓）
+    hl4.shortQty = '0';
+    lt4.longQty = '0.9';
+    const manualProtectedRes = await h4.ex.evaluateNativeAdl({
+      symbol: 'ETHUSDT',
+      shortVenue: 'hyperliquid',
+      longVenue: 'lighter',
+      previousShortQuantity: '1',
+      shortProfitable: true,
+      eventTag: 'Auto-Deleveraging',
+    });
+    assert.equal(manualProtectedRes.triggered, true);
+    assert.equal(manualProtectedRes.incident?.status, 'completed');
+    assert.equal(manualProtectedRes.incident?.targetReduceQuantity, '0.4', '可减上限必须先扣除 0.5 ETH 手动多头底仓（0.9 - 0.5 = 0.4）');
+    assert.equal(manualProtectedRes.incident?.reducedQuantity, '0.4');
+    assert.equal(lt4.placed.length, 1);
+    assert.equal(lt4.placed[0]?.request.quantity, '0.4');
+    assert.equal(lt4.longQty, '0.5', '削减后账户必须完整保留 native_manual_positions 标记的 0.5 ETH 手动多头底仓');
+  } finally {
+    h4.dispose();
+  }
 });

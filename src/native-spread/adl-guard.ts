@@ -5,8 +5,9 @@ import { VenueError, type NativePositionRow, type OrderReport, type OrderRequest
 import { accountKey, ContractError, exactKeys, isExecutionRequestId, parseAccountSnapshot, parseInstrument, parseQuote, positionOf, reject, text, UUID, VENUE_NAMES, type AccountBinding, type Instrument, type Quote, type Venue } from '../contracts.ts';
 import { add, cmp, floorToStep, fromUnits, isMultiple, isZero, min, mul, sub, units } from '../decimal.ts';
 import { maskAccountId, type NativeReadSlot } from '../dual-leg/native-portfolio.ts';
+import { WriterLostError } from '../legs/executor.ts';
 import { hyperliquidPriceValid } from '../live/hyperliquid-market.ts';
-import { isNativeSymbol } from '../live/native-symbols.ts';
+import { isNativeSymbol, nativeVenueSymbol } from '../live/native-symbols.ts';
 import { evaluateSettlementCloseFreeze } from './funding-guard.ts';
 
 /**
@@ -680,6 +681,28 @@ export function createNativeAdlGuard(deps: NativeAdlGuardDeps) {
     hasOpenOrders: boolean;
   }
 
+  /** 读取共用账户在 `native_manual_positions` 显式标记保护的手动多头底仓（基础币口径，L205 严禁被 ADL 自动只减侵占）。 */
+  function readManualLongQuantity(longAccountKey: string, longVenue: Venue, symbol: string): string {
+    try {
+      const expectedVenueSym = nativeVenueSymbol(longVenue, symbol);
+      const rows = db.prepare(
+        'SELECT venue_symbol, quantity FROM native_manual_positions WHERE account_key = ? AND side = ?',
+      ).all(longAccountKey, 'long') as { venue_symbol: string; quantity: string }[];
+      let total = '0';
+      for (const row of rows) {
+        if (row.venue_symbol !== expectedVenueSym && row.venue_symbol !== symbol) continue;
+        if (cmp(row.quantity, '0') > 0) total = add(total, row.quantity);
+      }
+      return total;
+    } catch {
+      return '0';
+    }
+  }
+
+  function subtractManualLong(grossLongQuantity: string, manualLongQuantity: string): string {
+    return cmp(grossLongQuantity, manualLongQuantity) > 0 ? sub(grossLongQuantity, manualLongQuantity) : '0';
+  }
+
   async function readLiveLeg(connector: VenueConnector, binding: AccountBinding, symbol: string, side: 'long' | 'short'): Promise<LiveLegSnapshot> {
     const [snapshotRaw, instRaw] = await Promise.all([
       withTimeout(signal => connector.account(binding, [symbol], { signal, refreshMode: true })),
@@ -852,11 +875,15 @@ export function createNativeAdlGuard(deps: NativeAdlGuardDeps) {
         return updated;
       }
 
-      // 若对侧多头已小于等于空头确认持仓，说明敞口已对齐，无需再发单。
-      const liveUnhedged = cmp(liveLong, current.confirmedShortQuantity) > 0
-        ? sub(liveLong, current.confirmedShortQuantity)
+      // L205：先从账户总多头中剥离 native_manual_positions 已标记保护的手动独立多头底仓，绝不侵占手动仓位！
+      const manualLong = readManualLongQuantity(current.longAccountKey, current.longVenue, current.symbol);
+      const reducibleLong = subtractManualLong(liveLong, manualLong);
+
+      // 若可减配对多头已小于等于空头确认持仓，说明敞口已对齐，无需再发单。
+      const liveUnhedged = cmp(reducibleLong, current.confirmedShortQuantity) > 0
+        ? sub(reducibleLong, current.confirmedShortQuantity)
         : '0';
-      const effectiveRemaining = min(min(current.remainingQuantity, liveUnhedged), liveLong);
+      const effectiveRemaining = min(min(current.remainingQuantity, liveUnhedged), reducibleLong);
       if (cmp(effectiveRemaining, '0') <= 0) {
         const done: NativeAdlIncident = {
           ...current,
@@ -865,7 +892,7 @@ export function createNativeAdlGuard(deps: NativeAdlGuardDeps) {
           remainingQuantity: '0',
           lastLongPosition: liveLong,
           status: 'completed',
-          reason: `重读确认对侧多头持仓 ${liveLong} 已与空腿 ${current.confirmedShortQuantity} 对齐，无需继续减仓`,
+          reason: `重读确认对侧可减多头持仓 ${reducibleLong}（总多头 ${liveLong}，手动保护 ${manualLong}）已与空腿 ${current.confirmedShortQuantity} 对齐，无需继续减仓`,
           updatedAt: now(),
         };
         fence(() => saveIncident(done));
@@ -877,7 +904,7 @@ export function createNativeAdlGuard(deps: NativeAdlGuardDeps) {
         quote,
         instrument,
         remainingQuantity: effectiveRemaining,
-        liveLongQuantity: liveLong,
+        liveLongQuantity: reducibleLong,
         attemptIndex: current.sendAttempts,
       });
       if (!plan.ok) {
@@ -1079,7 +1106,8 @@ export function createNativeAdlGuard(deps: NativeAdlGuardDeps) {
       return { triggered: false, excludedBy: 'read_failed', incident: null };
     }
     const liveShortQuantity = shortLeg.baseQuantity;
-    const liveLongQuantity = longLeg.baseQuantity;
+    const manualLongQuantity = readManualLongQuantity(longKey, trigger.longVenue, trigger.symbol);
+    const liveLongQuantity = subtractManualLong(longLeg.baseQuantity, manualLongQuantity);
 
     // 若非显式 ADL 成交标记且空腿存在活动挂单，排除手工业内挂单减仓竞态。
     if (!isAdlEventTag(trigger.eventTag) && !isAdlEventTag(trigger.eventClientOrderId) && shortLeg.hasOpenOrders) {
@@ -1258,7 +1286,8 @@ export function createNativeAdlGuard(deps: NativeAdlGuardDeps) {
       const shortRow = (shortSlot.positions.data ?? []).find(p => p.tradableNative && p.symbol === symbol && p.side === 'short');
       const longRow = (longSlot.positions.data ?? []).find(p => p.tradableNative && p.symbol === symbol && p.side === 'long');
       const curShortQty = shortRow?.quantity ?? '0';
-      const curLongQty = longRow?.quantity ?? '0';
+      const curLongManual = readManualLongQuantity(prev.longAccountKey, longVenue, symbol!);
+      const curLongQty = subtractManualLong(longRow?.quantity ?? '0', curLongManual);
       const local = hasLocalExecutorActivity(symbol!, prev.shortAccountKey, prev.longAccountKey);
       if (local.hasJob || local.hasLock) continue;
 
@@ -1330,12 +1359,14 @@ export function createNativeAdlGuard(deps: NativeAdlGuardDeps) {
       if (baselines.has(pKey)) continue;
       const local = hasLocalExecutorActivity(symbol, s.accountKey, l.accountKey);
       if (local.hasJob || local.hasLock) continue;
+      const effLongQty = subtractManualLong(l.quantity, readManualLongQuantity(l.accountKey, l.venue, symbol));
+      if (cmp(effLongQty, '0') <= 0) continue;
       baselines.set(pKey, {
         shortAccountKey: s.accountKey,
         longAccountKey: l.accountKey,
         rawShortQuantity: s.quantity,
-        pairedQuantity: min(s.quantity, l.quantity),
-        longQuantity: l.quantity,
+        pairedQuantity: min(s.quantity, effLongQty),
+        longQuantity: effLongQty,
         shortUnrealizedPnl: s.unrealizedPnl,
         shortEntryPrice: s.entryPrice,
         shortMarkPrice: s.markPrice,
@@ -1391,7 +1422,14 @@ export function createNativeAdlGuard(deps: NativeAdlGuardDeps) {
 
   return {
     evaluateAndGuard: (trigger: NativeAdlTriggerInput) => runExclusive(() => evaluateAndGuardInternal(trigger)),
-    inspectPortfolio: (bound: readonly NativeBoundPositionsSlot[]) => runExclusive(() => inspectPortfolioInternal(bound)),
+    inspectPortfolio: (bound: readonly NativeBoundPositionsSlot[]) => runExclusive(async () => {
+      try {
+        await inspectPortfolioInternal(bound);
+      } catch (error) {
+        if (error instanceof WriterLostError) return;
+        throw error;
+      }
+    }),
     reconcileIncident: (id: string) => runExclusive(() => reconcileIncidentInternal(id)),
     noteLocalJobSettled,
     acknowledge,

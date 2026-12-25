@@ -265,6 +265,8 @@ test('新版执行面遇到旧 DEX 时不会调度旧 page handler，旧路径�
   assert.equal((await client.page({ method: 'POST', path: 'live/resume', query: [], body: {} })).status, 200);
   assert.equal(legacyWrites, 1);
   assert.equal(pageTimeoutMs({ method: 'POST', path: `${DEX_COMMAND_PATH}scalp-config` }), 25_000);
+  assert.equal(pageTimeoutMs({ method: 'POST', path: 'maker/close' }), 35_000);
+  assert.equal(pageTimeoutMs({ method: 'POST', path: `${DEX_COMMAND_PATH}maker-close` }), 35_000);
 });
 
 test('并发原号在异步业务检查期间只领取一次；受理事务失败时业务写回滚，重开库后保留未知', async t => {

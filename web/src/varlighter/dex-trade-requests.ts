@@ -122,15 +122,22 @@ export function dexCommandStatusUrl({ operation, requestId }: PendingDexCommand)
   return `${TRADE_REQUEST_STATUS_PATH}?${new URLSearchParams({ domain: 'dex', operation, requestId })}`;
 }
 
+export const DEX_LONG_RECONCILE_COMMAND_TIMEOUT_MS = 40_000;
+
 export async function submitDexCommand(
   operation: DexOperation,
   body: object,
   timeoutMs?: number,
   pending = dexPendingCommands,
 ): Promise<Accepted> {
+  const effectiveTimeoutMs = timeoutMs ?? (
+    operation === 'maker-close' || operation === 'order-bench-reconcile'
+      ? DEX_LONG_RECONCILE_COMMAND_TIMEOUT_MS
+      : undefined
+  );
   const { requestId, input } = pending.begin(operation, body);
   try {
-    const result = await api<unknown>(`${VARLIGHTER_BASE}/${DEX_COMMAND_PATH}${operation}`, { body: { requestId, input }, timeoutMs });
+    const result = await api<unknown>(`${VARLIGHTER_BASE}/${DEX_COMMAND_PATH}${operation}`, { body: { requestId, input }, timeoutMs: effectiveTimeoutMs });
     if (!isDexTradeStatus(result, operation, requestId) || result.state !== 'accepted') throw new Error('待核对 DEX 原请求');
     pending.clear(requestId);
     return result;

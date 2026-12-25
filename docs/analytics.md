@@ -1,22 +1,21 @@
 # 策略级归因分析、组合绩效与统一执行质量（`#/analytics`，R3，回滚版本 `v0.334.2`）
 
-## 外部套利期现净利校准、全子号树合并、马丁挂单标注与 Variational 结算池自动发现（2026-12-25，R3 先行对齐，回滚版本 v0.385.0）
+## 外部套利期现净利校准、全子号树合并、马丁挂单标注与 Variational 结算池自动发现（2026-12-25，R3，回滚版本 v0.385.0）
 
-针对外部观察钱包归因在链上实证中暴露的会计幻觉与跨所盲区（Hyperliquid 期现单腿 `perpAllTime` MTM 虚高、80+ 子账户与 Lighter `2^48 - k` 子号分片藏雷、Lighter `staking_pnl` 质押币价波动混入交易收益与公开池 TVL 字段语义差异、`openOrders` 隐藏马丁格尔接刀梯队、以及 Variational 专属 EIP-1167 `SettlementPool` 跨所资金流漏配），在改代码前按 R3 规范明确以下变更契约：
+针对外部观察钱包归因在链上实证中暴露的会计幻觉与跨所盲区（Hyperliquid 期现单腿 `perpAllTime` MTM 虚高、80+ 子账户与 Lighter `2^48 - k` 子号分片藏雷、Lighter `staking_pnl` 质押币价波动混入交易收益与公开池 TVL 字段语义差异、`openOrders` 隐藏马丁格尔接刀梯队、以及 Variational 专属 EIP-1167 `SettlementPool` 跨所资金流漏配），实际落地做法与边界如下：
 
-- **用户可见行为**：
-  1. **Hyperliquid 期现合并净利校准、全子账户树合并与 `openOrders` 马丁风险标注**：
-     - 对录入的观察 `0x` 地址自动遍历 `subAccounts` 全树（支持 80+ 子账户）+ 主/子账户 `spotClearinghouseState` + HIP-3（`xyz` / `io` / `para`）持仓。
-     - 并列输出与校准 `portfolio.allTime`（现货 + 永续合并真实净收益）与 `perpAllTime`（单边永续 MTM），自动识别 `Spot-Perp MTM Illusion`（持有 `UBTC`/`UETH`/`HYPE` 等现货多头 + 永续空头对锁时，以期现合并净利作为真实套利收益）。
-     - 扫描主/子账户实时 `openOrders`，计算 `potentialLeverage = (liveGrossPositionUsd + restingOpenOrdersUsd) / equityUsd`，标注马丁格尔挂单风险分级（如 `> 1.25x` 观察提示、`> 3.0x` 高危马丁炸弹警告，展示未成交挂单张数与挂单/净值倍数）。
-  2. **Lighter 全子账户树（`2^48 - k`）合并与 `trade_pnl` / `staking_pnl` 剥离**：
-     - 通过 `/api/v1/account?by=l1_address&active_only=false` 展开主号与全部 `2^48 - k` 子账户，合并全子账户树净值、持仓与盈亏，杜绝“主号刷连胜、子号藏亏损”。
-     - 将 `/api/v1/pnl` 中的纯交易盈亏 `trade_pnl` 与 LIT 质押市值波动 `staking_pnl` 独立拆列展示；对公开池（`account_type = 2` 或 `3`）按 `(trade_pnl + trade_spot_pnl) - (inflow - outflow)` 还原累计净利而非误把日末 TVL 当作利润；硬编码剔除零地址 `0x0000000000000000000000000000000000000000` 防止系统池（如 LLP）与销毁流水污染。
-  3. **Variational（`Omni`）EIP-1167 `SettlementPool` 自动发现与跨所资金流闭环**：
-     - 在 Arbitrum 同步链路检索 `Settlement Pool Factory`（`0x0F820B9afC270d658a9fD7D16B1Bdc45b70f074C`）的 `PoolCreated` 事件日志，按观察交易员 `0x` 地址解码并严格校验非零 20 字节专属 EIP-1167 最小代理 `SettlementPool` 地址，自动关联其与 `Core OLP Vault`（`0x74bbbb0e7f0bad6938509dd4b556a39a4db1f2cd`）的 USDC 充值、提现与结算净额，在 `#/analytics`「外部与链上套利专项拆解」面板同步展示。
-- **影响面与待改文件清单**：
-  - 后端：`src/service/analytics/external-arb/**`。
-  - 前端：`web/src/analytics/**`（遵守 [frontend.md](frontend.md) 无内联样式 CSP、零外部浏览器直连）。
+- **用户可见行为与实际落地做法**：
+  1. **Hyperliquid 期现合并净利校准、全子账户树合并与 `openOrders` 马丁风险标注（`hyperliquid-sync.ts`、`attribution.ts`）**：
+     - 对观察 `0x` 地址自动遍历 `subAccounts` 全树（上限 128 子账户）+ 主/子账户 `clearinghouseState`（主盘 + `xyz`/`io`/`para`）、`spotClearinghouseState` 与 `openOrders`（30 分钟节流，与 ANT/Apyx 主归因流故障隔离）。
+     - `ExternalArbReport.calibration.hyperliquid[]` 并列输出 `portfolio.allTime`（现货 + 永续合并真实净收益）与 `perpAllTime`（单边永续 MTM），自动识别 `Spot-Perp MTM Illusion`；按 `potentialLeverage = (实仓 USD + 非 reduceOnly 挂单 USD) / 净值` 分级标注马丁挂单风险（`> 1.25x` `watch`、`> 3.0x` `critical`，展示挂单张数与倍数，对外仅输出脱敏地址）。
+  2. **Lighter 全子账户树（`2^48 - k`）合并与 `trade_pnl` / `staking_pnl` 剥离（`lighter-sync.ts`）**：
+     - 通过 `/api/v1/account?by=l1_address&active_only=false` 展开主号与全部 `2^48 - k` 子号合并净值与持仓，识别「主号盈利、子号藏亏」；将 `/api/v1/pnl` 拆分为 `trade_pnl` 与 `staking_pnl`；公开池（`account_type = 2/3`）按 `(trade_pnl + trade_spot_pnl) - (inflow - outflow)` 还原累计净利；硬编码剔除零地址 `0x0000000000000000000000000000000000000000`。
+  3. **Variational（`Omni`）EIP-1167 `SettlementPool` 自动发现与跨所资金流闭环（`variational-pool-sync.ts`）**：
+     - 读取 Arbitrum `Settlement Pool Factory`（`0x0F820B9afC270d658a9fD7D16B1Bdc45b70f074C`）的 `PoolCreated`（`topic0 = 0x0b33722e...`，兼容 5-word 与索引两种布局，有界区块窗口与单窗超 1 万条二分拆窗），严格校验非零 20 字节地址、拒绝 `removed` 日志与伪造合约，汇总专属 `SettlementPool` 与 `Core OLP Vault`（`0x74bbbb0e7f0bad6938509dd4b556a39a4db1f2cd`）的 USDC 充提与结算净额并输出跨所闭环净额。
+     - 隔离库 `analytics-external-arb.sqlite` 仅追加 4 张表（`hl_wallet_calibrations`、`lighter_wallet_calibrations`、`variational_pools`、`variational_pool_flows`），`user_version` 不变；`ExternalArbPanel.tsx` 新增「反赌狗校准与跨所池」页签并在观察地址页签附带校准摘要。
+- **影响面与实际改动文件**：
+  - 后端：`src/service/analytics/external-arb/{types,store,hyperliquid-sync,lighter-sync,variational-pool-sync,ethereum-sync,attribution,sync,schedule}.ts`。
+  - 前端：`web/src/analytics/{ExternalArbPanel.tsx,analytics-model.ts,analytics.css}`。
   - 测试与登记：`test/analytics-external-arb-calibration.test.ts`、`scripts/test.ts`。
   - 边界：所有 `GET /api/analytics/*` 报表读取继续保持 100% 纯本地读取隔离库 `analytics-external-arb.sqlite`（0 阻塞外网请求），严守四进程隔离与登录会话专属鉴权，不修改任何交易主库表结构。
 - **失败路径与有界恢复（L093/L206/L209/L218/L220/L235）及回滚版本**：

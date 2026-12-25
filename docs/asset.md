@@ -1,20 +1,21 @@
 # Asset 模块：实施方案 v1.0
 
-## HyperEVM HyperLend E-Mode 健康度与 Spot USDC 热备盾双层告警（2026-12-25，R3 先行对齐，回滚版本 v0.385.0）
+## HyperEVM HyperLend E-Mode 健康度与 Spot USDC 热备盾双层告警（2026-12-25，R3，回滚版本 v0.385.0）
 
-针对跨链循环基差与期现对冲策略对「HyperEVM（`chainId = 999`）`HyperLend` 同币负债内生对冲净敞口核算」及「Ethereum/Arbitrum `Aave v3` 健康度联动 HyperCore `Spot USDC` 热备盾秒级补保提醒」的监控需求，在改代码前按 R3 规范明确以下变更契约：
+针对跨链循环基差与期现对冲策略对「HyperEVM（`chainId = 999`）`HyperLend` 同币负债内生对冲净敞口核算」及「Ethereum/Arbitrum `Aave v3` 健康度联动 HyperCore `Spot USDC` 热备盾秒级补保提醒」的监控需求，实际落地做法与边界如下：
 
-- **用户可见行为**：
+- **用户可见行为与实际落地做法**：
   1. **HyperEVM（`chainId = 999`）`HyperLend` E-Mode 只读采集与内生 Delta 核算**：
-     - 服务端通过有界超时 JSON-RPC / Multicall3 批量只读 `eth_call`（支持自定义 RPC 与注入 `FetchLike`），读取资产/观察 EVM 地址在 HyperEVM 上的 `HyperLend` 账户概览（总抵押、总债务、可用借款、清算阈值、LTV、`healthFactor`）及 `kHYPE` / `wstHYPE` / `WHYPE` 抵押与负债明细。
-     - 自动识别 **E-Mode 同币种负债内生对冲**：按 `(kHYPE/wstHYPE 折合 HYPE 多头 - WHYPE 同币负债)` 计算真实净链上 HYPE Delta 敞口，避免将已被同币负债内生抵消的循环仓误判为裸多敞口。
+     - 新增 `src/asset/sources/evm-rpc.ts` 与 `src/asset/sources/hyperevm-hyperlend.ts`：服务端有界超时 JSON-RPC `Multicall3.aggregate3` 同块原子读取区块高度/时间戳、`Pool.getUserAccountData`、`getUserEMode`、`kHYPE`/`wstHYPE` 汇率、`ProtocolDataProvider.getUserReserveData` 及同地址钱包 HYPE 系余额（BigInt 精确缩放 L208，零浏览器直连 L218）。
+     - 精确核算 `(kHYPE/wstHYPE 折合多头 - WHYPE 同币负债)` 的净链上 HYPE Delta 敞口（识别 E-Mode 同币种负债内生抵消）；陈旧区块、断源或核心子调用残缺一律标记 `stale`/`unavailable` fail-closed（L219）。
   2. **跨链 `Aave v3` `HF` + HyperCore `Spot USDC` 热备盾 + HL 空腿距强平缓冲双层告警**：
-     - 采集 Ethereum（`chainId = 1`）与 Arbitrum（`chainId = 42161`）`Aave v3` Pool `getUserAccountData` 只读 `HF`，结合同 `0x` 账号在 HyperCore 的 `spotClearinghouseState`（可用 `Spot USDC` 热备盾余额）与 `clearinghouseState`（永续空腿名义额、保证金及距 `liquidationPx` 百分比缓冲），在 `#/asset` 展示跨链借贷健康度、热备盾水位条与操作建议，并触发带迟滞恢复的双层飞书告警卡片：
-       - **第一层（L1 内部秒级补保层）**：当 HL 永续空腿距 `liquidationPx` 缓冲 `< 10%`（预警线 `< 12%`、恢复线 `>= 15%`）且同账号 HyperCore `Spot USDC` 有可用热备金时，立即推送高优飞书卡片与面板提示，给出精确到美元的 L1 内部 `Spot -> Perp`（`usdClassTransfer`）秒级补保建议金额（零跨链延迟）；
-       - **第二层（跨链热备水位与借贷 HF 调平层）**：当 `Spot USDC` 热备水位跌破空头名义额 `5%`（恢复线 `>= 7%`），或 `Aave v3 / HyperLend HF < 1.18`（危险低水位，恢复线 `>= 1.25`）/ `HF > 1.55` 且合约侧缺热备金时，推送跨链借还与意图跨链桥（Relay / Across / CCTP）调平建议。
-- **影响面与待改文件清单**：
-  - 后端：`src/asset/**`（含新建 `src/asset/sources/hyperevm-hyperlend.ts`、`src/asset/sources/aave-health.ts`、`src/asset/spot-shield-guardian.ts` 及现有 `store`、`views`、`http` 只读接线）。
-  - 前端：`web/src/asset/**`（严格遵守 [frontend.md](frontend.md) 无内联样式 CSP 与浏览器零外部 RPC 直连）。
+     - 新增 `src/asset/sources/aave-health.ts`（Ethereum `chainId = 1` / Arbitrum `chainId = 42161` `Aave v3` `getUserAccountData`）与 `src/asset/spot-shield-guardian.ts`，合并同 `0x` 账号的 `Aave v3` `HF`、`HyperLend` `HF`、HyperCore `spotClearinghouseState`（扣除 `hold` 后的可用 `Spot USDC`）与 `clearinghouseState`（空腿距 `liquidationPx` 百分比缓冲），基于 `createAlertHysteresis`（L228）运行双层迟滞护盾与飞书 Card 2.0 告警：
+       - **第一层（L1 内部秒级补保层）**：空腿距 `liquidationPx` 缓冲 `< 10%` P0 高优 / `< 12%` P1 预警 / `>= 15%` 恢复，同账号有可用 `Spot USDC` 时精确到美元输出 `usdClassTransfer` `Spot -> Perp` 建议额；
+       - **第二层（跨链热备水位与借贷 HF 调平层）**：`Spot USDC < 5%`（`>= 7%` 恢复）、`HF < 1.18` 零撤押直还（`>= 1.25` 恢复）或 `HF > 1.55` 耦合 HL 缺热备增借（`<= 1.45` 恢复）时，输出跨链借还与 Relay / Across / CCTP 调平建议。
+     - 新增会话专属只读接口 `GET /api/asset/spot-shield?refresh=0|1`（未登录 `401`、只读 API 令牌 `403`、未配置 `404`、非法参数 `400`，对外仅输出 4 位地址尾号与单向摘要 ID）；`#/asset` 新增总览侧栏摘要卡与「跨链热备盾」子页（`AssetSpotShield.tsx`，原生 `<progress>` 水位条，零内联 `style=`）。
+- **影响面与实际改动文件**：
+  - 后端：`src/asset/sources/{evm-rpc,hyperevm-hyperlend,aave-health}.ts`、`src/asset/{spot-shield-guardian,views,sync,store,http}.ts`、`src/service/module-registry.ts`。
+  - 前端：`web/src/asset/{AssetSpotShield.tsx,AssetPage.tsx,asset.css}`。
   - 测试与登记：`test/asset-hyperlend-spot-shield.test.ts`、`scripts/test.ts`。
 - **失败路径与有界恢复（L049/L089/L207/L209/L218/L219/L220/L228）及回滚版本**：
   - **断源与零风险严格区分（L219/L228）**：RPC 超时、限流或节点异常一律在有界时限内中止并显式标记 `stale` / `error`，与「零持仓/零风险」物理隔离，绝不静默当成安全值放行，也不会在断源期间误清除已触发的风险告警。

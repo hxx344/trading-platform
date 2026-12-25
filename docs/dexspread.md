@@ -3707,28 +3707,26 @@ v0.237.0 精简页面时去掉了第 14 节的「账户资产」页签（后端�
   - 不改动「研究室」工作区与「历史回放（`#/replay`）」、不改动 `README.md` `v0.281.0` 回退行与 `src/service/rollback-rules.ts` `dex-external-config` 规则、不改动 `deploy/test-dex-handoff.sh` 与历史审查存档。
   - 不在仓库代码或安装脚本中 SSH 操作服务器，不自动强杀或删除宿主机上的 `xyz-io-ladder.service` / `xyz-io-lab-*` 服务，亦不修改独立仓库 `hxx344/xyz-io-lab` 或本机 Codex 调度；上述仓库外停机与归档动作由用户自行执行。
 
-## 95. 中性套利微观执行升级：RWA 休市日历与逐仓护栏、M2 泛化 HL Alo + Lighter 多子号分片、整点防毒护盾、litLease 双 Maker 与 ADL 极速只减（2026-12-25，R3 先行对齐，回滚版本 v0.385.0）
+## 95. 中性套利微观执行升级：RWA 休市日历与逐仓护栏、M2 泛化 HL Alo + Lighter 多子号分片、整点防毒护盾、litLease 双 Maker 与 ADL 极速只减（2026-12-25，R3，回滚版本 v0.385.0）
 
-针对链上市场中性套利实证对齐的四大 DEX 执行差距（美股节假日时段错配与 `onlyIsolated` 逐仓跳空风险、第 66 节 M2 实盘 `Alo` 未上线且局限于 `io`、Lighter 单 `standard` 子号 `40 tx/min` 限频与缺少 `litLease` 双 Maker 反马丁约束、单边逼空 ADL 被动减仓缺少对侧极速同步只减），在改代码前按 R3 规范明确以下变更契约：
+针对链上市场中性套利实证对齐的四大 DEX 执行差距（美股节假日时段错配与 `onlyIsolated` 逐仓跳空风险、第 66 节 M2 实盘 `Alo` 未上线且局限于 `io`、Lighter 单 `standard` 子号 `40 tx/min` 限频与缺少 `litLease` 双 Maker 反马丁约束、单边逼空 ADL 被动减仓缺少对侧极速同步只减），实际落地做法与边界如下：
 
-- **用户可见行为**：
+- **用户可见行为与实际落地做法**：
   1. **策略 1 — 美股休市 RWA 日历、1:1 标的映射与 `onlyIsolated` 逐仓强平护栏**：
-     - `regimeOf(kind, ts)` 对 `equity` / `etf` 接入 `src/market/nyse-calendar.ts`，将美股法定全休市日（圣诞、感恩节、独立日等）及半日市提前收盘后（13:00 ET 至夜盘开启前）统一归入休市态 `'weekend'`，避免休市预言机冻结期的钳制基差污染工作日 `'rth'` 中位数，并释放休市跨所盘口倒挂信号。
-     - 自动配对别名与已核验规格补齐 1:1 RWA 映射：`GOLD↔XAU`、`SILVER↔XAG`、`CL↔WTI`、`XYZ100↔US100`、`SP500↔US500`（**硬编码护栏：严禁将 `SP500` 误配 Lighter `SPX` Meme 币 `SPX6900`**）、`SKHX↔SKHYNIXUSD`、`SMSN↔SAMSUNGUSD`、`EUR↔EURUSD`、`JPY↔USDJPY`；拦截十亿美元市值口径的 `io:ANTH`、`io:OAI` 与每股口径的 `xyz:ANT` / `para:ANTH` / Lighter `ANT` 按 `ratio = 1` 自动或手动裸配；提供 HIP-3 `para`（Paragon）与 Hyperliquid 主盘永续（`hl`）目录解析与行情流辅助支持。
-     - 解析并保留 Hyperliquid `meta` 的 `onlyIsolated === true` 标记：在 `weekend` / `overnight` 休市隔夜时段，限制 `onlyIsolated` 合约单仓有效逐仓杠杆 `<= 2.5x–3.0x`（可配置上限，预留周一开盘跳空安全垫）；`MarginGuardian` 新增逐仓持仓距 `liquidationPx` 百分比缓冲巡检（`< 15%` 触发告警、`< 10%` 触发双腿 `reduceOnly` 自动减险，带恢复迟滞）。
+     - `model.ts` `regimeOf(kind, ts)` 对 `equity` / `etf` 接入 `src/market/nyse-calendar.ts`，将美股法定全休市日（圣诞、感恩节、独立日、MLK 等）及半日市提前收盘后（13:00 ET 至下一交易日夜盘开启前）归入休市态 `'weekend'`。
+     - `VERIFIED_RWA_ALIASES` 与 `SYMBOL_ALIASES` 补齐 `GOLD↔XAU`、`SILVER↔XAG`、`CL↔WTI`、`XYZ100↔US100`、`SP500↔US500`、`SKHX↔SKHYNIXUSD`、`SMSN↔SAMSUNGUSD`、`EUR↔EURUSD`、`JPY↔USDJPY`；`pairUnitProblem` / `assertCompatiblePairUnits` 硬编码拦截 `SP500/US500/SPY ↔ SPX`（SPX6900 Meme 币）及十亿美元市值口径 `io:ANTH`/`io:OAI` 与每股口径 `xyz:ANT`/`para:ANTH`/Lighter `ANT` 的 `ratio = 1` 裸配；`model.ts` 与 `feeds.ts` 导出 `ExtendedHyperliquidVenue`、`parseHlMainMarkets`、`parseParaMarkets`、`fetchHlMainMarkets`、`fetchParaMarkets` 及单 `HyperliquidHub` 多路复用的 `createHyperliquidStream`，由 `engine.ts` `hlMainRuntime` / `paraRuntime` 按需驱动。
+     - `MarketSpec` 解析 `onlyIsolated`；`live.ts` `checkOpen` 与 `engine.ts` `makerEngine` 实盘门禁调用 `checkOffHoursIsolatedLeverage` 在 `weekend` / `overnight` 限制 `onlyIsolated` 开仓有效逐仓杠杆 `<= 3.0x`（`reduceOnly: true` 豁免 L084）；`margin-guardian.ts` 新增逐仓 `liquidationPx` 缓冲巡检（`< 15%` 告警、`< 10%` 双腿 `reduceOnly` 自动减险、`>= 15%` 迟滞恢复并持久化 `guardianTriggeredIsolated` 脱敏哈希），`engine.ts` 注入 `recheckAccountBeforeUnwind`（L091）与 `canSendOrder(..., { reduceOnly })`（L084）。
   2. **策略 3 — 第 66 节 M2 实盘 HL `Alo` 泛化（`io`/`xyz`/`hl`）、Lighter `1..4` 子号 `160 tx/min` 分片、BBO 微切片与整点防毒护盾**：
-     - 打通第 66.5 节 M2 实盘执行层：新增泛化的 Hyperliquid 私有流 `hl-private.ts`（订阅 `orderUpdates` + `userFills`，断线重连后经 `openOrders` / `userFillsByTime` 有界回补对账）与基于 `cloid` 的 `tif: 'Alo'` 挂单、`cancelByCloid` 撤单；挂单慢腿同时覆盖 `entropy (io)`、`xyz` 与 `hl` 主盘永续，实盘增量成交毫秒级触发快腿 Lighter `0.00 bps` `standard` IOC 对冲。
-     - 同一 Lighter L1 钱包向后兼容支持录入 `1..4` 个 `standard` 子账户 `accountIndices`（去重且校验合法非负整数上限 `2^48 - 2`，保留单 `accountIndex` 兼容）：每个 `accountIndex` 维护独立每分钟令牌桶（单号 `40 tx/min`，4 子号合计扩容至 `160 tx/min`）与独立签名 `serial` Nonce 队列；同一委托的查询、撤单与原号对账严格路由回发单绑定的原 `accountIndex`。
-     - 动态 BBO 深度限幅微切片：单张 `Alo` 挂单名义额钳位为 `clipUsd = clamp(min(notionalUsd, 0.15 * top1BboUsd, 0.08 * top3DepthUsd), minExecUsd, notionalUsd)`（盘口不足最小执行额时安全跳过），残余目标额度滚动微切片建平仓。
-     - 每小时 `:58:30 – :01:30 UTC` 资金费结算时钟防毒护盾与 `:00..:04` 平仓防踩踏：任一腿预测小时费率 `|hourlyFundingBps| >= 1.5 bps/h`（可配置）且处于 `[58m30s, 59m59s]` 或 `[00m00s, 01m30s]` UTC 窗口时，暴露于抢息毒流侧的 `Alo` 挂单自动执行防毒撤单（Quote-Pull）或拉宽 `safetySkewBps`；顺资费持仓在整点后 `[00m00s, 04m00s]` UTC 冻结主动 Taker 平仓（可改挂被动 `Alo` 减仓），**但 `stop`、`stopLossBps`、`MarginGuardian` 与 ADL 紧急减险 100% 豁免**。`#/varlighter?tab=maker` 同步展示 M2 实盘模式、场所选择、BBO 微切片与整点护盾状态。
+     - 新增 `src/varlighter/hl-private.ts`（`HyperliquidPrivateStream` 订阅 `orderUpdates` + `userFills`，断线重连后经 `fetchHyperliquidUserFillsWindow` 2000 满页二分与 `fetchHyperliquidClearinghousePositions` 有界回补对账）与 `entropy-exec.ts` `createHyperliquidAloTrader`；`engine.ts` 向 `createMakerEngine` 注入 `hlMain` 与 `live` 执行依赖，慢腿同时覆盖 `entropy (io)`、`xyz` 与 `hl` 主盘永续（`clientId` 隔离于 `[2^46, 2^47 - 1]`），增量实盘成交毫秒级触发快腿 Lighter `0.00 bps` `standard` IOC 对冲。
+     - `src/dex/keys.ts` 与 `livekeys.ts` 向后兼容支持同一 Lighter L1 钱包配置 `accountIndices`（`1..4` 个非负整数 `<= 2^48 - 2`，保留单 `accountIndex`、`onlyKeys` 白名单与 L207 文件吊销守护）；`orders.ts` `createLighterTrader` 按子号维护独立 `40 tx/min` 令牌桶（合计 `160 tx/min`）与独立签名 `serial` Nonce 队列，`engine.ts` 通过状态键 `lighterShardOrderBindings` 在发单前同步落盘 `clientId -> accountIndex` 并在重启后精确路由回原分片查撤（L039/L212）。
+     - `maker-signal.ts` 实施动态 BBO 深度限幅微切片 `clipUsd = clamp(min(notionalUsd, 0.15 * top1BboUsd, 0.08 * top3DepthUsd), minExecUsd, notionalUsd)`；`|hourlyFundingBps| >= 1.5 bps/h` 且处于 `:58:30–:01:30 UTC` 时触发暴露侧 `Alo` 防毒撤单或拉宽 `safetySkewBps`；`arb-adaptive.ts`（`evaluateArbPostSettlementTakerClose`）、`l2-arb.ts`（`unwindContext`）与 `maker-engine.ts` 在整点后 `[00m00s, 04m00s] UTC` 冻结顺资费主动 Taker 平仓（`stop`/`stopLossBps`/`MarginGuardian`/ADL 紧急减险 100% 豁免 L084）。`VarLighterMaker.tsx` 同步暴露 M2 实盘状态与护盾遥测。
   3. **策略 4 — Lighter `litLease`/`advanced` 档位识别、库存偏置双 Maker 与反马丁双硬帽**：
-     - 从 Lighter `/api/v1/account`、`/api/v1/feeTiers`、`/api/v1/leaseOptions` 有界识别账户档位：区分 `standard`（`0/0 bps @ 300ms` 吃单减速带，`40 tx/min`）与 `advanced_0..7` / `litLease`（如顶档 `0.28/1.96 bps @ 140ms`）；在 `#/varlighter/accounts` 展示 `litLease` 租借状态、到期/费率及 **LIT 现货付息租金缓冲提醒**（缓冲低于安全阈值时提醒补足，并区分零质押免除 LIT 跌价 Beta 风险与自质押需永续空单对冲）。
-     - 新增 `Inventory-Skewed Double-Maker`（HL `Alo` + Lighter `Post-Only` 双边被动挂单）：任一腿先成交后不立即吃 Taker，而是按净库存偏置内移对侧挂单保留价等待被动配平；若未配平敞口持续超过 `maxUnhedgedSec`（默认 `15s` 可配置）或触及止损偏离，再降级派发有界 IOC 兜底配平。
-     - 强制两道反马丁风控硬帽：① **单币净值硬帽**：单标的持仓 + 未成交挂单敞口占账户净值 `<= 2%–5%`（默认 `3%` 可配置）；② **总潜在杠杆硬帽**：`(|实仓名义 USD| + ∑ 未成交挂单名义 USD) / Equity <= 1.25x`（默认 `1.25x` 硬上限），超限时严禁新增任何开仓挂单，仅放行 `reduceOnly` 平仓/配平单。
+     - 新增 `src/varlighter/lighter-tier.ts`（`fetchLighterAccountTierStatus`、`recognizeLighterAccountTier`）有界识别 `standard`（`0/0 bps @ 300ms`）与 `advanced_0..7` / `litLease`（如 `0.28/1.96 bps @ 140ms`）及 LIT 现货租金缓冲告警；`accounts.ts` `fetchShardedLighterAccount` 合并多分片净值（任一分片失败整体报错拒绝残缺净值 L093），`engine.ts` `accountsView` 与 `views.ts` `VenueAccountView` 透传 `lighterTier` / `lighterShardCount` 至 `VarLighterAccounts.tsx`。
+     - 新增 `src/varlighter/double-maker.ts`（`createDoubleMakerEngine`、`evaluateDoubleMakerRiskCaps`、`parseDoubleMakerConfig`）并在 `engine.ts` 持久化接线（`doubleMakerConfig` / `doubleMakerState`）：双侧被动挂单（HL `Alo` + Lighter `Post-Only`），单腿成交后按净库存偏置内移对侧保留价，超 `maxUnhedgedSec`（默认 `15s`）或触止损先撤在簿单确认终态再降级有界 IOC；强制执行单币 `<= 2%–5%`（默认 `3%`）与全户 `(|实仓 USD| + ∑ 挂单 USD) / Equity <= 1.25x` 反马丁硬帽（`reduceOnly` 豁免 L084）。
   4. **策略 5（DEX 侧）— 双腿 ADL 被动减仓极速同步只减**：
-     - 在 Hyperliquid `userFills` 与 Lighter 私有流中识别盈利空头腿的系统强平 / ADL 被动减仓成交后，立即向对侧腿派发三档递进保护限价 `reduceOnly` IOC 同步削减敞口。
-- **影响面与待改文件清单**：
-  - 后端：`src/market/nyse-calendar.ts`（仅按需补充纯函数）、`src/dex/keys.ts`、`src/varlighter/{model,feeds,margin-guardian,hl-private,entropy-exec,maker-types,maker-signal,maker-engine,l2-arb,arb-adaptive,livekeys,orders,lighter-private,lighter-tier,double-maker,accounts,engine,live,views}.ts`。
+     - `hl-private.ts`（`classifyHyperliquidAdlFill`、`planCounterpartyAdlReduceIoc`）与 `maker-engine.ts` 识别盈利空头腿的系统强平/ADL 被动减仓成交后，立即向对侧腿派发三档递进保护限价 `reduceOnly` IOC 同步削减敞口（独立重试预算 L084，未平齐转人工确认）。
+- **影响面与实际改动文件**：
+  - 后端：`src/dex/keys.ts`、`src/varlighter/{model,feeds,margin-guardian,hl-private,entropy-exec,maker-types,maker-signal,maker-engine,l2-arb,arb-adaptive,livekeys,orders,lighter-private,lighter-tier,double-maker,accounts,engine,live,views}.ts`。
   - 前端：`web/src/varlighter/{VarLighterMaker.tsx,varlighter-maker-form.ts,VarLighterAccounts.tsx}`。
   - 测试与登记：`test/varlighter-rwa-isolated.test.ts`、`test/varlighter-m2-alo-shield.test.ts`、`test/varlighter-lighter-shards-double-maker.test.ts`、`scripts/test.ts`。
 - **失败路径与有界恢复（L039/L054/L084/L091/L092/L095/L205/L207/L212/L228）及回滚版本**：

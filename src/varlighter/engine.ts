@@ -14,13 +14,25 @@ import { SCALP_PRESETS, defaultScalpPairParams, parseScalpLiveConfig, parseScalp
 import type { ScalpJob, ScalpRejected } from './scalp-worker.ts';
 import { createBinanceScalpFeed, SCALP_LEAD_RACE_CONNECTIONS, SCALP_LEAD_TOP_MAX_AGE_MS } from './binance-scalp-feed.ts';
 import { createMakerEngine } from './maker-engine.ts';
-import type { MakerConfig } from './maker-types.ts';
+import type { CanonicalMakerSlowVenue, MakerConfig, MakerHedgeVenue } from './maker-types.ts';
 import { adaptNativeWebSocket, createLowLatencyWs, resolveHostIps } from './low-latency-ws.ts';
 import { ACCOUNT_VENUE_NAMES, isSeparateHlMode } from './accounts.ts';
 import { IDENTITY_MAX_GAP_BPS } from './model.ts';
-import { DEPTH_MAX_GAP_MS, HyperliquidHub, HyperliquidStream, LighterStream, MAX_DEPTH_MARKETS, depthAt, fetchEntropyMarkets, fetchRhMarkets, fetchVarListings, fetchXyzMarkets,
+import { DEPTH_MAX_GAP_MS, HyperliquidHub, HyperliquidStream, LighterStream, MAX_DEPTH_MARKETS, createHyperliquidStream, depthAt, fetchEntropyMarkets, fetchHlMainMarkets, fetchParaMarkets, fetchRhMarkets, fetchVarListings, fetchXyzMarkets,
   type Connect, type DepthSnapshot, type FetchLike, type LiveStream, type MarketTrade, type TopPoint } from './feeds.ts';
-import { EntropyExecStream } from './entropy-exec.ts';
+import { EntropyExecStream, createHyperliquidAloTrader, type HyperliquidAloTrader } from './entropy-exec.ts';
+import { HyperliquidPrivateStream, fetchHyperliquidClearinghousePositions, fetchHyperliquidUserFillsWindow } from './hl-private.ts';
+import {
+  DEFAULT_DOUBLE_MAKER_CONFIG,
+  createDoubleMakerEngine,
+  normalizeRiskSymbol,
+  parseDoubleMakerConfig,
+  type DoubleMakerConfig,
+  type DoubleMakerEngine,
+  type DoubleMakerPairSpec,
+  type DoubleMakerPersistedState,
+  type DoubleMakerStepContext,
+} from './double-maker.ts';
 import type { HistoryJob, HistoryWorkerResult } from './history-worker.ts';
 import type { ArbHistoryJob, ArbHistoryWorkerResult } from './arb-history-worker.ts';
 import { EpochTtlCache, HistoryWindowCache, createConcurrencyGate, isolatedWorkerOptions, runManagedWorker } from './query-worker.ts';
@@ -40,10 +52,11 @@ import { sampleExtrema } from './account-curves.ts';
 import { ACCOUNT_HISTORY_LIMIT, ACCOUNT_HISTORY_WINDOW_MS, ACCOUNT_VENUES, COLLATERAL_ASSET, fetchAccount, fetchAccountHistory, fetchPositions, type AccountFunding, type AccountHistorySnapshot, type AccountSnapshot, type AccountTrade, type AccountVenue } from './accounts.ts';
 import { writeDexChange, type DexCommandWrite } from '../dex/command-write.ts';
 import { createDexCommandStore } from '../dex/command-store.ts';
-import { KEY_VENUES, configuredVenues, type DexAccounts, type DexAccountsSource, type KeyVenue } from '../dex/keys.ts';
+import { KEY_VENUES, configuredVenues, lighterAccountIndicesOf, type DexAccounts, type DexAccountsSource, type KeyVenue, type LighterAccountConfig } from '../dex/keys.ts';
+import { fetchLighterAccountTierStatus, type LighterAccountTierStatus } from './lighter-tier.ts';
 import { DEX_COMMANDS, type DexOperation } from '../dex/trade-commands.ts';
 import { ASSET_KINDS, COMBOS, DEFAULT_COMBOS, KIND_NAMES, LEG_SYMBOL, LIVE_VENUES, RATIO_MAX, RATIO_MIN, REGIMES, REGIME_NAMES, SAMPLE_FIELDS, SAMPLE_FORMAT, VENUE_IDS, VENUE_NAMES,
-  bothLive, bucketOf, comboName, comboPairs, comboVenues, customPairInfo, formatRatio, hyperliquidCoinOf, hyperliquidDexOf, isHyperliquidVenue, isLive, legKey, lighterMarket, midBasis, pairKey, pairTitle, parsePairKey,
+  bothLive, bucketOf, checkOffHoursIsolatedLeverage, comboName, comboPairs, comboVenues, customPairInfo, formatRatio, hyperliquidCoinOf, hyperliquidDexOf, isHyperliquidVenue, isLive, legKey, lighterMarket, midBasis, pairKey, pairTitle, parsePairKey,
   regimeOf, regimesOf, sameSymbol, sortPairs, spreadOf, targetSpread, upgradeKey, varHourly, varMarket, varQuoteQty,
   type AssetKind, type Combo, type CustomPair, type HyperliquidVenue, type Leg, type LegInfo, type LiveVenue, type MarketSpec, type PairInfo, type Regime, type Sample, type SizeBucket, type Spread, type VarListing, type VenueId } from './model.ts';
 const ALL_REGIMES: Regime[] = [...REGIMES];
@@ -90,20 +103,20 @@ import {
   type StoredScalpTrade,
 } from './scalp-profit.ts';
 import { LighterPrivateStream, type LighterPrivateStatus } from './lighter-private.ts';
-import { accountHashOf, keyVenueOf, parseLiveKeys, LiveKeysError, type EntropyKey, type LighterKey, type LiveKeys, type LiveKeysStore } from './livekeys.ts';
+import { accountHashOf, effectiveEntropyKey, keyVenueOf, lighterKeyAccountIndices, parseLiveKeys, LiveKeysError, type EntropyKey, type LighterKey, type LiveKeys, type LiveKeysStore } from './livekeys.ts';
 import { createLighterSigner, lighterSignerProblem, type LighterSigner } from './lighter-signer.ts';
-import { cloidOf, createEntropyTrader, createLighterTrader, EntropyAgentDenied, scrub, verifyEntropyAgent, type VenueTrader } from './orders.ts';
+import { cloidOf, createEntropyTrader, createLighterTrader, EntropyAgentDenied, scrub, verifyEntropyAgent, type LighterShardedTrader, type VenueTrader } from './orders.ts';
 import { BaselineTracker, L2_BASELINE_WINDOW_HOURS, L2_BASELINE_WINDOW_MS, LIVE_BASELINE_GAP_MS, downsample, suggestedEntryBps, symbolStats, targetRegimeStats, type Baseline, type RegimeStats } from './stats.ts';
 import { ENTROPY_COST_AFTER_FILL_MS, ENTROPY_COST_POLL_MS, ENTROPY_REFERRER_REBATE_RATE, ENTROPY_T3_SELF_REBATE_RATE, accountHashOf as entropyAccountHashOf, createEntropyCostCollector, entropyExchangeFeeBps, entropyTier3Fee } from './entropy-cost.ts';
 import { createAgentProofCache } from './agent-proof.ts';
 import { createRebateLedger, type RebateLedgerQuery } from './rebate-ledger.ts';
-import { ARB_CONFIG_KEY, ARB_MAX_PAIRS, DEFAULT_ARB_CONFIG, computeAdaptiveParams, computeSyncedLivePairs, persistableArbConfig, readArbConfig, summarizeArbTelemetry, type AdaptiveSnapshot, type ArbConfig, type ArbTelemetry, type ArbTelemetryPosition } from './arb-adaptive.ts';
+import { ARB_CONFIG_KEY, ARB_MAX_PAIRS, ARB_POST_SETTLEMENT_FREEZE_SEC, DEFAULT_ARB_CONFIG, computeAdaptiveParams, computeSyncedLivePairs, evaluateArbPostSettlementTakerClose, persistableArbConfig, readArbConfig, summarizeArbTelemetry, type AdaptiveSnapshot, type ArbConfig, type ArbTelemetry, type ArbTelemetryPosition } from './arb-adaptive.ts';
 import { computeInvAddBps, isAddingInventoryDirection, planL2BandArb, quantizeBoundedPairQty, quantizePairQty, type L2BandPlan, type L2BookLevels } from './l2-arb.ts';
 import { ATTENTION_BLOCKS, DEFAULT_GLOBAL, DEFAULT_SYMBOL, DIRECTIONS, ParamsError, closePosition, closeSpread, confirmOpen, decide, effectiveExitBps, openEconomics, slippageBudgetBps, legFeeBps,
   deviationToClose, markToMarket, openBlocker, openPosition, positionSpread, readGlobalParams, readSymbolParams, recommendParams, upgradeDirection, upgradeGlobal,
   CLOSE_REASON_NAMES, DIRECTION_NAMES, type DecideOverrides, type Direction, type GlobalParams, type LegFees, type Position, type SymbolParams } from './strategy.ts';
 import { COOLDOWN_KEY, SAMPLE_RETENTION_DAYS, SETTINGS_KEY, type LegacyUpgrade, type VarLighterStore } from './store.ts';
-import type { AccountsRefreshResult, AccountsView, ArbCandidateView, ArbConfigBounds, ArbHistoryView, ArbSparkPoint, ArbSummaryView, ArbView, AutoView, BacktestView, CatalogEntry, ScalpCandidateView, ScalpFeeModelView, ScalpLiveView, ScalpView, DepthStatus, GateView, LegRef, LivePositionMark, LiveStats, LiveTradeView, MakerTelemetryView, MakerView, OrphanRow, PairModeResult, PairStrategyMode, PushStats, PollStats, PositionMark, ReadinessItem, ReadinessView, SamplesView, Settings, SignalsView, TicksView, SourceState, StateRow, StateView,
+import type { AccountsRefreshResult, AccountsView, ArbCandidateView, ArbConfigBounds, ArbHistoryView, ArbSparkPoint, ArbSummaryView, ArbView, AutoView, BacktestView, CatalogEntry, DoubleMakerView, ScalpCandidateView, ScalpFeeModelView, ScalpLiveView, ScalpView, DepthStatus, GateView, LegRef, LivePositionMark, LiveStats, LiveTradeView, MakerTelemetryView, MakerView, OrphanRow, PairModeResult, PairStrategyMode, PushStats, PollStats, PositionMark, ReadinessItem, ReadinessView, SamplesView, Settings, SignalsView, TicksView, SourceState, StateRow, StateView,
   ScalpAccountSummaryView, ScalpLeadLegRef, ScalpProfitView, ScalpTelemetryView, SymbolPoint, SymbolView, VenueAccountView, VenuePositionView, VenueStatus, LiveView } from './views.ts';
 
 export const VAR_POLL_MS = 60_000;
@@ -150,6 +163,8 @@ export { MIN_COOLDOWN_MS } from './live.ts';
 /** 场所账户每分钟读一次；超过三分钟没读到新的就不算数。 */
 export const ACCOUNT_POLL_MS = 60_000;
 export const ACCOUNT_STALE_MS = 3 * 60_000;
+/** Lighter 档位 / litLease 只读识别间隔（第 95 节）。 */
+export const LIGHTER_TIER_POLL_MS = 10 * 60_000;
 /** 账户成交、资金费与盈亏历史每 3 分钟拉一次；10 分钟未更新标过期。 */
 export const ACCOUNT_HISTORY_POLL_MS = 3 * 60_000;
 export const ACCOUNT_HISTORY_STALE_MS = 10 * 60_000;
@@ -191,7 +206,8 @@ export interface EngineOptions { store: VarLighterStore; /** 领先测速独立�
   /** Lighter 交易签名器注入（测试里绕过 WASM 替身）。 */ lighterSigner?: (venue: 'lighter' | 'rh', key: LighterKey) => Promise<LighterSigner>;
   /** Lighter 历史接口鉴权令牌（测试与本地预览可注入替身，返回 null 表示仅只读）。 */ lighterAuth?: (venue: 'lighter' | 'rh', key: LighterKey) => Promise<string | null>;
   /** Lighter / RH 是否优先走已鉴权私有 WS 发单（默认仅真实运行环境启用，注入 mock connect/fetchImpl 的测试默认走 HTTP，可显式开启）。 */ wsSendTx?: boolean;
-  /** Entropy 是否启用独立 WS 发单通道（默认开启，连接未就绪或熔断时发送前安全回退 HTTP）。 */ entropyExecWs?: boolean }
+  /** Entropy 是否启用独立 WS 发单通道（默认开启，连接未就绪或熔断时发送前安全回退 HTTP）。 */ entropyExecWs?: boolean;
+  /** Lighter / RH 账户档位与 litLease 识别（docs/dexspread.md 第 95 节；默认仅真实运行环境启用，注入 mock connect/fetchImpl 的测试默认关闭，可显式开启）。只读展示，失败不影响账户读数与风控。 */ lighterTier?: boolean }
 /** Lighter 两条链的 chainId（签名用）。 */
 export const LIGHTER_CHAIN_ID = { lighter: 304, rh: 466324 } as const;
 
@@ -278,7 +294,7 @@ export function mergeLiveAlerts<T>(first: readonly T[], sources: readonly (reado
   return out;
 }
 
-export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, tickBinance = false, tickArcus = false, tickSink, fetchImpl = fetch, connect, now: customNow, monoNow: customMonoNow, log = () => {}, quoter, accounts: envAccounts = () => ({ accounts: {}, problem: null }), liveKeys, traders, signerProblem = lighterSignerProblem, lighterSigner, lighterAuth, wsSendTx, entropyExecWs }: EngineOptions) {
+export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, tickBinance = false, tickArcus = false, tickSink, fetchImpl = fetch, connect, now: customNow, monoNow: customMonoNow, log = () => {}, quoter, accounts: envAccounts = () => ({ accounts: {}, problem: null }), liveKeys, traders, signerProblem = lighterSignerProblem, lighterSigner, lighterAuth, wsSendTx, entropyExecWs, lighterTier }: EngineOptions) {
   const now = customNow ?? Date.now;
   const monoNow = customMonoNow ?? (customNow ?? (() => performance.now()));
   const useWsSendTx = wsSendTx ?? (!connect && fetchImpl === fetch);
@@ -317,6 +333,10 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
       const hash = accountHashOf(venue, accounts);
       if (!venues.includes(venue) || accountReads.get(venue)!.hash !== hash) accountReads.delete(venue);
     }
+    for (const venue of [...lighterTierReads.keys()]) {
+      const hash = accountHashOf(venue, accounts);
+      if (!venues.includes(venue) || lighterTierReads.get(venue)!.hash !== hash) lighterTierReads.delete(venue);
+    }
     if (!venues.length) return;
     const results = await Promise.allSettled(venues.map(async venue => {
       while (activeVenueRefresh.has(venue)) {
@@ -346,6 +366,25 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
   const histSeq = new Map<AccountVenue, number>();
   /** 各场所账户最近一次读取：成功时 at 与 snapshot 一起更新；失败只记 error，旧快照留着但过了时限不算数。 */
   const accountReads = new Map<AccountVenue, { hash: string; at: number | null; snapshot: AccountSnapshot | null; error: string | null }>();
+  /** Lighter / RH 档位与 litLease 只读识别（第 95 节）：与 accountReads 分开存，不进入对账、保证金守卫或实盘判定；按账户指纹失效，10 分钟一读。 */
+  const useLighterTier = lighterTier ?? (!connect && fetchImpl === fetch);
+  const lighterTierReads = new Map<'lighter' | 'rh', { hash: string; at: number; tier: LighterAccountTierStatus; shardCount: number }>();
+  const lighterTierInFlight = new Set<'lighter' | 'rh'>();
+  async function refreshLighterTier(venue: 'lighter' | 'rh', hash: string, account: LighterAccountConfig, startedAt: number): Promise<void> {
+    if (lighterTierInFlight.has(venue)) return;
+    lighterTierInFlight.add(venue);
+    try {
+      const shardCount = lighterAccountIndicesOf(account).length;
+      const tier = await fetchLighterAccountTierStatus({ fetchImpl, venue, accountIndex: account.accountIndex, shardCount, signal: anySignal([liveStop.signal], REQUEST_TIMEOUT_MS), now });
+      const after = accountSource();
+      if (after.problem || liveStop.signal.aborted || accountHashOf(venue, after.accounts) !== hash) return;
+      lighterTierReads.set(venue, { hash, at: startedAt, tier, shardCount });
+    } catch (error) {
+      log(`varlighter: Lighter 档位识别失败：${scrub(message(error))}`);
+    } finally {
+      lighterTierInFlight.delete(venue);
+    }
+  }
   const accountHistories = new Map<AccountVenue, { hash: string; at: number | null; snapshot: AccountHistorySnapshot | null; error: string | null }>();
   const lastSnapshotAt = new Map<AccountVenue, { hash: string; at: number }>();
   function hasXyzKey(key: string): boolean {
@@ -393,9 +432,15 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
       ? anySignal([ownTimeout, callerAbortSignal])
       : signalFor();
     try {
-      const snapshot = await fetchAccount(fetchImpl, reqSignal, venue, accounts);
+      const lighterAcc = (venue === 'lighter' || venue === 'rh') ? accounts[venue] : undefined;
+      const multiShard = Boolean(lighterAcc && lighterAccountIndicesOf(lighterAcc).length > 1);
+      const snapshot = await fetchAccount(fetchImpl, reqSignal, venue, accounts, multiShard ? { aggregateLighterShards: true, now } : undefined);
       if (staleResult()) return;
       entry.snapshot = snapshot; entry.at = startedAt; entry.error = null;
+      if (useLighterTier && (venue === 'lighter' || venue === 'rh') && accounts[venue]) {
+        const prevTier = lighterTierReads.get(venue);
+        if (!prevTier || prevTier.hash !== hash || startedAt - prevTier.at >= LIGHTER_TIER_POLL_MS) void refreshLighterTier(venue, hash, accounts[venue]!, startedAt);
+      }
       const lastSaved = lastSnapshotAt.get(venue);
       if (!lastSaved || lastSaved.hash !== hash || startedAt - lastSaved.at >= ACCOUNT_SNAPSHOT_GAP_MS) {
         try {
@@ -420,6 +465,10 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
     for (const venue of [...accountReads.keys()]) {
       const hash = accountHashOf(venue, accounts);
       if (!venues.includes(venue) || accountReads.get(venue)!.hash !== hash) accountReads.delete(venue);
+    }
+    for (const venue of [...lighterTierReads.keys()]) {
+      const hash = accountHashOf(venue, accounts);
+      if (!venues.includes(venue) || lighterTierReads.get(venue)!.hash !== hash) lighterTierReads.delete(venue);
     }
     await Promise.all(venues.map(venue => refreshSingleAccount(venue, signalFor)));
   }
@@ -808,17 +857,57 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
   const INACTIVE_TRACKER_LIMIT = 48;
   const traderCache = new Map<AccountVenue, { id: string; trader: VenueTrader }>();
   const lighterSignerCache = new Map<'lighter' | 'rh', { id: string; signer: Promise<LighterSigner> }>();
+  const lighterShardSignerCache = new Map<string, { id: string; signer: Promise<LighterSigner> }>();
   const closeSignerEntry = (entry: { signer: Promise<LighterSigner> } | undefined): void => {
     entry?.signer.then(s => s.close?.(), () => undefined);
   };
   const closeAllSigners = (): void => {
     for (const entry of lighterSignerCache.values()) closeSignerEntry(entry);
     lighterSignerCache.clear();
+    for (const entry of lighterShardSignerCache.values()) closeSignerEntry(entry);
+    lighterShardSignerCache.clear();
   };
   const lighterTokenCache = new Map<'lighter' | 'rh', { id: string; token: string; monoAt: number }>();
   const privateStreams = new Map<'lighter' | 'rh', { id: string; stream: LighterPrivateStream }>();
+  const lighterShardStreams = new Map<string, { id: string; stream: LighterPrivateStream }>();
+  const hlPrivateStreams = new Map<string, { id: string; stream: HyperliquidPrivateStream }>();
+  const hlAloTraderCache = new Map<string, { id: string; trader: HyperliquidAloTrader }>();
   let entropyExecStream: EntropyExecStream | null = null;
   let scalpExecStream: EntropyExecStream | null = null;
+  const LIGHTER_SHARD_BINDINGS_KEY = 'lighterShardOrderBindings';
+  const MAX_PERSISTED_SHARD_BINDINGS = 4_096;
+  const persistedShardBindings: Record<'lighter' | 'rh', Record<string, number>> = (() => {
+    try {
+      const raw = store.state<Record<string, Record<string, number>>>(LIGHTER_SHARD_BINDINGS_KEY);
+      const clean = (obj: unknown): Record<string, number> => {
+        if (!obj || typeof obj !== 'object') return {};
+        const out: Record<string, number> = {};
+        for (const [k, v] of Object.entries(obj as Record<string, unknown>)) {
+          if (typeof v === 'number' && Number.isInteger(v) && v >= 0) out[k] = v;
+        }
+        return out;
+      };
+      return { lighter: clean(raw?.lighter), rh: clean(raw?.rh) };
+    } catch {
+      return { lighter: {}, rh: {} };
+    }
+  })();
+  function bindLighterOrderShard(venue: 'lighter' | 'rh', clientId: number, accountIndex: number): void {
+    const bucket = persistedShardBindings[venue];
+    const key = String(clientId);
+    if (bucket[key] === accountIndex) return;
+    bucket[key] = accountIndex;
+    const keys = Object.keys(bucket);
+    if (keys.length > MAX_PERSISTED_SHARD_BINDINGS) {
+      for (const oldKey of keys.slice(0, keys.length - MAX_PERSISTED_SHARD_BINDINGS)) delete bucket[oldKey];
+    }
+    // L212：发单前同步持久化 clientId -> accountIndex，写库失败直接上抛确保零发送。
+    (store.saveLiveState ?? store.setState)(LIGHTER_SHARD_BINDINGS_KEY, persistedShardBindings, now());
+  }
+  function resolveLighterOrderShard(venue: 'lighter' | 'rh', clientId: number): number | null {
+    const hit = persistedShardBindings[venue][String(clientId)];
+    return typeof hit === 'number' ? hit : null;
+  }
   // Hyperliquid 的 nonce 按签名者计：计数器按 API 钱包私钥建（已规范成 0x 加小写），主 Entropy 与剥头皮子账户共用同一把 API 钱包时自然共用一个，换凭据也不会在两个计数器之间来回切。
   const hlLastNonce = new Map<string, number>();
   const nextHlNonce = (signerKey: string) => {
@@ -842,6 +931,23 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
       return signer;
     };
   }
+  function signerForShard(venue: 'lighter' | 'rh', key: LighterKey, accountIndex: number): () => Promise<LighterSigner> {
+    if (accountIndex === key.accountIndex) return signerFor(venue, key);
+    const cacheKey = `${venue}:${accountIndex}`;
+    const shardKey: LighterKey = { privateKey: key.privateKey, apiKeyIndex: key.apiKeyIndex, accountIndex };
+    const id = JSON.stringify(shardKey);
+    return () => {
+      const hit = lighterShardSignerCache.get(cacheKey);
+      if (hit && hit.id === id) return hit.signer;
+      closeSignerEntry(hit);
+      const signer = (lighterSigner
+        ? lighterSigner(venue, shardKey)
+        : createLighterSigner({ chainId: LIGHTER_CHAIN_ID[venue], privateKey: key.privateKey, apiKeyIndex: key.apiKeyIndex, accountIndex }))
+        .catch(error => { if (lighterShardSignerCache.get(cacheKey)?.signer === signer) lighterShardSignerCache.delete(cacheKey); throw error; });
+      lighterShardSignerCache.set(cacheKey, { id, signer });
+      return signer;
+    };
+  }
   function privateStreamFor(venue: 'lighter' | 'rh', key: LighterKey): LighterPrivateStream {
     const id = JSON.stringify(key), hit = privateStreams.get(venue);
     if (hit && hit.id === id) return hit.stream;
@@ -850,6 +956,40 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
     privateStreams.set(venue, { id, stream });
     traderCache.delete(venue);
     return stream;
+  }
+  function privateStreamForShard(venue: 'lighter' | 'rh', key: LighterKey, accountIndex: number): LighterPrivateStream {
+    if (accountIndex === key.accountIndex) return privateStreamFor(venue, key);
+    const cacheKey = `${venue}:${accountIndex}`;
+    const id = `${JSON.stringify(key)}#${accountIndex}`;
+    const hit = lighterShardStreams.get(cacheKey);
+    if (hit && hit.id === id) return hit.stream;
+    if (hit) { hit.stream.close(); traderCache.delete(venue); }
+    const stream = new LighterPrivateStream({ venue, accountIndex, connect: open, signer: signerForShard(venue, key, accountIndex), now, monoNow, log });
+    lighterShardStreams.set(cacheKey, { id, stream });
+    traderCache.delete(venue);
+    return stream;
+  }
+  function hlAloTraderFor(slowVenue: CanonicalMakerSlowVenue, keys: LiveKeys): HyperliquidAloTrader | null {
+    const hlKey = effectiveEntropyKey(slowVenue, keys);
+    if (!hlKey) return null;
+    const cacheKey = `${slowVenue}:${hlKey.address.toLowerCase()}`;
+    const id = JSON.stringify(hlKey);
+    const hit = hlAloTraderCache.get(cacheKey);
+    if (hit && hit.id === id) return hit.trader;
+    const useXyzSlot = slowVenue === 'xyz' && Boolean(keys.xyz);
+    const slotCheck = useXyzSlot ? xyzSlot.check : checkEntropy;
+    const trader = createHyperliquidAloTrader({
+      key: hlKey,
+      venue: slowVenue,
+      nextNonce: () => nextHlNonce(hlKey.privateKey),
+      fetchImpl,
+      now,
+      monoNow,
+      execStream: entropyExecFor(),
+      verifyAgent: slotCheck,
+    });
+    hlAloTraderCache.set(cacheKey, { id, trader });
+    return trader;
   }
   function entropyExecFor(): EntropyExecStream | null {
     if (!useEntropyExecWs) return null;
@@ -880,10 +1020,14 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
     const activeBase = !traders && running && !liveStop.signal.aborted && !!keys;
     const liveNeeds = (liveTrader?.settings().on ?? false) || (liveTrader?.active().length ?? 0) > 0;
     const scalpNeeds = scalpTrader?.ordersExpected() ?? false;
+    const makerCfg = makerEngine?.config();
+    const makerOcc = makerEngine?.liveOccupancy() ?? [];
+    const makerLiveNeeds = Boolean(makerCfg && makerCfg.mode === 'live' && makerCfg.on) || makerOcc.length > 0;
+    const dmNeeds = doubleMakerActiveOccupancies().length > 0;
     const wantVenue = (venue: KeyVenue): boolean => {
       if (!activeBase || !keys?.[venue]) return false;
       if (venue === 'entropy_scalp') return scalpNeeds;
-      return liveNeeds || benchVenue === venue;
+      return liveNeeds || makerLiveNeeds || dmNeeds || benchVenue === venue;
     };
 
     const keepLighter = activeBase && !signerProblem();
@@ -892,22 +1036,89 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
       const hit = privateStreams.get(venue);
       if (!keepLighter || !key || !wantVenue(venue)) {
         if (hit) { hit.stream.close(); privateStreams.delete(venue); traderCache.delete(venue); warmedTraderId.delete(venue); }
+        for (const [sKey, sEntry] of [...lighterShardStreams.entries()]) {
+          if (sKey.startsWith(`${venue}:`)) { sEntry.stream.close(); lighterShardStreams.delete(sKey); }
+        }
         continue;
       }
       privateStreamFor(venue, key).start();
+      const shards = lighterKeyAccountIndices(key);
+      const activeShardKeys = new Set<string>();
+      for (const idx of shards) {
+        if (idx === key.accountIndex) continue;
+        activeShardKeys.add(`${venue}:${idx}`);
+        privateStreamForShard(venue, key, idx).start();
+      }
+      for (const [sKey, sEntry] of [...lighterShardStreams.entries()]) {
+        if (sKey.startsWith(`${venue}:`) && !activeShardKeys.has(sKey)) {
+          sEntry.stream.close();
+          lighterShardStreams.delete(sKey);
+        }
+      }
     }
 
-    if (!useEntropyExecWs || (!wantVenue('entropy') && !wantVenue('xyz'))) {
+    const wantHlExec = useEntropyExecWs && (
+      wantVenue('entropy')
+      || wantVenue('xyz')
+      || (activeBase && Boolean(keys?.hl) && (makerLiveNeeds || dmNeeds))
+    );
+    if (!wantHlExec) {
       if (entropyExecStream) {
         entropyExecStream.close();
         entropyExecStream = null;
         traderCache.delete('entropy');
         traderCache.delete('xyz');
+        hlAloTraderCache.clear();
         warmedTraderId.delete('entropy');
         warmedTraderId.delete('xyz');
       }
     } else {
       entropyExecFor()?.start();
+    }
+
+    // M2 实盘 Hyperliquid 私有 orderUpdates + userFills 流：按活跃慢腿去重地址启停。
+    const wantedHlUsers = new Map<string, Set<'io' | 'xyz' | null>>();
+    if (activeBase && keys && (makerLiveNeeds || dmNeeds)) {
+      for (const slowV of ['entropy', 'xyz', 'hl'] as const) {
+        const k = effectiveEntropyKey(slowV, keys);
+        if (!k) continue;
+        const lower = k.address.toLowerCase();
+        const dex = slowV === 'entropy' ? 'io' : slowV === 'xyz' ? 'xyz' : null;
+        const set = wantedHlUsers.get(lower) ?? new Set<'io' | 'xyz' | null>();
+        set.add(dex);
+        wantedHlUsers.set(lower, set);
+      }
+    }
+    for (const [userAddr, entry] of [...hlPrivateStreams.entries()]) {
+      if (!wantedHlUsers.has(userAddr)) {
+        entry.stream.close();
+        hlPrivateStreams.delete(userAddr);
+      }
+    }
+    for (const [userAddr, dexSet] of wantedHlUsers) {
+      const id = `${userAddr}:${[...dexSet].sort().join(',')}`;
+      const hit = hlPrivateStreams.get(userAddr);
+      if (hit && hit.id === id) {
+        hit.stream.start();
+        continue;
+      }
+      if (hit) hit.stream.close();
+      const stream = new HyperliquidPrivateStream({
+        user: userAddr,
+        connect: open,
+        fetchImpl,
+        now,
+        monoNow,
+        dexes: [...dexSet],
+        knownOwnCloids: () => makerEngine?.knownOwnCloids() ?? new Set(),
+        onOrderUpdate: ev => { void makerEngine?.onHlOrderUpdate(ev); },
+        onUserFill: ev => { void makerEngine?.onHlUserFill(ev); },
+        onAdlFill: ev => { void makerEngine?.onHlAdlFill(ev); },
+        onReconnected: info => { void makerEngine?.onHlPrivateReconnected(info); },
+        log,
+      });
+      hlPrivateStreams.set(userAddr, { id, stream });
+      stream.start();
     }
 
     if (!useEntropyExecWs || !wantVenue('entropy_scalp')) {
@@ -1010,12 +1221,24 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
     if (venue === 'lighter' || venue === 'rh') {
       closeSignerEntry(lighterSignerCache.get(venue));
       lighterSignerCache.delete(venue);
+      for (const [sKey, sEntry] of [...lighterShardSignerCache.entries()]) {
+        if (sKey.startsWith(`${venue}:`)) { closeSignerEntry(sEntry); lighterShardSignerCache.delete(sKey); }
+      }
       lighterTokenCache.delete(venue);
+      lighterTierReads.delete(venue);
       const priv = privateStreams.get(venue);
       if (priv) { priv.stream.close(); privateStreams.delete(venue); }
-    } else if (venue === 'entropy' && entropyExecStream) {
-      entropyExecStream.close();
-      entropyExecStream = null;
+      for (const [sKey, sEntry] of [...lighterShardStreams.entries()]) {
+        if (sKey.startsWith(`${venue}:`)) { sEntry.stream.close(); lighterShardStreams.delete(sKey); }
+      }
+    } else if (venue === 'entropy' || venue === 'xyz') {
+      hlAloTraderCache.clear();
+      for (const entry of hlPrivateStreams.values()) entry.stream.close();
+      hlPrivateStreams.clear();
+      if (venue === 'entropy' && entropyExecStream) {
+        entropyExecStream.close();
+        entropyExecStream = null;
+      }
     } else if (venue === 'entropy_scalp' && scalpExecStream) {
       scalpExecStream.close();
       scalpExecStream = null;
@@ -1156,7 +1379,26 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
       const hlKey = keys[credVenue] as EntropyKey;
       const slotCheck = credVenue === 'xyz' ? xyzSlot.check : checkEntropy;
       trader = createEntropyTrader({ key: hlKey, dex: hyperliquidDexOf(venue), nextNonce: () => nextHlNonce(hlKey.privateKey), fetchImpl, now, monoNow, execStream: entropyExecFor(), verifyAgent: slotCheck });
-    } else trader = createLighterTrader({ venue, key: keys[venue]!, fetchImpl, now, monoNow, signer: signerFor(venue, keys[venue]!), privateStream: privateStreamFor(venue, keys[venue]!), wsSendTx: useWsSendTx });
+    } else {
+      const lKey = keys[venue]!;
+      const multiShards = lighterKeyAccountIndices(lKey).length > 1;
+      trader = createLighterTrader({
+        venue,
+        key: lKey,
+        fetchImpl,
+        now,
+        monoNow,
+        signer: signerFor(venue, lKey),
+        privateStream: privateStreamFor(venue, lKey),
+        ...(multiShards ? {
+          signerForAccount: idx => signerForShard(venue, lKey, idx)(),
+          privateStreamForAccount: idx => privateStreamForShard(venue, lKey, idx),
+        } : {}),
+        onBindOrderAccount: (clientId, accountIndex) => bindLighterOrderShard(venue, clientId, accountIndex),
+        resolveOrderAccount: clientId => resolveLighterOrderShard(venue, clientId),
+        wsSendTx: useWsSendTx,
+      });
+    }
     traderCache.set(venue, { id, trader });
     return trader;
   }
@@ -1251,8 +1493,16 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
     },
     takerFeeBps: leg => legFeeBps(settings.global, leg.venue, leg.market.takerFeeBps) ?? 0,
     account: venue => { const read = accountReads.get(venue); return read && read.hash === accountHashOf(venue, liveKeys.read().keys) && read.at !== null && read.snapshot ? { at: read.at, snapshot: read.snapshot } : null; },
-    readAccount: (venue, signal, accounts) => fetchAccount(fetchImpl, signal, venue, accounts),
-    readPositions: (venue, signal, accounts) => fetchPositions(fetchImpl, signal, venue, accounts),
+    readAccount: (venue, signal, accounts) => {
+      const acc = (venue === 'lighter' || venue === 'rh') ? accounts[venue] : undefined;
+      const multi = Boolean(acc && lighterAccountIndicesOf(acc).length > 1);
+      return fetchAccount(fetchImpl, signal, venue, accounts, multi ? { aggregateLighterShards: true, now } : undefined);
+    },
+    readPositions: (venue, signal, accounts) => {
+      const acc = (venue === 'lighter' || venue === 'rh') ? accounts[venue] : undefined;
+      const multi = Boolean(acc && lighterAccountIndicesOf(acc).length > 1);
+      return fetchPositions(fetchImpl, signal, venue, accounts, multi ? { aggregateLighterShards: true, now } : undefined);
+    },
     privateStreams: () => {
       const out: Partial<Record<'lighter' | 'rh', LighterPrivateStatus>> = {};
       for (const [venue, entry] of privateStreams) out[venue] = entry.stream.status();
@@ -1275,12 +1525,24 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
     recheck: (symbol, delayMs) => scheduleQuietRecheck(symbol, delayMs),
     onOrderSent: saveEntropyOrderSent,
     onEntropyFill: () => { nextEntropyCost = Math.min(nextEntropyCost, monoNow() + ENTROPY_COST_AFTER_FILL_MS); },
-    externalBlock: (venue, symbol) => {
-      const guardianReason = marginGuardian.blockReason(arbConfig, venue);
-      if (guardianReason) return { reason: guardianReason, attention: true };
+    externalBlock: (venue, symbol, opts) => {
+      const guardianCheck = marginGuardian.canSendOrder(arbConfig, venue, { reduceOnly: opts?.reduceOnly });
+      if (!guardianCheck.allowed && guardianCheck.reason) return { reason: guardianCheck.reason, attention: true };
+      const normSym = normalizeRiskSymbol(symbol);
+      for (const occ of makerEngine?.liveOccupancy() ?? []) {
+        if (occ.venue === venue && normalizeRiskSymbol(occ.symbol) === normSym) {
+          return { reason: `预测挂单实盘正在占用 ${VENUE_NAMES[venue]} ${normSym}（${occ.pairKey}）`, attention: false };
+        }
+      }
+      for (const dmOcc of doubleMakerActiveOccupancies()) {
+        if (dmOcc.venue === venue && normalizeRiskSymbol(dmOcc.symbol) === normSym) {
+          return { reason: `双边被动挂单正在占用 ${VENUE_NAMES[venue]} ${normSym}（${dmOcc.pairKey}）`, attention: false };
+        }
+      }
       const benchTarget = venue === 'xyz' ? (liveKeys.read().keys.xyz ? null : 'entropy') : venue;
       return benchTarget ? (orderBencher?.liveBlock(benchTarget, symbol) ?? null) : null;
     },
+    otherExpectedPosition: (venue, symbol) => expectedExternalLivePosition(venue, symbol),
     isRollingPair: symbol => (isArbPair(symbol) && ((arbConfig.inventoryMode ?? 'discrete') === 'rolling' || arbConfig.profile === 'l2_band')) || hasL2BandHeld(symbol),
     wantsShortVolBrake: symbol => (arbConfig.l2ShortVolMult ?? 3) > 0 && ((isArbPair(symbol) && arbConfig.profile === 'l2_band') || hasL2BandHeld(symbol)),
   }) : null;
@@ -1307,10 +1569,39 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
       await refreshAccountsCoordinated(() => anySignal([liveStop.signal, signal], REQUEST_TIMEOUT_MS), now(), signal);
       if (accountsScheduleEpoch === epoch) nextAccounts = monoNow() + ACCOUNT_POLL_MS;
     },
+    recheckAccountBeforeUnwind: async (venue, signal) => {
+      await refreshSingleAccount(venue, () => anySignal([liveStop.signal, signal], REQUEST_TIMEOUT_MS), signal);
+    },
+    isOnlyIsolatedMarket: (venue, symbol) => {
+      const norm = normalizeRiskSymbol(symbol);
+      const spec = live.get(venue)?.bySymbol.get(symbol) ?? live.get(venue)?.bySymbol.get(norm);
+      return spec?.onlyIsolated === true;
+    },
+    readMarkPrice: (venue, symbol) => {
+      const runtime = live.get(venue);
+      const norm = normalizeRiskSymbol(symbol);
+      const spec = runtime?.bySymbol.get(symbol) ?? runtime?.bySymbol.get(norm);
+      if (!spec) return null;
+      const t = now();
+      const top = runtime?.stream?.topAt(spec.id, t) ?? null;
+      if (top && top.bid > 0 && top.ask > 0) return { markPx: (top.bid + top.ask) / 2, at: top.at };
+      return spec.mark !== null && spec.mark > 0 ? spec.mark : null;
+    },
     openPositions: () => liveTrader?.active() ?? [],
-    requestClosePosition: (positionId, reason, at) => liveTrader?.signalClosePosition(positionId, reason, at) ?? false,
+    requestClosePosition: (positionId, reason, at) => {
+      const closedLive = liveTrader?.signalClosePosition(positionId, reason, at) ?? false;
+      return closedLive;
+    },
     onAuditEvent: ev => {
       try { store.event(ev.at, 'live', ev.pairKey ?? null, ev.note); } catch (error) { log(`varlighter: 保证金守卫事件写入失败：${message(error)}`); }
+      if ((ev.kind === 'triggered' || ev.kind === 'liq_triggered') && makerEngine?.config().mode === 'live') {
+        const targetSym = ev.symbol ? normalizeRiskSymbol(ev.symbol) : null;
+        for (const occ of makerEngine.liveOccupancy()) {
+          if (occ.venue === ev.venue && occ.reason === 'open_position' && (!targetSym || normalizeRiskSymbol(occ.symbol) === targetSym)) {
+            void makerEngine.closeLivePosition(occ.pairKey, 'margin_guardian');
+          }
+        }
+      }
     },
     log,
   });
@@ -1333,11 +1624,16 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
       const top = market ? runtime?.stream?.topAt(market.id, now()) ?? null : null;
       return top && top.bid > 0 && top.ask > 0 ? { bid: top.bid, ask: top.ask, at: top.at } : null;
     },
-    hasActivePosition: (venue, symbol) => (liveTrader?.active() ?? []).some(position => {
-      const matchLeg = (leg: { venue: LiveVenue; symbol: string; code?: string }) =>
-        leg.venue === venue && (leg.code === symbol || leg.symbol === symbol || (isHyperliquidVenue(leg.venue) && leg.symbol === hyperliquidCoinOf(leg.venue, symbol)));
-      return matchLeg(position.a) || matchLeg(position.b);
-    }),
+    hasActivePosition: (venue, symbol) => {
+      const norm = normalizeRiskSymbol(symbol);
+      if ((makerEngine?.liveOccupancy() ?? []).some(occ => occ.venue === venue && normalizeRiskSymbol(occ.symbol) === norm)) return true;
+      if (doubleMakerActiveOccupancies().some(occ => occ.venue === venue && normalizeRiskSymbol(occ.symbol) === norm)) return true;
+      return (liveTrader?.active() ?? []).some(position => {
+        const matchLeg = (leg: { venue: LiveVenue; symbol: string; code?: string }) =>
+          leg.venue === venue && (leg.code === symbol || leg.symbol === symbol || (isHyperliquidVenue(leg.venue) && leg.symbol === hyperliquidCoinOf(leg.venue, symbol)));
+        return matchLeg(position.a) || matchLeg(position.b);
+      });
+    },
     privateWsSubscribed: venue => privateStreams.get(venue)?.stream.isSubscribed() ?? false,
     entropyWsReady: () => entropyExecStream?.isReady() ?? false,
     cachedAccountMode: () => {
@@ -1494,6 +1790,271 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
   }
   const nonRecordingDepthCount = new Map<LiveVenue, number>();
   let makerEngine: ReturnType<typeof createMakerEngine>;
+  // 扩展场所（Hyperliquid 主盘永续 hl 与 HIP-3 para）目录与按需单 Hub 行情流运行时（#15 / #26）。
+  const hlMainRuntime: {
+    markets: MarketSpec<'hl'>[];
+    bySymbol: Map<string, MarketSpec<'hl'>>;
+    stream: HyperliquidStream | null;
+    tickIds: Set<number>;
+    nextCatalog: number;
+    catalog: { at: number | null; ok: number | null; error: string | null; count: number };
+  } = {
+    markets: [],
+    bySymbol: new Map(),
+    stream: null,
+    tickIds: new Set(),
+    nextCatalog: 0,
+    catalog: { at: null, ok: null, error: null, count: 0 },
+  };
+  const paraRuntime: {
+    markets: MarketSpec<'para'>[];
+    bySymbol: Map<string, MarketSpec<'para'>>;
+    stream: HyperliquidStream | null;
+    nextCatalog: number;
+    catalog: { at: number | null; ok: number | null; error: string | null; count: number };
+  } = {
+    markets: [],
+    bySymbol: new Map(),
+    stream: null,
+    nextCatalog: 0,
+    catalog: { at: null, ok: null, error: null, count: 0 },
+  };
+  async function refreshHlMainCatalog(signal: AbortSignal): Promise<readonly MarketSpec<'hl'>[]> {
+    hlMainRuntime.catalog.at = now();
+    try {
+      const list = await fetchHlMainMarkets(fetchImpl, signal);
+      hlMainRuntime.markets = list;
+      hlMainRuntime.bySymbol = new Map(list.map(m => [m.symbol, m]));
+      hlMainRuntime.catalog.ok = now();
+      hlMainRuntime.catalog.error = null;
+      hlMainRuntime.catalog.count = list.length;
+      makerEngine?.rebuildCandidates();
+      return list;
+    } catch (error) {
+      hlMainRuntime.catalog.error = message(error);
+      return hlMainRuntime.markets;
+    }
+  }
+  async function refreshParaCatalog(signal: AbortSignal): Promise<readonly MarketSpec<'para'>[]> {
+    paraRuntime.catalog.at = now();
+    try {
+      const list = await fetchParaMarkets(fetchImpl, signal);
+      paraRuntime.markets = list;
+      paraRuntime.bySymbol = new Map(list.map(m => [m.symbol, m]));
+      paraRuntime.catalog.ok = now();
+      paraRuntime.catalog.error = null;
+      paraRuntime.catalog.count = list.length;
+      return list;
+    } catch (error) {
+      paraRuntime.catalog.error = message(error);
+      return paraRuntime.markets;
+    }
+  }
+
+  // 策略 4B — 库存偏置双 Maker（Double-Maker）持久化与运行时协调器（#20）。
+  const DOUBLE_MAKER_CONFIG_KEY = 'doubleMakerConfig';
+  const DOUBLE_MAKER_STATE_KEY = 'doubleMakerState';
+  let doubleMakerCfg: DoubleMakerConfig = (() => {
+    try {
+      const saved = store.state<Partial<DoubleMakerConfig>>(DOUBLE_MAKER_CONFIG_KEY);
+      return saved ? parseDoubleMakerConfig(saved) : { ...DEFAULT_DOUBLE_MAKER_CONFIG };
+    } catch {
+      return { ...DEFAULT_DOUBLE_MAKER_CONFIG };
+    }
+  })();
+  let doubleMakerPersisted: DoubleMakerPersistedState | null = (() => {
+    try {
+      const saved = store.state<DoubleMakerPersistedState>(DOUBLE_MAKER_STATE_KEY);
+      return saved && typeof saved === 'object' && saved.pairs ? saved : null;
+    } catch {
+      return null;
+    }
+  })();
+  const doubleMakerEngines = new Map<string, { id: string; engine: DoubleMakerEngine }>();
+  const doubleMakerPersistence = {
+    load: (): DoubleMakerPersistedState | null => doubleMakerPersisted,
+    save: (nextState: DoubleMakerPersistedState): void => {
+      doubleMakerPersisted = nextState;
+      (store.saveLiveState ?? store.setState)(DOUBLE_MAKER_STATE_KEY, nextState, now());
+    },
+  };
+  function parseDoubleMakerVenues(pairKeyStr: string): { hlVenue: 'entropy' | 'xyz'; lighterVenue: 'lighter' | 'rh' } | null {
+    const parsed = parsePairKey(pairKeyStr);
+    if (!parsed) return null;
+    if ((parsed.a.venue === 'entropy' || parsed.a.venue === 'xyz') && (parsed.b.venue === 'lighter' || parsed.b.venue === 'rh')) {
+      return { hlVenue: parsed.a.venue, lighterVenue: parsed.b.venue };
+    }
+    if ((parsed.b.venue === 'entropy' || parsed.b.venue === 'xyz') && (parsed.a.venue === 'lighter' || parsed.a.venue === 'rh')) {
+      return { hlVenue: parsed.b.venue, lighterVenue: parsed.a.venue };
+    }
+    return null;
+  }
+  function doubleMakerActiveOccupancies(): { pairKey: string; venue: LiveVenue; symbol: string }[] {
+    const st = doubleMakerPersisted;
+    if (!st?.pairs) return [];
+    const out: { pairKey: string; venue: LiveVenue; symbol: string }[] = [];
+    for (const [pk, pairSt] of Object.entries(st.pairs)) {
+      const hasActiveOrder = pairSt.orders.some(o => o.status === 'sending' || o.status === 'resting' || o.status === 'canceling' || o.status === 'unknown');
+      const hlNet = pairSt.settledHlBase + pairSt.orders.filter(o => o.leg === 'hl').reduce((s, o) => s + (o.side === 'buy' ? 1 : -1) * o.filledQty, 0);
+      const ltNet = pairSt.settledLtBase + pairSt.orders.filter(o => o.leg === 'lighter').reduce((s, o) => s + (o.side === 'buy' ? 1 : -1) * o.filledQty, 0);
+      if (pairSt.phase === 'idle' && !hasActiveOrder && Math.abs(hlNet) <= 1e-10 && Math.abs(ltNet) <= 1e-10) continue;
+      const venues = parseDoubleMakerVenues(pk);
+      if (venues) {
+        out.push({ pairKey: pk, venue: venues.hlVenue, symbol: pairSt.symbol });
+        out.push({ pairKey: pk, venue: venues.lighterVenue, symbol: pairSt.symbol });
+      }
+    }
+    return out;
+  }
+  function expectedExternalLivePosition(venue: LiveVenue, symbol: string): number {
+    let total = 0;
+    const norm = normalizeRiskSymbol(symbol);
+    if (makerEngine && makerEngine.config().mode === 'live') {
+      const mv = makerEngine.view({ touch: false });
+      for (const pos of mv.positions) {
+        if (pos.mode !== 'live') continue;
+        const slowV = pos.slowVenue ?? 'entropy';
+        if (slowV === venue && (normalizeRiskSymbol(pos.entropySymbol) === norm || hyperliquidCoinOf(venue, pos.entropySymbol) === symbol)) {
+          total += (pos.side === 'buy' ? 1 : -1) * pos.qty;
+        }
+        if (pos.hedgeVenue === venue && normalizeRiskSymbol(pos.symbol) === norm) {
+          total += (pos.side === 'buy' ? -1 : 1) * (pos.hedgedQty ?? pos.qty);
+        }
+      }
+    }
+    if (doubleMakerPersisted?.pairs) {
+      for (const [pk, pairSt] of Object.entries(doubleMakerPersisted.pairs)) {
+        if (normalizeRiskSymbol(pairSt.symbol) !== norm) continue;
+        const venues = parseDoubleMakerVenues(pk);
+        if (!venues) continue;
+        if (venues.hlVenue === venue) {
+          total += pairSt.settledHlBase + pairSt.orders.filter(o => o.leg === 'hl').reduce((s, o) => s + (o.side === 'buy' ? 1 : -1) * o.filledQty, 0);
+        }
+        if (venues.lighterVenue === venue) {
+          total += pairSt.settledLtBase + pairSt.orders.filter(o => o.leg === 'lighter').reduce((s, o) => s + (o.side === 'buy' ? 1 : -1) * o.filledQty, 0);
+        }
+      }
+    }
+    return total;
+  }
+  function doubleMakerEngineFor(hlVenue: 'entropy' | 'xyz', lighterVenue: 'lighter' | 'rh'): DoubleMakerEngine {
+    const read = liveKeys?.read();
+    if (!liveKeys || !read || read.problem) return reject('unavailable', read?.problem ?? '实盘凭据不可用', 503);
+    const keys = read.keys;
+    const hlCred = keyVenueOf(hlVenue, keys);
+    if (!keys[hlCred]) return reject('invalid_keys', `${VENUE_NAMES[hlVenue]} 尚未录入实盘凭据`, 409);
+    if (!keys[lighterVenue]) return reject('invalid_keys', `${VENUE_NAMES[lighterVenue]} 尚未录入实盘凭据`, 409);
+    const cacheKey = `${hlVenue}|${lighterVenue}`;
+    const id = JSON.stringify({ hl: keys[hlCred], lt: keys[lighterVenue], cfg: doubleMakerCfg });
+    const hit = doubleMakerEngines.get(cacheKey);
+    if (hit && hit.id === id) return hit.engine;
+    const hlTrader = traderFor(hlVenue, keys);
+    const ltTrader = traderFor(lighterVenue, keys) as LighterShardedTrader;
+    const dm = createDoubleMakerEngine({
+      config: doubleMakerCfg,
+      hlTrader,
+      lighterTrader: ltTrader,
+      persistence: doubleMakerPersistence,
+      now,
+      signalFor: () => anySignal([liveStop.signal], REQUEST_TIMEOUT_MS),
+      readFreshAccountAfterQuery: async (leg, order, sigFor) => {
+        const targetVenue: LiveVenue = leg === 'hl' ? hlVenue : lighterVenue;
+        const { accounts, problem } = accountSource();
+        if (problem) return null;
+        if (leg === 'hl') {
+          const addr = effectiveEntropyKey(hlVenue, keys)?.address;
+          if (!addr) return null;
+          const dex = hlVenue === 'xyz' ? 'xyz' : 'io';
+          const fresh = await fetchHyperliquidClearinghousePositions({ fetchImpl, user: addr, dex, now, signal: sigFor() });
+          if (!fresh) return null;
+          const coin = hyperliquidCoinOf(hlVenue, normalizeRiskSymbol(order.symbol));
+          return {
+            fetchedAt: fresh.at,
+            hasOpenOrderForClientId: false,
+            positionSize: fresh.byCoin.get(coin) ?? 0,
+          };
+        }
+        const acc = accounts[lighterVenue];
+        const multi = Boolean(acc && lighterAccountIndicesOf(acc).length > 1);
+        const fetchedAt = now();
+        const snap = await fetchPositions(fetchImpl, sigFor(), targetVenue, accounts, multi ? { aggregateLighterShards: true, now } : undefined);
+        const norm = normalizeRiskSymbol(order.symbol);
+        const posSize = snap.positions.filter(p => normalizeRiskSymbol(p.symbol) === norm).reduce((s, p) => s + p.size, 0);
+        return {
+          fetchedAt,
+          hasOpenOrderForClientId: false,
+          positionSize: posSize,
+        };
+      },
+    });
+    doubleMakerEngines.set(cacheKey, { id, engine: dm });
+    return dm;
+  }
+  function doubleMakerView(): DoubleMakerView {
+    return {
+      now: now(),
+      config: { ...doubleMakerCfg },
+      state: doubleMakerPersisted ?? { nextClientId: 1, pairs: {} },
+    };
+  }
+  function updateDoubleMakerConfig(patch: Partial<DoubleMakerConfig>, command?: DexCommandWrite): DoubleMakerConfig {
+    const next = parseDoubleMakerConfig({ ...doubleMakerCfg, ...patch });
+    writeDexChange(command, command?.requestId ?? 'double-maker/config', () => {
+      (store.saveLiveState ?? store.setState)(DOUBLE_MAKER_CONFIG_KEY, next, now());
+    }, next);
+    doubleMakerCfg = next;
+    for (const entry of doubleMakerEngines.values()) entry.engine.updateConfig(next);
+    return { ...doubleMakerCfg };
+  }
+  async function stepDoubleMakerPair(pair: DoubleMakerPairSpec, ctx: DoubleMakerStepContext) {
+    const hlVenue = pair.hlVenue ?? 'entropy';
+    const lighterVenue = pair.lighterVenue ?? 'lighter';
+    const norm = normalizeRiskSymbol(pair.symbol);
+    if (!pair.closeOnly) {
+      for (const v of [hlVenue, lighterVenue] as const) {
+        const g = marginGuardian.canSendOrder(arbConfig, v, { reduceOnly: false });
+        if (!g.allowed) return reject('blocked', g.reason ?? '保证金守卫已拦截新开挂单', 409);
+        if ((makerEngine?.liveOccupancy() ?? []).some(occ => occ.venue === v && normalizeRiskSymbol(occ.symbol) === norm)) {
+          return reject('busy', `预测挂单实盘正在占用 ${VENUE_NAMES[v]} ${norm}`, 409);
+        }
+        if ((liveTrader?.active() ?? []).some(pos => (pos.a.venue === v && normalizeRiskSymbol(pos.a.symbol) === norm) || (pos.b.venue === v && normalizeRiskSymbol(pos.b.symbol) === norm))) {
+          return reject('busy', `双腿实盘正在占用 ${VENUE_NAMES[v]} ${norm}`, 409);
+        }
+      }
+    }
+    const dm = doubleMakerEngineFor(hlVenue, lighterVenue);
+    const res = await dm.stepPair(pair, ctx);
+    syncPrivateStreams();
+    return res;
+  }
+  function acknowledgeDoubleMaker(pairKeyStr: string): void {
+    const venues = parseDoubleMakerVenues(pairKeyStr);
+    if (venues && liveKeys && !liveKeys.read().problem) {
+      try {
+        doubleMakerEngineFor(venues.hlVenue, venues.lighterVenue).acknowledgeAttention(pairKeyStr);
+        return;
+      } catch { /* 回退直接持久化清理 */ }
+    }
+    if (doubleMakerPersisted?.pairs[pairKeyStr]?.phase === 'attention') {
+      const p = doubleMakerPersisted.pairs[pairKeyStr]!;
+      p.attentionReason = null;
+      p.reduceLocalRejects = 0;
+      p.iocAttempts = 0;
+      p.phase = p.orders.some(o => o.status === 'unknown' || o.status === 'sending') ? 'pending_reconcile' : 'idle';
+      doubleMakerPersistence.save(doubleMakerPersisted);
+    }
+  }
+
+  function makerAccountIdOf(venue: CanonicalMakerSlowVenue | MakerHedgeVenue): string | null {
+    const read = liveKeys?.read();
+    if (!read || read.problem) return null;
+    if (venue === 'hl') {
+      const hlKey = effectiveEntropyKey('hl', read.keys);
+      return hlKey ? entropyAccountHashOf(hlKey.address) : null;
+    }
+    return accountHashOf(venue, read.keys);
+  }
+
   function syncMakerFeedTargets(): void {
     if (makerEngine) binanceScalpFeed.setMakerSymbols(makerEngine.activeBinanceSymbols());
   }
@@ -1507,6 +2068,161 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
     getStream: venue => live.get(venue)!.stream,
     isDepthSubscribed: (venue, marketId) => live.get(venue)!.tickIds.has(marketId),
     isDepthSlotFull: venue => (nonRecordingDepthCount.get(venue) ?? 0) >= MAX_DEPTH_MARKETS,
+    hlMain: {
+      getMarkets: () => hlMainRuntime.markets,
+      getMarket: symbol => hlMainRuntime.bySymbol.get(symbol),
+      getStream: () => hlMainRuntime.stream,
+      isDepthSubscribed: marketId => hlMainRuntime.tickIds.has(marketId),
+      isDepthSlotFull: () => hlMainRuntime.tickIds.size >= MAX_DEPTH_MARKETS,
+    },
+    ...(liveKeys ? {
+      live: {
+        getSlowTrader: slowVenue => {
+          const read = liveKeys.read();
+          if (read.problem || !effectiveEntropyKey(slowVenue, read.keys)) return null;
+          const slotProblem = slowVenue === 'xyz' && read.keys.xyz ? xyzSlot.problem() : entropySlot.problem();
+          if (slotProblem) return null;
+          if (!traders) return hlAloTraderFor(slowVenue, read.keys);
+          const resolveSlow = (): HyperliquidAloTrader => {
+            const latestRead = liveKeys.read();
+            if (latestRead.problem) throw new Error(latestRead.problem);
+            if (slowVenue === 'entropy' || slowVenue === 'xyz') {
+              const injected = traders(slowVenue, latestRead.keys) as VenueTrader & Partial<HyperliquidAloTrader>;
+              if (typeof injected.placeAlo === 'function' && typeof injected.cancelByCloid === 'function' && typeof injected.queryOrderStatus === 'function') {
+                return injected as HyperliquidAloTrader;
+              }
+            }
+            const fallback = hlAloTraderFor(slowVenue, latestRead.keys);
+            if (!fallback) throw new Error(`${slowVenue} 实盘连接器不可用`);
+            return fallback;
+          };
+          const lazySlow: HyperliquidAloTrader = {
+            placeAlo: (order, sig) => resolveSlow().placeAlo(order, sig),
+            cancelByCloid: (order, sig) => resolveSlow().cancelByCloid(order, sig),
+            queryOrderStatus: (order, sig) => resolveSlow().queryOrderStatus(order, sig),
+            place: (order, sig) => {
+              const impl = resolveSlow();
+              if (impl.place) return impl.place(order, sig);
+              if (slowVenue === 'entropy' || slowVenue === 'xyz') return traders(slowVenue, liveKeys.read().keys).place(order, sig);
+              return Promise.resolve({ kind: 'done', filledQty: 0, avgPrice: null, note: '主盘不支持该下单路径', notSent: true });
+            },
+            resolve: (order, sentAt, sig) => {
+              const impl = resolveSlow();
+              if (impl.resolve) return impl.resolve(order, sentAt, sig);
+              if (slowVenue === 'entropy' || slowVenue === 'xyz') return traders(slowVenue, liveKeys.read().keys).resolve(order, sentAt, sig);
+              return Promise.resolve({ kind: 'unknown', reason: '主盘不支持该查单路径' });
+            },
+          };
+          return lazySlow;
+        },
+        getHedgeTrader: hedgeVenue => {
+          const read = liveKeys.read();
+          if (read.problem || !read.keys[hedgeVenue] || signerProblem()) return null;
+          if (!traders) return traderFor(hedgeVenue, read.keys);
+          return {
+            place: (order, sig) => traders(hedgeVenue, liveKeys.read().keys).place(order, sig),
+            resolve: (order, sentAt, sig) => traders(hedgeVenue, liveKeys.read().keys).resolve(order, sentAt, sig),
+          };
+        },
+        accountIdOf: makerAccountIdOf,
+        externalBlocker: check => {
+          for (const v of [check.slowVenue, check.hedgeVenue] as const) {
+            if (v !== 'hl') {
+              const g = marginGuardian.canSendOrder(arbConfig, v, { reduceOnly: false });
+              if (!g.allowed && g.reason) return g.reason;
+              const benchTarget = v === 'xyz' ? (liveKeys.read().keys.xyz ? null : 'entropy') : v;
+              const bBlock = benchTarget ? orderBencher?.liveBlock(benchTarget, v === check.slowVenue ? check.slowSymbol : check.hedgeSymbol) : null;
+              if (bBlock) return bBlock.reason;
+            }
+          }
+          const slowSpec = check.slowVenue === 'hl'
+            ? hlMainRuntime.bySymbol.get(check.slowSymbol)
+            : live.get(check.slowVenue)?.bySymbol.get(check.slowSymbol);
+          if (slowSpec?.onlyIsolated) {
+            const maxLev = liveTrader?.exec().maxLeverage ?? 1;
+            const pairKind: AssetKind = pairsByKey.get(check.pairKey)?.kind ?? (check.slowVenue === 'hl' ? 'crypto' : 'equity');
+            const iso = checkOffHoursIsolatedLeverage({
+              onlyIsolated: true,
+              kind: pairKind,
+              ts: now(),
+              leverage: maxLev,
+              reduceOnly: false,
+            });
+            if (!iso.allowed) return `${check.slowVenue} ${check.slowSymbol}：${iso.reason ?? '休市逐仓杠杆超限'}`;
+          }
+          const normSlow = normalizeRiskSymbol(check.slowSymbol);
+          const normHedge = normalizeRiskSymbol(check.hedgeSymbol);
+          for (const pos of liveTrader?.active() ?? []) {
+            for (const leg of [pos.a, pos.b]) {
+              if (check.slowVenue !== 'hl' && leg.venue === check.slowVenue && normalizeRiskSymbol(leg.symbol) === normSlow) {
+                return `双腿实盘正在占用 ${VENUE_NAMES[leg.venue]} ${normSlow}`;
+              }
+              if (leg.venue === check.hedgeVenue && normalizeRiskSymbol(leg.symbol) === normHedge) {
+                return `双腿实盘正在占用 ${VENUE_NAMES[leg.venue]} ${normHedge}`;
+              }
+            }
+          }
+          if (check.slowVenue === 'entropy') {
+            for (const sp of scalpTrader?.active() ?? []) {
+              if (normalizeRiskSymbol(sp.symbol) === normSlow) return `剥头皮实盘正在占用 Entropy ${normSlow}`;
+            }
+          }
+          for (const dmOcc of doubleMakerActiveOccupancies()) {
+            if ((check.slowVenue !== 'hl' && dmOcc.venue === check.slowVenue && normalizeRiskSymbol(dmOcc.symbol) === normSlow)
+              || (dmOcc.venue === check.hedgeVenue && normalizeRiskSymbol(dmOcc.symbol) === normHedge)) {
+              return `双边被动挂单正在占用 ${dmOcc.pairKey}`;
+            }
+          }
+          return null;
+        },
+        fetchSlowFillsWindow: async ({ venue, startTime, endTime, knownOwnCloids, signal }) => {
+          const read = liveKeys.read();
+          const addr = !read.problem ? effectiveEntropyKey(venue, read.keys)?.address : null;
+          if (!addr) return { fills: [], complete: false, truncated: false, pages: 0, error: '未配置慢腿账户地址' };
+          return fetchHyperliquidUserFillsWindow({
+            fetchImpl,
+            user: addr,
+            startTime,
+            endTime,
+            now: now(),
+            knownOwnCloids,
+            signal,
+          });
+        },
+        readSlowPosition: async (venue, symbol, signal) => {
+          const read = liveKeys.read();
+          const addr = !read.problem ? effectiveEntropyKey(venue, read.keys)?.address : null;
+          if (!addr) return null;
+          const dex = venue === 'entropy' ? 'io' : venue === 'xyz' ? 'xyz' : null;
+          const snap = await fetchHyperliquidClearinghousePositions({ fetchImpl, user: addr, dex, now, signal });
+          if (!snap) return null;
+          const norm = normalizeRiskSymbol(symbol);
+          const coin = venue === 'hl' ? norm : `${dex}:${norm}`;
+          return { qty: snap.byCoin.get(coin) ?? 0, at: snap.at };
+        },
+        readHedgePosition: async (venue, symbol, signal) => {
+          const { accounts, problem } = accountSource();
+          if (problem || !accounts[venue]) return null;
+          const multi = lighterAccountIndicesOf(accounts[venue]!).length > 1;
+          const at = now();
+          try {
+            const snap = await fetchPositions(fetchImpl, signal, venue, accounts, multi ? { aggregateLighterShards: true, now } : undefined);
+            const norm = normalizeRiskSymbol(symbol);
+            const qty = snap.positions.filter(p => normalizeRiskSymbol(p.symbol) === norm).reduce((s, p) => s + p.size, 0);
+            return { qty, at };
+          } catch {
+            return null;
+          }
+        },
+        privateStreamsConnected: () => {
+          let count = 0;
+          for (const e of privateStreams.values()) if (e.stream.isSubscribed()) count++;
+          for (const e of lighterShardStreams.values()) if (e.stream.isSubscribed()) count++;
+          for (const e of hlPrivateStreams.values()) if (e.stream.status().subscribedOrders && e.stream.status().subscribedFills) count++;
+          return count;
+        },
+      },
+    } : {}),
     streamsRunning: () => running && !liveStop.signal.aborted,
     pairsSnapshot: () => pairs,
     feeSnapshot: () => {
@@ -1527,8 +2243,10 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
       syncMakerFeedTargets();
       if (running) {
         syncStreams();
-        syncHyperliquidMarkets('entropy');
+        syncHyperliquidMarkets();
+        syncHlMainStream();
         updateDepth();
+        syncPrivateStreams();
       }
     },
   });
@@ -1627,6 +2345,21 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
             return reject('busy', `${VENUE_NAMES[leg.venue]} 还有实盘持仓，只能给原账户换密钥；旧持仓归属不明时请先核对并人工结清`, 409);
           }
         }
+        for (const occ of makerEngine?.liveOccupancy() ?? []) {
+          const matchesMaker = occ.venue === venue
+            || (venue === 'entropy' && ((occ.venue === 'xyz' && !currentKeys.xyz) || (occ.venue === 'hl' && !currentKeys.hl)));
+          if (matchesMaker) {
+            const nextId = occ.venue === 'hl'
+              ? (effectiveEntropyKey('hl', { ...currentKeys, ...candidate }) ? entropyAccountHashOf(effectiveEntropyKey('hl', { ...currentKeys, ...candidate })!.address) : null)
+              : accountHashOf(occ.venue, { ...currentKeys, ...candidate });
+            if (occ.accountId !== nextId) {
+              return reject('busy', `预测挂单实盘正在使用 ${ACCOUNT_VENUE_NAMES[venue]}（${occ.pairKey}），请先平清或停止后再更换账户`, 409);
+            }
+          }
+        }
+        if (doubleMakerActiveOccupancies().some(dm => dm.venue === venue || (venue === 'entropy' && dm.venue === 'xyz' && !currentKeys.xyz))) {
+          return reject('busy', `双边被动挂单正在使用 ${ACCOUNT_VENUE_NAMES[venue]}，请先结清挂单与库存后再更换凭据`, 409);
+        }
       }
     }
     checkBinding();
@@ -1658,7 +2391,14 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
   function removeLiveKeys(body: unknown) {
     const trader = liveOf(), venue = venueOf(body);
     if (orderBencher?.activeVenue() === venue) return reject('busy', `${ACCOUNT_VENUE_NAMES[venue]} 正在执行下单测速，请先停止测速后再移除凭据`, 409);
-    const inUse = venue === 'entropy_scalp' ? Boolean(scalpTrader?.venueInUse('entropy_scalp')) : trader.venueInUse(venue);
+    const currentKeys = liveKeys!.read().keys;
+    const makerInUse = (makerEngine?.liveOccupancy() ?? []).some(occ =>
+      occ.venue === venue || (venue === 'entropy' && ((occ.venue === 'xyz' && !currentKeys.xyz) || (occ.venue === 'hl' && !currentKeys.hl))),
+    );
+    const dmInUse = doubleMakerActiveOccupancies().some(dm =>
+      dm.venue === venue || (venue === 'entropy' && dm.venue === 'xyz' && !currentKeys.xyz),
+    );
+    const inUse = venue === 'entropy_scalp' ? Boolean(scalpTrader?.venueInUse('entropy_scalp')) : (trader.venueInUse(venue) || makerInUse || dmInUse);
     if (inUse) return reject('busy', `${ACCOUNT_VENUE_NAMES[venue]} 还有实盘持仓，平掉后才能移除凭据`, 409);
     try { liveKeys!.remove(venue); } catch (error) { return liveFailure(error); }
     if (venue === 'entropy') { entropySlot.clearFailure(); entropySlot.clearProofs(); }
@@ -2905,9 +3645,9 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
         if (runtime.venue === mt.hedgeVenue) {
           const market = runtime.bySymbol.get(mt.hedgeSymbol);
           if (market && !subscribed.has(market.id)) subscribed.set(market.id, market.coin ?? market.symbol);
-        } else if (runtime.venue === 'entropy') {
-          const market = runtime.bySymbol.get(mt.entropySymbol);
-          if (market && !subscribed.has(market.id)) subscribed.set(market.id, market.coin ?? hyperliquidCoinOf('entropy', market.symbol));
+        } else if (runtime.venue === mt.slowVenue && isHyperliquidVenue(runtime.venue)) {
+          const market = runtime.bySymbol.get(mt.slowSymbol);
+          if (market && !subscribed.has(market.id)) subscribed.set(market.id, market.coin ?? hyperliquidCoinOf(runtime.venue, market.symbol));
         }
       }
       nonRecordingDepthCount.set(runtime.venue, subscribed.size);
@@ -2927,21 +3667,34 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
       }
       runtime.tickIds = nextIds;
       runtime.stream?.setDepthMarkets(subscribed);
-      if (runtime.venue === 'entropy') {
+      if (isHyperliquidVenue(runtime.venue)) {
         const tradeMarkets = new Map<number, string>();
         for (const mt of makerTargets) {
-          const market = runtime.bySymbol.get(mt.entropySymbol);
+          if (mt.slowVenue !== runtime.venue) continue;
+          const market = runtime.bySymbol.get(mt.slowSymbol);
           if (market && subscribed.has(market.id)) {
-            tradeMarkets.set(market.id, market.coin ?? hyperliquidCoinOf('entropy', market.symbol));
+            tradeMarkets.set(market.id, market.coin ?? hyperliquidCoinOf(runtime.venue, market.symbol));
           }
         }
         runtime.stream?.setTradeMarkets?.(tradeMarkets);
       }
       runtime.stream?.setFastDepth?.(wantsFastDepth(runtime.venue));
     }
+    if (hlMainRuntime.stream) {
+      const hlSubscribed = new Map<number, string>();
+      for (const mt of makerTargets) {
+        if (hlSubscribed.size >= MAX_DEPTH_MARKETS) break;
+        if (mt.slowVenue !== 'hl') continue;
+        const market = hlMainRuntime.bySymbol.get(mt.slowSymbol);
+        if (market && !hlSubscribed.has(market.id)) hlSubscribed.set(market.id, market.coin ?? market.symbol);
+      }
+      hlMainRuntime.tickIds = new Set(hlSubscribed.keys());
+      hlMainRuntime.stream.setDepthMarkets(hlSubscribed);
+      hlMainRuntime.stream.setTradeMarkets?.(hlSubscribed);
+    }
     recording.syncLegs();
   }
-  /** Hyperliquid 行情流（Entropy / XYZ）各自订阅配对与剥头皮用到的市场。 */
+  /** Hyperliquid 行情流（Entropy / XYZ）各自订阅配对与剥头皮、预测挂单用到的市场。 */
   function syncHyperliquidMarkets(target?: HyperliquidVenue): void {
     const venues: readonly HyperliquidVenue[] = target ? [target] : ['entropy', 'xyz'];
     for (const venue of venues) {
@@ -2962,12 +3715,49 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
         for (const pos of scalpTrader?.active() ?? []) {
           if (pos.leadVenue === 'binance') coins.set(pos.entropyMarketId, pos.entropySymbol);
         }
-        for (const sym of makerEngine?.activeEntropySymbols() ?? []) {
-          const market = runtime.bySymbol.get(sym);
-          if (market) coins.set(market.id, market.coin ?? hyperliquidCoinOf('entropy', market.symbol));
-        }
+      }
+      for (const sym of makerEngine?.activeSlowSymbols(venue) ?? []) {
+        const market = runtime.bySymbol.get(sym);
+        if (market) coins.set(market.id, market.coin ?? hyperliquidCoinOf(venue, market.symbol));
       }
       stream.setMarkets(coins);
+    }
+  }
+  /** 按需启停 Hyperliquid 主盘永续（hl）单 Hub 行情流（供 M2 预测挂单 hl 慢腿消费）。 */
+  function syncHlMainStream(): void {
+    const want = running && !liveStop.signal.aborted && Boolean(makerEngine?.usedHlMain());
+    if (want && !hlMainRuntime.stream) {
+      const s = createHyperliquidStream({
+        venue: 'hl',
+        hub: hlHub,
+        connect: openPublic,
+        now,
+        monoNow,
+        log,
+        fastDepth: true,
+        onDepth: (id, snapshot) => {
+          if (!running) return;
+          makerEngine?.onVenueDepth('hl', id, snapshot, hlMainRuntime.stream?.medianLagMs() ?? null);
+        },
+        onTrades: (id, trades) => {
+          if (!running) return;
+          makerEngine?.onSlowVenueTrades('hl', id, trades);
+        },
+      });
+      hlMainRuntime.stream = s;
+      s.start();
+    }
+    if (want && hlMainRuntime.stream) {
+      const coins = new Map<number, string>();
+      for (const sym of makerEngine?.activeSlowSymbols('hl') ?? []) {
+        const market = hlMainRuntime.bySymbol.get(sym);
+        if (market) coins.set(market.id, market.coin ?? market.symbol);
+      }
+      hlMainRuntime.stream.setMarkets(coins);
+    } else if (!want && hlMainRuntime.stream) {
+      hlMainRuntime.stream.close();
+      hlMainRuntime.stream = null;
+      hlMainRuntime.tickIds = new Set();
     }
   }
 
@@ -2994,7 +3784,7 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
       if (want && !runtime.stream) {
         const onDepth = (id: number, snapshot: DepthSnapshot) => {
           if (!running) return;
-          const lag = runtime.venue === 'entropy' && runtime.stream instanceof HyperliquidStream
+          const lag = runtime.stream instanceof HyperliquidStream
             ? runtime.stream.medianLagMs()
             : null;
           makerEngine?.onVenueDepth(runtime.venue, id, snapshot, lag);
@@ -3023,10 +3813,11 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
           if (!active?.length) return false;
           return active.some(clip => isL2BandClip(clip) && list.some(pair => pair.key === clip.symbol));
         };
-        const onTrades = runtime.venue === 'entropy'
+        const hlVenue = isHyperliquidVenue(runtime.venue) ? runtime.venue : null;
+        const onTrades = hlVenue
           ? (id: number, trades: readonly MarketTrade[]) => {
               if (!running) return;
-              makerEngine?.onEntropyTrades(id, trades);
+              makerEngine?.onSlowVenueTrades(hlVenue, id, trades);
             }
           : undefined;
         runtime.stream = isHyperliquidVenue(runtime.venue)
@@ -3041,6 +3832,7 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
       }
       if (!want && runtime.stream) { runtime.stream.close(); runtime.stream = null; runtime.depth.clear(); runtime.tickIds = new Set(); nonRecordingDepthCount.set(runtime.venue, 0); }
     }
+    syncHlMainStream();
     syncScalpFeedTargets();
     syncMakerFeedTargets();
     if (scalpFeedWanted()) binanceScalpFeed.start();
@@ -3390,8 +4182,20 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
       const rules = l2Band ? { ...baseRules, regimes: ALL_REGIMES } : baseRules;
       // 仅对常规未单腿的开放/回归持仓附加实时保利净利底线；已单腿（v0.147.0）及 stop/timeout 绝不拦阻。
       const dec = decide(sample, baseline, rules, pos, undefined, !clip.singleLeg ? closeOverrides : undefined);
+      const postSettleFrozen = arb && !clip.singleLeg && dec.kind === 'close' && dec.reason === 'revert'
+        && evaluateArbPostSettlementTakerClose({
+          now: time,
+          heldDirection: clip.direction,
+          funding: { aHourly: sample.aFunding, bHourly: sample.bFunding },
+          closeReason: 'revert',
+          guardianTriggered: Boolean(
+            (isLive(pair.a.venue) && marginGuardian.blockReason(arbConfig, pair.a.venue))
+            || (isLive(pair.b.venue) && marginGuardian.blockReason(arbConfig, pair.b.venue)),
+          ),
+          freezeSec: arbConfig.postSettlementFreezeSec,
+        }).frozen;
       const suppressedRevert = dec.kind === 'close' && dec.reason === 'revert'
-        && (gentleClosing || (rolling && (anyClosing || queuedRevert)) || Boolean(liveTrader?.closeBlock?.(clip.id, 'revert')));
+        && (postSettleFrozen || gentleClosing || (rolling && (anyClosing || queuedRevert)) || Boolean(liveTrader?.closeBlock?.(clip.id, 'revert')));
       settleStopAfter(clip, suppressedRevert ? { kind: 'hold', deviation: dec.deviation } : dec, time);
       if (suppressedRevert) continue;
       if (dec.kind === 'close' && closeConfirmed(clip, dec, sample, time)) {
@@ -3477,12 +4281,25 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
             const unwindMaxOrderUsd = canFlipOpen
               ? Math.min(currentOldUsd + maxReverseUsd, limits?.perTradeUsd ?? (currentOldUsd + maxReverseUsd))
               : unwindOnlyMaxUsd;
+            const l2UnwindGuardTriggered = Boolean(
+              (isLive(pair.a.venue) && marginGuardian.blockReason(arbConfig, pair.a.venue))
+              || (isLive(pair.b.venue) && marginGuardian.blockReason(arbConfig, pair.b.venue)),
+            );
+            const l2UnwindCtx = {
+              heldDirection: existingDir,
+              aFundingHourly: sample.aFunding,
+              bFundingHourly: sample.bFunding,
+              closeReason: 'rolling_unwind',
+              guardianTriggered: l2UnwindGuardTriggered,
+              freezeWindowMs: (arbConfig.postSettlementFreezeSec ?? ARB_POST_SETTLEMENT_FREEZE_SEC) * 1_000,
+            };
             const planPureUnwind = () => {
               const pureRes = planL2BandArb({
                 pair, direction: oppDir, aBook: bookA.snapshot, bBook: bookB.snapshot,
                 aFeeBps: fees.aFeeBps, bFeeBps: fees.bFeeBps, midlineBps: baseline.median, bandBps: unwindBandFor(oppDir), invAddBps: 0,
                 takeFraction: isDustUnwind ? 1 : takeFraction, minOrderUsd, maxOrderUsd: unwindOnlyMaxUsd, headroomUsd: unwindOnlyHeadroom, now: time, maxBookAgeMs,
                 allowDustBelowMin: isDustUnwind,
+                unwindContext: l2UnwindCtx,
               });
               if (!pureRes.ok) return null;
               const dp = pureRes.plan;
@@ -3634,6 +4451,17 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
                           pair, direction: oppDir!, aBook: bookA.snapshot, bBook: bookB.snapshot,
                           aFeeBps: fees.aFeeBps, bFeeBps: fees.bFeeBps, midlineBps: baseline.median, bandBps: unwindBandFor(oppDir!), invAddBps: 0,
                           takeFraction, minOrderUsd, maxOrderUsd: Math.min(maxTargetWithKeepUsd, limits?.perTradeUsd ?? maxTargetWithKeepUsd), headroomUsd: maxTargetWithKeepUsd, now: time, maxBookAgeMs,
+                          unwindContext: {
+                            heldDirection: existingDir,
+                            aFundingHourly: sample.aFunding,
+                            bFundingHourly: sample.bFunding,
+                            closeReason: 'rolling_unwind',
+                            guardianTriggered: Boolean(
+                              (isLive(pair.a.venue) && marginGuardian.blockReason(arbConfig, pair.a.venue))
+                              || (isLive(pair.b.venue) && marginGuardian.blockReason(arbConfig, pair.b.venue)),
+                            ),
+                            freezeWindowMs: (arbConfig.postSettlementFreezeSec ?? ARB_POST_SETTLEMENT_FREEZE_SEC) * 1_000,
+                          },
                         });
                         if (trimRes.ok && trimRes.plan.aQty <= prevA + remAOf(lastClip) - stepA / 2) {
                           const rAfterA = roundQty(remAOf(lastClip) - Math.max(0, trimRes.plan.aQty - prevA), aDec);
@@ -3802,7 +4630,18 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
               directions: [dec.direction],
             };
             if (rolling && oppDir && dec.direction === oppDir && openClips.length > 0 && baseline) {
-              const confirmed = confirmOpen({ ...sample, decisionAt: sample.decisionAt ?? time }, baseline, dirParams, dec, settings.global.maxQuoteAgeSec);
+              const postSettleFrozen = evaluateArbPostSettlementTakerClose({
+                now: time,
+                heldDirection: existingDir,
+                funding: { aHourly: sample.aFunding, bHourly: sample.bFunding },
+                closeReason: 'rolling_unwind',
+                guardianTriggered: Boolean(
+                  (isLive(pair.a.venue) && marginGuardian.blockReason(arbConfig, pair.a.venue))
+                  || (isLive(pair.b.venue) && marginGuardian.blockReason(arbConfig, pair.b.venue)),
+                ),
+                freezeSec: arbConfig.postSettlementFreezeSec,
+              }).frozen;
+              const confirmed = postSettleFrozen ? '整点结算后顺资费冻结主动平仓' : confirmOpen({ ...sample, decisionAt: sample.decisionAt ?? time }, baseline, dirParams, dec, settings.global.maxQuoteAgeSec);
               if (typeof confirmed !== 'string') {
                 const target = pickRollingUnwindClip(openClips, confirmed.spread);
                 if (!liveTrader?.closeBlock?.(target.id, 'rolling_unwind')) {
@@ -4363,6 +5202,17 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
           aFeeBps: fees.aFeeBps, bFeeBps: fees.bFeeBps, midlineBps: baseline.median, bandBps: unwindBandFor(oppDir), invAddBps: 0,
           takeFraction: isDustUnwind ? 1 : takeFraction, minOrderUsd, maxOrderUsd: unwindOnlyMax, headroomUsd: unwindOnlyHeadroom, now: time, maxBookAgeMs,
           allowDustBelowMin: isDustUnwind,
+          unwindContext: {
+            heldDirection: existingDir,
+            aFundingHourly: sample.aFunding,
+            bFundingHourly: sample.bFunding,
+            closeReason: 'rolling_unwind',
+            guardianTriggered: Boolean(
+              (isLive(pair.a.venue) && marginGuardian.blockReason(arbConfig, pair.a.venue))
+              || (isLive(pair.b.venue) && marginGuardian.blockReason(arbConfig, pair.b.venue)),
+            ),
+            freezeWindowMs: (arbConfig.postSettlementFreezeSec ?? ARB_POST_SETTLEMENT_FREEZE_SEC) * 1_000,
+          },
         });
         if (downRes.ok) {
           const capped = downRes.plan.aQty > oldTotalA || downRes.plan.bQty > oldTotalB
@@ -5531,6 +6381,17 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
         equityCurve: singleCurve?.points ?? [],
         ...(pointsLimit > 0 && { equityCoverage: singleCurve?.coverage ?? { from: null, to: null, samples: 0, gaps: 0, lastGap: null } }),
         pnlCurve: sampleExtrema(histSnap?.pnlSeries ?? [], pointsLimit, point => point.at, point => point.pnlUsd),
+        ...((venue === 'lighter' || venue === 'rh') && isConf && hash ? (() => {
+          const tierRead = lighterTierReads.get(venue);
+          const validTier = tierRead && tierRead.hash === hash ? tierRead : null;
+          const acc = accounts[venue];
+          const shardCount = snap?.lighterShardCount ?? validTier?.shardCount ?? (acc ? lighterAccountIndicesOf(acc).length : 1);
+          const tier = snap?.lighterTier ?? validTier?.tier ?? null;
+          return {
+            ...(tier ? { lighterTier: tier } : {}),
+            ...(shardCount > 1 || tier ? { lighterShardCount: shardCount } : {}),
+          };
+        })() : {}),
       });
 
       const duplicateScalpMain = venue === 'entropy_scalp' && scalpDuplicateTarget !== null;
@@ -6278,7 +7139,13 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
     stream: (venue: LiveVenue = 'rh') => live.get(venue)!.stream,
     /** 测试用：不跑后台循环时按参数启停各场所的行情流。 */
     startStreams(): void { running = true; syncStreams(); },
-    pollVar, refreshCatalog, refreshDepth, sampleLive, refreshAccounts, refreshAccountHistory,
+    pollVar, refreshCatalog, refreshHlMainCatalog, refreshParaCatalog, refreshDepth, sampleLive, refreshAccounts, refreshAccountHistory,
+    doubleMaker: {
+      view: doubleMakerView,
+      updateConfig: updateDoubleMakerConfig,
+      stepPair: stepDoubleMakerPair,
+      acknowledge: acknowledgeDoubleMaker,
+    },
     syncEntropyCost: () => entropyCost.sync(true),
     /** 测试用：按下单路径取现用 Entropy 凭据的发送守卫（缓存命中不再核对，docs/dexspread.md 第 34 节）。 */
     entropyAgentGuard(): Promise<() => void> {
@@ -6320,6 +7187,12 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
       makerConfig: (body: unknown, command?: DexCommandWrite): MakerConfig => makerEngine.updateConfig(body, command),
       makerStop: (body: unknown, command?: DexCommandWrite): MakerConfig => makerEngine.stop(body, command),
       makerResetPaper: (command?: DexCommandWrite) => makerEngine.resetPaper(command),
+      makerClose: (pairKeyStr: string, reason: 'stop' | 'stop_loss' | 'margin_guardian' | 'adl' | 'manual' = 'manual') => makerEngine.closeLivePosition(pairKeyStr, reason),
+      makerClearAttention: (pairKeyStr: string) => makerEngine.clearLiveAttention(pairKeyStr),
+      doubleMaker: doubleMakerView,
+      doubleMakerConfig: updateDoubleMakerConfig,
+      doubleMakerStep: stepDoubleMakerPair,
+      doubleMakerAcknowledge: acknowledgeDoubleMaker,
       arb: arbView, arbHistory: arbHistoryViewAsync, arbConfig: updateArbConfig, arbBacktest,
       entropyCost: (from?: unknown, to?: unknown, limit?: unknown, account?: unknown) => entropyCost.view(from, to, limit, account),
       entropyCostSync: () => entropyCost.sync(true),
@@ -6381,6 +7254,14 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
             background(`catalog:${runtime.venue}`, async () => {
               await refreshCatalog(request(), runtime.venue);
               if (runtime.catalog.error) runtime.nextCatalog = Math.min(runtime.nextCatalog, monoNow() + CATALOG_RETRY_MS);
+            });
+          }
+          if (makerEngine.usedHlMain() && mono >= hlMainRuntime.nextCatalog && !busy.has('catalog:hl')) {
+            hlMainRuntime.nextCatalog = mono + CATALOG_MS;
+            background('catalog:hl', async () => {
+              await refreshHlMainCatalog(request());
+              if (hlMainRuntime.catalog.error) hlMainRuntime.nextCatalog = Math.min(hlMainRuntime.nextCatalog, monoNow() + CATALOG_RETRY_MS);
+              else { syncHlMainStream(); updateDepth(); }
             });
           }
           if (mono >= nextVar && !busy.has('var') && [...live.values()].some(runtime => runtime.markets.length)) {
@@ -6474,6 +7355,7 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
         await Promise.allSettled([
           liveTrader?.idle(),
           scalpTrader?.idle(),
+          makerEngine.waitLiveIdle(),
           orderBencher.idle(),
           'idle' in leadTester ? leadTester.idle() : Promise.resolve(),
           recording.close(),
@@ -6482,6 +7364,10 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
         ]);
         historyWorkers.clear();
         syncPrivateStreams();
+        hlMainRuntime.stream?.close(); hlMainRuntime.stream = null;
+        paraRuntime.stream?.close(); paraRuntime.stream = null;
+        for (const e of hlPrivateStreams.values()) e.stream.close();
+        hlPrivateStreams.clear();
         hlHub.close();
         closeAllSigners();
         closeCheckpointWorker();
@@ -6511,6 +7397,10 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
       closeCheckpointWorker();
       makerEngine.close();
       flushScalpTelemetry(true);
+      hlMainRuntime.stream?.close(); hlMainRuntime.stream = null;
+      paraRuntime.stream?.close(); paraRuntime.stream = null;
+      for (const e of hlPrivateStreams.values()) e.stream.close();
+      hlPrivateStreams.clear();
       syncStreams(); hlHub.close(); store.close();
     },
   };

@@ -315,7 +315,10 @@ const isRecord = (v: unknown): v is Record<string, unknown> =>
   v !== null && typeof v === 'object' && !Array.isArray(v);
 
 function coerceMarketSpec(spec: HlMainMarketInput): MarketSpec {
-  return spec as unknown as MarketSpec;
+  const validVenue: MarketSpec['venue'] = spec.venue === 'xyz' || spec.venue === 'lighter' || spec.venue === 'rh' || spec.venue === 'var'
+    ? spec.venue
+    : 'entropy';
+  return { ...spec, venue: validVenue };
 }
 
 function summarizeMarkouts(orders: readonly MakerOrderRecord[]): MakerMarkoutStats {
@@ -417,14 +420,22 @@ function loadPersistedLiveState(raw: unknown): PersistedMakerLiveState {
     && raw.nextClientId <= MAKER_CLIENT_ID_MAX + 1
     ? raw.nextClientId
     : MAKER_CLIENT_ID_MIN;
+  const isLiveManagedOrder = (o: unknown): o is LiveManagedOrder =>
+    isRecord(o) && isRecord(o.record) && typeof o.cloid === 'string' && typeof o.clientId === 'number';
+  const isMakerPosition = (p: unknown): p is MakerPosition =>
+    isRecord(p) && typeof p.id === 'string' && typeof p.pairKey === 'string' && typeof p.qty === 'number' && p.qty > 0;
+  const isMakerAdlIncident = (a: unknown): a is MakerAdlIncidentSummary =>
+    isRecord(a) && typeof a.id === 'string' && typeof a.pairKey === 'string';
+  const isSettledOwnOrder = (s: unknown): s is SettledOwnHlOrder =>
+    isRecord(s) && typeof s.cloid === 'string' && typeof s.coin === 'string';
   const orders = Array.isArray(raw.orders)
-    ? (raw.orders.filter(o => isRecord(o) && isRecord(o.record) && typeof o.cloid === 'string' && typeof o.clientId === 'number') as unknown as LiveManagedOrder[])
+    ? raw.orders.filter(isLiveManagedOrder)
     : [];
   const positions = Array.isArray(raw.positions)
-    ? (raw.positions.filter(p => isRecord(p) && typeof p.id === 'string' && typeof p.pairKey === 'string' && typeof p.qty === 'number' && p.qty > 0) as unknown as MakerPosition[])
+    ? raw.positions.filter(isMakerPosition)
     : [];
   const adlIncidents = Array.isArray(raw.adlIncidents)
-    ? (raw.adlIncidents.filter(a => isRecord(a) && typeof a.id === 'string' && typeof a.pairKey === 'string') as unknown as MakerAdlIncidentSummary[])
+    ? raw.adlIncidents.filter(isMakerAdlIncident)
     : [];
   const processedAdlTids = Array.isArray(raw.processedAdlTids)
     ? raw.processedAdlTids.filter((t): t is number => typeof t === 'number' && Number.isSafeInteger(t)).slice(-PROCESSED_ADL_TIDS_LIMIT)
@@ -433,7 +444,7 @@ function loadPersistedLiveState(raw: unknown): PersistedMakerLiveState {
     ? raw.processedCounterpartyAdlIds.filter((id): id is string => typeof id === 'string' && id.length > 0).slice(-PROCESSED_ADL_TIDS_LIMIT)
     : [];
   const settledOrders = Array.isArray(raw.settledOrders)
-    ? (raw.settledOrders.filter(s => isRecord(s) && typeof s.cloid === 'string' && typeof s.coin === 'string') as unknown as SettledOwnHlOrder[]).slice(-SETTLED_HL_ORDERS_LIMIT)
+    ? raw.settledOrders.filter(isSettledOwnOrder).slice(-SETTLED_HL_ORDERS_LIMIT)
     : [];
   const attentionByPair: Record<string, string> = {};
   if (isRecord(raw.attentionByPair)) {
@@ -480,11 +491,7 @@ export function createMakerEngine(options: MakerEngineOptions) {
 
   function getSlowMarkets(venue: CanonicalMakerSlowVenue): readonly MarketSpec[] {
     if (venue === 'hl') {
-      if (options.hlMain) return options.hlMain.getMarkets().map(coerceMarketSpec);
-      if ((LIVE_VENUES as readonly string[]).includes('hl')) {
-        return options.getVenueMarkets('hl' as unknown as LiveVenue);
-      }
-      return [];
+      return options.hlMain ? options.hlMain.getMarkets().map(coerceMarketSpec) : [];
     }
     return options.getVenueMarkets(venue);
   }
@@ -500,9 +507,6 @@ export function createMakerEngine(options: MakerEngineOptions) {
         const found = options.hlMain.getMarkets().find(m => m.symbol.toUpperCase() === upper);
         return found ? coerceMarketSpec(found) : undefined;
       }
-      if ((LIVE_VENUES as readonly string[]).includes('hl')) {
-        return options.getVenueMarket('hl' as unknown as LiveVenue, symbol);
-      }
       return undefined;
     }
     return options.getVenueMarket(venue, symbol);
@@ -510,33 +514,21 @@ export function createMakerEngine(options: MakerEngineOptions) {
 
   function getSlowStream(venue: CanonicalMakerSlowVenue): LiveStream | null {
     if (venue === 'hl') {
-      if (options.hlMain) return options.hlMain.getStream();
-      if ((LIVE_VENUES as readonly string[]).includes('hl')) {
-        return options.getStream('hl' as unknown as LiveVenue);
-      }
-      return null;
+      return options.hlMain ? options.hlMain.getStream() : null;
     }
     return options.getStream(venue);
   }
 
   function isSlowDepthSubscribed(venue: CanonicalMakerSlowVenue, marketId: number): boolean {
     if (venue === 'hl') {
-      if (options.hlMain) return options.hlMain.isDepthSubscribed(marketId);
-      if ((LIVE_VENUES as readonly string[]).includes('hl')) {
-        return options.isDepthSubscribed('hl' as unknown as LiveVenue, marketId);
-      }
-      return false;
+      return options.hlMain ? options.hlMain.isDepthSubscribed(marketId) : false;
     }
     return options.isDepthSubscribed(venue, marketId);
   }
 
   function isSlowDepthSlotFull(venue: CanonicalMakerSlowVenue): boolean {
     if (venue === 'hl') {
-      if (options.hlMain) return options.hlMain.isDepthSlotFull();
-      if ((LIVE_VENUES as readonly string[]).includes('hl')) {
-        return options.isDepthSlotFull('hl' as unknown as LiveVenue);
-      }
-      return false;
+      return options.hlMain ? options.hlMain.isDepthSlotFull() : false;
     }
     return options.isDepthSlotFull(venue);
   }
@@ -3920,7 +3912,6 @@ export function createMakerEngine(options: MakerEngineOptions) {
       const used = new Set<LiveVenue>();
       for (const t of activeDepthTargetsList()) {
         if (t.slowVenue === 'entropy' || t.slowVenue === 'xyz') used.add(t.slowVenue);
-        else if ((LIVE_VENUES as readonly string[]).includes('hl')) used.add('hl' as unknown as LiveVenue);
         used.add(t.hedgeVenue);
       }
       if (browsed) {

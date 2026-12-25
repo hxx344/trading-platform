@@ -15,7 +15,7 @@ import type { EntropyExecStatus } from './entropy-exec.ts';
 import { effectiveBookDepth, type DepthSnapshot } from './feeds.ts';
 import type { LighterPrivateStatus } from './lighter-private.ts';
 import { accountHashOf, effectiveEntropyKey, keyVenueOf, type EntropyKey, type LiveKeys, type LiveKeysStore } from './livekeys.ts';
-import { VENUE_NAMES, hyperliquidCoinOf, isHyperliquidVenue, parsePairKey, type LegInfo, type LiveVenue, type MarketSpec, type PairInfo, type Regime, type Sample } from './model.ts';
+import { VENUE_NAMES, checkOffHoursIsolatedLeverage, hyperliquidCoinOf, isHyperliquidVenue, parsePairKey, type LegInfo, type LiveVenue, type MarketSpec, type PairInfo, type Regime, type Sample } from './model.ts';
 import { cloidOf, ORDER_EXPIRY_MS, scrub, type OrderConfirmSource, type OrderOutcome, type OrderSubmitTransport, type ResolveOutcome, type VenueTrader } from './orders.ts';
 import { floorTo, hedgeBound, limitPrice, orderPlan, type OrderPlan } from './plan.ts';
 import { inspectL2SourceLag, quantizeBoundedPairQty, quantizePairQty } from './l2-arb.ts';
@@ -283,14 +283,18 @@ export interface LiveDeps {
   onOrderSent?: (info: { venue: LiveVenue; address: string; cloid: string; positionId: string; purpose: PendingOrder['purpose']; leg: LegInfo; assumedFeeBps: number; at: number }) => void;
   /** Entropy 实盘成交后触发一次延迟成本同步。 */
   onEntropyFill?: () => void;
-  /** 外部开仓阻塞检查（如对应场所标的正在下单测速或单边剥头皮占用，L039/L205）。 */
-  externalBlock?: (venue: LiveVenue, symbol: string) => { reason: string; attention: boolean } | null;
+  /** 外部开仓阻塞检查（如对应场所标的正在下单测速、单边剥头皮、M2 Maker 或保证金守卫占用；reduceOnly 平仓/减险可豁免守卫门禁 L084/L205）。 */
+  externalBlock?: (venue: LiveVenue, symbol: string, options?: { reduceOnly?: boolean }) => { reason: string; attention: boolean } | null;
   /** 配对是否处于连续净库存滚动模式（inventoryMode === 'rolling'）。 */
   isRollingPair?: (symbol: string) => boolean;
   /** 同一 Entropy 账户下其他实盘引擎（如单边剥头皮）在某合约上的预期净持仓（只记本引擎之外，防重复递归）。 */
   otherExpectedEntropy?: (symbol: string) => number;
   /** 同一 Entropy 账户下其他实盘引擎在 readAt 之后尚未被账户快照反映的已占保证金。 */
   otherCommittedEntropy?: (readAt: number) => number;
+  /** 同一场所账户下其他实盘引擎（如泛化 M2 Maker / 双 Maker）在某合约上的预期带符号净持仓（L205 跨引擎归属核对）。 */
+  otherExpectedPosition?: (venue: LiveVenue, symbol: string) => number;
+  /** 同一场所账户下其他实盘引擎在 readAt 之后尚未被账户快照反映的已占保证金（L205）。 */
+  otherCommittedMargin?: (venue: LiveVenue, readAt: number) => number;
   /** 配对是否开启 l2_band 短窗（5 秒）波幅刹车（决定行情推送时是否记录短历史）。 */
   wantsShortVolBrake?: (symbol: string) => boolean;
 }
@@ -1837,7 +1841,9 @@ export function createLiveTrader(deps: LiveDeps) {
     return total;
   }
   function expected(venue: LiveVenue, symbol: string): number {
-    return selfExpected(venue, symbol) + (venue === 'entropy' ? deps.otherExpectedEntropy?.(symbol) ?? 0 : 0);
+    return selfExpected(venue, symbol)
+      + (venue === 'entropy' ? deps.otherExpectedEntropy?.(symbol) ?? 0 : 0)
+      + (deps.otherExpectedPosition?.(venue, symbol) ?? 0);
   }
   const actual = (snapshot: AccountSnapshot, symbol: string) => snapshot.positions.filter(item => item.symbol === symbol).reduce((sum, item) => sum + item.size, 0);
 
@@ -3075,7 +3081,9 @@ export function createLiveTrader(deps: LiveDeps) {
     return used;
   }
   function committedSinceRead(venue: LiveVenue, readAt: number, draft?: LivePosition): number {
-    return selfCommittedSinceRead(venue, readAt, draft) + (venue === 'entropy' ? deps.otherCommittedEntropy?.(readAt) ?? 0 : 0);
+    return selfCommittedSinceRead(venue, readAt, draft)
+      + (venue === 'entropy' ? deps.otherCommittedEntropy?.(readAt) ?? 0 : 0)
+      + (deps.otherCommittedMargin?.(venue, readAt) ?? 0);
   }
 
   const isSeparateHlMode = (mode: string | null | undefined) => mode === 'default' || mode === 'disabled';
@@ -3222,8 +3230,24 @@ export function createLiveTrader(deps: LiveDeps) {
     if (open.some(position => position.symbol !== pair.key && (legs.has(`${position.a.venue}:${position.a.symbol}`) || legs.has(`${position.b.venue}:${position.b.symbol}`)))) return wait('有一条腿已被别的实盘持仓占用');
     for (const leg of [pair.a, pair.b]) {
       if (!isLiveVenue(leg.venue)) continue;
-      const blocked = deps.externalBlock?.(leg.venue, leg.symbol);
+      const blocked = deps.externalBlock?.(leg.venue, leg.symbol, { reduceOnly: false });
       if (blocked) return blocked.attention ? act(blocked.reason) : wait(blocked.reason);
+      if (leg.market.onlyIsolated) {
+        const snapPos = reads[leg.venue]?.snapshot.positions.find(p => p.symbol === positionSymbol(leg) || p.symbol === leg.symbol);
+        const effLev = snapPos?.leverage !== null && snapPos?.leverage !== undefined && Number.isFinite(snapPos.leverage) && snapPos.leverage > 0
+          ? Math.max(snapPos.leverage, execSettings.maxLeverage)
+          : execSettings.maxLeverage;
+        const isoCheck = checkOffHoursIsolatedLeverage({
+          onlyIsolated: true,
+          kind: pair.kind,
+          ts: now(),
+          leverage: effLev,
+          reduceOnly: false,
+        });
+        if (!isoCheck.allowed) {
+          return wait(`${VENUE_NAMES[leg.venue]} ${leg.symbol}：${isoCheck.reason ?? '休市逐仓杠杆超过安全上限'}`);
+        }
+      }
     }
     if (countOpenLimitSlots(open, pair.key, clipPolicy) >= settings.limits.maxOpen) return wait(`实盘持仓已到上限 ${settings.limits.maxOpen} 笔`);
     if (open.some(position => position.finishPending)) return act(FINISH_BLOCK);

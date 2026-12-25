@@ -521,6 +521,7 @@ export const READ_TOKEN_ROUTES: readonly { path: string | RegExp; scope: ReadSco
       'viewMode', 'window', 'execMode', 'varTier', 'paybackBasis', 'category', 'venue',
       'stability', 'minGap', 'maxPaybackDays', 'search', 'sort', 'page', 'pageSize',
       'notional', 'holdingHours', 'leverage', 'bufferPct', 'slippageBps',
+      'strategy', 'perpLeverage', 'spotUsdcBufferPct', 'stakedHypeAprPct', 'adlSplitMinUsd',
     ],
   },
   {
@@ -529,6 +530,7 @@ export const READ_TOKEN_ROUTES: readonly { path: string | RegExp; scope: ReadSco
     query: [
       'assetKey', 'longVenue', 'shortVenue', 'hours', 'execMode', 'varTier', 'paybackBasis',
       'notional', 'holdingHours', 'leverage', 'bufferPct', 'slippageBps',
+      'strategy', 'perpLeverage', 'spotUsdcBufferPct', 'stakedHypeAprPct', 'adlSplitMinUsd',
     ],
   },
   { path: '/api/funding-arb/backfill', scope: 'public', query: ['venue', 'filter', 'symbol', 'gapPage', 'page'] },

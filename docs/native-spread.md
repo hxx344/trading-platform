@@ -1,24 +1,22 @@
 # 合约价差原生跨所套利
 
-## DEX 自动资金费规则、整点防踩踏、首腿 Alo/Post-Only+IOC 与 ADL 极速只减（2026-12-25，R3 先行对齐，回滚版本 v0.385.0）
+## DEX 自动资金费规则、整点防踩踏、首腿 Alo/Post-Only+IOC 与 ADL 极速只减（2026-12-25，R3，回滚版本 v0.385.0）
 
-针对原生跨所套利此前「`automation.funding` 仅限 6 家 USDT CEX」、「整点结算后主动市价平仓易遇抢跑踩踏滑点」、「纯双 Taker 摩擦偏高缺少首腿被动挂单 + IOC 对冲」以及「单边逼空触发交易所 ADL 被动减仓时缺少对侧极速同步只减」四项能力缺口，在改代码前按 R3 规范明确以下变更契约：
+针对原生跨所套利此前「`automation.funding` 仅限 6 家 USDT CEX」、「整点结算后主动市价平仓易遇抢跑踩踏滑点」、「纯双 Taker 摩擦偏高缺少首腿被动挂单 + IOC 对冲」以及「单边逼空触发交易所 ADL 被动减仓时缺少对侧极速同步只减」四项能力缺口，实际落地做法与边界如下：
 
-- **用户可见行为**：
+- **用户可见行为与实际落地做法**：
   1. **策略 2B — 放开六大 DEX `automation.funding`、进场基差–费率回本期门禁、`:00..:04` 平仓防踩踏与多期负费率退出**：
-     - 放开 `hyperliquid`、`hl-xyz`、`lighter`、`rh-lighter`、`variational`、`aster` 六大 DEX 场所绑定 `automation.funding` 自动资金费规则（保留跨结算币种 `USDC`/`USDG`/`USDT` 提示与合约身份核验）。
-     - 新增 **进场基差 + 费率耦合准入（回本期门禁 `maxPaybackHours`）**：当逆向开仓基差加往返摩擦无法在 `maxPaybackHours` 的预期净资金费内回本时拒绝建仓；当正基差与正净费率共振时放行。
-     - 新增 **整点结算后 `[00m00s .. 04m00s] UTC` 主动市价/Taker 平仓冻结**：顺资费规则持仓在整点结算后 4 分钟窗口内暂停主动 Taker 平仓，规避结算后平仓踩踏损耗；**人工急停 `stop`、强平减险与 ADL 紧急 `reduceOnly` 单按 L084 铁律 100% 豁免该冻结窗口**。
-     - 新增 **连续多期（默认 `>= 2` 个连续采样/结算周期，可配置 `2..6`）负净费率反转退出 / 换腿信号**，避免单期瞬时费率毛刺误触发高摩擦平仓。
-  2. **策略 2B — 首腿 `Alo / Post-Only` + 对冲腿 `IOC` 执行模式**：
-     - 双腿委托与自动规则支持可选 `firstLegMaker`：首腿以被动挂单发单（Hyperliquid / `hl-xyz` 走 `tif: 'Alo'`，CEX 与 Aster 走 `Post-Only`），确认实际成交后按新增净成交差额毫秒级触发对冲腿 `IOC`（如 Lighter `0bp` IOC、Variational OLP RFQ 或 CEX IOC）。
-  3. **策略 5B — 双腿监控 ADL 被动减仓识别与对侧极速 `reduceOnly` IOC 同步减仓**：
-     - 新增 `src/native-spread/adl-guard.ts` 并接入双腿持仓监控：识别盈利空头腿发生非本执行器发起的交易所 **ADL / 系统被动减仓**（结合成交标记/系统减仓事件与重读持仓核实，排除本机在途任务），立即向对侧多头/现货腿按三档递进保护限价派发 `reduceOnly` IOC 同步削减多头敞口。
-  4. **前端表单与任务状态对齐**：`#/native-spread` 规则表单与任务卡同步支持 DEX 资金费条件、回本期门禁、多期负费率退出、`firstLegMaker` 选项及整点冻结 / ADL 同步只减状态提示，前后端参数校验严格一致。
-- **影响面与待改文件清单**：
-  - 后端：`src/native-spread/**`（含新建 `src/native-spread/adl-guard.ts`）、`src/legs/**`、`src/live/{hyperliquid,aster,lighter}.ts`（直接复用 `src/live/hyperliquid-signing.ts` 已有的 `'Alo'` 与 `cancelByCloidAction`，不改签名器与 `src/crossex/**`）。
-  - 前端：`web/src/native-spread/**`。
-  - 测试与登记：`test/native-spread-dex-funding-alo.test.ts`、`scripts/test.ts`。
+     - 放开 `hyperliquid`、`hl-xyz`、`lighter`、`rh-lighter`、`variational`、`aster` 六大 DEX 场所绑定 `automation.funding` 自动资金费规则（保留跨结算币种 `USDC`/`USDG`/`USDT` 核验与已核对 1:1 加密/股票/ETF 支持）。
+     - `src/native-spread/funding-guard.ts` 落地 `evaluateFundingPayback`（`maxPaybackHours` 回本期门禁，正基差与正净费率共振直接放行）、`evaluateSettlementCloseFreeze`（整点结算后 `[00m00s..04m00s] UTC` 主动市价/Taker 平仓防踩踏冻结，**按 L084 对人工急停 `stop`、强平减险、ADL 紧急 `reduceOnly` 与被动挂单 100% 豁免**）、`advanceNegativeFundingStreak`（`2..6` 期连续负净费率确认防单期毛刺）与 `detectFundingLegSwitch` 换腿信号。
+  2. **策略 2B — 首腿 `Alo / Post-Only`（`firstLegMaker`）+ 对冲腿 `IOC` 执行模式**：
+     - `src/live/hyperliquid.ts`（复用 `hyperliquid-signing.ts` 既有 `'Alo'` 与 `cancelByCloidAction`）、`src/live/aster.ts`（`GTX Post-Only`）、`src/legs/executor.ts` 与 `src/native-spread/{order-policy,execution,execution-price,rules}.ts` 支持 `firstLegMaker`；当做多腿不支持只挂单（如 Lighter / Variational）而做空腿支持时，`nativeMakerLeadIsShort` 自动路由空腿为被动首腿、多腿为 `0bp`/RFQ IOC 对冲腿。
+  3. **策略 5B — 双腿监控 ADL 被动减仓识别与对侧极速 `reduceOnly` IOC 同步只减**：
+     - 新增 `src/native-spread/adl-guard.ts`（`NATIVE_ADL_TIERS` `20/35/65 bp` 三档保护限价、`classifyExternalAdlEvent`、`planNativeAdlReduction`、`createNativeAdlGuard`）并接入 `executor-runtime.ts` 周期持仓巡检与鉴权路由 `POST /api/native-spread/adl/acknowledge`（独立表 `native_adl_incidents`，不改 `MIGRATIONS`）：排除本机在途任务与自编号（L205），重读两所实时持仓核实盈利空头腿被动减仓（L054）后，暂停同配对规则并立即向对侧多头派发三档 `reduceOnly: true` IOC。
+  4. **前端与降级兼容**：`web/src/native-spread/{NativeSpreadPage.tsx,native-spread-form.ts,native-spread-requests.ts,native-spread.css}` 同步落地表单、校验与状态展示；`records.ts` 降级信封剥离新增顶层键并将旧版读取置为 `review` fail-closed。
+- **影响面与实际改动文件**：
+  - 后端：`src/native-contracts.ts`、`src/legs/executor.ts`、`src/live/{hyperliquid,aster}.ts`、`src/native-spread/{adl-guard,funding-guard,rules,records,execution,execution-price,executor-runtime,order-policy,module-http}.ts`。
+  - 前端：`web/src/native-spread/{NativeSpreadPage.tsx,native-spread-form.ts,native-spread-requests.ts,native-spread.css}`。
+  - 测试与登记：`test/native-spread-dex-funding-alo.test.ts`、`test/live-{hyperliquid,aster}.test.ts`、`scripts/test.ts`。
 - **失败路径与有界恢复（L039/L054/L084/L091/L092/L095/L205/L207/L212/L228/L231）及回滚版本**：
   - **账户隔离、凭据核验与费率期次守卫（L205/L207/L231）**：严格保持执行器唯一写者、同 UID 锁、L205 在途开仓额度与规则仓位归属核对（核实无本机在途减仓任务后才判定外部 ADL）；Variational 会话与各所动态凭据在每次发单前重读核验吊销状态（L207）；资金费触发强制校验在线费率源时效与当前结算期（L231）。
   - **先落盘后发单、原号有界核查与防重复对冲（L039/L054/L091/L092/L095/L212）**：首腿 `Alo`/`Post-Only` 与对冲腿发送前在同一同步事务内落盘意图、`clientOrderId`/`cloid` 及已对冲进度（L095、L212）；明确的 Post-Only 触盘拒单按零成交安全恢复等待，但超时、查无、撤单回执或持仓变化绝不能单独证明未成交——撤单后必须按原号有界复查并在最后一次异步查询后重读账户现场（L039、L054、L091、L092），仅对已证实的新增净成交差额补发对冲腿 IOC；未核清严格转入待核/人工（`review`/`attention`）并保留合约锁，严禁盲目重发。

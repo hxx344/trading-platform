@@ -349,6 +349,7 @@ export function buildServiceModuleManifest(input: ModuleManifestInput): ServiceM
       assetModule(asset && {
         state: asset.state, ledger: asset.ledger, history: asset.history, dailyChanges: asset.dailyChanges,
         withdrawals: asset.withdrawals, cashFlows: asset.cashFlows, period: asset.period, positions: asset.positions, fills: asset.fills,
+        spotShield: asset.spotShield,
         editAsset: asset.editAsset, editFx: asset.editFx, saveWithdrawal: asset.saveWithdrawal, deleteWithdrawal: asset.deleteWithdrawal,
         saveCashFlow: asset.saveCashFlow, importSource: asset.importSource, sync: asset.sync, connect: asset.connect,
         disconnect: asset.disconnect, saveAsterAccount: asset.saveAsterAccount, deleteAsterAccount: asset.deleteAsterAccount,

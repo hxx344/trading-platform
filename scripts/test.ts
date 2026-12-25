@@ -15,8 +15,22 @@ const root = fileURLToPath(new URL('..', import.meta.url));
 const durationsFile = fileURLToPath(new URL('test-durations.json', import.meta.url));
 const orderedRunner = fileURLToPath(new URL('test-ordered.mjs', import.meta.url));
 export const UNIT_PATTERNS = ['test/*.test.ts', 'web/test/*.test.ts', 'web/test/*.test.mjs', 'test/perpetual/*.test.mjs', 'web/test/perpetual/*.test.mjs'] as const;
+export const NEUTRAL_ARB_STRATEGY_TESTS = [
+  'test/varlighter-rwa-isolated.test.ts',
+  'test/funding-arb-strategies.test.ts',
+  'test/native-spread-dex-funding-alo.test.ts',
+  'test/varlighter-m2-alo-shield.test.ts',
+  'test/varlighter-lighter-shards-double-maker.test.ts',
+  'test/asset-hyperlend-spot-shield.test.ts',
+  'test/analytics-external-arb-calibration.test.ts',
+] as const;
 const discovered = UNIT_PATTERNS.flatMap(pattern => globSync(pattern, { cwd: root }));
 const files = [...new Set(discovered.map(file => file.split(sep).join('/')))].sort();
+for (const requiredTest of NEUTRAL_ARB_STRATEGY_TESTS) {
+  if (!files.includes(requiredTest)) {
+    throw new Error(`scripts/test.ts 未发现策略必测套件：${requiredTest}`);
+  }
+}
 const executorModulesTest = 'test/executor-modules.test.ts';
 
 const stdoutGuardUrl = pathToFileURL(fileURLToPath(new URL('test-stdout-guard.mjs', import.meta.url))).href;

@@ -1,21 +1,21 @@
 # 跨所资金费套利监控（fundingArb）
 
-## 双边正费率、Var 0% RWA 专筛、91/9 期现合成腿与双 DEX 50/50 抗 ADL 分仓（2026-12-25，R3 先行对齐，回滚版本 v0.385.0）
+## 双边正费率、Var 0% RWA 专筛、91/9 期现合成腿与双 DEX 50/50 抗 ADL 分仓（2026-12-25，R3，回滚版本 v0.385.0）
 
-针对跨所资金费监控在「双头同收高确定性机会筛选」、「Variational RWA 零费率单边收息测算」、「外部 RWA 休市冻结假价差过滤」、「HyperCore 原生现货/质押期现腿覆盖」及「大额空单抗 ADL 分仓规划」五方面的升级，在实施前按 R3 规范明确以下变更契约：
+针对跨所资金费监控在「双头同收高确定性机会筛选」、「Variational RWA 零费率单边收息测算」、「外部 RWA 休市冻结假价差过滤」、「HyperCore 原生现货/质押期现腿覆盖」及「大额空单抗 ADL 分仓规划」五方面的升级，实际落地做法与边界如下：
 
-- **用户可见行为**：
+- **用户可见行为与实际落地做法**：
   1. **策略 2A — `dualPositive` 双边同收、`varZeroRwa` 专筛与外部 RWA 休市冻结过滤**：
-     - 新增 `dualPositive` 识别、一键专筛与高亮标记：筛选空腿正费率（多付空 `ann_short > 0`）且多腿负费率（空付多 `ann_long < 0`）的两头同时收息组合，按扣除往返摩擦后的净收益排序并拆列展示双边收息贡献。
-     - 新增 `varZeroRwa` 识别与一键专筛：针对 Variational RWA `0.0%` 费率（`|ann_long| <= 0.01%`）配对 `hl-xyz` / `entropy` / `lighter` 高正费率空腿，严格按纯资金费净收益减 RFQ/双边摩擦成本测算与排序，**绝不依赖或计入已归零的 Variational `loss_refund` 补贴**。
-     - 外部 RWA 休市冻结过滤：当任何外部 RWA 数据源携带休市字段（如 Ostium `is_market_open === false` / `marketOpen === false`）或标记休市冻结旧报价时，在摄取与配对层强制过滤或标记不可交易，严防休市冻结价与 24/7 `xyz` 盘拼出 `1,000+ bps` 虚假基差污染榜单与飞书告警。
+     - `src/funding-arb/strategies.ts` 与前端筛选栏落地 `strategy=dualPositive` 识别与高亮：筛选空腿正费率（`ann_short > 0`）且多腿负费率（`ann_long < 0`，排除合成现货腿）的两头同时收息组合，输出 `DualPositiveBreakdown` 并按扣除往返摩擦后的净收益排序。
+     - `strategy=varZeroRwa`：针对 Variational RWA `0.0%` 费率（`|ann_long| <= 0.01%`）配对 `hl-xyz` / `entropy` / `lighter` 正费率空腿（`>= +5%` APR），输出 `VarZeroRwaBreakdown`（`lossRefundSubsidyApr: 0`、`lossRefundSubsidyUsd: 0`），严格按纯资金费净收益减 RFQ 与双边摩擦测算，**绝不计入已归零的 Variational `loss_refund` 补贴**。
+     - 外部 RWA 休市冻结过滤：`src/vendor/perpetual-additional-exchanges.mjs`（`isExternalMarketOpen`、`parseOstiumLatestPrices`）与 `src/funding-arb/snapshot.ts`（`isExternalQuoteClosedOrFrozen`）双重拦截 `is_market_open === false` / `marketOpen === false` / `frozen === true` / `closed`（Ostium 缺省开关默认拒绝），严防休市冻结价与 24/7 `xyz` 盘拼出 `1,000+ bps` 虚假基差污染榜单与飞书告警。
   2. **策略 5A — `91/9 (10x)` 高效期现合成腿（`hl-spot` / `hl-staked`）与双 DEX 50/50 抗 ADL 分仓推荐**：
-     - 在 12 家永续场所外注入 `hl-spot`（HyperCore 现货多头腿，资金费率恒为 `0%`，覆盖 `HYPE`、`BTC`/`UBTC`、`ETH`/`UETH`、`SOL`/`USOL`、`PURR` 等现货标的并适配 HL Spot 盘口）与 `hl-staked`（`HYPE` 叠加节点质押年化收益，默认 `~2.25%` 可配置）合成多头腿。
-     - 期现组合资本占用分母采用 `capitalRequired = notional * (1 + 1 / perpLeverage + spotUsdcBufferPct)`（默认支持 `perpLeverage = 10` 即 `90.9%` 现货 + `9.1%` 永续保证金配比，叠加 `spotUsdcBufferPct` `Spot USDC` 热备盾缓冲；前端可调杠杆与热备比例，前后端校验口径严格一致）测算真实净资本年化（Net Capital APR）。
-     - 在组合分配与详情建议中，对单标的大额空头对冲（默认名义 `>= $50,000` 可配置，且 Hyperliquid 与 Lighter 均有可用流动性时）默认输出 **HL + Lighter 50/50 双所空单分仓抗 ADL 方案**（展示双所分仓配比与加权净年化）。
-- **影响面与待改文件清单**：
-  - 后端：`src/funding-arb/**`、`src/vendor/perpetual-additional-exchanges.mjs`（按需补充外部 RWA `is_market_open` 休市过滤）。
-  - 前端：`web/src/funding-arb/**`（遵守 [frontend.md](frontend.md) 无内联样式 CSP 与桌面 1280 / 手机 390 双视口约束）。
+     - 新增 `src/funding-arb/hl-spot.ts`：对已核实 1:1 现货白名单标的（`HYPE`、`UBTC->BTC`、`UETH->ETH`、`USOL->SOL`、`PURR`）有界拉取 HyperCore `spotMetaAndAssetCtxs` + `l2Book`，生成 `hl-spot`（`0%` 费率）与 `hl-staked`（`HYPE` 默认 `+2.25%` 质押收益，支持 `stakedHypeAprPct` 覆盖）合成多头腿（全链路强制仅允许作 `longVenue`，`FUNDING_ARB_CORE_VENUES` 保持 12 所回补统计不变）。
+     - `computeSpotPerpCapitalRequired` 采用 `capitalRequired = notional * (1 + 1 / perpLeverage + spotUsdcBufferPct / 100)`（默认 `10x` = `90.91%` `91/9` 配比 + `12%` `Spot USDC` 热备盾），前后端共享 `validateFundingArbStrategyForm` 校验，测算真实净资本年化。
+     - `buildDualDexAdlSplitPlan` / `detailView.adlSplitPlan` / `allocateFunding().adlSplits`：当单标的名义 `>= adlSplitMinUsd`（默认 `$50,000`）且 Hyperliquid（`hyperliquid` / `hl-xyz`）与 `lighter` 盘口、成交量、OI 及深度均达标时，输出 **HL + Lighter 50/50 双所空单分仓抗 ADL 方案** 与加权净年化。
+- **影响面与实际改动文件**：
+  - 后端：`src/funding-arb/{strategies,hl-spot,types,economics,snapshot,feed,http,portfolio-allocation,backfill,depth,liquidity}.ts`、`src/vendor/perpetual-additional-exchanges.mjs`、`src/read-token.ts`（只读查询白名单补充策略参数）。
+  - 前端：`web/src/funding-arb/{funding-arb-form.ts,FundingArbPage.tsx,FundingArbReturns.tsx,FundingArbPortfolio.tsx,funding-arb.css}`。
   - 测试与登记：`test/funding-arb-strategies.test.ts`、`scripts/test.ts`。
   - 边界：本模块保持只读监控、模拟测算与分配规划，不直接触发交易写操作，执行器仍是唯一写者。
 - **失败路径与有界恢复（L049/L089/L093/L208/L228/L230/L231/L232）及回滚版本**：

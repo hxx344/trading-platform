@@ -3,6 +3,7 @@
 export type OrderBenchVenue = 'entropy' | 'lighter' | 'rh';
 import type { CurveCoverage, EquityPoint } from './account-curves.ts';
 import type { AccountAsset, AccountFunding, AccountHistorySummary, AccountPnlPoint, AccountTrade, AccountVenue } from './accounts.ts';
+import type { LighterAccountTierStatus } from './lighter-tier.ts';
 import type { AdaptiveSnapshot, ArbConfig, ArbTelemetry } from './arb-adaptive.ts';
 import type { ArbConfigBounds, ArbHistoryPoint, ArbHistorySummary, ArbSparkPoint } from './arb-history.ts';
 import type { ArbGuardianView } from './margin-guardian.ts';
@@ -28,6 +29,7 @@ import type { RegimeStats } from './stats.ts';
 import type { AutoParams, ClosedTrade, Direction, GlobalParams, Position, SymbolParams } from './strategy.ts';
 import type {
   MakerAdaptiveSnapshot,
+  MakerCandidateM2Ext,
   MakerConfig,
   MakerFunnelStats,
   MakerHedgeSlipDist,
@@ -37,7 +39,9 @@ import type {
   MakerPairParams,
   MakerPosition,
   MakerTradeRecord,
+  MakerViewM2Ext,
 } from './maker-types.ts';
+import type { DoubleMakerConfig, DoubleMakerPersistedState } from './double-maker.ts';
 
 /**
  * symbols 与 confirmed 都按配对键「A场所:A代码|B场所:B代码」（乘数不是 1 时带「@乘数」）；combos 是自动配对的场所组合，
@@ -341,6 +345,10 @@ export interface VenueAccountView {
   equityCurve: EquityPoint[];
   equityCoverage?: CurveCoverage;
   pnlCurve: AccountPnlPoint[];
+  /** Lighter / RH 账户档位、litLease 租借状态与 LIT 现货付息缓冲只读摘要（第 95 节）。 */
+  lighterTier?: LighterAccountTierStatus | null;
+  /** Lighter / RH 同一 L1 钱包配置的 standard 子号分片数（1..4）。 */
+  lighterShardCount?: number | null;
 }
 
 export interface AccountsTotalsView {
@@ -1220,7 +1228,7 @@ export interface MakerEventView {
   message: string;
 }
 
-export interface MakerCandidateView {
+export interface MakerCandidateView extends MakerCandidateM2Ext {
   pairKey: string;
   symbol: string;
   hedgeVenue: 'lighter' | 'rh';
@@ -1270,7 +1278,7 @@ export interface MakerFeeModelView {
   lighterTakerFeeBps: number;
 }
 
-export interface MakerView {
+export interface MakerView extends MakerViewM2Ext {
   now: number;
   sessionId: string;
   mode: MakerMode;
@@ -1326,4 +1334,10 @@ export interface MakerTelemetryView {
   hedgeSlipDist: MakerHedgeSlipDist;
   orders: MakerOrderRecord[];
   trades: MakerTradeRecord[];
+}
+
+export interface DoubleMakerView {
+  now: number;
+  config: DoubleMakerConfig;
+  state: DoubleMakerPersistedState;
 }

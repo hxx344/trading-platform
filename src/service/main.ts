@@ -136,10 +136,9 @@ export async function wireService(
         funding: pair => fundingQuote ? fundingSignal(pair, fundingQuote, now()) : null,
         fundingSwitch: (pair, currentGapPct) => {
           if (!fundingQuote) return null;
-          const activeVenues = [...new Set<Venue>([
-            ...executor.accounts().map(a => a.venue),
-            ...(configuredExternalVenues?.() ?? []),
-          ])];
+          const activeVenues = hooks.boundVenues
+            ? [...hooks.boundVenues()]
+            : executor.accounts().map(a => a.venue);
           const openAnnPct = 'automation' in pair && pair.automation && typeof pair.automation === 'object'
             && 'funding' in (pair.automation as Record<string, unknown>)
             && (pair.automation as { funding?: { openAnnPct?: number } }).funding?.openAnnPct !== undefined

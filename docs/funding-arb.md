@@ -11,7 +11,7 @@
      - 外部 RWA 休市冻结过滤：`src/vendor/perpetual-additional-exchanges.mjs`（`isExternalMarketOpen`、`parseOstiumLatestPrices`）与 `src/funding-arb/snapshot.ts`（`isExternalQuoteClosedOrFrozen`）双重拦截 `is_market_open === false` / `marketOpen === false` / `frozen === true` / `closed`（Ostium 缺省开关默认拒绝），严防休市冻结价与 24/7 `xyz` 盘拼出 `1,000+ bps` 虚假基差污染榜单与飞书告警。
   2. **策略 5A — `91/9 (10x)` 高效期现合成腿（`hl-spot` / `hl-staked`）与双 DEX 50/50 抗 ADL 分仓推荐**：
      - 新增 `src/funding-arb/hl-spot.ts`：对已核实 1:1 现货白名单标的（`HYPE`、`UBTC->BTC`、`UETH->ETH`、`USOL->SOL`、`PURR`）有界拉取 HyperCore `spotMetaAndAssetCtxs` + `l2Book`，生成 `hl-spot`（`0%` 费率）与 `hl-staked`（`HYPE` 默认 `+2.25%` 质押收益，支持 `stakedHypeAprPct` 覆盖）合成多头腿（全链路强制仅允许作 `longVenue`，`FUNDING_ARB_CORE_VENUES` 保持 12 所回补统计不变）。
-     - `computeSpotPerpCapitalRequired` 采用 `capitalRequired = notional * (1 + 1 / perpLeverage + spotUsdcBufferPct / 100)`（默认 `10x` = `90.91%` `91/9` 配比 + `12%` `Spot USDC` 热备盾），前后端共享 `validateFundingArbStrategyForm` 校验，测算真实净资本年化。
+     - `computeSpotPerpCapitalRequired` 采用 `capitalRequired = notional * (1 + 1 / perpLeverage + spotUsdcBufferPct / 100)`（默认 `10x` = `90.91%` `91/9` 配比 + `12%` `Spot USDC` 热备盾；预算规划 `portfolio-allocation.ts` 同步采用 BigInt $S^3/S^3$ 精确缩放并在 `estimates=true` 下支持期现合成多腿），前后端共享 `validateFundingArbStrategyForm` 校验，测算真实净资本年化。
      - `buildDualDexAdlSplitPlan` / `detailView.adlSplitPlan` / `allocateFunding().adlSplits`：当单标的名义 `>= adlSplitMinUsd`（默认 `$50,000`）且 Hyperliquid（`hyperliquid` / `hl-xyz`）与 `lighter` 盘口、成交量、OI 及深度均达标时，输出 **HL + Lighter 50/50 双所空单分仓抗 ADL 方案** 与加权净年化。
 - **影响面与实际改动文件**：
   - 后端：`src/funding-arb/{strategies,hl-spot,types,economics,snapshot,feed,http,portfolio-allocation,backfill,depth,liquidity}.ts`、`src/vendor/perpetual-additional-exchanges.mjs`、`src/read-token.ts`（只读查询白名单补充策略参数）。

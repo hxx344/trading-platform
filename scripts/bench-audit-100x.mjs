@@ -209,7 +209,7 @@ function candleWindow(cold) {
 function funding(cold) {
   const rng = mulberry32(0x51a7d5);
   const assetCount = 6;
-  const venues = FUNDING_ARB_VENUE_IDS; // 12 venues -> 132 directed pairs per asset
+  const venues = FUNDING_ARB_VENUE_IDS.slice(0, 12); // 12 core perp venues (v0.345.1 baseline) -> 132 directed pairs per asset
   const gridLen = 673; // 7d of 15-minute buckets
   const refNow = Date.UTC(2026, 11, 20, 12, 0, 0);
   const refBucketAt = fundingArbBucketFloor(refNow);

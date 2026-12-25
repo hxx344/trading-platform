@@ -249,8 +249,9 @@ test('真实资金费 HTTP 参数解析、只读投影和机会摘要复用相�
     const out = await call(get, 'module_state', { module: 'funding_arb', view, ...costs, ...filters,
       minGap: 25, symbol: 'BTC', venue: 'okx', sort: 'netDesc' }, async () => ['public']);
     assert.ok(out.data, out.text);
-    assert.deepEqual(out.data.query, { ...costs, ...filters, page: 1, pageSize: view === 'state' ? 25 : 10,
-      minGapAnnPct: 25, search: 'BTC', sort: 'netDesc', venue: 'okx' });
+    assert.deepEqual(out.data.query, { ...costs, ...filters, strategy: 'all', perpLeverage: 10,
+      spotUsdcBufferPct: 12, stakedHypeAprPct: 2.25, adlSplitMinUsd: 50000, page: 1,
+      pageSize: view === 'state' ? 25 : 10, minGapAnnPct: 25, search: 'BTC', sort: 'netDesc', venue: 'okx' });
     assert.deepEqual(out.data.rows, []);
     assert.equal(out.data.monitorSource, 'idle');
     assert.equal(out.data.varSource, 'none');

@@ -26,9 +26,11 @@ export const NEUTRAL_ARB_STRATEGY_TESTS = [
 ] as const;
 const discovered = UNIT_PATTERNS.flatMap(pattern => globSync(pattern, { cwd: root }));
 const files = [...new Set(discovered.map(file => file.split(sep).join('/')))].sort();
-for (const requiredTest of NEUTRAL_ARB_STRATEGY_TESTS) {
-  if (!files.includes(requiredTest)) {
-    throw new Error(`scripts/test.ts 未发现策略必测套件：${requiredTest}`);
+if (existsSync(join(root, 'package.json'))) {
+  for (const requiredTest of NEUTRAL_ARB_STRATEGY_TESTS) {
+    if (!files.includes(requiredTest)) {
+      throw new Error(`scripts/test.ts 未发现策略必测套件：${requiredTest}`);
+    }
   }
 }
 const executorModulesTest = 'test/executor-modules.test.ts';

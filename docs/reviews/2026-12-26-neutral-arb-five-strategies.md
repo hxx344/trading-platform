@@ -40,7 +40,7 @@
   - 原生无头浏览器离线替身双视口 `1280×800` 与 `390×844`：8 套受影响 `web/browser/*.test.mjs` **44/44 全部通过**，五大策略新增面板 12 张双视口截图核验零横向溢出、零内联 `style=`、零 CSP 违规。
 - **未运行项及原因**：
   - 真实交易所私钥实盘下单、Variational 凭据桥、`probes/` 与真实外部归档 RPC 压测：按 `AGENTS.md` 安全与权限边界严格禁止在验收中使用，全部通过本地确定性替身与失败注入完成；
-  - 全量 `pnpm test` 与 Linux `systemd` 安装激活专项：按项目规则交由正式推送后的主线 `ci.yml` 执行；服务器升级部署由用户自行执行。
+  - 全量 `pnpm test` 与 Linux `systemd` 安装激活专项：由正式推送后的主线 `ci.yml` 执行。首次发布尝试 `v0.386.0`（`3a778710`，`ci.yml` `51825248308`）中 9 组 `platform-systemd`、5 组 `install`、5 片 `web-browser`、2 组 `watch` 与 `check` 全部一次通过，门禁在 `test (4)` / `test (5)` 正常截获 3 项非生产代码测试/基准夹具兼容断言（`scripts/test.ts` 在无 `package.json` 隔离沙箱下的必测存在校验、`test/mcp-bridge.test.ts` 新增 `funding_arb` 默认查询字段期望、`scripts/bench-audit-100x.mjs` 对齐 `v0.345.1` 12 永续场所 `792` 对离线基准口径）；按 `docs/release.md` 保留已推标签 `v0.386.0`，在 R1 测试夹具提交修复并验证后以 **`v0.386.1`** 正式发布。服务器升级部署由用户自行执行。
 - **回滚版本与步骤**：
   - 回滚目标版本：已核实有正式签名与完整安装附件的 **[v0.385.0](https://github.com/hxx344/trading-platform/releases/tag/v0.385.0)**（`19a45cbc43e189c3d7d105fa826f4aa213d904ec`）。
   - 数据库双向兼容性：本次 SQLite 仅采用 `CREATE TABLE IF NOT EXISTS native_adl_incidents`、隔离库 `analytics-external-arb.sqlite` 追加校准表及键值状态表新增键，**未递增任何 SQLite `user_version` 或破坏性 `MIGRATIONS` 版本号**，原生自动规则新增字段经降级信封回退为 `review` fail-closed，与 `v0.385.0` 保持前向与后向兼容。

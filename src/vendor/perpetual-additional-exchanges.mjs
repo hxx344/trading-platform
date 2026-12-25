@@ -18,6 +18,108 @@ const RH_PREIPO = new Set(['OPENAI', 'ANTHROPIC', 'SHEIN']);
 // and asset_type registry (robinhoodchain.lighter.xyz, 2026-09-19).
 const RH_EQUITIES = new Set(['AAPL', 'AMD', 'AMZN', 'ASML', 'COIN', 'CRCL', 'GOOGL', 'HOOD', 'INTC', 'META', 'MSFT', 'MSTR', 'MU', 'NBIS', 'NVDA', 'ORCL', 'SNDK', 'TSLA']);
 const RH_CRYPTO = new Set(['BTC', 'ETH', 'SOL', 'HYPE', 'XRP', 'ZEC', 'LIT', 'NEAR', 'SUI', 'VVV']);
+const OSTIUM_API = 'https://metadata-backend.ostium.io';
+const CLOSED_MARKET_STATUSES = new Set(['closed', 'frozen', 'halted', 'paused', 'inactive', 'offline']);
+
+/**
+ * 外部 RWA 数据源休市/冻结报价守卫（防 Ostium 等周末/节假日冻结旧价与 24/7 xyz 盘拼出 1,000+ bps 假价差）。
+ * - 任何携带 `is_market_open === false` / `marketOpen === false` / `isMarketOpen === false` / `frozen === true`
+ *   或休市状态的条目一律判定为不可交易（返回 false）；
+ * - 对 Ostium 数据源执行默认拒绝（必须显式携带 `is_market_open === true` / `marketOpen === true` 才放行）。
+ */
+export function isExternalMarketOpen(item, exchangeId = '') {
+  if (!item || typeof item !== 'object') return false;
+  if (
+    item.is_market_open === false
+    || item.marketOpen === false
+    || item.isMarketOpen === false
+    || item.market_open === false
+    || item.frozen === true
+    || item.quoteFrozen === true
+    || item.isFrozen === true
+  ) {
+    return false;
+  }
+  for (const rawStatus of [item.marketStatus, item.market_status, item.trading_status, item.tradingStatus]) {
+    if (typeof rawStatus === 'string' && CLOSED_MARKET_STATUSES.has(rawStatus.trim().toLowerCase())) {
+      return false;
+    }
+  }
+  if (exchangeId === 'ostium') {
+    return item.is_market_open === true
+      || item.marketOpen === true
+      || item.isMarketOpen === true
+      || item.market_open === true;
+  }
+  return true;
+}
+
+/**
+ * 解析并过滤 Ostium `/PricePublish/latest-prices`（或等价 WS 帧），强制剔除 `is_market_open !== true` 的休市冻结报价。
+ */
+export function parseOstiumLatestPrices(payload, markets = [], receivedAt = Date.now()) {
+  const rows = Array.isArray(payload)
+    ? payload
+    : Array.isArray(payload?.prices)
+      ? payload.prices
+      : Array.isArray(payload?.data)
+        ? payload.data
+        : [];
+  if (!rows.length) return [];
+  const bySymbol = new Map();
+  for (const market of markets) {
+    if (market?.exchange === 'ostium' && typeof market.symbol === 'string') {
+      bySymbol.set(market.symbol.toUpperCase(), market);
+    }
+  }
+  const out = [];
+  for (const item of rows) {
+    if (!isExternalMarketOpen(item, 'ostium')) continue;
+    const fromSym = typeof item.from === 'string' ? item.from.trim().toUpperCase() : '';
+    const toSym = typeof item.to === 'string' ? item.to.trim().toUpperCase() : 'USD';
+    const rawSym = typeof item.symbol === 'string'
+      ? item.symbol.trim().toUpperCase()
+      : (fromSym ? `${fromSym}${toSym}` : '');
+    if (!rawSym) continue;
+    const bid = price(item.bid ?? item.best_bid_price);
+    const ask = price(item.ask ?? item.best_ask_price);
+    const mid = price(item.mid ?? item.mark_price) ?? (bid !== null && ask !== null && ask >= bid ? (bid + ask) / 2 : null);
+    if (bid !== null && ask !== null && ask < bid) continue;
+    if (bid === null && ask === null && mid === null) continue;
+    const ticker = fromSym || rawSym.replace(/USD$/, '');
+    const share = verifiedEquityTicker('hl-xyz', `xyz:${ticker}`) === ticker
+      || verifiedEquityTicker('lighter', ticker) === ticker
+      || RH_EQUITIES.has(ticker);
+    const market = bySymbol.get(rawSym) ?? {
+      id: `ostium:${rawSym}`,
+      exchange: 'ostium',
+      symbol: rawSym,
+      base: share ? `EQUITY:${ticker}` : `OSTIUM:${ticker}:CONTRACT`,
+      displayBase: ticker,
+      quoteCurrency: 'USDC',
+      collateralCurrency: 'USDC',
+      multiplier: 1,
+      assetClass: share ? 'equity' : 'other',
+      identitySource: share ? 'ostium:verified-equity' : 'ostium:unverified',
+      contractUnit: share ? '每股' : 'Ostium 独立合约规格',
+      comparable: share,
+    };
+    const sourceTime = timestamp(item.timestampMs ?? item.timestamp ?? item.updated_at) ?? receivedAt;
+    const fields = { is_market_open: true };
+    if (bid !== null) fields.bid = bid;
+    if (ask !== null) fields.ask = ask;
+    if (mid !== null) fields.mark = mid;
+    if (present(item.fundingRate ?? item.current_funding_rate)) {
+      const r = finite(item.fundingRate ?? item.current_funding_rate);
+      if (r !== null) {
+        fields.fundingRate = r;
+        fields.fundingIntervalHours = finite(item.fundingIntervalHours) ?? 1;
+      }
+    }
+    out.push(quote(market, receivedAt, sourceTime, fields));
+  }
+  return out;
+}
 const present = value => value !== undefined;
 const finite = value => (typeof value === 'number' || (typeof value === 'string' && value.trim() !== '')) && Number.isFinite(Number(value)) ? Number(value) : null;
 const price = value => { const number = finite(value); return number !== null && number > 0 ? number : null; };
@@ -92,6 +194,28 @@ export async function discoverAdditionalMarkets(exchangeId, { fetchImpl = fetch,
       return { id: `entropy:${symbol}`, exchange: 'entropy', symbol, ...identity, assetClass, identitySource, quoteCurrency: 'USDC', collateralCurrency: 'USDC', multiplier: 1, fundingIntervalHours: 1, dex: 'io', takerFeeRate, takerFeeAt: takerFeeRate === null ? null : now, takerFeeSource: takerFeeRate === null ? null : 'entropy-standard' };
     });
   }
+  if (exchangeId === 'ostium') {
+    const data = await request(`${OSTIUM_API}/PricePublish/latest-prices`, {}, fetchImpl, signal);
+    const openQuotes = parseOstiumLatestPrices(data, [], now);
+    return openQuotes.map(q => ({
+      id: q.id,
+      exchange: 'ostium',
+      symbol: q.symbol,
+      base: q.base,
+      displayBase: q.displayBase,
+      quoteCurrency: q.quoteCurrency,
+      collateralCurrency: q.collateralCurrency,
+      multiplier: q.multiplier,
+      assetClass: q.assetClass,
+      identitySource: q.identitySource,
+      fundingIntervalHours: 1,
+      contractUnit: q.contractUnit,
+      comparable: q.comparable,
+      takerFeeRate: 0.0005,
+      takerFeeAt: now,
+      takerFeeSource: 'ostium-standard',
+    }));
+  }
   throw new Error(`不支持的合约平台: ${exchangeId}`);
 }
 
@@ -126,9 +250,13 @@ export function parseAdditionalMessage(exchangeId, payload, markets, receivedAt 
     context.marketIndex = new Map(); context.marketIdIndex = new Map();
     for (const market of markets) if (market.exchange === exchangeId) { context.marketIndex.set(market.symbol, market); if (market.marketId !== undefined) context.marketIdIndex.set(market.marketId, market); }
   }
+  if (exchangeId === 'ostium') {
+    return parseOstiumLatestPrices(payload, markets, receivedAt);
+  }
   if (exchangeId === 'rh-lighter') {
     const match = /^ticker:(\d+)$/.exec(payload.channel ?? '');
     if (match && payload.ticker && ['subscribed/ticker', 'update/ticker'].includes(payload.type)) {
+      if (!isExternalMarketOpen(payload.ticker, exchangeId)) return [];
       const market = context.marketIdIndex.get(Number(match[1]));
       if (!market || payload.ticker.s !== market.symbol) return [];
       const sourceTime = timestamp(payload.ticker.last_updated_at ?? payload.last_updated_at ?? payload.timestamp);
@@ -146,6 +274,7 @@ export function parseAdditionalMessage(exchangeId, payload, markets, receivedAt 
     const out = [];
     for (let i = 0; i < stats.length; i++) {
       const item = stats[i];
+      if (!isExternalMarketOpen(item, exchangeId)) continue;
       const market = context.marketIdIndex.get(item?.market_id);
       if (!market || market.symbol !== item?.symbol) continue;
       const fields = {};
@@ -184,6 +313,7 @@ export function parseAdditionalMessage(exchangeId, payload, markets, receivedAt 
       return [quote(market, receivedAt, sourceTime, { bid: side(levels[0]), ask: side(levels[1]), bidSize: sideSize(levels[0]), askSize: sideSize(levels[1]) })];
     }
     if (payload.channel === 'activeAssetCtx' && data.ctx) {
+      if (!isExternalMarketOpen(data.ctx, exchangeId)) return [];
       const fields = {};
       if (present(data.ctx.markPx)) fields.mark = price(data.ctx.markPx);
       if (market.base.startsWith('EQUITY:') && present(data.ctx.oraclePx)) fields.equityIndex = price(data.ctx.oraclePx);

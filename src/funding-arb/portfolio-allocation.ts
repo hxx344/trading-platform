@@ -1,6 +1,17 @@
 import { VENUE_SETTLE_ASSET } from '../contracts.ts';
 import { units } from '../decimal.ts';
-import type { FundingArbEconomicsParams, FundingArbOpportunityRow, FundingArbVenueId } from './types.ts';
+import {
+  FUNDING_ARB_STRATEGY_DEFAULTS,
+  buildDualDexAdlSplitPlan,
+  isSyntheticSpotVenue,
+  venueDisplayName,
+  type FundingArbAdlSplitLegInput,
+  type FundingArbAdlSplitPlan,
+  type FundingArbEconomicsParams,
+  type FundingArbOpportunityRow,
+  type FundingArbStrategyParams,
+  type FundingArbVenueId,
+} from './types.ts';
 import { fresh } from './portfolio.ts';
 
 export interface FundingBudget {
@@ -21,16 +32,27 @@ export interface FundingAllocation {
 }
 
 export function settlementOf(venue: FundingArbVenueId) {
-  if (venue === 'entropy') return 'USDC';
+  if (venue === 'entropy' || venue === 'hl-xyz' || venue === 'ostium' || venue === 'hl-spot' || venue === 'hl-staked') {
+    return 'USDC';
+  }
   if (venue === 'kraken') return 'USD';
   return VENUE_SETTLE_ASSET[venue];
 }
 
-function slots(account: FundingBudget, params: FundingArbEconomicsParams, max: number) {
+function slots(account: FundingBudget, params: FundingArbEconomicsParams & Partial<FundingArbStrategyParams>, max: number) {
   try {
     const budget = units(account.budget.trim()), limit = units(account.notionalLimit.trim());
     const size = units(String(params.notional)), leverage = units(String(params.leverage)), buffer = units(String(params.bufferPct));
     if (budget <= 0n || limit <= 0n || size <= 0n || leverage <= 0n || buffer < 0n) return 0;
+    if (isSyntheticSpotVenue(account.venue)) {
+      const perpLev = units(String(params.perpLeverage ?? FUNDING_ARB_STRATEGY_DEFAULTS.perpLeverage));
+      const spotBuf = units(String(params.spotUsdcBufferPct ?? FUNDING_ARB_STRATEGY_DEFAULTS.spotUsdcBufferPct));
+      if (perpLev <= 0n || spotBuf < 0n) return 0;
+      // 期现总资本占用 = size * (1 + 1/perpLev + spotBuf/100)
+      const denom = size * (perpLev * (units('100') + spotBuf) + units('100') * units('1')) / (perpLev * 100n);
+      if (denom <= 0n) return 0;
+      return Math.min(max, Number(budget / denom), Number(limit / size));
+    }
     const byCapital = budget * leverage * 100n / (size * (units('100') + buffer));
     return Math.min(max, Number(byCapital), Number(limit / size));
   } catch { return 0; }
@@ -38,10 +60,112 @@ function slots(account: FundingBudget, params: FundingArbEconomicsParams, max: n
 
 type Plan = { used: number[]; income: number; allocations: FundingAllocation[] };
 
+export function buildPortfolioAdlSplits(
+  rows: readonly FundingArbOpportunityRow[],
+  params: FundingArbEconomicsParams & Partial<FundingArbStrategyParams>,
+  now: number,
+): FundingArbAdlSplitPlan[] {
+  const minUsd = params.adlSplitMinUsd ?? FUNDING_ARB_STRATEGY_DEFAULTS.adlSplitMinUsd;
+  if (!Number.isFinite(params.notional) || params.notional < minUsd) return [];
+
+  const byAssetAndLong = new Map<string, {
+    assetKey: string;
+    symbol: string;
+    execMode: 'taker' | 'maker';
+    longLeg: FundingArbAdlSplitLegInput;
+    hlRow: FundingArbOpportunityRow | null;
+    ltRow: FundingArbOpportunityRow | null;
+  }>();
+
+  const extractShortLegInput = (r: FundingArbOpportunityRow): FundingArbAdlSplitLegInput => ({
+    venue: r.shortVenue,
+    venueName: venueDisplayName(r.shortVenue),
+    contractSymbol: r.shortSymbol,
+    annualized: r.shortAnn,
+    marketStatus: r.shortMarketStatus,
+    scaled: r.shortScaled,
+    bid: r.shortBid,
+    ask: r.shortAsk,
+    spreadBps: r.cost.shortSpreadBps,
+    takerFeeBps: r.cost.shortFeeBps !== null ? r.cost.shortFeeBps : null,
+    volume24hUsd: r.liquidity?.shortVolume24hUsd ?? null,
+    openInterestUsd: r.liquidity?.shortOpenInterestUsd ?? null,
+    depthInsufficient: r.economics?.depthStatus === 'insufficient',
+  });
+
+  for (const r of rows) {
+    if (r.anyClosed || r.longScaled || r.shortScaled) continue;
+    if (!fresh(r.longBidAskAt, now, 60_000) || !fresh(r.shortBidAskAt, now, 60_000)) continue;
+    const isHlShort = r.shortVenue === 'hyperliquid' || r.shortVenue === 'hl-xyz';
+    const isLtShort = r.shortVenue === 'lighter';
+    if (!isHlShort && !isLtShort) continue;
+    if (r.longVenue === 'hyperliquid' || r.longVenue === 'hl-xyz' || r.longVenue === 'lighter') continue;
+
+    const groupKey = `${r.assetKey}\0${r.longVenue}`;
+    let grp = byAssetAndLong.get(groupKey);
+    if (!grp) {
+      grp = {
+        assetKey: r.assetKey,
+        symbol: r.symbol,
+        execMode: r.cost.execMode,
+        longLeg: {
+          venue: r.longVenue,
+          venueName: venueDisplayName(r.longVenue),
+          contractSymbol: r.longSymbol,
+          annualized: r.longAnn,
+          marketStatus: r.longMarketStatus,
+          scaled: r.longScaled,
+          bid: r.longBid,
+          ask: r.longAsk,
+          spreadBps: r.cost.longSpreadBps,
+          takerFeeBps: r.cost.longFeeBps !== null ? r.cost.longFeeBps : null,
+          volume24hUsd: r.liquidity?.longVolume24hUsd ?? null,
+          openInterestUsd: r.liquidity?.longOpenInterestUsd ?? null,
+        },
+        hlRow: null,
+        ltRow: null,
+      };
+      byAssetAndLong.set(groupKey, grp);
+    }
+    if (isHlShort && (!grp.hlRow || r.netAnn > grp.hlRow.netAnn)) grp.hlRow = r;
+    if (isLtShort && (!grp.ltRow || r.netAnn > grp.ltRow.netAnn)) grp.ltRow = r;
+  }
+
+  const bestPerAsset = new Map<string, FundingArbAdlSplitPlan>();
+  for (const grp of byAssetAndLong.values()) {
+    if (!grp.hlRow || !grp.ltRow) continue;
+    const plan = buildDualDexAdlSplitPlan({
+      assetKey: grp.assetKey,
+      symbol: grp.symbol,
+      notional: params.notional,
+      holdingHours: params.holdingHours,
+      execMode: grp.execMode,
+      slippageBps: params.slippageBps,
+      perpLeverage: params.perpLeverage,
+      spotUsdcBufferPct: params.spotUsdcBufferPct,
+      adlSplitMinUsd: minUsd,
+      longLeg: grp.longLeg,
+      hlShortLeg: extractShortLegInput(grp.hlRow),
+      lighterShortLeg: extractShortLegInput(grp.ltRow),
+    });
+    if (!plan) continue;
+    const prev = bestPerAsset.get(grp.assetKey);
+    const curScore = plan.weightedNetCapitalApr ?? plan.weightedNetAprAfterCost ?? plan.weightedNetAnn;
+    const prevScore = prev ? (prev.weightedNetCapitalApr ?? prev.weightedNetAprAfterCost ?? prev.weightedNetAnn) : -Infinity;
+    if (!prev || curScore > prevScore) {
+      bestPerAsset.set(grp.assetKey, plan);
+    }
+  }
+
+  return [...bestPerAsset.values()].sort(
+    (a, b) => (b.weightedNetUsd ?? -Infinity) - (a.weightedNetUsd ?? -Infinity) || b.weightedNetAnn - a.weightedNetAnn,
+  );
+}
+
 /** One lot per asset, fixed at the scanner's tested size. A continuous solver would change
  * the probed market depth. Merge equivalent capacity states, bounding work on large scans. */
 export function allocateFunding(rows: readonly FundingArbOpportunityRow[], accounts: readonly FundingBudget[],
-  params: FundingArbEconomicsParams, maxPairs: number, estimates: boolean, now: number) {
+  params: FundingArbEconomicsParams & Partial<FundingArbStrategyParams>, maxPairs: number, estimates: boolean, now: number) {
   const max = Number.isInteger(maxPairs) && maxPairs >= 1 && maxPairs <= 20 ? maxPairs : 0;
   const limits = accounts.map(a => slots(a, params, max));
   const candidates = new Map<string, Map<string, FundingAllocation>>();
@@ -95,5 +219,6 @@ export function allocateFunding(rows: readonly FundingArbOpportunityRow[], accou
     if (next.size > 256) truncated = true;
     states = [...next.values()].sort((a, b) => b.income - a.income).slice(0, 256);
   }
-  return { ...states[0], truncated, eligibleAssets: groups.length, limits };
+  const adlSplits = buildPortfolioAdlSplits(rows, params, now);
+  return { ...states[0]!, truncated, eligibleAssets: groups.length, limits, adlSplits };
 }

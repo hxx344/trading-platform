@@ -4,6 +4,7 @@
 import { anySignal } from '../any-signal.mjs';
 import { untilAborted } from '../until-aborted.ts';
 import { PERPETUAL_MARKET_METRICS_STALE_MS, type PerpetualMarketMetric, type PerpetualMarketMetricsReport } from '../vendor/perpetual-market-metrics.ts';
+import { isSyntheticSpotVenue } from './strategies.ts';
 import { legIdentity } from './tracking.ts';
 import type { FundingArbPairLiquidity, FundingArbVenueLeg as Leg } from './types.ts';
 
@@ -40,9 +41,11 @@ export function createArbLiquidity(source: () => LiquidityReader | null | undefi
   let lastRequestAt = 0;
   let rev = 0;
 
-  /** Variational 用目录自带的数字，其他场所读指标缓存。合约换代或过期时留空。 */
+  /** Variational 与 HyperCore 现货合成腿用自带的数字，其他场所读指标缓存。合约换代或过期时留空。 */
   function leg(l: Leg): { volume24hUsd: number | null; openInterestUsd: number | null } {
-    if (l.venue === 'variational') return { volume24hUsd: l.volume24hUsd, openInterestUsd: l.openInterestUsd };
+    if (l.venue === 'variational' || isSyntheticSpotVenue(l.venue)) {
+      return { volume24hUsd: l.volume24hUsd, openInterestUsd: l.openInterestUsd };
+    }
     const hit = cache.get(keyOf(l));
     if (!hit || hit.identity !== legIdentity(l)) return { volume24hUsd: null, openInterestUsd: null };
     // 按指标自己的观测时刻判断时效，读取时刻不能把旧读数续成新的；同时拒绝未来超前时间。
@@ -110,7 +113,7 @@ export function createArbLiquidity(source: () => LiquidityReader | null | undefi
     const groups = new Map<string, Leg[]>();
     for (const l of legs) {
       if (seen.size >= LIQUIDITY_MAX_LEGS) break;
-      if (l.venue === 'variational' || !l.monitorBase || l.historyIdentity === null || l.marketStatus !== 'open') continue;
+      if (l.venue === 'variational' || isSyntheticSpotVenue(l.venue) || !l.monitorBase || l.historyIdentity === null || l.marketStatus !== 'open') continue;
       const k = keyOf(l);
       if (seen.has(k)) continue;
       seen.add(k);

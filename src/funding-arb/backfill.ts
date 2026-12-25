@@ -4,7 +4,8 @@ import {
 } from '../vendor/perpetual-funding-history.ts';
 import { matchesSettledLeg, missingSettlementTail } from './settled.ts';
 import {
-  FUNDING_ARB_VENUES, isFundingArbVenueId, SHORT_REASONS, VENUE_META_MAP, type FundingArbBackfill, type FundingArbBackfillVenue,
+  FUNDING_ARB_CORE_VENUES, SHORT_REASONS, VENUE_META_MAP, isCoreFundingArbVenueId,
+  type FundingArbBackfill, type FundingArbBackfillVenue,
   type FundingArbMarketSnapshot, type FundingArbVenueId, type FundingArbVenueLeg,
 } from './types.ts';
 
@@ -131,7 +132,7 @@ function venueProgress(id: FundingArbVenueId, tasks: FundingArchiveProgress[], s
 
 // 各所实测速度已含共享并发预算的等待。取可估子集的最长耗时，不能借用其他所的速度。
 function totalProgress(venues: FundingArbBackfillVenue[], source: PerpetualFundingProgress | null | undefined, stale: boolean) {
-  const total = emptyRow(FUNDING_ARB_VENUES[0].id);
+  const total = emptyRow(FUNDING_ARB_CORE_VENUES[0]!.id);
   for (const row of venues) {
     for (const key of ['market', 'queued', 'scanned', 'covered30d', 'scannedWithout30d', 'failed', 'unsupported',
       'active', 'waiting', 'unavailable', 'archived', 'limited', 'gaps', 'records', 'recheck',
@@ -158,14 +159,15 @@ export function fundingBackfill(
   now: number,
   snapshotObservedAt?: number,
 ): FundingArbBackfill {
-  const tasks = new Map(FUNDING_ARB_VENUES.map(v => [v.id, [] as FundingArchiveProgress[]]));
-  const legacy = new Map(FUNDING_ARB_VENUES.map(v => [v.id, new Map<string, FundingArbVenueLeg>()]));
+  const tasks = new Map(FUNDING_ARB_CORE_VENUES.map(v => [v.id, [] as FundingArchiveProgress[]]));
+  const legacy = new Map(FUNDING_ARB_CORE_VENUES.map(v => [v.id, new Map<string, FundingArbVenueLeg>()]));
   if (source?.archive) {
-    for (const task of source.archive.values()) if (isFundingArbVenueId(task.exchange)) tasks.get(task.exchange)!.push(task);
+    for (const task of source.archive.values()) if (isCoreFundingArbVenueId(task.exchange)) tasks.get(task.exchange)!.push(task);
   }
-  // Variational 等不在永续目录中的不支持场所仍应单列。归档接入后绝不从报价推断支持合约数。
+  // Variational 等不在永续目录中的不支持场所仍应单列；合成期现腿（hl-spot / hl-staked）与外部扩展腿不纳入 12 所结算归档分母。
   for (const legs of snapshot.byAsset.values()) {
     for (const leg of legs) {
+      if (!isCoreFundingArbVenueId(leg.venue)) continue;
       if (!source?.archive || !VENUE_META_MAP.get(leg.venue)?.settledSupported) {
         legacy.get(leg.venue)!.set(`${leg.venue}:${leg.contractSymbol}`, leg);
       }
@@ -173,7 +175,7 @@ export function fundingBackfill(
   }
   const observedAt = snapshotObservedAt ?? snapshot.capturedAt;
   const stale = now - observedAt > 90_000 || observedAt > now + 5_000;
-  const venues = FUNDING_ARB_VENUES.map(({ id, settledSupported }) => {
+  const venues = FUNDING_ARB_CORE_VENUES.map(({ id, settledSupported }) => {
     const rows = tasks.get(id)!, legs = legacy.get(id)!;
     if (!settledSupported || !source) {
       const row = emptyRow(id);
@@ -188,8 +190,8 @@ export function fundingBackfill(
     return venueProgress(id, rows, source, now, stale);
   });
   const total = totalProgress(venues, source, stale);
-  const expected = FUNDING_ARB_VENUES.filter(v => v.settledSupported && source?.catalogs?.has(v.id));
-  const missing = expected.filter(v => !source!.catalogs!.get(v.id)).map(v => v.id);
+  const expected = FUNDING_ARB_CORE_VENUES.filter(v => v.settledSupported && source?.catalogs?.has(v.id));
+  const missing: FundingArbVenueId[] = expected.filter(v => !source!.catalogs!.get(v.id)).map(v => v.id);
   if (missing.length) {
     for (const row of [total, ...venues.filter(v => missing.includes(v.id))]) {
       row.status = 'unavailable';

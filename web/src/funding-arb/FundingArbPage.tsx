@@ -26,6 +26,7 @@ import type {
   FundingArbStabilityFilter,
   FundingArbStateQuery,
   FundingArbStateView,
+  FundingArbStrategyFilter,
   FundingArbVarTier,
   FundingArbVenueId,
   FundingArbWindow,
@@ -67,6 +68,8 @@ import {
   fundingArbDetailHash,
   fundingArbNativeHref,
   fundingArbXTick,
+  isCoreFundingArbVenueId,
+  isSyntheticSpotVenue,
   loadFundingArbPrefs,
   parseFundingArbNumberFilter,
   parseWatchlistDraft,
@@ -74,8 +77,11 @@ import {
   scenarioValues,
   stabilityGradeLabel,
   stabilityGradeTone,
+  STRATEGY_FILTER_OPTIONS,
+  strategyScenarioValues,
   venueLabel,
   watchlistStatusLabel,
+  type FundingArbAdlSplitPlan,
   type FundingArbPlotRow,
   type WatchlistFormDraft,
 } from './funding-arb-form.ts';
@@ -214,7 +220,7 @@ function WatchlistEditor({
             value={draft.shortVenue}
             onChange={e => onChange({ ...draft, shortVenue: e.target.value as FundingArbVenueId })}
           >
-            {FUNDING_ARB_VENUES.map(v => <option key={v.id} value={v.id}>{v.name}</option>)}
+            {FUNDING_ARB_VENUES.filter(v => !isSyntheticSpotVenue(v.id)).map(v => <option key={v.id} value={v.id}>{v.name}</option>)}
           </select>
         </div>
         <div className="funding-arb-form-item">
@@ -290,6 +296,72 @@ function WatchlistEditor({
   );
 }
 
+function StrategyBadges({ row }: { row: FundingArbOpportunityRow }) {
+  return (
+    <>
+      {row.dualPositive ? <span className="funding-arb-badge ok">双边同收</span> : null}
+      {row.varZeroRwa ? <span className="funding-arb-badge accent">Var 0% RWA</span> : null}
+      {row.spotPerp ? (
+        <span className="funding-arb-badge info">
+          {row.longVenue === 'hl-staked' ? 'HL 质押期现' : 'HL 91/9 期现'}
+        </span>
+      ) : null}
+    </>
+  );
+}
+
+function StrategySummaryLine({ row }: { row: FundingArbOpportunityRow }) {
+  if (row.dualPositive && row.dualPositiveMetrics) {
+    const m = row.dualPositiveMetrics;
+    return (
+      <span className="funding-arb-cell-sub funding-arb-pos">
+        双收：多 {fmtAnnPct(m.longReceiveAnn)} + 空 {fmtAnnPct(m.shortReceiveAnn)} · 扣费净年化 {fmtAnnPct(m.netAprAfterFriction)}
+      </span>
+    );
+  }
+  if (row.varZeroRwa && row.varZeroRwaMetrics) {
+    const m = row.varZeroRwaMetrics;
+    return (
+      <span className="funding-arb-cell-sub">
+        纯资费扣费 {fmtAnnPct(m.netAprAfterFriction)} · RFQ {fmtBps(m.rfqSpreadBps)} · 0 补贴
+      </span>
+    );
+  }
+  if (row.spotPerp && row.spotPerpMetrics) {
+    const m = row.spotPerpMetrics;
+    return (
+      <span className="funding-arb-cell-sub funding-arb-pos">
+        {m.perpLeverage}x 空腿 ({m.spotSharePct.toFixed(1)}% 现 + {m.spotUsdcBufferPct}% 盾) · 净资本 APR {fmtAnnPct(m.netCapitalApr)}
+      </span>
+    );
+  }
+  return null;
+}
+
+function AdlSplitBanner({ plan }: { plan: FundingArbAdlSplitPlan }) {
+  return (
+    <div className="funding-arb-adl-banner" role="region" aria-label="双所空单抗 ADL 分仓方案">
+      <div className="funding-arb-watch-top">
+        <strong>
+          策略 5A · HL + Lighter 50/50 双所空单抗 ADL 分仓方案（名义 ${plan.totalNotionalUsd.toLocaleString('en-US')} ≥ ${plan.thresholdUsd.toLocaleString('en-US')}）
+        </strong>
+        <span>
+          加权毛净年化 <strong className="funding-arb-pos">{fmtAnnPct(plan.weightedNetAnn)}</strong>
+          {' · '}扣费加权净年化 <strong className="funding-arb-pos">{fmtAnnPct(plan.weightedNetCapitalApr ?? plan.weightedNetAprAfterCost)}</strong>
+          {plan.weightedNetCapitalApr !== null ? ' (91/9 净资本口径)' : ''}
+        </span>
+      </div>
+      <div className="funding-arb-subtitle">
+        多 <strong>{plan.longVenueName}</strong> 100% (${plan.totalNotionalUsd.toLocaleString('en-US')}, {fmtAnnPct(plan.longAnn)})
+        {' ↔ '}空 <strong>{plan.hlLeg.venueName}</strong> {plan.hlLeg.weightPct}% (${plan.hlLeg.notionalUsd.toLocaleString('en-US')}, {fmtAnnPct(plan.hlLeg.shortAnn)})
+        {' + '}空 <strong>{plan.lighterLeg.venueName}</strong> {plan.lighterLeg.weightPct}% (${plan.lighterLeg.notionalUsd.toLocaleString('en-US')}, {fmtAnnPct(plan.lighterLeg.shortAnn)})
+        {plan.weightedRoundTripBps !== null ? ` · 综合往返摩擦 ${fmtBps(plan.weightedRoundTripBps)}` : ''}
+        {plan.weightedNetUsd !== null ? ` · 预计持有期净额 ${dollars(plan.weightedNetUsd)}` : ''}
+      </div>
+    </div>
+  );
+}
+
 /** 两腿 24h 成交量与持仓量。只有当页前列、自选与详情会读取，其余行留空。 */
 function LiquidityLine({ row }: { row: FundingArbOpportunityRow }) {
   const l = row.liquidity;
@@ -352,6 +424,7 @@ function WatchlistCard({
             多 <strong>{venueLabel(record.longVenue)}</strong> / 空 <strong>{venueLabel(record.shortVenue)}</strong>
           </span>
           <span className={`funding-arb-badge ${statusTone}`}>{watchlistStatusLabel(status)}</span>
+          {opp ? <StrategyBadges row={opp} /> : null}
           {opp?.stability?.directionFlipped ? (
             <span className="funding-arb-badge err">方向已反转</span>
           ) : null}
@@ -489,6 +562,7 @@ function FundingArbDetailViewPanel({
   );
   const initialQuery = initialLegs?.assetKey === assetKey ? initialLegs.query : null;
   const [scenario, setScenario] = useState(() => scenarioValues(initialQuery ?? DEFAULT_FUNDING_ARB_QUERY));
+  const [strategyScenario, setStrategyScenario] = useState(() => strategyScenarioValues(initialQuery ?? DEFAULT_FUNDING_ARB_QUERY));
   const hover = useMemo(createHoverStore, []);
   const [hours, setHours] = useState<FundingArbHours>(initialQuery ? FUNDING_ARB_WINDOW_RULES[initialQuery.window].hours : 72);
   const [execMode, setExecMode] = useState<FundingArbExecMode>(initialQuery?.execMode ?? 'taker');
@@ -512,6 +586,7 @@ function FundingArbDetailViewPanel({
 
   const detailPath = useMemo(() => buildFundingArbDetailPath({
     ...scenario,
+    ...strategyScenario,
     assetKey,
     longVenue,
     shortVenue,
@@ -519,7 +594,7 @@ function FundingArbDetailViewPanel({
     execMode,
     varTier,
     paybackBasis,
-  }), [assetKey, longVenue, shortVenue, hours, execMode, varTier, paybackBasis, scenario]);
+  }), [assetKey, longVenue, shortVenue, hours, execMode, varTier, paybackBasis, scenario, strategyScenario]);
 
   const detailRes = useLiveResource<FundingArbDetailView>(detailPath, {
     intervalMs: FUNDING_ARB_DETAIL_POLL_MS,
@@ -549,19 +624,20 @@ function FundingArbDetailViewPanel({
   const nativeHref = hasNativeSpread ? fundingArbNativeHref(pair) : null;
 
   const swapLegs = useCallback(() => {
-    if (!activeLong || !activeShort) return;
+    if (!activeLong || !activeShort || isSyntheticSpotVenue(activeLong)) return;
     setLongVenue(activeShort);
     setShortVenue(activeLong);
   }, [activeLong, activeShort]);
 
   const pickLeg = useCallback((side: 'long' | 'short', venue: FundingArbVenueId) => {
+    if (side === 'short' && isSyntheticSpotVenue(venue)) return;
     if (side === 'long') {
-      if (venue === activeShort && activeLong) {
+      if (venue === activeShort && activeLong && !isSyntheticSpotVenue(activeLong)) {
         setLongVenue(venue);
         setShortVenue(activeLong);
       } else {
         setLongVenue(venue);
-        if (activeShort) setShortVenue(activeShort);
+        if (activeShort && activeShort !== venue) setShortVenue(activeShort);
       }
     } else {
       if (venue === activeLong && activeShort) {
@@ -569,7 +645,7 @@ function FundingArbDetailViewPanel({
         setLongVenue(activeShort);
       } else {
         setShortVenue(venue);
-        if (activeLong) setLongVenue(activeLong);
+        if (activeLong && activeLong !== venue) setLongVenue(activeLong);
       }
     }
   }, [activeLong, activeShort]);
@@ -704,7 +780,7 @@ function FundingArbDetailViewPanel({
           <button
             type="button"
             className="funding-arb-mini-btn"
-            disabled={!activeLong || !activeShort}
+            disabled={!activeLong || !activeShort || isSyntheticSpotVenue(activeLong)}
             onClick={swapLegs}
             title="互换做多与做空方向"
           >
@@ -719,7 +795,7 @@ function FundingArbDetailViewPanel({
               value={activeShort ?? ''}
               onChange={e => pickLeg('short', e.target.value as FundingArbVenueId)}
             >
-              {detail.legs.map(leg => (
+              {detail.legs.filter(leg => !isSyntheticSpotVenue(leg.venue)).map(leg => (
                 <option key={leg.venue} value={leg.venue}>
                   {leg.venueName} ({fmtAnnPct(leg.annualized)})
                 </option>
@@ -754,7 +830,15 @@ function FundingArbDetailViewPanel({
           </div>
         </div>
 
-        <ScenarioControls value={scenario} apply={setScenario} />
+        <ScenarioControls
+          value={scenario}
+          strategyValue={strategyScenario}
+          showSpotControls={Boolean(pair?.spotPerp)}
+          apply={next => {
+            setScenario(scenarioValues(next));
+            setStrategyScenario(strategyScenarioValues(next));
+          }}
+        />
         {pair ? (
           <div className="panel-body">
             <div className="funding-arb-kpi-grid">
@@ -806,6 +890,8 @@ function FundingArbDetailViewPanel({
                 </span>
               </div>
             </div>
+
+            {detail.adlSplitPlan ? <AdlSplitBanner plan={detail.adlSplitPlan} /> : null}
 
             {detail.betterLeg ? (
               <div className="funding-arb-better-banner">
@@ -1037,13 +1123,15 @@ function FundingArbDetailViewPanel({
                           >
                             {isLong ? '当前做多' : '设为做多'}
                           </button>
-                          <button
-                            type="button"
-                            className={`funding-arb-mini-btn${isShort ? ' accent' : ''}`}
-                            onClick={() => pickLeg('short', leg.venue)}
-                          >
-                            {isShort ? '当前做空' : '设为做空'}
-                          </button>
+                          {!isSyntheticSpotVenue(leg.venue) ? (
+                            <button
+                              type="button"
+                              className={`funding-arb-mini-btn${isShort ? ' accent' : ''}`}
+                              onClick={() => pickLeg('short', leg.venue)}
+                            >
+                              {isShort ? '当前做空' : '设为做空'}
+                            </button>
+                          ) : null}
                         </div>
                       </td>
                     </tr>
@@ -1084,6 +1172,7 @@ const FundingArbOpportunityTableRow = memo(function FundingArbOpportunityTableRo
             <span className="funding-arb-badge">
               {row.category === 'equity' ? '股票' : '加密'}
             </span>
+            <StrategyBadges row={row} />
             {row.anyClosed ? <span className="funding-arb-badge warn">休市</span> : null}
             {(row.longScaled || row.shortScaled) ? <span className="funding-arb-badge warn">倍率</span> : null}
           </div>
@@ -1104,6 +1193,7 @@ const FundingArbOpportunityTableRow = memo(function FundingArbOpportunityTableRo
           <span className="funding-arb-cell-sub">
             多 {fmtCountdown(row.longNextFundingAt, now)} · 空 {fmtCountdown(row.shortNextFundingAt, now)}
           </span>
+          <StrategySummaryLine row={row} />
           <LiquidityLine row={row} />
         </div>
       </td>
@@ -1425,7 +1515,14 @@ export function FundingArbPage({ assetKey, hasNativeSpread, onExpired }: Props) 
     setSection('watch');
     setWlDraft(existing ? draftFromWatchlistRecord(existing) : draftFromOpportunity(row));
   }, []);
-  const onlineVenues = useMemo(() => (data ? data.venues.filter(v => v.ok).length : 0), [data]);
+  const onlineVenues = useMemo(
+    () => (data ? data.venues.filter(v => v.ok && isCoreFundingArbVenueId(v.id)).length : 0),
+    [data],
+  );
+  const extraOnlineVenues = useMemo(
+    () => (data ? data.venues.filter(v => v.ok && !isCoreFundingArbVenueId(v.id)).length : 0),
+    [data],
+  );
   const stale = !data || stateRes.status === 'offline' || !!stateRes.error || !data.capturedAt || now - data.capturedAt > 90_000 || data.capturedAt > now + 5_000;
   const best = useMemo(() => {
     if (!data) return undefined;
@@ -1471,7 +1568,7 @@ export function FundingArbPage({ assetKey, hasNativeSpread, onExpired }: Props) 
               onClick={() => setShowHealth(prev => !prev)}
             >
               <span className="funding-arb-dot" aria-hidden="true" />
-              12 所健康：{onlineVenues}/12 在线
+              12 所健康：{onlineVenues}/12 在线{extraOnlineVenues > 0 ? ` · +${extraOnlineVenues} 扩展/期现` : ''}
             </button>
           </div>
           <p className="funding-arb-subtitle">
@@ -1665,7 +1762,28 @@ export function FundingArbPage({ assetKey, hasNativeSpread, onExpired }: Props) 
           </span>
         </div>
 
-        <ScenarioControls key={JSON.stringify(scenarioValues(query))} value={query} apply={updateQuery} />
+        <ScenarioControls
+          key={JSON.stringify([scenarioValues(query), strategyScenarioValues(query)])}
+          value={query}
+          strategyValue={query}
+          showSpotControls={(query.strategy ?? 'all') === 'spotPerp'}
+          apply={updateQuery}
+        />
+        <div className="funding-arb-strategy-bar">
+          <span className="funding-arb-field">策略专筛</span>
+          <div className="funding-arb-seg" role="group" aria-label="策略专筛">
+            {STRATEGY_FILTER_OPTIONS.map(opt => (
+              <button
+                key={opt.id}
+                type="button"
+                aria-pressed={(query.strategy ?? 'all') === opt.id}
+                onClick={() => updateQuery({ strategy: opt.id as FundingArbStrategyFilter })}
+              >
+                {opt.label}
+              </button>
+            ))}
+          </div>
+        </div>
         <button type="button" className="funding-arb-filter-toggle" aria-expanded={showFilters} onClick={() => setShowFilters(!showFilters)}>
           {showFilters ? '收起筛选' : '筛选与排序'} · {query.window} · {query.viewMode === 'bestPerAsset' ? '每币最优' : '所有组合'} · {data.totalFiltered} 条
         </button>

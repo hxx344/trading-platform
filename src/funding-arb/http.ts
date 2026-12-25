@@ -9,6 +9,7 @@ import type { FundingArbDetailOptions, FundingArbFeed } from './feed.ts';
 import type { SaveWatchlistPairInput } from './store.ts';
 import {
   DEFAULT_FUNDING_ARB_QUERY,
+  FUNDING_ARB_STRATEGY_DEFAULTS,
   SHORT_REASONS, type BackfillFilter, type BackfillQuery, type BackfillRetry,
   isFundingArbCategory,
   isFundingArbExecMode,
@@ -16,17 +17,21 @@ import {
   isFundingArbPaybackBasis,
   isFundingArbSortKey,
   isFundingArbStabilityFilter,
+  isFundingArbStrategyFilter,
   isFundingArbVarTier,
   isFundingArbVenueId,
   isFundingArbViewMode,
   isFundingArbWindow,
+  isSyntheticSpotVenue,
   parseAssetKey,
   round2,
+  validateStrategyNumberParam,
   type FundingArbDetailView,
   type FundingArbHours,
   type FundingArbRefreshResult,
   type FundingArbStateQuery,
   type FundingArbStateView,
+  type FundingArbStrategyParams,
   type FundingArbVenueId,
 } from './types.ts';
 
@@ -99,6 +104,22 @@ function parseOptionalNumberParam(raw: string | null, min: number, max: number, 
   return round2(n);
 }
 
+function parseStrategyParams(params: URLSearchParams): FundingArbStrategyParams {
+  const readKey = (key: keyof FundingArbStrategyParams): number => {
+    const raw = params.get(key);
+    if (raw === null || raw.trim() === '') return FUNDING_ARB_STRATEGY_DEFAULTS[key];
+    const res = validateStrategyNumberParam(raw, key);
+    if (!res.ok) throw new ContractError(400, 'invalid_input', res.error);
+    return res.value;
+  };
+  return {
+    perpLeverage: readKey('perpLeverage'),
+    spotUsdcBufferPct: readKey('spotUsdcBufferPct'),
+    stakedHypeAprPct: readKey('stakedHypeAprPct'),
+    adlSplitMinUsd: readKey('adlSplitMinUsd'),
+  };
+}
+
 function parseEconomics(params: URLSearchParams) {
   const field = (key: 'notional' | 'holdingHours' | 'leverage' | 'bufferPct' | 'slippageBps', lo: number, hi: number) =>
     parseOptionalNumberParam(params.get(key), lo, hi, key) ?? DEFAULT_FUNDING_ARB_QUERY[key];
@@ -137,6 +158,11 @@ function parseStateQuery(params: URLSearchParams): FundingArbStateQuery {
   if (venueRaw !== 'all' && !isFundingArbVenueId(venueRaw)) {
     throw new ContractError(400, 'invalid_input', 'venue 参数无效');
   }
+  const strategy = params.get('strategy') ?? FUNDING_ARB_STRATEGY_DEFAULTS.strategy;
+  if (!isFundingArbStrategyFilter(strategy)) {
+    throw new ContractError(400, 'invalid_input', 'strategy 仅支持 all、dualPositive、varZeroRwa 或 spotPerp');
+  }
+  const strategyParams = parseStrategyParams(params);
   const stability = params.get('stability') ?? DEFAULT_FUNDING_ARB_QUERY.stability;
   if (!isFundingArbStabilityFilter(stability)) {
     throw new ContractError(400, 'invalid_input', 'stability 仅支持 all、high、medium_plus 或 sufficient');
@@ -171,6 +197,8 @@ function parseStateQuery(params: URLSearchParams): FundingArbStateQuery {
 
   return {
     ...parseEconomics(params),
+    ...strategyParams,
+    strategy,
     viewMode,
     window,
     execMode,
@@ -209,6 +237,9 @@ function parseSaveWatchlistBody(raw: unknown): SaveWatchlistPairInput {
   }
   if (body.longVenue === body.shortVenue) {
     throw new ContractError(400, 'invalid_input', '做多场所与做空场所不能相同');
+  }
+  if (isSyntheticSpotVenue(body.shortVenue)) {
+    throw new ContractError(400, 'invalid_input', '现货或节点质押合成腿（hl-spot / hl-staked）仅支持作为做多腿');
   }
   let note: string | undefined;
   if (body.note !== undefined) {
@@ -364,6 +395,9 @@ export function fundingArbHttp(views: FundingArbViews | undefined): ModuleHttp {
           }
           if (rawShort) {
             if (!isFundingArbVenueId(rawShort)) return { status: 400, body: { code: 'invalid_input', message: 'shortVenue 无效' } };
+            if (isSyntheticSpotVenue(rawShort)) {
+              return { status: 400, body: { code: 'invalid_input', message: '现货或节点质押合成腿仅支持作为做多腿' } };
+            }
             shortVenue = rawShort;
           }
           if (longVenue && shortVenue && longVenue === shortVenue) {
@@ -388,6 +422,7 @@ export function fundingArbHttp(views: FundingArbViews | undefined): ModuleHttp {
           const isToken = request.access === 'read-token';
           const view = await views.detail(parsedKey.assetKey, {
             ...parseEconomics(params),
+            ...parseStrategyParams(params),
             longVenue,
             shortVenue,
             hours,

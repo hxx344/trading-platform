@@ -1,6 +1,7 @@
 // 跨所资金费套利监控（fundingArb）12 所实时行情快照标准化（docs/funding-arb.md 第 3 节）。
 // 复用 monitor.perpetual.liveQuotes（11 所）、varDirectory.allDetails（Variational 完整三档报价）
 // 以及未开行情监控时的 4 所公开 REST 回退（src/var-screener/external-funding.ts）。
+import { verifiedEquityTicker } from '../vendor/perpetual-equities.mjs';
 import { resolveTakerFee } from '../vendor/perpetual-fees.ts';
 import type { PerpetualQuote } from '../vendor/perpetual-types.ts';
 import type { VarListingDetail } from '../var-screener/feed.ts';
@@ -15,12 +16,19 @@ import {
 } from '../var-screener/external-funding.ts';
 import type { VarScreenerView } from '../var-screener/model.ts';
 import {
+  DEFAULT_STAKED_HYPE_APR_PCT,
+  buildSyntheticHlSpotLegs,
+  type HlSpotQuoteInput,
+} from './hl-spot.ts';
+import {
   FUNDING_ARB_MAX_FUTURE_SKEW_MS,
   FUNDING_ARB_VAR_QUOTE_STALE_MS,
   FUNDING_ARB_VAR_SNAPSHOT_STALE_MS,
   FUNDING_ARB_VENUES,
+  isExternalQuoteClosedOrFrozen,
   isFundingArbTimestampFresh,
   isFundingArbVenueId,
+  isSyntheticSpotVenue,
   parseAssetKey,
   round2,
   type FundingArbCategory,
@@ -89,6 +97,14 @@ export interface FundingArbRawPerpetualQuote {
   assetClass?: string | null;
   comparable?: boolean | null;
   delisting?: boolean | null;
+  is_market_open?: boolean | null;
+  marketOpen?: boolean | null;
+  isMarketOpen?: boolean | null;
+  market_open?: boolean | null;
+  marketStatus?: string | null;
+  tradingStatus?: string | null;
+  frozen?: boolean | null;
+  quoteFrozen?: boolean | null;
   fundingRate: number | null;
   fundingIntervalHours: number | null;
   nextFundingAt?: number | null;
@@ -107,6 +123,19 @@ export interface FundingArbRawPerpetualQuote {
 function normalizeMonitorQuoteKey(quote: FundingArbRawPerpetualQuote): { assetKey: string; category: FundingArbCategory; symbol: string } | null {
   if (quote.base.startsWith('EQUITY:')) {
     const sym = quote.base.slice('EQUITY:'.length).trim().toUpperCase();
+    return sym ? { assetKey: `equity:${sym}`, category: 'equity', symbol: sym } : null;
+  }
+  if (quote.exchange === 'hl-xyz') {
+    const coin = quote.symbol.startsWith('xyz:') ? quote.symbol : `xyz:${quote.base.replace(/^xyz:/i, '').trim().toUpperCase()}`;
+    const eq = verifiedEquityTicker('hl-xyz', coin);
+    if (eq) return { assetKey: `equity:${eq}`, category: 'equity', symbol: eq };
+    if (quote.assetClass === 'equity') {
+      const sym = quote.base.replace(/^xyz:/i, '').trim().toUpperCase();
+      return sym ? { assetKey: `equity:${sym}`, category: 'equity', symbol: sym } : null;
+    }
+  }
+  if (quote.exchange === 'ostium' && quote.assetClass === 'equity') {
+    const sym = quote.base.replace(/USD$/i, '').trim().toUpperCase();
     return sym ? { assetKey: `equity:${sym}`, category: 'equity', symbol: sym } : null;
   }
   if ((!quote.assetClass || quote.assetClass === 'crypto') && !quote.base.includes(':')) {
@@ -147,6 +176,10 @@ export interface BuildSnapshotInput {
   fallbackExternal?: ExternalFundingSnapshot | null;
   varDirectory?: { fetchedAt: number; rows: readonly VarListingDetail[] } | null;
   varScreenerView?: VarScreenerView | null;
+  /** 策略 5A：HyperCore 原生现货报价列表（生成 hl-spot 与 hl-staked 合成期现多头腿）。 */
+  hlSpotQuotes?: readonly HlSpotQuoteInput[] | null;
+  /** 策略 5A：HYPE 节点质押叠加年化百分比（默认 2.25%，即 2.25）。 */
+  stakedHypeAprPct?: number;
 }
 
 export function buildFundingArbSnapshot(input: BuildSnapshotInput): FundingArbMarketSnapshot {
@@ -162,13 +195,19 @@ export function buildFundingArbSnapshot(input: BuildSnapshotInput): FundingArbMa
   if (input.monitorRunning) {
     monitorSource = 'monitor';
     for (const quote of input.monitorQuotes) {
-      if (!isFundingArbVenueId(quote.exchange) || quote.exchange === 'variational') continue;
+      const normalizedExchange = quote.exchange === 'hyperliquid' && quote.symbol.startsWith('xyz:')
+        ? 'hl-xyz'
+        : quote.exchange;
+      if (!isFundingArbVenueId(normalizedExchange) || normalizedExchange === 'variational' || isSyntheticSpotVenue(normalizedExchange)) continue;
       if (quote.comparable === false || quote.delisting === true) continue;
+      // 策略 2A：外部 RWA 数据源（如 Ostium）携带 is_market_open === false / marketOpen === false 或休市冻结标记时强制剔除，严防 1,000+ bps 假价差污染
+      if (isExternalQuoteClosedOrFrozen({ ...quote, exchange: normalizedExchange })) continue;
       if (!isTimestampFresh(quote.fundingAt, now, EXTERNAL_FUNDING_STALE_MS)) continue;
       if (quote.fundingRate === null || quote.fundingIntervalHours === null) continue;
       const annualized = annualizeFunding(quote.fundingRate, quote.fundingIntervalHours);
       if (annualized === null) continue;
-      const parsed = normalizeMonitorQuoteKey(quote);
+      const quoteForKey = normalizedExchange === quote.exchange ? quote : { ...quote, exchange: normalizedExchange };
+      const parsed = normalizeMonitorQuoteKey(quoteForKey);
       if (!parsed) continue;
 
       const bookFresh = isTimestampFresh(quote.bidAskAt, now, EXTERNAL_BOOK_STALE_MS);
@@ -178,8 +217,16 @@ export function buildFundingArbSnapshot(input: BuildSnapshotInput): FundingArbMa
       const spreadBps = validBook ? computeBookSpreadBps(bid, ask) : null;
       const markFresh = isTimestampFresh(quote.markAt ?? quote.receivedAt, now, EXTERNAL_FUNDING_STALE_MS);
       const mark = markFresh ? positiveNum(quote.mark) : null;
-      const fee = resolveTakerFee(quote as PerpetualQuote, EMPTY_FEE_OVERRIDES, now);
-      const takerFeeBps = fee.percent !== null ? round2(fee.percent * 100) : null;
+      const fee = resolveTakerFee(quoteForKey as PerpetualQuote, EMPTY_FEE_OVERRIDES, now);
+      const hasExtensionDirectFee = (normalizedExchange === 'hl-xyz' || normalizedExchange === 'ostium')
+        && typeof quote.takerFeeRate === 'number'
+        && Number.isFinite(quote.takerFeeRate)
+        && quote.takerFeeRate >= 0
+        && quote.takerFeeRate <= 0.1
+        && isTimestampFresh(quote.takerFeeAt ?? quote.fundingAt, now, 15 * 60_000);
+      const takerFeeBps = fee.percent !== null
+        ? round2(fee.percent * 100)
+        : (hasExtensionDirectFee ? round2(quote.takerFeeRate! * 10_000) : null);
       const nextFundingAt = typeof quote.nextFundingAt === 'number' && Number.isFinite(quote.nextFundingAt) && quote.nextFundingAt > 0
         ? Math.round(quote.nextFundingAt)
         : null;
@@ -188,9 +235,9 @@ export function buildFundingArbSnapshot(input: BuildSnapshotInput): FundingArbMa
         assetKey: parsed.assetKey,
         symbol: parsed.symbol,
         category: parsed.category,
-        venue: quote.exchange,
+        venue: normalizedExchange,
         contractSymbol: quote.symbol,
-        quoteCurrency: quote.quoteCurrency || 'USDT',
+        quoteCurrency: quote.quoteCurrency || (normalizedExchange === 'hl-xyz' || normalizedExchange === 'ostium' ? 'USDC' : 'USDT'),
         monitorBase: quote.base,
         historyIdentity: quote.historyIdentity,
         listedAt: quote.listedAt,
@@ -213,20 +260,20 @@ export function buildFundingArbSnapshot(input: BuildSnapshotInput): FundingArbMa
         marketStatus: 'open',
         volume24hUsd: null,
         openInterestUsd: null,
-        scaled: isScaledBase(quote.rawBase ?? quote.base, quote.exchange),
+        scaled: isScaledBase(quote.rawBase ?? quote.base, normalizedExchange),
       };
 
-      let venueMap = perVenue.get(quote.exchange);
+      let venueMap = perVenue.get(normalizedExchange);
       if (!venueMap) {
         venueMap = new Map();
-        perVenue.set(quote.exchange, venueMap);
+        perVenue.set(normalizedExchange, venueMap);
       }
       if (preferLeg(leg, venueMap.get(parsed.assetKey))) {
         venueMap.set(parsed.assetKey, leg);
       }
-      venueSource.set(quote.exchange, 'monitor');
-      const prevAt = venueUpdatedAt.get(quote.exchange) ?? 0;
-      if (quote.fundingAt! > prevAt) venueUpdatedAt.set(quote.exchange, quote.fundingAt!);
+      venueSource.set(normalizedExchange, 'monitor');
+      const prevAt = venueUpdatedAt.get(normalizedExchange) ?? 0;
+      if (quote.fundingAt! > prevAt) venueUpdatedAt.set(normalizedExchange, quote.fundingAt!);
     }
   } else if (input.fallbackExternal && input.fallbackExternal.summary.source === 'public_rest') {
     monitorSource = 'public_rest';
@@ -429,7 +476,29 @@ export function buildFundingArbSnapshot(input: BuildSnapshotInput): FundingArbMa
     venueError.set('variational', 'Variational 快照已过期');
   }
 
-  // 3) 按 assetKey 归并并生成 12 所健康度摘要
+  // 2.5) 策略 5A：注入 HyperCore 原生现货腿（hl-spot，0% 费率）与节点质押腿（hl-staked，HYPE 叠加 ~2.25% 质押收益）
+  if (input.hlSpotQuotes && input.hlSpotQuotes.length > 0) {
+    const { spotLegs, stakedLegs, updatedAt } = buildSyntheticHlSpotLegs(
+      input.hlSpotQuotes,
+      now,
+      input.stakedHypeAprPct ?? DEFAULT_STAKED_HYPE_APR_PCT,
+      isTimestampFresh,
+      EXTERNAL_FUNDING_STALE_MS,
+      EXTERNAL_BOOK_STALE_MS,
+    );
+    if (spotLegs.size > 0) {
+      perVenue.set('hl-spot', spotLegs);
+      venueSource.set('hl-spot', 'hl_spot');
+      if (updatedAt !== null) venueUpdatedAt.set('hl-spot', updatedAt);
+    }
+    if (stakedLegs.size > 0) {
+      perVenue.set('hl-staked', stakedLegs);
+      venueSource.set('hl-staked', 'hl_spot');
+      if (updatedAt !== null) venueUpdatedAt.set('hl-staked', updatedAt);
+    }
+  }
+
+  // 3) 按 assetKey 归并并生成数据源健康度摘要（12 核心永续场所恒驻，扩展/期现合成腿在线或有错时列出）
   const byAsset = new Map<string, FundingArbVenueLeg[]>();
   const venues: FundingArbVenueHealth[] = [];
 
@@ -454,7 +523,7 @@ export function buildFundingArbSnapshot(input: BuildSnapshotInput): FundingArbMa
         updatedAt: venueUpdatedAt.get(meta.id) ?? null,
         error: null,
       });
-    } else {
+    } else if (meta.corePerp || venueError.has(meta.id)) {
       venues.push({
         id: meta.id,
         name: meta.name,

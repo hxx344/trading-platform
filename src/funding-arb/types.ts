@@ -9,27 +9,94 @@ import {
   type FundingArbEconomicsOptions,
   type FundingArbEconomicsParams,
 } from './economics.ts';
+import {
+  FUNDING_ARB_STRATEGY_BOUNDS,
+  FUNDING_ARB_STRATEGY_DEFAULTS,
+  FUNDING_ARB_STRATEGY_FILTERS,
+  VAR_ZERO_RWA_MAX_LONG_ABS_ANN,
+  VAR_ZERO_RWA_MIN_SHORT_ANN,
+  VAR_ZERO_RWA_SHORT_VENUES,
+  buildDualDexAdlSplitPlan,
+  computeDualPositiveBreakdown,
+  computeSpotPerpCapitalMetrics,
+  computeSpotPerpCapitalRequired,
+  computeVarZeroRwaBreakdown,
+  isDualPositivePair,
+  isExternalQuoteClosedOrFrozen,
+  isFundingArbStrategyFilter,
+  isSyntheticSpotVenue,
+  isVarZeroRwaPair,
+  normalizeStrategyParams,
+  validateStrategyNumberParam,
+  type DualPositiveBreakdown,
+  type FundingArbAdlSplitLegInput,
+  type FundingArbAdlSplitPlan,
+  type FundingArbAdlSplitShortLeg,
+  type FundingArbStrategyFilter,
+  type FundingArbStrategyParams,
+  type SpotPerpCapitalMetrics,
+  type VarZeroRwaBreakdown,
+} from './strategies.ts';
 
-export { DEFAULT_FUNDING_ARB_ECONOMICS };
-export type { FundingArbEconomics, FundingArbEconomicsOptions, FundingArbEconomicsParams };
+export {
+  DEFAULT_FUNDING_ARB_ECONOMICS,
+  FUNDING_ARB_STRATEGY_BOUNDS,
+  FUNDING_ARB_STRATEGY_DEFAULTS,
+  FUNDING_ARB_STRATEGY_FILTERS,
+  VAR_ZERO_RWA_MAX_LONG_ABS_ANN,
+  VAR_ZERO_RWA_MIN_SHORT_ANN,
+  VAR_ZERO_RWA_SHORT_VENUES,
+  buildDualDexAdlSplitPlan,
+  computeDualPositiveBreakdown,
+  computeSpotPerpCapitalMetrics,
+  computeSpotPerpCapitalRequired,
+  computeVarZeroRwaBreakdown,
+  isDualPositivePair,
+  isExternalQuoteClosedOrFrozen,
+  isFundingArbStrategyFilter,
+  isSyntheticSpotVenue,
+  isVarZeroRwaPair,
+  normalizeStrategyParams,
+  validateStrategyNumberParam,
+};
+export type {
+  DualPositiveBreakdown,
+  FundingArbAdlSplitLegInput,
+  FundingArbAdlSplitPlan,
+  FundingArbAdlSplitShortLeg,
+  FundingArbEconomics,
+  FundingArbEconomicsOptions,
+  FundingArbEconomicsParams,
+  FundingArbStrategyFilter,
+  FundingArbStrategyParams,
+  SpotPerpCapitalMetrics,
+  VarZeroRwaBreakdown,
+};
 
 export const FUNDING_ARB_VENUES = [
-  { id: 'binance', name: 'Binance', kind: 'cex', settledSupported: true },
-  { id: 'bybit', name: 'Bybit', kind: 'cex', settledSupported: true },
-  { id: 'okx', name: 'OKX', kind: 'cex', settledSupported: true },
-  { id: 'bitget', name: 'Bitget', kind: 'cex', settledSupported: true },
-  { id: 'gate', name: 'Gate', kind: 'cex', settledSupported: true },
-  { id: 'hyperliquid', name: 'Hyperliquid', kind: 'dex', settledSupported: true },
-  { id: 'lighter', name: 'Lighter', kind: 'dex', settledSupported: true },
-  { id: 'aster', name: 'Aster', kind: 'dex', settledSupported: true },
-  { id: 'kraken', name: 'Kraken', kind: 'cex', settledSupported: true },
-  { id: 'rh-lighter', name: 'rh-Lighter', kind: 'dex', settledSupported: true },
-  { id: 'entropy', name: 'Entropy', kind: 'dex', settledSupported: true },
-  { id: 'variational', name: 'Variational', kind: 'dex', settledSupported: false },
+  { id: 'binance', name: 'Binance', kind: 'cex', settledSupported: true, corePerp: true },
+  { id: 'bybit', name: 'Bybit', kind: 'cex', settledSupported: true, corePerp: true },
+  { id: 'okx', name: 'OKX', kind: 'cex', settledSupported: true, corePerp: true },
+  { id: 'bitget', name: 'Bitget', kind: 'cex', settledSupported: true, corePerp: true },
+  { id: 'gate', name: 'Gate', kind: 'cex', settledSupported: true, corePerp: true },
+  { id: 'hyperliquid', name: 'Hyperliquid', kind: 'dex', settledSupported: true, corePerp: true },
+  { id: 'lighter', name: 'Lighter', kind: 'dex', settledSupported: true, corePerp: true },
+  { id: 'aster', name: 'Aster', kind: 'dex', settledSupported: true, corePerp: true },
+  { id: 'kraken', name: 'Kraken', kind: 'cex', settledSupported: true, corePerp: true },
+  { id: 'rh-lighter', name: 'rh-Lighter', kind: 'dex', settledSupported: true, corePerp: true },
+  { id: 'entropy', name: 'Entropy', kind: 'dex', settledSupported: true, corePerp: true },
+  { id: 'variational', name: 'Variational', kind: 'dex', settledSupported: false, corePerp: true },
+  { id: 'hl-xyz', name: 'HL XYZ', kind: 'dex', settledSupported: false, corePerp: false },
+  { id: 'ostium', name: 'Ostium', kind: 'dex', settledSupported: false, corePerp: false },
+  { id: 'hl-spot', name: 'HL Spot', kind: 'spot', settledSupported: false, corePerp: false },
+  { id: 'hl-staked', name: 'HL Staked', kind: 'spot', settledSupported: false, corePerp: false },
 ] as const;
 
+export const FUNDING_ARB_CORE_VENUES = FUNDING_ARB_VENUES.filter(v => v.corePerp);
+
 export type FundingArbVenueId = typeof FUNDING_ARB_VENUES[number]['id'];
-export type FundingArbVenueKind = 'cex' | 'dex';
+export type FundingArbCoreVenueId = Extract<typeof FUNDING_ARB_VENUES[number], { corePerp: true }>['id'];
+export type FundingArbVenueKind = 'cex' | 'dex' | 'spot';
 export type FundingArbCategory = 'crypto' | 'equity';
 export type FundingArbWindow = '24h' | '3d' | '7d';
 export type FundingArbHours = 24 | 72 | 168;
@@ -73,6 +140,11 @@ export function venueIndexOf(venue: FundingArbVenueId): number {
 
 export function isFundingArbVenueId(value: unknown): value is FundingArbVenueId {
   return typeof value === 'string' && VENUE_SET.has(value);
+}
+
+const CORE_VENUE_SET = new Set<string>(FUNDING_ARB_CORE_VENUES.map(v => v.id));
+export function isCoreFundingArbVenueId(value: unknown): value is FundingArbCoreVenueId {
+  return typeof value === 'string' && CORE_VENUE_SET.has(value);
 }
 
 export function venueDisplayName(venue: string): string {
@@ -224,7 +296,7 @@ export interface FundingArbVenueHealth {
   name: string;
   kind: FundingArbVenueKind;
   ok: boolean;
-  source: 'monitor' | 'public_rest' | 'var_directory' | 'var_screener' | 'none';
+  source: 'monitor' | 'public_rest' | 'var_directory' | 'var_screener' | 'hl_spot' | 'none';
   count: number;
   updatedAt: number | null;
   error: string | null;
@@ -346,6 +418,15 @@ export interface FundingArbOpportunityRow {
   watchedId: string | null;
   longScaled: boolean;
   shortScaled: boolean;
+  /** 策略 2A：多空双腿同时收息（shortAnn > 0 && longAnn < 0，不含期现合成腿）。 */
+  dualPositive?: boolean;
+  dualPositiveMetrics?: DualPositiveBreakdown | null;
+  /** 策略 2A：Variational 0.0% RWA（|longAnn| <= 0.01%）配对 hl-xyz / entropy / lighter 高正费率空腿（零 loss_refund）。 */
+  varZeroRwa?: boolean;
+  varZeroRwaMetrics?: VarZeroRwaBreakdown | null;
+  /** 策略 5A：HyperCore 现货 / 节点质押（hl-spot / hl-staked）合成期现套利组合。 */
+  spotPerp?: boolean;
+  spotPerpMetrics?: SpotPerpCapitalMetrics | null;
 }
 
 export interface FundingArbBetterLegRecommendation {
@@ -411,6 +492,11 @@ export interface FundingArbStateQuery extends FundingArbEconomicsParams {
   paybackBasis: FundingArbPaybackBasis;
   category: 'all' | FundingArbCategory;
   venue: 'all' | FundingArbVenueId;
+  strategy?: FundingArbStrategyFilter;
+  perpLeverage?: number;
+  spotUsdcBufferPct?: number;
+  stakedHypeAprPct?: number;
+  adlSplitMinUsd?: number;
   stability: FundingArbStabilityFilter;
   minGapAnnPct: number | null;
   maxPaybackDays: number | null;
@@ -422,6 +508,7 @@ export interface FundingArbStateQuery extends FundingArbEconomicsParams {
 
 export const DEFAULT_FUNDING_ARB_QUERY: FundingArbStateQuery = {
   ...DEFAULT_FUNDING_ARB_ECONOMICS,
+  ...FUNDING_ARB_STRATEGY_DEFAULTS,
   viewMode: 'bestPerAsset',
   window: '24h',
   execMode: 'taker',
@@ -644,6 +731,10 @@ export interface FundingArbDetailView {
   };
   settled: FundingArbSettledSummaryView | null;
   watchlistMatches: WatchlistPairRecord[];
+  /** 策略 5A 当前生效的期现与抗 ADL 分仓参数。 */
+  strategyParams?: FundingArbStrategyParams;
+  /** 策略 5A：单标的名义 >= adlSplitMinUsd 且 HL 与 Lighter 均有可用流动性时的 50/50 双所空单抗 ADL 分仓方案。 */
+  adlSplitPlan?: FundingArbAdlSplitPlan | null;
 }
 
 export interface FundingArbRefreshResult {
@@ -1577,6 +1668,50 @@ export function buildOpportunityRow(
   const economics = computeFundingArbEconomics(agedLong, agedShort, { ...options, now: evalNow }, {
     cost, book, netAnn, stability, settled, sampled,
   });
+  const holdHours = options.holdingHours ?? DEFAULT_FUNDING_ARB_ECONOMICS.holdingHours;
+  const notionalUsd = options.notional ?? DEFAULT_FUNDING_ARB_ECONOMICS.notional;
+  const perpLev = options.perpLeverage ?? FUNDING_ARB_STRATEGY_DEFAULTS.perpLeverage;
+  const spotBufPct = options.spotUsdcBufferPct ?? FUNDING_ARB_STRATEGY_DEFAULTS.spotUsdcBufferPct;
+  const dualPositive = isDualPositivePair(agedLong.venue, agedShort.venue, agedLong.annualized, agedShort.annualized);
+  const varZeroRwa = isVarZeroRwaPair({
+    category: agedLong.category,
+    symbol: agedLong.symbol,
+    longVenue: agedLong.venue,
+    shortVenue: agedShort.venue,
+    longAnn: agedLong.annualized,
+    shortAnn: agedShort.annualized,
+    anyClosed,
+  });
+  const spotPerp = isSyntheticSpotVenue(agedLong.venue) && !isSyntheticSpotVenue(agedShort.venue);
+  const dualPositiveMetrics = dualPositive
+    ? computeDualPositiveBreakdown(agedLong.annualized, agedShort.annualized, economics.costBps, holdHours, economics.netUsd)
+    : null;
+  const varZeroRwaMetrics = varZeroRwa
+    ? computeVarZeroRwaBreakdown({
+        longAnn: agedLong.annualized,
+        shortAnn: agedShort.annualized,
+        longSpreadBps: cost.longSpreadBps,
+        shortSpreadBps: cost.shortSpreadBps,
+        shortFeeBps: cost.shortFeeBps,
+        costBps: economics.costBps,
+        holdingHours: holdHours,
+        notional: notionalUsd,
+        netUsd: economics.netUsd,
+      })
+    : null;
+  const spotPerpMetrics = spotPerp
+    ? computeSpotPerpCapitalMetrics({
+        notional: notionalUsd,
+        holdingHours: holdHours,
+        perpLeverage: perpLev,
+        spotUsdcBufferPct: spotBufPct,
+        longVenue: agedLong.venue,
+        longAnn: agedLong.annualized,
+        shortAnn: agedShort.annualized,
+        costBps: economics.costBps,
+        netUsd: economics.netUsd,
+      })
+    : null;
 
   return {
     assetKey: agedLong.assetKey,
@@ -1620,6 +1755,12 @@ export function buildOpportunityRow(
     watchedId: options.watchedId ?? null,
     longScaled: agedLong.scaled,
     shortScaled: agedShort.scaled,
+    dualPositive,
+    dualPositiveMetrics,
+    varZeroRwa,
+    varZeroRwaMetrics,
+    spotPerp,
+    spotPerpMetrics,
   };
 }
 
@@ -1668,6 +1809,7 @@ export function evaluateBetterLegRecommendation(
   for (const candLong of openLegs) {
     for (const candShort of openLegs) {
       if (candLong.venue === candShort.venue) continue;
+      if (isSyntheticSpotVenue(candShort.venue)) continue;
       if (candLong.venue === agedCurrentLong.venue && candShort.venue === agedCurrentShort.venue) continue;
 
       const targetNetAnn = round6(candShort.annualized - candLong.annualized);
@@ -1791,10 +1933,65 @@ function opportunityRank({ economics, anyClosed, cost, book, stability, historyM
   return 1;
 }
 
+function strategyValidRank(
+  anyClosed: boolean,
+  costComplete: boolean,
+  dirFlipped: boolean,
+  depthStatus: FundingArbEconomics['depthStatus'],
+): number {
+  if (anyClosed || !costComplete || dirFlipped || depthStatus === 'stale' || depthStatus === 'insufficient') {
+    return 0;
+  }
+  return 1;
+}
+
+function rowStrategyNetScore(row: FundingArbOpportunityRow, strategy: FundingArbStrategyFilter): number {
+  if (strategy === 'spotPerp') {
+    return row.spotPerpMetrics?.netCapitalApr ?? -Infinity;
+  }
+  if (strategy === 'varZeroRwa') {
+    return row.varZeroRwaMetrics?.netUsdAfterFriction ?? row.economics.netUsd ?? -Infinity;
+  }
+  if (strategy === 'dualPositive') {
+    if (row.economics.netUsd !== null) return row.economics.netUsd;
+    const apr = row.dualPositiveMetrics?.netAprAfterFriction;
+    return apr !== null && apr !== undefined
+      ? round6(row.economics.notional * apr * (row.economics.holdingHours / 8760))
+      : -Infinity;
+  }
+  return row.economics.netUsd ?? -Infinity;
+}
+
+export function matchesOpportunityStrategyFilter(
+  row: Pick<FundingArbOpportunityRow, 'dualPositive' | 'varZeroRwa' | 'spotPerp' | 'category' | 'symbol' | 'longVenue' | 'shortVenue' | 'longAnn' | 'shortAnn' | 'anyClosed'>,
+  strategy: FundingArbStrategyFilter | undefined,
+): boolean {
+  if (!strategy || strategy === 'all') return true;
+  if (strategy === 'dualPositive') {
+    return row.dualPositive ?? isDualPositivePair(row.longVenue, row.shortVenue, row.longAnn, row.shortAnn);
+  }
+  if (strategy === 'varZeroRwa') {
+    return row.varZeroRwa ?? isVarZeroRwaPair({
+      category: row.category,
+      symbol: row.symbol,
+      longVenue: row.longVenue,
+      shortVenue: row.shortVenue,
+      longAnn: row.longAnn,
+      shortAnn: row.shortAnn,
+      anyClosed: row.anyClosed,
+    });
+  }
+  if (strategy === 'spotPerp') {
+    return row.spotPerp ?? (isSyntheticSpotVenue(row.longVenue) && !isSyntheticSpotVenue(row.shortVenue));
+  }
+  return true;
+}
+
 export function compareOpportunityRows(
   a: FundingArbOpportunityRow,
   b: FundingArbOpportunityRow,
   sort: FundingArbSortKey,
+  strategy: FundingArbStrategyFilter = 'all',
 ): number {
   const tieBreak = (): number => (
     b.netAnn - a.netAnn
@@ -1804,6 +2001,13 @@ export function compareOpportunityRows(
   );
 
   if (sort === 'netDesc') {
+    if (strategy !== 'all') {
+      const aRank = strategyValidRank(a.anyClosed, a.cost.complete, Boolean(a.stability?.directionFlipped), a.economics.depthStatus);
+      const bRank = strategyValidRank(b.anyClosed, b.cost.complete, Boolean(b.stability?.directionFlipped), b.economics.depthStatus);
+      return (bRank - aRank)
+        || (rowStrategyNetScore(b, strategy) - rowStrategyNetScore(a, strategy))
+        || tieBreak();
+    }
     return opportunityRank(b) - opportunityRank(a)
       || (b.economics.netUsd ?? -Infinity) - (a.economics.netUsd ?? -Infinity)
       || tieBreak();
@@ -1872,12 +2076,17 @@ export function buildAllCandidatePairs(
     if (options.onlyAssetsWithHistory && !hasLocal && !options.lookupSettled) continue;
     pairOptions.lookupStability = hasLocal ? options.lookupStability : undefined;
     const n = legs.length;
+    let validLegsCount = 0;
     for (let i = 0; i < n; i++) {
       for (let j = i + 1; j < n; j++) {
         const legA = legs[i]!;
         const legB = legs[j]!;
-        // 总是以“净费差 >= 0”的方向作为主候选方向（多低费率腿、空高费率腿）；相等时按场所序固定
-        const longLeg = legA.annualized <= legB.annualized ? legA : legB;
+        const spotA = isSyntheticSpotVenue(legA.venue);
+        const spotB = isSyntheticSpotVenue(legB.venue);
+        if (spotA && spotB) continue;
+        validLegsCount++;
+        // 合成期现腿（hl-spot / hl-staked）仅可作为多头腿；纯永续对以“净费差 >= 0”的方向作为主候选方向
+        const longLeg = spotA ? legA : spotB ? legB : (legA.annualized <= legB.annualized ? legA : legB);
         const shortLeg = longLeg === legA ? legB : legA;
         if (watches?.size) {
           pairOptions.watchedId = watches.get(`${longLeg.assetKey}\0${longLeg.venue}\0${shortLeg.venue}`) ?? null;
@@ -1885,6 +2094,7 @@ export function buildAllCandidatePairs(
         allPairs.push(buildOpportunityRow(longLeg, shortLeg, n, pairOptions));
       }
     }
+    if (validLegsCount === 0) multiVenueAssets--;
   }
 
   return { allPairs, multiVenueAssets };
@@ -1895,6 +2105,8 @@ interface LightweightCandidate {
   shortLeg: FundingArbVenueLeg;
   venueCount: number;
   oppRank: number;
+  stratRank: number;
+  stratNetScore: number;
   netUsd: number;
   netAnn: number;
   historyMeanAnn: number;
@@ -1908,7 +2120,12 @@ interface LightweightCandidate {
   openSpreadBps: number;
 }
 
-function compareLightweight(a: LightweightCandidate, b: LightweightCandidate, sort: FundingArbSortKey): number {
+function compareLightweight(
+  a: LightweightCandidate,
+  b: LightweightCandidate,
+  sort: FundingArbSortKey,
+  strategy: FundingArbStrategyFilter = 'all',
+): number {
   const tieBreak = (): number => (
     b.netAnn - a.netAnn
     || (a.longLeg.symbol === b.longLeg.symbol ? 0 : a.longLeg.symbol.localeCompare(b.longLeg.symbol))
@@ -1916,6 +2133,9 @@ function compareLightweight(a: LightweightCandidate, b: LightweightCandidate, so
     || (a.shortLeg.venue === b.shortLeg.venue ? 0 : a.shortLeg.venue.localeCompare(b.shortLeg.venue))
   );
   if (sort === 'netDesc') {
+    if (strategy !== 'all') {
+      return (b.stratRank - a.stratRank) || (b.stratNetScore - a.stratNetScore) || tieBreak();
+    }
     return (b.oppRank - a.oppRank) || (b.netUsd - a.netUsd) || tieBreak();
   }
   if (sort === 'gapDesc') {
@@ -1977,6 +2197,11 @@ export function queryStateOpportunities(
     notional, holdingHours, slippageBps,
     category, venue, stability: stabilityFilter, minGapAnnPct, maxPaybackDays, viewMode, sort,
   } = query;
+  const strategy = query.strategy ?? 'all';
+  const perpLeverage = query.perpLeverage ?? FUNDING_ARB_STRATEGY_DEFAULTS.perpLeverage;
+  const spotUsdcBufferPct = query.spotUsdcBufferPct ?? FUNDING_ARB_STRATEGY_DEFAULTS.spotUsdcBufferPct;
+  const spotCapMultiplier = 1 + 1 / (perpLeverage > 0 ? perpLeverage : 10) + (spotUsdcBufferPct >= 0 ? spotUsdcBufferPct : 12) / 100;
+  const spotCapRequiredUsd = notional * spotCapMultiplier;
   const holdMs = holdingHours * HOUR;
   const searchUpper = query.search.trim().toUpperCase();
   const minGapDec = minGapAnnPct !== null ? minGapAnnPct / 100 : null;
@@ -1994,8 +2219,12 @@ export function queryStateOpportunities(
   for (const [assetKey, legs] of agedSnapshot.byAsset) {
     const n = legs.length;
     if (n < 2) continue;
+    let synthCount = 0;
+    for (let k = 0; k < n; k++) if (isSyntheticSpotVenue(legs[k]!.venue)) synthCount++;
+    const pairableCount = (n * (n - 1)) / 2 - (synthCount * (synthCount - 1)) / 2;
+    if (pairableCount <= 0) continue;
     multiVenueAssets++;
-    totalCandidatePairs += (n * (n - 1)) / 2;
+    totalCandidatePairs += pairableCount;
 
     const hasLocal = Boolean(options.lookupStability && (options.hasLocalAsset ? options.hasLocalAsset(assetKey) : true));
     const assetCategoryMatch = category === 'all' || legs[0]!.category === category;
@@ -2014,6 +2243,7 @@ export function queryStateOpportunities(
     const legFundFresh = new Uint8Array(n);
     const legHasId = new Uint8Array(n);
     const legIsVar = new Uint8Array(n);
+    const legIsSpot = new Uint8Array(n);
     const legSchedOk = new Uint8Array(n);
     const legSchedRate = new Float64Array(n);
     const legHoldPay = new Float64Array(n);
@@ -2044,6 +2274,7 @@ export function queryStateOpportunities(
       legClosed[k] = leg.marketStatus === 'closed' ? 1 : 0;
       legHasId[k] = leg.historyIdentity !== null ? 1 : 0;
       legIsVar[k] = leg.venue === 'variational' ? 1 : 0;
+      legIsSpot[k] = isSyntheticSpotVenue(leg.venue) ? 1 : 0;
       if (legSearchHit) {
         legSearchHit[k] = symBaseMatch || leg.contractSymbol.toUpperCase().includes(searchUpper) ? 1 : 0;
       }
@@ -2067,9 +2298,10 @@ export function queryStateOpportunities(
 
     for (let i = 0; i < n; i++) {
       for (let j = i + 1; j < n; j++) {
+        if (legIsSpot[i] === 1 && legIsSpot[j] === 1) continue;
         const legA = legs[i]!;
         const legB = legs[j]!;
-        const li = legA.annualized <= legB.annualized ? i : j;
+        const li = legIsSpot[i] === 1 ? i : legIsSpot[j] === 1 ? j : (legA.annualized <= legB.annualized ? i : j);
         const si = li === i ? j : i;
         const longLeg = legs[li]!;
         const shortLeg = legs[si]!;
@@ -2079,7 +2311,7 @@ export function queryStateOpportunities(
         const anyClosed = legClosed[li] === 1 || legClosed[si] === 1;
         if (!anyClosed && netAnn >= 0.30) strongGapPairs++;
 
-        // Fast skip when asset has no local or settled history AND fails category/venue/search/minGap/stability filters
+        // Fast skip when asset has no local or settled history AND fails category/venue/search/minGap/stability/strategy filters
         const localStability = hasLocal ? options.lookupStability!(assetKey, longLeg.venue, shortLeg.venue, window) : null;
         const settled = hasSettled ? (options.lookupSettled!(longLeg, shortLeg, window) ?? null) : null;
 
@@ -2098,8 +2330,22 @@ export function queryStateOpportunities(
 
         if (stability?.grade === 'high' && !dirFlipped) highStabilityPairs++;
 
+        const strategyMatch = strategy === 'all'
+          || (strategy === 'dualPositive' && isDualPositivePair(longLeg.venue, shortLeg.venue, longLeg.annualized, shortLeg.annualized))
+          || (strategy === 'varZeroRwa' && isVarZeroRwaPair({
+            category: longLeg.category,
+            symbol: longLeg.symbol,
+            longVenue: longLeg.venue,
+            shortVenue: shortLeg.venue,
+            longAnn: longLeg.annualized,
+            shortAnn: shortLeg.annualized,
+            anyClosed,
+          }))
+          || (strategy === 'spotPerp' && legIsSpot[li] === 1 && legIsSpot[si] === 0);
+
         // Check query-independent KPI bestRow and query filters
         const mayMatchFilter = assetCategoryMatch
+          && strategyMatch
           && (venue === 'all' || longLeg.venue === venue || shortLeg.venue === venue)
           && (!legSearchHit || legSearchHit[li] === 1 || legSearchHit[si] === 1)
           && (minGapDec === null || netAnn >= minGapDec)
@@ -2149,7 +2395,7 @@ export function queryStateOpportunities(
         // Depth
         let depthStatus: FundingArbEconomics['depthStatus'];
         let depthSlipBps: number | null = null;
-        if (legIsVar[li] === 1 || legIsVar[si] === 1) {
+        if (legIsVar[li] === 1 || legIsVar[si] === 1 || legIsSpot[li] === 1 || legIsSpot[si] === 1) {
           depthStatus = 'unsupported';
         } else if (!hasDepth) {
           depthStatus = 'pending';
@@ -2229,11 +2475,36 @@ export function queryStateOpportunities(
           || depthStatus === 'stale' || depthStatus === 'insufficient') oppRank = 0;
         else oppRank = 1;
 
+        const stratRank = strategyValidRank(anyClosed, costComplete, dirFlipped === 1, depthStatus);
+        let stratNetScore = netUsd ?? -Infinity;
+        if (strategy === 'spotPerp') {
+          if (netUsd !== null && spotCapRequiredUsd > 0) {
+            stratNetScore = round6((netUsd / spotCapRequiredUsd) * (8760 / holdingHours));
+          } else if (costBps !== null) {
+            stratNetScore = round6((netAnn - (costBps / 10_000) * (8760 / holdingHours)) / spotCapMultiplier);
+          } else {
+            stratNetScore = -Infinity;
+          }
+        } else if (strategy === 'varZeroRwa' || strategy === 'dualPositive') {
+          if (netUsd !== null) {
+            stratNetScore = netUsd;
+          } else if (costBps !== null) {
+            const netApr = round6(netAnn - (costBps / 10_000) * (8760 / holdingHours));
+            stratNetScore = strategy === 'varZeroRwa'
+              ? round6(notional * (netAnn * (holdingHours / 8760) - costBps / 10_000))
+              : round6(notional * netApr * (holdingHours / 8760));
+          } else {
+            stratNetScore = -Infinity;
+          }
+        }
+
         const cand: LightweightCandidate = {
           longLeg,
           shortLeg,
           venueCount: n,
           oppRank,
+          stratRank,
+          stratNetScore,
           netUsd: netUsd ?? -Infinity,
           netAnn,
           historyMeanAnn: historyMeanAnn ?? -Infinity,
@@ -2248,7 +2519,10 @@ export function queryStateOpportunities(
         };
 
         if (viewMode === 'bestPerAsset') {
-          if (!assetBest || ((assetBest.oppRank - cand.oppRank) || compareLightweight(cand, assetBest, sort)) < 0) {
+          const rankDiff = strategy !== 'all' && sort === 'netDesc'
+            ? assetBest ? assetBest.stratRank - cand.stratRank : 0
+            : assetBest ? assetBest.oppRank - cand.oppRank : 0;
+          if (!assetBest || (rankDiff || compareLightweight(cand, assetBest, sort, strategy)) < 0) {
             assetBest = cand;
           }
         } else {
@@ -2261,7 +2535,7 @@ export function queryStateOpportunities(
     }
   }
 
-  selected.sort((a, b) => compareLightweight(a, b, sort));
+  selected.sort((a, b) => compareLightweight(a, b, sort, strategy));
 
   const pageSize = Math.max(10, Math.min(200, Math.floor(query.pageSize)));
   const totalFiltered = selected.length;
@@ -2308,8 +2582,10 @@ export function filterAndPaginateOpportunities(
 } {
   const searchUpper = query.search.trim().toUpperCase();
   const minGapDec = query.minGapAnnPct !== null ? query.minGapAnnPct / 100 : null;
+  const strategy = query.strategy ?? 'all';
 
   const filtered = allPairs.filter(row => {
+    if (!matchesOpportunityStrategyFilter(row, strategy)) return false;
     if (query.category !== 'all' && row.category !== query.category) return false;
     if (query.venue !== 'all' && row.longVenue !== query.venue && row.shortVenue !== query.venue) return false;
     if (searchUpper) {
@@ -2335,14 +2611,20 @@ export function filterAndPaginateOpportunities(
     const bestByAsset = new Map<string, FundingArbOpportunityRow>();
     for (const row of filtered) {
       const prev = bestByAsset.get(row.assetKey);
-      if (!prev || (opportunityRank(prev) - opportunityRank(row) || compareOpportunityRows(row, prev, query.sort)) < 0) {
+      const rankDiff = !prev
+        ? 0
+        : strategy !== 'all' && query.sort === 'netDesc'
+          ? strategyValidRank(prev.anyClosed, prev.cost.complete, Boolean(prev.stability?.directionFlipped), prev.economics.depthStatus)
+            - strategyValidRank(row.anyClosed, row.cost.complete, Boolean(row.stability?.directionFlipped), row.economics.depthStatus)
+          : opportunityRank(prev) - opportunityRank(row);
+      if (!prev || (rankDiff || compareOpportunityRows(row, prev, query.sort, strategy)) < 0) {
         bestByAsset.set(row.assetKey, row);
       }
     }
     selected = [...bestByAsset.values()];
   }
 
-  selected.sort((a, b) => compareOpportunityRows(a, b, query.sort));
+  selected.sort((a, b) => compareOpportunityRows(a, b, query.sort, strategy));
 
   const pageSize = Math.max(10, Math.min(200, Math.floor(query.pageSize)));
   const totalFiltered = selected.length;

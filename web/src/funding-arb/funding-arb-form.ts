@@ -14,19 +14,27 @@ import type { SaveWatchlistPairInput } from '../../../src/funding-arb/store.ts';
 import {
   DEFAULT_FUNDING_ARB_QUERY,
   FUNDING_ARB_STEP_MS,
+  FUNDING_ARB_STRATEGY_BOUNDS,
+  FUNDING_ARB_STRATEGY_DEFAULTS,
   FUNDING_ARB_VENUES,
+  isCoreFundingArbVenueId,
   isFundingArbCategory,
   isFundingArbExecMode,
   isFundingArbPaybackBasis,
   isFundingArbSortKey,
   isFundingArbStabilityFilter,
+  isFundingArbStrategyFilter,
   isFundingArbVarTier,
   isFundingArbVenueId,
   isFundingArbViewMode,
   isFundingArbWindow,
+  isSyntheticSpotVenue,
+  normalizeStrategyParams,
   parseAssetKey,
   round2,
+  validateStrategyNumberParam,
   venueDisplayName,
+  type FundingArbAdlSplitPlan,
   type FundingArbCategory,
   type FundingArbEconomicsParams,
   type FundingArbExecMode,
@@ -36,6 +44,8 @@ import {
   type FundingArbPaybackBasis,
   type FundingArbStabilityGrade,
   type FundingArbStateQuery,
+  type FundingArbStrategyFilter,
+  type FundingArbStrategyParams,
   type FundingArbVarTier,
   type FundingArbVenueId,
   type FundingArbWindow,
@@ -77,6 +87,20 @@ export const scenarioFields = [
   ['slippageBps', '额外滑点 (bp)', 0, 1000],
 ] as const;
 
+export const strategyScenarioFields = [
+  ['perpLeverage', '期现空腿杠杆 (倍)', FUNDING_ARB_STRATEGY_BOUNDS.perpLeverage.min, FUNDING_ARB_STRATEGY_BOUNDS.perpLeverage.max],
+  ['spotUsdcBufferPct', 'Spot USDC 热备 (%)', FUNDING_ARB_STRATEGY_BOUNDS.spotUsdcBufferPct.min, FUNDING_ARB_STRATEGY_BOUNDS.spotUsdcBufferPct.max],
+  ['stakedHypeAprPct', 'HYPE 质押年化 (%)', FUNDING_ARB_STRATEGY_BOUNDS.stakedHypeAprPct.min, FUNDING_ARB_STRATEGY_BOUNDS.stakedHypeAprPct.max],
+  ['adlSplitMinUsd', '抗 ADL 分仓门槛 (U)', FUNDING_ARB_STRATEGY_BOUNDS.adlSplitMinUsd.min, FUNDING_ARB_STRATEGY_BOUNDS.adlSplitMinUsd.max],
+] as const;
+
+export const STRATEGY_FILTER_OPTIONS: readonly { id: FundingArbStrategyFilter; label: string }[] = [
+  { id: 'all', label: '全部策略' },
+  { id: 'dualPositive', label: '双边同收' },
+  { id: 'varZeroRwa', label: 'Var 0% RWA' },
+  { id: 'spotPerp', label: 'HL 期现/质押' },
+];
+
 export function scenarioValues(source: Partial<FundingArbEconomicsParams>): FundingArbEconomicsParams {
   const out = {} as FundingArbEconomicsParams;
   for (const [key, , min, max] of scenarioFields) {
@@ -85,6 +109,58 @@ export function scenarioValues(source: Partial<FundingArbEconomicsParams>): Fund
       && (key !== 'holdingHours' || Number.isInteger(value)) ? round2(value) : DEFAULT_FUNDING_ARB_QUERY[key];
   }
   return out;
+}
+
+export function strategyScenarioValues(source: Partial<FundingArbStrategyParams>): FundingArbStrategyParams {
+  return normalizeStrategyParams(source);
+}
+
+/**
+ * 与后端 `src/funding-arb/http.ts` 完全同源的策略筛选与期现/分仓参数强校验函数。
+ */
+export function validateFundingArbStrategyForm(input: {
+  strategy?: unknown;
+  perpLeverage?: unknown;
+  spotUsdcBufferPct?: unknown;
+  stakedHypeAprPct?: unknown;
+  adlSplitMinUsd?: unknown;
+}): { ok: true; value: FundingArbStrategyParams & { strategy: FundingArbStrategyFilter } } | { ok: false; error: string } {
+  const strategy = input.strategy === undefined || input.strategy === null || input.strategy === ''
+    ? FUNDING_ARB_STRATEGY_DEFAULTS.strategy
+    : input.strategy;
+  if (!isFundingArbStrategyFilter(strategy)) {
+    return { ok: false, error: 'strategy 仅支持 all、dualPositive、varZeroRwa 或 spotPerp' };
+  }
+  const out: FundingArbStrategyParams = {
+    perpLeverage: FUNDING_ARB_STRATEGY_DEFAULTS.perpLeverage,
+    spotUsdcBufferPct: FUNDING_ARB_STRATEGY_DEFAULTS.spotUsdcBufferPct,
+    stakedHypeAprPct: FUNDING_ARB_STRATEGY_DEFAULTS.stakedHypeAprPct,
+    adlSplitMinUsd: FUNDING_ARB_STRATEGY_DEFAULTS.adlSplitMinUsd,
+  };
+  for (const key of ['perpLeverage', 'spotUsdcBufferPct', 'stakedHypeAprPct', 'adlSplitMinUsd'] as const) {
+    const raw = input[key];
+    if (raw === undefined || raw === null || (typeof raw === 'string' && raw.trim() === '')) continue;
+    const res = validateStrategyNumberParam(raw, key);
+    if (!res.ok) return res;
+    out[key] = res.value;
+  }
+  return { ok: true, value: { ...out, strategy } };
+}
+
+function appendNonDefaultStrategyParams(params: URLSearchParams, source: Partial<FundingArbStrategyParams>) {
+  const strat = normalizeStrategyParams(source);
+  if (strat.perpLeverage !== FUNDING_ARB_STRATEGY_DEFAULTS.perpLeverage) {
+    params.set('perpLeverage', String(strat.perpLeverage));
+  }
+  if (strat.spotUsdcBufferPct !== FUNDING_ARB_STRATEGY_DEFAULTS.spotUsdcBufferPct) {
+    params.set('spotUsdcBufferPct', String(strat.spotUsdcBufferPct));
+  }
+  if (strat.stakedHypeAprPct !== FUNDING_ARB_STRATEGY_DEFAULTS.stakedHypeAprPct) {
+    params.set('stakedHypeAprPct', String(strat.stakedHypeAprPct));
+  }
+  if (strat.adlSplitMinUsd !== FUNDING_ARB_STRATEGY_DEFAULTS.adlSplitMinUsd) {
+    params.set('adlSplitMinUsd', String(strat.adlSplitMinUsd));
+  }
 }
 
 function scenarioSearch(source: Partial<FundingArbEconomicsParams>) {
@@ -96,6 +172,7 @@ function scenarioSearch(source: Partial<FundingArbEconomicsParams>) {
 export function buildFundingArbStatePath(query: Partial<FundingArbStateQuery>): string {
   const q: FundingArbStateQuery = { ...DEFAULT_FUNDING_ARB_QUERY, ...query };
   const params = scenarioSearch(q);
+  appendNonDefaultStrategyParams(params, q);
   params.set('viewMode', q.viewMode);
   params.set('window', q.window);
   params.set('execMode', q.execMode);
@@ -103,6 +180,7 @@ export function buildFundingArbStatePath(query: Partial<FundingArbStateQuery>): 
   params.set('paybackBasis', q.paybackBasis);
   if (q.category !== 'all') params.set('category', q.category);
   if (q.venue !== 'all') params.set('venue', q.venue);
+  if (q.strategy && q.strategy !== 'all') params.set('strategy', q.strategy);
   if (q.stability !== 'all') params.set('stability', q.stability);
   if (q.minGapAnnPct !== null && Number.isFinite(q.minGapAnnPct)) params.set('minGap', String(q.minGapAnnPct));
   if (q.maxPaybackDays !== null && Number.isFinite(q.maxPaybackDays)) params.set('maxPaybackDays', String(q.maxPaybackDays));
@@ -114,7 +192,7 @@ export function buildFundingArbStatePath(query: Partial<FundingArbStateQuery>): 
   return `${FUNDING_ARB_STATE_PATH}?${params.toString()}`;
 }
 
-export function buildFundingArbDetailPath(options: Partial<FundingArbEconomicsParams> & {
+export function buildFundingArbDetailPath(options: Partial<FundingArbEconomicsParams> & Partial<FundingArbStrategyParams> & {
   assetKey: string;
   longVenue?: FundingArbVenueId | null;
   shortVenue?: FundingArbVenueId | null;
@@ -124,6 +202,7 @@ export function buildFundingArbDetailPath(options: Partial<FundingArbEconomicsPa
   paybackBasis?: FundingArbPaybackBasis;
 }): string {
   const params = scenarioSearch(options);
+  appendNonDefaultStrategyParams(params, options);
   params.set('assetKey', options.assetKey);
   if (options.longVenue) params.set('longVenue', options.longVenue);
   if (options.shortVenue) params.set('shortVenue', options.shortVenue);
@@ -150,6 +229,8 @@ export function parseFundingArbPrefs(raw: unknown): FundingArbStateQuery {
   return {
     ...base,
     ...scenarioValues(v as Partial<FundingArbEconomicsParams>),
+    ...normalizeStrategyParams(v as Partial<FundingArbStrategyParams>),
+    strategy: isFundingArbStrategyFilter(v.strategy) ? v.strategy : base.strategy,
     viewMode: isFundingArbViewMode(v.viewMode) ? v.viewMode : base.viewMode,
     window: isFundingArbWindow(v.window) ? v.window : base.window,
     execMode: isFundingArbExecMode(v.execMode) ? v.execMode : base.execMode,
@@ -326,6 +407,9 @@ export function parseWatchlistDraft(draft: WatchlistFormDraft): { ok: true; body
   const parsed = parseAssetKey(draft.assetKey);
   if (!parsed) return { ok: false, error: '标的键格式无效（须为 crypto:SYMBOL 或 equity:SYMBOL）' };
   if (draft.longVenue === draft.shortVenue) return { ok: false, error: '做多场所与做空场所不能相同' };
+  if (isSyntheticSpotVenue(draft.shortVenue)) {
+    return { ok: false, error: '现货或节点质押合成腿（hl-spot / hl-staked）仅支持作为做多腿' };
+  }
   const note = draft.note.trim();
   if (note.length > 160) return { ok: false, error: '备注最长 160 字符' };
   const minGap = parseOptionalBoundedInput(draft.minGapAnnPct, 0, 200, '最低净年化阈值(%)');
@@ -691,4 +775,10 @@ export function venueLabel(id: string): string {
   return venueDisplayName(id);
 }
 
-export { FUNDING_ARB_VENUES };
+export {
+  FUNDING_ARB_VENUES,
+  FUNDING_ARB_STRATEGY_DEFAULTS,
+  isCoreFundingArbVenueId,
+  isSyntheticSpotVenue,
+};
+export type { FundingArbAdlSplitPlan, FundingArbStrategyFilter, FundingArbStrategyParams };

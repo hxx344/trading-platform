@@ -236,6 +236,7 @@ read_worker_state() {
   while IFS='=' read -r key value; do
     case $key in LoadState) load=$value ;; ActiveState) active=$value ;; UnitFileState) enabled=$value ;; esac
   done <<<"$snapshot"
+  service_active_state=$active
   if [[ $load == not-found && $active == inactive && ( -z $enabled || $enabled == not-found ) && ! -e $UNIT_FILE && ! -L $UNIT_FILE ]]; then
     service_running=0
     service_enabled=not-found
@@ -266,6 +267,13 @@ rollback_worker() {
     if [[ $was_enabled != enabled ]]; then
       steady "$worker_ctl" disable "$SERVICE" >/dev/null || restore_failed=1
     fi
+    # 首装删除单元后 show 只能看到 not-found，无法再判断是否残留悬空的启动链接。
+    if [[ $was_enabled == not-found ]]; then
+      if ! read_worker_state || [[ $service_active_state != inactive || $service_enabled != disabled ]]; then
+        log "首次安装回滚未确认 $SERVICE 已停止且禁用，请核对服务和启动链接。"
+        restore_failed=1
+      fi
+    fi
   fi
   restore_atomic "$backup_dir/config.json" "$CONF_DIR/config.json" || restore_failed=1
   restore_atomic "$backup_dir/secrets.json" "$CONF_DIR/secrets.json" || restore_failed=1
@@ -286,6 +294,8 @@ rollback_worker() {
       if ((was_active)); then
         steady "$worker_ctl" restart "$SERVICE" || restore_failed=1
       fi
+    fi
+    if ((activation_started)); then
       read_worker_state && [[ $service_running == "$was_active" && $service_enabled == "$was_enabled" ]] || restore_failed=1
     fi
   fi

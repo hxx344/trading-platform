@@ -55,8 +55,10 @@ function alive(pid: number): boolean {
   return true;
 }
 
-for (const cause of ['timeout', 'cancelled'] as const) {
-  test(`agy 父进程已退出且后代持有双管道，${cause} 有界收尾，日报关闭后才释放租约`, { timeout: 15_000 }, async t => {
+for (const scenario of ['timeout', 'cancelled', 'missing-close'] as const) {
+  const missingClose = scenario === 'missing-close';
+  const cause = missingClose ? 'cancelled' : scenario;
+  test(`agy 父进程已退出且后代持有双管道，${scenario} 有界收尾，日报关闭后才释放租约`, { timeout: 15_000 }, async t => {
     const dir = mkdtempSync(join(tmpdir(), 'tp-agy-stop-'));
     const workDir = join(dir, 'work');
     const script = join(dir, 'parent.cjs');
@@ -68,6 +70,7 @@ for (const cause of ['timeout', 'cancelled'] as const) {
     const cli = createAgyCliRunner({ bin: process.execPath, baseArgs: [script, cause], workDir, timeoutGraceMs: 0 });
     let child!: ChildProcessWithoutNullStreams;
     let grandchild = 0;
+    let releaseClose: (() => void) | undefined;
     const results: AiRunResult[] = [];
     const spawned = channel('child_process');
     const observe = (message: unknown) => {
@@ -106,6 +109,8 @@ for (const cause of ['timeout', 'cancelled'] as const) {
       async onStopped() { await service.close(); mark('report-closed'); },
     });
     t.after(async () => {
+      // A failed guard assertion must not leave teardown waiting on the very event this case withholds.
+      if (!results.length) releaseClose?.();
       if (grandchild && alive(grandchild)) process.kill(grandchild, 'SIGKILL');
       await runtime.shutdown();
       rmSync(dir, { recursive: true, force: true });
@@ -120,18 +125,31 @@ for (const cause of ['timeout', 'cancelled'] as const) {
     assert.equal(child.exitCode, 0);
     assert.ok(alive(grandchild) && !child.stdout.destroyed && !child.stderr.destroyed);
     assert.ok(gate.busy);
+    if (missingClose) {
+      // Drop only this exited child's close event. Leave its streams, other children and the global emitter intact.
+      const emit = child.emit.bind(child);
+      t.mock.method(child, 'emit', (event: string | symbol, ...args: unknown[]) => {
+        if (event !== 'close') return emit(event, ...args);
+        mark('close-dropped');
+        releaseClose = () => emit(event, ...args);
+        return false;
+      });
+    }
     const deadline = cause === 'timeout' ? runStarted + timeoutMs : performance.now();
     if (cause === 'timeout') await waitUntil(() => results.length > 0, timeoutMs + 5_000);
-    await runtime.shutdown();
+    const stopped = runtime.shutdown();
+    if (missingClose) await waitUntil(() => results.length > 0, 5_000);
+    await stopped;
     const elapsed = performance.now() - deadline;
     t.diagnostic(`PID ${process.pid} → ${leader} → ${grandchild}, ${events.join(', ')}, 中止至停服 ${Math.round(elapsed)}ms`);
     assert.ok(elapsed >= -10 && elapsed < 5_000, '3 秒终止和 1.5 秒收尾后只允许少量调度偏差');
+    if (missingClose) assert.ok(elapsed >= 4_450, '缺少 close 时应等完 3 秒终止和 1.5 秒收尾宽限期');
     assert.equal(results.length, 1);
     const [result] = results;
     assert.equal(result.ok, false);
     assert.equal(result.kind, cause);
     assert.deepEqual(events.map(event => event.split(' ')[0]), [
-      'exit', ...(cause === 'cancelled' ? ['stop'] : []), 'close', 'settled',
+      'exit', ...(cause === 'cancelled' ? ['stop'] : []), missingClose ? 'close-dropped' : 'close', 'settled',
       ...(cause === 'timeout' ? ['stop'] : []), 'report-closed', 'lease-released', 'store-closed',
     ]);
     assert.ok(child.stdout.destroyed && child.stderr.destroyed);

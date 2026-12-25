@@ -880,6 +880,7 @@ unit=$MEV_WORKER_UNIT_FILE
 case $1 in
   show)
     if [[ ! -f $unit ]]; then
+      if [[ -L persistent && -e ignore-disable ]]; then touch checked-after-delete; fi
       printf 'LoadState=not-found\nActiveState=inactive\nUnitFileState=\n'
       exit 4
     fi
@@ -937,6 +938,14 @@ SH
     check "MEV Worker 首装 $fault 失败后已停止且移除新单元、链接、配置和密钥" \
       'reached_failure && [[ $(<"$tmp/running") == inactive && ! -L "$tmp/persistent" && ! -L "$tmp/temporary" && ! -f "$MEV_WORKER_UNIT_FILE" && ! -L "$tmp/opt/current" && ! -e "$tmp/etc/config.json" && ! -e "$tmp/etc/secrets.json" ]]'
   done
+  fault=health
+  touch "$tmp/ignore-disable"
+  inject_failure
+  local -a first_backups=("$tmp/opt"/.backup.*)
+  check 'MEV Worker 首装禁用假成功，删除前识别悬空链接风险、删除后仍核对并报告恢复不完整' \
+    '[[ $status -ne 0 && -f "$tmp/probed" && $(<"$tmp/running") == inactive && -L "$tmp/persistent" && ! -e "$MEV_WORKER_UNIT_FILE" && -f "$tmp/checked-after-delete" && ! -L "$tmp/opt/current" && ! -e "$tmp/etc/secrets.json" && ${#first_backups[@]} == 1 && -d "${first_backups[0]}" ]] && grep -q "首次安装回滚未确认" "$tmp/out" && grep -q "未能完整恢复" "$tmp/out" && grep -Fq "${first_backups[0]}" "$tmp/out"'
+  rm -f "$tmp/ignore-disable" "$tmp/persistent"
+  if [[ -d ${first_backups[0]} ]]; then mv -- "${first_backups[0]}" "$tmp/first-backup"; fi
   # The previous deployment uses a relative link and differs from the candidate in every restored file.
   mkdir "$tmp/opt/previous"
   ln -s previous "$tmp/opt/current"

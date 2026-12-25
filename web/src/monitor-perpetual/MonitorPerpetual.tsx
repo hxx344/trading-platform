@@ -395,10 +395,10 @@ export function PerpetualPanel({ onExpired, nativeSpreadAvailable = false, cross
     if (paused || view !== "rank" || filters.priceMode !== "book" || !data || !now) return emptySpreads;
     return shortlistOpportunities(stabilitySelection.matching, fundingSort, qualityBudget, now, data.staleAfterMs, {
       depthReport,
-      scannerHistory: scannerData?.history,
+      scannerHistory: scannerRequirements.stability ? scannerData?.history : undefined,
       fundingStabilityFilter: stabilityFilterActive ? truthPrefs.fundingStability : null,
     }).leaders.map(item => item.row);
-  }, [paused, view, filters.priceMode, data, now, stabilitySelection.matching, fundingSort, qualityBudget, depthReport, scannerData?.history, stabilityFilterActive, truthPrefs.fundingStability]);
+  }, [paused, view, filters.priceMode, data, now, stabilitySelection.matching, fundingSort, qualityBudget, depthReport, scannerRequirements.stability, scannerData?.history, stabilityFilterActive, truthPrefs.fundingStability]);
   const preliminaryPageRows = useMemo(() => {
     if (view !== "rank") return emptySpreads;
     if (truthPostFilterActive || sortUsesAsyncTruth) return preliminaryRanking.slice(0, SCANNER_ROW_BUDGET);
@@ -780,14 +780,20 @@ export function PerpetualPanel({ onExpired, nativeSpreadAvailable = false, cross
   const transportText = paused ? "收起后恢复" : connection === "stream" ? "实时推送" : connection === "polling" || connection === "error" ? "快照 / 20 秒" : connection === "paused" ? "切回后恢复" : "正在建立连接";
   const problem = error || data?.error || (data?.status === "unavailable" ? data.note || "请启动完整监控后台，连接交易所实时行情。" : "");
   const rangeEmptyMessage = !ranges.valid ? "请修正筛选框中标出的无效范围。"
+    : ranges.active.length && categoryRanking.length > 0 && !ranking.length && rangeSelection.pending > 0
+      ? scannerError || `正在为全部候选组合补齐筛选数据，仍有 ${rangeSelection.pending} 个组合待采集，完成后自动显示匹配项。`
     : stabilityFilterActive && categoryRanking.length > 0 && !ranking.length
-      ? scannerError || (stabilitySelection.pending > 0
-        ? `正在为候选组合补齐 30 天已结算资金费，仍有 ${stabilitySelection.pending} 个组合待补齐，完成后自动显示达标项。`
-        : stabilitySelection.missing > 0 && rangeSelection.matching.length === stabilitySelection.missing
-          ? "所有候选组合均未满 30 天或存在结算缺口/过期，可点「暂闭30天稳健」查看全部。"
-          : "当前暂无满足 30 天稳健门槛的组合，可在「筛选」面板放宽正收益日/连负/回撤阈值，或点「暂闭30天稳健」查看全部。")
+      ? scannerError || (stabilitySelection.matching.length > 0 && truthSelection.pending > 0
+        ? `已有 ${stabilitySelection.matching.length} 个组合满足 30 天稳健门槛，仍有 ${truthSelection.pending} 个正在完成秒级持续性或目标规模深度核验。`
+        : stabilitySelection.matching.length > 0 && truthPostFilterActive
+          ? `已有 ${stabilitySelection.matching.length} 个组合满足 30 天稳健门槛，但均未通过秒级持续性或深度核验，可在「筛选」面板放宽真实性条件。`
+          : stabilitySelection.pending > 0
+            ? `正在为候选组合补齐 30 天已结算资金费，仍有 ${stabilitySelection.pending} 个组合待补齐，完成后自动显示达标项。`
+            : stabilitySelection.missing > 0 && rangeSelection.matching.length === stabilitySelection.missing
+              ? "所有候选组合均未满 30 天或存在结算缺口/过期，可点「暂闭30天稳健」查看全部。"
+              : "当前暂无满足 30 天稳健门槛的组合，可在「筛选」面板放宽正收益日/连负/回撤阈值，或点「暂闭30天稳健」查看全部。")
     : ranges.active.length && categoryRanking.length > 0 && !ranking.length
-      ? scannerError || (rangeSelection.pending > 0 ? `正在为全部候选组合补齐筛选数据，仍有 ${rangeSelection.pending} 个组合待采集，完成后自动显示匹配项。` : rangeSelection.missing > 0 ? "现有有效数据未找到匹配组合；部分组合缺少所需数据或汇率，也可能已经过期。" : "没有组合满足当前范围，可以调整条件或全部清除。") : "";
+      ? scannerError || (rangeSelection.missing > 0 ? "现有有效数据未找到匹配组合；部分组合缺少所需数据或汇率，也可能已经过期。" : "没有组合满足当前范围，可以调整条件或全部清除。") : "";
   const emptyMessage = !scanner.categories.length ? "请选择至少一种资产类别。" : fullRanking.length > 0 && !ranking.length ? "当前类别或指定方向下没有可比较组合；未核验类别可在“类别”中启用“未分类”。" : !data ? "正在获取交易所与合约报价…" : data.status === "unavailable" ? "采集服务启动后，这里会显示实时合约价差。" : quotes.length === 0 ? "交易所正在连接，收到首批有效报价后自动更新。" : varModeActive && selected && selected.size < 1 ? "请至少选择一家外所交易所与 Variational 对比。" : !varModeActive && selected && selected.size < 2 ? "请至少选择两家交易所。" : filters.favoritesOnly && favorites.size + favoritePairs.size === 0 ? "点击组合旁的星标加入自选，再回来查看。" : fundingSort ? "当前筛选下没有可比较的资金费组合，可调整范围或交易所。" : netSort && filters.priceMode === "mark" ? "标记价仅供参考。切换买卖盘口可查看净价差排名。" : netSort ? "当前筛选下没有可比较的净价差组合，可调整范围或切换毛价差核对。" : "当前筛选下没有有效价差。可以调整范围、增加平台或切换报价口径。";
 
   return <section className={`perpetual-panel spread-desk spread-monitor${workspace !== "positions" ? " perp-scanner" : ""}${fundingSort && view === "rank" ? " is-funding-mode" : ""}`} aria-label="CEX 与 DEX 合约价差监控">
@@ -912,7 +918,7 @@ export function PerpetualPanel({ onExpired, nativeSpreadAvailable = false, cross
         && (data?.status === 'live' || data?.status === 'partial') && ranges.valid && search === filters.search
         ? <PerpetualShortlist rows={truthSelection.matching} funding={fundingSort} budget={qualityBudget}
             venues={venues} now={now} readNow={readNow} staleAfterMs={data.staleAfterMs} pending={rangeSelection.pending + stabilitySelection.pending + truthSelection.pending}
-            depthReport={depthReport} qualityReport={qualityReport} scannerHistory={scannerData?.history}
+            depthReport={depthReport} qualityReport={qualityReport} scannerHistory={scannerRequirements.stability ? scannerData?.history : undefined}
             fundingStabilityFilter={stabilityFilterActive ? truthPrefs.fundingStability : null} targetNotional={truthPrefs.targetNotional}
             onInspect={row => inspect(row, false, 'execution', false, true)} onExpired={onExpired}/> : null}
     </PerpetualStatusNotices>
@@ -978,6 +984,7 @@ export function PerpetualPanel({ onExpired, nativeSpreadAvailable = false, cross
         effectivePageMetrics={effectivePageMetrics}
         fundingHistoryReport={fundingHistoryReport}
         scannerHistoryHours={scannerRequirements.historyHours}
+        scannerStabilityActive={Boolean(scannerRequirements.stability)}
         scannerData={scannerData}
         groups={groups}
         rankingLength={ranking.length}

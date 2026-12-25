@@ -108,7 +108,11 @@ export function createPerpetualScannerDataService({ quoteIndex, getSnapshot, get
             const refNow = canCache ? Math.min(long.coverage.to, short.coverage.to) : now;
             let computed = fundingWindowTotal(long, short, hours, refNow, gapCache);
             if (withStability) {
-              const stability = analyzeFundingStabilityPair(long, short, hours / 24, refNow, gapCache);
+              // Keep stability aligned with total when a pending/error/unsupported leg leaves asOf unset
+              // so L049 freshness & ahead-cutoff checks can never be bypassed by old coverage.
+              const stability = computed.asOf === null
+                ? { days: hours / 24, status: computed.status, reason: computed.reason, validDays: 0, totalDays: hours / 24, forward: null, reverse: null }
+                : analyzeFundingStabilityPair(long, short, hours / 24, refNow, gapCache);
               computed = { ...computed, stability };
             }
             if (canCache) {

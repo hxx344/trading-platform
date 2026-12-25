@@ -87,8 +87,8 @@ export function PerpetualShortlist({ rows, funding, budget, venues, now, readNow
             depthNet24hPct: depthView?.net24hPct ?? null,
             funding24hNetPct: comparison,
             funding7dNetPct: stability7d?.status === 'ready' ? stability7d.netPercent : comparison7d,
-            stability30d: stability30d ?? null,
-            stability7d: stability7d ?? null,
+            stability30d: stabilityActive ? (stability30d ?? null) : undefined,
+            stability7d: stabilityActive ? (stability7d ?? null) : undefined,
             now,
           }) : null;
           const stFresh = isShortTermFresh(st, now, 75_000, qualityReport?.generatedAt ?? null);

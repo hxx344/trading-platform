@@ -169,7 +169,22 @@ export function scannerDataStabilityForPair(
   if (st.days !== hours / 24) return undefined;
   const netPercent = value.netPercent === null ? null : (forward ? value.netPercent : (value.netPercent === 0 ? 0 : -value.netPercent));
   const rawMetrics = forward ? st.forward : st.reverse;
-  if (value.asOf !== null && Number.isFinite(now)) {
+  if (value.asOf === null) {
+    if (st.status === 'ready') {
+      const status = value.status === 'ready' ? 'stale' : value.status;
+      return {
+        days: st.days, status, reason: value.reason || '历史截止时间缺失，暂不计算稳定度',
+        validDays: 0, totalDays: st.totalDays, asOf: null, freshUntil: value.freshUntil,
+        netPercent: null, metrics: null,
+      };
+    }
+    return {
+      days: st.days, status: st.status, reason: st.reason,
+      validDays: st.validDays, totalDays: st.totalDays, asOf: null, freshUntil: value.freshUntil,
+      netPercent, metrics: null,
+    };
+  }
+  if (Number.isFinite(now)) {
     if (value.asOf > now + 5_000) {
       return {
         days: st.days, status: 'stale', reason: '历史截止时间超前，暂不计算稳定度',

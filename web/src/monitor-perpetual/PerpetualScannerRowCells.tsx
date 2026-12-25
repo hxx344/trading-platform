@@ -61,6 +61,7 @@ export interface BuildScannerCellsArgs {
   effectivePageMetrics: Record<string, PerpetualMarketMetricsLeg> | undefined;
   fundingHistoryReport: PerpetualFundingHistoryReport | null;
   scannerHistoryHours: readonly number[];
+  scannerStabilityActive: boolean;
   scannerData: PerpetualScannerDataReport | null;
   onInspect: (row: PerpetualSpread, toggle?: boolean, tab?: DetailTab) => void;
   onOpenChart: (row: PerpetualSpread, days?: 3 | 7 | 30) => void;
@@ -72,9 +73,14 @@ function resolveDirectedStability(
   pair: { base: string; longKey: string; shortKey: string; longListedAt?: number | null; shortListedAt?: number | null },
   days: FundingStabilityDays,
   now: number,
+  scannerStabilityActive: boolean,
+  scannerHistoryHours: readonly number[],
 ): DirectedFundingStability | undefined {
-  const fromScanner = scannerDataStabilityForPair(scannerData, pair, (days * 24) as 72 | 168 | 720, now);
-  if (fromScanner) return fromScanner;
+  const hours = (days * 24) as 72 | 168 | 720;
+  if (scannerStabilityActive && scannerHistoryHours.includes(hours)) {
+    const fromScanner = scannerDataStabilityForPair(scannerData, pair, hours, now);
+    if (fromScanner) return fromScanner;
+  }
   const longLeg = fundingHistoryReport?.legs[pair.longKey];
   const shortLeg = fundingHistoryReport?.legs[pair.shortKey];
   if (!longLeg || !shortLeg) return undefined;
@@ -96,7 +102,7 @@ export function buildScannerRowCells(args: BuildScannerCellsArgs): Record<Scanne
     row, pairLabel, isVar, varMeta, varNativeMeta, nativeImportOptions, crossExAvailable, readNow, now, paused,
     staleAfterMs, allVenues, filters, netSort, fundingSort, targetNotional, depthEntry, quality, history, shortTerm: rowShortTerm, qualityGeneratedAt = null, fundingSpread, annualized,
     rowCapital, rowRoc, breakEven, capitalAssumptions, principal, varPrefs, varStatsUnsupported,
-    effectivePageMetrics, fundingHistoryReport, scannerHistoryHours, scannerData,
+    effectivePageMetrics, fundingHistoryReport, scannerHistoryHours, scannerStabilityActive, scannerData,
     onInspect, onOpenChart,
   } = args;
 
@@ -111,9 +117,9 @@ export function buildScannerRowCells(args: BuildScannerCellsArgs): Record<Scanne
   const shortMetric = metricForQuote(row.short, effectivePageMetrics?.[historyPair.shortKey]);
   const varStab = varMeta?.stability ?? null;
   const depthView = isVar ? null : summarizeDepthEntry(depthEntry, row, targetNotional, fundingSort, now);
-  const stability30d = isVar ? undefined : resolveDirectedStability(scannerData, fundingHistoryReport, historyPair, 30, now);
-  const stability7d = isVar ? undefined : resolveDirectedStability(scannerData, fundingHistoryReport, historyPair, 7, now);
-  const stability3d = isVar ? undefined : resolveDirectedStability(scannerData, fundingHistoryReport, historyPair, 3, now);
+  const stability30d = isVar ? undefined : resolveDirectedStability(scannerData, fundingHistoryReport, historyPair, 30, now, scannerStabilityActive, scannerHistoryHours);
+  const stability7d = isVar ? undefined : resolveDirectedStability(scannerData, fundingHistoryReport, historyPair, 7, now, scannerStabilityActive, scannerHistoryHours);
+  const stability3d = isVar ? undefined : resolveDirectedStability(scannerData, fundingHistoryReport, historyPair, 3, now, scannerStabilityActive, scannerHistoryHours);
   const shortTerm = rowShortTerm ?? history?.shortTerm;
   const shortTermFresh = isShortTermFresh(shortTerm, now, 75_000, qualityGeneratedAt);
   const shortTermSec = shortTermFresh && (fundingSort ? shortTerm!.positiveFundingRatio !== null : shortTerm!.positiveSpreadRatio !== null)

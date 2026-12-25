@@ -55,12 +55,12 @@ function stabilityPattern(kind) {
   return Array.from({ length: 12 }, () => 0.09);
 }
 
-async function openStabilityWorkspace(t, { allPending = false } = {}) {
+async function openStabilityWorkspace(t, { allPending = false, scannerPendingOnly = false } = {}) {
   const bases = ['STEADY', 'CAP', 'NEWCOIN', 'CHOPPY'];
   const venues = ['binance', 'bybit'];
   const now = Math.floor(Date.now() / (8 * HOUR)) * (8 * HOUR) + 60_000;
   const listedOld = now - 120 * DAY;
-  const listedNew = now - 12 * DAY;
+  const listedNew = now - 15 * DAY;
   const exchanges = venues.map(id => ({
     id, name: id === 'binance' ? 'Binance' : 'Bybit', kind: 'cex', status: 'live',
     marketCount: bases.length, quoteCount: bases.length, lastMessageAt: now, error: null,
@@ -145,11 +145,21 @@ async function openStabilityWorkspace(t, { allPending = false } = {}) {
       return { schemaVersion: 1, generatedAt: liveNow, legs };
     },
   };
+  const scannerFundingHistory = scannerPendingOnly ? {
+    read({ pairs }) {
+      const legs = Object.create(null);
+      for (const pair of pairs) for (const key of [pair.longKey, pair.shortKey]) {
+        const leg = fundingLegs.get(key);
+        if (leg) legs[key] = { ...leg, status: 'pending', fetchedAt: null, coverage: null, records: [], backfillComplete: false };
+      }
+      return { schemaVersion: 1, generatedAt: Date.now(), legs };
+    },
+  } : fundingHistory;
   const scanner = createPerpetualScannerDataService({
     getSnapshot: snapshot,
     getMarket: (exchange, symbol) => catalog.get(`${exchange}:${symbol}`),
     marketMetrics,
-    fundingHistory,
+    fundingHistory: scannerFundingHistory,
   });
   const collector = {
     snapshot,
@@ -233,7 +243,7 @@ test('全新浏览器默认进入资金费套利与30天稳健严格门槛，支
   assert.equal(await stabilityToggle.getAttribute('aria-pressed'), 'false');
   await table.locator('tbody tr').filter({ hasText: 'NEWCOIN' }).first().waitFor();
   assert.equal(await table.locator('tbody tr').count(), 4);
-  assert.match(await table.locator('tbody tr').filter({ hasText: 'NEWCOIN' }).locator('[data-column="fundingStability30d"]').innerText(), /不足30天/);
+  await table.locator('tbody tr').filter({ hasText: 'NEWCOIN' }).locator('[data-column="fundingStability30d"]').getByText(/不足30天/).waitFor();
 
   await page.getByRole('button', { name: '价格套利', exact: true }).click();
   assert.match(await page.locator('.scanner-rank-head h2').innerText(), /价差排行/);
@@ -251,4 +261,17 @@ test('所有候选组合仍在回补 30 天历史时显示待补齐提示，点�
   assert.equal(await page.locator('[data-funding-stability-toggle]').getAttribute('aria-pressed'), 'false');
   await page.locator('.scanner-table-wrap tbody tr').filter({ hasText: 'STEADY' }).first().waitFor();
   assert.match(await page.locator('.scanner-table-wrap tbody tr').first().locator('[data-column="fundingStability30d"]').innerText(), /待补齐/);
+});
+
+test('存在成交额筛选时暂闭30天稳健，表格30天稳健列回退实时历史而非被冻结的旧 scannerData 遮蔽', async t => {
+  const { page } = await openStabilityWorkspace(t, { scannerPendingOnly: true });
+  await page.locator('#perpetual-filter-toggle').click();
+  await page.locator('[name="scanner-longVolume-min"]').fill('1000');
+  await page.locator('.scanner-range-close').click();
+  const empty = page.locator('.perp-empty');
+  await empty.getByText(/正在为候选组合补齐 30 天已结算资金费/).waitFor();
+  await empty.getByRole('button', { name: '暂闭30天稳健', exact: true }).click();
+  const steadyRow = page.locator('.scanner-table-wrap tbody tr').filter({ hasText: 'STEADY' }).first();
+  await steadyRow.waitFor();
+  await steadyRow.locator('[data-column="fundingStability30d"]').getByText(/90%/).waitFor();
 });

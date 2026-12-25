@@ -213,7 +213,10 @@ export function fundingStabilityRankScore(
   s30: Pick<FundingStabilityMetrics, 'meanDayPercent' | 'positiveRatio' | 'maxDrawdownPercent' | 'longestNegativeDays'>,
   s7?: Pick<FundingStabilityMetrics, 'positiveRatio'> | null,
 ): number {
-  if (!Number.isFinite(s30.meanDayPercent)) return Number.NEGATIVE_INFINITY;
+  if (!Number.isFinite(s30.meanDayPercent) || !Number.isFinite(s30.positiveRatio)
+    || !Number.isFinite(s30.maxDrawdownPercent) || !Number.isFinite(s30.longestNegativeDays)) {
+    return Number.NEGATIVE_INFINITY;
+  }
   if (s30.meanDayPercent <= 0) return zeroNorm(s30.meanDayPercent);
   const pos30 = Math.max(0, Math.min(1, s30.positiveRatio));
   const pos7 = s7 && Number.isFinite(s7.positiveRatio) ? Math.max(0, Math.min(1, s7.positiveRatio)) : pos30;

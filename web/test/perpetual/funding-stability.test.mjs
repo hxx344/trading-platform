@@ -239,4 +239,7 @@ test('fundingStabilityRankScore rewards higher steady carry and penalizes drawdo
   assert.ok(fundingStabilityRankScore(steady, { positiveRatio: 0.85 }) > fundingStabilityRankScore(lowPos, { positiveRatio: 0.85 }));
   assert.ok(fundingStabilityRankScore(steady, { positiveRatio: 1 }) > fundingStabilityRankScore(steady, { positiveRatio: 0.5 }));
   assert.equal(fundingStabilityRankScore(neg), -0.02);
+  assert.equal(fundingStabilityRankScore({ ...steady, positiveRatio: Number.NaN }), Number.NEGATIVE_INFINITY);
+  assert.equal(fundingStabilityRankScore({ ...steady, maxDrawdownPercent: Number.NaN }), Number.NEGATIVE_INFINITY);
+  assert.equal(fundingStabilityRankScore({ ...steady, longestNegativeDays: Number.POSITIVE_INFINITY }), Number.NEGATIVE_INFINITY);
 });

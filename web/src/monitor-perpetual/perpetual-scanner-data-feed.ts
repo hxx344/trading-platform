@@ -137,7 +137,10 @@ function mergeWindow(previous: FundingWindowTotal | undefined, incoming: Funding
   if (previous?.stability && !incoming.stability && incoming.status !== 'unsupported' && incoming.status !== 'partial'
     && scannerWindowMatches(previous, true, incoming.longListedAt, incoming.shortListedAt)
     && incoming.asOf !== null && incoming.asOf === previous.asOf) {
-    return { ...incoming, stability: previous.stability };
+    const stability = incoming.status === 'ready'
+      ? previous.stability
+      : { ...previous.stability, status: incoming.status, reason: incoming.reason || previous.stability.reason };
+    return { ...incoming, stability };
   }
   return incoming;
 }
@@ -153,11 +156,16 @@ function failedLeg(key: string, reason: string, previous?: PerpetualMarketMetric
   return { key, exchange: key.slice(0, split), symbol: key.slice(split + 1), identity: `missing:${key}`, fetchedAt: null, ...previous,
     status: 'error', error: reason, volume24h: { ...(previous?.volume24h ?? missing), error: reason }, openInterest: { ...(previous?.openInterest ?? missing), error: reason } };
 }
-function failedWindow(hours: FundingWindowHours, reason: string, previous?: FundingWindowTotal): FundingWindowTotal {
+function failedWindow(hours: FundingWindowHours, reason: string, previous?: FundingWindowTotal, wantStability = false): FundingWindowTotal {
+  const stability = previous?.stability
+    ? { ...previous.stability, status: 'error' as const, reason }
+    : wantStability && STABILITY_HOURS.has(hours)
+      ? { days: (hours / 24) as 3 | 7 | 30, status: 'error' as const, reason, validDays: 0, totalDays: (hours / 24) as 3 | 7 | 30, forward: null, reverse: null }
+      : undefined;
   return {
     hours, asOf: null, longPercent: null, shortPercent: null, netPercent: null, longCount: 0, shortCount: 0, ...previous,
     status: 'error', reason,
-    ...(previous?.stability ? { stability: { ...previous.stability, status: 'error', reason } } : {}),
+    ...(stability ? { stability } : {}),
   };
 }
 
@@ -479,11 +487,14 @@ export class PerpetualScannerDataCache {
     if (needed.metrics) entry.metrics = { ...state, round: this.round, missing: new Set([entry.pair.longKey, entry.pair.shortKey]),
       value: Object.fromEntries([entry.pair.longKey, entry.pair.shortKey]
       .map(leg => [leg, failedLeg(leg, reason, entry.metrics?.value?.[leg])])) };
-    for (const hours of needed.historyHours) entry.history.set(hours, {
-      ...state,
-      stabilityAttempted: Boolean(needed.stability && STABILITY_HOURS.has(hours)) || entry.history.get(hours)?.stabilityAttempted,
-      value: failedWindow(hours, reason, entry.history.get(hours)?.value),
-    });
+    for (const hours of needed.historyHours) {
+      const wantStability = Boolean(needed.stability && STABILITY_HOURS.has(hours));
+      entry.history.set(hours, {
+        ...state,
+        stabilityAttempted: wantStability || entry.history.get(hours)?.stabilityAttempted,
+        value: failedWindow(hours, reason, entry.history.get(hours)?.value, wantStability),
+      });
+    }
     this.waiting.delete(key);
     this.lastBuild = -Infinity;
   }
@@ -557,16 +568,17 @@ export class PerpetualScannerDataCache {
             nextReadAt: now + (terminal ? PERPETUAL_MARKET_METRICS_REFRESH_MS : POLL_MS) };
         }
         for (const hours of needed.historyHours) {
-          const window = report.history[key]?.[hours];
-          const incoming = window ?? failedWindow(hours, '接口未返回该组合窗口', entry.history.get(hours)?.value);
           const wantStability = Boolean(needed.stability && STABILITY_HOURS.has(hours));
-          const terminal = incoming.status !== 'pending' && (!wantStability || incoming.stability?.status !== 'pending');
+          const window = report.history[key]?.[hours];
           const previous = entry.history.get(hours);
+          const incoming = window ?? failedWindow(hours, '接口未返回该组合窗口', previous?.value, wantStability);
+          const terminal = incoming.status !== 'pending' && (!wantStability || incoming.stability?.status !== 'pending');
           if (previous?.value?.status === 'ready' && incoming.status !== 'ready') this.lastBuild = -Infinity;
+          const merged = rememberListings(mergeWindow(previous?.value, incoming), entry.pair);
           entry.history.set(hours, {
-            value: rememberListings(mergeWindow(previous?.value, incoming), entry.pair),
+            value: merged,
             terminal,
-            stabilityAttempted: wantStability || previous?.stabilityAttempted,
+            stabilityAttempted: wantStability || merged.stability !== undefined,
             failure: window ? undefined : '历史窗口未返回',
             nextReadAt: now + (!window ? FAILURE_MS : terminal ? HISTORY_REFRESH_MS : POLL_MS),
           });

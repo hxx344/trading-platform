@@ -164,4 +164,61 @@ test('stability=true attaches bidirectional 3/7/30d stability, validates boolean
   assert.equal(busy.status, 'error');
   assert.equal(busy.stability.status, 'error');
   assert.match(busy.stability.reason, /繁忙/);
+
+  // P1-1: pending leg still holding full 30d coverage (e.g. settlement-collector head.empty >= 1)
+  // must NOT return stability.status='ready' or bypass L049 freshness checks when asOf is null.
+  let pendingNow = NOW;
+  const pendingWithCoverageService = createPerpetualScannerDataService({
+    clock: () => pendingNow,
+    getSnapshot: () => ({ quotes: markets }),
+    getMarket: (exchange, symbol) => catalog.get(`${exchange}:${symbol}`),
+    fundingHistory: {
+      read() {
+        return {
+          legs: {
+            'a:BTCUSDT': { ...legA, status: 'pending' },
+            'b:BTCUSDT': legB,
+          },
+        };
+      },
+    },
+  });
+  const pendingWin = pendingWithCoverageService.read({ pairs: [pair], metrics: false, historyHours: [720], stability: true }).history[scannerDataPairKey(pair)][720];
+  assert.equal(pendingWin.status, 'pending');
+  assert.equal(pendingWin.asOf, null);
+  assert.equal(pendingWin.stability.status, 'pending');
+  assert.equal(pendingWin.stability.forward, null);
+  assert.equal(pendingWin.stability.reverse, null);
+  pendingNow = NOW + PERPETUAL_FUNDING_STALE_MS + 60_000;
+  const pendingWinLater = pendingWithCoverageService.read({ pairs: [pair], metrics: false, historyHours: [720], stability: true }).history[scannerDataPairKey(pair)][720];
+  assert.equal(pendingWinLater.stability.status, 'pending');
+  assert.equal(pendingWinLater.stability.forward, null);
+
+  // Defensive client fail-closed: synthetic asOf=null + ready stability is downgraded, and ahead-of-clock asOf is stale.
+  const corruptedNullAsOf = {
+    history: {
+      [scannerDataPairKey(pair)]: {
+        720: {
+          ...canonical[720],
+          status: 'pending',
+          asOf: null,
+          netPercent: null,
+          stability: canonical[720].stability,
+        },
+      },
+    },
+  };
+  const guardedNull = scannerDataStabilityForPair(corruptedNullAsOf, pair, 720, NOW);
+  assert.equal(guardedNull.status, 'pending');
+  assert.equal(guardedNull.metrics, null);
+  const aheadReport = {
+    history: {
+      [scannerDataPairKey(pair)]: {
+        720: { ...canonical[720], asOf: NOW + 30_000 },
+      },
+    },
+  };
+  const guardedAhead = scannerDataStabilityForPair(aheadReport, pair, 720, NOW);
+  assert.equal(guardedAhead.status, 'stale');
+  assert.equal(guardedAhead.metrics, null);
 });

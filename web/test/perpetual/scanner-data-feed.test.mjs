@@ -911,3 +911,72 @@ test('stability report validation rejects malformed stability payloads and cache
   assert.equal(f.reports.at(-1).history[key]?.[720]?.stability, undefined);
   f.feed.stop();
 });
+
+test('stabilityAttempted resets when a newer non-stability refresh drops stability, same-asOf error downgrades stability, and cold-start failure populates error stability', async () => {
+  const p = pair(2), key = scannerDataPairKey(p);
+  const validMetrics = { positiveDays: 27, positiveRatio: 27 / 30, worstDayPercent: -0.01, longestNegativeDays: 1, maxDrawdownPercent: 0.03, meanDayPercent: 0.08 };
+  const revMetrics = { positiveDays: 3, positiveRatio: 3 / 30, worstDayPercent: -0.1, longestNegativeDays: 12, maxDrawdownPercent: 2.4, meanDayPercent: -0.08 };
+  const time = runtime(), cache = createPerpetualScannerDataCache();
+  let mode = 'ready';
+  let asOf = NOW;
+  const f = fixture(async req => {
+    const base = response(req);
+    const win = base.history[key]?.[720];
+    if (win) {
+      win.asOf = asOf;
+      if (mode === 'error') {
+        win.status = 'error';
+        win.reason = '上游短暂故障';
+      } else if (req.stability) {
+        win.stability = { days: 30, status: 'ready', reason: '', validDays: 30, totalDays: 30, forward: validMetrics, reverse: revMetrics };
+      }
+    }
+    return base;
+  }, { cache, time });
+
+  // 1. Initial stability=true fetch succeeds.
+  f.feed.setSelection([p], { metrics: false, historyHours: [720], stability: true });
+  f.feed.setActive(true);
+  await settle();
+  assert.equal(f.requests.length, 1);
+  assert.equal(f.reports.at(-1).history[key][720].stability?.status, 'ready');
+
+  // 2. Disable stability while keeping 720h history; 5m refresh arrives with same asOf but error status -> downgrades retained stability to error.
+  f.feed.setSelection([p], { metrics: false, historyHours: [720] });
+  mode = 'error';
+  await time.advance(300_000);
+  await settle();
+  assert.equal(f.requests.length, 2);
+  assert.equal(f.requests[1].request.stability, undefined);
+  assert.equal(f.reports.at(-1).history[key][720].stability?.status, 'error');
+
+  // 3. Another 5m refresh arrives with newer asOf and no stability -> drops previous.stability and clears stabilityAttempted.
+  mode = 'ready';
+  asOf = NOW + 600_000;
+  await time.advance(300_000);
+  await settle();
+  assert.equal(f.requests.length, 3);
+  assert.equal(f.reports.at(-1).history[key][720].stability, undefined);
+
+  // 4. Re-enable stability 10s later (well within 5m refresh) -> upgrades immediately instead of stalling 5m!
+  await time.advance(10_000);
+  f.feed.setSelection([p], { metrics: false, historyHours: [720], stability: true });
+  await settle();
+  assert.equal(f.requests.length, 4);
+  assert.equal(f.requests[3].request.stability, true);
+  assert.equal(f.reports.at(-1).history[key][720].stability?.status, 'ready');
+  f.feed.stop();
+
+  // 5. Cold-start stability=true failure synthesizes stability.status='error' instead of leaving stability undefined.
+  const coldTime = runtime(), coldCache = createPerpetualScannerDataCache();
+  const failing = fixture(async () => { throw new Error('network down'); }, { cache: coldCache, time: coldTime });
+  failing.feed.setSelection([p], { metrics: false, historyHours: [720], stability: true });
+  failing.feed.setActive(true);
+  await settle();
+  const errWin = failing.reports.at(-1).history[key][720];
+  assert.equal(errWin.status, 'error');
+  assert.equal(errWin.stability?.status, 'error');
+  assert.equal(errWin.stability?.days, 30);
+  assert.equal(errWin.stability?.forward, null);
+  failing.feed.stop();
+});

@@ -70,6 +70,7 @@ export interface PerpetualScannerTableProps {
   effectivePageMetrics: Record<string, PerpetualMarketMetricsLeg> | undefined;
   fundingHistoryReport: PerpetualFundingHistoryReport | null;
   scannerHistoryHours: readonly number[];
+  scannerStabilityActive: boolean;
   scannerData: PerpetualScannerDataReport | null;
   groups: ScannerRowGroup<PerpetualSpread>[] | null;
   rankingLength: number;
@@ -107,7 +108,7 @@ export function PerpetualScannerTable(props: PerpetualScannerTableProps) {
     depthReport, targetNotional,
     qualities, favoritePairs, qualityReport, fundingScenarios, capitalAssumptions, principal,
     rowGroups, openGroup, openPageGroup, shownChildren, lastShownKey,
-    effectivePageMetrics, fundingHistoryReport, scannerHistoryHours, scannerData,
+    effectivePageMetrics, fundingHistoryReport, scannerHistoryHours, scannerStabilityActive, scannerData,
     groups, rankingLength, visiblePage, totalPages, itemPageSize,
     rangeEmptyMessage, emptyMessage, detailTab, renderDetailContent,
     onUpdateFilters, onChangeScannerSort, onInspect, onOpenChart, onToggleFavorite, onToggleGroup,
@@ -167,7 +168,7 @@ export function PerpetualScannerTable(props: PerpetualScannerTableProps) {
           row, rowKey, pairLabel, isVar, varMeta, varNativeMeta, nativeImportOptions, crossExAvailable, readNow, now, paused,
           staleAfterMs, allVenues, filters, netSort, fundingSort, targetNotional, depthEntry: isVar ? undefined : depthReport?.items[rowKey], quality, history, shortTerm, qualityGeneratedAt: qualityReport?.generatedAt ?? null, fundingSpread, annualized,
           rowCapital, rowRoc, breakEven, capitalAssumptions, principal, varPrefs, varStatsUnsupported,
-          effectivePageMetrics, fundingHistoryReport, scannerHistoryHours, scannerData,
+          effectivePageMetrics, fundingHistoryReport, scannerHistoryHours, scannerStabilityActive, scannerData,
           onInspect: (target, toggle, tab) => onInspect(target, toggle, tab),
           onOpenChart,
         });

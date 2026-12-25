@@ -1038,7 +1038,8 @@ v0.113.0 之后复查实盘链路，剩下四类问题：
   - 仅放行 1 个并发分析 Worker（并发返 `429 lead_analyze_busy`），以 `{ workerData, env: {}, execArgv: [] }` 启动（L211），Worker 内以 `{ readOnly: true }` 与 `PRAGMA query_only=ON; BEGIN` 查询；
   - 超时设为 `ANALYZE_TIMEOUT_MS = 7,500 ms`（`504 analyze_timeout`，严格低于 10s DEX IPC 读超时）。
 - **无损重建与统计口径**：
-  - 全查询跨度（1 小时–7 天）统计事件、时段均值桶与各源横向对比排行榜（`leaderboard` 含对三 DEX 综合中位延迟及 `500 ms` 收益率互相关得出的 `vsBinancePerpMs` / `vsBinancePerpCorr`）；
+  - 事件统计、时段均值桶与各源横向对比排行榜共用 1 小时至 7 天的请求窗口，按事件时间、行号取各源合计最新 20 万条（#275，R2，回滚 v0.381.0）。GET 与 POST 的 `lead/analyze` 保留原 `from/to`，`eventTruncated` 表示是否截断，`eventRange` 给出所取行数、首末毫秒、丢弃数量（截断时未知，返回 null）和最早毫秒是否只保留部分事件。截断时排名与分桶只代表保留的事件。`eventCount` 仍按选中源计数。原测速页已下线。
+  - 排行榜（`leaderboard` 含对三 DEX 综合中位延迟及 `500 ms` 收益率互相关得出的 `vsBinancePerpMs` / `vsBinancePerpCorr`）；
   - 稀疏网格只读取末端最多 6 小时（超 6 小时置 `xcorrTruncated = true`），严格按 `(source, run_id)`、`ended_at` 与 `seg_id`/`mid === null` 断线哨兵重建，且 `LeadTracker` 30s 最后锚点与 Worker `MAX_STALE_SLOTS = 300`（30s）配合确保静默总外推严格 `<= 60s`；相对涨跌幅走势图自动收敛至实际有效起止区间均匀抽取 `<= 300` 点；前端 `web/src/api.ts` 将 `POST /api/varlighter/lead/analyze` 纳入 `query` 只读白名单，避免超时被误报成未知写入。
 - **路由清单**：`GET lead`、`POST lead/watchers/add`、`POST lead/watchers/toggle`、`POST lead/watchers/remove`、`POST lead/analyze`、`POST lead/clear`、`POST lead/catalog`。
 

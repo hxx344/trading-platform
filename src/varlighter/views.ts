@@ -691,6 +691,15 @@ export interface LeadAnalyzeView {
   to: number;
   xcorrFrom: number;
   xcorrTo: number;
+  /** 排名和分桶使用的所有来源合计。截断后不再扫描整窗计数。 */
+  eventTruncated: boolean;
+  eventRange: {
+    retained: number;
+    omitted: number | null;
+    firstAt: number | null;
+    lastAt: number | null;
+    partialFirstMs: boolean;
+  };
   xcorrTruncated: boolean;
   gridTruncated: boolean;
   bucketMs: number;

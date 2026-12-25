@@ -218,6 +218,7 @@ interface LeadAnalyzeSnapshot {
   dataRange: { firstAt: number | null; lastAt: number | null };
   watcherConfig: LeadWatcherConfig | null;
   eventRows: RawLeadEventRow[];
+  eventRange: LeadAnalyzeView['eventRange'];
   xcorrFrom: number;
   xcorrTo: number;
   xcorrTruncated: boolean;
@@ -252,10 +253,18 @@ function readLeadAnalyzeSnapshot(db: DatabaseSync, job: LeadAnalyzeJob): LeadAna
     SELECT id, run_id AS runId, lead_source AS leadSource, at, direction, base_mid AS baseMid, trigger_mid AS triggerMid, move_bps AS moveBps, venues_json AS venuesJson
     FROM lead_events
     WHERE symbol = ? AND at >= ? AND at <= ?
-    ORDER BY at DESC
+    ORDER BY at DESC, id DESC
     LIMIT ?
   `).all(symbol, from, to, MAX_EVENT_READ_ROWS + 1) as RawLeadEventRow[];
-  const eventRows = (rawEventDesc.length > MAX_EVENT_READ_ROWS ? rawEventDesc.slice(0, MAX_EVENT_READ_ROWS) : rawEventDesc).reverse();
+  const extra = rawEventDesc.length > MAX_EVENT_READ_ROWS ? rawEventDesc.pop() : undefined;
+  const eventRows = rawEventDesc.reverse();
+  const eventRange = {
+    retained: eventRows.length,
+    omitted: extra ? null : 0,
+    firstAt: eventRows[0]?.at ?? null,
+    lastAt: eventRows.at(-1)?.at ?? null,
+    partialFirstMs: !!extra && extra.at === eventRows[0].at,
+  };
 
   const xcorrTo = to;
   const xcorrFrom = Math.max(from, to - LEAD_XCORR_MAX_WINDOW_MS);
@@ -290,7 +299,7 @@ function readLeadAnalyzeSnapshot(db: DatabaseSync, job: LeadAnalyzeJob): LeadAna
     }
   }
 
-  return { dataRange, watcherConfig, eventRows, xcorrFrom, xcorrTo, xcorrTruncated, gridRows, gridTruncated, runEndMap };
+  return { dataRange, watcherConfig, eventRows, eventRange, xcorrFrom, xcorrTo, xcorrTruncated, gridRows, gridTruncated, runEndMap };
 }
 
 function computeLeadAnalyze(snapshot: LeadAnalyzeSnapshot, job: LeadAnalyzeJob): LeadAnalyzeView {
@@ -304,7 +313,7 @@ function computeLeadAnalyze(snapshot: LeadAnalyzeSnapshot, job: LeadAnalyzeJob):
     return watcherConfig?.targets[source] ?? symbol;
   };
 
-  // 2. 按 leadSource 分组累计全窗口事件
+  // 2. 按 leadSource 分组累计本次实际读取的事件
   const seenLeads = new Set<LeadRefSource>(Object.keys(watcherConfig?.leads ?? {}) as LeadRefSource[]);
   const seenVenues = new Set<LeadVenue>(Object.keys(watcherConfig?.targets ?? {}) as LeadVenue[]);
   const eventCounts = new Map<LeadRefSource, number>();
@@ -578,6 +587,8 @@ function computeLeadAnalyze(snapshot: LeadAnalyzeSnapshot, job: LeadAnalyzeJob):
     to,
     xcorrFrom,
     xcorrTo,
+    eventTruncated: snapshot.eventRange.omitted !== 0,
+    eventRange: snapshot.eventRange,
     xcorrTruncated,
     gridTruncated,
     bucketMs,

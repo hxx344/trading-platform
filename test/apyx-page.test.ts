@@ -2526,3 +2526,63 @@ test('ApyxFeed.refreshNow 显式透传 bypassEmptyCache: true，常规 pollOnce 
   assert.equal(captured.length, 2);
   assert.equal(captured[1]?.bypassEmptyCache, true);
 });
+
+test('#265 普通轮询在途时并发手动请求共享一次穿透，取消单个等待不丢已注资的非核心池', async t => {
+  const marketId = '0x' + 'b'.repeat(64);
+  const row = {
+    chain_id: 1, market_id: marketId, collateral_token: APYX_CONTRACTS.apyUsd, loan_token: APYX_CONTRACTS.usdc,
+    oracle_address: APYX_CONTRACTS.morphoApyUsdcOracle, irm_address: APYX_CONTRACTS.adaptiveCurveIrm,
+    lltv_wad: '860000000000000000',
+  };
+  let stateReads = 0;
+  const client = createApyxMorphoClient({
+    fetchImpl: async url => {
+      const u = new URL(url);
+      if (u.pathname.endsWith('/blue/markets')) {
+        const all = !u.searchParams.has('listed') && !u.searchParams.has('loan_token');
+        return Response.json({ data: all ? [row] : [], cursor: null });
+      }
+      if (u.pathname.endsWith('/state')) {
+        const supply = ++stateReads === 1 ? '0' : '1000000000';
+        return Response.json({ data: {
+          chain_id: 1, market_id: marketId, last_accrual_timestamp: 1_775_386_000,
+          total_supply_assets: supply, total_supply_shares: supply, total_borrow_assets: '0', total_borrow_shares: '0',
+          fee_wad: '0', rate_at_target_per_second_wad: '2000000000',
+        } });
+      }
+      if (u.pathname.endsWith('/price')) return Response.json({ data: { price: 1 } });
+      throw new Error('unexpected path');
+    },
+  });
+  let start!: () => void, release!: () => void;
+  const started = new Promise<void>(resolve => { start = resolve; });
+  const resume = new Promise<void>(resolve => { release = resolve; });
+  const modes: boolean[] = [];
+  const feed = createApyxFeed({
+    enableBackfill: false, refreshCooldownMs: 0, log() {},
+    fetchImpl: async () => { throw new Error('离线'); },
+    morpho: { async fetchMarkets(...args) {
+      modes.push(!!args[4]?.bypassEmptyCache);
+      if (modes.length === 2) { start(); await resume; }
+      return client.fetchMarkets(...args);
+    } },
+  });
+  t.after(() => { release(); feed.close(); });
+  assert.deepEqual((await feed.pollOnce()).morpho.markets, []);
+  assert.equal(stateReads, 1);
+  const ordinary = feed.pollOnce();
+  await started;
+  const stop = new AbortController();
+  const cancelled = feed.refreshNow(stop.signal);
+  const manual = [feed.refreshNow(), feed.refreshNow()];
+  stop.abort();
+  await assert.rejects(cancelled, { name: 'AbortError' });
+  release();
+  assert.deepEqual((await ordinary).morpho.markets, []);
+  for (const refreshed of await Promise.all(manual)) {
+    assert.equal(refreshed.refreshed, true);
+    assert.deepEqual(refreshed.snapshot.morpho.markets.map(m => [m.marketId, m.supplyAssets]), [[marketId, 1000]]);
+  }
+  assert.deepEqual(modes, [false, false, true]);
+  assert.equal(stateReads, 2);
+});

@@ -1659,3 +1659,31 @@ test('R3 P1-29：lead-runtime-worker 异常退出自动指数退避重启，RPC 
     await proxy.idle();
   }
 });
+
+test('#275 事件统计按全源总量区分正好 20 万与截断，同毫秒按行号稳定取最新', () => {
+  const store = openLeadStore(':memory:');
+  try {
+    const job = { file: ':memory:', symbol: 'CAP', leadSource: 'binance_spot' as const, from: 1, to: 300000 };
+    const analyze = () => analyzeLeadDatabase(store.db, job);
+    assert.deepEqual(analyze().eventRange, { retained: 0, omitted: 0, firstAt: null, lastAt: null, partialFirstMs: false });
+    store.db.exec(`
+      WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i < 200000)
+      INSERT INTO lead_events(symbol,run_id,lead_source,at,direction,base_mid,trigger_mid,move_bps,threshold_bps,follow_bps,venues_json)
+      SELECT 'CAP', 1, i%2, MAX(2,i), 1, 100, 101, 100, 10, 5, '{}' FROM n;
+    `);
+    const full = analyze();
+    assert.equal(full.eventTruncated, false);
+    assert.equal(full.eventCount, 100000);
+    assert.deepEqual(full.eventRange, { retained: 200000, omitted: 0, firstAt: 2, lastAt: 200000, partialFirstMs: false });
+    store.db.exec("INSERT INTO lead_events VALUES (NULL, 'CAP', 1, 0, 200001, 1, 100, 101, 100, 10, 5, '{}')");
+    const capped = analyze();
+    assert.equal(capped.eventTruncated, true);
+    assert.deepEqual(capped.eventRange, { retained: 200000, omitted: null, firstAt: 2, lastAt: 200001, partialFirstMs: true });
+    assert.equal(capped.eventCount, 99999);
+    assert.equal(capped.buckets.reduce((sum, bucket) => sum + bucket.events, 0), 99999);
+    assert.equal(capped.from, 1);
+    assert.equal(capped.to, 300000);
+    assert.equal(capped.xcorrTruncated, false);
+    assert.equal(capped.gridTruncated, false);
+  } finally { store.close(); }
+});

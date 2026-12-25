@@ -1429,7 +1429,7 @@ Bitget 只有 BTC、ETH、SOL 三个合约走 WebSocket，其余合约靠每 5 �
 
 `src/monitor/perpetual.ts` 将随订阅更新的报价索引提供给 `src/vendor/perpetual-{scanner-data,price-history,funding-history,market-metrics}-service.mjs` 的同步校验。兼容原快照来源，保持各入口原有的目录、合约身份和输入限制。筛选和市场指标仍校验下架时间，价格和费率历史沿用原先的校验范围。停止、重置、移除沿用原索引清理，不保留第二份快照。`src/monitor/settlement-collector.ts` 仅记结算条款，`src/vendor/funding-schedule.ts` 和 `perpetual-funding-history.ts` 减少临时数组。保留上市代次、结算窗口、缺口、报价时效和过期语义。错误与缺档仍显示缺失，禁止推断费率为零。不改调度、数据库、交易和告警。随[运行指标更新](observability.md)回滚到 v0.365.1。
 
-## 合约价差真实性筛选、2 万 U 往返深度与秒级持续性（R2，2026-12-25，回滚基线 `v0.381.1`）
+## 合约价差真实性筛选、2 万 U 往返深度与秒级持续性（R2，2026-12-25，回滚基线 `v0.383.0`）
 
 针对合约价差机会中常见的薄盘口、宽点差、盘口偏离标记价、下架/只减仓、同名异币假价差与短时脉冲问题，围绕资金费套利与单腿 `>= 20,000 USDT` 场景增加端到端真实性治理，仅涉及只读行情、筛选、内存环与受控后台公共深度，不改动交易执行、账户凭据与 `perpetual-cache.sqlite` 结构：
 
@@ -1446,4 +1446,4 @@ Bitget 只有 BTC、ETH、SOL 三个合约走 WebSocket，其余合约靠每 5 �
   - `evaluateFundingReadiness` 综合目标规模往返深度、秒级持续性、微观盘口健康度及 24h/7d 已实现费差并标注疑似单期脉冲。
 - **前端预设、真实性防线与优先核对（`web/src/monitor-perpetual/`）**：
   - 新增 `market-monitor:perpetual-truth:v1` 偏好（第 9 项，兼容旧 8 项工作台导入导出）、紧凑预设菜单（`CrossEx · 2万U 资金费/价差` 4 所默认 + `含 Hyperliquid` 5 所跨币切换，未启用 CrossEx 时零泄露并保留 `全所 · 2万U 资金费`）、筛选面板内「真实性与流动性防线」、`深度 / 回本` 列（v3→v4 迁移）与排序、详情页 2 万 U 默认与往返摩擦卡片，以及桌面表格详情区 `overflow-y: auto` 纵向滚动修复。
-- **审查与回滚**：详见 [审查记录](reviews/2026-12-25-perpetual-opportunity-truth.md)。零配置与数据库结构迁移，回滚直接执行 `sudo bash install.sh --version v0.381.1`。
+- **审查与回滚**：详见 [审查记录](reviews/2026-12-25-perpetual-opportunity-truth.md)。零配置与数据库结构迁移，回滚直接执行 `sudo bash install.sh --version v0.383.0`。

@@ -117,6 +117,7 @@ export const EXEMPT_WRITE_ROUTES: readonly ExemptWriteRoute[] = [
   exempt('monitor:perpetual_scanner_data', 'POST', '/api/monitor/perpetual/scanner-data', 'readonly_query', '合约价差筛选汇总只读查询'),
   exempt('monitor:perpetual_price_history', 'POST', '/api/monitor/perpetual/price-history', 'readonly_query', '合约价差双腿小时收盘历史只读查询'),
   exempt('monitor:perpetual_quality', 'POST', '/api/monitor/perpetual/quality', 'readonly_query', '合约价差质量指标只读查询'),
+  exempt('monitor:perpetual_depth_verify', 'POST', '/api/monitor/perpetual/depth-verify', 'readonly_query', '合约价差后台 2 万 U 往返深度只读复核'),
   exempt('monitor:perpetual_alerts', 'PUT', '/api/monitor/perpetual/alerts', 'alert_preference', '合约价差监控告警规则设置（复用既有告警通道）'),
   exempt('monitor:perpetual_alerts_reviews', 'POST', '/api/monitor/perpetual/alerts/reviews', 'alert_preference', '合约价差监控告警人工复核标记'),
   exempt('monitor:perpetual_paper', 'POST', '/api/monitor/perpetual/paper', 'observe_or_paper', '合约价差模拟盘持仓记账，不连接真实交易账户'),

@@ -29,6 +29,7 @@ export const MONITOR_WRITE_ROUTES: readonly { readonly method: 'POST' | 'PUT'; r
   { method: 'POST', path: '/api/monitor/perpetual/scanner-data' },
   { method: 'POST', path: '/api/monitor/perpetual/price-history' },
   { method: 'POST', path: '/api/monitor/perpetual/quality' },
+  { method: 'POST', path: '/api/monitor/perpetual/depth-verify' },
   { method: 'PUT', path: '/api/monitor/perpetual/alerts' },
   { method: 'POST', path: '/api/monitor/perpetual/alerts/reviews' },
   { method: 'POST', path: '/api/monitor/perpetual/paper' },

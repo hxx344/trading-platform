@@ -1,4 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
+import { BAND_CELLS, isBandKey, type BandKey } from '../../../src/service/dependency-bands.ts';
 import type { ServiceConnection } from './host-status.ts';
 import { api } from '../api.ts';
 import { More } from '../shared/HistoryMore.tsx';
@@ -6,7 +7,7 @@ import { StatePanel, TableEmpty } from '../StateViews.tsx';
 import { stamp } from '../labels.ts';
 import { useLiveResource } from '../use-live-resource.ts';
 import {
-  HISTORY_LIMIT, HISTORY_RANGES, NOTICE_TEXT, appendOlder, deliveryText, durationText, eventCursor, eventStateClass, eventStateText, historyPath, incidentCells, refreshOlder, shownEvents, timelineRows,
+  HISTORY_LIMIT, HISTORY_RANGES, NOTICE_TEXT, appendOlder, deliveryText, durationText, eventCursor, eventStateClass, eventStateText, historyBands, historyPath, incidentCells, refreshOlder, shownEvents, timelineRows,
   type DependencyEvent, type DependencyHistoryPage, type HistoryRange, type OlderEvents,
 } from './dependency-history-view.ts';
 import './dependency-history.css';
@@ -44,9 +45,10 @@ function IncidentBands({ connections, hostFailed, page, items, partial, filter }
   page: DependencyHistoryPage; items: DependencyEvent[]; partial: boolean; filter: string;
 }) {
   // Heartbeats have current status but no corresponding incident recorder. Never infer a history for them.
-  const rows = connections.filter(link => ['market', 'dex', 'control', 'perpetual'].includes(link.id)
+  const rows = connections.filter((link): link is ServiceConnection & { id: BandKey } => isBandKey(link.id)
     && (!filter || link.id === filter || (link.id === 'perpetual' && filter.startsWith('feed:'))));
   if (!rows.length) return null;
+  const bands = historyBands(page, items, partial);
   const label = (t: number) => new Date(t).toLocaleString('zh-CN', {
     ...(page.to - page.from > 86_400_000 ? { month: '2-digit', day: '2-digit' } as const : {}),
     hour: '2-digit', minute: '2-digit', hour12: false,
@@ -55,12 +57,13 @@ function IncidentBands({ connections, hostFailed, page, items, partial, filter }
     <div className="incident-key"><span><i className="clear" />无故障记录</span><span><i className="incident" />故障</span>
       <span><i className="unknown" />未知</span><b>{hostFailed ? '上次连线' : '当前连线'}</b></div>
     {rows.map(link => {
-      const events = items.filter(item => link.id === 'perpetual' ? item.key.startsWith('feed:') : item.key === link.id);
-      const cells = incidentCells(page, events, partial);
+      const cells = incidentCells(bands, link.id);
       const name = filter.startsWith('feed:') ? filter.slice(5) : link.label;
+      const faults = cells.filter(v => v === 'incident' || v === 'mixed').length;
+      const unknown = cells.filter(v => v === 'unknown' || v === 'mixed').length;
       return <div className="incident-line" key={link.id}>
         <span>{name}</span>
-        <div className="incident-series" role="img" aria-label={name + '，已载入 ' + events.length + ' 条故障记录' + (cells.some(v => v === 'unknown' || v === 'mixed') ? '，包含未知时段' : '')}>
+        <div className="incident-series" role="img" aria-label={`${name}，共 ${cells.length} 格，${faults} 格有故障记录，${unknown} 格包含未知时段`}>
           {cells.map((tone, i) => <i key={i} className={tone} />)}
         </div>
         {filter.startsWith('feed:') ? <span>—</span> : <span className={hostFailed ? 'unknown' : link.state} title={link.detail}>{hostFailed ? '上次' : ''}{STATE_LABEL[link.state]}</span>}
@@ -137,9 +140,10 @@ export function DependencyHistory({ onExpired, connections, hostFailed }: Links 
       </select>
       {page?.run && <small>最近采样 {stamp(page.run.lastSeenAt)}</small>}
     </div>
-    <p className="panel-note">按本机时间显示故障记录。斜纹表示缺少采样、前一次运行或记录未载全。无记录不代表持续健康。<span>通知时间与实际恢复时间分开列出。</span></p>
+    <p className="panel-note">本机时间{page?.available && `，每格 ${(page.to - page.from) / BAND_CELLS / 60_000} 分钟`}。斜纹表示采样或记录不全，黄色斜纹表示其间也有故障。无记录不代表持续健康。<span>通知和恢复时间分开列出。</span></p>
     {page && !page.available ? <p className="panel-note err">时间线不可用：{page.error ?? '未知原因'}（巡检与告警照常）</p> : null}
     {page?.writes.failing ? <p className="panel-note err">历史写入失败（自 {stamp(page.writes.since)}）：{page.writes.lastError ?? '未知原因'}；待写 {page.writes.unwritten} 条，巡检与告警照常</p> : null}
+    {page && page.writes.dropped > 0 ? <p className="panel-note err">本次运行有 {page.writes.dropped} 条记录未能保存，巡检历史不完整。</p> : null}
     {live.error && page ? <p className="panel-note err">刷新失败：{live.error.message}（显示的是上次结果）</p> : null}
     {!page
       ? live.status === 'error' || live.status === 'offline' ? <StatePanel kind="error" title="读取依赖故障时间线失败" detail={live.error?.message ?? '网络离线'} /> : <StatePanel kind="loading" title="加载中…" />

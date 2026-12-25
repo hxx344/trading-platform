@@ -1,6 +1,8 @@
 // The dependency incident timeline of the status page (DependencyHistory.tsx): the request path, the wording of each
 // state and delivery, and the order of events and unsampled stretches. Kept free of the DOM so the server-side tests
 // can import it. The answer's shape is src/service/dependency-history.ts's HistoryPage.
+import { dependencyBands, type BandKey, type DependencyBands } from '../../../src/service/dependency-bands.ts';
+
 export type EventState = 'open' | 'recovered-pending' | 'recovered' | 'unknown' | 'unwatched';
 export type NoticeKind = 'alert' | 'repeat' | 'recovery' | 'late-recovery';
 export interface NoticeView { kind: NoticeKind; queuedAt: number; outboxId: number | null; delivery: 'sent' | 'pending' | 'retrying' | 'log-only' | 'unknown'; deliveredAt: number | null; attempts: number | null; lastError: string | null; nextAt: number | null }
@@ -18,6 +20,7 @@ export interface DependencyHistoryPage {
   available: boolean; error: string | null; now: number; from: number; to: number; retentionMs: number;
   items: DependencyEvent[]; next: string | null; keys: { key: string; title: string; subject: string }[]; gaps: DependencyGap[];
   run: { startedAt: number; lastSeenAt: number | null } | null;
+  bands?: DependencyBands;
   writes: { failing: boolean; since: number | null; lastError: string | null; unwritten: number; dropped: number };
 }
 
@@ -124,16 +127,16 @@ export function timelineRows(events: readonly DependencyEvent[], gaps: readonly 
   return rows.sort((a, b) => b.at - a.at).map(({ at: _, ...row }) => row as TimelineRow);
 }
 
-/** Summarise only observed incidents. Missing samples and unqueried history are not uptime. */
-export function incidentCells(page: DependencyHistoryPage, events: readonly DependencyEvent[], partial: boolean) {
-  const step = (page.to - page.from) / 60;
-  const start = page.run?.startedAt ?? page.to;
-  const seen = page.run?.lastSeenAt ?? page.from;
-  return Array.from({ length: 60 }, (_, index) => {
-    const from = page.from + index * step, to = from + step;
-    const unknown = partial || page.writes.failing || page.writes.dropped > 0 || from < start || from >= seen
-      || page.gaps.some(gap => gap.from < to && gap.to > from);
-    const incident = events.some(item => item.detectedAt < to && (item.recoveredAt ?? item.lastEvidenceAt) >= from);
+/** The newest snapshot stands alone. Older servers only prove coverage for the current run and complete pages. */
+export function historyBands(page: DependencyHistoryPage, events: readonly DependencyEvent[], partial: boolean) {
+  const reliable = page.available && !page.writes.failing && page.writes.dropped === 0;
+  if (reliable && page.bands) return page.bands;
+  return dependencyBands(page, page.run, [], page.gaps, events, reliable && !partial ? page.from : Infinity);
+}
+
+export function incidentCells(bands: DependencyBands, key: BandKey) {
+  return bands.incidents[key].map((incident, index) => {
+    const unknown = !bands.sampled[index];
     return incident ? unknown ? 'mixed' : 'incident' : unknown ? 'unknown' : 'clear';
   });
 }

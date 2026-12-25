@@ -2,6 +2,10 @@
 import { homeViews } from './loading-fixture.mjs';
 import assert from 'node:assert/strict';
 import { after, before, describe, test } from 'node:test';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { openDependencyHistory } from '../../src/service/dependency-history.ts';
 import { json, launchBrowser, mobile, nextRequest, openPage, openStatusWithPausedClock, serve, viewport } from './fixture.mjs';
 
 let browser;
@@ -54,8 +58,8 @@ const EXPIRING_READ_TOKEN = {
   error: null,
 };
 
-async function openSidebarPage(t, size, { withTokenNotice = false } = {}) {
-  const site = await serve(t, () => ({ views: homeViews('nonempty', Date.now()) }));
+async function openSidebarPage(t, size, { withTokenNotice = false, views = {} } = {}) {
+  const site = await serve(t, () => ({ views: { ...homeViews('nonempty', Date.now()), ...views } }));
   const page = await openPage(t, browser, site, size);
   await page.route('**/api/shell', route => json(route, ALL_MODULES_SHELL));
   await page.route('**/api/read-token', route => json(route, withTokenNotice ? EXPIRING_READ_TOKEN : { tokens: [], max: 5, error: null }));
@@ -268,6 +272,71 @@ describe('sidebar two-column layout', { concurrency: 2 }, () => {
     await page.locator('.incident-key').getByText('当前连线').waitFor();
     assert.equal(await page.locator('.status-incident').count(), 0);
     assert.equal(await resources.getByText('数据未更新').count(), 0);
+  });
+
+  test('依赖巡检重启前的色带不受明细分页影响，切换时间和场所时重新汇总', async t => {
+    const dir = mkdtempSync(join(tmpdir(), 'tp-dependency-bands-'));
+    const end = Date.parse('2026-12-25T18:15:00+08:00');
+    let now = end - 86_400_000;
+    const open = () => openDependencyHistory({ file: join(dir, 'history.sqlite'), now: () => now });
+    let history = open();
+    t.after(() => { history.close(); rmSync(dir, { recursive: true, force: true }); });
+    const blip = (venue, at) => {
+      const key = 'feed:' + venue;
+      history.recorder.problem(key, '永续行情断流', venue, '数据过期', at, at);
+      history.recorder.healthy(key, at + 10_000);
+      history.recorder.closed(key, at + 10_000, 'handoff');
+    };
+    blip('binance', now + 60_000);
+    for (let i = 0; i < 49; i++) blip('lighter', end - (17 - Math.floor(i / 3)) * 3_600_000 - (i % 3) * 30_000);
+    now = end - 1_351_000;
+    history.close();
+    now += 3000;
+    history = open();
+    blip('lighter', end - 1_045_000);
+    history.recorder.flush(end - 4000);
+    now = end;
+    const page = await openSidebarPage(t, viewport, { views: { dependencyHistory: query => history.query(query) } });
+    const connections = [['market', '行情服务'], ['dex', 'DEX 价差服务'], ['control', '页面控制面'], ['perpetual', '永续行情']]
+      .map(([id, label]) => ({ id, label, state: 'ok', detail: '正常' }));
+    await page.route('**/api/host', route => json(route, {
+      generatedAt: now, cpu: { usagePercent: 21, cores: 8, loadAverage: [] },
+      memory: { usedPercent: 40, availableBytes: 6 * 2 ** 30, totalBytes: 10 * 2 ** 30, usedBytes: 4 * 2 ** 30, swap: null },
+      disks: [{ id: 'data', label: '数据盘', usedPercent: 57 }], uptimeSeconds: 40_000,
+      process: { rssBytes: 240 * 2 ** 20, heapUsedBytes: 2 ** 27, uptimeSeconds: 1348, loopDelayMs: null }, connections,
+    }));
+    await page.goto(page.url().split('#')[0] + '?bands=1#/status');
+    const panel = page.locator('[data-dep-history]'), series = panel.locator('.incident-series');
+    await panel.locator('[data-dep-event]').nth(49).waitFor();
+    await series.nth(3).waitFor();
+    assert.equal(await panel.locator('[data-dep-event]').count(), 50);
+    assert.equal(await series.first().locator('.clear').count(), 59);
+    assert.equal(await series.first().locator('i:last-child.unknown').count(), 1);
+    assert.equal(await series.last().locator('i:first-child.incident').count(), 1, '第 51 条事件尚未翻到');
+    assert.equal(await series.last().locator('i:last-child.mixed').count(), 1);
+    assert.equal(await panel.locator('.incident-line .ok').count(), 4);
+    const capture = async () => {
+      if (process.env.DEPENDENCY_SCREENSHOT_DIR) await page.screenshot({ path: join(process.env.DEPENDENCY_SCREENSHOT_DIR, `history-${page.viewportSize().width}.png`) });
+    };
+    await capture();
+    const before = await series.last().innerHTML();
+    await panel.getByRole('button', { name: '加载更早的记录' }).click();
+    await panel.locator('[data-dep-event]').nth(50).waitFor();
+    assert.equal(await series.last().innerHTML(), before);
+    await page.setViewportSize(mobile);
+    await panel.locator('h2').scrollIntoViewIfNeeded();
+    await capture();
+    assert.equal(await page.evaluate(() => document.documentElement.scrollWidth - innerWidth), 0);
+    await panel.getByRole('combobox').selectOption('feed:lighter');
+    await panel.getByRole('img', { name: /^lighter，/ }).waitFor();
+    assert.equal(await series.count(), 1);
+    assert.equal(await series.first().locator('i:first-child.clear').count(), 1);
+    await panel.getByRole('button', { name: '1 小时', exact: true }).click();
+    await panel.getByText(/每格 1 分钟/).waitFor();
+    assert.equal(await series.first().locator('.unknown').count(), 1);
+    assert.deepEqual(await series.first().locator('i').evaluateAll(cells => cells.flatMap((cell, i) => cell.className === 'incident' ? [i] : [])),
+      [0, 42], '保留 17:15:00 窗口起点和 17:57:35 的两次断流');
+    assert.equal(await series.first().locator('i:last-child.clear').count(), 1);
   });
 
   test('移动端 390×844 与窄桌面 800×600：抽屉两列展示无溢出且 Esc 可关闭', async t => {

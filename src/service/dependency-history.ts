@@ -20,6 +20,7 @@ import {
   type SqliteRow,
 } from '../core/sqlite-base.ts';
 import { redactDiagnostic } from '../redact-diagnostic.ts';
+import { dependencyBands, type DependencyBands } from './dependency-bands.ts';
 
 export const DEPENDENCY_HISTORY_FILE = 'dependency-history.sqlite';
 export const HISTORY_RETENTION_MS = 7 * 24 * 3_600_000;
@@ -90,6 +91,8 @@ export interface HistoryPage {
   available: boolean; error: string | null; now: number; from: number; to: number; retentionMs: number;
   items: EventView[]; next: string | null; keys: { key: string; title: string; subject: string }[]; gaps: GapView[];
   run: { startedAt: number; lastSeenAt: number | null } | null;
+  /** Full-range snapshot for the first page only. The detail cursor never changes its coverage. */
+  bands?: DependencyBands;
   writes: { failing: boolean; since: number | null; lastError: string | null; unwritten: number; dropped: number };
 }
 
@@ -365,10 +368,34 @@ export function openDependencyHistory({ file, now = Date.now, log = line => proc
       const gapTo = Math.max(gapFrom, after.started_at);
       if (gapTo >= from && gapFrom <= to) gaps.push({ from: gapFrom, to: gapTo, stoppedCleanly: before.stopped_at !== null });
     }
+    const run = { startedAt, lastSeenAt };
+    let bands: DependencyBands | undefined;
+    if (!cursor && to > from && failingSince === null && dropped === 0) {
+      // A long incident starting on an older page can still reach the newest cell. Read only its
+      // time bounds, with exactly the same range and dependency filter as the first page.
+      const overview = rows.length <= limit ? null : queryRows(stmt(`SELECT dep_key, detected_at, recovered_at, last_evidence_at, last_at
+        FROM dependency_events WHERE ${where.join(' AND ')} ORDER BY last_at DESC LIMIT ?`), row => ({
+        key: expectSqliteString(row, 'dep_key'), detectedAt: expectSqliteNumber(row, 'detected_at'),
+        recoveredAt: expectSqliteNullableNumber(row, 'recovered_at'), lastEvidenceAt: expectSqliteNumber(row, 'last_evidence_at'),
+        lastAt: expectSqliteNumber(row, 'last_at'),
+      }), ...params, HISTORY_MAX_EVENTS + 1);
+      // When count pruning may have discarded incidents, the earliest retained end is an
+      // inclusive, uncertain boundary. Open incidents are exempt from pruning.
+      let completeFrom = at - HISTORY_RETENTION_MS;
+      if (expectSqliteNumber(stmt('SELECT COUNT(*) AS n FROM dependency_events').get()!, 'n') >= HISTORY_MAX_EVENTS) {
+        const oldest = stmt('SELECT MIN(last_at) AS oldest FROM dependency_events WHERE end_reason IS NOT NULL').get()!;
+        completeFrom = Math.max(completeFrom, (expectSqliteNullableNumber(oldest, 'oldest') ?? at) + 1);
+      }
+      // Between hourly prunes, omitted events cannot reach beyond the last projected end.
+      if (overview && overview.length > HISTORY_MAX_EVENTS) completeFrom = Math.max(completeFrom, overview[HISTORY_MAX_EVENTS]!.lastAt + 1);
+      const previous = runs.filter(r => r.run_id !== runId && r.started_at < to && r.last_seen_at !== null && r.last_seen_at > from)
+        .map(r => ({ startedAt: r.started_at, lastSeenAt: Math.min(r.last_seen_at!, nextStart.get(r.run_id) ?? at) }));
+      bands = dependencyBands({ from, to, now: at }, run, previous, gaps, overview ?? items, completeFrom);
+    }
     const last = page.at(-1);
     return {
       available: true, error: null, now: at, from, to, retentionMs: HISTORY_RETENTION_MS, items, next: rows.length > limit && last ? `${last.detected_at}-${last.id}` : null,
-      keys, gaps: gaps.reverse(), run: { startedAt, lastSeenAt },
+      keys, gaps: gaps.reverse(), run, bands,
       writes: { failing: failingSince !== null, since: failingSince, lastError, unwritten: unwritten(), dropped },
     };
   }

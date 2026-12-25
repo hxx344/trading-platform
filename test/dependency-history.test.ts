@@ -15,7 +15,7 @@ import { createReadTokens, readTokenAllows, READ_SCOPES } from '../src/read-toke
 import { LoginThrottle } from '../src/login-password.ts';
 import { bindAccounts, createHarness } from './harness.ts';
 import {
-  appendOlder, compareCursor, deliveryText, durationText, eventCursor, eventStateText, historyPath, incidentCells, refreshOlder, shownEvents, timelineRows, type DependencyEvent,
+  appendOlder, compareCursor, deliveryText, durationText, eventCursor, eventStateText, historyBands, historyPath, incidentCells, refreshOlder, shownEvents, timelineRows, type DependencyEvent,
 } from '../web/src/operations/dependency-history-view.ts';
 
 const START = Date.UTC(2026, 11, 8, 2);
@@ -244,12 +244,20 @@ test('依赖时间线：已结束的事件保留 7 天，总条数有上限，�
       r.closed(key, base + i, 'handoff');
       if (i % 500 === 499) r.flush(base);
     }
+    env.clock.now = base + 60_000;
+    r.flush(env.clock.now);
+    const overLimit = history.query({ from: base, limit: 1 });
+    assert.equal(overLimit.bands!.sampled[0], false, '小时清理前超过汇总上限，截断部分仍未知');
+    assert.equal(overLimit.bands!.sampled[1], true, '未读取的事件不能延伸到其最后记录之后');
     env.clock.now = base + 2 * 3_600_000;
     r.flush(env.clock.now);
     const reader = new DatabaseSync(env.file, { readOnly: true });
     const count = reader.prepare('SELECT COUNT(*) AS n FROM dependency_events').get() as { n: number };
     reader.close();
     assert.equal(count.n, HISTORY_MAX_EVENTS);
+    const capped = history.query({ from: base - 3_600_000, to: env.clock.now, key: 'market' });
+    assert.equal(capped.bands!.sampled[0], false, '达到清理上限，最早保留记录之前不能断言没有故障');
+    assert.equal(capped.bands!.sampled.at(-1), true, '清理边界不影响近期区间');
     keys = history.query({ from: 0, key: 'ongoing' }).items.map(item => item.key);
     assert.deepEqual(keys, ['ongoing']);
     assert.equal(history.query({ from: 0, key: 'k0' }).items.length, 0, '最旧的先清');
@@ -360,6 +368,11 @@ test('依赖时间线：重启前后时钟回拨时仍按启动顺序标出重�
     assert.deepEqual(page.gaps, [{ from: START + 60_000, to: START + 60_000, stoppedCleanly: false }]);
     const event = page.items[0]!;
     assert.deepEqual([event.state, event.restart?.unknownFrom, event.restart?.unknownTo], ['unknown', START + 60_000, START + 60_000]);
+    assert.equal(page.bands!.sampled.at(-1), false, '回拨后未来区段不推算覆盖');
+    env.clock.now = START + 120_000;
+    second.recorder.flush(env.clock.now);
+    const caughtUp = second.query({ from: START });
+    assert.deepEqual(caughtUp.bands!.sampled.slice(29, 32), [true, false, true], '时钟追上后，恰在分格处的零长重启边界仍可见');
   } finally { second.close(); first.close(); env.done(); }
 });
 
@@ -375,6 +388,7 @@ test('依赖时间线：写库失败只记一行日志，巡检与告警照常�
     await step(PROCESS_DOWN_AFTER_MS);
     await step(10_000);
     assert.equal(sent.length, 1, '写库失败不影响告警入队');
+    assert.equal(history.query().bands, undefined, '写入失败时不提供完整快照');
     assert.equal(env.lines.filter(line => line.startsWith('依赖故障历史写入失败')).length, 1);
     blocker.exec('ROLLBACK');
     await step(10_000);
@@ -508,23 +522,108 @@ test('依赖时间线页面：加载更早后又有新事件进来，第一页�
   assert.deepEqual(numbers(shownEvents(whole, more).items), [2, 1, 0], '第一页已含全部事件时不再拼接更早部分');
 });
 
-test('依赖时间线色带区分本次采样、空档、前次运行、已知故障和分页未知', () => {
+test('依赖时间线色带：旧接口没有汇总时，仍区分本次采样、空档、前次运行、已知故障和分页未知', () => {
   const env = setup();
   const history = env.open();
   try {
     const page = {
-      ...history.query({}), from: START, to: START + 60_000,
+      ...history.query({}), bands: undefined, now: START + 60_000, from: START, to: START + 60_000,
       run: { startedAt: START + 1000, lastSeenAt: START + 59_000 },
       gaps: [{ from: START + 2500, to: START + 3500, stoppedCleanly: false }],
     };
-    const events = [{ detectedAt: START + 3100, lastEvidenceAt: START + 4250, recoveredAt: null } as DependencyEvent];
-    const cells = incidentCells(page, events, false);
+    const events = [{ key: 'market', detectedAt: START + 3100, lastEvidenceAt: START + 4250, recoveredAt: null } as DependencyEvent];
+    const cells = incidentCells(historyBands(page, events, false), 'market');
     assert.equal(cells.length, 60);
     assert.deepEqual(cells.slice(0, 6), ['unknown', 'clear', 'unknown', 'mixed', 'incident', 'clear']);
     assert.equal(cells.at(-1), 'unknown');
-    assert.equal(incidentCells(page, events, true)[4], 'mixed');
-    assert.ok(incidentCells({ ...page, run: null }, [], false).every(v => v === 'unknown'));
-    assert.ok(incidentCells({ ...page, writes: { ...page.writes, dropped: 1 } }, [], false).every(v => v === 'unknown'));
+    assert.equal(incidentCells(historyBands(page, events, true), 'market')[4], 'mixed');
+    assert.ok(incidentCells(historyBands({ ...page, run: null }, [], false), 'market').every(v => v === 'unknown'));
+    assert.ok(incidentCells(historyBands({ ...page, writes: { ...page.writes, dropped: 1 } }, [], false), 'market').every(v => v === 'unknown'));
+  } finally { history.close(); env.done(); }
+});
+
+function blip(recorder: IncidentRecorder, key: string, at: number) {
+  recorder.problem(key, '永续行情断流', key, '断流', at, at);
+  recorder.healthy(key, at + 10_000);
+  recorder.closed(key, at + 10_000, 'handoff');
+}
+
+test('依赖时间线色带：24 小时内末格重启 3 秒，保留此前 59 格和重启前后的故障', () => {
+  const env = setup(), first = env.open();
+  const to = START + 86_400_000;
+  blip(first.recorder, 'feed:lighter', to - 4_619_000);
+  env.clock.now = to - 1_351_000; // 17:52:29, with the window ending at 18:15
+  first.close();
+  env.clock.now += 3_000;
+  const second = env.open();
+  try {
+    blip(second.recorder, 'feed:lighter', to - 1_045_000);
+    second.recorder.flush(to - 4_000);
+    env.clock.now = to;
+    const page = second.query({ range: '24h' });
+    assert.equal(page.next, null);
+    const bands = historyBands(page, page.items, false);
+    for (const key of ['market', 'dex', 'control'] as const) {
+      assert.deepEqual(incidentCells(bands, key), [...Array(59).fill('clear'), 'unknown']);
+    }
+    assert.deepEqual(incidentCells(bands, 'perpetual').slice(-4), ['incident', 'clear', 'clear', 'mixed']);
+    const hour = second.query({ range: '1h' });
+    assert.deepEqual(incidentCells(hour.bands!, 'market').slice(-24, -21), ['clear', 'unknown', 'clear']);
+    assert.equal(incidentCells(hour.bands!, 'perpetual').at(-1), 'clear', '当前最后一格已采样');
+    const week = second.query({ range: '7d' });
+    assert.equal(week.bands!.sampled[0], false, '最早运行记录之前不视作正常采样');
+    assert.equal(week.bands!.sampled.at(-2), true);
+  } finally { second.close(); env.done(); }
+});
+
+test('依赖时间线色带：多次重启不会填平没有采样的运行，末端故障仍显示', () => {
+  const env = setup(), first = env.open();
+  env.clock.now = START + 20_000;
+  first.close();
+  env.clock.now += 3000;
+  const unsampled = env.open();
+  env.clock.now = START + 30_000;
+  const current = env.open();
+  try {
+    env.clock.now = START + 60_000;
+    const beforeTick = current.query({ from: START });
+    assert.deepEqual(beforeTick.bands!.sampled, [...Array(20).fill(true), ...Array(40).fill(false)]);
+    current.recorder.problem('control', '控制面断开', 'control', '超时', env.clock.now, env.clock.now);
+    current.recorder.flush(env.clock.now);
+    const afterTick = current.query({ from: START });
+    assert.deepEqual(afterTick.bands!.sampled, [...Array(20).fill(true), ...Array(10).fill(false), ...Array(30).fill(true)]);
+    assert.equal(incidentCells(afterTick.bands!, 'control').at(-1), 'incident');
+  } finally { current.close(); unsampled.close(); env.done(); }
+});
+
+test('依赖时间线色带：末页起始的长故障、场所筛选和新快照均独立于明细翻页', () => {
+  const env = setup(), history = env.open();
+  try {
+    const r = history.recorder;
+    r.problem('market', '行情服务断开', 'market', '超时', START, START);
+    for (let i = 1; i <= 51; i++) blip(r, i === 1 ? 'feed:other' : 'feed:lighter', START + i * 60_000 + 1000);
+    env.clock.now += 3_600_000;
+    r.problem('market', '行情服务断开', 'market', '超时', START, env.clock.now - 1000);
+    r.flush(env.clock.now);
+    const first = history.query({ range: '1h' });
+    assert.equal(first.items.length, 50);
+    assert.ok(first.next && first.items.every(event => event.key === 'feed:lighter'));
+    const bands = historyBands(first, first.items, true);
+    assert.ok(incidentCells(bands, 'market').every(value => value === 'incident'));
+    assert.ok(incidentCells(bands, 'dex').every(value => value === 'clear'));
+    assert.equal(incidentCells(bands, 'perpetual')[1], 'incident');
+    const selected = history.query({ range: '1h', key: 'feed:lighter', limit: 1 });
+    assert.deepEqual(incidentCells(selected.bands!, 'perpetual').slice(1, 3), ['clear', 'incident']);
+    assert.ok(incidentCells(selected.bands!, 'market').every(value => value === 'clear'));
+    const older = history.query({ range: '1h', before: first.next });
+    assert.equal(older.bands, undefined, '后续明细页不重复计算快照');
+    r.healthy('market', env.clock.now + 1000);
+    r.closed('market', env.clock.now + 1000, 'handoff');
+    env.clock.now += 120_000;
+    r.flush(env.clock.now);
+    const fresh = history.query({ range: '1h', limit: 1 });
+    assert.equal(incidentCells(historyBands(fresh, older.items, true), 'market').at(-1), 'clear', '旧页未刷新不能覆盖新快照');
+    assert.equal(incidentCells(historyBands({ ...fresh, writes: { ...fresh.writes, failing: true } }, [], false), 'dex').at(-1), 'unknown');
   } finally { history.close(); env.done(); }
 });
 

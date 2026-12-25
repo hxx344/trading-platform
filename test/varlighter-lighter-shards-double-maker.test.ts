@@ -1636,14 +1636,21 @@ test('R3 二轮复审回归（#49 P0-1 & P0-2）：自结算实仓撞击 3%/1.25
     rmSync(dir3, { recursive: true, force: true });
   });
 
-  // 触发账户拉取：主 entropy 与默认共享 xyz 均为 unifiedAccount $5,000，Lighter 双分片 [101, 102] 合计 $5,000 => 真实配对总净值应为 $10,000（绝不能把 entropy+xyz 重复算成 $15,000）！
+  // 触发账户拉取：首次尚未登记 xyz 配对，仅主 entropy 与 lighter/rh 完成首读；按 [#54 P1-1 ①] 未读 xyz 快照前严禁拿 entropy/io 快照顶替放行！
   await hostEngine.refreshAccounts(() => new AbortController().signal);
   const accView = hostEngine.views.accounts();
   assert.ok(accView.venues.some(v => v.venue === 'entropy' && v.equity === 5000));
   assert.ok(accView.venues.some(v => v.venue === 'lighter' && v.equity === 5000));
 
-  // 分片 101 建多 $20 (~4 NEAR)、分片 102 建多 $15 (~3 NEAR)
   hostEngine.doubleMaker.updateConfig({ clipNotionalUsd: 20, minEdgeBps: 1.0, maxSingleCoinEquityRatio: 0.03 });
+  const unreadXyzBlock = await hostEngine.doubleMaker.stepPair(pair, {
+    equityUsd: 10_000,
+    quotes: { [pair.pairKey]: { hl: { bid: 5.01, ask: 5.015, at: clock }, lighter: { bid: 4.985, ask: 4.995, at: clock } } },
+  });
+  assert.equal(unreadXyzBlock.lastRiskBlock?.rejectCode, 'invalid_equity', '[#54 P1-1 ①] xyz 尚未完成独立快照首读时严禁以 entropy 快照冒充 fresh 放行开仓');
+
+  // 首拍已登记 xyz 配对，此时刷新账户将把 xyz 纳入轮询；分片 101 建多 $20 (~4 NEAR)、分片 102 建多 $15 (~3 NEAR)
+  await hostEngine.refreshAccounts(() => new AbortController().signal);
   await hostEngine.doubleMaker.stepPair(pair, {
     equityUsd: 10_000,
     quotes: { [pair.pairKey]: { hl: { bid: 5.01, ask: 5.015, at: clock }, lighter: { bid: 4.985, ask: 4.995, at: clock } } },
@@ -1673,8 +1680,8 @@ test('R3 二轮复审回归（#49 P0-1 & P0-2）：自结算实仓撞击 3%/1.25
     {
       ...pair,
       closeOnly: true,
-      existingHlPositionSize: 0,
-      existingLighterPositionSize: 0,
+      existingHlPositionSize: -totalBuilt,
+      existingLighterPositionSize: totalBuilt,
     },
     {
       equityUsd: 10_000,
@@ -1691,7 +1698,7 @@ test('R3 二轮复审回归（#49 P0-1 & P0-2）：自结算实仓撞击 3%/1.25
   // 真实可用净值仅应为 HL 统一账户 $5,000 + Lighter $5,000 = $10,000（3% 单币硬帽 = $300）；若错误混入共享 xyz (+$5k) 或 rh (+$50k)，单币硬帽会被放大到 $450 / $1,950！
   // 先清空剩余仓位，再将单切片设为 $170（双腿拟挂 ~$340 > $300，但 < $450）：即使外部误传 equityUsd=100_000，也必须按真实去重净值 $10,000 触发 single_coin_equity_cap_exceeded！
   const closeStep2 = await hostEngine.doubleMaker.stepPair(
-    { ...pair, closeOnly: true, existingHlPositionSize: 0, existingLighterPositionSize: 0 },
+    { ...pair, closeOnly: true },
     { equityUsd: 10_000, quotes: { [pair.pairKey]: { hl: { bid: 4.985, ask: 4.995, at: clock }, lighter: { bid: 5.01, ask: 5.015, at: clock } } } },
   );
   assert.equal(closeStep2.phase, 'idle');
@@ -1720,4 +1727,312 @@ test('R3 二轮复审回归（#49 P0-1 & P0-2）：自结算实仓撞击 3%/1.25
     quotes: { [pair.pairKey]: { hl: { bid: 5.01, ask: 5.015, at: clock }, lighter: { bid: 4.985, ask: 4.995, at: clock } } },
   });
   assert.equal(errOpen.lastRiskBlock?.rejectCode, 'invalid_equity', '账户快照读取报错（error !== null）时严禁放行新开仓');
+});
+
+test('R3 三轮根因回归（#54 P0-1 / P0-2 / P1-1）：跨组合分区持久化与全局单调 clientId、外部 closeOnly 折叠核销归零防幽灵底仓、统一账户双向对称门禁与 separate 子盘严格隔离', async t => {
+  let clock = 1_820_000_000_000;
+
+  // =========================================================================
+  // 1) [#54 P0-2] 外部既有仓位 HL=-7, LT=+7 (101:+4, 102:+3) 经 closeOnly: true 全平至 0 后：
+  // 锚点必须代数折叠核销（settledHlBase===0, settledLtBase===0, settledLtByShard==={}），风控自结算下限归 $0，
+  // 且切回 closeOnly: false 常规开仓（HL 先卖成触发 Lighter 买回配平）时 Lighter 配平买单必须以 reduceOnly===false 成功发出！
+  // =========================================================================
+  const p02Placed: Array<{ leg: 'hl' | 'lighter'; side: 'buy' | 'sell'; qty: number; reduceOnly: boolean; accountIndex?: number; kind: 'alo' | 'ioc' }> = [];
+  let hlFillMode: 'both_fill' | 'hl_only_resting_lt' = 'both_fill';
+  const p02Shards = new Map<number, number>([[101, 4], [102, 3]]);
+  const p02Bound = new Map<number, number>();
+  const p02Dm = createDoubleMakerEngine({
+    config: { clipNotionalUsd: 25, minEdgeBps: 1.0, maxSingleCoinEquityRatio: 0.03, maxUnhedgedSec: 10 },
+    hlTrader: {
+      async place(o) {
+        p02Placed.push({ leg: 'hl', side: o.side, qty: o.qty, reduceOnly: o.reduceOnly, kind: 'ioc' });
+        return { kind: 'done', filledQty: o.qty, avgPrice: o.limit, note: 'ok' };
+      },
+      async placeAlo(o) {
+        p02Placed.push({ leg: 'hl', side: o.side, qty: o.qty, reduceOnly: o.reduceOnly, kind: 'alo' });
+        return { kind: 'filled', oid: 501, filledQty: o.qty, avgPrice: o.limit, note: 'filled' };
+      },
+      async cancelByCloid() { return { kind: 'canceled', note: 'canceled' }; },
+      async resolve(o) { return { kind: 'done', filledQty: o.qty, avgPrice: o.limit, note: 'done' }; },
+    },
+    lighterTrader: {
+      boundAccountOf: cid => p02Bound.get(cid) ?? null,
+      async place(o) {
+        const idx = o.accountIndex ?? 101;
+        p02Bound.set(o.clientId, idx);
+        const cur = p02Shards.get(idx) ?? 0;
+        // 真实 Lighter 规则：空仓分片上任何 reduceOnly 买/卖一律拒单！
+        if (o.reduceOnly && ((o.side === 'sell' && cur < o.qty - 1e-9) || (o.side === 'buy' && -cur < o.qty - 1e-9))) {
+          return { kind: 'done', filledQty: 0, avgPrice: null, note: `分片 ${idx} 实仓 ${cur} 拒绝幽灵 reduceOnly`, rejected: true };
+        }
+        p02Shards.set(idx, Number((cur + (o.side === 'buy' ? o.qty : -o.qty)).toFixed(4)));
+        p02Placed.push({ leg: 'lighter', side: o.side, qty: o.qty, reduceOnly: o.reduceOnly, accountIndex: idx, kind: 'ioc' });
+        return { kind: 'done', filledQty: o.qty, avgPrice: o.limit, note: 'ok' };
+      },
+      async placeAlo(o) {
+        const idx = o.accountIndex ?? 101;
+        p02Bound.set(o.clientId, idx);
+        const cur = p02Shards.get(idx) ?? 0;
+        if (o.reduceOnly && ((o.side === 'sell' && cur < o.qty - 1e-9) || (o.side === 'buy' && -cur < o.qty - 1e-9))) {
+          return { kind: 'rejected', notSent: false, note: `分片 ${idx} 实仓 ${cur} 拒绝幽灵 reduceOnly` };
+        }
+        if (hlFillMode === 'hl_only_resting_lt' && o.reduceOnly === false && p02Placed.filter(x => x.leg === 'lighter' && !x.reduceOnly).length === 0) {
+          // 模拟开仓首拍 Lighter 挂单在簿未成交（0 成交），触发下一拍 passive_rebalance / 超时 IOC 配平！
+          p02Placed.push({ leg: 'lighter', side: o.side, qty: o.qty, reduceOnly: o.reduceOnly, accountIndex: idx, kind: 'alo' });
+          return { kind: 'resting', oid: 601, note: 'resting' };
+        }
+        p02Shards.set(idx, Number((cur + (o.side === 'buy' ? o.qty : -o.qty)).toFixed(4)));
+        p02Placed.push({ leg: 'lighter', side: o.side, qty: o.qty, reduceOnly: o.reduceOnly, accountIndex: idx, kind: 'alo' });
+        return { kind: 'filled', oid: 602, filledQty: o.qty, avgPrice: o.limit, note: 'filled' };
+      },
+      async queryOrderStatus() {
+        return { kind: 'order', status: 'canceled', working: false, terminalCanceled: true, filledQty: 0, origQty: 4, oid: 601, placeChainAt: clock, statusChainAt: clock, note: 'canceled' };
+      },
+      async cancelByCloid() { return { kind: 'canceled', note: 'canceled' }; },
+      async resolve() { return { kind: 'done', filledQty: 0, avgPrice: null, note: 'canceled' }; },
+    },
+    now: () => clock,
+  });
+
+  const p02Pair: DoubleMakerPairSpec = {
+    pairKey: 'xyz:NEAR|lighter:NEAR',
+    symbol: 'NEAR',
+    hlVenue: 'xyz',
+    lighterVenue: 'lighter',
+    hlMarket: HL_MARKET,
+    lighterMarket: LT_MARKET,
+  };
+
+  // 分两拍 closeOnly 将外部仓位 HL=-7, LT=+7 (101:+4, 102:+3) 全平至 0
+  const extCloseSpec: DoubleMakerPairSpec = {
+    ...p02Pair,
+    closeOnly: true,
+    existingHlPositionSize: -7,
+    existingLighterPositionSize: 7,
+    existingLighterShardPositions: { 101: 4, 102: 3 },
+  };
+  const c1 = await p02Dm.stepPair(extCloseSpec, {
+    equityUsd: 2_000,
+    quotes: { [p02Pair.pairKey]: { hl: { bid: 4.985, ask: 4.995, at: clock }, lighter: { bid: 5.01, ask: 5.015, at: clock } } },
+  });
+  assert.equal(c1.phase, 'idle');
+  assert.equal(p02Shards.get(101), 0);
+  assert.equal(p02Shards.get(102), 3);
+
+  clock += 1_000;
+  const c2 = await p02Dm.stepPair(extCloseSpec, {
+    equityUsd: 2_000,
+    quotes: { [p02Pair.pairKey]: { hl: { bid: 4.985, ask: 4.995, at: clock }, lighter: { bid: 5.01, ask: 5.015, at: clock } } },
+  });
+  assert.equal(c2.phase, 'idle');
+  assert.equal(p02Shards.get(101), 0);
+  assert.equal(p02Shards.get(102), 0);
+  assert.equal(c2.settledHlBase, 0, '[#54 P0-2] 外部仓位平清后 settledHlBase 必须折叠归 0，严禁残留 +7');
+  assert.equal(c2.settledLtBase, 0, '[#54 P0-2] 外部仓位平清后 settledLtBase 必须折叠归 0，严禁残留 -7');
+  assert.deepEqual(c2.settledLtByShard ?? {}, {}, '[#54 P0-2] 外部仓位平清后 settledLtByShard 必须折叠归空');
+  assert.equal(c2.closeAnchored, undefined);
+
+  // 切回 closeOnly: false 常规开仓（净值 $2,000，3% 单币硬帽 = $60；若残留 14*$5=$70 幽灵实仓会直接锁死硬帽！）：
+  // 令 HL 先卖成、Lighter 首单在簿未成，再推进超时触发 Lighter IOC 买回配平：断言开仓未锁硬帽且 Lighter IOC 配平买单 reduceOnly === false 成交！
+  hlFillMode = 'hl_only_resting_lt';
+  clock += 1_000;
+  const openAfterClose = await p02Dm.stepPair(p02Pair, {
+    equityUsd: 2_000,
+    quotes: { [p02Pair.pairKey]: { hl: { bid: 5.01, ask: 5.015, at: clock }, lighter: { bid: 4.985, ask: 4.995, at: clock } } },
+  });
+  assert.equal(openAfterClose.lastRiskBlock, null, '平清后自结算风控下限必须归 $0，不得误锁 3% 硬帽');
+  assert.equal(openAfterClose.phase, 'passive_rebalance');
+
+  clock += 12_000; // 超过 maxUnhedgedSec=10s 触发撤单 + Lighter IOC 买回配平
+  const rebalanced = await p02Dm.stepPair(p02Pair, {
+    equityUsd: 2_000,
+    quotes: { [p02Pair.pairKey]: { hl: { bid: 5.01, ask: 5.015, at: clock }, lighter: { bid: 4.985, ask: 4.995, at: clock } } },
+  });
+  const iocRebalance = p02Placed.find(x => x.leg === 'lighter' && x.kind === 'ioc')!;
+  assert.ok(iocRebalance, '必须成功发出 Lighter IOC 买回配平单');
+  assert.equal(iocRebalance.reduceOnly, false, '[#54 P0-2] 空仓开仓配平买单严禁错标 reduceOnly: true');
+  assert.equal(rebalanced.phase, 'idle', '配平买单成交后安全归档 idle，零 attention 裸奔');
+
+  // =========================================================================
+  // 2) [#54 P0-1 & P1-1 ②③] 同进程交替推进 entropy:NVDA|lighter:NVDA 与 xyz:NEAR|lighter:NEAR 多拍：
+  // 断言 clientId 严格全局单调零碰撞、持久化状态零互踩回滚、共享在簿挂单仅单计 1 次、统一账户双向对称门禁（xyz 报错拦截 entropy）及 separate 子盘严格隔离！
+  // =========================================================================
+  const dir4 = mkdtempSync(path.join(tmpdir(), 'tp-dm-partition-'));
+  const store4 = openVarLighterStore(path.join(dir4, 'vl.sqlite'));
+  const keys4 = createLiveKeysStore(dir4);
+  keys4.set('lighter', { accountIndex: 101, apiKeyIndex: 4, privateKey: FAKE_LT_PRIV });
+  keys4.set('entropy', { address: FAKE_HL_ADDR, privateKey: `0x${FAKE_HL_PRIV}` });
+
+  let hlMode: 'unifiedAccount' | 'default' = 'unifiedAccount';
+  let xyzFail = false;
+  let xyzExtPositionUsd = 0;
+  let entRestingMode = true; // 让 entropy:NVDA 保持双边 resting 在簿，同时 xyz:NEAR 成交结算，检验跨实例是否互踩与双计！
+  const allAllocatedIds: number[] = [];
+
+  const multiEngine = createVarLighterEngine({
+    store: store4,
+    liveKeys: keys4,
+    now: () => clock,
+    monoNow: () => clock,
+    log: () => {},
+    quoter: { quote: async () => ({ bid: 1, ask: 1, t: clock }) } as never,
+    traders: venue => ({
+      boundAccountOf: () => 101,
+      async place(o: VenueOrder) {
+        allAllocatedIds.push(o.clientId);
+        return { kind: 'done', filledQty: o.qty, avgPrice: o.limit, note: 'ok' };
+      },
+      async placeAlo(o: VenueOrder) {
+        allAllocatedIds.push(o.clientId);
+        if (entRestingMode && o.market.symbol === 'NVDA') {
+          return { kind: 'resting', oid: o.clientId % 100000, note: 'resting' };
+        }
+        return { kind: 'filled', oid: o.clientId % 100000, filledQty: o.qty, avgPrice: o.limit, note: 'filled' };
+      },
+      async queryOrderStatus(o: VenueOrder) {
+        if (entRestingMode && o.market.symbol === 'NVDA') {
+          return { kind: 'order', status: 'open', working: true, terminalCanceled: false, filledQty: 0, origQty: o.qty, oid: 1, placeChainAt: clock, statusChainAt: clock, note: 'open' };
+        }
+        return { kind: 'order', status: 'filled', working: false, terminalCanceled: false, filledQty: o.qty, origQty: o.qty, oid: 1, placeChainAt: clock, statusChainAt: clock, note: 'filled' };
+      },
+      async cancelByCloid() { return { kind: 'canceled', note: 'canceled' }; },
+      async resolve(o: VenueOrder) { return { kind: 'done', filledQty: o.qty, avgPrice: o.limit, note: 'done' }; },
+    } as VenueTrader),
+    fetchImpl: async (url, init) => {
+      const u = String(url);
+      if (u.includes('/api/v1/account')) {
+        return Response.json({
+          code: 200,
+          accounts: [{ account_index: 101, collateral: '500', total_asset_value: '500', available_balance: '500', assets: [], shares: [], positions: [] }],
+        });
+      }
+      if (u.includes('hyperliquid')) {
+        const body = init?.body ? JSON.parse(String(init.body)) : {};
+        if (body.type === 'userAbstraction') return Response.json(hlMode);
+        if (body.type === 'spotClearinghouseState') {
+          return Response.json({ balances: [{ coin: 'USDC', token: 0, total: '500', hold: '0' }] });
+        }
+        if (body.type === 'clearinghouseState') {
+          if (body.dex === 'xyz' && xyzFail) {
+            return Response.json({ message: 'xyz dex 502' }, { status: 502 });
+          }
+          const isXyz = body.dex === 'xyz';
+          const sepEq = isXyz ? '200' : '500';
+          return Response.json({
+            marginSummary: { accountValue: hlMode === 'unifiedAccount' ? '0' : sepEq, totalMarginUsed: '0' },
+            crossMarginSummary: { accountValue: hlMode === 'unifiedAccount' ? '0' : sepEq, totalMarginUsed: '0' },
+            withdrawable: hlMode === 'unifiedAccount' ? '0' : sepEq,
+            assetPositions: isXyz && xyzExtPositionUsd > 0
+              ? [{ type: 'oneWay', position: { coin: 'xyz:SOL', szi: '10', entryPx: String(xyzExtPositionUsd / 10), positionValue: String(xyzExtPositionUsd), unrealizedPnl: '0' } }]
+              : [],
+          });
+        }
+      }
+      return Response.json({ listings: [], order_book_details: [] });
+    },
+  });
+  t.after(() => {
+    multiEngine.close();
+    try { store4.close(); } catch { /* multiEngine.close() 已关库 */ }
+    rmSync(dir4, { recursive: true, force: true });
+  });
+
+  const entPair: DoubleMakerPairSpec = {
+    pairKey: 'entropy:NVDA|lighter:NVDA',
+    symbol: 'NVDA',
+    hlVenue: 'entropy',
+    lighterVenue: 'lighter',
+    hlMarket: { ...HL_MARKET, venue: 'entropy', symbol: 'NVDA', coin: 'io:NVDA' },
+    lighterMarket: { ...LT_MARKET, symbol: 'NVDA' },
+  };
+  const xyzNearPair: DoubleMakerPairSpec = {
+    pairKey: 'xyz:NEAR|lighter:NEAR',
+    symbol: 'NEAR',
+    hlVenue: 'xyz',
+    lighterVenue: 'lighter',
+    hlMarket: HL_MARKET,
+    lighterMarket: LT_MARKET,
+  };
+
+  // 统一账户总净值 = HL $500 + Lighter $500 = $1,000；设单币硬帽 5% ($50)，总潜在杠杆硬帽 1.25x ($1,250)，单切片 $20（双腿 $40 <= $50）
+  multiEngine.doubleMaker.updateConfig({ clipNotionalUsd: 20, minEdgeBps: 1.0, maxSingleCoinEquityRatio: 0.05, maxPotentialLeverage: 1.25 });
+  await multiEngine.refreshAccounts(() => new AbortController().signal);
+
+  // Tick A：推进 entropy:NVDA -> 双边 resting 在簿（占用 ~$40，分配 2 个 clientId）
+  const nvdaQ = { [entPair.pairKey]: { hl: { bid: 100.2, ask: 100.3, at: clock }, lighter: { bid: 99.7, ask: 99.8, at: clock } } };
+  const nearQ = { [xyzNearPair.pairKey]: { hl: { bid: 5.01, ask: 5.015, at: clock }, lighter: { bid: 4.985, ask: 4.995, at: clock } } };
+  const entRes1 = await multiEngine.doubleMaker.stepPair(entPair, { equityUsd: 1_000, quotes: nvdaQ });
+  assert.equal(entRes1.orders.length, 2);
+  assert.equal(entRes1.phase, 'quoting_dual');
+
+  // 先登记并刷新 xyz 快照，再交替推进 xyz:NEAR -> 成交结算归档（分配后续 2 个 clientId）
+  await multiEngine.doubleMaker.stepPair(xyzNearPair, { equityUsd: 1_000, quotes: nearQ });
+  await multiEngine.refreshAccounts(() => new AbortController().signal);
+  clock += 1_000;
+  const nearRes1 = await multiEngine.doubleMaker.stepPair(xyzNearPair, {
+    equityUsd: 1_000,
+    quotes: { [xyzNearPair.pairKey]: { hl: { bid: 5.01, ask: 5.015, at: clock }, lighter: { bid: 4.985, ask: 4.995, at: clock } } },
+  });
+  assert.equal(nearRes1.completedCycles, 1);
+
+  // 再推进 entropy:NVDA 一拍 -> 再次保存，验证绝不回滚抹掉 xyz:NEAR 的 completedCycles=1 与 settled*Base！
+  clock += 1_000;
+  await multiEngine.doubleMaker.stepPair(entPair, {
+    equityUsd: 1_000,
+    quotes: { [entPair.pairKey]: { hl: { bid: 100.2, ask: 100.3, at: clock }, lighter: { bid: 99.7, ask: 99.8, at: clock } } },
+  });
+
+  const persistedBoth = multiEngine.views.doubleMaker().state;
+  assert.equal(persistedBoth.pairs[entPair.pairKey]?.orders.length, 2, '[#54 P0-1] dm2 保存不得抹除 dm1 在簿挂单');
+  assert.equal(persistedBoth.pairs[xyzNearPair.pairKey]?.completedCycles, 1, '[#54 P0-1] dm1 保存不得回滚 dm2 已结算周期');
+  assert.equal(allAllocatedIds.length, 4);
+  assert.equal(new Set(allAllocatedIds).size, 4, '[#54 P0-1] 跨实例分配的 clientId 必须严格全局唯一零碰撞');
+  for (let i = 1; i < allAllocatedIds.length; i++) {
+    assert.ok(allAllocatedIds[i]! > allAllocatedIds[i - 1]!, '跨实例 clientId 必须严格单调递增');
+  }
+
+  // 验证共享在簿挂单仅单计 1 次（绝不双计）：当前 NVDA 在簿 ~$40 + NEAR 已结算实仓 ~$40 = ~$80（远低于 1.25x = $1,250）；
+  // 若将 maxPotentialLeverage 精准卡在 0.105x ($105)：$40 (NVDA 挂单，仅单计 1 次) + $40 (NEAR 实仓) + $20 (拟新挂双腿 $20: clipNotionalUsd=10) = $100 <= $105 必须放行！
+  // 若 NVDA 挂单被错误双计成 $80，则 $80 + $40 + $20 = $140 > $105 会被误拦！
+  multiEngine.doubleMaker.updateConfig({ clipNotionalUsd: 10, maxPotentialLeverage: 0.108, maxSingleCoinEquityRatio: 0.05 });
+  clock += 1_000;
+  const singleCountProof = await multiEngine.doubleMaker.stepPair(
+    { ...xyzNearPair, pairKey: 'xyz:SOL|lighter:SOL', symbol: 'SOL', hlMarket: { ...HL_MARKET, symbol: 'SOL', coin: 'xyz:SOL' }, lighterMarket: { ...LT_MARKET, symbol: 'SOL' } },
+    { equityUsd: 1_000, quotes: { 'xyz:SOL|lighter:SOL': { hl: { bid: 20.04, ask: 20.06, at: clock }, lighter: { bid: 19.94, ask: 19.96, at: clock } } } },
+  );
+  assert.equal(singleCountProof.lastRiskBlock, null, '[#54 P0-1] 跨实例共享在簿挂单仅单计 1 次，不得双计误拦');
+
+  // [#54 P1-1 ②] 统一账户下当共享的 xyz 快照拉取报错（xyzFail = true）时，hlVenue='entropy' 新开仓同样必须对称拦截（L093）！
+  multiEngine.doubleMaker.updateConfig({ clipNotionalUsd: 25, maxPotentialLeverage: 1.25 });
+  xyzFail = true;
+  await multiEngine.refreshAccounts(() => new AbortController().signal);
+  clock += 1_000;
+  const symEntPair: DoubleMakerPairSpec = {
+    pairKey: 'entropy:AAPL|lighter:AAPL',
+    symbol: 'AAPL',
+    hlVenue: 'entropy',
+    lighterVenue: 'lighter',
+    hlMarket: { ...HL_MARKET, venue: 'entropy', symbol: 'AAPL', coin: 'io:AAPL' },
+    lighterMarket: { ...LT_MARKET, symbol: 'AAPL' },
+  };
+  const symmetricBlock = await multiEngine.doubleMaker.stepPair(symEntPair, {
+    equityUsd: 1_000,
+    quotes: { [symEntPair.pairKey]: { hl: { bid: 200.4, ask: 200.6, at: clock }, lighter: { bid: 199.4, ask: 199.6, at: clock } } },
+  });
+  assert.equal(symmetricBlock.lastRiskBlock?.rejectCode, 'invalid_equity', '[#54 P1-1 ②] unifiedAccount 下共享 xyz 报错时必须对称阻断 entropy 新开仓');
+
+  // [#54 P1-1 ③] 切换为非 unifiedAccount（hlMode = 'default' 独立子盘保证金），在 xyz 注入 $1,300 外部仓位（> entropy+lighter $1,000 * 1.25x），
+  // 验证 entropy+lighter ($500+$500=$1,000) 既不受 xyz 报错阻塞，也不串入独立 xyz 池的 $1,300 仓位！
+  hlMode = 'default';
+  xyzFail = false;
+  xyzExtPositionUsd = 1_300;
+  entRestingMode = false;
+  await multiEngine.refreshAccounts(() => new AbortController().signal);
+  clock += 1_000;
+  const separateAllowed = await multiEngine.doubleMaker.stepPair(symEntPair, {
+    equityUsd: 1_000,
+    quotes: { [symEntPair.pairKey]: { hl: { bid: 200.4, ask: 200.6, at: clock }, lighter: { bid: 199.4, ask: 199.6, at: clock } } },
+  });
+  assert.equal(separateAllowed.lastRiskBlock, null, '[#54 P1-1 ③] separate 非统一保证金模式下 entropy 不得串入独立 xyz 子盘仓位');
+  assert.equal(separateAllowed.completedCycles, 1);
 });

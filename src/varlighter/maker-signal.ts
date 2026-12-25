@@ -1559,10 +1559,12 @@ export function evaluateMakerSignal(input: MakerSignalInput): MakerSignalEvaluat
     params.kVel,
   );
 
+  const effectiveSlowFundingHourly = input.slowFundingHourly !== undefined ? input.slowFundingHourly : entropySpec.fundingHourly;
+  const effectiveHedgeFundingHourly = input.hedgeFundingHourly !== undefined ? input.hedgeFundingHourly : lighterSpec.fundingHourly;
   const settlementShield = evaluateSettlementClockShield({
     now,
-    slowFundingHourly: input.slowFundingHourly !== undefined ? input.slowFundingHourly : entropySpec.fundingHourly,
-    hedgeFundingHourly: input.hedgeFundingHourly !== undefined ? input.hedgeFundingHourly : lighterSpec.fundingHourly,
+    slowFundingHourly: effectiveSlowFundingHourly,
+    hedgeFundingHourly: effectiveHedgeFundingHourly,
     policy: input.fundingShieldPolicy ?? 'pull',
     thresholdBps: input.fundingShieldThresholdBps ?? 1.5,
   });
@@ -1751,8 +1753,8 @@ export function evaluateMakerSignal(input: MakerSignalInput): MakerSignalEvaluat
         holdRatio,
         tickBps,
         now: input.now,
-        slowFundingHourly: input.slowFundingHourly,
-        hedgeFundingHourly: input.hedgeFundingHourly,
+        slowFundingHourly: effectiveSlowFundingHourly,
+        hedgeFundingHourly: effectiveHedgeFundingHourly,
         fundingShieldPolicy: input.fundingShieldPolicy,
         fundingShieldThresholdBps: input.fundingShieldThresholdBps,
       });
@@ -1812,8 +1814,8 @@ export function evaluateMakerSignal(input: MakerSignalInput): MakerSignalEvaluat
       holdRatio,
       tickBps,
       now: input.now,
-      slowFundingHourly: input.slowFundingHourly,
-      hedgeFundingHourly: input.hedgeFundingHourly,
+      slowFundingHourly: effectiveSlowFundingHourly,
+      hedgeFundingHourly: effectiveHedgeFundingHourly,
       fundingShieldPolicy: input.fundingShieldPolicy,
       fundingShieldThresholdBps: input.fundingShieldThresholdBps,
     });

@@ -1756,4 +1756,82 @@ test('R3 P0-3 / P2 回归：双向持仓 hedge + OKX 张数折算 ADL 减仓、j
   } finally {
     h4.dispose();
   }
+
+  // 5. [#54 P1-2] 完整 refreshNativePortfolio 巡检链路回归：
+  // ① refreshNativePortfolio (1.5 多 / 1.0 空，建立打标前基线) -> markNativeManual(0.5 多) -> 空腿发生外部 ADL (1.0 -> 0.5 及 1.0 -> 0) -> refreshNativePortfolio：
+  //    断言打标元数据绝不伪造 0.5 longDrop 吞掉空腿 ADL，精准削减 0.5 / 1.0 多头并保留 0.5 手动多头底仓！
+  // ② 用户在交易所平掉已标记的 0.5 手动多头（剩 1.0 空 + 1.0 多满配） -> refreshNativePortfolio 先跑 pruneManualMarks 清除脏标记再更新 1.0/1.0 满配基线 -> 下一拍空腿 ADL 全量削减 1.0！
+  const h5 = makeDexExecutorHarness(['lighter', 'hyperliquid'], Date.UTC(2026, 11, 25, 10, 10, 0));
+  try {
+    const lt5 = h5.venues.get('lighter')!;
+    const hl5 = h5.venues.get('hyperliquid')!;
+    lt5.longQty = '1.5';
+    hl5.shortQty = '1';
+    hl5.shortUnrealizedPnl = '500';
+
+    // 第 1 步：打标前先跑一次 refreshNativePortfolio 建立原始基线（rawLong=1.5, rawShort=1.0）
+    const s0 = await h5.ex.refreshNativePortfolio();
+    const unm = s0.portfolio.unmatched.find(u => u.venue === 'lighter' && u.side === 'long')!;
+    assert.equal(unm.quantity, '0.5');
+    h5.ex.markNativeManual(
+      { venue: 'lighter', accountId: unm.accountId, venueSymbol: unm.venueSymbol, side: 'long', marginMode: unm.marginMode, manual: true },
+      SESSION,
+    );
+
+    // 第 2 步：空腿遭外部 ADL 1.0 -> 0.5（多头 1.5 未动），通过 refreshNativePortfolio 巡检必须精准触发 0.5 同步减仓（绝不被打标伪造的 longDrop 吞掉！）
+    h5.advance(5_000);
+    hl5.shortQty = '0.5';
+    const s1 = await h5.ex.refreshNativePortfolio();
+    assert.equal(s1.adl.incidents.length, 1, '打标后巡检不得吞掉 0.5 ETH 真实空腿 ADL');
+    assert.equal(s1.adl.incidents[0]?.targetReduceQuantity, '0.5');
+    assert.equal(s1.adl.incidents[0]?.reducedQuantity, '0.5');
+    assert.equal(lt5.longQty, '1', '多头由 1.5 精准减至 1.0（0.5 配对 + 0.5 手动保护）');
+
+    // 推进下一轮建立 (1.0 多 / 0.5 空，其中 0.5 手动) 基线，再发生空腿 0.5 -> 0 全量 ADL -> refreshNativePortfolio 精准再减 0.5，完整保留 0.5 手动底仓！
+    h5.advance(5_000);
+    await h5.ex.refreshNativePortfolio();
+    h5.advance(5_000);
+    hl5.shortQty = '0';
+    const s2 = await h5.ex.refreshNativePortfolio();
+    assert.equal(s2.adl.incidents.length, 2);
+    assert.equal(s2.adl.incidents[0]?.reducedQuantity, '0.5');
+    assert.equal(lt5.longQty, '0.5', '空腿全量 ADL 后多头精确停在 0.5 ETH 手动保护底仓');
+
+    // 第 3 步（路径 ②）：重新在 BTCUSDT 建立 1.5 多 / 1.0 空并标记 0.5 手动多头，随后用户在交易所手动平掉该 0.5 多头（剩 1.0 多 + 1.0 空满配）：
+    // refreshNativePortfolio 先执行 pruneManualMarks 删掉过期手动标，再将基线更新为满配 1.0 / 1.0；下一拍空腿 1.0 -> 0 ADL 时必须全额减掉 1.0（而非少减一半）！
+    const h6 = makeDexExecutorHarness(['lighter', 'hyperliquid'], Date.UTC(2026, 11, 25, 11, 10, 0));
+    try {
+      const lt6 = h6.venues.get('lighter')!;
+      const hl6 = h6.venues.get('hyperliquid')!;
+      lt6.longQty = '1.5';
+      hl6.shortQty = '1';
+      hl6.shortUnrealizedPnl = '380';
+      const b0 = await h6.ex.refreshNativePortfolio();
+      const unm6 = b0.portfolio.unmatched.find(u => u.venue === 'lighter' && u.side === 'long')!;
+      h6.ex.markNativeManual(
+        { venue: 'lighter', accountId: unm6.accountId, venueSymbol: unm6.venueSymbol, side: 'long', marginMode: unm6.marginMode, manual: true },
+        SESSION,
+      );
+      assert.equal(h6.ex.nativeState().portfolio.summary.manualCount, 1);
+
+      // 用户在交易所平掉 0.5 手动多头（剩 1.0 多 / 1.0 空） -> refreshNativePortfolio 先 pruneManualMarks 清零 manualCount，再登记 1.0 配对基线
+      h6.advance(5_000);
+      lt6.longQty = '1';
+      const b1 = await h6.ex.refreshNativePortfolio();
+      assert.equal(b1.portfolio.summary.manualCount, 0, 'pruneManualMarks 必须先于 inspectPortfolio 清除已平掉的手动标记');
+
+      // 下一拍空腿 1.0 -> 0 全量 ADL -> 必须按完整 1.0 配对基线减完 1.0 多头！
+      h6.advance(5_000);
+      hl6.shortQty = '0';
+      const b2 = await h6.ex.refreshNativePortfolio();
+      assert.equal(b2.adl.incidents.length, 1);
+      assert.equal(b2.adl.incidents[0]?.targetReduceQuantity, '1', '先清理过期手动标记后，1.0 空腿 ADL 必须全额减掉 1.0 配对多头');
+      assert.equal(b2.adl.incidents[0]?.reducedQuantity, '1');
+      assert.equal(lt6.longQty, '0');
+    } finally {
+      h6.dispose();
+    }
+  } finally {
+    h5.dispose();
+  }
 });

@@ -374,11 +374,11 @@ export function createNativeExecution({ db, connectors, environment, executor, p
       if (!nativeSpreads || !portfolio) return reject('native_unavailable', nativeError ?? '请在设置中导入原油执行账户或配置 Variational 会话以启用原生跨所套利', 503);
       await portfolio.refresh({ minIntervalMs: options.minIntervalMs ?? 0 });
       if (!pairExecution.draining && !pairExecution.closed && pairExecution.held && !executor.retired) {
+        pruneManualMarks();
         if (adlGuard) {
           try { await adlGuard.inspectPortfolio(portfolio.boundPositions()); }
           catch (error) { if (!(error instanceof WriterLostError)) throw error; }
         }
-        pruneManualMarks();
       }
       return nativeStateView();
     },
@@ -518,11 +518,11 @@ export function createNativeExecution({ db, connectors, environment, executor, p
               try {
                 await nativePortfolio.refresh();
                 if (!pairExecution.draining && !pairExecution.closed && pairExecution.held && !executor.retired) {
+                  pruneManualMarks();
                   if (adlGuard) {
                     try { await adlGuard.inspectPortfolio(nativePortfolio.boundPositions()); }
                     catch (error) { if (!(error instanceof WriterLostError)) throw error; }
                   }
-                  pruneManualMarks();
                 }
               }
               catch (error) { if (!context.stopped()) process.stderr.write(`原生跨所仓位与资产读取失败：${error instanceof Error ? error.message : '未知错误'}\n`); }

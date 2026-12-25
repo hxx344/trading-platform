@@ -547,6 +547,7 @@ interface BaselineSlot {
   shortAccountKey: string;
   longAccountKey: string;
   rawShortQuantity: string;
+  rawLongQuantity: string;
   pairedQuantity: string;
   longQuantity: string;
   shortUnrealizedPnl: string | null;
@@ -1194,6 +1195,7 @@ export function createNativeAdlGuard(deps: NativeAdlGuardDeps) {
         shortAccountKey: shortKey,
         longAccountKey: longKey,
         rawShortQuantity: liveShortQuantity,
+        rawLongQuantity: longLeg.baseQuantity,
         pairedQuantity: min(liveShortQuantity, liveLongQuantity),
         longQuantity: liveLongQuantity,
         shortUnrealizedPnl: trigger.shortUnrealizedPnl ?? null,
@@ -1209,11 +1211,15 @@ export function createNativeAdlGuard(deps: NativeAdlGuardDeps) {
       const postLongQty = cmp(liveLongQuantity, settled.reducedQuantity) > 0
         ? sub(liveLongQuantity, settled.reducedQuantity)
         : '0';
+      const postRawLongQty = cmp(longLeg.baseQuantity, settled.reducedQuantity) > 0
+        ? sub(longLeg.baseQuantity, settled.reducedQuantity)
+        : '0';
       if (cmp(liveShortQuantity, '0') > 0 && cmp(postLongQty, '0') > 0) {
         baselines.set(pKey, {
           shortAccountKey: shortKey,
           longAccountKey: longKey,
           rawShortQuantity: liveShortQuantity,
+          rawLongQuantity: postRawLongQty,
           pairedQuantity: min(liveShortQuantity, postLongQty),
           longQuantity: postLongQty,
           shortUnrealizedPnl: trigger.shortUnrealizedPnl ?? baseSlot?.shortUnrealizedPnl ?? null,
@@ -1286,8 +1292,9 @@ export function createNativeAdlGuard(deps: NativeAdlGuardDeps) {
       const shortRow = (shortSlot.positions.data ?? []).find(p => p.tradableNative && p.symbol === symbol && p.side === 'short');
       const longRow = (longSlot.positions.data ?? []).find(p => p.tradableNative && p.symbol === symbol && p.side === 'long');
       const curShortQty = shortRow?.quantity ?? '0';
+      const curRawLongQty = longRow?.quantity ?? '0';
       const curLongManual = readManualLongQuantity(prev.longAccountKey, longVenue, symbol!);
-      const curLongQty = subtractManualLong(longRow?.quantity ?? '0', curLongManual);
+      const curLongQty = subtractManualLong(curRawLongQty, curLongManual);
       const local = hasLocalExecutorActivity(symbol!, prev.shortAccountKey, prev.longAccountKey);
       if (local.hasJob || local.hasLock) continue;
 
@@ -1298,6 +1305,7 @@ export function createNativeAdlGuard(deps: NativeAdlGuardDeps) {
             shortAccountKey: prev.shortAccountKey,
             longAccountKey: prev.longAccountKey,
             rawShortQuantity: curShortQty,
+            rawLongQuantity: curRawLongQty,
             pairedQuantity: min(curShortQty, curLongQty),
             longQuantity: curLongQty,
             shortUnrealizedPnl: shortRow?.unrealizedPnl ?? null,
@@ -1311,12 +1319,16 @@ export function createNativeAdlGuard(deps: NativeAdlGuardDeps) {
         continue;
       }
 
-      // 扣除多腿同步下降量（shortDrop - longDrop）并限制在原已配对额度内，绝不侵占用户预存手动多头余量！
+      // [#54 P1-2]：longDrop 必须严格按交易所原始总多头 (prev.rawLongQuantity - curRawLongQty) 同口径计算，杜绝中间 markNativeManual 打标被误算成多头同步平仓；
+      // 再按最新手动保护量 curLongManual 校正有效配对上限 effPairedBaseline 与当前未配平多头 unhedgedNow，确保手动多头底仓零侵占且真实空腿 ADL 零漏减！
       const shortDrop = cmp(prev.rawShortQuantity, curShortQty) > 0 ? sub(prev.rawShortQuantity, curShortQty) : '0';
-      const longDrop = cmp(prev.longQuantity, curLongQty) > 0 ? sub(prev.longQuantity, curLongQty) : '0';
+      const longDrop = cmp(prev.rawLongQuantity, curRawLongQty) > 0 ? sub(prev.rawLongQuantity, curRawLongQty) : '0';
       const unilateralShortDrop = cmp(shortDrop, longDrop) > 0 ? sub(shortDrop, longDrop) : '0';
-      const pairedBroken = cmp(prev.pairedQuantity, curShortQty) > 0 ? sub(prev.pairedQuantity, curShortQty) : '0';
-      const passiveReduceCap = min(unilateralShortDrop, pairedBroken);
+      const prevEffLong = subtractManualLong(prev.rawLongQuantity, curLongManual);
+      const effPairedBaseline = min(prev.rawShortQuantity, prevEffLong);
+      const pairedBroken = cmp(effPairedBaseline, curShortQty) > 0 ? sub(effPairedBaseline, curShortQty) : '0';
+      const unhedgedNow = cmp(curLongQty, curShortQty) > 0 ? sub(curLongQty, curShortQty) : '0';
+      const passiveReduceCap = min(min(unilateralShortDrop, pairedBroken), unhedgedNow);
 
       if (cmp(passiveReduceCap, '0') > 0 && cmp(curLongQty, curShortQty) > 0) {
         await evaluateAndGuardInternal({
@@ -1336,6 +1348,7 @@ export function createNativeAdlGuard(deps: NativeAdlGuardDeps) {
           shortAccountKey: prev.shortAccountKey,
           longAccountKey: prev.longAccountKey,
           rawShortQuantity: curShortQty,
+          rawLongQuantity: curRawLongQty,
           pairedQuantity: min(curShortQty, curLongQty),
           longQuantity: curLongQty,
           shortUnrealizedPnl: shortRow?.unrealizedPnl ?? null,
@@ -1365,6 +1378,7 @@ export function createNativeAdlGuard(deps: NativeAdlGuardDeps) {
         shortAccountKey: s.accountKey,
         longAccountKey: l.accountKey,
         rawShortQuantity: s.quantity,
+        rawLongQuantity: l.quantity,
         pairedQuantity: min(s.quantity, effLongQty),
         longQuantity: effLongQty,
         shortUnrealizedPnl: s.unrealizedPnl,

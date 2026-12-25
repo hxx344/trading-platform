@@ -165,6 +165,8 @@ export interface RiskExposureItem {
   reduceOnly?: boolean;
   /** 可选场所标记（如 entropy / xyz / lighter / rh），用于本引擎已结算实仓下限与外部账户快照按场所+标的精确去重合并。 */
   venue?: string;
+  /** 可选委托自编号，用于跨来源在簿挂单按 (venue, clientId) 精确去重防双计。 */
+  clientId?: number;
 }
 
 export type DoubleMakerRiskRejectCode =
@@ -247,6 +249,7 @@ export function evaluateDoubleMakerRiskCaps(input: DoubleMakerRiskCheckInput): D
 
   let restingOpenOrdersUsd = 0;
   let symbolRestingUsd = 0;
+  const seenOrderIds = new Set<string>();
   for (const ord of input.restingOpenOrders) {
     if (!Number.isFinite(ord.notionalUsd)) {
       return {
@@ -261,6 +264,11 @@ export function evaluateDoubleMakerRiskCaps(input: DoubleMakerRiskCheckInput): D
         symbolExposureUsd: 0,
         projectedSingleCoinRatio: null,
       };
+    }
+    if (ord.clientId !== undefined) {
+      const dedupKey = `${ord.venue ?? ''}:${ord.clientId}`;
+      if (seenOrderIds.has(dedupKey)) continue;
+      seenOrderIds.add(dedupKey);
     }
     const absUsd = Math.abs(ord.notionalUsd);
     restingOpenOrdersUsd += absUsd;
@@ -422,7 +430,10 @@ export interface DoubleMakerPairRuntimeState {
   settledLtBase: number;
   /** Lighter 多分片模式下按子账户编号归属的已结算带符号持仓底数（防止反向挂单/reduceOnly 跨子号串号）。 */
   settledLtByShard?: Record<string, number>;
-  /** closeOnly 首次接管外部仓位时一次性锁定的 Lighter 分片外部基线（防止与 60s 滞后快照或 settledLtByShard 重复叠加）。 */
+  /** closeOnly 首次接管外部仓位时一次性锁定的三元增量锚点（真实净余量恒为 closeAnchor + settled；平清或退出 closeOnly 时折叠核销进 settled）。 */
+  closeAnchored?: boolean;
+  closeAnchorHlBase?: number;
+  closeAnchorLtBase?: number;
   closeAnchorLtByShard?: Record<string, number>;
   hlVenue?: 'entropy' | 'xyz';
   lighterVenue?: 'lighter' | 'rh';
@@ -487,6 +498,8 @@ export interface DoubleMakerEngineOptions {
   hlTrader: VenueTrader;
   lighterTrader: VenueTrader & { boundAccountOf?(clientId: number): number | null };
   persistence?: DoubleMakerPersistence;
+  /** 可选宿主级全局单调 clientId 分配器（跨多场所组合实例共享同一 48-bit 号段防碰撞）。 */
+  allocateClientId?: () => number;
   /** 未知单过有效期且累计查无后，在最后一次查单完成后现读账户无痕核验（L039/L091）。 */
   readFreshAccountAfterQuery?: (
     leg: DoubleMakerLegId,
@@ -586,6 +599,14 @@ export function createDoubleMakerEngine(options: DoubleMakerEngineOptions): Doub
   }
 
   function allocateClientId(): number {
+    if (options.allocateClientId) {
+      const extId = options.allocateClientId();
+      if (!Number.isSafeInteger(extId) || extId < DOUBLE_MAKER_CLIENT_ID_MIN || extId > DOUBLE_MAKER_CLIENT_ID_MAX) {
+        throw new Error('双边被动挂单 clientId 号段已耗尽，需人工核对重置');
+      }
+      if (extId + 1 > runtime.nextClientId) runtime.nextClientId = extId + 1;
+      return extId;
+    }
     const id = runtime.nextClientId;
     if (!Number.isSafeInteger(id) || id < DOUBLE_MAKER_CLIENT_ID_MIN || id > DOUBLE_MAKER_CLIENT_ID_MAX) {
       throw new Error('双边被动挂单 clientId 号段已耗尽，需人工核对重置');
@@ -643,6 +664,84 @@ export function createDoubleMakerEngine(options: DoubleMakerEngineOptions): Doub
     }
   }
 
+  /**
+   * 首次进入 closeOnly 时一次性锁定外部增量三元锚点 (closeAnchorHlBase, closeAnchorLtBase, closeAnchorLtByShard)：
+   * anchor = existing - (settled + inFlight)，使得任意时刻配对真实净余量恒为 anchor + settled + inFlight。
+   */
+  function ensureCloseAnchorsLatched(pair: DoubleMakerPairSpec, st: DoubleMakerPairRuntimeState): void {
+    if (!pair.closeOnly || st.closeAnchored) return;
+    let hlInFlight = 0;
+    let ltInFlight = 0;
+    const ltInFlightByShard = new Map<number, number>();
+    for (const o of st.orders) {
+      if (o.filledQty <= 0) continue;
+      const signed = o.side === 'buy' ? o.filledQty : -o.filledQty;
+      if (o.leg === 'hl') {
+        hlInFlight += signed;
+      } else {
+        ltInFlight += signed;
+        const idx = o.accountIndex ?? options.lighterTrader.boundAccountOf?.(o.clientId) ?? null;
+        if (idx !== null && idx !== undefined) {
+          ltInFlightByShard.set(idx, (ltInFlightByShard.get(idx) ?? 0) + signed);
+        }
+      }
+    }
+    const hlDec = Math.max(0, Math.min(10, (pair.hlMarket.sizeDecimals ?? 4) + 2));
+    const ltDec = Math.max(0, Math.min(10, (pair.lighterMarket.sizeDecimals ?? 4) + 2));
+    st.closeAnchorHlBase = pair.existingHlPositionSize !== undefined
+      ? Number((pair.existingHlPositionSize - ((st.settledHlBase ?? 0) + hlInFlight)).toFixed(hlDec))
+      : 0;
+    st.closeAnchorLtBase = pair.existingLighterPositionSize !== undefined
+      ? Number((pair.existingLighterPositionSize - ((st.settledLtBase ?? 0) + ltInFlight)).toFixed(ltDec))
+      : 0;
+    const anchoredShards: Record<string, number> = {};
+    if (pair.existingLighterShardPositions) {
+      const shardKeys = new Set<number>([
+        ...Object.keys(pair.existingLighterShardPositions).map(Number).filter(Number.isSafeInteger),
+        ...Object.keys(st.settledLtByShard ?? {}).map(Number).filter(Number.isSafeInteger),
+        ...ltInFlightByShard.keys(),
+      ]);
+      for (const idx of shardKeys) {
+        const extVal = pair.existingLighterShardPositions[idx] ?? 0;
+        const selfVal = (st.settledLtByShard?.[String(idx)] ?? 0) + (ltInFlightByShard.get(idx) ?? 0);
+        const diff = Number((extVal - selfVal).toFixed(ltDec));
+        if (Math.abs(diff) > 1e-12) anchoredShards[String(idx)] = diff;
+      }
+    }
+    st.closeAnchorLtByShard = anchoredShards;
+    st.closeAnchored = true;
+  }
+
+  /**
+   * 退出 closeOnly 或 closeOnly 平清归零时，将三元外部锚点折叠核销进 settled*（settled <- closeAnchor + settled），
+   * 确保平清后 settledHlBase === 0、settledLtBase === 0、settledLtByShard === {}，半途退出亦精确等于交易所真实剩余仓位，绝不残留幽灵底仓。
+   */
+  function foldCloseAnchorsIntoSettled(pair: DoubleMakerPairSpec | null, st: DoubleMakerPairRuntimeState): void {
+    if (!st.closeAnchored && st.closeAnchorHlBase === undefined && st.closeAnchorLtBase === undefined && !st.closeAnchorLtByShard) {
+      return;
+    }
+    const hlPrec = Math.max(0, Math.min(10, (pair?.hlMarket.sizeDecimals ?? 4) + 2));
+    const ltPrec = Math.max(0, Math.min(10, (pair?.lighterMarket.sizeDecimals ?? 4) + 2));
+    const nextHl = Number(((st.closeAnchorHlBase ?? 0) + (st.settledHlBase ?? 0)).toFixed(hlPrec));
+    const nextLt = Number(((st.closeAnchorLtBase ?? 0) + (st.settledLtBase ?? 0)).toFixed(ltPrec));
+    st.settledHlBase = Math.abs(nextHl) <= 1e-12 ? 0 : nextHl;
+    st.settledLtBase = Math.abs(nextLt) <= 1e-12 ? 0 : nextLt;
+    const mergedShards: Record<string, number> = {};
+    const keys = new Set<string>([
+      ...Object.keys(st.closeAnchorLtByShard ?? {}),
+      ...Object.keys(st.settledLtByShard ?? {}),
+    ]);
+    for (const k of keys) {
+      const val = Number(((st.closeAnchorLtByShard?.[k] ?? 0) + (st.settledLtByShard?.[k] ?? 0)).toFixed(ltPrec));
+      if (Math.abs(val) > 1e-12) mergedShards[k] = val;
+    }
+    st.settledLtByShard = mergedShards;
+    delete st.closeAnchored;
+    delete st.closeAnchorHlBase;
+    delete st.closeAnchorLtBase;
+    delete st.closeAnchorLtByShard;
+  }
+
   /** 本周期已无活跃/在途委托时结算：成交并入结算底数、有成交则计一轮完成、清空委托并回到 idle；仍有活跃委托则维持双边报价态。 */
   function settleIfFlat(pair: DoubleMakerPairSpec, st: DoubleMakerPairRuntimeState): void {
     st.unhedgedSinceAt = null;
@@ -681,15 +780,15 @@ export function createDoubleMakerEngine(options: DoubleMakerEngineOptions): Doub
     st.settledHlBase = Number(((st.settledHlBase ?? 0) + hlDelta).toFixed(Math.max(0, Math.min(10, hlDec + 2))));
     st.settledLtBase = Number(((st.settledLtBase ?? 0) + ltDelta).toFixed(ltPrec));
     st.settledLtByShard = cleanedShards;
-    if (pair.closeOnly) {
-      const remHl = (pair.existingHlPositionSize ?? 0) + st.settledHlBase;
-      const remLt = (pair.existingLighterPositionSize ?? 0) + st.settledLtBase;
-      if (Math.abs(remHl) <= 1e-9 || Math.abs(remLt) <= 1e-9) {
-        delete st.closeAnchorLtByShard;
-      }
-    }
     if (anyFill) st.completedCycles++;
     st.orders = [];
+    if (pair.closeOnly) {
+      const remHl = (st.closeAnchorHlBase ?? 0) + st.settledHlBase;
+      const remLt = (st.closeAnchorLtBase ?? 0) + st.settledLtBase;
+      if (Math.abs(remHl) <= 1e-9 || Math.abs(remLt) <= 1e-9 || Math.sign(remHl) === Math.sign(remLt)) {
+        foldCloseAnchorsIntoSettled(pair, st);
+      }
+    }
     st.phase = 'idle';
     flush();
   }
@@ -771,14 +870,45 @@ export function createDoubleMakerEngine(options: DoubleMakerEngineOptions): Doub
           notionalUsd: remaining * ord.limit,
           reduceOnly: ord.reduceOnly,
           venue: ord.venue,
+          clientId: ord.clientId,
         });
       }
     }
     return items;
   }
 
+  function shardPositionsOfState(st: DoubleMakerPairRuntimeState): Map<number, number> {
+    const map = new Map<number, number>();
+    if (st.closeAnchored && st.closeAnchorLtByShard) {
+      for (const [k, v] of Object.entries(st.closeAnchorLtByShard)) {
+        const idx = Number(k);
+        if (Number.isSafeInteger(idx) && Number.isFinite(v) && Math.abs(v) > 1e-12) {
+          map.set(idx, (map.get(idx) ?? 0) + v);
+        }
+      }
+    }
+    if (st.settledLtByShard) {
+      for (const [k, v] of Object.entries(st.settledLtByShard)) {
+        const idx = Number(k);
+        if (Number.isSafeInteger(idx) && Number.isFinite(v) && Math.abs(v) > 1e-12) {
+          map.set(idx, (map.get(idx) ?? 0) + v);
+        }
+      }
+    }
+    for (const o of st.orders) {
+      if (o.leg !== 'lighter' || o.filledQty <= 0) continue;
+      const idx = o.accountIndex ?? options.lighterTrader.boundAccountOf?.(o.clientId) ?? null;
+      if (idx !== null && idx !== undefined) {
+        const signed = o.side === 'buy' ? o.filledQty : -o.filledQty;
+        map.set(idx, (map.get(idx) ?? 0) + signed);
+      }
+    }
+    return map;
+  }
+
   /**
-   * 将本引擎自身已结算与在途已成交实仓作为单币 / 全户潜在杠杆硬帽的权威下限，并与外部传入的账户实仓按 (venue, symbol) 及 symbol 去重合并：
+   * 将本引擎自身已结算与在途已成交实仓（按 closeAnchor + settled + inFlight 折叠后真实净额）作为单币 / 全户潜在杠杆硬帽的权威下限，
+   * 并与外部传入的账户实仓按 (venue, symbol) 及 symbol 去重合并：
    * - 即使外部未传 externalLivePositions 或 60s 账户轮询尚未刷新最新成交，本引擎已建实仓也绝不退化为 $0；
    * - 当外部已传入新鲜账户实仓时，同一场所同一标的取 max(外部实仓, 本引擎已知实仓)，绝不双倍累加。
    */
@@ -823,29 +953,19 @@ export function createDoubleMakerEngine(options: DoubleMakerEngineOptions): Doub
         if (o.leg === 'hl') hlInFlight += signed;
         else ltInFlight += signed;
       }
-      const hlInit = isCurrent && currentPair.closeOnly ? (currentPair.existingHlPositionSize ?? 0) : 0;
-      const hlAbsBase = Math.abs(hlInit + (pSt.settledHlBase ?? 0) + hlInFlight);
+      const hlAnchor = pSt.closeAnchored ? (pSt.closeAnchorHlBase ?? 0) : 0;
+      const hlAbsBase = Math.abs(hlAnchor + (pSt.settledHlBase ?? 0) + hlInFlight);
       if (hlAbsBase > 1e-9 && hlPx > 0) {
         addSelf(hlV, pSt.symbol, hlAbsBase * hlPx);
       }
 
-      const shardView = isCurrent
-        ? lighterShardPositionsOf(currentPair, pSt)
-        : lighterShardPositionsOf({
-            pairKey: pKey,
-            symbol: pSt.symbol,
-            hlVenue: hlV,
-            lighterVenue: ltV,
-            hlMarket: currentPair.hlMarket,
-            lighterMarket: currentPair.lighterMarket,
-            closeOnly: false,
-          }, pSt);
+      const shardView = shardPositionsOfState(pSt);
       let ltAbsBase = 0;
       if (shardView.size > 0) {
         for (const v of shardView.values()) ltAbsBase += Math.abs(v);
       } else {
-        const ltInit = isCurrent && currentPair.closeOnly ? (currentPair.existingLighterPositionSize ?? 0) : 0;
-        ltAbsBase = Math.abs(ltInit + (pSt.settledLtBase ?? 0) + ltInFlight);
+        const ltAnchor = pSt.closeAnchored ? (pSt.closeAnchorLtBase ?? 0) : 0;
+        ltAbsBase = Math.abs(ltAnchor + (pSt.settledLtBase ?? 0) + ltInFlight);
       }
       if (ltAbsBase > 1e-9 && ltPx > 0) {
         addSelf(ltV, pSt.symbol, ltAbsBase * ltPx);
@@ -995,13 +1115,16 @@ export function createDoubleMakerEngine(options: DoubleMakerEngineOptions): Doub
   }
 
   function expectedLegPositionSize(pair: DoubleMakerPairSpec, st: DoubleMakerPairRuntimeState, leg: DoubleMakerLegId): number {
-    const baseInitial = leg === 'hl' ? (pair.existingHlPositionSize ?? 0) : (pair.existingLighterPositionSize ?? 0);
+    if (pair.closeOnly) ensureCloseAnchorsLatched(pair, st);
+    const baseAnchor = st.closeAnchored
+      ? (leg === 'hl' ? (st.closeAnchorHlBase ?? 0) : (st.closeAnchorLtBase ?? 0))
+      : 0;
     let delta = leg === 'hl' ? (st.settledHlBase ?? 0) : (st.settledLtBase ?? 0);
     for (const o of st.orders) {
       if (o.leg !== leg || o.filledQty <= 0) continue;
       delta += o.side === 'buy' ? o.filledQty : -o.filledQty;
     }
-    return baseInitial + delta;
+    return baseAnchor + delta;
   }
 
   async function cancelAndVerifyRestingOrder(pair: DoubleMakerPairSpec, st: DoubleMakerPairRuntimeState, ord: DoubleMakerOrderIntent): Promise<'settled' | 'pending'> {
@@ -1061,48 +1184,8 @@ export function createDoubleMakerEngine(options: DoubleMakerEngineOptions): Doub
   }
 
   function lighterShardPositionsOf(pair: DoubleMakerPairSpec, st: DoubleMakerPairRuntimeState): Map<number, number> {
-    const map = new Map<number, number>();
-    // 非 closeOnly 自建仓仅以本地 settledLtByShard + 在途 st.orders 为准，严禁叠加 60s 滞后账户快照导致重复翻倍或路由空仓分片；
-    // closeOnly 模式下仅在首次尚未锚定时一次性锁定外部待平分片基线 closeAnchorLtByShard。
-    if (pair.closeOnly) {
-      if (!st.closeAnchorLtByShard) {
-        const anchored: Record<string, number> = {};
-        if (pair.existingLighterShardPositions) {
-          for (const [k, v] of Object.entries(pair.existingLighterShardPositions)) {
-            const idx = Number(k);
-            if (Number.isSafeInteger(idx) && Number.isFinite(v) && Math.abs(v) > 1e-12) {
-              anchored[String(idx)] = v;
-            }
-          }
-        }
-        st.closeAnchorLtByShard = anchored;
-      }
-      if (st.closeAnchorLtByShard) {
-        for (const [k, v] of Object.entries(st.closeAnchorLtByShard)) {
-          const idx = Number(k);
-          if (Number.isSafeInteger(idx) && Number.isFinite(v) && Math.abs(v) > 1e-12) {
-            map.set(idx, (map.get(idx) ?? 0) + v);
-          }
-        }
-      }
-    }
-    if (st.settledLtByShard) {
-      for (const [k, v] of Object.entries(st.settledLtByShard)) {
-        const idx = Number(k);
-        if (Number.isSafeInteger(idx) && Number.isFinite(v) && Math.abs(v) > 1e-12) {
-          map.set(idx, (map.get(idx) ?? 0) + v);
-        }
-      }
-    }
-    for (const o of st.orders) {
-      if (o.leg !== 'lighter' || o.filledQty <= 0) continue;
-      const idx = o.accountIndex ?? options.lighterTrader.boundAccountOf?.(o.clientId) ?? null;
-      if (idx !== null && idx !== undefined) {
-        const signed = o.side === 'buy' ? o.filledQty : -o.filledQty;
-        map.set(idx, (map.get(idx) ?? 0) + signed);
-      }
-    }
-    return map;
+    if (pair.closeOnly) ensureCloseAnchorsLatched(pair, st);
+    return shardPositionsOfState(st);
   }
 
   /**
@@ -1348,8 +1431,11 @@ export function createDoubleMakerEngine(options: DoubleMakerEngineOptions): Doub
     const st = ensurePairState(pair);
     st.hlVenue = pair.hlVenue ?? 'xyz';
     st.lighterVenue = pair.lighterVenue ?? 'lighter';
-    if (!pair.closeOnly && st.closeAnchorLtByShard) {
-      delete st.closeAnchorLtByShard;
+    if (pair.closeOnly) {
+      ensureCloseAnchorsLatched(pair, st);
+    } else if (st.closeAnchored || st.closeAnchorHlBase !== undefined || st.closeAnchorLtBase !== undefined || st.closeAnchorLtByShard) {
+      foldCloseAnchorsIntoSettled(pair, st);
+      flush();
     }
     const preQuotes = ctx.quotes[pair.pairKey];
     if (preQuotes?.hl && preQuotes.hl.bid > 0 && preQuotes.hl.ask >= preQuotes.hl.bid) {
@@ -1568,7 +1654,7 @@ export function createDoubleMakerEngine(options: DoubleMakerEngineOptions): Doub
         symbol: pair.symbol,
         proposedNotionalUsd: postCancelQty * skewedPassivePrice,
         reduceOnly: true,
-        livePositions: ctx.externalLivePositions ?? [],
+        livePositions: mergeLivePositionsWithSelfFloor(pair, ctx),
         restingOpenOrders: [...(ctx.externalRestingOrders ?? []), ...collectAllEngineRestingOrders()],
         config: cfg,
       });
@@ -1634,10 +1720,11 @@ export function createDoubleMakerEngine(options: DoubleMakerEngineOptions): Doub
     let closeLighterAccountIndex: number | undefined;
 
     if (isCloseOnly) {
-      const existingHl = (pair.existingHlPositionSize ?? 0) + (st.settledHlBase ?? 0);
-      const existingLt = (pair.existingLighterPositionSize ?? 0) + (st.settledLtBase ?? 0);
+      ensureCloseAnchorsLatched(pair, st);
+      const existingHl = (st.closeAnchorHlBase ?? 0) + (st.settledHlBase ?? 0);
+      const existingLt = (st.closeAnchorLtBase ?? 0) + (st.settledLtBase ?? 0);
       if (Math.abs(existingHl) <= 1e-9 || Math.abs(existingLt) <= 1e-9 || Math.sign(existingHl) === Math.sign(existingLt)) {
-        delete st.closeAnchorLtByShard;
+        foldCloseAnchorsIntoSettled(pair, st);
         st.phase = 'idle';
         flush();
         return cloneState(runtime).pairs[pair.pairKey]!;

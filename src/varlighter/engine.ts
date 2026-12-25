@@ -24,6 +24,7 @@ import { EntropyExecStream, createHyperliquidAloTrader, type HyperliquidAloTrade
 import { HyperliquidPrivateStream, fetchHyperliquidClearinghousePositions, fetchHyperliquidUserFillsWindow } from './hl-private.ts';
 import {
   DEFAULT_DOUBLE_MAKER_CONFIG,
+  DOUBLE_MAKER_CLIENT_ID_MAX,
   DOUBLE_MAKER_CLIENT_ID_MIN,
   createDoubleMakerEngine,
   normalizeRiskSymbol,
@@ -1882,14 +1883,23 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
       return null;
     }
   })();
+  let doubleMakerNextClientId: number = (() => {
+    let next = DOUBLE_MAKER_CLIENT_ID_MIN;
+    if (doubleMakerPersisted) {
+      if (Number.isSafeInteger(doubleMakerPersisted.nextClientId) && doubleMakerPersisted.nextClientId > next) {
+        next = doubleMakerPersisted.nextClientId;
+      }
+      for (const pSt of Object.values(doubleMakerPersisted.pairs)) {
+        for (const ord of pSt.orders) {
+          if (Number.isSafeInteger(ord.clientId) && ord.clientId >= next && ord.clientId < DOUBLE_MAKER_CLIENT_ID_MAX) {
+            next = ord.clientId + 1;
+          }
+        }
+      }
+    }
+    return next;
+  })();
   const doubleMakerEngines = new Map<string, { id: string; engine: DoubleMakerEngine }>();
-  const doubleMakerPersistence = {
-    load: (): DoubleMakerPersistedState | null => doubleMakerPersisted,
-    save: (nextState: DoubleMakerPersistedState): void => {
-      doubleMakerPersisted = nextState;
-      (store.saveLiveState ?? store.setState)(DOUBLE_MAKER_STATE_KEY, nextState, now());
-    },
-  };
   function parseDoubleMakerVenues(pairKeyStr: string): { hlVenue: 'entropy' | 'xyz'; lighterVenue: 'lighter' | 'rh' } | null {
     const parsed = parsePairKey(pairKeyStr);
     if (!parsed) return null;
@@ -1901,14 +1911,69 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
     }
     return null;
   }
+  function saveMergedDoubleMakerPersisted(nextPairs: Record<string, DoubleMakerPersistedState['pairs'][string]>): void {
+    const nextState: DoubleMakerPersistedState = {
+      nextClientId: doubleMakerNextClientId,
+      pairs: nextPairs,
+    };
+    doubleMakerPersisted = nextState;
+    (store.saveLiveState ?? store.setState)(DOUBLE_MAKER_STATE_KEY, nextState, now());
+  }
+  function allocateDoubleMakerClientId(): number {
+    const id = doubleMakerNextClientId;
+    if (!Number.isSafeInteger(id) || id < DOUBLE_MAKER_CLIENT_ID_MIN || id > DOUBLE_MAKER_CLIENT_ID_MAX) {
+      throw new Error('双边被动挂单 clientId 号段已耗尽，需人工核对重置');
+    }
+    doubleMakerNextClientId = id + 1;
+    if (doubleMakerPersisted) {
+      doubleMakerPersisted = { ...doubleMakerPersisted, nextClientId: doubleMakerNextClientId };
+    }
+    return id;
+  }
+  function doubleMakerPartitionedPersistenceFor(
+    hlVenue: 'entropy' | 'xyz',
+    lighterVenue: 'lighter' | 'rh',
+  ) {
+    const owns = (pk: string): boolean => {
+      const v = parseDoubleMakerVenues(pk);
+      return Boolean(v && v.hlVenue === hlVenue && v.lighterVenue === lighterVenue);
+    };
+    return {
+      load: (): DoubleMakerPersistedState | null => {
+        if (!doubleMakerPersisted) return null;
+        const subset: Record<string, DoubleMakerPersistedState['pairs'][string]> = {};
+        for (const [pk, st] of Object.entries(doubleMakerPersisted.pairs)) {
+          if (owns(pk)) subset[pk] = st;
+        }
+        return { nextClientId: doubleMakerNextClientId, pairs: subset };
+      },
+      save: (subState: DoubleMakerPersistedState): void => {
+        if (Number.isSafeInteger(subState.nextClientId) && subState.nextClientId > doubleMakerNextClientId) {
+          doubleMakerNextClientId = subState.nextClientId;
+        }
+        const mergedPairs: Record<string, DoubleMakerPersistedState['pairs'][string]> = {};
+        if (doubleMakerPersisted?.pairs) {
+          for (const [pk, existing] of Object.entries(doubleMakerPersisted.pairs)) {
+            if (!owns(pk)) mergedPairs[pk] = existing;
+          }
+        }
+        for (const [pk, updated] of Object.entries(subState.pairs)) {
+          if (owns(pk)) mergedPairs[pk] = updated;
+        }
+        saveMergedDoubleMakerPersisted(mergedPairs);
+      },
+    };
+  }
   function doubleMakerActiveOccupancies(): { pairKey: string; venue: LiveVenue; symbol: string }[] {
     const st = doubleMakerPersisted;
     if (!st?.pairs) return [];
     const out: { pairKey: string; venue: LiveVenue; symbol: string }[] = [];
     for (const [pk, pairSt] of Object.entries(st.pairs)) {
       const hasActiveOrder = pairSt.orders.some(o => o.status === 'sending' || o.status === 'resting' || o.status === 'canceling' || o.status === 'unknown');
-      const hlNet = pairSt.settledHlBase + pairSt.orders.filter(o => o.leg === 'hl').reduce((s, o) => s + (o.side === 'buy' ? 1 : -1) * o.filledQty, 0);
-      const ltNet = pairSt.settledLtBase + pairSt.orders.filter(o => o.leg === 'lighter').reduce((s, o) => s + (o.side === 'buy' ? 1 : -1) * o.filledQty, 0);
+      const hlAnchor = pairSt.closeAnchored ? (pairSt.closeAnchorHlBase ?? 0) : 0;
+      const ltAnchor = pairSt.closeAnchored ? (pairSt.closeAnchorLtBase ?? 0) : 0;
+      const hlNet = hlAnchor + pairSt.settledHlBase + pairSt.orders.filter(o => o.leg === 'hl').reduce((s, o) => s + (o.side === 'buy' ? 1 : -1) * o.filledQty, 0);
+      const ltNet = ltAnchor + pairSt.settledLtBase + pairSt.orders.filter(o => o.leg === 'lighter').reduce((s, o) => s + (o.side === 'buy' ? 1 : -1) * o.filledQty, 0);
       if (pairSt.phase === 'idle' && !hasActiveOrder && Math.abs(hlNet) <= 1e-10 && Math.abs(ltNet) <= 1e-10) continue;
       const venues = parseDoubleMakerVenues(pk);
       if (venues) {
@@ -1940,10 +2005,12 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
         const venues = parseDoubleMakerVenues(pk);
         if (!venues) continue;
         if (venues.hlVenue === venue) {
-          total += pairSt.settledHlBase + pairSt.orders.filter(o => o.leg === 'hl').reduce((s, o) => s + (o.side === 'buy' ? 1 : -1) * o.filledQty, 0);
+          const hlAnchor = pairSt.closeAnchored ? (pairSt.closeAnchorHlBase ?? 0) : 0;
+          total += hlAnchor + pairSt.settledHlBase + pairSt.orders.filter(o => o.leg === 'hl').reduce((s, o) => s + (o.side === 'buy' ? 1 : -1) * o.filledQty, 0);
         }
         if (venues.lighterVenue === venue) {
-          total += pairSt.settledLtBase + pairSt.orders.filter(o => o.leg === 'lighter').reduce((s, o) => s + (o.side === 'buy' ? 1 : -1) * o.filledQty, 0);
+          const ltAnchor = pairSt.closeAnchored ? (pairSt.closeAnchorLtBase ?? 0) : 0;
+          total += ltAnchor + pairSt.settledLtBase + pairSt.orders.filter(o => o.leg === 'lighter').reduce((s, o) => s + (o.side === 'buy' ? 1 : -1) * o.filledQty, 0);
         }
       }
     }
@@ -1966,7 +2033,8 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
       config: doubleMakerCfg,
       hlTrader,
       lighterTrader: ltTrader,
-      persistence: doubleMakerPersistence,
+      persistence: doubleMakerPartitionedPersistenceFor(hlVenue, lighterVenue),
+      allocateClientId: allocateDoubleMakerClientId,
       now,
       signalFor: () => anySignal([liveStop.signal], REQUEST_TIMEOUT_MS),
       readFreshAccountAfterQuery: async (leg, order, sigFor) => {
@@ -2034,39 +2102,48 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
     hasReads: boolean;
     equityUsd: number;
     externalLivePositions: Array<{ venue?: string; symbol: string; notionalUsd: number }>;
-    externalRestingOrders: Array<{ venue?: string; symbol: string; notionalUsd: number; reduceOnly?: boolean }>;
+    externalRestingOrders: Array<{ venue?: string; symbol: string; notionalUsd: number; reduceOnly?: boolean; clientId?: number }>;
   } {
     const { accounts, problem } = accountSource();
     const configured = problem ? [] : activeAccountVenues(accounts);
     const configuredSet = new Set(configured);
     const xyzSeparate = Boolean(accounts.xyz && (!accounts.entropy || accounts.xyz.address.toLowerCase() !== accounts.entropy.address.toLowerCase()));
     const entHash = configuredSet.has('entropy') ? accountHashOf('entropy', accounts) : null;
+    const xyzHash = configuredSet.has('xyz') ? accountHashOf('xyz', accounts) : null;
     const rawEntRead = entHash ? accountReads.get('entropy') : undefined;
+    const rawXyzRead = xyzHash ? accountReads.get('xyz') : undefined;
     const entRead = rawEntRead && rawEntRead.hash === entHash ? rawEntRead : undefined;
-    const hlHash = configuredSet.has(hlVenue) ? accountHashOf(hlVenue, accounts) : null;
+    const xyzRead = rawXyzRead && rawXyzRead.hash === xyzHash ? rawXyzRead : undefined;
+    // [#54 P1-1]：必须严格要求当前 hlVenue 自身已完成新鲜 clearinghouseState 快照读取，严禁用 entropy/io 快照顶替未首读的 xyz 快照！
+    const hlRead = hlVenue === 'xyz' ? xyzRead : entRead;
     const ltHash = configuredSet.has(lighterVenue) ? accountHashOf(lighterVenue, accounts) : null;
-    const rawHlRead = hlHash ? accountReads.get(hlVenue) : undefined;
     const rawLtRead = ltHash ? accountReads.get(lighterVenue) : undefined;
-    const directHlRead = rawHlRead && rawHlRead.hash === hlHash ? rawHlRead : undefined;
-    // 默认共享统一账户下首拍尚未把 xyz 加入轮询列表时，复用同一钱包已刷新的主 entropy unifiedAccount 快照，但绝不与 xyzRead 双倍累加净值。
-    const hlRead = directHlRead ?? (hlVenue === 'xyz' && !xyzSeparate && entRead?.snapshot?.accountMode === 'unifiedAccount' ? entRead : undefined);
     const ltRead = rawLtRead && rawLtRead.hash === ltHash ? rawLtRead : undefined;
     const hasReads = Boolean(hlRead || ltRead || accountReads.size > 0);
     const isFresh = (r: typeof hlRead) =>
       Boolean(r && r.error === null && r.snapshot !== null && r.at !== null && r.at <= atMs && atMs - r.at <= ACCOUNT_STALE_MS);
-    const sharedSiblingFailed = !xyzSeparate && hlVenue === 'xyz' && entRead !== undefined && !isFresh(entRead);
-    const fresh = isFresh(hlRead) && !sharedSiblingFailed && isFresh(ltRead);
+
+    // 仅在同地址且已确认为 unifiedAccount 统一保证金账户时，才将 entropy 与 xyz 划入同一保证金池并对双向已配置槽位对称校验新鲜度（separate 模式严格隔离分子与分母）。
+    const unifiedMode = !xyzSeparate && (
+      hlRead?.snapshot?.accountMode === 'unifiedAccount'
+      || entRead?.snapshot?.accountMode === 'unifiedAccount'
+      || xyzRead?.snapshot?.accountMode === 'unifiedAccount'
+    );
+    const siblingVenue: 'entropy' | 'xyz' = hlVenue === 'xyz' ? 'entropy' : 'xyz';
+    const siblingRead = siblingVenue === 'xyz' ? xyzRead : entRead;
+    const sharedSiblingStaleOrFailed = unifiedMode && configuredSet.has(siblingVenue) && !isFresh(siblingRead);
+    const fresh = isFresh(hlRead) && !sharedSiblingStaleOrFailed && isFresh(ltRead);
     const hlEquity = hlRead?.snapshot ? (hlRead.snapshot.equity ?? hlRead.snapshot.collateral) : 0;
     const ltEquity = ltRead?.snapshot ? (ltRead.snapshot.equity ?? ltRead.snapshot.collateral) : 0;
     const equityUsd = hlEquity + ltEquity;
 
     const hlSharedVenues = new Set<'entropy' | 'xyz'>([hlVenue]);
-    if (!xyzSeparate) {
+    if (unifiedMode) {
       hlSharedVenues.add('entropy');
       hlSharedVenues.add('xyz');
     }
     const hlTargetAddr = (hlVenue === 'xyz' ? (accounts.xyz?.address ?? accounts.entropy?.address) : accounts.entropy?.address)?.toLowerCase() ?? null;
-    const scalpSameWallet = Boolean(hlTargetAddr && accounts.entropy_scalp?.address && accounts.entropy_scalp.address.toLowerCase() === hlTargetAddr);
+    const scalpSameWallet = unifiedMode && Boolean(hlTargetAddr && accounts.entropy_scalp?.address && accounts.entropy_scalp.address.toLowerCase() === hlTargetAddr);
 
     // 按 (venueSlot, symbol) 去重取最大实仓名义额（覆盖账户轮询快照与同秒级跨执行器实时持仓）。
     const posBySlotSym = new Map<string, { venue: string; symbol: string; notionalUsd: number }>();
@@ -2096,7 +2173,16 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
       }
     }
 
-    const restingOrders: Array<{ venue?: string; symbol: string; notionalUsd: number; reduceOnly?: boolean }> = [];
+    const restingOrders: Array<{ venue?: string; symbol: string; notionalUsd: number; reduceOnly?: boolean; clientId?: number }> = [];
+    const seenRestingIds = new Set<string>();
+    const pushResting = (item: { venue?: string; symbol: string; notionalUsd: number; reduceOnly?: boolean; clientId?: number }) => {
+      if (item.clientId !== undefined) {
+        const k = `${item.venue ?? ''}:${item.clientId}`;
+        if (seenRestingIds.has(k)) return;
+        seenRestingIds.add(k);
+      }
+      restingOrders.push(item);
+    };
     if (makerEngine && makerEngine.config().mode === 'live') {
       const mv = makerEngine.view({ touch: false });
       for (const pos of mv.positions) {
@@ -2119,7 +2205,7 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
         if (slowV && hlSharedVenues.has(slowV)) {
           const rem = Math.max(0, ord.qty - (ord.filledQty ?? 0));
           if (rem > 0 && ord.quotePrice > 0) {
-            restingOrders.push({
+            pushResting({
               venue: slowV,
               symbol: ord.symbol,
               notionalUsd: rem * ord.quotePrice,
@@ -2146,11 +2232,12 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
         const matchesHl = (leg.venue === 'entropy' || leg.venue === 'xyz') && hlSharedVenues.has(leg.venue);
         const matchesLt = leg.venue === lighterVenue;
         if ((matchesHl || matchesLt) && pend.qty > 0 && pend.limit > 0) {
-          restingOrders.push({
+          pushResting({
             venue: leg.venue,
             symbol: leg.symbol,
             notionalUsd: pend.qty * pend.limit,
             reduceOnly: pend.reduceOnly,
+            clientId: pend.clientId,
           });
         }
       }
@@ -2164,7 +2251,7 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
       }
     }
 
-    // 纳入不同 (hlVenue, lighterVenue) double-maker 实例中共享同一钱包/场所的其他配对实仓与挂单（同实例内由 double-maker 自行汇总，避免挂单双计）。
+    // 纳入不同 (hlVenue, lighterVenue) double-maker 实例中真正共享同一保证金池的其他配对实仓与挂单（同实例内由分区 double-maker 自行汇总，按 (venue, clientId) 去重严防双计）。
     if (doubleMakerPersisted?.pairs) {
       for (const [otherKey, otherSt] of Object.entries(doubleMakerPersisted.pairs)) {
         const ov = parseDoubleMakerVenues(otherKey);
@@ -2173,15 +2260,18 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
         if (sameEngineInstance) continue;
         const sharesHl = hlSharedVenues.has(ov.hlVenue);
         const sharesLt = ov.lighterVenue === lighterVenue;
+        if (!sharesHl && !sharesLt) continue;
         if (sharesHl) {
+          const hlAnchor = otherSt.closeAnchored ? (otherSt.closeAnchorHlBase ?? 0) : 0;
           const hlInFlight = otherSt.orders.filter(o => o.leg === 'hl').reduce((s, o) => s + (o.side === 'buy' ? 1 : -1) * o.filledQty, 0);
-          const hlAbs = Math.abs((otherSt.settledHlBase ?? 0) + hlInFlight);
+          const hlAbs = Math.abs(hlAnchor + (otherSt.settledHlBase ?? 0) + hlInFlight);
           const hlPx = otherSt.lastHlMidPx ?? 0;
           if (hlAbs > 1e-9 && hlPx > 0) notePos(ov.hlVenue, otherSt.symbol, hlAbs * hlPx);
         }
         if (sharesLt) {
+          const ltAnchor = otherSt.closeAnchored ? (otherSt.closeAnchorLtBase ?? 0) : 0;
           const ltInFlight = otherSt.orders.filter(o => o.leg === 'lighter').reduce((s, o) => s + (o.side === 'buy' ? 1 : -1) * o.filledQty, 0);
-          const ltAbs = Math.abs((otherSt.settledLtBase ?? 0) + ltInFlight);
+          const ltAbs = Math.abs(ltAnchor + (otherSt.settledLtBase ?? 0) + ltInFlight);
           const ltPx = otherSt.lastLtMidPx ?? 0;
           if (ltAbs > 1e-9 && ltPx > 0) notePos(ov.lighterVenue, otherSt.symbol, ltAbs * ltPx);
         }
@@ -2190,11 +2280,12 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
           const matchOrd = (ord.leg === 'hl' && sharesHl) || (ord.leg === 'lighter' && sharesLt);
           const rem = Math.max(0, ord.qty - ord.filledQty);
           if (matchOrd && rem > 0 && ord.limit > 0) {
-            restingOrders.push({
+            pushResting({
               venue: ord.venue,
               symbol: ord.symbol,
               notionalUsd: rem * ord.limit,
               reduceOnly: ord.reduceOnly,
+              clientId: ord.clientId,
             });
           }
         }
@@ -2256,30 +2347,46 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
     }
     const dm = doubleMakerEngineFor(hlVenue, lighterVenue);
     let effectivePair = pair;
-    // [P0-2]：非 closeOnly 自建仓严禁叠加 60s 滞后快照；closeOnly 首次接管且尚未锚定时，仅提取扣除本引擎已记分片底数后的外部待平余量锚定一次。
-    if (isCloseOnly && !pair.existingLighterShardPositions) {
+    // [P0-2]：非 closeOnly 自建仓严禁注入账户快照；closeOnly 首次接管且尚未锚定时，从最新快照补齐调用方未显式传入的待平持仓总量（由 double-maker 按 existing - settled 锚定一次）。
+    if (isCloseOnly) {
       const dmState = dm.pairState(pair.pairKey);
-      if (!dmState?.closeAnchorLtByShard) {
-        const shardMap = accountReads.get(lighterVenue)?.snapshot?.lighterShardPositions;
-        if (shardMap) {
+      if (!dmState?.closeAnchored) {
+        const hlSnap = accountReads.get(hlVenue)?.snapshot;
+        const ltSnap = accountReads.get(lighterVenue)?.snapshot;
+        const shardMap = ltSnap?.lighterShardPositions;
+        let nextExistingHl = pair.existingHlPositionSize;
+        let nextExistingLt = pair.existingLighterPositionSize;
+        let nextExistingShards = pair.existingLighterShardPositions;
+        if (nextExistingHl === undefined && hlSnap) {
+          const hlCoin = pair.hlMarket.coin ?? hyperliquidCoinOf(hlVenue, norm);
+          nextExistingHl = hlSnap.positions
+            .filter(p => p.symbol === hlCoin || normalizeRiskSymbol(p.symbol) === norm)
+            .reduce((s, p) => s + p.size, 0);
+        }
+        if (nextExistingLt === undefined && ltSnap) {
+          nextExistingLt = ltSnap.positions
+            .filter(p => normalizeRiskSymbol(p.symbol) === norm)
+            .reduce((s, p) => s + p.size, 0);
+        }
+        if (!nextExistingShards && shardMap) {
           const byShard: Record<number, number> = {};
           for (const [accStr, positions] of Object.entries(shardMap)) {
             const accIdx = Number(accStr);
             if (!Number.isSafeInteger(accIdx)) continue;
             const totalSigned = positions.filter(p => normalizeRiskSymbol(p.symbol) === norm).reduce((s, p) => s + p.size, 0);
-            const settledSelf = dmState?.settledLtByShard?.[String(accIdx)] ?? 0;
-            const inFlightSelf = (dmState?.orders ?? [])
-              .filter(o => o.leg === 'lighter' && o.filledQty > 0 && o.accountIndex === accIdx)
-              .reduce((s, o) => s + (o.side === 'buy' ? o.filledQty : -o.filledQty), 0);
-            const externalResidual = totalSigned - (settledSelf + inFlightSelf);
-            if (Math.abs(externalResidual) > 1e-12) byShard[accIdx] = externalResidual;
+            if (Math.abs(totalSigned) > 1e-12) byShard[accIdx] = totalSigned;
           }
-          if (Object.keys(byShard).length > 0) {
-            effectivePair = { ...pair, existingLighterShardPositions: byShard };
-          }
+          if (Object.keys(byShard).length > 0) nextExistingShards = byShard;
         }
+        effectivePair = {
+          ...pair,
+          ...(nextExistingHl !== undefined ? { existingHlPositionSize: nextExistingHl } : {}),
+          ...(nextExistingLt !== undefined ? { existingLighterPositionSize: nextExistingLt } : {}),
+          ...(nextExistingShards ? { existingLighterShardPositions: nextExistingShards } : {}),
+        };
       }
     }
+    const hadXyzBeforeStep = xyzConfigured();
     const riskCtx = buildDoubleMakerRiskContext(hlVenue, lighterVenue, now());
     const resolvedEquityUsd = riskCtx.hasReads
       ? (riskCtx.fresh ? (ctx.equityUsd > 0 ? Math.min(ctx.equityUsd, riskCtx.equityUsd) : riskCtx.equityUsd) : 0)
@@ -2295,6 +2402,7 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
         : riskCtx.externalRestingOrders,
     };
     const res = await dm.stepPair(effectivePair, effectiveCtx);
+    if (!hadXyzBeforeStep && xyzConfigured()) scheduleImmediateAccountsRefresh();
     syncPrivateStreams();
     return res;
   }
@@ -2319,7 +2427,7 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
         p.reduceLocalRejects = 0;
         p.iocAttempts = 0;
         p.phase = p.orders.some(o => o.status === 'unknown' || o.status === 'sending') ? 'pending_reconcile' : 'idle';
-        doubleMakerPersistence.save(doubleMakerPersisted);
+        saveMergedDoubleMakerPersisted(doubleMakerPersisted.pairs);
       }
     };
     const result = { ok: true as const, pairKey: pairKeyStr };

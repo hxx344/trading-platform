@@ -1,5 +1,6 @@
 // 页面与后台回放共用相同的结算时点、成本和资金占用口径。所有收益均以单腿目标金额为基准。
 import { depthEstimateExpired, type PerpetualDepthEstimate, type PerpetualDepthLeg } from '../vendor/perpetual-execution.ts';
+import { computeSpotPerpCapitalRequired, isSyntheticSpotVenue } from './strategies.ts';
 import type {
   FundingArbBookSpread,
   FundingArbCostEstimate,
@@ -22,6 +23,10 @@ export const DEFAULT_FUNDING_ARB_ECONOMICS: FundingArbEconomicsParams = {
 
 export interface FundingArbEconomicsOptions extends Partial<FundingArbEconomicsParams> {
   now?: number;
+  /** 策略 5A 期现组合的永续空腿杠杆（默认 10x，即 90.9% 期现配比）。 */
+  perpLeverage?: number;
+  /** 策略 5A 期现组合的同账号 Spot USDC 热备盾缓冲比例（百分比 0–100，默认 12%）。 */
+  spotUsdcBufferPct?: number;
   /** 只查本地缓存，结果为 monitor.perpetual.depth 的原始回包。 */
   lookupDepth?: (long: FundingArbVenueLeg, short: FundingArbVenueLeg, notional: number) => PerpetualDepthEstimate | null | undefined;
 }
@@ -71,7 +76,12 @@ export function inspectDepth(
 ): Depth {
   const unverified = (depthStatus: Depth['depthStatus'], depthAt: number | null = null): Depth =>
     ({ depthStatus, depthAt, depthSlipBps: null, depthCapacityUsd: null });
-  if (long.venue === 'variational' || short.venue === 'variational') return unverified('unsupported');
+  if (
+    long.venue === 'variational'
+    || short.venue === 'variational'
+    || isSyntheticSpotVenue(long.venue)
+    || isSyntheticSpotVenue(short.venue)
+  ) return unverified('unsupported');
   const data = lookup?.(long, short, notional);
   if (data == null) return unverified('pending');
   if (data.notional !== notional || data.notionalCurrency !== 'USDT') return unverified('insufficient');
@@ -208,7 +218,9 @@ export function computeFundingArbEconomics(
   const costBps = cost.roundTripBps === null ? null
     : cost.execMode === 'maker' ? 0 : cost.roundTripBps + slippageBps + (depth.depthSlipBps ?? 0);
   const costUsd = costBps === null ? null : costBps * notional / 10_000;
-  const capitalUsd = 2 * notional / leverage * (1 + bufferPct / 100);
+  const capitalUsd = isSyntheticSpotVenue(long.venue)
+    ? computeSpotPerpCapitalRequired(notional, options.perpLeverage, options.spotUsdcBufferPct)
+    : 2 * notional / leverage * (1 + bufferPct / 100);
   const projection = forecast(a, b, notional, costUsd, holdingHours);
   const { netUsd } = projection;
   const reasons: string[] = [];
@@ -233,7 +245,13 @@ export function computeFundingArbEconomics(
   if (!a || !b) reasons.push('下次结算时间、周期或本期费率未确认');
   if (depth.depthStatus === 'stale') reasons.push('深度报价时间错位或超前');
   if (depth.depthStatus === 'insufficient') reasons.push('目标金额深度不足或合约未核实');
-  if (depth.depthStatus === 'unsupported') reasons.push('Variational 分档报价未核实目标金额深度');
+  if (depth.depthStatus === 'unsupported') {
+    reasons.push(
+      isSyntheticSpotVenue(long.venue) || isSyntheticSpotVenue(short.venue)
+        ? 'HyperCore 期现合成腿未核实目标金额多档深度'
+        : 'Variational 分档报价未核实目标金额深度',
+    );
+  }
   const screenable = reasons.length === 0;
   if (histAnn === undefined || (a && b && projection.historyFundingUsd === null)) reasons.push('缺少双腿历史测算，仅参考当前费率');
   else if (!settled && sampled?.shortSample) reasons.push('本地采样覆盖不足');

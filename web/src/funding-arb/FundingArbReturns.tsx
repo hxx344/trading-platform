@@ -1,7 +1,26 @@
 import { Fragment, memo, useMemo, useState } from 'react';
-import type { FundingArbDetailView, FundingArbEconomicsParams, FundingArbOpportunityRow, FundingArbStateView } from '../../../src/funding-arb/types.ts';
+import type {
+  FundingArbDetailView,
+  FundingArbEconomicsParams,
+  FundingArbOpportunityRow,
+  FundingArbStateView,
+  FundingArbStrategyParams,
+} from '../../../src/funding-arb/types.ts';
 import type { FundingArbTrackingDetail } from '../../../src/funding-arb/tracking.ts';
-import { fmtAnnPct, fmtBps, fmtDateTime, fmtInterval, fmtPctDirect, fmtPrice, fundingArbXTick, scenarioFields, scenarioValues, venueLabel } from './funding-arb-form.ts';
+import {
+  fmtAnnPct,
+  fmtBps,
+  fmtDateTime,
+  fmtInterval,
+  fmtPctDirect,
+  fmtPrice,
+  fundingArbXTick,
+  scenarioFields,
+  scenarioValues,
+  strategyScenarioFields,
+  strategyScenarioValues,
+  venueLabel,
+} from './funding-arb-form.ts';
 import { fundingDraftFor, stageFundingDraft } from './funding-arb-portfolio.ts';
 import { niceAxis } from '../svg-plot-geometry.ts';
 import { SvgPlot, type HoverStore, type PlotLayer } from '../svg-plot.tsx';
@@ -14,23 +33,49 @@ const depthText = { pending: '待核深度', insufficient: '深度不足或未�
 const duration = (hours: number | null) => hours == null ? '—' : hours.toFixed(1) + ' h';
 const windows = [[6, '6h'], [24, '24h'], [72, '3d'], [168, '7d'], [720, '30d']] as const;
 
-export function ScenarioControls({ value, apply }: { value: FundingArbEconomicsParams; apply: (v: FundingArbEconomicsParams) => void }) {
+export function ScenarioControls({
+  value,
+  strategyValue,
+  showSpotControls = false,
+  apply,
+}: {
+  value: FundingArbEconomicsParams;
+  strategyValue?: Partial<FundingArbStrategyParams>;
+  showSpotControls?: boolean;
+  apply: (v: FundingArbEconomicsParams & FundingArbStrategyParams) => void;
+}) {
   const [more, setMore] = useState(false);
+  const strat = strategyScenarioValues(strategyValue ?? {});
   return <form className="funding-arb-scenario" onSubmit={event => {
     event.preventDefault();
     const fields = new FormData(event.currentTarget);
     const next = scenarioValues(value);
     for (const [key] of scenarioFields) next[key] = Number(fields.get(key));
-    apply(scenarioValues(next));
+    const nextStratRaw: Partial<FundingArbStrategyParams> = { ...strat };
+    for (const [key] of strategyScenarioFields) {
+      const raw = fields.get(key);
+      if (raw !== null && String(raw).trim() !== '') {
+        nextStratRaw[key] = Number(raw);
+      }
+    }
+    apply({ ...scenarioValues(next), ...strategyScenarioValues(nextStratRaw) });
   }}>
     {scenarioFields.map(([key, label, min, max], i) => <label key={key} className="funding-arb-field" hidden={!more && i > 1}>
       {label}
       <input className="funding-arb-input" type="number" name={key} min={min} max={max} step={key === 'holdingHours' ? 1 : 0.01}
         defaultValue={value[key]} required onInvalid={() => setMore(true)}/>
     </label>)}
+    {strategyScenarioFields.map(([key, label, min, max]) => <label key={key} className="funding-arb-field" hidden={!more && !showSpotControls}>
+      {label}
+      <input className="funding-arb-input" type="number" name={key} min={min} max={max} step={key === 'adlSplitMinUsd' ? 1000 : 0.01}
+        defaultValue={strat[key]} required onInvalid={() => setMore(true)}/>
+    </label>)}
     <button className="funding-arb-mini-btn" type="button" aria-expanded={more} onClick={() => setMore(!more)}>资金与滑点</button>
     <button className="funding-arb-mini-btn accent" type="submit">重新测算</button>
-    <span className="funding-arb-scenario-note">当前 {value.notional.toLocaleString()} U × {value.holdingHours}h · {value.leverage} 倍 · 缓冲 {value.bufferPct}% · 额外 {value.slippageBps} bp</span>
+    <span className="funding-arb-scenario-note">
+      当前 {value.notional.toLocaleString()} U × {value.holdingHours}h · {value.leverage} 倍 · 缓冲 {value.bufferPct}% · 额外 {value.slippageBps} bp
+      {(showSpotControls || more) ? ` · 期现 ${strat.perpLeverage}x + 热备 ${strat.spotUsdcBufferPct}%` : ''}
+    </span>
   </form>;
 }
 
@@ -162,6 +207,28 @@ export function Projection({ detail, row, now, stale, native }: {
         : 'Taker 成本含双腿点差、手续费和额外滑点，深度已核实时再计入两倍入场滑点。'} 资金回报按净收益除以含缓冲的双腿占用计算。</p>
       <h3>基差不变 · 回本与不同持有期</h3>
       <dl className="funding-arb-metrics">{metrics.map(([name, amount]) => <div key={name}><dt>{name}</dt><dd>{amount}</dd></div>)}</dl>
+      {row.spotPerp && row.spotPerpMetrics ? (
+        <p className="funding-arb-pos">
+          <strong>策略 5A 期现资本效率（{row.spotPerpMetrics.perpLeverage}x 空腿 + {row.spotPerpMetrics.spotUsdcBufferPct}% Spot USDC 热备盾）：</strong>
+          总占用 {dollars(row.spotPerpMetrics.capitalRequiredUsd, false)}（{row.spotPerpMetrics.spotSharePct.toFixed(1)}% 现 / {row.spotPerpMetrics.perpMarginSharePct.toFixed(1)}% 永续保 / {row.spotPerpMetrics.bufferSharePct.toFixed(1)}% 热备盾）
+          {row.spotPerpMetrics.stakedYieldAnn > 0 ? ` · 含 +${fmtAnnPct(row.spotPerpMetrics.stakedYieldAnn, false)} HYPE 节点质押` : ''}
+          {' · '}真实净资本年化 <strong>{fmtAnnPct(row.spotPerpMetrics.netCapitalApr)}</strong>
+        </p>
+      ) : null}
+      {row.dualPositive && row.dualPositiveMetrics ? (
+        <p className="funding-arb-pos">
+          <strong>策略 2A 双边同收拆分：</strong>
+          多腿收息 {fmtAnnPct(row.dualPositiveMetrics.longReceiveAnn)} + 空腿收息 {fmtAnnPct(row.dualPositiveMetrics.shortReceiveAnn)}
+          {' = '}毛收息 {fmtAnnPct(row.dualPositiveMetrics.grossTotalAnn)} · 扣除往返摩擦净年化 <strong>{fmtAnnPct(row.dualPositiveMetrics.netAprAfterFriction)}</strong>
+        </p>
+      ) : null}
+      {row.varZeroRwa && row.varZeroRwaMetrics ? (
+        <p className="muted">
+          <strong>策略 2A Var 0% RWA 净收益口径：</strong>
+          纯资金费 {fmtAnnPct(row.varZeroRwaMetrics.pureFundingNetAnn)} − RFQ 点差 {fmtBps(row.varZeroRwaMetrics.rfqSpreadBps)} − 空腿/滑点摩擦
+          {' = '}扣费净年化 <strong>{fmtAnnPct(row.varZeroRwaMetrics.netAprAfterFriction)}</strong>（严禁计入已归零的 Variational loss_refund 补贴：$0.00）
+        </p>
+      ) : null}
       <p className="muted">可承受幅度为负表示仍需基差改善。情景仅供模拟，榜单排序和规则草稿沿用基差不变的测算。</p>
       {e.reasons.length > 0 && <p className="funding-arb-warn">{e.reasons.join(' · ')}</p>}
       {expired && <p className="funding-arb-warn">深度数据已超过 10 秒，请刷新核实。</p>}

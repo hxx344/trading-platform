@@ -2,6 +2,7 @@ import { anySignal } from '../any-signal.mjs';
 import { untilAborted } from '../until-aborted.ts';
 import { depthEstimateExpired, type PerpetualDepthEstimate } from '../vendor/perpetual-execution.ts';
 import { exitEstimateExpired, type PerpetualExitEstimate } from '../vendor/perpetual-exit.ts';
+import { isSyntheticSpotVenue } from './strategies.ts';
 import { legIdentity, type TrackingDepth } from './tracking.ts';
 import type { FundingArbVenueLeg as Leg } from './types.ts';
 
@@ -26,7 +27,9 @@ const same = (reader: DepthReader, leg: Leg) => {
   return !!market && market.identity === leg.historyIdentity && (market.listedAt ?? null) === (leg.listedAt ?? null);
 };
 const eligible = (reader: DepthReader, a: Leg, b: Leg) => reader.running()
-  && a.assetKey === b.assetKey && a.venue !== b.venue && a.venue !== 'variational' && b.venue !== 'variational'
+  && a.assetKey === b.assetKey && a.venue !== b.venue
+  && a.venue !== 'variational' && b.venue !== 'variational'
+  && !isSyntheticSpotVenue(a.venue) && !isSyntheticSpotVenue(b.venue)
   && a.marketStatus === 'open' && b.marketStatus === 'open' && same(reader, a) && same(reader, b);
 
 /** Only prioritised pairs reach the existing rate-limited book reader. A late book cannot replace a new listing. */

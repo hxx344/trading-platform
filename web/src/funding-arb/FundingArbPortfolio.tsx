@@ -4,7 +4,7 @@ import { compare } from '../../../src/asset/positions-cycle.ts';
 import { compareHolding, fresh, ledgerHoldings, type Holding } from '../../../src/funding-arb/portfolio.ts';
 import { allocateFunding, settlementOf, type FundingBudget } from '../../../src/funding-arb/portfolio-allocation.ts';
 import type { FundingArbDetailView, FundingArbStateView, FundingArbVenueId } from '../../../src/funding-arb/types.ts';
-import { buildFundingArbDetailPath, fmtDateTime, FUNDING_ARB_VENUES, fundingArbDetailHash, venueLabel } from './funding-arb-form.ts';
+import { buildFundingArbDetailPath, fmtAnnPct, fmtBps, fmtDateTime, FUNDING_ARB_VENUES, fundingArbDetailHash, venueLabel } from './funding-arb-form.ts';
 import { fundingDraftFor, nativeFundingView, stageFundingDraft, type FundingDesk } from './funding-arb-portfolio.ts';
 import { Callout, TableEmpty } from '../StateViews.tsx';
 import { useCoarseNow, useLiveResource, type LiveResource } from '../use-live-resource.ts';
@@ -181,6 +181,29 @@ function Allocation({ data, native, stale, now }: {
             </div>;
           })}
         </>}
+    {!blocked && plan.adlSplits && plan.adlSplits.length > 0 ? (
+      <div className="funding-arb-cell-stack" aria-label="双所空单抗 ADL 分仓方案">
+        <strong>HL + Lighter 50/50 双所空单抗 ADL 分仓方案（单标的名义 ≥ ${(query.adlSplitMinUsd ?? 50_000).toLocaleString('en-US')}）</strong>
+        {plan.adlSplits.map(split => (
+          <div className="funding-arb-adl-banner" key={split.assetKey}>
+            <div className="funding-arb-watch-top">
+              <strong>{split.symbol} · 50/50 双 DEX 分仓（总名义 ${split.totalNotionalUsd.toLocaleString('en-US')}）</strong>
+              <span>
+                加权毛净年化 <strong className="funding-arb-pos">{fmtAnnPct(split.weightedNetAnn)}</strong>
+                {' · '}扣费加权净年化 <strong className="funding-arb-pos">{fmtAnnPct(split.weightedNetCapitalApr ?? split.weightedNetAprAfterCost)}</strong>
+                {split.weightedNetCapitalApr !== null ? ' (91/9 净资本口径)' : ''}
+              </span>
+            </div>
+            <div className="funding-arb-subtitle">
+              多 {split.longVenueName} 100% (${split.totalNotionalUsd.toLocaleString('en-US')}, {fmtAnnPct(split.longAnn)})
+              {' ↔ '}空 {split.hlLeg.venueName} 50% (${split.hlLeg.notionalUsd.toLocaleString('en-US')}, {fmtAnnPct(split.hlLeg.shortAnn)})
+              {' + '}空 {split.lighterLeg.venueName} 50% (${split.lighterLeg.notionalUsd.toLocaleString('en-US')}, {fmtAnnPct(split.lighterLeg.shortAnn)})
+              {split.weightedRoundTripBps !== null ? ` · 综合摩擦 ${fmtBps(split.weightedRoundTripBps)}` : ''}
+            </div>
+          </div>
+        ))}
+      </div>
+    ) : null}
   </>;
 }
 

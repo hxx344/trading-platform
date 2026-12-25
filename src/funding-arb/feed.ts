@@ -30,6 +30,11 @@ import {
   type FundingArbAlertContent,
   type FundingArbAlertsView,
 } from './alerts.ts';
+import {
+  DEFAULT_STAKED_HYPE_APR_PCT,
+  fetchHlSpotQuotes,
+  type HlSpotQuoteInput,
+} from './hl-spot.ts';
 import { buildFundingArbSnapshot, snapshotExpiryAt, snapshotsDataEqual, type FundingArbRawPerpetualQuote } from './snapshot.ts';
 import {
   openFundingArbStore,
@@ -42,20 +47,28 @@ import {
 import {
   DEFAULT_FUNDING_ARB_QUERY,
   FUNDING_ARB_STEP_MS,
+  FUNDING_ARB_STRATEGY_DEFAULTS,
   type BackfillQuery, type BackfillDetails, type BackfillRetry, type BackfillRetryResult,
   VENUE_META_MAP,
   buildAllCandidatePairs,
+  buildDualDexAdlSplitPlan,
   buildOpportunityRow,
   compareOpportunityRows,
   evaluateBetterLegRecommendation,
   fundingArbBucketFloor,
+  isCoreFundingArbVenueId,
+  isSyntheticSpotVenue,
+  normalizeStrategyParams,
   parseAssetKey,
   queryStateOpportunities,
   reageSnapshot,
   round2,
   round6,
+  selectLegBidAsk,
+  selectLegSpreadBps,
   watchRuleKeys,
   windowForHours,
+  type FundingArbAdlSplitLegInput,
   type FundingArbDetailView,
   type FundingArbEconomicsParams,
   type FundingArbExecMode,
@@ -67,6 +80,7 @@ import {
   type FundingArbRefreshResult,
   type FundingArbStateQuery,
   type FundingArbStateView,
+  type FundingArbStrategyParams,
   type FundingArbVarTier,
   type FundingArbVenueId,
   type FundingArbVenueLeg,
@@ -118,6 +132,11 @@ export interface FundingArbFeedOptions {
   heldContracts?: () => ReadonlySet<string>;
   varDirectory?: () => { fetchedAt: number; rows: readonly VarListingDetail[] } | null | undefined;
   readVarScreener?: (signal?: AbortSignal) => Promise<VarScreenerView | null>;
+  /** 策略 5A：同步注入或读取内存中的 HyperCore 现货盘口报价（生成 hl-spot 与 hl-staked 合成期现多头腿）。 */
+  hlSpot?: () => readonly HlSpotQuoteInput[] | null | undefined;
+  /** 策略 5A：可选独立 HL Spot 公开 REST 拉取器（在后台 sampleOnce 中有界采集 spotMetaAndAssetCtxs + l2Book）。 */
+  hlSpotFetchImpl?: (url: string, init: RequestInit) => Promise<Response>;
+  stakedHypeAprPct?: number;
   externalFetchImpl?: (url: string, init: RequestInit) => Promise<Response>;
   enableExternalFallback?: boolean;
   alertRobotName?: string | null;
@@ -132,7 +151,7 @@ export interface FundingArbLoopContext {
   signal?: AbortSignal;
 }
 
-export interface FundingArbDetailOptions extends Partial<FundingArbEconomicsParams> {
+export interface FundingArbDetailOptions extends Partial<FundingArbEconomicsParams>, Partial<FundingArbStrategyParams> {
   longVenue?: FundingArbVenueId | null;
   shortVenue?: FundingArbVenueId | null;
   hours?: FundingArbHours;
@@ -224,6 +243,32 @@ export function createFundingArbFeed(options: FundingArbFeedOptions = {}): Fundi
   let latestSnapshot: FundingArbMarketSnapshot | null = null;
   let lastViewCheckAt = 0;
   let lastVarScreener: VarScreenerView | null = null;
+  let lastHlSpotQuotes: readonly HlSpotQuoteInput[] | null = null;
+  const defaultStakedAprPct = options.stakedHypeAprPct ?? DEFAULT_STAKED_HYPE_APR_PCT;
+
+  function applyStakedHypeAprOverride(
+    snapshot: FundingArbMarketSnapshot,
+    stakedAprPct: number | undefined,
+  ): FundingArbMarketSnapshot {
+    if (stakedAprPct === undefined || !Number.isFinite(stakedAprPct)) return snapshot;
+    const hypeLegs = snapshot.byAsset.get('crypto:HYPE');
+    if (!hypeLegs) return snapshot;
+    const idx = hypeLegs.findIndex(l => l.venue === 'hl-staked');
+    if (idx < 0) return snapshot;
+    const clampedDec = Math.max(0, Math.min(0.5, stakedAprPct / 100));
+    const targetAnn = clampedDec === 0 ? 0 : -round6(clampedDec);
+    const cur = hypeLegs[idx]!;
+    if (Math.abs(cur.annualized - targetAnn) <= 1e-9) return snapshot;
+    const nextLegs = hypeLegs.slice();
+    nextLegs[idx] = {
+      ...cur,
+      annualized: targetAnn,
+      rate: targetAnn / 8760,
+    };
+    const nextByAsset = new Map(snapshot.byAsset);
+    nextByAsset.set('crypto:HYPE', nextLegs);
+    return { ...snapshot, byAsset: nextByAsset };
+  }
   let sampleSeq = 0;
   let writeEpoch = 0;
   let cachedStateView: {
@@ -264,6 +309,7 @@ export function createFundingArbFeed(options: FundingArbFeedOptions = {}): Fundi
     const monitorQuotes = monitorRunning && perp ? perp.liveQuotes() : [];
     const fallbackExternal = !monitorRunning && enableFallback ? fallbackCollector.snapshot() : null;
     const varDir = options.varDirectory?.() ?? null;
+    const hlSpotQuotes = options.hlSpot?.() ?? lastHlSpotQuotes;
     const snapshot = buildFundingArbSnapshot({
       now: ts,
       monitorRunning,
@@ -271,6 +317,8 @@ export function createFundingArbFeed(options: FundingArbFeedOptions = {}): Fundi
       fallbackExternal,
       varDirectory: varDir,
       varScreenerView: varDir ? null : varScreenerFallback,
+      hlSpotQuotes,
+      stakedHypeAprPct: defaultStakedAprPct,
     });
     store.bindWatchlist(snapshot);
     history.setTracking(store.trackingTargets(snapshot.capturedAt));
@@ -293,6 +341,7 @@ export function createFundingArbFeed(options: FundingArbFeedOptions = {}): Fundi
     const monitorQuotes = monitorRunning && perp ? perp.liveQuotes() : [];
     const fallbackExternal = !monitorRunning && enableFallback ? fallbackCollector.snapshot() : null;
     const varDir = options.varDirectory?.() ?? null;
+    const hlSpotQuotes = options.hlSpot?.() ?? lastHlSpotQuotes;
     const next = buildFundingArbSnapshot({
       now: ts,
       monitorRunning,
@@ -300,6 +349,8 @@ export function createFundingArbFeed(options: FundingArbFeedOptions = {}): Fundi
       fallbackExternal,
       varDirectory: varDir,
       varScreenerView: varDir ? null : lastVarScreener,
+      hlSpotQuotes,
+      stakedHypeAprPct: defaultStakedAprPct,
     });
     if (current && snapshotsDataEqual(next, current)) {
       lastViewCheckAt = ts;
@@ -577,6 +628,18 @@ export function createFundingArbFeed(options: FundingArbFeedOptions = {}): Fundi
       }
     }
     lastVarScreener = varScreenerFallback;
+    if (!options.hlSpot && options.hlSpotFetchImpl) {
+      try {
+        const combined = anySignal([signal, stopController.signal], 8_000);
+        lastHlSpotQuotes = await fetchHlSpotQuotes({
+          fetchImpl: options.hlSpotFetchImpl,
+          now,
+          signal: combined,
+        });
+      } catch {
+        // 现货采集超时不阻断主采样，保留上次有效缓存或空集
+      }
+    }
     const seq = ++sampleSeq;
     // 仅在采样时查看账本已有的持仓提示。账本不可用仍按自选、复盘及机会推进。
     if (perp?.fundingPriority && perp.running() && !stopController.signal.aborted) {
@@ -637,7 +700,9 @@ export function createFundingArbFeed(options: FundingArbFeedOptions = {}): Fundi
       const a = legs?.find(leg => leg.venue === row.longVenue), b = legs?.find(leg => leg.venue === row.shortVenue);
       if (!a || !b) continue;
       if (row.anyClosed || !row.cost.complete || row.book.crossCurrency
-        || row.stability?.directionFlipped || a.venue === 'variational' || b.venue === 'variational') continue;
+        || row.stability?.directionFlipped
+        || a.venue === 'variational' || b.venue === 'variational'
+        || isSyntheticSpotVenue(a.venue) || isSyntheticSpotVenue(b.venue)) continue;
       const top = topProbes < 2;
       if (!top && (pendingProbes >= 2 || row.economics.depthStatus !== 'pending')) continue;
       if (top) topProbes++;
@@ -662,7 +727,7 @@ export function createFundingArbFeed(options: FundingArbFeedOptions = {}): Fundi
     const progress = rawSnapshot.monitorSource === 'monitor' && perpRunning ? perp?.fundingProgress?.() ?? null : null;
     const canCache = !progress && (!perp?.fundingArchive || typeof perp.fundingArchiveVersion === 'function');
     const archiveVer = perp?.fundingArchiveVersion?.() ?? 0;
-    const queryKey = `${query.viewMode}|${query.category}|${query.venue}|${query.window}|${query.execMode}|${query.varTier}|${query.paybackBasis}|${query.stability}|${query.sort}|${query.search}|${query.minGapAnnPct ?? ''}|${query.maxPaybackDays ?? ''}|${query.page}|${query.pageSize}|${query.notional}|${query.holdingHours}|${query.leverage}|${query.bufferPct}|${query.slippageBps}`;
+    const queryKey = `${query.viewMode}|${query.category}|${query.venue}|${query.strategy ?? 'all'}|${query.perpLeverage ?? FUNDING_ARB_STRATEGY_DEFAULTS.perpLeverage}|${query.spotUsdcBufferPct ?? FUNDING_ARB_STRATEGY_DEFAULTS.spotUsdcBufferPct}|${query.stakedHypeAprPct ?? FUNDING_ARB_STRATEGY_DEFAULTS.stakedHypeAprPct}|${query.adlSplitMinUsd ?? FUNDING_ARB_STRATEGY_DEFAULTS.adlSplitMinUsd}|${query.window}|${query.execMode}|${query.varTier}|${query.paybackBasis}|${query.stability}|${query.sort}|${query.search}|${query.minGapAnnPct ?? ''}|${query.maxPaybackDays ?? ''}|${query.page}|${query.pageSize}|${query.notional}|${query.holdingHours}|${query.leverage}|${query.bufferPct}|${query.slippageBps}`;
     const cacheKey = `${writeEpoch}|${store.revision()}|${history.revision()}|${archiveVer}|${depth.revision()}|${liquidity.revision()}|${perpRunning ? 1 : 0}|${store.isAvailable() ? 1 : 0}|${store.storageError() ?? ''}|${queryKey}`;
     // 未开归档进度（无实时进度变化）且在精确有效窗口内命中不可变缓存视图，使重复 GET 跳过全市场计算与 JSON 序列化。
     if (
@@ -695,7 +760,7 @@ export function createFundingArbFeed(options: FundingArbFeedOptions = {}): Fundi
       return cachedStateView.view;
     }
 
-    const snapshot = reageSnapshot(rawSnapshot, ts);
+    const snapshot = applyStakedHypeAprOverride(reageSnapshot(rawSnapshot, ts), query.stakedHypeAprPct);
 
     const watchlistRecords = matchingWatches(snapshot);
     const watchlistMap = new Map<string, string>();
@@ -856,7 +921,8 @@ export function createFundingArbFeed(options: FundingArbFeedOptions = {}): Fundi
         fallbackCollector.touch();
       }
       const rawSnapshot = viewSnapshot();
-      const snapshot = reageSnapshot(rawSnapshot, ts);
+      const strategyParams = normalizeStrategyParams(detailOpts);
+      const snapshot = applyStakedHypeAprOverride(reageSnapshot(rawSnapshot, ts), strategyParams.stakedHypeAprPct);
       const assetLegs = snapshot.byAsset.get(parsed.assetKey) ?? [];
       if (detailOpts.touch && !detailOpts.noFetch) liquidity.request(assetLegs);
 
@@ -885,10 +951,13 @@ export function createFundingArbFeed(options: FundingArbFeedOptions = {}): Fundi
           for (let j = i + 1; j < assetLegs.length; j++) {
             const a = assetLegs[i]!;
             const b = assetLegs[j]!;
-            const l = a.annualized <= b.annualized ? a : b;
+            const spotA = isSyntheticSpotVenue(a.venue);
+            const spotB = isSyntheticSpotVenue(b.venue);
+            if (spotA && spotB) continue;
+            const l = spotA ? a : spotB ? b : (a.annualized <= b.annualized ? a : b);
             const s = l === a ? b : a;
             candidates.push(buildOpportunityRow(l, s, assetLegs.length, {
-              ...detailOpts, now: ts, lookupSettled: history.lookup(ts), lookupDepth: depth.lookup,
+              ...detailOpts, ...strategyParams, now: ts, lookupSettled: history.lookup(ts), lookupDepth: depth.lookup,
               window,
               execMode,
               varTier,
@@ -919,7 +988,7 @@ export function createFundingArbFeed(options: FundingArbFeedOptions = {}): Fundi
       }
       const settledTs = now();
       const postRawSnapshot = latestSnapshot ?? rawSnapshot;
-      const postSnapshot = reageSnapshot(postRawSnapshot, settledTs);
+      const postSnapshot = applyStakedHypeAprOverride(reageSnapshot(postRawSnapshot, settledTs), strategyParams.stakedHypeAprPct);
       const postAssetLegs = postSnapshot.byAsset.get(parsed.assetKey) ?? [];
       const agedLong = longLeg
         ? postAssetLegs.find(l => l.venue === longLeg!.venue && legIdentity(l) === legIdentity(longLeg!))
@@ -965,7 +1034,7 @@ export function createFundingArbFeed(options: FundingArbFeedOptions = {}): Fundi
       const lookupSettledStatus = history.status(settledTs);
       const selectedPair = agedLong && agedShort
         ? buildOpportunityRow(agedLong, agedShort, postAssetLegs.length, {
-            ...detailOpts, now: settledTs, lookupDepth: depth.lookup,
+            ...detailOpts, ...strategyParams, now: settledTs, lookupDepth: depth.lookup,
             window,
             execMode,
             varTier,
@@ -981,6 +1050,54 @@ export function createFundingArbFeed(options: FundingArbFeedOptions = {}): Fundi
         attachReturns(selectedPair, agedLong, agedShort, window, varTier, settledTs);
         attachLiquidity(selectedPair, agedLong, agedShort, notional);
       }
+
+      // 策略 5A：大额空头（默认名义 >= $50,000）且 HL 与 Lighter 均有可用流动性时，输出 50/50 双所空单抗 ADL 分仓方案
+      const toSplitLegInput = (leg: FundingArbVenueLeg, partner?: FundingArbVenueLeg): FundingArbAdlSplitLegInput => {
+        const ba = selectLegBidAsk(leg, varTier);
+        const liq = liquidity.leg(leg);
+        const halfNotional = round2(notional * 0.5);
+        const halfDepth = partner ? depth.lookup(partner, leg, halfNotional) : null;
+        return {
+          venue: leg.venue,
+          venueName: VENUE_META_MAP.get(leg.venue)?.name ?? leg.venue,
+          contractSymbol: leg.contractSymbol,
+          annualized: leg.annualized,
+          marketStatus: leg.marketStatus,
+          scaled: leg.scaled,
+          bid: ba.bid,
+          ask: ba.ask,
+          spreadBps: selectLegSpreadBps(leg, varTier),
+          takerFeeBps: leg.takerFeeBps,
+          volume24hUsd: liq.volume24hUsd,
+          openInterestUsd: liq.openInterestUsd,
+          depthInsufficient: Boolean(halfDepth && !halfDepth.complete),
+        };
+      };
+      const hlCandidateLeg = postAssetLegs.find(l => l.venue === 'hyperliquid' && l.marketStatus === 'open')
+        ?? postAssetLegs.find(l => l.venue === 'hl-xyz' && l.marketStatus === 'open')
+        ?? null;
+      const lighterCandidateLeg = postAssetLegs.find(l => l.venue === 'lighter' && l.marketStatus === 'open') ?? null;
+      const splitLongCandidate = agedLong && agedLong.venue !== hlCandidateLeg?.venue && agedLong.venue !== 'lighter'
+        ? agedLong
+        : [...postAssetLegs]
+            .filter(l => l.marketStatus === 'open' && l.venue !== hlCandidateLeg?.venue && l.venue !== 'lighter')
+            .sort((a, b) => a.annualized - b.annualized)[0];
+      const adlSplitPlan = splitLongCandidate && hlCandidateLeg && lighterCandidateLeg
+        ? buildDualDexAdlSplitPlan({
+            assetKey: parsed.assetKey,
+            symbol: parsed.symbol,
+            notional,
+            holdingHours: hours,
+            execMode,
+            slippageBps: detailOpts.slippageBps ?? DEFAULT_FUNDING_ARB_QUERY.slippageBps,
+            perpLeverage: strategyParams.perpLeverage,
+            spotUsdcBufferPct: strategyParams.spotUsdcBufferPct,
+            adlSplitMinUsd: strategyParams.adlSplitMinUsd,
+            longLeg: toSplitLegInput(splitLongCandidate),
+            hlShortLeg: toSplitLegInput(hlCandidateLeg, splitLongCandidate),
+            lighterShortLeg: toSplitLegInput(lighterCandidateLeg, splitLongCandidate),
+          })
+        : null;
       const betterLeg = agedLong && agedShort
         ? evaluateBetterLegRecommendation(agedLong, agedShort, postAssetLegs, {
             now: settledTs,
@@ -1023,6 +1140,8 @@ export function createFundingArbFeed(options: FundingArbFeedOptions = {}): Fundi
         },
         settled,
         watchlistMatches: postWatchlistMatches,
+        strategyParams,
+        adlSplitPlan,
       };
     },
 
@@ -1039,7 +1158,7 @@ export function createFundingArbFeed(options: FundingArbFeedOptions = {}): Fundi
           refreshed: false,
           cooldownRemainingMs: Math.ceil(remaining),
           capturedAt: snap.capturedAt,
-          venuesOnline: snap.venues.filter(v => v.ok).length,
+          venuesOnline: snap.venues.filter(v => v.ok && isCoreFundingArbVenueId(v.id)).length,
           multiVenueAssets: multi,
         };
       }
@@ -1055,7 +1174,7 @@ export function createFundingArbFeed(options: FundingArbFeedOptions = {}): Fundi
             refreshed: true,
             cooldownRemainingMs: 0,
             capturedAt: snap.capturedAt,
-            venuesOnline: snap.venues.filter(v => v.ok).length,
+            venuesOnline: snap.venues.filter(v => v.ok && isCoreFundingArbVenueId(v.id)).length,
             multiVenueAssets: multi,
           };
         } finally {

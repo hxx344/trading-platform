@@ -17,8 +17,15 @@ export interface NativeFundingGuard {
   openAnnPct: number;
   closeAnnPct: number;
   exitSpreadCapPercent: string;
+  maxPaybackHours?: number;
+  roundTripFeeBps?: number;
+  negativeExitPeriods?: number;
+  settlementFreeze?: boolean;
 }
-export const FUNDING_RULE_VENUES: readonly Venue[] = ['binance', 'bybit', 'okx', 'bitget', 'gate', 'aster'];
+export const DEX_FUNDING_RULE_VENUES: readonly Venue[] = ['hyperliquid', 'hl-xyz', 'lighter', 'rh-lighter', 'variational', 'aster'];
+export const FUNDING_RULE_VENUES: readonly Venue[] = ['binance', 'bybit', 'okx', 'bitget', 'gate', 'aster', 'hyperliquid', 'hl-xyz', 'lighter', 'rh-lighter', 'variational'];
+export const FIRST_LEG_MAKER_VENUES: readonly Venue[] = ['hyperliquid', 'hl-xyz', 'aster', 'binance', 'okx'];
+export const supportsFirstLegMaker = (venue: Venue): boolean => FIRST_LEG_MAKER_VENUES.includes(venue);
 export interface NativeTimed {
   totalQuantity: string;
   maxQuantity: string;
@@ -35,7 +42,17 @@ export type NativeAutomation = {
   funding?: NativeFundingGuard;
   openPercent: string; closePercent: string; maxLegUsdt: string; rounds: number; openStrategy?: NativeOpenStrategyId; ladder?: NativeLadder;
 };
-export interface NativeTicket extends NativePair { action: Action; quantity: string; slippageBps: number; automation?: NativeAutomation }
+export interface NativeTicket extends NativePair {
+  action: Action;
+  quantity: string;
+  slippageBps: number;
+  firstLegMaker?: true;
+  emergencyClose?: true;
+  automation?: NativeAutomation;
+}
+export function nativeMakerLeadIsShort(ticket: Pick<NativeTicket, 'longVenue' | 'shortVenue' | 'firstLegMaker'>): boolean {
+  return Boolean(ticket.firstLegMaker && !supportsFirstLegMaker(ticket.longVenue) && supportsFirstLegMaker(ticket.shortVenue));
+}
 
 function parseLadder(value: unknown): NativeLadder {
   const input = exactKeys(value, ['levels', 'minOrderUsdt', 'maxOrderUsdt', 'repeat'], ['sizing']);
@@ -74,15 +91,36 @@ function parseLadder(value: unknown): NativeLadder {
   return ladder;
 }
 export function parseNativeTicket(input: unknown): NativeTicket {
-  const row = exactKeys(input, ['symbol', 'longVenue', 'shortVenue', 'action', 'quantity', 'slippageBps'], ['automation']);
+  const row = exactKeys(input, ['symbol', 'longVenue', 'shortVenue', 'action', 'quantity', 'slippageBps'], ['automation', 'firstLegMaker', 'emergencyClose']);
   if (typeof row.symbol !== 'string' || !isNativeSymbol(row.symbol)) return reject('invalid_value', '原生 USDT 永续合约无效');
   const symbol = row.symbol;
   const longVenue = oneOf(row.longVenue, VENUES, '做多交易所'), shortVenue = oneOf(row.shortVenue, VENUES, '做空交易所');
   if (longVenue === shortVenue) reject('same_venue', '多空两腿须选择不同交易所');
   const action = oneOf(row.action, ['open', 'close'] as const, '开平仓');
-  const ticket: NativeTicket = { symbol, longVenue, shortVenue, action, quantity: decimalField(row.quantity, '每腿基础币数量', row.automation === undefined ? 'positive' : 'nonnegative'), slippageBps: integer(row.slippageBps, 1, 1000, '价格保护基点') };
+  if (row.firstLegMaker !== undefined && typeof row.firstLegMaker !== 'boolean') {
+    return reject('native_maker', '首腿被动挂单参数无效');
+  }
+  const firstLegMaker = row.firstLegMaker === true;
+  if (firstLegMaker && !supportsFirstLegMaker(longVenue) && !supportsFirstLegMaker(shortVenue)) {
+    return reject('native_maker', '首腿被动挂单（Alo / Post-Only）需要至少一腿为 Hyperliquid、HL-XYZ、Aster、Binance 或 OKX');
+  }
+  if (row.emergencyClose !== undefined && typeof row.emergencyClose !== 'boolean') {
+    return reject('invalid_value', '紧急减险平仓标记无效');
+  }
+  const emergencyClose = row.emergencyClose === true;
+  if (emergencyClose && (action !== 'close' || row.automation !== undefined)) {
+    return reject('invalid_value', '紧急减险豁免仅适用于手动单次平仓');
+  }
+  const ticket: NativeTicket = {
+    symbol, longVenue, shortVenue, action,
+    quantity: decimalField(row.quantity, '每腿基础币数量', row.automation === undefined ? 'positive' : 'nonnegative'),
+    slippageBps: integer(row.slippageBps, 1, 1000, '价格保护基点'),
+    ...(firstLegMaker ? { firstLegMaker: true } : {}),
+    ...(emergencyClose ? { emergencyClose: true } : {}),
+  };
   if (row.automation === undefined) return ticket;
   if (isObject(row.automation) && Object.hasOwn(row.automation, 'timed')) {
+    if (firstLegMaker) reject('native_maker', '首腿被动挂单（Alo / Post-Only）仅支持单次双腿委托与固定数量自动规则');
     const rule = exactKeys(row.automation, ['timed']);
     const params = exactKeys(rule.timed, ['totalQuantity', 'maxQuantity', 'intervalSec', 'spreadPercent',
       ...(action === 'open' ? ['maxLegUsdt'] : [])]);
@@ -106,20 +144,41 @@ export function parseNativeTicket(input: unknown): NativeTicket {
   const maxLegUsdt = decimalField(rule.maxLegUsdt, '每腿开仓名义额上限');
   const rounds = integer(rule.rounds, 1, 100, '完整开平轮数');
   const ladder = rule.ladder === undefined ? undefined : parseLadder(rule.ladder);
+  if (firstLegMaker && ladder) reject('native_maker', '首腿被动挂单（Alo / Post-Only）仅支持单次双腿委托与固定数量自动规则');
   let funding: NativeFundingGuard | undefined;
   if (rule.funding !== undefined) {
     if (ladder || !FUNDING_RULE_VENUES.includes(longVenue) || !FUNDING_RULE_VENUES.includes(shortVenue)) {
-      return reject('native_funding', '资金费条件只支持固定数量、两腿均为支持场所的 USDT 加密永续');
+      return reject('native_funding', '资金费条件只支持固定数量、两腿均为支持场所的 1:1 永续合约');
     }
-    const f = exactKeys(rule.funding, ['openAnnPct', 'closeAnnPct', 'exitSpreadCapPercent']);
-    const { openAnnPct, closeAnnPct } = f;
+    const f = exactKeys(rule.funding, ['openAnnPct', 'closeAnnPct', 'exitSpreadCapPercent'], [
+      'maxPaybackHours', 'roundTripFeeBps', 'negativeExitPeriods', 'settlementFreeze',
+    ]);
+    const { openAnnPct, closeAnnPct, maxPaybackHours, roundTripFeeBps, negativeExitPeriods, settlementFreeze } = f;
     const exitSpreadCapPercent = decimalField(f.exitSpreadCapPercent, '费差收窄平仓价差上限', 'any');
     if (typeof openAnnPct !== 'number' || !Number.isFinite(openAnnPct) || openAnnPct < 0.01 || openAnnPct > 1000
       || typeof closeAnnPct !== 'number' || !Number.isFinite(closeAnnPct) || closeAnnPct < -1000 || closeAnnPct > 999.99
       || closeAnnPct >= openAnnPct || cmp(exitSpreadCapPercent, closePercent) < 0 || cmp(exitSpreadCapPercent, '10') > 0) {
       return reject('native_funding', '开仓年化须为 0.01 至 1000%，退出年化须为 -1000 至 999.99% 且低于开仓值，退出价差上限从常规平仓阈值至 10%');
     }
-    funding = { openAnnPct, closeAnnPct, exitSpreadCapPercent };
+    if (maxPaybackHours !== undefined && (typeof maxPaybackHours !== 'number' || !Number.isFinite(maxPaybackHours) || maxPaybackHours < 0.01 || maxPaybackHours > 720)) {
+      return reject('native_funding', '最大回本周期须为 0.01 至 720 小时');
+    }
+    if (roundTripFeeBps !== undefined && (typeof roundTripFeeBps !== 'number' || !Number.isFinite(roundTripFeeBps) || roundTripFeeBps < 0 || roundTripFeeBps > 500)) {
+      return reject('native_funding', '往返手续费须为 0 至 500 bp');
+    }
+    if (negativeExitPeriods !== undefined && (typeof negativeExitPeriods !== 'number' || !Number.isSafeInteger(negativeExitPeriods) || negativeExitPeriods < 2 || negativeExitPeriods > 6)) {
+      return reject('native_funding', '连续退出确认期数须为 2 至 6 的整数');
+    }
+    if (settlementFreeze !== undefined && typeof settlementFreeze !== 'boolean') {
+      return reject('native_funding', '整点结算平仓防踩踏参数无效');
+    }
+    funding = {
+      openAnnPct, closeAnnPct, exitSpreadCapPercent,
+      ...(maxPaybackHours !== undefined ? { maxPaybackHours } : {}),
+      ...(roundTripFeeBps !== undefined ? { roundTripFeeBps } : {}),
+      ...(negativeExitPeriods !== undefined ? { negativeExitPeriods } : {}),
+      ...(settlementFreeze !== undefined ? { settlementFreeze } : {}),
+    };
   }
   if (ladder && (openPercent !== ladder.levels[0]!.openPercent || closePercent !== ladder.levels[0]!.closePercent
     || maxLegUsdt !== ladder.levels.at(-1)!.targetUsdt || (ladder.repeat && rounds !== 1))) {
@@ -147,12 +206,19 @@ export function spreadPercent(action: Action, books: NativeBooks): string {
   return fromUnits((short - long) * units('100') / long);
 }
 export function nativeIntent(ticket: NativeTicket, bounds?: [string, string]): PairIntent {
-  const leg = (venue: Venue, side: 'long' | 'short', index: number) => ({
-    venue, symbol: ticket.symbol, side, orderType: 'market' as const, limitPrice: null, quantity: null, barrels: null,
-    ...(bounds ? { priceBound: bounds[index] } : {}),
+  const shortLead = nativeMakerLeadIsShort(ticket);
+  const leadOrderType = ticket.firstLegMaker ? 'local-chase' as const : 'market' as const;
+  const orderedBounds = bounds && shortLead ? [bounds[1], bounds[0]] as const : bounds;
+  const leg = (venue: Venue, side: 'long' | 'short', index: 0 | 1) => ({
+    venue, symbol: ticket.symbol, side, orderType: index === 0 ? leadOrderType : 'market' as const,
+    limitPrice: null, quantity: null, barrels: null,
+    ...(orderedBounds ? { priceBound: orderedBounds[index] } : {}),
   });
+  const legs: PairIntent['legs'] = shortLead
+    ? [leg(ticket.shortVenue, 'short', 0), leg(ticket.longVenue, 'long', 1)]
+    : [leg(ticket.longVenue, 'long', 0), leg(ticket.shortVenue, 'short', 1)];
   return { market: 'native', preset: 'cross-exchange', symbol: ticket.symbol, action: ticket.action, timeoutMs: 60_000, maxSlippageBps: ticket.slippageBps,
-    legs: [leg(ticket.longVenue, 'long', 0), leg(ticket.shortVenue, 'short', 1)], native: ticket };
+    legs, native: ticket };
 }
 export const NATIVE_PORTFOLIO_READ_MS = 15_000;
 /** Most pairs one GET /api/native-spread/funding read accepts. */

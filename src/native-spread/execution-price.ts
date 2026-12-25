@@ -28,10 +28,23 @@ export function needsFullLead(lead: PlannedLeg, hedge: PlannedLeg, open: boolean
 
 export function protectNativePlan(plan: PairPreview, books: readonly [Quote, Quote], automatic: boolean, threshold?: string, requireFok = false) {
   const [lead, hedge] = plan.legs;
+  const longShortBooks: readonly [Quote, Quote] = lead.side === 'long' ? books : [books[1], books[0]];
   const mismatch = needsFullLead(lead, hedge, plan.intent.action === 'open');
+  if (lead.orderType === 'local-chase') {
+    if (threshold !== undefined && !meetsThreshold(plan.intent.action, longShortBooks, threshold)) {
+      reject('price_moved', '重新预览时毛价差已越过阈值，等待新盘口', 409);
+    }
+    lead.nativeLead = { tif: 'gtx', automatic, ...(threshold !== undefined ? { threshold } : {}) };
+    const makerMode = lead.venue === 'hyperliquid' || lead.venue === 'hl-xyz' ? 'Alo 被动只挂单' : 'Post-Only 被动只挂单';
+    plan.notes.push(`首腿采用 ${makerMode} 挂在己方盘口，确认实际成交后仅按新增净成交差额发对冲腿 IOC。`);
+    if (mismatch) {
+      plan.notes.push('首腿部分成交时可能不足对冲所下单门槛，剩余敞口需要人工处理。');
+    }
+    return;
+  }
   const fok = (requireFok || mismatch) && (lead.venue === 'binance' || lead.venue === 'bybit');
   if (fok && !lead.instrument.supportsFok) reject('native_fok', '首腿单步无法在对冲所配平，当前合约未确认支持 FOK，未下单', 409);
-  if (threshold !== undefined && !meetsThreshold(plan.intent.action, books, threshold)) {
+  if (threshold !== undefined && !meetsThreshold(plan.intent.action, longShortBooks, threshold)) {
     reject('price_moved', '重新预览时毛价差已越过阈值，等待新盘口', 409);
   }
   lead.nativeLead = { tif: fok ? 'fok' : 'ioc', automatic, ...(threshold !== undefined ? { threshold } : {}) };
@@ -48,8 +61,16 @@ export function protectedExecution(job: Pick<PairJob, 'legs' | 'action'>, books:
   const policy = lead.nativeLead;
   if (!policy) return;
   const open = job.action === 'open';
+  const makerLead = policy.tif === 'gtx' || lead.orderType === 'local-chase';
   const quote = (leg: PlannedLeg) => {
     const top = books[leg.index];
+    if (makerLead && leg.index === 0) {
+      const passive = leg.orderSide === 'buy' ? top.bid : top.ask;
+      if (!leg.priceBound || (leg.orderSide === 'buy' ? cmp(passive, leg.priceBound) > 0 : cmp(passive, leg.priceBound) < 0)) {
+        reject('price_moved', VENUE_NAMES[leg.venue] + ' 被动挂单价已越过保护界限，未发送', 409);
+      }
+      return { worst: passive, sweep: undefined };
+    }
     const sweep = depth?.sweep(top, leg.orderSide, leg.quantity);
     const worst = sweep?.worst ?? (leg.orderSide === 'buy' ? top.ask : top.bid);
     if (!leg.priceBound || (leg.orderSide === 'buy' ? cmp(worst, leg.priceBound) > 0 : cmp(worst, leg.priceBound) < 0)) {
@@ -64,13 +85,24 @@ export function protectedExecution(job: Pick<PairJob, 'legs' | 'action'>, books:
   let limit = lead.priceBound!;
   if (policy.threshold !== undefined) {
     const tick = units(lead.instrument.tickSize);
-    const divisor = (units('100') + units(policy.threshold)) * tick;
-    if (divisor <= 0n) reject('native_threshold', '价差阈值无效，未发送', 409);
-    const numerator = units(b.worst) * units('100');
-    const bound = fromUnits((open ? numerator / divisor : (numerator + divisor - 1n) / divisor) * tick);
-    if (open ? cmp(limit, bound) > 0 : cmp(limit, bound) < 0) limit = bound;
-    if (open ? cmp(a.worst, limit) > 0 : cmp(a.worst, limit) < 0) {
-      reject('price_moved', '整批可成交毛价差未达到 ' + policy.threshold + '%，未发送', 409);
+    const factor = units('100') + units(policy.threshold);
+    if (factor <= 0n || tick <= 0n) reject('native_threshold', '价差阈值无效，未发送', 409);
+    if (lead.side === 'long') {
+      const divisor = factor * tick;
+      const numerator = units(b.worst) * units('100');
+      const bound = fromUnits((open ? numerator / divisor : (numerator + divisor - 1n) / divisor) * tick);
+      if (open ? cmp(limit, bound) > 0 : cmp(limit, bound) < 0) limit = bound;
+      if (open ? cmp(a.worst, limit) > 0 : cmp(a.worst, limit) < 0) {
+        reject('price_moved', '整批可成交毛价差未达到 ' + policy.threshold + '%，未发送', 409);
+      }
+    } else {
+      const divisor = units('100') * tick;
+      const numerator = units(b.worst) * factor;
+      const bound = fromUnits((open ? (numerator + divisor - 1n) / divisor : numerator / divisor) * tick);
+      if (open ? cmp(limit, bound) < 0 : cmp(limit, bound) > 0) limit = bound;
+      if (open ? cmp(a.worst, limit) < 0 : cmp(a.worst, limit) > 0) {
+        reject('price_moved', '整批可成交毛价差未达到 ' + policy.threshold + '%，未发送', 409);
+      }
     }
   }
   return {

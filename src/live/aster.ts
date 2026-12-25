@@ -7,7 +7,7 @@ import { OrderOwnerConflict, VenueError, checkOrderOwner, type AccountBalanceSna
 import { parseQuote, type AccountBinding, type AccountSnapshot, type Instrument, type OpenOrder, type Position, type PositionSide, type Quote } from '../contracts.ts';
 import { cmp, isMultiple, isZero, mul, sub } from '../decimal.ts';
 import { verifyAsterAccount, AsterAccountDenied, type AsterKey } from './aster-account.ts';
-import { AsterClient, CANCEL_UNKNOWN_ORDER_CODE, RequestBudget, UNWIND_ORDER_REJECTIONS, classify, type Failure } from './aster-client.ts';
+import { AsterClient, CANCEL_UNKNOWN_ORDER_CODE, POST_ONLY_REJECT_CODE, RequestBudget, UNWIND_ORDER_REJECTIONS, classify, type Failure } from './aster-client.ts';
 import { ASTER_NATIVE_DEFAULT_LIMIT, asterContractRule, asterInstrument, asterListsEquity, createAsterMarket, type AsterContract, type AsterMarket } from './aster-market.ts';
 import type { FetchLike } from './http.ts';
 import { isDedicatedCommodityBase, isNativeSymbol, verifiedEquityBase } from './native-symbols.ts';
@@ -100,7 +100,8 @@ export function createAsterConnector(options: AsterConnectorOptions): VenueConne
       const side = row.side === 'BUY' ? 'buy' : row.side === 'SELL' ? 'sell' : null;
       if (side !== request.side) throw new ShapeError('委托回报方向与请求不一致');
       if (row.type !== (request.type === 'market' ? 'MARKET' : 'LIMIT')) throw new ShapeError('委托回报类型与请求不一致');
-      if (request.type === 'limit' && (row.timeInForce !== 'IOC' || request.limitPrice === null || cmp(amount(row.price, '委托价格'), request.limitPrice) !== 0)) throw new ShapeError('委托回报的价格或有效方式与请求不一致');
+      const expectedTif = request.timeInForce === 'gtx' ? 'GTX' : 'IOC';
+      if (request.type === 'limit' && (row.timeInForce !== expectedTif || request.limitPrice === null || cmp(amount(row.price, '委托价格'), request.limitPrice) !== 0)) throw new ShapeError('委托回报的价格或有效方式与请求不一致');
       if (row.positionSide !== 'BOTH') throw new ShapeError('委托回报不是单向持仓');
       if (row.reduceOnly !== request.reduceOnly) throw new ShapeError('委托回报只减仓标记与请求不一致');
       const quantity = amount(row.origQty, '委托数量'), filledQuantity = amount(row.executedQty, '成交数量', 'nonnegative');
@@ -157,7 +158,7 @@ export function createAsterConnector(options: AsterConnectorOptions): VenueConne
   const capabilities: ConnectorCapabilities = {
     // 执行器的 34 位客户订单号原样作为 newClientOrderId（上限 36）。
     transport: 'live', clientOrderId: true, queryByClientOrderId: true, cancelByClientOrderId: true, maxClientOrderIdLength: 36,
-    requestValidityMs: ASTER_NATIVE_REQUEST_VALIDITY_MS,
+    postOnly: true, requestValidityMs: ASTER_NATIVE_REQUEST_VALIDITY_MS,
   };
 
   const connector: VenueConnector = {
@@ -235,7 +236,11 @@ export function createAsterConnector(options: AsterConnectorOptions): VenueConne
       if (!CLIENT_ID.test(request.clientOrderId)) refuse('客户订单号格式无效');
       if (!isNativeSymbol(request.symbol)) refuse(`${request.symbol} 不是可执行合约`);
       try { amount(request.quantity, '数量'); if (request.limitPrice !== null) amount(request.limitPrice, '限价'); } catch { refuse('数量或价格无效'); }
-      if (request.type === 'market' ? request.limitPrice !== null || (request.timeInForce !== undefined && request.timeInForce !== 'ioc') : request.limitPrice === null || request.timeInForce !== 'ioc') refuse('只支持 IOC：限价单须带价格并标明 IOC，市价单不带价格');
+      if (request.type === 'market'
+        ? request.limitPrice !== null || (request.timeInForce !== undefined && request.timeInForce !== 'ioc')
+        : request.limitPrice === null || (request.timeInForce !== 'ioc' && request.timeInForce !== 'gtx')) {
+        refuse('只支持 IOC 或 GTX 只挂单：限价单须带价格并标明 IOC/GTX，市价单不带价格');
+      }
       if (positionMode !== undefined && positionMode !== 'one-way') refuse('持仓模式与已确认的委托不一致');
       if (positionSideOf(request.side, request.reduceOnly) !== request.positionSide) refuse('仓位方向与买卖方向、只减仓标记不一致');
       const key = credentialsOf(binding, true);
@@ -252,7 +257,7 @@ export function createAsterConnector(options: AsterConnectorOptions): VenueConne
       } catch (error) { return refuse(describe(error)); }
       const params: Record<string, string> = {
         symbol: request.symbol, side: request.side === 'buy' ? 'BUY' : 'SELL', positionSide: 'BOTH', type: request.type === 'market' ? 'MARKET' : 'LIMIT',
-        quantity: request.quantity, ...(request.type === 'limit' ? { price: request.limitPrice!, timeInForce: 'IOC' } : {}),
+        quantity: request.quantity, ...(request.type === 'limit' ? { price: request.limitPrice!, timeInForce: request.timeInForce === 'gtx' ? 'GTX' : 'IOC' } : {}),
         reduceOnly: String(request.reduceOnly), newClientOrderId: request.clientOrderId, newOrderRespType: 'RESULT',
       };
       const { data, failure } = await signedWrite(binding, key, 'POST', params, '下单', { signal, beforeSend });
@@ -260,7 +265,7 @@ export function createAsterConnector(options: AsterConnectorOptions): VenueConne
         if (!isPlainCodeMsgRefusal(data, { clientOrderId: request.clientOrderId, symbol: request.symbol })) {
           throw new VenueError('uncertain', 'Aster 拒单回报与委托信息冲突');
         }
-        const priceMoved = failure.code === -4016 || failure.code === -4024;
+        const priceMoved = failure.code === -4016 || failure.code === -4024 || failure.code === POST_ONLY_REJECT_CODE;
         throw new VenueError('rejected', `Aster 拒绝委托：${failure.message}`, priceMoved ? { reasonCode: 'price_moved' } : undefined);
       }
       if (failure) throw new VenueError('uncertain', `Aster 委托结果未知：${failure.message}`);

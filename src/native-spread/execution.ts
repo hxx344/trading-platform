@@ -2,7 +2,7 @@ import { reject, type Action, type Confirm, type Instrument, type Quote, type Ve
 import type { NativePair, NativeTicket } from '../native-contracts.ts';
 
 interface NativeRulePlanLeg {
-  nativeLead?: { tif: 'ioc' | 'fok' };
+  nativeLead?: { tif: 'ioc' | 'fok' | 'gtx' };
   venue: Venue;
   symbol: string;
   baseline: string;
@@ -47,6 +47,7 @@ export type NativeRuleBooks = readonly [Quote, Quote];
 
 export interface NativeRuleHooks extends NativeRuleExecution {
   funding?(pair: NativePair): import('./funding-guard.ts').FundingSignal | null;
+  fundingSwitch?(pair: NativePair, currentGapPct: number): import('./funding-guard.ts').FundingSwitchSignal | null;
   now(): number;
   /** Elapsed milliseconds. The production default is performance.now(). */
   monotonicNow?(): number;

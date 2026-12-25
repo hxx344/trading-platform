@@ -76,7 +76,7 @@ export const nativePairPolicy: PairExecutionPolicy = {
       const quote = job.action === 'open' && cmp(current.minNotional, leg.instrument.minNotional) > 0
         ? await reads.freshBook(leg.venue, leg.symbol) : leg.quote;
       reads.checkQuantity({ ...leg, quantity }, current, quote, job.action);
-      if (!hedgeQuantity && leg.index === 0 && leg.orderType === 'market' && leg.priceBound != null && !isMultiple(leg.priceBound, current.tickSize)) {
+      if (!hedgeQuantity && leg.index === 0 && (leg.orderType === 'market' || leg.orderType === 'local-chase') && leg.priceBound != null && !isMultiple(leg.priceBound, current.tickSize)) {
         reject('price_step', `${VENUE_NAMES[leg.venue]} ${leg.symbol} 价格保护界限 ${leg.priceBound} 不是最新最小变动价位 ${current.tickSize} 的整数倍`, 409);
       }
     },
@@ -89,9 +89,11 @@ export const nativePairPolicy: PairExecutionPolicy = {
           reject('native_budget', `发送前 ${VENUE_NAMES[leg.venue]} 名义额低于开仓下限 ${floor} U，未发送`, 409);
         }
       }
-      const price = cmp(leg.priceBound ?? '0', quote.ask) > 0 ? leg.priceBound! : quote.ask;
+      const topEdge = leg.orderType === 'local-chase' && leg.orderSide === 'sell' && leg.chaseCeiling
+        ? leg.chaseCeiling
+        : cmp(leg.priceBound ?? '0', quote.ask) > 0 ? leg.priceBound! : quote.ask;
       if (cmp(notional(), job.nativeOpenCap) > 0 ||
-        exposure * units(price) > units(job.nativeOpenCap) * units('1') ** 2n) {
+        exposure * units(topEdge) > units(job.nativeOpenCap) * units('1') ** 2n) {
         reject('native_budget', `发送前 ${VENUE_NAMES[leg.venue]} 名义额超过每腿开仓上限 ${job.nativeOpenCap} USDT，未发送`, 409);
       }
     },

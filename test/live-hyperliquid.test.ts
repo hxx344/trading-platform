@@ -277,7 +277,7 @@ test('Hyperliquid 下单：发送前的任何不成立都是 not-sent，且没�
   await refuse('账户不符', ({ connector }) => connector.place(binding({ accountId: SUB }), order(), send()), /已更换/);
   await refuse('不是 mainnet', ({ connector }) => connector.place(binding({ environment: 'testnet' as AccountBinding['environment'] }), order(), send()));
   await refuse('GTC 限价', ({ connector }) => connector.place(binding(), order({ timeInForce: 'gtc' }), send()), /只支持 IOC/);
-  await refuse('只挂单', ({ connector }) => connector.place(binding(), order({ timeInForce: 'gtx' }), send()), /只支持 IOC/);
+  await refuse('FOK 限价', ({ connector }) => connector.place(binding(), order({ timeInForce: 'fok' }), send()), /只支持 IOC/);
   await refuse('限价单没标 IOC', ({ connector }) => connector.place(binding(), order({ timeInForce: undefined }), send()), /只支持 IOC/);
   await refuse('市价单带价格', ({ connector }) => connector.place(binding(), order({ type: 'market' }), send()), /只支持 IOC/);
   await refuse('价格超过 5 位有效数字', ({ connector }) => connector.place(binding(), order({ limitPrice: '3000.55' }), send()), /价格精度/);

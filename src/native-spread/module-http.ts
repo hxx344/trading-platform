@@ -42,6 +42,7 @@ export interface NativeSpreadHttpExecution {
   nativePreview(input: unknown, session: string, signal?: AbortSignal): Promise<unknown>;
   startNative(input: unknown, session: string): unknown;
   stopNative(id: string, request?: { requestId: string; session: string; closeOnly?: true }): unknown;
+  acknowledgeNativeAdl?(input: unknown, session: string): unknown;
 }
 
 const noSession = { status: 404, body: { code: 'not_found', message: '本服务未启用原生跨所 Variational 会话' } };
@@ -139,6 +140,11 @@ export function nativeSpreadHttp(execution: NativeSpreadHttpExecution, views: Na
           throw new ContractError(400, 'native_rule', '规则或请求编号无效');
         }
         return ok(execution.stopNative(body.id, { requestId: body.requestId, session: session(request), ...(body.closeOnly ? { closeOnly: true } : {}) }));
+      } },
+      { method: 'POST', path: '/api/native-spread/adl/acknowledge', handle: async request => {
+        const sid = session(request);
+        if (!execution.nativeConfigured() || !execution.acknowledgeNativeAdl) return noNative;
+        return ok(execution.acknowledgeNativeAdl(await request.readJson(), sid));
       } },
     ],
   };

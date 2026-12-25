@@ -37,6 +37,10 @@
 .oil-page .ns-chip{padding:3px 10px;border:1px solid var(--surface-5);border-radius:var(--radius-pill);background:var(--surface-2);color:var(--text-secondary);font-size:12px}
 .oil-page .ns-chip.active{border-color:var(--accent);background:var(--accent-subtle);color:var(--accent);font-weight:600}
 .oil-page .ns-settlement-note{padding:8px 12px;border:1px solid var(--warning-border);border-radius:var(--radius-sm);background:var(--warning-soft);color:var(--warning);font-size:12px;line-height:1.6}
+.oil-page .ns-checkbox-line{display:flex;align-items:flex-start;gap:8px;font-size:12px;line-height:1.55;color:var(--text-secondary);cursor:pointer}
+.oil-page .ns-checkbox-line input[type="checkbox"]{width:16px;height:16px;min-height:0;margin:2px 0 0;flex:none}
+.oil-page .ns-switch-hint{padding:6px 10px;border:1px solid var(--accent-border);border-radius:var(--radius-sm);background:var(--accent-subtle);color:var(--accent);font-size:12px}
+.oil-page .ns-adl-panel{border-color:var(--warning-border)}
 .oil-page .ns-details-panel{display:grid;gap:14px}
 .oil-page .ns-kpi-grid{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:10px;padding:0 16px}
 .oil-page .ns-kpi-card{display:flex;flex-direction:column;gap:4px;padding:10px 12px;border:1px solid var(--surface-4);border-radius:var(--radius-sm);background:var(--surface-1);min-width:0}

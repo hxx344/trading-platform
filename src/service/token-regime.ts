@@ -12,6 +12,7 @@ export type TokenRegimeServiceOptions = Omit<TokenRegimeFeedOptions, 'dir' | 'lo
 export interface TokenRegimeServiceHooks {
   log: (line: string) => void;
   monitorRobotName?: string | null;
+  monitorOutboxAvailable?: boolean;
   monitorNotify?: TokenRegimeFeedOptions['alertNotify'];
   monitorSendTest?: (text: string, card?: FeishuCard) => Promise<void>;
 }
@@ -32,6 +33,7 @@ export function openTokenRegime(
     dir,
     log: hooks.log,
     alertRobotName: hooks.monitorRobotName ?? null,
+    alertOutboxAvailable: hooks.monitorOutboxAvailable,
     alertNotify: hooks.monitorNotify,
     alertSendTest: hooks.monitorSendTest,
     ...options,

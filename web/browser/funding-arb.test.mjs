@@ -54,7 +54,7 @@ function marketProgress() {
   ]) };
 }
 
-async function startFundingArbSite(t, size, fundingProgress = marketProgress) {
+async function startFundingArbSite(t, size, fundingProgress = marketProgress, { alertOutboxAvailable = true } = {}) {
   const clock = Date.UTC(2026, 11, 15, 10, 0, 0);
   const latestBucket = fundingArbBucketFloor(clock);
   const sentTests = [];
@@ -172,7 +172,8 @@ async function startFundingArbSite(t, size, fundingProgress = marketProgress) {
       }),
       enableExternalFallback: false,
       alertRobotName: '测试告警机器人',
-      alertNotify: () => true,
+      alertOutboxAvailable,
+      alertNotify: () => alertOutboxAvailable,
       alertSendTest: async text => { sentTests.push(text); },
       log: () => {},
     });
@@ -263,6 +264,21 @@ function mockIssues(at) {
 }
 
 describe('funding-arb browser acceptance', { concurrency: 2 }, () => {
+  for (const size of [viewport, mobile]) test(`#234 行情队列不可用时保留机器人名称并禁用测试卡片 ${size.width}`, async t => {
+    const { site, page, sentTests } = await startFundingArbSite(t, size, marketProgress, { alertOutboxAvailable: false });
+    await page.goto(`${site.origin}/#/funding-arb`);
+    await page.getByRole('button', { name: '飞书告警设置' }).click();
+    const panel = page.getByRole('region', { name: '飞书监控与告警设置' });
+    await panel.getByText(/已配置「测试告警机器人」，告警队列不可用/).waitFor();
+    assert.ok(await panel.getByRole('button', { name: '发送测试卡片' }).isDisabled());
+    assert.doesNotMatch(await panel.innerText(), /未配置行情监控飞书机器人/);
+    assert.equal(sentTests.length, 0);
+    await assertCleanLayout(page, '告警队列不可用');
+    if (process.env.TP_ALERT_PANEL_SHOTS) {
+      await panel.screenshot({ path: join(process.env.TP_ALERT_PANEL_SHOTS, `funding-arb-${size.width}.png`) });
+    }
+  });
+
   for (const size of [viewport, mobile]) test(`Kraken 跨计价复盘 ${size.width}：已结算费率差可核对与换向`, async t => {
     const { site, page } = await startFundingArbSite(t, size);
     await page.goto(`${site.origin}/#/funding-arb/crypto/BTC`);

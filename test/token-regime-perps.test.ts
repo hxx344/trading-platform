@@ -909,7 +909,13 @@ test('#266 历史 OI 拒绝负值、保留零值，旧库中的负值也显示�
   });
 });
 
-test('#266 回补退避期间常规小页遇到更长的 Retry-After，重启后批量和单币请求都等到新期限', async () => {
+for (const period of ['1h', '4h'] as const) {
+  test(`#266 仅 ${period} 回补退避，1h 小页遇到更长的 Retry-After，重启后批量和单币请求都等到新期限`, async () => {
+    await checkLongerRetryAfter(period);
+  });
+}
+
+async function checkLongerRetryAfter(period: '1h' | '4h') {
   await withTempDir('tp-regime-oi-second-limit-', async dir => {
     let now = start;
     const calls: string[] = [];
@@ -922,13 +928,17 @@ test('#266 回补退避期间常规小页遇到更长的 Retry-After，重启后
           if (!hostname.includes('binance')) return Response.json([]);
           calls.push(pathname);
           const limit = Number(searchParams.get('limit'));
-          if (pathname.endsWith('/klines') && searchParams.get('interval') === '1h') {
-            return Response.json(Array.from({ length: limit }, (_, i) => [bucket - (limit - 1 - i) * hour, '', '', '', '5']));
+          const frame = searchParams.get('interval') ?? searchParams.get('period');
+          const step = frame === '4h' ? 4 * hour : hour;
+          const times = Array.from({ length: limit }, (_, i) => bucket - (limit - 1 - i) * step);
+          if (pathname.endsWith('/klines')) {
+            return Response.json(times.map(ts => [ts, '', '', '', '5']));
           }
-          if (pathname.endsWith('/openInterestHist') && searchParams.get('period') === '1h') {
-            calls.push(`oi:${limit}`);
-            if (now === start) return new Response('', { status: 503 });
-            if (now === start + 20_000) return new Response('', { status: 429, headers: { 'Retry-After': '300' } });
+          if (pathname.endsWith('/openInterestHist')) {
+            calls.push(`oi:${frame}:${limit}`);
+            if (now === start && frame === period) return new Response('', { status: 503 });
+            if (now === start + 20_000 && frame === '1h') return new Response('', { status: 429, headers: { 'Retry-After': '300' } });
+            return Response.json(times.map(timestamp => ({ timestamp, sumOpenInterest: '10', sumOpenInterestValue: '50' })));
           }
           return Response.json([]);
         },
@@ -939,19 +949,21 @@ test('#266 回补退避期间常规小页遇到更长的 Retry-After，重启后
     try {
       stack.feed.saveWatchedToken({ symbol: 'BN', chains: [] });
       await stack.feed.pollOnce();
-      assert.ok(calls.includes('oi:100'));
-      const [first] = stack.store.perpOiGaps('bn', now);
-      assert.deepEqual([first!.missing, first!.attempts, first!.retryAt], [100, 1, start + 60_000]);
+      assert.ok(calls.includes(`oi:${period}:100`));
+      const gaps = stack.store.perpOiGaps('bn', now);
+      assert.deepEqual(gaps.map(g => [g.interval, g.missing, g.attempts, g.retryAt]), [[period, 100, 1, start + 60_000]]);
+      const first = gaps[0]!;
+      calls.length = 0;
       now += 20_000;
-      await stack.feed.pollOnce(undefined, { forceSlow: true });
-      assert.ok(calls.includes('oi:24'));
+      await stack.feed.pollOnce(undefined, { forceSlow: period === '1h' });
+      assert.deepEqual(calls.filter(c => c.startsWith('oi:')), ['oi:1h:24']);
       stack.feed.close();
       now += 10_000;
       stack = open();
       const until = start + 320_000;
       assert.equal(stack.store.oiVenueCooldowns(now).binance, until);
-      const [after] = stack.store.perpOiGaps('bn', now);
-      assert.deepEqual([after!.attempts, after!.nextStart, after!.retryAt], [first!.attempts, first!.nextStart, until]);
+      const after = stack.store.perpOiGaps('bn', now);
+      assert.deepEqual(after.map(g => ({ ...g })), [{ ...first, retryAt: until, venueUntil: until }]);
       calls.length = 0;
       await stack.feed.pollOnce(undefined, { forceSlow: true });
       now = until - 1;
@@ -959,11 +971,12 @@ test('#266 回补退避期间常规小页遇到更长的 Retry-After，重启后
       assert.equal(calls.length, 0);
       now = until;
       await stack.feed.pollOnce();
-      assert.ok(calls.includes('oi:100'));
+      assert.ok(calls.includes(`oi:${period}:100`));
       assert.ok(calls.some(path => path.endsWith('/ticker/24hr')));
+      assert.equal(stack.store.perpOiGaps('bn', now).length, 0);
     } finally { stack.feed.close(); }
   });
-});
+}
 
 test('#266 缺口持续时指数退避，明确无合约不反复回补', async t => {
   const { f, clients } = fixture();

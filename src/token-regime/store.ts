@@ -261,6 +261,7 @@ export interface TokenRegimeStore extends TokenRegimeAlertPersistence {
     attempts: number; retryAt: number; scanAfter: number; venueUntil: number;
   } | null): void;
   oiVenueCooldowns(now: number): Record<string, number>;
+  extendOiVenueCooldown(exchange: string, until: number): boolean;
   queryPerpBars(tokenId: string, interval: PerpHistoryInterval, fromMs: number, toMs: number): PerpBarSample[];
 
   getOnchainCursor(chainId: TokenRegimeChainId, tokenAddress: string): OnchainScanCursor | null;
@@ -1171,6 +1172,19 @@ export function createTokenRegimeStore(options: { dir?: string; log?: (line: str
       } catch (error) {
         lastError = sanitizeTokenRegimeError(error, '读取 OI 限流时间失败');
         return {};
+      }
+    },
+
+    extendOiVenueCooldown(exchange, until) {
+      if (!db || degraded || closed) return false;
+      try {
+        // 整所限流跨币、跨粒度生效，不能改动实际回补次数、扫描位置或缩短已有退避。
+        db.prepare(`UPDATE perp_oi_retry SET venue_until = ?, retry_at = MAX(retry_at, ?)
+          WHERE exchange = ? AND venue_until < ?`).run(until, until, exchange, until);
+        return true;
+      } catch (error) {
+        lastError = sanitizeTokenRegimeError(error, '延长 OI 限流时间失败');
+        return false;
       }
     },
 

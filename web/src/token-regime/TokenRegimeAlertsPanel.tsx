@@ -231,7 +231,9 @@ export function TokenRegimeAlertsPanel({ summary, onExpired, onSaved }: Props) {
         ) : null}
         {data && !data.robotAvailable ? (
           <p className="token-regime-meta">
-            未配置飞书监控机器人（<code>secrets.json</code> 缺 <code>feishuMonitor</code> 或 <code>feishu</code>），触发告警仅记录在下方历史中。
+            {data.robotName
+              ? `已配置「${data.robotName}」，告警队列不可用，暂时无法推送告警或发送测试卡片。`
+              : <>未配置飞书监控机器人（<code>secrets.json</code> 缺 <code>feishuMonitor</code> 或 <code>feishu</code>），触发告警仅记录在下方历史中。</>}
           </p>
         ) : null}
         {(remoteChanged && dirty) || staleConflict ? (
@@ -248,7 +250,7 @@ export function TokenRegimeAlertsPanel({ summary, onExpired, onSaved }: Props) {
                   checked={draft.enabled}
                   onChange={e => setDraft({ ...draft, enabled: e.target.checked })}
                 />
-                <span>启用飞书告警{data.robotName ? `（推送到 ${data.robotName}）` : ''}</span>
+                <span>启用飞书告警{data.robotAvailable && data.robotName ? `（推送到 ${data.robotName}）` : ''}</span>
               </label>
               <label className="token-regime-check">
                 <input

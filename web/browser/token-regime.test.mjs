@@ -1,5 +1,6 @@
 // 币种阶段与见顶见底研判页真实无头 Chrome 浏览器验收（1280×800 与 390×844，严格 CSP）。
 import assert from 'node:assert/strict';
+import { join } from 'node:path';
 import { after, before, describe, test } from 'node:test';
 import { registerModuleHttp } from '../../src/module-routes.ts';
 import { BUILTIN_CEX_SEEDS } from '../../src/token-regime/contracts.ts';
@@ -21,7 +22,7 @@ after(async () => {
   await browser?.close().catch(() => {});
 });
 
-async function startTokenRegimePage(t, size) {
+async function startTokenRegimePage(t, size, { alertOutboxAvailable = true } = {}) {
   const clock = Date.UTC(2026, 11, 11, 10, 0, 0);
   const sentTests = [];
   const samples = { radar: 0, history: 0 };
@@ -98,7 +99,8 @@ async function startTokenRegimePage(t, size) {
       now: () => clock,
       refreshCooldownMs: 0,
       alertRobotName: '测试飞书机器人',
-      alertNotify: () => true,
+      alertOutboxAvailable,
+      alertNotify: () => alertOutboxAvailable,
       alertSendTest: async text => { sentTests.push(text); },
       clients: {
         async fetchBulkPerpMarkets() {
@@ -250,6 +252,22 @@ async function startTokenRegimePage(t, size) {
 }
 
 describe('token-regime browser', { concurrency: 2 }, () => {
+  for (const size of [viewport, mobile]) test(`#278 行情队列不可用时保留机器人名称并禁用测试卡片 ${size.width}`, async t => {
+    const { page, sentTests } = await startTokenRegimePage(t, size, { alertOutboxAvailable: false });
+    await page.locator('.token-regime-alerts-summary').click();
+    const panel = page.locator('.token-regime-alerts-panel');
+    await panel.getByText(/已配置「测试飞书机器人」，告警队列不可用/).waitFor();
+    const button = panel.getByRole('button', { name: '发送测试卡片' });
+    await button.waitFor();
+    assert.ok(await button.isDisabled());
+    assert.doesNotMatch(await panel.innerText(), /未配置飞书监控机器人|推送到 测试飞书机器人/);
+    assert.equal(sentTests.length, 0);
+    assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth + 1));
+    if (process.env.TP_ALERT_PANEL_SHOTS) {
+      await panel.screenshot({ path: join(process.env.TP_ALERT_PANEL_SHOTS, `token-regime-${size.width}.png`) });
+    }
+  });
+
   test('总览与详情分别标记 503、断网时的缓存快照，重读成功才恢复开关与覆盖结论', async t => {
     const { page } = await startTokenRegimePage(t, viewport);
     const button = name => page.getByRole('button', { name, exact: true });

@@ -271,7 +271,9 @@ export function FundingArbAlertsPanel({ onExpired, onClose }: Props) {
       <div className="funding-arb-alerts-body">
         {!data.robotAvailable ? (
           <Callout tone="warning">
-            当前服务未配置行情监控飞书机器人（monitorRobot），触发的告警仅记录到下方历史表，不会实际推送到飞书。
+            {data.robotName
+              ? `已配置「${data.robotName}」，告警队列不可用，暂时无法推送告警或发送测试卡片。`
+              : '当前服务未配置行情监控飞书机器人（monitorRobot），触发的告警仅记录到下方历史表，不会实际推送到飞书。'}
           </Callout>
         ) : (
           <Callout tone="info">

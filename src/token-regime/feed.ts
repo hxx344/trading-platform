@@ -96,6 +96,7 @@ export interface TokenRegimeFeedOptions {
   store?: TokenRegimeStore;
   perpetualQuotes?: () => readonly PerpetualQuote[];
   alertRobotName?: string | null;
+  alertOutboxAvailable?: boolean;
   alertNotify?: (text: string, card?: FeishuCard, eventKeys?: readonly string[]) => boolean;
   alertSendTest?: (text: string, card?: FeishuCard) => Promise<void>;
   now?: () => number;
@@ -318,7 +319,8 @@ export function createTokenRegimeFeed(options: TokenRegimeFeedOptions = {}): Tok
   const log = options.log;
   const store = options.store ?? createTokenRegimeStore({ dir: options.dir, log });
   const clients = options.clients ?? createTokenRegimeClients({ now });
-  clients.restoreVenueCooldowns?.(store.oiVenueCooldowns(now()));
+  const recordedCooldowns = store.oiVenueCooldowns(now());
+  clients.restoreVenueCooldowns?.(recordedCooldowns);
   const tracker = createOnchainTracker(store, clients, now);
   const activePollMs = options.activePollMs ?? TOKEN_REGIME_ACTIVE_POLL_MS;
   const idlePollMs = options.idlePollMs ?? TOKEN_REGIME_IDLE_POLL_MS;
@@ -329,6 +331,7 @@ export function createTokenRegimeFeed(options: TokenRegimeFeedOptions = {}): Tok
   const alerts = createTokenRegimeAlertEngine({
     store,
     robotName: options.alertRobotName ?? null,
+    outboxAvailable: options.alertOutboxAvailable,
     notify: options.alertNotify,
     sendTest: options.alertSendTest,
     now,
@@ -1191,6 +1194,18 @@ export function createTokenRegimeFeed(options: TokenRegimeFeedOptions = {}): Tok
     return view;
   }
 
+  function syncVenueCooldowns() {
+    const snapshot = clients.getCooldownSnapshot();
+    // 限流源可能是批量请求或没有缺口的常规小页，不能依赖本轮回补计划是否包含该所。
+    for (const exchange of ['binance', 'okx', 'bybit']) {
+      const until = snapshot[`venue:${exchange}`] ?? 0;
+      if (until > (recordedCooldowns[exchange] ?? 0) && store.extendOiVenueCooldown(exchange, until)) {
+        recordedCooldowns[exchange] = until;
+      }
+    }
+    return snapshot;
+  }
+
   async function syncPerpHistory(
     token: WatchedTokenRecord, rt: TokenRuntimeState, interval: '1h' | '4h',
     regular: boolean, signal: AbortSignal, interrupted: () => boolean,
@@ -1222,6 +1237,7 @@ export function createTokenRegimeFeed(options: TokenRegimeFeedOptions = {}): Tok
     if (!plan.size) return [];
     const limit = Math.max(...[...plan.values()].map(r => r.gaps?.length ? 100 : r.limit));
     const results = await clients.fetchTokenPerpHistory(token.id, token.symbol, interval, limit, signal, plan);
+    const updatedCooldowns = syncVenueCooldowns();
     if (interrupted()) return [];
     const live = liveQuotesForSymbol(token.symbol, now(), token.id);
     let conclusive = false;
@@ -1242,7 +1258,6 @@ export function createTokenRegimeFeed(options: TokenRegimeFeedOptions = {}): Tok
     }
     if (interval === '4h' && regular && conclusive) rt.lastPerp4hSyncAt = at;
     const after = store.perpOiGaps(token.id, now()).filter(g => g.interval === interval);
-    const updatedCooldowns = clients.getCooldownSnapshot();
     for (const [exchange, request] of plan) {
       const prev = before.find(g => g.exchange === exchange);
       const gap = after.find(g => g.exchange === exchange);
@@ -1250,14 +1265,8 @@ export function createTokenRegimeFeed(options: TokenRegimeFeedOptions = {}): Tok
         if (prev?.attempts) store.recordOiRetry(token.id, exchange, interval, null);
         continue;
       }
+      if (!request.gaps?.length && prev) continue;
       const venueUntil = updatedCooldowns[`venue:${exchange}`] ?? 0;
-      if (!request.gaps?.length && prev) {
-        // 退避期间仍有常规小页。更晚的 Retry-After 约束整所，不能吞掉或算成一次回补尝试。
-        if (venueUntil > prev.venueUntil) store.recordOiRetry(token.id, exchange, interval, {
-          attempts: prev.attempts, scanAfter: prev.scanAfter, retryAt: Math.max(prev.retryAt, venueUntil), venueUntil,
-        });
-        continue;
-      }
       const attempts = prev && gap.missing >= prev.missing ? Math.min(9, prev.attempts + 1) : 1;
       const backoff = Math.min(4 * 3_600_000, 60_000 * 2 ** (attempts - 1));
       store.recordOiRetry(token.id, exchange, interval, {
@@ -1292,6 +1301,7 @@ export function createTokenRegimeFeed(options: TokenRegimeFeedOptions = {}): Tok
 
     // 1. 全市场批量衍生品 + 雷达更新
     const bulkRes = await clients.fetchBulkPerpMarkets(pollSignal);
+    syncVenueCooldowns();
     if (interrupted()) return incomplete();
     const nextBulk = new Map<string, BulkMarketVenueRow[]>();
     for (const r of bulkRes.rows) {
@@ -1346,6 +1356,7 @@ export function createTokenRegimeFeed(options: TokenRegimeFeedOptions = {}): Tok
       ]),
     ].slice(0, 20);
     const bnOiMap = await clients.fetchBinanceOpenInterestBatch(binanceOiTargets, pollSignal).catch(() => new Map<string, number>());
+    syncVenueCooldowns();
     if (interrupted()) return incomplete();
     radarRows = buildRadarRows(now(), bnOiMap, 'publish');
 

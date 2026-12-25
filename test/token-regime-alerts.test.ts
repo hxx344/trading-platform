@@ -10,6 +10,7 @@ import { createAlertInfra, type AlertInfraInput } from '../src/service/alerts-as
 import { createNotifier, MONITOR_OUTBOX_FILE } from '../src/service/feishu.ts';
 import { fundingArbCategory, tokenRegimeCategory } from '../src/service/feishu-alerts.ts';
 import type { FeishuCard } from '../src/service/feishu-card.ts';
+import { openFundingArb } from '../src/service/funding-arb.ts';
 import { createServiceLifecycle } from '../src/service/lifecycle.ts';
 import { createSummary } from '../src/service/summary.ts';
 import { openTokenRegime } from '../src/service/token-regime.ts';
@@ -89,6 +90,7 @@ for (const withMain of [false, true]) {
       const main = new DatabaseSync(':memory:');
       main.exec('CREATE TABLE events (seq INTEGER PRIMARY KEY)');
       const lock = new DatabaseSync(monitorFile);
+      let sendAttempts = 0;
       const open = () => {
         const lifecycle = createServiceLifecycle();
         const log = () => {};
@@ -100,7 +102,7 @@ for (const withMain of [false, true]) {
             feishuMonitor: { webhook: 'https://example.invalid/monitor', secret: null },
           },
           hasOptionsIv: false, hasApyx: false, hasFundingArb: true, hasTokenRegime: true,
-          notifyFetch: async () => { throw new Error('离线测试禁止真实发送'); },
+          notifyFetch: async () => { sendAttempts++; throw new Error('离线测试禁止真实发送'); },
           createNotifier: opts => createNotifier({ ...opts, now: () => clock, log }), createSummary,
           chainArbNotificationExpiry: () => null, alertGroups: () => new Set(['token-regime', 'funding-arb']),
         });
@@ -108,13 +110,16 @@ for (const withMain of [false, true]) {
         const service = openTokenRegime(dir, {
           store, clients: switchClients(() => clock, () => price), now: () => clock, debounceRounds: 1,
         }, { log, ...alerts.monitorOutboxHooks(tokenRegimeCategory) });
+        const funding = openFundingArb(dir, {
+          enableExternalFallback: false, asyncHydrate: false, now: () => clock,
+        }, { log, ...alerts.monitorOutboxHooks(fundingArbCategory) });
         const sample = async () => {
           clock += 60_000;
           return (await service.views.refresh()).state.watchlist[0]!.regime;
         };
         return {
-          alerts, store, service, sample,
-          close: async () => { service.close(); await lifecycle.closeAll({ mode: 'rollback' }); },
+          alerts, store, service, funding, sample,
+          close: async () => { funding.close(); service.close(); await lifecycle.closeAll({ mode: 'rollback' }); },
         };
       };
       lock.exec('BEGIN EXCLUSIVE');
@@ -123,8 +128,19 @@ for (const withMain of [false, true]) {
         assert.match(stack.alerts.monitorOutboxError!, /locked/);
         lock.exec('ROLLBACK');
         seedSwitch(stack.store, clock);
-        stack.service.views.saveAlerts({ expectedRevision: 0, config: { ...DEFAULT_TOKEN_REGIME_ALERT_CONFIG, enabled: true,
+        const tokenSaved = stack.service.views.saveAlerts({ expectedRevision: 0, config: { ...DEFAULT_TOKEN_REGIME_ALERT_CONFIG, enabled: true,
           watchRegimes: ['high_washout'], oiDrop1hPct: null, oiDrop4hPct: null } });
+        const fundingSaved = stack.funding.views.saveAlerts({ expectedRevision: 0, config: stack.funding.views.alertsView().config });
+        for (const view of [tokenSaved, fundingSaved, stack.service.views.state().alerts,
+          stack.service.views.alertsView(), stack.funding.views.alertsView()]) {
+          assert.equal(view.robotName, '行情告警机器人');
+          assert.equal(view.robotAvailable, false, '已配置但出站库不可用');
+        }
+        for (const views of [stack.service.views, stack.funding.views]) {
+          await assert.rejects(views.testAlert(), (e: unknown) => e instanceof ContractError && e.status === 503
+            && e.code === 'outbox_unavailable' && /队列不可用/.test(e.message));
+        }
+        assert.equal(sendAttempts, 0);
         assert.equal(await stack.sample(), 'controlled_markup');
         price = 1.38;
         assert.equal(await stack.sample(), 'high_washout');
@@ -136,11 +152,17 @@ for (const withMain of [false, true]) {
         await stack.close();
         stack = open();
         assert.equal(stack.alerts.monitorOutboxError, null);
+        for (const views of [stack.service.views, stack.funding.views]) {
+          assert.equal(views.alertsView().robotName, '行情告警机器人');
+          assert.equal(views.alertsView().robotAvailable, true);
+        }
+        assert.equal(stack.service.views.state().alerts.robotAvailable, true);
         assert.equal(await stack.sample(), 'high_washout');
         assert.equal(await stack.sample(), 'high_washout');
         assert.deepEqual(stack.store.pendingRegimeSwitches('strn'), []);
         assert.equal(lock.prepare('SELECT COUNT(*) n FROM once WHERE key = ?').get(key)?.n, 1);
         assert.equal(lock.prepare('SELECT COUNT(*) n FROM outbox').get()?.n, 1);
+        assert.equal(sendAttempts, 0);
         const general = new DatabaseSync(join(dir, 'notify.sqlite'));
         try {
           assert.equal(general.prepare('SELECT COUNT(*) n FROM outbox').get()?.n, 0, '禁止跨队列重投');

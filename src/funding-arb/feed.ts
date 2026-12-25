@@ -120,6 +120,7 @@ export interface FundingArbFeedOptions {
   externalFetchImpl?: (url: string, init: RequestInit) => Promise<Response>;
   enableExternalFallback?: boolean;
   alertRobotName?: string | null;
+  alertOutboxAvailable?: boolean;
   alertNotify?: (text: string, card?: FeishuCard, eventKeys?: readonly string[], renderPending?: RenderPendingAlerts) => boolean;
   alertSendTest?: (text: string, card?: FeishuCard) => Promise<void>;
 }
@@ -187,6 +188,7 @@ export function createFundingArbFeed(options: FundingArbFeedOptions = {}): Fundi
   const log = options.log ?? (line => process.stderr.write(`${line}\n`));
   const sampleIntervalMs = Math.max(5_000, options.sampleIntervalMs ?? FUNDING_ARB_SAMPLE_MS);
   const enableFallback = options.enableExternalFallback !== false;
+  const robotAvailable = Boolean(options.alertNotify) && options.alertOutboxAvailable !== false;
 
   const store: FundingArbStore = openFundingArbStore({
     dir: options.dir,
@@ -1080,7 +1082,7 @@ export function createFundingArbFeed(options: FundingArbFeedOptions = {}): Fundi
       return {
         storageAvailable: store.isAvailable(),
         storageError: store.storageError(),
-        robotAvailable: Boolean(options.alertNotify),
+        robotAvailable,
         robotName: options.alertRobotName ?? null,
         revision: row.revision,
         updatedAt: row.updatedAt,
@@ -1096,7 +1098,7 @@ export function createFundingArbFeed(options: FundingArbFeedOptions = {}): Fundi
       return {
         storageAvailable: store.isAvailable(),
         storageError: store.storageError(),
-        robotAvailable: Boolean(options.alertNotify),
+        robotAvailable,
         robotName: options.alertRobotName ?? null,
         revision: store.getAlertConfigRow().revision,
         updatedAt: store.getAlertConfigRow().updatedAt,
@@ -1106,6 +1108,9 @@ export function createFundingArbFeed(options: FundingArbFeedOptions = {}): Fundi
     },
 
     async testAlert(): Promise<{ ok: true; robot: string; sentAt: number }> {
+      if (options.alertOutboxAvailable === false) {
+        throw new ContractError(503, 'outbox_unavailable', '行情告警队列不可用，无法发送测试卡片');
+      }
       if (!options.alertSendTest) {
         throw new ContractError(503, 'robot_unavailable', '未配置行情监控飞书机器人，无法发送测试卡片');
       }

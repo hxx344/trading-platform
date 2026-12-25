@@ -12,6 +12,7 @@ export type FundingArbServiceOptions = Omit<FundingArbFeedOptions, 'dir' | 'log'
 export interface FundingArbServiceHooks {
   log: (line: string) => void;
   monitorRobotName?: string | null;
+  monitorOutboxAvailable?: boolean;
   monitorNotify?: FundingArbFeedOptions['alertNotify'];
   monitorSendTest?: (text: string, card?: FeishuCard) => Promise<void>;
 }
@@ -32,6 +33,7 @@ export function openFundingArb(
     dir,
     log: hooks.log,
     alertRobotName: hooks.monitorRobotName ?? null,
+    alertOutboxAvailable: hooks.monitorOutboxAvailable,
     alertNotify: hooks.monitorNotify,
     alertSendTest: hooks.monitorSendTest,
     ...options,

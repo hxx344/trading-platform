@@ -243,7 +243,7 @@ export function createAlertInfra(input: AlertInfraInput) {
   // 币种阶段与资金费按各自出站库的 once 表去重。已配置行情机器人时，不能因开库失败改投主库或按未配置消费。
   const monitorOutboxHooks = (category: (text: string, card?: FeishuCard) => AlertCategory) => {
     if (secrets.feishuMonitor && !monitorOutbox) {
-      return { monitorRobotName: '行情告警机器人', monitorNotify: () => false, monitorSendTest: undefined };
+      return { monitorRobotName: '行情告警机器人', monitorOutboxAvailable: false, monitorNotify: () => false, monitorSendTest: undefined };
     }
     return {
       monitorRobotName: monitorRobot?.name ?? null,

@@ -299,6 +299,7 @@ export type PendingRegimeSwitch = NonNullable<TokenRegimeAlertEvalInput['regimeS
 export interface TokenRegimeAlertEngineOptions {
   store: TokenRegimeAlertPersistence;
   robotName?: string | null;
+  outboxAvailable?: boolean;
   notify?: (text: string, card?: FeishuCard, eventKeys?: readonly string[]) => boolean;
   sendTest?: (text: string, card?: FeishuCard) => Promise<void>;
   now?: () => number;
@@ -346,7 +347,9 @@ export function createTokenRegimeAlertEngine(options: TokenRegimeAlertEngineOpti
   const { store, notify, sendTest, log } = options;
   const now = options.now ?? (() => Date.now());
   const robotName = options.robotName ?? null;
-  const robotAvailable = Boolean(robotName && notify);
+  // 队列故障须保留配置身份，继续按入队失败处理待交付事件。
+  const robotConfigured = Boolean(robotName && notify);
+  const robotAvailable = robotConfigured && options.outboxAvailable !== false;
 
   let lastTestAt = 0;
 
@@ -386,7 +389,7 @@ export function createTokenRegimeAlertEngine(options: TokenRegimeAlertEngineOpti
     switchKey?: string,
   ): TokenRegimeAlertHistoryRow {
     let delivered: TokenRegimeAlertDelivered = 'no_robot';
-    if (robotAvailable && notify) {
+    if (robotConfigured && notify) {
       try {
         const queued = notify(plainText, card, switchKey ? [switchKey] : undefined);
         delivered = queued ? 'sent' : 'failed';
@@ -452,6 +455,9 @@ export function createTokenRegimeAlertEngine(options: TokenRegimeAlertEngineOpti
       return this.view();
     },
     async sendTestCard(): Promise<{ ok: true; robot: string; sentAt: number }> {
+      if (options.outboxAvailable === false) {
+        throw new ContractError(503, 'outbox_unavailable', '行情告警队列不可用，无法发送测试卡片');
+      }
       if (!robotName || !sendTest) {
         throw new ContractError(400, 'no_robot', '未配置飞书监控机器人（secrets.json 缺 feishuMonitor 或 feishu）');
       }
@@ -495,7 +501,7 @@ export function createTokenRegimeAlertEngine(options: TokenRegimeAlertEngineOpti
       const emitted: TokenRegimeAlertHistoryRow[] = [];
 
       // 1. 按切换顺序交接。生产 feed 从库中重放，直接评估仍可提供单次切换。
-      if (config.regimeSwitchEnabled && (robotAvailable || input.regimeSwitch)) {
+      if (config.regimeSwitchEnabled && (robotConfigured || input.regimeSwitch)) {
         // 切换时有机器人、恢复时暂时不可用的事件仍需补交，不能按新产生的 no_robot 事件消费。
         const events = input.regimeSwitch
           ? [{ ...input.regimeSwitch, switchedAt: at, price: input.price, eventKey: undefined }]
@@ -536,7 +542,7 @@ export function createTokenRegimeAlertEngine(options: TokenRegimeAlertEngineOpti
           if (event.eventKey) {
             if (!store.commitRegimeSwitchAlert(event.eventKey, row, next)) break;
             if (next) states.set(ruleKey, next);
-          } else if (next && (robotAvailable || !store.pendingRegimeSwitches(input.tokenId).length)) {
+          } else if (next && (robotConfigured || !store.pendingRegimeSwitches(input.tokenId).length)) {
             markTriggered(states, ruleKey, event.switchedAt, event.to);
           }
           emitted.push(row);

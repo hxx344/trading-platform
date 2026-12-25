@@ -2302,31 +2302,153 @@ function collectApiStringLiterals(relativeFile: string): Set<string> {
   return collectApiLiteralsAndRegexes(relativeFile).strings;
 }
 
-/** 提取 src/dex/host.ts 的 routePage 中全部 `method === 'POST' && path === '<lit>'` 分支。 */
-function extractDexRoutePagePostPaths(): string[] {
+/**
+ * 扫描 src/dex/host.ts 中 routePage() 的全部 ASCII 字符串字面量、正则与非 GET 方法分支，
+ * 防止未来以联合条件、正则、switch 或映射表新增未登记写路由时逃过覆盖审计（#268 P2-2）。
+ */
+function inspectDexRoutePageAst(): { asciiStrings: Set<string>; regexes: Set<string>; unexpectedMethods: Set<string> } {
   const full = join(REPO_ROOT, 'src/dex/host.ts');
   const sf = ts.createSourceFile(full, readFileSync(full, 'utf8'), ts.ScriptTarget.Latest, true);
   const fn = sf.statements.find(
     (st): st is ts.FunctionDeclaration => ts.isFunctionDeclaration(st) && st.name?.text === 'routePage',
   );
   assert.ok(fn, 'src/dex/host.ts 中必须存在 routePage 函数');
-  const found: string[] = [];
+  const asciiStrings = new Set<string>();
+  const regexes = new Set<string>();
+  const unexpectedMethods = new Set<string>();
   const visit = (node: ts.Node): void => {
-    if (ts.isBinaryExpression(node) && node.operatorToken.kind === ts.SyntaxKind.AmpersandAmpersandToken) {
-      const checkSide = (expr: ts.Expression, key: string): string | null => {
-        if (!ts.isBinaryExpression(expr) || expr.operatorToken.kind !== ts.SyntaxKind.EqualsEqualsEqualsToken) return null;
-        if (ts.isIdentifier(expr.left) && expr.left.text === key && ts.isStringLiteral(expr.right)) return expr.right.text;
-        if (ts.isIdentifier(expr.right) && expr.right.text === key && ts.isStringLiteral(expr.left)) return expr.left.text;
-        return null;
-      };
-      const m = checkSide(node.left, 'method') ?? checkSide(node.right, 'method');
-      const p = checkSide(node.left, 'path') ?? checkSide(node.right, 'path');
-      if (m && m !== 'GET' && m !== 'HEAD' && m !== 'OPTIONS' && p) found.push(p);
+    if (ts.isStringLiteral(node) || ts.isNoSubstitutionTemplateLiteral(node)) {
+      if (node.text === 'PUT' || node.text === 'DELETE' || node.text === 'PATCH') {
+        unexpectedMethods.add(node.text);
+      } else if (/^[a-zA-Z0-9_/-]+$/.test(node.text)) {
+        asciiStrings.add(node.text);
+      }
+    } else if (ts.isRegularExpressionLiteral(node)) {
+      regexes.add(node.text);
     }
     ts.forEachChild(node, visit);
   };
   visit(fn);
-  return found;
+  return { asciiStrings, regexes, unexpectedMethods };
+}
+
+/**
+ * 静态源码核对：除动态回退模块（monitor、varlighter）外，全部带 fallback 的模块文件
+ * 其 fallback 处理器仅做鉴权与 404 返回，绝不调用 readJson、不含非 GET 写分支、不返回非 404 状态码（#268 P2-2）。
+ */
+const STATIC_404_FALLBACK_FILES: Readonly<Record<string, string>> = {
+  apyx: 'src/apyx/http.ts',
+  asset: 'src/asset/http.ts',
+  capYt: 'src/cap-yt/http.ts',
+  dailyReport: 'src/daily-report/http.ts',
+  fundingArb: 'src/funding-arb/http.ts',
+  fundingbook: 'src/fundingbook/http.ts',
+  mev: 'src/mev/http.ts',
+  oil: 'src/oil/module-http.ts',
+  options: 'src/options/module-http.ts',
+  optionsIv: 'src/options/iv-http.ts',
+  security: 'src/security/http.ts',
+  tokenRegime: 'src/token-regime/http.ts',
+};
+
+function assertStatic404FallbackSource(moduleKey: string, relativeFile: string): void {
+  const full = join(REPO_ROOT, relativeFile);
+  const sf = ts.createSourceFile(full, readFileSync(full, 'utf8'), ts.ScriptTarget.Latest, true);
+  const fallbackArrays: ts.ArrayLiteralExpression[] = [];
+  const collectFallbacks = (node: ts.Node): void => {
+    if (
+      ts.isPropertyAssignment(node)
+      && ts.isIdentifier(node.name)
+      && node.name.text === 'fallbacks'
+      && ts.isArrayLiteralExpression(node.initializer)
+    ) {
+      fallbackArrays.push(node.initializer);
+    }
+    ts.forEachChild(node, collectFallbacks);
+  };
+  collectFallbacks(sf);
+  assert.ok(fallbackArrays.length > 0, `${moduleKey} (${relativeFile}) 未找到 fallbacks 声明`);
+
+  // 仅收集落于 fallback 词法作用域链（顶层语句 + 所在工厂函数块）的 helper 绑定，避免误命中同级 route 处理器的局部 `const body`。
+  const collectLexicalHelpers = (origin: ts.Node): Map<string, ts.Node> => {
+    const scopeNodes: (readonly ts.Statement[])[] = [];
+    const blocks: ts.Node[] = [];
+    for (let cur: ts.Node | undefined = origin; cur; cur = cur.parent) {
+      if (ts.isBlock(cur) || ts.isSourceFile(cur)) blocks.push(cur);
+    }
+    blocks.reverse(); // 外层优先，内层覆盖同名绑定
+    const helpers = new Map<string, ts.Node>();
+    for (const scope of blocks) {
+      const stmts = ts.isSourceFile(scope) ? scope.statements : (scope as ts.Block).statements;
+      scopeNodes.push(stmts);
+    }
+    for (const stmts of scopeNodes) {
+      for (const stmt of stmts) {
+        if (ts.isFunctionDeclaration(stmt) && stmt.name && stmt.body) {
+          helpers.set(stmt.name.text, stmt.body);
+        } else if (ts.isVariableStatement(stmt)) {
+          for (const decl of stmt.declarationList.declarations) {
+            if (ts.isIdentifier(decl.name) && decl.initializer) {
+              helpers.set(decl.name.text, decl.initializer);
+            }
+          }
+        }
+      }
+    }
+    return helpers;
+  };
+
+  const isValueReferenceIdentifier = (id: ts.Identifier): boolean => {
+    const parent = id.parent;
+    if (!parent) return false;
+    if (ts.isPropertyAssignment(parent) && parent.name === id) return false;
+    if (ts.isPropertyAccessExpression(parent) && parent.name === id) return false;
+    if (ts.isParameter(parent) && parent.name === id) return false;
+    if (ts.isBindingElement(parent) && parent.name === id) return false;
+    if (ts.isMethodDeclaration(parent) && parent.name === id) return false;
+    if (ts.isVariableDeclaration(parent) && parent.name === id) return false;
+    if (ts.isFunctionDeclaration(parent) && parent.name === id) return false;
+    return true;
+  };
+
+  for (const arr of fallbackArrays) {
+    const helpers = collectLexicalHelpers(arr);
+    const visited = new Set<ts.Node>();
+    const inspectHandlerNode = (node: ts.Node): void => {
+      if (visited.has(node)) return;
+      visited.add(node);
+      if (ts.isIdentifier(node) && node.text === 'readJson') {
+        assert.fail(`${moduleKey} (${relativeFile}) fallback 不得调用 readJson 处理写请求`);
+      }
+      if ((ts.isStringLiteral(node) || ts.isNoSubstitutionTemplateLiteral(node))
+        && (node.text === 'POST' || node.text === 'PUT' || node.text === 'DELETE' || node.text === 'PATCH')) {
+        assert.fail(`${moduleKey} (${relativeFile}) fallback 不得包含写方法分支：${node.text}`);
+      }
+      if (ts.isPropertyAssignment(node) && ts.isIdentifier(node.name) && node.name.text === 'status' && ts.isNumericLiteral(node.initializer)) {
+        assert.equal(node.initializer.text, '404', `${moduleKey} (${relativeFile}) fallback 仅允许返回 404 状态码`);
+      }
+      if (ts.isRegularExpressionLiteral(node)) {
+        assert.fail(`${moduleKey} (${relativeFile}) fallback 不得包含正则路径分发：${node.text}`);
+      }
+      // 跟随词法作用域内的值引用 helper（如 missing / fallback / notConfigured / noOil / notFound / unavailable / requireSession）
+      if (ts.isIdentifier(node) && isValueReferenceIdentifier(node)) {
+        const helperBody = helpers.get(node.text);
+        if (helperBody) inspectHandlerNode(helperBody);
+      }
+      ts.forEachChild(node, inspectHandlerNode);
+    };
+
+    for (const el of arr.elements) {
+      assert.ok(ts.isObjectLiteralExpression(el), `${moduleKey} (${relativeFile}) fallback 项须为对象字面量`);
+      const handleProp = el.properties.find(
+        p => (ts.isPropertyAssignment(p) || ts.isMethodDeclaration(p))
+          && ts.isIdentifier(p.name)
+          && p.name.text === 'handle',
+      );
+      assert.ok(handleProp, `${moduleKey} (${relativeFile}) fallback 项缺少 handle`);
+      inspectHandlerNode(ts.isPropertyAssignment(handleProp) ? handleProp.initializer : handleProp);
+    }
+  }
 }
 
 /** 离线构建真实生产模块清单 + 公共与安全 HTTP 模块 + 核心/DEX/Monitor 写路由与版本化映射。 */
@@ -2511,12 +2633,33 @@ test('Issue #268: 生产写路由与高危二次校验全覆盖门禁（真实�
       `src/http.ts 或 src/http-settings.ts 出现未审查的 /api/* 字面量（若为新写路由请补入核心清单与安全策略）：${unexpectedCore.join(', ')}`,
     );
 
-    // 2. AST 核对 src/dex/host.ts 的 routePage POST 分支与导出表 DEX_PAGE_WRITE_PATHS 完全一致。
+    // 2. AST 全量核对 src/dex/host.ts 的 routePage() 全部路径字面量、正则与写方法（防止联合条件/正则/表驱动漏检）。
+    const dexAst = inspectDexRoutePageAst();
+    assert.deepEqual([...dexAst.unexpectedMethods], [], `src/dex/host.ts routePage 出现未登记写方法：${[...dexAst.unexpectedMethods].join(', ')}`);
+    assert.deepEqual([...dexAst.regexes], [], `src/dex/host.ts routePage 出现未审查正则路由：${[...dexAst.regexes].join(', ')}`);
+    const knownDexGetAndMetaLiterals = new Set<string>([
+      'GET', 'POST',
+      // GET 路径
+      'state', 'report-summary', 'overview-summary', 'symbol', 'samples', 'ticks', 'signals',
+      'readiness', 'accounts', 'live', 'scalp', 'scalp/telemetry', 'scalp/profit',
+      'maker', 'maker/telemetry', 'arb', 'arb/history', 'entropy-cost',
+      'rebate-ledger', 'rebate-ledger/', 'lead', 'lead/analyze',
+      'order-bench', 'order-bench/request-status',
+      // 查询参数名与错误码
+      'hours', 'points', 'after', 'limit', 'leg', 'account', 'hash', 'from', 'to', 'before',
+      'requestId', 'forbidden', 'not_found', 'invalid_query',
+      // 全部已导出写路径
+      ...DEX_PAGE_WRITE_PATHS,
+    ]);
+    const unexpectedDexLiterals = [...dexAst.asciiStrings].filter(s => !knownDexGetAndMetaLiterals.has(s));
     assert.deepEqual(
-      [...extractDexRoutePagePostPaths()].sort(),
-      [...DEX_PAGE_WRITE_PATHS].sort(),
-      'src/dex/host.ts routePage 中的 POST 分支必须与 DEX_PAGE_WRITE_PATHS 逐条一致',
+      unexpectedDexLiterals,
+      [],
+      `src/dex/host.ts routePage 出现未审查路径字面量（若为新写路由请补入 DEX_PAGE_WRITE_PATHS 与安全策略）：${unexpectedDexLiterals.join(', ')}`,
     );
+    for (const rel of DEX_PAGE_WRITE_PATHS) {
+      assert.ok(dexAst.asciiStrings.has(rel), `DEX_PAGE_WRITE_PATHS 中的路径未在 routePage 中出现：${rel}`);
+    }
 
     // 3. 运行时可达性核验：DEX_PAGE_WRITE_PATHS 每条路径在 routePage 中真实命中（非 404 not_found）。
     const stubDexViews = new Proxy({}, {
@@ -2612,11 +2755,21 @@ test('Issue #268: 生产写路由与高危二次校验全覆盖门禁（真实�
       `src/monitor/http.ts 出现未审查的 /api/monitor/* 路由正则：${unexpectedMonitorRegexes.join(', ')}`,
     );
 
-    // 5. 核对除 /api/monitor/ 与 /api/varlighter/ 外，所有模块 fallback 均仅返回 404（绝不暗藏未声明写路由）。
+    // 5. 核对除 /api/monitor/ 与 /api/varlighter/ 外，所有模块 fallback 均静态源码核实为纯 404 且运行时返回 404（绝不暗藏未声明写路由）。
     const auditedDynamicFallbacks = new Set(['/api/monitor/', '/api/varlighter/']);
+    const checkedFallbackModules = new Set<string>();
     for (const mod of modules) {
       for (const fb of mod.fallbacks ?? []) {
         if (auditedDynamicFallbacks.has(fb.prefix)) continue;
+        const sourceFile = STATIC_404_FALLBACK_FILES[mod.key];
+        assert.ok(
+          sourceFile !== undefined,
+          `模块 ${mod.key} 新增了未登记的 fallback ${fb.prefix}，请静态核实仅返回 404 或导出只读写路径表`,
+        );
+        if (!checkedFallbackModules.has(mod.key)) {
+          assertStatic404FallbackSource(mod.key, sourceFile);
+          checkedFallbackModules.add(mod.key);
+        }
         const probeReq: ModuleRequest = {
           url: new URL(`http://localhost${fb.prefix}__security_policy_probe__`),
           method: 'POST',
@@ -2634,6 +2787,11 @@ test('Issue #268: 生产写路由与高危二次校验全覆盖门禁（真实�
         );
       }
     }
+    assert.deepEqual(
+      [...checkedFallbackModules].sort(),
+      Object.keys(STATIC_404_FALLBACK_FILES).sort(),
+      'STATIC_404_FALLBACK_FILES 须与实际带静态 404 fallback 的模块集合一一对应',
+    );
 
     // 6. 核对所有 tradeRequestReaders[*].writePaths 均映射到已纳管高危写路由，且原路径与版本化路径一致。
     const matchedReaderPaths = new Set<string>();
@@ -2703,11 +2861,14 @@ test('Issue #268: 独立期望分类矩阵、方法/规范化路径一致性与�
     { path: '/api/apyx/exec/stop', category: 'emergency_stop', scope: 'trade', versioned: true },
     { path: '/api/apyx/flash-loop/pause', category: 'emergency_stop', scope: 'trade', versioned: true },
     { path: '/api/apyx/flash-loop/stop', category: 'emergency_stop', scope: 'trade', versioned: true },
-    // 人工核清 / 强放 / 规则删除 / 熔断基线重置 / 日报机器人凭据（standard scope，须短时校验，不放宽到交易模式）
+    // 人工核清 / 强放 / 规则与事件变更 / 熔断基线重置 / 告警策略与日报机器人凭据（standard scope，须短时校验，不放宽到交易模式）
     { path: `/api/jobs/${SAMPLE_UUID}/acknowledge`, category: 'force_unwind', scope: 'standard', versioned: true },
     { path: '/api/native-spread/manual-position', category: 'force_unwind', scope: 'standard' },
+    { path: `/api/oil/rules/${SAMPLE_UUID}/update`, category: 'live_start', scope: 'standard' },
     { path: `/api/oil/rules/${SAMPLE_UUID}/reset`, category: 'force_unwind', scope: 'standard', versioned: true },
     { path: `/api/oil/rules/${SAMPLE_UUID}/delete`, category: 'live_start', scope: 'standard', versioned: true },
+    { path: '/api/exdiv-arb/events', category: 'live_start', scope: 'standard' },
+    { path: `/api/exdiv-arb/events/${SAMPLE_SLUG}/delete`, category: 'live_start', scope: 'standard' },
     { path: `/api/exdiv-arb/positions/${SAMPLE_EXDIV_POS}/reconcile`, category: 'force_unwind', scope: 'standard', versioned: true },
     { path: `/api/exdiv-arb/positions/${SAMPLE_EXDIV_POS}/dismiss`, category: 'force_unwind', scope: 'standard', versioned: true },
     { path: `/api/exdiv-arb/positions/${SAMPLE_EXDIV_POS}/sync-remote`, category: 'force_unwind', scope: 'standard', versioned: true },
@@ -2725,6 +2886,8 @@ test('Issue #268: 独立期望分类矩阵、方法/规范化路径一致性与�
     { path: '/api/varlighter/commands/v1/order-bench-reconcile', category: 'force_unwind', scope: 'standard' },
     { path: '/api/varlighter/order-bench/settle', category: 'force_unwind', scope: 'standard' },
     { path: '/api/varlighter/commands/v1/order-bench-settle', category: 'force_unwind', scope: 'standard' },
+    { path: '/api/feishu-alerts', category: 'alert_fallback', scope: 'standard' },
+    { path: '/api/feishu-alerts/policy', category: 'alert_fallback', scope: 'standard' },
     { path: '/api/daily-report/robot', category: 'alert_fallback', scope: 'standard' },
     { path: '/api/daily-report/robot/remove', category: 'alert_fallback', scope: 'standard' },
   ];
@@ -2755,7 +2918,9 @@ test('Issue #268: 独立期望分类矩阵、方法/规范化路径一致性与�
   assert.equal(classifyHighRiskWrite('POST', '/api/trade-requests/v1/write/preview/../native-spread/stop')?.category, 'emergency_stop');
   assert.equal(classifyHighRiskWrite('POST', `/api/jobs/${SAMPLE_UUID}/ACKNOWLEDGE`)?.category, 'force_unwind');
   assert.equal(classifyHighRiskWrite('POST', `/api/oil/rules/${SAMPLE_UUID}/DISABLE`)?.category, 'emergency_stop');
+  assert.equal(classifyHighRiskWrite('POST', `/api/oil/rules/${SAMPLE_UUID}/UPDATE`)?.category, 'live_start');
   assert.equal(stepUpScope(`/api/oil/rules/${SAMPLE_UUID}/DISABLE`), 'trade');
+  assert.equal(stepUpScope(`/api/oil/rules/${SAMPLE_UUID}/UPDATE`), 'standard');
 
   // 独立期望豁免样本：明确只读预览/查询/刷新、纯观察/模拟盘、安全刹车与降权操作不被误阻
   const expectedExemptSamples: readonly { method: WriteRouteMethod; path: `/api/${string}`; expectedReason: string }[] = [
@@ -2763,11 +2928,11 @@ test('Issue #268: 独立期望分类矩阵、方法/规范化路径一致性与�
     { method: 'POST', path: '/api/session/logout', expectedReason: 'session_lifecycle' },
     { method: 'POST', path: '/api/session/logout-all', expectedReason: 'session_lifecycle' },
     { method: 'POST', path: '/api/read-token/revoke', expectedReason: 'session_lifecycle' },
+    { method: 'POST', path: '/api/feishu-alerts/ack', expectedReason: 'alert_preference' },
     { method: 'POST', path: '/api/crossex/seal', expectedReason: 'safety_brake_only' },
     { method: 'POST', path: '/api/apyx/exec/cancel-auto-resume', expectedReason: 'safety_brake_only' },
     { method: 'POST', path: '/api/apyx/flash-loop/cancel-auto-resume', expectedReason: 'safety_brake_only' },
     { method: 'POST', path: '/api/oil/rules', expectedReason: 'observe_or_paper' },
-    { method: 'POST', path: `/api/oil/rules/${SAMPLE_UUID}/update`, expectedReason: 'observe_or_paper' },
     { method: 'POST', path: `/api/oil/rules/${SAMPLE_UUID}/stop`, expectedReason: 'observe_or_paper' },
     { method: 'POST', path: `/api/oil/rules/${SAMPLE_UUID}/observe`, expectedReason: 'observe_or_paper' },
     { method: 'POST', path: '/api/varlighter/maker/reset-paper', expectedReason: 'observe_or_paper' },
@@ -2872,8 +3037,11 @@ test('Issue #268: 真实 HTTP 门禁验证（补齐高危路由无令牌/错会�
   const guardedStandardPaths: readonly { path: `/api/${string}`; versioned?: `/api/${string}`; category: string }[] = [
     { path: `/api/jobs/${SAMPLE_UUID}/acknowledge`, versioned: tradeRequestWritePath(`/api/jobs/${SAMPLE_UUID}/acknowledge`) as `/api/${string}`, category: 'force_unwind' },
     { path: '/api/native-spread/manual-position', category: 'force_unwind' },
+    { path: `/api/oil/rules/${SAMPLE_UUID}/update`, category: 'live_start' },
     { path: `/api/oil/rules/${SAMPLE_UUID}/reset`, versioned: tradeRequestWritePath(`/api/oil/rules/${SAMPLE_UUID}/reset`) as `/api/${string}`, category: 'force_unwind' },
     { path: `/api/oil/rules/${SAMPLE_UUID}/delete`, versioned: tradeRequestWritePath(`/api/oil/rules/${SAMPLE_UUID}/delete`) as `/api/${string}`, category: 'live_start' },
+    { path: '/api/exdiv-arb/events', category: 'live_start' },
+    { path: `/api/exdiv-arb/events/${SAMPLE_SLUG}/delete`, category: 'live_start' },
     { path: `/api/exdiv-arb/positions/${SAMPLE_EXDIV_POS}/reconcile`, versioned: tradeRequestWritePath(`/api/exdiv-arb/positions/${SAMPLE_EXDIV_POS}/reconcile`) as `/api/${string}`, category: 'force_unwind' },
     { path: `/api/exdiv-arb/positions/${SAMPLE_EXDIV_POS}/dismiss`, versioned: tradeRequestWritePath(`/api/exdiv-arb/positions/${SAMPLE_EXDIV_POS}/dismiss`) as `/api/${string}`, category: 'force_unwind' },
     { path: `/api/exdiv-arb/positions/${SAMPLE_EXDIV_POS}/sync-remote`, versioned: tradeRequestWritePath(`/api/exdiv-arb/positions/${SAMPLE_EXDIV_POS}/sync-remote`) as `/api/${string}`, category: 'force_unwind' },
@@ -2891,6 +3059,8 @@ test('Issue #268: 真实 HTTP 门禁验证（补齐高危路由无令牌/错会�
     { path: '/api/varlighter/commands/v1/order-bench-reconcile', category: 'force_unwind' },
     { path: '/api/varlighter/order-bench/settle', category: 'force_unwind' },
     { path: '/api/varlighter/commands/v1/order-bench-settle', category: 'force_unwind' },
+    { path: '/api/feishu-alerts', category: 'alert_fallback' },
+    { path: '/api/feishu-alerts/policy', category: 'alert_fallback' },
     { path: '/api/daily-report/robot', category: 'alert_fallback' },
     { path: '/api/daily-report/robot/remove', category: 'alert_fallback' },
   ];
@@ -2903,9 +3073,10 @@ test('Issue #268: 真实 HTTP 门禁验证（补齐高危路由无令牌/错会�
     { method: 'POST', path: '/api/varlighter/commands/v1/maker-reset-paper' },
   ];
 
+  const isCommonRoutePath = (p: string) => p.startsWith('/api/jobs/') || p === '/api/feishu-alerts' || p === '/api/feishu-alerts/policy';
   const stubRoutes = [
-    ...guardedTradePaths.filter(item => !item.path.startsWith('/api/jobs/')).map(item => ({ method: 'POST' as const, path: item.path, handle: () => bump(item.path) })),
-    ...guardedStandardPaths.filter(item => !item.path.startsWith('/api/jobs/')).map(item => ({ method: 'POST' as const, path: item.path, handle: () => bump(item.path) })),
+    ...guardedTradePaths.filter(item => !isCommonRoutePath(item.path)).map(item => ({ method: 'POST' as const, path: item.path, handle: () => bump(item.path) })),
+    ...guardedStandardPaths.filter(item => !isCommonRoutePath(item.path)).map(item => ({ method: 'POST' as const, path: item.path, handle: () => bump(item.path) })),
     ...exemptPaths.map(item => ({ method: item.method, path: item.path, handle: () => bump(item.path) })),
   ];
 
@@ -2919,6 +3090,12 @@ test('Issue #268: 真实 HTTP 门禁验证（补齐高危路由无令牌/错会�
     moduleHttp: registerModuleHttp([{ key: 'policy-fixture', enabled: () => true, routes: stubRoutes }]),
     tradeRequests: { ...independentTradeRequestReaders({}), 'oil-rules': oilRules.tradeRequests },
     views: {
+      feishuAlerts: {
+        view: () => ({ groups: [] }),
+        save: () => { bump('/api/feishu-alerts'); return { ok: true }; },
+        savePolicy: () => { bump('/api/feishu-alerts/policy'); return { ok: true }; },
+        ack: () => { bump('/api/feishu-alerts/ack'); return { ok: true }; },
+      },
       tickerTapeConfig: {
         view: () => ({
           schemaVersion: 1,
@@ -3025,6 +3202,7 @@ test('Issue #268: 真实 HTTP 门禁验证（补齐高危路由无令牌/错会�
   for (const ex of exemptPaths) {
     assert.equal((await sendReq(ex.path, cookieA, { method: ex.method })).status, 200, `豁免路由 ${ex.method} ${ex.path} 不应被 2FA 误阻`);
   }
+  assert.equal((await sendReq('/api/feishu-alerts/ack', cookieA)).status, 200, '豁免路由 POST /api/feishu-alerts/ack 不应被 2FA 误阻');
   assert.equal((await sendReq('/api/ticker-tape/config', cookieA, { method: 'PUT' })).status, 200);
   calls.clear();
 

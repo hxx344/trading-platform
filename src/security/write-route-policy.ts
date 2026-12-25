@@ -86,8 +86,6 @@ export const EXEMPT_WRITE_ROUTES: readonly ExemptWriteRoute[] = [
   // ---- 通用执行预览与运维告警/偏好（src/http-execution.ts、src/http-operations.ts） ----
   exempt('exec:preview', 'POST', '/api/preview', 'readonly_preview', '双腿下单前只读预览与风控试算，不下单'),
   exempt('exec:four_leg_preview', 'POST', '/api/four-leg/preview', 'readonly_preview', '四腿下单前只读预览与风控试算，不下单'),
-  exempt('ops:feishu_alerts', 'POST', '/api/feishu-alerts', 'alert_preference', '开关已有飞书告警类别，不修改 Webhook 或密钥凭据'),
-  exempt('ops:feishu_alerts_policy', 'POST', '/api/feishu-alerts/policy', 'alert_preference', '调整告警静默与折叠策略，不修改通道凭据'),
   exempt('ops:feishu_alerts_ack', 'POST', '/api/feishu-alerts/ack', 'alert_preference', '标记告警已人工确认，无资金或权限副作用'),
   exempt('ops:feishu_alerts_fallback_test', 'POST', '/api/feishu-alerts/fallback/test', 'alert_preference', '使用已保存的备用告警通道发送测试消息，不修改凭据'),
   exempt('ops:summary_interval', 'POST', '/api/summary/interval', 'alert_preference', '调整定时运行摘要推送间隔'),
@@ -96,7 +94,6 @@ export const EXEMPT_WRITE_ROUTES: readonly ExemptWriteRoute[] = [
 
   // ---- 原油/海力士观察规则与海力士告警阈值（src/oil/module-http.ts、src/hynix/module-http.ts） ----
   exempt('oil:rules_create_observe', 'POST', '/api/oil/rules', 'observe_or_paper', '新建规则恒为只观察模式（不下单）；转实盘须走受 Step-Up 保护的 /:id/live'),
-  exempt('oil:rules_update_non_active', 'POST', /^\/api\/oil\/rules\/[0-9a-f-]{36}\/update$/i, 'observe_or_paper', '后端强制拒绝修改启用中的实盘规则（409 rule_enabled），实盘须停用后修改并经受 Step-Up 保护的 /:id/enable 重新启用'),
   exempt('oil:rules_stop_observe', 'POST', /^\/api\/oil\/rules\/[0-9a-f-]{36}\/stop$/i, 'observe_or_paper', '仅停止观察模式规则，后端对实盘规则直接返回 409 live_rule（实盘停用走受 Step-Up 保护的 /:id/disable）'),
   exempt('oil:rules_to_observe', 'POST', /^\/api\/oil\/rules\/[0-9a-f-]{36}\/observe$/i, 'observe_or_paper', '仅允许将已停用且无持仓的空闲实盘规则降级为只观察模式'),
   exempt('hynix:balance_settings', 'POST', '/api/hynix/balance/settings', 'alert_preference', '海力士失衡提示与飞书告警阈值设置，不触发自动下单'),
@@ -220,10 +217,8 @@ export const EXEMPT_WRITE_ROUTES: readonly ExemptWriteRoute[] = [
   exempt('crossex:rebalance_preview', 'POST', '/api/crossex/rebalance-preview', 'readonly_preview', 'CrossEx 调仓只读预览，不下单'),
   exempt('crossex:seal', 'POST', '/api/crossex/seal', 'safety_brake_only', '原子封存未送达执行器的交易请求编号以防重放，且在 Step-Up 取消后调用，绝不可要求二次校验'),
 
-  // ---- 除息套利刷新、预览与受条件校验保护的日历元数据（src/exdiv-arb/http.ts） ----
+  // ---- 除息套利刷新与只读预览（events 增删改已纳管 live_start，src/exdiv-arb/http.ts） ----
   exempt('exdiv:refresh', 'POST', '/api/exdiv-arb/refresh', 'readonly_refresh', '刷新除息套利盘口与行情缓存'),
-  exempt('exdiv:events_upsert', 'POST', '/api/exdiv-arb/events', 'monitor_control', '维护除息日历元数据（后端 guardEventChange 禁止修改已开仓/托管事件，且条件变更自动阻断自动开仓直到经受 Step-Up 保护的 auto-rules 重存）'),
-  exempt('exdiv:events_delete', 'POST', /^\/api\/exdiv-arb\/events\/[a-z0-9][a-z0-9_-]{1,63}\/delete$/, 'monitor_control', '删除无活跃持仓的除息日历条目（后端 guardEventChange 拦截活跃仓位）'),
   exempt('exdiv:preview_cross', 'POST', '/api/exdiv-arb/preview/cross', 'readonly_preview', '除息套利 CrossEx 路由只读预览，不下单'),
   exempt('exdiv:preview_open', 'POST', '/api/exdiv-arb/preview/open', 'readonly_preview', '除息套利开仓只读预览，不下单'),
   exempt('exdiv:preview_close', 'POST', '/api/exdiv-arb/preview/close', 'readonly_preview', '除息套利平仓只读预览，不下单'),

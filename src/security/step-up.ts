@@ -74,6 +74,7 @@ const EXACT_LIVE_START = new Set<string>([
   '/api/exdiv-arb/open',
   '/api/exdiv-arb/rebalance',
   '/api/exdiv-arb/settings',
+  '/api/exdiv-arb/events',
   '/api/exdiv-arb/auto-rules',
   '/api/exdiv-arb/koru-rebalance/config',
   '/api/exdiv-arb/bitget-koru/config',
@@ -228,6 +229,8 @@ const EXACT_SECURITY_POLICY = new Set<string>([
 ]);
 
 const EXACT_ALERT_FALLBACK = new Set<string>([
+  '/api/feishu-alerts',
+  '/api/feishu-alerts/policy',
   '/api/feishu-alerts/fallback',
   '/api/feishu-alerts/fallback/remove',
   '/api/daily-report/robot',
@@ -270,10 +273,12 @@ const ROUTE_PATTERN_RISK_QUOTA: readonly HighRiskPolicyEntry[] = [
 
 const ROUTE_PATTERN_LIVE_START: readonly HighRiskPolicyEntry[] = [
   { id: 'pattern:jobs_adopt_strategy', category: 'live_start', path: /^\/api\/jobs\/[0-9a-f-]{36}\/adopt-strategy$/i },
+  { id: 'pattern:oil_rules_update', category: 'live_start', path: /^\/api\/oil\/rules\/[0-9a-f-]{36}\/update$/i },
   { id: 'pattern:oil_rules_live', category: 'live_start', path: /^\/api\/oil\/rules\/[0-9a-f-]{36}\/live$/i },
   { id: 'pattern:oil_rules_start', category: 'live_start', path: /^\/api\/oil\/rules\/[0-9a-f-]{36}\/start$/i },
   { id: 'pattern:oil_rules_enable', category: 'live_start', path: /^\/api\/oil\/rules\/[0-9a-f-]{36}\/enable$/i },
   { id: 'pattern:oil_rules_delete', category: 'live_start', path: /^\/api\/oil\/rules\/[0-9a-f-]{36}\/delete$/i },
+  { id: 'pattern:exdiv_events_delete', category: 'live_start', path: /^\/api\/exdiv-arb\/events\/[^/]+\/delete$/ },
   { id: 'pattern:exdiv_auto_rules_delete', category: 'live_start', path: /^\/api\/exdiv-arb\/auto-rules\/[^/]+\/delete$/ },
 ];
 

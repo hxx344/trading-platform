@@ -3,12 +3,16 @@
 // - 严守 L093（满页超上限显式标 truncated）与 L206（使用 anySignal，绝不使用 AbortSignal.any）
 import { anySignal } from '../../../any-signal.mjs';
 import { readJsonResponse } from '../../../vendor/response.mjs';
-import { errorSummary, finiteNum, isObj, parseDecimalNum, strOrNull } from '../types.ts';
+import { errorSummary, finiteNum, isObj, parseDecimalNum, round2, round4, strOrNull } from '../types.ts';
 import { savePrefix, timeWindows } from './time-windows.ts';
 import { addressHash, type ExternalArbStore } from './store.ts';
 import {
   maskEvmAddress,
+  normalizeEvmAddress,
+  type CalibrationCompleteness,
   type ExternalArbStrategy,
+  type MartingaleRiskLevel,
+  type SpotPerpMatchedPair,
   type SyncCursorRecord,
   type VenueAccountSnapshotRow,
   type VenueFillRow,
@@ -26,6 +30,56 @@ const SPACING_MS = 250;
 const RATE_LIMIT_COOLDOWN_MS = 60_000;
 
 const USD_FEE_TOKENS = new Set(['USDC', 'USD', 'USDT', 'USDE', 'USDG', 'USDH']);
+const HL_STABLE_COINS = new Set(['USDC', 'USD', 'USDT', 'USDT0', 'USDE', 'USDH', 'FEUSD', 'USDG']);
+export const HL_HIP3_DEXES = ['xyz', 'io', 'para'] as const;
+export const MAX_HL_SUBACCOUNTS = 128;
+export const HL_MARTINGALE_WATCH_LEVERAGE = 1.25;
+export const HL_MARTINGALE_CRITICAL_LEVERAGE = 3.0;
+export const HL_CALIBRATION_REFRESH_MS = 30 * 60_000;
+const HL_CALIBRATION_BUDGET_MS = 45_000;
+
+const WRAPPED_SPOT_TO_UNDERLYING: Record<string, string> = {
+  UBTC: 'BTC',
+  UETH: 'ETH',
+  USOL: 'SOL',
+  UPUMP: 'PUMP',
+  UFART: 'FARTCOIN',
+  UBONK: 'BONK',
+  UPEPE: 'kPEPE',
+  USUI: 'SUI',
+  UAPT: 'APT',
+  UXRP: 'XRP',
+  UDOGE: 'DOGE',
+  ULINK: 'LINK',
+  UAVAX: 'AVAX',
+  UAAVE: 'AAVE',
+  UENA: 'ENA',
+};
+
+export function normalizeHlUnderlying(coin: string): string {
+  const trimmed = coin.trim();
+  const stripped = trimmed.includes(':') ? trimmed.slice(trimmed.indexOf(':') + 1) : trimmed;
+  const upper = stripped.toUpperCase();
+  return WRAPPED_SPOT_TO_UNDERLYING[upper] ?? upper;
+}
+
+export function classifyHlMartingaleRisk(
+  potentialLeverage: number | null,
+  restingOpenOrdersUsd = 0,
+  equityUsd: number | null = null,
+): MartingaleRiskLevel {
+  if (restingOpenOrdersUsd > 0 && (equityUsd === null || equityUsd <= 0)) {
+    return 'critical';
+  }
+  if (potentialLeverage === null) return 'none';
+  if (!Number.isFinite(potentialLeverage) || potentialLeverage > HL_MARTINGALE_CRITICAL_LEVERAGE) {
+    return 'critical';
+  }
+  if (potentialLeverage > HL_MARTINGALE_WATCH_LEVERAGE) {
+    return 'watch';
+  }
+  return 'none';
+}
 
 class HyperliquidRateLimitError extends Error {
   constructor() { super('Hyperliquid 公开接口触发 429 限流，已进入 60 秒冷却'); }
@@ -166,6 +220,82 @@ function parseHlFunding(raw: unknown, wHash: string, accountRef: string): VenueF
   };
 }
 
+interface ParsedHlPortfolioMetrics {
+  hasEntries: boolean;
+  hasAllTime: boolean;
+  allTimePnlUsd: number | null;
+  hasPerpAllTime: boolean;
+  perpAllTimePnlUsd: number | null;
+  latestAccountValueUsd: number | null;
+}
+
+export function parseHlPortfolioMetrics(raw: unknown): ParsedHlPortfolioMetrics | null {
+  if (!Array.isArray(raw)) return null;
+  if (raw.length === 0) {
+    return {
+      hasEntries: false,
+      hasAllTime: false,
+      allTimePnlUsd: null,
+      hasPerpAllTime: false,
+      perpAllTimePnlUsd: null,
+      latestAccountValueUsd: null,
+    };
+  }
+  let hasAllTime = false;
+  let allTimePnlUsd: number | null = null;
+  let hasPerpAllTime = false;
+  let perpAllTimePnlUsd: number | null = null;
+  let dayAv: number | null = null;
+  let allTimeAv: number | null = null;
+
+  for (const entry of raw) {
+    if (!Array.isArray(entry) || entry.length < 2 || typeof entry[0] !== 'string' || !isObj(entry[1])) {
+      continue;
+    }
+    const win = entry[0];
+    const stats = entry[1];
+    const pnlHist = Array.isArray(stats.pnlHistory) ? stats.pnlHistory : null;
+    const avHist = Array.isArray(stats.accountValueHistory) ? stats.accountValueHistory : null;
+
+    const readLastSeriesVal = (series: unknown[] | null): { present: boolean; val: number | null } => {
+      if (!series) return { present: false, val: null };
+      if (series.length === 0) return { present: true, val: 0 };
+      const last = series[series.length - 1];
+      if (!Array.isArray(last) || last.length < 2) return { present: false, val: null };
+      const num = parseDecimalNum(last[1]);
+      return { present: num !== null, val: num };
+    };
+
+    if (win === 'allTime') {
+      const p = readLastSeriesVal(pnlHist);
+      if (p.present) {
+        hasAllTime = true;
+        allTimePnlUsd = p.val;
+      }
+      const av = readLastSeriesVal(avHist);
+      if (av.val !== null) allTimeAv = av.val;
+    } else if (win === 'perpAllTime') {
+      const p = readLastSeriesVal(pnlHist);
+      if (p.present) {
+        hasPerpAllTime = true;
+        perpAllTimePnlUsd = p.val;
+      }
+    } else if (win === 'day') {
+      const av = readLastSeriesVal(avHist);
+      if (av.val !== null) dayAv = av.val;
+    }
+  }
+
+  return {
+    hasEntries: true,
+    hasAllTime,
+    allTimePnlUsd,
+    hasPerpAllTime,
+    perpAllTimePnlUsd,
+    latestAccountValueUsd: dayAv ?? allTimeAv,
+  };
+}
+
 function parseHlPortfolioSnapshot(
   raw: unknown,
   wHash: string,
@@ -198,6 +328,154 @@ function parseHlPortfolioSnapshot(
   return null;
 }
 
+interface ParsedClearinghouseSlice {
+  ok: boolean;
+  accountValueUsd: number;
+  longUsd: number;
+  shortUsd: number;
+  positions: Array<{
+    coin: string;
+    underlying: string;
+    szi: number;
+    notionalUsd: number;
+    impliedPx: number | null;
+  }>;
+}
+
+function parseHlClearinghouseState(raw: unknown): ParsedClearinghouseSlice {
+  if (Array.isArray(raw) && raw.length === 0) {
+    return { ok: true, accountValueUsd: 0, longUsd: 0, shortUsd: 0, positions: [] };
+  }
+  if (!isObj(raw) || 'error' in raw) {
+    return { ok: false, accountValueUsd: 0, longUsd: 0, shortUsd: 0, positions: [] };
+  }
+  const summary = isObj(raw.marginSummary) ? raw.marginSummary : (isObj(raw.crossMarginSummary) ? raw.crossMarginSummary : null);
+  const accountValueUsd = summary ? (parseDecimalNum(summary.accountValue) ?? 0) : 0;
+  if (raw.assetPositions !== undefined && !Array.isArray(raw.assetPositions)) {
+    return { ok: false, accountValueUsd: 0, longUsd: 0, shortUsd: 0, positions: [] };
+  }
+  let longUsd = 0;
+  let shortUsd = 0;
+  const positions: ParsedClearinghouseSlice['positions'] = [];
+  for (const item of (raw.assetPositions ?? []) as unknown[]) {
+    if (!isObj(item)) {
+      return { ok: false, accountValueUsd: 0, longUsd: 0, shortUsd: 0, positions: [] };
+    }
+    const pos = isObj(item.position) ? item.position : item;
+    const coin = strOrNull(pos.coin);
+    const szi = parseDecimalNum(pos.szi);
+    if (!coin || szi === null) {
+      return { ok: false, accountValueUsd: 0, longUsd: 0, shortUsd: 0, positions: [] };
+    }
+    if (szi === 0) continue;
+    const posVal = parseDecimalNum(pos.positionValue);
+    const entryPx = parseDecimalNum(pos.entryPx);
+    const notionalUsd = posVal !== null
+      ? Math.abs(posVal)
+      : (entryPx !== null ? Math.abs(szi * entryPx) : null);
+    if (notionalUsd === null || !Number.isFinite(notionalUsd)) {
+      return { ok: false, accountValueUsd: 0, longUsd: 0, shortUsd: 0, positions: [] };
+    }
+    if (szi > 0) longUsd += notionalUsd;
+    else shortUsd += notionalUsd;
+    const impliedPx = Math.abs(szi) > 1e-12 && notionalUsd > 0
+      ? notionalUsd / Math.abs(szi)
+      : (entryPx !== null && entryPx > 0 ? entryPx : null);
+    positions.push({
+      coin,
+      underlying: normalizeHlUnderlying(coin),
+      szi,
+      notionalUsd,
+      impliedPx,
+    });
+  }
+  return { ok: true, accountValueUsd, longUsd, shortUsd, positions };
+}
+
+interface RawSpotBalanceEntry {
+  coin: string;
+  total: number;
+  explicitPx: number | null;
+  explicitUsd: number | null;
+}
+
+function parseHlSpotClearinghouseState(raw: unknown): { ok: boolean; balances: RawSpotBalanceEntry[] } {
+  if (Array.isArray(raw) && raw.length === 0) {
+    return { ok: true, balances: [] };
+  }
+  if (!isObj(raw) || 'error' in raw) {
+    return { ok: false, balances: [] };
+  }
+  if (raw.balances !== undefined && !Array.isArray(raw.balances)) {
+    return { ok: false, balances: [] };
+  }
+  const balances: RawSpotBalanceEntry[] = [];
+  for (const item of (raw.balances ?? []) as unknown[]) {
+    if (!isObj(item)) return { ok: false, balances: [] };
+    const coin = strOrNull(item.coin);
+    const total = parseDecimalNum(item.total);
+    if (!coin || total === null) return { ok: false, balances: [] };
+    if (Math.abs(total) <= 1e-10) continue;
+    balances.push({
+      coin: coin.trim(),
+      total,
+      explicitPx: parseDecimalNum(item.midPx ?? item.markPx ?? item.px),
+      explicitUsd: parseDecimalNum(item.usdValue),
+    });
+  }
+  return { ok: true, balances };
+}
+
+function parseHlOpenOrders(raw: unknown): { ok: boolean; count: number; restingNotionalUsd: number } {
+  if (!Array.isArray(raw)) {
+    return { ok: false, count: 0, restingNotionalUsd: 0 };
+  }
+  let count = 0;
+  let restingNotionalUsd = 0;
+  for (const item of raw) {
+    if (!isObj(item)) return { ok: false, count: 0, restingNotionalUsd: 0 };
+    if (item.reduceOnly === true) continue;
+    const px = parseDecimalNum(item.limitPx ?? item.px);
+    const sz = parseDecimalNum(item.sz ?? item.origSz);
+    if (px === null || sz === null || px < 0 || sz < 0) {
+      return { ok: false, count: 0, restingNotionalUsd: 0 };
+    }
+    if (px > 0 && sz > 0) {
+      count += 1;
+      restingNotionalUsd += px * sz;
+    }
+  }
+  return { ok: true, count, restingNotionalUsd };
+}
+
+function parseSpotPricesFromMetaCtxs(raw: unknown): Map<string, number> {
+  const map = new Map<string, number>();
+  if (!Array.isArray(raw) || raw.length < 2 || !isObj(raw[0]) || !Array.isArray(raw[1])) return map;
+  const meta = raw[0];
+  const ctxs = raw[1];
+  const tokensByIdx = new Map<number, string>();
+  if (Array.isArray(meta.tokens)) {
+    for (const t of meta.tokens) {
+      if (isObj(t) && typeof t.index === 'number' && typeof t.name === 'string') {
+        tokensByIdx.set(t.index, t.name.trim().toUpperCase());
+      }
+    }
+  }
+  if (Array.isArray(meta.universe)) {
+    for (let i = 0; i < meta.universe.length && i < ctxs.length; i++) {
+      const u = meta.universe[i];
+      const ctx = ctxs[i];
+      if (!isObj(u) || !isObj(ctx) || !Array.isArray(u.tokens) || u.tokens.length < 2) continue;
+      if (u.tokens[1] === 0 && typeof u.tokens[0] === 'number') {
+        const name = tokensByIdx.get(u.tokens[0]);
+        const px = parseDecimalNum(ctx.midPx ?? ctx.markPx);
+        if (name && px !== null && px > 0) map.set(name, px);
+      }
+    }
+  }
+  return map;
+}
+
 export interface HyperliquidSyncOptions {
   store: ExternalArbStore;
   address: string;
@@ -205,14 +483,17 @@ export interface HyperliquidSyncOptions {
   now: () => number;
   fetcher: typeof fetch;
   spacingMs?: number;
+  includeCalibration?: boolean;
   signal?: AbortSignal;
 }
 
 export async function syncHyperliquidAddress(opts: HyperliquidSyncOptions): Promise<void> {
   const { store, address, lookbackStartMs, now, fetcher, signal } = opts;
   const pacing = opts.spacingMs ?? SPACING_MS;
-  const wHash = addressHash(address);
-  const accountRef = maskEvmAddress(address);
+  const normalizedAddress = normalizeEvmAddress(address);
+  if (!normalizedAddress) return;
+  const wHash = addressHash(normalizedAddress);
+  const accountRef = maskEvmAddress(normalizedAddress);
 
   const checkpoint = (kind: 'fills' | 'funding', prev: SyncCursorRecord | null, from: number,
     through: number, backfill: boolean, count: number) => {
@@ -479,12 +760,446 @@ export async function syncHyperliquidAddress(opts: HyperliquidSyncOptions): Prom
     await sleep(pacing, signal);
 
     // 4. 官方全账户对账锚点（portfolio）
+    let masterPortfolioRaw: unknown = null;
+    let masterPortfolioFailed = false;
     await runStream(`hl:portfolio:${wHash}`, 'shared', async () => {
-      const raw = await postHl({ type: 'portfolio', user: address }, fetcher, signal);
-      const snap = parseHlPortfolioSnapshot(raw, wHash, accountRef, now());
-      if (snap) store.upsertAccountSnapshots([snap]);
-      return { recordCount: snap ? 1 : 0, nextCursorMs: now(), nextCoveredFromMs: 0, truncated: false };
+      try {
+        const raw = await postHl({ type: 'portfolio', user: normalizedAddress }, fetcher, signal);
+        masterPortfolioRaw = raw;
+        const snap = parseHlPortfolioSnapshot(raw, wHash, accountRef, now());
+        if (snap) store.upsertAccountSnapshots([snap]);
+        return { recordCount: snap ? 1 : 0, nextCursorMs: now(), nextCoveredFromMs: 0, truncated: false };
+      } catch (err) {
+        masterPortfolioFailed = true;
+        throw err;
+      }
     });
+
+    if (signal?.aborted) return;
+
+    const masterMetrics = parseHlPortfolioMetrics(masterPortfolioRaw);
+    // 全树校准按子账户数放大请求权重，同一地址 30 分钟内只尝试一次，不随 10 分钟增量或退避重试放大。
+    const calibrationKey = `hl:calibration:${wHash}`;
+    const prevCalibration = store.getCursor(calibrationKey);
+    const calibrationAt = now();
+    const calibrationFresh = Boolean(prevCalibration && prevCalibration.lastAttemptAt <= calibrationAt
+      && calibrationAt - prevCalibration.lastAttemptAt < HL_CALIBRATION_REFRESH_MS);
+    const shouldCalibrate = opts.includeCalibration === true
+      || (opts.includeCalibration !== false && !calibrationFresh
+        && (masterPortfolioFailed || Boolean(masterMetrics?.hasEntries)));
+
+    if (shouldCalibrate) {
+      const subPacing = pacing;
+      if (pacing > 0) await sleep(subPacing, signal);
+
+      const calibrate = async () => {
+        const calibrationStarted = performance.now();
+        let rateLimitedMidway = false;
+        const reasons: string[] = [];
+        let failedSubaccountCount = 0;
+        let incomplete = false;
+
+        if (masterPortfolioFailed || masterMetrics === null) {
+          incomplete = true;
+          reasons.push('主账户 portfolio 读取失败');
+        }
+
+        // 5a. 拉取 subAccounts 全树（支持 80+ 子账户，超安全上限显式标 incomplete 严守 L093）
+        let subEntries: Array<Record<string, unknown>> = [];
+        let declaredSubaccountCount = 0;
+        try {
+          const subsRaw = await postHl({ type: 'subAccounts', user: normalizedAddress }, fetcher, signal);
+          if (subsRaw === null) {
+            subEntries = [];
+          } else if (Array.isArray(subsRaw)) {
+            declaredSubaccountCount = subsRaw.length;
+            if (subsRaw.length > MAX_HL_SUBACCOUNTS) {
+              incomplete = true;
+              failedSubaccountCount += subsRaw.length - MAX_HL_SUBACCOUNTS;
+              reasons.push(`subAccounts 数量(${subsRaw.length})超出单轮有界上限(${MAX_HL_SUBACCOUNTS})`);
+            }
+            const slice = subsRaw.slice(0, MAX_HL_SUBACCOUNTS);
+            for (const item of slice) {
+              if (!isObj(item) || !normalizeEvmAddress(item.subAccountUser)) {
+                incomplete = true;
+                failedSubaccountCount += 1;
+                reasons.push('subAccounts 含无效或零地址子账户项');
+                continue;
+              }
+              subEntries.push(item);
+            }
+          } else {
+            incomplete = true;
+            reasons.push('subAccounts 返回格式异常');
+          }
+        } catch (err) {
+          if (err instanceof HyperliquidRateLimitError) throw err;
+          incomplete = true;
+          reasons.push(`subAccounts 读取失败(${errorSummary(err)})`);
+        }
+
+        let combinedAllTimeSum = masterMetrics?.allTimePnlUsd ?? 0;
+        let hasAnyAllTime = Boolean(masterMetrics?.hasAllTime && masterMetrics.allTimePnlUsd !== null);
+        let perpAllTimeSum = masterMetrics?.perpAllTimePnlUsd ?? 0;
+        let hasAnyPerpAllTime = Boolean(masterMetrics?.hasPerpAllTime && masterMetrics.perpAllTimePnlUsd !== null);
+        let portfolioEquitySum = masterMetrics?.latestAccountValueUsd ?? 0;
+
+        let mainPerpEquityUsd = 0;
+        let hip3EquityUsd = 0;
+        let liveLongUsd = 0;
+        let liveShortUsd = 0;
+        let openOrderCount = 0;
+        let restingOpenOrdersUsd = 0;
+        let mergedAccountCount = masterPortfolioFailed ? 0 : 1;
+
+        const allSpotBalances: RawSpotBalanceEntry[] = [];
+        const perpImpliedPx = new Map<string, number>();
+        const perpShortByUnderlying = new Map<string, { perpCoin: string; shortUsd: number }>();
+
+        const recordClearinghouse = (parsed: ParsedClearinghouseSlice, isHip3: boolean) => {
+          if (isHip3) hip3EquityUsd += parsed.accountValueUsd;
+          else mainPerpEquityUsd += parsed.accountValueUsd;
+          liveLongUsd += parsed.longUsd;
+          liveShortUsd += parsed.shortUsd;
+          for (const pos of parsed.positions) {
+            if (pos.impliedPx !== null && pos.impliedPx > 0 && !perpImpliedPx.has(pos.underlying)) {
+              perpImpliedPx.set(pos.underlying, pos.impliedPx);
+            }
+            if (pos.szi < 0 && pos.notionalUsd > 0) {
+              const prevShort = perpShortByUnderlying.get(pos.underlying);
+              perpShortByUnderlying.set(pos.underlying, {
+                perpCoin: prevShort?.perpCoin ?? pos.coin,
+                shortUsd: (prevShort?.shortUsd ?? 0) + pos.notionalUsd,
+              });
+            }
+          }
+        };
+
+        // 5b. 主账户：clearinghouseState(主盘 + HIP-3 xyz/io/para) + spotClearinghouseState + openOrders
+        const readAccountState = async (
+          userAddr: string,
+          isMaster: boolean,
+          embedded?: Record<string, unknown>,
+        ): Promise<boolean> => {
+          let acctOk = true;
+
+          if (!isMaster) {
+            if (subPacing > 0) await sleep(subPacing, signal);
+            try {
+              const pRaw = await postHl({ type: 'portfolio', user: userAddr }, fetcher, signal);
+              const pm = parseHlPortfolioMetrics(pRaw);
+              if (!pm) {
+                acctOk = false;
+              } else {
+                if (pm.hasAllTime && pm.allTimePnlUsd !== null) {
+                  combinedAllTimeSum += pm.allTimePnlUsd;
+                  hasAnyAllTime = true;
+                }
+                if (pm.hasPerpAllTime && pm.perpAllTimePnlUsd !== null) {
+                  perpAllTimeSum += pm.perpAllTimePnlUsd;
+                  hasAnyPerpAllTime = true;
+                }
+                if (pm.latestAccountValueUsd !== null) {
+                  portfolioEquitySum += pm.latestAccountValueUsd;
+                }
+              }
+            } catch (err) {
+              if (err instanceof HyperliquidRateLimitError) throw err;
+              acctOk = false;
+            }
+          }
+
+          // 主盘 clearinghouseState（子账户优先复用 subAccounts 内嵌快照以节省配额）
+          if (embedded && isObj(embedded.clearinghouseState)) {
+            const parsed = parseHlClearinghouseState(embedded.clearinghouseState);
+            if (!parsed.ok) acctOk = false;
+            else recordClearinghouse(parsed, false);
+          } else {
+            if (subPacing > 0) await sleep(subPacing, signal);
+            try {
+              const chRaw = await postHl({ type: 'clearinghouseState', user: userAddr }, fetcher, signal);
+              const parsed = parseHlClearinghouseState(chRaw);
+              if (!parsed.ok) acctOk = false;
+              else recordClearinghouse(parsed, false);
+            } catch (err) {
+              if (err instanceof HyperliquidRateLimitError) throw err;
+              acctOk = false;
+            }
+          }
+
+          // HIP-3 Builder Perp DEXes (xyz / io / para)
+          const embeddedHip3 = embedded && isObj(embedded.hip3ClearinghouseStates)
+            ? embedded.hip3ClearinghouseStates
+            : null;
+          for (const dex of HL_HIP3_DEXES) {
+            if (embeddedHip3 && dex in embeddedHip3) {
+              const parsed = parseHlClearinghouseState(embeddedHip3[dex]);
+              if (!parsed.ok) acctOk = false;
+              else recordClearinghouse(parsed, true);
+              continue;
+            }
+            if (subPacing > 0) await sleep(subPacing, signal);
+            try {
+              const dexRaw = await postHl({ type: 'clearinghouseState', user: userAddr, dex }, fetcher, signal);
+              const parsed = parseHlClearinghouseState(dexRaw);
+              if (!parsed.ok) acctOk = false;
+              else recordClearinghouse(parsed, true);
+            } catch (err) {
+              if (err instanceof HyperliquidRateLimitError) throw err;
+              acctOk = false;
+            }
+          }
+
+          // spotClearinghouseState
+          if (embedded && isObj(embedded.spotClearinghouseState)) {
+            const sp = parseHlSpotClearinghouseState(embedded.spotClearinghouseState);
+            if (!sp.ok) acctOk = false;
+            else allSpotBalances.push(...sp.balances);
+          } else {
+            if (subPacing > 0) await sleep(subPacing, signal);
+            try {
+              const spRaw = await postHl({ type: 'spotClearinghouseState', user: userAddr }, fetcher, signal);
+              const sp = parseHlSpotClearinghouseState(spRaw);
+              if (!sp.ok) acctOk = false;
+              else allSpotBalances.push(...sp.balances);
+            } catch (err) {
+              if (err instanceof HyperliquidRateLimitError) throw err;
+              acctOk = false;
+            }
+          }
+
+          // openOrders（实时马丁挂单炸弹扫描）
+          if (embedded && Array.isArray(embedded.openOrders)) {
+            const oo = parseHlOpenOrders(embedded.openOrders);
+            if (!oo.ok) acctOk = false;
+            else {
+              openOrderCount += oo.count;
+              restingOpenOrdersUsd += oo.restingNotionalUsd;
+            }
+          } else {
+            if (subPacing > 0) await sleep(subPacing, signal);
+            try {
+              const ooRaw = await postHl({ type: 'openOrders', user: userAddr }, fetcher, signal);
+              const oo = parseHlOpenOrders(ooRaw);
+              if (!oo.ok) acctOk = false;
+              else {
+                openOrderCount += oo.count;
+                restingOpenOrdersUsd += oo.restingNotionalUsd;
+              }
+            } catch (err) {
+              if (err instanceof HyperliquidRateLimitError) throw err;
+              acctOk = false;
+            }
+          }
+
+          return acctOk;
+        };
+
+        const masterStateOk = await readAccountState(normalizedAddress, true);
+        if (!masterStateOk) {
+          incomplete = true;
+          reasons.push('主账户持仓/现货/挂单子接口读取不完整');
+        }
+
+        for (let i = 0; i < subEntries.length; i++) {
+          const rest = subEntries.length - i;
+          if (signal?.aborted) {
+            failedSubaccountCount += rest;
+            incomplete = true;
+            reasons.push('同步中止，剩余子账户未读取');
+            break;
+          }
+          if (performance.now() - calibrationStarted > HL_CALIBRATION_BUDGET_MS) {
+            failedSubaccountCount += rest;
+            incomplete = true;
+            reasons.push(`单轮校准预算耗尽，剩余 ${rest} 个子账户下轮重读（L093）`);
+            break;
+          }
+          const sub = subEntries[i]!;
+          const subAddr = normalizeEvmAddress(sub.subAccountUser)!;
+          let subOk: boolean;
+          try {
+            subOk = await readAccountState(subAddr, false, sub);
+          } catch (err) {
+            if (!(err instanceof HyperliquidRateLimitError)) throw err;
+            // 限流时不丢弃已读子树，剩余子账户计为失败，写入 incomplete 后再触发冷却。
+            failedSubaccountCount += rest;
+            incomplete = true;
+            rateLimitedMidway = true;
+            reasons.push(`Hyperliquid 限流，剩余 ${rest} 个子账户待冷却后重读（L093）`);
+            break;
+          }
+          if (subOk) {
+            mergedAccountCount += 1;
+          } else {
+            failedSubaccountCount += 1;
+            incomplete = true;
+          }
+        }
+        if (failedSubaccountCount > 0) {
+          reasons.push(`${failedSubaccountCount} 个子账户读取失败或数据残缺`);
+        }
+
+        // 5c. 现货资产折算 USD 与期现对锁（Spot-Perp MTM Illusion）匹配
+        let spotStableUsd = 0;
+        let spotNonStableUsd = 0;
+        const hasNonStableSpot = allSpotBalances.some(b => !HL_STABLE_COINS.has(b.coin.toUpperCase()));
+        let spotPxMap = new Map<string, number>();
+        const allMidsMap = new Map<string, number>();
+
+        if (hasNonStableSpot && rateLimitedMidway) {
+          incomplete = true;
+          reasons.push('限流中未读取现货行情');
+        } else if (hasNonStableSpot) {
+          if (subPacing > 0) await sleep(subPacing, signal);
+          try {
+            const metaRaw = await postHl({ type: 'spotMetaAndAssetCtxs' }, fetcher, signal);
+            spotPxMap = parseSpotPricesFromMetaCtxs(metaRaw);
+          } catch (err) {
+            if (err instanceof HyperliquidRateLimitError) throw err;
+            incomplete = true;
+            reasons.push('spotMetaAndAssetCtxs 现货行情读取失败');
+          }
+          if (subPacing > 0) await sleep(subPacing, signal);
+          try {
+            const midsRaw = await postHl({ type: 'allMids' }, fetcher, signal);
+            if (isObj(midsRaw)) {
+              for (const [k, v] of Object.entries(midsRaw)) {
+                const px = parseDecimalNum(v);
+                if (px !== null && px > 0) allMidsMap.set(k.trim().toUpperCase(), px);
+              }
+            }
+          } catch (err) {
+            if (err instanceof HyperliquidRateLimitError) throw err;
+            incomplete = true;
+            reasons.push('allMids 参考价读取失败');
+          }
+        }
+
+        const spotByUnderlying = new Map<string, { spotCoin: string; qty: number; usd: number }>();
+        for (const b of allSpotBalances) {
+          const upperCoin = b.coin.toUpperCase();
+          if (HL_STABLE_COINS.has(upperCoin)) {
+            spotStableUsd += b.total;
+            continue;
+          }
+          const underlying = normalizeHlUnderlying(upperCoin);
+          const px = b.explicitPx
+            ?? spotPxMap.get(upperCoin)
+            ?? allMidsMap.get(upperCoin)
+            ?? allMidsMap.get(underlying)
+            ?? perpImpliedPx.get(underlying)
+            ?? null;
+          const usdVal = b.explicitUsd ?? (px !== null ? b.total * px : null);
+          if (usdVal === null || !Number.isFinite(usdVal)) {
+            incomplete = true;
+            reasons.push(`现货 ${upperCoin} 缺少可核实美元现价`);
+            continue;
+          }
+          spotNonStableUsd += usdVal;
+          if (b.total > 0 && usdVal > 0) {
+            const prevSpot = spotByUnderlying.get(underlying);
+            spotByUnderlying.set(underlying, {
+              spotCoin: prevSpot?.spotCoin ?? upperCoin,
+              qty: (prevSpot?.qty ?? 0) + b.total,
+              usd: (prevSpot?.usd ?? 0) + usdVal,
+            });
+          }
+        }
+
+        const matchedSpotPerpPairs: SpotPerpMatchedPair[] = [];
+        for (const [underlying, sp] of spotByUnderlying.entries()) {
+          const perp = perpShortByUnderlying.get(underlying);
+          if (!perp || sp.usd < 10 || perp.shortUsd < 10) continue;
+          const hedgeRatio = round4(Math.min(sp.usd, perp.shortUsd) / Math.max(sp.usd, perp.shortUsd));
+          matchedSpotPerpPairs.push({
+            underlying,
+            spotCoin: sp.spotCoin,
+            perpCoin: perp.perpCoin,
+            spotQty: round4(sp.qty),
+            spotUsd: round2(sp.usd),
+            perpShortUsd: round2(perp.shortUsd),
+            hedgeRatio,
+          });
+        }
+        matchedSpotPerpPairs.sort((a, b) => b.spotUsd - a.spotUsd);
+
+        const combinedAllTimePnlUsd = hasAnyAllTime ? round2(combinedAllTimeSum) : null;
+        const perpAllTimePnlUsd = hasAnyPerpAllTime ? round2(perpAllTimeSum) : null;
+        const mtmIllusionDeltaUsd = (perpAllTimePnlUsd !== null && combinedAllTimePnlUsd !== null)
+          ? round2(perpAllTimePnlUsd - combinedAllTimePnlUsd)
+          : null;
+        const spotPerpIllusion = Boolean(
+          matchedSpotPerpPairs.length > 0
+          && mtmIllusionDeltaUsd !== null
+          && Math.abs(mtmIllusionDeltaUsd) >= Math.max(100, 0.05 * Math.abs(combinedAllTimePnlUsd ?? 0)),
+        );
+        const calibratedNetPnlUsd = combinedAllTimePnlUsd;
+
+        const componentEquity = mainPerpEquityUsd + hip3EquityUsd + spotStableUsd + spotNonStableUsd;
+        const rawEquity = Math.abs(componentEquity) > 1e-6 ? componentEquity : portfolioEquitySum;
+        const equityUsd = rawEquity > 0 ? round2(rawEquity) : (incomplete ? null : 0);
+        const liveGrossPositionUsd = round2(liveLongUsd + liveShortUsd);
+        const restingUsdRounded = round2(restingOpenOrdersUsd);
+
+        const restingOrderMultiple = equityUsd !== null && equityUsd > 0
+          ? round4(restingOpenOrdersUsd / equityUsd)
+          : null;
+        const potentialLeverage = equityUsd !== null && equityUsd > 0
+          ? round4((liveGrossPositionUsd + restingOpenOrdersUsd) / equityUsd)
+          : null;
+        const martingaleRisk = classifyHlMartingaleRisk(potentialLeverage, restingUsdRounded, equityUsd);
+        const completeness: CalibrationCompleteness = incomplete ? 'incomplete' : 'complete';
+
+        store.upsertHlCalibration({
+          walletHash: wHash,
+          accountRef,
+          completeness,
+          incompleteReason: reasons.length > 0 ? [...new Set(reasons)].join('；') : null,
+          subaccountCount: declaredSubaccountCount,
+          mergedAccountCount,
+          failedSubaccountCount,
+          combinedAllTimePnlUsd,
+          perpAllTimePnlUsd,
+          calibratedNetPnlUsd,
+          mtmIllusionDeltaUsd,
+          spotPerpIllusion,
+          matchedSpotPerpPairs,
+          equityUsd,
+          spotStableUsd: round2(spotStableUsd),
+          spotNonStableUsd: round2(spotNonStableUsd),
+          mainPerpEquityUsd: round2(mainPerpEquityUsd),
+          hip3EquityUsd: round2(hip3EquityUsd),
+          liveLongUsd: round2(liveLongUsd),
+          liveShortUsd: round2(liveShortUsd),
+          liveGrossPositionUsd,
+          openOrderCount,
+          restingOpenOrdersUsd: restingUsdRounded,
+          restingOrderMultiple,
+          potentialLeverage,
+          martingaleRisk,
+          observedAt: now(),
+        });
+
+        if (rateLimitedMidway) throw new HyperliquidRateLimitError();
+        return {
+          recordCount: mergedAccountCount,
+          nextCursorMs: incomplete ? 0 : now(),
+          nextCoveredFromMs: 0,
+          truncated: incomplete,
+        };
+      };
+
+      await runStream(calibrationKey, 'shared', async () => {
+        try {
+          return await calibrate();
+        } catch (err) {
+          // 本轮未能重算时，旧的完整校准不得继续以 complete 展示。
+          store.markHlCalibrationIncomplete(wHash, `本轮校准未完成（${errorSummary(err)}），以下为上次快照`);
+          throw err;
+        }
+      });
+    }
   } catch (error) {
     if (signal?.aborted || error instanceof HyperliquidRateLimitError) {
       return;

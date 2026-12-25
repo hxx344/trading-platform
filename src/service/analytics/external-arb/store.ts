@@ -13,13 +13,21 @@ import {
   isExternalArbScope,
   maskEvmAddress,
   normalizeEvmAddress,
+  type CalibrationCompleteness,
   type ExternalArbScope,
   type ExternalArbStrategy,
   type FillSourceKind,
+  type HyperliquidWalletCalibrationRow,
+  type LighterWalletCalibrationRow,
+  type MartingaleRiskLevel,
   type OnchainProtocol,
   type OnchainTxRow,
+  type SpotPerpMatchedPair,
   type SyncCursorRecord,
   type SyncStreamStatus,
+  type VariationalFlowDirection,
+  type VariationalPoolFlowRow,
+  type VariationalPoolRecord,
   type VenueAccountSnapshotRow,
   type VenueFillRow,
   type VenueFundingRow,
@@ -255,6 +263,89 @@ export class ExternalArbStore {
       db.exec(`CREATE TABLE IF NOT EXISTS binance_strc_invalidation (
         id INTEGER PRIMARY KEY CHECK(id=1), invalidated_at INTEGER NOT NULL CHECK(invalidated_at>0)
       )`);
+      db.exec(`
+        CREATE TABLE IF NOT EXISTS hl_wallet_calibrations (
+          wallet_hash TEXT PRIMARY KEY,
+          account_ref TEXT NOT NULL,
+          completeness TEXT NOT NULL,
+          incomplete_reason TEXT,
+          subaccount_count INTEGER NOT NULL DEFAULT 0,
+          merged_account_count INTEGER NOT NULL DEFAULT 0,
+          failed_subaccount_count INTEGER NOT NULL DEFAULT 0,
+          combined_all_time_pnl_usd REAL,
+          perp_all_time_pnl_usd REAL,
+          calibrated_net_pnl_usd REAL,
+          mtm_illusion_delta_usd REAL,
+          spot_perp_illusion INTEGER NOT NULL DEFAULT 0,
+          matched_spot_perp_json TEXT NOT NULL DEFAULT '[]',
+          equity_usd REAL,
+          spot_stable_usd REAL NOT NULL DEFAULT 0,
+          spot_non_stable_usd REAL NOT NULL DEFAULT 0,
+          main_perp_equity_usd REAL NOT NULL DEFAULT 0,
+          hip3_equity_usd REAL NOT NULL DEFAULT 0,
+          live_long_usd REAL NOT NULL DEFAULT 0,
+          live_short_usd REAL NOT NULL DEFAULT 0,
+          live_gross_position_usd REAL NOT NULL DEFAULT 0,
+          open_order_count INTEGER NOT NULL DEFAULT 0,
+          resting_open_orders_usd REAL NOT NULL DEFAULT 0,
+          resting_order_multiple REAL,
+          potential_leverage REAL,
+          martingale_risk TEXT NOT NULL DEFAULT 'none',
+          observed_at INTEGER NOT NULL
+        );
+
+        CREATE TABLE IF NOT EXISTS lighter_wallet_calibrations (
+          wallet_hash TEXT PRIMARY KEY,
+          account_ref TEXT NOT NULL,
+          completeness TEXT NOT NULL,
+          incomplete_reason TEXT,
+          main_account_count INTEGER NOT NULL DEFAULT 0,
+          subaccount_count INTEGER NOT NULL DEFAULT 0,
+          public_pool_count INTEGER NOT NULL DEFAULT 0,
+          excluded_zero_address_count INTEGER NOT NULL DEFAULT 0,
+          failed_pnl_account_count INTEGER NOT NULL DEFAULT 0,
+          total_equity_usd REAL,
+          public_pool_tvl_usd REAL NOT NULL DEFAULT 0,
+          live_long_usd REAL NOT NULL DEFAULT 0,
+          live_short_usd REAL NOT NULL DEFAULT 0,
+          live_gross_position_usd REAL NOT NULL DEFAULT 0,
+          main_trade_pnl_usd REAL,
+          subaccount_trade_pnl_usd REAL,
+          merged_trade_pnl_usd REAL,
+          merged_staking_pnl_usd REAL,
+          restored_public_pool_net_pnl_usd REAL,
+          raw_public_pool_end_tvl_usd REAL,
+          subaccount_loss_concealment INTEGER NOT NULL DEFAULT 0,
+          observed_at INTEGER NOT NULL
+        );
+
+        CREATE TABLE IF NOT EXISTS variational_pools (
+          wallet_hash TEXT NOT NULL,
+          pool_address TEXT NOT NULL,
+          trader_ref TEXT NOT NULL,
+          created_block INTEGER NOT NULL DEFAULT 0,
+          created_tx_hash TEXT,
+          flow_cursor_block INTEGER NOT NULL DEFAULT 0,
+          flow_truncated INTEGER NOT NULL DEFAULT 0,
+          completeness TEXT NOT NULL DEFAULT 'complete',
+          incomplete_reason TEXT,
+          observed_at INTEGER NOT NULL,
+          PRIMARY KEY (wallet_hash, pool_address)
+        );
+
+        CREATE TABLE IF NOT EXISTS variational_pool_flows (
+          wallet_hash TEXT NOT NULL,
+          pool_address TEXT NOT NULL,
+          flow_key TEXT NOT NULL,
+          tx_hash TEXT NOT NULL,
+          block_number INTEGER NOT NULL,
+          direction TEXT NOT NULL,
+          counterparty TEXT NOT NULL,
+          amount_usdc REAL NOT NULL DEFAULT 0,
+          amount_raw TEXT NOT NULL DEFAULT '0',
+          PRIMARY KEY (wallet_hash, pool_address, flow_key)
+        );
+      `);
       this.db = db;
     } catch (error) {
       try { db.close(); } catch { /* ignore */ }
@@ -386,21 +477,25 @@ export class ExternalArbStore {
     try {
       this.db.prepare('DELETE FROM watch_addresses WHERE id = ?').run(id);
       if (!activeDiscoveredScopeHashes.evm.has(wHash)) {
-        this.db.prepare("DELETE FROM sync_cursors WHERE wallet_hash = ? AND venue = 'ethereum'").run(wHash);
+        this.db.prepare("DELETE FROM sync_cursors WHERE wallet_hash = ? AND venue IN ('ethereum', 'variational')").run(wHash);
         this.db.prepare('DELETE FROM onchain_txs WHERE wallet_hash = ?').run(wHash);
         this.db.prepare('DELETE FROM wallet_lp_nfts WHERE wallet_hash = ?').run(wHash);
+        this.db.prepare('DELETE FROM variational_pools WHERE wallet_hash = ?').run(wHash);
+        this.db.prepare('DELETE FROM variational_pool_flows WHERE wallet_hash = ?').run(wHash);
       }
       if (!activeDiscoveredScopeHashes.hyperliquid.has(wHash)) {
         this.db.prepare("DELETE FROM sync_cursors WHERE wallet_hash = ? AND venue = 'hyperliquid'").run(wHash);
         this.db.prepare("DELETE FROM venue_fills WHERE wallet_hash = ? AND venue = 'hyperliquid'").run(wHash);
         this.db.prepare("DELETE FROM venue_funding WHERE wallet_hash = ? AND venue = 'hyperliquid'").run(wHash);
         this.db.prepare("DELETE FROM venue_account_snapshots WHERE wallet_hash = ? AND venue = 'hyperliquid'").run(wHash);
+        this.db.prepare('DELETE FROM hl_wallet_calibrations WHERE wallet_hash = ?').run(wHash);
       }
       if (!activeDiscoveredScopeHashes.lighter.has(wHash)) {
         this.db.prepare("DELETE FROM sync_cursors WHERE wallet_hash = ? AND venue IN ('lighter', 'rh-lighter')").run(wHash);
         this.db.prepare("DELETE FROM venue_fills WHERE wallet_hash = ? AND venue = 'rh-lighter'").run(wHash);
         this.db.prepare("DELETE FROM venue_funding WHERE wallet_hash = ? AND venue = 'rh-lighter'").run(wHash);
         this.db.prepare("DELETE FROM venue_account_snapshots WHERE wallet_hash = ? AND venue IN ('lighter', 'rh-lighter')").run(wHash);
+        this.db.prepare('DELETE FROM lighter_wallet_calibrations WHERE wallet_hash = ?').run(wHash);
       }
       this.db.exec('COMMIT');
       return true;
@@ -980,6 +1075,335 @@ export class ExternalArbStore {
         : null,
       txStatus: Number(r.tx_status ?? 1),
       lpPositionKey: r.lp_position_key === null || r.lp_position_key === undefined ? null : String(r.lp_position_key),
+    }));
+  }
+
+  upsertHlCalibration(row: HyperliquidWalletCalibrationRow): void {
+    this.db.prepare(`
+      INSERT INTO hl_wallet_calibrations(
+        wallet_hash, account_ref, completeness, incomplete_reason,
+        subaccount_count, merged_account_count, failed_subaccount_count,
+        combined_all_time_pnl_usd, perp_all_time_pnl_usd, calibrated_net_pnl_usd,
+        mtm_illusion_delta_usd, spot_perp_illusion, matched_spot_perp_json,
+        equity_usd, spot_stable_usd, spot_non_stable_usd, main_perp_equity_usd, hip3_equity_usd,
+        live_long_usd, live_short_usd, live_gross_position_usd,
+        open_order_count, resting_open_orders_usd, resting_order_multiple,
+        potential_leverage, martingale_risk, observed_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      ON CONFLICT(wallet_hash) DO UPDATE SET
+        account_ref = excluded.account_ref,
+        completeness = excluded.completeness,
+        incomplete_reason = excluded.incomplete_reason,
+        subaccount_count = excluded.subaccount_count,
+        merged_account_count = excluded.merged_account_count,
+        failed_subaccount_count = excluded.failed_subaccount_count,
+        combined_all_time_pnl_usd = excluded.combined_all_time_pnl_usd,
+        perp_all_time_pnl_usd = excluded.perp_all_time_pnl_usd,
+        calibrated_net_pnl_usd = excluded.calibrated_net_pnl_usd,
+        mtm_illusion_delta_usd = excluded.mtm_illusion_delta_usd,
+        spot_perp_illusion = excluded.spot_perp_illusion,
+        matched_spot_perp_json = excluded.matched_spot_perp_json,
+        equity_usd = excluded.equity_usd,
+        spot_stable_usd = excluded.spot_stable_usd,
+        spot_non_stable_usd = excluded.spot_non_stable_usd,
+        main_perp_equity_usd = excluded.main_perp_equity_usd,
+        hip3_equity_usd = excluded.hip3_equity_usd,
+        live_long_usd = excluded.live_long_usd,
+        live_short_usd = excluded.live_short_usd,
+        live_gross_position_usd = excluded.live_gross_position_usd,
+        open_order_count = excluded.open_order_count,
+        resting_open_orders_usd = excluded.resting_open_orders_usd,
+        resting_order_multiple = excluded.resting_order_multiple,
+        potential_leverage = excluded.potential_leverage,
+        martingale_risk = excluded.martingale_risk,
+        observed_at = excluded.observed_at
+    `).run(
+      row.walletHash,
+      row.accountRef,
+      row.completeness,
+      row.incompleteReason ? sanitizeNote(row.incompleteReason, 180) : null,
+      row.subaccountCount,
+      row.mergedAccountCount,
+      row.failedSubaccountCount,
+      row.combinedAllTimePnlUsd,
+      row.perpAllTimePnlUsd,
+      row.calibratedNetPnlUsd,
+      row.mtmIllusionDeltaUsd,
+      row.spotPerpIllusion ? 1 : 0,
+      JSON.stringify(row.matchedSpotPerpPairs),
+      row.equityUsd,
+      row.spotStableUsd,
+      row.spotNonStableUsd,
+      row.mainPerpEquityUsd,
+      row.hip3EquityUsd,
+      row.liveLongUsd,
+      row.liveShortUsd,
+      row.liveGrossPositionUsd,
+      row.openOrderCount,
+      row.restingOpenOrdersUsd,
+      row.restingOrderMultiple !== null && Number.isFinite(row.restingOrderMultiple) ? row.restingOrderMultiple : null,
+      row.potentialLeverage !== null && Number.isFinite(row.potentialLeverage) ? row.potentialLeverage : null,
+      row.martingaleRisk,
+      row.observedAt,
+    );
+  }
+
+  listHlCalibrations(): HyperliquidWalletCalibrationRow[] {
+    const rows = this.db.prepare(
+      'SELECT * FROM hl_wallet_calibrations ORDER BY observed_at DESC, wallet_hash ASC',
+    ).all() as Array<Record<string, unknown>>;
+    return rows.map(r => {
+      let matched: SpotPerpMatchedPair[] = [];
+      try {
+        const parsed = JSON.parse(String(r.matched_spot_perp_json ?? '[]'));
+        if (Array.isArray(parsed)) matched = parsed as SpotPerpMatchedPair[];
+      } catch { /* ignore */ }
+      const risk = r.martingale_risk === 'critical' || r.martingale_risk === 'watch'
+        ? r.martingale_risk
+        : ('none' as MartingaleRiskLevel);
+      return {
+        walletHash: String(r.wallet_hash),
+        accountRef: String(r.account_ref),
+        completeness: r.completeness === 'incomplete' ? 'incomplete' : ('complete' as CalibrationCompleteness),
+        incompleteReason: r.incomplete_reason === null || r.incomplete_reason === undefined ? null : String(r.incomplete_reason),
+        subaccountCount: Number(r.subaccount_count ?? 0),
+        mergedAccountCount: Number(r.merged_account_count ?? 0),
+        failedSubaccountCount: Number(r.failed_subaccount_count ?? 0),
+        combinedAllTimePnlUsd: r.combined_all_time_pnl_usd === null ? null : Number(r.combined_all_time_pnl_usd),
+        perpAllTimePnlUsd: r.perp_all_time_pnl_usd === null ? null : Number(r.perp_all_time_pnl_usd),
+        calibratedNetPnlUsd: r.calibrated_net_pnl_usd === null ? null : Number(r.calibrated_net_pnl_usd),
+        mtmIllusionDeltaUsd: r.mtm_illusion_delta_usd === null ? null : Number(r.mtm_illusion_delta_usd),
+        spotPerpIllusion: Number(r.spot_perp_illusion ?? 0) !== 0,
+        matchedSpotPerpPairs: matched,
+        equityUsd: r.equity_usd === null ? null : Number(r.equity_usd),
+        spotStableUsd: Number(r.spot_stable_usd ?? 0),
+        spotNonStableUsd: Number(r.spot_non_stable_usd ?? 0),
+        mainPerpEquityUsd: Number(r.main_perp_equity_usd ?? 0),
+        hip3EquityUsd: Number(r.hip3_equity_usd ?? 0),
+        liveLongUsd: Number(r.live_long_usd ?? 0),
+        liveShortUsd: Number(r.live_short_usd ?? 0),
+        liveGrossPositionUsd: Number(r.live_gross_position_usd ?? 0),
+        openOrderCount: Number(r.open_order_count ?? 0),
+        restingOpenOrdersUsd: Number(r.resting_open_orders_usd ?? 0),
+        restingOrderMultiple: r.resting_order_multiple === null ? null : Number(r.resting_order_multiple),
+        potentialLeverage: r.potential_leverage === null ? null : Number(r.potential_leverage),
+        martingaleRisk: risk,
+        observedAt: Number(r.observed_at),
+      };
+    });
+  }
+
+  upsertLighterCalibration(row: LighterWalletCalibrationRow): void {
+    this.db.prepare(`
+      INSERT INTO lighter_wallet_calibrations(
+        wallet_hash, account_ref, completeness, incomplete_reason,
+        main_account_count, subaccount_count, public_pool_count,
+        excluded_zero_address_count, failed_pnl_account_count,
+        total_equity_usd, public_pool_tvl_usd,
+        live_long_usd, live_short_usd, live_gross_position_usd,
+        main_trade_pnl_usd, subaccount_trade_pnl_usd,
+        merged_trade_pnl_usd, merged_staking_pnl_usd,
+        restored_public_pool_net_pnl_usd, raw_public_pool_end_tvl_usd,
+        subaccount_loss_concealment, observed_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      ON CONFLICT(wallet_hash) DO UPDATE SET
+        account_ref = excluded.account_ref,
+        completeness = excluded.completeness,
+        incomplete_reason = excluded.incomplete_reason,
+        main_account_count = excluded.main_account_count,
+        subaccount_count = excluded.subaccount_count,
+        public_pool_count = excluded.public_pool_count,
+        excluded_zero_address_count = excluded.excluded_zero_address_count,
+        failed_pnl_account_count = excluded.failed_pnl_account_count,
+        total_equity_usd = excluded.total_equity_usd,
+        public_pool_tvl_usd = excluded.public_pool_tvl_usd,
+        live_long_usd = excluded.live_long_usd,
+        live_short_usd = excluded.live_short_usd,
+        live_gross_position_usd = excluded.live_gross_position_usd,
+        main_trade_pnl_usd = excluded.main_trade_pnl_usd,
+        subaccount_trade_pnl_usd = excluded.subaccount_trade_pnl_usd,
+        merged_trade_pnl_usd = excluded.merged_trade_pnl_usd,
+        merged_staking_pnl_usd = excluded.merged_staking_pnl_usd,
+        restored_public_pool_net_pnl_usd = excluded.restored_public_pool_net_pnl_usd,
+        raw_public_pool_end_tvl_usd = excluded.raw_public_pool_end_tvl_usd,
+        subaccount_loss_concealment = excluded.subaccount_loss_concealment,
+        observed_at = excluded.observed_at
+    `).run(
+      row.walletHash,
+      row.accountRef,
+      row.completeness,
+      row.incompleteReason ? sanitizeNote(row.incompleteReason, 180) : null,
+      row.mainAccountCount,
+      row.subaccountCount,
+      row.publicPoolCount,
+      row.excludedZeroAddressCount,
+      row.failedPnlAccountCount,
+      row.totalEquityUsd,
+      row.publicPoolTvlUsd,
+      row.liveLongUsd,
+      row.liveShortUsd,
+      row.liveGrossPositionUsd,
+      row.mainTradePnlUsd,
+      row.subaccountTradePnlUsd,
+      row.mergedTradePnlUsd,
+      row.mergedStakingPnlUsd,
+      row.restoredPublicPoolNetPnlUsd,
+      row.rawPublicPoolEndTvlUsd,
+      row.subaccountLossConcealment ? 1 : 0,
+      row.observedAt,
+    );
+  }
+
+  markHlCalibrationIncomplete(walletHash: string, reason: string): void {
+    this.db.prepare(`UPDATE hl_wallet_calibrations SET completeness = 'incomplete', incomplete_reason = ?
+      WHERE wallet_hash = ? AND completeness = 'complete'`).run(sanitizeNote(reason, 180), walletHash);
+  }
+
+  markLighterCalibrationIncomplete(walletHash: string, reason: string): void {
+    this.db.prepare(`UPDATE lighter_wallet_calibrations SET completeness = 'incomplete', incomplete_reason = ?
+      WHERE wallet_hash = ? AND completeness = 'complete'`).run(sanitizeNote(reason, 180), walletHash);
+  }
+
+  deleteLighterCalibration(walletHash: string): void {
+    this.db.prepare('DELETE FROM lighter_wallet_calibrations WHERE wallet_hash = ?').run(walletHash);
+  }
+
+  listLighterCalibrations(): LighterWalletCalibrationRow[] {
+    const rows = this.db.prepare(
+      'SELECT * FROM lighter_wallet_calibrations ORDER BY observed_at DESC, wallet_hash ASC',
+    ).all() as Array<Record<string, unknown>>;
+    return rows.map(r => ({
+      walletHash: String(r.wallet_hash),
+      accountRef: String(r.account_ref),
+      completeness: r.completeness === 'incomplete' ? 'incomplete' : ('complete' as CalibrationCompleteness),
+      incompleteReason: r.incomplete_reason === null || r.incomplete_reason === undefined ? null : String(r.incomplete_reason),
+      mainAccountCount: Number(r.main_account_count ?? 0),
+      subaccountCount: Number(r.subaccount_count ?? 0),
+      publicPoolCount: Number(r.public_pool_count ?? 0),
+      excludedZeroAddressCount: Number(r.excluded_zero_address_count ?? 0),
+      failedPnlAccountCount: Number(r.failed_pnl_account_count ?? 0),
+      totalEquityUsd: r.total_equity_usd === null ? null : Number(r.total_equity_usd),
+      publicPoolTvlUsd: Number(r.public_pool_tvl_usd ?? 0),
+      liveLongUsd: Number(r.live_long_usd ?? 0),
+      liveShortUsd: Number(r.live_short_usd ?? 0),
+      liveGrossPositionUsd: Number(r.live_gross_position_usd ?? 0),
+      mainTradePnlUsd: r.main_trade_pnl_usd === null ? null : Number(r.main_trade_pnl_usd),
+      subaccountTradePnlUsd: r.subaccount_trade_pnl_usd === null ? null : Number(r.subaccount_trade_pnl_usd),
+      mergedTradePnlUsd: r.merged_trade_pnl_usd === null ? null : Number(r.merged_trade_pnl_usd),
+      mergedStakingPnlUsd: r.merged_staking_pnl_usd === null ? null : Number(r.merged_staking_pnl_usd),
+      restoredPublicPoolNetPnlUsd: r.restored_public_pool_net_pnl_usd === null ? null : Number(r.restored_public_pool_net_pnl_usd),
+      rawPublicPoolEndTvlUsd: r.raw_public_pool_end_tvl_usd === null ? null : Number(r.raw_public_pool_end_tvl_usd),
+      subaccountLossConcealment: Number(r.subaccount_loss_concealment ?? 0) !== 0,
+      observedAt: Number(r.observed_at),
+    }));
+  }
+
+  upsertVariationalPool(row: VariationalPoolRecord): void {
+    const normPool = normalizeEvmAddress(row.poolAddress);
+    if (!normPool) throw new Error('invalid_variational_pool_address');
+    this.db.prepare(`
+      INSERT INTO variational_pools(
+        wallet_hash, pool_address, trader_ref, created_block, created_tx_hash,
+        flow_cursor_block, flow_truncated, completeness, incomplete_reason, observed_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      ON CONFLICT(wallet_hash, pool_address) DO UPDATE SET
+        trader_ref = excluded.trader_ref,
+        created_block = CASE
+          WHEN variational_pools.created_block > 0 AND (excluded.created_block = 0 OR variational_pools.created_block < excluded.created_block)
+            THEN variational_pools.created_block
+          ELSE excluded.created_block
+        END,
+        created_tx_hash = COALESCE(excluded.created_tx_hash, variational_pools.created_tx_hash),
+        flow_cursor_block = MAX(variational_pools.flow_cursor_block, excluded.flow_cursor_block),
+        flow_truncated = excluded.flow_truncated,
+        completeness = excluded.completeness,
+        incomplete_reason = excluded.incomplete_reason,
+        observed_at = excluded.observed_at
+    `).run(
+      row.walletHash,
+      normPool,
+      row.traderRef,
+      row.createdBlock,
+      row.createdTxHash,
+      row.flowCursorBlock,
+      row.flowTruncated ? 1 : 0,
+      row.completeness,
+      row.incompleteReason ? sanitizeNote(row.incompleteReason, 180) : null,
+      row.observedAt,
+    );
+  }
+
+  listVariationalPools(walletHash?: string): VariationalPoolRecord[] {
+    const rows = (walletHash
+      ? this.db.prepare('SELECT * FROM variational_pools WHERE wallet_hash = ? ORDER BY created_block ASC, pool_address ASC').all(walletHash)
+      : this.db.prepare('SELECT * FROM variational_pools ORDER BY created_block ASC, pool_address ASC').all()) as Array<Record<string, unknown>>;
+    return rows.map(r => ({
+      walletHash: String(r.wallet_hash),
+      poolAddress: String(r.pool_address),
+      traderRef: String(r.trader_ref),
+      createdBlock: Number(r.created_block ?? 0),
+      createdTxHash: r.created_tx_hash === null || r.created_tx_hash === undefined ? null : String(r.created_tx_hash),
+      flowCursorBlock: Number(r.flow_cursor_block ?? 0),
+      flowTruncated: Number(r.flow_truncated ?? 0) !== 0,
+      completeness: r.completeness === 'incomplete' ? 'incomplete' : ('complete' as CalibrationCompleteness),
+      incompleteReason: r.incomplete_reason === null || r.incomplete_reason === undefined ? null : String(r.incomplete_reason),
+      observedAt: Number(r.observed_at),
+    }));
+  }
+
+  upsertVariationalPoolFlows(rows: readonly VariationalPoolFlowRow[]): number {
+    if (rows.length === 0) return 0;
+    const stmt = this.db.prepare(`
+      INSERT INTO variational_pool_flows(
+        wallet_hash, pool_address, flow_key, tx_hash, block_number,
+        direction, counterparty, amount_usdc, amount_raw
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+      ON CONFLICT(wallet_hash, pool_address, flow_key) DO UPDATE SET
+        direction = excluded.direction,
+        counterparty = excluded.counterparty,
+        amount_usdc = excluded.amount_usdc,
+        amount_raw = excluded.amount_raw
+    `);
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      for (const r of rows) {
+        const normPool = normalizeEvmAddress(r.poolAddress);
+        const normCounterparty = normalizeEvmAddress(r.counterparty);
+        if (!normPool || !normCounterparty) continue;
+        stmt.run(
+          r.walletHash,
+          normPool,
+          r.flowKey,
+          r.txHash,
+          r.blockNumber,
+          r.direction,
+          normCounterparty,
+          r.amountUsdc,
+          r.amountRaw,
+        );
+      }
+      this.db.exec('COMMIT');
+      return rows.length;
+    } catch (error) {
+      try { this.db.exec('ROLLBACK'); } catch { /* ignore */ }
+      throw error;
+    }
+  }
+
+  queryVariationalPoolFlows(walletHash?: string): VariationalPoolFlowRow[] {
+    const rows = (walletHash
+      ? this.db.prepare('SELECT * FROM variational_pool_flows WHERE wallet_hash = ? ORDER BY block_number ASC, flow_key ASC').all(walletHash)
+      : this.db.prepare('SELECT * FROM variational_pool_flows ORDER BY block_number ASC, flow_key ASC').all()) as Array<Record<string, unknown>>;
+    return rows.map(r => ({
+      walletHash: String(r.wallet_hash),
+      poolAddress: String(r.pool_address),
+      flowKey: String(r.flow_key),
+      txHash: String(r.tx_hash),
+      blockNumber: Number(r.block_number ?? 0),
+      direction: String(r.direction) as VariationalFlowDirection,
+      counterparty: String(r.counterparty),
+      amountUsdc: Number(r.amount_usdc ?? 0),
+      amountRaw: String(r.amount_raw ?? '0'),
     }));
   }
 

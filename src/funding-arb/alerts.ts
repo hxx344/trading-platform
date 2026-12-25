@@ -467,6 +467,8 @@ export interface EvaluatedAlertAction {
   ruleKeys: string[];
   /** 跨库幂等事件键（与 ruleKeys 一一对应）：基于持久代次与期次确定性生成，崩溃重启重试可由 outbox once 去重。 */
   eventKeys: string[];
+  /** 汇总卡跨重启可能与已入队的单卡或其他汇总卡部分重叠。按事件键过滤，再截取展示行。 */
+  renderPending?: (keys: ReadonlySet<string>) => { text: string; card: FeishuCard };
   /** 发送失败时改为写入的状态：保持武装，只推进确认进度，避免重试时确认因断档清零。 */
   retryStates?: StoredAlertRuleState[];
   severity: FundingArbAlertSeverity;
@@ -799,6 +801,9 @@ export function evaluateFundingArbAlerts(input: EvaluateAlertsInput): EvaluateAl
           kind: 'new_stable_opportunity',
           ruleKeys: overflow.map(item => item.ruleKey),
           eventKeys: overflowEventKeys,
+          renderPending: keys => buildOpportunityBatchSummaryCard(
+            overflowRows.filter((_, i) => keys.has(overflowEventKeys[i]!)), config.oppWindow, now,
+          ),
           severity: 'opportunity',
           assetKey: first.assetKey,
           symbol: `${first.symbol} 等 ${overflowRows.length} 组`,

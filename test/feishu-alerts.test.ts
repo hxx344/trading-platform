@@ -274,6 +274,15 @@ test('#234 enqueue 幂等键：同事务写 outbox+once、失败回滚不占键�
       const batchDup = notifier.enqueue('【合并】A+B', { category: 'funding-arb-progress', onceKeys: ['fa:b1', 'fa:b2'] });
       assert.equal(batchDup.deduplicated, true);
       assert.equal(outboxCount(), 2);
+      assert.throws(() => notifier.enqueue('【合并】B+C', {
+        category: 'funding-arb-progress', onceKeys: ['fa:b2', 'fa:b3'],
+        renderPending: keys => {
+          assert.deepEqual([...keys], ['fa:b3']);
+          throw new Error('重组失败');
+        },
+      }), /重组失败/);
+      assert.equal(outboxCount(), 2);
+      assert.equal(onceKeys().includes('fa:b3'), false);
       const batchWithNew = notifier.enqueue('【合并】B+C', { category: 'funding-arb-progress', onceKeys: ['fa:b2', 'fa:b3'] });
       assert.equal(batchWithNew.accepted, true);
       assert.equal(typeof batchWithNew.outboxId, 'number');

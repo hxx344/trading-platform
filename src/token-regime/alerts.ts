@@ -12,7 +12,7 @@ import {
   type FeishuCard,
   type FeishuCardTemplate,
 } from '../service/feishu-card.ts';
-import { shortHex } from './contracts.ts';
+import { sanitizeTokenRegimeError, shortHex } from './contracts.ts';
 import {
   compareSameVenueOi,
   REGIME_PHASE_META,
@@ -101,6 +101,8 @@ export interface TokenRegimeAlertPersistence {
   appendAlertHistory(entry: Omit<TokenRegimeAlertHistoryRow, 'id'>, keepLimit: number): TokenRegimeAlertHistoryRow | null;
   listAlertHistory(limit: number): TokenRegimeAlertHistoryRow[];
   countAlertsSince(sinceMs: number): number;
+  pendingRegimeSwitches(tokenId: string): PendingRegimeSwitch[];
+  commitRegimeSwitchAlert(eventKey: string, entry?: TokenRegimeAlertHistoryRow, state?: TokenRegimeAlertRuleState): boolean;
 }
 
 export const TOKEN_REGIME_ALERT_HISTORY_MAX = 200;
@@ -288,10 +290,16 @@ export interface TokenRegimeAlertEvalInput {
   }>;
 }
 
+export type PendingRegimeSwitch = NonNullable<TokenRegimeAlertEvalInput['regimeSwitch']> & {
+  eventKey: string;
+  switchedAt: number;
+  price: number | null;
+};
+
 export interface TokenRegimeAlertEngineOptions {
   store: TokenRegimeAlertPersistence;
   robotName?: string | null;
-  notify?: (text: string, card?: FeishuCard) => boolean;
+  notify?: (text: string, card?: FeishuCard, eventKeys?: readonly string[]) => boolean;
   sendTest?: (text: string, card?: FeishuCard) => Promise<void>;
   now?: () => number;
   log?: (line: string) => void;
@@ -375,39 +383,22 @@ export function createTokenRegimeAlertEngine(options: TokenRegimeAlertEngineOpti
     plainText: string,
     card: FeishuCard,
     at: number,
+    switchKey?: string,
   ): TokenRegimeAlertHistoryRow {
     let delivered: TokenRegimeAlertDelivered = 'no_robot';
     if (robotAvailable && notify) {
       try {
-        const queued = notify(plainText, card);
+        const queued = notify(plainText, card, switchKey ? [switchKey] : undefined);
         delivered = queued ? 'sent' : 'failed';
       } catch (error) {
         delivered = 'failed';
-        log?.(`token-regime: 告警入队失败（${symbol}/${kind}）：${error instanceof Error ? error.message : String(error)}`);
+        log?.(`token-regime: 告警入队失败（${symbol}/${kind}）：${sanitizeTokenRegimeError(error)}`);
       }
     }
-    const stored = store.appendAlertHistory(
-      {
-        at,
-        tokenId,
-        symbol,
-        kind,
-        severity,
-        message: truncateUtf8(`${title} — ${plainText}`, 600),
-        delivered,
-      },
-      TOKEN_REGIME_ALERT_HISTORY_MAX,
-    );
-    return stored ?? {
-      id: 0,
-      at,
-      tokenId,
-      symbol,
-      kind,
-      severity,
-      message: truncateUtf8(`${title} — ${plainText}`, 600),
-      delivered,
-    };
+    const entry = { at, tokenId, symbol, kind, severity, message: truncateUtf8(`${title} — ${plainText}`, 600), delivered };
+    // 有持久事件键的阶段切换由 commitRegimeSwitchAlert 同时确认历史、冷却及待交付标记。
+    const stored = switchKey ? null : store.appendAlertHistory(entry, TOKEN_REGIME_ALERT_HISTORY_MAX);
+    return stored ?? { id: 0, ...entry };
   }
 
   function checkCooldown(states: Map<string, TokenRegimeAlertRuleState>, ruleKey: string, cooldownMs: number, at: number): boolean {
@@ -503,43 +494,53 @@ export function createTokenRegimeAlertEngine(options: TokenRegimeAlertEngineOpti
       const states = store.getAlertStates();
       const emitted: TokenRegimeAlertHistoryRow[] = [];
 
-      // 1. 阶段切换告警
-      if (
-        config.regimeSwitchEnabled
-        && input.regimeSwitch
-        && config.watchRegimes.includes(input.regimeSwitch.to)
-      ) {
-        const ruleKey = `regime_switch:${input.tokenId}:${input.regimeSwitch.to}`;
-        if (checkCooldown(states, ruleKey, cooldownMs, at)) {
-          const fromMeta = REGIME_PHASE_META[input.regimeSwitch.from];
-          const toMeta = REGIME_PHASE_META[input.regimeSwitch.to];
-          const { template, severity } = templateForRegimeSwitch(input.regimeSwitch.to);
+      // 1. 按切换顺序交接。生产 feed 从库中重放，直接评估仍可提供单次切换。
+      if (config.regimeSwitchEnabled && (robotAvailable || input.regimeSwitch)) {
+        // 切换时有机器人、恢复时暂时不可用的事件仍需补交，不能按新产生的 no_robot 事件消费。
+        const events = input.regimeSwitch
+          ? [{ ...input.regimeSwitch, switchedAt: at, price: input.price, eventKey: undefined }]
+          : store.pendingRegimeSwitches(input.tokenId);
+        for (const event of events) {
+          const ruleKey = `regime_switch:${input.tokenId}:${event.to}`;
+          if (!config.watchRegimes.includes(event.to) || !checkCooldown(states, ruleKey, cooldownMs, event.switchedAt)) {
+            if (event.eventKey && !store.commitRegimeSwitchAlert(event.eventKey)) break;
+            continue;
+          }
+          const fromMeta = REGIME_PHASE_META[event.from];
+          const toMeta = REGIME_PHASE_META[event.to];
+          const { template, severity } = templateForRegimeSwitch(event.to);
           const title = `[${input.symbol}] 阶段切换：${fromMeta.shortLabel} → ${toMeta.label}`;
-          const topEvidences = input.regimeSwitch.evidences.slice(0, 3).map(e => `• ${e.summary}`);
-          const plain = `${fromMeta.label} → ${toMeta.label}（前阶段驻留 ${fmtDuration(input.regimeSwitch.prevDurationMs)}）。${topEvidences.join(' ')}`;
+          const topEvidences = event.evidences.slice(0, 3).map(e => `• ${e.summary}`);
+          const plain = `${fromMeta.label} → ${toMeta.label}（前阶段驻留 ${fmtDuration(event.prevDurationMs)}）。${topEvidences.join(' ')}`;
           const card = buildFeishuCard({
             template,
             title,
-            subtitle: `${formatFeishuStamp(at)} · 币种阶段研判`,
+            subtitle: `${formatFeishuStamp(event.switchedAt)} · 币种阶段研判`,
             summary: plain,
             elements: [
               cardColumns([
                 cardMetric('阶段变化', `${fromMeta.shortLabel} → ${toMeta.label}`, {
                   color: template === 'red' ? 'red' : template === 'turquoise' ? 'blue' : 'orange',
                 }),
-                cardMetric('前阶段驻留', fmtDuration(input.regimeSwitch.prevDurationMs), {
-                  sub: input.price !== null ? `现价 $${input.price.toPrecision(5)}` : undefined,
+                cardMetric('前阶段驻留', fmtDuration(event.prevDurationMs), {
+                  sub: event.price !== null ? `切换价 $${event.price.toPrecision(5)}` : undefined,
                 }),
               ]),
               cardDivider(),
               ...topEvidences.map(line => cardText(line, 'normal', 'default')),
             ],
           });
-          const row = deliver(input.tokenId, input.symbol, 'regime_switch', severity, title, plain, card, at);
-          emitted.push(row);
-          if (row.delivered !== 'failed') {
-            markTriggered(states, ruleKey, at, input.regimeSwitch.to);
+          const row = deliver(input.tokenId, input.symbol, 'regime_switch', severity, title, plain, card, at, event.eventKey);
+          const next = row.delivered === 'failed' ? undefined
+            : { ruleKey, lastTriggeredAt: event.switchedAt, updatedAt: at, meta: event.to };
+          if (event.eventKey) {
+            if (!store.commitRegimeSwitchAlert(event.eventKey, row, next)) break;
+            if (next) states.set(ruleKey, next);
+          } else if (next && (robotAvailable || !store.pendingRegimeSwitches(input.tokenId).length)) {
+            markTriggered(states, ruleKey, event.switchedAt, event.to);
           }
+          emitted.push(row);
+          if (!next) break;
         }
       }
 

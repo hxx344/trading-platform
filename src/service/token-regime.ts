@@ -12,7 +12,7 @@ export type TokenRegimeServiceOptions = Omit<TokenRegimeFeedOptions, 'dir' | 'lo
 export interface TokenRegimeServiceHooks {
   log: (line: string) => void;
   monitorRobotName?: string | null;
-  monitorNotify?: (text: string, card?: FeishuCard) => boolean;
+  monitorNotify?: TokenRegimeFeedOptions['alertNotify'];
   monitorSendTest?: (text: string, card?: FeishuCard) => Promise<void>;
 }
 

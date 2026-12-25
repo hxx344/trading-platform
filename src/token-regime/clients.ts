@@ -77,6 +77,14 @@ interface BinanceOpenInterest {
 /** 生产客户端返回带来源时间的单币 OI，数字值仅兼容既有离线替身。 */
 export type BinanceOiBatch = ReadonlyMap<string, BinanceOpenInterest | number>;
 
+export interface VenueHistoryRequest {
+  /** 常规 K 线与 OI 根数。修补时仅将 OI 请求扩至 100 根。 */
+  limit: number;
+  gaps?: readonly PerpBarSample[];
+  /** 未到 4h 采样时点的补拉只请求历史 OI。 */
+  oiOnly?: boolean;
+}
+
 export interface VenuePerpHistoryResult {
   exchange: string;
   ok: boolean;
@@ -175,6 +183,7 @@ export interface TokenRegimeClients {
     interval: PerpHistoryInterval,
     limit: number,
     signal?: AbortSignal,
+    plan?: ReadonlyMap<string, VenueHistoryRequest>,
   ): Promise<VenuePerpHistoryResult[]>;
   scanErc20Transfers(params: {
     chainId: TokenRegimeChainId;
@@ -199,6 +208,7 @@ export interface TokenRegimeClients {
   fetchLlamaValuation(slug: string | null, chainHint?: { chainId: TokenRegimeChainId; tokenAddress: string } | null, signal?: AbortSignal): Promise<LlamaValuationResult>;
   searchCandidates(query: string, signal?: AbortSignal): Promise<SearchCandidateResult>;
   getCooldownSnapshot(): Record<string, number>;
+  restoreVenueCooldowns?(untilByVenue: Record<string, number>): void;
   close(): Promise<void>;
 }
 
@@ -317,7 +327,7 @@ export function createTokenRegimeClients(options: TokenRegimeClientOptions = {})
   }
 
   function setCooldown(key: string, ms: number): number {
-    const until = now() + ms;
+    const until = Math.max(cooldowns.get(key) ?? 0, now() + ms);
     cooldowns.set(key, until);
     return until;
   }
@@ -740,27 +750,52 @@ export function createTokenRegimeClients(options: TokenRegimeClientOptions = {})
     interval: PerpHistoryInterval,
     limit: number,
     signal?: AbortSignal,
+    plan?: ReadonlyMap<string, VenueHistoryRequest>,
   ): Promise<VenuePerpHistoryResult[]> {
     const cleanSym = symbol.trim().toUpperCase();
-    const safeLimit = Math.max(10, Math.min(200, limit));
     const step = intervalMs(interval);
     const results: VenuePerpHistoryResult[] = [];
+    const candleLimit = (ex: string) => Math.max(10, Math.min(200, plan?.get(ex)?.limit ?? limit));
+    const oiParams = (ex: string) => {
+      const gaps = plan?.get(ex)?.gaps;
+      const count = gaps?.length ? 100 : Math.min(ex === 'okx' ? 100 : 200, candleLimit(ex));
+      const end = gaps?.length ? gaps[0]!.bucketTs + count * step - 1 : null;
+      // 只用原有的一次 OI 请求。跨桶后把末端锚回旧缺口，防止最早的样本滚出最近 100 根。
+      return `limit=${count}` + (end !== null && end < now() ? `&${ex === 'okx' ? 'end' : 'endTime'}=${end}` : '');
+    };
+    const mergeGaps = (ex: string, bars: PerpBarSample[], read: (ts: number) =>
+      { oiCoin: number | null; oiUsd: number | null } | undefined) => {
+      const gaps = plan?.get(ex)?.gaps;
+      if (!gaps?.length) return;
+      const returned = new Set(bars.map(b => b.bucketTs));
+      for (const gap of gaps) {
+        if (returned.has(gap.bucketTs)) continue;
+        const oi = read(gap.bucketTs);
+        if (oi?.oiCoin == null || oi.oiCoin < 0) continue;
+        const oiUsd = oi.oiUsd ?? (gap.closePrice !== null ? gap.closePrice * oi.oiCoin : null);
+        bars.push({ ...gap, oiCoin: oi.oiCoin, oiUsd });
+      }
+      bars.sort((a, b) => a.bucketTs - b.bucketTs);
+    };
 
     // 1. Binance
-    if (isCooling('venue:binance')) {
+    const bnOnlyOi = plan?.get('binance')?.oiOnly;
+    if (plan && !plan.has('binance')) {
+      // 本轮没有该所的采样或回补任务。
+    } else if (isCooling('venue:binance')) {
       results.push({ exchange: 'binance', ok: false, notListed: false, bars: [], latestOiCoin: null, latestFunding8h: null, error: 'Binance 冷却中' });
     } else {
       try {
         const bnSym = `${cleanSym}USDT`;
         const [klines, oiHistRes, liveOiRes, funding] = await Promise.all([
-          fetchJson<unknown[]>(
-            `https://fapi.binance.com/fapi/v1/klines?symbol=${encodeURIComponent(bnSym)}&interval=${binanceInterval(interval)}&limit=${safeLimit}`,
+          bnOnlyOi ? [] : fetchJson<unknown[]>(
+            `https://fapi.binance.com/fapi/v1/klines?symbol=${encodeURIComponent(bnSym)}&interval=${binanceInterval(interval)}&limit=${candleLimit('binance')}`,
             {},
             DEFAULT_TIMEOUT_MS,
             signal,
           ),
           fetchJson<Array<{ timestamp?: number; sumOpenInterest?: string; sumOpenInterestValue?: string }>>(
-            `https://fapi.binance.com/futures/data/openInterestHist?symbol=${encodeURIComponent(bnSym)}&period=${binanceInterval(interval)}&limit=${safeLimit}`,
+            `https://fapi.binance.com/futures/data/openInterestHist?symbol=${encodeURIComponent(bnSym)}&period=${binanceInterval(interval)}&${oiParams('binance')}`,
             {},
             DEFAULT_TIMEOUT_MS,
             signal,
@@ -768,11 +803,11 @@ export function createTokenRegimeClients(options: TokenRegimeClientOptions = {})
             data => ({ ok: true as const, data }),
             err => ({ ok: false as const, err }),
           ),
-          fetchBinanceOpenInterest(bnSym, signal).then(
+          bnOnlyOi ? { ok: true as const, data: null } : fetchBinanceOpenInterest(bnSym, signal).then(
             data => ({ ok: true as const, data }),
             err => ({ ok: false as const, err }),
           ),
-          (signal && fundingByPoll.get(signal)) ?? fetchBinanceFunding(signal, bnSym),
+          bnOnlyOi ? null : (signal && fundingByPoll.get(signal)) ?? fetchBinanceFunding(signal, bnSym),
         ]);
         for (const sub of [oiHistRes, liveOiRes]) {
           if (!sub.ok && sub.err instanceof HttpStatusError && (sub.err.status === 429 || sub.err.status === 418 || sub.err.status === 451)) {
@@ -809,12 +844,13 @@ export function createTokenRegimeClients(options: TokenRegimeClientOptions = {})
             volumeUsd: volUsd,
           });
         }
+        mergeGaps('binance', bars, ts => oiByBucket.get(ts));
         const asOf = now();
         const activeBucket = Math.floor(asOf / step) * step;
         const currentOi = liveOi && isFreshPerpTime(liveOi.observedAt, asOf)
           && Math.floor(liveOi.observedAt / step) * step === activeBucket ? liveOi.oiCoin : null;
         const latestOiCoin = currentOi ?? (bars.at(-1)?.bucketTs === activeBucket ? bars.at(-1)?.oiCoin ?? null : null);
-        const current = funding.get(bnSym);
+        const current = funding?.get(bnSym);
         const latestFunding8h = current && isFreshPerpTime(current.fundingAt, now()) ? current.fundingRate8h : null;
         if (bars.length > 0) {
           const lastBar = bars[bars.length - 1]!;
@@ -828,7 +864,7 @@ export function createTokenRegimeClients(options: TokenRegimeClientOptions = {})
         results.push({
           exchange: 'binance',
           ok: bars.length > 0,
-          notListed: bars.length === 0,
+          notListed: !bnOnlyOi && bars.length === 0,
           bars,
           latestOiCoin,
           latestFunding8h,
@@ -843,21 +879,24 @@ export function createTokenRegimeClients(options: TokenRegimeClientOptions = {})
     }
 
     // 2. OKX（单页上限 100 条，oiCcy 为按币计）
-    if (isCooling('venue:okx')) {
+    const okxOnlyOi = plan?.get('okx')?.oiOnly;
+    if (plan && !plan.has('okx')) {
+      // 本轮没有该所的采样或回补任务。
+    } else if (isCooling('venue:okx')) {
       results.push({ exchange: 'okx', ok: false, notListed: false, bars: [], latestOiCoin: null, latestFunding8h: null, error: 'OKX 冷却中' });
     } else {
       try {
         const instId = `${cleanSym}-USDT-SWAP`;
-        const okxLim = Math.min(100, safeLimit);
+        const okxLim = Math.min(100, candleLimit('okx'));
         const [candlesResp, oiRespRes] = await Promise.all([
-          fetchJson<{ code?: string; msg?: string; data?: string[][] }>(
+          okxOnlyOi ? null : fetchJson<{ code?: string; msg?: string; data?: string[][] }>(
             `https://www.okx.com/api/v5/market/candles?instId=${encodeURIComponent(instId)}&bar=${okxBar(interval)}&limit=${okxLim}`,
             {},
             DEFAULT_TIMEOUT_MS,
             signal,
           ),
           fetchJson<{ code?: string; msg?: string; data?: string[][] }>(
-            `https://www.okx.com/api/v5/rubik/stat/contracts/open-interest-history?instId=${encodeURIComponent(instId)}&period=${okxBar(interval)}&limit=${okxLim}`,
+            `https://www.okx.com/api/v5/rubik/stat/contracts/open-interest-history?instId=${encodeURIComponent(instId)}&period=${okxBar(interval)}&${oiParams('okx')}`,
             {},
             DEFAULT_TIMEOUT_MS,
             signal,
@@ -909,11 +948,12 @@ export function createTokenRegimeClients(options: TokenRegimeClientOptions = {})
               volumeUsd: toNum(row[7]),
             });
           }
+          mergeGaps('okx', bars, ts => oiByBucket.get(ts));
           bars.sort((a, b) => a.bucketTs - b.bucketTs);
           results.push({
             exchange: 'okx',
             ok: bars.length > 0,
-            notListed: bars.length === 0,
+            notListed: !okxOnlyOi && bars.length === 0,
             bars,
             latestOiCoin: bars.at(-1)?.oiCoin ?? null,
             latestFunding8h: null,
@@ -929,20 +969,23 @@ export function createTokenRegimeClients(options: TokenRegimeClientOptions = {})
     }
 
     // 3. Bybit（双边 OI 折半为单边口径）
-    if (isCooling('venue:bybit')) {
+    const bbOnlyOi = plan?.get('bybit')?.oiOnly;
+    if (plan && !plan.has('bybit')) {
+      // 本轮没有该所的采样或回补任务。
+    } else if (isCooling('venue:bybit')) {
       results.push({ exchange: 'bybit', ok: false, notListed: false, bars: [], latestOiCoin: null, latestFunding8h: null, error: 'Bybit 冷却中' });
     } else {
       try {
         const bbSym = `${cleanSym}USDT`;
         const [klineResp, oiRespRes] = await Promise.all([
-          fetchJson<{ retCode?: number; retMsg?: string; result?: { list?: string[][] } }>(
-            `https://api.bybit.com/v5/market/kline?category=linear&symbol=${encodeURIComponent(bbSym)}&interval=${bybitInterval(interval)}&limit=${safeLimit}`,
+          bbOnlyOi ? null : fetchJson<{ retCode?: number; retMsg?: string; result?: { list?: string[][] } }>(
+            `https://api.bybit.com/v5/market/kline?category=linear&symbol=${encodeURIComponent(bbSym)}&interval=${bybitInterval(interval)}&limit=${candleLimit('bybit')}`,
             {},
             DEFAULT_TIMEOUT_MS,
             signal,
           ),
           fetchJson<{ retCode?: number; retMsg?: string; result?: { list?: Array<{ singleOpenInterest?: string; openInterest?: string; timestamp?: string }> } }>(
-            `https://api.bybit.com/v5/market/open-interest?category=linear&symbol=${encodeURIComponent(bbSym)}&intervalTime=${bybitOiInterval(interval)}&limit=${safeLimit}`,
+            `https://api.bybit.com/v5/market/open-interest?category=linear&symbol=${encodeURIComponent(bbSym)}&intervalTime=${bybitOiInterval(interval)}&${oiParams('bybit')}`,
             {},
             DEFAULT_TIMEOUT_MS,
             signal,
@@ -995,11 +1038,12 @@ export function createTokenRegimeClients(options: TokenRegimeClientOptions = {})
               volumeUsd: toNum(row[6]),
             });
           }
+          mergeGaps('bybit', bars, ts => ({ oiCoin: oiByBucket.get(ts) ?? null, oiUsd: null }));
           bars.sort((a, b) => a.bucketTs - b.bucketTs);
           results.push({
             exchange: 'bybit',
             ok: bars.length > 0,
-            notListed: bars.length === 0,
+            notListed: !bbOnlyOi && bars.length === 0,
             bars,
             latestOiCoin: bars.at(-1)?.oiCoin ?? null,
             latestFunding8h: null,
@@ -1579,6 +1623,12 @@ export function createTokenRegimeClients(options: TokenRegimeClientOptions = {})
     fetchDexScreenerBatch,
     fetchLlamaValuation,
     searchCandidates,
+    restoreVenueCooldowns(untilByVenue) {
+      for (const ex of ['binance', 'okx', 'bybit']) {
+        const until = untilByVenue[ex];
+        if (until > now()) cooldowns.set(`venue:${ex}`, Math.max(until, cooldowns.get(`venue:${ex}`) ?? 0));
+      }
+    },
     getCooldownSnapshot() {
       const t = now();
       const out: Record<string, number> = {};

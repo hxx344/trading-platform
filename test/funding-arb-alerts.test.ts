@@ -1243,7 +1243,7 @@ test('#234 双离线 SQLite 故障注入：入队失败可补交接，入队后�
 
   let clock = Date.UTC(2026, 11, 15, 12, 0, 0);
   const b0 = fundingArbBucketFloor(clock);
-  const symbols = ['CAP', 'A1', 'A2', 'A3', 'A4', 'A5'];
+  const symbols = ['CAP', 'A0', 'A1', 'A2', 'A3', 'A4', 'A5', 'A6', 'A7'];
   const seed = openFundingArbStore({ dir, now: () => clock, asyncHydrate: false, log: () => {} });
   for (let i = 96; i >= 0; i--) {
     const samples = symbols.flatMap(sym => [
@@ -1297,7 +1297,8 @@ test('#234 双离线 SQLite 故障注入：入队失败可补交接，入队后�
       perpetual: () => ({ running: () => true, liveQuotes: makeQuotes }),
       alertRobotName: withRobot ? '行情告警机器人' : null,
       alertNotify: withRobot
-        ? (text, card, eventKeys) => notifier.enqueue(text, { card, category: fundingArbCategory(text), onceKeys: eventKeys }).accepted
+        ? (text, card, eventKeys, renderPending) =>
+          notifier.enqueue(text, { card, category: fundingArbCategory(text), onceKeys: eventKeys, renderPending }).accepted
         : undefined,
       log: () => {},
     });
@@ -1372,15 +1373,8 @@ test('#234 双离线 SQLite 故障注入：入队失败可补交接，入队后�
   assert.equal(countOutbox(), 3, '真实恢复后的新期次（ep1）正常生成新 outbox 行');
   assert.deepEqual(readArbState('opp:crypto:A1:bybit:binance'), { armed: 0, episode: 2 });
 
-  // 3) 批量溢出合并摘要卡崩溃 + 重排：A2..A5 + CAP 重置武装，4 组（2 单卡 + 1 汇总卡）共 3 条 outbox，确认写失败 -> 重启后少 1 组重排，0 重复入队
+  // 3) #234：持续拒绝确认，重启时新增低排名/高排名候选，已见事件在单卡、汇总卡间移动。
   stack.close();
-  {
-    const db = new DatabaseSync(arbDbFile);
-    db.exec("DELETE FROM alert_state WHERE rule_key LIKE 'opp:crypto:A%';");
-    db.close();
-  }
-  activeSymbols = ['A1', 'A2', 'A3', 'A4', 'A5'];
-  // 清掉 A1 刚才已用过的 ep0/ep1? 改为仅测全新 A2..A5 + CAP 没触发? A2..A5 共 4 组 (> MAX_OPP_CARDS_PER_CYCLE=3)！
   activeSymbols = ['A2', 'A3', 'A4', 'A5'];
   const outboxBeforeBurst = countOutbox();
   stack = bootStack(true);
@@ -1393,6 +1387,29 @@ test('#234 双离线 SQLite 故障注入：入队失败可补交接，入队后�
   await stack.feed.sampleOnce();
   assert.equal(countOutbox(), outboxBeforeBurst + MAX_OPP_CARDS_PER_CYCLE, '4 组产生 2 单卡 + 1 汇总卡');
   stack.close();
+  for (const syms of [['A6', 'A5', 'A4', 'A3', 'A2'], ['A3', 'A0', 'A5', 'A4', 'A7', 'A2', 'A6']]) {
+    activeSymbols = syms;
+    clock += 60_000;
+    stack = bootStack(true);
+    await stack.feed.sampleOnce();
+    stack.close();
+    assert.equal(readArbState('opp:crypto:A6:bybit:binance'), undefined);
+  }
+  const burst = new DatabaseSync(outboxFile);
+  try {
+    const rows = burst.prepare('SELECT text, card_json FROM outbox ORDER BY id').all()
+      .slice(outboxBeforeBurst) as { text: string; card_json: string }[];
+    assert.equal(rows.length, 6, '初始三张，追加 A6，再追加 A0 与 A7');
+    for (const column of ['text', 'card_json'] as const) {
+      for (const symbol of ['A0', 'A2', 'A3', 'A4', 'A5', 'A6', 'A7']) {
+        assert.equal(rows.filter(r => r[column].includes(symbol)).length, 1, `${column} 仅一张卡包含 ${symbol}`);
+      }
+      assert.match(rows[3]![column], /另发现 1 组/);
+      assert.match(rows[3]![column], /A6/);
+      assert.match(rows[5]![column], /另发现 1 组/);
+      assert.match(rows[5]![column], /A7/);
+    }
+  } finally { burst.close(); }
   {
     const db = new DatabaseSync(arbDbFile);
     db.exec('DROP TRIGGER inj_fail_burst;');
@@ -1403,7 +1420,7 @@ test('#234 双离线 SQLite 故障注入：入队失败可补交接，入队后�
   clock += 60_000;
   stack = bootStack(true);
   await stack.feed.sampleOnce();
-  assert.equal(countOutbox(), outboxBeforeBurst + MAX_OPP_CARDS_PER_CYCLE, '崩溃后溢出卡重排仍全量去重，0 重复入队');
+  assert.equal(countOutbox(), outboxBeforeBurst + 6, '崩溃后溢出卡重排仍全量去重，0 重复入队');
   assert.deepEqual(readArbState('opp:crypto:A4:bybit:binance'), { armed: 0, episode: 1 });
 
   // 4) 3 分钟自选确认 + 入队后确认写失败重启不重复

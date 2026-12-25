@@ -12,6 +12,7 @@ import type { PerpetualQuote } from '../vendor/perpetual-stream.mjs';
 import { annualizedFundingPct, isFreshPerpTime, normalizeFunding } from './perp.ts';
 import {
   createTokenRegimeAlertEngine,
+  type TokenRegimeAlertEvalInput,
   type TokenRegimeAlertsView,
 } from './alerts.ts';
 import {
@@ -21,6 +22,8 @@ import {
   type BulkMarketVenueRow,
   type DexTokenBatchResult,
   type TokenRegimeClients,
+  type VenueHistoryRequest,
+  type VenuePerpHistoryResult,
 } from './clients.ts';
 import {
   isSupportedChainId,
@@ -93,7 +96,7 @@ export interface TokenRegimeFeedOptions {
   store?: TokenRegimeStore;
   perpetualQuotes?: () => readonly PerpetualQuote[];
   alertRobotName?: string | null;
-  alertNotify?: (text: string, card?: FeishuCard) => boolean;
+  alertNotify?: (text: string, card?: FeishuCard, eventKeys?: readonly string[]) => boolean;
   alertSendTest?: (text: string, card?: FeishuCard) => Promise<void>;
   now?: () => number;
   log?: (line: string) => void;
@@ -147,11 +150,9 @@ interface TokenRuntimeState {
   lastValuationAt: number;
   valuationSlug: string | null;
   valuationError: string | null;
-  lastPerpSyncAt: number;
   lastPerp4hSyncAt: number;
-  /** 记录已尝试首轮 100 根回补的交易所，防止未上线该币的交易所长期为 null 导致绕过节流反复拉 100 根。 */
-  backfill1hAttemptedVenues: Set<string>;
-  backfill4hAttemptedVenues: Set<string>;
+  /** 交易所明确确认无合约时不再反复回补，四小时后允许重新探测。 */
+  notListedUntil: Map<string, number>;
 }
 
 function buildDexSample(token: WatchedTokenRecord, batch: DexTokenBatchResult, sampledAt: number): DexSampleRecord {
@@ -292,36 +293,24 @@ function applyCurrentFunding(
   bars[bars.length - 1] = selected;
 }
 
-function findPointNear(points: readonly RingPoint[], targetAt: number, maxToleranceMs: number): RingPoint | null {
-  const len = points.length;
-  if (len === 0) return null;
+/** 发布时保证每个币的分钟桶严格递增，预筛与发布共用这条时间轴。 */
+function lowerBound(points: readonly RingPoint[], targetAt: number): number {
   let lo = 0;
-  let hi = len;
+  let hi = points.length;
   while (lo < hi) {
     const mid = (lo + hi) >>> 1;
     if (points[mid]!.at < targetAt) lo = mid + 1;
     else hi = mid;
   }
-  let best: RingPoint | null = null;
-  let bestDiff = Infinity;
-  if (lo > 0) {
-    let idx = lo - 1;
-    const atVal = points[idx]!.at;
-    while (idx > 0 && points[idx - 1]!.at === atVal) idx--;
-    const d = targetAt - atVal;
-    if (d <= maxToleranceMs) {
-      bestDiff = d;
-      best = points[idx]!;
-    }
-  }
-  if (lo < len) {
-    const right = points[lo]!;
-    const d = right.at - targetAt;
-    if (d <= maxToleranceMs && d < bestDiff) {
-      best = right;
-    }
-  }
-  return best;
+  return lo;
+}
+
+function findPointNear(points: readonly RingPoint[], targetAt: number, maxToleranceMs: number): RingPoint | null {
+  const i = lowerBound(points, targetAt);
+  const left = points[i - 1], right = points[i];
+  // 等距保留较早者。各窗口容差均小于回看时长，预筛不会采信尚未裁去的未来样本。
+  const best = left && (!right || targetAt - left.at <= right.at - targetAt) ? left : right;
+  return best && Math.abs(best.at - targetAt) <= maxToleranceMs ? best : null;
 }
 
 export function createTokenRegimeFeed(options: TokenRegimeFeedOptions = {}): TokenRegimeFeed {
@@ -329,6 +318,7 @@ export function createTokenRegimeFeed(options: TokenRegimeFeedOptions = {}): Tok
   const log = options.log;
   const store = options.store ?? createTokenRegimeStore({ dir: options.dir, log });
   const clients = options.clients ?? createTokenRegimeClients({ now });
+  clients.restoreVenueCooldowns?.(store.oiVenueCooldowns(now()));
   const tracker = createOnchainTracker(store, clients, now);
   const activePollMs = options.activePollMs ?? TOKEN_REGIME_ACTIVE_POLL_MS;
   const idlePollMs = options.idlePollMs ?? TOKEN_REGIME_IDLE_POLL_MS;
@@ -368,6 +358,7 @@ export function createTokenRegimeFeed(options: TokenRegimeFeedOptions = {}): Tok
 
   // 24h 1 分钟内存环形缓冲（按 symbol 存储）
   const ringBySymbol = new Map<string, RingPoint[]>();
+  let lastRadarBucket = 0;
   // 最新公开批量 REST 衍生品快照（按 base 索引）
   let bulkRowsByBase = new Map<string, BulkMarketVenueRow[]>();
   let perpSourceMode: 'monitor_perpetual' | 'public_rest_fallback' = 'public_rest_fallback';
@@ -406,10 +397,8 @@ export function createTokenRegimeFeed(options: TokenRegimeFeedOptions = {}): Tok
         lastValuationAt: 0,
         valuationSlug: null,
         valuationError: null,
-        lastPerpSyncAt: 0,
         lastPerp4hSyncAt: 0,
-        backfill1hAttemptedVenues: new Set(),
-        backfill4hAttemptedVenues: new Set(),
+        notListedUntil: new Map(),
       };
       runtimeByTokenId.set(tokenId, rt);
     }
@@ -550,6 +539,14 @@ export function createTokenRegimeFeed(options: TokenRegimeFeedOptions = {}): Tok
   }
 
   function buildRadarRows(at: number, binanceOiMap: BinanceOiBatch, phase: 'preview' | 'publish'): RadarRowView[] {
+    if (phase === 'publish') {
+      const bucket = Math.floor(at / 60_000) * 60_000;
+      if (bucket < lastRadarBucket) {
+        // 回拨使旧时间轴中所有未来样本失效，包括这轮临时缺报的币。预筛、中断轮不写环。
+        for (const points of ringBySymbol.values()) points.length = lowerBound(points, bucket + 60_000);
+      }
+      lastRadarBucket = bucket;
+    }
     const watchedBySym = new Map<string, string[]>();
     for (const w of store.listWatchedTokens()) {
       const symbol = normalizeSymbol(w.symbol);
@@ -959,42 +956,40 @@ export function createTokenRegimeFeed(options: TokenRegimeFeedOptions = {}): Tok
       realUnlockRecipientOutflowUsd: day?.recipient24h ?? null,
     });
 
-    let regimeSwitchForAlert: {
-      from: TokenRegimePhase;
-      to: TokenRegimePhase;
-      prevDurationMs: number | null;
-      evidences: typeof evalRes.evidences;
-    } | null = null;
-
     // 仅在后台采样/显式刷新轮（emitAlerts=true）推进防抖与落盘阶段迁移历史，避免读接口提前击穿防抖或吞掉飞书切换告警。
     if (emitAlerts) {
       const prevSince = rt.debounce.confirmedSince;
       const debounced = applyRegimeDebounce(rt.debounce, evalRes, at, debounceRounds);
-      rt.debounce = debounced.next;
       rt.evaluation = evalRes;
+      let localSwitch: TokenRegimeAlertEvalInput['regimeSwitch'] = null;
 
       if (debounced.switched && debounced.fromRegime && debounced.toRegime) {
-        store.appendRegimeHistory({
+        const { config } = store.getAlertConfig();
+        const configured = !!(options.alertRobotName && options.alertNotify);
+        const watched = config.enabled && config.regimeSwitchEnabled && config.watchRegimes.includes(debounced.toRegime);
+        const prevDurationMs = prevSince !== null ? Math.max(0, at - prevSince) : null;
+        const saved = store.appendRegimeHistory({
           tokenId: token.id,
           fromRegime: debounced.fromRegime,
           toRegime: debounced.toRegime,
           switchedAt: at,
           evidences: evalRes.evidences,
-        });
-        regimeSwitchForAlert = {
-          from: debounced.fromRegime,
-          to: debounced.toRegime,
-          prevDurationMs: prevSince !== null ? Math.max(0, at - prevSince) : null,
-          evidences: evalRes.evidences,
-        };
-      }
+        }, watched && configured ? { price, prevDurationMs } : undefined);
+        // 历史和待交付标记在同一 INSERT 中成功后，才允许内存阶段前进。
+        if (saved) {
+          rt.debounce = debounced.next;
+          if (watched && !configured) localSwitch = {
+            from: saved.fromRegime, to: saved.toRegime, prevDurationMs, evidences: saved.evidences,
+          };
+        }
+      } else rt.debounce = debounced.next;
 
       alerts.evaluateToken({
         tokenId: token.id,
         symbol: token.symbol,
         now: at,
         price,
-        regimeSwitch: regimeSwitchForAlert,
+        regimeSwitch: localSwitch,
         recentTransfers: hour?.largeTransfers ?? [],
         flowAsOf: flowCoverage.through,
         cexInflow1hNetUsd: cexNetInflow1hUsd,
@@ -1100,10 +1095,18 @@ export function createTokenRegimeFeed(options: TokenRegimeFeedOptions = {}): Tok
     const bound = summaries.filter(s => s.enabled && s.chains.length);
     const incomplete = bound.filter(s => !s.flowCoverage.complete24h);
     const through = bound.map(s => s.flowCoverage.through);
+    const gaps = watched.filter(t => t.enabled).flatMap(t => store.perpOiGaps(t.id, at)
+      .map(g => `${t.symbol} · ${g.exchange} ${g.interval} 缺 ${g.missing} 桶`));
     const sources: SourceHealthItem[] = [
       ...sourceHealth.map(s => s.at !== null && at - s.at > 5 * 60_000
         ? { ...s, ok: false, degraded: true, detail: '上次采样已过期' } : s),
       valuationHealth(watched, at),
+      {
+        key: 'history_oi', label: '历史持仓量 OI', at: lastPollAt, cooldownUntil: null,
+        ok: !gaps.length, degraded: gaps.length > 0,
+        detail: gaps.length ? `近 30 天 ${gaps.length} 组 OI 覆盖不足` : '近 30 天已存 K 线无 OI 缺口',
+        error: gaps.slice(0, 4).join('，') || null,
+      },
       {
         key: 'onchain',
         label: '链上转账 RPC',
@@ -1186,6 +1189,77 @@ export function createTokenRegimeFeed(options: TokenRegimeFeedOptions = {}): Tok
     });
     cachedStateView = { key: cacheKey, builtAt: at, validUntil, value: view };
     return view;
+  }
+
+  async function syncPerpHistory(
+    token: WatchedTokenRecord, rt: TokenRuntimeState, interval: '1h' | '4h',
+    regular: boolean, signal: AbortSignal, interrupted: () => boolean,
+  ): Promise<VenuePerpHistoryResult[]> {
+    const at = now();
+    const step = interval === '1h' ? 3_600_000 : 4 * 3_600_000;
+    const active = Math.floor(at / step) * step;
+    const increment = interval === '1h' ? 24 : 12;
+    const before = store.perpOiGaps(token.id, at).filter(g => g.interval === interval);
+    const plan = new Map<string, VenueHistoryRequest>();
+    const cooldowns = clients.getCooldownSnapshot();
+    for (const exchange of ['binance', 'okx', 'bybit']) {
+      const until = rt.notListedUntil.get(`${exchange}:${interval}`);
+      const unlisted = (until ?? 0) > at;
+      if (unlisted && !bulkRowsByBase.get(token.symbol)?.some(row => row.exchange === exchange)) continue;
+      const cold = store.getMaxPerpBucketTs(token.id, exchange, interval) === null;
+      const gap = before.find(g => g.exchange === exchange);
+      const request: VenueHistoryRequest = { limit: cold && until === undefined ? 100 : increment };
+      // 以库中实际缺失的 OI 调度。仅活动桶尚无 OI 时等下次常规刷新，不扩大请求。
+      if (gap && gap.oldest < active && !unlisted && gap.retryAt <= at && (cooldowns[`venue:${exchange}`] ?? 0) <= at) {
+        // 同一页长期缺失时仍给后续缺口预留机会，扫到末尾回到最早缺口。
+        const through = Math.min(active, gap.nextStart + 99 * step);
+        request.gaps = store.queryPerpBars(token.id, interval, gap.nextStart, through)
+          .filter(b => b.exchange === exchange && b.oiCoin === null);
+        request.oiOnly = !regular;
+      }
+      if (regular || request.gaps?.length) plan.set(exchange, request);
+    }
+    if (!plan.size) return [];
+    const limit = Math.max(...[...plan.values()].map(r => r.gaps?.length ? 100 : r.limit));
+    const results = await clients.fetchTokenPerpHistory(token.id, token.symbol, interval, limit, signal, plan);
+    if (interrupted()) return [];
+    const live = liveQuotesForSymbol(token.symbol, now(), token.id);
+    let conclusive = false;
+    for (const result of results) {
+      const request = plan.get(result.exchange);
+      if (!request) continue;
+      if (interval === '1h') rt.lastVenueErrors[result.exchange] = result.error;
+      const key = `${result.exchange}:${interval}`;
+      if (result.notListed) rt.notListedUntil.set(key, at + 4 * 3_600_000);
+      if (result.ok) rt.notListedUntil.delete(key);
+      if (result.ok) conclusive = true;
+      const bars = result.bars.filter(b => b.interval === interval && b.exchange === result.exchange && b.tokenId === token.id);
+      if (!result.ok || !bars.length) continue;
+      if (!request.oiOnly) applyCurrentFunding(bars, live, token.symbol, step, now(), rt.fundingWatermarks);
+      store.upsertPerpBars(bars, {
+        allowHistoricalBackfill: request.limit === 100, activeBucket: active, oiOnly: request.oiOnly,
+      });
+    }
+    if (interval === '4h' && regular && conclusive) rt.lastPerp4hSyncAt = at;
+    const after = store.perpOiGaps(token.id, now()).filter(g => g.interval === interval);
+    const updatedCooldowns = clients.getCooldownSnapshot();
+    for (const [exchange, request] of plan) {
+      const prev = before.find(g => g.exchange === exchange);
+      const gap = after.find(g => g.exchange === exchange);
+      if (!gap) {
+        if (prev?.attempts) store.recordOiRetry(token.id, exchange, interval, null);
+        continue;
+      }
+      if (!request.gaps?.length && prev) continue;
+      const attempts = prev && gap.missing >= prev.missing ? Math.min(9, prev.attempts + 1) : 1;
+      const backoff = Math.min(4 * 3_600_000, 60_000 * 2 ** (attempts - 1));
+      const venueUntil = updatedCooldowns[`venue:${exchange}`] ?? 0;
+      store.recordOiRetry(token.id, exchange, interval, {
+        attempts, retryAt: Math.max(now() + backoff, venueUntil),
+        scanAfter: request.gaps?.at(-1)?.bucketTs ?? 0, venueUntil,
+      });
+    }
+    return results;
   }
 
   async function runPoll(opts: { targetTokenId?: string | null; forceSlow?: boolean } = {}): Promise<boolean> {
@@ -1302,65 +1376,13 @@ export function createTokenRegimeFeed(options: TokenRegimeFeedOptions = {}): Tok
       if (interrupted()) break;
       const rt = getOrInitRuntime(token.id, token.symbol);
 
-      // a) 衍生品历史 K 线 + 按币 OI（1h 为状态机主粒度；按单所独立判断是否缺首轮回补，已确认无合约的所不再每轮强制 100 根）
-      const venueNeedBackfill = new Map<string, boolean>(
-        (['binance', 'okx', 'bybit'] as const).map(ex => [ex, store.getMaxPerpBucketTs(token.id, ex, '1h') === null]),
-      );
-      const anyUnattempted1hBackfill = (['binance', 'okx', 'bybit'] as const).some(
-        ex => venueNeedBackfill.get(ex) === true && !rt.backfill1hAttemptedVenues.has(ex),
-      );
-      const histLimit = anyUnattempted1hBackfill ? 100 : 24;
-      const histRes = await clients.fetchTokenPerpHistory(token.id, token.symbol, '1h', histLimit, pollSignal);
+      // 两种粒度分别调度。4h 未到期时仅对需要修补的交易所读 OI，不能推进正常采样时钟。
+      const histRes = await syncPerpHistory(token, rt, '1h', true, pollSignal, interrupted);
+      if (interrupted()) break;
+      const refresh4h = !rt.lastPerp4hSyncAt || !!opts.forceSlow || at - rt.lastPerp4hSyncAt >= 4 * 3_600_000;
+      await syncPerpHistory(token, rt, '4h', refresh4h, pollSignal, interrupted);
       if (interrupted()) break;
       const liveQ = liveQuotesForSymbol(token.symbol, now(), token.id);
-      for (const vr of histRes) {
-        rt.lastVenueErrors[vr.exchange] = vr.error;
-        // 仅当接口成功返回数据或结构化确认无该合约（notListed: true）时记为已尝试回补；冷却/限流/其他业务错误下次仍允许 100 根回补（#77 §六 P1-20）
-        if (vr.ok || vr.notListed === true) {
-          rt.backfill1hAttemptedVenues.add(vr.exchange);
-        }
-        const bars1hOnly = vr.bars.filter(b => b.interval === '1h');
-        if (vr.ok && bars1hOnly.length > 0 && writeEpoch === startEpoch) {
-          applyCurrentFunding(bars1hOnly, liveQ, token.symbol, 3_600_000, now(), rt.fundingWatermarks);
-          store.upsertPerpBars(bars1hOnly, { allowHistoricalBackfill: venueNeedBackfill.get(vr.exchange) === true });
-        }
-      }
-      rt.lastPerpSyncAt = at;
-
-      // a2) 同步 4h 历史（首轮回补 100 根 ≈ 16.7 天，供真实 14d 分位、7d 涨跌与 4h 叠图使用；稳态每 4 小时增量补 12 根）
-      const venueNeed4hBackfill = new Map<string, boolean>(
-        (['binance', 'okx', 'bybit'] as const).map(ex => [ex, store.getMaxPerpBucketTs(token.id, ex, '4h') === null]),
-      );
-      const any4hInStore = [...venueNeed4hBackfill.values()].some(need => !need);
-      const anyUnattempted4hBackfill = (['binance', 'okx', 'bybit'] as const).some(
-        ex => venueNeed4hBackfill.get(ex) === true && !rt.backfill4hAttemptedVenues.has(ex),
-      );
-      const need4hRefresh =
-        !any4hInStore
-        || rt.lastPerp4hSyncAt === 0
-        || opts.forceSlow
-        || at - rt.lastPerp4hSyncAt >= 4 * 3_600_000;
-      if (need4hRefresh && writeEpoch === startEpoch && !pollSignal.aborted) {
-        const limit4h = !any4hInStore || anyUnattempted4hBackfill ? 100 : 12;
-        const hist4hRes = await clients.fetchTokenPerpHistory(token.id, token.symbol, '4h', limit4h, pollSignal);
-        if (interrupted()) break;
-        let any4hSuccessOrConclusive = false;
-        for (const vr of hist4hRes) {
-          if (vr.ok || vr.notListed === true) {
-            rt.backfill4hAttemptedVenues.add(vr.exchange);
-            any4hSuccessOrConclusive = true;
-          }
-          const bars4hOnly = vr.bars.filter(b => b.interval === '4h');
-          if (vr.ok && bars4hOnly.length > 0 && writeEpoch === startEpoch) {
-            applyCurrentFunding(bars4hOnly, liveQ, token.symbol, 4 * 3_600_000, now(), rt.fundingWatermarks);
-            store.upsertPerpBars(bars4hOnly, { allowHistoricalBackfill: venueNeed4hBackfill.get(vr.exchange) === true });
-          }
-        }
-        // 全所临时限流/网络失败时不推进 lastPerp4hSyncAt，避免被推迟整整 4 小时
-        if (any4hSuccessOrConclusive) {
-          rt.lastPerp4hSyncAt = at;
-        }
-      }
 
       const curPrice = median(liveQ.map(q => q.price).filter((p): p is number => p !== null && p > 0))
         ?? histRes.find(v => v.ok && v.bars.at(-1)?.bucketTs === Math.floor(at / 3_600_000) * 3_600_000)?.bars.at(-1)?.closePrice
@@ -1663,7 +1685,10 @@ export function createTokenRegimeFeed(options: TokenRegimeFeedOptions = {}): Tok
       const valuation = valuationAt(token, at, dex, perpQuotes);
       const bars1h = store.queryPerpBars(token.id, '1h', at - 26 * 3_600_000, at);
       const activeHour = Math.floor(at / 3_600_000) * 3_600_000;
+      const oiGaps = store.perpOiGaps(token.id, at);
       const perpVenueCoverage = ['binance', 'okx', 'bybit'].map(ex => {
+        const error = [rt.lastVenueErrors[ex], ...oiGaps.filter(g => g.exchange === ex)
+          .map(g => `${g.interval} 历史 OI 覆盖不足，缺 ${g.missing} 桶`)].filter(Boolean).join('；') || null;
         const exBars = bars1h.filter(b => b.exchange === ex && b.oiCoin !== null && b.oiCoin >= 0 && Number.isFinite(b.oiCoin));
         const latest = exBars.at(-1);
         const currentOi = latest && latest.bucketTs >= activeHour ? latest.oiCoin : null;
@@ -1672,13 +1697,13 @@ export function createTokenRegimeFeed(options: TokenRegimeFeedOptions = {}): Tok
         const pct = (prev: number | null) => (liveOi !== null && prev !== null && prev > 0 ? ((liveOi - prev) / prev) * 100 : null);
         return {
           exchange: ex,
-          available: liveOi !== null && !rt.lastVenueErrors[ex],
+          available: liveOi !== null && !error,
           oiCoin: liveOi,
           oiChange1hPct: pct(findNear(at - 3_600_000, 90 * 60_000)),
           oiChange4hPct: pct(findNear(at - 4 * 3_600_000, 2 * 3_600_000)),
           oiChange24hPct: pct(findNear(at - 24 * 3_600_000, 4 * 3_600_000)),
           lastBarAt: latest?.bucketTs ?? null,
-          error: rt.lastVenueErrors[ex] ?? null,
+          error,
         };
       });
 

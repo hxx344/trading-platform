@@ -359,7 +359,7 @@ export function assembleDomainRuntimes(input: DomainAssemblyInput) {
     }, {
       log,
       monitorRobotName: monitorRobot?.name ?? null,
-      monitorNotify: monitorRobot ? (text, card) => monitorRobot.queue(text, card, tokenRegimeCategory(text, card)) : undefined,
+      monitorNotify: monitorRobot ? (text, card, eventKeys) => monitorRobot.queue(text, card, tokenRegimeCategory(text, card), eventKeys) : undefined,
       monitorSendTest: monitorRobot ? (text, card) => monitorRobot.sendDirectTest(text, card) : undefined,
     })
     : undefined;
@@ -376,7 +376,8 @@ export function assembleDomainRuntimes(input: DomainAssemblyInput) {
     }, {
       log,
       monitorRobotName: monitorRobot?.name ?? null,
-      monitorNotify: monitorRobot ? (text, card, eventKeys) => monitorRobot.queue(text, card, fundingArbCategory(text), eventKeys) : undefined,
+      monitorNotify: monitorRobot ? (text, card, eventKeys, renderPending) =>
+        monitorRobot.queue(text, card, fundingArbCategory(text), eventKeys, renderPending) : undefined,
       monitorSendTest: monitorRobot ? (text, card) => monitorRobot.sendDirectTest(text, card) : undefined,
     })
     : undefined;

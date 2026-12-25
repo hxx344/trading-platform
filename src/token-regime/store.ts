@@ -22,6 +22,7 @@ import {
 } from '../core/sqlite-base.ts';
 import {
   DEFAULT_TOKEN_REGIME_ALERT_CONFIG,
+  TOKEN_REGIME_ALERT_HISTORY_MAX,
   parseTokenRegimeAlertConfig,
   type TokenRegimeAlertConfig,
   type TokenRegimeAlertConfigRecord,
@@ -215,6 +216,16 @@ export interface SaveUnlockEventInput {
   note: string;
 }
 
+export type PerpOiGap = {
+  exchange: string;
+  interval: '1h' | '4h';
+  missing: number;
+  oldest: number;
+  nextStart: number;
+  attempts: number;
+  retryAt: number;
+};
+
 export interface TokenRegimeStore extends TokenRegimeAlertPersistence {
   status(): { degraded: boolean; error: string | null };
   revision(): number;
@@ -236,7 +247,14 @@ export interface TokenRegimeStore extends TokenRegimeAlertPersistence {
   /** L214：返回每个 (tokenId, exchange, interval) 库中已落盘的最大 bucket_ts。 */
   getMaxPerpBucketTs(tokenId: string, exchange: string, interval: PerpHistoryInterval): number | null;
   /** L214：只接受 >= 已记录最新桶的样本，闭合历史桶不覆写，不接受倒退覆盖。 */
-  upsertPerpBars(samples: readonly PerpBarSample[], options?: { allowHistoricalBackfill?: boolean }): number;
+  upsertPerpBars(samples: readonly PerpBarSample[], options?: {
+    allowHistoricalBackfill?: boolean; activeBucket?: number; oiOnly?: boolean;
+  }): number;
+  perpOiGaps(tokenId: string, now: number): PerpOiGap[];
+  recordOiRetry(tokenId: string, exchange: string, interval: '1h' | '4h', retry: {
+    attempts: number; retryAt: number; scanAfter: number; venueUntil: number;
+  } | null): void;
+  oiVenueCooldowns(now: number): Record<string, number>;
   queryPerpBars(tokenId: string, interval: PerpHistoryInterval, fromMs: number, toMs: number): PerpBarSample[];
 
   getOnchainCursor(chainId: TokenRegimeChainId, tokenAddress: string): OnchainScanCursor | null;
@@ -259,11 +277,36 @@ export interface TokenRegimeStore extends TokenRegimeAlertPersistence {
   upsertValuationSample(sample: ValuationSampleRecord): void;
   getLatestValuationSample(tokenId: string, sinceMs?: number): ValuationSampleRecord | null;
 
-  appendRegimeHistory(entry: Omit<RegimeHistoryRecord, 'id'>): RegimeHistoryRecord | null;
+  appendRegimeHistory(
+    entry: Omit<RegimeHistoryRecord, 'id'>,
+    pending?: { price: number | null; prevDurationMs: number | null },
+  ): RegimeHistoryRecord | null;
   listRegimeHistory(tokenId: string, limit?: number): RegimeHistoryRecord[];
 
   pruneAndCheckpoint(now: number): void;
   close(): void;
+}
+
+function writeAlertState(db: DatabaseSync, state: TokenRegimeAlertRuleState): void {
+  db.prepare(
+    `INSERT INTO alert_state (rule_key, last_triggered_at, meta, updated_at)
+     VALUES (?, ?, ?, ?)
+     ON CONFLICT(rule_key) DO UPDATE SET
+       last_triggered_at = excluded.last_triggered_at,
+       meta = excluded.meta,
+       updated_at = excluded.updated_at`,
+  ).run(state.ruleKey, state.lastTriggeredAt, state.meta, state.updatedAt);
+}
+
+function writeAlertHistory(db: DatabaseSync, entry: Omit<TokenRegimeAlertHistoryRow, 'id'>, keepLimit: number): number {
+  const res = db.prepare(
+    `INSERT INTO alert_history (at, token_id, symbol, kind, severity, message, delivered)
+     VALUES (?, ?, ?, ?, ?, ?, ?)`,
+  ).run(entry.at, entry.tokenId, entry.symbol, entry.kind, entry.severity, entry.message, entry.delivered);
+  db.prepare(
+    `DELETE FROM alert_history WHERE id NOT IN (SELECT id FROM alert_history ORDER BY id DESC LIMIT ?)`,
+  ).run(Math.max(10, keepLimit));
+  return Number(res.lastInsertRowid);
 }
 
 function chainSetKey(chains: readonly TokenChainBinding[]): string {
@@ -411,6 +454,12 @@ export function createTokenRegimeStore(options: { dir?: string; log?: (line: str
       );
       CREATE INDEX IF NOT EXISTS idx_perp_bar_query ON perp_bar_samples (token_id, interval, bucket_ts);
       CREATE INDEX IF NOT EXISTS idx_perp_bar_prune ON perp_bar_samples (interval, bucket_ts);
+      CREATE TABLE IF NOT EXISTS perp_oi_retry (
+        token_id TEXT NOT NULL, exchange TEXT NOT NULL, interval TEXT NOT NULL,
+        attempts INTEGER NOT NULL, retry_at INTEGER NOT NULL,
+        scan_after INTEGER NOT NULL, venue_until INTEGER NOT NULL,
+        PRIMARY KEY (token_id, exchange, interval)
+      );
 
       CREATE TABLE IF NOT EXISTS onchain_scan_cursors (
         chain_id INTEGER NOT NULL,
@@ -574,10 +623,21 @@ export function createTokenRegimeStore(options: { dir?: string; log?: (line: str
       { name: 'oi_coin_v2', definition: 'REAL' },
       { name: 'oi_usd_v2', definition: 'REAL' },
     ]);
+    db.exec(`CREATE INDEX IF NOT EXISTS idx_perp_missing_oi ON perp_bar_samples(token_id, exchange, interval, bucket_ts)
+      WHERE (CASE WHEN exchange = 'bybit' THEN oi_coin_v2 ELSE oi_coin END) IS NULL`);
     // 持仓快照绑定精确合约地址，防止删链/换合约残留旧快照污染当前研判（#77 §六 P1-22）。
     managed.ensureColumns('onchain_holder_snapshots', [
       { name: 'token_address', definition: 'TEXT' },
     ]);
+
+    // 旧版本历史没有交接意图，不追发。删币时删除历史也会同步取消待交付事件。
+    managed.ensureColumns('regime_history', [
+      { name: 'alert_key', definition: 'TEXT' },
+      { name: 'alert_price', definition: 'REAL' },
+      { name: 'prev_duration_ms', definition: 'INTEGER' },
+      { name: 'last_alert_failure_at', definition: 'INTEGER' },
+    ]);
+    db.exec(`CREATE INDEX IF NOT EXISTS idx_regime_pending ON regime_history (token_id, id) WHERE alert_key IS NOT NULL`);
 
     // 恢复 L214 最大已录桶时间水位
     const maxRows = db.prepare(
@@ -841,6 +901,7 @@ export function createTokenRegimeStore(options: { dir?: string; log?: (line: str
       try {
         const res = withImmediateTransaction(handle, () => {
           handle.prepare('DELETE FROM perp_bar_samples WHERE token_id = ?').run(id);
+          handle.prepare('DELETE FROM perp_oi_retry WHERE token_id = ?').run(id);
           handle.prepare('DELETE FROM onchain_transfers WHERE token_id = ?').run(id);
           handle.prepare('DELETE FROM onchain_scan_cursors WHERE token_id = ?').run(id);
           handle.prepare('DELETE FROM onchain_holder_snapshots WHERE token_id = ?').run(id);
@@ -1075,6 +1136,51 @@ export function createTokenRegimeStore(options: { dir?: string; log?: (line: str
       return maxBucketByKey.get(key) ?? null;
     },
 
+    perpOiGaps(tokenId, now) {
+      if (!db || degraded || closed) return [];
+      try {
+        // 以实际按币 OI 为准，Bybit 旧双边列不能证明新口径已回补。退避信息只是调度提示。
+        return db.prepare(
+          `SELECT b.exchange, b.interval, COUNT(*) AS missing, MIN(b.bucket_ts) AS oldest,
+             COALESCE(MIN(CASE WHEN b.bucket_ts > r.scan_after THEN b.bucket_ts END), MIN(b.bucket_ts)) AS nextStart,
+             COALESCE(r.attempts, 0) AS attempts, COALESCE(r.retry_at, 0) AS retryAt
+           FROM perp_bar_samples b LEFT JOIN perp_oi_retry r USING(token_id, exchange, interval)
+           WHERE b.token_id = ? AND b.interval IN ('1h','4h') AND b.bucket_ts BETWEEN ? AND ?
+             AND (CASE WHEN b.exchange = 'bybit' THEN b.oi_coin_v2 ELSE b.oi_coin END) IS NULL
+           GROUP BY b.exchange, b.interval`,
+        ).all(tokenId, now - 30 * 86_400_000, now) as PerpOiGap[];
+      } catch (error) {
+        lastError = sanitizeTokenRegimeError(error, '检查历史 OI 覆盖失败');
+        return [];
+      }
+    },
+
+    oiVenueCooldowns(now) {
+      if (!db || degraded || closed) return {};
+      try {
+        const rows = db.prepare(`SELECT exchange, MAX(venue_until) AS until FROM perp_oi_retry
+          WHERE venue_until > ? GROUP BY exchange`).all(now) as { exchange: string; until: number }[];
+        return Object.fromEntries(rows.map(r => [r.exchange, r.until]));
+      } catch (error) {
+        lastError = sanitizeTokenRegimeError(error, '读取 OI 限流时间失败');
+        return {};
+      }
+    },
+
+    recordOiRetry(tokenId, exchange, interval, retry) {
+      if (!db || degraded || closed) return;
+      try {
+        if (!retry) {
+          db.prepare('DELETE FROM perp_oi_retry WHERE token_id=? AND exchange=? AND interval=?').run(tokenId, exchange, interval);
+        } else {
+          db.prepare(`INSERT OR REPLACE INTO perp_oi_retry (token_id, exchange, interval, attempts, retry_at, scan_after, venue_until)
+            VALUES (?, ?, ?, ?, ?, ?, ?)`).run(tokenId, exchange, interval, retry.attempts, retry.retryAt, retry.scanAfter, retry.venueUntil);
+        }
+      } catch (error) {
+        lastError = sanitizeTokenRegimeError(error, '记录 OI 回补退避失败');
+      }
+    },
+
     upsertPerpBars(samples, opts = {}) {
       if (!db || degraded || closed || samples.length === 0) return 0;
       const allowBackfill = opts.allowHistoricalBackfill === true;
@@ -1138,11 +1244,12 @@ export function createTokenRegimeStore(options: { dir?: string; log?: (line: str
             // 回退兼容：Bybit 旧列继续按双边口径落盘（2×单边），新版仅读 oi_coin_v2/oi_usd_v2
             const oiCoinLegacy = isBybit ? (s.oiCoin !== null ? s.oiCoin * 2 : null) : s.oiCoin;
             const oiUsdLegacy = isBybit ? (s.oiUsd !== null ? s.oiUsd * 2 : null) : s.oiUsd;
-            if (prevMax !== undefined && s.bucketTs < prevMax) {
+            if (opts.oiOnly || (prevMax !== undefined &&
+              (s.bucketTs < prevMax || (s.bucketTs === prevMax && s.bucketTs < (opts.activeBucket ?? 0))))) {
               // L214：已确认的历史闭合桶严禁被新轮倒退覆写；
               // 仅在冷启动/历史回补时允许补写不存在的缺口（INSERT OR IGNORE），
               // 并对此前因 OI 历史限流/超时缺失的 NULL OI 桶允许单向补齐（绝不覆写任何非 NULL 已确认值，#77 §六 P1-19）。
-              if (allowBackfill) {
+              if (allowBackfill && !opts.oiOnly) {
                 const res = insertOrIgnore.run(
                   s.tokenId, s.exchange, s.interval, s.bucketTs,
                   s.closePrice, oiCoinLegacy, oiUsdLegacy, oiCoinV2, oiUsdV2,
@@ -1653,18 +1760,21 @@ export function createTokenRegimeStore(options: { dir?: string; log?: (line: str
       }
     },
 
-    appendRegimeHistory(entry) {
+    appendRegimeHistory(entry, pending) {
       if (!db || degraded || closed) return null;
       try {
         const res = db.prepare(
-          `INSERT INTO regime_history (token_id, from_regime, to_regime, switched_at, evidences_json)
-           VALUES (?, ?, ?, ?, ?)`,
+          `INSERT INTO regime_history (token_id, from_regime, to_regime, switched_at, evidences_json,
+             alert_key, alert_price, prev_duration_ms) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
         ).run(
           entry.tokenId,
           entry.fromRegime,
           entry.toRegime,
           entry.switchedAt,
           JSON.stringify(entry.evidences),
+          pending ? `token-regime:switch:${randomUUID()}` : null,
+          pending?.price ?? null,
+          pending?.prevDurationMs ?? null,
         );
         return {
           id: Number(res.lastInsertRowid ?? 0),
@@ -1673,6 +1783,54 @@ export function createTokenRegimeStore(options: { dir?: string; log?: (line: str
       } catch (error) {
         lastError = sanitizeTokenRegimeError(error, '写入阶段切换历史失败');
         return null;
+      }
+    },
+
+    pendingRegimeSwitches(tokenId) {
+      if (!db || degraded || closed) return [];
+      try {
+        const rows = db.prepare(
+          `SELECT alert_key, from_regime, to_regime, switched_at, evidences_json, alert_price, prev_duration_ms
+           FROM regime_history WHERE token_id = ? AND alert_key IS NOT NULL ORDER BY id LIMIT 4`,
+        ).all(tokenId) as Array<{
+          alert_key: string; from_regime: TokenRegimePhase; to_regime: TokenRegimePhase;
+          switched_at: number; evidences_json: string; alert_price: number | null; prev_duration_ms: number | null;
+        }>;
+        return rows.filter(r => TOKEN_REGIME_PHASES.includes(r.from_regime) && TOKEN_REGIME_PHASES.includes(r.to_regime))
+          .map(r => ({
+            eventKey: r.alert_key, from: r.from_regime, to: r.to_regime, switchedAt: r.switched_at,
+            price: r.alert_price, prevDurationMs: r.prev_duration_ms,
+            evidences: safeJsonParse<RegimeEvidence[]>(r.evidences_json, []),
+          }));
+      } catch (error) {
+        lastError = sanitizeTokenRegimeError(error, '读取待交付切换失败');
+        return [];
+      }
+    },
+
+    commitRegimeSwitchAlert(eventKey, entry, state) {
+      if (!db || degraded || closed) return false;
+      const handle = db;
+      try {
+        withImmediateTransaction(handle, () => {
+          if (entry?.delivered === 'failed') {
+            // 每轮都可重试，同一事件的失败历史至多每 10 分钟一条。
+            const logged = handle.prepare(
+              `UPDATE regime_history SET last_alert_failure_at = ? WHERE alert_key = ?
+               AND (last_alert_failure_at IS NULL OR last_alert_failure_at <= ? OR last_alert_failure_at > ?)`,
+            ).run(entry.at, eventKey, entry.at - 600_000, entry.at);
+            if (!logged.changes) return;
+          } else {
+            const ack = handle.prepare('UPDATE regime_history SET alert_key = NULL WHERE alert_key = ?').run(eventKey);
+            if (ack.changes !== 1) throw new Error('待交付阶段切换不存在');
+            if (state) writeAlertState(handle, state);
+          }
+          if (entry) entry.id = writeAlertHistory(handle, entry, TOKEN_REGIME_ALERT_HISTORY_MAX);
+        });
+        return true;
+      } catch (error) {
+        lastError = sanitizeTokenRegimeError(error, '阶段切换交接未确认');
+        return false;
       }
     },
 
@@ -1761,6 +1919,10 @@ export function createTokenRegimeStore(options: { dir?: string; log?: (line: str
           if (Number(res.changes ?? 0) !== 1) {
             throw new ContractError(409, 'stale_revision', '告警配置已在别处修改，请先载入最新设置');
           }
+          // 显式停用或取消关注时放弃相应的未交付切换，重新开启不重放。
+          const watched = config.enabled && config.regimeSwitchEnabled ? config.watchRegimes : [];
+          handle.prepare(`UPDATE regime_history SET alert_key = NULL WHERE alert_key IS NOT NULL
+            AND to_regime NOT IN (SELECT value FROM json_each(?))`).run(JSON.stringify(watched));
           return { revision: nextRevision, config: { ...config, watchRegimes: [...config.watchRegimes] }, updatedAt: now };
         });
         lastError = null;
@@ -1797,28 +1959,14 @@ export function createTokenRegimeStore(options: { dir?: string; log?: (line: str
     upsertAlertState(state) {
       if (!db || degraded || closed) return;
       try {
-        db.prepare(
-          `INSERT INTO alert_state (rule_key, last_triggered_at, meta, updated_at)
-           VALUES (?, ?, ?, ?)
-           ON CONFLICT(rule_key) DO UPDATE SET
-             last_triggered_at = excluded.last_triggered_at,
-             meta = excluded.meta,
-             updated_at = excluded.updated_at`,
-        ).run(state.ruleKey, state.lastTriggeredAt, state.meta, state.updatedAt);
+        writeAlertState(db, state);
       } catch { /* ignore */ }
     },
 
     appendAlertHistory(entry, keepLimit) {
       if (!db || degraded || closed) return null;
       try {
-        const res = db.prepare(
-          `INSERT INTO alert_history (at, token_id, symbol, kind, severity, message, delivered)
-           VALUES (?, ?, ?, ?, ?, ?, ?)`,
-        ).run(entry.at, entry.tokenId, entry.symbol, entry.kind, entry.severity, entry.message, entry.delivered);
-        db.prepare(
-          `DELETE FROM alert_history WHERE id NOT IN (SELECT id FROM alert_history ORDER BY id DESC LIMIT ?)`,
-        ).run(Math.max(10, keepLimit));
-        return { id: Number(res.lastInsertRowid ?? 0), ...entry };
+        return { id: writeAlertHistory(db, entry, keepLimit), ...entry };
       } catch {
         return null;
       }

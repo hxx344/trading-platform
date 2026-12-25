@@ -105,6 +105,9 @@ export interface JobSummary {
   legs: { venue: string; symbol: string; side: 'long' | 'short'; orderSide: 'buy' | 'sell'; plannedBarrels: string; filledBarrels: string; plannedQuantity?: string; filledQuantity?: string; averagePrice: string | null; previewQuote: { bid: string; ask: string } }[];
 }
 export const lasted = (ms: number): string => ms < 120_000 ? `${Math.round(ms / 1000)} 秒` : `${Math.round(ms / 60_000)} 分钟`;
+/** 在通知库事务内同步重建混合汇总卡，正文和卡片只能包含本次新事件。 */
+export type RenderPendingAlerts = (keys: ReadonlySet<string>) => { text: string; card: FeishuCard };
+
 export interface NotifierOptions {
   file: string;
   /** Reads events after a sequence number, oldest first. */
@@ -722,6 +725,7 @@ export function createNotifier({ file, events, latestSeq, job, feishu, alertEnab
       internalNotice?: boolean;
       onceKey?: string;
       onceKeys?: readonly string[];
+      renderPending?: RenderPendingAlerts;
     } = {},
   ): InsertOutcome {
     return txWithSideEffects(() => {
@@ -739,7 +743,10 @@ export function createNotifier({ file, events, latestSeq, job, feishu, alertEnab
       if (pending.length === 0) {
         return { accepted: true, outboxId: null, suppressed: false, deduplicated: true };
       }
-      const outcome = insertDetailed(text, at, null, options.category, options.card ?? null, options);
+      const message = pending.length !== keys.length && options.renderPending
+        ? options.renderPending(new Set(pending))
+        : { text, card: options.card ?? null };
+      const outcome = insertDetailed(message.text, at, null, options.category, message.card, options);
       if (outcome.accepted) {
         const markOnce = stmt('INSERT OR IGNORE INTO once(key, at) VALUES (?, ?)');
         for (const key of pending) markOnce.run(key, at);

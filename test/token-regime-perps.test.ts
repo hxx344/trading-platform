@@ -226,6 +226,60 @@ test('读接口和中断的预筛不提交雷达来源、价格历史或费率�
     ['public_rest_fallback', 'monitor_perpetual', null, 0.0009]);
 });
 
+function radarFixture() {
+  const { clients } = fixture();
+  let at = bucket, price = 100;
+  let targets: readonly string[] = [];
+  clients.fetchBulkPerpMarkets = async () => ({
+    rows: [
+      { exchange: 'hyperliquid', symbol: 'BN', base: 'BN', price, oiCoin: price, oiUsd: price * price,
+        fundingRate8h: null, fundingAnnualizedPct: null, change24hPct: null, volume24hUsd: null, updatedAt: at },
+      { exchange: 'hyperliquid', symbol: 'X', base: 'X', price: 1, oiCoin: 1, oiUsd: 1,
+        fundingRate8h: 0.0006, fundingAnnualizedPct: 65.7, change24hPct: null, volume24hUsd: null, updatedAt: at },
+    ],
+    venueStatus: { hyperliquid: { ok: true, at, cooldownUntil: null, error: null } },
+  });
+  clients.fetchBinanceOpenInterestBatch = async symbols => { targets = symbols; return new Map(); };
+  const feed = createTokenRegimeFeed({ clients, now: () => at });
+  const publish = async (minute: number, value: number) => {
+    at = bucket + minute * 60_000;
+    price = value;
+    const state = await feed.pollOnce();
+    const row = state.radar.find(r => r.symbol === 'BN')!;
+    assert.equal(targets.includes('BN'), row.tags.length > 0, 'Top20 预筛与展示的标签判定一致');
+    return { row, first: state.radar[0]!.symbol };
+  };
+  return { feed, publish };
+}
+
+test('#284 雷达后台两分钟采样回拨到 59 分钟，页面每分钟采样精确命中 59 桶，预筛不误补 OI', async t => {
+  const { feed, publish } = radarFixture();
+  t.after(() => feed.close());
+  for (let minute = 10; minute <= 60; minute += 2) await publish(minute, minute === 14 ? 202 : 100);
+  feed.stateView();
+  await publish(59, 110);
+  await publish(59, 200); // 同一时刻覆盖
+  for (let minute = 60; minute <= 73; minute++) await publish(minute, 202);
+  const { row, first } = await publish(74, 202);
+  assert.deepEqual([row.change15mPct, row.oiChange15mPct, row.change1hPct, row.oiChange1hPct], [1, 1, 0, 0]);
+  assert.deepEqual([row.tags, row.intensity, first], [[], 0, 'X']);
+  const spike = await publish(75, 404);
+  assert.deepEqual([spike.row.tags, spike.row.intensity, spike.first], [['oi_surge', 'price_spike'], 80, 'BN']);
+});
+
+test('#284 雷达缺采等距取早桶，回拨淘汰未来桶，容量裁剪后不恢复已过期样本', async t => {
+  const { feed, publish } = radarFixture();
+  t.after(() => feed.close());
+  await publish(1, 100);
+  await publish(3, 200);
+  assert.equal((await publish(17, 202)).row.change15mPct, 102);
+  await publish(5, 100);
+  assert.equal((await publish(32, 202)).row.change15mPct, null, '旧时间轴的 17 桶不再参与');
+  for (let minute = 33; minute <= 1500; minute++) await publish(minute, 100);
+  assert.equal((await publish(1501, 101)).row.change15mPct, 1);
+  assert.equal((await publish(47, 100)).row.change15mPct, null, '32 桶已淘汰');
+});
+
 test('Binance 单币 OI 两个读取入口均校验合约与时效，雷达随来源到期', async t => {
   const { f, clients } = fixture();
   const store = createTokenRegimeStore();
@@ -680,6 +734,146 @@ test('P1-19 三所历史 OI 限流透传冷却，L214 闭合历史桶仅允许 N
       raw.close();
     }
   });
+});
+
+for (const [venue, period, restart, rollover] of [
+  ['binance', '1h', true, false], ['okx', '4h', false, false], ['bybit', '4h', true, true],
+] as const) {
+  test(`#266 ${venue} ${period} 历史 OI 限流后回补首轮最老桶，重启=${restart}，跨桶=${rollover}`, async () => {
+    await withTempDir('tp-regime-oi-repair-', async dir => {
+      let clock = start, failed = true;
+      const step = period === '1h' ? hour : 4 * hour;
+      const first = bucket - 99 * step;
+      const calls: Array<{ venue: string; period: string; limit: number; oi: boolean; end: number | null }> = [];
+      const open = () => {
+        const store = createTokenRegimeStore({ dir });
+        const clients = createTokenRegimeClients({
+          now: () => clock,
+          fetchImpl: async raw => {
+            const { hostname, pathname, searchParams: params } = new URL(raw);
+            const exchange = hostname.includes('binance') ? 'binance' : hostname.includes('okx') ? 'okx' : 'bybit';
+            if (pathname.endsWith('/openInterest')) return new Response('', { status: 503 });
+            if (!params.has('limit')) return Response.json([]);
+            const frame = params.get('period') ?? params.get('bar') ?? params.get('intervalTime') ?? params.get('interval');
+            const interval = ['4h', '4H', '240'].includes(frame!) ? '4h' : '1h';
+            const size = interval === '1h' ? hour : 4 * hour;
+            const limit = Number(params.get('limit'));
+            const oi = /open-interest|openInterestHist/.test(pathname);
+            const end = Number(params.get(exchange === 'okx' ? 'end' : 'endTime')) || null;
+            calls.push({ venue: exchange, period: interval, limit, oi, end });
+            if (failed && exchange === venue && period === interval && oi) {
+              return new Response('', { status: 429, headers: { 'Retry-After': '120' } });
+            }
+            const last = Math.floor((end ?? clock) / size) * size;
+            const times = Array.from({ length: limit }, (_, i) => last - (limit - 1 - i) * size);
+            const values = times.map(ts => {
+              if (!oi) return [ts, '', '', '', failed ? '5' : '99', '', '50', '50'];
+              if (exchange === 'binance') return { timestamp: ts, sumOpenInterest: '10', sumOpenInterestValue: '50' };
+              if (exchange === 'okx') return [ts, '100', '10', '50'];
+              return { timestamp: ts, openInterest: '20' };
+            });
+            if (exchange === 'binance') return Response.json(values);
+            if (exchange === 'okx') return Response.json({ code: '0', data: values.reverse() });
+            return Response.json({ retCode: 0, result: { list: values.reverse() } });
+          },
+        });
+        clients.fetchBulkPerpMarkets = async () => ({ rows: [], venueStatus: {} });
+        clients.fetchBinanceOpenInterestBatch = async () => new Map();
+        return { store, feed: createTokenRegimeFeed({ store, clients, now: () => clock }) };
+      };
+      let stack = open();
+      const read = () => stack.store.queryPerpBars('bn', period, first, bucket).filter(b => b.exchange === venue);
+      try {
+        stack.feed.saveWatchedToken({ symbol: 'BN', chains: [] });
+        const firstPoll = await stack.feed.pollOnce();
+        assert.equal(read().length, 100);
+        assert.equal(read()[0]!.oiCoin, null);
+        assert.match(firstPoll.sources.find(s => s.key === 'history_oi')!.error!, new RegExp(`${venue} ${period} 缺 100 桶`));
+        const coverage = stack.feed.detailView('bn', '30d', period).perpVenueCoverage.find(v => v.exchange === venue)!;
+        assert.match(coverage.error!, /历史 OI 覆盖不足/);
+        stack.store.upsertPerpBars([{ ...read()[1]!, oiCoin: 77, oiUsd: 385 }]);
+        calls.length = 0;
+        clock += 60_000;
+        await stack.feed.pollOnce(undefined, { forceSlow: true });
+        assert.equal(calls.filter(c => c.venue === venue).length, 0, '手动轮不绕过 429 冷却');
+        if (restart) {
+          stack.feed.close();
+          stack = open();
+          const gap = stack.store.perpOiGaps('bn', clock).find(g => g.exchange === venue && g.interval === period);
+          assert.deepEqual([gap?.missing, gap?.retryAt], [99, start + 120_000]);
+          await stack.feed.pollOnce(undefined, { forceSlow: true });
+          assert.equal(calls.filter(c => c.venue === venue).length, 0, '重启后仍遵守 429 冷却');
+        }
+        calls.length = 0;
+        failed = false;
+        clock += rollover ? step : 60_000;
+        await stack.feed.pollOnce();
+        assert.equal(read()[0]!.oiCoin, 10, '最老桶补齐');
+        assert.deepEqual([read()[1]!.oiCoin, read()[1]!.closePrice, read()[98]!.closePrice], [77, 5, 5]);
+        assert.equal(read().filter(b => b.oiCoin === null).length, 0);
+        assert.deepEqual(calls.filter(c => c.limit === 100 && c.period === period), [
+          { venue, period, limit: 100, oi: true, end: rollover ? bucket + step - 1 : null },
+        ], '仅缺口所使用单次扩大后的 OI 请求');
+        if (!restart && period === '4h') assert.equal(calls.filter(c => c.period === period).length, 1, '4h 提前重试只补 OI');
+        calls.length = 0;
+        clock += 60_000;
+        const next = await stack.feed.pollOnce();
+        assert.equal(calls.some(c => c.limit === 100 && c.period === period), false);
+        if (!rollover) assert.equal(next.sources.find(s => s.key === 'history_oi')!.degraded, false);
+        stack.feed.close();
+        stack = open();
+        calls.length = 0;
+        clock += 60_000;
+        await stack.feed.pollOnce();
+        assert.equal(read()[0]!.oiCoin, 10);
+        assert.equal(calls.some(c => c.limit === 100 && c.period === period), false, '已补齐重启后保持增量');
+      } finally { stack.feed.close(); }
+    });
+  });
+}
+
+test('#266 缺口持续时指数退避，明确无合约不反复回补', async t => {
+  const { f, clients } = fixture();
+  const store = createTokenRegimeStore();
+  const feed = createTokenRegimeFeed({ store, clients, now: () => f.now });
+  t.after(() => feed.close());
+  const calls: string[] = [];
+  clients.fetchBulkPerpMarkets = async () => ({ rows: [], venueStatus: {} });
+  clients.fetchTokenPerpHistory = async (tokenId, _symbol, interval, limit, _signal, plan) => {
+    calls.push(`${interval}:${limit}:${[...plan!.keys()]}`);
+    return [...plan!.keys()].map(exchange => ({
+      exchange, ok: exchange === 'binance', notListed: exchange !== 'binance',
+      bars: exchange === 'binance' ? [{ ...hourlyBar(exchange, bucket - 60 * hour, 10), tokenId, interval, oiCoin: null, oiUsd: null }] : [],
+      latestOiCoin: null, latestFunding8h: null, error: null,
+    }));
+  };
+  feed.saveWatchedToken({ symbol: 'BN', chains: [] });
+  for (let i = 0; i < 4; i++, f.now += 60_000) await feed.pollOnce();
+  assert.deepEqual(calls, ['1h:100:binance,okx,bybit', '4h:100:binance,okx,bybit',
+    '1h:100:binance', '4h:100:binance', '1h:24:binance', '1h:100:binance', '4h:100:binance']);
+});
+
+test('#266 最早一页持续缺数时仍轮转后续窗口，不让单个旧缺口挡住近期修复', async t => {
+  const { f, clients } = fixture();
+  const store = createTokenRegimeStore();
+  const feed = createTokenRegimeFeed({ store, clients, now: () => f.now });
+  t.after(() => feed.close());
+  feed.saveWatchedToken({ symbol: 'BN', chains: [] });
+  const holes = [bucket - 210 * hour, bucket - 80 * hour];
+  store.upsertPerpBars(holes.map(ts => ({ ...hourlyBar('binance', ts, 1), oiCoin: null, oiUsd: null })));
+  const windows: number[] = [];
+  clients.fetchBulkPerpMarkets = async () => ({ rows: [], venueStatus: {} });
+  clients.fetchTokenPerpHistory = async (_id, _symbol, interval, _limit, _signal, plan) => {
+    const target = plan?.get('binance')?.gaps?.[0];
+    if (interval !== '1h' || !target) return [];
+    windows.push(target.bucketTs);
+    if (target.bucketTs === holes[0]) return [];
+    return [{ exchange: 'binance', ok: true, bars: [hourlyBar('binance', target.bucketTs, 50)],
+      latestOiCoin: null, latestFunding8h: null, error: null }];
+  };
+  for (let i = 0; i < 3; i++, f.now += 60_000) await feed.pollOnce();
+  assert.deepEqual(windows, [...holes, holes[0]]);
+  assert.equal(store.perpOiGaps('bn', f.now)[0]?.missing, 1);
 });
 
 test('P1-20 OKX/Bybit 严格校验业务码与结构化 notListed，临时业务错误与含“无”字报错不误封 100 根回补', async () => {

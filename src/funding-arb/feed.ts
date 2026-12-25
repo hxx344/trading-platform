@@ -6,6 +6,7 @@ import { anySignal } from '../any-signal.mjs';
 import { ContractError } from '../contracts.ts';
 import { markImmutableView } from '../read-view-server.ts';
 import type { FeishuCard } from '../service/feishu-card.ts';
+import type { RenderPendingAlerts } from '../service/feishu.ts';
 import type { PerpetualFundingHistoryReport, PerpetualFundingLeg } from '../vendor/perpetual-funding-history.ts';
 import { fundingBackfill } from './backfill.ts';
 import { projectBasis } from './basis.ts';
@@ -118,7 +119,7 @@ export interface FundingArbFeedOptions {
   externalFetchImpl?: (url: string, init: RequestInit) => Promise<Response>;
   enableExternalFallback?: boolean;
   alertRobotName?: string | null;
-  alertNotify?: (text: string, card?: FeishuCard, eventKeys?: readonly string[]) => boolean;
+  alertNotify?: (text: string, card?: FeishuCard, eventKeys?: readonly string[], renderPending?: RenderPendingAlerts) => boolean;
   alertSendTest?: (text: string, card?: FeishuCard) => Promise<void>;
 }
 
@@ -507,7 +508,7 @@ export function createFundingArbFeed(options: FundingArbFeedOptions = {}): Fundi
       let delivered: 'sent' | 'no_robot' | 'failed' = 'no_robot';
       if (options.alertNotify) {
         try {
-          delivered = options.alertNotify(action.text, action.card, action.eventKeys) ? 'sent' : 'failed';
+          delivered = options.alertNotify(action.text, action.card, action.eventKeys, action.renderPending) ? 'sent' : 'failed';
         } catch {
           delivered = 'failed';
         }

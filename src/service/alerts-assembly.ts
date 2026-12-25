@@ -10,7 +10,7 @@ import { redactDiagnostic } from '../redact-diagnostic.ts';
 import { openAlertFallback } from './alert-fallback.ts';
 import { openAlertPolicy } from './alert-policy.ts';
 import type { FeishuSecret, ServiceConfig, ServiceSecrets } from './config.ts';
-import { MONITOR_OUTBOX_FILE, sendFeishu, type EventRow, type Notifier, type NotifierOptions } from './feishu.ts';
+import { MONITOR_OUTBOX_FILE, sendFeishu, type EventRow, type Notifier, type NotifierOptions, type RenderPendingAlerts } from './feishu.ts';
 import { openAlertSettings, type AlertCategory, type AlertGroup } from './feishu-alerts.ts';
 import { buildDirectAlertPayload, buildTextAlertPayload, type FeishuCard } from './feishu-card.ts';
 import type { ServiceLifecycle } from './lifecycle.ts';
@@ -91,7 +91,7 @@ export function readExecutorEventRows(db: DatabaseSync, after: number, limit: nu
 export interface MonitorRobot {
   readonly name: string;
   readonly secret: FeishuSecret;
-  queue(text: string, card?: FeishuCard, category?: AlertCategory, onceKeys?: readonly string[]): boolean;
+  queue(text: string, card?: FeishuCard, category?: AlertCategory, onceKeys?: readonly string[], renderPending?: RenderPendingAlerts): boolean;
   sendTextTest(text: string): Promise<void>;
   sendDirectTest(text: string, card?: FeishuCard): Promise<void>;
 }
@@ -219,7 +219,9 @@ export function createAlertInfra(input: AlertInfraInput) {
   const buildMonitorRobot = (secret: FeishuSecret, name: string, target: Notifier): MonitorRobot => ({
     name,
     secret,
-    queue: (text, card, category, onceKeys) => target.enqueue(text, { card, category, ...(onceKeys?.length ? { onceKeys } : {}) }).accepted,
+    queue: (text, card, category, onceKeys, renderPending) => target.enqueue(text, {
+      card, category, ...(onceKeys?.length ? { onceKeys, renderPending } : {}),
+    }).accepted,
     sendTextTest: text => sendFeishu(
       secret,
       buildTextAlertPayload(text, Date.now(), { redact: redactDiagnostic }),

@@ -2,15 +2,23 @@
 // 覆盖 4 类告警触发、CEX 内部归集屏蔽与大额充所幂等去重、同集合按币 OI 骤降校验、
 // 资金费率坍塌多所校验、冷却抑制、409 stale_revision 乐观锁、测试卡片 60s 冷却。
 import assert from 'node:assert/strict';
+import { join } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import test from 'node:test';
 import { ContractError } from '../src/contracts.ts';
+import { createNotifier, MONITOR_OUTBOX_FILE } from '../src/service/feishu.ts';
+import { tokenRegimeCategory } from '../src/service/feishu-alerts.ts';
 import type { FeishuCard } from '../src/service/feishu-card.ts';
 import {
   createTokenRegimeAlertEngine,
   DEFAULT_TOKEN_REGIME_ALERT_CONFIG,
 } from '../src/token-regime/alerts.ts';
 import { createTokenRegimeStore } from '../src/token-regime/store.ts';
+import { createTokenRegimeClients } from '../src/token-regime/clients.ts';
+import { TOKEN_REGIME_DB_FILE } from '../src/token-regime/contracts.ts';
+import { createTokenRegimeFeed } from '../src/token-regime/feed.ts';
 import type { OnchainTransferRecord } from '../src/token-regime/types.ts';
+import { withTempDir } from './helpers/temp-dir.ts';
 
 function setupEngine(initialNow = Date.UTC(2026, 11, 11, 12, 0, 0)) {
   let clock = initialNow;
@@ -44,6 +52,114 @@ function setupEngine(initialNow = Date.UTC(2026, 11, 11, 12, 0, 0)) {
     getNow: () => clock,
     advance: (ms: number) => { clock += ms; },
   };
+}
+
+for (const fault of ['false', 'throw', 'ack', 'rapid', 'history'] as const) {
+  test(`#278 真实阶段采样与双库交接，故障 ${fault} 后按原事件恢复，成功重启不重复`, async () => {
+    await withTempDir('tp-regime-switch-', async dir => {
+      const t0 = Date.UTC(2026, 11, 20, 12);
+      let clock = t0, price = 1.56;
+      let reject = fault === 'false' || fault === 'rapid';
+      const keys: string[] = [];
+      const open = (withRobot = true) => {
+        const store = createTokenRegimeStore({ dir });
+        const clients = createTokenRegimeClients({ now: () => clock, fetchImpl: async () => Response.json([]) });
+        clients.fetchBulkPerpMarkets = async () => ({
+          rows: [
+            { exchange: 'bybit', symbol: 'STRNUSDT', base: 'STRN', price, change24hPct: 12, fundingRate8h: 0.00072,
+              fundingAnnualizedPct: 78.8, oiCoin: 40_000, oiUsd: 55_000, volume24hUsd: 200_000, updatedAt: clock },
+            { exchange: 'gate', symbol: 'STRN_USDT', base: 'STRN', price, change24hPct: 12, fundingRate8h: 0.00025,
+              fundingAnnualizedPct: 27.4, oiCoin: 10_000, oiUsd: 13_000, volume24hUsd: 50_000, updatedAt: clock },
+          ], venueStatus: {},
+        });
+        clients.fetchTokenPerpHistory = async () => [];
+        clients.fetchBinanceOpenInterestBatch = async () => new Map();
+        const notifier = createNotifier({
+          file: join(dir, MONITOR_OUTBOX_FILE),
+          feishu: { webhook: 'https://open.feishu.cn/open-apis/bot/v2/hook/test-hook', secret: null },
+          events: () => [], latestSeq: () => 0, now: () => clock, log: () => {},
+          fetchImpl: async () => { throw new Error('离线测试禁止真实发送'); },
+        });
+        const feed = createTokenRegimeFeed({
+          store, clients, now: () => clock, debounceRounds: 1, alertRobotName: withRobot ? 'offline' : null,
+          alertNotify: (text, card, eventKeys) => {
+            keys.push(eventKeys?.[0] ?? '');
+            return !reject && notifier.enqueue(text, { card, category: tokenRegimeCategory(text, card), onceKeys: eventKeys }).accepted;
+          },
+        });
+        return { feed, store, close: () => { feed.close(); notifier.close(); } };
+      };
+      let stack = open();
+      const db = new DatabaseSync(join(dir, TOKEN_REGIME_DB_FILE));
+      const queue = new DatabaseSync(join(dir, MONITOR_OUTBOX_FILE));
+      const queued = () => queue.prepare('SELECT text, card_json FROM outbox ORDER BY id').all();
+      const sample = async (next: number) => {
+        clock += 60_000;
+        price = next;
+        return (await stack.feed.pollOnce()).watchlist[0]!.regime;
+      };
+      try {
+        stack.store.saveWatchedToken({ symbol: 'STRN', chains: [] }, t0);
+        stack.store.upsertPerpBars(Array.from({ length: 29 }, (_, i) => ({
+          tokenId: 'strn', exchange: 'binance', interval: '1h' as const, bucketTs: t0 - (28 - i) * 3_600_000,
+          closePrice: 1 + i * 0.02, oiCoin: 100 + i * 3, oiUsd: 150, fundingRate8h: 0.0001, volumeUsd: 1000,
+        })));
+        stack.feed.saveAlerts({ expectedRevision: 0, config: { ...DEFAULT_TOKEN_REGIME_ALERT_CONFIG, enabled: true,
+          watchRegimes: ['controlled_markup', 'high_washout'], oiDrop1hPct: null, oiDrop4hPct: null } });
+        assert.equal(await sample(1.56), 'controlled_markup');
+        if (fault === 'history') {
+          db.exec("CREATE TRIGGER fail BEFORE INSERT ON regime_history BEGIN SELECT RAISE(ABORT, 'history'); END");
+          assert.equal(await sample(1.38), 'controlled_markup');
+          assert.equal(queued().length, 0);
+          db.exec('DROP TRIGGER fail');
+        }
+        if (fault === 'throw') queue.exec("CREATE TRIGGER fail BEFORE INSERT ON outbox BEGIN SELECT RAISE(ABORT, 'outbox'); END");
+        if (fault === 'ack') db.exec("CREATE TRIGGER fail BEFORE INSERT ON alert_history BEGIN SELECT RAISE(ABORT, 'ack'); END");
+        assert.equal(await sample(1.38), 'high_washout');
+        assert.equal(stack.store.listRegimeHistory('strn').length, 1);
+        assert.equal(queued().length, fault === 'ack' || fault === 'history' ? 1 : 0);
+        assert.match(keys[0]!, /^token-regime:switch:/);
+        if (fault !== 'history') {
+          assert.equal(stack.store.pendingRegimeSwitches('strn')[0]?.eventKey, keys[0]);
+          assert.equal(stack.store.getAlertStates().has('regime_switch:strn:high_washout'), false);
+        }
+        if (fault === 'rapid') {
+          assert.equal(await sample(1.56), 'controlled_markup');
+          assert.equal(await sample(1.38), 'high_washout');
+          assert.equal(stack.store.pendingRegimeSwitches('strn').length, 3);
+        }
+        if (fault === 'throw') queue.exec('DROP TRIGGER fail');
+        if (fault === 'ack') db.exec('DROP TRIGGER fail');
+        reject = false;
+        if (fault === 'throw') {
+          stack.close();
+          stack = open(false);
+          await sample(1.38);
+          assert.equal(stack.store.pendingRegimeSwitches('strn').length, 1, '机器人暂缺不能吞掉旧事件');
+          assert.equal(queued().length, 0);
+        }
+        if (fault !== 'false') { stack.close(); stack = open(); }
+        stack.feed.stateView();
+        assert.equal(queued().length, fault === 'ack' || fault === 'history' ? 1 : 0, '只读请求不补发');
+        assert.equal(await sample(1.38), 'high_washout');
+        if (fault !== 'history') assert.equal(keys[0], keys[1]);
+        assert.equal(stack.store.pendingRegimeSwitches('strn').length, 0);
+        const expected = fault === 'rapid' ? 2 : 1;
+        assert.equal(queued().length, expected);
+        assert.equal(stack.feed.alertsView().history.filter(r => r.delivered === 'sent').length, expected);
+        assert.equal(new Set(keys).size, expected, '同目标冷却内不重复，另一目标单独补交');
+        assert.match(String(queued()[0]!.card_json), /切换价 \$1\.3800/);
+        stack.close();
+        stack = open();
+        await sample(1.38);
+        assert.equal(queued().length, expected);
+      } finally {
+        db.close();
+        queue.close();
+        stack.close();
+      }
+    });
+  });
 }
 
 test('乐观锁保存：expectedRevision 不一致返回 409 stale_revision', () => {

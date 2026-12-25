@@ -9,6 +9,16 @@ import { calculateAnnualizedReturns, calculateMonthlyPerformance, type Annualize
 import { cashFlowEvidence, type CashFlowEvidence, type CashFlowRecord } from './cash-flows.ts';
 import type { DailyChangeReport } from './daily-changes.ts';
 import type { EvmWalletsView } from './evm-wallets.ts';
+import type { AssetSpotShieldView } from './spot-shield-guardian.ts';
+export type {
+  ActiveSpotShieldAlertView,
+  AssetSpotShieldView,
+  ConsolidatedHypeDeltaView,
+  HyperCoreShortLeg,
+  LendingMarketHealthView,
+  SpotShieldAccountView,
+  SpotToPerpTopUpAdvice,
+} from './spot-shield-guardian.ts';
 
 /** Kept in the `import-info` setting by import.ts. */
 /** `importId` is random per import, so two imports in the same millisecond still differ (sync-lock.ts compares the raw value). */
@@ -36,7 +46,14 @@ export type LedgerSummary = {
   byExchange: ExchangeTotal[];
 };
 /** `evmWallets` is null before the import; the wallets' full addresses and the key are never part of it. */
-export type AssetLedgerView = Imported & { today: string; ledger: Omit<Ledger, 'history' | 'evmWallets'> | null; rows: Asset[]; summary: LedgerSummary | null; evmWallets: EvmWalletsView | null };
+export type AssetLedgerView = Imported & {
+  today: string;
+  ledger: Omit<Ledger, 'history' | 'evmWallets'> | null;
+  rows: Asset[];
+  summary: LedgerSummary | null;
+  evmWallets: EvmWalletsView | null;
+  spotShield?: AssetSpotShieldView | null;
+};
 /** The workbook import's preview (A-6, POST /api/asset/import); the ImportReply below is its answer: a preview, or the ledger after an apply or a repeat. */
 export type ImportSummary = { source: string; rows: number; periods: number; baselineDate: string; baselineTotal: number; resultingRows: number; retained: string[] };
 export type ImportReply =

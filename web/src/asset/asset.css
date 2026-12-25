@@ -514,3 +514,92 @@
 .asset-desk .variational-session-actions .variational-session-remove{border:1px solid var(--destructive);background:transparent;color:var(--destructive)}
 .asset-desk .variational-session-actions button:disabled{opacity:.55;cursor:default}
 @media(max-width:600px){.asset-desk .variational-session-field input{font-size:16px}.asset-desk .variational-session-actions button{flex:1 1 auto}}
+
+/* 策略 5C：跨链借贷健康度（HyperLend E-Mode / Aave v3 HF）与 HyperCore Spot USDC 热备盾面板（全部采用平台语义设计令牌，零内联样式） */
+.asset-desk .shield-badge-critical { color: var(--destructive); background: color-mix(in srgb, var(--destructive) 16%, transparent); font-weight: 600 }
+.asset-desk .spot-shield-overview-body { display: grid; gap: var(--space-sm); padding: 12px 14px; min-width: 0 }
+.asset-desk .spot-shield-overview-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 8px }
+.asset-desk .spot-shield-callout { display: flex; align-items: flex-start; gap: 8px; padding: 8px 10px; border-radius: var(--radius-sm); border: 1px solid var(--warning-border); background: var(--warning-surface); color: var(--warning); font-size: 12px; line-height: 1.5; min-width: 0 }
+.asset-desk .spot-shield-callout.critical { border-color: color-mix(in srgb, var(--destructive) 45%, transparent); background: color-mix(in srgb, var(--destructive) 14%, transparent); color: var(--destructive) }
+.asset-desk .spot-shield-callout > svg { flex: none; margin-top: 2px }
+.asset-desk .spot-shield-callout strong { display: block; color: var(--foreground); font-weight: 600; overflow-wrap: anywhere }
+.asset-desk .spot-shield-callout p { margin: 3px 0 0; overflow-wrap: anywhere }
+.asset-desk .spot-shield-mini-row { display: grid; gap: 5px; padding: 8px 10px; border: 1px solid var(--border); border-radius: var(--radius-sm); background: var(--surface-1); min-width: 0 }
+.asset-desk .spot-shield-mini-head, .asset-desk .spot-shield-mini-meta { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: baseline; gap: 4px 8px; font-size: 12px }
+.asset-desk .spot-shield-mini-head small, .asset-desk .spot-shield-mini-meta { font-size: 11px; color: var(--subtle-foreground) }
+
+.asset-desk .spot-shield-meter { display: block; width: 100%; height: 9px; border: 0; border-radius: 999px; background: var(--surface-3); overflow: hidden; appearance: none; -webkit-appearance: none }
+.asset-desk .spot-shield-meter::-webkit-progress-bar { background: var(--surface-3); border-radius: 999px }
+.asset-desk .spot-shield-meter::-webkit-progress-value { background: var(--positive); border-radius: 999px; transition: width .2s ease }
+.asset-desk .spot-shield-meter::-moz-progress-bar { background: var(--positive); border-radius: 999px }
+.asset-desk .spot-shield-meter.warn::-webkit-progress-value { background: var(--warning) }
+.asset-desk .spot-shield-meter.warn::-moz-progress-bar { background: var(--warning) }
+.asset-desk .spot-shield-meter.danger::-webkit-progress-value { background: var(--destructive) }
+.asset-desk .spot-shield-meter.danger::-moz-progress-bar { background: var(--destructive) }
+.asset-desk .spot-shield-meter.idle::-webkit-progress-value { background: var(--subtle-foreground) }
+.asset-desk .spot-shield-meter.idle::-moz-progress-bar { background: var(--subtle-foreground) }
+
+.asset-desk .spot-shield-page { display: grid; gap: var(--space-sm); min-width: 0 }
+.asset-desk .spot-shield-head-right { margin-left: auto; display: flex; flex-wrap: wrap; align-items: center; gap: 10px }
+.asset-desk .spot-shield-badge-right { margin-left: auto }
+.asset-desk .spot-shield-thresholds-bar { display: grid; gap: 6px; padding: 10px 14px; font-size: 12px; line-height: 1.6; color: var(--muted-foreground); background: var(--surface-1); overflow-wrap: anywhere }
+.asset-desk .spot-shield-thresholds-bar strong { color: var(--foreground); font-weight: 600 }
+.asset-desk .spot-shield-thresholds-bar code { padding: 1px 5px; border-radius: 4px; background: var(--surface-3); font-family: var(--font-number); font-size: 11px }
+.asset-desk .spot-shield-header-panel > .notice { margin: 10px 14px }
+.asset-desk .spot-shield-account { display: grid; gap: 0; min-width: 0 }
+
+.asset-desk .spot-shield-banner { display: flex; align-items: flex-start; gap: 10px; margin: 10px 14px 0; padding: 10px 12px; border-radius: var(--radius-sm); border: 1px solid var(--warning-border); background: var(--warning-surface); color: var(--warning); font-size: 12px; line-height: 1.55; min-width: 0 }
+.asset-desk .spot-shield-banner.critical { border-color: color-mix(in srgb, var(--destructive) 50%, transparent); background: color-mix(in srgb, var(--destructive) 14%, transparent); color: var(--destructive) }
+.asset-desk .spot-shield-banner > svg { flex: none; margin-top: 2px }
+.asset-desk .spot-shield-banner strong { display: block; color: var(--foreground); font-weight: 600; overflow-wrap: anywhere }
+.asset-desk .spot-shield-banner p { margin: 3px 0 0; overflow-wrap: anywhere }
+
+.asset-desk .spot-shield-alerts-list { display: grid; gap: 8px; padding: 10px 14px 0; min-width: 0 }
+.asset-desk .spot-shield-alert-item { display: flex; align-items: flex-start; gap: 10px; padding: 9px 12px; border-radius: var(--radius-sm); border: 1px solid var(--warning-border); background: var(--surface-1); font-size: 12px; line-height: 1.55; min-width: 0 }
+.asset-desk .spot-shield-alert-item.critical { border-color: color-mix(in srgb, var(--destructive) 50%, transparent) }
+.asset-desk .spot-shield-alert-item > svg { flex: none; margin-top: 2px; color: var(--warning) }
+.asset-desk .spot-shield-alert-item.critical > svg { color: var(--destructive) }
+.asset-desk .spot-shield-alert-item > div { flex: 1; min-width: 0 }
+.asset-desk .spot-shield-alert-head { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 6px }
+.asset-desk .spot-shield-alert-item p { margin: 3px 0 0; color: var(--muted-foreground); overflow-wrap: anywhere }
+.asset-desk .spot-shield-alert-item .spot-shield-alert-action { color: var(--foreground); font-weight: 550 }
+
+.asset-desk .spot-shield-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; padding: 12px 14px; min-width: 0 }
+.asset-desk .spot-shield-subcard { display: flex; flex-direction: column; gap: 10px; padding: 12px; border: 1px solid var(--border); border-radius: var(--radius-sm); background: var(--surface-1); min-width: 0 }
+.asset-desk .spot-shield-subhead { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px }
+.asset-desk .spot-shield-subhead h3, .asset-desk .spot-shield-subhead h4 { margin: 0; font-size: 13px; font-weight: 600 }
+.asset-desk .spot-shield-subhead h4 small { display: block; font-size: 11px; font-weight: 400; color: var(--subtle-foreground); margin-top: 1px }
+.asset-desk .spot-shield-delta-summary { margin: 0; font-size: 12px; line-height: 1.55; overflow-wrap: anywhere }
+
+.asset-desk .spot-shield-meter-box { display: grid; gap: 6px }
+.asset-desk .spot-shield-meter-labels, .asset-desk .spot-shield-meter-scale { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 4px 10px; font-size: 11px; color: var(--subtle-foreground) }
+.asset-desk .spot-shield-meter-labels strong { margin-left: 4px; color: var(--foreground); font-family: var(--font-number) }
+
+.asset-desk .spot-shield-kpis { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 8px; margin-top: auto; min-width: 0 }
+.asset-desk .spot-shield-kpis > div { padding: 8px; border: 1px solid var(--border); border-radius: var(--radius-sm); background: var(--card); min-width: 0 }
+.asset-desk .spot-shield-kpis small { display: block; font-size: 11px; color: var(--subtle-foreground) }
+.asset-desk .spot-shield-kpis strong { display: block; margin-top: 3px; font-family: var(--font-number); font-size: 13px; font-weight: 600; overflow-wrap: anywhere }
+
+.asset-desk .spot-shield-lending-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 12px; padding: 0 14px 12px; min-width: 0 }
+.asset-desk .spot-shield-lending-card { display: grid; gap: 8px; padding: 12px; border: 1px solid var(--border); border-radius: var(--radius-sm); background: var(--surface-1); min-width: 0 }
+.asset-desk .spot-shield-hf-hero { display: flex; align-items: baseline; justify-content: space-between; gap: 8px; padding: 6px 0; border-bottom: 1px solid var(--border) }
+.asset-desk .spot-shield-hf-hero span { font-size: 11px; color: var(--subtle-foreground) }
+.asset-desk .spot-shield-hf-hero strong { font-family: var(--font-number); font-size: 18px; font-weight: 650 }
+.asset-desk .spot-shield-lending-rows { display: grid; gap: 4px; font-size: 12px }
+.asset-desk .spot-shield-lending-rows > div { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 4px 8px }
+.asset-desk .spot-shield-lending-rows span { color: var(--subtle-foreground) }
+.asset-desk .spot-shield-lending-rows b { font-family: var(--font-number); font-weight: 550; overflow-wrap: anywhere }
+
+.asset-desk .spot-shield-table-section { border-top: 1px solid var(--border) }
+.asset-desk .spot-shield-section-title { margin: 0; padding: 10px 14px; font-size: 13px; font-weight: 600; background: var(--surface-1); border-bottom: 1px solid var(--border) }
+.asset-desk .spot-shield-advisories { padding: 10px 14px 12px; border-top: 1px solid var(--border); background: var(--surface-1); font-size: 12px; line-height: 1.6 }
+.asset-desk .spot-shield-advisories h4 { display: flex; align-items: center; gap: 6px; margin: 0 0 6px; font-size: 12px; font-weight: 600; color: var(--foreground) }
+.asset-desk .spot-shield-advisories ul { margin: 0; padding-left: 18px; color: var(--muted-foreground); overflow-wrap: anywhere }
+
+@media (max-width: 960px) {
+  .asset-desk .spot-shield-grid, .asset-desk .spot-shield-lending-grid { grid-template-columns: 1fr }
+}
+@media (max-width: 600px) {
+  .asset-desk .spot-shield-head-right { margin-left: 0; width: 100%; justify-content: space-between }
+  .asset-desk .spot-shield-kpis { grid-template-columns: repeat(2, minmax(0, 1fr)) }
+}

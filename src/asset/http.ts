@@ -5,6 +5,7 @@ import { fillsQueryMarket } from './fills-service.ts';
 import { isPositionsExchangeId, type PositionsExchangeId } from './positions-catalog.ts';
 import { AssetBackupError } from './source-import.ts';
 import { IMPORT_MAX_BYTES } from './source-ledger.ts';
+import { emptySpotShieldView } from './spot-shield-guardian.ts';
 import type { AssetStore } from './store.ts';
 import { AssetConflict } from './sync-lock.ts';
 import { AssetInputError, INPUT_INVALID } from './validation.ts';
@@ -12,6 +13,7 @@ import { AssetInputError, INPUT_INVALID } from './validation.ts';
 const UNAVAILABLE = /D1_|SQLITE|database disk image is malformed|decrypt|OperationError|fetch failed|network|aborted|timeout/i;
 const PERIOD_ID = /^[0-9A-Za-z-]{1,80}$/;
 const POSITIONS_QUERY_KEYS = new Set(['schemaVersion', 'exchange', 'wait']);
+const SPOT_SHIELD_QUERY_KEYS = new Set(['refresh']);
 const notConfigured = () => ({ status: 404, body: { code: 'not_found', message: '本服务没有配置资产账本' } });
 const noSession = () => ({ status: 404, body: { code: 'not_found', message: '本服务未启用共享 Variational 会话' } });
 
@@ -43,6 +45,7 @@ export type AssetHttpViews = Pick<AssetStore,
   | 'connect' | 'disconnect' | 'saveAsterAccount' | 'deleteAsterAccount'
   | 'saveEvmKey' | 'deleteEvmKey' | 'addEvmWallet' | 'editEvmWallet' | 'deleteEvmWallet' | 'refreshEvmWallets'
 > & {
+  spotShield?: AssetStore['spotShield'];
   variationalSession?: Pick<NonNullable<AssetStore['variationalSession']>, 'view' | 'update' | 'refreshNow' | 'remove'>;
 };
 
@@ -130,6 +133,37 @@ export function assetHttp(asset: AssetHttpViews | undefined): ModuleHttp {
         if (!market) return { status: 400, body: { code: 'invalid_query', message: '不支持的成交查询参数' } };
         try { return { status: 200, body: await asset.fills(market) }; }
         catch { return { status: 503, body: { code: 'unavailable', message: '成交服务暂不可用，请稍后重试' } }; }
+      },
+    },
+    {
+      method: 'GET', path: '/api/asset/spot-shield',
+      async handle({ url, access, signal }) {
+        if (!asset) return notConfigured();
+        // D4：仅限登录会话访问（未登录由上层 HTTP 宿主拦截 401，只读 API 令牌显式拒绝 403）
+        if (access !== 'session') {
+          return { status: 403, body: { code: 'forbidden', message: '跨链借贷与热备盾视图仅限登录会话访问' } };
+        }
+        if (signal.aborted) return { kind: 'disconnect' };
+        for (const key of url.searchParams.keys()) {
+          if (!SPOT_SHIELD_QUERY_KEYS.has(key)) {
+            return { status: 400, body: { code: 'invalid_query', message: '不支持的热备盾查询参数' } };
+          }
+        }
+        const refreshes = url.searchParams.getAll('refresh');
+        if (refreshes.length > 1 || (refreshes.length === 1 && refreshes[0] !== '0' && refreshes[0] !== '1')) {
+          return { status: 400, body: { code: 'invalid_query', message: 'refresh 须为 0 或 1' } };
+        }
+        const refresh = refreshes[0] === '1';
+        const data = await read(async () => {
+          if (asset.spotShield) return await asset.spotShield({ refresh, signal });
+          const ledgerData = await asset.ledger();
+          return ledgerData.spotShield ?? emptySpotShieldView({
+            imported: ledgerData.imported,
+            generation: ledgerData.generation,
+          });
+        });
+        if (signal.aborted) return { kind: 'disconnect' };
+        return { status: 200, body: data };
       },
     },
     {

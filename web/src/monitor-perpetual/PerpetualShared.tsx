@@ -16,12 +16,20 @@ export type ScannerRowCapital = { capitalPercent: number | null; reason: string 
 export type ScannerRowRoc = { rocPercent: number | null; fundingRocAnnualizedPercent: number | null; fundingAvailable: boolean; reason: string };
 export type ScannerRowBreakEven = ReturnType<typeof scannerCapitalMetrics>['breakEven'];
 
-export const sortableScannerColumns = new Set<string>(['fundingSpread', 'depth', 'annualized', 'volume', 'openInterest', 'quote', 'spread', 'capital', 'roc', 'history24h', 'history7d', 'history30d', 'quality']);
+export const sortableScannerColumns = new Set<string>(['fundingSpread', 'fundingStability30d', 'depth', 'annualized', 'volume', 'openInterest', 'quote', 'spread', 'capital', 'roc', 'history24h', 'history7d', 'history30d', 'quality']);
 export const primaryColumns: readonly ScannerColumnId[] = ['pair', 'spread', 'fundingSpread', 'quote'];
 export const rankColumns = [
   ...primaryColumns.map(id => SCANNER_COLUMNS.find(column => column.id === id)!),
   { id: 'tradeEntry' } as const,
   ...SCANNER_COLUMNS.filter(column => !primaryColumns.includes(column.id)),
+];
+export const fundingPrimaryColumns: readonly ScannerColumnId[] = ['pair', 'fundingSpread', 'fundingStability30d', 'depth'];
+const fundingSecondaryHistoryColumns: readonly ScannerColumnId[] = ['history30d', 'history7d', 'history24h'];
+export const fundingRankColumns = [
+  ...fundingPrimaryColumns.map(id => SCANNER_COLUMNS.find(column => column.id === id)!),
+  { id: 'tradeEntry' } as const,
+  ...fundingSecondaryHistoryColumns.map(id => SCANNER_COLUMNS.find(column => column.id === id)!),
+  ...SCANNER_COLUMNS.filter(column => !fundingPrimaryColumns.includes(column.id) && !fundingSecondaryHistoryColumns.includes(column.id)),
 ];
 export const emptyQuotes: PerpetualQuote[] = [];
 export const emptyExchanges: PerpetualExchange[] = [];

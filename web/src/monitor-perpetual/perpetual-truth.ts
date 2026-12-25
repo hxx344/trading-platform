@@ -1,6 +1,7 @@
 import type { PerpetualDepthVerifyEntry, PerpetualDepthVerifyReport } from '../../../src/monitor/perpetual-depth-verify.ts';
 import { isShortTermFresh, pairQualityShortTerm, type PerpetualQualityReport } from '../../../src/vendor/perpetual-quality.ts';
-import { perpetualSpreadKey, type PerpetualFilters, type PerpetualSpread } from '../../../src/vendor/perpetual-spreads.ts';
+import { scannerDataStabilityForPair, type PerpetualScannerDataReport } from '../../../src/vendor/perpetual-scanner-data.ts';
+import { normalizedFunding8h, perpetualSpreadKey, type PerpetualFilters, type PerpetualSpread } from '../../../src/vendor/perpetual-spreads.ts';
 import { parseScannerRangeInputs, type ScannerRangeInputs } from './perpetual-scanner-filters.ts';
 
 export const PERPETUAL_TRUTH_PREFS_KEY = 'market-monitor:perpetual-truth:v1';
@@ -12,8 +13,39 @@ export const AUTO_DEPTH_VERIFY_EXCHANGES = new Set(['binance', 'bybit', 'okx', '
 
 export type TruthPresetId = 'crossex-funding-20k' | 'crossex-spread-20k' | 'funding-20k';
 
+export interface FundingStabilityFilter {
+  enabled: boolean;
+  /** Minimum 30d positive net-funding day percentage (0..100). */
+  minPositiveRatio30d: number | null;
+  /** Minimum 7d positive net-funding day percentage (0..100). */
+  minPositiveRatio7d: number | null;
+  /** Maximum consecutive negative net-funding days within 30d (0..30). */
+  maxLongestNegativeDays30d: number | null;
+  /** Maximum cumulative funding drawdown within 30d in percentage points (0..100). */
+  maxDrawdown30dPercent: number | null;
+  requirePositiveNet30d: boolean;
+  requirePositiveNet7d: boolean;
+  requirePositiveCurrent8h: boolean;
+}
+
+export const defaultStrictFundingStabilityFilter: FundingStabilityFilter = {
+  enabled: true,
+  minPositiveRatio30d: 80,
+  minPositiveRatio7d: 70,
+  maxLongestNegativeDays30d: 2,
+  maxDrawdown30dPercent: 0.15,
+  requirePositiveNet30d: true,
+  requirePositiveNet7d: true,
+  requirePositiveCurrent8h: true,
+};
+
+export const defaultDisabledFundingStabilityFilter: FundingStabilityFilter = {
+  ...defaultStrictFundingStabilityFilter,
+  enabled: false,
+};
+
 export interface PerpetualTruthPreferences {
-  version: 1;
+  version: 2;
   /** Target single-leg notional in USDT for auto-depth & manual execution checks. */
   targetNotional: number;
   activePreset: TruthPresetId | null;
@@ -25,10 +57,11 @@ export interface PerpetualTruthPreferences {
   minTopBookUsd: number | null;
   minPersistenceSec: number | null;
   onlyDepthVerified: boolean;
+  fundingStability: FundingStabilityFilter;
 }
 
 export const defaultPerpetualTruthPreferences: PerpetualTruthPreferences = {
-  version: 1,
+  version: 2,
   targetNotional: DEFAULT_TARGET_NOTIONAL,
   activePreset: null,
   includeHyperliquidInCrossEx: false,
@@ -38,6 +71,13 @@ export const defaultPerpetualTruthPreferences: PerpetualTruthPreferences = {
   minTopBookUsd: null,
   minPersistenceSec: null,
   onlyDepthVerified: false,
+  fundingStability: { ...defaultDisabledFundingStabilityFilter },
+};
+
+export const defaultNewUserPerpetualTruthPreferences: PerpetualTruthPreferences = {
+  ...defaultPerpetualTruthPreferences,
+  excludeDelisting: true,
+  fundingStability: { ...defaultStrictFundingStabilityFilter },
 };
 
 const PRESET_IDS = new Set<string>(['crossex-funding-20k', 'crossex-spread-20k', 'funding-20k']);
@@ -55,14 +95,53 @@ function parseOptionalNumber(value: unknown, min: number, max: number): number |
   return numeric;
 }
 
-export function parsePerpetualTruthPreferences(raw: string | null): PerpetualTruthPreferences {
-  const defaults = (): PerpetualTruthPreferences => ({ ...defaultPerpetualTruthPreferences });
+function parseOptionalInt(value: unknown, min: number, max: number): number | null {
+  const numeric = parseOptionalNumber(value, min, max);
+  return numeric === null ? null : Math.floor(numeric);
+}
+
+export function parseFundingStabilityFilter(raw: unknown, fallbackEnabled = false): FundingStabilityFilter {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    return { ...defaultStrictFundingStabilityFilter, enabled: fallbackEnabled };
+  }
+  const saved = raw as Record<string, unknown>;
+  return {
+    enabled: typeof saved.enabled === 'boolean' ? saved.enabled : fallbackEnabled,
+    minPositiveRatio30d: Object.hasOwn(saved, 'minPositiveRatio30d')
+      ? parseOptionalNumber(saved.minPositiveRatio30d, 0, 100)
+      : defaultStrictFundingStabilityFilter.minPositiveRatio30d,
+    minPositiveRatio7d: Object.hasOwn(saved, 'minPositiveRatio7d')
+      ? parseOptionalNumber(saved.minPositiveRatio7d, 0, 100)
+      : defaultStrictFundingStabilityFilter.minPositiveRatio7d,
+    maxLongestNegativeDays30d: Object.hasOwn(saved, 'maxLongestNegativeDays30d')
+      ? parseOptionalInt(saved.maxLongestNegativeDays30d, 0, 30)
+      : defaultStrictFundingStabilityFilter.maxLongestNegativeDays30d,
+    maxDrawdown30dPercent: Object.hasOwn(saved, 'maxDrawdown30dPercent')
+      ? parseOptionalNumber(saved.maxDrawdown30dPercent, 0, 100)
+      : defaultStrictFundingStabilityFilter.maxDrawdown30dPercent,
+    requirePositiveNet30d: typeof saved.requirePositiveNet30d === 'boolean' ? saved.requirePositiveNet30d : true,
+    requirePositiveNet7d: typeof saved.requirePositiveNet7d === 'boolean' ? saved.requirePositiveNet7d : true,
+    requirePositiveCurrent8h: typeof saved.requirePositiveCurrent8h === 'boolean' ? saved.requirePositiveCurrent8h : true,
+  };
+}
+
+export function parsePerpetualTruthPreferences(
+  raw: string | null,
+  options?: { freshUser?: boolean },
+): PerpetualTruthPreferences {
+  const defaults = (): PerpetualTruthPreferences => options?.freshUser
+    ? { ...defaultNewUserPerpetualTruthPreferences, fundingStability: { ...defaultStrictFundingStabilityFilter } }
+    : { ...defaultPerpetualTruthPreferences, fundingStability: { ...defaultDisabledFundingStabilityFilter } };
+  if (raw === null) return defaults();
   try {
-    const parsed: unknown = JSON.parse(raw ?? 'null');
+    const parsed: unknown = JSON.parse(raw);
     if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return defaults();
     const saved = parsed as Record<string, unknown>;
+    const fundingStability = Object.hasOwn(saved, 'fundingStability')
+      ? parseFundingStabilityFilter(saved.fundingStability, false)
+      : { ...defaultDisabledFundingStabilityFilter };
     return {
-      version: 1,
+      version: 2,
       targetNotional: normalizeTargetNotional(saved.targetNotional),
       activePreset: typeof saved.activePreset === 'string' && PRESET_IDS.has(saved.activePreset) ? saved.activePreset as TruthPresetId : null,
       includeHyperliquidInCrossEx: saved.includeHyperliquidInCrossEx === true,
@@ -72,13 +151,27 @@ export function parsePerpetualTruthPreferences(raw: string | null): PerpetualTru
       minTopBookUsd: parseOptionalNumber(saved.minTopBookUsd, 0, 100_000_000),
       minPersistenceSec: parseOptionalNumber(saved.minPersistenceSec, 0, 180),
       onlyDepthVerified: saved.onlyDepthVerified === true,
+      fundingStability,
     };
   } catch {
     return defaults();
   }
 }
 
-export function countActiveTruthGuards(prefs: PerpetualTruthPreferences): number {
+export function countActiveStabilityRules(filter: FundingStabilityFilter): number {
+  if (!filter.enabled) return 0;
+  let count = 0;
+  if (filter.minPositiveRatio30d !== null) count++;
+  if (filter.minPositiveRatio7d !== null) count++;
+  if (filter.maxLongestNegativeDays30d !== null) count++;
+  if (filter.maxDrawdown30dPercent !== null) count++;
+  if (filter.requirePositiveNet30d) count++;
+  if (filter.requirePositiveNet7d) count++;
+  if (filter.requirePositiveCurrent8h) count++;
+  return count;
+}
+
+export function countActiveTruthGuards(prefs: PerpetualTruthPreferences, fundingMode = true): number {
   let count = 0;
   if (prefs.excludeDelisting) count++;
   if (prefs.maxLegSpreadPercent !== null) count++;
@@ -86,7 +179,52 @@ export function countActiveTruthGuards(prefs: PerpetualTruthPreferences): number
   if (prefs.minTopBookUsd !== null) count++;
   if (prefs.minPersistenceSec !== null && prefs.minPersistenceSec > 0) count++;
   if (prefs.onlyDepthVerified) count++;
+  if (fundingMode && prefs.fundingStability.enabled) count++;
   return count;
+}
+
+export type FundingStabilityFilterState = 'match' | 'pending' | 'missing' | 'reject';
+
+/** Strict 30d/7d settled-funding stability filter (fail-closed on <30d, gaps, stale, error, and Variational). */
+export function evaluateFundingStabilityFilter(
+  row: PerpetualSpread,
+  filter: FundingStabilityFilter,
+  scannerData: Pick<PerpetualScannerDataReport, 'history'> | null | undefined,
+  now: number,
+): FundingStabilityFilterState {
+  if (!filter.enabled) return 'match';
+  if (row.long.exchange === 'variational' || row.short.exchange === 'variational') return 'reject';
+  if (filter.requirePositiveCurrent8h) {
+    const long8h = normalizedFunding8h(row.long, now);
+    const short8h = normalizedFunding8h(row.short, now);
+    if (long8h === null || short8h === null || short8h - long8h <= 0) return 'reject';
+  }
+  const pair = {
+    base: row.base,
+    longKey: `${row.long.exchange}:${row.long.symbol}`,
+    shortKey: `${row.short.exchange}:${row.short.symbol}`,
+    longListedAt: row.long.listedAt,
+    shortListedAt: row.short.listedAt,
+  };
+  const s30 = scannerDataStabilityForPair(scannerData, pair, 720, now);
+  if (!s30 || s30.status === 'pending') return 'pending';
+  if (s30.status !== 'ready' || !s30.metrics || s30.validDays !== 30) return 'missing';
+
+  const m30 = s30.metrics;
+  if (filter.requirePositiveNet30d && (s30.netPercent === null || s30.netPercent <= 0)) return 'reject';
+  if (filter.minPositiveRatio30d !== null && m30.positiveRatio * 100 + 1e-9 < filter.minPositiveRatio30d) return 'reject';
+  if (filter.maxLongestNegativeDays30d !== null && m30.longestNegativeDays > filter.maxLongestNegativeDays30d) return 'reject';
+  if (filter.maxDrawdown30dPercent !== null && m30.maxDrawdownPercent > filter.maxDrawdown30dPercent + 1e-9) return 'reject';
+
+  const need7d = filter.minPositiveRatio7d !== null || filter.requirePositiveNet7d;
+  if (need7d) {
+    const s7 = scannerDataStabilityForPair(scannerData, pair, 168, now);
+    if (!s7 || s7.status === 'pending') return 'pending';
+    if (s7.status !== 'ready' || !s7.metrics || s7.validDays !== 7) return 'missing';
+    if (filter.requirePositiveNet7d && (s7.netPercent === null || s7.netPercent <= 0)) return 'reject';
+    if (filter.minPositiveRatio7d !== null && s7.metrics.positiveRatio * 100 + 1e-9 < filter.minPositiveRatio7d) return 'reject';
+  }
+  return 'match';
 }
 
 export function mergeTruthIntoFilters(filters: PerpetualFilters, truth: PerpetualTruthPreferences): PerpetualFilters {
@@ -123,7 +261,7 @@ export function buildTruthPreset(
         sortBy: 'funding',
         favoritesOnly: false,
       },
-      rangeInputs: parseScannerRangeInputs({ fundingSpread: { min: '0.01' } }),
+      rangeInputs: parseScannerRangeInputs(null),
       truthPatch: {
         activePreset: preset,
         targetNotional,
@@ -134,6 +272,7 @@ export function buildTruthPreset(
         minTopBookUsd: 3000,
         minPersistenceSec: 30,
         onlyDepthVerified: false,
+        fundingStability: { ...defaultStrictFundingStabilityFilter },
       },
     };
   }
@@ -158,6 +297,7 @@ export function buildTruthPreset(
         minTopBookUsd: 5000,
         minPersistenceSec: 15,
         onlyDepthVerified: false,
+        fundingStability: { ...defaultDisabledFundingStabilityFilter },
       },
     };
   }
@@ -170,7 +310,7 @@ export function buildTruthPreset(
       sortBy: 'funding',
       favoritesOnly: false,
     },
-    rangeInputs: parseScannerRangeInputs({ fundingSpread: { min: '0.01' } }),
+    rangeInputs: parseScannerRangeInputs(null),
     truthPatch: {
       activePreset: 'funding-20k',
       targetNotional,
@@ -180,6 +320,7 @@ export function buildTruthPreset(
       minTopBookUsd: 2000,
       minPersistenceSec: 30,
       onlyDepthVerified: false,
+      fundingStability: { ...defaultStrictFundingStabilityFilter },
     },
   };
 }

@@ -1,6 +1,7 @@
 // 源自 project-aggregation 工作台 modules/monitor/lib/perpetual-funding-history.ts（提交 c84ba27）。
 import type { SettledFundingRecord, FundingHistoryRange } from './exchange-funding-history.mjs';
 import { settlementSlot, type SettlementSchedule } from './funding-schedule.ts';
+import type { CanonicalWindowStability } from './perpetual-funding-stability.ts';
 
 export const PERPETUAL_FUNDING_REFRESH_MS = 300_000;
 export const PERPETUAL_FUNDING_STALE_MS = 615_000;
@@ -52,6 +53,8 @@ export interface FundingWindowTotal {
   shortCount: number;
   status: 'ready' | 'pending' | 'partial' | 'stale' | 'error' | 'unsupported';
   reason: string;
+  /** Optional bidirectional 3/7/30d settled stability attached when requested by scanner-data. */
+  stability?: CanonicalWindowStability;
 }
 
 export interface SettlementGap extends FundingHistoryRange { interval: number }

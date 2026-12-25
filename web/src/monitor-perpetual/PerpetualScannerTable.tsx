@@ -83,7 +83,7 @@ export interface PerpetualScannerTableProps {
   onUpdateFilters: (update: Partial<PerpetualFilters>) => void;
   onChangeScannerSort: (column: ScannerSortColumn, leg?: 'long' | 'short') => void;
   onInspect: (row: PerpetualSpread, toggle?: boolean, tab?: DetailTab, previewOnly?: boolean) => void;
-  onOpenChart: (row: PerpetualSpread) => void;
+  onOpenChart: (row: PerpetualSpread, days?: 3 | 7 | 30) => void;
   onToggleFavorite: (row: PerpetualSpread) => void;
   onToggleGroup: (base: string) => void;
   onToggleGrouping: () => void;
@@ -92,6 +92,8 @@ export interface PerpetualScannerTableProps {
   onConfigureAlert: (row: PerpetualSpread) => void;
   onBlockPair: (row: PerpetualSpread) => void;
   onResetFilters: () => void;
+  stabilityFilterActive?: boolean;
+  onDisableStabilityFilter?: () => void;
   onChangePage: (page: number) => void;
   onFocusGroupSearch: (base: string) => void;
 }
@@ -110,12 +112,12 @@ export function PerpetualScannerTable(props: PerpetualScannerTableProps) {
     rangeEmptyMessage, emptyMessage, detailTab, renderDetailContent,
     onUpdateFilters, onChangeScannerSort, onInspect, onOpenChart, onToggleFavorite, onToggleGroup,
     onToggleGrouping, onSelectDetailTab, onCloseInspection, onConfigureAlert, onBlockPair,
-    onResetFilters, onChangePage, onFocusGroupSearch,
+    onResetFilters, stabilityFilterActive = false, onDisableStabilityFilter, onChangePage, onFocusGroupSearch,
   } = props;
 
   return <div className="scanner-rank-list" id="spread-results" tabIndex={-1}>
     {view === 'rank' ? <header className="scanner-rank-head">
-      <h2>{fundingSort ? '资金费排行' : '价差排行'} <span>{totalItems}</span></h2>
+      <h2>{fundingSort ? (stabilityFilterActive ? '稳定资金费排行' : '资金费排行') : '价差排行'} <span>{totalItems}</span></h2>
       <div>
         {!fundingSort && filters.priceMode === 'book' ? <select aria-label="排行价差口径" value={netSort ? 'net' : 'gross'} onChange={event => onUpdateFilters({ sortBy: event.target.value === 'net' ? 'net' : 'gross' })}>
           <option value="gross">毛价差</option><option value="net">净价差</option>
@@ -136,7 +138,7 @@ export function PerpetualScannerTable(props: PerpetualScannerTableProps) {
       return <th scope="col" key={column.id} data-column={column.id} aria-sort={sortable && sorted ? activeSort.direction === 'desc' ? 'descending' : 'ascending' : undefined}>
         {sortable ? <button type="button" className="scanner-sort-column" aria-label={`${label}，${dualLeg ? '多腿，' : ''}点击按${nextDirection()}排序`} onClick={() => onChangeScannerSort(sortable, dualLeg ? 'long' : undefined)}>{label}<span aria-hidden="true">{arrow}</span></button> : label}
         {dualLeg && sortable ? <div className="scanner-sort-legs">{(['long', 'short'] as const).map(leg => <button type="button" key={leg} data-sort-leg={leg} aria-pressed={sorted && activeSort.leg === leg} aria-label={`${label}，${leg === 'long' ? '多腿' : '空腿'}，点击按${nextDirection(leg)}排序`} onClick={() => onChangeScannerSort(sortable, leg)}>{leg === 'long' ? '多' : '空'}{sorted && activeSort.leg === leg ? <span aria-hidden="true">{arrow}</span> : null}</button>)}</div> : null}
-        {column.id === 'fundingSpread' ? <small>/ 8h</small> : column.id === 'depth' ? <small>{formatNotionalTag(targetNotional)} 往返</small> : column.id === 'annualized' ? <small>当前费率估算</small> : column.id === 'capital' ? <small>占多腿名义</small> : column.id === 'roc' ? <small>{capitalAssumptions.holdingHours}h 情景</small> : column.id === 'breakEven' ? <small>本金 {principal.toLocaleString('zh-CN')} U · {capitalAssumptions.holdingHours}h</small> : column.id === 'fundingStability' ? <small>{varModeActive ? 'Var 15m 桶 / 11所 24h' : '均值 · 最高 · 连续为正'}</small> : column.id === 'quote' ? <small>{filters.priceMode === 'book' ? '多卖一 / 空买一' : '标记价 · 仅供参考'}</small> : null}
+        {column.id === 'fundingSpread' ? <small>/ 8h</small> : column.id === 'fundingStability30d' ? <small>正日 · 连负 · 回撤</small> : column.id === 'depth' ? <small>{formatNotionalTag(targetNotional)} 往返</small> : column.id === 'annualized' ? <small>当前费率估算</small> : column.id === 'capital' ? <small>占多腿名义</small> : column.id === 'roc' ? <small>{capitalAssumptions.holdingHours}h 情景</small> : column.id === 'breakEven' ? <small>本金 {principal.toLocaleString('zh-CN')} U · {capitalAssumptions.holdingHours}h</small> : column.id === 'fundingStability' ? <small>{varModeActive ? 'Var 15m 桶 / 11所 24h' : '均值 · 最高 · 连续为正'}</small> : column.id === 'quote' ? <small>{filters.priceMode === 'book' ? '多卖一 / 空买一' : '标记价 · 仅供参考'}</small> : null}
       </th>;
     })}<th scope="col"><span className="perp-sr-only">展开组合详情</span></th></tr></thead>
       <tbody>{rows.map(row => {
@@ -196,7 +198,7 @@ export function PerpetualScannerTable(props: PerpetualScannerTableProps) {
           {filters.search !== openPageGroup.base ? <button type="button" onClick={() => onFocusGroupSearch(openPageGroup.base)}>只看 {openPageGroup.base}</button> : <button type="button" onClick={onToggleGrouping}>关闭聚合后翻页查看</button>}
         </td></tr> : null}</Fragment>;
       })}</tbody></table>
-      {!rows.length ? <div className="perp-empty"><span aria-hidden="true">—</span><strong>{!dataStatus || dataStatus === 'connecting' ? '等待实时报价' : fundingSort ? '暂无符合条件的资金费机会' : '暂无符合条件的价差'}</strong><p>{rangeEmptyMessage || emptyMessage}</p>{quotes.length > 0 ? <button type="button" onClick={onResetFilters}>重置筛选</button> : null}</div> : null}
+      {!rows.length ? <div className="perp-empty"><span aria-hidden="true">—</span><strong>{!dataStatus || dataStatus === 'connecting' ? '等待实时报价' : fundingSort ? '暂无符合条件的资金费机会' : '暂无符合条件的价差'}</strong><p>{rangeEmptyMessage || emptyMessage}</p>{quotes.length > 0 ? <div className="perp-empty-actions">{stabilityFilterActive && onDisableStabilityFilter ? <button type="button" onClick={onDisableStabilityFilter}>暂闭30天稳健</button> : null}<button type="button" onClick={onResetFilters}>重置筛选</button></div> : null}</div> : null}
     </div>}
     <div className="perp-pagination"><span>{totalItems ? `${(visiblePage - 1) * itemPageSize + 1}–${Math.min(visiblePage * itemPageSize, totalItems)} / ${totalItems} ${view === 'rank' ? groups ? '币种' : '组合' : '报价'}` : `0 ${view === 'rank' ? groups ? '币种' : '组合' : '报价'}`}<small>每页 {itemPageSize} {groups ? '个币种' : '条'}{groups ? ` · 共 ${rankingLength} 组合` : ''}</small></span><div><button type="button" aria-label="上一页" disabled={visiblePage <= 1} onClick={() => onChangePage(visiblePage - 1)}><ChevronLeft size={16}/></button><span>{visiblePage} / {totalPages}</span><button type="button" aria-label="下一页" disabled={visiblePage >= totalPages} onClick={() => onChangePage(visiblePage + 1)}><ChevronRight size={16}/></button></div></div>
   </div>;

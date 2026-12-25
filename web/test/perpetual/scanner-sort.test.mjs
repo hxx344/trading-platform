@@ -1,7 +1,7 @@
 // Ported from project-aggregation 工作台 modules/monitor/tests/perpetual-scanner-sort.test.mjs (commit c84ba27). Changes: import paths only.
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { nextScannerSort, parseScannerSort, scannerSortRequirements, sortScannerRows } from "../../src/monitor-perpetual/perpetual-scanner-sort.ts";
+import { nextScannerSort, parseScannerSort, pendingScannerSortCount, scannerSortRequirements, sortScannerRows } from "../../src/monitor-perpetual/perpetual-scanner-sort.ts";
 import { scannerHistoryPairKey } from "../../src/monitor-perpetual/perpetual-scanner-filters.ts";
 import { PERPETUAL_MARKET_METRICS_STALE_MS } from "../../../src/vendor/perpetual-market-metrics.ts";
 import { PERPETUAL_FUNDING_STALE_MS } from "../../../src/vendor/perpetual-funding-history.ts";
@@ -281,4 +281,28 @@ test("sorting covers the full result set before a caller selects its page", () =
   assert.equal(sorted[30], rows[34]);
   assert.equal(sorted[64], rows[0]);
   assert.equal(rows[0].base, "ASSET00");
+});
+
+test("fundingStability30d sort ranks steady positive carry first, sinks missing/partial/Variational last, and tracks pending count", () => {
+  assert.deepEqual(parseScannerSort({ column: "fundingStability30d", direction: "desc" }), { column: "fundingStability30d", direction: "desc" });
+  assert.deepEqual(scannerSortRequirements({ column: "fundingStability30d", direction: "desc" }), { metrics: false, historyHours: [168, 720], stability: true, needsFx: false });
+
+  const steady = row("STEADY"), choppy = row("CHOPPY"), partial = row("PARTIAL"), pendingRow = row("PEND"), varRow = row("VAR", { short: quote("VAR", "variational") });
+  const mkHist = (r, m30, m7, status30 = "ready", validDays30 = 30) => [scannerHistoryPairKey(r), {
+    720: { ...total(720, m30 ? m30.meanDayPercent * 30 : null, { status: status30 }), stability: { days: 30, status: status30, reason: "", validDays: validDays30, totalDays: 30, forward: m30, reverse: m30 } },
+    168: { ...total(168, m7 ? m7.meanDayPercent * 7 : null, { status: status30 }), stability: { days: 7, status: status30, reason: "", validDays: status30 === "ready" ? 7 : 0, totalDays: 7, forward: m7, reverse: m7 } },
+  }];
+  const history = Object.fromEntries([
+    mkHist(steady, { positiveDays: 28, positiveRatio: 28 / 30, worstDayPercent: -0.01, longestNegativeDays: 1, maxDrawdownPercent: 0.03, meanDayPercent: 0.08 }, { positiveDays: 7, positiveRatio: 1, worstDayPercent: 0.05, longestNegativeDays: 0, maxDrawdownPercent: 0, meanDayPercent: 0.08 }),
+    mkHist(choppy, { positiveDays: 20, positiveRatio: 20 / 30, worstDayPercent: -0.1, longestNegativeDays: 4, maxDrawdownPercent: 0.25, meanDayPercent: 0.08 }, { positiveDays: 4, positiveRatio: 4 / 7, worstDayPercent: -0.05, longestNegativeDays: 2, maxDrawdownPercent: 0.1, meanDayPercent: 0.06 }),
+    mkHist(partial, null, null, "partial", 15),
+    mkHist(pendingRow, null, null, "pending", 0),
+  ]);
+  const desc = ids(sort([partial, choppy, varRow, pendingRow, steady], "fundingStability30d", "desc", { history }));
+  assert.deepEqual(desc.slice(0, 2), ["STEADY", "CHOPPY"]);
+  assert.deepEqual(desc.slice(2).sort(), ["PARTIAL", "PEND", "VAR"]);
+  const asc = ids(sort([partial, choppy, varRow, pendingRow, steady], "fundingStability30d", "asc", { history }));
+  assert.deepEqual(asc.slice(0, 2), ["CHOPPY", "STEADY"]);
+  assert.deepEqual(asc.slice(2).sort(), ["PARTIAL", "PEND", "VAR"]);
+  assert.equal(pendingScannerSortCount([steady, choppy, partial, pendingRow, varRow], { column: "fundingStability30d", direction: "desc" }, { now: NOW, history }), 1);
 });

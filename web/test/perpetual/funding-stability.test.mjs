@@ -1,7 +1,7 @@
 // Ported from project-aggregation 工作台 modules/monitor/tests/perpetual-funding-stability.test.mjs (commit c84ba27). Changes: import paths.
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { analyzeFundingStability } from '../../src/monitor-perpetual/perpetual-funding-stability.ts';
+import { analyzeFundingStability, analyzeFundingStabilityPair, fundingStabilityRankScore } from '../../src/monitor-perpetual/perpetual-funding-stability.ts';
 import { PERPETUAL_FUNDING_STALE_MS } from '../../../src/vendor/perpetual-funding-history.ts';
 
 const HOUR = 3_600_000, DAY = 24 * HOUR, NOW = Date.UTC(2026, 9, 12, 10, 35);
@@ -175,4 +175,68 @@ test('query coverage does not invent missing settlements from a presumed cadence
   assert.equal(result.status, 'ready'); assert.equal(result.total.longCount, 3);
   near(result.total.netPercent, 0.42);
   assert.ok(result.daily.every(day => day.longCount === 1 && day.shortCount === 24));
+});
+
+test('analyzeFundingStabilityPair matches analyzeFundingStability bit-for-bit in both directions including asymmetric streaks, zeros and intraday drawdown', () => {
+  // Asymmetric 30-day series with zero-net days, consecutive negative days, and asynchronous settlement times.
+  const longRates = Array.from({ length: 30 }, (_, i) => (i % 7 === 0 ? 0.0005 : 0.0001));
+  const shortRates = Array.from({ length: 30 }, (_, i) => {
+    if (i === 4 || i === 5 || i === 6) return -0.0003; // 3 consecutive negative days forward
+    if (i === 12 || i === 20) return longRates[i];    // exact zero-net days (positive in neither direction)
+    return 0.0009;
+  });
+  const long = dailyLeg(longRates);
+  // Shift long settlements 1h earlier so intraday drawdowns occur asynchronously.
+  long.records = long.records.map((r, idx) => (idx ? { ...r, time: r.time - HOUR } : r));
+  const short = dailyLeg(shortRates);
+
+  for (const days of [3, 7, 30]) {
+    const pairResult = analyzeFundingStabilityPair(long, short, days, NOW);
+    const fwd = analyzeFundingStability(long, short, days, NOW);
+    const rev = analyzeFundingStability(short, long, days, NOW);
+    assert.equal(pairResult.status, fwd.status);
+    assert.equal(pairResult.validDays, fwd.validDays);
+    assert.equal(pairResult.totalDays, days);
+    assert.ok(pairResult.forward && pairResult.reverse);
+    for (const [side, expected] of [[pairResult.forward, fwd], [pairResult.reverse, rev]]) {
+      assert.equal(side.positiveDays, expected.positiveDays);
+      assert.equal(side.positiveRatio, expected.positiveRatio);
+      assert.equal(side.worstDayPercent, expected.worstDayPercent);
+      assert.equal(side.longestNegativeDays, expected.longestNegativeDays);
+      assert.equal(side.maxDrawdownPercent, expected.maxDrawdownPercent);
+      assert.equal(side.meanDayPercent, expected.meanDayPercent);
+    }
+    if (days === 30) {
+      assert.notEqual(pairResult.forward.maxDrawdownPercent, pairResult.reverse.maxDrawdownPercent);
+      assert.ok(pairResult.forward.positiveDays + pairResult.reverse.positiveDays < pairResult.validDays);
+      assert.equal(pairResult.forward.longestNegativeDays, 3);
+    }
+  }
+
+  // Partial / gap / stale / unsupported parity.
+  const partial = leg({ coverage: { from: NOW - 10 * DAY, to: NOW }, records: settlements(10), backfillComplete: true });
+  const pairPartial = analyzeFundingStabilityPair(partial, leg(), 30, NOW);
+  assert.equal(pairPartial.status, 'partial');
+  assert.equal(pairPartial.validDays, 10);
+  assert.equal(pairPartial.forward, null);
+  assert.equal(pairPartial.reverse, null);
+
+  const pairStale = analyzeFundingStabilityPair(long, short, 30, NOW + PERPETUAL_FUNDING_STALE_MS + 1);
+  assert.equal(pairStale.status, 'stale');
+  assert.ok(pairStale.forward && pairStale.reverse);
+
+  const pairUnsupported = analyzeFundingStabilityPair({ ...long, status: 'unsupported', error: '不支持' }, short, 30, NOW);
+  assert.equal(pairUnsupported.status, 'unsupported');
+  assert.equal(pairUnsupported.forward, null);
+});
+
+test('fundingStabilityRankScore rewards higher steady carry and penalizes drawdown and losing streaks', () => {
+  const steady = { meanDayPercent: 0.07, positiveRatio: 0.9, maxDrawdownPercent: 0.05, longestNegativeDays: 1 };
+  const choppy = { meanDayPercent: 0.07, positiveRatio: 0.9, maxDrawdownPercent: 0.25, longestNegativeDays: 4 };
+  const lowPos = { meanDayPercent: 0.07, positiveRatio: 0.6, maxDrawdownPercent: 0.05, longestNegativeDays: 1 };
+  const neg = { meanDayPercent: -0.02, positiveRatio: 0.2, maxDrawdownPercent: 0.5, longestNegativeDays: 10 };
+  assert.ok(fundingStabilityRankScore(steady, { positiveRatio: 0.85 }) > fundingStabilityRankScore(choppy, { positiveRatio: 0.85 }));
+  assert.ok(fundingStabilityRankScore(steady, { positiveRatio: 0.85 }) > fundingStabilityRankScore(lowPos, { positiveRatio: 0.85 }));
+  assert.ok(fundingStabilityRankScore(steady, { positiveRatio: 1 }) > fundingStabilityRankScore(steady, { positiveRatio: 0.5 }));
+  assert.equal(fundingStabilityRankScore(neg), -0.02);
 });

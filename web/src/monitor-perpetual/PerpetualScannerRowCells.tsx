@@ -2,9 +2,10 @@ import type { ReactNode } from 'react';
 import type { PerpetualDepthVerifyEntry } from '../../../src/monitor/perpetual-depth-verify.ts';
 import type { CapitalAssumptions } from '../../../src/vendor/capital-metrics.mjs';
 import type { PerpetualFundingHistoryReport } from '../../../src/vendor/perpetual-funding-history.ts';
+import { analyzeFundingStabilityPair, type DirectedFundingStability, type FundingStabilityDays } from '../../../src/vendor/perpetual-funding-stability.ts';
 import type { PerpetualMarketMetricsLeg } from '../../../src/vendor/perpetual-market-metrics.ts';
 import { isShortTermFresh, type OpportunityQuality, type PairQualityHistory, type PairShortTermStats } from '../../../src/vendor/perpetual-quality.ts';
-import { scannerDataHistoryForPair, type PerpetualScannerDataReport } from '../../../src/vendor/perpetual-scanner-data.ts';
+import { scannerDataHistoryForPair, scannerDataStabilityForPair, type PerpetualScannerDataReport } from '../../../src/vendor/perpetual-scanner-data.ts';
 import type { PerpetualFilters, PerpetualSpread } from '../../../src/vendor/perpetual-spreads.ts';
 import type { PerpetualExchange } from '../../../src/vendor/perpetual-types.ts';
 import { CrossExImportButton } from './CrossExImportButton.tsx';
@@ -62,7 +63,32 @@ export interface BuildScannerCellsArgs {
   scannerHistoryHours: readonly number[];
   scannerData: PerpetualScannerDataReport | null;
   onInspect: (row: PerpetualSpread, toggle?: boolean, tab?: DetailTab) => void;
-  onOpenChart: (row: PerpetualSpread) => void;
+  onOpenChart: (row: PerpetualSpread, days?: 3 | 7 | 30) => void;
+}
+
+function resolveDirectedStability(
+  scannerData: PerpetualScannerDataReport | null,
+  fundingHistoryReport: PerpetualFundingHistoryReport | null,
+  pair: { base: string; longKey: string; shortKey: string; longListedAt?: number | null; shortListedAt?: number | null },
+  days: FundingStabilityDays,
+  now: number,
+): DirectedFundingStability | undefined {
+  const fromScanner = scannerDataStabilityForPair(scannerData, pair, (days * 24) as 72 | 168 | 720, now);
+  if (fromScanner) return fromScanner;
+  const longLeg = fundingHistoryReport?.legs[pair.longKey];
+  const shortLeg = fundingHistoryReport?.legs[pair.shortKey];
+  if (!longLeg || !shortLeg) return undefined;
+  const computed = analyzeFundingStabilityPair(longLeg, shortLeg, days, now);
+  return {
+    days,
+    status: computed.status,
+    reason: computed.reason,
+    validDays: computed.validDays,
+    totalDays: computed.totalDays,
+    asOf: null,
+    netPercent: computed.forward ? computed.forward.meanDayPercent * days : null,
+    metrics: computed.forward,
+  };
 }
 
 export function buildScannerRowCells(args: BuildScannerCellsArgs): Record<ScannerColumnId | 'tradeEntry', ReactNode> {
@@ -85,6 +111,9 @@ export function buildScannerRowCells(args: BuildScannerCellsArgs): Record<Scanne
   const shortMetric = metricForQuote(row.short, effectivePageMetrics?.[historyPair.shortKey]);
   const varStab = varMeta?.stability ?? null;
   const depthView = isVar ? null : summarizeDepthEntry(depthEntry, row, targetNotional, fundingSort, now);
+  const stability30d = isVar ? undefined : resolveDirectedStability(scannerData, fundingHistoryReport, historyPair, 30, now);
+  const stability7d = isVar ? undefined : resolveDirectedStability(scannerData, fundingHistoryReport, historyPair, 7, now);
+  const stability3d = isVar ? undefined : resolveDirectedStability(scannerData, fundingHistoryReport, historyPair, 3, now);
   const shortTerm = rowShortTerm ?? history?.shortTerm;
   const shortTermFresh = isShortTermFresh(shortTerm, now, 75_000, qualityGeneratedAt);
   const shortTermSec = shortTermFresh && (fundingSort ? shortTerm!.positiveFundingRatio !== null : shortTerm!.positiveSpreadRatio !== null)
@@ -109,6 +138,62 @@ export function buildScannerRowCells(args: BuildScannerCellsArgs): Record<Scanne
     pair: <button type="button" className="scanner-pair scanner-chart-link" aria-label={isVar ? `展开 Variational 资金费历史与稳定度：${pairLabel}` : `创建价差图表：${pairLabel}`} onClick={() => isVar ? onInspect(row, true, 'execution') : onOpenChart(row)}><ScannerLeg quote={row.long} name={allVenues.get(row.long.exchange)?.name ?? row.long.exchange} side="long" now={now}/><ScannerLeg quote={row.short} name={allVenues.get(row.short.exchange)?.name ?? row.short.exchange} side="short" now={now}/></button>,
     funding: <><ScannerFundingRate quote={row.long} now={now} inferredInterval={Boolean(varMeta && varMeta.varSide === 'long' && varMeta.fundingIntervalInferred)}/><ScannerFundingRate quote={row.short} now={now} inferredInterval={Boolean(varMeta && varMeta.varSide === 'short' && varMeta.fundingIntervalInferred)}/></>,
     fundingSpread: <span className={scannerPolarity(fundingSpread)}>{scannerPercent(fundingSpread === null ? null : fundingSpread * 100)}</span>,
+    fundingStability30d: (() => {
+      if (isVar) {
+        return <span className="scanner-var-unsupported" title="Variational 无公开已结算资金费接口，无法计算 30 天已结算稳定度">— 仅支持已结算</span>;
+      }
+      if (stability30d?.status === 'ready' && stability30d.metrics) {
+        const m30 = stability30d.metrics;
+        const pct30 = Math.round(m30.positiveRatio * 100);
+        const pct7 = stability7d?.status === 'ready' && stability7d.metrics ? Math.round(stability7d.metrics.positiveRatio * 100) : null;
+        const pct3 = stability3d?.status === 'ready' && stability3d.metrics ? Math.round(stability3d.metrics.positiveRatio * 100) : null;
+        const tone = m30.meanDayPercent > 0 && pct30 >= 80 && m30.longestNegativeDays <= 2 && m30.maxDrawdownPercent <= 0.15
+          ? 'positive'
+          : m30.meanDayPercent > 0 ? 'warning' : 'negative';
+        const stabTitle = [
+          `30天正收益日 ${pct30}%（${m30.positiveDays}/30天）· 累计 ${percent(stability30d.netPercent, 4)} · 日均 ${percent(m30.meanDayPercent, 4)}`,
+          `最差 24h ${percent(m30.worstDayPercent, 4)} · 最长连续负收益 ${m30.longestNegativeDays} 天 · 累计资金费回撤 ${m30.maxDrawdownPercent.toFixed(4)}%`,
+          pct7 !== null ? `7天正收益日 ${pct7}%（${stability7d!.metrics!.positiveDays}/7天）· 累计 ${percent(stability7d!.netPercent, 4)}` : '',
+          pct3 !== null ? `3天正收益日 ${pct3}%（${stability3d!.metrics!.positiveDays}/3天）· 累计 ${percent(stability3d!.netPercent, 4)}` : '',
+          '点击查看 30 天价差与资金费稳定度图表',
+        ].filter(Boolean).join('；');
+        return <button
+          type="button"
+          className={`scanner-stability-cell is-${tone}`}
+          title={stabTitle}
+          aria-label={`${pairLabel} 30天稳健：正收益日 ${pct30}%，日均 ${percent(m30.meanDayPercent, 4)}，最长连负 ${m30.longestNegativeDays} 天，回撤 ${m30.maxDrawdownPercent.toFixed(3)}%，点击查看 30 天图表`}
+          onClick={() => onOpenChart(row, 30)}
+        >
+          <strong>30d {pct30}% · 日均 {percent(m30.meanDayPercent, 4)}</strong>
+          <small className="secondary">
+            {pct7 !== null ? `7d ${pct7}% · ` : ''}{pct3 !== null ? `3d ${pct3}% · ` : ''}连负 {m30.longestNegativeDays}天 · 回撤 {m30.maxDrawdownPercent.toFixed(3)}%
+          </small>
+        </button>;
+      }
+      const status = stability30d?.status ?? 'pending';
+      const reason = stability30d?.reason || '正在回补 30 天历史已结算资金费';
+      const label = status === 'pending' ? '待补齐'
+        : status === 'partial' ? (reason.includes('缺口') ? '有缺口' : reason.includes('Kraken') ? '末笔缺失' : '不足30天')
+        : status === 'stale' ? '已过期'
+        : status === 'error' ? '更新失败'
+        : '不支持';
+      const sublabel = status === 'pending'
+        ? (stability30d && stability30d.validDays > 0 ? `${stability30d.validDays}/30天` : '30天采集中')
+        : status === 'partial' ? `${stability30d?.validDays ?? 0}/30天`
+        : status === 'stale' && stability30d?.metrics ? `旧 30d ${Math.round(stability30d.metrics.positiveRatio * 100)}%`
+        : status === 'error' ? '稍后重试' : '无结算历史';
+      const tone = status === 'stale' || status === 'error' ? 'warning' : 'muted';
+      return <button
+        type="button"
+        className={`scanner-stability-cell is-${tone}`}
+        title={`${reason}；点击查看 30 天历史结算依据`}
+        aria-label={`${pairLabel} 30天稳健：${label}，${sublabel}`}
+        onClick={() => onOpenChart(row, 30)}
+      >
+        <strong>{label}</strong>
+        <small className="secondary">{sublabel}</small>
+      </button>;
+    })(),
     annualized: <span className={scannerPolarity(annualized)} title="当前 8h 资金费差 × 3 × 365；按单腿等名义本金简单外推，未扣费用，不复利">{scannerPercent(annualized, 1)}</span>,
     volume: <ScannerMarketMetric long={longMetric} short={shortMetric} metricName="volume24h" now={now}/>,
     openInterest: <ScannerMarketMetric long={longMetric} short={shortMetric} metricName="openInterest" now={now}/>,

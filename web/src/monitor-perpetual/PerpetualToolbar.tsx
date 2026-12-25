@@ -64,6 +64,7 @@ export interface PerpetualToolbarProps {
   onClearTruthGuards: () => void;
   onUpdateTruthPrefs: (patch: Partial<PerpetualTruthPreferences>) => void;
   onToggleCrossExHyperliquid: (checked: boolean) => void;
+  onToggleFundingStability: () => void;
 }
 
 export function PerpetualToolbar(props: PerpetualToolbarProps) {
@@ -77,35 +78,48 @@ export function PerpetualToolbar(props: PerpetualToolbarProps) {
     onToggleExchange, onToggleFiltersOpen, onResetColumns, onToggleColumn, onToggleRwa,
     onToggleCategory, onResetCategories, onToggleGrouping, onUpdateRange, onClearRanges,
     onCloseRanges, onUpdateVarPrefs, onApplyPreset, onClearTruthGuards, onUpdateTruthPrefs,
-    onToggleCrossExHyperliquid,
+    onToggleCrossExHyperliquid, onToggleFundingStability,
   } = props;
   const hasColumn = (id: ScannerColumnId) => scanner.columns.includes(id);
-  const truthGuardCount = countActiveTruthGuards(truthPrefs);
+  const truthGuardCount = countActiveTruthGuards(truthPrefs, fundingSort);
   const totalFilterCount = ranges.active.length + truthGuardCount;
   const notionalTag = formatNotionalTag(truthPrefs.targetNotional);
+  const fs = truthPrefs.fundingStability;
+  const stabilityTag = [
+    fs.minPositiveRatio30d !== null ? `≥${fs.minPositiveRatio30d}%` : '',
+    fs.maxLongestNegativeDays30d !== null ? `≤${fs.maxLongestNegativeDays30d}天` : '',
+  ].filter(Boolean).join('/') || '已开启';
   const presetLabel = truthPrefs.activePreset === 'crossex-funding-20k' && crossExAvailable
-    ? `CrossEx ${notionalTag} 资金费`
+    ? `CrossEx ${notionalTag} 稳健`
     : truthPrefs.activePreset === 'crossex-spread-20k' && crossExAvailable
       ? `CrossEx ${notionalTag} 价差`
       : truthPrefs.activePreset === 'funding-20k'
-        ? `${notionalTag} 资金费`
+        ? `${notionalTag} 稳健资金费`
         : `预设 · ${notionalTag}`;
 
   return <>
     <div className="scanner-toolbar" role="group" aria-label="行情筛选" id="spread-filters" tabIndex={-1}>
       <div className="perp-view-tabs" role="group" aria-label="行情视图">
-        <button type="button" aria-pressed={view === 'rank' && !fundingSort} onClick={() => onChangeOpportunityMode(false)}>价格套利</button>
         <button type="button" aria-pressed={view === 'rank' && fundingSort} onClick={() => onChangeOpportunityMode(true)}>资金费套利</button>
+        <button type="button" aria-pressed={view === 'rank' && !fundingSort} onClick={() => onChangeOpportunityMode(false)}>价格套利</button>
         <button type="button" aria-pressed={view === 'quotes'} onClick={() => onChangeView('quotes')}>全部报价</button>
       </div>
+      {view === 'rank' && fundingSort ? <button
+        type="button"
+        className={`perp-tool-button perp-stability-toggle${fs.enabled ? ' is-selected' : ''}`}
+        aria-pressed={fs.enabled}
+        data-funding-stability-toggle=""
+        title="仅保留 30 天完整已结算且正收益日、连续负收益与回撤均达标的资金费套利组合；可在「筛选」面板微调门槛"
+        onClick={onToggleFundingStability}
+      >30天稳健{fs.enabled ? <span>{stabilityTag}</span> : null}</button> : null}
       {view === 'rank' ? <ScannerMenu label={presetLabel} className={`scanner-preset-menu${truthPrefs.activePreset || truthGuardCount ? ' is-active' : ''}`}>
         <div className="scanner-preset-list">
           {crossExAvailable ? <>
-            <button type="button" className={truthPrefs.activePreset === 'crossex-funding-20k' ? 'is-selected' : ''} onClick={() => onApplyPreset('crossex-funding-20k')}>CrossEx · {notionalTag} 资金费<small>4 所全执行 · 过滤宽点差 / 下架 / 短闪</small></button>
+            <button type="button" className={truthPrefs.activePreset === 'crossex-funding-20k' ? 'is-selected' : ''} onClick={() => onApplyPreset('crossex-funding-20k')}>CrossEx · {notionalTag} 稳定资金费<small>4 所全执行 · 30天稳健 + 过滤宽点差 / 下架 / 短闪</small></button>
             <button type="button" className={truthPrefs.activePreset === 'crossex-spread-20k' ? 'is-selected' : ''} onClick={() => onApplyPreset('crossex-spread-20k')}>CrossEx · {notionalTag} 价差<small>4 所净价差 · 过滤宽点差与偏离</small></button>
             <label className="scanner-preset-toggle"><input type="checkbox" checked={truthPrefs.includeHyperliquidInCrossEx} onChange={event => onToggleCrossExHyperliquid(event.target.checked)}/><span>含 Hyperliquid<small>CrossEx 仅市价 · 启用跨币换算</small></span></label>
           </> : null}
-          <button type="button" className={truthPrefs.activePreset === 'funding-20k' ? 'is-selected' : ''} onClick={() => onApplyPreset('funding-20k')}>全所 · {notionalTag} 资金费<small>全交易所资金费 · 排除下架与闪现</small></button>
+          <button type="button" className={truthPrefs.activePreset === 'funding-20k' ? 'is-selected' : ''} onClick={() => onApplyPreset('funding-20k')}>全所 · {notionalTag} 稳定资金费<small>全交易所 30天稳健 · 排除下架与闪现</small></button>
         </div>
         <div className="scanner-preset-notional">
           <span>目标单腿规模</span>
@@ -138,7 +152,7 @@ export function PerpetualToolbar(props: PerpetualToolbarProps) {
       <button type="button" className={`perp-tool-button ${filters.favoritesOnly ? 'is-selected' : ''}`} aria-pressed={filters.favoritesOnly} onClick={() => onUpdateFilters({ favoritesOnly: !filters.favoritesOnly })}><Star size={14}/>自选<span>{favoritePairsSize}{favoritesSize ? ` + ${favoritesSize} 币` : ''}</span></button>
       {view === 'rank' ? <button type="button" className={`perp-tool-button ${scanner.groupByBase ? 'is-selected' : ''}`} aria-pressed={scanner.groupByBase} title="每个币种只显示当前排序下最靠前的组合，其余组合点击币种旁的数量展开" onClick={onToggleGrouping}>按币种聚合</button> : null}
     </div>
-    {filtersOpen ? <ScannerRangeFilters inputs={rangeInputs} compiled={ranges} truthPrefs={truthPrefs} onChange={onUpdateRange} onUpdateTruth={onUpdateTruthPrefs} onClear={onClearRanges} onClose={onCloseRanges}/> : null}
+    {filtersOpen ? <ScannerRangeFilters inputs={rangeInputs} compiled={ranges} truthPrefs={truthPrefs} fundingMode={fundingSort} onChange={onUpdateRange} onUpdateTruth={onUpdateTruthPrefs} onClear={onClearRanges} onClose={onCloseRanges}/> : null}
     {varModeActive ? <div className="scanner-var-bar" data-scanner-var-bar="" role="region" aria-label="Variational 资金费与稳定度筛选">
       <div className="scanner-var-group">
         <span>稳定度窗口</span>

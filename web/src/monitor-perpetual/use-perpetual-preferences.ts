@@ -7,7 +7,7 @@ import { parseScannerRangeInputs, type ScannerRangeInputs } from './perpetual-sc
 import { parseScannerSort, type ScannerSort } from './perpetual-scanner-sort.ts';
 import { defaultScannerPreferences, normalizeScannerPrincipal, parseScannerPreferences, parseScannerPrincipal, type ScannerPreferences } from './perpetual-scanner.ts';
 import { defaultVarFundingPreferences, parseVarFundingPreferences, PERPETUAL_VAR_PREFS_KEY, type VarFundingPreferences } from './perpetual-variational.ts';
-import { defaultPerpetualTruthPreferences, parsePerpetualTruthPreferences, PERPETUAL_TRUTH_PREFS_KEY, type PerpetualTruthPreferences } from './perpetual-truth.ts';
+import { defaultNewUserPerpetualTruthPreferences, defaultStrictFundingStabilityFilter, parsePerpetualTruthPreferences, PERPETUAL_TRUTH_PREFS_KEY, type PerpetualTruthPreferences } from './perpetual-truth.ts';
 
 const scannerPreferencesKey = 'market-monitor:perpetual-scanner:v1';
 const scannerRangesKey = 'market-monitor:perpetual-scanner-ranges:v1';
@@ -109,14 +109,29 @@ export function usePerpetualPreferences(onResetInspection: () => void, onResetPa
     serialize: value => JSON.stringify({ version: 1, principal: value }),
   });
 
+  const freshBrowserRef = useRef<boolean | null>(null);
+  const isFreshBrowser = () => {
+    if (freshBrowserRef.current === null) {
+      try {
+        freshBrowserRef.current = localStorage.getItem(preferencesKey) === null
+          && localStorage.getItem(PERPETUAL_TRUTH_PREFS_KEY) === null;
+      } catch {
+        freshBrowserRef.current = true;
+      }
+    }
+    return freshBrowserRef.current;
+  };
+
   const [rangeInputs, setRangeInputs, rangesReady] = useStoredPreference<ScannerRangeInputs>({
     key: scannerRangesKey,
-    initialValue: () => parseScannerRangeInputs({ spread: { min: '0' } }),
+    initialValue: () => parseScannerRangeInputs(null),
     parse: saved => {
       if (saved !== null) return parseScannerRangeInputs(saved);
+      const legacyRaw = localStorage.getItem(preferencesKey);
+      if (legacyRaw === null) return parseScannerRangeInputs(null);
       // Make the old active threshold visible once, then persist the new
       // independent ranges. Clearing a range really removes its bound.
-      const legacy = parsePerpetualPreferences(localStorage.getItem(preferencesKey));
+      const legacy = parsePerpetualPreferences(legacyRaw);
       return parseScannerRangeInputs(legacy.sortBy === 'funding'
         ? { fundingSpread: { min: String(legacy.minFundingSpreadPercent ?? 0) } }
         : { spread: { min: String(legacy.minSpreadPercent) } });
@@ -126,8 +141,10 @@ export function usePerpetualPreferences(onResetInspection: () => void, onResetPa
 
   const [filters, setFilters] = useStoredPreference<PerpetualFilters>({
     key: preferencesKey,
-    initialValue: defaultPerpetualFilters,
-    parse: raw => rankingBasis(parsePerpetualPreferences(raw)),
+    initialValue: () => ({ ...defaultPerpetualFilters, sortBy: 'funding' }),
+    parse: raw => raw === null
+      ? { ...defaultPerpetualFilters, sortBy: 'funding' }
+      : rankingBasis(parsePerpetualPreferences(raw)),
     serialize: value => JSON.stringify({ version: 2, ...value }),
     onRestore: resetInspection,
   });
@@ -142,10 +159,10 @@ export function usePerpetualPreferences(onResetInspection: () => void, onResetPa
     },
   });
 
-  const [truthPrefs, setTruthPrefs] = useStoredPreference<PerpetualTruthPreferences>({
+  const [truthPrefs, setTruthPrefs, truthReady] = useStoredPreference<PerpetualTruthPreferences>({
     key: PERPETUAL_TRUTH_PREFS_KEY,
-    initialValue: defaultPerpetualTruthPreferences,
-    parse: parsePerpetualTruthPreferences,
+    initialValue: () => ({ ...defaultNewUserPerpetualTruthPreferences, fundingStability: { ...defaultStrictFundingStabilityFilter } }),
+    parse: raw => parsePerpetualTruthPreferences(raw, { freshUser: isFreshBrowser() }),
     onRestore: resetInspectionAndPage,
   });
 
@@ -157,7 +174,7 @@ export function usePerpetualPreferences(onResetInspection: () => void, onResetPa
     capitalAssumptions, setCapitalAssumptions,
     principal, setPrincipal,
     rangeInputs, setRangeInputs,
-    rangesReady, sortReady,
+    rangesReady, sortReady, truthReady,
     qualityBudget, setQualityBudget,
     truthPrefs, setTruthPrefs,
   };

@@ -69,3 +69,35 @@ test('超限、未知键和损坏的规则集在写入前拒绝', () => {
   }
   assert.equal(dest.data.size, 0);
 });
+
+test('v5 显示列与 v2 稳健资金费偏好可完整导入导出，旧工作台脚本保持 8 键不变', () => {
+  const truthKey = prefix + '-truth:v1';
+  const scannerKey = prefix + '-scanner:v1';
+  const v2Truth = json({
+    version: 2,
+    targetNotional: 50_000,
+    activePreset: 'crossex-funding-20k',
+    excludeDelisting: true,
+    fundingStability: {
+      enabled: true, minPositiveRatio30d: 85, minPositiveRatio7d: 75,
+      maxLongestNegativeDays30d: 1, maxDrawdown30dPercent: 0.1,
+      requirePositiveNet30d: true, requirePositiveNet7d: true, requirePositiveCurrent8h: true,
+    },
+  });
+  const v5Scanner = json({ version: 5, categories: ['crypto'], columns: ['pair', 'fundingStability30d'], groupByBase: true });
+  const src = store({ [truthKey]: v2Truth, [scannerKey]: v5Scanner });
+  const backup = exportPreferences(src);
+  const dst = store();
+  const preview = previewPreferences(backup, dst);
+  assert.equal(preview.length, 2);
+  importPreferences(preview, false, dst);
+  const importedTruth = JSON.parse(dst.data.get(truthKey));
+  assert.equal(importedTruth.version, 2);
+  assert.equal(importedTruth.fundingStability.enabled, true);
+  assert.equal(importedTruth.fundingStability.minPositiveRatio30d, 85);
+  assert.equal(importedTruth.fundingStability.maxDrawdown30dPercent, 0.1);
+  const importedScanner = JSON.parse(dst.data.get(scannerKey));
+  assert.equal(importedScanner.version, 5);
+  assert.deepEqual(importedScanner.columns, ['pair', 'fundingStability30d']);
+  assert.equal(workbenchPreferenceScript.includes(truthKey), false);
+});

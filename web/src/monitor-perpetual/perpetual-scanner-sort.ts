@@ -1,6 +1,8 @@
 // 复制自 project-aggregation 工作台 modules/monitor/lib/perpetual-scanner-sort.ts（提交 c84ba27）。改动：capital-metrics 与资金费历史指向 src/vendor 的副本。
 import type { PerpetualDepthVerifyReport } from "../../../src/monitor/perpetual-depth-verify.ts";
 import type { FundingWindowHours } from "../../../src/vendor/perpetual-funding-history.ts";
+import { fundingStabilityRankScore } from "../../../src/vendor/perpetual-funding-stability.ts";
+import { scannerDataStabilityForPair } from "../../../src/vendor/perpetual-scanner-data.ts";
 import type { OpportunityQuality } from "../../../src/vendor/perpetual-quality.ts";
 import { DEFAULT_CAPITAL_ASSUMPTIONS, type CapitalAssumptions } from "../../../src/vendor/capital-metrics.mjs";
 import { scannerCapitalMetrics } from "./perpetual-capital.ts";
@@ -9,10 +11,10 @@ import { annualizedFundingPercent } from "./perpetual-scanner.ts";
 import { normalizedFunding8h, perpetualSpreadKey, quoteIsFresh, type PerpetualFilters, type PerpetualSpread } from "../../../src/vendor/perpetual-spreads.ts";
 import { compareVarStabilityMeta, hasVarStabilityScore, type VarPairMeta } from "./perpetual-variational.ts";
 
-export type ScannerSortColumn = "fundingSpread" | "fundingStability" | "depth" | "annualized" | "volume" | "openInterest" | "quote" | "spread" | "capital" | "roc" | "history24h" | "history7d" | "history30d" | "quality";
+export type ScannerSortColumn = "fundingSpread" | "fundingStability" | "fundingStability30d" | "depth" | "annualized" | "volume" | "openInterest" | "quote" | "spread" | "capital" | "roc" | "history24h" | "history7d" | "history30d" | "quality";
 export interface ScannerSort { column: ScannerSortColumn; direction: "asc" | "desc"; leg?: "long" | "short" }
 
-const columns = new Set<string>(["fundingSpread", "fundingStability", "depth", "annualized", "volume", "openInterest", "quote", "spread", "capital", "roc", "history24h", "history7d", "history30d", "quality"]);
+const columns = new Set<string>(["fundingSpread", "fundingStability", "fundingStability30d", "depth", "annualized", "volume", "openInterest", "quote", "spread", "capital", "roc", "history24h", "history7d", "history30d", "quality"]);
 const legColumns = new Set<ScannerSortColumn>(["volume", "openInterest", "quote"]);
 const historyWindows: Partial<Record<ScannerSortColumn, FundingWindowHours>> = { history24h: 24, history7d: 168, history30d: 720 };
 
@@ -38,7 +40,10 @@ export function nextScannerSort(current: ScannerSort | null, column: ScannerSort
   return { column, direction, ...(selectedLeg === undefined ? {} : { leg: selectedLeg }) };
 }
 
-export function scannerSortRequirements(sort: ScannerSort | null): { metrics: boolean; historyHours: FundingWindowHours[]; needsFx: boolean } {
+export function scannerSortRequirements(sort: ScannerSort | null): { metrics: boolean; historyHours: FundingWindowHours[]; stability?: boolean; needsFx: boolean } {
+  if (sort?.column === "fundingStability30d") {
+    return { metrics: false, historyHours: [168, 720], stability: true, needsFx: false };
+  }
   const metrics = sort?.column === "volume" || sort?.column === "openInterest", hours = sort ? historyWindows[sort.column] : undefined;
   return { metrics, historyHours: hours === undefined ? [] : [hours], needsFx: metrics || sort?.column === "quote" };
 }
@@ -57,6 +62,21 @@ const finite = (value: number | null | undefined): number | null => typeof value
 const numeric = (value: ScannerRangeValue): number | null => typeof value === "number" ? finite(value) : null;
 
 function sortValue(row: PerpetualSpread, sort: ScannerSort, data: SortData): number | null {
+  if (sort.column === "fundingStability30d") {
+    if (row.long.exchange === "variational" || row.short.exchange === "variational") return null;
+    const pair = {
+      base: row.base,
+      longKey: `${row.long.exchange}:${row.long.symbol}`,
+      shortKey: `${row.short.exchange}:${row.short.symbol}`,
+      longListedAt: row.long.listedAt,
+      shortListedAt: row.short.listedAt,
+    };
+    const report = data.history ? { history: data.history } : null;
+    const s30 = scannerDataStabilityForPair(report, pair, 720, data.now);
+    if (!s30 || s30.status !== "ready" || !s30.metrics || s30.validDays !== 30) return null;
+    const s7 = scannerDataStabilityForPair(report, pair, 168, data.now);
+    return finite(fundingStabilityRankScore(s30.metrics, s7?.status === "ready" && s7.validDays === 7 ? s7.metrics : null));
+  }
   if (sort.column === "depth") {
     const entry = data.depthReport?.items[perpetualSpreadKey(row)];
     if (!entry || entry.status !== "verified" || !entry.estimate) return null;
@@ -98,6 +118,23 @@ function sortValue(row: PerpetualSpread, sort: ScannerSort, data: SortData): num
 /** Count only missing inputs for the selected sort among actual matches.
  * A range can be warming unrelated metrics while ROC is already sortable. */
 export function pendingScannerSortCount(rows: readonly PerpetualSpread[], sort: ScannerSort, data: ScannerRangeData) {
+  if (sort.column === 'fundingStability30d') {
+    const report = data.history ? { history: data.history } : null;
+    let count = 0;
+    for (const row of rows) {
+      if (row.long.exchange === 'variational' || row.short.exchange === 'variational') continue;
+      if (delistingDue(row.long, data.now) || delistingDue(row.short, data.now)) continue;
+      const s30 = scannerDataStabilityForPair(report, {
+        base: row.base,
+        longKey: `${row.long.exchange}:${row.long.symbol}`,
+        shortKey: `${row.short.exchange}:${row.short.symbol}`,
+        longListedAt: row.long.listedAt,
+        shortListedAt: row.short.listedAt,
+      }, 720, data.now);
+      if (!s30 || s30.status === 'pending') count++;
+    }
+    return count;
+  }
   const hours = historyWindows[sort.column];
   if (!hours && sort.column !== 'volume' && sort.column !== 'openInterest') return 0;
   let count = 0;

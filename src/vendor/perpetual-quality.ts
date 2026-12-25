@@ -1,5 +1,6 @@
 // 复制自 project-aggregation 工作台 modules/monitor/lib/perpetual-quality.ts（提交 c84ba27），原样；服务端（perpetual-quality-service.mjs）与页面共用。
 import { normalizedFunding8h, perpetualSpreadKey, type PerpetualSpread } from './perpetual-spreads.ts';
+import type { DirectedFundingStability } from './perpetual-funding-stability.ts';
 import type { PerpetualQuote } from './perpetual-types.ts';
 import { defaultQualityBudget, pairTakerFees, validFeePercent, type PairTakerFees, type QualityBudget } from './perpetual-fees.ts';
 export { defaultQualityBudget, parseQualityBudget, type QualityBudget } from './perpetual-fees.ts';
@@ -212,6 +213,9 @@ export interface FundingReadinessInput {
   depthNet24hPct: number | null;
   funding24hNetPct: number | null;
   funding7dNetPct: number | null;
+  /** Optional 30d/7d settled stability views for strict stability-first readiness scoring. */
+  stability30d?: DirectedFundingStability | null;
+  stability7d?: DirectedFundingStability | null;
   now: number;
 }
 export interface FundingReadiness {
@@ -222,9 +226,9 @@ export interface FundingReadiness {
   spikeWarning: string | null;
 }
 
-/** Funding-arbitrage readiness view: evaluates 20k+ round-trip depth, short-term persistence, and 24h/7d realized carry without being blocked by 12h price-convergence cold start. */
+/** Funding-arbitrage readiness view: evaluates 20k+ round-trip depth, short-term persistence, and 24h/7d/30d realized stability without being blocked by 12h price-convergence cold start. */
 export function evaluateFundingReadiness(input: FundingReadinessInput): FundingReadiness {
-  const { row, history, depthStatus, depthBreakEvenHours, depthNet24hPct, funding24hNetPct, funding7dNetPct, now } = input;
+  const { row, history, depthStatus, depthBreakEvenHours, depthNet24hPct, funding24hNetPct, funding7dNetPct, stability30d, stability7d, now } = input;
   const reasons: string[] = [];
   let spikeWarning: string | null = null;
   const reduceOnly = (quote: PerpetualQuote) => quote.reduceOnly === true || (typeof quote.reduceOnlyAt === 'number' && Number.isFinite(quote.reduceOnlyAt) && quote.reduceOnlyAt > 0 && quote.reduceOnlyAt <= now);
@@ -241,7 +245,7 @@ export function evaluateFundingReadiness(input: FundingReadinessInput): FundingR
     reasons.push('目标规模公开 50 档开平深度不足');
     return { status: 'risk', label: '深度不足', score: 10, reasons, spikeWarning };
   }
-  // Detect one-period funding spikes: current 24h-extrapolated carry >> realized 24h or 7d average.
+  // Detect one-period funding spikes: current 24h-extrapolated carry >> realized 24h, 7d, or 30d daily average.
   const current24hPct = current8hPct * 3;
   if (funding24hNetPct !== null && Number.isFinite(funding24hNetPct)) {
     if (funding24hNetPct <= 0 && current24hPct >= 0.03) {
@@ -253,9 +257,74 @@ export function evaluateFundingReadiness(input: FundingReadinessInput): FundingR
   if (!spikeWarning && funding7dNetPct !== null && Number.isFinite(funding7dNetPct) && funding7dNetPct <= 0 && current24hPct >= 0.03) {
     spikeWarning = `近 7d 已结算净费差为负（${funding7dNetPct.toFixed(3)}%），方向持续性待确认`;
   }
+  if (!spikeWarning && stability30d?.status === 'ready' && stability30d.metrics) {
+    const mean30 = stability30d.metrics.meanDayPercent;
+    if (mean30 <= 0 && current24hPct >= 0.03) {
+      spikeWarning = `近 30d 已结算日均净费差非正（${mean30.toFixed(3)}%），当前疑为短时脉冲`;
+    } else if (mean30 > 0 && current24hPct >= mean30 * 3 && current24hPct - mean30 >= 0.06) {
+      spikeWarning = `当前折算 24h 费差显著高于近 30d 日均（${mean30.toFixed(3)}%），注意单期尖峰`;
+    }
+  }
   if (spikeWarning) reasons.push(spikeWarning);
 
   let weighted = 0, weightSum = 0;
+  let stabilityGatePassed = true;
+  // 0. 30d/7d settled stability (weight 30 when provided)
+  if (stability30d !== undefined) {
+    if (!stability30d || stability30d.status !== 'ready' || !stability30d.metrics) {
+      stabilityGatePassed = false;
+      const reason = !stability30d || stability30d.status === 'pending'
+        ? '30 天真实结算历史仍在回补，稳定度待确认'
+        : `30 天真实结算历史未就绪（${stability30d.reason || stability30d.status}）`;
+      reasons.push(reason);
+      if (stability30d && stability30d.status !== 'pending') {
+        weighted += 10 * 30; weightSum += 30;
+      }
+    } else {
+      const m = stability30d.metrics;
+      let stabScore = 100;
+      if (m.meanDayPercent <= 0) {
+        stabilityGatePassed = false;
+        stabScore = 0;
+        reasons.push(`30 天日均净资金费非正（${m.meanDayPercent.toFixed(4)}%）`);
+      } else {
+        if (m.positiveRatio < 0.8) {
+          stabilityGatePassed = false;
+          stabScore -= Math.round((0.8 - m.positiveRatio) * 180);
+          reasons.push(`30 天正收益日占比 ${Math.round(m.positiveRatio * 100)}% 低于 80%`);
+        }
+        if (m.longestNegativeDays > 2) {
+          stabilityGatePassed = false;
+          stabScore -= (m.longestNegativeDays - 2) * 18;
+          reasons.push(`30 天最长连续负收益 ${m.longestNegativeDays} 天（超过 2 天）`);
+        }
+        if (m.maxDrawdownPercent > 0.15) {
+          stabilityGatePassed = false;
+          stabScore -= Math.round((m.maxDrawdownPercent - 0.15) * 160);
+          reasons.push(`30 天累计资金费回撤 ${m.maxDrawdownPercent.toFixed(3)}% 超过 0.15%`);
+        }
+      }
+      if (stability7d !== undefined) {
+        if (!stability7d || stability7d.status !== 'ready' || !stability7d.metrics) {
+          stabilityGatePassed = false;
+          stabScore -= 15;
+          reasons.push('7 天真实结算稳定度未就绪');
+        } else {
+          if (stability7d.metrics.meanDayPercent <= 0) {
+            stabilityGatePassed = false;
+            stabScore -= 30;
+            reasons.push('近 7 天净资金费非正');
+          }
+          if (stability7d.metrics.positiveRatio < 0.7) {
+            stabilityGatePassed = false;
+            stabScore -= 20;
+            reasons.push(`近 7 天正收益日占比 ${Math.round(stability7d.metrics.positiveRatio * 100)}% 低于 70%`);
+          }
+        }
+      }
+      weighted += clamp(stabScore) * 30; weightSum += 30;
+    }
+  }
   // 1. Round-trip depth at target notional (weight 35)
   if (depthStatus === 'verified' && depthBreakEvenHours !== null) {
     const depthScore = depthBreakEvenHours <= 8 ? 100 : depthBreakEvenHours <= 16 ? 85 : depthBreakEvenHours <= 24 ? 70 : depthBreakEvenHours <= 48 ? 45 : 20;
@@ -299,7 +368,7 @@ export function evaluateFundingReadiness(input: FundingReadinessInput): FundingR
   if (depthStatus !== 'verified') {
     return { status: 'verifying', label: '待深度复核', score, reasons, spikeWarning };
   }
-  if (score !== null && score >= 75 && !spikeWarning && (depthBreakEvenHours === null || depthBreakEvenHours <= 24) && (!stFresh || st!.continuousPositiveFundingSec >= 30)) {
+  if (score !== null && score >= 75 && stabilityGatePassed && !spikeWarning && (depthBreakEvenHours === null || depthBreakEvenHours <= 24) && (!stFresh || st!.continuousPositiveFundingSec >= 30)) {
     return { status: 'ready', label: '可优先核对', score, reasons, spikeWarning };
   }
   if (score !== null && score < 45) {

@@ -1447,3 +1447,20 @@ Bitget 只有 BTC、ETH、SOL 三个合约走 WebSocket，其余合约靠每 5 �
 - **前端预设、真实性防线与优先核对（`web/src/monitor-perpetual/`）**：
   - 新增 `market-monitor:perpetual-truth:v1` 偏好（第 9 项，兼容旧 8 项工作台导入导出）、紧凑预设菜单（`CrossEx · 2万U 资金费/价差` 4 所默认 + `含 Hyperliquid` 5 所跨币切换，未启用 CrossEx 时零泄露并保留 `全所 · 2万U 资金费`）、筛选面板内「真实性与流动性防线」、`深度 / 回本` 列（v3→v4 迁移）与排序、详情页 2 万 U 默认与往返摩擦卡片，以及桌面表格详情区 `overflow-y: auto` 纵向滚动修复。
 - **审查与回滚**：详见 [审查记录](reviews/2026-12-25-perpetual-opportunity-truth.md)。零配置与数据库结构迁移，回滚直接执行 `sudo bash install.sh --version v0.383.0`。
+
+## 合约价差聚焦 30 天稳健资金费套利（R2，2026-12-25，回滚基线 `v0.384.0`）
+
+针对合约价差机会以长期稳定资金费差套利为核心的需求，将全新浏览器默认入口聚焦至「资金费套利 + 30 天稳健」，并在不改变下单执行、凭据、配置与 `perpetual-cache.sqlite` 结构的前提下，将 3/7/30 天已结算稳定度前后端统一与全量筛选排序闭环打通：
+
+- **前后端单一稳定度真源与 `scanner-data` 双向缓存（`src/vendor/perpetual-funding-stability.ts`、`src/vendor/perpetual-scanner-data.ts`、`src/vendor/perpetual-scanner-data-service.mjs`、`src/vendor/perpetual-funding-history-service.mjs`、`src/monitor/settlement-collector.ts`、`src/monitor/settlement-store.ts`）**：
+  - 将稳定度分析核心迁入 `src/vendor/perpetual-funding-stability.ts`（前端 `web/src/monitor-perpetual/perpetual-funding-stability.ts` 纯重导出），新增零日序列数组分配的双向聚合 `analyzeFundingStabilityPair` 与多因素综合稳健排序分 `fundingStabilityRankScore`（优先完整 30 天高正收益日占比、低连负天数、低累计资金费回撤，再结合 7 天正收益日占比与 30 天日均净费）。
+  - `POST /api/monitor/perpetual/scanner-data` 支持可选布尔项 `stability`（非布尔返回 400），为 `72/168/720` 小时窗口附带双向 `CanonicalWindowStability`；内部以不可变腿对象 `WeakMap` 缓存窗口结果，经 `projectFreshness` 按实时时钟重算时效与超前截止（L049），并在腿出错或队列满时将 `pending` 同步收敛为 `error` 避免无限轮询。
+  - `settlement-collector` 内存缓存默认上限从 `128` 扩至 `512`，新增 9 天快速覆盖路径与 `read(input, { clone?: boolean })` 只读视图（写时复制保护引用不变性），`settlement-store.verifiedRecords()` 严格升序快路径减少大批量读取开销。
+- **前端默认聚焦、严格门槛与偏好兼容（`web/src/monitor-perpetual/perpetual-truth.ts`、`use-perpetual-preferences.ts`、`perpetual-scanner.ts`、`perpetual-scanner-sort.ts`、`perpetual-scanner-data-feed.ts`、`perpetual-shortlist.ts`、`perpetual-preferences-transfer.ts`）**：
+  - 全新浏览器（本地不存在旧版 `perpetual:v1` 与 `perpetual-truth:v1`）默认进入「资金费套利」，自动开启「30天稳健」严格门槛（30 天正收益日 `≥ 80%`、7 天正收益日 `≥ 70%`、30 天最长连续负收益 `≤ 2` 天、30 天累计资金费回撤 `≤ 0.15%`、30 天/7 天/当前 8h 净资金费差均 `> 0`），按 `30天稳健` 降序排列；老用户升级自动完成 `PerpetualTruthPreferences` v1→v2 与 `ScannerPreferences` v4→v5 迁移，保留既有模式、列隐藏设置与 8 项工作台导入导出兼容。
+  - 严格 fail-closed：未满 30 天新合约（`partial`）、结算缺口、Kraken 末笔缺失、过期/失败与 Variational 均在开启「30天稳健」时自动排除；正在回补的组合显示「待补齐」计数并在空态提供一键「暂闭30天稳健」出口。开启「30天稳健」且勾选「当前 8h 费差 > 0」时，在向后端请求 30 天历史前预先过滤非正方向，降低后端历史队列负载。
+  - `PerpetualScannerDataCache` 新增 `stabilityAttempted` 状态，支持从已缓存的 720h 非稳定度槽位立即升级补拉稳定度而不等待 5 分钟刷新周期，同时对失败请求保持 60 秒退避。
+  - `优先核对` 短名单在开启「30天稳健」时改为以 30 天已结算净资金费扣除往返摩擦成本与盘口跨价进行覆盖评估并按稳健分排序，解决日均约 `+0.07%` 的长期稳健组合因单日收益低于往返成本而无法入选短名单的问题；`perpetual-quality.ts` 同步纳入 30d/7d 稳定度权重。
+- **界面交互与双视口适配（`MonitorPerpetual.tsx`、`PerpetualToolbar.tsx`、`PerpetualScannerFilters.tsx`、`PerpetualScannerTable.tsx`、`PerpetualScannerRowCells.tsx`、`PerpetualStatusNotices.tsx`、`PerpetualShortlist.tsx`、`spread-monitor.css`）**：
+  - 页签重排为「资金费套利 / 价格套利 / 全部报价」，工具栏新增一键「30天稳健」开关并随门槛动态显示摘要；筛选面板新增「30天资金费稳健门槛」独立区块与「恢复严格默认」按钮；表格新增「30天稳健」列（展示 30d 正收益日占比、日均净费、7d/3d 占比、最长连负与最大回撤，点击直达 30 天稳定度图表）。
+- **审查与回滚**：详见 [审查记录](reviews/2026-12-25-perpetual-funding-stability.md)。零配置与数据库结构迁移，回滚直接执行 `sudo bash install.sh --version v0.384.0`。

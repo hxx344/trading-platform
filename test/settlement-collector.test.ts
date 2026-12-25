@@ -884,3 +884,32 @@ test('近九天没有记录时仍沿用整月推断出的周期，连续读取�
   }
   assert.equal(f.service.version(), before);
 });
+
+test('read(clone:false) preserves immutable leg reference while default read clones, and verifiedRecords keeps fast path & conflict checks', async t => {
+  const f = fixture(t, async (_market, range) => rows(range));
+  const m1 = market('binance', 'BTCUSDT');
+  const m2 = market('okx', 'BTCUSDT');
+  const mkQuote = (m: PerpetualMarket): PerpetualQuote => ({
+    ...m, historyIdentity: perpetualPriceIdentity(m), bid: 100, ask: 101, last: null, mark: null,
+    fundingRate: 0, fundingIntervalHours: 8, nextFundingAt: NOW + 8 * HOUR, sourceTime: NOW, receivedAt: NOW, transport: 'ws',
+  });
+  f.quotes.set(m1.id, mkQuote(m1));
+  f.quotes.set(m2.id, mkQuote(m2));
+  f.catalog(m1.exchange, [m1]);
+  f.catalog(m2.exchange, [m2]);
+  await f.tick();
+  const req = { pairs: [{ base: m1.base, longKey: m1.id, shortKey: m2.id }] };
+  const rawA = f.service.read(req, { clone: false });
+  const rawB = f.service.read(req, { clone: false });
+  assert.equal(rawA.legs[m1.id], rawB.legs[m1.id]);
+  const cloned = f.service.read(req);
+  assert.notEqual(cloned.legs[m1.id], rawA.legs[m1.id]);
+  assert.deepEqual(cloned.legs[m1.id].records, rawA.legs[m1.id].records);
+  // Schedule/market updates copy-on-write so previously published leg references stay intact.
+  const beforeLen = rawA.legs[m1.id].records.length;
+  f.quotes.set(m1.id, { ...m1, historyIdentity: perpetualPriceIdentity(m1), bid: 100, ask: 101, last: null, mark: null,
+    fundingRate: 0, fundingIntervalHours: 4, nextFundingAt: NOW + 4 * HOUR, sourceTime: NOW, receivedAt: NOW, transport: 'ws' });
+  const after = f.service.read(req, { clone: false });
+  assert.equal(rawA.legs[m1.id].records.length, beforeLen);
+  assert.notEqual(after.legs[m1.id], rawA.legs[m1.id]);
+});

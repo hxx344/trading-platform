@@ -161,16 +161,22 @@ test('合约价差 2 万 U 往返深度核验、CrossEx 4/5 所预设与真实�
   await page.setViewportSize({ width: 1280, height: 800 });
   await table.locator('.perp-inspection-bar button').click();
 
-  // 2. 预设菜单应用 CrossEx · 2万U 资金费，并切换含 Hyperliquid，确认筛选器真实性防线生效
+  // 2. 预设菜单应用 CrossEx · 2万U 稳定资金费，并切换含 Hyperliquid，确认筛选器真实性防线与 30 天稳健门槛同时生效
   const presetSummary = page.locator('.scanner-preset-menu summary');
   await presetSummary.click();
-  await page.locator('.scanner-preset-list').getByRole('button', { name: /CrossEx · 2万U 资金费/ }).click();
-  assert.match(await presetSummary.innerText(), /CrossEx 2万U 资金费/);
+  await page.locator('.scanner-preset-list').getByRole('button', { name: /CrossEx · 2万U 稳定资金费/ }).click();
+  assert.match(await presetSummary.innerText(), /CrossEx 2万U 稳健/);
   await page.locator('.scanner-preset-toggle input[type="checkbox"]').check();
   await presetSummary.click();
 
   await page.locator('#perpetual-filter-toggle').click();
   const filtersPanel = page.locator('#perpetual-filters');
+  await filtersPanel.getByText('30天资金费稳健门槛', { exact: true }).waitFor();
+  assert.equal(await filtersPanel.locator('input[name="stability-enabled"]').isChecked(), true);
+  assert.equal(await filtersPanel.locator('input[name="stability-min-pos-30d"]').inputValue(), '80');
+  assert.equal(await filtersPanel.locator('input[name="stability-min-pos-7d"]').inputValue(), '70');
+  assert.equal(await filtersPanel.locator('input[name="stability-max-neg-30d"]').inputValue(), '2');
+  assert.equal(await filtersPanel.locator('input[name="stability-max-dd-30d"]').inputValue(), '0.15');
   await filtersPanel.getByText('真实性与流动性防线', { exact: true }).waitFor();
   assert.equal(await filtersPanel.locator('input[name="truth-target-notional"]').inputValue(), '20000');
   assert.equal(await filtersPanel.locator('input[name="truth-max-leg-spread"]').inputValue(), '0.25');
@@ -190,9 +196,9 @@ test('合约价差 2 万 U 往返深度核验、CrossEx 4/5 所预设与真实�
   assert.match(await presetSummary.innerText(), /预设 · 2万U/);
 });
 
-test('未启用 CrossEx 时预设菜单不暴露 CrossEx 文案但保留全所 2 万 U 资金费预设', async t => {
+test('未启用 CrossEx 时预设菜单不暴露 CrossEx 文案但保留全所 2 万 U 稳定资金费预设', async t => {
   const { page } = await openRanking(t, { crossEx: false });
   await page.locator('.scanner-preset-menu summary').click();
-  await page.locator('.scanner-preset-list').getByRole('button', { name: /全所 · 2万U 资金费/ }).waitFor();
+  await page.locator('.scanner-preset-list').getByRole('button', { name: /全所 · 2万U 稳定资金费/ }).waitFor();
   assert.equal(await page.locator('.perpetual-panel').getByText(/CrossEx/).count(), 0);
 });

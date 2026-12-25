@@ -166,8 +166,7 @@ export function createPerpetualFundingHistoryService({ quoteIndex, getSnapshot, 
     }
     const learned = listedAt !== null && entry.value.listedAt == null;
     if (learned) {
-      entry.value.listedAt = listedAt;
-      entry.value.records = entry.value.records.filter(row => row.time >= listedAt);
+      entry.value = { ...entry.value, listedAt, records: entry.value.records.filter(row => row.time >= listedAt) };
       entry.dirty = true;
     }
     const changed = market.fundingIntervalHours !== entry.market.fundingIntervalHours || market.nextFundingAt !== entry.market.nextFundingAt;
@@ -177,13 +176,12 @@ export function createPerpetualFundingHistoryService({ quoteIndex, getSnapshot, 
     return true;
   }
   function planSettlements(entry, tailChecked) {
-    const value = entry.value, { from, to } = value.coverage;
-    const schedule = settlementSchedule(value.records, entry.market.fundingIntervalHours, entry.market.nextFundingAt);
-    value.schedule = schedule;
+    const prev = entry.value, { from, to } = prev.coverage;
+    const schedule = settlementSchedule(prev.records, entry.market.fundingIntervalHours, entry.market.nextFundingAt);
     entry.gap = entry.late = null;
-    value.backfillComplete = from <= Math.max(value.listedAt ?? 0, to - PERPETUAL_FUNDING_LOOKBACK_MS);
-    if (value.backfillComplete) {
-      const gaps = settlementGaps(value.records, schedule, entry.market.exchange);
+    const backfillComplete = from <= Math.max(prev.listedAt ?? 0, to - PERPETUAL_FUNDING_LOOKBACK_MS);
+    if (backfillComplete) {
+      const gaps = settlementGaps(prev.records, schedule, entry.market.exchange);
       const cursor = timestamp(entry.gapCursor) ? entry.gapCursor : 0;
       const gap = gaps.find(item => item.to > cursor) ?? gaps[0];
       if (gap) {
@@ -194,19 +192,22 @@ export function createPerpetualFundingHistoryService({ quoteIndex, getSnapshot, 
         entry.gap = { from: start, to: Math.min(Math.floor(gap.to / 60_000) * 60_000 + gap.interval - 1, start + CHUNK_MS - 1, to) };
       }
     }
-    const last = value.records.at(-1);
+    const last = prev.records.at(-1);
+    let freshUntil;
+    let nextRefreshAt;
     if (!schedule) {
-      value.freshUntil = to + PERPETUAL_FUNDING_STALE_MS;
-      value.nextRefreshAt = to + PERPETUAL_FUNDING_REFRESH_MS;
-      return;
+      freshUntil = to + PERPETUAL_FUNDING_STALE_MS;
+      nextRefreshAt = to + PERPETUAL_FUNDING_REFRESH_MS;
+    } else {
+      const slot = settlementSlot(to, schedule);
+      if (slot >= Math.max(from, prev.listedAt ?? 0) && (!last || last.time < slot)) entry.late = slot;
+      const due = entry.late ?? slot + schedule.interval;
+      freshUntil = (last && entry.late !== null ? settlementSlot(last.time, schedule) + schedule.interval : due) + PERPETUAL_FUNDING_STALE_MS;
+      nextRefreshAt = entry.late !== null && to >= due + FUNDING_PUBLICATION_GRACE_MS
+        ? Math.max(to + PERPETUAL_FUNDING_REFRESH_MS, tailChecked ? clock() + PERPETUAL_FUNDING_REFRESH_MS : 0)
+        : due + FUNDING_PUBLICATION_GRACE_MS;
     }
-    const slot = settlementSlot(to, schedule);
-    if (slot >= Math.max(from, value.listedAt ?? 0) && (!last || last.time < slot)) entry.late = slot;
-    const due = entry.late ?? slot + schedule.interval;
-    value.freshUntil = (last && entry.late !== null ? settlementSlot(last.time, schedule) + schedule.interval : due) + PERPETUAL_FUNDING_STALE_MS;
-    value.nextRefreshAt = entry.late !== null && to >= due + FUNDING_PUBLICATION_GRACE_MS
-      ? Math.max(to + PERPETUAL_FUNDING_REFRESH_MS, tailChecked ? clock() + PERPETUAL_FUNDING_REFRESH_MS : 0)
-      : due + FUNDING_PUBLICATION_GRACE_MS;
+    entry.value = { ...prev, schedule, backfillComplete, freshUntil, nextRefreshAt };
   }
   function taskFor(entry, now) {
     const previous = entry.value.coverage;
@@ -349,7 +350,8 @@ export function createPerpetualFundingHistoryService({ quoteIndex, getSnapshot, 
     start() { if (running) return; running = true; timer = setInterval(() => { void collect(); }, 1000); timer.unref?.(); queueMicrotask(() => { void collect(); }); },
     async stop() { running = false; clearInterval(timer); hostStreaks.clear(); advances.clear(); pendingSince.clear(); for (const entry of cache.values()) entry.controller?.abort(); await Promise.allSettled([...jobs]); storageRetryAt = 0; for (const entry of cache.values()) persist(entry); },
     collect, progress,
-    read(input) {
+    read(input, options) {
+      const clone = options?.clone !== false;
       const quotes = snapshotQuotes(), requested = validateFundingPairs(input, quotes, getMarket);
       const now = clock(), legs = Object.create(null);
       let registered = false;
@@ -366,7 +368,7 @@ export function createPerpetualFundingHistoryService({ quoteIndex, getSnapshot, 
         }
         if (!bindMarket(entry, market, quotes.get(key))) registered = true;
         entry.lastAccessAt = now;
-        legs[key] = structuredClone(entry.value);
+        legs[key] = clone ? structuredClone(entry.value) : entry.value;
       }
       if (running && registered) queueMicrotask(() => { void collect(); });
       return { schemaVersion: 1, generatedAt: now, legs, ...(storageError ? { storageError } : {}) };

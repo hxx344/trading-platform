@@ -60,10 +60,26 @@ export function blankCheckpoint(): SettlementCheckpoint {
 }
 export function verifiedRecords(records: SettledFundingRecord[], { from, to }: FundingHistoryRange) {
   if (!Array.isArray(records) || records.length > 2000 || from < EARLIEST || from > to) throw Error('历史区间无效');
+  let strictlyAscending = true;
+  let prev = -1;
+  for (let i = 0; i < records.length; i++) {
+    const row = records[i];
+    if (!row) throw Error('结算记录无效或冲突');
+    const { time, rate } = row;
+    if (!Number.isSafeInteger(time) || time < from || time > to || !Number.isFinite(rate) || Math.abs(rate) > 1) {
+      throw Error('结算记录无效或冲突');
+    }
+    if (time <= prev) strictlyAscending = false;
+    prev = time;
+  }
+  if (strictlyAscending) {
+    const out = new Array<SettledFundingRecord>(records.length);
+    for (let i = 0; i < records.length; i++) out[i] = { time: records[i]!.time, rate: records[i]!.rate };
+    return out;
+  }
   const unique = new Map<number, number>();
   for (const { time, rate } of records) {
-    if (!Number.isSafeInteger(time) || time < from || time > to || !Number.isFinite(rate) || Math.abs(rate) > 1
-      || (unique.has(time) && unique.get(time) !== rate)) throw Error('结算记录无效或冲突');
+    if (unique.has(time) && unique.get(time) !== rate) throw Error('结算记录无效或冲突');
     unique.set(time, rate);
   }
   return [...unique].map(([time, rate]) => ({ time, rate })).sort((a, b) => a.time - b.time);

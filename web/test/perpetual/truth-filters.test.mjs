@@ -3,8 +3,9 @@ import { test } from 'node:test';
 import { REST_DEPTH_EXCHANGES } from '../../../src/vendor/perpetual-depth.mjs';
 import { evaluateFundingReadiness, isShortTermFresh, qualityHistoryIdentity } from '../../../src/vendor/perpetual-quality.ts';
 import {
-  AUTO_DEPTH_VERIFY_EXCHANGES, buildTruthPreset, countActiveTruthGuards, CROSSEX_ALL_VENUES, CROSSEX_CORE_VENUES,
-  DEFAULT_TARGET_NOTIONAL, evaluateRowTruthState, parsePerpetualTruthPreferences,
+  AUTO_DEPTH_VERIFY_EXCHANGES, buildTruthPreset, countActiveStabilityRules, countActiveTruthGuards,
+  CROSSEX_ALL_VENUES, CROSSEX_CORE_VENUES, DEFAULT_TARGET_NOTIONAL, defaultStrictFundingStabilityFilter,
+  evaluateFundingStabilityFilter, evaluateRowTruthState, parsePerpetualTruthPreferences,
   PERPETUAL_TRUTH_PREFS_KEY, selectDepthVerifyPairs, selectQualityPairs, summarizeDepthEntry,
 } from '../../src/monitor-perpetual/perpetual-truth.ts';
 import { createPerpetualQualityCache } from '../../src/monitor-perpetual/perpetual-quality-cache.ts';
@@ -247,10 +248,15 @@ test('summarizeDepthEntry and evaluateFundingReadiness surface break-even, spike
 });
 
 test('scanner v3->v4 depth column migration, depth/quality sorting, 9-key preference transfer and shortlist filtering', () => {
-  // 1. v3 -> v4 auto-inserts depth column once.
+  // 1. v3 -> v5 auto-inserts both depth and fundingStability30d columns once.
   const v3 = parseScannerPreferences(JSON.stringify({ version: 3, categories: ['crypto'], columns: ['pair', 'fundingSpread', 'spread'], groupByBase: true }));
-  assert.equal(v3.version, 4);
+  assert.equal(v3.version, 5);
   assert.ok(v3.columns.includes('depth'));
+  assert.ok(v3.columns.includes('fundingStability30d'));
+  const v4 = parseScannerPreferences(JSON.stringify({ version: 4, categories: ['crypto'], columns: ['pair', 'fundingSpread'], groupByBase: true }));
+  assert.equal(v4.version, 5);
+  assert.ok(v4.columns.includes('fundingStability30d'));
+  assert.equal(v4.columns.includes('depth'), false);
 
   // 2. sortScannerRows on depth & quality.
   const a = makeRow('AAA'), b = makeRow('BBB'), c = makeRow('CCC');
@@ -509,4 +515,119 @@ test('P1-5: depthVerifyPairs and qualityPairs prevent head-of-line blocking, mat
   const bases = selectedQ.map(item => item.base);
   assert.equal(bases[0], 'Q2');
   for (let i = 30; i < 35; i++) assert.ok(bases.includes(`Q${i}`), `missing backfilled Q${i}`);
+});
+
+test('30d funding stability filter enforces strict defaults, CAP-like streak/drawdown boundaries, fail-closed missing states, and v1->v2 migration', () => {
+  // Fresh user defaults to strict stability enabled + excludeDelisting; existing v1 migrates with stability disabled.
+  const fresh = parsePerpetualTruthPreferences(null, { freshUser: true });
+  assert.equal(fresh.version, 2);
+  assert.equal(fresh.excludeDelisting, true);
+  assert.equal(fresh.fundingStability.enabled, true);
+  assert.equal(fresh.fundingStability.minPositiveRatio30d, 80);
+  assert.equal(fresh.fundingStability.minPositiveRatio7d, 70);
+  assert.equal(fresh.fundingStability.maxLongestNegativeDays30d, 2);
+  assert.equal(fresh.fundingStability.maxDrawdown30dPercent, 0.15);
+  assert.equal(countActiveStabilityRules(fresh.fundingStability), 7);
+  assert.equal(countActiveTruthGuards(fresh, true), 2);
+  assert.equal(countActiveTruthGuards(fresh, false), 1);
+
+  const migrated = parsePerpetualTruthPreferences(JSON.stringify({ version: 1, targetNotional: 30_000, excludeDelisting: true }));
+  assert.equal(migrated.version, 2);
+  assert.equal(migrated.targetNotional, 30_000);
+  assert.equal(migrated.fundingStability.enabled, false);
+  assert.equal(migrated.fundingStability.minPositiveRatio30d, 80);
+
+  const preset = buildTruthPreset('crossex-funding-20k');
+  assert.equal(preset.truthPatch.fundingStability?.enabled, true);
+  assert.equal(preset.rangeInputs.fundingSpread.min, '');
+
+  const row = makeRow('CAP');
+  const pairKey = JSON.stringify(['CAP', 'binance:CAPUSDT', 'bybit:CAPUSDT']);
+  const makeScanner = (m30, m7, opt = {}) => ({
+    history: {
+      [pairKey]: {
+        720: {
+          hours: 720, asOf: opt.asOf ?? NOW, longPercent: 0, shortPercent: opt.net30 ?? 2.1437, netPercent: opt.net30 ?? 2.1437,
+          longCount: 90, shortCount: 90, status: opt.status30 ?? 'ready', reason: opt.reason30 ?? '',
+          stability: {
+            days: 30, status: opt.status30 ?? 'ready', reason: opt.reason30 ?? '',
+            validDays: opt.validDays30 ?? 30, totalDays: 30,
+            forward: m30, reverse: m30,
+          },
+        },
+        168: {
+          hours: 168, asOf: opt.asOf ?? NOW, longPercent: 0, shortPercent: opt.net7 ?? 0.4655, netPercent: opt.net7 ?? 0.4655,
+          longCount: 21, shortCount: 21, status: opt.status7 ?? 'ready', reason: opt.reason7 ?? '',
+          stability: {
+            days: 7, status: opt.status7 ?? 'ready', reason: opt.reason7 ?? '',
+            validDays: opt.validDays7 ?? 7, totalDays: 7,
+            forward: m7, reverse: m7,
+          },
+        },
+      },
+    },
+  });
+  const steady30 = { positiveDays: 26, positiveRatio: 26 / 30, worstDayPercent: -0.02, longestNegativeDays: 2, maxDrawdownPercent: 0.15, meanDayPercent: 0.0715 };
+  const steady7 = { positiveDays: 6, positiveRatio: 6 / 7, worstDayPercent: -0.01, longestNegativeDays: 1, maxDrawdownPercent: 0.02, meanDayPercent: 0.0665 };
+  const strict = defaultStrictFundingStabilityFilter;
+
+  // Steady row at exact 0.15% drawdown and 2d negative streak passes.
+  assert.equal(evaluateFundingStabilityFilter(row, strict, makeScanner(steady30, steady7), NOW), 'match');
+
+  // CAP screenshot boundary: 3d consecutive negative rejected under <=2d strict default, passes when relaxed to <=3d.
+  const cap3d = makeScanner({ ...steady30, longestNegativeDays: 3, maxDrawdownPercent: 0.07492 }, steady7);
+  assert.equal(evaluateFundingStabilityFilter(row, strict, cap3d, NOW), 'reject');
+  assert.equal(evaluateFundingStabilityFilter(row, { ...strict, maxLongestNegativeDays30d: 3 }, cap3d, NOW), 'match');
+
+  // Drawdown 0.16% rejected under 0.15% cap.
+  assert.equal(evaluateFundingStabilityFilter(row, strict, makeScanner({ ...steady30, maxDrawdownPercent: 0.16 }, steady7), NOW), 'reject');
+  // 30d positive ratio 76.7% (23/30) rejected under 80%.
+  assert.equal(evaluateFundingStabilityFilter(row, strict, makeScanner({ ...steady30, positiveDays: 23, positiveRatio: 23 / 30 }, steady7), NOW), 'reject');
+  // 7d positive ratio 57% (4/7) rejected under 70%.
+  assert.equal(evaluateFundingStabilityFilter(row, strict, makeScanner(steady30, { ...steady7, positiveDays: 4, positiveRatio: 4 / 7 }), NOW), 'reject');
+  // Negative 7d net rejected.
+  assert.equal(evaluateFundingStabilityFilter(row, strict, makeScanner(steady30, steady7, { net7: -0.01 }), NOW), 'reject');
+  // Current 8h funding <= 0 rejected immediately without waiting for history.
+  const neg8h = makeRow('CAP', { long: { fundingRate: 0.0008 }, short: { fundingRate: 0.0001 } });
+  assert.equal(evaluateFundingStabilityFilter(neg8h, strict, null, NOW), 'reject');
+  // Variational rejected immediately.
+  const varRow = makeRow('CAP', { short: { exchange: 'variational' } });
+  assert.equal(evaluateFundingStabilityFilter(varRow, strict, makeScanner(steady30, steady7), NOW), 'reject');
+
+  // Backfilling / missing scannerData returns pending; <30d partial / gap / stale / error return missing.
+  assert.equal(evaluateFundingStabilityFilter(row, strict, null, NOW), 'pending');
+  assert.equal(evaluateFundingStabilityFilter(row, strict, makeScanner(null, null, { status30: 'pending', validDays30: 12 }), NOW), 'pending');
+  assert.equal(evaluateFundingStabilityFilter(row, strict, makeScanner(null, null, { status30: 'partial', validDays30: 20, reason30: '上市未满30天' }), NOW), 'missing');
+  assert.equal(evaluateFundingStabilityFilter(row, strict, makeScanner(null, null, { status30: 'partial', validDays30: 29, reason30: '历史存在结算缺口' }), NOW), 'missing');
+  assert.equal(evaluateFundingStabilityFilter(row, strict, makeScanner(steady30, steady7, { status30: 'stale' }), NOW), 'missing');
+  assert.equal(evaluateFundingStabilityFilter(row, strict, makeScanner(steady30, steady7, { status30: 'error' }), NOW), 'missing');
+
+  // evaluateFundingReadiness integrates 30d/7d stability gate & 30d daily-mean spike warning.
+  const goodHist = {
+    shortTerm: { windowSec: 180, samples: 40, continuousPositiveSpreadSec: 40, continuousPositiveFundingSec: 40, positiveSpreadRatio: 1, positiveFundingRatio: 1, minSpreadPct: 0.1, medianSpreadPct: 0.2, minFundingSpread8hPct: 0.05, medianFundingSpread8hPct: 0.05, lastAt: NOW },
+    funding: { samples: 24, mean: 0.06, positiveRatio: 0.95, signChanges: 0 },
+  };
+  const s30Ok = { days: 30, status: 'ready', reason: '', validDays: 30, totalDays: 30, asOf: NOW, netPercent: 2.14, metrics: steady30 };
+  const s7Ok = { days: 7, status: 'ready', reason: '', validDays: 7, totalDays: 7, asOf: NOW, netPercent: 0.46, metrics: steady7 };
+  const ready30 = evaluateFundingReadiness({
+    row, history: goodHist, depthStatus: 'verified', depthBreakEvenHours: 10, depthNet24hPct: 0.3,
+    funding24hNetPct: 0.2, funding7dNetPct: 0.46, stability30d: s30Ok, stability7d: s7Ok, now: NOW,
+  });
+  assert.equal(ready30.status, 'ready');
+  const blocked30 = evaluateFundingReadiness({
+    row, history: goodHist, depthStatus: 'verified', depthBreakEvenHours: 10, depthNet24hPct: 0.3,
+    funding24hNetPct: 0.2, funding7dNetPct: 0.46,
+    stability30d: { ...s30Ok, metrics: { ...steady30, positiveDays: 18, positiveRatio: 0.6, longestNegativeDays: 5 } },
+    stability7d: s7Ok, now: NOW,
+  });
+  assert.notEqual(blocked30.status, 'ready');
+  const spike30 = evaluateFundingReadiness({
+    row: makeRow('CAP', { long: { fundingRate: 0 }, short: { fundingRate: 0.002 } }), // 0.6%/24h vs 0.05% 30d mean
+    history: goodHist, depthStatus: 'verified', depthBreakEvenHours: 10, depthNet24hPct: 0.3,
+    funding24hNetPct: null, funding7dNetPct: null,
+    stability30d: { ...s30Ok, metrics: { ...steady30, meanDayPercent: 0.05 } },
+    stability7d: s7Ok, now: NOW,
+  });
+  assert.ok(spike30.spikeWarning && spike30.spikeWarning.includes('30d 日均'));
+  assert.notEqual(spike30.status, 'ready');
 });

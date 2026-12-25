@@ -1,19 +1,73 @@
 // 复制自 project-aggregation 工作台 modules/monitor/server/perpetual-scanner-data.mjs（提交 c84ba27；改名免得与同目录的
-// perpetual-scanner-data.ts 混淆），只改导入路径。
-import { fundingWindowTotal } from './perpetual-funding-history.ts';
+// perpetual-scanner-data.ts 混淆），只改导入路径；扩展双向 3/7/30 天稳定度汇总与只读缓存。
+import { fundingTotalIsFresh, fundingWindowTotal, KRAKEN_TAIL_REASON, SETTLEMENT_GAP_REASON } from './perpetual-funding-history.ts';
+import { analyzeFundingStabilityPair } from './perpetual-funding-stability.ts';
 import { canonicalScannerDataPair, scannerDataPairKey } from './perpetual-scanner-data.ts';
 
 const HOURS = new Set([24, 72, 168, 720]);
+const STABILITY_HOURS = new Set([72, 168, 720]);
 const IDENTITY_FIELDS = ['exchange', 'symbol', 'base', 'rawBase', 'quoteCurrency', 'marketId', 'multiplier', 'contractSize', 'dex', 'contractUnit', 'collateralCurrency', 'settlementCurrency', 'counterCurrency', 'productType', 'contractKind', 'assetClass'];
 const keyOf = market => `${market.exchange}:${market.symbol}`;
 const invalid = () => Object.assign(Error('筛选数据请求必须包含至多 30 个有效的当前合约组合及有效窗口'), { status: 400 });
 
+function legSnapshotMatches(leg, snap) {
+  return leg === snap.leg
+    && leg.records === snap.records
+    && leg.records.length === snap.recordCount
+    && leg.coverage?.from === snap.from
+    && leg.coverage?.to === snap.to
+    && leg.status === snap.status
+    && leg.error === snap.error
+    && leg.backfillComplete === snap.backfillComplete
+    && leg.listedAt === snap.listedAt
+    && leg.freshUntil === snap.freshUntil
+    && leg.schedule === snap.schedule;
+}
+function legSnapshotOf(leg) {
+  return {
+    leg,
+    records: leg.records,
+    recordCount: leg.records.length,
+    from: leg.coverage?.from,
+    to: leg.coverage?.to,
+    status: leg.status,
+    error: leg.error,
+    backfillComplete: leg.backfillComplete,
+    listedAt: leg.listedAt,
+    freshUntil: leg.freshUntil,
+    schedule: leg.schedule,
+  };
+}
+
+/** Project a now-independent cached total + optional stability onto live clock `now` (L049). */
+function projectFreshness(base, now) {
+  let total = base;
+  if (total.asOf !== null && total.netPercent !== null && !fundingTotalIsFresh(total, now)) {
+    total = { ...total, status: 'stale', reason: '历史已过期，保留上次累计' };
+  }
+  if (!total.stability) return total;
+  const st = total.stability;
+  if (total.asOf !== null) {
+    if (total.asOf > now + 5_000) {
+      return { ...total, stability: { ...st, status: 'stale', reason: '历史截止时间超前，暂不计算稳定度', forward: null, reverse: null } };
+    }
+    const hasGapOrLate = st.status === 'partial' && (st.reason === SETTLEMENT_GAP_REASON || st.reason === KRAKEN_TAIL_REASON);
+    if (!hasGapOrLate && st.status !== 'unsupported' && !fundingTotalIsFresh(total, now)) {
+      return { ...total, stability: { ...st, status: 'stale', reason: '历史已过期，保留已取得的结算数据' } };
+    }
+  }
+  return total;
+}
+
 /** This endpoint reads and registers bounded batches in the existing durable
  * collectors. Complete validation precedes either collector's registration. */
 export function createPerpetualScannerDataService({ quoteIndex, getSnapshot, getMarket, marketMetrics, fundingHistory, clock = Date.now }) {
+  // WeakMap memoization keyed on immutable leg objects (with inline field verification for mutating test stubs).
+  const pairCache = new WeakMap();
   return {
     read(input) {
       if (!input || !Array.isArray(input.pairs) || input.pairs.length > 30 || typeof input.metrics !== 'boolean'
+        || (input.stability !== undefined && typeof input.stability !== 'boolean')
         || !Array.isArray(input.historyHours) || input.historyHours.length > 4 || input.historyHours.some(hours => !HOURS.has(hours))) throw invalid();
       const now = clock(), quotes = quoteIndex ?? new Map((getSnapshot()?.quotes ?? []).map(quote => [keyOf(quote), quote])), requested = new Map();
       for (const pair of input.pairs) {
@@ -32,19 +86,58 @@ export function createPerpetualScannerDataService({ quoteIndex, getSnapshot, get
         requested.set(scannerDataPairKey(pair), canonical);
       }
       const pairs = [...requested.values()], historyHours = [...new Set(input.historyHours)];
+      const wantStability = input.stability === true;
       const metrics = input.metrics && pairs.length ? marketMetrics.read({ pairs }) : null;
-      const funding = historyHours.length && pairs.length ? fundingHistory.read({ pairs }) : null;
-      // Only reuse gaps within this response. Every pair still gets its own
-      // common cutoff, listing checks and directed totals.
+      const funding = historyHours.length && pairs.length ? fundingHistory.read({ pairs }, { clone: false }) : null;
+      // Only reuse gaps within this response (and WeakMap-cached pair totals across unchanged legs).
       const history = Object.create(null), gapCache = new Map();
       if (funding) for (const [key, pair] of requested) {
         const long = funding.legs[pair.longKey], short = funding.legs[pair.shortKey];
+        const problem = [long, short].find(leg => leg?.error || leg?.status === 'error');
+        const canCache = Boolean(long && short && long.coverage && short.coverage);
+        const byShort = canCache ? pairCache.get(long) : undefined;
+        const cachedEntry = byShort?.get(short);
+        const validCache = canCache && cachedEntry && legSnapshotMatches(long, cachedEntry.long) && legSnapshotMatches(short, cachedEntry.short)
+          ? cachedEntry : null;
+        let pairEntry = validCache;
         history[key] = Object.fromEntries(historyHours.map(hours => {
-          const total = fundingWindowTotal(long, short, hours, now, gapCache);
+          const withStability = wantStability && STABILITY_HOURS.has(hours);
+          const cacheKey = withStability ? `${hours}:1` : `${hours}:0`;
+          let base = pairEntry?.windows.get(cacheKey);
+          if (!base) {
+            const refNow = canCache ? Math.min(long.coverage.to, short.coverage.to) : now;
+            let computed = fundingWindowTotal(long, short, hours, refNow, gapCache);
+            if (withStability) {
+              const stability = analyzeFundingStabilityPair(long, short, hours / 24, refNow, gapCache);
+              computed = { ...computed, stability };
+            }
+            if (canCache) {
+              if (!pairEntry) {
+                pairEntry = { long: legSnapshotOf(long), short: legSnapshotOf(short), windows: new Map() };
+                let map = pairCache.get(long);
+                if (!map) { map = new WeakMap(); pairCache.set(long, map); }
+                map.set(short, pairEntry);
+              }
+              pairEntry.windows.set(cacheKey, computed);
+            }
+            base = computed;
+          }
+          let total = canCache ? projectFreshness(base, now) : base;
           // A failed or full collector queue must not hold the browser batch
           // forever just because this window has not acquired coverage yet.
-          const problem = [long, short].find(leg => leg?.error || leg?.status === 'error');
-          return [hours, total.status === 'pending' && problem ? { ...total, status: 'error', reason: problem.error || '历史更新失败，稍后重试' } : total];
+          if (problem) {
+            const reason = problem.error || '历史更新失败，稍后重试';
+            const fixTotal = total.status === 'pending';
+            const fixStability = Boolean(total.stability && total.stability.status === 'pending');
+            if (fixTotal || fixStability) {
+              total = {
+                ...total,
+                ...(fixTotal ? { status: 'error', reason } : {}),
+                ...(fixStability ? { stability: { ...total.stability, status: 'error', reason } } : {}),
+              };
+            }
+          }
+          return [hours, total];
         }));
       }
       const storageError = [...new Set([metrics?.storageError, funding?.storageError].filter(Boolean))].join(' ');

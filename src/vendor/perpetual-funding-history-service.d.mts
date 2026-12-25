@@ -53,7 +53,7 @@ export interface PerpetualFundingHistoryService {
   stop(): Promise<void>;
   collect(): Promise<void>;
   /** Throws an Error with `status: 400` for an invalid batch. */
-  read(input: unknown): PerpetualFundingHistoryReport;
+  read(input: unknown, options?: { clone?: boolean }): PerpetualFundingHistoryReport;
   progress(): PerpetualFundingProgress | null;
   metrics(): { cached: number; inFlight: number; backfilling: number; storageError: string };
 }

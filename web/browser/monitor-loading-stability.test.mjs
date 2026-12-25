@@ -1,0 +1,254 @@
+import assert from 'node:assert/strict';
+import { test } from 'node:test';
+import { withMarketMetadata } from '../../src/vendor/perpetual-stream.mjs';
+import { createPerpetualScannerDataService } from '../../src/vendor/perpetual-scanner-data-service.mjs';
+import { mobile, openPage, serve } from './fixture.mjs';
+import { homeViews } from './loading-fixture.mjs';
+import { browser } from './monitor-loading-fixture.mjs';
+
+const HOUR = 3_600_000;
+const DAY = 24 * HOUR;
+
+/** Build deterministic 32-day 8-hour settlement records from a per-day net percent pattern (oldest -> newest). */
+function buildLegRecords(now, dailyNetPercents, days = dailyNetPercents.length, baseLongRate = 0.0001) {
+  const endSlot = Math.floor(now / (8 * HOUR)) * (8 * HOUR);
+  const totalDays = days;
+  const longRecords = [];
+  const shortRecords = [];
+  // Add 1 preceding day before the window so 30d rolling coverage has a preceding record.
+  const leadSlots = 3;
+  const startSlot = endSlot - (totalDays * 3 + leadSlots - 1) * (8 * HOUR);
+  for (let i = 0; i < totalDays * 3 + leadSlots; i++) {
+    const time = startSlot + i * (8 * HOUR);
+    const dayIdx = Math.floor((i - leadSlots) / 3);
+    const dayNetPct = dayIdx >= 0 ? dailyNetPercents[dayIdx] : 0.05;
+    const perSlotDiff = (dayNetPct / 100) / 3;
+    longRecords.push({ time, rate: baseLongRate });
+    shortRecords.push({ time, rate: baseLongRate + perSlotDiff });
+  }
+  const coverage = { from: startSlot, to: endSlot };
+  return { longRecords, shortRecords, coverage };
+}
+
+function stabilityPattern(kind) {
+  if (kind === 'STEADY') {
+    // 27/30 positive (90%), 7d 6/7 (86%), max streak 1d, max drawdown 0.03%, daily mean ~+0.075%, 30d net ~+2.25%
+    return Array.from({ length: 30 }, (_, i) => (i === 5 || i === 15 || i === 25 ? -0.03 : 0.086));
+  }
+  if (kind === 'CAP') {
+    // 26/30 positive (87%), 7d 6/7 (86%), max streak 3d (indices 10,11,12), drawdown ~0.075%, daily mean ~+0.0715%
+    return Array.from({ length: 30 }, (_, i) => {
+      if (i === 10 || i === 11 || i === 12) return -0.025;
+      if (i === 28) return -0.024;
+      return 0.086;
+    });
+  }
+  if (kind === 'CHOPPY') {
+    // 18/30 positive (60%), 4d neg streak, drawdown ~0.36%, 30d net > 0
+    return Array.from({ length: 30 }, (_, i) => {
+      if (i >= 10 && i <= 13) return -0.09;
+      if (i % 4 === 0) return -0.04;
+      return 0.06;
+    });
+  }
+  // NEWCOIN: only 12 days of history
+  return Array.from({ length: 12 }, () => 0.09);
+}
+
+async function openStabilityWorkspace(t, { allPending = false } = {}) {
+  const bases = ['STEADY', 'CAP', 'NEWCOIN', 'CHOPPY'];
+  const venues = ['binance', 'bybit'];
+  const now = Math.floor(Date.now() / (8 * HOUR)) * (8 * HOUR) + 60_000;
+  const listedOld = now - 120 * DAY;
+  const listedNew = now - 12 * DAY;
+  const exchanges = venues.map(id => ({
+    id, name: id === 'binance' ? 'Binance' : 'Bybit', kind: 'cex', status: 'live',
+    marketCount: bases.length, quoteCount: bases.length, lastMessageAt: now, error: null,
+  }));
+  const catalog = new Map();
+  for (const base of bases) {
+    for (const exchange of venues) {
+      const symbol = `${base}USDT`;
+      catalog.set(`${exchange}:${symbol}`, {
+        exchange, base, symbol, quoteCurrency: 'USDT',
+        listedAt: base === 'NEWCOIN' ? listedNew : listedOld,
+        assetClass: 'crypto', identityVerified: true, identitySource: 'fixture', contractSize: 1,
+        ...(exchange === 'bybit' ? { takerFeeRate: 0.00055, takerFeeSource: 'bybit-standard' } : {}),
+      });
+    }
+  }
+  const snapshot = () => {
+    const liveNow = Date.now();
+    const quotes = [...catalog.values()].map(market => {
+      const bybit = market.exchange === 'bybit';
+      const mid = 100;
+      const resolvedMarket = bybit ? { ...market, takerFeeAt: liveNow } : market;
+      return withMarketMetadata({
+        ...resolvedMarket,
+        bid: mid - 0.01, ask: mid + 0.01, bidSize: 500, askSize: 500,
+        mark: mid, last: mid, bidAskAt: liveNow, bidAt: liveNow, askAt: liveNow, markAt: liveNow,
+        receivedAt: liveNow, sourceTime: liveNow, transport: 'ws',
+        // Current 8h funding spread = +0.025% (~0.075%/24h, intentionally < 0.30% round-trip cost so 30d shortlist horizon is tested).
+        fundingRate: bybit ? 0.00035 : 0.0001,
+        fundingAt: liveNow, nextFundingAt: liveNow + 3_600_000, fundingIntervalHours: 8,
+      }, resolvedMarket, liveNow);
+    });
+    return {
+      schemaVersion: 1, monitorId: 'perpetual', streamId: 'stability-fixture', sequence: 1, status: 'live',
+      generatedAt: liveNow, staleAfterMs: 60_000, exchanges, quotes,
+    };
+  };
+
+  // Precompute deterministic settled funding legs per base.
+  const fundingLegs = new Map();
+  for (const base of bases) {
+    const pattern = stabilityPattern(base);
+    const { longRecords, shortRecords, coverage } = buildLegRecords(now, pattern, pattern.length);
+    for (const exchange of venues) {
+      const key = `${exchange}:${base}USDT`;
+      const market = catalog.get(key);
+      const liveSnap = snapshot().quotes.find(q => `${q.exchange}:${q.symbol}` === key);
+      const isPending = allPending;
+      fundingLegs.set(key, {
+        key, exchange, symbol: market.symbol, identity: liveSnap.historyIdentity, listedAt: market.listedAt,
+        status: isPending ? 'pending' : 'ready',
+        fetchedAt: isPending ? null : Date.now(),
+        coverage: isPending ? null : coverage,
+        records: isPending ? [] : (exchange === 'binance' ? longRecords : shortRecords),
+        backfillComplete: !isPending,
+        freshUntil: Date.now() + 12 * HOUR,
+        error: '',
+      });
+    }
+  }
+  const fundingHistory = {
+    read({ pairs }) {
+      const legs = Object.create(null);
+      for (const pair of pairs) {
+        for (const key of [pair.longKey, pair.shortKey]) {
+          const leg = fundingLegs.get(key);
+          if (leg) legs[key] = { ...leg, freshUntil: Date.now() + 12 * HOUR };
+        }
+      }
+      return { schemaVersion: 1, generatedAt: Date.now(), legs };
+    },
+  };
+  const marketMetrics = {
+    read({ pairs }) {
+      const liveNow = Date.now(), legs = Object.create(null);
+      const quotes = snapshot().quotes;
+      for (const pair of pairs) for (const key of [pair.longKey, pair.shortKey]) {
+        const q = quotes.find(item => `${item.exchange}:${item.symbol}` === key);
+        const field = { value: 5_000_000, currency: 'USDT', source: 'fixture', observedAt: liveNow, error: '' };
+        legs[key] = { key, exchange: q.exchange, symbol: q.symbol, identity: q.metricsIdentity, status: 'ready', fetchedAt: liveNow, volume24h: field, openInterest: field, error: '' };
+      }
+      return { schemaVersion: 1, generatedAt: liveNow, legs };
+    },
+  };
+  const scanner = createPerpetualScannerDataService({
+    getSnapshot: snapshot,
+    getMarket: (exchange, symbol) => catalog.get(`${exchange}:${symbol}`),
+    marketMetrics,
+    fundingHistory,
+  });
+  const collector = {
+    snapshot,
+    scannerData: input => scanner.read(input),
+    marketMetrics: input => marketMetrics.read(input),
+    fundingHistory: input => fundingHistory.read(input),
+    priceHistory: () => ({ schemaVersion: 1, generatedAt: Date.now(), legs: {} }),
+    quality: () => ({ schemaVersion: 1, generatedAt: Date.now(), pairs: {}, assets: {}, assetErrors: {}, positioning: {}, positioningErrors: {} }),
+    depthVerify: () => ({ schemaVersion: 1, generatedAt: Date.now(), notional: 20_000, items: {} }),
+    fx: () => ({ baseCurrency: 'USDT', generatedAt: Date.now(), staleAfterMs: 180_000, rates: { USD: { bid: 1, ask: 1, at: Date.now(), source: 'fixture' } } }),
+  };
+  const monitor = { state: () => ({ markets: ['perpetual'], anthropic: null }), perpetual: () => collector };
+  const site = await serve(t, () => ({ views: { ...homeViews('nonempty'), monitor } }));
+  const page = await openPage(t, browser, site);
+  await page.addInitScript(() => { window.EventSource = class { close() {} }; });
+  await page.goto(site.origin + '/#/monitor');
+  return { page };
+}
+
+test('全新浏览器默认进入资金费套利与30天稳健严格门槛，支持调参放宽、跳30天图、30天短名单及双视口无溢出', async t => {
+  const { page } = await openStabilityWorkspace(t);
+  const table = page.locator('.scanner-table-wrap');
+  const stabilityToggle = page.locator('[data-funding-stability-toggle]');
+
+  // 1. 默认聚焦「资金费套利」+「30天稳健」严格模式，按 30天稳健降序，只保留达标组合 STEADY
+  await table.locator('tbody tr').filter({ hasText: 'STEADY' }).first().waitFor();
+  assert.equal(await page.getByRole('button', { name: '资金费套利', exact: true }).getAttribute('aria-pressed'), 'true');
+  assert.equal(await stabilityToggle.getAttribute('aria-pressed'), 'true');
+  assert.match(await stabilityToggle.innerText(), /≥80%\/≤2天/);
+  assert.match(await page.locator('.scanner-rank-head h2').innerText(), /稳定资金费排行/);
+  assert.equal(await table.locator('thead [data-column="fundingStability30d"]').getAttribute('aria-sort'), 'descending');
+  assert.equal(await table.locator('tbody tr').count(), 1);
+  assert.equal(await table.locator('tbody tr').filter({ hasText: 'CAP' }).count(), 0);
+  assert.equal(await table.locator('tbody tr').filter({ hasText: 'NEWCOIN' }).count(), 0);
+  assert.equal(await table.locator('tbody tr').filter({ hasText: 'CHOPPY' }).count(), 0);
+  assert.match(await page.getByLabel('全量筛选状态').innerText(), /未满30天或历史缺失 1/);
+
+  // 2. 优先核对短名单在 30天稳健模式下按 30 天净结算覆盖成本展示 STEADY（即便 24h 费差低于往返摩擦）
+  const shortlist = page.getByRole('region', { name: '优先核对' });
+  const lead = shortlist.locator('.perp-pick').first();
+  await lead.waitFor();
+  assert.match(await lead.innerText(), /STEADY/);
+  assert.match(await lead.innerText(), /30天实结扣费净估算/);
+  assert.match(await lead.innerText(), /90% · \+/);
+  assert.match(await lead.innerText(), /86% · 1天 · 0\.030%/);
+
+  // 3. 1280x800 与 390x844 双视口均无横向溢出
+  for (const size of [{ width: 1280, height: 800 }, mobile]) {
+    await page.setViewportSize(size);
+    assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true, `overflow at ${size.width}`);
+  }
+  await page.setViewportSize({ width: 1280, height: 800 });
+
+  // 4. 点击「30天稳健」单元格直达 30 天资金费稳定度图表
+  await table.locator('tbody tr').first().locator('[data-column="fundingStability30d"] button').click();
+  const card30 = page.getByRole('button', { name: '查看 30 天资金费稳定度' });
+  await card30.waitFor();
+  assert.equal(await card30.getAttribute('aria-pressed'), 'true');
+  await page.getByRole('navigation', { name: '合约价差工作区' }).getByRole('button', { name: '发现机会', exact: true }).click();
+  await table.locator('tbody tr').filter({ hasText: 'STEADY' }).first().waitFor();
+
+  // 5. 在筛选面板放宽「30天最长连负 ≤」2 -> 3，CAP（连负 3 天）立即可见；恢复严格默认后再次过滤
+  await page.locator('#perpetual-filter-toggle').click();
+  const panel = page.locator('#perpetual-filters');
+  assert.equal(await panel.locator('input[name="stability-min-pos-30d"]').inputValue(), '80');
+  assert.equal(await panel.locator('input[name="stability-min-pos-7d"]').inputValue(), '70');
+  assert.equal(await panel.locator('input[name="stability-max-neg-30d"]').inputValue(), '2');
+  assert.equal(await panel.locator('input[name="stability-max-dd-30d"]').inputValue(), '0.15');
+  await panel.locator('input[name="stability-max-neg-30d"]').fill('3');
+  await table.locator('tbody tr').filter({ hasText: 'CAP' }).first().waitFor();
+  assert.equal(await table.locator('tbody tr').count(), 2);
+  assert.match(await table.locator('tbody tr').nth(1).innerText(), /CAP/);
+  assert.match(await table.locator('tbody tr').nth(1).locator('[data-column="fundingStability30d"]').innerText(), /连负 3天/);
+  await panel.getByRole('button', { name: '恢复严格默认' }).click();
+  assert.equal(await panel.locator('input[name="stability-max-neg-30d"]').inputValue(), '2');
+  assert.equal(await table.locator('tbody tr').filter({ hasText: 'CAP' }).count(), 0);
+  await panel.locator('.scanner-range-close').click();
+
+  // 6. 工具栏一键关闭「30天稳健」显示全部 4 个组合，其中 NEWCOIN 明确标注「不足30天」；切「价格套利」「全部报价」可用
+  await stabilityToggle.click();
+  assert.equal(await stabilityToggle.getAttribute('aria-pressed'), 'false');
+  await table.locator('tbody tr').filter({ hasText: 'NEWCOIN' }).first().waitFor();
+  assert.equal(await table.locator('tbody tr').count(), 4);
+  assert.match(await table.locator('tbody tr').filter({ hasText: 'NEWCOIN' }).locator('[data-column="fundingStability30d"]').innerText(), /不足30天/);
+
+  await page.getByRole('button', { name: '价格套利', exact: true }).click();
+  assert.match(await page.locator('.scanner-rank-head h2').innerText(), /价差排行/);
+  await page.getByRole('button', { name: '全部报价', exact: true }).click();
+  await page.locator('.perp-quotes-caption').waitFor();
+  await page.setViewportSize(mobile);
+  assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true);
+});
+
+test('所有候选组合仍在回补 30 天历史时显示待补齐提示，点击暂闭30天稳健可立即查看全部', async t => {
+  const { page } = await openStabilityWorkspace(t, { allPending: true });
+  const empty = page.locator('.perp-empty');
+  await empty.getByText(/正在为候选组合补齐 30 天已结算资金费/).waitFor();
+  await empty.getByRole('button', { name: '暂闭30天稳健', exact: true }).click();
+  assert.equal(await page.locator('[data-funding-stability-toggle]').getAttribute('aria-pressed'), 'false');
+  await page.locator('.scanner-table-wrap tbody tr').filter({ hasText: 'STEADY' }).first().waitFor();
+  assert.match(await page.locator('.scanner-table-wrap tbody tr').first().locator('[data-column="fundingStability30d"]').innerText(), /待补齐/);
+});

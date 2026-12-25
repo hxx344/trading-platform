@@ -1,6 +1,7 @@
 // 复制自 project-aggregation 工作台 modules/monitor/lib/perpetual-scanner-data.ts（提交 c84ba27）。改动：服务端也用，放在 src/vendor；
 // PerpetualSpread 在同目录的 perpetual-spreads.ts，这里只取它用到的 base / long / short 三个字段（结构相同，页面行可直接传入）。
-import type { FundingHistoryPairRequest, FundingWindowHours, FundingWindowTotal } from './perpetual-funding-history.ts';
+import { fundingTotalIsFresh, KRAKEN_TAIL_REASON, SETTLEMENT_GAP_REASON, type FundingHistoryPairRequest, type FundingWindowHours, type FundingWindowTotal } from './perpetual-funding-history.ts';
+import type { DirectedFundingStability } from './perpetual-funding-stability.ts';
 import type { PerpetualMarketMetricsLeg } from './perpetual-market-metrics.ts';
 import type { PerpetualQuote } from './perpetual-types.ts';
 import { listingChanged } from './perpetual-price-history.ts';
@@ -8,7 +9,7 @@ import { listingChanged } from './perpetual-price-history.ts';
 type PerpetualSpread = { base: string; long: PerpetualQuote; short: PerpetualQuote };
 
 export interface ScannerDataPair extends FundingHistoryPairRequest { identity?: string }
-export interface ScannerDataRequirements { metrics: boolean; historyHours: FundingWindowHours[] }
+export interface ScannerDataRequirements { metrics: boolean; historyHours: FundingWindowHours[]; stability?: boolean }
 export interface PerpetualScannerDataReport {
   schemaVersion: 1;
   generatedAt: number;
@@ -119,7 +120,10 @@ export function scannerDataSelectionKey(pairs: ScannerDataPair[]): string {
   return JSON.stringify([...unique].sort(([a], [b]) => a.localeCompare(b)).map(([, pair]) => pair));
 }
 export function scannerDataRequirementsKey(requirements: ScannerDataRequirements): string {
-  return JSON.stringify({ metrics: requirements.metrics, historyHours: [...new Set(requirements.historyHours)].sort((a, b) => a - b) });
+  const historyHours = [...new Set(requirements.historyHours)].sort((a, b) => a - b);
+  return JSON.stringify(requirements.stability
+    ? { metrics: requirements.metrics, historyHours, stability: true }
+    : { metrics: requirements.metrics, historyHours });
 }
 /** A quote update can precede the subscription effect that drops the old totals. */
 export function scannerWindowMatches(value: FundingWindowTotal, forward: boolean, long?: number | null, short?: number | null): boolean {
@@ -136,7 +140,55 @@ export function scannerDataHistoryForPair(report: PerpetualScannerDataReport | n
   const forward = pair.longKey < pair.shortKey;
   if (!scannerWindowMatches(value, forward, pair.longListedAt, pair.shortListedAt)) return undefined;
   if (forward) return value;
-  const { longListedAt, shortListedAt, ...rest } = value;
-  return { ...rest, ...listingFields(shortListedAt, longListedAt), longPercent: value.shortPercent, shortPercent: value.longPercent,
-    longCount: value.shortCount, shortCount: value.longCount, netPercent: value.netPercent === null ? null : -value.netPercent };
+  const { longListedAt, shortListedAt, stability, ...rest } = value;
+  return {
+    ...rest,
+    ...listingFields(shortListedAt, longListedAt),
+    longPercent: value.shortPercent,
+    shortPercent: value.longPercent,
+    longCount: value.shortCount,
+    shortCount: value.longCount,
+    netPercent: value.netPercent === null ? null : (value.netPercent === 0 ? 0 : -value.netPercent),
+    ...(stability ? { stability: { ...stability, forward: stability.reverse, reverse: stability.forward } } : {}),
+  };
+}
+
+/** Direction-safe stability projection for a pair with live freshness verification (L049).
+ * Returns undefined when the pair/window has not returned stability yet or its listing changed. */
+export function scannerDataStabilityForPair(
+  report: Pick<PerpetualScannerDataReport, 'history'> | null | undefined,
+  pair: FundingHistoryPairRequest,
+  hours: 72 | 168 | 720,
+  now: number,
+): DirectedFundingStability | undefined {
+  const value = report?.history[scannerDataPairKey(pair)]?.[hours];
+  if (!value?.stability) return undefined;
+  const forward = pair.longKey < pair.shortKey;
+  if (!scannerWindowMatches(value, forward, pair.longListedAt, pair.shortListedAt)) return undefined;
+  const st = value.stability;
+  if (st.days !== hours / 24) return undefined;
+  const netPercent = value.netPercent === null ? null : (forward ? value.netPercent : (value.netPercent === 0 ? 0 : -value.netPercent));
+  const rawMetrics = forward ? st.forward : st.reverse;
+  if (value.asOf !== null && Number.isFinite(now)) {
+    if (value.asOf > now + 5_000) {
+      return {
+        days: st.days, status: 'stale', reason: '历史截止时间超前，暂不计算稳定度',
+        validDays: st.validDays, totalDays: st.totalDays, asOf: value.asOf, freshUntil: value.freshUntil,
+        netPercent: null, metrics: null,
+      };
+    }
+    const hasGapOrLate = st.status === 'partial' && (st.reason === SETTLEMENT_GAP_REASON || st.reason === KRAKEN_TAIL_REASON);
+    if (!hasGapOrLate && st.status !== 'unsupported' && !fundingTotalIsFresh(value, now)) {
+      return {
+        days: st.days, status: 'stale', reason: '历史已过期，保留已取得的结算数据',
+        validDays: st.validDays, totalDays: st.totalDays, asOf: value.asOf, freshUntil: value.freshUntil,
+        netPercent, metrics: rawMetrics,
+      };
+    }
+  }
+  return {
+    days: st.days, status: st.status, reason: st.reason,
+    validDays: st.validDays, totalDays: st.totalDays, asOf: value.asOf, freshUntil: value.freshUntil,
+    netPercent, metrics: rawMetrics,
+  };
 }

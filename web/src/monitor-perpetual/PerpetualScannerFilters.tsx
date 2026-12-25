@@ -1,6 +1,9 @@
 // 复制自 project-aggregation 工作台 modules/monitor/app/perpetual-scanner-filters.tsx（提交 c84ba27）。改动：导入路径与真实性防线配置。
 import type { ScannerRangeId, ScannerRangeInputs, CompiledScannerRanges } from "./perpetual-scanner-filters.ts";
-import { normalizeTargetNotional, type PerpetualTruthPreferences } from "./perpetual-truth.ts";
+import {
+  defaultStrictFundingStabilityFilter, normalizeTargetNotional,
+  type FundingStabilityFilter, type PerpetualTruthPreferences,
+} from "./perpetual-truth.ts";
 
 const groups: { title: string; help: string; rows: { id: ScannerRangeId; label: string; accessible: string }[] }[] = [
   { title: "成交额（美元）", help: "两腿各自过去 24 小时的成交金额。非 USD 数据按实时汇率中间价折算，仅用于筛选；表格保留原计价币。", rows: [
@@ -17,10 +20,11 @@ const groups: { title: string; help: string; rows: { id: ScannerRangeId; label: 
   ] },
 ];
 
-export function ScannerRangeFilters({ inputs, compiled, truthPrefs, onChange, onUpdateTruth, onClear, onClose }: {
+export function ScannerRangeFilters({ inputs, compiled, truthPrefs, fundingMode = true, onChange, onUpdateTruth, onClear, onClose }: {
   inputs: ScannerRangeInputs;
   compiled: CompiledScannerRanges;
   truthPrefs?: PerpetualTruthPreferences;
+  fundingMode?: boolean;
   onChange: (id: ScannerRangeId, bound: "min" | "max", value: string) => void;
   onUpdateTruth?: (patch: Partial<PerpetualTruthPreferences>) => void;
   onClear: () => void;
@@ -32,6 +36,18 @@ export function ScannerRangeFilters({ inputs, compiled, truthPrefs, onChange, on
     const n = Number(trimmed);
     return Number.isFinite(n) && n >= min && n <= max ? n : null;
   };
+  const parseOptInt = (raw: string, min: number, max: number): number | null => {
+    const n = parseOpt(raw, min, max);
+    return n === null ? null : Math.floor(n);
+  };
+  const updateStability = (patch: Partial<FundingStabilityFilter>) => {
+    if (!truthPrefs || !onUpdateTruth) return;
+    onUpdateTruth({
+      activePreset: null,
+      fundingStability: { ...truthPrefs.fundingStability, ...patch },
+    });
+  };
+  const fs = truthPrefs?.fundingStability;
   return <section id="perpetual-filters" className="scanner-range-panel" aria-label="套利组合范围筛选" onKeyDown={event => {
     if (event.key === "Escape") onClose();
   }}>
@@ -48,6 +64,26 @@ export function ScannerRangeFilters({ inputs, compiled, truthPrefs, onChange, on
         {compiled.errors[row.id] ? <small id={`scanner-range-error-${row.id}`} className="scanner-range-error">{compiled.errors[row.id]}</small> : null}
       </div>)}</div>
     </fieldset>)}
+    {truthPrefs && fs && onUpdateTruth ? <fieldset className="scanner-stability-fieldset">
+      <legend><span>30天资金费稳健门槛</span><details className="scanner-range-help" name="scanner-range-help">
+        <summary aria-label="30天资金费稳健门槛说明">?</summary><p>基于实际已结算资金费筛选长期稳定收款组合；开启后严格排除未满 30 天新合约、结算缺口、Kraken 末笔缺失、已过期/失败及 Variational。</p>
+      </details></legend>
+      <div className="scanner-stability-head">
+        <label><input name="stability-enabled" type="checkbox" checked={fs.enabled} onChange={event => updateStability({ enabled: event.target.checked })}/>启用 30 天稳健筛选{fundingMode ? "" : "（仅在资金费套利模式生效）"}</label>
+        <button type="button" className="scanner-stability-reset" onClick={() => onUpdateTruth({ activePreset: null, fundingStability: { ...defaultStrictFundingStabilityFilter } })}>恢复严格默认</button>
+      </div>
+      <div className="scanner-truth-grid">
+        <label><span>30天正收益日 ≥ (%)</span><input name="stability-min-pos-30d" type="number" min={0} max={100} step={1} placeholder="不限" value={fs.minPositiveRatio30d ?? ""} onChange={event => updateStability({ minPositiveRatio30d: parseOpt(event.target.value, 0, 100) })}/></label>
+        <label><span>7天正收益日 ≥ (%)</span><input name="stability-min-pos-7d" type="number" min={0} max={100} step={1} placeholder="不限" value={fs.minPositiveRatio7d ?? ""} onChange={event => updateStability({ minPositiveRatio7d: parseOpt(event.target.value, 0, 100) })}/></label>
+        <label><span>30天最长连负 ≤ (天)</span><input name="stability-max-neg-30d" type="number" min={0} max={30} step={1} placeholder="不限" value={fs.maxLongestNegativeDays30d ?? ""} onChange={event => updateStability({ maxLongestNegativeDays30d: parseOptInt(event.target.value, 0, 30) })}/></label>
+        <label><span>30天回撤上限 (%)</span><input name="stability-max-dd-30d" type="number" min={0} max={100} step={0.05} placeholder="不限" value={fs.maxDrawdown30dPercent ?? ""} onChange={event => updateStability({ maxDrawdown30dPercent: parseOpt(event.target.value, 0, 100) })}/></label>
+      </div>
+      <div className="scanner-truth-checks">
+        <label><input name="stability-req-pos-30d" type="checkbox" checked={fs.requirePositiveNet30d} onChange={event => updateStability({ requirePositiveNet30d: event.target.checked })}/>30天累计净费 &gt; 0</label>
+        <label><input name="stability-req-pos-7d" type="checkbox" checked={fs.requirePositiveNet7d} onChange={event => updateStability({ requirePositiveNet7d: event.target.checked })}/>7天累计净费 &gt; 0</label>
+        <label><input name="stability-req-pos-8h" type="checkbox" checked={fs.requirePositiveCurrent8h} onChange={event => updateStability({ requirePositiveCurrent8h: event.target.checked })}/>当前 8h 费差 &gt; 0</label>
+      </div>
+    </fieldset> : null}
     {truthPrefs && onUpdateTruth ? <fieldset className="scanner-truth-fieldset">
       <legend><span>真实性与流动性防线</span><details className="scanner-range-help" name="scanner-range-help">
         <summary aria-label="真实性与流动性防线说明">?</summary><p>按目标单腿规模校验双腿 50 档开平深度，并过滤下架/只减仓、宽点差、盘口偏离标记价、一档过薄与短时闪现机会。</p>

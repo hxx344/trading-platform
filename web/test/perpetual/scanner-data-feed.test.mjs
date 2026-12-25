@@ -851,3 +851,63 @@ test('a Gate face value change alone withdraws the previous amount from the firs
   assert.equal(patch.patches.length, 1);
   assert.ok(patch.patches[0][1].metricsIdentity);
 });
+
+test('stability report validation rejects malformed stability payloads and cache upgrades cached 720h slots immediately when stability=true', async () => {
+  const p = pair(1), key = scannerDataPairKey(p);
+  const validMetrics = { positiveDays: 26, positiveRatio: 26 / 30, worstDayPercent: -0.02, longestNegativeDays: 2, maxDrawdownPercent: 0.05, meanDayPercent: 0.07 };
+  const revMetrics = { positiveDays: 4, positiveRatio: 4 / 30, worstDayPercent: -0.1, longestNegativeDays: 10, maxDrawdownPercent: 2.2, meanDayPercent: -0.07 };
+  const makeReport = (stability) => ({
+    schemaVersion: 1,
+    generatedAt: NOW,
+    metrics: {},
+    history: { [key]: { 720: { ...total(720), stability } } },
+  });
+
+  // Valid stability passes.
+  assert.equal(isPerpetualScannerDataReport(makeReport({
+    days: 30, status: 'ready', reason: '', validDays: 30, totalDays: 30, forward: validMetrics, reverse: revMetrics,
+  })), true);
+  // Malformed stability payloads are rejected.
+  for (const bad of [
+    { days: 7, status: 'ready', reason: '', validDays: 7, totalDays: 7, forward: validMetrics, reverse: revMetrics }, // days mismatch
+    { days: 30, status: 'ready', reason: '', validDays: 30, totalDays: 30, forward: null, reverse: null }, // ready with null metrics
+    { days: 30, status: 'ready', reason: '', validDays: 30, totalDays: 30, forward: { ...validMetrics, positiveDays: 31 }, reverse: revMetrics },
+    { days: 30, status: 'ready', reason: '', validDays: 30, totalDays: 30, forward: { ...validMetrics, positiveDays: 20 }, reverse: { ...revMetrics, positiveDays: 15 } }, // sum > validDays
+    { days: 30, status: 'ready', reason: '', validDays: 30, totalDays: 30, forward: { ...validMetrics, maxDrawdownPercent: -0.01 }, reverse: revMetrics },
+  ]) {
+    assert.equal(isPerpetualScannerDataReport(makeReport(bad)), false);
+  }
+
+  // Upgrade cached 720h slot from stability=false to stability=true immediately without waiting 5 minutes.
+  const time = runtime(), cache = createPerpetualScannerDataCache();
+  const f = fixture(async req => {
+    const base = response(req);
+    if (req.stability) {
+      for (const windows of Object.values(base.history)) {
+        if (windows[720]) {
+          windows[720].stability = { days: 30, status: 'ready', reason: '', validDays: 30, totalDays: 30, forward: validMetrics, reverse: revMetrics };
+        }
+      }
+    }
+    return base;
+  }, { cache, time });
+  f.feed.setSelection([p], { metrics: false, historyHours: [720] });
+  f.feed.setActive(true);
+  await settle();
+  assert.equal(f.requests.length, 1);
+  assert.equal(f.requests[0].request.stability, undefined);
+  assert.equal(f.reports.at(-1).history[key][720].stability, undefined);
+
+  // 10s later (well inside 5 min refresh interval), enabling stability triggers immediate fetch.
+  await time.advance(10_000);
+  f.feed.setSelection([p], { metrics: false, historyHours: [720], stability: true });
+  await settle();
+  assert.equal(f.requests.length, 2);
+  assert.equal(f.requests[1].request.stability, true);
+  assert.equal(f.reports.at(-1).history[key][720].stability?.status, 'ready');
+
+  // Relisting (listedAt change) withdraws old stability immediately.
+  f.feed.setSelection([{ ...p, longListedAt: NOW - 3 * 86_400_000 }], { metrics: false, historyHours: [720], stability: true });
+  assert.equal(f.reports.at(-1).history[key]?.[720]?.stability, undefined);
+  f.feed.stop();
+});

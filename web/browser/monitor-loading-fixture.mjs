@@ -23,7 +23,7 @@ function perpetualVenues(listedAt, shortlist = false, hyperliquid = false) {
     parse(exchange, ...args) {
       const mid = exchange === 'binance' ? 3400 : 3434;
       return fake.parse(exchange, ...args).filter(selected).map(quote => ({
-        ...quote, bid: mid - 0.01, ask: mid + 0.01, mark: mid, last: mid, fundingRate: shortlist && exchange === 'bybit' ? funding[quote.base] : 0.0001,
+        ...quote, bid: mid - 0.01, ask: mid + 0.01, mark: mid, last: mid, fundingRate: exchange === 'bybit' ? (shortlist ? funding[quote.base] : 0.0004) : 0.0001,
         ...(exchange === 'hyperliquid' ? { quoteCurrency: 'USDT', fundingRate: -0.001 } : {}),
         ...(shortlist ? { nextFundingAt: Date.now() + 3_600_000 } : {}),
       }));
@@ -50,7 +50,7 @@ async function waitForMarketContent(page, market, dataset) {
   }
 }
 
-async function openRanking(t, { settlementGap = false, listedAt, crossEx = false, shortlist = false, hyperliquid = false } = {}) {
+async function openRanking(t, { settlementGap = false, listedAt, crossEx = false, shortlist = false, hyperliquid = false, fresh = false } = {}) {
   const site = await serve(t, async h => {
     const mon = openMonitor(parseMonitorConfig({ perpetual: {} }), h.dir,
       { env: {}, perpetualOptions: perpetualVenues(listedAt, shortlist, hyperliquid), log() {} });
@@ -68,6 +68,14 @@ async function openRanking(t, { settlementGap = false, listedAt, crossEx = false
     };
   });
   const page = await openPage(t, browser, site);
+  if (!fresh) {
+    // Existing spread/ranking tests verify returning-user spread mode without forcing fresh-browser 30d stability.
+    await page.addInitScript(() => {
+      if (localStorage.getItem('market-monitor:perpetual:v1') === null) {
+        localStorage.setItem('market-monitor:perpetual:v1', JSON.stringify({ version: 2, sortBy: 'gross' }));
+      }
+    });
+  }
   if (shortlist) await page.route('**/api/monitor/perpetual/funding-history', async route => {
     const report = await (await route.fetch()).json();
     const hour = 3_600_000, to = report.generatedAt;

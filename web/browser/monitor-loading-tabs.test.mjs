@@ -30,6 +30,16 @@ test('#68 六个行情页签分别测首次和再次进入；异动 200/204 都�
       if (dataset === 'nonempty') {
         mon.perpetual.start();
         await Promise.all(['anthropic', 'oil', 'goldoil', 'hynix'].map(market => mon[market].refreshQuote()));
+        const deadline = Date.now() + 8_000;
+        while (mon.perpetual.status().quotes < 2 && Date.now() < deadline) await new Promise(resolve => setTimeout(resolve, 20));
+        // Warm ETH's 30-day settled funding so fresh-browser default (资金费套利 + 30天稳健) renders ETH immediately.
+        const pair = { base: 'ETH', longKey: 'binance:ETHUSDT', shortKey: 'bybit:ETHUSDT' };
+        const pairKey = JSON.stringify([pair.base, pair.longKey, pair.shortKey]);
+        while (Date.now() < deadline) {
+          const scan = await mon.perpetual.scannerData({ pairs: [pair], metrics: false, historyHours: [72, 168, 720], stability: true });
+          if (scan.history[pairKey]?.[720]?.stability?.status === 'ready') break;
+          await new Promise(resolve => setTimeout(resolve, 60));
+        }
       }
       const read = monitorViews(mon);
       const timed = (name, fn) => (...args) => {

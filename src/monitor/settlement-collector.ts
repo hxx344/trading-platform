@@ -84,7 +84,7 @@ function newEntry(market: PerpetualMarket, now: number): Entry {
 }
 
 // 最近 9 天作为机会榜的共同输入。只有复盘、趋势和明细需要展开整月。
-export function createSettlementCollector({ clock, store, cache, reader, quotes, getMarket, cacheLimit = 128 }: Options) {
+export function createSettlementCollector({ clock, store, cache, reader, quotes, getMarket, cacheLimit = 512 }: Options) {
   const entries = new Map<string, Entry>(), restore = new Set<Entry>(), full = new Map<Entry, PerpetualFundingLeg>();
   const listings = new Map<string, number>();
   const busy = new Set<string>(), spacing = new Map<string, number>();
@@ -213,7 +213,7 @@ export function createSettlementCollector({ clock, store, cache, reader, quotes,
     if (!e || !current(e) || e.broken || e.ambiguous) return;
     try {
       syncTerms(e);
-      if (!expanded || !e.state.to) return e.data;
+      if (!expanded || !e.state.to || e.state.from >= e.state.to - 9 * DAY) return e.data;
       let data = full.get(e);
       if (data) full.delete(e);
       else data = { ...e.data, records: month(e) };
@@ -719,7 +719,8 @@ export function createSettlementCollector({ clock, store, cache, reader, quotes,
       pendingSince.clear();
       await Promise.allSettled([...jobs]);
     },
-    read(input: unknown): PerpetualFundingHistoryReport {
+    read(input: unknown, options?: { clone?: boolean }): PerpetualFundingHistoryReport {
+      const clone = options?.clone !== false;
       const requests = validateFundingPairs(input, quotes as Map<string, PerpetualQuote>, getMarket);
       const legs: Record<string, PerpetualFundingLeg> = Object.create(null);
       let broken = false;
@@ -728,7 +729,8 @@ export function createSettlementCollector({ clock, store, cache, reader, quotes,
         if (e) e.requestedUntil = clock() + 300_000;
         const data = read(key, true);
         broken ||= !!e?.broken;
-        legs[key] = structuredClone(data ?? newEntry(market, clock()).data);
+        const resolved = data ?? newEntry(market, clock()).data;
+        legs[key] = clone ? structuredClone(resolved) : resolved;
       }
       return { schemaVersion: 1, generatedAt: clock(), legs, ...(broken ? { storageError } : {}) };
     },

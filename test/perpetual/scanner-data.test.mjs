@@ -2,7 +2,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createPerpetualScannerDataService } from '../../src/vendor/perpetual-scanner-data-service.mjs';
-import { scannerDataPairKey, scannerDataHistoryForPair } from '../../src/vendor/perpetual-scanner-data.ts';
+import { scannerDataPairKey, scannerDataHistoryForPair, scannerDataStabilityForPair } from '../../src/vendor/perpetual-scanner-data.ts';
+import { PERPETUAL_FUNDING_STALE_MS } from '../../src/vendor/perpetual-funding-history.ts';
 
 const NOW = Date.UTC(2026, 9, 8), HOUR = 3600000;
 const markets = ['a', 'b'].map(exchange => ({ exchange, symbol: 'BTCUSDT', base: 'BTC', quoteCurrency: 'USDT', comparable: true }));
@@ -74,4 +75,93 @@ test('live quote index never snapshots the full market and respects removals, re
   assert.deepEqual(service.read(input), fixture().service.read(input));
   quoteIndex.clear();
   assert.throws(() => service.read(input), { status: 400 });
+});
+
+test('stability=true attaches bidirectional 3/7/30d stability, validates boolean flag, caches via WeakMap with L049 freshness re-projection, and flips on reverse lookup', () => {
+  let currentNow = NOW;
+  const asymmetricRecords = (ratesByDay) => {
+    const out = [{ time: NOW - 31 * 24 * HOUR, rate: 0 }];
+    for (let d = 0; d < 30; d++) {
+      out.push({ time: NOW - (29 - d) * 24 * HOUR, rate: ratesByDay[d] });
+    }
+    return out;
+  };
+  let legA = { status: 'ready', coverage: { from: NOW - 32 * 24 * HOUR, to: NOW }, records: asymmetricRecords(Array(30).fill(0.0001)), error: '', backfillComplete: true };
+  let legB = { status: 'ready', coverage: { from: NOW - 32 * 24 * HOUR, to: NOW }, records: asymmetricRecords(Array.from({ length: 30 }, (_, d) => (d === 5 || d === 6 ? -0.0004 : 0.0004))), error: '', backfillComplete: true };
+  let historyReadOptions = null;
+  const catalog = new Map(markets.map(m => [`${m.exchange}:${m.symbol}`, { ...m }]));
+  const service = createPerpetualScannerDataService({
+    clock: () => currentNow,
+    getSnapshot: () => ({ quotes: markets }),
+    getMarket: (exchange, symbol) => catalog.get(`${exchange}:${symbol}`),
+    fundingHistory: {
+      read(_input, options) {
+        historyReadOptions = options;
+        return { legs: { 'a:BTCUSDT': legA, 'b:BTCUSDT': legB } };
+      },
+    },
+  });
+
+  // Invalid non-boolean stability flag rejected with 400.
+  for (const bad of ['true', 1, null, {}]) {
+    assert.throws(() => service.read({ pairs: [pair], metrics: false, historyHours: [720], stability: bad }), error => error.status === 400);
+  }
+
+  // Omitted stability does not attach stability field.
+  const withoutStab = service.read({ pairs: [pair], metrics: false, historyHours: [24, 720] });
+  assert.equal(historyReadOptions?.clone, false);
+  assert.equal(withoutStab.history[scannerDataPairKey(pair)][720].stability, undefined);
+
+  // stability=true attaches 72/168/720 stability but never 24h.
+  const withStab = service.read({ pairs: [pair], metrics: false, historyHours: [24, 72, 168, 720], stability: true });
+  const canonical = withStab.history[scannerDataPairKey(pair)];
+  assert.equal(canonical[24].stability, undefined);
+  assert.equal(canonical[720].stability.days, 30);
+  assert.equal(canonical[720].stability.status, 'ready');
+  assert.equal(canonical[720].stability.forward.positiveDays, 28);
+  assert.equal(canonical[720].stability.forward.longestNegativeDays, 2);
+  assert.equal(canonical[720].stability.reverse.positiveDays, 2);
+  assert.equal(canonical[720].stability.reverse.longestNegativeDays, 23);
+
+  // Reverse direction lookup swaps forward/reverse stability cleanly and negates netPercent.
+  const reverse = { ...pair, longKey: pair.shortKey, shortKey: pair.longKey };
+  const fwdProj = scannerDataStabilityForPair(withStab, pair, 720, NOW);
+  const revProj = scannerDataStabilityForPair(withStab, reverse, 720, NOW);
+  assert.equal(fwdProj.status, 'ready');
+  assert.equal(fwdProj.metrics.positiveDays, 28);
+  assert.equal(revProj.status, 'ready');
+  assert.equal(revProj.metrics.positiveDays, 2);
+  assert.equal(revProj.netPercent, -fwdProj.netPercent);
+
+  // L049 freshness: advancing clock past PERPETUAL_FUNDING_STALE_MS re-projects cached stability as stale.
+  currentNow = NOW + PERPETUAL_FUNDING_STALE_MS + 1;
+  const staleReport = service.read({ pairs: [pair], metrics: false, historyHours: [720], stability: true });
+  assert.equal(staleReport.history[scannerDataPairKey(pair)][720].status, 'stale');
+  assert.equal(staleReport.history[scannerDataPairKey(pair)][720].stability.status, 'stale');
+  assert.equal(scannerDataStabilityForPair(withStab, pair, 720, currentNow).status, 'stale');
+
+  // Cache invalidates when leg object updates.
+  currentNow = NOW;
+  legB = { ...legB, records: asymmetricRecords(Array(30).fill(0.0004)) };
+  const refreshed = service.read({ pairs: [pair], metrics: false, historyHours: [720], stability: true });
+  assert.equal(refreshed.history[scannerDataPairKey(pair)][720].stability.forward.positiveDays, 30);
+
+  // Listing mismatch hides cached stability.
+  assert.equal(scannerDataStabilityForPair(refreshed, { ...pair, longListedAt: NOW - 2 * 24 * HOUR }, 720, NOW), undefined);
+
+  // Queue-busy pending leg turns stability into terminal error too.
+  const busyService = createPerpetualScannerDataService({
+    clock: () => NOW,
+    getSnapshot: () => ({ quotes: markets }),
+    getMarket: (exchange, symbol) => catalog.get(`${exchange}:${symbol}`),
+    fundingHistory: {
+      read() {
+        return { legs: Object.fromEntries(markets.map(m => [`${m.exchange}:${m.symbol}`, { status: 'pending', coverage: null, records: [], error: '历史查询队列繁忙，稍后重试' }])) };
+      },
+    },
+  });
+  const busy = busyService.read({ pairs: [pair], metrics: false, historyHours: [720], stability: true }).history[scannerDataPairKey(pair)][720];
+  assert.equal(busy.status, 'error');
+  assert.equal(busy.stability.status, 'error');
+  assert.match(busy.stability.reason, /繁忙/);
 });

@@ -49,7 +49,7 @@ function normalized(key: Key, raw: string): string {
       return JSON.stringify({ version: 1, pairs });
     }
     case 'market-monitor:perpetual-scanner:v1':
-      if (data.version !== undefined && data.version !== 1 && data.version !== 2 && data.version !== 3 && data.version !== 4) break;
+      if (data.version !== undefined && data.version !== 1 && data.version !== 2 && data.version !== 3 && data.version !== 4 && data.version !== 5) break;
       return JSON.stringify(parseScannerPreferences(raw));
     case 'market-monitor:perpetual-scanner-ranges:v1':
       return JSON.stringify(parseScannerRangeInputs(data));
@@ -62,7 +62,7 @@ function normalized(key: Key, raw: string): string {
       if (data.version !== 1 && data.version !== 2) break;
       return JSON.stringify({ version: 2, ...parseQualityBudget(raw) });
     case PERPETUAL_TRUTH_PREFS_KEY:
-      if (data.version !== 1) break;
+      if (data.version !== 1 && data.version !== 2) break;
       return JSON.stringify(parsePerpetualTruthPreferences(raw));
   }
   throw new Error(`${labels[key]}的版本或内容无效`);

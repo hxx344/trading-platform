@@ -11,6 +11,7 @@ export interface HistoryPage<T> { items: (T | Unreadable)[]; next: string | null
 export interface LoopStatus { name: string; lastOkAt: number | null; failures: number; lastError: string | null; lastErrorAt: number | null }
 export interface OutboxRow { id: number; createdAt: number; text: string; attempts: number; nextAt: number; sentAt: number | null; lastError: string | null }
 export interface ServiceStatus {
+  inFlightJobs?: number | null;
   health: {
     startedAt: number; now: number; generation: number; retired: boolean; schemaVersion: number; walBytes: number; walLimitBytes: number;
     writes: { transactions: number; busy: number; waitBucketsMs: number[]; waitBuckets: number[]; maxWaitMs: number; maxHoldMs: number };

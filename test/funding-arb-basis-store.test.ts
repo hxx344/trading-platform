@@ -5,6 +5,7 @@ import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { test } from 'node:test';
 import { FUNDING_ARB_DB_FILE, openFundingArbStore, type LegBucketSample } from '../src/funding-arb/store.ts';
+import { createFundingArbFeed } from '../src/funding-arb/feed.ts';
 import { legIdentity, samples } from '../src/funding-arb/tracking.ts';
 import { maintainSqlite } from '../src/service/sqlite-maintenance.ts';
 import { FUNDING_ARB_STEP_MS as STEP, type FundingArbVenueLeg } from '../src/funding-arb/types.ts';
@@ -27,6 +28,90 @@ function sample(leg: FundingArbVenueLeg, ts: number, patch?: Partial<LegBucketSa
     bid: leg.bid, ask: leg.ask, bidAskAt: ts, spreadBps: null, spread1kBps: null, spread100kBps: null, ...patch,
   };
 }
+
+test('执行器恢复单腿历史时让出事件循环，首采等待，读写不强制收尾，停机能打断等待', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'tp-arb-boot-'));
+  let now = BASE + 20 * STEP;
+  const opts = { dir, now: () => now, hydrateChunkRows: 1, enableExternalFallback: false };
+  const seed = openFundingArbStore(opts);
+  try {
+    for (let i = 0; i < 20; i++) {
+      const at = BASE + i * STEP;
+      seed.recordBuckets([sample(long, at), sample(short, at)], at);
+    }
+  } finally { seed.close(); }
+  const feed = createFundingArbFeed(opts);
+  t.after(() => { feed.close(); rmSync(dir, { recursive: true, force: true }); });
+  const warming = { status: 503, code: 'history_warming' };
+  assert.throws(() => feed.stateView(), warming);
+  assert.throws(() => feed.saveWatchlist({ assetKey: long.assetKey, longVenue: long.venue, shortVenue: short.venue }), warming);
+  assert.throws(() => feed.deleteWatchlist('unknown'), warming);
+  assert.equal(feed.overviewStatus().kpi.watchlistCount, 0);
+  await assert.rejects(feed.detailView(long.assetKey), warming);
+  await assert.rejects(feed.refreshNow(), warming);
+  const first = feed.sampleOnce();
+  await new Promise<void>(resolve => setImmediate(resolve));
+  assert.deepEqual(feed.historyUsage(), { hydrating: true, series: 1 });
+  now += STEP;
+  assert.equal((await first).capturedAt, now);
+  assert.deepEqual(feed.historyUsage(), { hydrating: false, series: 2 });
+  assert.equal(feed.stateView().historyMeta.persisted, true);
+  assert.equal((await feed.refreshNow()).refreshed, true);
+  feed.close();
+
+  const closing = createFundingArbFeed(opts);
+  const pending = closing.sampleOnce();
+  closing.shutdown();
+  closing.close();
+  await assert.rejects(pending, { name: 'AbortError' });
+});
+
+test('跨币轮转密集矩阵时已算结果复用，未算组合只读取当前标的', t => {
+  const store = openFundingArbStore({ now: () => BASE });
+  t.after(() => store.close());
+  const other = 'crypto:OTHER';
+  const extra = { ...long, venue: 'okx' as const };
+  for (let i = 19; i >= 0; i--) {
+    const at = BASE - i * STEP;
+    store.recordBuckets([
+      sample(long, at), sample(short, at), sample(extra, at, { annRate: -1 }),
+      sample(long, at, { assetKey: other }), sample(extra, at, { assetKey: other, annRate: 1 }),
+    ], at);
+  }
+  for (const window of ['24h', '3d', '7d'] as const) {
+    const read = (asset: string, venue: 'binance' | 'okx') => store.pairStability(asset, 'bybit', venue, window, BASE);
+    const ab = read(long.assetKey, 'binance');
+    const otherPair = read(other, 'okx');
+    assert.ok(ab && otherPair);
+    assert.strictEqual(read(long.assetKey, 'binance'), ab);
+    const ac = read(long.assetKey, 'okx');
+    assert.ok(ac);
+    assert.notDeepEqual(ac, otherPair);
+    assert.equal(read(other, 'binance'), null);
+    assert.strictEqual(read(other, 'okx'), otherPair);
+  }
+});
+
+test('分批恢复中途缺表会结束等待并清除不完整的历史', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'tp-arb-partial-'));
+  const opts = { dir, now: () => BASE, log: () => {}, hydrateChunkRows: 1 };
+  const seed = openFundingArbStore(opts);
+  seed.recordBuckets([sample(long, BASE), sample(short, BASE)], BASE);
+  seed.close();
+  const store = openFundingArbStore({ ...opts, asyncHydrate: 'cooperative' });
+  t.after(() => { store.close(); rmSync(dir, { recursive: true, force: true }); });
+  assert.throws(() => store.hasAsset(long.assetKey), { code: 'history_warming' });
+  assert.throws(() => store.recordBuckets([sample(long, BASE)], BASE), { code: 'history_warming' });
+  await new Promise<void>(resolve => setImmediate(resolve));
+  assert.equal(store.meta().legSeriesCount, 1);
+  const db = new DatabaseSync(join(dir, FUNDING_ARB_DB_FILE));
+  try { db.exec('DROP TABLE leg_funding_samples'); } finally { db.close(); }
+  await store.whenHydrated();
+  assert.equal(store.meta().hydrating, false);
+  assert.equal(store.meta().legSeriesCount, 0);
+  assert.equal(store.isAvailable(), false);
+  assert.equal(store.hasAsset(long.assetKey), false);
+});
 
 test('同一套利库压缩前后及解包后双腿复盘、合约代次、键集恢复、水位与新增样本一致', t => {
   const dir = mkdtempSync(join(tmpdir(), 'tp-arb-migration-'));

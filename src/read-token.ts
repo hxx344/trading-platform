@@ -473,6 +473,7 @@ export const READ_TOKEN_ROUTES: readonly { path: string | RegExp; scope: ReadSco
   { path: '/api/varlighter/lead/analyze', scope: 'portfolio', query: ['symbol', 'leadSource', 'hours', 'from', 'to', 'events', 'series'] },
   { path: '/api/varlighter/order-bench', scope: 'portfolio', query: [] },
   { path: '/api/host', scope: 'system', query: [] },
+  { path: '/api/metrics/runtime', scope: 'system', query: ['before'] },
   { path: '/api/monitor/perpetual/diagnostics', scope: 'system', query: [] },
   { path: /^\/api\/monitor\/(oil|goldoil|hynix|anthropic)\/quote$/, scope: 'public', query: [] },
   { path: /^\/api\/monitor\/(oil|hynix)\/funding$/, scope: 'public', query: [] },

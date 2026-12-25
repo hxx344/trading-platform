@@ -6,6 +6,7 @@ import { ContractError } from '../src/contracts.ts';
 import { createTokenRegimeClients } from '../src/token-regime/clients.ts';
 import { TOKEN_REGIME_DB_FILE } from '../src/token-regime/contracts.ts';
 import { createTokenRegimeFeed } from '../src/token-regime/feed.ts';
+import { RadarHistory } from '../src/token-regime/radar-history.ts';
 import { createTokenRegimeStore } from '../src/token-regime/store.ts';
 import type { PerpetualQuote } from '../src/vendor/perpetual-stream.mjs';
 import { withTempDir } from './helpers/temp-dir.ts';
@@ -226,6 +227,25 @@ test('读接口和中断的预筛不提交雷达来源、价格历史或费率�
     ['public_rest_fallback', 'monitor_perpetual', null, 0.0009]);
 });
 
+test('雷达保留 4h 窗口和完整容差，环回与同桶覆盖不混用旧价格或旧 OI', () => {
+  const ring = new RadarHistory();
+  const minute = 60_000;
+  for (let i = 0; i <= 600; i++) ring.publish(i * minute, i + 0.75, { gate: i + 0.25 });
+  assert.equal(ring.length, 271);
+  assert.equal(ring.byteLength, 271 * 8 * 3);
+  assert.deepEqual(ring.near(300 * minute, 30 * minute), { price: 330.75, oiByVenue: { gate: 330.25 } });
+  assert.equal(ring.near(300 * minute - 1, 30 * minute), null);
+  ring.publish(600 * minute, null, { bybit: 0 });
+  assert.deepEqual(ring.near(600 * minute, 0), { price: 600.75, oiByVenue: { bybit: 0 } });
+  assert.deepEqual(ring.near(599 * minute, 0), { price: 599.75, oiByVenue: { gate: 599.25 } });
+  ring.publish(601 * minute, null, {});
+  assert.deepEqual(ring.near(601 * minute, 0), { price: null, oiByVenue: {} });
+  ring.trim(500 * minute);
+  assert.equal(ring.near(501 * minute, 0), null);
+  ring.trim(771 * minute);
+  assert.equal(ring.length, 0);
+});
+
 function radarFixture() {
   const { clients } = fixture();
   let at = bucket, price = 100;
@@ -277,6 +297,7 @@ test('#284 雷达缺采等距取早桶，回拨淘汰未来桶，容量裁剪后
   assert.equal((await publish(32, 202)).row.change15mPct, null, '旧时间轴的 17 桶不再参与');
   for (let minute = 33; minute <= 1500; minute++) await publish(minute, 100);
   assert.equal((await publish(1501, 101)).row.change15mPct, 1);
+  assert.deepEqual(feed.radarUsage(), { symbols: 2, points: 542, bytes: 2 * 271 * 8 * 3 });
   assert.equal((await publish(47, 100)).row.change15mPct, null, '32 桶已淘汰');
 });
 

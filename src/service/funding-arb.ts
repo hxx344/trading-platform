@@ -18,6 +18,7 @@ export interface FundingArbServiceHooks {
 }
 
 export interface FundingArbManager {
+  historyUsage(): { hydrating: boolean; series: number };
   views: FundingArbViews;
   loop(context: FundingArbLoopContext): Promise<void>;
   shutdown(): void;
@@ -40,6 +41,7 @@ export function openFundingArb(
   });
 
   return {
+    historyUsage: feed.historyUsage,
     views: {
       fundingIssues: feed.fundingIssues,
       retryFunding: feed.retryFunding,

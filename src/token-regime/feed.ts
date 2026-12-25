@@ -2,6 +2,7 @@
 // - L049 双频轮询（页面 120s 内有查看 60s，后台空闲 120s，扣除本轮耗时）；
 // - L089 写操作（观察池/标签/解锁）递增 writeEpoch，在途轮询不覆写已提交编辑，写后即时重算；
 // - L206 使用 anySignal 组合停机信号与超时；L214 续录保护交由 store 层执行。
+import { RadarHistory } from './radar-history.ts';
 import { anySignal } from '../any-signal.mjs';
 import { ContractError } from '../contracts.ts';
 import { markImmutableView } from '../read-view-server.ts';
@@ -80,7 +81,6 @@ export const TOKEN_REGIME_REFRESH_COOLDOWN_MS = 10_000;
 const HOLDER_REFRESH_MS = 10 * 60_000;
 const VALUATION_REFRESH_MS = 15 * 60_000;
 const PRUNE_INTERVAL_MS = 60 * 60_000;
-const RING_MAX_POINTS = 1440;
 const DEX_BUCKET_MS = 5 * 60_000;
 const DEX_FRESH_MS = 5 * 60_000;
 const VALUATION_FRESH_MS = 20 * 60_000;
@@ -116,6 +116,7 @@ export interface TokenRegimeOverviewStatus {
 
 export interface TokenRegimeFeed {
   stateView(options?: { touch?: boolean }): TokenRegimeStateView;
+  radarUsage(): { symbols: number; points: number; bytes: number };
   overviewStatus(): TokenRegimeOverviewStatus;
   detailView(id: string, range: DetailTimeRange, interval: PerpHistoryInterval, options?: { touch?: boolean }): TokenRegimeDetailView;
   searchCandidates(query: string, signal?: AbortSignal): Promise<SearchCandidateResult>;
@@ -133,12 +134,6 @@ export interface TokenRegimeFeed {
   loop(context: TokenRegimeLoopContext): Promise<void>;
   shutdown(): void;
   close(): void;
-}
-
-interface RingPoint {
-  at: number;
-  price: number | null;
-  oiByVenue: Record<string, number>;
 }
 
 interface TokenRuntimeState {
@@ -294,26 +289,6 @@ function applyCurrentFunding(
   bars[bars.length - 1] = selected;
 }
 
-/** 发布时保证每个币的分钟桶严格递增，预筛与发布共用这条时间轴。 */
-function lowerBound(points: readonly RingPoint[], targetAt: number): number {
-  let lo = 0;
-  let hi = points.length;
-  while (lo < hi) {
-    const mid = (lo + hi) >>> 1;
-    if (points[mid]!.at < targetAt) lo = mid + 1;
-    else hi = mid;
-  }
-  return lo;
-}
-
-function findPointNear(points: readonly RingPoint[], targetAt: number, maxToleranceMs: number): RingPoint | null {
-  const i = lowerBound(points, targetAt);
-  const left = points[i - 1], right = points[i];
-  // 等距保留较早者。各窗口容差均小于回看时长，预筛不会采信尚未裁去的未来样本。
-  const best = left && (!right || targetAt - left.at <= right.at - targetAt) ? left : right;
-  return best && Math.abs(best.at - targetAt) <= maxToleranceMs ? best : null;
-}
-
 export function createTokenRegimeFeed(options: TokenRegimeFeedOptions = {}): TokenRegimeFeed {
   const now = options.now ?? (() => Date.now());
   const log = options.log;
@@ -359,9 +334,7 @@ export function createTokenRegimeFeed(options: TokenRegimeFeedOptions = {}): Tok
   let inflightPoll: { job: Promise<boolean>; target: string | null; forceSlow: boolean } | null = null;
   let resumeTokenId: string | null = null;
 
-  // 24h 1 分钟内存环形缓冲（按 symbol 存储）
-  const ringBySymbol = new Map<string, RingPoint[]>();
-  let lastRadarBucket = 0;
+  const ringBySymbol = new Map<string, RadarHistory>();
   // 最新公开批量 REST 衍生品快照（按 base 索引）
   let bulkRowsByBase = new Map<string, BulkMarketVenueRow[]>();
   let perpSourceMode: 'monitor_perpetual' | 'public_rest_fallback' = 'public_rest_fallback';
@@ -525,30 +498,13 @@ export function createTokenRegimeFeed(options: TokenRegimeFeedOptions = {}): Tok
     return [...byVenue.values()].sort((a, b) => (b.oiUsd ?? 0) - (a.oiUsd ?? 0) || a.exchange.localeCompare(b.exchange));
   }
 
-  function updateRing(symbol: string, at: number, price: number | null, oiByVenue: Record<string, number>): void {
-    const bucket = Math.floor(at / 60_000) * 60_000;
-    const list = ringBySymbol.get(symbol) ?? [];
-    const last = list[list.length - 1];
-    if (last && last.at === bucket) {
-      if (price !== null) last.price = price;
-      last.oiByVenue = { ...oiByVenue };
-    } else {
-      list.push({ at: bucket, price, oiByVenue: { ...oiByVenue } });
-      if (list.length > RING_MAX_POINTS) {
-        list.splice(0, list.length - RING_MAX_POINTS);
-      }
-      ringBySymbol.set(symbol, list);
-    }
-  }
-
   function buildRadarRows(at: number, binanceOiMap: BinanceOiBatch, phase: 'preview' | 'publish'): RadarRowView[] {
+    const bucket = Math.floor(at / 60_000) * 60_000;
     if (phase === 'publish') {
-      const bucket = Math.floor(at / 60_000) * 60_000;
-      if (bucket < lastRadarBucket) {
-        // 回拨使旧时间轴中所有未来样本失效，包括这轮临时缺报的币。预筛、中断轮不写环。
-        for (const points of ringBySymbol.values()) points.length = lowerBound(points, bucket + 60_000);
+      for (const [symbol, ring] of ringBySymbol) {
+        ring.trim(bucket);
+        if (!ring.length) ringBySymbol.delete(symbol);
       }
-      lastRadarBucket = bucket;
     }
     const watchedBySym = new Map<string, string[]>();
     for (const w of store.listWatchedTokens()) {
@@ -623,13 +579,15 @@ export function createTokenRegimeFeed(options: TokenRegimeFeedOptions = {}): Tok
             watermarks.set(key, Math.max(q.fundingAt, watermarks.get(key) ?? 0));
           }
         }
-        updateRing(symbol, at, price, oiByVenue);
+        let ring = ringBySymbol.get(symbol);
+        if (!ring) ringBySymbol.set(symbol, ring = new RadarHistory());
+        ring.publish(bucket, price, oiByVenue);
       }
-      const ring = ringBySymbol.get(symbol) ?? [];
-      const p5 = findPointNear(ring, at - 5 * 60_000, 3 * 60_000);
-      const p15 = findPointNear(ring, at - 15 * 60_000, 5 * 60_000);
-      const p1h = findPointNear(ring, at - 3_600_000, 15 * 60_000);
-      const p4h = findPointNear(ring, at - 4 * 3_600_000, 30 * 60_000);
+      const ring = ringBySymbol.get(symbol);
+      const p5 = ring?.near(at - 5 * 60_000, 3 * 60_000);
+      const p15 = ring?.near(at - 15 * 60_000, 5 * 60_000);
+      const p1h = ring?.near(at - 3_600_000, 15 * 60_000);
+      const p4h = ring?.near(at - 4 * 3_600_000, 30 * 60_000);
 
       const pctChg = (prev: number | null | undefined) =>
         price !== null && prev !== null && prev !== undefined && prev > 0 ? ((price - prev) / prev) * 100 : null;
@@ -1622,6 +1580,15 @@ export function createTokenRegimeFeed(options: TokenRegimeFeedOptions = {}): Tok
       const at = now();
       if (opts?.touch) lastViewerAt = at;
       return buildStateView(at);
+    },
+
+    radarUsage() {
+      let points = 0, bytes = 0;
+      for (const ring of ringBySymbol.values()) {
+        points += ring.length;
+        bytes += ring.byteLength;
+      }
+      return { symbols: ringBySymbol.size, points, bytes };
     },
 
     overviewStatus(): TokenRegimeOverviewStatus {

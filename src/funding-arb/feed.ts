@@ -2,6 +2,7 @@
 // - 每 60s 采样（扣除执行耗时，L049），每 15m 桶将跨所标的（>=2 有效场所）单腿费率写入 funding-arb.sqlite；
 // - 零开销复用 monitor.perpetual.liveQuotes() 与 varDirectory.allDetails()；无监控时按需启用 4 所公开 REST 回退；
 // - 后台向归档调度提供合约优先级，列表同步读近期投影，历史均值与稳定度均优先使用已结算历史。
+import { untilAborted } from '../until-aborted.ts';
 import { anySignal } from '../any-signal.mjs';
 import { ContractError } from '../contracts.ts';
 import { markImmutableView } from '../read-view-server.ts';
@@ -153,6 +154,7 @@ export interface FundingArbFeed {
   fundingIssues(query: BackfillQuery): BackfillDetails;
   retryFunding(input: BackfillRetry): BackfillRetryResult;
   stateView(query?: Partial<FundingArbStateQuery>, options?: { touch?: boolean }): FundingArbStateView;
+  historyUsage(): { hydrating: boolean; series: number };
   overviewStatus(): FundingArbOverviewStatus;
   detailView(assetKey: string, options?: FundingArbDetailOptions): Promise<FundingArbDetailView>;
   refreshNow(signal?: AbortSignal): Promise<FundingArbRefreshResult>;
@@ -194,7 +196,7 @@ export function createFundingArbFeed(options: FundingArbFeedOptions = {}): Fundi
     dir: options.dir,
     now,
     log,
-    asyncHydrate: options.asyncHydrate ?? true,
+    asyncHydrate: options.asyncHydrate === false ? false : 'cooperative',
     hydrateChunkRows: options.hydrateChunkRows,
   });
 
@@ -554,6 +556,12 @@ export function createFundingArbFeed(options: FundingArbFeedOptions = {}): Fundi
   }
 
   async function sampleOnce(signal?: AbortSignal): Promise<FundingArbMarketSnapshot> {
+    // 启动后首采可能早于历史恢复完成。等索引完整后再抓快照，不能用等待前的旧行情。
+    if (store.meta().hydrating) {
+      const combined = anySignal([signal, stopController.signal]);
+      await untilAborted(store.whenHydrated(), combined);
+      combined.throwIfAborted();
+    }
     const perp = options.perpetual?.() ?? null;
     if (!perp?.running() && enableFallback) {
       fallbackCollector.touch();
@@ -639,6 +647,7 @@ export function createFundingArbFeed(options: FundingArbFeedOptions = {}): Fundi
   }
 
   function buildStateView(partialQuery?: Partial<FundingArbStateQuery>, viewOpts?: { touch?: boolean }): FundingArbStateView {
+    store.requireHydrated();
     const query: FundingArbStateQuery = {
       ...DEFAULT_FUNDING_ARB_QUERY,
       ...(partialQuery ?? {}),
@@ -806,6 +815,10 @@ export function createFundingArbFeed(options: FundingArbFeedOptions = {}): Fundi
 
   return {
     stateView: buildStateView,
+    historyUsage() {
+      const { hydrating, legSeriesCount } = store.meta();
+      return { hydrating, series: legSeriesCount };
+    },
     overviewStatus(): FundingArbOverviewStatus {
       return {
         storageAvailable: store.isAvailable(),
@@ -831,6 +844,7 @@ export function createFundingArbFeed(options: FundingArbFeedOptions = {}): Fundi
       const parsed = parseAssetKey(rawAssetKey);
       if (!parsed) throw new ContractError(400, 'invalid_input', '无效的标的标识，应为 crypto:<SYMBOL> 或 equity:<SYMBOL>');
 
+      store.requireHydrated();
       const hours: FundingArbHours = detailOpts.hours ?? 72;
       const window = windowForHours(hours);
       const execMode: FundingArbExecMode = detailOpts.execMode ?? 'taker';
@@ -1013,6 +1027,7 @@ export function createFundingArbFeed(options: FundingArbFeedOptions = {}): Fundi
     },
 
     async refreshNow(signal?: AbortSignal): Promise<FundingArbRefreshResult> {
+      store.requireHydrated();
       const ts = now();
       const remaining = FUNDING_ARB_REFRESH_COOLDOWN_MS - (ts - lastRefreshAt);
       if (lastRefreshAt > 0 && remaining > 0) {
@@ -1051,6 +1066,7 @@ export function createFundingArbFeed(options: FundingArbFeedOptions = {}): Fundi
     },
 
     saveWatchlist(input: SaveWatchlistPairInput): FundingArbStateView {
+      store.requireHydrated();
       const ts = now();
       const prev = input.id ? store.listWatchlist().find(r => r.id === input.id) : undefined;
       const saved = store.saveWatchlist(input, ts, reageSnapshot(viewSnapshot(), ts));
@@ -1069,6 +1085,7 @@ export function createFundingArbFeed(options: FundingArbFeedOptions = {}): Fundi
     },
 
     deleteWatchlist(id: string): FundingArbStateView {
+      store.requireHydrated();
       const removed = store.deleteWatchlist(id);
       if (!removed) throw new ContractError(404, 'not_found', '待删除的自选对不存在');
       for (const key of watchRuleKeys(id)) alertFailureLoggedAt.delete(key);

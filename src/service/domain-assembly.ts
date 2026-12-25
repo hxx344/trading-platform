@@ -260,6 +260,10 @@ export function assembleDomainRuntimes(input: DomainAssemblyInput) {
   const obs = createObservabilityWiring({
     dataDir: dir,
     readHost: host.read,
+    readCacheUsage: () => ({
+      radar: refs.tokenRegime?.radarUsage(),
+      funding: refs.fundingArb?.historyUsage(),
+    }),
     health,
     perpetual: () => monitor?.perpetual?.status() ?? null,
     serviceLog: logs,

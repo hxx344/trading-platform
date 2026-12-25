@@ -1861,6 +1861,16 @@ export const TOOLS: readonly Tool[] = [
     run: async (_args, get) => optional(get, '/api/host'),
   },
   {
+    name: 'runtime_metrics', scope: 'system',
+    annotations: READONLY_ANNOTATIONS,
+    description: `执行器本次启动的分钟采样，内存、单核 CPU%、GC、p99。按 nextBefore 毫秒向前翻页。${SHORT_NOTE}`,
+    inputSchema: schema({ before: { type: 'integer', minimum: 1 } }),
+    run: async (args, get) => {
+      const before = args.before === undefined ? '' : '?before=' + int(args, 'before', 1, Number.MAX_SAFE_INTEGER, 1);
+      return optional(get, '/api/metrics/runtime' + before);
+    },
+  },
+  {
     name: 'market_quotes', scope: 'public',
     annotations: READONLY_ANNOTATIONS,
     outputHint: '请缩小 days 或 points',

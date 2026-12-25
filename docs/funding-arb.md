@@ -295,7 +295,7 @@ sudo -u trading-platform node /opt/trading-platform/current/src/service/sqlite-m
 
 **L214 重启续录与内存索引**：
 - 打开已有库时先查询 `bootMaxBucketAt = MAX(bucket_at)`；仅当 `bucketAt > bootMaxBucketAt`、`bucketAt >= runMaxBucketAt` 且 `bucketAt > series.lastAt()` 时才追加，SQL 使用 `INSERT OR IGNORE`，绝不覆写历史桶；
-- 启动时按联合主键 `(asset_key, venue, bucket_at)` 键集分页恢复最近 7 天的单腿索引，每批 15,000 行后用 `setTimeout(0)` 让出事件循环。每点用两个 `Int32` 存桶号、年化费率，无法逐值还原时该腿回到双精度。含有效盘口时另保留双精度中价和两个毫秒偏移，共 14 字节。写入或统计遇到恢复未完成仍同步收尾。恢复中途异常时清空半截内存并整体降级为只读内存模式，写接口返回 `503 storage_unavailable`。
+- 启动时按联合主键 `(asset_key, venue, bucket_at)` 键集分页恢复最近 7 天的单腿索引，执行器每批目标 2048 行，压缩块读到块尾，用 `setImmediate` 让出事件循环。后台首采等待历史恢复结束再取新行情，停机可中断等待。每点用两个 `Int32` 存桶号、年化费率，无法逐值还原时该腿回到双精度。含有效盘口时另保留双精度中价和两个毫秒偏移，共 14 字节。执行器在恢复期间保留概览，自选增删、手工刷新、列表和详情在修改状态前返回 `503 history_warming`，稍后重试。独立存储调用保留原同步兼容模式。各统计窗口复用已算出的双向稳定度，只为当前标的保留密集计算矩阵。恢复中途异常时清空半截内存并整体降级为只读内存模式，写接口返回 `503 storage_unavailable`。
 
 ## 6. 飞书 Card 2.0 监控告警（L228 迟滞）
 

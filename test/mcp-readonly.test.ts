@@ -119,8 +119,8 @@ test('MCP：各工具经令牌读取白名单接口，应答已打码；未配�
   const p = await platform();
   try {
     const get = platformGet({ base: new URL(p.base), token: p.token });
-    assert.deepEqual(TOOLS.map(tool => tool.name), ['platform_status', 'logs', 'oil_hynix', 'monitor', 'module_state', 'asset_positions', 'varlighter', 'varlighter_backtest', 'var_screener', 'perpetual_monitor', 'host_status', 'market_quotes', 'news', 'snapshot', 'update_status']);
-    // tools/list 瘦身与 annotations 守卫：新增 var_screener 与 perpetual_monitor、下线 aster_pair 后 15 工具总字节仍远低于旧版（v0.178.0 14 工具约 21 KiB）
+    assert.deepEqual(TOOLS.map(tool => tool.name), ['platform_status', 'logs', 'oil_hynix', 'monitor', 'module_state', 'asset_positions', 'varlighter', 'varlighter_backtest', 'var_screener', 'perpetual_monitor', 'host_status', 'runtime_metrics', 'market_quotes', 'news', 'snapshot', 'update_status']);
+    // tools/list 瘦身与 annotations 守卫：新增 var_screener 与 perpetual_monitor、增加 runtime_metrics 后 16 工具总字节仍远低于旧版（v0.178.0 14 工具约 21 KiB）
     const listed = await handle({ jsonrpc: '2.0', id: 1, method: 'tools/list' }, get) as { result: { tools: { name: string; description: string; annotations: { readOnlyHint: boolean; destructiveHint: boolean } }[] } };
     const listedBytes = Buffer.byteLength(JSON.stringify(listed.result));
     assert.ok(listedBytes < 14_500, `tools/list 应保持轻量化（当前 ${listedBytes} B）`);
@@ -472,7 +472,7 @@ test('MCP：只列出令牌范围内的工具，范围外的调用写明缺哪�
     const scopes = tokenScopes(get);
     assert.deepEqual(await scopes(), ['system']);
     const listed = await handle({ jsonrpc: '2.0', id: 1, method: 'tools/list' }, get, scopes) as { result: { tools: { name: string }[] } };
-    assert.deepEqual(listed.result.tools.map(tool => tool.name), ['platform_status', 'module_state', 'perpetual_monitor', 'host_status', 'snapshot', 'update_status']);
+    assert.deepEqual(listed.result.tools.map(tool => tool.name), ['platform_status', 'module_state', 'perpetual_monitor', 'host_status', 'runtime_metrics', 'snapshot', 'update_status']);
     // snapshot keeps to the token's groups. This platform has no /api/host or /api/crowdsec: system.host & system.crowdsec say why, and system.runtime
     // still has the rows of the real /api/status a system token reads (its projection), without its text.
     const snap = await call(get, 'snapshot', {}, scopes);

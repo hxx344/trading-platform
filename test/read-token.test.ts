@@ -70,6 +70,23 @@ async function start({ now = () => clock.now, extra = {} as Partial<ServiceViews
 const clock = { now: Date.UTC(2026, 10, 19) };
 const ALL = { name: 'MCP', scopes: [...READ_SCOPES] };
 
+test('在途数仅供页面会话读取，令牌即使拥有全部范围也不触发任务计数', async () => {
+  let calls = 0;
+  const s = await start({ extra: { inFlightJobs: () => { calls++; return 3; } } });
+  try {
+    for (const scopes of [READ_SCOPES, ['system'] as const]) {
+      const token = await s.generate(scopes, scopes.join('-'));
+      const response = await s.read(token, '/api/status');
+      assert.equal(response.status, 200);
+      assert.doesNotMatch(await response.text(), /inFlightJobs/);
+    }
+    assert.equal(calls, 0);
+    const session = await fetch(s.base + '/api/status', { headers: { cookie: s.cookie } });
+    assert.equal((await session.json() as { inFlightJobs: number }).inFlightJobs, 3);
+    assert.equal(calls, 1);
+  } finally { await s.close(); }
+});
+
 test('只读令牌：没有令牌文件、令牌错误一律 401；连续错误后锁定为 429；未配置令牌功能时同样 401', async () => {
   clock.now = Date.UTC(2026, 10, 19);
   const s = await start();

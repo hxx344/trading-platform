@@ -2,7 +2,7 @@
 
 ## 脱敏状态文件与执行面只读告警通知（R3，#258）
 
-2026-12-25，R3（高风险权限边界、root 只读交接与部署单元变更）。回滚基线版本为 `v0.381.0`。
+2026-12-25，R3（高风险权限边界、root 只读交接与部署单元变更）。回滚基线版本为 `v0.381.1`。
 
 ### R3 变更前对齐（四项）
 
@@ -39,15 +39,15 @@
   - 严禁把状态文件写入服务账户可写的 `DATA_DIR`、`DEX_STATE`、`MARKET_STATE`、`IMPORT_DIR` 或 `UPDATE_DIR`；脚本写入前强制校验目标目录归属、非符号链接、非组/他人可写及目录不重叠。
   - 绝不经环境变量或命令行传递任何凭据或远端密钥，状态文件仅使用固定白名单枚举错误码。
 
-#### 3. 失败路径与回滚（基线 `v0.381.0`）
+#### 3. 失败路径与回滚（基线 `v0.381.1`）
 
 - **状态文件写入失败**：目录缺失、权限不符、遇符号链接或磁盘满时，仅向标准错误打印脱敏警告，**绝不改变 `backup.sh` / `restore.sh` 原有成功/失败判定、退出码（如异地失败仍返回 `3`）或删除任何已有备份归档**。
 - **本地/远端/演练失败**：失败绝不覆盖或刷新对应阶段的 `lastSuccessAt` 与 `lastSuccessBackupId`，且不覆盖其他阶段状态。
 - **状态文件缺失或损坏**：`backup-health.ts` 拒绝符号链接、超限文件、畸形 JSON 或非法字段值；解析异常永不抛出到 `health-watch` 主循环，也不影响交易执行、`/api/ready` 或其他依赖巡检。
 - **通知队列暂不可用**：`notify.sqlite` 写入失败时，`createIncidents` 保留未发送状态并在下一轮自动重试，恢复通知只针对已入队告警发出。
-- **回滚至 `v0.381.0`**：
-  - 执行 `sudo bash /opt/trading-platform/current/deploy/install.sh --version v0.381.0` 即可无损回滚。
-  - `v0.381.0` 的安装器会按旧模板重新渲染 `trading-platform-backup.service`（不依赖 `backup-status`），旧版执行服务忽略 `@APP_DIR@/backup-status/` 目录与 `notify.sqlite` 中既有 `once` 记录，无需修改配置或数据库结构，已有备份归档与 `backup.conf` 完整保留。
+- **回滚至 `v0.381.1`**：
+  - 执行 `sudo bash /opt/trading-platform/current/deploy/install.sh --version v0.381.1` 即可无损回滚。
+  - `v0.381.1` 的安装器会按旧模板重新渲染 `trading-platform-backup.service`（不依赖 `backup-status`），旧版执行服务忽略 `@APP_DIR@/backup-status/` 目录与 `notify.sqlite` 中既有 `once` 记录，无需修改配置或数据库结构，已有备份归档与 `backup.conf` 完整保留。
 
 #### 4. 范围外事项（单独登记）
 
@@ -64,7 +64,7 @@
   - 状态文件：`@APP_DIR@/backup-status/status.json`（`0644 root:root`，上限 `16 KiB`），由 `deploy/backup.sh`（`TP_STATUS_PY`）与 `deploy/restore.sh`（`TP_RESTORE_STATUS_PY`）在 `.status.lock` 互斥保护下经同目录 `O_CREAT|O_EXCL|O_NOFOLLOW` 临时文件 + `fchmod 0644` + `fsync` + `os.replace` + 目录 `fsync` 原子更新；单次手工 `--no-remote` 运行不覆盖已配置的 `remote` 段落。
   - 状态字段严格白名单化：`schemaVersion`（`1`）、`updatedAt`、`local`（`lastAttemptAt`、`lastSuccessAt`、`firstSuccessAt`、`ok`、`exitCode`、`version`、`backupId`、`lastSuccessBackupId`、`entryCount`、`reason`）、`remote`（`enabled`、`mode`、`lastAttemptAt`、`lastSuccessAt`、`ok`、`exitCode`、`version`、`backupId`、`lastSuccessBackupId`、`reason`）、`drill`（`mode`、`lastAttemptAt`、`lastSuccessAt`、`ok`、`exitCode`、`version`、`backupId`、`lastSuccessBackupId`、`sqliteCount`、`reason`）；`reason` 仅允许固定 ASCII 枚举码，`backupId` 仅允许 `tp-backup-YYYYMMDDTHHMMSSZ`，`version` 仅取首个安全版本号 token，零路径/零远端 URL/零 bucket/零凭据。
 - **执行面只读接入**：
-  - `src/service/backup-health.ts`：默认在正式安装目录（`<APP_DIR>/releases/<pkg>`）自动定位 `<APP_DIR>/backup-status/status.json`，支持 `TP_BACKUP_STATUS_FILE` 环境变量或 `--backup-status-file` CLI 覆盖；读取采用 `lstat` + `O_RDONLY|O_NOFOLLOW|O_NONBLOCK` + 16 KiB 上限 + 单链接/非组他人可写/Linux 生产 `uid === 0` 强校验；按阶段与 `lastSuccessAt` 生成稳定事件 ID（`bk-<stage>-<8hex>`）。
+  - `src/service/backup-health.ts`：默认在正式安装目录（`<APP_DIR>/releases/<pkg>`）自动定位 `<APP_DIR>/backup-status/status.json`，支持 `TP_BACKUP_STATUS_FILE` 环境变量或 `--backup-status-file` CLI 覆盖；读取采用 `lstat` + `O_RDONLY|O_NOFOLLOW|O_NONBLOCK` + 16 KiB 上限 + 单链接/非组他人可写/Linux 生产 `uid === 0` 强校验；按阶段与 `lastSuccessAt`（及状态文件异常时的脱敏 `stat` 指纹与恢复世代）生成稳定事件 ID（`bk-<stage>-<8hex>`），未启用定时备份（无 `schedule.json`）的主机手工单次运行不触发 36h/35d 定时超期误报，`--disable-backup` 统一写 `enabled: false` 收敛。
   - `src/service/health-watch.ts` & `src/service/main.ts`：`createIncidents` 扩展 `eventId` 与 `notifyKeyed`，在 `main.ts` 中桥接至 `alerts.notifier.enqueue(..., { category: healthCategory(text), onceKey })`（无机器人时走 `notifyOnce`），实现跨进程重启不刷屏与恢复通知去重；告警标题分别为 `【备份状态异常】`、`【本地备份异常】`、`【异地备份同步异常】`、`【灾备演练异常】`（均归入 `health-outage` / P1 橙卡，恢复归入 `health-recovery` / P2 绿卡）。
 - **验证与 Linux CI 待验项**：
   - Windows 原生已运行：`pnpm check`、`node --test test/backup.test.ts test/health-watch.test.ts test/observability.test.ts test/dependency-history.test.ts`（含 `bash -n` 静态语法检查、`TP_STATUS_PY`/`TP_RESTORE_STATUS_PY` 契约单测与真实 `notify.sqlite` + `dependency-history.sqlite` 重启去重测试）。

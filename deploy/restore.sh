@@ -72,7 +72,7 @@ drill_status_path_safe() {
   dir_real=$(realpath -m -- "$target_dir") || return 1
   app_real=$(realpath -m -- "$APP_DIR") || return 1
   [[ "$dir_real" != / && "$dir_real" != "$app_real" ]] || return 1
-  for protected in "$DATA_DIR" "$DEX_STATE" "$MARKET_STATE" "$IMPORT_DIR" "$UPDATE_DIR" "$CONF_DIR" "$DEX_CONF_DIR" /etc/systemd/system; do
+  for protected in "$DATA_DIR" "$DEX_STATE" "$MARKET_STATE" "$IMPORT_DIR" "$UPDATE_DIR" "$CONF_DIR" "$DEX_CONF_DIR" "${TP_BACKUP_DIR:-/var/backups/trading-platform}" "${TP_BACKUP_CONF_DIR:-/etc/trading-platform-backup}" ${DRILL_DIR:+"$DRILL_DIR"} /etc/systemd/system; do
     [[ -n "$protected" && "$protected" == /* ]] || continue
     protected_real=$(realpath -m -- "$protected") || return 1
     if [[ "$dir_real" == "$protected_real" || "$dir_real" == "$protected_real/"* || "$protected_real" == "$dir_real/"* ]]; then
@@ -1588,7 +1588,7 @@ DRILL_VERSION=$platform_version
 
 if [[ "$MODE" == dry-run ]]; then
   DRILL_STATUS_RECORDED=1
-  record_drill_status 1 0 '' "$backup_id" "$platform_version" "$sqlite_count"
+  record_drill_status 1 0 '' "$backup_id" "$platform_version" "$sqlite_count" || true
   log "校验通过（dry-run，未触碰任何生产目录）：$backup_id（共 $entry_count 项，已通过 $sqlite_count 个 SQLite 完整性校验）"
   printf '%s\n' "$verify_json"
   print_guide
@@ -1602,7 +1602,7 @@ if [[ "$MODE" == drill ]]; then
   drill_json=$(run_py materialize-drill "$bundle_dir" "$DRILL_DIR") || fail "隔离恢复演练落盘失败：$DRILL_DIR"
   sync "$DRILL_DIR" || true
   DRILL_STATUS_RECORDED=1
-  record_drill_status 1 0 '' "$backup_id" "$platform_version" "$sqlite_count"
+  record_drill_status 1 0 '' "$backup_id" "$platform_version" "$sqlite_count" || true
   log "隔离恢复演练通过（未触碰任何生产目录）：$DRILL_DIR（报告：$DRILL_DIR/drill-report.json）"
   printf '%s\n' "$drill_json"
   exit 0

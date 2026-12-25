@@ -77,11 +77,10 @@ REMOTE_FAIL_REASON='remote_sync_failed'
 
 log() { printf '[tp-backup] %s\n' "$*" 2>/dev/null || true; }
 read_platform_version() {
-  local raw='' token=''
+  local token=''
   if [[ -f "$APP_DIR/current/VERSION" && ! -L "$APP_DIR/current/VERSION" ]]; then
-    read -r raw <"$APP_DIR/current/VERSION" 2>/dev/null || raw=''
+    read -r token _ <"$APP_DIR/current/VERSION" 2>/dev/null || token=''
   fi
-  read -r token _ <<<"$raw"
   if [[ "$token" =~ ^[A-Za-z0-9._-]{1,32}$ ]]; then
     printf '%s' "$token"
   else
@@ -101,8 +100,13 @@ status_path_safe() {
     conf_parent=$(dirname -- "$BACKUP_CONF")
     conf_parent_real=$(realpath -m -- "$conf_parent") || return 1
     [[ "$dir_real" != "$conf_parent_real" ]] || return 1
+    if (( ${BACKUP_CONF_EXPLICIT:-0} == 0 )) || [[ "$conf_parent_real" != /tmp && "$conf_parent_real" != /var/tmp && "$app_real" != "$conf_parent_real/"* ]]; then
+      if [[ "$dir_real" == "$conf_parent_real/"* || "$conf_parent_real" == "$dir_real/"* ]]; then
+        return 1
+      fi
+    fi
   fi
-  for protected in "$DATA_DIR" "$DEX_STATE" "$MARKET_STATE" "$IMPORT_DIR" "$UPDATE_DIR" "$CONF_DIR" "$DEX_CONF_DIR" "$BACKUP_DIR" /etc/systemd/system; do
+  for protected in "$DATA_DIR" "$DEX_STATE" "$MARKET_STATE" "$IMPORT_DIR" "$UPDATE_DIR" "$CONF_DIR" "$DEX_CONF_DIR" "$BACKUP_DIR" "${TP_BACKUP_CONF_DIR:-/etc/trading-platform-backup}" /etc/systemd/system; do
     [[ -n "$protected" && "$protected" == /* ]] || continue
     protected_real=$(realpath -m -- "$protected") || return 1
     if [[ "$dir_real" == "$protected_real" || "$dir_real" == "$protected_real/"* || "$protected_real" == "$dir_real/"* ]]; then
@@ -616,22 +620,22 @@ TP_STATUS_PY
   return 0
 }
 record_local_status() {
-  local ok_raw=$1 exit_code=$2 reason_code=$3 bid=$4 count_raw=${5:-} extra='{}' ver
-  ver=$(read_platform_version)
+  local ok_raw=$1 exit_code=$2 reason_code=$3 bid=$4 count_raw=${5:-} extra='{}' ver='unknown'
+  ver=$(read_platform_version) || ver='unknown'
   if [[ "$count_raw" =~ ^[0-9]+$ ]]; then
     extra="{\"entryCount\":$count_raw}"
   fi
-  write_status_file local "$ok_raw" "$exit_code" "$ver" "$bid" "$reason_code" "$extra"
+  write_status_file local "$ok_raw" "$exit_code" "$ver" "$bid" "$reason_code" "$extra" || true
 }
 record_remote_status() {
-  local ok_raw=$1 exit_code=$2 reason_code=$3 bid=$4 ver extra
-  ver=$(read_platform_version)
+  local ok_raw=$1 exit_code=$2 reason_code=$3 bid=$4 ver='unknown' extra
+  ver=$(read_platform_version) || ver='unknown'
   if [[ "$REMOTE_MODE" == rclone || "$REMOTE_MODE" == rsync ]]; then
     extra="{\"enabled\":true,\"mode\":\"$REMOTE_MODE\"}"
   else
     extra='{"enabled":false,"mode":"off"}'
   fi
-  write_status_file remote "$ok_raw" "$exit_code" "$ver" "$bid" "$reason_code" "$extra"
+  write_status_file remote "$ok_raw" "$exit_code" "$ver" "$bid" "$reason_code" "$extra" || true
 }
 fail() {
   local msg=$*
@@ -1960,9 +1964,9 @@ sync "$BACKUP_DIR" || true
 
 entry_count=$(wc -l <"$entries_jsonl" | tr -d '[:space:]')
 LOCAL_STATUS_RECORDED=1
-record_local_status 1 0 '' "$backup_id" "$entry_count"
+record_local_status 1 0 '' "$backup_id" "$entry_count" || true
 if [[ "$REMOTE_MODE" == off ]] && ((NO_REMOTE == 0)); then
-  record_remote_status none '' '' ''
+  record_remote_status none '' '' '' || true
 fi
 log "本地备份完成：$final_archive（共 $entry_count 项；保留策略：$BACKUP_KEEP 份）"
 log "校验与轮换摘要：$pack_result $rotate_result"
@@ -2017,9 +2021,9 @@ sync_remote() {
 
 if [[ "$REMOTE_MODE" != off ]]; then
   if ! sync_remote; then
-    record_remote_status 0 3 "${REMOTE_FAIL_REASON:-remote_sync_failed}" "$backup_id"
+    record_remote_status 0 3 "${REMOTE_FAIL_REASON:-remote_sync_failed}" "$backup_id" || true
     printf '[tp-backup] 本地归档已安全保留于 %s，但异地同步（%s）失败，请检查网络或配置\n' "$final_archive" "$REMOTE_MODE" >&2
     exit 3
   fi
-  record_remote_status 1 0 '' "$backup_id"
+  record_remote_status 1 0 '' "$backup_id" || true
 fi

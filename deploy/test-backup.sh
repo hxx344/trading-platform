@@ -131,8 +131,11 @@ run_restore() {
 stamp1=20261218T010000Z
 run_backup --stamp "$stamp1" --keep 5 && status=0 || status=$?
 archive1="$backup_dir/tp-backup-$stamp1.tar.gz"
+status_dir="$app_dir/backup-status"
+status_file="$status_dir/status.json"
 check '并发 WAL 写入期间在线备份成功' '[[ $status -eq 0 && -f "$archive1" && -f "$archive1.sha256" ]]'
 check '备份目录为 700 且归档与外层校验文件均为 600' '[[ "$(stat -c %a "$backup_dir")" == 700 && "$(stat -c %a "$archive1")" == 600 && "$(stat -c %a "$archive1.sha256")" == 600 ]]'
+check '#258 本地备份原子写出 0755/0644 脱敏状态与 0600 锁文件且不含敏感路径' '[[ "$(stat -c %a "$status_dir")" == 755 && "$(stat -c %a "$status_file")" == 644 && "$(stat -c %a "$status_dir/.status.lock")" == 600 ]] && ! grep -Fq "$tmp" "$status_file" && python3 -I -B -c "import json,sys; d=json.load(open(sys.argv[1])); assert d[\"schemaVersion\"]==1 and d[\"local\"][\"ok\"] is True and d[\"local\"][\"backupId\"]==\"tp-backup-$stamp1\" and d[\"local\"][\"lastSuccessAt\"] and d[\"remote\"][\"enabled\"] is False, d" "$status_file"'
 check '并发 WAL 写者仍持有原 -wal 文件未受干扰' '[[ -s "$data_dir/executor-live.sqlite-wal" ]]'
 touch "$tmp/wal-stop"
 wait "$wal_pid"
@@ -175,10 +178,12 @@ rm -- "$failed_archive.sha256"
 # 2. --dry-run and --drill verify WAL consistency, L207 exclusion, and secret preservation
 run_restore --dry-run "$archive1" && status=0 || status=$?
 check '--dry-run 只读核验通过且输出正式恢复指引' '[[ $status -eq 0 ]] && grep -q "校验通过（dry-run" "$tmp/out" && grep -q "受控生产恢复指引" "$tmp/out"'
+drill_ok_at=$(python3 -I -B -c "import json,sys; d=json.load(open(sys.argv[1])); assert d['drill']['ok'] is True and d['drill']['mode']=='dry-run' and d['drill']['lastSuccessAt']; print(d['drill']['lastSuccessAt'])" "$status_file")
 
 drill_dir="$tmp/drill-1"
 run_restore --drill "$drill_dir" "$archive1" && status=0 || status=$?
 check '--drill 隔离演练通过且生成 600 演练报告' '[[ $status -eq 0 && "$(stat -c %a "$drill_dir")" == 700 && "$(stat -c %a "$drill_dir/drill-report.json")" == 600 && "$(stat -c %a "$drill_dir/data/executor-live.sqlite")" == 600 ]]'
+drill_ok_at=$(python3 -I -B -c "import json,sys; d=json.load(open(sys.argv[1])); assert d['drill']['ok'] is True and d['drill']['mode']=='drill' and d['drill']['lastSuccessAt']; print(d['drill']['lastSuccessAt'])" "$status_file")
 check '--drill 恢复的 executor-live.sqlite 完整包含未 checkpoint 的 WAL 记录' 'python3 -I -B -c "import sqlite3, sys; rows = sqlite3.connect(sys.argv[1]).execute(\"SELECT id, symbol, qty FROM orders ORDER BY id\").fetchall(); assert rows == [(101, \"CL-USDT\", 42), (102, \"XAU-USDT\", 88)], rows" "$drill_dir/data/executor-live.sqlite"'
 check '--drill 保留资产凭据密钥、CrossEx .hold 闭锁标记与 DEX 密钥且排除 L207 可吊销令牌/会话' '[[ -f "$drill_dir/data/asset-credential.key" && -f "$drill_dir/data/$hold_name" && -f "$drill_dir/dex-conf/keys.env" && -f "$drill_dir/dex-state/live-keys.json" && ! -e "$drill_dir/data/read-token.json" && ! -e "$drill_dir/data/http-session" && ! -e "$drill_dir/data/access-url" && ! -e "$drill_dir/data/.read-token-start-pending" ]]'
 
@@ -194,6 +199,7 @@ printf 'X' >>"$tampered_outer"
 sed "s|tp-backup-$stamp1.tar.gz|tampered-outer.tar.gz|" "$archive1.sha256" >"$tampered_outer.sha256"
 run_restore --dry-run "$tampered_outer" && status=0 || status=$?
 check '外层归档字节被篡改时拒绝恢复' '[[ $status -ne 0 ]] && grep -q "外层 SHA-256 校验失败" "$tmp/out"'
+check '#258 演练失败记录 drill.ok=false 且不刷新原 drill.lastSuccessAt' 'python3 -I -B -c "import json,sys; d=json.load(open(sys.argv[1])); assert d[\"drill\"][\"ok\"] is False and d[\"drill\"][\"reason\"]==\"verify_failed\" and d[\"drill\"][\"lastSuccessAt\"]==sys.argv[2], d" "$status_file" "$drill_ok_at"'
 
 rm -f "$tampered_outer.sha256"
 run_restore --dry-run "$tampered_outer" && status=0 || status=$?
@@ -306,10 +312,22 @@ EOF
 chmod 600 "$remote_conf"
 PATH="$stub_bin:$PATH" run_backup --config "$remote_conf" --stamp 20261218T040000Z && status=0 || status=$?
 check '开启 rclone 钩子时同步归档与校验文件且绝不泄露配置密钥' '[[ $status -eq 0 && -f "$remote_store/tp-backup-20261218T040000Z.tar.gz" && -f "$remote_store/tp-backup-20261218T040000Z.tar.gz.sha256" ]] && ! grep -q "SUPER_SECRET_RCLONE_TOKEN_999" "$tmp/out"'
+remote_ok_at=$(python3 -I -B -c "import json,sys; d=json.load(open(sys.argv[1])); assert d['remote']['enabled'] is True and d['remote']['ok'] is True and d['remote']['lastSuccessAt']; print(d['remote']['lastSuccessAt'])" "$status_file")
 
 chmod 644 "$rclone_conf"
 PATH="$stub_bin:$PATH" run_backup --config "$remote_conf" --stamp 20261218T050000Z && status=0 || status=$?
 check '异地凭据权限过宽时以退出码 3 失败并保留已落盘的本地归档' '[[ $status -eq 3 && -f "$backup_dir/tp-backup-20261218T050000Z.tar.gz" && -f "$backup_dir/tp-backup-20261218T050000Z.tar.gz.sha256" ]]'
+check '#258 异地失败时保持 local.ok=true、remote.lastSuccessAt 不刷新且零路径/密钥泄露' '! grep -Fq "$remote_store" "$status_file" && ! grep -Fq "SUPER_SECRET_RCLONE_TOKEN_999" "$status_file" && python3 -I -B -c "import json,sys; d=json.load(open(sys.argv[1])); assert d[\"local\"][\"ok\"] is True and d[\"local\"][\"backupId\"]==\"tp-backup-20261218T050000Z\" and d[\"remote\"][\"ok\"] is False and d[\"remote\"][\"exitCode\"]==3 and d[\"remote\"][\"lastSuccessAt\"]==sys.argv[2], d" "$status_file" "$remote_ok_at"'
+
+# 6a. --no-remote preserves existing remote section, and read-only backup-status never alters exit code 0 or 3
+PATH="$stub_bin:$PATH" run_backup --config "$remote_conf" --no-remote --stamp 20261218T051000Z && status=0 || status=$?
+check '#258 单次 --no-remote 保留既有 remote 段落不改写为 disabled' '[[ $status -eq 0 ]] && python3 -I -B -c "import json,sys; d=json.load(open(sys.argv[1])); assert d[\"local\"][\"ok\"] is True and d[\"remote\"][\"enabled\"] is True and d[\"remote\"][\"ok\"] is False, d" "$status_file"'
+
+chmod 555 "$status_dir"
+PATH="$stub_bin:$PATH" run_backup --config "$remote_conf" --no-remote --stamp 20261218T051500Z && status_ok=0 || status_ok=$?
+PATH="$stub_bin:$PATH" run_backup --config "$remote_conf" --stamp 20261218T052000Z && status_rem=0 || status_rem=$?
+chmod 755 "$status_dir"
+check '#258 backup-status 不可写仅记警告，绝不改变成功(0)与异地失败(3)退出码' '[[ $status_ok -eq 0 && $status_rem -eq 3 && -f "$backup_dir/tp-backup-20261218T051500Z.tar.gz" && -f "$backup_dir/tp-backup-20261218T052000Z.tar.gz" ]]'
 
 # 6b. rsync over SSH passes UserKnownHostsFile / BatchMode / StrictHostKeyChecking without touching /root/.ssh
 cat >"$stub_bin/rsync" <<'SH'
@@ -400,10 +418,11 @@ if [[ -f "$root/web/dist/index.html" && -f "$root/src/core/lighter-signer/lighte
   check 'install.sh 默认安装不自动开启备份定时器（兼容既有部署）' '[[ $status -eq 0 && ! -e "$inst_tmp/units/trading-platform-backup.timer" && ! -e "$inst_tmp/backups" ]]'
 
   run_inst --enable-backup --backup-keep 7 && status=0 || status=$?
-  check 'install.sh --enable-backup 幂等渲染并安装备份定时单元与 0600 配置' '[[ $status -eq 0 && -f "$inst_tmp/units/trading-platform-backup.service" && -f "$inst_tmp/units/trading-platform-backup.timer" && "$(stat -c %a "$inst_tmp/backups")" == 700 && "$(stat -c %a "$inst_tmp/etc-backup/backup.conf")" == 600 ]] && ! grep -q "@" "$inst_tmp/units/trading-platform-backup.service" && grep -Fxq "TP_BACKUP_KEEP=7" "$inst_tmp/etc-backup/backup.conf"'
+  check 'install.sh --enable-backup 幂等渲染并安装备份定时单元与 0600 配置' '[[ $status -eq 0 && -f "$inst_tmp/units/trading-platform-backup.service" && -f "$inst_tmp/units/trading-platform-backup.timer" && "$(stat -c %a "$inst_tmp/backups")" == 700 && "$(stat -c %a "$inst_tmp/etc-backup/backup.conf")" == 600 && "$(stat -c %a "$inst_tmp/opt/backup-status")" == 755 && "$(stat -c %a "$inst_tmp/opt/backup-status/schedule.json")" == 644 ]] && ! grep -q "@" "$inst_tmp/units/trading-platform-backup.service" && grep -Fxq "TP_BACKUP_KEEP=7" "$inst_tmp/etc-backup/backup.conf"'
+  sched_enabled_at=$(python3 -I -B -c "import json,sys; d=json.load(open(sys.argv[1])); assert d['enabled'] is True and d['enabledAt']; print(d['enabledAt'])" "$inst_tmp/opt/backup-status/schedule.json")
 
   run_inst --enable-backup --backup-keep 7 && status=0 || status=$?
-  check '重复执行 --enable-backup 无变化' '[[ $status -eq 0 ]] && grep -q "无变化" "$tmp/out"'
+  check '重复执行 --enable-backup 无变化' '[[ $status -eq 0 ]] && grep -q "无变化" "$tmp/out" && python3 -I -B -c "import json,sys; d=json.load(open(sys.argv[1])); assert d[\"enabled\"] is True and d[\"enabledAt\"]==sys.argv[2], d" "$inst_tmp/opt/backup-status/schedule.json" "$sched_enabled_at"'
 
   # Routine re-run without TP_BACKUP_DIR / TP_BACKUP_CONF_DIR preserves custom backup paths from managed unit
   TP_TEST_MODE=1 TP_NODE_BIN="$(command -v node)" \
@@ -416,7 +435,7 @@ if [[ -f "$root/web/dist/index.html" && -f "$root/src/core/lighter-signer/lighte
   printf 'archive-placeholder\n' >"$inst_tmp/backups/tp-backup-20261218T000000Z.tar.gz"
   chmod 600 "$inst_tmp/backups/tp-backup-20261218T000000Z.tar.gz"
   run_inst --disable-backup && status=0 || status=$?
-  check 'install.sh --disable-backup 撤下定时单元且保留已有历史归档' '[[ $status -eq 0 && ! -e "$inst_tmp/units/trading-platform-backup.timer" && ! -e "$inst_tmp/units/trading-platform-backup.service" && -f "$inst_tmp/backups/tp-backup-20261218T000000Z.tar.gz" ]]'
+  check 'install.sh --disable-backup 撤下定时单元且保留已有历史归档' '[[ $status -eq 0 && ! -e "$inst_tmp/units/trading-platform-backup.timer" && ! -e "$inst_tmp/units/trading-platform-backup.service" && -f "$inst_tmp/backups/tp-backup-20261218T000000Z.tar.gz" && "$(stat -c %a "$inst_tmp/opt/backup-status/schedule.json")" == 644 ]] && python3 -I -B -c "import json,sys; d=json.load(open(sys.argv[1])); assert d[\"enabled\"] is False and d[\"disabledAt\"], d" "$inst_tmp/opt/backup-status/schedule.json"'
 
   run_inst --package "$inst_tmp/pkg" && status=0 || status=$?
   check '--disable-backup 后常规重装保持停用，不因残留 backup.conf 自动重开' '[[ $status -eq 0 && ! -e "$inst_tmp/units/trading-platform-backup.timer" && -f "$inst_tmp/etc-backup/backup.conf" ]]'

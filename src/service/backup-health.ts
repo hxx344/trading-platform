@@ -110,7 +110,7 @@ export interface BackupScheduleDocument {
 export type BackupFileReadResult<T> =
   | { state: 'ok'; data: T }
   | { state: 'missing' }
-  | { state: 'error'; errorCode: BackupReadErrorCode };
+  | { state: 'error'; errorCode: BackupReadErrorCode; fingerprint?: string };
 
 export interface BackupIncidentReport {
   key: 'backup:status' | 'backup:local' | 'backup:remote' | 'backup:drill';
@@ -462,6 +462,14 @@ export function parseBackupSchedule(raw: unknown): BackupScheduleDocument | null
   };
 }
 
+function hashStatFingerprint(
+  scope: 'parent' | 'file',
+  st: { dev: bigint; ino: bigint; mode: bigint; nlink: bigint; uid: bigint; size: bigint; mtimeNs: bigint; ctimeNs: bigint },
+): string {
+  const raw = `${scope}:${st.dev}:${st.ino}:${st.mode}:${st.nlink}:${st.uid}:${st.size}:${st.mtimeNs}:${st.ctimeNs}`;
+  return createHash('sha256').update(raw).digest('hex').slice(0, 8);
+}
+
 async function readBoundedJson<T>(
   filePath: string,
   parser: (raw: unknown) => T | null,
@@ -470,23 +478,26 @@ async function readBoundedJson<T>(
   const isPosix = process.platform !== 'win32';
   const parentDir = dirname(filePath);
   try {
-    const parentStat = await lstat(parentDir);
+    const parentStat = await lstat(parentDir, { bigint: true });
+    const parentFp = hashStatFingerprint('parent', parentStat);
     if (parentStat.isSymbolicLink() || !parentStat.isDirectory()) {
-      return { state: 'error', errorCode: 'symlink_or_non_regular' };
+      return { state: 'error', errorCode: 'symlink_or_non_regular', fingerprint: parentFp };
     }
     if (isPosix) {
-      if (requireRootOwner && parentStat.uid !== 0) return { state: 'error', errorCode: 'insecure_owner' };
-      if ((parentStat.mode & 0o022) !== 0) return { state: 'error', errorCode: 'insecure_mode' };
+      if (requireRootOwner && parentStat.uid !== 0n) return { state: 'error', errorCode: 'insecure_owner', fingerprint: parentFp };
+      if ((parentStat.mode & 0o022n) !== 0n) return { state: 'error', errorCode: 'insecure_mode', fingerprint: parentFp };
     }
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code === 'ENOENT') return { state: 'missing' };
     return { state: 'error', errorCode: 'read_error' };
   }
 
+  let lstatFp: string | undefined;
   try {
-    const targetLstat = await lstat(filePath);
+    const targetLstat = await lstat(filePath, { bigint: true });
+    lstatFp = hashStatFingerprint('file', targetLstat);
     if (targetLstat.isSymbolicLink() || !targetLstat.isFile()) {
-      return { state: 'error', errorCode: 'symlink_or_non_regular' };
+      return { state: 'error', errorCode: 'symlink_or_non_regular', fingerprint: lstatFp };
     }
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code === 'ENOENT') return { state: 'missing' };
@@ -500,14 +511,15 @@ async function readBoundedJson<T>(
   let handle: Awaited<ReturnType<typeof open>> | null = null;
   try {
     handle = await open(filePath, flags);
-    const st = await handle.stat();
-    if (!st.isFile()) return { state: 'error', errorCode: 'symlink_or_non_regular' };
+    const st = await handle.stat({ bigint: true });
+    const fileFp = hashStatFingerprint('file', st);
+    if (!st.isFile()) return { state: 'error', errorCode: 'symlink_or_non_regular', fingerprint: fileFp };
     if (isPosix) {
-      if (st.nlink !== 1) return { state: 'error', errorCode: 'multiple_links' };
-      if (requireRootOwner && st.uid !== 0) return { state: 'error', errorCode: 'insecure_owner' };
-      if ((st.mode & 0o022) !== 0) return { state: 'error', errorCode: 'insecure_mode' };
+      if (st.nlink !== 1n) return { state: 'error', errorCode: 'multiple_links', fingerprint: fileFp };
+      if (requireRootOwner && st.uid !== 0n) return { state: 'error', errorCode: 'insecure_owner', fingerprint: fileFp };
+      if ((st.mode & 0o022n) !== 0n) return { state: 'error', errorCode: 'insecure_mode', fingerprint: fileFp };
     }
-    if (st.size > MAX_BACKUP_STATUS_BYTES) return { state: 'error', errorCode: 'too_large' };
+    if (st.size > BigInt(MAX_BACKUP_STATUS_BYTES)) return { state: 'error', errorCode: 'too_large', fingerprint: fileFp };
 
     const buf = Buffer.allocUnsafe(MAX_BACKUP_STATUS_BYTES + 1);
     let total = 0;
@@ -515,25 +527,25 @@ async function readBoundedJson<T>(
       const { bytesRead } = await handle.read(buf, total, buf.length - total, total);
       if (bytesRead === 0) break;
       total += bytesRead;
-      if (total > MAX_BACKUP_STATUS_BYTES) return { state: 'error', errorCode: 'too_large' };
+      if (total > MAX_BACKUP_STATUS_BYTES) return { state: 'error', errorCode: 'too_large', fingerprint: fileFp };
     }
     const payload = buf.subarray(0, total);
-    if (payload.includes(0)) return { state: 'error', errorCode: 'nul_bytes' };
+    if (payload.includes(0)) return { state: 'error', errorCode: 'nul_bytes', fingerprint: fileFp };
 
     let parsed: unknown;
     try {
       parsed = JSON.parse(payload.toString('utf8'));
     } catch {
-      return { state: 'error', errorCode: 'invalid_json' };
+      return { state: 'error', errorCode: 'invalid_json', fingerprint: fileFp };
     }
     const validated = parser(parsed);
-    if (!validated) return { state: 'error', errorCode: 'invalid_schema' };
+    if (!validated) return { state: 'error', errorCode: 'invalid_schema', fingerprint: fileFp };
     return { state: 'ok', data: validated };
   } catch (error) {
     const code = (error as NodeJS.ErrnoException).code;
     if (code === 'ENOENT') return { state: 'missing' };
-    if (code === 'ELOOP') return { state: 'error', errorCode: 'symlink_or_non_regular' };
-    return { state: 'error', errorCode: 'read_error' };
+    if (code === 'ELOOP') return { state: 'error', errorCode: 'symlink_or_non_regular', ...(lstatFp ? { fingerprint: lstatFp } : {}) };
+    return { state: 'error', errorCode: 'read_error', ...(lstatFp ? { fingerprint: lstatFp } : {}) };
   } finally {
     await handle?.close().catch(() => undefined);
   }
@@ -598,19 +610,38 @@ export function evaluateBackupHealth(input: {
   schedule: BackupFileReadResult<BackupScheduleDocument>;
   now: number;
   thresholds: BackupHealthThresholds;
+  /** Whether a schedule.json file is watched alongside status.json (true in production; false only when explicitly disabled via scheduleFile: null). */
+  hasScheduleFile?: boolean;
   expectEnabled?: boolean;
   everSeenStatus?: boolean;
   lastKnownUpdatedAt?: string | null;
-}): BackupHealthEvaluation {
-  const { status, schedule, now, thresholds, expectEnabled = false, everSeenStatus = false, lastKnownUpdatedAt = null } = input;
+  /** Optional in-process salt resolver for re-occurring status/schedule errors whose stat fingerprint collided after recovery. */
+  statusErrorSalt?: (baseAnchor: string) => string | null;
+}): BackupHealthEvaluation & { statusErrorBase?: string | null } {
+  const {
+    status,
+    schedule,
+    now,
+    thresholds,
+    hasScheduleFile = true,
+    expectEnabled = false,
+    everSeenStatus = false,
+    lastKnownUpdatedAt = null,
+    statusErrorSalt,
+  } = input;
   const localHours = Math.round(thresholds.localStaleAfterMs / 3_600_000);
   const remoteHours = Math.round(thresholds.remoteStaleAfterMs / 3_600_000);
   const drillDays = Math.round(thresholds.drillStaleAfterMs / 86_400_000);
+  const withSalt = (baseAnchor: string): { anchor: string; base: string } => {
+    const salt = statusErrorSalt?.(baseAnchor);
+    return { anchor: salt ? `${baseAnchor}:${salt}` : baseAnchor, base: baseAnchor };
+  };
 
   // 1. Schedule marker read error (corrupt / symlink / bad mode) -> fail closed
   if (schedule.state === 'error') {
     const errText = READ_ERROR_TEXT[schedule.errorCode];
     const problem = `备份调度标记校验失败（${errText}），请检查 backup-status 状态目录权限与文件完整性`;
+    const { anchor, base } = withSalt(`schedule:${schedule.errorCode}:${schedule.fingerprint ?? 'none'}`);
     return {
       view: emptyView(now, 'error', status.state, null, `状态异常：调度标记校验失败（${errText}）`),
       reports: [{
@@ -618,8 +649,9 @@ export function evaluateBackupHealth(input: {
         title: '备份状态异常',
         subject: '备份状态交接目录',
         problem,
-        eventId: stableBackupEventId('status', `schedule:${schedule.errorCode}`),
+        eventId: stableBackupEventId('status', anchor),
       }],
+      statusErrorBase: base,
     };
   }
 
@@ -628,19 +660,26 @@ export function evaluateBackupHealth(input: {
     return {
       view: emptyView(now, 'disabled', status.state, false, '自动备份已停用'),
       reports: [],
+      statusErrorBase: null,
     };
   }
 
   const scheduleEnabled = schedule.state === 'ok' ? schedule.data.enabled : null;
   const enabledAtMs = schedule.state === 'ok' ? schedule.data.enabledAtMs : null;
   const enabledAtIso = schedule.state === 'ok' ? schedule.data.enabledAt : null;
+  // Scheduled cadence staleness (36h/35d) & missing-status checks apply only when backup timer is enabled,
+  // expectEnabled is set, or scheduleFile tracking is explicitly disabled (offline test mode).
+  // A host that never ran --enable-backup (schedule.json missing) and only ran a one-off manual backup.sh
+  // still surfaces explicit failures, but never false-alarms on periodic 36h/35d staleness.
+  const scheduled = schedule.state === 'ok' ? schedule.data.enabled : (expectEnabled || !hasScheduleFile);
 
   // 3. Status file missing
   if (status.state === 'missing') {
-    if (schedule.state === 'missing' && !expectEnabled && !everSeenStatus) {
+    if (!scheduled) {
       return {
         view: emptyView(now, 'disabled', 'missing', null, '未启用自动备份'),
         reports: [],
+        statusErrorBase: null,
       };
     }
     if (schedule.state === 'ok' && schedule.data.enabled && enabledAtMs !== null && !everSeenStatus) {
@@ -656,9 +695,11 @@ export function evaluateBackupHealth(input: {
             recoveryKey: 'pending',
             recoveryDetail: '已切换为等待首次运行状态',
           }],
+          statusErrorBase: null,
         };
       }
       const problem = `已启用自动备份超过 ${localHours} 小时（已等待 ${formatBackupAge(waitMs)}）仍未生成脱敏状态文件；请检查 trading-platform-backup.timer 与 journalctl -u trading-platform-backup.service`;
+      const { anchor, base } = withSalt(`missing:${enabledAtIso ?? 'enabled'}`);
       return {
         view: emptyView(now, 'error', 'missing', true, `状态缺失：启用后已等待 ${formatBackupAge(waitMs)} 仍无状态文件`),
         reports: [{
@@ -666,11 +707,13 @@ export function evaluateBackupHealth(input: {
           title: '备份状态异常',
           subject: '备份脱敏状态文件',
           problem,
-          eventId: stableBackupEventId('status', `missing:${enabledAtIso ?? 'enabled'}`),
+          eventId: stableBackupEventId('status', anchor),
         }],
+        statusErrorBase: base,
       };
     }
     const problem = '脱敏状态文件缺失，无法核验最近本地备份与演练状态；请检查 trading-platform-backup.service 与 backup-status 状态目录';
+    const { anchor, base } = withSalt(`missing:${lastKnownUpdatedAt ?? 'expected'}`);
     return {
       view: emptyView(now, 'error', 'missing', scheduleEnabled, '状态缺失：脱敏状态文件不存在'),
       reports: [{
@@ -678,8 +721,9 @@ export function evaluateBackupHealth(input: {
         title: '备份状态异常',
         subject: '备份脱敏状态文件',
         problem,
-        eventId: stableBackupEventId('status', `missing:${lastKnownUpdatedAt ?? 'expected'}`),
+        eventId: stableBackupEventId('status', anchor),
       }],
+      statusErrorBase: base,
     };
   }
 
@@ -687,6 +731,7 @@ export function evaluateBackupHealth(input: {
   if (status.state === 'error') {
     const errText = READ_ERROR_TEXT[status.errorCode];
     const problem = `脱敏状态文件不可用（${errText}），无法确认最近备份状态；请检查 backup-status 目录权限并重跑一次备份或演练`;
+    const { anchor, base } = withSalt(`corrupt:${status.errorCode}:${status.fingerprint ?? 'none'}`);
     return {
       view: emptyView(now, 'error', 'error', scheduleEnabled, `状态损坏：${errText}`),
       reports: [{
@@ -694,8 +739,9 @@ export function evaluateBackupHealth(input: {
         title: '备份状态异常',
         subject: '备份脱敏状态文件',
         problem,
-        eventId: stableBackupEventId('status', `corrupt:${status.errorCode}`),
+        eventId: stableBackupEventId('status', anchor),
       }],
+      statusErrorBase: base,
     };
   }
 
@@ -716,7 +762,7 @@ export function evaluateBackupHealth(input: {
   const local = doc.local;
   if (!local) {
     const waitBaseMs = enabledAtMs;
-    const overdue = expectEnabled || (waitBaseMs !== null && Math.max(0, now - waitBaseMs) > thresholds.localStaleAfterMs);
+    const overdue = scheduled && (expectEnabled || (waitBaseMs !== null && Math.max(0, now - waitBaseMs) > thresholds.localStaleAfterMs));
     if (overdue) {
       localState = 'error';
       localDetail = `尚无本地备份记录（已超过 ${localHours} 小时阈值）`;
@@ -747,7 +793,7 @@ export function evaluateBackupHealth(input: {
     });
   } else {
     const ageMs = local.lastSuccessAtMs !== null ? Math.max(0, now - local.lastSuccessAtMs) : Infinity;
-    if (ageMs > thresholds.localStaleAfterMs) {
+    if (scheduled && ageMs > thresholds.localStaleAfterMs) {
       localState = 'error';
       localDetail = `已超期（最近成功于 ${local.lastSuccessAt}，距今 ${formatBackupAge(ageMs)}，超过 ${localHours} 小时）`;
       reports.push({
@@ -759,7 +805,9 @@ export function evaluateBackupHealth(input: {
       });
     } else {
       localState = 'ok';
-      localDetail = `正常（最近成功在 ${formatBackupAge(ageMs)}前，归档 ${local.backupId ?? local.lastSuccessBackupId ?? '未知'}）`;
+      localDetail = scheduled
+        ? `正常（最近成功在 ${formatBackupAge(ageMs)}前，归档 ${local.backupId ?? local.lastSuccessBackupId ?? '未知'}）`
+        : `手工备份（最近成功在 ${formatBackupAge(ageMs)}前，归档 ${local.backupId ?? local.lastSuccessBackupId ?? '未知'}，未启用定时备份）`;
       reports.push({
         key: 'backup:local',
         title: '本地备份异常',
@@ -775,10 +823,10 @@ export function evaluateBackupHealth(input: {
   let remoteState: BackupStageHealthState = 'disabled';
   let remoteDetail = '未启用';
   const remote = doc.remote;
-  const localReassurance = local?.ok && (local.lastSuccessBackupId || local.backupId)
+  const localReassurance = localState === 'ok' && (local?.lastSuccessBackupId || local?.backupId)
     ? `本地备份已成功保留（归档 ${local.lastSuccessBackupId ?? local.backupId}），仅异地同步异常`
     : local?.lastSuccessBackupId
-      ? `最近本地归档 ${local.lastSuccessBackupId} 仍在本地保留`
+      ? `最近本地归档 ${local.lastSuccessBackupId} 仍在本地保留（本地备份当前亦需关注）`
       : '本地备份状态另见本地备份项';
 
   if (!remote || !remote.enabled || remote.mode === 'off') {
@@ -807,7 +855,7 @@ export function evaluateBackupHealth(input: {
     });
   } else if (remote.ok === true) {
     const ageMs = remote.lastSuccessAtMs !== null ? Math.max(0, now - remote.lastSuccessAtMs) : Infinity;
-    if (ageMs > thresholds.remoteStaleAfterMs) {
+    if (scheduled && ageMs > thresholds.remoteStaleAfterMs) {
       remoteState = 'warn';
       remoteDetail = `${remote.mode} 同步已超期（距今 ${formatBackupAge(ageMs)}，超过 ${remoteHours} 小时）`;
       reports.push({
@@ -840,7 +888,7 @@ export function evaluateBackupHealth(input: {
   const drill = doc.drill;
   if (!drill) {
     const baselineMs = enabledAtMs ?? local?.firstSuccessAtMs ?? null;
-    if (baselineMs !== null && Math.max(0, now - baselineMs) > thresholds.drillStaleAfterMs) {
+    if (scheduled && baselineMs !== null && Math.max(0, now - baselineMs) > thresholds.drillStaleAfterMs) {
       const waitMs = Math.max(0, now - baselineMs);
       drillState = 'warn';
       drillDetail = `已超期（已运行 ${formatBackupAge(waitMs)}，超过 ${drillDays} 天未演练）`;
@@ -871,7 +919,7 @@ export function evaluateBackupHealth(input: {
     });
   } else {
     const ageMs = drill.lastSuccessAtMs !== null ? Math.max(0, now - drill.lastSuccessAtMs) : Infinity;
-    if (ageMs > thresholds.drillStaleAfterMs) {
+    if (scheduled && ageMs > thresholds.drillStaleAfterMs) {
       drillState = 'warn';
       drillDetail = `演练已超期（最近通过于 ${drill.lastSuccessAt}，距今 ${formatBackupAge(ageMs)}，超过 ${drillDays} 天）`;
       reports.push({
@@ -954,7 +1002,7 @@ export function evaluateBackupHealth(input: {
     },
   };
 
-  return { view, reports };
+  return { view, reports, statusErrorBase: null };
 }
 
 export function createBackupHealthMonitor(options: BackupHealthOptions) {
@@ -963,6 +1011,7 @@ export function createBackupHealthMonitor(options: BackupHealthOptions) {
   const scheduleFile = options.scheduleFile === undefined
     ? join(dirname(options.statusFile), BACKUP_SCHEDULE_FILE_NAME)
     : options.scheduleFile;
+  const hasScheduleFile = scheduleFile !== null;
   const thresholds = resolveBackupThresholds({
     ...(options.localStaleAfterMs !== undefined ? { localStaleAfterMs: options.localStaleAfterMs } : {}),
     ...(options.remoteStaleAfterMs !== undefined ? { remoteStaleAfterMs: options.remoteStaleAfterMs } : {}),
@@ -972,6 +1021,18 @@ export function createBackupHealthMonitor(options: BackupHealthOptions) {
   let everSeenStatus = false;
   let lastKnownUpdatedAt: string | null = null;
   let lastView: BackupHealthView | null = null;
+  let activeStatusErrorBase: string | null = null;
+  const recoveredStatusErrors = new Map<string, number>();
+
+  const rememberRecoveredError = (base: string): void => {
+    const next = (recoveredStatusErrors.get(base) ?? 0) + 1;
+    recoveredStatusErrors.delete(base);
+    recoveredStatusErrors.set(base, next);
+    if (recoveredStatusErrors.size > 256) {
+      const oldest = recoveredStatusErrors.keys().next().value;
+      if (oldest !== undefined) recoveredStatusErrors.delete(oldest);
+    }
+  };
 
   async function check(): Promise<BackupHealthEvaluation> {
     const at = now();
@@ -988,7 +1049,14 @@ export function createBackupHealthMonitor(options: BackupHealthOptions) {
       status = { state: 'error', errorCode: 'read_error' };
       schedule = { state: 'missing' };
     }
-    if (status.state === 'ok') {
+    if (schedule.state === 'ok' && !schedule.data.enabled) {
+      everSeenStatus = false;
+      lastKnownUpdatedAt = null;
+      if (activeStatusErrorBase !== null) {
+        rememberRecoveredError(activeStatusErrorBase);
+        activeStatusErrorBase = null;
+      }
+    } else if (status.state === 'ok') {
       everSeenStatus = true;
       lastKnownUpdatedAt = status.data.updatedAt;
     }
@@ -997,12 +1065,30 @@ export function createBackupHealthMonitor(options: BackupHealthOptions) {
       schedule,
       now: at,
       thresholds,
+      hasScheduleFile,
       expectEnabled: options.expectEnabled,
       everSeenStatus,
       lastKnownUpdatedAt,
+      statusErrorSalt: base => {
+        const count = recoveredStatusErrors.get(base) ?? 0;
+        return count > 0 ? `r${count}` : null;
+      },
     });
+    if (evaluated.view.state === 'disabled') {
+      everSeenStatus = false;
+      lastKnownUpdatedAt = null;
+    }
+    if (evaluated.statusErrorBase) {
+      if (activeStatusErrorBase !== null && activeStatusErrorBase !== evaluated.statusErrorBase) {
+        rememberRecoveredError(activeStatusErrorBase);
+      }
+      activeStatusErrorBase = evaluated.statusErrorBase;
+    } else if (activeStatusErrorBase !== null) {
+      rememberRecoveredError(activeStatusErrorBase);
+      activeStatusErrorBase = null;
+    }
     lastView = evaluated.view;
-    return evaluated;
+    return { view: evaluated.view, reports: evaluated.reports };
   }
 
   return {

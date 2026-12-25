@@ -216,12 +216,13 @@ test('静态结构：新增与修改的 deploy 脚本严格 LF 换行、开启�
   assert.match(restoreSh, /drill_status_path_safe/);
   assert.match(restoreSh, /record_drill_status/);
 
-  // R3 documentation completeness & rollback baselines v0.306.0 / v0.381.0
+  // R3 documentation completeness & rollback baselines v0.306.0 / v0.381.1
   assert.match(doc, /R3/);
   assert.match(doc, /v0\.306\.0/);
-  assert.match(doc, /v0\.381\.0/);
+  assert.match(doc, /v0\.381\.1/);
   assert.match(doc, /#258/);
   assert.match(doc, /backup-status\/status\.json/);
+  assert.match(installSh, /chmod 00755 -- "\$dir"/);
   assert.match(doc, /用户可见行为/);
   assert.match(doc, /影响面/);
   assert.match(doc, /失败表现与回滚/);
@@ -1048,6 +1049,36 @@ test('P1-1 rsync SSH 同步参数与 P1-3 install.sh 组合升级/回滚/自定�
   );
   assert.equal(dis.status, 0, dis.stderr);
   assert.equal(dis.stdout.trim(), `${defaultBkPosix}|${defaultConfPosix}|0|0|0|gone`);
+
+  // P1-2: --disable-backup when no managed unit exists yet manual status.json exists STILL writes schedule_state=0
+  const manualAppDir = join(root, 'manual-app');
+  mkdirSync(join(manualAppDir, 'backup-status'), { recursive: true });
+  writeFileSync(join(manualAppDir, 'backup-status', 'status.json'), '{"schemaVersion":1}\n');
+  const disManualScript = [
+    'set -euo pipefail',
+    'SERVICE=trading-platform TEST_MODE=1',
+    `UNIT_DIR=${JSON.stringify(shellPath(join(root, 'empty-units')))} work_dir=${JSON.stringify(shellPath(workDir))}`,
+    `APP_DIR=${JSON.stringify(shellPath(manualAppDir))} CONF_DIR=/etc/tp-test-conf DEX_CONF_DIR=/etc/tp-test-dex`,
+    'DATA_DIR=/var/lib/tp-test-data IMPORT_DIR=/var/lib/tp-test-import UPDATE_DIR=/var/lib/tp-test-update',
+    `BACKUP_DIR=${defaultBkPosix} BACKUP_CONF_DIR=${defaultConfPosix}`,
+    'enable_backup=0 disable_backup=1 backup_keep_arg="" backup_dir_explicit=0 backup_conf_explicit=0',
+    'changes=() skipped=() schedule_state=""',
+    'log() { :; }',
+    'is_unit_masked() { return 1; }',
+    'owned_backup_unit() { return 1; }',
+    'write_backup_schedule_state() { schedule_state=$1; }',
+    recFn,
+    `reconcile_backup ${JSON.stringify(shellPath(prevTarget))} apply`,
+    'printf "%s\\n" "$schedule_state"',
+  ].join('\n') + '\n';
+  mkdirSync(join(root, 'empty-units'), { recursive: true });
+  const disManual = spawnSync(bash, ['--noprofile', '--norc', '-s'], {
+    input: disManualScript,
+    encoding: 'utf8',
+    env: { ...process.env, MSYS2_ARG_CONV_EXCL: '*' },
+  });
+  assert.equal(disManual.status, 0, disManual.stderr);
+  assert.equal(disManual.stdout.trim(), '0', '手工跑过 backup.sh 留下 status.json 时 --disable-backup 必须写 schedule.json enabled=false');
 });
 
 test('P1-B3: backup.sh / restore.sh 按白名单安全闭环备份、校验、演练、现场快照与恢复 DATA_DIR/perpetual/opportunity-alerts.json', async t => {
@@ -1351,6 +1382,30 @@ test('#258 脱敏状态原子写入契约（TP_STATUS_PY / TP_RESTORE_STATUS_PY�
     assert.notEqual(checkSafe('/var/lib/trading-platform/status.json').status, 0, '禁止写入服务可写 DATA_DIR');
     assert.notEqual(checkSafe('/var/lib/trading-platform/sub/status.json').status, 0, '禁止写入 DATA_DIR 子目录');
     assert.notEqual(checkSafe('/var/backups/trading-platform/status.json').status, 0, '禁止写入私有 0700 BACKUP_DIR');
+    assert.notEqual(checkSafe('/etc/trading-platform-backup/sub/status.json').status, 0, '禁止写入备份配置目录子目录');
     assert.notEqual(checkSafe('/opt/trading-platform/status.json').status, 0, '禁止直接写入 APP_DIR 根');
+
+    // P2-3: restore.sh drill_status_path_safe also blocks BACKUP_DIR, BACKUP_CONF_DIR, and DRILL_DIR
+    const restoreSrc = readUnix('deploy/restore.sh');
+    const drillSafeStart = restoreSrc.indexOf('drill_status_path_safe() {');
+    const drillSafeEnd = restoreSrc.indexOf('\nrecord_drill_status() {', drillSafeStart);
+    assert.ok(drillSafeStart > 0 && drillSafeEnd > drillSafeStart);
+    const drillSafeFn = restoreSrc.slice(drillSafeStart, drillSafeEnd);
+    const checkDrillSafe = (targetFile: string) => {
+      const script = [
+        'set -euo pipefail',
+        'APP_DIR=/opt/trading-platform DATA_DIR=/var/lib/trading-platform DEX_STATE=/var/lib/trading-platform-dex',
+        'MARKET_STATE=/var/lib/trading-platform-market IMPORT_DIR=/var/lib/trading-platform-import UPDATE_DIR=/var/lib/trading-platform-update',
+        'CONF_DIR=/etc/trading-platform DEX_CONF_DIR=/etc/trading-platform-dex',
+        'TP_BACKUP_DIR=/var/backups/trading-platform TP_BACKUP_CONF_DIR=/etc/trading-platform-backup DRILL_DIR=/tmp/tp-drill-out',
+        drillSafeFn,
+        `drill_status_path_safe ${JSON.stringify(targetFile)}`,
+      ].join('\n') + '\n';
+      return spawnSync(bash, ['--noprofile', '--norc', '-s'], { input: script, encoding: 'utf8', env: { ...process.env, MSYS2_ARG_CONV_EXCL: '*' } });
+    };
+    assert.equal(checkDrillSafe('/opt/trading-platform/backup-status/status.json').status, 0);
+    assert.notEqual(checkDrillSafe('/var/backups/trading-platform/status.json').status, 0, 'restore.sh 禁止写入 BACKUP_DIR');
+    assert.notEqual(checkDrillSafe('/etc/trading-platform-backup/sub/status.json').status, 0, 'restore.sh 禁止写入 BACKUP_CONF_DIR');
+    assert.notEqual(checkDrillSafe('/tmp/tp-drill-out/status.json').status, 0, 'restore.sh 禁止写入 DRILL_DIR');
   }
 });

@@ -743,7 +743,7 @@ ensure_backup_status_dir() {
       return 1
     fi
     if [[ ! "$current_mode" =~ ^[0-7]{1,4}$ ]] || (( 8#$current_mode != 8#755 )); then
-      chmod 755 -- "$dir" || return 1
+      chmod 00755 -- "$dir" || return 1
       changes+=("收紧备份状态目录权限为 0755（$dir）")
     fi
     return 0
@@ -2673,7 +2673,7 @@ reconcile_backup() {
       write_backup_schedule_state 0 || return 1
       changes+=('已停用并撤下自动备份定时单元（已有备份归档已保留）')
     elif ((req_disable)); then
-      if [[ -e "$APP_DIR/backup-status/schedule.json" || -L "$APP_DIR/backup-status/schedule.json" ]]; then
+      if [[ -e "$APP_DIR/backup-status/schedule.json" || -L "$APP_DIR/backup-status/schedule.json" || -e "$APP_DIR/backup-status/status.json" || -L "$APP_DIR/backup-status/status.json" ]]; then
         write_backup_schedule_state 0 || return 1
       fi
       skipped+=('自动备份（本来就未启用）')

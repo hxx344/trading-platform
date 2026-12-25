@@ -180,12 +180,18 @@ test('状态文件损坏、超限、含 NUL、字段含路径/URL 畸形与符�
   }
   assert.equal(JSON.stringify(watch.view()).includes(statusFile), false, '健康视图不得暴露宿主机状态文件路径');
 
-  // 3. Oversized (> 16 KiB) & NUL bytes
+  // 3. Oversized (> 16 KiB) & NUL bytes (sanitized 8-hex stat fingerprint only)
   writeFileSync(statusFile, ' '.repeat(17 * 1024), 'utf8');
-  assert.deepEqual(await readBackupStatusFile(statusFile, { requireRootOwner: false }), { state: 'error', errorCode: 'too_large' });
+  const oversized = await readBackupStatusFile(statusFile, { requireRootOwner: false });
+  assert.equal(oversized.state, 'error');
+  assert.equal(oversized.errorCode, 'too_large');
+  assert.match(oversized.fingerprint ?? '', /^[0-9a-f]{8}$/);
 
   writeFileSync(statusFile, Buffer.from('{"schemaVersion":1}\0'));
-  assert.deepEqual(await readBackupStatusFile(statusFile, { requireRootOwner: false }), { state: 'error', errorCode: 'nul_bytes' });
+  const nulRes = await readBackupStatusFile(statusFile, { requireRootOwner: false });
+  assert.equal(nulRes.state, 'error');
+  assert.equal(nulRes.errorCode, 'nul_bytes');
+  assert.match(nulRes.fingerprint ?? '', /^[0-9a-f]{8}$/);
 
   // 4. Symlink/junction rejection on statusDir
   const realTarget = join(dir, 'outside-dir');
@@ -193,10 +199,10 @@ test('状态文件损坏、超限、含 NUL、字段含路径/URL 畸形与符�
   writeJson(join(realTarget, 'status.json'), makeHealthyStatus(clock.now));
   const symDir = join(dir, 'sym-dir');
   symlinkSync(realTarget, symDir, process.platform === 'win32' ? 'junction' : 'dir');
-  assert.deepEqual(
-    await readBackupStatusFile(join(symDir, 'status.json'), { requireRootOwner: false }),
-    { state: 'error', errorCode: 'symlink_or_non_regular' },
-  );
+  const symRes = await readBackupStatusFile(join(symDir, 'status.json'), { requireRootOwner: false });
+  assert.equal(symRes.state, 'error');
+  assert.equal(symRes.errorCode, 'symlink_or_non_regular');
+  assert.match(symRes.fingerprint ?? '', /^[0-9a-f]{8}$/);
 
   // 5. Status file becomes healthy again -> recovery notice sent once; file itself is never modified by reader
   const healthyRaw = JSON.stringify(makeHealthyStatus(clock.now), null, 2) + '\n';
@@ -611,4 +617,208 @@ test('首次备份超过 35 天从未演练触发超期告警、入队失败重�
   assert.equal(defaultBackupStatusFile(join(dir, 'dev-checkout'), {}), null);
   assert.equal(defaultBackupStatusFile(dir, { TP_BACKUP_STATUS_FILE: statusFile })?.path, statusFile);
   assert.equal(defaultBackupStatusFile(dir, { TP_BACKUP_STATUS_FILE: 'relative/status.json' }), null);
+});
+
+test('P1-1 真实 notify.sqlite：状态文件与调度标记「损坏→恢复→7天内同错再损坏」必发新告警不发假恢复，重启仍去重', async t => {
+  const dir = makeSandbox(t);
+  const statusDir = join(dir, 'backup-status');
+  const statusFile = join(statusDir, 'status.json');
+  const scheduleFile = join(statusDir, 'schedule.json');
+  const notifyDb = join(dir, 'notify.sqlite');
+  const clock = { now: BASE_TIME };
+  const feishuSecret = { webhook: 'https://open.feishu.cn/open-apis/bot/v2/hook/test-hook-p1-1', secret: null };
+
+  const boot = () => {
+    const notifier = createNotifier({
+      file: notifyDb,
+      feishu: feishuSecret,
+      events: () => [],
+      latestSeq: () => 0,
+      now: () => clock.now,
+      log: () => undefined,
+    });
+    const watch = createHealthWatch({
+      notify: text => notifier.notify(text, healthCategory(text)),
+      backup: { statusFile, scheduleFile, requireRootOwner: false },
+      now: () => clock.now,
+      log: () => undefined,
+    });
+    watch.configureBackup({
+      notifyKeyed: (key, text) => {
+        const outcome = notifier.enqueue(text, { category: healthCategory(text), onceKey: key });
+        return { outboxId: outcome.outboxId, deduplicated: Boolean(outcome.deduplicated) };
+      },
+    });
+    return { notifier, watch, close: () => notifier.close() };
+  };
+
+  writeJson(scheduleFile, { schemaVersion: 1, enabled: true, enabledAt: iso(BASE_TIME - 2 * DAY_MS) });
+  const p1 = boot();
+
+  // 1. First invalid_json corruption -> outbox = 1
+  writeFileSync(statusFile, '{broken-1', 'utf8');
+  await p1.watch.tick();
+  assert.equal(p1.notifier.status().recent.length, 1);
+  const id1 = p1.watch.view().incidents[0]?.eventId;
+  assert.match(id1 ?? '', /^bk-status-[0-9a-f]{8}$/);
+  assert.match(p1.notifier.status().recent[0]!.text, /【备份状态异常】.*JSON 语法损坏/);
+
+  // 2. Fix status.json -> outbox = 2 (recovery #1)
+  clock.now += 60_000;
+  writeJson(statusFile, makeHealthyStatus(clock.now));
+  await p1.watch.tick();
+  assert.equal(p1.notifier.status().recent.length, 2);
+  assert.match(p1.notifier.status().recent[0]!.text, new RegExp(`【备份状态异常恢复】.*原事件ID：${id1}`));
+
+  // 3. Second invalid_json corruption within 7-day window (same text!) -> MUST fire new alert (outbox = 3, distinct eventId)
+  clock.now += 60_000;
+  writeFileSync(statusFile, '{broken-1', 'utf8');
+  await p1.watch.tick();
+  assert.equal(p1.notifier.status().recent.length, 3, '7天内第二次同名损坏绝不能被旧 onceKey 静默吞掉');
+  const id2 = p1.watch.view().incidents[0]?.eventId;
+  assert.notEqual(id2, id1, '第二次损坏必须生成新的事件ID');
+  assert.match(p1.notifier.status().recent[0]!.text, new RegExp(`【备份状态异常】.*事件ID：${id2}`));
+  p1.close();
+
+  // 4. Restart while STILL corrupted (untouched file) -> ZERO duplicate alert (outbox stays 3)
+  clock.now += 60_000;
+  const p2 = boot();
+  await p2.watch.tick();
+  assert.equal(p2.notifier.status().recent.length, 3, '重启面对同一未变更损坏文件不得重复告警');
+  assert.equal(p2.watch.view().incidents[0]?.alerted, true);
+
+  // 5. Fix status.json again -> outbox = 4 (recovery #2)
+  clock.now += 60_000;
+  writeJson(statusFile, makeHealthyStatus(clock.now));
+  await p2.watch.tick();
+  assert.equal(p2.notifier.status().recent.length, 4);
+  assert.match(p2.notifier.status().recent[0]!.text, /【备份状态异常恢复】/);
+
+  // 6. Schedule.json corrupt -> recover -> corrupt again within 7 days -> must alert both times
+  clock.now += 60_000;
+  writeFileSync(scheduleFile, '{bad-schedule', 'utf8');
+  await p2.watch.tick();
+  assert.equal(p2.notifier.status().recent.length, 5);
+  const schedId1 = p2.watch.view().incidents[0]?.eventId;
+
+  clock.now += 60_000;
+  writeJson(scheduleFile, { schemaVersion: 1, enabled: true, enabledAt: iso(BASE_TIME - 2 * DAY_MS) });
+  await p2.watch.tick();
+  assert.equal(p2.notifier.status().recent.length, 6);
+
+  clock.now += 60_000;
+  writeFileSync(scheduleFile, '{bad-schedule', 'utf8');
+  await p2.watch.tick();
+  assert.equal(p2.notifier.status().recent.length, 7, 'schedule.json 7天内二次损坏也必须告警');
+  assert.notEqual(p2.watch.view().incidents[0]?.eventId, schedId1);
+  p2.close();
+});
+
+test('P1-2 / P2-2 / P2-4：未启用定时手工备份 36h/35d 不误报、--disable-backup 与删文件收敛、重启用保留首跑宽限、双超期不误报仅异地异常', async t => {
+  const dir = makeSandbox(t);
+  const statusDir = join(dir, 'backup-status');
+  const statusFile = join(statusDir, 'status.json');
+  const scheduleFile = join(statusDir, 'schedule.json');
+  const clock = { now: BASE_TIME };
+  const sent: string[] = [];
+
+  const watch = createHealthWatch({
+    notify: text => { sent.push(text); },
+    backup: { statusFile, scheduleFile, requireRootOwner: false },
+    now: () => clock.now,
+  });
+
+  // 1. P1-2: Unenabled host (no schedule.json) runs one manual backup.sh -> 48h & 40d later MUST NOT false-alarm overdue
+  writeJson(statusFile, makeHealthyStatus(clock.now, { drill: null }));
+  await watch.tick();
+  assert.equal(watch.view().backup?.state, 'ok');
+  assert.match(watch.view().backup?.local.detail ?? '', /未启用定时备份/);
+  assert.equal(sent.length, 0);
+
+  clock.now += 40 * DAY_MS; // > 36h local & > 35d drill
+  await watch.tick();
+  assert.equal(watch.view().backup?.state, 'ok', '未启用定时备份时手工单次快照不得触发 36h/35d 超期误报');
+  assert.equal(sent.length, 0);
+
+  // Deleting status.json on an unenabled host converges cleanly to disabled without status_missing alert
+  rmSync(statusFile);
+  await watch.tick();
+  assert.equal(watch.view().backup?.state, 'disabled');
+  assert.equal(sent.length, 0);
+
+  // Manual backup failure still alerts, and --disable-backup (schedule.json enabled=false) converges cleanly
+  writeJson(statusFile, makeHealthyStatus(clock.now, {
+    local: {
+      lastAttemptAt: iso(clock.now),
+      lastSuccessAt: null,
+      firstSuccessAt: null,
+      ok: false,
+      exitCode: 1,
+      version: 'v0.381.1',
+      backupId: null,
+      lastSuccessBackupId: null,
+      entryCount: null,
+      reason: 'snapshot_failed',
+    },
+  }));
+  await watch.tick();
+  assert.equal(sent.length, 1);
+  assert.match(sent[0]!, /^【本地备份异常】/);
+
+  writeJson(scheduleFile, { schemaVersion: 1, enabled: false, disabledAt: iso(clock.now) });
+  await watch.tick();
+  assert.equal(watch.view().backup?.state, 'disabled');
+  assert.equal(watch.view().incidents.length, 0);
+  assert.equal(sent.length, 1, '停用收敛不得发假恢复');
+
+  // 2. P2-2: Enable -> run (everSeenStatus=true) -> disable -> delete old status.json -> re-enable (no restart) -> fresh 36h grace!
+  writeJson(scheduleFile, { schemaVersion: 1, enabled: true, enabledAt: iso(clock.now) });
+  writeJson(statusFile, makeHealthyStatus(clock.now));
+  await watch.tick();
+  assert.equal(watch.view().backup?.state, 'ok');
+
+  writeJson(scheduleFile, { schemaVersion: 1, enabled: false, disabledAt: iso(clock.now) });
+  await watch.tick();
+  assert.equal(watch.view().backup?.state, 'disabled');
+
+  rmSync(statusFile);
+  clock.now += HOUR_MS;
+  writeJson(scheduleFile, { schemaVersion: 1, enabled: true, enabledAt: iso(clock.now) });
+  await watch.tick();
+  assert.equal(watch.view().backup?.state, 'unknown', '停用清旧状态后重新启用应享有首跑 36h 宽限而非立刻误报缺失');
+  assert.equal(sent.length, 1);
+
+  // 3. P2-4: Both local and remote stale simultaneously -> remote alert MUST NOT claim "仅异地同步异常"
+  const oldAt = iso(clock.now - 48 * HOUR_MS);
+  writeJson(statusFile, makeHealthyStatus(clock.now, {
+    local: {
+      lastAttemptAt: oldAt,
+      lastSuccessAt: oldAt,
+      firstSuccessAt: iso(clock.now - 5 * DAY_MS),
+      ok: true,
+      exitCode: 0,
+      version: 'v0.381.1',
+      backupId: 'tp-backup-20261223T040000Z',
+      lastSuccessBackupId: 'tp-backup-20261223T040000Z',
+      entryCount: 10,
+      reason: null,
+    },
+    remote: {
+      enabled: true,
+      mode: 'rclone',
+      lastAttemptAt: oldAt,
+      lastSuccessAt: oldAt,
+      ok: true,
+      exitCode: 0,
+      version: 'v0.381.1',
+      backupId: 'tp-backup-20261223T040000Z',
+      lastSuccessBackupId: 'tp-backup-20261223T040000Z',
+      reason: null,
+    },
+  }));
+  await watch.tick();
+  const remoteAlert = sent.find(m => m.startsWith('【异地备份同步异常】'));
+  assert.ok(remoteAlert, '双超期时异地同步超期应触发告警');
+  assert.doesNotMatch(remoteAlert, /仅异地同步异常/, '本地同时超期时绝不能误称“仅异地同步异常”');
+  assert.match(remoteAlert, /本地备份当前亦需关注/);
 });

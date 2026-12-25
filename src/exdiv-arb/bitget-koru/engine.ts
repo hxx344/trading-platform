@@ -28,7 +28,7 @@ import {
   type VenuePrivateClient,
 } from './clients.ts';
 import { budgetOf, checkSendQuote, depthBudget, marginDelta, openingBudgetPrice, orderPrice, planSlices, proportionalShares, sharedStep } from './execution.ts';
-import { deviationRisk, pairMinimum, pairsFor, progressFor } from './parallel.ts';
+import { deviationRisk, pairMinimum, pairsFor, progressFor, scaleLeg } from './parallel.ts';
 import { executePairs } from './paired-runner.ts';
 import { createBitgetKoruMarket } from './market.ts';
 import {
@@ -179,6 +179,7 @@ function roleForLeg(venue: BitgetKoruVenue, symbol: BitgetKoruSymbol, kind: 'ope
 interface RemoteAccountCache {
   binding?: string | null;
   classicLimits?: ClassicLimits;
+  ownedBeforeRead?: Record<BitgetKoruSymbol, string>;
   utaLeverage?: Record<string, number>;
   balance: RemoteBalanceInfo | null;
   positions: RemotePositionInfo[];
@@ -1150,12 +1151,24 @@ export function createBitgetKoruEngine(options: BitgetKoruEngineOptions): Bitget
     const mode: BinanceAccountMode | undefined = rec.venue === 'binance'
       ? (rec.accountMode === 'portfolio-margin' ? 'portfolio-margin' : 'standard')
       : undefined;
+    const readLimits = async (s: AbortSignal) => {
+      const [limits, brackets] = await Promise.all([
+        client.readClassicLimits!(resolved.credentials, s),
+        mode === 'standard' ? Promise.all(ALL_SYMBOLS.map(sym =>
+          client.readTiers(resolved.credentials, sym, s, mode))) : undefined,
+      ]);
+      brackets?.forEach((result, i) => {
+        const limit = limits[ALL_SYMBOLS[i]];
+        if (limit && result.source === 'venue') limit.privateTiers = result.tiers;
+      });
+      return limits;
+    };
     try {
       const binding = bindingStamp(resolved);
       const [limitsRead, balanceRead, positionRead, pendingRead] = await Promise.allSettled([
         // 单独读取，失败不得复用上一轮设置，也不能妨碍原号核单和只减。
         !reduceOnly && needsClassicLimits(rec) && client.readClassicLimits
-          ? withPhaseSignal(settleTimeoutMs, s => client.readClassicLimits!(resolved.credentials, s), [signal])
+          ? withPhaseSignal(settleTimeoutMs, readLimits, [signal])
           : undefined,
         withPhaseSignal(settleTimeoutMs, s => client.readBalance(resolved.credentials, s, mode), [signal]),
         withPhaseSignal(settleTimeoutMs, s => client.readPositions(resolved.credentials, resolved.posMode, s, mode), [signal]),
@@ -1179,13 +1192,18 @@ export function createBitgetKoruEngine(options: BitgetKoruEngineOptions): Bitget
       if (pendingRead.status === 'rejected') throw pendingRead.reason;
       const balance = balanceRead.value;
       const pending = pendingRead.value;
+      const classicLimits = limitsRead.status === 'fulfilled' ? limitsRead.value : undefined;
+      if (classicLimits) {
+        for (const p of positions) if (p.marginMode !== 'cross') delete classicLimits[p.symbol];
+      }
       remoteCache.set(key, {
         balance,
         positions,
         pendingOrders: pending.orders,
         pendingAlgos: pending.algos,
         binding,
-        classicLimits: limitsRead.status === 'fulfilled' ? limitsRead.value : undefined,
+        classicLimits,
+        ownedBeforeRead: typeof purpose === 'object' ? purpose.concurrent?.before : undefined,
         utaLeverage: pending.utaLeverage,
         error: null,
         updatedAt: started,
@@ -1259,7 +1277,11 @@ export function createBitgetKoruEngine(options: BitgetKoruEngineOptions): Bitget
           }).catch(() => undefined),
         );
       }
-      if (bnRes) {
+      if (bnRec && bnRes?.accountMode === 'standard') {
+        const tiers = classicLimitsFor(bnRec)?.[sym]?.privateTiers;
+        const leg = marketState.legs.find(l => l.venue === 'binance' && l.symbol === sym);
+        if (leg && tiers) { leg.tiers = tiers; leg.tierSource = 'venue'; }
+      } else if (bnRes) {
         tierUpdates.push(
           binanceClient.readTiers(bnRes.credentials, sym, signal, bnRes.accountMode === 'portfolio-margin' ? 'portfolio-margin' : 'standard').then(res => {
             if (epoch !== refreshEpoch) return;
@@ -2164,7 +2186,7 @@ export function createBitgetKoruEngine(options: BitgetKoruEngineOptions): Bitget
     if (!allowResidual && !computeAggregateState().exposure.balanced) blockers.push('存在未配平持仓，请先修复残腿');
   }
 
-  function projectAdditions(legs: BitgetKoruPreviewLeg[], blockers: string[], warnings: string[], pairedRun = false): BitgetKoruStateView['risk'] {
+  function projectAdditions(legs: BitgetKoruPreviewLeg[], blockers: string[], warnings: string[], pairedRun?: readonly BitgetKoruPreviewLeg[]): BitgetKoruStateView['risk'] {
     const cfg = store.getConfig();
     const bg = getBitgetPoolRecord();
     const counter = legs.find(l => l.venue !== 'bitget');
@@ -2197,7 +2219,15 @@ export function createBitgetKoruEngine(options: BitgetKoruEngineOptions): Bitget
         if (additions.some(l => l.symbol === sym) && opposite.length && rec.posMode !== 'hedge') {
           blockers.push(`${rec.accountId}:${sym} 单向账户存在反向外仓，禁止冲销`);
         }
-        qty[sym] = add(pairedRun ? add(owned, peer) : decMax(owned, same), ...opposite.map(p => p.qty));
+        // 两组可共用一次余额读取。期间另一组成交已计入归属，但尚不能从旧余额中释放占用。
+        const before = cache?.ownedBeforeRead?.[sym] ?? owned;
+        if (pairedRun && additions.length && cmp(owned, before) > 0) {
+          const leg = pairedRun.find(l => l.accountId === rec.accountId && l.symbol === sym && !l.reduceOnly);
+          if (!leg) throw new Error(`${rec.accountId}:${sym} 读取期间出现计划外增仓`);
+          additions.push(scaleLeg(leg, sub(owned, before)));
+        }
+        const base = pairedRun ? add(additions.length ? decMin(before, owned) : owned, peer) : decMax(owned, same);
+        qty[sym] = add(base, ...opposite.map(p => p.qty));
       }
       const delta = marginDelta(marketState, rec.venue, qty, additions, rec.uta ? cache?.utaLeverage ?? {} : undefined,
         classicLimitsFor(rec));
@@ -3045,9 +3075,9 @@ export function createBitgetKoruEngine(options: BitgetKoruEngineOptions): Bitget
             if (prev?.quantityStep !== q.spec?.quantityStep || prev?.contractMultiplier !== q.spec?.contractMultiplier) {
               throw new Error('合约规格已变更，请重新预览');
             }
-            // Binance 公开盘口没有私有分档，保留本次已验证的私有数据。
+            // PM 保留原分档模型。经典账户的增仓分档随账户快照重新读取。
             const prior = marketState.legs[i];
-            if (q.venue === 'binance' && prior.tierSource === 'venue') {
+            if (q.venue === 'binance' && !targetRecs.some(r => r.venue === 'binance' && needsClassicLimits(r)) && prior.tierSource === 'venue') {
               q.tiers = prior.tiers;
               q.tierSource = prior.tierSource;
             }
@@ -3295,7 +3325,7 @@ export function createBitgetKoruEngine(options: BitgetKoruEngineOptions): Bitget
               if (!leg.reduceOnly && !tradable(q.venue, q.tradingState)) throw new Error('合约交易状态异常，已停止新增风险');
               const old = marketState.legs[i];
               if ((old.effectiveBookAt ?? 0) > (q.effectiveBookAt ?? 0)) throw new Error('盘口时间回退');
-              if (q.venue === 'binance' && old.tierSource === 'venue') {
+              if (q.venue === 'binance' && !targetRecs.some(r => r.venue === 'binance' && needsClassicLimits(r)) && old.tierSource === 'venue') {
                 q.tierSource = old.tierSource;
                 q.tiers = old.tiers;
               }
@@ -3334,7 +3364,7 @@ export function createBitgetKoruEngine(options: BitgetKoruEngineOptions): Bitget
             // 用刚核实的账户杠杆和分档重新检查整组，不能先让单个资金需求较小的组通过。
             if (!preview.l084Exempt) {
               const blockers: string[] = [];
-              projectAdditions(preview.legs, blockers, [], true);
+              projectAdditions(preview.legs, blockers, [], preview.legs);
               if (blockers.length) throw new Error(blockers.join('；'));
             }
             // 首轮在两组共同通过后才允许并发，不让任一组抢在另一组的首笔门禁之前发出。
@@ -3353,7 +3383,7 @@ export function createBitgetKoruEngine(options: BitgetKoruEngineOptions): Bitget
               },
               project: legs => {
                 const blockers: string[] = [];
-                projectAdditions(legs, blockers, [], true);
+                projectAdditions(legs, blockers, [], preview.legs);
                 if (blockers.length) throw new Error(blockers.join('；'));
               },
             });

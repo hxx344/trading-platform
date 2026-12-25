@@ -1309,3 +1309,91 @@ test('#290 交接构造任务读取配置失败后仍可重试，锁随本次操
   assert.equal((await handoff()).job.status, 'completed');
   assert.equal(h.placedRequests.length, 0);
 });
+
+test('#291 经典私有档位在预览后失效或追价前不可读，不能沿用旧档位', async t => {
+  const { h, engine, prepare } = await fixture(t, 'binance', 'standard', 0, 0, 2);
+  const first = await prepare('open');
+  h.behavior.tiersUnavailable = { binance: true };
+  await assert.rejects(first.execute, /binance.*杠杆或分档未核实/);
+  assert.equal(h.placedRequests.length, 0);
+  h.behavior.tiersUnavailable = {};
+  await engine.refreshMarket({ force: true });
+  h.behavior.placeMode = () => {
+    h.behavior.tiersUnavailable = { binance: true };
+    return 'post_only_reject';
+  };
+  const { job } = await (await prepare('open')).execute();
+  assert.match(job.message ?? '', /binance.*杠杆或分档未核实/);
+  assert.equal(h.placedRequests.length, 1);
+});
+
+test('#291 实仓逐仓反证逐合约阻断两所经典全仓增仓，仍允许只减', async t => {
+  const { h, engine, prepare } = await fixture(t, 'bitget', 'standard', 0);
+  assert.equal((await (await prepare('open')).execute()).job.status, 'completed');
+  for (const venue of ['bitget', 'binance'] as const) {
+    const pos = h.venues[venue].positions![0];
+    pos.marginMode = 'isolated';
+    await engine.refreshMarket({ force: true });
+    const p = await engine.previewOpen({ targetKoruUsd: 1001 });
+    assert.equal(p.ok, false);
+    assert.match(p.blockers.join(), new RegExp(venue + '.*杠杆或分档未核实'));
+    pos.marginMode = 'cross';
+  }
+  h.behavior.tiersUnavailable = { binance: true };
+  await engine.refreshMarket({ force: true });
+  const close = await (await prepare('close')).execute();
+  assert.equal(close.job.status, 'completed', close.job.message ?? '');
+  assert.ok(close.job.orders.every(o => o.reduceOnly));
+});
+
+test('#291 两组实成后同账户并发市价共用一笔可用保证金，未回执的先占用', async t => {
+  const { h, prepare, net, store } = await fixture(t, 'bitget', 'standard', 1.5);
+  const bn = h.venues.binance;
+  bn.availableUsd = 250;
+  h.behavior.onPlaceHook = venue => { if (venue === 'bitget') bn.classicLeverage = 5; };
+  let attempts = 0;
+  net.fetch = async (url, init) => {
+    if (new URL(url).pathname === '/fapi/v1/order' && init.method === 'POST') {
+      attempts++;
+      if (attempts === 1) await new Promise(resolve => setTimeout(resolve, 100));
+    }
+    return h.fetch(url, init);
+  };
+  const { job } = await (await prepare('open')).execute();
+  assert.equal(attempts, 1);
+  assert.equal(job.status, 'attention');
+  assert.match(job.message ?? '', /保证金不足/);
+  assert.equal(h.orders.filter(o => o.venue === 'bitget').length, 2);
+  for (const o of h.orders) assert.notEqual(store.getOrder(o.clOrdId)?.bookedFilledQty, '0');
+});
+
+test('#291 读取余额后首笔市价已入账，第二组临发前仍扣除本轮新增占用', async t => {
+  const { h, prepare, net, store } = await fixture(t, 'bitget', 'standard', 1.5);
+  const bn = h.venues.binance;
+  bn.availableUsd = 250;
+  h.behavior.onPlaceHook = venue => { if (venue === 'bitget') bn.classicLeverage = 5; };
+  let seen = false;
+  net.fetch = async (url, init) => {
+    const u = new URL(url);
+    // 先让两组共享同轮余额，再延迟首组入账后的独立核仓，第二组只持有入账前的余额。
+    if (u.pathname.endsWith('/symbolConfig') && h.orders.some(o => o.venue === 'binance'
+      && store.getOrder(o.clOrdId)?.bookedFilledQty === '10')) {
+      await new Promise(resolve => setTimeout(resolve, 100));
+    }
+    if (bn.classicLeverage === 5 && u.pathname === '/fapi/v1/depth' && u.searchParams.get('symbol') === SKHYNIX_SYMBOL) {
+      const deadline = performance.now() + 2000;
+      while (performance.now() < deadline) {
+        const first = h.orders.find(o => o.venue === 'binance' && o.symbol === KORU_SYMBOL);
+        if (first && store.getOrder(first.clOrdId)?.bookedFilledQty === '10') { seen = true; break; }
+        await new Promise(resolve => setTimeout(resolve, 5));
+      }
+    }
+    return h.fetch(url, init);
+  };
+  const { job } = await (await prepare('open')).execute();
+  assert.ok(seen);
+  assert.equal(job.status, 'attention');
+  assert.match(job.message ?? '', /保证金不足/);
+  assert.equal(h.orders.filter(o => o.venue === 'binance').length, 1);
+  assert.equal(h.orders.filter(o => o.venue === 'bitget').length, 2);
+});

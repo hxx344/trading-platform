@@ -607,22 +607,24 @@ export function openingTiers(
   const leg = findLegQuote(market, venue, symbol);
   const limit = classicLimits?.[symbol];
   const leverage = utaLeverage ? utaLeverage[symbol] : limit?.leverage;
-  if (!leg || Boolean(leg.utaTiers) !== Boolean(utaLeverage) || leg.tierSource !== 'venue'
-    || !leverage || !Number.isFinite(leverage) || leverage <= 0 || !leg.tiers.length
+  // Binance 公开盘口不含当前账户的私有分档。它必须和杠杆来自同一次账户读取。
+  const tiers = venue === 'binance' ? limit?.privateTiers : leg?.tierSource === 'venue' ? leg.tiers : undefined;
+  if (!leg || Boolean(leg.utaTiers) !== Boolean(utaLeverage)
+    || !leverage || !Number.isFinite(leverage) || leverage <= 0 || !tiers?.length
     || (venue === 'binance' && (!limit?.maxUsd || !Number.isFinite(limit.maxUsd) || limit.maxUsd <= 0))) return null;
   // 只允许按当前杠杆从首档连续开仓。跨档不能假设交易所会主动降低账户杠杆。
   let maxUsd = 0;
-  for (const tier of leg.tiers) {
+  for (const tier of tiers) {
     const cap = tier.maxNotionalUsd;
     if (cap === null || !Number.isFinite(cap) || cap <= maxUsd || !Number.isFinite(tier.maxLeverage)) return null;
     if (leverage > tier.maxLeverage) break;
     maxUsd = cap;
   }
   return {
-    source: leg.tierSource,
+    source: 'venue' as const,
     maxUsd: Math.min(maxUsd, limit?.maxUsd ?? Infinity),
     // 保留完整分档供存量风险只读估算，超过 maxUsd 的存量仍可只减。
-    tiers: leg.tiers.map(t => ({
+    tiers: tiers.map(t => ({
       ...t, maxLeverage: Math.min(t.maxLeverage, leverage), imr: Math.max(t.imr, 1 / leverage),
     })),
   };

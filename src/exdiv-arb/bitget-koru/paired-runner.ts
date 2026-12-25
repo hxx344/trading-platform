@@ -94,7 +94,19 @@ export async function executePairs(run: Runtime) {
       run.checkContinue();
       run.account(leg, qty);
       const price = quote(leg, qty);
-      if (!leg.reduceOnly) run.project([scaleLeg(leg, qty)]);
+      if (!leg.reduceOnly) {
+        // 同标的串行。其他组已落盘而未核清的市价单，须在检查和临发两处一并占用本户额度。
+        const projected = [scaleLeg(leg, qty)];
+        for (const order of job.orders) {
+          if (order.accountId !== leg.accountId || order.symbol === leg.symbol || order.reduceOnly
+            || order.orderType !== 'market' || !['intent', 'working', 'partially_filled', 'uncertain'].includes(order.status)) continue;
+          const other = [...reserved.keys()].find(p => p.hedge.symbol === order.symbol && p.hedge.accountId === order.accountId);
+          if (!other) throw new Error('同户在途市价单缺少配对预算，禁止继续对冲');
+          const left = sub(order.qty, order.bookedFilledQty);
+          if (!isZero(left)) projected.push(scaleLeg(other.hedge, left));
+        }
+        run.project(projected);
+      }
       return price;
     };
     const price = check();

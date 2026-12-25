@@ -6,7 +6,22 @@
 import { ExchangeResponseError, readJsonResponse } from '../vendor/response.mjs';
 import { VARIATIONAL_STATS, VARIATIONAL_USER_AGENT } from '../vendor/variational-market.mjs';
 import { MAX_L2_SRC_LAG_MS } from './l2-arb.ts';
-import { VENUE_NAMES, parseEntropyMarkets, parseHyperliquidMarkets, parseRhMarkets, parseVarListings, type HyperliquidVenue, type MarketSpec, type RhMarket, type VarListing, type Venue } from './model.ts';
+import {
+  EXTENDED_VENUE_NAMES,
+  VENUE_NAMES,
+  parseEntropyMarkets,
+  parseHlMainMarkets,
+  parseHyperliquidMarkets,
+  parseParaMarkets,
+  parseRhMarkets,
+  parseVarListings,
+  type ExtendedHyperliquidVenue,
+  type HyperliquidDex,
+  type MarketSpec,
+  type RhMarket,
+  type VarListing,
+  type Venue,
+} from './model.ts';
 
 export const LIGHTER_ENDPOINTS: Record<Venue, { rest: string; stream: string }> = {
   rh: { rest: 'https://api.rh.lighter.xyz/api/v1', stream: 'wss://api.rh.lighter.xyz/stream?readonly=true' },
@@ -14,6 +29,14 @@ export const LIGHTER_ENDPOINTS: Record<Venue, { rest: string; stream: string }> 
 };
 export const ENTROPY_ENDPOINTS = { info: 'https://api.hyperliquid.xyz/info', stream: 'wss://api.hyperliquid.xyz/ws', dex: 'io' } as const;
 export const XYZ_ENDPOINTS = { info: 'https://api.hyperliquid.xyz/info', stream: 'wss://api.hyperliquid.xyz/ws', dex: 'xyz' } as const;
+export const PARA_ENDPOINTS = { info: 'https://api.hyperliquid.xyz/info', stream: 'wss://api.hyperliquid.xyz/ws', dex: 'para' } as const;
+export const HL_MAIN_ENDPOINTS = { info: 'https://api.hyperliquid.xyz/info', stream: 'wss://api.hyperliquid.xyz/ws', dex: '' } as const;
+export const HYPERLIQUID_ENDPOINTS: Record<ExtendedHyperliquidVenue, { info: string; stream: string; dex: HyperliquidDex }> = {
+  entropy: ENTROPY_ENDPOINTS,
+  xyz: XYZ_ENDPOINTS,
+  para: PARA_ENDPOINTS,
+  hl: HL_MAIN_ENDPOINTS,
+};
 export type FetchLike = (url: string, init: RequestInit) => Promise<Response>;
 
 export async function readJson(fetchImpl: FetchLike, url: string, signal: AbortSignal, limit: number, headers: Record<string, string>, body?: unknown): Promise<unknown> {
@@ -40,6 +63,24 @@ export async function fetchEntropyMarkets(fetchImpl: FetchLike, signal: AbortSig
 /** XYZ（Hyperliquid HIP-3 `xyz`）目录与每个市场的标记价、预言机价、每小时资金费（一次请求）。 */
 export async function fetchXyzMarkets(fetchImpl: FetchLike, signal: AbortSignal): Promise<MarketSpec[]> {
   return parseHyperliquidMarkets(await readJson(fetchImpl, XYZ_ENDPOINTS.info, signal, 4_000_000, {}, { type: 'metaAndAssetCtxs', dex: XYZ_ENDPOINTS.dex }), 'xyz');
+}
+/** Paragon（Hyperliquid HIP-3 `para`）目录与每个市场的标记价、预言机价、每小时资金费（一次请求）。 */
+export async function fetchParaMarkets(fetchImpl: FetchLike, signal: AbortSignal): Promise<MarketSpec<'para'>[]> {
+  return parseParaMarkets(await readJson(fetchImpl, PARA_ENDPOINTS.info, signal, 4_000_000, {}, { type: 'metaAndAssetCtxs', dex: PARA_ENDPOINTS.dex }));
+}
+/** Hyperliquid 主盘永续（`hl`）目录与每个市场的标记价、预言机价、每小时资金费（一次请求）。 */
+export async function fetchHlMainMarkets(fetchImpl: FetchLike, signal: AbortSignal): Promise<MarketSpec<'hl'>[]> {
+  return parseHlMainMarkets(await readJson(fetchImpl, HL_MAIN_ENDPOINTS.info, signal, 4_000_000, {}, { type: 'metaAndAssetCtxs' }));
+}
+/** 统一拉取任意 Hyperliquid 场所（`hl` 主盘、`entropy`=`io`、`xyz`、`para`）目录与市场状态。 */
+export async function fetchHyperliquidMarkets<V extends ExtendedHyperliquidVenue>(
+  fetchImpl: FetchLike,
+  signal: AbortSignal,
+  venue: V,
+): Promise<MarketSpec<V>[]> {
+  const endpoint = HYPERLIQUID_ENDPOINTS[venue];
+  const body = endpoint.dex ? { type: 'metaAndAssetCtxs', dex: endpoint.dex } : { type: 'metaAndAssetCtxs' };
+  return parseHyperliquidMarkets(await readJson(fetchImpl, endpoint.info, signal, 4_000_000, {}, body), venue);
 }
 
 // ---- 盘口快照 ----
@@ -1699,11 +1740,11 @@ export class HyperliquidStream implements LiveStream {
   private postId = 0;
   private readonly posts = new Map<number, BookConfirmation & { monoAt: number }>();
   private historyMs = HISTORY_MS;
-  private readonly options: { url?: string; venue?: HyperliquidVenue; hub?: HyperliquidHub; connect: Connect; now?: () => number; monoNow?: () => number; log?: (line: string) => void; onTop?: TopListener; onDepth?: DepthListener; onTrades?: TradeListener; fastDepth?: boolean };
-  constructor(options: { url?: string; venue?: HyperliquidVenue; hub?: HyperliquidHub; connect: Connect; now?: () => number; monoNow?: () => number; log?: (line: string) => void; onTop?: TopListener; onDepth?: DepthListener; onTrades?: TradeListener; fastDepth?: boolean }) {
+  private readonly options: { url?: string; venue?: ExtendedHyperliquidVenue; hub?: HyperliquidHub; connect: Connect; now?: () => number; monoNow?: () => number; log?: (line: string) => void; onTop?: TopListener; onDepth?: DepthListener; onTrades?: TradeListener; fastDepth?: boolean };
+  constructor(options: { url?: string; venue?: ExtendedHyperliquidVenue; hub?: HyperliquidHub; connect: Connect; now?: () => number; monoNow?: () => number; log?: (line: string) => void; onTop?: TopListener; onDepth?: DepthListener; onTrades?: TradeListener; fastDepth?: boolean }) {
     this.options = options;
     this.fastDepth = Boolean(options.fastDepth);
-    const wantedUrl = options.url ?? ENTROPY_ENDPOINTS.stream;
+    const wantedUrl = options.url ?? HYPERLIQUID_ENDPOINTS[options.venue ?? 'entropy'].stream;
     this.hub = options.hub && options.hub.url === wantedUrl
       ? options.hub
       : new HyperliquidHub({ url: options.url, connect: options.connect, now: options.now, monoNow: options.monoNow, log: options.log });
@@ -1717,7 +1758,7 @@ export class HyperliquidStream implements LiveStream {
     if (this.options.now && this.options.now !== Date.now) return this.options.now();
     return performance.now();
   }
-  get venueName(): string { return VENUE_NAMES[this.options.venue ?? 'entropy']; }
+  get venueName(): string { return EXTENDED_VENUE_NAMES[this.options.venue ?? 'entropy']; }
   get running(): boolean { return !this.closed && this.attached && this.hub.hasActiveTransport(); }
   get marketCount(): number { return this.coins.size; }
 
@@ -2220,4 +2261,23 @@ export class HyperliquidStream implements LiveStream {
     this.subscribed.clear(); this.posts.clear(); this.confirmations.clear(); this.books.clear(); this.liveTopSizes.clear(); this.topSources.clear(); this.lagSamples.length = 0; this.cachedMedianLag = null; this.medianLagDirty = false;
     if (reason) { this.state.lastError = reason; this.state.reconnects++; }
   }
+}
+
+export interface CreateHyperliquidStreamOptions {
+  url?: string;
+  venue: ExtendedHyperliquidVenue;
+  hub?: HyperliquidHub;
+  connect: Connect;
+  now?: () => number;
+  monoNow?: () => number;
+  log?: (line: string) => void;
+  onTop?: TopListener;
+  onDepth?: DepthListener;
+  onTrades?: TradeListener;
+  fastDepth?: boolean;
+}
+
+/** 构造支持 `hl`（主盘）、`entropy`（`io`）、`xyz` 或 `para`（`Paragon`）并共享同一 `HyperliquidHub` 物理连接的行情流。 */
+export function createHyperliquidStream(options: CreateHyperliquidStreamOptions): HyperliquidStream {
+  return new HyperliquidStream(options);
 }

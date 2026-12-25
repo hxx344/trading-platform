@@ -1,8 +1,9 @@
 // DEX 价差（docs/dexspread.md，原 Var/Lighter 价差 docs/varlighter.md）：两个场所两条腿的配对、交易时段和价差口径。
 // 只放纯数据规则，采集（feeds.ts）、基线（stats.ts）、策略（strategy.ts）与页面共用；不发请求、不读写文件。
 // A 腿、B 腿可以是任意两个不同的场所；基差 = A 中间价 ÷（乘数 × B 中间价）− 1。
+import { NYSE_EARLY_CLOSES, formatUtcYmd, isNyseTradingDay, parseNyYmd } from '../market/nyse-calendar.ts';
 
-/** 标的类别决定按哪套时段分组基线：美股与 ETF 按纽约时间的盘中、盘前盘后、夜盘、周末；贵金属分工作日与周末；其余不分。 */
+/** 标的类别决定按哪套时段分组基线：美股与 ETF 按纽约时间的盘中、盘前盘后、夜盘、周末（接入 NYSE 休市/半日市日历）；贵金属分工作日与周末；其余不分。 */
 export type AssetKind = 'equity' | 'etf' | 'crypto' | 'metal' | 'commodity' | 'private' | 'other';
 export const ASSET_KINDS: readonly AssetKind[] = ['equity', 'etf', 'crypto', 'metal', 'commodity', 'private', 'other'];
 export type Regime = 'rth' | 'ext' | 'overnight' | 'weekend' | 'weekday' | 'all';
@@ -21,11 +22,33 @@ export const VENUE_IDS: readonly VenueId[] = ['var', 'rh', 'lighter', 'entropy',
 export type LiveVenue = Exclude<VenueId, 'var'>;
 export const LIVE_VENUES: readonly LiveVenue[] = ['rh', 'lighter', 'entropy', 'xyz'];
 export type HyperliquidVenue = 'entropy' | 'xyz';
+/** 扩展 Hyperliquid 场所标识：覆盖主盘永续（`hl`）及三大活跃 HIP-3 Builder 盘（`entropy`=`io`、`xyz`=`xyz`、`para`=`para`），不破坏现有 `Record<VenueId, ...>` 穷举兼容性。 */
+export type ExtendedHyperliquidVenue = HyperliquidVenue | 'hl' | 'para';
+export type HyperliquidDex = '' | 'io' | 'xyz' | 'para';
+export type ExtendedVenueId = VenueId | 'hl' | 'para';
+export type ExtendedLiveVenue = LiveVenue | 'hl' | 'para';
+export const EXTENDED_HYPERLIQUID_VENUES: readonly ExtendedHyperliquidVenue[] = ['hl', 'entropy', 'xyz', 'para'];
+export const EXTENDED_VENUE_IDS: readonly ExtendedVenueId[] = ['var', 'rh', 'lighter', 'entropy', 'xyz', 'hl', 'para'];
 export const isHyperliquidVenue = (venue: VenueId): venue is HyperliquidVenue => venue === 'entropy' || venue === 'xyz';
-export const hyperliquidDexOf = (venue: HyperliquidVenue): 'io' | 'xyz' => venue === 'xyz' ? 'xyz' : 'io';
-export const hyperliquidCoinOf = (venue: HyperliquidVenue, symbol: string): string => `${hyperliquidDexOf(venue)}:${symbol}`;
+export const isExtendedHyperliquidVenue = (venue: string): venue is ExtendedHyperliquidVenue =>
+  venue === 'entropy' || venue === 'xyz' || venue === 'hl' || venue === 'para';
+export function hyperliquidDexOf(venue: HyperliquidVenue): 'io' | 'xyz';
+export function hyperliquidDexOf(venue: ExtendedHyperliquidVenue): HyperliquidDex;
+export function hyperliquidDexOf(venue: ExtendedHyperliquidVenue): HyperliquidDex {
+  if (venue === 'hl') return '';
+  if (venue === 'xyz') return 'xyz';
+  if (venue === 'para') return 'para';
+  return 'io';
+}
+export function hyperliquidCoinOf(venue: ExtendedHyperliquidVenue, symbol: string): string {
+  const dex = hyperliquidDexOf(venue);
+  if (!dex) return symbol;
+  return symbol.startsWith(`${dex}:`) ? symbol : `${dex}:${symbol}`;
+}
 export const VENUE_NAMES: Record<VenueId, string> = { var: 'Var', rh: 'Lighter RH', lighter: 'Lighter', entropy: 'Entropy', xyz: 'XYZ' };
 export const VENUE_SHORT: Record<VenueId, string> = { var: 'Var', rh: 'RH', lighter: '主网', entropy: 'Entropy', xyz: 'XYZ' };
+export const EXTENDED_VENUE_NAMES: Record<ExtendedVenueId, string> = { ...VENUE_NAMES, hl: 'Hyperliquid', para: 'Paragon' };
+export const EXTENDED_VENUE_SHORT: Record<ExtendedVenueId, string> = { ...VENUE_SHORT, hl: 'HL', para: 'PARA' };
 export const isLive = (venue: VenueId): venue is LiveVenue => venue !== 'var';
 /** 兼容旧接口：v0.87.0 以前只有 Var 对两个 Lighter 场所，`Venue` 指 Lighter 一侧。 */
 export type Venue = 'rh' | 'lighter';
@@ -106,19 +129,22 @@ export const KNOWN_KINDS: Readonly<Record<string, AssetKind>> = {
   AAPL: 'equity', AMZN: 'equity', GOOGL: 'equity', META: 'equity', MSFT: 'equity', NVDA: 'equity', TSLA: 'equity', ORCL: 'equity',
   BABA: 'equity', BE: 'equity', USAR: 'equity', COIN: 'equity', CRCL: 'equity', AMD: 'equity', INTC: 'equity', MU: 'equity',
   CRWV: 'equity', PLTR: 'equity', MCD: 'equity', UBER: 'equity', BMNR: 'equity', TSM: 'equity', ASTS: 'equity', IREN: 'equity',
-  SMCI: 'equity', SOFI: 'equity', AMC: 'equity', SNDK: 'equity', SKHY: 'equity',
+  SMCI: 'equity', SOFI: 'equity', AMC: 'equity', SNDK: 'equity', SKHY: 'equity', SKHX: 'equity', SKHYNIXUSD: 'equity',
+  SMSN: 'equity', SAMSUNGUSD: 'equity',
   ARM: 'equity', ASML: 'equity', AVGO: 'equity', DELL: 'equity', GME: 'equity', HOOD: 'equity', IBM: 'equity', MRVL: 'equity',
   MSTR: 'equity', NBIS: 'equity', NOW: 'equity', QCOM: 'equity', RKLB: 'equity', TTWO: 'equity', MRNA: 'equity',
-  QQQ: 'etf', SOXL: 'etf', IWM: 'etf', EWY: 'etf',
-  XAU: 'metal', XAG: 'metal', XPD: 'metal', XPT: 'metal',
+  QQQ: 'etf', SOXL: 'etf', IWM: 'etf', EWY: 'etf', SPY: 'etf', US500: 'etf', US100: 'etf', SP500: 'etf', XYZ100: 'etf',
+  XAU: 'metal', XAG: 'metal', XPD: 'metal', XPT: 'metal', GOLD: 'metal', SILVER: 'metal',
+  CL: 'commodity', WTI: 'commodity',
+  EUR: 'other', EURUSD: 'other', JPY: 'other', USDJPY: 'other',
 };
 /**
  * 待确认代码的类别（只用于时段分组，不代表已核对）：SPCX 在 Var 是 SPAC 与新股 ETF，在 Lighter RH 登记为 Pre-IPO；
  * TENCENT 是港股，美股时段不适用，按「其他」；其余是主网上的小市值代币与个股。不在这里也不在已核对表里的按「其他」。
  */
 export const REVIEW_KINDS: Readonly<Record<string, AssetKind>> = {
-  SPCX: 'private', ANT: 'private', CASHCAT: 'crypto', PONS: 'crypto', USELESS: 'crypto',
-  AAOI: 'equity', LITE: 'equity', CBRS: 'equity', STRC: 'equity', NATGAS: 'commodity',
+  SPCX: 'private', ANT: 'private', UNITREE: 'private', CASHCAT: 'crypto', PONS: 'crypto', USELESS: 'crypto',
+  AAOI: 'equity', LITE: 'equity', CBRS: 'equity', STRC: 'equity', NATGAS: 'commodity', BRENTOIL: 'commodity',
   '0G': 'crypto', '2Z': 'crypto', AERO: 'crypto', APEX: 'crypto', ASTER: 'crypto', AVNT: 'crypto', AXS: 'crypto', AZTEC: 'crypto',
   BERA: 'crypto', BIO: 'crypto', CAP: 'crypto', CC: 'crypto', CRO: 'crypto', DASH: 'crypto', EIGEN: 'crypto', ETHFI: 'crypto',
   FARTCOIN: 'crypto', FOLKS: 'crypto', GMX: 'crypto', GRASS: 'crypto', JTO: 'crypto', KAITO: 'crypto', LINEA: 'crypto', MEGA: 'crypto',
@@ -126,10 +152,11 @@ export const REVIEW_KINDS: Readonly<Record<string, AssetKind>> = {
   RAY: 'crypto', RIVER: 'crypto', S: 'crypto', SKY: 'crypto', SPX: 'crypto', STABLE: 'crypto', STBL: 'crypto', STRK: 'crypto',
   SYRUP: 'crypto', VIRTUAL: 'crypto', WLFI: 'crypto', ZK: 'crypto', ZORA: 'crypto', WEN: 'crypto',
   OAI: 'private', ANTH: 'private', ANTHROPIC: 'private', TCNT: 'other', XIAOMI: 'other', SKHX: 'equity', DRAM: 'equity', GPRO: 'equity', IONQ: 'equity',
-  SPY: 'etf', US500: 'etf', US100: 'etf', SP500: 'etf', XYZ100: 'etf',
-  SKHYNIXUSD: 'equity', SKHYNIX: 'equity',
+  SPY: 'etf', US500: 'etf', US100: 'etf', SP500: 'etf', XYZ100: 'etf', SOXS: 'etf', KORU: 'etf', NVDL: 'etf',
+  SKHYNIXUSD: 'equity', SKHYNIX: 'equity', SMSN: 'equity', SAMSUNGUSD: 'equity',
   CL: 'commodity', WTI: 'commodity',
   SILVER: 'metal', GOLD: 'metal',
+  EUR: 'other', EURUSD: 'other', JPY: 'other', USDJPY: 'other', '2Y': 'other', '10Y': 'other',
 };
 /**
  * Entropy 上按「每股」计价、已与别家股票合约逐个对过规格的代码（同 src/vendor/perpetual-additional-exchanges.mjs 的 ENTROPY_EQUITIES）。
@@ -137,11 +164,35 @@ export const REVIEW_KINDS: Readonly<Record<string, AssetKind>> = {
  */
 export const ENTROPY_SHARES: ReadonlySet<string> = new Set(['SNDK', 'NBIS', 'GPRO', 'IONQ']);
 /**
- * 自动配对的代码别名（docs/dexspread.md 第 10.4 节）：同一标的、同一计价单位，只是各场所代码不同。同组代码在自动配对里当作同代码，乘数 1；
- * 这样配出的配对一律「待确认」，按标记价相差超过 5% 时仍是「规格不同」。
- * ANTH（Entropy）与 ANTHROPIC（Lighter RH、主网）都按 10 亿股完全稀释估值报价（1 单位约 17.68 股）；Var 与 Lighter 的 ANT 是每股，不在这组。
+ * 经实盘核验一致的 HIP-3（`xyz`/`io`/`para`）↔ Lighter RWA 1:1 跨代码映射。
+ * 硬编码红线：`SP500` 仅配 `US500`，严禁误配 Lighter `SPX`（Meme 币 SPX6900）！
  */
-export const SYMBOL_ALIASES: readonly (readonly string[])[] = [['ANTHROPIC', 'ANTH']];
+export const VERIFIED_RWA_ALIASES: readonly (readonly [string, string])[] = [
+  ['GOLD', 'XAU'],
+  ['SILVER', 'XAG'],
+  ['CL', 'WTI'],
+  ['XYZ100', 'US100'],
+  ['SP500', 'US500'],
+  ['SKHX', 'SKHYNIXUSD'],
+  ['SMSN', 'SAMSUNGUSD'],
+  ['EUR', 'EURUSD'],
+  ['JPY', 'USDJPY'],
+];
+const VERIFIED_RWA_PAIR_SET = new Set(
+  VERIFIED_RWA_ALIASES.flatMap(([left, right]) => [`${left}|${right}`, `${right}|${left}`]),
+);
+export const isVerifiedRwaAlias = (aSymbol: string, bSymbol: string): boolean =>
+  VERIFIED_RWA_PAIR_SET.has(`${aSymbol}|${bSymbol}`);
+
+/**
+ * 自动配对的代码别名（docs/dexspread.md 第 10.4 节）：同一标的、同一计价单位，只是各场所代码不同。同组代码在自动配对里当作同代码，乘数 1；
+ * ANTH（Entropy `io:ANTH`）与 ANTHROPIC（Lighter RH、主网）都按 10 亿股完全稀释估值报价（1 单位约 17.68 股），初始为「待确认」；
+ * 已核验 RWA 1:1 别名组（`VERIFIED_RWA_ALIASES`）在价差 ≤ 5% 且不涉及未核验市值口径冲突时标为「已核对」。
+ */
+export const SYMBOL_ALIASES: readonly (readonly string[])[] = [
+  ['ANTHROPIC', 'ANTH'],
+  ...VERIFIED_RWA_ALIASES,
+];
 const ALIAS_GROUP = new Map(SYMBOL_ALIASES.flatMap((group, index) => group.map(symbol => [symbol, index] as const)));
 /** 两个代码在自动配对里算不算同一标的：相同，或在同一别名组。 */
 export const sameSymbol = (x: string, y: string): boolean => x === y || (ALIAS_GROUP.has(x) && ALIAS_GROUP.get(x) === ALIAS_GROUP.get(y));
@@ -150,6 +201,84 @@ const matchSymbols = (symbol: string): readonly string[] => {
   const index = ALIAS_GROUP.get(symbol);
   return index === undefined ? [symbol] : [symbol, ...SYMBOL_ALIASES[index].filter(item => item !== symbol)];
 };
+
+const SP500_INDEX_SYMBOLS: ReadonlySet<string> = new Set(['SP500', 'US500', 'SPY']);
+type ValuationQuoteKind = { company: 'anthropic' | 'openai'; unit: 'marketcap_1b' | 'per_share' };
+
+function normalizeLegVenueAndSymbol(leg: { venue: string; symbol: string; coin?: string }): { venue: string; symbol: string } {
+  const raw = (leg.coin && leg.coin.includes(':') ? leg.coin : leg.symbol).trim();
+  const colon = raw.indexOf(':');
+  if (colon > 0) {
+    const prefix = raw.slice(0, colon);
+    const bare = raw.slice(colon + 1);
+    const mappedVenue = prefix === 'io' ? 'entropy' : prefix;
+    return { venue: mappedVenue, symbol: bare };
+  }
+  return { venue: leg.venue === 'io' ? 'entropy' : leg.venue, symbol: raw };
+}
+
+function classifyPreIpoUnit(leg: { venue: string; symbol: string; coin?: string }): ValuationQuoteKind | null {
+  const { venue, symbol } = normalizeLegVenueAndSymbol(leg);
+  if (venue === 'entropy') {
+    if (symbol === 'ANTH') return { company: 'anthropic', unit: 'marketcap_1b' };
+    if (symbol === 'OAI') return { company: 'openai', unit: 'marketcap_1b' };
+    if (symbol === 'ANT') return { company: 'anthropic', unit: 'per_share' };
+    if (symbol === 'OPENAI') return { company: 'openai', unit: 'per_share' };
+    return null;
+  }
+  if ((venue === 'lighter' || venue === 'rh') && symbol === 'ANTHROPIC') {
+    return { company: 'anthropic', unit: 'marketcap_1b' };
+  }
+  if (venue === 'para') {
+    if (symbol === 'ANTH' || symbol === 'ANT') return { company: 'anthropic', unit: 'per_share' };
+    if (symbol === 'OPENAI' || symbol === 'OAI') return { company: 'openai', unit: 'per_share' };
+  }
+  if (venue === 'xyz' || venue === 'lighter' || venue === 'rh' || venue === 'var') {
+    if (symbol === 'ANT' || (venue === 'xyz' && symbol === 'ANTH')) return { company: 'anthropic', unit: 'per_share' };
+    if (symbol === 'OPENAI' || symbol === 'OAI') return { company: 'openai', unit: 'per_share' };
+  }
+  return null;
+}
+
+/**
+ * 标的口径与乘数硬编码护栏：
+ * 1. 严禁在任何乘数下将标普 500 指数（`SP500` / `US500` / `SPY`）误配 Meme 币 `SPX`（SPX6900）；
+ * 2. 严禁将十亿美元市值口径（`io:ANTH`、`io:OAI`、Lighter `ANTHROPIC`）与每股口径（`xyz:ANT`、`para:ANTH`、Lighter/Var `ANT`/`OPENAI`）按 `ratio=1` 裸配（须提供显式非 1 乘数或拒绝 1:1 成对）。
+ */
+export function pairUnitProblem(
+  a: { venue: string; symbol: string; coin?: string },
+  b: { venue: string; symbol: string; coin?: string },
+  ratio = 1,
+): string | null {
+  const left = normalizeLegVenueAndSymbol(a);
+  const right = normalizeLegVenueAndSymbol(b);
+  if (
+    (SP500_INDEX_SYMBOLS.has(left.symbol) && right.symbol === 'SPX')
+    || (left.symbol === 'SPX' && SP500_INDEX_SYMBOLS.has(right.symbol))
+  ) {
+    return '严禁将标普 500 指数（SP500/US500/SPY）误配 SPX（Meme 币 SPX6900）';
+  }
+  const unitA = classifyPreIpoUnit(a);
+  const unitB = classifyPreIpoUnit(b);
+  if (unitA && unitB) {
+    if (unitA.company !== unitB.company) {
+      return `不同标的（${left.symbol} 与 ${right.symbol}）禁止配对`;
+    }
+    if (unitA.unit !== unitB.unit && !(Number.isFinite(ratio) && ratio > 0 && Math.abs(ratio - 1) > 1e-9)) {
+      return `十亿美元市值口径与每股口径（${left.venue}:${left.symbol} ↔ ${right.venue}:${right.symbol}）禁止按 ratio=1 裸配，须指定显式非 1 乘数`;
+    }
+  }
+  return null;
+}
+
+export function assertCompatiblePairUnits(
+  a: { venue: string; symbol: string; coin?: string },
+  b: { venue: string; symbol: string; coin?: string },
+  ratio = 1,
+): void {
+  const problem = pairUnitProblem(a, b, ratio);
+  if (problem) throw new Error(problem);
+}
 /** 两边标记价（按乘数折算后）相差超过这个值（基点）就认定规格不同，不配对。 */
 export const IDENTITY_MAX_GAP_BPS = 500;
 export const kindOf = (symbol: string): AssetKind => KNOWN_KINDS[symbol] ?? REVIEW_KINDS[symbol] ?? 'other';
@@ -163,13 +292,18 @@ export interface RhMarket { symbol: string; marketId: number; mark: number | nul
  * 一个场所的一个市场：`id` 是行情流里的市场编号（Lighter 的 market_id、Entropy 目录里的序号；Var 为 0）；`coin` 是 Entropy 的完整代码（`io:AAPL`）。
  * 精度不知道时为 null（Var 没有公开精度）。`takerFeeBps` 取不到为 null。`fundingHourly` 是每小时资金费率（小数）。
  */
-export interface MarketSpec {
-  venue: VenueId; symbol: string; name: string; id: number; coin?: string;
+export interface MarketSpec<V extends ExtendedVenueId = VenueId> {
+  venue: V; symbol: string; name: string; id: number; coin?: string;
   mark: number | null; index: number | null; fundingHourly: number | null;
   sizeDecimals: number | null; priceDecimals: number | null; minBase: number; minQuote: number; takerFeeBps: number | null;
-  /** Entropy HIP-3 目录里的部署方系数与增长模式（供实盘返佣对账留档）。 */
+  /** Entropy / HIP-3 目录里的部署方系数与增长模式（供实盘返佣对账留档）。 */
   deployerFeeScale?: number | null; growthMode?: 'enabled' | 'disabled' | null;
+  /** Hyperliquid `meta.universe[i].onlyIsolated === true`（或 marginMode strictIsolated/noCross）仅逐仓标记。 */
+  onlyIsolated?: boolean;
+  /** Hyperliquid `meta.universe[i].maxLeverage` 合约最大杠杆（可选）。 */
+  maxLeverage?: number | null;
 }
+export type ExtendedMarketSpec = MarketSpec<ExtendedVenueId>;
 export interface LegInfo extends Leg { market: MarketSpec }
 /**
  * 一个配对：key 见 PAIR_KEY；symbol 是页面上的代码（同代码写一次，否则「A / B」）。custom 为手动配对（实盘准备页「配对管理」）。
@@ -261,16 +395,24 @@ export const lighterMarket = (venue: Venue, market: RhMarket): MarketSpec => ({
  * 下架的、抵押不是 USDC（collateralToken 0）的不收。
  * 手续费按 src/vendor/perpetual-additional-exchanges.mjs 同样的算法（API 基础档 4.5 基点 × 部署方系数 × 增长模式），字段缺失时为 null（不开仓）。
  */
-export function parseHyperliquidMarkets(input: unknown, venue: HyperliquidVenue = 'entropy'): MarketSpec[] {
-  const label = venue === 'xyz' ? 'XYZ' : 'Entropy';
+/**
+ * Hyperliquid 主盘永续（`hl`）及 HIP-3（`io` Entropy / `xyz` XYZ / `para` Paragon）目录与市场状态：
+ * `metaAndAssetCtxs` 返回 `[meta, ctxs]`；下架的、抵押不是 USDC（collateralToken 0；主盘兼容缺省）的不收。
+ * 手续费：HIP-3 按 `src/vendor/perpetual-additional-exchanges.mjs` 同样的算法（API 基础档 4.5 基点 × 部署方系数 × 增长模式），字段缺失时为 null；
+ * 主盘（`hl`）无 `deployerFeeScale`/`growthMode` 时按标准 API 基础档 4.5 基点计。同时保留 `onlyIsolated` 与 `maxLeverage`。
+ */
+export function parseHyperliquidMarkets(input: unknown, venue?: HyperliquidVenue): MarketSpec[];
+export function parseHyperliquidMarkets<V extends ExtendedHyperliquidVenue>(input: unknown, venue: V): MarketSpec<V>[];
+export function parseHyperliquidMarkets<V extends ExtendedHyperliquidVenue>(input: unknown, venue: V = 'entropy' as V): MarketSpec<V>[] {
+  const label = EXTENDED_VENUE_NAMES[venue];
   const dex = hyperliquidDexOf(venue);
   if (!Array.isArray(input) || input.length !== 2) throw new Error(`${label} 目录格式无效`);
   const meta = object(input[0]), contexts = input[1];
   if (!meta || !Array.isArray(meta.universe) || !Array.isArray(contexts)) throw new Error(`${label} 目录格式无效`);
-  if (meta.collateralToken !== 0) throw new Error(`${label} 抵押资产发生变化`);
-  const coinRe = new RegExp(`^${dex}:[A-Za-z0-9._-]{1,24}$`);
-  const prefixLen = dex.length + 1;
-  const result: MarketSpec[] = [];
+  if (meta.collateralToken !== 0 && !(dex === '' && meta.collateralToken === undefined)) throw new Error(`${label} 抵押资产发生变化`);
+  const coinRe = dex === '' ? /^[A-Za-z0-9._-]{1,24}$/ : new RegExp(`^${dex}:[A-Za-z0-9._-]{1,24}$`);
+  const prefixLen = dex === '' ? 0 : dex.length + 1;
+  const result: MarketSpec<V>[] = [];
   meta.universe.slice(0, 500).forEach((raw, index) => {
     const item = object(raw), context = object(contexts[index]);
     if (!item || item.isDelisted === true || typeof item.name !== 'string' || !coinRe.test(item.name)) return;
@@ -279,34 +421,45 @@ export function parseHyperliquidMarkets(input: unknown, venue: HyperliquidVenue 
     const scale = decimal(item.deployerFeeScale), growth = item.growthMode;
     const growthMode = growth === 'enabled' || growth === 'disabled' ? growth : null;
     const known = scale !== null && scale >= 0 && scale <= 3 && growthMode !== null;
-    const takerFeeBps = known ? 4.5 * (scale < 1 ? 1 + scale : 2 * scale) * (growthMode === 'enabled' ? 0.1 : 1) : null;
+    const takerFeeBps = known
+      ? 4.5 * (scale < 1 ? 1 + scale : 2 * scale) * (growthMode === 'enabled' ? 0.1 : 1)
+      : dex === '' && item.deployerFeeScale === undefined && item.growthMode === undefined
+        ? 4.5
+        : null;
     const funding = decimal(context?.funding);
+    const onlyIsolated = item.onlyIsolated === true || item.marginMode === 'strictIsolated' || item.marginMode === 'noCross';
+    const maxLeverage = Number.isSafeInteger(item.maxLeverage) && (item.maxLeverage as number) > 0 ? (item.maxLeverage as number) : null;
     result.push({
       venue, symbol: item.name.slice(prefixLen), name: '', id: index, coin: item.name, mark: positive(context?.markPx), index: positive(context?.oraclePx),
       fundingHourly: funding !== null && Math.abs(funding) < 1 ? funding : null,
       // Hyperliquid 永续价格最多 5 位有效数字、小数位不超过 6 − szDecimals。
       sizeDecimals: sizeDecimals as number, priceDecimals: Math.max(0, 6 - (sizeDecimals as number)), minBase: 0, minQuote: 10, takerFeeBps,
-      deployerFeeScale: scale, growthMode,
+      deployerFeeScale: scale, growthMode, onlyIsolated, maxLeverage,
     });
   });
   return result;
 }
 
 export const parseEntropyMarkets = (input: unknown): MarketSpec[] => parseHyperliquidMarkets(input, 'entropy');
+export const parseParaMarkets = (input: unknown): MarketSpec<'para'>[] => parseHyperliquidMarkets(input, 'para');
+export const parseHlMainMarkets = (input: unknown): MarketSpec<'hl'>[] => parseHyperliquidMarkets(input, 'hl');
 
 /** 两腿标记价（B 按乘数折算）的差距，基点；任一边没有标记价为 null。 */
-export function gapOf(a: MarketSpec, b: MarketSpec, ratio: number): number | null {
+export function gapOf(a: MarketSpec<ExtendedVenueId>, b: MarketSpec<ExtendedVenueId>, ratio: number): number | null {
   return a.mark && b.mark ? (a.mark / (ratio * b.mark) - 1) * 10_000 : null;
 }
-/** 自动配对的规格身份：价差超过 5% 规格不同；已核对表里的、且 Entropy 一侧是每股合约（不含尚未逐一核对的 XYZ）为已核对；其余待确认。 */
-export function autoIdentity(symbol: string, a: MarketSpec, b: MarketSpec, gapBps: number | null): Identity {
+/** 自动配对的规格身份：口径冲突或价差超过 5% 规格不同；已核对表里的、且 Entropy 一侧是每股合约（不含尚未逐一核对的 XYZ）为已核对；其余待确认。 */
+export function autoIdentity(symbol: string, a: MarketSpec<ExtendedVenueId>, b: MarketSpec<ExtendedVenueId>, gapBps: number | null): Identity {
+  if (pairUnitProblem({ venue: a.venue, symbol: a.symbol, coin: a.coin }, { venue: b.venue, symbol: b.symbol, coin: b.coin }, 1) !== null) {
+    return 'mismatch';
+  }
   if (gapBps !== null && Math.abs(gapBps) > IDENTITY_MAX_GAP_BPS) return 'mismatch';
-  if (a.venue === 'xyz' || b.venue === 'xyz') return 'review';
+  if (a.venue === 'xyz' || b.venue === 'xyz' || a.venue === 'para' || b.venue === 'para') return 'review';
   const entropy = a.venue === 'entropy' || b.venue === 'entropy';
   return KNOWN_KINDS[symbol] && (!entropy || ENTROPY_SHARES.has(symbol)) ? 'verified' : 'review';
 }
 const comboRank = (key: string): number => { const parsed = parsePairKey(key); return parsed ? VENUE_IDS.indexOf(parsed.a.venue) * 10 + VENUE_IDS.indexOf(parsed.b.venue) : 99; };
-/** 一个组合的自动配对：两个场所里代码相同（或在同一别名组，见 SYMBOL_ALIASES）的市场。 */
+/** 一个组合的自动配对：两个场所里代码相同（或在同一别名组，见 SYMBOL_ALIASES）的市场；口径冲突（如 io:ANTH/OAI 对每股合约、SP500 对 SPX）拒绝自动 1:1 成对。 */
 export function comboPairs(combo: Combo, aMarkets: readonly MarketSpec[], bMarkets: readonly MarketSpec[]): PairInfo[] {
   const bySymbol = new Map(bMarkets.map(market => [market.symbol, market]));
   const pairs: PairInfo[] = [];
@@ -316,14 +469,88 @@ export function comboPairs(combo: Combo, aMarkets: readonly MarketSpec[], bMarke
     for (const symbol of matchSymbols(a.symbol)) {
       const b = bySymbol.get(symbol);
       if (!b) continue;
+      if (pairUnitProblem({ venue: aVenue, symbol: a.symbol, coin: a.coin }, { venue: bVenue, symbol: b.symbol, coin: b.coin }, 1) !== null) {
+        continue;
+      }
       const gapBps = gapOf(a, b, 1), key = pairKey({ venue: aVenue, symbol: a.symbol }, { venue: bVenue, symbol: b.symbol });
       const alias = a.symbol !== b.symbol;
-      // 别名配对不进已核对表：价差超 5% 规格不同，否则待确认。
-      const identity: Identity = !alias ? autoIdentity(a.symbol, a, b, gapBps) : gapBps !== null && Math.abs(gapBps) > IDENTITY_MAX_GAP_BPS ? 'mismatch' : 'review';
+      const verifiedAlias = alias && isVerifiedRwaAlias(a.symbol, b.symbol) && aVenue !== 'entropy' && bVenue !== 'entropy';
+      const identity: Identity = !alias
+        ? autoIdentity(a.symbol, a, b, gapBps)
+        : gapBps !== null && Math.abs(gapBps) > IDENTITY_MAX_GAP_BPS
+          ? 'mismatch'
+          : verifiedAlias
+            ? 'verified'
+            : 'review';
       const kind = kindOf(a.symbol) !== 'other' ? kindOf(a.symbol) : kindOf(b.symbol);
       pairs.push({
         key, a: { venue: aVenue, symbol: a.symbol, market: a }, b: { venue: bVenue, symbol: b.symbol, market: b },
         ratio: 1, symbol: alias ? pairTitle(key) : a.symbol, name: a.name || b.name, kind, identity, gapBps, custom: false, note: '',
+      });
+    }
+  }
+  return pairs;
+}
+
+export interface ExtendedPairInfo<A extends ExtendedVenueId = ExtendedVenueId, B extends ExtendedVenueId = ExtendedVenueId> {
+  key: string;
+  a: { venue: A; symbol: string; market: MarketSpec<A> };
+  b: { venue: B; symbol: string; market: MarketSpec<B> };
+  ratio: number;
+  symbol: string;
+  name: string;
+  kind: AssetKind;
+  identity: Identity;
+  gapBps: number | null;
+}
+
+/** 扩展场所（含 `hl` 主盘与 `para` Paragon）的 1:1 自动配对构建器，支持 `xyz:UNITREE<->para:UNITREE`、`para:ANTH<->xyz:ANT` 并拦截 `io:ANTH/OAI` 市值口径冲突。 */
+export function extendedComboPairs<A extends ExtendedVenueId, B extends ExtendedVenueId>(
+  aVenue: A,
+  bVenue: B,
+  aMarkets: readonly MarketSpec<A>[],
+  bMarkets: readonly MarketSpec<B>[],
+): ExtendedPairInfo<A, B>[] {
+  if ((aVenue as string) === (bVenue as string)) return [];
+  const bySymbol = new Map(bMarkets.map(market => [market.symbol, market]));
+  const pairs: ExtendedPairInfo<A, B>[] = [];
+  const candidateSymbolsFor = (sym: string): readonly string[] => {
+    const base = matchSymbols(sym);
+    // para:ANTH 与 xyz/lighter/var 的 ANT 均为每股口径，允许跨 Builder 候选匹配；市值口径的 entropy:ANTH 会被下方 pairUnitProblem 精确拦截。
+    if ((aVenue === 'para' && sym === 'ANTH') && !base.includes('ANT')) return [...base, 'ANT'];
+    if ((bVenue === 'para' && sym === 'ANT') && !base.includes('ANTH')) return [...base, 'ANTH'];
+    return base;
+  };
+  for (const a of aMarkets) {
+    if (!LEG_SYMBOL.test(a.symbol)) continue;
+    for (const symbol of candidateSymbolsFor(a.symbol)) {
+      const b = bySymbol.get(symbol);
+      if (!b) continue;
+      if (pairUnitProblem({ venue: aVenue, symbol: a.symbol, coin: a.coin }, { venue: bVenue, symbol: b.symbol, coin: b.coin }, 1) !== null) {
+        continue;
+      }
+      const gapBps = gapOf(a, b, 1);
+      const key = `${aVenue}:${a.symbol}|${bVenue}:${b.symbol}`;
+      const alias = a.symbol !== b.symbol;
+      const verifiedAlias = alias && isVerifiedRwaAlias(a.symbol, b.symbol) && aVenue !== 'entropy' && bVenue !== 'entropy';
+      const identity: Identity = gapBps !== null && Math.abs(gapBps) > IDENTITY_MAX_GAP_BPS
+        ? 'mismatch'
+        : !alias
+          ? autoIdentity(a.symbol, a, b, gapBps)
+          : verifiedAlias
+            ? 'verified'
+            : 'review';
+      const kind = kindOf(a.symbol) !== 'other' ? kindOf(a.symbol) : kindOf(b.symbol);
+      pairs.push({
+        key,
+        a: { venue: aVenue, symbol: a.symbol, market: a },
+        b: { venue: bVenue, symbol: b.symbol, market: b },
+        ratio: 1,
+        symbol: alias ? `${a.symbol} / ${b.symbol}` : a.symbol,
+        name: a.name || b.name,
+        kind,
+        identity,
+        gapBps,
       });
     }
   }
@@ -335,42 +562,98 @@ export function pairMarkets(listings: readonly VarListing[], markets: readonly R
 }
 /** 手动配对的定义（存在参数里）：两腿、乘数、类别与备注。 */
 export interface CustomPair { a: Leg; b: Leg; ratio: number; kind: AssetKind; note: string }
-/** 手动配对：两腿都要在各自场所的目录里；按乘数折算后标记价差超过 5% 为规格不同，否则待确认（须人工确认才能启用）。 */
+/** 手动配对：两腿都要在各自场所的目录里；口径冲突（如 SP500↔SPX 或市值口径 ratio=1 裸配）或按乘数折算后标记价差超过 5% 为规格不同，否则待确认（须人工确认才能启用）。 */
 export function customPairInfo(custom: CustomPair, a: MarketSpec, b: MarketSpec): PairInfo {
+  const unitProblem = pairUnitProblem(
+    { venue: custom.a.venue, symbol: custom.a.symbol, coin: a.coin },
+    { venue: custom.b.venue, symbol: custom.b.symbol, coin: b.coin },
+    custom.ratio,
+  );
   const gapBps = gapOf(a, b, custom.ratio);
-  const identity: Identity = gapBps !== null && Math.abs(gapBps) > IDENTITY_MAX_GAP_BPS ? 'mismatch' : 'review';
+  const identity: Identity = unitProblem !== null || (gapBps !== null && Math.abs(gapBps) > IDENTITY_MAX_GAP_BPS) ? 'mismatch' : 'review';
   const key = pairKey(custom.a, custom.b, custom.ratio);
   return { key, a: { ...custom.a, market: a }, b: { ...custom.b, market: b }, ratio: custom.ratio, symbol: pairTitle(key), name: a.name || b.name, kind: custom.kind, identity, gapBps, custom: true, note: custom.note };
 }
 /** 按页面代码、再按组合（Var 对 RH 在前）排序。 */
 export const sortPairs = (pairs: PairInfo[]): PairInfo[] => pairs.sort((x, y) => x.symbol < y.symbol ? -1 : x.symbol > y.symbol ? 1 : comboRank(x.key) - comboRank(y.key) || (x.key < y.key ? -1 : x.key > y.key ? 1 : 0));
 
-// ---- 时段 ----
-const NEW_YORK = new Intl.DateTimeFormat('en-US', { timeZone: 'America/New_York', weekday: 'short', hour: '2-digit', minute: '2-digit', hourCycle: 'h23' });
+// ---- 时段与休市逐仓杠杆护栏 ----
+const NEW_YORK = new Intl.DateTimeFormat('en-US', {
+  timeZone: 'America/New_York',
+  year: 'numeric',
+  month: '2-digit',
+  day: '2-digit',
+  weekday: 'short',
+  hour: '2-digit',
+  minute: '2-digit',
+  hourCycle: 'h23',
+});
 const WEEKDAYS: Record<string, number> = { Sun: 0, Mon: 1, Tue: 2, Wed: 3, Thu: 4, Fri: 5, Sat: 6 };
-let cachedMinute = -1, cachedClock: { day: number; minutes: number } = { day: 0, minutes: 0 };
-/** 纽约当地的星期与当天分钟数（按分钟缓存一次格式化）。 */
-export function newYorkClock(time: number): { day: number; minutes: number } {
+interface NyClockSnapshot {
+  day: number;
+  minutes: number;
+  ymd: string;
+  tradingToday: boolean;
+  tradingTomorrow: boolean;
+  earlyCloseHour: number | undefined;
+}
+let cachedMinute = -1;
+let cachedClock: NyClockSnapshot = { day: 0, minutes: 0, ymd: '1970-01-01', tradingToday: false, tradingTomorrow: false, earlyCloseHour: undefined };
+/** 纽约当地的日期、星期、分钟数及 NYSE 交易日/提前收盘状态（按分钟缓存一次格式化）。 */
+export function newYorkClock(time: number): { day: number; minutes: number; ymd: string } {
+  return nyClockSnapshot(time);
+}
+function nyClockSnapshot(time: number): NyClockSnapshot {
   const minute = Math.floor(time / 60_000);
   if (minute === cachedMinute) return cachedClock;
   const parts = NEW_YORK.formatToParts(new Date(minute * 60_000));
   const get = (type: string) => parts.find(part => part.type === type)?.value ?? '';
+  const ymd = `${get('year')}-${get('month')}-${get('day')}`;
+  const { year, month, day: dom } = parseNyYmd(ymd);
+  const nextYmd = formatUtcYmd(Date.UTC(year, month - 1, dom + 1));
+  const tradingToday = isNyseTradingDay(ymd);
+  const tradingTomorrow = isNyseTradingDay(nextYmd);
+  const earlyCloseHour = tradingToday ? NYSE_EARLY_CLOSES.get(ymd) : undefined;
   cachedMinute = minute;
-  cachedClock = { day: WEEKDAYS[get('weekday')] ?? 0, minutes: Number(get('hour')) * 60 + Number(get('minute')) };
+  cachedClock = {
+    day: WEEKDAYS[get('weekday')] ?? 0,
+    minutes: Number(get('hour')) * 60 + Number(get('minute')),
+    ymd,
+    tradingToday,
+    tradingTomorrow,
+    earlyCloseHour,
+  };
   return cachedClock;
 }
 
 /**
- * 样本所属时段。美股与 ETF：周一至周五 9:30–16:00 盘中，4:00–9:30 与 16:00–20:00 盘前盘后，其余工作日时间夜盘，
- * 周五 20:00 至周日 20:00 周末；未上市与其他同美股（多数跟美股流动性走）。贵金属与大宗商品：周五 17:00 至周日 18:00 为周末。
- * 交易所假日不单列（已知限制，见文档第 9 节）。
+ * 样本所属时段。
+ * - 美股与 ETF（`equity` / `etf`）：接入 `nyse-calendar.ts`，将美股法定节假日（圣诞、感恩节、独立日等全休市日）与半日市提前收盘后（13:00 ET 至夜盘开启前）
+ *   准确归入休市态 `'weekend'`；正常交易日 9:30–16:00（半日市 9:30–13:00）为 `'rth'`，4:00–9:30 与正常交易日 16:00–20:00 为 `'ext'`，
+ *   下一自然日为 NYSE 交易日时的 20:00 至次日 4:00 为 `'overnight'`。
+ * - 未上市与其他：沿用周一至周五常规美股时间表。
+ * - 贵金属与大宗商品：周五 17:00 至周日 18:00 为周末。
  */
 export function regimeOf(kind: AssetKind, time: number): Regime {
   if (kind === 'crypto') return 'all';
-  const { day, minutes } = newYorkClock(time);
+  const clock = nyClockSnapshot(time);
+  const { day, minutes } = clock;
   if (kind === 'metal' || kind === 'commodity') {
     const weekend = day === 6 || (day === 5 && minutes >= 17 * 60) || (day === 0 && minutes < 18 * 60);
     return weekend ? 'weekend' : 'weekday';
+  }
+  if (kind === 'equity' || kind === 'etf') {
+    if (!clock.tradingToday) {
+      return minutes >= 20 * 60 && clock.tradingTomorrow ? 'overnight' : 'weekend';
+    }
+    if (minutes >= 20 * 60) {
+      return clock.tradingTomorrow ? 'overnight' : 'weekend';
+    }
+    const closeMinutes = (clock.earlyCloseHour ?? 16) * 60;
+    if (minutes >= 9 * 60 + 30 && minutes < closeMinutes) return 'rth';
+    if (clock.earlyCloseHour !== undefined && minutes >= closeMinutes) return 'weekend';
+    if ((minutes >= 4 * 60 && minutes < 9 * 60 + 30) || (minutes >= 16 * 60 && minutes < 20 * 60)) return 'ext';
+    return 'overnight';
   }
   if (day === 6 || (day === 5 && minutes >= 20 * 60) || (day === 0 && minutes < 20 * 60)) return 'weekend';
   if (day === 0) return 'overnight';
@@ -382,6 +665,117 @@ export function regimesOf(kind: AssetKind): Regime[] {
   if (kind === 'crypto') return ['all'];
   if (kind === 'metal' || kind === 'commodity') return ['weekday', 'weekend'];
   return ['rth', 'ext', 'overnight', 'weekend'];
+}
+
+/** 休市/隔夜 `onlyIsolated: true` 逐仓合约的默认有效杠杆上限（预留 >= 30% 周一跳空安全垫；推荐配置区间 2.5x–3.0x）。 */
+export const DEFAULT_OFF_HOURS_ISOLATED_MAX_LEVERAGE = 3.0;
+export const OFF_HOURS_ISOLATED_REGIMES: readonly Regime[] = ['weekend', 'overnight'];
+export const isOffHoursIsolatedRegime = (regime: Regime): boolean =>
+  regime === 'weekend' || regime === 'overnight';
+
+export interface IsolatedLeverageCheckInput {
+  onlyIsolated: boolean | undefined;
+  /** 已知时段；未传时按 `kind`（默认 `'equity'`）+ `ts` 自动调用 `regimeOf` 计算。 */
+  regime?: Regime;
+  kind?: AssetKind;
+  ts?: number;
+  /** 仓位或委托逐仓杠杆倍数；若同时提供 `notionalUsd` 与 `isolatedMarginUsd`，优先按 `notionalUsd / isolatedMarginUsd` 核算真实有效逐仓杠杆。 */
+  leverage?: number | null;
+  notionalUsd?: number | null;
+  isolatedMarginUsd?: number | null;
+  /** 休市/隔夜最大允许有效逐仓杠杆（默认 3.0x，可配置如 2.5x）。 */
+  maxOffHoursLeverage?: number;
+  /** L084：只减仓（reduceOnly）平仓/减险单豁免开仓杠杆上限门禁。 */
+  reduceOnly?: boolean;
+}
+
+export interface IsolatedLeverageCheckResult {
+  allowed: boolean;
+  enforced: boolean;
+  regime: Regime;
+  effectiveLeverage: number | null;
+  maxAllowedLeverage: number | null;
+  reason: string | null;
+}
+
+/** 校验休市/隔夜（`weekend` / `overnight`）下 `onlyIsolated === true` 合约的有效逐仓杠杆上限（防周一美股开盘跳空强平）。 */
+export function checkOffHoursIsolatedLeverage(input: IsolatedLeverageCheckInput): IsolatedLeverageCheckResult {
+  const regime = input.regime ?? regimeOf(input.kind ?? 'equity', input.ts ?? Date.now());
+  const cap = input.maxOffHoursLeverage ?? DEFAULT_OFF_HOURS_ISOLATED_MAX_LEVERAGE;
+  if (!(Number.isFinite(cap) && cap > 0)) {
+    return {
+      allowed: false,
+      enforced: true,
+      regime,
+      effectiveLeverage: null,
+      maxAllowedLeverage: null,
+      reason: '休市逐仓杠杆上限配置无效',
+    };
+  }
+  const hasNotional = input.notionalUsd !== undefined && input.notionalUsd !== null;
+  const hasMargin = input.isolatedMarginUsd !== undefined && input.isolatedMarginUsd !== null;
+  let effectiveLeverage: number | null = null;
+  if (hasNotional && hasMargin) {
+    const notional = Number(input.notionalUsd);
+    const margin = Number(input.isolatedMarginUsd);
+    if (Number.isFinite(notional) && notional >= 0 && Number.isFinite(margin) && margin > 0) {
+      effectiveLeverage = notional / margin;
+    } else if (Number.isFinite(notional) && notional > 0 && Number.isFinite(margin) && margin <= 0) {
+      effectiveLeverage = Number.POSITIVE_INFINITY;
+    }
+  } else if (input.leverage !== undefined && input.leverage !== null) {
+    const lev = Number(input.leverage);
+    if (Number.isFinite(lev) && lev > 0) effectiveLeverage = lev;
+  }
+
+  if (input.reduceOnly === true) {
+    return {
+      allowed: true,
+      enforced: false,
+      regime,
+      effectiveLeverage,
+      maxAllowedLeverage: input.onlyIsolated === true && isOffHoursIsolatedRegime(regime) ? cap : null,
+      reason: null,
+    };
+  }
+  if (input.onlyIsolated !== true || !isOffHoursIsolatedRegime(regime)) {
+    return {
+      allowed: true,
+      enforced: false,
+      regime,
+      effectiveLeverage,
+      maxAllowedLeverage: null,
+      reason: null,
+    };
+  }
+  if (effectiveLeverage === null || !Number.isFinite(effectiveLeverage) || effectiveLeverage <= 0) {
+    return {
+      allowed: false,
+      enforced: true,
+      regime,
+      effectiveLeverage: null,
+      maxAllowedLeverage: cap,
+      reason: `休市/隔夜时段（${REGIME_NAMES[regime]}）onlyIsolated 合约缺少有效逐仓杠杆读数，已 fail-closed 拦截开仓`,
+    };
+  }
+  if (effectiveLeverage > cap + 1e-9) {
+    return {
+      allowed: false,
+      enforced: true,
+      regime,
+      effectiveLeverage,
+      maxAllowedLeverage: cap,
+      reason: `休市/隔夜时段（${REGIME_NAMES[regime]}）onlyIsolated 合约有效逐仓杠杆 ${effectiveLeverage.toFixed(2)}x 超过上限 ${cap.toFixed(2)}x`,
+    };
+  }
+  return {
+    allowed: true,
+    enforced: true,
+    regime,
+    effectiveLeverage,
+    maxAllowedLeverage: cap,
+    reason: null,
+  };
 }
 
 // ---- 样本与价差 ----

@@ -40,6 +40,105 @@ export interface DepthWalkResult {
   readonly levelsUsed: number;
 }
 
+export interface L2PostSettlementUnwindContext {
+  /** 当前持有的顺/逆资费仓位方向：a_rich = 空 A 多 B；a_cheap = 多 A 空 B。 */
+  readonly heldDirection: Direction;
+  readonly aFundingHourly?: number | null;
+  readonly bFundingHourly?: number | null;
+  /** 触发平仓原因：stop / stop_loss / margin_guardian / adl / manual / single_leg 按 L084 100% 豁免。 */
+  readonly closeReason?: string | null;
+  readonly stopLossHit?: boolean;
+  readonly guardianTriggered?: boolean;
+  readonly adlTriggered?: boolean;
+  /** 整点后防踩踏冻结时长（毫秒，默认 240_000 = [00m00s, 04m00s] UTC）。 */
+  readonly freezeWindowMs?: number;
+}
+
+export interface L2PostSettlementUnwindGuard {
+  readonly blocked: boolean;
+  readonly exemptedL084: boolean;
+  readonly inWindow: boolean;
+  readonly carryBpsPerHour: number;
+  readonly recommendPassiveAlo: boolean;
+  readonly reason: string | null;
+}
+
+export const L2_POST_SETTLEMENT_FREEZE_MS = 4 * 60_000;
+
+const L2_L084_EXEMPT_REASONS = new Set([
+  'stop',
+  'stop_loss',
+  'margin_guardian',
+  'adl',
+  'adl_sync',
+  'manual',
+  'single_leg',
+]);
+
+/**
+ * 整点结算后 `[00m00s, 04m00s]` UTC 顺资费持仓主动 Taker 平仓（revert / rolling_unwind / cross_zero_flip）防踩踏守卫：
+ * - 顺资费持仓（`carryBpsPerHour > 0`）刚在 `:00:00 UTC` 收取正资金费后，在 `[00m..04m]` 窗口内冻结主动 Taker 追平，建议改挂被动 `Alo` 减仓；
+ * - L084 铁律：`stop`、`stop_loss`（`stopLossBps`）、`MarginGuardian`、`ADL` 同步只减与人工平仓 100% 无条件豁免！
+ */
+export function evaluatePostSettlementUnwindGuard(input: {
+  readonly now: number | undefined;
+  readonly heldDirection: Direction;
+  readonly aFundingHourly?: number | null;
+  readonly bFundingHourly?: number | null;
+  readonly closeReason?: string | null;
+  readonly stopLossHit?: boolean;
+  readonly guardianTriggered?: boolean;
+  readonly adlTriggered?: boolean;
+  readonly freezeWindowMs?: number;
+}): L2PostSettlementUnwindGuard {
+  const freezeMs = typeof input.freezeWindowMs === 'number' && Number.isFinite(input.freezeWindowMs) && input.freezeWindowMs >= 0
+    ? input.freezeWindowMs
+    : L2_POST_SETTLEMENT_FREEZE_MS;
+  const hasNow = typeof input.now === 'number' && Number.isFinite(input.now);
+  const msInHour = hasNow ? ((input.now! % 3_600_000) + 3_600_000) % 3_600_000 : 1_800_000;
+  const inWindow = hasNow && freezeMs > 0 && msInHour <= freezeMs;
+
+  const aBps = typeof input.aFundingHourly === 'number' && Number.isFinite(input.aFundingHourly) ? input.aFundingHourly * 10_000 : 0;
+  const bBps = typeof input.bFundingHourly === 'number' && Number.isFinite(input.bFundingHourly) ? input.bFundingHourly * 10_000 : 0;
+  // a_rich = 卖 A 买 B -> 空 A 收 +aBps，多 B 付 +bBps；a_cheap = 买 A 卖 B -> 空 B 收 +bBps，多 A 付 +aBps。
+  const carryBpsPerHour = input.heldDirection === 'a_rich' ? aBps - bBps : bBps - aBps;
+
+  const exempted = Boolean(
+    input.stopLossHit
+    || input.guardianTriggered
+    || input.adlTriggered
+    || (input.closeReason && L2_L084_EXEMPT_REASONS.has(input.closeReason)),
+  );
+  if (exempted) {
+    return {
+      blocked: false,
+      exemptedL084: true,
+      inWindow,
+      carryBpsPerHour,
+      recommendPassiveAlo: false,
+      reason: null,
+    };
+  }
+  if (inWindow && carryBpsPerHour > 1e-9) {
+    return {
+      blocked: true,
+      exemptedL084: false,
+      inWindow: true,
+      carryBpsPerHour,
+      recommendPassiveAlo: true,
+      reason: `整点结算后 [00m..04m] UTC 顺资费持仓（+${carryBpsPerHour.toFixed(2)} bps/h）冻结主动 Taker 平仓（建议改被动 Alo 减仓）`,
+    };
+  }
+  return {
+    blocked: false,
+    exemptedL084: false,
+    inWindow,
+    carryBpsPerHour,
+    recommendPassiveAlo: false,
+    reason: null,
+  };
+}
+
 export interface L2BandPlanInput {
   readonly pair: L2PairSpec;
   readonly direction: Direction;
@@ -58,6 +157,8 @@ export interface L2BandPlanInput {
   readonly maxBookAgeMs?: number;
   /** 仅用于纯 reduceOnly 平清存量粉尘残仓：跳过 minOrderUsd/minBase/minQuote 拦截，仍强制校验盘口新鲜与穿档门槛。 */
   readonly allowDustBelowMin?: boolean;
+  /** 可选平仓上下文：传入时自动执行整点后 [00m..04m] UTC 顺资费防踩踏冻结与 L084 紧急减险豁免校验。 */
+  readonly unwindContext?: L2PostSettlementUnwindContext;
 }
 
 export interface L2BandPlan {
@@ -84,7 +185,7 @@ export interface L2BandPlan {
 
 export type L2BandPlanResult =
   | { readonly ok: true; readonly plan: L2BandPlan }
-  | { readonly ok: false; readonly reason: string };
+  | { readonly ok: false; readonly reason: string; readonly postSettlementFrozen?: boolean; readonly recommendPassiveAlo?: boolean };
 
 const QTY_EPS = 1e-12;
 const CLOCK_SKEW_MS = 5_000;
@@ -240,7 +341,28 @@ export function quantizeBoundedPairQty(
  * 返回经 takeFraction 缩放、名义 headroom 截断、双腿步长取整及 minBase/minQuote 校验后的完整下单方案。
  */
 export function planL2BandArb(input: L2BandPlanInput): L2BandPlanResult {
-  const { pair, direction, aBook, bBook, aFeeBps, bFeeBps, midlineBps, bandBps, invAddBps, takeFraction, minOrderUsd, maxOrderUsd, headroomUsd, now, maxBookAgeMs, allowDustBelowMin = false } = input;
+  const { pair, direction, aBook, bBook, aFeeBps, bFeeBps, midlineBps, bandBps, invAddBps, takeFraction, minOrderUsd, maxOrderUsd, headroomUsd, now, maxBookAgeMs, allowDustBelowMin = false, unwindContext } = input;
+  if (unwindContext) {
+    const unwindGuard = evaluatePostSettlementUnwindGuard({
+      now,
+      heldDirection: unwindContext.heldDirection,
+      aFundingHourly: unwindContext.aFundingHourly,
+      bFundingHourly: unwindContext.bFundingHourly,
+      closeReason: unwindContext.closeReason,
+      stopLossHit: unwindContext.stopLossHit,
+      guardianTriggered: unwindContext.guardianTriggered,
+      adlTriggered: unwindContext.adlTriggered,
+      freezeWindowMs: unwindContext.freezeWindowMs,
+    });
+    if (unwindGuard.blocked) {
+      return {
+        ok: false,
+        reason: unwindGuard.reason ?? '整点结算后 [00m..04m] UTC 顺资费持仓冻结主动 Taker 平仓',
+        postSettlementFrozen: true,
+        recommendPassiveAlo: unwindGuard.recommendPassiveAlo,
+      };
+    }
+  }
   const k = pair.ratio;
   if (!(k > 0) || !Number.isFinite(k)) return { ok: false, reason: '配对乘数无效' };
   if (!aBook || !bBook || !aBook.bids.length || !aBook.asks.length || !bBook.bids.length || !bBook.asks.length) {

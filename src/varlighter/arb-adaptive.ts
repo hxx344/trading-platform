@@ -51,6 +51,101 @@ export interface ArbConfig {
   l2PreSendGuard?: boolean;
   /** l2_band 短窗（5 秒）单腿中间价波幅熔断倍数（默认 3；0 关闭，阈值 = max(12, mult × 最小 L2 减仓轨) bps，仅拦新开与跨零反手，不拦纯减仓）。 */
   l2ShortVolMult?: number;
+  /** 整点结算后 [00m..04m] UTC 顺资费持仓主动 Taker 平仓防踩踏冻结秒数（可选，未传默认 240s = 4 分钟；0 为关闭；L084 紧急减险恒豁免）。 */
+  postSettlementFreezeSec?: number;
+}
+
+export const ARB_POST_SETTLEMENT_FREEZE_SEC = 240;
+
+const ARB_L084_EXEMPT_CLOSE_REASONS = new Set([
+  'stop',
+  'stop_loss',
+  'margin_guardian',
+  'adl',
+  'adl_sync',
+  'manual',
+  'single_leg',
+]);
+
+/** 判断当前时刻是否落在每小时整点结算后的 `[00m00s, freezeSec]` UTC 防踩踏窗口内。 */
+export function isPostSettlementUnwindWindow(nowMs: number, freezeSec = ARB_POST_SETTLEMENT_FREEZE_SEC): boolean {
+  if (!Number.isFinite(nowMs) || !Number.isFinite(freezeSec) || freezeSec <= 0) return false;
+  const msInHour = ((nowMs % 3_600_000) + 3_600_000) % 3_600_000;
+  return msInHour <= freezeSec * 1_000;
+}
+
+/** 计算持仓方向（a_rich=卖A买B，a_cheap=买A卖B）的净小时资金费收益（bps/h，正值表示顺资费净收息）。 */
+export function computeArbCarryBpsPerHour(
+  heldDirection: Direction,
+  funding: { aHourly: number | null | undefined; bHourly: number | null | undefined },
+): number {
+  const a = typeof funding.aHourly === 'number' && Number.isFinite(funding.aHourly) ? funding.aHourly : 0;
+  const b = typeof funding.bHourly === 'number' && Number.isFinite(funding.bHourly) ? funding.bHourly : 0;
+  const richCarry = (a - b) * 10_000;
+  return heldDirection === 'a_rich' ? richCarry : -richCarry;
+}
+
+export interface ArbPostSettlementTakerCloseCheck {
+  frozen: boolean;
+  exemptedL084: boolean;
+  inWindow: boolean;
+  carryBpsPerHour: number;
+  recommendPassiveAlo: boolean;
+  reason: string | null;
+}
+
+/**
+ * 自适应套利整点结算后 `[00m00s, 04m00s]` UTC 顺资费主动 Taker 平仓防踩踏判定：
+ * - 顺资费持仓（`carryBpsPerHour > 0`）在 `[00m..04m]` UTC 禁止主动 Taker `revert` / `rolling_unwind` 平仓（可改被动 `Alo` 减仓）；
+ * - `stop`、`stop_loss`（`stopLossBps`）、`MarginGuardian`、`ADL` 同步只减与手动急平按 L084 100% 豁免。
+ */
+export function evaluateArbPostSettlementTakerClose(input: {
+  now: number;
+  heldDirection: Direction;
+  funding: { aHourly: number | null | undefined; bHourly: number | null | undefined };
+  closeReason?: string | null;
+  stopLossHit?: boolean;
+  guardianTriggered?: boolean;
+  adlTriggered?: boolean;
+  freezeSec?: number;
+}): ArbPostSettlementTakerCloseCheck {
+  const freezeSec = input.freezeSec ?? ARB_POST_SETTLEMENT_FREEZE_SEC;
+  const inWindow = isPostSettlementUnwindWindow(input.now, freezeSec);
+  const carryBpsPerHour = computeArbCarryBpsPerHour(input.heldDirection, input.funding);
+  const exempted = Boolean(
+    input.stopLossHit
+    || input.guardianTriggered
+    || input.adlTriggered
+    || (input.closeReason && ARB_L084_EXEMPT_CLOSE_REASONS.has(input.closeReason)),
+  );
+  if (exempted) {
+    return {
+      frozen: false,
+      exemptedL084: true,
+      inWindow,
+      carryBpsPerHour,
+      recommendPassiveAlo: false,
+      reason: null,
+    };
+  }
+  if (inWindow && carryBpsPerHour > 1e-9) {
+    return {
+      frozen: true,
+      exemptedL084: false,
+      inWindow: true,
+      carryBpsPerHour,
+      recommendPassiveAlo: true,
+      reason: `整点后 [00m..04m] UTC 顺资费持仓（+${carryBpsPerHour.toFixed(2)} bps/h）禁止主动 Taker 平仓，建议被动 Alo 减仓`,
+    };
+  }
+  return {
+    frozen: false,
+    exemptedL084: false,
+    inWindow,
+    carryBpsPerHour,
+    recommendPassiveAlo: false,
+    reason: null,
+  };
 }
 
 export const DEFAULT_ARB_CONFIG: ArbConfig = {
@@ -142,7 +237,7 @@ const dayStart = (time: number): number => Math.floor(time / 86_400_000) * 86_40
 export function readArbConfig(value: unknown, base: ArbConfig = DEFAULT_ARB_CONFIG): ArbConfig {
   const fail = (message: string): never => { throw new ParamsError(message); };
   if (!isObject(value)) return fail('自适应套利设置须为对象');
-  const allowed = new Set(Object.keys(DEFAULT_ARB_CONFIG));
+  const allowed = new Set([...Object.keys(DEFAULT_ARB_CONFIG), 'postSettlementFreezeSec']);
   const unknown = Object.keys(value).find(key => !allowed.has(key));
   if (unknown) return fail(`自适应套利设置包含未知字段 ${unknown.slice(0, 40)}`);
   const next: ArbConfig = {
@@ -207,6 +302,14 @@ export function readArbConfig(value: unknown, base: ArbConfig = DEFAULT_ARB_CONF
     if (typeof value.guardianEnabled !== 'boolean') return fail('保证金守卫开关须为布尔值');
     next.guardianEnabled = value.guardianEnabled;
   }
+  if ('postSettlementFreezeSec' in value && value.postSettlementFreezeSec !== undefined) {
+    const rawFreeze = value.postSettlementFreezeSec;
+    if (typeof rawFreeze !== 'number' || !Number.isFinite(rawFreeze) || !Number.isInteger(rawFreeze) || rawFreeze < 0 || rawFreeze > 900) {
+      return fail('自适应套利参数 postSettlementFreezeSec 须在 0 到 900 之间（整数）');
+    }
+    if (rawFreeze === ARB_POST_SETTLEMENT_FREEZE_SEC) delete next.postSettlementFreezeSec;
+    else next.postSettlementFreezeSec = rawFreeze;
+  }
   if ('pairs' in value) {
     if (!Array.isArray(value.pairs) || value.pairs.length > ARB_MAX_PAIRS) {
       return fail(`自适应套利配对最多 ${ARB_MAX_PAIRS} 个`);
@@ -243,6 +346,9 @@ export function readArbConfig(value: unknown, base: ArbConfig = DEFAULT_ARB_CONF
 /** 序列化持久化配置：非 l2_band 档位剥离全部 L2 扩展键（可回滚 v0.224.1）；l2_band 下默认值可无损省略以兼容旧版反序列化。 */
 export function persistableArbConfig(config: ArbConfig): ArbConfig {
   const out = { ...config, pairs: [...config.pairs] } as ArbConfig & Record<string, unknown>;
+  if (out.postSettlementFreezeSec === undefined || out.postSettlementFreezeSec === ARB_POST_SETTLEMENT_FREEZE_SEC) {
+    delete out.postSettlementFreezeSec;
+  }
   if ((config.profile ?? 'standard') !== 'l2_band') {
     for (const key of L2_ONLY_KEYS) delete out[key];
     return out;
@@ -448,6 +554,8 @@ export interface AdaptiveBreakdown {
   l2UnwindBandCheapBps?: number;
   l2ManualBand?: boolean;
   l2FlipBlocked?: boolean;
+  /** 整点后 [00m..04m] UTC 顺资费持仓主动 Taker 平仓被防踩踏冻结的方向（L084 紧急减险仍豁免）。 */
+  postSettlementUnwindFrozenDir?: Direction;
 }
 
 export interface AdaptiveReasonInput {
@@ -481,6 +589,8 @@ export interface AdaptiveReasonInput {
   l2BandCheapBps?: number;
   l2ManualBand?: boolean;
   l2FlipBlocked?: boolean;
+  /** 整点后 [00m..04m] UTC 顺资费持仓主动 Taker 平仓被防踩踏冻结的方向（L084 紧急减险仍豁免）。 */
+  postSettlementUnwindFrozenDir?: Direction;
 }
 
 /** 统一生成实时快照与历史回放共用的自适应参数合成说明，保证多端文案与单源数值严格一致。 */
@@ -896,6 +1006,10 @@ export function computeAdaptiveParams(input: AdaptiveInput): AdaptiveSnapshot {
   const minFloor = Math.max(l2Band ? (config.l2MinOrderUsd ?? 10) : 15, Math.ceil(pair.a.market.minQuote * 1.2), Math.ceil(pair.b.market.minQuote * 1.2));
 
   const effectiveTelemetryAdj = l2Band && manualUpper !== null && manualLower !== null ? 0 : telemetryAdj;
+  const freezeSec = config.postSettlementFreezeSec ?? ARB_POST_SETTLEMENT_FREEZE_SEC;
+  const postSettlementUnwindFrozenDir: Direction | undefined = isPostSettlementUnwindWindow(now, freezeSec)
+    ? (hourlyCarryRich > 1e-9 ? 'a_rich' : hourlyCarryRich < -1e-9 ? 'a_cheap' : undefined)
+    : undefined;
   const breakdown: AdaptiveBreakdown = {
     costFloorBps: round1(costFloor),
     bookCostBps: round1(cost),
@@ -920,6 +1034,7 @@ export function computeAdaptiveParams(input: AdaptiveInput): AdaptiveSnapshot {
     profile,
     inventoryMode,
     openMode,
+    ...(postSettlementUnwindFrozenDir ? { postSettlementUnwindFrozenDir } : {}),
     ...(l2Band ? {
       l2HedgeMode,
       l2BandRichBps,

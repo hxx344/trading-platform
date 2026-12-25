@@ -19,6 +19,8 @@ import {
   MAKER_PAIR_RANGES,
   MAKER_PAPER_RANGES,
   MAKER_PATH,
+  MAKER_SLOW_VENUES,
+  MAKER_SLOW_VENUE_NAMES,
   MAKER_TELEMETRY_RANGES,
   buildMakerConfigPayload,
   formatFunnelSummary,
@@ -32,15 +34,20 @@ import {
   makerTradeReasonLabel,
   mergeMakerServerIntoDraft,
   parseMakerConfigForm,
+  parseMakerPairKey,
   parseMakerTelemetryView,
   parseMakerView,
   sameMakerConfigForm,
+  type CanonicalMakerSlowVenue,
+  type MakerCandidateM2Ext,
   type MakerConfigForm,
   type MakerDraftState,
   type MakerLimitNumericKey,
   type MakerPairNumericKey,
   type MakerPaperNumericKey,
+  type MakerSettlementShieldPolicy,
   type MakerTelemetryHours,
+  type MakerViewM2Ext,
 } from './varlighter-maker-form.ts';
 
 const MAKER_REFRESH_MS = 2_000;
@@ -68,9 +75,11 @@ export function VarLighterMaker({
   const [draft, setDraft] = useState<MakerDraftState | null>(null);
   const [selectedKey, setSelectedKey] = useState<string>('');
   const [query, setQuery] = useState('');
+  const [venueFilter, setVenueFilter] = useState<'' | CanonicalMakerSlowVenue>('');
   const [telemetryHours, setTelemetryHours] = useState<MakerTelemetryHours>(DEFAULT_MAKER_TELEMETRY_HOURS);
   const [telemetryPair, setTelemetryPair] = useState<string>('');
   const pairSearchId = useId();
+  const venueFilterId = useId();
   const telemetryPairId = useId();
   const telemetryPath = makerTelemetryUrl(telemetryHours, telemetryPair || null);
   const telemetry = useLiveResource<MakerTelemetryView>(telemetryPath, {
@@ -96,8 +105,10 @@ export function VarLighterMaker({
     });
   }, [data]);
 
+  const m2Data = (data ?? null) as (MakerView & MakerViewM2Ext) | null;
+  const liveAvailable = Boolean(m2Data?.liveStatus?.available || data?.mode === 'live');
   const form: MakerConfigForm | null = draft?.form ?? (data ? makerConfigToForm(data.config, data.candidates) : null);
-  const parsed = form ? parseMakerConfigForm(form) : null;
+  const parsed = form ? parseMakerConfigForm(form, { allowLive: liveAvailable }) : null;
   const dirty = draft ? !sameMakerConfigForm(draft.form, draft.base) : false;
 
   if (!data || !form) {
@@ -125,7 +136,7 @@ export function VarLighterMaker({
 
   const saveConfig = async (override?: MakerConfigForm, label = '已保存预测挂单配置') => {
     const targetForm = override ?? form;
-    const checked = parseMakerConfigForm(targetForm);
+    const checked = parseMakerConfigForm(targetForm, { allowLive: liveAvailable });
     if (!checked.ok) return;
     const snap = { ...sessionRef.current };
     const built = buildMakerConfigPayload(checked.value, snap);
@@ -208,6 +219,11 @@ export function VarLighterMaker({
   });
 
   const filteredCandidates = data.candidates.filter(c => {
+    if (venueFilter) {
+      const ext = c as MakerView['candidates'][number] & MakerCandidateM2Ext;
+      const slowV = ext.slowVenue ?? parseMakerPairKey(c.pairKey)?.slowVenue ?? 'entropy';
+      if (slowV !== venueFilter) return false;
+    }
     const q = query.trim().toLowerCase();
     if (!q) return true;
     return c.pairKey.toLowerCase().includes(q)
@@ -235,13 +251,31 @@ export function VarLighterMaker({
   const ordersShown = telemetryData ? telemetryData.orders : data.recentOrders;
   const tradesShown = telemetryData ? telemetryData.trades : data.trades;
   const enabledCount = Object.values(data.config.pairs).filter(p => p.enabled).length;
+  const liveStatus = m2Data?.liveStatus;
+  const shieldStatus = m2Data?.shieldStatus;
+  const selectedCandExt = (selectedCandidate ?? null) as (MakerView['candidates'][number] & MakerCandidateM2Ext) | null;
 
   return <>
     {failure ? <Callout tone="warning" role="status">刷新预测挂单视图失败：{failure}</Callout> : null}
 
-    <Callout tone="info" role="status">
-      <strong>路线 B · M1 观察模式模拟盘</strong>：使用零私钥高保真模拟盘（默认 Strict 严格口径 · {data.config.paper.simPlaceLatencyMs}ms 挂单延迟 · {data.config.paper.simCancelLatencyMs}ms 撤单在途打穿 · {data.config.paper.simFillNotifyMs}+{data.config.paper.simHedgeLatencyMs}ms Lighter L2 VWAP 对冲）。实盘模式将在 M2 开放。
-    </Callout>
+    {data.mode === 'live' ? (
+      <Callout tone="warning" role="status">
+        <strong>路线 B · M2 实盘 ALO Post-Only + Lighter 快腿 IOC 对冲模式</strong>：慢腿覆盖 {liveStatus?.slowVenuesReady.map(v => MAKER_SLOW_VENUE_NAMES[v]).join(' / ') || 'Entropy (io) / XYZ / HL 主盘'}，私有流已连接 {liveStatus?.privateStreamsConnected ?? 0} 条 · 整点护盾（{data.config.limits.fundingShieldPolicy}，阈值 {data.config.limits.fundingShieldThresholdBps} bps/h）{shieldStatus?.inShieldWindow ? '【当前处于 :58:30–:01:30 防毒窗口】' : shieldStatus?.inPostUnwindFreezeWindow ? '【当前处于 [00m..04m] 顺资费禁 Taker 平仓窗口】' : '待命'}。
+      </Callout>
+    ) : (
+      <Callout tone="info" role="status">
+        <strong>路线 B · M1 观察模式模拟盘</strong>：使用零私钥高保真模拟盘（默认 Strict 严格口径 · {data.config.paper.simPlaceLatencyMs}ms 挂单延迟 · {data.config.paper.simCancelLatencyMs}ms 撤单在途打穿 · {data.config.paper.simFillNotifyMs}+{data.config.paper.simHedgeLatencyMs}ms Lighter L2 VWAP 对冲）。{liveAvailable ? 'M2 实盘通道已就绪，可在下方切换至实盘模式。' : '实盘模式将在 M2 开放。'}
+      </Callout>
+    )}
+
+    {liveStatus && (liveStatus.pendingReconcilePairs.length > 0 || liveStatus.attentionPairs.length > 0 || liveStatus.adlIncidents.some(a => a.status !== 'done')) ? (
+      <Callout tone="error" role="alert">
+        <strong>M2 实盘待核或人工确认提醒</strong>：
+        {liveStatus.pendingReconcilePairs.length > 0 ? `原号待核挂起（阻塞同对新单）：${liveStatus.pendingReconcilePairs.join('、')}；` : ''}
+        {liveStatus.attentionPairs.length > 0 ? `残腿/对冲待人工确认：${liveStatus.attentionPairs.join('、')}；` : ''}
+        {liveStatus.adlIncidents.filter(a => a.status !== 'done').map(a => `ADL 同步减仓 ${a.pairKey}（${a.status}，已减 ${a.reducedQty}/${a.adlQty}）`).join('；')}
+      </Callout>
+    ) : null}
 
     {data.dbPaused ? (
       <Callout tone="error" role="alert">
@@ -271,7 +305,7 @@ export function VarLighterMaker({
     <section className="vl-metrics" aria-label="预测挂单核心指标">
       <Metric
         label="运行模式与会话"
-        value={data.halt ? '风控停机' : data.config.on ? '观察盘运行中' : '观察盘已关闭'}
+        value={data.halt ? '风控停机' : data.mode === 'live' ? (data.config.on ? 'M2 实盘运行中' : 'M2 实盘已关闭') : (data.config.on ? '观察盘运行中' : '观察盘已关闭')}
         tone={data.halt ? 'down' : data.config.on ? 'up' : ''}
         foot={`会话 ${data.sessionId} · 持仓 ${data.positions.length}/${data.config.limits.maxOpen} · 挂单 ${data.activeOrders.length} · 启用配对 ${enabledCount}`}
       />
@@ -314,14 +348,23 @@ export function VarLighterMaker({
         </div>
         <div className="vl-actions">
           <div className="vl-maker-mode-switch" role="group" aria-label="运行模式切换">
-            <button type="button" className="button primary" aria-pressed={form.mode === 'observe'}>
+            <button
+              type="button"
+              className={form.mode === 'observe' ? 'button primary' : 'button secondary'}
+              aria-pressed={form.mode === 'observe'}
+              onClick={() => updateForm(f => ({ ...f, mode: 'observe' }))}
+            >
               观察模式模拟盘
             </button>
             <button
               type="button"
-              className="button secondary"
-              disabled
-              title="M1 阶段仅开放观察模式，实盘私钥与真实下单通道将在 M2 接入"
+              className={form.mode === 'live' ? 'button primary' : 'button secondary'}
+              aria-pressed={form.mode === 'live'}
+              disabled={!liveAvailable}
+              onClick={() => {
+                if (liveAvailable) updateForm(f => ({ ...f, mode: 'live' }));
+              }}
+              title={liveAvailable ? '切换至 M2 实盘 ALO 挂单 + Lighter 快腿 IOC 对冲模式' : '需先配置实盘私钥与真实下单通道后方可在 M2 开启'}
             >
               实盘模式（M2 开放）
             </button>
@@ -412,6 +455,18 @@ export function VarLighterMaker({
             />
           </label>
         ))}
+        <label className="vl-field">
+          <span>整点防毒护盾 (:58:30–:01:30)</span>
+          <select
+            value={form.limits.fundingShieldPolicy}
+            aria-label="整点防毒护盾策略"
+            onChange={e => updateForm(f => ({ ...f, limits: { ...f.limits, fundingShieldPolicy: e.target.value as MakerSettlementShieldPolicy } }))}
+          >
+            <option value="pull">pull（暴露于抢息毒流侧立即闪撤 Quote-Pull，默认）</option>
+            <option value="widen">widen（暴露侧动态拉宽 safetySkewBps 安全偏移）</option>
+            <option value="off">off（关闭整点资金费时钟防毒护盾）</option>
+          </select>
+        </label>
         <label className="vl-check vl-maker-check-field">
           <input
             type="checkbox"
@@ -427,9 +482,22 @@ export function VarLighterMaker({
       <div className="panel-heading">
         <div>
           <h2>配对候选列表、真假基差拆解与分标的报价参数</h2>
-          <p className="vl-note">Lighter 主网/RH + Entropy L2 盘口与 Binance 美股/加密领先微价格实时评估</p>
+          <p className="vl-note">Lighter 主网/RH + Hyperliquid（Entropy io / XYZ / HL 主盘）L2 盘口与 Binance 领先微价格实时评估</p>
         </div>
         <div className="vl-toolbar">
+          <label htmlFor={venueFilterId} className="visually-hidden">按慢腿场所筛选</label>
+          <select
+            id={venueFilterId}
+            className="vl-scalp-profit-select"
+            value={venueFilter}
+            onChange={e => setVenueFilter(e.target.value as '' | CanonicalMakerSlowVenue)}
+            aria-label="按慢腿场所筛选"
+          >
+            <option value="">全部慢腿场所</option>
+            {MAKER_SLOW_VENUES.map(v => (
+              <option key={v} value={v}>{MAKER_SLOW_VENUE_NAMES[v]}</option>
+            ))}
+          </select>
           <label htmlFor={pairSearchId} className="visually-hidden">过滤配对候选</label>
           <input
             id={pairSearchId}
@@ -473,10 +541,13 @@ export function VarLighterMaker({
             </thead>
             <tbody>
               {filteredCandidates.length ? filteredCandidates.map(cand => {
+                const candExt = cand as MakerView['candidates'][number] & MakerCandidateM2Ext;
+                const slowV = candExt.slowVenue ?? parseMakerPairKey(cand.pairKey)?.slowVenue ?? 'entropy';
                 const pairCfg = form.pairs[cand.pairKey];
                 const isSelected = cand.pairKey === selectedKey;
                 const enabled = pairCfg?.enabled ?? cand.config.enabled;
                 const adaptiveOn = pairCfg?.adaptive ?? cand.config.adaptive;
+                const bboClipOn = pairCfg?.bboClip ?? Boolean(cand.config.bboClip);
                 return (
                   <tr
                     key={cand.pairKey}
@@ -496,7 +567,7 @@ export function VarLighterMaker({
                         >
                           {cand.pairKey}
                         </button>
-                        <small className="vl-dim">{cand.binanceSymbol ?? '无 Binance 映射'}</small>
+                        <small className="vl-dim">{MAKER_SLOW_VENUE_NAMES[slowV]} · {cand.binanceSymbol ?? '无 Binance 映射'}</small>
                       </div>
                     </td>
                     <td>
@@ -536,6 +607,10 @@ export function VarLighterMaker({
                               {!cand.adaptive?.enabled ? '待保存' : cand.adaptive.ready ? '自适应' : '预热中'}
                             </Badge>
                           ) : null}
+                          {bboClipOn ? <Badge tone="info">BBO微切</Badge> : null}
+                          {candExt.shieldActive ? <Badge tone="warn">整点护盾</Badge> : null}
+                          {candExt.postUnwindFrozen ? <Badge tone="warn">禁Taker平</Badge> : null}
+                          {candExt.reconcilePending ? <Badge tone="bad">待核挂起</Badge> : null}
                         </div>
                         {cand.blocker ? <small className="vl-down">{cand.blocker}</small> : null}
                       </div>
@@ -553,7 +628,9 @@ export function VarLighterMaker({
               <div>
                 <h3 className="vl-maker-subhead">{selectedCandidate.pairKey}</h3>
                 <p className="vl-note">
-                  Binance：{selectedCandidate.binanceSymbol ?? '未映射'} · 往返净费 {selectedCandidate.roundTripNetFeeBps !== null ? `${selectedCandidate.roundTripNetFeeBps.toFixed(2)} bps` : '—'} · 结构基差 E-L {formatSignedBps(selectedCandidate.basisElBps, 2)}
+                  慢腿：{MAKER_SLOW_VENUE_NAMES[selectedCandExt?.slowVenue ?? parseMakerPairKey(selectedCandidate.pairKey)?.slowVenue ?? 'entropy']} · Binance：{selectedCandidate.binanceSymbol ?? '未映射'} · 往返净费 {selectedCandidate.roundTripNetFeeBps !== null ? `${selectedCandidate.roundTripNetFeeBps.toFixed(2)} bps` : '—'} · 结构基差 E-L {formatSignedBps(selectedCandidate.basisElBps, 2)}
+                  {selectedCandExt?.bboClipUsd !== undefined && selectedCandExt.bboClipUsd !== null ? ` · BBO 微切 $${selectedCandExt.bboClipUsd.toFixed(1)}` : ''}
+                  {selectedCandExt?.shieldSummary ? ` · ${selectedCandExt.shieldSummary}` : ''}
                 </p>
               </div>
               <div className="vl-maker-toggles">
@@ -579,6 +656,18 @@ export function VarLighterMaker({
                     }))}
                   />
                   自适应参数
+                </label>
+                <label className="vl-check vl-scalp-toggle">
+                  <input
+                    type="checkbox"
+                    checked={selectedPairForm.bboClip}
+                    aria-label={`${selectedKey} 动态 BBO 微切片`}
+                    onChange={e => updateForm(f => ({
+                      ...f,
+                      pairs: { ...f.pairs, [selectedKey]: { ...f.pairs[selectedKey]!, bboClip: e.target.checked } },
+                    }))}
+                  />
+                  动态 BBO 微切片 (15%/8%)
                 </label>
               </div>
             </div>

@@ -6,9 +6,25 @@
 // - 毒流保护撤单（立即触发，不受 minQuoteLifeMs 防抖节流）与常规改价防抖。
 import type { TimedTopQuote } from './binance-scalp-feed.ts';
 import type { DepthSnapshot } from './feeds.ts';
-import type { MakerOrderRole, MakerPairParams, MakerSide } from './maker-types.ts';
+import {
+  MAKER_BBO_TOP1_RATIO,
+  MAKER_BBO_TOP3_RATIO,
+  MAKER_POST_UNWIND_FREEZE_SEC,
+  MAKER_SHIELD_POST_SEC,
+  MAKER_SHIELD_PRE_SEC,
+  type MakerOrderRole,
+  type MakerPairParams,
+  type MakerSettlementShieldPolicy,
+  type MakerShieldWindowPhase,
+  type MakerSide,
+} from './maker-types.ts';
 import { IDENTITY_MAX_GAP_BPS, type MarketSpec } from './model.ts';
 import { floorTo, roundHyperliquidPrice } from './plan.ts';
+
+function roundNear(val: number, decimals: number): number {
+  const factor = 10 ** Math.max(0, Math.min(8, Math.trunc(decimals)));
+  return Math.round((val + Number.EPSILON) * factor) / factor;
+}
 
 export interface BinanceTickSample {
   at: number;
@@ -687,6 +703,350 @@ export function alignMakerQty(
   return { ok: true, qty };
 }
 
+export interface MakerBookDepthUsd {
+  top1BboUsd: number;
+  top3DepthUsd: number;
+}
+
+/** 计算单侧 L2 盘口 Top-1 BBO 名义深度与 Top-3 累计名义深度（美元）。 */
+export function computeBookTopDepthUsd(levels: readonly (readonly [number, number])[] | undefined): MakerBookDepthUsd {
+  if (!levels?.length) return { top1BboUsd: 0, top3DepthUsd: 0 };
+  let top1BboUsd = 0;
+  let top3DepthUsd = 0;
+  let validCount = 0;
+  for (let i = 0; i < levels.length && validCount < 3; i++) {
+    const row = levels[i];
+    if (!row) continue;
+    const [px, sz] = row;
+    if (!(Number.isFinite(px) && Number.isFinite(sz) && px > 0 && sz > 0)) continue;
+    const usd = px * sz;
+    if (validCount === 0) top1BboUsd = usd;
+    top3DepthUsd += usd;
+    validCount++;
+  }
+  return { top1BboUsd, top3DepthUsd };
+}
+
+export function computeMakerMinExecSpec(
+  refMid: number,
+  entropy: Pick<MarketSpec, 'sizeDecimals' | 'minBase' | 'minQuote'>,
+  lighter: Pick<MarketSpec, 'sizeDecimals' | 'minBase' | 'minQuote'>,
+  minFloorUsd = 10,
+): { sharedSizeDecimals: number; minExecQty: number; minExecUsd: number } {
+  const sharedSizeDecimals = Math.max(0, Math.min(8, Math.min(entropy.sizeDecimals ?? 2, lighter.sizeDecimals ?? 2)));
+  const step = 10 ** -sharedSizeDecimals;
+  const minBase = Math.max(step, entropy.minBase || 0, lighter.minBase || 0);
+  const minQuote = Math.max(minFloorUsd, entropy.minQuote || 0, lighter.minQuote || 0);
+  const ceilStep = (val: number) => roundNear(Math.ceil((val - 1e-12) / step) * step, sharedSizeDecimals);
+  const minByQuote = refMid > 0 && minQuote > 0 ? ceilStep(minQuote / refMid) : 0;
+  const minExecQty = Math.max(ceilStep(minBase), minByQuote);
+  const minExecUsd = refMid > 0 ? Math.max(minQuote, minExecQty * refMid) : minQuote;
+  return { sharedSizeDecimals, minExecQty, minExecUsd };
+}
+
+export interface MakerBboClipPlan {
+  ok: boolean;
+  skippedThinBook: boolean;
+  clipUsd: number;
+  targetUsd: number;
+  bboCapUsd: number;
+  top1BboUsd: number;
+  top3DepthUsd: number;
+  minExecUsd: number;
+  reason: string | null;
+}
+
+/**
+ * 动态 BBO 深度限幅微切片（playbook §3.1.3 & §4.2 P0-1）：
+ * `clipUsd = clamp(min(notionalUsd, 0.15 * top1BboUsd, 0.08 * top3DepthUsd), minExecUsd, notionalUsd)`；
+ * 当盘口过薄导致 BBO 限幅容量不足 `minExecUsd` 时安全跳过挂单（`skippedThinBook: true`），
+ * 并在滚动微切片建平仓时自动防碎单，保证剩余未切额度要么为 0、要么 `>= minExecUsd`（L208）。
+ */
+export function computeBboMicroClipUsd(input: {
+  notionalUsd: number;
+  top1BboUsd: number;
+  top3DepthUsd: number;
+  minExecUsd: number;
+  top1Ratio?: number;
+  top3Ratio?: number;
+}): MakerBboClipPlan {
+  const targetUsd = Number.isFinite(input.notionalUsd) ? Math.max(0, input.notionalUsd) : 0;
+  const top1BboUsd = Number.isFinite(input.top1BboUsd) ? Math.max(0, input.top1BboUsd) : 0;
+  const top3DepthUsd = Number.isFinite(input.top3DepthUsd) ? Math.max(0, input.top3DepthUsd) : 0;
+  const minExecUsd = Number.isFinite(input.minExecUsd) && input.minExecUsd > 0 ? input.minExecUsd : 10;
+  const top1Ratio = typeof input.top1Ratio === 'number' && Number.isFinite(input.top1Ratio) && input.top1Ratio > 0
+    ? input.top1Ratio
+    : MAKER_BBO_TOP1_RATIO;
+  const top3Ratio = typeof input.top3Ratio === 'number' && Number.isFinite(input.top3Ratio) && input.top3Ratio > 0
+    ? input.top3Ratio
+    : MAKER_BBO_TOP3_RATIO;
+  const bboCapUsd = Math.min(top1Ratio * top1BboUsd, top3Ratio * top3DepthUsd);
+
+  if (targetUsd + 1e-9 < minExecUsd) {
+    return {
+      ok: false,
+      skippedThinBook: false,
+      clipUsd: 0,
+      targetUsd,
+      bboCapUsd,
+      top1BboUsd,
+      top3DepthUsd,
+      minExecUsd,
+      reason: `残余目标名义 $${targetUsd.toFixed(2)} 低于最小执行额 $${minExecUsd.toFixed(2)}`,
+    };
+  }
+  if (bboCapUsd + 1e-9 < minExecUsd) {
+    return {
+      ok: false,
+      skippedThinBook: true,
+      clipUsd: 0,
+      targetUsd,
+      bboCapUsd,
+      top1BboUsd,
+      top3DepthUsd,
+      minExecUsd,
+      reason: `盘口过薄跳过挂单：BBO 限幅 $${bboCapUsd.toFixed(2)}（15% Top1 $${(top1Ratio * top1BboUsd).toFixed(1)} / 8% Top3 $${(top3Ratio * top3DepthUsd).toFixed(1)}）低于最小执行额 $${minExecUsd.toFixed(2)}`,
+    };
+  }
+
+  const rawMin = Math.min(targetUsd, top1Ratio * top1BboUsd, top3Ratio * top3DepthUsd);
+  let clipUsd = Math.min(targetUsd, Math.max(minExecUsd, rawMin));
+  const remAfter = targetUsd - clipUsd;
+  if (remAfter > 1e-6 && remAfter < minExecUsd - 1e-6) {
+    if (targetUsd - minExecUsd >= minExecUsd - 1e-6) {
+      clipUsd = targetUsd - minExecUsd;
+    } else if (targetUsd <= bboCapUsd * 1.15) {
+      clipUsd = targetUsd;
+    } else {
+      clipUsd = minExecUsd;
+    }
+  }
+  return {
+    ok: true,
+    skippedThinBook: false,
+    clipUsd,
+    targetUsd,
+    bboCapUsd,
+    top1BboUsd,
+    top3DepthUsd,
+    minExecUsd,
+    reason: null,
+  };
+}
+
+export interface SettlementClockShieldSideDecision {
+  exposed: boolean;
+  pullQuote: boolean;
+  extraSkewBps: number;
+  reason: string | null;
+}
+
+export interface SettlementClockShieldEvaluation {
+  inWindow: boolean;
+  windowPhase: MakerShieldWindowPhase;
+  secToNextSettlement: number;
+  policy: MakerSettlementShieldPolicy;
+  thresholdBps: number;
+  slowFundingBps: number;
+  hedgeFundingBps: number;
+  maxAbsFundingBps: number;
+  fundingTriggered: boolean;
+  buy: SettlementClockShieldSideDecision;
+  sell: SettlementClockShieldSideDecision;
+}
+
+/**
+ * 每小时 `:58:30 – :01:30 UTC` 整点资金费结算时钟防毒护盾（playbook §3.2.2 & §4.2 P0-2）：
+ * - 当任一腿小时资金费率绝对值 `>= thresholdBps`（默认 `1.5 bps/h`）且处于节前 `[58m30s, 59m59.999s]` 或节后 `[00m00s, 01m30s]` UTC 时触发：
+ *   - 节前 `[58m30s, 59m59.999s]`：抢息狙击盘涌入顺收息侧，暴露侧为逆收息侧（如 `slowFunding > 0` 多付空时，`buy` 买挂暴露于抢空砸盘毒流）；
+ *   - 节后 `[00m00s, 01m30s]`：抢息盘拿完资费集中反向平仓踩踏，暴露侧翻转为顺收息方向挂单（如 `slowFunding > 0` 空头抢平买回时，`sell` 卖挂暴露于拉盘毒流）；
+ * - `policy = 'pull'`（默认）：对暴露侧立即闪撤（Quote-Pull）并暂停新挂单；
+ * - `policy = 'widen'`：对暴露侧将 `safetySkewBps` 动态拉宽 `+max(4.0, 1.5 * maxAbsFundingBps)`。
+ */
+export function evaluateSettlementClockShield(input: {
+  now: number;
+  slowFundingHourly: number | null | undefined;
+  hedgeFundingHourly: number | null | undefined;
+  policy?: MakerSettlementShieldPolicy;
+  thresholdBps?: number;
+  preSec?: number;
+  postSec?: number;
+}): SettlementClockShieldEvaluation {
+  const policy: MakerSettlementShieldPolicy = input.policy ?? 'pull';
+  const thresholdBps = typeof input.thresholdBps === 'number' && Number.isFinite(input.thresholdBps) && input.thresholdBps > 0
+    ? input.thresholdBps
+    : 1.5;
+  const preSec = typeof input.preSec === 'number' && Number.isFinite(input.preSec) && input.preSec >= 0
+    ? input.preSec
+    : MAKER_SHIELD_PRE_SEC;
+  const postSec = typeof input.postSec === 'number' && Number.isFinite(input.postSec) && input.postSec >= 0
+    ? input.postSec
+    : MAKER_SHIELD_POST_SEC;
+
+  const msInHour = Number.isFinite(input.now) ? ((input.now % 3_600_000) + 3_600_000) % 3_600_000 : 1_800_000;
+  const secToNextSettlement = Math.max(0, Math.ceil((3_600_000 - msInHour) / 1_000));
+  const windowPhase: MakerShieldWindowPhase = preSec > 0 && msInHour >= (3_600 - preSec) * 1_000
+    ? 'pre_settlement'
+    : postSec > 0 && msInHour <= postSec * 1_000
+      ? 'post_settlement'
+      : 'idle';
+  const inWindow = windowPhase !== 'idle';
+
+  const slowFundingBps = typeof input.slowFundingHourly === 'number' && Number.isFinite(input.slowFundingHourly)
+    ? input.slowFundingHourly * 10_000
+    : 0;
+  const hedgeFundingBps = typeof input.hedgeFundingHourly === 'number' && Number.isFinite(input.hedgeFundingHourly)
+    ? input.hedgeFundingHourly * 10_000
+    : 0;
+  const maxAbsFundingBps = Math.max(Math.abs(slowFundingBps), Math.abs(hedgeFundingBps));
+  const fundingTriggered = maxAbsFundingBps >= thresholdBps - 1e-9;
+
+  const idleSide: SettlementClockShieldSideDecision = { exposed: false, pullQuote: false, extraSkewBps: 0, reason: null };
+  if (policy === 'off' || !inWindow || !fundingTriggered) {
+    return {
+      inWindow,
+      windowPhase,
+      secToNextSettlement,
+      policy,
+      thresholdBps,
+      slowFundingBps,
+      hedgeFundingBps,
+      maxAbsFundingBps,
+      fundingTriggered,
+      buy: idleSide,
+      sell: idleSide,
+    };
+  }
+
+  const extraWidenBps = Math.max(4.0, 1.5 * maxAbsFundingBps);
+  const decideSide = (side: MakerSide): SettlementClockShieldSideDecision => {
+    // buy = 多慢腿 + 空快腿 => 净收息率 = hedgeFundingBps - slowFundingBps
+    const netCarryBps = side === 'buy' ? hedgeFundingBps - slowFundingBps : slowFundingBps - hedgeFundingBps;
+    const exposed = windowPhase === 'pre_settlement'
+      ? (side === 'buy' && slowFundingBps >= thresholdBps - 1e-9)
+        || (side === 'sell' && slowFundingBps <= -(thresholdBps - 1e-9))
+        || netCarryBps <= -(thresholdBps - 1e-9)
+      : (side === 'sell' && slowFundingBps >= thresholdBps - 1e-9)
+        || (side === 'buy' && slowFundingBps <= -(thresholdBps - 1e-9))
+        || netCarryBps >= thresholdBps - 1e-9;
+    if (!exposed) return idleSide;
+    const phaseLabel = windowPhase === 'pre_settlement' ? '节前 [:58:30..:59:59] 防抢息狙击' : '节后 [:00:00..:01:30] 防平仓踩踏';
+    if (policy === 'pull') {
+      return {
+        exposed: true,
+        pullQuote: true,
+        extraSkewBps: 0,
+        reason: `整点防毒护盾闪撤（${phaseLabel}，资费 ${slowFundingBps >= 0 ? '+' : ''}${slowFundingBps.toFixed(2)}/${hedgeFundingBps >= 0 ? '+' : ''}${hedgeFundingBps.toFixed(2)} bps/h >= ${thresholdBps} bps/h）`,
+      };
+    }
+    return {
+      exposed: true,
+      pullQuote: false,
+      extraSkewBps: extraWidenBps,
+      reason: `整点防毒护盾拉宽偏移 +${extraWidenBps.toFixed(2)} bps（${phaseLabel}，最大资费 ${maxAbsFundingBps.toFixed(2)} bps/h）`,
+    };
+  };
+
+  return {
+    inWindow,
+    windowPhase,
+    secToNextSettlement,
+    policy,
+    thresholdBps,
+    slowFundingBps,
+    hedgeFundingBps,
+    maxAbsFundingBps,
+    fundingTriggered,
+    buy: decideSide('buy'),
+    sell: decideSide('sell'),
+  };
+}
+
+export interface MakerPostSettlementFreezeResult {
+  frozen: boolean;
+  exemptedL084: boolean;
+  inWindow: boolean;
+  carryBpsPerHour: number;
+  recommendPassiveAlo: boolean;
+  reason: string | null;
+}
+
+const L084_EXEMPT_CLOSE_REASONS = new Set([
+  'stop',
+  'stop_loss',
+  'margin_guardian',
+  'adl',
+  'adl_sync',
+  'manual',
+  'single_leg',
+  'hard_max_hold',
+]);
+
+/**
+ * 整点结算后 `[00m00s, 04m00s]` UTC 顺资费持仓主动 Taker 平仓防踩踏守卫（playbook §3.2.2 & §4.2 P0-2）：
+ * - 顺资费持仓（`carryBpsPerHour > 0`）在 `[00m..04m]` UTC 禁止主动 Taker 平仓（建议改挂被动 `Alo` 减仓吃踩踏正点差）；
+ * - L084 铁律：`stop`、`stop_loss`（`stopLossBps`）、`MarginGuardian`、`ADL` 同步只减与人工急平 100% 豁免！
+ */
+export function evaluateMakerPostSettlementTakerFreeze(input: {
+  now: number;
+  positionSide: MakerSide;
+  slowFundingHourly: number | null | undefined;
+  hedgeFundingHourly: number | null | undefined;
+  closeReason?: string | null;
+  stopLossHit?: boolean;
+  guardianTriggered?: boolean;
+  adlTriggered?: boolean;
+  freezeWindowSec?: number;
+}): MakerPostSettlementFreezeResult {
+  const freezeSec = typeof input.freezeWindowSec === 'number' && Number.isFinite(input.freezeWindowSec) && input.freezeWindowSec >= 0
+    ? input.freezeWindowSec
+    : MAKER_POST_UNWIND_FREEZE_SEC;
+  const msInHour = Number.isFinite(input.now) ? ((input.now % 3_600_000) + 3_600_000) % 3_600_000 : 1_800_000;
+  const inWindow = freezeSec > 0 && msInHour <= freezeSec * 1_000;
+  const slowBps = typeof input.slowFundingHourly === 'number' && Number.isFinite(input.slowFundingHourly)
+    ? input.slowFundingHourly * 10_000
+    : 0;
+  const hedgeBps = typeof input.hedgeFundingHourly === 'number' && Number.isFinite(input.hedgeFundingHourly)
+    ? input.hedgeFundingHourly * 10_000
+    : 0;
+  const carryBpsPerHour = input.positionSide === 'buy' ? hedgeBps - slowBps : slowBps - hedgeBps;
+
+  const exempted = Boolean(
+    input.stopLossHit
+    || input.guardianTriggered
+    || input.adlTriggered
+    || (input.closeReason && L084_EXEMPT_CLOSE_REASONS.has(input.closeReason)),
+  );
+  if (exempted) {
+    return {
+      frozen: false,
+      exemptedL084: true,
+      inWindow,
+      carryBpsPerHour,
+      recommendPassiveAlo: false,
+      reason: null,
+    };
+  }
+  if (inWindow && carryBpsPerHour > 1e-9) {
+    return {
+      frozen: true,
+      exemptedL084: false,
+      inWindow: true,
+      carryBpsPerHour,
+      recommendPassiveAlo: true,
+      reason: `整点后 [00m..04m] UTC 顺资费持仓（+${carryBpsPerHour.toFixed(2)} bps/h）冻结主动 Taker 平仓，保留被动 Alo 减仓防踩踏`,
+    };
+  }
+  return {
+    frozen: false,
+    exemptedL084: false,
+    inWindow,
+    carryBpsPerHour,
+    recommendPassiveAlo: false,
+    reason: null,
+  };
+}
+
 /** Hyperliquid 在价格 price 处的最小合法跳动步长（同时满足 priceDecimals 与 5 位有效数字）。 */
 export function hyperliquidTickAt(price: number, priceDecimals: number): number {
   if (!(price > 0) || !Number.isFinite(price)) return 10 ** -Math.max(0, priceDecimals);
@@ -749,6 +1109,17 @@ export interface MakerSignalInput {
   entropyMakerNetFeeBps: number;
   /** Lighter 对冲 IOC Taker 费率（bps）。 */
   lighterTakerFeeBps: number;
+  /** 强制启用动态 BBO 深度限幅微切片（未传时读取 params.bboClip）。 */
+  bboClip?: boolean;
+  /** BBO 微切片模式下是否允许同向未满目标额度的持仓继续滚动微切片建仓（默认 true）。 */
+  allowRollingOpen?: boolean;
+  /** 整点 :58:30–:01:30 UTC 资金费结算防毒护盾策略（默认 'pull'）。 */
+  fundingShieldPolicy?: MakerSettlementShieldPolicy;
+  /** 整点防毒护盾小时资金费率阈值（bps/h，默认 1.5）。 */
+  fundingShieldThresholdBps?: number;
+  /** 可选覆盖慢腿/快腿小时资金费率（小数/h；缺省取 entropySpec.fundingHourly / lighterSpec.fundingHourly）。 */
+  slowFundingHourly?: number | null;
+  hedgeFundingHourly?: number | null;
   /** 当前持仓方向、锁定数量与可选开仓成本锚；空仓时传 null。 */
   openPosition: {
     side: MakerSide;
@@ -825,6 +1196,9 @@ export interface MakerSignalEvaluation {
   buyRejectReason: string | null;
   sellRejectReason: string | null;
   globalCancelReason: string | null;
+  buyBboClip?: MakerBboClipPlan | null;
+  sellBboClip?: MakerBboClipPlan | null;
+  settlementShield?: SettlementClockShieldEvaluation;
 }
 
 export function computeToxicFairBufferBps(params: Pick<MakerPairParams, 'safetySkewBps'>, tickBps = 0): number {
@@ -993,8 +1367,39 @@ export function checkToxicCancelForOrder(
   binance: BinanceFeatureSnapshot,
   params: MakerPairParams,
   fairBufferBps?: number,
-  opts?: { role?: 'open' | 'close'; holdRatio?: number; tickBps?: number },
+  opts?: {
+    role?: 'open' | 'close';
+    holdRatio?: number;
+    tickBps?: number;
+    now?: number;
+    slowFundingHourly?: number | null;
+    hedgeFundingHourly?: number | null;
+    fundingShieldPolicy?: MakerSettlementShieldPolicy;
+    fundingShieldThresholdBps?: number;
+  },
 ): MakerToxicCheck {
+  if (typeof opts?.now === 'number' && Number.isFinite(opts.now)) {
+    const shield = evaluateSettlementClockShield({
+      now: opts.now,
+      slowFundingHourly: opts.slowFundingHourly,
+      hedgeFundingHourly: opts.hedgeFundingHourly,
+      policy: opts.fundingShieldPolicy ?? 'pull',
+      thresholdBps: opts.fundingShieldThresholdBps ?? 1.5,
+    });
+    const sideShield = side === 'buy' ? shield.buy : shield.sell;
+    if (sideShield.pullQuote) {
+      return { toxic: true, reason: sideShield.reason };
+    }
+    if (sideShield.extraSkewBps > 0 && predFairE > 0 && quotePrice > 0) {
+      const reqSkewBps = Math.max(0, params.safetySkewBps + sideShield.extraSkewBps - 0.5);
+      if (side === 'buy' && quotePrice > predFairE * (1 - reqSkewBps / 10_000)) {
+        return { toxic: true, reason: `${sideShield.reason}（买挂 ${quotePrice} 需退避重挂）` };
+      }
+      if (side === 'sell' && quotePrice < predFairE * (1 + reqSkewBps / 10_000)) {
+        return { toxic: true, reason: `${sideShield.reason}（卖挂 ${quotePrice} 需退避重挂）` };
+      }
+    }
+  }
   const baseBuf = Math.max(0, Math.min(5.0, fairBufferBps !== undefined && Number.isFinite(fairBufferBps) ? fairBufferBps : computeToxicFairBufferBps(params)));
   const isClose = opts?.role === 'close';
   const holdRatio = isClose && typeof opts?.holdRatio === 'number' && Number.isFinite(opts.holdRatio) ? Math.max(0, opts.holdRatio) : 0;
@@ -1124,19 +1529,114 @@ export function evaluateMakerSignal(input: MakerSignalInput): MakerSignalEvaluat
     params.kVel,
   );
 
-  // 开仓按设定名义锁定统一整手，减仓严格用已有持仓锁定数量（L210）。
-  let qty: number;
-  if (input.openPosition) {
-    qty = input.openPosition.qty;
-  } else {
+  const settlementShield = evaluateSettlementClockShield({
+    now,
+    slowFundingHourly: input.slowFundingHourly !== undefined ? input.slowFundingHourly : entropySpec.fundingHourly,
+    hedgeFundingHourly: input.hedgeFundingHourly !== undefined ? input.hedgeFundingHourly : lighterSpec.fundingHourly,
+    policy: input.fundingShieldPolicy ?? 'pull',
+    thresholdBps: input.fundingShieldThresholdBps ?? 1.5,
+  });
+
+  const useBboClip = Boolean(params.bboClip || input.bboClip);
+  const minExecSpec = computeMakerMinExecSpec(midE, entropySpec, lighterSpec);
+  const buyDepthUsd = computeBookTopDepthUsd(entropyDepth.bids);
+  const sellDepthUsd = computeBookTopDepthUsd(entropyDepth.asks);
+  let buyBboClip: MakerBboClipPlan | null = null;
+  let sellBboClip: MakerBboClipPlan | null = null;
+
+  // 默认整单数量（兼容未启用 bboClip 时的原有锁定手数，L210）。
+  let defaultOpenQty = 0;
+  if (!input.openPosition && !useBboClip) {
     const sized = alignMakerQty(params.notionalUsd, midE, entropySpec, lighterSpec);
     if (!sized.ok) return empty(sized.reason);
-    qty = sized.qty;
+    defaultOpenQty = sized.qty;
   }
 
-  const vwapBuyL = vwapByQty(lighterDepth.asks, qty);
-  const vwapSellL = vwapByQty(lighterDepth.bids, qty);
-  const edgeBps = input.openPosition ? params.exitEdgeBps : params.minEdgeBps;
+  const resolveSideRoleAndQty = (
+    side: MakerSide,
+  ): { ok: true; role: 'open' | 'close'; qty: number } | { ok: false; reason: string } => {
+    const depthUsd = side === 'buy' ? buyDepthUsd : sellDepthUsd;
+    const setClip = (plan: MakerBboClipPlan | null) => {
+      if (side === 'buy') buyBboClip = plan;
+      else sellBboClip = plan;
+    };
+
+    if (!input.openPosition) {
+      if (!useBboClip) {
+        setClip(null);
+        return { ok: true, role: 'open', qty: defaultOpenQty };
+      }
+      const clip = computeBboMicroClipUsd({
+        notionalUsd: params.notionalUsd,
+        top1BboUsd: depthUsd.top1BboUsd,
+        top3DepthUsd: depthUsd.top3DepthUsd,
+        minExecUsd: minExecSpec.minExecUsd,
+      });
+      setClip(clip);
+      if (!clip.ok) return { ok: false, reason: clip.reason ?? 'BBO 微切片不可用' };
+      const sized = alignMakerQty(clip.clipUsd, midE, entropySpec, lighterSpec);
+      if (!sized.ok) return { ok: false, reason: sized.reason };
+      return { ok: true, role: 'open', qty: sized.qty };
+    }
+
+    if (input.openPosition.hedgePending) {
+      return { ok: false, reason: '开仓对冲尚未结算，暂不挂减仓单' };
+    }
+    const exitSide: MakerSide = input.openPosition.side === 'buy' ? 'sell' : 'buy';
+    if (side !== exitSide) {
+      if (!useBboClip || input.allowRollingOpen === false) {
+        return { ok: false, reason: '持仓期间只允许减仓方向挂单' };
+      }
+      const heldUsd = input.openPosition.qty * midE;
+      const remOpenUsd = params.notionalUsd - heldUsd;
+      const clip = computeBboMicroClipUsd({
+        notionalUsd: remOpenUsd,
+        top1BboUsd: depthUsd.top1BboUsd,
+        top3DepthUsd: depthUsd.top3DepthUsd,
+        minExecUsd: minExecSpec.minExecUsd,
+      });
+      setClip(clip);
+      if (!clip.ok) return { ok: false, reason: clip.reason ?? '残余目标额度已满或盘口过薄' };
+      const sized = alignMakerQty(clip.clipUsd, midE, entropySpec, lighterSpec);
+      if (!sized.ok) return { ok: false, reason: sized.reason };
+      return { ok: true, role: 'open', qty: sized.qty };
+    }
+
+    // 减仓侧：未启用 BBO 微切片、剩余仓位接近单最小片或已到软超时（L084 防饥饿）时直接挂全仓余量；否则按 BBO 微切片滚动减仓。
+    const posQty = input.openPosition.qty;
+    const heldUsd = posQty * midE;
+    const holdElapsedRatio = typeof input.openPosition.openedAt === 'number' && Number.isFinite(input.openPosition.openedAt) && params.maxHoldSec > 0
+      ? Math.max(0, (now - input.openPosition.openedAt) / (params.maxHoldSec * 1_000))
+      : 0;
+    if (!useBboClip || heldUsd <= minExecSpec.minExecUsd * 1.15 || holdElapsedRatio >= 1.0) {
+      setClip(null);
+      return { ok: true, role: 'close', qty: posQty };
+    }
+    const clip = computeBboMicroClipUsd({
+      notionalUsd: heldUsd,
+      top1BboUsd: depthUsd.top1BboUsd,
+      top3DepthUsd: depthUsd.top3DepthUsd,
+      minExecUsd: minExecSpec.minExecUsd,
+    });
+    setClip(clip);
+    if (!clip.ok) return { ok: false, reason: clip.reason ?? '减仓侧盘口过薄暂缓微切片' };
+    let closeQty = floorTo(Math.min(posQty, clip.clipUsd / midE), minExecSpec.sharedSizeDecimals);
+    if (closeQty < Math.min(posQty, minExecSpec.minExecQty) - 1e-12) {
+      closeQty = Math.min(posQty, minExecSpec.minExecQty);
+    }
+    const remQty = roundNear(posQty - closeQty, minExecSpec.sharedSizeDecimals);
+    if (remQty > 1e-12 && remQty < minExecSpec.minExecQty - 1e-12) {
+      const shrunk = roundNear(posQty - minExecSpec.minExecQty, minExecSpec.sharedSizeDecimals);
+      closeQty = shrunk >= minExecSpec.minExecQty - 1e-12 ? shrunk : posQty;
+    }
+    return { ok: true, role: 'close', qty: closeQty };
+  };
+
+  const refQtyForDefaultVwap = input.openPosition
+    ? input.openPosition.qty
+    : (defaultOpenQty > 0 ? defaultOpenQty : Math.max(minExecSpec.minExecQty, floorTo(params.notionalUsd / midE, minExecSpec.sharedSizeDecimals)));
+  const vwapBuyL = vwapByQty(lighterDepth.asks, refQtyForDefaultVwap);
+  const vwapSellL = vwapByQty(lighterDepth.bids, refQtyForDefaultVwap);
   const priceDecimalsE = entropySpec.priceDecimals ?? 4;
   const tickE = hyperliquidTickAt(midE, priceDecimalsE);
   const tickBps = midE > 0 ? (tickE / midE) * 10_000 : 0;
@@ -1160,35 +1660,38 @@ export function evaluateMakerSignal(input: MakerSignalInput): MakerSignalEvaluat
   );
 
   const evalSide = (side: MakerSide): { quote: MakerQuoteCandidate | null; reject: string | null } => {
-    if (input.openPosition) {
-      if (input.openPosition.hedgePending) {
-        return { quote: null, reject: '开仓对冲尚未结算，暂不挂减仓单' };
-      }
-      const exitSide: MakerSide = input.openPosition.side === 'buy' ? 'sell' : 'buy';
-      if (side !== exitSide) return { quote: null, reject: '持仓期间只允许减仓方向挂单' };
+    const sideShield = side === 'buy' ? settlementShield.buy : settlementShield.sell;
+    if (sideShield.pullQuote) {
+      return { quote: null, reject: sideShield.reason };
     }
-    const role: 'open' | 'close' = input.openPosition ? 'close' : 'open';
-    const effectiveSkewBps = role === 'close'
+    const resolved = resolveSideRoleAndQty(side);
+    if (!resolved.ok) return { quote: null, reject: resolved.reason };
+    const { role, qty } = resolved;
+    const edgeBps = role === 'close' ? params.exitEdgeBps : params.minEdgeBps;
+    const baseSkewBps = role === 'close'
       ? params.safetySkewBps * (holdRatio >= 1.0 ? 0 : holdRatio >= 0.75 ? 0.35 : 0.7)
       : params.safetySkewBps;
+    const effectiveSkewBps = baseSkewBps + sideShield.extraSkewBps;
     const effectiveMinOffsetBps = role === 'close' ? 0 : params.minQuoteOffsetBps;
+    const sideVwapSellL = qty === refQtyForDefaultVwap ? vwapSellL : vwapByQty(lighterDepth.bids, qty);
+    const sideVwapBuyL = qty === refQtyForDefaultVwap ? vwapBuyL : vwapByQty(lighterDepth.asks, qty);
 
     if (side === 'buy') {
-      // 在 Entropy 买一侧挂买单，成后将在 Lighter 卖出对冲（吃 Lighter 买盘 vwapSellL）
-      if (vwapSellL === null) return { quote: null, reject: 'Lighter 买盘深度不足以对冲' };
+      // 在 Entropy 买一侧挂买单，成后将在 Lighter 卖出对冲（吃 Lighter 买盘 sideVwapSellL）
+      if (sideVwapSellL === null) return { quote: null, reject: 'Lighter 买盘深度不足以对冲' };
       let hedgeFloor: number;
-      let edgeBasePx = vwapSellL;
+      let edgeBasePx = sideVwapSellL;
       let costAnchorBreakeven: number | null = null;
       if (role === 'close' && hasCostAnchor) {
         const entryE = input.openPosition!.entryPriceE!;
         const entryL = input.openPosition!.entryPriceL!;
         const roundTripCostFloorBps = Math.max(0, 2 * netCostBps);
         const targetPnl = closeTargetPnlBps(holdRatio, params.exitEdgeBps, spreadEBps);
-        costAnchorBreakeven = vwapSellL + (entryE - entryL);
+        costAnchorBreakeven = sideVwapSellL + (entryE - entryL);
         hedgeFloor = costAnchorBreakeven - (entryE * (targetPnl + roundTripCostFloorBps)) / 10_000;
       } else {
         const appliedBasis = role === 'open' ? effectiveOpenBasisBps('buy', basisElBps, basisElVolBps) : basisElBps;
-        const adjVwapSellL = vwapSellL * (role === 'open' ? (1 + appliedBasis / 10_000) : basisElFactor);
+        const adjVwapSellL = sideVwapSellL * (role === 'open' ? (1 + appliedBasis / 10_000) : basisElFactor);
         edgeBasePx = adjVwapSellL;
         hedgeFloor = adjVwapSellL * (1 - (edgeBps + netCostBps) / 10_000);
       }
@@ -1201,7 +1704,7 @@ export function evaluateMakerSignal(input: MakerSignalInput): MakerSignalEvaluat
         if (entropySpec.minQuote > 0 && qty * quotePrice < entropySpec.minQuote) {
           return { quote: null, reject: `低于 Entropy 最小下单额 $${entropySpec.minQuote}` };
         }
-        if (lighterSpec.minQuote > 0 && qty * vwapSellL < lighterSpec.minQuote) {
+        if (lighterSpec.minQuote > 0 && qty * sideVwapSellL < lighterSpec.minQuote) {
           return { quote: null, reject: `低于 Lighter 最小下单额 $${lighterSpec.minQuote}` };
         }
       }
@@ -1221,26 +1724,26 @@ export function evaluateMakerSignal(input: MakerSignalInput): MakerSignalEvaluat
         ? ((costAnchorBreakeven - quotePrice) / input.openPosition!.entryPriceE!) * 10_000 - 2 * netCostBps
         : ((edgeBasePx - quotePrice) / edgeBasePx) * 10_000 - netCostBps;
       return {
-        quote: { side, role, qty, quotePrice, hedgeExpectedPx: vwapSellL, expectedEdgeBps, offsetFromOppositeBps, offsetFromSameBps },
+        quote: { side, role, qty, quotePrice, hedgeExpectedPx: sideVwapSellL, expectedEdgeBps, offsetFromOppositeBps, offsetFromSameBps },
         reject: null,
       };
     }
 
-    // 在 Entropy 卖一侧挂卖单，成后将在 Lighter 买入对冲（吃 Lighter 卖盘 vwapBuyL）
-    if (vwapBuyL === null) return { quote: null, reject: 'Lighter 卖盘深度不足以对冲' };
+    // 在 Entropy 卖一侧挂卖单，成后将在 Lighter 买入对冲（吃 Lighter 卖盘 sideVwapBuyL）
+    if (sideVwapBuyL === null) return { quote: null, reject: 'Lighter 卖盘深度不足以对冲' };
     let hedgeCeil: number;
-    let edgeBasePx = vwapBuyL;
+    let edgeBasePx = sideVwapBuyL;
     let costAnchorBreakeven: number | null = null;
     if (role === 'close' && hasCostAnchor) {
       const entryE = input.openPosition!.entryPriceE!;
       const entryL = input.openPosition!.entryPriceL!;
       const roundTripCostFloorBps = Math.max(0, 2 * netCostBps);
       const targetPnl = closeTargetPnlBps(holdRatio, params.exitEdgeBps, spreadEBps);
-      costAnchorBreakeven = vwapBuyL + (entryE - entryL);
+      costAnchorBreakeven = sideVwapBuyL + (entryE - entryL);
       hedgeCeil = costAnchorBreakeven + (entryE * (targetPnl + roundTripCostFloorBps)) / 10_000;
     } else {
       const appliedBasis = role === 'open' ? effectiveOpenBasisBps('sell', basisElBps, basisElVolBps) : basisElBps;
-      const adjVwapBuyL = vwapBuyL * (role === 'open' ? (1 + appliedBasis / 10_000) : basisElFactor);
+      const adjVwapBuyL = sideVwapBuyL * (role === 'open' ? (1 + appliedBasis / 10_000) : basisElFactor);
       edgeBasePx = adjVwapBuyL;
       hedgeCeil = adjVwapBuyL * (1 + (edgeBps + netCostBps) / 10_000);
     }
@@ -1253,7 +1756,7 @@ export function evaluateMakerSignal(input: MakerSignalInput): MakerSignalEvaluat
       if (entropySpec.minQuote > 0 && qty * quotePrice < entropySpec.minQuote) {
         return { quote: null, reject: `低于 Entropy 最小下单额 $${entropySpec.minQuote}` };
       }
-      if (lighterSpec.minQuote > 0 && qty * vwapBuyL < lighterSpec.minQuote) {
+      if (lighterSpec.minQuote > 0 && qty * sideVwapBuyL < lighterSpec.minQuote) {
         return { quote: null, reject: `低于 Lighter 最小下单额 $${lighterSpec.minQuote}` };
       }
     }
@@ -1273,7 +1776,7 @@ export function evaluateMakerSignal(input: MakerSignalInput): MakerSignalEvaluat
       ? ((quotePrice - costAnchorBreakeven) / input.openPosition!.entryPriceE!) * 10_000 - 2 * netCostBps
       : ((quotePrice - edgeBasePx) / edgeBasePx) * 10_000 - netCostBps;
     return {
-      quote: { side, role, qty, quotePrice, hedgeExpectedPx: vwapBuyL, expectedEdgeBps, offsetFromOppositeBps, offsetFromSameBps },
+      quote: { side, role, qty, quotePrice, hedgeExpectedPx: sideVwapBuyL, expectedEdgeBps, offsetFromOppositeBps, offsetFromSameBps },
       reject: null,
     };
   };
@@ -1282,8 +1785,10 @@ export function evaluateMakerSignal(input: MakerSignalInput): MakerSignalEvaluat
   const sellEval = evalSide('sell');
 
   const noLighterBookForPair = input.openPosition
-    ? (input.openPosition.side === 'buy' ? vwapBuyL === null : vwapSellL === null)
-    : (vwapBuyL === null && vwapSellL === null);
+    ? (input.openPosition.side === 'buy'
+        ? vwapByQty(lighterDepth.asks, Math.min(input.openPosition.qty, minExecSpec.minExecQty)) === null
+        : vwapByQty(lighterDepth.bids, Math.min(input.openPosition.qty, minExecSpec.minExecQty)) === null)
+    : (vwapBuyL === null && vwapSellL === null && buyEval.quote === null && sellEval.quote === null);
 
   return {
     ready: true,
@@ -1298,5 +1803,8 @@ export function evaluateMakerSignal(input: MakerSignalInput): MakerSignalEvaluat
     buyRejectReason: buyEval.reject,
     sellRejectReason: sellEval.reject,
     globalCancelReason: noLighterBookForPair ? 'Lighter 深度不足覆盖当前挂单数量' : null,
+    buyBboClip,
+    sellBboClip,
+    settlementShield,
   };
 }

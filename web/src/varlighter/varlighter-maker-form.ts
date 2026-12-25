@@ -1,16 +1,24 @@
-// 预测型 Entropy ALO 挂单页（#/varlighter/maker & #/varlighter?tab=maker，docs/dexspread.md 第 66 节）不依赖 DOM 的表单与诊断格式化工具。
+// 预测型 Hyperliquid（Entropy io / XYZ / HL 主盘）ALO 挂单页（#/varlighter/maker & #/varlighter?tab=maker，docs/dexspread.md 第 66 节 M1/M2）不依赖 DOM 的表单与诊断格式化工具。
 // 与 src/varlighter/maker-types.ts 镜像相同的参数范围（web/test/varlighter-maker-form.test.mjs 断言数值严格一致）。
-import type {
-  MakerConfig,
-  MakerFunnelStats,
-  MakerHedgeSlipDist,
-  MakerLimits,
-  MakerMarkoutStats,
-  MakerMode,
-  MakerOrderStatus,
-  MakerPairParams,
-  MakerPaperParams,
-  MakerPaperStrictness,
+import {
+  MAKER_SETTLEMENT_SHIELD_POLICIES,
+  MAKER_SLOW_VENUES,
+  MAKER_SLOW_VENUE_NAMES,
+  parseMakerPairKey,
+  type CanonicalMakerSlowVenue,
+  type MakerCandidateM2Ext,
+  type MakerConfig,
+  type MakerFunnelStats,
+  type MakerHedgeSlipDist,
+  type MakerLimits,
+  type MakerMarkoutStats,
+  type MakerMode,
+  type MakerOrderStatus,
+  type MakerPairParams,
+  type MakerPaperParams,
+  type MakerPaperStrictness,
+  type MakerSettlementShieldPolicy,
+  type MakerViewM2Ext,
 } from '../../../src/varlighter/maker-types.ts';
 import type {
   MakerTelemetryView,
@@ -39,9 +47,20 @@ export const MAKER_TELEMETRY_RANGES = [
 export type MakerTelemetryHours = typeof MAKER_TELEMETRY_RANGES[number]['hours'];
 export const DEFAULT_MAKER_TELEMETRY_HOURS: MakerTelemetryHours = 24;
 
-export type MakerLimitNumericKey = Exclude<keyof MakerLimits, 'requireGrowthMode'>;
+export {
+  MAKER_SETTLEMENT_SHIELD_POLICIES,
+  MAKER_SLOW_VENUES,
+  MAKER_SLOW_VENUE_NAMES,
+  parseMakerPairKey,
+  type CanonicalMakerSlowVenue,
+  type MakerCandidateM2Ext,
+  type MakerSettlementShieldPolicy,
+  type MakerViewM2Ext,
+};
+
+export type MakerLimitNumericKey = Exclude<keyof MakerLimits, 'requireGrowthMode' | 'fundingShieldPolicy'>;
 export type MakerPaperNumericKey = Exclude<keyof MakerPaperParams, 'strictness'>;
-export type MakerPairNumericKey = Exclude<keyof MakerPairParams, 'enabled' | 'adaptive'>;
+export type MakerPairNumericKey = Exclude<keyof MakerPairParams, 'enabled' | 'adaptive' | 'bboClip'>;
 
 /** 与 src/varlighter/maker-types.ts 的 MAKER_ADAPTIVE_MANAGED_KEYS 保持一致。 */
 export const MAKER_ADAPTIVE_MANAGED_KEYS = [
@@ -66,7 +85,8 @@ export const MAKER_LIMIT_RANGES: Record<MakerLimitNumericKey, readonly [number, 
   maxNotionalUsd: [10, 500_000, false, '总持仓名义上限（美元）'],
   dailyLossUsd: [1, 100_000, false, '日亏熔断上限（美元）'],
   maxQuoteAgeSec: [0.5, 60, false, '盘口有效期（秒）'],
-  maxEntropyLagMs: [100, 10_000, true, 'Entropy 最大允许滞后（毫秒）'],
+  maxEntropyLagMs: [100, 10_000, true, 'HL 慢腿最大允许滞后（毫秒）'],
+  fundingShieldThresholdBps: [0.1, 100, false, '整点护盾资费阈值（bps/h）'],
 };
 
 /** 与 src/varlighter/maker-types.ts 的 MAKER_PAPER_RANGES 保持一致。 */
@@ -98,9 +118,16 @@ export const MAKER_PAIR_RANGES: Record<MakerPairNumericKey, readonly [number, nu
   kVel: [0, 2, false, '动量预测权重'],
 };
 
-export type MakerLimitsForm = Record<MakerLimitNumericKey, string> & { requireGrowthMode: boolean };
+export type MakerLimitsForm = Record<MakerLimitNumericKey, string> & {
+  requireGrowthMode: boolean;
+  fundingShieldPolicy: MakerSettlementShieldPolicy;
+};
 export type MakerPaperForm = Record<MakerPaperNumericKey, string> & { strictness: MakerPaperStrictness };
-export type MakerPairForm = Record<MakerPairNumericKey, string> & { enabled: boolean; adaptive: boolean };
+export type MakerPairForm = Record<MakerPairNumericKey, string> & {
+  enabled: boolean;
+  adaptive: boolean;
+  bboClip: boolean;
+};
 
 export interface MakerConfigForm {
   on: boolean;
@@ -116,6 +143,7 @@ export const MAKER_ORDER_STATUS_LABELS: Record<MakerOrderStatus, { text: string;
   pending_place: { text: '挂单生效中', tone: 'info' },
   resting: { text: '挂单排队中', tone: 'ok' },
   pending_cancel: { text: '撤单在途', tone: 'warn' },
+  pending_reconcile: { text: '原号待核挂起', tone: 'bad' },
   canceled: { text: '已撤单', tone: '' },
   alo_rejected: { text: 'ALO 拒单', tone: 'warn' },
   filled: { text: '正常成交', tone: 'ok' },
@@ -126,6 +154,10 @@ export const MAKER_TRADE_REASON_LABELS: Record<string, string> = {
   reduce_alo: '预测减仓成交',
   max_hold: '超时强平',
   stop_loss: '止损强平',
+  adl_sync: 'ADL 对侧同步只减',
+  margin_guardian: '保证金守护减仓',
+  stop: '紧急停机平仓',
+  manual: '人工强平',
 };
 
 export const makerTradeReasonLabel = (reason: string): string => MAKER_TRADE_REASON_LABELS[reason] ?? reason;
@@ -181,7 +213,9 @@ export function limitsToForm(limits: MakerLimits): MakerLimitsForm {
     dailyLossUsd: String(limits.dailyLossUsd),
     maxQuoteAgeSec: String(limits.maxQuoteAgeSec),
     maxEntropyLagMs: String(limits.maxEntropyLagMs),
+    fundingShieldThresholdBps: String(limits.fundingShieldThresholdBps ?? 1.5),
     requireGrowthMode: limits.requireGrowthMode,
+    fundingShieldPolicy: limits.fundingShieldPolicy ?? 'pull',
   };
 }
 
@@ -199,6 +233,7 @@ export function pairParamsToForm(params: MakerPairParams): MakerPairForm {
   return {
     enabled: params.enabled,
     adaptive: Boolean(params.adaptive),
+    bboClip: Boolean(params.bboClip),
     notionalUsd: String(params.notionalUsd),
     minEdgeBps: String(params.minEdgeBps),
     exitEdgeBps: String(params.exitEdgeBps),
@@ -229,7 +264,7 @@ export function makerConfigToForm(cfg: MakerConfig, candidates: MakerView['candi
   }
   return {
     on: cfg.on,
-    mode: cfg.mode === 'live' ? 'observe' : cfg.mode,
+    mode: cfg.mode === 'live' ? 'live' : 'observe',
     limits: limitsToForm(cfg.limits),
     paper: paperToForm(cfg.paper),
     pairs,
@@ -281,11 +316,20 @@ export function mergeMakerServerIntoDraft(
   });
 }
 
-export function parseMakerConfigForm(form: MakerConfigForm): Parsed<MakerConfig> {
-  if (form.mode === 'live') {
-    return { ok: false, error: 'M1 阶段仅开放观察模式模拟盘，实盘模式将在 M2 接入' };
+export function parseMakerConfigForm(
+  form: MakerConfigForm,
+  options?: { allowLive?: boolean },
+): Parsed<MakerConfig> {
+  if (form.mode === 'live' && !options?.allowLive) {
+    return { ok: false, error: 'M1 阶段仅开放观察模式模拟盘，实盘模式需实盘通道就绪后在 M2 开启' };
   }
-  const limOut = { requireGrowthMode: form.limits.requireGrowthMode } as Record<string, unknown>;
+  if (!(MAKER_SETTLEMENT_SHIELD_POLICIES as readonly string[]).includes(form.limits.fundingShieldPolicy)) {
+    return { ok: false, error: '整点防毒护盾策略仅支持 pull、widen 或 off' };
+  }
+  const limOut = {
+    requireGrowthMode: form.limits.requireGrowthMode,
+    fundingShieldPolicy: form.limits.fundingShieldPolicy,
+  } as Record<string, unknown>;
   for (const [field, range] of Object.entries(MAKER_LIMIT_RANGES) as [MakerLimitNumericKey, readonly [number, number, boolean, string]][]) {
     const res = parseRangeTuple(form.limits[field], range);
     if (!res.ok) return res;
@@ -301,7 +345,11 @@ export function parseMakerConfigForm(form: MakerConfigForm): Parsed<MakerConfig>
 
   const pairsOut: Record<string, MakerPairParams> = {};
   for (const [pairKey, pairForm] of Object.entries(form.pairs)) {
-    const pOut = { enabled: pairForm.enabled, adaptive: pairForm.adaptive } as Record<string, unknown>;
+    const pOut = {
+      enabled: pairForm.enabled,
+      adaptive: pairForm.adaptive,
+      bboClip: Boolean(pairForm.bboClip),
+    } as Record<string, unknown>;
     for (const [field, range] of Object.entries(MAKER_PAIR_RANGES) as [MakerPairNumericKey, readonly [number, number, boolean, string]][]) {
       const res = parseRangeTuple(pairForm[field], range, `${pairKey} `);
       if (!res.ok) return res;
@@ -324,7 +372,7 @@ export function parseMakerConfigForm(form: MakerConfigForm): Parsed<MakerConfig>
     ok: true,
     value: {
       on: form.on,
-      mode: 'observe',
+      mode: form.mode === 'live' ? 'live' : 'observe',
       limits: limOut as unknown as MakerLimits,
       paper: paperOut as unknown as MakerPaperParams,
       pairs: pairsOut,

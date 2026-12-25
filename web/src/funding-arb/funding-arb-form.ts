@@ -147,7 +147,7 @@ export function validateFundingArbStrategyForm(input: {
   return { ok: true, value: { ...out, strategy } };
 }
 
-function appendNonDefaultStrategyParams(params: URLSearchParams, source: Partial<FundingArbStrategyParams>) {
+export function appendNonDefaultStrategyParams(params: URLSearchParams, source: Partial<FundingArbStrategyParams>) {
   const strat = normalizeStrategyParams(source);
   if (strat.perpLeverage !== FUNDING_ARB_STRATEGY_DEFAULTS.perpLeverage) {
     params.set('perpLeverage', String(strat.perpLeverage));
@@ -161,6 +161,63 @@ function appendNonDefaultStrategyParams(params: URLSearchParams, source: Partial
   if (strat.adlSplitMinUsd !== FUNDING_ARB_STRATEGY_DEFAULTS.adlSplitMinUsd) {
     params.set('adlSplitMinUsd', String(strat.adlSplitMinUsd));
   }
+}
+
+export interface DetailLegPickInput {
+  side: 'long' | 'short';
+  venue: FundingArbVenueId;
+  activeLong: FundingArbVenueId | null;
+  activeShort: FundingArbVenueId | null;
+  /** 当前标的在线腿场所列表（与 detail.legs 年化费率升序一致）。 */
+  availableVenues: readonly FundingArbVenueId[];
+}
+
+export interface DetailLegPickResult {
+  longVenue: FundingArbVenueId | null;
+  shortVenue: FundingArbVenueId | null;
+}
+
+/**
+ * 单币详情页切换做多/做空腿纯状态机：
+ * - 严禁将合成期现腿（hl-spot / hl-staked）设为做空腿；
+ * - 当当前做多腿为合成期现腿且用户将当前做空腿切换为做多腿时，自动选取另一非现货在线场所作为新做空腿（无可用对手空腿时置 null），防止产生 longVenue === shortVenue 触发 HTTP 400。
+ */
+export function resolveDetailLegPick(input: DetailLegPickInput): DetailLegPickResult | null {
+  const { side, venue, activeLong, activeShort, availableVenues } = input;
+  const pickReplacementShort = (excludeLong: FundingArbVenueId): FundingArbVenueId | null => {
+    for (let i = availableVenues.length - 1; i >= 0; i--) {
+      const cand = availableVenues[i]!;
+      if (cand !== excludeLong && !isSyntheticSpotVenue(cand)) return cand;
+    }
+    return null;
+  };
+
+  if (side === 'short') {
+    if (isSyntheticSpotVenue(venue)) return null;
+    if (venue === activeLong) {
+      if (activeShort && activeShort !== venue) {
+        return { longVenue: activeShort, shortVenue: venue };
+      }
+      const fallbackLong = availableVenues.find(v => v !== venue) ?? null;
+      return { longVenue: fallbackLong, shortVenue: venue };
+    }
+    const nextLong = activeLong && activeLong !== venue
+      ? activeLong
+      : (availableVenues.find(v => v !== venue) ?? null);
+    return { longVenue: nextLong, shortVenue: venue };
+  }
+
+  if (venue === activeShort) {
+    if (activeLong && activeLong !== venue && !isSyntheticSpotVenue(activeLong)) {
+      return { longVenue: venue, shortVenue: activeLong };
+    }
+    return { longVenue: venue, shortVenue: pickReplacementShort(venue) };
+  }
+
+  const nextShort = activeShort && activeShort !== venue && !isSyntheticSpotVenue(activeShort)
+    ? activeShort
+    : pickReplacementShort(venue);
+  return { longVenue: venue, shortVenue: nextShort };
 }
 
 function scenarioSearch(source: Partial<FundingArbEconomicsParams>) {

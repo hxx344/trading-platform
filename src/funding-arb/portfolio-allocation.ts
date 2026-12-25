@@ -48,10 +48,11 @@ function slots(account: FundingBudget, params: FundingArbEconomicsParams & Parti
       const perpLev = units(String(params.perpLeverage ?? FUNDING_ARB_STRATEGY_DEFAULTS.perpLeverage));
       const spotBuf = units(String(params.spotUsdcBufferPct ?? FUNDING_ARB_STRATEGY_DEFAULTS.spotUsdcBufferPct));
       if (perpLev <= 0n || spotBuf < 0n) return 0;
-      // 期现总资本占用 = size * (1 + 1/perpLev + spotBuf/100)
-      const denom = size * (perpLev * (units('100') + spotBuf) + units('100') * units('1')) / (perpLev * 100n);
+      // 期现总资本占用 = size * (1 + 1/perpLev + spotBuf/100)：分子与分母同为 S^3 (10^54)，精确约分防 L208 缩放失真
+      const denom = size * (perpLev * (units('100') + spotBuf) + units('100') * units('1'));
       if (denom <= 0n) return 0;
-      return Math.min(max, Number(budget / denom), Number(limit / size));
+      const byCapital = (budget * perpLev * units('100')) / denom;
+      return Math.min(max, Number(byCapital), Number(limit / size));
     }
     const byCapital = budget * leverage * 100n / (size * (units('100') + buffer));
     return Math.min(max, Number(byCapital), Number(limit / size));
@@ -184,7 +185,23 @@ export function allocateFunding(rows: readonly FundingArbOpportunityRow[], accou
       || !fresh(row.longBidAskAt, now, 60_000) || !fresh(row.shortBidAskAt, now, 60_000)
       || !row.longNextFundingAt || row.longNextFundingAt <= now || !row.shortNextFundingAt || row.shortNextFundingAt <= now) continue;
     const verified = e.status === 'verified' && e.feasible && e.depthStatus === 'verified' && fresh(e.depthAt, now, 10_000);
-    if (!verified && !(estimates && e.status === 'estimated' && e.depthStatus === 'pending')) continue;
+    const perpEstimated = e.status === 'estimated' && e.depthStatus === 'pending';
+    const spotEstimated = isSyntheticSpotVenue(row.longVenue)
+      && !isSyntheticSpotVenue(row.shortVenue)
+      && e.depthStatus === 'unsupported'
+      && e.identityVerified
+      && row.longMarketStatus === 'open'
+      && row.shortMarketStatus === 'open'
+      && row.netAnn > 0
+      && !row.stability?.directionFlipped
+      && !(row.historyMeanAnn !== null && row.historyMeanAnn <= 0)
+      && row.cost.complete
+      && row.book.openSpreadBps !== null
+      && row.book.closeSpreadBps !== null
+      && !row.book.crossCurrency
+      && e.longPayments !== null
+      && e.shortPayments !== null;
+    if (!verified && !(estimates && (perpEstimated || spotEstimated))) continue;
     const longs = matches(row.longVenue, row.symbol), shorts = matches(row.shortVenue, row.symbol);
     for (const long of longs) for (const short of shorts) {
       if (multiplicity.get(long.id) !== 1 || multiplicity.get(short.id) !== 1) continue;

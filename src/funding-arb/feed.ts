@@ -936,15 +936,55 @@ export function createFundingArbFeed(options: FundingArbFeedOptions = {}): Fundi
       const lookupStability = (ak: string, lv: FundingArbVenueId, sv: FundingArbVenueId, w: FundingArbWindow) =>
         store.pairStability(ak, lv, sv, w, ts);
 
-      // 选定展示对：优先使用传入的 (longVenue, shortVenue)，否则取当前最优净费差对
+      // 选定展示对：优先使用传入的 (longVenue, shortVenue)，单边指定时按该指定腿在合法对手腿中择优，否则取全市场最优对
       let longLeg: FundingArbVenueLeg | undefined;
       let shortLeg: FundingArbVenueLeg | undefined;
       let chosenLongVenue: FundingArbVenueId | null = detailOpts.longVenue ?? null;
-      let chosenShortVenue: FundingArbVenueId | null = detailOpts.shortVenue ?? null;
+      let chosenShortVenue: FundingArbVenueId | null = detailOpts.shortVenue && !isSyntheticSpotVenue(detailOpts.shortVenue)
+        ? detailOpts.shortVenue
+        : null;
+
+      const buildCandidate = (l: FundingArbVenueLeg, s: FundingArbVenueLeg) => buildOpportunityRow(l, s, assetLegs.length, {
+        ...detailOpts, ...strategyParams, now: ts, lookupSettled: history.lookup(ts), lookupDepth: depth.lookup,
+        window,
+        execMode,
+        varTier,
+        paybackBasis,
+        lookupStability,
+        watchedId: watchlistMap.get(`${parsed.assetKey}\0${l.venue}\0${s.venue}`) ?? null,
+      });
 
       if (chosenLongVenue && chosenShortVenue && chosenLongVenue !== chosenShortVenue) {
         longLeg = assetLegs.find(l => l.venue === chosenLongVenue);
         shortLeg = assetLegs.find(l => l.venue === chosenShortVenue);
+      } else if (chosenLongVenue && !chosenShortVenue) {
+        const fixedLong = assetLegs.find(l => l.venue === chosenLongVenue);
+        if (fixedLong) {
+          const candidates = assetLegs
+            .filter(s => s.venue !== chosenLongVenue && !isSyntheticSpotVenue(s.venue))
+            .map(s => buildCandidate(fixedLong, s))
+            .sort((a, b) => compareOpportunityRows(a, b, 'netDesc'));
+          const top = candidates[0];
+          if (top) {
+            chosenShortVenue = top.shortVenue;
+            longLeg = fixedLong;
+            shortLeg = assetLegs.find(l => l.venue === top.shortVenue);
+          }
+        }
+      } else if (!chosenLongVenue && chosenShortVenue) {
+        const fixedShort = assetLegs.find(l => l.venue === chosenShortVenue);
+        if (fixedShort) {
+          const candidates = assetLegs
+            .filter(l => l.venue !== chosenShortVenue)
+            .map(l => buildCandidate(l, fixedShort))
+            .sort((a, b) => compareOpportunityRows(a, b, 'netDesc'));
+          const top = candidates[0];
+          if (top) {
+            chosenLongVenue = top.longVenue;
+            longLeg = assetLegs.find(l => l.venue === top.longVenue);
+            shortLeg = fixedShort;
+          }
+        }
       } else if (assetLegs.length >= 2) {
         const candidates: FundingArbOpportunityRow[] = [];
         for (let i = 0; i < assetLegs.length; i++) {
@@ -956,15 +996,7 @@ export function createFundingArbFeed(options: FundingArbFeedOptions = {}): Fundi
             if (spotA && spotB) continue;
             const l = spotA ? a : spotB ? b : (a.annualized <= b.annualized ? a : b);
             const s = l === a ? b : a;
-            candidates.push(buildOpportunityRow(l, s, assetLegs.length, {
-              ...detailOpts, ...strategyParams, now: ts, lookupSettled: history.lookup(ts), lookupDepth: depth.lookup,
-              window,
-              execMode,
-              varTier,
-              paybackBasis,
-              lookupStability,
-              watchedId: watchlistMap.get(`${parsed.assetKey}\0${l.venue}\0${s.venue}`) ?? null,
-            }));
+            candidates.push(buildCandidate(l, s));
           }
         }
         candidates.sort((a, b) => compareOpportunityRows(a, b, 'netDesc'));

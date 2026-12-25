@@ -73,6 +73,7 @@ import {
   loadFundingArbPrefs,
   parseFundingArbNumberFilter,
   parseWatchlistDraft,
+  resolveDetailLegPick,
   saveFundingArbPrefs,
   scenarioValues,
   stabilityGradeLabel,
@@ -630,25 +631,12 @@ function FundingArbDetailViewPanel({
   }, [activeLong, activeShort]);
 
   const pickLeg = useCallback((side: 'long' | 'short', venue: FundingArbVenueId) => {
-    if (side === 'short' && isSyntheticSpotVenue(venue)) return;
-    if (side === 'long') {
-      if (venue === activeShort && activeLong && !isSyntheticSpotVenue(activeLong)) {
-        setLongVenue(venue);
-        setShortVenue(activeLong);
-      } else {
-        setLongVenue(venue);
-        if (activeShort && activeShort !== venue) setShortVenue(activeShort);
-      }
-    } else {
-      if (venue === activeLong && activeShort) {
-        setShortVenue(venue);
-        setLongVenue(activeShort);
-      } else {
-        setShortVenue(venue);
-        if (activeLong && activeLong !== venue) setLongVenue(activeLong);
-      }
-    }
-  }, [activeLong, activeShort]);
+    const availableVenues = (detail?.legs ?? []).map(l => l.venue);
+    const next = resolveDetailLegPick({ side, venue, activeLong, activeShort, availableVenues });
+    if (!next) return;
+    setLongVenue(next.longVenue);
+    setShortVenue(next.shortVenue);
+  }, [activeLong, activeShort, detail]);
 
   const handleSaveWatchlist = useCallback(async () => {
     if (!wlDraft || wlSavingRef.current) return;
@@ -770,6 +758,7 @@ function FundingArbDetailViewPanel({
               value={activeLong ?? ''}
               onChange={e => pickLeg('long', e.target.value as FundingArbVenueId)}
             >
+              {activeLong === null ? <option value="" disabled>请选择做多场所</option> : null}
               {detail.legs.map(leg => (
                 <option key={leg.venue} value={leg.venue}>
                   {leg.venueName} ({fmtAnnPct(leg.annualized)})
@@ -795,6 +784,7 @@ function FundingArbDetailViewPanel({
               value={activeShort ?? ''}
               onChange={e => pickLeg('short', e.target.value as FundingArbVenueId)}
             >
+              {activeShort === null ? <option value="" disabled>请选择做空场所</option> : null}
               {detail.legs.filter(leg => !isSyntheticSpotVenue(leg.venue)).map(leg => (
                 <option key={leg.venue} value={leg.venue}>
                   {leg.venueName} ({fmtAnnPct(leg.annualized)})

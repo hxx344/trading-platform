@@ -37,6 +37,7 @@ import {
   draftFromOpportunity,
   parseFundingArbPrefs,
   parseWatchlistDraft,
+  resolveDetailLegPick,
   validateFundingArbStrategyForm,
 } from '../web/src/funding-arb/funding-arb-form.ts';
 
@@ -1130,5 +1131,212 @@ test('前后端参数校验一致（HTTP 路由 vs funding-arb-form）：策略�
     }
   } finally {
     feed.close();
+  }
+});
+
+test('R3 复核回归 [P1-2]：portfolio-allocation 期现合成腿 BigInt 缩放精度（L208）与 estimates=true 组合分配闭环', () => {
+  const feed = createFundingArbFeed({
+    now: () => NOW,
+    asyncHydrate: false,
+    enableExternalFallback: false,
+    hlSpot: () => [
+      { symbol: 'HYPE', bid: 24.995, ask: 25.005, mark: 25.0, updatedAt: NOW - 1_000, volume24hUsd: 120_000_000 },
+    ],
+    perpetual: () => ({
+      running: () => true,
+      liveQuotes: () => [
+        makePerpQuote({
+          exchange: 'hyperliquid',
+          symbol: 'HYPE',
+          base: 'HYPE',
+          quoteCurrency: 'USDC',
+          fundingRate: 0.65 / 8760, // +65% APR，72h 扣摩擦净收益显著为正
+          fundingIntervalHours: 1,
+          bid: 24.995,
+          ask: 25.005,
+          mark: 25.0,
+          takerFeeRate: 0.00045,
+        }),
+      ],
+    }),
+    log: () => {},
+  });
+
+  try {
+    const state = feed.stateView({
+      viewMode: 'allPairs',
+      notional: 10_000,
+      holdingHours: 72,
+      perpLeverage: 10,
+      spotUsdcBufferPct: 12,
+      slippageBps: 2,
+    });
+    assert.ok(state.rows.length >= 1);
+
+    // 1) 精确资本占用 = $10,000 * (1 + 1/10 + 12/100) = $12,200：预算 $12,200 恰好 1 槽位，$12,199.99 为 0 槽位
+    const exactBudgets: FundingBudget[] = [
+      { id: 'b-staked', label: 'HL Staked', venue: 'hl-staked', native: false, budget: '12200', notionalLimit: '50000', blocked: [] },
+      { id: 'b-hl', label: 'HL Perp', venue: 'hyperliquid', native: false, budget: '15000', notionalLimit: '50000', blocked: [] },
+    ];
+    const allocExact = allocateFunding(state.rows, exactBudgets, state.query, 4, true, NOW);
+    assert.equal(allocExact.limits[0], 1, '$12,200 预算按 S^3/S^3 BigInt 约分应恰好算得 1 个 91/9+12%盾期现槽位');
+    assert.equal(allocExact.allocations.length, 1, 'estimates=true 下应成功分配 hl-staked <-> hyperliquid 期现套利对');
+    assert.equal(allocExact.allocations[0]!.row.longVenue, 'hl-staked');
+    assert.equal(allocExact.allocations[0]!.row.shortVenue, 'hyperliquid');
+    assert.equal(allocExact.allocations[0]!.canDraft, false, '未核实多档深度的期现合成腿绝不可开放原生自动下单草稿');
+
+    // 2) 差 $0.01 不足资本占用时（$12,199.99 < $12,200）必须严格为 0 槽位、0 分配（失败路径）
+    const shortBudgets: FundingBudget[] = [
+      { id: 'b-staked', label: 'HL Staked', venue: 'hl-staked', native: false, budget: '12199.99', notionalLimit: '50000', blocked: [] },
+      { id: 'b-hl', label: 'HL Perp', venue: 'hyperliquid', native: false, budget: '15000', notionalLimit: '50000', blocked: [] },
+    ];
+    const allocShort = allocateFunding(state.rows, shortBudgets, state.query, 4, true, NOW);
+    assert.equal(allocShort.limits[0], 0);
+    assert.equal(allocShort.allocations.length, 0);
+
+    // 3) 预算 $24,400 且名义上限 $25,000 时应算得 2 槽位；关闭 estimates=false 时未核实深度的期现腿不进入实盘已核实分配
+    const doubleBudgets: FundingBudget[] = [
+      { id: 'b-staked', label: 'HL Staked', venue: 'hl-staked', native: false, budget: '24400', notionalLimit: '25000', blocked: [] },
+      { id: 'b-hl', label: 'HL Perp', venue: 'hyperliquid', native: false, budget: '30000', notionalLimit: '25000', blocked: [] },
+    ];
+    const allocVerifiedOnly = allocateFunding(state.rows, doubleBudgets, state.query, 4, false, NOW);
+    assert.equal(allocVerifiedOnly.limits[0], 2);
+    assert.equal(allocVerifiedOnly.allocations.length, 0, 'estimates=false 仅接纳 depthStatus=verified 组合');
+  } finally {
+    feed.close();
+  }
+});
+
+test('R3 复核回归 [P1-4]：详情页期现做多腿切空腿为做多时自动避开同所冲突，且后端支持单边指定腿过滤不报 400', async () => {
+  // 场景 A：多永续场所（hl-staked, hl-spot, lighter, hyperliquid）
+  const feedMulti = createFundingArbFeed({
+    now: () => NOW,
+    asyncHydrate: false,
+    enableExternalFallback: false,
+    hlSpot: () => [{ symbol: 'HYPE', bid: 24.99, ask: 25.01, mark: 25.0, updatedAt: NOW - 1_000 }],
+    perpetual: () => ({
+      running: () => true,
+      liveQuotes: () => [
+        makePerpQuote({ exchange: 'lighter', symbol: 'HYPE', base: 'HYPE', fundingRate: 0.14 / 8760, takerFeeRate: 0 }),
+        makePerpQuote({ exchange: 'hyperliquid', symbol: 'HYPE', base: 'HYPE', fundingRate: 0.28 / 8760 }),
+      ],
+    }),
+    log: () => {},
+  });
+
+  // 场景 B：仅单永续场所 + 合成现货腿（hl-staked, hl-spot, hyperliquid）
+  const feedSinglePerp = createFundingArbFeed({
+    now: () => NOW,
+    asyncHydrate: false,
+    enableExternalFallback: false,
+    hlSpot: () => [{ symbol: 'HYPE', bid: 24.99, ask: 25.01, mark: 25.0, updatedAt: NOW - 1_000 }],
+    perpetual: () => ({
+      running: () => true,
+      liveQuotes: () => [
+        makePerpQuote({ exchange: 'hyperliquid', symbol: 'HYPE', base: 'HYPE', fundingRate: 0.28 / 8760 }),
+      ],
+    }),
+    log: () => {},
+  });
+
+  const makeHttpCaller = (f: ReturnType<typeof createFundingArbFeed>) => {
+    const router = registerModuleHttp([
+      fundingArbHttp({
+        fundingIssues: q => f.fundingIssues(q),
+        retryFunding: b => f.retryFunding(b),
+        state: (q, opts) => f.stateView(q, opts),
+        detail: (k, opts) => f.detailView(k, opts),
+        refresh: s => f.refreshNow(s),
+        saveWatchlist: i => f.saveWatchlist(i),
+        deleteWatchlist: id => f.deleteWatchlist(id),
+        alertsView: () => f.alertsView(),
+        saveAlerts: b => f.saveAlerts(b),
+        testAlert: () => f.testAlert(),
+      }),
+    ]);
+    return async (pathWithQuery: string) => {
+      const url = new URL(`http://127.0.0.1${pathWithQuery}`);
+      const matched = router.match('GET', url.pathname)!;
+      return matched.handle({
+        method: 'GET',
+        url,
+        params: matched.params,
+        access: 'session',
+        sessionId: 'test-session',
+        signal: new AbortController().signal,
+        readJson: async () => undefined,
+        guardReply: () => {},
+      }) as Promise<{ status: number; body: { selectedPair: { longVenue: string; shortVenue: string } | null } }>;
+    };
+  };
+
+  try {
+    const callMulti = makeHttpCaller(feedMulti);
+    const initial = await feedMulti.detailView('crypto:HYPE', {
+      longVenue: 'hl-staked',
+      shortVenue: 'hyperliquid',
+    });
+    assert.equal(initial.selectedPair?.longVenue, 'hl-staked');
+    assert.equal(initial.selectedPair?.shortVenue, 'hyperliquid');
+
+    // 1) 当前 activeLong='hl-staked', activeShort='hyperliquid'，点击将 'hyperliquid' 设为做多腿
+    const pickedMulti = resolveDetailLegPick({
+      side: 'long',
+      venue: 'hyperliquid',
+      activeLong: 'hl-staked',
+      activeShort: 'hyperliquid',
+      availableVenues: initial.legs.map(l => l.venue),
+    });
+    assert.deepEqual(pickedMulti, { longVenue: 'hyperliquid', shortVenue: 'lighter' }, '自动切换空腿至另一非现货场所 lighter');
+    const respMulti = await callMulti(buildFundingArbDetailPath({
+      assetKey: 'crypto:HYPE',
+      longVenue: pickedMulti!.longVenue,
+      shortVenue: pickedMulti!.shortVenue,
+    }));
+    assert.equal(respMulti.status, 200);
+    assert.equal(respMulti.body.selectedPair?.longVenue, 'hyperliquid');
+    assert.equal(respMulti.body.selectedPair?.shortVenue, 'lighter');
+
+    // 2) 后端单边传参（仅传 longVenue='hyperliquid' 或仅传 shortVenue='lighter'）均严格按指定腿过滤不忽略
+    const singleLongResp = await callMulti(buildFundingArbDetailPath({
+      assetKey: 'crypto:HYPE',
+      longVenue: 'hyperliquid',
+      shortVenue: null,
+    }));
+    assert.equal(singleLongResp.status, 200);
+    assert.equal(singleLongResp.body.selectedPair?.longVenue, 'hyperliquid');
+    assert.equal(singleLongResp.body.selectedPair?.shortVenue, 'lighter');
+
+    const singleShortResp = await callMulti(buildFundingArbDetailPath({
+      assetKey: 'crypto:HYPE',
+      longVenue: null,
+      shortVenue: 'lighter',
+      hours: 168,
+    }));
+    assert.equal(singleShortResp.status, 200);
+    assert.equal(singleShortResp.body.selectedPair?.longVenue, 'hl-staked');
+    assert.equal(singleShortResp.body.selectedPair?.shortVenue, 'lighter');
+
+    // 3) 极端边界（仅 1 家永续 + 合成现货腿）：切换 hyperliquid 为做多时无合法空腿，shortVenue 置 null，请求返回 200 且 selectedPair=null（绝不发同场所 400，也绝不静默回退到 hl-staked 造成下拉框失步）
+    const callSinglePerp = makeHttpCaller(feedSinglePerp);
+    const initSinglePerp = await feedSinglePerp.detailView('crypto:HYPE');
+    const pickedSinglePerp = resolveDetailLegPick({
+      side: 'long',
+      venue: 'hyperliquid',
+      activeLong: 'hl-staked',
+      activeShort: 'hyperliquid',
+      availableVenues: initSinglePerp.legs.map(l => l.venue),
+    });
+    assert.deepEqual(pickedSinglePerp, { longVenue: 'hyperliquid', shortVenue: null });
+    const respSinglePerp = await callSinglePerp(buildFundingArbDetailPath({
+      assetKey: 'crypto:HYPE',
+      longVenue: pickedSinglePerp!.longVenue,
+      shortVenue: pickedSinglePerp!.shortVenue,
+    }));
+    assert.equal(respSinglePerp.status, 200);
+    assert.equal(respSinglePerp.body.selectedPair, null);
+  } finally {
+    feedMulti.close();
+    feedSinglePerp.close();
   }
 });

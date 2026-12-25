@@ -4,7 +4,7 @@ import { useMemo } from 'react';
 import type { PerpetualDepthVerifyReport } from '../../../src/monitor/perpetual-depth-verify.ts';
 import type { QualityBudget } from '../../../src/vendor/perpetual-fees.ts';
 import { fundingWindowTotal } from '../../../src/vendor/perpetual-funding-history.ts';
-import { evaluateFundingReadiness, pairQualityHistory, type PerpetualQualityReport } from '../../../src/vendor/perpetual-quality.ts';
+import { evaluateFundingReadiness, isShortTermFresh, pairQualityHistory, pairQualityShortTerm, type PerpetualQualityReport } from '../../../src/vendor/perpetual-quality.ts';
 import { perpetualSpreadKey, type PerpetualSpread } from '../../../src/vendor/perpetual-spreads.ts';
 import type { PerpetualExchange } from '../../../src/vendor/perpetual-types.ts';
 import { percent, QuoteAge } from './PerpetualShared.tsx';
@@ -68,9 +68,12 @@ export function PerpetualShortlist({ rows, funding, budget, venues, now, readNow
             : past.status === 'unsupported' ? '不支持' : past.status === 'stale' ? '已过期' : '采集中';
           const depthView = depthEntry ? summarizeDepthEntry(depthEntry, row, targetNotional, funding, now) : null;
           const history = pairQualityHistory(row, qualityReport ?? null);
+          const st = pairQualityShortTerm(row, qualityReport ?? null);
           const readiness = funding ? evaluateFundingReadiness({
             row,
             history,
+            shortTerm: st,
+            reportGeneratedAt: qualityReport?.generatedAt ?? null,
             depthStatus: depthEntry?.status ?? null,
             depthBreakEvenHours: depthView?.breakEvenHours ?? null,
             depthNet24hPct: depthView?.net24hPct ?? null,
@@ -78,9 +81,9 @@ export function PerpetualShortlist({ rows, funding, budget, venues, now, readNow
             funding7dNetPct: comparison7d,
             now,
           }) : null;
-          const st = history?.shortTerm;
-          const stSec = st && st.lastAt !== null && now - st.lastAt <= 15_000
-            ? (funding ? st.continuousPositiveFundingSec : st.continuousPositiveSpreadSec)
+          const stFresh = isShortTermFresh(st, now, 75_000, qualityReport?.generatedAt ?? null);
+          const stSec = stFresh && (funding ? st!.positiveFundingRatio !== null : st!.positiveSpreadRatio !== null)
+            ? (funding ? st!.continuousPositiveFundingSec : st!.continuousPositiveSpreadSec)
             : null;
           return <button className="perp-pick" key={perpetualSpreadKey(row)} type="button" onClick={() => onInspect(row)}>
             <strong>{row.base}<small>{row.long.quoteCurrency}</small></strong>

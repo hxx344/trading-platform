@@ -70,7 +70,7 @@ export function PerpetualStatusNotices(props: PerpetualStatusNoticesProps) {
     effectiveScannerSort, sortNeedsFx,
     fx, fxError, filters, fundingHistoryError, marketMetricsError, now,
   } = props;
-  const rejected = categoryRankingLength - rankingLength - rangePending - rangeMissing;
+  const rejected = Math.max(0, categoryRankingLength - rankingLength - rangePending - rangeMissing - truthPending);
   const warning = expired || error || problem || props.interrupted || dataStatus === 'unavailable' || dataStatus === 'snapshot';
   const current = !props.paused && (dataStatus === 'live' || dataStatus === 'partial');
 

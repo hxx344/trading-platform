@@ -9,13 +9,24 @@ import type { PerpetualQualityReport } from '../../../src/vendor/perpetual-quali
 
 export const PERPETUAL_QUALITY_PATH = '/api/monitor/perpetual/quality';
 
-export function usePerpetualQuality(pairs: QualityPairRequest[], active: boolean, onExpired: () => void, positioning = true) {
-  const [report, setReport] = useState<(PerpetualQualityReport & { storageError?: string }) | null>(null);
+export type PerpetualQualityReportState = (PerpetualQualityReport & { storageError?: string }) | null;
+
+export function usePerpetualQualitySync(
+  pairs: QualityPairRequest[],
+  active: boolean,
+  onExpired: () => void,
+  onReport: (report: PerpetualQualityReportState) => void,
+  positioning = true,
+  refreshIntervalMs = 60_000,
+) {
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState('');
   const [reason, setReason] = useState('');
   const controls = useRef<ReturnType<typeof startPerpetualQualityFeed> | null>(null);
   const wantsPositioning = useRef(positioning);
+  const onReportRef = useRef(onReport);
+  onReportRef.current = onReport;
+  const initialRefreshMs = useRef(refreshIntervalMs);
   useEffect(() => {
     const enabled = positioning && !wantsPositioning.current;
     wantsPositioning.current = positioning;
@@ -27,6 +38,7 @@ export function usePerpetualQuality(pairs: QualityPairRequest[], active: boolean
 
   useEffect(() => {
     const feed = startPerpetualQualityFeed({
+      refreshIntervalMs: initialRefreshMs.current,
       load: async (requested, signal) => {
         let value: PerpetualQualityReport & { storageError?: string };
         try {
@@ -41,11 +53,13 @@ export function usePerpetualQuality(pairs: QualityPairRequest[], active: boolean
         if (value?.schemaVersion !== 1 || !Number.isFinite(value.generatedAt) || records.some(record => !record || typeof record !== 'object' || Array.isArray(record))) { setReason('质量资料格式异常'); throw new Error('质量资料格式异常'); }
         return value;
       },
-      onData: setReport, onError: setError, onLoading: setLoading,
+      onData: next => onReportRef.current(next), onError: setError, onLoading: setLoading,
     });
     controls.current = feed;
     return () => { feed.stop(); controls.current = null; };
   }, []);
+
+  useEffect(() => { controls.current?.setRefreshInterval(refreshIntervalMs); }, [refreshIntervalMs]);
 
   useEffect(() => { controls.current?.setPairs(JSON.parse(requestKey) as QualityPairRequest[]); }, [requestKey]);
 
@@ -55,5 +69,11 @@ export function usePerpetualQuality(pairs: QualityPairRequest[], active: boolean
     return () => { stop(); controls.current?.setActive(false); };
   }, [active]);
   const failure = error && reason ? `${reason.replace(/[。.]$/, '')}。${error}` : error;
-  return { report, loading, error: failure };
+  return { loading, error: failure };
+}
+
+export function usePerpetualQuality(pairs: QualityPairRequest[], active: boolean, onExpired: () => void, positioning = true, refreshIntervalMs = 60_000) {
+  const [report, setReport] = useState<PerpetualQualityReportState>(null);
+  const { loading, error } = usePerpetualQualitySync(pairs, active, onExpired, setReport, positioning, refreshIntervalMs);
+  return { report, loading, error };
 }

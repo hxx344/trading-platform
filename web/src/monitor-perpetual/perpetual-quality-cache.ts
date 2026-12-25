@@ -31,12 +31,20 @@ export function createPerpetualQualityCache(limit = 120) {
         if (history) {
           const badSpread = aheadOfReport(history.spread.lastAt), badFunding = aheadOfReport(history.funding.lastAt);
           const badConvergence = history.convergence && aheadOfReport(history.convergence.lastAt);
-          next.pairs[key] = badSpread || badFunding || badConvergence ? {
+          const st = history.shortTerm;
+          const badShortTerm = st ? (aheadOfReport(st.lastAt) || (st.lastAt !== null && report.generatedAt - st.lastAt > 10_000)) : false;
+          const nextShortTerm = st
+            ? badShortTerm
+              ? { ...st, lastAt: null, continuousPositiveSpreadSec: 0, continuousPositiveFundingSec: 0, reportAt: report.generatedAt }
+              : { ...st, reportAt: report.generatedAt }
+            : undefined;
+          next.pairs[key] = badSpread || badFunding || badConvergence || st ? {
             ...history,
             spread: badSpread ? { ...history.spread, lastAt: null } : history.spread,
             funding: badFunding ? { ...history.funding, lastAt: null } : history.funding,
             ...(badConvergence ? { convergence: { ...history.convergence!, lastAt: null } } : {}),
             ...(badSpread ? { priceSeries: undefined } : {}),
+            ...(nextShortTerm ? { shortTerm: nextShortTerm } : {}),
           } : history;
         }
       }

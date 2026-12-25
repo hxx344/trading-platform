@@ -3,8 +3,9 @@ import { Fragment, type ReactNode } from 'react';
 import type { PerpetualDepthVerifyReport } from '../../../src/monitor/perpetual-depth-verify.ts';
 import type { CapitalAssumptions } from '../../../src/vendor/capital-metrics.mjs';
 import type { PerpetualFundingHistoryReport } from '../../../src/vendor/perpetual-funding-history.ts';
+import type { PerpetualFxSnapshot } from '../../../src/vendor/perpetual-fx.ts';
 import type { PerpetualMarketMetricsLeg } from '../../../src/vendor/perpetual-market-metrics.ts';
-import { pairQualityHistory, type OpportunityQuality, type PerpetualQualityReport } from '../../../src/vendor/perpetual-quality.ts';
+import { pairQualityHistory, pairQualityShortTerm, type OpportunityQuality, type PerpetualQualityReport } from '../../../src/vendor/perpetual-quality.ts';
 import type { PerpetualScannerDataReport } from '../../../src/vendor/perpetual-scanner-data.ts';
 import { perpetualSpreadKey, type PerpetualFilters, type PerpetualSpread } from '../../../src/vendor/perpetual-spreads.ts';
 import type { PerpetualExchange, PerpetualPriceMode, PerpetualQuote } from '../../../src/vendor/perpetual-types.ts';
@@ -32,6 +33,7 @@ export interface PerpetualScannerTableProps {
   rows: readonly PerpetualSpread[];
   venues: Map<string, PerpetualExchange>;
   allVenues: Map<string, PerpetualExchange>;
+  fx?: PerpetualFxSnapshot | null;
   now: number;
   readNow: () => number;
   staleAfterMs: number;
@@ -96,7 +98,7 @@ export interface PerpetualScannerTableProps {
 
 export function PerpetualScannerTable(props: PerpetualScannerTableProps) {
   const {
-    view, fundingSort, netSort, filters, totalItems, quotes, quoteRows, rows, venues, allVenues,
+    view, fundingSort, netSort, filters, totalItems, quotes, quoteRows, rows, venues, allVenues, fx = null,
     now, readNow, staleAfterMs, dataStatus, dataGeneratedAt, paused, previewOnly, expanded, previewKey,
     visibleColumns, hasPairColumn, activeSort, varModeActive, varPrefs, varStatsUnsupported,
     activeVarMetaByKey, activeVarRestAt, activeVarStaleAfterMs, nativeSpreadAvailable, crossExAvailable,
@@ -123,7 +125,7 @@ export function PerpetualScannerTable(props: PerpetualScannerTableProps) {
         </select>
       </div>
     </header> : null}
-    {view === 'quotes' ? <><p className="perp-quotes-caption">平台组合与价差阈值仅影响排名。此处保留原始合约单位，独立合约不参与跨所比较。</p><div className="perp-table-wrap"><QuoteDetails quotes={quoteRows} venues={venues} mode={filters.priceMode} now={now} staleAfterMs={staleAfterMs} standalone/>{!quoteRows.length ? <div className="perp-empty"><strong>暂无符合条件的报价</strong><p>{!dataStatus || !quotes.length ? emptyMessage : '可以调整币种搜索或交易所筛选。'}</p></div> : null}</div></> : <div className="perp-table-wrap scanner-table-wrap" tabIndex={0} role="region" aria-label="套利组合表格，可横向滚动"><table className="perp-table perp-scanner-table"><thead><tr><th scope="col">币种</th>{visibleColumns.map(column => {
+    {view === 'quotes' ? <><p className="perp-quotes-caption">平台组合与价差阈值仅影响排名。此处保留原始合约单位，独立合约不参与跨所比较。</p><div className="perp-table-wrap"><QuoteDetails quotes={quoteRows} venues={venues} mode={filters.priceMode} now={now} staleAfterMs={staleAfterMs} standalone fx={fx}/>{!quoteRows.length ? <div className="perp-empty"><strong>暂无符合条件的报价</strong><p>{!dataStatus || !quotes.length ? emptyMessage : '可以调整币种搜索或交易所筛选。'}</p></div> : null}</div></> : <div className="perp-table-wrap scanner-table-wrap" tabIndex={0} role="region" aria-label="套利组合表格，可横向滚动"><table className="perp-table perp-scanner-table"><thead><tr><th scope="col">币种</th>{visibleColumns.map(column => {
       if (column.id === 'tradeEntry') return <th key={column.id} scope="col" data-column={column.id}>交易入口<small>仅预填合约</small></th>;
       const sortable = (sortableScannerColumns.has(column.id) || (varModeActive && column.id === 'fundingStability')) ? column.id as ScannerSortColumn : null;
       const sorted = activeSort.column === column.id;
@@ -151,6 +153,7 @@ export function PerpetualScannerTable(props: PerpetualScannerTableProps) {
         const quality = isVar ? null : qualities.get(rowKey)!;
         const isFavorite = favoritePairs.has(rowKey);
         const history = isVar ? undefined : pairQualityHistory(row, qualityReport);
+        const shortTerm = isVar ? undefined : pairQualityShortTerm(row, qualityReport);
         const fundingSpread = fundingDifference(row, now);
         const fundingScenario = isVar ? undefined : fundingScenarios?.get(rowKey);
         const annualized = annualizedFundingPercent(fundingSpread);
@@ -160,7 +163,7 @@ export function PerpetualScannerTable(props: PerpetualScannerTableProps) {
         const rowGroup = rowGroups.get(rowKey);
         const cells = buildScannerRowCells({
           row, rowKey, pairLabel, isVar, varMeta, varNativeMeta, nativeImportOptions, crossExAvailable, readNow, now, paused,
-          staleAfterMs, allVenues, filters, netSort, fundingSort, targetNotional, depthEntry: isVar ? undefined : depthReport?.items[rowKey], quality, history, fundingSpread, annualized,
+          staleAfterMs, allVenues, filters, netSort, fundingSort, targetNotional, depthEntry: isVar ? undefined : depthReport?.items[rowKey], quality, history, shortTerm, qualityGeneratedAt: qualityReport?.generatedAt ?? null, fundingSpread, annualized,
           rowCapital, rowRoc, breakEven, capitalAssumptions, principal, varPrefs, varStatsUnsupported,
           effectivePageMetrics, fundingHistoryReport, scannerHistoryHours, scannerData,
           onInspect: (target, toggle, tab) => onInspect(target, toggle, tab),

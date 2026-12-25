@@ -10,8 +10,9 @@ import { usePerpetualFx } from './use-perpetual-fx.ts';
 import { usePerpetualMarketMetrics } from './use-perpetual-market-metrics.ts';
 import { usePerpetualFundingHistory } from './use-perpetual-funding-history.ts';
 import { usePerpetualScannerData } from './use-perpetual-scanner-data.ts';
-import { usePerpetualQuality } from './use-perpetual-quality.ts';
-import { usePerpetualDepthVerify } from './use-perpetual-depth-verify.ts';
+import { usePerpetualQualitySync, type PerpetualQualityReportState } from './use-perpetual-quality.ts';
+import { usePerpetualDepthVerifySync } from './use-perpetual-depth-verify.ts';
+import type { PerpetualDepthVerifyReport } from '../../../src/monitor/perpetual-depth-verify.ts';
 import { rankingBasis, staleConversion } from './perpetual-preview.ts';
 import { evaluateOpportunityQuality, pairQualityHistory, qualityPairKey } from '../../../src/vendor/perpetual-quality.ts';
 import { compileScannerRanges, delistingDue, evaluateScannerRanges, parseScannerRangeInputs, type ScannerRangeId } from './perpetual-scanner-filters.ts';
@@ -27,7 +28,8 @@ import type { PerpetualQuote, PerpetualSnapshot } from '../../../src/vendor/perp
 import { defaultScannerPreferences, groupScannerRows, SCANNER_GROUP_PAGE_SIZE, SCANNER_ROW_BUDGET, scannerPairCategory, scannerQuoteCategory, type ScannerCategoryId, type ScannerColumnId, type ScannerRowGroup } from './perpetual-scanner.ts';
 import {
   buildTruthPreset, countActiveTruthGuards, crossExPresetVenues, defaultPerpetualTruthPreferences,
-  evaluateRowTruthState, mergeTruthIntoFilters, type PerpetualTruthPreferences, type TruthPresetId,
+  evaluateRowTruthState, mergeTruthIntoFilters, selectDepthVerifyPairs, selectQualityPairs,
+  type PerpetualTruthPreferences, type TruthPresetId,
 } from './perpetual-truth.ts';
 import { shortlistOpportunities } from './perpetual-shortlist.ts';
 import {
@@ -212,7 +214,8 @@ export function PerpetualPanel({ onExpired, nativeSpreadAvailable = false, cross
   const selected = useMemo(() => filters.exchanges === null ? null : new Set(filters.exchanges), [filters.exchanges]);
   const favorites = useMemo(() => new Set(filters.favorites), [filters.favorites]);
   const favoritePairs = useMemo(() => new Set(filters.favoritePairs ?? []), [filters.favoritePairs]);
-  const { data: fx, error: fxError } = usePerpetualFx(!!data && opportunitiesActive && (filters.crossCurrency || (view === "rank" && ranges.valid && (ranges.needsFx || sortRequirements.needsFx))) && !paused, onExpired, data?.streamId);
+  const needsTopBookFx = view === "rank" && Boolean(truthPrefs.minTopBookUsd && truthPrefs.minTopBookUsd > 0);
+  const { data: fx, error: fxError } = usePerpetualFx(!!data && opportunitiesActive && (filters.crossCurrency || needsTopBookFx || (view === "rank" && ranges.valid && (ranges.needsFx || sortRequirements.needsFx))) && !paused, onExpired, data?.streamId);
   const netSort = filters.sortBy === "net";
   const fundingSort = filters.sortBy === "funding";
   const selectRanking = useMemo(() => createPerpetualRankingSelector(), []);
@@ -339,10 +342,13 @@ export function PerpetualPanel({ onExpired, nativeSpreadAvailable = false, cross
     priceMode: filters.priceMode, staleAfterMs: data?.staleAfterMs ?? 30_000, capital: capitalAssumptions,
     varMetaByKey: activeVarMetaByKey,
   }), [paused, effectiveScannerSort, sortUsesAsyncTruth, rangeSelection.matching, effectiveScannerMetrics, scannerData, fx, now, netSort, fundingSort, filters.priceMode, data?.staleAfterMs, capitalAssumptions, activeVarMetaByKey]);
+  const [qualityReport, setQualityReport] = useState<PerpetualQualityReportState>(null);
+  const [depthReportRaw, setDepthReportRaw] = useState<PerpetualDepthVerifyReport | null>(null);
+  const depthReport = depthReportRaw && depthReportRaw.notional === Math.round(truthPrefs.targetNotional) ? depthReportRaw : null;
   const shortlistLeadRows = useMemo(() => {
     if (paused || view !== "rank" || filters.priceMode !== "book" || !data || !now) return emptySpreads;
-    return shortlistOpportunities(rangeSelection.matching, fundingSort, qualityBudget, now, data.staleAfterMs).leaders.map(item => item.row);
-  }, [paused, view, filters.priceMode, data, now, rangeSelection.matching, fundingSort, qualityBudget]);
+    return shortlistOpportunities(rangeSelection.matching, fundingSort, qualityBudget, now, data.staleAfterMs, { depthReport }).leaders.map(item => item.row);
+  }, [paused, view, filters.priceMode, data, now, rangeSelection.matching, fundingSort, qualityBudget, depthReport]);
   const preliminaryPageRows = useMemo(() => {
     if (view !== "rank") return emptySpreads;
     if (truthPostFilterActive || sortUsesAsyncTruth) return preliminaryRanking.slice(0, SCANNER_ROW_BUDGET);
@@ -359,54 +365,43 @@ export function PerpetualPanel({ onExpired, nativeSpreadAvailable = false, cross
     const p = Math.max(1, Math.min(paused ? inspection.page : page, totalPrelimPages));
     return preliminaryRanking.slice((p - 1) * 30, p * 30);
   }, [view, truthPostFilterActive, sortUsesAsyncTruth, preliminaryRanking, scanner.groupByBase, paused, inspection, page, openGroup]);
-  const qualityPairs = useMemo(() => {
-    const merged: PerpetualSpread[] = [];
-    const seen = new Set<string>();
-    const push = (row: PerpetualSpread) => {
-      if (isVariationalRow(row) || merged.length >= SCANNER_ROW_BUDGET) return;
-      const key = perpetualSpreadKey(row);
-      if (seen.has(key)) return;
-      seen.add(key);
-      merged.push(row);
-    };
-    for (const row of shortlistLeadRows) push(row);
-    for (const row of preliminaryPageRows) push(row);
-    return merged.map(row => ({
-      base: row.base,
-      longKey: `${row.long.exchange}:${row.long.symbol}`,
-      shortKey: `${row.short.exchange}:${row.short.symbol}`,
-      longListedAt: row.long.listedAt,
-      shortListedAt: row.short.listedAt,
-      ...(perpetualSpreadKey(row) === expanded ? { includeSeries: true } : {}),
-    }));
-  }, [shortlistLeadRows, preliminaryPageRows, expanded]);
-  const depthVerifyPairs = useMemo(() => {
-    const out: { base: string; longKey: string; shortKey: string }[] = [];
-    const seen = new Set<string>();
-    const push = (row: PerpetualSpread) => {
-      if (isVariationalRow(row) || out.length >= 12) return;
-      const key = perpetualSpreadKey(row);
-      if (seen.has(key)) return;
-      seen.add(key);
-      out.push({ base: row.base, longKey: `${row.long.exchange}:${row.long.symbol}`, shortKey: `${row.short.exchange}:${row.short.symbol}` });
-    };
-    for (const row of shortlistLeadRows) push(row);
-    for (const row of preliminaryPageRows) push(row);
-    return out;
-  }, [shortlistLeadRows, preliminaryPageRows]);
+  const qualityPairs = useMemo(() => selectQualityPairs({
+    leadRows: shortlistLeadRows,
+    pageRows: preliminaryPageRows,
+    allRows: preliminaryRanking,
+    truth: truthPrefs,
+    fundingMode: fundingSort,
+    qualityReport,
+    depthReport,
+    now,
+    expanded,
+    limit: SCANNER_ROW_BUDGET,
+  }), [shortlistLeadRows, preliminaryPageRows, preliminaryRanking, truthPrefs, fundingSort, qualityReport, depthReport, now, expanded]);
+  const depthVerifyPairs = useMemo(() => selectDepthVerifyPairs({
+    leadRows: shortlistLeadRows,
+    pageRows: preliminaryPageRows,
+    allRows: preliminaryRanking,
+    onlyDepthVerified: truthPrefs.onlyDepthVerified,
+    depthReport,
+    now,
+    limit: 12,
+  }), [shortlistLeadRows, preliminaryPageRows, preliminaryRanking, truthPrefs.onlyDepthVerified, depthReport, now]);
+  const fastQualityRefresh = Boolean(truthPrefs.minPersistenceSec && truthPrefs.minPersistenceSec > 0);
   const needsQualityFeed = opportunitiesActive && view === "rank" && qualityPairs.length > 0 && (
     scanner.columns.includes("quality")
     || scanner.columns.includes("fundingStability")
-    || Boolean(truthPrefs.minPersistenceSec)
+    || fastQualityRefresh
     || shortlistLeadRows.length > 0
     || paused
     || toolsOpen
   );
-  const { report: qualityReport, loading: qualityLoading, error: qualityError } = usePerpetualQuality(
+  const { loading: qualityLoading, error: qualityError } = usePerpetualQualitySync(
     qualityPairs,
     needsQualityFeed,
     onExpired,
+    setQualityReport,
     scanner.columns.includes("quality") || effectiveScannerSort?.column === "quality" || paused || toolsOpen,
+    fastQualityRefresh ? 10_000 : 60_000,
   );
   const depthVerifyActive = opportunitiesActive && view === "rank" && !paused && filters.priceMode === "book" && depthVerifyPairs.length > 0 && (
     scanner.columns.includes("depth")
@@ -414,12 +409,13 @@ export function PerpetualPanel({ onExpired, nativeSpreadAvailable = false, cross
     || effectiveScannerSort?.column === "depth"
     || shortlistLeadRows.length > 0
   );
-  const { report: depthReport, error: depthVerifyError } = usePerpetualDepthVerify(
+  const { error: depthVerifyError } = usePerpetualDepthVerifySync(
     depthVerifyPairs,
     truthPrefs.targetNotional,
     qualityBudget.takerOverrides,
     depthVerifyActive,
     onExpired,
+    setDepthReportRaw,
     data?.streamId,
   );
   const truthSelection = useMemo(() => {
@@ -845,6 +841,7 @@ export function PerpetualPanel({ onExpired, nativeSpreadAvailable = false, cross
         rows={rows}
         venues={venues}
         allVenues={allVenues}
+        fx={fx}
         now={now}
         readNow={readNow}
         staleAfterMs={data?.staleAfterMs ?? 30_000}
@@ -894,7 +891,7 @@ export function PerpetualPanel({ onExpired, nativeSpreadAvailable = false, cross
           <LazyBoundary key={`${perpetualSpreadKey(row)}:${isVar ? (detailTab === "quotes" ? "quotes" : "execution") : detailTab}`} what={isVar ? "Variational 组合详情" : "组合详情"} className="perp-notice"><Suspense fallback={<p role="status">{isVar ? "正在加载 Variational 组合详情…" : "正在加载组合详情…"}</p>}>
             {isVar
               ? detailTab === "quotes"
-                ? <><PerpetualVarQuoteBanner meta={varMeta!} restAt={activeVarRestAt}/><QuoteDetails quotes={detailQuotes} venues={allVenues} mode={filters.priceMode} now={now} staleAfterMs={data?.staleAfterMs ?? 30_000}/></>
+                ? <><PerpetualVarQuoteBanner meta={varMeta!} restAt={activeVarRestAt}/><QuoteDetails quotes={detailQuotes} venues={allVenues} mode={filters.priceMode} now={now} staleAfterMs={data?.staleAfterMs ?? 30_000} fx={fx}/></>
                 : <PerpetualVarDetail meta={varMeta!} pageWindow={varPrefs.stabilityWindow} restAt={activeVarRestAt} statsUnsupported={varStatsUnsupported} onExpired={onExpired}/>
               : detailTab === "execution"
                 ? (() => {
@@ -908,7 +905,7 @@ export function PerpetualPanel({ onExpired, nativeSpreadAvailable = false, cross
                   ? <QualityEvidence row={row} report={qualityReport} quality={quality!} venues={venues} now={now} slippagePercent={qualityBudget.slippagePercent}/>
                   : detailTab === "exit"
                     ? <PerpetualExit onExpired={onExpired} long={row.long} short={row.short} budget={qualityBudget} active={opportunitiesActive} now={now} onRegistered={() => { leaveChart("positions"); document.getElementById("perp-positions-tab")?.focus(); }}/>
-                    : <QuoteDetails quotes={detailQuotes} venues={venues} mode={filters.priceMode} now={now} staleAfterMs={data?.staleAfterMs ?? 30_000}/>}
+                    : <QuoteDetails quotes={detailQuotes} venues={venues} mode={filters.priceMode} now={now} staleAfterMs={data?.staleAfterMs ?? 30_000} fx={fx}/>}
           </Suspense></LazyBoundary>
         )}
         onUpdateFilters={updateFilters}

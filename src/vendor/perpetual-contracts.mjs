@@ -95,7 +95,7 @@ function delistingMetadata(exchange, row) {
 /** Explicit reduce-only / open-restriction metadata separate from final delisting deadlines.
  * Gate delisting_time (seconds) marks reduce-only start; Bitget limitOpenTime (ms, -1 normal) marks open-order halt.
  */
-function reduceOnlyMetadata(exchange, row, now) {
+function reduceOnlyMetadata(exchange, row, now = Date.now()) {
   let reduceOnlyAt = null;
   if (exchange === 'gate') reduceOnlyAt = timestamp(row.delisting_time, 's');
   else if (exchange === 'bitget') reduceOnlyAt = timestamp(row.limitOpenTime, 'ms');

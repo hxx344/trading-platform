@@ -83,7 +83,7 @@ export function resolveTakerFee(quote: TakerFeeQuote, overrides: TakerFeeOverrid
 }
 
 /** Four taker fills, on equal per-leg notional; exit prices are still unknown. */
-export function pairTakerFees(row: { long: PerpetualQuote; short: PerpetualQuote }, overrides: TakerFeeOverrides, now: number): PairTakerFees {
+export function pairTakerFees(row: { long: TakerFeeQuote; short: TakerFeeQuote }, overrides: TakerFeeOverrides, now: number): PairTakerFees {
   const long = resolveTakerFee(row.long, overrides, now), short = resolveTakerFee(row.short, overrides, now);
   return { long, short, roundTripPercent: long.percent === null || short.percent === null ? null : 2 * (long.percent + short.percent) };
 }

@@ -3,7 +3,7 @@ import type { PerpetualDepthVerifyEntry } from '../../../src/monitor/perpetual-d
 import type { CapitalAssumptions } from '../../../src/vendor/capital-metrics.mjs';
 import type { PerpetualFundingHistoryReport } from '../../../src/vendor/perpetual-funding-history.ts';
 import type { PerpetualMarketMetricsLeg } from '../../../src/vendor/perpetual-market-metrics.ts';
-import type { OpportunityQuality, PairQualityHistory } from '../../../src/vendor/perpetual-quality.ts';
+import { isShortTermFresh, type OpportunityQuality, type PairQualityHistory, type PairShortTermStats } from '../../../src/vendor/perpetual-quality.ts';
 import { scannerDataHistoryForPair, type PerpetualScannerDataReport } from '../../../src/vendor/perpetual-scanner-data.ts';
 import type { PerpetualFilters, PerpetualSpread } from '../../../src/vendor/perpetual-spreads.ts';
 import type { PerpetualExchange } from '../../../src/vendor/perpetual-types.ts';
@@ -46,6 +46,8 @@ export interface BuildScannerCellsArgs {
   depthEntry: PerpetualDepthVerifyEntry | undefined;
   quality: OpportunityQuality | null;
   history: PairQualityHistory | undefined;
+  shortTerm?: PairShortTermStats | undefined;
+  qualityGeneratedAt?: number | null;
   fundingSpread: number | null;
   annualized: number | null;
   rowCapital: ScannerRowCapital;
@@ -66,7 +68,7 @@ export interface BuildScannerCellsArgs {
 export function buildScannerRowCells(args: BuildScannerCellsArgs): Record<ScannerColumnId | 'tradeEntry', ReactNode> {
   const {
     row, pairLabel, isVar, varMeta, varNativeMeta, nativeImportOptions, crossExAvailable, readNow, now, paused,
-    staleAfterMs, allVenues, filters, netSort, fundingSort, targetNotional, depthEntry, quality, history, fundingSpread, annualized,
+    staleAfterMs, allVenues, filters, netSort, fundingSort, targetNotional, depthEntry, quality, history, shortTerm: rowShortTerm, qualityGeneratedAt = null, fundingSpread, annualized,
     rowCapital, rowRoc, breakEven, capitalAssumptions, principal, varPrefs, varStatsUnsupported,
     effectivePageMetrics, fundingHistoryReport, scannerHistoryHours, scannerData,
     onInspect, onOpenChart,
@@ -83,9 +85,10 @@ export function buildScannerRowCells(args: BuildScannerCellsArgs): Record<Scanne
   const shortMetric = metricForQuote(row.short, effectivePageMetrics?.[historyPair.shortKey]);
   const varStab = varMeta?.stability ?? null;
   const depthView = isVar ? null : summarizeDepthEntry(depthEntry, row, targetNotional, fundingSort, now);
-  const shortTerm = history?.shortTerm;
-  const shortTermSec = shortTerm && shortTerm.lastAt !== null && now - shortTerm.lastAt <= 15_000
-    ? (fundingSort ? shortTerm.continuousPositiveFundingSec : shortTerm.continuousPositiveSpreadSec)
+  const shortTerm = rowShortTerm ?? history?.shortTerm;
+  const shortTermFresh = isShortTermFresh(shortTerm, now, 75_000, qualityGeneratedAt);
+  const shortTermSec = shortTermFresh && (fundingSort ? shortTerm!.positiveFundingRatio !== null : shortTerm!.positiveSpreadRatio !== null)
+    ? (fundingSort ? shortTerm!.continuousPositiveFundingSec : shortTerm!.continuousPositiveSpreadSec)
     : null;
   const topBookSummary = row.longTopNotionalUsd != null || row.shortTopNotionalUsd != null
     ? `一档 ${formatCompactUsd(row.longTopNotionalUsd)} / ${formatCompactUsd(row.shortTopNotionalUsd)}`

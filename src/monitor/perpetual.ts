@@ -44,6 +44,7 @@ import { createPerpetualExecutionService, type PerpetualExecutionOptions, type P
 import type { MarketDepthResult } from '../vendor/perpetual-estimates.mjs';
 import { createPerpetualPersistence } from './perpetual-persistence.ts';
 import { createPerpetualDepthVerifyService, type PerpetualDepthVerifyReport } from './perpetual-depth-verify.ts';
+import type { PerpetualFxSnapshot } from '../vendor/perpetual-fx.ts';
 import { createPerpetualMarketMetricsService, type PerpetualContractMetricsStore } from '../vendor/perpetual-market-metrics-service.mjs';
 import { createPerpetualFundingHistoryService, type PerpetualFundingHistoryStore } from '../vendor/perpetual-funding-history-service.mjs';
 import { createPerpetualFundingReader } from '../vendor/perpetual-funding-reader.mjs';
@@ -335,12 +336,15 @@ export function createPerpetualMonitor(options: PerpetualOptions = {}) {
     }),
     positioningFetch: remote?.positioning ?? qualityOptions?.positioningFetch ?? (qualityFetch ? (quote, options) => fetchPositioning(quote, { ...options, fetchImpl: qualityFetch }) : fetchPositioning),
   });
+  let lastFx: PerpetualFxSnapshot | null = null;
+  const captureFx = <T extends PerpetualFxSnapshot | null>(promise: Promise<T>): Promise<T> =>
+    promise.then(value => { if (value && typeof value === 'object' && 'rates' in value) lastFx = value; return value; });
   const depthVerifyService = createPerpetualDepthVerifyService({
     getLiveQuotes: () => monitor.liveQuotes(),
     getQuote: (exchange, symbol) => quotes.get(`${exchange}:${symbol}`),
     getMarket,
     readBackgroundBooks: legs => bgBooksReader ? bgBooksReader(legs) : Promise.resolve(null),
-    readFx: () => execution ? execution.fx().catch(() => null) : Promise.resolve(null),
+    readFx: () => execution ? captureFx(execution.fx()).catch(() => null) : Promise.resolve(null),
     clock,
     shouldDeferAuxiliary: isAuxiliaryDeferred,
     ...(options.depthVerify?.intervalMs ? { intervalMs: options.depthVerify.intervalMs } : {}),
@@ -537,7 +541,7 @@ export function createPerpetualMonitor(options: PerpetualOptions = {}) {
       // The workbench checks the paper positions on its broadcast timer too; the service observes at most once a minute.
       let nextWarm = 0, nextHistory = 0;
       broadcastTimer = setInterval(() => {
-        if (running && generation === feedRun) persistence.observe(monitor.liveQuotes(), clock());
+        if (running && generation === feedRun) persistence.observe(monitor.liveQuotes(), clock(), lastFx);
         void opportunityAlerts.check().catch(() => undefined);
         // A failed save keeps the broadcast going; the log gets one line when saving starts or stops failing (the page shows it too).
         // A pending import is merged first, in the same chain, so it never runs beside a check.
@@ -584,7 +588,7 @@ export function createPerpetualMonitor(options: PerpetualOptions = {}) {
       const paperStopping = adopting ? adopting.then(() => (running ? undefined : paper.stop())) : paper.stop();
       metricsStopping = Promise.all([marketMetrics.stop(), fundingHistory.stop(), priceHistory.stop(), quality.stop(), depthVerifyService.stop(), opportunityAlerts.stop(), paperStopping].map(stopping => stopping.catch(() => undefined))).then(() => undefined);
       feedRun++; unsubscribe?.(); unsubscribe = undefined; clearInterval(broadcastTimer);
-      quotes.clear(); bookTimes.clear(); fundingTimes.clear(); deadMarks.clear(); catalogs.clear(); assembling.clear(); connectionCount = 0; booksAfter = -Infinity;
+      quotes.clear(); bookTimes.clear(); fundingTimes.clear(); deadMarks.clear(); catalogs.clear(); assembling.clear(); connectionCount = 0; booksAfter = -Infinity; lastFx = null;
       states = fresh(); feedHealth = undefined; lastPublishMs = null; visitedQuotes = null; healthEvents.length = 0; sequence = 0; streamId = randomUUID();
       quotesVer++; liveQuotesCache = null;
     },
@@ -685,7 +689,7 @@ export function createPerpetualMonitor(options: PerpetualOptions = {}) {
     /** M-5a: closing a position into the current public books (the workbench's exit action). */
     exit: (input: unknown) => inspect(service => service.exit(input)),
     /** M-5a: the spot FX rates of USDC, USD1, USDG and USD in USDT (cached a minute). */
-    fx: () => inspect(service => service.fx()),
+    fx: () => inspect(service => captureFx(service.fx())),
     /**
      * M-5b1: the 24h volume and open interest of up to 30 current pairs (the workbench's metrics action); registers the legs
      * for the 30 s refresh and answers from the cache at once. 503 while stopped, 400 for an invalid batch.

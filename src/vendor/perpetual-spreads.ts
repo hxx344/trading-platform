@@ -490,7 +490,7 @@ export function createPerpetualRankingSelector() {
     const statusKey = snapshot.status === "unavailable" ? "unavailable" : "available";
     if (filters !== previousFilters || budget !== previousBudget) settingsKey = JSON.stringify([filters, budget]);
     const allChanged = previousQuotes === null || settingsKey !== previousSettings || venueKey !== previousVenues || statusKey !== previousStatus || snapshot.staleAfterMs !== previousStaleAfter || now < previousNow
-      || (filters.crossCurrency && (fx !== previousFx || now >= nextFxExpiry));
+      || fx !== previousFx || now >= nextFxExpiry;
     const dirty = new Set<string>();
     if (snapshot.quotes !== previousQuotes) {
       const nextByKey = new Map<string, PerpetualQuote>();
@@ -557,7 +557,7 @@ export function createPerpetualRankingSelector() {
     previousFilters = filters; previousBudget = budget;
     previousFx = fx;
     nextFxExpiry = Infinity;
-    if (filters.crossCurrency && fx) {
+    if (fx) {
       for (const rate of Object.values(fx.rates)) {
         const deadline = rate.at + Math.min(180_000, fx.staleAfterMs) + 1;
         if (deadline > now) nextFxExpiry = Math.min(nextFxExpiry, deadline);

@@ -1,6 +1,7 @@
 // Bounded 1-second persistence tracker for perpetual spread and funding opportunities.
 // Keeps at most MAX_TRACKED_PAIRS × WINDOW_SECONDS in memory (no SQLite writes).
 // Strictly breaks continuous streaks on disconnect, stale book, or identity change (L100).
+import { quoteCurrencyFx, type PerpetualFxSnapshot } from '../vendor/perpetual-fx.ts';
 import { normalizedFunding8h, perpetualSpreadKey, quoteIsFresh, quotePrice, quotePriceTime } from '../vendor/perpetual-spreads.ts';
 import { qualityHistoryIdentity, type PairShortTermStats } from '../vendor/perpetual-quality.ts';
 import type { PerpetualQuote } from '../vendor/perpetual-stream.mjs';
@@ -12,6 +13,7 @@ const MAX_WATCHED_PAIRS = 120;
 const STALE_AFTER_MS = 30_000;
 const MAX_PAIR_SKEW_MS = 5_000;
 const EMPTY_VALUE = Number.NaN;
+const STABLE_QUOTES = new Set(['USDT', 'USDC', 'USD', 'FDUSD', 'USDE']);
 
 interface PairSpec {
   base: string;
@@ -82,14 +84,22 @@ export function createPerpetualPersistence({ clock = Date.now, staleAfterMs = ST
     }
   }
 
-  function recordPair(key: string, spec: PairSpec, long: PerpetualQuote, short: PerpetualQuote, now: number, sec: number): boolean {
-    if (long.quoteCurrency !== short.quoteCurrency) return false;
+  function recordPair(key: string, spec: PairSpec, long: PerpetualQuote, short: PerpetualQuote, now: number, sec: number, fx: PerpetualFxSnapshot | null): boolean {
+    const sameCurrency = long.quoteCurrency === short.quoteCurrency;
+    if (!sameCurrency && (!STABLE_QUOTES.has(long.quoteCurrency) || !STABLE_QUOTES.has(short.quoteCurrency))) return false;
     if (!quoteIsFresh(long, 'book', now, staleAfterMs) || !quoteIsFresh(short, 'book', now, staleAfterMs)) return false;
     const buy = quotePrice(long, 'book', 'buy'), sell = quotePrice(short, 'book', 'sell');
     if (buy === null || sell === null) return false;
     if (Math.abs(quotePriceTime(long, 'book') - quotePriceTime(short, 'book')) > MAX_PAIR_SKEW_MS) return false;
 
-    const spreadPct = (sell / buy - 1) * 100;
+    let spreadPct = EMPTY_VALUE;
+    if (sameCurrency) {
+      spreadPct = (sell / buy - 1) * 100;
+    } else if (fx) {
+      const longFx = quoteCurrencyFx(long.quoteCurrency, fx, now);
+      const shortFx = quoteCurrencyFx(short.quoteCurrency, fx, now);
+      if (longFx && shortFx) spreadPct = ((sell * shortFx.bid) / (buy * longFx.ask) - 1) * 100;
+    }
     const longF = normalizedFunding8h(long, now), shortF = normalizedFunding8h(short, now);
     const fundingPct = longF !== null && shortF !== null ? (shortF - longF) * 100 : EMPTY_VALUE;
     const identity = qualityHistoryIdentity(long, short);
@@ -126,7 +136,7 @@ export function createPerpetualPersistence({ clock = Date.now, staleAfterMs = ST
     return true;
   }
 
-  function observe(liveQuotes: readonly PerpetualQuote[], now = clock()): void {
+  function observe(liveQuotes: readonly PerpetualQuote[], now = clock(), fx: PerpetualFxSnapshot | null = null): void {
     const sec = Math.floor(now / 1000);
     if (!Number.isSafeInteger(sec) || sec <= 0) return;
 
@@ -155,10 +165,10 @@ export function createPerpetualPersistence({ clock = Date.now, staleAfterMs = ST
     for (const [key, item] of watched) {
       const long = byKey.get(item.spec.longKey), short = byKey.get(item.spec.shortKey);
       if (!long || !short || long.base !== item.spec.base || short.base !== item.spec.base || long.exchange === short.exchange) continue;
-      if (recordPair(key, item.spec, long, short, now, sec)) observedThisSec.add(key);
+      if (recordPair(key, item.spec, long, short, now, sec, fx)) observedThisSec.add(key);
     }
 
-    // 2. Auto-observe best funding-positive and best spread-positive same-currency pair per base.
+    // 2. Auto-observe best funding-positive (same-currency or stable-to-stable) and best spread-positive pair per base.
     const autoCandidates: { key: string; spec: PairSpec; long: PerpetualQuote; short: PerpetualQuote; priority: number }[] = [];
     for (const [base, group] of byBase) {
       if (group.length < 2) continue;
@@ -169,13 +179,22 @@ export function createPerpetualPersistence({ clock = Date.now, staleAfterMs = ST
         if (buy === null) continue;
         const longTime = quotePriceTime(long, 'book');
         const longF = normalizedFunding8h(long, now);
+        const longFx = fx && long.quoteCurrency !== 'USDT' ? quoteCurrencyFx(long.quoteCurrency, fx, now) : long.quoteCurrency === 'USDT' ? { bid: 1, ask: 1 } : null;
         for (const short of group) {
-          if (short.exchange === long.exchange || short.quoteCurrency !== long.quoteCurrency) continue;
+          if (short.exchange === long.exchange) continue;
+          const sameCurrency = short.quoteCurrency === long.quoteCurrency;
+          if (!sameCurrency && (!STABLE_QUOTES.has(long.quoteCurrency) || !STABLE_QUOTES.has(short.quoteCurrency))) continue;
           if (Math.abs(longTime - quotePriceTime(short, 'book')) > MAX_PAIR_SKEW_MS) continue;
           const sell = quotePrice(short, 'book', 'sell');
           if (sell === null) continue;
-          const spreadPct = (sell / buy - 1) * 100;
-          if (spreadPct > 0 && (!bestSpread || spreadPct > bestSpread.score)) {
+          let spreadPct = EMPTY_VALUE;
+          if (sameCurrency) {
+            spreadPct = (sell / buy - 1) * 100;
+          } else if (fx && longFx) {
+            const shortFx = quoteCurrencyFx(short.quoteCurrency, fx, now);
+            if (shortFx) spreadPct = ((sell * shortFx.bid) / (buy * longFx.ask) - 1) * 100;
+          }
+          if (Number.isFinite(spreadPct) && spreadPct > 0 && (!bestSpread || spreadPct > bestSpread.score)) {
             bestSpread = { long, short, score: spreadPct };
           }
           const shortF = normalizedFunding8h(short, now);
@@ -203,7 +222,7 @@ export function createPerpetualPersistence({ clock = Date.now, staleAfterMs = ST
     autoCandidates.sort((a, b) => b.priority - a.priority);
     const budget = Math.max(0, MAX_TRACKED_PAIRS - watched.size);
     for (const candidate of autoCandidates.slice(0, budget)) {
-      if (recordPair(candidate.key, candidate.spec, candidate.long, candidate.short, now, sec)) observedThisSec.add(candidate.key);
+      if (recordPair(candidate.key, candidate.spec, candidate.long, candidate.short, now, sec, fx)) observedThisSec.add(candidate.key);
     }
 
     // Break streaks immediately for tracked pairs absent in this live tick (L100) and evict stale entries.

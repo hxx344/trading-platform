@@ -22,6 +22,7 @@ interface QualityFeedOptions {
   onData: (report: PerpetualQualityReport) => void;
   onError: (message: string) => void;
   onLoading: (loading: boolean) => void;
+  refreshIntervalMs?: number;
   schedule?: (callback: () => void, delay: number) => unknown;
   cancel?: (timer: unknown) => void;
 }
@@ -30,6 +31,7 @@ interface QualityFeedOptions {
 export function startPerpetualQualityFeed(options: QualityFeedOptions) {
   const schedule = options.schedule ?? ((callback, delay) => setTimeout(callback, delay));
   const cancel = options.cancel ?? (timer => clearTimeout(timer as ReturnType<typeof setTimeout>));
+  let refreshMs = typeof options.refreshIntervalMs === "number" && Number.isFinite(options.refreshIntervalMs) ? Math.max(5_000, Math.round(options.refreshIntervalMs)) : 60_000;
   let active = false, stopped = false, wanted = false;
   let pairs: QualityPairRequest[] = [], key = "[]";
   let request: AbortController | null = null;
@@ -65,12 +67,24 @@ export function startPerpetualQualityFeed(options: QualityFeedOptions) {
       if (!stopped) options.onLoading(false);
       if (stopped || !active || !pairs.length) return;
       if (wanted) { void load(); return; }
-      if (requestedKey === key && debounceTimer === undefined) refreshTimer = schedule(() => { refreshTimer = undefined; void load(); }, 60_000);
+      if (requestedKey === key && debounceTimer === undefined) refreshTimer = schedule(() => { refreshTimer = undefined; void load(); }, refreshMs);
     }
   }
   function requestLatest() { clearSelectionTimers(); wanted = true; void load(); }
   return {
     refresh() { if (!request) requestLatest(); },
+    setRefreshInterval(ms: number) {
+      const next = typeof ms === "number" && Number.isFinite(ms) ? Math.max(5_000, Math.round(ms)) : 60_000;
+      if (next === refreshMs || stopped) return;
+      refreshMs = next;
+      if (active && !request && pairs.length && refreshTimer !== undefined) {
+        clear(refreshTimer);
+        refreshTimer = undefined;
+        const wait = Math.max(0, lastReadAt + refreshMs - Date.now());
+        if (wait === 0) requestLatest();
+        else refreshTimer = schedule(() => { refreshTimer = undefined; void load(); }, wait);
+      }
+    },
     setPairs(next: QualityPairRequest[]) {
       const nextKey = qualityRequestKey(next);
       if (nextKey === key || stopped) return;

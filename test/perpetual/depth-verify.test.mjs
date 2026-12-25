@@ -329,3 +329,85 @@ test('execution service dual-lane budget isolation, shared cache, catalog contra
     bgBudget.stop();
   }
 });
+
+test('P1-3/P2-1/P2-2: dynamic takerOverrides projection on cache hit, WS-only no-lease, and reset() aborts/discards in-flight verify', async () => {
+  const now = T0;
+  let calls = 0;
+  let resolveSlow = null;
+  let abortedSignal = false;
+  let slowMode = false;
+  const quotes = new Map([
+    ['binance:BTCUSDT', quote('binance', 'BTC', now, { fundingRate: 0.0001, takerFeeSource: 'binance-standard', takerFeeRate: 0.0005, takerFeeAt: now })],
+    ['bybit:BTCUSDT', quote('bybit', 'BTC', now, { fundingRate: 0.0008, takerFeeSource: 'bybit-standard', takerFeeRate: 0.00055, takerFeeAt: now })],
+    ['lighter:BTCUSDC', quote('lighter', 'BTC', now, { quoteCurrency: 'USDC' })],
+  ]);
+
+  const service = createPerpetualDepthVerifyService({
+    clock: () => now,
+    intervalMs: 60_000,
+    getLiveQuotes: () => [...quotes.values()],
+    getQuote: (ex, sym) => quotes.get(`${ex}:${sym}`),
+    getMarket: () => undefined,
+    readFx: async () => null,
+    readBackgroundBooks: async ([long, short], signal) => {
+      calls++;
+      if (slowMode) {
+        signal?.addEventListener('abort', () => { abortedSignal = true; });
+        await new Promise(resolve => { resolveSlow = resolve; });
+      }
+      return [deepBook(long, now, { ask: 100, bid: 99.98 }), deepBook(short, now, { ask: 100.12, bid: 100.10 })];
+    },
+  });
+  service.start();
+  try {
+    const btcPair = { base: 'BTC', longKey: 'binance:BTCUSDT', shortKey: 'bybit:BTCUSDT' };
+    const wsPair = { base: 'BTC', longKey: 'lighter:BTCUSDC', shortKey: 'bybit:BTCUSDT' };
+    const btcKey = JSON.stringify(['BTC', btcPair.longKey, btcPair.shortKey]);
+    const wsKey = JSON.stringify(['BTC', wsPair.longKey, wsPair.shortKey]);
+
+    // P2-1: WS-only pair returns unsupported and MUST NOT consume lease slots.
+    const wsRes = service.read({ pairs: [wsPair], notional: 20_000 });
+    assert.equal(wsRes.items[wsKey]?.status, 'unsupported');
+    assert.equal(service.metrics().leases, 0);
+
+    // Auto-warm or default read populates cache without overrides (public round-trip fee = 0.05*2 + 0.055*2 = 0.21%).
+    await service.tick();
+    assert.equal(calls, 1);
+    const defaultEntry = service.read({ pairs: [btcPair], notional: 20_000 }).items[btcKey];
+    assert.equal(defaultEntry?.status, 'verified');
+    assert.ok(Math.abs(defaultEntry.estimate.roundTrip.roundTripFeePct - 0.21) < 1e-6);
+
+    // P1-3: Reading with custom VIP takerOverrides re-projects fees, totalCost, breakEven and 24h net immediately with 0 extra fetches.
+    const vipEntry = service.read({
+      pairs: [btcPair],
+      notional: 20_000,
+      takerOverrides: { binance: 0.02, bybit: 0.02 },
+    }).items[btcKey];
+    assert.equal(calls, 1);
+    assert.ok(Math.abs(vipEntry.estimate.roundTrip.roundTripFeePct - 0.08) < 1e-6);
+    assert.ok(vipEntry.estimate.roundTrip.totalCostPct < defaultEntry.estimate.roundTrip.totalCostPct);
+    assert.ok(vipEntry.estimate.roundTrip.fundingBreakEvenHours < defaultEntry.estimate.roundTrip.fundingBreakEvenHours);
+    assert.ok(vipEntry.estimate.roundTrip.net24hAfterRoundTripPct > defaultEntry.estimate.roundTrip.net24hAfterRoundTripPct);
+
+    // Re-reading without overrides still yields original public fee (cache entry was never mutated).
+    const backToDefault = service.read({ pairs: [btcPair], notional: 20_000 }).items[btcKey];
+    assert.ok(Math.abs(backToDefault.estimate.roundTrip.roundTripFeePct - 0.21) < 1e-6);
+
+    // P2-2: reset() during in-flight verifyOne aborts signal and discards late-resolving books.
+    service.reset();
+    assert.equal(service.metrics().cached, 0);
+    assert.equal(service.metrics().leases, 0);
+    slowMode = true;
+    service.read({ pairs: [btcPair], notional: 20_000 });
+    const inFlight = service.tick();
+    assert.equal(calls, 2);
+    service.reset();
+    assert.equal(abortedSignal, true);
+    resolveSlow?.();
+    await inFlight;
+    assert.equal(service.metrics().cached, 0);
+    assert.equal(service.read({ pairs: [btcPair], notional: 20_000 }).items[btcKey]?.status, 'pending');
+  } finally {
+    await service.stop();
+  }
+});

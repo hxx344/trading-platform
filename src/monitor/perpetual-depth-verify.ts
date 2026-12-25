@@ -3,10 +3,13 @@
 import { anySignal } from '../any-signal.mjs';
 import { estimateDepthPair, type MarketDepthResult } from '../vendor/perpetual-estimates.mjs';
 import type { PerpetualDepthEstimate } from '../vendor/perpetual-execution.ts';
+import { pairTakerFees } from '../vendor/perpetual-fees.ts';
 import type { PerpetualFxSnapshot } from '../vendor/perpetual-fx.ts';
 import { REST_DEPTH_EXCHANGES } from '../vendor/perpetual-depth.mjs';
 import { isQuoteReduceOnly, normalizedFunding8h, perpetualSpreadKey, quoteIsFresh, quoteLegSpreadPercent, quotePrice } from '../vendor/perpetual-spreads.ts';
 import { perpetualPriceIdentity, type PerpetualMarket, type PerpetualQuote } from '../vendor/perpetual-stream.mjs';
+
+const MISSING_TAKER_FEE_REASON = '两腿公开 taker 费率不齐全，暂无法计算含费总成本';
 
 export const DEFAULT_VERIFY_NOTIONAL = 20_000;
 const MAX_REQUEST_PAIRS = 12;
@@ -73,8 +76,8 @@ export interface PerpetualDepthVerifyOptions {
   getLiveQuotes: () => readonly PerpetualQuote[];
   getQuote: (exchange: string, symbol: string) => PerpetualQuote | undefined;
   getMarket: (exchange: string, symbol: string) => PerpetualMarket | undefined;
-  readBackgroundBooks: (legs: [PerpetualQuote, PerpetualQuote]) => Promise<MarketDepthResult[] | null>;
-  readFx: () => Promise<PerpetualFxSnapshot | null>;
+  readBackgroundBooks: (legs: [PerpetualQuote, PerpetualQuote], signal?: AbortSignal) => Promise<MarketDepthResult[] | null>;
+  readFx: (signal?: AbortSignal) => Promise<PerpetualFxSnapshot | null>;
   clock?: () => number;
   intervalMs?: number;
   shouldDeferAuxiliary?: () => boolean;
@@ -119,6 +122,45 @@ function entryCacheKey(pairKey: string, notional: number): string {
   return `${pairKey}@${notional}`;
 }
 
+/** Re-project fee- and funding-dependent round-trip fields for the caller's takerOverrides without re-fetching order books. */
+function projectEstimateWithOverrides(
+  estimate: PerpetualDepthEstimate,
+  long: PerpetualQuote,
+  short: PerpetualQuote,
+  takerOverrides: Record<string, number> | undefined,
+  now: number,
+): PerpetualDepthEstimate {
+  const rt = estimate.roundTrip;
+  if (!rt) return estimate;
+  const fees = pairTakerFees({ long, short }, takerOverrides ?? {}, now);
+  const roundTripFeePct = fees.roundTripPercent;
+  const longF = normalizedFunding8h(long, now);
+  const shortF = normalizedFunding8h(short, now);
+  const fundingSpread8hPct = longF !== null && shortF !== null ? (shortF - longF) * 100 : null;
+  const bookCostPct = rt.bookCostPct;
+  const totalCostPct = bookCostPct !== null && roundTripFeePct !== null ? bookCostPct + roundTripFeePct : null;
+  const fundingBreakEvenHours = totalCostPct !== null && fundingSpread8hPct !== null && fundingSpread8hPct > 0
+    ? (totalCostPct / fundingSpread8hPct) * 8
+    : null;
+  const net24hAfterRoundTripPct = totalCostPct !== null && fundingSpread8hPct !== null
+    ? fundingSpread8hPct * 3 - totalCostPct
+    : null;
+  const reasons = rt.reasons.filter(item => item !== MISSING_TAKER_FEE_REASON);
+  if (roundTripFeePct === null) reasons.push(MISSING_TAKER_FEE_REASON);
+  return {
+    ...estimate,
+    roundTrip: {
+      ...rt,
+      roundTripFeePct,
+      totalCostPct,
+      fundingSpread8hPct,
+      fundingBreakEvenHours,
+      net24hAfterRoundTripPct,
+      reasons,
+    },
+  };
+}
+
 export function createPerpetualDepthVerifyService(options: PerpetualDepthVerifyOptions) {
   const {
     getLiveQuotes,
@@ -135,6 +177,7 @@ export function createPerpetualDepthVerifyService(options: PerpetualDepthVerifyO
   const cache = new Map<string, CachedEntry>();
   let running = false;
   let busy = false;
+  let generation = 0;
   let timer: ReturnType<typeof setInterval> | null = null;
   let controller: AbortController | null = null;
   let pendingWork: Promise<void> = Promise.resolve();
@@ -225,6 +268,7 @@ export function createPerpetualDepthVerifyService(options: PerpetualDepthVerifyO
   }
 
   async function verifyOne(target: Lease): Promise<void> {
+    const gen = generation;
     const now = clock();
     const resolved = resolvePairQuotes(target.pair);
     if (!resolved) return;
@@ -253,11 +297,12 @@ export function createPerpetualDepthVerifyService(options: PerpetualDepthVerifyO
     const previous = cache.get(cKey);
     const signal = controller ? anySignal([controller.signal], 12_000) : new AbortController().signal;
     try {
-      const fx = long.quoteCurrency === 'USDT' && short.quoteCurrency === 'USDT' ? null : await readFx();
+      const fx = long.quoteCurrency === 'USDT' && short.quoteCurrency === 'USDT' ? null : await readFx(signal);
       signal.throwIfAborted();
-      const books = await readBackgroundBooks([long, short]);
+      if (!running || gen !== generation) return;
+      const books = await readBackgroundBooks([long, short], signal);
       signal.throwIfAborted();
-      if (!running) return;
+      if (!running || gen !== generation) return;
       if (books === null) {
         unavailableReason = '当前行情进程版本不支持后台自动深度复核';
         return;
@@ -319,7 +364,7 @@ export function createPerpetualDepthVerifyService(options: PerpetualDepthVerifyO
         failures: 0,
       });
     } catch (error) {
-      if (!running || signal.aborted) return;
+      if (!running || gen !== generation || signal.aborted) return;
       const checkNow = clock();
       const failures = (previous?.failures ?? 0) + 1;
       const waitMs = Math.min(MAX_ERROR_COOLDOWN_MS, ERROR_BASE_COOLDOWN_MS * (2 ** Math.min(failures - 1, 3)));
@@ -346,7 +391,7 @@ export function createPerpetualDepthVerifyService(options: PerpetualDepthVerifyO
         failures,
       });
     } finally {
-      prune(clock());
+      if (gen === generation) prune(clock());
     }
   }
 
@@ -406,9 +451,6 @@ export function createPerpetualDepthVerifyService(options: PerpetualDepthVerifyO
       const pairKey = JSON.stringify([pair.base, pair.longKey, pair.shortKey]);
       const resolved = resolvePairQuotes(pair);
       if (!resolved) continue;
-      const cKey = entryCacheKey(pairKey, notional);
-      leases.delete(cKey);
-      leases.set(cKey, { pair, pairKey, notional, takerOverrides, at: now });
 
       if (!REST_DEPTH_EXCHANGES.has(resolved.long.exchange) || !REST_DEPTH_EXCHANGES.has(resolved.short.exchange)) {
         items[pairKey] = {
@@ -428,11 +470,21 @@ export function createPerpetualDepthVerifyService(options: PerpetualDepthVerifyO
         continue;
       }
 
+      const cKey = entryCacheKey(pairKey, notional);
+      leases.delete(cKey);
+      leases.set(cKey, { pair, pairKey, notional, takerOverrides, at: now });
+
       const cached = cache.get(cKey);
       const validCached = cached
         && cached.identity === resolved.identity
         && (cached.expiresAt === null || now <= cached.expiresAt);
       if (validCached) {
+        const projected = cached.estimate
+          ? projectEstimateWithOverrides(cached.estimate, resolved.long, resolved.short, takerOverrides, now)
+          : null;
+        const projectedReason = projected
+          ? ([...projected.reasons, ...(projected.roundTrip?.reasons ?? [])][0] ?? null)
+          : cached.reason;
         items[pairKey] = {
           key: cached.key,
           base: cached.base,
@@ -444,8 +496,8 @@ export function createPerpetualDepthVerifyService(options: PerpetualDepthVerifyO
           expiresAt: cached.expiresAt,
           cooldownUntil: cached.cooldownUntil,
           identity: cached.identity,
-          estimate: cached.estimate,
-          reason: cached.reason,
+          estimate: projected,
+          reason: projectedReason,
         };
       } else {
         items[pairKey] = {
@@ -491,6 +543,7 @@ export function createPerpetualDepthVerifyService(options: PerpetualDepthVerifyO
     },
     async stop(): Promise<void> {
       running = false;
+      generation++;
       if (timer) { clearInterval(timer); timer = null; }
       controller?.abort();
       controller = null;
@@ -500,6 +553,9 @@ export function createPerpetualDepthVerifyService(options: PerpetualDepthVerifyO
       unavailableReason = null;
     },
     reset(): void {
+      generation++;
+      controller?.abort();
+      controller = running ? new AbortController() : null;
       cache.clear();
       leases.clear();
       unavailableReason = null;

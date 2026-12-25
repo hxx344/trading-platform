@@ -1128,4 +1128,32 @@ test('微观真实性守卫与加密同名异币异常价差熔断', () => {
     minTopBookUsd: 3_000,
   }, now);
   assert.deepEqual(guarded.map(r => r.base), ['OK']);
+
+  // P1-2: non-crossCurrency USDC/USDC pair with minTopBookUsd reacts to FX arrival and 180s FX expiry.
+  const usdcQuotes = [
+    q('binance', 'USDCCOIN', 100, 100.02, 100.01, { symbol: 'USDCCOINUSDC', quoteCurrency: 'USDC', bidSize: 60, askSize: 60 }),
+    q('bybit', 'USDCCOIN', 100.5, 100.52, 100.51, { symbol: 'USDCCOINUSDC', quoteCurrency: 'USDC', bidSize: 60, askSize: 60 }),
+  ];
+  const usdcSnapshot = { ...snapshot, quotes: usdcQuotes };
+  const usdcFilters = { ...defaultPerpetualFilters, crossCurrency: false, minTopBookUsd: 3_000 };
+  const fxSelector = createPerpetualRankingSelector();
+  assert.deepEqual(fxSelector(usdcSnapshot, usdcFilters, now, undefined, null), []);
+  const fx = { baseCurrency: 'USDT' as const, generatedAt: now, staleAfterMs: 180_000, rates: { USDC: { bid: 1.0, ask: 1.0, at: now, source: 'test' } } };
+  const withFx = fxSelector(usdcSnapshot, usdcFilters, now, undefined, fx);
+  assert.deepEqual(withFx.map(r => r.base), ['USDCCOIN']);
+  assert.ok(withFx[0]!.longTopNotionalUsd != null && withFx[0]!.longTopNotionalUsd >= 6_000);
+  // Advance past 180s FX expiry while keeping quote timestamps fresh via refreshed snapshot -> selector must invalidate and filter out.
+  const afterExpiryNow = now + 185_000;
+  const refreshedUsdcSnapshot = {
+    ...usdcSnapshot,
+    generatedAt: afterExpiryNow,
+    updatedAt: afterExpiryNow,
+    quotes: usdcQuotes.map(item => ({ ...item, receivedAt: afterExpiryNow, bidAskAt: afterExpiryNow, markAt: afterExpiryNow })),
+  };
+  assert.deepEqual(fxSelector(refreshedUsdcSnapshot, usdcFilters, afterExpiryNow, undefined, fx), []);
+
+  // P2-4: reduceOnlyMetadata works without explicit 3rd `now` argument.
+  const defaultNowMeta = reduceOnlyMetadata('bitget', { limitOpenTime: String(Date.now() - 1_000) });
+  assert.equal(defaultNowMeta.reduceOnly, true);
+  assert.ok(defaultNowMeta.reduceOnlyAt !== null);
 });

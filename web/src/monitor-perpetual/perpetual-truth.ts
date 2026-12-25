@@ -1,5 +1,5 @@
 import type { PerpetualDepthVerifyEntry, PerpetualDepthVerifyReport } from '../../../src/monitor/perpetual-depth-verify.ts';
-import { pairQualityHistory, type PerpetualQualityReport } from '../../../src/vendor/perpetual-quality.ts';
+import { isShortTermFresh, pairQualityShortTerm, type PerpetualQualityReport } from '../../../src/vendor/perpetual-quality.ts';
 import { perpetualSpreadKey, type PerpetualFilters, type PerpetualSpread } from '../../../src/vendor/perpetual-spreads.ts';
 import { parseScannerRangeInputs, type ScannerRangeInputs } from './perpetual-scanner-filters.ts';
 
@@ -7,6 +7,8 @@ export const PERPETUAL_TRUTH_PREFS_KEY = 'market-monitor:perpetual-truth:v1';
 export const DEFAULT_TARGET_NOTIONAL = 20_000;
 export const CROSSEX_CORE_VENUES = ['binance', 'bybit', 'okx', 'gate'] as const;
 export const CROSSEX_ALL_VENUES = ['binance', 'bybit', 'okx', 'gate', 'hyperliquid'] as const;
+/** Venues supported by the isolated background REST depth lane (mirrors REST_DEPTH_EXCHANGES without pulling Node-only WS modules into the browser bundle). */
+export const AUTO_DEPTH_VERIFY_EXCHANGES = new Set(['binance', 'bybit', 'okx', 'gate', 'bitget', 'aster', 'hyperliquid', 'entropy']);
 
 export type TruthPresetId = 'crossex-funding-20k' | 'crossex-spread-20k' | 'funding-20k';
 
@@ -192,9 +194,10 @@ export function evaluateRowTruthState(
     qualityReport: PerpetualQualityReport | null;
     depthReport: PerpetualDepthVerifyReport | null;
     now: number;
+    maxQualityAgeMs?: number;
   },
 ): RowTruthState {
-  const { truth, fundingMode, qualityReport, depthReport, now } = context;
+  const { truth, fundingMode, qualityReport, depthReport, now, maxQualityAgeMs = 25_000 } = context;
   const key = perpetualSpreadKey(row);
   let pending = false;
 
@@ -202,17 +205,20 @@ export function evaluateRowTruthState(
     if (row.long.exchange === 'variational' || row.short.exchange === 'variational') {
       return 'reject';
     }
-    const history = pairQualityHistory(row, qualityReport);
-    const shortTerm = history?.shortTerm;
-    if (!shortTerm || shortTerm.lastAt === null || shortTerm.samples === 0) {
+    const shortTerm = pairQualityShortTerm(row, qualityReport);
+    if (!shortTerm || shortTerm.samples === 0) {
       pending = true;
-    } else if (now - shortTerm.lastAt > 15_000) {
+    } else if (!isShortTermFresh(shortTerm, now, maxQualityAgeMs, qualityReport?.generatedAt ?? null)) {
       return 'reject';
     } else {
+      const ratio = fundingMode ? shortTerm.positiveFundingRatio : shortTerm.positiveSpreadRatio;
+      if (ratio === null) {
+        // E.g. cross-currency pair in spread mode without fresh server FX: do not hang in permanent pending.
+        return 'reject';
+      }
       const continuous = fundingMode ? shortTerm.continuousPositiveFundingSec : shortTerm.continuousPositiveSpreadSec;
       if (continuous < truth.minPersistenceSec) {
         // Still warming up during first observations: mark pending only if observed span < required threshold and all samples positive.
-        const ratio = fundingMode ? shortTerm.positiveFundingRatio : shortTerm.positiveSpreadRatio;
         if (shortTerm.samples < truth.minPersistenceSec && ratio === 1) pending = true;
         else return 'reject';
       }
@@ -220,7 +226,14 @@ export function evaluateRowTruthState(
   }
 
   if (truth.onlyDepthVerified) {
-    if (row.long.exchange === 'variational' || row.short.exchange === 'variational') return 'reject';
+    if (
+      row.long.exchange === 'variational'
+      || row.short.exchange === 'variational'
+      || !AUTO_DEPTH_VERIFY_EXCHANGES.has(row.long.exchange)
+      || !AUTO_DEPTH_VERIFY_EXCHANGES.has(row.short.exchange)
+    ) {
+      return 'reject';
+    }
     const entry = depthReport?.items[key];
     if (!entry || entry.status === 'pending' || entry.status === 'deferred') {
       pending = true;
@@ -230,6 +243,106 @@ export function evaluateRowTruthState(
   }
 
   return pending ? 'pending' : 'match';
+}
+
+export function selectDepthVerifyPairs(args: {
+  leadRows: readonly PerpetualSpread[];
+  pageRows: readonly PerpetualSpread[];
+  allRows: readonly PerpetualSpread[];
+  onlyDepthVerified: boolean;
+  depthReport: PerpetualDepthVerifyReport | null;
+  now: number;
+  limit?: number;
+}): { base: string; longKey: string; shortKey: string }[] {
+  const { leadRows, pageRows, allRows, onlyDepthVerified, depthReport, now, limit = 12 } = args;
+  const out: { base: string; longKey: string; shortKey: string }[] = [];
+  const seen = new Set<string>();
+  const push = (row: PerpetualSpread) => {
+    if (out.length >= limit) return;
+    if (row.long.exchange === 'variational' || row.short.exchange === 'variational') return;
+    if (!AUTO_DEPTH_VERIFY_EXCHANGES.has(row.long.exchange) || !AUTO_DEPTH_VERIFY_EXCHANGES.has(row.short.exchange)) return;
+    const key = perpetualSpreadKey(row);
+    if (seen.has(key)) return;
+    const entry = depthReport?.items[key];
+    if (entry) {
+      if (entry.status === 'unsupported') return;
+      if ((entry.status === 'insufficient' || entry.status === 'cooldown') && entry.cooldownUntil !== null && entry.cooldownUntil > now) {
+        return;
+      }
+    }
+    seen.add(key);
+    out.push({ base: row.base, longKey: `${row.long.exchange}:${row.long.symbol}`, shortKey: `${row.short.exchange}:${row.short.symbol}` });
+  };
+  for (const row of leadRows) push(row);
+  for (const row of pageRows) push(row);
+  if (onlyDepthVerified || out.length < limit) {
+    for (const row of allRows) {
+      if (out.length >= limit) break;
+      push(row);
+    }
+  }
+  return out;
+}
+
+export function selectQualityPairs(args: {
+  leadRows: readonly PerpetualSpread[];
+  pageRows: readonly PerpetualSpread[];
+  allRows: readonly PerpetualSpread[];
+  truth: PerpetualTruthPreferences;
+  fundingMode: boolean;
+  qualityReport: PerpetualQualityReport | null;
+  depthReport: PerpetualDepthVerifyReport | null;
+  now: number;
+  expanded: string | null;
+  limit?: number;
+}): { base: string; longKey: string; shortKey: string; longListedAt?: number | null; shortListedAt?: number | null; includeSeries?: boolean }[] {
+  const { leadRows, pageRows, allRows, truth, fundingMode, qualityReport, depthReport, now, expanded, limit = 30 } = args;
+  const merged: PerpetualSpread[] = [];
+  const seen = new Set<string>();
+  const filtering = truth.minPersistenceSec !== null && truth.minPersistenceSec > 0;
+  const push = (row: PerpetualSpread, skipRejected: boolean) => {
+    if (merged.length >= limit) return;
+    if (row.long.exchange === 'variational' || row.short.exchange === 'variational') return;
+    const key = perpetualSpreadKey(row);
+    if (seen.has(key)) return;
+    if (skipRejected && key !== expanded) {
+      const state = evaluateRowTruthState(row, { truth, fundingMode, qualityReport, depthReport, now });
+      if (state === 'reject') return;
+    }
+    seen.add(key);
+    merged.push(row);
+  };
+  if (expanded) {
+    const expandedRow = leadRows.find(r => perpetualSpreadKey(r) === expanded)
+      ?? pageRows.find(r => perpetualSpreadKey(r) === expanded)
+      ?? allRows.find(r => perpetualSpreadKey(r) === expanded);
+    if (expandedRow) push(expandedRow, false);
+  }
+  for (const row of leadRows) push(row, filtering);
+  for (const row of pageRows) push(row, filtering);
+  if (filtering) {
+    for (const row of allRows) {
+      if (merged.length >= limit) break;
+      push(row, true);
+    }
+    // Backfill remaining slots when total eligible candidates < limit so rejected rows can still recover.
+    if (merged.length < limit) {
+      for (const row of leadRows) push(row, false);
+      for (const row of pageRows) push(row, false);
+      for (const row of allRows) {
+        if (merged.length >= limit) break;
+        push(row, false);
+      }
+    }
+  }
+  return merged.map(row => ({
+    base: row.base,
+    longKey: `${row.long.exchange}:${row.long.symbol}`,
+    shortKey: `${row.short.exchange}:${row.short.symbol}`,
+    longListedAt: row.long.listedAt,
+    shortListedAt: row.short.listedAt,
+    ...(perpetualSpreadKey(row) === expanded ? { includeSeries: true } : {}),
+  }));
 }
 
 export function formatNotionalTag(notional: number): string {

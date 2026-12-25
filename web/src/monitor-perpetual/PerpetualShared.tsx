@@ -1,5 +1,6 @@
 import { useSyncExternalStore } from 'react';
 import { fundingWindowTotal, type PerpetualFundingLeg } from '../../../src/vendor/perpetual-funding-history.ts';
+import { quoteCurrencyFx, type PerpetualFxSnapshot } from '../../../src/vendor/perpetual-fx.ts';
 import type { PerpetualMarketMetricsLeg } from '../../../src/vendor/perpetual-market-metrics.ts';
 import type { OpportunityQuality } from '../../../src/vendor/perpetual-quality.ts';
 import { classifyPerpetualQuote, isQuoteReduceOnly, normalizedFunding8h, quotePriceTime, quoteTopNotionalUsd, type PerpetualSpread } from '../../../src/vendor/perpetual-spreads.ts';
@@ -117,7 +118,7 @@ export function FundingHistory({ long, short, now }: { long: PerpetualFundingLeg
   </div>;
 }
 
-export function QuoteDetails({ quotes, venues, mode, now, staleAfterMs, standalone = false }: { quotes: PerpetualQuote[]; venues: Map<string, PerpetualExchange>; mode: PerpetualPriceMode; now: number; staleAfterMs: number; standalone?: boolean }) {
+export function QuoteDetails({ quotes, venues, mode, now, staleAfterMs, standalone = false, fx = null }: { quotes: PerpetualQuote[]; venues: Map<string, PerpetualExchange>; mode: PerpetualPriceMode; now: number; staleAfterMs: number; standalone?: boolean; fx?: PerpetualFxSnapshot | null }) {
   return <div className={`perp-detail ${standalone ? 'perp-all-quotes' : ''}`}>{!standalone ? <div className="perp-detail-heading"><strong>各平台报价</strong><span>按交易所展示，过期报价仅供核对</span></div> : null}
     <div className="perp-detail-scroll"><table><thead><tr><th>币种 / 交易所 / 合约</th><th>买一 / 卖一</th><th>标记价</th><th>资金费 / 原周期</th><th>折算 / 8h</th><th>下次结算</th><th>价格状态</th></tr></thead>
       <tbody>{quotes.map(quote => {
@@ -126,8 +127,9 @@ export function QuoteDetails({ quotes, venues, mode, now, staleAfterMs, standalo
         const fresh = venue?.status === 'live' && freshness === 'fresh';
         const priceTime = quotePriceTime(quote, mode);
         const normalized = normalizedFunding8h(quote, now);
-        const bidTop = quoteTopNotionalUsd(quote, 'sell');
-        const askTop = quoteTopNotionalUsd(quote, 'buy');
+        const quoteFx = quoteCurrencyFx(quote.quoteCurrency, fx, now);
+        const bidTop = quoteTopNotionalUsd(quote, 'sell', quoteFx);
+        const askTop = quoteTopNotionalUsd(quote, 'buy', quoteFx);
         return <tr key={`${quote.exchange}:${quote.symbol}:${quote.quoteCurrency}`} className={fresh ? undefined : 'perp-quote-stale'}>
           <th scope="row" className="perp-quote-identity"><strong>{quote.displayBase ?? quote.base}</strong><span>{venue?.name ?? quote.exchange}</span><small>{quote.symbol} · {quote.quoteCurrency}</small>{quote.comparable === false ? <small className="perp-unit-note">独立合约 · 不参与跨所排行</small> : null}{quote.contractUnit || quote.collateralCurrency ? <small>{quote.contractUnit ? `单位 ${quote.contractUnit}` : ''}{quote.collateralCurrency ? ` · 抵押 ${quote.collateralCurrency}` : ''}</small> : null}<DelistingNotice quote={quote} now={now}/></th>
           <td data-label="买一 / 卖一">{price(quote.bid)} / {price(quote.ask)}<small>{quote.quoteCurrency}{bidTop !== null || askTop !== null ? ` · 一档 ${formatCompactUsd(bidTop)} / ${formatCompactUsd(askTop)}` : ''}</small></td>

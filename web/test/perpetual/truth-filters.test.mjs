@@ -1,11 +1,15 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { evaluateFundingReadiness, qualityHistoryIdentity } from '../../../src/vendor/perpetual-quality.ts';
+import { REST_DEPTH_EXCHANGES } from '../../../src/vendor/perpetual-depth.mjs';
+import { evaluateFundingReadiness, isShortTermFresh, qualityHistoryIdentity } from '../../../src/vendor/perpetual-quality.ts';
 import {
-  buildTruthPreset, countActiveTruthGuards, CROSSEX_ALL_VENUES, CROSSEX_CORE_VENUES,
+  AUTO_DEPTH_VERIFY_EXCHANGES, buildTruthPreset, countActiveTruthGuards, CROSSEX_ALL_VENUES, CROSSEX_CORE_VENUES,
   DEFAULT_TARGET_NOTIONAL, evaluateRowTruthState, parsePerpetualTruthPreferences,
-  PERPETUAL_TRUTH_PREFS_KEY, summarizeDepthEntry,
+  PERPETUAL_TRUTH_PREFS_KEY, selectDepthVerifyPairs, selectQualityPairs, summarizeDepthEntry,
 } from '../../src/monitor-perpetual/perpetual-truth.ts';
+import { createPerpetualQualityCache } from '../../src/monitor-perpetual/perpetual-quality-cache.ts';
+import { startPerpetualQualityFeed } from '../../src/monitor-perpetual/perpetual-quality-feed.ts';
+import { mergeDepthVerifyReport } from '../../src/monitor-perpetual/use-perpetual-depth-verify.ts';
 import { parseScannerPreferences } from '../../src/monitor-perpetual/perpetual-scanner.ts';
 import { sortScannerRows } from '../../src/monitor-perpetual/perpetual-scanner-sort.ts';
 import { exportPreferences, importPreferences, previewPreferences } from '../../src/monitor-perpetual/perpetual-preferences-transfer.ts';
@@ -297,4 +301,212 @@ test('scanner v3->v4 depth column migration, depth/quality sorting, 9-key prefer
   const picked = shortlistOpportunities([thinRow, reduceRow, okRow], true, budget, NOW, 30_000, { depthReport });
   assert.deepEqual(picked.leaders.map(x => x.row.base), ['BBB']);
   assert.equal(picked.leaders[0].depthEntry?.status, 'verified');
+});
+
+test('P1-1: shortTerm freshness survives poll intervals without flash-reject, rejects server lag and supports fast 10s quality refresh', async () => {
+  const row = makeRow('ETH');
+  const key = JSON.stringify(['ETH', 'binance:ETHUSDT', 'bybit:ETHUSDT']);
+  const identity = qualityHistoryIdentity(row.long, row.short);
+  const truth = { ...parsePerpetualTruthPreferences(null), minPersistenceSec: 30 };
+  const liveShortTerm = {
+    windowSec: 180, samples: 40, continuousPositiveSpreadSec: 40, continuousPositiveFundingSec: 35,
+    positiveSpreadRatio: 1, positiveFundingRatio: 1, minSpreadPct: 0.1, medianSpreadPct: 0.2,
+    minFundingSpread8hPct: 0.05, medianFundingSpread8hPct: 0.05, lastAt: NOW - 500,
+  };
+  const report = { generatedAt: NOW, pairs: { [key]: { identity, shortTerm: liveShortTerm } } };
+
+  // Clock advances 20s between polls (< 25s maxQualityAgeMs): stays match instead of flash-rejecting at 15s.
+  assert.equal(evaluateRowTruthState(row, { truth, fundingMode: true, qualityReport: report, depthReport: null, now: NOW + 20_000 }), 'match');
+  // Report ages past 25s without refresh: rejects fail-closed.
+  assert.equal(evaluateRowTruthState(row, { truth, fundingMode: true, qualityReport: report, depthReport: null, now: NOW + 26_000 }), 'reject');
+  // Server-side lag (> 10s before report.generatedAt): rejects immediately even at now === report.generatedAt.
+  const laggedReport = { generatedAt: NOW, pairs: { [key]: { identity, shortTerm: { ...liveShortTerm, lastAt: NOW - 15_000 } } } };
+  assert.equal(evaluateRowTruthState(row, { truth, fundingMode: true, qualityReport: laggedReport, depthReport: null, now: NOW }), 'reject');
+
+  // evaluateFundingReadiness stays fresh across default 60s poll (50s elapsed <= 75s) and rejects server lag.
+  const readinessOk = evaluateFundingReadiness({
+    row, history: undefined, shortTerm: liveShortTerm, reportGeneratedAt: NOW,
+    depthStatus: 'verified', depthBreakEvenHours: 8, depthNet24hPct: 0.3,
+    funding24hNetPct: 0.2, funding7dNetPct: 1.0, now: NOW + 50_000,
+  });
+  assert.equal(readinessOk.status, 'ready');
+  assert.equal(isShortTermFresh(liveShortTerm, NOW + 50_000, 75_000, NOW), true);
+  assert.equal(isShortTermFresh({ ...liveShortTerm, lastAt: NOW - 15_000 }, NOW, 75_000, NOW), false);
+
+  // Quality cache stamps reportAt per pair so Page 2 updates never falsify Page 1's server lag, and quarantines lagged shortTerm.
+  const cache = createPerpetualQualityCache();
+  const page1 = cache.accept({
+    schemaVersion: 1, generatedAt: NOW, sampleIntervalMs: 60_000, priceWindowMs: 3_600_000, fundingWindowMs: 86_400_000,
+    pairs: { [key]: { base: 'ETH', longKey: 'binance:ETHUSDT', shortKey: 'bybit:ETHUSDT', identity, spread: { samples: 0, expectedSamples: 60, coverage: 0, firstAt: null, lastAt: null, mean: null, stddev: null, positiveRatio: null, signChanges: 0 }, funding: { samples: 0, expectedSamples: 288, coverage: 0, firstAt: null, lastAt: null, mean: null, stddev: null, positiveRatio: null, signChanges: 0, longStddev: null, shortStddev: null }, shortTerm: liveShortTerm } },
+    assets: {}, assetErrors: {}, positioning: {}, positioningErrors: {}, positioningOverview: {},
+  }, [{ base: 'ETH', longKey: 'binance:ETHUSDT', shortKey: 'bybit:ETHUSDT' }], NOW);
+  const page2 = cache.accept({
+    schemaVersion: 1, generatedAt: NOW + 15_000, sampleIntervalMs: 60_000, priceWindowMs: 3_600_000, fundingWindowMs: 86_400_000,
+    pairs: {}, assets: {}, assetErrors: {}, positioning: {}, positioningErrors: {}, positioningOverview: {},
+  }, [{ base: 'BTC', longKey: 'binance:BTCUSDT', shortKey: 'bybit:BTCUSDT' }], NOW + 15_000);
+  assert.equal(page1.pairs[key].shortTerm.reportAt, NOW);
+  assert.equal(page2.pairs[key].shortTerm.reportAt, NOW);
+  assert.equal(isShortTermFresh(page2.pairs[key].shortTerm, NOW + 18_000, 25_000, page2.generatedAt), true);
+
+  // startPerpetualQualityFeed respects custom refreshIntervalMs (10s) and setRefreshInterval().
+  const scheduled = [];
+  let nextId = 1;
+  const feed = startPerpetualQualityFeed({
+    refreshIntervalMs: 10_000,
+    load: async () => ({
+      schemaVersion: 1, generatedAt: Date.now(), sampleIntervalMs: 60_000, priceWindowMs: 3_600_000, fundingWindowMs: 86_400_000,
+      pairs: {}, assets: {}, assetErrors: {}, positioning: {}, positioningErrors: {}, positioningOverview: {},
+    }),
+    onData: () => {}, onError: () => {}, onLoading: () => {},
+    schedule: (cb, delay) => { const id = nextId++; scheduled.push({ id, delay, cb }); return id; },
+    cancel: () => {},
+  });
+  feed.setPairs([{ base: 'ETH', longKey: 'binance:ETHUSDT', shortKey: 'bybit:ETHUSDT' }]);
+  feed.setActive(true);
+  await new Promise(resolve => setTimeout(resolve, 10));
+  assert.ok(scheduled.some(item => item.delay === 10_000));
+  feed.setRefreshInterval(60_000);
+  assert.ok(scheduled.some(item => item.delay > 10_000 && item.delay <= 60_000));
+  feed.stop();
+});
+
+test('P1-4: cross-currency (CrossEx + Hyperliquid) pairs match in funding mode and avoid permanent pending in spread mode', () => {
+  const row = makeRow('HYPE', {
+    crossCurrency: true,
+    long: { exchange: 'binance', symbol: 'HYPEUSDT', quoteCurrency: 'USDT' },
+    short: { exchange: 'hyperliquid', symbol: 'HYPE', quoteCurrency: 'USDC' },
+  });
+  const key = JSON.stringify(['HYPE', 'binance:HYPEUSDT', 'hyperliquid:HYPE']);
+  const identity = qualityHistoryIdentity(row.long, row.short);
+  const truth = { ...parsePerpetualTruthPreferences(null), minPersistenceSec: 30 };
+
+  const fundingOnlyReport = {
+    generatedAt: NOW,
+    pairs: {
+      [key]: {
+        identity,
+        shortTerm: {
+          windowSec: 180, samples: 35, continuousPositiveSpreadSec: 0, continuousPositiveFundingSec: 35,
+          positiveSpreadRatio: null, positiveFundingRatio: 1, minSpreadPct: null, medianSpreadPct: null,
+          minFundingSpread8hPct: 0.04, medianFundingSpread8hPct: 0.05, lastAt: NOW,
+        },
+      },
+    },
+  };
+  // Funding mode matches cleanly!
+  assert.equal(evaluateRowTruthState(row, { truth, fundingMode: true, qualityReport: fundingOnlyReport, depthReport: null, now: NOW }), 'match');
+  // Spread mode without FX rejects instead of looping forever in pending!
+  assert.equal(evaluateRowTruthState(row, { truth, fundingMode: false, qualityReport: fundingOnlyReport, depthReport: null, now: NOW }), 'reject');
+
+  // Spread mode WITH FX-adjusted shortTerm matches cleanly!
+  const fxSpreadReport = {
+    generatedAt: NOW,
+    pairs: {
+      [key]: {
+        identity,
+        shortTerm: {
+          ...fundingOnlyReport.pairs[key].shortTerm,
+          continuousPositiveSpreadSec: 35,
+          positiveSpreadRatio: 1,
+          minSpreadPct: 0.1,
+          medianSpreadPct: 0.2,
+        },
+      },
+    },
+  };
+  assert.equal(evaluateRowTruthState(row, { truth, fundingMode: false, qualityReport: fxSpreadReport, depthReport: null, now: NOW }), 'match');
+});
+
+test('P1-5: depthVerifyPairs and qualityPairs prevent head-of-line blocking, match REST_DEPTH_EXCHANGES and keep client cache stable', () => {
+  assert.deepEqual([...AUTO_DEPTH_VERIFY_EXCHANGES].sort(), [...REST_DEPTH_EXCHANGES].sort());
+
+  // Build 18 rows: #0 is WS-only (lighter), #1..#12 are REST but insufficient in cooldown, #13 is verified, #14..#17 are unobserved REST.
+  const rows = [
+    makeRow('WS0', { long: { exchange: 'lighter', symbol: 'WS0', quoteCurrency: 'USDC' } }),
+    ...Array.from({ length: 17 }, (_, idx) => makeRow(`C${idx + 1}`)),
+  ];
+  const depthItems = {};
+  for (let i = 1; i <= 12; i++) {
+    const r = rows[i];
+    const k = JSON.stringify([r.base, `${r.long.exchange}:${r.long.symbol}`, `${r.short.exchange}:${r.short.symbol}`]);
+    depthItems[k] = { key: k, base: r.base, longKey: `${r.long.exchange}:${r.long.symbol}`, shortKey: `${r.short.exchange}:${r.short.symbol}`, notional: 20_000, status: 'insufficient', checkedAt: NOW, expiresAt: NOW + 120_000, cooldownUntil: NOW + 120_000, identity: 'id', estimate: null, reason: 'thin' };
+  }
+  const verifiedRow = rows[13];
+  const verifiedKey = JSON.stringify([verifiedRow.base, `${verifiedRow.long.exchange}:${verifiedRow.long.symbol}`, `${verifiedRow.short.exchange}:${verifiedRow.short.symbol}`]);
+  depthItems[verifiedKey] = { key: verifiedKey, base: verifiedRow.base, longKey: `${verifiedRow.long.exchange}:${verifiedRow.long.symbol}`, shortKey: `${verifiedRow.short.exchange}:${verifiedRow.short.symbol}`, notional: 20_000, status: 'verified', checkedAt: NOW, expiresAt: NOW + 90_000, cooldownUntil: null, identity: 'id', estimate: null, reason: null };
+
+  const depthReport = {
+    schemaVersion: 1, generatedAt: NOW, notional: 20_000, ttlMs: 90_000, deferred: false, available: true, unavailableReason: null,
+    items: depthItems,
+  };
+
+  // selectDepthVerifyPairs skips WS0 and all 12 insufficient-in-cooldown rows, keeps verified C13, and backfills C14..C17!
+  const selectedDepth = selectDepthVerifyPairs({
+    leadRows: rows.slice(0, 3),
+    pageRows: rows.slice(0, 12),
+    allRows: rows,
+    onlyDepthVerified: true,
+    depthReport,
+    now: NOW,
+    limit: 12,
+  });
+  assert.deepEqual(selectedDepth.map(item => item.base), ['C13', 'C14', 'C15', 'C16', 'C17']);
+
+  // WS-only row rejects immediately under onlyDepthVerified (never permanently pending).
+  const onlyDepthTruth = { ...parsePerpetualTruthPreferences(null), onlyDepthVerified: true };
+  assert.equal(evaluateRowTruthState(rows[0], { truth: onlyDepthTruth, fundingMode: true, qualityReport: null, depthReport, now: NOW }), 'reject');
+
+  // mergeDepthVerifyReport retains rotated-out unexpired insufficient entries so selectDepthVerifyPairs never oscillates.
+  const nextServerResponse = {
+    schemaVersion: 1, generatedAt: NOW + 5_000, notional: 20_000, ttlMs: 90_000, deferred: false, available: true, unavailableReason: null,
+    items: {
+      [verifiedKey]: depthItems[verifiedKey],
+      [JSON.stringify(['C14', 'binance:C14USDT', 'bybit:C14USDT'])]: { key: JSON.stringify(['C14', 'binance:C14USDT', 'bybit:C14USDT']), base: 'C14', longKey: 'binance:C14USDT', shortKey: 'bybit:C14USDT', notional: 20_000, status: 'pending', checkedAt: null, expiresAt: null, cooldownUntil: null, identity: 'id', estimate: null, reason: null },
+    },
+  };
+  const merged = mergeDepthVerifyReport(depthReport, nextServerResponse, NOW + 5_000);
+  const c1Key = JSON.stringify(['C1', 'binance:C1USDT', 'bybit:C1USDT']);
+  assert.equal(merged.items[c1Key]?.status, 'insufficient');
+  const stableAgain = selectDepthVerifyPairs({
+    leadRows: rows.slice(0, 3),
+    pageRows: rows.slice(0, 12),
+    allRows: rows,
+    onlyDepthVerified: true,
+    depthReport: merged,
+    now: NOW + 5_000,
+    limit: 12,
+  });
+  assert.deepEqual(stableAgain.map(item => item.base), ['C13', 'C14', 'C15', 'C16', 'C17']);
+
+  // selectQualityPairs rotates past rejected top-30 rows to feed #31+ under minPersistenceSec > 0 while keeping expanded row.
+  const qRows = Array.from({ length: 35 }, (_, idx) => makeRow(`Q${idx}`));
+  const qPairsMap = {};
+  for (let i = 0; i < 30; i++) {
+    const r = qRows[i];
+    const k = JSON.stringify([r.base, `${r.long.exchange}:${r.long.symbol}`, `${r.short.exchange}:${r.short.symbol}`]);
+    qPairsMap[k] = {
+      identity: qualityHistoryIdentity(r.long, r.short),
+      shortTerm: {
+        windowSec: 180, samples: 20, continuousPositiveSpreadSec: 0, continuousPositiveFundingSec: 0,
+        positiveSpreadRatio: 0.5, positiveFundingRatio: 0.5, minSpreadPct: -0.1, medianSpreadPct: 0.0,
+        minFundingSpread8hPct: -0.01, medianFundingSpread8hPct: 0.0, lastAt: NOW,
+      },
+    };
+  }
+  const expandedKey = JSON.stringify(['Q2', 'binance:Q2USDT', 'bybit:Q2USDT']);
+  const selectedQ = selectQualityPairs({
+    leadRows: qRows.slice(0, 3),
+    pageRows: qRows.slice(0, 30),
+    allRows: qRows,
+    truth: { ...parsePerpetualTruthPreferences(null), minPersistenceSec: 30 },
+    fundingMode: true,
+    qualityReport: { generatedAt: NOW, pairs: qPairsMap },
+    depthReport: null,
+    now: NOW,
+    expanded: expandedKey,
+    limit: 30,
+  });
+  const bases = selectedQ.map(item => item.base);
+  assert.equal(bases[0], 'Q2');
+  for (let i = 30; i < 35; i++) assert.ok(bases.includes(`Q${i}`), `missing backfilled Q${i}`);
 });

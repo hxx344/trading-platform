@@ -179,3 +179,48 @@ test('bounded capacity, 180s ring wraparound, reduceOnly exclusion and clear()',
   assert.equal(wrapped.continuousPositiveSpreadSec, SHORT_TERM_WINDOW_SEC);
   assert.equal(wrapped.continuousPositiveFundingSec, SHORT_TERM_WINDOW_SEC);
 });
+
+test('P1-4: cross-currency stable pairs track 1s funding persistence without FX, and track FX-adjusted spread only while FX is fresh', () => {
+  let now = T0;
+  const tracker = createPerpetualPersistence({ clock: () => now });
+  const spec = { base: 'HYPE', longKey: 'binance:HYPEUSDT', shortKey: 'hyperliquid:HYPE' };
+  const key = JSON.stringify([spec.base, spec.longKey, spec.shortKey]);
+  tracker.watch([spec], now);
+
+  const feed = (t, fx = null) => {
+    tracker.observe([
+      makeQuote('binance', 'HYPE', t, { symbol: 'HYPEUSDT', quoteCurrency: 'USDT', bid: 99.9, ask: 100.0, fundingRate: 0.0001 }),
+      makeQuote('hyperliquid', 'HYPE', t, { symbol: 'HYPE', quoteCurrency: 'USDC', bid: 100.3, ask: 100.4, fundingRate: 0.0005 }),
+    ], t, fx);
+  };
+
+  // Without FX: funding streak advances, spread remains omitted (never mixes raw USDT/USDC).
+  feed(T0, null);
+  feed(T0 + 1_000, null);
+  feed(T0 + 2_000, null);
+  const noFx = tracker.get(key, T0 + 2_000);
+  assert.ok(noFx);
+  assert.equal(noFx.samples, 3);
+  assert.equal(noFx.continuousPositiveFundingSec, 3);
+  assert.equal(noFx.positiveFundingRatio, 1);
+  assert.equal(noFx.continuousPositiveSpreadSec, 0);
+  assert.equal(noFx.positiveSpreadRatio, null);
+
+  // With fresh FX: both funding and FX-adjusted spread streaks advance.
+  const fx = { baseCurrency: 'USDT', generatedAt: T0 + 3_000, staleAfterMs: 180_000, rates: { USDC: { bid: 1.0, ask: 1.0, at: T0 + 3_000, source: 'test' } } };
+  feed(T0 + 3_000, fx);
+  feed(T0 + 4_000, fx);
+  const withFx = tracker.get(key, T0 + 4_000);
+  assert.ok(withFx);
+  assert.equal(withFx.continuousPositiveFundingSec, 5);
+  assert.equal(withFx.continuousPositiveSpreadSec, 2);
+  assert.equal(withFx.positiveSpreadRatio, 1);
+
+  // Once FX expires past 180s, spread resets fail-closed while funding continues tracking.
+  const expiredAt = T0 + 3_000 + 185_000;
+  feed(expiredAt, fx);
+  const afterExpiry = tracker.get(key, expiredAt);
+  assert.ok(afterExpiry);
+  assert.equal(afterExpiry.continuousPositiveSpreadSec, 0);
+  assert.equal(afterExpiry.continuousPositiveFundingSec, 1);
+});

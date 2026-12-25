@@ -55,6 +55,8 @@ export interface PairShortTermStats {
   minFundingSpread8hPct: number | null;
   medianFundingSpread8hPct: number | null;
   lastAt: number | null;
+  /** Optional client-side stamp of the report.generatedAt that delivered this observation (preserves true freshness across multi-page cache merges). */
+  reportAt?: number | null;
 }
 export interface PairQualityHistory {
   base: string; longKey: string; shortKey: string;
@@ -95,9 +97,40 @@ export function pairQualityHistory(row: PerpetualSpread, report: PerpetualQualit
   const history = report?.pairs[qualityPairKey(row)];
   return !row.crossCurrency && history && (!history.identity || history.identity === qualityHistoryIdentity(row.long, row.short)) ? history : undefined;
 }
+/** 1-second persistence: funding streak is currency-independent; spread streak is only populated when same-currency or FX-adjusted. */
+export function pairQualityShortTerm(row: PerpetualSpread, report: PerpetualQualityReport | null | undefined): PairShortTermStats | undefined {
+  const history = report?.pairs[qualityPairKey(row)];
+  if (!history?.shortTerm) return undefined;
+  if (history.identity && history.identity !== qualityHistoryIdentity(row.long, row.short)) return undefined;
+  return history.shortTerm;
+}
 const finite = (value: unknown): value is number => typeof value === 'number' && Number.isFinite(value);
 const fresh = (at: unknown, now: number, age: number) => finite(at) && at > 0 && at <= now + 5_000 && now - at <= age;
 const clamp = (value: number) => Math.max(0, Math.min(100, value));
+
+/**
+ * Decouples server-side 1s observation continuity (<= 10s lag before report generation) from client HTTP poll cadence
+ * (maxAgeMs: 25s under fast 10s polling, 75s under default 60s polling).
+ */
+export function isShortTermFresh(
+  shortTerm: PairShortTermStats | undefined,
+  now: number,
+  maxAgeMs = 75_000,
+  reportGeneratedAt?: number | null,
+): boolean {
+  if (!shortTerm || !finite(shortTerm.lastAt) || shortTerm.lastAt <= 0 || shortTerm.samples <= 0) return false;
+  const refAt = finite(shortTerm.reportAt) && shortTerm.reportAt > 0
+    ? shortTerm.reportAt
+    : finite(reportGeneratedAt) && reportGeneratedAt > 0
+      ? reportGeneratedAt
+      : null;
+  if (refAt !== null) {
+    if (refAt > now + 5_000 || now - refAt > maxAgeMs) return false;
+    if (shortTerm.lastAt > refAt + 5_000 || refAt - shortTerm.lastAt > 10_000) return false;
+    return true;
+  }
+  return shortTerm.lastAt <= now + 5_000 && now - shortTerm.lastAt <= maxAgeMs;
+}
 
 /** A transparent screening rubric, not a probability of profit. Missing evidence stays unscored. */
 export function evaluateOpportunityQuality(row: PerpetualSpread, report: PerpetualQualityReport | null | undefined, now: number, budget: QualityBudget = defaultQualityBudget, mode: 'book' | 'mark' = 'book'): OpportunityQuality {
@@ -169,6 +202,10 @@ export function evaluateOpportunityQuality(row: PerpetualSpread, report: Perpetu
 export interface FundingReadinessInput {
   row: PerpetualSpread;
   history: PairQualityHistory | undefined;
+  /** Optional currency-independent short-term stats (falls back to history.shortTerm). */
+  shortTerm?: PairShortTermStats | undefined;
+  reportGeneratedAt?: number | null;
+  maxShortTermAgeMs?: number;
   /** Latest auto or manual round-trip depth result at targetNotional. */
   depthStatus: 'verified' | 'insufficient' | 'pending' | 'unsupported' | 'error' | 'cooldown' | 'deferred' | null;
   depthBreakEvenHours: number | null;
@@ -230,9 +267,9 @@ export function evaluateFundingReadiness(input: FundingReadinessInput): FundingR
     reasons.push(depthStatus === 'unsupported' ? '该场所暂不支持后台自动深度，请手动点查盘口' : '目标规模深度正在核验或待复核');
   }
   // 2. Short-term 1s persistence (weight 20)
-  const st = history?.shortTerm;
-  const stFresh = st && st.lastAt !== null && now - st.lastAt <= 10_000 && st.samples >= 15;
-  if (stFresh) {
+  const st = input.shortTerm ?? history?.shortTerm;
+  const stFresh = Boolean(st && isShortTermFresh(st, now, input.maxShortTermAgeMs ?? 75_000, input.reportGeneratedAt) && st.samples >= 15);
+  if (stFresh && st) {
     const sec = st.continuousPositiveFundingSec;
     const stScore = sec >= 120 ? 100 : sec >= 60 ? 85 : sec >= 30 ? 65 : sec >= 10 ? 35 : 10;
     weighted += stScore * 20; weightSum += 20;

@@ -10,6 +10,11 @@
 | 交易模式、分级二次校验、2FA、登录保护与操作审计 | [docs/security-audit.md](security-audit.md) |
 | 新模块接入、范围与决策 | [docs/plan.md](plan.md) |
 | 执行器语义 | [docs/executor.md](executor.md) |
+| 四腿经典账户增仓保证金、双组对冲额度、核单释放与 Hyperliquid 成交页完整性 | [docs/exdiv-arb.md](exdiv-arb.md) |
+| CrossEx Maker 批次截止、通用组合价差准入与总览估值 | [docs/crossex.md](crossex.md) |
+| 币种雷达回拨、分所 OI 回补与阶段告警重试，资金费混合卡去重 | [docs/token-regime.md](token-regime.md)、[docs/funding-arb.md](funding-arb.md) |
+| 领先测速事件截断与 Morpho 空池手动刷新 | [docs/dexspread.md](dexspread.md)、[docs/apyx.md](apyx.md) |
+| 日报和期权 AI 停服清理，独立 MEV Worker 安装失败回滚 | [docs/daily-report.md](daily-report.md)、[docs/mev.md](mev.md) |
 | CrossEx KORU 普通 Maker 满成已配平后的挂单回报冲突自动核对与续批 | [docs/crossex.md](crossex.md#koru-已满成挂单冲突自动复核2026-12-24r3) |
 | CrossEx KORU 只减平仓单腿遭合约规则拒绝后的复查间隔与限制提示 | [docs/crossex.md](crossex.md#koru-平仓单腿规则拒绝后快速复查2026-12-24r3) |
 | CrossEx 持仓区各腿保险基金池容量、Gate 同池推断与同池压力（只读） | [docs/crossex.md](crossex.md#adl-池子容量展示2026-12-23r2) |

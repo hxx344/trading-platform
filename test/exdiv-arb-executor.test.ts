@@ -512,6 +512,51 @@ test('路径 C 核单逐笔绑定原单和合约，矛盾明细不计入可对�
   }
 });
 
+test('#280 Hyperliquid 满页先采证，父子窗只计一次，坏页、缺号与同 tid 冲突不作查无或终态', async () => {
+  const coin = 'xyz:URNM', cloid = '0x' + 'ab'.repeat(16);
+  const key = { address: TEST_USER_ADDR, privateKey: TEST_AGENT_KEY, agent: TEST_AGENT_ADDR, validUntil: Date.now() + 60_000 };
+  const fill = { tid: 1, cloid, oid: 777, coin, sz: '3.5', px: '48.2' };
+  const other = { ...fill, coin: 'xyz:OTHER', oid: 778, cloid: '0x' + 'cd'.repeat(16) };
+  const full = (...first: unknown[]) => [...first, ...Array.from({ length: 2000 - first.length }, (_, i) => ({ ...other, tid: i + 10 }))];
+  const check = async (pages: unknown[], known = false) => {
+    let reads = 0;
+    const client = createHlXyzClient({ fetchImpl: async (_url, init) => {
+      const { type } = JSON.parse(String(init?.body));
+      if (type === 'orderStatus') return Response.json(known
+        ? { status: 'order', order: { status: 'canceled', order: { coin, cloid, oid: 777, origSz: '10', sz: '6.5' } } }
+        : { status: 'unknownOid' });
+      if (type === 'frontendOpenOrders') return Response.json([]);
+      assert.equal(type, 'userFillsByTime');
+      const page = pages[reads++];
+      if (page instanceof Error) throw page;
+      return Response.json(page);
+    } });
+    const result = await client.reconcileOrder({ key, coin, cloid, sinceMs: Date.now() - 5000, requestedQty: '10', signal });
+    assert.ok(reads <= 12);
+    return result;
+  };
+  const bad = { tid: 2, oid: 333, sz: '1', px: '25' };
+  assert.equal((await check([[]])).notFound, true);
+  assert.equal((await check([full(bad), [], []])).notFound, undefined);
+  const anonymous = { ...fill, tid: undefined };
+  const larger = { ...fill, tid: '1', sz: '6' };
+  for (const pages of [
+    [full(fill, bad), [], []], [full(fill, null), [], []], [full(fill), {}, []],
+    [full(fill), [fill], new Error('subwindow timeout')], [full(anonymous), [anonymous], [fill]],
+    [[fill, other]], [[other, fill]], [[fill, { ...fill, px: 'broken' }]], [[anonymous, anonymous]],
+    [[fill, larger]], [[larger, fill]], [[fill, anonymous]],
+  ]) {
+    for (const known of [false, true]) {
+      const result = await check(pages, known);
+      assert.deepEqual([result.outcome, result.notFound, result.filledQty, result.remoteOrderId],
+        ['uncertain', undefined, '3.5', '777'], result.error ?? '');
+    }
+  }
+  const rows = full(fill);
+  const repeated = await check([rows, rows.slice(0, 1000), [{ ...fill, oid: '777', sz: '3.50' }, ...rows.slice(1000)]], true);
+  assert.deepEqual([repeated.outcome, repeated.filledQty], ['partial', '3.5']);
+});
+
 test('HlXyzClient 核单严格遵守 L093：unknownOid、2000 截断成交与 origSz>sz 零成交均保持 uncertain', async () => {
   const cloid = '0x' + 'cd'.repeat(16);
   const baseKey = { address: TEST_USER_ADDR, privateKey: TEST_AGENT_KEY, agent: TEST_AGENT_ADDR, validUntil: Date.now() + 60_000 };
@@ -4029,12 +4074,12 @@ test('#89 P2-3: HlXyzClient 严格校验 clearinghouse szi，且对缺合法 coi
   let clock = Date.UTC(2026, 11, 16, 22, 0, 0);
   const store = openExDivStore(dir, () => clock);
   t.after(() => { store.close(); rmSync(dir, { recursive: true, force: true }); });
-  let fills: unknown[] = [];
+  const fillPages: unknown[][] = [];
   const real = createHlXyzClient({
     fetchImpl: async (_url, init) => {
       const body = JSON.parse(String(init?.body)) as { type: string };
       if (body.type === 'orderStatus') return Response.json({ status: 'unknownOid' });
-      return Response.json(body.type === 'userFillsByTime' ? fills : []);
+      return Response.json(body.type === 'userFillsByTime' ? fillPages.shift() ?? [] : []);
     },
   });
   let hlOpenOrders: unknown = [{ cloid: '0xother', oid: 77 }];
@@ -4084,13 +4129,12 @@ test('#89 P2-3: HlXyzClient 严格校验 clearinghouse szi，且对缺合法 coi
   const closed = await engine.executeClose({ requestId: 'r3-p23-close', previewId: closePrv.previewId }, 'r3-p23-close', 's1', signal) as { job: { id: string } };
   const pending = () => store.getJob(closed.job.id)!.legs.find(l => l.status === 'uncertain')!;
   const original = pending().clientOrderId;
-  fills = [{ coin: 'xyz:OTHER', tid: 2 }, null];
+  fillPages.push([{ coin: 'xyz:OTHER', tid: 2 }, null]);
   clock += 10_000;
   const incomplete = await engine.reconcilePosition(opened.position.id, 'r3-p23-incomplete', 's1', signal);
   assert.equal(incomplete.status, 'attention');
   assert.equal(pending().clientOrderId, original);
   assert.equal(pending().notFoundChecks ?? 0, 0);
-  fills = [];
   clock += 10_000;
   await engine.reconcilePosition(opened.position.id, 'r3-p23-clean', 's1', signal);
   clock += 10_000;
@@ -4103,4 +4147,22 @@ test('#89 P2-3: HlXyzClient 严格校验 clearinghouse szi，且对缺合法 coi
   clock += 6_000;
   const converged = await engine.reconcilePosition(opened.position.id, 'r3-p23-rec3', 's1', signal);
   assert.equal(converged.status, 'open');
+
+  // #280 满页成交在拆窗后暂不可见，保留原号和已证实下界，后续空读也不能转查无。
+  const retry = await engine.previewClose({ positionId: opened.position.id, notionalLeg1Usd: 96 }, signal);
+  const next = await engine.executeClose({ requestId: 'r3-p23-next', previewId: retry.previewId }, 'r3-p23-next', 's1', signal) as { job: { id: string } };
+  const nextPending = () => store.getJob(next.job.id)!.legs.find(l => l.status === 'uncertain')!;
+  const nextCloid = nextPending().clientOrderId;
+  fillPages.push([
+    { tid: 1, coin: 'xyz:URNM', oid: 777, cloid: nextCloid, sz: '0.5', px: '48.2' },
+    { tid: 2, oid: 778, sz: '1', px: '17' },
+    ...Array.from({ length: 1998 }, (_, i) => ({ tid: i + 3, coin: 'xyz:OTHER', oid: 779, sz: '1', px: '17' })),
+  ], [], []);
+  for (const requestId of ['r3-p23-full', 'r3-p23-empty']) {
+    clock += 10_000;
+    const checked = await engine.reconcilePosition(opened.position.id, requestId, 's1', signal);
+    assert.equal(checked.status, 'attention');
+    const leg = nextPending();
+    assert.deepEqual([leg.clientOrderId, leg.remoteOrderId, leg.filledQty, leg.notFoundChecks ?? 0], [nextCloid, '777', '0.5', 0]);
+  }
 });

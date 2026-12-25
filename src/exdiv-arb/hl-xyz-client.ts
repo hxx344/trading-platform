@@ -120,6 +120,45 @@ const sameClientId = (id: unknown, cloid: string) => typeof id === 'string' && i
 const orderId = (id: unknown) => typeof id === 'string' && /^[1-9]\d*$/.test(id) ? id
   : typeof id === 'number' && Number.isSafeInteger(id) && id > 0 ? String(id) : null;
 
+type HlFill = { row: Record<string, unknown>; tid: string | null; size: bigint; price: number; page: number };
+
+// 仅在原单身份已核对后汇总。无 tid 的成交不能与其他页相加，保留可证实的最大单页下界。
+function fillTotals(matched: HlFill[]) {
+  const trades = new Map<string, HlFill>();
+  const anonymous = new Map<number, Map<string, HlFill>>();
+  const fingerprint = (fill: HlFill) => `${fill.size}|${fill.price}`;
+  let ambiguous = false;
+  for (const fill of matched) {
+    if (fill.tid) {
+      const previous = trades.get(fill.tid);
+      // 同号异量只能保留较小下界。分页层已标记证据冲突，禁止据此终结。
+      if (!previous || fill.size < previous.size) trades.set(fill.tid, fill);
+      continue;
+    }
+    const page = anonymous.get(fill.page) ?? new Map<string, HlFill>();
+    const key = fingerprint(fill);
+    if (page.has(key)) ambiguous = true;
+    page.set(key, fill);
+    anonymous.set(fill.page, page);
+  }
+  const sum = (rows: Iterable<HlFill>) => {
+    let qty = 0n, notional = 0;
+    for (const row of rows) {
+      qty += row.size;
+      notional += Number(fromUnits(row.size)) * row.price;
+    }
+    return { qty, notional };
+  };
+  let total = sum(trades.values());
+  for (const [page, unnumbered] of anonymous) {
+    const numbered = [...trades.values()].filter(fill => fill.page === page);
+    for (const fill of numbered) if (unnumbered.delete(fingerprint(fill))) ambiguous = true;
+    const single = sum([...numbered, ...unnumbered.values()]);
+    if (single.qty > total.qty) total = single;
+  }
+  return { ...total, ambiguous };
+}
+
 /**
  * 按 Hyperliquid 永续价格规则格式化限价：
  * 最多 5 位有效数字（>= 100000 时取整），且小数位数 <= max(0, 6 - szDecimals)。
@@ -377,26 +416,13 @@ export function createHlXyzClient(options: HlXyzClientOptions = {}): HlXyzClient
     startTime: number,
     endTime: number,
     signal: AbortSignal,
-  ): Promise<{ complete: boolean; fills: Record<string, unknown>[] }> {
+  ): Promise<{ complete: boolean; fills: HlFill[] }> {
     const queue: Array<[number, number]> = [[startTime, Math.max(startTime, endTime)]];
-    const dedup = new Map<string, Record<string, unknown>>();
-    const fallbackItems: Record<string, unknown>[] = [];
+    const seen = new Map<string, string>();
+    const unconfirmed = new Set<string>();
+    const fills: HlFill[] = [];
     let requests = 0;
     let complete = true;
-
-    const recordFill = (item: Record<string, unknown>, idx: number) => {
-      if (item.tid !== undefined && item.tid !== null && String(item.tid) !== '') {
-        dedup.set(`tid:${String(item.tid)}`, item);
-        return;
-      }
-      if (item.hash !== undefined || item.time !== undefined) {
-        const key = `k:${String(item.hash ?? '')}|${String(item.oid ?? '')}|${String(item.cloid ?? '')}|${String(item.time ?? '')}|${String(item.coin ?? '')}|${String(item.sz ?? '')}|${String(item.px ?? '')}`;
-        if (!dedup.has(key)) dedup.set(key, item);
-        return;
-      }
-      fallbackItems.push(item);
-      void idx;
-    };
 
     while (queue.length > 0) {
       const [s, e] = queue.shift()!;
@@ -408,16 +434,41 @@ export function createHlXyzClient(options: HlXyzClientOptions = {}): HlXyzClient
       const raw = await info(
         { type: 'userFillsByTime', user, startTime: s, endTime: e, aggregateByTime: false },
         signal,
-      );
+      ).catch(() => null);
       if (!Array.isArray(raw)) {
         complete = false;
+        if (signal.aborted) break;
         continue;
       }
-      // 即使本页需要继续拆窗，也不能把畸形条目当成完整的空读证据。
-      const rows = raw.filter((item): item is Record<string, unknown> =>
-        item !== null && typeof item === 'object' && !Array.isArray(item));
-      if (rows.length !== raw.length) complete = false;
-      if (raw.length >= HL_FILLS_PAGE_LIMIT) {
+      // 先读满页再拆窗。子窗可能漏掉父页可见的记录，不能用它的空结果覆盖原证据。
+      const full = raw.length >= HL_FILLS_PAGE_LIMIT;
+      for (const item of raw) {
+        if (!item || typeof item !== 'object' || Array.isArray(item)) { complete = false; continue; }
+        const row = item as Record<string, unknown>;
+        const tid = orderId(row.tid), oid = orderId(row.oid);
+        const cloid = typeof row.cloid === 'string' ? row.cloid.trim().toLowerCase() : '';
+        if (typeof row.coin !== 'string' || !row.coin.trim() || row.coin.trim() !== row.coin || (row.oid != null && !oid)
+          || (row.cloid != null && (!cloid || String(row.cloid).toLowerCase() !== cloid)) || (!oid && !cloid)) complete = false;
+        if (!oid && !cloid) continue;
+        if ((typeof row.sz !== 'string' && typeof row.sz !== 'number') ||
+          (typeof row.px !== 'string' && typeof row.px !== 'number')) { complete = false; continue; }
+        let size: bigint, price: bigint;
+        try { size = units(String(row.sz)); price = units(String(row.px)); }
+        catch { complete = false; continue; }
+        if (size <= 0n || price <= 0n) { complete = false; continue; }
+        if (tid) {
+          const key = JSON.stringify([oid, cloid, row.coin, String(size), String(price), row.time, row.hash, row.side]);
+          const previous = seen.get(tid);
+          if (full) unconfirmed.add(tid);
+          else unconfirmed.delete(tid);
+          if (previous === key) continue;
+          // 同号不同内容要逐条核对归属，不能由后来的记录覆盖或重复累计。
+          if (previous) complete = false;
+          else seen.set(tid, key);
+        } else if (row.tid != null || full || requests > 1) complete = false;
+        fills.push({ row, tid, size, price: Number(row.px), page: requests });
+      }
+      if (full) {
         if (e > s && requests + queue.length + 2 <= HL_FILLS_MAX_REQUESTS) {
           const mid = Math.floor((s + e) / 2);
           queue.push([s, mid], [mid + 1, e]);
@@ -425,10 +476,9 @@ export function createHlXyzClient(options: HlXyzClientOptions = {}): HlXyzClient
         }
         complete = false;
       }
-      rows.forEach(recordFill);
     }
 
-    return { complete, fills: [...dedup.values(), ...fallbackItems] };
+    return { complete: complete && !unconfirmed.size, fills };
   }
 
   async function reconcileOrder(params: {
@@ -445,21 +495,20 @@ export function createHlXyzClient(options: HlXyzClientOptions = {}): HlXyzClient
     const endTime = Math.min(Math.max(now(), params.sinceMs) + 60_000, params.sinceMs + HL_FILLS_WINDOW_MAX_MS);
     try {
       const [statusRaw, fillsRes] = await Promise.all([
-        info({ type: 'orderStatus', user, oid: params.cloid }, params.signal),
+        info({ type: 'orderStatus', user, oid: params.cloid }, params.signal).catch(() => null),
         fetchFillsBounded(user, startTime, endTime, params.signal),
       ]);
       const fillsComplete = fillsRes.complete;
-      const fillsRaw = fillsRes.fills;
+      const matched: HlFill[] = [];
 
       const statusObj = statusRaw as { status?: unknown; order?: { order?: { coin?: unknown; oid?: unknown; origSz?: unknown; sz?: unknown; cloid?: unknown }; status?: unknown } };
       if (statusObj?.status !== 'order') {
         // 即使 orderStatus 返回 unknownOid / 索引滞后，仍扫描成交历史捞回已归属的 cloid 成交下界
-        let unknownFillQty = 0n;
-        let unknownFillNotional = 0;
         let unknownOidStr: string | null = null;
         let hasUnattributedCoinFill = false;
         let hasMalformedFill = false;
-        for (const item of fillsRaw) {
+        for (const fill of fillsRes.fills) {
+          const item = fill.row;
           const itemCoin = typeof item.coin === 'string' && item.coin.trim() ? item.coin.trim() : null;
           const itemCloid = typeof item.cloid === 'string' && item.cloid.trim() ? item.cloid.trim() : null;
           if (!itemCoin) {
@@ -478,15 +527,10 @@ export function createHlXyzClient(options: HlXyzClientOptions = {}): HlXyzClient
           if (itemCoin !== params.coin || (item.oid != null && !itemOid) || (unknownOidStr && itemOid && unknownOidStr !== itemOid)) {
             return { outcome: 'uncertain', filledQty: '0', avgPrice: null, remoteOrderId: unknownOidStr, error: 'Hyperliquid 成交编号或合约与原单不符' };
           }
-          const sz = units(String(item.sz));
-          const px = Number(item.px);
-          if (sz <= 0n || !Number.isFinite(px) || px <= 0) {
-            return { outcome: 'uncertain', filledQty: '0', avgPrice: null, remoteOrderId: unknownOidStr, error: 'Hyperliquid 成交明细无效' };
-          }
           if (itemOid) unknownOidStr = itemOid;
-          unknownFillQty += sz;
-          unknownFillNotional += Number(fromUnits(sz)) * px;
+          matched.push(fill);
         }
+        const { qty: unknownFillQty, notional: unknownFillNotional } = fillTotals(matched);
         if (unknownFillQty > 0n) {
           const filledQty = fromUnits(unknownFillQty);
           const avg = unknownFillNotional / Number(filledQty);
@@ -594,31 +638,26 @@ export function createHlXyzClient(options: HlXyzClientOptions = {}): HlXyzClient
         return { outcome: 'uncertain', filledQty: '0', avgPrice: null, remoteOrderId: oidStr, error: 'Hyperliquid 原委托量或剩余量与原单不符' };
       }
 
-      let fillQty = 0n;
-      let fillNotional = 0;
-      for (const item of fillsRaw) {
+      for (const fill of fillsRes.fills) {
+        const item = fill.row;
         const sameCloid = sameClientId(item.cloid, params.cloid);
         const sameOid = orderId(item.oid) === oidStr;
         // 成交可能仅返回 oid。任一编号命中就须核对其余已返回编号和合约，冲突时整组不得用于对冲。
-        if (item.oid == null && item.cloid == null) throw new Error('Hyperliquid 成交缺少订单编号');
         if (!sameCloid && !sameOid) continue;
         if ((item.cloid != null && !sameCloid) || (item.oid != null && !sameOid) || item.coin !== params.coin) {
           return { outcome: 'uncertain', filledQty: '0', avgPrice: null, remoteOrderId: oidStr, error: 'Hyperliquid 成交编号或合约与原单不符' };
         }
-        const sz = units(String(item.sz));
-        const px = Number(item.px);
-        if (sz <= 0n || !Number.isFinite(px) || px <= 0) throw new Error('Hyperliquid 成交明细无效');
-        fillQty += sz;
-        fillNotional += Number(fromUnits(sz)) * px;
+        matched.push(fill);
       }
 
+      const { qty: fillQty, notional: fillNotional, ambiguous } = fillTotals(matched);
       const st = String(statusObj.order?.status ?? '').toLowerCase();
       if (fillQty > 0n) {
         const filledQty = fromUnits(fillQty);
         const avg = fillNotional / Number(filledQty);
         const full = fillQty === requested;
         // 只有可归属的终态才能结束核对。部分成交须能与终态剩余量逐位对上（支持全部已确认终态撤单/拒绝状态）。
-        const terminal = fillsComplete && fillQty <= requested
+        const terminal = fillsComplete && !ambiguous && fillQty <= requested
           && (full
             ? st === 'filled' && (remaining === null || remaining === 0n)
             : HL_TERMINAL_CANCEL_STATUSES.has(st) && remaining === original - fillQty);

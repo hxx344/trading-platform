@@ -59,6 +59,14 @@ import type { ImportReply } from './views.ts';
 export type { ImportReply } from './views.ts';
 import { DAILY_CHANGE_DAYS, readDailyChanges, readLatestDailyChange, shiftDay, type LatestDailyChangeReport } from './daily-changes.ts';
 import {
+  createSpotShieldGuardian,
+  emptySpotShieldView,
+  type AssetSpotShieldView,
+  type SpotShieldGuardianOptions,
+  type TrackedSpotShieldWallet,
+} from './spot-shield-guardian.ts';
+import { normalizeEvmAddress } from './sources/evm-rpc.ts';
+import {
   cashFlowsView, historyView, ledgerView, notImported, withdrawalsView,
   type AssetCashFlowsView, type AssetDailyChangesView, type AssetHistoryView, type AssetLedgerView, type AssetPeriodView, type AssetState, type AssetWithdrawalsView, type ImportInfo,
 } from './views.ts';
@@ -190,6 +198,8 @@ export interface AssetStore extends OkxDirectorySource, GateDepositSource, Binan
   /** 仅供底栏行情导入公开标的代码。纯内存同步读取已验证持仓缓存，绝不返回数量/金额/盈亏/账户信息。 */
   cachedHeldPositions?(): CachedHeldPositionsSnapshot;
   fills(market: FillMarket): Promise<HubFills>;
+  /** 跨链借贷健康度（HyperLend E-Mode / Aave v3 HF）与同账号 HyperCore Spot USDC 热备盾只读监控视图（脱敏不含原始 0x 地址）。 */
+  spotShield(options?: { refresh?: boolean; signal?: AbortSignal }): Promise<AssetSpotShieldView>;
   /** 仅限服务端内部使用：在快照事务中解出已配置 EVM 钱包地址，绝不直接序列化到对外视图。 */
   evmWalletAddresses(): Promise<AssetEvmWalletsResult>;
   /** Shared Variational session endpoints reused by the asset connections panel. */
@@ -219,6 +229,15 @@ export const READ_ONLY = '资产库不可写：asset.sqlite 或其 -wal/-shm 不
 const NOT_WRITABLE_CODES = new Set([8, 3, 14]);
 const sqliteCode = (error: unknown): number | undefined => { const code = (error as { errcode?: unknown } | null)?.errcode; return typeof code === 'number' ? code & 0xff : undefined; };
 
+export interface SpotShieldStoreOptions extends Omit<SpotShieldGuardianOptions, 'now' | 'fetcher'> {
+  /** 只读热备盾快照有效期（ms，默认 20,000；遵循 L049 以真实采样起点计）。 */
+  readonly ttlMs?: number;
+  /** 手动 refresh=1 最小冷却间隔（ms，默认 5,000，防并发连击打爆公共 RPC）。 */
+  readonly manualCooldownMs?: number;
+  /** 可选附加观察 0x 地址（测试或显式注入）。 */
+  readonly watchedWallets?: readonly { readonly name: string; readonly address: string }[];
+}
+
 export interface AssetStoreOptions {
   now?: () => number;
   /** The fetch every external read goes through (tests pass a fake one). */
@@ -240,8 +259,10 @@ export interface AssetStoreOptions {
   evm?: Partial<EvmPacing>;
   /** Each EVM wallet's accrued Cap Pendle YT `$CAP` (docs/cap-yt.md); read on every sync. */
   capRewards?: () => EvmCapRewardsRead | null;
+  /** 跨链借贷与 HyperCore Spot USDC 热备盾守护配置与告警回调。 */
+  spotShield?: SpotShieldStoreOptions;
 }
-export function createAssetStore(file: string, { now = Date.now, fetch: fetcher = fetch, sources: replaced = {}, positions: positionsOptions = {}, fills: fillsOptions = {}, dexAccounts, dexSpreadInactive, variationalSession, credentialFallback, evm, capRewards }: AssetStoreOptions = {}): AssetStore {
+export function createAssetStore(file: string, { now = Date.now, fetch: fetcher = fetch, sources: replaced = {}, positions: positionsOptions = {}, fills: fillsOptions = {}, dexAccounts, dexSpreadInactive, variationalSession, credentialFallback, evm, capRewards, spotShield: spotShieldOptions }: AssetStoreOptions = {}): AssetStore {
   // Keep a single stable fetcher identity across the store's lifetime so WeakMap caches and 429 cooldowns in
   // hyperliquid / rh-lighter / lighter-account stay shared between manual sync, auto-sync, and positions reads,
   // while still letting a single sync() propagate its AbortSignal via AsyncLocalStorage.
@@ -257,6 +278,33 @@ export function createAssetStore(file: string, { now = Date.now, fetch: fetcher 
   const boundSharedFetcher = signalAware(shared.fetcher);
   const sources: AssetSources = { ...liveSources(boundFetcher, { fetcher: boundSharedFetcher, reset: shared.reset }), ...replaced };
   const vault = dataDirVault(dirname(file));
+  const explicitSpotShield = Boolean(
+    spotShieldOptions
+    || replaced.readHyperLendAccount
+    || replaced.readMultiChainAaveHealth
+    || replaced.readHyperCoreSpotShield,
+  );
+  const autoSyncSpotShield = Object.keys(replaced).length === 0 || explicitSpotShield;
+  const shieldTtlMs = Math.max(0, spotShieldOptions?.ttlMs ?? 20_000);
+  const shieldManualCooldownMs = Math.max(0, spotShieldOptions?.manualCooldownMs ?? 5_000);
+  const spotShieldGuardian = createSpotShieldGuardian({
+    ...spotShieldOptions,
+    now,
+    fetcher: boundFetcher,
+    readHyperCore: spotShieldOptions?.readHyperCore
+      ?? (sources.readHyperCoreSpotShield ? (addr, opts) => sources.readHyperCoreSpotShield!(addr, opts) : undefined),
+    readHyperLend: spotShieldOptions?.readHyperLend
+      ?? (sources.readHyperLendAccount ? (addr, opts) => sources.readHyperLendAccount!(addr, opts) : undefined),
+    readAave: spotShieldOptions?.readAave
+      ?? (sources.readMultiChainAaveHealth ? (addr, opts) => sources.readMultiChainAaveHealth!(addr, opts) : undefined),
+  });
+  let shieldEpoch = 0;
+  let shieldScopeKey = '';
+  let shieldViewRev = 0;
+  let lastShieldStartedAt = 0;
+  let lastShieldGeneration: string | null = null;
+  let lastShieldView: AssetSpotShieldView | null = null;
+  let inFlightShield: { epoch: number; promise: Promise<AssetSpotShieldView> } | null = null;
   const positionsService = createPositionsService({ now, fetcher: boundSharedFetcher, ...(variationalSession ? { variationalSession } : {}), ...(credentialFallback ? { credentialFallback } : {}), ...positionsOptions });
   const fillsService = createFillsService({ now, fetcher, ...fillsOptions });
   // Other ledger writes only peek. An asset sync refreshes the same cache alongside balance reads.
@@ -453,12 +501,241 @@ export function createAssetStore(file: string, { now = Date.now, fetch: fetcher 
   const sharedVarView = () => variationalSession?.view();
   const fallbackKeyOf = (): string => credentialFallback?.revision() ?? '';
   const stamp = (info: LedgerIdentity) => ({ imported: true, importedAt: info.importedAt, generation: info.generation });
+  const spotShieldAccountId = (addr: string) =>
+    `acc-${createHash('sha256').update(`spot-shield:${addr}`).digest('hex').slice(0, 12)}`;
+
+  async function collectSpotShieldTargets(): Promise<{
+    imported: boolean;
+    generation: string | null;
+    wallets: TrackedSpotShieldWallet[];
+  }> {
+    const snap = await snapshot(async (database, info) => {
+      let rawEvmSetting: string | undefined;
+      try {
+        rawEvmSetting = database.prepare('SELECT value FROM settings WHERE key = ?').bind(EVM_WALLETS_KEY).get<{ value: string }>()?.value;
+      } catch (error) {
+        if (!(error instanceof Error && /no such table/.test(error.message))) throw error;
+      }
+      const evmState = readEvmWallets(rawEvmSetting);
+      const byAddress = new Map<string, { name: string; sources: Set<'hyperliquid' | 'evm-wallet' | 'rh-lighter'> }>();
+      const unreadable: TrackedSpotShieldWallet[] = [];
+
+      const upsertValid = (rawAddr: string, name: string, src: 'hyperliquid' | 'evm-wallet' | 'rh-lighter', preferName: boolean) => {
+        const norm = normalizeEvmAddress(rawAddr);
+        if (!norm) return;
+        const existing = byAddress.get(norm);
+        if (existing) {
+          existing.sources.add(src);
+          if (preferName && name) existing.name = name;
+        } else {
+          byAddress.set(norm, { name, sources: new Set([src]) });
+        }
+      };
+
+      for (const w of evmState.wallets) {
+        const connKey = evmWalletConnection(w.id);
+        const row = connectionRow(database, connKey);
+        if (!row) {
+          unreadable.push({
+            accountId: `acc-unreadable-${w.id.slice(0, 8)}`,
+            name: w.name,
+            addressTail: w.label,
+            address: null,
+            unreadableError: '资产 EVM 钱包连接记录缺失，拒绝按零风险放行',
+            sources: ['evm-wallet'],
+          });
+          continue;
+        }
+        try {
+          const openedConn = vault.unseal(row.encrypted, connKey) as { walletAddress?: unknown } | null;
+          const norm = normalizeEvmAddress(openedConn?.walletAddress);
+          if (!norm) {
+            unreadable.push({
+              accountId: `acc-unreadable-${w.id.slice(0, 8)}`,
+              name: w.name,
+              addressTail: w.label,
+              address: null,
+              unreadableError: '资产 EVM 钱包地址格式损坏，拒绝按零风险放行',
+              sources: ['evm-wallet'],
+            });
+          } else {
+            upsertValid(norm, w.name, 'evm-wallet', true);
+          }
+        } catch {
+          unreadable.push({
+            accountId: `acc-unreadable-${w.id.slice(0, 8)}`,
+            name: w.name,
+            addressTail: w.label,
+            address: null,
+            unreadableError: '资产 EVM 钱包地址无法解密读取，拒绝按零风险放行',
+            sources: ['evm-wallet'],
+          });
+        }
+      }
+
+      const hlRow = connectionRow(database, 'hyperliquid');
+      if (hlRow) {
+        try {
+          const parsed = parseConnection(vault.unseal(hlRow.encrypted, 'hyperliquid'));
+          if (parsed.exchange === 'hyperliquid' && parsed.walletAddress) {
+            upsertValid(parsed.walletAddress, 'Hyperliquid 主账户', 'hyperliquid', false);
+          }
+        } catch {
+          unreadable.push({
+            accountId: 'acc-unreadable-hl',
+            name: 'Hyperliquid 主账户',
+            addressTail: '----',
+            address: null,
+            unreadableError: 'Hyperliquid 账户连接无法解密读取',
+            sources: ['hyperliquid'],
+          });
+        }
+      } else {
+        const fbHl = credentialFallback?.hyperliquid();
+        if (fbHl?.walletAddress) {
+          upsertValid(fbHl.walletAddress, `Hyperliquid（${fbHl.sourceLabel}）`, 'hyperliquid', false);
+        }
+      }
+
+      const rhRow = connectionRow(database, 'rh-lighter');
+      if (rhRow) {
+        try {
+          const parsed = parseConnection(vault.unseal(rhRow.encrypted, 'rh-lighter'));
+          if (parsed.exchange === 'rh-lighter' && parsed.walletAddress) {
+            upsertValid(parsed.walletAddress, 'Lighter L1 账户', 'rh-lighter', false);
+          }
+        } catch {
+          // Lighter 只读地址若解密异常，不静默忽略
+          unreadable.push({
+            accountId: 'acc-unreadable-rh',
+            name: 'Lighter L1 账户',
+            addressTail: '----',
+            address: null,
+            unreadableError: 'Lighter 账户连接无法解密读取',
+            sources: ['rh-lighter'],
+          });
+        }
+      }
+
+      for (const extra of spotShieldOptions?.watchedWallets ?? []) {
+        upsertValid(extra.address, extra.name || '观察账户', 'evm-wallet', false);
+      }
+
+      const validWallets: TrackedSpotShieldWallet[] = [...byAddress.entries()].map(([addr, item]) => ({
+        accountId: spotShieldAccountId(addr),
+        name: item.name,
+        addressTail: addr.slice(-4),
+        address: addr,
+        sources: [...item.sources],
+      }));
+
+      return {
+        generation: info.generation,
+        wallets: [...validWallets, ...unreadable],
+      };
+    });
+
+    if (snap === null) {
+      return { imported: false, generation: null, wallets: [] };
+    }
+    return { imported: true, generation: snap.generation, wallets: snap.wallets };
+  }
+
+  async function evaluateSpotShield(options?: { refresh?: boolean; bypassCooldown?: boolean; signal?: AbortSignal }): Promise<AssetSpotShieldView> {
+    const targets = await collectSpotShieldTargets();
+    const nextScopeKey = `${targets.imported ? 1 : 0}|${targets.generation ?? ''}|${targets.wallets.map(w => `${w.accountId}:${w.sources.join(',')}:${w.address ? 1 : 0}`).join(';')}`;
+    if (nextScopeKey !== shieldScopeKey) {
+      // L089 / L209：账本重导入或连接集合变动时推进代次，丢弃任何旧集合的在途读取并清理已移除账户缓存
+      shieldEpoch += 1;
+      shieldScopeKey = nextScopeKey;
+      lastShieldStartedAt = 0;
+      lastShieldView = null;
+      lastShieldGeneration = targets.generation;
+      spotShieldGuardian.pruneAccounts(new Set(targets.wallets.map(w => w.accountId)));
+      shieldViewRev += 1;
+    }
+
+    if (!targets.imported || targets.wallets.length === 0) {
+      const idleView = markImmutableView(
+        emptySpotShieldView(
+          { imported: targets.imported, generation: targets.generation },
+          targets.imported ? new Date(now()).toISOString() : null,
+        ),
+      );
+      lastShieldView = idleView;
+      lastShieldGeneration = targets.generation;
+      return idleView;
+    }
+
+    const currentAt = now();
+    const ageMs = currentAt - lastShieldStartedAt;
+    if (
+      !options?.refresh
+      && lastShieldView
+      && lastShieldGeneration === targets.generation
+      && lastShieldStartedAt > 0
+      && ageMs >= 0
+      && ageMs < shieldTtlMs
+    ) {
+      return lastShieldView;
+    }
+    if (
+      options?.refresh
+      && !options.bypassCooldown
+      && lastShieldView
+      && lastShieldGeneration === targets.generation
+      && lastShieldStartedAt > 0
+      && ageMs >= 0
+      && ageMs < shieldManualCooldownMs
+    ) {
+      return lastShieldView;
+    }
+
+    const runEpoch = shieldEpoch;
+    if (inFlightShield && inFlightShield.epoch === runEpoch && !options?.refresh) {
+      return inFlightShield.promise;
+    }
+
+    const startedAt = now();
+    const task = (async () => {
+      const { view } = await spotShieldGuardian.evaluateAll(
+        targets.wallets,
+        { imported: targets.imported, generation: targets.generation },
+        options?.signal,
+      );
+      const frozen = markImmutableView(view);
+      if (runEpoch === shieldEpoch) {
+        lastShieldStartedAt = startedAt;
+        lastShieldGeneration = targets.generation;
+        lastShieldView = frozen;
+        shieldViewRev += 1;
+      }
+      return frozen;
+    })();
+
+    const tracker = { epoch: runEpoch, promise: task };
+    inFlightShield = tracker;
+    try {
+      return await task;
+    } finally {
+      if (inFlightShield === tracker) inFlightShield = null;
+    }
+  }
+
   async function ledger(): Promise<AssetLedgerView> {
     const day = today();
     const sv = sharedVarView();
-    return await cachedSnapshot('ledger', `${day}|${sharedVarKeyOf(sv)}|${fallbackKeyOf()}`, async (database, info) => ({
-      ...stamp(info), today: day, ...ledgerView(await readLedger(database, false, now(), sv, credentialFallback), day),
-    })) ?? notImported.ledger(day);
+    return await cachedSnapshot('ledger', `${day}|${sharedVarKeyOf(sv)}|${fallbackKeyOf()}|${shieldViewRev}`, async (database, info) => {
+      const attachedShield = lastShieldView && lastShieldGeneration === info.generation && lastShieldView.configuredAccountCount > 0
+        ? { spotShield: lastShieldView }
+        : {};
+      return {
+        ...stamp(info),
+        today: day,
+        ...ledgerView(await readLedger(database, false, now(), sv, credentialFallback), day),
+        ...attachedShield,
+      };
+    }) ?? notImported.ledger(day);
   }
   async function cashFlows(): Promise<AssetCashFlowsView> {
     return await cachedSnapshot('cashFlows', '', async (database, info) => ({
@@ -596,6 +873,9 @@ export function createAssetStore(file: string, { now = Date.now, fetch: fetcher 
         await sync.refresh(context(database, lease, signal), () => positionsService.refreshForSnapshot(() => handle, vault.unseal, signal));
       };
       await locked(undefined, (database, lease) => (signal ? syncSignal.run(signal, () => run(database, lease)) : run(database, lease)));
+      if (autoSyncSpotShield && !signal?.aborted) {
+        await evaluateSpotShield({ refresh: true, bypassCooldown: true, signal }).catch(() => undefined);
+      }
       return ledger();
     },
     async connect(body, generation) {
@@ -713,6 +993,9 @@ export function createAssetStore(file: string, { now = Date.now, fetch: fetcher 
       return positionsService.peekHeld(handle);
     },
     async fills(market) { return fillsService.read(await source(), vault.unseal, market); },
+    async spotShield(options) {
+      return evaluateSpotShield({ refresh: options?.refresh, signal: options?.signal });
+    },
     async evmWalletAddresses(): Promise<AssetEvmWalletsResult> {
       const result = await snapshot(async database => {
         let rawSetting: string | undefined;

@@ -69,6 +69,9 @@ import { syncLighterAccount, syncRhLighterAccount, type LighterIndexRead } from 
 import { syncVariational, type VariationalCredential } from './sources/variational.ts';
 import { VARIATIONAL_ERRORS } from './sources/variational-shared.ts';
 import { yuanQuote } from './sources/fx.ts';
+import { readHyperLendAccount, type HyperLendReadOptions, type HyperLendReadResult } from './sources/hyperevm-hyperlend.ts';
+import { readMultiChainAaveHealth, type MultiChainAaveHealthResult, type MultiChainAaveReadOptions } from './sources/aave-health.ts';
+import { readHyperCoreSpotShield, type HyperCoreShieldReadOptions, type HyperCoreShieldReadResult } from './spot-shield-guardian.ts';
 
 export type { AssetVariationalSession, AssetVariationalSessionView, AssetVariationalStatus } from './types.ts';
 
@@ -93,6 +96,9 @@ export interface AssetSources {
   rhLighterAccountIndices?(c: RhLighterCredential): Promise<number[]>;
   verifyZerionKey(apiKey: string, signal?: AbortSignal): Promise<void>;
   readZerionPositions(apiKey: string, address: string, signal?: AbortSignal, mode?: 'positions' | 'portfolio'): Promise<ZerionRead>;
+  readHyperLendAccount?(walletAddress: string, options?: HyperLendReadOptions): Promise<HyperLendReadResult>;
+  readMultiChainAaveHealth?(walletAddress: string, options?: MultiChainAaveReadOptions): Promise<MultiChainAaveHealthResult>;
+  readHyperCoreSpotShield?(walletAddress: string, options?: HyperCoreShieldReadOptions): Promise<HyperCoreShieldReadResult>;
 }
 /** The copied readers over `fetcher`; Variational reads its portfolio through python3 (sources/variational-python.ts). */
 export function liveSources(source: Fetcher = fetch, shared = sharePublicReads(source)): AssetSources {
@@ -118,6 +124,9 @@ export function liveSources(source: Fetcher = fetch, shared = sharePublicReads(s
     verifyZerionKey: (apiKey, signal) => verifyZerionKey(apiKey, source, signal),
     readZerionPositions: (apiKey, address, signal, mode) =>
       (mode === 'portfolio' ? readZerionPortfolio : readZerionPositions)(apiKey, address, source, signal),
+    readHyperLendAccount: (walletAddress, opts) => readHyperLendAccount(walletAddress, { fetcher: source, ...opts }),
+    readMultiChainAaveHealth: (walletAddress, opts) => readMultiChainAaveHealth(walletAddress, { fetcher: source, ...opts }),
+    readHyperCoreSpotShield: (walletAddress, opts) => readHyperCoreSpotShield(walletAddress, { fetcher: source, ...opts }),
   };
 }
 

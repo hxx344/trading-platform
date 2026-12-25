@@ -19,6 +19,7 @@ import { CONNECTION_NAMES, CONNECTIONS_PATH, SIDE_EXCHANGES, pendingText, type C
 import { startRefreshLoop } from './asset-refresh-loop.ts';
 import { IMPORT_PATH, importGate } from './asset-import-gate.ts';
 import { cnyShort, cultivation } from './asset-cultivation.ts';
+import { AssetSpotShieldPanel, SpotShieldOverviewCard } from './AssetSpotShield.tsx';
 import { isExchangeMode, EXCHANGE_NAMES, type AssetHistoryView, type AssetLedgerView, type AssetPeriodView, type AssetState, type AssetWithdrawalsView, type HistoryRow } from '../../../src/asset/views.ts';
 import type { Asset, Withdrawal } from '../../../src/asset/types.ts';
 import {
@@ -53,9 +54,9 @@ const writeTimeout = (path: string): number => connectionOrImport(path) ? CONNEC
 export type WriteOptions<T> = { preview?: boolean; saved?: (result: T) => string | null };
 export type Writer = { generation: string; busy: boolean; writes: number; errorOf: (...paths: string[]) => string; clear: () => void; run: <T>(path: string, body: object, done: (result: T) => void, options?: WriteOptions<T>) => Promise<void> };
 
-type View = 'overview' | 'history' | 'withdrawals' | 'connections';
-const VIEWS: { id: View; label: string }[] = [{ id: 'overview', label: '资产总览' }, { id: 'history', label: '历史记录' }, { id: 'withdrawals', label: '出金记录' }, { id: 'connections', label: '交易所连接' }];
-const VIEW_DESCRIPTIONS: Record<View, string> = { overview: '实时估值与手动资产，统一记录', history: '保留原表记录；每天保存最近一次更新', withdrawals: '登记出金，观察剔除提款影响后的资产变化', connections: '管理资产读取与充值核验连接，凭据加密保存在服务端' };
+type View = 'overview' | 'history' | 'withdrawals' | 'shield' | 'connections';
+const VIEWS: { id: View; label: string }[] = [{ id: 'overview', label: '资产总览' }, { id: 'history', label: '历史记录' }, { id: 'withdrawals', label: '出金记录' }, { id: 'shield', label: '跨链热备盾' }, { id: 'connections', label: '交易所连接' }];
+const VIEW_DESCRIPTIONS: Record<View, string> = { overview: '实时估值与手动资产，统一记录', history: '保留原表记录；每天保存最近一次更新', withdrawals: '登记出金，观察剔除提款影响后的资产变化', shield: '跨链借贷健康度（HyperLend E-Mode / Aave v3 HF）与同账号 HyperCore Spot USDC 秒级热备盾监控', connections: '管理资产读取与充值核验连接，凭据加密保存在服务端' };
 type Filter = 'all' | 'auto' | 'manual';
 const FILTERS: { id: Filter; label: string }[] = [{ id: 'all', label: '全部资产' }, { id: 'auto', label: '自动更新' }, { id: 'manual', label: '手动维护' }];
 
@@ -66,7 +67,7 @@ export function AssetPage({ onExpired }: { onExpired: () => void }) {
   const imported = state.data?.imported === true;
   const ledger = useLiveResource<AssetLedgerView>('/api/asset/ledger', { intervalMs: REFRESH_MS, timeoutMs: ASSET_READ_TIMEOUT_MS, enabled: imported, onExpired });
   const now = useCoarseNow(REFRESH_MS, ledger.receivedAt);
-  const history = useLiveResource<AssetHistoryView>('/api/asset/history', { intervalMs: REFRESH_MS, timeoutMs: ASSET_READ_TIMEOUT_MS, enabled: imported && view !== 'withdrawals', onExpired });
+  const history = useLiveResource<AssetHistoryView>('/api/asset/history', { intervalMs: REFRESH_MS, timeoutMs: ASSET_READ_TIMEOUT_MS, enabled: imported && view !== 'withdrawals' && view !== 'shield', onExpired });
   // Either read can finish first after another tab replaces example data. Check both responses.
   const generation = ledger.data?.generation ?? '';
   const matched = generation && history.data?.generation === generation && history.data.imported && ledger.data?.ledger && history.data.importedAt === ledger.data.importedAt
@@ -117,6 +118,7 @@ export function AssetPage({ onExpired }: { onExpired: () => void }) {
   const navigate = useCallback((next: View) => { setView(next); importOpenRef.current = false; setImportOpen(false); if (next !== 'connections') setConnecting(null); window.scrollTo({ top: 0 }); }, []);
   const goHistory = useCallback(() => navigate('history'), [navigate]);
   const goWithdrawals = useCallback(() => navigate('withdrawals'), [navigate]);
+  const goShield = useCallback(() => navigate('shield'), [navigate]);
   const connect = useCallback((exchange: CardExchange | 'aster') => { writer.clear(); setView('connections'); importOpenRef.current = false; setImportOpen(false); setConnecting(exchange === 'aster' ? null : exchange); window.scrollTo({ top: 0 }); }, [writer.clear]);
   const onVarSessionChanged = useCallback(() => { void state.refresh(); void refreshLedger(); void refreshHistory(); }, [state.refresh, refreshLedger, refreshHistory]);
 
@@ -134,10 +136,18 @@ export function AssetPage({ onExpired }: { onExpired: () => void }) {
 
   const info = state.data, data = ledger.data?.imported && generation && generation === version ? ledger.data : null;
   const pending = data?.ledger ? Object.values(data.ledger.connections).filter(item => !item.configured).length : 0;
-  const counts: Partial<Record<View, string>> = { history: matched ? String(matched.periods.length) : undefined, withdrawals: data?.ledger ? String(data.ledger.withdrawals.length) : undefined, connections: pending ? pending + ' 待连接' : undefined };
+  const shieldAlertCount = data?.spotShield?.activeAlertCount ?? 0;
+  const counts: Partial<Record<View, string>> = {
+    history: matched ? String(matched.periods.length) : undefined,
+    withdrawals: data?.ledger ? String(data.ledger.withdrawals.length) : undefined,
+    shield: shieldAlertCount > 0 ? shieldAlertCount + ' 告警' : (data?.spotShield?.configuredAccountCount ? String(data.spotShield.configuredAccountCount) : undefined),
+    connections: pending ? pending + ' 待连接' : undefined,
+  };
   const reads = [
     { label: '账本状态', resource: state }, { label: '资产明细', resource: ledger },
-    view === 'withdrawals' ? { label: '出金记录', resource: { ...withdrawals, data: withdrawalView } } : { label: '历史记录', resource: { ...history, data: matched } },
+    ...(view === 'withdrawals' ? [{ label: '出金记录', resource: { ...withdrawals, data: withdrawalView } }]
+      : view === 'shield' ? []
+      : [{ label: '历史记录', resource: { ...history, data: matched } }]),
   ];
   const alerts: { key: string; role: 'alert' | 'status'; text: string; tone: 'error' | 'warn' }[] = [
     ...(writer.conflict ? [{ key: 'generation', role: 'alert' as const, text: writer.conflict, tone: 'error' as const }] : []),
@@ -146,6 +156,14 @@ export function AssetPage({ onExpired }: { onExpired: () => void }) {
       const error = readFailure(resource);
       return error ? [{ key: label, role: 'alert' as const, text: label + '读取失败：' + error + (resource.data ? '。保留上次读取结果。' : ''), tone: 'error' as const }] : [];
     }),
+    ...(data?.spotShield?.accounts ?? []).flatMap(acc =>
+      acc.activeAlerts.map(al => ({
+        key: `shield-${acc.accountId}-${al.ruleId}`,
+        role: (al.severity === 'P0' ? 'alert' : 'status') as 'alert' | 'status',
+        text: `${acc.name}（尾号 ${acc.addressTail}）：${al.title} · ${al.actionText}`,
+        tone: (al.severity === 'P0' || al.tone === 'critical' ? 'error' : 'warn') as 'error' | 'warn',
+      })),
+    ),
     ...(data?.ledger?.fxStatus.error ? [{ key: 'fx', role: 'status' as const, text: data.ledger.fxStatus.error + '，人民币折算暂用 1 USD = ' + money(data.ledger.fx, 4) + ' CNY。', tone: 'warn' as const }] : []),
     ...(data?.summary?.valuation.partial ? [{ key: 'valuation', role: 'status' as const, text: data.summary.valuation.missingValues + ' 项资产估值缺失，汇总仅包含已知金额，当前为部分估值。', tone: 'warn' as const }] : []),
     ...(data?.ledger?.assets ?? []).filter(asset => asset.error).map(asset => ({ key: 'asset-' + asset.id, role: 'status' as const, text: asset.project + '：' + asset.error, tone: 'warn' as const })),
@@ -180,9 +198,10 @@ export function AssetPage({ onExpired }: { onExpired: () => void }) {
         : <Fragment key={generation + '/' + data.ledger.dataKind}>
           {view !== 'overview' ? example : null}
           {view === 'overview' ? <Overview data={data as LoadedLedger} now={now} history={matched} chart={matched ? <AssetTrend trend={trend} range={range} onRange={setRange} onHistory={goHistory} />
-              : historyError ? <StatePanel kind="error" title="读取资产变化失败" detail={historyError} /> : <StatePanel kind="loading" title="读取资产变化…" />} version={version} example={example} writer={writer} onWithdrawals={goWithdrawals} onConnect={connect} onExpired={onExpired} />
+              : historyError ? <StatePanel kind="error" title="读取资产变化失败" detail={historyError} /> : <StatePanel kind="loading" title="读取资产变化…" />} version={version} example={example} writer={writer} onWithdrawals={goWithdrawals} onShield={goShield} onConnect={connect} onExpired={onExpired} />
             : view === 'history' ? <History key={matched?.generation ?? 'waiting'} history={matched} error={historyError} onMismatch={onWritten} />
             : view === 'withdrawals' ? <Withdrawals key={withdrawalView?.generation ?? 'waiting'} view={withdrawalView} today={data.today} error={readFailure(withdrawals) ?? (withdrawals.data && !withdrawalView ? '账本已变更，等待匹配的出金记录。' : null)} writer={writer} />
+            : view === 'shield' ? <AssetSpotShieldPanel key={generation} generation={generation} initialData={data.spotShield} onConnect={() => connect('hyperliquid')} onExpired={onExpired} />
             : <LazyBoundary key="asset-connections" what="交易所连接管理" className="notice"><Suspense fallback={<StatePanel kind="loading" title="加载交易所连接…" />}><ConnectionsView connections={data.ledger.connections} accounts={data.ledger.asterAccounts} evmWallets={data.evmWallets} now={now} writer={writer} opened={connecting} onOpen={setConnecting} onExpired={onExpired} onVarSessionChanged={onVarSessionChanged} /></Suspense></LazyBoundary>}
           <footer className="page-footer">{VIEW_DESCRIPTIONS[view]} · {data.ledger.dataKind === 'example' ? '示例账本 · 尚未导入原表' : '源自《资产统计.xlsx》'} · 起始持仓 {data.ledger.baselineDate} · 自 {data.ledger.startedAt} 开始更新</footer>
         </Fragment>}
@@ -336,7 +355,7 @@ function CultivationBar({ cny, partial }: { cny: number; partial: boolean }) {
   </section>;
 }
 
-function Overview({ data, now, history, chart, version, example, writer, onWithdrawals, onConnect, onExpired }: { data: LoadedLedger; now: number; history: AssetHistoryView | null; chart: ReactNode; version: string; example: ReactNode; writer: Writer; onWithdrawals: () => void; onConnect: (exchange: CardExchange | 'aster') => void; onExpired: () => void }) {
+function Overview({ data, now, history, chart, version, example, writer, onWithdrawals, onShield, onConnect, onExpired }: { data: LoadedLedger; now: number; history: AssetHistoryView | null; chart: ReactNode; version: string; example: ReactNode; writer: Writer; onWithdrawals: () => void; onShield: () => void; onConnect: (exchange: CardExchange | 'aster') => void; onExpired: () => void }) {
   const [filter, setFilter] = useState<Filter>('all');
   const [editing, setEditing] = useState<string | null>(null), [fxOpen, setFxOpen] = useState(false);
   // The original row: the table shows recorded withdrawals merged in, the edit changes what the ledger stores.
@@ -395,6 +414,16 @@ function Overview({ data, now, history, chart, version, example, writer, onWithd
           <div className="connection-row"><div className="exchange-mark virtual" aria-hidden="true">V</div><div><strong>Virtual</strong><small>实时单价 · 数量手动</small></div></div>
           <p className="panel-foot">页面打开时每 60 秒刷新 · USD/CNY 随刷新自动更新 · {fx.source}</p>
         </section>
+        <SpotShieldOverviewCard
+          spotShield={data.spotShield}
+          hasAddressConfigured={Boolean(
+            ledger.connections.hyperliquid.configured
+            || ledger.connections['rh-lighter'].configured
+            || (data.evmWallets?.wallets.length ?? 0) > 0,
+          )}
+          onOpenShield={onShield}
+          onOpenConnections={() => onConnect('hyperliquid')}
+        />
       </div>
     </div>
   </>;

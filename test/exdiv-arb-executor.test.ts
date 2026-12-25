@@ -552,6 +552,18 @@ test('#280 Hyperliquid 满页先采证，父子窗只计一次，坏页、缺号
         ['uncertain', undefined, '3.5', '777'], result.error ?? '');
     }
   }
+  for (const known of [false, true]) {
+    for (const [pages, lowerBound] of [
+      [[full(fill), [fill, { ...anonymous, sz: '0.5' }], []], '4'],
+      [[[fill, larger, { ...anonymous, sz: '6' }]], '3.5'],
+      [[[larger, { ...anonymous, sz: '6' }, fill]], '3.5'],
+      [[full(larger), [fill, { ...anonymous, sz: '6' }], []], '3.5'],
+    ] as [unknown[], string][]) {
+      const result = await check(pages, known);
+      assert.deepEqual([result.outcome, result.notFound, result.filledQty, result.remoteOrderId],
+        ['uncertain', undefined, lowerBound, '777'], result.error ?? '');
+    }
+  }
   const rows = full(fill);
   const repeated = await check([rows, rows.slice(0, 1000), [{ ...fill, oid: '777', sz: '3.50' }, ...rows.slice(1000)]], true);
   assert.deepEqual([repeated.outcome, repeated.filledQty], ['partial', '3.5']);

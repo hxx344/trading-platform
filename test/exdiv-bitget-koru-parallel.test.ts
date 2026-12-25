@@ -1364,19 +1364,25 @@ test('#291 两组实成后同账户并发市价共用一笔可用保证金，未
   assert.equal(job.status, 'attention');
   assert.match(job.message ?? '', /保证金不足/);
   assert.equal(h.orders.filter(o => o.venue === 'bitget').length, 2);
-  for (const o of h.orders) assert.notEqual(store.getOrder(o.clOrdId)?.bookedFilledQty, '0');
+  for (const o of h.orders) {
+    assert.ok(Number(o.filledQty) > 0);
+    assert.equal(store.getOrder(o.clOrdId)?.bookedFilledQty, o.filledQty);
+  }
 });
 
-test('#291 读取余额后首笔市价已入账，第二组临发前仍扣除本轮新增占用', async t => {
+for (const refreshed of [false, true]) test(refreshed
+  ? '#291 首组独立核仓读到新实仓和未扣减的旧余额，任务累计额度不重置'
+  : '#291 读取余额后首笔市价已入账，第二组临发前仍扣除本轮新增占用', async t => {
   const { h, prepare, net, store } = await fixture(t, 'bitget', 'standard', 1.5);
   const bn = h.venues.binance;
   bn.availableUsd = 250;
   h.behavior.onPlaceHook = venue => { if (venue === 'bitget') bn.classicLeverage = 5; };
-  let seen = false;
+  let seen = false, readAfterFill = false;
   net.fetch = async (url, init) => {
     const u = new URL(url);
+    if (u.pathname === '/fapi/v3/account' && bn.positions?.some(p => p.symbol === KORU_SYMBOL)) readAfterFill = true;
     // 先让两组共享同轮余额，再延迟首组入账后的独立核仓，第二组只持有入账前的余额。
-    if (u.pathname.endsWith('/symbolConfig') && h.orders.some(o => o.venue === 'binance'
+    if (!refreshed && u.pathname.endsWith('/symbolConfig') && h.orders.some(o => o.venue === 'binance'
       && store.getOrder(o.clOrdId)?.bookedFilledQty === '10')) {
       await new Promise(resolve => setTimeout(resolve, 100));
     }
@@ -1387,13 +1393,36 @@ test('#291 读取余额后首笔市价已入账，第二组临发前仍扣除本
         if (first && store.getOrder(first.clOrdId)?.bookedFilledQty === '10') { seen = true; break; }
         await new Promise(resolve => setTimeout(resolve, 5));
       }
+      if (refreshed) await new Promise(resolve => setTimeout(resolve, 100));
     }
     return h.fetch(url, init);
   };
   const { job } = await (await prepare('open')).execute();
   assert.ok(seen);
+  if (refreshed) assert.ok(readAfterFill);
   assert.equal(job.status, 'attention');
   assert.match(job.message ?? '', /保证金不足/);
   assert.equal(h.orders.filter(o => o.venue === 'binance').length, 1);
   assert.equal(h.orders.filter(o => o.venue === 'bitget').length, 2);
+});
+
+test('#291 正常扣减后不向最新余额重复收取已成交费用，存量归属和外仓不占任务新增额度', async t => {
+  const { h, prepare, engine } = await fixture(t, 'bitget', 'standard', 1.5);
+  const bn = h.venues.binance;
+  assert.equal((await (await prepare('open')).execute()).job.status, 'completed');
+  const existing = bn.positions!.find(p => p.symbol === KORU_SYMBOL)!;
+  assert.equal(existing.signedQty, '-10');
+  existing.signedQty = '-15';
+  bn.classicLeverage = 5;
+  bn.availableUsd = 520;
+  await engine.refreshMarket({ force: true });
+  const start = h.orders.length;
+  h.behavior.onPlaceHook = (venue, body) => {
+    if (venue !== 'binance') return;
+    bn.availableUsd! -= body.symbol === KORU_SYMBOL ? 201 : 151;
+  };
+  const { job } = await (await prepare('open')).execute();
+  assert.equal(job.status, 'completed', job.message ?? '');
+  assert.equal(h.orders.length - start, 6);
+  assert.equal(bn.availableUsd, 17);
 });

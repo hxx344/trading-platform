@@ -125,11 +125,20 @@ type HlFill = { row: Record<string, unknown>; tid: string | null; size: bigint; 
 // 仅在原单身份已核对后汇总。无 tid 的成交不能与其他页相加，保留可证实的最大单页下界。
 function fillTotals(matched: HlFill[]) {
   const trades = new Map<string, HlFill>();
+  const candidates = new Map<string, Set<string>>();
+  const idsByPage = new Map<number, Set<string>>();
   const anonymous = new Map<number, Map<string, HlFill>>();
   const fingerprint = (fill: HlFill) => `${fill.size}|${fill.price}`;
   let ambiguous = false;
   for (const fill of matched) {
     if (fill.tid) {
+      const ids = idsByPage.get(fill.page) ?? new Set<string>();
+      ids.add(fill.tid);
+      idsByPage.set(fill.page, ids);
+      // 同号异量可能另有缺号的副本。任一候选与无号行相符，都不能把后者再算一次。
+      const variants = candidates.get(fill.tid) ?? new Set<string>();
+      variants.add(fingerprint(fill));
+      candidates.set(fill.tid, variants);
       const previous = trades.get(fill.tid);
       // 同号异量只能保留较小下界。分页层已标记证据冲突，禁止据此终结。
       if (!previous || fill.size < previous.size) trades.set(fill.tid, fill);
@@ -151,8 +160,11 @@ function fillTotals(matched: HlFill[]) {
   };
   let total = sum(trades.values());
   for (const [page, unnumbered] of anonymous) {
-    const numbered = [...trades.values()].filter(fill => fill.page === page);
-    for (const fill of numbered) if (unnumbered.delete(fingerprint(fill))) ambiguous = true;
+    const numbered: HlFill[] = [];
+    for (const id of idsByPage.get(page) ?? []) {
+      numbered.push(trades.get(id)!);
+      for (const key of candidates.get(id)!) if (unnumbered.delete(key)) ambiguous = true;
+    }
     const single = sum([...numbered, ...unnumbered.values()]);
     if (single.qty > total.qty) total = single;
   }
@@ -461,10 +473,9 @@ export function createHlXyzClient(options: HlXyzClientOptions = {}): HlXyzClient
           const previous = seen.get(tid);
           if (full) unconfirmed.add(tid);
           else unconfirmed.delete(tid);
-          if (previous === key) continue;
-          // 同号不同内容要逐条核对归属，不能由后来的记录覆盖或重复累计。
-          if (previous) complete = false;
-          else seen.set(tid, key);
+          // 保留每一页出现过的编号，跨页只在核对归属后汇总去重。
+          if (previous === undefined) seen.set(tid, key);
+          else if (previous !== key) complete = false;
         } else if (row.tid != null || full || requests > 1) complete = false;
         fills.push({ row, tid, size, price: Number(row.px), page: requests });
       }

@@ -2186,7 +2186,9 @@ export function createBitgetKoruEngine(options: BitgetKoruEngineOptions): Bitget
     if (!allowResidual && !computeAggregateState().exposure.balanced) blockers.push('存在未配平持仓，请先修复残腿');
   }
 
-  function projectAdditions(legs: BitgetKoruPreviewLeg[], blockers: string[], warnings: string[], pairedRun?: readonly BitgetKoruPreviewLeg[]): BitgetKoruStateView['risk'] {
+  type PairedBudget = { plan: readonly BitgetKoruPreviewLeg[]; initial: Map<string, RemoteAccountCache> };
+
+  function projectAdditions(legs: BitgetKoruPreviewLeg[], blockers: string[], warnings: string[], pairedRun?: PairedBudget): BitgetKoruStateView['risk'] {
     const cfg = store.getConfig();
     const bg = getBitgetPoolRecord();
     const counter = legs.find(l => l.venue !== 'bitget');
@@ -2219,28 +2221,39 @@ export function createBitgetKoruEngine(options: BitgetKoruEngineOptions): Bitget
         if (additions.some(l => l.symbol === sym) && opposite.length && rec.posMode !== 'hedge') {
           blockers.push(`${rec.accountId}:${sym} 单向账户存在反向外仓，禁止冲销`);
         }
-        // 两组可共用一次余额读取。期间另一组成交已计入归属，但尚不能从旧余额中释放占用。
-        const before = cache?.ownedBeforeRead?.[sym] ?? owned;
-        if (pairedRun && additions.length && cmp(owned, before) > 0) {
-          const leg = pairedRun.find(l => l.accountId === rec.accountId && l.symbol === sym && !l.reduceOnly);
-          if (!leg) throw new Error(`${rec.accountId}:${sym} 读取期间出现计划外增仓`);
-          additions.push(scaleLeg(leg, sub(owned, before)));
+        qty[sym] = add(pairedRun ? add(owned, peer) : decMax(owned, same), ...opposite.map(p => p.qty));
+      }
+      const checkBudget = (snapshot: RemoteAccountCache | undefined, cumulative: boolean) => {
+        const base = { ...qty }, pending = [...additions];
+        if (pairedRun && additions.length && snapshot?.ownedBeforeRead) {
+          for (const sym of ALL_SYMBOLS) {
+            const booked = sub(own?.ownedQtyBySymbol[sym] ?? '0', snapshot.ownedBeforeRead[sym]);
+            if (cmp(booked, '0') <= 0) continue;
+            const leg = pairedRun.plan.find(l => l.accountId === rec.accountId && l.symbol === sym && !l.reduceOnly);
+            if (!leg) throw new Error(`${rec.accountId}:${sym} 读取期间出现计划外增仓`);
+            // 只把基准时刻之后的成交移到新增量，外仓及原有归属始终留在存量中。
+            base[sym] = sub(base[sym], booked);
+            pending.push(scaleLeg(leg, booked));
+          }
         }
-        const base = pairedRun ? add(additions.length ? decMin(before, owned) : owned, peer) : decMax(owned, same);
-        qty[sym] = add(base, ...opposite.map(p => p.qty));
-      }
-      const delta = marginDelta(marketState, rec.venue, qty, additions, rec.uta ? cache?.utaLeverage ?? {} : undefined,
-        classicLimitsFor(rec));
-      const fees = additions.reduce((n, leg) => {
-        if (!leg.budgetPrice) return n + Math.max(0, leg.estimatedFeeUsd);
-        const bps = leg.orderType === 'market'
-          ? leg.venue === 'bitget' ? cfg.fees.bitgetTakerBps : cfg.fees.binanceTakerBps
-          : leg.venue === 'bitget' ? cfg.fees.bitgetMakerBps : cfg.fees.binanceMakerBps;
-        return n + Math.max(0, Number(mul(leg.shares, budgetOf(leg))) * bps / 10_000);
-      }, 0);
-      if (additions.length && (!cache?.balance || cache.balance.availableUsd < delta.im + fees)) {
-        blockers.push(`${rec.accountId} 可用保证金不足，新增 IM 约 $${delta.im.toFixed(2)}`);
-      }
+        const delta = marginDelta(marketState, rec.venue, base, pending, rec.uta ? cache?.utaLeverage ?? {} : undefined,
+          classicLimitsFor(rec));
+        const fees = pending.reduce((n, leg) => {
+          if (!leg.budgetPrice) return n + Math.max(0, leg.estimatedFeeUsd);
+          const bps = leg.orderType === 'market'
+            ? leg.venue === 'bitget' ? cfg.fees.bitgetTakerBps : cfg.fees.binanceTakerBps
+            : leg.venue === 'bitget' ? cfg.fees.bitgetMakerBps : cfg.fees.binanceMakerBps;
+          return n + Math.max(0, Number(mul(leg.shares, budgetOf(leg))) * bps / 10_000);
+        }, 0);
+        if (pending.length && (!snapshot?.balance || snapshot.balance.availableUsd < delta.im + fees)) {
+          blockers.push(`${rec.accountId} ${cumulative ? '任务起始' : ''}可用保证金不足，新增 IM 约 $${delta.im.toFixed(2)}`);
+        }
+        return delta;
+      };
+      // 最新余额覆盖本次读取后新增及在途量。实仓和余额可能不同步，另按首轮余额约束本任务累计成本。
+      const delta = checkBudget(cache, false);
+      const initial = pairedRun?.initial.get(rec.accountId);
+      if (initial && initial !== cache && additions.length) checkBudget(initial, true);
       for (const sym of ALL_SYMBOLS) {
         if (!additions.some(l => l.symbol === sym)) continue;
         if (rec.venue === 'okx' && sym === KORU_SYMBOL) {
@@ -3362,9 +3375,15 @@ export function createBitgetKoruEngine(options: BitgetKoruEngineOptions): Bitget
           try {
             await refresh(preview.legs, signal);
             // 用刚核实的账户杠杆和分档重新检查整组，不能先让单个资金需求较小的组通过。
+            const budget: PairedBudget = { plan: preview.legs, initial: new Map() };
             if (!preview.l084Exempt) {
+              for (const rec of targetRecs.filter(needsClassicLimits)) {
+                const first = remoteCache.get(cacheKey(rec.venue, rec.uid));
+                if (!first?.balance || !first.ownedBeforeRead) throw new Error('无法确认经典账户起始额度');
+                budget.initial.set(rec.accountId, first);
+              }
               const blockers: string[] = [];
-              projectAdditions(preview.legs, blockers, [], preview.legs);
+              projectAdditions(preview.legs, blockers, [], budget);
               if (blockers.length) throw new Error(blockers.join('；'));
             }
             // 首轮在两组共同通过后才允许并发，不让任一组抢在另一组的首笔门禁之前发出。
@@ -3383,7 +3402,7 @@ export function createBitgetKoruEngine(options: BitgetKoruEngineOptions): Bitget
               },
               project: legs => {
                 const blockers: string[] = [];
-                projectAdditions(legs, blockers, [], preview.legs);
+                projectAdditions(legs, blockers, [], budget);
                 if (blockers.length) throw new Error(blockers.join('；'));
               },
             });

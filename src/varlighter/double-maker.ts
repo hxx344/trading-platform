@@ -1,0 +1,1466 @@
+// Inventory-Skewed Double-Maker（库存偏置双边被动挂单）状态机与双道反马丁硬帽风控（策略 4B，R3）：
+// - 双侧（Hyperliquid Alo + Lighter Post-Only）同时按目标边际与净库存偏置挂被动单；
+// - 任一腿先成交后不立即吃高价 Taker，而是将对侧挂单保留价按净库存偏置内移（skewBps = clamp(baseSkew + k * |netInvRatio|, minSkew, maxSkew)）等待被动配平；
+// - 未配平敞口持续超过 maxUnhedgedSec（默认 15s）或逆向偏离触及 stopLossBps 时，先撤对侧在簿挂单并按原号确认终态（L212 防重复对冲），再降级派发有界保护限价 IOC 兜底配平；
+// - 发单前先同步落盘意图与进度（L095/L212），撤单查无或发单异常保持 pending_reconcile 原号复查，过期判定要求最后一次查单后现读新鲜账户核验无痕（L039/L091）；
+// - 强制执行两道反马丁硬帽：① 单币（实仓 + 挂单）占账户净值 <= 2%..5%（默认 3%）；② 全户（|Live Gross Position USD| + ∑ Resting Open Orders Notional USD）/ Equity <= 1.25x（仅放行 reduceOnly 平仓/减险配平单，L084）。
+import type { MarketSpec } from './model.ts';
+import {
+  ORDER_EXPIRY_MS,
+  scrub,
+  type AloPlaceOutcome,
+  type CancelOutcome,
+  type OrderOutcome,
+  type OrderStatusInspect,
+  type ResolveOutcome,
+  type VenueOrder,
+  type VenueTrader,
+} from './orders.ts';
+
+export const SINGLE_COIN_CAP_MIN_RATIO = 0.02;
+export const SINGLE_COIN_CAP_MAX_RATIO = 0.05;
+export const SINGLE_COIN_CAP_DEFAULT_RATIO = 0.03;
+export const MAX_POTENTIAL_LEVERAGE_HARD_CEILING = 1.25;
+
+export class DoubleMakerConfigError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'DoubleMakerConfigError';
+  }
+}
+
+export interface DoubleMakerConfig {
+  /** 双边被动挂单锁定的最低净边际（基点，扣除双腿 Maker 费后）。 */
+  minEdgeBps: number;
+  /** 单次双边被动切片名义金额（美元）。 */
+  clipNotionalUsd: number;
+  /** 单腿先成交后对侧保留价内移基础偏置（基点）。 */
+  baseSkewBps: number;
+  /** 保留价随 |netInvRatio| 线性放大的斜率系数 k（基点）。 */
+  skewSlopeBps: number;
+  /** 有未配平库存时的最小保留价内移偏置（基点）。 */
+  minSkewBps: number;
+  /** 保留价内移最大偏置上限（基点）。 */
+  maxSkewBps: number;
+  /** 在簿被动单触发撤单改价的最小价格偏离（基点）。 */
+  requoteDriftBps: number;
+  /** 未配平敞口允许被动等待的最长秒数（默认 15s，超时自动降级有界 IOC）。 */
+  maxUnhedgedSec: number;
+  /** 未配平敞口逆向行情止损偏离（基点，触及立即降级有界 IOC）。 */
+  stopLossBps: number;
+  /** 降级 IOC 兜底配平单的最大滑点保护界限（基点）。 */
+  iocSlippageBps: number;
+  /** 降级 IOC 未满成时的最大尝试次数（耗尽转 attention 人工核对）。 */
+  maxIocAttempts: number;
+  /** 减险/配平单连续本地未发出（notSent）的独立上限（L084，达到后转 attention）。 */
+  maxReduceLocalRejects: number;
+  /** 开仓盘口新鲜度上限（毫秒）。 */
+  maxQuoteAgeMs: number;
+  /** 未知单 / 撤单查无待核状态最小复查间隔（毫秒）。 */
+  reconcileIntervalMs: number;
+  /** 硬帽 1：单标的（实仓 + 未成交挂单）占账户总净值上限（强制在 2%..5% 之间，默认 3% = 0.03）。 */
+  maxSingleCoinEquityRatio: number;
+  /** 硬帽 2：全账户（|Live Gross Position USD| + ∑ Resting Open Orders Notional USD）/ Equity 反马丁上限（强制 <= 1.25x）。 */
+  maxPotentialLeverage: number;
+}
+
+export const DEFAULT_DOUBLE_MAKER_CONFIG: DoubleMakerConfig = {
+  minEdgeBps: 3.0,
+  clipNotionalUsd: 300,
+  baseSkewBps: 2.0,
+  skewSlopeBps: 3.0,
+  minSkewBps: 1.5,
+  maxSkewBps: 8.0,
+  requoteDriftBps: 1.0,
+  maxUnhedgedSec: 15,
+  stopLossBps: 15,
+  iocSlippageBps: 25,
+  maxIocAttempts: 3,
+  maxReduceLocalRejects: 5,
+  maxQuoteAgeMs: 5_000,
+  reconcileIntervalMs: 1_000,
+  maxSingleCoinEquityRatio: SINGLE_COIN_CAP_DEFAULT_RATIO,
+  maxPotentialLeverage: MAX_POTENTIAL_LEVERAGE_HARD_CEILING,
+};
+
+function requireRange(value: unknown, min: number, max: number, integer: boolean, label: string): number {
+  if (typeof value !== 'number' || !Number.isFinite(value)) {
+    throw new DoubleMakerConfigError(`${label} 须为有限数值`);
+  }
+  if (integer && !Number.isInteger(value)) {
+    throw new DoubleMakerConfigError(`${label} 须为整数`);
+  }
+  if (value < min - 1e-12 || value > max + 1e-12) {
+    throw new DoubleMakerConfigError(`${label} 须在 ${min} 到 ${max} 之间`);
+  }
+  return value;
+}
+
+export function parseDoubleMakerConfig(partial?: Partial<DoubleMakerConfig> | null): DoubleMakerConfig {
+  const merged: DoubleMakerConfig = { ...DEFAULT_DOUBLE_MAKER_CONFIG, ...(partial ?? {}) };
+  const minSkewBps = requireRange(merged.minSkewBps, 0, 50, false, '最小库存偏置 minSkewBps');
+  const maxSkewBps = requireRange(merged.maxSkewBps, minSkewBps, 100, false, '最大库存偏置 maxSkewBps');
+  const maxPotentialLeverage = requireRange(merged.maxPotentialLeverage, 0.05, MAX_POTENTIAL_LEVERAGE_HARD_CEILING, false, '总潜在杠杆上限 maxPotentialLeverage');
+  const maxSingleCoinEquityRatio = requireRange(
+    merged.maxSingleCoinEquityRatio,
+    SINGLE_COIN_CAP_MIN_RATIO,
+    SINGLE_COIN_CAP_MAX_RATIO,
+    false,
+    '单币净值硬帽 maxSingleCoinEquityRatio（2%–5%）',
+  );
+  return {
+    minEdgeBps: requireRange(merged.minEdgeBps, -10, 200, false, '最低净边际 minEdgeBps'),
+    clipNotionalUsd: requireRange(merged.clipNotionalUsd, 10, 100_000, false, '单切片名义额 clipNotionalUsd'),
+    baseSkewBps: requireRange(merged.baseSkewBps, 0, 50, false, '基础库存偏置 baseSkewBps'),
+    skewSlopeBps: requireRange(merged.skewSlopeBps, 0, 100, false, '库存偏置斜率 skewSlopeBps'),
+    minSkewBps,
+    maxSkewBps,
+    requoteDriftBps: requireRange(merged.requoteDriftBps, 0.05, 50, false, '改价偏离阈值 requoteDriftBps'),
+    maxUnhedgedSec: requireRange(merged.maxUnhedgedSec, 1, 300, false, '最大未配平等待秒数 maxUnhedgedSec'),
+    stopLossBps: requireRange(merged.stopLossBps, 1, 500, false, '未配平止损阈值 stopLossBps'),
+    iocSlippageBps: requireRange(merged.iocSlippageBps, 1, 200, false, 'IOC 保护滑点 iocSlippageBps'),
+    maxIocAttempts: requireRange(merged.maxIocAttempts, 1, 10, true, 'IOC 最大尝试次数 maxIocAttempts'),
+    maxReduceLocalRejects: requireRange(merged.maxReduceLocalRejects, 1, 20, true, '减险单本地否决上限 maxReduceLocalRejects'),
+    maxQuoteAgeMs: requireRange(merged.maxQuoteAgeMs, 200, 60_000, true, '盘口有效期 maxQuoteAgeMs'),
+    reconcileIntervalMs: requireRange(merged.reconcileIntervalMs, 100, 60_000, true, '未知单复查间隔 reconcileIntervalMs'),
+    maxSingleCoinEquityRatio,
+    maxPotentialLeverage,
+  };
+}
+
+const clamp = (value: number, lo: number, hi: number): number => Math.min(hi, Math.max(lo, value));
+
+/** 去掉场所子盘前缀（如 xyz:NVDA / io:NVDA -> NVDA），统一按标的聚合单币风险敞口。 */
+export function normalizeRiskSymbol(symbol: string): string {
+  const trimmed = symbol.trim();
+  const colonIdx = trimmed.indexOf(':');
+  const core = colonIdx >= 0 ? trimmed.slice(colonIdx + 1) : trimmed;
+  return core.toUpperCase();
+}
+
+/**
+ * 计算单腿成交后对侧挂单保留价的内移库存偏置（基点）：
+ * 无未配平库存时为 0；有库存时 `skewBps = clamp(baseSkewBps + skewSlopeBps * |netInvRatio|, minSkewBps, maxSkewBps)`。
+ */
+export function computeInventorySkewBps(
+  netUnhedgedUsd: number,
+  referenceNotionalUsd: number,
+  config: Pick<DoubleMakerConfig, 'baseSkewBps' | 'skewSlopeBps' | 'minSkewBps' | 'maxSkewBps'>,
+): number {
+  if (!Number.isFinite(netUnhedgedUsd) || Math.abs(netUnhedgedUsd) <= 1e-9) return 0;
+  const denom = Math.max(1e-6, Number.isFinite(referenceNotionalUsd) ? Math.abs(referenceNotionalUsd) : 1);
+  const netInvRatio = Math.abs(netUnhedgedUsd) / denom;
+  return clamp(config.baseSkewBps + config.skewSlopeBps * netInvRatio, config.minSkewBps, config.maxSkewBps);
+}
+
+export interface RiskExposureItem {
+  symbol: string;
+  notionalUsd: number;
+  reduceOnly?: boolean;
+}
+
+export type DoubleMakerRiskRejectCode =
+  | 'invalid_input'
+  | 'invalid_equity'
+  | 'single_coin_equity_cap_exceeded'
+  | 'max_potential_leverage_exceeded';
+
+export interface DoubleMakerRiskCheckInput {
+  equityUsd: number;
+  symbol: string;
+  proposedNotionalUsd: number;
+  /** 纯减仓 / 被动或 IOC 配平单为 true 时按 L084 豁免开仓限额拦截。 */
+  reduceOnly: boolean;
+  livePositions: readonly RiskExposureItem[];
+  restingOpenOrders: readonly RiskExposureItem[];
+  config?: Pick<DoubleMakerConfig, 'maxSingleCoinEquityRatio' | 'maxPotentialLeverage'>;
+}
+
+export interface DoubleMakerRiskCheckResult {
+  allowed: boolean;
+  reduceOnlyExempt: boolean;
+  rejectCode: DoubleMakerRiskRejectCode | null;
+  reason: string | null;
+  liveGrossPositionUsd: number;
+  restingOpenOrdersUsd: number;
+  currentPotentialLeverage: number | null;
+  projectedPotentialLeverage: number | null;
+  symbolExposureUsd: number;
+  projectedSingleCoinRatio: number | null;
+}
+
+/**
+ * 双道反马丁风控硬帽检查：
+ * 1. 单币净值硬帽：`(symbolLiveGrossUsd + symbolRestingOpenUsd + proposedUsd) / equityUsd <= maxSingleCoinEquityRatio`（2%..5%）；
+ * 2. 总潜在杠杆硬帽：`(|Live Gross Position USD| + ∑ Resting Open Orders Notional USD + proposedUsd) / equityUsd <= maxPotentialLeverage`（<= 1.25x）；
+ * 3. `reduceOnly === true` 的平仓/减险配平单严格豁免开仓硬帽（L084），确保高杠杆报警状态下仍能顺畅平仓降险。
+ */
+export function evaluateDoubleMakerRiskCaps(input: DoubleMakerRiskCheckInput): DoubleMakerRiskCheckResult {
+  const maxCoinRatio = input.config?.maxSingleCoinEquityRatio ?? DEFAULT_DOUBLE_MAKER_CONFIG.maxSingleCoinEquityRatio;
+  const maxPotLev = input.config?.maxPotentialLeverage ?? DEFAULT_DOUBLE_MAKER_CONFIG.maxPotentialLeverage;
+
+  if (!Number.isFinite(input.proposedNotionalUsd) || input.proposedNotionalUsd < 0) {
+    return {
+      allowed: false,
+      reduceOnlyExempt: false,
+      rejectCode: 'invalid_input',
+      reason: '拟挂单名义金额无效',
+      liveGrossPositionUsd: 0,
+      restingOpenOrdersUsd: 0,
+      currentPotentialLeverage: null,
+      projectedPotentialLeverage: null,
+      symbolExposureUsd: 0,
+      projectedSingleCoinRatio: null,
+    };
+  }
+
+  const targetSym = normalizeRiskSymbol(input.symbol);
+  let liveGrossPositionUsd = 0;
+  let symbolLiveUsd = 0;
+  for (const pos of input.livePositions) {
+    if (!Number.isFinite(pos.notionalUsd)) {
+      return {
+        allowed: false,
+        reduceOnlyExempt: false,
+        rejectCode: 'invalid_input',
+        reason: '实仓名义金额存在非有限值',
+        liveGrossPositionUsd: 0,
+        restingOpenOrdersUsd: 0,
+        currentPotentialLeverage: null,
+        projectedPotentialLeverage: null,
+        symbolExposureUsd: 0,
+        projectedSingleCoinRatio: null,
+      };
+    }
+    const absUsd = Math.abs(pos.notionalUsd);
+    liveGrossPositionUsd += absUsd;
+    if (normalizeRiskSymbol(pos.symbol) === targetSym) symbolLiveUsd += absUsd;
+  }
+
+  let restingOpenOrdersUsd = 0;
+  let symbolRestingUsd = 0;
+  for (const ord of input.restingOpenOrders) {
+    if (!Number.isFinite(ord.notionalUsd)) {
+      return {
+        allowed: false,
+        reduceOnlyExempt: false,
+        rejectCode: 'invalid_input',
+        reason: '在簿挂单名义金额存在非有限值',
+        liveGrossPositionUsd,
+        restingOpenOrdersUsd: 0,
+        currentPotentialLeverage: null,
+        projectedPotentialLeverage: null,
+        symbolExposureUsd: 0,
+        projectedSingleCoinRatio: null,
+      };
+    }
+    const absUsd = Math.abs(ord.notionalUsd);
+    restingOpenOrdersUsd += absUsd;
+    if (!ord.reduceOnly && normalizeRiskSymbol(ord.symbol) === targetSym) symbolRestingUsd += absUsd;
+  }
+
+  const equityValid = Number.isFinite(input.equityUsd) && input.equityUsd > 0;
+  const currentPotentialLeverage = equityValid ? (liveGrossPositionUsd + restingOpenOrdersUsd) / input.equityUsd : null;
+  const projectedPotentialLeverage = equityValid
+    ? (liveGrossPositionUsd + restingOpenOrdersUsd + (input.reduceOnly ? 0 : input.proposedNotionalUsd)) / input.equityUsd
+    : null;
+  const symbolExposureUsd = symbolLiveUsd + symbolRestingUsd;
+  const projectedSingleCoinRatio = equityValid
+    ? (symbolExposureUsd + (input.reduceOnly ? 0 : input.proposedNotionalUsd)) / input.equityUsd
+    : null;
+
+  if (input.reduceOnly) {
+    return {
+      allowed: true,
+      reduceOnlyExempt: true,
+      rejectCode: null,
+      reason: null,
+      liveGrossPositionUsd,
+      restingOpenOrdersUsd,
+      currentPotentialLeverage,
+      projectedPotentialLeverage,
+      symbolExposureUsd,
+      projectedSingleCoinRatio,
+    };
+  }
+
+  if (!equityValid) {
+    return {
+      allowed: false,
+      reduceOnlyExempt: false,
+      rejectCode: 'invalid_equity',
+      reason: '账户总净值无效或非正，拒绝新增开仓挂单',
+      liveGrossPositionUsd,
+      restingOpenOrdersUsd,
+      currentPotentialLeverage: null,
+      projectedPotentialLeverage: null,
+      symbolExposureUsd,
+      projectedSingleCoinRatio: null,
+    };
+  }
+
+  if (maxCoinRatio < SINGLE_COIN_CAP_MIN_RATIO - 1e-12 || maxCoinRatio > SINGLE_COIN_CAP_MAX_RATIO + 1e-12 || maxPotLev <= 0 || maxPotLev > MAX_POTENTIAL_LEVERAGE_HARD_CEILING + 1e-12) {
+    return {
+      allowed: false,
+      reduceOnlyExempt: false,
+      rejectCode: 'invalid_input',
+      reason: '风控硬帽配置越界，拒绝新增开仓挂单',
+      liveGrossPositionUsd,
+      restingOpenOrdersUsd,
+      currentPotentialLeverage,
+      projectedPotentialLeverage,
+      symbolExposureUsd,
+      projectedSingleCoinRatio,
+    };
+  }
+
+  if (projectedPotentialLeverage! > maxPotLev + 1e-12) {
+    return {
+      allowed: false,
+      reduceOnlyExempt: false,
+      rejectCode: 'max_potential_leverage_exceeded',
+      reason: `实仓+挂单总潜在杠杆 ${projectedPotentialLeverage!.toFixed(3)}x 超过反马丁硬帽 ${maxPotLev.toFixed(2)}x，严禁新增开仓挂单`,
+      liveGrossPositionUsd,
+      restingOpenOrdersUsd,
+      currentPotentialLeverage,
+      projectedPotentialLeverage,
+      symbolExposureUsd,
+      projectedSingleCoinRatio,
+    };
+  }
+
+  if (projectedSingleCoinRatio! > maxCoinRatio + 1e-12) {
+    return {
+      allowed: false,
+      reduceOnlyExempt: false,
+      rejectCode: 'single_coin_equity_cap_exceeded',
+      reason: `单币 ${targetSym} 实仓+挂单占净值 ${(projectedSingleCoinRatio! * 100).toFixed(2)}% 超过单币硬帽 ${(maxCoinRatio * 100).toFixed(2)}%`,
+      liveGrossPositionUsd,
+      restingOpenOrdersUsd,
+      currentPotentialLeverage,
+      projectedPotentialLeverage,
+      symbolExposureUsd,
+      projectedSingleCoinRatio,
+    };
+  }
+
+  return {
+    allowed: true,
+    reduceOnlyExempt: false,
+    rejectCode: null,
+    reason: null,
+    liveGrossPositionUsd,
+    restingOpenOrdersUsd,
+    currentPotentialLeverage,
+    projectedPotentialLeverage,
+    symbolExposureUsd,
+    projectedSingleCoinRatio,
+  };
+}
+
+export type DoubleMakerLegId = 'hl' | 'lighter';
+export type DoubleMakerVenueKind = 'entropy' | 'xyz' | 'lighter' | 'rh';
+export type DoubleMakerPhase =
+  | 'idle'
+  | 'quoting_dual'
+  | 'passive_rebalance'
+  | 'canceling_for_ioc'
+  | 'ioc_hedging'
+  | 'pending_reconcile'
+  | 'attention';
+
+export interface DoubleMakerBookQuote {
+  bid: number;
+  ask: number;
+  at: number;
+}
+
+export interface DoubleMakerOrderIntent {
+  clientId: number;
+  pairKey: string;
+  leg: DoubleMakerLegId;
+  venue: DoubleMakerVenueKind;
+  accountIndex?: number;
+  symbol: string;
+  side: 'buy' | 'sell';
+  qty: number;
+  limit: number;
+  reduceOnly: boolean;
+  purpose: 'dual_open' | 'passive_rebalance' | 'ioc_fallback' | 'dual_close';
+  status: 'sending' | 'resting' | 'canceling' | 'unknown' | 'filled' | 'canceled' | 'rejected' | 'not_sent';
+  filledQty: number;
+  avgPrice: number | null;
+  oid: number | null;
+  createdAt: number;
+  sentAt: number;
+  lastQueryAt: number | null;
+  absentChecks: number;
+  note: string;
+}
+
+export interface DoubleMakerPairRuntimeState {
+  pairKey: string;
+  symbol: string;
+  phase: DoubleMakerPhase;
+  unhedgedSinceAt: number | null;
+  lastSkewBps: number;
+  iocAttempts: number;
+  reduceLocalRejects: number;
+  attentionReason: string | null;
+  lastRiskBlock: DoubleMakerRiskCheckResult | null;
+  completedCycles: number;
+  /** 已配平结算周期累计的双腿带符号成交底数（周期结束后委托明细并入此处，保持持久化有界）。 */
+  settledHlBase: number;
+  settledLtBase: number;
+  orders: DoubleMakerOrderIntent[];
+}
+
+export interface DoubleMakerPersistedState {
+  nextClientId: number;
+  pairs: Record<string, DoubleMakerPairRuntimeState>;
+}
+
+export interface DoubleMakerPersistence {
+  load(): DoubleMakerPersistedState | null;
+  save(state: DoubleMakerPersistedState): void;
+}
+
+export interface DoubleMakerFreshAccountEvidence {
+  /** 账户快照实际发起并完成读取的时刻（须 >= 最后一次查单完成时刻，L091）。 */
+  fetchedAt: number;
+  hasOpenOrderForClientId: boolean;
+  /** 该标的当前账户实仓带符号数量（正多负空）。 */
+  positionSize: number;
+}
+
+export interface DoubleMakerPairSpec {
+  pairKey: string;
+  symbol: string;
+  hlVenue?: 'entropy' | 'xyz';
+  lighterVenue?: 'lighter' | 'rh';
+  hlMarket: MarketSpec;
+  lighterMarket: MarketSpec;
+  /** B 腿相对 A 腿的乘数，缺省 1。 */
+  ratio?: number;
+  /** HL Maker 费率（基点，返佣为负，如 -0.10）。 */
+  hlMakerFeeBps?: number;
+  /** Lighter Maker 费率（基点，如 litLease advanced_7 为 +0.28，standard 为 0）。 */
+  lighterMakerFeeBps?: number;
+  /** 均衡基差（基点，缺省 0）。 */
+  equilibriumBasisBps?: number;
+  /** 为 true 时仅发双边 reduceOnly 平仓单（豁免 1.25x 开仓硬帽，L084）。 */
+  closeOnly?: boolean;
+  /** closeOnly 模式下双腿待平现有持仓带符号数量（用于计算严格 reduceOnly 平仓方向与上限，不越过平衡点 L054）。 */
+  existingHlPositionSize?: number;
+  existingLighterPositionSize?: number;
+}
+
+export interface DoubleMakerStepContext {
+  equityUsd: number;
+  quotes: Record<string, { hl: DoubleMakerBookQuote | null; lighter: DoubleMakerBookQuote | null }>;
+  /** 账户当前全部实仓（含其他策略/标的，用于 1.25x 与单币硬帽汇总）。 */
+  externalLivePositions?: readonly RiskExposureItem[];
+  /** 账户当前外部在簿挂单（引擎自身活跃挂单会自动去重并计入总潜在杠杆，绝不漏算在途单）。 */
+  externalRestingOrders?: readonly RiskExposureItem[];
+}
+
+export interface DoubleMakerEngineOptions {
+  config?: Partial<DoubleMakerConfig>;
+  hlTrader: VenueTrader;
+  lighterTrader: VenueTrader & { boundAccountOf?(clientId: number): number | null };
+  persistence?: DoubleMakerPersistence;
+  /** 未知单过有效期且累计查无后，在最后一次查单完成后现读账户无痕核验（L039/L091）。 */
+  readFreshAccountAfterQuery?: (
+    leg: DoubleMakerLegId,
+    order: DoubleMakerOrderIntent,
+    signalFor: () => AbortSignal,
+  ) => Promise<DoubleMakerFreshAccountEvidence | null>;
+  now?: () => number;
+  signalFor?: () => AbortSignal;
+}
+
+function tickOf(market: MarketSpec): number {
+  const dec = market.priceDecimals ?? 2;
+  return 10 ** -Math.max(0, Math.min(10, dec));
+}
+
+function sizeStepOf(market: MarketSpec): number {
+  const dec = market.sizeDecimals ?? 4;
+  return 10 ** -Math.max(0, Math.min(10, dec));
+}
+
+function roundToDecimals(value: number, decimals: number, mode: 'floor' | 'ceil' | 'round'): number {
+  const d = Math.max(0, Math.min(10, decimals));
+  const factor = 10 ** d;
+  const scaled = value * factor;
+  const rounded = mode === 'floor'
+    ? Math.floor(scaled + 1e-9)
+    : mode === 'ceil'
+      ? Math.ceil(scaled - 1e-9)
+      : Math.round(scaled);
+  return Number((rounded / factor).toFixed(d));
+}
+
+export function roundPassiveBuyPrice(rawPrice: number, bestAsk: number, market: MarketSpec): number {
+  const dec = market.priceDecimals ?? 2;
+  const tick = tickOf(market);
+  const maxPassive = bestAsk - tick;
+  const clamped = Math.min(rawPrice, maxPassive);
+  return Math.max(tick, roundToDecimals(clamped, dec, 'floor'));
+}
+
+export function roundPassiveSellPrice(rawPrice: number, bestBid: number, market: MarketSpec): number {
+  const dec = market.priceDecimals ?? 2;
+  const tick = tickOf(market);
+  const minPassive = bestBid + tick;
+  const clamped = Math.max(rawPrice, minPassive);
+  return Math.max(tick, roundToDecimals(clamped, dec, 'ceil'));
+}
+
+function floorCommonQty(rawQty: number, m1: MarketSpec, m2: MarketSpec, ratio: number): { hlQty: number; ltQty: number } | null {
+  if (!Number.isFinite(rawQty) || rawQty <= 0) return null;
+  const hlDec = m1.sizeDecimals ?? 4;
+  const ltDec = m2.sizeDecimals ?? 4;
+  const hlQty = roundToDecimals(rawQty, hlDec, 'floor');
+  const ltQty = roundToDecimals(hlQty / ratio, ltDec, 'floor');
+  if (hlQty <= 0 || ltQty <= 0) return null;
+  if (hlQty < (m1.minBase || 0) || ltQty < (m2.minBase || 0)) return null;
+  return { hlQty, ltQty };
+}
+
+function isOrderActiveOrPending(status: DoubleMakerOrderIntent['status']): boolean {
+  return status === 'sending' || status === 'resting' || status === 'canceling' || status === 'unknown';
+}
+
+function cloneState(state: DoubleMakerPersistedState): DoubleMakerPersistedState {
+  const pairs: Record<string, DoubleMakerPairRuntimeState> = {};
+  for (const [k, v] of Object.entries(state.pairs)) {
+    pairs[k] = {
+      ...v,
+      lastRiskBlock: v.lastRiskBlock ? { ...v.lastRiskBlock } : null,
+      orders: v.orders.map(o => ({ ...o })),
+    };
+  }
+  return { nextClientId: state.nextClientId, pairs };
+}
+
+export interface DoubleMakerEngine {
+  config(): DoubleMakerConfig;
+  updateConfig(patch: Partial<DoubleMakerConfig>): DoubleMakerConfig;
+  state(): DoubleMakerPersistedState;
+  pairState(pairKey: string): DoubleMakerPairRuntimeState | null;
+  acknowledgeAttention(pairKey: string): void;
+  stepPair(pair: DoubleMakerPairSpec, ctx: DoubleMakerStepContext): Promise<DoubleMakerPairRuntimeState>;
+}
+
+export function createDoubleMakerEngine(options: DoubleMakerEngineOptions): DoubleMakerEngine {
+  let cfg = parseDoubleMakerConfig(options.config);
+  const now = options.now ?? Date.now;
+  const defaultSignalFor = options.signalFor ?? (() => new AbortController().signal);
+  const loaded = options.persistence?.load();
+  const runtime: DoubleMakerPersistedState = loaded
+    ? cloneState(loaded)
+    : { nextClientId: 1, pairs: {} };
+
+  // 启动恢复：此前停留在 sending 的委托一律转为 unknown，严禁在核清前重发（L039/L095/L212）。
+  for (const pair of Object.values(runtime.pairs)) {
+    let hasUnknown = false;
+    for (const ord of pair.orders) {
+      if (ord.status === 'sending') ord.status = 'unknown';
+      if (ord.status === 'unknown') hasUnknown = true;
+    }
+    if (hasUnknown && pair.phase !== 'attention') pair.phase = 'pending_reconcile';
+  }
+
+  function flush(): void {
+    if (!options.persistence) return;
+    options.persistence.save(cloneState(runtime));
+  }
+
+  function ensurePairState(pair: DoubleMakerPairSpec): DoubleMakerPairRuntimeState {
+    let st = runtime.pairs[pair.pairKey];
+    if (!st) {
+      st = {
+        pairKey: pair.pairKey,
+        symbol: pair.symbol,
+        phase: 'idle',
+        unhedgedSinceAt: null,
+        lastSkewBps: 0,
+        iocAttempts: 0,
+        reduceLocalRejects: 0,
+        attentionReason: null,
+        lastRiskBlock: null,
+        completedCycles: 0,
+        settledHlBase: 0,
+        settledLtBase: 0,
+        orders: [],
+      };
+      runtime.pairs[pair.pairKey] = st;
+    }
+    return st;
+  }
+
+  function persistIntentOrRollback(st: DoubleMakerPairRuntimeState, intent: DoubleMakerOrderIntent): void {
+    st.orders.push(intent);
+    try {
+      flush();
+    } catch (error) {
+      const idx = st.orders.lastIndexOf(intent);
+      if (idx >= 0) st.orders.splice(idx, 1);
+      throw error;
+    }
+  }
+
+  /** 本周期已无活跃/在途委托时结算：成交并入结算底数、有成交则计一轮完成、清空委托并回到 idle；仍有活跃委托则维持双边报价态。 */
+  function settleIfFlat(pair: DoubleMakerPairSpec, st: DoubleMakerPairRuntimeState): void {
+    st.unhedgedSinceAt = null;
+    st.lastSkewBps = 0;
+    st.iocAttempts = 0;
+    if (st.orders.some(o => isOrderActiveOrPending(o.status))) {
+      st.phase = 'quoting_dual';
+      flush();
+      return;
+    }
+    let hlDelta = 0, ltDelta = 0, anyFill = false;
+    for (const o of st.orders) {
+      if (o.filledQty <= 0) continue;
+      anyFill = true;
+      const signed = o.side === 'buy' ? o.filledQty : -o.filledQty;
+      if (o.leg === 'hl') hlDelta += signed;
+      else ltDelta += signed;
+    }
+    const hlDec = pair.hlMarket.sizeDecimals ?? 4;
+    const ltDec = pair.lighterMarket.sizeDecimals ?? 4;
+    st.settledHlBase = Number(((st.settledHlBase ?? 0) + hlDelta).toFixed(Math.max(0, Math.min(10, hlDec + 2))));
+    st.settledLtBase = Number(((st.settledLtBase ?? 0) + ltDelta).toFixed(Math.max(0, Math.min(10, ltDec + 2))));
+    if (anyFill) st.completedCycles++;
+    st.orders = [];
+    st.phase = 'idle';
+    flush();
+  }
+
+  function traderOf(leg: DoubleMakerLegId): VenueTrader {
+    return leg === 'hl' ? options.hlTrader : options.lighterTrader;
+  }
+
+  function marketOf(pair: DoubleMakerPairSpec, leg: DoubleMakerLegId): MarketSpec {
+    return leg === 'hl' ? pair.hlMarket : pair.lighterMarket;
+  }
+
+  function venueKindOf(pair: DoubleMakerPairSpec, leg: DoubleMakerLegId): DoubleMakerVenueKind {
+    return leg === 'hl' ? (pair.hlVenue ?? 'xyz') : (pair.lighterVenue ?? 'lighter');
+  }
+
+  function toVenueOrder(pair: DoubleMakerPairSpec, intent: DoubleMakerOrderIntent, verifyIdentity = true): VenueOrder {
+    return {
+      market: marketOf(pair, intent.leg),
+      side: intent.side,
+      qty: intent.qty,
+      limit: intent.limit,
+      reduceOnly: intent.reduceOnly,
+      clientId: intent.clientId,
+      verifyIdentity,
+      ...(intent.accountIndex !== undefined ? { accountIndex: intent.accountIndex } : {}),
+    };
+  }
+
+  function computeConfirmedNetInventory(pair: DoubleMakerPairSpec, st: DoubleMakerPairRuntimeState): {
+    hlSignedBase: number;
+    ltSignedBaseInHl: number;
+    netUnhedgedBase: number;
+    leadSideAvgPxInHl: number | null;
+    dominantLeg: DoubleMakerLegId | null;
+  } {
+    const ratio = pair.ratio ?? 1;
+    let hlBuy = 0, hlBuyQuote = 0, hlSell = 0, hlSellQuote = 0;
+    let ltBuy = 0, ltBuyQuote = 0, ltSell = 0, ltSellQuote = 0;
+    for (const o of st.orders) {
+      if (o.filledQty <= 0) continue;
+      const px = o.avgPrice ?? o.limit;
+      if (o.leg === 'hl') {
+        if (o.side === 'buy') { hlBuy += o.filledQty; hlBuyQuote += o.filledQty * px; }
+        else { hlSell += o.filledQty; hlSellQuote += o.filledQty * px; }
+      } else {
+        if (o.side === 'buy') { ltBuy += o.filledQty; ltBuyQuote += o.filledQty * px; }
+        else { ltSell += o.filledQty; ltSellQuote += o.filledQty * px; }
+      }
+    }
+    const hlSignedBase = hlBuy - hlSell + (st.settledHlBase ?? 0);
+    const ltSignedBaseInHl = (ltBuy - ltSell + (st.settledLtBase ?? 0)) * ratio;
+    const netUnhedgedBase = hlSignedBase + ltSignedBaseInHl;
+    const stepEps = 0.5 * Math.min(sizeStepOf(pair.hlMarket), sizeStepOf(pair.lighterMarket) * ratio);
+    if (Math.abs(netUnhedgedBase) <= stepEps) {
+      return { hlSignedBase, ltSignedBaseInHl, netUnhedgedBase: 0, leadSideAvgPxInHl: null, dominantLeg: null };
+    }
+    const dominantLeg: DoubleMakerLegId = Math.abs(hlSignedBase) >= Math.abs(ltSignedBaseInHl) ? 'hl' : 'lighter';
+    let leadSideAvgPxInHl: number | null = null;
+    if (dominantLeg === 'hl') {
+      if (hlSignedBase > 0 && hlBuy > 0) leadSideAvgPxInHl = hlBuyQuote / hlBuy;
+      else if (hlSignedBase < 0 && hlSell > 0) leadSideAvgPxInHl = hlSellQuote / hlSell;
+    } else {
+      if (ltSignedBaseInHl > 0 && ltBuy > 0) leadSideAvgPxInHl = (ltBuyQuote / ltBuy) * ratio;
+      else if (ltSignedBaseInHl < 0 && ltSell > 0) leadSideAvgPxInHl = (ltSellQuote / ltSell) * ratio;
+    }
+    return { hlSignedBase, ltSignedBaseInHl, netUnhedgedBase, leadSideAvgPxInHl, dominantLeg };
+  }
+
+  function collectAllEngineRestingOrders(): RiskExposureItem[] {
+    const items: RiskExposureItem[] = [];
+    for (const pair of Object.values(runtime.pairs)) {
+      for (const ord of pair.orders) {
+        if (!isOrderActiveOrPending(ord.status)) continue;
+        const remaining = Math.max(0, ord.qty - ord.filledQty);
+        if (remaining <= 0) continue;
+        items.push({
+          symbol: ord.symbol,
+          notionalUsd: remaining * ord.limit,
+          reduceOnly: ord.reduceOnly,
+        });
+      }
+    }
+    return items;
+  }
+
+  async function inspectOrderOnVenue(pair: DoubleMakerPairSpec, ord: DoubleMakerOrderIntent): Promise<
+    | { kind: 'working'; filledQty: number; oid: number | null; note: string }
+    | { kind: 'terminal'; canceled: boolean; filledQty: number; avgPrice: number | null; oid: number | null; note: string }
+    | { kind: 'absent'; reason: string }
+    | { kind: 'unknown'; conflict?: boolean; reason: string }
+  > {
+    const trader = traderOf(ord.leg);
+    const vo = toVenueOrder(pair, ord, true);
+    if (trader.queryOrderStatus) {
+      const inspected: OrderStatusInspect = await trader.queryOrderStatus(vo, defaultSignalFor);
+      if (inspected.kind === 'absent') return { kind: 'absent', reason: inspected.reason };
+      if (inspected.kind === 'unknown') return { kind: 'unknown', reason: inspected.reason };
+      if (inspected.working) {
+        return { kind: 'working', filledQty: inspected.filledQty, oid: inspected.oid, note: inspected.note };
+      }
+      return {
+        kind: 'terminal',
+        canceled: inspected.terminalCanceled,
+        filledQty: inspected.filledQty,
+        avgPrice: ord.avgPrice,
+        oid: inspected.oid,
+        note: inspected.note,
+      };
+    }
+    const resolved: ResolveOutcome = await trader.resolve(vo, ord.sentAt, defaultSignalFor);
+    if (resolved.kind === 'absent') return { kind: 'absent', reason: resolved.reason };
+    if (resolved.kind === 'unknown') {
+      if (resolved.active) return { kind: 'working', filledQty: ord.filledQty, oid: ord.oid, note: resolved.reason };
+      return { kind: 'unknown', ...(resolved.conflict ? { conflict: true } : {}), reason: resolved.reason };
+    }
+    return {
+      kind: 'terminal',
+      canceled: resolved.filledQty < ord.qty,
+      filledQty: resolved.filledQty,
+      avgPrice: resolved.avgPrice,
+      oid: ord.oid,
+      note: resolved.note,
+    };
+  }
+
+  async function reconcileActiveOrders(pair: DoubleMakerPairSpec, st: DoubleMakerPairRuntimeState): Promise<void> {
+    const currentNow = now();
+    for (const ord of st.orders) {
+      if (!isOrderActiveOrPending(ord.status)) continue;
+      if ((ord.status === 'unknown' || ord.status === 'canceling') && ord.lastQueryAt !== null && currentNow - ord.lastQueryAt < cfg.reconcileIntervalMs) {
+        continue;
+      }
+      const queryDoneMark = () => now();
+      const res = await inspectOrderOnVenue(pair, ord);
+      const afterQueryAt = queryDoneMark();
+      ord.lastQueryAt = afterQueryAt;
+      if (ord.leg === 'lighter' && ord.accountIndex === undefined && options.lighterTrader.boundAccountOf) {
+        const bound = options.lighterTrader.boundAccountOf(ord.clientId);
+        if (bound !== null) ord.accountIndex = bound;
+      }
+
+      if (res.kind === 'working') {
+        if (res.filledQty > ord.filledQty) ord.filledQty = res.filledQty;
+        if (res.oid !== null) ord.oid = res.oid;
+        if (ord.status === 'unknown' || ord.status === 'sending') ord.status = 'resting';
+        ord.note = res.note;
+        continue;
+      }
+
+      if (res.kind === 'terminal') {
+        // 单调不回退保护：绝不用滞后回报冲掉已确认成交量（L212）。
+        if (res.filledQty > ord.filledQty) ord.filledQty = res.filledQty;
+        if (res.avgPrice !== null) ord.avgPrice = res.avgPrice;
+        if (res.oid !== null) ord.oid = res.oid;
+        ord.status = ord.filledQty >= ord.qty - 1e-9 || (!res.canceled && ord.filledQty > 0) ? 'filled' : 'canceled';
+        ord.note = res.note;
+        continue;
+      }
+
+      if (res.kind === 'unknown') {
+        ord.status = 'unknown';
+        ord.note = scrub(res.reason);
+        if (res.conflict) {
+          st.phase = 'attention';
+          st.attentionReason = `原号对账身份冲突（#${ord.clientId}）：${scrub(res.reason)}`;
+        }
+        continue;
+      }
+
+      // res.kind === 'absent'：查无此单绝不当作未成交或已撤单（L039 / L212 撤单查无待核保护）！
+      ord.status = 'unknown';
+      ord.absentChecks++;
+      ord.note = `查无待核（第 ${ord.absentChecks} 次）：${scrub(res.reason)}`;
+      const expiryMs = ORDER_EXPIRY_MS[ord.venue];
+      if (afterQueryAt - ord.sentAt >= expiryMs && ord.absentChecks >= 3 && options.readFreshAccountAfterQuery) {
+        const evidence = await options.readFreshAccountAfterQuery(ord.leg, ord, defaultSignalFor);
+        // L091：最终判定所用现场必须在最后一次查单（afterQueryAt）之后读取！
+        if (evidence && evidence.fetchedAt >= afterQueryAt && !evidence.hasOpenOrderForClientId) {
+          const expectedPos = expectedLegPositionSize(pair, st, ord.leg);
+          const stepTol = sizeStepOf(marketOf(pair, ord.leg));
+          if (Math.abs(evidence.positionSize - expectedPos) <= stepTol + 1e-9) {
+            ord.status = 'canceled';
+            ord.note = '已过订单有效期且多次查无，经查单后新鲜账户核验无痕归档';
+          } else {
+            st.phase = 'attention';
+            st.attentionReason = `过期未知单 #${ord.clientId} 查无，但账户实仓（${evidence.positionSize}）与已知成交（${expectedPos}）不符`;
+          }
+        }
+      }
+    }
+  }
+
+  function expectedLegPositionSize(pair: DoubleMakerPairSpec, st: DoubleMakerPairRuntimeState, leg: DoubleMakerLegId): number {
+    const baseInitial = leg === 'hl' ? (pair.existingHlPositionSize ?? 0) : (pair.existingLighterPositionSize ?? 0);
+    let delta = leg === 'hl' ? (st.settledHlBase ?? 0) : (st.settledLtBase ?? 0);
+    for (const o of st.orders) {
+      if (o.leg !== leg || o.filledQty <= 0) continue;
+      delta += o.side === 'buy' ? o.filledQty : -o.filledQty;
+    }
+    return baseInitial + delta;
+  }
+
+  async function cancelAndVerifyRestingOrder(pair: DoubleMakerPairSpec, st: DoubleMakerPairRuntimeState, ord: DoubleMakerOrderIntent): Promise<'settled' | 'pending'> {
+    const trader = traderOf(ord.leg);
+    if (!trader.cancelByCloid) {
+      ord.status = 'unknown';
+      ord.note = '连接器不支持 cancelByCloid，转待核';
+      st.phase = 'pending_reconcile';
+      flush();
+      return 'pending';
+    }
+    ord.status = 'canceling';
+    flush();
+
+    const cancelRes: CancelOutcome = await trader.cancelByCloid(toVenueOrder(pair, ord, false), defaultSignalFor);
+    if (cancelRes.kind === 'unknown') {
+      ord.status = 'unknown';
+      ord.note = `撤单结果未知：${scrub(cancelRes.reason)}`;
+      st.phase = 'pending_reconcile';
+      flush();
+      return 'pending';
+    }
+    if (cancelRes.kind === 'rejected' && cancelRes.notSent) {
+      // 撤单未离开进程：保持原挂单状态或下一轮重试，不能伪造已撤！
+      ord.status = 'resting';
+      ord.note = cancelRes.note;
+      flush();
+      return 'pending';
+    }
+
+    // L091 / L212：即便 cancelByCloid 返回 canceled 或 rejected（可能撤前刚满成），也必须再按原号查单核实最终成交量；若查无一律进入待核！
+    const verify = await inspectOrderOnVenue(pair, ord);
+    ord.lastQueryAt = now();
+    if (verify.kind === 'terminal') {
+      if (verify.filledQty > ord.filledQty) ord.filledQty = verify.filledQty;
+      if (verify.avgPrice !== null) ord.avgPrice = verify.avgPrice;
+      if (verify.oid !== null) ord.oid = verify.oid;
+      ord.status = ord.filledQty >= ord.qty - 1e-9 || (!verify.canceled && ord.filledQty > 0) ? 'filled' : 'canceled';
+      ord.note = verify.note;
+      flush();
+      return 'settled';
+    }
+    if (verify.kind === 'working') {
+      if (verify.filledQty > ord.filledQty) ord.filledQty = verify.filledQty;
+      ord.status = 'canceling';
+      ord.note = '撤单后委托仍在簿，等待下一轮确认';
+      flush();
+      return 'pending';
+    }
+    // verify.kind === 'absent' | 'unknown' -> 撤单查无待核保护！严禁在未核清前补挂新单或发 IOC 防双倍对冲！
+    ord.status = 'unknown';
+    if (verify.kind === 'absent') ord.absentChecks++;
+    ord.note = `撤单后核单未决（${verify.kind === 'absent' ? '查无此单' : scrub(verify.reason)}），保留待核`;
+    st.phase = 'pending_reconcile';
+    flush();
+    return 'pending';
+  }
+
+  async function placePassiveLegOrder(
+    pair: DoubleMakerPairSpec,
+    st: DoubleMakerPairRuntimeState,
+    params: {
+      leg: DoubleMakerLegId;
+      side: 'buy' | 'sell';
+      qty: number;
+      limit: number;
+      reduceOnly: boolean;
+      purpose: DoubleMakerOrderIntent['purpose'];
+    },
+  ): Promise<DoubleMakerOrderIntent | null> {
+    const trader = traderOf(params.leg);
+    if (!trader.placeAlo) {
+      st.phase = 'attention';
+      st.attentionReason = `${params.leg} 连接器未实现被动 Post-Only 挂单（placeAlo）`;
+      flush();
+      return null;
+    }
+    const createdAt = now();
+    const clientId = runtime.nextClientId++;
+    const intent: DoubleMakerOrderIntent = {
+      clientId,
+      pairKey: pair.pairKey,
+      leg: params.leg,
+      venue: venueKindOf(pair, params.leg),
+      symbol: marketOf(pair, params.leg).coin ?? marketOf(pair, params.leg).symbol,
+      side: params.side,
+      qty: params.qty,
+      limit: params.limit,
+      reduceOnly: params.reduceOnly,
+      purpose: params.purpose,
+      status: 'sending',
+      filledQty: 0,
+      avgPrice: null,
+      oid: null,
+      createdAt,
+      sentAt: createdAt,
+      lastQueryAt: null,
+      absentChecks: 0,
+      note: '准备发被动挂单',
+    };
+    // L095 / L212：发单前同步落盘意图与进度；落盘失败抛错即中止发单并回滚内存意图。
+    persistIntentOrRollback(st, intent);
+
+    const outcome: AloPlaceOutcome = await trader.placeAlo(toVenueOrder(pair, intent, true), defaultSignalFor);
+    if (params.leg === 'lighter' && options.lighterTrader.boundAccountOf) {
+      const bound = options.lighterTrader.boundAccountOf(clientId);
+      if (bound !== null) intent.accountIndex = bound;
+    }
+    if (outcome.sendAt !== undefined) intent.sentAt = outcome.sendAt;
+
+    if (outcome.kind === 'resting') {
+      intent.status = 'resting';
+      intent.oid = outcome.oid;
+      intent.note = outcome.note;
+      if (params.purpose === 'passive_rebalance' || params.reduceOnly) st.reduceLocalRejects = 0;
+    } else if (outcome.kind === 'filled') {
+      intent.status = 'filled';
+      intent.filledQty = outcome.filledQty;
+      intent.avgPrice = outcome.avgPrice ?? params.limit;
+      intent.oid = outcome.oid;
+      intent.note = outcome.note;
+      if (params.purpose === 'passive_rebalance' || params.reduceOnly) st.reduceLocalRejects = 0;
+    } else if (outcome.kind === 'rejected') {
+      intent.status = outcome.notSent ? 'not_sent' : 'rejected';
+      intent.note = outcome.note;
+      if (outcome.notSent && (params.purpose === 'passive_rebalance' || params.reduceOnly)) {
+        st.reduceLocalRejects++;
+        if (st.reduceLocalRejects >= cfg.maxReduceLocalRejects) {
+          st.phase = 'attention';
+          st.attentionReason = `减险/配平挂单连续本地未发出达上限（${st.reduceLocalRejects} 次，L084）：${outcome.note}`;
+        }
+      }
+    } else {
+      intent.status = 'unknown';
+      intent.note = outcome.reason;
+      st.phase = 'pending_reconcile';
+    }
+    flush();
+    return intent;
+  }
+
+  async function placeBoundedIocHedge(
+    pair: DoubleMakerPairSpec,
+    st: DoubleMakerPairRuntimeState,
+    params: {
+      leg: DoubleMakerLegId;
+      side: 'buy' | 'sell';
+      qty: number;
+      limit: number;
+      reduceOnly: boolean;
+    },
+  ): Promise<void> {
+    const trader = traderOf(params.leg);
+    const createdAt = now();
+    const clientId = runtime.nextClientId++;
+    const intent: DoubleMakerOrderIntent = {
+      clientId,
+      pairKey: pair.pairKey,
+      leg: params.leg,
+      venue: venueKindOf(pair, params.leg),
+      symbol: marketOf(pair, params.leg).coin ?? marketOf(pair, params.leg).symbol,
+      side: params.side,
+      qty: params.qty,
+      limit: params.limit,
+      reduceOnly: params.reduceOnly,
+      purpose: 'ioc_fallback',
+      status: 'sending',
+      filledQty: 0,
+      avgPrice: null,
+      oid: null,
+      createdAt,
+      sentAt: createdAt,
+      lastQueryAt: null,
+      absentChecks: 0,
+      note: '超时/止损降级有界 IOC 配平',
+    };
+    const prevPhase = st.phase;
+    st.phase = 'ioc_hedging';
+    try {
+      persistIntentOrRollback(st, intent);
+    } catch (error) {
+      st.phase = prevPhase;
+      throw error;
+    }
+
+    const outcome: OrderOutcome = await trader.place(toVenueOrder(pair, intent, true), defaultSignalFor);
+    if (params.leg === 'lighter' && options.lighterTrader.boundAccountOf) {
+      const bound = options.lighterTrader.boundAccountOf(clientId);
+      if (bound !== null) intent.accountIndex = bound;
+    }
+
+    if (outcome.kind === 'unknown') {
+      intent.status = 'unknown';
+      intent.note = outcome.reason;
+      st.phase = 'pending_reconcile';
+      flush();
+      return;
+    }
+
+    if (outcome.notSent) {
+      intent.status = 'not_sent';
+      intent.note = outcome.note;
+      st.reduceLocalRejects++;
+      if (st.reduceLocalRejects >= cfg.maxReduceLocalRejects) {
+        st.phase = 'attention';
+        st.attentionReason = `IOC 兜底配平单连续本地未发出达上限（${st.reduceLocalRejects} 次，L084）：${outcome.note}`;
+      }
+      flush();
+      return;
+    }
+
+    st.reduceLocalRejects = 0;
+    st.iocAttempts++;
+    intent.filledQty = outcome.filledQty;
+    intent.avgPrice = outcome.avgPrice ?? (outcome.filledQty > 0 ? params.limit : null);
+    intent.status = outcome.rejected ? 'rejected' : outcome.filledQty > 0 ? 'filled' : 'canceled';
+    intent.note = outcome.note;
+    flush();
+  }
+
+  async function stepPair(pair: DoubleMakerPairSpec, ctx: DoubleMakerStepContext): Promise<DoubleMakerPairRuntimeState> {
+    const st = ensurePairState(pair);
+    if (st.phase === 'attention') return cloneState(runtime).pairs[pair.pairKey]!;
+
+    // 1. 先核对全部在途/在簿/未知委托。
+    await reconcileActiveOrders(pair, st);
+    if ((st.phase as DoubleMakerPhase) === 'attention') {
+      flush();
+      return cloneState(runtime).pairs[pair.pairKey]!;
+    }
+    const hasUnknown = st.orders.some(o => o.status === 'unknown' || o.status === 'sending');
+    if (hasUnknown) {
+      st.phase = 'pending_reconcile';
+      flush();
+      return cloneState(runtime).pairs[pair.pairKey]!;
+    }
+
+    const currentNow = now();
+    const ratio = pair.ratio ?? 1;
+    const pairQuotes = ctx.quotes[pair.pairKey];
+    const hlQuote = pairQuotes?.hl ?? null;
+    const ltQuote = pairQuotes?.lighter ?? null;
+    const hlMakerFee = pair.hlMakerFeeBps ?? 0;
+    const ltMakerFee = pair.lighterMakerFeeBps ?? 0.28;
+    const eqBasis = pair.equilibriumBasisBps ?? 0;
+
+    // 2. 计算当前已确认成交的净未配平敞口。
+    let inv = computeConfirmedNetInventory(pair, st);
+
+    if (inv.netUnhedgedBase !== 0) {
+      st.unhedgedSinceAt ??= currentNow;
+
+      // 先撤销任何会继续扩大同方向未配平敞口的挂单，严防单边越积越大。
+      for (const ord of st.orders) {
+        if (ord.status !== 'resting' && ord.status !== 'canceling') continue;
+        const ordSignedInHl = (ord.side === 'buy' ? 1 : -1) * (ord.leg === 'hl' ? 1 : ratio);
+        if (Math.sign(ordSignedInHl) === Math.sign(inv.netUnhedgedBase)) {
+          const settled = await cancelAndVerifyRestingOrder(pair, st, ord);
+          if (settled === 'pending') return cloneState(runtime).pairs[pair.pairKey]!;
+        }
+      }
+
+      inv = computeConfirmedNetInventory(pair, st);
+      if (inv.netUnhedgedBase === 0) {
+        settleIfFlat(pair, st);
+        return cloneState(runtime).pairs[pair.pairKey]!;
+      }
+
+      const deficitLeg: DoubleMakerLegId = inv.dominantLeg === 'hl' ? 'lighter' : 'hl';
+      const deficitMarket = marketOf(pair, deficitLeg);
+      const deficitQuote = deficitLeg === 'hl' ? hlQuote : ltQuote;
+      const needSide: 'buy' | 'sell' = inv.netUnhedgedBase < 0 ? 'buy' : 'sell';
+      const rawDeficitQty = deficitLeg === 'hl' ? Math.abs(inv.netUnhedgedBase) : Math.abs(inv.netUnhedgedBase) / ratio;
+      const deficitDec = deficitMarket.sizeDecimals ?? 4;
+      // L054：向下取整到步长，绝不跨越平衡点过量反向开仓。
+      const targetHedgeQty = roundToDecimals(rawDeficitQty, deficitDec, 'floor');
+      if (targetHedgeQty <= 0) {
+        settleIfFlat(pair, st);
+        return cloneState(runtime).pairs[pair.pairKey]!;
+      }
+
+      const currentLegPos = expectedLegPositionSize(pair, st, deficitLeg);
+      const exchangeReduceOnly = Boolean(
+        pair.closeOnly
+        || (needSide === 'buy' && currentLegPos < -1e-9 && targetHedgeQty <= Math.abs(currentLegPos) + 1e-9)
+        || (needSide === 'sell' && currentLegPos > 1e-9 && targetHedgeQty <= currentLegPos + 1e-9),
+      );
+
+      // L084：减险配平不要求开仓新鲜度门禁，只要有正的对手盘口价格即可算出保护限价或被动保留价。
+      if (!deficitQuote || !(deficitQuote.bid > 0 && deficitQuote.ask >= deficitQuote.bid)) {
+        flush();
+        return cloneState(runtime).pairs[pair.pairKey]!;
+      }
+
+      const deficitMidInHl = 0.5 * (deficitQuote.bid + deficitQuote.ask) * (deficitLeg === 'hl' ? 1 : ratio);
+      const unhedgedUsd = Math.abs(inv.netUnhedgedBase) * deficitMidInHl;
+      const unhedgedElapsedMs = currentNow - st.unhedgedSinceAt;
+      const timedOut = unhedgedElapsedMs >= cfg.maxUnhedgedSec * 1_000;
+
+      let adverseBps = 0;
+      if (inv.leadSideAvgPxInHl !== null && inv.leadSideAvgPxInHl > 0) {
+        const oppTouchInHl = (needSide === 'buy' ? deficitQuote.ask : deficitQuote.bid) * (deficitLeg === 'hl' ? 1 : ratio);
+        adverseBps = needSide === 'buy'
+          ? ((oppTouchInHl - inv.leadSideAvgPxInHl) / inv.leadSideAvgPxInHl) * 10_000
+          : ((inv.leadSideAvgPxInHl - oppTouchInHl) / inv.leadSideAvgPxInHl) * 10_000;
+      }
+      const stoppedOut = adverseBps >= cfg.stopLossBps;
+
+      const activeDeficitOrders = st.orders.filter(o => o.leg === deficitLeg && (o.status === 'resting' || o.status === 'canceling'));
+
+      if (timedOut || stoppedOut) {
+        // 3A. 超时或触及止损：先彻底撤销并核清对侧在簿被动挂单，严防被动单与 IOC 单同时成交造成双倍对冲（L212）！
+        if (activeDeficitOrders.length > 0) {
+          st.phase = 'canceling_for_ioc';
+          flush();
+          for (const resting of activeDeficitOrders) {
+            const settled = await cancelAndVerifyRestingOrder(pair, st, resting);
+            if (settled === 'pending') return cloneState(runtime).pairs[pair.pairKey]!;
+          }
+          inv = computeConfirmedNetInventory(pair, st);
+          const remRaw = deficitLeg === 'hl' ? Math.abs(inv.netUnhedgedBase) : Math.abs(inv.netUnhedgedBase) / ratio;
+          const remQty = inv.netUnhedgedBase === 0 ? 0 : roundToDecimals(remRaw, deficitDec, 'floor');
+          if (remQty <= 0) {
+            settleIfFlat(pair, st);
+            return cloneState(runtime).pairs[pair.pairKey]!;
+          }
+        }
+
+        const remRawAfterCancel = deficitLeg === 'hl' ? Math.abs(inv.netUnhedgedBase) : Math.abs(inv.netUnhedgedBase) / ratio;
+        const iocQty = roundToDecimals(remRawAfterCancel, deficitDec, 'floor');
+        if (iocQty <= 0) {
+          settleIfFlat(pair, st);
+          return cloneState(runtime).pairs[pair.pairKey]!;
+        }
+        if (st.iocAttempts >= cfg.maxIocAttempts) {
+          st.phase = 'attention';
+          st.attentionReason = `超时降级 IOC 配平尝试已耗尽（${st.iocAttempts}/${cfg.maxIocAttempts} 次），剩余敞口交人工核对`;
+          flush();
+          return cloneState(runtime).pairs[pair.pairKey]!;
+        }
+
+        // 配平单按 reduceOnly: true 走 L084 风控豁免核验（确保高潜在杠杆下仍放行配平）。
+        const riskCheck = evaluateDoubleMakerRiskCaps({
+          equityUsd: ctx.equityUsd,
+          symbol: pair.symbol,
+          proposedNotionalUsd: iocQty * (needSide === 'buy' ? deficitQuote.ask : deficitQuote.bid),
+          reduceOnly: true,
+          livePositions: ctx.externalLivePositions ?? [],
+          restingOpenOrders: [...(ctx.externalRestingOrders ?? []), ...collectAllEngineRestingOrders()],
+          config: cfg,
+        });
+        st.lastRiskBlock = riskCheck.allowed ? null : riskCheck;
+        if (!riskCheck.allowed) {
+          flush();
+          return cloneState(runtime).pairs[pair.pairKey]!;
+        }
+
+        const priceDec = deficitMarket.priceDecimals ?? 2;
+        const iocLimit = needSide === 'buy'
+          ? roundToDecimals(deficitQuote.ask * (1 + cfg.iocSlippageBps / 10_000), priceDec, 'ceil')
+          : Math.max(tickOf(deficitMarket), roundToDecimals(deficitQuote.bid * (1 - cfg.iocSlippageBps / 10_000), priceDec, 'floor'));
+
+        await placeBoundedIocHedge(pair, st, {
+          leg: deficitLeg,
+          side: needSide,
+          qty: iocQty,
+          limit: iocLimit,
+          reduceOnly: exchangeReduceOnly,
+        });
+
+        const afterIoc = computeConfirmedNetInventory(pair, st);
+        if (afterIoc.netUnhedgedBase === 0 && !st.orders.some(o => o.status === 'unknown')) {
+          settleIfFlat(pair, st);
+        } else if (st.iocAttempts >= cfg.maxIocAttempts && st.phase !== 'pending_reconcile') {
+          st.phase = 'attention';
+          st.attentionReason = `超时降级 IOC 配平尝试已耗尽（${st.iocAttempts}/${cfg.maxIocAttempts} 次），剩余敞口交人工核对`;
+          flush();
+        }
+        return cloneState(runtime).pairs[pair.pairKey]!;
+      }
+
+      // 3B. 未超时且未触止损：不吃 Taker，按净库存偏置内移对侧被动挂单保留价等待被动配平！
+      st.phase = 'passive_rebalance';
+      const skewBps = computeInventorySkewBps(unhedgedUsd, cfg.clipNotionalUsd, cfg);
+      st.lastSkewBps = skewBps;
+
+      const totalMakerFeeBps = hlMakerFee + ltMakerFee;
+      const targetGrossEdgeBps = cfg.minEdgeBps + totalMakerFeeBps;
+      const leadAnchorOnDeficit = inv.leadSideAvgPxInHl !== null
+        ? (deficitLeg === 'hl' ? inv.leadSideAvgPxInHl : inv.leadSideAvgPxInHl / ratio)
+        : 0.5 * (deficitQuote.bid + deficitQuote.ask);
+      // 无偏置时的目标配平价 vs 加上 +skewBps 向对手盘口内移后的保留价：
+      // 买单配平：内移 = 提高买价（更贴近卖一，成交率上升），严格钳位 <= bestAsk - tick 保持 Post-Only；
+      // 卖单配平：内移 = 降低卖价（更贴近买一，成交率上升），严格钳位 >= bestBid + tick 保持 Post-Only。
+      const unskewedReservation = needSide === 'buy'
+        ? leadAnchorOnDeficit * (1 - targetGrossEdgeBps / 10_000)
+        : leadAnchorOnDeficit * (1 + targetGrossEdgeBps / 10_000);
+      const skewedRawReservation = needSide === 'buy'
+        ? unskewedReservation * (1 + skewBps / 10_000)
+        : unskewedReservation * (1 - skewBps / 10_000);
+      const skewedPassivePrice = needSide === 'buy'
+        ? roundPassiveBuyPrice(skewedRawReservation, deficitQuote.ask, deficitMarket)
+        : roundPassiveSellPrice(skewedRawReservation, deficitQuote.bid, deficitMarket);
+
+      const existing = activeDeficitOrders[0] ?? null;
+      if (existing) {
+        const remExisting = Math.max(0, existing.qty - existing.filledQty);
+        const driftBps = (Math.abs(existing.limit - skewedPassivePrice) / Math.max(1e-9, existing.limit)) * 10_000;
+        const sideMismatch = existing.side !== needSide;
+        const qtyMismatch = Math.abs(remExisting - targetHedgeQty) > sizeStepOf(deficitMarket) + 1e-9;
+        if (!sideMismatch && !qtyMismatch && driftBps < cfg.requoteDriftBps) {
+          flush();
+          return cloneState(runtime).pairs[pair.pairKey]!;
+        }
+        const settled = await cancelAndVerifyRestingOrder(pair, st, existing);
+        if (settled === 'pending') return cloneState(runtime).pairs[pair.pairKey]!;
+        inv = computeConfirmedNetInventory(pair, st);
+        if (inv.netUnhedgedBase === 0) {
+          settleIfFlat(pair, st);
+          return cloneState(runtime).pairs[pair.pairKey]!;
+        }
+      }
+
+      const postCancelRaw = deficitLeg === 'hl' ? Math.abs(inv.netUnhedgedBase) : Math.abs(inv.netUnhedgedBase) / ratio;
+      const postCancelQty = roundToDecimals(postCancelRaw, deficitDec, 'floor');
+      if (postCancelQty <= 0) return cloneState(runtime).pairs[pair.pairKey]!;
+
+      const rebalanceRisk = evaluateDoubleMakerRiskCaps({
+        equityUsd: ctx.equityUsd,
+        symbol: pair.symbol,
+        proposedNotionalUsd: postCancelQty * skewedPassivePrice,
+        reduceOnly: true,
+        livePositions: ctx.externalLivePositions ?? [],
+        restingOpenOrders: [...(ctx.externalRestingOrders ?? []), ...collectAllEngineRestingOrders()],
+        config: cfg,
+      });
+      st.lastRiskBlock = rebalanceRisk.allowed ? null : rebalanceRisk;
+      if (!rebalanceRisk.allowed) {
+        flush();
+        return cloneState(runtime).pairs[pair.pairKey]!;
+      }
+
+      await placePassiveLegOrder(pair, st, {
+        leg: deficitLeg,
+        side: needSide,
+        qty: postCancelQty,
+        limit: skewedPassivePrice,
+        reduceOnly: exchangeReduceOnly,
+        purpose: 'passive_rebalance',
+      });
+      return cloneState(runtime).pairs[pair.pairKey]!;
+    }
+
+    // 4. 当前已平衡（netUnhedgedBase === 0）：若已有双边挂单在簿则继续等待。
+    st.unhedgedSinceAt = null;
+    st.lastSkewBps = 0;
+    st.iocAttempts = 0;
+    if (st.orders.some(o => isOrderActiveOrPending(o.status))) {
+      st.phase = 'quoting_dual';
+      flush();
+      return cloneState(runtime).pairs[pair.pairKey]!;
+    }
+    if (st.orders.length > 0) {
+      // 周期收尾：把已配平的本轮成交并入结算底数并清空委托，下一步再重新报价，避免同一步内连续开新仓。
+      settleIfFlat(pair, st);
+      return cloneState(runtime).pairs[pair.pairKey]!;
+    }
+
+    if (!hlQuote || !ltQuote || !(hlQuote.bid > 0 && hlQuote.ask >= hlQuote.bid) || !(ltQuote.bid > 0 && ltQuote.ask >= ltQuote.bid)) {
+      st.phase = 'idle';
+      flush();
+      return cloneState(runtime).pairs[pair.pairKey]!;
+    }
+
+    const isCloseOnly = Boolean(pair.closeOnly);
+    // 开仓要求双侧盘口严格在有效期内；closeOnly 平仓减险按 L084 豁免报价新鲜度拦截。
+    if (!isCloseOnly && (currentNow - hlQuote.at > cfg.maxQuoteAgeMs || currentNow - ltQuote.at > cfg.maxQuoteAgeMs)) {
+      st.phase = 'idle';
+      flush();
+      return cloneState(runtime).pairs[pair.pairKey]!;
+    }
+
+    const hlMid = 0.5 * (hlQuote.bid + hlQuote.ask);
+    const ltMidScaled = 0.5 * (ltQuote.bid + ltQuote.ask) * ratio;
+    const refMid = 0.5 * (hlMid + ltMidScaled);
+
+    let hlSide: 'buy' | 'sell';
+    let ltSide: 'buy' | 'sell';
+    let hlQty: number;
+    let ltQty: number;
+
+    if (isCloseOnly) {
+      const existingHl = pair.existingHlPositionSize ?? 0;
+      const existingLt = pair.existingLighterPositionSize ?? 0;
+      if (Math.abs(existingHl) <= 1e-9 || Math.abs(existingLt) <= 1e-9 || Math.sign(existingHl) === Math.sign(existingLt)) {
+        st.phase = 'idle';
+        flush();
+        return cloneState(runtime).pairs[pair.pairKey]!;
+      }
+      hlSide = existingHl > 0 ? 'sell' : 'buy';
+      ltSide = existingLt > 0 ? 'sell' : 'buy';
+      const maxBase = Math.min(Math.abs(existingHl), Math.abs(existingLt) * ratio, cfg.clipNotionalUsd / refMid);
+      const sized = floorCommonQty(maxBase, pair.hlMarket, pair.lighterMarket, ratio);
+      if (!sized) {
+        st.phase = 'idle';
+        flush();
+        return cloneState(runtime).pairs[pair.pairKey]!;
+      }
+      hlQty = sized.hlQty;
+      ltQty = sized.ltQty;
+    } else {
+      const basisBps = ((hlMid - ltMidScaled) / refMid) * 10_000 - eqBasis;
+      hlSide = basisBps >= 0 ? 'sell' : 'buy';
+      ltSide = hlSide === 'sell' ? 'buy' : 'sell';
+      const sized = floorCommonQty(cfg.clipNotionalUsd / refMid, pair.hlMarket, pair.lighterMarket, ratio);
+      if (!sized) {
+        st.phase = 'idle';
+        flush();
+        return cloneState(runtime).pairs[pair.pairKey]!;
+      }
+      hlQty = sized.hlQty;
+      ltQty = sized.ltQty;
+    }
+
+    const totalMakerFeeBps = hlMakerFee + ltMakerFee;
+    const halfOffsetBps = Math.max(0, 0.5 * (cfg.minEdgeBps + totalMakerFeeBps));
+    const hlPassivePx = hlSide === 'sell'
+      ? roundPassiveSellPrice(Math.max(hlQuote.ask, refMid * (1 + halfOffsetBps / 10_000)), hlQuote.bid, pair.hlMarket)
+      : roundPassiveBuyPrice(Math.min(hlQuote.bid, refMid * (1 - halfOffsetBps / 10_000)), hlQuote.ask, pair.hlMarket);
+    const ltRefMid = refMid / ratio;
+    const ltPassivePx = ltSide === 'sell'
+      ? roundPassiveSellPrice(Math.max(ltQuote.ask, ltRefMid * (1 + halfOffsetBps / 10_000)), ltQuote.bid, pair.lighterMarket)
+      : roundPassiveBuyPrice(Math.min(ltQuote.bid, ltRefMid * (1 - halfOffsetBps / 10_000)), ltQuote.ask, pair.lighterMarket);
+
+    const lockedGrossEdgeBps = hlSide === 'sell'
+      ? ((hlPassivePx - ltPassivePx * ratio) / refMid) * 10_000 - eqBasis
+      : ((ltPassivePx * ratio - hlPassivePx) / refMid) * 10_000 + eqBasis;
+    const lockedNetEdgeBps = lockedGrossEdgeBps - totalMakerFeeBps;
+    if (!isCloseOnly && lockedNetEdgeBps < cfg.minEdgeBps - 1e-6) {
+      st.phase = 'idle';
+      flush();
+      return cloneState(runtime).pairs[pair.pairKey]!;
+    }
+
+    // 5. 双腿合计拟新增挂单名义额一次过两道反马丁硬帽（单币 <= 2%..5% 净值、总潜在杠杆 <= 1.25x；closeOnly 豁免 L084）。
+    const proposedCombinedUsd = hlQty * hlPassivePx + ltQty * ltPassivePx;
+    const riskCheck = evaluateDoubleMakerRiskCaps({
+      equityUsd: ctx.equityUsd,
+      symbol: pair.symbol,
+      proposedNotionalUsd: proposedCombinedUsd,
+      reduceOnly: isCloseOnly,
+      livePositions: ctx.externalLivePositions ?? [],
+      restingOpenOrders: [...(ctx.externalRestingOrders ?? []), ...collectAllEngineRestingOrders()],
+      config: cfg,
+    });
+    if (!riskCheck.allowed) {
+      st.lastRiskBlock = riskCheck;
+      st.phase = 'idle';
+      flush();
+      return cloneState(runtime).pairs[pair.pairKey]!;
+    }
+    st.lastRiskBlock = null;
+
+    const purpose: DoubleMakerOrderIntent['purpose'] = isCloseOnly ? 'dual_close' : 'dual_open';
+    st.phase = 'quoting_dual';
+    const hlPlaced = await placePassiveLegOrder(pair, st, {
+      leg: 'hl',
+      side: hlSide,
+      qty: hlQty,
+      limit: hlPassivePx,
+      reduceOnly: isCloseOnly,
+      purpose,
+    });
+    // 若首腿挂单后进入 unknown 待核或 attention，立即暂停发第二腿避免双边状态失步。
+    if (!hlPlaced || (st.phase as DoubleMakerPhase) === 'pending_reconcile' || (st.phase as DoubleMakerPhase) === 'attention') {
+      return cloneState(runtime).pairs[pair.pairKey]!;
+    }
+    if (hlPlaced.status === 'not_sent' || hlPlaced.status === 'rejected') {
+      st.phase = 'idle';
+      flush();
+      return cloneState(runtime).pairs[pair.pairKey]!;
+    }
+
+    await placePassiveLegOrder(pair, st, {
+      leg: 'lighter',
+      side: ltSide,
+      qty: ltQty,
+      limit: ltPassivePx,
+      reduceOnly: isCloseOnly,
+      purpose,
+    });
+
+    const postDualInv = computeConfirmedNetInventory(pair, st);
+    if (postDualInv.netUnhedgedBase !== 0 && (st.phase as DoubleMakerPhase) === 'quoting_dual') {
+      st.unhedgedSinceAt ??= currentNow;
+      st.phase = 'passive_rebalance';
+      flush();
+    } else if (postDualInv.netUnhedgedBase === 0 && !st.orders.some(o => isOrderActiveOrPending(o.status))) {
+      settleIfFlat(pair, st);
+    }
+
+    return cloneState(runtime).pairs[pair.pairKey]!;
+  }
+
+  return {
+    config: () => ({ ...cfg }),
+    updateConfig: patch => {
+      cfg = parseDoubleMakerConfig({ ...cfg, ...patch });
+      return { ...cfg };
+    },
+    state: () => cloneState(runtime),
+    pairState: pairKey => {
+      const s = runtime.pairs[pairKey];
+      return s ? cloneState(runtime).pairs[pairKey]! : null;
+    },
+    acknowledgeAttention: pairKey => {
+      const st = runtime.pairs[pairKey];
+      if (!st || st.phase !== 'attention') return;
+      st.attentionReason = null;
+      st.reduceLocalRejects = 0;
+      st.iocAttempts = 0;
+      const hasUnknown = st.orders.some(o => o.status === 'unknown' || o.status === 'sending');
+      st.phase = hasUnknown ? 'pending_reconcile' : 'idle';
+      flush();
+    },
+    stepPair,
+  };
+}

@@ -11,16 +11,32 @@ export const DEX_KEYS_VERSION = 1;
 const KEYS_TEXT_LIMIT = 8192;
 
 export type KeyVenue = 'lighter' | 'rh' | 'entropy' | 'xyz' | 'entropy_scalp';
+export type ExtendedKeyVenue = KeyVenue | 'hl';
 export const KEY_VENUES: readonly KeyVenue[] = ['lighter', 'rh', 'entropy', 'xyz', 'entropy_scalp'];
-/** Lighter 主网与 RH 是两套账户，编号互不通用；Entropy、XYZ 与 Entropy 剥头皮各自对应 Hyperliquid 主账户（或子账户）地址。 */
-export interface DexAccounts { lighter?: { accountIndex: number }; rh?: { accountIndex: number }; entropy?: { address: string }; xyz?: { address: string }; entropy_scalp?: { address: string } }
+/** 同 L1 钱包下 standard 免费零费率档位最多支持 4 个子账户分片（4 × 40 = 160 tx/min）。 */
+export const LIGHTER_MAX_STANDARD_SHARDS = 4;
+/** 主账户从 0 往上编号，子账户从 2^48−2 往下。 */
+export const LIGHTER_ACCOUNT_MAX = 2 ** 48 - 2;
+export interface LighterAccountConfig {
+  accountIndex: number;
+  /** 可选 1..4 个同 L1 子账户分片（去重后保持顺序，首项与 accountIndex 对齐）。 */
+  accountIndices?: readonly number[];
+}
+/** Lighter 主网与 RH 是两套账户，编号互不通用；Entropy、XYZ、Entropy 剥头皮与可选 HL 主盘各自对应 Hyperliquid 主账户（或子账户）地址。 */
+export interface DexAccounts {
+  lighter?: LighterAccountConfig;
+  rh?: LighterAccountConfig;
+  entropy?: { address: string };
+  xyz?: { address: string };
+  entropy_scalp?: { address: string };
+  /** 可选 Hyperliquid 主盘地址（供策略 3 主盘实盘只读核对，向后兼容）。 */
+  hl?: { address: string };
+}
 /** 引擎每次要用账户时取一次：`problem` 不为空时不得使用 `accounts`。 */
 export interface DexAccountsState { accounts: DexAccounts; problem: string | null }
 export type DexAccountsSource = () => DexAccountsState;
 
 const isRecord = (value: unknown): value is Record<string, unknown> => value !== null && typeof value === 'object' && !Array.isArray(value);
-/** 主账户从 0 往上编号，子账户从 2^48−2 往下。 */
-const LIGHTER_ACCOUNT_MAX = 2 ** 48 - 2;
 
 function onlyKeys(value: Record<string, unknown>, allowed: string[], where: string): void {
   for (const key of Object.keys(value)) if (!allowed.includes(key)) throw new Error(`${where} 有不认识的字段 ${key.slice(0, 40)}`);
@@ -33,6 +49,47 @@ export function parseLighterAccount(text: string, name: string): { accountIndex:
   return { accountIndex };
 }
 
+/**
+ * 归一化 Lighter 1..4 个子账户分片列表：去重、校验每个分片为合法非负安全整数且 <= 2^48 - 2，
+ * 去重后总分片数须在 1..4 之间。requirePositive 为 true 时额外要求每个分片 > 0（签名器约束）。
+ */
+export function normalizeLighterAccountIndices(
+  rawIndices: unknown,
+  name: string,
+  options?: { primaryAccountIndex?: number; requirePositive?: boolean; allowNumericString?: boolean },
+): readonly number[] {
+  if (!Array.isArray(rawIndices) || rawIndices.length === 0) {
+    throw new Error(`${name} 账户分片列表须为包含 1 到 ${LIGHTER_MAX_STANDARD_SHARDS} 个账户编号的数组`);
+  }
+  if (rawIndices.length > 32) {
+    throw new Error(`${name} 账户分片数量不能超过 ${LIGHTER_MAX_STANDARD_SHARDS} 个`);
+  }
+  const deduped: number[] = [];
+  const pushValid = (raw: unknown) => {
+    let idx: number;
+    if (options?.allowNumericString && typeof raw === 'string') {
+      idx = parseLighterAccount(raw.trim(), name).accountIndex;
+    } else {
+      if (typeof raw !== 'number' || !Number.isSafeInteger(raw)) throw new Error(`${name} 账户编号须为非负整数`);
+      idx = parseLighterAccount(String(raw), name).accountIndex;
+    }
+    if (options?.requirePositive && idx === 0) throw new Error(`${name} 账户编号须大于 0`);
+    if (!deduped.includes(idx)) deduped.push(idx);
+  };
+  if (options?.primaryAccountIndex !== undefined) pushValid(options.primaryAccountIndex);
+  for (const item of rawIndices) pushValid(item);
+  if (deduped.length < 1 || deduped.length > LIGHTER_MAX_STANDARD_SHARDS) {
+    throw new Error(`${name} 去重后账户分片数须为 1 到 ${LIGHTER_MAX_STANDARD_SHARDS} 个`);
+  }
+  return deduped;
+}
+
+/** 提取 Lighter 生效的子账户分片数组（1..4 个）：未配置 accountIndices 时返回单元素 [accountIndex]。 */
+export function lighterAccountIndicesOf(account: LighterAccountConfig): readonly number[] {
+  if (account.accountIndices && account.accountIndices.length > 0) return account.accountIndices;
+  return [account.accountIndex];
+}
+
 export function parseEntropyAccount(text: string, name = 'Entropy'): { address: string } {
   if (!/^0x[0-9a-fA-F]{40}$/.test(text)) throw new Error(`${name} 账户地址须为 0x 开头的 40 位十六进制`);
   return { address: text.toLowerCase() };
@@ -41,7 +98,7 @@ export function parseEntropyAccount(text: string, name = 'Entropy'): { address: 
 /** 严格解析：不认识的字段、版本一律拒绝，不猜。 */
 export function parseDexAccounts(value: unknown): DexAccounts {
   if (!isRecord(value)) throw new Error('场所账户须为对象');
-  onlyKeys(value, ['version', ...KEY_VENUES], '场所账户');
+  onlyKeys(value, ['version', ...KEY_VENUES, 'hl'], '场所账户');
   if (value.version !== DEX_KEYS_VERSION) throw new Error('场所账户的版本不认识');
   const accounts: DexAccounts = {};
   for (const venue of ['lighter', 'rh'] as const) {
@@ -49,9 +106,21 @@ export function parseDexAccounts(value: unknown): DexAccounts {
     if (item === undefined) continue;
     const name = venue === 'rh' ? 'Lighter RH' : 'Lighter';
     if (!isRecord(item)) throw new Error(`${name} 账户须为对象`);
-    onlyKeys(item, ['accountIndex'], `${name} 账户`);
-    if (typeof item.accountIndex !== 'number' || !Number.isSafeInteger(item.accountIndex)) throw new Error(`${name} 账户编号须为非负整数`);
-    accounts[venue] = parseLighterAccount(String(item.accountIndex), name);
+    onlyKeys(item, ['accountIndex', 'accountIndices'], `${name} 账户`);
+    const hasPrimary = item.accountIndex !== undefined;
+    const hasShards = item.accountIndices !== undefined;
+    if (!hasPrimary && !hasShards) throw new Error(`${name} 账户编号须为非负整数`);
+    let primary: number | undefined;
+    if (hasPrimary) {
+      if (typeof item.accountIndex !== 'number' || !Number.isSafeInteger(item.accountIndex)) throw new Error(`${name} 账户编号须为非负整数`);
+      primary = parseLighterAccount(String(item.accountIndex), name).accountIndex;
+    }
+    if (hasShards) {
+      const indices = normalizeLighterAccountIndices(item.accountIndices, name, primary !== undefined ? { primaryAccountIndex: primary } : undefined);
+      accounts[venue] = { accountIndex: indices[0]!, accountIndices: indices };
+    } else {
+      accounts[venue] = { accountIndex: primary! };
+    }
   }
   for (const venue of ['entropy', 'xyz', 'entropy_scalp'] as const) {
     const item = value[venue];
@@ -61,6 +130,12 @@ export function parseDexAccounts(value: unknown): DexAccounts {
     onlyKeys(item, ['address'], `${name} 账户`);
     if (typeof item.address !== 'string') throw new Error(`${name} 账户地址须为字符串`);
     accounts[venue] = parseEntropyAccount(item.address, name);
+  }
+  if (value.hl !== undefined) {
+    if (!isRecord(value.hl)) throw new Error('HL 主盘 账户须为对象');
+    onlyKeys(value.hl, ['address'], 'HL 主盘 账户');
+    if (typeof value.hl.address !== 'string') throw new Error('HL 主盘 账户地址须为字符串');
+    accounts.hl = parseEntropyAccount(value.hl.address, 'HL 主盘');
   }
   return accounts;
 }

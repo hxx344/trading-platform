@@ -6,12 +6,120 @@ import { LoaderCircle, RefreshCw } from 'lucide-react';
 import { api } from '../api.ts';
 import { Callout, StatePanel, TableEmpty } from '../StateViews.tsx';
 import { useLiveResource } from '../use-live-resource.ts';
+import type { LighterAccountTierStatus, LighterTierAlert } from '../../../src/varlighter/lighter-tier.ts';
 import type { AccountsRefreshResult, AccountsView, VenueAccountView } from '../../../src/varlighter/views.ts';
 import { AccountLineChart, Badge, Metric, stampText, useWrite } from './parts.tsx';
 import {
   ACCOUNTS_VIEW_PATH, VARLIGHTER_BASE, accountHealthBadge, age, duplicateAccountNote, equityChartPoints, formatCurrencyAmount, parseAccountsView, signedCurrencyAmount, summaryCoverage, tone, usd,
   varLighterHref, venueEquityEmpty, venuePnlChart, type AccountChartKind,
 } from './varlighter-form.ts';
+
+export type LighterAwareVenueAccountView = VenueAccountView & {
+  lighterTier?: LighterAccountTierStatus | null;
+  lighterShardCount?: number | null;
+};
+
+export interface LighterTierCardModel {
+  badgeTone: 'ok' | 'warn' | 'bad' | 'info';
+  badgeLabel: string;
+  feeLatencyText: string;
+  throughputText: string;
+  leaseStatusText: string;
+  litBufferText: string;
+  litBufferDanger: 'bad' | 'warn' | null;
+  callouts: { tone: 'error' | 'warning' | 'info'; text: string }[];
+  betaNote: string;
+}
+
+export function buildLighterTierCardModel(venue: LighterAwareVenueAccountView): LighterTierCardModel | null {
+  if (venue.venue !== 'lighter' && venue.venue !== 'rh') return null;
+  const tier = venue.lighterTier ?? null;
+  if (!tier) {
+    const spotLitAsset = venue.assets.find(a => a.symbol.trim().toUpperCase() === 'LIT');
+    const spotLitAvail = spotLitAsset ? Math.max(0, spotLitAsset.balance - spotLitAsset.locked) : null;
+    if (spotLitAvail === null && (venue.lighterShardCount ?? 1) <= 1) return null;
+    const shards = Math.max(1, venue.lighterShardCount ?? 1);
+    return {
+      badgeTone: 'info',
+      badgeLabel: shards > 1 ? `standard · ${shards} 分片` : 'standard 默认轨',
+      feeLatencyText: '0.00 / 0.00 bps · 300ms 减速带',
+      throughputText: `${shards} × 40 = ${shards * 40} tx/min`,
+      leaseStatusText: '待同步档位详情',
+      litBufferText: spotLitAvail !== null ? `${formatCurrencyAmount(spotLitAvail, 'LIT', 2)}` : '—',
+      litBufferDanger: null,
+      callouts: [],
+      betaNote: '提示：通过 litLease 零质押租借高频档位可免除 LIT 跌价 Beta 风险；若自行质押 LIT 则须配 1:1 永续空单对冲。',
+    };
+  }
+
+  const unlockLabel = tier.unlockSource === 'lit_lease'
+    ? 'litLease 租借'
+    : tier.unlockSource === 'self_staked'
+      ? '自质押解锁'
+      : tier.track === 'standard'
+        ? '零费率轨'
+        : '高频轨';
+  const badgeTone: 'ok' | 'warn' | 'bad' | 'info' = tier.lease.bufferCritical
+    ? 'bad'
+    : (tier.lease.bufferLow || tier.lease.expiringSoon || (tier.stakedLit > 0 && tier.unhedgedStakedLit > 1e-6))
+      ? 'warn'
+      : tier.track === 'advanced'
+        ? 'ok'
+        : 'info';
+  const badgeLabel = `${tier.tierName} · ${unlockLabel} · ${tier.takerLatencyMs}ms`;
+  const feeLatencyText = `${tier.makerFeeBps.toFixed(2)} / ${tier.takerFeeBps.toFixed(2)} bps · ${tier.takerLatencyMs}ms`;
+  const throughputText = tier.shardCount > 1
+    ? `${tier.shardCount} 分片 × ${tier.sendTxRateLimit} = ${tier.effectiveShardedTxPerMin} tx/min`
+    : `${tier.sendTxRateLimit.toLocaleString('en-US')} tx/min（上限 ${tier.maxSubAccounts} 子号）`;
+
+  let leaseStatusText: string;
+  if (tier.lease.active) {
+    const ratePart = tier.lease.annualRatePct !== null ? `年化 ${tier.lease.annualRatePct}%` : '租借生效';
+    const expiryPart = tier.lease.expiresAt !== null ? ` · 到期 ${stampText(tier.lease.expiresAt)}` : '';
+    leaseStatusText = `litLease 生效 · ${ratePart}${expiryPart}`;
+  } else if (tier.unlockSource === 'self_staked') {
+    leaseStatusText = `自质押 ${formatCurrencyAmount(tier.stakedLit, 'LIT', 0)}`;
+  } else if (tier.lease.expired) {
+    leaseStatusText = 'litLease 已到期（已退回基础轨）';
+  } else {
+    leaseStatusText = '未启用 litLease（standard 300ms 轨）';
+  }
+
+  const daysSuffix = tier.lease.active && tier.lease.estimatedBufferDays !== null
+    ? `（约 ${tier.lease.estimatedBufferDays.toFixed(1)} 天）`
+    : '';
+  const litBufferText = `${formatCurrencyAmount(tier.lease.spotLitAvailable, 'LIT', 2)}${daysSuffix}`;
+  const litBufferDanger: 'bad' | 'warn' | null = tier.lease.bufferCritical ? 'bad' : tier.lease.bufferLow ? 'warn' : null;
+
+  const mapTone = (alert: LighterTierAlert): 'error' | 'warning' | 'info' | null => {
+    if (alert.tone === 'bad') return 'error';
+    if (alert.tone === 'warn') return 'warning';
+    return null;
+  };
+  const callouts: { tone: 'error' | 'warning' | 'info'; text: string }[] = [];
+  for (const alert of tier.alerts) {
+    const mapped = mapTone(alert);
+    if (mapped) callouts.push({ tone: mapped, text: alert.message });
+  }
+
+  const betaNote = tier.unlockSource === 'lit_lease' && tier.zeroStakeBetaFree
+    ? '零质押 litLease 已免除持有大额 LIT 份额的跌价 staking_pnl Beta 风险；仅需维持现货 LIT 付息缓冲（对比自质押须配 1:1 永续空单对冲）。'
+    : tier.stakedLit > 0
+      ? '自质押 LIT 提示：质押份额承受代币市值波动（staking_pnl），须在 Hyperliquid 或 Lighter 保持 1:1 永续空单对冲，或改用零质押 litLease。'
+      : '档位说明：standard 享 0/0 bps 费率但有 300ms 吃单减速带（同 L1 开满 4 子号可扩容至 160 tx/min）；双 Maker 高频可经 litLease 零质押解锁 140ms / 0.28 bps 顶档。';
+
+  return {
+    badgeTone,
+    badgeLabel,
+    feeLatencyText,
+    throughputText,
+    leaseStatusText,
+    litBufferText,
+    litBufferDanger,
+    callouts,
+    betaNote,
+  };
+}
 
 const REFRESH_MS = 15_000;
 const READ_TIMEOUT_MS = 15_000;
@@ -103,7 +211,7 @@ export function VarLighterAccounts({ onExpired }: { onExpired: () => void }) {
   </>;
 }
 
-function VenueCard({ venue, now, windowDays }: { venue: VenueAccountView; now: number; windowDays: number }) {
+function VenueCard({ venue, now, windowDays }: { venue: LighterAwareVenueAccountView; now: number; windowDays: number }) {
   const [kind, setKind] = useState<AccountChartKind>('equity');
   const health = accountHealthBadge(venue);
   const currency = venue.collateralAsset;
@@ -111,10 +219,12 @@ function VenueCard({ venue, now, windowDays }: { venue: VenueAccountView; now: n
   const pnl = venuePnlChart(venue);
   const realized = venue.summary.realizedPnlUsd;
   const duplicate = duplicateAccountNote(venue);
+  const lighterTierModel = buildLighterTierCardModel(venue);
   return <section className="panel vl-acc-card" aria-label={`${venue.name} 账户`}>
     <div className="panel-heading">
       <h2>{venue.name} <Badge>{currency}</Badge></h2>
       <span>
+        {lighterTierModel ? <Badge tone={lighterTierModel.badgeTone}>{lighterTierModel.badgeLabel}</Badge> : null}
         {venue.sharedMarginWith ? <Badge tone="info">共用保证金 · 已去重</Badge> : null}
         <Badge tone={health.tone}>{health.label}</Badge>
       </span>
@@ -126,7 +236,17 @@ function VenueCard({ venue, now, windowDays }: { venue: VenueAccountView; now: n
       <div><dt>近 {windowDays} 天已实现</dt><dd className={tone(realized) ? `vl-${tone(realized)}` : undefined}>{signedCurrencyAmount(realized, currency)}</dd></div>
       <div><dt>已用保证金 · 持仓</dt><dd>{formatCurrencyAmount(venue.marginUsed, currency)} · {venue.positionsCount} 个</dd></div>
       <div><dt>更新</dt><dd title={venue.at ? new Date(venue.at).toLocaleString() : undefined}>余额 {age(venue.at, now)} · 盈亏 {age(venue.historyAt, now)}</dd></div>
+      {lighterTierModel ? <>
+        <div><dt>费率（M/T）· 吃单延迟</dt><dd>{lighterTierModel.feeLatencyText}</dd></div>
+        <div><dt>发单限频 · 子号分片</dt><dd>{lighterTierModel.throughputText}</dd></div>
+        <div><dt>litLease / 质押状态</dt><dd>{lighterTierModel.leaseStatusText}</dd></div>
+        <div><dt>现货 LIT 租金缓冲</dt><dd className={lighterTierModel.litBufferDanger === 'bad' ? 'vl-down' : undefined}>{lighterTierModel.litBufferText}</dd></div>
+      </> : null}
     </dl>
+    {lighterTierModel?.callouts.map((item, idx) => (
+      <div key={idx} className="vl-actions"><Callout tone={item.tone}>{item.text}</Callout></div>
+    ))}
+    {lighterTierModel ? <p className="vl-note">{lighterTierModel.betaNote}</p> : null}
     {venue.error ? <p className="vl-note err">{venue.error}</p> : null}
     {duplicate ? <p className="vl-note">{duplicate}</p> : null}
     <div className="panel-heading">

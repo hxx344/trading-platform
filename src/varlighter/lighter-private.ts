@@ -39,6 +39,27 @@ export interface PrivateOrderEvent {
   confirmAt: number;
 }
 
+/** 私有流实时委托快照（覆盖 open/in-progress 挂单态与终态，供 Post-Only 挂单确认与撤单路由提取 orderIndex）。 */
+export interface LighterLiveOrderEvent {
+  clientId: number;
+  orderIndex: number | null;
+  marketId: number | null;
+  ownerAccountIndex: number | null;
+  isAsk: boolean | null;
+  status: string;
+  working: boolean;
+  terminalCanceled: boolean;
+  filledQty: number;
+  origQty: number | null;
+  avgPrice: number | null;
+  confirmAt: number;
+}
+
+export interface LighterLiveOrderWaiter {
+  cancel(): void;
+  wait(waitMs: number, signalFor: () => AbortSignal): Promise<LighterLiveOrderEvent | null>;
+}
+
 export interface LighterOrderWaiter {
   cancel(): void;
   wait(waitMs: number, signalFor: () => AbortSignal): Promise<PrivateOrderEvent | null>;
@@ -83,6 +104,13 @@ interface PendingWait {
   settled: boolean;
 }
 
+interface PendingLiveWait {
+  clientId: number;
+  event: LighterLiveOrderEvent | null;
+  wake: (() => void) | null;
+  settled: boolean;
+}
+
 interface PendingTx {
   resolve: (result: LighterWsSendResult) => void;
 }
@@ -103,7 +131,9 @@ export class LighterPrivateStream {
   private authPromise: Promise<string> | null = null;
   private txSeq = 0;
   private readonly recent = new Map<number, PrivateOrderEvent>();
+  private readonly liveRecent = new Map<number, LighterLiveOrderEvent>();
   private readonly waiters = new Map<number, PendingWait>();
+  private readonly liveWaiters = new Map<number, PendingLiveWait>();
   private readonly pendingTxs = new Map<string, PendingTx>();
   private state: Omit<LighterPrivateStatus, 'venue'> = {
     connected: false,
@@ -177,6 +207,10 @@ export class LighterPrivateStream {
 
   getRecent(clientId: number): PrivateOrderEvent | null {
     return this.recent.get(clientId) ?? null;
+  }
+
+  getLiveOrder(clientId: number): LighterLiveOrderEvent | null {
+    return this.liveRecent.get(clientId) ?? null;
   }
 
   start(): void {
@@ -280,6 +314,68 @@ export class LighterPrivateStream {
           timer = setTimeout(finish, waitMs);
           timer.unref?.();
           // 注册瞬间可能已被回调唤醒，立即再核对一遍。
+          if (entry.event || entry.settled || !this.isSubscribed() || signal.aborted) finish();
+        });
+        hit = entry.event ?? null;
+      } finally {
+        cancel();
+      }
+      if (hit) {
+        this.state.wsHits++;
+        return hit;
+      }
+      return null;
+    };
+
+    return { cancel, wait };
+  }
+
+  /** 发单前登记实时状态 waiter（可捕获 open 挂入簿、canceled-post-only 或 filled 任一更新）。 */
+  prepareLiveWait(clientId: number): LighterLiveOrderWaiter {
+    const entry: PendingLiveWait = { clientId, event: null, wake: null, settled: false };
+    this.liveWaiters.set(clientId, entry);
+
+    const cancel = () => {
+      entry.settled = true;
+      if (this.liveWaiters.get(clientId) === entry) this.liveWaiters.delete(clientId);
+      const wake = entry.wake;
+      entry.wake = null;
+      wake?.();
+    };
+
+    const wait = async (waitMs: number, signalFor: () => AbortSignal): Promise<LighterLiveOrderEvent | null> => {
+      const early = entry.event;
+      if (early) {
+        cancel();
+        this.state.wsHits++;
+        return early;
+      }
+      if (!this.isSubscribed() || waitMs <= 0 || this.closed) {
+        cancel();
+        return null;
+      }
+      let hit: LighterLiveOrderEvent | null = null;
+      try {
+        const signal = signalFor();
+        if (signal.aborted) return null;
+        await new Promise<void>(resolve => {
+          let done = false;
+          let timer: ReturnType<typeof setTimeout> | null = null;
+          const finish = () => {
+            if (done) return;
+            done = true;
+            if (timer) {
+              clearTimeout(timer);
+              timer = null;
+            }
+            signal.removeEventListener('abort', finish);
+            entry.wake = null;
+            resolve();
+          };
+          entry.wake = finish;
+          signal.addEventListener('abort', finish, { once: true });
+          timer = setTimeout(finish, waitMs);
+          timer.unref?.();
           if (entry.event || entry.settled || !this.isSubscribed() || signal.aborted) finish();
         });
         hit = entry.event ?? null;
@@ -416,6 +512,13 @@ export class LighterPrivateStream {
       wake?.();
     }
     this.waiters.clear();
+    for (const waiter of [...this.liveWaiters.values()]) {
+      waiter.settled = true;
+      const wake = waiter.wake;
+      waiter.wake = null;
+      wake?.();
+    }
+    this.liveWaiters.clear();
   }
 
   private send(payload: unknown): void {
@@ -568,6 +671,7 @@ export class LighterPrivateStream {
       for (const [clientId, count] of counts) {
         if (count <= 1) continue;
         this.recent.delete(clientId);
+        this.liveRecent.delete(clientId);
         const waiter = this.waiters.get(clientId);
         if (waiter) {
           waiter.event = null;
@@ -577,11 +681,20 @@ export class LighterPrivateStream {
           waiter.wake = null;
           wake?.();
         }
+        const liveWaiter = this.liveWaiters.get(clientId);
+        if (liveWaiter) {
+          liveWaiter.event = null;
+          liveWaiter.settled = true;
+          this.liveWaiters.delete(clientId);
+          const wake = liveWaiter.wake;
+          liveWaiter.wake = null;
+          wake?.();
+        }
       }
       for (const [key, group] of groups) {
         if (!Array.isArray(group)) continue;
         for (const row of group) {
-          if (!isRecord(row) || !lighterFinal(row.status)) continue;
+          if (!isRecord(row) || typeof row.status !== 'string' || !row.status.trim()) continue;
           const clientId = numberOf(row.client_order_index);
           if (clientId === null || !Number.isSafeInteger(clientId) || clientId <= 0) continue;
           if ((counts.get(clientId) ?? 0) > 1) continue;
@@ -594,6 +707,36 @@ export class LighterPrivateStream {
           const filled = numberOf(row.filled_base_amount);
           const quote = numberOf(row.filled_quote_amount);
           if (filled === null || filled < 0) continue;
+          const avgPrice = filled > 0 && quote !== null && quote > 0 ? quote / filled : null;
+          const rawOrderIndex = numberOf(row.order_index ?? row.order_id);
+          const orderIndex = rawOrderIndex !== null && Number.isSafeInteger(rawOrderIndex) && rawOrderIndex >= 0 ? rawOrderIndex : null;
+          const isTerminal = lighterFinal(row.status) || row.status === 'rejected';
+          const terminalCanceled = row.status.startsWith('canceled');
+          const liveEvent: LighterLiveOrderEvent = {
+            clientId,
+            orderIndex,
+            marketId: rowMarket ?? groupMarket,
+            ownerAccountIndex,
+            isAsk,
+            status: row.status,
+            working: !isTerminal,
+            terminalCanceled,
+            filledQty: filled,
+            origQty: initialBaseAmount,
+            avgPrice,
+            confirmAt: time,
+          };
+          this.recordLiveRecent(liveEvent);
+          const liveWaiter = this.liveWaiters.get(clientId);
+          if (liveWaiter) {
+            liveWaiter.event = liveEvent;
+            liveWaiter.settled = true;
+            this.liveWaiters.delete(clientId);
+            const wake = liveWaiter.wake;
+            liveWaiter.wake = null;
+            wake?.();
+          }
+          if (!lighterFinal(row.status)) continue;
           const event: PrivateOrderEvent = {
             clientId,
             marketId: rowMarket ?? groupMarket,
@@ -604,7 +747,7 @@ export class LighterPrivateStream {
             outcome: {
               kind: 'done',
               filledQty: filled,
-              avgPrice: filled > 0 && quote !== null && quote > 0 ? quote / filled : null,
+              avgPrice,
               note: row.status === 'filled' ? '已成交' : `交易所撤销：${scrub(row.status)}`,
               confirmAt: time,
               confirmSource: 'ws',
@@ -632,6 +775,16 @@ export class LighterPrivateStream {
       const oldest = this.recent.keys().next().value;
       if (oldest === undefined) break;
       this.recent.delete(oldest);
+    }
+  }
+
+  private recordLiveRecent(event: LighterLiveOrderEvent): void {
+    if (this.liveRecent.has(event.clientId)) this.liveRecent.delete(event.clientId);
+    this.liveRecent.set(event.clientId, event);
+    while (this.liveRecent.size > RECENT_MAX) {
+      const oldest = this.liveRecent.keys().next().value;
+      if (oldest === undefined) break;
+      this.liveRecent.delete(oldest);
     }
   }
 
@@ -668,8 +821,11 @@ export class LighterPrivateStream {
     this.pendingTxs.clear();
     for (const waiter of this.waiters.values()) {
       const wake = waiter.wake;
-      waiter.wake = null;
-      wake?.();
+      wake && (waiter.wake = null, wake());
+    }
+    for (const waiter of this.liveWaiters.values()) {
+      const wake = waiter.wake;
+      wake && (waiter.wake = null, wake());
     }
     if (!this.closed) this.scheduleReconnect();
   }
@@ -689,4 +845,98 @@ export class LighterPrivateStream {
     }, delay);
     this.retryTimer.unref?.();
   }
+}
+
+export interface LighterPrivatePoolStatus extends LighterPrivateStatus {
+  shardCount: number;
+  subscribedShards: number;
+}
+
+export interface LighterPrivatePoolOptions {
+  venue: LighterPrivateVenue;
+  accountIndices: readonly number[];
+  connect: Connect;
+  signerForAccount: (accountIndex: number) => () => Promise<LighterSigner>;
+  now?: () => number;
+  monoNow?: () => number;
+  url?: string;
+  log?: (line: string) => void;
+}
+
+/**
+ * 同 L1 多子账户（1..4 standard 分片或 advanced 多子号）私有订单流池：
+ * 每个 accountIndex 维护独立鉴权 WS 订阅，严格隔离 owner_account_index，聚合状态脱敏不暴露账户编号（L207）。
+ */
+export class LighterPrivateStreamPool {
+  private readonly venueId: LighterPrivateVenue;
+  private readonly indices: readonly number[];
+  private readonly streams = new Map<number, LighterPrivateStream>();
+
+  constructor(options: LighterPrivatePoolOptions) {
+    this.venueId = options.venue;
+    const unique: number[] = [];
+    for (const idx of options.accountIndices) {
+      if (!Number.isSafeInteger(idx) || idx <= 0) throw new Error('Lighter 私有流分片账户编号无效');
+      if (!unique.includes(idx)) unique.push(idx);
+    }
+    if (unique.length === 0) throw new Error('Lighter 私有流分片列表不能为空');
+    this.indices = unique;
+    for (const accountIndex of unique) {
+      this.streams.set(accountIndex, new LighterPrivateStream({
+        venue: options.venue,
+        accountIndex,
+        connect: options.connect,
+        signer: options.signerForAccount(accountIndex),
+        ...(options.now ? { now: options.now } : {}),
+        ...(options.monoNow ? { monoNow: options.monoNow } : {}),
+        ...(options.url ? { url: options.url } : {}),
+        ...(options.log ? { log: options.log } : {}),
+      }));
+    }
+  }
+
+  get accountIndices(): readonly number[] {
+    return this.indices;
+  }
+
+  streamFor(accountIndex: number): LighterPrivateStream | null {
+    return this.streams.get(accountIndex) ?? null;
+  }
+
+  start(): void {
+    for (const stream of this.streams.values()) stream.start();
+  }
+
+  close(): void {
+    for (const stream of this.streams.values()) stream.close();
+  }
+
+  status(): LighterPrivatePoolStatus {
+    const all = [...this.streams.values()].map(stream => stream.status());
+    const subscribedShards = all.filter(item => item.subscribed).length;
+    const connectedAt = all.reduce<number | null>((acc, item) => (item.connectedAt !== null && (acc === null || item.connectedAt < acc) ? item.connectedAt : acc), null);
+    const lastMessageAt = all.reduce<number | null>((acc, item) => (item.lastMessageAt !== null && (acc === null || item.lastMessageAt > acc) ? item.lastMessageAt : acc), null);
+    const wsSendDisabledUntil = all.reduce<number | null>((acc, item) => (item.wsSendDisabledUntil != null && (acc === null || item.wsSendDisabledUntil > acc) ? item.wsSendDisabledUntil : acc), null);
+    const lastError = all.find(item => item.lastError !== null)?.lastError ?? null;
+    return {
+      venue: this.venueId,
+      shardCount: this.indices.length,
+      subscribedShards,
+      connected: all.length > 0 && all.every(item => item.connected),
+      subscribed: all.length > 0 && subscribedShards === all.length,
+      connectedAt,
+      lastMessageAt,
+      reconnects: all.reduce((sum, item) => sum + item.reconnects, 0),
+      wsHits: all.reduce((sum, item) => sum + item.wsHits, 0),
+      restFallbacks: all.reduce((sum, item) => sum + item.restFallbacks, 0),
+      wsSendHits: all.reduce((sum, item) => sum + (item.wsSendHits ?? 0), 0),
+      wsSendFallbacks: all.reduce((sum, item) => sum + (item.wsSendFallbacks ?? 0), 0),
+      wsSendDisabledUntil,
+      lastError,
+    };
+  }
+}
+
+export function createLighterPrivateShardPool(options: LighterPrivatePoolOptions): LighterPrivateStreamPool {
+  return new LighterPrivateStreamPool(options);
 }

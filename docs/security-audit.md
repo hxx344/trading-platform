@@ -1,5 +1,28 @@
 # 安全加固：TOTP 2FA、持久化防爆破、高危二次校验、不可篡改审计与密钥轮换
 
+## 生产写路由二次校验全覆盖清单与策略补齐（2026-12-25，R3）
+
+- **用户可见行为**：
+  - 未开启 2FA 且未开启「未开 2FA 要求密码二次校验」时，全部现有写操作保持平滑放行，不锁死既有部署。
+  - 开启 2FA 或密码二次校验后，补齐遗漏的实盘控制、人工核清与日报机器人凭据写入口保护，原路径与 `/api/trade-requests/v1/write/*` 版本化路径保持一致：
+    - 纳入日常交易控制（`trade` 范围，可沿用交易模式或 5 分钟交易令牌）：`POST /api/native-spread/stop`、`POST /api/oil/rules/:id/disable`、`POST /api/options/tasks/:id/stop`、`POST /api/options/rfq`、`POST /api/options/rfq/cancel`、`POST /api/apyx/{exec,flash-loop}/{pause,stop}`。
+    - 纳入人工核清/强放、熔断基线重置、规则删除与日报机器人凭据（`standard` 范围，保留 5 分钟短时校验，不放宽到交易模式）：`POST /api/jobs/:id/acknowledge`、`POST /api/native-spread/manual-position`、`POST /api/oil/rules/:id/{reset,delete}`、`POST /api/exdiv-arb/positions/:id/{reconcile,dismiss,sync-remote}`、`POST /api/exdiv-arb/auto-rules/:id/delete`、`POST /api/apyx/{exec,flash-loop}/positions/:id/dismiss`、`POST /api/apyx/flash-loop/reset-reverts`、`POST /api/apyx/reset-vault-rate-peak`、`POST /api/apyx/exec/reset-supply-baseline`、`POST /api/varlighter/{live,scalp}/dismiss` 及 `commands/v1/{live,scalp}-dismiss`、`POST /api/varlighter/order-bench/{reconcile,settle}` 及 `commands/v1/order-bench-{reconcile,settle}`、`POST /api/daily-report/robot{,/remove}`。
+  - 明确低危或防自锁写入口（只读预览/查询/刷新、观察模式与模拟盘、登出与吊销只读令牌、仅取消待执行自动续跑、CrossEx 未送达原号封存、监控启停与告警偏好、个人财务记账、底栏设置等）全部显式登记到结构化豁免清单，不误阻 `GET/HEAD/OPTIONS` 及只读与合规豁免工作流。
+- **影响面与待改文件**：
+  - `src/security/step-up.ts`：补齐上述高危写路由分类规则、规范化路径点段解析、导出可审计规则清单供死条目检查。
+  - `src/security/step-up-scope.ts`：同步新增日常交易控制路由到 `trade` 范围（人工核清/熔断基线/规则删除/日报机器人保持 `standard`）。
+  - `src/security/write-route-policy.ts`（新）：结构化显式豁免清单 `EXEMPT_WRITE_ROUTES` 与可执行全覆盖审计函数 `auditWriteRoutePolicy()`（校验未分类、规则冲突、版本化路径一致、豁免与高危死条目）。
+  - `src/dex/host.ts`、`src/monitor/http.ts`：仅导出只读写路径表（`DEX_PAGE_WRITE_PATHS`、`MONITOR_WRITE_ROUTES`），不改变运行时路由行为。
+  - `test/security-audit.test.ts`：新增离线可执行全覆盖契约测试（提取真实生产注册路由表、版本化路径与 AST 核对）、独立期望矩阵、反例检验与真实 HTTP 拒绝/放行集成测试。
+  - `docs/security-audit.md`：记录本次 R3 对齐与策略边界。
+- **失败路径与回滚版本**：
+  - 启用二次校验后，未携带有效对应范围令牌/Cookie 的高危写请求在进入业务处理器前统一返回 `403 step_up_required`（业务保存/下单/撤单调用为 0），前端 `web/src/api.ts` 自动拉起全局二次校验弹窗并沿用原 `requestId` 重放一次；安全因子文件异常继续 fail-closed。
+  - 新增任何未分类的写路由、遗留已删路由的死规则或版本化映射不一致时，`test/security-audit.test.ts` 立即失败阻断合并。
+  - 无数据库结构或配置文件变更；核清在途操作后可直接无损回滚到已发布正式版 **`v0.381.0`**。
+- **范围外事项**：
+  - 不修改 `deploy/`、`src/options/`、`src/apyx/`、`src/http.ts`、`web/`、`scripts/test.ts`、`package.json` 与 `docs/module-index.md`。
+  - 不变更登录有效期、未开启二次校验时的平滑兼容策略、2FA 绑定/恢复码算法、只读令牌白名单或交易业务逻辑。
+
 ## 系统版本更新与服务重启（2026-12-24，R3）
 
 - 用户确认版本时显示「系统版本更新与服务重启」。启用二次校验后，应用更新单独验证一次，同一浏览器和登录会话自验证起 24 小时内有效。刷新、正常升级重启仍有效，使用不续期。每次都需手动确认目标版本。

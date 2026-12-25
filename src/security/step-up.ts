@@ -56,12 +56,15 @@ const EXACT_LIVE_START = new Set<string>([
   '/api/confirm',
   '/api/four-leg/confirm',
   '/api/native-spread/start',
+  '/api/apyx/reset-vault-rate-peak',
   '/api/apyx/exec/start',
   '/api/apyx/exec/config',
+  '/api/apyx/exec/reset-supply-baseline',
   '/api/apyx/flash-loop/start',
   '/api/apyx/flash-loop/config',
   '/api/apyx/flash-loop/trigger',
   '/api/apyx/flash-loop/live-test/open',
+  '/api/apyx/flash-loop/reset-reverts',
   '/api/mev/live/start',
   '/api/mev/settings',
   '/api/mev/tokens',
@@ -78,6 +81,7 @@ const EXACT_LIVE_START = new Set<string>([
   '/api/exdiv-arb/bitget-koru/rebalance',
   '/api/options/tasks',
   '/api/options/auto-open',
+  '/api/options/rfq',
   '/api/options/rfq/execute',
   // Var/Lighter DEX 实盘配置与启动（src/dex/trade-commands.ts：commands/v1/* 与直连兼容路径）
   '/api/varlighter/commands/v1/settings',
@@ -108,6 +112,7 @@ const EXACT_LEVERAGE = new Set<string>([
 const EXACT_FORCE_UNWIND = new Set<string>([
   '/api/apyx/flash-loop/deloop',
   '/api/crossex/balance',
+  '/api/native-spread/manual-position',
   '/api/exdiv-arb/close',
   '/api/exdiv-arb/bitget-koru/close',
   '/api/exdiv-arb/bitget-koru/reconcile',
@@ -115,16 +120,30 @@ const EXACT_FORCE_UNWIND = new Set<string>([
   '/api/exdiv-arb/bitget-koru/handoff',
   '/api/varlighter/commands/v1/live-close',
   '/api/varlighter/live/close',
+  '/api/varlighter/commands/v1/live-dismiss',
+  '/api/varlighter/live/dismiss',
   '/api/varlighter/commands/v1/scalp-close',
   '/api/varlighter/scalp/close',
+  '/api/varlighter/commands/v1/scalp-dismiss',
+  '/api/varlighter/scalp/dismiss',
+  '/api/varlighter/commands/v1/order-bench-reconcile',
+  '/api/varlighter/order-bench/reconcile',
+  '/api/varlighter/commands/v1/order-bench-settle',
+  '/api/varlighter/order-bench/settle',
 ]);
 
 const EXACT_EMERGENCY_STOP = new Set<string>([
+  '/api/native-spread/stop',
+  '/api/options/rfq/cancel',
+  '/api/apyx/exec/pause',
+  '/api/apyx/exec/stop',
   '/api/apyx/exec/emergency-cancel',
   '/api/apyx/exec/vault/emergency-pause',
   '/api/apyx/exec/vault/invalidate-orders',
   '/api/apyx/exec/cancel-kyber-orders',
   '/api/apyx/exec/advance-kyber-nonce',
+  '/api/apyx/flash-loop/pause',
+  '/api/apyx/flash-loop/stop',
   '/api/apyx/flash-loop/vault/emergency-pause',
   '/api/mev/live/stop',
   '/api/crossex/control',
@@ -211,7 +230,74 @@ const EXACT_SECURITY_POLICY = new Set<string>([
 const EXACT_ALERT_FALLBACK = new Set<string>([
   '/api/feishu-alerts/fallback',
   '/api/feishu-alerts/fallback/remove',
+  '/api/daily-report/robot',
+  '/api/daily-report/robot/remove',
 ]);
+
+export interface HighRiskPolicyEntry {
+  readonly id: string;
+  readonly category: string;
+  readonly path: string | RegExp;
+}
+
+const ROUTE_PATTERN_WALLET_CREDENTIAL: readonly HighRiskPolicyEntry[] = [
+  { id: 'pattern:native_spread_venue_accounts', category: 'wallet_credential', path: /^\/api\/native-spread\/[a-z0-9-]+-account(?:\/remove)?$/ },
+];
+
+const ROUTE_PATTERN_FORCE_UNWIND: readonly HighRiskPolicyEntry[] = [
+  { id: 'pattern:apyx_exec_position_unwind', category: 'force_unwind', path: /^\/api\/apyx\/exec\/positions\/[^/]+\/unwind$/ },
+  { id: 'pattern:apyx_exec_position_dismiss', category: 'force_unwind', path: /^\/api\/apyx\/exec\/positions\/[^/]+\/dismiss$/ },
+  { id: 'pattern:apyx_flash_loop_position_dismiss', category: 'force_unwind', path: /^\/api\/apyx\/flash-loop\/positions\/[^/]+\/dismiss$/ },
+  { id: 'pattern:exdiv_position_reconcile', category: 'force_unwind', path: /^\/api\/exdiv-arb\/positions\/[^/]+\/reconcile$/ },
+  { id: 'pattern:exdiv_position_dismiss', category: 'force_unwind', path: /^\/api\/exdiv-arb\/positions\/[^/]+\/dismiss$/ },
+  { id: 'pattern:exdiv_position_sync_remote', category: 'force_unwind', path: /^\/api\/exdiv-arb\/positions\/[^/]+\/sync-remote$/ },
+  { id: 'pattern:jobs_release_strategy', category: 'force_unwind', path: /^\/api\/jobs\/[0-9a-f-]{36}\/release-strategy$/i },
+  { id: 'pattern:jobs_confirm_not_created', category: 'force_unwind', path: /^\/api\/jobs\/[0-9a-f-]{36}\/confirm-not-created$/i },
+  { id: 'pattern:jobs_acknowledge', category: 'force_unwind', path: /^\/api\/jobs\/[0-9a-f-]{36}\/acknowledge$/i },
+  { id: 'pattern:oil_rules_reset', category: 'force_unwind', path: /^\/api\/oil\/rules\/[0-9a-f-]{36}\/reset$/i },
+];
+
+const ROUTE_PATTERN_EMERGENCY_STOP: readonly HighRiskPolicyEntry[] = [
+  { id: 'pattern:jobs_stop', category: 'emergency_stop', path: /^\/api\/jobs\/[0-9a-f-]{36}\/stop$/i },
+  { id: 'pattern:kill_switch', category: 'emergency_stop', path: /^\/api\/(?:risk\/)?kill-switch(?:\/|$)/ },
+  { id: 'pattern:options_task_stop', category: 'emergency_stop', path: /^\/api\/options\/tasks\/[^/]+\/stop$/ },
+  { id: 'pattern:oil_rules_disable', category: 'emergency_stop', path: /^\/api\/oil\/rules\/[0-9a-f-]{36}\/disable$/i },
+];
+
+const ROUTE_PATTERN_RISK_QUOTA: readonly HighRiskPolicyEntry[] = [
+  { id: 'pattern:l205_quotas', category: 'risk_quota', path: /^\/api\/risk\/l205\/quotas(?:\/|$)/ },
+];
+
+const ROUTE_PATTERN_LIVE_START: readonly HighRiskPolicyEntry[] = [
+  { id: 'pattern:jobs_adopt_strategy', category: 'live_start', path: /^\/api\/jobs\/[0-9a-f-]{36}\/adopt-strategy$/i },
+  { id: 'pattern:oil_rules_live', category: 'live_start', path: /^\/api\/oil\/rules\/[0-9a-f-]{36}\/live$/i },
+  { id: 'pattern:oil_rules_start', category: 'live_start', path: /^\/api\/oil\/rules\/[0-9a-f-]{36}\/start$/i },
+  { id: 'pattern:oil_rules_enable', category: 'live_start', path: /^\/api\/oil\/rules\/[0-9a-f-]{36}\/enable$/i },
+  { id: 'pattern:oil_rules_delete', category: 'live_start', path: /^\/api\/oil\/rules\/[0-9a-f-]{36}\/delete$/i },
+  { id: 'pattern:exdiv_auto_rules_delete', category: 'live_start', path: /^\/api\/exdiv-arb\/auto-rules\/[^/]+\/delete$/ },
+];
+
+/** 供可执行覆盖审计校验死条目：每一条精确路径和路由绑定模式都必须命中至少一条真实服务端写路由。 */
+export const HIGH_RISK_POLICY_ENTRIES: readonly HighRiskPolicyEntry[] = [
+  { id: `exact:system_update:${UPDATE_PATH}`, category: 'system_update', path: UPDATE_PATH },
+  ...[...EXACT_SECURITY_TOTP_PROTECTED].map(path => ({ id: `exact:security_policy:${path}`, category: 'security_policy', path })),
+  ...[...EXACT_SECURITY_POLICY].map(path => ({ id: `exact:security_policy:${path}`, category: 'security_policy', path })),
+  ...[...EXACT_ALERT_FALLBACK].map(path => ({ id: `exact:alert_fallback:${path}`, category: 'alert_fallback', path })),
+  ...[...EXACT_VAULT_DEPLOY_APPROVE].map(path => ({ id: `exact:vault_deploy_approve:${path}`, category: 'vault_deploy_approve', path })),
+  ...[...EXACT_WALLET_CREDENTIAL].map(path => ({ id: `exact:wallet_credential:${path}`, category: 'wallet_credential', path })),
+  ...ROUTE_PATTERN_WALLET_CREDENTIAL,
+  ...[...EXACT_LEVERAGE].map(path => ({ id: `exact:leverage:${path}`, category: 'leverage', path })),
+  ...[...EXACT_FORCE_UNWIND].map(path => ({ id: `exact:force_unwind:${path}`, category: 'force_unwind', path })),
+  ...ROUTE_PATTERN_FORCE_UNWIND,
+  ...[...EXACT_EMERGENCY_STOP].map(path => ({ id: `exact:emergency_stop:${path}`, category: 'emergency_stop', path })),
+  ...ROUTE_PATTERN_EMERGENCY_STOP,
+  ...ROUTE_PATTERN_RISK_QUOTA,
+  ...[...EXACT_LIVE_START].map(path => ({ id: `exact:live_start:${path}`, category: 'live_start', path })),
+  ...ROUTE_PATTERN_LIVE_START,
+];
+
+const matchesPatternList = (list: readonly HighRiskPolicyEntry[], path: string): boolean =>
+  list.some(entry => entry.path instanceof RegExp && entry.path.test(path));
 
 const HIGH_RISK_RULES: readonly HighRiskRule[] = [
   { ...SYSTEM_UPDATE, match: p => p === UPDATE_PATH },
@@ -239,41 +325,36 @@ const HIGH_RISK_RULES: readonly HighRiskRule[] = [
   {
     id: 'wallet_credential',
     label: '钱包、私钥或交易所凭据导入与移除',
-    match: p => EXACT_WALLET_CREDENTIAL.has(p) || /^\/api\/native-spread\/[a-z0-9-]+-account(?:\/remove)?$/.test(p),
+    match: p => EXACT_WALLET_CREDENTIAL.has(p) || matchesPatternList(ROUTE_PATTERN_WALLET_CREDENTIAL, p),
   },
   {
     id: 'leverage',
     label: '调整杠杆',
+    // 保留 /leverage 兜底后缀，防未来新增调杠杆路径漏配。
     match: p => EXACT_LEVERAGE.has(p) || /\/leverage(?:\/|$)/.test(p),
   },
   {
     id: 'force_unwind',
     label: '人工强平 / 平仓减险',
+    // 保留通用强平/清仓后缀兜底，防未来新增强平路径漏配。
     match: p => EXACT_FORCE_UNWIND.has(p)
-      || /^\/api\/apyx\/exec\/positions\/[^/]+\/unwind$/.test(p)
-      || /^\/api\/jobs\/[0-9a-f-]{36}\/(?:release-strategy|confirm-not-created)$/i.test(p)
+      || matchesPatternList(ROUTE_PATTERN_FORCE_UNWIND, p)
       || /\/(?:force-unwind|force-close|liquidate)(?:\/|$)/.test(p),
   },
   {
     id: 'emergency_stop',
     label: '急停 / 紧急撤单 / 紧急暂停',
-    match: p => EXACT_EMERGENCY_STOP.has(p)
-      || /^\/api\/jobs\/[0-9a-f-]{36}\/stop$/i.test(p)
-      || /^\/api\/(?:risk\/)?kill-switch(?:\/|$)/.test(p),
+    match: p => EXACT_EMERGENCY_STOP.has(p) || matchesPatternList(ROUTE_PATTERN_EMERGENCY_STOP, p),
   },
   {
     id: 'risk_quota',
     label: '修改跨策略账户保证金配额（L205）',
-    match: p => /^\/api\/risk\/l205\/quotas(?:\/|$)/.test(p),
+    match: p => matchesPatternList(ROUTE_PATTERN_RISK_QUOTA, p),
   },
   {
     id: 'live_start',
     label: '开实盘 / 确认实盘下单',
-    match: p => EXACT_LIVE_START.has(p)
-      || /^\/api\/varlighter\/(?:commands\/(?:v1\/)?)?settings$/.test(p)
-      || /^\/api\/varlighter\/(?:commands\/(?:v1\/)?)?(?:live|scalp|maker|arb)[/-](?:start|enable)$/.test(p)
-      || /^\/api\/jobs\/[0-9a-f-]{36}\/adopt-strategy$/i.test(p)
-      || /^\/api\/oil\/rules\/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\/(?:live|start|enable)$/i.test(p),
+    match: p => EXACT_LIVE_START.has(p) || matchesPatternList(ROUTE_PATTERN_LIVE_START, p),
   },
 ];
 
@@ -284,12 +365,25 @@ export interface HighRiskMatch {
   requireTotpWhen2fa: boolean;
 }
 
-/** 识别需要高危二次校验的写操作（对版本化写入口先还原规范路径，防止绕过）。 */
+/** 剥离查询串与锚点、解析点段并将 `/api/trade-requests/v1/write/*` 还原为规范原路径。 */
+export function normalizeWritePath(rawPath: string): string {
+  const stripped = rawPath.split(/[?#]/, 1)[0] ?? '/';
+  let normalized = stripped;
+  if (stripped.startsWith('/') && !stripped.startsWith('//') && !stripped.includes('\\')) {
+    try {
+      normalized = new URL(stripped, 'http://policy.invalid').pathname;
+    } catch {
+      normalized = stripped;
+    }
+  }
+  return tradeRequestOriginalWritePath(normalized) ?? normalized;
+}
+
+/** 识别需要高危二次校验的写操作（对版本化与含点段写入口先还原规范路径，防止绕过）。 */
 export function classifyHighRiskWrite(method: string, rawPath: string): HighRiskMatch | null {
   const upper = method.toUpperCase();
   if (upper === 'GET' || upper === 'HEAD' || upper === 'OPTIONS') return null;
-  const cleanPath = rawPath.split(/[?#]/, 1)[0] ?? '/';
-  const canonicalPath = tradeRequestOriginalWritePath(cleanPath) ?? cleanPath;
+  const canonicalPath = normalizeWritePath(rawPath);
   for (const rule of HIGH_RISK_RULES) {
     if (rule.match(canonicalPath)) {
       return {

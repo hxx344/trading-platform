@@ -290,6 +290,50 @@ function downsampleLeadSeries(series: readonly LeadSeriesPoint[], limit: number)
   return out;
 }
 
+/**
+ * `routePage` 接受的全部写路径（`/api/varlighter/` 之后的相对路径，均为 POST）。
+ * 供安全策略覆盖测试枚举与核对；与 `routePage` 内的 POST 分发分支保持一一对应。
+ */
+export const DEX_PAGE_WRITE_PATHS = [
+  'accounts/refresh',
+  'backtest',
+  'settings',
+  'pair-mode',
+  'recording',
+  'recording/retention-preview',
+  'live/keys',
+  'live/keys/remove',
+  'live/settings',
+  'live/close',
+  'live/dismiss',
+  'live/resume',
+  'scalp/config',
+  'scalp/close',
+  'scalp/dismiss',
+  'scalp/resume',
+  'maker/config',
+  'maker/stop',
+  'maker/reset-paper',
+  'arb/config',
+  'arb/backtest',
+  'entropy-cost/sync',
+  'rebate-ledger/period',
+  'rebate-ledger/receipt',
+  'rebate-ledger/receipt/correct',
+  'rebate-ledger/receipt/void',
+  'lead/watchers/add',
+  'lead/watchers/toggle',
+  'lead/watchers/remove',
+  'lead/analyze',
+  'lead/clear',
+  'lead/catalog',
+  'order-bench/start',
+  'order-bench/stop',
+  'order-bench/reconcile',
+  'order-bench/settle',
+  'order-bench/clear',
+] as const;
+
 export async function routePage(views: VarLighterViews, request: DexPageRequest, log: (line: string) => void, command?: DexCommandWrite): Promise<DexPageAnswer> {
   const { method, path } = request, query = new URLSearchParams(request.query), body = request.body ?? null;
   try {

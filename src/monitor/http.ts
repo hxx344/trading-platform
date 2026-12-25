@@ -10,6 +10,37 @@ import { MONITOR_CANDLE_BLOCK_MS, monitorCandleField, type MonitorCandleUpdate }
 
 const MONITOR_PATHS = new Set(['/api/monitor/state', '/api/monitor/anthropic/quote', '/api/monitor/anthropic/candles', '/api/monitor/oil/quote', '/api/monitor/oil/candles', '/api/monitor/goldoil/quote', '/api/monitor/goldoil/candles', '/api/monitor/hynix/quote', '/api/monitor/hynix/candles']);
 const MONITOR_NAMES = { anthropic: 'Anthropic', oil: '原油', goldoil: '金油比', hynix: '海力士', perpetual: '合约价差' } as const;
+
+/**
+ * `monitorHttp` 回退处理器接受的全部非 GET/HEAD/OPTIONS 写路由。
+ * 供安全策略覆盖测试枚举与核对；与 `monitorHttp` 内的写分发分支保持一一对应。
+ */
+export const MONITOR_WRITE_ROUTES: readonly { readonly method: 'POST' | 'PUT'; readonly path: `/api/monitor/${string}` }[] = [
+  { method: 'POST', path: '/api/monitor/anthropic/control' },
+  { method: 'POST', path: '/api/monitor/oil/control' },
+  { method: 'POST', path: '/api/monitor/goldoil/control' },
+  { method: 'POST', path: '/api/monitor/hynix/control' },
+  { method: 'POST', path: '/api/monitor/perpetual/control' },
+  { method: 'POST', path: '/api/monitor/perpetual/chain-arb-background' },
+  { method: 'POST', path: '/api/monitor/perpetual/depth' },
+  { method: 'POST', path: '/api/monitor/perpetual/exit' },
+  { method: 'POST', path: '/api/monitor/perpetual/metrics' },
+  { method: 'POST', path: '/api/monitor/perpetual/funding-history' },
+  { method: 'POST', path: '/api/monitor/perpetual/scanner-data' },
+  { method: 'POST', path: '/api/monitor/perpetual/price-history' },
+  { method: 'POST', path: '/api/monitor/perpetual/quality' },
+  { method: 'PUT', path: '/api/monitor/perpetual/alerts' },
+  { method: 'POST', path: '/api/monitor/perpetual/alerts/reviews' },
+  { method: 'POST', path: '/api/monitor/perpetual/paper' },
+  { method: 'POST', path: '/api/monitor/oil/alerts' },
+  { method: 'POST', path: '/api/monitor/oil/alerts/test' },
+  { method: 'POST', path: '/api/monitor/goldoil/alerts' },
+  { method: 'POST', path: '/api/monitor/goldoil/alerts/test' },
+  { method: 'POST', path: '/api/monitor/hynix/alerts' },
+  { method: 'POST', path: '/api/monitor/hynix/alerts/test' },
+  { method: 'POST', path: '/api/monitor/oil/exchanges/variational/session' },
+  { method: 'POST', path: '/api/monitor/oil/exchanges/variational/session/refresh' },
+];
 type CandleMarket = Exclude<keyof typeof MONITOR_NAMES, 'perpetual'>;
 const MONITOR_MAX_DAYS = ANTHROPIC_RETENTION_DAYS;
 type MonitorMarket = keyof typeof MONITOR_NAMES;

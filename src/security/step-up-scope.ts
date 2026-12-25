@@ -14,14 +14,17 @@ export function singleUse(scope: StepUpScope): boolean {
 
 // 只放宽日常交易指令。持久化策略设置、密钥、金库（包括紧急暂停）和人工结清等仍需短时验证。
 const trades = new Set([
-  '/api/confirm', '/api/four-leg/confirm', '/api/native-spread/start',
-  '/api/apyx/exec/start', '/api/apyx/exec/emergency-cancel', '/api/apyx/exec/cancel-kyber-orders',
-  '/api/apyx/flash-loop/start', '/api/apyx/flash-loop/trigger', '/api/apyx/flash-loop/deloop',
+  '/api/confirm', '/api/four-leg/confirm', '/api/native-spread/start', '/api/native-spread/stop',
+  '/api/apyx/exec/start', '/api/apyx/exec/pause', '/api/apyx/exec/stop',
+  '/api/apyx/exec/emergency-cancel', '/api/apyx/exec/cancel-kyber-orders',
+  '/api/apyx/flash-loop/start', '/api/apyx/flash-loop/pause', '/api/apyx/flash-loop/stop',
+  '/api/apyx/flash-loop/trigger', '/api/apyx/flash-loop/deloop',
   '/api/apyx/flash-loop/live-test/open', '/api/mev/live/start', '/api/mev/live/stop',
   '/api/crossex/start', '/api/crossex/balance', '/api/crossex/rebalance',
   '/api/exdiv-arb/open', '/api/exdiv-arb/rebalance', '/api/exdiv-arb/close',
   '/api/exdiv-arb/bitget-koru/open', '/api/exdiv-arb/bitget-koru/close', '/api/exdiv-arb/bitget-koru/stop',
-  '/api/exdiv-arb/bitget-koru/rebalance', '/api/options/tasks', '/api/options/rfq/execute',
+  '/api/exdiv-arb/bitget-koru/rebalance', '/api/options/tasks', '/api/options/rfq',
+  '/api/options/rfq/execute', '/api/options/rfq/cancel',
   '/api/kill-switch', '/api/risk/kill-switch',
 ]);
 
@@ -36,9 +39,10 @@ export function stepUpScope(path: string, controlAction?: unknown): StepUpScope 
   if (path === '/api/crossex/settle-leverage' || /\/leverage(?:\/|$)/.test(path) ||
       /^\/api\/risk\/l205\/quotas(?:\/|$)/.test(path)) return 'risk';
   if (trades.has(path) || /^\/api\/jobs\/[0-9a-f-]{36}\/stop$/i.test(path) ||
+      /^\/api\/options\/tasks\/[^/]+\/stop$/.test(path) ||
       /^\/api\/apyx\/exec\/positions\/[^/]+\/unwind$/.test(path) ||
       /^\/api\/varlighter\/(?:commands\/v1\/)?(?:live|scalp|maker|arb|order-bench)[/-](?:start|resume|close|stop)$/.test(path) ||
-      /^\/api\/oil\/rules\/[0-9a-f-]{36}\/(?:live|start|enable)$/i.test(path) ||
+      /^\/api\/oil\/rules\/[0-9a-f-]{36}\/(?:live|start|enable|disable)$/i.test(path) ||
       /\/(?:force-unwind|force-close|liquidate)(?:\/|$)/.test(path)) return 'trade';
   return 'standard';
 }

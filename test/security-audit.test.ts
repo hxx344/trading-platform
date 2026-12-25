@@ -10,16 +10,35 @@ import net from 'node:net';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { test } from 'node:test';
+import { fileURLToPath } from 'node:url';
+import ts from 'typescript';
+import { assetModule } from '../src/asset/module.ts';
 import { ContractError } from '../src/contracts.ts';
+import { DEX_PAGE_WRITE_PATHS, routePage, type VarLighterViews } from '../src/dex/host.ts';
+import { DEX_COMMANDS, DEX_OPERATIONS } from '../src/dex/trade-commands.ts';
+import { executionHttp } from '../src/http-execution.ts';
+import { operationsHttp } from '../src/http-operations.ts';
+import { MONITOR_WRITE_ROUTES, monitorHttp, type MonitorHttpViews } from '../src/monitor/http.ts';
+import { createOilRules } from '../src/oil/rules.ts';
+import { replayHttp } from '../src/replay/http.ts';
 import { createExecutorServer } from './executor-http-fixture.ts';
-import { registerModuleHttp } from '../src/module-routes.ts';
+import { registerModuleHttp, type ModuleHttp, type ModuleRequest } from '../src/module-routes.ts';
 import { crossExTradeRequests } from '../src/crossex/module.ts';
 import { closeServer, listenServer, loginCookie } from './helpers/http-server.ts';
 import { makeTempDir, removeTempDir } from './helpers/temp-dir.ts';
 import { bindAccounts, createHarness } from './harness.ts';
 import { FREE_FAILURES, hashPassword, parsePasswordHash } from '../src/login-password.ts';
 import { createReadTokens, READ_SCOPES } from '../src/read-token.ts';
+import { analyticsHttp } from '../src/service/analytics/http.ts';
+import { cockpitHttp } from '../src/service/cockpit-http.ts';
+import { nativeSpreadExecution, verifyNativeSpreadExecution } from '../src/service/executor-capabilities.ts';
+import { assembleExecutorModules, SERVICE_MODULE_KEYS } from '../src/service/executor-modules.ts';
+import { independentTradeRequestReaders } from '../src/service/independent-trade-requests.ts';
+import { buildServiceModuleManifest, type ModuleManifestInput } from '../src/service/module-registry.ts';
+import { prepareObserverModules } from '../src/service/observer-modules.ts';
 import { createSecurityRuntime } from '../src/service/security-wiring.ts';
+import { tradeRequestStatusHttp, tradeRequestWriteDomain } from '../src/trade-request-http.ts';
+import { tradeRequestWritePath, type TradeRequestStatusReaders } from '../src/trade-request.ts';
 import {
   buildOtpauthUri,
   decodeBase32,
@@ -32,7 +51,16 @@ import { openSecurityDatabase } from '../src/security/db.ts';
 import { createPersistentLoginThrottle } from '../src/security/login-throttle.ts';
 import { sanitizeCsvCell } from '../src/core/log-ring.ts';
 import { createAuditLogStore, redactAuditText } from '../src/security/audit-log.ts';
-import { classifyHighRiskWrite, createStepUpManager } from '../src/security/step-up.ts';
+import { securityHttp } from '../src/security/http.ts';
+import { stepUpScope } from '../src/security/step-up-scope.ts';
+import { classifyHighRiskWrite, createStepUpManager, HIGH_RISK_POLICY_ENTRIES, normalizeWritePath } from '../src/security/step-up.ts';
+import {
+  auditWriteRoutePolicy,
+  EXEMPT_WRITE_ROUTES,
+  matchExemptWriteRoutes,
+  type AuditedWriteRoute,
+  type WriteRouteMethod,
+} from '../src/security/write-route-policy.ts';
 import { createKeyRotationTracker } from '../src/security/key-rotation.ts';
 import { STEP_UP_HEADER, TOTP_FILE } from '../src/security/types.ts';
 import {
@@ -2191,5 +2219,877 @@ test('除息套利 Bitget 50× 四腿：14 条写与凭据池路由（含版本�
   } finally {
     runtime?.close();
     removeTempDir(dir);
+  }
+});
+
+// ---- Issue #268：生产写路由与高危二次校验策略可执行全覆盖门禁 ----
+
+const REPO_ROOT = fileURLToPath(new URL('../', import.meta.url));
+const SAMPLE_UUID = '11111111-2222-4333-8444-555555555555';
+const SAMPLE_HEX16 = '0123456789abcdef';
+const SAMPLE_EXDIV_POS = 'exp-12345678';
+const SAMPLE_SLUG = 'evt-sample-1';
+const SAMPLE_REPORT_ID = 'rpt_20261225_01';
+
+const REGEX_ID_PLACEHOLDERS: readonly [string, string][] = [
+  ['([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})', SAMPLE_UUID],
+  ['[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}', SAMPLE_UUID],
+  ['([0-9a-f-]{36})', SAMPLE_UUID],
+  ['[0-9a-f-]{36}', SAMPLE_UUID],
+  ['([0-9A-Fa-f-]{36})', SAMPLE_UUID],
+  ['[0-9A-Fa-f-]{36}', SAMPLE_UUID],
+  ['([0-9a-f]{16})', SAMPLE_HEX16],
+  ['[0-9a-f]{16}', SAMPLE_HEX16],
+  ['(exp-[0-9a-f-]{6,36})', SAMPLE_EXDIV_POS],
+  ['exp-[0-9a-f-]{6,36}', SAMPLE_EXDIV_POS],
+  ['([a-z0-9][a-z0-9_-]{1,63})', SAMPLE_SLUG],
+  ['([0-9A-Za-z_-]{8,64})', SAMPLE_REPORT_ID],
+];
+
+/**
+ * 动态展开模块 RegExp 路由的全部字面分支为具体样本路径。
+ * 任何未知正则结构立即抛错，防止新增动态写路由绕过全覆盖检查。
+ */
+function expandRegexRouteSamples(pattern: RegExp): `/api/${string}`[] {
+  let body = pattern.source;
+  assert.ok(body.startsWith('^') && body.endsWith('$'), `模块写路由正则须全路径锚定：/${pattern.source}/${pattern.flags}`);
+  body = body.slice(1, -1).replaceAll('\\/', '/');
+  for (const [token, sample] of REGEX_ID_PLACEHOLDERS) {
+    body = body.replaceAll(token, sample);
+  }
+  const altRegex = /\((?:(?:\?:)?)([a-zA-Z0-9_-]+(?:\|[a-zA-Z0-9_-]+)+)\)/g;
+  let expanded: string[] = [body];
+  let match: RegExpExecArray | null;
+  while ((match = altRegex.exec(body)) !== null) {
+    const full = match[0]!;
+    const branches = match[1]!.split('|');
+    expanded = expanded.flatMap(tpl => branches.map(branch => tpl.replace(full, branch)));
+  }
+  const out: `/api/${string}`[] = [];
+  for (const candidate of expanded) {
+    assert.ok(
+      /^\/api\/[a-zA-Z0-9/_-]+$/.test(candidate),
+      `存在未识别的动态写路由正则结构，请审查并登记展开规则：/${pattern.source}/${pattern.flags} -> ${candidate}`,
+    );
+    assert.ok(
+      pattern.test(candidate),
+      `展开样本未命中原正则：${candidate} !~ /${pattern.source}/${pattern.flags}`,
+    );
+    out.push(candidate as `/api/${string}`);
+  }
+  return out;
+}
+
+/** 扫描 TypeScript AST 中全部以 `/api/` 开头的字符串字面量与正则字面量，防止底层手写分支漂移。 */
+function collectApiLiteralsAndRegexes(relativeFile: string): { strings: Set<string>; regexes: Set<string> } {
+  const full = join(REPO_ROOT, relativeFile);
+  const sf = ts.createSourceFile(full, readFileSync(full, 'utf8'), ts.ScriptTarget.Latest, true);
+  const strings = new Set<string>();
+  const regexes = new Set<string>();
+  const visit = (node: ts.Node): void => {
+    if (ts.isStringLiteral(node) || ts.isNoSubstitutionTemplateLiteral(node)) {
+      if (node.text.startsWith('/api/')) strings.add(node.text);
+    } else if (ts.isRegularExpressionLiteral(node) && node.text.includes('\\/api\\/')) {
+      regexes.add(node.text);
+    }
+    ts.forEachChild(node, visit);
+  };
+  visit(sf);
+  return { strings, regexes };
+}
+
+function collectApiStringLiterals(relativeFile: string): Set<string> {
+  return collectApiLiteralsAndRegexes(relativeFile).strings;
+}
+
+/** 提取 src/dex/host.ts 的 routePage 中全部 `method === 'POST' && path === '<lit>'` 分支。 */
+function extractDexRoutePagePostPaths(): string[] {
+  const full = join(REPO_ROOT, 'src/dex/host.ts');
+  const sf = ts.createSourceFile(full, readFileSync(full, 'utf8'), ts.ScriptTarget.Latest, true);
+  const fn = sf.statements.find(
+    (st): st is ts.FunctionDeclaration => ts.isFunctionDeclaration(st) && st.name?.text === 'routePage',
+  );
+  assert.ok(fn, 'src/dex/host.ts 中必须存在 routePage 函数');
+  const found: string[] = [];
+  const visit = (node: ts.Node): void => {
+    if (ts.isBinaryExpression(node) && node.operatorToken.kind === ts.SyntaxKind.AmpersandAmpersandToken) {
+      const checkSide = (expr: ts.Expression, key: string): string | null => {
+        if (!ts.isBinaryExpression(expr) || expr.operatorToken.kind !== ts.SyntaxKind.EqualsEqualsEqualsToken) return null;
+        if (ts.isIdentifier(expr.left) && expr.left.text === key && ts.isStringLiteral(expr.right)) return expr.right.text;
+        if (ts.isIdentifier(expr.right) && expr.right.text === key && ts.isStringLiteral(expr.left)) return expr.left.text;
+        return null;
+      };
+      const m = checkSide(node.left, 'method') ?? checkSide(node.right, 'method');
+      const p = checkSide(node.left, 'path') ?? checkSide(node.right, 'path');
+      if (m && m !== 'GET' && m !== 'HEAD' && m !== 'OPTIONS' && p) found.push(p);
+    }
+    ts.forEachChild(node, visit);
+  };
+  visit(fn);
+  return found;
+}
+
+/** 离线构建真实生产模块清单 + 公共与安全 HTTP 模块 + 核心/DEX/Monitor 写路由与版本化映射。 */
+function collectProductionWriteRoutes(): {
+  routes: AuditedWriteRoute[];
+  modules: ModuleHttp[];
+  tradeReaders: TradeRequestStatusReaders;
+  cleanup: () => void;
+} {
+  const dir = makeDir('tp-sec-route-policy-');
+  const memDb = new DatabaseSync(':memory:');
+  const harness = createHarness();
+  const oilRules = createOilRules({ file: join(dir, 'oil-rules.sqlite'), venues: ['binance'], books: () => [] });
+  const secRuntime = createSecurityRuntime({ dir, password: PASSWORD_HASH, log() {} });
+
+  const stubAccount = { view: () => ({}), update: async () => ({}), remove: async () => ({}) };
+  const stubVenues = {
+    variationalSession: {
+      tradingView: () => ({}),
+      update: async () => ({}),
+      refreshNow: async () => ({}),
+      remove: async () => ({}),
+      loop: async () => {},
+    },
+    hyperliquidAccount: stubAccount,
+    okxAccountHandler: stubAccount,
+    asterAccount: stubAccount,
+    bitgetAccount: stubAccount,
+    gateAccount: stubAccount,
+    lighterAccount: stubAccount,
+    rhLighterAccount: stubAccount,
+    hlXyzAccount: stubAccount,
+    cexAccountsView: () => ({}),
+    nativeDetails: async () => ({}),
+    nativeFunding: async () => ({}),
+    stopAllAccounts() {},
+  } as unknown as ModuleManifestInput['venues'];
+
+  const noopAsync = async () => ({});
+  const stubDailyReport = {
+    view: () => ({ available: true, storeError: null, running: null, settings: { enabled: false } }),
+    getReport: () => ({}),
+    refresh: () => ({}),
+    cancel: () => ({}),
+    saveSettings: () => ({}),
+    saveRobot: noopAsync,
+    removeRobot: noopAsync,
+    testRobot: noopAsync,
+    resendReport: noopAsync,
+    tick: noopAsync,
+    abort() {},
+    close: noopAsync,
+  } as unknown as NonNullable<ModuleManifestInput['domains']['dailyReport']>;
+
+  const stubDomains = {
+    mev: { views: { state: () => ({}), settings: () => ({}), start: () => ({}), stop: () => ({}), tokens: () => ({}), setup: () => ({}), deploy: () => ({}), reset: () => ({}), rpc: () => ({}), failure: () => ({ status: 500, body: { code: 'internal', message: 'stub' }, internal: false }) }, loop: async () => {}, shutdown: () => {} },
+    fundingbook: { views: { state: () => ({}), round: () => ({}), settings: () => ({}), plan: () => ({}), reset: () => ({}), failure: () => ({ status: 500, body: { code: 'internal', message: 'stub' }, internal: false }) }, loop: async () => {}, shutdown: () => {} },
+    dailyReport: stubDailyReport,
+    cockpit: { module: { http: cockpitHttp(undefined), run: async () => {}, beginStop() {} } },
+    replaySim: { module: { http: replayHttp(undefined) } },
+    analytics: { module: { http: analyticsHttp(undefined), run: async () => {}, beginStop() {} }, busy: () => [] },
+  } as unknown as ModuleManifestInput['domains'];
+
+  const observation = prepareObserverModules({ config: { news: false, varScreener: false }, dir, externalFunding: () => null });
+  const manifest = buildServiceModuleManifest({
+    config: {} as ModuleManifestInput['config'],
+    db: memDb,
+    executor: harness.ex,
+    observation,
+    venues: stubVenues,
+    domains: stubDomains,
+    notifier: { notify: () => null, notifyOnce: () => false },
+    log() {},
+    nativeSpreadExecution,
+    verifyNativeSpreadExecution,
+    assetModule,
+  });
+
+  // 经真实 assembleExecutorModules 校验 25 个服务模块与全部 ModuleHttpContract 契约一致。
+  assembleExecutorModules(manifest, SERVICE_MODULE_KEYS);
+
+  const tradeReaders: TradeRequestStatusReaders = {
+    ...harness.ex.tradeRequestReaders,
+    ...independentTradeRequestReaders({}),
+    'oil-rules': oilRules.tradeRequests,
+  };
+
+  const modules: ModuleHttp[] = [
+    executionHttp(harness.ex),
+    operationsHttp(undefined),
+    tradeRequestStatusHttp(tradeReaders),
+    securityHttp({
+      totp: secRuntime.totp,
+      throttle: secRuntime.throttle,
+      audit: secRuntime.audit,
+      stepUp: secRuntime.stepUp,
+      keyRotation: secRuntime.keyRotation,
+    }),
+    ...Object.values(manifest).flatMap(entry => (entry.bindings?.http ? [entry.bindings.http] : [])),
+  ];
+
+  const byKey = new Map<string, AuditedWriteRoute>();
+  const addRoute = (source: string, method: WriteRouteMethod, path: `/api/${string}`) => {
+    const key = `${method} ${path}`;
+    if (byKey.has(key)) return;
+    const versioned = method === 'POST' && tradeRequestWriteDomain(path, tradeReaders) !== undefined
+      ? tradeRequestWritePath(path) as `/api/${string}`
+      : undefined;
+    byKey.set(key, { source, method, path, ...(versioned ? { versionedPath: versioned } : {}) });
+  };
+
+  // 1. 从全部注册 ModuleHttp 提取非 GET/HEAD/OPTIONS 声明路由。
+  for (const mod of modules) {
+    for (const route of mod.routes) {
+      const upper = route.method.toUpperCase();
+      if (upper === 'GET' || upper === 'HEAD' || upper === 'OPTIONS') continue;
+      const method = upper as WriteRouteMethod;
+      const samples = typeof route.path === 'string' ? [route.path] : expandRegexRouteSamples(route.path);
+      for (const sample of samples) addRoute(`module:${mod.key}`, method, sample);
+    }
+  }
+
+  // 2. 核心 HTTP 直连写路由（src/http.ts 与 src/http-settings.ts，下方有 AST 交叉核验防止漂移）。
+  for (const path of [
+    '/api/session/logout',
+    '/api/session/logout-all',
+    '/api/read-token/generate',
+    '/api/read-token/revoke',
+    '/api/read-token/lookup',
+    '/api/import',
+    '/api/update/check',
+    '/api/update/apply',
+  ] as const) {
+    addRoute('http:core', 'POST', path);
+  }
+
+  // 3. DEX 回退写路由（src/dex/host.ts 导出表，下方有 AST 与运行时可达性交叉核验）。
+  for (const rel of DEX_PAGE_WRITE_PATHS) {
+    addRoute('dex:host', 'POST', `/api/varlighter/${rel}`);
+  }
+
+  // 4. 行情监控回退写路由（src/monitor/http.ts 导出表，下方有运行时可达性交叉核验）。
+  for (const item of MONITOR_WRITE_ROUTES) {
+    addRoute('monitor:http', item.method, item.path);
+  }
+
+  return {
+    routes: [...byKey.values()],
+    modules,
+    tradeReaders,
+    cleanup() {
+      secRuntime.close();
+      oilRules.close();
+      harness.dispose();
+      memDb.close();
+      removeTempDir(dir);
+    },
+  };
+}
+
+test('Issue #268: 生产写路由与高危二次校验全覆盖门禁（真实装配、AST 核对、可达性、版本化一致性与无死条目）', async () => {
+  const { routes, modules, tradeReaders, cleanup } = collectProductionWriteRoutes();
+  try {
+    // 1. AST 核对 src/http.ts 与 src/http-settings.ts 不存在未登记的 /api/* 写路径。
+    const coreApiLiterals = new Set([
+      ...collectApiStringLiterals('src/http.ts'),
+      ...collectApiStringLiterals('src/http-settings.ts'),
+    ]);
+    const knownCoreLiterals = new Set([
+      // 写路径（8 条）
+      '/api/session/logout', '/api/session/logout-all',
+      '/api/read-token/generate', '/api/read-token/revoke', '/api/read-token/lookup',
+      '/api/import', '/api/update/check', '/api/update/apply',
+      // 只读路径或路由前缀/辅助常量（非写路由）
+      '/api/', '/api/ready', '/api/session', '/api/read-token', '/api/read-token/', '/api/read-token/self',
+      '/api/shell', '/api/state', '/api/host', '/api/status', '/api/update', '/api/security/', '/api/crossex/control',
+    ]);
+    const unexpectedCore = [...coreApiLiterals].filter(p => !knownCoreLiterals.has(p));
+    assert.deepEqual(
+      unexpectedCore,
+      [],
+      `src/http.ts 或 src/http-settings.ts 出现未审查的 /api/* 字面量（若为新写路由请补入核心清单与安全策略）：${unexpectedCore.join(', ')}`,
+    );
+
+    // 2. AST 核对 src/dex/host.ts 的 routePage POST 分支与导出表 DEX_PAGE_WRITE_PATHS 完全一致。
+    assert.deepEqual(
+      [...extractDexRoutePagePostPaths()].sort(),
+      [...DEX_PAGE_WRITE_PATHS].sort(),
+      'src/dex/host.ts routePage 中的 POST 分支必须与 DEX_PAGE_WRITE_PATHS 逐条一致',
+    );
+
+    // 3. 运行时可达性核验：DEX_PAGE_WRITE_PATHS 每条路径在 routePage 中真实命中（非 404 not_found）。
+    const stubDexViews = new Proxy({}, {
+      get: (_target, prop) => {
+        if (prop === 'failure') {
+          return () => ({ status: 500, body: { code: 'internal', message: 'stub' }, internal: false });
+        }
+        return () => ({ ok: true });
+      },
+    }) as unknown as VarLighterViews;
+    for (const rel of DEX_PAGE_WRITE_PATHS) {
+      const reply = await routePage(stubDexViews, { method: 'POST', path: rel, query: [], body: {} }, () => {});
+      assert.notEqual(reply.status, 404, `DEX_PAGE_WRITE_PATHS 包含不可达路径：${rel}`);
+    }
+
+    // 4. 运行时可达性核验：MONITOR_WRITE_ROUTES 每条路由在 monitorHttp 中真实命中（非 404/405），并核对 src/monitor/http.ts 全部写路径正则。
+    const okAsync = async () => ({ ok: true });
+    const stubMonitor: MonitorHttpViews = {
+      state: () => ({ markets: ['anthropic', 'oil', 'goldoil', 'hynix', 'perpetual'] }),
+      quote: () => ({}),
+      candles: () => ({}),
+      setControl: () => ({ enabled: true, revision: 1 }),
+      chainArbBackground: { view: () => ({}), update: () => ({ ok: true }), enabled: () => false },
+      variationalSession: () => ({ view: () => ({}), update: okAsync, refreshNow: okAsync }),
+      alerts: () => ({ view: () => ({}), update: () => ({ ok: true }), test: okAsync }),
+      perpetual: () => ({
+        snapshot: () => ({}),
+        summary: () => ({}),
+        depth: okAsync,
+        exit: okAsync,
+        fx: okAsync,
+        marketMetrics: okAsync,
+        fundingHistory: okAsync,
+        scannerData: okAsync,
+        priceHistory: okAsync,
+        quality: okAsync,
+        diagnostics: () => ({}),
+        alerts: () => ({}),
+        alertsUpdate: okAsync,
+        alertsReview: okAsync,
+        paperView: () => ({}),
+        paperUpdate: okAsync,
+      }),
+    };
+    const monitorFallback = monitorHttp(stubMonitor).fallbacks![0]!;
+    for (const item of MONITOR_WRITE_ROUTES) {
+      const req: ModuleRequest = {
+        url: new URL(`http://localhost${item.path}`),
+        method: item.method,
+        access: 'session',
+        sessionId: 'audit-sess',
+        params: [],
+        signal: new AbortController().signal,
+        readJson: async () => ({}),
+        guardReply() {},
+      };
+      const reply = await monitorFallback.handle(req);
+      assert.ok('status' in reply && reply.status === 200, `MONITOR_WRITE_ROUTES 路径不可达：${item.method} ${item.path}`);
+    }
+    // AST 核对 src/monitor/http.ts 中全部 `/api/monitor/*` 路径字面量与正则，防止新增未登记回退写路由。
+    const monitorAst = collectApiLiteralsAndRegexes('src/monitor/http.ts');
+    const knownMonitorStrings = new Set<string>([
+      '/api/monitor/',
+      '/api/monitor/state',
+      '/api/monitor/anthropic/quote', '/api/monitor/anthropic/candles',
+      '/api/monitor/oil/quote', '/api/monitor/oil/candles',
+      '/api/monitor/goldoil/quote', '/api/monitor/goldoil/candles',
+      '/api/monitor/hynix/quote', '/api/monitor/hynix/candles',
+      '/api/monitor/perpetual/chain-arb', '/api/monitor/perpetual/chain-arb-scan',
+      ...MONITOR_WRITE_ROUTES.map(r => r.path),
+    ]);
+    const unexpectedMonitorStrings = [...monitorAst.strings].filter(p => !knownMonitorStrings.has(p));
+    assert.deepEqual(
+      unexpectedMonitorStrings,
+      [],
+      `src/monitor/http.ts 出现未审查的 /api/monitor/* 路径字面量：${unexpectedMonitorStrings.join(', ')}`,
+    );
+    const knownMonitorRegexes = new Set<string>([
+      '/^\\/api\\/monitor\\/(anthropic|oil|goldoil|hynix|perpetual)\\/control$/',
+      '/^\\/api\\/monitor\\/(anthropic|oil|goldoil|hynix|perpetual)\\//',
+      '/^\\/api\\/monitor\\/perpetual\\/(quote|summary|stream)$/',
+      '/^\\/api\\/monitor\\/perpetual\\/(depth|exit|fx|metrics|funding-history|scanner-data|price-history|quality)$/',
+      '/^\\/api\\/monitor\\/perpetual\\/(diagnostics|alerts(?:\\/reviews)?)$/',
+      '/^\\/api\\/monitor\\/(oil|goldoil|hynix)\\/alerts(\\/test)?$/',
+      '/^\\/api\\/monitor\\/(oil|hynix)\\/exchanges\\/([a-z]{1,20})$/',
+      '/^\\/api\\/monitor\\/(oil|hynix)\\/exchanges\\/([a-z]{1,20})\\/funding-history$/',
+      '/^\\/api\\/monitor\\/(oil|hynix)\\/funding$/',
+    ]);
+    const unexpectedMonitorRegexes = [...monitorAst.regexes].filter(re => !knownMonitorRegexes.has(re));
+    assert.deepEqual(
+      unexpectedMonitorRegexes,
+      [],
+      `src/monitor/http.ts 出现未审查的 /api/monitor/* 路由正则：${unexpectedMonitorRegexes.join(', ')}`,
+    );
+
+    // 5. 核对除 /api/monitor/ 与 /api/varlighter/ 外，所有模块 fallback 均仅返回 404（绝不暗藏未声明写路由）。
+    const auditedDynamicFallbacks = new Set(['/api/monitor/', '/api/varlighter/']);
+    for (const mod of modules) {
+      for (const fb of mod.fallbacks ?? []) {
+        if (auditedDynamicFallbacks.has(fb.prefix)) continue;
+        const probeReq: ModuleRequest = {
+          url: new URL(`http://localhost${fb.prefix}__security_policy_probe__`),
+          method: 'POST',
+          access: 'session',
+          sessionId: 'audit-sess',
+          params: [],
+          signal: new AbortController().signal,
+          readJson: async () => ({}),
+          guardReply() {},
+        };
+        const reply = await fb.handle(probeReq);
+        assert.ok(
+          'status' in reply && reply.status === 404,
+          `模块 ${mod.key} 的 fallback ${fb.prefix} 对未知 POST 须返回 404（若承载写路由请显式声明或导出只读路径表）`,
+        );
+      }
+    }
+
+    // 6. 核对所有 tradeRequestReaders[*].writePaths 均映射到已纳管高危写路由，且原路径与版本化路径一致。
+    const matchedReaderPaths = new Set<string>();
+    for (const [domain, reader] of Object.entries(tradeReaders)) {
+      for (const wp of reader?.writePaths ?? []) {
+        const samples = typeof wp === 'string' ? [wp] : expandRegexRouteSamples(wp);
+        for (const sample of samples) {
+          const versioned = tradeRequestWritePath(sample);
+          const directMatch = classifyHighRiskWrite('POST', sample);
+          const versionedMatch = classifyHighRiskWrite('POST', versioned);
+          assert.ok(directMatch !== null, `交易写域 ${domain} 的路径 POST ${sample} 必须受 Step-Up 保护`);
+          assert.deepEqual(versionedMatch, directMatch, `交易写域 ${domain} 版本化路径 ${versioned} 与原路径 ${sample} 分类必须一致`);
+          assert.ok(
+            routes.some(r => r.method === 'POST' && r.path === sample),
+            `交易写域 ${domain} 注册的 writePath ${sample} 未在服务端写路由集中出现`,
+          );
+          matchedReaderPaths.add(sample);
+        }
+      }
+    }
+    assert.ok(matchedReaderPaths.size >= 40, `预期覆盖至少 40 条版本化交易写路径，实际 ${matchedReaderPaths.size}`);
+
+    // 7. 核对全部 18 个 DEX_COMMANDS 的 commands/v1/* 与直连兼容路径策略及 scope 完全一致。
+    for (const op of DEX_OPERATIONS) {
+      const cmdPath = `/api/varlighter/commands/v1/${op}` as const;
+      const directPath = `/api/varlighter/${DEX_COMMANDS[op].path}` as const;
+      const cmdHr = classifyHighRiskWrite('POST', cmdPath);
+      const directHr = classifyHighRiskWrite('POST', directPath);
+      assert.equal(cmdHr?.category ?? null, directHr?.category ?? null, `DEX ${op}: ${cmdPath} 与 ${directPath} 分类不一致`);
+      if (cmdHr && directHr) {
+        assert.equal(stepUpScope(cmdHr.canonicalPath), stepUpScope(directHr.canonicalPath), `DEX ${op}: ${cmdPath} 与 ${directPath} scope 不一致`);
+      }
+    }
+
+    // 8. 核对全部豁免条目均带清晰中文理由。
+    for (const rule of EXEMPT_WRITE_ROUTES) {
+      assert.ok(rule.rationale.trim().length >= 6, `豁免规则 ${rule.id} 缺少充分理由说明`);
+    }
+
+    // 9. 运行可执行全覆盖审计门禁：0 未分类、0 冲突、0 重复、0 版本不一致、0 豁免死条目、0 高危死条目！
+    const report = auditWriteRoutePolicy(routes);
+    assert.deepEqual(report.unclassified, [], `发现未分类的生产写路由：${JSON.stringify(report.unclassified)}`);
+    assert.deepEqual(report.overlapping, [], `发现同时命中高危与豁免的冲突路由：${JSON.stringify(report.overlapping)}`);
+    assert.deepEqual(report.duplicateExemptMatches, [], `发现命中多条豁免规则的重复路由：${JSON.stringify(report.duplicateExemptMatches)}`);
+    assert.deepEqual(report.duplicateExemptIds, [], `EXEMPT_WRITE_ROUTES 存在重复 id：${JSON.stringify(report.duplicateExemptIds)}`);
+    assert.deepEqual(report.versionMismatch, [], `原路径与版本化路径策略不一致：${JSON.stringify(report.versionMismatch)}`);
+    assert.deepEqual(report.deadExemptRules, [], `EXEMPT_WRITE_ROUTES 存在未命中任何真实路由的死条目：${JSON.stringify(report.deadExemptRules)}`);
+    assert.deepEqual(report.deadHighRiskEntries, [], `HIGH_RISK_POLICY_ENTRIES 存在未命中任何真实路由的死条目：${JSON.stringify(report.deadHighRiskEntries)}`);
+    assert.equal(report.ok, true);
+    assert.ok(report.totalRoutes >= 180, `生产写路由总数异常偏低：${report.totalRoutes}`);
+    assert.ok(report.highRiskCount >= 90 && report.exemptCount >= 90, `高危(${report.highRiskCount})与豁免(${report.exemptCount})计数应与实装一致`);
+  } finally {
+    cleanup();
+  }
+});
+
+test('Issue #268: 独立期望分类矩阵、方法/规范化路径一致性与未分类/死条目/冲突反例检出', () => {
+  // 独立手写期望矩阵（不从 HIGH_RISK_RULES 自动推导），逐条审查补齐的高危写入口及其分级 scope。
+  const expectedNewHighRisk: readonly { path: `/api/${string}`; category: string; scope: string; versioned?: boolean }[] = [
+    // 日常交易控制（trade scope，可复用交易模式）
+    { path: '/api/native-spread/stop', category: 'emergency_stop', scope: 'trade', versioned: true },
+    { path: `/api/oil/rules/${SAMPLE_UUID}/disable`, category: 'emergency_stop', scope: 'trade', versioned: true },
+    { path: `/api/options/tasks/${SAMPLE_HEX16}/stop`, category: 'emergency_stop', scope: 'trade', versioned: true },
+    { path: '/api/options/rfq', category: 'live_start', scope: 'trade', versioned: true },
+    { path: '/api/options/rfq/cancel', category: 'emergency_stop', scope: 'trade', versioned: true },
+    { path: '/api/apyx/exec/pause', category: 'emergency_stop', scope: 'trade', versioned: true },
+    { path: '/api/apyx/exec/stop', category: 'emergency_stop', scope: 'trade', versioned: true },
+    { path: '/api/apyx/flash-loop/pause', category: 'emergency_stop', scope: 'trade', versioned: true },
+    { path: '/api/apyx/flash-loop/stop', category: 'emergency_stop', scope: 'trade', versioned: true },
+    // 人工核清 / 强放 / 规则删除 / 熔断基线重置 / 日报机器人凭据（standard scope，须短时校验，不放宽到交易模式）
+    { path: `/api/jobs/${SAMPLE_UUID}/acknowledge`, category: 'force_unwind', scope: 'standard', versioned: true },
+    { path: '/api/native-spread/manual-position', category: 'force_unwind', scope: 'standard' },
+    { path: `/api/oil/rules/${SAMPLE_UUID}/reset`, category: 'force_unwind', scope: 'standard', versioned: true },
+    { path: `/api/oil/rules/${SAMPLE_UUID}/delete`, category: 'live_start', scope: 'standard', versioned: true },
+    { path: `/api/exdiv-arb/positions/${SAMPLE_EXDIV_POS}/reconcile`, category: 'force_unwind', scope: 'standard', versioned: true },
+    { path: `/api/exdiv-arb/positions/${SAMPLE_EXDIV_POS}/dismiss`, category: 'force_unwind', scope: 'standard', versioned: true },
+    { path: `/api/exdiv-arb/positions/${SAMPLE_EXDIV_POS}/sync-remote`, category: 'force_unwind', scope: 'standard', versioned: true },
+    { path: `/api/exdiv-arb/auto-rules/${SAMPLE_SLUG}/delete`, category: 'live_start', scope: 'standard' },
+    { path: `/api/apyx/exec/positions/${SAMPLE_UUID}/dismiss`, category: 'force_unwind', scope: 'standard', versioned: true },
+    { path: `/api/apyx/flash-loop/positions/${SAMPLE_UUID}/dismiss`, category: 'force_unwind', scope: 'standard', versioned: true },
+    { path: '/api/apyx/flash-loop/reset-reverts', category: 'live_start', scope: 'standard', versioned: true },
+    { path: '/api/apyx/reset-vault-rate-peak', category: 'live_start', scope: 'standard' },
+    { path: '/api/apyx/exec/reset-supply-baseline', category: 'live_start', scope: 'standard' },
+    { path: '/api/varlighter/live/dismiss', category: 'force_unwind', scope: 'standard' },
+    { path: '/api/varlighter/commands/v1/live-dismiss', category: 'force_unwind', scope: 'standard' },
+    { path: '/api/varlighter/scalp/dismiss', category: 'force_unwind', scope: 'standard' },
+    { path: '/api/varlighter/commands/v1/scalp-dismiss', category: 'force_unwind', scope: 'standard' },
+    { path: '/api/varlighter/order-bench/reconcile', category: 'force_unwind', scope: 'standard' },
+    { path: '/api/varlighter/commands/v1/order-bench-reconcile', category: 'force_unwind', scope: 'standard' },
+    { path: '/api/varlighter/order-bench/settle', category: 'force_unwind', scope: 'standard' },
+    { path: '/api/varlighter/commands/v1/order-bench-settle', category: 'force_unwind', scope: 'standard' },
+    { path: '/api/daily-report/robot', category: 'alert_fallback', scope: 'standard' },
+    { path: '/api/daily-report/robot/remove', category: 'alert_fallback', scope: 'standard' },
+  ];
+
+  for (const item of expectedNewHighRisk) {
+    const candidates: string[] = [item.path, `${item.path}?foo=1#frag`];
+    if (item.versioned) candidates.push(tradeRequestWritePath(item.path));
+    for (const candidate of candidates) {
+      // GET/HEAD/OPTIONS 绝不误阻
+      for (const safeMethod of ['GET', 'HEAD', 'OPTIONS', 'get', 'head', 'options']) {
+        assert.equal(classifyHighRiskWrite(safeMethod, candidate), null, `${safeMethod} ${candidate} 不得触发 Step-Up`);
+      }
+      // POST/PUT/DELETE/PATCH 与小写方法保持同一策略
+      for (const writeMethod of ['POST', 'PUT', 'DELETE', 'PATCH', 'post']) {
+        const matched = classifyHighRiskWrite(writeMethod, candidate);
+        assert.ok(matched !== null, `${writeMethod} ${candidate} 必须识别为高危写入口`);
+        assert.equal(matched.category, item.category, `${writeMethod} ${candidate} 类别应为 ${item.category}`);
+        assert.equal(matched.canonicalPath, item.path, `${writeMethod} ${candidate} 规范路径应为 ${item.path}`);
+        assert.equal(stepUpScope(matched.canonicalPath), item.scope, `${writeMethod} ${candidate} scope 应为 ${item.scope}`);
+      }
+    }
+  }
+
+  // 路径点段规范化与大小写一致性（防 `..` 与大写动作绕过）
+  assert.equal(normalizeWritePath('/api/preview/../confirm?x=1'), '/api/confirm');
+  assert.equal(normalizeWritePath('/api/trade-requests/v1/write/preview/../confirm#h'), '/api/confirm');
+  assert.equal(classifyHighRiskWrite('POST', '/api/preview/../confirm')?.category, 'live_start');
+  assert.equal(classifyHighRiskWrite('POST', '/api/trade-requests/v1/write/preview/../native-spread/stop')?.category, 'emergency_stop');
+  assert.equal(classifyHighRiskWrite('POST', `/api/jobs/${SAMPLE_UUID}/ACKNOWLEDGE`)?.category, 'force_unwind');
+  assert.equal(classifyHighRiskWrite('POST', `/api/oil/rules/${SAMPLE_UUID}/DISABLE`)?.category, 'emergency_stop');
+  assert.equal(stepUpScope(`/api/oil/rules/${SAMPLE_UUID}/DISABLE`), 'trade');
+
+  // 独立期望豁免样本：明确只读预览/查询/刷新、纯观察/模拟盘、安全刹车与降权操作不被误阻
+  const expectedExemptSamples: readonly { method: WriteRouteMethod; path: `/api/${string}`; expectedReason: string }[] = [
+    { method: 'POST', path: '/api/preview', expectedReason: 'readonly_preview' },
+    { method: 'POST', path: '/api/session/logout', expectedReason: 'session_lifecycle' },
+    { method: 'POST', path: '/api/session/logout-all', expectedReason: 'session_lifecycle' },
+    { method: 'POST', path: '/api/read-token/revoke', expectedReason: 'session_lifecycle' },
+    { method: 'POST', path: '/api/crossex/seal', expectedReason: 'safety_brake_only' },
+    { method: 'POST', path: '/api/apyx/exec/cancel-auto-resume', expectedReason: 'safety_brake_only' },
+    { method: 'POST', path: '/api/apyx/flash-loop/cancel-auto-resume', expectedReason: 'safety_brake_only' },
+    { method: 'POST', path: '/api/oil/rules', expectedReason: 'observe_or_paper' },
+    { method: 'POST', path: `/api/oil/rules/${SAMPLE_UUID}/update`, expectedReason: 'observe_or_paper' },
+    { method: 'POST', path: `/api/oil/rules/${SAMPLE_UUID}/stop`, expectedReason: 'observe_or_paper' },
+    { method: 'POST', path: `/api/oil/rules/${SAMPLE_UUID}/observe`, expectedReason: 'observe_or_paper' },
+    { method: 'POST', path: '/api/varlighter/maker/reset-paper', expectedReason: 'observe_or_paper' },
+    { method: 'POST', path: '/api/varlighter/commands/v1/maker-reset-paper', expectedReason: 'observe_or_paper' },
+    { method: 'POST', path: '/api/monitor/perpetual/metrics', expectedReason: 'readonly_query' },
+    { method: 'PUT', path: '/api/ticker-tape/config', expectedReason: 'ui_preference' },
+    { method: 'POST', path: '/api/replay/run', expectedReason: 'observe_or_paper' },
+  ];
+  for (const sample of expectedExemptSamples) {
+    assert.equal(classifyHighRiskWrite(sample.method, sample.path), null, `${sample.method} ${sample.path} 不应误触高危二次校验`);
+    const hits = matchExemptWriteRoutes(sample.method, sample.path);
+    assert.equal(hits.length, 1, `${sample.method} ${sample.path} 须命中唯一豁免条目`);
+    assert.equal(hits[0]!.reason, sample.expectedReason, `${sample.method} ${sample.path} 豁免原因分类不符`);
+  }
+
+  // 反例检验 1：新增一条未声明的实际写路由 -> 覆盖门禁立即失败；补入豁免或高危分类后恢复通过！
+  const { routes: realRoutes, cleanup } = collectProductionWriteRoutes();
+  try {
+    const syntheticRoute: AuditedWriteRoute = { source: 'synthetic', method: 'POST', path: '/api/synthetic/new-write' };
+    const failedNew = auditWriteRoutePolicy([...realRoutes, syntheticRoute]);
+    assert.equal(failedNew.ok, false);
+    assert.deepEqual(failedNew.unclassified, [{ source: 'synthetic', method: 'POST', path: '/api/synthetic/new-write' }]);
+
+    const recoveredByExempt = auditWriteRoutePolicy([...realRoutes, syntheticRoute], {
+      exemptRoutes: [
+        ...EXEMPT_WRITE_ROUTES,
+        { id: 'synthetic:exempt', method: 'POST', path: '/api/synthetic/new-write', reason: 'readonly_query', rationale: '反例测试新增只读豁免' },
+      ],
+    });
+    assert.equal(recoveredByExempt.ok, true, '将新增写路由登记至豁免清单后门禁应恢复通过');
+
+    const recoveredByHighRisk = auditWriteRoutePolicy([...realRoutes, syntheticRoute], {
+      classify: (method, path) => {
+        if (normalizeWritePath(path) === '/api/synthetic/new-write') {
+          return { category: 'live_start', label: '测试高危', canonicalPath: '/api/synthetic/new-write', requireTotpWhen2fa: false };
+        }
+        return classifyHighRiskWrite(method, path);
+      },
+      highRiskEntries: [
+        ...HIGH_RISK_POLICY_ENTRIES,
+        { id: 'exact:live_start:/api/synthetic/new-write', category: 'live_start', path: '/api/synthetic/new-write' },
+      ],
+    });
+    assert.equal(recoveredByHighRisk.ok, true, '将新增写路由纳入高危分类后门禁应恢复通过');
+
+    // 反例检验 2：删除一条已登记豁免路由 -> deadExemptRules 检出死条目。
+    const withoutPreview = realRoutes.filter(r => !(r.method === 'POST' && r.path === '/api/preview'));
+    const deadExempt = auditWriteRoutePolicy(withoutPreview);
+    assert.equal(deadExempt.ok, false);
+    assert.ok(deadExempt.deadExemptRules.includes('exec:preview'), '移除 /api/preview 须检出死豁免条目 exec:preview');
+
+    // 反例检验 3：删除一条高危精确路径与一条高危正则分支 -> deadHighRiskEntries 均检出死条目。
+    const withoutHighRisk = realRoutes.filter(
+      r => r.path !== '/api/mev/live/stop' && r.path !== `/api/exdiv-arb/positions/${SAMPLE_EXDIV_POS}/sync-remote`,
+    );
+    const deadHr = auditWriteRoutePolicy(withoutHighRisk);
+    assert.equal(deadHr.ok, false);
+    assert.ok(deadHr.deadHighRiskEntries.includes('exact:emergency_stop:/api/mev/live/stop'), '移除精确高危路由须检出死规则');
+    assert.ok(deadHr.deadHighRiskEntries.includes('pattern:exdiv_position_sync_remote'), '移除正则高危路由须检出死规则');
+
+    // 反例检验 4：豁免清单误录入已纳管高危路径 -> overlapping 检出冲突。
+    const overlapReport = auditWriteRoutePolicy(realRoutes, {
+      exemptRoutes: [
+        ...EXEMPT_WRITE_ROUTES,
+        { id: 'bad:overlap_confirm', method: 'POST', path: '/api/confirm', reason: 'readonly_preview', rationale: '错误冲突测试' },
+      ],
+    });
+    assert.equal(overlapReport.ok, false);
+    assert.ok(overlapReport.overlapping.some(item => item.path === '/api/confirm' && item.exemptId === 'bad:overlap_confirm'));
+
+    // 反例检验 5：原路径与版本化路径策略分歧 -> versionMismatch 检出。
+    const mismatchReport = auditWriteRoutePolicy(realRoutes, {
+      classify: (method, path) => (path.startsWith('/api/trade-requests/v1/write/') ? null : classifyHighRiskWrite(method, path)),
+    });
+    assert.equal(mismatchReport.ok, false);
+    assert.ok(mismatchReport.versionMismatch.length > 0, '版本化写路径遗漏高危分类须触发 versionMismatch');
+  } finally {
+    cleanup();
+  }
+});
+
+test('Issue #268: 真实 HTTP 门禁验证（补齐高危路由无令牌/错会话/过期/错 scope 拒绝且业务为 0，有效令牌/交易模式与豁免放行，无/有 2FA 与审计零泄露）', async t => {
+  const dir = makeDir('tp-sec-268-http-');
+  const h = createHarness();
+  bindAccounts(h.ex);
+  let now = 1_700_800_000_000;
+
+  const calls = new Map<string, number>();
+  const bump = (path: string) => { calls.set(path, (calls.get(path) ?? 0) + 1); return { status: 200, body: { ok: true, path } }; };
+  const totalCalls = () => [...calls.values()].reduce((sum, n) => sum + n, 0);
+
+  const guardedTradePaths: readonly { path: `/api/${string}`; versioned?: `/api/${string}`; category: string }[] = [
+    { path: '/api/native-spread/stop', versioned: tradeRequestWritePath('/api/native-spread/stop') as `/api/${string}`, category: 'emergency_stop' },
+    { path: `/api/oil/rules/${SAMPLE_UUID}/disable`, versioned: tradeRequestWritePath(`/api/oil/rules/${SAMPLE_UUID}/disable`) as `/api/${string}`, category: 'emergency_stop' },
+    { path: `/api/options/tasks/${SAMPLE_HEX16}/stop`, versioned: tradeRequestWritePath(`/api/options/tasks/${SAMPLE_HEX16}/stop`) as `/api/${string}`, category: 'emergency_stop' },
+    { path: '/api/options/rfq', versioned: tradeRequestWritePath('/api/options/rfq') as `/api/${string}`, category: 'live_start' },
+    { path: '/api/options/rfq/cancel', versioned: tradeRequestWritePath('/api/options/rfq/cancel') as `/api/${string}`, category: 'emergency_stop' },
+    { path: '/api/apyx/exec/pause', versioned: tradeRequestWritePath('/api/apyx/exec/pause') as `/api/${string}`, category: 'emergency_stop' },
+    { path: '/api/apyx/flash-loop/stop', versioned: tradeRequestWritePath('/api/apyx/flash-loop/stop') as `/api/${string}`, category: 'emergency_stop' },
+  ];
+
+  const guardedStandardPaths: readonly { path: `/api/${string}`; versioned?: `/api/${string}`; category: string }[] = [
+    { path: `/api/jobs/${SAMPLE_UUID}/acknowledge`, versioned: tradeRequestWritePath(`/api/jobs/${SAMPLE_UUID}/acknowledge`) as `/api/${string}`, category: 'force_unwind' },
+    { path: '/api/native-spread/manual-position', category: 'force_unwind' },
+    { path: `/api/oil/rules/${SAMPLE_UUID}/reset`, versioned: tradeRequestWritePath(`/api/oil/rules/${SAMPLE_UUID}/reset`) as `/api/${string}`, category: 'force_unwind' },
+    { path: `/api/oil/rules/${SAMPLE_UUID}/delete`, versioned: tradeRequestWritePath(`/api/oil/rules/${SAMPLE_UUID}/delete`) as `/api/${string}`, category: 'live_start' },
+    { path: `/api/exdiv-arb/positions/${SAMPLE_EXDIV_POS}/reconcile`, versioned: tradeRequestWritePath(`/api/exdiv-arb/positions/${SAMPLE_EXDIV_POS}/reconcile`) as `/api/${string}`, category: 'force_unwind' },
+    { path: `/api/exdiv-arb/positions/${SAMPLE_EXDIV_POS}/dismiss`, versioned: tradeRequestWritePath(`/api/exdiv-arb/positions/${SAMPLE_EXDIV_POS}/dismiss`) as `/api/${string}`, category: 'force_unwind' },
+    { path: `/api/exdiv-arb/positions/${SAMPLE_EXDIV_POS}/sync-remote`, versioned: tradeRequestWritePath(`/api/exdiv-arb/positions/${SAMPLE_EXDIV_POS}/sync-remote`) as `/api/${string}`, category: 'force_unwind' },
+    { path: `/api/exdiv-arb/auto-rules/${SAMPLE_SLUG}/delete`, category: 'live_start' },
+    { path: `/api/apyx/exec/positions/${SAMPLE_UUID}/dismiss`, versioned: tradeRequestWritePath(`/api/apyx/exec/positions/${SAMPLE_UUID}/dismiss`) as `/api/${string}`, category: 'force_unwind' },
+    { path: `/api/apyx/flash-loop/positions/${SAMPLE_UUID}/dismiss`, versioned: tradeRequestWritePath(`/api/apyx/flash-loop/positions/${SAMPLE_UUID}/dismiss`) as `/api/${string}`, category: 'force_unwind' },
+    { path: '/api/apyx/flash-loop/reset-reverts', versioned: tradeRequestWritePath('/api/apyx/flash-loop/reset-reverts') as `/api/${string}`, category: 'live_start' },
+    { path: '/api/apyx/reset-vault-rate-peak', category: 'live_start' },
+    { path: '/api/apyx/exec/reset-supply-baseline', category: 'live_start' },
+    { path: '/api/varlighter/live/dismiss', category: 'force_unwind' },
+    { path: '/api/varlighter/commands/v1/live-dismiss', category: 'force_unwind' },
+    { path: '/api/varlighter/scalp/dismiss', category: 'force_unwind' },
+    { path: '/api/varlighter/commands/v1/scalp-dismiss', category: 'force_unwind' },
+    { path: '/api/varlighter/order-bench/reconcile', category: 'force_unwind' },
+    { path: '/api/varlighter/commands/v1/order-bench-reconcile', category: 'force_unwind' },
+    { path: '/api/varlighter/order-bench/settle', category: 'force_unwind' },
+    { path: '/api/varlighter/commands/v1/order-bench-settle', category: 'force_unwind' },
+    { path: '/api/daily-report/robot', category: 'alert_fallback' },
+    { path: '/api/daily-report/robot/remove', category: 'alert_fallback' },
+  ];
+
+  const exemptPaths: readonly { method: 'POST' | 'PUT'; path: `/api/${string}` }[] = [
+    { method: 'POST', path: '/api/crossex/seal' },
+    { method: 'POST', path: '/api/apyx/exec/cancel-auto-resume' },
+    { method: 'POST', path: '/api/oil/rules' },
+    { method: 'POST', path: `/api/oil/rules/${SAMPLE_UUID}/observe` },
+    { method: 'POST', path: '/api/varlighter/commands/v1/maker-reset-paper' },
+  ];
+
+  const stubRoutes = [
+    ...guardedTradePaths.filter(item => !item.path.startsWith('/api/jobs/')).map(item => ({ method: 'POST' as const, path: item.path, handle: () => bump(item.path) })),
+    ...guardedStandardPaths.filter(item => !item.path.startsWith('/api/jobs/')).map(item => ({ method: 'POST' as const, path: item.path, handle: () => bump(item.path) })),
+    ...exemptPaths.map(item => ({ method: item.method, path: item.path, handle: () => bump(item.path) })),
+  ];
+
+  const oilRules = createOilRules({ file: join(dir, 'oil-rules.sqlite'), venues: ['binance'], books: () => [] });
+  const security = createSecurityRuntime({ dir, password: PASSWORD_HASH, now: () => now, log() {} });
+  const server = createExecutorServer({
+    executor: h.ex,
+    accessToken: ACCESS_TOKEN,
+    password: PASSWORD_HASH,
+    security: security.bridge,
+    moduleHttp: registerModuleHttp([{ key: 'policy-fixture', enabled: () => true, routes: stubRoutes }]),
+    tradeRequests: { ...independentTradeRequestReaders({}), 'oil-rules': oilRules.tradeRequests },
+    views: {
+      tickerTapeConfig: {
+        view: () => ({
+          schemaVersion: 1,
+          config: { schemaVersion: 1, sections: { perpetual: true, oil: false, goldoil: false, hynix: false, anthropic: false, optionsIv: false }, symbols: [], autoImportPositions: false, pinPositionsFirst: false, markPositions: false, speed: 'normal', revision: 1, updatedAt: null },
+          defaults: { schemaVersion: 1, sections: { perpetual: true, oil: false, goldoil: false, hynix: false, anthropic: false, optionsIv: false }, symbols: [], autoImportPositions: false, pinPositionsFirst: false, markPositions: false, speed: 'normal' },
+          sectionsAvailable: { perpetual: false, oil: false, goldoil: false, hynix: false, anthropic: false, optionsIv: false },
+          detectedPositions: { symbols: [], unmappedCount: 0, sourcesReady: false },
+          availableSymbols: [],
+          storageError: null,
+        }),
+        save: () => {
+          bump('/api/ticker-tape/config');
+          return {
+            conflict: false,
+            view: {
+              schemaVersion: 1,
+              config: { schemaVersion: 1, sections: { perpetual: true, oil: false, goldoil: false, hynix: false, anthropic: false, optionsIv: false }, symbols: [], autoImportPositions: false, pinPositionsFirst: false, markPositions: false, speed: 'normal', revision: 2, updatedAt: now },
+              defaults: { schemaVersion: 1, sections: { perpetual: true, oil: false, goldoil: false, hynix: false, anthropic: false, optionsIv: false }, symbols: [], autoImportPositions: false, pinPositionsFirst: false, markPositions: false, speed: 'normal' },
+              sectionsAvailable: { perpetual: false, oil: false, goldoil: false, hynix: false, anthropic: false, optionsIv: false },
+              detectedPositions: { symbols: [], unmappedCount: 0, sourcesReady: false },
+              availableSymbols: [],
+              storageError: null,
+            },
+          };
+        },
+      },
+    },
+    log() {},
+  });
+  const { base } = await listenServer(server);
+  t.after(async () => {
+    await closeServer(server);
+    security.close();
+    oilRules.close();
+    h.dispose();
+    removeTempDir(dir);
+  });
+
+  const cookieA = await loginCookie(base, ACCESS_TOKEN);
+  const cookieB = await loginCookie(base, ACCESS_TOKEN);
+  const sendReq = (
+    path: string,
+    cookie: string,
+    { method = 'POST', body = { requestId: `exec-v1-${SAMPLE_UUID}` }, token, userAgent = 'policy-http-ua' }: { method?: 'POST' | 'PUT'; body?: unknown; token?: string; userAgent?: string } = {},
+  ) => fetch(`${base}${path}`, {
+    method,
+    headers: {
+      cookie,
+      'user-agent': userAgent,
+      'content-type': 'application/json',
+      'x-pa-executor': '1',
+      ...(token ? { [STEP_UP_HEADER]: token } : {}),
+    },
+    body: JSON.stringify(body),
+  });
+
+  // 1. 未开启 2FA 且未开启密码二次校验：所有新纳管路由与豁免路由均平滑放行。
+  assert.equal((await sendReq('/api/native-spread/stop', cookieA)).status, 200);
+  assert.equal((await sendReq('/api/daily-report/robot', cookieA)).status, 200);
+  assert.equal((await sendReq('/api/crossex/seal', cookieA)).status, 200);
+  assert.equal((await sendReq('/api/ticker-tape/config', cookieA, { method: 'PUT' })).status, 200);
+  calls.clear();
+
+  // 2. 无 2FA 但开启「未开 2FA 要求密码二次校验」：无令牌拒绝且业务为 0，密码令牌放行，豁免路由照常 200。
+  assert.equal((await sendReq('/api/security/settings', cookieA, { body: { requireStepUpWithout2fa: true } })).status, 200);
+  const passBlocked = await sendReq(`/api/exdiv-arb/positions/${SAMPLE_EXDIV_POS}/dismiss`, cookieA);
+  assert.equal(passBlocked.status, 403);
+  const passBlockedBody = await passBlocked.json() as { code: string; methods: string[]; category: string; scope: string };
+  assert.equal(passBlockedBody.code, 'step_up_required');
+  assert.deepEqual(passBlockedBody.methods, ['password']);
+  assert.equal(passBlockedBody.category, 'force_unwind');
+  assert.equal(passBlockedBody.scope, 'standard');
+  assert.equal(totalCalls(), 0, '无密码 Step-Up 时不得触达业务处理器');
+  assert.equal((await sendReq('/api/apyx/exec/cancel-auto-resume', cookieA)).status, 200, '豁免路由不受密码二次校验阻塞');
+  const passStepUp = await sendReq('/api/security/step-up', cookieA, { body: { password: PASSWORD, scope: 'standard' } });
+  assert.equal(passStepUp.status, 200);
+  const passToken = ((await passStepUp.json()) as { token: string }).token;
+  assert.equal((await sendReq(`/api/exdiv-arb/positions/${SAMPLE_EXDIV_POS}/dismiss`, cookieA, { token: passToken })).status, 200);
+  assert.equal(calls.get(`/api/exdiv-arb/positions/${SAMPLE_EXDIV_POS}/dismiss`), 1);
+  calls.clear();
+
+  // 3. 开启 2FA：绑定后旧密码令牌立即作废。
+  const setupRes = await sendReq('/api/security/totp/setup', cookieA, { body: {}, token: passToken });
+  assert.equal(setupRes.status, 200);
+  const { secretBase32 } = await setupRes.json() as { secretBase32: string };
+  const confirmTotp = generateTotp(secretBase32, now);
+  assert.equal((await sendReq('/api/security/totp/confirm', cookieA, { body: { code: confirmTotp }, token: passToken })).status, 200);
+
+  // 3a. 无令牌调用全部新纳管路由（含原路径与版本化路径）-> 全部 403 step_up_required，业务处理器调用为 0！
+  for (const item of [...guardedTradePaths, ...guardedStandardPaths]) {
+    const expectedScope = guardedTradePaths.includes(item) ? 'trade' : 'standard';
+    for (const target of item.versioned ? [item.path, item.versioned] : [item.path]) {
+      const res = await sendReq(target, cookieA);
+      assert.equal(res.status, 403, `开启 2FA 后无令牌调用 POST ${target} 须返回 403`);
+      const errBody = await res.json() as { code: string; category: string; scope: string };
+      assert.equal(errBody.code, 'step_up_required', `POST ${target} 须返回 step_up_required`);
+      assert.equal(errBody.category, item.category, `POST ${target} 类别不符`);
+      assert.equal(errBody.scope, expectedScope, `POST ${target} scope 不符`);
+    }
+  }
+  assert.equal(totalCalls(), 0, '全部被拒高危写请求的业务执行次数必须严格为 0');
+
+  // 3b. 豁免写路由在开启 2FA 后仍可无 Step-Up 放行。
+  for (const ex of exemptPaths) {
+    assert.equal((await sendReq(ex.path, cookieA, { method: ex.method })).status, 200, `豁免路由 ${ex.method} ${ex.path} 不应被 2FA 误阻`);
+  }
+  assert.equal((await sendReq('/api/ticker-tape/config', cookieA, { method: 'PUT' })).status, 200);
+  calls.clear();
+
+  // 3c. 开启交易模式（trade scope）：仅放行日常交易控制路由，严格拦截所有人工核清/熔断基线/日报机器人等 standard 路由！
+  now += 30_000;
+  const tradeModeTotp = generateTotp(secretBase32, now);
+  const modeRes = await sendReq('/api/security/step-up', cookieA, { body: { code: tradeModeTotp, scope: 'trade', tradingMode: true } });
+  assert.equal(modeRes.status, 200);
+  const cookieATrade = `${cookieA}; ${modeRes.headers.get('set-cookie')!.split(';', 1)[0]!}`;
+
+  for (const item of guardedTradePaths) {
+    for (const target of item.versioned ? [item.path, item.versioned] : [item.path]) {
+      const res = await sendReq(target, cookieATrade);
+      assert.equal(res.status, 200, `交易模式应放行日常交易控制 POST ${target}`);
+    }
+  }
+  assert.equal(totalCalls(), guardedTradePaths.reduce((n, item) => n + (item.versioned ? 2 : 1), 0));
+  calls.clear();
+
+  for (const item of guardedStandardPaths) {
+    for (const target of item.versioned ? [item.path, item.versioned] : [item.path]) {
+      const res = await sendReq(target, cookieATrade);
+      assert.equal(res.status, 403, `交易模式不得放行短时人工核清/凭据路由 POST ${target}`);
+      const errBody = await res.json() as { code: string; scope: string };
+      assert.equal(errBody.code, 'step_up_required');
+      assert.equal(errBody.scope, 'standard');
+    }
+  }
+  assert.equal(totalCalls(), 0, '交易模式越权访问 standard 路由的业务调用必须为 0');
+
+  // 3d. 签发 standard 令牌（同浏览器携带交易模式 Cookie）：错会话拒绝（0 调用）、本会话放行全部 standard 路由、过期后拒绝（0 调用）。
+  now += 30_000;
+  const stdTotp = generateTotp(secretBase32, now);
+  const stdRes = await sendReq('/api/security/step-up', cookieATrade, { body: { code: stdTotp, scope: 'standard' } });
+  assert.equal(stdRes.status, 200);
+  const stdToken = ((await stdRes.json()) as { token: string }).token;
+
+  const wrongSession = await sendReq('/api/daily-report/robot', cookieB, { token: stdToken });
+  assert.equal(wrongSession.status, 403);
+  assert.equal(((await wrongSession.json()) as { code: string }).code, 'step_up_required');
+  assert.equal(totalCalls(), 0, '跨会话复用的 Step-Up 令牌必须被拒绝且业务为 0');
+
+  for (const item of guardedStandardPaths.filter(x => !x.path.startsWith('/api/jobs/'))) {
+    for (const target of item.versioned ? [item.path, item.versioned] : [item.path]) {
+      const res = await sendReq(target, cookieATrade, { token: stdToken });
+      assert.equal(res.status, 200, `有效 standard 令牌应放行 POST ${target}`);
+    }
+  }
+  // /api/jobs/:id/acknowledge 经真实 executionHttp 路由，无该 job 时透传业务 404（已通过 Step-Up，不再 403）
+  const ackPassedGate = await sendReq(`/api/jobs/${SAMPLE_UUID}/acknowledge`, cookieATrade, { token: stdToken });
+  assert.notEqual(ackPassedGate.status, 403, '有效 standard 令牌应通过 /api/jobs/:id/acknowledge 的 Step-Up 门禁');
+  calls.clear();
+
+  // 超过 5 分钟有效期 -> 立即 403 且业务为 0
+  now += 6 * 60_000;
+  const expiredRes = await sendReq('/api/daily-report/robot', cookieATrade, { token: stdToken });
+  assert.equal(expiredRes.status, 403);
+  assert.equal(((await expiredRes.json()) as { code: string }).code, 'step_up_required');
+  assert.equal(totalCalls(), 0, '过期 Step-Up 令牌必须被拒绝且业务为 0');
+
+  // 4. 审计日志哈希链完整且绝不记录密码、TOTP 码或 Step-Up 令牌原文。
+  const auditView = security.audit.query({ limit: 500 });
+  assert.equal(auditView.chain.ok, true);
+  const dump = JSON.stringify(auditView);
+  for (const secret of [PASSWORD, secretBase32, confirmTotp, tradeModeTotp, stdTotp, passToken, stdToken]) {
+    assert.equal(dump.includes(secret), false, `审计日志不得泄露敏感凭据/令牌：${secret}`);
   }
 });

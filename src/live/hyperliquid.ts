@@ -10,7 +10,7 @@ import { verifiedEquityTicker } from '../vendor/perpetual-equities.mjs';
 import { exchange, isRecord, type FetchLike, type HttpReply } from './http.ts';
 import { verifyHyperliquidAgent, HyperliquidAgentDenied, type HyperliquidKey } from './hyperliquid-account.ts';
 import { HYPERLIQUID_DEXES, HYPERLIQUID_EQUITY_DEX, HYPERLIQUID_EXCHANGE_URL, HYPERLIQUID_XYZ_DEX, createHyperliquidMarket, hlXyzCoinOf, hyperliquidCoinOf, hyperliquidInstrument, hyperliquidMarketPrice, hyperliquidPriceValid, type HyperliquidAnyDex, type HyperliquidContract, type HyperliquidMarket } from './hyperliquid-market.ts';
-import { cancelByCloidAction, iocOrderActionText, signL1Action, type PackValue } from './hyperliquid-signing.ts';
+import { cancelByCloidAction, floatToWire, iocOrderAction, iocOrderActionText, signL1Action, type PackValue } from './hyperliquid-signing.ts';
 import { isNativeSymbol, verifiedEquityBase } from './native-symbols.ts';
 import { PreflightError } from './permissions.ts';
 import { ShapeError, amount, cashAmount, checkedOrderId, describe, identifier, list, millis, optionalCash, optionalPositiveCash, record } from './values.ts';
@@ -224,7 +224,11 @@ function buildHyperliquidConnector(options: HyperliquidConnectorOptions, profile
         if (cmp(amount(inner.limitPx, '委托价格'), request.limitPrice) !== 0) throw new ShapeError('委托的限价与请求不一致');
       }
       if (inner.tif !== undefined && inner.tif !== null) {
-        if (inner.tif !== 'Ioc' && inner.tif !== 'FrontendMarket') throw new ShapeError('委托的有效方式不是 IOC');
+        if (request.timeInForce === 'gtx') {
+          if (inner.tif !== 'Alo') throw new ShapeError('委托的有效方式不是 Alo');
+        } else if (inner.tif !== 'Ioc' && inner.tif !== 'FrontendMarket') {
+          throw new ShapeError('委托的有效方式不是 IOC');
+        }
       }
       const quantity = amount(inner.origSz, '委托数量'), remaining = amount(inner.sz, '剩余数量', 'nonnegative');
       if (cmp(quantity, request.quantity) !== 0 || cmp(remaining, quantity) > 0) throw new ShapeError('委托数量与请求不一致');
@@ -241,7 +245,7 @@ function buildHyperliquidConnector(options: HyperliquidConnectorOptions, profile
       else if (state === 'filled') throw new ShapeError('全部成交的委托仍有剩余数量');
       else status = isZero(filledQuantity) && /Rejected$|^rejected$/.test(state) ? 'rejected' : 'canceled';
       return { clientOrderId: request.clientOrderId, remoteId: id, symbol: request.symbol, side: request.side, quantity, filledQuantity, averagePrice: fills.averagePrice, status, terminal, updatedAt,
-        ...(status === 'rejected' && state === 'iocCancelRejected' ? { reasonCode: 'price_moved' as const }
+        ...(status === 'rejected' && (state === 'iocCancelRejected' || state === 'badAloPxRejected' || state === 'aloPxRejected') ? { reasonCode: 'price_moved' as const }
           : status === 'canceled' && state !== 'canceled' && isZero(filledQuantity) ? { reasonCode: 'non_ioc' as const } : {}) };
     } catch (error) {
       if (error instanceof ShapeError) throw new VenueError(kind, `${profile.label} 委托回报无法使用：${error.message}`);
@@ -266,7 +270,7 @@ function buildHyperliquidConnector(options: HyperliquidConnectorOptions, profile
   const capabilities: ConnectorCapabilities = {
     // 执行器的 34 位客户订单号可逆地压进 32 位十六进制的自编号。
     transport: 'live', clientOrderId: true, queryByClientOrderId: true, cancelByClientOrderId: true, maxClientOrderIdLength: 34,
-    requestValidityMs: REQUEST_VALIDITY_MS,
+    postOnly: true, requestValidityMs: REQUEST_VALIDITY_MS,
   };
 
   const connector: VenueConnector = {
@@ -334,7 +338,12 @@ function buildHyperliquidConnector(options: HyperliquidConnectorOptions, profile
       if (!cloid) return refuse('客户订单号格式无效');
       if (!isNativeSymbol(request.symbol) || !profile.resolveCoin(request.symbol)) refuse(`${request.symbol} 不是可执行合约`);
       try { amount(request.quantity, '数量'); if (request.limitPrice !== null) amount(request.limitPrice, '限价'); } catch { refuse('数量或价格无效'); }
-      if (request.type === 'market' ? request.limitPrice !== null || (request.timeInForce !== undefined && request.timeInForce !== 'ioc') : request.limitPrice === null || request.timeInForce !== 'ioc') refuse('只支持 IOC：限价单须带价格并标明 IOC，市价单不带价格');
+      const postOnly = request.type === 'limit' && request.timeInForce === 'gtx';
+      if (request.type === 'market'
+        ? request.limitPrice !== null || (request.timeInForce !== undefined && request.timeInForce !== 'ioc')
+        : request.limitPrice === null || (request.timeInForce !== 'ioc' && request.timeInForce !== 'gtx')) {
+        refuse('只支持 IOC 或 Alo 只挂单：限价单须带价格并标明 IOC/GTX，市价单不带价格');
+      }
       if (positionMode !== undefined && positionMode !== 'one-way') refuse('持仓模式与已确认的委托不一致');
       if (positionSideOf(request.side, request.reduceOnly) !== request.positionSide) refuse('仓位方向与买卖方向、只减仓标记不一致');
       const key = credentialsOf(binding, true);
@@ -355,7 +364,19 @@ function buildHyperliquidConnector(options: HyperliquidConnectorOptions, profile
         }
       } catch (error) { return refuse(describe(error)); }
       let action: { [key: string]: PackValue };
-      try { action = iocOrderActionText({ asset: contract.asset, isBuy: request.side === 'buy', price, size: request.quantity, reduceOnly: request.reduceOnly, cloid }); }
+      try {
+        if (postOnly) {
+          const wireText = /^(?:0|[1-9]\d*)(?:\.\d{0,7}[1-9])?$/;
+          const numPrice = Number(price), numSize = Number(request.quantity);
+          if (!wireText.test(price) || !wireText.test(request.quantity) || /^0(?:\.0*)?$/.test(price) || /^0(?:\.0*)?$/.test(request.quantity)
+            || floatToWire(numPrice) !== price || floatToWire(numSize) !== request.quantity) {
+            throw new RangeError('Alo 价格或数量文本无效');
+          }
+          action = iocOrderAction([{ asset: contract.asset, isBuy: request.side === 'buy', price: numPrice, size: numSize, reduceOnly: request.reduceOnly, cloid }], 'Alo');
+        } else {
+          action = iocOrderActionText({ asset: contract.asset, isBuy: request.side === 'buy', price, size: request.quantity, reduceOnly: request.reduceOnly, cloid });
+        }
+      }
       catch { return refuse('委托参数无法编码'); }
       const status = statusesOf(await send(binding, key, action, { signal, beforeSend }), 'order', '委托')[0];
       const base = { clientOrderId: request.clientOrderId, symbol: request.symbol, side: request.side, quantity: request.quantity };
@@ -365,7 +386,8 @@ function buildHyperliquidConnector(options: HyperliquidConnectorOptions, profile
           const miss = 'Order could not immediately match against any resting orders.';
           const asset = /\basset=(\d+)\b/.exec(status.error);
           if (!status.error.trim() || (asset && asset[1] !== String(contract.asset))) throw new ShapeError('拒单原因缺失或合约不一致');
-          const priceMoved = status.error === miss || status.error === `${miss} asset=${contract.asset}`;
+          const aloMiss = postOnly && (/^Post[- ]only order would have immediately matched\b/i.test(status.error) || /^(?:badAloPxRejected|aloPxRejected)\b/i.test(status.error));
+          const priceMoved = status.error === miss || status.error === `${miss} asset=${contract.asset}` || aloMiss;
           throw new VenueError('rejected', `${profile.label} 拒绝委托：${scrub(status.error)}`, priceMoved ? { reasonCode: 'price_moved' } : undefined);
         }
         if (isRecord(status.filled)) {

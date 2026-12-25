@@ -1,6 +1,10 @@
 import { CEX_VENUES, VENUES, VENUE_SETTLE_ASSET, type CexVenue, type SettleAsset, type Venue } from '../../../src/contracts.ts';
 import { cmp } from '../../../src/decimal.ts';
-import { NATIVE_FUNDING_MAX_PAIRS, parseNativeTicket, type NativeLadder, type NativeLevel, type NativeOpenStrategyId, type NativePair, type NativeTicket } from '../../../src/native-contracts.ts';
+import {
+  DEX_FUNDING_RULE_VENUES, FIRST_LEG_MAKER_VENUES, FUNDING_RULE_VENUES, NATIVE_FUNDING_MAX_PAIRS,
+  nativeMakerLeadIsShort, parseNativeTicket, supportsFirstLegMaker,
+  type NativeLadder, type NativeLevel, type NativeOpenStrategyId, type NativePair, type NativeTicket,
+} from '../../../src/native-contracts.ts';
 import type { NativePositionAssetClass } from '../../../src/connector.ts';
 import type { BalanceCurrency, NativeReadSlot, NativeSpreadPositionPair } from '../../../src/dual-leg/native-portfolio.ts';
 import { isDynamicNativeSymbol, isNativeBase, isNativeSymbol, isVenueExcludedTicker, knownEquityTickerOf, nativeBaseOf, nativeVenueSymbol, normalizeNativeSymbol, verifiedEquityBase } from '../../../src/live/native-symbols.ts';
@@ -12,7 +16,10 @@ import type { ExternalVenueFunding, VarScreenerItem, VarStatsListing } from '../
 import { nativePair, nativeSpreadHref } from '../native-pair-route.ts';
 import { formatGroupedDecimalFast } from '../shared/fast-format.ts';
 
-export { nativePair, nativeSpreadHref };
+export {
+  DEX_FUNDING_RULE_VENUES, FIRST_LEG_MAKER_VENUES, FUNDING_RULE_VENUES,
+  nativeMakerLeadIsShort, nativePair, nativeSpreadHref, supportsFirstLegMaker,
+};
 export const VENUE_SETTLE: Record<Venue, SettleAsset> = VENUE_SETTLE_ASSET;
 
 export interface NativeSpreadImportOptions {
@@ -261,19 +268,35 @@ export interface NativeLadderDraft {
   maxOrderUsdt: string;
   repeat: boolean;
 }
+export interface NativeFundingDraft {
+  openAnnPct: string;
+  closeAnnPct: string;
+  exitSpreadCapPercent: string;
+  maxPaybackHours?: string;
+  roundTripFeeBps?: string;
+  negativeExitPeriods?: string;
+  settlementFreeze?: boolean;
+}
 export interface NativeForm extends NativePair {
   mode: 'open' | 'close' | 'auto'; quantity: string; slippage: string; open: string; close: string; budget: string; rounds: string;
+  firstLegMaker?: boolean;
+  emergencyClose?: boolean;
   timed?: { totalQuantity: string; maxQuantity: string; intervalSec: string; spreadPercent: string; maxLegUsdt: string };
   openStrategy?: NativeOpenStrategyId;
   sizingMode?: 'fixed' | 'ladder';
   ladder?: NativeLadderDraft;
-  funding?: { openAnnPct: string; closeAnnPct: string; exitSpreadCapPercent: string };
+  funding?: NativeFundingDraft;
 }
 export function nativeFundingSummary(rule: NonNullable<NativeTicket['automation']>): string {
   const trigger = rule.funding;
   const hold = rule.openStrategy === 'sustained-30s' ? '持续 30 秒' : '';
   if (!trigger) return `价差 ≥ ${rule.openPercent}%${hold}时开仓，≤ ${rule.closePercent}% 时平仓`;
-  return `开仓须价差 ≥ ${rule.openPercent}% 且实时净年化费差 ≥ ${trigger.openAnnPct}%${hold}。平仓条件为价差 ≤ ${rule.closePercent}%，或实时净年化费差 ≤ ${trigger.closeAnnPct}% 且价差 ≤ ${trigger.exitSpreadCapPercent}%`;
+  const payback = trigger.maxPaybackHours !== undefined
+    ? `，最大回本周期 ≤ ${trigger.maxPaybackHours} 小时${trigger.roundTripFeeBps ? `（往返摩擦 ${trigger.roundTripFeeBps} bp）` : ''}`
+    : '';
+  const periods = trigger.negativeExitPeriods !== undefined ? `（连续 ${trigger.negativeExitPeriods} 期确认）` : '';
+  const freeze = trigger.settlementFreeze ? '；整点 00:00–04:00 UTC 冻结主动 Taker 平仓（急停/强平/ADL 豁免）' : '';
+  return `开仓须价差 ≥ ${rule.openPercent}% 且实时净年化费差 ≥ ${trigger.openAnnPct}%${hold}${payback}。平仓条件为价差 ≤ ${rule.closePercent}%，或实时净年化费差 ≤ ${trigger.closeAnnPct}%${periods} 且价差 ≤ ${trigger.exitSpreadCapPercent}%${freeze}`;
 }
 
 let nextLevelKey = 1;
@@ -302,10 +325,18 @@ export function makeNativeTicket(form: NativeForm) {
   if (form.funding && (draft || form.mode !== 'auto')) throw new Error('资金费条件仅适用于固定数量自动规则。');
   const trimmedSlippage = form.slippage.trim();
   const slippageBps = /^\d+(?:\.\d+)?$/.test(trimmedSlippage) ? Number(trimmedSlippage) : Number.NaN;
-  const common = { symbol: form.symbol.trim().toUpperCase(), longVenue: form.longVenue, shortVenue: form.shortVenue,
-    action: form.mode === 'close' ? 'close' : 'open', slippageBps };
+  const common = {
+    symbol: form.symbol.trim().toUpperCase(),
+    longVenue: form.longVenue,
+    shortVenue: form.shortVenue,
+    action: form.mode === 'close' ? 'close' : 'open',
+    slippageBps,
+    ...(form.firstLegMaker && !form.timed && !draft ? { firstLegMaker: true } : {}),
+    ...(form.emergencyClose && form.mode === 'close' && !form.timed ? { emergencyClose: true } : {}),
+  };
   if (form.timed) {
     if (form.mode === 'auto') throw new Error('分时计划只能选择一个开平仓方向。');
+    if (form.firstLegMaker) throw new Error('首腿 Alo / Post-Only 仅支持单次双腿委托与固定数量自动规则。');
     const { totalQuantity, maxQuantity, intervalSec, spreadPercent, maxLegUsdt } = form.timed;
     if (!/^\d+$/.test(intervalSec.trim())) throw new Error('最短间隔须为 1 至 86400 秒的整数。');
     return parseNativeTicket({ ...common, quantity: '0', automation: { timed: {
@@ -313,14 +344,32 @@ export function makeNativeTicket(form: NativeForm) {
       spreadPercent: spreadPercent.trim(), ...(form.mode === 'open' ? { maxLegUsdt: maxLegUsdt.trim() } : {}),
     } } });
   }
+  if (form.firstLegMaker && draft) throw new Error('首腿 Alo / Post-Only 仅支持单次双腿委托与固定数量自动规则。');
   const percent = (value: string) => {
     if (!/^-?\d+(?:\.\d+)?$/.test(value.trim())) throw new Error('请完整填写开仓和平仓的年化费差百分数。');
     return Number(value);
   };
-  const funding = form.funding && {
-    openAnnPct: percent(form.funding.openAnnPct), closeAnnPct: percent(form.funding.closeAnnPct),
-    exitSpreadCapPercent: form.funding.exitSpreadCapPercent.trim(),
+  const optionalNumber = (raw: string | undefined, pattern: RegExp, errorMessage: string): number | undefined => {
+    if (raw === undefined) return undefined;
+    const trimmed = raw.trim();
+    if (!trimmed) return undefined;
+    if (!pattern.test(trimmed)) throw new Error(errorMessage);
+    return Number(trimmed);
   };
+  const funding = form.funding && (() => {
+    const maxPaybackHours = optionalNumber(form.funding.maxPaybackHours, /^\d+(?:\.\d+)?$/, '最大回本周期须填写 0.01 至 720 小时。');
+    const roundTripFeeBps = optionalNumber(form.funding.roundTripFeeBps, /^\d+(?:\.\d+)?$/, '往返摩擦费率须填写 0 至 500 bp。');
+    const negativeExitPeriods = optionalNumber(form.funding.negativeExitPeriods, /^\d+$/, '连续退出确认期数须填写 2 至 6 的整数。');
+    return {
+      openAnnPct: percent(form.funding.openAnnPct),
+      closeAnnPct: percent(form.funding.closeAnnPct),
+      exitSpreadCapPercent: form.funding.exitSpreadCapPercent.trim(),
+      ...(maxPaybackHours !== undefined ? { maxPaybackHours } : {}),
+      ...(roundTripFeeBps !== undefined ? { roundTripFeeBps } : {}),
+      ...(negativeExitPeriods !== undefined ? { negativeExitPeriods } : {}),
+      ...(typeof form.funding.settlementFreeze === 'boolean' ? { settlementFreeze: form.funding.settlementFreeze } : {}),
+    };
+  })();
   const ladder = draft && {
     levels: draft.levels.map(level => ({
       openPercent: level.openPercent.trim(), closePercent: level.closePercent.trim(), targetUsdt: level.targetUsdt.trim(),

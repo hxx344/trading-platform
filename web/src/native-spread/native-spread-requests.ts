@@ -1,7 +1,7 @@
 import { isExecutionRequestId, isObject, UUID, type Venue } from '../../../src/contracts.ts';
 import { tradeRequestIdForDomain } from '../../../src/trade-request.ts';
 import { decimal, units } from '../../../src/decimal.ts';
-import { parseNativeTicket, type NativeTicket } from '../../../src/native-contracts.ts';
+import { nativeMakerLeadIsShort, parseNativeTicket, type NativeTicket } from '../../../src/native-contracts.ts';
 import { newRequestId } from '../shared/request-ids.ts';
 
 export interface NativeCommand { kind: 'manual' | 'auto'; previewId: string; requestId: string }
@@ -57,7 +57,8 @@ export function nativeCommandStore(pathname: string, storage: () => StorageAcces
 }
 
 interface PreviewLeg {
-  tif?: 'fok' | 'ioc';
+  tif?: 'fok' | 'ioc' | 'gtx';
+  side: 'long' | 'short';
   venue: Venue; orderSide: 'buy' | 'sell'; quantity: string; reduceOnly: boolean; accountId: string;
   priceBound: string; instrument: { contractSize: string }; quote: { bid: string; ask: string; receivedAt: number };
 }
@@ -68,7 +69,8 @@ export function nativePreview(raw: unknown): NativePreview {
   if (!isObject(raw) || !validId(raw.id) || typeof raw.expiresAt !== 'number' || !Number.isSafeInteger(raw.expiresAt)
     || !isObject(raw.intent) || !Array.isArray(raw.legs) || raw.legs.length !== 2) throw invalid();
   const ticket = parseNativeTicket(raw.intent.native);
-  const readLeg = (leg: unknown, venue: Venue, side: 'long' | 'short'): PreviewLeg => {
+  const shortLead = nativeMakerLeadIsShort(ticket);
+  const readLeg = (leg: unknown, venue: Venue, side: 'long' | 'short', isLead: boolean): PreviewLeg => {
     const buy = (side === 'long') === (ticket.action === 'open');
     if (!isObject(leg) || leg.venue !== venue || leg.symbol !== ticket.symbol || leg.side !== side
       || leg.orderSide !== (buy ? 'buy' : 'sell') || leg.reduceOnly !== (ticket.action === 'close')
@@ -79,13 +81,16 @@ export function nativePreview(raw: unknown): NativePreview {
       throw new Error('分时首批合约数量与每腿基础币数量不一致，请重新预览。');
     }
     const policy = leg.nativeLead;
-    if (policy !== undefined && (side !== 'long' || !isObject(policy) || (policy.tif !== 'ioc' && policy.tif !== 'fok'))) throw invalid();
-    return { ...(isObject(policy) ? { tif: policy.tif as 'ioc' | 'fok' } : {}), venue, orderSide: buy ? 'buy' : 'sell', reduceOnly: ticket.action === 'close', quantity, accountId: leg.accountId,
+    if (policy !== undefined && (!isLead || !isObject(policy) || (policy.tif !== 'ioc' && policy.tif !== 'fok' && policy.tif !== 'gtx'))) throw invalid();
+    if (ticket.firstLegMaker && isLead && isObject(policy) && policy.tif !== 'gtx') throw invalid();
+    return { ...(isObject(policy) ? { tif: policy.tif as 'ioc' | 'fok' | 'gtx' } : {}), side, venue, orderSide: buy ? 'buy' : 'sell', reduceOnly: ticket.action === 'close', quantity, accountId: leg.accountId,
       priceBound: decimal(leg.priceBound, 'positive'), instrument: { contractSize },
       quote: { bid: decimal(leg.quote.bid, 'positive'), ask: decimal(leg.quote.ask, 'positive'), receivedAt: leg.quote.receivedAt } };
   };
-  return { id: raw.id, expiresAt: raw.expiresAt, notional: decimal(raw.notional, 'positive'), intent: { native: ticket },
-    legs: [readLeg(raw.legs[0], ticket.longVenue, 'long'), readLeg(raw.legs[1], ticket.shortVenue, 'short')] };
+  const legs: [PreviewLeg, PreviewLeg] = shortLead
+    ? [readLeg(raw.legs[0], ticket.shortVenue, 'short', true), readLeg(raw.legs[1], ticket.longVenue, 'long', false)]
+    : [readLeg(raw.legs[0], ticket.longVenue, 'long', true), readLeg(raw.legs[1], ticket.shortVenue, 'short', false)];
+  return { id: raw.id, expiresAt: raw.expiresAt, notional: decimal(raw.notional, 'positive'), intent: { native: ticket }, legs };
 }
 
 export function nativeAcceptedId(command: NativeCommand, id: unknown): string {

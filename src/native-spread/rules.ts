@@ -3,9 +3,11 @@ import type { DatabaseSync } from 'node:sqlite';
 import { ContractError, isCexVenue, parseConfirm, reject, type Action, type Quote } from '../contracts.ts';
 import { add, cmp, isMultiple, mul, sub, units } from '../decimal.ts';
 import { applyStopCommand, commandDigest, decidePreviewCommand, replayedCommand, rethrowCommandWrite } from '../legs/command-receipts.ts';
-import { meetsThreshold, parseNativeTicket, sameNativePair, spreadPercent, spreadPrices, type NativeBooks, type NativePair, type NativeTimed } from '../native-contracts.ts';
+import { meetsThreshold, nativeMakerLeadIsShort, parseNativeTicket, sameNativePair, spreadPercent, spreadPrices, type NativeBooks, type NativePair, type NativeTimed } from '../native-contracts.ts';
+import { knownEquityTickerOf } from '../live/native-symbols.ts';
 import { createQuoteClock, crossedClockStep, type QuoteClockBasis } from './clock.ts';
 import { acceptNativeIntent, type NativeRuleBooks, type NativeRuleHooks, type NativeRulePreview } from './execution.ts';
+import { advanceNegativeFundingStreak, detectFundingLegSwitchFromSignal, evaluateFundingPayback, evaluateSettlementCloseFreeze } from './funding-guard.ts';
 import { decodeRule, encodeRule, gateReviewNote, unverifiedGateUnits, type Phase, type Principal, type Rule, type RuleTicket } from './records.ts';
 import { closeCandidates, openCandidate, ladderTargets, quantityGrid, type LadderMove } from './ladder.ts';
 import { timedOpenCap, timedQuantity, timedVarBound, type TimedGrid } from './timed.ts';
@@ -53,8 +55,18 @@ function timedBatchQuantity(timed: NativeTimed, liveGrid: TimedGrid, baselineGri
     throw error;
   }
 }
+function fundingAssetClassAllowed(symbol: string, assetClass: string | undefined): boolean {
+  const cls = assetClass ?? 'crypto';
+  if (cls === 'crypto') return true;
+  if (cls === 'equity') {
+    const base = symbol.slice(0, -4);
+    return knownEquityTickerOf(base) === base;
+  }
+  return false;
+}
 function validatePlan(rule: Rule, plan: NativeRulePreview, action: Action): void {
   const spec = rule.ticket.automation;
+  const shortLead = nativeMakerLeadIsShort(rule.ticket);
   if (spec.timed) {
     const grid = quantityGrid([plan.legs[0].instrument, plan.legs[1].instrument]);
     if (action !== rule.ticket.action || grid.step !== rule.timedGrid!.step) {
@@ -63,12 +75,16 @@ function validatePlan(rule: Rule, plan: NativeRulePreview, action: Action): void
   }
   for (const [i, leg] of plan.legs.entries()) {
     const binding = rule.principals[i];
+    const expectedVenue = shortLead
+      ? (i === 0 ? rule.ticket.shortVenue : rule.ticket.longVenue)
+      : (i === 0 ? rule.ticket.longVenue : rule.ticket.shortVenue);
     if (!binding || binding.accountKey !== leg.accountKey || binding.credentialVersion !== leg.credentialVersion || binding.accountMode !== leg.accountMode
-      || binding.contractSize !== leg.instrument.contractSize || leg.venue !== (i === 0 ? rule.ticket.longVenue : rule.ticket.shortVenue) || leg.symbol !== rule.ticket.symbol
+      || binding.contractSize !== leg.instrument.contractSize || leg.venue !== expectedVenue || leg.symbol !== rule.ticket.symbol
       || (leg.venue === 'gate' && (binding.gateQuantityUnit !== 'base' || leg.instrument.contractSize !== '1'))
-      || (rule.ticket.automation.funding && binding.assetClass !== 'crypto')
+      || (rule.ticket.automation.funding && !fundingAssetClassAllowed(rule.ticket.symbol, binding.assetClass))
       || (binding.quantityStep !== undefined && binding.quantityStep !== leg.instrument.quantityStep)
       || (binding.requireFok && leg.nativeLead?.tif !== 'fok')
+      || (rule.ticket.firstLegMaker && i === 0 && leg.nativeLead?.tif !== 'gtx')
       || (spec.timed && binding.positionMode !== leg.positionMode)
       || ((spec.timed || spec.ladder || spec.funding || leg.venue === 'gate') && (binding.quantityStep !== leg.instrument.quantityStep || binding.assetClass !== (leg.instrument.assetClass ?? 'crypto')))) {
       reject('native_binding', '原生规则的账户、合约或面值已变化，请核对', 409);
@@ -91,7 +107,7 @@ export function createNativeRules(db: DatabaseSync, hooks: NativeRuleHooks) {
     return row ? decode(row) : reject('native_rule', '找不到这条原生规则', 404);
   };
   const update = (rule: Rule) => {
-    const generation = inFlight(rule.phase) && !rule.stopping && (rule.ticket.automation.timed || rule.ticket.automation.funding || rule.ticket.automation.ladder || rule.ticket.automation.openStrategy === 'sustained-30s')
+    const generation = inFlight(rule.phase) && !rule.stopping && (rule.ticket.automation.timed || rule.ticket.automation.funding || rule.ticket.automation.ladder || rule.ticket.automation.openStrategy === 'sustained-30s' || rule.ticket.firstLegMaker)
       ? (db.prepare('SELECT generation FROM writer WHERE id=1').get() as { generation: number } | undefined)?.generation : undefined;
     db.prepare('UPDATE native_spread_rules SET ended=?,json=? WHERE id=?').run(rule.phase === 'ended' ? 1 : 0, encodeRule(rule, generation), rule.id);
   };
@@ -152,13 +168,13 @@ export function createNativeRules(db: DatabaseSync, hooks: NativeRuleHooks) {
           return { ...principal(leg), offset, positionMode: leg.positionMode };
         });
       }
-      if (ticket.automation.funding && rule.principals.some(p => p.assetClass !== 'crypto')) {
-        return reject('native_preview', '资金费规则仅支持加密永续，请重新预览', 409);
+      if (ticket.automation.funding && rule.principals.some(p => !fundingAssetClassAllowed(ticket.symbol, p.assetClass))) {
+        return reject('native_preview', '资金费规则仅支持 1:1 加密或已核对股票/ETF 永续，请重新预览', 409);
       }
       validatePlan(rule, plan, ticket.action);
       if (ticket.automation.funding) {
         const signal = hooks.funding?.(ticket);
-        if (!signal?.identity || !Number.isFinite(signal.gapPct)) return reject('native_preview', '请先启用合约行情监控并核实两腿 USDT 加密永续、周期和新鲜资金费', 409);
+        if (!signal?.identity || !Number.isFinite(signal.gapPct)) return reject('native_preview', '请先启用合约行情监控并核实两腿 1:1 永续合约、周期和新鲜资金费', 409);
         rule.fundingIdentity = signal.identity;
       }
       try {
@@ -222,7 +238,8 @@ export function createNativeRules(db: DatabaseSync, hooks: NativeRuleHooks) {
       if (rule.renewContinuation) save(rule);
       return;
     }
-    const [long, short] = job.legs;
+    const long = job.legs.find(leg => leg.side === 'long') ?? job.legs[0];
+    const short = job.legs.find(leg => leg.side === 'short') ?? job.legs[1];
     rule.lastJob = jobId; rule.pending = null;
     if (unverifiedGateUnits(rule)) { review(rule, gateReviewNote); return; }
     if (!long || !short || long.venue !== rule.ticket.longVenue || short.venue !== rule.ticket.shortVenue || long.side !== 'long' || short.side !== 'short'
@@ -281,9 +298,17 @@ export function createNativeRules(db: DatabaseSync, hooks: NativeRuleHooks) {
       return;
     }
     rule.phase = rule.held === '0' ? 'waiting' : 'holding';
-    if (rule.stopping || (rule.closeOnly && rule.held === '0') || (!spec.ladder?.repeat && rule.completed >= spec.rounds)) end(rule);
-    else rule.note = rule.phase === 'waiting' ? '等待开仓阈值' : rule.closeOnly ? '只平不开，等待减仓价差'
-      : spec.ladder ? '按实际成交量等待下一档开平条件' : '等待平仓阈值';
+    if (!empty && pending.action === 'close' && rule.held === '0') {
+      rule.fundingExitStreak = { count: 0, lastPeriodKey: null };
+    }
+    const switchHint = rule.phase === 'waiting' && rule.fundingSwitch ? `（${rule.fundingSwitch.note}）` : '';
+    if (rule.stopping || (rule.closeOnly && rule.held === '0') || (!spec.ladder?.repeat && rule.completed >= spec.rounds)) {
+      end(rule);
+      if (rule.fundingSwitch && rule.positionVerified) rule.note += ` · ${rule.fundingSwitch.note}`;
+    } else {
+      rule.note = rule.phase === 'waiting' ? '等待开仓阈值' + switchHint : rule.closeOnly ? '只平不开，等待减仓价差'
+        : spec.ladder ? '按实际成交量等待下一档开平条件' : '等待平仓阈值';
+    }
     save(rule);
   }
   let flight: Promise<void> | null = null, closed = false, pollGeneration = 0;
@@ -508,19 +533,86 @@ export function createNativeRules(db: DatabaseSync, hooks: NativeRuleHooks) {
     }
     const guard = spec.funding;
     const fundingExit = !!guard && action === 'close' && !meetsThreshold(action, books, level.closePercent);
+    const updateFundingStreak = (nextStreak: { count: number; lastPeriodKey: string | null }, nextSwitch?: Rule['fundingSwitch']) => {
+      const prev = rule.fundingExitStreak;
+      const changed = (prev?.count ?? 0) !== nextStreak.count || (prev?.lastPeriodKey ?? null) !== nextStreak.lastPeriodKey
+        || (nextSwitch !== undefined && JSON.stringify(rule.fundingSwitch ?? null) !== JSON.stringify(nextSwitch));
+      if (changed) {
+        rule.fundingExitStreak = nextStreak;
+        if (nextSwitch !== undefined) rule.fundingSwitch = nextSwitch;
+        save(rule);
+      }
+    };
+    // Keep multi-period negative funding streak updated while holding, even before spread meets exitSpreadCapPercent.
+    if (guard && action === 'close' && (guard.negativeExitPeriods ?? 1) > 1) {
+      const liveSignal = hooks.funding?.(rule.ticket);
+      if (liveSignal && liveSignal.identity === rule.fundingIdentity && Number.isFinite(liveSignal.gapPct) && liveSignal.gapPct > guard.closeAnnPct) {
+        updateFundingStreak({ count: 0, lastPeriodKey: null }, null);
+      }
+    }
     // Regular price-based exits remain available if the funding feed is interrupted.
-    const checkFunding = () => {
-      if (!guard || (action === 'close' && !fundingExit)) return;
+    const checkFunding = (advanceStreak = false) => {
+      if (!guard) return;
+      if (action === 'close') {
+        if (guard.settlementFreeze) {
+          const freeze = evaluateSettlementCloseFreeze({
+            nowMs: hooks.now(),
+            enabled: true,
+            reason: 'normal',
+            isPassiveMaker: Boolean(rule.ticket.firstLegMaker),
+          });
+          if (freeze.frozen) return reject('settlement_freeze', freeze.reason!, 409);
+        }
+        if (!fundingExit) return;
+      }
       const signal = hooks.funding?.(rule.ticket);
       if (!signal?.identity || !Number.isFinite(signal.gapPct)) return reject('quote_incomplete', '等待双腿新鲜资金费与结算时间', 409);
       if (signal.identity !== rule.fundingIdentity) return reject('native_binding', '资金费合约身份已变化，请核对持仓', 409);
-      if (action === 'open' ? signal.gapPct < guard.openAnnPct : signal.gapPct > guard.closeAnnPct) {
-        return reject('quote_incomplete', action === 'open' ? '等待开仓资金费差达标' : '等待平仓价差或退出费差达标', 409);
+      if (action === 'open') {
+        if (signal.gapPct < guard.openAnnPct) {
+          return reject('quote_incomplete', '等待开仓资金费差达标', 409);
+        }
+        if (guard.maxPaybackHours !== undefined) {
+          const payback = evaluateFundingPayback({
+            openSpreadPercent: spreadPercent('open', books),
+            netAnnPct: signal.gapPct,
+            maxPaybackHours: guard.maxPaybackHours,
+            roundTripFeeBps: guard.roundTripFeeBps,
+          });
+          if (!payback.allowed) {
+            return reject('funding_payback', payback.reason ?? '预计回本周期超过上限，暂不建仓', 409);
+          }
+        }
+        if (rule.fundingSwitch) { rule.fundingSwitch = null; }
+        return;
+      }
+      const streak = advanceNegativeFundingStreak(rule.fundingExitStreak, {
+        gapPct: signal.gapPct,
+        closeAnnPct: guard.closeAnnPct,
+        negativeExitPeriods: guard.negativeExitPeriods,
+        periodKey: signal.periodKey,
+      });
+      if (advanceStreak) {
+        const switchCandidate = streak.shouldExit
+          ? (hooks.fundingSwitch?.(rule.ticket, signal.gapPct)
+            ?? (hooks.funding ? detectFundingLegSwitchFromSignal(rule.ticket, signal.gapPct, guard, hooks.funding) : null))
+          : undefined;
+        const switchInfo = switchCandidate ? {
+          longVenue: switchCandidate.longVenue, shortVenue: switchCandidate.shortVenue,
+          gapPct: switchCandidate.gapPct, note: switchCandidate.note, at: hooks.now(),
+        } : (streak.belowExitThreshold ? rule.fundingSwitch : null);
+        updateFundingStreak(streak.state, switchInfo);
+      }
+      if (!streak.belowExitThreshold) {
+        return reject('quote_incomplete', '等待平仓价差或退出费差达标', 409);
+      }
+      if (!streak.shouldExit) {
+        return reject('funding_exit_confirming', `净年化费差 ${signal.gapPct.toFixed(2)}% 低于退出阈值（连续 ${streak.state.count}/${streak.requiredPeriods} 期），继续确认防单期毛刺`, 409);
       }
     };
     let bounds: [string, string];
     if (action === 'open') {
-      checkFunding();
+      checkFunding(false);
       let activeCheck = openChecks.get(rule.id);
       const key = level.openPercent + '/' + (move?.quantity ?? obsQuantity);
       if (activeCheck?.key !== key) {
@@ -533,8 +625,31 @@ export function createNativeRules(db: DatabaseSync, hooks: NativeRuleHooks) {
       bounds = intent.bounds;
     } else {
       openChecks.delete(rule.id);
-      if (!meetsThreshold(action, books, fundingExit ? guard!.exitSpreadCapPercent : level.closePercent)) return;
-      checkFunding();
+      if (guard?.settlementFreeze) {
+        const freeze = evaluateSettlementCloseFreeze({
+          nowMs: hooks.now(),
+          enabled: true,
+          reason: 'normal',
+          isPassiveMaker: Boolean(rule.ticket.firstLegMaker),
+        });
+        if (freeze.frozen) return reject('settlement_freeze', freeze.reason!, 409);
+      }
+      if (!meetsThreshold(action, books, fundingExit ? guard!.exitSpreadCapPercent : level.closePercent)) {
+        if (guard && fundingExit && (guard.negativeExitPeriods ?? 1) > 1) {
+          const signal = hooks.funding?.(rule.ticket);
+          if (signal && signal.identity === rule.fundingIdentity && Number.isFinite(signal.gapPct)) {
+            const streak = advanceNegativeFundingStreak(rule.fundingExitStreak, {
+              gapPct: signal.gapPct,
+              closeAnnPct: guard.closeAnnPct,
+              negativeExitPeriods: guard.negativeExitPeriods,
+              periodKey: signal.periodKey,
+            });
+            updateFundingStreak(streak.state);
+          }
+        }
+        return;
+      }
+      checkFunding(true);
       bounds = spreadPrices(action, books);
     }
     const threshold = timed ? timed.spreadPercent
@@ -615,6 +730,7 @@ export function createNativeRules(db: DatabaseSync, hooks: NativeRuleHooks) {
             'quote_window', 'quote_stale', 'quote_incomplete', 'quote_future', 'price_moved', 'native_budget', 'venue_read_failed',
             'quantity_range', 'price_step', 'min_notional', 'preview_invalid', 'preview_generation', 'shutting_down', 'native_preview_timeout',
             'l205_quota_exceeded', 'l205_store_unavailable', 'l205_conflict', 'apyx_busy', 'exdiv_arb_busy', 'symbol_locked',
+            'funding_payback', 'funding_exit_confirming', 'settlement_freeze',
           ].includes(error.code)
             || (!!latest.ticket.automation.ladder && (error.code === 'notional_total_cap'
               || (error.code === 'notional_job_cap' && observations.get(rule.id)?.action === 'open'))));
@@ -627,7 +743,27 @@ export function createNativeRules(db: DatabaseSync, hooks: NativeRuleHooks) {
       }
     }
   }
-  return { guard, start, stop, resetOpenObservations,
+  function pauseForAdl(pair: NativePair, reason: string): string | null {
+    for (const rule of active()) {
+      if (!sameNativePair(pair, rule.ticket)) continue;
+      if (rule.phase === 'waiting' || rule.phase === 'holding') {
+        rule.phase = 'review';
+        rule.positionVerified = false;
+        rule.stopping = false;
+        rule.note = reason;
+        update(rule);
+        timedDeadlines.delete(rule.id);
+        liveTimedGrids.delete(rule.id);
+        previewAfter.delete(rule.id);
+        lastVarPollAt.delete(rule.id);
+        openChecks.delete(rule.id);
+        sources.delete(rule.id);
+        return rule.id;
+      }
+    }
+    return null;
+  }
+  return { guard, start, stop, pauseForAdl, resetOpenObservations,
     readPublic: (id: string) => view(read(id)),
     requestStatus(previewId: string, requestId: string, session: string) {
       const rows = db.prepare('SELECT id,request,session FROM native_spread_rules WHERE id=? OR request=?').all(previewId, requestId);

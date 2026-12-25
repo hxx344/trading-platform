@@ -12,6 +12,8 @@ export interface Principal {
 export type RuleTicket = NativeTicket & { automation: NativeAutomation };
 export interface Rule {
   fundingIdentity?: string;
+  fundingExitStreak?: { count: number; lastPeriodKey: string | null };
+  fundingSwitch?: { longVenue: string; shortVenue: string; gapPct: number; note: string; at: number } | null;
   id: string; ticket: RuleTicket; principals: Principal[]; phase: Phase; held: string; positionVerified: boolean; completed: number;
   stopping: boolean; pending: { action: Action; jobId: string; quantity?: string } | null; lastJob: string | null; note: string; createdAt: number;
   closeOnly?: true;
@@ -23,18 +25,21 @@ export interface Rule {
 interface SustainedOpen {
   resume?: { phase: 'waiting' | 'holding'; note: string; positionVerified: boolean };
   continuing?: { jobId: string; generation: number };
+  firstLegMaker?: true;
 }
 type StoredRule = Omit<Rule, 'renewContinuation'> & {
   timedPlan?: SustainedOpen & { action: Action; timed: NativeTimed };
   fundingGuard?: SustainedOpen & { funding: NonNullable<NativeAutomation['funding']>; openStrategy?: NativeOpenStrategyId };
   sustainedOpen?: SustainedOpen;
   amountLadder?: SustainedOpen & { ladder: NativeLadder; openStrategy?: NativeOpenStrategyId };
+  makerGuard?: SustainedOpen & { openStrategy?: NativeOpenStrategyId };
 };
 
 const legacyReviewNote = '持续开仓规则已暂停，请核对任务和两所持仓，再停止规则并接管。';
 const fundingReviewNote = '资金费规则已暂停，请核对任务和两所持仓，再停止规则并接管。';
 const ladderReviewNote = '金额梯度规则已暂停，请核对任务和两所持仓，再停止规则并接管。';
 const timedReviewNote = '分时计划已暂停，请核对原任务和两所持仓，再停止计划并接管。';
+const makerReviewNote = '被动挂单规则已暂停，请核对任务和两所持仓，再停止规则并接管。';
 export const gateReviewNote = 'Gate 旧规则的持仓数量单位未核实，请按原单及两所实际持仓人工核对，停止后重新预览。';
 export function unverifiedGateUnits(rule: Rule): boolean {
   return [rule.ticket.longVenue, rule.ticket.shortVenue].some((venue, i) => {
@@ -46,23 +51,26 @@ export function unverifiedGateUnits(rule: Rule): boolean {
 
 export function encodeRule({ renewContinuation: _renewContinuation, ...rule }: Rule, writerGeneration?: number): string {
   const { openStrategy, ladder, funding, timed } = rule.ticket.automation;
-  if (!timed && !funding && !ladder && openStrategy !== 'sustained-30s') return JSON.stringify(rule);
+  const firstLegMaker = rule.ticket.firstLegMaker;
+  if (!timed && !funding && !ladder && openStrategy !== 'sustained-30s' && !firstLegMaker) return JSON.stringify(rule);
   // v0.165.0 strictly parses the ticket and round-trips the enclosing rule fields.
   // Older versions also require an opening ticket to reconcile an already accepted job.
   const automation = timed ? { openPercent: '0', closePercent: '-1', maxLegUsdt: '1', rounds: 1 }
     : { openPercent: rule.ticket.automation.openPercent, closePercent: rule.ticket.automation.closePercent,
       maxLegUsdt: rule.ticket.automation.maxLegUsdt, rounds: rule.ticket.automation.rounds };
-  const stored: StoredRule = { ...rule, ticket: { ...rule.ticket, action: 'open', automation } };
+  const { firstLegMaker: _maker, emergencyClose: _emergency, ...downgradeTicket } = rule.ticket;
+  const stored: StoredRule = { ...rule, ticket: { ...downgradeTicket, action: 'open', automation } };
   // Do not expose a sustainedOpen marker for ladders. v0.269.2 would resume a single-size rule.
-  const recovery: SustainedOpen = {};
+  const recovery: SustainedOpen = firstLegMaker ? { firstLegMaker: true } : {};
   if (timed) stored.timedPlan = Object.assign(recovery, { action: rule.ticket.action, timed });
   else if (funding) stored.fundingGuard = Object.assign(recovery, { funding, openStrategy });
   else if (ladder) stored.amountLadder = Object.assign(recovery, { ladder, openStrategy });
-  else stored.sustainedOpen = recovery;
+  else if (openStrategy === 'sustained-30s') stored.sustainedOpen = recovery;
+  else stored.makerGuard = Object.assign(recovery, { openStrategy });
   if (rule.phase === 'waiting' || rule.phase === 'holding') {
     recovery.resume = { phase: rule.phase, note: rule.note, positionVerified: rule.positionVerified };
     stored.phase = 'review';
-    stored.note = timed ? timedReviewNote : funding ? fundingReviewNote : ladder ? ladderReviewNote : legacyReviewNote;
+    stored.note = timed ? timedReviewNote : funding ? fundingReviewNote : ladder ? ladderReviewNote : openStrategy === 'sustained-30s' ? legacyReviewNote : makerReviewNote;
     stored.positionVerified = false;
   }
   if (rule.phase === 'working') {
@@ -88,10 +96,11 @@ export function decodeRule(json: string, ended: number, writerGeneration: number
 }
 
 function restoreRule(json: string, ended: number, writerGeneration: number | null): Rule {
-  const { sustainedOpen, amountLadder, fundingGuard, timedPlan, ...stored } = JSON.parse(json) as StoredRule;
+  const { sustainedOpen, amountLadder, fundingGuard, timedPlan, makerGuard, ...stored } = JSON.parse(json) as StoredRule;
   const rule: Rule = stored;
   if (ended) rule.phase = 'ended';
-  const recovery = timedPlan ?? fundingGuard ?? amountLadder ?? sustainedOpen;
+  const recovery = timedPlan ?? fundingGuard ?? amountLadder ?? sustainedOpen ?? makerGuard;
+  if (recovery?.firstLegMaker) rule.ticket = { ...rule.ticket, firstLegMaker: true };
   if (timedPlan || rule.timedGrid || rule.ticket.automation.timed) {
     try {
       if (!timedPlan || fundingGuard || amountLadder || sustainedOpen || rule.closeOnly) throw new Error();
@@ -141,10 +150,41 @@ function restoreRule(json: string, ended: number, writerGeneration: number | nul
       rule.note = '金额梯度换算依据或持仓异常，请人工核对';
       return rule;
     }
-  } else if (sustainedOpen) rule.ticket.automation.openStrategy = 'sustained-30s';
+  } else if (sustainedOpen) {
+    rule.ticket.automation.openStrategy = 'sustained-30s';
+    if (rule.ticket.firstLegMaker) {
+      try {
+        const parsed = parseNativeTicket(rule.ticket);
+        if (!parsed.automation) throw new Error();
+        rule.ticket = { ...parsed, automation: parsed.automation };
+      } catch {
+        rule.stopping = true;
+        if (rule.phase !== 'working' && !ended) { rule.phase = 'review'; rule.stopping = false; }
+        rule.positionVerified = false;
+        rule.note = '被动挂单规则参数异常，请人工核对';
+        return rule;
+      }
+    }
+  } else if (makerGuard) {
+    try {
+      const parsed = parseNativeTicket({
+        ...rule.ticket,
+        automation: { ...rule.ticket.automation, ...(makerGuard.openStrategy ? { openStrategy: makerGuard.openStrategy } : {}) },
+      });
+      if (!parsed.automation || !parsed.firstLegMaker) throw new Error();
+      rule.ticket = { ...parsed, automation: parsed.automation };
+    } catch {
+      rule.stopping = true;
+      if (rule.phase !== 'working' && !ended) { rule.phase = 'review'; rule.stopping = false; }
+      rule.positionVerified = false;
+      rule.note = '被动挂单规则参数异常，请人工核对';
+      return rule;
+    }
+  }
   const { resume, continuing } = recovery;
   const expectedPhase = timedPlan ? timedPlan.action === 'open' ? 'waiting' : 'holding' : rule.held === '0' ? 'waiting' : 'holding';
-  if (rule.phase === 'review' && rule.note === (timedPlan ? timedReviewNote : fundingGuard ? fundingReviewNote : amountLadder ? ladderReviewNote : legacyReviewNote) && !rule.stopping && !rule.pending && resume &&
+  const expectedReviewNote = timedPlan ? timedReviewNote : fundingGuard ? fundingReviewNote : amountLadder ? ladderReviewNote : sustainedOpen ? legacyReviewNote : makerReviewNote;
+  if (rule.phase === 'review' && rule.note === expectedReviewNote && !rule.stopping && !rule.pending && resume &&
     resume.phase === expectedPhase) {
     rule.phase = resume.phase;
     rule.note = resume.note;

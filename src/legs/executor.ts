@@ -111,7 +111,7 @@ export interface PlannedLeg {
   /** Worst acceptable book price for this leg's side, fixed at preview. The lead sends it as an IOC limit (a chase lead as its maxChasePrice); the hedge only checks it before the lead goes out. Absent in rows written before it existed. */
   priceBound?: string | null;
   /** Server-selected protection for a newly planned native lead. Older jobs keep their original requests. */
-  nativeLead?: { tif: 'ioc' | 'fok'; threshold?: string; automatic: boolean };
+  nativeLead?: { tif: 'ioc' | 'fok' | 'gtx'; threshold?: string; automatic: boolean };
   /** Local chase sell only: the highest price it posts at, the preview ask moved up by the protection band; the notional caps count it. */
   chaseCeiling?: string | null;
   /** Chasing hedge only: how long one unhedged gap may chase before the rest goes to market (docs/oil.md 13). */
@@ -1159,8 +1159,9 @@ export function createExecutorCore<Pruned extends Record<string, number>, Public
       // band; the lead's IOC price and every batch's send check then hold to it (docs/hynix.md 8.2, L100). A book already past
       // it is refused here: the rule counts its samples again.
       const priceBound = leg.priceBound === undefined ? band : tighterBound(band, leg.priceBound, orderSide, instrument.tickSize);
+      const posting = index === 0 && leg.orderType === 'local-chase';
       if (leg.priceBound !== undefined) {
-        const price = orderSide === 'buy' ? quote.ask : quote.bid;
+        const price = posting ? (orderSide === 'buy' ? quote.bid : quote.ask) : (orderSide === 'buy' ? quote.ask : quote.bid);
         if (orderSide === 'buy' ? cmp(price, priceBound) > 0 : cmp(price, priceBound) < 0) reject('price_moved', `${VENUE_NAMES[leg.venue]} ${leg.symbol} 盘口 ${price} 已越过价格界限 ${priceBound}`, 409);
       }
       const planned = { venue: leg.venue, symbol: leg.symbol, side: leg.side, quantity: quantities[index]!, orderType: leg.orderType, limitPrice: leg.limitPrice };
@@ -1799,8 +1800,13 @@ export function createExecutorCore<Pruned extends Record<string, number>, Public
    * Where a local chase lead posts: its own side's best price, held inside its chase bound (the leg's limit, else the
    * preview bound) and, for a sell, under its ceiling. A price that would take liquidity is refused, never sent.
    */
-  function chaseTarget(leg: PlannedLeg, quote: Pick<Quote, 'bid' | 'ask'>): string {
-    const bound = leg.limitPrice ?? leg.priceBound ?? reject('chase_unsupported', '本地追价缺少追价界限，未发送', 409);
+  function chaseTarget(leg: PlannedLeg, quote: Pick<Quote, 'bid' | 'ask'>, executionBound?: string): string {
+    let bound = leg.limitPrice ?? leg.priceBound ?? reject('chase_unsupported', '本地追价缺少追价界限，未发送', 409);
+    if (executionBound !== undefined) {
+      bound = leg.orderSide === 'buy'
+        ? (cmp(executionBound, bound) < 0 ? executionBound : bound)
+        : (cmp(executionBound, bound) > 0 ? executionBound : bound);
+    }
     let price: string;
     if (leg.orderSide === 'buy') price = cmp(quote.bid, bound) < 0 ? quote.bid : bound;
     else {
@@ -2345,17 +2351,18 @@ export function createExecutorCore<Pruned extends Record<string, number>, Public
     // After a takeover nothing new is sent, so resting orders are withdrawn instead of waiting for the deadline; so too when the hedge cannot go on.
     const unsafe = nativeQuantityIssue(job, reconciled);
     const withdraw = !!unsafe || stop || pastDeadline || job.holdNewSends || !!job.leadWithdraw || !!job.peerHalt;
-    const withdrawals = reconciled.filter(item => item.state === 'open' && wantsStop(item, withdraw) && canCancel(item));
+    const continueNativeCancel = job.market === 'native';
+    const withdrawals = reconciled.filter(item => item.state === 'open' && wantsStop(item, withdraw, continueNativeCancel) && canCancel(item));
     for (const op of withdrawals) {
       const latest = readJob(job.id);
       if (FINAL_JOB.has(latest.status)) return;
-      await cancel(latest, op, withdraw ? undefined : '追价策略被交易所暂停，已停止；按实际成交对冲');
+      await cancel(latest, op, withdraw ? undefined : op.cancelSent > 0 ? '继续核对已发撤单' : '追价策略被交易所暂停，已停止；按实际成交对冲');
     }
     job = readJob(job.id);
     const deviation = job.leadDeviation ?? null;
     if (FINAL_JOB.has(job.status)) return;
     const ops = withdrawals.length ? opsOf(job.id) : reconciled;
-    const uncancelable = ops.find(item => item.state === 'open' && (wantsStop(item, withdraw) || !venues.has(item.venue)) && !canCancel(item)
+    const uncancelable = ops.find(item => item.state === 'open' && (wantsStop(item, withdraw, continueNativeCancel) || !venues.has(item.venue)) && !canCancel(item)
       && now() >= Math.max(item.sentAt ?? item.preparedAt, heldSince) + budgets.unresolvedGraceMs);
     if (uncancelable) {
       const reason = !venues.has(uncancelable.venue)
@@ -2369,16 +2376,34 @@ export function createExecutorCore<Pruned extends Record<string, number>, Public
     // (a cancel that is never sent does not count), after which the post goes to a person whatever the lead's state.
     const leadUnsettled = withdraw && ops.some(item => item.leg === 0 && !isStrategy(item) && !SETTLED.has(item.state));
     const leadWait = budgets.cancelAttempts * budgets.cancelRetryMs + budgets.unresolvedGraceMs;
-    const exhausted = ops.find(item => item.state === 'open' && wantsStop(item, withdraw) && canCancel(item) && item.cancelSent >= budgets.cancelAttempts && item.cancelRequestedAt !== null
+    const exhausted = ops.find(item => item.state === 'open' && wantsStop(item, withdraw, continueNativeCancel) && canCancel(item) && item.cancelSent >= budgets.cancelAttempts && item.cancelRequestedAt !== null
       && now() - item.cancelRequestedAt >= (leadUnsettled && isPostedHedge(item) ? Math.max(budgets.cancelRetryMs, leadWait) : budgets.cancelRetryMs));
     if (exhausted) {
+      // L091: re-read the live account snapshot after the final order/cancel query before freezing in attention.
+      let snapshotSummary = '';
+      const exhaustedLeg = legAt(job, exhausted.leg), exhaustedAccount = accountFor(exhaustedLeg.venue);
+      if (exhaustedAccount && exhaustedAccount.account_key === exhaustedLeg.accountKey) {
+        try {
+          const snap = await readAccount(bindingOf(exhaustedAccount), exhaustedLeg.symbol);
+          const pos = positionOf(snap, exhaustedLeg.symbol, exhaustedLeg.side);
+          const liveOpen = snap.openOrders.filter(o => o.symbol === exhaustedLeg.symbol).length;
+          snapshotSummary = `（现场重读持仓 ${pos}，活动挂单 ${liveOpen} 笔）`;
+        } catch (error) {
+          if (error instanceof WriterLostError) throw error;
+          snapshotSummary = '（现场账户重读未完成）';
+        }
+      }
       const which = isPair(job) ? (exhausted.leg === 0 ? '首腿' : '对冲腿') : '';
       const leadToo = leadUnsettled && exhausted.leg !== 0 ? '，首腿委托也可能仍在挂单' : '';
-      write(() => finish(readJob(job.id), 'attention', `${withdrawnFor(job)}${which}撤单 ${exhausted.cancelSent} 次仍未确认，委托可能仍在挂单${leadToo}；需人工核对`));
+      write(() => {
+        const latestOp = readOp(exhausted.id);
+        if (SETTLED.has(latestOp.state)) return;
+        finish(readJob(job.id), 'attention', `${withdrawnFor(job)}${which}撤单 ${exhausted.cancelSent} 次仍未确认，委托可能仍在挂单${leadToo}${snapshotSummary}；需人工核对`);
+      });
       return;
     }
     const notSentLimit = budgets.cancelAttempts * budgets.cancelRetryMs + budgets.unresolvedGraceMs;
-    const notSentStuck = ops.find(item => item.state === 'open' && wantsStop(item, withdraw) && canCancel(item) && item.cancelNotSentSince != null
+    const notSentStuck = ops.find(item => item.state === 'open' && wantsStop(item, withdraw, continueNativeCancel) && canCancel(item) && item.cancelNotSentSince != null
       && now() >= Math.max(item.cancelNotSentSince, heldSince) + notSentLimit);
     if (notSentStuck) { write(() => finish(readJob(job.id), 'attention', `${withdrawnFor(job)}撤单连续未能发送超过 ${notSentLimit} 毫秒（${(notSentStuck.note ?? '').slice(0, 120)}），委托仍在挂单；需人工核对`)); return; }
     const lagging = ops.find(item => item.state === 'open' && item.childrenWaitSince != null && now() >= Math.max(item.childrenWaitSince, heldSince) + budgets.unresolvedGraceMs);
@@ -2605,7 +2630,7 @@ export function createExecutorCore<Pruned extends Record<string, number>, Public
   /** The lead's next order: a market or limit lead sends the batch whole, a local chase posts it at its target price. */
   async function sendLead(job: Job, evidence: SendEvidence, batch: number, attempt: number, quantity = (job.batches ?? [job.legs[0].quantity])[0] as string): Promise<void> {
     const lead = job.legs[0];
-    await send(job, 0, quantity, attempt, { batch, price: lead.orderType === 'local-chase' ? chaseTarget(lead, evidence.books[0]) : evidence.execution?.limit ?? null, evidence });
+    await send(job, 0, quantity, attempt, { batch, price: lead.orderType === 'local-chase' ? chaseTarget(lead, evidence.books[0], evidence.execution?.limit) : evidence.execution?.limit ?? null, evidence });
   }
   /** The job's lead order still resting at the venue (a strategy is handled by its own paths). */
   const restingLeadOrder = (jobId: string): Operation | undefined => legOps(jobId, 0).find(item => item.state === 'open' && !isStrategy(item));
@@ -2716,8 +2741,8 @@ export function createExecutorCore<Pruned extends Record<string, number>, Public
    * Orders are cancelled only when withdrawing. A strategy is stopped then too, and also when the venue paused it, since a
    * paused strategy neither fills nor ends; one already ended is only read again until its children settle.
    */
-  function wantsStop(op: Operation, withdraw: boolean): boolean {
-    if (!isStrategy(op)) return withdraw;
+  function wantsStop(op: Operation, withdraw: boolean, continueNativeCancel = false): boolean {
+    if (!isStrategy(op)) return withdraw || (continueNativeCancel && op.leg === 0 && op.cancelSent > 0);
     return op.remoteId !== null && op.identityVerifiedAt != null && op.identityMismatchAt == null && op.strategyStatus !== 'terminal' && (withdraw || op.strategyStatus === 'paused');
   }
   /** A strategy create without an answer goes to a person at once: waiting cannot make it any more knowable. */
@@ -2775,13 +2800,22 @@ export function createExecutorCore<Pruned extends Record<string, number>, Public
       const priceMoved = job.legs[0].orderType === 'market' && leadsOf.length > 0 && leadsOf.every(item => item.state === 'not-sent' && item.reasonCode === 'price_moved' && isZero(item.filledQuantity));
       const stopped = stopRequested(job.id) || !!job.peerHalt;
       const nativeIoc = job.market === 'native' && job.legs[0].orderType === 'market' && leadsOf.length === 1 && !refused && lead && isZero(lead.filledQuantity);
-      const nativeCode = nativeIoc && lead.state === 'rejected' && lead.reasonCode === 'price_moved' ? 'native_price_rejected'
+      const nativeChase = job.market === 'native' && job.legs[0].orderType === 'local-chase' && leadsOf.length > 0 && !refused && leadsOf.every(item => isZero(item.filledQuantity));
+      const nativeChaseCode = !nativeChase ? undefined
+        : leadsOf.some(item => item.reasonCode === 'non_ioc') ? 'native_non_ioc'
+        : leadsOf.every(item => item.state === 'rejected' && item.reasonCode === 'price_moved') ? 'native_price_rejected'
+        : leadsOf.every(item => (item.state === 'canceled' && item.reasonCode !== 'non_ioc')
+          || (item.state === 'rejected' && item.reasonCode === 'price_moved')
+          || item.state === 'not-created'
+          || (item.state === 'not-sent' && (item.reasonCode === 'price_moved' || item.reasonCode === 'quote_unavailable' || item.reasonCode === 'pre_send_transient')))
+          ? 'lead_unfilled' : undefined;
+      const nativeCode = (nativeIoc && lead.state === 'rejected' && lead.reasonCode === 'price_moved' ? 'native_price_rejected'
         : nativeIoc && lead.state === 'not-sent' && lead.reasonCode === 'quote_unavailable' ? 'native_quote'
         : nativeIoc && lead.state === 'not-sent' && lead.reasonCode === 'pre_send_transient' ? 'native_pre_send'
         : nativeIoc && lead.state === 'canceled' && lead.reasonCode === 'non_ioc' ? 'native_non_ioc'
-        : nativeIoc && lead.state === 'not-created' ? 'native_not_created' : undefined;
-      const refusal = lead?.state === 'not-sent' ? lead.note : nativeIoc && lead.state === 'rejected'
-        ? nativeCode === 'native_price_rejected' ? '交易所因价格或即时成交条件拒单' : '交易所拒绝，未确认是价格原因'
+        : nativeIoc && lead.state === 'not-created' ? 'native_not_created' : undefined) ?? nativeChaseCode;
+      const refusal = lead?.state === 'not-sent' ? lead.note : (nativeIoc || nativeChase) && lead?.state === 'rejected'
+        ? nativeCode === 'native_price_rejected' ? '交易所因价格或只挂单/即时成交条件拒单' : '交易所拒绝，未确认是价格原因'
         : nativeCode === 'native_non_ioc' ? '交易所因其他原因撤单，请核对' : undefined;
       finish(job, stopped ? 'stopped' : 'failed', `首腿未成交（${note ?? refusal ?? lead?.state ?? '未发送'}），未发送对冲腿`, stopped ? undefined : nativeCode ?? (expired ? 'lead_unfilled' : priceMoved ? 'price_moved' : undefined));
       return;
@@ -2981,7 +3015,7 @@ export function createExecutorCore<Pruned extends Record<string, number>, Public
       ? ['旧版 Gate 任务，历史配平结果未核实，请按交易所实际成交复核', job.reason].filter(Boolean).join('。')
       : latePriceReject ? [job.reason, '原单后续已核实为价格保护拒单，首腿零成交。已转人工，不自动重发'].filter(Boolean).join('。') : job.reason;
     return {
-      id: job.id, endCode: job.endCode ?? null, ...(job.legs[0].nativeLead ? { nativeLead: job.legs[0].nativeLead } : {}), market: marketOfJob(job), preset: !isPair(job) ? 'rebalance' as const : job.legs[0].venue === job.legs[1].venue ? 'same-exchange' as const : 'cross-exchange' as const,
+      id: job.id, endCode: job.endCode ?? null, ...(job.legs[0].nativeLead && job.legs[0].nativeLead.tif !== 'gtx' ? { nativeLead: { ...job.legs[0].nativeLead, tif: job.legs[0].nativeLead.tif } } : {}), market: marketOfJob(job), preset: !isPair(job) ? 'rebalance' as const : job.legs[0].venue === job.legs[1].venue ? 'same-exchange' as const : 'cross-exchange' as const,
       rebalance: job.rebalance ? { method: job.rebalance.method } : null, group: job.group ?? null, peerHalt: job.peerHalt ?? null, leadSkipped: job.leadSkipped ? groupLegs?.[0].skipped ?? skippedOf(job) : null, leadDeviation: job.leadDeviation ?? null, action: job.action, status: job.status, reason, stopRequested: stopRequested(id), createdAt: job.createdAt, deadlineAt: job.deadlineAt, holdNewSends: job.holdNewSends,
       locked: !!db.prepare('SELECT 1 FROM locks WHERE job_id = ? LIMIT 1').get(id), acknowledgedAt: job.acknowledgedAt,
       /** A strategy create without an answer waits for adoption, a confirmation of not-created or a release. */

@@ -246,10 +246,10 @@ test('Aster 盘口：十进制价量、来源时间与接收时间，交叉或�
   await assert.rejects(market.book('ETHUSDT', signal(), 7), kind('read-failed', /档数/));
 });
 
-test('Aster 能力：客户订单号上限 36、请求有效期 120 秒、不声明只挂单', () => {
+test('Aster 能力：客户订单号上限 36、请求有效期 120 秒、声明 GTX 只挂单', () => {
   const { connector } = setup();
   assert.equal(connector.venue, 'aster');
-  assert.deepEqual(connector.capabilities, { transport: 'live', clientOrderId: true, queryByClientOrderId: true, cancelByClientOrderId: true, maxClientOrderIdLength: 36, requestValidityMs: ASTER_NATIVE_REQUEST_VALIDITY_MS });
+  assert.deepEqual(connector.capabilities, { transport: 'live', clientOrderId: true, queryByClientOrderId: true, cancelByClientOrderId: true, maxClientOrderIdLength: 36, postOnly: true, requestValidityMs: ASTER_NATIVE_REQUEST_VALIDITY_MS });
   assert.equal(ASTER_NATIVE_REQUEST_VALIDITY_MS, 120_000);
 });
 

@@ -15,6 +15,7 @@ import { timedQuantity } from './timed.ts';
 import { mailbox, type LoopContext } from './wakeup.ts';
 import type { NativeDepth } from './execution-depth.ts';
 import { dynamicPair, protectNativePlan, protectedExecution, triggerBands } from './execution-price.ts';
+import { createNativeAdlGuard, type NativeAdlTriggerInput } from './adl-guard.ts';
 
 type Core = ReturnType<typeof createExecutorCore>;
 const VAR_PREVIEW_TIMEOUT_MS = 55_000;
@@ -38,6 +39,7 @@ export function createNativeExecution({ db, connectors, environment, executor, p
 
   let nativeRules: ReturnType<typeof CreateNativeRules> | undefined, nativeError: string | null = null;
   let nativePortfolio: ReturnType<typeof createNativePortfolio> | undefined;
+  let adlGuard: ReturnType<typeof createNativeAdlGuard> | undefined;
   let manualTable = false;
   const byVenue = new Map(connectors.map(connector => [connector.venue, connector]));
   // Keep a bound account whose connector disappeared so its failed reads are visible in the portfolio.
@@ -49,6 +51,7 @@ export function createNativeExecution({ db, connectors, environment, executor, p
     assertWriter();
     if (pairExecution.draining) reject('shutting_down', '服务正在停止', 503);
     checkExternalNativeConflict?.(ticket.symbol, [ticket.longVenue, ticket.shortVenue], ticket.action);
+    adlGuard?.guardPair(ticket.symbol, [ticket.longVenue, ticket.shortVenue]);
     requireNative().guard(ticket, session);
     if (!pairExecution.venueAvailable(ticket.longVenue) || !pairExecution.venueAvailable(ticket.shortVenue)) {
       reject('account_missing', '请先配置并连接两家交易所的执行账户', 409);
@@ -145,6 +148,7 @@ export function createNativeExecution({ db, connectors, environment, executor, p
       if (budget.floor) pair.plan.nativeOpenFloor = budget.floor;
     }
     checkExternalNativeConflict?.(ticket.symbol, [ticket.longVenue, ticket.shortVenue], ticket.action);
+    adlGuard?.guardPair(ticket.symbol, [ticket.longVenue, ticket.shortVenue]);
     requireNative().guard(ticket, session);
     storePreview(pair.plan, session);
     return pair;
@@ -197,6 +201,16 @@ export function createNativeExecution({ db, connectors, environment, executor, p
       manualTable = false;
       process.stderr.write(`原生跨所手动持仓标记表初始化失败：${error instanceof Error ? error.message.slice(0, 120) : '未知错误'}\n`);
     }
+    adlGuard = createNativeAdlGuard({
+      db,
+      connectors,
+      boundAccount: pairExecution.boundAccount,
+      assertWriter,
+      fence: pairExecution.fence,
+      now,
+      callTimeoutMs: executor.budgets.callTimeoutMs,
+      pauseOwnedRule: (pair, reason) => nativeRules?.pauseForAdl(pair, reason) ?? null,
+    });
   }
   /** Marks of currently bound accounts only; rows of a replaced account never apply. */
   function manualMarks(): Map<string, string> {
@@ -279,6 +293,7 @@ export function createNativeExecution({ db, connectors, environment, executor, p
       transport: environment === 'mainnet' ? 'live' as const : 'simulated' as const, rules,
       jobs: executor.recentJobStatuses(20, 'native'),
       portfolio: nativePortfolio ? nativePortfolio.view(rules, activeVenues, manualMarks()) : emptyNativePortfolioView(now()),
+      adl: adlGuard?.view() ?? { enabled: false, pendingReviewCount: 0, incidents: [] },
     };
   }
   function nativeStateView() {
@@ -296,6 +311,7 @@ export function createNativeExecution({ db, connectors, environment, executor, p
         return waiting ? { ...job, ruleWaiting: true } : job;
       }).sort((a, b) => b.createdAt - a.createdAt),
       portfolio: nativePortfolio ? nativePortfolio.view(rules, activeVenues, manualMarks()) : emptyNativePortfolioView(now()),
+      adl: adlGuard?.view() ?? { enabled: false, pendingReviewCount: 0, incidents: [] },
     };
   }
   function startNative(input: unknown, session: string) {
@@ -355,7 +371,10 @@ export function createNativeExecution({ db, connectors, environment, executor, p
       const portfolio = nativePortfolio;
       if (!nativeSpreads || !portfolio) return reject('native_unavailable', nativeError ?? '请在设置中导入原油执行账户或配置 Variational 会话以启用原生跨所套利', 503);
       await portfolio.refresh({ minIntervalMs: options.minIntervalMs ?? 0 });
-      if (!pairExecution.draining && !pairExecution.closed && pairExecution.held && !executor.retired) pruneManualMarks();
+      if (!pairExecution.draining && !pairExecution.closed && pairExecution.held && !executor.retired) {
+        if (adlGuard) await adlGuard.inspectPortfolio(portfolio.boundPositions());
+        pruneManualMarks();
+      }
       return nativeStateView();
     },
     /** Confirm (or withdraw) that one unmatched leg is held on purpose. Raw account IDs never leave the server. */
@@ -412,6 +431,19 @@ export function createNativeExecution({ db, connectors, environment, executor, p
     },
     startNative,
     stopNative: (id: string, request?: { requestId: string; session: string; closeOnly?: true }) => requireNative().stop(id, request),
+    evaluateNativeAdl: async (trigger: NativeAdlTriggerInput) => {
+      assertWriter();
+      if (pairExecution.draining || pairExecution.closed) reject('shutting_down', '服务正在停止', 503);
+      if (!adlGuard) return reject('native_unavailable', nativeError ?? '原生跨所 ADL 守护尚未初始化', 503);
+      return adlGuard.evaluateAndGuard(trigger);
+    },
+    acknowledgeNativeAdl: (input: unknown) => {
+      assertWriter();
+      if (pairExecution.draining || pairExecution.closed) reject('shutting_down', '服务正在停止', 503);
+      if (!adlGuard) return reject('native_unavailable', nativeError ?? '原生跨所 ADL 守护尚未初始化', 503);
+      adlGuard.acknowledge(input);
+      return nativeStateView();
+    },
     tickNative: () => pairExecution.draining || !pairExecution.held || executor.retired ? Promise.resolve() : nativeRules?.tick(undefined, listening) ?? Promise.resolve(),
     async nativeLoop(context: LoopContext) {
       if (listening) return;
@@ -480,7 +512,10 @@ export function createNativeExecution({ db, connectors, environment, executor, p
               lastRead = current;
               try {
                 await nativePortfolio.refresh();
-                if (!pairExecution.draining && !pairExecution.closed && pairExecution.held && !executor.retired) pruneManualMarks();
+                if (!pairExecution.draining && !pairExecution.closed && pairExecution.held && !executor.retired) {
+                  if (adlGuard) await adlGuard.inspectPortfolio(nativePortfolio.boundPositions());
+                  pruneManualMarks();
+                }
               }
               catch (error) { if (!context.stopped()) process.stderr.write(`原生跨所仓位与资产读取失败：${error instanceof Error ? error.message : '未知错误'}\n`); }
             }
@@ -499,6 +534,7 @@ export function createNativeExecution({ db, connectors, environment, executor, p
       if (!ticket) return;
       if (ticket.automation) reject('native_preview', '自动规则预览只能用于启动规则', 409);
       checkExternalNativeConflict?.(ticket.symbol, [ticket.longVenue, ticket.shortVenue], ticket.action);
+      adlGuard?.guardPair(ticket.symbol, [ticket.longVenue, ticket.shortVenue]);
       requireNative().guard(ticket, session);
     },
     accountChanged() { nativePortfolioDirty = true; },

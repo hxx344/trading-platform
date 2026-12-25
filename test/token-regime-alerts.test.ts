@@ -6,9 +6,13 @@ import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import test from 'node:test';
 import { ContractError } from '../src/contracts.ts';
+import { createAlertInfra, type AlertInfraInput } from '../src/service/alerts-assembly.ts';
 import { createNotifier, MONITOR_OUTBOX_FILE } from '../src/service/feishu.ts';
-import { tokenRegimeCategory } from '../src/service/feishu-alerts.ts';
+import { fundingArbCategory, tokenRegimeCategory } from '../src/service/feishu-alerts.ts';
 import type { FeishuCard } from '../src/service/feishu-card.ts';
+import { createServiceLifecycle } from '../src/service/lifecycle.ts';
+import { createSummary } from '../src/service/summary.ts';
+import { openTokenRegime } from '../src/service/token-regime.ts';
 import {
   createTokenRegimeAlertEngine,
   DEFAULT_TOKEN_REGIME_ALERT_CONFIG,
@@ -54,6 +58,103 @@ function setupEngine(initialNow = Date.UTC(2026, 11, 11, 12, 0, 0)) {
   };
 }
 
+function switchClients(now: () => number, readPrice: () => number) {
+  const clients = createTokenRegimeClients({ now, fetchImpl: async () => Response.json([]) });
+  clients.fetchBulkPerpMarkets = async () => ({
+    rows: [
+      { exchange: 'bybit', symbol: 'STRNUSDT', base: 'STRN', price: readPrice(), change24hPct: 12, fundingRate8h: 0.00072,
+        fundingAnnualizedPct: 78.8, oiCoin: 40_000, oiUsd: 55_000, volume24hUsd: 200_000, updatedAt: now() },
+      { exchange: 'gate', symbol: 'STRN_USDT', base: 'STRN', price: readPrice(), change24hPct: 12, fundingRate8h: 0.00025,
+        fundingAnnualizedPct: 27.4, oiCoin: 10_000, oiUsd: 13_000, volume24hUsd: 50_000, updatedAt: now() },
+    ], venueStatus: {},
+  });
+  clients.fetchTokenPerpHistory = async () => [];
+  clients.fetchBinanceOpenInterestBatch = async () => new Map();
+  return clients;
+}
+
+function seedSwitch(store: ReturnType<typeof createTokenRegimeStore>, t0: number) {
+  store.saveWatchedToken({ symbol: 'STRN', chains: [] }, t0);
+  store.upsertPerpBars(Array.from({ length: 29 }, (_, i) => ({
+    tokenId: 'strn', exchange: 'binance', interval: '1h' as const, bucketTs: t0 - (28 - i) * 3_600_000,
+    closePrice: 1 + i * 0.02, oiCoin: 100 + i * 3, oiUsd: 150, fundingRate8h: 0.0001, volumeUsd: 1000,
+  })));
+}
+
+for (const withMain of [false, true]) {
+  test(`#278 #234 行情队列启动时锁定，保留原目标与阶段键，恢复后仅入队一次（主机器人=${withMain}）`, async () => {
+    await withTempDir('tp-regime-locked-', async dir => {
+      let clock = Date.UTC(2026, 11, 20, 12), price = 1.56;
+      const monitorFile = join(dir, MONITOR_OUTBOX_FILE);
+      const main = new DatabaseSync(':memory:');
+      main.exec('CREATE TABLE events (seq INTEGER PRIMARY KEY)');
+      const lock = new DatabaseSync(monitorFile);
+      const open = () => {
+        const lifecycle = createServiceLifecycle();
+        const log = () => {};
+        const alerts = createAlertInfra({
+          dir, lifecycle, log, db: main, executor: {} as AlertInfraInput['executor'],
+          config: { host: null, port: 0, secretsFile: '', budget: { limitPerMinute: 1 } },
+          secrets: {
+            accounts: new Map(), feishu: withMain ? { webhook: 'https://example.invalid/main', secret: null } : null,
+            feishuMonitor: { webhook: 'https://example.invalid/monitor', secret: null },
+          },
+          hasOptionsIv: false, hasApyx: false, hasFundingArb: true, hasTokenRegime: true,
+          notifyFetch: async () => { throw new Error('离线测试禁止真实发送'); },
+          createNotifier: opts => createNotifier({ ...opts, now: () => clock, log }), createSummary,
+          chainArbNotificationExpiry: () => null, alertGroups: () => new Set(['token-regime', 'funding-arb']),
+        });
+        const store = createTokenRegimeStore({ dir });
+        const service = openTokenRegime(dir, {
+          store, clients: switchClients(() => clock, () => price), now: () => clock, debounceRounds: 1,
+        }, { log, ...alerts.monitorOutboxHooks(tokenRegimeCategory) });
+        const sample = async () => {
+          clock += 60_000;
+          return (await service.views.refresh()).state.watchlist[0]!.regime;
+        };
+        return {
+          alerts, store, service, sample,
+          close: async () => { service.close(); await lifecycle.closeAll({ mode: 'rollback' }); },
+        };
+      };
+      lock.exec('BEGIN EXCLUSIVE');
+      let stack = open();
+      try {
+        assert.match(stack.alerts.monitorOutboxError!, /locked/);
+        lock.exec('ROLLBACK');
+        seedSwitch(stack.store, clock);
+        stack.service.views.saveAlerts({ expectedRevision: 0, config: { ...DEFAULT_TOKEN_REGIME_ALERT_CONFIG, enabled: true,
+          watchRegimes: ['high_washout'], oiDrop1hPct: null, oiDrop4hPct: null } });
+        assert.equal(await stack.sample(), 'controlled_markup');
+        price = 1.38;
+        assert.equal(await stack.sample(), 'high_washout');
+        assert.equal(stack.service.views.alertsView().history[0]?.delivered, 'failed');
+        assert.equal(stack.store.getAlertStates().has('regime_switch:strn:high_washout'), false);
+        const key = stack.store.pendingRegimeSwitches('strn')[0]!.eventKey;
+        assert.equal(stack.alerts.monitorOutboxHooks(fundingArbCategory).monitorNotify?.('机会', undefined, ['fa:locked']), false);
+        assert.equal(stack.alerts.monitorRobot?.name ?? null, withMain ? '主告警机器人' : null, '其他模块回退策略保留');
+        await stack.close();
+        stack = open();
+        assert.equal(stack.alerts.monitorOutboxError, null);
+        assert.equal(await stack.sample(), 'high_washout');
+        assert.equal(await stack.sample(), 'high_washout');
+        assert.deepEqual(stack.store.pendingRegimeSwitches('strn'), []);
+        assert.equal(lock.prepare('SELECT COUNT(*) n FROM once WHERE key = ?').get(key)?.n, 1);
+        assert.equal(lock.prepare('SELECT COUNT(*) n FROM outbox').get()?.n, 1);
+        const general = new DatabaseSync(join(dir, 'notify.sqlite'));
+        try {
+          assert.equal(general.prepare('SELECT COUNT(*) n FROM outbox').get()?.n, 0, '禁止跨队列重投');
+          assert.equal(general.prepare('SELECT COUNT(*) n FROM once').get()?.n, 0);
+        } finally { general.close(); }
+      } finally {
+        await stack.close();
+        lock.close();
+        main.close();
+      }
+    });
+  });
+}
+
 for (const fault of ['false', 'throw', 'ack', 'rapid', 'history'] as const) {
   test(`#278 真实阶段采样与双库交接，故障 ${fault} 后按原事件恢复，成功重启不重复`, async () => {
     await withTempDir('tp-regime-switch-', async dir => {
@@ -63,17 +164,7 @@ for (const fault of ['false', 'throw', 'ack', 'rapid', 'history'] as const) {
       const keys: string[] = [];
       const open = (withRobot = true) => {
         const store = createTokenRegimeStore({ dir });
-        const clients = createTokenRegimeClients({ now: () => clock, fetchImpl: async () => Response.json([]) });
-        clients.fetchBulkPerpMarkets = async () => ({
-          rows: [
-            { exchange: 'bybit', symbol: 'STRNUSDT', base: 'STRN', price, change24hPct: 12, fundingRate8h: 0.00072,
-              fundingAnnualizedPct: 78.8, oiCoin: 40_000, oiUsd: 55_000, volume24hUsd: 200_000, updatedAt: clock },
-            { exchange: 'gate', symbol: 'STRN_USDT', base: 'STRN', price, change24hPct: 12, fundingRate8h: 0.00025,
-              fundingAnnualizedPct: 27.4, oiCoin: 10_000, oiUsd: 13_000, volume24hUsd: 50_000, updatedAt: clock },
-          ], venueStatus: {},
-        });
-        clients.fetchTokenPerpHistory = async () => [];
-        clients.fetchBinanceOpenInterestBatch = async () => new Map();
+        const clients = switchClients(() => clock, () => price);
         const notifier = createNotifier({
           file: join(dir, MONITOR_OUTBOX_FILE),
           feishu: { webhook: 'https://open.feishu.cn/open-apis/bot/v2/hook/test-hook', secret: null },
@@ -99,11 +190,7 @@ for (const fault of ['false', 'throw', 'ack', 'rapid', 'history'] as const) {
         return (await stack.feed.pollOnce()).watchlist[0]!.regime;
       };
       try {
-        stack.store.saveWatchedToken({ symbol: 'STRN', chains: [] }, t0);
-        stack.store.upsertPerpBars(Array.from({ length: 29 }, (_, i) => ({
-          tokenId: 'strn', exchange: 'binance', interval: '1h' as const, bucketTs: t0 - (28 - i) * 3_600_000,
-          closePrice: 1 + i * 0.02, oiCoin: 100 + i * 3, oiUsd: 150, fundingRate8h: 0.0001, volumeUsd: 1000,
-        })));
+        seedSwitch(stack.store, t0);
         stack.feed.saveAlerts({ expectedRevision: 0, config: { ...DEFAULT_TOKEN_REGIME_ALERT_CONFIG, enabled: true,
           watchRegimes: ['controlled_markup', 'high_washout'], oiDrop1hPct: null, oiDrop4hPct: null } });
         assert.equal(await sample(1.56), 'controlled_markup');

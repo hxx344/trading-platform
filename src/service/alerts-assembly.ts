@@ -240,6 +240,21 @@ export function createAlertInfra(input: AlertInfraInput) {
       ? buildMonitorRobot(secrets.feishu, '主告警机器人', notifier)
       : null;
 
+  // 币种阶段与资金费按各自出站库的 once 表去重。已配置行情机器人时，不能因开库失败改投主库或按未配置消费。
+  const monitorOutboxHooks = (category: (text: string, card?: FeishuCard) => AlertCategory) => {
+    if (secrets.feishuMonitor && !monitorOutbox) {
+      return { monitorRobotName: '行情告警机器人', monitorNotify: () => false, monitorSendTest: undefined };
+    }
+    return {
+      monitorRobotName: monitorRobot?.name ?? null,
+      monitorNotify: monitorRobot
+        ? (text: string, card?: FeishuCard, eventKeys?: readonly string[], renderPending?: RenderPendingAlerts) =>
+          monitorRobot.queue(text, card, category(text, card), eventKeys, renderPending)
+        : undefined,
+      monitorSendTest: monitorRobot?.sendDirectTest,
+    };
+  };
+
   const buildMarketAlertHooks = (): AlertHooks => marketAlertHooks({
     secrets,
     notifier,
@@ -320,6 +335,7 @@ export function createAlertInfra(input: AlertInfraInput) {
     monitorOutbox,
     monitorOutboxError,
     monitorRobot,
+    monitorOutboxHooks,
     buildMarketAlertHooks,
     emitStartupNotices,
     recordStoppingNotice,

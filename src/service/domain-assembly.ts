@@ -358,9 +358,7 @@ export function assembleDomainRuntimes(input: DomainAssemblyInput) {
       ...tokenRegimeOptions,
     }, {
       log,
-      monitorRobotName: monitorRobot?.name ?? null,
-      monitorNotify: monitorRobot ? (text, card, eventKeys) => monitorRobot.queue(text, card, tokenRegimeCategory(text, card), eventKeys) : undefined,
-      monitorSendTest: monitorRobot ? (text, card) => monitorRobot.sendDirectTest(text, card) : undefined,
+      ...alerts.monitorOutboxHooks(tokenRegimeCategory),
     })
     : undefined;
   refs.tokenRegime = tokenRegime;
@@ -375,10 +373,7 @@ export function assembleDomainRuntimes(input: DomainAssemblyInput) {
       ...fundingArbOptions,
     }, {
       log,
-      monitorRobotName: monitorRobot?.name ?? null,
-      monitorNotify: monitorRobot ? (text, card, eventKeys, renderPending) =>
-        monitorRobot.queue(text, card, fundingArbCategory(text), eventKeys, renderPending) : undefined,
-      monitorSendTest: monitorRobot ? (text, card) => monitorRobot.sendDirectTest(text, card) : undefined,
+      ...alerts.monitorOutboxHooks(fundingArbCategory),
     })
     : undefined;
   refs.fundingArb = fundingArb;

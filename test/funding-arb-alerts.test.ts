@@ -1243,7 +1243,7 @@ test('#234 双离线 SQLite 故障注入：入队失败可补交接，入队后�
 
   let clock = Date.UTC(2026, 11, 15, 12, 0, 0);
   const b0 = fundingArbBucketFloor(clock);
-  const symbols = ['CAP', 'A0', 'A1', 'A2', 'A3', 'A4', 'A5', 'A6', 'A7'];
+  const symbols = ['CAP', 'A0', 'A1', 'A2', 'A3', 'A4', 'A5', 'A6', 'A7', 'A8'];
   const seed = openFundingArbStore({ dir, now: () => clock, asyncHydrate: false, log: () => {} });
   for (let i = 96; i >= 0; i--) {
     const samples = symbols.flatMap(sym => [
@@ -1422,6 +1422,26 @@ test('#234 双离线 SQLite 故障注入：入队失败可补交接，入队后�
   await stack.feed.sampleOnce();
   assert.equal(countOutbox(), outboxBeforeBurst + 6, '崩溃后溢出卡重排仍全量去重，0 重复入队');
   assert.deepEqual(readArbState('opp:crypto:A4:bybit:binance'), { armed: 0, episode: 1 });
+
+  // A0/A2/A6/A7 已交接但尚未确认。重试时仅 A8 新增，页面历史也应只描述实际生成的 A8 汇总卡。
+  activeSymbols = ['A0', 'A2', 'A6', 'A7', 'A8'];
+  clock += 60_000;
+  await stack.feed.sampleOnce();
+  assert.equal(countOutbox(), outboxBeforeBurst + 7);
+  const newest = new DatabaseSync(outboxFile);
+  try {
+    const row = newest.prepare('SELECT text, card_json FROM outbox ORDER BY id DESC LIMIT 1').get()!;
+    for (const column of ['text', 'card_json']) {
+      assert.match(String(row[column]), /另发现 1 组/);
+      assert.match(String(row[column]), /A8/);
+      assert.doesNotMatch(String(row[column]), /A[67]/);
+    }
+  } finally { newest.close(); }
+  const summary = stack.feed.alertsView().history.find(h => h.at === clock && h.message.includes('合并汇总'))!;
+  assert.deepEqual([summary.assetKey, summary.longVenue, summary.shortVenue, summary.delivered], ['crypto:A8', 'bybit', 'binance', 'sent']);
+  assert.match(summary.symbol, /^A8/);
+  assert.match(summary.message, /合并汇总 1 组.*最高 A8/);
+  assert.doesNotMatch(summary.message, /A[67]/);
 
   // 4) 3 分钟自选确认 + 入队后确认写失败重启不重复
   activeSymbols = ['CAP'];

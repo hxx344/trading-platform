@@ -1237,7 +1237,7 @@ export function createTokenRegimeFeed(options: TokenRegimeFeedOptions = {}): Tok
       if (!result.ok || !bars.length) continue;
       if (!request.oiOnly) applyCurrentFunding(bars, live, token.symbol, step, now(), rt.fundingWatermarks);
       store.upsertPerpBars(bars, {
-        allowHistoricalBackfill: request.limit === 100, activeBucket: active, oiOnly: request.oiOnly,
+        allowHistoricalBackfill: request.limit === 100, oiOnly: request.oiOnly,
       });
     }
     if (interval === '4h' && regular && conclusive) rt.lastPerp4hSyncAt = at;
@@ -1250,10 +1250,16 @@ export function createTokenRegimeFeed(options: TokenRegimeFeedOptions = {}): Tok
         if (prev?.attempts) store.recordOiRetry(token.id, exchange, interval, null);
         continue;
       }
-      if (!request.gaps?.length && prev) continue;
+      const venueUntil = updatedCooldowns[`venue:${exchange}`] ?? 0;
+      if (!request.gaps?.length && prev) {
+        // 退避期间仍有常规小页。更晚的 Retry-After 约束整所，不能吞掉或算成一次回补尝试。
+        if (venueUntil > prev.venueUntil) store.recordOiRetry(token.id, exchange, interval, {
+          attempts: prev.attempts, scanAfter: prev.scanAfter, retryAt: Math.max(prev.retryAt, venueUntil), venueUntil,
+        });
+        continue;
+      }
       const attempts = prev && gap.missing >= prev.missing ? Math.min(9, prev.attempts + 1) : 1;
       const backoff = Math.min(4 * 3_600_000, 60_000 * 2 ** (attempts - 1));
-      const venueUntil = updatedCooldowns[`venue:${exchange}`] ?? 0;
       store.recordOiRetry(token.id, exchange, interval, {
         attempts, retryAt: Math.max(now() + backoff, venueUntil),
         scanAfter: request.gaps?.at(-1)?.bucketTs ?? 0, venueUntil,

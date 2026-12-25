@@ -2527,7 +2527,9 @@ test('ApyxFeed.refreshNow 显式透传 bypassEmptyCache: true，常规 pollOnce 
   assert.equal(captured[1]?.bypassEmptyCache, true);
 });
 
-test('#265 普通轮询在途时并发手动请求共享一次穿透，取消单个等待不丢已注资的非核心池', async t => {
+for (const cooldown of [undefined, 0]) test(cooldown === undefined
+  ? '#265 默认冷却期内首次手动刷新穿透在途普通轮询，第二次明确返回未刷新'
+  : '#265 关闭冷却时手动请求共享一次穿透，取消单个等待不丢已注资的非核心池', async t => {
   const marketId = '0x' + 'b'.repeat(64);
   const row = {
     chain_id: 1, market_id: marketId, collateral_token: APYX_CONTRACTS.apyUsd, loan_token: APYX_CONTRACTS.usdc,
@@ -2559,7 +2561,7 @@ test('#265 普通轮询在途时并发手动请求共享一次穿透，取消单
   const resume = new Promise<void>(resolve => { release = resolve; });
   const modes: boolean[] = [];
   const feed = createApyxFeed({
-    enableBackfill: false, refreshCooldownMs: 0, log() {},
+    enableBackfill: false, refreshCooldownMs: cooldown, log() {}, now: () => 1_775_386_000_000,
     fetchImpl: async () => { throw new Error('离线'); },
     morpho: { async fetchMarkets(...args) {
       modes.push(!!args[4]?.bypassEmptyCache);
@@ -2572,11 +2574,18 @@ test('#265 普通轮询在途时并发手动请求共享一次穿透，取消单
   assert.equal(stateReads, 1);
   const ordinary = feed.pollOnce();
   await started;
-  const stop = new AbortController();
-  const cancelled = feed.refreshNow(stop.signal);
-  const manual = [feed.refreshNow(), feed.refreshNow()];
-  stop.abort();
-  await assert.rejects(cancelled, { name: 'AbortError' });
+  const manual = [feed.refreshNow()];
+  if (cooldown === undefined) {
+    const second = await feed.refreshNow();
+    assert.equal(second.refreshed, false);
+    assert.equal(second.cooldownRemainingMs, 10_000);
+  } else {
+    const stop = new AbortController();
+    const cancelled = feed.refreshNow(stop.signal);
+    manual.push(feed.refreshNow());
+    stop.abort();
+    await assert.rejects(cancelled, { name: 'AbortError' });
+  }
   release();
   assert.deepEqual((await ordinary).morpho.markets, []);
   for (const refreshed of await Promise.all(manual)) {

@@ -76,6 +76,10 @@ const RETENTION_TRANSFERS_MS = 30 * 86_400_000;
 const RETENTION_DEX_MS = 30 * 86_400_000;
 const RETENTION_VALUATION_MS = 90 * 86_400_000;
 
+function validOi(value: number | null): number | null {
+  return value !== null && value >= 0 && Number.isFinite(value) ? value : null;
+}
+
 const TRANSFER_FLOW_TYPES: readonly TransferFlowType[] = [
   'cex_inflow',
   'cex_outflow',
@@ -224,6 +228,8 @@ export type PerpOiGap = {
   nextStart: number;
   attempts: number;
   retryAt: number;
+  scanAfter: number;
+  venueUntil: number;
 };
 
 export interface TokenRegimeStore extends TokenRegimeAlertPersistence {
@@ -248,7 +254,7 @@ export interface TokenRegimeStore extends TokenRegimeAlertPersistence {
   getMaxPerpBucketTs(tokenId: string, exchange: string, interval: PerpHistoryInterval): number | null;
   /** L214：只接受 >= 已记录最新桶的样本，闭合历史桶不覆写，不接受倒退覆盖。 */
   upsertPerpBars(samples: readonly PerpBarSample[], options?: {
-    allowHistoricalBackfill?: boolean; activeBucket?: number; oiOnly?: boolean;
+    allowHistoricalBackfill?: boolean; oiOnly?: boolean;
   }): number;
   perpOiGaps(tokenId: string, now: number): PerpOiGap[];
   recordOiRetry(tokenId: string, exchange: string, interval: '1h' | '4h', retry: {
@@ -624,7 +630,7 @@ export function createTokenRegimeStore(options: { dir?: string; log?: (line: str
       { name: 'oi_usd_v2', definition: 'REAL' },
     ]);
     db.exec(`CREATE INDEX IF NOT EXISTS idx_perp_missing_oi ON perp_bar_samples(token_id, exchange, interval, bucket_ts)
-      WHERE (CASE WHEN exchange = 'bybit' THEN oi_coin_v2 ELSE oi_coin END) IS NULL`);
+      WHERE COALESCE(CASE WHEN exchange = 'bybit' THEN oi_coin_v2 ELSE oi_coin END, -1) < 0`);
     // 持仓快照绑定精确合约地址，防止删链/换合约残留旧快照污染当前研判（#77 §六 P1-22）。
     managed.ensureColumns('onchain_holder_snapshots', [
       { name: 'token_address', definition: 'TEXT' },
@@ -1143,10 +1149,11 @@ export function createTokenRegimeStore(options: { dir?: string; log?: (line: str
         return db.prepare(
           `SELECT b.exchange, b.interval, COUNT(*) AS missing, MIN(b.bucket_ts) AS oldest,
              COALESCE(MIN(CASE WHEN b.bucket_ts > r.scan_after THEN b.bucket_ts END), MIN(b.bucket_ts)) AS nextStart,
-             COALESCE(r.attempts, 0) AS attempts, COALESCE(r.retry_at, 0) AS retryAt
+             COALESCE(r.attempts, 0) AS attempts, COALESCE(r.retry_at, 0) AS retryAt,
+             COALESCE(r.scan_after, 0) AS scanAfter, COALESCE(r.venue_until, 0) AS venueUntil
            FROM perp_bar_samples b LEFT JOIN perp_oi_retry r USING(token_id, exchange, interval)
            WHERE b.token_id = ? AND b.interval IN ('1h','4h') AND b.bucket_ts BETWEEN ? AND ?
-             AND (CASE WHEN b.exchange = 'bybit' THEN b.oi_coin_v2 ELSE b.oi_coin END) IS NULL
+             AND COALESCE(CASE WHEN b.exchange = 'bybit' THEN b.oi_coin_v2 ELSE b.oi_coin END, -1) < 0
            GROUP BY b.exchange, b.interval`,
         ).all(tokenId, now - 30 * 86_400_000, now) as PerpOiGap[];
       } catch (error) {
@@ -1196,21 +1203,21 @@ export function createTokenRegimeStore(options: { dir?: string; log?: (line: str
                funding_rate_8h_v2, funding_at_v2, volume_usd
              ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
           );
-          const fillNullOiClosed = handle.prepare(
+          const fillMissingOiClosed = handle.prepare(
             `UPDATE perp_bar_samples
-             SET oi_coin = COALESCE(oi_coin, ?),
-                 oi_usd = COALESCE(oi_usd, ?)
+             SET oi_coin = CASE WHEN oi_coin >= 0 THEN oi_coin ELSE ? END,
+                 oi_usd = CASE WHEN oi_usd >= 0 THEN oi_usd ELSE ? END
              WHERE token_id = ? AND exchange = ? AND interval = ? AND bucket_ts = ?
-               AND (oi_coin IS NULL OR oi_usd IS NULL)`,
+               AND (COALESCE(oi_coin, -1) < 0 OR COALESCE(oi_usd, -1) < 0)`,
           );
-          const fillNullOiBybitClosed = handle.prepare(
+          const fillMissingOiBybitClosed = handle.prepare(
             `UPDATE perp_bar_samples
-             SET oi_coin_v2 = COALESCE(oi_coin_v2, ?),
-                 oi_usd_v2 = COALESCE(oi_usd_v2, ?),
-                 oi_coin = COALESCE(oi_coin, ?),
-                 oi_usd = COALESCE(oi_usd, ?)
+             SET oi_coin_v2 = CASE WHEN oi_coin_v2 >= 0 THEN oi_coin_v2 ELSE ? END,
+                 oi_usd_v2 = CASE WHEN oi_usd_v2 >= 0 THEN oi_usd_v2 ELSE ? END,
+                 oi_coin = CASE WHEN oi_coin >= 0 THEN oi_coin ELSE ? END,
+                 oi_usd = CASE WHEN oi_usd >= 0 THEN oi_usd ELSE ? END
              WHERE token_id = ? AND exchange = 'bybit' AND interval = ? AND bucket_ts = ?
-               AND (oi_coin_v2 IS NULL OR oi_usd_v2 IS NULL)`,
+               AND (COALESCE(oi_coin_v2, -1) < 0 OR COALESCE(oi_usd_v2, -1) < 0)`,
           );
           const upsertActive = handle.prepare(
             `INSERT INTO perp_bar_samples (
@@ -1239,16 +1246,17 @@ export function createTokenRegimeStore(options: { dir?: string; log?: (line: str
             const prevMax = pendingWatermarks.get(key) ?? maxBucketByKey.get(key);
             const fundingAt = s.fundingRate8h === null ? null : s.fundingAt ?? null;
             const isBybit = s.exchange === 'bybit';
-            const oiCoinV2 = isBybit ? s.oiCoin : null;
-            const oiUsdV2 = isBybit ? s.oiUsd : null;
+            const oiCoin = validOi(s.oiCoin), oiUsd = validOi(s.oiUsd);
+            const oiCoinV2 = isBybit ? oiCoin : null;
+            const oiUsdV2 = isBybit ? oiUsd : null;
             // 回退兼容：Bybit 旧列继续按双边口径落盘（2×单边），新版仅读 oi_coin_v2/oi_usd_v2
-            const oiCoinLegacy = isBybit ? (s.oiCoin !== null ? s.oiCoin * 2 : null) : s.oiCoin;
-            const oiUsdLegacy = isBybit ? (s.oiUsd !== null ? s.oiUsd * 2 : null) : s.oiUsd;
-            if (opts.oiOnly || (prevMax !== undefined &&
-              (s.bucketTs < prevMax || (s.bucketTs === prevMax && s.bucketTs < (opts.activeBucket ?? 0))))) {
+            const oiCoinLegacy = isBybit && oiCoin !== null ? oiCoin * 2 : oiCoin;
+            const oiUsdLegacy = isBybit && oiUsd !== null ? oiUsd * 2 : oiUsd;
+            // 普通采样可在推进水位前写入上一活动桶的最终价量。单补 OI 即便命中末桶也只填空值。
+            if (opts.oiOnly || (prevMax !== undefined && s.bucketTs < prevMax)) {
               // L214：已确认的历史闭合桶严禁被新轮倒退覆写；
               // 仅在冷启动/历史回补时允许补写不存在的缺口（INSERT OR IGNORE），
-              // 并对此前因 OI 历史限流/超时缺失的 NULL OI 桶允许单向补齐（绝不覆写任何非 NULL 已确认值，#77 §六 P1-19）。
+              // NULL 和旧库中的负数均可单向补齐，已有有效值（含零）不可覆写。
               if (allowBackfill && !opts.oiOnly) {
                 const res = insertOrIgnore.run(
                   s.tokenId, s.exchange, s.interval, s.bucketTs,
@@ -1257,10 +1265,10 @@ export function createTokenRegimeStore(options: { dir?: string; log?: (line: str
                 );
                 if (Number(res.changes ?? 0) > 0) count++;
               }
-              if (s.oiCoin !== null || s.oiUsd !== null) {
+              if (oiCoin !== null || oiUsd !== null) {
                 const fillRes = isBybit
-                  ? fillNullOiBybitClosed.run(oiCoinV2, oiUsdV2, oiCoinLegacy, oiUsdLegacy, s.tokenId, s.interval, s.bucketTs)
-                  : fillNullOiClosed.run(oiCoinLegacy, oiUsdLegacy, s.tokenId, s.exchange, s.interval, s.bucketTs);
+                  ? fillMissingOiBybitClosed.run(oiCoinV2, oiUsdV2, oiCoinLegacy, oiUsdLegacy, s.tokenId, s.interval, s.bucketTs)
+                  : fillMissingOiClosed.run(oiCoinLegacy, oiUsdLegacy, s.tokenId, s.exchange, s.interval, s.bucketTs);
                 if (Number(fillRes.changes ?? 0) > 0) count++;
               }
               continue;
@@ -1315,8 +1323,8 @@ export function createTokenRegimeStore(options: { dir?: string; log?: (line: str
           interval: r.interval as PerpHistoryInterval,
           bucketTs: r.bucket_ts,
           closePrice: r.close_price,
-          oiCoin: r.oi_coin,
-          oiUsd: r.oi_usd,
+          oiCoin: validOi(r.oi_coin),
+          oiUsd: validOi(r.oi_usd),
           fundingRate8h: r.funding_rate_8h_v2,
           fundingAt: r.funding_at_v2,
           volumeUsd: r.volume_usd,

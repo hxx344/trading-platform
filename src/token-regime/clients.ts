@@ -96,15 +96,16 @@ export interface VenuePerpHistoryResult {
   error: string | null;
 }
 
+function parseOi(raw: unknown): number | null {
+  const n = toNum(raw);
+  return n !== null && n >= 0 ? n : null;
+}
+
 /** Bybit V5 合约持仓量默认返回双边口径（多+空=2×单边）；优先使用单边字段，否则折半对齐 Binance/OKX/Gate 单边口径（#77 §六 P1-17）。 */
 function normalizeBybitSingleOi(singleRaw: unknown, doubleRaw: unknown): number | null {
-  const parse = (raw: unknown): number | null => {
-    const n = typeof raw === 'number' ? raw : typeof raw === 'string' && raw.trim() !== '' ? Number(raw) : NaN;
-    return Number.isFinite(n) && n >= 0 ? n : null;
-  };
-  const single = parse(singleRaw);
+  const single = parseOi(singleRaw);
   if (single !== null) return single;
-  const dbl = parse(doubleRaw);
+  const dbl = parseOi(doubleRaw);
   return dbl !== null ? dbl / 2 : null;
 }
 
@@ -821,7 +822,7 @@ export function createTokenRegimeClients(options: TokenRegimeClientOptions = {})
           const ts = toNum(item.timestamp);
           if (ts === null) continue;
           const bucket = Math.floor(ts / step) * step;
-          oiByBucket.set(bucket, { oiCoin: toNum(item.sumOpenInterest), oiUsd: toNum(item.sumOpenInterestValue) });
+          oiByBucket.set(bucket, { oiCoin: parseOi(item.sumOpenInterest), oiUsd: parseOi(item.sumOpenInterestValue) });
         }
         const bars: PerpBarSample[] = [];
         for (const row of Array.isArray(klines) ? klines : []) {
@@ -928,7 +929,7 @@ export function createTokenRegimeClients(options: TokenRegimeClientOptions = {})
             const ts = toNum(item[0]);
             if (ts === null) continue;
             const bucket = Math.floor(ts / step) * step;
-            oiByBucket.set(bucket, { oiCoin: toNum(item[2]), oiUsd: toNum(item[3]) });
+            oiByBucket.set(bucket, { oiCoin: parseOi(item[2]), oiUsd: parseOi(item[3]) });
           }
           const bars: PerpBarSample[] = [];
           for (const row of candlesResp?.data ?? []) {

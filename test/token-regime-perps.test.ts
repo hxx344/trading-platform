@@ -736,12 +736,14 @@ test('P1-19 三所历史 OI 限流透传冷却，L214 闭合历史桶仅允许 N
   });
 });
 
-for (const [venue, period, restart, rollover] of [
-  ['binance', '1h', true, false], ['okx', '4h', false, false], ['bybit', '4h', true, true],
+for (const [venue, period, restart, rollover, limited] of [
+  ['binance', '1h', true, false, true], ['okx', '4h', false, false, true], ['bybit', '4h', true, true, true],
+  ['binance', '1h', false, true, false], ['okx', '4h', false, true, false],
 ] as const) {
-  test(`#266 ${venue} ${period} 历史 OI 限流后回补首轮最老桶，重启=${restart}，跨桶=${rollover}`, async () => {
+  const scenario = limited ? `历史 OI 限流后回补首轮最老桶，重启=${restart}，跨桶=${rollover}` : '正常跨桶收盘只更新上轮末桶价量';
+  test(`#266 ${venue} ${period} ${scenario}`, async () => {
     await withTempDir('tp-regime-oi-repair-', async dir => {
-      let clock = start, failed = true;
+      let clock = start, failed = limited;
       const step = period === '1h' ? hour : 4 * hour;
       const first = bucket - 99 * step;
       const calls: Array<{ venue: string; period: string; limit: number; oi: boolean; end: number | null }> = [];
@@ -767,7 +769,10 @@ for (const [venue, period, restart, rollover] of [
             const last = Math.floor((end ?? clock) / size) * size;
             const times = Array.from({ length: limit }, (_, i) => last - (limit - 1 - i) * size);
             const values = times.map(ts => {
-              if (!oi) return [ts, '', '', '', failed ? '5' : '99', '', '50', '50'];
+              if (!oi) {
+                const price = clock === start || failed ? '5' : '9';
+                return [ts, '', '', '', price, '', price + '0', price + '0'];
+              }
               if (exchange === 'binance') return { timestamp: ts, sumOpenInterest: '10', sumOpenInterestValue: '50' };
               if (exchange === 'okx') return [ts, '100', '10', '50'];
               return { timestamp: ts, openInterest: '20' };
@@ -787,6 +792,19 @@ for (const [venue, period, restart, rollover] of [
         stack.feed.saveWatchedToken({ symbol: 'BN', chains: [] });
         const firstPoll = await stack.feed.pollOnce();
         assert.equal(read().length, 100);
+        const tail = () => read().slice(98).map(b => [b.closePrice, b.volumeUsd]);
+        assert.deepEqual(tail(), [[5, 50], [5, 50]]);
+        if (!limited) {
+          assert.equal(firstPoll.sources.find(s => s.key === 'history_oi')!.degraded, false);
+          stack.store.upsertPerpBars([{ ...read()[99]!, closePrice: 11, volumeUsd: 110, oiCoin: 77 }], { oiOnly: true });
+          assert.deepEqual(tail(), [[5, 50], [5, 50]], '只补 OI 不能覆写活动桶的价量与已有 OI');
+          assert.equal(read()[99]!.oiCoin, 10);
+          clock += step;
+          await stack.feed.pollOnce();
+          assert.deepEqual(tail(), [[5, 50], [9, 90]], '第 99 桶已闭合，第 100 桶须更新为最终价量');
+          assert.equal(stack.store.getMaxPerpBucketTs('bn', venue, period), bucket + step);
+          return;
+        }
         assert.equal(read()[0]!.oiCoin, null);
         assert.match(firstPoll.sources.find(s => s.key === 'history_oi')!.error!, new RegExp(`${venue} ${period} 缺 100 桶`));
         const coverage = stack.feed.detailView('bn', '30d', period).perpVenueCoverage.find(v => v.exchange === venue)!;
@@ -810,6 +828,8 @@ for (const [venue, period, restart, rollover] of [
         await stack.feed.pollOnce();
         assert.equal(read()[0]!.oiCoin, 10, '最老桶补齐');
         assert.deepEqual([read()[1]!.oiCoin, read()[1]!.closePrice, read()[98]!.closePrice], [77, 5, 5]);
+        if (rollover) assert.deepEqual(tail(), [[5, 50], [9, 90]], '普通采样同时补 OI 仍要收盘');
+        if (!restart && period === '4h') assert.deepEqual(tail(), [[5, 50], [5, 50]], '只补 OI 保留活动桶价量');
         assert.equal(read().filter(b => b.oiCoin === null).length, 0);
         assert.deepEqual(calls.filter(c => c.limit === 100 && c.period === period), [
           { venue, period, limit: 100, oi: true, end: rollover ? bucket + step - 1 : null },
@@ -831,6 +851,119 @@ for (const [venue, period, restart, rollover] of [
     });
   });
 }
+
+test('#266 历史 OI 拒绝负值、保留零值，旧库中的负值也显示缺口并允许单向修补', async () => {
+  await withTempDir('tp-regime-invalid-oi-', async dir => {
+    let repaired = false;
+    const oldest = bucket - 60 * hour;
+    const clients = createTokenRegimeClients({
+      now: () => start,
+      fetchImpl: async raw => {
+        const { hostname, pathname, searchParams } = new URL(raw);
+        if (!searchParams.has('limit')) return Response.json([]);
+        const oi = /open-interest|openInterestHist/.test(pathname);
+        const times = Number(searchParams.get('limit')) === 100 ? [oldest, bucket - hour, bucket] : [bucket - hour, bucket];
+        const rows = times.map(ts => {
+          if (!oi) return [ts, '', '', '', '5', '', '50', '50'];
+          const value = repaired ? '10' : ts === oldest ? '-1' : '0';
+          if (hostname.includes('binance')) return { timestamp: ts, sumOpenInterest: value, sumOpenInterestValue: value };
+          if (hostname.includes('okx')) return [ts, '100', value, value];
+          return { timestamp: ts, singleOpenInterest: value };
+        });
+        if (hostname.includes('binance')) return Response.json(rows);
+        if (hostname.includes('okx')) return Response.json({ code: '0', data: rows });
+        return Response.json({ retCode: 0, result: { list: rows } });
+      },
+    });
+    clients.fetchBulkPerpMarkets = async () => ({ rows: [], venueStatus: {} });
+    clients.fetchBinanceOpenInterestBatch = async () => new Map();
+    const store = createTokenRegimeStore({ dir });
+    const feed = createTokenRegimeFeed({ store, clients, now: () => start });
+    try {
+      feed.saveWatchedToken({ symbol: 'BN', chains: [] });
+      const results = await clients.fetchTokenPerpHistory('bn', 'BN', '1h', 100);
+      for (const result of results) {
+        assert.deepEqual(result.bars.map(b => [b.oiCoin, b.oiUsd]), [[null, null], [0, 0], [0, 0]], result.exchange);
+        store.upsertPerpBars(result.bars);
+      }
+      const raw = new DatabaseSync(join(dir, TOKEN_REGIME_DB_FILE));
+      try {
+        raw.prepare('UPDATE perp_bar_samples SET oi_coin=-1, oi_usd=-1, oi_coin_v2=-1, oi_usd_v2=-1 WHERE bucket_ts=?').run(oldest);
+      } finally { raw.close(); }
+      const before = store.queryPerpBars('bn', '1h', oldest, oldest);
+      assert.equal(before.length, 3);
+      assert.ok(before.every(b => b.oiCoin === null && b.oiUsd === null));
+      assert.deepEqual(store.perpOiGaps('bn', start).map(g => g.missing), [1, 1, 1]);
+      assert.equal(feed.stateView().sources.find(s => s.key === 'history_oi')!.degraded, true);
+      repaired = true;
+      await feed.pollOnce();
+      const filled = store.queryPerpBars('bn', '1h', oldest, oldest);
+      assert.deepEqual(filled.map(b => [b.exchange, b.oiCoin, b.oiUsd]), [
+        ['binance', 10, 10], ['bybit', 10, 50], ['okx', 10, 10],
+      ]);
+      const zeros = store.queryPerpBars('bn', '1h', bucket - hour, bucket - hour);
+      assert.deepEqual(zeros.map(b => [b.oiCoin, b.oiUsd]), [[0, 0], [0, 0], [0, 0]]);
+      assert.deepEqual(store.perpOiGaps('bn', start), []);
+      assert.equal(feed.stateView().sources.find(s => s.key === 'history_oi')!.degraded, false);
+    } finally { feed.close(); }
+  });
+});
+
+test('#266 回补退避期间常规小页遇到更长的 Retry-After，重启后批量和单币请求都等到新期限', async () => {
+  await withTempDir('tp-regime-oi-second-limit-', async dir => {
+    let now = start;
+    const calls: string[] = [];
+    const open = () => {
+      const store = createTokenRegimeStore({ dir });
+      const clients = createTokenRegimeClients({
+        now: () => now,
+        fetchImpl: async raw => {
+          const { hostname, pathname, searchParams } = new URL(raw);
+          if (!hostname.includes('binance')) return Response.json([]);
+          calls.push(pathname);
+          const limit = Number(searchParams.get('limit'));
+          if (pathname.endsWith('/klines') && searchParams.get('interval') === '1h') {
+            return Response.json(Array.from({ length: limit }, (_, i) => [bucket - (limit - 1 - i) * hour, '', '', '', '5']));
+          }
+          if (pathname.endsWith('/openInterestHist') && searchParams.get('period') === '1h') {
+            calls.push(`oi:${limit}`);
+            if (now === start) return new Response('', { status: 503 });
+            if (now === start + 20_000) return new Response('', { status: 429, headers: { 'Retry-After': '300' } });
+          }
+          return Response.json([]);
+        },
+      });
+      return { store, feed: createTokenRegimeFeed({ store, clients, now: () => now }) };
+    };
+    let stack = open();
+    try {
+      stack.feed.saveWatchedToken({ symbol: 'BN', chains: [] });
+      await stack.feed.pollOnce();
+      assert.ok(calls.includes('oi:100'));
+      const [first] = stack.store.perpOiGaps('bn', now);
+      assert.deepEqual([first!.missing, first!.attempts, first!.retryAt], [100, 1, start + 60_000]);
+      now += 20_000;
+      await stack.feed.pollOnce(undefined, { forceSlow: true });
+      assert.ok(calls.includes('oi:24'));
+      stack.feed.close();
+      now += 10_000;
+      stack = open();
+      const until = start + 320_000;
+      assert.equal(stack.store.oiVenueCooldowns(now).binance, until);
+      const [after] = stack.store.perpOiGaps('bn', now);
+      assert.deepEqual([after!.attempts, after!.nextStart, after!.retryAt], [first!.attempts, first!.nextStart, until]);
+      calls.length = 0;
+      await stack.feed.pollOnce(undefined, { forceSlow: true });
+      now = until - 1;
+      await stack.feed.pollOnce();
+      assert.equal(calls.length, 0);
+      now = until;
+      await stack.feed.pollOnce();
+      assert.ok(calls.includes('oi:100'));
+      assert.ok(calls.some(path => path.endsWith('/ticker/24hr')));
+    } finally { stack.feed.close(); }
+  });
+});
 
 test('#266 缺口持续时指数退避，明确无合约不反复回补', async t => {
   const { f, clients } = fixture();

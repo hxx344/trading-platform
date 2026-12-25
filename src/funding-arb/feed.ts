@@ -26,6 +26,7 @@ import {
   evaluateFundingArbAlerts,
   parseSaveAlertConfigBody,
   type FundingArbAlertConfig,
+  type FundingArbAlertContent,
   type FundingArbAlertsView,
 } from './alerts.ts';
 import { buildFundingArbSnapshot, snapshotExpiryAt, snapshotsDataEqual, type FundingArbRawPerpetualQuote } from './snapshot.ts';
@@ -506,9 +507,15 @@ export function createFundingArbFeed(options: FundingArbFeedOptions = {}): Fundi
     }
     for (const action of actions) {
       let delivered: 'sent' | 'no_robot' | 'failed' = 'no_robot';
+      let content: FundingArbAlertContent = action;
       if (options.alertNotify) {
         try {
-          delivered = options.alertNotify(action.text, action.card, action.eventKeys, action.renderPending) ? 'sent' : 'failed';
+          // 通知库在事务内同步重建混合卡。历史展示沿用实际入队内容，规则确认仍包含所有已交接的事件。
+          const render = action.renderPending;
+          delivered = options.alertNotify(action.text, action.card, action.eventKeys, render ? keys => {
+            content = render(keys);
+            return content;
+          } : undefined) ? 'sent' : 'failed';
         } catch {
           delivered = 'failed';
         }
@@ -526,12 +533,12 @@ export function createFundingArbFeed(options: FundingArbFeedOptions = {}): Fundi
       historyEntries.push({
         at: ts,
         kind: action.kind,
-        assetKey: action.assetKey,
-        symbol: action.symbol,
-        longVenue: action.longVenue,
-        shortVenue: action.shortVenue,
+        assetKey: content.assetKey,
+        symbol: content.symbol,
+        longVenue: content.longVenue,
+        shortVenue: content.shortVenue,
         severity: action.severity,
-        message: action.message,
+        message: content.message,
         delivered,
       });
     }

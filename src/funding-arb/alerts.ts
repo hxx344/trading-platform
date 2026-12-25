@@ -461,17 +461,7 @@ export function buildFundingArbTestCard(robotName: string | null, now: number): 
   return { text, card };
 }
 
-export interface EvaluatedAlertAction {
-  kind: FundingArbAlertKind;
-  /** 本次触发所解除武装的规则。发送失败时调用方不提交这些规则的状态。 */
-  ruleKeys: string[];
-  /** 跨库幂等事件键（与 ruleKeys 一一对应）：基于持久代次与期次确定性生成，崩溃重启重试可由 outbox once 去重。 */
-  eventKeys: string[];
-  /** 汇总卡跨重启可能与已入队的单卡或其他汇总卡部分重叠。按事件键过滤，再截取展示行。 */
-  renderPending?: (keys: ReadonlySet<string>) => { text: string; card: FeishuCard };
-  /** 发送失败时改为写入的状态：保持武装，只推进确认进度，避免重试时确认因断档清零。 */
-  retryStates?: StoredAlertRuleState[];
-  severity: FundingArbAlertSeverity;
+export interface FundingArbAlertContent {
   assetKey: string;
   symbol: string;
   longVenue: string;
@@ -479,6 +469,33 @@ export interface EvaluatedAlertAction {
   message: string;
   text: string;
   card: FeishuCard;
+}
+
+function opportunitySummary(
+  rows: readonly FundingArbOpportunityRow[], window: FundingArbWindow, now: number,
+): FundingArbAlertContent {
+  const first = rows[0]!;
+  return {
+    assetKey: first.assetKey,
+    symbol: rows.length === 1 ? first.symbol : `${first.symbol} 等 ${rows.length} 组`,
+    longVenue: first.longVenue,
+    shortVenue: first.shortVenue,
+    message: `本轮合并汇总 ${rows.length} 组稳定套利机会（最高 ${first.symbol} ${historyText(first, window)}）`,
+    ...buildOpportunityBatchSummaryCard(rows, window, now),
+  };
+}
+
+export interface EvaluatedAlertAction extends FundingArbAlertContent {
+  kind: FundingArbAlertKind;
+  /** 本次触发所解除武装的规则。发送失败时调用方不提交这些规则的状态。 */
+  ruleKeys: string[];
+  /** 跨库幂等事件键（与 ruleKeys 一一对应）：基于持久代次与期次确定性生成，崩溃重启重试可由 outbox once 去重。 */
+  eventKeys: string[];
+  /** 汇总卡跨重启可能与已入队的单卡或其他汇总卡部分重叠。按事件键过滤，再截取展示行。 */
+  renderPending?: (keys: ReadonlySet<string>) => FundingArbAlertContent;
+  /** 发送失败时改为写入的状态：保持武装，只推进确认进度，避免重试时确认因断档清零。 */
+  retryStates?: StoredAlertRuleState[];
+  severity: FundingArbAlertSeverity;
 }
 
 export interface EvaluateAlertsInput {
@@ -788,8 +805,6 @@ export function evaluateFundingArbAlerts(input: EvaluateAlertsInput): EvaluateAl
       if (qualified.length > individualCount) {
         const overflow = qualified.slice(individualCount);
         const overflowRows = overflow.map(item => item.row);
-        const { text, card } = buildOpportunityBatchSummaryCard(overflowRows, config.oppWindow, now);
-        const first = overflowRows[0]!;
         const overflowEventKeys: string[] = [];
         for (const { row, ruleKey } of overflow) {
           const st = getState(states, ruleKey);
@@ -801,17 +816,11 @@ export function evaluateFundingArbAlerts(input: EvaluateAlertsInput): EvaluateAl
           kind: 'new_stable_opportunity',
           ruleKeys: overflow.map(item => item.ruleKey),
           eventKeys: overflowEventKeys,
-          renderPending: keys => buildOpportunityBatchSummaryCard(
+          renderPending: keys => opportunitySummary(
             overflowRows.filter((_, i) => keys.has(overflowEventKeys[i]!)), config.oppWindow, now,
           ),
           severity: 'opportunity',
-          assetKey: first.assetKey,
-          symbol: `${first.symbol} 等 ${overflowRows.length} 组`,
-          longVenue: first.longVenue,
-          shortVenue: first.shortVenue,
-          message: `本轮合并汇总 ${overflowRows.length} 组稳定套利机会（最高 ${first.symbol} ${historyText(first, config.oppWindow)}）`,
-          text,
-          card,
+          ...opportunitySummary(overflowRows, config.oppWindow, now),
         });
       }
     }

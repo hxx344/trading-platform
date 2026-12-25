@@ -627,12 +627,38 @@ test('依赖时间线色带：写库失败丢弃的记录在恢复和重启后�
     const page = second.query({ range: '1h', key: 'market' });
     assert.equal(page.writes.dropped, 0);
     assert.equal(page.items.length, 0);
+    for (const ms of [74_999, 75_000, 75_001]) {
+      const edge = second.query({ key: 'market', from: START, to: START + ms });
+      assert.equal(edge.bands!.sampled.at(-1), ms < 75_000, '丢失区间从查询右端点开始也必须标未知');
+    }
     assert.deepEqual(incidentCells(page.bands!, 'market').slice(0, 3), ['clear', 'unknown', 'clear']);
     assert.deepEqual(page.gaps, [{ from: START + 3_000_000, to: START + 3_003_000, stoppedCleanly: true }]);
     env.clock.now += HISTORY_RETENTION_MS + 1;
     second.recorder.flush(env.clock.now);
     assert.equal(lock.prepare('SELECT COUNT(*) AS n FROM dependency_record_losses').get()!.n, 0);
   } finally { lock.close(); second?.close(); first.close(); env.done(); }
+});
+
+test('依赖时间线：积压超过上限时保留已入库故障的关闭更新，再次故障只出现一条持续中', () => {
+  const env = setup(), history = env.open();
+  try {
+    const r = history.recorder;
+    r.problem('market', '行情服务', 'market', '超时', START, START);
+    r.flush(START);
+    const id = history.query().items[0]!.id;
+    r.healthy('market', START + 10_000);
+    r.closed('market', START + 10_000, 'handoff');
+    for (let i = 0; i < 1000; i++) blip(r, 'feed:lighter', START + 60_000 + i * 20_000);
+    env.clock.now += 21_000_000;
+    r.flush(env.clock.now);
+    const saved = history.query({ key: 'market' });
+    assert.equal(saved.writes.dropped, 1);
+    assert.deepEqual(saved.items.map(e => [e.id, e.state, e.durationMs]), [[id, 'recovered', 10_000]]);
+    assert.equal(history.query({ key: 'feed:lighter', to: START + 60_000 }).items.length, 0);
+    r.problem('market', '行情服务', 'market', '再次超时', env.clock.now, env.clock.now);
+    r.flush(env.clock.now);
+    assert.deepEqual(history.query({ key: 'market' }).items.map(e => e.state), ['open', 'recovered']);
+  } finally { history.close(); env.done(); }
 });
 
 test('依赖时间线色带：通知积压丢弃只标记相关区间，重复写入维持每次运行一条缺失记录', () => {
@@ -668,7 +694,9 @@ test('依赖时间线色带：未落盘的复发、恢复与新故障按同一�
     const paged = history.query({ range: '1h', limit: 50 });
     const whole = history.query({ range: '1h', limit: 100 });
     assert.ok(paged.next && !whole.next);
-    assert.equal(paged.items[0]!.state, 'open');
+    assert.deepEqual(paged.items.slice(0, 2).map(e => [e.key, e.state]), [['control', 'open'], ['market', 'open']]);
+    assert.deepEqual(paged.keys.map(entry => entry.key), ['control', 'feed:lighter', 'market']);
+    assert.equal(whole.items.length, 52);
     assert.deepEqual(paged.bands, whole.bands);
     assert.deepEqual(incidentCells(paged.bands!, 'market').slice(-4), Array(4).fill('incident'));
     assert.equal(incidentCells(paged.bands!, 'control').at(-1), 'incident');
@@ -679,6 +707,40 @@ test('依赖时间线色带：未落盘的复发、恢复与新故障按同一�
     const recovered = history.query({ range: '1h', limit: 1 });
     assert.deepEqual(recovered.bands, history.query({ range: '1h', limit: 100 }).bands);
     assert.equal(incidentCells(recovered.bands!, 'market').at(-1), 'mixed', '恢复落盘前，末格有故障证据但没有完整采样');
+  } finally { history.close(); env.done(); }
+});
+
+test('依赖时间线：首次未落盘、窗外恢复后复发与同毫秒并列的明细在写入前后游标一致', () => {
+  const env = setup(), history = env.open();
+  try {
+    const r = history.recorder;
+    r.problem('market', '行情服务', 'market', '超时', START, START);
+    r.healthy('market', START + 10_000);
+    env.clock.now += 7_200_000;
+    r.flush(env.clock.now - 5000);
+    assert.equal(history.query({ range: '1h' }).items.length, 0);
+    r.problem('control', '控制面', 'control', '超时', env.clock.now, env.clock.now);
+    const only = history.query({ range: '1h', key: 'control' });
+    assert.deepEqual(only.items.map(e => e.key), ['control']);
+    assert.ok(only.keys.some(k => k.key === 'control'));
+    assert.equal(incidentCells(only.bands!, 'control').at(-1), 'incident');
+    assert.equal(history.query({ range: '1h', to: env.clock.now - 1, key: 'control' }).items.length, 0);
+    r.problem('dex', 'DEX', 'dex', '超时', env.clock.now, env.clock.now);
+    r.problem('market', '行情服务', 'market', '复发', START, env.clock.now);
+    const all = history.query({ range: '1h' });
+    assert.equal(all.items.length, 3);
+    assert.deepEqual(all.items.map(e => e.state), ['open', 'open', 'open']);
+    assert.equal(all.items[2]!.relapses, 1);
+    assert.equal(all.items[2]!.key, 'market');
+    const first = history.query({ range: '1h', limit: 1 });
+    const second = history.query({ range: '1h', limit: 1, before: first.next });
+    assert.deepEqual(first.bands, all.bands);
+    assert.ok(first.next && second.next);
+    r.flush(env.clock.now);
+    const last = history.query({ range: '1h', limit: 1, before: second.next });
+    assert.equal(last.next, null);
+    assert.deepEqual([...first.items, ...second.items, ...last.items].map(e => e.id), all.items.map(e => e.id));
+    assert.deepEqual(history.query({ range: '1h' }).items, all.items);
   } finally { history.close(); env.done(); }
 });
 

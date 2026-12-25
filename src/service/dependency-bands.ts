@@ -19,7 +19,8 @@ export function dependencyBands(window: Span & { now: number }, current: Run | n
     const from = window.from + i * step, to = window.from + (i + 1) * step;
     if (step <= 0 || from < completeFrom || to > window.now) return false;
     // A backwards clock jump leaves a zero-length restart marker, even on a cell boundary.
-    if (gaps.some(gap => gap.from < to && (gap.to > from || gap.from === from))) return false;
+    if (gaps.some(gap => (gap.from < to || i === BAND_CELLS - 1 && gap.from === window.to)
+      && (gap.to > from || gap.from === from))) return false;
     if (current && current.lastSeenAt !== null && from >= current.startedAt
       && (to <= current.lastSeenAt || i === BAND_CELLS - 1 && from < current.lastSeenAt)) return true;
     return previous.some(run => run.lastSeenAt !== null && from >= run.startedAt && to <= run.lastSeenAt);

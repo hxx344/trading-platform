@@ -66,6 +66,19 @@ interface EventRow {
 }
 interface RunRow { run_id: string; started_at: number; last_seen_at: number | null; stopped_at: number | null }
 
+const lastActivity = (e: Episode) => Math.max(e.lastEvidenceAt, e.recoveredAt ?? 0, e.closedAt ?? 0);
+
+/** The current run's not-yet-committed episodes participate in the same ordering and cursor as SQLite. */
+function pendingRow(e: Episode, runId: string): EventRow {
+  return {
+    id: e.id, run_id: runId, dep_key: e.key, title: e.title, subject: e.subject, detected_at: e.detectedAt,
+    last_evidence_at: e.lastEvidenceAt, evidence: e.evidence, observations: e.observations, recovered_at: e.recoveredAt,
+    first_recovered_at: e.firstRecoveredAt, relapses: e.relapses, alerted: e.alerted ? 1 : 0,
+    closed_at: e.closedAt, end_reason: e.endReason, prior_id: e.priorId, last_at: lastActivity(e),
+    continued_by: null, healthy_seen_at: null, unknown_from: null,
+  };
+}
+
 export interface Delivery { sentAt: number | null; attempts: number; lastError: string | null; nextAt: number }
 export type DeliveryState = 'sent' | 'pending' | 'retrying' | 'log-only' | 'unknown';
 export interface NoticeView { kind: NoticeKind; queuedAt: number; outboxId: number | null; delivery: DeliveryState; deliveredAt: number | null; attempts: number | null; lastError: string | null; nextAt: number | null }
@@ -199,6 +212,8 @@ export function openDependencyHistory({ file, now = Date.now, log = line => proc
   const open = new Map<string, Episode>();
   /** Episodes changed since the last commit (open or closed); closed ones leave once written. */
   const dirty = new Map<string, Episode>();
+  // At most one per monitored key. Losing its closing update would leave a permanent open row.
+  const committedOpen = new Set<string>();
   let notices: NoticeRow[] = [];
   const restartUpdates = new Map<string, { healthySeenAt?: number; continuedBy?: string }>();
   let failingSince: number | null = null, lastError: string | null = null, dropped = 0, pruneAt = 0, lastSeenAt: number | null = null, closed = false;
@@ -234,9 +249,10 @@ export function openDependencyHistory({ file, now = Date.now, log = line => proc
     dirty.set(episode.id, episode);
     const closedWaiting = [...dirty.values()].filter(item => item.endReason !== null);
     if (closedWaiting.length > MAX_UNWRITTEN_CLOSED) {
-      const lost = closedWaiting[0]!;
+      const lost = closedWaiting.find(item => !committedOpen.has(item.id));
+      if (!lost) return;
       dirty.delete(lost.id);
-      recordLoss(lost.detectedAt, Math.max(lost.lastEvidenceAt, lost.recoveredAt ?? 0, lost.closedAt ?? 0));
+      recordLoss(lost.detectedAt, lastActivity(lost));
     }
   };
 
@@ -327,7 +343,7 @@ export function openDependencyHistory({ file, now = Date.now, log = line => proc
         }
         for (const e of episodes) {
           upsert.run(e.id, runId, e.key, e.title, e.subject, e.detectedAt, e.lastEvidenceAt, e.evidence, e.observations, e.recoveredAt, e.firstRecoveredAt,
-            e.relapses, e.alerted ? 1 : 0, e.closedAt, e.endReason, e.priorId, Math.max(e.lastEvidenceAt, e.recoveredAt ?? 0, e.closedAt ?? 0));
+            e.relapses, e.alerted ? 1 : 0, e.closedAt, e.endReason, e.priorId, lastActivity(e));
         }
         for (const n of batch) insertNotice.run(n.eventId, n.kind, n.queuedAt, n.outboxId);
         for (const [id, update] of updates) {
@@ -346,7 +362,11 @@ export function openDependencyHistory({ file, now = Date.now, log = line => proc
     savedDrops = dropped;
     if (failingSince !== null) log(`依赖故障历史已恢复写入，期间待写 ${unwritten()} 条${dropped ? `，丢弃 ${dropped} 条` : ''}`);
     failingSince = null; lastError = null;
-    for (const e of episodes) dirty.delete(e.id);
+    for (const e of episodes) {
+      if (e.endReason === null) committedOpen.add(e.id);
+      else committedOpen.delete(e.id);
+      dirty.delete(e.id);
+    }
     notices = notices.slice(batch.length);
     for (const [id] of updates) restartUpdates.delete(id);
   }
@@ -365,7 +385,16 @@ export function openDependencyHistory({ file, now = Date.now, log = line => proc
     const where = ['detected_at <= ?', 'last_at >= ?'], params: (string | number)[] = [to, from];
     if (input.key) { where.push('dep_key = ?'); params.push(input.key); }
     if (cursor) { where.push('(detected_at < ? OR (detected_at = ? AND id < ?))'); params.push(Number(cursor[1]), Number(cursor[1]), cursor[2]!); }
-    const rows = queryRows(stmt(`SELECT * FROM dependency_events WHERE ${where.join(' AND ')} ORDER BY detected_at DESC, id DESC LIMIT ?`), decodeEventRow, ...params, limit + 1);
+    // An early probe can report a new incident or a relapse before the rest of the tick finishes.
+    // Replace older copies before paging, including if their stored last_at is outside this window.
+    const pending = [...dirty.values()].filter(e => (!input.key || input.key === e.key) && e.detectedAt <= to && lastActivity(e) >= from
+      && (!cursor || e.detectedAt < Number(cursor[1]) || (e.detectedAt === Number(cursor[1]) && e.id < cursor[2]!)));
+    const rows = queryRows(stmt(`SELECT * FROM dependency_events WHERE ${where.join(' AND ')} ORDER BY detected_at DESC, id DESC LIMIT ?`),
+      decodeEventRow, ...params, limit + 1 + dirty.size).filter(row => !dirty.has(row.id));
+    if (pending.length) {
+      rows.push(...pending.map(e => pendingRow(e, runId)));
+      rows.sort((a, b) => b.detected_at - a.detected_at || (a.id < b.id ? 1 : a.id > b.id ? -1 : 0));
+    }
     const page = rows.slice(0, limit);
     // In the order the processes started (rowid), not by their wall clock: a clock set back must not reorder the restarts.
     const runs = queryRows(stmt('SELECT run_id, started_at, last_seen_at, stopped_at FROM dependency_runs ORDER BY rowid'), decodeRunRow);
@@ -384,6 +413,15 @@ export function openDependencyHistory({ file, now = Date.now, log = line => proc
     const known = deliveries([...new Set(noticeRows.map(row => row.outboxId).filter((id): id is number => id !== null))]);
     const items = page.map(row => view(row, at, runOf, nextStart, noticeRows.filter(n => n.eventId === row.id), known));
     const keys = stmt('SELECT dep_key AS key, title, subject FROM dependency_events GROUP BY dep_key ORDER BY dep_key').all() as { key: string; title: string; subject: string }[];
+    if (dirty.size) {
+      const knownKeys = new Set(keys.map(entry => entry.key));
+      for (const { key, title, subject } of dirty.values()) {
+        if (knownKeys.has(key)) continue;
+        keys.push({ key, title, subject });
+        knownKeys.add(key);
+      }
+      keys.sort((a, b) => a.key < b.key ? -1 : a.key > b.key ? 1 : 0);
+    }
     const gaps: GapView[] = [];
     for (let index = 1; index < runs.length; index++) {
       const before = runs[index - 1]!, after = runs[index]!, gapFrom = before.last_seen_at ?? before.started_at;
@@ -415,13 +453,7 @@ export function openDependencyHistory({ file, now = Date.now, log = line => proc
         .map(r => ({ startedAt: r.started_at, lastSeenAt: Math.min(r.last_seen_at!, nextStart.get(r.run_id) ?? at) }));
       const losses = queryRows(stmt('SELECT from_at, to_at FROM dependency_record_losses WHERE from_at <= ? AND to_at > ?'),
         row => ({ from: expectSqliteNumber(row, 'from_at'), to: expectSqliteNumber(row, 'to_at') }), to, from);
-      // A probe can finish while another is still in flight. Prefer its latest observation just
-      // like view(), including episodes that have only just entered this window.
-      const stored = overview ?? items;
-      const events = dirty.size ? [
-        ...stored.filter(event => !dirty.has(event.id)),
-        ...[...dirty.values()].filter(event => !input.key || event.key === input.key),
-      ] : stored;
+      const events = overview ? [...overview.filter(event => !dirty.has(event.id)), ...pending] : items;
       bands = dependencyBands({ from, to, now: at }, run, previous, [...gaps, ...losses], events, completeFrom);
     }
     const last = page.at(-1);
@@ -432,11 +464,7 @@ export function openDependencyHistory({ file, now = Date.now, log = line => proc
     };
   }
 
-  function view(stored: EventRow, at: number, runOf: Map<string, RunRow>, nextStart: Map<string, number | null>, rows: NoticeRow[], known: Map<number, Delivery> | null): EventView {
-    const memory = dirty.get(stored.id);
-    const row: EventRow = memory ? { ...stored, title: memory.title, subject: memory.subject, last_evidence_at: memory.lastEvidenceAt, evidence: memory.evidence,
-      observations: memory.observations, recovered_at: memory.recoveredAt, first_recovered_at: memory.firstRecoveredAt, relapses: memory.relapses, alerted: memory.alerted ? 1 : 0,
-      closed_at: memory.closedAt, end_reason: memory.endReason } : stored;
+  function view(row: EventRow, at: number, runOf: Map<string, RunRow>, nextStart: Map<string, number | null>, rows: NoticeRow[], known: Map<number, Delivery> | null): EventView {
     const reason = row.end_reason;
     const state: EventState = reason === null ? (row.recovered_at === null ? 'open' : 'recovered-pending')
       : row.recovered_at !== null ? 'recovered' : reason === 'restart' ? 'unknown' : reason === 'forgotten' ? 'unwatched' : 'recovered';

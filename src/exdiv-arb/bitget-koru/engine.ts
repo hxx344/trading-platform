@@ -2254,6 +2254,7 @@ export function createBitgetKoruEngine(options: BitgetKoruEngineOptions): Bitget
         const delta = marginDelta(marketState, rec.venue, base, pending, rec.uta ? cache?.utaLeverage ?? {} : undefined,
           classicLimitsFor(rec));
         const fees = pending.reduce((n, leg) => n + fee(leg), 0);
+        let required = delta.im + fees;
         let available = snapshot?.balance?.availableUsd ?? -Infinity;
         if (account && pairedRun && !cumulative && pending.length) {
           // 将每次可用额都换算到本任务起点。只加回读前已入账的占用，读中成交和在途余量仍在 pending。
@@ -2277,8 +2278,12 @@ export function createBitgetKoruEngine(options: BitgetKoruEngineOptions): Bitget
           }
           account.ceiling = Math.min(account.ceiling, available + spent);
           available = Math.min(available, account.ceiling - spent);
+          // 首笔可能仍在途，或恰在读余额时成交。所有待覆盖量都按已保留的成本下界核算。
+          const reserved = pending.reduce((total, leg) =>
+            total + Number(leg.shares) * (account.costPerShare.get(leg.symbol) ?? Infinity), 0);
+          required = Math.max(required, reserved);
         }
-        if (pending.length && !(available >= delta.im + fees)) {
+        if (pending.length && !(available >= required)) {
           blockers.push(`${rec.accountId} ${cumulative ? '任务起始' : ''}可用保证金不足，新增 IM 约 $${delta.im.toFixed(2)}`);
         }
         return delta;

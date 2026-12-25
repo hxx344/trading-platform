@@ -1435,3 +1435,38 @@ test('#291 正常扣减后不向最新余额重复收取已成交费用，存量
   assert.equal(h.orders.length - start, 6);
   assert.equal(bn.availableUsd, 17);
 });
+
+test('#291 首笔市价已发未回执，第二组不能按后来的高杠杆释放其在途占用', async t => {
+  const { h, prepare, net, store } = await fixture(t, 'bitget', 'standard', 1.5);
+  const bn = h.venues.binance;
+  bn.availableUsd = 520;
+  h.behavior.onPlaceHook = venue => {
+    if (venue === 'bitget') { bn.classicLeverage = 5; bn.availableUsd = 250; }
+  };
+  let release!: () => void;
+  const gate = new Promise<void>(resolve => { release = resolve; });
+  const timer = setTimeout(release, 3000);
+  t.after(() => clearTimeout(timer));
+  let markets = 0, observed = false;
+  net.fetch = async (url, init) => {
+    const path = new URL(url).pathname;
+    const reply = await h.fetch(url, init);
+    if (path.endsWith('/place-order') && init.method === 'POST' && String(init.body).includes(SKHYNIX_SYMBOL)) {
+      await gate;
+    } else if (path === '/fapi/v1/order' && init.method === 'POST' && ++markets === 1) {
+      bn.classicLeverage = 10;
+      release();
+      await new Promise(resolve => setTimeout(resolve, 150));
+    } else if (markets === 1 && path.endsWith('/symbolConfig')) {
+      const first = h.orders.find(o => o.venue === 'binance')!;
+      if (bn.classicLeverage === 10 && store.getOrder(first.clOrdId)?.bookedFilledQty === '0') observed = true;
+    }
+    return reply;
+  };
+  const { job } = await (await prepare('open')).execute();
+  assert.ok(observed, job.message ?? '第二组须在首笔回执前重新核验杠杆');
+  assert.equal(markets, 1);
+  assert.equal(job.status, 'attention');
+  assert.match(job.message ?? '', /保证金不足/);
+  assert.equal(h.orders.filter(o => o.venue === 'bitget').length, 2);
+});

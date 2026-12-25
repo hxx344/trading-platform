@@ -360,6 +360,15 @@ function sleep(ms: number, signal?: AbortSignal): Promise<void> {
   });
 }
 
+function isTimeoutReason(reason: unknown): boolean {
+  if (!reason || typeof reason !== 'object') return false;
+  return (reason as { name?: unknown }).name === 'TimeoutError';
+}
+
+function isTimeoutAbort(signal?: AbortSignal, err?: unknown): boolean {
+  return isTimeoutReason(err) || Boolean(signal?.aborted && isTimeoutReason(signal.reason));
+}
+
 export async function syncLighterAddress(opts: LighterSyncOptions): Promise<void> {
   const normalizedAddress = normalizeEvmAddress(opts.address);
   // 硬编码剔除零地址 0x0000000000000000000000000000000000000000 与非法地址
@@ -370,13 +379,36 @@ export async function syncLighterAddress(opts: LighterSyncOptions): Promise<void
   const accountRef = maskEvmAddress(normalizedAddress);
   const budget = opts.rhBudget ?? { remaining: 44 };
   const pacingMs = Math.max(0, opts.spacingMs ?? PNL_DEFAULT_SPACING_MS);
+  const pnlStreamKey = `lighter:pnl:${walletHash}`;
+  const isLighterCalibrationDue = () => {
+    if (opts.includeCalibration === false) return false;
+    if (opts.includeCalibration === true) return true;
+    const prevPnl = store.getCursor(pnlStreamKey);
+    const at = now();
+    const fresh = Boolean(prevPnl && prevPnl.lastAttemptAt <= at && at - prevPnl.lastAttemptAt < PNL_REFRESH_MS);
+    return !fresh;
+  };
+  const downgradeStaleLighterCalibrationIfDue = (reason: string) => {
+    if (!isLighterCalibrationDue()) return;
+    store.markLighterCalibrationIncomplete(walletHash, reason);
+  };
 
   for (const venue of opts.venues ?? ['lighter']) {
-    if (signal?.aborted) return;
+    if (signal?.aborted) {
+      if (venue === 'lighter' && isTimeoutAbort(signal)) {
+        downgradeStaleLighterCalibrationIfDue('Lighter 同步总预算超时中断，本轮校准未重算，以下为上次快照（L093）');
+      }
+      return;
+    }
     const streamKey = `${venue}:account:${walletHash}`;
     const prev = store.getCursor(streamKey);
     const attemptAt = now();
-    if (prev && prev.cooldownUntil > attemptAt) continue;
+    if (prev && prev.cooldownUntil > attemptAt) {
+      if (venue === 'lighter') {
+        downgradeStaleLighterCalibrationIfDue('Lighter 账户处于限流冷却，本轮校准未重算，以下为上次快照（L093）');
+      }
+      continue;
+    }
     const state: SyncCursorRecord = {
       streamKey, strategy: 'shared', venue, accountRef, walletHash,
       cursorMs: prev?.cursorMs ?? 0, cursorBlock: 0, lastAttemptAt: attemptAt, lastSuccessAt: prev?.lastSuccessAt ?? null,
@@ -387,34 +419,43 @@ export async function syncLighterAddress(opts: LighterSyncOptions): Promise<void
     store.upsertCursor(state);
     try {
       loaded = await loadAccounts(opts, venue, normalizedAddress);
-      if (signal?.aborted) return;
+      if (signal?.aborted) {
+        if (venue === 'lighter' && isTimeoutAbort(signal)) {
+          downgradeStaleLighterCalibrationIfDue('Lighter 账户读取超时中断，本轮校准未重算，以下为上次快照（L093）');
+        }
+        return;
+      }
       store.replaceVenueSnapshots(venue, walletHash, loaded.snapshots);
       store.upsertCursor({
         ...state, status: 'ok', cursorMs: now(), lastSuccessAt: now(), recordCount: loaded.snapshots.length, errorSummary: null,
       });
     } catch (error) {
-      if (signal?.aborted) return;
+      if (signal?.aborted && !isTimeoutAbort(signal, error)) return;
       if (error instanceof LighterRateLimit) {
         state.status = 'rate_limited';
         state.cooldownUntil = now() + RH_LIGHTER_COOLDOWN_MS;
         state.errorSummary = 'Lighter 触发限流，60 秒后可重试';
+      } else if (isTimeoutAbort(signal, error)) {
+        state.errorSummary = 'Lighter 账户读取超时，已保留上次快照';
       }
       store.upsertCursor(state);
       if (venue === 'lighter') {
         store.markLighterCalibrationIncomplete(walletHash, 'Lighter 账户树本轮读取失败，以下为上次快照（L093）');
       }
+      if (signal?.aborted) return;
       continue;
     }
 
     // Lighter 主网：展开主号 + 全部 2^48 - k 子账户 + 公开池拉取 /api/v1/pnl，剥离 trade_pnl vs staking_pnl 并还原池净利
     if (venue === 'lighter') {
-      const pnlStreamKey = `lighter:pnl:${walletHash}`;
       const prevPnl = store.getCursor(pnlStreamKey);
       const pnlAt = now();
       const pnlFresh = Boolean(prevPnl && prevPnl.lastAttemptAt <= pnlAt && pnlAt - prevPnl.lastAttemptAt < PNL_REFRESH_MS);
       const pnlCooling = Boolean(prevPnl && prevPnl.cooldownUntil > pnlAt);
       if (loaded.notFound) {
         store.deleteLighterCalibration(walletHash);
+      } else if (loaded.treeAccounts.length > 0 && pnlCooling && (opts.includeCalibration === true || !pnlFresh)) {
+        store.markLighterCalibrationIncomplete(walletHash, 'Lighter /pnl 处于限流冷却，本轮校准未重算，以下为上次快照（L093）');
       } else if (loaded.treeAccounts.length > 0 && !pnlCooling && (opts.includeCalibration === true || !pnlFresh)) {
         const mainAccountCount = loaded.treeAccounts.filter(a => a.role === 'main').length;
         const subaccountCount = loaded.treeAccounts.filter(a => a.role === 'subaccount').length;
@@ -440,11 +481,21 @@ export async function syncLighterAddress(opts: LighterSyncOptions): Promise<void
         let hasPoolPnl = false;
         let pnlEndpointSupported = true;
         let hitRateLimit = false;
+        let timedOutMidway = false;
 
         const pnlStartMs = Math.max(0, lookbackStartMs ?? 0);
         const pnlStarted = performance.now();
         for (let i = 0; i < cappedAccounts.length; i++) {
-          if (signal?.aborted) break;
+          if (signal?.aborted) {
+            if (isTimeoutAbort(signal)) {
+              const rest = cappedAccounts.length - i;
+              timedOutMidway = true;
+              failedPnlAccountCount += rest;
+              incomplete = true;
+              reasons.push(`Lighter /pnl 同步总预算超时中断，剩余 ${rest} 户未读取（L093）`);
+            }
+            break;
+          }
           if (performance.now() - pnlStarted > PNL_BUDGET_MS) {
             const rest = cappedAccounts.length - i;
             failedPnlAccountCount += rest;
@@ -452,9 +503,9 @@ export async function syncLighterAddress(opts: LighterSyncOptions): Promise<void
             reasons.push(`单轮 /pnl 预算耗尽，剩余 ${rest} 户下轮重读（L093）`);
             break;
           }
-          if (i > 0 && pacingMs > 0) await sleep(pacingMs, signal);
           const item = cappedAccounts[i]!;
           try {
+            if (i > 0 && pacingMs > 0) await sleep(pacingMs, signal);
             const pnlPayload = await readPublic(opts, 'lighter', 'pnl', new URLSearchParams({
               by: 'index',
               value: String(item.account),
@@ -492,6 +543,17 @@ export async function syncLighterAddress(opts: LighterSyncOptions): Promise<void
               hasStakingPnl = true;
             }
           } catch (error) {
+            if (signal?.aborted && !isTimeoutAbort(signal, error)) {
+              break;
+            }
+            if (signal?.aborted && isTimeoutAbort(signal, error)) {
+              const rest = cappedAccounts.length - i;
+              timedOutMidway = true;
+              failedPnlAccountCount += rest;
+              incomplete = true;
+              reasons.push(`Lighter /pnl 同步总预算超时中断（${errorSummary(error)}），剩余 ${rest} 户未读取（L093）`);
+              break;
+            }
             failedPnlAccountCount += 1;
             incomplete = true;
             if (error instanceof LighterRateLimit) {
@@ -504,7 +566,35 @@ export async function syncLighterAddress(opts: LighterSyncOptions): Promise<void
           }
         }
 
-        if (signal?.aborted) return;
+        if (signal?.aborted && !isTimeoutAbort(signal)) return;
+        if (timedOutMidway || (signal?.aborted && isTimeoutAbort(signal))) {
+          const timeoutReason = reasons.length > 0
+            ? [...new Set(reasons)].join('；')
+            : 'Lighter /pnl 同步总预算超时中断，以下为上次快照（L093）';
+          store.markLighterCalibrationIncomplete(walletHash, timeoutReason);
+          const hasPriorCalibration = store.listLighterCalibrations().some(r => r.walletHash === walletHash);
+          if (hasPriorCalibration || !pnlEndpointSupported) {
+            store.upsertCursor({
+              streamKey: pnlStreamKey,
+              strategy: 'shared',
+              venue: 'lighter',
+              accountRef,
+              walletHash,
+              cursorMs: 0,
+              coveredFromMs: pnlStartMs,
+              cursorBlock: 0,
+              lastAttemptAt: pnlAt,
+              lastSuccessAt: prevPnl?.lastSuccessAt ?? null,
+              cooldownUntil: 0,
+              status: 'error',
+              truncated: true,
+              recordCount: Math.max(0, cappedAccounts.length - failedPnlAccountCount),
+              errorSummary: timeoutReason,
+              credentialRev: null,
+            });
+            return;
+          }
+        }
         if (pnlEndpointSupported) {
           const mainTradePnlUsd = hasMainPnl ? round2(mainTradeSum) : (mainAccountCount === 0 ? 0 : null);
           const subaccountTradePnlUsd = hasSubPnl ? round2(subTradeSum) : (subaccountCount === 0 ? 0 : null);

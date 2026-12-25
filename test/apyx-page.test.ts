@@ -18,7 +18,8 @@ import type { ApyxHistoryView, ApyxSnapshotView } from '../src/apyx/model.ts';
 import { registerModuleHttp } from '../src/module-routes.ts';
 import { createReadTokens } from '../src/read-token.ts';
 import { READ_CACHE, READ_VERSION } from '../src/read-view.ts';
-import { DEFAULT_APYX_EXEC_CONFIG, validateApyxExecConfig } from '../src/apyx/exec-types.ts';
+import { DEFAULT_APYX_EXEC_CONFIG, buildCowOrderEvidenceView, validateApyxExecConfig, type ApyxCowOrderRecord } from '../src/apyx/exec-types.ts';
+import { ApyxExecStore } from '../src/apyx/exec-store.ts';
 import type { ApyxExecStateView } from '../src/apyx/exec-engine.ts';
 import { buildVaultOwnerCalldata } from '../src/apyx/wallet.ts';
 import {
@@ -2594,4 +2595,364 @@ for (const cooldown of [undefined, 0]) test(cooldown === undefined
   }
   assert.deepEqual(modes, [false, false, true]);
   assert.equal(stateReads, 2);
+});
+
+test('#153 ApyxExecStore.mapCowOrder 只读回显最终性证明字段且不触发写库或 RPC', t => {
+  const dir = mkdtempSync(join(tmpdir(), 'apyx-cow-proof-'));
+  const store = new ApyxExecStore(join(dir, 'apyx-exec.sqlite'));
+  t.after(() => {
+    store.close();
+    rmSync(dir, { recursive: true, force: true });
+  });
+
+  const now = 1_775_386_000_000;
+  const owner = '0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa';
+  const baseOrder = (uidSuffix: string, extra: Partial<Parameters<ApyxExecStore['insertCowOrder']>[0]> = {}) => ({
+    orderUid: `0x${uidSuffix.padEnd(112, '0')}`,
+    binanceAccountKey: 'binance:mainnet:acct-1:standard',
+    mode: 'live' as const,
+    walletMode: 'vault' as const,
+    vaultAddress: owner,
+    signingScheme: 'eip1271' as const,
+    operatorAddress: '0xbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb',
+    vaultEpoch: '1',
+    side: 'buy_apx' as const,
+    baseAsset: 'apxUSD' as const,
+    entryVaultRate: null,
+    tierIndex: 0,
+    positionId: null,
+    owner,
+    sellToken: APYX_CONTRACTS.usdc.toLowerCase(),
+    buyToken: APYX_CONTRACTS.apxUsd.toLowerCase(),
+    sellAmountRaw: '500000000',
+    buyAmountRaw: (600n * 10n ** 18n).toString(),
+    executedSellRaw: '0',
+    executedBuyRaw: '0',
+    accountedApxRaw: '0',
+    limitPriceUsd: 0.83333,
+    anchorCrAtCreate: 0.91,
+    discountPct: 8,
+    validTo: Math.floor(now / 1000) + 180,
+    status: 'open' as const,
+    createdAt: now,
+    updatedAt: now,
+    cancelRequestedAt: null,
+    error: null,
+    ...extra,
+  });
+
+  // 1) 在途无证明订单
+  const openUid = `0x${'11'.repeat(56)}`;
+  assert.equal(store.insertCowOrder(baseOrder('11'.repeat(56), { orderUid: openUid, createdAt: now + 1 })), true);
+
+  // 2) 2 确认预对冲但未 finalized
+  const provUid = `0x${'22'.repeat(56)}`;
+  const provBlockHash = `0x${'2a'.repeat(32)}`;
+  assert.equal(store.insertCowOrder(baseOrder('22'.repeat(56), { orderUid: provUid, createdAt: now + 2 })), true);
+  const provClaim = store.claimProvisionalBuyFill({
+    orderUid: provUid,
+    positionId: 'pos-prov-1',
+    hedgeRatio: 0.8,
+    executedSellRaw: '500000000',
+    executedBuyRaw: (605n * 10n ** 18n).toString(),
+    blockNumber: 24_811_595,
+    blockHash: provBlockHash,
+    updatedAt: now + 20,
+  });
+  assert.ok(provClaim);
+  store.markProvisionalHedged(provUid, 'pos-prov-1', now + 30);
+
+  // 3) 最终成交已认领
+  const filledUid = `0x${'33'.repeat(56)}`;
+  const filledBlockHash = `0x${'3b'.repeat(32)}`;
+  const filledAnchorHash = `0x${'3c'.repeat(32)}`;
+  assert.equal(store.insertCowOrder(baseOrder('33'.repeat(56), { orderUid: filledUid, createdAt: now + 3 })), true);
+  const claimed = store.claimBuyFillAndOpenPosition({
+    orderUid: filledUid,
+    positionId: 'pos-final-1',
+    hedgeRatio: 0.8,
+    executedSellRaw: '500000000',
+    executedBuyRaw: (610n * 10n ** 18n).toString(),
+    updatedAt: now + 40,
+    finalized: { hash: filledBlockHash, anchorHash: filledAnchorHash },
+  });
+  assert.ok(claimed);
+
+  // 4) 最终链证实零成交归档
+  const zeroUid = `0x${'44'.repeat(56)}`;
+  const zeroBlockHash = `0x${'4b'.repeat(32)}`;
+  const zeroAnchorHash = `0x${'4c'.repeat(32)}`;
+  assert.equal(store.insertCowOrder(baseOrder('44'.repeat(56), { orderUid: zeroUid, createdAt: now + 4 })), true);
+  assert.equal(store.confirmCowArchive(store.getCowOrder(zeroUid)!, 'expired', { hash: zeroBlockHash, anchorHash: zeroAnchorHash }, now + 50), true);
+
+  // 5) 历史旧归档（无最终性证明）
+  const legacyUid = `0x${'55'.repeat(56)}`;
+  assert.equal(store.insertCowOrder(baseOrder('55'.repeat(56), { orderUid: legacyUid, status: 'expired', createdAt: now + 5 })), true);
+
+  // 6) 预对冲遭链上深重组否定
+  const reorgUid = `0x${'66'.repeat(56)}`;
+  const reorgBlockHash = `0x${'6b'.repeat(32)}`;
+  const reorgAnchorHash = `0x${'6c'.repeat(32)}`;
+  assert.equal(store.insertCowOrder(baseOrder('66'.repeat(56), { orderUid: reorgUid, createdAt: now + 6 })), true);
+  assert.ok(store.claimProvisionalBuyFill({
+    orderUid: reorgUid,
+    positionId: 'pos-reorg-1',
+    hedgeRatio: 0.8,
+    executedSellRaw: '500000000',
+    executedBuyRaw: (602n * 10n ** 18n).toString(),
+    blockNumber: 24_811_600,
+    blockHash: `0x${'6a'.repeat(32)}`,
+    updatedAt: now + 60,
+  }));
+  assert.ok(store.archiveFinalizedProvisionalNegation(
+    store.getCowOrder(reorgUid)!,
+    'expired',
+    { hash: reorgBlockHash, anchorHash: reorgAnchorHash },
+    '最终链证实该单零成交',
+    now + 70,
+  ));
+
+  const read1 = store.listRecentCowOrders(20);
+  const read2 = store.listRecentCowOrders(20);
+  assert.deepEqual(read2, read1, '重复只读查询结果必须完全一致且不修改任何状态');
+  assert.equal(read1.length, 6);
+
+  const byUid = new Map(read1.map(o => [o.orderUid, o]));
+  const oOpen = byUid.get(openUid)!;
+  assert.equal(oOpen.finalizedProofVersion, null);
+  assert.equal(oOpen.finalizedBlockHash, null);
+  assert.equal(oOpen.finalizedAnchorHash, null);
+
+  const oProv = byUid.get(provUid)!;
+  assert.equal(oProv.provisionalState, 'provisional_hedged');
+  assert.equal(oProv.provisionalBlockNumber, 24_811_595);
+  assert.equal(oProv.provisionalBlockHash, provBlockHash);
+  assert.equal(oProv.provisionalSellRaw, '500000000');
+  assert.equal(oProv.provisionalBuyRaw, (605n * 10n ** 18n).toString());
+  assert.equal(oProv.accountedApxRaw, '0');
+  assert.equal(oProv.finalizedProofVersion, null);
+  assert.equal(oProv.finalizedBlockHash, null);
+  assert.equal(oProv.finalizedAnchorHash, null);
+
+  const oFilled = byUid.get(filledUid)!;
+  assert.equal(oFilled.finalizedProofVersion, 1);
+  assert.equal(oFilled.finalizedBlockHash, filledBlockHash);
+  assert.equal(oFilled.finalizedAnchorHash, filledAnchorHash);
+  assert.equal(oFilled.accountedApxRaw, (610n * 10n ** 18n).toString());
+  assert.equal(oFilled.positionId, 'pos-final-1');
+
+  const oZero = byUid.get(zeroUid)!;
+  assert.equal(oZero.finalizedProofVersion, 1);
+  assert.equal(oZero.finalizedBlockHash, zeroBlockHash);
+  assert.equal(oZero.finalizedAnchorHash, zeroAnchorHash);
+  assert.equal(oZero.accountedApxRaw, '0');
+
+  const oLegacy = byUid.get(legacyUid)!;
+  assert.equal(oLegacy.finalizedProofVersion, null);
+  assert.equal(oLegacy.finalizedBlockHash, null);
+  assert.equal(oLegacy.finalizedAnchorHash, null);
+
+  const oReorg = byUid.get(reorgUid)!;
+  assert.equal(oReorg.provisionalState, 'reorg_reverted');
+  assert.equal(oReorg.finalizedProofVersion, 1);
+  assert.equal(oReorg.finalizedBlockHash, reorgBlockHash);
+  assert.equal(oReorg.finalizedAnchorHash, reorgAnchorHash);
+});
+
+test('#153 buildCowOrderEvidenceView 严格区分预对冲、缺证明、最终零成交、证据冲突与最终已认领', () => {
+  const mkOrder = (extra: Partial<ApyxCowOrderRecord> = {}): ApyxCowOrderRecord => ({
+    orderUid: `0x${'ab'.repeat(56)}`,
+    mode: 'live',
+    walletMode: 'vault',
+    vaultAddress: '0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',
+    signingScheme: 'eip1271',
+    operatorAddress: '0xbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb',
+    vaultEpoch: '1',
+    side: 'buy_apx',
+    baseAsset: 'apxUSD',
+    tierIndex: 0,
+    positionId: null,
+    owner: '0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',
+    sellToken: APYX_CONTRACTS.usdc.toLowerCase(),
+    buyToken: APYX_CONTRACTS.apxUsd.toLowerCase(),
+    sellAmountRaw: '500000000',
+    buyAmountRaw: (600n * 10n ** 18n).toString(),
+    executedSellRaw: '0',
+    executedBuyRaw: '0',
+    accountedApxRaw: '0',
+    limitPriceUsd: 0.8333,
+    anchorCrAtCreate: 0.91,
+    discountPct: 8,
+    validTo: 1_775_386_180,
+    status: 'open',
+    createdAt: 1_775_386_000_000,
+    updatedAt: 1_775_386_000_000,
+    cancelRequestedAt: null,
+    rolloverState: null,
+    provisionalState: null,
+    provisionalBlockNumber: null,
+    provisionalBlockHash: null,
+    provisionalSellRaw: null,
+    provisionalBuyRaw: null,
+    finalizedProofVersion: null,
+    finalizedBlockHash: null,
+    finalizedAnchorHash: null,
+    error: null,
+    ...extra,
+  });
+
+  // 1) 缺证明旧归档 vs 最终链证实零成交（绝不混淆）
+  const legacyExpired = buildCowOrderEvidenceView(mkOrder({ status: 'expired', rolloverState: 'natural_expired' }));
+  assert.equal(legacyExpired.hasCompleteFinalizedProof, false);
+  assert.equal(legacyExpired.stageTone, 'warn');
+  assert.match(legacyExpired.stageLabel, /最终证明未留存/);
+  assert.equal(legacyExpired.rolloverStateLabel, '临期自然到期接力');
+  assert.equal(legacyExpired.finalizedProofVersion, null);
+  assert.equal(legacyExpired.finalizedBlockHash, null);
+  assert.equal(legacyExpired.finalizedAnchorHash, null);
+  assert.equal(legacyExpired.positionId, null);
+
+  const provedZero = buildCowOrderEvidenceView(mkOrder({
+    status: 'expired',
+    rolloverState: 'eoa_rollover_canceled',
+    finalizedProofVersion: 1,
+    finalizedBlockHash: `0x${'11'.repeat(32)}`,
+    finalizedAnchorHash: `0x${'22'.repeat(32)}`,
+  }));
+  assert.equal(provedZero.hasCompleteFinalizedProof, true);
+  assert.equal(provedZero.stageTone, 'muted');
+  assert.match(provedZero.stageLabel, /最终链证实无成交/);
+  assert.equal(provedZero.rolloverStateLabel, 'EOA 接力已撤旧单');
+  assert.equal(provedZero.pendingClaimBaseRaw, '0');
+
+  // 2) 2 确认预对冲（尚未最终化）：待认领差额为预对冲基础币量，且不得标为最终确认
+  const provBuy = buildCowOrderEvidenceView(mkOrder({
+    status: 'open',
+    provisionalState: 'provisional_hedged',
+    provisionalBlockNumber: 24_811_595,
+    provisionalBlockHash: `0x${'aa'.repeat(32)}`,
+    provisionalSellRaw: '500000000',
+    provisionalBuyRaw: (605n * 10n ** 18n).toString(),
+    accountedApxRaw: '0',
+    positionId: 'pos-prov-buy',
+  }));
+  assert.equal(provBuy.hasCompleteFinalizedProof, false);
+  assert.equal(provBuy.stageTone, 'warn');
+  assert.match(provBuy.stageLabel, /待最终确认/);
+  assert.equal(provBuy.accountedBaseRaw, '0');
+  assert.equal(provBuy.pendingClaimBaseRaw, (605n * 10n ** 18n).toString());
+  assert.equal(provBuy.pendingClaimSource, 'provisional');
+  assert.equal(provBuy.positionId, 'pos-prov-buy');
+
+  // 卖单预平空取 sell 侧基础币（apyUSD）
+  const provSell = buildCowOrderEvidenceView(mkOrder({
+    side: 'sell_apx',
+    baseAsset: 'apyUSD',
+    status: 'open',
+    provisionalState: 'provisional_hedging',
+    provisionalBlockNumber: 24_811_601,
+    provisionalSellRaw: (400n * 10n ** 18n).toString(),
+    provisionalBuyRaw: '560000000',
+    accountedApxRaw: '0',
+    positionId: 'pos-prov-sell',
+  }));
+  assert.equal(provSell.baseAsset, 'apyUSD');
+  assert.equal(provSell.pendingClaimBaseRaw, (400n * 10n ** 18n).toString());
+  assert.equal(provSell.pendingClaimSource, 'provisional');
+
+  // 3) 证据冲突 / 待人工核对：即便含部分最终哈希也不得标为已确认
+  const conflict = buildCowOrderEvidenceView(mkOrder({
+    status: 'attention',
+    executedSellRaw: '500000000',
+    executedBuyRaw: (610n * 10n ** 18n).toString(),
+    accountedApxRaw: '0',
+    finalizedProofVersion: 1,
+    finalizedBlockHash: `0x${'33'.repeat(32)}`,
+    finalizedAnchorHash: `0x${'44'.repeat(32)}`,
+    error: '链上互斥 Trade 日志',
+  }));
+  assert.equal(conflict.stageTone, 'err');
+  assert.equal(conflict.stageLabel, '证据冲突或待人工核对');
+  assert.equal(conflict.pendingClaimBaseRaw, (610n * 10n ** 18n).toString());
+  assert.equal(conflict.pendingClaimSource, 'executed');
+
+  // 账面超额认领冲突
+  const overAccounted = buildCowOrderEvidenceView(mkOrder({
+    status: 'filled',
+    executedSellRaw: '500000000',
+    executedBuyRaw: (600n * 10n ** 18n).toString(),
+    accountedApxRaw: (650n * 10n ** 18n).toString(),
+    finalizedProofVersion: 1,
+    finalizedBlockHash: `0x${'33'.repeat(32)}`,
+    finalizedAnchorHash: `0x${'44'.repeat(32)}`,
+  }));
+  assert.equal(overAccounted.stageTone, 'err');
+  assert.equal(overAccounted.overAccountedBaseRaw, (50n * 10n ** 18n).toString());
+
+  // 4) 重组否定（provisional_state=reorg_reverted）：待认领差额归零且明确标红
+  const reorg = buildCowOrderEvidenceView(mkOrder({
+    status: 'expired',
+    provisionalState: 'reorg_reverted',
+    provisionalBlockNumber: 24_811_600,
+    provisionalSellRaw: '500000000',
+    provisionalBuyRaw: (602n * 10n ** 18n).toString(),
+    accountedApxRaw: '0',
+    finalizedProofVersion: 1,
+    finalizedBlockHash: `0x${'55'.repeat(32)}`,
+    finalizedAnchorHash: `0x${'66'.repeat(32)}`,
+    positionId: 'pos-reorg',
+  }));
+  assert.equal(reorg.stageTone, 'err');
+  assert.match(reorg.stageLabel, /重组否定/);
+  assert.equal(reorg.pendingClaimBaseRaw, '0');
+  assert.equal(reorg.pendingClaimSource, 'none');
+
+  // 5) 最终成交已认领
+  const finalClaimed = buildCowOrderEvidenceView(mkOrder({
+    status: 'filled',
+    executedSellRaw: '500000000',
+    executedBuyRaw: (610n * 10n ** 18n).toString(),
+    accountedApxRaw: (610n * 10n ** 18n).toString(),
+    provisionalState: 'finalized',
+    finalizedProofVersion: 1,
+    finalizedBlockHash: `0x${'77'.repeat(32)}`,
+    finalizedAnchorHash: `0x${'88'.repeat(32)}`,
+    positionId: 'pos-ok',
+  }));
+  assert.equal(finalClaimed.hasCompleteFinalizedProof, true);
+  assert.equal(finalClaimed.stageTone, 'ok');
+  assert.equal(finalClaimed.stageLabel, '最终成交已认领');
+  assert.equal(finalClaimed.accountedBaseRaw, (610n * 10n ** 18n).toString());
+  assert.equal(finalClaimed.pendingClaimBaseRaw, '0');
+  assert.equal(finalClaimed.validToMs, 1_775_386_180_000);
+
+  // 6) 缺 validTo 返回 null（UI 标「未留存」）
+  assert.equal(buildCowOrderEvidenceView(mkOrder({ validTo: 0 })).validToMs, null);
+});
+
+test('#153 ApyxTradeTab 近期 CoW 订单行内展开：纯只读无写操作按钮且遵守零内联样式 CSP', () => {
+  const src = readFileSync(join(process.cwd(), 'web/src/ApyxTradeTab.tsx'), 'utf8');
+  const start = src.indexOf('aria-label="近期 CoW 订单流水"');
+  assert.ok(start > 0, '应包含近期 CoW 订单流水区块');
+  const section = src.slice(start);
+  assert.match(section, /aria-expanded=\{open\}/);
+  assert.match(section, /buildCowOrderEvidenceView\(o\)/);
+  assert.match(section, /最终性与记账证据（只读）/);
+  assert.match(section, /validTo/);
+  assert.match(section, /rolloverState/);
+  assert.match(section, /provisionalBlockNumber/);
+  assert.match(section, /provisionalSellRaw/);
+  assert.match(section, /provisionalBuyRaw/);
+  assert.match(section, /finalizedProofVersion/);
+  assert.match(section, /finalizedBlockHash/);
+  assert.match(section, /finalizedAnchorHash/);
+  assert.match(section, /accountedBaseRaw/);
+  assert.match(section, /pendingClaimBaseRaw/);
+  assert.match(section, /positionId/);
+  assert.match(section, /未留存/);
+  assert.doesNotMatch(section, /\bstyle=/, '近期 CoW 订单展开区严禁内联 style=');
+  const subcardStart = section.indexOf('className="apyx-subcard"');
+  assert.ok(subcardStart > 0);
+  const subcard = section.slice(subcardStart);
+  assert.doesNotMatch(subcard, /<button\b/, '最终性证据展开面板必须纯只读，不得含任何重试/放行/交易按钮');
 });

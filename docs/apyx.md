@@ -1267,3 +1267,8 @@ Morpho 开仓以实际预算变化计本金，减仓分别记录撤押量与实�
 - 涉及 `src/apyx/http.ts`、`flash-loop-engine.ts`、`flash-loop/{types,context,pricing-gates,lifecycle,exit-keeper}.ts` 与快照校验、`web/src/ApyxFlashLoop*` 及对应引擎、页面、浏览器测试。摘要用于识别过期预检，不作为身份或资金授权凭据。固定数量平仓、全平、仅平空、自动执行、合约和存储保持兼容。
 - 预检摘要缺失、快照或数量变化、重读失败均中止比例操作，既不签名也不广播，等待用户重新预检。回滚至 `v0.358.0` 前先停发，按原号核清在途与对冲，保留现有账本和配置，回退后暂避比例试单。
 - 实际通过 `flash-loop/close-preview.ts` 生成 `closeSnapshot`，比例平仓写入带 `closeRatioPct` 和 `expectedCloseSnapshot`。离线 HTTP 回放中，抵押由 100 增到 200、页面缓存仍为 100 时，原 25% 请求返回 `409 close_preview_changed`，没有广播或在途交易。模拟阶段借债份额改变及 RPC 失败同样中止，同源 50% 预检按原号重放未重复提交。
+
+## 35 CoW 近期订单最终性证据展开与循环贷确定性金额不变量回归（#153、#195，R1）
+
+- **CoW 近期订单只读证据展开（#153）**：不新增 HTTP 路由、不改库表结构、不放宽只读令牌白名单（`readTokenApyxExecView` 仍仅投影 `activeOrders` 白名单且不暴露 `recentOrders` 或最终性证明字段）。仅在 `ApyxCowOrderRecord`（`src/apyx/exec-types.ts`）补齐 3 个已落盘可选只读字段（`finalizedProofVersion`、`finalizedBlockHash`、`finalizedAnchorHash`），由 `src/apyx/exec-store.ts` `mapCowOrder` 读出；在 `web/src/ApyxTradeTab.tsx`「最近 CoW 订单」表复用 `ApyxHistoryTab.tsx` 的行内展开模式，纯只读展示 `validTo`、`rolloverState`、`provisionalState/BlockNumber/BlockHash/SellRaw/BuyRaw`、最终证明版本与状态块/规范锚哈希、`accountedApxRaw` 与待认领差额、关联 `positionId`（未落盘字段明确标「未留存」，严禁凭现状推造证明或提供放行/重试按钮）。
+- **循环贷确定性金额不变量回归（#195）**：新增纯离线回归 `test/apyx-flash-loop-math-invariants.test.ts`（内置固定版本与 mulberry32 种子生成器，另建独立样本集、不冒充历史未归档探针），CI 默认对 6d USDC 与 18d apxUSD 各跑 500 组确定性样本（支持 `APYX_MATH_INVARIANT_SAMPLES=5000` 扩展至各 5,000 组），以独立 BigInt 不等式校验 `planFlashLoopSizing`、`solveOptimalFlashLoopSize`、`verifyQuotePostLtvAndDiscount`、`computeBuyPrice1e8` 与相邻 1 wei / 报价重算 / 存量超线小额修复边界，失败时输出可重放最小 JSON 向量。

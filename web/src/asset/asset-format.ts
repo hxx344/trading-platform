@@ -3,11 +3,12 @@ import { canRoundScaled, groupPositiveInt } from '../shared/fast-format.ts';
 // badge, the fx labels, the history sources and the account detail notes from dashboard.tsx; the summary, monthly hint
 // and axis labels from asset-trend.tsx; items() from daily-changes.tsx; the evidence and audit lines from
 // cash-flows-panel.tsx. Kept free of the DOM so the server-side tests can import it.
+import { knownAssetValue } from '../../../src/asset/asset-values.ts';
 import type { Asset, Balance, FxStatus, Period } from '../../../src/asset/types.ts';
 import type { DailyChange } from '../../../src/asset/daily-changes.ts';
 import type { CashFlowEvidence, CashFlowRecord } from '../../../src/asset/cash-flows.ts';
 import { MIN_MONTHLY_SPAN_DAYS, formatReturnRate, type MonthlyPerformance } from '../../../src/asset/performance-metrics.ts';
-import { isExchangeMode, type AssetPeriodView, type TrendPoint } from '../../../src/asset/views.ts';
+import { EXCHANGE_NAMES, isExchangeMode, type AssetHistoryView, type AssetPeriodView, type TrendPoint } from '../../../src/asset/views.ts';
 
 /** The command that fills asset.sqlite outside the page's import; README describes the arguments. */
 export const IMPORT_COMMAND = 'node src/asset/import.ts --from <工作台数据目录>/modules/asset/ledger.sqlite --owner <工作台用户名> --data-dir <本服务数据目录>';
@@ -389,4 +390,106 @@ export function stepAssetTrendTime(
   }
   const idx = lo < trend.length ? lo : trend.length - 1;
   return trend[idx]!.time;
+}
+
+export type CompositionHolding = { name: string; value: number; count: number; asset?: Asset };
+export type CompositionResult = { holdings: CompositionHolding[]; total: number; missing: number; stale: number; negative: number };
+export type CompositionTile = CompositionHolding & { x: number; y: number; width: number; height: number; share: string };
+
+/**
+ * Computes portfolio composition from top-level ledger rows only (never summing exchange balance details).
+ * Withdrawals are excluded; positive values form the percentage denominator; missing, stale and negative
+ * rows are tallied separately so callers never fabricate complete shares or drop negative liabilities.
+ */
+export function assetComposition(assets: readonly Asset[], now: number): CompositionResult {
+  let missing = 0, stale = 0, negative = 0, total = 0;
+  const holdings: CompositionHolding[] = [];
+  for (const asset of assets) {
+    const project = asset.project.trim();
+    if (project === '出金') continue;
+    const value = knownAssetValue(asset);
+    if (value === null) { missing++; continue; }
+    if (staleRow(asset, badge(asset, now))) stale++;
+    if (value <= 0) { negative += value; continue; }
+    const name = isExchangeMode(asset.mode) && project.toLowerCase() === asset.mode ? EXCHANGE_NAMES[asset.mode] : project;
+    holdings.push({ name, asset, value, count: 1 });
+    total += value;
+  }
+  holdings.sort((a, b) => b.value - a.value);
+  if (holdings.length > 4) {
+    const other = holdings.splice(3);
+    holdings.push({ name: '其他', count: other.length, value: other.reduce((sum, row) => sum + row.value, 0) });
+  }
+  return { holdings, total, missing, stale, negative };
+}
+
+/**
+ * Slices the first project on the left, then divides the remaining area from the top.
+ * A narrow remainder stays stacked. The list supplies full names and shares for small tiles.
+ */
+export function compositionTiles(holdings: readonly CompositionHolding[], total: number): CompositionTile[] {
+  let x = 0, y = 0;
+  return holdings.map((row, index) => {
+    const remaining = holdings.slice(index).reduce((sum, item) => sum + item.value, 0);
+    const fraction = row.value / remaining;
+    const vertical = index === 0 || (index === 2 && 360 - x > 180 - y);
+    const width = (360 - x) * (vertical ? fraction : 1);
+    const height = (180 - y) * (vertical ? 1 : fraction);
+    const percent = row.value / total * 100;
+    const share = percent < 0.1 ? '<0.1%' : percent.toLocaleString('zh-CN', { maximumFractionDigits: 1 }) + '%';
+    const tile = { ...row, x, y, width, height, share };
+    if (vertical) x += width;
+    else y += height;
+    return tile;
+  });
+}
+
+export function compositionScopeLabel(negative: number): string {
+  return negative < 0 ? '仅正估值' : '实际持有';
+}
+
+export function compositionWarning({ missing, stale, negative }: Pick<CompositionResult, 'missing' | 'stale' | 'negative'>): string | null {
+  if (!missing && !stale && negative >= 0) return null;
+  return [
+    missing ? `部分估值，缺失 ${missing} 项` : '',
+    stale ? `${stale} 项沿用旧值` : '',
+    negative < 0 ? `负值合计 $${money(negative)}，已计入实际持有，未计入占比` : '',
+  ].filter(Boolean).join(' · ');
+}
+
+export const ASSET_RANGES = [7, 30, 90, 'all'] as const;
+export type AssetRange = typeof ASSET_RANGES[number];
+
+/** Use the server's Beijing day. Include the opening day so seven daily changes have eight endpoints. */
+export function selectedTrend(history: AssetHistoryView | null, range: AssetRange): TrendPoint[] {
+  if (!history?.imported) return [];
+  if (range === 'all') return history.trend;
+  const start = Date.parse(history.today + 'T00:00:00+08:00') - range * DAY_MS;
+  return history.trend.filter(point => point.time >= start);
+}
+
+export interface AssetRangeChangeView {
+  label: string;
+  valid: boolean;
+  change: number | null;
+  rate: number | null;
+  rateText: string;
+  subText: string;
+  incomplete: string;
+}
+
+/** Computes the range change KPI headline without fabricating a return rate on non-positive starts or incomplete endpoints. */
+export function assetRangeChange(trend: readonly TrendPoint[], range: AssetRange): AssetRangeChangeView {
+  const { first, last, change, incomplete } = trendSummary(trend);
+  const valid = Boolean(first && last && first !== last && change !== null);
+  const rate = valid && first!.adjusted > 0 ? change! / first!.adjusted : null;
+  return {
+    label: (range === 'all' ? '全期间' : '近 ' + range + ' 天') + '表内变化',
+    valid,
+    change: valid ? change : null,
+    rate,
+    rateText: formatReturnRate(rate),
+    subText: valid ? '$ ' + signed(change!) + (rate === null ? ' · 起始资产非正' : '') : incomplete || '需两日完整快照',
+    incomplete,
+  };
 }

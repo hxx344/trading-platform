@@ -1225,7 +1225,189 @@ export interface ApyxCowOrderRecord {
   provisionalBlockHash?: string | null;
   provisionalSellRaw?: string | null;
   provisionalBuyRaw?: string | null;
+  /** 已落盘的以太坊主网最终性证明版本（1 表示最终规范块 + 锚哈希已核验；未留存为 null）。 */
+  finalizedProofVersion?: number | null;
+  /** 最终性核验对应的状态/成交规范区块哈希。 */
+  finalizedBlockHash?: string | null;
+  /** 最终性祖先证明锚定的主网 finalized 区块哈希。 */
+  finalizedAnchorHash?: string | null;
   error: string | null;
+}
+
+export type CowOrderEvidenceTone = 'ok' | 'warn' | 'err' | 'info' | 'muted';
+
+export interface ApyxCowOrderEvidenceView {
+  stageLabel: string;
+  stageTone: CowOrderEvidenceTone;
+  hasCompleteFinalizedProof: boolean;
+  baseAsset: ApyxBaseAsset;
+  validToMs: number | null;
+  rolloverStateLabel: string;
+  provisionalStateLabel: string;
+  provisionalBlockNumber: number | null;
+  provisionalBlockHash: string | null;
+  provisionalSellRaw: string | null;
+  provisionalBuyRaw: string | null;
+  finalizedProofVersion: number | null;
+  finalizedBlockHash: string | null;
+  finalizedAnchorHash: string | null;
+  accountedBaseRaw: string;
+  pendingClaimBaseRaw: string;
+  pendingClaimSource: 'none' | 'executed' | 'provisional';
+  overAccountedBaseRaw: string;
+  positionId: string | null;
+}
+
+const RAW_UINT_RE = /^\d+$/;
+
+function parseNonNegRaw(raw: string | null | undefined): bigint | null {
+  if (typeof raw !== 'string') return null;
+  const trimmed = raw.trim();
+  if (!RAW_UINT_RE.test(trimmed)) return null;
+  return BigInt(trimmed);
+}
+
+function nonEmptyTrimmed(value: string | null | undefined): string | null {
+  if (typeof value !== 'string') return null;
+  const trimmed = value.trim();
+  return trimmed.length > 0 ? trimmed : null;
+}
+
+const COW_ROLLOVER_STATE_LABELS: Record<CowRolloverState, string> = {
+  natural_expired: '临期自然到期接力',
+  eoa_rollover_canceled: 'EOA 接力已撤旧单',
+};
+
+const COW_PROVISIONAL_STATE_LABELS: Record<CowProvisionalState, string> = {
+  provisional_hedging: '2 确认预对冲中',
+  provisional_hedged: '2 确认已预对冲',
+  finalized: '已晋升最终确认',
+  reorg_reverted: '重组否定已回退',
+};
+
+/**
+ * 纯只读组装近期 CoW 订单的最终性与记账证据视图（无 RPC、无写库、不凭现状伪造未落盘证据）。
+ * 缺失字段返回 null 或「未留存」，严格区分预对冲、证明缺失、最终零成交、证据冲突与最终已认领。
+ */
+export function buildCowOrderEvidenceView(order: ApyxCowOrderRecord): ApyxCowOrderEvidenceView {
+  const baseAsset: ApyxBaseAsset = order.baseAsset === 'apyUSD' ? 'apyUSD' : 'apxUSD';
+  const validToMs = typeof order.validTo === 'number' && Number.isFinite(order.validTo) && order.validTo > 0
+    ? order.validTo * 1000
+    : null;
+  const rolloverStateLabel = order.rolloverState && order.rolloverState in COW_ROLLOVER_STATE_LABELS
+    ? COW_ROLLOVER_STATE_LABELS[order.rolloverState]
+    : '未留存';
+  const provisionalStateLabel = order.provisionalState && order.provisionalState in COW_PROVISIONAL_STATE_LABELS
+    ? COW_PROVISIONAL_STATE_LABELS[order.provisionalState]
+    : '未留存';
+  const provisionalBlockNumber = typeof order.provisionalBlockNumber === 'number'
+    && Number.isSafeInteger(order.provisionalBlockNumber)
+    && order.provisionalBlockNumber >= 0
+    ? order.provisionalBlockNumber
+    : null;
+  const provisionalBlockHash = nonEmptyTrimmed(order.provisionalBlockHash);
+  const provisionalSellRaw = parseNonNegRaw(order.provisionalSellRaw)?.toString() ?? null;
+  const provisionalBuyRaw = parseNonNegRaw(order.provisionalBuyRaw)?.toString() ?? null;
+  const finalizedProofVersion = typeof order.finalizedProofVersion === 'number'
+    && Number.isSafeInteger(order.finalizedProofVersion)
+    && order.finalizedProofVersion > 0
+    ? order.finalizedProofVersion
+    : null;
+  const finalizedBlockHash = nonEmptyTrimmed(order.finalizedBlockHash);
+  const finalizedAnchorHash = nonEmptyTrimmed(order.finalizedAnchorHash);
+  const hasCompleteFinalizedProof = finalizedProofVersion === 1
+    && finalizedBlockHash !== null
+    && finalizedAnchorHash !== null;
+
+  const accounted = parseNonNegRaw(order.accountedApxRaw) ?? 0n;
+  const executedBase = parseNonNegRaw(order.side === 'buy_apx' ? order.executedBuyRaw : order.executedSellRaw) ?? 0n;
+  const provisionalBase = parseNonNegRaw(order.side === 'buy_apx' ? order.provisionalBuyRaw : order.provisionalSellRaw);
+
+  let pendingClaim = 0n;
+  let overAccounted = 0n;
+  let pendingClaimSource: 'none' | 'executed' | 'provisional' = 'none';
+  if (executedBase > 0n) {
+    if (executedBase > accounted) {
+      pendingClaim = executedBase - accounted;
+      pendingClaimSource = 'executed';
+    } else if (accounted > executedBase) {
+      overAccounted = accounted - executedBase;
+    }
+  } else if (provisionalBase !== null && provisionalBase > 0n && order.provisionalState !== 'reorg_reverted') {
+    if (provisionalBase > accounted) {
+      pendingClaim = provisionalBase - accounted;
+      pendingClaimSource = 'provisional';
+    } else if (accounted > provisionalBase) {
+      overAccounted = accounted - provisionalBase;
+    }
+  } else if (accounted > 0n) {
+    overAccounted = accounted;
+  }
+
+  let stageLabel: string;
+  let stageTone: CowOrderEvidenceTone;
+  if (order.status === 'attention' || overAccounted > 0n) {
+    stageLabel = '证据冲突或待人工核对';
+    stageTone = 'err';
+  } else if (order.provisionalState === 'reorg_reverted') {
+    stageLabel = hasCompleteFinalizedProof ? '重组否定：最终链证无成交' : '重组否定（最终证明未留存）';
+    stageTone = 'err';
+  } else if (order.provisionalState === 'provisional_hedging' || order.provisionalState === 'provisional_hedged') {
+    stageLabel = order.provisionalState === 'provisional_hedged'
+      ? '2 确认已预对冲（待最终确认）'
+      : '2 确认预对冲中（待最终确认）';
+    stageTone = 'warn';
+  } else if (hasCompleteFinalizedProof) {
+    if (order.status === 'filled') {
+      if (pendingClaim > 0n) {
+        stageLabel = '最终证明已留存（仍有待认领差额）';
+        stageTone = 'warn';
+      } else {
+        stageLabel = '最终成交已认领';
+        stageTone = 'ok';
+      }
+    } else if (order.status === 'expired' || order.status === 'canceled') {
+      stageLabel = '最终链证实无成交归档';
+      stageTone = 'muted';
+    } else {
+      stageLabel = '最终证明已留存（状态待核对）';
+      stageTone = 'warn';
+    }
+  } else if (isTrackingCowStatus(order.status)) {
+    stageLabel = '在途待核验（尚无最终证明）';
+    stageTone = 'info';
+  } else if (order.status === 'filled' && order.mode === 'observe') {
+    stageLabel = '观察模式成交（无链上最终证明）';
+    stageTone = 'muted';
+  } else if (order.status === 'filled') {
+    stageLabel = pendingClaim > 0n ? '已成交待认领（最终证明未留存）' : '旧记录已认领（最终证明未留存）';
+    stageTone = 'warn';
+  } else {
+    stageLabel = '终态归档（最终证明未留存）';
+    stageTone = 'warn';
+  }
+
+  return {
+    stageLabel,
+    stageTone,
+    hasCompleteFinalizedProof,
+    baseAsset,
+    validToMs,
+    rolloverStateLabel,
+    provisionalStateLabel,
+    provisionalBlockNumber,
+    provisionalBlockHash,
+    provisionalSellRaw,
+    provisionalBuyRaw,
+    finalizedProofVersion,
+    finalizedBlockHash,
+    finalizedAnchorHash,
+    accountedBaseRaw: accounted.toString(),
+    pendingClaimBaseRaw: pendingClaim.toString(),
+    pendingClaimSource,
+    overAccountedBaseRaw: overAccounted.toString(),
+    positionId: nonEmptyTrimmed(order.positionId),
+  };
 }
 
 export type ApyxPositionStatus = 'provisional_hedging' | 'provisional_hedged' | 'hedging' | 'hedged' | 'unwinding' | 'closed' | 'attention';

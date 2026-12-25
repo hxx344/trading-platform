@@ -1410,6 +1410,15 @@ export class ApyxExecStore {
       provisionalBuyRaw: r.provisional_buy_raw === null || r.provisional_buy_raw === undefined
         ? null
         : String(r.provisional_buy_raw),
+      finalizedProofVersion: r.finalized_proof_version === null || r.finalized_proof_version === undefined
+        ? null
+        : Number(r.finalized_proof_version),
+      finalizedBlockHash: r.finalized_block_hash === null || r.finalized_block_hash === undefined
+        ? null
+        : String(r.finalized_block_hash),
+      finalizedAnchorHash: r.finalized_anchor_hash === null || r.finalized_anchor_hash === undefined
+        ? null
+        : String(r.finalized_anchor_hash),
       error: r.error === null ? null : String(r.error),
     };
   }

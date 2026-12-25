@@ -16,8 +16,10 @@ import { businessDay, type CashFlowInput, type CashFlowRecord } from '../../../s
 import { newRequestId } from '../shared/request-ids.ts';
 import type { Writer } from './AssetPage.tsx';
 import type { AssetCashFlowsView, AssetDailyChangesView, AssetHistoryView, TrendPoint } from '../../../src/asset/views.ts';
-import { type DailyBar, CASH_FLOW_PAGE, trendTickFormat, auditLine, dailyItems, dayTick, dailyBarWindow, dailyProfitBars, evidenceStatus, monthlyHint, signed, stepAssetTrendTime, trendPlotPoints, trendStepDays, trendSummary, zhMoney } from './asset-format.ts';
+import { type AssetRange, type DailyBar, ASSET_RANGES, CASH_FLOW_PAGE, assetRangeChange, auditLine, dailyBarWindow, dailyItems, dailyProfitBars, dayTick, evidenceStatus, monthlyHint, selectedTrend, signed, stepAssetTrendTime, trendPlotPoints, trendStepDays, trendSummary, trendTickFormat, zhMoney } from './asset-format.ts';
 import { StatePanel } from '../StateViews.tsx';
+
+export { selectedTrend, type AssetRange };
 
 const DAILY_CHANGES_PATH = '/api/asset/daily-changes';
 const CASH_FLOWS_PATH = '/api/asset/cash-flows';
@@ -29,25 +31,13 @@ const DAY_MS = 86_400_000;
 const NO_LAYERS: PlotLayer[] = [];
 const curve = { monotoneBy: 'withdrawn' };
 const noTip = () => null;
-const RANGES = [7, 30, 90, 'all'] as const;
-export type AssetRange = typeof RANGES[number];
-
-/** Use the server's Beijing day. Include the opening day so seven daily changes have eight endpoints. */
-export function selectedTrend(history: AssetHistoryView | null, range: AssetRange): TrendPoint[] {
-  if (!history?.imported) return [];
-  if (range === 'all') return history.trend;
-  const start = Date.parse(history.today + 'T00:00:00+08:00') - range * DAY_MS;
-  return history.trend.filter(point => point.time >= start);
-}
 
 export function AssetChange({ trend, range }: { trend: TrendPoint[]; range: AssetRange }) {
-  const { first, last, change, incomplete } = trendSummary(trend);
-  const valid = first && last && first !== last && change !== null;
-  const rate = valid && first.adjusted > 0 ? change / first.adjusted : null;
+  const view = assetRangeChange(trend, range);
   return <div className="kpi range-change">
-    <div className="kpi-label">{range === 'all' ? '全期间' : '近 ' + range + ' 天'}表内变化</div>
-    <div className={'kpi-value ' + performanceTone(rate, 100)}>{formatReturnRate(rate)}</div>
-    <p className="kpi-sub">{valid ? '$ ' + signed(change) + (rate === null ? ' · 起始资产非正' : '') : incomplete || '需两日完整快照'}</p>
+    <div className="kpi-label">{view.label}</div>
+    <div className={'kpi-value ' + performanceTone(view.rate, 100)}>{view.rateText}</div>
+    <p className="kpi-sub">{view.subText}</p>
   </div>;
 }
 
@@ -340,7 +330,7 @@ export const AssetTrend = memo(function AssetTrend({ trend, range, onRange, onHi
   const partial = trend.some(point => point.missingValues || point.partial);
   return <section className="panel trend-panel asset-trend" aria-label="资产走势">
     <div className="trend-heading"><h2>资产走势</h2><span>USD</span>
-      <div className="trend-range" role="group" aria-label="走势区间">{RANGES.map(days => <button type="button" key={days} aria-pressed={range === days} onClick={() => onRange(days)}>{days === 'all' ? '全部' : days + '天'}</button>)}</div>
+      <div className="trend-range" role="group" aria-label="走势区间">{ASSET_RANGES.map(days => <button type="button" key={days} aria-pressed={range === days} onClick={() => onRange(days)}>{days === 'all' ? '全部' : days + '天'}</button>)}</div>
     </div>
     {first && last ? <TrendPlots key={range + '/' + first.time + '/' + last.time} trend={trend} />
       : <StatePanel kind="empty" title="该区间没有快照" detail={range === 'all' ? '账本暂无已保存的资产快照。' : '切换到更长的区间查看历史。'} />}

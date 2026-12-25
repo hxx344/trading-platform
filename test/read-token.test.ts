@@ -2233,3 +2233,67 @@ test('只读令牌：/api/exdiv-arb/bitget-koru/* 全部读写路由一律返回
     await s.close();
   }
 });
+
+test('#153 readTokenApyxExecView 只读令牌白名单绝不放宽：不暴露 recentOrders 或最终性/预对冲证据字段', () => {
+  const proofBlockHash = `0x${'9a'.repeat(32)}`;
+  const proofAnchorHash = `0x${'8b'.repeat(32)}`;
+  const provBlockHash = `0x${'7c'.repeat(32)}`;
+  const recentOrderUid = `0x${'6d'.repeat(56)}`;
+  const activeOrderUid = `0x${'5e'.repeat(56)}`;
+  const projected = readTokenApyxExecView({
+    available: true, mode: 'live', status: 'running', bootRecovered: true, bootRecoveryError: null, haltReason: null, blockReason: null,
+    configRevision: 1, configUpdatedAt: 1,
+    config: { maxTotalUsdc: 3000, hedgeRatio: 0.8, exitTargetRatio: 0.975, maxDailyLossUsd: 500, kyberEnabled: false, kyberSharePct: 0, apyUsdEnabled: false, tiers: [], apyUsdTiers: [] },
+    anchor: { ok: true, anchorCr: 1, cappedCr: 1, liveEstimatedCr: 1, strcAdjusted: false, reason: null },
+    summary: { openPositionCount: 0, attentionPositionCount: 0, todayRealizedPnlUsd: 0 },
+    liveReady: true, liveBlockers: [],
+    wallet: { configured: false, mode: 'vault', address: null, tradingAddress: null, operatorAddress: null, vaultAddress: null, expectedOwner: null, approveSupported: false, rpcHost: null, customRpc: false, error: null, onchainError: null, onchain: null, vault: null, pendingApproves: [], pendingVaultTxs: [] },
+    binance: { configured: false, accountId: null, accountMode: null, symbol: 'STRCUSDT', book: null, l205BlockedReason: null },
+    activeOrders: [{
+      orderUid: activeOrderUid, mode: 'live', side: 'buy_apx', baseAsset: 'apxUSD', status: 'open',
+      sellAmountRaw: '500000000', buyAmountRaw: '600000000000000000000', executedSellRaw: '0', executedBuyRaw: '0',
+      accountedApxRaw: '123456789000000000000', limitPriceUsd: 0.83, discountPct: 8, validTo: 1_775_386_180,
+      createdAt: 1, updatedAt: 1, error: null, positionId: 'pos-secret-active-1', rolloverState: 'natural_expired',
+      provisionalState: 'provisional_hedged', provisionalBlockNumber: 24_811_595, provisionalBlockHash: provBlockHash,
+      provisionalSellRaw: '500000000', provisionalBuyRaw: '605000000000000000000',
+      finalizedProofVersion: 1, finalizedBlockHash: proofBlockHash, finalizedAnchorHash: proofAnchorHash,
+    }],
+    recentOrders: [{
+      orderUid: recentOrderUid, mode: 'live', side: 'buy_apx', baseAsset: 'apxUSD', status: 'filled',
+      sellAmountRaw: '500000000', buyAmountRaw: '600000000000000000000', executedSellRaw: '500000000', executedBuyRaw: '610000000000000000000',
+      accountedApxRaw: '610000000000000000000', limitPriceUsd: 0.83, discountPct: 8, validTo: 1_775_386_180,
+      createdAt: 1, updatedAt: 1, error: null, positionId: 'pos-secret-recent-1', rolloverState: 'eoa_rollover_canceled',
+      provisionalState: 'finalized', provisionalBlockNumber: 24_811_590, provisionalBlockHash: provBlockHash,
+      provisionalSellRaw: '500000000', provisionalBuyRaw: '610000000000000000000',
+      finalizedProofVersion: 1, finalizedBlockHash: proofBlockHash, finalizedAnchorHash: proofAnchorHash,
+    }],
+    activePositions: [],
+    updatedAt: 1,
+  } as never) as Record<string, unknown>;
+
+  assert.equal('recentOrders' in projected, false, 'readTokenApyxExecView 不得新增 recentOrders 字段');
+  const serialized = JSON.stringify(projected);
+  for (const forbidden of [
+    'recentOrders',
+    'finalizedProofVersion',
+    'finalizedBlockHash',
+    'finalizedAnchorHash',
+    'provisionalState',
+    'provisionalBlockNumber',
+    'provisionalBlockHash',
+    'provisionalSellRaw',
+    'provisionalBuyRaw',
+    'accountedApxRaw',
+    'rolloverState',
+    'positionId',
+    proofBlockHash,
+    proofAnchorHash,
+    provBlockHash,
+    recentOrderUid,
+    'pos-secret-active-1',
+    'pos-secret-recent-1',
+    '123456789000000000000',
+  ]) {
+    assert.equal(serialized.includes(forbidden), false, `readTokenApyxExecView 不得放宽白名单透出：${forbidden}`);
+  }
+});

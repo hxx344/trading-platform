@@ -1,10 +1,10 @@
 // Apyx「CoW 执行与对冲」页签（#/apyx/trade，docs/apyx.md 第 6 节）。
 // 零内联样式与脚本；全部编号写操作经 submitDomainTrade('apyx', ...) 与 useDialogGuard 保护。
-import { AlertTriangle, ChevronDown, Lock, Pause, Play, Plus, RotateCcw, Save, ShieldAlert, Square, Trash2, ZapOff } from 'lucide-react';
-import { useEffect, useRef, useState } from 'react';
+import { AlertTriangle, ChevronDown, ChevronRight, Lock, Pause, Play, Plus, RotateCcw, Save, ShieldAlert, Square, Trash2, ZapOff } from 'lucide-react';
+import { Fragment, useEffect, useRef, useState } from 'react';
 import type { ApyxExecStateView } from '../../src/apyx/exec-engine.ts';
 import { APYX_DECIMALS } from '../../src/apyx/contracts.ts';
-import { APYX_MAX_TIERS, type ApyxExecMode } from '../../src/apyx/exec-types.ts';
+import { APYX_MAX_TIERS, buildCowOrderEvidenceView, type ApyxExecMode } from '../../src/apyx/exec-types.ts';
 import { api, ApiError } from './api.ts';
 import { useDialogGuard } from './AppDialog.tsx';
 import {
@@ -81,6 +81,7 @@ export function ApyxTradeTab({ state, liveError, onRefresh, onCommit, onExpired 
     draft: configToDraft(state.config),
   }));
   const [advancedOpen, setAdvancedOpen] = useState(false);
+  const [expandedOrders, setExpandedOrders] = useState<Record<string, boolean>>({});
 
   useEffect(() => {
     setDraftState(prev => {
@@ -1505,34 +1506,127 @@ export function ApyxTradeTab({ state, liveError, onRefresh, onCommit, onExpired 
               <tr><td colSpan={7}><TableEmpty>暂无订单</TableEmpty></td></tr>
             ) : state.recentOrders.map(o => {
               const asset = o.baseAsset ?? 'apxUSD';
+              const open = Boolean(expandedOrders[o.orderUid]);
+              const ev = open ? buildCowOrderEvidenceView(o) : null;
+              const sellDecimals = o.side === 'buy_apx' ? APYX_DECIMALS.usdc : APYX_DECIMALS.apxUsd;
+              const buyDecimals = o.side === 'buy_apx' ? APYX_DECIMALS.apxUsd : APYX_DECIMALS.usdc;
+              const sellSym = o.side === 'buy_apx' ? 'USDC' : asset;
+              const buySym = o.side === 'buy_apx' ? asset : 'USDC';
               return (
-                <tr key={o.orderUid}>
-                  <td>
-                    <span className="apyx-mono">{shortHex(o.orderUid, 10, 6)}</span>
-                    <small className="apyx-cell-sub">{fmtDateTime(o.createdAt)}</small>
-                  </td>
-                  <td>
-                    {o.side === 'buy_apx' ? `买 ${asset}${o.discountPct !== null ? ` (-${o.discountPct}%)` : ''}` : `卖 ${asset} 退出`}
-                    <small className="apyx-cell-sub">
-                      {o.mode === 'live' ? '实盘' : '观察'} · {o.walletMode === 'vault' ? `金库(${o.signingScheme})` : 'EOA'}
-                    </small>
-                  </td>
-                  <td><span className={`apyx-pill ${o.status === 'filled' ? 'ok' : o.status === 'open' ? 'info' : o.status === 'rejected' || o.status === 'unknown' ? 'err' : 'muted'}`}>{COW_STATUS_LABELS[o.status] ?? o.status}</span></td>
-                  <td className="num">${o.limitPriceUsd.toFixed(5)} / {o.anchorCrAtCreate.toFixed(4)}</td>
-                  <td className="num">
-                    {o.side === 'buy_apx'
-                      ? `${formatRawToken(o.sellAmountRaw, APYX_DECIMALS.usdc, 2)} USDC`
-                      : `${formatRawToken(o.sellAmountRaw, APYX_DECIMALS.apxUsd, 2)} ${asset}`}
-                  </td>
-                  <td className="num">
-                    {o.executedBuyRaw !== '0'
-                      ? (o.side === 'buy_apx'
-                        ? `${formatRawToken(o.executedBuyRaw, APYX_DECIMALS.apxUsd, 2)} ${asset}`
-                        : `${formatRawToken(o.executedBuyRaw, APYX_DECIMALS.usdc, 2)} USDC`)
-                      : '—'}
-                  </td>
-                  <td>{o.error ?? '—'}</td>
-                </tr>
+                <Fragment key={o.orderUid}>
+                  <tr>
+                    <td>
+                      <button
+                        type="button"
+                        className="apyx-seg-btn"
+                        aria-expanded={open}
+                        onClick={() => setExpandedOrders(prev => ({ ...prev, [o.orderUid]: !open }))}
+                      >
+                        {open ? <ChevronDown size={13} aria-hidden="true" /> : <ChevronRight size={13} aria-hidden="true" />}{' '}
+                        <span className="apyx-mono">{shortHex(o.orderUid, 10, 6)}</span>
+                      </button>
+                      <small className="apyx-cell-sub">{fmtDateTime(o.createdAt)}</small>
+                    </td>
+                    <td>
+                      {o.side === 'buy_apx' ? `买 ${asset}${o.discountPct !== null ? ` (-${o.discountPct}%)` : ''}` : `卖 ${asset} 退出`}
+                      <small className="apyx-cell-sub">
+                        {o.mode === 'live' ? '实盘' : '观察'} · {o.walletMode === 'vault' ? `金库(${o.signingScheme})` : 'EOA'}
+                      </small>
+                    </td>
+                    <td><span className={`apyx-pill ${o.status === 'filled' ? 'ok' : o.status === 'open' ? 'info' : o.status === 'rejected' || o.status === 'unknown' || o.status === 'attention' ? 'err' : 'muted'}`}>{COW_STATUS_LABELS[o.status] ?? o.status}</span></td>
+                    <td className="num">${o.limitPriceUsd.toFixed(5)} / {o.anchorCrAtCreate.toFixed(4)}</td>
+                    <td className="num">
+                      {o.side === 'buy_apx'
+                        ? `${formatRawToken(o.sellAmountRaw, APYX_DECIMALS.usdc, 2)} USDC`
+                        : `${formatRawToken(o.sellAmountRaw, APYX_DECIMALS.apxUsd, 2)} ${asset}`}
+                    </td>
+                    <td className="num">
+                      {o.executedBuyRaw !== '0'
+                        ? (o.side === 'buy_apx'
+                          ? `${formatRawToken(o.executedBuyRaw, APYX_DECIMALS.apxUsd, 2)} ${asset}`
+                          : `${formatRawToken(o.executedBuyRaw, APYX_DECIMALS.usdc, 2)} USDC`)
+                        : '—'}
+                    </td>
+                    <td>{o.error ?? '—'}</td>
+                  </tr>
+                  {ev ? (
+                    <tr>
+                      <td colSpan={7}>
+                        <div className="apyx-subcard">
+                          <div className="apyx-subcard-head">
+                            <h3>最终性与记账证据（只读）</h3>
+                            <span className={`apyx-pill ${ev.stageTone}`}>{ev.stageLabel}</span>
+                          </div>
+                          <dl className="apyx-mini-kv">
+                            <div>
+                              <dt>有效期（validTo）</dt>
+                              <dd className="apyx-mono">{ev.validToMs !== null ? fmtDateTime(ev.validToMs) : '未留存'}</dd>
+                            </div>
+                            <div>
+                              <dt>接力状态（rolloverState）</dt>
+                              <dd>{ev.rolloverStateLabel}</dd>
+                            </div>
+                            <div>
+                              <dt>2 确认预对冲阶段 / 块高</dt>
+                              <dd>
+                                {ev.provisionalStateLabel}
+                                {ev.provisionalBlockNumber !== null ? ` · #${ev.provisionalBlockNumber}` : ''}
+                                {ev.provisionalBlockHash ? (
+                                  <small className="apyx-cell-sub apyx-mono" title={ev.provisionalBlockHash}>
+                                    块哈希 {shortHex(ev.provisionalBlockHash, 10, 8)}
+                                  </small>
+                                ) : null}
+                              </dd>
+                            </div>
+                            <div>
+                              <dt>预对冲收付（sell / buy）</dt>
+                              <dd className="apyx-mono">
+                                {ev.provisionalSellRaw !== null || ev.provisionalBuyRaw !== null
+                                  ? `${ev.provisionalSellRaw !== null ? `${formatRawToken(ev.provisionalSellRaw, sellDecimals, 4)} ${sellSym}` : '未留存'} → ${ev.provisionalBuyRaw !== null ? `${formatRawToken(ev.provisionalBuyRaw, buyDecimals, 4)} ${buySym}` : '未留存'}`
+                                  : '未留存'}
+                              </dd>
+                            </div>
+                            <div>
+                              <dt>最终证明版本</dt>
+                              <dd className="apyx-mono">{ev.finalizedProofVersion !== null ? `v${ev.finalizedProofVersion}` : '未留存'}</dd>
+                            </div>
+                            <div>
+                              <dt>最终状态块 / 规范锚哈希</dt>
+                              <dd className="apyx-mono">
+                                <span title={ev.finalizedBlockHash ?? undefined}>
+                                  状态块 {ev.finalizedBlockHash ? shortHex(ev.finalizedBlockHash, 10, 8) : '未留存'}
+                                </span>
+                                <small className="apyx-cell-sub apyx-mono" title={ev.finalizedAnchorHash ?? undefined}>
+                                  锚哈希 {ev.finalizedAnchorHash ? shortHex(ev.finalizedAnchorHash, 10, 8) : '未留存'}
+                                </small>
+                              </dd>
+                            </div>
+                            <div>
+                              <dt>已认领 / 待认领差额（{ev.baseAsset}）</dt>
+                              <dd className="apyx-mono">
+                                已认领 {formatRawToken(ev.accountedBaseRaw, APYX_DECIMALS.apxUsd, 4)} {ev.baseAsset}
+                                <small className="apyx-cell-sub apyx-mono">
+                                  {ev.overAccountedBaseRaw !== '0'
+                                    ? `账面冲突超额 ${formatRawToken(ev.overAccountedBaseRaw, APYX_DECIMALS.apxUsd, 4)} ${ev.baseAsset}`
+                                    : ev.pendingClaimBaseRaw !== '0'
+                                      ? `待认领 ${formatRawToken(ev.pendingClaimBaseRaw, APYX_DECIMALS.apxUsd, 4)} ${ev.baseAsset}（${ev.pendingClaimSource === 'provisional' ? '预对冲待终局' : '成交待认领'}）`
+                                      : `待认领 0 ${ev.baseAsset}`}
+                                </small>
+                              </dd>
+                            </div>
+                            <div>
+                              <dt>关联仓位（positionId）</dt>
+                              <dd className="apyx-mono">{ev.positionId ?? '未留存'}</dd>
+                            </div>
+                          </dl>
+                          <p className="apyx-ref-foot">
+                            完整 UID：<span className="apyx-mono">{o.orderUid}</span> · 仅展示本地已落盘只读证据，不触发链上 RPC 或账目修改；缺失字段标为「未留存」。
+                          </p>
+                        </div>
+                      </td>
+                    </tr>
+                  ) : null}
+                </Fragment>
               );
             })}
           </tbody>

@@ -901,3 +901,25 @@ test('行情身份或价格异常不展示错价，JSON null 标记价保留中�
     }
   }
 });
+
+test('#291 经典合约设置按标的独立核对，限流只重读一次，缺项、错标及重复行不提供杠杆', async () => {
+  const attempts = new Map<string, number>();
+  const bg = createBitgetClient({ fetchImpl: async (url, init) => {
+    assert.equal(init.method, 'GET');
+    const symbol = new URL(url).searchParams.get('symbol')!;
+    const count = (attempts.get(symbol) ?? 0) + 1;
+    attempts.set(symbol, count);
+    if (symbol === SKHY_SYMBOL || (symbol === KORU_SYMBOL && count === 1)) return Response.json({}, { status: 429 });
+    return Response.json({ code: '00000', data: {
+      symbol: KORU_SYMBOL, marginCoin: 'USDT', marginMode: 'crossed', posMode: 'one_way_mode', crossedMarginLeverage: '5',
+    } });
+  } });
+  const signal = AbortSignal.timeout(5000);
+  assert.deepEqual(await bg.readClassicLimits!(credentials, signal), { KORUUSDT: { leverage: 5 } });
+  assert.deepEqual(Object.fromEntries(attempts), { KORUUSDT: 2, SKHYNIXUSDT: 1, SKHYUSDT: 2 });
+  const k = { symbol: KORU_SYMBOL, leverage: 5, marginType: 'CROSSED', maxNotionalValue: '10000' };
+  const bn = createBinanceClient({ fetchImpl: async () => Response.json([
+    k, { ...k, leverage: 10 }, { ...k, symbol: SKHYNIX_SYMBOL, marginType: 'ISOLATED' },
+  ]) });
+  assert.deepEqual(await bn.readClassicLimits!(credentials, signal), {});
+});

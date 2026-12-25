@@ -2,6 +2,7 @@
 // 复用 src/live/{bitget-signing,bitget-account,permissions,http,values}.ts 与 src/vendor/{binance,okx}.mjs，
 // 不修改任何共享连接器。严控白名单合约映射（避免 bitgetSymbolOf 排除 SKHY/SKHYNIX）。
 // 统一错误分类：not-sent / rejected / uncertain / read-failed；严格脱敏 API Key / Secret / Passphrase。
+import { setTimeout as delay } from 'node:timers/promises';
 import { OrderOwnerConflict } from '../../connector.ts';
 import { add, cmp, isMultiple, isZero, mul, sub } from '../../decimal.ts';
 import { BITGET_DENIED_CODES, BitgetAccountDenied, verifyBitgetAccount } from '../../live/bitget-account.ts';
@@ -39,7 +40,7 @@ import {
 import { binanceSignedQuery } from '../../vendor/binance.mjs';
 import { okxAuthHeaders } from '../../vendor/okx.mjs';
 import { sanitizeErrorText } from '../types.ts';
-import { normalizeOkxTiers, normalizeUtaTiers } from './market.ts';
+import { normalizeBitgetTiers, normalizeOkxTiers, normalizeUtaTiers } from './market.ts';
 import { assertAllowedDirection, divFloorToStep } from './pricing.ts';
 import {
   ALL_SYMBOLS,
@@ -52,6 +53,7 @@ import {
   type BitgetKoruOrderFill,
   type BitgetKoruSymbol,
   type BitgetKoruVenue,
+  type ClassicLimits,
   type ClientErrorKind,
   type ContractRule,
   type LeverageTier,
@@ -242,6 +244,7 @@ export interface VenueClientOptions {
 
 export type CashBill = import('./desk-model.ts').Statement['bills'][number];
 export interface VenuePrivateClient {
+  readClassicLimits?(creds: LiveCredentials, signal: AbortSignal): Promise<ClassicLimits>;
   readCash?(creds: LiveCredentials, from: number, to: number, signal: AbortSignal, mode?: BinanceAccountMode): Promise<CashBill[]>;
   readonly venue: BitgetKoruVenue;
   verifyCredentials(creds: LiveCredentials, signal: AbortSignal, mode?: BinanceAccountMode): Promise<VerifiedAccountInfo>;
@@ -278,6 +281,11 @@ function optionalFiniteNumber(raw: unknown): number | null {
   if (raw === undefined || raw === null || (typeof raw === 'string' && !raw.trim())) return null;
   const n = typeof raw === 'number' ? raw : typeof raw === 'string' ? Number(raw.trim()) : NaN;
   return Number.isFinite(n) ? n : null;
+}
+
+function configuredLeverage(value: unknown): number | null {
+  const n = optionalFiniteNumber(value);
+  return n !== null && Number.isSafeInteger(n) && n >= 1 ? n : null;
 }
 
 function absDec(raw: string): string {
@@ -560,6 +568,29 @@ export function createBitgetClient(options: VenueClientOptions = {}): VenuePriva
       });
     },
 
+    async readClassicLimits(creds, signal) {
+      const limits: ClassicLimits = {};
+      // 单个合约未上市或设置不可读，只阻断该合约增仓。
+      await Promise.allSettled(ALL_SYMBOLS.map(async symbol => {
+        const path = '/api/v2/mix/account/account';
+        const params = { symbol, productType: BITGET_PRODUCT_TYPE, marginCoin: 'USDT' };
+        let reply = await signedReply(creds, path, params, signal);
+        // 同 UID 每秒 10 次。多合约并行时只对明确限流的只读请求退避一次，沿用本轮总期限。
+        if (reply.status === 429 || (isRecord(reply.data) && String(reply.data.code) === '429')) {
+          await delay(1050, undefined, { signal });
+          reply = await signedReply(creds, path, params, signal);
+        }
+        const env = parseBitgetEnvelope(reply);
+        if (reply.status !== 200 || env.code !== '00000') return;
+        const row = env.data;
+        if (!isRecord(row) || row.marginCoin !== 'USDT' || row.posMode !== 'one_way_mode'
+          || row.marginMode !== 'crossed' || (row.symbol != null && row.symbol !== symbol)) return;
+        const leverage = configuredLeverage(row.crossedMarginLeverage);
+        if (leverage !== null) limits[symbol] = { leverage };
+      }));
+      return limits;
+    },
+
     async readBalance(creds, signal): Promise<RemoteBalanceInfo> {
       if (creds.bitgetUtaUid) {
         const assets = record(await signedGet(creds, UTA.assets, {}, signal), 'Bitget 统一账户资产');
@@ -776,19 +807,8 @@ export function createBitgetClient(options: VenueClientOptions = {}): VenuePriva
             if (!tiers.length) throw new ShapeError('统一账户分档不完整');
             return { tiers, source: 'venue' };
           }
-          const tiers: LeverageTier[] = [];
-          for (const item of data) {
-            if (!isRecord(item)) continue;
-            const maxN = optionalFiniteNumber(item.endUnit ?? item.maxPosition ?? item.maxHoldAmount);
-            const lev = optionalFiniteNumber(item.leverage ?? item.maxLever);
-            const mmr = optionalFiniteNumber(item.keepMarginRate ?? item.mmr);
-            if (!lev || lev <= 0 || !mmr || mmr <= 0) continue;
-            tiers.push({ maxNotionalUsd: maxN && maxN > 0 ? maxN : null, maxShares: null, maxLeverage: lev, imr: 1 / lev, mmr });
-          }
-          if (tiers.length > 0) {
-            tiers.sort((a, b) => (a.maxNotionalUsd ?? Infinity) - (b.maxNotionalUsd ?? Infinity));
-            return { tiers, source: 'venue' };
-          }
+          const tiers = normalizeBitgetTiers(data, symbol);
+          if (tiers.length) return { tiers, source: 'venue' };
         }
       } catch {
         // fallback below
@@ -1206,6 +1226,22 @@ export function createBinanceClient(options: VenueClientOptions = {}): VenuePriv
       });
     },
 
+    async readClassicLimits(creds, signal) {
+      // V3 positionRisk 不覆盖零仓。用同一账户的合约设置取得杠杆与名义上限。
+      const reply = await signedReq(creds, 'GET', stdBase + '/fapi/v1/symbolConfig', {}, { signal });
+      const rows = reply.data;
+      if (!classifyBinanceCode(reply).ok || !Array.isArray(rows)) throw new ShapeError('Binance 合约设置不可用');
+      const limits: ClassicLimits = {};
+      for (const symbol of ALL_SYMBOLS) {
+        const matches = rows.filter(r => isRecord(r) && r.symbol === symbol);
+        if (matches.length !== 1 || matches[0].marginType !== 'CROSSED') continue;
+        const leverage = configuredLeverage(matches[0].leverage);
+        const maxUsd = optionalFiniteNumber(matches[0].maxNotionalValue);
+        if (leverage !== null && maxUsd !== null && maxUsd > 0) limits[symbol] = { leverage, maxUsd };
+      }
+      return limits;
+    },
+
     async readBalance(creds, signal, mode = 'standard'): Promise<RemoteBalanceInfo> {
       const urls = ep(mode);
       const reply = await signedReq(creds, 'GET', urls.account, {}, { signal });
@@ -1309,19 +1345,24 @@ export function createBinanceClient(options: VenueClientOptions = {}): VenuePriv
         const reply = await signedReq(creds, 'GET', ep(mode).leverageBracket, { symbol }, { signal });
         if (classifyBinanceCode(reply).ok) {
           const rows = Array.isArray(reply.data) ? reply.data : [reply.data];
-          const entry = rows.find(r => isRecord(r) && r.symbol === symbol);
+          const matching = rows.filter(r => isRecord(r) && r.symbol === symbol);
+          const entry = matching.length === 1 ? matching[0] : null;
           if (isRecord(entry) && Array.isArray(entry.brackets)) {
             const tiers: LeverageTier[] = [];
             for (const b of entry.brackets) {
-              if (!isRecord(b)) continue;
+              if (!isRecord(b)) throw new ShapeError('Binance 分档无效');
               const cap = optionalFiniteNumber(b.notionalCap);
               const lev = optionalFiniteNumber(b.initialLeverage);
               const mmr = optionalFiniteNumber(b.maintMarginRatio);
-              if (!lev || lev <= 0 || !mmr || mmr <= 0) continue;
-              tiers.push({ maxNotionalUsd: cap && cap > 0 ? cap : null, maxShares: null, maxLeverage: lev, imr: 1 / lev, mmr });
+              const previous = tiers.at(-1)?.maxNotionalUsd ?? 0;
+              if (!lev || lev <= 0 || !mmr || mmr <= 0 || !cap || cap <= previous
+                || (b.bracket !== undefined && optionalFiniteNumber(b.bracket) !== tiers.length + 1)
+                || (b.notionalFloor !== undefined && optionalFiniteNumber(b.notionalFloor) !== previous)) {
+                throw new ShapeError('Binance 分档不完整');
+              }
+              tiers.push({ maxNotionalUsd: cap, maxShares: null, maxLeverage: lev, imr: 1 / lev, mmr });
             }
             if (tiers.length > 0) {
-              tiers.sort((a, b) => (a.maxNotionalUsd ?? Infinity) - (b.maxNotionalUsd ?? Infinity));
               return { tiers, source: 'venue' };
             }
           }

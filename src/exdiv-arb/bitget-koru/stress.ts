@@ -1,13 +1,14 @@
 import { ALL_SYMBOLS, KORU_SYMBOL, type BitgetKoruConfig as Config, type BitgetKoruMarketView as Market,
-  type BitgetKoruSymbol as Symbol, type BitgetKoruVenue as Venue } from './types.ts';
+  type BitgetKoruSymbol as Symbol, type BitgetKoruVenue as Venue, type ClassicLimits } from './types.ts';
 import { available, bookValue, entryQuote, feeRate, money, sideSign } from './economics.ts';
 import { computeTieredMargin, findLegQuote, getActiveHynixSymbols, getTiersFor, openingRiskPrice, openingTiers, pairOrderType, pairSizeIssue, parseUtc8TimestampMs, planAlignedFourLegShares,
-  referencePriceOfLeg, shockPct, splittableInput, utaTierIssue } from './pricing.ts';
+  referencePriceOfLeg, shockPct, splittableInput, accountTierIssue } from './pricing.ts';
 import type { DeskPlan } from './desk-model.ts';
 
 export interface StressAccount {
   venue: Venue;
   utaLeverage?: Record<string, number>;
+  classicLimits?: ClassicLimits;
   label: string;
   equity: number;
   available: number;
@@ -38,11 +39,16 @@ export function stressPlan(cfg: Config, market: Market, now: number, target: num
     plan.stressIssue = '缺少可核实的双边账户、维持保证金或新鲜盘口';
     return plan;
   }
-  const bgTiers = new Map(active.map(sym => [sym, openingTiers(market, 'bitget', sym, bg.utaLeverage)]));
-  const missing = active.find(sym => !bgTiers.get(sym));
-  if (missing) {
-    plan.stressIssue = `Bitget ${missing} 统一账户杠杆或分档未核实`;
-    return plan;
+  const tiersFor = (a: StressAccount) => new Map(active.map(sym =>
+    [sym, openingTiers(market, a.venue, sym, a.utaLeverage, a.classicLimits)]));
+  const bgTiers = tiersFor(bg), ctTiers = tiersFor(ct);
+  for (const [account, tiers] of [[bg, bgTiers], [ct, ctTiers]] as const) {
+    const missing = active.find(sym => !tiers.get(sym));
+    if (missing) {
+      plan.stressIssue = account.classicLimits ? `${account.venue} ${missing} 经典账户全仓杠杆或分档未核实`
+        : `Bitget ${missing} 统一账户杠杆或分档未核实`;
+      return plan;
+    }
   }
   // 在切价到账前不计任何派息。反向外仓按同等绝对名义保守占用，不抵消本模块风险。
   const evaluate = (q: number, show: boolean, search = false) => {
@@ -84,10 +90,10 @@ export function stressPlan(cfg: Config, market: Market, now: number, target: num
             + (cfg.counterVenue === 'binance' ? Math.max(0, sign * impact) : Math.abs(impact));
         }
         if (sym === KORU_SYMBOL) kNotional = projected;
-        const rules = a.venue === 'bitget' ? bgTiers.get(sym) : null;
+        const rules = (a.venue === 'bitget' ? bgTiers : ctTiers).get(sym);
         if (added && rules && projected > rules.maxUsd) {
           fit = false;
-          if (show) plan.stressIssue = utaTierIssue(sym, rules.maxUsd);
+          if (show) plan.stressIssue = accountTierIssue(sym, rules.maxUsd, a.classicLimits ? a.venue : undefined);
         }
         const tiers = rules?.tiers ?? getTiersFor(market, a.venue, sym).tiers;
         const before = computeTieredMargin(existing * px, existing, tiers);

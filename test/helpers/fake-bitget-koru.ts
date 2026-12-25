@@ -32,6 +32,8 @@ export interface FakeVenueConfig {
   posMode?: 'one-way' | 'hedge';
   marginMode?: 'cross' | 'isolated';
   utaLeverage?: string;
+  classicLeverage?: number;
+  maxNotionalValue?: number;
   utaTierLeverage?: string;
   utaTierMax?: string;
   utaMarketMaxQty?: string;
@@ -488,7 +490,8 @@ export function createFakeBitgetKoruHarness(initialNow = Date.parse('2026-12-24T
       if (p === '/api/v2/mix/account/account') {
         const cfg = venues.bitget;
         if (cfg.uta) return jsonResp(400, { code: '40085', msg: 'UTA account' });
-        return jsonResp(200, { code: '00000', data: { posMode: cfg.posMode === 'hedge' ? 'hedge_mode' : 'one_way_mode', marginMode: cfg.marginMode === 'isolated' ? 'isolated' : 'crossed' } });
+        return jsonResp(200, { code: '00000', data: { marginCoin: 'USDT', crossedMarginLeverage: cfg.classicLeverage ?? 50,
+          posMode: cfg.posMode === 'hedge' ? 'hedge_mode' : 'one_way_mode', marginMode: cfg.marginMode === 'isolated' ? 'isolated' : 'crossed' } });
       }
       if (p === '/api/v2/mix/account/accounts') {
         const cfg = venues.bitget;
@@ -617,6 +620,13 @@ export function createFakeBitgetKoruHarness(initialNow = Date.parse('2026-12-24T
       }
       if (p === '/fapi/v1/fundingInfo') {
         return jsonResp(200, (['KORUUSDT', 'SKHYNIXUSDT', 'SKHYUSDT'] as const).map(symbol => ({ symbol, fundingIntervalHours: fundingFor('binance', symbol).intervalHours })));
+      }
+      if (p === '/fapi/v1/symbolConfig') {
+        const cfg = venues.binance;
+        return jsonResp(200, ['KORUUSDT', 'SKHYNIXUSDT', 'SKHYUSDT'].map(symbol => ({
+          symbol, leverage: cfg.classicLeverage ?? 20, marginType: cfg.marginMode === 'isolated' ? 'ISOLATED' : 'CROSSED',
+          maxNotionalValue: String(cfg.maxNotionalValue ?? 250000),
+        })));
       }
       if (p === '/fapi/v1/leverageBracket' || p === '/papi/v1/um/leverageBracket') {
         if (behavior.tiersUnavailable?.binance) return jsonResp(500, { code: -1001, msg: 'unavailable' });

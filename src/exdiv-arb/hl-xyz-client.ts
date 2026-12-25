@@ -410,10 +410,14 @@ export function createHlXyzClient(options: HlXyzClientOptions = {}): HlXyzClient
         signal,
       );
       if (!Array.isArray(raw)) {
-        return { complete: false, fills: [] };
+        complete = false;
+        continue;
       }
-      const rows = raw as Record<string, unknown>[];
-      if (rows.length >= HL_FILLS_PAGE_LIMIT) {
+      // 即使本页需要继续拆窗，也不能把畸形条目当成完整的空读证据。
+      const rows = raw.filter((item): item is Record<string, unknown> =>
+        item !== null && typeof item === 'object' && !Array.isArray(item));
+      if (rows.length !== raw.length) complete = false;
+      if (raw.length >= HL_FILLS_PAGE_LIMIT) {
         if (e > s && requests + queue.length + 2 <= HL_FILLS_MAX_REQUESTS) {
           const mid = Math.floor((s + e) / 2);
           queue.push([s, mid], [mid + 1, e]);
@@ -421,10 +425,7 @@ export function createHlXyzClient(options: HlXyzClientOptions = {}): HlXyzClient
         }
         complete = false;
       }
-      for (let i = 0; i < rows.length; i++) {
-        const row = rows[i];
-        if (row && typeof row === 'object') recordFill(row, i);
-      }
+      rows.forEach(recordFill);
     }
 
     return { complete, fills: [...dedup.values(), ...fallbackItems] };

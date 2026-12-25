@@ -3985,6 +3985,7 @@ test('#89 P2-3: HlXyzClient 严格校验 clearinghouse szi，且对缺合法 coi
 
   // 2. reconcileOrder: unknownOid 遇缺/非字符串/空白 coin 的成交行（且无 cloid）必须 fail-closed（不得设 notFound: true）
   for (const badFill of [
+    null, 17, 'invalid', [],
     { sz: '1', px: '48', oid: 101, time: Date.now() },
     { coin: 123, sz: '1', px: '48', oid: 102, time: Date.now() },
     { coin: '   ', sz: '1', px: '48', oid: 103, time: Date.now() },
@@ -4028,6 +4029,14 @@ test('#89 P2-3: HlXyzClient 严格校验 clearinghouse szi，且对缺合法 coi
   let clock = Date.UTC(2026, 11, 16, 22, 0, 0);
   const store = openExDivStore(dir, () => clock);
   t.after(() => { store.close(); rmSync(dir, { recursive: true, force: true }); });
+  let fills: unknown[] = [];
+  const real = createHlXyzClient({
+    fetchImpl: async (_url, init) => {
+      const body = JSON.parse(String(init?.body)) as { type: string };
+      if (body.type === 'orderStatus') return Response.json({ status: 'unknownOid' });
+      return Response.json(body.type === 'userFillsByTime' ? fills : []);
+    },
+  });
   let hlOpenOrders: unknown = [{ cloid: '0xother', oid: 77 }];
   let hlPlaceMode: 'fill' | 'timeout' = 'fill';
   const hlClient = makeFakeHlClient({
@@ -4046,9 +4055,7 @@ test('#89 P2-3: HlXyzClient 严格校验 clearinghouse szi，且对缺合法 coi
       }
       return { outcome: 'filled', filledQty: String(params.size), avgPrice: '48', remoteOrderId: 'hl-open-p23', error: null };
     },
-    async reconcileOrder() {
-      return { outcome: 'uncertain', filledQty: '0', avgPrice: null, remoteOrderId: null, notFound: true, error: 'unknownOid' };
-    },
+    reconcileOrder: real.reconcileOrder,
     async readClearinghouse() {
       return {
         accountValueUsd: 100_000, withdrawableUsd: 80_000,
@@ -4074,8 +4081,19 @@ test('#89 P2-3: HlXyzClient 严格校验 clearinghouse szi，且对缺合法 coi
   const opened = await engine.executeOpen({ requestId: 'r3-p23-open', previewId: openPrv.previewId }, 'r3-p23-open', 's1', signal) as { position: ExDivPosition };
   hlPlaceMode = 'timeout';
   const closePrv = await engine.previewClose({ positionId: opened.position.id, notionalLeg1Usd: 96 }, signal);
-  await engine.executeClose({ requestId: 'r3-p23-close', previewId: closePrv.previewId }, 'r3-p23-close', 's1', signal);
-  clock += 30_000;
+  const closed = await engine.executeClose({ requestId: 'r3-p23-close', previewId: closePrv.previewId }, 'r3-p23-close', 's1', signal) as { job: { id: string } };
+  const pending = () => store.getJob(closed.job.id)!.legs.find(l => l.status === 'uncertain')!;
+  const original = pending().clientOrderId;
+  fills = [{ coin: 'xyz:OTHER', tid: 2 }, null];
+  clock += 10_000;
+  const incomplete = await engine.reconcilePosition(opened.position.id, 'r3-p23-incomplete', 's1', signal);
+  assert.equal(incomplete.status, 'attention');
+  assert.equal(pending().clientOrderId, original);
+  assert.equal(pending().notFoundChecks ?? 0, 0);
+  fills = [];
+  clock += 10_000;
+  await engine.reconcilePosition(opened.position.id, 'r3-p23-clean', 's1', signal);
+  clock += 10_000;
   await engine.reconcilePosition(opened.position.id, 'r3-p23-rec1', 's1', signal);
   clock += 100_000;
   const blockedMalformed = await engine.reconcilePosition(opened.position.id, 'r3-p23-rec2', 's1', signal);

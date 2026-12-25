@@ -110,6 +110,7 @@ for (const maker of ['binance', 'bitget'] as const) {
   for (const mode of ['standard', 'portfolio-margin'] as const) {
     test(`${maker} 挂单，${mode} 三合约开平保持持仓方向，按原委托等股市价对冲`, async t => {
       const { h, prepare, paths, store } = await fixture(t, maker, mode, 1.5);
+      assert.equal(paths.includes('GET /fapi/v1/symbolConfig'), mode === 'standard');
       for (const action of ['open', 'close'] as const) {
         const close = action === 'close';
         const { pre, execute } = await prepare(action);
@@ -215,6 +216,13 @@ for (const maker of ['binance', 'bitget'] as const) {
     assert.equal(market.orderType, 'market');
     assert.equal(f.store.getOrder(market.clOrdId)?.makerClOrdId, lead.clOrdId);
     assert.equal(f.store.getOrder(market.clOrdId)?.bookedFilledQty, '0');
+    const unresolved = f.store.listUnresolvedOrders();
+    assert.ok(unresolved.some(o => o.clOrdId === market.clOrdId));
+    f.store.db.exec("CREATE TRIGGER failed_start BEFORE INSERT ON jobs WHEN NEW.action='reconcile' BEGIN SELECT RAISE(ABORT,'failed_start'); END");
+    await assert.rejects(f.engine.reconcile({}, { requestId: 'pending-write-error' }), /failed_start/);
+    f.store.db.exec('DROP TRIGGER failed_start');
+    assert.deepEqual(f.store.listUnresolvedOrders(), unresolved);
+    assert.equal(h.placedRequests.length, 2);
     h.advance(130_000);
     await f.restart();
     for (let n = 0; n < 3; n++) {
@@ -922,6 +930,8 @@ test('导入 UTA 的凭据版本或密钥在预览后变化，旧预览零发单
     const { execute } = await f.prepare('open');
     change();
     await assert.rejects(execute, { code: 'preview_stale' });
+    assert.match((await f.engine.previewOpen({ targetKoruUsd: 1001 })).blockers.join(), /快照过期|缓存陈旧/);
+    await f.engine.refreshMarket({ force: true });
     assert.equal(f.h.orders.length, 0);
   }
 });
@@ -1107,4 +1117,195 @@ test('重启接管时首笔 L234 才收到另一合约已拒挂单，持锁查�
   assert.equal(pending.length, 1);
   assert.equal(pending[0].clOrdId, lead.clOrdId);
   assert.match(pending[0].receiptConflict ?? '', /冲突/);
+});
+
+for (const maker of ['bitget', 'binance'] as const) {
+  test('#291 ' + maker + ' 挂单，零仓按经典合约实际杠杆、账户上限和整组复查拦截首单', async t => {
+    const { h, net, engine, prepare } = await fixture(t, maker, 'standard', 0);
+    const bn = h.venues.binance;
+    h.behavior.balanceMmOverride = { binance: '0', bitget: '0' };
+    bn.availableUsd = 100;
+    bn.classicLeverage = 5;
+    const preview = async () => {
+      await engine.refreshMarket({ force: true });
+      return engine.previewOpen({ targetKoruUsd: 1001 });
+    };
+    const originalFetch = net.fetch;
+    let reads = 0;
+    net.fetch = async (url, init) => {
+      const u = new URL(url);
+      if (u.pathname.endsWith('/leverageBracket')) {
+        return Response.json([{ symbol: u.searchParams.get('symbol'),
+          brackets: [{ notionalCap: 200000, initialLeverage: 20, maintMarginRatio: 0.01 }] }]);
+      }
+      if (u.pathname.endsWith('/symbolConfig')) reads++;
+      return originalFetch(url, init);
+    };
+    const denied = await preview();
+    assert.match(denied.blockers.join(), /binance.*可用保证金不足，新增 IM 约 \$20[01]/);
+    assert.ok(denied.projectedRisk.counterImUsd >= 200);
+    const { capitalPlan, plan } = engine.previewPlan!({ targetUsd: 1001 });
+    assert.equal(capitalPlan.legsBreakdown.find(l => l.venue === 'binance')?.maxLeverage, 5);
+    assert.ok((plan.maximumInput ?? 0) < 1001);
+    bn.classicLeverage = 20;
+    assert.ok((await preview()).ok);
+    const stale = await prepare('open');
+    bn.classicLeverage = 5;
+    await assert.rejects(stale.execute, /保证金不足/);
+    bn.classicLeverage = 20;
+    bn.maxNotionalValue = 900;
+    assert.match((await preview()).blockers.join(), /当前杠杆可开上限 900 USD/);
+    bn.maxNotionalValue = 200000;
+    await preview();
+    const first = await prepare('open');
+    const wrapped = net.fetch;
+    reads = 0;
+    net.fetch = async (url, init) => {
+      if (new URL(url).pathname.endsWith('/symbolConfig') && reads === 1) bn.classicLeverage = 5;
+      return wrapped(url, init);
+    };
+    const failed = await first.execute();
+    assert.match(failed.job.message ?? '', /保证金不足/);
+    assert.equal(h.placedRequests.length, 0);
+    net.fetch = wrapped;
+    bn.availableUsd = 300;
+    await preview();
+    const opened = await (await prepare('open')).execute();
+    assert.equal(opened.job.status, 'completed', opened.job.message ?? '');
+    assert.equal(h.orders.length, 2);
+    bn.maxNotionalValue = 1500;
+    assert.match((await preview()).blockers.join(), /当前杠杆可开上限 1500 USD/);
+    bn.availableUsd = 0;
+    net.fetch = async (url, init) => new URL(url).pathname.endsWith('/symbolConfig')
+      ? Response.json({ code: -1001 }, { status: 500 }) : wrapped(url, init);
+    assert.match((await preview()).blockers.join(), /binance.*杠杆或分档未核实/);
+    const closed = await (await prepare('close')).execute();
+    assert.equal(closed.job.status, 'completed', closed.job.message ?? '');
+    assert.ok(closed.job.orders.every(o => o.reduceOnly));
+  });
+}
+
+test('#291 Bitget 经典杠杆不可读、逐仓、档位缺失和已过期快照不授权增仓', async t => {
+  const { h, net, engine } = await fixture(t, 'binance', 'standard', 0);
+  const bg = h.venues.bitget;
+  bg.availableUsd = 100;
+  bg.classicLeverage = 5;
+  const check = async (expected: RegExp) => {
+    await engine.refreshMarket({ force: true });
+    const p = await engine.previewOpen({ targetKoruUsd: 1001 });
+    assert.equal(p.ok, false);
+    assert.match(p.blockers.join(), expected);
+  };
+  await check(/bitget.*可用保证金不足/);
+  bg.classicLeverage = 0;
+  await check(/杠杆或分档未核实/);
+  bg.classicLeverage = 50;
+  bg.marginMode = 'isolated';
+  await check(/杠杆或分档未核实/);
+  bg.marginMode = 'cross';
+  h.behavior.tiersUnavailable = { bitget: true };
+  await check(/杠杆或分档未核实/);
+  h.behavior.tiersUnavailable = {};
+  net.fetch = async (url, init) => new URL(url).pathname.endsWith('/symbolConfig')
+    ? Response.json([{ symbol: KORU_SYMBOL, leverage: 20, marginType: 'CROSSED' }]) : h.fetch(url, init);
+  await check(/binance.*杠杆或分档未核实/);
+  net.fetch = h.fetch;
+  await engine.refreshMarket({ force: true });
+  h.advance(60_000);
+  assert.match((await engine.previewOpen({ targetKoruUsd: 1001 })).blockers.join(), /快照过期|缓存陈旧/);
+  assert.equal(h.orders.length, 0);
+});
+
+test('#291 挂单实成后对冲账户降杠杆，保留原号和已记成交，禁止增发市价', async t => {
+  const { h, prepare, store } = await fixture(t, 'bitget', 'standard', 0);
+  h.venues.binance.availableUsd = 100;
+  h.behavior.onPlaceHook = venue => {
+    if (venue === 'bitget') h.venues.binance.classicLeverage = 5;
+  };
+  const { job } = await (await prepare('open')).execute();
+  assert.equal(job.status, 'attention');
+  assert.match(job.message ?? '', /保证金不足/);
+  assert.equal(h.placedRequests.length, 1);
+  assert.equal(store.getOrder(h.orders[0].clOrdId)?.bookedFilledQty, '10');
+});
+
+test('#290 核单首次 SQLite 写入失败后同一进程按原请求重试，多户持仓与只减不受遗留锁阻塞', async t => {
+  const { h, engine, prepare, store } = await fixture(t, 'bitget', 'standard', 0);
+  assert.equal((await (await prepare('open')).execute()).job.status, 'completed');
+  const positions = store.listAccountPositions();
+  assert.equal(positions.length, 2);
+  for (const p of positions) store.saveAccountPosition({ ...p, status: 'attention', attentionReason: '待核' });
+  const before = store.listAccountPositions();
+  const orders = h.orders.map(o => store.getOrder(o.clOrdId));
+  const retry = () => engine.reconcile({}, { requestId: 'same-reconcile' });
+  store.db.exec("CREATE TRIGGER fail_rec BEFORE INSERT ON jobs WHEN NEW.action='reconcile' BEGIN SELECT RAISE(ABORT,'reconcile-write-failed'); END");
+  const attempts = await Promise.allSettled([retry(), retry()]);
+  for (const result of attempts) {
+    assert.equal(result.status, 'rejected');
+    assert.match(String(result.reason), /reconcile-write-failed/);
+  }
+  assert.deepEqual(store.listAccountPositions(), before);
+  assert.deepEqual(h.orders.map(o => store.getOrder(o.clOrdId)), orders);
+  assert.equal(store.listJobs().filter(j => j.action === 'reconcile').length, 0);
+  store.db.exec('DROP TRIGGER fail_rec');
+  const [one, two] = await Promise.all([retry(), retry()]);
+  assert.equal(one.job.status, 'completed', one.job.message ?? '');
+  assert.equal(one.job.id, two.job.id);
+  assert.equal((await retry()).job.id, one.job.id);
+  assert.equal(store.listJobs().filter(j => j.action === 'reconcile').length, 1);
+  assert.equal(h.placedRequests.length, 2);
+  const result = await (await prepare('close')).execute();
+  assert.equal(result.job.status, 'completed', result.job.message ?? '');
+  assert.equal(h.placedRequests.length, 4);
+  assert.ok(result.job.orders.every(o => o.reduceOnly));
+});
+
+test('#291 经典账户挂单被拒后降杠杆，不按旧预算追价', async t => {
+  const { h, prepare } = await fixture(t, 'binance', 'standard', 0, 0, 2);
+  h.venues.binance.availableUsd = 100;
+  h.behavior.placeMode = () => {
+    h.venues.binance.classicLeverage = 5;
+    return 'post_only_reject';
+  };
+  const { job } = await (await prepare('open')).execute();
+  assert.match(job.message ?? '', /保证金不足/);
+  assert.equal(h.placedRequests.length, 1);
+});
+
+test('#291 经典账户从已有仓位跨档，低杠杆通过，高杠杆或断档禁止增仓', async t => {
+  const { h, net, engine, prepare } = await fixture(t, 'binance', 'standard', 0);
+  const initial = await (await prepare('open')).execute();
+  assert.equal(initial.job.status, 'completed');
+  let floor = 1500;
+  net.fetch = async (url, init) => {
+    const u = new URL(url);
+    if (u.pathname.endsWith('/leverageBracket')) return Response.json([{ symbol: u.searchParams.get('symbol'), brackets: [
+      { notionalCap: 1500, notionalFloor: 0, initialLeverage: 20, maintMarginRatio: 0.01 },
+      { notionalCap: 2500, notionalFloor: floor, initialLeverage: 5, maintMarginRatio: 0.05 },
+    ] }]);
+    return h.fetch(url, init);
+  };
+  await engine.refreshMarket({ force: true });
+  const blocked = await engine.previewOpen({ targetKoruUsd: 1001 });
+  assert.match(blocked.blockers.join(), /当前杠杆可开上限 1500 USD/);
+  h.venues.binance.classicLeverage = 5;
+  await engine.refreshMarket({ force: true });
+  const permitted = await prepare('open');
+  assert.ok(permitted.pre.projectedRisk.counterImUsd >= 400);
+  floor = 1800;
+  await engine.refreshMarket({ force: true });
+  const gap = await engine.previewOpen({ targetKoruUsd: 1001 });
+  assert.match(gap.blockers.join(), /杠杆或分档未核实/);
+  assert.equal(h.placedRequests.length, 2);
+});
+
+test('#290 交接构造任务读取配置失败后仍可重试，锁随本次操作释放', async t => {
+  const { store, engine, h } = await fixture(t, 'binance', 'standard', 0);
+  const handoff = () => engine.handoff({ mode: 'flat_confirm' }, { requestId: 'handoff-init' });
+  const original = store.getConfig;
+  store.getConfig = () => { throw new Error('startup read failed'); };
+  try { await assert.rejects(handoff, /startup read failed/); }
+  finally { store.getConfig = original; }
+  assert.equal((await handoff()).job.status, 'completed');
+  assert.equal(h.placedRequests.length, 0);
 });

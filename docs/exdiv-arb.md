@@ -1,5 +1,12 @@
 # `exdiv-arb`：美股 ETF 除息套利模块（路径 A / B / C 与 Bitget 50× 跨所四腿 + 海力士护盾）
 
+## 2026-12-25 · 经典账户保证金、核单释放与成交页完整性（R3）
+
+- #291 四腿增仓按经典账户各合约的实际全仓杠杆、档位和账户名义上限共同核算，覆盖零仓。Binance standard 使用[合约配置](https://developers.binance.com/docs/derivatives/usds-margined-futures/account/rest-api/Symbol-Config)，Bitget classic 使用[单合约账户](https://www.bitget.com/legacy-docs/classic/contract/account/Get-Single-Account)。本金、压力、预览、持锁首批、追价和成交后增量对冲使用相同约束。Bitget 经典合约设置遇明确限流时在原有读取期限内退避 1.05 秒并仅补读一次，不重试发单。缺失、过期、绑定改变、超出连续档位或可用保证金不足时停增，留存原号、成交与残腿，杠杆读取失败不单独阻挡只减。
+- #290 核单取得多户 UID 锁后，任务初始化、首次落盘及后续处理均在释放范围内。首次写入失败不发单、不清未决，存储恢复后可在同进程重试。交接在获锁前构造任务，执行受理在释放保护内构造任务，只减收尾刷新同批持锁的对手账户。
+- #280 路径 C 的 Hyperliquid 成交页有无效条目时保留有效成交下界，不能拿残缺页确认查无或推进空读核销。
+- 涉及 `src/exdiv-arb/bitget-koru/{clients,types,pricing,execution,stress,engine,market}.ts`、`hl-xyz-client.ts` 和离线替身及测试。不调整交易所设置、PM 模型、旧 OKX 账目、归属或重发策略。回退到 `v0.381.0` 前停止新增，按原号核清订单与残腿并备份，旧版须暂停受影响增仓及查无核销。
+
 ## 四腿急停核实与旧账证据（2026-12-25，R3）
 
 在独立引擎增加本地只读摘要并接入全局急停，原号核查、减险、账户锁仍归原模块。对旧 OKX 人工交接、修复或存在证据缺口的历史保留隔离及通配占用，不再指引退到旧执行器结清。涉及 bitget-koru/{legacy,engine,types}.ts、总览装配、旧账与并发停止测试。不更写旧库，不认领外仓。

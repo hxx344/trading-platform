@@ -96,6 +96,7 @@ import {
   SKHY_SYMBOL,
   defaultBitgetKoruConfig,
   type BinanceAccountMode,
+  type ClassicLimits,
   type BitgetKoruAccountSource,
   type BitgetKoruAccountView,
   type BitgetKoruConfig,
@@ -176,6 +177,8 @@ function roleForLeg(venue: BitgetKoruVenue, symbol: BitgetKoruSymbol, kind: 'ope
 }
 
 interface RemoteAccountCache {
+  binding?: string | null;
+  classicLimits?: ClassicLimits;
   utaLeverage?: Record<string, number>;
   balance: RemoteBalanceInfo | null;
   positions: RemotePositionInfo[];
@@ -287,14 +290,24 @@ export function createBitgetKoruEngine(options: BitgetKoruEngineOptions): Bitget
     return !Number.isFinite(minEffective) || nowMs - minEffective > maxBookAgeMs;
   }
 
+  function needsClassicLimits(rec: BitgetKoruPoolAccountRecord): boolean {
+    return (rec.venue === 'bitget' && !rec.uta) || (rec.venue === 'binance' && rec.accountMode === 'standard');
+  }
+
+  function classicLimitsFor(rec: BitgetKoruPoolAccountRecord | null): ClassicLimits | undefined {
+    if (!rec || !needsClassicLimits(rec)) return undefined;
+    return remoteCache.get(cacheKey(rec.venue, rec.uid))?.classicLimits ?? {};
+  }
+
   function isAccountCacheFresh(rec: BitgetKoruPoolAccountRecord, maxBookAgeMs: number, nowMs: number): boolean {
     const cache = remoteCache.get(cacheKey(rec.venue, rec.uid));
     return Boolean(
       cache
       && cache.balance !== null
       && cache.error === null
-      && cache.updatedAt > 0
-      && nowMs - cache.updatedAt <= maxBookAgeMs,
+      && cache.updatedAt > 0 && nowMs >= cache.updatedAt
+      && nowMs - cache.updatedAt <= maxBookAgeMs
+      && cache.binding && cache.binding === bindingStamp(resolvePoolRecord(rec)),
     );
   }
 
@@ -944,6 +957,8 @@ export function createBitgetKoruEngine(options: BitgetKoruEngineOptions): Bitget
       config: cfg,
       market: marketState,
       utaLeverage: bgRec?.uta ? remoteCache.get(cacheKey(bgRec.venue, bgRec.uid))?.utaLeverage ?? {} : undefined,
+      bitgetLimits: classicLimitsFor(bgRec),
+      counterLimits: cfg.counterVenue === 'binance' ? classicLimitsFor(bnRec) : undefined,
       bitgetEquityUsd: bgEquity,
       counterEquityUsd: ctEquity,
       bitgetRemoteMmUsd: bgRec ? (remoteCache.get(cacheKey(bgRec.venue, bgRec.uid))?.balance?.mmUsd ?? null) : null,
@@ -1014,16 +1029,20 @@ export function createBitgetKoruEngine(options: BitgetKoruEngineOptions): Bitget
         ? rec.maxKoruSharesOverride ?? cfg.caps.okxKoruMaxShares : cfg.caps.binanceKoruUsd;
       return { venue: rec.venue, label: rec.label, equity: cache.balance.equityUsd, available: cache.balance.availableUsd,
         utaLeverage: rec.uta ? cache.utaLeverage ?? {} : undefined,
+        classicLimits: classicLimitsFor(rec),
         mm: cache.balance.mmUsd, at: cache.updatedAt, qty, cap: { KORUUSDT: k, SKHYNIXUSDT: h, SKHYUSDT: h } };
     };
     const bgRecord = getBitgetPoolRecord();
     const bg = snapshot(bgRecord);
-    const ct = snapshot(cfg.counterVenue === 'binance' ? getBinancePoolRecord()
-      : selectOkxPreviewAccount(cfg, typeof input.accountId === 'string' ? input.accountId : null));
+    const ctRecord = cfg.counterVenue === 'binance' ? getBinancePoolRecord()
+      : selectOkxPreviewAccount(cfg, typeof input.accountId === 'string' ? input.accountId : null);
+    const ct = snapshot(ctRecord);
     const existing = (a: StressAccount | null) => a ? Object.fromEntries(ALL_SYMBOLS.map(sym =>
       [sym, a.qty[sym] * (referencePriceOfLeg(findLegQuote(marketState, a.venue, sym)) ?? 0)])) : {};
     const capitalPlan = computeCapitalPlan({ config: cfg, market: marketState,
       utaLeverage: bgRecord?.uta ? bg?.utaLeverage ?? {} : undefined,
+      bitgetLimits: bgRecord && needsClassicLimits(bgRecord) ? bg?.classicLimits ?? {} : undefined,
+      counterLimits: ctRecord && needsClassicLimits(ctRecord) ? ct?.classicLimits ?? {} : undefined,
       existingBitgetNotionalBySymbol: existing(bg), existingCounterNotionalBySymbol: existing(ct),
       existingCounterKoruShares: ct?.qty.KORUUSDT ?? 0 });
     const plan = stressPlan(cfg, marketState, t, typeof targetUsd === 'number' ? targetUsd : cfg.defaultSliceUsd,
@@ -1109,6 +1128,7 @@ export function createBitgetKoruEngine(options: BitgetKoruEngineOptions): Bitget
     signal: AbortSignal,
     purpose: 'idle' | 'display' | LockedEvidence,
     observe?: { deps: OrderRunnerDeps; job: BitgetKoruJob },
+    reduceOnly = observe?.job.l084Exempt ?? false,
   ): Promise<'ok' | 'unavailable' | 'changed'> {
     const epoch = refreshEpoch;
     const started = now();
@@ -1131,7 +1151,12 @@ export function createBitgetKoruEngine(options: BitgetKoruEngineOptions): Bitget
       ? (rec.accountMode === 'portfolio-margin' ? 'portfolio-margin' : 'standard')
       : undefined;
     try {
-      const [balanceRead, positionRead, pendingRead] = await Promise.allSettled([
+      const binding = bindingStamp(resolved);
+      const [limitsRead, balanceRead, positionRead, pendingRead] = await Promise.allSettled([
+        // 单独读取，失败不得复用上一轮设置，也不能妨碍原号核单和只减。
+        !reduceOnly && needsClassicLimits(rec) && client.readClassicLimits
+          ? withPhaseSignal(settleTimeoutMs, s => client.readClassicLimits!(resolved.credentials, s), [signal])
+          : undefined,
         withPhaseSignal(settleTimeoutMs, s => client.readBalance(resolved.credentials, s, mode), [signal]),
         withPhaseSignal(settleTimeoutMs, s => client.readPositions(resolved.credentials, resolved.posMode, s, mode), [signal]),
         withPhaseSignal(settleTimeoutMs, async s => {
@@ -1146,6 +1171,7 @@ export function createBitgetKoruEngine(options: BitgetKoruEngineOptions): Bitget
         }, [signal]),
       ]);
       if (epoch !== refreshEpoch) return 'unavailable';
+      if (binding !== bindingStamp(resolvePoolRecord(rec))) return 'unavailable';
       if (positionRead.status === 'rejected') throw positionRead.reason;
       const positions = positionRead.value;
       const changed = typeof purpose === 'object' && recordLockedPositions(rec, positions, purpose);
@@ -1158,6 +1184,8 @@ export function createBitgetKoruEngine(options: BitgetKoruEngineOptions): Bitget
         positions,
         pendingOrders: pending.orders,
         pendingAlgos: pending.algos,
+        binding,
+        classicLimits: limitsRead.status === 'fulfilled' ? limitsRead.value : undefined,
         utaLeverage: pending.utaLeverage,
         error: null,
         updatedAt: started,
@@ -2171,7 +2199,8 @@ export function createBitgetKoruEngine(options: BitgetKoruEngineOptions): Bitget
         }
         qty[sym] = add(pairedRun ? add(owned, peer) : decMax(owned, same), ...opposite.map(p => p.qty));
       }
-      const delta = marginDelta(marketState, rec.venue, qty, additions, rec.uta ? cache?.utaLeverage ?? {} : undefined);
+      const delta = marginDelta(marketState, rec.venue, qty, additions, rec.uta ? cache?.utaLeverage ?? {} : undefined,
+        classicLimitsFor(rec));
       const fees = additions.reduce((n, leg) => {
         if (!leg.budgetPrice) return n + Math.max(0, leg.estimatedFeeUsd);
         const bps = leg.orderType === 'market'
@@ -2201,6 +2230,7 @@ export function createBitgetKoruEngine(options: BitgetKoruEngineOptions): Bitget
       const risk = computeRiskView({
         config: cfg, market: marketState,
         utaLeverage: bg.uta ? remoteCache.get(cacheKey(bg.venue, bg.uid))?.utaLeverage ?? {} : undefined,
+        bitgetLimits: classicLimitsFor(bg), counterLimits: classicLimitsFor(ct),
         bitgetEquityUsd: b.balance?.equityUsd ?? 0, counterEquityUsd: c?.balance?.equityUsd ?? 0,
         bitgetRemoteMmUsd: b.balance?.mmUsd, counterRemoteMmUsd: c?.balance?.mmUsd,
         bitgetIncrementalMmUsd: b.mm, counterIncrementalMmUsd: c?.mm,
@@ -2887,7 +2917,7 @@ export function createBitgetKoruEngine(options: BitgetKoruEngineOptions): Bitget
       // 等待 UID 锁期间可能发生停机、账户/仓位变化，锁内重新核验计划。
       try {
         if (stopped || stopController.signal.aborted) throw new BitgetKoruError(503, 'engine_stopping', '引擎已停止');
-        const snapshots = await Promise.all(lockedRecs.map(r => refreshAccountRemote(r, stopController.signal, evidence)));
+        const snapshots = await Promise.all(lockedRecs.map(r => refreshAccountRemote(r, stopController.signal, evidence, undefined, preview.l084Exempt)));
         if (snapshots.includes('changed')) throw new BitgetKoruError(409, 'preview_stale', '远端实仓增加或减仓待核，已保留外仓下限，请核对');
         if (snapshots.includes('unavailable')) throw new BitgetKoruError(409, 'precondition_failed', '锁内账户快照读取失败');
         if (admissionEpoch !== stopEpoch || stopped) throw new BitgetKoruError(409, 'precondition_failed', '任务在受理前已停止');
@@ -2917,25 +2947,26 @@ export function createBitgetKoruEngine(options: BitgetKoruEngineOptions): Bitget
       }
       previewSnapshots.delete(preview.previewId);
 
-      const t = now();
-      const job: BitgetKoruJob = {
-        id: jobId,
-        requestId,
-        action,
-        status: 'running',
-        message: null,
-        ...(preview.parallel && { parallel: structuredClone(preview.parallel) }),
-        schedule: { total: batches.length, completed: 0, intervalSec: preview.intervalSec ?? 0, nextAt: null },
-        targetKoruUsd: preview.totalKoruUsd,
-        targetKoruShares: preview.totalKoruShares,
-        counterVenue: cfg.counterVenue,
-        l084Exempt: preview.l084Exempt,
-        stopRequested: false,
-        orders: [],
-        createdAt: t,
-        updatedAt: t,
-      };
+      let job: BitgetKoruJob;
       try {
+        const t = now();
+        job = {
+          id: jobId,
+          requestId,
+          action,
+          status: 'running',
+          message: null,
+          ...(preview.parallel && { parallel: structuredClone(preview.parallel) }),
+          schedule: { total: batches.length, completed: 0, intervalSec: preview.intervalSec ?? 0, nextAt: null },
+          targetKoruUsd: preview.totalKoruUsd,
+          targetKoruShares: preview.totalKoruShares,
+          counterVenue: cfg.counterVenue,
+          l084Exempt: preview.l084Exempt,
+          stopRequested: false,
+          orders: [],
+          createdAt: t,
+          updatedAt: t,
+        };
         const positions = lockedRecs.map(rec => {
           const pos = store.getAccountPosition(rec.venue, rec.uid)
             ?? defaultAccountPositionRecord(rec.venue, rec.uid, rec.accountId, rec.kind, t);
@@ -3491,7 +3522,8 @@ export function createBitgetKoruEngine(options: BitgetKoruEngineOptions): Bitget
           lockHandle.release();
           await releaseReservedQuotas();
           if (!stopped && !memoryLedgerBlocked) {
-            await Promise.all(targetRecs.map(r => refreshAccountRemote(r, stopController.signal, 'display').catch(() => undefined)));
+            // 只减核查未读取增仓设置。包括一同持锁的对手户在内，收尾重新建立可预览的快照。
+            await Promise.all(lockedRecs.map(r => refreshAccountRemote(r, stopController.signal, 'display').catch(() => undefined)));
           }
         }
       };
@@ -3621,28 +3653,27 @@ export function createBitgetKoruEngine(options: BitgetKoruEngineOptions): Bitget
       }
 
       const lockHandle = await accounts.acquireUidLocks([...targetKeyMap.values()]);
-      markDispatched();
-      const t = now();
-      const job: BitgetKoruJob = {
-        id: `bgj-rec-${randomUUID().slice(0, 8)}`,
-        requestId,
-        action: 'reconcile',
-        status: 'running',
-        message: null,
-        targetKoruUsd: null,
-        targetKoruShares: null,
-        counterVenue: store.getConfig().counterVenue,
-        l084Exempt: true,
-        stopRequested: false,
-        orders: [],
-        createdAt: t,
-        updatedAt: t,
-      };
-      store.upsertJob(job);
-      activeJobId = job.id;
-      for (const k of targetKeyMap.keys()) activeJobUids.add(k);
-
       try {
+        markDispatched();
+        const t = now();
+        const job: BitgetKoruJob = {
+          id: `bgj-rec-${randomUUID().slice(0, 8)}`,
+          requestId,
+          action: 'reconcile',
+          status: 'running',
+          message: null,
+          targetKoruUsd: null,
+          targetKoruShares: null,
+          counterVenue: store.getConfig().counterVenue,
+          l084Exempt: true,
+          stopRequested: false,
+          orders: [],
+          createdAt: t,
+          updatedAt: t,
+        };
+        store.upsertJob(job);
+        activeJobId = job.id;
+        for (const k of targetKeyMap.keys()) activeJobUids.add(k);
         let stillPending = 0;
         const messages: string[] = [];
         for (const queued of unresolved) {
@@ -3769,7 +3800,6 @@ export function createBitgetKoruEngine(options: BitgetKoruEngineOptions): Bitget
         }
       }
 
-      const lockHandle = await accounts.acquireUidLocks(targets.map(r => ({ venue: r.venue, uid: r.uid })));
       const t = now();
       const job: BitgetKoruJob = {
         id: `bgj-ho-${randomUUID().slice(0, 8)}`,
@@ -3786,10 +3816,10 @@ export function createBitgetKoruEngine(options: BitgetKoruEngineOptions): Bitget
         createdAt: t,
         updatedAt: t,
       };
-      activeJobId = job.id;
-      for (const rec of targets) activeJobUids.add(cacheKey(rec.venue, rec.uid));
-
+      const lockHandle = await accounts.acquireUidLocks(targets.map(r => ({ venue: r.venue, uid: r.uid })));
       try {
+        activeJobId = job.id;
+        for (const rec of targets) activeJobUids.add(cacheKey(rec.venue, rec.uid));
         const signal = context?.signal ?? stopController.signal;
         const updates: BitgetKoruAccountPositionRecord[] = [];
         for (const rec of targets) {

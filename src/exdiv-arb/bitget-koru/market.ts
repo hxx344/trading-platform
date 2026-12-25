@@ -200,24 +200,21 @@ export function normalizeUtaTiers(rawRows: unknown[]): LeverageTier[] {
   return tiers;
 }
 
-function normalizeBitgetTiers(rawRows: unknown[]): LeverageTier[] {
+export function normalizeBitgetTiers(rawRows: unknown[], symbol: BitgetKoruSymbol): LeverageTier[] {
   const tiers: LeverageTier[] = [];
   for (const item of rawRows) {
-    if (!isRecord(item)) continue;
+    if (!isRecord(item) || (item.symbol !== undefined && item.symbol !== symbol)) return [];
     const endSz = optionalNum(item.endUnit ?? item.maxPosition ?? item.maxHoldAmount);
     const maxLever = optionalNum(item.leverage ?? item.maxLever);
     const mmr = optionalNum(item.keepMarginRate ?? item.mmr);
-    const imr = optionalNum(item.imr) ?? (maxLever && maxLever > 0 ? 1 / maxLever : null);
-    if (maxLever === null || maxLever <= 0 || mmr === null || mmr <= 0 || imr === null) continue;
-    tiers.push({
-      maxNotionalUsd: endSz !== null && endSz > 0 ? endSz : null,
-      maxShares: null,
-      maxLeverage: maxLever,
-      imr,
-      mmr,
-    });
+    const previous = tiers.at(-1)?.maxNotionalUsd ?? 0;
+    if (endSz === null || endSz <= previous || maxLever === null || maxLever <= 0 || mmr === null || mmr <= 0
+      || (item.level !== undefined && optionalNum(item.level) !== tiers.length + 1)
+      || (item.startUnit !== undefined && optionalNum(item.startUnit) !== previous)) return [];
+    tiers.push({ maxNotionalUsd: endSz, maxShares: null, maxLeverage: maxLever,
+      imr: Math.max(optionalNum(item.imr) ?? 0, 1 / maxLever), mmr });
   }
-  return tiers.sort((a, b) => (a.maxNotionalUsd ?? Infinity) - (b.maxNotionalUsd ?? Infinity));
+  return tiers;
 }
 
 export function createBitgetKoruMarket(options: BitgetKoruMarketOptions = {}): BitgetKoruMarketReader {
@@ -317,7 +314,7 @@ export function createBitgetKoruMarket(options: BitgetKoruMarketOptions = {}): B
       if (tierRes) {
         const tierBody = isRecord(tierRes.data) ? tierRes.data : null;
         if (tierRes.status === 200 && tierBody?.code === '00000' && Array.isArray(tierBody.data)) {
-          const parsed = uta ? normalizeUtaTiers(tierBody.data) : normalizeBitgetTiers(tierBody.data);
+          const parsed = uta ? normalizeUtaTiers(tierBody.data) : normalizeBitgetTiers(tierBody.data, symbol);
           if (parsed.length > 0) {
             if (uta) leg.utaTiers = true;
             leg.tiers = parsed;

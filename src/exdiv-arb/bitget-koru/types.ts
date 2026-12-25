@@ -133,6 +133,9 @@ export class BitgetKoruError extends Error {
   }
 }
 
+/** 仅随当前账户快照使用。未返回的合约不可增仓。 */
+export type ClassicLimits = Partial<Record<BitgetKoruSymbol, { leverage: number; maxUsd?: number }>>;
+
 export interface LeverageTier {
   /** 名义价值上限（USDT）；若为 share-based 档位则表示折算前的上限占位或 null（无限）。 */
   maxNotionalUsd: number | null;

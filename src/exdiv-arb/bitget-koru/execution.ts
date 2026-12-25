@@ -1,7 +1,7 @@
 // 执行计划只接收已确认的总量。分批按累计进度取整，尾批吸收步长误差。
 import { add, cmp, fromUnits, isMultiple, isZero, min, mul, sub, units } from '../../decimal.ts';
-import { executionRule, hasMarketRule, commonCoarserStep, computeTieredMargin, decMax, divFloorToStep, findLegQuote, minimumPrice, numberToDecimal, openingTiers, positionRestriction, referencePriceOfLeg, utaTierIssue, validateOrderAgainstSpec, withinSlippage } from './pricing.ts';
-import { ALL_SYMBOLS, KORU_SYMBOL, type BitgetKoruLegQuote, type BitgetKoruMarketView, type BitgetKoruPreviewLeg, type BitgetKoruSymbol, type BitgetKoruVenue } from './types.ts';
+import { executionRule, hasMarketRule, commonCoarserStep, computeTieredMargin, decMax, divFloorToStep, findLegQuote, minimumPrice, numberToDecimal, openingTiers, positionRestriction, referencePriceOfLeg, accountTierIssue, validateOrderAgainstSpec, withinSlippage } from './pricing.ts';
+import { ALL_SYMBOLS, KORU_SYMBOL, type BitgetKoruLegQuote, type BitgetKoruMarketView, type BitgetKoruPreviewLeg, type BitgetKoruSymbol, type BitgetKoruVenue, type ClassicLimits } from './types.ts';
 
 type Leg = BitgetKoruPreviewLeg;
 type Market = Pick<BitgetKoruMarketView, 'legs'>;
@@ -157,7 +157,7 @@ export function checkSendQuote(leg: Leg, qty: string, price: string, q: BitgetKo
 }
 
 // 每一户单独计算全档 IM/MM 变化，不能借用池中其他账户的可用额。
-export function marginDelta(market: Market, venue: BitgetKoruVenue, existing: Record<BitgetKoruSymbol, string>, legs: readonly Leg[], utaLeverage?: Record<string, number>) {
+export function marginDelta(market: Market, venue: BitgetKoruVenue, existing: Record<BitgetKoruSymbol, string>, legs: readonly Leg[], utaLeverage?: Record<string, number>, classicLimits?: ClassicLimits) {
   let im = 0;
   let mm = 0;
   const notional: Partial<Record<BitgetKoruSymbol, number>> = {};
@@ -168,13 +168,14 @@ export function marginDelta(market: Market, venue: BitgetKoruVenue, existing: Re
     if (!qty && !additions.length) continue;
     const px = referencePriceOfLeg(findLegQuote(market, venue, sym));
     if (px === null) throw new Error(`${venue}:${sym} 缺少风险参考价`);
-    const rules = openingTiers(market, venue, sym, additions.length ? utaLeverage : undefined);
+    const rules = openingTiers(market, venue, sym, additions.length ? utaLeverage : undefined, additions.length ? classicLimits : undefined);
+    if (!rules && classicLimits) throw new Error(`${venue} ${sym} 经典账户全仓杠杆或分档未核实，禁止增仓`);
     if (!rules) throw new Error(`Bitget ${sym} 统一账户杠杆或分档未核实，禁止增仓`);
     const { tiers } = rules;
     const before = computeTieredMargin(qty * px, qty, tiers);
     const projectedQty = qty + additions.reduce((n, l) => n + Number(l.shares), 0);
     const projected = qty * px + additions.reduce((n, l) => n + Number(l.shares) * Math.max(px, Number(budgetOf(l))), 0);
-    if (projected > rules.maxUsd) throw new Error(utaTierIssue(sym, rules.maxUsd));
+    if (projected > rules.maxUsd) throw new Error(accountTierIssue(sym, rules.maxUsd, classicLimits ? venue : undefined));
     const after = computeTieredMargin(projected, projectedQty, tiers);
     im += Math.max(0, after.imUsd - before.imUsd);
     mm += Math.max(0, after.mmUsd - before.mmUsd);

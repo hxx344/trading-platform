@@ -1,5 +1,29 @@
 # Asset 模块：实施方案 v1.0
 
+## HyperEVM HyperLend E-Mode 健康度与 Spot USDC 热备盾双层告警（2026-12-25，R3 先行对齐，回滚版本 v0.385.0）
+
+针对跨链循环基差与期现对冲策略对「HyperEVM（`chainId = 999`）`HyperLend` 同币负债内生对冲净敞口核算」及「Ethereum/Arbitrum `Aave v3` 健康度联动 HyperCore `Spot USDC` 热备盾秒级补保提醒」的监控需求，在改代码前按 R3 规范明确以下变更契约：
+
+- **用户可见行为**：
+  1. **HyperEVM（`chainId = 999`）`HyperLend` E-Mode 只读采集与内生 Delta 核算**：
+     - 服务端通过有界超时 JSON-RPC / Multicall3 批量只读 `eth_call`（支持自定义 RPC 与注入 `FetchLike`），读取资产/观察 EVM 地址在 HyperEVM 上的 `HyperLend` 账户概览（总抵押、总债务、可用借款、清算阈值、LTV、`healthFactor`）及 `kHYPE` / `wstHYPE` / `WHYPE` 抵押与负债明细。
+     - 自动识别 **E-Mode 同币种负债内生对冲**：按 `(kHYPE/wstHYPE 折合 HYPE 多头 - WHYPE 同币负债)` 计算真实净链上 HYPE Delta 敞口，避免将已被同币负债内生抵消的循环仓误判为裸多敞口。
+  2. **跨链 `Aave v3` `HF` + HyperCore `Spot USDC` 热备盾 + HL 空腿距强平缓冲双层告警**：
+     - 采集 Ethereum（`chainId = 1`）与 Arbitrum（`chainId = 42161`）`Aave v3` Pool `getUserAccountData` 只读 `HF`，结合同 `0x` 账号在 HyperCore 的 `spotClearinghouseState`（可用 `Spot USDC` 热备盾余额）与 `clearinghouseState`（永续空腿名义额、保证金及距 `liquidationPx` 百分比缓冲），在 `#/asset` 展示跨链借贷健康度、热备盾水位条与操作建议，并触发带迟滞恢复的双层飞书告警卡片：
+       - **第一层（L1 内部秒级补保层）**：当 HL 永续空腿距 `liquidationPx` 缓冲 `< 10%`（预警线 `< 12%`、恢复线 `>= 15%`）且同账号 HyperCore `Spot USDC` 有可用热备金时，立即推送高优飞书卡片与面板提示，给出精确到美元的 L1 内部 `Spot -> Perp`（`usdClassTransfer`）秒级补保建议金额（零跨链延迟）；
+       - **第二层（跨链热备水位与借贷 HF 调平层）**：当 `Spot USDC` 热备水位跌破空头名义额 `5%`（恢复线 `>= 7%`），或 `Aave v3 / HyperLend HF < 1.18`（危险低水位，恢复线 `>= 1.25`）/ `HF > 1.55` 且合约侧缺热备金时，推送跨链借还与意图跨链桥（Relay / Across / CCTP）调平建议。
+- **影响面与待改文件清单**：
+  - 后端：`src/asset/**`（含新建 `src/asset/sources/hyperevm-hyperlend.ts`、`src/asset/sources/aave-health.ts`、`src/asset/spot-shield-guardian.ts` 及现有 `store`、`views`、`http` 只读接线）。
+  - 前端：`web/src/asset/**`（严格遵守 [frontend.md](frontend.md) 无内联样式 CSP 与浏览器零外部 RPC 直连）。
+  - 测试与登记：`test/asset-hyperlend-spot-shield.test.ts`、`scripts/test.ts`。
+- **失败路径与有界恢复（L049/L089/L207/L209/L218/L219/L220/L228）及回滚版本**：
+  - **断源与零风险严格区分（L219/L228）**：RPC 超时、限流或节点异常一律在有界时限内中止并显式标记 `stale` / `error`，与「零持仓/零风险」物理隔离，绝不静默当成安全值放行，也不会在断源期间误清除已触发的风险告警。
+  - **迟滞防抖、鉴权与 CSP 边界（L049/L089/L207/L209/L218）**：双层告警触发与解除均要求跨过恢复迟滞线且具备新的有效快照证据（L228），不以轮询间隔冒充数据时效（L049），账本换代或重新同步使在途旧响应失效（L089）；全部链上读取均由服务端执行，前端零外部节点直连（L218）；新增只读 HTTP 接口强制经过与 `src/asset/http.ts` 一致的登录会话鉴权，连接断开或凭据吊销即时生效（L207、L209），日志与响应不回显任何凭据或私有 RPC 密钥。
+  - **回滚版本**：**`v0.385.0`**（`19a45cbc`）。不破坏 `asset.sqlite` 既有表结构与账本记录，切回 `v0.385.0` 即可无损恢复原资产账本视图。
+- **范围外事项**：
+  - 本次仅落地只读健康度监控、飞书告警与精确调平金额建议，不接触任何私钥，不自动签名发送 L1 `usdClassTransfer`、链上借还或跨链桥提币划转；
+  - 服务器生产部署由用户自行更新。
+
 ## 跨窗口重导入与每日变化（2026-12-16，R3，回滚 v0.287.0）
 
 - 行为与范围：编辑、出金、资金流、连接管理和原表导入操作绑定所见账本。另一窗口或独立进程替换账本后，即使毫秒时间、项目编号与期次编号相同，也拒绝旧草稿；切代卸载表单与历史明细。历史列表与明细核对同一代（#210），冲突时主动重读，不循环重试。每日变化按全账本一次去重和配对后分配到快照区间；历史列表复用数字格式并跳过无关外壳刷新。

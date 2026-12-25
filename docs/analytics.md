@@ -1,5 +1,32 @@
 # 策略级归因分析、组合绩效与统一执行质量（`#/analytics`，R3，回滚版本 `v0.334.2`）
 
+## 外部套利期现净利校准、全子号树合并、马丁挂单标注与 Variational 结算池自动发现（2026-12-25，R3 先行对齐，回滚版本 v0.385.0）
+
+针对外部观察钱包归因在链上实证中暴露的会计幻觉与跨所盲区（Hyperliquid 期现单腿 `perpAllTime` MTM 虚高、80+ 子账户与 Lighter `2^48 - k` 子号分片藏雷、Lighter `staking_pnl` 质押币价波动混入交易收益与公开池 TVL 字段语义差异、`openOrders` 隐藏马丁格尔接刀梯队、以及 Variational 专属 EIP-1167 `SettlementPool` 跨所资金流漏配），在改代码前按 R3 规范明确以下变更契约：
+
+- **用户可见行为**：
+  1. **Hyperliquid 期现合并净利校准、全子账户树合并与 `openOrders` 马丁风险标注**：
+     - 对录入的观察 `0x` 地址自动遍历 `subAccounts` 全树（支持 80+ 子账户）+ 主/子账户 `spotClearinghouseState` + HIP-3（`xyz` / `io` / `para`）持仓。
+     - 并列输出与校准 `portfolio.allTime`（现货 + 永续合并真实净收益）与 `perpAllTime`（单边永续 MTM），自动识别 `Spot-Perp MTM Illusion`（持有 `UBTC`/`UETH`/`HYPE` 等现货多头 + 永续空头对锁时，以期现合并净利作为真实套利收益）。
+     - 扫描主/子账户实时 `openOrders`，计算 `potentialLeverage = (liveGrossPositionUsd + restingOpenOrdersUsd) / equityUsd`，标注马丁格尔挂单风险分级（如 `> 1.25x` 观察提示、`> 3.0x` 高危马丁炸弹警告，展示未成交挂单张数与挂单/净值倍数）。
+  2. **Lighter 全子账户树（`2^48 - k`）合并与 `trade_pnl` / `staking_pnl` 剥离**：
+     - 通过 `/api/v1/account?by=l1_address&active_only=false` 展开主号与全部 `2^48 - k` 子账户，合并全子账户树净值、持仓与盈亏，杜绝“主号刷连胜、子号藏亏损”。
+     - 将 `/api/v1/pnl` 中的纯交易盈亏 `trade_pnl` 与 LIT 质押市值波动 `staking_pnl` 独立拆列展示；对公开池（`account_type = 2` 或 `3`）按 `(trade_pnl + trade_spot_pnl) - (inflow - outflow)` 还原累计净利而非误把日末 TVL 当作利润；硬编码剔除零地址 `0x0000000000000000000000000000000000000000` 防止系统池（如 LLP）与销毁流水污染。
+  3. **Variational（`Omni`）EIP-1167 `SettlementPool` 自动发现与跨所资金流闭环**：
+     - 在 Arbitrum 同步链路检索 `Settlement Pool Factory`（`0x0F820B9afC270d658a9fD7D16B1Bdc45b70f074C`）的 `PoolCreated` 事件日志，按观察交易员 `0x` 地址解码并严格校验非零 20 字节专属 EIP-1167 最小代理 `SettlementPool` 地址，自动关联其与 `Core OLP Vault`（`0x74bbbb0e7f0bad6938509dd4b556a39a4db1f2cd`）的 USDC 充值、提现与结算净额，在 `#/analytics`「外部与链上套利专项拆解」面板同步展示。
+- **影响面与待改文件清单**：
+  - 后端：`src/service/analytics/external-arb/**`。
+  - 前端：`web/src/analytics/**`（遵守 [frontend.md](frontend.md) 无内联样式 CSP、零外部浏览器直连）。
+  - 测试与登记：`test/analytics-external-arb-calibration.test.ts`、`scripts/test.ts`。
+  - 边界：所有 `GET /api/analytics/*` 报表读取继续保持 100% 纯本地读取隔离库 `analytics-external-arb.sqlite`（0 阻塞外网请求），严守四进程隔离与登录会话专属鉴权，不修改任何交易主库表结构。
+- **失败路径与有界恢复（L093/L206/L209/L218/L220/L235）及回滚版本**：
+  - **全子树与日志分页完整性守卫（L093/L235）**：Hyperliquid 80+ 子账户读取、Lighter 全子号遍历及 Arbitrum `PoolCreated` / USDC 日志区块窗口扫描均设明确请求预算、页数上限与单请求超时；任一子账户接口失败、限流或分页截断时严格标记 `partial` / `incomplete` 并透出缺口告警，**绝不把残缺子树或半截日志静默当作完整合并净值**。
+  - **单飞、停服中止、撤权清理与 CSP（L206/L209/L218）**：复用同步单飞锁、数据源分级退避、停服 `anySignal` 立即中止（L206）及只读来源撤权清理（L209）；浏览器端零外部 RPC/API 直连（L218），导出保持 CSV 公式注入中和与地址脱敏。
+  - **回滚版本**：**`v0.385.0`**（`19a45cbc`）。交易主库零变更，隔离库新增缓存/字段对旧版无破坏，切回 `v0.385.0` 即可无损恢复原外部套利归因口径。
+- **范围外事项**：
+  - 纯只读观察归因与风险标注，不接触任何私钥、不执行下单或链上写操作、不自动划转链外资金；
+  - 服务器生产部署由用户自行更新。
+
 ## 策略账本与资金效率（2026-12-25，R3）
 
 近 7、30、90 天从当前北京时间零点往前推对应天数，截止于报表生成时间，资产净值另列有快照的实际日期。外部套利的 180、365 天仍为滚动窗口。DEX 短线 IPC 在只读请求中传递同一截止时间，盈利保留 90 天、执行遥测保留 14 天，实际覆盖不全会标记。单次查看不增加交易所请求。

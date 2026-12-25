@@ -1,0 +1,1672 @@
+// 策略 3（docs/dexspread.md §66.5 M2）实盘 Hyperliquid ALO 挂撤单、泛化私有流（entropy/xyz/hl 主盘）、
+// 动态 BBO 深度限幅微切片、每小时 :58:30–:01:30 UTC 整点防毒护盾、[00m..04m] 顺资费禁主动 Taker 平仓（L084 豁免）
+// 与双腿 ADL 被动减仓对侧三档保护限价 reduceOnly IOC 同步减仓完整单测及 R3 失败路径测试。
+import assert from 'node:assert/strict';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { describe, test } from 'node:test';
+import {
+  computeArbCarryBpsPerHour,
+  evaluateArbPostSettlementTakerClose,
+  isPostSettlementUnwindWindow,
+} from '../src/varlighter/arb-adaptive.ts';
+import {
+  EntropyExecStream,
+  createHyperliquidAloTrader,
+  type HyperliquidAloTrader,
+} from '../src/varlighter/entropy-exec.ts';
+import type { DepthSnapshot, LiveStream, SocketLike } from '../src/varlighter/feeds.ts';
+import {
+  HL_ADL_MAX_ATTEMPTS,
+  HL_FILL_PAGE_LIMIT,
+  HyperliquidPrivateStream,
+  classifyHlOpenOrdersForSettledLag,
+  classifyHyperliquidAdlFill,
+  fetchHyperliquidClearinghousePositions,
+  fetchHyperliquidOpenOrders,
+  fetchHyperliquidUserFillsWindow,
+  parseHlOrderUpdateItem,
+  parseHlUserFillItem,
+  planCounterpartyAdlReduceIoc,
+  scrubHlPrivate,
+  selectHlAdlTier,
+  type HlOpenOrderEntry,
+  type HlUserFillEvent,
+  type HlUserFillsWindowResult,
+  type SettledOwnHlOrder,
+} from '../src/varlighter/hl-private.ts';
+import {
+  evaluatePostSettlementUnwindGuard,
+  planL2BandArb,
+} from '../src/varlighter/l2-arb.ts';
+import {
+  createMakerEngine,
+  type HlMainMarketInput,
+  type MakerLiveExecutionDeps,
+  type MakerLiveHedgeTrader,
+} from '../src/varlighter/maker-engine.ts';
+import {
+  computeBboMicroClipUsd,
+  computeBookTopDepthUsd,
+  evaluateMakerPostSettlementTakerFreeze,
+  evaluateMakerSignal,
+  evaluateSettlementClockShield,
+} from '../src/varlighter/maker-signal.ts';
+import {
+  DEFAULT_MAKER_CONFIG,
+  DEFAULT_MAKER_PAIR,
+  MAKER_LIVE_STATE_KEY,
+  makerSlowCoinOf,
+  parseHyperliquidCoin,
+  parseMakerConfig,
+  parseMakerPairKey,
+  type CanonicalMakerSlowVenue,
+  type MakerHedgeVenue,
+  type MakerOrderRecord,
+} from '../src/varlighter/maker-types.ts';
+import type { LiveVenue, MarketSpec } from '../src/varlighter/model.ts';
+import {
+  cloidOf,
+  type AloPlaceOutcome,
+  type CancelOutcome,
+  type OrderOutcome,
+  type OrderStatusInspect,
+  type ResolveOutcome,
+  type VenueOrder,
+} from '../src/varlighter/orders.ts';
+import { openVarLighterStore } from '../src/varlighter/store.ts';
+import {
+  MAKER_LIMIT_RANGES as FORM_LIMIT_RANGES,
+  makerConfigToForm,
+  parseMakerConfigForm,
+} from '../web/src/varlighter/varlighter-maker-form.ts';
+
+// 仅测试用途的确定性虚拟私钥与地址（非真实链上账户）
+const TEST_PRIVATE_KEY = `0x${'11'.repeat(32)}`;
+const TEST_USER_ADDRESS = '0x1234567890abcdef1234567890abcdef12345678';
+
+function makeSpec(
+  venue: MarketSpec['venue'],
+  id: number,
+  symbol: string,
+  overrides?: Partial<MarketSpec>,
+): MarketSpec {
+  return {
+    venue,
+    id,
+    symbol,
+    name: symbol,
+    coin: venue === 'entropy' ? `io:${symbol}` : venue === 'xyz' ? `xyz:${symbol}` : symbol,
+    mark: 100,
+    index: 100,
+    sizeDecimals: 2,
+    priceDecimals: 2,
+    minBase: 0.1,
+    minQuote: 10,
+    takerFeeBps: venue === 'lighter' || venue === 'rh' ? 0 : 0.9,
+    growthMode: venue === 'entropy' || venue === 'xyz' ? 'enabled' : undefined,
+    fundingHourly: 0,
+    ...overrides,
+  };
+}
+
+function makeHlMainSpec(id: number, symbol: string, overrides?: Partial<HlMainMarketInput>): HlMainMarketInput {
+  return {
+    venue: 'hl',
+    id,
+    symbol,
+    name: symbol,
+    coin: symbol,
+    mark: 100,
+    index: 100,
+    sizeDecimals: 3,
+    priceDecimals: 1,
+    minBase: 0.01,
+    minQuote: 10,
+    takerFeeBps: 4.5,
+    fundingHourly: 0,
+    ...overrides,
+  };
+}
+
+function makeBook(
+  bid: number,
+  ask: number,
+  at: number,
+  topSz = 20,
+  deepSz = 60,
+): DepthSnapshot & { bids: [number, number][]; asks: [number, number][] } {
+  const tick = bid >= 1_000 ? 1 : 0.05;
+  return {
+    bid,
+    ask,
+    bid1k: bid,
+    ask1k: ask,
+    bid100k: bid,
+    ask100k: ask,
+    at,
+    src: at - 20,
+    bids: [
+      [bid, topSz],
+      [Number((bid - tick).toFixed(4)), deepSz],
+      [Number((bid - tick * 2).toFixed(4)), deepSz],
+    ],
+    asks: [
+      [ask, topSz],
+      [Number((ask + tick).toFixed(4)), deepSz],
+      [Number((ask + tick * 2).toFixed(4)), deepSz],
+    ],
+  };
+}
+
+class FakeSocket implements SocketLike {
+  readyState = 0;
+  sent: string[] = [];
+  onopen: (() => void) | null = null;
+  onmessage: ((event: { data: unknown }) => void) | null = null;
+  onclose: (() => void) | null = null;
+  onerror: ((event: unknown) => void) | null = null;
+
+  open(): void {
+    this.readyState = 1;
+    this.onopen?.();
+  }
+
+  send(data: string): void {
+    this.sent.push(data);
+  }
+
+  pushJson(payload: unknown): void {
+    this.onmessage?.({ data: JSON.stringify(payload) });
+  }
+
+  close(): void {
+    this.readyState = 3;
+    this.onclose?.();
+  }
+}
+
+function createFakeStream(books: Map<number, DepthSnapshot>, clock: () => number): LiveStream {
+  return {
+    venue: 'entropy',
+    start() {},
+    close() {},
+    top(marketId: number) {
+      const b = books.get(marketId);
+      return b ? { bid: b.bid, ask: b.ask, mid: (b.bid + b.ask) / 2, at: b.at } : null;
+    },
+    topAt(marketId: number) {
+      const b = books.get(marketId);
+      return b ? { bid: b.bid, ask: b.ask, mid: (b.bid + b.ask) / 2, at: b.at } : null;
+    },
+    depth(marketId: number): DepthSnapshot | null {
+      return books.get(marketId) ?? null;
+    },
+    subscribeDepth() {},
+    segmentAliveAt(nowMs: number) {
+      return nowMs;
+    },
+    status(markets = books.size) {
+      return {
+        venue: 'entropy',
+        connected: true,
+        connectedAt: clock(),
+        lastMessageAt: clock(),
+        reconnects: 0,
+        markets,
+        quoted: books.size,
+        bytes: 0,
+        bytesSince: clock(),
+        lastError: null,
+      };
+    },
+  } as unknown as LiveStream;
+}
+
+interface LiveRigOptions {
+  initialClock?: number;
+  slowTraders?: Partial<Record<CanonicalMakerSlowVenue, HyperliquidAloTrader | null>>;
+  hedgeTraders?: Partial<Record<MakerHedgeVenue, MakerLiveHedgeTrader | null>>;
+  accountIdOf?: (venue: CanonicalMakerSlowVenue | MakerHedgeVenue) => string | null;
+  externalBlocker?: MakerLiveExecutionDeps['externalBlocker'];
+  fetchSlowFillsWindow?: MakerLiveExecutionDeps['fetchSlowFillsWindow'];
+  readSlowPosition?: MakerLiveExecutionDeps['readSlowPosition'];
+  readHedgePosition?: MakerLiveExecutionDeps['readHedgePosition'];
+  absentClearExpiryMs?: number;
+}
+
+function createLiveTestRig(opts?: LiveRigOptions) {
+  const dir = mkdtempSync(join(tmpdir(), 'tp-vl-m2-alo-'));
+  const store = openVarLighterStore(join(dir, 'varlighter.sqlite'));
+  let nowMs = opts?.initialClock ?? Date.UTC(2026, 5, 15, 14, 20, 0);
+
+  const lighterNvda = makeSpec('lighter', 101, 'NVDA', { mark: 200 });
+  const lighterBtc = makeSpec('lighter', 102, 'BTC', { mark: 60_000, sizeDecimals: 3, priceDecimals: 1, minBase: 0.01 });
+  const rhNvda = makeSpec('rh', 201, 'NVDA', { mark: 200 });
+  const entropyNvda = makeSpec('entropy', 1, 'NVDA', { mark: 200, takerFeeBps: 0.9, growthMode: 'enabled' });
+  const xyzNvda = makeSpec('xyz', 2, 'NVDA', { mark: 200, takerFeeBps: 0.9, growthMode: 'enabled' });
+  const hlMainBtc = makeHlMainSpec(0, 'BTC', { mark: 60_000 });
+
+  const books = {
+    lighter: new Map<number, DepthSnapshot>([
+      [101, makeBook(200.20, 200.30, nowMs)],
+      [102, makeBook(60_020, 60_030, nowMs, 2, 5)],
+    ]),
+    rh: new Map<number, DepthSnapshot>([[201, makeBook(200.20, 200.30, nowMs)]]),
+    entropy: new Map<number, DepthSnapshot>([[1, makeBook(199.90, 200.00, nowMs)]]),
+    xyz: new Map<number, DepthSnapshot>([[2, makeBook(199.90, 200.00, nowMs)]]),
+    hl: new Map<number, DepthSnapshot>([[0, makeBook(59_980, 60_000, nowMs, 2, 5)]]),
+  };
+
+  const streams = {
+    lighter: createFakeStream(books.lighter, () => nowMs),
+    rh: createFakeStream(books.rh, () => nowMs),
+    entropy: createFakeStream(books.entropy, () => nowMs),
+    xyz: createFakeStream(books.xyz, () => nowMs),
+    hl: createFakeStream(books.hl, () => nowMs),
+  };
+
+  const binanceQuotes = new Map<string, { bid: number; ask: number; bidQty: number; askQty: number; at: number; src: number }>([
+    ['NVDAUSDT', { bid: 200.15, ask: 200.25, bidQty: 40, askQty: 10, at: nowMs, src: nowMs - 5 }],
+    ['BTCUSDT', { bid: 60_015, ask: 60_025, bidQty: 5, askQty: 1, at: nowMs, src: nowMs - 5 }],
+  ]);
+
+  const placedAloCalls: Array<{ venue: CanonicalMakerSlowVenue; order: VenueOrder; cloid: string }> = [];
+  const cancelCalls: Array<{ venue: CanonicalMakerSlowVenue; clientId: number; cloid: string }> = [];
+  const slowIocCalls: Array<{ venue: CanonicalMakerSlowVenue; order: VenueOrder }> = [];
+  const hedgeIocCalls: Array<{ venue: MakerHedgeVenue; order: VenueOrder }> = [];
+
+  let nextOid = 50_000;
+  const defaultPlaceAloHandler = async (venue: CanonicalMakerSlowVenue, order: VenueOrder): Promise<AloPlaceOutcome> => {
+    placedAloCalls.push({ venue, order, cloid: cloidOf(order.clientId) });
+    return { kind: 'resting', oid: ++nextOid, note: '已挂入簿', sendAt: nowMs, ackAt: nowMs };
+  };
+  let placeAloImpl: (venue: CanonicalMakerSlowVenue, order: VenueOrder) => Promise<AloPlaceOutcome> = defaultPlaceAloHandler;
+  let cancelImpl: (venue: CanonicalMakerSlowVenue, order: Pick<VenueOrder, 'market' | 'clientId'>) => Promise<CancelOutcome> = async (venue, order) => {
+    cancelCalls.push({ venue, clientId: order.clientId, cloid: cloidOf(order.clientId) });
+    return { kind: 'canceled', note: '已撤单', sendAt: nowMs, ackAt: nowMs };
+  };
+  let queryStatusImpl: (venue: CanonicalMakerSlowVenue, order: VenueOrder) => Promise<OrderStatusInspect> = async () => ({
+    kind: 'order',
+    status: 'canceled',
+    working: false,
+    terminalCanceled: true,
+    filledQty: 0,
+    origQty: 1,
+    oid: nextOid,
+    placeChainAt: nowMs,
+    statusChainAt: nowMs,
+    note: '已撤单',
+  });
+  let slowIocImpl: (venue: CanonicalMakerSlowVenue, order: VenueOrder) => Promise<OrderOutcome> = async (venue, order) => {
+    slowIocCalls.push({ venue, order });
+    return { kind: 'done', filledQty: order.qty, avgPrice: order.limit, note: '慢腿 IOC 成交', confirmAt: nowMs, confirmSource: 'sync' };
+  };
+  let hedgePlaceImpl: (venue: MakerHedgeVenue, order: VenueOrder) => Promise<OrderOutcome> = async (venue, order) => {
+    hedgeIocCalls.push({ venue, order });
+    const book = venue === 'lighter' ? books.lighter.get(order.market.id) : books.rh.get(order.market.id);
+    const px = book ? (order.side === 'buy' ? book.ask : book.bid) : order.limit;
+    return { kind: 'done', filledQty: order.qty, avgPrice: px, note: 'Lighter 0bps IOC 成交', confirmAt: nowMs, confirmSource: 'sync' };
+  };
+  let hedgeResolveImpl: ((venue: MakerHedgeVenue, order: VenueOrder) => Promise<ResolveOutcome>) | null = null;
+
+  const makeDefaultSlowTrader = (venue: CanonicalMakerSlowVenue): HyperliquidAloTrader => ({
+    placeAlo: (order) => placeAloImpl(venue, order),
+    cancelByCloid: (order) => cancelImpl(venue, order),
+    queryOrderStatus: (order) => queryStatusImpl(venue, order),
+    place: (order) => slowIocImpl(venue, order),
+  });
+
+  const makeDefaultHedgeTrader = (venue: MakerHedgeVenue): MakerLiveHedgeTrader => ({
+    place: (order) => hedgePlaceImpl(venue, order),
+    resolve: (order) => hedgeResolveImpl ? hedgeResolveImpl(venue, order) : Promise.resolve({ kind: 'unknown', reason: '未注入 resolve' }),
+  });
+
+  const slowTraders: Record<CanonicalMakerSlowVenue, HyperliquidAloTrader | null> = {
+    entropy: opts?.slowTraders && 'entropy' in opts.slowTraders ? opts.slowTraders.entropy! : makeDefaultSlowTrader('entropy'),
+    xyz: opts?.slowTraders && 'xyz' in opts.slowTraders ? opts.slowTraders.xyz! : makeDefaultSlowTrader('xyz'),
+    hl: opts?.slowTraders && 'hl' in opts.slowTraders ? opts.slowTraders.hl! : makeDefaultSlowTrader('hl'),
+  };
+  const hedgeTraders: Record<MakerHedgeVenue, MakerLiveHedgeTrader | null> = {
+    lighter: opts?.hedgeTraders && 'lighter' in opts.hedgeTraders ? opts.hedgeTraders.lighter! : makeDefaultHedgeTrader('lighter'),
+    rh: opts?.hedgeTraders && 'rh' in opts.hedgeTraders ? opts.hedgeTraders.rh! : makeDefaultHedgeTrader('rh'),
+  };
+
+  let fetchFillsImpl = opts?.fetchSlowFillsWindow;
+  let readSlowPosImpl = opts?.readSlowPosition;
+  let readHedgePosImpl = opts?.readHedgePosition;
+
+  const buildEngine = () => createMakerEngine({
+    store,
+    now: () => nowMs,
+    monoNow: () => nowMs,
+    log: () => {},
+    getVenueMarkets(venue: LiveVenue): readonly MarketSpec[] {
+      if (venue === 'lighter') return [lighterNvda, lighterBtc];
+      if (venue === 'rh') return [rhNvda];
+      if (venue === 'entropy') return [entropyNvda];
+      if (venue === 'xyz') return [xyzNvda];
+      return [];
+    },
+    getVenueMarket(venue: LiveVenue, symbol: string): MarketSpec | undefined {
+      const list = this.getVenueMarkets(venue);
+      return list.find(m => m.symbol === symbol);
+    },
+    getStream(venue: LiveVenue): LiveStream | null {
+      return streams[venue] ?? null;
+    },
+    isDepthSubscribed: () => true,
+    isDepthSlotFull: () => false,
+    hlMain: {
+      getMarkets: () => [hlMainBtc],
+      getMarket: (sym) => (sym === 'BTC' ? hlMainBtc : undefined),
+      getStream: () => streams.hl,
+      isDepthSubscribed: () => true,
+      isDepthSlotFull: () => false,
+    },
+    live: {
+      getSlowTrader: v => slowTraders[v],
+      getHedgeTrader: v => hedgeTraders[v],
+      accountIdOf: opts?.accountIdOf,
+      externalBlocker: opts?.externalBlocker,
+      fetchSlowFillsWindow: req => (fetchFillsImpl ? fetchFillsImpl(req) : Promise.resolve({ fills: [], complete: true, truncated: false, pages: 1, error: null })),
+      readSlowPosition: (v, s, sig) => (readSlowPosImpl ? readSlowPosImpl(v, s, sig) : Promise.resolve({ qty: 0, at: nowMs })),
+      readHedgePosition: (v, s, sig) => (readHedgePosImpl ? readHedgePosImpl(v, s, sig) : Promise.resolve({ qty: 0, at: nowMs })),
+      privateStreamsConnected: () => 1,
+      absentClearExpiryMs: opts?.absentClearExpiryMs ?? 5_000,
+    },
+    streamsRunning: () => true,
+    pairsSnapshot: () => [],
+    feeSnapshot: () => ({
+      at: nowMs,
+      accountHash: 'test-hash',
+      userCrossRate: 0.00045,
+      userAddRate: 0,
+      referralDiscount: 0,
+      stakingDiscount: 0,
+      hypePriceUsd: 25,
+      assumedFeeBps: 0.9,
+    }),
+    fallbackEntropyFeeBps: m => m.takerFeeBps,
+    hedgeVenueFeeBps: () => 0,
+    binanceFeed: {
+      top: (sym) => binanceQuotes.get(sym) ?? null,
+      isSubscribed: () => true,
+      matchMakerSymbol: (sym) => {
+        if (sym === 'NVDA') return { symbol: 'NVDAUSDT', baseAsset: 'NVDA', quoteAsset: 'USDT', contractType: 'TRADIFI_PERPETUAL', underlyingType: 'EQUITY' };
+        if (sym === 'BTC') return { symbol: 'BTCUSDT', baseAsset: 'BTC', quoteAsset: 'USDT', contractType: 'PERPETUAL', underlyingType: 'COIN' };
+        return null;
+      },
+      streamAliveAt: t => t,
+      status: () => ({
+        catalogAt: nowMs,
+        catalogOkAt: nowMs,
+        catalogError: null,
+        connected: true,
+        lastMessageAt: nowMs,
+        reconnects: 0,
+        lastError: null,
+        targetCount: 2,
+        subscribedCount: 2,
+      }) as unknown as ReturnType<Parameters<typeof createMakerEngine>[0]['binanceFeed']['status']>,
+    },
+    onConfigOrStateChanged: () => {},
+  });
+
+  const engine = buildEngine();
+  engine.rebuildCandidates();
+
+  const advanceClock = (deltaMs: number) => {
+    nowMs += deltaMs;
+    for (const map of Object.values(books)) {
+      for (const [id, b] of map) {
+        map.set(id, { ...b, at: nowMs, src: nowMs - 20 });
+      }
+    }
+    for (const [sym, q] of binanceQuotes) {
+      binanceQuotes.set(sym, { ...q, at: nowMs, src: nowMs - 5 });
+    }
+  };
+
+  const cleanup = () => {
+    engine.close();
+    store.close();
+    rmSync(dir, { recursive: true, force: true });
+  };
+
+  return {
+    dir,
+    store,
+    engine,
+    buildEngine,
+    books,
+    specs: { lighterNvda, lighterBtc, rhNvda, entropyNvda, xyzNvda, hlMainBtc },
+    binanceQuotes,
+    placedAloCalls,
+    cancelCalls,
+    slowIocCalls,
+    hedgeIocCalls,
+    now: () => nowMs,
+    setClock: (next: number) => {
+      const diff = next - nowMs;
+      advanceClock(diff);
+    },
+    advanceClock,
+    setPlaceAloImpl: (fn: typeof placeAloImpl) => { placeAloImpl = fn; },
+    setCancelImpl: (fn: typeof cancelImpl) => { cancelImpl = fn; },
+    setQueryStatusImpl: (fn: typeof queryStatusImpl) => { queryStatusImpl = fn; },
+    setSlowIocImpl: (fn: typeof slowIocImpl) => { slowIocImpl = fn; },
+    setHedgePlaceImpl: (fn: typeof hedgePlaceImpl) => { hedgePlaceImpl = fn; },
+    setHedgeResolveImpl: (fn: typeof hedgeResolveImpl) => { hedgeResolveImpl = fn; },
+    setFetchFillsImpl: (fn: typeof fetchFillsImpl) => { fetchFillsImpl = fn; },
+    setReadSlowPosImpl: (fn: typeof readSlowPosImpl) => { readSlowPosImpl = fn; },
+    setReadHedgePosImpl: (fn: typeof readHedgePosImpl) => { readHedgePosImpl = fn; },
+    cleanup,
+  };
+}
+
+describe('§66.5 M2 泛化场所（entropy / xyz / hl 主盘）、ALO 连接器与私有流对账', () => {
+  test('parseMakerPairKey 与 parseHyperliquidCoin 精确隔离 io / xyz / hl 主盘，拒绝现货与其他未授权子盘（D1）', () => {
+    const ent = parseMakerPairKey('lighter:NVDA|entropy:NVDA');
+    assert.deepEqual(ent, {
+      hedgeVenue: 'lighter',
+      hedgeSymbol: 'NVDA',
+      slowVenue: 'entropy',
+      rawSlowVenue: 'entropy',
+      entropySymbol: 'NVDA',
+      slowSymbol: 'NVDA',
+    });
+    const xyz = parseMakerPairKey('rh:TSLA|xyz:TSLA');
+    assert.equal(xyz?.slowVenue, 'xyz');
+    const hlMain = parseMakerPairKey('lighter:BTC|hl-main:BTC');
+    assert.equal(hlMain?.slowVenue, 'hl');
+    assert.equal(hlMain?.rawSlowVenue, 'hl-main');
+    assert.equal(parseMakerPairKey('lighter:BTC|para:BTC'), null);
+
+    assert.deepEqual(parseHyperliquidCoin('io:NVDA'), { slowVenue: 'entropy', dex: 'io', symbol: 'NVDA', coin: 'io:NVDA' });
+    assert.deepEqual(parseHyperliquidCoin('xyz:NVDA'), { slowVenue: 'xyz', dex: 'xyz', symbol: 'NVDA', coin: 'xyz:NVDA' });
+    assert.deepEqual(parseHyperliquidCoin('BTC'), { slowVenue: 'hl', dex: null, symbol: 'BTC', coin: 'BTC' });
+    // D1：严禁把 @ 现货索引、/ 现货交易对或 para:* 混入本策略慢腿
+    assert.equal(parseHyperliquidCoin('@107'), null);
+    assert.equal(parseHyperliquidCoin('PURR/USDC'), null);
+    assert.equal(parseHyperliquidCoin('para:ANTH'), null);
+    assert.equal(makerSlowCoinOf('hl-main', 'BTC', 'hl:BTC'), 'BTC');
+  });
+
+  test('createHyperliquidAloTrader 支持 hl 主盘免 perpDexs 直连 asset=id、xyz/entropy 子盘映射及 L084 撤单豁免 verifyAgent', async () => {
+    const requests: Array<{ url: string; body: Record<string, unknown> }> = [];
+    let verifyCalls = 0;
+    const clientId = 0x4000_0000_0001;
+    const expectedCloid = cloidOf(clientId);
+
+    const fetchImpl = async (url: string | URL | Request, init?: RequestInit): Promise<Response> => {
+      const body = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>;
+      requests.push({ url: String(url), body });
+      if (body.type === 'perpDexs') {
+        return Response.json([null, { name: 'xyz' }, { name: 'io' }]);
+      }
+      if (body.type === 'orderStatus') {
+        return Response.json({
+          status: 'order',
+          order: {
+            status: 'open',
+            statusTimestamp: 1_700_000_000_100,
+            order: {
+              oid: 8899,
+              cloid: expectedCloid,
+              coin: requests.some(r => r.body.type === 'perpDexs') ? 'xyz:NVDA' : 'BTC',
+              side: 'B',
+              origSz: '0.5',
+              sz: '0.5',
+              limitPx: '60000',
+              timestamp: 1_700_000_000_050,
+            },
+          },
+        });
+      }
+      const action = body.action as Record<string, unknown> | undefined;
+      if (action?.type === 'cancelByCloid') {
+        return Response.json({ status: 'ok', response: { type: 'cancel', data: { statuses: ['success'] } } });
+      }
+      return Response.json({ status: 'ok', response: { type: 'order', data: { statuses: [{ resting: { oid: 8899 } }] } } });
+    };
+
+    // 1) HL 主盘（venue = 'hl-main'）：不请求 perpDexs，直接使用 market.id = 0；撤单跳过 verifyAgent（L084）
+    const hlTrader = createHyperliquidAloTrader({
+      key: { address: TEST_USER_ADDRESS, privateKey: TEST_PRIVATE_KEY },
+      venue: 'hl-main',
+      fetchImpl,
+      now: () => 1_700_000_000_000,
+      verifyAgent: async () => {
+        verifyCalls++;
+        return () => {};
+      },
+    });
+    const btcMarket = makeSpec('entropy', 0, 'BTC', { coin: 'BTC', sizeDecimals: 3, priceDecimals: 1 });
+    const order: VenueOrder = { market: btcMarket, side: 'buy', qty: 0.5, limit: 60_000, reduceOnly: false, clientId, verifyIdentity: true };
+    const placedHl = await hlTrader.placeAlo(order, () => new AbortController().signal);
+    assert.equal(placedHl.kind, 'resting');
+    assert.equal(verifyCalls, 1);
+    assert.equal(requests.some(r => r.body.type === 'perpDexs'), false, 'HL 主盘不应请求 perpDexs');
+    const hlOrderAction = (requests[0]!.body.action as { orders: Array<{ a: number; t: { limit: { tif: string } } }> }).orders[0]!;
+    assert.equal(hlOrderAction.a, 0);
+    assert.equal(hlOrderAction.t.limit.tif, 'Alo');
+
+    const inspectedHl = await hlTrader.queryOrderStatus(order, () => new AbortController().signal);
+    assert.equal(inspectedHl.kind, 'order');
+
+    // L084：即使 verifyAgent 在此刻因 /info 故障抛错，cancelByCloid 也必须成功跳过门禁发出撤单！
+    const hlCancelTrader = createHyperliquidAloTrader({
+      key: { address: TEST_USER_ADDRESS, privateKey: TEST_PRIVATE_KEY },
+      venue: 'hl',
+      fetchImpl,
+      now: () => 1_700_000_000_200,
+      verifyAgent: async () => { throw new Error('/info 503 故障'); },
+    });
+    const canceledHl = await hlCancelTrader.cancelByCloid({ market: btcMarket, clientId }, () => new AbortController().signal);
+    assert.equal(canceledHl.kind, 'canceled');
+
+    // 2) XYZ 子盘（venue = 'xyz'）：自动解析 perpDexs 序号 1 -> hip3Asset(1, 7) = 110007
+    const xyzTrader = createHyperliquidAloTrader({
+      key: { address: TEST_USER_ADDRESS, privateKey: TEST_PRIVATE_KEY },
+      venue: 'xyz',
+      fetchImpl,
+      now: () => 1_700_000_000_300,
+      verifyAgent: async () => () => {},
+    });
+    const xyzMarket = makeSpec('xyz', 7, 'NVDA');
+    const placedXyz = await xyzTrader.placeAlo({ ...order, market: xyzMarket }, () => new AbortController().signal);
+    assert.equal(placedXyz.kind, 'resting');
+    const xyzSendReq = requests.at(-1)!;
+    const xyzAsset = (xyzSendReq.body.action as { orders: Array<{ a: number }> }).orders[0]!.a;
+    assert.equal(xyzAsset, 110_007);
+  });
+
+  test('EntropyExecStream 在 socket.send 之后断线一律返回 unknown 严禁回退 HTTP 重发（L039/L212）', async () => {
+    let sock: FakeSocket | null = null;
+    const stream = new EntropyExecStream({
+      connect: () => {
+        sock = new FakeSocket();
+        return sock;
+      },
+      now: () => 1_000,
+    });
+    stream.start();
+    sock!.open();
+    assert.equal(stream.isReady(), true);
+
+    const postPromise = stream.postAction({ action: { type: 'order' } }, new AbortController().signal);
+    assert.equal(sock!.sent.length, 1);
+    sock!.close();
+    const res = await postPromise;
+    assert.equal(res.kind, 'unknown', '已进入 socket.send 的请求断线后必须返回 unknown 绝不可返回 unavailable');
+    stream.close();
+  });
+
+  test('HyperliquidPrivateStream 消费三盘 orderUpdates/userFills、去重 tid、区分快照/实时 ADL 并脱敏地址（L093/L207/L234）', async () => {
+    const sockets: FakeSocket[] = [];
+    const orderEvents: string[] = [];
+    const fillTids: number[] = [];
+    const adlTids: number[] = [];
+    let reconnectCalls = 0;
+    let clock = 1_750_000_000_000;
+
+    const ownCloid = cloidOf(0x4000_0000_0010);
+    const priv = new HyperliquidPrivateStream({
+      user: TEST_USER_ADDRESS,
+      connect: () => {
+        const s = new FakeSocket();
+        sockets.push(s);
+        return s;
+      },
+      now: () => clock,
+      monoNow: () => clock,
+      knownOwnCloids: () => new Set([ownCloid]),
+      onOrderUpdate: ev => orderEvents.push(`${ev.slowVenue}:${ev.symbol}:${ev.status}`),
+      onUserFill: ev => fillTids.push(ev.tid),
+      onAdlFill: ev => adlTids.push(ev.tid),
+      onReconnected: () => { reconnectCalls++; },
+    });
+
+    priv.start();
+    sockets[0]!.open();
+    assert.equal(sockets[0]!.sent.length, 2);
+
+    sockets[0]!.pushJson({ channel: 'subscriptionResponse', data: { subscription: { type: 'orderUpdates' } } });
+    sockets[0]!.pushJson({ channel: 'subscriptionResponse', data: { subscription: { type: 'userFills' } } });
+    assert.equal(priv.isSubscribed(), true);
+    assert.equal(reconnectCalls, 0, '首次订阅不应误触发断线回补回调');
+
+    // 三盘 orderUpdates（io / xyz / hl 主盘）正确分流，@107 现货自动过滤
+    sockets[0]!.pushJson({
+      channel: 'orderUpdates',
+      data: [
+        { status: 'open', statusTimestamp: clock, order: { oid: 1, cloid: ownCloid, coin: 'io:NVDA', side: 'B', limitPx: '200', origSz: '1.5', sz: '1.5' } },
+        { status: 'filled', statusTimestamp: clock, order: { oid: 2, coin: 'xyz:TSLA', side: 'A', limitPx: '300', origSz: '1', sz: '0' } },
+        { status: 'open', statusTimestamp: clock, order: { oid: 3, coin: 'BTC', side: 'B', limitPx: '60000', origSz: '0.1', sz: '0.1' } },
+        { status: 'open', statusTimestamp: clock, order: { oid: 4, coin: '@107', side: 'B', limitPx: '10', origSz: '1', sz: '1' } },
+      ],
+    });
+    assert.deepEqual(orderEvents, ['entropy:NVDA:open', 'xyz:TSLA:filled', 'hl:BTC:open']);
+
+    // 初次连接快照中的历史 ADL 不触发实时 onAdlFill；重复 tid 严格去重；实时新 ADL 触发 onAdlFill
+    sockets[0]!.pushJson({
+      channel: 'userFills',
+      data: {
+        user: TEST_USER_ADDRESS,
+        isSnapshot: true,
+        fills: [
+          { tid: 100, coin: 'io:NVDA', px: '200', sz: '1', side: 'A', time: clock - 9_000, dir: 'Auto-Deleveraging', startPosition: '2' },
+        ],
+      },
+    });
+    sockets[0]!.pushJson({
+      channel: 'userFills',
+      data: {
+        user: TEST_USER_ADDRESS,
+        isSnapshot: false,
+        fills: [
+          { tid: 100, coin: 'io:NVDA', px: '200', sz: '1', side: 'A', time: clock - 9_000, dir: 'Auto-Deleveraging', startPosition: '2' },
+          { tid: 101, coin: 'xyz:NVDA', px: '201', sz: '0.8', side: 'A', time: clock, dir: 'Auto-Deleveraging', startPosition: '1.5' },
+        ],
+      },
+    });
+    assert.deepEqual(fillTids, [100, 101]);
+    assert.deepEqual(adlTids, [101]);
+
+    // 错误脱敏校验（L207）：地址不得出现在公开 status().lastError 中
+    sockets[0]!.pushJson({ channel: 'error', data: `Subscription failed for ${TEST_USER_ADDRESS}` });
+    assert.equal(priv.status().lastError?.includes(TEST_USER_ADDRESS), false);
+    assert.equal(scrubHlPrivate(`err ${TEST_USER_ADDRESS}`).includes('1234567890abcdef'), false);
+
+    // 模拟断线并重连 -> 触发 onReconnected
+    clock += 2_000;
+    priv.close();
+
+    // L093：userFillsByTime 满 2000 条自动二分时间窗并按 tid 去重，达预算上限标记 complete:false / truncated:true
+    let pageCalls = 0;
+    const fullPageFetch = async (_url: string | URL | Request, init?: RequestInit): Promise<Response> => {
+      pageCalls++;
+      const req = JSON.parse(String(init?.body ?? '{}')) as { startTime: number; endTime: number };
+      if (pageCalls === 1) {
+        const rows = Array.from({ length: HL_FILL_PAGE_LIMIT }, (_, idx) => ({
+          tid: 10_000 + idx,
+          coin: 'BTC',
+          px: '60000',
+          sz: '0.01',
+          side: 'B',
+          time: req.startTime + Math.floor((idx / HL_FILL_PAGE_LIMIT) * 5_000),
+        }));
+        return Response.json(rows);
+      }
+      return Response.json([
+        { tid: 11_999, coin: 'BTC', px: '60000', sz: '0.01', side: 'B', time: req.startTime },
+        { tid: 12_000, coin: 'io:NVDA', px: '200', sz: '0.5', side: 'A', time: req.endTime },
+      ]);
+    };
+    const pagedRes = await fetchHyperliquidUserFillsWindow({
+      fetchImpl: fullPageFetch,
+      user: TEST_USER_ADDRESS,
+      startTime: 1_000_000,
+      endTime: 1_010_000,
+    });
+    assert.equal(pagedRes.complete, true);
+    assert.equal(pagedRes.pages, 2);
+    assert.equal(pagedRes.fills.length, 2_001);
+
+    const truncatedRes = await fetchHyperliquidUserFillsWindow({
+      fetchImpl: async () => Response.json(
+        Array.from({ length: HL_FILL_PAGE_LIMIT }, (_, idx) => ({
+          tid: 50_000 + idx,
+          coin: 'BTC',
+          px: '60000',
+          sz: '0.01',
+          side: 'B',
+          time: 1_000_000,
+        })),
+      ),
+      user: TEST_USER_ADDRESS,
+      startTime: 1_000_000,
+      endTime: 1_020_000,
+      maxPages: 1,
+    });
+    assert.equal(truncatedRes.complete, false);
+    assert.equal(truncatedRes.truncated, true);
+
+    // L234：刚结清本单 10s 内滞留 openOrders 全字段校验
+    const settledMap = new Map<string, SettledOwnHlOrder>([[
+      ownCloid,
+      { cloid: ownCloid, oid: 77, coin: 'io:NVDA', side: 'buy', limitPx: 200, origSz: 1.5, reduceOnly: false, settledAt: 50_000 },
+    ]]);
+    const openRows: HlOpenOrderEntry[] = [
+      { oid: 77, cloid: ownCloid, coin: 'io:NVDA', slowVenue: 'entropy', dex: 'io', symbol: 'NVDA', side: 'buy', limitPx: 200, origSz: 1.5, remainingSz: 1.5, reduceOnly: false, tif: 'Alo', timestamp: 49_000 },
+      { oid: 78, cloid: ownCloid, coin: 'io:NVDA', slowVenue: 'entropy', dex: 'io', symbol: 'NVDA', side: 'buy', limitPx: 205, origSz: 1.5, remainingSz: 1.5, reduceOnly: false, tif: 'Alo', timestamp: 49_000 },
+      { oid: 79, cloid: null, coin: 'BTC', slowVenue: 'hl', dex: null, symbol: 'BTC', side: 'sell', limitPx: 60_000, origSz: 0.2, remainingSz: 0.2, reduceOnly: false, tif: 'Gtc', timestamp: 49_500 },
+    ];
+    const lagCheck = classifyHlOpenOrdersForSettledLag(openRows, settledMap, 55_000);
+    assert.equal(lagCheck.staleSettled.length, 1);
+    assert.equal(lagCheck.staleSettled[0]?.oid, 77);
+    assert.equal(lagCheck.liveOrForeign.length, 2, '价格不符或外部挂单绝不能被当作结清滞留静默忽略');
+
+    // openOrders 与 clearinghouseState 跨三盘读取
+    const openFetched = await fetchHyperliquidOpenOrders({
+      fetchImpl: async (_u, init) => {
+        const b = JSON.parse(String(init?.body ?? '{}')) as { dex?: string };
+        const coin = b.dex === 'io' ? 'io:NVDA' : b.dex === 'xyz' ? 'xyz:NVDA' : 'BTC';
+        return Response.json([{ oid: 1, cloid: ownCloid, coin, side: 'B', limitPx: '100', origSz: '1', sz: '1' }]);
+      },
+      user: TEST_USER_ADDRESS,
+    });
+    assert.equal(openFetched.complete, true);
+    assert.equal(openFetched.orders.length, 3);
+
+    const posSnap = await fetchHyperliquidClearinghousePositions({
+      fetchImpl: async () => Response.json({
+        time: 99_000,
+        marginSummary: { accountValue: '12500.5' },
+        assetPositions: [{ position: { coin: 'NVDA', szi: '-1.5' } }],
+      }),
+      user: TEST_USER_ADDRESS,
+      dex: 'xyz',
+    });
+    assert.equal(posSnap?.byCoin.get('xyz:NVDA'), -1.5);
+  });
+});
+
+describe('§66.5 M2 R3 实盘幂等状态机与全部失败路径', () => {
+  test('实盘 ALO 挂单贯通 entropy / xyz / hl 主盘，成交后即时触发 Lighter 0bps IOC 对冲且仅 Entropy 计 T3 130% 返佣（D1）', async () => {
+    const rig = createLiveTestRig();
+    try {
+      const pairs = {
+        'lighter:NVDA|entropy:NVDA': { ...DEFAULT_MAKER_PAIR, enabled: true, notionalUsd: 300, minEdgeBps: 1.0 },
+        'lighter:NVDA|xyz:NVDA': { ...DEFAULT_MAKER_PAIR, enabled: false, notionalUsd: 300, minEdgeBps: 1.0 },
+        'lighter:BTC|hl:BTC': { ...DEFAULT_MAKER_PAIR, enabled: true, notionalUsd: 1_200, minEdgeBps: 1.0 },
+      };
+      rig.engine.updateConfig({ on: true, mode: 'live', pairs });
+      rig.engine.tick();
+      await rig.engine.waitLiveIdle();
+
+      assert.equal(rig.placedAloCalls.length, 2, 'entropy:NVDA 与 hl:BTC 应各发出一笔实盘 ALO 挂单');
+      const entCall = rig.placedAloCalls.find(c => c.venue === 'entropy')!;
+      const hlCall = rig.placedAloCalls.find(c => c.venue === 'hl')!;
+      assert.ok(entCall && hlCall);
+
+      // 推送两笔私有 WS 成交 -> 立即触发 Lighter 0.00 bps IOC 对冲
+      const entFill = parseHlUserFillItem({
+        tid: 3001,
+        oid: 50001,
+        cloid: entCall.cloid,
+        coin: 'io:NVDA',
+        px: String(entCall.order.limit),
+        sz: String(entCall.order.qty),
+        side: entCall.order.side === 'buy' ? 'B' : 'A',
+        time: rig.now(),
+      }, rig.now())!;
+      const hlFill = parseHlUserFillItem({
+        tid: 3002,
+        oid: 50002,
+        cloid: hlCall.cloid,
+        coin: 'BTC',
+        px: String(hlCall.order.limit),
+        sz: String(hlCall.order.qty),
+        side: hlCall.order.side === 'buy' ? 'B' : 'A',
+        time: rig.now(),
+      }, rig.now())!;
+
+      await rig.engine.onHlUserFill(entFill);
+      await rig.engine.onHlUserFill(hlFill);
+      await rig.engine.waitLiveIdle();
+
+      assert.equal(rig.hedgeIocCalls.length, 2);
+      const positions = rig.engine.positions();
+      assert.equal(positions.length, 2);
+      const entPos = positions.find(p => p.pairKey === 'lighter:NVDA|entropy:NVDA')!;
+      const hlPos = positions.find(p => p.pairKey === 'lighter:BTC|hl:BTC')!;
+      assert.equal(entPos.slowVenue, 'entropy');
+      assert.equal(hlPos.slowVenue, 'hl');
+      assert.equal(hlPos.entryRebateUsd, 0, 'D1：HL 主盘绝不能虚记 Entropy T3 返佣');
+
+      // 核对 candidate 视图中 xyz 与 hl 主盘的返佣率均为 0，仅 entropy 有返佣
+      const v = rig.engine.view({ touch: false });
+      const xyzCand = v.candidates.find(c => c.pairKey === 'lighter:NVDA|xyz:NVDA')!;
+      const hlCand = v.candidates.find(c => c.pairKey === 'lighter:BTC|hl:BTC')!;
+      assert.equal(xyzCand.makerRebateBps, 0);
+      assert.equal(hlCand.makerRebateBps, 0);
+      assert.equal(v.liveStatus?.available, true);
+    } finally {
+      rig.cleanup();
+    }
+  });
+
+  test('R3 失败路径 1（L212 发单前落盘）：SQLite 写库事务失败时阻断发单，零网络包发出', async () => {
+    const rig = createLiveTestRig();
+    try {
+      rig.engine.updateConfig({
+        on: true,
+        mode: 'live',
+        pairs: { 'lighter:NVDA|entropy:NVDA': { ...DEFAULT_MAKER_PAIR, enabled: true, notionalUsd: 300, minEdgeBps: 1.0 } },
+      });
+
+      const origTx = rig.store.writeLiveTransaction.bind(rig.store);
+      let failWrites = true;
+      rig.store.writeLiveTransaction = ((fn: () => unknown) => {
+        if (failWrites) throw new Error('模拟磁盘满 SQLITE_FULL');
+        return origTx(fn as () => void);
+      }) as typeof rig.store.writeLiveTransaction;
+
+      rig.engine.tick();
+      await rig.engine.waitLiveIdle();
+
+      assert.equal(rig.placedAloCalls.length, 0, '写库失败绝不能向交易所发出 ALO 挂单');
+      assert.equal(rig.engine.view({ touch: false }).dbPaused, true);
+      failWrites = false;
+    } finally {
+      rig.cleanup();
+    }
+  });
+
+  test('R3 失败路径 2（alo_rejected）：ALO 触盘被拒安全闭环，不触发快腿误对冲且立即释放配对锁', async () => {
+    const rig = createLiveTestRig();
+    try {
+      rig.setPlaceAloImpl(async (venue, order) => {
+        rig.placedAloCalls.push({ venue, order, cloid: cloidOf(order.clientId) });
+        return {
+          kind: 'rejected',
+          aloRejected: true,
+          note: '未挂入簿：Post only order would have immediately matched',
+          sendAt: rig.now(),
+          ackAt: rig.now(),
+        };
+      });
+
+      rig.engine.updateConfig({
+        on: true,
+        mode: 'live',
+        pairs: { 'lighter:NVDA|entropy:NVDA': { ...DEFAULT_MAKER_PAIR, enabled: true, notionalUsd: 300, minEdgeBps: 1.0 } },
+      });
+      rig.engine.tick();
+      await rig.engine.waitLiveIdle();
+
+      assert.equal(rig.placedAloCalls.length, 1);
+      assert.equal(rig.hedgeIocCalls.length, 0, 'alo_rejected 严禁触发 Lighter 对冲');
+      const v = rig.engine.view({ touch: false });
+      assert.equal(v.funnel.aloRejected, 1);
+      assert.equal(v.activeOrders.length, 0);
+      assert.equal(v.liveStatus?.pendingReconcilePairs.length, 0);
+      assert.equal(v.recentOrders[0]?.status, 'alo_rejected');
+    } finally {
+      rig.cleanup();
+    }
+  });
+
+  test('R3 失败路径 3（filled_during_cancel & L203）：撤单在途被穿透时保留首次撤单耗时并精确补齐快腿 IOC 对冲', async () => {
+    const rig = createLiveTestRig();
+    try {
+      rig.engine.updateConfig({
+        on: true,
+        mode: 'live',
+        pairs: { 'lighter:NVDA|entropy:NVDA': { ...DEFAULT_MAKER_PAIR, enabled: true, notionalUsd: 300, minEdgeBps: 1.0 } },
+      });
+      rig.engine.tick();
+      await rig.engine.waitLiveIdle();
+      assert.equal(rig.placedAloCalls.length, 1);
+      const placed = rig.placedAloCalls[0]!;
+
+      // 推进 120ms 后模拟撤单时交易所返回 "already canceled, or filled"，原号 queryOrderStatus 确认在撤单途中全部成交！
+      rig.advanceClock(120);
+      rig.setCancelImpl(async (venue, ord) => {
+        rig.cancelCalls.push({ venue, clientId: ord.clientId, cloid: cloidOf(ord.clientId) });
+        rig.advanceClock(45);
+        return { kind: 'rejected', note: '撤单失败：Order was never placed, already canceled, or filled.' };
+      });
+      rig.setQueryStatusImpl(async (_v, ord) => ({
+        kind: 'order',
+        status: 'filled',
+        working: false,
+        terminalCanceled: false,
+        filledQty: ord.qty,
+        origQty: ord.qty,
+        oid: 50001,
+        placeChainAt: rig.now() - 165,
+        statusChainAt: rig.now(),
+        note: '查单结果：filled',
+      }));
+
+      // 注入 Binance 急跌毒流触发立即撤单
+      rig.binanceQuotes.set('NVDAUSDT', {
+        bid: 198.5,
+        ask: 198.6,
+        bidQty: 5,
+        askQty: 90,
+        at: rig.now(),
+        src: rig.now() - 2,
+      });
+      rig.engine.tick();
+      await rig.engine.waitLiveIdle();
+
+      assert.equal(rig.cancelCalls.length, 1);
+      assert.equal(rig.hedgeIocCalls.length, 1, '撤单在途穿透必须精确触发一笔快腿对冲');
+      assert.equal(rig.hedgeIocCalls[0]?.order.qty, placed.order.qty);
+      const v = rig.engine.view({ touch: false });
+      assert.equal(v.funnel.filledDuringCancel, 1);
+      const storedOrd = v.recentOrders.find((o: MakerOrderRecord) => o.pairKey === 'lighter:NVDA|entropy:NVDA' && o.status === 'filled_during_cancel')!;
+      assert.ok(storedOrd, '库中必须落盘 filled_during_cancel 订单记录');
+      assert.equal(storedOrd.status, 'filled_during_cancel');
+      assert.ok((storedOrd.cancelTotalMs ?? -1) >= 45, 'L203：必须记录从首次发起撤单到确认终态的完整耗时');
+    } finally {
+      rig.cleanup();
+    }
+  });
+
+  test('R3 失败路径 4（L212 防双倍对冲）：WS userFills + WS orderUpdates + REST 回补重复推送同一成交与分片成交，快腿仅对冲 cumFilledQty - hedgedQty 差额一次', async () => {
+    const rig = createLiveTestRig();
+    try {
+      rig.engine.updateConfig({
+        on: true,
+        mode: 'live',
+        pairs: { 'lighter:NVDA|entropy:NVDA': { ...DEFAULT_MAKER_PAIR, enabled: true, notionalUsd: 400, minEdgeBps: 1.0 } },
+      });
+      rig.engine.tick();
+      await rig.engine.waitLiveIdle();
+      const placed = rig.placedAloCalls[0]!;
+      const totalQty = placed.order.qty;
+      const part1 = Number((totalQty / 2).toFixed(2));
+      const part2 = Number((totalQty - part1).toFixed(2));
+      const rawSide = placed.order.side === 'buy' ? 'B' : 'A';
+
+      const fill1 = parseHlUserFillItem({
+        tid: 70001,
+        oid: 50001,
+        cloid: placed.cloid,
+        coin: 'io:NVDA',
+        px: String(placed.order.limit),
+        sz: String(part1),
+        side: rawSide,
+        time: rig.now(),
+      }, rig.now())!;
+      const fill2 = parseHlUserFillItem({
+        tid: 70002,
+        oid: 50001,
+        cloid: placed.cloid,
+        coin: 'io:NVDA',
+        px: String(placed.order.limit),
+        sz: String(part2),
+        side: rawSide,
+        time: rig.now() + 10,
+      }, rig.now() + 10)!;
+
+      // 配置断线重连 REST userFillsByTime 同样返回这两条相同 tid 成交
+      rig.setFetchFillsImpl(async (): Promise<HlUserFillsWindowResult> => ({
+        fills: [fill1, fill2],
+        complete: true,
+        truncated: false,
+        pages: 1,
+        error: null,
+      }));
+      rig.setQueryStatusImpl(async () => ({
+        kind: 'order',
+        status: 'filled',
+        working: false,
+        terminalCanceled: false,
+        filledQty: totalQty,
+        origQty: totalQty,
+        oid: 50001,
+        placeChainAt: rig.now(),
+        statusChainAt: rig.now(),
+        note: 'filled',
+      }));
+
+      // 并发轰炸：WS fill1 (x2) + WS orderUpdate 部分成交 + REST 重连回补 + WS fill2 (x2) + WS orderUpdate 全成
+      const updPartial = parseHlOrderUpdateItem({
+        status: 'open',
+        statusTimestamp: rig.now(),
+        order: {
+          oid: 50001,
+          cloid: placed.cloid,
+          coin: 'io:NVDA',
+          side: rawSide,
+          limitPx: String(placed.order.limit),
+          origSz: String(totalQty),
+          sz: String(part2),
+        },
+      }, rig.now())!;
+      const updFull = parseHlOrderUpdateItem({
+        status: 'filled',
+        statusTimestamp: rig.now() + 10,
+        order: {
+          oid: 50001,
+          cloid: placed.cloid,
+          coin: 'io:NVDA',
+          side: rawSide,
+          limitPx: String(placed.order.limit),
+          origSz: String(totalQty),
+          sz: '0',
+        },
+      }, rig.now() + 10)!;
+
+      await Promise.all([
+        rig.engine.onHlUserFill(fill1),
+        rig.engine.onHlUserFill(fill1),
+        rig.engine.onHlOrderUpdate(updPartial),
+        rig.engine.onHlPrivateReconnected({ reconnectCount: 1, disconnectedSince: rig.now() - 1_000, at: rig.now() }),
+        rig.engine.onHlUserFill(fill2),
+        rig.engine.onHlUserFill(fill2),
+        rig.engine.onHlOrderUpdate(updFull),
+      ]);
+      await rig.engine.waitLiveIdle();
+
+      const totalHedgedSent = rig.hedgeIocCalls.reduce((sum, c) => sum + c.order.qty, 0);
+      assert.ok(Math.abs(totalHedgedSent - totalQty) <= 1e-9, `累计快腿对冲量 ${totalHedgedSent} 必须精确等于真实成交量 ${totalQty}，严禁双倍对冲`);
+      assert.equal(rig.engine.positions()[0]?.qty, totalQty);
+      assert.equal(rig.engine.positions()[0]?.hedgedQty, totalQty);
+    } finally {
+      rig.cleanup();
+    }
+  });
+
+  test('R3 失败路径 5（L039/L091/L093 撤单查无转 pending_reconcile）：阻塞同对盲发、截断/仓位异常保持挂起、过期+完整零成交+查后现读持仓一致方可核销，且重启不丢待核态', async () => {
+    const rig = createLiveTestRig({ absentClearExpiryMs: 5_000 });
+    try {
+      rig.engine.updateConfig({
+        on: true,
+        mode: 'live',
+        pairs: { 'lighter:NVDA|entropy:NVDA': { ...DEFAULT_MAKER_PAIR, enabled: true, notionalUsd: 300, minEdgeBps: 1.0 } },
+      });
+      rig.engine.tick();
+      await rig.engine.waitLiveIdle();
+      assert.equal(rig.placedAloCalls.length, 1);
+
+      // 撤单超时返回 unknown，且原号查单返回 absent (unknownOid)，同时 userFillsByTime 分页未完整（complete: false）
+      rig.setCancelImpl(async (venue, ord) => {
+        rig.cancelCalls.push({ venue, clientId: ord.clientId, cloid: cloidOf(ord.clientId) });
+        return { kind: 'unknown', reason: 'WS 撤单断线超时' };
+      });
+      rig.setQueryStatusImpl(async () => ({ kind: 'absent', reason: '交易所查无此单' }));
+      rig.setFetchFillsImpl(async () => ({ fills: [], complete: false, truncated: true, pages: 6, error: '分页截断' }));
+
+      // 推进 100ms 并触发毒流撤单 -> 必须进入 pending_reconcile
+      rig.advanceClock(100);
+      rig.binanceQuotes.set('NVDAUSDT', { bid: 198.2, ask: 198.3, bidQty: 2, askQty: 80, at: rig.now(), src: rig.now() });
+      rig.engine.tick();
+      await rig.engine.waitLiveIdle();
+
+      let v = rig.engine.view({ touch: false });
+      assert.deepEqual(v.liveStatus?.pendingReconcilePairs, ['lighter:NVDA|entropy:NVDA']);
+      assert.equal(v.activeOrders[0]?.status, 'pending_reconcile');
+
+      // 恢复正常行情并多次 tick -> 同配对被 pending_reconcile 严格阻塞，绝不盲发第二笔新单！
+      rig.advanceClock(6_000);
+      rig.binanceQuotes.set('NVDAUSDT', { bid: 200.15, ask: 200.25, bidQty: 40, askQty: 10, at: rig.now(), src: rig.now() });
+      rig.engine.tick();
+      await rig.engine.waitLiveIdle();
+      assert.equal(rig.placedAloCalls.length, 1, 'pending_reconcile 期间严禁盲目重发新单');
+      assert.equal(rig.engine.view({ touch: false }).activeOrders[0]?.status, 'pending_reconcile', 'L093：成交分页未读全时即使过期也绝不能核销');
+
+      // L091：分页完整 0 成交，但查后现读慢腿持仓意外变成 +1.5（说明暗中成交了！）-> 严禁核销并升级 attentionPairs！
+      rig.setFetchFillsImpl(async () => ({ fills: [], complete: true, truncated: false, pages: 1, error: null }));
+      rig.setReadSlowPosImpl(async () => ({ qty: 1.5, at: rig.now() }));
+      rig.advanceClock(2_000);
+      await rig.engine.reconcileLive();
+      await rig.engine.waitLiveIdle();
+      v = rig.engine.view({ touch: false });
+      assert.equal(v.activeOrders[0]?.status, 'pending_reconcile', 'L091：查后现读持仓不符时严禁核销');
+      assert.deepEqual(v.liveStatus?.attentionPairs, ['lighter:NVDA|entropy:NVDA']);
+
+      // 模拟进程重启：store.reconcileStaleMakerOrders 运行后，新引擎必须从 MAKER_LIVE_STATE_KEY 恢复 pending_reconcile 而非静默当已撤单！
+      assert.ok(rig.store.state(MAKER_LIVE_STATE_KEY));
+      rig.engine.close();
+      const rebooted = rig.buildEngine();
+      try {
+        const vBoot = rebooted.view({ touch: false });
+        assert.equal(vBoot.mode, 'live');
+        assert.equal(vBoot.activeOrders[0]?.status, 'pending_reconcile', '进程重启后未决实盘单必须恢复为 pending_reconcile');
+
+        // 人工核清 attention 并查后现读持仓确认归 0 -> 安全核销闭环！
+        rebooted.clearLiveAttention('lighter:NVDA|entropy:NVDA');
+        rig.setReadSlowPosImpl(async () => ({ qty: 0, at: rig.now() }));
+        rig.advanceClock(2_000);
+        await rebooted.reconcileLive();
+        await rebooted.waitLiveIdle();
+        const vCleared = rebooted.view({ touch: false });
+        assert.equal(vCleared.activeOrders.length, 0, '满足过期+完整零成交+查后现读持仓一致后安全核销');
+        assert.equal(vCleared.recentOrders[0]?.status, 'canceled');
+      } finally {
+        rebooted.close();
+      }
+    } finally {
+      rig.cleanup();
+    }
+  });
+
+  test('R3 失败路径 6（L205 同账户锁与外部引擎互斥）：同账户同标的占用及外部自适应套利锁严格阻塞新发单', async () => {
+    let extBlocked = true;
+    const rig = createLiveTestRig({
+      accountIdOf: v => (v === 'entropy' || v === 'xyz' ? 'hl-shared-uid-1' : `acc-${v}`),
+      externalBlocker: ({ pairKey }) => (extBlocked && pairKey === 'lighter:NVDA|entropy:NVDA' ? '自适应套利在途占用 lighter:NVDA (L205)' : null),
+    });
+    try {
+      rig.engine.updateConfig({
+        on: true,
+        mode: 'live',
+        pairs: {
+          'lighter:NVDA|entropy:NVDA': { ...DEFAULT_MAKER_PAIR, enabled: true, notionalUsd: 300, minEdgeBps: 1.0 },
+          'rh:NVDA|entropy:NVDA': { ...DEFAULT_MAKER_PAIR, enabled: false, notionalUsd: 300, minEdgeBps: 1.0 },
+        },
+      });
+      rig.engine.tick();
+      await rig.engine.waitLiveIdle();
+
+      // 1) lighter:NVDA|entropy:NVDA 被 externalBlocker 单独拦截，0 笔挂单发出
+      assert.equal(rig.placedAloCalls.length, 0);
+      assert.equal(
+        rig.engine.view({ touch: false }).candidates.find(c => c.pairKey === 'lighter:NVDA|entropy:NVDA')?.blocker,
+        '自适应套利在途占用 lighter:NVDA (L205)',
+      );
+
+      // 2) 开启 rh:NVDA|entropy:NVDA（先挂出 1 笔占用 hl-shared-uid-1 的 entropy:NVDA），再解除外部锁 -> lighter:NVDA|entropy:NVDA 仍被 L205 同账户慢腿锁拦截！
+      rig.engine.updateConfig({
+        on: true,
+        mode: 'live',
+        pairs: {
+          'lighter:NVDA|entropy:NVDA': { ...DEFAULT_MAKER_PAIR, enabled: true, notionalUsd: 300, minEdgeBps: 1.0 },
+          'rh:NVDA|entropy:NVDA': { ...DEFAULT_MAKER_PAIR, enabled: true, notionalUsd: 300, minEdgeBps: 1.0 },
+        },
+      });
+      rig.engine.tick();
+      await rig.engine.waitLiveIdle();
+      assert.equal(rig.placedAloCalls.length, 1);
+      extBlocked = false;
+      rig.engine.tick();
+      await rig.engine.waitLiveIdle();
+      assert.equal(rig.placedAloCalls.length, 1, 'L205：同慢腿账户同标的在途挂单必须阻塞另一配对并发下单');
+      assert.match(
+        rig.engine.view({ touch: false }).candidates.find(c => c.pairKey === 'lighter:NVDA|entropy:NVDA')?.blocker ?? '',
+        /L205/,
+      );
+      assert.ok(rig.engine.liveOccupancy().length >= 2);
+    } finally {
+      rig.cleanup();
+    }
+  });
+});
+
+describe('动态 BBO 深度限幅微切片（0.15 * top1BboUsd / 0.08 * top3DepthUsd）', () => {
+  test('computeBboMicroClipUsd 精确执行 15% Top1 / 8% Top3 限幅、薄盘安全跳过与滚动微切片防碎单', () => {
+    const bids: [number, number][] = [[100, 6], [100, 7], [100, 7]]; // Top1 = $600, Top3 = $2000
+    const depth = computeBookTopDepthUsd(bids);
+    assert.equal(depth.top1BboUsd, 600);
+    assert.equal(depth.top3DepthUsd, 2_000);
+
+    // 0.15 * 600 = $90, 0.08 * 2000 = $160 -> clipUsd = $90
+    const c1 = computeBboMicroClipUsd({ notionalUsd: 500, top1BboUsd: depth.top1BboUsd, top3DepthUsd: depth.top3DepthUsd, minExecUsd: 20 });
+    assert.equal(c1.ok, true);
+    assert.equal(c1.clipUsd, 90);
+
+    // Top1 充足 ($1000 -> 15%=$150)，Top3 偏薄 ($1000 -> 8%=$80) -> clipUsd = $80
+    const c2 = computeBboMicroClipUsd({ notionalUsd: 500, top1BboUsd: 1_000, top3DepthUsd: 1_000, minExecUsd: 20 });
+    assert.equal(c2.ok, true);
+    assert.equal(c2.clipUsd, 80);
+
+    // 盘口过薄：Top1 = $80 (15%=$12 < minExecUsd $20) -> 安全跳过挂单
+    const thin = computeBboMicroClipUsd({ notionalUsd: 500, top1BboUsd: 80, top3DepthUsd: 400, minExecUsd: 20 });
+    assert.equal(thin.ok, false);
+    assert.equal(thin.skippedThinBook, true);
+
+    // 防碎单：残余目标 $95，BBO 上限 $85，minExecUsd $20 -> 若切 $85 会剩 $10 粉尘，自动收缩为 $75 留 $20 合法下一片！
+    const antiDust = computeBboMicroClipUsd({ notionalUsd: 95, top1BboUsd: 1_000, top3DepthUsd: 1_062.5, minExecUsd: 20 });
+    assert.equal(antiDust.ok, true);
+    assert.equal(antiDust.clipUsd, 75);
+  });
+
+  test('evaluateMakerSignal 在 bboClip=true 下支持开仓微切片、未满目标滚动补仓与减仓滚动微切片', () => {
+    const now = 1_750_000_000_000;
+    const entSpec = makeSpec('entropy', 1, 'NVDA', { minBase: 0.1, minQuote: 20 });
+    const litSpec = makeSpec('lighter', 101, 'NVDA', { minBase: 0.1, minQuote: 20 });
+    // Top1 = 4 * $200 = $800 (15% = $120), Top3 ≈ $4000 (8% ≈ $320) -> 单片限幅 ~$120 (0.59/0.60 股)
+    const entDepth = makeBook(199.90, 200.10, now, 4, 8);
+    const litDepth = makeBook(200.35, 200.45, now, 30, 50);
+    const binance = { at: now, src: now, bid: 200.25, ask: 200.35, microB: 200.30, imbB: 0.3, velShortBps: 0.5, velLongBps: 0.5, ofiScore: 0.2 };
+    const params = { ...DEFAULT_MAKER_PAIR, enabled: true, bboClip: true, notionalUsd: 400, minEdgeBps: 1.0, exitEdgeBps: 0.2, minQuoteOffsetBps: 0.2 };
+
+    // 1) 空仓首片开仓：$400 目标被微切为 ~$120 -> qty <= 0.6（远小于整单 2.0）
+    const openEval = evaluateMakerSignal({
+      now,
+      params,
+      maxQuoteAgeMs: 5_000,
+      maxEntropyLagMs: 800,
+      binance,
+      entropyDepth: entDepth,
+      entropySrcMs: now - 10,
+      lighterDepth: litDepth,
+      basisEbBps: 0,
+      entropySpec: entSpec,
+      lighterSpec: litSpec,
+      entropyMakerNetFeeBps: -0.09,
+      lighterTakerFeeBps: 0,
+      openPosition: null,
+    });
+    assert.equal(openEval.buyQuote?.role, 'open');
+    assert.ok((openEval.buyQuote?.qty ?? 0) >= 0.5 && (openEval.buyQuote?.qty ?? 99) <= 0.65);
+
+    // 2) 已持多仓 1.2 股 ($240 < $400 目标)：买侧允许继续滚动微切片补仓 (role='open')，卖侧同时允许微切片减仓 (role='close', qty < 1.2)
+    const rollingOpenEval = evaluateMakerSignal({
+      now,
+      params,
+      maxQuoteAgeMs: 5_000,
+      maxEntropyLagMs: 800,
+      binance,
+      entropyDepth: entDepth,
+      entropySrcMs: now - 10,
+      lighterDepth: litDepth,
+      basisEbBps: 0,
+      entropySpec: entSpec,
+      lighterSpec: litSpec,
+      entropyMakerNetFeeBps: -0.09,
+      lighterTakerFeeBps: 0,
+      openPosition: { side: 'buy', qty: 1.2, entryPriceE: 199.9, entryPriceL: 200.35, openedAt: now - 5_000, hedgePending: false },
+    });
+    assert.equal(rollingOpenEval.buyQuote?.role, 'open', '未满目标名义额时同侧应允许滚动微切片补仓');
+
+    const rollingCloseEval = evaluateMakerSignal({
+      now,
+      params,
+      maxQuoteAgeMs: 5_000,
+      maxEntropyLagMs: 800,
+      binance: { ...binance, bid: 200.55, ask: 200.65, microB: 200.60, velShortBps: 0, ofiScore: 0 },
+      entropyDepth: makeBook(200.40, 200.60, now, 4, 8),
+      entropySrcMs: now - 10,
+      lighterDepth: makeBook(200.35, 200.45, now, 30, 50),
+      basisEbBps: 0,
+      entropySpec: entSpec,
+      lighterSpec: litSpec,
+      entropyMakerNetFeeBps: -0.09,
+      lighterTakerFeeBps: 0,
+      openPosition: { side: 'buy', qty: 1.5, entryPriceE: 199.9, entryPriceL: 200.35, openedAt: now - 5_000, hedgePending: false },
+    });
+    assert.equal(rollingCloseEval.sellQuote?.role, 'close', '对侧减仓微切片应将 1.5 股大仓切为小片');
+    assert.ok((rollingCloseEval.sellQuote?.qty ?? 99) < 1.0 && (rollingCloseEval.sellQuote?.qty ?? 0) >= 0.5);
+  });
+});
+
+describe('整点 :58:30–:01:30 UTC 资金费防毒护盾 & [00m..04m] 平仓防踩踏与 L084 100% 豁免', () => {
+  test(':58:30–:01:30 UTC 节前防抢息与节后防踩踏翻转暴露侧，支持 pull 闪撤与 widen 动态拉宽偏移', async () => {
+    const preTs = Date.UTC(2026, 5, 15, 13, 58, 45); // 13:58:45 UTC（节前 75s）
+    const postTs = Date.UTC(2026, 5, 15, 14, 0, 30); // 14:00:30 UTC（节后 30s）
+    const calmTs = Date.UTC(2026, 5, 15, 14, 15, 0); // 14:15:00 UTC（窗口外）
+
+    // 慢腿资费 +2.5 bps/h（0.00025，多付空 >= 1.5 bps/h 阈值）
+    const prePull = evaluateSettlementClockShield({
+      now: preTs,
+      slowFundingHourly: 0.00025,
+      hedgeFundingHourly: 0,
+      policy: 'pull',
+      thresholdBps: 1.5,
+    });
+    assert.equal(prePull.inWindow, true);
+    assert.equal(prePull.windowPhase, 'pre_settlement');
+    assert.equal(prePull.buy.pullQuote, true, '节前多付空时买挂暴露于抢空砸盘毒流，必须闪撤');
+    assert.equal(prePull.sell.pullQuote, false, '节前顺收息卖挂侧不应被误撤');
+
+    // 节后 [00:00..01:30] 暴露侧翻转为卖挂（空头拿完资费集中买平拉盘踩踏）
+    const postPull = evaluateSettlementClockShield({
+      now: postTs,
+      slowFundingHourly: 0.00025,
+      hedgeFundingHourly: 0,
+      policy: 'pull',
+      thresholdBps: 1.5,
+    });
+    assert.equal(postPull.windowPhase, 'post_settlement');
+    assert.equal(postPull.sell.pullQuote, true, '节后空头抢平买回，卖挂暴露于拉盘毒流，必须闪撤');
+    assert.equal(postPull.buy.pullQuote, false);
+
+    // widen 策略：动态拉宽 safetySkewBps +max(4.0, 1.5 * 4.0) = +6.0 bps
+    const preWiden = evaluateSettlementClockShield({
+      now: preTs,
+      slowFundingHourly: 0.0004,
+      hedgeFundingHourly: 0,
+      policy: 'widen',
+      thresholdBps: 1.5,
+    });
+    assert.equal(preWiden.buy.pullQuote, false);
+    assert.equal(preWiden.buy.extraSkewBps, 6.0);
+
+    // 窗口外或低于阈值不触发
+    assert.equal(evaluateSettlementClockShield({ now: calmTs, slowFundingHourly: 0.0004, hedgeFundingHourly: 0 }).buy.exposed, false);
+    assert.equal(evaluateSettlementClockShield({ now: preTs, slowFundingHourly: 0.00008, hedgeFundingHourly: 0 }).buy.exposed, false);
+
+    // 实盘引擎联动验证：进入 13:58:45 UTC 时已在簿的暴露买单自动触发 Quote-Pull 撤单！
+    const rig = createLiveTestRig({ initialClock: Date.UTC(2026, 5, 15, 13, 55, 0) });
+    try {
+      rig.specs.entropyNvda.fundingHourly = 0.00025; // +2.5 bps/h
+      rig.engine.updateConfig({
+        on: true,
+        mode: 'live',
+        limits: { ...DEFAULT_MAKER_CONFIG.limits, fundingShieldPolicy: 'pull', fundingShieldThresholdBps: 1.5 },
+        pairs: { 'lighter:NVDA|entropy:NVDA': { ...DEFAULT_MAKER_PAIR, enabled: true, notionalUsd: 300, minEdgeBps: 1.0 } },
+      });
+      rig.engine.tick();
+      await rig.engine.waitLiveIdle();
+      assert.equal(rig.placedAloCalls.length, 1);
+      assert.equal(rig.placedAloCalls[0]?.order.side, 'buy');
+
+      // 时钟推进到 13:58:45 UTC -> 立即触发整点护盾闪撤！
+      rig.setClock(preTs);
+      rig.engine.tick();
+      await rig.engine.waitLiveIdle();
+      assert.equal(rig.cancelCalls.length, 1, '进入 :58:30 防毒窗口后暴露买挂必须立即触发 Quote-Pull 撤单');
+    } finally {
+      rig.cleanup();
+    }
+  });
+
+  test('[00m00s, 04m00s] UTC 顺资费持仓冻结主动 Taker 平仓（l2-arb / arb-adaptive / maker-engine），但 stop / stopLossBps / MarginGuardian / ADL 100% L084 豁免', async () => {
+    const freezeTs = Date.UTC(2026, 5, 15, 14, 2, 0); // 14:02:00 UTC（处于 [00m..04m] 窗口内）
+    assert.equal(isPostSettlementUnwindWindow(freezeTs), true);
+    assert.equal(isPostSettlementUnwindWindow(Date.UTC(2026, 5, 15, 14, 4, 30)), false);
+
+    // 1) l2-arb.ts：heldDirection='a_rich'（空 A 多 B），当 A 资费 +3 bps/h、B 资费 0 时净收息 +3 bps/h -> 常规平仓冻结，L084 紧急减险 100% 放行
+    const guardFrozen = evaluatePostSettlementUnwindGuard({
+      now: freezeTs,
+      heldDirection: 'a_rich',
+      aFundingHourly: 0.0003,
+      bFundingHourly: 0,
+      closeReason: 'band_close',
+    });
+    assert.equal(guardFrozen.blocked, true);
+    assert.equal(guardFrozen.recommendPassiveAlo, true);
+
+    const aBook = makeBook(100.0, 100.05, freezeTs);
+    const bBook = makeBook(100.5, 100.55, freezeTs);
+    const specA = makeSpec('lighter', 1, 'NVDA');
+    const specB = makeSpec('entropy', 2, 'NVDA');
+    const l2Pair = { ratio: 1, a: { market: specA }, b: { market: specB } };
+    const bandFrozen = planL2BandArb({
+      pair: l2Pair,
+      direction: 'a_cheap',
+      aBook,
+      bBook,
+      aFeeBps: 0,
+      bFeeBps: 0,
+      midlineBps: 0,
+      bandBps: 5,
+      invAddBps: 0,
+      takeFraction: 0.5,
+      minOrderUsd: 10,
+      maxOrderUsd: 200,
+      now: freezeTs,
+      unwindContext: { heldDirection: 'a_rich', aFundingHourly: 0.0003, bFundingHourly: 0, closeReason: 'band_close' },
+    });
+    assert.equal(bandFrozen.ok, false);
+    if (!bandFrozen.ok) {
+      assert.equal(bandFrozen.postSettlementFrozen, true);
+      assert.equal(bandFrozen.recommendPassiveAlo, true);
+    }
+
+    for (const reason of ['stop', 'stop_loss', 'margin_guardian', 'adl'] as const) {
+      const bandExempt = planL2BandArb({
+        pair: l2Pair,
+        direction: 'a_cheap',
+        aBook,
+        bBook,
+        aFeeBps: 0,
+        bFeeBps: 0,
+        midlineBps: 0,
+        bandBps: 5,
+        invAddBps: 0,
+        takeFraction: 0.5,
+        minOrderUsd: 10,
+        maxOrderUsd: 200,
+        now: freezeTs,
+        unwindContext: { heldDirection: 'a_rich', aFundingHourly: 0.0003, bFundingHourly: 0, closeReason: reason },
+      });
+      assert.equal(bandExempt.ok, true, `L084：${reason} 必须 100% 豁免 [00m..04m] 平仓冻结`);
+    }
+
+    // 2) arb-adaptive.ts + maker-signal.ts：顺资费冻结 vs L084 止损/守护/ADL 100% 豁免
+    assert.ok(computeArbCarryBpsPerHour('a_rich', { aHourly: 0.0003, bHourly: 0 }) > 0);
+    assert.equal(
+      evaluateArbPostSettlementTakerClose({ now: freezeTs, heldDirection: 'a_rich', funding: { aHourly: 0.0003, bHourly: 0 } }).frozen,
+      true,
+    );
+    assert.equal(
+      evaluateArbPostSettlementTakerClose({ now: freezeTs, heldDirection: 'a_rich', funding: { aHourly: 0.0003, bHourly: 0 }, stopLossHit: true }).frozen,
+      false,
+    );
+    assert.equal(
+      evaluateArbPostSettlementTakerClose({ now: freezeTs, heldDirection: 'a_rich', funding: { aHourly: 0.0003, bHourly: 0 }, guardianTriggered: true }).frozen,
+      false,
+    );
+    assert.equal(
+      evaluateMakerPostSettlementTakerFreeze({ now: freezeTs, positionSide: 'buy', slowFundingHourly: -0.00025, hedgeFundingHourly: 0, stopLossHit: true }).exemptedL084,
+      true,
+    );
+
+    // 3) maker-engine.ts 实盘持仓：在 14:02:00 UTC 顺资费下 maxHoldSec 超时冻结主动 Taker 强平，但 stopLossBps 与 MarginGuardian 立即强平！
+    const rig = createLiveTestRig({ initialClock: Date.UTC(2026, 5, 15, 13, 50, 0) });
+    try {
+      // buy 慢腿 + sell 快腿：设慢腿资费 -2.5 bps/h（空付多，多头收息 => carry = +2.5 bps/h > 0）
+      rig.specs.entropyNvda.fundingHourly = -0.00025;
+      rig.engine.updateConfig({
+        on: true,
+        mode: 'live',
+        limits: { ...DEFAULT_MAKER_CONFIG.limits, fundingShieldPolicy: 'off' },
+        pairs: { 'lighter:NVDA|entropy:NVDA': { ...DEFAULT_MAKER_PAIR, enabled: true, notionalUsd: 300, minEdgeBps: 1.0, maxHoldSec: 60, stopLossBps: 25 } },
+      });
+      rig.engine.tick();
+      await rig.engine.waitLiveIdle();
+      const placed = rig.placedAloCalls[0]!;
+      const fill = parseHlUserFillItem({
+        tid: 81001,
+        oid: 50001,
+        cloid: placed.cloid,
+        coin: 'io:NVDA',
+        px: String(placed.order.limit),
+        sz: String(placed.order.qty),
+        side: 'B',
+        time: rig.now(),
+      }, rig.now())!;
+      await rig.engine.onHlUserFill(fill);
+      await rig.engine.waitLiveIdle();
+      assert.equal(rig.engine.positions().length, 1);
+      const hedgesAfterOpen = rig.hedgeIocCalls.length;
+
+      // 推进到 14:02:00 UTC（持仓已 12 分钟 >> maxHoldSec 60s，但未触及 stopLossBps）-> 顺资费主动 Taker 强平被冻结！
+      rig.setClock(freezeTs);
+      rig.engine.tick();
+      await rig.engine.waitLiveIdle();
+      assert.equal(rig.slowIocCalls.length, 0, '[00m..04m] UTC 顺资费持仓超时禁止触发主动 Taker 强平');
+      assert.equal(rig.engine.view({ touch: false }).candidates.find(c => c.pairKey === 'lighter:NVDA|entropy:NVDA')?.postUnwindFrozen, true);
+
+      // L084 豁免验证：MarginGuardian 紧急减险调用 closeLivePosition('...', 'margin_guardian') 在同一 14:02:00 UTC 必须 100% 放行！
+      const emergencyOut = await rig.engine.closeLivePosition('lighter:NVDA|entropy:NVDA', 'margin_guardian');
+      await rig.engine.waitLiveIdle();
+      assert.equal(emergencyOut.ok, true, `MarginGuardian 必须 100% 豁免整点平仓冻结：${emergencyOut.note}`);
+      assert.equal(rig.slowIocCalls.length, 1);
+      assert.equal(rig.hedgeIocCalls.length, hedgesAfterOpen + 1);
+      assert.equal(rig.engine.positions().length, 0);
+    } finally {
+      rig.cleanup();
+    }
+  });
+});
+
+describe('双腿 ADL 被动减仓对侧三档保护限价 reduceOnly IOC 同步减仓（L084 / L205）', () => {
+  test('classifyHyperliquidAdlFill 排除本机已知 cloid（L205），planCounterpartyAdlReduceIoc 支持三档冲击递进与保护限价封顶', () => {
+    const ownCloid = cloidOf(0x4000_0000_0099);
+    const ownFill = classifyHyperliquidAdlFill({
+      side: 'A',
+      sz: '1.5',
+      cloid: ownCloid,
+      dir: 'Auto-Deleveraging',
+      startPosition: '2.0',
+    });
+    assert.equal(ownFill.isAdl, false, 'L205：携带本模块 cloid 的成交绝不能误判为被动 ADL');
+
+    const realAdl = classifyHyperliquidAdlFill({
+      side: 'A',
+      sz: '1.5',
+      dir: 'Auto-Deleveraging',
+      startPosition: '1.2',
+    });
+    assert.equal(realAdl.isAdl, true);
+    assert.equal(realAdl.reducedQty, 1.2);
+
+    // Tier-1 (12 bps) 深度不足，自动递进到 Tier-2 (25 bps) 规划出带缓冲且受 maxLimitFromBestBps 封顶的 reduceOnly IOC
+    const thinBestBook: DepthSnapshot = {
+      bid: 199.9,
+      ask: 200.0,
+      bid1k: 199.9,
+      ask1k: 200.0,
+      bid100k: 199.9,
+      ask100k: 200.0,
+      at: 1_000,
+      src: 1_000,
+      bids: [[199.9, 10]],
+      asks: [
+        [200.0, 0.05], // < minBase 0.1
+        [200.36, 2.0], // +18 bps > Tier-1 12bps，但 <= Tier-2 25bps
+      ],
+    };
+    const spec = makeSpec('lighter', 101, 'NVDA', { minBase: 0.1, minQuote: 10, priceDecimals: 2, sizeDecimals: 2 });
+    const planned = planCounterpartyAdlReduceIoc({
+      closeSide: 'buy',
+      targetReduceQty: 1.2,
+      ownedCounterpartyQty: 1.5,
+      counterpartyBook: thinBestBook,
+      counterpartySpec: spec,
+      startTier: selectHlAdlTier(1, 0),
+    });
+    assert.equal(planned.ok, true);
+    if (planned.ok) {
+      assert.equal(planned.tier, 2);
+      assert.equal(planned.qty, 1.2);
+      assert.equal(planned.reduceOnly, true);
+      assert.ok(planned.limitPrice >= 200.36 && planned.limitPrice <= 200.0 * (1 + 35 / 10_000));
+    }
+  });
+
+  test('捕获 HL userFills ADL 成交后极速触发 Lighter reduceOnly IOC 同步减仓、重复 tid 幂等，且超 L084 重试上限转人工确认', async () => {
+    const rig = createLiveTestRig();
+    try {
+      rig.engine.updateConfig({
+        on: true,
+        mode: 'live',
+        pairs: { 'lighter:NVDA|entropy:NVDA': { ...DEFAULT_MAKER_PAIR, enabled: true, notionalUsd: 400, minEdgeBps: 1.0 } },
+      });
+      rig.engine.tick();
+      await rig.engine.waitLiveIdle();
+      const placed = rig.placedAloCalls[0]!;
+      const openQty = placed.order.qty; // 2.0
+
+      // 建仓成交 -> 持有 2.0 多 io:NVDA + 2.0 空 lighter:NVDA
+      await rig.engine.onHlUserFill(parseHlUserFillItem({
+        tid: 91001,
+        oid: 50001,
+        cloid: placed.cloid,
+        coin: 'io:NVDA',
+        px: String(placed.order.limit),
+        sz: String(openQty),
+        side: 'B',
+        time: rig.now(),
+      }, rig.now())!);
+      await rig.engine.waitLiveIdle();
+      assert.equal(rig.engine.positions()[0]?.qty, openQty);
+      const hedgesBeforeAdl = rig.hedgeIocCalls.length;
+      rig.setReadHedgePosImpl(async () => ({ qty: -openQty, at: rig.now() }));
+
+      // 1) 推送 HL 被动 ADL 卖出减仓 1.2 股 -> 立即触发 Lighter buy reduceOnly:true IOC 1.2 股！
+      const adlFill: HlUserFillEvent = parseHlUserFillItem({
+        tid: 91002,
+        oid: 99999,
+        coin: 'io:NVDA',
+        px: '201.00',
+        sz: '1.2',
+        side: 'A',
+        time: rig.now() + 50,
+        dir: 'Auto-Deleveraging',
+        startPosition: String(openQty),
+      }, rig.now() + 50)!;
+      assert.equal(adlFill.isAdl, true);
+
+      await rig.engine.onHlUserFill(adlFill);
+      // 重复推送同一 tid 必须 100% 幂等忽略
+      await rig.engine.onHlUserFill(adlFill);
+      await rig.engine.waitLiveIdle();
+
+      assert.equal(rig.hedgeIocCalls.length, hedgesBeforeAdl + 1, 'ADL 同步减仓必须精确发送一笔对侧 IOC，重复 tid 零重发');
+      const adlHedgeOrder = rig.hedgeIocCalls.at(-1)!.order;
+      assert.equal(adlHedgeOrder.side, 'buy');
+      assert.equal(adlHedgeOrder.reduceOnly, true);
+      assert.equal(adlHedgeOrder.qty, 1.2);
+      assert.equal(rig.engine.positions()[0]?.qty, Number((openQty - 1.2).toFixed(2)));
+      const v1 = rig.engine.view({ touch: false });
+      assert.equal(v1.liveStatus?.adlIncidents[0]?.status, 'done');
+      assert.equal(v1.trades[0]?.reason, 'adl_sync');
+
+      // 2) R3 失败路径：剩余 0.8 股再遭 ADL，但对侧 IOC 连续 0 成交直至达到 HL_ADL_MAX_ATTEMPTS (5 次) -> 必须有界停止并转 manual_review 人工确认！
+      let failAttempts = 0;
+      rig.setReadHedgePosImpl(async () => ({ qty: -0.8, at: rig.now() }));
+      rig.setHedgePlaceImpl(async (venue, order) => {
+        failAttempts++;
+        rig.hedgeIocCalls.push({ venue, order });
+        return { kind: 'done', filledQty: 0, avgPrice: null, note: 'IOC 未成交', iocMiss: true };
+      });
+      const adlFill2 = parseHlUserFillItem({
+        tid: 91003,
+        oid: 99998,
+        coin: 'io:NVDA',
+        px: '201.50',
+        sz: '0.8',
+        side: 'A',
+        time: rig.now() + 100,
+        dir: 'Auto-Deleveraging',
+        startPosition: '0.8',
+      }, rig.now() + 100)!;
+
+      await rig.engine.onHlUserFill(adlFill2);
+      await rig.engine.waitLiveIdle();
+
+      assert.equal(failAttempts, HL_ADL_MAX_ATTEMPTS, 'L084：ADL 对侧同步减仓必须严格受限于独立重试上限');
+      const v2 = rig.engine.view({ touch: false });
+      const lastIncident = v2.liveStatus?.adlIncidents.at(-1);
+      assert.equal(lastIncident?.status, 'manual_review');
+      assert.equal(lastIncident?.tier, 3, '连续未成交时应已递进至第 3 档保护限价');
+      assert.deepEqual(v2.liveStatus?.attentionPairs, ['lighter:NVDA|entropy:NVDA']);
+    } finally {
+      rig.cleanup();
+    }
+  });
+});
+
+describe('前端 M2 表单校验与参数同步（varlighter-maker-form.ts）', () => {
+  test('allowLive=true 时开放 mode=live、整点防毒护盾与 BBO 微切片配置，allowLive 缺省保持 M1 门禁兼容', () => {
+    assert.ok('fundingShieldThresholdBps' in FORM_LIMIT_RANGES);
+    const cfg = parseMakerConfig(
+      {
+        on: true,
+        mode: 'live',
+        limits: { fundingShieldPolicy: 'widen', fundingShieldThresholdBps: 2.0 },
+        pairs: {
+          'lighter:BTC|hl:BTC': { ...DEFAULT_MAKER_PAIR, enabled: true, bboClip: true, notionalUsd: 600 },
+        },
+      },
+      DEFAULT_MAKER_CONFIG,
+      { allowLive: true },
+    );
+    const form = makerConfigToForm(cfg, []);
+    assert.equal(form.mode, 'live');
+    assert.equal(form.limits.fundingShieldPolicy, 'widen');
+    assert.equal(form.pairs['lighter:BTC|hl:BTC']?.bboClip, true);
+
+    assert.equal(parseMakerConfigForm(form).ok, false, '未传 allowLive 时须拦截 live 模式兼容 M1 测试');
+    const parsedLive = parseMakerConfigForm(form, { allowLive: true });
+    assert.equal(parsedLive.ok, true);
+    if (parsedLive.ok) {
+      assert.equal(parsedLive.value.mode, 'live');
+      assert.equal(parsedLive.value.limits.fundingShieldPolicy, 'widen');
+      assert.equal(parsedLive.value.limits.fundingShieldThresholdBps, 2.0);
+      assert.equal(parsedLive.value.pairs['lighter:BTC|hl:BTC']?.bboClip, true);
+    }
+  });
+});

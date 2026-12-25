@@ -150,6 +150,7 @@ async function serveSplitControl(t, traceId) {
   controlRing.append(`页面资源热切换完成 v0.307.1`, { at: NOW - 90_000 });
 
   const home = homeViews('nonempty', NOW);
+  let jobs = 0;
   const host = {
     generatedAt: NOW,
     cpu: { usagePercent: 24.5, cores: 8, loadAverage: [0.6, 0.5, 0.4] },
@@ -181,7 +182,7 @@ async function serveSplitControl(t, traceId) {
         const status = home.status();
         return { ...status, health: { ...status.health, loops: status.health.loops.map(loop => ({ ...loop, name: '两腿任务循环' })) } };
       },
-      inFlightJobs: () => 0,
+      inFlightJobs: () => jobs,
       host: async () => host,
       metricsHistory: range => buildMetricsView(range),
       logs: (filter, before, limit) => serviceLog.page({ filter, before, limit }),
@@ -205,8 +206,31 @@ async function serveSplitControl(t, traceId) {
     assert.ok([302, 303].includes(response.status()), 'split control fixture session');
     await response.dispose();
   }
-  return { origin, login };
+  return { origin, login, setJobs(n) { jobs = n; } };
 }
+
+test('后台循环从空闲恢复时先核实在途数，旧快照不冒充当前任务', async t => {
+  const site = await serveSplitControl(t, 'req-obs-resume');
+  const page = await openPage(t, browser, site, viewport);
+  await page.clock.install({ time: new Date(NOW - 60_000) });
+  await page.clock.pauseAt(new Date(NOW));
+  await openStatusWithPausedClock(page, site.origin + '/#/status');
+  const panel = page.locator('[data-status-health]');
+  await panel.getByText('在途任务 0 个', { exact: true }).waitFor();
+  await hidden(page, true);
+  site.setJobs(3);
+  const request = await nextRequest(page, '**/api/status*');
+  await hidden(page, false);
+  const held = await request.taken;
+  await panel.getByText('在途任务数待核实').waitFor();
+  await panel.getByText(/上次检查/).waitFor();
+  assert.doesNotMatch(await panel.innerText(), /在途任务 0 个|秒前/);
+  await held.continue();
+  await panel.getByText('在途任务 3 个', { exact: true }).waitFor();
+  await page.context().setOffline(true);
+  await panel.getByText('在途任务数待核实').waitFor();
+  assert.doesNotMatch(await panel.innerText(), /在途任务 3 个/);
+});
 
 test('采样跨期、离线与等待恢复响应时不显示当前健康，缺口间的单点可见', async t => {
   const site = await serveSplitControl(t, 'req-obs-recovery');

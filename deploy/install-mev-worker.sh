@@ -23,6 +23,12 @@ UNIT_FILE=${MEV_WORKER_UNIT_FILE:-/etc/systemd/system/$SERVICE.service}
 RELEASE_BASE=${MEV_WORKER_RELEASE_BASE:-https://github.com/$REPO/releases}
 TEST_MODE=${TP_TEST_MODE:-0}
 UNIT_DIR=$(dirname "$UNIT_FILE")
+worker_ctl=systemctl
+if [[ "$TEST_MODE" == 1 ]]; then
+  # 离线回滚测试显式传入替身路径，普通测试跳过服务操作。
+  worker_ctl=${TP_TEST_MEV_SYSTEMCTL:-}
+  HEALTH_WAIT_S=1
+fi
 
 log() { printf '[mev-worker] %s\n' "$*" 2>/dev/null || true; }
 join() { local out='' item; for item in "$@"; do out+="${out:+、}$item"; done; printf '%s' "$out"; }
@@ -219,7 +225,26 @@ chmod 700 "$work_dir"
 backup_dir=''
 previous_dir=''
 was_active=0
+was_enabled=not-found
+activation_started=0
 rollback_armed=0
+
+# 与巡检安装器一样，单次读取两种状态。拒绝无法原样恢复的过渡态、屏蔽单元和查询错误。
+read_worker_state() {
+  local snapshot rc=0 load='' active='' enabled=unread key value
+  snapshot=$("$worker_ctl" show --all -p LoadState -p ActiveState -p UnitFileState "$SERVICE.service") || rc=$?
+  while IFS='=' read -r key value; do
+    case $key in LoadState) load=$value ;; ActiveState) active=$value ;; UnitFileState) enabled=$value ;; esac
+  done <<<"$snapshot"
+  if [[ $load == not-found && $active == inactive && ( -z $enabled || $enabled == not-found ) && ! -e $UNIT_FILE && ! -L $UNIT_FILE ]]; then
+    service_running=0
+    service_enabled=not-found
+    [[ $rc == 0 || $rc == 4 ]]; return
+  fi
+  [[ $rc == 0 && $load == loaded && -f $UNIT_FILE ]] || return 1
+  case $active in active) service_running=1 ;; inactive|failed) service_running=0 ;; *) return 1 ;; esac
+  case $enabled in enabled|enabled-runtime|disabled) service_enabled=$enabled ;; *) return 1 ;; esac
+}
 
 restore_atomic() {
   local src=$1 dst=$2 tmp
@@ -235,31 +260,33 @@ rollback_worker() {
   [[ -n "$backup_dir" && -d "$backup_dir" ]] || return 0
   local restore_failed=0
   log '正在原子回滚 MEV Worker 至切换前版本与配置...'
-  if [[ "$TEST_MODE" != 1 ]] && ! ((was_active)) && [[ ! -f "$backup_dir/unit.service" ]] && [[ -f "$UNIT_FILE" ]]; then
-    # 首次安装回滚：必须在删除 $UNIT_FILE 之前先停止并取消启用服务，否则 systemd daemon-reload 后 disable --now 必因 Unit file 不存在报错；
-    # 若回滚发生在 systemd 尚未加载/启用该单元之前，容忍 disable --now 退出码但仍校验服务未处于运行或启用态。
-    steady systemctl disable --now "$SERVICE" >/dev/null 2>&1 || {
-      if systemctl is-active --quiet "$SERVICE" || systemctl is-enabled --quiet "$SERVICE" 2>/dev/null; then
-        restore_failed=1
-      fi
-    }
+  if ((activation_started)); then
+    # 必须趁候选单元还在时停止它，并移除本轮可能新增的持久启用链接。原持久链接保留。
+    steady "$worker_ctl" stop "$SERVICE" || restore_failed=1
+    if [[ $was_enabled != enabled ]]; then
+      steady "$worker_ctl" disable "$SERVICE" >/dev/null || restore_failed=1
+    fi
   fi
   restore_atomic "$backup_dir/config.json" "$CONF_DIR/config.json" || restore_failed=1
   restore_atomic "$backup_dir/secrets.json" "$CONF_DIR/secrets.json" || restore_failed=1
   restore_atomic "$backup_dir/unit.service" "$UNIT_FILE" || restore_failed=1
-  if [[ -n "$previous_dir" && -d "$previous_dir" ]]; then
+  if [[ -n "$previous_dir" ]]; then
     if ! (ln -sfn -- "$previous_dir" "$APP_DIR/.current.next" && mv -Tf -- "$APP_DIR/.current.next" "$APP_DIR/current"); then
       restore_failed=1
     fi
   else
     rm -f -- "$APP_DIR/current" || restore_failed=1
   fi
-  if [[ "$TEST_MODE" != 1 ]]; then
-    steady systemctl daemon-reload || restore_failed=1
-    if ((was_active)); then
-      steady systemctl restart "$SERVICE" || restore_failed=1
-    elif [[ -f "$backup_dir/unit.service" ]]; then
-      steady systemctl disable --now "$SERVICE" >/dev/null 2>&1 || restore_failed=1
+  if [[ -n $worker_ctl ]]; then
+    steady "$worker_ctl" daemon-reload || return 1
+    if ((activation_started && !restore_failed)); then
+      if [[ $was_enabled == enabled-runtime ]]; then
+        steady "$worker_ctl" enable --runtime "$SERVICE" >/dev/null || restore_failed=1
+      fi
+      if ((was_active)); then
+        steady "$worker_ctl" restart "$SERVICE" || restore_failed=1
+      fi
+      read_worker_state && [[ $service_running == "$was_active" && $service_enabled == "$was_enabled" ]] || restore_failed=1
     fi
   fi
   return "$restore_failed"
@@ -546,8 +573,10 @@ current_target=$(readlink -f -- "$APP_DIR/current" 2>/dev/null || true)
 current_worker_sha=$(cat "$APP_DIR/current/.mev-worker-sha256" 2>/dev/null || true)
 release_real=$(readlink -f -- "$release_dir")
 service_running=1
-if [[ "$TEST_MODE" != 1 ]]; then
-  systemctl is-active --quiet "$SERVICE" || service_running=0
+if [[ -n $worker_ctl ]]; then
+  read_worker_state || fail '无法确认 MEV Worker 原有运行状态与启用方式，已停止切换'
+  was_active=$service_running
+  was_enabled=$service_enabled
 fi
 
 if [[ "$desired_applied" == "$prev_applied" && -n "$current_target" && -d "$current_target" && "$current_worker_sha" == "$worker_code_sha" &&
@@ -564,8 +593,7 @@ fi
 # ---- 7. 备份原件、开启回滚守卫、原子替换、重启与健康检查 -------------------------
 backup_dir=$(mktemp -d "$APP_DIR/.backup.XXXXXXXX")
 chmod 700 "$backup_dir"
-if [[ -L "$APP_DIR/current" ]]; then previous_dir=$(readlink "$APP_DIR/current" || true); fi
-if [[ "$TEST_MODE" != 1 ]] && systemctl is-active --quiet "$SERVICE"; then was_active=1; fi
+if [[ -L "$APP_DIR/current" ]]; then previous_dir=$(readlink "$APP_DIR/current"); fi
 [[ ! -f "$CONF_DIR/config.json" ]] || cp --preserve=all -- "$CONF_DIR/config.json" "$backup_dir/config.json"
 [[ ! -f "$CONF_DIR/secrets.json" ]] || cp --preserve=all -- "$CONF_DIR/secrets.json" "$backup_dir/secrets.json"
 [[ ! -f "$UNIT_FILE" ]] || cp --preserve=all -- "$UNIT_FILE" "$backup_dir/unit.service"
@@ -590,10 +618,11 @@ updated+=("配置与 systemd 单元")
   IFS= read -r GENERATED_TOKEN || true
 } <"$staged_meta"
 
-if [[ "$TEST_MODE" != 1 ]]; then
-  steady systemctl daemon-reload || fail 'systemctl daemon-reload 失败，已自动回滚'
-  steady systemctl enable "$SERVICE" >/dev/null || fail "systemctl enable $SERVICE 失败，已自动回滚"
-  steady systemctl restart "$SERVICE" || fail "systemctl restart $SERVICE 失败，已自动回滚"
+if [[ -n $worker_ctl ]]; then
+  steady "$worker_ctl" daemon-reload || fail 'systemctl daemon-reload 失败，开始自动回滚'
+  activation_started=1
+  steady "$worker_ctl" enable "$SERVICE" >/dev/null || fail "systemctl enable $SERVICE 失败，开始自动回滚"
+  steady "$worker_ctl" restart "$SERVICE" || fail "systemctl restart $SERVICE 失败，开始自动回滚"
   probe_host=${CFG_LISTEN%:*}
   probe_port=${CFG_LISTEN##*:}
   probe_host=${probe_host#[}
@@ -602,13 +631,13 @@ if [[ "$TEST_MODE" != 1 ]]; then
   if [[ "$probe_host" == '::' ]]; then probe_host='[::1]'; elif [[ "$probe_host" == *:* ]]; then probe_host="[$probe_host]"; fi
   healthy=0
   for ((i = 0; i < HEALTH_WAIT_S * 2; i++)); do
-    if systemctl is-active --quiet "$SERVICE" && curl --noproxy '*' -fsS --max-time 2 "http://${probe_host}:${probe_port}/healthz" >/dev/null 2>&1; then
+    if "$worker_ctl" is-active --quiet "$SERVICE" && curl --noproxy '*' -fsS --max-time 2 "http://${probe_host}:${probe_port}/healthz" >/dev/null 2>&1; then
       healthy=1; break
     fi
     sleep 0.5
   done
   if ((!healthy)); then
-    fail "$SERVICE 启动后 ${HEALTH_WAIT_S}s 内未通过 /healthz 健康检查，已自动回滚。请查看：journalctl -u $SERVICE -n 50 --no-pager"
+    fail "$SERVICE 启动后 ${HEALTH_WAIT_S}s 内未通过 /healthz 健康检查，开始自动回滚。请查看：journalctl -u $SERVICE -n 50 --no-pager"
   fi
   updated+=("重启并验证 $SERVICE")
 fi

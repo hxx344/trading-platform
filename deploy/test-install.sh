@@ -863,7 +863,130 @@ SH
   bash "$package/install-mev-worker.sh" --uninstall >"$tmp/out" 2>&1 && status=0 || status=$?
   check 'install-mev-worker.sh --uninstall 移除服务与程序并保留配置与数据目录' '[[ $status -eq 0 && ! -e "$mw_unit" && ! -e "$mw_app" && -f "$mw_etc/secrets.json" && -d "$mw_var" ]]'
 }
-if [[ $part == 8 ]]; then start_install_batch "$tmp/mw" run_mev_worker_checks; fi
+# Exercise the signed installer in its own sandbox. Keep /etc and /run links independent, including dangling links
+# after a bad rollback. Stopping a unit must not disable it and enabling it must not start it.
+run_mev_rollback_checks() {
+  local package="$tmp/a" status fault running enabled
+  local tmp=$1
+  local -x MEV_WORKER_APP_DIR="$tmp/opt" MEV_WORKER_CONF_DIR="$tmp/etc" MEV_WORKER_DATA_DIR="$tmp/var" MEV_WORKER_UNIT_FILE="$tmp/worker.service"
+  local -x TMPDIR="$tmp" NODE_COMPILE_CACHE="$tmp/node-compile-cache" TP_TEST_MEV_SYSTEMCTL="$tmp/bin/systemctl"
+  local -x PATH="$tmp/bin:$PATH"
+  mkdir "$tmp/bin"
+  cat >"$TP_TEST_MEV_SYSTEMCTL" <<'SH'
+#!/bin/bash
+set -eu
+cd "$TMPDIR"
+unit=$MEV_WORKER_UNIT_FILE
+case $1 in
+  show)
+    if [[ ! -f $unit ]]; then
+      printf 'LoadState=not-found\nActiveState=inactive\nUnitFileState=\n'
+      exit 4
+    fi
+    enabled=disabled
+    if [[ -L persistent ]]; then enabled=enabled
+    elif [[ -L temporary ]]; then enabled=enabled-runtime; fi
+    printf 'LoadState=loaded\nActiveState=%s\nUnitFileState=%s\n' "$(<running)" "$enabled"
+    ;;
+  daemon-reload) ;;
+  is-active) [[ $(<running) == active ]] ;;
+  enable)
+    [[ -f $unit ]]
+    if [[ $2 == --runtime ]]; then ln -sfn "$unit" temporary
+    else ln -sfn "$unit" persistent; fi
+    ;;
+  disable)
+    [[ -f $unit ]]
+    if [[ ! -e ignore-disable ]]; then rm -f persistent; fi
+    ;;
+  stop) [[ -f $unit ]]; echo inactive >running ;;
+  restart)
+    [[ -f $unit ]]
+    if [[ $(readlink "$MEV_WORKER_APP_DIR/current") != previous ]]; then
+      [[ -L persistent ]] && ! cmp -s "$unit" original.service || exit 2
+      touch restarted
+      if [[ $FAIL_AT == restart ]]; then echo failed >running; exit 1; fi
+    else
+      cmp -s "$unit" original.service
+    fi
+    echo active >running
+    ;;
+  *) exit 2 ;;
+esac
+SH
+  cat >"$tmp/bin/curl" <<'SH'
+#!/bin/bash
+[[ ${!#} == http://127.0.0.1:4735/healthz && $FAIL_AT == health ]] && touch "$TMPDIR/probed"
+exit 1
+SH
+  printf '#!/bin/bash\n[[ $1 == 0.5 ]]\n' >"$tmp/bin/sleep"
+  chmod +x "$tmp/bin/"*
+  inject_failure() {
+    rm -f "$tmp/restarted" "$tmp/probed"
+    printf '%s\n\n' "$mev_key" | FAIL_AT="$fault" bash "$package/install-mev-worker.sh" --package "$package" --key-stdin \
+      --owner "$mev_owner" --rpc-url "$mev_rpc" --worker-id candidate >"$tmp/out" 2>&1 && status=0 || status=$?
+  }
+  reached_failure() {
+    [[ $status -ne 0 && -f "$tmp/restarted" ]] && ! grep -q '未能完整恢复' "$tmp/out" || return 1
+    if [[ $fault == restart ]]; then grep -q 'systemctl restart .*失败' "$tmp/out" && [[ ! -e "$tmp/probed" ]]
+    else grep -q '未通过 /healthz' "$tmp/out" && [[ -f "$tmp/probed" ]]; fi
+  }
+  echo inactive >"$tmp/running"
+  for fault in restart health; do
+    inject_failure
+    check "MEV Worker 首装 $fault 失败后已停止且移除新单元、链接、配置和密钥" \
+      'reached_failure && [[ $(<"$tmp/running") == inactive && ! -L "$tmp/persistent" && ! -L "$tmp/temporary" && ! -f "$MEV_WORKER_UNIT_FILE" && ! -L "$tmp/opt/current" && ! -e "$tmp/etc/config.json" && ! -e "$tmp/etc/secrets.json" ]]'
+  done
+  # The previous deployment uses a relative link and differs from the candidate in every restored file.
+  mkdir "$tmp/opt/previous"
+  ln -s previous "$tmp/opt/current"
+  printf '[Unit]\nDescription=Old worker\n[Service]\nExecStart=/usr/bin/true\n[Install]\nWantedBy=multi-user.target\n' >"$tmp/original.service"
+  printf '{"workerId":"old"}\n' >"$tmp/config.json"
+  printf '{}\n' >"$tmp/secrets.json"
+  cp "$tmp/original.service" "$MEV_WORKER_UNIT_FILE"
+  cp "$tmp/"{config,secrets}.json "$tmp/etc/"
+  chmod 600 "$tmp/etc/secrets.json"
+  original_state() {
+    [[ $(<"$tmp/running") == "$running" && $(readlink "$tmp/opt/current") == previous ]] || return 1
+    cmp -s "$MEV_WORKER_UNIT_FILE" "$tmp/original.service" && cmp -s "$tmp/etc/config.json" "$tmp/config.json" && cmp -s "$tmp/etc/secrets.json" "$tmp/secrets.json" || return 1
+    case $enabled in
+      enabled) [[ -L "$tmp/persistent" && ! -L "$tmp/temporary" ]] ;;
+      enabled-runtime) [[ ! -L "$tmp/persistent" && -L "$tmp/temporary" ]] ;;
+      disabled) [[ ! -L "$tmp/persistent" && ! -L "$tmp/temporary" ]] ;;
+    esac
+  }
+  for fault in restart health; do
+    for running in active inactive; do
+      for enabled in enabled disabled enabled-runtime; do
+        echo "$running" >"$tmp/running"
+        rm -f "$tmp/persistent" "$tmp/temporary"
+        if [[ $enabled == enabled ]]; then ln -s "$MEV_WORKER_UNIT_FILE" "$tmp/persistent"
+        elif [[ $enabled == enabled-runtime ]]; then ln -s "$MEV_WORKER_UNIT_FILE" "$tmp/temporary"; fi
+        inject_failure
+        check "MEV Worker $fault 失败后恢复原文件、current、$running + $enabled" 'reached_failure && original_state'
+      done
+    done
+  done
+  # Never guess a transitioning service's state or trust a successful disable without reading back both states.
+  fault=restart
+  enabled=disabled
+  rm -f "$tmp/persistent" "$tmp/temporary"
+  running=activating
+  echo "$running" >"$tmp/running"
+  inject_failure
+  check 'MEV Worker 过渡状态不切换、不重启' \
+    '[[ $status -ne 0 && ! -f "$tmp/restarted" ]] && grep -q "无法确认 MEV Worker 原有运行状态" "$tmp/out" && original_state'
+  echo inactive >"$tmp/running"
+  touch "$tmp/ignore-disable"
+  inject_failure
+  local -a backups=("$tmp/opt"/.backup.*)
+  check 'MEV Worker 假成功的禁用命令被回读发现，保留私有备份' \
+    '[[ $status -ne 0 && -f "$tmp/restarted" && -L "$tmp/persistent" && ${#backups[@]} == 1 && $(stat -c %a "${backups[0]}") == 700 ]] && grep -q "未能完整恢复" "$tmp/out" && grep -Fq "${backups[0]}" "$tmp/out" && cmp -s "${backups[0]}/secrets.json" "$tmp/secrets.json"'
+}
+if [[ $part == 8 ]]; then
+  start_install_batch "$tmp/mw" run_mev_worker_checks
+  start_install_batch "$tmp/mw-rollback" run_mev_rollback_checks
+fi
 # Keep local and remote MEV configuration in sequence on the same host.
 cp -p "$TP_CONF_DIR/config.json" "$tmp/config.before"; cp -p "$TP_CONF_DIR/secrets.json" "$tmp/secrets.before"
 run --package "$tmp/a" --mev-executor "$mev_executor" && status=0 || status=$?
@@ -917,8 +1040,9 @@ check '重复 --set-mev-remote 空行沿用令牌、不联网且无变化' '[[ $
 TP_RELEASE_BASE=https://127.0.0.1:9/none run --unset-mev && status=0 || status=$?
 check '--unset-mev 清除远端 MEV 配置并回到开启前' '[[ $status -eq 0 ]] && ! grep -q "\"mev\"" "$TP_CONF_DIR/config.json" "$TP_CONF_DIR/secrets.json"'
 if [[ $part == all ]]; then
-  mkdir -p "$tmp/mw"
+  mkdir -p "$tmp/mw" "$tmp/mw-rollback"
   run_mev_worker_checks "$tmp/mw"
+  run_mev_rollback_checks "$tmp/mw-rollback"
 else
   wait_install_batches
 fi

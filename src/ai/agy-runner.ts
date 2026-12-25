@@ -151,10 +151,9 @@ export function parseAgyStreamResult(stdout: string, stderr: string): { ok: true
   return { ok: true, output, ...(conversationId ? { conversationId } : {}), ...(usage ? { usage } : {}) };
 }
 
-function terminateChild(child: ChildProcessWithoutNullStreams, onForceSettled?: () => void): void {
+function terminateChild(child: ChildProcessWithoutNullStreams, onForceSettled: () => void): () => void {
   const pid = child.pid;
   try { child.stdin.destroy(); } catch { /* ignore */ }
-  if (!pid || child.exitCode !== null || child.signalCode !== null) return;
   const killWinTree = () => {
     try {
       const killer = spawn('taskkill', ['/T', '/F', '/PID', String(pid)], {
@@ -167,28 +166,30 @@ function terminateChild(child: ChildProcessWithoutNullStreams, onForceSettled?: 
     } catch { /* best effort */ }
   };
   const send = (sig: NodeJS.Signals) => {
-    try {
-      if (process.platform !== 'win32') process.kill(-pid, sig);
-      else {
-        child.kill(sig);
-        if (sig === 'SIGKILL') killWinTree();
-      }
-    } catch {
-      try { child.kill(sig); } catch { /* already exited */ }
-      if (process.platform === 'win32' && sig === 'SIGKILL') killWinTree();
+    if (!pid) return;
+    // POSIX detached spawn owns a process group. Its leader may already have exited while a descendant
+    // still holds the pipes. Only a direct PID signal (including taskkill) requires the leader to be alive.
+    if (process.platform !== 'win32') {
+      try { process.kill(-pid, sig); return; } catch { /* try the live child below */ }
     }
+    if (child.exitCode !== null || child.signalCode !== null) return;
+    if (process.platform === 'win32' && sig === 'SIGKILL') killWinTree();
+    try { child.kill(sig); } catch { /* already exited */ }
   };
   send('SIGTERM');
+  let settleGuard: NodeJS.Timeout | undefined;
   const force = setTimeout(() => {
-    if (child.exitCode === null && child.signalCode === null) send('SIGKILL');
+    send('SIGKILL');
+    settleGuard = setTimeout(onForceSettled, POST_KILL_SETTLE_MS);
     try { child.stdout.destroy(); } catch { /* ignore */ }
     try { child.stderr.destroy(); } catch { /* ignore */ }
-    if (onForceSettled) {
-      const settleGuard = setTimeout(onForceSettled, POST_KILL_SETTLE_MS);
-      settleGuard.unref?.();
-    }
   }, KILL_GRACE_MS);
-  force.unref?.();
+  return () => {
+    clearTimeout(force);
+    clearTimeout(settleGuard);
+    // A descendant might close its pipes on TERM without exiting. Never leave a delayed kill for a reused PID.
+    if (!settleGuard && process.platform !== 'win32') send('SIGKILL');
+  };
 }
 
 export interface AgyCliRunnerOptions {
@@ -265,10 +266,12 @@ export function createAgyCliRunner(options: AgyCliRunnerOptions): AiRunner {
           // Wall-clock deadline via anySignal (L206): grace beyond --print-timeout so agy can finish flushing JSON.
           const combined = anySignal([request.signal], effectiveTimeoutMs + timeoutGraceMs);
           let child: ChildProcessWithoutNullStreams;
+          let finishTermination: (() => void) | undefined;
           const finish = (result: AiRunResult) => {
             if (settled) return;
             settled = true;
             combined.removeEventListener('abort', onAbort);
+            finishTermination?.();
             resolve(result);
           };
 
@@ -284,10 +287,16 @@ export function createAgyCliRunner(options: AgyCliRunnerOptions): AiRunner {
             }
           };
 
-          const onAbort = () => {
-            abortReason = request.signal.aborted ? 'cancelled' : 'timeout';
-            if (child) terminateChild(child, forceSettleAborted);
+          const abort = (reason: NonNullable<typeof abortReason>) => {
+            if (settled || abortReason !== null) return;
+            abortReason = reason;
+            finishTermination = terminateChild(child, forceSettleAborted);
+            if (reason === 'output_limit') {
+              child.stdout.destroy();
+              child.stderr.destroy();
+            }
           };
+          const onAbort = () => abort(request.signal.aborted ? 'cancelled' : 'timeout');
 
           try {
             child = spawn(bin, args, {
@@ -312,27 +321,21 @@ export function createAgyCliRunner(options: AgyCliRunnerOptions): AiRunner {
           combined.addEventListener('abort', onAbort, { once: true });
           if (combined.aborted) onAbort();
 
-          const onOutputLimit = () => {
-            if (abortReason !== null) return;
-            abortReason = 'output_limit';
-            terminateChild(child, forceSettleAborted);
-            try { child.stdout.destroy(); } catch { /* ignore */ }
-            try { child.stderr.destroy(); } catch { /* ignore */ }
-          };
-
           child.stdout.on('data', (chunk: Buffer) => {
+            if (abortReason !== null) return;
             stdoutBytes += chunk.length;
             if (stdoutBytes > maxStdout) {
-              onOutputLimit();
+              abort('output_limit');
               return;
             }
             stdoutChunks.push(chunk);
           });
           child.stderr.on('data', (chunk: Buffer) => {
+            if (abortReason !== null) return;
             stderrBytes += chunk.length;
             if (stderrBytes > maxStderr) {
               // Cap stderr without discarding the tail signal if stdout stays valid, or stop runaway stderr.
-              if (stderrBytes > maxStderr * 2) onOutputLimit();
+              if (stderrBytes > maxStderr * 2) abort('output_limit');
               return;
             }
             stderrChunks.push(chunk);
@@ -341,6 +344,7 @@ export function createAgyCliRunner(options: AgyCliRunnerOptions): AiRunner {
           child.stdin.end(JSON.stringify({ event: 'user', message: { content: request.prompt } }) + '\n');
 
           child.on('error', error => {
+            if (abortReason !== null) return; // A failed signal must not release the gate before cleanup.
             const code = (error as NodeJS.ErrnoException)?.code;
             finish({
               ok: false,
@@ -351,19 +355,9 @@ export function createAgyCliRunner(options: AgyCliRunnerOptions): AiRunner {
           });
 
           child.on('close', (code, signal) => {
+            if (settled) return;
+            if (abortReason !== null) return forceSettleAborted();
             const durationMs = Math.max(0, now() - started);
-            if (abortReason === 'cancelled') {
-              finish({ ok: false, kind: 'cancelled', message: '分析已取消', durationMs });
-              return;
-            }
-            if (abortReason === 'timeout') {
-              finish({ ok: false, kind: 'timeout', message: `agy 分析超过 ${timeoutSec} 秒已强制终止`, durationMs });
-              return;
-            }
-            if (abortReason === 'output_limit') {
-              finish({ ok: false, kind: 'output_limit', message: 'agy 输出超过大小上限已终止', durationMs });
-              return;
-            }
             const stdout = Buffer.concat(stdoutChunks).toString('utf8');
             const stderr = Buffer.concat(stderrChunks).toString('utf8');
             const parsed = parseAgyStreamResult(stdout, stderr);

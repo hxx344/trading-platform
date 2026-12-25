@@ -816,7 +816,7 @@ test('P2-19：mev-worker-deploy.json 严格结构校验、原子写落盘且启�
   mev2.shutdown();
 });
 
-test('R3 #90 P1-4: install-mev-worker.sh 首次安装回滚先 disable --now 再删 unit 与 daemon-reload，restore_atomic 保留 rm 退出码', () => {
+test('R3 #90 / #277: install-mev-worker.sh 首次失败先停止并禁用再删 unit 与 daemon-reload，restore_atomic 保留 rm 退出码', () => {
   const scriptPath = join(process.cwd(), 'deploy', 'install-mev-worker.sh');
   const script = readFileSync(scriptPath, 'utf8').replace(/\r\n/g, '\n');
 
@@ -824,16 +824,17 @@ test('R3 #90 P1-4: install-mev-worker.sh 首次安装回滚先 disable --now 再
   assert.match(script, /if \[\[ ! -f "\$src" \]\]; then rm -f -- "\$dst"; return \$\?; fi/);
   assert.doesNotMatch(script, /if \[\[ ! -f "\$src" \]\]; then rm -f -- "\$dst"; return 0; fi/);
 
-  // 2) rollback_worker 首次安装回滚（!was_active 且无 backup_dir/unit.service）：
-  //    先于 restore_atomic "$backup_dir/unit.service" "$UNIT_FILE" 执行 systemctl disable --now "$SERVICE"，
-  //    且删 unit 并 daemon-reload 后仅在存在备份 unit 时才再次执行 disable --now。
+  // 2) 首次安装没有持久链接。停服和移除候选链接都必须早于删除 unit，不能在删除后再 disable。
+  //    deploy/test-install.sh 第 8 部分另外核对首次安装、六种原状态的重启与健康检查故障。
   const fnMatch = script.match(/rollback_worker\(\)\s*\{[\s\S]*?\n\}/);
   assert.ok(fnMatch, '未找到 rollback_worker() 函数定义');
   const body = fnMatch[0];
-  const preDisableIdx = body.indexOf('steady systemctl disable --now "$SERVICE"');
+  const preStopIdx = body.indexOf('steady "$worker_ctl" stop "$SERVICE"');
+  const preDisableIdx = body.indexOf('steady "$worker_ctl" disable "$SERVICE"');
   const restoreUnitIdx = body.indexOf('restore_atomic "$backup_dir/unit.service" "$UNIT_FILE"');
-  const daemonReloadIdx = body.indexOf('steady systemctl daemon-reload');
-  assert.ok(preDisableIdx > 0 && restoreUnitIdx > preDisableIdx, '首次安装回滚必须在删除 $UNIT_FILE 前执行 systemctl disable --now');
+  const daemonReloadIdx = body.indexOf('steady "$worker_ctl" daemon-reload');
+  assert.ok(preStopIdx > 0 && preDisableIdx > preStopIdx && restoreUnitIdx > preDisableIdx, '首次安装回滚必须在删除 $UNIT_FILE 前先停止再禁用');
   assert.ok(daemonReloadIdx > restoreUnitIdx, 'daemon-reload 必须在恢复/删除 $UNIT_FILE 之后执行');
-  assert.match(body, /elif \[\[ -f "\$backup_dir\/unit\.service" \]\]; then\s+steady systemctl disable --now "\$SERVICE"/);
+  assert.doesNotMatch(body.slice(restoreUnitIdx), /\bdisable\b/);
+  assert.match(body.slice(daemonReloadIdx), /enabled-runtime[\s\S]*enable --runtime[\s\S]*if \(\(was_active\)\); then\s+steady "\$worker_ctl" restart/);
 });

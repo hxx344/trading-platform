@@ -42,6 +42,12 @@
 - `src/ai/agy-runner.ts` 统一承载 `createAgyCliRunner`、`buildSafeChildEnv`、`parseAgyStreamResult`、`isAuthExpiredMessage` 与环境变量 `TP_AI_BIN`/`TP_AI_HOME`（未设时回退 `TP_OPTIONS_AI_BIN`/`TP_OPTIONS_AI_HOME`）。
 - `src/service/main.ts` 创建单个进程级 `createAiExecutionGate()`，通过 `withAiExecutionGate` 同时包装期权 AI 与每日汇报两个运行器：双方保留各自独立的 `0o700` 工作目录（`options-ai-work` / `daily-report-work`），排队期间响应 `AbortSignal` 与总壁钟超时，避免并发争抢同一 `agy` 登录态。
 
+### 父进程退出后仍有后代占用输出管道（#282，R3）
+
+- 日报与期权 AI 共用的 `src/ai/agy-runner.ts` 在取消、超时或输出超限后，即使父进程已退出，仍清理管道并在 Linux 终止本次运行的独立进程组。正常完成仍等管道关闭后再解析末尾结果。
+- 从中止开始，预留 3 秒退出时间，再强制终止并关闭管道。若仍未收到关闭事件，最多再等 1.5 秒就返回最初的失败原因。执行服务单元 `deploy/trading-platform.service` 设置 `TimeoutStopSec=30`。应用停服时，日报先中止生成，模块关闭后才释放写入租约。
+- `test/agy-shutdown.test.ts` 用离线进程树、临时日报库和执行器替身核对超时、停服、重复中止和关停顺序。不更改执行器租约、模型权限、凭据传递或日报格式。回退至 `v0.381.0` 无需迁移数据，旧版本仍可能等待后代关闭管道。
+
 ## 3 独立飞书日报机器人（`daily-report-robot.json`）
 
 - 校验复用 `src/service/config.ts` 导出的 `FEISHU_HOOK`（仅放行 `open.feishu.cn` / `open.larksuite.com` 自定义机器人 Webhook，防 SSRF）与 `FEISHU_SECRET_RE`。

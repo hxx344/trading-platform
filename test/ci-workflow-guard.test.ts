@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { execFile } from 'node:child_process';
+import { execFile, execFileSync } from 'node:child_process';
 import { createHash, createPublicKey } from 'node:crypto';
 import { copyFileSync, mkdirSync, mkdtempDisposableSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:http';
@@ -27,6 +27,39 @@ import {
 const rootDir = fileURLToPath(new URL('..', import.meta.url));
 const rootFile = (rel: string) => readFileSync(fileURLToPath(new URL(`../${rel}`, import.meta.url)), 'utf8').replace(/\r\n/g, '\n');
 
+const readLfGuardedFile = (rel: string): Buffer => {
+  const raw = readFileSync(fileURLToPath(new URL(`../${rel}`, import.meta.url)));
+  let indexBlob: Buffer | null = null;
+  try {
+    indexBlob = execFileSync('git', ['show', `:${rel}`], { cwd: rootDir, maxBuffer: 16 * 1024 * 1024 });
+  } catch {
+    indexBlob = null;
+  }
+  if (indexBlob !== null) {
+    assert.equal(indexBlob.includes(13), false, `${rel} 的 git 索引对象必须保持 LF 换行`);
+  }
+  if (process.platform !== 'win32') {
+    assert.equal(raw.includes(13), false, `${rel} 必须保持 LF 换行`);
+    return raw;
+  }
+  let autocrlf = '';
+  try {
+    autocrlf = execFileSync('git', ['config', '--get', 'core.autocrlf'], { cwd: rootDir, encoding: 'utf8' }).trim().toLowerCase();
+  } catch {
+    autocrlf = '';
+  }
+  if (autocrlf !== 'true' || indexBlob === null) {
+    assert.equal(raw.includes(13), false, `${rel} 必须保持 LF 换行`);
+    return raw;
+  }
+  for (let i = 0; i < raw.length; i++) {
+    if (raw[i] === 13 && raw[i + 1] !== 10) {
+      assert.fail(`${rel} 不得包含独立 CR 字节`);
+    }
+  }
+  return Buffer.from(raw.toString('latin1').replace(/\r\n/g, '\n'), 'latin1');
+};
+
 test('发布权限隔离，所有安装入口与签名作业共用同一公钥，首次安装指令固定引导器摘要', () => {
   const release = rootFile('.github/workflows/release.yml');
   for (const file of ['.github/workflows/ci.yml', '.github/workflows/release.yml', '.github/workflows/ci-perf-guard.yml', '.github/workflows/ci-retry.yml', '.github/actions/setup/action.yml']) {
@@ -48,8 +81,7 @@ test('发布权限隔离，所有安装入口与签名作业共用同一公钥�
   for (const file of ['deploy/bootstrap.sh', 'deploy/install.sh', 'deploy/install-watch.sh', 'deploy/install-mev-worker.sh', 'src/service/update-helper.ts']) {
     assert.equal(/RELEASE_PUBLIC_KEY\s*=\s*'([^']+)'/.exec(rootFile(file))?.[1], key, file);
   }
-  const bootstrapRaw = readFileSync(fileURLToPath(new URL('../deploy/bootstrap.sh', import.meta.url)));
-  assert.equal(bootstrapRaw.includes(13), false, 'deploy/bootstrap.sh 必须保持 LF 换行');
+  const bootstrapRaw = readLfGuardedFile('deploy/bootstrap.sh');
   assert.ok(bootstrapRaw.at(-1) === 10 && bootstrapRaw.at(-2) !== 10, 'deploy/bootstrap.sh 末尾必须恰好保留单个 LF 换行以匹配 printf 校验');
   const bootstrapText = rootFile('deploy/bootstrap.sh');
   assert.match(bootstrapText, /IFS= read -r -d '' _ <"\$dir\/SHA256SUMS"/, 'bootstrap.sh 须拒绝含 NUL 字节的清单');
@@ -164,8 +196,7 @@ test('CI 工作流静态防退化守卫：无注入、无默认重型触发、�
   assert.equal(installBlock.match(/TMPDIR=/g)?.length, 1, '仅给分组安装设置临时目录');
   assert.match(installBlock, /matrix.part == 'all'\s+run: bash deploy\/test-backup.sh/);
   assert.match(installBlock, /matrix\.part == 'all'\s+run: bash deploy\/test-manifest-parity\.sh/, '完整顺序安装 CI 须运行五入口验签一致性验收');
-  const parityRaw = readFileSync(fileURLToPath(new URL('../deploy/test-manifest-parity.sh', import.meta.url)));
-  assert.equal(parityRaw.includes(13), false, 'deploy/test-manifest-parity.sh 必须保持 LF 换行');
+  readLfGuardedFile('deploy/test-manifest-parity.sh');
   const parityScript = rootFile('deploy/test-manifest-parity.sh');
   for (const entry of ['bootstrap.sh', 'install.sh', 'install-watch.sh', 'install-mev-worker.sh', 'manifest-parity-corpus.ts']) {
     assert.ok(parityScript.includes(entry), `deploy/test-manifest-parity.sh 缺少入口或语料引用：${entry}`);

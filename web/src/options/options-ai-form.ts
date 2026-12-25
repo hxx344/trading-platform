@@ -395,6 +395,12 @@ export function describeProposalTaskLink(
   if (proposal.status === 'invalid') {
     return { taskId: null, note: '无执行任务（生成时已被服务端风控拦截，未提交执行）。' };
   }
+  if (proposal.output.action === 'close' && proposal.output.closeGroupId === 'all') {
+    return {
+      taskId: null,
+      note: '当前无关联任务编号（尚未全部提交、close-all 仅完成部分组平仓，或曾提交但零成交失败/停止后已恢复；历史尝试请到「组合执行」核对）。',
+    };
+  }
   return {
     taskId: null,
     note: '当前无关联任务编号（尚未执行，或曾提交但零成交失败/停止后已恢复；历史尝试请到「组合执行」核对）。',

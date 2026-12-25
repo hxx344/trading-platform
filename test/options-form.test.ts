@@ -13,7 +13,7 @@ import { openOptionsStore } from '../src/options/store.ts';
 import { DEFAULT_ESTIMATES } from '../src/options/strategy.ts';
 import { optionsViews } from '../src/service/options.ts';
 import { FRIDAY, FakeOptions, UID, symbolOf } from './options-fake.ts';
-import { autoOpenConfirm, chainLegSummary, chainLines, chainStrikeRefs, defaultMarketExpiry, fallbackStrategyExpiry, formatAllowanceNumber, formatDte, formatExpiryOption, formatPlanFloor, hedgePlanLines, hedgeTaskLine, isOptionsMarketStale, isOptionsReadStale, isRfqExecutionPending, marketPath, normalizeTrackedGroups, OPTIONS_QUOTE_STALE_MS, optionsReadProblem, parseHedgeRatio, legWord, m50Summary, planBaseNet, planPctAvailable, planPctBase, resolvePlanAllowance, rfqEstimatedServerNow, rfqStrategyLabel, resolveChainRequestExpiry, resolveViewingExpiry, stickyStrategyExpiry, strategyLegsText, strategyName, quoteFingerprint, quoteSecondsLeft, rfqCreateBody, rfqCreateProblem, rfqExecuteBody, rfqOpen, coverageLine, expiryBound, groupLabel, markedRows, performanceStatus, plotRows, plotTick, utcMinute, selectedSeries, orderState, parseQuantity, payoffCurve, planBody, scheduleTime, startBody, startRefused, takerAvailable, planFigures, planLimit, taskSummary, validateFetchedExpiryRows } from '../web/src/options/options-form.ts';
+import { autoOpenConfirm, chainLegSummary, chainLines, chainStrikeRefs, defaultMarketExpiry, fallbackStrategyExpiry, formatAllowanceNumber, formatDte, formatExpiryOption, formatPlanFloor, hedgePlanLines, hedgeTaskLine, isOptionsMarketStale, isOptionsReadStale, isRfqExecutionPending, marketPath, normalizeTrackedGroups, OPTIONS_QUOTE_STALE_MS, optionsReadProblem, parseHedgeRatio, legWord, m50Summary, planBaseNet, planPctAvailable, planPctBase, resolvePlanAllowance, rfqEstimatedServerNow, rfqStrategyLabel, resolveChainRequestExpiry, resolveViewingExpiry, stickyStrategyExpiry, strategyLegsText, strategyName, quoteFingerprint, quoteSecondsLeft, rfqCreateBody, rfqCreateProblem, rfqExecuteBody, rfqOpen, coverageLine, expiryBound, groupLabel, markedRows, performanceStatus, plotRows, plotTick, utcMinute, selectedSeries, orderState, parseQuantity, payoffCurve, planBody, scheduleTime, startBody, startRefused, takerAvailable, takerNetDiffText, planFigures, planLimit, taskSummary, validateFetchedExpiryRows } from '../web/src/options/options-form.ts';
 import type { ChainRow, Execution, OrderRow, PerformanceGroup, PerformanceView, Plan, PreviewLeg, RfqQuote, Task } from '../web/src/options/options-types.ts';
 
 const PLAN: Plan = {
@@ -830,4 +830,11 @@ test('#160 期权页面表单：planFigures 按被动价与对手价切换保证
   const closeFig = planFigures(closeTakerPlan, true);
   assert.equal(closeFig.riskFallbackPassive, false);
   assert.equal(closeFig.riskRefusal, null);
+
+  // Sign-aware taker net diff wording (credit, debit, sign-flip, non-worse).
+  assert.equal(takerNetDiffText(100, 80), '少收 $20');
+  assert.equal(takerNetDiffText(-100, -125.5), '多支出 $25.5');
+  assert.equal(takerNetDiffText(10, -15), '净额变差 $25（由净收入转为净支出）');
+  assert.equal(takerNetDiffText(80, 80), '没有更差');
+  assert.equal(takerNetDiffText(-80, -70), '没有更差');
 });

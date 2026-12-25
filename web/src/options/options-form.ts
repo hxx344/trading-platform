@@ -389,6 +389,15 @@ export function planFigures(plan: Plan, taker: boolean): PlanFigures {
   };
 }
 
+/** Sign-aware wording for how much worse taker net USD is compared to the passive estimate (used for both open & close). */
+export function takerNetDiffText(passiveNetUsd: number, takerNetUsd: number): string {
+  const delta = passiveNetUsd - takerNetUsd;
+  if (!(delta > 0)) return '没有更差';
+  if (passiveNetUsd >= 0 && takerNetUsd >= 0) return `少收 ${money(delta)}`;
+  if (passiveNetUsd <= 0) return `多支出 ${money(delta)}`;
+  return `净额变差 ${money(delta)}（由净收入转为净支出）`;
+}
+
 /**
  * Signed estimated net USD (positive = net income, negative = net cost) shared by opening and closing plans.
  * Anchors to the plan's own numeric limit when present (negated for close) so UI floor and backend reserveNet stay aligned.

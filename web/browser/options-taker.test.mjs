@@ -134,7 +134,7 @@ test('#156 对手价勾选框默认未勾，切换改预估与底线、复位让
   const note = await p.note.innerText();
   assert.match(note, /已选对手价立即成交：以上价格、金额、保证金与最大亏损均按当前卖一 \/ 买一估算/);
   assert.match(note, /最终提交时服务端仍按实时对手价核对上限/);
-  assert.match(note, /比被动挂单少 /);
+  assert.match(note, /比被动挂单少收 /);
 
   // Switching back restores every passive figure and again drops the confirmation.
   await p.confirm.check();
@@ -650,11 +650,19 @@ test('#160 对手价风险预估弹窗：超限内联标红、无界亏损标识
         ...basePlan,
         planId: '2'.repeat(32),
         mode: 'short_strangle',
+        estimatedGrossUsd: -180,
+        estimatedFeeUsd: 10,
+        estimatedNetUsd: -190,
+        minNetIncomeUsd: -190,
         estimatedMarginUsd: 3_400,
         maxLossUsd: null,
         unboundedLoss: true,
         taker: {
           ...basePlan.taker,
+          estimatedGrossUsd: -210,
+          estimatedFeeUsd: 10,
+          estimatedNetUsd: -220,
+          minNetIncomeUsd: -220,
           estimatedMarginUsd: 3_620,
           maxLossUsd: null,
           unboundedLoss: true,
@@ -714,6 +722,7 @@ test('#160 对手价风险预估弹窗：超限内联标红、无界亏损标识
   await p.taker.check();
   await visibleText(dialog.locator('.plan-amounts'), /\$3,620/);
   await visibleText(dialog.locator('.plan-amounts'), /无上限/);
+  await visibleText(p.note, /比被动挂单多支出 \$30/);
   assert.equal(await dialog.locator('#planTakerRefusal').count(), 0);
 
   const runtimeViolations = await page.evaluate(() => window.__cspViolations ?? []);

@@ -11,6 +11,7 @@ import {
   signedMoney,
   strategyName,
   takerAvailable,
+  takerNetDiffText,
   utcTime,
   type AllowanceUnit,
 } from './options-form.ts';
@@ -84,20 +85,13 @@ export function PlanDialog({ plan, error, sending, pending, fallback, trackedGro
   const takerCaveat = (() => {
     if (!plan || !takerOn || !figures) return '';
     const far = plan.taker!;
-    const delta = plan.estimatedNetUsd - far.estimatedNetUsd;
+    const diffText = takerNetDiffText(plan.estimatedNetUsd, far.estimatedNetUsd);
     if (!closing) {
       const riskScope = figures.riskFallbackPassive
         ? '保证金与最大亏损仍是被动价口径的估算（对手价下净收入更少，实际亏损上限相应更大，服务端按对手价核对上限）'
         : '以上价格、金额、保证金与最大亏损均按当前卖一 / 买一估算（最终提交时服务端仍按实时对手价核对上限）';
-      return `已选对手价立即成交：${figures.riskFallbackPassive ? '以上价格与金额按当前卖一 / 买一估算，' : ''}${riskScope}，比被动挂单${delta > 0 ? `少 ${money(delta)}` : '没有更差'}；发单时盘口变差、突破上面的成交底线就不下单（此时买入腿可能已经成交）。${far.thin.length ? `第一档数量不足计划数量：${far.thin.join('、')}；提交时仍不足会被拒绝、不下单。` : ''}某腿只成交一部分时任务以部分成交结束，需自行处理。`;
+      return `已选对手价立即成交：${figures.riskFallbackPassive ? '以上价格与金额按当前卖一 / 买一估算，' : ''}${riskScope}，比被动挂单${diffText}；发单时盘口变差、突破上面的成交底线就不下单（此时买入腿可能已经成交）。${far.thin.length ? `第一档数量不足计划数量：${far.thin.join('、')}；提交时仍不足会被拒绝、不下单。` : ''}某腿只成交一部分时任务以部分成交结束，需自行处理。`;
     }
-    const diffText = delta > 0
-      ? plan.estimatedNetUsd >= 0 && far.estimatedNetUsd >= 0
-        ? `少收 ${money(delta)}`
-        : plan.estimatedNetUsd <= 0
-          ? `多支出 ${money(delta)}`
-          : `净额变差 ${money(delta)}（由净收入转为净支出）`
-      : '没有更差';
     return `已选对手价立即成交：以上价格与金额按当前卖一 / 买一估算，比被动挂单${diffText}；所有平仓委托均带只减仓（reduceOnly），发单时盘口变差、突破上面的成交底线就不下单（此时买入腿可能已经成交）。${far.thin.length ? `第一档数量不足平仓数量：${far.thin.join('、')}；提交时仍不足会被拒绝、不下单。` : ''}某腿只成交一部分时任务以部分成交结束，剩余持仓保留在跟踪组中，需自行处理或改用被动挂单。`;
   })();
   return <dialog ref={dialog} className="trade-dialog" aria-labelledby="planTitle" onCancel={event => { event.preventDefault(); onClose(); }}>

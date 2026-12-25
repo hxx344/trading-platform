@@ -446,6 +446,10 @@ test('#154 历史提案只读详情辅助函数：有效状态、指数快照、
   assert.equal(closeAll.taskId, 'task-close-02');
   assert.match(closeAll.note, /close-all.*最后一次提交/);
 
+  const closeAllPartial = describeProposalTaskLink({ status: 'active', taskId: null, output: { action: 'close', closeGroupId: 'all' } as never });
+  assert.equal(closeAllPartial.taskId, null);
+  assert.match(closeAllPartial.note, /close-all 仅完成部分组平仓/);
+
   const hold = describeProposalTaskLink({ status: 'superseded', taskId: null, output: { action: 'hold', closeGroupId: null } as never });
   assert.equal(hold.taskId, null);
   assert.match(hold.note, /持有 \/ 观望/);

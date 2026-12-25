@@ -534,16 +534,21 @@ export function createOptionsEngine({ client, market, store, uid, settings, now 
     const { gross, fee, net } = netEstimate(Object.fromEntries(legs.map(leg => [leg.symbol, { ...leg, referencePrice: prices[leg.symbol]!, priceBound: prices[leg.symbol]! }])), context);
     let riskFields: Pick<PlanTaker, 'estimatedMarginUsd' | 'maxLossUsd' | 'unboundedLoss' | 'riskRefusal'> = {};
     if (operation === 'open' && opening) {
-      const evaluated = evaluateProposedRisk(opening.mode, opening.risk, prices);
-      const estimatedMarginUsd = isCustomMode(opening.mode) || marginBound(opening.mode)
-        ? evaluated.estimatedMarginUsd
-        : ironCondorMarginEstimate(evaluated.patch.legs, marginContext(), evaluated.maxLossUsd!);
-      riskFields = {
-        estimatedMarginUsd,
-        maxLossUsd: evaluated.maxLossUsd,
-        unboundedLoss: evaluated.unboundedLoss,
-        riskRefusal: evaluated.refusal,
-      };
+      try {
+        const evaluated = evaluateProposedRisk(opening.mode, opening.risk, prices);
+        const estimatedMarginUsd = evaluated.estimatedMarginUsd
+          ?? ironCondorMarginEstimate(evaluated.patch.legs, marginContext(), evaluated.maxLossUsd!);
+        riskFields = {
+          estimatedMarginUsd,
+          maxLossUsd: evaluated.maxLossUsd,
+          unboundedLoss: evaluated.unboundedLoss,
+          riskRefusal: evaluated.refusal,
+        };
+      } catch (error) {
+        if (error instanceof ContractError) throw error;
+        if (error instanceof StrategyError) return conflict(error.code, error.message);
+        return conflict('instrument_changed', describe(error));
+      }
     }
     return {
       prices, estimatedGrossUsd: gross, estimatedFeeUsd: fee, estimatedNetUsd: net,
@@ -1824,7 +1829,8 @@ export function createOptionsEngine({ client, market, store, uid, settings, now 
 
   interface EvaluatedProposedRisk {
     patch: Partial<NonNullable<Task['risk']>> & { legs: Record<string, RiskLeg>; reservedUsd: number };
-    estimatedMarginUsd: number;
+    /** Null for iron_condor (which is bounded by maxRiskUsd here; display margin is computed separately in takerEstimate). */
+    estimatedMarginUsd: number | null;
     maxLossUsd: number | null;
     unboundedLoss: boolean;
     refusal: string | null;
@@ -1901,7 +1907,7 @@ export function createOptionsEngine({ client, market, store, uid, settings, now 
     const refusal = loss > settings.maxRiskUsd ? `执行价使组合最大亏损 ${loss.toFixed(2)} 超过上限 ${settings.maxRiskUsd}` : null;
     return {
       patch: { legs: proposed, reservedUsd: loss },
-      estimatedMarginUsd: loss,
+      estimatedMarginUsd: null,
       maxLossUsd: loss,
       unboundedLoss: false,
       refusal,

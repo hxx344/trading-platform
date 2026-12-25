@@ -663,7 +663,7 @@ export function OptionsAiPane({ onExpired, onOpenPlan, onChanged, refreshRef, re
         </div>
         <div className="ai-history-block">
           <h4>近期提案</h4>
-          {data.proposals.length ? <div className="ai-table-wrap"><table className="ai-table ai-proposals-table">
+          {data.proposals.length ? <div className="ai-table-wrap" tabIndex={0} role="region" aria-label="近期 AI 提案历史表，可横向滚动"><table className="ai-table ai-proposals-table">
             <thead><tr><th>时间 · UTC</th><th>动作</th><th>策略</th><th>合约腿</th><th>状态</th><th>任务</th><th>详情</th></tr></thead>
             <tbody>{data.proposals.map(item => {
               const expanded = expandedProposals.has(item.id);

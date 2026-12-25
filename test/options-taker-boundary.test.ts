@@ -569,4 +569,32 @@ test('#160 对手价风险预估：M50 卖 Put（含独立 BTC 永续）与卖 C
   assert.ok(callPlan.taker!.estimatedMarginUsd! > callPlan.estimatedMarginUsd);
   assert.equal(callPlan.taker!.riskRefusal, null);
 });
+
+test('#160 P2-1 并发退化快照：带永续开仓 planHedge 期间行情刷新出 mark<=0 时，takerEstimate 转为 409 ContractError 而非 500', async t => {
+  const s = await setup({ mode: 'trend_m50' });
+  t.after(() => s.dispose());
+  const legSymbol = s.engine.previewView(null, 'trend_m50').preview.legs[0]!.symbol;
+  let corruptNextOptionTickers = false;
+  let injectedRefresh: Promise<unknown> | null = null;
+  s.hooks.reply = (url, init) => {
+    if (url.pathname === '/v5/market/tickers' && url.searchParams.get('category') === 'option' && corruptNextOptionTickers) {
+      const rows = s.fake.rows().map(row => {
+        const q = s.fake.quote(row.symbol as string);
+        return q.symbol === legSymbol ? { ...q, markPrice: '0' } : q;
+      });
+      return new Response(JSON.stringify({ retCode: 0, retMsg: 'OK', result: { category: 'option', list: rows, nextPageCursor: '' } }), { status: 200, headers: { 'content-type': 'application/json' } });
+    }
+    // During planHedge's linear position read (after createPlan's own market.refresh), simulate a concurrent background market.refresh() delivering markPrice=0.
+    if (url.pathname === '/v5/position/list' && url.searchParams.get('category') === 'linear' && !injectedRefresh) {
+      corruptNextOptionTickers = true;
+      injectedRefresh = s.market.refresh();
+      return injectedRefresh.then(() => s.fake.fetch(url.toString(), init));
+    }
+    return undefined;
+  };
+  await assert.rejects(
+    s.engine.createPlan({ operation: 'open', hedgeRatioPct: 50 }),
+    error => error instanceof ContractError && error.status === 409 && error.code === 'margin',
+  );
+});
 });
